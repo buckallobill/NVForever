@@ -5,7 +5,7 @@
  "actions": [
   {
    "op": "note",
-   "text": "Path: from a new game, VCGTutorialSCRIPT's GameMode block sets a hint stage the first time the player's state meets it [observed, decompiled script]: health below half (200), a limb condition at 0 (210), and in its MenuMode 1 block (the Pip-Boy open) the same (212), Times Addicted above 0 (216), the equipped weapon's health below 25% (218). 220 (200 rads) is reached by other chains. Not reached here: 52 (needs 50, which nothing sets), 214 (Locations Discovered 4: map-marker discovery is the play engine's, not headless; ShowMap does not count), 72 and 92 (need the tutorial's VATS and sneak steps). Stand-ins: the damage by damage_av (a fall or a fight); the Jet bought and taken six times (consume; the addiction roll is the engine's seeded one); the worn weapon given at 10% health by AddItemHealthPercent and equipped."
+   "text": "Path: from a new game, VCGTutorialSCRIPT's GameMode block sets a hint stage the first time the player's state meets it [observed, decompiled script]: health below half (200), a limb condition at 0 (210), and in its MenuMode 1 block (the Pip-Boy open) the same (212), Times Addicted above 0 (216), the equipped weapon's health below 25% (218). 220 (200 rads) is reached by other chains. Not reached here: 52 (needs 50, which nothing sets), 214 (Locations Discovered 4: map-marker discovery is the play engine's, not headless; ShowMap does not count), 72 and 92 (need the tutorial's VATS and sneak steps). Stand-ins: the damage by damage_av (a fall or a fight); the Jet bought and taken six times (consume; the addiction roll is the engine's seeded one); the worn weapon equipped and set to 10% health on its equipped instance."
   },
   {
    "op": "advance_seconds",
@@ -119,6 +119,10 @@
   {
    "op": "call",
    "line": "player.EquipItem WeapNV9mmPistol"
+  },
+  {
+   "op": "call",
+   "line": "player.SetWeaponHealthPerc 10"
   },
   {
    "op": "advance_seconds",

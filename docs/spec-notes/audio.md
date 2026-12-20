@@ -177,7 +177,8 @@ environment: §14.6.
   (sets started, changes of layers, files not played, battles, battle loops, intro and
   outro sounds, script requests, incidental phrases) and `ambient summary: …`.
 - Switches: `--no-music`, `--music-volume`; placed sounds and background loops go with
-  `--no-sound`. The settings page has a Music switch, and its Sound tab the volumes by
+  `--no-sound`. The settings page has a Music switch (Play Music; off, the radios' songs
+  are silent too, radio.md §6, #8455), and its Sound tab the volumes by
   category (`nvf-play/src/audio_out.rs`: Master, Music, Footstep, Voice, Effects,
   Radio, as the original's audio menu [observed: the owner's photo, 2026-10-17]; Footstep
   is the `FST` records, Effects every other effect [hypothesis]).
@@ -331,6 +332,18 @@ were not read.
   s) from its start; no actor steps or rustles twice within 0.2 s (crossfading clips).
 - `Sound:` keys play the SOUN of that editor ID; the node after the name is not used.
   The player's sounds play at the listener, an actor's at its feet.
+  [design, #5656] All resolved actor and player `Sound:` keys, including stock clips,
+  publish their SOUN and source reference to `IsSoundPlaying` for the same half-second
+  window used by footsteps, with the usual two-frame query delay. `StopSound` clears
+  that visibility on the next frame. The engine one-shot continues playing on its audio
+  route, which has no script playback ID. `GetSoundPlayers` and `StopSoundLooping` ignore
+  these animation-key entries, preserving stock script behavior and avoiding a false
+  report that an engine one-shot was stopped.
+- `SoundPath:` keys (kNVSE, [ext-knvse.md §8](ext-knvse.md#8-kf-soundpath-text-keys-7948),
+  #7948) play a `.wav`/`.ogg` file or a random file from a folder relative to
+  `Data\Sound\` through `nvf_play::sfx::PlaySoundPath`: 2D at the listener in player first
+  person, 3D at the actor's position in player third person and for NPCs within
+  `ACTOR_RANGE`.
 - `Enum: Left`/`Right`: a ray down from the feet; on the landscape, the texture showing
   most there (the default texture where none shows on more than half) gives the
   material, on a placed object the triangle's code; the family by
@@ -456,6 +469,10 @@ Seen [observed 2026-10-11, Goodsprings]: a shot bottle falling off the fence,
 `PHYBottleL` at 122 units/s and `PHYBottleH` at 322; tumbleweeds (`TumbleweedNV`,
 collision material 30 BABY_RATTLE) rolling, `PHYBabyRattle`. `PHYTumbleweed` exists but
 nothing links it to the tumbleweed (its MSTT has no `SNAM`) [observed].
+
+Mods may supply per-form collision sound overrides via
+`Data\NVSE\Plugins\SoundExtender\` (`*.json` / `*.txt`, `sound-extender.md`); when no
+overrides are present, knocks take the material table above unchanged.
 
 ### 11.3 Items, containers, activators
 
@@ -644,6 +661,20 @@ Added for the owner's list 5 (items 39, 41, 42, 47; their sources in each menu's
 | terminal | cursor or selection moved; entered; password right; wrong | `UIHackingCharScroll`; `UIHackingCharEnter`; `UIHackingPassGood`; `UIHackingPassBad` | [hypothesis] by the records' names (hacking.md) |
 | container | Take All | `UIItemTakeAll`, and the menu closes (owner, list 5 item 60) | |
 
+**Hover sounds keep a gap** [design, #8383]: the selection's sound (`UiEvent::Focus`, in
+every menu: `UIMenuFocus`, the inventory's `UIPipBoyScroll`, the terminal's, the Vigor
+Tester's, Caravan's) and the Pip-Boy's own list scroll and tab hover (`pipboy/sounds.rs`)
+start at most once every 70 ms of real time (`nvf_play::ui_sounds::HOVER_SOUND_GAP`, the
+same constant as the hacking screen's, hacking.md), counted from the last one that started,
+whatever the frame rate; real time because the menus stop the game clock. A single move
+sounds at once; the selection moves at once; a sound asked for within the gap is dropped,
+not played later. Why: a pointer swept over the settings page's rows asked for one each
+frame, and copies asked for within one output block start on the same sample and add up,
+two to five at once, up to +13.7 dB over one copy [observed: issue #8383, measured from a
+player's recording; hypothesis: the block is the output device's buffer, a 46.44 ms
+grid]. 70 ms is longer than `ui_menu_focus.wav` (55 ms) and that block. What the original
+does on a fast sweep is not known (observer check 8383-menu-hover-sound-sweep).
+
 All at the listener. The caps (MISC 0x0000000F `Caps001`) name no sound [observed in the
 run: a trade's caps fall back to `UIItemGenericUp` / `…Down`, §11.3]; `ITMBottlecapsUp`
 and `…Down` exist but nothing links them [observed].
@@ -652,7 +683,8 @@ and `…Down` exist but nothing links them [observed].
 
 Log: `ui sounds: <menu> <event>: <sound>` (moves of the selection at debug), at the end
 `ui sounds summary: …` (sounds played by Editor ID, events by menu, events without a
-sound and why, sounds not found, items held back for Take All). Smoke test in CLAUDE.md
+sound and why, sounds not found, items held back for Take All, hover sounds dropped
+within the gap). Smoke test in CLAUDE.md
 (Chet's barter, the cash register, the inventory, a stimpak, the Wait menu, the pause
 menu's settings) [observed 2026-10-11]: 24 played, 0 not found.
 
@@ -787,6 +819,31 @@ Counts are of FalloutNV.esm alone [observed] unless they say otherwise.
    [hypothesis].
 8. Intro, outro and incidental sounds go through `crate::sfx` at the listener (the
    effects volume) and are not played with music off [design].
+9. **The Pip-Boy radio** (#3311): while it plays its station the place's music (its
+   marker's set, else the cell's or worldspace's type, and its outgoing crossfades) is
+   turned down to silence over 3 s; it plays on unheard, so when the radio stops it
+   fades back in over 3 s where it has got to. "Plays its station"
+   (`radio::pipboy_holds_music`, `radio::pipboy_line_seen`): on, tuned to a station
+   received here, sound on and the player's Radio volume above 0, not at the poker
+   table, the radios not held (the Esc menu, a loading screen), and one of that
+   station's lines or songs heard now or within the last 8 s (the gaps between lines, a
+   file still being read). Heard means played at a level above 0 after the volumes, the
+   Radio While Talking tweak and reception's static; a line at no level, or the
+   programme muted outright even between lines (a volume or that tweak at 0, the station
+   all static), lets the music back at once, and retuning or switching off forgets the
+   last station's line, which only counts for the station tuned. Static
+   alone (a station saying nothing, one whose lines have no file, a station all static
+   at the edge of its range) and a station out of reception leave the music alone. Only the level the mixer
+   is given changes: the player's Music volume, SetMusicState's pause and the layers
+   stay as they were. A world receiver (a placed radio, a jukebox, an actor made a
+   radio) does not turn the music down. Battle music keeps its level over the radio: a
+   battle set's loop, and a dungeon set's battle stem, which comes in and goes by its
+   own fade while the explore and suspense stems stay down; so do script music (item 7)
+   and the death and level-up music. Incidental phrases (item 6) are not changed
+   [hypothesis: a player's report says the music should stop while the radio is on;
+   battle music, how fast it goes, whether it resumes or starts again, and static or
+   out of range are observer check 266; design: the 3 s fades, the 8 s hold, resumed
+   rather than started again].
 
 Seen [observed 2026-10-11, `nvforever --play`, the owner's load order]:
 - Standing next to Violet (`--cell Goodsprings --pos=-46800,65000,4600 --hour 12`):
@@ -816,6 +873,10 @@ Seen [observed 2026-10-11, `nvforever --play`, the owner's load order]:
   a group, and whether the original plays the intro before the loop or over it.
 - What a dungeon set's "suspense" answers to, and how a controller with both dungeon
   sets and a battle list chooses.
+- What the Pip-Boy radio does to the music (§13.2 item 9): whether battle music cuts in
+  over it, whether the place's music fades or stops, whether it comes back when the
+  radio is turned off, and what static at the edge of a station's radius or a station
+  out of reception does (observer check 266).
 
 ### 13.5 Fallout 3 music (owner, list 5 item 69)
 
@@ -955,7 +1016,9 @@ creature_sound_survey` (FalloutNV.esm alone; `--show <CREA edid>`, `--near x,y,r
   within the sound's reach, Play At Random rolls its chance once a second, hours apply).
   Sounds with neither flag are not played.
 - **Load doors** [hypothesis]: activating a door that leads elsewhere plays its open sound
-  (DOOR `SNAM`) at the listener as the player goes through.
+  (DOOR `SNAM`) at the listener as the player goes through. A locked door the player
+  cannot open (no key, before a lockpick) plays only the lock's sound, not its open
+  sound [design, #6980: a player report heard both].
 
 ### 14.4 Shell casings
 
@@ -1041,7 +1104,8 @@ reverb indoors, owner-review.md].
   `reverb: interior 00153159: acoustic space INTCave (001445CA) environment Cave -> Cave`.
 - **The sounds** [hypothesis]: every sound effect (§10–§14: shots, impacts, footsteps,
   doors, creatures, the random placed sounds) and the placed loops, as they start; not
-  the records with Environment Ignored or Menu Sound, the interface sounds (`UI…`), the
+  the records with Environment Ignored or Menu Sound, the interface sounds (`UI…`, a DLC's `NVDLC<nn>UI…` too: Old World Blues'
+  `NVDLC03UIRadioSignalFound` [observed, #5830]), the
   background loops (the room's own tone), music, radios, or the loops a weapon
   holds while it fires (they repeat their file, and the tail would break at each repeat).
 - **Voices** (`reverb::for_voice`, played by `voice.rs`; built 2026-11-01, #987): a line
@@ -1074,6 +1138,13 @@ reverb indoors, owner-review.md].
   inputs are scaled so an impulse's late tail carries its level's energy. Density scales
   the comb lengths (half to whole), Diffusion the all-passes' gain (up to 0.5). Room
   Rolloff Factor is 0 in every preset.
+- **The level** [design, #5830]: everything reflected, early and late, plays 10 dB
+  under the preset's levels (`reverb::LEVEL_TRIM_MB`). Taken as written, the presets
+  are very wet: Small Room's late reverb is 5 dB under the dry sound for a sound sent
+  whole, and rings 1.1 s (Large Room's is 10 dB under), and the owner heard Doc
+  Mitchell's house (Small Room) as a large open space. Since the original plays no
+  reverb on PC as shipped (above), the level is NVForever's choice; the presets' levels
+  relative to one another, their delays and decay times are kept.
 - **A sound stopped before its end** (#2217, §7) [design]: its fade (5 ms) takes the
   whole sound, reverb tail included, so a forced stop shortens the tail and frees the
   voice slot promptly; a sound that ends by itself keeps its whole tail.
@@ -1094,6 +1165,48 @@ sound with `RUST_LOG=info,nvforever::anim_sounds=debug,nvf_play::ambient=debug`.
 Foot` (12 in 25 s), their conscious sound now and then, 4 hits and a death of
 00109A39 with its Hit and Death sounds, the player's jump and landing on dirt, 10
 casing knocks of 5 10mm casings. Smoke test in CLAUDE.md.
+
+### 14.8 Occlusion (#6028)
+
+[design] NVForever's own feature, off by default; nothing here is a claim about the
+original game. How, or whether, the original muffles a sound behind a wall is not known
+and is not used to explain any difference. Sound tab switch `sound-occlusion` (Sound
+occlusion, kept in the INI) or `nvforever --sound-occlusion`.
+As built (`nvf_play::occlusion`, the decoders in `nvf_play::sfx`):
+
+- **Which sounds**: every panned sound whose place is known (§14.5's list: effects at a
+  place, objects' and creatures' sources, radios in the world, placed loops and random
+  markers) and lines said at a place, not those said through a talking activator (they
+  are heard from the activator's speaker). Sounds at the listener, interface sounds,
+  background loops, music and 2D lines have no place and are untouched.
+- **Rays**: from the eye of the nearer listener (the player, or split screen's second
+  one) to 3 points: the sound's place, and that place moved 40 units to either side,
+  level and across the line from the eye. Each ray stops 48 units short of its point, so
+  the sound's own door, the wall a shot hit, the floor under a footstep or the ceiling a
+  fan hangs from does not hide it. No point is moved up or down: a first build aimed 16
+  units above each sound and one ray higher still, and a ceiling fan in Doc Mitchell's
+  house read as wholly blocked from inside its own room, the rays grazing the ceiling
+  [observed: smoke run, 2026-12-05]. The share of the rays stopped (0, ⅓, ⅔, 1) is the
+  sound's muffle. They meet walls, floors, terrain, doors and the other static and
+  animated-static layers, props and glass (Transparent); not actors, bodies physics
+  moves, clutter, weapons, projectiles, debris, shell casings, trees, small transparent
+  objects, water, triggers or invisible walls (`occlusion::sound_filter`).
+- **How often**: a place is cast again when its last check is 0.1 s old; places within
+  16 units share one check, and a check unused for 1 s is dropped. The rays are cast after
+  every sound of the frame has started and been panned, before the output takes them, so
+  a shot behind a wall is muffled from its first sample.
+- **The sound**: the decoder eases its muffle `k` toward the target by at most a whole
+  unit in 150 ms (slower than the pan's 20 ms: the rays' steps of a third glide, a door
+  frame passing fades); its first frame takes the target as it is. The mono sample `x`,
+  after the voice filter and before the pan gains, plays as
+  `(x + k (low(x) − x)) (1 − 0.7 k)`, `low` a one-pole low-pass at 1 kHz: a wholly muffled
+  sound is the low-passed sound 10.5 dB down. At `k` = 0 the sample is untouched, bit for
+  bit, so with the switch off nothing changes. The reverb takes the muffled sound.
+- **Not built**: sound around corners through interior portals (`rooms.rs`'s room and
+  portal graph), reverb shaped by the space around the listener, HRTF.
+- **Check**: the `sound occlusion summary` line at the end of a run with the switch on
+  (checks, rays, checks at least half and wholly blocked, frames that cast and their mean
+  time); smoke scenario `sound-occlusion-doc-mitchell`.
 
 ## 15. Sounds the records name that were not played (ESM audit group 5)
 
@@ -1162,8 +1275,8 @@ Submerged 2,846, Start at Random Position 110. 2,423 keep the attenuation curve
   lapping]. The type is the cell's `XCWT`, else the worldspace's, as for radiation
   (`radiation.rs`); a placed water volume's is its PWAT's.
 - **SOUN 2D** (`nvf_play::sfx`, `nvf_play::ambient`): a sound with the 2D flag played at
-  a place is not panned; its loudness still falls with distance [hypothesis: 2D means
-  "not positioned", and 2D Radius (102 sounds) is the flag for a distance rule].
+  a place is not panned. Nor does its loudness fall with distance, unless it also has 2D
+  Radius: §15.6 (until #3444 it did).
 - **Start at Random Position**: a loop with the flag starts at a random point of its
   file instead of its start [documented: the flag's name].
 - **Mute When Submerged**: while the listener (the player's eye) is under the surface
@@ -1180,7 +1293,14 @@ Submerged 2,846, Start at Random Position 110. 2,423 keep the attenuation curve
 
 - **BRUS** Passthrough Sound: an index (0–11, `BushA`…) with no record linking it to a
   SOUN, and the 20 statics that set it are too few to infer the table from names.
-- **Loop points**: in what unit they count is not documented (32 sounds set them).
+- **Loop points** (the SOUN record's): in what unit they count is not documented (32
+  sounds set them). The sound files' own loop does play: a looping sound plays its WAV
+  once from the start, then the first loop of its `smpl` chunk over and over (Start to
+  End, End the last sample played) [documented: the WAVE `smpl` chunk; observed: the
+  weapon loops `wpn_ripper_idle_lpm.wav` (frames 17417–56328 of 83504, a fade to silence
+  after) and `wpn_ripper_fire_lpm.wav` (13824–87233 of 114882) carry one; before #5805
+  the whole file went round, so its fade made a gap each pass] (`nvf_play::sfx`,
+  `PcmSound::loop_region`).
   The attenuation curve and the reverb control are built (§15.5).
 - **ASPC walla** (a crowd loop with a trigger count) and **ALOC location / retrigger
   delays**: how the count and the delays act is not documented; music.md keeps the
@@ -1258,7 +1378,15 @@ From the ESM audit (docs/handoff/esm-full-audit-2026-10-24.md, gaps 7, 15, 17). 
   two with it are radios (`TopsBruceIsaacRadio`, `TopsLonesomeDrifterRadio`); Dead
   Money, Honest Hearts and Old World Blues set it on none of their 45 [observed]. The
   filter's sound is NVForever's [hypothesis]: a 350–3,200 Hz band, a mild saturation
-  and a 3.5 ms ring, at about the same level (`voice_filter.rs`).
+  and a 3.5 ms ring, at about the same level (`voice_filter.rs`). The flag is one bit
+  and the record holds no strength, so a cloth surgical mask is filtered as a power
+  armour helmet is: Fallout 3's `CG00Dad` (Tale of Two Wastelands) wears ARMO 0x0007CFF0
+  `CG00SurgicalMask`, flagged in FalloutNV.esm and TaleOfTwoWastelands.esm, so all 7 of
+  his birth-scene lines are filtered, as the data asks [observed: #6148, the player
+  report's log]. Whether the original filters a mask more lightly than a helmet (by
+  something outside the record) is open [hypothesis: no evidence either way];
+  observer check `docs/handoff/observer-checks/6148-birth-scene-idle-fade-mask.md`,
+  question 4.
 - **Talking activators are not filtered** (issue #992, observer batch o28, 2026-11-06)
   [observed]:
   - *The files are processed.* The lines said only through an activator (condition
@@ -1283,11 +1411,82 @@ From the ESM audit (docs/handoff/esm-full-audit-2026-10-24.md, gaps 7, 15, 17). 
     high-pass and a 3,200 Hz low-pass would take 3 dB at 350 Hz and about 8 dB at 5 kHz.
     The tilt is unexplained (the room, the game's mix) [hypothesis]; no band filter is
     applied to the line. Above 6 kHz the file holds too little to measure.
-  - *Built*: a talking activator's lines play as their files; the voice filter is only for
-    armour that modulates the voice. The TACT "No Voice Filter" flag is read but changes
-    nothing heard [hypothesis: it may name the pre-processing done to the files, or
-    another use; nothing shows it]. Whether the original filters a helmet wearer's voice
+    2026-11-27 (#4486): with a face-to-face control in the same room, which played flat, the
+    same tilt came back through the REPCONN intercom. So it comes with the talking
+    activator [observed], a mild EQ rather than a band; the dry file 0x000CECF7 is still to
+    record (observer check 4486-talking-activator-voice-eq).
+  - *Built* (#4486): a talking activator's lines play through a mild EQ fitted to that
+    measured curve (intercom minus face to face: −0.5 dB at 250–500 Hz, −2.5 at 0.5–1 kHz,
+    −6 at 1–2 kHz, −8 at 2–4.5 kHz, −3 at 4.5–6 kHz): a peaking cut of 8.5 dB at 2,300 Hz
+    (Q 0.6) and a 6 kHz low-pass, within 1 dB from 375 Hz to 2.5 kHz and 2.4 dB at 5.2 kHz
+    [design: the fit; `voice_filter::VoiceFilter::intercom`], logged `… through the
+    intercom EQ`. It is for every line said through a talking activator, whatever the
+    TACT's "No Voice Filter" flag (all 87 of FalloutNV.esm's lack it; what it changes in
+    the original is not known); the voice filter is only for armour that modulates the
+    voice. Whether the original filters a helmet wearer's voice
     is not captured (observer-checks).
+
+### 15.6 2D sounds have no radii (#3444, 2026-11-23)
+
+- **The flags** [documented: GECK wiki Sound]: 2D "forces playback in 2D with no 3D
+  positioning or inner/outer radii settings in the game world"; 2D radius "forces playback
+  in 2D but with 3D positioning and inner/outer radii settings in the game world. Use with
+  stereo files only."
+- **The records** [observed 2026-11-23: a one-off script over the plugins' SOUN records,
+  `SNDD` flag bits 6 and 11 and the maximum distance]: of FalloutNV.esm's 440 sounds with 2D, 232 store 0
+  for the maximum distance and 1 has 2D Radius as well; of Lonesome Road's 30 with 2D, 11
+  store 0 and 10 have 2D Radius as well, all 10 with distances. A record with no distances
+  heard by distance is silent beyond a few units.
+- **The missile launch** at Lonesome Road's second silo [observed, LonesomeRoad.esm and
+  its archives]: the launch quest's script (SCPT xx00868E) plays Forward (13.33 s) on
+  `NVDLC04MissileLaunchREF` (xx007CEE, `nvdlc04_silo-launch.nif`) and 13 s later Backward
+  (53.30 s, in which the node `Rocket_Root` climbs and flies 13,300 units off). Forward's
+  sound key at 0.1 s names `NVDLC04QSTMissileLaunchPt1` (2D and 2D Radius, 1,275 to
+  25,500 units, a flat curve, 9.25 dB off; 18.7 s, quiet for its first 10), Backward's at
+  0.067 s `NVDLC04QSTMissileLaunchPt2` (2D, both distances 0, nothing off; 21.3 s, loud
+  from its start). Both files are stereo 16-bit PCM at 24 kHz. The script that starts the
+  quest moves the player to `NVDLC04MissileLaunchViewMarkerREF`, 2,900 units from the
+  reference: there Pt2's gain by distance was 0.0003, under the 0.001 a sound needs to be
+  started, the silent flight of the report. The other sounds of the launch are
+  `PlaySound`s, at the listener: `musNVDLC04WarheardExplode` (xx00D0BA, a musical sting)
+  with Forward, `NVDLC04QSTMissileLaunchPt3` with the explosion 33 s later. No sound is
+  moved with the flying node: Pt2 is 2D, so it has no place [documented, above].
+- **As built** (`sfx::no_radii`, `sfx::placed_gain`): a one-shot at a place (object keys,
+  PlaySound3D, doors, explosions, random markers in reach; not other actors', below) with
+  2D and without 2D Radius is as loud at any distance [documented, above]. With both flags the radii hold [hypothesis:
+  the radius flag wins; most such records are placed loops with radii]; 2D Radius alone is
+  as before (panned, by its radii).
+- **Kept** [design]: a placed loop (a sound marker, an object's own sound) still sounds
+  within its maximum distance and falls toward it whatever its flags: heard from anywhere,
+  one marker would sound over its whole worldspace. A Play At Random marker is still only
+  rolled within its maximum distance.
+- **Other actors** [design] (`sfx::ActorSound`): the sounds of another actor's or a
+  creature's clips (sound keys, footfalls, armour footfalls, rustles, creature sound
+  types), its jumps and landings, a creature's hit and death, a load door it passes
+  (`DRSVegasDoorOpen`, the Freeside gates'), an effect hitting it and the sound a placed
+  line plays instead of a voice (107 responses name a 2D one, 106 of them files under
+  `songs\` [observed 2026-11-23: the same script over the INFO `TRDT` sounds of FalloutNV.esm
+  and five add-ons, load-order winners]) go by the record's distances whatever its flags, gain and reach both,
+  as before #3444; the player's own keys and placed objects' keys do not. The generic
+  `chair_leftexit.kf` (IDLE `ChairLeftStand`) keys `NPCDocMStandUp` (2D, 265 to 1,600
+  units): whole, every actor rising from a seat within 3,000 units (`ACTOR_RANGE`) would be
+  heard. The falling
+  gain is kept, not a whole one cut at the reach: it changes nothing from before, and has
+  no edge to step over. 12 sounds are such clip keys [observed 2026-11-23: `fnv-nif`'s `kf_sound_keys` example over the game's mesh archives, its
+  keys matched to the 2D SOUN records]: nine
+  of Doc Mitchell's and the opening's clips, all with distances, and Mr House's
+  `NPCMrHouseWakeUp`, `NPCMrHouseElectro` and `NPCMrHouseDeath`, with none. Those three stay
+  as before: 1 ÷ distance, all but silent (0.01 at 100 units); his terminals' scripts also
+  play them with `PlaySound`, at the listener. An effect's `FXPoisonStinger`, with none
+  too, is as silent on another actor as it was.
+- **Log**: each sound key an object's group passes says what became of it: `sfx: sound key
+  <EDID> starts: <file>, <s> s, gain <g>[, 2D], asked at (x, y, z), <n> units away`, or
+  `not heard (too quiet | muted under water | voice limit | sounds off): …`, `not heard: no
+  file to play`, `not heard: <file> cannot be played`, `dropped: ready <n> ms after it was
+  asked for` (§7's 150 ms).
+- What the original does with 2D alone, 2D Radius and both: observer check
+  3444-2d-sounds-and-distance. Smoke
+  scenario `missile-launch-sounds`.
 
 ## 16. Creature sound audit (owner's playtest list 7 item 46, 2026-10-23)
 
@@ -1460,3 +1659,41 @@ run-long `MixBus`):
   mix's overloads stay counted), `post` after it (M should be 0 and Q at most 0.98), K
   the frames it played below unity. It works on the 48 kHz bus; what the device's own
   conversion does after it is not measured here.
+
+## 19. BulletSnap.ini pass-by snap audio
+
+Clean-room native support for the `BulletSnap.ini` configuration schema (`fnv_combat::bullet_snap`, `nvf_play::bullet_snap`, wired from `nvf_play::combat::fly` and `nvforever::own_sounds`).
+
+**Sources and provenance.** Only the public Nexus Mods page, the shipped INI file comments, and the loose sound-folder hierarchy of **Bullet Snap - ReRedux v1.2** (by LowbeeBob, `https://www.nexusmods.com/newvegas/mods/89474`) were consulted; the third-party plugin's DLL/binary and source code were never consulted.
+
+- **Vanilla unchanged when absent** [design]: when `Data\NVSE\Plugins\BulletSnapConfig\BulletSnap.ini` is absent from the VFS (or when no BulletSnap audio folders exist under `Data\Sound\fx\`), `BulletSnap` remains inactive: no folders are scanned, no synthetic SOUN records are registered, no snap audio is emitted, and vanilla `PROJ` `Supersonic` whizzes (`own_sounds.rs`, §15.5) behave identically to unmodded vanilla.
+- **INI location, sections, keys and defaults** [documented: Bullet Snap - ReRedux v1.2 (`https://www.nexusmods.com/newvegas/mods/89474`), shipped `Data\NVSE\Plugins\BulletSnapConfig\BulletSnap.ini` and its inline `;` comments]:
+  - Path: `Data\NVSE\Plugins\BulletSnapConfig\BulletSnap.ini` (case-insensitive VFS lookup).
+  - `[General]`:
+    - `ImpactedPlayerSnap = 0`: whether to play a snap when a projectile hits the player (`; Snap when hit player`).
+    - `DistancedBasedSnap = 1`: whether to classify pass-by snaps into the four `[DistanceBased]` bands (`; Will check distance between projectile and player when bullet pass by player when enable`).
+    - `Subsonic = 1`: whether projectiles slower than `SubsonicThresholdSpeed` play subsonic pass-by audio (`; enable subsonic bullet pass sound`).
+    - `SubsonicThresholdSpeed = 21000`: projectile speed threshold (game units/s) dividing subsonic from supersonic snaps (`; Will do subsonic 'snap' when projectiles' speed lower than this value`).
+    - `SnapAngle = 75`: threshold angle in degrees between the projectile's flight direction and the vector from the projectile to the player camera (`; Check the angle between projectiles and player camera / ; Greater than this angle will do snap. / ; 90 Means that the projs' direction is perpendicular to the vector of proj to player's camera`).
+  - `[DistanceBased]` (active when `DistancedBasedSnap = 1`; `; Setting the max distance for each snap sounds.`):
+    - `VeryClose = 768`, `Close = 1536`, `Distance = 4092`, `Far = 8192` (maximum distance in game units for each band).
+  - `[DamageBased]`:
+    - Key names and defaults `middledmg = 32`, `highdmg = 46` [documented: Bullet Snap - ReRedux v1.2 shipped `BulletSnap.ini`]. Because the shipped INI and public mod page do not state which damage value `middledmg`/`highdmg` measure (base weapon damage vs. ammo-modified or effective damage), comparing them against weapon `base_damage` to select the medium/high-caliber (`HCCloseMid`) and very-high-caliber (`VeryHighCaliber`) supersonic audio tiers is `[hypothesis]`.
+- **Parsing and clamping** [design]: parsed directly from raw bytes (`&[u8]`) with optional UTF-8 BOM stripping, `;`/`#` comment stripping, ASCII case-insensitive section/key matching, and finite monotonic clamping (`SnapAngle` in `0..=180`, non-negative speed/damage thresholds, `VeryClose <= Close <= Distance <= Far`, `middledmg <= highdmg`), so non-ASCII or legacy Windows-1252 bytes in comments or unknown keys never panic.
+- **Pass-by detection and eligibility** [hypothesis/design]:
+  - Non-player-owned ballistic projectiles (`Motion::Missile`, excluding mines, remote-detonated charges, beams, flames, lobbers, and non-supersonic explosive rockets) are tracked across swept movement segments (including hitscan `Ghost` flights).
+  - A projectile must approach the listener (`dot(dir, eye - from) > 0`, angle `< 90°`) before crossing `angle > SnapAngle`; it snaps at most once per pass-by at the closest point on that segment to the player's eye (`closest_on_segment`).
+  - When a projectile hits the player, `ImpactedPlayerSnap = 0` suppresses snapping for that projectile; `ImpactedPlayerSnap = 1` triggers one snap at the impact point.
+  - When active, `BulletSnap` suppresses the duplicate vanilla `PROJ` `Supersonic` whiz (`FXBulletWhiz`) in `own_sounds::projectiles` while leaving non-supersonic looping projectile sounds unchanged [design].
+- **Sound folder layout and playback**:
+  - Loose `.wav` folder hierarchy under `Data\Sound\fx\` [observed: Bullet Snap - ReRedux v1.2 (`https://www.nexusmods.com/newvegas/mods/89474`) release archive loose directory layout — 10 folders: `SubSonic\Close` (10 files), `SubSonic\Mid` (18), `GeneralCloseMid\Close` (10), `GeneralCloseMid\Mid` (12), `GeneralFar` (26), `HCCloseMid\Close` (23), `HCCloseMid\Mid` (15), `VeryHighCaliber\Close` (12), `VeryHighCaliber\Mid` (12), `VeryHighCaliber\Far` (8)]:
+  - Tier/band folder selection [hypothesis/design]:
+    - Subsonic (`speed < SubsonicThresholdSpeed` with `Subsonic = 1`): `SubSonic\Close` (`VeryClose`/`Close`), `SubSonic\Mid` (`Distance`/`Far`).
+    - Supersonic General (`damage < middledmg`): `GeneralCloseMid\Close` (`VeryClose`/`Close`), `GeneralCloseMid\Mid` (`Distance`), `GeneralFar` (`Far`).
+    - Supersonic High-Caliber (`middledmg <= damage < highdmg`): `HCCloseMid\Close` (`VeryClose`/`Close`), `HCCloseMid\Mid` (`Distance`), falling back to `GeneralFar` (`Far`).
+    - Supersonic Very-High-Caliber (`damage >= highdmg`): `VeryHighCaliber\Close` (`VeryClose`/`Close`), `VeryHighCaliber\Mid` (`Distance`), `VeryHighCaliber\Far` (`Far`).
+  - Synthetic `SOUN` FormID allocation [design]: each non-empty folder is registered once on `Sfx` inside the reserved audio-only subrange `0xFE7E_0000..0xFE7F_0000` (`fnv_game::game::BULLET_SNAP_SOUND_BASE..fnv_game::game::CAMERA_OVERLAY_BASE`), recorded in `docs/spec-notes/callable-identity.md` and strictly disjoint from `TEMP_REF_BASE..BULLET_SNAP_SOUND_BASE` (`0xFE40_0000..0xFE7E_0000`, enforced in `Game::temp_ref` and `Game::temp_item`), `CAMERA_OVERLAY_BASE` (`0xFE7F_0000..0xFE80_0000`), `LAMBDA_BASE`/`MADE_PACKAGE_BASE` (`0xFE80_0000..0xFF00_0000`), `FormId::FIRST_DYNAMIC` (`0xFF00_0000..`), `CLONE_BASE`/`COMPILED_BASE` (`0xFE00_0000..0xFE40_0000`), and normal plugin indices (`0x00..=0xFD`). Registration never overwrites an existing entry in `Sfx::forms.sounds`: if a loaded `SOUN` record already occupies a preferred slot, the loaded record wins untouched and BulletSnap selects the next free ID in `0xFE7E_000A..0xFE7F_0000`. Registered sounds use reach `max(Far, 8192) * 1.25` and attenuation curve `[100, 80, 60, 40, 15]`, played via `ScaledSound` with per-band gain (`VeryClose` 1.0, `Close` 0.85, `Distance` 0.65, `Far` 0.45; `1.0` with `Close` folder within `8192` units when `DistancedBasedSnap = 0`) so snaps get 3D panning, reverb, volume sliders, and voice limits through the existing `Sfx` pipeline.
+
+## Wave 6D-10 Live Clean-Room Sound Playback & Stop Timing Baselines
+
+- **`PlaySound` / `PlaySound3D` / `IsSoundPlaying` / `StopSound` / `StopSoundAlt` timing:** at tick 0 (`t0(lp=0,bp=0,ok=0)`), `IsSoundPlaying` reads `0` for `rLoop` (`15511B`), `rBeep` (`174325` via `PlaySound3D`), and `rOk` (`014BF7`, where tick 0 ran `PlaySound rOk 0; StopSound rOk`); at +2 ticks (`t2(lp=0,bpAll=1,bpPC=1,bpDoc=0,ok=1)`), `rLoop` was already `lp=0` before `StopSound rLoop`, `rBeep` was active for omitted source (`bpAll=1`) and `Player` (`bpPC=1`) but not `DocMitchellREF` (`bpDoc=0`), and `rOk` still reported `ok=1`; `StopSoundAlt rBeep Player` returned `r=0` and left `IsSoundPlaying rBeep Player` at `aft=1` (`alt(r=0,aft=1)`), while `StopSound rLoop` left `lp` at `stopSame=0` [observed: Fallout: New Vegas 1.4.0.525 (040020D0) + xNVSE 6.4.9 + JIP LN NVSE 57.30 (5730) + JohnnyGuitarNVSE 528, 2026-11-25, `GSDocMitchellHouse` (`0x00103DF9`), 10 official base masters, read-only console probe `w6d10_33_sound_play_play3d_isplaying_and_stop_timing` (`tools/capture/nvse/catalogs/wave6d10_world_weather_water_map.json`): `PROBE|w6d10_33_sound_play_play3d_isplaying_and_stop_timing|t0(lp=0,bp=0,ok=0)|t2(lp=0,bpAll=1,bpPC=1,bpDoc=0,ok=1)|alt(r=0,aft=1)|stopSame=0`; zero DLL, PDB, or third-party source consulted].

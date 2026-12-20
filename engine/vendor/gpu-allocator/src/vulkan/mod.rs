@@ -834,19 +834,46 @@ impl Allocator {
             return Err(AllocationError::InvalidAllocationCreateDesc);
         }
 
+        if desc.location == MemoryLocation::CpuToGpu {
+            let candidates = cpu_to_gpu_memory_type_candidates(
+                self.memory_types
+                    .iter()
+                    .map(|mt| (mt.memory_type_index, mt.memory_properties)),
+                desc.requirements.memory_type_bits,
+            );
+            let mut heap_sizes = [0u64; 32];
+            for &idx in candidates.as_slice() {
+                heap_sizes[idx] = self.memory_heaps[self.memory_types[idx].heap_index].size;
+            }
+            let memory_types = &mut self.memory_types;
+            let device = &self.device;
+            let buffer_image_granularity = self.buffer_image_granularity;
+            let allocation_sizes = &self.allocation_sizes;
+            return try_allocate_in_order(
+                candidates.as_slice(),
+                size,
+                |idx| heap_sizes[idx],
+                |idx| {
+                    memory_types[idx].allocate(
+                        device,
+                        desc,
+                        buffer_image_granularity,
+                        #[cfg(feature = "std")]
+                        backtrace.clone(),
+                        allocation_sizes,
+                    )
+                },
+            );
+        }
+
         let mem_loc_preferred_bits = match desc.location {
             MemoryLocation::GpuOnly => vk::MemoryPropertyFlags::DEVICE_LOCAL,
-            MemoryLocation::CpuToGpu => {
-                vk::MemoryPropertyFlags::HOST_VISIBLE
-                    | vk::MemoryPropertyFlags::HOST_COHERENT
-                    | vk::MemoryPropertyFlags::DEVICE_LOCAL
-            }
             MemoryLocation::GpuToCpu => {
                 vk::MemoryPropertyFlags::HOST_VISIBLE
                     | vk::MemoryPropertyFlags::HOST_COHERENT
                     | vk::MemoryPropertyFlags::HOST_CACHED
             }
-            MemoryLocation::Unknown => vk::MemoryPropertyFlags::empty(),
+            MemoryLocation::CpuToGpu | MemoryLocation::Unknown => vk::MemoryPropertyFlags::empty(),
         };
         let mut memory_type_index_opt =
             self.find_memorytype_index(&desc.requirements, mem_loc_preferred_bits);
@@ -871,7 +898,7 @@ impl Allocator {
 
         //Do not try to create a block if the heap is smaller than the required size (avoids validation warnings).
         let memory_type = &mut self.memory_types[memory_type_index];
-        let allocation = if size > self.memory_heaps[memory_type.heap_index].size {
+        if size > self.memory_heaps[memory_type.heap_index].size {
             Err(AllocationError::OutOfMemory)
         } else {
             memory_type.allocate(
@@ -879,37 +906,9 @@ impl Allocator {
                 desc,
                 self.buffer_image_granularity,
                 #[cfg(feature = "std")]
-                backtrace.clone(),
+                backtrace,
                 &self.allocation_sizes,
             )
-        };
-
-        if desc.location == MemoryLocation::CpuToGpu {
-            if allocation.is_err() {
-                let mem_loc_preferred_bits =
-                    vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
-
-                let memory_type_index_opt =
-                    self.find_memorytype_index(&desc.requirements, mem_loc_preferred_bits);
-
-                let memory_type_index = match memory_type_index_opt {
-                    Some(x) => x as usize,
-                    None => return Err(AllocationError::NoCompatibleMemoryTypeFound),
-                };
-
-                self.memory_types[memory_type_index].allocate(
-                    &self.device,
-                    desc,
-                    self.buffer_image_granularity,
-                    #[cfg(feature = "std")]
-                    backtrace,
-                    &self.allocation_sizes,
-                )
-            } else {
-                allocation
-            }
-        } else {
-            allocation
         }
     }
 
@@ -1034,5 +1033,205 @@ impl Drop for Allocator {
                 }
             }
         }
+    }
+}
+
+/// Priority-ordered Vulkan memory type indices eligible for `MemoryLocation::CpuToGpu`.
+///
+/// Vulkan limits `memoryTypeCount` to `VK_MAX_MEMORY_TYPES` (32), so storing candidates
+/// inline avoids any heap allocation on the allocation hot path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CpuToGpuCandidates {
+    indices: [usize; 32],
+    len: usize,
+}
+
+impl CpuToGpuCandidates {
+    #[inline]
+    pub fn as_slice(&self) -> &[usize] {
+        &self.indices[..self.len]
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+}
+
+/// NVForever ReBAR staging eviction [design]: returns `CpuToGpu`-compatible memory type
+/// indices ordered by preference:
+/// 1. Write-combined system RAM (`HOST_VISIBLE | HOST_COHERENT`, without `DEVICE_LOCAL`
+///    or `HOST_CACHED`).
+/// 2. Any other non-`DEVICE_LOCAL` `HOST_VISIBLE | HOST_COHERENT` system RAM.
+/// 3. `DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT` (ReBAR/BAR fallback or UMA/iGPU).
+///
+/// Shared by `Allocator::allocate` and `wgpu-hal`'s resource-budget precheck so both
+/// inspect the exact same candidate order and fallback set.
+pub fn cpu_to_gpu_memory_type_candidates(
+    memory_types: impl IntoIterator<Item = (usize, vk::MemoryPropertyFlags)>,
+    memory_type_bits: u32,
+) -> CpuToGpuCandidates {
+    let required = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+    let invalid = vk::MemoryPropertyFlags::LAZILY_ALLOCATED | vk::MemoryPropertyFlags::PROTECTED;
+    let mut tier0 = [0usize; 32];
+    let mut tier0_len = 0usize;
+    let mut tier1 = [0usize; 32];
+    let mut tier1_len = 0usize;
+    let mut tier2 = [0usize; 32];
+    let mut tier2_len = 0usize;
+
+    for (index, props) in memory_types {
+        let Some(bit) = 1u32.checked_shl(index as u32) else {
+            continue;
+        };
+        if bit & memory_type_bits == 0
+            || !props.contains(required)
+            || props.intersects(invalid)
+        {
+            continue;
+        }
+        if !props.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL) {
+            if !props.contains(vk::MemoryPropertyFlags::HOST_CACHED) {
+                if tier0_len < tier0.len() {
+                    tier0[tier0_len] = index;
+                    tier0_len += 1;
+                }
+            } else if tier1_len < tier1.len() {
+                tier1[tier1_len] = index;
+                tier1_len += 1;
+            }
+        } else if tier2_len < tier2.len() {
+            tier2[tier2_len] = index;
+            tier2_len += 1;
+        }
+    }
+
+    let mut indices = [0usize; 32];
+    let mut len = 0usize;
+    for slice in [&tier0[..tier0_len], &tier1[..tier1_len], &tier2[..tier2_len]] {
+        for &idx in slice {
+            if len < indices.len() {
+                indices[len] = idx;
+                len += 1;
+            }
+        }
+    }
+    CpuToGpuCandidates { indices, len }
+}
+
+/// Walks `candidates` in priority order, applying the heap-size guard uniformly to every
+/// candidate before attempting allocation and falling through on allocation errors.
+#[doc(hidden)]
+pub fn try_allocate_in_order<T, F>(
+    candidates: &[usize],
+    size: u64,
+    heap_size: impl Fn(usize) -> u64,
+    mut try_alloc: F,
+) -> Result<T>
+where
+    F: FnMut(usize) -> Result<T>,
+{
+    if candidates.is_empty() {
+        return Err(AllocationError::NoCompatibleMemoryTypeFound);
+    }
+    let mut last_err = AllocationError::OutOfMemory;
+    for &memory_type_index in candidates {
+        // Do not try to create a block if the heap is smaller than the required size (avoids validation warnings).
+        if size > heap_size(memory_type_index) {
+            last_err = AllocationError::OutOfMemory;
+            continue;
+        }
+        match try_alloc(memory_type_index) {
+            Ok(allocation) => return Ok(allocation),
+            Err(err) => last_err = err,
+        }
+    }
+    Err(last_err)
+}
+
+#[cfg(test)]
+mod cpu_to_gpu_tests {
+    use super::*;
+
+    const HV_HC: vk::MemoryPropertyFlags = vk::MemoryPropertyFlags::from_raw(
+        vk::MemoryPropertyFlags::HOST_VISIBLE.as_raw()
+            | vk::MemoryPropertyFlags::HOST_COHERENT.as_raw(),
+    );
+    const HV_HC_CACHED: vk::MemoryPropertyFlags = vk::MemoryPropertyFlags::from_raw(
+        HV_HC.as_raw() | vk::MemoryPropertyFlags::HOST_CACHED.as_raw(),
+    );
+    const HV_HC_DEV: vk::MemoryPropertyFlags = vk::MemoryPropertyFlags::from_raw(
+        HV_HC.as_raw() | vk::MemoryPropertyFlags::DEVICE_LOCAL.as_raw(),
+    );
+
+    #[test]
+    fn prefers_wc_then_cached_then_device_local_and_filters_bits() {
+        let types = [
+            (0, vk::MemoryPropertyFlags::DEVICE_LOCAL),
+            (1, HV_HC_DEV),
+            (2, HV_HC_CACHED),
+            (3, HV_HC),
+            (4, HV_HC | vk::MemoryPropertyFlags::PROTECTED),
+        ];
+        let cands = cpu_to_gpu_memory_type_candidates(types, 0b1_1111);
+        assert_eq!(cands.as_slice(), &[3, 2, 1]);
+
+        // Restricting memory_type_bits to exclude type 3 falls directly to 2 then 1.
+        let masked = cpu_to_gpu_memory_type_candidates(types, 0b0_0111);
+        assert_eq!(masked.as_slice(), &[2, 1]);
+    }
+
+    #[test]
+    fn exhausted_shared_host_heap_falls_back_past_wc_and_cached_to_device_local() {
+        // Types 3 (WC) and 2 (cached) share host heap 0 (exhausted); type 1 is DEVICE_LOCAL heap 1.
+        let types = [(0, vk::MemoryPropertyFlags::DEVICE_LOCAL), (1, HV_HC_DEV), (2, HV_HC_CACHED), (3, HV_HC)];
+        let heaps = [/*type0*/ 8_000, /*type1*/ 4_000, /*type2*/ 2_000, /*type3*/ 2_000];
+        let cands = cpu_to_gpu_memory_type_candidates(types, 0b1111);
+        assert_eq!(cands.as_slice(), &[3, 2, 1]);
+
+        // Case 1: both host types fail OOM on exhausted host heap -> must reach type 1 (DEVICE_LOCAL).
+        let mut attempted = Vec::new();
+        let chosen = try_allocate_in_order(
+            cands.as_slice(),
+            1_024,
+            |i| heaps[i],
+            |i| {
+                attempted.push(i);
+                if i == 1 { Ok(i) } else { Err(AllocationError::OutOfMemory) }
+            },
+        )
+        .expect("should fall back to DEVICE_LOCAL type 1");
+        assert_eq!(chosen, 1);
+        assert_eq!(attempted, vec![3, 2, 1]);
+
+        // Case 2: heap-size guard skips types 3 and 2 without calling allocate() when size > host heap size.
+        let mut attempted_oversize = Vec::new();
+        let chosen_oversize = try_allocate_in_order(
+            cands.as_slice(),
+            3_000,
+            |i| heaps[i],
+            |i| {
+                attempted_oversize.push(i);
+                Ok(i)
+            },
+        )
+        .expect("should skip undersized host heap and allocate from type 1");
+        assert_eq!(chosen_oversize, 1);
+        assert_eq!(attempted_oversize, vec![1]);
+    }
+
+    #[test]
+    fn uma_all_device_local_selects_device_local_candidate() {
+        // UMA / iGPU where every host-coherent memory type is DEVICE_LOCAL.
+        let types = [
+            (0, vk::MemoryPropertyFlags::DEVICE_LOCAL),
+            (1, HV_HC_DEV),
+            (2, HV_HC_DEV | vk::MemoryPropertyFlags::HOST_CACHED),
+        ];
+        let cands = cpu_to_gpu_memory_type_candidates(types, 0b111);
+        assert_eq!(cands.as_slice(), &[1, 2]);
+        let chosen = try_allocate_in_order(cands.as_slice(), 512, |_| 16_000, Ok)
+            .expect("UMA should allocate on first DEVICE_LOCAL host-coherent type");
+        assert_eq!(chosen, 1);
     }
 }

@@ -17,8 +17,9 @@
 //!   5. after the ray leaves it (out of combat), for [`LINGER_SECONDS`] more, unless it
 //!      becomes the pick or a prompt comes up first, which ends the linger.
 //!   - Kept from before, not captured [hypothesis]: for [`HIT_SECONDS`] after the player
-//!     hits an actor, aimed at or not, prompt or not (now only while it is hurt). Never
-//!     for a dead actor [observed: hud_enemy5 b4].
+//!     hits an actor, aimed at or not, prompt or not (now only while it is hurt), counted
+//!     only while the game is played, not in a menu or a conversation [design, #7550;
+//!     [`Memory::age_hits`]]. Never for a dead actor [observed: hud_enemy5 b4].
 //!   - Never for an actor no longer here [design]: disabled, deleted or out of the
 //!     loaded cells ([`Case::gone`]), as a script's Disable or a load door leaves one the
 //!     bar held or the player hit. Behind a loading screen the bar forgets what it held
@@ -35,11 +36,12 @@
 //!   Health and DT values are displayed with their health bar" [documented: GECK wiki
 //!   Entry Point]: the actor's health, full health and DT (its armour's and its own,
 //!   `crate::combat::target_armor`) on a line of their own under its name,
-//!   "HP:250 DT:15.00" ([`TargetHealth::anatomy_line`]) [observed: the owner's screenshot
-//!   2026-10-24 of the original, a Deathclaw: "Deathclaw" under the bar, "HP:250
-//!   DT:15.00" under it, centred, in the same red and font].
+//!   "HP:250 DT:15.00" ([`TargetHealth::anatomy_line`]) [observed: screen-strings-observed.md,
+//!   "Gecko" over "HP:60 DT:0.00", `o40i_target5.049.gecko_3`], centred,
+//!   in the same red and font [observed: the place, colour and font on the owner's
+//!   screenshot 2026-10-24 of the original].
 
-use crate::combat::{ActorHit, Combat};
+use crate::combat::{ActorHit, Combat, CombatStats};
 use crate::phys::PhysState;
 use crate::player::Player;
 use crate::script::{with_world, ScriptState};
@@ -95,8 +97,8 @@ pub struct TargetHealth {
 
 impl TargetHealth {
     /// With Living Anatomy, the line under the name: "HP:<health> DT:<dt>", the health
-    /// whole and the DT to two places [observed: the original's "HP:250 DT:15.00", the
-    /// owner's screenshot 2026-10-24].
+    /// whole and the DT to two places [observed: screen-strings-observed.md, "HP:60
+    /// DT:0.00" under a gecko's name, `o40i_target5.049.gecko_3`].
     pub fn anatomy_line(&self) -> Option<String> {
         // The player's tweak adds the DR, whole [design: docs/design/tweaks.md].
         self.anatomy.map(|(h, dt)| match self.anatomy_dr {
@@ -141,6 +143,32 @@ pub enum Why {
     Aimed,
     /// The ray left it less than [`LINGER_SECONDS`] ago.
     Linger,
+}
+
+/// Whether `r` is in combat with the player: its combat target is the player's. On a
+/// co-op guest the host runs the fights (the guest's AI is off), so its word counts: the
+/// actor fights this guest's player, that is, its combat target there is the guest's
+/// stand-in (`Game::coop_vitals`) [design]. Empty outside co-op.
+pub fn fights_player(g: &fnv_game::Game, r: FormId) -> bool {
+    g.awareness.get(r).and_then(|a| a.combat_target()).is_some_and(|(t, _)| t == FormId::PLAYER_REF) || g.coop_vitals.get(&r).is_some_and(|v| v.fighting)
+}
+
+/// The bar and crosshair count combat with this player, including their stand-in,
+/// or the hostility verdict visible to this player (the host's when supplied).
+pub fn hostile_to_player(g: &mut fnv_game::Game, r: FormId) -> bool {
+    fights_player(g, r) || g.would_attack_player_in_view(r)
+}
+
+/// The player's hits a co-op guest relayed to the host (`CombatStats::relayed_on`) count as
+/// its hits on those actors, as `ActorHit`s of a hit applied here do: noted in `hit_ago`
+/// (seconds since the player hit each), the last of them returned.
+pub fn note_relayed_hits(stats: &mut CombatStats, hit_ago: &mut HashMap<u32, f32>) -> Option<u32> {
+    let mut latest = None;
+    for id in std::mem::take(&mut stats.relayed_on) {
+        hit_ago.insert(id.0, 0.0);
+        latest = Some(id.0);
+    }
+    latest
 }
 
 /// Whether, and why, an actor gets the bar (the module notes' rule, points 1-5).
@@ -227,13 +255,55 @@ impl Memory {
             *self = Memory::default();
         }
     }
+
+    /// The hit clocks after a frame of `dt` seconds in `state`: they run only while the
+    /// game is played, so a menu or a conversation stops them [design: [`Memory::enter`]'s
+    /// rule]. Under `--menu-pause living` the virtual clock runs on in every menu but the
+    /// pause menu (`crate::pause::MenuPause`), so a hit's [`HIT_SECONDS`] once ran out in
+    /// a conversation, where `--menu-pause original` kept it (#7550).
+    pub fn age_hits(&mut self, state: PlayState, dt: f32) {
+        if state != PlayState::Playing {
+            return;
+        }
+        for t in self.hit_ago.values_mut() {
+            *t += dt;
+        }
+        self.hit_ago.retain(|_, t| *t < HIT_SECONDS);
+    }
+}
+
+/// The actor the bar went to in a frame and why (#7550).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Selected {
+    pub form_id: u32,
+    pub why: Why,
+    /// Seconds since the player hit it, while [`HIT_SECONDS`] counts it.
+    pub since_hit: Option<f32>,
+}
+
+/// What the bar's choice did, frame by frame (#7550): the last frame's [`Selected`], and
+/// the work of building the [`candidates`] (with the fighters sorted by distance) when the
+/// first of them already gets the bar and the rest go unused. Written only in frames the
+/// choice is made (`Playing`, with a runtime); a menu leaves it as it was.
+#[derive(Resource, Debug, Clone, PartialEq, Default)]
+pub struct SelectionTrace {
+    /// The last frame's choice: `None` when no actor got the bar.
+    pub last: Option<Selected>,
+    /// Frames in which the choice was made.
+    pub frames: u32,
+    /// Times the candidate list was built.
+    pub builds: u32,
+    /// Of those, frames in which the first candidate (or VATS' chosen target) got the bar.
+    pub builds_first_won: u32,
+    /// Fighters in range sorted into those lists, in all.
+    pub fighters_sorted: u64,
 }
 
 pub struct HudTargetPlugin;
 
 impl Plugin for HudTargetPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<HudTarget>().init_resource::<AimHostile>().add_systems(Update, aim.in_set(PlaySet::Ui).before(crate::hud::HudSet));
+        app.init_resource::<HudTarget>().init_resource::<AimHostile>().init_resource::<SelectionTrace>().add_systems(Update, aim.in_set(PlaySet::Ui).before(crate::hud::HudSet));
     }
 }
 
@@ -249,7 +319,8 @@ fn aim(
     mut hits: MessageReader<ActorHit>,
     mut target: ResMut<HudTarget>,
     mut aim_hostile: ResMut<AimHostile>,
-    combat: Option<Res<Combat>>,
+    mut trace: ResMut<SelectionTrace>,
+    (combat, mut stats): (Option<Res<Combat>>, Option<ResMut<CombatStats>>),
     (pick, locks, tweaks, vats): (Option<Res<crate::activate::Target>>, Option<Res<crate::control::ControlLocks>>, Option<Res<crate::tweaks::TweakSettings>>, Option<Res<crate::vats_mode::VatsMode>>),
     mut memory: Local<Memory>,
 ) {
@@ -262,17 +333,19 @@ fn aim(
     let in_sight = vats.as_deref().and_then(|v| v.expected_damage());
     let dt = time.delta_secs();
     memory.enter(*state.get());
+    memory.age_hits(*state.get(), dt);
     let Memory { held, lingering, hit_ago } = &mut *memory;
-    for t in hit_ago.values_mut() {
-        *t += dt;
-    }
-    hit_ago.retain(|_, t| *t < HIT_SECONDS);
     let mut latest = None;
     for h in hits.read() {
         if h.by == Some(FormId::PLAYER_REF) {
             hit_ago.insert(h.form_id, 0.0);
             latest = Some(h.form_id);
         }
+    }
+    // A co-op guest's own hits are the host's to apply, so no hit of its own says so here:
+    // those it relayed count as the player's hits [design].
+    if let Some(id) = stats.as_deref_mut().and_then(|s| note_relayed_hits(s, hit_ago)) {
+        latest = Some(id);
     }
     if *state.get() != PlayState::Playing {
         aim_hostile.set_if_neq(AimHostile(false));
@@ -284,7 +357,9 @@ fn aim(
     let aimed = phys.and_then(|mut p| {
         let mut filter = p.player.as_ref().map_or_else(Filter::default, |c| Filter::excluding(c.key()));
         filter.exclude_layers.insert(layers::TRIGGER);
-        match p.world.queries().ray(eye, dir, AIM_RANGE, &filter)?.owner {
+        // A body the player's grab holds is not aimed at (#6943).
+        filter.exclude.extend(p.world.held_key());
+        match p.world.queries_for_ray(eye, dir, AIM_RANGE, &filter).ray(eye, dir, AIM_RANGE, &filter)?.owner {
             Owner::Actor { form_id, .. } => Some(form_id),
             _ => None,
         }
@@ -302,14 +377,13 @@ fn aim(
     let (found, foe, anatomy) = with_world(rt, &mut sim, |rt| {
         let foe = aimed.is_some_and(|a| {
             let (r, g) = (FormId(a), &mut rt.game);
-            let fighting = g.awareness.get(r).and_then(|x| x.combat_target()).is_some_and(|(t, _)| t == FormId::PLAYER_REF);
             // The player's tweak: an unseen (Invisibility, Chameleon) foe does not give
             // itself away [design: docs/design/tweaks.md].
             let cloaked = hide_cloaked && {
                 let av = |g: &mut fnv_game::Game, v: u16| fnv_game::functions::actor_value_capped(g, r, v);
                 av(g, fnv_game::detection::INVISIBILITY) >= 1.0 || av(g, fnv_game::detection::CHAMELEON) >= 1.0
             };
-            !cloaked && !g.is_dead(r) && (fighting || g.would_attack(r, FormId::PLAYER_REF))
+            !cloaked && !g.is_dead(r) && hostile_to_player(g, r)
         });
         // In order ([`candidates`]).
         let away = |at: Option<[f32; 3]>| at.map_or(f32::INFINITY, |p| ((p[0] - eye[0]).powi(2) + (p[1] - eye[1]).powi(2) + (p[2] - eye[2]).powi(2)).sqrt());
@@ -321,7 +395,14 @@ fn aim(
             .filter(|(id, a)| **id != FormId::PLAYER_REF && a.combat_target().is_some_and(|(t, _)| t == FormId::PLAYER_REF))
             .map(|(id, a)| (id.0, away(a.at)))
             .collect();
-        let found = chosen.into_iter().chain(candidates(aimed, hit_last, &fighters, kept.map(|h| h.0))).find_map(|id| {
+        // On a co-op guest: those the host says fight this player, from where this game has them.
+        let told: Vec<(u32, f32)> = rt.game.coop_vitals.iter().filter(|(id, v)| v.fighting && !fighters.iter().any(|f| f.0 == id.0)).map(|(id, _)| (id.0, away(rt.game.world.peek(*id).map(|s| s.pos)))).collect();
+        let fighters: Vec<(u32, f32)> = fighters.into_iter().chain(told).collect();
+        let order = candidates(aimed, hit_last, &fighters, kept.map(|h| h.0));
+        trace.builds += 1;
+        trace.fighters_sorted += fighters.iter().filter(|f| f.1 <= AIM_RANGE).count() as u64;
+        let first = chosen.or(order.first().copied());
+        let found = chosen.into_iter().chain(order).find_map(|id| {
             let r = FormId(id);
             let g = &mut rt.game;
             // [design, #2659] Keep the playback victim's empty bar until playback ends.
@@ -330,13 +411,13 @@ fn aim(
             }
             // Still here: enabled, not deleted, in a loaded cell.
             let gone = !(g.present(r) && g.cell_of(r).is_some_and(|c| g.loaded_cells.contains(&c)));
-            let fighting = g.awareness.get(r).and_then(|a| a.combat_target()).is_some_and(|(t, _)| t == FormId::PLAYER_REF);
+            let fighting = fights_player(g, r);
             let max = g.max_health(r);
             // The player's tweak counts a raised Health (Buffout and the like) in the
             // bar's whole [design: docs/design/tweaks.md].
             let max = if g.tweaks.buffed_health_bars { max + fnv_game::functions::actor_value_temporary(g, r, fnv_game::actor_values::HEALTH).max(0.0) } else { max };
             let health = fnv_game::functions::actor_health(g, r).unwrap_or(max);
-            let hostile = fighting || g.would_attack(r, FormId::PLAYER_REF);
+            let hostile = fighting || g.would_attack_player_in_view(r);
             let case = Case {
                 hurt: health < max,
                 dead: false,
@@ -352,8 +433,20 @@ fn aim(
             Some((id, if max > 0.0 { (health / max).clamp(0.0, 1.0) as f32 } else { 0.0 }, health as f32, hostile, why))
         });
         let anatomy = found.is_some() && rt.game.player_has_entry(fnv_game::perks::SEE_ENEMY_HEALTH);
+        if found.is_some_and(|f| Some(f.0) == first) {
+            trace.builds_first_won += 1;
+        }
         (found, foe, anatomy)
     });
+    trace.frames += 1;
+    let selected = found.map(|f| Selected { form_id: f.0, why: f.4, since_hit: hit_ago.get(&f.0).copied() });
+    if selected.map(|s| (s.form_id, s.why)) != trace.last.map(|s| (s.form_id, s.why)) {
+        match selected {
+            Some(s) => debug!("hud: enemy health on 0x{:08X} for {:?} (hit {:?} s ago)", s.form_id, s.why, s.since_hit),
+            None => debug!("hud: enemy health on no one"),
+        }
+    }
+    trace.last = selected;
     // The player's tweak keeps the crosshair its own colour [design: docs/design/tweaks.md].
     let foe = foe && !tweaks.as_ref().is_some_and(|t| t.no_red_crosshair);
     aim_hostile.set_if_neq(AimHostile(foe));
@@ -365,7 +458,7 @@ fn aim(
     let anatomy_dr = armor.map(|a| a.1).filter(|_| tweaks.as_ref().is_some_and(|t| t.living_anatomy_dr));
     *held = held_next(kept, found.map(|f| f.0), aimed);
     let now = found.map(|(form_id, health, hp, hostile, _)| {
-        let name = sim.ref_name(script.as_deref().and_then(|s| s.rt.as_ref()).map(|rt| &rt.game), form_id).unwrap_or_default().to_string();
+        let name = sim.ref_shown_name(script.as_deref().and_then(|s| s.rt.as_ref()).map(|rt| &rt.game), form_id).unwrap_or_default().to_string();
         // The share after the damage in sight: the health's full value is its figure over
         // its share.
         let after = in_sight.filter(|(a, d)| *a == form_id && *d > 0.0 && health > 0.0 && hp > 0.0).map(|(_, d)| ((hp - d) / (hp / health)).clamp(0.0, 1.0));
@@ -400,6 +493,10 @@ fn aim(
 }
 
 #[cfg(test)]
+#[path = "hud_target_app_tests.rs"]
+mod app_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -411,6 +508,108 @@ mod tests {
         assert_eq!(t(None).anatomy_line(), None);
         let with_dr = TargetHealth { anatomy_dr: Some(20.4), ..t(Some((250.0, 15.0))) };
         assert_eq!(with_dr.anatomy_line().as_deref(), Some("HP:250 DT:15.00 DR:20"), "the DR tweak");
+    }
+
+    /// A co-op guest's enemy health bar reads what the host told of an actor's Health
+    /// (`Game::coop_vitals`); the rules are the same as on the host and in single player
+    /// (this module's notes), the same functions.
+    mod on_a_guest {
+        use super::*;
+
+        const FOE: FormId = FormId(0x0010_0001);
+
+        /// The case the bar builds for `FOE` from the game's own readings (as `aim` does),
+        /// before the crosshair, pick and hits.
+        fn case_of(g: &mut fnv_game::Game) -> Case {
+            let max = g.max_health(FOE);
+            let health = fnv_game::functions::actor_health(g, FOE).unwrap_or(max);
+            Case { hurt: health < max, fighting: fights_player(g, FOE), ..Case::default() }
+        }
+
+        fn told(g: &mut fnv_game::Game, health: f32, fighting: bool) {
+            g.coop_vitals.insert(FOE, fnv_game::CoopVitals { health, full: 120.0, dt: 15.0, dr: 0.0, fighting });
+        }
+
+        #[test]
+        fn hurt_by_the_hosts_health_shows_and_full_health_hides() {
+            let mut s = ScriptState::over_no_plugins();
+            let g = &mut s.rt.as_mut().unwrap().game;
+            // Nothing told (the guest's own copy never took a hit): full, no bar, aimed at or not.
+            let c = case_of(g);
+            assert!(!c.hurt && !shown(&Case { aimed: true, ..c }));
+            // The host's word: 45 of 120. The meter follows it; under the ray it shows.
+            told(g, 45.0, false);
+            assert_eq!(g.max_health(FOE), 120.0);
+            assert_eq!(fnv_game::functions::actor_health(g, FOE).unwrap(), 45.0);
+            let c = case_of(g);
+            assert!(c.hurt && !c.fighting);
+            assert_eq!(why_shown(&Case { aimed: true, ..c }), Some(Why::Aimed));
+            assert!(!shown(&c), "out of combat, not under the ray: as on the host");
+            // Out of combat the pick hides it, as on the host.
+            assert!(!shown(&Case { aimed: true, picked: true, ..c }));
+            // Healed: the host says so, and the bar is gone.
+            g.coop_vitals.remove(&FOE);
+            assert!(!shown(&Case { aimed: true, ..case_of(g) }));
+            // At its full value told: not hurt.
+            told(g, 120.0, true);
+            assert!(!shown(&Case { aimed: true, ..case_of(g) }), "never at full health");
+        }
+
+        #[test]
+        fn in_combat_with_the_stand_in_is_in_combat_with_the_player() {
+            let mut s = ScriptState::over_no_plugins();
+            let g = &mut s.rt.as_mut().unwrap().game;
+            told(g, 60.0, true);
+            let c = case_of(g);
+            assert!(c.fighting);
+            assert_eq!(why_shown(&c), Some(Why::Fighting), "hurt and fighting: shown, aimed at or not, picked or not");
+            assert_eq!(why_shown(&Case { picked: true, prompt: true, ..c }), Some(Why::Fighting));
+            // It is a candidate by its distance, like any fighter.
+            assert_eq!(candidates(None, None, &[(FOE.0, 300.0)], None), vec![FOE.0]);
+            // Out of that fight, only the rest of the rules show it.
+            told(g, 60.0, false);
+            assert!(!shown(&case_of(g)));
+            // Healthy and fighting: still no bar.
+            told(g, 120.0, true);
+            assert!(!shown(&case_of(g)));
+        }
+
+        #[test]
+        fn the_guests_own_hit_shows_it_for_the_hit_time() {
+            let mut stats = CombatStats::default();
+            let mut hit_ago: HashMap<u32, f32> = HashMap::new();
+            assert_eq!(note_relayed_hits(&mut stats, &mut hit_ago), None, "no hit: nothing");
+            stats.relayed_on = vec![FormId(0x20), FOE];
+            assert_eq!(note_relayed_hits(&mut stats, &mut hit_ago), Some(FOE.0), "the last one is the one the player hit last");
+            assert!(stats.relayed_on.is_empty(), "taken once");
+            assert_eq!(hit_ago.get(&FOE.0), Some(&0.0));
+            let mut s = ScriptState::over_no_plugins();
+            let g = &mut s.rt.as_mut().unwrap().game;
+            // Hurt by the host's word and hit by this player: shown though out of combat, off the ray.
+            told(g, 45.0, false);
+            let hit = Case { since_hit: hit_ago.get(&FOE.0).copied(), ..case_of(g) };
+            assert_eq!(why_shown(&hit), Some(Why::Hit));
+            assert!(!shown(&Case { since_hit: Some(HIT_SECONDS), ..hit }), "not after the hit's time");
+            // A hit on one the host has not hurt (a miss it refused, a shield): no bar.
+            g.coop_vitals.remove(&FOE);
+            assert!(!shown(&Case { since_hit: Some(0.0), ..case_of(g) }));
+        }
+
+        #[test]
+        fn the_hosts_word_on_hostility_colours_the_bar() {
+            let mut s = ScriptState::over_no_plugins();
+            let g = &mut s.rt.as_mut().unwrap().game;
+            g.coop_guest = true;
+            g.coop_verdicts.insert(FOE);
+            assert!(!hostile_to_player(g, FOE));
+            g.coop_hostile.insert(FOE);
+            assert!(hostile_to_player(g, FOE));
+            g.coop_hostile.clear();
+            told(g, 60.0, false);
+            assert!(!hostile_to_player(g, FOE), "hurt alone does not override a neutral verdict");
+            told(g, 60.0, true);
+            assert!(hostile_to_player(g, FOE), "fighting this guest's player");
+        }
     }
 
     /// A hurt actor out of combat: nothing picked, no prompt, not hit, not held.

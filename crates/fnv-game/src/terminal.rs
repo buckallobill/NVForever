@@ -5,7 +5,7 @@
 //! [`crate::hacking`].
 
 use crate::combat::setting;
-use crate::data::{terminal_flag, TerminalDef};
+use crate::data::terminal_flag;
 use crate::functions::actor::actor_value_capped;
 use crate::game::{Game, RunCtx};
 use crate::hacking::{self, Difficulty, Refusal, Settings};
@@ -47,6 +47,15 @@ pub struct Terminals {
     /// Terminals opened at their menu this session: the Show Use Password tweak's prompt
     /// stops once one has been opened with its note [design: docs/design/tweaks.md]. Not saved.
     pub opened: std::collections::BTreeSet<FormId>,
+    /// Session-only `SetPasswordNote` overrides by `TERM` base form (`None`: cleared).
+    /// Carried across same-run loads via `Game::take_session` / `put_session`, not saved
+    /// [observed: Fallout: New Vegas 1.4.0.525 + xNVSE 6.4.9 + JIP LN 57.30, 2026-11-24,
+    /// 10 official base masters, `GSDocMitchellHouse` (`0x00103DF9`), isolated clean-room
+    /// save/reload probe `w4f_07_set_password_note` (`SetPasswordNote 0x000151DA
+    /// 0x0001F47D`): baseline `00000000`, mutated `000151DA`, same-process
+    /// baseline/mutated reload `000151DA`, fresh-process with/without `.nvse` `00000000`;
+    /// zero DLL/PDB/source consulted].
+    pub password_notes: BTreeMap<FormId, Option<FormId>>,
 }
 
 /// What activating a terminal does.
@@ -65,10 +74,25 @@ pub fn science(g: &mut Game) -> f32 {
     actor_value_capped(g, FormId::PLAYER_REF, crate::actor_values::SCIENCE) as f32
 }
 
-/// Whether the player holds the terminal's password note: among their notes, or carried
-/// as an item.
-pub fn has_password(g: &mut Game, t: &TerminalDef) -> bool {
-    let Some(note) = t.password_note else { return false };
+/// Password note for terminal base `base`: session `SetPasswordNote` override first
+/// (`None` when cleared), else the authored `TERM PNAM`. Returns `None` for non-terminals.
+pub fn password_note(g: &Game, base: FormId) -> Option<FormId> {
+    let t = g.data.terminals.get(&base)?;
+    g.terminals.password_notes.get(&base).copied().unwrap_or(t.password_note)
+}
+
+/// `SetPasswordNote [note] [terminal]`: override `base`'s password note for the session
+/// when `base` is a `TERM` record (`None` clears it); ignored for non-terminals.
+pub fn set_password_note(g: &mut Game, base: FormId, note: Option<FormId>) {
+    if g.data.terminals.contains_key(&base) {
+        g.terminals.password_notes.insert(base, note);
+    }
+}
+
+/// Whether the player holds terminal base `base`'s password note (including session
+/// `SetPasswordNote` overrides): among their notes, or carried as an item.
+pub fn has_password(g: &mut Game, base: FormId) -> bool {
+    let Some(note) = password_note(g, base) else { return false };
     g.player.notes.contains(&note) || g.world.item_count(FormId::PLAYER_REF, note).is_ok_and(|n| n > 0)
 }
 
@@ -89,7 +113,7 @@ pub fn still_locked(g: &mut Game, reference: FormId, base: FormId) -> Option<Dif
     // [hypothesis, hacking.md §6] The password note opens a terminal without hacking,
     // even one locked out (GECK wiki Lock: the note keeps access); it is checked first.
     let hacked = g.terminals.access.get(&reference) == Some(&Access::Hacked);
-    let with_note = has_password(g, t);
+    let with_note = has_password(g, base);
     if unlocked || hacked || with_note {
         // The player's tweak: the password earns a share of the hack's experience,
         // once (the terminal counts as hacked after) [design: docs/design/tweaks.md].
@@ -123,7 +147,7 @@ pub fn opens_by_password(g: &mut Game, reference: FormId, base: FormId) -> bool 
     if script.is_some_and(|l| !l.locked) || (script.is_none() && t.has(terminal_flag::UNLOCKED)) || g.terminals.access.get(&reference) == Some(&Access::Hacked) {
         return false;
     }
-    has_password(g, t)
+    has_password(g, base)
 }
 
 /// What activating the terminal reference `reference` of base `base` does, for a player
@@ -149,6 +173,7 @@ pub fn opening(g: &mut Game, reference: FormId, base: FormId, sci: f32) -> Optio
     // The player's tweak: Science well over the lock skips the game [design: docs/design/tweaks.md].
     if g.tweaks.auto_unlock_terminals && hacking::Difficulty::lock_level(difficulty, &s).is_some_and(|needed| sci >= needed + g.tweaks.auto_unlock_margin) {
         tracing::info!("terminal: {reference} opened without the hacking game (Science {sci}, tweak)");
+        g.terminals.opened.insert(reference);
         return Some(Opening::Menu);
     }
     let asked = if g.tweaks.hack_terminals_without_skill { sci.max(100.0) } else { sci };
@@ -158,15 +183,15 @@ pub fn opening(g: &mut Game, reference: FormId, base: FormId, sci: f32) -> Optio
     })
 }
 
-/// `Lock level` on a terminal: locked, at `level` (above 5: 5, Requires Key); level 0
-/// keeps the level it had [documented: GECK wiki Lock, "Lock 0 ... will lock it but NOT
-/// change the lock level"; observed, function probes `fp3_terminal` 2026-10-17: `Lock 50`
-/// on an Easy terminal gave GetLocked 2 and GetLockLevel 5]. A terminal hacked before
-/// keeps its access, one locked out stays so [documented: GECK wiki Lock]: [`opening`]
-/// checks those before the level.
+/// `Lock level` on a terminal: locked at `level.clamp(0, 5)` (0 Very Easy ... 4 Very
+/// Hard, 5 Requires Key); `Lock 0` sets level 0 (Very Easy), not the prior difficulty
+/// [observed: 2026-11-25, FNV 1.4.0.525 + JIP LN 57.30,
+/// w6d9_25_terminal_lock_unlock_level_password_and_lockedout: tl=1|0(1,1)|50(2,5)|u(0,-1)|z(1,0);
+/// w6d9p3_25_terminal_lock_levels: l1(1,1)|l4(1,4)|l5(2,5)|l50(2,5)|l0(1,0)]. A terminal
+/// hacked before keeps its access, one locked out stays so [documented: GECK wiki Lock]:
+/// [`opening`] checks those before the level.
 pub fn lock(g: &mut Game, reference: FormId, level: i32) {
-    let had = lock_level(g, reference);
-    let level = if level > 0 { level.min(5) } else { had.max(0) };
+    let level = level.clamp(0, 5);
     g.terminals.script_locks.insert(reference, ScriptLock { locked: true, level });
 }
 
@@ -177,15 +202,24 @@ pub fn unlock(g: &mut Game, reference: FormId) {
 }
 
 /// GetLocked of a terminal reference in a loaded cell: 0 for an Unlocked terminal (no lock
-/// data) or one a script unlocked, 2 for one a script locked or the player locked out,
-/// else 1, also once hacked [documented: GECK wiki GetLocked, "Does not change state when
-/// hacked"; observed, `fp3_terminal`: an Easy terminal read 1, 2 after Lock 50, 0 after
-/// Unlock]. The caller answers 0 for a terminal whose cell is not loaded [observed: the
-/// same terminal read 0 from another cell].
+/// data) or one a script unlocked, 1 for difficulty 0..=4 (Very Easy..Very Hard, even when
+/// set via `Lock`), and 2 when locked out or at level 5 (Requires Key, e.g. `Lock 5` /
+/// `Lock 50`) [documented: GECK wiki GetLocked; observed: `fp3_terminal` (`Lock 50` -> 2,
+/// level 5); 2026-11-25, FNV 1.4.0.525 + JIP LN 57.30, w6d9p3_25_terminal_lock_levels:
+/// l1(1,1)|l4(1,4)|l5(2,5)|l50(2,5)|l0(1,0)]. The caller answers 0 for a terminal whose
+/// cell is not loaded [observed: the same terminal read 0 from another cell].
 pub fn locked(g: &Game, reference: FormId) -> u8 {
+    let locked_out = g.terminals.access.get(&reference) == Some(&Access::LockedOut);
     match g.terminals.script_locks.get(&reference) {
-        Some(l) => 2 * l.locked as u8,
-        None if g.terminals.access.get(&reference) == Some(&Access::LockedOut) => 2,
+        Some(l) if !l.locked => 0,
+        Some(l) => {
+            if locked_out || l.level >= 5 {
+                2
+            } else {
+                1
+            }
+        }
+        None if locked_out => 2,
         None => {
             let base = crate::functions::base_of(g, reference);
             let unlocked = base.and_then(|b| g.data.terminals.get(&b)).is_none_or(|t| t.has(terminal_flag::UNLOCKED));
@@ -368,3 +402,7 @@ mod tests {
         assert_eq!(server_text(9), "-Server 10-");
     }
 }
+
+#[cfg(test)]
+#[path = "w6d9_terminal_lock_tests.rs"]
+mod w6d9_terminal_lock_tests;

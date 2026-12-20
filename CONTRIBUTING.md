@@ -9,7 +9,8 @@ breaks them can't be merged, however good it is.
 
 - **Report bugs and differences from the original** with the
   [issue forms](https://github.com/LootJunkieAzza/NVForever/issues/new/choose). Never
-  attach game files. Crash logs from `Documents\My Games\NVForever\logs` are fine.
+  attach game files. Crash logs from `Documents\My Games\NVForever\logs` are fine. Say which build you ran (Stable or Nightly, and the version line from the pause
+  menu or launcher).
   Report security problems privately instead: see [SECURITY.md](SECURITY.md).
 - **Fix something or build something.** [docs/status.md](docs/status.md) says what is
   built and what is partly built, and the open issues say what is left. Every pull
@@ -32,8 +33,13 @@ These come from [LEGAL.md](LEGAL.md), which has the full reasoning.
 3. **Write it down first.** Formats and behaviour are described in plain language in
    `docs/spec-notes/`, and then the code is written from those notes. Tag every factual
    claim in a note:
-   - `[documented]`: from a public source. Cite the page or file.
-   - `[observed]`: measured on your own install or in the running original game. Say how.
+   - `[documented]`: from a public source. Cite the page or file. For a mod or plugin,
+     give its page (Nexus or other), the version, and quote the text (readme, INI comment,
+     changelog) the fact comes from.
+   - `[observed]`: measured on your own install or in the running original game. Say how:
+     the date, the game and extender versions, the start point and the steps. A claim
+     from a probe names a **committed** probe (in a `tools/capture` catalog or in the same
+     pull request) whose printed output contains the values quoted.
    - `[hypothesis]`: not yet verified.
 
    Never invent offsets, opcodes or field meanings. A `[hypothesis]` tag is fine. A guess
@@ -44,10 +50,13 @@ These come from [LEGAL.md](LEGAL.md), which has the full reasoning.
      debug symbols and translated decompiled code.
    - **niftools `nif.xml`** and **xEdit's definitions**: read them as documentation. Don't
      generate code from them.
-5. **Don't transcribe the original's text.** Words the game shows that are not in its
-   data files (built-in labels, a terminal's header) are not copied from the screen or
-   the program. Read them from the load order when it has them; otherwise write
-   NVForever's own wording.
+5. **Take the original's text from the screen, never from the program.** Words the game
+   shows that are not in its data files (built-in labels, a terminal's header) are read
+   from the load order when it has them. Otherwise a word seen on the original's screen
+   in the running game may be used, tagged `[observed: …]` with where it was seen and
+   checked in game; or write NVForever's own wording. Never pull text out of
+   `FalloutNV.exe` or another game binary (strings tools, hex editors, disassemblers,
+   memory dumps) or dump the built-in game-setting values in bulk (LEGAL.md).
 6. **Commit no game data.** That means no `.esm`/`.esp`/`.bsa`, meshes, textures, audio,
    saves or executables, and no screenshots or frames rendered from game data. Goldens,
    dumps and captures made from your copy stay in a private folder outside the
@@ -57,6 +66,23 @@ These come from [LEGAL.md](LEGAL.md), which has the full reasoning.
 7. **Don't write into the game.** The NVForever program never writes into the game folder
    or `Documents\My Games\FalloutNV`. See
    [docs/design/install-layout.md](docs/design/install-layout.md).
+8. **Refer to the game's data; don't copy its content** (owner decision 2026-12-07,
+   #6538). Naming a record by FormID or EditorID, and code that acts on a vanilla record
+   the way the original engine does, are fine. Copying what a record holds is not, in
+   code, tests, docs, smoke expectations or commit messages: script source (whole or
+   shortened), dialogue, message, book, note and quest-objective text, or a record's
+   field values. Describe the behaviour in your own words and cite the record; one short
+   citation that says *which* record (its id, or a few words of its text to find it) is
+   fine. Tests use synthetic scripts, strings and values with made-up names.
+9. **The engine adds no game content** (#6538). Ask: *would the original engine do this
+   with this data?* If yes, it belongs in the engine, and so do options that change how
+   the engine runs (the Stewie's Tweaks-style settings). If it adds something the game
+   doesn't have, such as a new perk, item, minigame or quest, it is content: it goes in a
+   code mod, which registers its own records and carries its logic
+   ([docs/design/code-mods.md](docs/design/code-mods.md); NVForever's own content is a
+   first-party code mod, #6540), never hard-coded in the engine.
+10. **Say how an `[observed: FalloutNV.esm …]` fact was read**: the tool (`fnvtool`, the
+   G.E.C.K., xEdit) and the record, so a reviewer can check it on their own copy.
 
 ### The parity lab
 
@@ -78,11 +104,18 @@ people building the same thing:
   for your topic. A draft pull request means the work is under way. An issue labelled
   `in progress` has been claimed.
 - **Claim it.** Comment on the issue that you are taking it (or open one first, if there
-  is none). The maintainer labels it `in progress`. Issues labelled `help wanted` or
+  is none). Open the issue when you start the work, not when the pull request is ready:
+  it is how others learn the work is taken, and how the maintainer can say early whether
+  it is wanted. The maintainer labels it `in progress`. Issues labelled `help wanted` or
   `good first issue` are free to take.
 - **Open your pull request early, as a draft**, once you have a first commit, and mark it
   ready for review when it is done. If you stop, say so on the issue so someone else can
   pick it up.
+- **Graphics work has a board**: the
+  [graphics board](https://github.com/users/LootJunkieAzza/projects/2) shows which rendering
+  issues are free (Ready), taken (In progress) or waiting on something. Anyone can read it.
+  Take one by commenting on the issue, after checking that nobody else has: a card can lag
+  behind. Without write access, say in the comment that the card needs moving.
 
 ## Making a change
 
@@ -94,14 +127,18 @@ people building the same thing:
    cargo test --workspace --release --locked
    cargo clippy --workspace --all-targets --release --locked -- -D warnings
    (cd engine && cargo test --release --locked)
+   (cd engine && cargo test --release --locked -p nvforever --lib)
+   (cd engine && cargo test --release --locked -p nvf-play --lib --features nvf-play/test-support,nvf-play/report-test-support,nvf-play/test-fixtures,nvf-play/dev-aids,nvf-assets/test-support)
    (cd engine && cargo clippy --release --locked --all-targets -- -D warnings)
    cargo deny check licenses advisories bans sources
    cargo deny --manifest-path engine/Cargo.toml check licenses advisories bans sources
+   python -m unittest discover -s tools/codemod_wasm
    python -m unittest discover -s parity-lab/tests
    python -m unittest discover -s tools/capture/tests
    python -m unittest discover -s tools/smoke/tests
    python -m unittest discover -s tools/stress/tests
    python -m unittest discover -s tools/profile/tests
+   python -m unittest discover -s tools/codemods/tests
    python -m unittest discover -s tools/release/tests
    ```
 
@@ -131,16 +168,31 @@ people building the same thing:
    The template's **clean-room checklist is required**: a pull request is not merged until
    all six items are in its description and ticked. Tick only what is true. Where a
    constant or behaviour has no cited source or observation in the original game, tag it
-   `[hypothesis]` or `[design]` in the notes and list it in the description, as the
-   template says.
+   `[hypothesis]` or `[design]` in the notes and list it in the description; item 4 then
+   holds and is ticked (owner decision 2026-11-22, #3491). Items 1 and 4 also cover rules 8-10:
+   a pull request that copies game content or adds content to the engine is not merged
+   until it is moved out, and once it is, it is squash-merged so the copy is not in
+   `main`'s history (#6538).
+
+   **When CI fails on something your change does not touch** (a lost runner, a test of
+   another system), don't push an empty commit to run it again: that starts a whole new
+   run and hides the failure. Re-run only the failed jobs: **Re-run failed jobs** on the
+   run's page, or `gh run rerun <run id> --failed` (this needs write access; without it,
+   ask in the pull request). Then open an issue (or comment on an open one) naming the
+   test and linking the run, so the flaky test gets fixed instead of retried (#7906).
 
 ### What a good pull request looks like
 
 - **One topic per pull request.** A fix and an unrelated clean-up go in separate pull
-  requests.
+  requests, and so do two unrelated behaviours of the same extender or system. A pull
+  request that bundles several is asked to split.
 - **Tests.** A new behaviour comes with a test. A user-visible feature that needs the
-  game to check comes with a `[[scenario]]` in `tools/smoke/scenarios.toml`. Never loosen
+  game to check comes with a `[[scenario]]` in a file of its own in `tools/smoke/scenarios/`
+  (its [README](tools/smoke/scenarios/README.md) says how to name it). Never loosen
   an expectation to make a run pass. Mark it `known_failing` with the reason instead.
+- **A branch from before the smoke scenarios were split** (#7965) that still adds to
+  `tools/smoke/scenarios.toml`: after merging main, `python tools/smoke migrate` moves its
+  scenarios into `tools/smoke/scenarios/` and deletes the old file; then `git add -A tools/smoke`.
 - **Follow the surrounding code**: naming, comment density and idiom. Code must pass
   clippy with no warnings.
 - **Dependencies.** A new crate needs an entry in
@@ -154,7 +206,7 @@ people building the same thing:
 Much of NVForever is written with AI coding assistants, so AI-assisted contributions are
 welcome. You are still responsible for every line. Check that the result follows the
 clean-room rules, and never give an assistant leaked or decompiled code as input.
-[CLAUDE.md](CLAUDE.md) holds the standing instructions the project's own sessions follow,
+[AGENTS.md](AGENTS.md) holds the standing instructions the project's own sessions follow,
 and it is a good brief for any assistant.
 
 ### A row of the settings page

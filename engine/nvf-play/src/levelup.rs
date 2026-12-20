@@ -20,7 +20,8 @@
 //!   the chosen perk), R resets, A is Continue / Done, E is Back [documented: the menu's
 //!   `_PCButton_R`, `_PCButton_A`, `_PCButton_E`]. The pointer chooses the row it is on;
 //!   a click on "+" or "−" raises or lowers that row, on a perk takes it; Reset,
-//!   Continue / Done, Back and the scroll arrows are clickable.
+//!   Continue / Done, Back and the scroll arrows are clickable. A description longer than
+//!   its box is cut off there and scrolls: the wheel over it, or its arrows.
 //! - Test aid `NVF_PLAY_TEST_LEVELUP=<seconds>:<op>[,...]` (on the aids' clock):
 //!   `advance` (as `advlevel`), `open` (the menu for the level the player has),
 //!   `raise:<skill>[:<times>]`, `lower:<skill>`, `pick:<perk>`, `reset`, `continue` /
@@ -39,6 +40,7 @@ use bevy::image::CompressedImageFormatSupport;
 use bevy::input::keyboard::KeyboardInput;
 use bevy::input::mouse::{MouseScrollUnit, MouseWheel};
 use bevy::prelude::*;
+use bevy::window::PrimaryWindow;
 use crate::ui_pointer::PointerState;
 use fnv_game::game::menus;
 use fnv_game::levelup as rules;
@@ -64,7 +66,10 @@ pub struct LevelUpMenu {
     dirty: bool,
     /// Done was pressed; the runtime closes the menu after this frame's scripts.
     answered: bool,
-    kit: Option<chargen::draw::Kit>,
+    kit: crate::interface::Kept<chargen::draw::Kit>,
+    /// How many lines the description reaches past its box, as last drawn, and the row
+    /// it was drawn for (#7553).
+    text_most: Option<model::TextReach>,
 }
 
 impl LevelUpMenu {
@@ -110,6 +115,8 @@ enum Op {
     Step(i32),
     Select(usize),
     Scroll(i32),
+    /// Scroll the description by lines.
+    ScrollText(i32),
     /// Raise or lower a row (the chosen one when `None`).
     Raise(Option<usize>),
     Lower(Option<usize>),
@@ -188,6 +195,8 @@ fn sync(mut st: ResMut<LevelUpMenu>, script: Option<ResMut<ScriptState>>, sim: O
     }
     st.dirty = true;
     st.answered = false;
+    // Another menu's texts: nothing of them is measured yet.
+    st.text_most = None;
     if !open {
         st.open = None;
         with_game(&mut script, &mut sim, |g| g.showoff.b5.levelup = Default::default());
@@ -314,15 +323,13 @@ fn input(
         for right in crate::pad::sideways(&typed, &keys) {
             ops.push((if right { Op::Raise(None) } else { Op::Lower(None) }, "key"));
         }
-        // The player's tweak: on the skills page the wheel raises and lowers the chosen
-        // skill (the one under the pointer) instead of scrolling [design: docs/design/tweaks.md].
-        let wheel_sets = tweaks.as_ref().is_some_and(|t| t.levelup_wheel) && st.open.as_ref().is_some_and(|m| m.page == model::Page::Skills);
-        if wheel.abs() >= 1.0 && wheel_sets {
-            for _ in 0..wheel.abs().round() as i32 {
-                ops.push((if wheel > 0.0 { Op::Raise(None) } else { Op::Lower(None) }, "wheel"));
-            }
-        } else if wheel.abs() >= 1.0 {
-            ops.push((Op::Scroll(-wheel.round() as i32), "wheel"));
+        // The player's tweak: on the skills page the wheel raises and lowers the hovered
+        // (or chosen) skill instead of scrolling [design: docs/design/tweaks.md].
+        let wheel_sets = tweaks.as_ref().is_some_and(|t| t.levelup_wheel);
+        let on_skills = st.open.as_ref().is_some_and(|m| m.page == model::Page::Skills);
+        let hovered_part = st.open.as_ref().and_then(|m| m.hover);
+        for op in levelup_wheel_ops(wheel, wheel_sets, on_skills, hovered_part) {
+            ops.push((op, "wheel"));
         }
         for (i, r) in &rows {
             match i {
@@ -338,6 +345,9 @@ fn input(
             hover = Some((*p, *i != PointerState::None));
             if *i == PointerState::Pressed {
                 let op = match *p {
+                    Part::Text => continue,
+                    Part::TextUp => Op::ScrollText(-1),
+                    Part::TextDown => Op::ScrollText(1),
                     Part::Reset => Op::Reset,
                     Part::Continue => Op::Continue,
                     Part::Back => Op::Back,
@@ -372,6 +382,29 @@ fn input(
     }
 }
 
+/// Mouse wheel operations on the level-up menu: when `levelup_wheel` is enabled on the
+/// Skills page, wheel up raises and wheel down lowers the hovered arrow's row (or the
+/// selected row); otherwise scrolls as usual [design; Stewie's Tweaks 9.65 public changelog].
+fn levelup_wheel_ops(wheel: f32, levelup_wheel: bool, on_skills: bool, hover: Option<Part>) -> Vec<Op> {
+    if wheel.abs() < 1.0 {
+        return Vec::new();
+    }
+    // Over the description (or its bar) the wheel scrolls the text.
+    if matches!(hover, Some(Part::Text | Part::TextUp | Part::TextDown)) {
+        return vec![Op::ScrollText(-wheel.round() as i32)];
+    }
+    if levelup_wheel && on_skills {
+        let target = match hover {
+            Some(Part::Plus(r) | Part::Minus(r)) => Some(r),
+            _ => None,
+        };
+        let op = if wheel > 0.0 { Op::Raise(target) } else { Op::Lower(target) };
+        vec![op; wheel.abs().round() as usize]
+    } else {
+        vec![Op::Scroll(-wheel.round() as i32)]
+    }
+}
+
 /// Apply one change; the sound it makes.
 fn apply(st: &mut LevelUpMenu, script: &mut ScriptState, sim: &mut SimState, op: Op, how: &str) -> Option<UiEvent> {
     match op {
@@ -393,6 +426,7 @@ fn apply(st: &mut LevelUpMenu, script: &mut ScriptState, sim: &mut SimState, op:
         st.dirty = true;
         return Some(press_continue(st, script, sim, how));
     }
+    let last_reach = st.text_most;
     let m = st.open.as_mut()?;
     let before = m.clone();
     let mut event = None;
@@ -410,6 +444,10 @@ fn apply(st: &mut LevelUpMenu, script: &mut ScriptState, sim: &mut SimState, op:
         Op::Step(by) => m.step(by),
         Op::Select(i) => m.select(i),
         Op::Scroll(by) => m.scroll_by(by),
+        Op::ScrollText(by) => {
+            let most = m.reach(last_reach);
+            m.scroll_text(by, most)
+        }
         Op::Raise(row) | Op::Lower(row) if m.page == Page::Skills => {
             let up = matches!(op, Op::Raise(_));
             let i = row.unwrap_or(m.selected);
@@ -544,11 +582,23 @@ fn draw_menu(
     mut images: ResMut<Assets<Image>>,
     formats: Option<Res<CompressedImageFormatSupport>>,
     glyphs: Res<crate::pad::PadGlyphs>,
+    (windows, safe): (Query<&Window, With<PrimaryWindow>>, Option<Res<crate::touch_safe_area::SafeInsets>>),
+    mut last_frame: Local<Option<crate::chargen::FrameKey>>,
 ) {
+    let view_px = windows.single().map_or(Vec2::new(1280.0, 720.0), |w| Vec2::new(w.width(), w.height()));
+    let safe_insets = safe.as_deref().copied().unwrap_or_default();
+    // The view's pixels too: the whole-pixel lines (`crate::interface::line`) and the Sharp
+    // drawings are made for them, and a new resolution of the same logical size (another
+    // monitor's scaling) keeps the rest.
+    let frame_key = (view_px, safe_insets, crate::interface::unit_scale(), crate::interface::view_px());
+    if st.open.is_some() && *last_frame != Some(frame_key) {
+        st.dirty = true;
+    }
     if !st.dirty {
         return;
     }
     st.dirty = false;
+    *last_frame = Some(frame_key);
     for e in &roots {
         commands.entity(e).despawn();
     }
@@ -559,9 +609,10 @@ fn draw_menu(
     let Some(view) = st.open.as_ref().and_then(|m| with_game(&mut script, &mut sim, |g| m.view(g))) else { return };
     let bc = crate::interface::bc_supported(formats.as_deref());
     let st = st.into_inner();
-    let kit = st.kit.get_or_insert_with(|| chargen::draw::Kit::load(data.as_deref(), &mut images, bc));
+    let kit = st.kit.get_or_make(|| chargen::draw::Kit::load(data.as_deref(), &mut images, bc));
     let mut c = chargen::draw::Ctx { kit, data: data.as_deref(), images: &mut images, bc, glyphs: &glyphs };
-    let root = Node {
+    let fit = crate::interface::fit_centered_box(frame_key.2, view_px, safe_insets, 1088.0, 840.0);
+    let mut root = Node {
         position_type: PositionType::Absolute,
         width: Val::Percent(100.0),
         height: Val::Percent(100.0),
@@ -569,12 +620,87 @@ fn draw_menu(
         align_items: AlignItems::Center,
         ..default()
     };
-    commands.spawn((root, GlobalZIndex(crate::interface::TOP_MENU_Z), crate::interface::top_menu_backing(), LevelUpRoot)).with_children(|r| draw::spawn(r, &view, &mut c));
+    if let Some((_, pad)) = fit {
+        root.padding = pad;
+    }
+    let _units = fit.map(|(s, _)| crate::interface::units_at(s));
+    let mut most = 0;
+    commands.spawn((root, GlobalZIndex(crate::interface::TOP_MENU_Z), crate::interface::top_menu_backing(), LevelUpRoot)).with_children(|r| most = draw::spawn(r, &view, &mut c));
+    measured(st, view.page, view.selected, view.text_scroll, most);
+}
+
+/// What a draw leaves for the input after it: how far the description of `row` (on `page`)
+/// reaches past its box, kept with the row it was measured for (#7553).
+fn measured(st: &mut LevelUpMenu, page: Page, row: usize, text_scroll: usize, most: usize) {
+    if st.text_most.map(|r| r.most) != Some(most) && most > 0 {
+        info!("levelup: description of row {row} runs {most} line(s) past its box; it scrolls (shown from line {})", draw::first_line(text_scroll, most));
+    }
+    st.text_most = Some(model::TextReach { page, row, most });
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #7553 (BUG-0075): a row change and a description scroll in one update. The scroll
+    /// used the reach measured for the row drawn before, a short text that fits (0), and was
+    /// lost; the first draw after the update must show the line the same two actions show a
+    /// frame apart. The draws are stood in for by their measure (`measured`, as `draw_menu`
+    /// leaves it) and the first line shown (`draw::first_line`, as `draw::info` reads it).
+    #[test]
+    fn a_row_change_and_a_text_scroll_in_one_update_show_the_line_split_updates_show() {
+        // How far each skill row's description reaches past the box: the first fits, the
+        // second runs 4 lines over, the third 1.
+        const REACH: [usize; 3] = [0, 4, 1];
+        let menu = || LevelUpMenu {
+            open: Some(LevelUp::new(3, fnv_game::levelup::SkillSheet::new(vec![32, 34, 40], vec![17, 17, 17], vec![1, 1, 1], 12), false)),
+            ..default()
+        };
+        let mut script = ScriptState::over_no_plugins();
+        let mut sim = SimState::over_placed([]);
+        // One frame: its ops in order (one update of `input`), then the draw. The first line
+        // that draw shows.
+        let mut frame = |st: &mut LevelUpMenu, ops: &[Op]| {
+            for op in ops {
+                apply(st, &mut script, &mut sim, op.clone(), "test");
+            }
+            let m = st.open.as_ref().unwrap();
+            let (row, scroll) = (m.selected, m.text_scroll);
+            measured(st, m.page, row, scroll, REACH[row]);
+            draw::first_line(scroll, REACH[row])
+        };
+        // Short to long, then down: in one update and a frame apart.
+        let mut split = menu();
+        assert_eq!(frame(&mut split, &[]), 0, "opened on the short text");
+        assert_eq!(frame(&mut split, &[Op::Step(1)]), 0);
+        let split_line = frame(&mut split, &[Op::ScrollText(1)]);
+        assert_eq!(split_line, 1, "a frame apart: the long text scrolled a line");
+        let mut same = menu();
+        frame(&mut same, &[]);
+        assert_eq!(frame(&mut same, &[Op::Step(1), Op::ScrollText(1)]), split_line, "the first draw after one update: the scroll is not lost");
+        // Several lines at once go no further than the text reaches, either way.
+        let mut same = menu();
+        frame(&mut same, &[]);
+        assert_eq!(frame(&mut same, &[Op::Step(1), Op::ScrollText(9)]), 4);
+        // Long (scrolled) to a shorter one, then down: the new text starts at its top and
+        // shows its one line more, either way.
+        let mut split = menu();
+        frame(&mut split, &[Op::Step(1)]);
+        assert_eq!(frame(&mut split, &[Op::ScrollText(3)]), 3);
+        frame(&mut split, &[Op::Step(1)]);
+        let split_line = frame(&mut split, &[Op::ScrollText(2)]);
+        assert_eq!(split_line, 1);
+        let mut same = menu();
+        frame(&mut same, &[Op::Step(1)]);
+        frame(&mut same, &[Op::ScrollText(3)]);
+        assert_eq!(frame(&mut same, &[Op::Step(1), Op::ScrollText(2)]), split_line);
+        // Back up on a text drawn: the scroll asked past its end comes back from what shows.
+        assert_eq!(frame(&mut same, &[Op::ScrollText(-1)]), 0);
+        // A row changed and changed back in one update keeps the measure of the row drawn.
+        let mut same = menu();
+        frame(&mut same, &[Op::Step(1)]);
+        assert_eq!(frame(&mut same, &[Op::Step(1), Op::Step(-1), Op::ScrollText(9)]), 4);
+    }
 
     #[test]
     fn the_test_aid_reads() {
@@ -592,5 +718,24 @@ mod tests {
     fn only_the_level_up_menu_is_drawn_here() {
         assert!(draws(menus::LEVEL_UP));
         assert!(!draws(menus::TAG_SKILLS) && !chargen::has_own_menu(menus::LEVEL_UP));
+    }
+
+    #[test]
+    fn levelup_wheel_adjusts_hovered_arrow_row_on_skills_page() {
+        // Off by default: scrolls even on the Skills page.
+        assert_eq!(levelup_wheel_ops(1.0, false, true, Some(Part::Plus(3))), vec![Op::Scroll(-1)]);
+        // Enabled on Skills: wheel up raises, wheel down lowers, targeting hovered +/- row.
+        assert_eq!(levelup_wheel_ops(2.0, true, true, Some(Part::Plus(3))), vec![Op::Raise(Some(3)), Op::Raise(Some(3))]);
+        assert_eq!(levelup_wheel_ops(-1.0, true, true, Some(Part::Minus(4))), vec![Op::Lower(Some(4))]);
+        assert_eq!(levelup_wheel_ops(1.0, true, true, None), vec![Op::Raise(None)]);
+        // Perks page always scrolls.
+        assert_eq!(levelup_wheel_ops(-1.0, true, false, None), vec![Op::Scroll(1)]);
+    }
+
+    #[test]
+    fn the_wheel_over_the_description_scrolls_the_text() {
+        assert_eq!(levelup_wheel_ops(-1.0, false, false, Some(Part::Text)), vec![Op::ScrollText(1)]);
+        assert_eq!(levelup_wheel_ops(2.0, true, true, Some(Part::TextDown)), vec![Op::ScrollText(-2)]);
+        assert_eq!(levelup_wheel_ops(0.4, false, false, Some(Part::Text)), vec![]);
     }
 }

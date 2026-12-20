@@ -7,6 +7,15 @@ use crate::game::Game;
 use fnv_sim::FormId;
 
 impl Game<'_> {
+    pub(crate) fn ui_player_text(&self) -> [String; fnv_ui::expr::PLAYER_TEXT_CODES.len()] {
+        fnv_ui::expr::PLAYER_TEXT_CODES.map(|code| self.expand_codes(code))
+    }
+
+    pub(crate) fn refresh_ui_player_text(&mut self) {
+        let texts = self.ui_player_text();
+        self.ui_tree.set_player_text(texts.each_ref().map(String::as_str));
+    }
+
     /// `text` with its codes replaced; a code that names nothing stays as written
     /// [hypothesis].
     pub fn expand_codes(&self, text: &str) -> String {

@@ -19,6 +19,7 @@ pub(super) fn resolve(forms: &CombatForms, chain: &ShotChain, game: Option<&fnv_
         let mut p = forms.projectiles.get(&original)?.clone();
         if let Some(t) = traits {
             if let Some(speed) = t.speed { p.speed = speed; }
+            if let Some(range) = t.range { p.range = range; }
             if let Some(force) = t.impact_force { p.impact_force = force; }
         }
         Some(p)

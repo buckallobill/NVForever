@@ -36,17 +36,18 @@
 //!   place from above is not drawn). Indoors the map is drawn closer
 //!   ([`outline::INTERIOR_SCALE`]).
 //! - **Place Marker** (#1954, [`marker`]): the maps' X button (X, the controller's X, a
-//!   click on its hint) asks, in the same question box, whether to set the player's one
-//!   custom marker at the highlight box, or to move, remove or keep the one placed. Both
+//!   click on its hint; a click on a map away from any marker, #3324) asks, in the same
+//!   question box, whether to set the player's one custom marker at the highlight box,
+//!   or to move, remove or keep the one placed. Both
 //!   maps show it (the game keeps it, `fnv_game::Game::custom_map_marker`, so scripts'
 //!   SetCustomMapMarker shows too, and it is saved), and the World Map draws dotted lines
 //!   from the player's arrow to it and to the active quest's targets.
 //! - Both maps pan while the left button is held on them and the pointer moves (the
 //!   pointer's own movement, not Bevy's drag: the map's nodes are drawn again as the
 //!   highlight box follows the pointer, which ended a drag at once).
-//! - On a controller the right stick moves the highlight box — pushed past an edge it
-//!   pans the map ([`scroll_map`]) — and the left stick's up and down zooms in and out
-//!   smoothly while held ([`stick_cursor`], [`stick_zoom`]).
+//! - On a controller the left stick moves the highlight box — pushed past an edge it
+//!   pans the map ([`scroll_map`]) — and the right stick's up and down zooms in and out
+//!   smoothly while held ([`stick_cursor`], [`stick_zoom`]) (#6675).
 //! - The right pane's objectives (Quests) and note text (Misc) scroll as one
 //!   ([`scroll_pane`]): Page Up/Down (a controller's LB/RB) a window, the wheel over the
 //!   pane, and on a controller the right stick smoothly while held; a new quest or note
@@ -60,9 +61,17 @@
 //! plugin knows only [`draw`]).
 
 pub mod marker;
-mod model;
-mod outline;
+pub mod touch_map;
+pub(crate) mod model;
+pub(crate) mod outline;
 pub(crate) mod read;
+
+/// The name of the place at `loc` with the feet at `feet`, as the DATA tab names it
+/// ([`read::place_name`]: an interior's name, outdoors the map region's): for other
+/// parts that show where a player is (the co-op lobby browser's Location).
+pub fn place_name(d: &crate::PlayData, loc: Location, feet: [f32; 3]) -> String {
+    read::place_name(d.lo, d.schema, d.index, loc.world, loc.interior, feet)
+}
 pub mod travel;
 pub mod view;
 
@@ -81,16 +90,17 @@ use bevy::ecs::system::SystemParam;
 use bevy::image::CompressedImageFormatSupport;
 use bevy::input::mouse::{MouseScrollUnit, MouseWheel};
 use bevy::prelude::*;
+use bevy::tasks::{ComputeTaskPool, ParallelSlice};
 use fnv_game::quest_targets::{DoorGraph, Place as QuestPlace};
 use fnv_sim::FormId;
 use marker::{CustomMarker, LineTo, Piece};
 use model::{ObjectiveLine, QuestKey, WorldMap};
 use outline::Outline;
-use travel::{Ask, FastTravelAsk, FastTravelGo, Popup};
+use travel::{Ask, FastTravelAsk, FastTravelConfirmed, Popup};
 pub(crate) use view::MapView;
 use nvf_assets::GameData;
 use std::collections::hash_map::Entry;
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::Arc;
 
 // ---- the tabs ---------------------------------------------------------------------------
@@ -227,10 +237,10 @@ const RESET_CELL_ALPHA: f32 = 0.18;
 /// Each wheel step zooms a map by this factor, between 1 and 4 times [design].
 const ZOOM_STEP: f32 = 1.25;
 const ZOOM: (f32, f32) = (1.0, 4.0);
-/// The controller's right stick moves the map cursor this fast at a full push, canvas
+/// The controller's left stick moves the map cursor this fast at a full push, canvas
 /// units a second (the window is 855 wide) [design].
 const CURSOR_SPEED: f32 = 600.0;
-/// The controller's left stick zooms a map this fast at a full push, wheel steps a
+/// The controller's right stick zooms a map this fast at a full push, wheel steps a
 /// second (the wheel's 1.25 a step, from 1 to 4 times) [design: tuned by playtest to
 /// match the original's zoom feel, observed].
 const ZOOM_STICK_STEPS: f32 = 4.5;
@@ -395,6 +405,8 @@ pub struct DataState {
     /// Each tab's selected row and first row shown, and how many rows fit when last drawn.
     sel: [usize; 5],
     first: [usize; 5],
+    /// Direct scrollbar view movement, independent of the selected gameplay row.
+    manual_list: Option<(usize, usize)>,
     fit: [usize; 5],
     /// The selected row is boxed (the pointer is on it, or a key moved it).
     boxed: bool,
@@ -419,6 +431,8 @@ pub struct DataState {
     /// When each quest was first seen listed (a running count).
     seen: HashMap<u32, u64>,
     seen_count: u64,
+    /// A co-op guest's quest list as last logged (`track`).
+    guest_listed: Vec<u32>,
     /// The notes' filter is on: only the active quest's notes (`sShowActiveNotes`).
     notes_of_active: bool,
     /// The note whose page was last shown, so it is marked read once (GetNoteRead).
@@ -438,10 +452,17 @@ pub struct DataState {
     /// Markers found since this run started, not saved (the Color Recently Added Map
     /// Markers tweak) [design: docs/design/tweaks.md].
     found_this_run: BTreeSet<u32>,
+    /// Markers found since this game was last kept as a co-op guest's own
+    /// (`crate::save::keep_solo` clears it; `found_this_run` stays whole for the tweak), not
+    /// saved: what a guest's save adds of what it found while visiting (#7744) [design].
+    found_since_kept: BTreeSet<u32>,
     /// Where the player was last outdoors: worldspace, feet, heading.
     outdoors: Option<(u32, [f32; 3], f32)>,
     // The plugins' records, read when first wanted.
     markers: Option<Vec<read::Marker>>,
+    /// Code Mods 0.2 synthetic map markers, kept separate from `markers` so syncing
+    /// codemod markers never poisons `markers: Option<Vec<read::Marker>>` lazy loading.
+    codemod_markers: Vec<read::Marker>,
     notes: HashMap<u32, Option<read::Note>>,
     maps: HashMap<u32, Option<WorldMap>>,
     places: HashMap<PlaceKey, String>,
@@ -477,6 +498,18 @@ pub struct DataState {
     target_doors_logged: HashMap<(u32, i32, usize), TargetDoors>,
     /// The references the World Map's quest markers stand for, last logged.
     world_quests_logged: Option<Vec<u32>>,
+    /// Show Location's quest (#9044): set by the button on Quests, taken by the World Map,
+    /// which centres on that quest's first target outdoors and puts the highlight box on it.
+    show_request: Option<u32>,
+    /// The quest Show Location last showed, whose targets the World Map draws besides the
+    /// active quest's until the Pip-Boy goes down.
+    shown_quest: Option<u32>,
+    /// The pointer where it stood when Show Location placed the highlight box: until it
+    /// moves, it does not take the box back.
+    pointer_held: Option<Option<Vec2>>,
+    /// The quest besides the marked one whose targets `refresh_quest_targets` last
+    /// evaluated (Show Location's), so the World Map waits for them.
+    extra_checked: Option<FormId>,
     /// The active quest's targets of the objectives shown and not done, with whether their
     /// conditions passed when last evaluated (`refresh_quest_targets`).
     target_checks: Vec<fnv_game::quest_targets::TargetCheck>,
@@ -489,11 +522,20 @@ pub struct DataState {
     drag: Vec2,
     /// Where the pointer was while the left button is held on a map (dragging it).
     drag_from: Option<Vec2>,
+    /// The coordinate space of the Local Map's saved pan.
+    local_space: Option<(Option<u32>, u32)>,
     /// The Local Map's outline of the place, as far as it is made.
     outline: Option<Outline>,
+    /// Cached Local Map outline sample-density multiplier resolved from `HighResLocalMaps.ini`
+    /// (`1` when the INI is absent so vanilla behavior is unchanged) [design].
+    outline_res_scale: Option<u32>,
+    /// The last outline finished of the same place and floor, shown while [`DataState::outline`]
+    /// is made after a pan took the map off it (#3326: outdoors a grid takes several frames, and
+    /// the map blinked empty each time a drag passed a quarter of it).
+    outline_last: Option<Outline>,
     /// The landscape surfaces of the cells the outline read (by grid square; `None` for a
     /// square without land), smoothed or stored as the run draws and collides them
-    /// (`crate::smooth_terrain`, #2149), kept while one outline is made.
+    /// (`crate::smooth_terrain`, #2149), kept while in the current outline's bounds.
     outline_land: HashMap<(i32, i32), Option<fnv_world::land_surface::Surface>>,
     /// How many markers the world map showed when last logged.
     world_logged: Option<(u32, usize, usize, usize, usize)>,
@@ -510,9 +552,14 @@ pub struct DataState {
     /// The boxes of the buttons at the right as last drawn, and their tab
     /// ([`button_boxes`], [`on_button`]).
     button_rects: (usize, Vec<Rect>),
-    /// Where the left button went down on the World Map, and how far the pointer has
-    /// moved since (a click asks to travel, a drag does not).
+    /// Where the left button went down on a map, and how far the pointer has moved since
+    /// (a click asks to travel or places the custom marker, a drag does neither).
     press: Option<(Vec2, f32)>,
+    /// A click on map tab `.0` this frame ([`travel_ask`], #3324), resolved once the map is laid
+    /// out for good against the highlight box as drawn then ([`take_click`]): companions
+    /// summoned, a fast-travel question for the World Map's marker under it, else Place Marker's
+    /// question of the place under it.
+    map_click: Option<usize>,
     /// The question box over the map: fast travel's (`travel`) or Place Marker's.
     popup: Option<Popup>,
     /// The pointer on the page this frame, whatever the input device (the question box's
@@ -618,6 +665,9 @@ pub(crate) struct Button {
 pub(crate) struct MapMark {
     /// A map marker's type and whether the player has been there; `None` for a door.
     pub(crate) icon: Option<(u8, bool)>,
+    /// Optional custom icon texture path set by `SetCustomMapMarkerIcon` (applied when
+    /// discovered, falling back to `model::marker_icon` when absent or unreadable).
+    pub(crate) custom_icon: Option<String>,
     pub(crate) highlighted: bool,
     /// The marker's middle in the map's window.
     pub(crate) at: Vec2,
@@ -641,7 +691,14 @@ pub(crate) struct MapMark {
 impl MapMark {
     pub(crate) fn picture(&self) -> String {
         match self.icon {
-            Some((kind, found)) => model::marker_icon(kind, found),
+            Some((kind, found)) => {
+                if found {
+                    if let Some(custom) = self.custom_icon.as_deref().filter(|p| !p.trim().is_empty()) {
+                        return custom.to_string();
+                    }
+                }
+                model::marker_icon(kind, found)
+            }
             None => match self.outside {
                 Some(true) => DOOR_ICON_OUTSIDE.into(),
                 Some(false) => DOOR_ICON_INSIDE.into(),
@@ -718,6 +775,12 @@ pub(crate) struct WorldParts {
     /// outside the window too (the hand-built page leaves them out, [`MapShown::marks`]), so a pan
     /// keeps their rows; none on the World Map, whose rows are its marks.
     pub(crate) rows: Option<Vec<MapMark>>,
+    /// The World Map's companions (`map_companions`): each teammate's FormID, texture
+    /// coordinates, display name, and knocked-out state; empty on the Local Map.
+    pub(crate) companions: Vec<(u32, [f32; 2], String, bool)>,
+    /// The font number for companion names on the World Map (2 by default, 1 with
+    /// `bCompanionsUseLocationFontOnMap`).
+    pub(crate) companion_font: u8,
 }
 
 impl MapShown {
@@ -785,17 +848,28 @@ pub struct Game<'w> {
     world: Option<Res<'w, PlayWorld>>,
     location: Option<Res<'w, Location>>,
     player: Option<Res<'w, Player>>,
-    radio: Option<Res<'w, Radio>>,
+    radio: Option<ResMut<'w, Radio>>,
     places: Option<Res<'w, RadioPlaces>>,
     phys: Option<ResMut<'w, crate::phys::PhysState>>,
     holotape: Option<ResMut<'w, crate::holotape::Holotape>>,
+    /// The other co-op players (nvforever `coop.rs`): their heads on the maps, travelled to.
+    mates: Option<Res<'w, crate::coop_mates::SocialMates>>,
+    p2c1: Option<Res<'w, crate::codemod_p2c1::Phase2c1Bridge>>,
+    p2c: Option<Res<'w, crate::codemod_p2c::Phase2cBridge>>,
 }
 
 /// What the player presses.
 #[derive(SystemParam)]
 pub struct Input<'w, 's> {
-    keys: crate::pad::ActionButtons<'w, KeyCode>,
+    keys: crate::pad::PageKeys<'w>,
     wheel: MessageReader<'w, 's, MouseWheel>,
+    touch_wheel: Option<Res<'w,super::touch_scroll::WheelFrame>>,
+    physical:Option<Res<'w,super::touch_scroll::PhysicalPriority>>,
+    touch_pip: Option<Res<'w,super::PipBoy>>,
+    touch_map: Option<ResMut<'w,touch_map::TouchMap>>,
+    map_gate: touch_map::Gate<'w,'s>,
+    // Separate from the raw bridge's shared gate: its parent owns this overlay mutably.
+    map_overlay: Option<Res<'w, super::touch_items::OverlayCapture>>,
     menu: MessageReader<'w, 's, MenuInput>,
     pip_out: MessageWriter<'w, PipBoyInput>,
     time: Res<'w, Time<Real>>,
@@ -803,7 +877,7 @@ pub struct Input<'w, 's> {
     aid: ResMut<'w, PipBoyAid>,
     ask: MessageWriter<'w, FastTravelAsk>,
     summon: MessageWriter<'w, SummonCompanions>,
-    go: MessageWriter<'w, FastTravelGo>,
+    go: MessageWriter<'w, FastTravelConfirmed>,
     pads: crate::pad::ActionPads<'w, 's>,
     bindings: Option<Res<'w, Bindings>>,
 }
@@ -831,6 +905,7 @@ pub fn prepare(
     pip: Res<PipBoy>,
     screen: Option<Res<PipBoyScreen>>,
     state: Option<ResMut<DataState>>,
+    data: Option<Res<GameData>>,
     mut game: Game,
     mut input: Input,
     mut images: ResMut<Assets<Image>>,
@@ -845,6 +920,7 @@ pub fn prepare(
         commands.init_resource::<DataState>();
         return;
     };
+    let _ = resolve_outline_res_scale(&mut state, data.as_deref());
     let open = (pip.open() && pip.page == Page::Data).then(|| pip.tab());
     let early = Early {
         // The list the player saw last frame was the tile page's, on a tab it draws: the wheel
@@ -893,6 +969,7 @@ pub fn draw(
         commands.init_resource::<DataState>();
         return;
     };
+    let _ = resolve_outline_res_scale(&mut state, tools.data.as_deref());
     let st = &mut *state;
     let body = bodies.iter().find(|(_, b)| b.page == Page::Data && pip.open());
     let view = if prepares_early(switch.as_deref()) {
@@ -900,7 +977,11 @@ pub fn draw(
         let tab = match (body, st.prepared.as_ref()) {
             (Some((_, b)), Some(p)) if p.view.tab == b.tab => b.tab,
             _ => {
-                // Drawn from its tiles (or not shown): its refit, if any, is done.
+                // Drawn from its tiles (or not shown): its refit, if any, is done, so the frame's
+                // click is taken now, against the highlight box as laid out for good (#3324).
+                if let Some(s) = take_click(st, &mut game, input.keys.any_pressed([KeyCode::ShiftLeft, KeyCode::ShiftRight])) {
+                    input.summon.write(s);
+                }
                 flush_travel(st, &mut input);
                 return;
             }
@@ -909,15 +990,18 @@ pub fn draw(
         // (the tile page fell back this frame): gathered again in the hand-built window, so what
         // is drawn and where the pointer is read agree. No input is taken again.
         let pointer = screen.as_deref().and_then(|s| s.pointer).filter(|_| !input.bindings.as_ref().is_some_and(|b| b.device == InputDevice::Controller));
-        let view = match refit_hand_built(st, tab, &game, pointer) {
-            Some(v) => {
-                if let Some(p) = st.prepared.as_mut() {
-                    p.view = v.clone();
-                }
-                v
-            }
+        let mut view = match refit_hand_built(st, tab, &game, pointer) {
+            Some(v) => v,
             None => st.prepared.as_ref().map(|p| p.view.clone()).unwrap_or_else(|| unreachable!()),
         };
+        // The frame's click, against the map as drawn here (#3324).
+        if let Some(s) = take_click(st, &mut game, input.keys.any_pressed([KeyCode::ShiftLeft, KeyCode::ShiftRight])) {
+            input.summon.write(s);
+        }
+        view.popup = st.popup.clone();
+        if let Some(p) = st.prepared.as_mut() {
+            p.view = view.clone();
+        }
         flush_travel(st, &mut input);
         view
     } else {
@@ -983,11 +1067,17 @@ fn step(st: &mut DataState, open: Option<usize>, screen: Option<&PipBoyScreen>, 
         track(st, game);
     }
     let Some(tab) = open else {
+        if let Some(touch)=input.touch_map.as_deref_mut() {touch.cancel();}
         st.was_open = false;
         st.popup = None;
         st.note_shown = None;
         st.travel_marker = None;
         st.bar_drag = None;
+        // A press held while the page closes (another page, the Pip-Boy down) is let go with it:
+        // no click or drag on the map the page comes back to (#3324).
+        st.press = None;
+        st.drag_from = None;
+        st.map_click = None;
         input.wheel.clear();
         input.menu.clear();
         return None;
@@ -997,10 +1087,16 @@ fn step(st: &mut DataState, open: Option<usize>, screen: Option<&PipBoyScreen>, 
         st.boxed = false;
         st.popup = None;
         st.travel_marker = None;
+        st.press = None;
+        st.drag_from = None;
+        st.map_click = None;
     }
     if !st.was_open {
         st.was_open = true;
         opened(st, game);
+    }
+    if let (LOCAL, Some(loc)) = (tab, game.location.as_deref()) {
+        st.follow_local_space(loc);
     }
     let lists = lists(st, game);
     // The custom marker is the game's (scripts set it too, and the save keeps it); the
@@ -1010,10 +1106,13 @@ fn step(st: &mut DataState, open: Option<usize>, screen: Option<&PipBoyScreen>, 
     }
     // With Controller chosen the controls answer the controller only (pad.rs): the mouse
     // pointer is ignored so it cannot take the highlight box back from the stick.
-    let pointer = screen.and_then(|s| s.pointer).filter(|_| !input.bindings.as_ref().is_some_and(|b| b.device == InputDevice::Controller));
-    st.pointer_now = screen.and_then(|s| s.pointer);
-    st.aiming = pointer.is_some();
+    let mouse_pointer = screen.and_then(|s| s.pointer).filter(|_| !input.bindings.as_ref().is_some_and(|b| b.device == InputDevice::Controller));
     let e = early.unwrap_or_default();
+    let map_allowed = !e.hold && touch_map::source_allows(game.script.as_deref());
+    let direct_map = touch_map::take(st,tab,screen,input,map_allowed);
+    let pointer = direct_map.map(|frame|frame.0).or(mouse_pointer);
+    st.pointer_now = pointer.or_else(||screen.and_then(|s|s.pointer));
+    st.aiming = pointer.is_some();
     if e.hold {
         hold_input(st, tab, &lists, input);
     } else {
@@ -1031,7 +1130,18 @@ fn step(st: &mut DataState, open: Option<usize>, screen: Option<&PipBoyScreen>, 
     // Over a button at the right the pointer is off the map: the highlight box stays where
     // it was, and with it the Travel hint's marker (#1897).
     let on_map = pointer.filter(|_| !on_button(st, tab, pointer));
-    let view = build(st, tab, &lists, game, on_map, pointer.is_some());
+    let mut view = build(st, tab, &lists, game, on_map, pointer.is_some());
+    touch_map::finish(st, &view, direct_map.and_then(|frame| frame.1));
+    // A click on a map is resolved against the highlight box as drawn for good (#3324): here for
+    // the hand-built page; the page drawn from the file may lay the map out again (its refit,
+    // `DataState::refit_map`, or the fall back to the hand-built window), so with the early
+    // preparation [`draw`] takes it once that is done.
+    if early.is_none() {
+        if let Some(s) = take_click(st, game, input.keys.any_pressed([KeyCode::ShiftLeft, KeyCode::ShiftRight])) {
+            input.summon.write(s);
+        }
+        view.popup = st.popup.clone();
+    }
     // The hints are logged when they change from what was last shown: the hand-built drawing's
     // last view, or with the early preparation the last one prepared.
     let last = if early.is_some() { st.last_view.as_ref() } else { st.shown.as_ref() };
@@ -1152,6 +1262,25 @@ fn hold_input(st: &mut DataState, tab: usize, l: &Lists, input: &mut Input) {
 /// Note the order quests are listed in, the markers the player finds, and where the
 /// player was last outdoors.
 impl DataState {
+    #[cfg(test)]
+    pub(crate) fn take_touch_test_actions(&mut self) -> Vec<Act> { std::mem::take(&mut self.acts) }
+
+    /// Identity of actions deferred by a native touch contact. No action or state changes here.
+    pub(crate) fn touch_action_context(&self, tab: usize) -> super::touch_scroll::DataActionContext {
+        let marker = |m: CustomMarker| (m.space, m.pos.map(f32::to_bits));
+        let selection = self.sel.get(tab).copied().unwrap_or(0);
+        super::touch_scroll::DataActionContext {
+            selection,
+            key: self.prepared.as_ref().filter(|p| p.view.tab == tab).and_then(|p| p.keys.get(selection)).copied(),
+            challenges: self.challenges,
+            filtered: self.notes_of_active,
+            quest: self.active_quest,
+            travel: self.travel_marker,
+            custom: self.custom.map(marker),
+            spot: self.spot.get(tab).copied().flatten().map(marker),
+        }
+    }
+
     /// What the page shows as last prepared, for the drawing from the file
     /// (`crate::tiles::map_menu`).
     pub(crate) fn prepared(&self) -> Option<&Prepared> {
@@ -1176,6 +1305,14 @@ impl DataState {
     pub(crate) fn publish_map(&mut self, tab: usize, window: Rect, hints: Vec<Rect>) {
         self.map_window = Some((tab, window));
         self.button_rects = (tab, hints);
+    }
+
+    /// Cancel any in-flight map press, drag, or deferred map click after a UI tile control
+    /// (such as a tab button in `MM_Tabline` or a hint button) consumed the pointer click [design].
+    pub(crate) fn cancel_map_click(&mut self) {
+        self.press = None;
+        self.drag_from = None;
+        self.map_click = None;
     }
 
     /// The map on tab `tab` drawn from the file in another window than the one it was gathered in
@@ -1223,6 +1360,9 @@ impl DataState {
         }
     }
 
+    /// Whether the DATA page currently owns a popup; external input must leave it in control.
+    pub fn has_popup(&self) -> bool { self.popup().is_some() }
+
     /// The question box over the map (fast travel's or Place Marker's), while it is up.
     pub(crate) fn popup(&self) -> Option<&Popup> {
         self.popup.as_ref()
@@ -1244,6 +1384,20 @@ impl DataState {
     /// (`super::sounds`).
     pub fn selection(&self, tab: usize) -> (usize, bool) {
         (self.sel.get(tab).copied().unwrap_or(0), self.challenges)
+    }
+    pub fn list_scroll(&self, tab: usize) -> Option<usize> {
+        (tab >= QUESTS && tab < self.first.len()).then(|| self.first[tab])
+    }
+    pub(crate) fn scroll_list_by(&mut self, tab: usize, by: super::scrollbar::ScrollBy) -> bool {
+        let Some(view) = self.shown.as_ref().filter(|v| v.tab == tab).or_else(|| self.prepared.as_ref().map(|p|&p.view).filter(|v|v.tab==tab)) else { return false };
+        let Body::List { rows, .. } = &view.body else { return false };
+        let now = self.first[tab];
+        let page = self.fit[tab].max(1);
+        let Some(to) = by.value(now as f64, rows.len().saturating_sub(page) as f64, page as f64) else { return false };
+        self.first[tab] = to as usize;
+        self.manual_list = Some((tab, self.sel[tab]));
+        self.pointer_pick = true;
+        now != self.first[tab]
     }
 
     /// [design, #2403 / file refs] Read-only logical list/pane/map progress. Excludes
@@ -1275,12 +1429,43 @@ impl DataState {
         if let Some(rt) = world.get_resource_mut::<ScriptState>().and_then(|s| s.into_inner().rt.as_mut()) {
             // The quest is set without counting a ForceActiveQuest.
             rt.game.ui.active_quest = Some(FormId(q));
+            rt.game.refresh_current_objective();
         }
     }
 
     /// The map markers the player found, for a save (`crate::compass`).
     pub fn discovered(&self) -> &BTreeSet<u32> {
         &self.discovered
+    }
+
+    /// The map markers this game found by walking near them since it was last kept as a
+    /// co-op guest's own (never a save's set, never one found before another save was
+    /// loaded in this run): what a guest's own save keeps of what it found while visiting
+    /// (`crate::save::guest_engine`; #7744).
+    pub fn found_since_kept(&self) -> &BTreeSet<u32> {
+        &self.found_since_kept
+    }
+
+    /// Every marker found by walking this run (the Color Recently Added Map Markers tweak's).
+    #[cfg(test)]
+    pub(crate) fn found_this_run(&self) -> &BTreeSet<u32> {
+        &self.found_this_run
+    }
+
+    /// This game was kept as a co-op guest's own (`crate::save::keep_solo`): what it finds
+    /// from now on is what its guest saves add (#7744).
+    pub(crate) fn mark_kept(&mut self) {
+        self.found_since_kept.clear();
+    }
+
+    /// Test aid: `form` found by walking near it, as [`track`] finds it.
+    #[cfg(test)]
+    pub(crate) fn find_for_test(&mut self, form: u32) {
+        if self.discovered.insert(form) {
+            self.newly_found.push(form);
+            self.found_this_run.insert(form);
+            self.found_since_kept.insert(form);
+        }
     }
 
     /// The active quest's targets marked now (shown objectives, not done, whose target
@@ -1299,36 +1484,100 @@ impl DataState {
         st.discovered = found;
     }
 
-    /// The markers found since the last call, with their names.
-    pub fn take_newly_found(&mut self) -> Vec<(u32, String)> {
+    /// The markers found since the last call, with their effective names (respecting
+    /// `SetMapMarkerName` when the script runtime is present).
+    pub fn take_newly_found(&mut self, game: Option<&fnv_game::Game>) -> Vec<(u32, String)> {
         let new = std::mem::take(&mut self.newly_found);
-        let name = |f: u32| self.markers.as_ref().and_then(|ms| ms.iter().find(|m| m.form == f)).map(|m| m.name.clone()).unwrap_or_default();
+        let name = |f: u32| {
+            game.and_then(|g| g.map_marker_name_override(FormId(f)))
+                .map(str::to_string)
+                .or_else(|| self.find_marker(f).map(|m| m.name.clone()))
+                .unwrap_or_default()
+        };
         new.into_iter().map(|f| (f, name(f))).collect()
     }
 
+    pub(crate) fn all_markers(&self) -> impl Iterator<Item = &read::Marker> {
+        self.markers.iter().flatten().chain(self.codemod_markers.iter())
+    }
+
+    pub(crate) fn find_marker(&self, form: u32) -> Option<&read::Marker> {
+        self.all_markers().find(|m| m.form == form)
+    }
+
     /// The named map markers of worldspace `world` the plugins place (read once the DATA
-    /// page first tracked the player): reference, place and whether the player found it.
-    /// The markers of `world` with their names: FormID, place, name, found.
-    pub fn named_markers_of(&self, world: u32) -> Vec<(u32, [f32; 3], &str, bool)> {
-        self.markers.iter().flatten().filter(|m| m.world == world).map(|m| (m.form, m.pos, m.name.as_str(), self.discovered.contains(&m.form))).collect()
+    /// page first tracked the player): reference, place, effective name, and whether the
+    /// player found it.
+    pub fn named_markers_of<'a>(&'a self, world: u32, game: Option<&'a fnv_game::Game>) -> Vec<(u32, [f32; 3], &'a str, bool)> {
+        self.all_markers()
+            .filter(|m| m.world == world)
+            .map(|m| {
+                let name = game.and_then(|g| g.map_marker_name_override(FormId(m.form))).unwrap_or(m.name.as_str());
+                (m.form, m.pos, name, self.discovered.contains(&m.form))
+            })
+            .collect()
     }
 
     pub fn markers_of(&self, world: u32) -> Vec<(u32, [f32; 3], bool)> {
-        self.markers.iter().flatten().filter(|m| m.world == world).map(|m| (m.form, m.pos, self.discovered.contains(&m.form))).collect()
+        self.all_markers().filter(|m| m.world == world).map(|m| (m.form, m.pos, self.discovered.contains(&m.form))).collect()
+    }
+
+    pub fn is_discovered(&self, form: u32) -> bool {
+        self.discovered.contains(&form)
+    }
+
+    pub fn set_codemod_active_quest(&mut self, form: u32) {
+        self.active_quest = Some(form);
+    }
+
+    pub fn active_quest_form(&self) -> Option<u32> {
+        self.active_quest
+    }
+
+    pub fn clear_codemod_active_quest(&mut self) {
+        if self.active_quest.is_some_and(|f| {
+            (fnv_codemod::phase2c1::CODEMOD_QUEST_FORM_BASE
+                ..fnv_codemod::phase2c1::CODEMOD_QUEST_FORM_END)
+                .contains(&f)
+        }) {
+            self.active_quest = None;
+        }
+    }
+
+    /// Replace Code Mods 0.2 Phase 2C.1 synthetic map markers in `DataState` without
+    /// disturbing vanilla markers, lazy vanilla marker loading, or vanilla discovery state.
+    pub fn sync_codemod_markers(&mut self, codemod_markers: Vec<read::Marker>, discovered: &[u32]) {
+        self.codemod_markers = codemod_markers;
+        self.discovered.retain(|&id| !is_codemod_marker(id));
+        for &id in discovered {
+            if is_codemod_marker(id) {
+                self.discovered.insert(id);
+            }
+        }
     }
 
     /// The markers of `world` not found yet that the map does not show either (no
-    /// Visible flag, not shown by a script), for the compass's Hide Unmapped Places tweak
-    /// [design: docs/design/tweaks.md].
+    /// Visible flag, not shown by a script), for the compass's Hide Unmapped Places
+    /// tweak [design: docs/design/tweaks.md].
     pub fn unmapped_of(&self, world: u32, game: Option<&fnv_game::Game>) -> std::collections::HashSet<u32> {
-        self.markers
-            .iter()
-            .flatten()
-            .filter(|m| m.world == world && !self.discovered.contains(&m.form) && m.flags & 1 == 0)
-            .filter(|m| !game.is_some_and(|g| g.map_marker_shown(FormId(m.form), m.flags & 4 != 0)))
+        self.all_markers()
+            .filter(|m| {
+                if m.world != world || self.discovered.contains(&m.form) {
+                    return false;
+                }
+                let flags = game.and_then(|g| g.marker_flags(FormId(m.form))).unwrap_or(m.flags);
+                if flags & fnv_game::nvse_lu2::MARKER_VISIBLE != 0 {
+                    return false;
+                }
+                !game.is_some_and(|g| g.map_marker_shown(FormId(m.form), flags & fnv_game::nvse_lu2::MARKER_HIDDEN != 0))
+            })
             .map(|m| m.form)
             .collect()
     }
+}
+
+pub(crate) fn is_codemod_marker(form: u32) -> bool {
+    (fnv_codemod::phase2c1::CODEMOD_MARKER_FORM_BASE..fnv_codemod::phase2c1::CODEMOD_MARKER_FORM_END).contains(&form)
 }
 
 /// The custom map marker in a save (#1954), under `custom_map_marker`: the game's marker
@@ -1400,10 +1649,28 @@ fn discovery_radius(radius: f32, reveal: f32) -> f32 {
 
 fn track(st: &mut DataState, game: &Game) {
     if let Some(rt) = game.script.as_ref().and_then(|s| s.rt.as_ref()) {
-        let mut new: Vec<u32> = rt.game.quests.iter().filter(|(q, s)| listed(&rt.game, **q, s) && !st.seen.contains_key(&q.0)).map(|(q, _)| q.0).collect();
+        // A co-op guest's list as it changes (the host's quests in, and out with why).
+        if rt.game.coop_guest {
+            let now: Vec<u32> = guest_quests(&rt.game).into_iter().map(|k| k.form).collect();
+            for q in st.guest_listed.iter().filter(|q| !now.contains(q)) {
+                let story = rt.game.coop_host_story.quests.get(&FormId(*q)).map(|s| format!("story: ended {} failed {} objectives {:?}", s.ended, s.failed, s.objectives)).unwrap_or_else(|| "not in the story".into());
+                info!("pipboy data: the host's quest {} left this guest's list ({story})", rt.game.data.name(FormId(*q)));
+            }
+            st.guest_listed = now;
+        }
+        // A co-op guest lists the host's quests (`guest_quests`), as they first come.
+        let mut new: Vec<u32> = if rt.game.coop_guest {
+            guest_quests(&rt.game).into_iter().map(|k| k.form).filter(|q| !st.seen.contains_key(q)).collect()
+        } else {
+            rt.game.quests.iter().filter(|(q, s)| listed(&rt.game, **q, s) && !st.seen.contains_key(&q.0)).map(|(q, _)| q.0).collect()
+        };
         if !new.is_empty() {
             st.seen_count += 1;
             new.sort_unstable();
+            if rt.game.coop_guest {
+                let names: Vec<String> = new.iter().map(|q| rt.game.data.name(FormId(*q))).collect();
+                info!("pipboy data: the host's quests listed here now: {}", names.join(", "));
+            }
             for q in new {
                 st.seen.insert(q, st.seen_count);
             }
@@ -1420,8 +1687,8 @@ fn track(st: &mut DataState, game: &Game) {
         // Disable) is not found: Fallout3.esm's 42 switched-off design markers (`DC23b`)
         // never are, a quest's marker is once enabled; a found marker disabled later stays
         // found (#3123) [hypothesis: as `known` leaves it off the map].
-        let present = |form: u32| game.sim.as_ref().is_none_or(|s| s.present(form));
-        let found: Vec<u32> = markers(st, game)
+        let present = |form: u32| is_codemod_marker(form) || game.sim.as_ref().is_none_or(|s| s.present(form));
+        let mut found: Vec<u32> = markers(st, game)
             .into_iter()
             .flatten()
             .filter(|m| {
@@ -1430,11 +1697,18 @@ fn track(st: &mut DataState, game: &Game) {
             })
             .map(|m| m.form)
             .collect();
+        for m in st.codemod_markers.iter().filter(|m| m.world == world) {
+            let r = discovery_radius(m.radius, reveal);
+            if r > 0.0 && (m.pos[0] - feet[0]).hypot(m.pos[1] - feet[1]) <= r {
+                found.push(m.form);
+            }
+        }
         for f in found {
             if st.discovered.insert(f) {
                 info!("pipboy data: map marker {} found", FormId(f));
                 st.newly_found.push(f);
                 st.found_this_run.insert(f);
+                st.found_since_kept.insert(f);
             }
         }
     }
@@ -1451,6 +1725,73 @@ fn markers<'a>(st: &'a mut DataState, game: &Game) -> Option<&'a Vec<read::Marke
     st.markers.as_ref()
 }
 
+/// The player's quest list, in order ([`model::sort_quests`]; `st` gives when each was
+/// first seen).
+fn player_quests(st: Option<&DataState>, g: &fnv_game::game::Game) -> Vec<QuestKey> {
+    let seen = |q: u32| st.map_or(0, |st| st.seen.get(&q).copied().unwrap_or(st.seen_count + 1));
+    let mut out: Vec<QuestKey> = g.quests.iter().filter(|(q, s)| listed(g, **q, s) && !(g.tweaks.hide_completed_quests && (s.completed || s.failed))).map(|(q, s)| QuestKey { seen: seen(q.0), form: q.0, done: s.completed || s.failed }).collect();
+    model::sort_quests_with_top(&mut out, g.top_ui_quest().map(|q| q.0));
+    out
+}
+
+/// The quest the player has active, as the DATA page has it whether open or not: the
+/// player's pick, else a script's ForceActiveQuest, else the newest running quest. A co-op
+/// host sends it to its guests (nvforever `coop`).
+pub fn active_quest(st: Option<&DataState>, g: &fnv_game::game::Game) -> Option<FormId> {
+    let running: Vec<u32> = player_quests(st, g).into_iter().filter(|q| !q.done).map(|q| q.form).collect();
+    let pick = st.and_then(|st| st.active_quest).filter(|a| running.contains(a));
+    let forced = g.ui.active_quest.map(|q| q.0).filter(|a| running.contains(a));
+    // A ForceActiveQuest the page has not taken yet wins, as it will there.
+    let forced_new = st.is_none_or(|st| g.ui.active_quest_count != st.forced_seen);
+    let chosen = if forced_new { forced.or(pick) } else { pick.or(forced) };
+    chosen.or(running.first().copied()).map(FormId)
+}
+
+/// When the quest list first showed `quest` (a running count, larger is newer; 0: not
+/// yet): a co-op host sends it with its story, for its guests' order.
+pub fn quest_seen(st: &DataState, quest: u32) -> u64 {
+    st.seen.get(&quest).copied().unwrap_or(0)
+}
+
+/// A co-op guest's quest list, the host's (design: the guest
+/// listed only the host's active quest): each quest of the host's story with a name and an
+/// objective shown or done, as [`listed`] has the host's own (`Game::coop_host_story`,
+/// which reaches a guest that joins later within a round of its pages); the host's active
+/// quest; the quests that ended while this guest played (`Game::coop_host_ended`, at
+/// once, before the story's next page). Done when completed or failed. In the host's
+/// order: [`model::sort_quests`] by when the host's list first showed each
+/// (`HostQuestState::seen`; a late join in testing listed them by when the guest did).
+fn guest_quests(g: &fnv_game::game::Game) -> Vec<QuestKey> {
+    let named = |q: FormId| g.data.quests.get(&q).and_then(|d| d.name.as_deref()).is_some_and(|n| !n.trim().is_empty());
+    host_quest_log(&g.coop_host_story, g.coop_host_quest.as_ref(), &g.coop_host_ended, named, g.tweaks.hide_completed_quests)
+}
+
+/// The host's quest log as a guest's list has it ([`guest_quests`]): every named quest of the host's story
+/// with an objective shown or done, the host's active quest (`host`), and the quests that
+/// ended while this guest played (`ended`); done when completed or failed. In the host's
+/// order. `hide_completed`: this player's own tweak leaves the done ones out, as
+/// [`player_quests`] does with a player's own quests [design: docs/design/tweaks.md].
+fn host_quest_log(story: &fnv_game::coop::HostStory, host: Option<&fnv_game::coop::HostQuest>, ended: &[(FormId, bool)], named: impl Fn(FormId) -> bool, hide_completed: bool) -> Vec<QuestKey> {
+    // The host's order (`HostQuestState::seen`); a quest the story has not ordered yet (one
+    // that ended a moment ago) is newest, as the host's own newest quest is.
+    let seen = |q: u32| story.quests.get(&FormId(q)).map(|s| s.seen).filter(|s| *s > 0).unwrap_or(u64::MAX);
+    let mut done: BTreeMap<u32, bool> = BTreeMap::new();
+    for (q, s) in &story.quests {
+        if named(*q) && !s.objectives.is_empty() {
+            done.insert(q.0, s.ended);
+        }
+    }
+    if let Some(h) = host.filter(|h| named(h.quest)) {
+        *done.entry(h.quest.0).or_default() |= h.completed || h.failed;
+    }
+    for (q, _) in ended.iter().filter(|(q, _)| named(*q)) {
+        done.insert(q.0, true);
+    }
+    let mut out: Vec<QuestKey> = done.into_iter().filter(|(_, done)| !(hide_completed && *done)).map(|(form, done)| QuestKey { seen: seen(form), form, done }).collect();
+    model::sort_quests(&mut out);
+    out
+}
+
 /// Whether a quest is in the player's list: it has a name and an objective shown or done
 /// (docs/spec-notes/quest-messages.md §5).
 fn listed(g: &fnv_game::game::Game, q: FormId, s: &fnv_game::quest::QuestState) -> bool {
@@ -1465,6 +1806,9 @@ fn opened(st: &mut DataState, game: &Game) {
         st.centre = [None, None];
     }
     st.cursor = [None, None];
+    st.shown_quest = None;
+    st.show_request = None;
+    st.pointer_held = None;
     st.boxed = false;
     st.text_first = 0.0;
     st.magnify = [st.magnify[0].max(ZOOM.0), st.magnify[1].max(ZOOM.0)];
@@ -1493,30 +1837,45 @@ fn lists(st: &mut DataState, game: &Game) -> Lists {
     let mut out = Lists::default();
     let Some(rt) = game.script.as_ref().and_then(|s| s.rt.as_ref()) else { return out };
     let g = &rt.game;
-    out.quests = g
-        .quests
-        .iter()
-        // The player's tweak lists only quests under way [design: docs/design/tweaks.md].
-        .filter(|(q, s)| listed(g, **q, s) && !(g.tweaks.hide_completed_quests && (s.completed || s.failed)))
-        .map(|(q, s)| QuestKey { seen: st.seen.get(&q.0).copied().unwrap_or(st.seen_count + 1), form: q.0, done: s.completed || s.failed })
-        .collect();
-    model::sort_quests(&mut out.quests);
+    if g.coop_guest {
+        // A co-op guest's list is the host's: its quests as the host's story
+        // carries them, its active quest and the quests that ended while it played.
+        out.quests = guest_quests(g);
+        st.active_quest = g.coop_host_quest.as_ref().map(|h| h.quest.0);
+    } else {
+        out.quests = player_quests(Some(st), g);
+        if let Some(p2c1) = game.p2c1.as_deref() {
+            if let Some(forced_q) = p2c1.take_force_active_quest() {
+                st.active_quest = Some(forced_q);
+            }
+            for q in p2c1.quests_snapshot() {
+                let done = q.is_done();
+                if g.tweaks.hide_completed_quests && done {
+                    continue;
+                }
+                let seen = st.seen.get(&q.form_id).copied().unwrap_or(st.seen_count + 1);
+                out.quests.push(QuestKey { seen, form: q.form_id, done });
+            }
+            model::sort_quests_with_top(&mut out.quests, g.top_ui_quest().map(|q| q.0));
+        }
+    }
     // A script's ForceActiveQuest makes its quest the active one [documented: GECK wiki
     // ForceActiveQuest]; the player's pick afterwards wins again.
-    if g.ui.active_quest_count != st.forced_seen {
+    if !g.coop_guest && g.ui.active_quest_count != st.forced_seen {
         st.forced_seen = g.ui.active_quest_count;
         if let Some(q) = g.ui.active_quest {
             st.active_quest = Some(q.0);
             info!("pipboy data: active quest {q} (ForceActiveQuest)");
         }
     }
-    if !st.active_quest.is_some_and(|a| out.quests.iter().any(|q| q.form == a && !q.done)) {
+    if !g.coop_guest && !st.active_quest.is_some_and(|a| out.quests.iter().any(|q| q.form == a && !q.done)) {
         // The player's tweaks: no quest is made the active one by itself, neither when
         // the active one is done nor when objectives come with none active [design: docs/design/tweaks.md].
         let by_hand_only = g.tweaks.no_quest_set_on_objective || g.tweaks.no_quest_set_on_complete;
         st.active_quest = if by_hand_only { None } else { out.quests.iter().find(|q| !q.done).map(|q| q.form) };
     }
-    out.has_notes = !g.player.notes.is_empty();
+    let cm_notes = game.p2c1.as_deref().map(|b| b.notes_snapshot()).unwrap_or_default();
+    out.has_notes = !g.player.notes.is_empty() || !cm_notes.is_empty();
     if let Some(w) = game.world.as_ref() {
         for n in &g.player.notes {
             // The player's tweak: notes already read are left out, but for the one on
@@ -1524,8 +1883,8 @@ fn lists(st: &mut DataState, game: &Game) -> Lists {
             if g.tweaks.hide_read_notes && g.note_read(*n) && st.note_shown != Some(n.0) {
                 continue;
             }
-            let note = st.notes.entry(n.0).or_insert_with(|| read::note(w.lo, w.schema, n.0));
-            if let Some(note) = note {
+            let note = st.notes.entry(n.0).or_insert_with(|| read::note(w.lo, w.schema, n.0)).clone();
+            if let Some(note) = note.as_ref() {
                 // The player's tweak takes in every quest under way [design: docs/design/tweaks.md].
                 let under_way = g.tweaks.notes_of_all_quests && note.quest.and_then(|q| g.quests.get_key_value(&FormId(q))).is_some_and(|(q, s)| listed(g, *q, s) && !s.completed && !s.failed);
                 if !st.notes_of_active || (note.quest.is_some() && note.quest == st.active_quest) || under_way {
@@ -1538,6 +1897,22 @@ fn lists(st: &mut DataState, game: &Game) -> Lists {
                     out.notes.push(note);
                 }
             }
+        }
+    }
+    for cm_note in cm_notes {
+        let fid = FormId(cm_note.form_id);
+        if g.tweaks.hide_read_notes && g.note_read(fid) && st.note_shown != Some(cm_note.form_id) {
+            continue;
+        }
+        if !st.notes_of_active {
+            out.notes.push(read::Note {
+                form: cm_note.form_id,
+                name: g.expand_codes(&cm_note.spec.title),
+                kind: if cm_note.spec.audio_asset.is_some() { 3 } else { 1 },
+                text: Some(g.expand_codes(&cm_note.spec.text)),
+                image: None,
+                quest: None,
+            });
         }
     }
     out.notes.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()).then(a.form.cmp(&b.form)));
@@ -1553,8 +1928,21 @@ fn lists(st: &mut DataState, game: &Game) -> Lists {
                 (b, s.and_then(|s| s.name.clone().or_else(|| s.edid.clone())).unwrap_or_else(|| FormId(b).to_string()))
             })
             .collect();
+        for cm in &radio.codemod_stations {
+            if let Some(id) = radio.codemod_station_id(cm.handle) {
+                out.stations.push((id, cm.name.clone()));
+            }
+        }
         let p = &g.radio.pipboy;
-        out.playing = p.station.filter(|_| p.on).and_then(|s| places.sites.get(&s.0)).map(|s| s.base);
+        out.playing = radio
+            .tuned_codemod_station
+            .and_then(|h| radio.codemod_station_id(h))
+            .or_else(|| {
+                p.station
+                    .filter(|_| p.on)
+                    .and_then(|s| places.sites.get(&s.0))
+                    .map(|s| s.base)
+            });
     }
     out
 }
@@ -1669,7 +2057,8 @@ fn take_input(st: &mut DataState, tab: usize, l: &Lists, game: &mut Game, input:
         }
     }
     // The wheel zooms a map, scrolls the right pane under the pointer, else the list.
-    let mut notches = 0.0;
+    let mut notches = if input.physical.as_ref().is_some_and(|p|p.active) {0.0} else {input.touch_wheel.as_ref().zip(input.touch_pip.as_deref()).map_or(0.0,|(w,pip)|w.lines(pip))};
+    let pointer=input.touch_wheel.as_ref().filter(|_|notches!=0.0).and_then(|w|w.at).or(pointer);
     for w in input.wheel.read() {
         notches += match w.unit {
             MouseScrollUnit::Line => w.y,
@@ -1698,21 +2087,21 @@ fn take_input(st: &mut DataState, tab: usize, l: &Lists, game: &mut Game, input:
             }
         }
     }
-    // The controller's sticks drive the maps (docs/design/controller.md §3): the right
-    // stick moves the highlight box, the left stick's up and down zooms in and out
-    // smoothly while held [observed: the original].
+    // The controller's sticks drive the maps (docs/design/controller.md §3): the left
+    // stick moves the highlight box, the right stick's up and down zooms in and out
+    // smoothly while held [observed: a player's report of the original, #6675; the
+    // other way round was built first, from a claim with no source recorded].
     if input.bindings.as_ref().is_some_and(|b| b.device == InputDevice::Controller) && (tab == LOCAL || tab == WORLD) {
-        let right = crate::pad::stick(&input.pads, false);
-        let left = crate::pad::stick(&input.pads, true);
+        let (moves, zooms) = map_sticks(crate::pad::stick(&input.pads, true), crate::pad::stick(&input.pads, false));
         let dt = input.time.delta_secs();
-        if right != Vec2::ZERO {
+        if moves != Vec2::ZERO {
             let win = MapView::bare(map_window(st, tab));
-            let (cursor, overflow) = win.stick(st.cursor[tab].unwrap_or(win.mid()), right, dt, CURSOR_SPEED);
+            let (cursor, overflow) = win.stick(st.cursor[tab].unwrap_or(win.mid()), moves, dt, CURSOR_SPEED);
             st.cursor[tab] = Some(cursor);
             scroll_map(st, tab, game, overflow);
         }
-        if left.y != 0.0 {
-            st.magnify[tab] = stick_zoom(st.magnify[tab], left.y, dt);
+        if zooms != 0.0 {
+            st.magnify[tab] = stick_zoom(st.magnify[tab], zooms, dt);
         }
     }
     // On Quests and Misc the right stick's up and down scrolls the right pane smoothly
@@ -1742,7 +2131,8 @@ fn take_input(st: &mut DataState, tab: usize, l: &Lists, game: &mut Game, input:
             // The A button's hints do what Enter does on the tab.
             Act::Button(k) if k.is_a() => use_it = true,
             Act::Button(ButtonKind::PlaceMarker) => place_marker(st, tab, game, input.keys.any_pressed([KeyCode::ShiftLeft, KeyCode::ShiftRight])),
-            Act::Button(k) => button(st, k, input),
+            Act::Button(ButtonKind::ShowLocation) => show_location(st, tab, l, input),
+            Act::Button(k) => button(st, k),
             Act::Bar(b) if tab == QUESTS || tab == NOTES => bar_act(st, b, pointer, &mut pane),
             Act::PaneTo(v) if tab == QUESTS || tab == NOTES => pane.drag += v - st.text_first,
             _ => {}
@@ -1758,7 +2148,15 @@ fn take_input(st: &mut DataState, tab: usize, l: &Lists, game: &mut Game, input:
     }
     if len > 0 {
         st.sel[tab] = st.sel[tab].min(len - 1);
-        st.first[tab] = model::keep_in_view(st.sel[tab], st.first[tab].min(len - 1), st.fit[tab]);
+        if st.manual_list.is_some_and(|(old_tab, selected)| old_tab != tab || (selected != st.sel[tab] && !st.pointer_pick)) {
+            st.manual_list = None;
+        }
+        if st.manual_list.is_some() {
+            st.first[tab] = st.first[tab].min(len.saturating_sub(st.fit[tab].max(1)));
+            st.manual_list = Some((tab, st.sel[tab]));
+        } else {
+            st.first[tab] = model::keep_in_view(st.sel[tab], st.first[tab].min(len - 1), st.fit[tab]);
+        }
     }
     let shows = pane_key(st, tab, l);
     scroll_pane(st, tab, shows, pane);
@@ -1766,13 +2164,9 @@ fn take_input(st: &mut DataState, tab: usize, l: &Lists, game: &mut Game, input:
     // asks to travel there (`travel`); so does the controller's A (the confirm button) on a
     // highlighted marker [observed: the original; docs/design/controller.md §3].
     let mouse = (input.buttons.just_pressed(MouseButton::Left), input.buttons.just_released(MouseButton::Left));
-    // The player's Map Selectable Companions tweak: a click on companions summons them,
-    // not a travel [design: docs/design/tweaks.md].
-    let summon_click = tab == WORLD && mouse.1 && !st.companions_under.is_empty() && !on_button(st, tab, pointer) && st.press.is_some_and(|(_, moved)| moved <= CLICK_SLOP);
-    if summon_click {
-        st.press = None;
-        input.summon.write(SummonCompanions(st.companions_under.clone()));
-    } else if let Some(m) = travel_ask(st, tab, pointer, mouse, travel) {
+    // A click on the map is taken once it is drawn ([`take_click`]): the Map Selectable
+    // Companions tweak's summon, a travel or Place Marker.
+    if let Some(m) = travel_ask(st, tab, pointer, mouse, travel) {
         st.travel_pending = Some(m);
     }
     // Dragging a map moves the point at its middle: the left button held down on it (not
@@ -1935,6 +2329,11 @@ fn drag_bar(st: &mut DataState, held: bool, pointer: Option<Vec2>, pane: &mut Pa
 /// turned off on the one playing [hypothesis: "Tune"].
 fn use_row(st: &mut DataState, tab: usize, i: usize, l: &Lists, game: &mut Game) {
     match tab {
+        // A co-op guest's list is the host's log, read only: the host's active quest
+        // stays the marked one [design].
+        QUESTS if game.script.as_ref().and_then(|s| s.rt.as_ref()).is_some_and(|rt| rt.game.coop_guest) => {
+            info!("pipboy data: the host's quest log is read only here; the host's active quest stays marked");
+        }
         QUESTS => {
             if let Some(q) = l.quests.get(i).filter(|q| !q.done) {
                 st.active_quest = Some(q.form);
@@ -1942,11 +2341,29 @@ fn use_row(st: &mut DataState, tab: usize, i: usize, l: &Lists, game: &mut Game)
                 // Scripts read the player's pick too (not counted as a ForceActiveQuest).
                 if let Some(rt) = game.script.as_mut().and_then(|s| s.rt.as_mut()) {
                     rt.game.ui.active_quest = Some(FormId(q.form));
+                    rt.game.refresh_current_objective();
                 }
             }
         }
         RADIO => {
-            let (Some((base, name)), Some(places)) = (l.stations.get(i), game.places.as_ref()) else { return };
+            let Some((base, name)) = l.stations.get(i) else { return };
+            if let Some(radio) = game.radio.as_deref_mut() {
+                if let Some(cm_handle) = radio.find_codemod_station_by_id(*base) {
+                    if l.playing == Some(*base) {
+                        radio.tune_codemod_station(None);
+                        info!("pipboy data: codemod radio off");
+                    } else {
+                        radio.tune_codemod_station(Some(cm_handle));
+                        if let Some(rt) = game.script.as_mut().and_then(|s| s.rt.as_mut()) {
+                            rt.game.radio.pipboy.on = false;
+                        }
+                        info!("pipboy data: codemod radio tuned to {name}");
+                    }
+                    return;
+                }
+                radio.tune_codemod_station(None);
+            }
+            let Some(places) = game.places.as_ref() else { return };
             let Some(&station) = places.station_ref.get(base) else { return };
             let Some(rt) = game.script.as_mut().and_then(|s| s.rt.as_mut()) else { return };
             let p = &mut rt.game.radio.pipboy;
@@ -2023,7 +2440,7 @@ fn popup_input(st: &mut DataState, input: &mut Input, game: &mut Game) {
         Ask::Travel(_) | Ask::Refused => {
             info!("fast travel: answered {word:?}");
             if let Some(m) = travel {
-                input.go.write(FastTravelGo(m));
+                input.go.write(FastTravelConfirmed(m));
             }
         }
     }
@@ -2115,6 +2532,18 @@ fn choose(p: &mut Popup, hold: &mut BoxHold, pointer: Option<Vec2>, b: &BoxInput
 /// ([`marker::Words`]). Under the player's No Place Marker Popup tweak it answers at once
 /// ([`marker::quick`]) [design: docs/design/tweaks.md].
 fn place_marker(st: &mut DataState, tab: usize, game: &mut Game, shift: bool) {
+    // A map that cannot be drawn now (no place, or a worldspace without map data: entered on
+    // this frame, before the map was built) has nothing under its box, whatever another map left
+    // there (#3324).
+    let shown = game.location.is_some()
+        && match tab {
+            WORLD => map_of(st, game).is_some(),
+            LOCAL => game.player.is_some(),
+            _ => false,
+        };
+    if !shown {
+        blank_map(st, tab);
+    }
     let Some(at) = st.spot.get(tab).copied().flatten() else {
         info!("pipboy map: Place Marker: no place under the highlight box");
         return;
@@ -2131,6 +2560,58 @@ fn place_marker(st: &mut DataState, tab: usize, game: &mut Game, shift: bool) {
     let (text, buttons) = marker::Words::of(ask, |(name, ours)| super::labels::label(name, ours).to_string());
     info!("pipboy map: Place Marker asks {text:?} ({} answers) for ({:.0}, {:.0}) in {}", buttons.len(), at.pos[0], at.pos[1], FormId(at.space));
     st.popup = Some(Popup::marker(ask, text, buttons));
+}
+
+/// A click on a map this frame ([`DataState::map_click`]), taken once the map is laid out for
+/// good, so it reads the highlight box as drawn on the frame the button was let go (#3324):
+/// - on the World Map with companions under the box and the player's Map Selectable
+///   Companions tweak on, it summons them (returned for the caller to send) [design:
+///   docs/design/tweaks.md];
+/// - else on the World Map with a marker under the box it asks to travel there and makes it the
+///   Travel target;
+/// - else (the Local Map: anywhere) it drops the Travel target and asks Place Marker's question
+///   of the place under the box ([`place_marker`]); a map with no place under the box (a
+///   worldspace without map data) takes no click.
+///
+/// The click wins over Enter (or A, the Travel hint) in the same frame: the travel those asked
+/// is dropped, or becomes the click's own, so one question is asked [design]. The original's
+/// mouse gesture is a hypothesis (docs/handoff/observer-checks.md).
+fn take_click(st: &mut DataState, game: &mut Game, shift: bool) -> Option<SummonCompanions> {
+    let tab = st.map_click.take()?;
+    if !(tab == LOCAL || tab == WORLD) || st.popup.is_some() {
+        return None;
+    }
+    let name = if tab == WORLD { "world" } else { "local" };
+    let under = if tab == WORLD { st.cursor_marker } else { None };
+    if tab == WORLD && !st.companions_under.is_empty() {
+        drop_travel(st);
+        return Some(SummonCompanions(st.companions_under.clone()));
+    }
+    if tab == WORLD {
+        st.travel_marker = under;
+    }
+    match under {
+        Some(m) => st.travel_pending = Some(m),
+        None => {
+            drop_travel(st);
+            if st.spot[tab].is_none() {
+                info!("pipboy map: a click on the {name} map: no place under the highlight box");
+            } else {
+                info!("pipboy map: a click on the {name} map away from any marker: Place Marker");
+                place_marker(st, tab, game, shift);
+            }
+        }
+    }
+    None
+}
+
+/// A fast-travel question asked this frame (Enter, A, the Travel hint) not sent: a click took
+/// the frame ([`take_click`]).
+fn drop_travel(st: &mut DataState) {
+    if let Some(m) = st.travel_pending.take() {
+        info!("pipboy data: fast travel to {} not asked: a click on the map took the frame", FormId(m));
+    }
+    st.travel_redrawn = false;
 }
 
 /// Do what the answer to Place Marker's question says, on the game's marker (the one
@@ -2151,16 +2632,29 @@ fn answer_marker(st: &mut DataState, game: &mut Game, a: marker::MarkerAnswer) {
     }
 }
 
-fn button(st: &mut DataState, k: ButtonKind, input: &mut Input) {
+/// Show Location: the World Map, on the selected quest's target (#9044) [hypothesis: the
+/// owner's play of the original opens it on the quest's objective target;
+/// docs/handoff/observer-checks/9044-show-location.md].
+fn show_location(st: &mut DataState, tab: usize, l: &Lists, input: &mut Input) {
+    let quest = (tab == QUESTS).then(|| l.quests.get(st.sel[QUESTS]).map(|q| q.form)).flatten();
+    if let Some(q) = quest {
+        info!("pipboy data: Show Location for quest {}", FormId(q));
+    }
+    st.show_request = quest;
+    // Its targets are evaluated at once (`refresh_quest_targets`).
+    st.target_poll = 0.0;
+    input.pip_out.write(PipBoyInput::Tab(WORLD));
+}
+
+fn button(st: &mut DataState, k: ButtonKind) {
     match k {
         ButtonKind::NotesFilter => {
             st.notes_of_active = !st.notes_of_active;
             st.sel[NOTES] = 0;
             st.first[NOTES] = 0;
         }
-        ButtonKind::ShowLocation => {
-            input.pip_out.write(PipBoyInput::Tab(WORLD));
-        }
+        // With the quest list, in the acts' loop ([`show_location`]).
+        ButtonKind::ShowLocation => {}
         ButtonKind::Challenges => {
             st.challenges = !st.challenges;
             st.sel[NOTES] = 0;
@@ -2249,6 +2743,7 @@ fn build(st: &mut DataState, tab: usize, l: &Lists, game: &Game, pointer: Option
         quests: !l.quests.is_empty(),
         no_show_location: game.script.as_ref().and_then(|s| s.rt.as_ref()).is_some_and(|rt| rt.game.tweaks.no_show_quest_location),
         quest_done: l.quests.get(st.sel[QUESTS]).map(|q| q.done),
+        quests_read_only: game.script.as_ref().and_then(|s| s.rt.as_ref()).is_some_and(|rt| rt.game.coop_guest),
         notes: l.has_notes,
         notes_of_active: st.notes_of_active,
         audio,
@@ -2287,6 +2782,9 @@ struct HintFacts {
     /// Quests are listed, and whether the selected one is done.
     quests: bool,
     quest_done: Option<bool>,
+    /// The list is the host's log, read only (a co-op guest): the
+    /// make-active hint is dim, as on a quest done [design].
+    quests_read_only: bool,
     /// The player's tweak drops Show Location [design: docs/design/tweaks.md].
     no_show_location: bool,
     /// The player has a note (whatever the filter keeps); the notes' filter is on; the
@@ -2340,7 +2838,7 @@ fn tab_buttons(tab: usize, f: &HintFacts) -> Vec<Button> {
     let b = |word, key, dim, kind| Button { hint: Hint::new(word, key, dim), kind };
     let a = match tab {
         WORLD => Some(b(built_in_label("sTravel"), a_key(), !f.marker, ButtonKind::Travel)),
-        QUESTS if f.quests => Some(b(built_in_label("sMakeActiveQuest"), a_key(), f.quest_done != Some(false), ButtonKind::MakeActive)),
+        QUESTS if f.quests => Some(b(built_in_label("sMakeActiveQuest"), a_key(), f.quest_done != Some(false) || f.quests_read_only, ButtonKind::MakeActive)),
         NOTES => f.audio.map(|playing| b(built_in_label(if playing { "sStopAudio" } else { "sPlayAudio" }), a_key(), false, ButtonKind::PlayAudio)),
         RADIO if f.stations => Some(b(built_in_label("sTune"), a_key(), false, ButtonKind::Tune)),
         _ => None,
@@ -2368,26 +2866,92 @@ fn tab_buttons(tab: usize, f: &HintFacts) -> Vec<Button> {
 const CHALLENGES: &str = "Challenges";
 
 fn quest_name(game: &Game, q: u32) -> String {
+    if let Some(cq) = game.p2c1.as_deref().and_then(|b| b.quest_by_form(q)) {
+        return cq.title;
+    }
     game.script.as_ref().and_then(|s| s.rt.as_ref()).and_then(|rt| rt.game.data.quests.get(&FormId(q))).and_then(|d| d.name.clone()).unwrap_or_default()
 }
 
-/// The quest's objectives shown or done, with text.
+/// The quest's objectives shown or done, with text: on a co-op guest, the host's.
 fn objectives(game: &Game, q: u32) -> Vec<Row> {
+    if let Some(cq) = game.p2c1.as_deref().and_then(|b| b.quest_by_form(q)) {
+        let mut rows = Vec::new();
+        for o in cq.objectives.values() {
+            let done = matches!(
+                o.state,
+                fnv_codemod::phase2c1::ObjectiveState::Completed
+                    | fnv_codemod::phase2c1::ObjectiveState::Failed
+            );
+            let text = if matches!(o.state, fnv_codemod::phase2c1::ObjectiveState::Failed) {
+                format!("{} (Failed)", o.text)
+            } else {
+                o.text.clone()
+            };
+            rows.push(Row {
+                text,
+                mark: if done { Mark::Filled } else { Mark::Empty },
+                done,
+            });
+        }
+        if let Some(log) = cq.log_entry.as_deref().filter(|s| !s.trim().is_empty()) {
+            rows.push(Row {
+                text: log.trim().to_string(),
+                mark: Mark::None,
+                done: false,
+            });
+        } else if !cq.description.trim().is_empty() {
+            rows.push(Row {
+                text: cq.description.trim().to_string(),
+                mark: Mark::None,
+                done: false,
+            });
+        }
+        return rows;
+    }
     let Some(rt) = game.script.as_ref().and_then(|s| s.rt.as_ref()) else { return Vec::new() };
-    let (Some(def), Some(state)) = (rt.game.data.quests.get(&FormId(q)), rt.game.quests.get(&FormId(q))) else { return Vec::new() };
-    let mut lines: Vec<ObjectiveLine> = state
-        .objectives
-        .iter()
-        .filter(|(_, o)| o.displayed || o.completed)
-        .filter_map(|(i, o)| {
-            def.objectives.get(i)?;
+    let g = &rt.game;
+    let Some(def) = g.data.quests.get(&FormId(q)) else { return Vec::new() };
+    let shown: Vec<(i32, bool)> = match (&g.coop_host_quest, g.quests.get(&FormId(q))) {
+        (Some(h), _) if g.coop_guest && h.quest.0 == q => h.objectives.iter().map(|(i, done)| (*i, *done)).collect(),
+        // Another quest of the host's: its objectives as the host's story carries them,
+        // else as the host's quest view last showed them.
+        _ if g.coop_guest => match g.coop_host_story.quests.get(&FormId(q)).filter(|s| !s.objectives.is_empty()) {
+            Some(s) => s.objectives.iter().map(|(i, done)| (*i, *done)).collect(),
+            None => g.coop_host_objectives.get(&FormId(q)).map(|o| o.iter().map(|(i, done)| (*i, *done)).collect()).unwrap_or_default(),
+        },
+        (_, Some(state)) => state.objectives.iter().filter(|(_, o)| o.displayed || o.completed).map(|(i, o)| (*i, o.completed)).collect(),
+        (_, None) => Vec::new(),
+    };
+    let mut lines: Vec<ObjectiveLine> = shown
+        .into_iter()
+        .filter_map(|(i, done)| {
+            def.objectives.get(&i)?;
             // SetObjectiveText's first (`fnv_game::nvse_jip10`).
-            let text = rt.game.expand_codes(&rt.game.objective_text(FormId(q), *i)?);
-            (!text.trim().is_empty()).then(|| ObjectiveLine { index: *i, text: text.trim().to_string(), done: o.completed })
+            let text = g.expand_codes(&g.objective_text(FormId(q), i)?);
+            (!text.trim().is_empty()).then(|| ObjectiveLine { index: i, text: text.trim().to_string(), done })
         })
         .collect();
     model::sort_objectives(&mut lines);
-    lines.into_iter().map(|o| Row { text: o.text, mark: if o.done { Mark::Filled } else { Mark::Empty }, done: o.done }).collect()
+    let mut rows: Vec<Row> = lines.into_iter().map(|o| Row { text: o.text, mark: if o.done { Mark::Filled } else { Mark::Empty }, done: o.done }).collect();
+    if let Some(line) = claimed_line(g, FormId(q)) {
+        rows.push(Row { text: line, mark: Mark::None, done: false });
+    }
+    rows
+}
+
+/// A co-op guest's quest whose stages it claimed this session (joint progression,
+/// `fnv_game::coop_joint`, coop-shared-progress.md §3.5): a last line under its objectives saying they also
+/// count in this character's own save; a quest it does not sync (its line sat out:
+/// docs/design/coop-quest-sync.md §3) says so instead [design: our own words].
+fn claimed_line(g: &fnv_game::game::Game, q: FormId) -> Option<String> {
+    if !g.coop_guest {
+        return None;
+    }
+    if g.player.quest_sync.on == Some(true) && !g.coop_takes_quest(Some(q)) {
+        return Some(fnv_util::words::tr("Sitting out: not shared with your own save").to_string());
+    }
+    let n = g.player.claims.stages.get(&q).map_or(0, |s| s.len());
+    (n > 0).then(|| fnv_util::words::tr("Shared quest progress: also counts in your own save").to_string())
 }
 
 /// The heading's place name, kept per cell.
@@ -2440,7 +3004,13 @@ fn stick_cursor(at: Vec2, v: Vec2, dt: f32) -> (Vec2, Vec2) {
     MapView::bare(hand_built_window()).stick(at, v, dt, CURSOR_SPEED)
 }
 
-/// Zoom `mag` by the left stick's up and down `y` (up positive, in; down out) for `dt`
+/// What the two sticks do on a map: the left one moves the highlight box, the right
+/// one's up and down zooms (#6675).
+fn map_sticks(left: Vec2, right: Vec2) -> (Vec2, f32) {
+    (left, right.y)
+}
+
+/// Zoom `mag` by the right stick's up and down `y` (up positive, in; down out) for `dt`
 /// seconds, smoothly while held, between [`ZOOM`].
 fn stick_zoom(mag: f32, y: f32, dt: f32) -> f32 {
     (mag * ZOOM_STEP.powf(y * ZOOM_STICK_STEPS * dt)).clamp(ZOOM.0, ZOOM.1)
@@ -2489,13 +3059,15 @@ fn travel_target(kept: Option<u32>, under: Option<u32>, aiming: bool, shown: &[u
     under.or(kept.filter(|_| aiming)).filter(|m| shown.contains(m))
 }
 
-/// The marker the World Map asks to travel to this frame, at most one (#1897): a click on
-/// the map (the left button let go, `mouse.1`, near where it went down, `mouse.0`) on a
-/// marker, or `travel` (Enter, the controller's A, the Travel hint's click) to the Travel
-/// target ([`travel_target`]). A press on a button at the right is the button's, never a
-/// map click; a click on the map away from any marker drops the Travel target.
+/// The marker the World Map asks to travel to this frame by `travel` (Enter, the controller's
+/// A, the Travel hint's click): the Travel target ([`travel_target`]). A click on a map (the
+/// left button let go, `mouse.1`, near where it went down, `mouse.0`) sets
+/// [`DataState::map_click`], resolved once the map is drawn against the highlight box as
+/// drawn on that frame ([`take_click`], #1897, #3324): a marker under it asks to travel there,
+/// none asks Place Marker's question. A press on a button at the right is the button's, never
+/// a map click; a press that moved more than [`CLICK_SLOP`] before it was let go is a drag.
 fn travel_ask(st: &mut DataState, tab: usize, pointer: Option<Vec2>, (pressed, released): (bool, bool), travel: bool) -> Option<u32> {
-    if tab != WORLD {
+    if !(tab == WORLD || tab == LOCAL) {
         st.press = None;
         return None;
     }
@@ -2505,16 +3077,14 @@ fn travel_ask(st: &mut DataState, tab: usize, pointer: Option<Vec2>, (pressed, r
     } else if let (Some((from, moved)), Some(p)) = (st.press.as_mut(), pointer) {
         *moved = moved.max(p.distance(*from));
     }
-    let mut clicked = None;
     if released {
         if let Some((_, moved)) = st.press.take().filter(|_| !over_button) {
-            if moved <= CLICK_SLOP {
-                st.travel_marker = st.cursor_marker;
-                clicked = st.cursor_marker;
+            if moved <= CLICK_SLOP && in_window(map_window(st, tab), pointer).is_some() {
+                st.map_click = Some(tab);
             }
         }
     }
-    clicked.or(st.travel_marker.filter(|_| travel))
+    st.travel_marker.filter(|_| travel && tab == WORLD)
 }
 
 /// The highlight box: at the pointer while it is over the map, else where it was left
@@ -2541,24 +3111,83 @@ pub(crate) fn nearest(places: impl Iterator<Item = Vec2>, want: Vec2) -> Option<
 }
 
 /// Whether the player knows a marker (`Some`), and whether it is drawn as discovered
-/// (`true`): found within its radius, or made a travel target by ShowMap's or
-/// ShowAllMapMarkers' canTravel (owner 2026-10-23: `tmm 1` shows every marker with its own
-/// icon). Known also when shown by ShowMap, ShowAllMapMarkers (which leaves out markers
-/// flagged "Show All" Hidden, FNAM bit 4 [documented: xEdit's flag names,
-/// schemas/fnv/world.json], when asked to) or by its Visible flag [hypothesis]; those
-/// keep the undiscovered icon.
+/// (`true`): found within its radius, made a travel target by ShowMap's or
+/// ShowAllMapMarkers' canTravel (owner 2026-10-23: `tmm 1` shows every marker with its
+/// own icon), explicitly enabled as a travel target by a script's `SetMapMarkerTravel 1`
+/// once visible/shown, or authored with both Visible and Can Travel To (`FNAM=3`, drawn
+/// as discovered with its own icon [hypothesis: mirrors observed `GetMapMarkerVisible=2`
+/// / `GetMapMarkerTravel=1` script values from observer check 252 (#3468) and the
+/// 2026-11-22 live map-marker probe without an observed Pip-Boy icon capture]). The
+/// authored Can Travel To flag (`FNAM` bit 2) alone does not mark an undiscovered marker
+/// as known or discovered. Known also when shown by ShowMap, ShowAllMapMarkers (which
+/// leaves out markers flagged "Show All" Hidden, FNAM bit 4 or `SetMapMarkerHidden`
+/// [documented: xEdit's flag names, schemas/fnv/world.json], when asked to) or by its
+/// Visible flag (`FNAM` bit 1 or `SetMapMarkerVisible`) [hypothesis]; those keep the
+/// undiscovered icon.
 fn known(st: &DataState, game: &Game, m: &read::Marker) -> Option<bool> {
-    let hidden = m.flags & 4 != 0;
     let rt = game.script.as_ref().and_then(|s| s.rt.as_ref());
-    let shown = rt.is_some_and(|rt| rt.game.map_marker_shown(FormId(m.form), hidden));
-    let by_script = shown
-        && rt.is_some_and(|rt| {
-            let p = &rt.game.player;
-            p.travel_markers.contains(&FormId(m.form)) || p.all_markers.is_some_and(|a| a.shown && a.travel)
-        });
-    let found = st.discovered.contains(&m.form) || by_script;
-    let enabled = game.sim.as_ref().is_none_or(|s| s.present(m.form));
-    (enabled && (found || shown || m.flags & 1 != 0)).then_some(found)
+    let id = FormId(m.form);
+    let flags = rt.and_then(|rt| rt.game.marker_flags(id)).unwrap_or(m.flags);
+    let hidden = flags & fnv_game::nvse_lu2::MARKER_HIDDEN != 0;
+    let visible_flag = flags & fnv_game::nvse_lu2::MARKER_VISIBLE != 0;
+    let script_visible = rt.and_then(|rt| rt.game.marker_flag_override(id, fnv_game::nvse_lu2::MARKER_VISIBLE));
+    let script_travel = rt.and_then(|rt| rt.game.marker_flag_override(id, fnv_game::nvse_lu2::MARKER_TRAVEL));
+    let shown = rt.is_some_and(|rt| rt.game.map_marker_shown(id, hidden));
+    let is_cm = is_codemod_marker(m.form);
+    let enabled = is_cm || game.sim.as_ref().is_none_or(|s| s.present(m.form));
+    let discovered = st.discovered.contains(&m.form);
+    let visible = match script_visible {
+        Some(false) => shown,
+        _ => discovered || shown || visible_flag,
+    };
+    if !(enabled && visible) {
+        return None;
+    }
+    let travel = if is_cm {
+        discovered && (m.flags & fnv_game::nvse_lu2::MARKER_TRAVEL != 0)
+    } else if let Some(rt) = rt.filter(|rt| rt.game.marker_flags(id).is_some()) {
+        if script_travel == Some(false) {
+            false
+        } else {
+            discovered || rt.game.marker_travel(id)
+        }
+    } else {
+        let by_script = shown
+            && script_travel != Some(false)
+            && rt.is_some_and(|rt| {
+                let p = &rt.game.player;
+                p.travel_markers.contains(&id) || p.all_markers.is_some_and(|a| a.shown && a.travel)
+            });
+        discovered || by_script || (m.flags & 3 == 3)
+    };
+    Some(travel)
+}
+
+fn marker_kind(rt: Option<&crate::script::Runtime>, m: &read::Marker) -> u8 {
+    rt.and_then(|rt| rt.game.marker_kind(FormId(m.form))).unwrap_or(m.kind)
+}
+
+fn marker_custom_icon(rt: Option<&crate::script::Runtime>, m: &read::Marker) -> Option<String> {
+    rt.and_then(|rt| rt.game.custom_map_marker_icon(FormId(m.form))).map(str::to_string)
+}
+
+fn marker_name(rt: Option<&crate::script::Runtime>, m: &read::Marker) -> String {
+    rt.and_then(|rt| rt.game.map_marker_name_override(FormId(m.form))).map(str::to_string).unwrap_or_else(|| m.name.clone())
+}
+
+fn marker_reputation(rt: Option<&crate::script::Runtime>, m: &read::Marker) -> Option<(u32, String)> {
+    match rt.and_then(|rt| rt.game.map_marker_reputation_override(FormId(m.form))) {
+        Some(Some(rep)) => {
+            let g = &rt?.game;
+            if g.data.sig(rep) != Some(*b"REPU") {
+                return None;
+            }
+            let name = g.data.full_names.get(&rep).filter(|s| !s.trim().is_empty())?;
+            Some((rep.0, name.clone()))
+        }
+        Some(None) => None,
+        None => m.reputation.clone(),
+    }
 }
 
 /// The original's companions on the World Map: their names, in font 2 [documented: Stewie's
@@ -2576,7 +3205,7 @@ const LOCATION_FONT: usize = 1;
 /// the arrow].
 pub const COMPANION_MIN_DISTANCE: f32 = 4096.0;
 /// How far above its place a companion's name stands (canvas units) [design].
-const COMPANION_NAME_RISE: f32 = 14.0;
+pub(crate) const COMPANION_NAME_RISE: f32 = 14.0;
 /// How near the highlight box's middle a companion's place must be for a click to summon it,
 /// under the player's Map Selectable Companions tweak (canvas units) [design].
 const SUMMON_REACH: f32 = 24.0;
@@ -2610,45 +3239,74 @@ struct MapCompanion {
 
 /// The player's companions (teammates) in an exterior cell, with their worldspace; those
 /// within [`COMPANION_MIN_DISTANCE`] of `player` (worldspace, place) left out when it is
-/// given, and the knocked-out ones unless `show_down`.
+/// given, and the knocked-out ones unless `show_down`. Unmaterialized placed teammates
+/// fall back to their placement cell and position (`sim.refs`), as `quest_targets` does.
 fn map_companions(game: &Game, player: Option<(u32, [f32; 3])>, show_down: bool) -> Vec<MapCompanion> {
     let (Some(rt), Some(sim)) = (game.script.as_ref().and_then(|s| s.rt.as_ref()), game.sim.as_ref()) else { return Vec::new() };
     let mut out = Vec::new();
     for id in rt.game.teammates() {
-        let Some(s) = sim.world.peek(id) else { continue };
-        let Some(world) = s.cell.and_then(|c| sim.refs.cell_world.get(&c)).map(|w| w.0) else { continue };
+        let (cell, pos) = match sim.world.peek(id) {
+            Some(s) => (s.cell, s.pos),
+            None => match sim.refs.get(id) {
+                Some(p) => (p.cell, p.pos),
+                None => continue,
+            },
+        };
+        let Some(world) = cell.and_then(|c| sim.refs.cell_world.get(&c)).map(|w| w.0) else { continue };
         let down = rt.game.knockout(id).is_some();
         if (down && !show_down) || !sim.present(id.0) {
             continue;
         }
-        if player.is_some_and(|(w, p)| w == world && (s.pos[0] - p[0]).hypot(s.pos[1] - p[1]) < COMPANION_MIN_DISTANCE) {
+        if player.is_some_and(|(w, p)| w == world && (pos[0] - p[0]).hypot(pos[1] - p[1]) < COMPANION_MIN_DISTANCE) {
             continue;
         }
-        let name = sim.ref_name(Some(&rt.game), id.0).map(str::to_string).unwrap_or_else(|| rt.game.data.name(id));
-        out.push(MapCompanion { form: id, world, pos: s.pos, name, down });
+        let name = sim.ref_name(Some(&rt.game), id.0).map(std::borrow::Cow::into_owned).unwrap_or_else(|| rt.game.data.name(id));
+        out.push(MapCompanion { form: id, world, pos, name, down });
     }
     out
 }
 
 fn world_map(st: &mut DataState, game: &Game, pointer: Option<Vec2>, aiming: bool) -> MapShown {
-    let Some(world) = game.location.as_ref().map(|l| l.world) else { return empty_map() };
-    let Some(m) = map_of(st, game) else { return empty_map() };
+    let Some(world) = game.location.as_ref().map(|l| l.world) else { return blank_map(st, WORLD) };
+    let Some(m) = map_of(st, game) else { return blank_map(st, WORLD) };
     let mag = st.magnify[WORLD].max(ZOOM.0);
     let player = player_at(st, game, world);
+    let shown_at = st.show_request.filter(|&q| targets_ready(st, game, q)).and_then(|q| {
+        st.show_request = None;
+        show_target(st, game, &m, q)
+    });
+    if let Some(uv) = shown_at {
+        st.centre[WORLD] = Some(uv);
+        st.pointer_held = Some(pointer);
+    }
+    // Until the pointer moves, the box stays where Show Location put it.
+    let pointer = match st.pointer_held {
+        Some(held) if held == pointer => None,
+        _ => {
+            st.pointer_held = None;
+            pointer
+        }
+    };
     let centre = *st.centre[WORLD].get_or_insert_with(|| player.map_or([0.5, 0.5], |(p, _)| m.uv(p[0], p[1])));
     // The one viewport both drawings paint from and the pointer is read in.
     let view = MapView::world(map_window(st, WORLD), centre, Vec2::from(m.usable), mag);
+    if let Some(uv) = shown_at {
+        st.cursor[WORLD] = Some(view.to_window(uv));
+    }
     let (left, size) = (view.left, view.size);
     let on_map = |uv: [f32; 2]| view.to_window(uv);
     let mut marks = Vec::new();
     let mut names = Vec::new();
     let mut forms = Vec::new();
     let mut details = Vec::new();
-    let show_distance = game.script.as_ref().and_then(|s| s.rt.as_ref()).is_some_and(|rt| rt.game.tweaks.map_marker_distance);
+    let rt = game.script.as_ref().and_then(|s| s.rt.as_ref());
+    let show_distance = rt.is_some_and(|rt| rt.game.tweaks.map_marker_distance);
     let mut total = 0;
     let mut drawn_other = 0;
-    let red_recent = game.script.as_ref().and_then(|s| s.rt.as_ref()).is_some_and(|rt| rt.game.tweaks.recent_markers_red);
-    let all = markers(st, game).cloned().unwrap_or_default();
+    let red_recent = rt.is_some_and(|rt| rt.game.tweaks.recent_markers_red);
+    let rep_off = rt.is_some_and(|rt| rt.game.tweaks.hide_marker_reputation);
+    let _ = markers(st, game);
+    let all: Vec<read::Marker> = st.all_markers().cloned().collect();
     for mk in &all {
         let Some(projection) = map_for(st, game, mk.world).filter(|p| p.root == m.root) else { continue };
         total += 1;
@@ -2656,14 +3314,17 @@ fn world_map(st: &mut DataState, game: &Game, pointer: Option<Vec2>, aiming: boo
         drawn_other += usize::from(mk.world != world);
         let recent = red_recent && st.found_this_run.contains(&mk.form);
         let uv = projection.uv(mk.pos[0], mk.pos[1]);
-        let detail = mk.reputation.as_ref().map(|(rep, name)| model::reputation_line(name, standing(game, *rep)));
-        let (name, tile_detail) = if st.tile_rows { (mk.name.clone(), detail.clone()) } else { (String::new(), None) };
-        marks.push(MapMark { icon: Some((mk.kind, found)), highlighted: false, at: on_map(uv), form: mk.form, uv: Some(uv), name, detail: tile_detail, recent, outside: None });
-        names.push(mk.name.clone());
+        let kind = marker_kind(rt, mk);
+        let custom_icon = marker_custom_icon(rt, mk);
+        let label_name = marker_name(rt, mk);
+        let marker_rep = marker_reputation(rt, mk);
+        let detail = marker_rep.as_ref().map(|(rep, name)| model::reputation_line(name, standing(game, *rep).as_deref()));
+        let (name, tile_detail) = if st.tile_rows { (label_name.clone(), detail.clone()) } else { (String::new(), None) };
+        marks.push(MapMark { icon: Some((kind, found)), custom_icon, highlighted: false, at: on_map(uv), form: mk.form, uv: Some(uv), name, detail: tile_detail, recent, outside: None });
+        names.push(label_name);
         forms.push(mk.form);
         // The player's tweak leaves the reputation line out [design: docs/design/tweaks.md].
-        let rep_off = game.script.as_ref().and_then(|s| s.rt.as_ref()).is_some_and(|rt| rt.game.tweaks.hide_marker_reputation);
-        let rep = mk.reputation.as_ref().filter(|_| !rep_off).map(|(rep, name)| model::reputation_line(name, standing(game, *rep)));
+        let rep = marker_rep.as_ref().filter(|_| !rep_off).map(|(rep, name)| model::reputation_line(name, standing(game, *rep).as_deref()));
         // The player's tweak: how far the marker is, on the same line [design: docs/design/tweaks.md].
         let far = player.filter(|_| show_distance && mk.world == world).map(|(p, _)| model::distance_text(((mk.pos[0] - p[0]).powi(2) + (mk.pos[1] - p[1]).powi(2)).sqrt()));
         details.push(match (rep, far) {
@@ -2671,10 +3332,24 @@ fn world_map(st: &mut DataState, game: &Game, pointer: Option<Vec2>, aiming: boo
             (r, d) => r.or(d),
         });
     }
+    // The other co-op players: outdoors in a worldspace of this map where they stand, indoors at
+    // a door outdoors into their interior, with "In <cell>" under the name.
+    for (mate, (mate_world, at), inside) in mate_spots(st, game) {
+        let Some(projection) = map_for(st, game, mate_world).filter(|p| p.root == m.root) else { continue };
+        let uv = projection.uv(at[0], at[1]);
+        marks.push(MapMark { icon: Some((HEAD_KIND, true)), custom_icon: Some(crate::coop_mates::HEAD.into()), highlighted: false, at: on_map(uv), form: mate.reference, uv: Some(uv), name: if st.tile_rows { mate.name.clone() } else { String::new() }, detail: inside.clone().filter(|_| st.tile_rows), recent: false, outside: None });
+        names.push(mate.name.clone());
+        forms.push(mate.reference);
+        details.push(inside);
+    }
     let mut quests = Vec::new();
     let mut targets = Vec::new();
     let mut target_uvs = Vec::new();
-    for t in quest_targets(st, game).into_iter().filter(|t| t.interior.is_none() && t.world_map) {
+    let mut drawn_targets = quest_targets(st, game);
+    if let Some(q) = st.shown_quest.filter(|&q| Some(q) != st.active_quest) {
+        drawn_targets.extend(targets_of(st, game, q));
+    }
+    for t in drawn_targets.into_iter().filter(|t| t.interior.is_none() && t.world_map) {
         let Some(projection) = map_for(st, game, t.world).filter(|p| p.root == m.root) else { continue };
         let uv = projection.uv(t.pos[0], t.pos[1]);
         let at = on_map(uv);
@@ -2735,11 +3410,14 @@ fn world_map(st: &mut DataState, game: &Game, pointer: Option<Vec2>, aiming: boo
     let (no_min, show_down, location_font) = tw.unwrap_or_default();
     let summon = game.script.as_ref().and_then(|s| s.rt.as_ref()).map(|rt| (rt.game.tweaks.map_summon_companions, rt.game.tweaks.summon_unconscious));
     let mut companions = Vec::new();
+    let mut companion_uvs = Vec::new();
     let mut forms_shown = Vec::new();
     for c in map_companions(game, player.filter(|_| !no_min).map(|(p, _)| (world, p)), show_down) {
         let Some(projection) = map_for(st, game, c.world).filter(|p| p.root == m.root) else { continue };
+        let uv = projection.uv(c.pos[0], c.pos[1]);
         forms_shown.push((c.form, c.down));
-        companions.push((on_map(projection.uv(c.pos[0], c.pos[1])), c.name, c.down));
+        companions.push((on_map(uv), c.name.clone(), c.down));
+        companion_uvs.push((c.form.0, uv, c.name, c.down));
     }
     // The player's Map Selectable Companions tweak: the companions under the highlight box,
     // which a click summons [design: docs/design/tweaks.md].
@@ -2756,9 +3434,10 @@ fn world_map(st: &mut DataState, game: &Game, pointer: Option<Vec2>, aiming: boo
         st.companions_logged = Some(companions.len());
         info!("pipboy data: world map shows {} companions", companions.len());
     }
+    let companion_font = if location_font { LOCATION_FONT } else { COMPANION_FONT };
     MapShown {
         companions,
-        companion_font: if location_font { LOCATION_FONT } else { COMPANION_FONT },
+        companion_font,
         picture: Some((m.texture.clone(), Rect::from_corners(left, left + size))),
         outline: None,
         reset_cells: Arc::default(),
@@ -2771,8 +3450,54 @@ fn world_map(st: &mut DataState, game: &Game, pointer: Option<Vec2>, aiming: boo
         cursor,
         label,
         detail,
-        world: Some(WorldParts { view, texture: m.texture.clone(), mag, quests: target_uvs, custom: custom_uv, arrow: arrow_uv, ends, outline: None, rows: None, want: st.cursor[WORLD].unwrap_or(view.mid()) }),
+        world: Some(WorldParts {
+            view,
+            texture: m.texture.clone(),
+            mag,
+            quests: target_uvs,
+            custom: custom_uv,
+            arrow: arrow_uv,
+            ends,
+            outline: None,
+            rows: None,
+            want: st.cursor[WORLD].unwrap_or(view.mid()),
+            companions: companion_uvs,
+            companion_font: companion_font as u8,
+        }),
     }
+}
+
+/// Whether quest `q`'s targets are known to [`targets_of`]: from the code mods' quests, or
+/// evaluated by `refresh_quest_targets` (as the marked quest or as Show Location's); without
+/// a script runtime there is nothing to wait for.
+fn targets_ready(st: &DataState, game: &Game, q: u32) -> bool {
+    let modded = game.p2c1.as_deref().is_some_and(|b| b.quest_by_form(q).is_some());
+    let no_rt = game.script.as_ref().and_then(|s| s.rt.as_ref()).is_none();
+    modded || no_rt || st.target_quest == Some(FormId(q)) || st.extra_checked == Some(FormId(q))
+}
+
+/// Where on world map `m` Show Location puts quest `q` (#9044): its first target outdoors in a
+/// worldspace of the map's family, for a target indoors the door outdoors into it
+/// ([`targets_of`]); `None`, logged, leaves the map as it was.
+fn show_target(st: &mut DataState, game: &Game, m: &WorldMap, q: u32) -> Option<[f32; 2]> {
+    st.shown_quest = Some(q);
+    let targets = targets_of(st, game, q);
+    first_on_map(st, game, m, q, targets)
+}
+
+/// The first of quest `q`'s `targets` outdoors on world map `m` (an interior's target is
+/// skipped for the door outdoors into it that follows it, [`targets_of`]).
+fn first_on_map(st: &mut DataState, game: &Game, m: &WorldMap, q: u32, targets: Vec<Target>) -> Option<[f32; 2]> {
+    for t in targets.into_iter().filter(|t| t.interior.is_none() && t.world_map) {
+        let Some(projection) = map_for(st, game, t.world).filter(|p| p.root == m.root) else { continue };
+        let uv = projection.uv(t.pos[0], t.pos[1]);
+        if uv.iter().all(|v| v.is_finite()) {
+            info!("pipboy data: Show Location centres the world map on quest {}'s target {}", FormId(q), FormId(t.form));
+            return Some(uv);
+        }
+    }
+    info!("pipboy data: Show Location: quest {} has no target on this world map; the map stays as it was", FormId(q));
+    None
 }
 
 /// The arrow in `glow_cursor.dds` (32 × 64 texels): a pointer in its upper half, its tip at
@@ -2803,11 +3528,26 @@ pub(crate) fn arrow_turn(heading: f32) -> f32 {
 }
 
 /// The player's standing with reputation `rep` (its title), when the scripts' game runs.
-fn standing(game: &Game, rep: u32) -> Option<&'static str> {
+fn standing(game: &Game, rep: u32) -> Option<String> {
     let rt = game.script.as_ref().and_then(|s| s.rt.as_ref())?;
-    let [infamy, fame] = rt.game.player.reputation.get(&FormId(rep)).copied().unwrap_or_default();
+    let [infamy, fame] = rt.game.shown_reputation().get(&FormId(rep)).copied().unwrap_or_default();
     let scale = rt.game.data.reputations.get(&FormId(rep)).copied().unwrap_or(0.0) as f64;
-    Some(crate::reputation::title(fnv_game::functions::reputation_level(fame, scale), fnv_game::functions::reputation_level(infamy, scale)))
+    let setting = |n: &str| game.sim.as_ref().and_then(|s| crate::reputation::string_setting(&s.forms.settings, n));
+    Some(crate::reputation::title_shown(fnv_game::functions::reputation_level(fame, scale), fnv_game::functions::reputation_level(infamy, scale), setting))
+}
+
+/// A map that cannot be drawn (no place, or a worldspace without map data): nothing under its
+/// highlight box, so Place Marker and a click find no place left from another map, and no
+/// marker to travel to (#3324).
+fn blank_map(st: &mut DataState, tab: usize) -> MapShown {
+    st.spot[tab] = None;
+    st.custom_on_map[tab] = None;
+    if tab == WORLD {
+        st.cursor_marker = None;
+        st.travel_marker = None;
+        st.companions_under.clear();
+    }
+    empty_map()
 }
 
 fn empty_map() -> MapShown {
@@ -2828,23 +3568,180 @@ fn local_scale(interior: bool) -> f32 {
 const OUTLINE_BUDGET: std::time::Duration = std::time::Duration::from_millis(6);
 const OUTLINE_BATCH: usize = 256;
 
+/// Per-frame raycast budget for Local Map outline generation [design].
+/// Leaves vanilla (`res_scale == 1`) and warm refreshes (`!cold`) at [`OUTLINE_BUDGET`] (6 ms),
+/// and scales up while cold (no previous outline on screen yet) when `HighResLocalMaps`
+/// (`res_scale > 1`) multiplies the sample count by `res_scale²` so the map does not sit blank
+/// for dozens of frames.
+pub(crate) fn outline_budget(res_scale: u32, cold: bool) -> std::time::Duration {
+    if !cold || res_scale <= 1 {
+        return OUTLINE_BUDGET;
+    }
+    let mult = res_scale.saturating_mul(res_scale).clamp(1, 6);
+    OUTLINE_BUDGET * mult
+}
+
+fn outline_window(viewport: Rect, interior: Option<u32>) -> Vec2 {
+    // [design] Cover the snapped centre's maximum offset with room for a pan while
+    // the next grid is building. The image is still mapped in game coordinates.
+    viewport.size() * if interior.is_some() { 1.0 } else { 1.25 }
+}
+
+impl DataState {
+    fn follow_local_space(&mut self, loc: &Location) {
+        let space = (loc.interior, loc.world);
+        if self.local_space.replace(space).is_some_and(|previous| previous != space) {
+            // [design] A remembered pan belongs to its previous coordinate space.
+            self.centre[LOCAL] = None;
+            self.cursor[LOCAL] = None;
+            self.outline = None;
+            self.outline_last = None;
+            self.outline_land.clear();
+        }
+    }
+}
+
+fn resolve_outline_res_scale(st: &mut DataState, data: Option<&GameData>) -> u32 {
+    if let Some(scale) = st.outline_res_scale {
+        return scale;
+    }
+    let Some(data) = data else {
+        return 1;
+    };
+    let scale = match outline::HighResLocalMapsConfig::load_from_vfs(&data.vfs) {
+        Some(cfg) => {
+            info!("pipboy data: loaded {} (outline res_scale={}x)", outline::HIGH_RES_LOCAL_MAPS_INI_PATH, cfg.res_scale);
+            cfg.res_scale
+        }
+        None => 1,
+    };
+    st.outline_res_scale = Some(scale);
+    scale
+}
+
+fn prepare_outline_frame(st: &mut DataState, interior: Option<u32>, world: u32, feet: [f32; 3], scale: f32, viewport: Rect, res_scale: u32) -> (Outline, bool) {
+    let centre = st.centre[LOCAL].unwrap_or([feet[0], feet[1]]);
+    let window = outline_window(viewport, interior);
+    let frame = Outline::sized_scaled(interior, world, centre, feet[2], window, scale, res_scale);
+    let mag = st.magnify[LOCAL].max(ZOOM.0);
+    let half_vis = viewport.size() * (scale / mag) * 0.5;
+    let (vis_w, vis_e, vis_s, vis_n) = (centre[0] - half_vis.x, centre[0] + half_vis.x, centre[1] - half_vis.y, centre[1] + half_vis.y);
+
+    let replace = st.outline.as_ref().is_none_or(|cur| {
+        if !cur.done() && same_place(&cur.key, &frame.key) && (cur.step - frame.step).abs() <= 1e-4 && cur.size == frame.size && cur.covers_rect(vis_w, vis_e, vis_s, vis_n) {
+            return false;
+        }
+        cur.key != frame.key || cur.origin != frame.origin || cur.size != frame.size || cur.step != frame.step
+    });
+    if replace {
+        let mut next = Outline::new_scaled(interior, world, centre, feet[2], window, scale, res_scale);
+        let east = next.origin[0] + next.size[0] as f32 * next.step;
+        let south = next.origin[1] - next.size[1] as f32 * next.step;
+        let west = next.origin[0];
+        let north = next.origin[1];
+        st.outline_land.retain(|&(x, y), _| {
+            let at = |g: i32| g as f32 * model::CELL;
+            at(x) <= east && at(x) + model::CELL > west && at(y) <= north && at(y) + model::CELL > south
+        });
+        let old = st.outline.take();
+        // Reuse overlapping already-cast heights from the previous active grid and the displayed
+        // finished grid so panning only raycasts the newly exposed strip.
+        match (old.as_ref(), st.outline_last.as_ref()) {
+            (Some(a), Some(b)) => next.seed_from(&[a, b]),
+            (Some(a), None) => next.seed_from(&[a]),
+            (None, Some(b)) => next.seed_from(&[b]),
+            (None, None) => {}
+        }
+        // The picture on screen stays until the new one is made, if it shows the same place.
+        if let Some(old) = old.filter(|o| o.image.is_some()) {
+            st.outline_last = Some(old);
+        }
+        st.outline_last = st.outline_last.take().filter(|o| same_place(&o.key, &frame.key));
+        st.outline = Some(next);
+    }
+    let high_priority = st.outline_last.as_ref().is_none_or(|o| !same_place(&o.key, &frame.key) || !o.covers_rect(vis_w, vis_e, vis_s, vis_n));
+    (frame, high_priority)
+}
+
 /// Make the Local Map's outline of the place (a grid of rays down through the physics
 /// world, [`outline`]; outdoors a ray landing nowhere takes the cell's landscape height)
 /// a few hundred rays a frame, and its picture when it is done; a new one when the map is
 /// panned off it or the player is elsewhere.
 fn advance_outline(st: &mut DataState, game: &mut Game, images: &mut Assets<Image>) {
+    let res_scale = st.outline_res_scale.unwrap_or(1);
     let (Some(loc), Some(player)) = (game.location.as_ref(), game.player.as_ref()) else { return };
     let (interior, world, feet) = (loc.interior, loc.world, player.feet);
     let scale = local_scale(interior.is_some());
-    let centre = st.centre[LOCAL].unwrap_or([feet[0], feet[1]]);
-    let key = Outline::key_for(interior, world, centre, feet[2], MAP.size(), scale);
-    if st.outline.as_ref().is_none_or(|o| o.key != key) {
-        st.outline = Some(Outline::new(interior, world, centre, feet[2], MAP.size(), scale));
-        st.outline_land.clear();
-    }
+    let viewport = map_window(st, LOCAL);
+    let (_, high_priority) = prepare_outline_frame(st, interior, world, feet, scale, viewport, res_scale);
     let Some(o) = st.outline.as_mut().filter(|o| !o.done()) else { return };
-    let lands = &mut st.outline_land;
-    let data = game.world.as_ref().filter(|_| interior.is_none()).map(|w| (w.lo, w.schema, w.index));
+    cast_outline(o, &mut st.outline_land, game, outline_budget(res_scale, high_priority));
+    if o.done() {
+        o.image = Some(images.add(o.picture()));
+        st.outline_last = None;
+        info!(
+            "pipboy data: local map outline {}x{} samples {} apart, {} landed ({})",
+            o.size[0],
+            o.size[1],
+            o.step,
+            o.hits(),
+            if o.interior { "interior" } else { "exterior" }
+        );
+    }
+}
+
+pub(crate) fn outline_filter(player_key: Option<fnv_phys::Key>) -> fnv_phys::Filter {
+    let mut filter = fnv_phys::Filter {
+        exclude_layers: fnv_phys::layers::object_ignores().union(fnv_phys::layers::actor_volumes()),
+        no_dynamic: true,
+        ..Default::default()
+    };
+    filter.exclude.extend(player_key);
+    filter
+}
+
+/// Cast independent rays in parallel when there is enough work, then resolve terrain
+/// misses on the calling thread in the outline's row order [design].
+pub(crate) fn advance_outline_batch(
+    outline: &mut Outline,
+    count: usize,
+    queries: &fnv_phys::world::Queries<'_>,
+    filter: &fnv_phys::Filter,
+    mut ground: impl FnMut(f32, f32) -> Option<f32>,
+) {
+    const PARALLEL_MIN: usize = 128;
+    const RAY_CHUNK: usize = 64;
+
+    let cast = |p, reach| queries.ray(p, [0.0, 0.0, -1.0], reach, filter).map(|hit| hit.point[2]);
+    if let Some(pool) = ComputeTaskPool::try_get() {
+        let rays = outline.collect_pending(count);
+        if rays.len() >= PARALLEL_MIN {
+            let hits = rays.par_chunk_map(pool, RAY_CHUNK, |_, chunk| {
+                let mut hits = [None; RAY_CHUNK];
+                for (height, &(_, p, reach)) in hits.iter_mut().zip(chunk) {
+                    *height = cast(p, reach);
+                }
+                hits
+            });
+            // Only the last chunk can be short. Zipping with the rays discards padding.
+            for ((idx, p, _), hit) in rays.into_iter().zip(hits.into_iter().flatten()) {
+                outline.heights[idx] = hit.or_else(|| ground(p[0], p[1]));
+            }
+        } else {
+            for (idx, p, reach) in rays {
+                outline.heights[idx] = cast(p, reach).or_else(|| ground(p[0], p[1]));
+            }
+        }
+    } else {
+        outline.advance(count, |p, reach| cast(p, reach).or_else(|| ground(p[0], p[1])));
+    }
+}
+
+/// Cast the outline's rays for up to `budget` (outdoors a ray landing nowhere takes the
+/// cell's landscape height, read once into `lands`).
+fn cast_outline(o: &mut Outline, lands: &mut HashMap<(i32, i32), Option<fnv_world::land_surface::Surface>>, game: &mut Game, budget: std::time::Duration) {
+    let world = o.key.1;
+    let data = game.world.as_ref().filter(|_| !o.interior).map(|w| (w.lo, w.schema, w.index));
     let grid = data.and_then(|(_, _, index)| index.worldspaces.get(&world)).map(|ws| &ws.grid);
     let mut ground = |x: f32, y: f32| -> Option<f32> {
         let ((lo, schema, index), grid) = (data?, grid?);
@@ -2859,52 +3756,53 @@ fn advance_outline(st: &mut DataState, game: &mut Game, images: &mut Assets<Imag
     };
     let Some(phys) = game.phys.as_mut() else { return };
     let player_key = phys.player.as_ref().map(|c| c.key());
-    phys.world.update_queries();
-    let q = phys.world.queries();
-    let mut filter = fnv_phys::Filter { exclude_layers: fnv_phys::layers::character_ignores().union(fnv_phys::layers::actor_volumes()), no_dynamic: true, ..Default::default() };
-    filter.exclude.extend(player_key);
+    let q = phys.world.queries_no_hitvol();
+    let filter = outline_filter(player_key);
     let started = std::time::Instant::now();
-    while !o.done() && started.elapsed() < OUTLINE_BUDGET {
-        o.advance(OUTLINE_BATCH, |p, reach| q.ray(p, [0.0, 0.0, -1.0], reach, &filter).map(|h| h.point[2]).or_else(|| ground(p[0], p[1])));
+    while !o.done() && started.elapsed() < budget {
+        advance_outline_batch(o, OUTLINE_BATCH, &q, &filter, &mut ground);
     }
-    if o.done() {
-        o.image = Some(images.add(o.picture()));
-        info!(
-            "pipboy data: local map outline {}x{} samples {} apart, {} landed ({})",
-            o.size[0],
-            o.size[1],
-            o.step,
-            o.hits(),
-            if o.interior { "interior" } else { "exterior" }
-        );
-    }
+}
+
+/// Whether two outlines' keys are of the same place and floor (the interior, the worldspace
+/// and the feet's step), whatever their anchors.
+fn same_place(a: &outline::OutlineKey, b: &outline::OutlineKey) -> bool {
+    a.0 == b.0 && a.1 == b.1 && a.2[2] == b.2[2]
+}
+
+/// The outline the Local Map shows: the one being made once its picture is, until then the last
+/// one finished of the same place ([`DataState::outline_last`]).
+fn shown_outline(st: &DataState) -> Option<&Outline> {
+    st.outline.as_ref().filter(|o| o.image.is_some()).or_else(|| st.outline_last.as_ref().filter(|l| st.outline.as_ref().is_none_or(|o| same_place(&l.key, &o.key))))
 }
 
 /// The local map: the player's surroundings at [`local_scale`], the outline of the place,
 /// the doors leading elsewhere and the known map markers [design: the scale; the outline
 /// stands for the original's picture from above].
 fn local_map(st: &mut DataState, game: &Game, pointer: Option<Vec2>) -> MapShown {
-    let (Some(loc), Some(player)) = (game.location.as_ref(), game.player.as_ref()) else { return empty_map() };
+    let (Some(loc), Some(player)) = (game.location.as_ref(), game.player.as_ref()) else { return blank_map(st, LOCAL) };
     let (feet, heading) = (player.feet, player.heading);
     let mag = st.magnify[LOCAL].max(ZOOM.0);
     let centre = *st.centre[LOCAL].get_or_insert([feet[0], feet[1]]);
     let scale = local_scale(loc.interior.is_some());
-    // The frame the picture covers: the outline's grid (made before this, `advance_outline`), or
-    // the one it would make.
-    let frame = match st.outline.as_ref() {
+    // The frame the picture covers: the shown outline's grid (made before this, `advance_outline`;
+    // while a new one is made, the last one's), the one being made, or the one it would make.
+    let viewport = map_window(st, LOCAL);
+    let res_scale = st.outline_res_scale.unwrap_or(1);
+    let frame = match shown_outline(st).or(st.outline.as_ref()) {
         Some(o) => (o.origin, Vec2::new(o.size[0] as f32, o.size[1] as f32) * o.step),
-        None => Outline::frame_for(loc.interior, loc.world, centre, feet[2], MAP.size(), scale),
+        None => Outline::frame_for_scaled(loc.interior, loc.world, centre, feet[2], outline_window(viewport, loc.interior), scale, res_scale),
     };
     // The one viewport both drawings paint from and the pointer is read in.
-    let view = MapView::local(map_window(st, LOCAL), view::LocalProjection { centre, mag, scale, origin: frame.0, extent: frame.1 });
+    let view = MapView::local(viewport, view::LocalProjection { centre, mag, scale, origin: frame.0, extent: frame.1 });
     let on_map = |x: f32, y: f32| view.place(x, y);
-    let outline = st.outline.as_ref().and_then(|o| {
+    let outline = shown_outline(st).and_then(|o| {
         let image = o.image.clone()?;
         let top_left = on_map(o.origin[0], o.origin[1]);
         let size = Vec2::new(o.size[0] as f32, o.size[1] as f32) * o.step * mag / scale;
         Some((image, Rect::from_corners(top_left, top_left + size)))
     });
-    let outline_texels = st.outline.as_ref().and_then(|o| Some((o.image.clone()?, Vec2::new(o.size[0] as f32, o.size[1] as f32))));
+    let outline_texels = shown_outline(st).and_then(|o| Some((o.image.clone()?, Vec2::new(o.size[0] as f32, o.size[1] as f32))));
     let extent = view.extent();
     let inside = |p: Vec2| p.x >= -MARKER && p.y >= -MARKER && p.x <= extent.x + MARKER && p.y <= extent.y + MARKER;
     let grid = ((centre[0] / model::CELL).floor() as i32, (centre[1] / model::CELL).floor() as i32);
@@ -2956,26 +3854,42 @@ fn local_map(st: &mut DataState, game: &Game, pointer: Option<Vec2>) -> MapShown
         let at = on_map(d.pos[0], d.pos[1]);
         let uv = Some(view.local_uv(d.pos[0], d.pos[1]));
         if inside(at) {
-            marks.push(MapMark { icon: None, highlighted: false, at, form: d.form, uv, name: String::new(), detail: None, recent: false, outside: door_kinds.then_some(d.outside) });
+            marks.push(MapMark { icon: None, custom_icon: None, highlighted: false, at, form: d.form, uv, name: String::new(), detail: None, recent: false, outside: door_kinds.then_some(d.outside) });
             names.push(d.name.clone());
         }
         if st.tile_rows {
-            rows.push(MapMark { icon: None, highlighted: false, at, form: d.form, uv, name: d.name.clone(), detail: None, recent: false, outside: door_kinds.then_some(d.outside) });
+            rows.push(MapMark { icon: None, custom_icon: None, highlighted: false, at, form: d.form, uv, name: d.name.clone(), detail: None, recent: false, outside: door_kinds.then_some(d.outside) });
         }
     }
     if loc.interior.is_none() {
-        let all = markers(st, game).cloned().unwrap_or_default();
+        let _ = markers(st, game);
+        let all: Vec<read::Marker> = st.all_markers().cloned().collect();
         for mk in all.iter().filter(|mk| mk.world == loc.world) {
             let Some(found) = known(st, game, mk) else { continue };
             let at = on_map(mk.pos[0], mk.pos[1]);
             let uv = Some(view.local_uv(mk.pos[0], mk.pos[1]));
+            let kind = marker_kind(rt, mk);
+            let custom_icon = marker_custom_icon(rt, mk);
+            let label_name = marker_name(rt, mk);
             if inside(at) {
-                marks.push(MapMark { icon: Some((mk.kind, found)), highlighted: false, at, form: mk.form, uv, name: String::new(), detail: None, recent: false, outside: None });
-                names.push(mk.name.clone());
+                marks.push(MapMark { icon: Some((kind, found)), custom_icon: custom_icon.clone(), highlighted: false, at, form: mk.form, uv, name: String::new(), detail: None, recent: false, outside: None });
+                names.push(label_name.clone());
             }
             if st.tile_rows {
-                rows.push(MapMark { icon: Some((mk.kind, found)), highlighted: false, at, form: mk.form, uv, name: mk.name.clone(), detail: None, recent: false, outside: None });
+                rows.push(MapMark { icon: Some((kind, found)), custom_icon, highlighted: false, at, form: mk.form, uv, name: label_name, detail: None, recent: false, outside: None });
             }
+        }
+    }
+    // The other co-op players in this interior, or outdoors in this worldspace.
+    for mate in game.mates.iter().flat_map(|m| m.mates.iter()).filter(|m| !m.lost && !m.loading && m.interior == loc.interior && (m.interior.is_some() || m.world == loc.world)) {
+        let at = on_map(mate.feet[0], mate.feet[1]);
+        let uv = Some(view.local_uv(mate.feet[0], mate.feet[1]));
+        if inside(at) {
+            marks.push(MapMark { icon: Some((HEAD_KIND, true)), custom_icon: Some(crate::coop_mates::HEAD.into()), highlighted: false, at, form: mate.reference, uv, name: String::new(), detail: None, recent: false, outside: None });
+            names.push(mate.name.clone());
+        }
+        if st.tile_rows {
+            rows.push(MapMark { icon: Some((HEAD_KIND, true)), custom_icon: Some(crate::coop_mates::HEAD.into()), highlighted: false, at, form: mate.reference, uv, name: mate.name.clone(), detail: None, recent: false, outside: None });
         }
     }
     // Quest markers stay inside the window [documented: map_menu.xml
@@ -3002,7 +3916,20 @@ fn local_map(st: &mut DataState, game: &Game, pointer: Option<Vec2>) -> MapShown
     st.custom_on_map[LOCAL] = custom.map(|c| on_map(c.pos[0], c.pos[1]));
     let custom_uv = custom.map(|c| view.local_uv(c.pos[0], c.pos[1]));
     let custom = custom.map(|c| local_quest_corner(on_map(c.pos[0], c.pos[1])));
-    let world = WorldParts { view, texture: String::new(), mag, quests: target_uvs, custom: custom_uv, arrow: Some((view.local_uv(feet[0], feet[1]), heading)), ends: Vec::new(), outline: outline_texels, rows: st.tile_rows.then_some(rows), want: st.cursor[LOCAL].unwrap_or(view.mid()) };
+    let world = WorldParts {
+        view,
+        texture: String::new(),
+        mag,
+        quests: target_uvs,
+        custom: custom_uv,
+        arrow: Some((view.local_uv(feet[0], feet[1]), heading)),
+        ends: Vec::new(),
+        outline: outline_texels,
+        rows: st.tile_rows.then_some(rows),
+        want: st.cursor[LOCAL].unwrap_or(view.mid()),
+        companions: Vec::new(),
+        companion_font: COMPANION_FONT as u8,
+    };
     MapShown { picture: None, outline, reset_cells: Arc::new(reset_cells), marks, player: Some((on_map(feet[0], feet[1]), heading)), quests, custom, nodes: Arc::default(), lines: Arc::default(), cursor, label, detail: None, world: Some(world) , companions: Vec::new(), companion_font: COMPANION_FONT }
 }
 
@@ -3073,6 +4000,7 @@ fn log_custom(st: &mut DataState, tab: usize, shown: Option<CustomMarker>) {
 
 /// Where a quest target is: in an interior (`interior`), or outdoors in `world`; and what
 /// stands there (the target's reference, or the door's into its interior).
+#[derive(Clone, Copy)]
 struct Target {
     interior: Option<u32>,
     world: u32,
@@ -3097,9 +4025,16 @@ pub(crate) fn refresh_quest_targets(time: Res<Time<Real>>, state: Option<ResMut<
         return;
     }
     st.target_poll = TARGET_POLL;
-    let quest = st.active_quest.map(FormId).or(rt.game.ui.active_quest);
+    // A co-op guest marks the host's quest (`Game::coop_host_quest`).
+    let quest = if rt.game.coop_guest { rt.game.coop_host_quest.as_ref().map(|h| h.quest) } else { st.active_quest.map(FormId).or(rt.game.ui.active_quest) };
     // The conditions read the world played (`crate::script::with_world`).
-    let checks = quest.map(|q| crate::script::with_world(rt, &mut sim, |rt| rt.game.check_quest_targets(q))).unwrap_or_default();
+    let mut checks = quest.map(|q| crate::script::with_world(rt, &mut sim, |rt| rt.game.check_quest_targets(q))).unwrap_or_default();
+    // Show Location's quest when it is another one (#9044): the World Map draws its targets too.
+    let extra = st.show_request.or(st.shown_quest).map(FormId).filter(|&q| Some(q) != quest);
+    if let Some(q) = extra {
+        checks.extend(crate::script::with_world(rt, &mut sim, |rt| rt.game.check_quest_targets(q)));
+    }
+    st.extra_checked = extra;
     if quest != st.target_quest {
         st.target_quest = quest;
         info!("quest targets: evaluating {} ({} target(s))", quest.map_or("no quest".into(), |q| rt.game.data.name(q)), checks.len());
@@ -3117,6 +4052,49 @@ pub(crate) fn refresh_quest_targets(time: Res<Time<Real>>, state: Option<ResMut<
     st.target_checks = checks;
 }
 
+/// A co-op player's head on a map is drawn with the map marker pictures' kind 0 (its own
+/// picture is the custom icon, [`crate::coop_mates::HEAD`]).
+const HEAD_KIND: u8 = 0;
+
+/// One co-op player's head for the World Map: the player, the worldspace and spot, the line under its name.
+type MateSpot = (crate::coop_mates::Mate, (u32, [f32; 3]), Option<String>);
+
+/// The line under a head's name for a player in an interior: "In <full name>", none for a cell
+/// with no full name (its editor ID would be shown otherwise).
+fn inside_line(full_name: Option<&str>) -> Option<String> {
+    full_name.map(str::trim).filter(|n| !n.is_empty()).map(|n| fnv_util::words::trf("In {n}", &[("n", &n)]))
+}
+
+/// The other co-op players for the World Map: each one with the worldspace and spot its head
+/// stands at, and the line under its name. Outdoors: where it stands. Indoors: at a door
+/// outdoors into its interior (`Game::doors_into`, as a quest target indoors, [`targets_of`]),
+/// "In <the cell's name>"; one whose interior has no way outdoors is not drawn [design].
+fn mate_spots(st: &mut DataState, game: &Game) -> Vec<MateSpot> {
+    let mut destroyed = None;
+    let mut out = Vec::new();
+    for mate in game.mates.iter().flat_map(|m| m.mates.iter()).filter(|m| !m.lost && !m.loading) {
+        match mate.interior {
+            None => out.push((mate.clone(), (mate.world, mate.feet), None)),
+            Some(cell) => {
+                let (Some(sim), Some(rt)) = (game.sim.as_ref(), game.script.as_ref().and_then(|s| s.rt.as_ref())) else { continue };
+                let refs = sim.refs;
+                let direct = st.doors_into.entry(cell).or_insert_with(|| rt.game.doors_into(FormId(cell)));
+                let destroyed = destroyed.get_or_insert_with(|| rt.game.destroyed_refs());
+                let door = fnv_game::quest_targets::marker_door(&sim.world, destroyed, direct, true).and_then(|d| {
+                    let pos = sim.world.peek(d).map(|s| s.pos).or_else(|| refs.get(d).map(|p| p.pos))?;
+                    let world = refs.cell_world.get(&refs.get(d)?.cell?)?.0;
+                    Some((world, pos))
+                });
+                if let Some(spot) = door {
+                    // A cell with no full name has only an editor ID, which is not shown [design].
+                    out.push((mate.clone(), spot, inside_line(rt.game.data.full_names.get(&FormId(cell)).map(String::as_str))));
+                }
+            }
+        }
+    }
+    out
+}
+
 /// The targets of the active quest's objectives shown and not done whose conditions pass
 /// (`refresh_quest_targets`), where they are now; a target indoors also at a door outdoors
 /// for the World Map (`quest_targets::outdoor_marker_door`: a door straight into its
@@ -3127,8 +4105,71 @@ pub(crate) fn refresh_quest_targets(time: Res<Time<Real>>, state: Option<ResMut<
 /// player's place that starts the way there, for the Local Map, as the compass marks it
 /// (`crate::compass`) [hypothesis: observer-checks.md question 179].
 fn quest_targets(st: &mut DataState, game: &Game) -> Vec<Target> {
+    match st.active_quest {
+        Some(q) => targets_of(st, game, q),
+        None => Vec::new(),
+    }
+}
+
+/// Where quest `q`'s targets marked now are (an interior's also by the door outdoors into
+/// it).
+fn targets_of(st: &mut DataState, game: &Game, q: u32) -> Vec<Target> {
     let mut out = Vec::new();
-    let (Some(q), Some(sim)) = (st.active_quest, game.sim.as_ref()) else { return out };
+    let Some(sim) = game.sim.as_ref() else { return out };
+    if let Some(cq) = game.p2c1.as_deref().and_then(|b| b.quest_by_form(q)) {
+        for o in cq.objectives.values() {
+            if o.state != fnv_codemod::phase2c1::ObjectiveState::Active {
+                continue;
+            }
+            match o.target {
+                fnv_codemod::phase2c1::ObjectiveTarget::None => {}
+                fnv_codemod::phase2c1::ObjectiveTarget::WorldPos {
+                    worldspace,
+                    position,
+                } => {
+                    out.push(Target {
+                        interior: None,
+                        world: worldspace,
+                        pos: position,
+                        form: q,
+                        world_map: true,
+                    });
+                }
+                fnv_codemod::phase2c1::ObjectiveTarget::RefTarget(raw_ref) => {
+                    let resolved = game
+                        .p2c
+                        .as_deref()
+                        .map(|b| b.resolve_world_ref(raw_ref))
+                        .unwrap_or(raw_ref);
+                    let r = FormId(resolved);
+                    if let Some((Some(cell), pos)) = sim
+                        .world
+                        .peek(r)
+                        .map(|s| (s.cell, s.pos))
+                        .or_else(|| sim.refs.get(r).map(|p| (p.cell, p.pos)))
+                    {
+                        match sim.refs.cell_world.get(&cell) {
+                            Some(w) => out.push(Target {
+                                interior: None,
+                                world: w.0,
+                                pos,
+                                form: resolved,
+                                world_map: true,
+                            }),
+                            None => out.push(Target {
+                                interior: Some(cell.0),
+                                world: 0,
+                                pos,
+                                form: resolved,
+                                world_map: true,
+                            }),
+                        }
+                    }
+                }
+            }
+        }
+        return out;
+    }
     let Some(rt) = game.script.as_ref().and_then(|s| s.rt.as_ref()) else { return out };
     let refs = sim.refs;
     let here = game.location.as_deref().map(|l| match l.interior {
@@ -3136,6 +4177,7 @@ fn quest_targets(st: &mut DataState, game: &Game) -> Vec<Target> {
         None => QuestPlace::World(FormId(l.world)),
     });
     let checks: Vec<_> = st.target_checks.iter().filter(|c| c.quest.0 == q && c.shown).copied().collect();
+    let destroyed = rt.game.destroyed_refs();
     let graph = st.door_graph.get_or_insert_with(|| DoorGraph::build(refs));
     // A door's place now: its interior (or `None`), its worldspace, where it stands.
     let door_at = |d: FormId| {
@@ -3163,13 +4205,13 @@ fn quest_targets(st: &mut DataState, game: &Game) -> Vec<Target> {
             None => {
                 out.push(Target { interior: Some(cell.0), world: 0, pos, form: r.0, world_map: true });
                 let direct = st.doors_into.entry(cell.0).or_insert_with(|| rt.game.doors_into(cell));
-                outdoors = fnv_game::quest_targets::outdoor_marker_door(&sim.world, graph, direct, cell, c.ignores_locks);
+                outdoors = fnv_game::quest_targets::outdoor_marker_door(&sim.world, &destroyed, graph, direct, cell, c.ignores_locks);
                 if let Some((d, (None, w, p))) = outdoors.and_then(|d| Some((d, door_at(d)?))) {
                     out.push(Target { interior: None, world: w, pos: p, form: d.0, world_map: true });
                 }
             }
         }
-        let first = here.filter(|&h| h != there).and_then(|h| graph.first_door(&sim.world, h, there, c.ignores_locks));
+        let first = here.filter(|&h| h != there).and_then(|h| graph.first_door(&sim.world, &destroyed, h, there, c.ignores_locks));
         if let Some((d, (interior, w, p))) = first.filter(|&d| Some(d) != outdoors).and_then(|d| Some((d, door_at(d)?))) {
             out.push(Target { interior, world: w, pos: p, form: d.0, world_map: false });
         }
@@ -3485,7 +4527,15 @@ fn list(p: &mut ChildSpawnerCommands, c: &mut Ctx, origin: Vec2, height: f32, ba
         }
         if first > 0 || first + fit < rows.len() {
             let bar_x = if bar_left { 0.0 } else { LIST_W - SCROLLBAR };
-            scroll_bar(p, c, bar_x, height, first as f32 / rows.len() as f32, fit as f32 / rows.len() as f32);
+            let from = first as f32 / rows.len() as f32;
+            let part = fit as f32 / rows.len() as f32;
+            scroll_bar(p, c, bar_x, height, from, part);
+            if let Some(tab) = tab {
+                let (top, h) = bar_marker(height, from, part);
+                let track = Rect::new(bar_x, ARROW_H+4.0, bar_x+SCROLLBAR, height-ARROW_H-4.0);
+                super::scrollbar::hits(p, Page::Data, tab, Rect::new(bar_x,0.0,bar_x+SCROLLBAR,height),track,
+                    Rect::new(bar_x,top,bar_x+SCROLLBAR,(top+h).min(track.max.y)),origin);
+            }
         }
     });
     fit
@@ -3552,10 +4602,11 @@ fn bar_run(height: f32) -> f32 {
 
 /// A scroll bar's marker in a bar `height` high: its top and height for the part shown
 /// (`part`) from `from` (shares of the whole).
-fn bar_marker(height: f32, from: f32, part: f32) -> (f32, f32) {
+pub(super) fn bar_marker(height: f32, from: f32, part: f32) -> (f32, f32) {
     let run = bar_run(height);
     (ARROW_H + 4.0 + run * from.clamp(0.0, 1.0), (run * part.clamp(0.0, 1.0)).max(8.0))
 }
+pub(super) fn bar_track(height: f32) -> (f32, f32) { (ARROW_H+4.0, height-ARROW_H-4.0) }
 
 /// The places on a scroll bar at `x`, `height` high ([`scroll_bar`]) that take the
 /// pointer: the arrows, the track above and below the marker, and the marker (as wide as
@@ -3730,11 +4781,13 @@ pub struct TraceOverTiles;
 
 /// The trace over the Radio tab drawn from `map_menu.xml` (`crate::tiles::map_menu::MapTiles::wave`,
 /// published by the one decision): the hand-built trace inside `MM_WaveformRect`'s measured box,
-/// cut to it, over the file's frame (its tick meters and centre line), the way the hotkey panel is
-/// painted over ITEMS (`super::hotkey_panel::draw_over_tiles`) [design: the original's
+/// cut to it, over the file's frame (its tick meters; `MM_WaveformCenterLine` is hidden while the
+/// trace draws under `Pane::Wave { on: true }` so the trace is the single line), the way the hotkey
+/// panel is painted over ITEMS (`super::hotkey_panel::draw_over_tiles`) [design: the original's
 /// `MM_Waveform` is an image its code animates, which animation is not known, so it stays hidden].
-/// Nothing while the radio is off: the file's centre line is the flat line then. Spawned again only
-/// when the box or the radio's state changes; [`wave_moves`] moves its pieces.
+/// Nothing while the radio is off (`on: false`): the file's centre line is visible as the flat line
+/// then. Spawned again only when the box or the radio's state changes; [`wave_moves`] moves its
+/// pieces.
 pub fn trace_over_tiles(mut commands: Commands, screen: Option<Res<PipBoyScreen>>, tiles: Option<Res<crate::tiles::map_menu::MapTiles>>, roots: Query<Entity, With<TraceOverTiles>>, mut drawn: Local<Option<crate::tiles::map_menu::WaveShown>>) {
     // Laid out in the Pip-Boy's screen texture, at its size whatever the UI scale (#1631).
     let _canvas = crate::interface::original_units();
@@ -3834,10 +4887,15 @@ pub fn wave_moves(time: Res<Time<Real>>, radio: Option<Res<Radio>>, mut scope: R
         let d = b - a;
         let middle = (a + b) / 2.0;
         let length = d.length() + THICK / 2.0;
-        node.left = u(g.left + middle.x - length / 2.0);
-        node.top = u(middle.y - THICK / 2.0);
-        node.width = u(length);
-        *turn = UiTransform::from_rotation(Rot2::radians(d.y.atan2(d.x)));
+        let left = u(g.left + middle.x - length / 2.0);
+        let top = u(middle.y - THICK / 2.0);
+        let width = u(length);
+        if node.left != left || node.top != top || node.width != width {
+            node.left = left;
+            node.top = top;
+            node.width = width;
+        }
+        turn.set_if_neq(UiTransform::from_rotation(Rot2::radians(d.y.atan2(d.x))));
     }
 }
 
@@ -3864,10 +4922,26 @@ fn map(p: &mut ChildSpawnerCommands, c: &mut Ctx, m: &MapShown) {
             // The player's tweak draws a marker found in this run red [design: docs/design/tweaks.md].
             let colour = if mk.recent { Color::srgb(1.0, 0.25, 0.2).with_alpha(amber(brightness).alpha()) } else { amber(brightness) };
             let node = at(mk.at.x - size / 2.0, mk.at.y - size / 2.0, size, size);
-            if c.image(p, &mk.picture(), node.clone(), colour).is_none() && mk.outside.is_some() {
-                // The tweak's own pictures missing: the plain door, an interior one dimmer.
-                let colour = if mk.outside == Some(false) { colour.with_alpha(colour.alpha() * INSIDE_DOOR_DIM) } else { colour };
-                c.image(p, DOOR_ICON, node, colour);
+            let path = mk.picture();
+            // A co-op player's head: the face part of its picture ([`crate::coop_mates::HEAD_ART`]).
+            let drawn = if crate::coop_mates::is_head(&path) {
+                c.picture(&path).map(|(image, rect)| {
+                    // A picture that is its own file has no part: its whole texture is cut.
+                    let whole = rect.or_else(|| c.images.get(&image).map(|i| Rect::from_corners(Vec2::ZERO, i.size_f32())));
+                    let rect = whole.map(crate::coop_mates::head_part);
+                    p.spawn((node.clone(), ImageNode { rect, color: colour, image_mode: NodeImageMode::Stretch, ..ImageNode::new(image) })).id()
+                })
+            } else {
+                c.image(p, &path, node.clone(), colour)
+            };
+            if drawn.is_none() {
+                if let Some((kind, found)) = mk.icon.filter(|_| mk.custom_icon.is_some()) {
+                    c.image(p, &model::marker_icon(kind, found), node, colour);
+                } else if mk.outside.is_some() {
+                    // The tweak's own pictures missing: the plain door, an interior one dimmer.
+                    let colour = if mk.outside == Some(false) { colour.with_alpha(colour.alpha() * INSIDE_DOOR_DIM) } else { colour };
+                    c.image(p, DOOR_ICON, node, colour);
+                }
             }
         };
         for mk in m.marks.iter().filter(|mk| !mk.highlighted) {
@@ -4005,12 +5079,172 @@ pub fn report_local_map_progress_fixture(step: usize) -> DataState {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_head_in_an_interior_says_where_only_with_the_cells_full_name() {
+        assert_eq!(super::inside_line(Some("Prospector Saloon")).as_deref(), Some("In Prospector Saloon"));
+        assert_eq!(super::inside_line(None), None, "an editor ID is not shown");
+        assert_eq!(super::inside_line(Some("  ")), None);
+    }
+
     use super::*;
+
+    #[test]
+    fn outline_batches_match_sequential_rays_and_ordered_ground_fallback() {
+        use bevy::tasks::TaskPoolBuilder;
+        use fnv_collide::{CollisionObject, Iso, Motion, Shape};
+        use fnv_phys::{PhysWorld, RefPose};
+
+        ComputeTaskPool::get_or_init(|| TaskPoolBuilder::new().num_threads(4).build());
+        let mut world = PhysWorld::new(Default::default());
+        let side = fnv_world::land::SIDE;
+        let terrain: Vec<_> = (0..side * side).map(|i| i as f32 / 32.0).collect();
+        world.add_terrain((0, 0), &terrain);
+        world.add_ref(
+            &RefPose {
+                form_id: 1,
+                position: [256.0, 512.0, 60.0],
+                rotation: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+                scale: 1.0,
+            },
+            &[CollisionObject {
+                node: None,
+                node_block: 0,
+                node_transform: Iso::IDENTITY,
+                body_transform: Iso::IDENTITY,
+                motion: Motion::Static,
+                layer: 1,
+                mass: 0.0,
+                friction: 0.5,
+                restitution: 0.0,
+                shape: Shape::Box { half_extents: [180.0, 180.0, 20.0] }.into(),
+                shell: 0.0,
+                material: None,
+                wind: false,
+            }],
+        );
+        let filter = outline_filter(None);
+        for interior in [None, Some(1)] {
+            let new_outline = || Outline {
+                key: (interior, 0, [0; 3]),
+                origin: [-512.0, 896.0],
+                step: 64.0,
+                size: [23, 17],
+                interior: interior.is_some(),
+                feet: 0.0,
+                heights: Vec::new(),
+                preseeded: Vec::new(),
+                image: None,
+            };
+            let mut expected = new_outline();
+            let mut actual = new_outline();
+            let mut expected_misses = Vec::new();
+            let mut actual_misses = Vec::new();
+            let ground = |misses: &mut Vec<_>, x: f32, y: f32| {
+                misses.push([x.to_bits(), y.to_bits()]);
+                (interior.is_none() && y >= 0.0).then(|| -(misses.len() as f32))
+            };
+            let bits = |o: &Outline| o.heights.iter().map(|height| height.map(f32::to_bits)).collect::<Vec<_>>();
+            for count in [0, 31, 129, usize::MAX, 7] {
+                let queries = world.queries();
+                expected.advance(count, |p, reach| {
+                    queries.ray(p, [0.0, 0.0, -1.0], reach, &filter).map(|hit| hit.point[2]).or_else(|| ground(&mut expected_misses, p[0], p[1]))
+                });
+                advance_outline_batch(&mut actual, count, &world.queries_no_hitvol(), &filter, |x, y| ground(&mut actual_misses, x, y));
+                assert_eq!(bits(&actual), bits(&expected));
+                assert_eq!(actual_misses, expected_misses);
+            }
+            assert!(actual.done());
+            assert!(actual.heights.iter().any(|h| h.is_some_and(|z| z > 60.0)));
+            assert!(actual.heights.iter().any(|h| h.is_some_and(|z| (0.0..40.0).contains(&z))));
+            assert!(actual.heights.iter().any(Option::is_none));
+            assert_eq!(actual.heights.iter().any(|h| h.is_some_and(|z| z < 0.0)), interior.is_none());
+            assert_eq!(actual.alpha(), expected.alpha());
+        }
+    }
+
+    #[test]
+    fn local_map_drops_a_remembered_pan_when_entering_another_space() {
+        use bevy::ecs::system::SystemState;
+
+        let mut st = DataState::default();
+        let exterior = Location { world: 1, interior: None };
+        let interior = Location { world: 1, interior: Some(2) };
+        st.follow_local_space(&exterior);
+        st.centre = [Some([100_000.0, 100_000.0]), Some([0.5, 0.25])];
+        st.follow_local_space(&exterior);
+        assert_eq!(st.centre[LOCAL], Some([100_000.0; 2]));
+
+        st.follow_local_space(&interior);
+        assert_eq!(st.centre[WORLD], Some([0.5, 0.25]));
+        let mut world = World::new();
+        world.insert_resource(interior);
+        world.insert_resource(Player { heading: 0.0, pitch: 0.0, eye_height: 0.0, feet: [2048.0, 2048.0, 0.0], body_eye: None, body_view: None, placed: None });
+        let mut physics = crate::phys::PhysState::default();
+        physics.world.add_terrain((0, 0), &[0.0; 33 * 33]);
+        world.insert_resource(physics);
+        let mut state = SystemState::<Game>::new(&mut world);
+        let mut game = state.get_mut(&mut world).unwrap();
+        let mut images = Assets::<Image>::default();
+        for _ in 0..200 {
+            advance_outline(&mut st, &mut game, &mut images);
+            if st.outline.as_ref().is_some_and(Outline::done) {
+                break;
+            }
+        }
+        assert!(st.outline.as_ref().unwrap().hits() > 0);
+        let map = local_map(&mut st, &game, None);
+        assert!(map.outline.is_some());
+        assert_eq!(map.player, Some((MAP_MID, 0.0)));
+    }
+
+    #[test]
+    fn an_exterior_outline_covers_fixed_and_wider_viewports_near_an_anchor_change() {
+        use bevy::ecs::system::SystemState;
+
+        let mut world = World::new();
+        world.insert_resource(Location { world: 1, interior: None });
+        world.insert_resource(Player { heading: 0.0, pitch: 0.0, eye_height: 0.0, feet: [0.0; 3], body_eye: None, body_view: None, placed: None });
+        world.insert_resource(crate::phys::PhysState::default());
+        let mut state = SystemState::<Game>::new(&mut world);
+        let mut game = state.get_mut(&mut world).unwrap();
+        let mut images = Assets::<Image>::default();
+        let mut st = DataState::default();
+        let fixed = hand_built_window();
+        let wide = Rect::from_corners(fixed.min, fixed.max + Vec2::new(500.0, 0.0));
+
+        for viewport in [fixed, wide] {
+            if viewport == wide {
+                st.publish_map(LOCAL, wide, Vec::new());
+            }
+            let window = outline_window(viewport, None);
+            let expected = Outline::frame_for(None, 1, [0.0; 2], 0.0, window, LOCAL_SCALE);
+            let mut fresh = DataState::default();
+            if viewport == wide {
+                fresh.publish_map(LOCAL, wide, Vec::new());
+            }
+            let parts = local_map(&mut fresh, &game, None).world.unwrap();
+            let projection = parts.view.local.unwrap();
+            assert_eq!(parts.view.window, viewport);
+            assert_eq!((projection.origin, projection.extent), expected);
+
+            // Resize at the same centre: the old grid has the same anchor index.
+            advance_outline(&mut st, &mut game, &mut images);
+            let outline = st.outline.as_ref().unwrap();
+            let span = Vec2::new(outline.size[0] as f32, outline.size[1] as f32) * outline.step;
+            assert_eq!((outline.origin, span), expected);
+            let visible = viewport.size() * LOCAL_SCALE;
+            let (next, _) = Outline::frame_for(None, 1, [visible.x * 0.3, -visible.y * 0.3], 0.0, window, LOCAL_SCALE);
+            let anchor_delta = (Vec2::from_array(next) - Vec2::from_array(outline.origin)).abs();
+            assert!(anchor_delta.cmpgt(Vec2::ZERO).all());
+            let pan = anchor_delta * 0.5;
+            assert!(((span - visible) * 0.5).cmpgt(pan).all(), "the previous image covers the viewport as the next grid is requested");
+        }
+    }
 
     /// Exterior and Interior Door Icons: each kind its picture; off, the plain door.
     #[test]
     fn doors_take_their_kind_s_picture_under_the_tweak() {
-        let door = |outside| MapMark { icon: None, highlighted: false, at: Vec2::ZERO, form: 0, uv: None, name: String::new(), detail: None, recent: false, outside };
+        let door = |outside| MapMark { icon: None, custom_icon: None, highlighted: false, at: Vec2::ZERO, form: 0, uv: None, name: String::new(), detail: None, recent: false, outside };
         assert_eq!(door(None).picture(), DOOR_ICON);
         assert_eq!(door(Some(true)).picture(), DOOR_ICON_OUTSIDE);
         assert_eq!(door(Some(false)).picture(), DOOR_ICON_INSIDE);
@@ -4076,7 +5310,7 @@ mod tests {
         w.init_resource::<Messages<PipBoyInput>>();
         w.init_resource::<Messages<FastTravelAsk>>();
         w.init_resource::<Messages<SummonCompanions>>();
-        w.init_resource::<Messages<FastTravelGo>>();
+        w.init_resource::<Messages<FastTravelConfirmed>>();
         w
     }
 
@@ -4515,7 +5749,7 @@ mod tests {
             let p = parts.view.local.expect("the Local Map's projection");
             assert_eq!(p.scale, if interior.is_some() { outline::INTERIOR_SCALE } else { LOCAL_SCALE });
             assert_eq!(p.centre, [10.0, 20.0]);
-            let (origin, extent) = outline::Outline::frame_for(interior, 1, [10.0, 20.0], 0.0, MAP.size(), p.scale);
+            let (origin, extent) = outline::Outline::frame_for(interior, 1, [10.0, 20.0], 0.0, outline_window(hand_built_window(), interior), p.scale);
             assert_eq!((p.origin, p.extent), (origin, extent), "the frame the outline's grid would cover");
             assert_eq!(parts.view.window, hand_built_window());
             // The player at the window's middle, as the hand-built drawing has it.
@@ -4538,18 +5772,29 @@ mod tests {
             assert_eq!((off.world.as_ref().and_then(|w| w.rows.clone()), off.marks.iter().map(|m| m.form).collect::<Vec<_>>()), (None, vec![7, 8]));
             assert_eq!((parts.outline.clone(), parts.texture.as_str(), parts.ends.len()), (None, "", 0), "no outline yet, no line");
             // The outline made: its picture and texels; a new outline (another place) another frame.
-            let mut o = outline::Outline::new(interior, 1, [10.0, 20.0], 0.0, MAP.size(), p.scale);
+            let mut o = outline::Outline::new(interior, 1, [10.0, 20.0], 0.0, outline_window(hand_built_window(), interior), p.scale);
             let handle = Handle::<Image>::default();
             o.image = Some(handle.clone());
             let texels = Vec2::new(o.size[0] as f32, o.size[1] as f32);
             st.outline = Some(o);
             let parts = local_map(&mut st, &game, None).world.unwrap();
-            assert_eq!(parts.outline, Some((handle, texels)));
-            let moved = outline::Outline::new(interior, 1, [50000.0, -40000.0], 0.0, MAP.size(), p.scale);
+            assert_eq!(parts.outline, Some((handle.clone(), texels)));
+            // A pan far off it (#3326): the new grid's picture is not made yet, so the last one
+            // stays, in its own frame; once the new one is made, it is shown in its frame.
+            let old_origin = st.outline.as_ref().unwrap().origin;
+            let moved = outline::Outline::new(interior, 1, [50000.0, -40000.0], 0.0, outline_window(hand_built_window(), interior), p.scale);
             let new_origin = moved.origin;
-            st.outline = Some(moved);
+            st.outline_last = st.outline.replace(moved);
             let parts = local_map(&mut st, &game, None).world.unwrap();
-            assert_eq!((parts.outline, parts.view.local.unwrap().origin), (None, new_origin), "the new grid's frame, its picture not made yet");
+            assert_eq!((parts.outline, parts.view.local.unwrap().origin), (Some((handle.clone(), texels)), old_origin), "the last picture kept while the new one is made");
+            let made = Assets::<Image>::default().add(Image::default());
+            st.outline.as_mut().unwrap().image = Some(made.clone());
+            let parts = local_map(&mut st, &game, None).world.unwrap();
+            assert_eq!((parts.outline.map(|o| o.0), parts.view.local.unwrap().origin), (Some(made), new_origin), "the new picture, in the new grid's frame");
+            // Another floor (or place): nothing of the last one.
+            st.outline = Some(outline::Outline::new(interior, 1, [50000.0, -40000.0], 900.0, outline_window(hand_built_window(), interior), p.scale));
+            let parts = local_map(&mut st, &game, None).world.unwrap();
+            assert_eq!(parts.outline, None, "another floor's grid, its picture not made yet");
         }
     }
 
@@ -4796,20 +6041,442 @@ mod tests {
         // A release over the button alone asks nothing.
         assert_eq!(travel_ask(&mut st, WORLD, over, (false, true), false), None);
         assert_eq!(st.travel_marker, Some(5));
-        // On the map, a click on the marker under the box.
+        // On the map, a click on the marker under the box (as drawn on the release's frame:
+        // the box is not drawn here, so the marker it was on), taken once the map is drawn.
         let on_map = Some(MAIN.min + MAP.min + Vec2::new(100.0, 300.0));
         assert!(!on_button(&st, WORLD, on_map));
+        let (mut world, mut game) = blank_game();
+        let mut game = game.get_mut(&mut world).unwrap();
         assert_eq!(travel_ask(&mut st, WORLD, on_map, (true, false), false), None);
-        assert_eq!(travel_ask(&mut st, WORLD, on_map, (false, true), false), Some(7));
-        assert_eq!(st.travel_marker, Some(7));
+        assert_eq!(travel_ask(&mut st, WORLD, on_map, (false, true), false), None);
+        take_click(&mut st, &mut game, false);
+        assert_eq!((st.travel_pending.take(), st.travel_marker), (Some(7), Some(7)));
         // Enter in the same frame as that click still asks once.
         assert_eq!(travel_ask(&mut st, WORLD, on_map, (true, false), false), None);
         assert_eq!(travel_ask(&mut st, WORLD, on_map, (false, true), true), Some(7));
+        take_click(&mut st, &mut game, false);
+        assert_eq!(st.travel_pending.take(), Some(7));
         // A click away from any marker drops the target.
         st.cursor_marker = None;
         travel_ask(&mut st, WORLD, on_map, (true, false), false);
         assert_eq!(travel_ask(&mut st, WORLD, on_map, (false, true), false), None);
-        assert_eq!(st.travel_marker, None);
+        take_click(&mut st, &mut game, false);
+        assert_eq!((st.travel_pending, st.travel_marker), (None, None));
+    }
+
+    /// A game with nothing in it: no location, no player, no scripts.
+    fn blank_game() -> (World, bevy::ecs::system::SystemState<Game<'static>>) {
+        let mut world = World::new();
+        let state = bevy::ecs::system::SystemState::<Game>::new(&mut world);
+        (world, state)
+    }
+
+    /// #3324: a press and release on a map within the slop is a click ([`DataState::map_click`])
+    /// on either map, resolved later against the box as drawn; a press that moved more than the
+    /// slop before it was let go (the move seen in the release's own frame too) is a drag; a
+    /// press on a hint is the hint's; the other tabs have no map to click; the Local Map never
+    /// travels by Enter.
+    #[test]
+    fn a_click_away_from_any_marker_places_the_custom_marker() {
+        let at = MAIN.min + MAP.min + Vec2::new(100.0, 300.0);
+        let p = Some(at);
+        let moved = Some(MAIN.min + MAP.min + Vec2::new(100.0 + CLICK_SLOP + 4.0, 300.0));
+        let mut st = DataState::default();
+        assert_eq!(travel_ask(&mut st, WORLD, p, (true, false), false), None);
+        assert_eq!(st.map_click, None, "the press alone is no click");
+        assert_eq!(travel_ask(&mut st, WORLD, p, (false, true), false), None);
+        assert_eq!(st.map_click, Some(WORLD), "the click, taken once the map is drawn");
+        st.map_click = None;
+        // A drag: moved past the slop while held, or in the release's frame.
+        travel_ask(&mut st, WORLD, p, (true, false), false);
+        travel_ask(&mut st, WORLD, moved, (false, false), false);
+        travel_ask(&mut st, WORLD, p, (false, true), false);
+        assert_eq!(st.map_click, None, "moved away and back: a drag");
+        travel_ask(&mut st, LOCAL, p, (true, false), false);
+        travel_ask(&mut st, LOCAL, moved, (false, true), false);
+        assert_eq!(st.map_click, None, "the pointer moved in the release's frame: a drag");
+        // The Local Map: a click, and Enter never travels there.
+        st.travel_marker = Some(5);
+        travel_ask(&mut st, LOCAL, p, (true, false), false);
+        assert_eq!(travel_ask(&mut st, LOCAL, p, (false, true), true), None);
+        assert_eq!(st.map_click, Some(LOCAL));
+        st.map_click = None;
+        // A press on a hint over the map is the hint's.
+        let hint = Rect::from_center_size(at, Vec2::splat(40.0));
+        st.button_rects = (WORLD, vec![hint]);
+        travel_ask(&mut st, WORLD, p, (true, false), false);
+        travel_ask(&mut st, WORLD, p, (false, true), false);
+        assert_eq!(st.map_click, None);
+        // No map on Quests.
+        travel_ask(&mut st, QUESTS, p, (true, false), false);
+        travel_ask(&mut st, QUESTS, p, (false, true), false);
+        assert!(st.map_click.is_none() && st.press.is_none());
+    }
+
+    /// The page's frame as `draw` runs it with `MapMenu` off (the hand-built page; open while the
+    /// Pip-Boy shows DATA, as its body is there then), or with it on `prepare` and then `draw`
+    /// (no body: the tile page drew, and the frame's click and travel are taken there).
+    fn page_frame(w: &mut World, tiles: bool) {
+        page_prepare(w, tiles);
+        page_finish(w, tiles);
+    }
+
+    /// The first half of [`page_frame`]: the preparation (with `MapMenu` on, before the tile page
+    /// lays the map out).
+    fn page_prepare(w: &mut World, tiles: bool) {
+        use bevy::ecs::system::RunSystemOnce;
+        fn hand_built(mut st: ResMut<DataState>, pip: Res<PipBoy>, screen: Option<Res<PipBoyScreen>>, mut game: Game, mut input: Input, mut images: ResMut<Assets<Image>>) {
+            let open = (pip.open() && pip.page == Page::Data).then(|| pip.tab());
+            step(&mut st, open, screen.as_deref(), &mut game, &mut input, &mut images, None);
+        }
+        if tiles {
+            w.run_system_once(prepare).unwrap();
+        } else {
+            w.run_system_once(hand_built).unwrap();
+        }
+    }
+
+    /// The second half of [`page_frame`]: with `MapMenu` on `draw` after the tile page; then the
+    /// frame's input is let go.
+    fn page_finish(w: &mut World, tiles: bool) {
+        use bevy::ecs::system::RunSystemOnce;
+        if tiles {
+            w.run_system_once(draw).unwrap();
+        }
+        w.resource_mut::<ButtonInput<MouseButton>>().clear();
+        w.resource_mut::<ButtonInput<KeyCode>>().clear();
+    }
+
+    /// The fast-travel question asked: still pending (the hand-built frame here sends nothing),
+    /// or sent by `draw`; taken.
+    fn travel_asked(w: &mut World) -> Option<u32> {
+        let sent: Vec<FastTravelAsk> = w.resource_mut::<Messages<FastTravelAsk>>().drain().collect();
+        w.resource_mut::<DataState>().travel_pending.take().or(sent.last().map(|a| a.0))
+    }
+
+    /// A page world on the World Map of worldspace 1 (a 2048 picture, the player at its middle,
+    /// `markers` the known map markers), the pointer at `at`; with `tiles` the page drawn from the
+    /// file, which published `window`.
+    fn map_world(tiles: bool, window: Rect, at: Vec2, markers: Vec<read::Marker>) -> World {
+        let mut w = page_world(tiles, data_open(WORLD));
+        let map = WorldMap { root: 1, transform: model::MapTransform::default(), texture: "root.dds".into(), usable: [2048.0; 2], nw: [-2, 3], se: [1, 2] };
+        let discovered = markers.iter().map(|m| m.form).collect();
+        w.insert_resource(DataState { maps: [(1, Some(map))].into_iter().collect(), markers: Some(markers), discovered, map_window: tiles.then_some((WORLD, window)), ..DataState::default() });
+        w.insert_resource(Location { world: 1, interior: None });
+        w.insert_resource(Player { heading: 0.0, pitch: 0.0, eye_height: 0.0, feet: MAP_FEET, body_eye: None, body_view: None, placed: None });
+        w.insert_resource(PipBoyScreen { image: Handle::default(), camera: Entity::PLACEHOLDER, on_model: false, pointer: Some(at), scale: 1.0 });
+        w
+    }
+
+    /// Where [`map_world`]'s player stands: the picture's middle.
+    const MAP_FEET: [f32; 3] = [0.0, 3.0 * model::CELL, 100.0];
+
+    /// The map window for the layout: the page drawn from the file publishes its own, 30 right
+    /// and 20 down of the hand-built one here, so a click is read where that page draws the map.
+    fn layout_window(tiles: bool) -> Rect {
+        let shift = if tiles { Vec2::new(30.0, 20.0) } else { Vec2::ZERO };
+        Rect::from_corners(hand_built_window().min + shift, hand_built_window().max + shift)
+    }
+
+    fn mouse(w: &mut World, down: bool) {
+        let mut b = w.resource_mut::<ButtonInput<MouseButton>>();
+        if down {
+            b.press(MouseButton::Left);
+        } else {
+            b.release(MouseButton::Left);
+        }
+    }
+
+    /// #3324 through the page's own frame with real mouse button input, on both layouts: the
+    /// hand-built page and the page drawn from the file (`prepare`, its published window). A press
+    /// and release 50 right of the map window's middle, the map on the player, puts up Place
+    /// Marker's question for the world position there (what the frame's view carries too); with
+    /// the box up another click places nothing; Y places it there. A press dragged past the slop
+    /// pans the map and asks nothing; a press on a hint over the map asks nothing.
+    #[test]
+    fn a_real_click_on_the_map_asks_place_marker_at_the_point_clicked() {
+        let x = 50.0 / 2048.0 / model::MAP_SPAN * 4.0 * model::CELL;
+        for tiles in [false, true] {
+            let window = layout_window(tiles);
+            let at = window.min + MAP_MID + Vec2::new(50.0, 0.0);
+            let mut w = map_world(tiles, window, at, Vec::new());
+            // The page comes up (the maps centre on the player); then the press and release.
+            page_frame(&mut w, tiles);
+            mouse(&mut w, true);
+            page_frame(&mut w, tiles);
+            assert!(w.resource::<DataState>().popup.is_none(), "tiles {tiles}: the press alone asks nothing");
+            mouse(&mut w, false);
+            page_frame(&mut w, tiles);
+            let st = w.resource::<DataState>();
+            let (ask, answers) = asked(st);
+            let marker::MarkerAsk::Set(spot) = ask else { panic!("tiles {tiles}: {ask:?}") };
+            assert_eq!(answers, 2);
+            assert!((spot.pos[0] - x).abs() < 0.5 && (spot.pos[1] - MAP_FEET[1]).abs() < 0.5 && spot.space == 1, "tiles {tiles}: {spot:?}");
+            // The box is modal: a click under it places nothing more.
+            mouse(&mut w, true);
+            page_frame(&mut w, tiles);
+            mouse(&mut w, false);
+            page_frame(&mut w, tiles);
+            assert!(w.resource::<DataState>().custom.is_none(), "tiles {tiles}");
+            assert!(matches!(asked(w.resource::<DataState>()).0, marker::MarkerAsk::Set(s) if s == spot), "tiles {tiles}: the same question");
+            // Y: placed there.
+            w.resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::KeyY);
+            page_frame(&mut w, tiles);
+            let st = w.resource::<DataState>();
+            assert!(st.popup.is_none());
+            assert_eq!(st.custom, Some(spot), "tiles {tiles}");
+            // A drag: the press moved 40 before it was let go pans the map and asks nothing.
+            let centre = w.resource::<DataState>().centre[WORLD];
+            mouse(&mut w, true);
+            page_frame(&mut w, tiles);
+            w.resource_mut::<PipBoyScreen>().pointer = Some(at + Vec2::new(40.0, 0.0));
+            page_frame(&mut w, tiles);
+            mouse(&mut w, false);
+            page_frame(&mut w, tiles);
+            let st = w.resource::<DataState>();
+            assert!(st.popup.is_none(), "tiles {tiles}: a drag asks nothing");
+            assert_ne!(st.centre[WORLD], centre, "tiles {tiles}: the drag panned the map");
+            // A press and release on a hint over the map: the hint's, not the map's.
+            let hint = Rect::from_center_size(at, Vec2::splat(40.0));
+            w.resource_mut::<PipBoyScreen>().pointer = Some(at);
+            w.resource_mut::<DataState>().button_rects = (WORLD, vec![hint]);
+            mouse(&mut w, true);
+            page_frame(&mut w, tiles);
+            mouse(&mut w, false);
+            page_frame(&mut w, tiles);
+            assert!(w.resource::<DataState>().popup.is_none(), "tiles {tiles}: the hint's click");
+            // A drag starting inside an excluded tab/hint rect does not pan the map either.
+            let centre_before_excluded = w.resource::<DataState>().centre[WORLD];
+            mouse(&mut w, true);
+            page_frame(&mut w, tiles);
+            w.resource_mut::<PipBoyScreen>().pointer = Some(at + Vec2::new(40.0, 0.0));
+            page_frame(&mut w, tiles);
+            mouse(&mut w, false);
+            page_frame(&mut w, tiles);
+            let st = w.resource::<DataState>();
+            assert!(st.popup.is_none(), "tiles {tiles}: excluded control drag asks nothing");
+            assert_eq!(st.centre[WORLD], centre_before_excluded, "tiles {tiles}: excluded control suppresses map drag");
+            // A drag starting outside excluded button/tab bounds still pans the map cleanly.
+            let open_spot = at + Vec2::new(80.0, 0.0);
+            assert!(!hint.contains(open_spot));
+            w.resource_mut::<PipBoyScreen>().pointer = Some(open_spot);
+            let centre_before_open = w.resource::<DataState>().centre[WORLD];
+            mouse(&mut w, true);
+            page_frame(&mut w, tiles);
+            w.resource_mut::<PipBoyScreen>().pointer = Some(open_spot + Vec2::new(40.0, 0.0));
+            page_frame(&mut w, tiles);
+            mouse(&mut w, false);
+            page_frame(&mut w, tiles);
+            let st = w.resource::<DataState>();
+            assert!(st.popup.is_none(), "tiles {tiles}: open canvas drag asks nothing");
+            assert_ne!(st.centre[WORLD], centre_before_open, "tiles {tiles}: open canvas drag outside button/tab bounds still pans");
+            // Cancelling a map click after a UI tile control consumes it clears press/drag/click.
+            {
+                let mut st = w.resource_mut::<DataState>();
+                st.press = Some((at, 0.0));
+                st.drag_from = Some(at);
+                st.map_click = Some(WORLD);
+                st.cancel_map_click();
+                assert_eq!((st.press, st.drag_from, st.map_click), (None, None, None));
+            }
+        }
+    }
+
+    /// #3324 (review): a click is resolved against the highlight box as drawn on the frame the
+    /// button is let go, across the snap boundary both ways. A map marker at the player (the
+    /// window's middle): pressed 38 right of it (the box on the marker), let go 43 right (within
+    /// the slop; the box off it) asks Place Marker's question and no travel; pressed 43 right, let
+    /// go 38 right asks to travel to the marker and puts up no question. Both layouts.
+    #[test]
+    fn a_click_reads_the_highlight_as_drawn_when_the_button_is_let_go() {
+        let marker = read::Marker { form: 0x42, world: 1, pos: MAP_FEET, name: "Here".into(), kind: 1, flags: 0, radius: 0.0, reputation: None };
+        for tiles in [false, true] {
+            let window = layout_window(tiles);
+            let mid = window.min + MAP_MID;
+            for (down, up, travels) in [(38.0, 43.0, false), (43.0, 38.0, true)] {
+                let mut w = map_world(tiles, window, mid + Vec2::new(down, 0.0), vec![marker.clone()]);
+                page_frame(&mut w, tiles);
+                mouse(&mut w, true);
+                page_frame(&mut w, tiles);
+                assert_eq!(w.resource::<DataState>().cursor_marker, (down < SNAP).then_some(0x42), "tiles {tiles}: the box as pressed");
+                w.resource_mut::<PipBoyScreen>().pointer = Some(mid + Vec2::new(up, 0.0));
+                mouse(&mut w, false);
+                page_frame(&mut w, tiles);
+                let travel = travel_asked(&mut w);
+                let st = w.resource::<DataState>();
+                assert_eq!(st.cursor_marker, travels.then_some(0x42), "tiles {tiles}: the box as let go");
+                if travels {
+                    assert_eq!(travel, Some(0x42), "tiles {tiles}: pressed off the marker, let go on it: travel");
+                    assert!(st.popup.is_none(), "tiles {tiles}: and no Place Marker question");
+                } else {
+                    assert_eq!(travel, None, "tiles {tiles}: pressed on the marker, let go off it: no travel");
+                    assert!(matches!(asked(st).0, marker::MarkerAsk::Set(_)), "tiles {tiles}: Place Marker's question");
+                }
+            }
+        }
+    }
+
+    /// #3324 (review): a worldspace without map data draws a blank World Map, and nothing is left
+    /// under its highlight box from the map shown before: a click there places nothing and asks
+    /// no travel, and Place Marker finds no place.
+    #[test]
+    fn a_blank_world_map_takes_no_click() {
+        for tiles in [false, true] {
+            let window = layout_window(tiles);
+            let at = window.min + MAP_MID + Vec2::new(50.0, 0.0);
+            let marker = read::Marker { form: 0x42, world: 1, pos: MAP_FEET, name: "Here".into(), kind: 1, flags: 0, radius: 0.0, reputation: None };
+            let mut w = map_world(tiles, window, at, vec![marker]);
+            page_frame(&mut w, tiles);
+            assert!(w.resource::<DataState>().spot[WORLD].is_some(), "tiles {tiles}: worldspace 1's map, a place under the box");
+            w.resource_mut::<DataState>().cursor_marker = Some(0x42);
+            w.resource_mut::<DataState>().travel_marker = Some(0x42);
+            w.resource_mut::<DataState>().companions_under = vec![FormId(9)];
+            // Worldspace 2 has no map data.
+            w.resource_mut::<DataState>().maps.insert(2, None);
+            w.resource_mut::<Location>().world = 2;
+            page_frame(&mut w, tiles);
+            let st = w.resource::<DataState>();
+            assert_eq!((st.spot[WORLD], st.cursor_marker, st.travel_marker), (None, None, None), "tiles {tiles}: nothing left from worldspace 1");
+            assert!(st.companions_under.is_empty(), "tiles {tiles}: no companions left under the box");
+            mouse(&mut w, true);
+            page_frame(&mut w, tiles);
+            mouse(&mut w, false);
+            page_frame(&mut w, tiles);
+            let travel = travel_asked(&mut w);
+            let st = w.resource::<DataState>();
+            assert!(st.popup.is_none() && st.custom.is_none() && travel.is_none(), "tiles {tiles}: the click takes nothing");
+        }
+    }
+
+    /// #3324 (review): a press held while DATA closes (another page and back, the button still
+    /// down, let go where it went down) is no click on the map it comes back to, and no drag.
+    #[test]
+    fn a_press_held_across_leaving_data_is_no_click() {
+        for tiles in [false, true] {
+            let window = layout_window(tiles);
+            let at = window.min + MAP_MID + Vec2::new(50.0, 0.0);
+            let mut w = map_world(tiles, window, at, Vec::new());
+            page_frame(&mut w, tiles);
+            mouse(&mut w, true);
+            page_frame(&mut w, tiles);
+            assert!(w.resource::<DataState>().press.is_some());
+            w.resource_mut::<PipBoy>().page = Page::Stats;
+            page_frame(&mut w, tiles);
+            let st = w.resource::<DataState>();
+            assert!(st.press.is_none() && st.drag_from.is_none(), "tiles {tiles}: let go as DATA closed");
+            w.resource_mut::<PipBoy>().page = Page::Data;
+            page_frame(&mut w, tiles);
+            let centre = w.resource::<DataState>().centre[WORLD];
+            // Moved 3 (within the slop) while still held, then let go where it went down.
+            w.resource_mut::<PipBoyScreen>().pointer = Some(at + Vec2::new(3.0, 0.0));
+            page_frame(&mut w, tiles);
+            w.resource_mut::<PipBoyScreen>().pointer = Some(at);
+            mouse(&mut w, false);
+            page_frame(&mut w, tiles);
+            let travel = travel_asked(&mut w);
+            let st = w.resource::<DataState>();
+            assert!(st.popup.is_none() && travel.is_none(), "tiles {tiles}: no click");
+            assert_eq!(st.centre[WORLD], centre, "tiles {tiles}: no drag");
+        }
+    }
+
+    /// #3324 (review): with `MapMenu` on, the tile page may lay the map out again after the
+    /// preparation (its refit, `DataState::refit_map`, here crossing the snap boundary), so the
+    /// click is taken after that: let go 43 right of a marker (off it as prepared) and refitted
+    /// onto it, it asks to travel and puts up no question; let go 38 right (on it as prepared) and
+    /// refitted off it, it asks Place Marker's question and no travel.
+    #[test]
+    fn a_click_reads_the_highlight_after_the_tile_refit() {
+        let marker = read::Marker { form: 0x42, world: 1, pos: MAP_FEET, name: "Here".into(), kind: 1, flags: 0, radius: 0.0, reputation: None };
+        let window = layout_window(true);
+        let mid = window.min + MAP_MID;
+        for (off, refit_on, travels) in [(43.0, true, true), (38.0, false, false)] {
+            let mut w = map_world(true, window, mid + Vec2::new(off, 0.0), vec![marker.clone()]);
+            page_frame(&mut w, true);
+            mouse(&mut w, true);
+            page_frame(&mut w, true);
+            mouse(&mut w, false);
+            page_prepare(&mut w, true);
+            assert_eq!(w.resource::<DataState>().cursor_marker, (off < SNAP).then_some(0x42), "as prepared");
+            assert!(w.resource::<DataState>().popup.is_none(), "nothing asked before the tile page laid the map out");
+            // The tile page's refit: the box picked again in the window it drew.
+            {
+                let mut st = w.resource_mut::<DataState>();
+                let view = MapView::world(window, st.centre[WORLD].unwrap(), Vec2::splat(2048.0), st.magnify[WORLD].max(ZOOM.0));
+                let want = MAP_MID + Vec2::new(off, 0.0);
+                let (cursor, picked) = if refit_on { (MAP_MID, Some(0x42)) } else { (want, None) };
+                st.refit_map(WORLD, view, want, cursor, picked, &[0x42]);
+            }
+            page_finish(&mut w, true);
+            let travel = travel_asked(&mut w);
+            let st = w.resource::<DataState>();
+            if travels {
+                assert_eq!(travel, Some(0x42), "refitted onto the marker: travel");
+                assert!(st.popup.is_none(), "and no Place Marker question");
+            } else {
+                assert_eq!(travel, None, "refitted off the marker: no travel");
+                assert!(matches!(asked(st).0, marker::MarkerAsk::Set(_)), "Place Marker's question");
+            }
+        }
+    }
+
+    /// #3324 (review): the Map Selectable Companions tweak's summon is the same click, taken with
+    /// the box as drawn: companions under it are summoned, before a travel or Place Marker, and
+    /// the travel Enter asked in the frame is dropped; a blank map has no companions under it.
+    #[test]
+    fn a_click_on_companions_summons_them_as_drawn() {
+        let (mut world, mut game) = blank_game();
+        let mut game = game.get_mut(&mut world).unwrap();
+        let mut st = DataState { map_click: Some(WORLD), companions_under: vec![FormId(9)], cursor_marker: Some(7), travel_pending: Some(5), ..DataState::default() };
+        let summoned = take_click(&mut st, &mut game, false);
+        assert_eq!(summoned.map(|s| s.0), Some(vec![FormId(9)]));
+        assert_eq!((st.travel_pending, st.map_click), (None, None));
+        assert!(st.popup.is_none());
+        // No click this frame: nothing summoned.
+        assert!(take_click(&mut st, &mut game, false).is_none());
+        blank_map(&mut st, WORLD);
+        assert!(st.companions_under.is_empty());
+    }
+
+    /// #3324 (review): Enter and a click on an empty spot in the same frame (the Travel target
+    /// kept from a marker the box left): the click wins, Place Marker asks and no travel is
+    /// asked [design]. Both layouts.
+    #[test]
+    fn a_click_wins_over_enter_in_the_same_frame() {
+        let marker = read::Marker { form: 0x42, world: 1, pos: MAP_FEET, name: "Here".into(), kind: 1, flags: 0, radius: 0.0, reputation: None };
+        for tiles in [false, true] {
+            let window = layout_window(tiles);
+            let mut w = map_world(tiles, window, window.min + MAP_MID + Vec2::new(80.0, 0.0), vec![marker.clone()]);
+            page_frame(&mut w, tiles);
+            w.resource_mut::<DataState>().travel_marker = Some(0x42);
+            mouse(&mut w, true);
+            page_frame(&mut w, tiles);
+            assert_eq!(w.resource::<DataState>().travel_marker, Some(0x42), "tiles {tiles}: the Travel target kept");
+            mouse(&mut w, false);
+            w.resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::Enter);
+            page_frame(&mut w, tiles);
+            assert_eq!(travel_asked(&mut w), None, "tiles {tiles}: Enter's travel dropped");
+            assert!(matches!(asked(w.resource::<DataState>()).0, marker::MarkerAsk::Set(_)), "tiles {tiles}: the click's question");
+        }
+    }
+
+    /// #3324 (review): X on the first frame in a worldspace without map data (before its blank map
+    /// is built) finds no place, not the one the map shown before left. Both layouts.
+    #[test]
+    fn place_marker_on_the_first_frame_of_a_blank_map_finds_no_place() {
+        for tiles in [false, true] {
+            let window = layout_window(tiles);
+            let mut w = map_world(tiles, window, window.min + MAP_MID + Vec2::new(50.0, 0.0), Vec::new());
+            page_frame(&mut w, tiles);
+            assert!(w.resource::<DataState>().spot[WORLD].is_some());
+            w.resource_mut::<DataState>().maps.insert(2, None);
+            w.resource_mut::<Location>().world = 2;
+            w.resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::KeyX);
+            page_frame(&mut w, tiles);
+            let st = w.resource::<DataState>();
+            assert!(st.popup.is_none() && st.custom.is_none(), "tiles {tiles}: no question, nothing placed");
+            assert_eq!(st.spot[WORLD], None);
+        }
     }
 
     #[test]
@@ -4819,11 +6486,14 @@ mod tests {
         fn read(mut st: ResMut<DataState>, mut game: Game, mut input: Input) {
             take_input(&mut st, WORLD, &Lists::default(), &mut game, &mut input,
                 Some(MAIN.min + MAP.min + Vec2::new(100.0, 300.0)), false);
+            // As `step` takes the click once the map is drawn (not drawn here: the marker stays
+            // under the box).
+            take_click(&mut st, &mut game, false);
         }
         let (mut app, pad) = playing_app(InputDevice::KeyboardMouse);
         app.insert_resource(DataState { cursor_marker: Some(7), ..default() })
             .init_resource::<PipBoyAid>().add_message::<MenuInput>().add_message::<PipBoyInput>()
-            .add_message::<FastTravelAsk>().add_message::<FastTravelGo>().add_message::<SummonCompanions>().add_systems(Update, read);
+            .add_message::<FastTravelAsk>().add_message::<FastTravelConfirmed>().add_message::<SummonCompanions>().add_systems(Update, read);
         let mouse = MouseButtonInput { button: MouseButton::Left, state: ButtonState::Pressed, window: Entity::PLACEHOLDER };
         app.world_mut().write_message(mouse);
         app.update();
@@ -5236,7 +6906,13 @@ mod tests {
     }
 
     #[test]
-    fn the_left_stick_zooms_in_up_and_out_down() {
+    fn the_left_stick_moves_the_box_and_the_right_one_zooms() {
+        let (left, right) = (Vec2::new(0.5, -0.25), Vec2::new(0.9, 0.75));
+        assert_eq!(map_sticks(left, right), (left, 0.75));
+    }
+
+    #[test]
+    fn the_right_stick_zooms_in_up_and_out_down() {
         assert!(stick_zoom(1.0, 1.0, 1.0) > 1.0);
         assert!(stick_zoom(4.0, -1.0, 1.0) < 4.0);
         assert_eq!(stick_zoom(1.0, 0.0, 1.0), 1.0);
@@ -5436,6 +7112,116 @@ mod tests {
         assert_eq!(local_map(&mut st, &game, None).custom, None);
     }
 
+    /// #9044: Show Location (X, or its hint's click) on Quests asks the World Map for the
+    /// quest selected, not the active one, and turns to the World Map; its targets are
+    /// evaluated at once.
+    #[test]
+    fn show_location_asks_for_the_selected_quest() {
+        use bevy::ecs::system::RunSystemOnce;
+        fn press(mut st: ResMut<DataState>, mut game: Game, mut input: Input) {
+            let quest = |form| model::QuestKey { seen: 0, form, done: false };
+            let l = Lists { quests: vec![quest(0x100), quest(0x200)], ..Lists::default() };
+            take_input(&mut st, QUESTS, &l, &mut game, &mut input, None, false);
+        }
+        let mut world = page_world(true, data_open(QUESTS));
+        {
+            let mut st = world.resource_mut::<DataState>();
+            st.active_quest = Some(0x100);
+            st.sel[QUESTS] = 1;
+            st.target_poll = 1.0;
+            st.acts.push(Act::Button(ButtonKind::ShowLocation));
+        }
+        world.run_system_once(press).unwrap();
+        let st = world.resource::<DataState>();
+        assert_eq!((st.show_request, st.target_poll), (Some(0x200), 0.0));
+        let out: Vec<PipBoyInput> = world.resource::<Messages<PipBoyInput>>().iter_current_update_messages().copied().collect();
+        assert_eq!(out, [PipBoyInput::Tab(WORLD)]);
+    }
+
+    /// #9044: the World Map Show Location opens centres on the quest's first target, its
+    /// marker drawn (the quest need not be the active one) and the highlight box on it; the
+    /// pointer that stood still keeps off the box until it moves. A quest with no target on
+    /// the map leaves the map where it was.
+    #[test]
+    fn show_location_centres_the_world_map_on_the_quests_target() {
+        use bevy::ecs::system::SystemState;
+        use fnv_codemod::modifiers::{InstanceGeneration, OwnerScope, SessionEpoch, TierKind};
+        use fnv_codemod::owned_handles::HandleToken;
+        use fnv_codemod::phase2c1::{ObjectiveState, ObjectiveTarget, Phase2c1Action, Phase2c1Command, Phase2c1Host, QuestSpec};
+        let bridge = crate::codemod_p2c1::Phase2c1Bridge::new();
+        let owner = OwnerScope::new(SessionEpoch(1), "show-location", InstanceGeneration(1), TierKind::Gameplay);
+        let mut actions = Vec::new();
+        for (n, key, target) in [
+            (10, "active", ObjectiveTarget::WorldPos { worldspace: 1, position: [0.0, 3.0 * model::CELL, 0.0] }),
+            (11, "elsewhere", ObjectiveTarget::WorldPos { worldspace: 1, position: [model::CELL, 2.5 * model::CELL, 0.0] }),
+            (12, "nowhere", ObjectiveTarget::None),
+        ] {
+            let spec = QuestSpec { quest_key: key.into(), title: key.into(), description: String::new(), priority: 50, active: false };
+            actions.push(Phase2c1Action::Command(Phase2c1Command::RegisterQuest { owner: owner.clone(), token: HandleToken::new(n).unwrap(), spec }));
+            actions.push(Phase2c1Action::Command(Phase2c1Command::SetQuestObjective { owner: owner.clone(), quest_key: key.into(), obj_id: 1, text: key.into(), target, state: ObjectiveState::Active }));
+        }
+        bridge.apply_actions(&actions);
+        let form = |key: &str| bridge.quests_snapshot().into_iter().find(|q| q.quest_key == key).unwrap().form_id;
+        let (active, elsewhere, nowhere) = (form("active"), form("elsewhere"), form("nowhere"));
+        let map = WorldMap { root: 1, transform: model::MapTransform::default(), texture: "root.dds".into(), usable: [2048.0; 2], nw: [-2, 3], se: [1, 2] };
+        let mut st = DataState { maps: [(1, Some(map.clone()))].into_iter().collect(), markers: Some(Vec::new()), active_quest: Some(active), ..DataState::default() };
+        let mut world = World::new();
+        world.insert_resource(Location { world: 1, interior: None });
+        world.insert_resource(Player { heading: 0.0, pitch: 0.0, eye_height: 0.0, feet: [0.0, 3.0 * model::CELL, 0.0], body_eye: None, body_view: None, placed: None });
+        world.insert_resource(bridge.clone());
+        world.insert_resource(SimState::over_placed([]));
+        let mut state = SystemState::<Game>::new(&mut world);
+        let game = state.get_mut(&mut world).unwrap();
+        // The pointer over the map, still: up and left of the window's middle.
+        let win = MapView::bare(map_window(&st, WORLD));
+        let pointer = Some(win.to_canvas(win.mid() - Vec2::new(100.0, 60.0)));
+        // Opened as always: on the player, the active quest's marker only.
+        let shown = world_map(&mut st, &game, pointer, false);
+        let on_player = st.centre[WORLD];
+        assert_eq!(shown.world.as_ref().unwrap().quests.len(), 1);
+        // Show Location on the other quest.
+        st.show_request = Some(elsewhere);
+        let shown = world_map(&mut st, &game, pointer, false);
+        let uv = map.uv(model::CELL, 2.5 * model::CELL);
+        assert_eq!(st.centre[WORLD], Some(uv));
+        let parts = shown.world.as_ref().unwrap();
+        assert!(parts.quests.iter().any(|&(f, at)| f == elsewhere && at == uv), "{:?}", parts.quests);
+        assert!(near(shown.cursor, parts.view.to_window(uv)), "{:?}", shown.cursor);
+        assert_eq!((st.show_request, st.shown_quest), (None, Some(elsewhere)));
+        // The pointer standing still leaves the box there; moved, it takes it.
+        let again = world_map(&mut st, &game, pointer, false);
+        assert!(near(again.cursor, shown.cursor));
+        assert!(!near(again.cursor, win.pointer(pointer).unwrap()));
+        let moved = win.to_canvas(win.mid() + Vec2::new(40.0, 30.0));
+        let taken = world_map(&mut st, &game, Some(moved), false);
+        assert!(near(taken.cursor, win.pointer(Some(moved)).unwrap()), "{:?}", taken.cursor);
+        // A quest with no target: the map stays where it was.
+        st.centre[WORLD] = on_player;
+        st.show_request = Some(nowhere);
+        world_map(&mut st, &game, None, false);
+        assert_eq!((st.centre[WORLD], st.show_request), (on_player, None));
+    }
+
+    /// #9044: a target indoors is shown at the door outdoors into its interior, which
+    /// [`targets_of`] lists after it; one with no such door is not on the World Map.
+    #[test]
+    fn show_location_takes_an_interiors_door_outdoors() {
+        use bevy::ecs::system::SystemState;
+        let map = WorldMap { root: 1, transform: model::MapTransform::default(), texture: "root.dds".into(), usable: [2048.0; 2], nw: [-2, 3], se: [1, 2] };
+        let mut st = DataState { maps: [(1, Some(map.clone()))].into_iter().collect(), ..DataState::default() };
+        let mut world = World::new();
+        world.insert_resource(Location { world: 1, interior: None });
+        let mut state = SystemState::<Game>::new(&mut world);
+        let game = state.get_mut(&mut world).unwrap();
+        let inside = Target { interior: Some(0x77), world: 0, pos: [10.0, 10.0, 0.0], form: 0x500, world_map: true };
+        let door = Target { interior: None, world: 1, pos: [-model::CELL, 2.0 * model::CELL, 0.0], form: 0x501, world_map: true };
+        let to_door = Target { world_map: false, pos: [0.0, 0.0, 0.0], ..door };
+        assert_eq!(first_on_map(&mut st, &game, &map, 0x9, vec![inside, to_door, door]), Some(map.uv(-model::CELL, 2.0 * model::CELL)));
+        assert_eq!(first_on_map(&mut st, &game, &map, 0x9, vec![inside, to_door]), None);
+        // A worldspace of another map family is not on this map.
+        assert_eq!(first_on_map(&mut st, &game, &map, 0x9, vec![Target { world: 2, ..door }]), None);
+    }
+
     /// A marker indoors shows on that interior's Local Map only, never on the World Map.
     #[test]
     fn a_marker_indoors_stays_in_its_cell() {
@@ -5485,5 +7271,664 @@ mod tests {
         let gone = fnv_save::PluginRemap::from_names(&saved, &["FalloutNV.esm".into()]);
         assert_eq!(marker_from_save(&v, Some(&gone)), None);
         assert_eq!(marker_from_save(&serde_json::to_value(m).unwrap(), Some(&gone)), Some(m));
+    }
+
+    /// The host's quest log on a guest: every named quest of the host's story with an objective shown or done,
+    /// running and done alike, in the host's order (running first, newest first); the
+    /// host's active quest even before the story carries it; a quest that ended a moment
+    /// ago done at once; unnamed quests and quests with no objective shown left out; the
+    /// player's own hide-completed tweak drops the done ones.
+    #[test]
+    fn a_guests_list_is_the_hosts_whole_quest_log() {
+        use fnv_game::coop::{HostQuest, HostQuestState, HostStory};
+        let state = |seen: u64, ended: bool, objectives: &[(i32, bool)]| HostQuestState { stage: 10, running: !ended, ended, done: vec![10], failed: false, objectives: objectives.iter().copied().collect(), seen };
+        let mut story = HostStory::default();
+        story.quests.insert(FormId(0x100), state(1, true, &[(10, true)])); // done, oldest
+        story.quests.insert(FormId(0x200), state(2, false, &[(10, true), (20, false)])); // running
+        story.quests.insert(FormId(0x300), state(3, false, &[(10, false)])); // running, newest
+        story.quests.insert(FormId(0x400), state(4, false, &[])); // started, nothing shown yet
+        story.quests.insert(FormId(0x500), state(5, false, &[(10, false)])); // no name (a quest the list never shows)
+        story.quests.insert(FormId(0x600), state(6, false, &[(10, false)])); // ends a moment ago
+        let named = |q: FormId| q.0 != 0x500;
+        // The host's active quest, which the story has not carried yet.
+        let host = HostQuest { quest: FormId(0x700), objectives: [(10, false)].into(), completed: false, failed: false };
+        let ended = [(FormId(0x600), false)];
+        let rows = |hide| host_quest_log(&story, Some(&host), &ended, named, hide).iter().map(|k| (k.form, k.done)).collect::<Vec<_>>();
+        assert_eq!(rows(false), [(0x700, false), (0x300, false), (0x200, false), (0x600, true), (0x100, true)]);
+        assert_eq!(rows(true), [(0x700, false), (0x300, false), (0x200, false)]);
+        // Nothing heard yet: an empty list, not the guest's own quests.
+        assert!(host_quest_log(&HostStory::default(), None, &[], |_| true, false).is_empty());
+    }
+
+    /// The host's log is read only on a guest: the make-active hint is dim there, as on a
+    /// quest done, and bright on the host's own running quest.
+    #[test]
+    fn a_guests_make_active_hint_is_dim() {
+        let make_active = |f: &HintFacts| tab_buttons(QUESTS, f).into_iter().find(|b| matches!(b.kind, ButtonKind::MakeActive)).map(|b| b.hint.dim);
+        assert_eq!(make_active(&facts(true)), Some(false));
+        assert_eq!(make_active(&HintFacts { quests_read_only: true, ..facts(true) }), Some(true));
+    }
+
+    #[test]
+    fn projected_mobile_wheel_reaches_native_data_list_channel_and_stale_tab_is_refused(){
+        use bevy::ecs::system::RunSystemOnce;
+        fn read(mut st:ResMut<DataState>,mut game:Game,mut input:Input){
+            take_input(&mut st,NOTES,&Lists::default(),&mut game,&mut input,None,true);
+        }
+        let mut world=page_world(true,data_open(NOTES));
+        let mut wheel=super::super::touch_scroll::WheelFrame::default();
+        wheel.set(world.resource::<PipBoy>(),Vec2::new(100.,100.),-60.);world.insert_resource(wheel);
+        world.run_system_once(read).unwrap();assert_eq!(world.resource_mut::<DataState>().take_list_notches(),-3.0);
+        world.resource_mut::<PipBoy>().tabs[Page::Data.index()]=QUESTS;
+        world.run_system_once(read).unwrap();assert_eq!(world.resource_mut::<DataState>().take_list_notches(),0.0);
+        assert!(world.resource::<Messages<FastTravelAsk>>().is_empty());
+    }
+
+    #[test]
+    fn script_map_marker_overrides_reach_world_local_discovery_compass_and_hud() {
+        use bevy::ecs::system::SystemState;
+        use model::MapTransform;
+
+        fn sub(sig: &[u8; 4], data: &[u8]) -> Vec<u8> {
+            let mut out = Vec::with_capacity(6 + data.len());
+            out.extend_from_slice(sig);
+            out.extend_from_slice(&(data.len() as u16).to_le_bytes());
+            out.extend_from_slice(data);
+            out
+        }
+        fn rec(sig: &[u8; 4], id: u32, subs: &[Vec<u8>]) -> Vec<u8> {
+            let body = subs.concat();
+            let mut out = Vec::with_capacity(24 + body.len());
+            out.extend_from_slice(sig);
+            out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&id.to_le_bytes());
+            out.extend_from_slice(&[0u8; 8]);
+            out.extend_from_slice(&body);
+            out
+        }
+        fn grp(label: [u8; 4], kind: u32, body: &[u8]) -> Vec<u8> {
+            let mut out = Vec::with_capacity(24 + body.len());
+            out.extend_from_slice(b"GRUP");
+            out.extend_from_slice(&((24 + body.len()) as u32).to_le_bytes());
+            out.extend_from_slice(&label);
+            out.extend_from_slice(&kind.to_le_bytes());
+            out.extend_from_slice(&[0u8; 8]);
+            out.extend_from_slice(body);
+            out
+        }
+        fn top(sig: &[u8; 4], body: &[u8]) -> Vec<u8> {
+            grp(*sig, 0, body)
+        }
+
+        const STAT: u32 = 0x800;
+        const REPU_A: u32 = 0x810;
+        const REPU_B: u32 = 0x811;
+        const ROOM: u32 = 0x900;
+        const MARKER_A: u32 = 0x910;
+        const MARKER_B: u32 = 0x911;
+
+        let bytes = [
+            rec(b"TES4", 0, &[sub(b"HEDR", &[0, 0, 0x80, 0x3F, 0, 0, 0, 0, 0, 0, 0, 0])]),
+            top(b"STAT", &rec(b"STAT", STAT, &[sub(b"EDID", b"OwnedMarkerStat\0")])),
+            top(
+                b"REPU",
+                &[
+                    rec(b"REPU", REPU_A, &[sub(b"EDID", b"OwnedRepA\0"), sub(b"FULL", b"Ridge Runners\0")]),
+                    rec(b"REPU", REPU_B, &[sub(b"EDID", b"OwnedRepB\0"), sub(b"FULL", b"Canyon Guild\0")]),
+                ]
+                .concat(),
+            ),
+            top(b"NPC_", &rec(b"NPC_", 0x7, &[sub(b"EDID", b"Player\0")])),
+            top(
+                b"CELL",
+                &grp(
+                    0i32.to_le_bytes(),
+                    2,
+                    &grp(
+                        0i32.to_le_bytes(),
+                        3,
+                        &[
+                            rec(b"CELL", ROOM, &[sub(b"EDID", b"OwnedRoom\0"), sub(b"DATA", &[1])]),
+                            grp(
+                                ROOM.to_le_bytes(),
+                                6,
+                                &grp(
+                                    ROOM.to_le_bytes(),
+                                    9,
+                                    &[
+                                        // Marker A: Visible (1), not travelable yet, type 2 (Settlement), rep A.
+                                        rec(
+                                            b"REFR",
+                                            MARKER_A,
+                                            &[
+                                                sub(b"EDID", b"OwnedMarkerA\0"),
+                                                sub(b"NAME", &STAT.to_le_bytes()),
+                                                sub(b"XMRK", &[]),
+                                                sub(b"FNAM", &[1]),
+                                                sub(b"FULL", b"Alpha Camp\0"),
+                                                sub(b"TNAM", &[2, 0]),
+                                                sub(b"WMI1", &REPU_A.to_le_bytes()),
+                                                sub(b"DATA", &[0; 24]),
+                                            ],
+                                        ),
+                                        // Marker B: hidden/unmapped (flags 0), type 5 (Cave).
+                                        rec(
+                                            b"REFR",
+                                            MARKER_B,
+                                            &[
+                                                sub(b"EDID", b"OwnedMarkerB\0"),
+                                                sub(b"NAME", &STAT.to_le_bytes()),
+                                                sub(b"XMRK", &[]),
+                                                sub(b"FNAM", &[0]),
+                                                sub(b"FULL", b"Beta Cave\0"),
+                                                sub(b"TNAM", &[5, 0]),
+                                                sub(b"DATA", &[0; 24]),
+                                            ],
+                                        ),
+                                    ]
+                                    .concat(),
+                                ),
+                            ),
+                        ]
+                        .concat(),
+                    ),
+                ),
+            ),
+        ]
+        .concat();
+        let plugin = fnv_esm::Plugin::parse(&bytes, "OwnedMarkers.esm".into()).unwrap();
+        let mut script = crate::script::ScriptState::over_plugins(&[plugin]);
+
+        let run = |script: &mut crate::script::ScriptState, body: &str| {
+            script.rt.as_mut().unwrap().game.run_query(&format!("Begin Function {{ }}\n{body}\nEnd\n"), Default::default()).unwrap();
+        };
+
+        let root = WorldMap { root: 1, transform: MapTransform::default(), texture: "root.dds".into(), usable: [2048.0; 2], nw: [-2, 1], se: [1, -2] };
+        let mut st = DataState {
+            tile_rows: true,
+            maps: [(1, Some(root))].into_iter().collect(),
+            markers: Some(vec![
+                read::Marker { form: MARKER_A, world: 1, pos: [0.0; 3], name: "Alpha Camp".into(), kind: 2, flags: 1, radius: 10.0, reputation: Some((REPU_A, "Ridge Runners".into())) },
+                read::Marker { form: MARKER_B, world: 1, pos: [4096.0, 0.0, 0.0], name: "Beta Cave".into(), kind: 5, flags: 0, radius: 10.0, reputation: None },
+            ]),
+            ..DataState::default()
+        };
+
+        // Undiscovered custom icon stays icon_map_undiscovered.dds until discovered/travelable;
+        // type, name, reputation, visibility, and hidden flags all take effect immediately.
+        run(
+            &mut script,
+            r#"
+            SetCustomMapMarkerIcon OwnedMarkerA "Interface\Icons\Owned\custom_alpha.dds"
+            OwnedMarkerA.SetMapMarkerType 14
+            OwnedMarkerA.SetMapMarkerName "Renamed Outpost"
+            OwnedMarkerA.SetMapMarkerRep OwnedRepB
+            "#,
+        );
+
+        let mut world = World::new();
+        world.insert_resource(Location { world: 1, interior: None });
+        world.insert_resource(Player { heading: 0.0, pitch: 0.0, eye_height: 0.0, feet: [0.0; 3], body_eye: None, body_view: None, placed: None });
+        world.insert_resource(script);
+        let mut state = SystemState::<Game>::new(&mut world);
+
+        {
+            let game = state.get_mut(&mut world).unwrap();
+            let g = &game.script.as_ref().unwrap().rt.as_ref().unwrap().game;
+            assert_eq!(st.unmapped_of(1, Some(g)), [MARKER_B].into_iter().collect());
+            assert_eq!(st.named_markers_of(1, Some(g))[0].2, "Renamed Outpost");
+            st.newly_found.push(MARKER_A);
+            assert_eq!(st.take_newly_found(Some(g)), vec![(MARKER_A, "Renamed Outpost".to_string())]);
+
+            let shown = world_map(&mut st, &game, None, false);
+            assert_eq!(shown.marks.len(), 1, "Marker B starts unmapped");
+            assert_eq!(shown.marks[0].icon, Some((14, false)));
+            assert_eq!(shown.marks[0].picture(), model::marker_icon(14, false), "undiscovered marker keeps undiscovered icon");
+            assert_eq!(shown.marks[0].name, "Renamed Outpost");
+            assert_eq!(shown.label.as_deref(), Some("Renamed Outpost"));
+            assert_eq!(shown.detail.as_deref(), Some("Canyon Guild: Neutral"));
+            assert_eq!(shown.marks[0].detail.as_deref(), Some("Canyon Guild: Neutral"));
+
+            let local = local_map(&mut st, &game, None);
+            assert_eq!(local.marks.len(), 1);
+            assert_eq!(local.marks[0].icon, Some((14, false)));
+            assert_eq!(local.label.as_deref(), Some("Renamed Outpost"));
+        }
+
+        // Making Marker A travelable (discovered) activates its custom icon on both World and Local maps;
+        // making Marker B visible brings it onto the map and removes it from unmapped_of.
+        run(
+            world.resource_mut::<crate::script::ScriptState>().as_mut(),
+            r#"
+            OwnedMarkerA.SetMapMarkerTravel 1
+            OwnedMarkerB.SetMapMarkerVisible 1
+            "#,
+        );
+        {
+            let game = state.get_mut(&mut world).unwrap();
+            let g = &game.script.as_ref().unwrap().rt.as_ref().unwrap().game;
+            assert!(st.unmapped_of(1, Some(g)).is_empty());
+
+            let shown = world_map(&mut st, &game, None, false);
+            assert_eq!(shown.marks.len(), 2);
+            assert_eq!(shown.marks[0].icon, Some((14, true)));
+            assert_eq!(shown.marks[0].picture(), "Interface\\Icons\\Owned\\custom_alpha.dds");
+            assert_eq!(shown.marks[1].icon, Some((5, false)));
+
+            let local = local_map(&mut st, &game, None);
+            assert_eq!(local.marks[0].picture(), "Interface\\Icons\\Owned\\custom_alpha.dds");
+        }
+
+        run(
+            world.resource_mut::<crate::script::ScriptState>().as_mut(),
+            "OwnedMarkerA.SetMapMarkerRep 0",
+        );
+        {
+            let game = state.get_mut(&mut world).unwrap();
+            let shown = world_map(&mut st, &game, None, false);
+            assert_eq!(shown.detail.as_deref(), Some("Canyon Guild: Neutral"), "explicit zero preserves the reputation line");
+        }
+
+        // Clearing custom icon with "" restores SetMapMarkerType's icon (Vault).
+        // Omitting the reputation argument hides the line.
+        // SetMapMarkerVisible 0 + SetMapMarkerHidden 1 hides Marker B
+        // even under ShowAllMapMarkers 1 1 1 (skipHidden = 1).
+        run(
+            world.resource_mut::<crate::script::ScriptState>().as_mut(),
+            r#"
+            SetCustomMapMarkerIcon OwnedMarkerA ""
+            OwnedMarkerA.SetMapMarkerRep
+            OwnedMarkerB.SetMapMarkerVisible 0
+            OwnedMarkerB.SetMapMarkerHidden 1
+            ShowAllMapMarkers 1 1 1
+            "#,
+        );
+        {
+            let game = state.get_mut(&mut world).unwrap();
+            let g = &game.script.as_ref().unwrap().rt.as_ref().unwrap().game;
+            assert_eq!(st.unmapped_of(1, Some(g)), [MARKER_B].into_iter().collect());
+
+            let shown = world_map(&mut st, &game, None, false);
+            assert_eq!(shown.marks.len(), 1, "Hidden Marker B is skipped by ShowAllMapMarkers(skipHidden=1)");
+            assert_eq!(shown.marks[0].picture(), model::marker_icon(14, true));
+            assert_eq!(shown.detail, None, "SetMapMarkerRep without an argument clears the reputation line");
+            assert_eq!(shown.marks[0].detail, None);
+        }
+    }
+
+    #[test]
+    fn authored_can_travel_to_does_not_discover_or_unmap_before_player_finds_marker() {
+        use bevy::ecs::system::SystemState;
+        use model::MapTransform;
+
+        const STAT: u32 = 0x800;
+        const ROOM: u32 = 0x900;
+        const MARKER_VIS_TRAVEL: u32 = 0x910;
+        const MARKER_TRAVEL_ONLY: u32 = 0x911;
+        const MARKER_VIS_ONLY: u32 = 0x912;
+
+        let sub = |sig: &[u8; 4], data: &[u8]| [sig.as_slice(), &(data.len() as u16).to_le_bytes(), data].concat();
+        let rec = |sig: &[u8; 4], id: u32, subs: &[Vec<u8>]| {
+            let body: Vec<u8> = subs.iter().flat_map(|s| s.iter().copied()).collect();
+            [sig.as_slice(), &(body.len() as u32).to_le_bytes(), &0u32.to_le_bytes(), &id.to_le_bytes(), &0u32.to_le_bytes(), &0u32.to_le_bytes(), &body].concat()
+        };
+        let grp = |label: [u8; 4], kind: u32, body: &[u8]| [b"GRUP".as_slice(), &((24 + body.len()) as u32).to_le_bytes(), &label, &kind.to_le_bytes(), &0u64.to_le_bytes(), body].concat();
+        let top = |sig: &[u8; 4], body: &[u8]| grp(*sig, 0, body);
+        let tes4 = rec(b"TES4", 0, &[sub(b"HEDR", &[1.34f32.to_le_bytes().as_slice(), &0u32.to_le_bytes(), &0x800u32.to_le_bytes()].concat())]);
+        let bytes = [
+            tes4,
+            top(b"STAT", &rec(b"STAT", STAT, &[sub(b"EDID", b"VanillaMarkerStat\0")])),
+            top(b"NPC_", &rec(b"NPC_", 0x7, &[sub(b"EDID", b"Player\0")])),
+            top(
+                b"CELL",
+                &grp(
+                    0i32.to_le_bytes(),
+                    2,
+                    &grp(
+                        0i32.to_le_bytes(),
+                        3,
+                        &[
+                            rec(b"CELL", ROOM, &[sub(b"EDID", b"VanillaRoom\0"), sub(b"DATA", &[1])]),
+                            grp(
+                                ROOM.to_le_bytes(),
+                                6,
+                                &grp(
+                                    ROOM.to_le_bytes(),
+                                    9,
+                                    &[
+                                        // Undiscovered marker authored Visible | Can Travel To (FNAM = 1 | 2).
+                                        rec(
+                                            b"REFR",
+                                            MARKER_VIS_TRAVEL,
+                                            &[
+                                                sub(b"EDID", b"VanillaVisTravelRef\0"),
+                                                sub(b"NAME", &STAT.to_le_bytes()),
+                                                sub(b"XMRK", &[]),
+                                                sub(b"FNAM", &[1 | 2]),
+                                                sub(b"FULL", b"Visible Ridge\0"),
+                                                sub(b"TNAM", &[5, 0]),
+                                                sub(b"DATA", &[0; 24]),
+                                            ],
+                                        ),
+                                        // Undiscovered marker authored Can Travel To only (FNAM = 2), as typical vanilla locations.
+                                        rec(
+                                            b"REFR",
+                                            MARKER_TRAVEL_ONLY,
+                                            &[
+                                                sub(b"EDID", b"VanillaTravelOnlyRef\0"),
+                                                sub(b"NAME", &STAT.to_le_bytes()),
+                                                sub(b"XMRK", &[]),
+                                                sub(b"FNAM", &[2]),
+                                                sub(b"FULL", b"Hidden Valley Camp\0"),
+                                                sub(b"TNAM", &[2, 0]),
+                                                sub(b"DATA", &[0; 24]),
+                                            ],
+                                        ),
+                                        // Undiscovered marker authored Visible only (FNAM = 1).
+                                        rec(
+                                            b"REFR",
+                                            MARKER_VIS_ONLY,
+                                            &[
+                                                sub(b"EDID", b"VanillaVisOnlyRef\0"),
+                                                sub(b"NAME", &STAT.to_le_bytes()),
+                                                sub(b"XMRK", &[]),
+                                                sub(b"FNAM", &[1]),
+                                                sub(b"FULL", b"Lookout Ridge\0"),
+                                                sub(b"TNAM", &[3, 0]),
+                                                sub(b"DATA", &[0; 24]),
+                                            ],
+                                        ),
+                                    ]
+                                    .concat(),
+                                ),
+                            ),
+                        ]
+                        .concat(),
+                    ),
+                ),
+            ),
+        ]
+        .concat();
+        let plugin = fnv_esm::Plugin::parse(&bytes, "VanillaMarkers.esm".into()).unwrap();
+        let script = crate::script::ScriptState::over_plugins(&[plugin]);
+
+        let run = |script: &mut crate::script::ScriptState, body: &str| {
+            script.rt.as_mut().unwrap().game.run_query(&format!("Begin Function {{ }}\n{body}\nEnd\n"), Default::default()).unwrap();
+        };
+
+        let m_vis_travel = read::Marker { form: MARKER_VIS_TRAVEL, world: 1, pos: [0.0; 3], name: "Visible Ridge".into(), kind: 5, flags: 1 | 2, radius: 10.0, reputation: None };
+        let m_travel_only = read::Marker { form: MARKER_TRAVEL_ONLY, world: 1, pos: [4096.0, 0.0, 0.0], name: "Hidden Valley Camp".into(), kind: 2, flags: 2, radius: 10.0, reputation: None };
+        let m_vis_only = read::Marker { form: MARKER_VIS_ONLY, world: 1, pos: [-4096.0, 0.0, 0.0], name: "Lookout Ridge".into(), kind: 3, flags: 1, radius: 10.0, reputation: None };
+        let root = WorldMap { root: 1, transform: MapTransform::default(), texture: "root.dds".into(), usable: [2048.0; 2], nw: [-2, 1], se: [1, -2] };
+        let mut st = DataState {
+            tile_rows: true,
+            maps: [(1, Some(root))].into_iter().collect(),
+            markers: Some(vec![m_vis_travel.clone(), m_travel_only.clone(), m_vis_only.clone()]),
+            ..DataState::default()
+        };
+
+        let mut world = World::new();
+        world.insert_resource(Location { world: 1, interior: None });
+        world.insert_resource(Player { heading: 0.0, pitch: 0.0, eye_height: 0.0, feet: [0.0; 3], body_eye: None, body_view: None, placed: None });
+        world.insert_resource(script);
+        let mut state = SystemState::<Game>::new(&mut world);
+
+        // Before discovery (#3468 check 252 + 2026-11-22 live map-marker probe for script
+        // values; Pip-Boy drawing an undiscovered FNAM=3 marker as discovered with its own
+        // icon follows `known_marker` above and docs/spec-notes/ext-lutana.md §9):
+        // - Visible | Can Travel To (FNAM=3) is known and travelable (Some(true)).
+        // - Visible alone (FNAM=1) is known as undiscovered (Some(false)).
+        // - Can Travel To alone (FNAM=2) is unknown (None) and stays in unmapped_of (Hide Unmapped Places).
+        {
+            let game = state.get_mut(&mut world).unwrap();
+            let g = &game.script.as_ref().unwrap().rt.as_ref().unwrap().game;
+            assert_eq!(known(&st, &game, &m_vis_travel), Some(true), "authored FNAM=3 starts travelable (2)");
+            assert_eq!(known(&st, &game, &m_vis_only), Some(false), "authored FNAM=1 starts undiscovered (1)");
+            assert_eq!(known(&st, &game, &m_travel_only), None, "authored FNAM=2 alone stays hidden before discovery");
+            assert_eq!(st.unmapped_of(1, Some(g)), [MARKER_TRAVEL_ONLY].into_iter().collect(), "Hide Unmapped Places keeps authored Can Travel To-only marker");
+            assert_eq!(st.unmapped_of(1, None), [MARKER_TRAVEL_ONLY].into_iter().collect());
+
+            let shown = world_map(&mut st, &game, None, false);
+            assert_eq!(shown.marks.len(), 2);
+            assert_eq!(shown.marks[0].icon, Some((5, true)));
+            assert_eq!(shown.marks[0].picture(), model::marker_icon(5, true));
+            assert_eq!(shown.marks[1].icon, Some((3, false)));
+            assert_eq!(shown.marks[1].picture(), model::marker_icon(3, false));
+        }
+
+        // SetMapMarkerTravel 0 on FNAM=3 drops it to undiscovered (Some(false));
+        // ShowAllMapMarkers 1 0 0 (Explorer perk) reveals the Can Travel To-only marker as undiscovered (not discovered).
+        run(
+            world.resource_mut::<crate::script::ScriptState>().as_mut(),
+            r#"
+            VanillaVisTravelRef.SetMapMarkerTravel 0
+            VanillaVisTravelRef.SetMapMarkerHidden 1
+            ShowAllMapMarkers 1 0 0
+            "#,
+        );
+        {
+            let game = state.get_mut(&mut world).unwrap();
+            let g = &game.script.as_ref().unwrap().rt.as_ref().unwrap().game;
+            assert_eq!(known(&st, &game, &m_vis_travel), Some(false), "SetMapMarkerTravel 0 drops FNAM=3 to undiscovered");
+            assert_eq!(known(&st, &game, &m_travel_only), Some(false), "Explorer ShowAllMapMarkers 1 0 0 shows FNAM=2 marker undiscovered");
+            assert!(st.unmapped_of(1, Some(g)).is_empty());
+        }
+
+        // Clearing ShowAllMapMarkers restores Hide Unmapped Places for the Can Travel To-only marker;
+        // SetMapMarkerVisible 0 on Visible | Can Travel To moves it into unmapped_of and off the map.
+        run(
+            world.resource_mut::<crate::script::ScriptState>().as_mut(),
+            r#"
+            ShowAllMapMarkers 0
+            VanillaVisTravelRef.SetMapMarkerVisible 0
+            "#,
+        );
+        {
+            let game = state.get_mut(&mut world).unwrap();
+            let g = &game.script.as_ref().unwrap().rt.as_ref().unwrap().game;
+            assert_eq!(known(&st, &game, &m_vis_travel), None);
+            assert_eq!(st.unmapped_of(1, Some(g)), [MARKER_VIS_TRAVEL, MARKER_TRAVEL_ONLY].into_iter().collect());
+        }
+
+        // Discovering a marker or ShowMap with canTravel=1 marks it travelable (Some(true));
+        // subsequent ShowMap 0 leaves it at Some(true).
+        st.discovered.insert(MARKER_VIS_ONLY);
+        run(
+            world.resource_mut::<crate::script::ScriptState>().as_mut(),
+            r#"
+            ShowMap VanillaTravelOnlyRef 1
+            ShowMap VanillaTravelOnlyRef 0
+            "#,
+        );
+        {
+            let game = state.get_mut(&mut world).unwrap();
+            assert_eq!(known(&st, &game, &m_vis_only), Some(true));
+            assert_eq!(known(&st, &game, &m_travel_only), Some(true));
+        }
+    }
+
+    #[test]
+    fn world_map_discovers_materialized_and_placed_teammates_and_excludes_inactive() {
+        use bevy::ecs::system::SystemState;
+        use model::MapTransform;
+
+        const WORLD_ID: u32 = 0x800;
+        const EXT_CELL: u32 = 0x801;
+        const NPC_A: u32 = 0x810;
+        const NPC_B: u32 = 0x811;
+        const NPC_DEAD: u32 = 0x812;
+        const NPC_DISABLED: u32 = 0x813;
+        const NPC_NON_TEAM: u32 = 0x814;
+        const NPC_NEAR: u32 = 0x815;
+        const REF_PLACED_ONLY: u32 = 0x820;
+        const REF_MATERIALIZED: u32 = 0x821;
+        const REF_DEAD: u32 = 0x822;
+        const REF_DISABLED: u32 = 0x823;
+        const REF_NON_TEAM: u32 = 0x824;
+        const REF_NEAR: u32 = 0x825;
+
+        let sub = |sig: &[u8; 4], data: &[u8]| [sig.as_slice(), &(data.len() as u16).to_le_bytes(), data].concat();
+        let rec = |sig: &[u8; 4], flags: u32, id: u32, subs: &[Vec<u8>]| {
+            let body: Vec<u8> = subs.iter().flat_map(|s| s.iter().copied()).collect();
+            [sig.as_slice(), &(body.len() as u32).to_le_bytes(), &flags.to_le_bytes(), &id.to_le_bytes(), &0u32.to_le_bytes(), &0u32.to_le_bytes(), &body].concat()
+        };
+        let grp = |label: [u8; 4], kind: u32, body: &[u8]| [b"GRUP".as_slice(), &((24 + body.len()) as u32).to_le_bytes(), &label, &kind.to_le_bytes(), &0u64.to_le_bytes(), body].concat();
+        let top = |sig: &[u8; 4], body: &[u8]| grp(*sig, 0, body);
+        let pos_bytes = |x: f32, y: f32, z: f32| [x, y, z, 0.0, 0.0, 0.0].into_iter().flat_map(f32::to_le_bytes).collect::<Vec<u8>>();
+        let npc = |id: u32, edid: &[u8], full: &[u8]| rec(b"NPC_", 0, id, &[sub(b"EDID", edid), sub(b"FULL", full)]);
+        let achr = |id: u32, flags: u32, edid: &[u8], base: u32, pos: [f32; 3]| {
+            rec(b"ACHR", flags, id, &[sub(b"EDID", edid), sub(b"NAME", &base.to_le_bytes()), sub(b"DATA", &pos_bytes(pos[0], pos[1], pos[2]))])
+        };
+
+        let tes4 = rec(b"TES4", 0, 0, &[sub(b"HEDR", &[1.34f32.to_le_bytes().as_slice(), &0u32.to_le_bytes(), &0x800u32.to_le_bytes()].concat())]);
+        let npcs = [
+            npc(0x7, b"Player\0", b"Player\0"),
+            npc(NPC_A, b"PlacedMate\0", b"Scout Alpha\0"),
+            npc(NPC_B, b"MatMate\0", b"Scout Bravo\0"),
+            npc(NPC_DEAD, b"DeadMate\0", b"Fallen Scout\0"),
+            npc(NPC_DISABLED, b"DisMate\0", b"Hidden Scout\0"),
+            npc(NPC_NON_TEAM, b"Bystander\0", b"Town Drifter\0"),
+            npc(NPC_NEAR, b"NearMate\0", b"Close Scout\0"),
+        ]
+        .concat();
+        let persistent = [
+            achr(REF_PLACED_ONLY, 0x400, b"PlacedMateRef\0", NPC_A, [8000.0, 0.0, 0.0]),
+            achr(REF_MATERIALIZED, 0x400, b"MatMateRef\0", NPC_B, [-8000.0, 2048.0, 0.0]),
+            achr(REF_DEAD, 0x400, b"DeadMateRef\0", NPC_DEAD, [9000.0, 0.0, 0.0]),
+            achr(REF_DISABLED, 0x400 | 0x800, b"DisMateRef\0", NPC_DISABLED, [10000.0, 0.0, 0.0]),
+            achr(REF_NON_TEAM, 0x400, b"BystanderRef\0", NPC_NON_TEAM, [11000.0, 0.0, 0.0]),
+            achr(REF_NEAR, 0x400, b"NearMateRef\0", NPC_NEAR, [500.0, 0.0, 0.0]),
+        ]
+        .concat();
+        let wrld = [
+            rec(b"WRLD", 0, WORLD_ID, &[sub(b"EDID", b"TestWasteland\0")]),
+            grp(
+                WORLD_ID.to_le_bytes(),
+                1,
+                &[
+                    rec(b"CELL", 0, EXT_CELL, &[sub(b"EDID", b"TestExtCell\0"), sub(b"DATA", &[0])]),
+                    grp(EXT_CELL.to_le_bytes(), 6, &grp(EXT_CELL.to_le_bytes(), 8, &persistent)),
+                ]
+                .concat(),
+            ),
+        ]
+        .concat();
+        let bytes = [tes4, top(b"NPC_", &npcs), top(b"WRLD", &wrld)].concat();
+        let plugin = fnv_esm::Plugin::parse(&bytes, "CompanionMap.esm".into()).unwrap();
+        let mut script = crate::script::ScriptState::over_plugins(&[plugin]);
+
+        // Build matching SimState from the same plugin.
+        let sim_plugin = fnv_esm::Plugin::parse(&bytes, "CompanionMap.esm".into()).unwrap();
+        let plugins: &'static [fnv_esm::Plugin] = Box::leak(Box::new([sim_plugin]));
+        let lo = fnv_esm::LoadOrder::new(plugins).unwrap();
+        let schema = fnv_esm::Schema::load_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../../schemas/fnv")).unwrap();
+        let forms: &'static fnv_sim::FormStore = Box::leak(Box::new(fnv_sim::FormStore::build(&lo, &schema)));
+        let refs: &'static fnv_sim::RefTable = Box::leak(Box::new(fnv_sim::RefTable::build(&lo, &schema)));
+        let mut sim = SimState { forms, refs, world: fnv_sim::World::new(forms, refs, fnv_sim::SimConfig::default()) };
+
+        // Materialize only REF_MATERIALIZED (moving it to a new exterior position); leave REF_PLACED_ONLY unmaterialized!
+        sim.world.get(FormId(REF_MATERIALIZED)).unwrap().pos = [-9000.0, 4096.0, 0.0];
+        assert!(sim.world.peek(FormId(REF_PLACED_ONLY)).is_none(), "REF_PLACED_ONLY must remain unmaterialized");
+
+        // Mark teammates in script state (leaving REF_NON_TEAM untagged, REF_DEAD dead, REF_DISABLED initially disabled).
+        {
+            let g = &mut script.rt.as_mut().unwrap().game;
+            for r in [REF_PLACED_ONLY, REF_MATERIALIZED, REF_DEAD, REF_DISABLED, REF_NEAR] {
+                g.extra.entry(FormId(r)).or_default().teammate = true;
+            }
+            g.extra.entry(FormId(REF_DEAD)).or_default().dead = true;
+        }
+
+        let root = WorldMap { root: WORLD_ID, transform: MapTransform::default(), texture: "world.dds".into(), usable: [2048.0; 2], nw: [-4, 4], se: [4, -4] };
+        let mut st = DataState {
+            tile_rows: true,
+            maps: [(WORLD_ID, Some(root))].into_iter().collect(),
+            markers: Some(Vec::new()),
+            ..DataState::default()
+        };
+
+        let mut world = World::new();
+        world.insert_resource(Location { world: WORLD_ID, interior: None });
+        world.insert_resource(Player { heading: 0.0, pitch: 0.0, eye_height: 0.0, feet: [0.0; 3], body_eye: None, body_view: None, placed: None });
+        world.insert_resource(script);
+        world.insert_resource(sim);
+        let mut state = SystemState::<Game>::new(&mut world);
+
+        {
+            let game = state.get_mut(&mut world).unwrap();
+            let shown = world_map(&mut st, &game, None, false);
+            let names: Vec<&str> = shown.companions.iter().map(|c| c.1.as_str()).collect();
+            assert_eq!(names, vec!["Scout Alpha", "Scout Bravo"], "discovers both unmaterialized and materialized exterior teammates; excludes dead, disabled, non-teammate, and too-near");
+            let parts = shown.world.as_ref().expect("world parts");
+            assert_eq!(parts.companion_font, COMPANION_FONT as u8);
+            assert_eq!(parts.companions.iter().map(|c| (c.0, c.2.as_str(), c.3)).collect::<Vec<_>>(), vec![(REF_PLACED_ONLY, "Scout Alpha", false), (REF_MATERIALIZED, "Scout Bravo", false)]);
+        }
+
+        // Enabling bNoMinCompanionMapDistance + bCompanionsUseLocationFontOnMap reveals the nearby teammate and switches to font 1.
+        {
+            let mut script = world.resource_mut::<crate::script::ScriptState>();
+            let g = &mut script.rt.as_mut().unwrap().game;
+            g.tweaks.no_min_companion_distance = true;
+            g.tweaks.companions_location_font = true;
+        }
+        {
+            let game = state.get_mut(&mut world).unwrap();
+            let shown = world_map(&mut st, &game, None, false);
+            let names: Vec<&str> = shown.companions.iter().map(|c| c.1.as_str()).collect();
+            assert_eq!(names, vec!["Scout Alpha", "Scout Bravo", "Close Scout"]);
+            assert_eq!(shown.world.as_ref().unwrap().companion_font, LOCATION_FONT as u8);
+        }
+    }
+
+    #[test]
+    fn outline_budget_preserves_vanilla_and_scales_cold_high_res() {
+        assert_eq!(outline_budget(1, true), OUTLINE_BUDGET);
+        assert_eq!(outline_budget(1, false), OUTLINE_BUDGET);
+        assert_eq!(outline_budget(2, false), OUTLINE_BUDGET);
+        assert_eq!(outline_budget(2, true), OUTLINE_BUDGET * 4);
+        assert_eq!(outline_budget(4, true), OUTLINE_BUDGET * 6);
+    }
+
+    #[test]
+    fn outline_pan_reuses_overlap_escalates_exposed_viewport_and_does_not_thrash_mid_build() {
+        let viewport = Rect::from_center_size(Vec2::ZERO, Vec2::new(400.0, 300.0));
+        let scale = 28.0;
+        let res_scale = 4;
+        let feet = [0.0, 0.0, 0.0];
+        let mut st = DataState::default();
+        st.magnify[LOCAL] = ZOOM.0;
+
+        // Cold open finishes the initial grid and gets an image handle.
+        let (_, hp0) = prepare_outline_frame(&mut st, None, 0x000D_A726, feet, scale, viewport, res_scale);
+        assert!(hp0, "cold open must use high-priority budget");
+        {
+            let o = st.outline.as_mut().unwrap();
+            o.advance(usize::MAX, |p, _| Some(p[0] * 0.1));
+            o.image = Some(Handle::default());
+        }
+
+        // Pan slightly past the snap boundary while still within `outline_last`: replaces, seeds
+        // overlapping samples immediately, and keeps normal background budget while screen is covered.
+        let half_w = viewport.width() * scale * 0.5;
+        st.centre[LOCAL] = Some([half_w * 0.65, 0.0]);
+        let (_, hp_covered) = prepare_outline_frame(&mut st, None, 0x000D_A726, feet, scale, viewport, res_scale);
+        assert!(!hp_covered, "covered pan can keep 6ms background budget while outline_last covers screen");
+        let cur_ptr = st.outline.as_ref().unwrap().origin;
+        assert!(!st.outline.as_ref().unwrap().preseeded.is_empty(), "panning must pre-seed overlap from outline_last");
+
+        // While that grid is still building (`!done()`), dragging further within its bounds must
+        // NOT discard it mid-build on another snap boundary crossing.
+        st.centre[LOCAL] = Some([half_w * 1.15, 0.0]);
+        let (_, hp_exposed) = prepare_outline_frame(&mut st, None, 0x000D_A726, feet, scale, viewport, res_scale);
+        assert_eq!(st.outline.as_ref().unwrap().origin, cur_ptr, "in-progress outline covering viewport must not thrash mid-build");
+        assert!(hp_exposed, "exposed pan past outline_last must escalate to high-priority budget");
+
+        // Panning completely beyond `outline`'s own bounds replaces it and carries over partial rays too.
+        st.outline.as_mut().unwrap().advance(500, |p, _| Some(p[0]));
+        st.centre[LOCAL] = Some([half_w * 4.5, 0.0]);
+        let (_, hp_far) = prepare_outline_frame(&mut st, None, 0x000D_A726, feet, scale, viewport, res_scale);
+        assert_ne!(st.outline.as_ref().unwrap().origin, cur_ptr, "moving past in-progress bounds must start shifted grid");
+        assert!(hp_far);
     }
 }

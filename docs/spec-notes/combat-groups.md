@@ -25,8 +25,28 @@ town's side.
   **and** the other actors of the loaded cells, at the position the world keeps for them
   [design: the original's allies reached past the actors near the player; our engine
   measures only drawn actors]. Who among them answers is unchanged (combat-ai.md §12.3:
-  its own kind, or an ally or friend whose Assistance helps the sender; never against its
-  own ally or friend; a coward stays out).
+  its own kind unless Unaggressive and Helps Nobody (#5018), or an ally or friend whose
+  Assistance helps the sender; never against its own ally or friend; a coward stays out).
+- **No cross-faction creature assist bridge** [design, #3459]: narrowed to the HELIOS One
+  topology (`CrDogNCRAggressive` -> `CrDogNCRFollow` -> `HeliosExtLvlNCRTrooperGun`), a
+  creature (`CREA`) that only fights a foe through an assist grudge for another creature
+  (`Why::Assist { victim: orig }` with `orig != PLAYER_REF`, including when the foe is the
+  player's teammate and the grudge is against the player) does not relay that alarm
+  (`Game::raise_alarms`) or recruit via `Game::call_allies` to a third-party receiver that
+  is not a comrade of `orig` (`!Game::comrades(receiver, orig)`). This stops a shared-faction
+  creature bridge (`CrDogNCRFollow`, in both `DogFaction` and
+  `ArmorNCRFactionNV`/`VNCRSnifferFaction`) from turning a neutral faction (NCR troopers)
+  hostile when `CrDogNCRAggressive` attacks the player, while leaving normal NPC assist
+  relays, same-pack creature relays (where `receiver` is a comrade of `orig`), one-hop
+  direct assistance (such as Gibson's dogs helping mole rats, §4), and direct assaults
+  (`Why::Assault`) unchanged.
+
+- **Absent or disabled combatants** [design, #5181]: Only present actors can
+  recruit assistance from a combat state (both for their own allies and when
+  counted as attackers of the player). Teammates and escorts ignore absent or
+  disabled attackers even while their combat targets are still recorded prior to
+  awareness settlement. The reported NVForever reproduction is
+  [issue #5181](https://github.com/LootJunkieAzza/NVForever/issues/5181).
 
 ## 2. Joiners fight the first of the foes to start
 

@@ -43,6 +43,8 @@ pub mod repair_cards;
 pub mod repair_menu;
 pub mod repair_services_menu;
 pub mod runtime_images;
+pub mod local_map_service;
+pub mod projected_ui;
 pub mod modern_minimap;
 mod item_menu;
 pub mod dialog_menu;
@@ -53,6 +55,8 @@ pub mod inventory_menu;
 pub mod item_card;
 pub mod item_mod_menu;
 pub mod layout;
+#[cfg(test)]
+mod global_text_width_tests;
 #[cfg(test)]
 mod quick_loot_hud_alpha_tests;
 pub mod list;
@@ -107,6 +111,11 @@ pub fn write_has_controller(ui: &mut fnv_ui::Ui, connected: bool) {
 }
 
 impl MenuFiles<'_, '_> {
+    /// Whether the main menu is currently open.
+    pub(crate) fn main_menu_open(&self) -> bool {
+        self.main_menu.as_ref().is_some_and(|m| m.open)
+    }
+
     /// Install before startup/load scripts, and retry if GameData arrived later.
     /// Game::restore creates fresh UiExtra, so every new game gets its own cache [design].
     pub(crate) fn install_measure(&self, game: &mut fnv_game::Game<'_>) {
@@ -115,18 +124,40 @@ impl MenuFiles<'_, '_> {
         }
         let Some(data) = self.data.as_ref() else { return };
         let vfs = data.vfs.clone();
-        game.ui_extra.measure = Some(draw::string_measure(move |number| {
-            let path = crate::interface::font_file(crate::interface::FONT_FILES[number as usize - 1]);
+        let extra = crate::interface::load_xfonts(&vfs);
+        let load_extra = extra.clone();
+        game.ui_extra.measure = Some(draw::string_measure_with_fonts(extra, move |number| {
+            let path = crate::interface::slot_font_path(number, &load_extra)?;
             let bytes = vfs.read(&path)?.ok()?;
             fnv_font::Font::parse(&bytes).ok()
         }));
     }
 
-    pub(crate) fn load(&self, game: &mut fnv_game::Game<'_>, world: &fnv_sim::World<'_>) {
+    /// Seed SUP/JIP window and cursor state from the primary window before the first
+    /// startup/load scripts run (`PreUpdate` ran before `ScriptState::rt` existed) [design].
+    pub(crate) fn sync_window_and_cursor(&self, game: &mut fnv_game::Game<'_>) {
+        if let Ok(window) = self.windows.single() {
+            game.sup.window = (f64::from(window.physical_width()), f64::from(window.physical_height()));
+            if let Some(p) = window.physical_cursor_position() {
+                game.sup.mouse.pos = (f64::from(p.x), f64::from(p.y));
+            }
+            game.other.jip9.window = Some((f64::from(window.width()), f64::from(window.height())));
+            game.other.jip9.cursor_px = window.cursor_position().map(|p| (f64::from(p.x), f64::from(p.y)));
+        }
+    }
+
+    pub(crate) fn load(&self, game: &mut fnv_game::Game<'_>, world: &fnv_sim::World<'_>, code_mods: Option<&crate::codemods::Launch>) {
+        self.sync_window_and_cursor(game);
         let Some(data) = self.data.as_ref() else { return };
         let files = UiFiles::new(data.vfs.clone(), world);
         let paths = files.menu_paths();
-        let report = ui_loading::load(game, Box::new(files), paths);
+        let xml = code_mods.map_or_else(Vec::new, crate::codemods::Launch::xml);
+        let source: Box<dyn fnv_ui::Source + Send + Sync> = if xml.is_empty() {
+            Box::new(files)
+        } else {
+            Box::new(crate::codemods::MenuSource::new(files, xml))
+        };
+        let report = ui_loading::load(game, source, paths);
         self.write(game);
         game.ui_tree.update();
         for (file, messages) in &report.warnings {
@@ -162,12 +193,18 @@ impl MenuFiles<'_, '_> {
             let units = self.menus.as_ref().is_some_and(|m| interface_screen(**m)) || game.ui_vats || mods_page;
             if game.ui_vats {
                 write_screen_scaled(&mut game.ui_tree, window.width(), window.height(), crate::interface::menu_scale());
+            } else if units {
+                write_screen(&mut game.ui_tree, window.width(), window.height(), true);
             } else {
-                write_screen(&mut game.ui_tree, window.width(), window.height(), units);
+                // Otherwise the HUD's own view, in the units its mod tiles are drawn in
+                // (`draw::hud`, at the HUD scale), so a mod window placed by `screen()`
+                // stands in its corner at its size on any window (#5767).
+                write_hud_screen(&mut game.ui_tree, window.width(), window.height(), crate::interface::ui_scale());
             }
         }
         let report = ui_loading::sync(game, self.paused.as_ref().is_some_and(|p| p.0), self.main_menu.as_ref().is_some_and(|m| m.open));
         write_has_controller(&mut game.ui_tree, !self.pads.is_empty());
+        modern_minimap::mark_window(&mut game.ui_tree);
         for line in report.changes {
             info!("ui: {line}");
         }
@@ -177,16 +214,29 @@ impl MenuFiles<'_, '_> {
     }
 }
 
-/// Whether `screen()` is written in interface units ([`write_screen`]): only while a T15
+/// `screen()` while no T15 menu, the VATS screen or the Mods page asks for the menus'
+/// units: the HUD's view in interface units at the HUD scale `hud_scale`
+/// ([`write_screen_scaled`]), the units the HUD's mod tiles are drawn in (`draw::hud`, a
+/// unit `window height / 960 × hud_scale` pixels) and the HUD's own pieces are placed in
+/// (`fnv_game::ui_hud::write`, a view `960 / scale` high). The original reports interface
+/// units [observed: hud_menus capture 2026-10-31, three window sizes]; the window's
+/// pixels, written here before #5767, put a mod window placed by `screen()` off its
+/// corner and sized by the window's pixels wherever the window was not 960 high (half
+/// as large again, and past the right edge, at 3440 x 1440) [design: #5767].
+pub fn write_hud_screen(ui: &mut fnv_ui::Ui, window_width: f32, window_height: f32, hud_scale: f32) {
+    write_screen_scaled(ui, window_width, window_height, hud_scale);
+}
+
+/// Whether `screen()` is written in the menus' interface units ([`write_screen`]): only while a T15
 /// menu (`MessageMenu`, `QuantityMenu`, `SleepWaitMenu`, `TutorialMenu`, `ContainerMenu`, `TraitMenu`, `CharGenMenu`, `DialogMenu`) is switched on,
 /// whose files centre their boxes by `screen()`, or `StatsMenu`, whose lines take their thickness from the
 /// converter and whose hotrects' `alpha` 0 this same gate lets pass (pipboy.md §5.1.1). The
 /// default game and the tile HUD alone keep the window's pixels [design]. The gate is one for
 /// the whole tree, not a menu's own: `StatsMenu` beside the tile HUD changes the shared screen
 /// traits and the HUD's hotrect-alpha handling, as any of these does, and beside another of
-/// them changes nothing more. The Pip-Boy's canvas is never written here. The original reports
-/// interface units [observed: hud_menus capture 2026-10-31, three window sizes]; applying them
-/// unconditionally is a follow-up. The start menu's switch is not one of them: it is on by
+/// them changes nothing more. The Pip-Boy's canvas is never written here. Otherwise `screen()`
+/// is the HUD's view in its own units ([`write_hud_screen`], #5767), which differs from these
+/// only at a HUD scale other than 100 %. The start menu's switch is not one of them: it is on by
 /// default, and its Mods page asks for interface units only while it is up
 /// ([`MenuFiles::write`]).
 pub fn interface_screen(menus: vanilla::TileMenus) -> bool {
@@ -199,8 +249,8 @@ pub fn interface_screen(menus: vanilla::TileMenus) -> bool {
 /// Write `screen()`'s traits for a window `window_width` x `window_height` (logical
 /// pixels): with `interface_units` ([`interface_screen`]) the view in interface units
 /// ([`screen_size`]) and `resolutionconverter` ([`resolution_converter`]); otherwise the
-/// window's size, as fnvtool's `--screen`, and no converter, as before T15a [design:
-/// menu-xml.md §4.2, `screen()` row]. `cropx` and `cropy` stay unset until their units are
+/// window's size, as fnvtool's `--screen`, and no converter, as before T15a (play writes
+/// [`write_hud_screen`] instead since #5767) [design: menu-xml.md §4.2, `screen()` row]. `cropx` and `cropy` stay unset until their units are
 /// known, but while the dialogue menu's file reads them (`dialog_menu`) [design]. The HUD's places are worked out from the shape alone
 /// (`fnv_game::ui_hud::write`), so they are the same either way.
 pub fn write_screen(ui: &mut fnv_ui::Ui, window_width: f32, window_height: f32, interface_units: bool) {
@@ -233,8 +283,8 @@ pub fn write_screen_scaled(ui: &mut fnv_ui::Ui, window_width: f32, window_height
 /// `screen()`'s width and height for a window in interface units: 960 high and
 /// 960 × window width/height wide [observed: hud_menus capture 2026-10-31, three window sizes].
 /// The windows were 1280 x 720, 1920 x 1080 and 1280 x 1024 (also hud.md §14's
-/// right-hand pieces at W - 386). Written only while a T15 menu is switched on ([`interface_screen`]);
-/// applying these observed units unconditionally is a follow-up [design].
+/// right-hand pieces at W - 386). Play writes them always: the menus' at 100 %
+/// ([`interface_screen`]), else the HUD's at its scale ([`write_hud_screen`], #5767) [design].
 pub fn screen_size(window_width: f32, window_height: f32) -> (f64, f64) {
     let (w, h) = (f64::from(window_width), f64::from(window_height));
     if w > 0.0 && h > 0.0 {
@@ -248,7 +298,7 @@ pub fn screen_size(window_width: f32, window_height: f32) -> (f64, f64) {
 /// 960 / height [observed: hud_menus capture 2026-10-31, three window sizes]. The windows
 /// were 1280 x 720, 1920 x 1080 and 1280 x 1024. Thus `globals()`'s PC `_line_thickness` (2 × the
 /// converter) is 2 pixels thick [documented: globals.xml]. Written only with interface
-/// units ([`write_screen`]); the unconditional switch is a follow-up [design].
+/// units ([`write_screen`], [`write_hud_screen`], #5767) [design].
 pub fn resolution_converter(window_height: f32) -> f64 {
     if window_height > 0.0 {
         960.0 / f64::from(window_height)
@@ -290,6 +340,7 @@ struct HudTiles<'w> {
     loading: Option<Res<'w, crate::loading::Loading>>,
     bars: Option<Res<'w, crate::hud::HudView>>,
     compass: Option<Res<'w, crate::compass::CompassView>>,
+    glance: Option<Res<'w, crate::pipboy::glance::Glance>>,
 }
 
 impl HudTiles<'_> {
@@ -316,6 +367,9 @@ impl HudTiles<'_> {
         // reticle::draw: the prompt also goes under true sights/the scope, and when
         // the enemy bar names this target; only the crosshair obeys movement [design].
         let reticle = playing && !creating && !driven && !wheel && !self.sights.as_ref().is_some_and(|s| s.0) && !self.scope.as_ref().is_some_and(|s| s.on);
+        // The glance up while still playing: no crosshair (`reticle::draw`) [observed:
+        // buckallobill, in game].
+        let pip_up = crate::reticle::pipboy_hides_crosshair(self.glance.as_deref());
         let info = reticle && !locks.rollover && self.target.as_ref().and_then(|t| t.0.as_ref()).is_some_and(|t| t.prompted() && !enemy.is_some_and(|e| crate::reticle::under_bar(t, e.form_id)));
         // corner_messages::draw and quest_messages::draw [design].
         let notices = !driven && *self.state.get() != PlayState::Dialogue && !self.panel.as_ref().is_some_and(|p| p.view.is_some());
@@ -341,7 +395,7 @@ impl HudTiles<'_> {
             aiming: playing && self.zoom.as_ref().is_some_and(|z| z.aimed),
             corners,
             sneak: corners && self.control.as_ref().is_some_and(|c| c.sneak) && !self.tweaks.as_ref().is_some_and(|t| t.no_sneak_label),
-            reticle: reticle && !locks.movement && !self.tweaks.as_ref().is_some_and(|t| t.crosshair_hidden),
+            reticle: reticle && !locks.movement && !pip_up && !self.tweaks.as_ref().is_some_and(|t| t.crosshair_hidden),
             enemy: (corners || (classic && self.bars.as_ref().is_some_and(|b| b.enemy_shown))) && enemy.is_some(),
             quests: notices && quest.is_some() && !location,
             messages: notices && self.corner.as_ref().is_some_and(|c| c.showing().is_some()),
@@ -401,6 +455,7 @@ impl HudTiles<'_> {
                 text: note.text.clone(),
                 icon: note.icon.clone().unwrap_or_else(|| crate::corner_messages::DEFAULT_ICON.into()),
                 strength: f64::from(c.strength()),
+                source: note.source.clone(),
             })
         });
         let quest = self.quests.as_ref().filter(|_| shown.quests || shown.location).and_then(|q| {
@@ -467,8 +522,9 @@ impl HudTiles<'_> {
                     .as_ref()
                     .and_then(|t| t.0.as_ref())
                     .is_some_and(|t| matches!(t.action, crate::activate::outcome::Action::Locked { .. } | crate::activate::outcome::Action::UsePassword)),
-                // Only the two captured heights; further lines/wrapping await text
-                // layout [hypothesis: hud.md §14.3; design: widths deferred].
+                // Only the two captured heights; `tiles::write` replaces this with the
+                // name measured at its tile's font and wrap when the game's font is read
+                // (`FontKit::prompt_name_height`, #6229) [hypothesis: hud.md §14.3].
                 height: if p.name.lines().count() > 1 { 80.0 } else { 42.0 },
             }),
             marks: self.compass.as_ref().map_or_else(Vec::new, |view| {
@@ -497,18 +553,37 @@ impl HudTiles<'_> {
                     .collect()
             }),
         };
+        // One reading for the word and its colour (#9054).
+        let sneak = shown.sneak.then(|| crate::hud::sneak_now(game));
         fnv_game::ui_hud::Texts {
             radiation_word: crate::radiation::WORD.into(),
             radiation_value: crate::radiation::value_text(game.radiation().resisted),
             xp_label: crate::xp_meter::XP_WORD.into(),
             xp_level_up: crate::xp_meter::LEVEL_UP_WORD.into(),
             needs: crate::hud_needs::texts(&self.sim),
-            sneak: shown.sneak.then(|| crate::hud::sneak_now(game).word().to_string()),
+            sneak: sneak.map(|s| s.word().to_string()),
+            sneak_warning: sneak.is_some_and(crate::hud::Sneak::warning),
             prompt_key: prompt.as_ref().map(|p| p.key_text().to_string()),
             prompt_verb: prompt.map(|p| if frame.prompt.as_ref().is_some_and(|p| p.locked) { "Open".into() } else { p.action }),
             frame,
         }
     }
+}
+
+#[cfg(test)]
+pub(crate) fn settle_hud_for_test(world: &mut World, eager: bool) -> bool {
+    let mut state = bevy::ecs::system::SystemState::<(HudTiles, MenuFiles, ResMut<ScriptState>)>::new(world);
+    let (hud, files, mut script) = state.get_mut(world).unwrap();
+    let game = &mut script.rt.as_mut().unwrap().game;
+    let shown = hud.shown(game, &files);
+    let texts = hud.texts(game, shown);
+    let writes_prompt = shown.info && texts.frame.prompt.is_some();
+    if eager {
+        fnv_game::ui_hud::write_game(game, shown, &texts);
+    } else {
+        fnv_game::ui_hud::defer(game, shown, texts, None);
+    }
+    writes_prompt
 }
 
 /// What the message box and the prompt drawn from tiles were last written from (T15a,
@@ -518,6 +593,7 @@ impl HudTiles<'_> {
 struct MenusWritten {
     message: Option<(menus::BoxShown, Option<usize>)>,
     quantity: Option<(fnv_ui::TileId, menus::Amount)>,
+    quantity_text_scale:Option<f32>,
     /// T15b: the Wait / Sleep menu.
     sleep_wait: Option<wait_menu::Shown>,
     /// The text sizes written, the message box's, the prompt's, the Wait menu's and the
@@ -543,11 +619,14 @@ impl MenusWritten {
 struct MenuTiles<'w, 's> {
     panel: Option<Res<'w, crate::message_menu::MessagePanel>>,
     active: Option<Res<'w, crate::menu::ActiveMenu>>,
+    readability:Option<Res<'w,crate::menu_readability::MenuReadability>>,
     /// T15b: the Wait / Sleep menu and its words.
     wait: Option<Res<'w, crate::wait::WaitMenu>>,
     words: Option<Res<'w, crate::wait::model::Words>>,
     /// The ITEMS page's decision, for its prompt (`inventory_menu`).
     inventory: Option<Res<'w, inventory_menu::InventoryTiles>>,
+    /// The recipe menu's "How many?" prompt (`crafting`).
+    recipe: Option<Res<'w, crate::crafting::RecipeMenu>>,
     written: Local<'s, MenusWritten>,
 }
 
@@ -557,12 +636,22 @@ impl MenuTiles<'_, '_> {
         self.active.as_ref().and_then(|a| a.0.as_ref()).and_then(|m| m.quantity)
     }
 
+    /// The "How many?" prompt of the recipe menu, when open.
+    fn recipe_quantity(&self) -> Option<menus::Amount> {
+        self.recipe
+            .as_ref()
+            .and_then(|r| r.0.as_ref())
+            .and_then(|o| o.quantity)
+            .map(|(amount, most)| menus::Amount { amount, most })
+    }
+
     /// Write the switched-on menus' traits (`menus::write_message`, `menus::write_quantity`)
     /// when what they show changed, and their text tiles' sizes every frame they are drawn
     /// (each measured again only when its string changed), before scripts [design:
     /// ui-tile-tree.md §4.1]. Off, or without the menu files, nothing.
     fn write(&mut self, game: &mut fnv_game::Game<'_>, switch: vanilla::TileMenus, fonts: &mut draw::FontKit, calendar: Option<fnv_sim::clock::Calendar>) {
-        if !(switch.message || switch.quantity || switch.sleep_wait || switch.container || switch.barter || switch.inventory || switch.start) || game.ui_files.is_none() {
+        let recipe_qty = self.recipe_quantity();
+        if !(switch.message || switch.quantity || switch.sleep_wait || switch.container || switch.barter || switch.inventory || switch.start || recipe_qty.is_some()) || game.ui_files.is_none() {
             return;
         }
         // T11: the start menu's text sizes while a mod's tiles are in it, as the code
@@ -588,11 +677,14 @@ impl MenuTiles<'_, '_> {
         // here would still be last frame's.
         let shown = self.active.as_ref().and_then(|a| a.0.as_ref());
         let prompt_open = shown.is_some_and(|m| m.quantity.is_some());
+        let text_scale=if shown.is_some_and(|m|matches!(m.mode,crate::menu::model::Mode::Barter(_))) {
+            crate::menu::readability::size(self.readability.as_deref(),crate::menu_readability::MenuKind::Barter)
+        } else {1.0};
         let container_tiled = prompt_open && (container_menu::tiled(switch.container, game, container_menu::is_container(shown))
             || barter_menu::tiled(switch.barter, game, barter_menu::is_barter(shown))
             || self.inventory.as_ref().is_some_and(|i| i.ready.is_some()));
         let quantity = self.quantity().filter(|_| menus::quantity_tiled(switch.quantity, game, true, container_tiled));
-        let prompt = quantity.and_then(|q| game.ui_tree.menu(menus::QUANTITY_MENU).map(|m| (m, q)));
+        let prompt = game.ui_tree.menu(menus::QUANTITY_MENU).zip(quantity);
         // Which showing the box on screen is (counted up for every box shown, one alike
         // included): its rows are made again for another (`menus::another_box`).
         let showing = game.front_box().map(|b| b.serial);
@@ -634,6 +726,9 @@ impl MenuTiles<'_, '_> {
         match prompt {
             Some((menu, q)) => {
                 let amount = menus::Amount { amount: q.amount, most: q.max };
+                if written.quantity_text_scale!=Some(text_scale) {
+                    written.quantity_text_scale=Some(text_scale);written.sizes[1].clear();
+                }
                 if written.quantity != Some((menu, amount)) {
                     menus::write_quantity(ui, amount);
                     // The amount's text follows from the meter: worked out before its size.
@@ -641,13 +736,23 @@ impl MenuTiles<'_, '_> {
                 }
                 let texts = menus::texts(ui, menu);
                 let size = fonts.menu_measure(&menus::fonts_of(ui, &texts));
-                menus::write_text_sizes_of(ui, &texts, &mut written.sizes[1], &size);
+                menus::write_text_sizes_of(ui,&texts,&mut written.sizes[1],&|font,text,wrap|
+                    crate::menu::readability::measured(&size,text_scale,font,text,wrap));
                 if written.quantity != Some((menu, amount)) {
                     info!("{}", menus::describe_quantity(ui));
                     written.quantity = Some((menu, amount));
                 }
             }
-            None => written.quantity = None,
+            None => match ui.menu(menus::QUANTITY_MENU).zip(recipe_qty) {
+                Some((menu, amount)) => {
+                    if written.quantity != Some((menu, amount)) {
+                        menus::write_quantity(ui, amount);
+                        ui.update();
+                        written.quantity = Some((menu, amount));
+                    }
+                }
+                None => written.quantity = None,
+            },
         }
     }
 
@@ -698,13 +803,18 @@ fn write(
 ) {
     let Some(rt) = script.rt.as_mut() else { return };
     let before = counts_on().then(|| rt.game.ui_tree.trait_write_counts());
-    // T15a: the prompt over the container, barter and inventory menus builds `QuantityMenu`
-    // while it shows (`Game::ui_prompt`), whether or not it is drawn from it, as the open
-    // menus build (T3b).
-    rt.game.ui_prompt = menu_tiles.quantity().map(|_| fnv_game::game::menus::QUANTITY);
+    // T15a: the prompt over the container, barter, inventory and recipe menus builds
+    // `QuantityMenu` while it shows (`Game::ui_prompt`), whether or not it is drawn from
+    // it, as the open menus build (T3b).
+    rt.game.ui_prompt = (menu_tiles.quantity().is_some() || menu_tiles.recipe_quantity().is_some())
+        .then_some(fnv_game::game::menus::QUANTITY);
     {
         let _span = info_span!("tiles::write::sync").entered();
         files.write(&mut rt.game);
+        // Menu expressions can read Globals even when the HUD writes are deferred.
+        if rt.game.ui_files.is_some() {
+            fonts.write_globals_widths(&mut rt.game.ui_tree);
+        }
     }
     let menus_span = info_span!("tiles::write::menus").entered();
     // T11: the pause column's Mods entry, while a mod's tiles are in the start menu.
@@ -724,6 +834,14 @@ fn write(
         let _span = info_span!("tiles::write::texts").entered();
         hud.texts(&mut rt.game, shown)
     };
+    // The prompt name's height as its tile wraps it, in place of the explicit lines'
+    // rule (`HudTiles::texts`), so a long name's second line is not under what stands
+    // below it (#6229).
+    if let Some(p) = texts.frame.prompt.as_mut() {
+        if let Some(height) = fonts.prompt_name_height(&rt.game.ui_tree, &p.name) {
+            p.height = height;
+        }
+    }
     let animation_span = info_span!("tiles::write::animation").entered();
     if let Some(root) = rt.game.ui_tree.find_tile("HUDMainMenu") {
         // [design] Reset clocks on tree rebuild/save-load, without touching the hand HUD.
@@ -751,10 +869,9 @@ fn write(
         tell_counts(before, &rt.game, &fonts, true);
         return;
     }
-    rt.game.ui_hud_pending = None;
     {
         let _span = info_span!("tiles::write::hud_write").entered();
-        fnv_game::ui_hud::write(&mut rt.game.ui_tree, shown, &texts);
+        fnv_game::ui_hud::write_game(&mut rt.game, shown, &texts);
     }
     // The text tiles' widths from the strings just written, before scripts read them
     // [design: ui-tile-tree.md §4.1; observed widths: hud.md §14.1].
@@ -942,6 +1059,7 @@ fn write_container(
     let menu = if container_menu::tiled(true, game, true) { game.ui_tree.menu(container_menu::CONTAINER_MENU) } else { None };
     st.menu = menu;
     let Some(menu) = menu else { return };
+    let mode_changed = st.set_virtualization(fonts.virtualize_lists());
     // What the model shows is read when it changed: an aid's figures run its conditions.
     let due = active.is_changed() || st.needs_snapshot(menu);
     // The load order's setting over NVForever's label.
@@ -951,7 +1069,7 @@ fn write_container(
         if forms.is_none() {
             *forms = play.as_ref().map(|p| crate::pipboy::stats::read::Forms::new(p.lo, p.schema));
         }
-        let note = crate::menu::note(m, &sim);
+        let note = crate::menu::note(m);
         let info = m.selected_row(m.focus).map(|r| crate::pipboy::items::info_of(r, combat.as_deref(), sim.bypass_change_detection(), forms.as_mut(), Some(script.bypass_change_detection())));
         container_menu::Snapshot::of(m, info.as_ref(), note, hint)
     });
@@ -959,11 +1077,16 @@ fn write_container(
     let ui = &mut rt.game.ui_tree;
     let mut told = false;
     if let Some(s) = new {
+        let resized = st.shown().is_none_or(|old| old.lists.iter().zip(&s.lists).any(|(before, after)| before.rows != after.rows));
         if st.is_new(menu, &s) {
+            if mode_changed || resized {
+                item_menu::measure_list_rows(ui, &s, &mut st, &mut fonts);
+            }
             container_menu::write(ui, &s, &mut st);
             told = true;
         }
     }
+    item_menu::refresh_shown_windows(ui, &mut st, &mut fonts);
     let texts = menus::texts(ui, menu);
     // Each round's fonts as the tree stands then: a computed font follows what was just written.
     let mut write_sizes = |ui: &mut fnv_ui::Ui, sizes: &mut menus::SizesWritten| {
@@ -971,6 +1094,8 @@ fn write_container(
         menus::write_text_sizes_of(ui, &texts, sizes, &size)
     };
     st.settle_shown(ui, &mut write_sizes);
+    st.sync_focus(m, container_menu::CARD, &mut rt.game);
+    let ui = &mut rt.game.ui_tree;
     if let (true, Some(s)) = (told, st.shown()) {
         // New rows are marked before this frame's input (the clip) too.
         container_menu::mark_tiles(ui);
@@ -982,11 +1107,11 @@ fn write_container(
 /// it (`fnv_ui::Ui::update`). The scripts' gradual changes step first, on real time
 /// (`fnv_game::ui_gradients`, task T9).
 #[allow(clippy::too_many_arguments)]
-fn update(mut script: ResMut<ScriptState>, time: Res<Time<Real>>, mut wait_check: ResMut<input::WaitSliderCheck>, mut tutorial_check: ResMut<TutorialScrollCheck>, mut container: ResMut<container_menu::ContainerTiles>, mut barter: ResMut<barter_menu::BarterTiles>, mut recipe: ResMut<recipe_menu::RecipeTiles>, mut traits: ResMut<trait_menu::TraitTiles>, mut tags: ResMut<tag_menu::TagTiles>) {
+fn update(mut script: ResMut<ScriptState>, time: Res<Time<Real>>, mut fonts: draw::FontKit, mut wait_check: ResMut<input::WaitSliderCheck>, mut tutorial_check: ResMut<TutorialScrollCheck>, mut container: ResMut<container_menu::ContainerTiles>, mut barter: ResMut<barter_menu::BarterTiles>, mut recipe: ResMut<recipe_menu::RecipeTiles>, mut traits: ResMut<trait_menu::TraitTiles>, mut tags: ResMut<tag_menu::TagTiles>) {
     let Some(rt) = script.rt.as_mut() else { return };
     rt.game.ui_gradients.step(&mut rt.game.ui_tree, f64::from(time.delta_secs()));
     if rt.game.ui_files.is_some() {
-        rt.game.ui_tree.update();
+        fonts.settle_after_scripts(&mut rt.game.ui_tree);
         input::check_wait_drawn(&rt.game.ui_tree, &mut wait_check);
         check_tutorial_drawn(&mut rt.game.ui_tree, &mut tutorial_check);
         // T15c: the marks after the scripts (a tile injected this frame is covered), and the
@@ -1024,6 +1149,8 @@ pub struct TilesPlugin;
 
 impl Plugin for TilesPlugin {
     fn build(&self, app: &mut App) {
+        crate::ScriptStep::Dialogue.configure(app);
+        crate::ScriptStep::Tutorial.configure(app);
         // Writes run after physics, before activation's scripts and PlaySet::Scripts;
         // evaluation runs after PlaySet::Scripts, before the menus draw [design: ui-tile-tree.md §4.1].
         // The mod tiles draw with the menus, after evaluation [design: §4.1 step 4].
@@ -1037,6 +1164,8 @@ impl Plugin for TilesPlugin {
         vats_menu::setup(app);
         app.init_resource::<draw::TileFonts>()
             .init_resource::<runtime_images::RuntimeImages>()
+            .init_resource::<local_map_service::LocalMapService>()
+            .init_resource::<projected_ui::ProjectedUiTargets>()
             .init_resource::<TutorialScrollCheck>()
             .init_resource::<container_menu::ContainerTiles>()
             .init_resource::<barter_menu::BarterTiles>()
@@ -1054,8 +1183,8 @@ impl Plugin for TilesPlugin {
             .init_resource::<dialog_menu::DialogTiles>()
             .init_resource::<dialog_menu::SharedWritten>()
             // T15b: after the tutorial menu's keys, in the scripts' chain, before they run.
-            .add_systems(Update, write_tutorial.in_set(PlaySet::Scripts).after(crate::tutorial_menu::keys).before(crate::script::run_scripts))
-            .add_systems(Update, write.after(PlaySet::Physics).after(crate::compass::place).before(PlaySet::Activation))
+            .add_systems(Update, write_tutorial.in_set(crate::ScriptStep::Tutorial).after(crate::tutorial_menu::keys).before(crate::script::run_scripts))
+            .add_systems(Update, write.after(PlaySet::Physics).after(crate::compass::place).before(PlaySet::Activation).after(crate::combat::ShotsLeaveSpace))
             // T15c: the container menu's state for this frame's input.
             .add_systems(Update, write_container.after(write).before(input::feed))
             .add_systems(Update, barter_menu::write_system.after(write).before(input::feed))
@@ -1067,7 +1196,9 @@ impl Plugin for TilesPlugin {
             // T8: the pointer and keys after the engine's writes, before scripts (§4.1 step 1).
             .add_systems(Update, input::feed.after(write).after(crate::menu::WheelHoldSet).before(PlaySet::Activation))
             .add_systems(Update, global_image_metrics::update_globals.after(PlaySet::Scripts).before(update))
+            .add_systems(Update, local_map_service::system.after(PlaySet::Scripts).before(update))
             .add_systems(Update, update.after(PlaySet::Scripts).before(PlaySet::Ui))
+            .add_systems(Update, projected_ui::reconcile.after(update).before(PlaySet::Ui))
             .add_systems(Update, repair_services_menu::after_update.after(update).before(PlaySet::Ui))
             // The Pip-Boy's STATS page: written after the tile input and before the scripts;
             // again after its keys and decided before the frame and the tile drawing read it.
@@ -1077,7 +1208,7 @@ impl Plugin for TilesPlugin {
             // The Pip-Boy's ITEMS page, in the same three steps; its model's keys and commands
             // have run by `prepare`, the first system after them in the Pip-Boy's chain.
             .add_systems(Update, inventory_menu::feed.after(input::feed).after(crate::pipboy::PointerSet).before(PlaySet::Activation))
-            .add_systems(Update, inventory_menu::write.after(inventory_menu::feed).before(PlaySet::Activation))
+            .add_systems(Update, inventory_menu::write.after(inventory_menu::feed).before(PlaySet::Activation).after(crate::combat::ShotsLeaveSpace))
             .add_systems(Update, inventory_menu::settle.in_set(PlaySet::Ui).after(crate::pipboy::stats::prepare).before(crate::pipboy::frame::draw))
             // The Pip-Boy's DATA page, in the same three steps; its preparation (the model's keys,
             // the acts, what it shows) is `data::prepare`, before the decision and the frame.
@@ -1089,18 +1220,18 @@ impl Plugin for TilesPlugin {
             // The Pip-Boy's repair page, in the same three steps; its model's keys have run by
             // `prepare`, in the Pip-Boy's chain.
             .add_systems(Update, repair_menu::feed.after(input::feed).after(crate::pipboy::PointerSet).before(PlaySet::Activation))
-            .add_systems(Update, repair_menu::write_system.after(repair_menu::feed).before(PlaySet::Activation))
+            .add_systems(Update, repair_menu::write_system.after(repair_menu::feed).before(PlaySet::Activation).after(crate::combat::ShotsLeaveSpace))
             .add_systems(Update, repair_menu::settle.in_set(PlaySet::Ui).after(crate::pipboy::stats::prepare).before(crate::pipboy::frame::draw))
             // The Pip-Boy's weapon mod menu, in the same three steps; its model's keys have run
             // by `prepare`, in the Pip-Boy's chain.
             .add_systems(Update, item_mod_menu::feed.after(input::feed).after(crate::pipboy::PointerSet).before(PlaySet::Activation))
-            .add_systems(Update, item_mod_menu::write_system.after(item_mod_menu::feed).before(PlaySet::Activation))
+            .add_systems(Update, item_mod_menu::write_system.after(item_mod_menu::feed).before(PlaySet::Activation).after(crate::combat::ShotsLeaveSpace))
             .add_systems(Update, item_mod_menu::settle.in_set(PlaySet::Ui).after(crate::pipboy::stats::prepare).before(crate::pipboy::frame::draw))
             // The dialogue menu (`dialog_menu`): what the model says, at each of the runtime's
             // transitions and before the frame's scripts; then what they left measured and
             // placed, worked out by `update`, and what can be hit as it is then drawn.
             .add_systems(Update, dialog_menu::install_hook.after(PlaySet::Physics).before(PlaySet::Activation))
-            .add_systems(Update, dialog_menu::publish_system.in_set(PlaySet::Scripts).after(crate::dialogue::input).before(crate::script::run_scripts))
+            .add_systems(Update, dialog_menu::publish_system.in_set(crate::ScriptStep::Dialogue).after(crate::dialogue::input).before(crate::script::run_scripts))
             .add_systems(Update, dialog_menu::write_system.after(PlaySet::Scripts).before(update))
             .add_systems(Update, dialog_menu::snapshot_system.after(update).before(PlaySet::Ui))
             // The classic VATS screen (`vats_menu`): after the mode's work for the frame and
@@ -1108,8 +1239,17 @@ impl Plugin for TilesPlugin {
             .add_systems(Update, vats_menu::write_system.after(PlaySet::Scripts).after(crate::vats_mode::VatsUpdate).before(update))
             // After the character menus' sync, so the trait menu's decision reads this frame's.
             .add_systems(Update, (draw::draw, draw::scroll, model::animate).chain().in_set(PlaySet::Ui).after(crate::pipboy::frame::draw).after(crate::chargen::ChargenSet))
+            .add_systems(Update, projected_ui::draw.in_set(PlaySet::Ui).after(draw::draw))
             .add_systems(PostUpdate, vanilla::hide_hand_built.before(bevy::camera::visibility::VisibilitySystems::VisibilityPropagate));
     }
+}
+
+/// Lean authored-input Apps still use the real production writer, including its
+/// prompt lifecycle publication, native amount traits and text measurement.
+#[cfg(test)]
+pub(crate) fn install_quantity_writer_for_touch_tests(app:&mut App) {
+    app.init_resource::<draw::TileFonts>().init_resource::<crate::pause::ModsEntry>()
+        .add_systems(Update,write.before(crate::menu::normal_touch::Dispatch));
 }
 
 #[cfg(test)]
@@ -1222,8 +1362,9 @@ mod tests {
 
     #[test]
     fn screen_keeps_the_windows_pixels_unless_a_t15_menu_is_on() {
-        // Off (the default game, or the tile HUD alone): the window's size, no converter,
-        // and a tile placed by screen() where it was before T15a.
+        // Off (`write_screen`'s pixels, as fnvtool's `--screen`; play writes the HUD's view,
+        // `write_hud_screen`, #5767): the window's size, no converter, and a tile placed by
+        // screen() where it was before T15a.
         assert!(!interface_screen(vanilla::TileMenus::default()));
         assert!(!interface_screen(vanilla::TileMenus { hud: true, ..Default::default() }));
         let mut ui = centred();
@@ -1259,3 +1400,4 @@ mod tests {
         assert_eq!(screen_size(1280.0, 720.0).1, 960.0);
     }
 }
+

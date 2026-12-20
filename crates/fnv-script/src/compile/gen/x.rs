@@ -9,7 +9,9 @@
 //! and `&&` binds tighter than `||` [documented; observed in the bytes the GECK with xNVSE
 //! wrote, docs/spec-notes/ext-bytecode.md]; the other binary operators group left to right
 //! and the compound assignments right to left [hypothesis, probes in
-//! tools/capture/ext-probes/expressions].
+//! tools/capture/ext-probes/expressions]. Unary bitwise NOT `~` is parsed as a
+//! right-associative prefix operator at precedence 12 [hypothesis/design: not listed in
+//! the GECK wiki NVSE Expressions table; see docs/spec-notes/ext-syntax.md].
 //!
 //! A function inside an expression takes up to as many arguments as it has parameters. An
 //! argument is an operand: `Player.GetActorValue Health + 50` is `(GetAV Health) + 50`
@@ -122,6 +124,7 @@ fn prefix(t: &XTok) -> Option<(XUnary, u8)> {
         "#" => (XUnary::Numericize, 25),
         "*" => (XUnary::Unbox, 25),
         "&" => (XUnary::Box, 25),
+        "~" => (XUnary::BitNot, 25),
         "!" => (XUnary::Not, 27),
         _ => return None,
     })
@@ -144,7 +147,7 @@ fn starts_operand(t: Option<&XTok>) -> bool {
     match t {
         Some(t) => match t.kind {
             XKind::Word | XKind::Num | XKind::Str | XKind::Open => true,
-            XKind::Op => matches!(t.text.as_str(), "$" | "#" | "!"),
+            XKind::Op => matches!(t.text.as_str(), "$" | "#" | "!" | "~"),
             _ => false,
         },
         None => false,
@@ -167,8 +170,29 @@ impl Gen<'_> {
         None
     }
 
-    /// A whole expression (`min` = the loosest binding power accepted).
+    /// A whole expression (`min` = the loosest binding power accepted). Nested deeper
+    /// than [`crate::MAX_NESTING`] (brackets, prefix operators, calls and lambdas inside
+    /// each other) it is refused with `nested_too_deep` before the parser's recursion can
+    /// overflow the stack (#7909).
     pub(in crate::compile) fn xexpr(&mut self, p: &mut P<'_>, min: u8) -> Option<XExpr> {
+        if self.xnest >= crate::MAX_NESTING {
+            return self.too_deep();
+        }
+        self.xnest += 1;
+        let e = self.xexpr_in(p, min);
+        self.xnest -= 1;
+        e
+    }
+
+    fn too_deep(&mut self) -> Option<XExpr> {
+        // One error for the statement, however many levels unwind past it.
+        if !self.diags.last().is_some_and(|d| d.kind == "nested_too_deep" && d.line == self.line) {
+            self.diag("nested_too_deep", true, format!("an expression nested deeper than {} levels", crate::MAX_NESTING));
+        }
+        None
+    }
+
+    fn xexpr_in(&mut self, p: &mut P<'_>, min: u8) -> Option<XExpr> {
         let mut left = match p.peek().and_then(prefix) {
             Some((op, bp)) => {
                 p.next();
@@ -182,7 +206,15 @@ impl Gen<'_> {
             }
             None => self.xprimary(p)?,
         };
+        // The tree's depth so far: operators that bind to the left (`1 + 1 + 1 …`) deepen
+        // it without recursing here, so it is counted as it grows. A tree under
+        // `MAX_NESTING` levels is what the decoder reads back.
+        const CAP: usize = crate::MAX_NESTING;
+        let mut depth = left.depth_capped(CAP);
         while let Some(t) = p.peek() {
+            if depth >= crate::MAX_NESTING {
+                return self.too_deep();
+            }
             if t.kind == XKind::LBracket && POSTFIX >= min {
                 p.next();
                 let was = std::mem::replace(&mut self.in_args, false);
@@ -194,6 +226,7 @@ impl Gen<'_> {
                 if p.next().map(|t| t.kind) != Some(XKind::RBracket) {
                     return self.xerr("syntax", "missing ]");
                 }
+                depth = depth.max(inner.depth_capped(CAP)) + 1;
                 left = XExpr::Binary { op: XOp::Subscript, l: Box::new(left), r: Box::new(inner) };
                 continue;
             }
@@ -225,6 +258,7 @@ impl Gen<'_> {
                     }
                 }
                 let args = self.xargs(p, &f)?;
+                depth = args.iter().map(|a| a.depth_capped(CAP)).fold(depth, usize::max) + 1;
                 left = XExpr::Call { call: XCall { on: Some(Box::new(left)), func: f.func, args } };
                 continue;
             }
@@ -233,6 +267,7 @@ impl Gen<'_> {
                 let Some(k) = p.next().filter(|k| matches!(k.kind, XKind::Word | XKind::Str)) else {
                     return self.xerr("syntax", "-> without a key");
                 };
+                depth += 1;
                 left = XExpr::Member { l: Box::new(left), key: k.text.clone() };
                 continue;
             }
@@ -245,6 +280,7 @@ impl Gen<'_> {
             }
             p.next();
             let right = self.xexpr(p, rb)?;
+            depth = depth.max(right.depth_capped(CAP)) + 1;
             left = match op {
                 Infix::Bin(op) => XExpr::Binary { op, l: Box::new(left), r: Box::new(right) },
                 Infix::Assign(op) => {
@@ -261,6 +297,9 @@ impl Gen<'_> {
                 }
             };
         }
+        if depth >= crate::MAX_NESTING {
+            return self.too_deep();
+        }
         Some(left)
     }
 
@@ -270,11 +309,12 @@ impl Gen<'_> {
             XKind::Num => Some(XExpr::Num { value: t.text.parse().unwrap_or(0.0), text: t.text.clone() }),
             XKind::Str => Some(XExpr::Str { s: t.text.clone() }),
             XKind::Open => {
-                // `(float f)` or `(int i = …)`: the type word of a variable declared there
-                // ([`crate::compile::parse::inline_decls`]) is dropped.
+                // `(float f)`, `(int i = …)`, `(Short bDone == 0)`: the type word of a
+                // variable declared there ([`crate::compile::parse::inline_decls`]) is
+                // dropped.
                 if p.peek().is_some_and(|w| w.kind == XKind::Word && DeclType::from_word(&w.text).is_some())
-                    && p.peek2().is_some_and(|n| n.kind == XKind::Word && self.var(&n.text).is_some())
-                    && p.t.get(p.i + 2).is_some_and(|a| a.kind == XKind::Close || a.is(XKind::Op, "=") || a.is(XKind::Op, ":="))
+                    && p.peek2().is_some_and(|n| n.kind == XKind::Word && !n.text.contains('.') && self.var(&n.text).is_some())
+                    && p.t.get(p.i + 2).is_some_and(|a| matches!(a.kind, XKind::Close | XKind::Op | XKind::LBracket))
                 {
                     p.next();
                 }
@@ -415,7 +455,9 @@ impl Gen<'_> {
         let u = self.table.unnumbered.get(&name.to_ascii_lowercase())?;
         // `Call udf [up to 15 arguments]` [documented: Call; User Defined Function]; the
         // catalogue's rows for it come from example pages.
-        let named = u.params.iter().filter(|p| !p.name.is_empty()).count();
+        // Every parameter counts, named or not: the catalogue leaves a name out where the
+        // page shows none (SetNoGunWobble's `0/1`), and that argument was dropped (#9158).
+        let count = u.params.len();
         let params = if u.name.eq_ignore_ascii_case("call") {
             Some(16)
         // A format string takes up to 20 values [documented: String Formatting]; the
@@ -441,7 +483,7 @@ impl Gen<'_> {
             // two filters and a `"priority"::n` pair, five arguments, with compiled bytes
             // holding all five, #2275].
             let repeats: usize = u.params.iter().filter_map(|p| p.wiki_type.as_deref().and_then(up_to).or_else(|| up_to(&p.name))).map(|n| n.saturating_sub(1)).sum();
-            Some(named + repeats)
+            Some(count + repeats)
         };
         Some(XFn { func: FuncId::Name(u.name.clone()), params, opcode: None, aware: u.aware })
     }
@@ -471,6 +513,11 @@ impl Gen<'_> {
             Some((_, n)) => (None, n),
             None => (None, w),
         };
+        // A classic `set Quest.var to ...` becomes `Quest.var := ...` here. Only the
+        // first token names the destination when the RHS needs the extender parser.
+        if let Some(h) = head.filter(|_| self.set_line && p.i == 1 && p.peek().is_some_and(|t| t.is(XKind::Op, ":="))) {
+            return self.remote(h, name).map(val_expr);
+        }
         let is_local = head.is_none() && self.var(name).is_some();
         if !is_local {
             if let Some(f) = self.xfunction(name) {
@@ -619,6 +666,25 @@ impl Gen<'_> {
         f.opcode.is_none() && self.table.unnumbered.get(&n.to_ascii_lowercase()).and_then(|u| u.params.get(k)).is_some_and(|p| p.kind == "axis" || p.wiki_type.as_deref().is_some_and(axis_letters))
     }
 
+    /// JIP's `SetOnPlayGroupEventHandler` takes an animation group keyword in its fourth
+    /// argument (index 3) [documented: SetOnPlayGroupEventHandler].
+    fn anim_group_param(&self, f: &XFn, k: usize) -> bool {
+        let FuncId::Name(n) = &f.func else { return false };
+        f.opcode.is_none() && k == 3 && n.eq_ignore_ascii_case("setonplaygroupeventhandler")
+    }
+
+    /// An extender function without an opcode whose parameter `k` the catalogue gives as
+    /// an actor value (`kind: "actor_value"`): a bare known actor-value name compiles to
+    /// its numeric code without an `unquoted_argument` warning [documented: GECK wiki
+    /// GetThresholdedActorValue (alias GetThresholdAV), GetActorValueModifier,
+    /// GetActorValueModifierAlt, GetBaseActorValueAlt, ModBaseActorValue,
+    /// SetEmbeddedWeaponAV, UnforceAV, UnsetAV, GetActorValueDamage, GetActorValueName].
+    fn actor_value_param(&self, f: &XFn, k: usize) -> bool {
+        let FuncId::Name(n) = &f.func else { return false };
+        f.opcode.is_none()
+            && self.table.unnumbered.get(&n.to_ascii_lowercase()).and_then(|u| u.params.get(k)).is_some_and(|p| p.kind == "actor_value")
+    }
+
     /// The function's parameter `k` takes a form, or is named for a global (the base
     /// game's GetGlobalValue included).
     fn form_param(&self, f: &XFn, k: usize) -> bool {
@@ -674,10 +740,10 @@ impl Gen<'_> {
             // compiled bytes holding the variable and the box operator as the first of
             // five arguments, #2275].
             let boxed = comma && p.peek().is_some_and(|t| t.is(XKind::Op, "&"));
-            // `{expr}` not followed by `=>` is the expression, one argument (`call Fn
-            // {(BuildRef 0 n)}`, `call Fn {Quest.var}`) [observed: Animated Ingestibles.esp
-            // ships both with compiled bytes holding the value alone as the one argument,
-            // #2275].
+            // `{expr}` or `{arg1 arg2}` / `{arg1, arg2}` not followed by `=>` passes the
+            // braced expression(s) as argument(s) (`call Fn {(BuildRef 0 n)}`, `call Fn
+            // {Quest.var}` [observed: Animated Ingestibles.esp, #2275]; multiple space- or
+            // comma-separated arguments in braces, `call Fn {a b}` [hypothesis]).
             let braced = p.peek().is_some_and(|t| t.kind == XKind::LBrace) && !lambda_at(p);
             let boxing = f.params != Some(0) && p.peek().is_some_and(|t| t.sign && (t.is(XKind::Op, "*") || t.is(XKind::Op, "&")));
             if !starts_operand(p.peek()) && !minus_first && !boxed && !boxing && !braced {
@@ -685,20 +751,61 @@ impl Gen<'_> {
             }
             if braced {
                 p.next();
-                let was = std::mem::replace(&mut self.in_args, false);
-                let was_paren = std::mem::replace(&mut self.in_paren, true);
-                let surplus = std::mem::replace(&mut p.inline_surplus, false);
-                let e = self.xexpr(p, 0);
-                p.inline_surplus = surplus;
-                self.in_args = was;
-                self.in_paren = was_paren;
-                let e = e?;
+                let mut braced_count = 0usize;
+                while p.peek().is_some_and(|c| c.kind != XKind::RBrace) {
+                    if f.params.is_some_and(|n| args.len() >= n) {
+                        break;
+                    }
+                    let mut braced_comma = false;
+                    if braced_count > 0 && p.peek().is_some_and(|t| t.kind == XKind::Comma) {
+                        p.next();
+                        braced_comma = true;
+                        if p.peek().is_some_and(|c| c.kind == XKind::RBrace) {
+                            break;
+                        }
+                    }
+                    let b_prefix = p.peek().is_some_and(|t| {
+                        t.kind == XKind::Op
+                            && matches!(t.text.as_str(), "-" | "&" | "*")
+                            && (braced_comma || braced_count == 0 || t.sign)
+                    });
+                    let b_lambda = p.peek().is_some_and(|t| t.kind == XKind::LBrace) && lambda_at(p);
+                    if !starts_operand(p.peek()) && !b_prefix && !b_lambda {
+                        break;
+                    }
+                    let was = std::mem::replace(&mut self.in_args, true);
+                    let was_any = std::mem::replace(&mut self.in_arg_any, true);
+                    let was_paren = std::mem::replace(&mut self.in_paren, true);
+                    let surplus = std::mem::replace(&mut p.inline_surplus, false);
+                    let e = self.xexpr(p, 0);
+                    p.inline_surplus = surplus;
+                    self.in_args = was;
+                    self.in_arg_any = was_any;
+                    self.in_paren = was_paren;
+                    args.push(e?);
+                    braced_count += 1;
+                }
                 if p.next().map(|c| c.kind) != Some(XKind::RBrace) {
                     self.xerr("syntax", "missing }");
                     return None;
                 }
-                args.push(e);
                 continue;
+            }
+            // Source-only string slots accept bare names as text, even when they
+            // spell an axis or a form. Leave variables and expressions to value parsing.
+            if f.opcode.is_some_and(|o| {
+                self.table.param_enc(o, args.len()) == ParamEnc::String
+                    && self.table.get(o).is_some_and(|f| f.native_decode_deferred)
+            }) && !p.peek2().is_some_and(|n| n.kind == XKind::LBracket || n.is(XKind::Op, "->")) {
+                if let Some(t) = p.peek().filter(|t| {
+                    t.kind == XKind::Word && !t.text.contains('.')
+                        && !self.var(&t.text).is_some_and(|v| matches!(&v.ty, crate::unit::VarType::Other(s) if s == "string_var"))
+                        && (self.form(&t.text).is_some() || self.xfunction(&t.text).is_none())
+                }) {
+                    args.push(XExpr::Str { s: t.text.clone() });
+                    p.next();
+                    continue;
+                }
             }
             // A string variable given by name to an xNVSE function's plain string
             // parameter, on a line that is that call alone, is its name as text [observed: nvse-sixth,
@@ -746,6 +853,28 @@ impl Gen<'_> {
                         continue;
                     }
                 }
+                // The same name in quotes, given alone to a game function's form parameter,
+                // is the global too: `GetGlobalValue "GameHour"` reads the hour
+                // [hypothesis, from shipped scripts that rely on it: PSRO's ToD onADS.gek
+                // `if GetGlobalValue "GameHour" >= 6`, Lumen's LumenPoll.gek `fHour =
+                // GetGlobalValue "GameHour"`; refused before at run time as "a string where
+                // a number is expected", about 16 times a second in a Nuclear Sunset trace].
+                // Only a game function's (an opcode's) and only a global's name: a plugin
+                // function's form parameter may take text, and other strings stay strings.
+                if f.opcode.is_some() {
+                    if let Some(t) = p.peek().filter(|t| t.kind == XKind::Str).cloned() {
+                        // A comparison after it applies to the call's result (above); what
+                        // goes on with a string (`+`, `->`, a range) keeps it a string.
+                        let alone = !p.peek2().is_some_and(|n| n.kind == XKind::LBracket || (n.kind == XKind::Op && matches!(n.text.as_str(), "+" | "->" | ":" | "::")));
+                        let global = self.form(&t.text).filter(|fi| &fi.sig == b"GLOB");
+                        if let (true, Some(fi)) = (alone, global) {
+                            p.next();
+                            let r = self.ref_index(crate::unit::RefSlot::Form(fi.form), &t.text);
+                            args.push(XExpr::Ref { r: RefIndex(r) });
+                            continue;
+                        }
+                    }
+                }
                 // A word or number of hex digits that names nothing, given alone to a form
                 // parameter, is the form with that FormID when the load order has one
                 // [observed 2026-11-14, nvse-cmd-probes in the stock game, the runtime
@@ -763,8 +892,29 @@ impl Gen<'_> {
                 }
             }
             let enc = match f.opcode {
+                // A source-only signature takes a string expression, including a string variable.
+                Some(o) if self.table.get(o).is_some_and(|f| f.native_decode_deferred)
+                    && self.table.param_enc(o, args.len()) == ParamEnc::String => ParamEnc::Value,
                 Some(o) => self.table.param_enc(o, args.len()),
                 None if self.axis_param(f, args.len()) => ParamEnc::Axis,
+                None if self.anim_group_param(f, args.len())
+                    && p.peek().is_some_and(|t| {
+                        t.kind == XKind::Word
+                            && !t.text.contains('.')
+                            && self.var(&t.text).is_none()
+                            && self.form(&t.text).is_none()
+                            && self.xfunction(&t.text).is_none()
+                            && self.enums.get("anim_group").is_some_and(|m| m.contains_key(&t.text.to_ascii_lowercase()))
+                    }) => ParamEnc::Enum("anim_group".into()),
+                None if self.actor_value_param(f, args.len())
+                    && p.peek().is_some_and(|t| {
+                        t.kind == XKind::Word
+                            && !t.text.contains('.')
+                            && self.var(&t.text).is_none()
+                            && !self.form(&t.text).is_some_and(|fi| &fi.sig == b"GLOB")
+                            && self.xfunction(&t.text).is_none()
+                            && self.enums.get("actor_value").is_some_and(|m| m.contains_key(&t.text.to_ascii_lowercase()))
+                    }) => ParamEnc::Enum("actor_value".into()),
                 None => ParamEnc::Value,
             };
             // Inside an expression an NVSE-aware function's argument stops at a comparison
@@ -775,8 +925,13 @@ impl Gen<'_> {
             // 0x0700254B, Party Banter 2.esm SCPT 0x0701D892, #2275]. Arithmetic stays in
             // the argument and a range or pair (`1:2`, `"k"::v`) continues it, as in an
             // override block [hypothesis].
+            // `TestExpr` and `let` accept assignments (`=`, `:=`) inside their whole-expression
+            // argument [documented: TestExpr; Let].
+            let assign_param = matches!(&f.func, FuncId::Name(n) if n.eq_ignore_ascii_case("testexpr") || n.eq_ignore_ascii_case("let")) && args.is_empty();
             let nested_aware = f.aware && self.in_expression() && !self.expression_param(f, args.len());
-            let min = if f.aware && !nested_aware {
+            let min = if assign_param {
+                0
+            } else if f.aware && !nested_aware {
                 ARG_OVERRIDE
             } else if self.co || nested_aware {
                 ARG_IN_OVERRIDE
@@ -808,6 +963,13 @@ impl Gen<'_> {
                 self.runtime_refusal(f, args.len(), &a);
             }
             args.push(a);
+        }
+        if self.runtime && matches!(&f.func, FuncId::Name(name) if name.eq_ignore_ascii_case("GetEligiblePerksEx")) {
+            if args.is_empty() {
+                self.diag("missing_arguments", true, "GetEligiblePerksEx needs integer flags");
+            } else if args.iter().any(|a| matches!(a, XExpr::Ref { .. } | XExpr::Var { form: true, .. } | XExpr::Str { .. })) {
+                self.diag("wrong_parameter_type", true, "GetEligiblePerksEx accepts integers");
+            }
         }
         Some(args)
     }

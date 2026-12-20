@@ -12,10 +12,16 @@ the crosshair. The game does not stop for it.
 
 | Key (the player's binding) | What it does |
 |---|---|
-| Activate (E) | takes the selected stack (a pocket: steals it, rolling its chance) |
+| Activate (E) | takes the selected stack (a pocket: steals it, rolling its chance); on an empty list, opens the full menu as Wait does (#9163) |
 | Ready Item (R) | takes everything; not from a pocket, where each item is its own roll |
 | Wait (T) | opens the full container or pickpocket menu, as Activate would without Quick Loot |
 | mouse wheel | moves the selection (up moves it up) |
+
+Activate on an empty list opens the full container or pickpocket menu, as it does without
+Quick Loot [design, #9163]: an empty, owned dresser in TTW's Andale took no key at all
+before, and to a player it looked like one that could not be opened (player report
+R-8W95B72J). The menu shows it holds nothing and lets the player put items in. Ready Item on
+an empty list still does nothing.
 
 While the list shows, those keys do nothing else: no reload or holster, no Wait menu, no
 camera zoom, scope zoom or hotkey step, no grab (`quick_loot::holds_input`, read by
@@ -31,14 +37,29 @@ The activation target (`activate::Target`) is:
 - a pocket the player may pick (`Action::Steal` with no refusal,
   `fnv_game::Game::pickpocket_refusal`). One that has caught the player keeps its prompt.
 
-Not on a reference whose script has an OnActivate block, one set off by its activate parents
-only, or one that cannot be activated: the game's own activation decides those, so their
-prompt stays and E acts as it always did. That holds for pockets too: a sneaking target whose
-script has an OnActivate block (a quest guard that withholds `Activate`) cannot be picked by
-hand, so it gets no list. A perk's activate choices on a body (Cannibal and the like) are
+Not on a container or body whose script has an OnActivate block, one set off by its activate
+parents only, or one that cannot be activated: the game's own activation decides those, so
+their prompt stays and E acts as it always did. A pocket follows what E does while sneaking:
+`activate::activate` opens the pickpocket menu for `Action::Steal` before any script runs,
+asking only `pickpocket_refusal`, so a living actor whose script has an OnActivate block
+(Fallout 3's Lucas Simms, `LucasSimmsScript`, as #6530 read `Fallout3.esm`) gets its list [design: matches our E;
+whether the original runs OnActivate before pickpocketing is [hypothesis], observer check
+6530-pickpocket-onactivate]. Nor on a container whose script calls `IsAnimPlaying` (#5795):
+Fallout 3's `VendorMerchantContainerScript` fills a vendor trunk only once its lid has played,
+so the full menu opens it, lid first. A perk's activate choices on a body (Cannibal and the like) are
 not offered by E or R; T's full menu path offers them as before. Not under the weapon wheel, VATS, the character
 creator, a kill camera, an idle that holds the camera, or a script's DisablePlayerControls
 (movement or rollover text). Not while the HUD is hidden (its keys then do what they always do).
+Not while a scripted HUD quick-loot mod is active (`quick_loot::mod_quick_loot_active` [design]):
+for Just Assorted Mods' Just Loot Menu (`JustAssortedMods.esp` / `menus/prefabs/JLM/JLM.xml`,
+injected into `HUDMainMenu/JLM`; no DLL or source consulted), NVForever suppresses its own list
+when `HUDMainMenu/JLM/_JLMVisible > 0`, or when `Control::Rest`'s binding is script-blocked
+(`DisableKey`) while `HUDMainMenu/JLM/_JLMExists > 0` ([hypothesis]: `JLMCrosshairEventHandler`
+calls `DisableKey` one frame before `JLMMainLoopEventHandler` sets `_JLMVisible = 1`, so this
+closes the first-frame window while keeping NVForever's list active when JLM is absent or
+disabled in MCM). With `JustAssortedMods.esp` enabled and Quick Loot on, the launcher's Mods page,
+the row's note on its Settings page and the game's log (`mod overlap (jlm-quick-loot)`) say
+so and how to keep one (`nvf_settings_layout::mod_overlap`, #8682); a warning only.
 The list stays on a reference only while it stays what it was: a pocket whose owner stands up,
 dies or turns hostile, a knocked-out body that wakes, or a change of theft makes the list anew
 (or none). The frame a list appears it takes no keys (the systems that read Ready Item and the
@@ -57,9 +78,10 @@ the pickpocket's `Steal` (rules, both Sneak skills, its seeded rolls) included. 
 - a body's dropped weapon is a row and is picked up from the ground when taken.
 
 Only a take is sounded as one: while the list shows the game runs on, and a shot's spent
-ammo or a hotkeyed Stimpak is not a take. What came in is said as a script's AddItem says it ("Stimpak (2) added"; four or more stacks:
-"N items added (M in all)"), and each take has its item's pick-up sound (Take All its own
-sound), as in the menu. The rows are read again every half second and after each take.
+ammo or a hotkeyed Stimpak is not a take. A take raises no "X added" corner message, as the
+Quick Loot mod shows none [design: the mod's behaviour per the player reports; #5498]; a
+pick-up in the world and the full container menu keep theirs. Each take has its item's
+pick-up sound (Take All its own sound), as in the menu. The rows are read again every half second and after each take.
 
 ## 4. Look
 

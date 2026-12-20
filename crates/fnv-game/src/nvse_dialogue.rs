@@ -87,23 +87,28 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
         // [documented: TopicInfoAddChoice; observed: sup2 choices.add.*].
         "topicinfoaddchoice" => {
             if let (Some(i), Some(t)) = (line(g, form(args, 0)), topic(g, form(args, 1))) {
-                g.add_related(i, t, Related::Choices, num(args, 2).unwrap_or(-1.0));
+                g.add_related(i, t, Related::Choices, num(args, 2).unwrap_or(-1.0), true);
             }
             zero
         }
-        // `info topic position`: the choice at `position` (from 0) becomes the topic
-        // [documented: TopicInfoReplaceChoice; hypothesis: from 0, as
-        // TopicInfoGetAllChoices' array, and nothing past the end].
+        // `info topic position`: the choice at `position` (from 0) becomes the topic;
+        // negative positions clamp to index 0 on a non-empty choice list and positions
+        // past the end do nothing [documented: TopicInfoReplaceChoice; observed:
+        // 2026-11-25, FNV 1.4.0.525 + SUP NVSE 855,
+        // w6d9_16_topicinfo_choices_related_add_replace,
+        // w6d9p2_16_replace_choice_neg_multi; design: omitted or non-finite position is
+        // a no-op].
         "topicinforeplacechoice" => {
-            if let (Some(i), Some(t)) = (line(g, form(args, 0)), topic(g, form(args, 1))) {
-                g.replace_choice(i, t, num(args, 2).unwrap_or(-1.0));
+            if let (Some(i), Some(t), Some(pos)) = (line(g, form(args, 0)), topic(g, form(args, 1)), num(args, 2)) {
+                g.replace_choice(i, t, pos);
             }
             zero
         }
         // `info form type position`: into Link From (0) or Choices (1) a topic
         // [documented: DialogResponseAddRelatedTopic, the three types]; Follow Ups (2)
         // take nothing [observed: sup2 related.add.followinfo and …followtopic];
-        // positions as TopicInfoAddChoice [hypothesis].
+        // `position == len` on a non-empty list does not append while `-1` appends and
+        // `0` on an empty list inserts [observed: jg_38_dialog_response_related_add_pos].
         "dialogresponseaddrelatedtopic" => {
             let Some(i) = line(g, form(args, 0)) else { return Some(Ok(zero)) };
             let Some(kind) = num(args, 2).and_then(Related::from_code) else { return Some(Ok(zero)) };
@@ -112,7 +117,7 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
                 _ => topic(g, form(args, 1)),
             };
             if let Some(item) = item {
-                g.add_related(i, item, kind, num(args, 3).unwrap_or(-1.0));
+                g.add_related(i, item, kind, num(args, 3).unwrap_or(-1.0), false);
             }
             zero
         }

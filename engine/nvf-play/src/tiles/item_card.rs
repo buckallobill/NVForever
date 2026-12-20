@@ -7,11 +7,11 @@
 //!   prefab), its title from the file but for `AmmoInfo`'s, the ammunition or the armour's
 //!   class [observed: `AmmoInfo` title "9mm (13/37)", "Heavy", `_Value` empty].
 //! - The titles' words are the file's, never written here: the load order's setting where a
-//!   plugin defines it, else `fnv_ui::strings::BUILT_IN`'s label ("WEIGHT", "Value",
-//!   "Condition" ...) [design: the string rule, LEGAL.md; the words the original shows on
-//!   screen are not transcribed]. Those labels are wider than the card's place for them
-//!   (`ConditionMeter` stands 62 in, a title 5 in [documented], and "WEIGHT" alone measures
-//!   72 units [observed: this menu at 1280 x 720]); the fit is left open (barter-menu.md, "The
+//!   plugin defines it, else `fnv_ui::strings::BUILT_IN`'s label ("WG", "VAL", "CND" ...),
+//!   the words the original's Pip-Boy shows on these cards [observed:
+//!   docs/spec-notes/screen-strings-observed.md, `o40f_pip.017.items_row0`]. The earlier own
+//!   words ("WEIGHT" measured 72 units at 1280 x 720) were wider than the card's place for
+//!   them (`ConditionMeter` stands 62 in, a title 5 in [documented]; barter-menu.md, "The
 //!   words on the tiles").
 //! - The condition: `ConditionInfo`'s `user5` 0 to 1, which its meter reads, and `user6` 1 for
 //!   a weapon, 0 for armour [observed], with `CNDArrows` at y 15, 20 high once a card is
@@ -89,8 +89,15 @@ pub fn write(ui: &mut Ui, root: &str, info: Option<&Info>) {
         set(ui, root, "AmmoInfo", "_Title", Value::Str(String::new()));
         set(ui, root, "ConditionInfo", "user5", Value::Num(0.0));
         set(ui, root, "ConditionInfo", "user6", Value::Num(0.0));
-        show(ui, root, "StrengthReqInfo", Some(""));
-        set(ui, root, "StrengthReqInfo", "alpha", Value::Num(0.0));
+        // Vanilla UI Plus hides `StrengthReqInfo` on empty selection (`_VUI+LabelRight` present)
+        // so dependent mod cards stay hidden; stock XML keeps the empty frame at alpha 0 [design].
+        let vui_hides_str = ui
+            .find_tile(&format!("{root}/StrengthReqInfo"))
+            .is_some_and(|t| ui.tile(t).get("_VUI+LabelRight").is_some());
+        if !vui_hides_str {
+            show(ui, root, "StrengthReqInfo", Some(""));
+            set(ui, root, "StrengthReqInfo", "alpha", Value::Num(0.0));
+        }
         return;
     };
     // By the figure's kind, not its title: that is the load order's setting [design].
@@ -328,5 +335,24 @@ mod tests {
         ui.update();
         assert_eq!(describe(&ui, ROOT), "StrengthReqInfo");
         assert_eq!(at(&ui, "StrengthReqInfo/alpha"), 0.0);
+    }
+
+    #[test]
+    fn vui_empty_selection_keeps_strength_req_and_dependent_cards_hidden() {
+        let xml = r#"<menu name="M"><rect name="D"><user1>40</user1>
+            <rect name="StrengthReqInfo"><_Title>STR</_Title><_Value></_Value><visible>0</visible><_VUI+LabelRight>0</_VUI+LabelRight></rect>
+            <rect name="CritDAMInfo"><visible><copy src="sibling(StrengthReqInfo)" trait="visible"/></visible></rect>
+        </rect></menu>"#;
+        let mut ui = Ui::new();
+        ui.load_menu(&MemSource::default().with("m.xml", xml), "m.xml").unwrap();
+        ui.update();
+        write(&mut ui, ROOT, Some(&pistol()));
+        ui.update();
+        assert_eq!(at(&ui, "StrengthReqInfo/visible"), 1.0);
+        assert_eq!(at(&ui, "CritDAMInfo/visible"), 1.0);
+        write(&mut ui, ROOT, None);
+        ui.update();
+        assert_eq!(at(&ui, "StrengthReqInfo/visible"), 0.0);
+        assert_eq!(at(&ui, "CritDAMInfo/visible"), 0.0);
     }
 }

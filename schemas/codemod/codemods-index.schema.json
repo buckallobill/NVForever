@@ -1,0 +1,384 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "NVForever code-mod source catalog",
+  "description": "A catalog of WebAssembly code mods published as GitHub release assets.",
+  "type": "object",
+  "properties": {
+    "schema_version": {
+      "const": 1
+    },
+    "source_id": {
+      "type": "string",
+      "pattern": "^[a-z0-9-]{3,40}$"
+    },
+    "name": {
+      "type": "string",
+      "pattern": "\\S"
+    },
+    "repo": {
+      "type": "string",
+      "pattern": "^(?!(?:\\.|\\.\\.)/)(?![^/]+/(?:\\.|\\.\\.)$)(?![^/]+/.*\\.[gG][iI][tT]$)[A-Za-z0-9._-]{1,39}/[A-Za-z0-9._-]{1,100}$"
+    },
+    "homepage": {
+      "type": "string",
+      "format": "uri",
+      "pattern": "^https://[A-Za-z0-9-]+(?:\\.[A-Za-z0-9-]+)*(?::[0-9]+)?(?:[/?][^\\s\\\\#]*)?$"
+    },
+    "generated_at": {
+      "type": "string",
+      "format": "date-time",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"
+    },
+    "mods": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/entry"
+      }
+    }
+  },
+  "required": [
+    "schema_version",
+    "source_id",
+    "name",
+    "repo",
+    "homepage",
+    "generated_at",
+    "mods"
+  ],
+  "additionalProperties": false,
+  "$defs": {
+    "release": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "version": {
+          "type": "string",
+          "pattern": "^(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*)(?:-(?:(?:0|[1-9][0-9]*)|[0-9A-Za-z-]*[A-Za-z-][0-9A-Za-z-]*)(?:\\.(?:(?:0|[1-9][0-9]*)|[0-9A-Za-z-]*[A-Za-z-][0-9A-Za-z-]*))*)?(?:\\+[0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*)?$"
+        },
+        "api": {
+          "enum": [
+            "0.1",
+            "0.2",
+            "0.3",
+            "0.3.1",
+            "0.4"
+          ]
+        },
+        "component": {
+          "type": "string",
+          "description": "Relative Wasm filename inside the mod folder, using forward slashes. Compiled mods only; script mods use scripts instead.",
+          "minLength": 5,
+          "maxLength": 220,
+          "pattern": "\\.[wW][aA][sS][mM]$"
+        },
+        "runtime": {
+          "type": "string",
+          "description": "Script mods only: the bundled Luau script host runtime. Compiled mods omit it (or say wasm).",
+          "enum": ["wasm", "luau", "script-host"]
+        },
+        "scripts": {
+          "type": "array",
+          "description": "Script mods only: the Luau files inside the mod folder, using forward slashes.",
+          "minItems": 1,
+          "maxItems": 32,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 220,
+            "pattern": "(^|/)[^/]+\\.[lL][uU][aA][uU]?$"
+          }
+        },
+        "script-permissions": {
+          "type": "array",
+          "description": "Script mods only: the subset of permissions the script itself exercises.",
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "enum": [
+              "game.read",
+              "game.write",
+              "events",
+              "script.functions",
+              "hooks",
+              "save",
+              "config",
+              "ui",
+              "visual.bones",
+              "visual.nif-data",
+              "visual.world",
+              "weather.write",
+              "vfx.draw",
+              "audio.play",
+              "physics.write",
+              "input.bind",
+              "anim.play",
+              "ui.overlay",
+              "combat.write",
+              "content.define",
+              "ai.control",
+              "dialogue.write",
+              "vehicles.control",
+              "net.sync",
+              "world.build",
+              "render.rtt",
+              "render.material",
+              "interop.export",
+              "interop.call",
+              "anim.rig",
+              "ui.menus",
+              "world.sim",
+              "render.shader",
+              "assets.preload",
+              "audio.control",
+              "anim.pose",
+              "anim.movement",
+              "physics.rig",
+              "debug.draw",
+              "anim.assets",
+              "audio.radio",
+              "combat.vats",
+              "camera.cinematic",
+              "world.destruct"
+            ]
+          }
+        },
+        "description": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "authors": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "\\S"
+          },
+          "minItems": 1
+        },
+        "license": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "function-prefix": {
+          "type": "string",
+          "pattern": "^[a-zA-Z_][a-zA-Z0-9_]*$"
+        },
+        "permissions": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": [
+              "game.read",
+              "game.write",
+              "events",
+              "script.functions",
+              "hooks",
+              "save",
+              "config",
+              "ui",
+              "visual.bones",
+              "visual.nif-data",
+              "visual.world",
+              "weather.write",
+              "vfx.draw",
+              "audio.play",
+              "physics.write",
+              "input.bind",
+              "anim.play",
+              "ui.overlay",
+              "combat.write",
+              "content.define",
+              "ai.control",
+              "dialogue.write",
+              "vehicles.control",
+              "net.sync",
+              "world.build",
+              "render.rtt",
+              "render.material",
+              "interop.export",
+              "interop.call",
+              "anim.rig",
+              "ui.menus",
+              "world.sim",
+              "render.shader",
+              "assets.preload",
+              "audio.control",
+              "anim.pose",
+              "anim.movement",
+              "physics.rig",
+              "debug.draw",
+              "anim.assets",
+              "audio.radio",
+              "combat.vats",
+              "camera.cinematic",
+              "world.destruct"
+            ]
+          },
+          "uniqueItems": true
+        },
+        "limits": {
+          "type": "object",
+          "properties": {
+            "memory-mb": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 4294967295
+            },
+            "motion-workers": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 255
+            }
+          },
+          "required": [
+            "memory-mb"
+          ],
+          "additionalProperties": false
+        },
+        "requires": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string",
+                "pattern": "^[a-z0-9-]{3,40}$"
+              },
+              "version": {
+                "type": "string",
+                "pattern": "\\S",
+                "description": "M1 SemVer requirement."
+              }
+            },
+            "required": [
+              "id",
+              "version"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "after": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[a-z0-9-]{3,40}$"
+          }
+        },
+        "plugins": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[^/\\\\:]+\\.[eE][sS][pPmM]$"
+          }
+        },
+        "tier": {
+          "enum": [
+            "visual",
+            "gameplay"
+          ]
+        },
+        "tag": {
+          "type": "string",
+          "pattern": "^(?!(?:\\.|\\.\\.)$)[A-Za-z0-9._-]{1,128}$"
+        },
+        "download_url": {
+          "type": "string",
+          "format": "uri",
+          "pattern": "^https://github\\.com/[A-Za-z0-9._-]{1,39}/[A-Za-z0-9._-]{1,100}/releases/download/[A-Za-z0-9._-]{1,128}/[A-Za-z0-9._-]{1,176}\\.zip$",
+          "description": "An asset from this catalog's repository and this release's exact tag."
+        },
+        "sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "size_bytes": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 33554432
+        },
+        "changelog": {
+          "type": "string"
+        }
+      },
+      "allOf": [
+        {
+          "oneOf": [
+            { "required": ["component"], "not": { "required": ["scripts"] } },
+            { "required": ["scripts"], "not": { "required": ["component"] } }
+          ]
+        },
+        {
+          "if": { "required": ["scripts"] },
+          "then": {
+            "required": ["runtime"],
+            "properties": {
+              "runtime": { "enum": ["luau", "script-host"] },
+              "api": { "enum": ["0.1", "0.2", "0.3", "0.3.1", "0.4"] },
+              "permissions": { "items": { "not": { "enum": ["anim.pose", "anim.movement", "physics.rig", "debug.draw", "anim.assets"] } } },
+              "script-permissions": { "items": { "not": { "enum": ["anim.pose", "anim.movement", "physics.rig", "debug.draw", "anim.assets"] } } }
+            }
+          }
+        },
+        {
+          "if": { "required": ["component"] },
+          "then": {
+            "not": { "required": ["script-permissions"] },
+            "properties": { "runtime": { "enum": ["wasm"] } }
+          }
+        }
+      ],
+      "required": [
+        "name",
+        "version",
+        "api",
+        "description",
+        "authors",
+        "license",
+        "function-prefix",
+        "permissions",
+        "limits",
+        "requires",
+        "after",
+        "plugins",
+        "tier",
+        "tag",
+        "download_url",
+        "sha256",
+        "size_bytes",
+        "changelog"
+      ]
+    },
+    "entry": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/release"
+        }
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^[a-z0-9-]{3,40}$"
+        },
+        "previous_versions": {
+          "type": "array",
+          "items": {
+            "allOf": [
+              {
+                "$ref": "#/$defs/release"
+              }
+            ],
+            "unevaluatedProperties": false
+          },
+          "description": "Earlier releases of this mod, with their own permissions and checksums."
+        }
+      },
+      "required": [
+        "id"
+      ],
+      "unevaluatedProperties": false
+    }
+  }
+}

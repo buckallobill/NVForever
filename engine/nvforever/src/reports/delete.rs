@@ -9,7 +9,8 @@
 use bevy::prelude::*;
 use fnv_install::reports::Reports;
 use fnv_install::EngineHome;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::path::Path;
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 
 pub const SETTING_KEY: &str = "reports-delete";
 const KEPT: &str = "Kept on the server";
@@ -19,7 +20,8 @@ const FAILED: &str = "Could not delete, try again";
 const NONE: &str = "None sent from this PC";
 const DELETE: &str = "Delete them now";
 
-static STATE: AtomicU8 = AtomicU8::new(0); // 0 idle, 1 deleting, 2 deleted, 3 failed
+static STATE: AtomicU8 = AtomicU8::new(0); // 0 idle, 1 deleting, 2 deleted, 3 failed, 4 some kept
+static LEFT: AtomicUsize = AtomicUsize::new(0);
 
 /// The installs to delete: the current one (if any) and the past ones.
 fn installs(r: &Reports) -> Vec<(String, String)> {
@@ -28,13 +30,23 @@ fn installs(r: &Reports) -> Vec<(String, String)> {
     v
 }
 
-fn status() -> &'static str {
+fn status() -> String {
     match STATE.load(Ordering::Relaxed) {
-        1 => DELETING,
-        2 => DELETED,
-        3 => FAILED,
-        _ if EngineHome::user().is_none_or(|h| installs(&Reports::load(&h)).is_empty()) => NONE,
-        _ => KEPT,
+        1 => DELETING.to_string(),
+        2 => DELETED.to_string(),
+        3 => FAILED.to_string(),
+        4 => left_text(LEFT.load(Ordering::Relaxed)),
+        _ if EngineHome::user().is_none_or(|h| installs(&Reports::load(&h)).is_empty()) => NONE.to_string(),
+        _ => KEPT.to_string(),
+    }
+}
+
+/// What the row says when some pending reports stayed: how many, and the folder to delete them
+/// from by hand. The count is cached (no folder read while the page draws).
+fn left_text(left: usize) -> String {
+    match EngineHome::user() {
+        Some(h) => format!("{left} not deleted, remove by hand from {}", h.reports().join("pending").display()),
+        None => format!("{left} not deleted"),
     }
 }
 
@@ -54,6 +66,7 @@ fn start() {
     if STATE.swap(1, Ordering::Relaxed) == 1 {
         return;
     }
+    LEFT.store(0, Ordering::Relaxed);
     let _ = std::thread::Builder::new().name("nvf-reports-delete".into()).spawn(|| {
         let Some(home) = EngineHome::user() else {
             STATE.store(3, Ordering::Relaxed);
@@ -95,9 +108,16 @@ fn start() {
         // Summaries not sent yet carry a deleted ID: they go too. This run's own summary is
         // rewritten under the new ID (`renew`), so it is kept.
         let ids: Vec<&str> = all.iter().map(|(i, _)| i.as_str()).collect();
-        let dropped = super::folders().map_or(0, |(pending, _)| drop_pending(&pending, &ids, std::process::id()));
+        let folders = super::folders();
+        let (dropped, left) = folders.as_ref().map_or((0, 0), |(pending, _)| drop_pending(pending, &ids, std::process::id()));
         if dropped > 0 {
             info!("reports: {dropped} report(s) not sent yet were deleted with them");
+        }
+        if left > 0 {
+            LEFT.store(left, Ordering::Relaxed);
+            if let Some((pending, _)) = &folders {
+                warn!("reports: {left} report(s) not sent yet could not be deleted; delete them by hand from {}", pending.display());
+            }
         }
         match r.save(&home) {
             Ok(()) => {
@@ -105,13 +125,12 @@ fn start() {
                     super::renew(id, token);
                 }
                 info!("reports: the server was asked to delete the reports of {} install ID(s) from this PC; later reports, this session's too, get a new ID", all.len());
-                STATE.store(2, Ordering::Relaxed);
             }
             Err(e) => {
                 warn!("reports: deleted on the server, but the new ID could not be stored: {e}");
-                STATE.store(2, Ordering::Relaxed);
             }
         }
+        STATE.store(if left > 0 { 4 } else { 2 }, Ordering::Relaxed);
     });
 }
 
@@ -120,27 +139,42 @@ fn done(status: Option<u16>) -> bool {
     matches!(status, Some(200..=299 | 404 | 410))
 }
 
-/// Removes the pending summaries written under one of `ids`,
-/// except this process's own. Returns how many summaries went.
-fn drop_pending(pending: &std::path::Path, ids: &[&str], own_pid: u32) -> usize {
-    let Ok(dir) = std::fs::read_dir(pending) else { return 0 };
+/// Removes the pending summaries written under one of `ids`, except this process's own, and
+/// the benchmark results kept under one of them with the file naming their server (#5090).
+/// Returns how many went, and how many stayed: a file that cannot be removed (another program
+/// holds it open, a read-only folder), or one that cannot be read, whose ID is unknown.
+fn drop_pending(pending: &Path, ids: &[&str], own_pid: u32) -> (usize, usize) {
+    let Ok(dir) = std::fs::read_dir(pending) else { return (0, 0) };
     let own = format!("-{own_pid}.json");
-    let mut n = 0;
+    let (mut gone, mut left) = (0, 0);
     for e in dir.flatten() {
         let path = e.path();
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else { continue };
-        if !name.starts_with("session-") || !name.ends_with(".json") || name.ends_with(&own) {
+        let session = name.starts_with("session-") && !name.ends_with(&own);
+        let result = name.starts_with("benchmark-");
+        if !(session || result) || !name.ends_with(".json") {
             continue;
         }
-        let id = std::fs::read(&path)
-            .ok()
-            .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
-            .and_then(|v| v.get("install_id").and_then(|i| i.as_str()).map(str::to_string));
-        if id.is_some_and(|id| ids.contains(&id.as_str())) && std::fs::remove_file(&path).is_ok() {
-            n += 1;
+        let Some(summary) = std::fs::read(&path).ok().and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok()) else {
+            // Unreadable or not JSON (#4633): it is kept, so the player hears of it.
+            if path.exists() {
+                left += 1;
+            }
+            continue;
+        };
+        let id = summary.get("install_id").and_then(|i| i.as_str());
+        if id.is_some_and(|id| ids.contains(&id)) {
+            if result {
+                let _ = std::fs::remove_file(super::bench_upload::endpoint_file(&path));
+            }
+            if std::fs::remove_file(&path).is_err() && path.exists() {
+                left += 1;
+            } else {
+                gone += 1;
+            }
         }
     }
-    n
+    (gone, left)
 }
 
 pub fn add_row(app: &mut App) {
@@ -159,13 +193,13 @@ pub fn add_row(app: &mut App) {
         nvf_play::settings::ChoiceList {
             names: |_| {
                 let s = status();
-                if matches!(s, NONE | DELETING) {
-                    vec![s.to_string()]
+                if s == NONE || s == DELETING {
+                    vec![s]
                 } else {
-                    vec![s.to_string(), DELETE.to_string()]
+                    vec![s.clone(), DELETE.to_string()]
                 }
             },
-            chosen: |_| status().to_string(),
+            chosen: |_| status(),
             pick: |_, name| {
                 if name != DELETE {
                     return false;
@@ -184,6 +218,14 @@ pub fn add_row(app: &mut App) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
+
+    fn temp(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("nvf-delete-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
 
     #[test]
     fn every_install_this_pc_had_is_deleted() {
@@ -205,17 +247,76 @@ mod tests {
 
     #[test]
     fn pending_reports_of_deleted_ids_are_dropped_but_not_this_runs() {
-        let dir = std::env::temp_dir().join(format!("nvf-delete-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = temp("drop");
         let w = |name: &str, id: &str| std::fs::write(dir.join(name), format!("{{\"install_id\":\"{id}\"}}")).unwrap();
         w("session-20261111-000000-11.json", "old");
         w("session-20261111-000100-12.json", "other");
         w("session-20261111-000200-99.json", "old");
-        assert_eq!(drop_pending(&dir, &["old"], 99), 1);
+        assert_eq!(drop_pending(&dir, &["old"], 99), (1, 0));
         assert!(!dir.join("session-20261111-000000-11.json").exists());
         assert!(dir.join("session-20261111-000100-12.json").exists());
         assert!(dir.join("session-20261111-000200-99.json").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #5090: a benchmark result kept under a deleted ID goes with the file naming its server;
+    /// one under another ID stays.
+    #[test]
+    fn kept_benchmark_results_of_deleted_ids_are_dropped() {
+        let dir = temp("drop-bench");
+        let w = |name: &str, id: &str| std::fs::write(dir.join(name), format!("{{\"install_id\":\"{id}\"}}")).unwrap();
+        w("benchmark-20261111-000000-99.json", "old");
+        std::fs::write(dir.join("benchmark-20261111-000000-99.endpoint"), "https://e").unwrap();
+        w("benchmark-20261111-000100-12.json", "now");
+        std::fs::write(dir.join("benchmark-20261111-000100-12.endpoint"), "https://e").unwrap();
+        assert_eq!(drop_pending(&dir, &["old"], 99), (1, 0), "a result of this pid is not this run's summary");
+        assert!(!dir.join("benchmark-20261111-000000-99.json").exists() && !dir.join("benchmark-20261111-000000-99.endpoint").exists());
+        assert!(dir.join("benchmark-20261111-000100-12.json").exists() && dir.join("benchmark-20261111-000100-12.endpoint").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #4633: a pending report that cannot be read (its ID unknown) is counted and kept.
+    #[test]
+    fn an_unreadable_pending_report_is_counted_and_kept() {
+        let dir = temp("unreadable");
+        let file = dir.join("session-20261111-000000-11.json");
+        std::fs::write(&file, b"{\"install_id\":\"ol").unwrap();
+        assert_eq!(drop_pending(&dir, &["old"], 99), (0, 1));
+        assert!(file.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #4633 on Windows: a report another program holds open without sharing delete (the game
+    /// writing it) is counted and kept. A read-only file is no test there: `remove_file`
+    /// deletes read-only files on Windows.
+    #[cfg(windows)]
+    #[test]
+    fn a_pending_report_held_open_is_counted_and_kept() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = temp("held");
+        let file = dir.join("session-20261111-000000-11.json");
+        std::fs::write(&file, r#"{"install_id":"old"}"#).unwrap();
+        // FILE_SHARE_READ only: others may read it, not delete it.
+        let held = std::fs::OpenOptions::new().read(true).share_mode(0x1).open(&file).unwrap();
+        assert_eq!(drop_pending(&dir, &["old"], 99), (0, 1));
+        assert!(file.exists());
+        drop(held);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #4633 on Unix: a read-only folder keeps the file (the launcher's #4591 recipe).
+    #[cfg(unix)]
+    #[test]
+    fn a_pending_report_in_a_read_only_folder_is_counted_and_kept() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp("readonly");
+        let file = dir.join("session-20261111-000000-11.json");
+        std::fs::write(&file, r#"{"install_id":"old"}"#).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let got = drop_pending(&dir, &["old"], 99);
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // Run as root, the folder's mode does not stop the removal.
+        assert_eq!(got, if file.exists() { (0, 1) } else { (1, 0) });
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

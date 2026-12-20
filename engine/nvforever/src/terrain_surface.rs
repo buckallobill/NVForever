@@ -28,7 +28,7 @@ use crate::terrain::TerrainMaterial;
 use crate::world::{bevy_to_game, game_to_bevy, Streamer, WorldData};
 use bevy::asset::RenderAssetUsages;
 use bevy::camera::{visibility::RenderLayers, Hdr, RenderTarget, ScalingMode};
-use bevy::core_pipeline::tonemapping::Tonemapping;
+use bevy::core_pipeline::tonemapping::{DebandDither, Tonemapping};
 use bevy::image::ImageSampler;
 use bevy::mesh::VertexAttributeValues;
 use bevy::prelude::*;
@@ -41,6 +41,10 @@ use bevy::render::render_resource::{AsBindGroup, Extent3d, RenderPipelineDescrip
 use bevy::mesh::MeshVertexBufferLayoutRef;
 use bevy::pbr::{MaterialGate, MaterialPipeline, MaterialPipelineKey};
 use bevy::shader::ShaderRef;
+
+fn lock_or_recover<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
 
 pub use nvf_assets::nif_surface_blend::{GRID, HeightLayout, DEFAULT_RESOLUTION, RESOLUTIONS};
 /// Texels across the 3x3-cell colour atlas.
@@ -93,7 +97,7 @@ pub const CAPTURE_SHADER: &str = "embedded://nvforever/terrain_capture.wesl";
 /// [design] The unlit capture of one landscape draw that is not a folded base: a fallback
 /// or non-bindless base, or a blended layer (terrain_capture.wesl). One diffuse texture,
 /// one sampler, one uniform: its material group fits a GPU without bindless textures,
-/// where [`TerrainMaterial`]'s (six standard and thirteen layer textures) does not.
+/// where [`TerrainMaterial`]'s (six standard and the layers' textures) does not.
 /// Registered in every run behind the blend's gate ([`SurfaceBakePlugin`]), drawn only
 /// while the blend bakes; no prepass, no shadows.
 #[derive(Asset, AsBindGroup, Reflect, Debug, Clone)]
@@ -200,12 +204,22 @@ pub enum CaptureDraw { Folded(Box<TerrainMaterial>), Single(SurfaceCaptureMateri
 /// returns the base colour only), no scorch, no fog. Round 10a review (second round):
 /// without the normal maps, which that colour never reads, so a removed normal map (a
 /// detail dependency, which masks and rebakes the cell) cannot keep the copy from being
-/// prepared and the replacement's receipt from ever arriving.
+/// prepared and the replacement's receipt from ever arriving. #3322: without the height maps
+/// and parallax for the same reason; the bake keeps the unshifted surface (#7342: so the
+/// parallax depth's factor goes back to its default too, and #7403's contrast).
 fn bake_copy(material: &mut TerrainMaterial) {
     let e = &mut material.extension;
     e.surface_bake = true;
     e.burn = None;
     for normal in [&mut e.normal0, &mut e.normal1, &mut e.normal2, &mut e.normal3, &mut e.normal4, &mut e.normal5] { *normal = None; }
+    for height in [&mut e.height0, &mut e.height1, &mut e.height2, &mut e.height3, &mut e.height4, &mut e.height5] { *height = None; }
+    e.parallax = false;
+    e.parallax_depths = [0.0; crate::terrain::FOLDED_LAYERS];
+    e.alpha_heights = 0;
+    e.height_base = None;
+    e.base_depth = 0.0;
+    e.parallax_depth = crate::terrain::TerrainParallaxDepth::default();
+    e.parallax_contrast = crate::terrain::TerrainParallaxContrast::default();
     material.base.fog_enabled = false;
     material.base.normal_map_texture = None;
 }
@@ -338,6 +352,40 @@ impl ResolvedDetail {
 pub enum DetailCapture { Layers(Box<QuadrantDetail>), Colour(&'static str) }
 impl Default for DetailCapture { fn default() -> Self { Self::Colour("not-captured") } }
 
+/// [design] A flattened LAND draw belongs to the cell across page bakes.
+pub struct CaptureMesh {
+    storage: Mutex<Option<CaptureMeshStorage>>,
+}
+
+#[allow(clippy::large_enum_variant, reason = "Keep the pending mesh inline to avoid a heap allocation per capture.")]
+enum CaptureMeshStorage {
+    Cpu(Mesh),
+    Gpu(Handle<Mesh>),
+}
+
+impl CaptureMesh {
+    fn new(mesh: Mesh) -> Self {
+        Self { storage: Mutex::new(Some(CaptureMeshStorage::Cpu(mesh))) }
+    }
+
+    fn is_unavailable(&self) -> bool {
+        // An empty slot can only persist if the upload unwinds after taking the mesh.
+        self.storage.is_poisoned() && self.storage.lock().unwrap_or_else(|e| e.into_inner()).is_none()
+    }
+
+    fn upload(&self, meshes: &mut Assets<Mesh>) -> Option<Handle<Mesh>> {
+        let mut storage = self.storage.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(CaptureMeshStorage::Gpu(handle)) = &*storage {
+            return Some(handle.clone());
+        }
+        let Some(CaptureMeshStorage::Cpu(mut source)) = storage.take() else { return None };
+        source.asset_usage = RenderAssetUsages::RENDER_WORLD;
+        let handle = meshes.add(source);
+        *storage = Some(CaptureMeshStorage::Gpu(handle.clone()));
+        Some(handle)
+    }
+}
+
 #[derive(Component)]
 pub struct SurfaceCell {
     pub world: u32,
@@ -346,7 +394,7 @@ pub struct SurfaceCell {
     /// row-major, rows south to north); published only when that is the run's surface
     /// ([`SurfaceCache::layout`]).
     pub heights: Vec<f32>,
-    pub quadrants: Vec<(Mesh, CaptureDraw)>,
+    pub quadrants: Vec<(CaptureMesh, CaptureDraw)>,
     pub paths: [CapturePath; 4],
     pub content_revision: u64,
     pub sources: Vec<CaptureSource>,
@@ -369,7 +417,7 @@ impl SurfaceCell {
                 CaptureDraw::Folded(mut material) => { bake_copy(&mut material); CaptureDraw::Folded(material) }
                 single => single,
             };
-            self.quadrants.push((flat, draw));
+            self.quadrants.push((CaptureMesh::new(flat), draw));
         }
         self.paths[quadrant as usize] = path;
         self.refresh_dependencies();
@@ -654,7 +702,7 @@ impl SurfaceCache {
         self.ready = None;
         self.published = None;
         self.unsettled_frames = 0;
-        *self.submitted.lock().unwrap() = None;
+        *lock_or_recover(&self.submitted) = None;
     }
 }
 
@@ -718,13 +766,17 @@ pub fn ground_square(layout: HeightLayout, local: Vec2) -> (UVec2, Vec2, usize) 
     let f = fine - square.as_vec2();
     (square, f, usize::from(f.y > f.x))
 }
+fn checked_slot(origin: (i32, i32), point: Vec2) -> Option<((i32, i32), (i32, i32))> {
+    if !point.is_finite() { return None; }
+    let cell = fnv_world::cell_of(point.x, point.y);
+    let slot = (cell.0.checked_sub(origin.0)?, cell.1.checked_sub(origin.1)?);
+    ((0..3).contains(&slot.0) && (0..3).contains(&slot.1)).then_some((cell, slot))
+}
 /// [design] The shader's ground under game-space `point` (`mesh_terrain_lookup`): the
 /// fraction within the ground square and its triangle's plane coefficients `a`, `dx`, `dy`;
 /// `None` outside the atlas or without heights there.
 fn ground_plane(layout: HeightLayout, data: &[u8], origin: (i32, i32), point: Vec2) -> Option<(Vec2, [f32; 3])> {
-    let cell = fnv_world::cell_of(point.x, point.y);
-    let slot = (cell.0 - origin.0, cell.1 - origin.1);
-    if !(0..3).contains(&slot.0) || !(0..3).contains(&slot.1) { return None; }
+    let (cell, slot) = checked_slot(origin, point)?;
     let local = point / fnv_world::land::SPACING - Vec2::new(cell.0 as f32, cell.1 as f32) * GRID as f32;
     let (square, f, triangle) = ground_square(layout, local);
     let coefficient = |c| {
@@ -760,9 +812,7 @@ pub fn lookup_covered_status(layout: HeightLayout, data: &[u8], origin: (i32, i3
 /// quadrant; neighbouring taps that are not covered and captured get no weight. The cell's
 /// own live coverage is part of the height check before it.
 pub fn lookup_level_status(layout: HeightLayout, data: &[u8], origin: (i32, i32), point: Vec2, resolution: u32, coverage: u32, lod: f32) -> LookupStatus {
-    let cell = fnv_world::cell_of(point.x, point.y);
-    let slot = (cell.0 - origin.0, cell.1 - origin.1);
-    if !(0..3).contains(&slot.0) || !(0..3).contains(&slot.1) { return LookupStatus::OutOfRange; }
+    let Some((cell, slot)) = checked_slot(origin, point) else { return LookupStatus::OutOfRange };
     let local = point / 4096.0 - Vec2::new(cell.0 as f32, cell.1 as f32);
     let square = (local * layout.grid() as f32).floor().as_uvec2().min(UVec2::splat(layout.grid() as u32 - 1));
     let at = height_index(layout, slot, (square.x as usize, square.y as usize), 0, 0);
@@ -874,16 +924,22 @@ pub fn probe_normal(layout: HeightLayout, data: &[u8], origin: (i32, i32), point
 }
 fn publication_probe(layout: HeightLayout, data: &[u8], origin: (i32, i32), point: Vec2, resolution: u32) -> String {
     let cell = fnv_world::cell_of(point.x, point.y);
-    let slot = (cell.0 - origin.0, cell.1 - origin.1);
+    let slot = (cell.0.saturating_sub(origin.0), cell.1.saturating_sub(origin.1));
     let local = point / fnv_world::land::SPACING - Vec2::new(cell.0 as f32, cell.1 as f32) * GRID as f32;
     // The ground's square and triangle (surface squares, `layout.grid()` a side).
     let (square, _, triangle) = ground_square(layout, local);
-    let at = height_index(layout, slot, (square.x as usize, square.y as usize), triangle, 0);
+    let in_bounds = checked_slot(origin, point);
+    let height_bytes = if let Some((_, valid_slot)) = in_bounds {
+        let at = height_index(layout, valid_slot, (square.x as usize, square.y as usize), triangle, 0);
+        data.get(at..at + 4).map_or_else(|| "none".to_string(), |bytes| format!("{bytes:?}"))
+    } else {
+        "none".to_string()
+    };
     let normal = probe_normal(layout, data, origin, point).map_or("none".to_string(), |n| format!("({:.3}, {:.3}, {:.3})", n.x + 0.0, n.y + 0.0, n.z + 0.0));
     // [design] Round 10a: the probe cell's detail mask (the colour classification above is
     // the colour cache's; the layers are checked separately, as in the shader).
-    let detail = if (0..3).contains(&slot.0) && (0..3).contains(&slot.1) { detail_mask(layout, data, slot) } else { 0 };
-    format!("probe-cell={cell:?} probe-slot={slot:?} probe-game-xy={point:?} probe-square={square:?} probe-triangle={triangle} probe-height-bytes={:?} probe-status={:?} probe-normal={normal} probe-detail-mask={detail:#x}", &data[at..at + 4], lookup_status(layout, data, origin, point, resolution))
+    let detail = in_bounds.map_or(0, |(_, valid_slot)| detail_mask(layout, data, valid_slot));
+    format!("probe-cell={cell:?} probe-slot={slot:?} probe-game-xy={point:?} probe-square={square:?} probe-triangle={triangle} probe-height-bytes={height_bytes} probe-status={:?} probe-normal={normal} probe-detail-mask={detail:#x}", lookup_status(layout, data, origin, point, resolution))
 }
 /// [design] #2149/#2661: a cell's surface `heights` (`layout.side()` squared, row-major,
 /// rows south to north: `Surface::heights`) as both triangles' planes of each surface square
@@ -1222,7 +1278,7 @@ fn bake_span(world: &mut World, state: &mut bevy::ecs::system::SystemState<BakeS
 fn reset_receipts(views: Query<&BakeView>, mut cameras: ResMut<bevy::render::camera::SortedCameras>) {
     // Freeze successful generations before another view pass can clear their target.
     cameras.0.retain(|camera| !views.get(camera.entity).is_ok_and(|view| view.complete.load(Ordering::Acquire)));
-    for view in &views { view.drawn.lock().unwrap().clear(); }
+    for view in &views { lock_or_recover(&view.drawn).clear(); }
 }
 /// [design] Round 10b: the compute pipeline that filters a baked cell's lower colour levels
 /// (terrain_surface_mips.wgsl). Created when the first bake view reaches the render world
@@ -1336,7 +1392,7 @@ fn assemble_atlas(
             && plan.source.as_ref().is_none_or(|s| images.get(s).is_some())
             && plan.bake.as_ref().is_none_or(|b| images.get(b).is_some());
         view.resources_ready.store(available, Ordering::Release);
-        if !available || view.complete.load(Ordering::Acquire) || !draws_ready(&view.expected, &view.drawn.lock().unwrap()) { continue; }
+        if !available || view.complete.load(Ordering::Acquire) || !draws_ready(&view.expected, &lock_or_recover(&view.drawn)) { continue; }
         let Some(destination) = images.get(&plan.destination) else { continue };
         let filter = match (&mips, plan.baked.is_empty()) { (_, true) => None, (Some(m), false) => Some(m), (None, false) => continue };
         let mut encoder = device.create_command_encoder(&bevy::render::render_resource::CommandEncoderDescriptor { label: Some("mesh terrain atlas assembly") });
@@ -1350,6 +1406,7 @@ fn assemble_atlas(
         }
         if let Some(filter) = filter { filter.record(device.wgpu_device(), &mut encoder, &destination.texture, &plan.baked, plan.resolution); }
         queue.submit([encoder.finish()]);
+        crate::rtgi_volume::outside_frame_gpu();
         view.complete.store(true, Ordering::Release);
     }
 }
@@ -1361,7 +1418,7 @@ fn draws_ready(expected: &HashSet<Entity>, drawn: &HashSet<Entity>) -> bool { ex
 fn submit_receipts(views: Query<&BakeView>) {
     for view in &views {
         if view.resources_ready.load(Ordering::Acquire) && view.complete.load(Ordering::Acquire) {
-            *view.submitted.lock().unwrap() = Some(view.receipt);
+            *lock_or_recover(&view.submitted) = Some(view.receipt);
         }
     }
 }
@@ -1374,7 +1431,7 @@ impl<P: PhaseItem> RenderCommand<P> for BakeReceipt {
         if let Some(view) = view {
             // NoAutomaticBatching + NoIndirectDrawing: one successful indexed draw
             // represents this exact quadrant, with no indirect culling ambiguity.
-            view.drawn.lock().unwrap().insert(item.main_entity().id());
+            lock_or_recover(&view.drawn).insert(item.main_entity().id());
         }
         RenderCommandResult::Success
     }
@@ -1448,9 +1505,25 @@ pub fn refresh_captures(
     ordinary: Res<Assets<nvf_assets::NifMaterial>>,
     folded_events: Option<Res<Messages<AssetEvent<TerrainMaterial>>>>,
     ordinary_events: Option<Res<Messages<AssetEvent<nvf_assets::NifMaterial>>>>,
+    parallax_edits: Option<Res<crate::terrain::ParallaxEdits>>,
     mut cursors: Local<CaptureEvents>,
 ) {
-    let folded_changed: HashSet<_> = folded_events.as_ref().map(|e| cursors.folded.read(e).filter_map(modified_asset).collect()).unwrap_or_default();
+    // Each changed folded material, and whether something other than this frame's parallax
+    // flips changed it (a removal, or more Modified events than the flips made).
+    let mut modified: HashMap<AssetId<TerrainMaterial>, u32> = HashMap::new();
+    let mut removed: HashSet<AssetId<TerrainMaterial>> = HashSet::new();
+    if let Some(events) = folded_events.as_ref() {
+        for event in cursors.folded.read(events) {
+            match event {
+                AssetEvent::Modified { id } => *modified.entry(*id).or_default() += 1,
+                AssetEvent::Removed { id } => { removed.insert(*id); }
+                _ => {}
+            }
+        }
+    }
+    let flips = |id: &AssetId<TerrainMaterial>| parallax_edits.as_deref().and_then(|p| p.0.get(id)).copied().unwrap_or(0);
+    let generic: HashSet<AssetId<TerrainMaterial>> = modified.iter().filter(|(id, n)| **n > flips(id)).map(|(id, _)| *id).chain(removed.iter().copied()).collect();
+    let folded_changed: HashSet<AssetId<TerrainMaterial>> = modified.keys().copied().chain(removed.iter().copied()).collect();
     let ordinary_changed: HashSet<_> = ordinary_events.as_ref().map(|e| cursors.ordinary.read(e).filter_map(modified_asset).collect()).unwrap_or_default();
     for mut cell in &mut cells {
         // Component edits/replacement also refresh the derived dependency list. Preserve
@@ -1458,6 +1531,14 @@ pub fn refresh_captures(
         if cell.is_changed() { cell.bypass_change_detection().refresh_dependencies(); }
         let dirty = cell.sources.iter().any(|s| match s { CaptureSource::Folded(h) => folded_changed.contains(&h.id()), CaptureSource::Single(h, _) => ordinary_changed.contains(&h.id()) });
         if !dirty { continue; }
+        // #3322 review: the terrain parallax switch's own edits (and nothing else this frame)
+        // leave the cell untouched when what it is made from compares equal (the bake copy
+        // drops the switch, the detail never reads it); any other edit remakes it as before.
+        let parallax_only = cell.sources.iter().all(|s| match s {
+            CaptureSource::Folded(h) => !generic.contains(&h.id()),
+            CaptureSource::Single(h, _) => !ordinary_changed.contains(&h.id()),
+        });
+        if parallax_only && captured_inputs_unchanged(&cell, &folded, &ordinary) { continue; }
         let sources = cell.sources.clone();
         let mut missing = false;
         for (source, (_, draw)) in sources.iter().zip(&mut cell.quadrants) {
@@ -1504,6 +1585,28 @@ pub fn resolve_detail(base: &DetailBase, overflow: &[Handle<nvf_assets::NifMater
         DetailBase::Single(h) => { let m = ordinary.get(h).ok_or(UNRESOLVED)?; ResolvedDetail::from_materials(&m.base, Some(&m.extension), None, &overflow, layers) }
     }
 }
+/// Whether a cell's capture would come out the same from its source materials as they are
+/// now: every bake copy as it is kept (compared whole, by its debug form: every field, every
+/// texture handle) and every detail's resolution [design, #3322 review: compared inputs, not
+/// remembered edits, so no edit is ever taken for another].
+fn captured_inputs_unchanged(cell: &SurfaceCell, folded: &Assets<TerrainMaterial>, ordinary: &Assets<nvf_assets::NifMaterial>) -> bool {
+    let draws = cell.sources.iter().zip(&cell.quadrants).all(|(source, (_, kept))| {
+        let fresh = match source {
+            CaptureSource::Folded(h) => folded.get(h).map(|m| {
+                let mut m = m.clone();
+                bake_copy(&mut m);
+                CaptureDraw::Folded(Box::new(m))
+            }),
+            CaptureSource::Single(h, layer) => ordinary.get(h).map(|m| CaptureDraw::Single(SurfaceCaptureMaterial::from_source(m, *layer))),
+        };
+        fresh.is_some_and(|f| format!("{f:?}") == format!("{kept:?}"))
+    });
+    draws && cell.detail.iter().all(|d| match d {
+        DetailCapture::Layers(detail) => resolve_detail(&detail.base, &detail.overflow, detail.opacity.len(), folded, ordinary) == detail.resolved,
+        _ => true,
+    })
+}
+
 fn modified_asset<A: Asset>(event: &AssetEvent<A>) -> Option<AssetId<A>> {
     match event { AssetEvent::Modified { id } | AssetEvent::Removed { id } => Some(*id), _ => None }
 }
@@ -1579,6 +1682,7 @@ pub fn update_cache(
             && (origin.0..origin.0 + 3).contains(&c.grid.0)
             && (origin.1..origin.1 + 3).contains(&c.grid.1)
             && c.heights.len() == layout.side() * layout.side()
+            && !c.quadrants.iter().any(|(mesh, _)| mesh.is_unavailable())
     }).collect();
     resident.sort_by_key(|(_, c)| c.grid);
     let keys: Vec<_> = resident.iter().map(|(entity, c)| {
@@ -1617,11 +1721,11 @@ pub fn update_cache(
         }
         cache.signature = None;
         cache.ready = None;
-        *cache.submitted.lock().unwrap() = None;
+        *lock_or_recover(&cache.submitted) = None;
     }
     // Consume only exact receipts for the current request and source publication.
     let publish = cache.ready.take();
-    let received = cache.submitted.lock().unwrap().take();
+    let received = lock_or_recover(&cache.submitted).take();
     cache.ready = received;
     if cache.signature.as_ref() == Some(&signature) {
         if cache.job.as_ref().is_some_and(|j| Some(j.receipt) == publish
@@ -1685,8 +1789,9 @@ pub fn update_cache(
         encode_surface_cell(layout, &mut heights, slot, cell, &slots);
         if copied.contains(&cell.grid) { continue; }
         for (mesh, draw) in &cell.quadrants {
+            let Some(handle) = mesh.upload(&mut meshes) else { continue };
             let mut entity = commands.spawn((
-                bevy::render::batching::NoAutomaticBatching, Mesh3d(meshes.add(mesh.clone())),
+                bevy::render::batching::NoAutomaticBatching, Mesh3d(handle),
                 Transform::from_xyz(slot.0 as f32 * 4096.0, slot.1 as f32 * 4096.0, 0.0),
                 RenderLayers::layer(BAKE_LAYER), bevy::light::NotShadowCaster,
                 bevy::light::NotShadowReceiver, ChildOf(root),
@@ -1729,6 +1834,7 @@ pub fn update_cache(
         if !resident.iter().any(|(_, c)| c.grid == (x, y)) {
             let reason = if !streamer.loaded.contains_key(&(x, y)) { "not-loaded" }
                 else if cells.iter().any(|(e, c)| c.grid == (x, y) && c.world == world.world && colour_missing.contains(&e)) { "missing-colour-image" }
+                else if cells.iter().any(|(_, c)| c.grid == (x, y) && c.world == world.world && c.quadrants.iter().any(|(mesh, _)| mesh.is_unavailable())) { "missing-capture-mesh" }
                 else if cells.iter().any(|(_, c)| c.grid == (x, y) && c.world == world.world) { "invalid-prepared-heights" }
                 else { "no-prepared-LAND" };
             excluded.push(format!("({x}, {y}):{reason}"));
@@ -1754,7 +1860,8 @@ pub fn update_cache(
         // render attachment has one level; the published atlas's view has them all), held
         // only by this job: the assembly copies the baked cells' level 0 from it.
         let bake = (!expected.is_empty()).then(|| {
-            let mut target = Image::new_uninit(Extent3d { width, height: width, depth_or_array_layers: 1 }, TextureDimension::D2, TextureFormat::Rgba16Float, RenderAssetUsages::MAIN_WORLD | RenderAssetUsages::RENDER_WORLD);
+            // Bevy retains the descriptor for the camera; the bake pixels stay on the GPU.
+            let mut target = Image::new_uninit(Extent3d { width, height: width, depth_or_array_layers: 1 }, TextureDimension::D2, TextureFormat::Rgba16Float, RenderAssetUsages::RENDER_WORLD);
             target.texture_descriptor.usage |= TextureUsages::RENDER_ATTACHMENT;
             images.add(target)
         });
@@ -1771,7 +1878,9 @@ pub fn update_cache(
             Camera3d::default(), bevy::render::view::NoIndirectDrawing,
             BakeView { receipt, height: height.clone(), resources_ready: default(), transfers, expected, complete: default(), drawn: default(), submitted: cache.submitted.clone() },
             Camera { order: -10, is_active, clear_color: ClearColorConfig::Custom(Color::NONE), ..default() },
-            target, Hdr, Tonemapping::None, Msaa::Off,
+            // [design] Unlit surface-bake target: no dither, which Bevy warns of beside
+            // `Tonemapping::None` every frame it sees the camera (#2757).
+            target, Hdr, Tonemapping::None, DebandDither::Disabled, Msaa::Off,
             Projection::Orthographic(OrthographicProjection {
                 scaling_mode: ScalingMode::Fixed { width: 12288.0, height: 12288.0 },
                 near: 0.0, far: 200.0, ..OrthographicProjection::default_3d()
@@ -2151,6 +2260,7 @@ pub(crate) mod tests {
     }
     #[test]
     fn production_render_layer_reservations_are_distinct() {
+        use crate::place_layers::Slot;
         let layers = [
             ("world", 0), ("water", crate::reflection::WATER_LAYER),
             ("shadow", crate::sky::SHADOW_LAYER), ("arms", crate::sky::ARMS_LAYER),
@@ -2158,12 +2268,27 @@ pub(crate) mod tests {
             ("terminal", crate::terminal_view::MONITOR_LAYER), ("blackjack", crate::blackjack_view::TABLE_LAYER),
             ("roulette", crate::roulette_view::ROULETTE_LAYER), ("poker", crate::poker_view::POKER_LAYER),
             ("decal", crate::decals::DECAL_LAYER), ("scope", crate::scope_view::SCOPE_LAYER),
+            ("dialogue_pipboy", crate::dialogue_pipboy::LAYER),
+            ("mirror_cloud", crate::reflection::MIRROR_CLOUD_LAYER),
+            ("scope_multiply", crate::scope_view::SCOPE_MULTIPLY_LAYER),
+            ("scope_add", crate::scope_view::SCOPE_ADDITIVE_LAYER),
             ("vigor", nvf_play::chargen::vigor::VIGOR_LAYER), ("creator", crate::creator_view::STUDIO_LAYER),
-            ("vats", crate::vats_highlight::MASK_LAYER), ("bake", BAKE_LAYER), ("culled", crate::rooms::CULL_LAYER),
+            ("vats", crate::vats_highlight::MASK_LAYER), ("bake", BAKE_LAYER),
+            ("overlay_pre_is", crate::camera_overlay::OVERLAY_PRE_IS_LAYER),
+            ("overlay_pre_ui", crate::camera_overlay::OVERLAY_PRE_UI_LAYER),
+            ("culled", crate::rooms::CULL_LAYER),
+            ("volumetric clouds", crate::volumetric_clouds::VOLUME_LAYER),
+            ("flat clouds beside the volume", crate::volumetric_clouds::FLAT_CLOUD_LAYER),
+            // A seamless doors place of slot B or C draws on its own place, water and decal
+            // layers (#5771).
+            ("slot B place", Slot::B.layers().0), ("slot B water", Slot::B.layers().1), ("slot B decal", Slot::B.layers().2),
+            ("slot C place", Slot::C.layers().0), ("slot C water", Slot::C.layers().1), ("slot C decal", Slot::C.layers().2),
         ];
         for (i, a) in layers.iter().enumerate() {
             for b in &layers[i + 1..] { assert_ne!(a.1, b.1, "{} and {}", a.0, b.0); }
         }
+        // Slot A is the world's, the water's and the decals' layers as they always were.
+        assert_eq!(Slot::A.layers(), (0, crate::reflection::WATER_LAYER, crate::decals::DECAL_LAYER));
         // RenderLayers::layer literal calls in particles.rs/effect_shaders.rs are test
         // fixtures, not further production reservations. Multi-layer views combine these.
     }
@@ -2335,8 +2460,11 @@ pub(crate) mod tests {
             }
             let biases: Vec<_> = single.iter().filter(|m| m.layer).map(|m| (m.depth_bias, SurfaceCaptureKey::from(*m).raster_bias)).collect();
             assert!(biases.iter().all(|&(sort, raster)| nvf_assets::nif_material::sorts_first(sort) && raster == nvf_assets::nif_material::raster_bias(sort as i32)), "{biases:?}");
-            assert!(surface.quadrants.iter().all(|(mesh, _)| match mesh.attribute(Mesh::ATTRIBUTE_POSITION) {
-                Some(VertexAttributeValues::Float32x3(p)) => p.iter().all(|v| v[2] == 0.0),
+            assert!(surface.quadrants.iter().all(|(mesh, _)| match &*mesh.storage.lock().unwrap() {
+                Some(CaptureMeshStorage::Cpu(mesh)) => match mesh.attribute(Mesh::ATTRIBUTE_POSITION) {
+                    Some(VertexAttributeValues::Float32x3(p)) => p.iter().all(|v| v[2] == 0.0),
+                    _ => false,
+                },
                 _ => false,
             }), "copies are flat");
 
@@ -2345,7 +2473,7 @@ pub(crate) mod tests {
                 radius: 1, loaded: [(grid, cell)].into(), fades: default(), fade_secs: 0.0, settled: true,
                 arrival: None, per_frame: 1, spawning: default(), dying: default(), ahead: default(),
                 hide: default(), interior: None, light_scale: 1.0, managed: default(), manage_actors: false,
-                stats: default(), buffer: default(), centre: None, waiting: default(), model_overrides: default(), travels: 0,
+                stats: default(), buffer: default(), centre: None, waiting: default(), model_overrides: default(), coop_areas: Vec::new(), travels: 0,
             });
             let eye = Vec3::new(grid.0 as f32 * 4096.0 + 2048.0, grid.1 as f32 * 4096.0 + 2048.0, 600.0);
             app.world_mut().spawn((Camera3d::default(), crate::fly::FlyCam { yaw: 0.0, pitch: 0.0, speed: 0.0 }, GlobalTransform::from_translation(Vec3::new(eye.x, eye.z, -eye.y))));
@@ -2397,6 +2525,8 @@ pub(crate) mod tests {
             let view = app.world_mut().query::<&BakeView>().single(app.world()).unwrap();
             let bake = app.world().resource::<Assets<Image>>().get(view.transfers.bake.as_ref().expect("the bake target")).unwrap();
             assert_eq!((bake.texture_descriptor.size.width, bake.texture_descriptor.mip_level_count), (atlas_width(DEFAULT_RESOLUTION), 1));
+            assert_eq!(bake.asset_usage, RenderAssetUsages::RENDER_WORLD);
+            assert!(bake.data.is_none());
             assert!(bake.texture_descriptor.usage.contains(TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC));
             assert_eq!(view.transfers.baked, vec![colour_rectangle(grid, origin, DEFAULT_RESOLUTION)], "the baked cell's level-0 corner, its levels filtered after the copy");
             assert!(view.transfers.cells.is_empty() && view.transfers.source.is_none());
@@ -2909,7 +3039,7 @@ pub(crate) mod tests {
             radius: 1, loaded: [((0, 0), cell)].into(), fades: default(), fade_secs: 0.0, settled: true,
             arrival: None, per_frame: 1, spawning: default(), dying: default(), ahead: default(),
             hide: default(), interior: None, light_scale: 1.0, managed: default(), manage_actors: false,
-            stats: default(), buffer: default(), centre: None, waiting: default(), model_overrides: default(), travels: 0,
+            stats: default(), buffer: default(), centre: None, waiting: default(), model_overrides: default(), coop_areas: Vec::new(), travels: 0,
         });
         app.world_mut().spawn((Camera3d::default(), crate::fly::FlyCam { yaw: 0.0, pitch: 0.0, speed: 0.0 }, GlobalTransform::from_translation(Vec3::new(2048.0, 600.0, -2048.0))));
         for _ in 0..3 { app.world_mut().run_system_once(update_cache).unwrap(); }
@@ -2946,13 +3076,13 @@ pub(crate) mod tests {
             radius: 2, loaded: default(), fades: default(), fade_secs: 0.0, settled: true,
             arrival: None, per_frame: 1, spawning: default(), dying: default(), ahead: default(),
             hide: default(), interior: None, light_scale: 1.0, managed: default(), manage_actors: false,
-            stats: default(), buffer: default(), centre: None, waiting: default(), model_overrides: default(), travels: 0,
+            stats: default(), buffer: default(), centre: None, waiting: default(), model_overrides: default(), coop_areas: Vec::new(), travels: 0,
         });
         for y in -3..=3 { for x in -3..=3 {
             let diffuse = app.world_mut().resource_mut::<Assets<Image>>().add(Image::default());
             let mut cell = surface([CapturePath::Fallback { layers: 0 }; 4]);
             cell.grid = (x, y);
-            cell.quadrants.push((Mesh::new(bevy::mesh::PrimitiveTopology::TriangleList, RenderAssetUsages::default()),
+            cell.quadrants.push((CaptureMesh::new(Mesh::new(bevy::mesh::PrimitiveTopology::TriangleList, RenderAssetUsages::default())),
                 CaptureDraw::Single(SurfaceCaptureMaterial::from_standard(&StandardMaterial { base_color_texture: Some(diffuse), ..default() }, false))));
             if detail && y == 0 && (0..2).contains(&x) {
                 let mut images = app.world_mut().resource_mut::<Assets<Image>>();
@@ -2972,6 +3102,87 @@ pub(crate) mod tests {
     pub(crate) fn tick(app: &mut App) {
         use bevy::ecs::system::RunSystemOnce;
         app.world_mut().run_system_once(update_cache).unwrap();
+    }
+    #[test]
+    fn poisoned_capture_mesh_recovers_and_reuses_its_handle() {
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+
+        let source = Mesh::new(bevy::mesh::PrimitiveTopology::TriangleList, RenderAssetUsages::default())
+            .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, vec![[0.0, 0.0, 0.0]]);
+        let capture = CaptureMesh::new(source);
+        let poisoned = catch_unwind(AssertUnwindSafe(|| {
+            let _storage = capture.storage.lock().unwrap();
+            panic!("poison the capture lock before uploading");
+        }));
+        assert!(poisoned.is_err());
+        assert!(capture.storage.is_poisoned());
+        assert!(!capture.is_unavailable());
+
+        let mut meshes = Assets::default();
+        let first = capture.upload(&mut meshes).unwrap();
+        let uploaded = meshes.get(&first).unwrap();
+        assert_eq!(uploaded.count_vertices(), 1);
+        assert_eq!(uploaded.asset_usage, RenderAssetUsages::RENDER_WORLD);
+        assert_eq!(capture.upload(&mut meshes), Some(first));
+        assert_eq!(meshes.len(), 1);
+
+        let interrupted = CaptureMesh::new(Mesh::new(bevy::mesh::PrimitiveTopology::TriangleList, RenderAssetUsages::default()));
+        let poisoned = catch_unwind(AssertUnwindSafe(|| {
+            let mut storage = interrupted.storage.lock().unwrap();
+            assert!(storage.take().is_some());
+            panic!("interrupt the upload after taking the source mesh");
+        }));
+        assert!(poisoned.is_err());
+        assert!(interrupted.is_unavailable());
+        assert!(interrupted.upload(&mut meshes).is_none());
+        assert_eq!(meshes.len(), 1);
+    }
+
+    #[test]
+    fn repeated_page_bakes_reuse_the_cell_mesh() {
+        let (mut app, _files) = cache_fixture();
+        let entity = app.world().resource::<Streamer>().loaded[&(0, 0)];
+        let first = {
+            let cell = app.world().get::<SurfaceCell>(entity).unwrap();
+            let storage = cell.quadrants[0].0.storage.lock().unwrap();
+            let Some(CaptureMeshStorage::Gpu(handle)) = &*storage else {
+                panic!("the first bake uploads the capture");
+            };
+            handle.id()
+        };
+        let meshes = app.world().resource::<Assets<Mesh>>();
+        let count = meshes.len();
+        assert_eq!(count, 9, "one initial draw per cell in the page");
+        assert_eq!(meshes.get(first).unwrap().asset_usage, RenderAssetUsages::RENDER_WORLD);
+
+        for revision in 1..=2 {
+            app.world_mut().get_mut::<SurfaceCell>(entity).unwrap().content_revision = revision;
+            tick(&mut app);
+            let view = app.world_mut().query::<&BakeView>().single(app.world()).unwrap();
+            assert_eq!(view.expected.len(), 1, "only the changed cell needs baking");
+            let draw = *view.expected.iter().next().unwrap();
+            assert_eq!(app.world().get::<Mesh3d>(draw).unwrap().0.id(), first);
+            assert_eq!(app.world().resource::<Assets<Mesh>>().len(), count);
+            finish(&mut app);
+        }
+    }
+
+    #[test]
+    fn bake_mesh_is_released_after_the_cell_and_its_last_draw_are_gone() {
+        let (mut app, _files) = cache_fixture_with_tracking(true);
+        let entity = app.world().resource::<Streamer>().loaded[&(0, 0)];
+        app.world_mut().get_mut::<SurfaceCell>(entity).unwrap().content_revision += 1;
+        tick(&mut app);
+        let view = app.world_mut().query::<&BakeView>().single(app.world()).unwrap();
+        let draw = *view.expected.iter().next().unwrap();
+        let mesh = app.world().get::<Mesh3d>(draw).unwrap().0.id();
+        finish(&mut app);
+
+        app.update();
+        assert!(app.world().resource::<Assets<Mesh>>().contains(mesh), "the resident cell keeps the asset after the draw retires");
+        app.world_mut().despawn(entity);
+        app.update();
+        assert!(!app.world().resource::<Assets<Mesh>>().contains(mesh), "Bevy collects the asset after the cell retires");
     }
     /// The pending replacement's colour atlas, if one is pending.
     pub(crate) fn job_colour(app: &App) -> Option<Handle<Image>> {
@@ -3084,29 +3295,31 @@ pub(crate) mod tests {
         app.add_systems(Update, update_cache);
         for _ in 0..6 { app.update(); }
         let baseline = app.world().resource::<Assets<Image>>().len();
-        assert_eq!(app.world().resource::<Assets<Mesh>>().len(), 0);
+        assert_eq!(app.world().resource::<Assets<Mesh>>().len(), 9);
         assert_eq!(app.world().resource::<Assets<SurfaceCaptureMaterial>>().len(), 0);
         for turn in 0..12 {
+            // The first visit on either side adds three captures to the resident set.
+            let resident_meshes = 9 + 3 * (turn + 1).min(2);
             move_camera(&mut app, (if turn % 2 == 0 { 1 } else { -1 }, 0));
             app.update();
             assert!(app.world().resource::<Assets<Image>>().len() <= baseline + 4);
-            assert!(app.world().resource::<Assets<Mesh>>().len() <= 18);
+            assert_eq!(app.world().resource::<Assets<Mesh>>().len(), resident_meshes);
             assert!(app.world().resource::<Assets<SurfaceCaptureMaterial>>().len() <= 18);
             let cancelled = app.world().resource::<SurfaceCache>().job.as_ref().unwrap().receipt;
             move_camera(&mut app, (0, 0)); app.update();
             assert!(app.world().resource::<Assets<Image>>().len() <= baseline + 4);
-            assert!(app.world().resource::<Assets<Mesh>>().len() <= 18);
+            assert_eq!(app.world().resource::<Assets<Mesh>>().len(), resident_meshes);
             assert!(app.world().resource::<Assets<SurfaceCaptureMaterial>>().len() <= 18);
             *app.world().resource::<SurfaceCache>().submitted.lock().unwrap() = Some(cancelled);
             for _ in 0..6 {
                 app.update();
                 assert!(app.world().resource::<Assets<Image>>().len() <= baseline + 4, "at most three live atlas pairs including retirement");
-                assert!(app.world().resource::<Assets<Mesh>>().len() <= 18);
+                assert_eq!(app.world().resource::<Assets<Mesh>>().len(), resident_meshes);
                 assert!(app.world().resource::<Assets<SurfaceCaptureMaterial>>().len() <= 18);
             }
             assert!(app.world().resource::<SurfaceCache>().job.is_none());
             assert_eq!(app.world().resource::<Assets<Image>>().len(), baseline, "cancelled images retired");
-            assert_eq!(app.world().resource::<Assets<Mesh>>().len(), 0, "cancelled draw meshes retired");
+            assert_eq!(app.world().resource::<Assets<Mesh>>().len(), resident_meshes, "only resident captures survive cancellation");
             assert_eq!(app.world().resource::<Assets<SurfaceCaptureMaterial>>().len(), 0, "cancelled draw materials retired");
         }
         // Finish a genuine replacement, then ensure the old front also retires.
@@ -3118,7 +3331,7 @@ pub(crate) mod tests {
         assert!(cache.job.is_none());
         assert_eq!(cache.published.as_ref().unwrap().origin, (0, -1));
         assert_eq!(app.world().resource::<Assets<Image>>().len(), baseline);
-        assert_eq!(app.world().resource::<Assets<Mesh>>().len(), 0);
+        assert_eq!(app.world().resource::<Assets<Mesh>>().len(), 15, "publishing reuses the already baked captures");
         assert_eq!(app.world().resource::<Assets<SurfaceCaptureMaterial>>().len(), 0);
     }
     #[test]
@@ -3524,7 +3737,7 @@ pub(crate) mod tests {
         let image = app.world_mut().resource_mut::<Assets<Image>>().add(Image::default());
         let mut cell = surface([CapturePath::Fallback { layers: 0 }; 4]);
         cell.sources.push(CaptureSource::Single(source.clone(), false));
-        cell.quadrants.push((Mesh::new(bevy::mesh::PrimitiveTopology::TriangleList, RenderAssetUsages::default()), CaptureDraw::Single(SurfaceCaptureMaterial::from_standard(&StandardMaterial::default(), false))));
+        cell.quadrants.push((CaptureMesh::new(Mesh::new(bevy::mesh::PrimitiveTopology::TriangleList, RenderAssetUsages::default())), CaptureDraw::Single(SurfaceCaptureMaterial::from_standard(&StandardMaterial::default(), false))));
         let entity = app.world_mut().spawn(cell).id();
         app.world_mut().resource_mut::<Assets<nvf_assets::NifMaterial>>().get_mut(&source).unwrap().base.base_color_texture = Some(image.clone());
         app.world_mut().resource_mut::<Messages<AssetEvent<nvf_assets::NifMaterial>>>().write(AssetEvent::Modified { id: source.id() });
@@ -3755,7 +3968,7 @@ pub(crate) mod tests {
             radius: 1, loaded: [((0, 0), fine), ((1, 0), stored)].into(), fades: default(), fade_secs: 0.0, settled: true,
             arrival: None, per_frame: 1, spawning: default(), dying: default(), ahead: default(),
             hide: default(), interior: None, light_scale: 1.0, managed: default(), manage_actors: false,
-            stats: default(), buffer: default(), centre: None, waiting: default(), model_overrides: default(), travels: 0,
+            stats: default(), buffer: default(), centre: None, waiting: default(), model_overrides: default(), coop_areas: Vec::new(), travels: 0,
         });
         app.world_mut().spawn((Camera3d::default(), crate::fly::FlyCam { yaw: 0.0, pitch: 0.0, speed: 0.0 }, GlobalTransform::from_translation(Vec3::new(2048.0, 600.0, -2048.0))));
         app.world_mut().run_system_once(update_cache).unwrap();
@@ -3831,6 +4044,8 @@ pub(crate) mod tests {
             assert_eq!(captured.colour_mask(), 0xf, "folds={folds}");
             assert!(!captured.quadrants.is_empty());
             for (mesh, _) in &captured.quadrants {
+                let storage = mesh.storage.lock().unwrap();
+                let Some(CaptureMeshStorage::Cpu(mesh)) = &*storage else { panic!("capture has not baked"); };
                 assert_eq!(mesh.count_vertices(), QUAD_SIDE * QUAD_SIDE, "folds={folds}: a bake copy at the LAND grid's resolution");
             }
             for d in &captured.detail {
@@ -3838,5 +4053,64 @@ pub(crate) mod tests {
                 assert_eq!((d.tint.len(), d.normal.len()), (QUAD_SIDE * QUAD_SIDE, QUAD_SIDE * QUAD_SIDE));
             }
         }
+    }
+
+    /// [design] #2757: the bake camera renders an unlit RGBA16F atlas with `Tonemapping::None`
+    /// and must attach `DebandDither::Disabled` in both active-bake and copy-only configurations
+    /// so Bevy does not emit a per-frame warning.
+    #[test]
+    fn bake_camera_disables_deband_dither_beside_tonemapping_none() {
+        let (mut app, _files) = cache_fixture();
+        move_camera(&mut app, (1, 0));
+        tick(&mut app);
+        let mut cameras = app.world_mut().query_filtered::<(&Tonemapping, &DebandDither, &Msaa), With<BakeView>>();
+        let (tonemapping, dither, msaa) = cameras.single(app.world()).unwrap();
+        assert_eq!((*tonemapping, *dither, *msaa), (Tonemapping::None, DebandDither::Disabled, Msaa::Off));
+
+        let (mut app, _files) = cache_fixture();
+        for y in -1..=1 {
+            let entity = app.world().resource::<Streamer>().loaded[&(2, y)];
+            let mut cell = app.world_mut().get_mut::<SurfaceCell>(entity).unwrap();
+            cell.quadrants.clear();
+            cell.paths = [CapturePath::HeightOnly("missing-base-mesh"); 4];
+        }
+        move_camera(&mut app, (1, 0));
+        tick(&mut app);
+        let mut cameras = app.world_mut().query_filtered::<(&Tonemapping, &DebandDither, &Msaa), With<BakeView>>();
+        let (tonemapping, dither, msaa) = cameras.single(app.world()).unwrap();
+        assert_eq!((*tonemapping, *dither, *msaa), (Tonemapping::None, DebandDither::Disabled, Msaa::Off));
+    }
+
+    #[test]
+    fn publication_probe_handles_out_of_range_and_non_finite_points_without_panicking() {
+        let layout = HeightLayout::STORED;
+        let data = vec![0u8; layout.bytes(true)];
+        for origin in [(0, 0), (-18, -1), (18, 1)] {
+            for point in [
+                Vec2::new(-500_000.0, -500_000.0),
+                Vec2::new(500_000.0, 500_000.0),
+                Vec2::new(f32::NAN, 0.0),
+                Vec2::new(0.0, f32::INFINITY),
+                Vec2::new(f32::NEG_INFINITY, 0.0),
+            ] {
+                let line = publication_probe(layout, &data, origin, point, DEFAULT_RESOLUTION);
+                assert!(line.contains("probe-height-bytes=none"), "origin={origin:?} point={point:?}: {line}");
+                assert!(line.contains("probe-status=OutOfRange"), "origin={origin:?} point={point:?}: {line}");
+                assert!(line.contains("probe-normal=none"), "origin={origin:?} point={point:?}: {line}");
+                assert!(line.contains("probe-detail-mask=0x0"), "origin={origin:?} point={point:?}: {line}");
+            }
+        }
+    }
+
+    #[test]
+    fn lock_or_recover_returns_inner_state_after_poison() {
+        let mutex = Arc::new(Mutex::new(Some(42u32)));
+        let poisoned = Arc::clone(&mutex);
+        let _ = std::thread::spawn(move || {
+            let _guard = poisoned.lock().unwrap();
+            panic!("intentional poison");
+        }).join();
+        assert!(mutex.is_poisoned());
+        assert_eq!(lock_or_recover(&mutex).take(), Some(42));
     }
 }

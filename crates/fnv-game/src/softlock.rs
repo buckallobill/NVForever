@@ -25,7 +25,11 @@
 //!
 //! The clock is the caller's: seconds in which the game ran (not the pause menu, not a
 //! loading screen). One finding per hold; it is armed again when anything of the hold
-//! changes.
+//! changes. A `controls_held` finding is made once until the player is free again (the
+//! movement controls back and not restrained): a story event or a menu part way through
+//! one hold starts the wait again but makes no second finding for it, so a DLC's load
+//! message box answered while the controls stay off is not a second soft lock [design,
+//! #3676].
 
 use crate::game::Game;
 use crate::trace::EventKind;
@@ -89,13 +93,46 @@ impl Limits {
 }
 
 /// What `Game::emit` keeps for the watchdog. Not saved.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Seen {
     /// Story events so far.
     pub story: u64,
     /// The last quest stage set.
     pub stage: Option<(FormId, i32)>,
+    /// The last [`LINES_KEPT`] lines (INFO) anyone began to say, oldest first: for a
+    /// caller that waits for an actor to say one (the quest pilot).
+    pub lines: std::collections::VecDeque<FormId>,
+    /// How many lines were begun in all: a caller keeps the count to know which of
+    /// [`Seen::lines`] are new to it ([`Seen::lines_since`]).
+    pub lines_begun: u64,
+    /// Completed INFOs, kept in completion order after their end result scripts.
+    completed_lines: std::collections::VecDeque<FormId>,
+    /// The count used to mark completed lines at the start of a pilot campaign.
+    pub lines_completed: u64,
 }
+
+impl Seen {
+    pub(crate) fn complete_line(&mut self, info: FormId) {
+        if self.completed_lines.len() == LINES_KEPT {
+            self.completed_lines.pop_front();
+        }
+        self.completed_lines.push_back(info);
+        self.lines_completed += 1;
+    }
+
+    pub fn completed_lines_since(&self, mark: u64) -> impl Iterator<Item = FormId> + '_ {
+        let new = self.lines_completed.saturating_sub(mark).min(self.completed_lines.len() as u64) as usize;
+        self.completed_lines.iter().skip(self.completed_lines.len() - new).copied()
+    }
+
+    /// The lines begun since the count was `mark` (the kept ones of them).
+    pub fn lines_since(&self, mark: u64) -> impl Iterator<Item = FormId> + '_ {
+        let new = self.lines_begun.saturating_sub(mark).min(self.lines.len() as u64) as usize;
+        self.lines.iter().skip(self.lines.len() - new).copied()
+    }
+}
+
+pub const LINES_KEPT: usize = 4096;
 
 /// Whether an event says the scene goes on (module notes). `chatter`: the event is a
 /// line of a chatter topic ([`Game::chatter_topic`]).
@@ -174,6 +211,8 @@ pub struct Watchdog {
     hold: Option<Hold>,
     held: f64,
     fired: bool,
+    /// A `controls_held` finding was made and the player has not been free since.
+    controls_reported: bool,
 }
 
 impl Watchdog {
@@ -184,6 +223,9 @@ impl Watchdog {
     /// One frame of `dt` seconds in which the game ran. A finding once per hold, when it
     /// has lasted its limit.
     pub fn step(&mut self, g: &Game, dt: f64, outside: Outside) -> Option<Finding> {
+        if g.is_dead(FormId::PLAYER_REF) || !(g.controls_locked()[0] || player_restrained(g)) {
+            self.controls_reported = false;
+        }
         let now = hold(g, outside);
         if now != self.hold {
             (self.hold, self.held, self.fired) = (now, 0.0, false);
@@ -195,6 +237,12 @@ impl Watchdog {
             return None;
         }
         self.fired = true;
+        if kind == Kind::ControlsHeld {
+            if self.controls_reported {
+                return None;
+            }
+            self.controls_reported = true;
+        }
         Some(Finding { kind, seconds: self.held, text: describe(g, kind) })
     }
 }
@@ -228,6 +276,11 @@ fn hold(g: &Game, outside: Outside) -> Option<Hold> {
         // the script ends within the frame.
         (Some(c), None) if !c.choices.is_empty() => return None,
         (Some(_), None) => Kind::DialogueDeadEnd,
+        // A line that is not chatter still being said is the scene going on: a SayTo line
+        // counts once when it begins, and Honest Hearts' end slides narrate one of five
+        // responses, about 43 s, while the controls are held [observed: pilot run
+        // 2026-11-17, INFO 0x02010117]; the hold was found at 30 s, mid-line.
+        (None, None) if (locks[0] || restrained) && g.speech.iter().any(|s| s.remaining > 0.0 && !g.chatter_topic(s.topic)) => return None,
         (None, None) if locks[0] || restrained => Kind::ControlsHeld,
         (None, None) => return None,
     };
@@ -268,6 +321,14 @@ fn describe(g: &Game, kind: Kind) -> String {
         out += &format!("; last stage set: {} {stage}", g.data.name(quest));
     }
     if kind == Kind::ControlsHeld {
+        // Who turned them off, as `controls_locked` reports it (#6807: a hold in Camp
+        // McCarran named no source).
+        if let Some(c) = g.player.controls_disabled_by.as_ref().filter(|_| g.player.controls_disabled[0]) {
+            out += &format!("; held by {}", c.unit);
+            if let Some(r) = c.reference {
+                out += &format!(" on {}", g.data.name(r));
+            }
+        }
         let waiting = waiting_actors(g);
         if !waiting.is_empty() {
             out += &format!("; script packages: {}", waiting.join(", "));

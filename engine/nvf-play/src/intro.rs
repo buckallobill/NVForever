@@ -6,6 +6,26 @@
 //! click skips it. The game stays held under it as under the main menu
 //! (`crate::pause::Paused`).
 //!
+//! **The opening waits for the world's pipelines** (#7294). The world camera is off behind
+//! the main menu (nvforever `menu_view`, #4918), so none of the house's pipelines are asked
+//! for until New Game; they compile under the film. A film skipped at once, or none (no
+//! file, `sIntroMovie=` empty), left the opening to run on a view whose meshes, post and
+//! tonemapping were not drawn yet: a flat clear colour for as long as they compiled
+//! [observed: player report quoted in #7294, DX12, a Continue's screen gave up on 101
+//! pipelines after 15 s; on DX12 there is no pipeline cache]. So once the film is over the
+//! game stays held behind black for [`OPENING_GATE_FRAMES`] frames after New Game (the
+//! camera on, its pipelines asked for, the count back from the render world), then for the
+//! pipeline gate the loading screens use (`Loading::pipelines_busy`, set by nvforever
+//! `world::loading_gate`): while any is still compiling a loading screen
+//! (`crate::loading::CoverRequest`, a picture for anywhere) covers the wait. It goes on once
+//! none is waited for ([`SETTLE_SECS`] and [`SETTLE_FRAMES`] later, as a screen settles),
+//! or without them once their count has not fallen for [`OPENING_STALL_SECS`], or after
+//! [`TIMEOUT_SECS`] in all, so a pipeline that never comes cannot hold the game. Log:
+//! `intro: pipeline gate passed (none waited for)`, `intro: <n> pipelines still compiling;
+//! the opening waits behind a loading screen`, `intro: pipeline gate passed after <s> s`,
+//! or the warning `intro: <n> pipelines not ready after <s> s; the opening goes on without
+//! them`.
+//!
 //! **PlayBink** (`fnv_game::functions::misc::play_bink`, docs/spec-notes/bink-films.md):
 //! a film a script asks for plays once the player is in the world and no menu, loading
 //! screen or other film is up, full screen over everything, with its sound. The game is
@@ -61,6 +81,7 @@
 //! one), in the working folder; `NVF_PLAY_TEST_FILMS=1` plays scripted films in an
 //! unattended run.
 
+use crate::loading::{CoverRequest, Loading, Uncover, SETTLE_FRAMES, SETTLE_SECS, TIMEOUT_SECS};
 use crate::pause::Paused;
 use crate::{PlaySet, PlayState};
 #[cfg(feature = "intro-video")]
@@ -93,7 +114,11 @@ const AHEAD: usize = 8;
 
 /// Play the intro, then start the game (sent by the main menu's New Game).
 #[derive(Message, Debug, Clone, Copy)]
-pub struct PlayIntro;
+pub struct PlayIntro {
+    /// The frame New Game was chosen, the main menu taken down in it: the film's black
+    /// cover goes up in the same frame, so no frame of the world behind shows (#6233).
+    pub asked_frame: u32,
+}
 
 /// What the decoder thread shares: the sound queue, its format, and stop / done flags.
 struct Shared {
@@ -112,6 +137,8 @@ struct Playing {
     image: Handle<Image>,
     size: Vec2,
     frame_secs: f64,
+    /// A valid decoded frame has reached the live image; Android cover admission.
+    frame_uploaded: bool,
     /// Real time the first frame was shown.
     started: Option<f64>,
     /// The next frame waiting for its time.
@@ -147,9 +174,97 @@ impl Film {
     }
 }
 
+/// Frames after New Game before the opening reads the pipeline gate (module notes): the
+/// world camera goes on in the frame after it (nvforever `menu_view`), the render world asks
+/// for the view's pipelines in the frame it draws, and its count reaches the main world a
+/// frame or two later (nvforever `pipeline_gate`) [engineering choice: those four and two
+/// more].
+pub const OPENING_GATE_FRAMES: u32 = 6;
+
+/// Real seconds the opening waits without one more pipeline ready before it goes on without
+/// them. Not the loading screens' [`crate::loading::PIPELINE_CAP_SECS`] (15 s): on DX12 with
+/// FXC one mesh pipeline took 14.9 s to create, and the cheap ones queued behind such
+/// compiles another 15.4 s, so no pipeline came for 15.3 s while all were compiling
+/// [observed 2026-12-10, smoke new-game-pipeline-gate-dx12 with NVF_PLAY_TEST_PIPELINE_LOG,
+/// RTX 4070, `pbr_multiply_mesh_pipeline`]. Pipelines Bevy keeps retrying are dropped by the
+/// gate itself (nvforever `pipeline_gate`), so this guards only a compile that never returns
+/// [engineering choice: four such compiles].
+pub const OPENING_STALL_SECS: f64 = 60.0;
+
+/// What the opening does this frame while it waits for the world's pipelines.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum OpeningStep {
+    /// Held: too soon after New Game to read the gate, or settling after a wait.
+    Wait,
+    /// Pipelines still compile: the loading screen goes up, or stays.
+    Cover,
+    /// The opening begins; `capped` when it goes on without them.
+    Begin { capped: bool },
+}
+
+/// The opening held after the film until the world's pipelines are ready (module notes).
+#[derive(Debug)]
+struct OpeningWait {
+    /// The frame New Game was chosen.
+    asked_frame: u32,
+    /// Real time the wait began.
+    since: f64,
+    /// The fewest pipelines waited for so far, and when that count last fell (real time).
+    least: Option<u32>,
+    progress_at: f64,
+    /// Pipelines were waited for: the opening settles before it begins.
+    waited: bool,
+    /// Since when none has been waited for after a wait (real time, frame).
+    quiet: Option<(f64, u32)>,
+    /// A loading screen was asked for, and asked down again.
+    covered: bool,
+    uncovering: bool,
+    /// Black over the window until the loading screen is up or the opening begins.
+    black: Option<Entity>,
+}
+
+impl OpeningWait {
+    fn new(asked_frame: u32, now: f64, black: Option<Entity>) -> Self {
+        OpeningWait { asked_frame, since: now, least: None, progress_at: now, waited: false, quiet: None, covered: false, uncovering: false, black }
+    }
+
+    /// This frame's step, from the gate: `busy` whether any pipeline is still compiling,
+    /// `waiting` how many.
+    fn step(&mut self, frame: u32, now: f64, busy: bool, waiting: u32) -> OpeningStep {
+        if frame.wrapping_sub(self.asked_frame) < OPENING_GATE_FRAMES {
+            return OpeningStep::Wait;
+        }
+        if busy {
+            self.waited = true;
+            self.quiet = None;
+            if self.least.is_none_or(|l| waiting < l) {
+                self.least = Some(waiting);
+                self.progress_at = now;
+            }
+            if now - self.progress_at >= OPENING_STALL_SECS || now - self.since >= TIMEOUT_SECS {
+                return OpeningStep::Begin { capped: true };
+            }
+            return OpeningStep::Cover;
+        }
+        if !self.waited {
+            return OpeningStep::Begin { capped: false };
+        }
+        let (t, f) = *self.quiet.get_or_insert((now, frame));
+        if now - t >= SETTLE_SECS && frame.wrapping_sub(f) >= SETTLE_FRAMES {
+            OpeningStep::Begin { capped: false }
+        } else {
+            OpeningStep::Wait
+        }
+    }
+}
+
 #[derive(Resource, Default)]
 pub struct Intro {
     playing: Option<Playing>,
+    /// After the intro: the opening held until the world's pipelines are ready.
+    opening: Option<OpeningWait>,
+    /// The frame New Game was chosen (`PlayIntro::asked_frame`).
+    asked_frame: u32,
     skip_after: Option<f32>,
     shot_at: Option<f32>,
     /// Films scripts asked for, waiting for the world.
@@ -161,11 +276,26 @@ pub struct Intro {
     intro_shown: bool,
     /// Scripted films are played (not in an unattended run without `NVF_PLAY_TEST_FILMS`).
     script_films: bool,
+    /// A co-op host's: a film's keys do not end it here; they press for the party
+    /// (`crate::coop_skip`), which ends it ([`Intro::skip_now`]).
+    party_skip: bool,
+    /// The film playing is to end now (`crate::coop_skip`).
+    skip_asked: bool,
 }
 
 impl Intro {
+    pub fn frame_ready(&self) -> bool {
+        self.playing.as_ref().is_some_and(|p| p.frame_uploaded)
+    }
+
     pub fn is_playing(&self) -> bool {
         self.playing.is_some()
+    }
+
+    /// A film plays, or the opening after the intro still waits for the world's pipelines
+    /// (module notes): the game is held for it and the pause menu shows no page.
+    pub fn holds_game(&self) -> bool {
+        self.playing.is_some() || self.opening.is_some()
     }
 
     /// A script's film (PlayBink) is playing, not the intro before a new game.
@@ -192,6 +322,19 @@ impl Intro {
             Film::Intro => None,
             Film::Script(f) => Some(!f.mute_audio),
         })
+    }
+
+    /// A co-op host's films are skipped by the party's rule, not by its own keys
+    /// (`crate::coop_skip`).
+    pub fn set_party_skip(&mut self, on: bool) {
+        self.party_skip = on;
+    }
+
+    /// End the film playing now, as its key would (`crate::coop_skip`).
+    pub fn skip_now(&mut self) {
+        if self.playing.is_some() {
+            self.skip_asked = true;
+        }
     }
 
     /// `path` is the intro film's.
@@ -281,7 +424,9 @@ impl Plugin for IntroPlugin {
         app.insert_resource(Intro { skip_after: aid("NVF_PLAY_TEST_INTRO_SKIP"), shot_at: aid("NVF_PLAY_TEST_INTRO_SHOT"), script_films, film, ..default() })
             .add_message::<PlayIntro>()
             .add_audio_source::<IntroSound>()
-            .add_systems(Update, (take_films, start, play).chain().in_set(PlaySet::Ui));
+            // After the main menu's choice, so New Game's PlayIntro is read and the film's
+            // black cover spawned in the frame the menu is taken down (#6233).
+            .add_systems(Update, (take_films, start, play, open).chain().in_set(PlaySet::Ui).after(crate::main_menu::MenuChoice));
     }
 }
 
@@ -292,11 +437,87 @@ pub fn world_sound_held(paused: bool, film_keeps: Option<bool>) -> bool {
     paused && film_keeps != Some(true)
 }
 
-/// Let the held new game run (what New Game does once the film is over).
-fn begin_game(paused: &mut Paused, next: &mut NextState<PlayState>) {
+/// Let the held new game run (what New Game does once the film is over and the world's
+/// pipelines are ready, [`open`]).
+fn begin_game(paused: &mut Paused, next: &mut NextState<PlayState>, console: Option<&mut crate::console::Console>) {
+    // A new game: no line of the game left behind is still held or waiting (#8482).
+    if let Some(c) = console {
+        c.clear_line();
+    }
     paused.0 = false;
     next.set(PlayState::Playing);
     info!("intro: the opening begins");
+}
+
+/// The intro is over (or there is none): the opening waits for the world's pipelines behind
+/// black, put up in this frame so no frame of the world shows (module notes).
+fn hold_opening(intro: &mut Intro, commands: &mut Commands, now: f64) {
+    let black = commands.spawn((Node { position_type: PositionType::Absolute, width: Val::Percent(100.0), height: Val::Percent(100.0), ..default() }, BackgroundColor(Color::BLACK), GlobalZIndex(250), bevy::ui::FocusPolicy::Block)).id();
+    intro.opening = Some(OpeningWait::new(intro.asked_frame, now, Some(black)));
+}
+
+/// The opening after the intro: held until the world's pipelines are ready (module notes).
+#[allow(clippy::too_many_arguments)]
+fn open(
+    mut intro: ResMut<Intro>,
+    mut loading: Option<ResMut<Loading>>,
+    real: Res<Time<Real>>,
+    frame: Option<Res<bevy::diagnostic::FrameCount>>,
+    mut commands: Commands,
+    mut paused: ResMut<Paused>,
+    mut next: ResMut<NextState<PlayState>>,
+    mut console: Option<ResMut<crate::console::Console>>,
+) {
+    let Some(w) = intro.opening.as_mut() else { return };
+    let now = real.elapsed_secs_f64();
+    let frame = frame.map_or(u32::MAX, |f| f.0);
+    let (busy, waiting, active) = loading.as_deref().map_or((false, 0, false), |l| (l.pipelines_busy, l.pipelines_waiting, l.active()));
+    // The loading screen is up over the black: the black goes.
+    if active && w.covered {
+        if let Some(b) = w.black.take() {
+            commands.entity(b).despawn();
+        }
+    }
+    if w.uncovering {
+        if active {
+            return;
+        }
+    } else {
+        match w.step(frame, now, busy, waiting) {
+            OpeningStep::Wait => return,
+            OpeningStep::Cover => {
+                if !w.covered {
+                    w.covered = true;
+                    info!("intro: {waiting} pipelines still compiling; the opening waits behind a loading screen");
+                    commands.write_message(CoverRequest { to: None });
+                }
+                return;
+            }
+            OpeningStep::Begin { capped } => {
+                let secs = now - w.since;
+                if capped {
+                    warn!("intro: {waiting} pipelines not ready after {secs:.2} s; the opening goes on without them");
+                    if let Some(l) = loading.as_deref_mut() {
+                        l.pipeline_cap_note = true;
+                    }
+                } else if w.waited {
+                    info!("intro: pipeline gate passed after {secs:.2} s");
+                } else {
+                    info!("intro: pipeline gate passed (none waited for)");
+                }
+                if w.covered {
+                    w.uncovering = true;
+                    commands.write_message(Uncover);
+                    return;
+                }
+            }
+        }
+    }
+    if let Some(b) = w.black.take() {
+        commands.entity(b).despawn();
+    }
+    intro.opening = None;
+    begin_game(&mut paused, &mut next, console.as_deref_mut());
 }
 
 /// The game goes on after a scripted film.
@@ -321,14 +542,15 @@ fn world_free(state: &State<PlayState>, paused: &Paused, loading: &crate::loadin
 
 /// Without the decoder: straight to the opening; scripted films are passed over.
 #[cfg(not(feature = "intro-video"))]
-fn start(mut asked: MessageReader<PlayIntro>, mut intro: ResMut<Intro>, mut paused: ResMut<Paused>, mut next: ResMut<NextState<PlayState>>) {
-    if asked.read().last().is_some() {
+fn start(mut asked: MessageReader<PlayIntro>, mut intro: ResMut<Intro>, mut commands: Commands, real: Res<Time<Real>>) {
+    if let Some(a) = asked.read().last() {
         match &intro.film {
             Some(f) => info!("intro: not built in (cargo feature intro-video); {f} is not played"),
             None => info!("intro: none ({} is empty)", crate::game_start::INTRO_KEY),
         }
         intro.intro_shown = true;
-        begin_game(&mut paused, &mut next);
+        intro.asked_frame = a.asked_frame;
+        hold_opening(&mut intro, &mut commands, real.elapsed_secs_f64());
     }
     for f in std::mem::take(&mut intro.queue) {
         info!("film: {}: not built in (cargo feature intro-video); the game goes on", f.path);
@@ -351,6 +573,10 @@ fn open_film(data: Option<&GameData>, file: &str) -> Result<(std::path::PathBuf,
     Ok((path, d))
 }
 
+/// What [`start`] reads besides the film: the state, the loading screen, the frame and the real clock.
+#[cfg(feature = "intro-video")]
+type StartClock<'w> = (Res<'w, State<PlayState>>, Res<'w, Loading>, Res<'w, bevy::diagnostic::FrameCount>, Res<'w, Time<Real>>);
+
 #[cfg(feature = "intro-video")]
 #[allow(clippy::too_many_arguments)]
 fn start(
@@ -361,23 +587,25 @@ fn start(
     mut commands: Commands,
     mut paused: ResMut<Paused>,
     mut next: ResMut<NextState<PlayState>>,
-    (state, loading): (Res<State<PlayState>>, Res<crate::loading::Loading>),
+    (state, loading, frame, real): StartClock,
 ) {
-    if intro.playing.is_some() {
+    if intro.playing.is_some() || intro.opening.is_some() {
         return;
     }
-    let (film, opened) = if asked.read().last().is_some() {
+    let asked = asked.read().last().copied();
+    let (film, opened) = if let Some(a) = asked {
         intro.intro_shown = true;
+        intro.asked_frame = a.asked_frame;
         let Some(file) = intro.film.clone() else {
             info!("intro: none ({} is empty)", crate::game_start::INTRO_KEY);
-            begin_game(&mut paused, &mut next);
+            hold_opening(&mut intro, &mut commands, real.elapsed_secs_f64());
             return;
         };
         match open_film(data.as_deref(), &file) {
             Ok(x) => (Film::Intro, x),
             Err(e) => {
                 warn!("intro: {file}: {e}");
-                begin_game(&mut paused, &mut next);
+                hold_opening(&mut intro, &mut commands, real.elapsed_secs_f64());
                 return;
             }
         }
@@ -458,7 +686,13 @@ fn start(
             r.spawn((IntroPicture, ImageNode { image_mode: NodeImageMode::Stretch, ..ImageNode::new(image.clone()) }, Node { position_type: PositionType::Absolute, ..default() }));
         })
         .id();
-    intro.playing = Some(Playing { frames: Mutex::new(rx), shared, image, size: Vec2::new(w as f32, h as f32), frame_secs: frame_us.max(1) as f64 / 1e6, started: None, waiting: None, sound: None, root, film });
+    // The main menu came down in the frame New Game was chosen; the film's black cover
+    // goes up in this one (ordered after the menu's choice): 0 when no frame of the world
+    // showed between them (#6233).
+    if let Some(asked) = asked {
+        info!("intro: black cover up {} frame(s) after New Game", frame.0.wrapping_sub(asked.asked_frame));
+    }
+    intro.playing = Some(Playing { frames: Mutex::new(rx), shared, image, size: Vec2::new(w as f32, h as f32), frame_secs: frame_us.max(1) as f64 / 1e6, frame_uploaded: false, started: None, waiting: None, sound: None, root, film });
 }
 
 /// The part of the window a picture of `size` takes when fitted inside it.
@@ -488,6 +722,8 @@ fn play(
     let mouse = mouse.snapshot();
     let skip_after = intro.skip_after;
     let shot_at = intro.shot_at;
+    let party_skip = intro.party_skip;
+    let asked = std::mem::take(&mut intro.skip_asked);
     let Some(p) = intro.playing.as_mut() else { return };
     let now = real.elapsed_secs_f64();
     // The sound starts with the first frame shown, once its format is known.
@@ -530,6 +766,7 @@ fn play(
             let size = img.texture_descriptor.size;
             if px.len() == size.width as usize * size.height as usize * 4 {
                 img.data = Some(px);
+                p.frame_uploaded = true;
             }
         }
     }
@@ -553,13 +790,14 @@ fn play(
     }
     let by_aid = skip_after.is_some_and(|s| elapsed >= f64::from(s));
     // Not the key or click that chose New Game, a moment before.
-    let pressed = elapsed > 0.3 && p.film.skipped_by(&keys, &mouse);
-    let skipped = pressed || by_aid;
+    // In co-op a host's keys press for the party (`crate::coop_skip`), which asks.
+    let pressed = elapsed > 0.3 && !party_skip && p.film.skipped_by(&keys, &mouse);
+    let skipped = pressed || by_aid || asked;
     if !(skipped || (ended && p.waiting.is_none())) {
         return;
     }
     if skipped {
-        info!("{tag}: skipped at {elapsed:.1} s{}", if by_aid { " (test aid NVF_PLAY_TEST_INTRO_SKIP)" } else { "" });
+        info!("{tag}: skipped at {elapsed:.1} s{}", if by_aid { " (test aid NVF_PLAY_TEST_INTRO_SKIP)" } else if asked && !pressed { " (co-op skip)" } else { "" });
     } else {
         info!("{tag}: ended after {elapsed:.1} s");
     }
@@ -576,7 +814,7 @@ fn play(
     let film = intro.playing.take().map(|p| p.film);
     match film {
         Some(Film::Script(_)) => resume_game(&mut paused, &mut next),
-        _ => begin_game(&mut paused, &mut next),
+        _ => hold_opening(&mut intro, &mut commands, now),
     }
 }
 
@@ -590,6 +828,50 @@ mod tests {
         assert!(world_sound_held(true, None), "the pause menu or the intro holds them");
         assert!(world_sound_held(true, Some(false)), "muteAudio 1 holds them");
         assert!(!world_sound_held(true, Some(true)), "muteAudio 0 leaves them playing");
+    }
+
+    #[test]
+    fn the_opening_reads_the_gate_only_once_the_world_has_asked_for_its_pipelines() {
+        let mut w = OpeningWait::new(100, 0.0, None);
+        // Nothing asked yet under the menu: quiet, but too soon after New Game to trust it.
+        for f in 100..100 + OPENING_GATE_FRAMES {
+            assert_eq!(w.step(f, 0.0, false, 0), OpeningStep::Wait, "frame {f}");
+        }
+        assert_eq!(w.step(100 + OPENING_GATE_FRAMES, 0.1, false, 0), OpeningStep::Begin { capped: false }, "compiled under the film: at once");
+    }
+
+    #[test]
+    fn pipelines_still_compiling_hold_the_opening_behind_a_screen_then_it_settles() {
+        let mut w = OpeningWait::new(0, 0.0, None);
+        assert_eq!(w.step(10, 1.0, true, 63), OpeningStep::Cover);
+        assert_eq!(w.step(11, 30.0, true, 20), OpeningStep::Cover, "a slow compile that keeps going is waited for past the cap");
+        assert_eq!(w.step(12, 40.0, false, 0), OpeningStep::Wait, "settles first");
+        assert_eq!(w.step(12 + SETTLE_FRAMES, 40.0 + SETTLE_SECS * 0.5, false, 0), OpeningStep::Wait);
+        assert_eq!(w.step(12 + SETTLE_FRAMES, 40.0 + SETTLE_SECS, false, 0), OpeningStep::Begin { capped: false });
+        // One asked late during the settle starts it again.
+        let mut w = OpeningWait::new(0, 0.0, None);
+        w.step(10, 1.0, true, 5);
+        w.step(11, 2.0, false, 0);
+        assert_eq!(w.step(12, 2.1, true, 1), OpeningStep::Cover);
+        assert_eq!(w.step(20, 2.2, false, 0), OpeningStep::Wait);
+    }
+
+    #[test]
+    fn the_opening_never_hangs_on_pipelines_that_do_not_come() {
+        let mut w = OpeningWait::new(0, 0.0, None);
+        assert_eq!(w.step(10, 1.0, true, 3), OpeningStep::Cover);
+        assert_eq!(w.step(11, 1.0 + OPENING_STALL_SECS - 0.1, true, 3), OpeningStep::Cover);
+        assert_eq!(w.step(12, 1.0 + OPENING_STALL_SECS, true, 3), OpeningStep::Begin { capped: true }, "no progress for the cap");
+        // Progress all along still ends at the screen's timeout.
+        let mut w = OpeningWait::new(0, 0.0, None);
+        let mut n = 10_000;
+        let mut t = 1.0;
+        while t < TIMEOUT_SECS {
+            assert_eq!(w.step(10, t, true, n), OpeningStep::Cover);
+            n -= 1;
+            t += 1.0;
+        }
+        assert_eq!(w.step(10, TIMEOUT_SECS, true, n), OpeningStep::Begin { capped: true });
     }
 
     #[test]
@@ -622,4 +904,34 @@ mod tests {
         assert!(!unattended.ask(film("video\\other.bik")));
         assert!(unattended.queue.is_empty());
     }
+    #[test]
+    fn android_intro_readiness_requires_a_valid_frame_applied_to_the_live_image() {
+        use bevy::{asset::RenderAssetUsages, render::render_resource::{Extent3d, TextureDimension, TextureFormat}};
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, bevy::input::InputPlugin, bevy::state::app::StatesPlugin))
+            .init_state::<PlayState>().init_resource::<Paused>()
+            .init_resource::<Assets<Image>>().init_resource::<Assets<IntroSound>>()
+            .add_systems(Update, play);
+        let image = app.world_mut().resource_mut::<Assets<Image>>().add(Image::new_fill(
+            Extent3d { width: 1, height: 1, depth_or_array_layers: 1 }, TextureDimension::D2,
+            &[0, 0, 0, 255], TextureFormat::Rgba8UnormSrgb,
+            RenderAssetUsages::MAIN_WORLD | RenderAssetUsages::RENDER_WORLD));
+        let (tx, rx) = std::sync::mpsc::sync_channel(4);
+        let root = app.world_mut().spawn_empty().id();
+        app.insert_resource(Intro { playing: Some(Playing {
+            frames: Mutex::new(rx), shared: Arc::new(Shared { sound: Mutex::new(VecDeque::new()),
+                format: Mutex::new(None), stop: AtomicBool::new(false), done: AtomicBool::new(false) }),
+            image: image.clone(), size: Vec2::ONE, frame_secs: 1.0, frame_uploaded: false,
+            started: None, waiting: None, sound: None, root, film: Film::Intro,
+        }), ..default() });
+        app.update();
+        assert!(app.world().resource::<Intro>().is_playing());
+        assert!(!app.world().resource::<Intro>().frame_ready(), "starting decoder/black placeholder never admits reveal");
+        tx.send((0, vec![1, 2, 3])).unwrap(); app.update();
+        assert!(!app.world().resource::<Intro>().frame_ready(), "malformed frame is not content evidence");
+        tx.send((0, vec![11, 22, 33, 255])).unwrap(); app.update();
+        assert!(app.world().resource::<Intro>().frame_ready());
+        assert_eq!(app.world().resource::<Assets<Image>>().get(&image).unwrap().data.as_deref(), Some([11, 22, 33, 255].as_slice()));
+    }
+
 }

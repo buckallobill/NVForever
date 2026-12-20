@@ -37,6 +37,10 @@
 //! - **Terrain anti-tiling** (`terrain-anti-tiling`, off in both presets, likewise): the
 //!   landscape textures are read at a few offset places hashed from the world and blended,
 //!   so their repeat no longer shows as a grid (terrain.rs "Anti-tiling", #2551).
+//! - **Terrain parallax** (`terrain-parallax`, off in both presets, likewise until its cost
+//!   is measured; it needs Authored materials): the landscape's texture layers whose
+//!   texture pack gives a height map (`_p`) show relief near the camera (terrain.rs
+//!   "Parallax", #3322).
 //! - **Cloud shadows** (`cloud-shadows`, off in both presets: #2670 asked for it "in
 //!   `enhanced`", a row the menu overhaul removed, and its strength is not calibrated yet):
 //!   the weather's cloud layers darken the sun's direct light where their shadow falls
@@ -53,6 +57,22 @@
 //! - **Desert haze** (`desert-haze`, off in every preset): a thin dust haze added to the
 //!   weather's own distance fog, thicker with distance and toward the ground, warmer toward
 //!   the sun, as far as the weather's fog leaves room for it (haze.rs, #2675).
+//! - **Volumetric clouds** (`volumetric-clouds`, a prototype, off in every preset): the
+//!   weather's cloud layers drawn as a lit slab of cloud above the world, its cover the one
+//!   Cloud shadows composes (volumetric_clouds.rs, #2991).
+//! - **Volumetric light** (`volumetric-light`, a prototype, off in every preset): the sun's
+//!   light in the air, rays and a glow toward a low sun from a froxel grid
+//!   (medium_air*.rs, #3032 stage 3); its strength is a slider of its own
+//!   (medium_air_demand.rs `AirStrengthSetting`, not part of this resource). Sun shafts
+//!   yield to it while it draws (shafts.rs).
+//! - **Aerial perspective** (`aerial-perspective`, off in every preset): far scenery takes on
+//!   the weather's sky colours with distance, per colour channel and toward the sun, inside the
+//!   weather's own fog (aerial.rs, #2993).
+//! - **Night sky detail** (`night-sky-detail`, off in every preset): the stars twinkle, the
+//!   moon has a glow and the clouds take its light, from the weather's own colours and fog
+//!   (night_sky.rs, #2995).
+//! - **Distant lights** (`distant-lights`, off in both presets): at night, placed lights in
+//!   the cells beyond the loaded ones show as small glows (distant_lights.rs, #3013).
 //!
 //! Another switch is off in both looks and not part of `enhanced`: **Blend meshes into
 //! ground** (`mesh-terrain-blend`, `mesh_terrain_blend.rs`), outdoor roads, rocks and
@@ -202,6 +222,9 @@ pub struct Graphics {
     /// Anti-tiling of the landscape textures (terrain.rs "Anti-tiling"; off in both
     /// presets) [design, #2551].
     pub terrain_anti_tiling: bool,
+    /// Parallax from authored height maps on the landscape's folded texture layers
+    /// (terrain.rs "Parallax"; off in both presets) [design, #3322].
+    pub terrain_parallax: bool,
     /// The weather's clouds shade the sun (cloud_shadows.rs; off in both presets)
     /// [design, #2670].
     pub cloud_shadows: bool,
@@ -212,12 +235,34 @@ pub struct Graphics {
     pub heat_haze: bool,
     /// A dust haze in the weather's fog (haze.rs; off in every preset) [design, #2675].
     pub desert_haze: bool,
+    /// The weather's clouds as a lit volume (volumetric_clouds.rs; a prototype, off in every
+    /// preset) [design, #2991].
+    pub volumetric_clouds: bool,
+    /// Its level while it is on (the Volumetric clouds row's Performance, Normal or High;
+    /// `volumetric_clouds.rs` `CloudLevel`): Normal in every preset [design, 2026-11-23].
+    pub volumetric_clouds_level: crate::volumetric_clouds::CloudLevel,
     /// Surfaces whose diffuse has an authored PBR set under `textures\pbr\` are shaded from
     /// it (#2981, docs/spec-notes/pbr-materials.md; on in both looks: a texture pack's maps
     /// are assets, as a diffuse replacer is). Read once at the start (nvf_assets
     /// `authored::set_enabled`, main.rs); this field is the settings row's value for the
     /// next start.
     pub authored_materials: bool,
+    /// Authored materials reflect the sky or the room around them (#2981 reflections,
+    /// reflection_sky.rs; docs/spec-notes/pbr-materials.md "Reflections on authored
+    /// materials"; on in both looks: without a pack, or with Authored materials off, nothing
+    /// changes): the row's Sky and room or Scene, not Off ([`Reflections`]). Read once at the
+    /// start (nvf_assets `reflection_cube::set_enabled`, main.rs); this field is the settings
+    /// row's value for the next start.
+    pub authored_reflections: bool,
+    /// The same row's Scene: the world camera's reflection cube is captured from the scene
+    /// around it instead of the synthetic sky and room (scene_cube.rs, #6035;
+    /// docs/spec-notes/pbr-materials.md "The captured scene"; off in both looks: an addition
+    /// of our own, and it costs a camera). Counts only with `authored_reflections`
+    /// ([`Graphics::reflections`]); the row's Off clears it ([`Graphics::set_reflections`]).
+    pub scene_reflections: bool,
+    /// Glows of placed lights beyond the loaded cells at night (distant_lights.rs; off in
+    /// both presets) [design, #3013].
+    pub distant_lights: bool,
     /// Full models of static scenery in the cells beyond the loaded ones, draw-only
     /// (full_detail.rs; 7 x 7 in `enhanced`, off in vanilla) [design, #2701; maintainer
     /// decision 2026-11-21 on #3048].
@@ -226,15 +271,87 @@ pub struct Graphics {
     /// models by size, beyond the loaded cells and the ring, draw-only (distant_objects.rs;
     /// off in both presets) [design, #3014].
     pub distant_objects: crate::distant_objects::DistantObjects,
+    /// Far scenery takes on the sky's colours in the weather's fog (aerial.rs; off in every
+    /// preset) [design, #2993].
+    pub aerial_perspective: bool,
+    /// Twinkling stars, a moon glow and moonlit clouds (night_sky.rs; off in every preset)
+    /// [design, #2995].
+    pub night_sky_detail: bool,
+    /// Physical PBR lighting (graphics-enhanced.md §3.25; off in both presets, fixed at the
+    /// start: nvf_assets `authored::set_physical_pbr`) [design, #3827].
+    pub physical_pbr: bool,
+    /// Skin, eyes, hair and foliage scattering (graphics-enhanced.md §3.26; needs
+    /// `physical_pbr`; fixed at the start: nvf_assets `authored::set_sss_enabled`) [design, #1503].
+    pub subsurface_scattering: bool,
+    /// One bounce of screen-space indirect light (ssgi.rs; off in both presets; a live
+    /// switch; `NVF_SSGI=1`/`0`/`debug` overrides it in a build with the developer aids)
+    /// [design, #3827].
+    pub ssgi: bool,
+    /// Screen-space reflections on authored materials (surface_buffer/reflect.rs; off in every
+    /// preset, fixed at the start, the row on with a reflection cube puts the thin surface buffer
+    /// on and keeps the world view HDR) [design, #6151].
+    pub screen_space_reflections: bool,
+    /// The sun's light in the air (medium_air_demand.rs; a prototype, off in every preset)
+    /// [design, #3032 stage 3].
+    pub volumetric_light: bool,
+    /// The ray-traced bounce light (rt_settings.rs; off in every preset, fixed at the start)
+    /// [design, #3009].
+    pub rt_bounce_light: bool,
+    /// Its exterior part (off in every preset, and not turned on with the bounce light: opt-in)
+    /// [design, #3009; owner decision 2026-12-11 on #4992: outdoor bounce light is opt-in].
+    pub rt_bounce_outdoors: bool,
+    /// Its look (Faithful in every preset) [design, #3009].
+    pub rt_bounce_look: crate::rt_settings::Look,
+    /// The ray-traced lamp shadows (off in every preset) [design, #3009].
+    pub rt_lamp_shadows: bool,
 }
 
 /// The settings key of the Authored materials row (#2981).
 pub const AUTHORED_MATERIALS_KEY: &str = "authored-materials";
 
+/// The settings key of the Reflections on authored materials row (#2981).
+pub const AUTHORED_REFLECTIONS_KEY: &str = "authored-reflections";
+
+/// The Reflections on authored materials row's choices (#2981 reflections; #6035, the
+/// roadmap's decision in docs/design/graphics-enhanced.md §8.9: one row with a choice,
+/// not a second row, since one cube fits a view). The INI keeps each by its [`name`]; the
+/// row's older on/off still loads, on as Sky and room (its behaviour then) and off as Off.
+///
+/// [`name`]: Reflections::name
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reflections {
+    /// No cube, metallic held at 0.
+    Off,
+    /// The synthetic cube: the sky outdoors, the lit room box indoors (reflection_sky.rs).
+    SkyAndRoom,
+    /// The cube captured from the scene (scene_cube.rs).
+    Scene,
+}
+
+impl Reflections {
+    /// The row's choices in its order.
+    pub const ALL: [Reflections; 3] = [Reflections::Off, Reflections::SkyAndRoom, Reflections::Scene];
+
+    /// The choice's name, as the page lists it and the INI keeps it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Reflections::Off => "Off",
+            Reflections::SkyAndRoom => "Sky and room",
+            Reflections::Scene => "Scene",
+        }
+    }
+
+    /// The choice of this name, in any case; `None` otherwise.
+    pub fn of_name(text: &str) -> Option<Reflections> {
+        let t = text.trim();
+        Reflections::ALL.into_iter().find(|r| r.name().eq_ignore_ascii_case(t))
+    }
+}
+
 /// The keys of `--graphics-only`: the settings page's switches and the anti-aliasing,
-/// shadow-filter, full-detail and distant-object choices that are not vanilla's, in the
-/// order of [`Graphics::describe`].
-pub const KEYS: [&str; 24] = [
+/// shadow-filter, full-detail, distant-object, cloud-level, reflection and bounce-look choices
+/// that are not vanilla's, in the order of [`Graphics::describe`].
+pub const KEYS: [&str; 42] = [
     "ambient-occlusion",
     "fine-shadows",
     "bloom",
@@ -251,6 +368,7 @@ pub const KEYS: [&str; 24] = [
     "shadow-filter-temporal",
     "terrain-height-blend",
     "terrain-anti-tiling",
+    "terrain-parallax",
     "cloud-shadows",
     "terrain-shadows",
     "heat-haze",
@@ -259,6 +377,23 @@ pub const KEYS: [&str; 24] = [
     "full-detail-9x9",
     "distant-objects-8",
     "distant-objects-12",
+    "volumetric-clouds",
+    "volumetric-clouds-performance",
+    "volumetric-clouds-high",
+    "volumetric-light",
+    "aerial-perspective",
+    "night-sky-detail",
+    "physical-pbr",
+    "subsurface-scattering",
+    "ssgi",
+    "screen-space-reflections",
+    "distant-lights",
+    "authored-reflections-scene",
+    "rt-bounce-light",
+    "rt-bounce-light-outdoors",
+    "rt-bounce-look-softer",
+    "rt-bounce-look-pronounced",
+    "rt-lamp-shadows",
 ];
 
 impl Graphics {
@@ -297,7 +432,7 @@ impl Graphics {
             light_shafts: on,
             water_reflections: on,
             water_effects: on,
-            water_mirror: true,
+            water_mirror: default_water_mirror_for(cfg!(target_os = "android")),
             shadow_filter: ShadowFilteringMethod::Gaussian,
             // Off in both looks, so `enhanced` (quality.rs `enhanced_keys`) leaves it out.
             mesh_terrain_blend: false,
@@ -306,6 +441,9 @@ impl Graphics {
             terrain_height_blend: false,
             // The same for anti-tiling [design, #2551].
             terrain_anti_tiling: false,
+            // The same for terrain parallax, whose cost is still to measure [design, #3322;
+            // the maintainer's call].
+            terrain_parallax: false,
             // The same for cloud shadows, whose strength is still to calibrate [design,
             // #2670; the issue's "in enhanced" names a row the overhaul removed].
             cloud_shadows: false,
@@ -316,8 +454,18 @@ impl Graphics {
             heat_haze: false,
             // Off in every preset: an addition of our own [design, #2675].
             desert_haze: false,
+            // Off in every preset: a prototype of our own [design, #2991].
+            volumetric_clouds: false,
+            volumetric_clouds_level: crate::volumetric_clouds::CloudLevel::Normal,
             // On in both looks [design, #2981]: without a pack nothing changes.
             authored_materials: true,
+            // On in both looks [design, #2981]: without a pack nothing reflects.
+            authored_reflections: true,
+            // Off in both looks: an addition of our own that draws the scene again [design,
+            // #6035 asks the maintainer].
+            scene_reflections: false,
+            // Off in both looks: an addition of our own [design, #3013].
+            distant_lights: false,
             // An addition of our own for machines with GPU headroom: the 7 x 7 ring in
             // `enhanced`, off in vanilla [design, #2701; maintainer decision 2026-11-21 on
             // #3048].
@@ -325,10 +473,48 @@ impl Graphics {
             // Off in both looks: an addition of our own; whether `enhanced` turns it on is
             // the maintainer's call [design, #3014].
             distant_objects: crate::distant_objects::DistantObjects::Off,
+            // Off in every preset: an addition of our own [design, #2993].
+            aerial_perspective: false,
+            // Off in every preset: an addition of our own [design, #2995].
+            night_sky_detail: false,
+            physical_pbr: false,
+            subsurface_scattering: false,
+            ssgi: false,
+            // Off in every preset: an experiment of our own [design, #6151; the fork owner's
+            // decision, 2026-12-12].
+            screen_space_reflections: false,
+            // Off in every preset: a prototype of our own [design, #3032 stage 3].
+            volumetric_light: false,
+            // Off in every preset: additions of our own that need ray tracing [design, #3009].
+            // The outdoors row too, and turning the bounce light on leaves it off until the
+            // player turns it on [owner decision 2026-12-11 on #4992: outdoor bounce light is
+            // opt-in].
+            rt_bounce_light: false,
+            rt_bounce_outdoors: false,
+            rt_bounce_look: crate::rt_settings::Look::Faithful,
+            rt_lamp_shadows: false,
         }
     }
 
-    /// The switch with this settings key.
+    /// The Reflections on authored materials row's choice (#6035).
+    pub fn reflections(&self) -> Reflections {
+        match (self.authored_reflections, self.scene_reflections) {
+            (false, _) => Reflections::Off,
+            (true, false) => Reflections::SkyAndRoom,
+            (true, true) => Reflections::Scene,
+        }
+    }
+
+    /// Take the Reflections on authored materials row's choice: Off clears Scene too, so
+    /// `scene_reflections` is never left on without the row.
+    pub fn set_reflections(&mut self, r: Reflections) {
+        self.authored_reflections = r != Reflections::Off;
+        self.scene_reflections = r == Reflections::Scene;
+    }
+
+    /// The switch with this settings key. Not `authored-reflections`: that row is a list of
+    /// three choices since #6035, taken only through [`Graphics::set_reflections`], so a bare
+    /// `bool` written here can never leave `scene_reflections` on without the row.
     pub fn switch(&mut self, key: &str) -> Option<&mut bool> {
         Some(match key {
             "ambient-occlusion" => &mut self.ambient_occlusion,
@@ -346,18 +532,32 @@ impl Graphics {
             "mesh-terrain-blend" => &mut self.mesh_terrain_blend,
             "terrain-height-blend" => &mut self.terrain_height_blend,
             "terrain-anti-tiling" => &mut self.terrain_anti_tiling,
+            "terrain-parallax" => &mut self.terrain_parallax,
             "cloud-shadows" => &mut self.cloud_shadows,
             "terrain-shadows" => &mut self.terrain_shadows,
             "heat-haze" => &mut self.heat_haze,
             "desert-haze" => &mut self.desert_haze,
+            "volumetric-clouds" => &mut self.volumetric_clouds,
+            "aerial-perspective" => &mut self.aerial_perspective,
+            "night-sky-detail" => &mut self.night_sky_detail,
+            "physical-pbr" => &mut self.physical_pbr,
+            "subsurface-scattering" => &mut self.subsurface_scattering,
+            "ssgi" => &mut self.ssgi,
+            crate::surface_buffer::reflect::KEY => &mut self.screen_space_reflections,
             AUTHORED_MATERIALS_KEY => &mut self.authored_materials,
+            "distant-lights" => &mut self.distant_lights,
+            "volumetric-light" => &mut self.volumetric_light,
+            crate::rt_settings::BOUNCE_KEY => &mut self.rt_bounce_light,
+            crate::rt_settings::OUTDOORS_KEY => &mut self.rt_bounce_outdoors,
+            crate::rt_settings::LAMP_SHADOWS_KEY => &mut self.rt_lamp_shadows,
             _ => return None,
         })
     }
 
     /// Exactly the improvements named ([`KEYS`]) on (`--graphics-only`); of the
-    /// anti-aliasings, of the shadow filters, of the full-detail sizes and of the
-    /// distant-object reaches the last named wins.
+    /// anti-aliasings, of the shadow filters, of the full-detail sizes, of the
+    /// distant-object reaches, of the clouds' levels and of the reflections' choices the
+    /// last named wins.
     pub fn only(keys: &[String]) -> Result<Self, String> {
         let mut g = Graphics::preset(Preset::Vanilla);
         for k in keys.iter().map(|k| k.trim()).filter(|k| !k.is_empty()) {
@@ -371,14 +571,33 @@ impl Graphics {
                 "full-detail-9x9" => g.full_detail = crate::full_detail::FullDetail::Nine,
                 "distant-objects-8" => g.distant_objects = crate::distant_objects::DistantObjects::Eight,
                 "distant-objects-12" => g.distant_objects = crate::distant_objects::DistantObjects::Twelve,
+                // The switch alone is Normal, as an INI written while the row was a switch.
+                "volumetric-clouds" | "volumetric-clouds-performance" | "volumetric-clouds-high" => {
+                    use crate::volumetric_clouds::CloudLevel;
+                    g.volumetric_clouds = true;
+                    g.volumetric_clouds_level = match k {
+                        "volumetric-clouds-performance" => CloudLevel::Performance,
+                        "volumetric-clouds-high" => CloudLevel::High,
+                        _ => CloudLevel::Normal,
+                    };
+                }
                 "no-glow" => g.glow = false,
                 "no-eye-adaptation" => g.eye_adaptation = false,
                 "no-neon-glow" => g.neon_glow = false,
                 "no-water-mirror" => g.water_mirror = false,
                 "no-authored-materials" => g.authored_materials = false,
+                // The Reflections on authored materials row's three choices (#6035); the
+                // last named wins, as of the clouds' levels.
+                "no-authored-reflections" => g.set_reflections(Reflections::Off),
+                AUTHORED_REFLECTIONS_KEY => g.set_reflections(Reflections::SkyAndRoom),
+                "authored-reflections-scene" => g.set_reflections(Reflections::Scene),
+                // Off already (opt-in since 2026-12-11); still taken, so older command lines run.
+                "no-rt-bounce-light-outdoors" => g.rt_bounce_outdoors = false,
+                "rt-bounce-look-softer" => g.rt_bounce_look = crate::rt_settings::Look::Softer,
+                "rt-bounce-look-pronounced" => g.rt_bounce_look = crate::rt_settings::Look::Pronounced,
                 _ => match g.switch(k) {
                     Some(on) => *on = true,
-                    None => return Err(format!("--graphics-only {k}: expected one of {}, no-glow, no-eye-adaptation, no-neon-glow, no-water-mirror, no-authored-materials", KEYS.join(", "))),
+                    None => return Err(format!("--graphics-only {k}: expected one of {}, no-glow, no-eye-adaptation, no-neon-glow, no-water-mirror, no-authored-materials, no-authored-reflections, no-rt-bounce-light-outdoors", KEYS.join(", "))),
                 },
             }
         }
@@ -392,7 +611,7 @@ impl Graphics {
             (self.fine_shadows, "longer shadows"),
             (self.bloom, "bloom"),
             (self.glow, "light glow"),
-            (self.glow && !self.eye_adaptation, "no eye adaptation"),
+            ((self.glow || self.physical_pbr) && !self.eye_adaptation, "no eye adaptation"),
             (self.glow && !self.neon_glow, "no neon glow"),
             (self.sharpen, "sharpening"),
             (self.anisotropic, "16x anisotropic filtering"),
@@ -408,18 +627,40 @@ impl Graphics {
             (self.shadow_filter == ShadowFilteringMethod::Temporal, "temporal shadow filtering"),
             (self.terrain_height_blend, "terrain height blending"),
             (self.terrain_anti_tiling, "terrain anti-tiling"),
+            (self.terrain_parallax, "terrain parallax"),
             (self.cloud_shadows, "cloud shadows"),
             (self.terrain_shadows, "terrain shadows"),
             (self.heat_haze, "heat haze"),
             (self.desert_haze, "desert haze"),
             (!self.authored_materials, "no authored materials"),
+            (!self.authored_reflections, "no authored reflections"),
+            (self.reflections() == Reflections::Scene, "scene reflections"),
             (self.full_detail != crate::full_detail::FullDetail::Off, self.full_detail.describe()),
             (self.distant_objects != crate::distant_objects::DistantObjects::Off, self.distant_objects.describe()),
+            (self.volumetric_clouds, "volumetric clouds"),
+            (self.volumetric_light, "volumetric light"),
+            (self.aerial_perspective, "aerial perspective"),
+            (self.night_sky_detail, "night sky detail"),
+            (self.physical_pbr, "physical PBR lighting"),
+            // The effect needs Physical lighting (main.rs logs it off without it), so the
+            // line names it only when that is on (#8524).
+            (self.subsurface_scattering && self.physical_pbr, "subsurface scattering"),
+            (self.ssgi, "screen-space global illumination"),
+            (self.screen_space_reflections, "screen-space reflections on authored materials"),
+            (self.distant_lights, "distant lights"),
+            (self.rt_bounce_light, "ray-traced bounce light"),
+            (self.rt_bounce_light && self.rt_bounce_outdoors, "ray-traced bounce light outdoors"),
+            // The look and the lamp shadows need the bounce light (rt_settings.rs `Choice::any`).
+            (self.rt_bounce_light && self.rt_bounce_look != crate::rt_settings::Look::Faithful, self.rt_bounce_look.describe()),
+            (self.rt_bounce_light && self.rt_lamp_shadows, "ray-traced lamp shadows"),
         ];
         let mut on: Vec<&str> = names.iter().filter(|(on, _)| *on).map(|(_, n)| *n).collect();
         if self.fsr().is_some() {
             on.retain(|n| !matches!(*n, "FXAA" | "SMAA" | "temporal anti-aliasing"));
             on.push("FSR 3.1 upscaling");
+        } else if self.upscaler.metalfx().is_some() {
+            on.retain(|n| !matches!(*n, "FXAA" | "SMAA" | "temporal anti-aliasing"));
+            on.push("MetalFX upscaling");
         } else if self.upscaler.is_dlss() {
             on.retain(|n| !matches!(*n, "FXAA" | "SMAA" | "temporal anti-aliasing"));
             on.push("DLSS upscaling");
@@ -441,7 +682,21 @@ impl Graphics {
 /// observed 2026-11-16 with the cascades of that time: 0.2-0.3 ms a frame at Goodsprings,
 /// RTX 5070 Ti, 2560 × 1440 (docs/design/frame-rate-audit.md §12)], and the sun's Quality
 /// cascades are laid out for the side chosen (sky.rs `shadow_cascade_layout`).
-const SHADOW_MAP: usize = 2048;
+const SHADOW_MAP: usize = if cfg!(target_os = "android") { 1024 } else { 2048 };
+
+/// Default sun shadow map side per target platform: `1024` on Android (~20 MiB for 5
+/// depth layers instead of ~80.3 MiB at `2048`), keeping Desktop at `2048` [design, #7981].
+#[cfg_attr(not(test), allow(dead_code))]
+fn default_shadow_map_for(is_android: bool) -> usize {
+    if is_android { 1024 } else { 2048 }
+}
+
+/// Default planar water mirror pass per platform: enabled on Desktop, disabled by default
+/// on Android so water keeps hardware TBDR Early-Z without binding the fragment SSBO
+/// visibility counter [design, #7983].
+fn default_water_mirror_for(is_android: bool) -> bool {
+    !is_android
+}
 
 /// The settings page's Shadow resolution choices, in its order: the side of
 /// `DirectionalLightShadowMap`, [`SHADOW_MAP`] first [engineering choice, #2843]. Bevy
@@ -454,13 +709,45 @@ const SHADOW_MAP: usize = 2048;
 /// on Quality by day in first person, four sun cascades and the arms' one, about 240 MiB more; on Performance
 /// (three, no arms shade light) about 144 MiB more; with the flashlight on 48 MiB more
 /// again, and its shadow pass draws 4096² too. Not measured.
+#[cfg(target_os = "android")]
+pub const SHADOW_RESOLUTIONS: [(&str, usize); 2] = [("1024", 1024), ("2048", 2048)];
+#[cfg(not(target_os = "android"))]
 pub const SHADOW_RESOLUTIONS: [(&str, usize); 2] = [("2048", 2048), ("4096", 4096)];
 
 /// The Shadow resolution row's choice now (an index into [`SHADOW_RESOLUTIONS`]; a side
 /// not among them reads as the first).
 pub fn shadow_resolution_choice(world: &World) -> usize {
-    let side = crate::sky::map_side(world.get_resource::<DirectionalLightShadowMap>());
+    let side = chosen_map_side(world);
     SHADOW_RESOLUTIONS.iter().position(|&(_, s)| s == side).unwrap_or(0)
+}
+
+/// The side the Shadow resolution row chose, kept apart from the maps' side in use while
+/// the split profile draws them one step smaller ([`split_map_side`]), so the row and the
+/// INI keep the player's choice.
+#[derive(Resource, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ChosenShadowMap(pub usize);
+
+/// The least side the split profile draws the shadow maps at [design].
+pub const SPLIT_MAP_FLOOR: usize = 1024;
+
+/// The split profile's shadow maps (one resolution step down): half the chosen side (4096 -> 2048, 2048 -> 1024), not under
+/// [`SPLIT_MAP_FLOOR`]. A 1024² layer takes 4 MiB against 16 MiB at 2048² (by
+/// arithmetic, 32-bit depth), and its shadow passes draw a quarter of the texels.
+pub fn split_map_side(side: usize) -> usize {
+    (side / 2).max(SPLIT_MAP_FLOOR).min(side)
+}
+
+/// The side the row chose: [`ChosenShadowMap`], or the maps' side before any choice.
+fn chosen_map_side(world: &World) -> usize {
+    world.get_resource::<ChosenShadowMap>().map_or_else(|| crate::sky::map_side(world.get_resource::<DirectionalLightShadowMap>()), |c| c.0)
+}
+
+/// The maps' side for the chosen side and the split profile (on or off) from now: the
+/// chosen side, or [`split_map_side`] of it while split (draw_distance.rs `set_split`).
+pub fn apply_shadow_map(world: &mut World, split: bool) {
+    let chosen = chosen_map_side(world);
+    world.insert_resource(ChosenShadowMap(chosen));
+    put_map_side(world, if split { split_map_side(chosen) } else { chosen });
 }
 
 /// Choose Shadow resolution `i` of [`SHADOW_RESOLUTIONS`]: the maps change size now, and
@@ -473,6 +760,14 @@ pub fn shadow_resolution_choice(world: &World) -> usize {
 /// resource is written only when the side changes.
 pub fn set_shadow_resolution_choice(world: &mut World, i: usize) {
     let side = SHADOW_RESOLUTIONS[i.min(SHADOW_RESOLUTIONS.len() - 1)].1;
+    world.insert_resource(ChosenShadowMap(side));
+    let split = world.get_resource::<crate::draw_distance::DrawDistances>().is_some_and(|d| d.split);
+    put_map_side(world, if split { split_map_side(side) } else { side });
+}
+
+/// The maps take `side` now, with the cascades laid out for it on the sun at once
+/// ([`set_shadow_resolution_choice`]).
+fn put_map_side(world: &mut World, side: usize) {
     let mut map = world.get_resource_or_insert_with(|| DirectionalLightShadowMap { size: SHADOW_MAP });
     if map.size == side {
         return;
@@ -498,9 +793,78 @@ pub(crate) fn log_shadow_map(map: Option<Res<DirectionalLightShadowMap>>) {
 pub const FINE_SHADOW_REACH: f32 = 1.5;
 
 /// The multisampling of the main view: `--msaa`, then the settings page's anti-aliasing
-/// choice; used while [`Graphics::screen_aa`] is off.
+/// choice; used while [`Graphics::screen_aa`] is off. A count the device does not offer
+/// is lowered when the setting is written ([`supported_samples`]) and the row's choices
+/// leave it out ([`aa_choice_names`]), so the view never asks for a count its formats
+/// cannot take (#7298).
 #[derive(Resource, Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MsaaSetting(pub Msaa);
+
+/// The formats the main view's multisampled targets are created in, which a sample count
+/// must be supported on: the colour (`Rgba8UnormSrgb`, or `Rgba16Float` while the view is
+/// HDR — glow, an upscaler, HDR output, physical lighting) and the depth (`Depth32Float`,
+/// Bevy's `CORE_3D_DEPTH_FORMAT`). The log of #7298 names the first two targets that
+/// failed: `main_texture_sampled` in `Rgba8UnormSrgb` and `view_depth_texture` in
+/// `Depth32Float`.
+pub const VIEW_SAMPLE_FORMATS: [bevy::render::render_resource::TextureFormat; 3] = [
+    bevy::render::render_resource::TextureFormat::Rgba8UnormSrgb,
+    bevy::render::render_resource::TextureFormat::Rgba16Float,
+    bevy::render::render_resource::TextureFormat::Depth32Float,
+];
+
+/// Which sample counts the adapter allows for [`VIEW_SAMPLE_FORMATS`] (#7298): the WebGPU
+/// spec guarantees only 1 and 4 samples for these formats, so 2 and 8 are the adapter's
+/// to give. Bevy requests `TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES` by default
+/// (`WgpuSettings::features`), so the adapter's own list is what texture creation checks.
+#[derive(Resource, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MsaaSupport(u32);
+
+impl MsaaSupport {
+    /// Every count offered (1, 2, 4 and 8): what stands in without an adapter (unit tests
+    /// with no renderer).
+    pub const ALL: MsaaSupport = MsaaSupport(1 | 2 | 4 | 8);
+
+    /// Whether `samples` is supported.
+    pub fn supports(self, samples: u32) -> bool {
+        samples == 1 || (self.0 & samples != 0 && samples & (samples - 1) == 0)
+    }
+}
+
+impl Default for MsaaSupport {
+    fn default() -> Self {
+        Self::ALL
+    }
+}
+
+/// The sample counts 2, 4 and 8 the adapter allows for every format in
+/// [`VIEW_SAMPLE_FORMATS`], from what it says of a format's flags.
+pub fn msaa_support(features: impl Fn(bevy::render::render_resource::TextureFormat) -> bevy::render::render_resource::TextureFormatFeatures) -> MsaaSupport {
+    let bits = [2u32, 4, 8]
+        .into_iter()
+        .filter(|&n| VIEW_SAMPLE_FORMATS.iter().all(|&f| features(f).flags.sample_count_supported(n)))
+        .fold(0, |mask, n| mask | n);
+    MsaaSupport(bits)
+}
+
+/// [`msaa_support`] of the adapter in use.
+pub fn adapter_msaa_support(adapter: &bevy::render::renderer::RenderAdapter) -> MsaaSupport {
+    msaa_support(|format| adapter.get_texture_format_features(format))
+}
+
+/// `asked` lowered to the highest count the adapter supports at or below it (off is 1):
+/// the view's targets are never created at a count the adapter does not list (#7298).
+pub fn supported_samples(asked: Msaa, support: MsaaSupport) -> Msaa {
+    [Msaa::Sample8, Msaa::Sample4, Msaa::Sample2, Msaa::Off]
+        .into_iter()
+        .find(|m| m.samples() <= asked.samples() && support.supports(m.samples()))
+        .unwrap_or(Msaa::Off)
+}
+
+/// The adapter's multisampling support as the app holds it; with no adapter recorded
+/// (tests) every count is taken.
+pub fn msaa_support_in(world: &World) -> MsaaSupport {
+    world.get_resource::<MsaaSupport>().copied().unwrap_or_default()
+}
 
 /// The settings page's anti-aliasing choices, in its order: the multisampling levels,
 /// then the anti-aliasing after the picture.
@@ -515,9 +879,9 @@ pub const AA_CHOICES: [(&str, ScreenAa, Msaa); 7] = [
 ];
 
 /// Whether FSR draws now (the effective upscaler, `upscaler::effective`, is FSR): FSR's own
-/// question (frame generation). What every temporal upscaler shares asks
-/// `upscaler::temporal_active`. With DLSS asked for while FSR keeps drawing until a restart,
-/// this stays true.
+/// question. What every temporal upscaler shares asks `upscaler::temporal_active`. With DLSS
+/// asked for while FSR keeps drawing until a restart, this stays true.
+#[cfg(test)]
 pub fn fsr_active(world: &World) -> bool {
     crate::upscaler::effective(world).fsr().is_some()
 }
@@ -529,12 +893,26 @@ pub fn aa_choice(world: &World) -> usize {
     AA_CHOICES.iter().position(|&(_, a, m)| a == aa && (aa != ScreenAa::Off || m == msaa)).unwrap_or(0)
 }
 
+/// The choices the anti-aliasing row shows: [`AA_CHOICES`] without a multisampling count
+/// the adapter does not support for [`VIEW_SAMPLE_FORMATS`] (#7298: a device whose list
+/// is `{1, 4, 8}` is not offered 2x).
+pub fn aa_choice_names(world: &World) -> Vec<String> {
+    let support = msaa_support_in(world);
+    AA_CHOICES.iter().filter(|&&(_, _, m)| support.supports(m.samples())).map(|c| c.0.to_string()).collect()
+}
+
 /// Choose anti-aliasing `i` of [`AA_CHOICES`]: a multisampling level is also the one the
-/// others give back to when chosen away from; the others keep the level.
+/// others give back to when chosen away from; the others keep the level. A level the
+/// adapter does not support is lowered to the nearest it does ([`supported_samples`]) and
+/// said once (#7298).
 pub fn set_aa_choice(world: &mut World, i: usize) {
-    let (_, aa, msaa) = AA_CHOICES[i.min(AA_CHOICES.len() - 1)];
+    let (name, aa, msaa) = AA_CHOICES[i.min(AA_CHOICES.len() - 1)];
     if aa == ScreenAa::Off {
-        world.resource_mut::<MsaaSetting>().0 = msaa;
+        let wanted = supported_samples(msaa, msaa_support_in(world));
+        if wanted != msaa {
+            info!("graphics: multisampling {name} is not supported by this device's view formats; using {}", msaa_name(wanted));
+        }
+        world.resource_mut::<MsaaSetting>().0 = wanted;
     }
     world.resource_mut::<Graphics>().screen_aa = aa;
 }
@@ -562,6 +940,17 @@ fn msaa_name(m: Msaa) -> &'static str {
 /// out of the figures). A set may also change the sun's shadows: `no-sun-shadows`,
 /// `shadow-distance=<units>`, `cascades=<n>` (n cascades in the spacing of before #2843:
 /// [`apply_shadow_step`]), `shadow-thin=<ratio>` (otherwise as at the start).
+///
+/// Each period also logs processor time a frame: `cpu time: main thread <m> ms a frame,
+/// process <p> ms a frame` (Windows; `profile::thread_cpu_secs` of the thread running this
+/// system, `profile::process_cpu_secs`) and `cpu time by thread: main <ms>, render <ms>,
+/// read pool <ms>, compute <ms>, async compute <ms>, io <ms>, pipelines <ms>, other <ms>
+/// ms a frame (<n> threads; <a> new, <g> gone)` (Windows, Linux and Android: every
+/// thread's time summed by its name, `profile::threads_cpu` and `profile::threads_line`;
+/// its `main` is the process's first thread; terrain bake, clouds, physics, scripts, audio
+/// and present are listed before `other` when not zero, the new and gone threads when
+/// any). Both are read at the same moments, the end of each period, and divided by the
+/// same frames; the first period only takes the first reading.
 #[derive(Clone, Default)]
 pub struct FrameTimes {
     pub every: f32,
@@ -643,9 +1032,10 @@ impl Plugin for GraphicsPlugin {
         app.insert_resource(g)
             .insert_resource(MsaaSetting(self.1))
             .insert_resource(DirectionalLightShadowMap { size: SHADOW_MAP })
-            .add_plugins((crate::ssao::SsaoPlugin, crate::post::PostPlugin, crate::taa::TaaPlugin, crate::shafts::ShaftsPlugin, crate::heat_haze::HeatHazePlugin, crate::upscaler::prep::PrepPlugin, crate::fsr::FsrPlugin, crate::dlss::DlssPassPlugin))
+            .add_plugins((crate::ssao::SsaoPlugin, crate::ssgi::SsgiPlugin, crate::post::PostPlugin, crate::taa::TaaPlugin, crate::shafts::ShaftsPlugin, crate::heat_haze::HeatHazePlugin, crate::upscaler::prep::PrepPlugin, crate::fsr::FsrPlugin, crate::dlss::DlssPassPlugin, crate::upscaler::sgsr2::Sgsr2Plugin, crate::upscaler::scale::ScalePlugin))
             .add_systems(Startup, |g: Res<Graphics>| info!("graphics: {}", g.describe()))
             .add_systems(Update, (crate::upscaler::follow_request, apply, sun_shadow_key.pipe(sun_shadow_quality).after(crate::sky::update_sky)).chain())
+            .add_systems(Update, crate::upscaler::announce_missing_files.after(crate::upscaler::follow_request))
             .add_systems(PostUpdate, log_shadow_map.before(bevy::light::SimulationLightSystems::UpdateDirectionalLightCascades));
         if let Some(ft) = self.2.clone().filter(|f| f.every > 0.0) {
             // GPU time per render pass (timestamp queries), logged with the frame time.
@@ -653,9 +1043,30 @@ impl Plugin for GraphicsPlugin {
             // What the player's fixed steps cost, counted while this resource exists and
             // logged with the frame time (`nvf_play::phys_load`).
             app.init_resource::<nvf_play::phys_load::PhysLoad>();
+            // What the GPU API holds, logged with the frame time: every command buffer costs
+            // by how many buffers, textures and bind groups exist, so a count that only grows
+            // over a session slows every frame (the playtest of 2026-11-24: a session an hour
+            // long ran at two thirds of a fresh one's frame rate in the same room).
+            let every = ft.every;
+            if let Some(render_app) = app.get_sub_app_mut(bevy::render::RenderApp) {
+                render_app.add_systems(bevy::render::Render, (move |instance: Res<bevy::render::renderer::RenderInstance>, mut last: Local<Option<std::time::Instant>>| {
+                    let now = std::time::Instant::now();
+                    if last.is_some_and(|l| now.duration_since(l).as_secs_f32() < every) {
+                        return;
+                    }
+                    *last = Some(now);
+                    if let Some(report) = instance.generate_report() {
+                        let h = report.hub_report();
+                        info!(
+                            "gpu resources: {} buffers, {} textures, {} texture views, {} bind groups, {} bind group layouts, {} samplers, {} render pipelines, {} compute pipelines, {} shader modules, {} command buffers",
+                            h.buffers.num_allocated, h.textures.num_allocated, h.texture_views.num_allocated, h.bind_groups.num_allocated, h.bind_group_layouts.num_allocated, h.samplers.num_allocated, h.render_pipelines.num_allocated, h.compute_pipelines.num_allocated, h.shader_modules.num_allocated, h.command_buffers.num_allocated
+                        );
+                    }
+                }).in_set(bevy::render::RenderSystems::Cleanup));
+            }
             // (time in this period, time counted, slowest, frames counted, cycle index)
             #[allow(clippy::type_complexity)]
-            app.add_systems(Update, move |mut commands: Commands, time: Res<Time<Real>>, mut g: ResMut<Graphics>, sky: Res<SkyState>, store: Res<bevy::diagnostic::DiagnosticsStore>, lights: Query<(Option<&Name>, &DirectionalLight, &bevy::camera::visibility::CascadesVisibleEntities)>, views: Query<Option<&Name>, With<Camera>>, mut acc: Local<(f32, f32, f32, u32, usize)>, mut start_shadows: Local<Option<(bool, f32, crate::sky::CascadeLayout, f32)>>, thin: Res<crate::shadow_thin::ShadowThin>, refs: Query<&nvf_play::RefVisual>, mut phys_load: ResMut<nvf_play::phys_load::PhysLoad>| {
+            app.add_systems(Update, move |mut commands: Commands, time: Res<Time<Real>>, mut g: ResMut<Graphics>, sky: Res<SkyState>, store: Res<bevy::diagnostic::DiagnosticsStore>, lights: Query<(Option<&Name>, &DirectionalLight, &bevy::camera::visibility::CascadesVisibleEntities)>, views: Query<Option<&Name>, With<Camera>>, mut acc: Local<(f32, f32, f32, u32, usize)>, mut cpu_at: Local<Option<(f64, f64)>>, mut threads_at: Local<Option<Vec<crate::profile::ThreadCpu>>>, mut start_shadows: Local<Option<(bool, f32, crate::sky::CascadeLayout, f32)>>, thin: Res<crate::shadow_thin::ShadowThin>, refs: Query<&nvf_play::RefVisual>, mut phys_load: ResMut<nvf_play::phys_load::PhysLoad>| {
                 let first = start_shadows.is_none();
                 let start = *start_shadows.get_or_insert((sky.shadows, sky.shadow_distance, sky.shadow_layout, thin.ratio));
                 if first {
@@ -672,6 +1083,25 @@ impl Plugin for GraphicsPlugin {
                 }
                 if acc.0 >= ft.every {
                     info!("frame time: {:.2} ms mean, {:.1} ms slowest over {} frames; graphics: {}; sun shadows {}; sun at heading {:.0}, elevation {:.0}", acc.1 * 1e3 / acc.3.max(1) as f32, acc.2 * 1e3, acc.3, g.describe(), if sky.shadows { format!("to {:.0} in {} cascades", sky.shadow_distance, sky.shadow_layout.count()) } else { "off".into() }, sky.sun_heading(), sky.sun_elevation());
+                    // Processor time a frame over the period: this (the main) thread's and the
+                    // whole process's, which a display's frame cap does not hide as it does
+                    // the frame time.
+                    if let (Some(main), Some(all)) = (crate::profile::thread_cpu_secs(), crate::profile::process_cpu_secs()) {
+                        if let Some((m0, a0)) = cpu_at.replace((main, all)) {
+                            let n = f64::from(acc.3.max(1));
+                            info!("cpu time: main thread {:.2} ms a frame, process {:.2} ms a frame", (main - m0) * 1e3 / n, (all - a0) * 1e3 / n);
+                        }
+                    }
+                    // Where the process's time went: each thread's processor time over the
+                    // same period, summed by the thread's name into groups (render thread,
+                    // read pool, Bevy's pools, ...: `profile::threads_line`). Read only here,
+                    // once a period; no line where the threads cannot be read.
+                    if let Some(now) = crate::profile::threads_cpu() {
+                        if let Some(before) = threads_at.as_deref() {
+                            info!("{}", crate::profile::threads_line(before, &now, acc.3));
+                        }
+                        *threads_at = Some(now);
+                    }
                     // The GPU's time in the passes that cost the most (ms, about the last
                     // second's average).
                     let mut passes: Vec<(String, f64)> = store
@@ -680,13 +1110,20 @@ impl Plugin for GraphicsPlugin {
                         .filter_map(|d| Some((d.path().as_str().trim_start_matches("render/").trim_end_matches("/elapsed_gpu").to_string(), d.average()?)))
                         .collect();
                     passes.sort_by(|a, b| b.1.total_cmp(&a.1));
-                    let total: f64 = passes.iter().filter(|(n, _)| !n.contains('/')).map(|(_, t)| t).sum();
-                    let list: Vec<String> = passes.iter().filter(|(n, _)| !n.contains('/')).take(12).map(|(n, t)| format!("{n} {t:.2}")).collect();
-                    info!("gpu time: {total:.2} ms in all top-level passes; {}", list.join(", "));
+                    let is_real_top = |n: &str| !n.contains('/') && !n.starts_with("enc:") && !n.starts_with("zz:");
+                    let total: f64 = passes.iter().filter(|(n, _)| is_real_top(n)).map(|(_, t)| t).sum();
+                    let list: Vec<String> = passes.iter().filter(|(n, _)| is_real_top(n)).take(12).map(|(n, t)| format!("{n} {t:.2}")).collect();
+                    let wall = passes.iter().find(|(n, _)| n == "zz:frame_gpu_wall").map(|(_, t)| format!(" (wall {t:.2} ms)")).unwrap_or_default();
+                    info!("gpu time: {total:.2} ms{wall} in all top-level passes; {}", list.join(", "));
                     // FSR's parts (fsr.rs sub-spans): AMD's upscaler and NVForever's passes.
                     let fsr: Vec<String> = passes.iter().filter_map(|(n, t)| n.strip_prefix("nvf_fsr_3_1/").map(|part| format!("{part} {t:.3}"))).collect();
                     if !fsr.is_empty() {
                         info!("gpu time in FSR: {}", fsr.join(", "));
+                    }
+                    // The screen-space bounce light's stages (ssgi.rs sub-spans, #5222).
+                    let ssgi: Vec<String> = passes.iter().filter_map(|(n, t)| n.strip_prefix("nvf_ssgi/").map(|part| format!("{part} {t:.3}"))).collect();
+                    if !ssgi.is_empty() {
+                        info!("gpu time in SSGI: {}", ssgi.join(", "));
                     }
                     // The player's fixed steps over the whole period (none logged when no
                     // frame was played).
@@ -747,6 +1184,28 @@ impl Plugin for GraphicsPlugin {
                     }
                 }
             });
+        }
+    }
+
+    /// Read the adapter's sample counts for the view's formats once the renderer has its
+    /// adapter (#7298), and lower a `--msaa 2` (or a saved 2x) the device cannot draw.
+    /// No render app (unit tests): no adapter is recorded and every count stands.
+    fn finish(&self, app: &mut App) {
+        let support = app
+            .get_sub_app(bevy::render::RenderApp)
+            .map(|render| {
+                render
+                    .world()
+                    .get_resource::<bevy::render::renderer::RenderAdapter>()
+                    .map_or(MsaaSupport(0), adapter_msaa_support)
+            })
+            .unwrap_or_default();
+        app.insert_resource(support);
+        let mut setting = app.world_mut().resource_mut::<MsaaSetting>();
+        let drawn = supported_samples(setting.0, support);
+        if drawn != setting.0 {
+            info!("graphics: multisampling {} is not supported by this device's view formats; using {}", msaa_name(setting.0), msaa_name(drawn));
+            setting.0 = drawn;
         }
     }
 }
@@ -913,6 +1372,12 @@ fn sun_shadow_quality(
 /// alpha-tested, multisampling and the other anti-aliasing replaced); FSR's own sharpening and
 /// component follow FSR alone, and DLSS's component DLSS alone
 /// (`upscaler::effective_temporal`).
+/// The render scale `apply` last put on the cameras (its `done` state's last field).
+#[allow(clippy::type_complexity)]
+fn done_scale(done: &Option<(Graphics, Msaa, bool, UpscalerChoice, Vec<Entity>, bool, bool, Option<UVec2>)>) -> Option<UVec2> {
+    done.as_ref().and_then(|d| d.7)
+}
+
 #[allow(clippy::type_complexity, clippy::too_many_arguments)]
 fn apply(
     mut commands: Commands,
@@ -921,46 +1386,87 @@ fn apply(
     fsr_support: Res<crate::fsr::FsrSupport>,
     status: Option<Res<UpscalerStatus>>,
     mut sky: ResMut<SkyState>,
-    cams: Query<(Entity, &Msaa, Option<&FsrUpscaling>, Option<&DlssUpscaling>, Has<crate::taa::TemporalAa>, Has<Fxaa>, Has<Smaa>), With<FlyCam>>,
+    cams: Query<(Entity, &Msaa, Option<&FsrUpscaling>, Option<&DlssUpscaling>, Option<&crate::upscaler::sgsr2::Sgsr2Upscaling>, Option<&crate::upscaler::scale::BilinearUpscaling>, Has<crate::taa::TemporalAa>, Has<Fxaa>, Has<Smaa>), With<FlyCam>>,
     suns: Query<(Entity, &DirectionalLight), With<Sun>>,
     eye: Res<crate::eye_adapt::EyeCurve>,
     cutouts: Option<ResMut<nvf_assets::nif_material::BlendedCutouts>>,
     map: Option<Res<DirectionalLightShadowMap>>,
-    mut done: Local<Option<(Graphics, Msaa, bool, UpscalerChoice, Vec<Entity>)>>,
+    mut done: Local<Option<(Graphics, Msaa, bool, UpscalerChoice, Vec<Entity>, bool, bool, Option<UVec2>)>>,
+    scale_wanted: Option<Res<crate::upscaler::scale::RenderScaleWanted>>,
+    scaled: Query<&crate::upscaler::scale::RenderScale, With<FlyCam>>,
     work: Option<ResMut<crate::quality_probe::Work>>,
+    air: Option<Res<crate::medium_air_demand::AirWanted>>,
 ) {
     let cam_count = cams.iter().count();
     if cam_count == 0 {
         return;
     }
-    let upscaler = crate::upscaler::effective_temporal(g.fsr(), fsr_support.0, status.as_deref());
-    let (fsr, dlss) = (upscaler.fsr(), upscaler.dlss());
-    let temporal = upscaler != UpscalerChoice::Off;
+    let upscaler = crate::upscaler::effective_temporal(g.upscaler, fsr_support.0, status.as_deref());
+    // FSR's preparation and pass draw FSR and MetalFX alike (`metalfx` picks the reconstruction).
+    let (fsr, dlss, sgsr2, metalfx) = (upscaler.fsr_pipeline(), upscaler.dlss(), upscaler.sgsr2(), upscaler.metalfx().is_some());
+    let temporal = upscaler.is_temporal();
+    // The Upscaler row's Bilinear (#2414, upscaler/scale.rs): the plain render scale at the
+    // mode's size. Not temporal: no motion vectors, jitter or history; FXAA and SMAA stay.
+    let bilinear = upscaler.bilinear();
+    // A plain render scale (upscaler/scale.rs, full screen below the display's size on
+    // macOS and Wayland, or with no video mode of that size): only without an upscaler
+    // (temporal or Bilinear), which already draws below the window's size. It needs the
+    // single-sampled HDR view the upscalers' common preparation needs.
+    let asked_scale = scale_wanted.and_then(|w| w.0);
+    let upscaling = upscaler != UpscalerChoice::Off;
+    let scale = asked_scale.filter(|_| !upscaling);
+    // Said when a temporal upscaler takes the render scale's place, since `window_mode`
+    // announced the scale without knowing the upscaler.
+    // (A static: `apply` is at Bevy's limit of system parameters.)
+    static SET_ASIDE: std::sync::Mutex<Option<(UVec2, UpscalerChoice)>> = std::sync::Mutex::new(None);
+    let aside = asked_scale.filter(|_| upscaling).map(|s| (s, upscaler));
+    if let Ok(mut said) = SET_ASIDE.lock() {
+        if *said != aside {
+            if let Some((s, u)) = aside {
+                info!("graphics: render scale {}x{} set aside: {} draws below the window's size instead", s.x, s.y, u.upscaler().name());
+            }
+            *said = aside;
+        }
+    }
+    let single_sampled = temporal || scale.is_some() || bilinear.is_some();
+    // TAA steps aside under the render scale as under an upscaler: its jitter and mip bias
+    // would be the scale's zeros (`scale::policy`), and it would resolve the stretched picture.
+    let taa_on = g.screen_aa == ScreenAa::Taa && !single_sampled;
     // Blended shapes that draw the same as cut-outs (the corn rows) are cut-outs for a
     // temporal upscaler, which needs their depth and motion (nif_material::BlendedCutouts).
     if let Some(mut cutouts) = cutouts {
         cutouts.set_if_neq(nvf_assets::nif_material::BlendedCutouts(temporal));
     }
-    let want_msaa = if g.screen_aa == ScreenAa::Off && !temporal { msaa.0 } else { Msaa::Off };
-    let aa_matches = cams.iter().all(|(_, actual_msaa, actual_fsr, actual_dlss, taa, fxaa, smaa)| {
-        *actual_msaa == want_msaa && actual_fsr.map(|f| f.quality) == fsr && actual_dlss.map(|d| d.quality) == dlss
-            && taa == (g.screen_aa == ScreenAa::Taa && !temporal)
+    let want_msaa = if g.screen_aa == ScreenAa::Off && !single_sampled { msaa.0 } else { Msaa::Off };
+    let aa_matches = cams.iter().all(|(_, actual_msaa, actual_fsr, actual_dlss, actual_sgsr2, actual_bilinear, taa, fxaa, smaa)| {
+        *actual_msaa == want_msaa && actual_fsr.map(|f| (f.quality, f.metalfx)) == fsr.map(|q| (q, metalfx)) && actual_dlss.map(|d| d.quality) == dlss
+            && actual_sgsr2.map(|s| s.0) == sgsr2
+            && actual_bilinear.map(|b| b.0) == bilinear
+            && taa == taa_on
             && fxaa == (g.screen_aa == ScreenAa::Fxaa && !temporal)
             && smaa == (g.screen_aa == ScreenAa::Smaa && !temporal)
-    });
+    }) && (scaled.iter().count() == if scale.is_some() { cam_count } else { 0 })
+        && scaled.iter().all(|s| Some(s.0) == scale);
     let mut entities: Vec<Entity> = cams.iter().map(|c| c.0).chain(suns.iter().map(|s| s.0)).collect();
     entities.sort_unstable();
-    if aa_matches && done.as_ref().is_some_and(|(d, m, supported, effective, previous)| *d == *g && *m == msaa.0 && *supported == fsr_support.0 && *effective == upscaler && *previous == entities) {
+    // The light in the air (medium_air_demand.rs) and live HDR output (hdr.rs) keep the main
+    // view HDR even when glow and upscaling are off; absent (tests, or before its plugin) air
+    // counts as off. Track `hdr` so live Display-page HDR switches re-apply `Hdr` (#5065).
+    let air = air.is_some_and(|a| a.0);
+    let hdr = crate::hdr::on();
+    if aa_matches && done.as_ref().is_some_and(|(d, m, supported, effective, previous, was_air, was_hdr, _)| *d == *g && *m == msaa.0 && *supported == fsr_support.0 && *effective == upscaler && *previous == entities && *was_air == air && *was_hdr == hdr && done_scale(&done) == scale) {
         return;
     }
     let first = done.is_none();
-    let msaa_changed = done.as_ref().is_some_and(|(previous, saved, _, effective, _)| {
-        let previous_effective = if previous.screen_aa == ScreenAa::Off && *effective == UpscalerChoice::Off { *saved } else { Msaa::Off };
+    let msaa_changed = done.as_ref().is_some_and(|(previous, saved, _, effective, .., previous_scale)| {
+        let previous_effective = if previous.screen_aa == ScreenAa::Off && *effective == UpscalerChoice::Off && previous_scale.is_none() { *saved } else { Msaa::Off };
         previous_effective != want_msaa || *saved != msaa.0
     });
-    let fsr_changed = done.as_ref().is_none_or(|(_, _, _, effective, _)| effective.fsr() != fsr);
-    let dlss_changed = done.as_ref().is_none_or(|(_, _, _, effective, _)| effective.dlss() != dlss);
-    *done = Some((*g, msaa.0, fsr_support.0, upscaler, entities));
+    let sgsr2_changed = done.as_ref().is_none_or(|(_, _, _, effective, ..)| effective.sgsr2() != sgsr2);
+    let fsr_changed = done.as_ref().is_none_or(|(_, _, _, effective, ..)| effective.fsr_pipeline() != fsr);
+    let dlss_changed = done.as_ref().is_none_or(|(_, _, _, effective, ..)| effective.dlss() != dlss);
+    let bilinear_changed = done.as_ref().is_none_or(|(_, _, _, effective, ..)| effective.bilinear() != bilinear);
+    *done = Some((*g, msaa.0, fsr_support.0, upscaler, entities, air, hdr, scale));
     if let Some(mut work) = work {
         work.graphics += 1;
     }
@@ -971,11 +1477,15 @@ fn apply(
         } else {
             e.remove::<AmbientOcclusion>();
         }
-        // FSR already runs its own RCAS sharpening; do not sharpen the picture twice.
-        if g.bloom || (g.sharpen && fsr.is_none()) {
-            e.insert(PostEffects::new(g.bloom, g.sharpen && fsr.is_none()));
+        // FSR already runs its own RCAS sharpening; do not sharpen the picture twice. MetalFX
+        // has no sharpening of its own here, so the separate pass runs for it as it does natively
+        // [design].
+        let post_sharpen = g.sharpen && upscaler.fsr().is_none();
+        if g.bloom || post_sharpen {
+            let fx = PostEffects::new_with_hdr_glow(g.bloom, post_sharpen, nvf_assets::authored::physical_pbr() && g.glow);
+            e.insert((fx, crate::post::PostEffectsBase(fx.params)));
         } else {
-            e.remove::<PostEffects>();
+            e.remove::<(PostEffects, crate::post::PostEffectsBase)>();
         }
         // The light glow: an HDR main view (values over 1 kept until the tonemapper) and
         // Bevy's energy-conserving bloom on it, its strength and the bright pass's set
@@ -987,12 +1497,21 @@ fn apply(
         } else {
             e.remove::<(bevy::post_process::bloom::Bloom, bevy::camera::Hdr, crate::post::ImageSpaceGlow)>();
         }
-        if temporal {
+        // HDR output (hdr.rs) keeps the main view in fp16 so its highlights band no more
+        // than the screen's.
+        // The volumetric medium's far buffer is composed in the linear HDR picture before
+        // tonemapping (medium.rs, volumetric_clouds.rs), so its row keeps the view HDR whatever
+        // the glow and the upscaler say [design, #3032 decision 10]; the light in the air of
+        // stage 3 likewise.
+        // Physical lighting works on linear light up to the tonemapper (§3.25).
+        // The screen-space reflections (#6151) read the surface buffer, which HDR views alone get
+        // (surface_buffer.rs `decide`), and add to the picture in linear light.
+        if temporal || g.volumetric_clouds || scale.is_some() || bilinear.is_some() || hdr || air || nvf_assets::authored::physical_pbr() || crate::ssgi::effective_enabled(g.ssgi) || crate::surface_buffer::reflect::running() {
             e.insert(bevy::camera::Hdr);
         }
         // Eye adaptation (eye_adapt.rs) and the bright pass need the HDR view; each has
         // its own switch.
-        if g.glow && g.eye_adaptation {
+        if (g.glow || nvf_assets::authored::physical_pbr()) && g.eye_adaptation {
             e.insert(crate::eye_adapt::auto_exposure(&eye));
         } else {
             e.remove::<bevy::post_process::auto_exposure::AutoExposure>();
@@ -1006,14 +1525,14 @@ fn apply(
         if *cam_msaa != want_msaa {
             e.insert(want_msaa);
         }
-        if g.screen_aa == ScreenAa::Taa && !temporal {
+        if taa_on {
             e.insert(crate::taa::components());
         } else {
             e.remove::<(crate::taa::TemporalAa, TemporalJitter, MipBias)>();
         }
         if let Some(quality) = fsr {
             e.insert((
-                FsrUpscaling { quality, sharpness: if g.sharpen { 0.2 } else { 0.0 } },
+                FsrUpscaling { quality, sharpness: if g.sharpen && !metalfx { 0.2 } else { 0.0 }, metalfx },
                 bevy::core_pipeline::prepass::DepthPrepass,
                 bevy::core_pipeline::prepass::MotionVectorPrepass,
                 TemporalJitter::default(),
@@ -1033,8 +1552,33 @@ fn apply(
         } else {
             e.remove::<DlssUpscaling>();
         }
+        if let Some(quality) = sgsr2 {
+            e.insert((crate::upscaler::sgsr2::Sgsr2Upscaling(quality), TemporalJitter::default(), MipBias(-1.0)));
+        } else {
+            e.remove::<crate::upscaler::sgsr2::Sgsr2Upscaling>();
+        }
+        match bilinear {
+            Some(quality) => {
+                // As the render scale below: the common preparation's view query needs the
+                // jitter and mip bias, both zero (`scale::bilinear_policy`).
+                e.insert((crate::upscaler::scale::BilinearUpscaling(quality), TemporalJitter::default(), MipBias(0.0)));
+            }
+            None => {
+                e.remove::<crate::upscaler::scale::BilinearUpscaling>();
+            }
+        }
         if !temporal {
             e.remove::<bevy::core_pipeline::prepass::MotionVectorPrepass>();
+        }
+        match scale {
+            Some(asked) => {
+                // The common preparation's view query needs the jitter and mip bias (zero
+                // here: `scale::policy`), which the anti-aliasing above removes without TAA.
+                e.insert((crate::upscaler::scale::RenderScale(asked), TemporalJitter::default(), MipBias(0.0)));
+            }
+            None => {
+                e.remove::<crate::upscaler::scale::RenderScale>();
+            }
         }
         if g.screen_aa == ScreenAa::Fxaa && !temporal {
             e.insert(Fxaa::default());
@@ -1062,6 +1606,11 @@ fn apply(
         } else {
             e.remove::<crate::heat_haze::HeatHaze>();
         }
+        if crate::ssgi::effective_enabled(g.ssgi) {
+            e.insert(crate::ssgi::ScreenSpaceGi::default());
+        } else {
+            e.remove::<crate::ssgi::ScreenSpaceGi>();
+        }
     }
     let reach = if g.fine_shadows { FINE_SHADOW_REACH } else { 1.0 };
     let reach_changed = sky.shadow_reach != reach;
@@ -1085,12 +1634,21 @@ fn apply(
     if let Some(quality) = dlss.filter(|_| dlss_changed) {
         info!("graphics: DLSS {quality:?} active; native anti-aliasing off");
     }
+    if let Some(quality) = sgsr2.filter(|_| sgsr2_changed) {
+        info!("graphics: SGSR 2 {} active; native anti-aliasing off", quality.name());
+    }
+    if let Some(quality) = bilinear.filter(|_| bilinear_changed) {
+        info!("graphics: Bilinear {} active; no motion vectors or temporal pass, multisampling and TAA off", quality.name());
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// `apply` reads the process-wide HDR flag (`crate::hdr::on`), so every test built on this
+    /// app holds `crate::hdr::test_lock()`: another test flipping the flag mid-test would
+    /// make `apply` run in full again and move change ticks (#6814).
     fn aa_app(screen_aa: ScreenAa, supported: bool) -> (App, Entity) {
         let mut app = App::new();
         let mut graphics = Graphics::preset(Preset::Vanilla);
@@ -1122,6 +1680,7 @@ mod tests {
 
     #[test]
     fn fsr_exclusively_owns_aa_and_off_restores_the_saved_native_choice() {
+        let _hdr = crate::hdr::test_lock();
         for selected in [ScreenAa::Off, ScreenAa::Taa, ScreenAa::Fxaa, ScreenAa::Smaa] {
             for quality in FSR_CHOICES.into_iter().filter_map(|(_, m)| m.quality()) {
                 let (mut app, camera) = aa_app(selected, true);
@@ -1148,10 +1707,131 @@ mod tests {
         }
     }
 
+    /// The render scale (upscaler/scale.rs): single-sampled and HDR with its zero jitter while
+    /// on, TAA set aside like under an upscaler, and off leaves the native choice exactly as
+    /// before it, with no jitter or mip bias left behind (#5424 review).
+    #[test]
+    fn the_render_scale_single_samples_and_off_restores_the_native_choice() {
+        use crate::upscaler::scale::{RenderScale, RenderScaleWanted};
+        let asked = UVec2::new(1920, 1080);
+        for selected in [ScreenAa::Off, ScreenAa::Taa, ScreenAa::Fxaa, ScreenAa::Smaa] {
+            let (mut app, camera) = aa_app(selected, true);
+            app.insert_resource(RenderScaleWanted(None));
+            app.update();
+            assert_native_aa(&app, camera, selected);
+
+            app.insert_resource(RenderScaleWanted(Some(asked)));
+            app.update();
+            let entity = app.world().entity(camera);
+            assert_eq!(entity.get::<RenderScale>(), Some(&RenderScale(asked)), "{selected:?}");
+            assert_eq!(*entity.get::<Msaa>().unwrap(), Msaa::Off);
+            assert!(entity.contains::<bevy::camera::Hdr>());
+            assert!(!entity.contains::<crate::taa::TemporalAa>(), "TAA steps aside under the scale");
+            assert_eq!(entity.get::<MipBias>().map(|m| m.0), Some(0.0));
+            assert!(entity.contains::<TemporalJitter>());
+            assert_eq!(entity.contains::<Fxaa>(), selected == ScreenAa::Fxaa);
+            assert_eq!(entity.contains::<Smaa>(), selected == ScreenAa::Smaa);
+            assert_eq!(app.world().resource::<Graphics>().screen_aa, selected, "the scale keeps the saved native AA choice");
+
+            app.insert_resource(RenderScaleWanted(None));
+            app.update();
+            assert!(!app.world().entity(camera).contains::<RenderScale>());
+            assert_native_aa(&app, camera, selected);
+        }
+    }
+
+    /// The Upscaler row's Bilinear (#2414): single-sampled and HDR with zero jitter and mip bias,
+    /// no motion vectors and no temporal upscaler's component, TAA set aside but FXAA and SMAA
+    /// kept; it is not temporal; Off restores the native choice exactly, nothing left behind.
+    #[test]
+    fn bilinear_has_no_motion_vectors_or_temporal_pass_and_off_restores_the_native_choice() {
+        let _hdr = crate::hdr::test_lock();
+        use crate::upscaler::scale::BilinearUpscaling;
+        use crate::upscaler::prep::{self, UpscaleSettings};
+        use crate::upscaler::{Session, Unavailable};
+        // A session where nothing temporal can run: Bilinear draws all the same.
+        let none = Session {
+            streamline_loaded: false,
+            dlss: crate::upscaler::DlssState::Unavailable(Unavailable::NotWindows),
+            fsr: Some(Unavailable::FsrUnsupported),
+            sgsr2: Some(Unavailable::Sgsr2Unsupported),
+            metalfx: Some(Unavailable::MetalFxUnsupported),
+        };
+        for selected in [ScreenAa::Off, ScreenAa::Taa, ScreenAa::Fxaa, ScreenAa::Smaa] {
+            for quality in [UpscaleQuality::Quality, UpscaleQuality::Performance] {
+                let (mut app, camera) = aa_app(selected, false);
+                app.insert_resource(UpscalerStatus::new(none));
+                app.update();
+                assert_native_aa(&app, camera, selected);
+
+                let requested = UpscalerChoice::Bilinear(quality);
+                app.world_mut().resource_mut::<Graphics>().upscaler = requested;
+                app.world_mut().resource_mut::<UpscalerStatus>().update(requested);
+                app.update();
+                let entity = app.world().entity(camera);
+                assert_eq!(entity.get::<BilinearUpscaling>(), Some(&BilinearUpscaling(quality)), "{selected:?}");
+                assert!(!entity.contains::<bevy::core_pipeline::prepass::MotionVectorPrepass>(), "no motion vectors");
+                assert!(!entity.contains::<FsrUpscaling>() && !entity.contains::<DlssUpscaling>() && !entity.contains::<crate::upscaler::sgsr2::Sgsr2Upscaling>(), "no temporal pass");
+                assert!(!entity.contains::<crate::taa::TemporalAa>(), "TAA steps aside");
+                assert!(!entity.contains::<crate::upscaler::scale::RenderScale>());
+                assert_eq!(entity.get::<TemporalJitter>().map(|j| j.offset), Some(Vec2::ZERO), "no jitter");
+                assert_eq!(entity.get::<MipBias>().map(|m| m.0), Some(0.0), "no mip bias");
+                assert_eq!(*entity.get::<Msaa>().unwrap(), Msaa::Off);
+                assert!(entity.contains::<bevy::camera::Hdr>());
+                assert_eq!(entity.contains::<Fxaa>(), selected == ScreenAa::Fxaa, "FXAA stays");
+                assert_eq!(entity.contains::<Smaa>(), selected == ScreenAa::Smaa, "SMAA stays");
+                assert!(!crate::upscaler::temporal_active(app.world()) && !fsr_active(app.world()));
+                assert_eq!(app.world().resource::<Graphics>().screen_aa, selected, "the saved native AA choice is kept");
+                // The render world's settings for this camera: Bilinear, at FSR's size, no jitter.
+                let settings = prep::camera_settings(None, None, None, false).or(entity.get::<BilinearUpscaling>().map(|b| UpscaleSettings::Bilinear(b.0))).unwrap();
+                let policy = prep::policy(settings, UVec2::new(1920, 1080), &wgpu::Limits::default(), |_| panic!("not DLSS")).unwrap();
+                assert_eq!((policy.render_size, policy.jitter_phases, policy.mip_bias), (quality.render_size(UVec2::new(1920, 1080)), 0, 0.0));
+
+                app.world_mut().resource_mut::<Graphics>().upscaler = UpscalerChoice::Off;
+                app.world_mut().resource_mut::<UpscalerStatus>().update(UpscalerChoice::Off);
+                app.update();
+                assert!(!app.world().entity(camera).contains::<BilinearUpscaling>());
+                assert_native_aa(&app, camera, selected);
+            }
+        }
+    }
+
+    /// Bilinear wins over the macOS render scale, as a temporal upscaler does.
+    #[test]
+    fn bilinear_sets_the_render_scale_aside() {
+        let _hdr = crate::hdr::test_lock();
+        use crate::upscaler::scale::{BilinearUpscaling, RenderScale, RenderScaleWanted};
+        let (mut app, camera) = aa_app(ScreenAa::Off, true);
+        app.insert_resource(RenderScaleWanted(Some(UVec2::new(1920, 1080))));
+        let requested = UpscalerChoice::Bilinear(crate::upscaler::UpscaleQuality::Balanced);
+        app.world_mut().resource_mut::<Graphics>().upscaler = requested;
+        let mut status = UpscalerStatus::new(crate::upscaler::Session::default());
+        status.update(requested);
+        app.insert_resource(status);
+        app.update();
+        let entity = app.world().entity(camera);
+        assert!(entity.contains::<BilinearUpscaling>());
+        assert!(!entity.contains::<RenderScale>());
+    }
+
+    /// A temporal upscaler wins over the render scale: no `RenderScale` while FSR draws.
+    #[test]
+    fn a_temporal_upscaler_sets_the_render_scale_aside() {
+        use crate::upscaler::scale::{RenderScale, RenderScaleWanted};
+        let (mut app, camera) = aa_app(ScreenAa::Off, true);
+        app.insert_resource(RenderScaleWanted(Some(UVec2::new(1920, 1080))));
+        app.world_mut().resource_mut::<Graphics>().set_fsr(Some(FsrQuality::Quality));
+        app.update();
+        let entity = app.world().entity(camera);
+        assert!(entity.contains::<FsrUpscaling>());
+        assert!(!entity.contains::<RenderScale>());
+    }
+
     #[test]
     fn dlss_owns_aa_like_fsr_without_fsr_components_and_off_restores_the_saved_native_choice() {
+        let _hdr = crate::hdr::test_lock();
         use crate::upscaler::{DlssState, Session, UpscaleQuality};
-        let ready = Session { streamline_loaded: true, dlss: DlssState::Ready, fsr: None };
+        let ready = Session { streamline_loaded: true, dlss: DlssState::Ready, fsr: None, sgsr2: None, metalfx: None };
         for selected in [ScreenAa::Off, ScreenAa::Taa, ScreenAa::Fxaa, ScreenAa::Smaa] {
             let (mut app, camera) = aa_app(selected, true);
             app.update();
@@ -1203,9 +1883,10 @@ mod tests {
     /// frame generation's question stays yes) until the restart.
     #[test]
     fn fsr_keeps_drawing_while_dlss_waits_for_a_restart() {
+        let _hdr = crate::hdr::test_lock();
         use crate::upscaler::{DlssState, Session, UpscaleQuality};
         let (mut app, camera) = aa_app(ScreenAa::Smaa, true);
-        let stock = Session { streamline_loaded: false, dlss: DlssState::NotLoaded, fsr: None };
+        let stock = Session { streamline_loaded: false, dlss: DlssState::NotLoaded, fsr: None, sgsr2: None, metalfx: None };
         let mut status = UpscalerStatus::new(stock);
         status.update(UpscalerChoice::Fsr(UpscaleQuality::Balanced));
         app.insert_resource(status);
@@ -1230,6 +1911,7 @@ mod tests {
     /// pass gives up (`EvaluateFailed`) the camera draws natively, not with FSR.
     #[test]
     fn a_dlss_camera_from_the_setting_gets_dlsss_policy_and_no_fsr_and_draws_natively_once_dlss_fails() {
+        let _hdr = crate::hdr::test_lock();
         use crate::upscaler::prep::{self, UpscaleSettings};
         use crate::upscaler::{DlssState, Session, Unavailable};
         let (mut app, camera) = aa_app(ScreenAa::Fxaa, true);
@@ -1239,7 +1921,7 @@ mod tests {
             g.sharpen = true;
             g.upscaler = requested;
         }
-        let ready = Session { streamline_loaded: true, dlss: DlssState::Ready, fsr: None };
+        let ready = Session { streamline_loaded: true, dlss: DlssState::Ready, fsr: None, sgsr2: None, metalfx: None };
         let mut status = UpscalerStatus::new(ready);
         status.update(requested);
         app.insert_resource(status);
@@ -1247,7 +1929,7 @@ mod tests {
         let entity = app.world().entity(camera);
         assert!(!entity.contains::<FsrUpscaling>(), "no FSR component");
         assert!(!fsr_active(app.world()) && crate::upscaler::temporal_active(app.world()));
-        let settings = prep::camera_settings(entity.get::<FsrUpscaling>(), entity.get::<DlssUpscaling>(), true).expect("a temporal camera");
+        let settings = prep::camera_settings(entity.get::<FsrUpscaling>(), entity.get::<DlssUpscaling>(), None, true).expect("a temporal camera");
         assert!(matches!(settings, UpscaleSettings::Dlss(UpscaleQuality::Performance)));
         assert!(!prep::allocates_fsr_state(settings.upscaler()), "the common prepared view only");
         let output = UVec2::new(1280, 720);
@@ -1275,6 +1957,7 @@ mod tests {
 
     #[test]
     fn fsr_aa_is_applied_without_a_sun_to_replacement_cameras_and_repairs_conflicting_components() {
+        let _hdr = crate::hdr::test_lock();
         let (mut app, old) = aa_app(ScreenAa::Off, true);
         let suns: Vec<Entity> = app.world_mut().query_filtered::<Entity, With<Sun>>().iter(app.world()).collect();
         for sun in suns { app.world_mut().despawn(sun); }
@@ -1308,6 +1991,7 @@ mod tests {
 
     #[test]
     fn unsupported_fsr_keeps_native_aa_active() {
+        let _hdr = crate::hdr::test_lock();
         for selected in [ScreenAa::Off, ScreenAa::Taa, ScreenAa::Fxaa, ScreenAa::Smaa] {
             let (mut app, camera) = aa_app(selected, false);
             app.world_mut().resource_mut::<Graphics>().set_fsr(Some(FsrQuality::Quality));
@@ -1387,18 +2071,54 @@ mod tests {
     /// without the resource reads the first choice and gets one when a choice is made.
     #[test]
     fn shadow_resolution_choices_set_the_map_side() {
+        let expected = if cfg!(target_os = "android") {
+            [("1024", 1024), ("2048", 2048)]
+        } else {
+            [("2048", 2048), ("4096", 4096)]
+        };
+        assert_eq!(SHADOW_RESOLUTIONS, expected);
+        let default_side = SHADOW_RESOLUTIONS[0].1;
+        let second_side = SHADOW_RESOLUTIONS[1].1;
         let mut world = World::new();
         assert_eq!(shadow_resolution_choice(&world), 0);
         set_shadow_resolution_choice(&mut world, 1);
-        assert_eq!(world.resource::<DirectionalLightShadowMap>().size, 4096);
+        assert_eq!(world.resource::<DirectionalLightShadowMap>().size, second_side);
         assert_eq!(shadow_resolution_choice(&world), 1);
         set_shadow_resolution_choice(&mut world, 0);
         assert_eq!(world.resource::<DirectionalLightShadowMap>().size, SHADOW_MAP);
         assert_eq!(shadow_resolution_choice(&world), 0);
         // Past the end: the last choice.
         set_shadow_resolution_choice(&mut world, 9);
-        assert_eq!(world.resource::<DirectionalLightShadowMap>().size, 4096);
-        assert_eq!(SHADOW_RESOLUTIONS[0].1, SHADOW_MAP, "the default first");
+        assert_eq!(world.resource::<DirectionalLightShadowMap>().size, second_side);
+        assert_eq!(default_side, SHADOW_MAP, "the default first");
+        assert_eq!(default_shadow_map_for(false), 2048);
+        assert_eq!(default_shadow_map_for(true), 1024);
+    }
+
+    /// The split profile draws the maps one step smaller and the row keeps the player's
+    /// choice; ending split gives the chosen side back, and a choice made while split
+    /// takes the smaller side at once.
+    #[test]
+    fn the_split_profile_draws_the_shadow_maps_one_step_smaller() {
+        assert_eq!(split_map_side(4096), 2048);
+        assert_eq!(split_map_side(2048), 1024);
+        assert_eq!(split_map_side(1024), 1024, "not under the floor");
+        assert_eq!(split_map_side(512), 512, "never larger than chosen");
+        let default_side = SHADOW_RESOLUTIONS[0].1;
+        let second_side = SHADOW_RESOLUTIONS[1].1;
+        let mut world = World::new();
+        world.insert_resource(DirectionalLightShadowMap { size: SHADOW_MAP });
+        apply_shadow_map(&mut world, true);
+        assert_eq!(world.resource::<DirectionalLightShadowMap>().size, split_map_side(default_side));
+        assert_eq!(shadow_resolution_choice(&world), 0, "the row still reads the default");
+        apply_shadow_map(&mut world, false);
+        assert_eq!(world.resource::<DirectionalLightShadowMap>().size, default_side);
+        set_shadow_resolution_choice(&mut world, 1);
+        apply_shadow_map(&mut world, true);
+        assert_eq!(world.resource::<DirectionalLightShadowMap>().size, split_map_side(second_side));
+        assert_eq!(shadow_resolution_choice(&world), 1, "the row still reads the second choice");
+        apply_shadow_map(&mut world, false);
+        assert_eq!(world.resource::<DirectionalLightShadowMap>().size, second_side);
     }
 
     /// The Shadow resolution row puts the cascades laid out for the new side on the sun at
@@ -1406,6 +2126,8 @@ mod tests {
     #[test]
     fn a_new_resolution_puts_its_cascades_on_the_sun_at_once() {
         use crate::sky::CascadeLayout;
+        let default_side = SHADOW_RESOLUTIONS[0].1;
+        let second_side = SHADOW_RESOLUTIONS[1].1;
         let mut world = World::new();
         // The test build's derived default leaves the distance and reach at 0 (the game's
         // SkyState starts at DEFAULT_SHADOW_DISTANCE and a reach of 1).
@@ -1418,20 +2140,20 @@ mod tests {
         world.insert_resource(sky);
         world.insert_resource(DirectionalLightShadowMap { size: SHADOW_MAP });
         let day = |map| crate::sky::shadow_cascades(crate::sky::DEFAULT_SHADOW_DISTANCE, 1.0, CascadeLayout::Quality, map);
-        let sun = world.spawn((Sun, DirectionalLight { shadow_maps_enabled: true, ..default() }, day(2048))).id();
+        let sun = world.spawn((Sun, DirectionalLight { shadow_maps_enabled: true, ..default() }, day(default_side))).id();
         let config = |w: &World| {
             let c = w.get::<CascadeShadowConfig>(sun).unwrap();
             (c.bounds.clone(), c.overlap_proportion)
         };
         set_shadow_resolution_choice(&mut world, 1);
-        assert_eq!(config(&world), (day(4096).bounds, day(4096).overlap_proportion));
+        assert_eq!(config(&world), (day(second_side).bounds, day(second_side).overlap_proportion));
         set_shadow_resolution_choice(&mut world, 0);
-        assert_eq!(config(&world), (day(2048).bounds, day(2048).overlap_proportion));
+        assert_eq!(config(&world), (day(default_side).bounds, day(default_side).overlap_proportion));
         // With the shadows off the map changes and the cascades stay.
         world.resource_mut::<SkyState>().shadows = false;
         set_shadow_resolution_choice(&mut world, 1);
-        assert_eq!(world.resource::<DirectionalLightShadowMap>().size, 4096);
-        assert_eq!(config(&world).0, day(2048).bounds);
+        assert_eq!(world.resource::<DirectionalLightShadowMap>().size, second_side);
+        assert_eq!(config(&world).0, day(default_side).bounds);
         // The key's cascades: none faded or off, the moon's single one by night.
         let key = SunShadowKey { phase: SunShadows::Moon, shadows: true, distance: 8000.0, reach: 1.5, cascades: CascadeLayout::Quality, map: 4096 };
         assert_eq!(key.wanted().unwrap().bounds, vec![MOON_SHADOW_DISTANCE]);
@@ -1447,7 +2169,7 @@ mod tests {
         world.resource_mut::<SkyState>().shadows = true;
         world.resource_mut::<SkyState>().shadow_distance = 0.0;
         set_shadow_resolution_choice(&mut world, 0);
-        assert_eq!(config(&world).0, day(2048).bounds);
+        assert_eq!(config(&world).0, day(default_side).bounds);
     }
 
     /// The Shadow resolution row changes the key's map size: Quality's layout follows it
@@ -1505,9 +2227,11 @@ mod tests {
     #[test]
     fn every_key_is_a_switch_and_enhanced_leaves_taa_off() {
         let all = Graphics::only(&KEYS.map(String::from)).expect("keys");
-        // Of the three anti-aliasings, the two shadow filters, the two full-detail sizes and
-        // the two distant-object reaches the last named is on.
-        assert_eq!(all.describe().split(", ").count(), KEYS.len() + 1 - 5);
+        // Of the three anti-aliasings, the two shadow filters, the two full-detail sizes, the
+        // two distant-object reaches, the clouds' three levels and the bounce light's two looks
+        // the last named is on.
+        assert_eq!(all.describe().split(", ").count(), KEYS.len() + 1 - 8);
+        assert_eq!(all.volumetric_clouds_level, crate::volumetric_clouds::CloudLevel::High);
         assert_eq!(all.full_detail, crate::full_detail::FullDetail::Nine);
         assert_eq!(all.distant_objects, crate::distant_objects::DistantObjects::Twelve);
         assert_eq!((all.screen_aa, all.shadow_filter), (ScreenAa::Taa, ShadowFilteringMethod::Temporal));
@@ -1523,6 +2247,17 @@ mod tests {
         assert_eq!((cycle[4].shadow_distance, cycle[4].cascades), (Some(8000.0), Some(3)));
     }
 
+    /// #8524: the `graphics:` line names subsurface scattering only when Physical lighting
+    /// is on, the condition the effect itself needs (main.rs logs it off without it).
+    #[test]
+    fn subsurface_scattering_is_named_only_with_physical_lighting() {
+        let mut g = Graphics::preset(Preset::Vanilla);
+        g.subsurface_scattering = true;
+        assert!(!g.describe().contains("subsurface scattering"), "named without Physical lighting");
+        g.physical_pbr = true;
+        assert!(g.describe().contains("subsurface scattering"), "not named with Physical lighting");
+    }
+
     #[test]
     fn authored_materials_are_on_in_both_looks_and_can_be_switched_off() {
         assert!(Graphics::preset(Preset::Vanilla).authored_materials && Graphics::preset(Preset::Enhanced).authored_materials);
@@ -1536,6 +2271,52 @@ mod tests {
     }
 
     #[test]
+    fn authored_reflections_are_on_in_both_looks_and_can_be_switched_off() {
+        assert!(Graphics::preset(Preset::Vanilla).authored_reflections && Graphics::preset(Preset::Enhanced).authored_reflections);
+        let off = Graphics::only(&["no-authored-reflections".into()]).expect("no-authored-reflections");
+        assert!(!off.authored_reflections && off.authored_materials, "the materials row stays on");
+        assert_eq!(off.describe(), "light glow, no authored reflections");
+        let only = Graphics::only(&["authored-materials".into()]).unwrap();
+        assert!(only.authored_reflections, "--graphics-only leaves it on unless told");
+        let mut g = Graphics::preset(Preset::Vanilla);
+        assert!(g.switch(AUTHORED_REFLECTIONS_KEY).is_none(), "a list since #6035, not a switch");
+        g.set_reflections(Reflections::Off);
+        assert!(!g.authored_reflections);
+    }
+
+    /// #6035 (graphics-enhanced.md §8.9): Reflections on authored materials is one row of
+    /// three choices; Scene is off in both looks and has its own `--graphics-only` word, the
+    /// row's key alone is Sky and room, and the last named wins.
+    #[test]
+    fn reflections_are_sky_and_room_in_both_looks_and_scene_has_its_own_word() {
+        for preset in [Preset::Vanilla, Preset::Enhanced] {
+            assert_eq!(Graphics::preset(preset).reflections(), Reflections::SkyAndRoom, "{preset:?}");
+        }
+        let on = Graphics::only(&["authored-reflections-scene".into()]).expect("authored-reflections-scene");
+        assert_eq!(on.reflections(), Reflections::Scene);
+        assert!(on.authored_reflections && on.scene_reflections && on.authored_materials, "every place that asks for the reflections row on sees it on");
+        assert_eq!(on.describe(), "light glow, scene reflections");
+        assert!(KEYS.contains(&"authored-reflections-scene"));
+        let words = |w: &[&str]| Graphics::only(&w.iter().map(|k| k.to_string()).collect::<Vec<_>>()).unwrap().reflections();
+        assert_eq!(words(&[AUTHORED_REFLECTIONS_KEY]), Reflections::SkyAndRoom);
+        assert_eq!(words(&["authored-reflections-scene", AUTHORED_REFLECTIONS_KEY]), Reflections::SkyAndRoom, "the last named wins");
+        assert_eq!(words(&[AUTHORED_REFLECTIONS_KEY, "authored-reflections-scene"]), Reflections::Scene);
+        assert_eq!(words(&["authored-reflections-scene", "no-authored-reflections"]), Reflections::Off);
+        let off = Graphics::only(&["authored-reflections-scene".into(), "no-authored-reflections".into()]).unwrap();
+        assert!(!off.scene_reflections, "Off clears Scene");
+        assert_eq!(off.describe(), "light glow, no authored reflections");
+        // The choices and their names, in the page's order; the names read in any case.
+        assert_eq!(Reflections::ALL.map(Reflections::name), ["Off", "Sky and room", "Scene"]);
+        for r in Reflections::ALL {
+            assert_eq!(Reflections::of_name(&format!(" {} ", r.name().to_uppercase())), Some(r));
+            let mut g = Graphics::preset(Preset::Vanilla);
+            g.set_reflections(r);
+            assert_eq!(g.reflections(), r);
+        }
+        assert_eq!(Reflections::of_name("on"), None, "the older on/off is the settings row's to read");
+    }
+
+    #[test]
     fn light_glow_is_vanilla_and_can_be_switched_off() {
         let vanilla = Graphics::preset(Preset::Vanilla);
         assert!(vanilla.glow && !vanilla.bloom);
@@ -1545,6 +2326,12 @@ mod tests {
         assert_eq!(off.describe(), "vanilla (no engine-level improvements)");
         // Bloom, when on, adds to the glow.
         assert!(Graphics::only(&["bloom".into()]).unwrap().describe().contains("light glow"));
+        // #5135: eye adaptation runs with the glow or under Physical lighting, so its absence
+        // is said under either.
+        let only = |keys: &[&str]| Graphics::only(&keys.iter().map(|k| k.to_string()).collect::<Vec<_>>()).unwrap().describe();
+        assert!(only(&["no-glow", "no-eye-adaptation", "physical-pbr"]).contains("no eye adaptation"));
+        assert!(only(&["no-eye-adaptation"]).contains("no eye adaptation"));
+        assert!(!only(&["no-glow", "no-eye-adaptation"]).contains("eye adaptation"), "it would not run anyway");
     }
 
     /// #2661: the mesh terrain blend is off in both looks, so the enhanced look leaves it
@@ -1564,13 +2351,22 @@ mod tests {
 
     #[test]
     fn water_mirror_is_vanilla_and_can_be_switched_off() {
-        assert!(Graphics::preset(Preset::Vanilla).water_mirror && Graphics::preset(Preset::Enhanced).water_mirror);
+        let default_mirror = !cfg!(target_os = "android");
+        assert_eq!(Graphics::preset(Preset::Vanilla).water_mirror, default_mirror);
+        assert_eq!(Graphics::preset(Preset::Enhanced).water_mirror, default_mirror);
+        assert!(default_water_mirror_for(false));
+        assert!(!default_water_mirror_for(true));
         let off = Graphics::only(&["no-water-mirror".into()]).expect("no-water-mirror");
         assert!(!off.water_mirror);
         assert_eq!(off.describe(), "light glow, no mirrored water");
+        let on = Graphics::only(&["water-mirror".into()]).expect("water-mirror");
+        assert!(on.water_mirror);
         let mut g = Graphics::preset(Preset::Vanilla);
         *g.switch("water-mirror").expect("settings key") = false;
         assert_eq!(g, off);
+        let mut g_on = Graphics::preset(Preset::Vanilla);
+        *g_on.switch("water-mirror").expect("settings key") = true;
+        assert_eq!(g_on, on);
     }
 
     #[test]
@@ -1625,6 +2421,17 @@ mod tests {
     }
 
     #[test]
+    fn terrain_parallax_is_off_in_both_looks_and_has_its_own_key() {
+        assert!(!Graphics::preset(Preset::Vanilla).terrain_parallax && !Graphics::preset(Preset::Enhanced).terrain_parallax);
+        let on = Graphics::only(&["terrain-parallax".into()]).expect("terrain-parallax");
+        assert!(on.terrain_parallax && !on.terrain_anti_tiling && !on.terrain_height_blend);
+        assert_eq!(on.describe(), "light glow, terrain parallax");
+        let mut g = Graphics::preset(Preset::Vanilla);
+        *g.switch("terrain-parallax").expect("settings key") = true;
+        assert_eq!(g, on);
+    }
+
+    #[test]
     fn heat_haze_is_off_in_both_looks_and_has_its_own_key() {
         assert!(!Graphics::preset(Preset::Vanilla).heat_haze && !Graphics::preset(Preset::Enhanced).heat_haze);
         let on = Graphics::only(&["heat-haze".into()]).expect("heat-haze");
@@ -1648,6 +2455,160 @@ mod tests {
         assert!(!Graphics::preset(Preset::Enhanced).describe().contains("haze"));
     }
 
+    #[test]
+    fn volumetric_clouds_are_off_in_both_looks_and_have_their_own_key() {
+        assert!(!Graphics::preset(Preset::Vanilla).volumetric_clouds && !Graphics::preset(Preset::Enhanced).volumetric_clouds);
+        let on = Graphics::only(&["volumetric-clouds".into()]).expect("volumetric-clouds");
+        assert!(on.volumetric_clouds && !on.cloud_shadows, "the volume does not switch Cloud shadows on");
+        assert_eq!(on.describe(), "light glow, volumetric clouds");
+        let mut g = Graphics::preset(Preset::Vanilla);
+        *g.switch("volumetric-clouds").expect("settings key") = true;
+        assert_eq!(g, on);
+        // The levels (2026-11-23): the switch alone is Normal; the last named wins.
+        use crate::volumetric_clouds::CloudLevel;
+        let level = |keys: &[&str]| {
+            let g = Graphics::only(&keys.iter().map(|k| (*k).to_string()).collect::<Vec<_>>()).expect("keys");
+            (g.volumetric_clouds, g.volumetric_clouds_level, g.describe())
+        };
+        let words = || "light glow, volumetric clouds".to_string();
+        assert_eq!(level(&["volumetric-clouds"]), (true, CloudLevel::Normal, words()));
+        assert_eq!(level(&["volumetric-clouds-performance"]), (true, CloudLevel::Performance, words()));
+        assert_eq!(level(&["volumetric-clouds-performance", "volumetric-clouds-high"]), (true, CloudLevel::High, words()));
+        assert_eq!(level(&["volumetric-clouds-high", "volumetric-clouds"]), (true, CloudLevel::Normal, words()));
+        assert!(!Graphics::preset(Preset::Enhanced).describe().contains("volumetric"));
+    }
+
+    /// The volumetric medium is composed in the HDR picture: with Light glow off and no
+    /// upscaler the row alone makes the main view HDR, and switching it off takes it away
+    /// again while the game runs (#3032 decision 10).
+    #[test]
+    fn volumetric_clouds_keep_the_view_hdr_with_glow_and_upscaler_off() {
+        let _hdr = crate::hdr::test_lock();
+        for selected in [ScreenAa::Off, ScreenAa::Taa] {
+            let (mut app, camera) = aa_app(selected, true);
+            app.world_mut().resource_mut::<Graphics>().glow = false;
+            app.update();
+            assert!(!app.world().entity(camera).contains::<bevy::camera::Hdr>(), "{selected:?}: glow off, no upscaler: not HDR");
+            app.world_mut().resource_mut::<Graphics>().volumetric_clouds = true;
+            app.update();
+            assert!(app.world().entity(camera).contains::<bevy::camera::Hdr>(), "{selected:?}: the row makes the view HDR");
+            assert!(!app.world().entity(camera).contains::<bevy::post_process::bloom::Bloom>(), "{selected:?}: and nothing else of the glow");
+            app.world_mut().resource_mut::<Graphics>().volumetric_clouds = false;
+            app.update();
+            assert!(!app.world().entity(camera).contains::<bevy::camera::Hdr>(), "{selected:?}: off again: not HDR");
+        }
+    }
+
+    /// Switching HDR output live (Display page) must add and remove `Hdr` on the camera even
+    /// when `Graphics`, MSAA, upscaler and entities stay unchanged (#5065).
+    #[test]
+    fn live_hdr_output_toggle_updates_camera_hdr_with_glow_off() {
+        use std::sync::atomic::Ordering::Relaxed;
+        struct RestoreHdr(bool);
+        impl Drop for RestoreHdr {
+            fn drop(&mut self) {
+                bevy::render::view::window::NVF_HDR_SURFACE.store(self.0, Relaxed);
+            }
+        }
+        let _hdr = crate::hdr::test_lock();
+        let _restore = RestoreHdr(bevy::render::view::window::NVF_HDR_SURFACE.swap(false, Relaxed));
+        let (mut app, camera) = aa_app(ScreenAa::Off, true);
+        app.world_mut().resource_mut::<Graphics>().glow = false;
+        app.update();
+        assert!(!app.world().entity(camera).contains::<bevy::camera::Hdr>(), "glow off and HDR output off: not HDR");
+        bevy::render::view::window::NVF_HDR_SURFACE.store(true, Relaxed);
+        app.update();
+        assert!(app.world().entity(camera).contains::<bevy::camera::Hdr>(), "live HDR output on must insert Hdr");
+        bevy::render::view::window::NVF_HDR_SURFACE.store(false, Relaxed);
+        app.update();
+        assert!(!app.world().entity(camera).contains::<bevy::camera::Hdr>(), "live HDR output off must remove Hdr");
+    }
+
+    #[test]
+    fn aerial_perspective_is_off_in_both_looks_and_has_its_own_key() {
+        assert!(!Graphics::preset(Preset::Vanilla).aerial_perspective && !Graphics::preset(Preset::Enhanced).aerial_perspective);
+        let on = Graphics::only(&["aerial-perspective".into()]).expect("aerial-perspective");
+        assert!(on.aerial_perspective);
+        assert_eq!(on.describe(), "light glow, aerial perspective");
+        let mut g = Graphics::preset(Preset::Vanilla);
+        *g.switch("aerial-perspective").expect("settings key") = true;
+        assert_eq!(g, on);
+        assert!(!Graphics::preset(Preset::Enhanced).describe().contains("aerial"));
+    }
+
+    #[test]
+    fn night_sky_detail_is_off_in_both_looks_and_has_its_own_key() {
+        assert!(!Graphics::preset(Preset::Vanilla).night_sky_detail && !Graphics::preset(Preset::Enhanced).night_sky_detail);
+        let on = Graphics::only(&["night-sky-detail".into()]).expect("night-sky-detail");
+        assert!(on.night_sky_detail);
+        assert_eq!(on.describe(), "light glow, night sky detail");
+        let mut g = Graphics::preset(Preset::Vanilla);
+        *g.switch("night-sky-detail").expect("settings key") = true;
+        assert_eq!(g, on);
+        assert!(!Graphics::preset(Preset::Enhanced).describe().contains("night sky"));
+    }
+
+    /// The light in the air (#3032 stage 3) is composed in the HDR picture too: its demand
+    /// alone keeps the main view HDR, the cached change detection follows the demand both
+    /// ways, and an absent or false demand changes nothing.
+    #[test]
+    fn light_in_the_air_keeps_the_view_hdr_with_glow_and_upscaler_off() {
+        let _hdr = crate::hdr::test_lock();
+        use crate::medium_air_demand::AirWanted;
+        for selected in [ScreenAa::Off, ScreenAa::Taa] {
+            let (mut app, camera) = aa_app(selected, true);
+            app.world_mut().resource_mut::<Graphics>().glow = false;
+            app.update();
+            assert!(!app.world().entity(camera).contains::<bevy::camera::Hdr>(), "{selected:?}: no demand resource: not HDR");
+            app.insert_resource(AirWanted(false));
+            app.update();
+            assert!(!app.world().entity(camera).contains::<bevy::camera::Hdr>(), "{selected:?}: demand off: not HDR");
+            app.insert_resource(AirWanted(true));
+            app.update();
+            assert!(app.world().entity(camera).contains::<bevy::camera::Hdr>(), "{selected:?}: the demand makes the view HDR");
+            assert!(!app.world().entity(camera).contains::<bevy::post_process::bloom::Bloom>(), "{selected:?}: and nothing else of the glow");
+            app.insert_resource(AirWanted(false));
+            app.update();
+            assert!(!app.world().entity(camera).contains::<bevy::camera::Hdr>(), "{selected:?}: off again: not HDR");
+        }
+    }
+
+    #[test]
+    fn volumetric_light_is_off_in_both_looks_and_has_its_own_key() {
+        assert!(!Graphics::preset(Preset::Vanilla).volumetric_light && !Graphics::preset(Preset::Enhanced).volumetric_light);
+        let on = Graphics::only(&["volumetric-light".into()]).expect("volumetric-light");
+        assert!(on.volumetric_light && !on.volumetric_clouds && !on.cloud_shadows && !on.terrain_shadows, "the light switches no other row on");
+        assert_eq!(on.describe(), "light glow, volumetric light");
+        let mut g = Graphics::preset(Preset::Vanilla);
+        *g.switch("volumetric-light").expect("settings key") = true;
+        assert_eq!(g, on);
+        assert!(!Graphics::preset(Preset::Enhanced).describe().contains("volumetric"));
+        assert!(KEYS.contains(&"volumetric-light"));
+    }
+
+    /// The Volumetric light row keeps the view HDR through the demand (medium_air_demand.rs
+    /// `follow_demand`, the one writer of `AirWanted`) with Light glow off and no upscaler, and
+    /// switching it off takes the HDR view away again.
+    #[test]
+    fn the_volumetric_light_row_keeps_the_view_hdr() {
+        let _hdr = crate::hdr::test_lock();
+        use crate::medium_air_demand::{follow_demand, AirAid, AirWanted};
+        for selected in [ScreenAa::Off, ScreenAa::Taa] {
+            let (mut app, camera) = aa_app(selected, true);
+            app.init_resource::<AirAid>().init_resource::<AirWanted>().add_systems(PreUpdate, follow_demand);
+            app.world_mut().resource_mut::<Graphics>().glow = false;
+            app.update();
+            assert!(!app.world().entity(camera).contains::<bevy::camera::Hdr>(), "{selected:?}: row off: not HDR");
+            app.world_mut().resource_mut::<Graphics>().volumetric_light = true;
+            app.update();
+            assert!(app.world().resource::<AirWanted>().0, "{selected:?}: the row asks for the light");
+            assert!(app.world().entity(camera).contains::<bevy::camera::Hdr>(), "{selected:?}: the row makes the view HDR");
+            app.world_mut().resource_mut::<Graphics>().volumetric_light = false;
+            app.update();
+            assert!(!app.world().entity(camera).contains::<bevy::camera::Hdr>(), "{selected:?}: off again: not HDR");
+        }
+    }
+
     // The guard alone: repeated requests and an earlier registration. Both callers
     // together are covered by the smoke scenario render-diagnostics-combined.
     #[test]
@@ -1663,10 +2624,64 @@ mod tests {
         assert!(already_added.is_plugin_added::<bevy::render::diagnostic::RenderDiagnosticsPlugin>());
         assert!(already_added.world().contains_resource::<MeasuringDiagnostics>(), "a measuring path marks the run even when the plugin was there");
 
-        // The overlay's request: true only for the call that added the plugin.
+        // The overlay's request: true only for the call that added it.
         let mut overlay = App::new();
         assert!(add_render_diagnostics(&mut overlay));
         assert!(!add_render_diagnostics(&mut overlay));
         assert!(!overlay.world().contains_resource::<MeasuringDiagnostics>());
+    }
+
+    /// The adapter's feature flags for a given sample count, as the device reports them:
+    /// `{1, 4, 8}` is what the Lavapipe run of #7298 listed.
+    fn features_of(counts: &'static [u32]) -> impl Fn(bevy::render::render_resource::TextureFormat) -> bevy::render::render_resource::TextureFormatFeatures {
+        use bevy::render::render_resource::{TextureFormatFeatureFlags as Flags, TextureFormatFeatures, TextureUsages};
+        let flags = counts.iter().fold(Flags::empty(), |f, &c| match c {
+            2 => f | Flags::MULTISAMPLE_X2,
+            4 => f | Flags::MULTISAMPLE_X4,
+            8 => f | Flags::MULTISAMPLE_X8,
+            _ => f,
+        });
+        move |_| TextureFormatFeatures { allowed_usages: TextureUsages::empty(), flags }
+    }
+
+    #[test]
+    fn msaa_support_reads_the_adapters_list_for_the_view_formats() {
+        use bevy::render::render_resource::TextureFormat;
+        // #7298: Lavapipe lists {1, 4, 8}; 2 is outside the spec's guaranteed {1, 4} and the
+        // adapter's list, so 2x is not offered and a 2x setting is lowered to off.
+        let lavapipe = msaa_support(features_of(&[1, 4, 8]));
+        assert!(lavapipe.supports(1) && lavapipe.supports(4) && lavapipe.supports(8));
+        assert!(!lavapipe.supports(2), "2 is not in the adapter's list");
+        assert_eq!(supported_samples(Msaa::Sample2, lavapipe), Msaa::Off);
+        assert_eq!(supported_samples(Msaa::Sample8, lavapipe), Msaa::Sample8);
+        // An adapter without 8 falls back to 4, not to a count it lacks.
+        let no_eight = msaa_support(features_of(&[1, 4]));
+        assert_eq!(supported_samples(Msaa::Sample8, no_eight), Msaa::Sample4);
+        // Every count offered keeps the choice.
+        let all = msaa_support(features_of(&[1, 2, 4, 8]));
+        assert_eq!(supported_samples(Msaa::Sample2, all), Msaa::Sample2);
+        // A format that lacks the count takes it out even when the others have it: the
+        // depth target is Depth32Float, whose list can differ from the colour's.
+        let depth_gates = msaa_support(|f| {
+            if f == TextureFormat::Depth32Float { features_of(&[1, 4])(f) } else { features_of(&[1, 2, 4, 8])(f) }
+        });
+        assert!(!depth_gates.supports(2), "the depth format gates the count too");
+    }
+
+    #[test]
+    fn anti_aliasing_row_hides_2x_and_refuses_it_where_the_adapter_lacks_it() {
+        let mut app = App::new();
+        app.insert_resource(Graphics::preset(Preset::Vanilla))
+            .insert_resource(MsaaSetting(Msaa::Off))
+            .insert_resource(MsaaSupport(1 | 4 | 8));
+        let names: Vec<String> = aa_choice_names(app.world());
+        assert_eq!(names, ["Off", "4x", "8x", "FXAA", "SMAA", "TAA"], "2x is not offered on {{1, 4, 8}}");
+        // A saved or smoke-picked 2x lands on off, not on a count the device lacks.
+        set_aa_choice(app.world_mut(), 1);
+        assert_eq!(app.world().resource::<MsaaSetting>().0, Msaa::Off);
+        // With no adapter recorded (unit tests) every count is offered.
+        let mut open = App::new();
+        open.insert_resource(Graphics::preset(Preset::Vanilla)).insert_resource(MsaaSetting(Msaa::Off));
+        assert!(aa_choice_names(open.world()).contains(&"2x".to_string()));
     }
 }

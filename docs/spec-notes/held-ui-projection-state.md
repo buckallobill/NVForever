@@ -1,6 +1,6 @@
 # Typed held UI projection requests
 
-[observed: private installed loose caller] ProjectUITile is called on a reference with two strings and four rectangle numbers. Process evidence: historical public-command metadata labels it JIP/reference-only with numeric return and opcode 0x2925; this is not a new native measurement. The installed caller uses an exact 1x1 rectangle to withdraw. No installed source or game text is transcribed into these authored fixtures.
+[hypothesis] ProjectUITile is called on a reference with two strings and four rectangle numbers, and an exact 1x1 rectangle withdraws an active projection. Process evidence: historical public-command metadata labels it JIP/reference-only with numeric return and opcode 0x2925; this is not a new native measurement. No installed source or game text is transcribed into these authored fixtures.
 
 [hypothesis] Correct the existing unnumbered source-command catalogue row in place and ordinary ExtCall routing. The existing `schemas/script/command_opcodes.json` mapping already names ProjectUITile as 10533 (`0x2925`); this contribution leaves that entire map unchanged. A precompiled call decoded through that mapping may reach the typed handler, but the native parameter-frame adapter and its compatibility remain unqualified. No opcode or native parameter descriptor is added. The run-on reference is required at runtime. Accepted/withdrawn calls return the engine's neutral numeric zero; native return parity is unmeasured.
 
@@ -47,16 +47,57 @@ compares it with the one actual catalogue row consumed by FunctionTable and the
 existing source-to-Game/VM request control. These two controls form the generator
 to consumer chain; a passing Python regeneration alone is not VM execution.
 
-[hypothesis: error policy] Wrong argument shape, a missing reference/source,
-invalid text or viewport, quota limits and revision exhaustion deliberately return
-`Err`. They cause the invoking script to error at that line, including repeated
-per-frame attempts on a missing tile; they do not silently return neutral zero.
-Acceptance and exact 1x1 withdrawal retain neutral zero. This correction preserves
-that existing runtime policy and all thirteen Rust control bodies. The unreachable
-generic returns-zero fallback is removed. Historical six-number probes and lab
-expectations remain unchanged; no native error/return parity is inferred.
+[observed: Fallout: New Vegas 1.4.0.525 + xNVSE 6.4.9 + JIP LN 57.30, 2026-11-24,
+`GSDocMitchellHouse` (`0x00103DF9`), 10 official base masters, isolated staging copy,
+read-only, committed probe `w4g_10_project_ui_tile_errors` in
+`tools/capture/nvse/catalogs/wave4g_f2_extenders.json` (companion catalog PR #3803);
+no DLL or source consulted] Across all seven tested calls — valid `64x64`, `1x1`
+withdrawal, missing tile `"NoSuchMenu/NoSuchTile"`, `0x0`, negative `-10x-10`,
+fractional `64.7x64.7`, and null-ref `rNull = 0` (which logs a NULL-ref warning) —
+`ProjectUITile` returns `0.0` and continues script execution (`ok=1`), superseding the
+earlier script-aborting `Err` hypothesis. Verbatim printed probe output (2 lines):
+- `valid(ok=1,r=0.0)|w1x1(ok=1,r=0.0)|miss(ok=1,r=0.0)|zero(ok=1,r=0.0)`
+- `neg(ok=1,r=0.0)|frac(ok=1,r=0.0)|null(ok=1,r=0.0)`
+In NVForever, `ui_projection::Requests::set` still validates inputs and rejects
+invalid/missing/over-quota requests without enqueueing them into the renderer, while
+`ui_projection::call` and the VM null-receiver path return `Ok(0.0)` so calling scripts
+continue; mismatched non-source argument shapes (such as the retired six-float stub
+signature) still return `Err` at the host boundary [design]. Historical six-number
+probes and lab expectations remain unchanged.
 
 Process qualification: historical CI belongs to its pinned checkout. Every later
 head requires its own applicable tests, lint, audits and review; the generator
 regression and existing real FunctionTable/VM control must both execute. This note
 records coverage rather than claiming unexecuted current-head results.
+
+## Off-screen projected painter and 3D model surface consumer
+
+[hypothesis] / [design] **Provenance clarification (`#2418`):** There is no published GECK
+Wiki / JIP LN documentation page for `ProjectUITile` and no named public mod script +
+version cited here documenting that `ProjectUITile` renders an isolated XML subtree onto
+the named block of a reference's model or that an exact `1x1` rectangle withdraws it.
+Inspection of an earlier local NVForever prototype is not an `[observed]` fact about the
+original JIP LN `ProjectUITile` command; accordingly, both behaviors (drawing an isolated
+XML subtree onto the named block of the reference's model, and treating an exact `1x1`
+rectangle as withdrawal) are explicitly tagged `[hypothesis]` / `[design]` (and the
+corresponding line in `#2418` is retagged from `[observed]` to `[design]`/`[hypothesis]`).
+
+[design] `nvf_play::tiles::projected_ui` (`ProjectedUiTargets`) now consumes
+`game.ui_extra.projections`: `projected_ui::reconcile` runs before `PlaySet::Ui` to retire
+stale/shadowed sources, and `projected_ui::draw` paints each admitted subtree in isolation
+(`layout::layout_isolated`, viewport shift and clip intersection) into a per-target
+`Camera2d` + `RenderTarget::Image` (`order = -3`) via `tiles::draw::paint` (reusing
+`runtime_images::mark` and `runtime_images::present`). `nvforever::ui_project`
+(`UiProjectPlugin`) binds each published texture onto matching `(reference, block)` mesh
+surfaces in `PostUpdate` after `nif_mirror::MirrorSystems` using an owned unlit
+`NifMaterial` copy with ownership-conditional restoration. Native `0x2925` parameter-frame
+decoding and live GPU held-map captures remain separate follow-up gates.
+
+
+[design] When a native wrist screen and a held projection contend for one mesh,
+the native screen owns the material until it closes; the projection may bind again
+while its request remains. The player StealthField keeps its own copy and a live
+restore target across projection binding, image refresh, withdrawal and native
+acquisition, irrespective of which layer was installed first. Foreign swaps are
+not restored over or removed as field-owned copies. This is NVForever ownership
+policy, not an original-game rendering claim.

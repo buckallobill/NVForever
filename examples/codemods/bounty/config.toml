@@ -1,0 +1,13 @@
+[damage_multiplier]
+type = "float"
+default = 1.25
+min = 0.0
+max = 10.0
+description = "Multiplier applied to incoming combat damage."
+
+[cap_threshold]
+type = "float"
+default = 10.0
+min = 0.0
+max = 10000.0
+description = "A player hit above this damage awards one cap."

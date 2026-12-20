@@ -162,6 +162,24 @@ has them.
   it wears out (health 1 to 0), two sines of 23 and 37 Hz; none while the lock turns
   freely or rests. The original's amount is not measured.
 
+### 2.2 A controller (#5255)
+
+What the original's controller does in this menu is not in the files NVForever reads: the
+help message names the keyboard's movement controls only (§2.0), and the menu file's
+buttons are PC buttons [documented: lockpick_menu.xml]. Players expected the right stick
+to turn the pin and the left stick to turn the screwdriver [observed: issue #5255 and its
+comments, three players on 0.8.1 to 0.9.2]. Observer check 5255-lockpick-controller-sticks
+asks the original.
+
+NVForever [design, #5255; `engine/nvf-play/src/lockpick/stick.rs`]: the right stick's push
+left or right turns the pin at a rate, the push squared, a full push 90° a second (the
+arrow keys' rate); let go, the pin stays. The right trigger past 0.55 holds torque, as do
+the movement controls (the left stick). The right stick's dead zone is the game's for that
+stick (the Controller Dead Zones tweak's, else 0.12). After the menu opens or its help box
+closes, the stick and trigger do nothing until both have been let go once. The D-pad's
+Left and Right turn the pin as the arrow keys. On Android, besides, left-stick X turns the
+pin and the left stick holds no torque (the touch controls, #2436).
+
 ## 3. The rules
 
 | What | Value | Source |
@@ -194,6 +212,16 @@ has them.
   below what the level needs, or with no bobby pin [the owner; the words are
   NVForever's, the original's are executable settings: §2]. `DRSLocked` plays
   [hypothesis].
+- A script's `Activate` with the player as action ref goes the same way (#6146):
+  a door whose OnActivate ends in `Activate` (a common pattern, e.g. Fallout3.esm's
+  `CG04OverseerOfficeDoorSCRIPT`, which checks for the key and for bobby pins and then
+  calls `Activate`) asks for the menu, with the same refusals, rather than only showing
+  the "is locked" line (`nvf-play script_events`, `ScriptEffect::OpenLockpick`)
+  [documented: GECK wiki Activate, "performs the default activation"; hypothesis: the
+  original opens the lockpicking menu here, as the script's own no-pins message
+  implies]. When the menu closes with the lock open, the door is activated again as by
+  hand, so its script runs again and finds it unlocked. Another actor's scripted
+  `Activate` of a locked lock opens no menu.
 - When the lock turns all the way (or is forced open) it is unlocked for good
   (`World::unlock`; as with a key, [hypothesis] for a picked lock) and the menu starts to
   leave 1.5 s later [design]. When the menu has closed, the door or container is
@@ -216,8 +244,10 @@ has them.
   GetMenuTargetRef, "The door/container being picked"].
 - `GetLocked` reads 2 for a lock broken by forcing [documented: GECK wiki GetLocked,
   "locked out"]; `GetIsLockBroken` reads 1 for it [documented: GECK wiki].
-- `ShowLockPickMenu` (console only) and the NVSE events `OnLockpickSuccess`,
-  `OnLockpickBroken`, `OnLockBroken` are not built.
+- `ShowLockPickMenu` (console only, `slpm`) opens the menu on a practice lock: nothing in
+  the world is opened or broken (`fnv_game::functions::console::show_lock_pick_menu`,
+  `nvf_play::lockpick`). The NVSE events `OnLockpickSuccess`, `OnLockpickBroken`,
+  `OnLockBroken` are not built.
 
 ## 6. Sounds
 
@@ -233,7 +263,7 @@ when forcing breaks it; `DRSLocked` when the menu does not open [hypothesis]. Th
 ## 7. Checks
 
 Test aid `NVF_PLAY_TEST_LOCKPICK` (`nvf-play/src/lockpick.rs`). The smoke scenario
-`lockpick` (`tools/smoke/scenarios.toml`): the wall safe 0x00105229 in GSHouseInterior02
+`lockpick` (`tools/smoke/scenarios/`): the wall safe 0x00105229 in GSHouseInterior02
 (level 50, its key `VZKeyDirtyGSHome2SafeKey` not carried, simulation.md §5), the player
 given three bobby pins and standing at it: at Lockpick 30 the activation is refused, at
 55 the menu opens; a pin 20° off the sweet spot strains and breaks; the next, in the
@@ -265,3 +295,7 @@ chooses with the body's eye and 5 units to spare, and stands on a target it can 
 when no ring spot reaches it. Whether the original lets the crosshair through the
 mattress, or measures its reach differently (physics.md §6, the pick sphere), is not
 known.
+
+## Wave 6D-9 Live Observations (2026-11-25)
+
+- **Door/container `Lock`, `Unlock`, `SetOpenKey`, `Get/SetLockedOut`** [observed 2026-11-25, Fallout: New Vegas 1.4.0.525 (`040020D0`) + `xNVSE 6.4.9` + `JIP LN NVSE 57.30 (5730)`, 10 official base masters, `GSDocMitchellHouse` (`0x00103DF9`), isolated clean-room staging (read-only `PrintToConsole`; zero writes to game install or Saves), catalog `tools/capture/nvse/catalogs/wave6d9_dialogue_quests_containers_barter.json`; no DLL, PDB, or third-party source consulted, probes `w6d9_24_lock_unlock_level_key_and_lockedout_door_cont`: `PROBE|w6d9_24_lock_unlock_level_key_and_lockedout_door_cont|d0(0,0,0)|50(1,50)|u(0,50)|z(1,0)|255=255|key(1,badKeeps=1)|lo(1=1:b1:l2,2=2,3=2,-1=2)|c(0,75)` and `w6d9p2_24_lock_omitted_vs_zero_and_term_lo`: `PROBE|w6d9p2_24_lock_omitted_vs_zero_and_term_lo|dOm(1,0)|dZ(1,0)|t3(1,3)|tOm(1,0)|tLo(0=3,1=3,clr=3)`]: confirms `SetOpenKey` ignores non-`KEYM` forms (`badKeeps=1`), `SetLockedOut` accepts `0/1/2` (with `1` setting `GetIsLockBroken == 1` and `GetLocked == 2`) and ignores OOB `3` and `-1`, and notes that `Lock 0` / omitted `Lock` reset door lock level to `0` (`Very Easy`) in the console probe (recorded without reversing existing GECK-documented `Lock 0` door tests).

@@ -15,7 +15,7 @@ crouched, done). `Game::weapon_uses` keeps one per actor; it is not saved.
 | Source | Weapon | Stand | Shots | Pause |
 |---|---|---|---|---|
 | `UseWeapon` | its weapon parameter (equipped when carried) | its stand reference; none when it is the actor itself | one volley of `numberOfShots` | none |
-| Use Weapon package | target 1 when it is a WEAP, else none | the package's location 1 (`fnv_ai::goal`) | Number of Bursts volleys, or on and on (Repeat Fire); each volley a random size between Shots Per Volley min and max | Volley Fire: random between the min and max pause; Auto Fire: none [hypothesis] |
+| Use Weapon package | target 1 when it is a WEAP, or weapon type from object type 21 (unarmed) or 22 (melee) [hypothesis: #3668], else none (including 23 "Weapons: None" until confirmed) | the package's location 1 (`fnv_ai::goal`) | Number of Bursts volleys, or on and on (Repeat Fire); each volley a random size between Shots Per Volley min and max | Volley Fire: random between the min and max pause; Auto Fire: none [hypothesis] |
 
 The function's defaults are the page's: crouch to reload and hold fire on, always hit and
 no damage off.
@@ -28,7 +28,10 @@ no damage off.
   stand reference (at walking pace), or puts it in place at once when it is there, has
   no stand, or has no way there. While a script's use lasts it holds the actor: its
   package's doings, its search and its fight wait (`alert_step` is skipped). When the
-  use is gone, the actor takes up its package again (`AiEvent::WeaponUseOver`).
+  use is gone, the actor takes up its package again (`AiEvent::WeaponUseOver`). Put
+  elsewhere by a script (`Ai::relocate`), or its package changed or taken up afresh, the
+  actor sees its use afresh and walks to its stand again, holding its shots meanwhile
+  (#7057) [design].
 - **In place** the actor turns to its target at the standing turn rate (a package's use
   only out of combat, unless the package has Continue During Combat).
 - **A rooted actor** (`Ai::root`: an Immobile turret, a creature without movement
@@ -51,8 +54,35 @@ For each actor whose use is in place and still to be carried out (`Game::active_
 not done; a package's not while the actor is in combat, unless the package has Continue
 During Combat, read from the use's own package as `Game::package_def` gives it):
 
-- **The gun**: the use's weapon if it is a gun, else the gun drawn on it; a melee or
-  unarmed weapon, or none, swings instead (§3.1).
+- **The gun**: the use's named weapon if it is a gun, else when a package sets
+  `WeaponUse::weapon_type` (object types 21 unarmed, 22 melee [hypothesis: #3668]) a
+  drawn or carried weapon of that class (fists / creature attack for unarmed; nothing
+  when no weapon of class 22 is carried [documented: GECK wiki Use Weapon Package,
+  Notes]), else the gun drawn on it (including object type 23 until confirmed in the
+  original); a melee or unarmed weapon, or none, swings instead (§3.1).
+- **Takes it up**: when a package's weapon type picks a weapon (or the fists) other than
+  the one equipped, the actor equips it, or puts the held weapon away for its fists
+  (`Game::arm_for_weapon_use`), and swings once `outfits.rs` has redressed it and it is
+  drawn; the weapon put away (`WeaponUse::set_aside`) is held again when the use ends
+  (the package changes, a new use, a script's use spent, ResetAI) if the actor still
+  carries it and holds what the use gave it [design, #3668 follow-up: the TTW Citadel
+  initiates, given a frag grenade by their script, stood holding it in their boxing ring,
+  their fist blows played with a grenade in hand].
+  A weapon a **package names** is taken up the same way when the actor carries it [design,
+  #8274: the Misfits of Camp Golf, whose `MisfitsGrenades` (0x00175B96) names
+  `WeapGrenadeFragMisfits`, stood with their service rifles drawn while the grenades flew].
+  The shooter fires once the weapon's model is on it and drawn, or after 3 seconds without
+  one (`use_weapon::REARM_WAIT`), so that a model that cannot be drawn does not leave a
+  quest waiting [design]. Not carried: it fires as before, from what the actor holds.
+- **Aims** [design, #8274]: from the moment the use is in place, pauses between volleys
+  included, the shooter has the pose a combat gunman has (`npc_combat::Fighters::set_users`,
+  read by `attack_anims`): its aim bent up or down to its target, its weapon's sights
+  raised beyond the gunmen's 20 m, its shots' and reloads' clips played. It counts as no
+  fighter anywhere else. Before, `attack_anims` dropped the clips of anyone without a
+  fighter's pose, so Orris and the Misfits fired without moving.
+- **Throws** [design, #8274]: a thrown weapon's projectile leaves the hand at its attack
+  clip's `Release` key (`AttackTimes::release`), as the player's does, even when the use is
+  over by then; not if the thrower has fallen.
 - **Holds fire** while restrained, while the target is more than 256 units from the
   "target should be here" reference, and, with Hold Fire When Blocked, while anyone else
   stands in the line of fire (`combat_tactics::in_line_of_fire`); also until its weapon
@@ -79,14 +109,28 @@ During Combat, read from the use's own package as `Game::package_def` gives it):
   retain their existing space handling.
   Shots at a marker count even without a collision; finite script uses end when spent,
   and Repeat Fire continues while its package holds.
-- **Always Hit**: a cone of 0 (straight at the aim point; cover between can still stop it).
+- **Always Hit**: a cone of 0 (straight at the aim point for zero-gravity/hitscan shots;
+  gravity-affected thrown/ballistic projectiles solve their low ballistic arc via
+  `fnv_combat::vats::lob_dir` and, when `Always Hit` is set, still resolve onto their
+  live non-ghost actor target if a moving target or cover would otherwise make the throw
+  hit the ground or expire [design, #3062]). Cover between can still stop straight
+  zero-gravity shots.
 - **Do No Damage**: `ActorFire::harmless` → `By::harmless`: the projectile flies, strikes,
   shows its impact and plays its sound. It runs the hit reference's OnHit/OnHitWith
   through `Game::harmless_hit`, without damage or an explosion [design: `nvf-play/src/combat.rs`].
 - **Crouch To Reload**: `WeaponUse::crouched` while the cycle reloads; `Game::sneaks` reads it.
 - **The end**: all shots fired, or the target dead or gone: `Game::end_weapon_use` removes a
   script's use (the AI sends the actor back to its package) or meets a package's goal (its
-  end script runs; the use stays, done, until the package changes).
+  end script runs; the use stays, done, until the package changes). A list package (not
+  a script package, not Once Per Day) aimed at an object that is there, such as a
+  practice target or a marker, begins afresh when the next choice picks it again: its
+  goal is forgotten, its begin script runs, and the AI takes it up anew with a new use, so
+  a practice range fires round after round (`Game::use_weapon_fires_again`) [hypothesis,
+  #5449: the owner saw TTW's Citadel initiates not shoot at their targets; our run had
+  the one on `CitInitiatePracticeRifleBASE` fire its Number of Bursts 3 in the first
+  seconds, then the package stayed done through its hours; the pause between rounds, the
+  next periodic choice (about 10 s), is ours]. One aimed at an actor stays done: the
+  staged shots and scripted kills run end scripts that must not repeat [design].
 - A script's use comes before the combat AI (`npc_combat` skips the actor), as the shipped
   scripts call StartCombat with UseWeapon (spec note §2). ResetAI drops the use.
 - A package's use with Continue During Combat, in a combat state, keeps the combat AI
@@ -157,15 +201,12 @@ melee fighters (docs/design/combat-ai.md §14.4, §15; `npc_combat`):
 - **Swings**: facing the target (`USE_FACING`), its weapon drawn, within reach and within
   128 units of height, every `STRIKE_SECONDS` over the weapon's attack speed (Attack Mult),
   with volley pauses holding the next blow as on upstream main 63db0209c [design:
-  `use_weapon::Swinger::advance`, #2535]. Scripted swings play no attack clip yet:
-  `npc_combat::fight` clears fighter poses and skips actors controlled by the use,
-  while `attack_anims::start` requires a fighter pitch or an existing attack pose.
-  Clip-bound scripted cadence therefore remains open [design, #2535]. The shared
-  `SwingClip::ready_in` calculation remains available to a creature's swings if timing
-  is published (a person's keep upstream's base timer, brought forward to an earlier
-  `a:` key: creatures only, the maintainer's decision of 2026-11-18 on #2971), but
-  in play the no-clip path uses the base timer and existing Hit delay (fallback
-  `DEFAULT_HIT`), without a combo
+  `use_weapon::Swinger::advance`, #2535]. The swings play their attack clips, as the
+  shooter has a pose (§3, Aims; #8274), so a creature's next blow waits for its clip
+  (`SwingClip::ready_in`) and a person's keeps the base timer, brought forward to an
+  earlier `a:` key (the maintainer's decision of 2026-11-18 on #2971); blows land at the
+  clip's `Hit` key and go on as a combo as a fighter's do. Where the rig has no clip the
+  base timer and the Hit delay (fallback `DEFAULT_HIT`) stand
   [design: `use_weapon::swing`, `Swinger::advance`]. No block or attack-chance roll:
   the script asks for the blows [hypothesis]. A blow lands as an `ActorStrike`
   (damage, the target's block, impacts and sounds as any NPC blow) [design].
@@ -179,11 +220,10 @@ melee fighters (docs/design/combat-ai.md §14.4, §15; `npc_combat`):
 
 ## 4. Not built
 
-- Melee: scripted attack clip playback and clip-bound cadence [design, #2535: open];
-  harmless blows' sound and impact; power attacks; a package's melee use walking
+- Melee: harmless blows' sound and impact; power attacks; a package's melee use walking
   up to its target (with Continue During Combat and its target standing beyond reach, the
   shooter holds the fight and lands no blow, §3).
-- Swapping the drawn model: a use naming a weapon other than the one drawn fires that
+- Swapping the drawn model for a named weapon the actor does not carry: it fires that
   weapon's shots from the drawn model.
 - Grabbing a weapon the actor does not carry.
 - Walls as "blocked"; ammunition (unlimited, as the combat AI's).
@@ -206,7 +246,7 @@ melee fighters (docs/design/combat-ai.md §14.4, §15; `npc_combat`):
 - Unit tests: `fnv_game::use_weapon` (volleys and pauses), `crates/fnv-ai/tests/carry.rs`
   (a package walks to its place, faces its target, meets its goal when spent; the function
   walks the actor to its stand reference and back to its package after).
-- Smoke scenario `use-weapon` (tools/smoke/scenarios.toml): Violet fires three always-hit,
+- Smoke scenario `use-weapon` (tools/smoke/scenarios/): Violet fires three always-hit,
   harmless shots at the player from her own place; all three land, the player is not hurt,
   she goes back to her package.
 - Unit test `a_melee_use_closes_in_on_its_target_within_its_reach` (`crates/fnv-ai/tests/carry.rs`):

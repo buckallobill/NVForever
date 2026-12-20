@@ -35,9 +35,9 @@
 //!   line in response", and the same for the others; design: who is valid and how near,
 //!   as DeathResponse]. NormalToAlert is answered by NormalToAlertResponse and
 //!   NormalToCombat by StartCombatResponse [hypothesis: the topics are not on the page;
-//!   NormalToAlertResponse's lines answer a noise heard ("Yeah, I heard it too"),
-//!   StartCombatResponse's are a fighter's word as a fight begins ("Ready as I'll ever
-//!   be"), observed in FalloutNV.esm's lines].
+//!   NormalToAlertResponse's lines agree that a noise was heard, StartCombatResponse's
+//!   are a fighter's word of readiness as a fight begins, observed in FalloutNV.esm's
+//!   lines].
 //! - **OnFire, Poisoned** ([`Game::effect_started_lines`], from
 //!   `Game::apply_hit_effect`): when a hit's effect resisted by Fire Resistance or Poison
 //!   Resistance takes hold (not when it only lasts longer) [documented: Combat Tab, "Said
@@ -227,7 +227,7 @@ impl Game<'_> {
     /// speaking, and no conversation or menu holds the game (as Detection lines,
     /// `Game::detection_bark`). Returns the line said.
     pub fn combat_line(&mut self, actor: FormId, about: Option<FormId>, topic: &'static str) -> Option<FormId> {
-        if self.menu.is_some() || self.dialogue.is_some() || self.is_talking(actor) || self.is_dead(actor) {
+        if self.time_held() || self.talks_with_player(actor) || self.is_talking(actor) || self.is_dead(actor) {
             return None;
         }
         // The player's Remove Follower Topics tweak: companions keep their hurts and wants
@@ -287,8 +287,7 @@ impl Game<'_> {
     /// A hit's effect took hold on `target` (`Game::apply_hit_effect`): one resisted by
     /// Fire Resistance says OnFire, one by Poison Resistance Poisoned (module notes).
     pub(crate) fn effect_started_lines(&mut self, target: FormId, caster: Option<FormId>, applied: &[crate::aid::Applied]) {
-        let data = self.data;
-        let resisted = |code: u16| applied.iter().any(|a| !a.extended && data.magic_effects.get(&a.effect).is_some_and(|m| m.resistance == Some(code)));
+        let resisted = |code: u16| applied.iter().any(|a| !a.extended && self.magic_effect_def(a.effect).is_some_and(|m| m.resistance == Some(code)));
         if resisted(FIRE_RESISTANCE) {
             self.combat_line(target, caster, "OnFire");
         } else if resisted(crate::actor_values::POISON_RESISTANCE) {
@@ -340,7 +339,7 @@ impl Game<'_> {
         // The attack's effort cuts the actor's own Hit grunt: a blow taken just before the
         // swing would silence it otherwise (combat-dialogue.md §2).
         let cuts_hit = self.saying_topic(actor, "Hit");
-        if self.menu.is_some() || self.dialogue.is_some() || (self.is_talking(actor) && !cuts_hit) || self.is_dead(actor) {
+        if self.time_held() || self.talks_with_player(actor) || (self.is_talking(actor) && !cuts_hit) || self.is_dead(actor) {
             return None;
         }
         let t = self.combat_timing();
@@ -442,7 +441,12 @@ impl Game<'_> {
     pub(crate) fn death_line(&mut self, actor: FormId, killer: Option<FormId>) {
         self.combat_lines.next_attack.remove(&actor);
         self.combat_lines.marks.remove(&actor);
-        if self.loading || self.menu.is_some() || self.dialogue.is_some() {
+        if self.loading || self.time_held() {
+            return;
+        }
+        // A SayTo line goes on to its end, and the actor's OnDeath waits for it
+        // (`Game::keeps_saying`, #7372); no Death line over it [hypothesis].
+        if self.keeps_saying(actor) {
             return;
         }
         self.cut_line(actor);

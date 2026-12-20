@@ -1,0 +1,593 @@
+{
+ "format": "fnv.capture.steps/1",
+ "name": "drivables102",
+ "title": "New Vegas Drivables 1.0.2 runtime-compiled probes",
+ "start": "Start with a fresh coc GSProspectorSaloonInterior in a disposable session with no save writes. All 66 documented command names and all 10 Drv:On* event names come from the public New Vegas Drivables 1.0.2 author guide. See https://into-the-rough.github.io/new-vegas-drivables/modders.html#commands and https://into-the-rough.github.io/new-vegas-drivables/modders.html#events. The names DrvReserved42F8 at 0x42F8 and DrvReserved4316 at 0x4316 were observed directly in the runtime registration log (nvse.log) printed by xNVSE 6.4.9 when NewVegasDrivables 102 loaded in Fallout: New Vegas 1.4.0.525. They fill the two unused slots in the 0x42D8–0x4317 opcode range. The observation used black-box runtime execution only. NewVegasDrivables.dll and plugin source code were not consulted.",
+ "steps": [
+  {
+   "query": "ref rP\nref rT\nBegin Function { }\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nSetFunctionValue (GetNVSEVersionFull)\nEnd\n",
+   "label": "drivables102.meta.nvse",
+   "field": "value"
+  },
+  {
+   "query": "ref rP\nref rT\nBegin Function { }\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nSetFunctionValue (IsPluginInstalled \"NewVegasDrivables\")\nEnd\n",
+   "label": "drivables102.meta.installed",
+   "field": "value"
+  },
+  {
+   "query": "ref rP\nref rT\nBegin Function { }\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nSetFunctionValue (GetPluginVersion \"NewVegasDrivables\")\nEnd\n",
+   "label": "drivables102.meta.version",
+   "field": "value"
+  },
+  {
+   "query": "int iOpcode\nBegin Function { }\nlet iOpcode := GetCommandOpcode \"DrvStartRide\"\nSetFunctionValue (iOpcode)\nEnd\n",
+   "label": "drivables102.opcode.DrvStartRide",
+   "field": "value"
+  },
+  {
+   "query": "int iOpcode\nBegin Function { }\nlet iOpcode := GetCommandOpcode \"DrvStartRideTo\"\nSetFunctionValue (iOpcode)\nEnd\n",
+   "label": "drivables102.opcode.DrvStartRideTo",
+   "field": "value"
+  },
+  {
+   "query": "int iOpcode\nBegin Function { }\nlet iOpcode := GetCommandOpcode \"DrvStartChase\"\nSetFunctionValue (iOpcode)\nEnd\n",
+   "label": "drivables102.opcode.DrvStartChase",
+   "field": "value"
+  },
+  {
+   "query": "int iOpcode\nBegin Function { }\nlet iOpcode := GetCommandOpcode \"DrvStopRide\"\nSetFunctionValue (iOpcode)\nEnd\n",
+   "label": "drivables102.opcode.DrvStopRide",
+   "field": "value"
+  },
+  {
+   "query": "int iOpcode\nBegin Function { }\nlet iOpcode := GetCommandOpcode \"DrvGetRideState\"\nSetFunctionValue (iOpcode)\nEnd\n",
+   "label": "drivables102.opcode.DrvGetRideState",
+   "field": "value"
+  },
+  {
+   "query": "int iOpcode\nBegin Function { }\nlet iOpcode := GetCommandOpcode \"DrvGetRideDriver\"\nSetFunctionValue (iOpcode)\nEnd\n",
+   "label": "drivables102.opcode.DrvGetRideDriver",
+   "field": "value"
+  },
+  {
+   "query": "int iOpcode\nBegin Function { }\nlet iOpcode := GetCommandOpcode \"DrvGetRideTarget\"\nSetFunctionValue (iOpcode)\nEnd\n",
+   "label": "drivables102.opcode.DrvGetRideTarget",
+   "field": "value"
+  },
+  {
+   "query": "int iOpcode\nBegin Function { }\nlet iOpcode := GetCommandOpcode \"DrvSetRideSpeed\"\nSetFunctionValue (iOpcode)\nEnd\n",
+   "label": "drivables102.opcode.DrvSetRideSpeed",
+   "field": "value"
+  },
+  {
+   "query": "int iOpcode\nBegin Function { }\nlet iOpcode := GetCommandOpcode \"DrvSetRideAggression\"\nSetFunctionValue (iOpcode)\nEnd\n",
+   "label": "drivables102.opcode.DrvSetRideAggression",
+   "field": "value"
+  },
+  {
+   "query": "int iOpcode\nBegin Function { }\nlet iOpcode := GetCommandOpcode \"DrvRepairVehicle\"\nSetFunctionValue (iOpcode)\nEnd\n",
+   "label": "drivables102.opcode.DrvRepairVehicle",
+   "field": "value"
+  },
+  {
+   "query": "int iOpcode\nBegin Function { }\nlet iOpcode := GetCommandOpcode \"DrvRefuel\"\nSetFunctionValue (iOpcode)\nEnd\n",
+   "label": "drivables102.opcode.DrvRefuel",
+   "field": "value"
+  },
+  {
+   "query": "int iOpcode\nBegin Function { }\nlet iOpcode := GetCommandOpcode \"DrvGetPlayerVehicle\"\nSetFunctionValue (iOpcode)\nEnd\n",
+   "label": "drivables102.opcode.DrvGetPlayerVehicle",
+   "field": "value"
+  },
+  {
+   "query": "int iOpcode\nBegin Function { }\nlet iOpcode := GetCommandOpcode \"DrvGetVehicleHealth\"\nSetFunctionValue (iOpcode)\nEnd\n",
+   "label": "drivables102.opcode.DrvGetVehicleHealth",
+   "field": "value"
+  },
+  {
+   "query": "int iOpcode\nBegin Function { }\nlet iOpcode := GetCommandOpcode \"DrvGetFuel\"\nSetFunctionValue (iOpcode)\nEnd\n",
+   "label": "drivables102.opcode.DrvGetFuel",
+   "field": "value"
+  },
+  {
+   "query": "int iOpcode\nBegin Function { }\nlet iOpcode := GetCommandOpcode \"DrvSetFuel\"\nSetFunctionValue (iOpcode)\nEnd\n",
+   "label": "drivables102.opcode.DrvSetFuel",
+   "field": "value"
+  },
+  {
+   "query": "int iOpcode\nBegin Function { }\nlet iOpcode := GetCommandOpcode \"DrvSpawnVehicle\"\nSetFunctionValue (iOpcode)\nEnd\n",
+   "label": "drivables102.opcode.DrvSpawnVehicle",
+   "field": "value"
+  },
+  {
+   "query": "int iOpcode\nBegin Function { }\nlet iOpcode := GetCommandOpcode \"DrvMount\"\nSetFunctionValue (iOpcode)\nEnd\n",
+   "label": "drivables102.opcode.DrvMount",
+   "field": "value"
+  },
+  {
+   "query": "int iOpcode\nBegin Function { }\nlet iOpcode := GetCommandOpcode \"DrvDismount\"\nSetFunctionValue (iOpcode)\nEnd\n",
+   "label": "drivables102.opcode.DrvDismount",
+   "field": "value"
+  },
+  {
+   "query": "int iOpcode\nBegin Function { }\nlet iOpcode := GetCommandOpcode \"DrvRecoverVehicle\"\nSetFunctionValue (iOpcode)\nEnd\n",
+   "label": "drivables102.opcode.DrvRecoverVehicle",
+   "field": "value"
+  },
+  {
+   "query": "int iOpcode\nBegin Function { }\nlet iOpcode := GetCommandOpcode \"DrvDamageVehicle\"\nSetFunctionValue (iOpcode)\nEnd\n",
+   "label": "drivables102.opcode.DrvDamageVehicle",
+   "field": "value"
+  },
+  {
+   "query": "int iOpcode\nBegin Function { }\nlet iOpcode := GetCommandOpcode \"DrvPopTyre\"\nSetFunctionValue (iOpcode)\nEnd\n",
+   "label": "drivables102.opcode.DrvPopTyre",
+   "field": "value"
+  },
+  {
+   "query": "int iOpcode\nBegin Function { }\nlet iOpcode := GetCommandOpcode \"DrvSetVehicleLocked\"\nSetFunctionValue (iOpcode)\nEnd\n",
+   "label": "drivables102.opcode.DrvSetVehicleLocked",
+   "field": "value"
+  },
+  {
+   "query": "int iOpcode\nBegin Function { }\nlet iOpcode := GetCommandOpcode \"DrvSetHorseTack\"\nSetFunctionValue (iOpcode)\nEnd\n",
+   "label": "drivables102.opcode.DrvSetHorseTack",
+   "field": "value"
+  },
+  {
+   "query": "int iOpcode\nBegin Function { }\nlet iOpcode := GetCommandOpcode \"DrvAddDriver\"\nSetFunctionValue (iOpcode)\nEnd\n",
+   "label": "drivables102.opcode.DrvAddDriver",
+   "field": "value"
+  },
+  {
+   "query": "int iOpcode\nBegin Function { }\nlet iOpcode := GetCommandOpcode \"DrvStartEncounter\"\nSetFunctionValue (iOpcode)\nEnd\n",
+   "label": "drivables102.opcode.DrvStartEncounter",
+   "field": "value"
+  },
+  {
+   "query": "int iOpcode\nBegin Function { }\nlet iOpcode := GetCommandOpcode \"DrvGetEncounterAlive\"\nSetFunctionValue (iOpcode)\nEnd\n",
+   "label": "drivables102.opcode.DrvGetEncounterAlive",
+   "field": "value"
+  },
+  {
+   "query": "int iOpcode\nBegin Function { }\nlet iOpcode := GetCommandOpcode \"DrvSetVehicleFault\"\nSetFunctionValue (iOpcode)\nEnd\n",
+   "label": "drivables102.opcode.DrvSetVehicleFault",
+   "field": "value"
+  },
+  {
+   "query": "int iOpcode\nBegin Function { }\nlet iOpcode := GetCommandOpcode \"DrvHasVehicleFault\"\nSetFunctionValue (iOpcode)\nEnd\n",
+   "label": "drivables102.opcode.DrvHasVehicleFault",
+   "field": "value"
+  },
+  {
+   "query": "int iOpcode\nBegin Function { }\nlet iOpcode := GetCommandOpcode \"DrvSetVehicleRestoration\"\nSetFunctionValue (iOpcode)\nEnd\n",
+   "label": "drivables102.opcode.DrvSetVehicleRestoration",
+   "field": "value"
+  },
+  {
+   "query": "int iOpcode\nBegin Function { }\nlet iOpcode := GetCommandOpcode \"DrvRestoreVehicle\"\nSetFunctionValue (iOpcode)\nEnd\n",
+   "label": "drivables102.opcode.DrvRestoreVehicle",
+   "field": "value"
+  },
+  {
+   "query": "int iOpcode\nBegin Function { }\nlet iOpcode := GetCommandOpcode \"DrvStartRace\"\nSetFunctionValue (iOpcode)\nEnd\n",
+   "label": "drivables102.opcode.DrvStartRace",
+   "field": "value"
+  },
+  {
+   "query": "int iOpcode\nBegin Function { }\nlet iOpcode := GetCommandOpcode \"DrvEndRace\"\nSetFunctionValue (iOpcode)\nEnd\n",
+   "label": "drivables102.opcode.DrvEndRace",
+   "field": "value"
+  },
+  {
+   "query": "int iOpcode\nBegin Function { }\nlet iOpcode := GetCommandOpcode \"DrvReserved42F8\"\nSetFunctionValue (iOpcode)\nEnd\n",
+   "label": "drivables102.opcode.DrvReserved42F8",
+   "field": "value"
+  },
+  {
+   "query": "int iOpcode\nBegin Function { }\nlet iOpcode := GetCommandOpcode \"DrvHorseCrap\"\nSetFunctionValue (iOpcode)\nEnd\n",
+   "label": "drivables102.opcode.DrvHorseCrap",
+   "field": "value"
+  },
+  {
+   "query": "int iOpcode\nBegin Function { }\nlet iOpcode := GetCommandOpcode \"IsDriving\"\nSetFunctionValue (iOpcode)\nEnd\n",
+   "label": "drivables102.opcode.IsDriving",
+   "field": "value"
+  },
+  {
+   "query": "int iOpcode\nBegin Function { }\nlet iOpcode := GetCommandOpcode \"IsRiding\"\nSetFunctionValue (iOpcode)\nEnd\n",
+   "label": "drivables102.opcode.IsRiding",
+   "field": "value"
+  },
+  {
+   "query": "int iOpcode\nBegin Function { }\nlet iOpcode := GetCommandOpcode \"DrvGetActorVehicle\"\nSetFunctionValue (iOpcode)\nEnd\n",
+   "label": "drivables102.opcode.DrvGetActorVehicle",
+   "field": "value"
+  },
+  {
+   "query": "int iOpcode\nBegin Function { }\nlet iOpcode := GetCommandOpcode \"DrvGetVehicleDriver\"\nSetFunctionValue (iOpcode)\nEnd\n",
+   "label": "drivables102.opcode.DrvGetVehicleDriver",
+   "field": "value"
+  },
+  {
+   "query": "int iOpcode\nBegin Function { }\nlet iOpcode := GetCommandOpcode \"IsPassenger\"\nSetFunctionValue (iOpcode)\nEnd\n",
+   "label": "drivables102.opcode.IsPassenger",
+   "field": "value"
+  },
+  {
+   "query": "int iOpcode\nBegin Function { }\nlet iOpcode := GetCommandOpcode \"IsInVehicle\"\nSetFunctionValue (iOpcode)\nEnd\n",
+   "label": "drivables102.opcode.IsInVehicle",
+   "field": "value"
+  },
+  {
+   "query": "int iOpcode\nBegin Function { }\nlet iOpcode := GetCommandOpcode \"IsDrivable\"\nSetFunctionValue (iOpcode)\nEnd\n",
+   "label": "drivables102.opcode.IsDrivable",
+   "field": "value"
+  },
+  {
+   "query": "int iOpcode\nBegin Function { }\nlet iOpcode := GetCommandOpcode \"DrvGetVehicleType\"\nSetFunctionValue (iOpcode)\nEnd\n",
+   "label": "drivables102.opcode.DrvGetVehicleType",
+   "field": "value"
+  },
+  {
+   "query": "int iOpcode\nBegin Function { }\nlet iOpcode := GetCommandOpcode \"DrvGetPassengerCount\"\nSetFunctionValue (iOpcode)\nEnd\n",
+   "label": "drivables102.opcode.DrvGetPassengerCount",
+   "field": "value"
+  },
+  {
+   "query": "int iOpcode\nBegin Function { }\nlet iOpcode := GetCommandOpcode \"DrvGetPassenger\"\nSetFunctionValue (iOpcode)\nEnd\n",
+   "label": "drivables102.opcode.DrvGetPassenger",
+   "field": "value"
+  },
+  {
+   "query": "int iOpcode\nBegin Function { }\nlet iOpcode := GetCommandOpcode \"DrvGetVehicleSpeed\"\nSetFunctionValue (iOpcode)\nEnd\n",
+   "label": "drivables102.opcode.DrvGetVehicleSpeed",
+   "field": "value"
+  },
+  {
+   "query": "int iOpcode\nBegin Function { }\nlet iOpcode := GetCommandOpcode \"IsEngineRunning\"\nSetFunctionValue (iOpcode)\nEnd\n",
+   "label": "drivables102.opcode.IsEngineRunning",
+   "field": "value"
+  },
+  {
+   "query": "int iOpcode\nBegin Function { }\nlet iOpcode := GetCommandOpcode \"IsVehicleLocked\"\nSetFunctionValue (iOpcode)\nEnd\n",
+   "label": "drivables102.opcode.IsVehicleLocked",
+   "field": "value"
+  },
+  {
+   "query": "int iOpcode\nBegin Function { }\nlet iOpcode := GetCommandOpcode \"IsVehicleOccupied\"\nSetFunctionValue (iOpcode)\nEnd\n",
+   "label": "drivables102.opcode.IsVehicleOccupied",
+   "field": "value"
+  },
+  {
+   "query": "int iOpcode\nBegin Function { }\nlet iOpcode := GetCommandOpcode \"IsVehicleWrecked\"\nSetFunctionValue (iOpcode)\nEnd\n",
+   "label": "drivables102.opcode.IsVehicleWrecked",
+   "field": "value"
+  },
+  {
+   "query": "int iOpcode\nBegin Function { }\nlet iOpcode := GetCommandOpcode \"DrvGetVehicleCondition\"\nSetFunctionValue (iOpcode)\nEnd\n",
+   "label": "drivables102.opcode.DrvGetVehicleCondition",
+   "field": "value"
+  },
+  {
+   "query": "int iOpcode\nBegin Function { }\nlet iOpcode := GetCommandOpcode \"DrvGetFuelCapacity\"\nSetFunctionValue (iOpcode)\nEnd\n",
+   "label": "drivables102.opcode.DrvGetFuelCapacity",
+   "field": "value"
+  },
+  {
+   "query": "int iOpcode\nBegin Function { }\nlet iOpcode := GetCommandOpcode \"CanUseVehicle\"\nSetFunctionValue (iOpcode)\nEnd\n",
+   "label": "drivables102.opcode.CanUseVehicle",
+   "field": "value"
+  },
+  {
+   "query": "int iOpcode\nBegin Function { }\nlet iOpcode := GetCommandOpcode \"DrvGetVehicleUseFailure\"\nSetFunctionValue (iOpcode)\nEnd\n",
+   "label": "drivables102.opcode.DrvGetVehicleUseFailure",
+   "field": "value"
+  },
+  {
+   "query": "int iOpcode\nBegin Function { }\nlet iOpcode := GetCommandOpcode \"DrvGetActiveHorse\"\nSetFunctionValue (iOpcode)\nEnd\n",
+   "label": "drivables102.opcode.DrvGetActiveHorse",
+   "field": "value"
+  },
+  {
+   "query": "int iOpcode\nBegin Function { }\nlet iOpcode := GetCommandOpcode \"IsStabled\"\nSetFunctionValue (iOpcode)\nEnd\n",
+   "label": "drivables102.opcode.IsStabled",
+   "field": "value"
+  },
+  {
+   "query": "int iOpcode\nBegin Function { }\nlet iOpcode := GetCommandOpcode \"DrvGetHorseCommand\"\nSetFunctionValue (iOpcode)\nEnd\n",
+   "label": "drivables102.opcode.DrvGetHorseCommand",
+   "field": "value"
+  },
+  {
+   "query": "int iOpcode\nBegin Function { }\nlet iOpcode := GetCommandOpcode \"DrvSetHorseCommand\"\nSetFunctionValue (iOpcode)\nEnd\n",
+   "label": "drivables102.opcode.DrvSetHorseCommand",
+   "field": "value"
+  },
+  {
+   "query": "int iOpcode\nBegin Function { }\nlet iOpcode := GetCommandOpcode \"DrvGetHorseBond\"\nSetFunctionValue (iOpcode)\nEnd\n",
+   "label": "drivables102.opcode.DrvGetHorseBond",
+   "field": "value"
+  },
+  {
+   "query": "int iOpcode\nBegin Function { }\nlet iOpcode := GetCommandOpcode \"DrvGetHorseTrait\"\nSetFunctionValue (iOpcode)\nEnd\n",
+   "label": "drivables102.opcode.DrvGetHorseTrait",
+   "field": "value"
+  },
+  {
+   "query": "int iOpcode\nBegin Function { }\nlet iOpcode := GetCommandOpcode \"DrvGetHorseStamina\"\nSetFunctionValue (iOpcode)\nEnd\n",
+   "label": "drivables102.opcode.DrvGetHorseStamina",
+   "field": "value"
+  },
+  {
+   "query": "int iOpcode\nBegin Function { }\nlet iOpcode := GetCommandOpcode \"IsHorsePanicking\"\nSetFunctionValue (iOpcode)\nEnd\n",
+   "label": "drivables102.opcode.IsHorsePanicking",
+   "field": "value"
+  },
+  {
+   "query": "int iOpcode\nBegin Function { }\nlet iOpcode := GetCommandOpcode \"DrvSetHorseName\"\nSetFunctionValue (iOpcode)\nEnd\n",
+   "label": "drivables102.opcode.DrvSetHorseName",
+   "field": "value"
+  },
+  {
+   "query": "int iOpcode\nBegin Function { }\nlet iOpcode := GetCommandOpcode \"DrvReserved4316\"\nSetFunctionValue (iOpcode)\nEnd\n",
+   "label": "drivables102.opcode.DrvReserved4316",
+   "field": "value"
+  },
+  {
+   "query": "int iOpcode\nBegin Function { }\nlet iOpcode := GetCommandOpcode \"DrvSetHorseBond\"\nSetFunctionValue (iOpcode)\nEnd\n",
+   "label": "drivables102.opcode.DrvSetHorseBond",
+   "field": "value"
+  },
+  {
+   "query": "int iOpcode\nBegin Function { }\nlet iOpcode := GetCommandOpcode \"DrvSeatPlayer\"\nSetFunctionValue (iOpcode)\nEnd\n",
+   "label": "drivables102.opcode.DrvSeatPlayer",
+   "field": "value"
+  },
+  {
+   "query": "int iOpcode\nBegin Function { }\nlet iOpcode := GetCommandOpcode \"DrvRecordRoute\"\nSetFunctionValue (iOpcode)\nEnd\n",
+   "label": "drivables102.opcode.DrvRecordRoute",
+   "field": "value"
+  },
+  {
+   "query": "int iOpcode\nBegin Function { }\nlet iOpcode := GetCommandOpcode \"DrvMarkRoute\"\nSetFunctionValue (iOpcode)\nEnd\n",
+   "label": "drivables102.opcode.DrvMarkRoute",
+   "field": "value"
+  },
+  {
+   "query": "int iOpcode\nBegin Function { }\nlet iOpcode := GetCommandOpcode \"DrvContinueRide\"\nSetFunctionValue (iOpcode)\nEnd\n",
+   "label": "drivables102.opcode.DrvContinueRide",
+   "field": "value"
+  },
+  {
+   "query": "ref rP\nref rT\nBegin Function { }\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nSetFunctionValue (DrvGetPlayerVehicle)\nEnd\n",
+   "label": "drivables102.baseline.DrvGetPlayerVehicle",
+   "field": "value"
+  },
+  {
+   "query": "ref rP\nref rT\nBegin Function { }\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nSetFunctionValue (DrvGetActiveHorse)\nEnd\n",
+   "label": "drivables102.baseline.DrvGetActiveHorse",
+   "field": "value"
+  },
+  {
+   "query": "ref rP\nref rT\nBegin Function { }\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nSetFunctionValue (rP.IsDrivable)\nEnd\n",
+   "label": "drivables102.baseline.rP.IsDrivable",
+   "field": "value"
+  },
+  {
+   "query": "ref rP\nref rT\nBegin Function { }\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nSetFunctionValue (rP.CanUseVehicle rP)\nEnd\n",
+   "label": "drivables102.baseline.rP.CanUseVehicle",
+   "field": "value"
+  },
+  {
+   "query": "ref rP\nref rT\nBegin Function { }\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nSetFunctionValue (rP.DrvGetVehicleUseFailure rP)\nEnd\n",
+   "label": "drivables102.baseline.rP.DrvGetVehicleUseFailure",
+   "field": "value"
+  },
+  {
+   "query": "ref rP\nref rT\nBegin Function { }\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nSetFunctionValue (rP.DrvGetActorVehicle)\nEnd\n",
+   "label": "drivables102.baseline.rP.DrvGetActorVehicle",
+   "field": "value"
+  },
+  {
+   "query": "ref rP\nref rT\nBegin Function { }\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nSetFunctionValue (rP.IsStabled)\nEnd\n",
+   "label": "drivables102.baseline.rP.IsStabled",
+   "field": "value"
+  },
+  {
+   "query": "ref rP\nref rT\nBegin Function { }\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nSetFunctionValue (rP.DrvGetVehicleType)\nEnd\n",
+   "label": "drivables102.baseline.rP.DrvGetVehicleType",
+   "field": "value"
+  },
+  {
+   "query": "ref rP\nref rT\nBegin Function { }\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nSetFunctionValue (rP.DrvGetPassengerCount)\nEnd\n",
+   "label": "drivables102.baseline.rP.DrvGetPassengerCount",
+   "field": "value"
+  },
+  {
+   "query": "ref rP\nref rT\nBegin Function { }\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nSetFunctionValue (rP.IsEngineRunning)\nEnd\n",
+   "label": "drivables102.baseline.rP.IsEngineRunning",
+   "field": "value"
+  },
+  {
+   "query": "ref rP\nref rT\nBegin Function { }\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nSetFunctionValue (rP.IsVehicleLocked)\nEnd\n",
+   "label": "drivables102.baseline.rP.IsVehicleLocked",
+   "field": "value"
+  },
+  {
+   "query": "ref rP\nref rT\nBegin Function { }\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nSetFunctionValue (rP.IsVehicleOccupied)\nEnd\n",
+   "label": "drivables102.baseline.rP.IsVehicleOccupied",
+   "field": "value"
+  },
+  {
+   "query": "ref rP\nref rT\nBegin Function { }\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nSetFunctionValue (rP.IsVehicleWrecked)\nEnd\n",
+   "label": "drivables102.baseline.rP.IsVehicleWrecked",
+   "field": "value"
+  },
+  {
+   "query": "ref rP\nref rT\nBegin Function { }\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nSetFunctionValue (rP.DrvHasVehicleFault)\nEnd\n",
+   "label": "drivables102.baseline.rP.DrvHasVehicleFault",
+   "field": "value"
+  },
+  {
+   "query": "ref rP\nref rT\nBegin Function { }\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nSetFunctionValue (rP.DrvGetVehicleSpeed)\nEnd\n",
+   "label": "drivables102.baseline.rP.DrvGetVehicleSpeed",
+   "field": "value"
+  },
+  {
+   "query": "ref rP\nref rT\nBegin Function { }\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nSetFunctionValue (rP.DrvGetVehicleHealth)\nEnd\n",
+   "label": "drivables102.baseline.rP.DrvGetVehicleHealth",
+   "field": "value"
+  },
+  {
+   "query": "ref rP\nref rT\nBegin Function { }\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nSetFunctionValue (rP.DrvGetVehicleCondition)\nEnd\n",
+   "label": "drivables102.baseline.rP.DrvGetVehicleCondition",
+   "field": "value"
+  },
+  {
+   "query": "ref rP\nref rT\nBegin Function { }\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nSetFunctionValue (rP.DrvGetFuel)\nEnd\n",
+   "label": "drivables102.baseline.rP.DrvGetFuel",
+   "field": "value"
+  },
+  {
+   "query": "ref rP\nref rT\nBegin Function { }\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nSetFunctionValue (rP.DrvGetFuelCapacity)\nEnd\n",
+   "label": "drivables102.baseline.rP.DrvGetFuelCapacity",
+   "field": "value"
+  },
+  {
+   "query": "ref rP\nref rT\nBegin Function { }\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nSetFunctionValue (rT.IsDrivable)\nEnd\n",
+   "label": "drivables102.baseline.rT.IsDrivable",
+   "field": "value"
+  },
+  {
+   "query": "ref rP\nref rT\nBegin Function { }\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nSetFunctionValue (rT.CanUseVehicle rP)\nEnd\n",
+   "label": "drivables102.baseline.rT.CanUseVehicle",
+   "field": "value"
+  },
+  {
+   "query": "ref rP\nref rT\nBegin Function { }\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nSetFunctionValue (rT.DrvGetVehicleUseFailure rP)\nEnd\n",
+   "label": "drivables102.baseline.rT.DrvGetVehicleUseFailure",
+   "field": "value"
+  },
+  {
+   "query": "ref rP\nref rT\nBegin Function { }\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nSetFunctionValue (rT.DrvGetActorVehicle)\nEnd\n",
+   "label": "drivables102.baseline.rT.DrvGetActorVehicle",
+   "field": "value"
+  },
+  {
+   "query": "ref rP\nref rT\nBegin Function { }\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nSetFunctionValue (rT.IsStabled)\nEnd\n",
+   "label": "drivables102.baseline.rT.IsStabled",
+   "field": "value"
+  },
+  {
+   "query": "ref rP\nref rT\nBegin Function { }\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nSetFunctionValue (rT.DrvGetVehicleType)\nEnd\n",
+   "label": "drivables102.baseline.rT.DrvGetVehicleType",
+   "field": "value"
+  },
+  {
+   "query": "ref rP\nref rT\nBegin Function { }\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nSetFunctionValue (rT.DrvGetPassengerCount)\nEnd\n",
+   "label": "drivables102.baseline.rT.DrvGetPassengerCount",
+   "field": "value"
+  },
+  {
+   "query": "ref rP\nref rT\nBegin Function { }\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nSetFunctionValue (rT.IsEngineRunning)\nEnd\n",
+   "label": "drivables102.baseline.rT.IsEngineRunning",
+   "field": "value"
+  },
+  {
+   "query": "ref rP\nref rT\nBegin Function { }\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nSetFunctionValue (rT.IsVehicleLocked)\nEnd\n",
+   "label": "drivables102.baseline.rT.IsVehicleLocked",
+   "field": "value"
+  },
+  {
+   "query": "ref rP\nref rT\nBegin Function { }\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nSetFunctionValue (rT.IsVehicleOccupied)\nEnd\n",
+   "label": "drivables102.baseline.rT.IsVehicleOccupied",
+   "field": "value"
+  },
+  {
+   "query": "ref rP\nref rT\nBegin Function { }\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nSetFunctionValue (rT.IsVehicleWrecked)\nEnd\n",
+   "label": "drivables102.baseline.rT.IsVehicleWrecked",
+   "field": "value"
+  },
+  {
+   "query": "ref rP\nref rT\nBegin Function { }\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nSetFunctionValue (rT.DrvHasVehicleFault)\nEnd\n",
+   "label": "drivables102.baseline.rT.DrvHasVehicleFault",
+   "field": "value"
+  },
+  {
+   "query": "ref rP\nref rT\nBegin Function { }\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nSetFunctionValue (rT.DrvGetVehicleSpeed)\nEnd\n",
+   "label": "drivables102.baseline.rT.DrvGetVehicleSpeed",
+   "field": "value"
+  },
+  {
+   "query": "ref rP\nref rT\nBegin Function { }\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nSetFunctionValue (rT.DrvGetVehicleHealth)\nEnd\n",
+   "label": "drivables102.baseline.rT.DrvGetVehicleHealth",
+   "field": "value"
+  },
+  {
+   "query": "ref rP\nref rT\nBegin Function { }\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nSetFunctionValue (rT.DrvGetVehicleCondition)\nEnd\n",
+   "label": "drivables102.baseline.rT.DrvGetVehicleCondition",
+   "field": "value"
+  },
+  {
+   "query": "ref rP\nref rT\nBegin Function { }\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nSetFunctionValue (rT.DrvGetFuel)\nEnd\n",
+   "label": "drivables102.baseline.rT.DrvGetFuel",
+   "field": "value"
+  },
+  {
+   "query": "ref rP\nref rT\nBegin Function { }\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nSetFunctionValue (rT.DrvGetFuelCapacity)\nEnd\n",
+   "label": "drivables102.baseline.rT.DrvGetFuelCapacity",
+   "field": "value"
+  },
+  {
+   "query": "ref rP\nref rT\nBegin Function { }\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nSetFunctionValue (SetEventHandler \"Drv:OnMount\" (Begin Function { }\nEnd))\nEnd\n",
+   "label": "drivables102.register.Drv:OnMount",
+   "field": "value"
+  },
+  {
+   "query": "ref rP\nref rT\nBegin Function { }\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nSetFunctionValue (SetEventHandler \"Drv:OnDismount\" (Begin Function { }\nEnd))\nEnd\n",
+   "label": "drivables102.register.Drv:OnDismount",
+   "field": "value"
+  },
+  {
+   "query": "ref rP\nref rT\nBegin Function { }\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nSetFunctionValue (SetEventHandler \"Drv:OnVehicleWrecked\" (Begin Function { }\nEnd))\nEnd\n",
+   "label": "drivables102.register.Drv:OnVehicleWrecked",
+   "field": "value"
+  },
+  {
+   "query": "ref rP\nref rT\nBegin Function { }\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nSetFunctionValue (SetEventHandler \"Drv:OnRideEnd\" (Begin Function { }\nEnd))\nEnd\n",
+   "label": "drivables102.register.Drv:OnRideEnd",
+   "field": "value"
+  },
+  {
+   "query": "ref rP\nref rT\nBegin Function { }\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nSetFunctionValue (SetEventHandler \"Drv:OnEncounterSpawn\" (Begin Function { }\nEnd))\nEnd\n",
+   "label": "drivables102.register.Drv:OnEncounterSpawn",
+   "field": "value"
+  },
+  {
+   "query": "ref rP\nref rT\nBegin Function { }\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nSetFunctionValue (SetEventHandler \"Drv:OnEncounterEnd\" (Begin Function { }\nEnd))\nEnd\n",
+   "label": "drivables102.register.Drv:OnEncounterEnd",
+   "field": "value"
+  },
+  {
+   "query": "ref rP\nref rT\nBegin Function { }\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nSetFunctionValue (SetEventHandler \"Drv:OnPassengerEnter\" (Begin Function { }\nEnd))\nEnd\n",
+   "label": "drivables102.register.Drv:OnPassengerEnter",
+   "field": "value"
+  },
+  {
+   "query": "ref rP\nref rT\nBegin Function { }\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nSetFunctionValue (SetEventHandler \"Drv:OnPassengerExit\" (Begin Function { }\nEnd))\nEnd\n",
+   "label": "drivables102.register.Drv:OnPassengerExit",
+   "field": "value"
+  },
+  {
+   "query": "ref rP\nref rT\nBegin Function { }\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nSetFunctionValue (SetEventHandler \"Drv:OnRideArrive\" (Begin Function { }\nEnd))\nEnd\n",
+   "label": "drivables102.register.Drv:OnRideArrive",
+   "field": "value"
+  },
+  {
+   "query": "ref rP\nref rT\nBegin Function { }\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nSetFunctionValue (SetEventHandler \"Drv:OnRideWaypoint\" (Begin Function { }\nEnd))\nEnd\n",
+   "label": "drivables102.register.Drv:OnRideWaypoint",
+   "field": "value"
+  }
+ ]
+}

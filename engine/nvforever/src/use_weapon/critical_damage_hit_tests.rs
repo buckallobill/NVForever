@@ -116,6 +116,7 @@ fn production_runtime(play: PlayData, forms: &'static fnv_sim::FormStore, refs: 
         .add_message::<nvf_play::ItemUsed>()
         .add_message::<nvf_play::furniture::UseFurniture>()
         .add_message::<nvf_play::terminal::OpenTerminal>()
+        .add_message::<nvf_play::lockpick::OpenLockpick>()
         .add_message::<nvf_play::save::LoadRefused>()
         .add_message::<nvf_play::pause::MainMenuRequest>()
         // Keep the real public script loader and runtime-start systems. This bootstrap

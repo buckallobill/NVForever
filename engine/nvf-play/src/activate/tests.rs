@@ -13,12 +13,21 @@ use fnv_sim::refs::{Lock, PlacedRef, Teleport};
 use fnv_sim::{FormStore, RefTable, SimConfig, World};
 use fnv_world::{Cell, WorldIndex};
 
+mod creature_onactivate_tests;
+mod crosshair_bars_tests;
+mod crosshair_bed_item_tests;
 mod crosshair_prompt_tests;
 mod crosshair_sleeper_tests;
 mod crosshair_water_tests;
+mod open_water_tests;
+mod perk_choice_tests;
+mod recipe_activation_tests;
+mod reticle_limb_tests;
+mod sip_pace_tests;
 
 const STIMPAK: u32 = 0x100;
 const KEY: u32 = 0x101;
+const MAGAZINE: u32 = 0x102;
 const CHEST: u32 = 0x120;
 const DOOR: u32 = 0x130;
 const HIDDEN_DOOR: u32 = 0x131; // no FULL, as OffDoorHidden01 (#1598)
@@ -27,6 +36,8 @@ const CHAIR: u32 = 0x150;
 const LEVER: u32 = 0x160; // a named activator with a model
 const BED: u32 = 0x152;
 const SETTLER: u32 = 0x170; // an NPC
+const NPC: u32 = 0x171; // a living NPC behind bars (#3233)
+const ROBOT: u32 = 0x172; // a creature with nothing to say (#3479)
 const CELL_EXT: u32 = 0x200;
 const CELL_INT: u32 = 0x201;
 const WORLD: u32 = 0x3C;
@@ -41,13 +52,15 @@ const LEVER_REF: u32 = 0x308;
 const LEVER_TRIGGER_REF: u32 = 0x309; // LEVER placed as a box primitive (a trigger)
 const BED_REF: u32 = 0x30A;
 const SETTLER_REF: u32 = 0x30B; // ACHR of SETTLER
+const NPC_REF: u32 = 0x30C; // a living NPC (ACHR of NPC)
+const ROBOT_REF: u32 = 0x30D; // ACRE of ROBOT
 
-fn base(id: u32, name: Option<&str>, data: BaseData) -> BaseForm {
+pub(crate) fn base(id: u32, name: Option<&str>, data: BaseData) -> BaseForm {
     BaseForm { id: FormId(id), sig: *b"MISC", edid: Some(format!("Edid{id:X}")), name: name.map(Into::into), script: None, prompt: None, voice_filter: false, data }
 }
 
-fn item(kind: ItemKind) -> BaseData {
-    BaseData::Item(Item { kind, value: Some(1), money: None, weight: Some(0.5), slots: None, projectile: None, health: None, non_playable: false, cant_drop: false, armor_class: Default::default(), power_armor: false, armor_dr: None, armor_dt: None, weapon_damage: None, weight_mods: [0.0; 3], drawable: false, not_for_npcs: false, thrown: false, quest_item: false, icon: None, placed_count: None, teaches: None, cant_be_taken: false, modulates_voice: false, weapon_traits: None })
+pub(crate) fn item(kind: ItemKind) -> BaseData {
+    BaseData::Item(Item { kind, value: Some(1), money: None, auto_worth: None, weight: Some(0.5), slots: None, projectile: None, health: None, non_playable: false, cant_drop: false, armor_class: Default::default(), power_armor: false, armor_dr: None, armor_dt: None, weapon_damage: None, weight_mods: [0.0; 3], drawable: false, not_for_npcs: false, thrown: false, quest_item: false, icon: None, placed_count: None, teaches: None, cant_be_taken: false, modulates_voice: false, weapon_traits: None })
 }
 
 pub(crate) fn placed(id: u32, base: u32, cell: u32) -> PlacedRef {
@@ -79,7 +92,7 @@ pub(crate) fn placed(id: u32, base: u32, cell: u32) -> PlacedRef {
         open_by_default: false,
         primitive: None,
         activate_parents: Vec::new(),
-        parent_activate_only: false,
+        parent_activate_only: false, ignored_by_sandbox: false,
         prompt: None,
         radiation: None,
         radius: None,
@@ -92,6 +105,9 @@ pub(crate) fn placed(id: u32, base: u32, cell: u32) -> PlacedRef {
 
 fn sim() -> SimState {
     let mut forms = FormStore::default();
+    let magazine = base(MAGAZINE, Some("Magazine"), item(ItemKind::Misc));
+    forms.sigs.insert(magazine.id, magazine.sig);
+    forms.bases.insert(magazine.id, magazine);
     let chest = || BaseData::Container(Container { respawns: false, entries: Vec::new() });
     for mut b in [
         base(STIMPAK, Some("Stimpak"), item(ItemKind::Aid)),
@@ -104,6 +120,8 @@ fn sim() -> SimState {
         base(LEVER, Some("Lever"), BaseData::Activator),
         base(BED, Some("Bed"), BaseData::Furniture),
         BaseForm { sig: *b"NPC_", ..base(SETTLER, Some("Settler"), BaseData::Actor(ActorBase { entries: Vec::new(), attributes: None })) },
+        BaseForm { sig: *b"NPC_", ..base(NPC, Some("Rick Lancer"), BaseData::Actor(ActorBase { entries: Vec::new(), attributes: None })) },
+        BaseForm { sig: *b"CREA", ..base(ROBOT, Some("Robot"), BaseData::Actor(ActorBase { entries: Vec::new(), attributes: None })) },
         base(FormId::PLAYER_BASE.0, Some("Courier"), BaseData::Actor(ActorBase { entries: Vec::new(), attributes: None })),
     ] {
         // [design, #2538] World::lock_source identifies doors through FormStore::sig.
@@ -131,6 +149,8 @@ fn sim() -> SimState {
     let settler = PlacedRef { sig: *b"ACHR", ..placed(SETTLER_REF, SETTLER, CELL_EXT) };
     refs.refs.insert(settler.id, settler);
     let box_trigger = PlacedRef { primitive: Some(fnv_sim::refs::Primitive { sphere: false, bounds: [30.0, 25.0, 31.0] }), ..placed(LEVER_TRIGGER_REF, LEVER, CELL_EXT) };
+    refs.refs.insert(FormId(ROBOT_REF), PlacedRef { sig: *b"ACRE", ..placed(ROBOT_REF, ROBOT, CELL_EXT) });
+    refs.refs.insert(FormId(NPC_REF), PlacedRef { sig: *b"ACHR", ..placed(NPC_REF, NPC, CELL_EXT) });
     for r in [stim, safe, door, sealed, prompted, hidden, hidden_travel, hidden_prompted, box_trigger, placed(LEVER_REF, LEVER, CELL_EXT), placed(CHEST_REF, CHEST, CELL_EXT), placed(DOOR_DEST, DOOR, CELL_INT), placed(TRIGGER_REF, TRIGGER, CELL_EXT), placed(CHAIR_REF, CHAIR, CELL_EXT), placed(BED_REF, BED, CELL_EXT)] {
         refs.refs.insert(r.id, r);
     }
@@ -173,14 +193,14 @@ fn boxed(half: f32) -> CollisionObject {
 
 /// The player at the origin looking east (+x) at eye height 100; references with
 /// collision boxes at the given x (half size 10, at eye height).
-fn scene(colliding: &[(u32, f32)]) -> App {
+pub(crate) fn scene(colliding: &[(u32, f32)]) -> App {
     let mut world = PhysWorld::new(PhysParams::default());
     for &(id, x) in colliding {
         world.add_ref(&RefPose { form_id: id, position: [x, 0.0, 100.0], rotation: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0], scale: 1.0 }, &[boxed(10.0)]);
     }
     let me = world.add_character(1, CharacterParams::default(), [0.0, 0.0, 0.0]);
     let mut phys = PhysState::default();
-    (phys.world, phys.player) = (world, Some(me));
+    (phys.world, phys.player) = (world.into(), Some(me));
     let mut app = App::new();
     app.insert_resource(sim())
         .insert_resource(PlayWorld(play_data(index())))
@@ -201,8 +221,10 @@ fn scene(colliding: &[(u32, f32)]) -> App {
         .add_message::<crate::lockpick::OpenLockpick>()
         .add_message::<crate::pickpocket::OpenPickpocket>()
         .add_message::<crate::pickpocket::Pickpocketed>()
+        .add_message::<crate::drink_world::BottleUsed>()
         .add_message::<crate::ui_sounds::UiSound>()
         .add_systems(Update, (find_target, activate, sync_visuals).chain());
+    crate::visual_root_cache::install(&mut app);
     app
 }
 
@@ -236,7 +258,7 @@ fn a_restored_change_still_reaches_the_drawn_world() {
     app.update();
     assert_eq!(app.world().get::<Visibility>(stim), Some(&Visibility::Inherited));
     app.world_mut().resource_mut::<SimState>().world.activate(FormId::PLAYER_REF, FormId(STIM_REF)).unwrap();
-    app.world_mut().resource_mut::<Messages<RefChanged>>().write(RefChanged { form_id: STIM_REF, restored: true });
+    app.world_mut().resource_mut::<Messages<RefChanged>>().write(RefChanged::restored(STIM_REF));
     app.update();
     assert_eq!(app.world().get::<Visibility>(stim), Some(&Visibility::Hidden));
 }
@@ -252,7 +274,7 @@ fn describe_by_type_lock_and_destination() {
     assert_eq!(describe(&sim, ix, TRIGGER_REF), None, "unnamed activators are not offered");
     // With an Activation Prompt it is offered, by the prompt alone (#2160).
     assert_eq!(describe(&sim, ix, 0x777C), Some((String::new(), Action::Activate)));
-    let t = Targeted { form_id: 0x777C, name: String::new(), action: Action::Activate, distance: 50.0, source: pick::Source::Bounds, crime: false, empty: false };
+    let t = Targeted { form_id: 0x777C, name: String::new(), action: Action::Activate, distance: 50.0, source: pick::Source::Bounds, crime: false, empty: false, through: None };
     let p = crate::reticle::Prompt::of(&t, &sim);
     assert_eq!((p.action.as_str(), p.name.as_str()), ("Activate", ""));
     assert_eq!(describe(&sim, ix, 0x7779), None, "nor an unnamed door leading nowhere (#1598)");
@@ -393,6 +415,24 @@ fn a_door_sends_travel_and_a_locked_chest_to_the_lockpicking_menu() {
 }
 
 #[test]
+fn a_key_locked_load_door_sends_no_open_sound() {
+    // A load door locked to need a key, tried without it: the lockpicking menu is asked
+    // for (it says the lock needs a key) and the door's open sound is not (#6980).
+    let mut app = scene(&[(DOOR_REF, 50.0)]);
+    app.world_mut().resource_mut::<SimState>().world.lock(FormId(DOOR_REF), Some(255)).unwrap();
+    app.update();
+    press_e(&mut app);
+    assert!(drain::<TravelRequest>(&mut app).is_empty());
+    assert_eq!(drain::<crate::lockpick::OpenLockpick>(&mut app).into_iter().map(|o| o.reference).collect::<Vec<_>>(), vec![DOOR_REF]);
+    assert!(drain::<crate::world_sounds::Activated>(&mut app).is_empty());
+    // Unlocked, it takes the player through with its open sound.
+    app.world_mut().resource_mut::<SimState>().world.unlock(FormId(DOOR_REF)).unwrap();
+    press_e(&mut app);
+    assert_eq!(drain::<TravelRequest>(&mut app).len(), 1);
+    assert_eq!(drain::<crate::world_sounds::Activated>(&mut app).into_iter().map(|a| a.reference).collect::<Vec<_>>(), vec![DOOR_REF]);
+}
+
+#[test]
 fn no_target_no_activation() {
     let mut app = scene(&[]);
     press_e(&mut app);
@@ -529,4 +569,27 @@ fn load_door_lock_prompt_uses_partner_level_and_key() {
     assert_eq!(describe(&sim, index(), DOOR_REF).unwrap().1, Action::Unlock);
     sim.world.unlock(FormId(DOOR_REF)).unwrap();
     assert!(matches!(describe(&sim, index(), DOOR_REF).unwrap().1, Action::Travel { .. }));
+}
+
+#[test]
+fn restored_unloaded_changes_are_summarised_while_live_and_drawn_changes_log_individually() {
+    assert!(!log_ref_change_individually(true, 0), "restored unloaded refs go to the single summary line");
+    assert!(log_ref_change_individually(true, 1), "restored drawn refs keep per-ref info");
+    assert!(log_ref_change_individually(false, 0), "live refs keep per-ref info even when 0 entities updated");
+    assert!(log_ref_change_individually(false, 3), "live drawn refs keep per-ref info");
+
+    // End-to-end: a batch mixing restored undrawn refs, restored drawn refs, and live
+    // changes still updates every drawn entity cleanly.
+    let mut app = scene(&[]);
+    let stim = visual(&mut app, STIM_REF, [60.0, 0.0, 100.0]);
+    app.update();
+    assert_eq!(app.world().get::<Visibility>(stim), Some(&Visibility::Inherited));
+    app.world_mut().resource_mut::<SimState>().world.activate(FormId::PLAYER_REF, FormId(STIM_REF)).unwrap();
+    let mut msgs = app.world_mut().resource_mut::<Messages<RefChanged>>();
+    msgs.write(RefChanged::restored(STIM_REF));
+    msgs.write(RefChanged::restored(0x0099_0001));
+    msgs.write(RefChanged::restored(0x0099_0002));
+    msgs.write(RefChanged::new(0x0099_0003));
+    app.update();
+    assert_eq!(app.world().get::<Visibility>(stim), Some(&Visibility::Hidden));
 }

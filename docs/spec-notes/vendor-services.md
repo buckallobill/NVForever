@@ -56,8 +56,12 @@ looked at, `[hypothesis]` is a reading that nothing has confirmed yet. Implement
     Counts: 103 Food-marked of type Food, 28 unmarked Chems, 26 unmarked Food, 12
     Food-marked Alcohol, 5 Medicine Stimpak, 5 Medicine Chems (RadAway and the like), 5 of
     type 0].
-  - Everything else, MISC and also keys, notes, lights, casino chips, Caravan cards and
-    money, Miscellaneous [hypothesis for all but MISC].
+  - Everything else that can be bartered — MISC and also notes, lights, casino chips,
+    Caravan cards and money — Miscellaneous [hypothesis for all but MISC].
+  - Keys (`KEYM`) are not sold by vendors (`item_service` returns `None`, `Game::sells`
+    returns `false`) and do not appear in barter (#3432; `barter-menu.md` §4)
+    [hypothesis: issue #3432 reports that keys do not appear in barter in the original
+    engine; not yet captured with a parity probe].
   - Caps are the barter menu's money and are never held back.
 - **Recharge, Training** are unused in Fallout 3 and New Vegas [documented: GECK wiki
   Class]; NVForever does nothing with them. **Repair** is the vendor's repair skill
@@ -82,8 +86,25 @@ looked at, `[hypothesis]` is a reading that nothing has confirmed yet. Implement
   GetOffersServicesNow, notes]. "Moving to a destination" is read as the AI layer's
   Travelling phase before the package's goal is met [hypothesis]; an actor the AI does not
   move counts as being there [hypothesis].
-- **Not** in combat (combat runs as a package of its own, `GetCurrentAIPackage` 5), nor
-  dead, nor for the player [hypothesis]. A conversation with the player does not stop it
+- **Combat does not stop it**: the package under the combat reads on [observed: probe
+  `w6d9_37_offers_services_now_packages_combat_and_death` below, `cmb(in=1,svc=1)`;
+  #7414 reported 1 on every sample of about 8 s of combat after `StartCombat player`
+  from a multi-tick capture not in the repository]. This replaces the old "not in
+  combat, nor dead" rule that had been left beside the 2026-11-25 reading below.
+- **Dying, then dead**: a killed actor keeps its package, and the answer with it, while
+  it is dying; the package clears when fDyingTimer (2 s in FalloutNV.esm) runs out, the
+  same moment OnDeath runs (#7372), and from then the function reads 0. A dead actor
+  never gets a package chosen again [observed: observer check 7414 answered, batch o43,
+  2026-12-13, #7739, nvf_capture sampled every game loop, `CliffBriscoeREF`
+  (`0x0008CD28`) running `CliffBriscoeDefaultShopSandbox` (`0x000CD214`, Offers
+  Services) in `NovacGiftShop` at noon, `tgm`, `KillActor` 120 loops after arrival:
+  `GetDead` 1 on the kill's loop while `GetCurrentPackage` still read `000CD214` and
+  `GetOffersServicesNow` 1; exactly 120 loops (2.00 s by the game clock) later both
+  turned at once, package `00000000`, procedure 0, `GetOffersServicesNow` 0; with
+  `setgs fDyingTimer 5` the same turn came 300 loops (5.01 s) after the kill; three
+  game hours later (a new arrival in the cell at 15:00), on both runs, package
+  `00000000`, `GetOffersServicesNow` 0 and `GetDead` 1 in every sample].
+- **Not** for the player [hypothesis]. A conversation with the player does not stop it
   [hypothesis: the function was meant for vendor dialogue conditions].
 - **Use in the masters**: none. No condition (CTDA function 255) and no script source of
   FalloutNV.esm names it [observed]; 125 packages have the flag [observed], Trudy's bar
@@ -96,6 +117,7 @@ looked at, `[hypothesis]` is a reading that nothing has confirmed yet. Implement
   services now, for the record.
 - The note that the condition can crash New Vegas with a talking-activator vendor (The
   Sink) is not reproduced.
+- **Wave 6D-9 `GetOffersServicesNow` package, combat & death observation** [observed 2026-11-25, Fallout: New Vegas 1.4.0.525 (`040020D0`) + `xNVSE 6.4.9` + `JIP LN NVSE 57.30 (5730)`, 10 official base masters, `GSDocMitchellHouse` (`0x00103DF9`), isolated clean-room staging (read-only `PrintToConsole`; zero writes to game install or Saves), catalog `tools/capture/nvse/catalogs/wave6d9_dialogue_quests_containers_barter.json`; no DLL, PDB, or third-party source consulted, probe `w6d9_37_offers_services_now_packages_combat_and_death`: `PROBE|w6d9_37_offers_services_now_packages_combat_and_death|init(0,0,1)|t2=1|cmb(in=1,svc=1)|dead=1`]: confirms `Player.GetOffersServicesNow == 0`, non-service Sandbox package returns `0`, `OFFERS_SERVICES` package returns `1`, and records that in the same-frame console probe `GetOffersServicesNow` remained `1` during combat and immediately after `KillActor` (kept as an observation; batch o43 above confirmed it across ticks).
 
 ## 4. What NVForever does
 
@@ -116,7 +138,8 @@ looked at, `[hypothesis]` is a reading that nothing has confirmed yet. Implement
 ## 5. Checks
 
 - `cargo test -p fnv-game --test integration vendor_services::` (flags from AIDT, class and template;
-  item categories; GetOffersServicesNow by package, on the way, combat) and the unit tests
+  item categories; GetOffersServicesNow by package, on the way, through combat, while
+  dying, after fDyingTimer and once the package has cleared) and the unit tests
   of `services.rs`; `cargo test -p fnv-ai --test errands` (the buying test's vendor sells
   Miscellaneous).
 - Smoke `vendor-services` (Trudy in the Prospector Saloon: GetOffersServicesNow 1 at the
@@ -126,3 +149,7 @@ looked at, `[hypothesis]` is a reading that nothing has confirmed yet. Implement
   a 650-unit walk to the bar ahead [hypothesis: still on her way, which §3 counts as not
   offering; the log has no arrival line to tell], and 0 after the evening package; the
   first call was moved to 28 s, not run again (one run allowed).
+
+## Wave 6D-9 `GetServiceFlag` multi-bit mask parity
+
+- **`GetServiceFlag` multi-bit mask** [observed: 2026-11-25, Fallout: New Vegas 1.4.0.525 (040020D0) + xNVSE 6.4.9 + JIP LN NVSE 57.30 (5730), 10 official base masters, GSDocMitchellHouse (0x00103DF9), isolated clean-room staging (read-only PrintToConsole; zero writes to game install or Saves), committed catalog `tools/capture/nvse/catalogs/wave6d9_dialogue_quests_containers_barter.json`, `w6d9_38_vendor_service_flags_and_masks`: `PROBE|w6d9_38_vendor_service_flags_and_masks|docR=0|chet(w=1,r=0,z=0)|trudy(f=1,r=0)|pete(w=0->1->0,m3=0:1:1)`; no DLL, PDB, or third-party source consulted]: `GetServiceFlag` returns `1` when *any* bit of the mask is set (`(flags & mask) != 0`), and `0` when the mask is `0`.

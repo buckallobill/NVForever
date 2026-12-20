@@ -12,7 +12,8 @@
 //! as a mine in the world (`nvf_play::mines`), armed at once; a Detonates charge (C-4)
 //! settles the same way and waits there for its detonator (#1986) [owner 2026-10-19: "your own
 //! mines arm immediately after leaving the player hand"]. How gravity scales is a hypothesis: the PROJ value
-//! multiplies the world's gravity (9.81 m/s² at 70 units per metre, `fnv-phys`).
+//! multiplies the world's gravity, and a Lobber of 0 falls under all of it
+//! ([`ProjectileStats::fall`](crate::data::ProjectileStats::fall), #3441) (9.81 m/s² at 70 units per metre, `fnv-phys`).
 //!
 //! Water does not stop a projectile (the game's does; NVForever's shots strike actors
 //! under the surface, owner 2026-10-25): it flies on, and where it first goes down
@@ -176,7 +177,7 @@ pub struct Projectile {
     pub rolling: bool,
     restitution: f32,
     roll_keep: f32,
-    roll_damping: f32,
+    roll_friction: f32,
 }
 
 /// Lobbers stop bouncing below this speed, units/s [design].
@@ -221,7 +222,7 @@ impl Projectile {
             motion,
             hitscan: p.has("Hitscan"),
             speed: p.speed,
-            gravity: p.gravity * world_gravity,
+            gravity: p.fall() * world_gravity,
             range: if p.range > 0.0 { p.range } else { f32::INFINITY },
             travelled: 0.0,
             age: 0.0,
@@ -247,7 +248,7 @@ impl Projectile {
             rolling: false,
             restitution: t.grenade_restitution,
             roll_keep: t.grenade_roll_keep,
-            roll_damping: t.grenade_roll_damping,
+            roll_friction: t.grenade_roll_friction,
         }
     }
 
@@ -348,10 +349,12 @@ impl Projectile {
         if self.landed {
             return out;
         }
-        // A grenade rolling on the ground loses speed as it rolls [observed: fitted to
-        // the original's frag grenade, o26_gl frag0; combat-rules.md §5].
+        // A grenade rolling on the ground loses the same speed every second until it rests
+        // [observed: fitted to the original's frag grenade, o32_throw; combat-rules.md §5].
         if self.rolling {
-            self.vel = vec::scale(self.vel, (-self.roll_damping * dt).exp());
+            let speed = vec::len(self.vel);
+            let left = (speed - self.roll_friction * dt).max(0.0);
+            self.vel = vec::scale(self.vel, if speed > 1e-6 { left / speed } else { 0.0 });
         }
         // Swept flight.
         let vel = [self.vel[0], self.vel[1], self.vel[2] - self.gravity * dt];
@@ -389,6 +392,9 @@ impl Projectile {
             match (self.motion, h.actor) {
                 // A flame goes on through actors, hitting each once.
                 (Motion::Flame, Some(a)) => {
+                    if self.hit_actors.contains(&a) {
+                        break;
+                    }
                     self.hit_actors.push(a);
                     out.push(ProjEvent::Hit { actor: Some(a), part: h.part, object: None, point: h.point, normal: h.normal, material: h.material, delay: 0.0 });
                     from = h.point;
@@ -620,4 +626,65 @@ pub fn blast(world: &dyn CombatWorld, t: &CombatTuning, e: &ExplosionStats, cent
         out.push(BlastHit { actor: a, distance: d, damage, push, force: e.force });
     }
     out
+}
+
+#[cfg(test)]
+mod flame_tests {
+    use super::*;
+
+    struct StickyActorWorld;
+
+    impl CombatWorld for StickyActorWorld {
+        fn ray(&self, from: V3, _to: V3, _ignore: &[ActorId]) -> Option<WorldHit> {
+            Some(WorldHit {
+                point: from,
+                normal: [0.0, -1.0, 0.0],
+                distance: 0.0,
+                actor: Some(1),
+                part: None,
+                object: None,
+                small_transparent: false,
+                material: None,
+            })
+        }
+        fn actors_near(&self, _point: V3, _radius: f32) -> Vec<(ActorId, V3)> { Vec::new() }
+    }
+
+    #[test]
+    fn flame_breaks_if_world_returns_same_actor_twice() {
+        let mut p = Projectile {
+            pos: [0.0, 0.0, 0.0],
+            vel: [0.0, 1000.0, 0.0],
+            gravity: 0.0,
+            speed: 1000.0,
+            range: 80.0,
+            travelled: 0.0,
+            age: 0.0,
+            motion: Motion::Flame,
+            hitscan: false,
+            pass_small_transparent: false,
+            alt_trigger: false,
+            detonates: false,
+            timer: 0.0,
+            proximity: 0.0,
+            rolls: false,
+            rolling: false,
+            bounce: 0.0,
+            mine: false,
+            roll_keep: 0.0,
+            roll_friction: 0.0,
+            restitution: 0.0,
+            landed: false,
+            alive: true,
+            splashed: false,
+            shooter: Some(99),
+            hit_actors: Vec::new(),
+            explosion: None,
+            launch: None,
+            first_contact: None,
+        };
+        let events = p.step(&StickyActorWorld, 0.016);
+        let hits = events.iter().filter(|e| matches!(e, ProjEvent::Hit { actor: Some(1), .. })).count();
+        assert_eq!(hits, 1, "flame hits each actor at most once and never loops");
+    }
 }

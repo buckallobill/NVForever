@@ -36,6 +36,14 @@
 //! held; F forces the lock; E leaves (Esc and Tab too [design]). The buttons can be
 //! clicked.
 //!
+//! [design, #2436] Dedicated Android arc/precision-slider and held Turn controls use the
+//! same rule-gated Turn/step paths. On Android a selected controller uses left-stick X for
+//! the pin and its right trigger for torque, with neutral-on-open gating (touch module).
+//!
+//! [design, #5255] On every build a selected controller's right stick turns the pin and
+//! its right trigger holds torque (`stick`); the left stick is the movement controls,
+//! which hold torque as the keys do, and the D-pad's Left and Right are the arrow keys.
+//!
 //! A picked lock is a crime when the door or container is owned: a [`LockOpened`]
 //! message names the owner and a line is logged ("crime hook"); `crate::crime` judges it
 //! (`fnv_game::Game::player_opened_lock`).
@@ -56,6 +64,8 @@
 
 pub mod help;
 pub mod screen;
+pub mod stick;
+pub mod touch;
 
 use crate::bindings::{Bindings, Control, ControlInput};
 use crate::pause::{AidTime, Paused};
@@ -344,6 +354,8 @@ pub struct LockpickPlugin;
 
 impl Plugin for LockpickPlugin {
     fn build(&self, app: &mut App) {
+        #[cfg(target_os = "android")]
+        touch::install(app);
         let steps = match std::env::var("NVF_PLAY_TEST_LOCKPICK").map(|v| parse_aid(&v)) {
             Ok(Ok(a)) => a,
             Ok(Err(e)) => {
@@ -360,21 +372,33 @@ impl Plugin for LockpickPlugin {
             .init_resource::<PracticeLock>()
             .init_resource::<LockpickStats>()
             .init_resource::<PointerOverLock>()
+            .init_resource::<stick::PadPin>()
             .insert_resource(LockpickDebug(debug))
             .insert_resource(LockpickAid { steps, skill: None })
             .add_message::<OpenLockpick>()
             .add_message::<LockpickInput>()
-            .add_message::<LockOpened>()
-            .add_systems(
-                Update,
-                (run_aid, open, (keys, buttons, apply, step).chain().run_if(in_state(PlayState::Menu)), pointer, screen::draw, screen::draw_debug, screen::fade)
-                    .chain()
-                    .after(crate::menu::open_menus)
-                    .in_set(PlaySet::Ui),
-            )
+            .add_message::<LockOpened>();
+        #[cfg(target_os = "android")]
+        app.add_systems(
+            Update,
+            (run_aid, open, (touch::input, keys, stick::input, buttons, apply, step).chain().run_if(in_state(PlayState::Menu)), pointer, screen::draw, screen::draw_debug, screen::fade)
+                .chain()
+                .after(crate::menu::open_menus)
+                .in_set(PlaySet::Ui),
+        )
+        .add_systems(OnExit(PlayState::Menu), (close, touch::clear));
+        #[cfg(not(target_os = "android"))]
+        app.add_systems(
+            Update,
+            (run_aid, open, (keys, stick::input, buttons, apply, step).chain().run_if(in_state(PlayState::Menu)), pointer, screen::draw, screen::draw_debug, screen::fade)
+                .chain()
+                .after(crate::menu::open_menus)
+                .in_set(PlaySet::Ui),
+        )
+        .add_systems(OnExit(PlayState::Menu), close);
+        app
             // The help box's scrolling, for every menu that shows it.
             .add_systems(Update, help::scroll.in_set(PlaySet::Ui))
-            .add_systems(OnExit(PlayState::Menu), close)
             .add_systems(Last, report);
     }
 }
@@ -435,6 +459,7 @@ fn open(
     mut sim: ResMut<SimState>,
     mut script: Option<ResMut<ScriptState>>,
     aid: Res<LockpickAid>,
+    hints: Option<Res<touch::Hints>>,
     time: AidTime,
     (mut stats, mut corner, mut sounds, bindings): (ResMut<LockpickStats>, Option<ResMut<crate::corner_messages::CornerMessages>>, MessageWriter<UiSound>, Res<Bindings>),
 ) {
@@ -459,7 +484,7 @@ fn open(
     let reference = FormId(asked.reference);
     let name = match practice {
         Some(_) => tr("practice lock").to_string(),
-        None => sim.base_of(asked.reference).and_then(|b| sim.name(b)).map_or_else(|| reference.to_string(), str::to_string),
+        None => sim.base_of(asked.reference).and_then(|b| sim.name(b)).map_or_else(|| reference.to_string(), std::borrow::Cow::into_owned),
     };
     let now = time.elapsed_secs();
     let (opening, skill) = with_world(rt, &mut sim, |rt| {
@@ -514,7 +539,9 @@ fn open(
                 game.force_chance()
             );
             rt.game.open_menu(MENU_LOCKPICK);
-            let help = rules::first_help(&mut rt.game).map(|(title, text)| Help::new(&rt.game, title, &text, &bindings));
+            let help = hints.as_ref().is_none_or(|h| h.0)
+                .then(|| rules::first_help(&mut rt.game)).flatten()
+                .map(|(title, text)| Help::new(&rt.game, title, &text, &bindings));
             if let Some(h) = &help {
                 info!("lockpick: help message {} {:?} shown (first use): {:?}", rules::HELP_MESSAGE, h.title, h.text.lines().next().unwrap_or(""));
             }
@@ -581,7 +608,7 @@ fn keys(
     }
     // The player's tweak: the strafe keys move the pin, Shift faster and Ctrl slower
     // [design: docs/design/tweaks.md].
-    if moving_keys(script.as_deref()) {
+    if moving_keys(script.as_deref()) && (!input.controller() || crate::bindings::keys_with_pad()) {
         let k = if keys.any_pressed([KeyCode::ShiftLeft, KeyCode::ShiftRight]) {
             2.0
         } else if keys.any_pressed([KeyCode::ControlLeft, KeyCode::ControlRight]) {
@@ -589,10 +616,10 @@ fn keys(
         } else {
             1.0
         };
-        if input.pressed(Control::SlideLeft) {
+        if input.physical_pressed(Control::SlideLeft) {
             turn -= KEY_DEGREES * k * dt;
         }
-        if input.pressed(Control::SlideRight) {
+        if input.physical_pressed(Control::SlideRight) {
             turn += KEY_DEGREES * k * dt;
         }
     }
@@ -607,12 +634,26 @@ fn keys(
     }
 }
 
+/// All ordinary angle devices share the same rule-gated movement/sound accounting.
+fn turn_pin(game: &mut Picking, moved: &mut f32, delta: f32) {
+    if !delta.is_finite() { return; }
+    let at = game.pin;
+    if game.set_pin(at + delta) { *moved += (game.pin - at).abs(); }
+}
+
 /// Whether torque is held: any of the four movement controls [documented: the help
 /// message]; with the player's Keyboard Movement tweak Forward, Back and Jump, the strafe
 /// keys moving the pin instead [design: docs/design/tweaks.md].
 fn torque_held(input: &ControlInput, moving_keys: bool) -> bool {
     let controls: &[Control] = if moving_keys { &[Control::Forward, Control::Back, Control::Jump] } else { &[Control::Forward, Control::Back, Control::SlideLeft, Control::SlideRight] };
     controls.iter().any(|&c| input.pressed(c))
+}
+
+/// A controller's optional keyboard contribution uses real key/mouse provenance;
+/// its angle stick must never be mistaken for a physical torque key.
+fn physical_torque_held(input: &ControlInput, moving_keys: bool) -> bool {
+    let controls: &[Control] = if moving_keys { &[Control::Forward, Control::Back, Control::Jump] } else { &[Control::Forward, Control::Back, Control::SlideLeft, Control::SlideRight] };
+    controls.iter().any(|&c| input.physical_pressed(c))
 }
 
 /// The Keyboard Movement tweak is on.
@@ -657,7 +698,7 @@ fn apply(
     time: AidTime,
     mut stats: ResMut<LockpickStats>,
     mut rng: Local<Option<ChaCha8Rng>>,
-    (mut sounds, mut opened): (MessageWriter<UiSound>, MessageWriter<LockOpened>),
+    (mut sounds, mut opened, mut p2b_hooks): (MessageWriter<UiSound>, MessageWriter<LockOpened>, Option<ResMut<crate::codemod_p2b::Phase2bEventQueue>>),
 ) {
     let now = time.elapsed_secs();
     for &cmd in input.read() {
@@ -683,12 +724,7 @@ fn apply(
             }
             // The help box is on top of the menu until it is closed.
             _ if s.ended.is_some() || s.help.is_some() => {}
-            LockpickInput::Turn(d) => {
-                let at = g.pin;
-                if g.set_pin(at + d) {
-                    s.moved += (g.pin - at).abs();
-                }
-            }
+            LockpickInput::Turn(d) => turn_pin(g, &mut s.moved, d),
             LockpickInput::Pin(a) => {
                 g.set_pin(a);
                 info!("lockpick: pin at {:.1}° (sweet spot {:.1}° ± {:.1}°): the lock turns {:.0}°", g.pin, g.sweet, g.half, g.max_turn());
@@ -721,6 +757,9 @@ fn apply(
                         if !s.practice {
                             let owner = with_world(rt, &mut sim, |rt| rules::opened(&mut rt.game, reference, level, false));
                             crime_hook(&mut opened, reference, owner, true);
+                            if let Some(q) = p2b_hooks.as_deref_mut().filter(|q| q.wants(crate::codemod_p2b::Phase2bHook::Lockpick)) {
+                                q.push(crate::codemod_p2b::Phase2bEvent::Lockpick { reference, owner, forced: true, success: true, pin_broke: false });
+                            }
                         }
                         s.status = Some(tr("Lock forced open").into());
                         s.ended = Some(now);
@@ -730,6 +769,9 @@ fn apply(
                     Some(false) if g.phase != Phase::LockBroken => {
                         stats.pins_broken += 1;
                         with_world(rt, &mut sim, |rt| rules::pin_broke(&mut rt.game));
+                        if let Some(q) = p2b_hooks.as_deref_mut().filter(|q| q.wants(crate::codemod_p2b::Phase2bHook::Lockpick)) {
+                            q.push(crate::codemod_p2b::Phase2bEvent::Lockpick { reference, owner: None, forced: true, success: false, pin_broke: true });
+                        }
                         info!("lockpick: Force Lock ({chance:.0}%, roll {roll:.1}): failed, the pin broke and the lock holds ({} left, tweak)", g.pins);
                         s.status = Some(if g.pins > 0 { tr("The bobby pin broke").into() } else { tr("You have no bobby pins left").into() });
                         if g.pins == 0 {
@@ -742,6 +784,9 @@ fn apply(
                         stats.broken += 1;
                         if !s.practice {
                             with_world(rt, &mut sim, |rt| rules::broke(&mut rt.game, reference));
+                            if let Some(q) = p2b_hooks.as_deref_mut().filter(|q| q.wants(crate::codemod_p2b::Phase2bHook::Lockpick)) {
+                                q.push(crate::codemod_p2b::Phase2bEvent::Lockpick { reference, owner: None, forced: true, success: false, pin_broke: true });
+                            }
                         }
                         info!("lockpick: Force Lock ({chance:.0}%, roll {roll:.1}): {reference} broken for good, the pin with it ({} left)", g.pins);
                         s.status = Some(tr("The lock is broken").into());
@@ -768,13 +813,15 @@ fn crime_hook(out: &mut MessageWriter<LockOpened>, reference: FormId, owner: Opt
 #[allow(clippy::too_many_arguments)]
 fn step(
     input: ControlInput,
+    held: Option<Res<touch::HeldTorque>>,
+    pad: Option<Res<stick::PadPin>>,
     time: AidTime,
     mut screen: ResMut<LockpickScreen>,
     mut next: ResMut<NextState<PlayState>>,
     mut sim: ResMut<SimState>,
     mut script: Option<ResMut<ScriptState>>,
     mut stats: ResMut<LockpickStats>,
-    (mut sounds, mut opened): (MessageWriter<UiSound>, MessageWriter<LockOpened>),
+    (mut sounds, mut opened, mut p2b_hooks): (MessageWriter<UiSound>, MessageWriter<LockOpened>, Option<ResMut<crate::codemod_p2b::Phase2bEventQueue>>),
 ) {
     let Some(s) = screen.0.as_mut() else { return };
     let now = time.elapsed_secs();
@@ -813,9 +860,19 @@ fn step(
     if s.aid_torque_until.is_some() && !aid {
         s.aid_torque_until = None;
     }
-    // The player's tweak: the left mouse button turns the screwdriver too [design: docs/design/tweaks.md].
+    // Keep the selected controller's stick for angle and its trigger for torque.
+    // Main's keyboard/mouse tweaks join that owner only with the explicit opt-in.
     let mouse_turns = script.as_ref().and_then(|s| s.rt.as_ref()).is_some_and(|rt| rt.game.tweaks.lockpick_mouse_turn);
-    let torque = torque_held(&input, moving_keys(script.as_deref())) || aid || (mouse_turns && input.mouse.pressed(MouseButton::Left));
+    let moving = moving_keys(script.as_deref());
+    let physical = torque_held(&input, moving) || (mouse_turns && input.mouse.pressed(MouseButton::Left));
+    let torque = if let Some(held) = held.as_deref() {
+        let keyboard_with_pad = input.controller() && crate::bindings::keys_with_pad()
+            && (physical_torque_held(&input, moving) || (mouse_turns && input.physical_mouse_pressed(MouseButton::Left)));
+        touch::torque(physical, input.controller(), held, aid) || keyboard_with_pad
+    } else {
+        // The right trigger (`stick`), off the Android build.
+        physical || aid || pad.is_some_and(|p| p.torque)
+    };
     let strained = s.game.stopped;
     let reference = s.reference;
     let events = s.game.step(dt, torque);
@@ -867,6 +924,9 @@ fn step(
                     let owner = with_world(rt, &mut sim, |rt| rules::opened(&mut rt.game, reference, level, true));
                     info!("lockpick: the lock turned all the way: {reference} picked open ({} lock, {:.0} XP)", level.name(), rt.game.player.xp - xp_before);
                     crime_hook(&mut opened, reference, owner, false);
+                    if let Some(q) = p2b_hooks.as_deref_mut().filter(|q| q.wants(crate::codemod_p2b::Phase2bHook::Lockpick)) {
+                        q.push(crate::codemod_p2b::Phase2bEvent::Lockpick { reference, owner, forced: false, success: true, pin_broke: false });
+                    }
                 }
                 if strained {
                     ui(UiEvent::Strain { on: false });
@@ -1002,4 +1062,6 @@ mod tests {
             assert!((0.0..1.0).contains(&u));
         }
     }
+    include!("lockpick/input_union_tests.rs");
+    include!("lockpick/stick_tests.rs");
 }

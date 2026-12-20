@@ -19,6 +19,8 @@ const CELL: u32 = 0x200;
 const SCRIPT: u32 = 0x900;
 const ACTI: u32 = 0x901;
 const WRECK: u32 = 0x902;
+const PARENT: u32 = 0x903;
+const CHILD: u32 = 0x904;
 
 fn f32b(v: f32) -> Vec<u8> {
     v.to_le_bytes().to_vec()
@@ -39,8 +41,12 @@ short iAny\nshort iThird\nshort iSecond\nbegin OnDestructionStageChange\nset iAn
     let acti = record(b"ACTI", 0, ACTI, &[sub(b"EDID", z("TestWreck")), sub(b"SCRI", SCRIPT.to_le_bytes().to_vec())]);
     let cell = record(b"CELL", 0, CELL, &[sub(b"EDID", z("TestCell"))]);
     let data = [f32b(0.0), f32b(0.0), f32b(0.0), vec![0; 12]].concat();
-    let wreck = record(b"REFR", 0, WRECK, &[sub(b"EDID", z("TestWreckRef")), sub(b"NAME", ACTI.to_le_bytes().to_vec()), sub(b"DATA", data)]);
-    let children = group(CELL.to_le_bytes(), 6, &group(CELL.to_le_bytes(), 9, &wreck));
+    let wreck = record(b"REFR", 0, WRECK, &[sub(b"EDID", z("TestWreckRef")), sub(b"NAME", ACTI.to_le_bytes().to_vec()), sub(b"DATA", data.clone())]);
+    // A second wreck with an enable parent, as Calvert Mansion's gas (#5329).
+    let parent = record(b"REFR", 0, PARENT, &[sub(b"EDID", z("TestParentRef")), sub(b"NAME", ACTI.to_le_bytes().to_vec()), sub(b"DATA", data.clone())]);
+    let xesp = [PARENT.to_le_bytes().to_vec(), vec![0; 4]].concat();
+    let child = record(b"REFR", 0, CHILD, &[sub(b"EDID", z("TestChildRef")), sub(b"NAME", ACTI.to_le_bytes().to_vec()), sub(b"XESP", xesp), sub(b"DATA", data.clone())]);
+    let children = group(CELL.to_le_bytes(), 6, &group(CELL.to_le_bytes(), 9, &[wreck, parent, child].concat()));
     [
         tes4(),
         top(b"SCPT", &scpt),
@@ -123,4 +129,53 @@ fn damage_object_runs_the_stage_block() {
     let mut g = game(&f);
     g.run_query("Begin Function { }\nTestWreckRef.DamageObject 1000\nEnd\n", Default::default()).unwrap();
     assert_eq!(counts(&g), (1.0, 1.0, 0.0));
+}
+
+/// A destroyed object that still has post-destruction `self_damage_per_second` (like
+/// vanilla cars at stage 4 `CAP_DAMAGE | DESTROY` with `self_dps = 1`, or this wreck at
+/// stage 1 with `self_dps = 4`) rejects external `damage_object` hits while still letting
+/// `destruction_tick` burn it down to its final stage.
+#[test]
+fn destroyed_burning_object_rejects_external_damage_but_burns_to_final_stage() {
+    let f = fixture();
+    let mut g = game(&f);
+    let wreck = FormId(WRECK);
+    let c = g.damage_object(wreck, 1000.0).unwrap();
+    assert_eq!((c.before, c.after, c.destroyed), (-1, 1, true));
+    assert_eq!(g.extra[&wreck].burning, Some(4.0));
+    // External hits cannot push a destroyed burning object to its final stage.
+    assert!(g.damage_object(wreck, 1000.0).is_none());
+    assert_eq!(counts(&g), (1.0, 1.0, 0.0));
+    // Its own self-damage still advances stage 1 -> stage 2.
+    let mut changes = Vec::new();
+    for _ in 0..95 {
+        changes.extend(g.destruction_tick(1.0));
+    }
+    assert_eq!(changes.len(), 1);
+    assert_eq!((changes[0].1.before, changes[0].1.after, changes[0].1.disabled), (1, 2, true));
+    assert_eq!(counts(&g), (2.0, 1.0, 1.0));
+}
+
+/// A stage's Disable flag disables a reference with an enable parent too (#5329: Calvert
+/// Mansion's gas, whose script waits for GetDisabled), where the script function does
+/// nothing; the parent stays enabled and GetDisabled answers 1 for the child alone.
+#[test]
+fn a_disable_stage_disables_a_reference_with_an_enable_parent() {
+    let f = fixture();
+    let mut g = game(&f);
+    let (parent, child) = (FormId(PARENT), FormId(CHILD));
+    assert!(g.world.is_enabled(child).unwrap());
+    // The script function: no effect on it.
+    g.run_query("Begin Function { }\nTestChildRef.Disable\nEnd\n", Default::default()).unwrap();
+    assert!(g.world.is_enabled(child).unwrap());
+    g.damage_object(child, 1000.0).unwrap();
+    let mut changes = Vec::new();
+    for _ in 0..100 {
+        changes.extend(g.destruction_tick(1.0));
+    }
+    assert!(changes.iter().any(|(r, c)| *r == child && c.disabled));
+    assert!(!g.world.is_enabled(child).unwrap());
+    assert!(g.world.is_enabled(parent).unwrap());
+    let disabled = g.run_query("Begin Function { }\nSetFunctionValue (TestChildRef.GetDisabled)\nEnd\n", Default::default()).unwrap();
+    assert_eq!(disabled, fnv_script::vm::XVal::Num(1.0));
 }

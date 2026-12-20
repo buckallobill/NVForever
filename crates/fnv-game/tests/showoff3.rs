@@ -138,6 +138,8 @@ fn equipped_items_by_slot_mask() {
     assert_eq!(sorted(&mut g, "player.GetEquippedItems"), ids(&[GUN, VEST, HAT]));
     assert_eq!(sorted(&mut g, "player.GetEquippedItems 64"), ids(&[PIP]));
     assert_eq!(sorted(&mut g, "player.GetEquippedItems (1 << 10 | 1 << 2)"), ids(&[VEST, HAT]), "the hat once though it takes two slots");
+    // A mask of bit 20 alone names no slot and picks nothing [observed: so3.items.bit20, #2130].
+    assert_eq!(sorted(&mut g, "player.GetEquippedItems (1 << 20)"), ids(&[]));
     assert_eq!(n(&mut g, "player.GetEquippedItemsAsBitMask"), f64::from(1 | 4 | 32 | 64 | 1024));
     assert_eq!(n(&mut g, "player.GetOccupiedEquipSlots"), f64::from(1 | 4 | 32 | 64 | 1024));
     assert_eq!(sorted(&mut g, "player.GetEquippedItemRefs").len(), 3);
@@ -282,10 +284,13 @@ fn small_getters_run() {
     assert!(sorted(&mut g, "TopicInfoGetResponseStrings TestHat").is_empty());
     assert_eq!(n(&mut g, "ModNumericINISetting \"fNoSuchSetting:General\" 1"), 0.0);
     assert_eq!(n(&mut g, "GetChallengeProgress TestHat"), 0.0);
-    // Level 1, the menu closed: the points of level 2, a perk level
-    // (iLevelsPerPerk 2).
+    // Level 1, the menu closed: evaluates `level + 1` (iLevelsPerPerk = 2), including
+    // for explicit nonzero `levelOverride` values (`1/2/3/4` -> `1/0/1/0`).
     assert_eq!(n(&mut g, "GetCalculatedPerkPoints"), 1.0);
+    assert_eq!(n(&mut g, "GetCalculatedPerkPoints 1"), 1.0);
     assert_eq!(n(&mut g, "GetCalculatedPerkPoints 2"), 0.0);
+    assert_eq!(n(&mut g, "GetCalculatedPerkPoints 3"), 1.0);
+    assert_eq!(n(&mut g, "GetCalculatedPerkPoints 4"), 0.0);
     assert!(n(&mut g, "GetCalculatedSkillPoints") >= 10.0);
     assert_eq!(n(&mut g, "player.GetRadiationExtraData"), 0.0);
     assert_eq!(n(&mut g, "player.SetRadiationExtraData 20"), 1.0);
@@ -312,12 +317,39 @@ fn is_anim_playing_ex_tells_movement_sub_types_apart() {
     assert_eq!(n(&mut g, "player.IsAnimPlayingEx 2"), 1.0);
 }
 
+/// JIP's IsAnimPlayingEx category 1 (Miscellaneous) sub-types [documented: GECK wiki
+/// IsAnimPlayingEx]: standing idle (`1 1`) must not report `(Un-)Equip/Holster` (`1 2`),
+/// `Block` (`1 3`), or `Handgrip` (`1 4`).
+#[test]
+fn is_anim_playing_ex_tells_misc_sub_types_apart() {
+    use fnv_game::anim_state::{AnimAction, AnimState, MoveDir};
+    let f = fixture();
+    let mut g = game(&f);
+    let p = fnv_sim::FormId::PLAYER_REF;
+
+    // Standing still: Idle (1 1) is active, Equip (1 2), Block (1 3), Handgrip (1 4) are not.
+    g.set_anim_state(p, AnimState { moving: MoveDir::None, group: Some("Idle"), action: None, ..Default::default() });
+    for (expr, want) in [("1", 1.0), ("1 0", 1.0), ("1 1", 1.0), ("1 2", 0.0), ("1 3", 0.0), ("1 4", 0.0)] {
+        assert_eq!(n(&mut g, &format!("player.IsAnimPlayingEx {expr}")), want, "standing idle: {expr}");
+    }
+
+    // Equip / Unequip action reports sub-type 2 only.
+    g.set_anim_state(p, AnimState { moving: MoveDir::None, group: Some("Equip"), action: Some(AnimAction::Equip), ..Default::default() });
+    assert_eq!(n(&mut g, "player.IsAnimPlayingEx 1 2"), 1.0, "equipping");
+    assert_eq!(n(&mut g, "player.IsAnimPlayingEx 1 3"), 0.0, "not blocking while equipping");
+
+    // Blocking reports sub-type 3 only.
+    g.set_anim_state(p, AnimState { moving: MoveDir::None, group: Some("Idle"), action: Some(AnimAction::Block), ..Default::default() });
+    assert_eq!(n(&mut g, "player.IsAnimPlayingEx 1 3"), 1.0, "blocking");
+    assert_eq!(n(&mut g, "player.IsAnimPlayingEx 1 2"), 0.0, "not equipping while blocking");
+}
+
 #[test]
 fn calculated_equipped_weight_honors_weightless_tweaks_and_perks() {
     use fnv_sim::inventory::{WeightRules, WEIGHTLESS_ARMOR, WEIGHTLESS_WEAPONS};
     let f = fixture();
     let mut g = game(&f);
-    assert_eq!(n(&mut g, "GetPluginVersion \"lStewieAl's Tweaks\""), 941.0);
+    assert_eq!(n(&mut g, "GetPluginVersion \"lStewieAl's Tweaks\""), 975.0);
 
     // Equip gun (6.0), power armor (20.0), and hat (1.0).
     let inv = g.world.inventory_mut(FormId::PLAYER_REF).unwrap();
@@ -361,4 +393,188 @@ fn calculated_equipped_weight_honors_weightless_tweaks_and_perks() {
     // Gun: 6 * 0.5 = 3.0; Hat: 1 * 0.5 = 0.5; Power Suit: 0.0.
     assert_eq!(n(&mut g, "player.GetCalculatedEquippedWeight"), 3.5);
     assert_eq!(n(&mut g, "player.GetInventoryWeight"), 3.5);
+}
+
+#[test]
+fn weapon_flag_overrides_sync_getters_playability_and_equipment() {
+    let f = fixture();
+    let mut g = game(&f);
+    assert_eq!(n(&mut g, "GetPluginVersion \"lStewieAl's Tweaks\""), 975.0);
+    dressed(&mut g);
+
+    let gun = FormId(GUN);
+    assert_eq!(g.weapon_flags1_override(gun), None);
+    assert_eq!(g.weapon_flags1(gun), Some(0));
+    assert!(!g.weapon_is_automatic(gun) && !g.weapon_cant_drop(gun));
+    assert!(g.is_item_playable(gun) && !g.is_item_non_playable(gun));
+    assert_eq!(n(&mut g, "IsPlayable TestGun"), 1.0);
+    assert_eq!(n(&mut g, "LNIsPlayable TestGun"), 1.0);
+    assert_eq!(n(&mut g, "player.IsEquippedWeaponScoped"), 0.0);
+
+    // Set Is Automatic (1), Has Scope (2), Can't Drop (3) via SetWeaponFlag and alias SetWeaponHasFlag.
+    q(&mut g, "SetWeaponFlag 1 1 TestGun");
+    q(&mut g, "SetWeaponHasFlag 2 1 TestGun");
+    q(&mut g, "player.SetWeaponFlag 3 1");
+    let want = (1u8 << 1) | (1u8 << 2) | (1u8 << 3);
+    assert_eq!(g.weapon_flags1_override(gun), Some(want));
+    assert_eq!(g.weapon_flags1(gun), Some(want));
+    assert!(g.weapon_is_automatic(gun) && g.weapon_cant_drop(gun));
+    assert_eq!(n(&mut g, "WeaponHasFlag 1 TestGun"), 1.0);
+    assert_eq!(n(&mut g, "GetWeaponHasFlag 2 TestGun"), 1.0);
+    assert_eq!(n(&mut g, "player.WeaponHasFlag 3"), 1.0);
+    assert_eq!(n(&mut g, "GetWeaponFlags1 TestGun"), f64::from(want));
+    assert_eq!(n(&mut g, "GetWeaponIsAutomatic TestGun"), 1.0);
+    assert_eq!(n(&mut g, "GetWeaponHasScope TestGun"), 1.0);
+    assert_eq!(n(&mut g, "player.IsEquippedWeaponScoped"), 1.0);
+
+    // Calling SetWeaponFlag / WeaponHasFlag on an inventory reference resolves the underlying WEAP.
+    q(&mut g, "ref ir\nlet ir := player.GetEquippedWeaponRef\nir.SetWeaponFlag 0 1");
+    assert_eq!(n(&mut g, "WeaponHasFlag 0 TestGun"), 1.0);
+    assert_eq!(q(&mut g, "ref ir\nlet ir := player.GetEquippedWeaponRef\nSetFunctionValue (ir.WeaponHasFlag 0)"), XVal::Num(1.0));
+
+    // Toggling Non-Playable (bit 7) updates IsPlayable, LNIsPlayable, GetEquippedItems, and GetAllItemRefs.
+    q(&mut g, "SetWeaponFlag 7 1 TestGun");
+    assert!(!g.is_item_playable(gun) && g.is_item_non_playable(gun));
+    assert_eq!(n(&mut g, "IsPlayable TestGun"), 0.0);
+    assert_eq!(n(&mut g, "LNIsPlayable TestGun"), 0.0);
+    assert!(!sorted(&mut g, "player.GetEquippedItems").contains(&f64::from(GUN)));
+    assert!(sorted(&mut g, "player.GetEquippedItems 32").contains(&f64::from(GUN)), "explicit slot mask still includes non-playable weapon");
+    assert_eq!(sorted(&mut g, "player.GetAllItemRefs 40 1").len(), 0, "noNonPlayable filters weapon out");
+
+    // LNSetIsPlayable 1 clears bit 7 and stays in sync with WeaponHasFlag 7 and GetWeaponFlags1.
+    q(&mut g, "LNSetIsPlayable 1 TestGun");
+    assert!(g.is_item_playable(gun));
+    assert_eq!(n(&mut g, "WeaponHasFlag 7 TestGun"), 0.0);
+    assert_eq!(n(&mut g, "IsPlayable TestGun"), 1.0);
+    assert!(sorted(&mut g, "player.GetEquippedItems").contains(&f64::from(GUN)));
+    assert_eq!(sorted(&mut g, "player.GetAllItemRefs 40 1").len(), 1);
+
+    // SetIsPlayable on a WEAP remains a no-op (observed: nvse-fourth).
+    q(&mut g, "SetIsPlayable 0 TestGun");
+    assert_eq!(n(&mut g, "IsPlayable TestGun"), 1.0);
+
+    // TempCloneForm inherits original flags1 and isolates clone-specific edits.
+    let clone_inherited = match q(&mut g, "SetFunctionValue (TempCloneForm TestGun)") {
+        XVal::Ref(r) => FormId(r),
+        v => panic!("TempCloneForm: {v:?}"),
+    };
+    assert_eq!(g.weapon_flags1_override(clone_inherited), g.weapon_flags1_override(gun));
+    let clone_edited = match q(&mut g, "ref c\nlet c := TempCloneForm TestGun\nSetWeaponFlag 7 1 c\nSetFunctionValue c") {
+        XVal::Ref(r) => FormId(r),
+        v => panic!("TempCloneForm edit: {v:?}"),
+    };
+    assert!(!g.is_item_playable(clone_edited));
+    assert!(g.is_item_playable(gun), "clone edit does not mutate original");
+
+    // Non-weapon forms are refused without polluting field_overrides.
+    q(&mut g, "SetWeaponFlag 1 1 TestHat");
+    assert_eq!(n(&mut g, "WeaponHasFlag 1 TestHat"), 0.0);
+    assert_eq!(g.weapon_flags1_override(FormId(HAT)), None);
+    assert_eq!(g.weapon_flags1(FormId(HAT)), None);
+    assert_eq!(g.num_field(FormId(HAT), "DNAM", "flags1"), 0.0);
+}
+
+#[test]
+fn is_base_form_accepts_temp_clone_forms_and_rejects_placed_refs() {
+    let f = fixture();
+    let mut g = game(&f);
+    dressed(&mut g);
+    // Authored base forms return 1.
+    assert_eq!(n(&mut g, "IsBaseForm TestGun"), 1.0);
+    assert_eq!(n(&mut g, "IsBaseForm TestList"), 1.0);
+    assert_eq!(n(&mut g, "IsBaseForm TestFactionA"), 1.0);
+    // TempCloneForm (0xFF base form) returns 1.
+    assert_eq!(
+        q(&mut g, "ref c\nlet c := TempCloneForm TestGun\nSetFunctionValue (IsBaseForm c)"),
+        XVal::Num(1.0)
+    );
+    // Placed player ref, PlaceAtMe 0xFF ref, and temp inventory ref return 0.
+    assert_eq!(n(&mut g, "IsBaseForm player"), 0.0);
+    assert_eq!(
+        q(&mut g, "ref r\nlet r := player.PlaceAtMe TestGun 1\nSetFunctionValue (IsBaseForm r)"),
+        XVal::Num(0.0)
+    );
+    assert_eq!(
+        q(&mut g, "ref ir\nlet ir := player.GetEquippedWeaponRef\nSetFunctionValue (IsBaseForm ir)"),
+        XVal::Num(0.0)
+    );
+}
+
+#[test]
+fn aux_timer_stop_handler_defers_to_next_frame_and_passes_null_self() {
+    let f = fixture();
+    let mut g = game(&f);
+    // Register Stop and Start handlers and trigger same-frame: neither should fire yet.
+    q(
+        &mut g,
+        r#"ref cbStop
+ref cbStart
+let cbStop := (Begin Function {string_var nm, ref owner}
+  player.AuxVarSetFlt "*stop_n" ((player.AuxVarGetFlt "*stop_n") + 1)
+  if eval (GetSelfAlt == 0) && (owner == player)
+    player.AuxVarSetFlt "*stop_ok" ((player.AuxVarGetFlt "*stop_ok") + 1)
+  endif
+End)
+let cbStart := (Begin Function {string_var nm, ref owner}
+  player.AuxVarSetFlt "*start_n" ((player.AuxVarGetFlt "*start_n") + 1)
+  if eval (GetSelfAlt == 0) && (owner == player)
+    player.AuxVarSetFlt "*start_ok" ((player.AuxVarGetFlt "*start_ok") + 1)
+  endif
+End)
+player.AuxVarSetRef "*cb_stop" cbStop
+player.AuxVarSetRef "*cb_start" cbStart
+SetOnAuxTimerStopHandler 1 cbStop "*w6t" player
+SetOnAuxTimerStartHandler 1 cbStart "*w6t" player
+AuxTimerStart "*w6t" 10 0 player
+AuxTimerStop "*w6t" 1 player"#,
+    );
+    assert_eq!(n(&mut g, "player.AuxVarGetFlt \"*stop_n\""), 0.0, "stop handler must defer to next frame");
+    assert_eq!(n(&mut g, "player.AuxVarGetFlt \"*start_n\""), 0.0, "start handler must defer to next frame");
+
+    // Next frame: both handlers are now active; AuxTimerStart & AuxTimerStop 1 fire with GetSelfAlt == 0.
+    g.tick();
+    q(
+        &mut g,
+        r#"AuxTimerStart "*w6t" 10 0 player
+AuxTimerStop "*w6t" 0 player
+AuxTimerStart "*w6t" 10 0 player
+AuxTimerStop "*w6t" 1 player"#,
+    );
+    assert_eq!(n(&mut g, "player.AuxVarGetFlt \"*stop_n\""), 1.0);
+    assert_eq!(n(&mut g, "player.AuxVarGetFlt \"*stop_ok\""), 1.0);
+    assert_eq!(n(&mut g, "player.AuxVarGetFlt \"*start_n\""), 2.0);
+    assert_eq!(n(&mut g, "player.AuxVarGetFlt \"*start_ok\""), 2.0);
+
+    // Same-frame removal still lets stop fire in this frame, then stops firing after next tick.
+    q(
+        &mut g,
+        r#"ref cbStop
+let cbStop := player.AuxVarGetRef "*cb_stop"
+SetOnAuxTimerStopHandler 0 cbStop "*w6t" player
+AuxTimerStart "*w6t" 10 0 player
+AuxTimerStop "*w6t" 1 player"#,
+    );
+    assert_eq!(n(&mut g, "player.AuxVarGetFlt \"*stop_n\""), 2.0, "removal takes effect next frame");
+    g.tick();
+    q(
+        &mut g,
+        r#"AuxTimerStart "*w6t" 10 0 player
+AuxTimerStop "*w6t" 1 player"#,
+    );
+    assert_eq!(n(&mut g, "player.AuxVarGetFlt \"*stop_n\""), 2.0, "removed stop handler silent after tick");
+}
+
+#[test]
+fn get_equipped_items_nonzero_high_mask_returns_empty() {
+    let f = fixture();
+    let mut g = game(&f);
+    let p = FormId::PLAYER_REF;
+    for id in [GUN, VEST, HAT] {
+        g.world.add_item(p, FormId(id), 1).unwrap();
+        g.world.equip(p, FormId(id)).unwrap();
+    }
+    let mut want = vec![f64::from(GUN), f64::from(VEST), f64::from(HAT)];
+    want.sort_by(f64::total_cmp);
+    assert_eq!(sorted(&mut g, "player.GetEquippedItems 0"), want);
+    assert!(sorted(&mut g, "player.GetEquippedItems (1 << 20)").is_empty(), "nonzero out-of-range mask matches nothing");
 }

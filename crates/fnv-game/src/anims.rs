@@ -90,6 +90,10 @@ pub struct ObjectAnims {
     /// object shows when it is drawn or given collision again, a group played once at its
     /// end (`nvforever` object_anims.rs, `nvf_play::phys`). Saved [design].
     asked: BTreeMap<FormId, (u16, String)>,
+    /// References whose last group asked was set from outside the game's scripts (a co-op
+    /// guest told by its host what the host's scripts asked before it joined): the engine
+    /// shows it again as on a fresh draw ([`ObjectAnims::show_asked`]). Not saved.
+    pub reshow: Vec<FormId>,
     /// The group each new ask replaced in `asked`, while it is the last: put back when
     /// the engine finds the newer one is not in the object's model
     /// ([`ObjectAnims::not_in_model`]). Not saved.
@@ -155,6 +159,16 @@ impl ObjectAnims {
         &self.asked
     }
 
+    /// `on`'s last group asked is `group` (`name`), as a co-op host's scripts asked it
+    /// before this game joined: kept as if asked here, and shown as a draw shows it (a
+    /// group played once at its end, a loop from its start), not played from its start.
+    pub fn show_asked(&mut self, on: FormId, group: u16, name: String) {
+        self.asked.insert(on, (group, name));
+        if !self.reshow.contains(&on) {
+            self.reshow.push(on);
+        }
+    }
+
     /// The last groups asked, from a saved game.
     pub fn restore_asked(&mut self, asked: BTreeMap<FormId, (u16, String)>) {
         self.asked = asked;
@@ -168,8 +182,12 @@ impl ObjectAnims {
 }
 
 impl Game<'_> {
-    /// Queue `r` for the engine and trace it.
+    /// Queue `r` for the engine and trace it. Fires JIP's `SetOnPlayGroupEventHandler`
+    /// (`playgroup`) for real animation group codes unless a flag-0 request repeats the
+    /// group already playing (`ObjectAnims::playing`).
     pub fn ask_anim(&mut self, r: AnimRequest) {
+        let (on, group, start) = (r.on, r.group, r.start);
+        let already_playing = self.anims.playing(on) == Some(group);
         if self.anims.traced.insert(r.on, (r.group, r.start.flag())) != Some((r.group, r.start.flag())) {
             let group = r.name.clone().unwrap_or_else(|| format!("code {}", r.group));
             self.emit(EventKind::AnimAsked { on: r.on, group, flag: r.start.flag() });
@@ -182,11 +200,18 @@ impl Game<'_> {
                 self.anims.replaced.insert(r.on, before);
             }
         }
+        // A co-op host's: its guests' copies play it too [design].
+        if let Some(out) = self.coop_effects.as_mut().filter(|o| o.len() < crate::sound::MAX_PENDING) {
+            out.push(crate::sound::CoopEffect::Anim { on: r.on, group: r.group, flag: r.start.flag() });
+        }
         let q = &mut self.anims.requests;
         if q.len() >= crate::sound::MAX_PENDING {
             q.remove(0);
         }
         q.push(r);
+        if !(start == Start::Normal && already_playing) {
+            self.fire_play_group(on, group);
+        }
     }
 
     /// The spelling of animation group `code` in shipped source.
@@ -195,7 +220,7 @@ impl Game<'_> {
     }
 
     /// The code of the animation group spelt `name`, when the table has it.
-    fn anim_group_code(&self, name: &str) -> Option<u16> {
+    pub fn anim_group_code(&self, name: &str) -> Option<u16> {
         self.data.table.enums.get("anim_group")?.iter().find(|(_, n)| n.eq_ignore_ascii_case(name)).map(|(c, _)| *c)
     }
 
@@ -256,6 +281,54 @@ pub fn play_group(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
     none()
 }
 
+/// `[actor.]SkipAnim`: skip the calling reference's current animation [documented:
+/// GECK wiki https://geckwiki.com/index.php?title=SkipAnim]. Clears any active or
+/// pending object animation group and idle animation state for the calling reference
+/// and queues an idle stop for the live engine (`g.gaps.idle_stops`) [design: non-idle
+/// skeletal animation skip is not separately queued].
+pub fn skip_anim(g: &mut Game, ctx: &Ctx, _a: &Args) -> Result<Value, String> {
+    let on = ctx.subject()?;
+    g.anims.set_playing(on, None);
+    g.anims.requests.retain(|r| r.on != on);
+    g.set_idle_playing(on, None);
+    g.idle_requests.retain(|r| r.actor != on);
+    g.idle_picks.retain(|&a| a != on);
+    g.gaps.idle_stops.push(on);
+    none()
+}
+
+/// Catalogue-unnumbered vanilla animation functions handled as named source calls
+/// (`docs/spec-notes/skip-anim.md`).
+pub(crate) fn handles_source(name: &str) -> bool {
+    name.eq_ignore_ascii_case("SkipAnim")
+}
+
+/// Execute a catalogue-unnumbered vanilla animation source call (`SkipAnim`).
+/// An explicit empty or unknown receiver fails rather than falling back to `ctx.self_ref`.
+pub(crate) fn call_source(
+    g: &mut Game,
+    ctx: &Ctx,
+    receiver: Option<Value>,
+    name: &str,
+    values: &[fnv_script::vm::XVal],
+) -> Option<Result<fnv_script::vm::XVal, String>> {
+    if !name.eq_ignore_ascii_case("skipanim") {
+        return None;
+    }
+    Some((|| {
+        let r = match receiver {
+            Some(value) => value.as_form().map(FormId).ok_or("invalid calling reference")?,
+            None => ctx.self_ref.ok_or("SkipAnim requires a calling reference")?,
+        };
+        if !values.is_empty() {
+            return Err("SkipAnim expects 0 arguments".into());
+        }
+        let call_ctx = Ctx { on: Some(r), ..ctx.clone() };
+        skip_anim(g, &call_ctx, &Args(&[]))?;
+        Ok(fnv_script::vm::XVal::Num(0.0))
+    })())
+}
+
 /// The group code a PlayAnimSequence request carries: a sequence named by text, not an
 /// animation group [design: IsAnimPlaying with a group never matches it].
 pub const SEQUENCE: u16 = u16::MAX;
@@ -293,10 +366,26 @@ pub(crate) fn call_ext(g: &mut Game, name: &str, subject: Option<FormId>, args: 
 /// Smiles standing read `IsAnimPlaying Idle` 1, function probes 2026-10-17; hypothesis:
 /// the walking and running groups count the same way]. An idle an object plays by
 /// itself is not counted [hypothesis].
+///
+/// An idle (IDLE record) an actor plays, by PlayIdle or otherwise, as the animating
+/// layer reports it ([`Game::idle_playing`]), counts as the SpecialIdle group: the idle
+/// clips' sequences are named `SpecialIdle_…` [observed: animation.md §1, 1,525 of them;
+/// `DLCAnchJumpDown.kf`'s one sequence is `SpecialIdle_DLCAnchJumpDown`, listed by
+/// `fnvtool nif anim` from TTW's `Fallout - Meshes.bsa`]. Operation
+/// Anchorage waits on it: the vent trigger has Sergeant Montgomery `PlayIdle
+/// LooseDLCAnchJumpDown`, and his script (SCPT 0x000015F4 of Anchorage.esm) sends him on
+/// to his greeting only once `IsAnimPlaying SpecialIdle` has read 1 and then 0 (#7636).
 pub fn is_anim_playing(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
     let on = ctx.subject()?;
     if let Some(playing) = g.anims.playing(on) {
         return yes(group_code(a, 0).is_none_or(|want| playing == want));
+    }
+    if g.idle_playing(on).is_some() {
+        if let Some(want) = group_code(a, 0) {
+            if g.anim_group_name(want).is_some_and(|n| n.eq_ignore_ascii_case("SpecialIdle")) {
+                return yes(true);
+            }
+        }
     }
     let Some(body) = g.anim_state(on).and_then(|s| s.group) else { return none() };
     yes(match group_code(a, 0) {

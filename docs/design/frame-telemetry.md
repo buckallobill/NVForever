@@ -107,7 +107,8 @@ when both come from the same checkout. Git runs without a console window.
 [hypothesis] Write compact UTF-8 JSONL, one object and LF per line, without a BOM or non-finite numbers.
 Keep required fields and exact u64 integers; unavailable values are null. Put the header first and trailer
 last. Ignore unknown fields; report unsupported versions and record types. Drop and count payloads over
-8 KiB; lines are at most 16 KiB. Optional header strings over 1,024 UTF-8 bytes become null with a reason.
+8 KiB; lines are at most 16 KiB. A frame with code-mod timings may use up to 24 KiB
+including its 8 KiB base record. Optional header strings over 1,024 UTF-8 bytes become null with a reason.
 
 | Common field | JSON type | Unit; nullable | Meaning |
 |---|---|---|---|
@@ -147,7 +148,8 @@ a later frame with different resolution or presentation settings; the game and l
 (`bevy_render-0.20.1/src/lib.rs:493-505`). No custom render-to-main transfer is required.
 [observed] Telemetry snapshots those main-world resources on its first collection update, after the
 settings loaded in `PostStartup`, settings UI, window mode application and frame pacing application.
-It records enabled nvforever features `default`, `intro-video` and `profile` from compile-time cfg.
+It records enabled nvforever features `default`, `dev-aids`, `intro-video`, `profile`, `tracy` and
+`tracy-memory` from compile-time cfg.
 The collector follows `PlaySet::Sync`, the loading gate and handoff reveal. It emits `phase_enter` before
 the corresponding frame, using a startup accumulator independent of the stress sample aid. Window mode,
 physical size, sync, effective cap, refresh and present mode changes end the capture before another frame.
@@ -158,6 +160,7 @@ physical size, sync, effective cap, refresh and present mode changes end the cap
 | `duration_ns` | u64 | ns; yes | Gives real delta at the §2 boundary; only the first update is null. |
 | `duration_reason` | string | None; yes | Is `no_previous_time_update` for the null duration, otherwise null. |
 | `phase` | string | None; no | Classifies this observation as `startup`, `loading` or `gameplay`. |
+| `codemod_ns` | object | ns; omitted without a code-mod sample | Maps each sampled mod ID to elapsed gameplay call time in this update. Nested calls are included in their caller's elapsed time. |
 | `markers` | array of objects | None; no | Holds up to eight events observed since prior collection, in producer order; it may be empty. |
 
 [hypothesis] Each marker has non-null `kind`, `id` and `t_ns`. Kind is a string chosen from `phase_enter`,
@@ -218,7 +221,8 @@ and the capture writes two run-log lines (start and summary) through the engine'
 which writes synchronously like every other log line. Producers assign seq, check stop conditions and field
 bounds, and use a nonblocking queue send. Frame construction bounds markers to eight and their IDs to
 64 ASCII bytes; diagnostic paths are at most 1,024 UTF-8 bytes. These bounds keep each encoded payload
-under 8 KiB. A writer thread merges by seq, serializes and writes without blocking main or render threads.
+under 8 KiB before optional code-mod timings. A writer thread merges by seq, serializes and writes
+without blocking main or render threads.
 It measures actual lines as a backstop, dropping and counting any oversized payload as exporter loss.
 It keeps only wholly written durations, at most max_frames, and computes statistics at stop.
 

@@ -1,0 +1,148 @@
+{
+ "schema_version": 1,
+ "engine_version": "smoke-fixture",
+ "engine_revision": null,
+ "revision_unavailable": "a made-up report for the benchmark-suite-version-compare smoke scenario",
+ "builtin": true,
+ "actors": false,
+ "weather_seed": 1,
+ "suite_version": 2,
+ "presets": [
+  {
+   "name": "vanilla",
+   "overall": {
+    "frames": 3,
+    "duration_s": 0.03,
+    "mean_ms": 10.0,
+    "avg_fps": 100.0,
+    "median_ms": 10.0,
+    "median_fps": 100.0,
+    "p95_ms": 11.0,
+    "p99_ms": 11.0,
+    "low_1_ms": 11.0,
+    "low_1_fps": 90.9090909090909,
+    "low_0_1_ms": 11.0,
+    "low_0_1_fps": 90.9090909090909,
+    "min_ms": 9.0,
+    "max_ms": 11.0,
+    "hitches_over_33_3_ms": 0,
+    "hitches_over_50_ms": 0
+   },
+   "scenes": [
+    {
+     "path": {
+      "id": "saloon-interior",
+      "world": "WastelandNV",
+      "cell": "GSProspectorSaloonInterior",
+      "hour": 20.0,
+      "weather": "NVWastelandClear",
+      "day": 1.0,
+      "warmup_secs": 8.0,
+      "waypoints": [
+       {
+        "x": -115.0,
+        "y": -310.0,
+        "z": 3535.0,
+        "yaw": 352.0,
+        "pitch": -3.0,
+        "duration_secs": 0.0
+       },
+       {
+        "x": -115.0,
+        "y": -150.0,
+        "z": 3535.0,
+        "yaw": 320.0,
+        "pitch": -6.0,
+        "duration_secs": 5.0
+       },
+       {
+        "x": -115.0,
+        "y": 10.0,
+        "z": 3535.0,
+        "yaw": 193.0,
+        "pitch": -5.0,
+        "duration_secs": 5.0
+       }
+      ]
+     },
+     "load_s": 3.0,
+     "warmup_s": 8.0,
+     "conditions": {
+      "cpu": "Made-up CPU",
+      "adapter": "Made-up GPU",
+      "backend": "Vulkan",
+      "driver": "made-up",
+      "width_px": 960,
+      "height_px": 540,
+      "present_mode": "AutoNoVsync",
+      "graphics": "vanilla",
+      "sun_shadows": true,
+      "lamp_shadows": "Off",
+      "upscaler_requested": "Off",
+      "upscaler_drawn": null,
+      "msaa_samples": 4,
+      "fov_degrees": 75.0,
+      "stream_radius": 2,
+      "plugins": [
+       "FalloutNV.esm"
+      ],
+      "process": "fresh",
+      "ordinal": 0,
+      "overlay": true
+     },
+     "stats": {
+      "frames": 3,
+      "duration_s": 0.03,
+      "mean_ms": 10.0,
+      "avg_fps": 100.0,
+      "median_ms": 10.0,
+      "median_fps": 100.0,
+      "p95_ms": 11.0,
+      "p99_ms": 11.0,
+      "low_1_ms": 11.0,
+      "low_1_fps": 90.9090909090909,
+      "low_0_1_ms": 11.0,
+      "low_0_1_fps": 90.9090909090909,
+      "min_ms": 9.0,
+      "max_ms": 11.0,
+      "hitches_over_33_3_ms": 0,
+      "hitches_over_50_ms": 0
+     },
+     "frames": [
+      {
+       "duration_ns": 9000000,
+       "main_thread_ms": 1.0,
+       "render_thread_ms": null,
+       "surface_wait_ms": null,
+       "loaded_cells": 1,
+       "entities": 100,
+       "vram_used_mib": null,
+       "vram_budget_mib": null
+      },
+      {
+       "duration_ns": 10000000,
+       "main_thread_ms": 1.0,
+       "render_thread_ms": null,
+       "surface_wait_ms": null,
+       "loaded_cells": 1,
+       "entities": 100,
+       "vram_used_mib": null,
+       "vram_budget_mib": null
+      },
+      {
+       "duration_ns": 11000000,
+       "main_thread_ms": 1.0,
+       "render_thread_ms": null,
+       "surface_wait_ms": null,
+       "loaded_cells": 1,
+       "entities": 100,
+       "vram_used_mib": null,
+       "vram_budget_mib": null
+      }
+     ],
+     "gpu_samples": []
+    }
+   ]
+  }
+ ]
+}

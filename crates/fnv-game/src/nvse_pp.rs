@@ -5,9 +5,10 @@
 //! [observed: pp probes, the row named]; what neither settles is marked [hypothesis]. Its file functions
 //! (pReadFile, pWriteFile, pWriteFileAlt) are in `crate::mod_files`.
 //!
-//! Devkit, the plugin's text files that give forms traits, item-mod slots and akimbo sets,
-//! is not read by NVForever [decision: a separate loader, ext-pp.md §6], so the traits and
-//! akimbo functions find none and no extended slot is defined, so none can be filled.
+//! Devkit text files under `Data/Devkit/` (`.trait`, `.kit`, `.txt`) are loaded by
+//! `crate::nvse_pp_devkit` to populate extended item-mod slots and form traits when
+//! present, leaving unmodded vanilla untouched when absent (akimbo sets stay unloaded
+//! until a documented source is found; `ext-pp.md` §7).
 
 use crate::game::{Game, RunCtx};
 use crate::trace::EventKind;
@@ -78,6 +79,15 @@ pub type AxKey = (Option<FormId>, String);
 /// An AX key's entries: the key as first given and the entries (`None` a nulled one).
 pub type AxList = (String, Vec<Option<XVal>>);
 
+/// One Devkit-registered compatible item mod for an extended slot (`[hypothesis]` /
+/// `[design]`: see `docs/spec-notes/ext-pp.md` §6; `attached_model` is stored for future
+/// visual attachment).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SlotModEntry {
+    pub item_mod: FormId,
+    pub attached_model: Option<String>,
+}
+
 /// This plugin's state.
 #[derive(Debug, Default)]
 pub struct PpState {
@@ -94,8 +104,17 @@ pub struct PpState {
     /// slot lower case -> (slot as given, item mod). Session only [hypothesis].
     pub attached: HashMap<FormId, BTreeMap<String, (String, FormId)>>,
     /// The extended slots Devkit defines (lower case); AttachMod attaches only in these.
-    /// Empty: NVForever reads no Devkit (ext-pp.md §6).
+    /// Populated by `crate::nvse_pp_devkit` when `Data/Devkit/` files are present; empty
+    /// on unmodded vanilla.
     pub slots: std::collections::BTreeSet<String>,
+    /// Per-form extended slot compatibility lists populated by `crate::nvse_pp_devkit`:
+    /// base form -> (slot lower case -> (slot display name, compatible item mods)).
+    pub slot_mods: HashMap<FormId, BTreeMap<String, (String, Vec<SlotModEntry>)>>,
+    /// Per-form Devkit traits populated by `crate::nvse_pp_devkit`:
+    /// (base form, trait key lower case) -> ordered trait values.
+    pub traits: HashMap<(FormId, String), Vec<XVal>>,
+    /// Pre-processor `.trait` schema declarations (trait key lower case -> param types).
+    pub trait_schemas: HashMap<String, Vec<String>>,
     pub loops: Vec<CallLoop>,
     /// SetSightingNode's node and the weapon the player had then.
     pub sighting: Option<(Option<FormId>, String)>,
@@ -186,7 +205,7 @@ impl Game<'_> {
     /// A new instance of `parent`, with the editor ID "Inst" and a count [observed: pp
     /// probe inst, "Inst1" for the first; the page puts the base's editor ID first]. The
     /// count rises with every instance made in the game and is never reused, so no two
-    /// share an editor ID [hypothesis: the page's "InstanceCount"; PR #1291 review]. `None`
+    /// share an editor ID (see docs/spec-notes/ext-pp.md §2). `None`
     /// when the clone IDs are used up (they end where the compiled scripts' begin).
     fn pp_new_instance(&mut self, parent: FormId, key: String) -> Option<FormId> {
         if crate::nvse_data::CLONE_BASE + self.clone_seq + 1 >= crate::game::COMPILED_BASE {
@@ -347,6 +366,15 @@ impl Game<'_> {
         out
     }
 
+    /// The multiplier a script set for `weapon`'s base with SetWeaponDegradationMult, if
+    /// any: what `fnv_combat::condition::weapon_wear_with` puts in place of the record's
+    /// and the setting's when the weapon wears [documented: SetWeaponDegradationMult, it
+    /// "overrides the fDamageToWeaponValue when calculating the per shot degradation"]. A
+    /// temporary clone answers for its parent, as the setter stores it.
+    pub fn pp_degradation_override(&self, weapon: FormId) -> Option<f64> {
+        self.pp.degradation.get(&self.unclone(weapon)).copied()
+    }
+
     /// The degradation multiplier of a weapon: SetWeaponDegradationMult's, else the
     /// record's override when its flag is on, else fDamageToWeaponValue (0.2) [documented:
     /// SetWeaponDegradationMult, it "overrides the fDamageToWeaponValue"; the record's
@@ -401,9 +429,9 @@ fn ax_call(g: &mut Game, name: &str, args: &[XVal]) -> Option<XVal> {
     let zero = XVal::Num(0.0);
     let v = match name {
         // `value key [index] [form]`: the value at the index (0 when omitted), the list
-        // grown with nulls to reach it [hypothesis]; an array is held as it is, not
-        // copied [documented: AX Set, "Arrays are not flattened"; hypothesis: shared].
-        // Returns the value [hypothesis: the page's return type "variable"].
+        // grown with nulls to reach it; an array is held as it is, not copied
+        // [documented: AX Set, "Arrays are not flattened"]. Returns the value
+        // (see docs/spec-notes/ext-pp.md §1).
         "ax_set" => {
             let value = args.first().cloned().unwrap_or(XVal::Num(0.0));
             let key = text(args, 1);
@@ -420,7 +448,7 @@ fn ax_call(g: &mut Game, name: &str, args: &[XVal]) -> Option<XVal> {
             g.ax_drop(old);
             value
         }
-        // `key [index] form`: the value; 0 for none [hypothesis].
+        // `key [index] form`: the value; 0 for none (see docs/spec-notes/ext-pp.md §1).
         "ax_get" => {
             let key = text(args, 0);
             let (index, f) = index_and_form(args, 1);
@@ -433,7 +461,7 @@ fn ax_call(g: &mut Game, name: &str, args: &[XVal]) -> Option<XVal> {
             let i = usize::try_from(index.unwrap_or(0)).ok();
             XVal::Num(type_code(g.ax_entries(&key, f).and_then(|l| i.and_then(|i| l.get(i)))))
         }
-        // [documented: AX Size, "the size"]; 0 for no such aux [hypothesis].
+        // [documented: AX Size, "the size"]; 0 for no such aux (see docs/spec-notes/ext-pp.md §1).
         "ax_size" => {
             let (_, f) = index_and_form(args, 1);
             XVal::Num(g.ax_entries(&text(args, 0), f).map_or(0.0, |l| l.len() as f64))
@@ -480,7 +508,7 @@ fn ax_call(g: &mut Game, name: &str, args: &[XVal]) -> Option<XVal> {
             }
         }
         // `key [form]`: the entries to the console [documented: AX Dump]; 1 when the key
-        // exists [hypothesis].
+        // exists (see docs/spec-notes/ext-pp.md §1).
         "ax_dump" => {
             let key = text(args, 0);
             let (_, f) = index_and_form(args, 1);
@@ -561,11 +589,11 @@ pub(crate) fn call(g: &mut Game, name: &str, subject: Option<FormId>, args: &[XV
         // ---- item mods ----
         // `object slot [itemMod]`: slots "1"–"3" are the vanilla ones, on (an inventory
         // item's own flags, else the base form's or instance's) [documented: AttachMod's
-        // first example "will enable slot 2"; hypothesis: an item mod given must be the
-        // slot's WMI]; any other slot name is an extended slot: the mod attached, or with
-        // none the one there removed [documented: AttachMod's notes], firing the detach
-        // and attach handlers [documented: OnAttachItemMod]. Returns 1 when something was
-        // done [hypothesis: the page gives no return value].
+        // first example "will enable slot 2"; an item mod given must be the slot's WMI];
+        // any other slot name is an extended slot: the mod attached, or with none the one
+        // there removed [documented: AttachMod's notes], firing the detach and attach
+        // handlers [documented: OnAttachItemMod]. Returns 1 when something was done
+        // (see docs/spec-notes/ext-pp.md §3).
         "attachmod" => {
             let Some(object) = form(args, 0) else { return Some(Ok(zero)) };
             let slot = text(args, 1);
@@ -586,8 +614,8 @@ pub(crate) fn call(g: &mut Game, name: &str, subject: Option<FormId>, args: &[XV
             }
             let lower = slot.trim().to_lowercase();
             // A slot name Devkit does not define attaches nothing and gives 0 [observed: pp
-            // probe attach, "nvfslot"]; NVForever reads no Devkit (§6), so `slots` stays
-            // empty outside tests until a loader fills it.
+            // probe attach, "nvfslot"]; `slots` is populated by `crate::nvse_pp_devkit`
+            // when `Data/Devkit/` files exist and stays empty on unmodded vanilla (§6).
             if !g.pp.slots.contains(&lower) {
                 return Some(Ok(zero));
             }
@@ -619,7 +647,7 @@ pub(crate) fn call(g: &mut Game, name: &str, subject: Option<FormId>, args: &[XV
         }
         // `weapon "slot"` (the page GetAttachedMod, whose template the catalogue names
         // GetAllAttachedWeaponMods): the item mod in the slot [documented: its examples];
-        // no slot, none [hypothesis].
+        // no slot, none (see docs/spec-notes/ext-pp.md §3).
         "getallattachedweaponmods" | "getattachedmod" => {
             let Some(object) = form(args, 0) else { return Some(Ok(XVal::Ref(0))) };
             let slot = text(args, 1).to_lowercase();
@@ -629,22 +657,36 @@ pub(crate) fn call(g: &mut Game, name: &str, subject: Option<FormId>, args: &[XV
         // `object [slot]` (the page GetAllSlotMods): the mods that can go in the slot, as
         // a string map of slot to item mod; without a slot every slot's [documented].
         // Without Devkit's slot lists a vanilla slot can take its WMI and an extended slot
-        // the mod attached there [hypothesis].
+        // the mod attached there (see docs/spec-notes/ext-pp.md §3).
         "getallmodsinslot" | "getallslotmods" => {
             let Some(object) = form(args, 0) else { return Some(Ok(slot_map(g, Vec::new()))) };
             let want = text(args, 1).to_lowercase();
+            let base = g.unclone(g.pp_base(object));
             let mut slots: Vec<(String, FormId)> = (1..=3u8).filter_map(|s| g.pp_vanilla_mod(object, s).map(|m| (s.to_string(), m))).collect();
+            if let Some(devkit_slots) = g.pp.slot_mods.get(&base) {
+                for (display, entries) in devkit_slots.values() {
+                    for e in entries {
+                        if !slots.iter().any(|(s, m)| s.eq_ignore_ascii_case(display) && *m == e.item_mod) {
+                            slots.push((display.clone(), e.item_mod));
+                        }
+                    }
+                }
+            }
             if let Some(m) = g.pp.attached.get(&object) {
-                slots.extend(m.values().cloned());
+                for (display, item_mod) in m.values() {
+                    if !slots.iter().any(|(s, im)| s.eq_ignore_ascii_case(display) && *im == *item_mod) {
+                        slots.push((display.clone(), *item_mod));
+                    }
+                }
             }
             slots.retain(|(s, _)| want.is_empty() || s.to_lowercase() == want);
             slot_map(g, slots)
         }
-        // `object [checkVanillaMods]`: the object has a mod in an extended slot
-        // [documented: HasExtendedMods; hypothesis: "uses the extended mod system" read as
-        // having an extended mod], or, with the flag, vanilla mods: the 10mm pistol's base
-        // form, with no extended mod and its three WMI slots filled, gives 0 without the
-        // flag and 1 with it [observed: pp probes hasext.pistol, hasext.pistol.vanilla].
+        // `object [checkVanillaMods]`: the object has a mod attached in an extended slot
+        // (not merely Devkit slot definitions on its base form), or, with the flag,
+        // vanilla mods: the 10mm pistol's base form, with no extended mod and its three
+        // WMI slots filled, gives 0 without the flag and 1 with it [observed: pp probes
+        // hasext.pistol, hasext.pistol.vanilla].
         "hasextendedmods" => {
             let Some(object) = form(args, 0) else { return Some(Ok(zero)) };
             let ext = g.pp.attached.get(&object).is_some_and(|m| !m.is_empty());
@@ -677,20 +719,56 @@ pub(crate) fn call(g: &mut Game, name: &str, subject: Option<FormId>, args: &[XV
             g.pp.mod_handlers.push(h);
             zero
         }
-        // Akimbo sets come from Devkit files [decision: not read, ext-pp.md §6]: no form
-        // is one.
+        // Akimbo sets are not yet loaded from Devkit until a documented source for akimbo
+        // set syntax is found (ext-pp.md §6–§7): keep "no Devkit" behavior (0, no forms).
         "isakimboform" | "hasakimboset" => zero,
         // `akimbo left right` (the last two written) [documented: GetAkimboWeaponsAlt]:
-        // none.
+        // none until akimbo set loading is implemented (ext-pp.md §7).
         "getakimboweaponsalt" => {
             let entries = (0..3).map(|i| (XKey::Num(f64::from(i)), if i == 0 { XVal::Num(0.0) } else { XVal::Ref(0) })).collect();
             XVal::Array(g.ext.new_array(ArrayKind::List, entries))
         }
-        // Form traits come from Devkit files too [decision: ext-pp.md §6]: none exists, so
-        // its type is −1 [documented: GetFormTraitType, "Trait does not exist"], its size
-        // 0 and its value 0 [hypothesis].
-        "getformtrait" | "getformtraitsize" | "hasformtrait" => zero,
-        "getformtraittype" => XVal::Num(-1.0),
+        // Form traits populated by `crate::nvse_pp_devkit` (see docs/spec-notes/ext-pp.md §6).
+        // Both `(form, key)` (index 0) and `(index, form, key)` argument orders are accepted
+        // [design]; `GetFormTrait`'s `linkedForm`, `linkedKey`, and `Priority` parameters
+        // are currently ignored [design].
+        "getformtrait" | "getformtraittype" | "hasformtrait" => {
+            let (idx, parent, key) = match (args.first(), args.get(1), args.get(2)) {
+                (Some(XVal::Ref(_)), _, _) => (Some(0usize), form(args, 0), text(args, 1)),
+                _ => (num(args, 0).and_then(|n| usize::try_from(n as i64).ok()), form(args, 1), text(args, 2)),
+            };
+            let entry = parent.and_then(|p| {
+                let base = g.unclone(g.pp_base(p));
+                let list = g.pp.traits.get(&(base, key.to_ascii_lowercase()))?;
+                idx.and_then(|i| list.get(i))
+            });
+            match name {
+                "hasformtrait" => yes(entry.is_some()),
+                "getformtrait" => entry.cloned().unwrap_or(zero),
+                // -1 [documented: "Trait does not exist"]; 0 number, 1 form, 2 string,
+                // 3 array [hypothesis: same numbering as AX_GetType].
+                _ => XVal::Num(match entry {
+                    None => -1.0,
+                    Some(XVal::Num(_)) => 0.0,
+                    Some(XVal::Ref(_)) => 1.0,
+                    Some(XVal::Str(_)) => 2.0,
+                    Some(XVal::Array(_)) => 3.0,
+                }),
+            }
+        }
+        "getformtraitsize" => {
+            let (parent, key) = match args.first() {
+                Some(XVal::Ref(_)) => (form(args, 0), text(args, 1)),
+                _ => (form(args, 1), text(args, 2)),
+            };
+            let len = parent
+                .and_then(|p| {
+                    let base = g.unclone(g.pp_base(p));
+                    g.pp.traits.get(&(base, key.to_ascii_lowercase()))
+                })
+                .map_or(0, Vec::len);
+            XVal::Num(len as f64)
+        }
         // ---- the player and the weapons ----
         // [documented: IsThirdPerson] the camera the engine tells (`Game::set_first_person`).
         "isthirdperson" => yes(!g.senses.first_person),
@@ -707,7 +785,7 @@ pub(crate) fn call(g: &mut Game, name: &str, subject: Option<FormId>, args: &[XV
         // `weapon [ammo]` on an actor: the first ammo of the weapon's list the actor carries;
         // given an ammo, the next one after it that it carries, going round to it last
         // [documented: FindWeaponAmmo's example]; none carried: no form. An ammo not in the
-        // list starts from the top [hypothesis].
+        // list starts from the top (see docs/spec-notes/ext-pp.md §4).
         "findweaponammo" => {
             let (Some(actor), Some(w)) = (subject, form(args, 0)) else { return Some(Ok(XVal::Ref(0))) };
             let list = g.weapon_ammo(g.pp_base(w));
@@ -727,7 +805,7 @@ pub(crate) fn call(g: &mut Game, name: &str, subject: Option<FormId>, args: &[XV
         // On an inventory reference: the item replaced by another base form, keeping
         // whether it is worn [documented: ReplaceItemInInventory, "works on equipped
         // items"]; with `copy` its condition and mods kept too, `count` how many (all of
-        // them when omitted) [hypothesis: the arguments' meaning].
+        // them when omitted; see docs/spec-notes/ext-pp.md §4).
         "replaceitemininventory" => {
             let (Some(r), Some(new)) = (subject, form(args, 0)) else { return Some(Ok(zero)) };
             let Some((c, item)) = g.temp_item(r) else { return Some(Ok(zero)) };
@@ -757,8 +835,8 @@ pub(crate) fn call(g: &mut Game, name: &str, subject: Option<FormId>, args: &[XV
         "getcurrentsightingnode" => XVal::Str(g.pp_sighting_node()),
         // `multiplier [weapon]` on a weapon reference, or `weapon multiplier` as the
         // example passes them [documented: SetWeaponDegradationMult]: the weapon's base.
-        // GetWeaponDegradationMult (catalogued under the setter's name) reads it.
-        // Follow-up: the engine's weapon wear does not read it yet (ext-pp.md §5).
+        // GetWeaponDegradationMult (catalogued under the setter's name) reads it, and so
+        // does the weapon's wear (`pp_degradation_override`, nvf-play's combat).
         "setweapondegradationmult" | "getweapondegradationmult" => {
             let w = args.iter().find_map(|a| if let XVal::Ref(r) = a { (*r != 0).then_some(FormId(*r)) } else { None }).or(subject).map(|f| g.unclone(g.pp_base(f)));
             let m = args.iter().find_map(|a| if let XVal::Num(x) = a { Some(*x) } else { None });
@@ -775,12 +853,12 @@ pub(crate) fn call(g: &mut Game, name: &str, subject: Option<FormId>, args: &[XV
         // Doc Mitchell's lines with a 27-character prompt the game gave the 26 characters
         // of its topic's name, and for a line with no prompt the 19 of its topic's
         // [observed: pp probes prompt, prompt.none; the page says "prompt"]. "" without a
-        // topic or a name [hypothesis].
+        // topic or a name (see docs/spec-notes/ext-pp.md §4).
         "gettopicprompt" => XVal::Str(form(args, 0).and_then(|i| g.data.infos.get(&i)).and_then(|i| i.topic).and_then(|t| g.data.full_names.get(&t).cloned()).unwrap_or_default()),
         // `delay udf args…` on a reference (the player when none): the function called
         // every `delay` seconds, −1 removing it [documented: CallLoop]. The first call
         // after one delay, and the same function on the same reference registered again
-        // replaces it [hypothesis]. Not kept across a load [documented: the page's
+        // replaces it (see docs/spec-notes/ext-pp.md §4). Not kept across a load [documented: the page's
         // example, "auto-removed when loading a game"].
         "callloop" => {
             let Some(func) = args.get(1).cloned() else { return Some(Ok(zero)) };
@@ -802,7 +880,7 @@ pub(crate) fn call(g: &mut Game, name: &str, subject: Option<FormId>, args: &[XV
             zero
         }
         // `"condition"`: 1 when the text holds as an `if` condition [documented:
-        // EvaluateString]; a text that does not compile is false [hypothesis].
+        // EvaluateString]; a text that does not compile is false (see docs/spec-notes/ext-pp.md §4).
         "evaluatestring" => {
             let t = text(args, 0);
             match g.evaluate_string(&t) {

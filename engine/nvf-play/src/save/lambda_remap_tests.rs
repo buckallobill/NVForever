@@ -28,7 +28,7 @@ fn saved(lambda: bool) -> (Vec<PluginEntry>, SaveBody, Option<u32>) {
         g.store(owner, None, 2, Value::Ref(token), "owned remap fixture", false);
         token
     });
-    let body = SaveBody { format: BODY_FORMAT.into(), game: g.checked_snapshot().unwrap(), engine: EngineSnapshot { format: ENGINE_FORMAT.into(), ..default() } };
+    let body = SaveBody::new(g.checked_snapshot().unwrap(), EngineSnapshot { format: ENGINE_FORMAT.into(), ..default() });
     assert_eq!(body.game.lambdas.iter().map(|l| l.handle).collect::<Vec<_>>(), token.map(Some).into_iter().collect::<Vec<_>>());
     (vec![PluginEntry { name: "Test.esm".into(), size: 0 }], body, token)
 }
@@ -127,8 +127,8 @@ fn legacy_positional_lambda_loads_and_the_restored_token_calls_its_body() {
     let owner = InstKey::Ref { reference: FormId::PLAYER_REF };
     game.store(owner, None, 2, Value::Ref(LAMBDA_BASE), "owned legacy fixture", false);
 
-    let mut legacy = SaveBody { format: BODY_FORMAT.into(), game: game.checked_snapshot().unwrap(),
-        engine: EngineSnapshot { format: ENGINE_FORMAT.into(), ..default() } };
+    let mut legacy = SaveBody::new(game.checked_snapshot().unwrap(),
+        EngineSnapshot { format: ENGINE_FORMAT.into(), ..default() });
     assert_eq!(legacy.game.lambdas.len(), 1);
     assert_eq!(legacy.game.lambdas[0].handle, Some(LAMBDA_BASE));
     legacy.game.format = "fnv.game.state/1".into();

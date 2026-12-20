@@ -107,6 +107,7 @@ const STIMPAK: u32 = 0x853;
 const PISTOL: u32 = 0x854;
 const BULLETS: u32 = 0x855;
 const JUNK: u32 = 0x856;
+const DOOR_KEY: u32 = 0x857;
 const CELL: u32 = 0x860;
 const R_BARKEEP: u32 = 0x870;
 const R_TRADER: u32 = 0x871;
@@ -141,11 +142,15 @@ fn plugin_bytes() -> Vec<u8> {
     let weap = record(b"WEAP", PISTOL, &[sub(b"EDID", z("Pistol"))]);
     let ammo = record(b"AMMO", BULLETS, &[sub(b"EDID", z("Bullets"))]);
     let misc = record(b"MISC", JUNK, &[sub(b"EDID", z("Junk"))]);
+    let key = record(b"KEYM", DOOR_KEY, &[sub(b"EDID", z("DoorKey")), sub(b"DATA", [25i32.to_le_bytes(), 0f32.to_le_bytes()].concat())]);
+    // fDyingTimer at 0, no dying time; the dying test sets FalloutNV.esm's 2.
+    let gmst = record(b"GMST", 0x880, &[sub(b"EDID", z("fDyingTimer")), sub(b"DATA", 0f32.to_le_bytes().to_vec())]);
     let refs = [placed(R_BARKEEP, "BarkeepRef", N_BARKEEP), placed(R_TRADER, "TraderRef", N_TRADER), placed(R_SPAWN, "SpawnRef", N_SPAWN)].concat();
     let cell = [record(b"CELL", CELL, &[sub(b"EDID", z("Bar"))]), group(CELL.to_le_bytes(), 6, &group(CELL.to_le_bytes(), 9, &refs))].concat();
     [
         tes4(),
         top(b"GLOB", &globs),
+        top(b"GMST", &gmst),
         top(b"CLAS", &clas),
         top(b"NPC_", &npcs),
         top(b"PACK", &packs),
@@ -153,6 +158,7 @@ fn plugin_bytes() -> Vec<u8> {
         top(b"WEAP", &weap),
         top(b"AMMO", &ammo),
         top(b"MISC", &misc),
+        top(b"KEYM", &key),
         top(b"CELL", &group(0i32.to_le_bytes(), 2, &group(0i32.to_le_bytes(), 3, &cell))),
     ]
     .concat()
@@ -240,13 +246,78 @@ fn get_offers_services_now_follows_the_package() {
     g.world.set_global(FormId(G_HOUR), 21.0).unwrap();
     g.evaluate_package(FormId(R_BARKEEP));
     assert_eq!(offers(&mut g, R_BARKEEP), 0.0);
-    // In combat no services either.
-    let mut g = game(&f);
-    g.start_combat(FormId(R_BARKEEP), FormId::PLAYER_REF);
-    assert_eq!(offers(&mut g, R_BARKEEP), 0.0);
     // The trader's only package has no flag; the player never offers.
+    let mut g = game(&f);
     assert_eq!(offers(&mut g, R_TRADER), 0.0);
     assert_eq!(offers(&mut g, 0x14), 0.0);
+}
+
+/// The test game with fDyingTimer at FalloutNV.esm's 2 s and half-second frames.
+fn dying_game(f: &Fixture) -> Game<'_> {
+    let mut g = game(f);
+    g.world.change_setting("fDyingTimer", fnv_sim::settings::Setting::Float(2.0)).unwrap();
+    g.cfg.frame_seconds = 0.5;
+    g
+}
+
+#[test]
+fn get_offers_services_now_stays_on_in_combat() {
+    // In the original GetOffersServicesNow read 1 on every sample of about 8 s of combat
+    // (#7414): combat does not hide the package under it.
+    let f = fixture();
+    let mut g = game(&f);
+    let bar = FormId(R_BARKEEP);
+    g.start_combat(bar, FormId::PLAYER_REF);
+    assert!(g.awareness.state(bar).in_combat());
+    assert_eq!(offers(&mut g, R_BARKEEP), 1.0, "at the start of combat");
+    for _ in 0..8 {
+        g.tick();
+        assert!(g.awareness.state(bar).in_combat());
+        assert_eq!(offers(&mut g, R_BARKEEP), 1.0, "through the combat");
+    }
+}
+
+#[test]
+fn get_offers_services_now_lasts_while_dying_then_ends_with_the_package() {
+    // In the original it read 1 just after KillActor, while the package was still
+    // current, and 0 once the package cleared exactly fDyingTimer (2.00 s) later
+    // (#7414; observer check 7414 answered, batch o43, #7739).
+    let f = fixture();
+    let mut g = dying_game(&f);
+    let bar = FormId(R_BARKEEP);
+    assert_eq!(offers(&mut g, R_BARKEEP), 1.0);
+    g.start_combat(bar, FormId::PLAYER_REF);
+    assert!(g.kill(bar, Some(FormId::PLAYER_REF)));
+    assert!(g.is_dead(bar) && g.is_dying(bar));
+    assert_eq!(offers(&mut g, R_BARKEEP), 1.0, "just after KillActor");
+    // 1.5 s of fDyingTimer's 2.
+    for _ in 0..3 {
+        g.tick();
+        assert!(g.is_dying(bar));
+        assert_eq!(offers(&mut g, R_BARKEEP), 1.0, "while dying");
+    }
+    // fDyingTimer runs out: the package is gone.
+    g.tick();
+    assert!(g.is_dead(bar) && !g.is_dying(bar));
+    assert_eq!(offers(&mut g, R_BARKEEP), 0.0, "after fDyingTimer");
+    // It stays gone: no package is chosen again for the dead.
+    for _ in 0..4 {
+        g.tick();
+        assert_eq!(offers(&mut g, R_BARKEEP), 0.0, "after the package cleared");
+    }
+    g.evaluate_package(bar);
+    assert_eq!(offers(&mut g, R_BARKEEP), 0.0, "an evaluation gives the dead no package");
+}
+
+#[test]
+fn get_offers_services_now_without_a_dying_time_ends_at_the_death() {
+    // A load order without fDyingTimer has no dying time (#7372): 0 at once.
+    let f = fixture();
+    let mut g = game(&f);
+    assert_eq!(offers(&mut g, R_BARKEEP), 1.0);
+    assert!(g.kill(FormId(R_BARKEEP), None));
+    assert!(!g.is_dying(FormId(R_BARKEEP)));
+    assert_eq!(offers(&mut g, R_BARKEEP), 0.0);
 }
 
 #[test]
@@ -261,4 +332,27 @@ End
     assert_eq!(g.services(FormId(R_TRADER)), services::WEAPONS | services::MISC, "Autocalc Service keeps the class's");
     assert!(g.sells(FormId(R_TRADER), FormId(PISTOL)));
     assert_eq!(g.services(FormId(R_BARKEEP)), services::ALCOHOL | services::FOOD | services::REPAIR, "the AI data's gain the flag");
+}
+
+#[test]
+fn keys_are_never_sold_by_vendors() {
+    let f = fixture();
+    let mut g = game(&f);
+    let (bar, trader) = (FormId(R_BARKEEP), FormId(R_TRADER));
+    assert_eq!(services::item_service(&f.data, FormId(DOOR_KEY)), None);
+    assert_eq!(g.item_service(FormId(DOOR_KEY)), None);
+    assert_eq!(g.refused_category(trader, FormId(DOOR_KEY)), None);
+    assert!(!g.sells(trader, FormId(DOOR_KEY)), "even a MISC vendor never sells KEYM");
+    assert!(!g.sells(bar, FormId(DOOR_KEY)));
+    assert!(g.sells(trader, FormId(JUNK)), "ordinary MISC stays sellable");
+    // TempCloneForm clones of a KEYM are also never sold.
+    let cloned = match g
+        .run_query("Begin Function { }\nSetFunctionValue (TempCloneForm DoorKey 1)\nEnd\n", RunCtx::default())
+        .unwrap()
+    {
+        fnv_script::vm::XVal::Ref(id) if id != 0 => FormId(id),
+        other => panic!("expected cloned key ref, got {other:?}"),
+    };
+    assert_eq!(g.item_service(cloned), None);
+    assert!(!g.sells(trader, cloned));
 }

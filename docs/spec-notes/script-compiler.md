@@ -31,6 +31,11 @@ grammar.
 - Lines over 512 characters get a warning [documented: Inline Expression]. The editor's
   behaviour on them is not observed.
 
+- The regression in `tests/compile/quoted_lines.rs` covers the physical line
+  boundary for `SetUIString` (#6746). A later quote cannot repair a missing
+  quote on the call line. The test checks the existing `mismatched_quotes`
+  diagnostic for both LF and CRLF input.
+
 ## 2. Statements (`parse`, `gen`)
 
 | Source | Bytes (scripts.md §2.2) |
@@ -87,7 +92,12 @@ Each rule is followed by the evidence that pinned it down.
    (`s`/`f` + index). 125 units depend on this.
 6. **Globals.** A `GLOB` in an expression, a number parameter or a message's format
    variables is the global's value (`G` + index). In a form parameter it is the form
-   (`r` + index: `GetGlobalValue SomeGlobal`).
+   (`r` + index: `GetGlobalValue SomeGlobal`). In an extender expression the global's
+   name in quotes, given alone to a game function's form parameter, is the form too
+   (`GetGlobalValue "GameHour"`); a comparison after it applies to the call's result,
+   while `+`, `->` or a range keep the text a string. A quoted name that is no global
+   stays a string [hypothesis: shipped NVSE scripts rely on it, PSRO's ToD onADS.gek
+   and Lumen's LumenPoll.gek; no capture of the original yet].
 7. **Skip counts.** The skip count of `If`/`ElseIf`/`Else` is the number of statements up
    to the chain's next marker (scripts.md §2.6). An `ElseIf` or `Else` with no open chain
    starts a chain of its own: its count runs to the next marker, and that marker closes
@@ -110,7 +120,12 @@ of a form the unit's plugin can see (the plugin and its masters, the last defini
 wins); then an 8-digit hex FormID, stored file-local [observed: scripts.md §3.4]. A quoted
 Editor ID names its form. In an enum position (actor values, animation groups) a name is a
 spelling from encodings.json `enums`. `Head.var` is variable `var` of the script that
-`Head` runs: a quest's script, or a reference's base form's script.
+`Head` runs: a quest's script, or a reference's base form's script. When a reference's base
+actor (`NPC_`/`CREA`) has `ACBS` template flag `Use Script` (bit 9) set and a `TPLT`
+pointing to a visible actor record [documented: GECK wiki Template Data, "Use Script";
+`schemas/fnv/gameplay.json` NPC_/CREA `ACBS.template_flags`], `LoadOrderIndex` /
+`PluginEnv::script_vars` and `ScriptIndex::script_of` follow the `TPLT` chain to resolve
+that script's variables, matching `Game::ref_script` and `GameData::base_template_source`.
 
 [observed: original installed plugin records, inspected through SCVR declarations
 and each plugin's master table] A master script can declare a variable which a later
@@ -196,7 +211,10 @@ reference and variable lists, and the compiler's diagnostics.
 `Compiled::diags` holds each problem with its line, kind and whether it is an error.
 Errors: `syntax`, `unknown_block`, `unknown_function`, `unresolved_name`,
 `unresolved_remote_variable`, `remote_variable_on_local_ref`, `bad_set_target`,
-`unknown_enum_name`, `bad_axis`, `end_without_begin`. Warnings: `line_too_long`,
+`unknown_enum_name`, `bad_axis`, `end_without_begin`, `nested_too_deep` (an expression
+whose tree reaches `fnv_script::MAX_NESTING` = 128 levels, or a block opened inside 128
+open ones; NVForever's own limit so a mod's script cannot overflow the stack, not the
+editor's [decision: #7909]). Warnings: `line_too_long`,
 `variable_added`, `reference_added`, `variable_type_differs`, `unmatched_marker`,
 `stray_punctuation`. Which of these the editor really refuses is to be checked with the
 GECK compile cases (extender-core-tasks.md G2) [hypothesis].
@@ -265,7 +283,19 @@ the editor-parity and runtime compiles keep their errors) [decision]:
   0x00000010 (`compile::env::BUILT_IN`) [observed: CASM with MCM 1.8's compiled script
   lists that form where its source says `rRef.gbo == MapMarker`]. Until then the name
   compiled as an unknown function and the line was skipped every frame (256,575 skips in
-  the owner's eight-minute run of 2026-11-12). Only forms read this way are listed.
+  the owner's eight-minute run of 2026-11-12). `BobbyPin` likewise resolves to
+  `0x0000000A` (`MISC`; `FalloutNV.esm` defines FormID `0x0000000A` with `EDID = "Lockpick"`
+  and `FULL = "Bobby Pin"` [observed: fnvtool esm decode, FalloutNV.esm MISC 0x0000000A]) as
+  a fallback when no visible plugin defines a `BobbyPin` EDID [observed: fnvtool esm decode,
+  The Weapon Mod Menu.esp v1.2 (Nexus mod 44515) QUST WMM (0x00000ADE) stage 99: compiled
+  `SCRO` holds `0x0000000A` where stage source uses `BobbyPin`, alongside `0x00000014`
+  (`Player`) and `0x00000ADE` (`WMM`)]. A plugin-side rename is ruled out: [observed:
+  fnvtool esm header and fnvtool esm inventory on The Weapon Mod Menu.esp v1.2] confirm
+  `masters: []`, `overridden_forms: 0`, and no record with EDID `BobbyPin` (and
+  `FalloutNV.esm` defines `0x0000000A` as `Lockpick`, not `BobbyPin`), matching the
+  MCM Extender 1.6.3 (Nexus mod 93642) `NVSE/user_defined_functions/MCMExtender/OnRestart.gek`
+  reference to `BobbyPin` with no plugin defining `BobbyPin`.
+  Only forms read this way are listed.
 - **An enumeration name the table lacks** (an animation group, an actor value, a
   statistic) compiles, with a warning, to code 65535, which no entry has. The table holds
   only the names seen in compiled scripts (scripts.md §2).
@@ -371,7 +401,10 @@ expression parser), `vm.rs` (`xeval`).
   round counts against the run's step budget (100,000 statements), so a loop that never
   ends stops the script [decision; what the original does is to be observed, B4]. A
   `loop` without its `while`, `break` or `continue` outside a loop, and a block ending
-  inside a loop are compile errors [hypothesis: as the editor refuses them, G2].
+  inside a loop are compile errors [hypothesis: as the editor refuses them, G2]. In mod
+  sources compiled at runtime (`Seed::unknown_calls`, e.g. `CompileScript`), a top-level
+  `break` or `continue` warns and still emits its opcode so the VM leaves the block as
+  `return` does [hypothesis].
 
 **NVForever's own byte forms.** The extender's own byte encodings are not known here
 (extender-compat.md §5.2), and none is needed: the compiler writes the extended statements
@@ -623,8 +656,10 @@ rules; what NVForever decides where they are open is tagged here.
   same lambda is the same unit and the same lambda of it, numbered by the compiler,
   not where its expression happens to be in memory (#1088; a user-defined function
   runs from a copy of its body). One made again by a maker with no instance (a
-  function or result script) keeps its name and reads the variables of the run that
-  made it last [hypothesis]. The
+  function, script runner, or result script) keeps its name and reads the variables of
+  the run that made it last; sibling lambdas created in the same stateless invocation
+  share one mutable captured variable store with each other and with their maker so
+  mutations by one are visible to the others [hypothesis]. The
   values start at 0xFE800000, in a `ref` slot [decision: a FormID that high would need a
   255th plugin]. `Call f args` runs it; the `{params} => expr` form returns its
   expression's value [documented: Lambda]. A lambda made by a result script has fresh
@@ -673,7 +708,13 @@ rules; what NVForever decides where they are open is tagged here.
   ones [documented: NVSE Event Handling], and OnDeath before the OnDeath block [order
   hypothesis]; LoadGame (the save's file name) and PostLoadGame (1) after a load, SaveGame
   (the save's name) before a save is taken [documented: NVSE Event Handling, session
-  events]. A firing point costs nothing while no handler is registered.
+  events; GECK wiki SetEventHandlerAlt example (`https://geckwiki.com/index.php?title=SetEventHandlerAlt`,
+  checked 2026-12-07: `SetEventHandlerAlt "LoadGame" FnOnLoadGame 1::"Save 185 c69 Primm 01 54 17.fos"`)].
+  `Game::dispatch_event` normalizes both `SaveGame` (bare stem from
+  `engine/nvf-play/src/save.rs`) and `LoadGame` (`.nvfsave` filename from
+  `engine/nvf-play/src/script.rs`, `run_scripts`) to `<stem>.fos` while leaving `GetSaveName`
+  (`ext-sup4.md`) untouched [design: pending a committed original-game probe]. A firing
+  point costs nothing while no handler is registered.
 - **Sessions.** NVForever starts the engine again to load a save, so every load begins a
   new session: SetEventHandler registrations end there, and GetGameRestarted is true
   again for every script, which is when mods register them [documented: SetEventHandler,
@@ -788,6 +829,37 @@ or the caller intended another behavior, remains open. Extend the owning surplus
 argument observer check with a query-only condition before claiming original-game
 parity; parsing this caller does not establish B42 Optics compatibility.
 
+### Mod-source declarations, braced call arguments, `TestExpr`, and aiming `anim_group` codes
+
+- **Aiming `anim_group` names** (`crates/fnv-script/data/encodings.json`): `AimUp` (18),
+  `AimDown` (19), `AimIS` (20), `AimISUp` (21), and `AimISDown` (22)
+  [documented: https://geckwiki.com/index.php?title=AnimGroups]. Both `PlayGroup` /
+  `IsAnimPlaying` bytecode parameters and `SetOnPlayGroupEventHandler` / `Game::anim_group_code`
+  share this table; vanilla master scripts do not use these codes so vanilla bytes are unchanged.
+- **Plain declarations with trailing words** (`compile/parse.rs`): [design] a non-initializing
+  declaration line (`int a`, `int a, b`) declares only the first word and any further words
+  explicitly separated by commas. Unseparated trailing words (such as a missing `=` before a
+  function call) are not declared as additional locals, preventing a function name from being
+  shadowed by a spurious local variable in later lines or lambdas.
+- **Inline declarations in `if`/`elseif`/`set` and assignments inside `TestExpr` / `let`**
+  (`compile/parse.rs`, `compile/gen.rs`, `compile/gen/x.rs`): [documented: Inline variable
+  declaration; TestExpr; Let] inline declarations (`if TestExpr ref r = …`, `if (int n = …) == 2`,
+  and nested inline declarations in a declaration initializer) declare the local and strip the
+  type keyword when lowering to extended expressions, and `TestExpr` / `let` accept `=` / `:=`
+  inside their whole-expression argument (`min = 0`).
+- **Braced call argument lists** (`compile/gen/x.rs`): `{expr}` was previously observed for one
+  argument (`call Fn {(BuildRef 0 n)}`, `call Fn {Quest.var}`, #2275). [hypothesis] Zero or more
+  space- or comma-separated arguments inside `{ … }` not followed by `=>` (`call Fn {a b}`,
+  `call Fn {a, b}`, `call Fn {}`) pass those expressions as arguments up to the callee's parameter
+  limit, while `{params} => expr` keeps its lambda grammar and an unclosed `{` still fails with
+  `syntax: missing }`. Original xNVSE runtime behavior for multi-argument braced lists remains to
+  be confirmed by a game compile probe.
+- **Preserved catalogue signatures**: `SetCritDam` is registered via `encodings.json` (`compiler.aliases`) as an `[observed]` alias of
+  `SetWeaponCritDamage` (`docs/spec-notes/ext-last-core.md` §7, `#2704`, `#3678` / PR `#3679` probes `b3_core_02_setcritdam_alias_check` & `w1_2704_setcritdam_alias`, `2026-11-23`, `GSDocMitchellHouse`); `IsAnimPlayingEx` (3
+  params, §9 above), `SetJohnnyOnRenderUpdateEventHandler` (3 params, `ext-script-runner.md` §6
+  and observer check 81), and `PushActorNoRagdoll` (3 params, `jip-physics-13.md`) keep
+  their documented catalogue signatures unchanged pending original-game parameter captures.
+
 ## 10. Open
 
 - The editor's error messages and refusals (G2).
@@ -795,3 +867,38 @@ parity; parsing this caller does not establish B42 Optics compatibility.
   scripts, recompiled in the editor).
 - What the compiler does with a line it can't read in the middle of a block: ours writes
   nothing for that line and goes on.
+
+### Wave 6D-5 observation: `while` condition error recovery & `return` inside loops
+
+- [observed: 2026-11-25, `GSDocMitchellHouse` (`0x00103DF9`), fresh New Game, Fallout: New Vegas 1.4.0.525 (`040020D0`) + xNVSE 6.4.9 + JIP LN NVSE 57.30 (`5730`) with the 10 official base masters, isolated clean-room staging copy, strictly read-only `PrintToConsole` probe `w6d5_19_while_error_and_return_in_loops` (`tools/capture/nvse/catalogs/wave6d5_while_condition_error.json`); zero DLL, PDB, or third-party source consulted] An out-of-bounds array read inside a `while` condition (`while iIdx < 5 && aL[iIdx] > 0`) logs an error, exits the loop as `false`, and continues executing statements after `loop` (`cnt=2,after=1`); `return` inside both `while` and `foreach` compiles and preserves `SetFunctionValue` (`33`, `44`): `PROBE|w6d5_19_while_error_and_return_in_loops|wErr(cmp=1,cnt=2,after=1)|retW(cmp=1,val=33)|retF(cmp=1,val=44)`.
+
+### Wave 6D-5 observation: array `==` and `Ar_DeepEquals` key case & List/Map equivalence
+
+- [observed: 2026-11-25, `GSDocMitchellHouse` (`0x00103DF9`), fresh New Game, Fallout: New Vegas 1.4.0.525 (`040020D0`) + xNVSE 6.4.9 with the 10 official base masters, isolated clean-room staging copy, strictly read-only `PrintToConsole` probe `w6d5_13_array_eq_kind_and_stringmap_case` (`tools/capture/nvse/catalogs/wave6d5_array_eq_case.json`); zero DLL, PDB, or third-party source consulted] Both `==` and `Ar_DeepEquals` return `1` for `ar_List 1, 2` vs `ar_Map 0::1, 1::2` and for `ar_Map "A"::1` vs `ar_Map "a"::1`, and StringMap folds case-variant duplicate keys keeping the first-inserted casing (`first=[A], last=[b], A=3, a=3`): `PROBE|w6d5_13_array_eq_kind_and_stringmap_case|lm(eq=1,deq=1)|case(eq=1,deq=1)|fold(sz=2,first=[A],last=[b],A=3,a=3)`.
+
+### Wave 6D-5 observation: string subscript OOB & clamped negative-start slices
+
+- [observed: 2026-11-25, `GSDocMitchellHouse` (`0x00103DF9`), fresh New Game, Fallout: New Vegas 1.4.0.525 (`040020D0`) + xNVSE 6.4.9 with the 10 official base masters, isolated clean-room staging copy, strictly read-only `PrintToConsole` probe `w6d5p4_string_subscript_oob` (`tools/capture/nvse/catalogs/wave6d5_string_subscript_oob.json`); zero DLL, PDB, or third-party source consulted] Single-character string subscripting supports negative indices (`"abcde"[-1] == "e"`, `"abcde"[-5] == "a"`), returns `""` without erroring on out-of-bounds indices (`"abcde"[99] == ""`, `"abcde"[-99] == ""`, `TestExpr == 1`), and clamps negative slice start indices below `0` to `0` (`"abcde"[-99:2] == "abc"`, `"abcde"[-3:-1] == "cde"`): `PROBE|w6d5p4_string_subscript_oob|n1=[e]|n5=[a]|hi=[]:1|lo=[]:1|slNeg=[cde]|slCl=[abc]`.
+
+### Wave 6D-5 observation: `CharToAscii` single-character requirement
+
+- [observed: 2026-11-25, `GSDocMitchellHouse` (`0x00103DF9`), fresh New Game, Fallout: New Vegas 1.4.0.525 (`040020D0`) + xNVSE 6.4.9 with the 10 official base masters, isolated clean-room staging copy, strictly read-only `PrintToConsole` probe `w6d5p4_chartoascii_single_char` (`tools/capture/nvse/catalogs/wave6d5_chartoascii.json`); zero DLL, PDB, or third-party source consulted] `CharToAscii` returns the ASCII code for a 1-character string (`"A" -> 65`) and `-1` for multi-character (`"AB" -> -1`) or empty (`"" -> -1`) strings: `PROBE|w6d5p4_chartoascii_single_char|A=65|AB=-1|emp=-1`.
+
+### Wave 6D-5 observation: unary `$` vs `ToString` on arrays
+
+- [observed: 2026-11-25, `GSDocMitchellHouse` (`0x00103DF9`), fresh New Game, Fallout: New Vegas 1.4.0.525 (`040020D0`) + xNVSE 6.4.9 with the 10 official base masters, isolated clean-room staging copy, strictly read-only `PrintToConsole` probe `w6d5p4_dollar_array_format` (`tools/capture/nvse/catalogs/wave6d5_dollar_array_format.json`); zero DLL, PDB, or third-party source consulted] `ToString` returns `"NULL"` for all arrays, while unary `$` formats lists as `[1, 2]`, numeric maps with 6-decimal keys (`[1.000000: 10]`), stringmaps with quoted keys (`["k": 5]`), and uninitialized array ID `0` as `array ID 0 (invalid)`: `PROBE|w6d5p4_dollar_array_format|list=[[1, 2]/NULL]|nmap=[[1.000000: 10]/NULL]|smap=[["k": 5]/NULL]|anull=[array ID 0 (invalid)/NULL]`.
+- [hypothesis] In unary `$` on arrays (`stringize_array_in`), Rust debug-style quoting/escaping (`format!("{s:?}")`) for string keys/values, recursive expansion of nested arrays, and formatting non-zero missing array IDs as `array ID {id} (invalid)` are unprobed extensions of the observed cases above.
+- [design] Cycle detection in `stringize_array_in` (`path.contains(inner)` -> `"array #{inner}"`) prevents infinite recursion on self-referential arrays.
+
+### Wave 6D-5 observation: `Ar_SortAlpha` mixed-type filtering, `Ar_Find`/`Ar_Unique` case, and `ar_Any`/`ar_All`
+
+- [observed: 2026-11-25, `GSDocMitchellHouse` (`0x00103DF9`), fresh New Game, Fallout: New Vegas 1.4.0.525 (`040020D0`) + xNVSE 6.4.9 + JIP LN NVSE 57.30 (`5730`) with the 10 official base masters, isolated clean-room staging copy, strictly read-only `PrintToConsole` probe `w6d5p3_18b_alpha_find_unique_any_all` (`tools/capture/nvse/catalogs/wave6d5_ar_sortalpha.json`); zero DLL, PDB, or third-party source consulted] `Ar_SortAlpha` on `[10, 2, "b", "a", rDocBase]` keeps only elements matching element 0's numeric type (`[2, 10]`, size `2`); `Ar_Find` and `Ar_Unique` compare strings case-insensitively (`find=0, uniq=2`); `ar_Any` and `ar_All` short-circuit (`any=1:2`, `all=0:2`): `PROBE|w6d5p3_18b_alpha_find_unique_any_all|alpha(sz=2,0=[2],1=[10])|case(find=0,uniq=2)|sc(any=1:2,all=0:2)`.
+- [hypothesis] Generalizing `Ar_SortAlpha`'s first-element type filter to string-first and form-first mixed arrays is unprobed (`w6d5p3_18b_alpha_find_unique_any_all` probed a number-first mixed array).
+
+### Wave 6D-5 observations: `ArrayToString`/`PrintVar`/`Ar_Dump`, `sv_Replace`, `Ref.Set`, braced/comma/box syntax, and NVSE-aware precedence
+
+- [observed: 2026-11-25, `GSDocMitchellHouse` (`0x00103DF9`), fresh New Game, Fallout: New Vegas 1.4.0.525 (`040020D0`) + xNVSE 6.4.9 with the 10 official base masters, isolated clean-room staging copy, strictly read-only `PrintToConsole` probe in `tools/capture/nvse/catalogs/wave6d5_promote_observed.json`; zero DLL, PDB, or third-party source consulted (AnhNVSE 131), `w6d5_05_arraytostring_printvar_ardump`] `AnhNVSE 131` `ArrayToString` concatenates 6-decimal floats and single-byte string prefixes (`list=[1.0000002.000000h]`, `nmap=[20.0000001.000000]`, `emp=[]`, `nest=[9.000000]`, `null=[]`), while NVForever retains its documented `[decision]` bracketed representation: `PROBE|w6d5_05_arraytostring_printvar_ardump|list=[1.0000002.000000h]|nmap=[20.0000001.000000]|emp=[]|nest=[9.000000]|null=[]`.
+- [observed: 2026-11-25, `GSDocMitchellHouse` (`0x00103DF9`), fresh New Game, Fallout: New Vegas 1.4.0.525 (`040020D0`) + xNVSE 6.4.9 with the 10 official base masters, isolated clean-room staging copy, strictly read-only `PrintToConsole` probe in `tools/capture/nvse/catalogs/wave6d5_promote_observed.json`; zero DLL, PDB, or third-party source consulted, `w6d5p3_09_sv_replace_and_plain_str`] `sv_Replace "a|B" (svTarget = "axax")` evaluates the inline assignment and replaces in place (`2:[BxBx]`); `sv_Erase`, `sv_SubString` on `string_var`, and `sv_Split` char vs whole-delimiter match: `PROBE|w6d5p3_09_sv_replace_and_plain_str|rep(2:[BxBx])|er([abef],[ab])|sub([cde],[ef],[cdef])|sp0(3:a/b/c)|sp1(3:a/b-c)|pct=[a%b%%c]`.
+- [observed: 2026-11-25, `GSDocMitchellHouse` (`0x00103DF9`), fresh New Game, Fallout: New Vegas 1.4.0.525 (`040020D0`) + xNVSE 6.4.9 with the 10 official base masters, isolated clean-room staging copy, strictly read-only `PrintToConsole` probe in `tools/capture/nvse/catalogs/wave6d5_promote_observed.json`; zero DLL, PDB, or third-party source consulted (JIP LN NVSE 57.30), `w6d5p2_30_ref_set_and_remote_var_fixed`] `rDocRef.Set iLocal to 42` compiles and sets `iLocal = 42`; `HasVariable`/`GetVariable` return `0` for missing vars and null refs; `GetFormFromMod` returns `0` on empty/unloaded plugins and accepts leading zeros and `0x`: `PROBE|w6d5p2_30_ref_set_and_remote_var_fixed|refSet(cmp=1,val=42)|var(hvM=0,hvN=0,gvM=0)|gfm(emp=0,bad=0,padEq=1,0xEq=1)`.
+- [observed: 2026-11-25, `GSDocMitchellHouse` (`0x00103DF9`), fresh New Game, Fallout: New Vegas 1.4.0.525 (`040020D0`) + xNVSE 6.4.9 with the 10 official base masters, isolated clean-room staging copy, strictly read-only `PrintToConsole` probe in `tools/capture/nvse/catalogs/wave6d5_promote_observed.json`; zero DLL, PDB, or third-party source consulted (JIP LN NVSE 57.30), `w6d5p2_33_braced_comma_box_fixed`] `ar_List {10, 20}` (`2`), joined `Call(begin function {int iA} ... end) 5` (`12`), comma immediately after function name (`ListGetNthForm, rFlst, 0` -> `1`), and `&` boxing after comma (`Call fn, &iVal` -> `42`) all compile and run, while braced arithmetic `call fn {1 + 2, 3 * 4}` fails compile: `PROBE|w6d5p2_33_braced_comma_box_fixed|arith(0:-9)|arlist(1:2)|joined(1:12)|comma(1:1)|box(1:42)`.
+- [observed: 2026-11-25, `GSDocMitchellHouse` (`0x00103DF9`), fresh New Game, Fallout: New Vegas 1.4.0.525 (`040020D0`) + xNVSE 6.4.9 with the 10 official base masters, isolated clean-room staging copy, strictly read-only `PrintToConsole` probe in `tools/capture/nvse/catalogs/wave6d5_promote_observed.json`; zero DLL, PDB, or third-party source consulted, `w6d5p3_32_nvse_aware_prec_clean`] `if eval ar_HasKey aMap, "k" == 1`, `if eval IsModLoaded "FalloutNV.esm" == 1`, and `ar_Map "a"::1 + 2, "b"::3 * 4` compile and evaluate cleanly (`has(1:1)|mod(1:1)|calc(1:312)`): `PROBE|w6d5p3_32_nvse_aware_prec_clean|has(1:1)|mod(1:1)|modP(0:-9)|add(0:-9)|calc(1:312)|rng(0:-9)`.

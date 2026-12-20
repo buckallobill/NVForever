@@ -176,6 +176,7 @@ const GUARD: u32 = 0x181; // NPC_ carrying PISTOL, RIFLE, HELMET, HAT, SUIT, MIN
 const LONG_GUN: u32 = 0x182; // WEAP with a model and an animation type (drawable), damage 10
 const PLAYER_GUN: u32 = 0x183; // drawable WEAP, damage 30, DNAM flags 2 Player Only (the Van Graff rifles)
 const THROWN_SPEAR: u32 = 0x184; // drawable WEAP, damage 40, Thrown (1 Hand): never held while a hand weapon is carried
+const BINOCULARS: u32 = 0x185; // drawable WEAP, damage 0, no projectile: hurts nothing, never an NPC's choice (#7803)
 const COMPANION_GUN: u32 = 0x17E; // WEAP, DNAM flags 1 Can't Drop | Non-Playable (Boone's rifle)
 const COMPANION_AMMO: u32 = 0x17F; // AMMO, DATA flags Non-Playable (AmmoCompanion)
 
@@ -285,7 +286,13 @@ fn plugin_bytes() -> Vec<u8> {
         m.extend(extra);
         m
     };
-    let weaps = cat(&[&weap(PISTOL, "TestPistol", 100, 3.0), &weap(RIFLE, "TestRifle", 300, 8.0), &mine, &long_gun, &player_gun, &thrown_spear, &companion_gun]);
+    let binoculars = {
+        let data = cat(&[&20i32.to_le_bytes(), &100i32.to_le_bytes(), &1f32.to_le_bytes(), &0i16.to_le_bytes(), &[1u8]]);
+        let mut dnam = vec![0u8; 120];
+        dnam[0..4].copy_from_slice(&3u32.to_le_bytes()); // Pistol - Ballistic (1 Hand)
+        record(b"WEAP", 0, BINOCULARS, &[sub(b"EDID", z("TestBinoculars")), sub(b"DATA", data), sub(b"MODL", z("weapons/1handpistol/binoculars.nif")), sub(b"DNAM", dnam)])
+    };
+    let weaps = cat(&[&weap(PISTOL, "TestPistol", 100, 3.0), &weap(RIFLE, "TestRifle", 300, 8.0), &mine, &long_gun, &player_gun, &thrown_spear, &companion_gun, &binoculars]);
     let guard = record(
         b"NPC_",
         0,
@@ -1441,6 +1448,39 @@ fn merchants_restock_at_a_midnight_crossed_by_frames_past_day_1000() {
 }
 
 #[test]
+fn merchants_restock_on_the_weekdays_the_settings_name() {
+    // iMerchantRespawnDay1/2 (#7070): by default 0 and 3 (day 1001 is a Sunday, 7 x 143;
+    // 1002 a Monday); both on Monday, once a week; both outside 0..=6, never.
+    use fnv_sim::settings::Setting;
+    use fnv_sim::world::is_merchant_restock_day;
+    assert!(is_merchant_restock_day(1001, [0, 3]) && is_merchant_restock_day(1004, [0, 3]));
+    assert!(!is_merchant_restock_day(1002, [0, 3]));
+    assert!(is_merchant_restock_day(1002, [1, 1]) && !is_merchant_restock_day(1001, [1, 1]));
+    assert!((990..1010).all(|d| !is_merchant_restock_day(d, [-1, 7])));
+    let f = fixture();
+    let safe = id(SAFE_REF);
+    let restocked = |days: Option<[i32; 2]>, midnight: f32| {
+        let mut w = World::new(&f.forms, &f.refs, SimConfig::default());
+        if let Some([a, b]) = days {
+            w.change_setting("iMerchantRespawnDay1", Setting::Int(a)).unwrap();
+            w.change_setting("iMerchantRespawnDay2", Setting::Int(b)).unwrap();
+        }
+        // Emptied, so it is materialised and a restock shows.
+        w.unlock(safe).unwrap();
+        w.transfer_all(safe, FormId::PLAYER_REF).unwrap();
+        w.set_global(id(GAME_DAYS_PASSED), midnight - 0.001).unwrap();
+        clock_frames(&mut w, 1.0 / 60.0, 300);
+        w.peek(safe).unwrap().last_restock == Some(midnight)
+    };
+    assert_eq!(World::new(&f.forms, &f.refs, SimConfig::default()).merchant_restock_days(), [0, 3]);
+    assert!(restocked(None, 1001.0));
+    assert!(!restocked(None, 1002.0));
+    assert!(restocked(Some([1, 1]), 1002.0));
+    assert!(!restocked(Some([1, 1]), 1001.0));
+    assert!(!restocked(Some([-1, 7]), 1001.0));
+}
+
+#[test]
 fn condition_and_ownership_travel_with_items() {
     use fnv_sim::inventory::Extra;
     let f = fixture();
@@ -1508,6 +1548,31 @@ fn a_broken_weapon_is_not_equipped() {
     // Broken armour is still worn (only weapons are refused).
     w.add_item_extra(p, id(SUIT), 1, Extra { condition: Some(0.0), ..Extra::default() }).unwrap();
     w.equip(p, id(SUIT)).unwrap();
+}
+
+/// A script that holsters a weapon by its base form and equips it again (UnequipItem then
+/// EquipItem, as a handheld Pip-Boy mod does) gets a plain copy of the weapon, not the
+/// modded one it took off, as the original does (#6145; captures o36c_equip_6145,
+/// o36g_equip2_6145); from nothing in hand too.
+#[test]
+fn a_scripted_re_equip_takes_a_plain_copy_first() {
+    use fnv_sim::inventory::{Extra, Pick};
+    let f = fixture();
+    let mut w = World::new(&f.forms, &f.refs, SimConfig::default());
+    let p = FormId::PLAYER_REF;
+    let gun = id(PISTOL);
+    w.add_item_extra(p, gun, 1, Extra { mods: 2, ..Extra::default() }).unwrap();
+    w.add_item(p, gun, 1).unwrap();
+    let mods = |w: &mut World| w.peek(p).unwrap().inventory.as_ref().unwrap().equipped_mods(gun);
+    w.equip_at(p, gun, Pick::row(None, 2)).unwrap();
+    assert_eq!(mods(&mut w), 2);
+    assert!(w.unequip(p, gun).unwrap());
+    w.equip_scripted(p, gun).unwrap();
+    assert_eq!(mods(&mut w), 0, "the plain copy, not the scoped one taken off");
+    assert!(w.unequip(p, gun).unwrap());
+    w.equip_scripted(p, gun).unwrap();
+    assert_eq!(mods(&mut w), 0);
+    assert_eq!(w.item_count(p, gun).unwrap(), 2);
 }
 
 /// A live unit (a planted explosive, `Extra::live`, #1640) stays with its holder: no
@@ -1756,6 +1821,8 @@ fn placed_mines_disarm_into_their_weapon() {
     assert_eq!(w.activate(p, id(MINE_REF)).unwrap().outcome, Outcome::Disabled);
     let (mine, loose) = (w.peek(id(MINE_REF)).unwrap().clone(), w.peek(left).unwrap().clone());
     assert_eq!((loose.base, loose.pos, loose.cell), (id(MINE), mine.pos, mine.cell));
+    // Like a dropped item, so that in co-op it is the one copy every player sees and takes.
+    assert!(loose.player_drop);
     assert!(matches!(w.activate(p, left).unwrap().outcome, Outcome::PickedUp { count: 1, .. }));
     assert_eq!(w.item_count(p, id(MINE)).unwrap(), 1);
 }
@@ -1929,12 +1996,12 @@ fn merchant_restock_days_are_0_and_3_modulo_7() {
     use fnv_sim::world::is_merchant_restock_day;
     // Every day the in-game captures restocked on, and every day they passed over.
     for d in [7, 10, 14, 17, 21, 24, 28] {
-        assert!(is_merchant_restock_day(d), "{d}");
+        assert!(is_merchant_restock_day(d, [0, 3]), "{d}");
     }
     for d in [8, 9, 13, 15, 16, 18, 19, 20, 22, 23, 25, 26, 27] {
-        assert!(!is_merchant_restock_day(d), "{d}");
+        assert!(!is_merchant_restock_day(d, [0, 3]), "{d}");
     }
-    assert!(is_merchant_restock_day(0) && is_merchant_restock_day(-4));
+    assert!(is_merchant_restock_day(0, [0, 3]) && is_merchant_restock_day(-4, [0, 3]));
 }
 
 #[test]
@@ -2042,6 +2109,8 @@ fn drops_land_ahead_of_and_above_the_holder() {
     let pos = w.peek(r).unwrap().pos;
     assert!((pos[0] - (10.0 + DROP_AHEAD)).abs() < 1e-3 && (pos[1] - 20.0).abs() < 1e-3, "{pos:?}");
     assert_eq!(pos[2], 30.0 + DROP_ABOVE);
+    // Where it was dropped from: the holder at the item's height (#6804).
+    assert_eq!(w.peek(r).unwrap().dropped_from, Some([10.0, 20.0, 30.0 + DROP_ABOVE]));
 }
 
 #[test]
@@ -2250,6 +2319,111 @@ fn an_npc_given_an_item_equips_its_best_weapon_and_armour() {
 }
 
 #[test]
+fn an_npc_whose_armour_is_taken_puts_on_the_next_best_it_carries() {
+    // #6092: the player takes a companion's armour in his trade screen; once it closes he
+    // reviews his inventory as AddItem makes him (fnv_game review_after_trade) and wears
+    // what is left, not nothing. The guard wears the helmet (Head|Hair) over the hat (Hair).
+    let f = fixture();
+    let mut w = World::new(&f.forms, &f.refs, SimConfig::default());
+    let g = w.place(id(GUARD), None, [0.0; 3], [0.0; 3], 1).unwrap();
+    assert!(w.inventory_mut(g).unwrap().is_equipped(id(HELMET)));
+    assert!(!w.inventory_mut(g).unwrap().is_equipped(id(HAT)));
+    assert_eq!(w.transfer(g, FormId::PLAYER_REF, id(HELMET), 1).unwrap(), 1);
+    let changed = w.review_equipment(g);
+    assert_eq!(changed, vec![(id(HAT), vec![])]);
+    assert!(w.inventory_mut(g).unwrap().is_equipped(id(HAT)));
+    // Given the helmet back, he wears it again, the hat coming off under it.
+    w.transfer(FormId::PLAYER_REF, g, id(HELMET), 1).unwrap();
+    let changed = w.review_equipment(g);
+    assert_eq!(changed, vec![(id(HELMET), vec![id(HAT)])]);
+    let inv = w.inventory_mut(g).unwrap();
+    assert!(inv.is_equipped(id(HELMET)) && !inv.is_equipped(id(HAT)) && inv.is_equipped(id(SUIT)));
+}
+
+#[test]
+fn an_npc_reviewing_its_inventory_passes_over_a_broken_weapon() {
+    // #7054: the review takes the best sound weapon, not a broken one that ranks higher
+    // (the long gun, held in the hands, before the throwing spears), which `World::equip`
+    // refuses, leaving the hands empty.
+    use fnv_sim::inventory::Extra;
+    let f = fixture();
+    let mut w = World::new(&f.forms, &f.refs, SimConfig::default());
+    let g = w.place(id(GUARD), None, [0.0; 3], [0.0; 3], 1).unwrap();
+    w.unequip(g, id(LONG_GUN)).unwrap();
+    assert_eq!(w.remove_item(g, id(LONG_GUN), 1).unwrap(), 1);
+    w.add_item_extra(g, id(LONG_GUN), 1, Extra { condition: Some(0.0), ..Extra::default() }).unwrap();
+    w.add_item(g, id(CAPS), 5).unwrap();
+    assert_eq!(w.review_equipment(g), vec![(id(THROWN_SPEAR), vec![])]);
+    let inv = w.inventory_mut(g).unwrap();
+    assert!(inv.is_equipped(id(THROWN_SPEAR)) && !inv.is_equipped(id(LONG_GUN)));
+    // One that broke in the hands is put away for a sound one.
+    let g2 = w.place(id(GUARD), None, [0.0; 3], [0.0; 3], 1).unwrap();
+    assert!(w.inventory_mut(g2).unwrap().map_equipped(id(LONG_GUN), |e| Extra { condition: Some(0.0), ..e }));
+    assert_eq!(w.review_equipment(g2), vec![(id(THROWN_SPEAR), vec![id(LONG_GUN)])]);
+}
+
+#[test]
+fn an_npc_carrying_only_binoculars_holds_no_weapon() {
+    // #7803: a weapon with base damage 0 and no projectile (the binoculars) can hurt
+    // nothing; an actor carrying nothing else to draw takes up none and fights unarmed.
+    let f = fixture();
+    let it = f.forms.item(id(BINOCULARS)).unwrap();
+    assert!(it.drawable && !it.not_for_npcs && !it.can_hurt(), "{it:?}");
+    assert!(f.forms.item(id(LONG_GUN)).unwrap().can_hurt());
+    let mut w = World::new(&f.forms, &f.refs, SimConfig::default());
+    let g = w.place(id(GUARD), None, [0.0; 3], [0.0; 3], 1).unwrap();
+    w.add_item(g, id(BINOCULARS), 1).unwrap();
+    w.get(g).unwrap().outfitted = false;
+    // Beside the long gun, the long gun.
+    let before = w.equipment(g).unwrap();
+    assert!(before.contains(&id(LONG_GUN)) && !before.contains(&id(BINOCULARS)), "{before:?}");
+    // With every other weapon gone, none.
+    for (item, n) in [(LONG_GUN, 1), (THROWN_SPEAR, 3)] {
+        w.unequip(g, id(item)).ok();
+        assert_eq!(w.remove_item(g, id(item), n).unwrap(), n);
+    }
+    w.get(g).unwrap().outfitted = false;
+    assert!(!w.equipment(g).unwrap().contains(&id(BINOCULARS)));
+    assert!(w.outfit(g).unwrap());
+    assert!(!w.inventory_mut(g).unwrap().is_equipped(id(BINOCULARS)));
+    assert_eq!(w.review_equipment(g), vec![]);
+    assert!(!w.inventory_mut(g).unwrap().is_equipped(id(BINOCULARS)));
+}
+
+#[test]
+fn an_npc_is_not_outfitted_with_a_broken_weapon() {
+    // #7054: the outfitting sets its choice equipped without `World::equip`'s broken
+    // check, so the choice itself skips a 0%-condition weapon, as it skips broken armour.
+    use fnv_sim::inventory::Extra;
+    let f = fixture();
+    let mut w = World::new(&f.forms, &f.refs, SimConfig::default());
+    let g = w.place(id(GUARD), None, [0.0; 3], [0.0; 3], 1).unwrap();
+    w.unequip(g, id(LONG_GUN)).unwrap();
+    assert_eq!(w.remove_item(g, id(LONG_GUN), 1).unwrap(), 1);
+    w.add_item_extra(g, id(LONG_GUN), 1, Extra { condition: Some(0.0), ..Extra::default() }).unwrap();
+    w.get(g).unwrap().outfitted = false;
+    let before = w.equipment(g).unwrap();
+    assert!(before.contains(&id(THROWN_SPEAR)) && !before.contains(&id(LONG_GUN)), "{before:?}");
+    assert!(w.outfit(g).unwrap());
+    let inv = w.inventory_mut(g).unwrap();
+    assert!(inv.is_equipped(id(THROWN_SPEAR)) && !inv.is_equipped(id(LONG_GUN)));
+    // With only the broken weapon left to draw, none is taken up.
+    w.unequip(g, id(THROWN_SPEAR)).unwrap();
+    assert_eq!(w.remove_item(g, id(THROWN_SPEAR), 3).unwrap(), 3);
+    w.get(g).unwrap().outfitted = false;
+    assert!(!w.equipment(g).unwrap().contains(&id(LONG_GUN)));
+    assert!(w.outfit(g).unwrap());
+    assert!(!w.inventory_mut(g).unwrap().is_equipped(id(LONG_GUN)));
+    // A sound unit beside the broken one makes it a choice again, the sound unit drawn.
+    w.add_item(g, id(LONG_GUN), 1).unwrap();
+    w.get(g).unwrap().outfitted = false;
+    assert!(w.outfit(g).unwrap());
+    let inv = w.inventory_mut(g).unwrap();
+    assert!(inv.is_equipped(id(LONG_GUN)));
+    assert_eq!(inv.condition_in_use(id(LONG_GUN)), Some(1.0));
+}
+
+#[test]
 fn an_npc_starts_with_its_outfit_and_weapon_equipped() {
     // The engine's wearing and arming rules (World::equip_default): the helmet (first
     // carried, no DT anywhere) takes Head|Hair, so the hat (Hair) stays in the pack; the
@@ -2350,7 +2524,7 @@ fn the_player_cannot_drop_a_quest_item_by_hand() {
     // A script's drop ignores the flag [observed: scripted player.Drop in the game].
     assert_eq!(w.drop_item(p, id(QUEST_KEY), 1).unwrap().len(), 1);
     assert_eq!(w.item_count(p, id(QUEST_KEY)).unwrap(), 2);
-    // Storing it in a container is allowed [hypothesis], and the container may drop it.
+    // Storing it in a container is allowed (see crates/fnv-sim/src/world.rs), and the container may drop it.
     assert_eq!(w.transfer(p, id(SAFE_REF), id(QUEST_KEY), 1).unwrap(), 1);
     assert_eq!(w.drop_item(id(SAFE_REF), id(QUEST_KEY), 1).unwrap().len(), 1);
     // The flag is the error's message.
@@ -2592,6 +2766,49 @@ fn snapshot_carries_run_time_state_and_leaves_session_edits() {
     assert!(!back.power_armor_training());
 }
 
+/// Session-only zone overrides (`set_zone_min_level`, `set_zone_match_level`,
+/// `set_cell_zone`, `set_ref_zone`) reach `enter_zone` and `level_at`, stay out of
+/// `Snapshot`, reset on fresh-run restore, and survive same-run `World::put_session`
+/// (#2272).
+#[test]
+fn session_zone_overrides_reach_entry_level_at_and_world_session() {
+    let f = levels_fixture();
+    let mut w = World::new(&f.forms, &f.refs, SimConfig::default());
+    // Authored baseline: LOCK_ZONE has min_level 11, ROOM has no zone.
+    assert_eq!(w.level_at(id(ZONED_CHEST), 3).level, 11);
+    assert_eq!(w.level_at(id(LEVELED_CHEST), 3).level, 3);
+    assert!(w.take_session().is_empty());
+
+    // Lower LOCK_ZONE min_level to 6 and assign ROOM -> LOCK_ZONE.
+    w.set_zone_min_level(id(LOCK_ZONE), 6);
+    w.set_cell_zone(id(ROOM), Some(id(LOCK_ZONE)));
+    assert_eq!(w.level_at(id(ZONED_CHEST), 3).level, 6);
+    assert_eq!(w.level_at(id(LEVELED_CHEST), 3).level, 6);
+
+    // Enabling Match PC Below Minimum Level makes a level-3 player stay at 3.
+    w.set_zone_match_level(id(LOCK_ZONE), true);
+    assert_eq!(w.level_at(id(ZONED_CHEST), 3).level, 3);
+
+    // Not saved in Snapshot: fresh-run restore reverts to authored min_level 11 & ROOM=None.
+    let snap: fnv_sim::Snapshot = serde_json::from_str(&serde_json::to_string(&w.snapshot()).unwrap()).unwrap();
+    let mut fresh = World::restore(&f.forms, &f.refs, &snap).unwrap();
+    assert_eq!(fresh.level_at(id(ZONED_CHEST), 3).level, 11);
+    assert_eq!(fresh.level_at(id(LEVELED_CHEST), 3).level, 3);
+    assert_eq!(fresh.enter_zone(id(LOCK_ZONE), 3), Some(11));
+
+    // Same-run restore with put_session preserves all zone overrides and makes WorldSession non-empty.
+    let session = w.take_session();
+    assert!(!session.is_empty());
+    assert!(w.take_session().is_empty());
+    let mut same_run = World::restore(&f.forms, &f.refs, &snap).unwrap();
+    same_run.put_session(session);
+    assert_eq!(same_run.cell_zone_of(id(ROOM)), Some(id(LOCK_ZONE)));
+    assert_eq!(same_run.level_at(id(LEVELED_CHEST), 3).level, 3);
+    same_run.set_zone_match_level(id(LOCK_ZONE), false);
+    assert_eq!(same_run.enter_zone(id(LOCK_ZONE), 3), Some(6));
+    assert_eq!(same_run.level_at(id(LEVELED_CHEST), 3).level, 6);
+}
+
 // ---- a second plugin moving and deleting the master's references (#999) -----------
 
 /// A plugin over Test.esm (master index 0) that moves STIM_REF from CELL_A to CELL_B,
@@ -2719,12 +2936,19 @@ fn load_door_lock_key_empty_pairs_and_non_doors() {
     f.refs.refs.get_mut(&b).unwrap().lock = Some(fnv_sim::refs::Lock { level: 50, key: Some(id(KEY)), leveled: false });
     let mut w = World::new(&f.forms, &f.refs, SimConfig::default());
     assert_eq!(w.lock_of(a).unwrap().key, Some(id(KEY)));
+    assert!(w.locked_against(p, a), "locked, the key not carried");
     w.add_item(p, id(KEY), 1).unwrap();
+    assert!(!w.locked_against(p, a), "the key carried opens it");
+    w.set_player_ignores_keys(true);
+    assert!(w.locked_against(p, a), "a player who ignores keys has none");
+    w.set_player_ignores_keys(false);
     let result = w.activate(p, a).unwrap();
     assert_eq!(result.unlocked_with, Some(id(KEY)));
     assert!(matches!(result.outcome, Outcome::Teleported { .. }));
     assert_eq!(w.lock_status(b).unwrap(), 0);
     assert_eq!(w.item_count(p, id(KEY)).unwrap(), 1);
+    w.remove_item(p, id(KEY), 1).unwrap();
+    assert!(!w.locked_against(p, a), "unlocked: nothing stops anyone");
     drop(w);
     f.refs.refs.get_mut(&a).unwrap().base = id(SAFE);
     let w = World::new(&f.forms, &f.refs, SimConfig::default());
@@ -2766,4 +2990,106 @@ fn a_created_actor_keeps_where_it_was_made_across_a_save() {
     // And the next save keeps it.
     let again = World::restore(&f.forms, &f.refs, &back.snapshot()).unwrap();
     assert_eq!(again.peek(g).unwrap().made_at, Some((Some(id(CELL_A)), walked_to)));
+}
+
+#[test]
+fn builtin_default_gmsts_resolve_mutate_and_yield_to_esm_overrides() {
+    use fnv_sim::settings::Setting;
+
+    let f = fixture();
+    let mut w = World::new(&f.forms, &f.refs, SimConfig::default());
+
+    // Absent from the synthetic ESM, all 7 seeded engine defaults resolve and mutate.
+    assert_eq!(w.setting_value("fCombatEnvironmentBloodChance"), Some(&Setting::Float(0.75)));
+    assert_eq!(w.setting_value("iDismemberBloodDecalCount"), Some(&Setting::Int(10)));
+    assert_eq!(w.setting_value("fGunWobbleChaseDriftTime"), Some(&Setting::Float(0.75)));
+    assert_eq!(w.setting_value("fIronSightsFOVTimeChange"), Some(&Setting::Float(0.25)));
+    assert_eq!(w.setting_value("fKnockbackForceMax"), None);
+    assert_eq!(w.setting_value("FCharacterDefaultTurningSpeed"), Some(&Setting::Float(90.0)));
+    assert_eq!(w.setting_value("fcharacterdefaultturningspeed"), Some(&Setting::Float(90.0)));
+    assert_eq!(w.setting_value("iAntiCheatDuration"), Some(&Setting::Int(60)));
+    assert_eq!(w.setting_value("fSeenDataUpdateRadius"), Some(&Setting::Float(1024.0)));
+
+    // Session mutation works case-insensitively and enforces setting kind.
+    w.change_setting("fCombatEnvironmentBloodChance", Setting::Float(0.35)).unwrap();
+    assert_eq!(w.setting_f32("FCOMBATENVIRONMENTBLOODCHANCE"), Some(0.35));
+    w.change_setting("fcharacterdefaultturningspeed", Setting::Float(180.0)).unwrap();
+    assert_eq!(w.setting_f32("FCharacterDefaultTurningSpeed"), Some(180.0));
+    w.change_setting("iAntiCheatDuration", Setting::Int(0)).unwrap();
+    assert_eq!(w.setting_value("iAntiCheatDuration"), Some(&Setting::Int(0)));
+
+    assert!(matches!(
+        w.change_setting("iAntiCheatDuration", Setting::Float(1.5)),
+        Err(SimError::SettingKind(_))
+    ));
+    assert!(matches!(
+        w.change_setting("fCombatEnvironmentBloodChance", Setting::Int(1)),
+        Err(SimError::SettingKind(_))
+    ));
+    assert!(matches!(
+        w.change_setting("fNotABuiltinOrEsmSetting", Setting::Float(1.0)),
+        Err(SimError::MissingSetting(_))
+    ));
+
+    // Session edits on seeded defaults stay session-only (not saved in Snapshot, carried by put_session).
+    let snap = w.snapshot();
+    let mut restored = World::restore(&f.forms, &f.refs, &snap).unwrap();
+    assert_eq!(restored.setting_f32("fCombatEnvironmentBloodChance"), Some(0.75));
+    restored.put_session(w.take_session());
+    assert_eq!(restored.setting_f32("fCombatEnvironmentBloodChance"), Some(0.35));
+
+    // An ESM GMST record (including uppercase-prefixed `FCharacterDefaultTurningSpeed`)
+    // always overrides the seeded engine default.
+    let gmsts = [
+        record(b"GMST", 0, 0x901, &[sub(b"EDID", z("fCombatEnvironmentBloodChance")), sub(b"DATA", 0.25f32.to_le_bytes().to_vec())]),
+        record(b"GMST", 0, 0x902, &[sub(b"EDID", z("FCharacterDefaultTurningSpeed")), sub(b"DATA", 135.0f32.to_le_bytes().to_vec())]),
+    ]
+    .concat();
+    let bytes = [tes4(), top(b"GMST", &gmsts)].concat();
+    let plugins = vec![Plugin::parse(&bytes, "gmst-override.esm".into()).unwrap()];
+    let lo = LoadOrder::new(&plugins).unwrap();
+    let s = schema();
+    let forms = FormStore::build(&lo, &s);
+    let refs = RefTable::build(&lo, &s);
+    assert!(forms.issues.is_empty(), "uppercase GMST prefix should decode without issues: {:?}", forms.issues.to_json());
+    let mut w_esm = World::new(&forms, &refs, SimConfig::default());
+    assert_eq!(w_esm.setting_value("fCombatEnvironmentBloodChance"), Some(&Setting::Float(0.25)));
+    assert_eq!(w_esm.setting_value("FCharacterDefaultTurningSpeed"), Some(&Setting::Float(135.0)));
+    w_esm.change_setting("FCharacterDefaultTurningSpeed", Setting::Float(225.0)).unwrap();
+    assert_eq!(w_esm.setting_f32("fCharacterDefaultTurningSpeed"), Some(225.0));
+}
+
+/// An actor's death drop is the host's to make in co-op: it is marked as one every player
+/// sees and any one can take, which is what sends it to the guests (`player_drop`); in a
+/// single-player world it stays an ordinary created reference. Either way it is listed
+/// beside the body.
+#[test]
+fn a_death_drop_is_shared_only_when_the_world_is_a_hosts() {
+    let f = fixture();
+    let mut w = World::new(&f.forms, &f.refs, SimConfig::default());
+    let holder = id(SAFE_REF);
+    w.add_item(holder, id(PISTOL), 2).unwrap();
+    let solo = w.drop_death_weapon(holder, id(PISTOL), false).unwrap();
+    assert_eq!(solo.len(), 1);
+    assert!(!w.peek(solo[0]).unwrap().player_drop, "single player: not shared");
+    let shared = w.drop_death_weapon(holder, id(PISTOL), true).unwrap();
+    assert_eq!(shared.len(), 1);
+    assert!(w.peek(shared[0]).unwrap().player_drop, "a co-op host's: every player sees it");
+    assert_eq!(w.dropped_beside(holder), vec![solo[0], shared[0]], "both lie beside the body");
+}
+
+/// A co-op guest's game takes the weapon of an actor that died out of its copy of the body
+/// and places nothing: the only copy is the reference the host's world dropped. One unit
+/// goes, as one unit is dropped on the host.
+#[test]
+fn a_guests_death_weapon_leaves_the_body_without_a_reference() {
+    let f = fixture();
+    let mut w = World::new(&f.forms, &f.refs, SimConfig::default());
+    let holder = id(SAFE_REF);
+    w.add_item(holder, id(PISTOL), 2).unwrap();
+    assert!(w.take_death_weapon(holder, id(PISTOL)).unwrap());
+    assert_eq!(w.item_count(holder, id(PISTOL)).unwrap(), 1, "one unit left the body");
+    assert!(w.dropped_beside(holder).is_empty(), "the guest's world places no reference");
+    assert!(w.take_death_weapon(holder, id(PISTOL)).unwrap());
+    assert!(!w.take_death_weapon(holder, id(PISTOL)).unwrap(), "nothing left to take");
 }

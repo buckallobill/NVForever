@@ -36,7 +36,8 @@ What exists already and is reused, not rewritten:
   (§3.2), "Delete my reports" (§6), `[Log]` levels and folded repeats
   (§4.1), the structured events file (§4.1, local only, not sent), the flight recorder
   (§4.2, log events only), the world snapshot (§4.3) and the anomaly detectors in
-  `anomaly.rs` (§4.4), and the hand report form (§3.3, #2151).
+  `anomaly.rs` (§4.4), and the hand report form (§3.3, #2151). The game's half of a
+  benchmark result sent by hand (§3.4, #5090); the server's route is #5219.
 - Not yet:
   - the settings page's "Open reports folder" button and last-sent line (§1 point 3, §2.2:
     the Reports rows are only Send reports and Delete my reports);
@@ -116,12 +117,21 @@ Three kinds. Kinds 1 and 2 are automatic once opted in; kind 3 is only by hand.
 
 [design] Written by the game to `<home>\reports\pending\session-<UTC time>-<pid>.json`
 as it runs (rewritten every 60 s and at exit, so a crash leaves the latest copy), and
-sent at the **next** start. One JSON document, `schema: "nvf-session/1"`, capped at 64 KiB:
+sent at the **next** start. One JSON document, `schema: "nvf-session/1"`, capped at 64 KiB (its files below).
+
+An earlier session's crash report, minidump, snapshot and recorder are found in the logs
+folder by its process ID **and** time: stamped from the session's start until the next run
+with that ID started (its summary or run log), and its run log stamped at most 10 minutes
+before the session's start. Windows reuses process IDs, so a stale file of another run with
+the same ID is neither attached nor turns the session's `end` into `panic` (#5897;
+`reports::SessionFiles`).
+
+The summary's fields:
 
 | Field | What | Why |
 |---|---|---|
 | `install_id`, `session_id` | random UUIDs | group sessions of one install; nothing else |
-| `build` | version, git commit, profile (release/dev), dirty flag | which build has the bug |
+| `build` | version, git commit, profile (release/dev), dirty flag; a nightly also `channel: "nightly"` and `build_id` (`20261210.1`), a stable build neither (docs/design/nightly-channel.md §8) | which build has the bug |
 | `start_utc`, `duration_s` | wall clock, rounded to the minute | |
 | `end` | `clean` / `panic` / `native` (no clean exit, no crash report) / `killed_by_user` (?) / `unknown` | crash rate per build; `native` is the run-log check `crash.rs` already does |
 | `system` | OS name and build, CPU model and core count, RAM (GiB, rounded), GPU name, vendor, driver version, VRAM, graphics API/backend | hardware-specific bugs (e.g. #1425) |
@@ -133,12 +143,20 @@ sent at the **next** start. One JSON document, `schema: "nvf-session/1"`, capped
 | `loads` | count and p50/p95 of load times (new game, save load, door, fast travel) | loading regressions |
 | `warnings` | counts of warning/error log lines grouped by their message with numbers stripped (top 50 groups, each with one example line, redacted) | the most common problems without the whole log |
 | `script_stubs` | names of unimplemented script functions/commands called, with counts | what mods and quests still need |
+| `script_misses` | what the scripts asked for and did not get (#7896, `fnv_game::script_misses`, schema `nvf.script-misses/1`): `not_built_calls` and `not_built_functions` with `not_built` (calls by function name, the 100 most called: the dispatcher's unhandled functions and the extender calls the script VM skipped as "not built yet"), `fell_back_units` with `fell_back` (the first 50 unit keys whose source did not compile, which kept their extender bytes); absent before the scripts run. The same object ends the log's `scripts: at exit:` line | a release that raises them is visible (#6809: `script_loop` rose with no known cause) |
 
 | `events` | the flight recorder's anomaly events of the session (§4.4), up to 500, each with time, cell, position and its context snapshot | soft bugs that never crash: stuck actors, falls through the world, stalled quests |
-| `log` | the whole run log, redacted, zstd-compressed, as a separate part (cap 2 MiB compressed; over that, the first 500 and last 5,000 lines) | the owner wants as much as helps (2026-11-10); the log is the richest source we have |
+| `log` | the whole run log, redacted, zstd-compressed, as a separate part (cap 2 MiB compressed; when its gzip is over that, the first 500 and last 5,000 lines, each cut to 4 KiB, then fewer last lines until the gzip fits, #8617) | the owner wants as much as helps (2026-11-10); the log is the richest source we have |
 
 Not in it: save names, character name, screenshots, typed console text (console
 *commands* are recorded by name and arguments' form IDs, not free text).
+
+[design: `engine/nvforever/src/main.rs`, `tools/ios/README.md`] On iPad, reports stay off:
+the app always sets `NVFOREVER_DATA` (its `Documents/Game/Data`), which counts as a
+scripted run (§1). Should they ever run there, the iOS summary leaves out the `system`
+fields read through sysinfo (OS name and build, CPU model, core count, RAM): iOS builds do
+not link it, since its Apple CPU reader calls macOS-only symbols [observed: building
+`aarch64-apple-ios`, 2026-11-20] (`reports/mod.rs` `base_summary`).
 
 ### 3.2 Crash report (automatic when opted in)
 
@@ -167,6 +185,26 @@ collection is still attempted when writing the text fails.
   files by hand); sending it does. Symbols (PDBs) for each release are uploaded to the
   server's private store at release time (§5.4), never shipped.
 
+  The run log's crash line names the module the code was in and the offset in it (its
+  file name only: the folder can be the player's), as the Linux line does. A module that
+  is a known overlay another program injects to draw over the picture gets a second line
+  naming that program and telling the player to turn its overlay off or exclude
+  `nvforever.exe` from it; the next start repeats that line as a warning [documented:
+  `engine/nvforever/src/crash.rs` `KNOWN_OVERLAYS`, #4958: RTSS's `RTSSHooks64.dll` so
+  far; more as the store shows them].
+
+  Code other programs put into the game (#6058): the handler unwinds the crashing
+  thread from the exception's context, and when none of its frames are in
+  `nvforever.exe` a further line says so and names the modules its frames were in, file
+  names only (`native crash on a thread that ran no NVForever code: its frames were in
+  bcrypt.dll, MochizukiNrRuntime.dll, …`). And from the start, every 10 s, the run log
+  names any DLL loaded from the program folder (or a folder under it) that NVForever does
+  not ship, once each, marking a file named as a Windows DLL as standing in for it
+  (`foreign modules: 3 loaded from the program folder that NVForever does not ship:
+  dxgi.dll (stands in for Windows' own), OptiScaler\libxess.dll, …`;
+  `engine/nvforever/src/foreign_modules.rs`). A report from a game with an upscaler or
+  overlay mod in its folder is told apart at once.
+
   Linux [documented: `engine/nvforever/src/native_crash_unix.rs`, #2167]: there is no
   minidump; a `sigaction` handler for `SIGSEGV`, `SIGBUS`, `SIGABRT`, `SIGFPE` and
   `SIGILL`, on a `sigaltstack` of its own (so a stack overflow is covered too), writes the
@@ -174,14 +212,20 @@ collection is still attempted when writing the text fails.
   frames:
 
   ```
-  20261112-183005 ERROR nvforever::crash: native crash, signal SIGSEGV (11), fault address 0x10; at 0x7f2c1a0b2e40 /usr/lib/libc.so.6+0x2a2e0
+  20261112-183005 ERROR nvforever::crash: native crash, signal SIGSEGV (11), fault address 0x10; at 0x7f2c1a0b2e40 /usr/lib/libc.so.6+0x2a2e0; thread 48213
+  20261112-183005 ERROR nvforever::crash:   thread 48213: Render thread
   20261112-183005 ERROR nvforever::crash:   frame 1: 0x7f2c1a0b2e40 /usr/lib/libc.so.6+0x2a2e0
   ```
 
   The line is written with `write(2)` from a fixed buffer (no allocation, no lock: the
   log plugin itself may be what crashed); the module and offset come from
   `/proc/self/maps`, the frames from libgcc's `_Unwind_Backtrace` (addresses only; the
-  release's line tables symbolise them later, §5.4). The handler is armed from
+  release's line tables symbolise them later, §5.4). Each offset counts from the module's load base (its
+  file's mapping at offset 0), so for a position-independent module (the game's binary
+  and every shared library) it goes to `llvm-symbolizer --obj=<module>` as it is (#5282);
+  crash lines from builds before #5282 counted from the mapping holding the address instead. The signal line ends with the crashing thread's id; the line after it names the
+  thread (`/proc/self/task/<tid>/comm`, `(main)` for the main thread), read once the signal
+  line is written. The handler is armed from
   `.init_array`, before Rust's std installs its own SIGSEGV handler (std's per-thread
   alternate stacks are too small for the unwinder); the alternate stack this module
   installs is the main thread's, so a stack overflow there leaves the line, while one on
@@ -207,11 +251,44 @@ tells them apart is the process's exit code, which only another process can read
   exit code 0xC00000FD (stack overflow)`. Codes named: `0xC00000FD` stack overflow,
   `0xC0000409` fail-fast, `0xC0000005` access violation, `0xC0000374` heap corruption,
   `0xC0000017` no memory, `0xC000013A` console closed, 1 an error exit or ended from
-  outside, 101 a panic in the main thread. Windows only; `NVF_EXIT_WATCH=0` turns it off.
+  outside, 101 a panic in the main thread, 1067 process aborted (Windows'
+  ERROR_PROCESS_ABORTED), `0xFFFFFFFF` exit code -1 (#5829). Windows only; `NVF_EXIT_WATCH=0` turns it off.
 - The line is part of the run log, so it is in the log sent with the crash, and the next
   start repeats it (`run log: the previous run's process ended with exit code …`).
+- Something outside that ends the game writes `run log: ended from outside: <key> (<words>)`
+  as it happens (`run_end.rs`; keys `console-closed`, `sign-out`, `shutdown`, `close-app`):
+  a console control handler, added after Bevy's own so that it is called first, and a hidden
+  window that Windows tells when it ends the session (`WM_ENDSESSION`). Ctrl+C and
+  Ctrl+Break are not noted: Bevy closes the game normally on them (exit code 130).
+  Checked in the game [observed, 2026-11-27]: the game's console window closed (WM_CLOSE
+  to it) writes `console-closed` and the process ends with `0xC000013A`, as in the
+  player's log; `WM_ENDSESSION` sent to the hidden window writes `shutdown`. `nvforever.exe` is a console program,
+  so a player started from Explorer or the launcher has a console window beside the game,
+  and closing it ends the game. Found from reports of 0.8.0-0.8.1 [observed, 2026-11-27]:
+  the RTX 4060 install of this issue stopped so six times on builds with the watcher; one
+  log ends with `0xC000013A` (console closed or Ctrl+C), the other five record no exit code
+  at all (the watcher ended too, or the code was 0 [hypothesis: Windows shutting down or
+  signing out, which ends both]), and each next start came 7 to 23 hours later. The next
+  start repeats the reason (`run log: the previous run was ended from outside: …`). The
+  run is still reported as not ended normally. `NVF_RUN_END=0` turns it off.
 - An allocation that fails writes `out of memory: an allocation of N bytes failed` into
   the run log before Rust aborts (the game's global allocator, crash.rs).
+- A main loop that stops drawing frames (#5370) [documented: `stall_watch.rs`]:
+  - A thread of the game logs `stall: the main loop has drawn no frame for 10 s` and later
+    `stall: frames again after N s`.
+  - Once a run, it asks the watcher for a minidump by writing `<run log>.hang`, which holds
+    the dump's path. The watcher writes the dump from its own process (`crash-<stamp>-<pid>.dmp`,
+    a native crash's name), because a dump written inside the frozen process can deadlock on
+    a lock the stalled thread holds.
+  - If the run then ends uncleanly, the watcher's exit line names the dump, and the next start
+    sends it as a native end's (with reports on).
+  - A player who closes the game from Windows' "not responding" prompt leaves exit code
+    `0xCFFFFFFF`, named as such [hypothesis].
+  - Checked [observed, 2026-12-04, `NVF_PLAY_TEST_STALL`]:
+    - A 14 s sleep of the main thread logged the stall at 10 s, a 729 KB dump was written, and
+      the game logged frames again after 14.0 s.
+    - A game ended mid-stall got the exit line and `run log: a dump of the game was written
+      while its main loop drew no frames: crash-….dmp`.
 - A lost graphics device (the driver stopped answering) ends the run as one (#2934): the
   frames in flight usually panic first on the dead device, so from Bevy's loss line on a
   panic's crash report says `thread: the graphics driver`, `message: graphics device lost:
@@ -220,6 +297,22 @@ tells them apart is the process's exit code, which only another process can read
   signature, is the loss's whatever panic followed. With no panic the handler Bevy asks
   writes the same report. The player gets a message saying the graphics driver stopped
   responding and what to try (not in unattended runs), as for GPU memory running out.
+- The run then ends within a few seconds (#4926, `engine/nvforever/src/lost_exit.rs`).
+  [observed: #4926, 2026-11-28, Windows 11, RTX 5070 Ti] After a loss with no panic the
+  report was written and `AppExit` posted, yet the process stayed up until killed (288 s
+  in one run); which wait held it is not known [hypothesis: #4926 ranks a parked later
+  panic, render-world teardown and a Vulkan wait on the lost device]. [design] So the
+  order is: the crash report, then a watchdog thread (`nvf-lost-exit`), then the message
+  box, then `AppExit`. The normal shutdown usually ends the run first; if it has not 5 s
+  after the report, the watchdog writes one line (`render: the game had not closed … s
+  after the lost device's crash report; the process is ended now (exit code 1)`) and ends
+  the process with code 1, taking no engine lock beyond the run log's (200 ms at most)
+  and making no GPU call: `TerminateProcess` on itself on Windows (no DLL detach code
+  runs), `_exit` on Linux. A message box the player is reading holds the end: the 5 s
+  start when it is closed, and one left unanswered holds it 120 s at most. The exit
+  watcher records code 1 either way. Should the watchdog thread not start, the process
+  ends as soon as the player has been told. The panic hook's route to the same end arms
+  the watchdog too, before its message box.
 - [design, not built] The summary carries no `exit_code` field yet: the server's schema
   check would have to know it first. Until then the dashboard can split `native` ends by
   the log's line.
@@ -255,7 +348,103 @@ no install ID. Sending follows §8: never from a developer or test run without
 `NVF_REPORTS_ENDPOINT`, the project's server only from an official build. The screenshot
 is PNG, at most 1280 wide and halved until under 1.5 MiB; the save is written for the
 report under `<home>\reports\form\` and deleted once sent. Bevy's font draws the form
-[our choice: the player's text may be in any script].
+[our choice: the player's text may be in any script]. Both fields have a caret (#6975):
+arrows, Home/End (Ctrl: the whole field) and Delete move and edit at it, drawn as a lit
+block over the character it stands before.
+
+### 3.4 Benchmark result (by hand, reports on)
+
+[design, #5090; the maintainer's decisions on #5219, 2026-12-01] A finished benchmark run
+(docs/design/benchmark-mode.md) can send its result, once, when the player asks for it on
+the command line: `--benchmark-upload`. Nothing else offers it (no menu or launcher entry
+yet, #5086).
+
+- **Consent** [owner, #5219 answer 1]: reports must be on (§2.2: `Send=1` for the current
+  consent version, with an install ID and delete token). The result carries the install
+  ID, and the server refuses one without it. With reports off (or no install ID) the run
+  still completes and prints one line, `benchmark upload: not sent: uploads need reports
+  turned on (Settings > Gameplay > Bug Reports)`; nothing is written to the reports folder
+  and nothing is sent. The flag is the consent for that one result; `Send` stays as it is.
+  `NVF_REPORTS=1` turns reports on without asking, as for any run, and then sends only to
+  `NVF_REPORTS_ENDPOINT`; `NVF_REPORTS=0` sends nothing.
+- **Private** [owner, #5219 answer 2]: like every report. The server's `ref` names a
+  result for the project (an issue, a Discord thread); there is no public page behind it.
+- **Where it goes**: as a hand report (§3.3, §8), but for the official-build step:
+  `NVF_REPORTS_ENDPOINT` (a test server, even in a developer or smoke run); nothing from a
+  developer or test run without it; `[Reports] Endpoint`; else the project's server, from
+  any build. A build that is not official may send a benchmark result, marked by the
+  result's `build.official: false` [owner 2026-12-01, relayed by a contributor]; #5219 answer 3: accepted and
+  marked as modified, and kept out of the totals. Hand reports and automatic sending
+  (sessions, crashes) keep the official-build gate (§8). The mark holds for honest builders
+  only: anyone who sets `NVF_OFFICIAL_BUILD` when building gets `build.official: true`.
+  Under the test switch (`NVF_REPORTS=1` with `NVF_REPORTS_ENDPOINT`) the upload stores no
+  choice: it sends to the test server as the home's install if reports are on there, else
+  under an identity made for that one send. A game's start under the switch does store
+  `Send=1` in the home it uses (§2.2, `choose`), and that is indistinguishable from a
+  player's answer: a later run in that home, of a build that is not official too, may then
+  send a benchmark result to the project's server.
+- **What is sent**, `nvf-benchmark/1` [documented: `engine/nvforever/src/benchmark/upload.rs`,
+  `payload`], made from the run's `benchmark.json`: `schema`, `install_id`, `result_id` (a random UUID
+  made once per result, so a resent result is stored once); `build`
+  (`version`, `revision`, `official`); `run` (`report_schema`, `route` builtin or custom,
+  `actors`, `weather_seed`, `skipped`); `presets`, each with its `name`, pooled `overall`
+  statistics and `scenes`: the scene `id`, its `conditions` and `stats` as the report has
+  them, `load_s`, `warmup_s`, a frame-time `histogram` in §3.1's `perf` buckets, the median
+  GPU wall time `gpu_wall_ms` and the median of each GPU pass `gpu_passes_ms`, and a
+  procedural scene's `workload`. Not the per-frame list, the raw GPU samples or the
+  route's camera keys. The conditions are hardware, driver and setting names and numbers
+  (with `--benchmark-settings stored`, also the Graphics and Display rows read from
+  `NVForever.ini` as key and value, `settings`, and `no_stored_rows`; whether the
+  performance overlay was drawn, `overlay`; with `--benchmark-quality`, the quality preset's
+  name and its rows as key and value, `quality`; benchmark-mode.md),
+  and the plugins, each cut to its file name (a `--plugins` given with a path sends only
+  the name; §3.1 `load_order` names plugins so). A custom route's scene ids are the
+  player's own text, limited to 1-48 characters of `a-z`, `0-9` and `-`. The whole text then
+  goes through the redaction a session summary gets: the home folder, and the Data, game,
+  NVForever and `--mo2` folders, which the benchmark's driver sets before it writes the
+  result (it never builds the reports' plugin, which sets them in a game).
+- **The cap** [#5219]: 256 KiB compressed. A result over it leaves out the per-pass GPU
+  medians first (listed in a `cut` field); still over, it is not sent and the line says
+  so. The largest suite's result (2 presets of 32 scenes) is some tens of KiB.
+- **On disk first**: after `benchmark complete`, the result (the JSON as sent, before gzip)
+  is written to `<home>\reports\pending\benchmark-<UTC time>-<pid>.json`, then sent.
+  Accepted moves it to `reports\sent\` (the last 20 results kept beside the sessions); if
+  the move fails it is deleted from `pending`; if that fails too, the file naming its server
+  is deleted or emptied, so no later start sends it (and if even that fails, the line says
+  a later start may send it again and to delete both by hand). This holds within one
+  process: two starts at once can both send the same kept result, as two starts can a
+  session today. Refused (`400`,
+  `413`, `403`, `410`) deletes it. No answer, `429`, a `5xx`, `kill`, `503` or
+  `benchmark: false` keeps it for a later start, with the server it was made for in
+  `benchmark-<UTC time>-<pid>.endpoint` beside it (not sent) — except a result whose server
+  came from `NVF_REPORTS_ENDPOINT` or from a run that never sends on its own (`--data`, a
+  test aid, split screen's player 2), or that a build that is not official made with
+  neither `[Reports] Endpoint` nor `NVF_REPORTS_PRODUCTION=1` (its reports' sender, which
+  sends kept results, never runs there): that one is deleted, so a developer's run
+  never reaches the project's server at a later start (§8). A kept result may be sent at
+  a later start [owner 2026-12-01, relayed by a contributor]. At a later start with reports on,
+  before the server is asked anything, the reports' sender (§8) deletes kept results older
+  than 14 days, written under another install ID or with no server recorded (or an empty
+  one), and files naming a server whose result is gone. A result made for another server
+  than this start's (compared trimmed and without a trailing `/`, nothing looser) is left
+  as it is, unsent, for a start on its own server or the age limit. The rest go to the
+  same server after the sessions, when `/v1/config` says `benchmark: true`, no session had
+  to wait or was stopped, and within the posts of the start's 5 the sessions did not make.
+  Turning reports off and "Delete my reports"
+  (§6) delete kept results too. The run's own `benchmark.json` stays where the benchmark
+  wrote it. One line says what became of the result, with the server's `ref` when it gave
+  one.
+- **The wire** [#5219, answer 4]: `GET /v1/config` first; then `POST /v1/benchmark`,
+  multipart like `/v1/crash`, one part `result` (`result.json.gz`, gzip JSON), the headers
+  `X-NVF-Build` and `X-NVF-Delete-Token`. One attempt: the two requests each have the
+  uploader's 10 s timeout, so the driver waits about 20 s at most, after the measurement,
+  never during it.
+
+[built, #5090] `engine/nvforever/src/benchmark/upload.rs` (the payload, the cap, the
+driver's step after `benchmark complete`) and `engine/nvforever/src/reports/bench_upload.rs`
+(the decision, the file, the attempt, the kept results). The decision is made in the
+benchmark's driver process, which never starts the reports (its scene processes run with
+`NVF_REPORTS=0`), from `[Reports]` and the driver's own environment.
 
 ## 4. Extending the logger for bug hunting
 
@@ -278,8 +467,13 @@ only under §2.
   `nvf::assets`, `nvf::save`, `nvf::quest`, `nvf::dialogue`, `nvf::render`, `nvf::audio`,
   `nvf::ui`), with levels settable in the INI (`[Log] script=debug`), so a player asked
   to reproduce a bug can turn one subsystem up.
-- Repeated lines are folded (`… repeated 312 times in 4 s`) so a spammed warning cannot
-  push the useful lines out of the caps.
+- Repeated lines are folded so a spammed warning cannot push the useful lines out of the
+  caps: a line that comes again is held back and counted (`… the line above repeated 312
+  more times`), and so is a cycle of up to 8 lines that comes again whole, once it has
+  been written twice running (`… the 3 lines above repeated 598 more times`, with `then
+  the first N of them once more` for a round cut short; `crash::Folding`, #6055: three
+  PlayGroup lines every frame, a guard's two patrol points in turn). The count is written
+  when a different line arrives, or before a crash's lines.
 
 ### 4.2 The flight recorder
 
@@ -302,7 +496,11 @@ anomaly, a hand report). Breadcrumbs, recorded cheaply each time they happen:
 
 On a panic, an anomaly or a hand report, a JSON snapshot (cap 256 KiB) of the state most
 bugs need: the player (position, cell, health, AP, limb states, active effects,
-equipped items, level, SPECIAL, karma, faction reputations), quests (running quests with
+equipped items, level, SPECIAL, the 14 skills by name, the perks and traits held (form ID,
+name, rank, trait and hidden flags), the DT the Pip-Boy shows, carry and
+inventory weight, rad and poison resistance, critical chance, rads, whether Hardcore is on
+and its dehydration, hunger and sleep deprivation, karma, faction reputations;
+#7995), quests (running quests with
 stage and objectives), global variables changed from their default, the 30 nearest
 actors (form ID, base, editor ID, position, AI package and procedure, combat target,
 health, dead/unconscious, current animation), the active script count and the 20 most
@@ -319,16 +517,18 @@ per unchanged lock. The detectors are registered only while reports are enabled.
 | Anomaly | When |
 |---|---|
 | fell out of world | the player or an actor is below the land height by > 500 units, or outside the cell grid |
+| object fell through | a dropped item or a corpse sank through the land and the engine put it back (#2753, #2758) |
+| GPU error | a GPU error stopped the game: out of GPU memory or a lost device (#2754, #2758) |
 | player stuck | movement input held for 5 s with < 16 units moved, not in a menu |
 | controls locked (`controls_locked`) | [design, #2403] unchanged dialogue, menu or scripted control groups for 60 real seconds, with at least 5 key/mouse/controller button press edges in the trailing 60 seconds |
 | path failure | pathfinding fails 3 times in a row for one actor |
-| script loop | one script runs > 5 ms in a frame, or the same script errors 100 times |
-| hitch | a frame > 250 ms outside a load |
-| slow load | a load > 20 s; it says where the time went: each wait's end, the longest frame, the files read and the time in the reads (docs/design/loading-screen.md §1 step 7, #2407) |
-| memory | RAM or VRAM within 10 % of the budget |
-| missing asset | the first failure of each path |
+| script loop | one script runs > 5 ms in a frame, or the same script errors 100 times. The event (`script_loop`) says the `script` (its unit: `Plugin.esm\|SCPT 0x…`, or for an extender handler the handler and the function it runs, such as `JIP main-loop callback (Mod.esp\|SCPT 0x…)`), the first `error`, the `last_error` when it differs (each cut to 200 characters, what the store keeps of a trimmed event) and the `function` the error's text names, if it names one (`anomaly.rs` `named_function`) [design, #6809]. The > 5 ms rule is not built |
+| hitch | a frame > 250 ms outside a load; frames with the game away (window unfocused, covered or minimised, app suspended, the second after each, or a frame of 30 s or more: the machine slept) count neither as hitches nor in the places' frame times [design, #3043] |
+| slow load | a load longer than 20 s. For the initial new game or save load, time before the window opens counts toward the limit. Those reports include `before_window` (startup phase timings in milliseconds) and `total_ms` (the combined pre-window and loading-screen time in milliseconds). Reports also describe each wait's end, the longest frame, the files read and the time in the reads (docs/design/loading-screen.md §1 step 7, #2407) |
+| memory | RAM or VRAM within 10 % of the budget, once a game is loaded (not at the start, when the RAM in use is other programs') |
+| missing asset | the first failure of each path. For a model or an actor file that a plugin's record names, the event says the `plugin` (the winning record's; a mod's over the game's own when both name it). A file the base game's or an add-on's own record names and no archive has is not reported: it is the data's own dangling name (`meshes\creatures\ghoul\mmm_ghoulvariant_v1.nif`, in FalloutNV.esm creatures' model lists, 11 of 49 installs of build 0.8.0) [observed, #3045; `reports/asset_sources.rs`]. A file of the game's that is there and does not read is still reported. Textures and particles have no record of their own and are reported as before |
 | save trouble | a save that fails to write, or a load that falls back (#1360) |
-| audio | the device lost or a voice file missing for a spoken line |
+| audio | the device lost or a voice file missing for a spoken line (a line with no words, only an ellipsis, has none by design, and a response no voice folder holds a file of was never recorded: intro-slide responses marked not to be recorded, the intercom's bracketed descriptions, Snuffles' written sound, INFO 0x00140E1F [observed, #6810; spec-notes/voice.md §3.2]). The event names the `line`: the speaker (reference and the base it speaks with), the INFO, its quest's and topic's Editor IDs, the response number, the voice type and the path tried (`nvf_play::voice::MissingLine`, #6810). A mod line whose voice archive the player never installed looks the same as a line never recorded, so it is not reported either; the log still says "has no recording in any voice" [design, #6810] |
 | soft lock | the player is held and nothing moves on to let them go: scripts hold the movement controls (or the player is restrained) for 30 s with no story event; a conversation with no line and no choice for 5 s; one response said for 120 s; a menu set under a conversation that never opens (`fnv_game::softlock`, #2365) |
 
 [design, #2403 / file refs: `reports/controls.rs`, `reports/anomaly.rs`]
@@ -429,15 +629,19 @@ are bounded by the caps below.
 POST /v1/session      body: nvf-session/1 JSON (gzip)            → 202 {id}
 POST /v1/crash        multipart: summary JSON + log + dump       → 202 {id}
 POST /v1/report       multipart: form fields + attachments      → 202 {id, ref}
+POST /v1/benchmark    multipart: result.json.gz (§3.4, #5219)   → 202 {id, ref}
 DELETE /v1/install/{install_id}   header X-NVF-Delete-Token      → 202
-GET  /v1/config       → {min_build, sampling, kill: bool, consent_version}
+GET  /v1/config       → {min_build, sampling, kill: bool, consent_version, benchmark: bool}
 ```
 
 - Validation: JSON schema check, size caps per part (summary 64 KiB, log 2 MiB, dump
   4 MiB, screenshot 2 MiB, save 20 MiB, whole request 25 MiB), content types, gzip only.
   Anything else → 400 and the client deletes the pending file (no retry loop).
+  A `413` (a part over its cap) is sent once more at once with the summary alone, and
+  that answer decides (#8617); the run log and the recorder are cut against their
+  compressed caps before they are written to `pending`.
 - Abuse: Workers rate limiting per install ID and per IP (IP used only for the limit,
-  never stored): 20 sessions / 5 hand reports / 5 crashes per install per day. No API
+  never stored): 20 sessions / 50 hand reports / 5 crashes per install per day by default (the dashboard's Settings change them). No API
   keys in the client (they would be public anyway); a build header lets bad builds be
   turned away by `/v1/config`.
 - `DELETE` uses a random token the client makes with the install ID and keeps in the INI
@@ -486,7 +690,11 @@ register the version (build string → commit) through an authenticated admin en
   Access) can see logs, dumps, screenshots and saves. Aggregates may be made public
   later (owner's call).
 - Deletion: "Delete my reports" calls `DELETE /v1/install/{id}`; the Worker removes rows
-  and R2 objects for that install within 7 days and the client then makes new IDs.
+  and R2 objects for that install within 7 days and the client then makes new IDs. Reports
+  not sent yet under the deleted IDs go too: session summaries and kept benchmark results
+  (§3.4; turning reports off deletes kept benchmark results as well). A report
+  not sent yet that cannot be deleted (another program holds it open) or read stays on disk:
+  the row and the log say how many and in which folder.
 - GDPR: lawful basis is consent; the popup is the consent; the install ID is
   pseudonymous; the delete button covers erasure. A save attached by hand can hold a
   character name the player chose: the form says so.
@@ -518,7 +726,8 @@ login, allow-list).
   engine already counts (the stress sampler's phases, the perf overlay, `crash.rs`'s
   place) rather than adding new timing.
 - Sending: at start, after the main menu shows, a background thread sends each file in
-  `reports\pending\` (oldest first, at most 5 per start), moves sent ones to
+  `reports\pending\` (oldest first, at most 5 posts per start: sessions first, then kept
+  benchmark results, §3.4, one budget), moves sent ones to
   `reports\sent\` (last 20 kept for the player to see), drops files older than 14 days.
   HTTP with `ureq` or `reqwest` (blocking, rustls), 10 s timeout, no retries in the same
   run. Offline is normal and silent. **As built** [documented:
@@ -538,7 +747,10 @@ login, allow-list).
   `NVF_REPORTS_ENDPOINT`, never to the project's server. Enforced too: only official
   builds (the release workflow sets `NVF_OFFICIAL_BUILD=1` when it builds) ask and send to
   the project's server; a local build never does, unless it is pointed at a server of its
-  own or `NVF_REPORTS_PRODUCTION=1` is set (the owner's own testing).
+  own or `NVF_REPORTS_PRODUCTION=1` is set (the owner's own testing). One exception: a
+  benchmark result sent by hand (§3.4) may go to the project's server from a local build,
+  marked `build.official: false`, with reports on and never from a developer or test run
+  [owner 2026-12-01, relayed by a contributor].
 - Test aids: `NVF_REPORTS_ENDPOINT` to point at a local `wrangler dev` server; a smoke
   scenario that checks the popup is not shown in a scripted run, that `NVF_REPORTS=0`
   sends nothing, and that a session file is written and is valid `nvf-session/1`.

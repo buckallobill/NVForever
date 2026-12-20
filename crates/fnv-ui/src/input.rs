@@ -129,6 +129,29 @@ pub const CLIP_WINDOW_ON: &str = "_NVFClipWindow";
 /// below it, which the other menus' lists rely on, so a menu marks the exception.
 pub const OUTSIDE_CLIP: &str = "_NVFOutsideClip";
 
+/// The private trait that turns a tile's `clipwindow` on with the window rule: it crops
+/// only tiles under it with a true `clips`, not the unclipped tiles beside them [design: an
+/// engine-written mark, in no game file; Modern Minimap's HUD window has `clipwindow` 1 for
+/// its turned `clips` map pictures and padded unclipped background, `tiles::modern_minimap`].
+pub const CLIP_WINDOW_BY_CLIPS: &str = "_NVFClipWindowByClips";
+
+/// Whether `tile` is a `clipwindow` marked [`CLIP_WINDOW_BY_CLIPS`], so it crops only `clips`
+/// tiles under it (`window_clip`).
+pub fn clips_window_by_clips(tile: &Tile) -> bool {
+    let on = |name: &str| tile.get(name).is_some_and(Value::truthy);
+    on("clipwindow") && on(CLIP_WINDOW_BY_CLIPS)
+}
+
+/// The crop a tile takes from an active ancestor `<clipwindow>` (`window`, that
+/// window's box within the crops above it), joined to the crop it inherits (`clip`):
+/// only a tile with a true `clips` takes it.
+pub fn window_clip<A: Copy>(tile: &Tile, clip: Option<A>, window: Option<A>, intersect: impl Fn(A, A) -> A) -> Option<A> {
+    match window {
+        Some(w) if tile.get("clips").is_some_and(Value::truthy) => Some(clip.map_or(w, |c| intersect(c, w))),
+        _ => clip,
+    }
+}
+
 /// Whether a tile crops its children to its own box, in the drawing (`nvf_play::tiles::layout`)
 /// and under the pointer ([`hit`]) alike: a true `clips` [hypothesis: menu-xml.md §3.1.1], or
 /// a true `clipwindow` in a menu whose model turned it on ([`mark_clip_windows`]).
@@ -178,6 +201,28 @@ pub fn targets(ui: &Ui, t: TileId) -> bool {
     flag(ui, t, "target")
 }
 
+/// The tile a script click (`ClickMenuTile`) acts on: `t` itself when its own `target` is
+/// true, else the nearest `<hotrect>` above it whose `target` is true [documented:
+/// Hotrect, "Hotrect with Target set to 1 will enforce it to its childs even if child
+/// Target is set 0"; ClickMenuTile, "should work with any interactable UI tile"].
+pub fn clickable_target(ui: &Ui, t: TileId) -> Option<TileId> {
+    if !ui.is_live(t) {
+        return None;
+    }
+    if targets(ui, t) {
+        return Some(t);
+    }
+    let mut at = ui.tile(t).parent;
+    while let Some(id) = at {
+        let tile = ui.tile(id);
+        if tile.kind == "hotrect" && targets(ui, id) {
+            return Some(id);
+        }
+        at = tile.parent;
+    }
+    None
+}
+
 /// The tile itself, or the nearest above it, whose own `target` is true.
 fn event_tile(ui: &Ui, t: TileId) -> Option<TileId> {
     let mut at = Some(t);
@@ -197,6 +242,8 @@ struct Place {
     clip: Option<Area>,
     /// The crop without the parent's own window, for a tile marked [`OUTSIDE_CLIP`].
     clip_above: Option<Area>,
+    /// The box of the nearest active ancestor `<clipwindow>` for `<clips>` descendants.
+    window: Option<Area>,
     /// A target hotrect above makes this a target [documented: Hotrect, "Hotrect with
     /// Target set to 1 will enforce it to its childs even if child Target is set 0";
     /// hypothesis: to all below it, not only its children].
@@ -225,17 +272,23 @@ fn place(ui: &Ui, t: TileId, parent: Place, measure: &Measure<'_>) -> Place {
             area.width = num(ui, t, "width", w);
             area.height = num(ui, t, "height", h);
         }
-        area.left -= match tile.get("justify") {
-            Some(Value::Sym(s)) if s == "center" => area.width / 2.0,
-            Some(Value::Sym(s)) if s == "right" => area.width,
+        area.left -= match tile.get("justify").and_then(Value::sym_name).as_deref() {
+            Some("center") => area.width / 2.0,
+            Some("right") => area.width,
             _ => 0.0,
         };
     }
     Place {
         area,
         depth: parent.depth + num(ui, t, "depth", 0.0),
-        clip: if flag(ui, t, OUTSIDE_CLIP) { parent.clip_above } else { parent.clip },
+        clip: window_clip(
+            tile,
+            if flag(ui, t, OUTSIDE_CLIP) { parent.clip_above } else { parent.clip },
+            parent.window,
+            Area::intersect,
+        ),
         clip_above: parent.clip_above,
+        window: parent.window,
         forced: parent.forced,
     }
 }
@@ -301,9 +354,10 @@ fn hit_candidates_in(ui: &Ui, menu: TileId, measure: &Measure<'_>, by_locus: boo
     if !ui.is_live(menu) || !shown(ui, menu) {
         return out;
     }
-    let root = Place { area: Area::default(), depth: 0.0, clip: None, clip_above: None, forced: false };
+    let root = Place { area: Area::default(), depth: 0.0, clip: None, clip_above: None, window: None, forced: false };
     let mut order = 0;
     let mut stack = vec![(menu, root)];
+    let mut child_depths: Vec<(TileId, f64)> = Vec::new();
     while let Some((id, parent)) = stack.pop() {
         let tile = ui.tile(id);
         // A hidden tile hides all below it [documented: Tutorial, `visible`].
@@ -319,16 +373,44 @@ fn hit_candidates_in(ui: &Ui, menu: TileId, measure: &Measure<'_>, by_locus: boo
         let mut below = here;
         below.forced |= own && tile.kind == "hotrect";
         below.clip_above = here.clip;
-        if clips_children(tile) {
+        // Under `by_locus` (StartMenu / Mods pages), mirror `nvf_play::tiles::layout`:
+        // any `<clipwindow> 1` activates `below.window` so descendant `<clips> 1` tiles
+        // opt into the ancestor clipwindow instead of self-clipping their own children
+        // to a collapsed self-rect. Standard non-locus menus keep `clips_children`, unless
+        // marked `CLIP_WINDOW_BY_CLIPS` (`clips_window_by_clips`).
+        if (by_locus && tile.get("clipwindow").is_some_and(Value::truthy)) || clips_window_by_clips(tile) {
+            below.window = Some(here.clip.map_or(here.area, |c| c.intersect(here.area)));
+        }
+        let clip_window_on = tile.get("clipwindow").is_some_and(Value::truthy) && tile.get(CLIP_WINDOW_ON).is_some_and(Value::truthy);
+        let clips_self = if by_locus && parent.window.is_some() { clip_window_on } else { clips_children(tile) };
+        if clips_self {
             below.clip = Some(below.clip.map_or(here.area, |c| c.intersect(here.area)));
         }
         if flag(ui, id, NO_ORIGIN) || (by_locus && !flag(ui, id, "locus")) {
             below.area.left = parent.area.left;
             below.area.top = parent.area.top;
         }
-        let mut children = tile.children.clone();
-        children.sort_by(|&a, &b| num(ui, a, "depth", 0.0).total_cmp(&num(ui, b, "depth", 0.0)));
-        stack.extend(children.into_iter().rev().map(|c| (c, below)));
+        match tile.children.as_slice() {
+            [] => {}
+            &[only] => stack.push((only, below)),
+            children => {
+                child_depths.clear();
+                let mut sorted = true;
+                let mut prev = f64::NEG_INFINITY;
+                for &c in children {
+                    let d = num(ui, c, "depth", 0.0);
+                    if d.total_cmp(&prev).is_lt() {
+                        sorted = false;
+                    }
+                    prev = d;
+                    child_depths.push((c, d));
+                }
+                if !sorted {
+                    child_depths.sort_by(|a, b| a.1.total_cmp(&b.1));
+                }
+                stack.extend(child_depths.iter().rev().map(|&(c, _)| (c, below)));
+            }
+        }
     }
     out
 }
@@ -475,6 +557,48 @@ impl Pointer {
         self.over.filter(|&t| ui.is_live(t))
     }
 
+    /// Whether the current highlight was placed by keyboard/script focus rather than pointer hover
+    /// [design, #6788].
+    pub fn is_keyed(&self) -> bool {
+        self.keyed
+    }
+
+    /// Move `mouseover` focus directly onto `tile` (for example when keyboard or script list
+    /// navigation changes the selected row outside `<xdown>`/`<xup>`). Returns `true` if the
+    /// active tile changed [design: syncing list navigation into `mouseover` focus without
+    /// stealing active pointer hover is gated by callers; hypothesis: `mouseover` and `keyed`
+    /// match `<xdown>`/`<xup>` focus state].
+    pub fn focus_tile(&mut self, ui: &mut Ui, tile: TileId, keyed: bool) -> bool {
+        if !ui.is_live(tile) || self.over == Some(tile) {
+            return false;
+        }
+        if let Some(old) = self.over.filter(|&t| ui.is_live(t)) {
+            ui.set_trait(old, "mouseover", Value::Num(0.0));
+        }
+        ui.set_trait(tile, "mouseover", Value::Num(1.0));
+        self.over = Some(tile);
+        self.keyed = keyed;
+        ui.update();
+        true
+    }
+
+    /// Clear `mouseover` focus (for example when a list selection transitions to an empty side).
+    /// Returns `true` if a live tile lost focus [design, #6788].
+    pub fn clear_focus(&mut self, ui: &mut Ui) -> bool {
+        let Some(old) = self.over.take() else {
+            self.keyed = false;
+            return false;
+        };
+        self.keyed = false;
+        if ui.is_live(old) {
+            ui.set_trait(old, "mouseover", Value::Num(0.0));
+            ui.update();
+            true
+        } else {
+            false
+        }
+    }
+
     /// Whether a step has work left over from the last: `clicked` pulses to end or the
     /// scripts' clicks to report. The engine steps for these even with no menu taking
     /// input, so a script's click lasts one frame and fires its event once [design: the
@@ -496,10 +620,12 @@ impl Pointer {
         }
         let moved = input.at != self.at;
         self.at = input.at;
-        // A key-moved highlight goes when the pointer moves, or when its tile is hidden or
-        // stops being a target (it could then be clicked by a press): the pointer's tile
-        // takes it again [design: the maintainer's review of #957].
-        if moved || self.over.is_some_and(|t| !Self::takes_keys(ui, t)) {
+        // A key-moved highlight goes when the pointer moves, when a physical pointer press
+        // arrives at a cursor position (so clicking blank space or a button re-hit-tests
+        // instead of firing at a keyboard-focused tile behind it [design, #6717, #6788]), or
+        // when its tile is hidden or stops being a target (it could then be clicked by a
+        // press): the pointer's tile takes it again [design: the maintainer's review of #957].
+        if moved || (input.press && input.at.is_some()) || self.over.is_some_and(|t| !Self::takes_keys(ui, t)) {
             self.keyed = false;
         }
         if !self.keyed {
@@ -552,7 +678,7 @@ impl Pointer {
         }
         let more = if by == By::Pointer { self.click_steps.saturating_sub(1) } else { 0 };
         match self.pulsed.iter_mut().find(|p| p.0 == t) {
-            Some(p) => p.1 = more,
+            Some(p) => p.1 = p.1.max(more),
             None => self.pulsed.push((t, more)),
         }
         Click { tile: t, id: ui.tile(t).get("id").map(Value::num), by, stamp: self.stamp }
@@ -600,6 +726,23 @@ impl Pointer {
         ui.is_live(t) && shown(ui, t) && targets(ui, t)
     }
 
+    /// Whether a `_PCButton_<key>` shortcut may pulse `t`: shown and live, and either a
+    /// target (`target != 0`) or a `<hotrect>` that omits an explicit `target` trait
+    /// [observed: The Weapon Mod Menu 1.2 (Nexus mod 44515),
+    /// `menus/prefabs/WMM/WMMTrigger.xml` binds `<_PCButton_E> WMMCancel </_PCButton_E>`
+    /// and `<_PCButton_X> WMMTrigger </_PCButton_X>` to `<hotrect name="WMMTrigger">` and
+    /// `<hotrect name="WMMCancel">` which omit `<target>` entirely; hypothesis; design:
+    /// `<hotrect>` tiles exist solely as clickable hit regions, while non-`<hotrect>`
+    /// (`<image>`/`<text>`) tiles without `<target>` stay rejected pending an original-game
+    /// probe, and disabled tiles with `<target>0</target>` or hidden tiles remain ignored].
+    fn takes_pc_key(ui: &Ui, t: TileId) -> bool {
+        if !ui.is_live(t) || !shown(ui, t) {
+            return false;
+        }
+        let tile = ui.tile(t);
+        targets(ui, t) || (tile.kind == "hotrect" && tile.get("target").is_none())
+    }
+
     /// `_PCButton_<key>` on the menu names the tile the key clicks [observed: the vanilla
     /// menu files, e.g. `_PCButton_E` naming the exit button; documented: the menus' own
     /// key hints, docs/spec-notes/lockpicking.md §2 "E is Exit"]. The name is looked for as
@@ -608,7 +751,7 @@ impl Pointer {
         let Some(name) = ui.tile(menu).get(&pc_button_trait(key)).map(Value::text) else { return };
         let name = name.trim().to_string();
         match ui.resolve(menu, &crate::expr::Src::Named(name.clone())) {
-            Some(t) if t != menu && Self::takes_keys(ui, t) => {
+            Some(t) if t != menu && Self::takes_pc_key(ui, t) => {
                 let c = self.click(ui, t, shift, By::Key(key.to_string()));
                 report.clicks.push(c);
             }
@@ -642,9 +785,12 @@ impl Pointer {
                 report.clicks.push(c);
                 return;
             } else if trait_name.eq_ignore_ascii_case(MOUSEOVER) {
+                let before = self.over;
                 self.highlight(ui, Some(t), report);
                 self.keyed = true;
-                report.over_by_key = report.over.is_some();
+                if self.over != before {
+                    report.over_by_key = true;
+                }
                 return;
             }
             report.unfollowed.push(format!("{name}: ref to {trait_name} not followed"));
@@ -824,6 +970,34 @@ mod tests {
     }
 
     #[test]
+    fn a_window_by_clips_crops_only_its_clips_tiles_under_the_pointer() {
+        let xml = r#"<menu name="M">
+  <hotrect name="Window"><x>100</x><y>100</y><width>200</width><height>100</height><clipwindow>1</clipwindow>
+    <hotrect name="Map"><target>&true;</target><x>-100</x><y>-100</y><width>400</width><height>300</height><clips>1</clips></hotrect>
+    <hotrect name="Pad"><target>&true;</target><x>-20</x><y>-20</y><width>240</width><height>140</height><depth>-1</depth></hotrect>
+  </hotrect></menu>"#;
+        let mut ui = Ui::new();
+        let menu = ui.load_menu(&MemSource::default().with("m.xml", xml), "m.xml").unwrap();
+        ui.update();
+        let window = id(&ui, "M/Window");
+        let (map, pad) = (id(&ui, "M/Window/Map"), id(&ui, "M/Window/Pad"));
+        let under = |ui: &Ui, at| hit(ui, &[menu], at, &no_measure).map(|h| h.tile);
+        // Unmarked: as before, the map takes the pointer past the window.
+        assert_eq!(under(&ui, (50.0, 50.0)), Some(map));
+        ui.set_trait(window, CLIP_WINDOW_BY_CLIPS, Value::Num(1.0));
+        ui.update();
+        assert!(clips_window_by_clips(ui.tile(window)) && !clips_children(ui.tile(window)));
+        // The map (clips) stops at the window; the padding (no clips) stands past it.
+        assert_eq!(under(&ui, (150.0, 150.0)), Some(map));
+        assert_eq!(under(&ui, (50.0, 50.0)), None, "the map is cropped outside the window");
+        assert_eq!(under(&ui, (90.0, 150.0)), Some(pad), "the padding is not");
+        // A file turning the window off turns the crop off with it.
+        ui.set_trait(window, "clipwindow", Value::Num(0.0));
+        ui.update();
+        assert_eq!(under(&ui, (50.0, 50.0)), Some(map));
+    }
+
+    #[test]
     fn clipwindow_is_read_only_when_true_and_marked() {
         // A false `clipwindow` crops nothing and gets no mark.
         let (mut ui, menu) = clip_window("&false;");
@@ -865,7 +1039,7 @@ mod tests {
         let r = p.step(&mut ui, &[menu], &at(120.0, 115.0), &no_measure);
         assert_eq!(r.over, Some((None, Some(ok))));
         assert_eq!(ui.get_float("TestMenu/Main/OkButton/mouseover"), Some(1.0));
-        // The parent rect and the child label get none [hypothesis].
+        // The parent rect and the child label get none (see production `Pointer::step` above).
         assert_eq!(ui.get_float("TestMenu/Main/mouseover"), None);
         assert_eq!(ui.get_float("TestMenu/Main/OkButton/label/mouseover"), None);
         // A still pointer: no change, nothing reported.
@@ -894,7 +1068,7 @@ mod tests {
         assert_eq!(ui.get_float("TestMenu/Main/OkButton/clicked"), Some(1.0));
         ui.update();
         assert_eq!(ui.get_float("TestMenu/Main/OkButton/_times"), Some(1.0));
-        // The next frame, the button still held or not: back to 0 [hypothesis: the press].
+        // The next frame, the button still held or not: back to 0 (see production `Pointer::step` above).
         let r = p.step(&mut ui, &[menu], &at(120.0, 115.0), &no_measure);
         assert!(r.clicks.is_empty());
         assert_eq!(ui.get_float("TestMenu/Main/OkButton/clicked"), Some(0.0));
@@ -986,6 +1160,47 @@ mod tests {
         assert_eq!(r.clicks, [Click { tile: ok, id: Some(1.0), by: By::Key("S".into()), stamp: 0 }]);
     }
 
+    #[test]
+    fn pc_key_pulses_hotrect_without_explicit_target_trait() {
+        let src = crate::MemSource::default().with(
+            "inv.xml",
+            r#"<menu name="InventoryMenu">
+  <_PCButton_X> HotkeyTrigger </_PCButton_X>
+  <_PCButton_D> DisabledTrigger </_PCButton_D>
+  <_PCButton_H> HiddenTrigger </_PCButton_H>
+  <hotrect name="HotkeyTrigger">
+    <_Click> <add src="me()" trait="clicked"/> <max> 0 </max> <min> 1 </min> </_Click>
+  </hotrect>
+  <hotrect name="DisabledTrigger">
+    <target> &false; </target>
+  </hotrect>
+  <hotrect name="HiddenTrigger">
+    <visible> &false; </visible>
+  </hotrect>
+</menu>"#,
+        );
+        let mut ui = Ui::new();
+        let menu = ui.load_menu(&src, "inv.xml").unwrap();
+        let trigger = id(&ui, "InventoryMenu/HotkeyTrigger");
+        let mut p = Pointer::default();
+
+        // A live, visible `<hotrect>` omitting `<target>` receives the `_PCButton_X` click pulse.
+        let r = p.step(&mut ui, &[menu], &Input { keys: vec!["X".into()], ..Input::default() }, &no_measure);
+        assert_eq!(r.clicks, [Click { tile: trigger, id: None, by: By::Key("X".into()), stamp: 0 }]);
+        assert_eq!(ui.get_float("InventoryMenu/HotkeyTrigger/clicked"), Some(1.0));
+        ui.update();
+        assert_eq!(ui.get_float("InventoryMenu/HotkeyTrigger/_Click"), Some(1.0));
+
+        // An explicit `<target>&false;</target>` hotrect remains disabled for `_PCButton_*`.
+        let r = p.step(&mut ui, &[menu], &Input { keys: vec!["D".into()], ..Input::default() }, &no_measure);
+        assert!(r.clicks.is_empty(), "explicit target=0 hotrect must not click: {r:?}");
+        assert_eq!(ui.get_float("InventoryMenu/HotkeyTrigger/clicked"), Some(0.0));
+
+        // A hidden `<hotrect>` omitting `<target>` remains ignored for `_PCButton_*`.
+        let r = p.step(&mut ui, &[menu], &Input { keys: vec!["H".into()], ..Input::default() }, &no_measure);
+        assert!(r.clicks.is_empty(), "hidden hotrect must not click: {r:?}");
+    }
+
     /// A marked tile's children stand from where it stands, not from its place.
     #[test]
     fn a_tile_marked_no_origin_gives_its_children_no_place() {
@@ -1031,10 +1246,17 @@ mod tests {
         assert_eq!(p.step(&mut ui, &[menu], &at(120.0, 115.0), &no_measure).over, None);
         assert_eq!(p.over, Some(cancel));
         // Cancel's xup goes back; then the pointer moving takes the highlight again.
-        p.step(&mut ui, &[menu], &Input { pads: vec!["xup".into()], ..at(120.0, 115.0) }, &no_measure);
+        let r = p.step(&mut ui, &[menu], &Input { pads: vec!["xup".into()], ..at(120.0, 115.0) }, &no_measure);
+        assert!(r.over_by_key);
         assert_eq!(p.over, Some(ok));
-        p.step(&mut ui, &[menu], &at(220.0, 140.0), &no_measure);
+        let r = p.step(&mut ui, &[menu], &at(220.0, 140.0), &no_measure);
+        assert!(!r.over_by_key, "pure pointer highlight move is not a key navigation");
         assert_eq!(p.over, Some(cancel));
+        // A same-frame pointer move from Cancel onto Ok paired with Ok's xdown
+        // navigates Ok -> Cancel by pad, so over_by_key is true.
+        let r = p.step(&mut ui, &[menu], &Input { pads: vec!["xdown".into()], ..at(120.0, 115.0) }, &no_measure);
+        assert_eq!(r.over, Some((Some(cancel), Some(cancel))));
+        assert!(r.over_by_key, "xdown moved Ok -> Cancel after pointer moved Cancel -> Ok");
     }
 
     #[test]
@@ -1088,6 +1310,36 @@ mod tests {
     }
 
     #[test]
+    fn stationary_pointer_press_on_empty_space_never_clicks_keyed_focus() {
+        let (mut ui, menu) = tree();
+        let ok = id(&ui, "TestMenu/Main/OkButton");
+        let cancel = id(&ui, "TestMenu/Main/CancelButton");
+        let blank = at(5.0, 5.0);
+        let mut p = Pointer::default();
+        // Pointer starts on blank space (5, 5), then keyboard focus moves to Cancel.
+        p.step(&mut ui, &[menu], &blank, &no_measure);
+        assert!(p.focus_tile(&mut ui, cancel, true));
+        assert_eq!(p.over, Some(cancel));
+        assert!(p.keyed);
+        // Stationary mouse press on blank space must re-hit-test (5, 5) and click nothing.
+        let r = p.step(&mut ui, &[menu], &Input { press: true, ..blank }, &no_measure);
+        assert!(r.clicks.is_empty(), "blank click must not activate keyed tile: {:?}", r.clicks);
+        assert_eq!(p.over, None);
+        assert!(!p.keyed);
+        // Stationary mouse press while pointer is physically over OkButton clicks OkButton, not keyed Cancel.
+        let over_ok = at(120.0, 115.0);
+        let down = Input { pads: vec!["xdown".into()], ..over_ok.clone() };
+        p.step(&mut ui, &[menu], &over_ok, &no_measure);
+        p.step(&mut ui, &[menu], &down, &no_measure);
+        assert_eq!(p.over, Some(cancel));
+        assert!(p.keyed);
+        let r = p.step(&mut ui, &[menu], &Input { press: true, ..over_ok }, &no_measure);
+        assert_eq!(r.clicks, [Click { tile: ok, id: Some(1.0), by: By::Pointer, stamp: 0 }]);
+        assert_eq!(p.over, Some(ok));
+        assert!(!p.keyed);
+    }
+
+    #[test]
     fn script_clicks_are_reported_at_the_next_step() {
         let (mut ui, menu) = tree();
         let ok = id(&ui, "TestMenu/Main/OkButton");
@@ -1132,6 +1384,16 @@ mod tests {
         assert!(hit(&ui, &[menu], (86.0, 5.0), &measure).is_some());
         assert!(hit(&ui, &[menu], (116.0, 5.0), &measure).is_none());
         assert!(hit(&ui, &[menu], (86.0, 5.0), &no_measure).is_none());
+        // Entity strings written via SetUIString/SetUIStringAlt behave like Value::Sym.
+        let word = ui.find_tile("T/Word").unwrap();
+        ui.set_trait(word, "justify", Value::Str("&right".into()));
+        // 30 wide, right-justified on x 100: 70 to 100.
+        assert!(hit(&ui, &[menu], (71.0, 5.0), &measure).is_some());
+        assert!(hit(&ui, &[menu], (101.0, 5.0), &measure).is_none());
+        ui.set_trait(word, "visible", Value::Str("&false".into()));
+        assert!(hit(&ui, &[menu], (71.0, 5.0), &measure).is_none());
+        ui.set_trait(word, "visible", Value::Str("&true".into()));
+        assert!(hit(&ui, &[menu], (71.0, 5.0), &measure).is_some());
     }
 
     #[test]
@@ -1177,5 +1439,189 @@ mod tests {
         ui.unload_tile(b);
         let r = p.step(&mut ui, &[menu], &Input { at: Some((2.0, 2.0)), press: true, resolved: Some(taken), ..Input::default() }, &no_measure);
         assert!(r.clicks.is_empty());
+    }
+
+    #[test]
+    fn by_locus_clips_descendants_inside_clipwindow_are_hittable_without_self_clipping() {
+        let src = MemSource::default().with(
+            "clip_list.xml",
+            r#"<menu name="StartMenu">
+              <hotrect name="ListWindow">
+                <x>10</x><y>20</y><width>300</width><height>400</height><locus>1</locus><clipwindow>1</clipwindow>
+                <rect name="ListContainer">
+                  <alpha>0</alpha><locus>1</locus>
+                  <hotrect name="ListRow">
+                    <x>10</x><y>0</y><width>260</width><height>36</height><target>1</target><locus>1</locus><clips>1</clips>
+                    <rect name="DropdownList">
+                      <x>0</x><y>36</y><alpha>0</alpha><locus>1</locus>
+                      <hotrect name="DropdownRow">
+                        <x>0</x><y>0</y><width>260</width><height>32</height><target>1</target><locus>1</locus><clips>1</clips>
+                      </hotrect>
+                    </rect>
+                  </hotrect>
+                </rect>
+              </hotrect>
+              <hotrect name="DetailWindow">
+                <x>340</x><y>20</y><width>400</width><height>400</height><locus>1</locus><clipwindow>1</clipwindow>
+                <rect name="DetailContainer">
+                  <alpha>0</alpha><locus>1</locus>
+                  <hotrect name="DetailRow">
+                    <x>10</x><y>10</y><width>0</width><height>30</height><locus>1</locus><clips>1</clips>
+                    <text name="DetailText"><x>0</x><y>0</y><target>1</target><string>Sample Entry</string></text>
+                  </hotrect>
+                </rect>
+              </hotrect>
+            </menu>"#,
+        );
+        let mut ui = Ui::new();
+        let menu = ui.load_menu(&src, "clip_list.xml").unwrap();
+        ui.update();
+        let measure = |_: f64, s: &str, _: Option<f64>| (10.0 * s.len() as f64, 20.0);
+        let candidates = hit_candidates_by_locus(&ui, menu, &measure);
+        let list_row = ui.find_tile("StartMenu/ListWindow/ListContainer/ListRow").unwrap();
+        let dropdown_row = ui.find_tile("StartMenu/ListWindow/ListContainer/ListRow/DropdownList/DropdownRow").unwrap();
+        let detail_text = ui.find_tile("StartMenu/DetailWindow/DetailContainer/DetailRow/DetailText").unwrap();
+
+        // Clicking ListRow inside ListWindow hits ListRow.
+        assert_eq!(top_hit(&ui, &candidates, (50.0, 35.0)).map(|h| h.tile), Some(list_row));
+        // Clicking DropdownRow at y=20+36+10=66 (below ListRow's height=36) must hit DropdownRow,
+        // NOT be clipped out by ListRow's <clips>1</clips>.
+        assert_eq!(top_hit(&ui, &candidates, (50.0, 66.0)).map(|h| h.tile), Some(dropdown_row));
+        // Clicking DetailText inside 0-width DetailRow must hit DetailText, clipped to DetailWindow.
+        assert_eq!(top_hit(&ui, &candidates, (365.0, 38.0)).map(|h| h.under), Some(detail_text));
+        // Outside ListWindow / DetailWindow remains clipped out.
+        assert_eq!(top_hit(&ui, &candidates, (50.0, 450.0)), None);
+        assert_eq!(top_hit(&ui, &candidates, (760.0, 38.0)), None);
+
+        // Standard non-locus hit_candidates keeps existing behavior: unmarked <clipwindow> 1
+        // does not activate ancestor window clipping, so ListRow/DetailRow still self-clip.
+        let standard = hit_candidates(&ui, menu, &measure);
+        assert_eq!(top_hit(&ui, &standard, (50.0, 66.0)), None);
+        assert_eq!(top_hit(&ui, &standard, (365.0, 38.0)), None);
+    }
+
+    #[test]
+    fn focus_tile_moves_mouseover_and_ignores_unchanged_or_dead_tiles() {
+        let src = MemSource::default().with(
+            "focus_tile.xml",
+            r#"<menu name="ListMenu">
+              <id>1002</id>
+              <rect name="RowA"><id>10</id><target>1</target><string>Row A</string></rect>
+              <rect name="RowB"><id>11</id><target>1</target><string>Row B</string></rect>
+            </menu>"#,
+        );
+        let mut ui = Ui::new();
+        ui.load_menu(&src, "focus_tile.xml").unwrap();
+        ui.update();
+        let row_a = ui.find_tile("ListMenu/RowA").unwrap();
+        let row_b = ui.find_tile("ListMenu/RowB").unwrap();
+        let mut ptr = Pointer::default();
+
+        // Focusing RowA sets mouseover=1, records active tile, and sets keyed.
+        assert!(ptr.focus_tile(&mut ui, row_a, true));
+        assert_eq!(ptr.active(&ui), Some(row_a));
+        assert!(ptr.keyed);
+        assert_eq!(ui.tile(row_a).get("mouseover").map(Value::num), Some(1.0));
+
+        // Focusing the already-active tile is a no-op.
+        assert!(!ptr.focus_tile(&mut ui, row_a, false));
+        assert!(ptr.keyed);
+
+        // Moving focus to RowB clears RowA's mouseover and updates keyed.
+        assert!(ptr.focus_tile(&mut ui, row_b, false));
+        assert_eq!(ptr.active(&ui), Some(row_b));
+        assert!(!ptr.keyed);
+        assert_eq!(ui.tile(row_a).get("mouseover").map(Value::num), Some(0.0));
+        assert_eq!(ui.tile(row_b).get("mouseover").map(Value::num), Some(1.0));
+
+        // Focusing a removed (dead) tile returns false and leaves active focus unchanged.
+        ui.unload_tile(row_a);
+        assert!(!ptr.focus_tile(&mut ui, row_a, true));
+        assert_eq!(ptr.active(&ui), Some(row_b));
+    }
+
+    #[test]
+    fn stationary_pointer_press_on_empty_space_never_clicks_focus_tile() {
+        let (mut ui, menu) = tree();
+        let ok = id(&ui, "TestMenu/Main/OkButton");
+        let cancel = id(&ui, "TestMenu/Main/CancelButton");
+        let blank = at(5.0, 5.0);
+        let mut p = Pointer::default();
+        // Pointer starts on blank space (5, 5), then keyboard focus moves to Cancel.
+        p.step(&mut ui, &[menu], &blank, &no_measure);
+        assert!(p.focus_tile(&mut ui, cancel, true));
+        assert_eq!(p.over, Some(cancel));
+        assert!(p.is_keyed());
+        // Stationary mouse press on blank space must re-hit-test (5, 5) and click nothing.
+        let r = p.step(&mut ui, &[menu], &Input { press: true, ..blank }, &no_measure);
+        assert!(r.clicks.is_empty(), "blank click must not activate keyed tile: {:?}", r.clicks);
+        assert_eq!(p.over, None);
+        assert!(!p.is_keyed());
+        // Stationary mouse press while pointer is physically over OkButton clicks OkButton, not keyed Cancel.
+        let over_ok = at(120.0, 115.0);
+        p.step(&mut ui, &[menu], &over_ok, &no_measure);
+        assert!(p.focus_tile(&mut ui, cancel, true));
+        let r = p.step(&mut ui, &[menu], &Input { press: true, ..over_ok }, &no_measure);
+        assert_eq!(r.clicks, [Click { tile: ok, id: Some(1.0), by: By::Pointer, stamp: 0 }]);
+    }
+
+    #[test]
+    fn pointer_and_pc_key_same_tile_preserves_two_step_pulse() {
+        let clicked = |ui: &Ui, path: &str| ui.get_float(path);
+
+        // Same-tile pointer press + _PCButton shortcut preserves the 2-step pointer hold (1, 1, 0)
+        // while keeping both separate click reports.
+        let (mut ui, menu) = tree();
+        let ok = id(&ui, "TestMenu/Main/OkButton");
+        let cancel = id(&ui, "TestMenu/Main/CancelButton");
+        let mut p = Pointer { click_steps: 2, ..Pointer::default() };
+        p.step(&mut ui, &[menu], &at(120.0, 115.0), &no_measure);
+        let r = p.step(&mut ui, &[menu], &Input { press: true, keys: vec!["s".into()], ..at(120.0, 115.0) }, &no_measure);
+        assert_eq!(
+            r.clicks,
+            [
+                Click { tile: ok, id: Some(1.0), by: By::Pointer, stamp: 0 },
+                Click { tile: ok, id: Some(1.0), by: By::Key("s".into()), stamp: 0 },
+            ]
+        );
+        assert_eq!(clicked(&ui, "TestMenu/Main/OkButton/clicked"), Some(1.0));
+        assert!(p.step(&mut ui, &[menu], &at(120.0, 115.0), &no_measure).clicks.is_empty());
+        assert_eq!(clicked(&ui, "TestMenu/Main/OkButton/clicked"), Some(1.0));
+        p.step(&mut ui, &[menu], &at(120.0, 115.0), &no_measure);
+        assert_eq!(clicked(&ui, "TestMenu/Main/OkButton/clicked"), Some(0.0));
+
+        // Pointer-only still holds 1, 1, 0.
+        p.step(&mut ui, &[menu], &Input { press: true, ..at(120.0, 115.0) }, &no_measure);
+        assert_eq!(clicked(&ui, "TestMenu/Main/OkButton/clicked"), Some(1.0));
+        p.step(&mut ui, &[menu], &at(120.0, 115.0), &no_measure);
+        assert_eq!(clicked(&ui, "TestMenu/Main/OkButton/clicked"), Some(1.0));
+        p.step(&mut ui, &[menu], &at(120.0, 115.0), &no_measure);
+        assert_eq!(clicked(&ui, "TestMenu/Main/OkButton/clicked"), Some(0.0));
+
+        // Key-only stays 1, 0, 0.
+        let r = p.step(&mut ui, &[menu], &Input { keys: vec!["s".into()], ..at(10.0, 10.0) }, &no_measure);
+        assert_eq!(r.clicks, [Click { tile: ok, id: Some(1.0), by: By::Key("s".into()), stamp: 0 }]);
+        assert_eq!(clicked(&ui, "TestMenu/Main/OkButton/clicked"), Some(1.0));
+        p.step(&mut ui, &[menu], &at(10.0, 10.0), &no_measure);
+        assert_eq!(clicked(&ui, "TestMenu/Main/OkButton/clicked"), Some(0.0));
+
+        // Different tiles: pointer press on OkButton holds 1, 1, 0; _PCButton_E on CancelButton holds 1, 0, 0.
+        p.step(&mut ui, &[menu], &at(120.0, 115.0), &no_measure);
+        let r = p.step(&mut ui, &[menu], &Input { press: true, keys: vec!["e".into()], ..at(120.0, 115.0) }, &no_measure);
+        assert_eq!(
+            r.clicks,
+            [
+                Click { tile: ok, id: Some(1.0), by: By::Pointer, stamp: 0 },
+                Click { tile: cancel, id: Some(2.0), by: By::Key("e".into()), stamp: 0 },
+            ]
+        );
+        assert_eq!(clicked(&ui, "TestMenu/Main/OkButton/clicked"), Some(1.0));
+        assert_eq!(clicked(&ui, "TestMenu/Main/CancelButton/clicked"), Some(1.0));
+        p.step(&mut ui, &[menu], &at(120.0, 115.0), &no_measure);
+        assert_eq!(clicked(&ui, "TestMenu/Main/OkButton/clicked"), Some(1.0));
+        assert_eq!(clicked(&ui, "TestMenu/Main/CancelButton/clicked"), Some(0.0));
+        p.step(&mut ui, &[menu], &at(120.0, 115.0), &no_measure);
+        assert_eq!(clicked(&ui, "TestMenu/Main/OkButton/clicked"), Some(0.0));
+        assert_eq!(clicked(&ui, "TestMenu/Main/CancelButton/clicked"), Some(0.0));
     }
 }

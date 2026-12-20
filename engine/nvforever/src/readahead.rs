@@ -30,7 +30,7 @@
 use crate::actors::{ActorPose, ActorWorld};
 use crate::world::{Streamer, WorldData};
 use bevy::prelude::*;
-use fnv_world::placed::{base_object, placement};
+use fnv_world::placed::base_object;
 use bevy::tasks::{futures::check_ready, Task};
 use fnv_actor::locomotion::Body;
 use fnv_actor::weapon::AnimType;
@@ -526,7 +526,7 @@ impl ReadAhead {
 /// start enabled: (reference, base, creature).
 fn placed_actors<'a>(world: &WorldData, refs: impl Iterator<Item = &'a u32>) -> CellActors {
     refs.filter_map(|&r| {
-        let p = placement(world.lo, world.schema, r).filter(|p| !p.deleted() && world.enabled(p, 0))?;
+        let p = world.index.placement(world.lo, world.schema, r).filter(|p| !p.deleted() && world.enabled(p, 0))?;
         let b = p.base.and_then(|b| base_object(world.lo, world.schema, b)).filter(|b| matches!(&b.sig, b"NPC_" | b"CREA"))?;
         Some((r, b.form_id, &b.sig == b"CREA"))
     })
@@ -559,13 +559,21 @@ pub fn read_ahead(
     mut parts: ResMut<ActorParts>,
     mut models: ModelCtx,
     time: Res<Time>,
+    pace: Res<crate::stream_pace::StreamPace>,
 ) {
+    // A handoff's new run reads nothing ahead while the old run still holds its game.
+    if !crate::handoff::old_run_gone() {
+        return;
+    }
     let unseen = loading.as_deref().is_some_and(|l| l.unseen_frames());
     if ahead.unseen != unseen {
         ahead.unseen = unseen;
     }
     let Some(aw) = actor_world.as_deref().filter(|_| !ahead.off) else { return };
     let t0 = Instant::now();
+    // Above 60 fps a frame gets the same share of itself (stream_pace.rs).
+    let budget = if unseen { PREPARE_BUDGET } else { pace.time(PREPARE_BUDGET) };
+    let _spending = (!unseen).then(|| pace.spending());
     let ahead = &mut *ahead;
     // [design] #2956 follow-up: each cell's actors are read from the load order's
     // records (placement, base, initial enable state: all fixed for the run) once per
@@ -603,6 +611,7 @@ pub fn read_ahead(
     // Outdoors, once the start's cells are in.
     let centre = streamer.centre.filter(|_| streamer.interior.is_none() && streamer.settled);
     if centre.is_some() && centre != ahead.centre {
+        let _span = info_span!("readahead::list_ring").entered();
         let cells = ring(centre.unwrap_or_default(), streamer.radius);
         let mut listed = HashSet::new();
         for &g in &cells {
@@ -679,11 +688,12 @@ pub fn read_ahead(
     // Through the queue once at most: a part still being read goes to the back.
     let mut ctx = ActorCtx { cache: &mut parts, models: &mut models };
     let mut left = ahead.jobs.len();
-    while left > 0 && t0.elapsed() < PREPARE_BUDGET {
+    while left > 0 && t0.elapsed() < budget {
         left -= 1;
         let Some(job) = ahead.jobs.pop_front() else { break };
         match job {
             Job::Actor { reference, base, creature } => {
+                let _span = info_span!("readahead::plan").entered();
                 let shared = sim.as_deref().map(|s| &s.world);
                 let equipment_world = residents.as_deref().map_or(shared, |r| r.prefetch_world(reference, shared));
                 let Some(mut plan) = actor_plan(aw, equipment_world, reference, base, creature) else { continue };
@@ -692,6 +702,7 @@ pub fn read_ahead(
             Job::Prepare(path, skel) => match ctx.cache.part_state(&path) {
                 PartState::Reading => ahead.jobs.push_back(Job::Prepare(path, skel)),
                 PartState::Read => {
+                    let _span = info_span!("readahead::prepare").entered();
                     ahead.queued.remove(&path);
                     ahead.parts_prepared += 1;
                     if skel {

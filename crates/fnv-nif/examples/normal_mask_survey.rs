@@ -48,14 +48,19 @@ fn dxt3_mean(data: &[u8]) -> f64 {
     sum as f64 / n.max(1) as f64
 }
 
+/// The mean alpha from which a mask is listed as full, for the renderer's full-mask rule
+/// (nvf-assets `texture::FULL_MASK_MEAN`).
+const FULL_SURVEY: f64 = 200.0;
+
 fn main() {
     let mut formats: BTreeMap<&'static str, usize> = BTreeMap::new();
     let mut means: Vec<f64> = Vec::new();
+    let mut full: Vec<(f64, String)> = Vec::new();
     for arc in std::env::args().skip(1) {
         let mut bsa = fnv_bsa::Archive::open(&arc).unwrap();
         let entries: Vec<(String, fnv_bsa::FileRecord)> =
             bsa.entries().map(|e| (e.path(), e.record.clone())).filter(|(p, _)| p.to_ascii_lowercase().ends_with("_n.dds")).collect();
-        for (_path, rec) in entries {
+        for (path, rec) in entries {
             let Ok(data) = bsa.extract(&rec) else { continue };
             let Ok(dds) = Dds::parse(&data) else {
                 *formats.entry("unreadable").or_default() += 1;
@@ -64,11 +69,15 @@ fn main() {
             let format = dds.format;
             *formats.entry(format.name()).or_default() += 1;
             let top = dds.levels[0][0];
-            match format {
-                Format::Dxt5 => means.push(dxt5_mean(top)),
-                Format::Dxt3 => means.push(dxt3_mean(top)),
-                Format::A8R8G8B8 => means.push(top.as_chunks::<4>().0.iter().map(|p| p[3] as f64).sum::<f64>() / (top.len() / 4).max(1) as f64),
-                _ => {}
+            let mean = match format {
+                Format::Dxt5 => dxt5_mean(top),
+                Format::Dxt3 => dxt3_mean(top),
+                Format::A8R8G8B8 => top.as_chunks::<4>().0.iter().map(|p| p[3] as f64).sum::<f64>() / (top.len() / 4).max(1) as f64,
+                _ => continue,
+            };
+            means.push(mean);
+            if mean >= FULL_SURVEY {
+                full.push((mean, path));
             }
         }
     }
@@ -84,4 +93,11 @@ fn main() {
         q(0.1),
         q(0.9)
     );
+    full.sort_by(|a, b| b.0.total_cmp(&a.0));
+    for t in [200.0, 230.0, 240.0, 245.0, 250.0] {
+        println!("mean alpha at least {t}: {} files", full.iter().filter(|(m, _)| *m >= t).count());
+    }
+    for (m, p) in &full {
+        println!("  {m:6.1}  {p}");
+    }
 }

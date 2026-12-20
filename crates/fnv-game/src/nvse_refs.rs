@@ -16,7 +16,7 @@ impl Game<'_> {
     /// picked up (deleted) only with `taken` [documented: GetFirstRef, IncludeTakenRefs].
     pub(crate) fn refs_in_cell(&self, cell: FormId, taken: bool) -> Vec<FormId> {
         let mut out: Vec<FormId> = self.world.placed.by_cell.get(&cell).into_iter().flatten().copied().collect();
-        out.extend(self.world.changed().filter(|(_, s)| s.cell == Some(cell)).map(|(r, _)| r));
+        self.world.changed_in_cell(cell, &mut out);
         out.sort();
         out.dedup();
         out.retain(|&r| self.cell_of(r) == Some(cell) && (taken || !self.world.peek(r).is_some_and(|s| s.deleted())));
@@ -68,20 +68,82 @@ impl Game<'_> {
         let Some(cell) = cell.or(here) else { return Vec::new() };
         let loaded: Vec<FormId> = here.map(|h| self.scan_cells(h, 2)).unwrap_or_default();
         let cells = if depth > 0 { self.scan_cells(cell, depth) } else { vec![cell] };
-        cells
-            .into_iter()
-            .flat_map(|c| {
-                let open = loaded.contains(&c);
-                self.refs_in_cell(c, taken).into_iter().filter(move |&r| open || self.persistent(r))
-            })
-            // The player is not in the walk [observed: nvse-eighth, GetFirstRef 200 in the
-            // player's cell skips the player].
-            .filter(|&r| r != FormId::PLAYER_REF && self.ref_of_type(r, code))
-            .collect()
+        if cells.len() == 1 {
+            let c = cells[0];
+            let open = loaded.contains(&c);
+            return self
+                .refs_in_cell(c, taken)
+                .into_iter()
+                // The player is not in the walk [observed: nvse-eighth, GetFirstRef 200 in the
+                // player's cell skips the player].
+                .filter(|&r| (open || self.persistent(r)) && r != FormId::PLAYER_REF && self.ref_of_type(r, code))
+                .collect();
+        }
+        // Multi-cell walk: query the O(1) incremental `World::changed_in_cell` index per
+        // cell instead of scanning every entry in `World::refs` [design].
+        let mut out = Vec::new();
+        let mut changed_buf = Vec::new();
+        for c in cells {
+            let open = loaded.contains(&c);
+            let mut in_cell: Vec<FormId> = self.world.placed.by_cell.get(&c).into_iter().flatten().copied().collect();
+            changed_buf.clear();
+            self.world.changed_in_cell(c, &mut changed_buf);
+            in_cell.extend_from_slice(&changed_buf);
+            in_cell.sort();
+            in_cell.dedup();
+            in_cell.retain(|&r| self.cell_of(r) == Some(c) && (taken || !self.world.peek(r).is_some_and(|s| s.deleted())));
+            for r in in_cell {
+                if (open || self.persistent(r)) && r != FormId::PLAYER_REF && self.ref_of_type(r, code) {
+                    out.push(r);
+                }
+            }
+        }
+        out
     }
 
     pub(crate) fn persistent(&self, r: FormId) -> bool {
-        r == FormId::PLAYER_REF || self.world.placed.get(r).is_some_and(|p| p.flags & 0x400 != 0 || p.in_persistent_group)
+        if let Some(&on) = self.other.persistent_overrides.get(&r) {
+            return on;
+        }
+        if r == FormId::PLAYER_REF {
+            return true;
+        }
+        self.world.placed.get(r).is_some_and(|p| p.flags & fnv_sim::refs::FLAG_PERSISTENT != 0 || p.in_persistent_group)
+    }
+
+    /// The placed references of `base` that the plugins mark persistent (the flag, or a
+    /// persistent group), before [`Game::persistent`]'s overrides. The placed table is the
+    /// plugins' and never changes in a game, so the index is built once, on the first call
+    /// (again only if the world is rebuilt on another table): a walk of every placed
+    /// reference per call took 41 ms in a 244-plugin load order, and one script asking
+    /// for about 110 bases in a row held a frame 4.6 s [observed: 2026-12-12, the script
+    /// profiler, GetFormRefs].
+    pub(crate) fn persistent_placed_of_base(&mut self, base: FormId) -> &[FormId] {
+        let table = std::ptr::from_ref(self.world.placed) as usize;
+        if self.persistent_by_base.as_ref().is_none_or(|(t, _)| *t != table) {
+            let mut by_base: std::collections::HashMap<FormId, Vec<FormId>> = std::collections::HashMap::new();
+            for (&r, p) in &self.world.placed.refs {
+                if p.flags & fnv_sim::refs::FLAG_PERSISTENT != 0 || p.in_persistent_group {
+                    by_base.entry(p.base).or_default().push(r);
+                }
+            }
+            self.persistent_by_base = Some((table, by_base));
+        }
+        self.persistent_by_base.as_ref().and_then(|(_, m)| m.get(&base)).map_or(&[], Vec::as_slice)
+    }
+
+    /// [`Game::refs_in_cell`] of one base: the cell's references are checked against the
+    /// base first, so only its own pay for the cell and deletion checks.
+    pub(crate) fn refs_of_base_in_cell(&self, cell: FormId, base: FormId) -> Vec<FormId> {
+        let base_of = |r: FormId| crate::functions::base_of(self, r).unwrap_or(r);
+        let mut out: Vec<FormId> = self.world.placed.by_cell.get(&cell).into_iter().flatten().copied().filter(|&r| base_of(r) == base).collect();
+        let mut changed = Vec::new();
+        self.world.changed_in_cell(cell, &mut changed);
+        out.extend(changed.into_iter().filter(|&r| base_of(r) == base));
+        out.sort();
+        out.dedup();
+        out.retain(|&r| self.cell_of(r) == Some(cell) && !self.world.peek(r).is_some_and(|s| s.deleted()));
+        out
     }
 }
 
@@ -144,12 +206,13 @@ pub(crate) fn call(g: &mut Game, name: &str, subject: Option<FormId>, args: &[XV
         "ispersistent" => {
             XVal::Num(f64::from(u8::from(subject.is_some_and(|r| g.persistent(r)))))
         }
-        // [documented: GetOwner] the reference's owner (XOWN): a faction or an NPC; for an
-        // inventory reference, its stack's [observed: nvse-fifth, AddItemOwnership's
-        // pistol gives Doc].
+        // [documented: GetOwner] the reference's own owner (live extra.owner from
+        // SetOwnership/ClearOwnership/SetOwnershipTemp, else the placed record's XOWN): a
+        // faction or an NPC; for an inventory reference, its stack's [observed: nvse-fifth,
+        // AddItemOwnership's pistol gives Doc].
         "getowner" => {
             let stack = subject.and_then(|r| g.temp_item(r)).and_then(|(c, it)| g.world.inventory_mut(c).ok()?.groups().find(|(i, _, _)| *i == it).and_then(|(_, e, _)| e.owner));
-            XVal::Ref(stack.or_else(|| subject.and_then(|r| g.world.placed.get(r)).and_then(|p| p.owner)).map_or(0, |o| o.0))
+            XVal::Ref(stack.or_else(|| subject.and_then(|r| Game::ref_owner_in(&g.world, r))).map_or(0, |o| o.0))
         }
         _ => return None,
     };

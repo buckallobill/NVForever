@@ -50,6 +50,10 @@ pub(crate) const F2I32_FUNCTION: &str = "naga_f2i32";
 pub(crate) const F2U32_FUNCTION: &str = "naga_f2u32";
 pub(crate) const F2I64_FUNCTION: &str = "naga_f2i64";
 pub(crate) const F2U64_FUNCTION: &str = "naga_f2u64";
+// 16-bit integer targets (SHADER_I16; FSR 3.1's FP16
+// accumulate pass), clamped like the others.
+pub(crate) const F2I16_FUNCTION: &str = "naga_f2i16";
+pub(crate) const F2U16_FUNCTION: &str = "naga_f2u16";
 pub(crate) const IMAGE_LOAD_EXTERNAL_FUNCTION: &str = "nagaTextureLoadExternal";
 pub(crate) const IMAGE_SIZE_EXTERNAL_FUNCTION: &str = "nagaTextureDimensionsExternal";
 pub(crate) const IMAGE_SAMPLE_BASE_CLAMP_TO_EDGE_FUNCTION: &str =
@@ -403,6 +407,8 @@ pub(super) struct TypedGlobalVariable<'a> {
     pub handle: Handle<crate::GlobalVariable>,
     pub usage: valid::GlobalUse,
     pub reference: bool,
+    /// The MSL version written (`Options::lang_version`): coherent images need 3.2.
+    pub lang_version: (u8, u8),
 }
 
 struct TypedGlobalVariableParts {
@@ -474,11 +480,29 @@ impl TypedGlobalVariable<'_> {
             }
         };
 
-        let ty = format!(
+        let mut ty = format!(
             "{coherent}{space}{}{ty_name}{}{access}{reference}",
             if space.is_empty() { "" } else { " " },
             if access.is_empty() { "" } else { " " },
         );
+        // A coherent storage image (SPIR-V `Coherent`,
+        // HLSL `globallycoherent`) keeps its writes visible to other threadgroups of the same
+        // dispatch: MSL 3.2's `memory_coherence_device` texture template argument [documented: Metal
+        // Shading Language Specification 3.2, textures' memory coherence]. Earlier MSL versions
+        // have no coherent textures, and writing the image without it would drop the
+        // guarantee silently, so below 3.2 this is an error [design].
+        if var.space == crate::AddressSpace::Handle
+            && var.memory_decorations.contains(crate::MemoryDecorations::COHERENT)
+            && ty.ends_with('>')
+        {
+            if self.lang_version < (3, 2) {
+                return Err(Error::UnsupportedAttribute(
+                    "coherent storage image (memory_coherence_device needs MSL 3.2)".into(),
+                ));
+            }
+            ty.pop();
+            ty.push_str(", metal::memory_coherence::memory_coherence_device>");
+        }
 
         Ok(TypedGlobalVariableParts {
             ty_name: ty,
@@ -2975,6 +2999,8 @@ impl<W: Write> Writer<W> {
                             (crate::ScalarKind::Uint, Some(4)) => F2U32_FUNCTION,
                             (crate::ScalarKind::Sint, Some(8)) => F2I64_FUNCTION,
                             (crate::ScalarKind::Uint, Some(8)) => F2U64_FUNCTION,
+                            (crate::ScalarKind::Sint, Some(2)) => F2I16_FUNCTION,
+                            (crate::ScalarKind::Uint, Some(2)) => F2U16_FUNCTION,
                             _ => unreachable!(),
                         };
                         write!(self.out, "{fun_name}(")?;
@@ -6277,6 +6303,8 @@ template <typename A>
             crate::Scalar::U32 => F2U32_FUNCTION,
             crate::Scalar::I64 => F2I64_FUNCTION,
             crate::Scalar::U64 => F2U64_FUNCTION,
+            crate::Scalar::I16 => F2I16_FUNCTION,
+            crate::Scalar::U16 => F2U16_FUNCTION,
             _ => unreachable!(),
         };
 
@@ -7013,6 +7041,7 @@ template <typename A>
                     handle,
                     usage: fun_info[handle],
                     reference: true,
+                    lang_version: options.lang_version,
                 };
                 let separator =
                     separate(index + 1 != pass_through_globals.len() || needs_buffer_sizes);
@@ -7785,6 +7814,7 @@ template <typename A>
                             handle,
                             usage,
                             reference: true,
+                            lang_version: options.lang_version,
                         };
                         let parts = tyvar.to_parts()?;
                         let mut binding = String::new();
@@ -8083,6 +8113,7 @@ template <typename A>
                         usage,
 
                         reference: false,
+                        lang_version: options.lang_version,
                     };
                     write!(self.out, "{}", back::INDENT)?;
                     tyvar.try_fmt(&mut self.out)?;

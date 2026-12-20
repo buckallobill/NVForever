@@ -98,9 +98,27 @@ at once), `fnv_game` (`Game::image_modifiers`, the three script functions),
 - Between keys the value moves in a straight line; before the first and after the last
   key it holds [hypothesis: xEdit calls the lists interpolators, the curve is not
   documented].
-- **Applying one that is already playing starts it again** (one instance per record)
-  [hypothesis; the game may stack instances. VCG00 applies Addiction01ISFX at stages 27
-  and 30, half a second apart].
+- **Applying one that is already playing stacks another instance in application order**
+  [observed: Fallout: New Vegas 1.4.0.525 + xNVSE 6.4.9, 2026-11-23, GSDocMitchellHouse
+  (`0x00103DF9`), 10 official base masters, clean-room script probes
+  `w1_3656_objectives_unholster_imod` (`imod` twice + `rimod` twice on `WhiteNonAnimated`
+  `0x000C9AFA`; `imod GetHit` `0x00000162` 0.4 s + ~1.5 s wait) and
+  `b3_core_ex_06_on_apply_imod_event` (`ApplyImageSpaceModifier`/`RemoveImageSpaceModifier`
+  on `0x00144C41`) in #3679; and 2026-11-24 with JIP LN 57.30, `w4d_24_active_imods_order`
+  (`tools/capture/nvse/catalogs/wave4d_extenders.json`, #3679): applying non-animatable
+  `0x00054E13`, `0x001736A8`, `0x00054E13` yields `n=3,0=00054E13,1=001736A8,2=00054E13`
+  from `GetActiveIMODs`; no DLL or source consulted: re-applying an active IMAD fires
+  `OnApplyIMOD` with `IsImageSpaceActive == 1` and stacks another instance; a single
+  `RemoveImageSpaceModifier` removes all matching instances and fires `OnRemoveIMOD` once
+  per removed instance (twice for two stacked instances). VCG00 also applies
+  Addiction01ISFX at stages 27 and 30, half a second apart]. Because the probes measured
+  event counts and `GetActiveIMODs` order rather than whether the original blends duplicate
+  instances visually, NVForever keeps each stacked instance (animatable and non-animatable)
+  in `Game::image_modifiers` in exact application order, caps stacked instances per form at
+  `Game::MAX_IMOD_STACK = 64` (evicting the oldest matching entry at capacity so repeated
+  re-applies cannot grow unbounded), and draws **one instance per `IMAD` form** (the most
+  recently applied entry) in `nvforever::imagespace::screen_effect` so unmodded visuals stay
+  unchanged [design]. Empty `GetActiveIMODs` returns `ar_Null` (`-1`), mixed animatable + non-animatable stacks preserve exact counts across `RemoveImageSpaceModifier`, and `IsImageSpaceActive` returns `1` while active and `0` for non-IMAD forms or after removal [observed: 2026-11-25, `GSDocMitchellHouse` (`0x00103DF9`), Fallout: New Vegas 1.4.0.525 + xNVSE 6.4.9 + JIP LN NVSE 57.30 (5730), 10 official base masters, read-only `PrintToConsole` probe `w6d12_22_imod_mixed_anim_nonanim_stack_and_inactive_remove` (`tools/capture/nvse/catalogs/wave6d12_magic_effects_explosions_proj.json`): `sz(n0=-1,n1=3,n2=2,n3=-1)|act(a=1,n1=1,n2=1,ca=0,aAfter=0)`; no DLL or source consulted].
 - **A modifier's time passes with the game outside menus and loading screens,
   conversations included** [hypothesis: `Game::tick` ages modifiers where it advances a
   conversation's lines]. Not known: whether an animated modifier goes on behind a
@@ -193,6 +211,34 @@ VCG01PlayerStrainISFX joins at stage 5 (8.69 s); the fade-in ends at 10.12 s (7.
 after it began; the pack boxes held it meanwhile) and the strain at 18.67 s; then none.
 Until the scripts have started the new game's screen is white [design: the script data
 loads while the room is already drawn].
+
+**After the intro film** (issue #5603, a player report: a skipped film, then "a white room
+with Doc Mitchell popping in"). Stage 90's 3 s timer runs with WhiteISFX and two stacked
+MQ08AllBlackedOutISFX on the screen: the brightness at nothing and the white fade over it,
+so the screen is white, not black, and nothing of the room shows. The original shows the
+same white [observed: layer5-captures.md §10.2, the screen white behind the pack box at
+VCG00 stage 90]. Neither record is animatable, so how long they have been on does not
+matter. Here the intro plays from the main menu before the opening's scripts start, and the
+opening's own PlayBink is passed over (`nvf-play` `intro.rs`), so a film played out and one
+skipped leave the opening in the same state. In the original the film is that PlayBink at
+stage 0, with the game held under it [documented: GECK wiki PlayBink]. That an
+interruptible film ended with Esc leaves the same state as one played out is
+[hypothesis]. The order the two records were applied in changes nothing (`combine`), and
+stage 100's one RemoveImageSpaceModifier takes off both blackout instances, leaving the
+white alone until VCG01 stage 0 replaces it with VCG01FadeInFromBlackISFX in the same
+script run (tests: `fnv_world::image_modifier`
+`the_opening_stays_white_until_vcg01_takes_the_white_off`, fnv-game integration
+`the_opening_keeps_white_and_blackout_until_their_stages_remove_them`). Open: whether Doc
+or the opening's props, enabled with a 2 s fade-in about 1 s before the white starts to
+lift, are seen arriving in the original too (observer check
+5603-opening-props-under-the-white).
+
+A black screen names what holds it (issue #7220): "screen black: held by …" when the
+graded picture goes black (the fade covers it in black, or the brightness is at nothing,
+as MQ08AllBlackedOutISFX's Cinematic Brightness Mult 0 makes it), listing the modifiers on
+the screen, the sleep fade and the death camera's black, else the image space's own
+brightness; again when that changes; "screen black: no longer" when it clears
+(`imagespace.rs` `black_text`).
 
 To look at one modifier: `nvforever ... --imod <Editor ID or 0xFormID>[@seconds]`
 (repeatable). An animated one plays again and again, a second apart; `@seconds` holds it
@@ -309,6 +355,14 @@ the point's distance `z` from the eye along the view, in game units:
   background keeps its edges.
 - Applied with the modifiers' blur (§5.1) where both are on; what is nearer than the
   Pip-Boy's sharp depth stays sharp.
+- The depth is the main passes' own, read after the blended shapes are drawn, not the
+  depth prepass's copy (which holds only the opaque and alpha-tested shapes) [design,
+  #6598]: blended head parts that write depth (beards, brows, the hair-shader shapes of
+  nif.md §6) then count at their own depth, so in a conversation the speaker's whole
+  head stays sharp; in the prepass's copy a beard past the face's outline took the depth
+  of the wall behind it and was blurred with it [observed: player report, Chomps Lewis].
+  Their faintest fragments, below the hair's depth cut, write no depth and blur with what
+  is behind them.
 
 Log line (smoke `imagespace-dof`, `vats-mode-dof`, `dialogue-zoom`): "depth of field: strength
 S, distance D, range R[, focus F][, front][, back][, no sky] (source)" when it changes (source:
@@ -481,15 +535,23 @@ Log lines: `eye adaptation: … modifiers +1.00 EV` when a Target LUM change sta
 ends; `eye adaptation: speed S EV/s (Eye Adapt Speed E)` when the speed changes.
 
 
-## Live nonanimated cinematic trait edits
+## Live nonanimated trait edits
 
 [documented: GECK wiki SetImageSpaceModTrait,
-https://geckwiki.com/index.php/SetImageSpaceModTrait] Traits 37–44 edit the
-cinematic multiply/add pairs; 45–46 edit blur and double vision; 47–50 edit tint RGBA.
+https://geckwiki.com/index.php/SetImageSpaceModTrait] Traits 1–2 edit the radial blur
+centre X/Y; 3–36 edit the 17 HDR/bloom multiply/add pairs (`\x00IAD`..`\x10IAD` /
+`@IAD`..`PIAD`); 37–44 edit the cinematic multiply/add pairs; 45–46 edit blur and double
+vision; 47–50 edit tint RGBA; 51–54 edit fade RGBA (`NAM3`); 55–59 edit radial blur
+strength/ramps (`RNAM`, `SNAM`, `UNAM`, `NAM1`, `NAM2`); 60–62 edit depth of field
+strength/distance/range (`WNAM`, `XNAM`, `YNAM`); 63 edits full-screen motion blur
+strength (`NAM4`).
 
 [design, mapped; engine design choice] For a nonanimatable modifier actually selected
 for the screen or lens, evaluate its ordinary record and then apply the current session's
-assigned values. Follow the existing IMAD getter and decoder: 37–38 are saturation,
+assigned values across traits 1–63 (with a fast exit when no trait overrides exist in the
+session). Follow the existing IMAD getter and decoder: 3–36 map directly to the 17
+`Hdr` multiply/add pairs (`ScreenModifiers::hdr`, feeding eye adaptation, light glow,
+sunlight dimmer, and emissive fog scale), 37–38 are saturation,
 39–40 are contrast average luminance (`0x12`/`0x52` IAD), 41–42 are contrast
 (`0x13`/`0x53` IAD), and 43–44 are brightness [hypothesis: this trait-to-field order
 is the existing getter's, not a capture of the original setter]. Tint RGBA (47–50) are
@@ -509,19 +571,28 @@ contributor playtest in NVForever with that mod (2026-11-18) visually confirmed 
 builds in irradiated water that before this PR the cyan effect persisted, with trait 50
 read as 0–1 alpha the whole screen turned cyan, and with 47–50 all read as 0–255 the tint
 looked correct.
-Leave every unassigned component, other effect, sound, duration and track alone.
+Fade RGB (51–53) divide by 255 like the getter; NAM3 alpha (54) keeps its normalized
+getter units (unobserved).
+Leave every unassigned component, other effect, sound, duration and track alone. `GetImageSpaceModTrait`/`SetImageSpaceModTrait` round-trip trait `0` (`1.00->4.50`) on `TempCloneForm` `IMAD` clones without mutating the original (`orig0=1.00`), while trait `67` stayed `0.00->0.00` and `-1`, `68`, and non-`IMAD` forms read `0.00` [observed: 2026-11-25, `GSDocMitchellHouse` (`0x00103DF9`), Fallout: New Vegas 1.4.0.525 + xNVSE 6.4.9 + JIP LN NVSE 57.30 (5730) + JohnnyGuitarNVSE 528, 10 official base masters, read-only `PrintToConsole` probe `w6d12_20_imod_animatable_and_imad_traits_0_to_67` (`tools/capture/nvse/catalogs/wave6d12_magic_effects_explosions_proj.json`): `anim(conc=1,ftb=1,blk=0,cat=0,ca=0|cl=0->1->0,orig=0)|tr(t0=1.00->4.50,t1=0.50,t67=0.00->0.00,m1=0.00,t68=0.00->0.00,ca=0.00,orig0=1.00)`; no DLL or source consulted].
 [engine design choice] Read only bounded fields of active modifiers; do not clone the
 record cache, mutate the load order or scan unrelated forms each frame. Nonfinite values
-which cannot be represented as finite renderer floats are left off the visual override;
-the existing core setter/getter state and admission policy are unchanged.
+(and finite `f64` values that overflow `f32` to infinity) which cannot be represented as
+finite renderer floats are left off the visual override; the existing core setter/getter
+state and admission policy are unchanged.
 
 [hypothesis] This maps the installed radiation controller's edit/apply/update/
-remove cycle onto the existing grade consumer. Native first-key versus whole-track
-editing for animatable records remains open; this bridge leaves animated
-evaluation unchanged. NAM3 alpha (54) keeps its normalized getter units (unobserved).
+remove cycle (and other nonanimated trait edits) onto the existing grade and HDR
+consumers. Native first-key versus whole-track editing for animatable records remains
+open; this bridge leaves animated evaluation unchanged.
 Existing session-only trait lifetime is preserved, and removal must restore the
 current base/other effects rather than replay a cached grade. Authored fixtures
-must exercise compiled setter calls and getter-to-setter round trips through
-actual ImageSpaceGrade output, warm-cache updates, removal, re-entry, lens
-isolation, missing runtime and fresh restore.
+exercise compiled setter calls and getter-to-setter round trips through
+actual ImageSpaceGrade and ScreenModifiers::hdr output, warm-cache updates, nonfinite
+and f32-overflow guards, removal, re-entry, lens isolation, missing runtime and fresh
+restore.
 No native, GPU or full installed-mod acceptance follows from CPU controls.
+
+## Wave 6D-10 Live Clean-Room ImageSpace Modifier Lifecycle & Trait Baselines
+
+- **`ApplyImageSpaceModifier` / `RemoveImageSpaceModifier` / `IsImageSpaceActive` / `GetActiveIMODs`:** applying `rIm1` (`054E13`) twice plus `rIm2` (`1736A8`) once yields `ar_Size (GetActiveIMODs) == 3` (`dup(a1=1,a2=1,sz=3)`); a single `RemoveImageSpaceModifier rIm1` removes all instances of `rIm1` at once while leaving `rIm2` active (`rem1(a1=0,a2=1,sz=1)`); removing `rIm2` clears the active list (`end(a1=0,sz=-1)`); applying a non-`IMAD` (`Stimpak`) in helper `nvseprobe_s_w6d10_22_badimad.gek` aborted before completion (`badSt=1`) [observed: Fallout: New Vegas 1.4.0.525 (040020D0) + xNVSE 6.4.9 + JIP LN NVSE 57.30 (5730), 2026-11-25, `GSDocMitchellHouse` (`0x00103DF9`), 10 official base masters, read-only console probe `w6d10_22_imod_apply_duplicate_remove_and_is_active` (`tools/capture/nvse/catalogs/wave6d10_world_weather_water_map.json`): `PROBE|w6d10_22_imod_apply_duplicate_remove_and_is_active|pre=0|dup(a1=1,a2=1,sz=3)|rem1(a1=0,a2=1,sz=1)|end(a1=0,sz=-1)|badSt=1`; zero DLL, PDB, or third-party source consulted].
+- **`GetImageSpaceModTrait` / `SetImageSpaceModTrait`:** on `FadeToBlack9sISFX` (`173904`), verified traits `0` (`9.0 -> 12.5`), `1` (`0.50 -> 0.25`), `47` (`255`), `50` (`0 -> 128.0`), `54` (`0.00`), OOB `68` (`0`), and slot `65` where `SetImageSpaceModTrait rIm 65 42.0` wrote `42.0` and read back `2.0` (`65=0.0->2.0`) [observed: Fallout: New Vegas 1.4.0.525 (040020D0) + xNVSE 6.4.9 + JIP LN NVSE 57.30 (5730), 2026-11-25, `GSDocMitchellHouse` (`0x00103DF9`), 10 official base masters, read-only console probe `w6d10_23_imagespace_and_imad_trait_setters_and_clamps` (`tools/capture/nvse/catalogs/wave6d10_world_weather_water_map.json`): `PROBE|w6d10_23_imagespace_and_imad_trait_setters_and_clamps|is(0=0.90->2.75,14=1.00,32=0.00)|is21(53:128=128,300=300,neg=-10,oob=0)|im01(0=9.0->12.5,1=0.50->0.25,47=255)|im50(50=0->128.0,54=0.00,65=0.0->2.0,68=0)`; zero DLL, PDB, or third-party source consulted].

@@ -40,10 +40,27 @@ impl<'a> Game<'a> {
         self.world.set_player_level(self.list_player_level());
     }
 
-    /// The level `r` reads leveled lists at (`fnv_sim::World::level_at`): fixed when its
-    /// cell was loaded, else what it would be fixed at now.
+    /// The encounter zone's current level, once visited (`None` before first entry).
+    /// With `bNoLockEncounterZoneLevels` enabled, a visited zone recomputes its level
+    /// against the current player level (respecting `min_level` and `Match PC Below
+    /// Minimum Level`, including session `SetZoneMinLevel` / `SetZoneFlag` overrides)
+    /// instead of staying frozen at its first-visit level [design: docs/design/tweaks.md].
+    pub fn zone_level(&self, zone: FormId) -> Option<u16> {
+        let locked = self.world.zone_level(zone)?;
+        if self.tweaks.no_lock_encounter_zone_levels {
+            let def = self.world.effective_zone_def(zone).unwrap_or_default();
+            Some(fnv_sim::zones::level_on_entry(&def, self.list_player_level()))
+        } else {
+            Some(locked)
+        }
+    }
+
+    /// The level `r` reads leveled lists at (`fnv_sim::World::level_at_with_zone_lock`):
+    /// fixed when its cell was loaded, else what it would be fixed at now (recomputing a
+    /// zone's level against the current player level when `bNoLockEncounterZoneLevels` is
+    /// enabled).
     pub fn leveled_at(&self, r: FormId) -> LevelAt {
-        self.world.level_at(r, self.list_player_level())
+        self.world.level_at_with_zone_lock(r, self.list_player_level(), !self.tweaks.no_lock_encounter_zone_levels)
     }
 
     /// The reference whose FormID seeds the leveled picks of `r`: itself until
@@ -68,20 +85,53 @@ impl<'a> Game<'a> {
         data.template_source_at_with(base, seed, at, from_template, &|id| self.actor_list_override(id))
     }
 
-    /// The actor base whose name `r` (placed with `base`) is shown by, at its level.
-    pub fn display_base(&self, base: FormId, r: FormId) -> FormId {
-        self.template_source(base, r, |d| d.template_base).map_or(base, |(id, _)| id)
+    /// Like [`Game::template_source`], returning only the resolved FormID so
+    /// runtime-only overlay actors resolve cleanly without requiring a static borrow.
+    pub fn template_source_id(&self, base: FormId, r: FormId, from_template: fn(&ActorDef) -> bool) -> Option<FormId> {
+        self.runtime_template_source_id(base, self.pick_seed(r), self.leveled_at(r), from_template)
     }
 
-    /// Minor actor flags from the same runtime list view as drawing and gameplay.
+    /// Like [`Game::runtime_template_source`], returning only the resolved FormID.
+    pub fn runtime_template_source_id(&self, base: FormId, seed: FormId, at: LevelAt, from_template: fn(&ActorDef) -> bool) -> Option<FormId> {
+        self.data.template_source_id_at_with(base, seed, at, from_template, &|id| self.actor_list_override(id))
+    }
+
+    /// The creature whose own Is Ghost and Invulnerable flags `r` (placed with `base`)
+    /// has, its leveled lists read at its level with its pick seed
+    /// ([`crate::data::GameData::own_flags_source_at_with`]).
+    pub fn own_flags_source(&self, base: FormId, r: FormId) -> Option<(FormId, &'a ActorDef)> {
+        let data: &'a crate::data::GameData = self.data;
+        data.own_flags_source_at_with(base, self.pick_seed(r), self.leveled_at(r), &|id| self.actor_list_override(id))
+    }
+
+    /// The actor base whose name `r` (placed with `base`) is shown by, at its level.
+    pub fn display_base(&self, base: FormId, r: FormId) -> FormId {
+        self.template_source_id(base, r, |d| d.template_base).unwrap_or(base)
+    }
+
+    /// Minor actor flags from the same runtime list view as drawing and gameplay, through
+    /// the "Use Model/Animation" template as [`crate::data::GameData::minor_flags`], with
+    /// the session's SetActorBaseFlags overrides.
     pub fn runtime_minor_flags(&self, base: FormId, seed: FormId, at: LevelAt) -> crate::templates::MinorFlags {
-        self.runtime_template_source(base, seed, at, |d| d.template_base).map_or(Default::default(), |(_, d)| crate::templates::MinorFlags {
-            not_pushable: d.not_pushable,
-            no_head_track: d.no_head_track,
-            no_head: d.no_head,
-            no_right_arm: d.no_right_arm,
-            no_left_arm: d.no_left_arm,
+        use crate::actor_values::acbs;
+        self.data.template_source_resolved_at_with(base, seed, at, |d| d.template_model, &|id| self.actor_list_override(id)).map_or(Default::default(), |(id, d)| {
+            let crea = &d.sig == b"CREA";
+            crate::templates::MinorFlags {
+                not_pushable: self.acbs_flag(id, &d, acbs::NOT_PUSHABLE, |d| d.not_pushable),
+                no_head_track: self.acbs_flag(id, &d, acbs::NO_HEAD_TRACK, |d| d.no_head_track),
+                no_head: crea && self.acbs_flag(id, &d, acbs::NO_HEAD, |d| d.no_head),
+                no_right_arm: crea && self.acbs_flag(id, &d, acbs::NO_RIGHT_ARM, |d| d.no_right_arm),
+                no_left_arm: crea && self.acbs_flag(id, &d, acbs::NO_LEFT_ARM, |d| d.no_left_arm),
+            }
         })
+    }
+
+    /// Whether actor `r` has ACBS Not Pushable (bit 27) as it runs now (its template chain
+    /// at its level, a SetActorBaseFlags change included): nothing pushes it aside, neither
+    /// the player nor other actors [documented: GECK wiki, Animation Tab: "Not Pushable:
+    /// Cannot be pushed by the player, NPCs or other forces"; actor-fields.md §1].
+    pub fn not_pushable(&self, r: FormId) -> bool {
+        crate::functions::base_of(self, r).is_some_and(|base| self.runtime_minor_flags(base, self.pick_seed(r), self.leveled_at(r)).not_pushable)
     }
 
     /// The base form whose voice type `r` (placed with `base`) speaks with: the "Traits"
@@ -97,12 +147,12 @@ impl<'a> Game<'a> {
     /// [`Game::voice_base`] with `r`'s level read from `world`: for callers that hold the
     /// world themselves between frames (the engine, `script::with_world`).
     pub fn voice_base_in(&self, world: &fnv_sim::World, base: FormId, r: FormId) -> FormId {
-        let at = world.level_at(r, self.list_player_level());
+        let at = world.level_at_with_zone_lock(r, self.list_player_level(), !self.tweaks.no_lock_encounter_zone_levels);
         // Seeded as the drawn actor and its carried items are: by the reference until
         // ResurrectActor rolled its picks again, so a resurrected actor speaks with the
         // voice of the entry it now shows.
         let seed = fnv_sim::leveled::roll_seed(r, self.extra.get(&r).map_or(0, |e| e.rolls));
-        self.data.template_source_at_with(base, seed, at, |d| d.template_traits, &|id| self.actor_list_override(id)).map_or(base, |(id, _)| id)
+        self.data.template_source_id_at_with(base, seed, at, |d| d.template_traits, &|id| self.actor_list_override(id)).unwrap_or(base)
     }
 
     /// `cell` comes into the loaded area: its encounter zone gets its level if it has none,
@@ -110,18 +160,19 @@ impl<'a> Game<'a> {
     /// (`fnv_sim::zones`). A placed actor whose carried items come from a leveled pick takes
     /// them from the pick at that level, unless they were rolled already.
     pub(crate) fn fix_cell_levels(&mut self, cell: FormId) {
+        self.world.set_no_lock_encounter_zone_levels(self.tweaks.no_lock_encounter_zone_levels);
         let player_level = self.list_player_level();
         let placed = self.world.placed;
         // A script's zone for the cell or its worldspace first (`nvse_jg5::cell_zone`).
         let mut zones: Vec<FormId> = crate::nvse_jg5::cell_zone(self, cell).into_iter().collect();
         let refs: Vec<FormId> = placed.by_cell.get(&cell).cloned().unwrap_or_default();
         for &r in &refs {
-            zones.extend(placed.get(r).and_then(|p| p.encounter_zone));
+            zones.extend(self.world.ref_own_zone(r));
         }
         for z in zones {
             if let Some(level) = self.world.enter_zone(z, player_level) {
                 self.zone_levels_set += 1;
-                let min_level = self.world.forms.zones.get(&z).map_or(0, |d| d.min_level);
+                let min_level = self.zone(z).map_or(0, |d| d.min_level);
                 self.push_level_news(LevelNews::Zone { zone: z, level, min_level, player_level });
             }
         }
@@ -146,13 +197,13 @@ impl<'a> Game<'a> {
         }
         // Carried items not rolled yet come from the pick at this level.
         if reroll || self.world.peek(r).is_none() {
-            let source = self.template_source(p.base, r, |d| d.template_inventory).map(|(s, _)| s).filter(|&s| s != p.base);
+            let source = self.template_source_id(p.base, r, |d| d.template_inventory).filter(|&s| s != p.base);
             self.world.set_inventory_source(r, source);
         }
         let (base, list) = self.chain_end(p.base, crate::templates::Picks::at(self.pick_seed(r), at));
         if let Some(list) = list {
             let (at_display, _) = self.chain_end(p.base, crate::templates::Picks::new(self.pick_seed(r)));
-            self.push_level_news(LevelNews::Actor { actor: r, list, at, base, at_display, zone: placed.zone_of(r) });
+            self.push_level_news(LevelNews::Actor { actor: r, list, at, base, at_display, zone: self.world.zone_of(r) });
         }
     }
 
@@ -163,7 +214,7 @@ impl<'a> Game<'a> {
         let lists = |id| self.actor_list_override(id);
         let mut id = self.data.actor_base_with(base, &mut picks, &lists);
         for _ in 0..16 {
-            let Some(next) = id.and_then(|i| self.data.actors.get(&i)).and_then(|d| d.template).and_then(|t| self.data.actor_base_with(t, &mut picks, &lists)) else { break };
+            let Some(next) = id.and_then(|i| self.data.runtime_actor(i)).and_then(|d| d.template).and_then(|t| self.data.actor_base_with(t, &mut picks, &lists)) else { break };
             if Some(next) == id {
                 break;
             }
@@ -173,8 +224,9 @@ impl<'a> Game<'a> {
     }
 
     /// `r` is made anew by a cell reset: its level is fixed again at the player's level
-    /// now (its zone's level stays as it was).
+    /// now (its zone's level stays as it was unless `bNoLockEncounterZoneLevels` is on).
     pub(crate) fn refix_level(&mut self, r: FormId) {
+        self.world.set_no_lock_encounter_zone_levels(self.tweaks.no_lock_encounter_zone_levels);
         self.world.unfix_level(r);
         let player_level = self.list_player_level();
         self.fix_ref_level(r, player_level, true);

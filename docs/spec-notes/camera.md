@@ -122,16 +122,79 @@ is not covered: the frames show no weapon.
 - NVForever (on by default, settings page, `--no-true-iron-sights`): the arms rig's
   `Bip01 Translate` is turned about the sighting node so the barrel's axis lies along
   the view and moved so the node lands on the camera node, eased in with the zoom
-  [design]. A lever-action rifle's node is on the receiver, so with it on the eye the
+  [design]. The barrel's axis is always taken from the weapon root (`+X` of the `Weapon`
+  node, matching `Rig::weapon_aim_at`), not from `##SightingNode`'s immediate parent,
+  while the sighting point itself is evaluated along the node's path under `Weapon`
+  [design], so animated intermediate helper nodes above `##SightingNode` move the
+  sighting point without tilting the barrel axis off the weapon root. A lever-action rifle's node is on the receiver, so with it on the eye the
   gripping hand came to the eye's depth (Trail Carbine 0.35 units ahead, Cowboy
   Repeater −1.6; Varmint Rifle 14.8) [observed: the motion trace, 2026-11-17] and the
   right forearm, reaching back past the camera, filled the bottom of the view (the
-  owner's video). The node goes on along the line of sight until the right hand is 12
+  owner's video). The node goes on along the line of sight until the right hand is 3
   units ahead of the eye (`iron_sights::eye_relief`, measured while the gun is only
   held, not while a lever is worked); the sights stay on the eye's line [design].
+  (12 units until 2026-11-30.) Down the sights the arms rig zooms with the view: drawn
+  as at the unzoomed view, the share of the way the sights are up, so the gun is
+  magnified as the world is and the hand and forearm leave the frame [design: the owner,
+  2026-11-30, a screenshot of the original's Cowboy Repeater down its sights, the rear
+  sight ring about two fifths of the view's height with the front post inside, no hand;
+  this section's "both points of view zoom" hypothesis]. Not with a 3D scope.
   Only weapons whose model has the node; the others keep the original aim
   [design: the owner, 2026-10-20, "check its nif for the sight node"]. The crosshair is
   hidden while the sights come up [design: the owner, 2026-10-20]. The switch is on the
   settings page's Gameplay tab.
+- A kNVSE replacement of the down-the-sights clip (a pack's `2hraimis.kf`, made for the
+  original, which has no true iron sights) whose own pose is already down the sights
+  keeps its own distance of the sights
+  from the eye when that is more than the eye relief: the barrel within 1.5° of the view
+  and the sighting node within 0.6 units of the eye's line count in full, past 3° or
+  1.2 units not at all, eased between (`iron_sights::authored_share`, `kept_relief`)
+  [design: #6373; hypothesis: that the packs' clips hold the sights on the eye's line,
+  not checked with their files]. Lined up as the stock clips, the right hand came to
+  3 units ahead of the eye, and the sleeve and hand filled the lower middle of the view
+  with `Rock_SingleShotgun` and `Rock_CaravanShotgun` [observed: player reports
+  R-H5PF2BBV, R-M8GWGC6R]. The stock clips are lined up as before, whatever their pose. Observer check `6373-knvse-pack-aim-down-sights`.
 - Built in `engine/nvforever/src/iron_sights.rs`; smoke scenarios `true-iron-sights`,
   `true-iron-sights-laser`.
+
+## 5. VATS camera shots (CAMS)
+
+**Flags.** The CAMS DATA flags are, by bit [documented: xEdit wbDefinitionsFNV.pas CAMS;
+`fnv_game::camera_paths`]: 0x01 Position Follows Location, 0x02 Rotation Follows Target,
+0x04 Don't Follow Bone, 0x08 First Person Camera, 0x10 No Tracer, 0x20 Start At Time Zero.
+The CameraShot dialog describes each one [documented: GECK wiki CameraShot]:
+
+- **Don't Follow Bone**: the camera stops following the attacker's weapon bone and uses
+  the actor's centre (Bip01) instead. NVForever keeps the shot on the actor's centre and
+  drops the rise to the hit part's bone, while Position Follows Location and Rotation
+  Follows Target still apply [design: #6909; which point the original follows when the
+  flag is clear is not observed].
+- **First Person Camera**: the shot ignores the path's NIF and uses the first-person
+  view.
+- **No Tracer**: bullets seen through the shot have no tracers. NVForever hides the
+  ballistic tracer while such a shot plays [design: #6909].
+- **Start At Time Zero**: the camera animation starts at the beginning of its sequence.
+  Without the flag, NVForever starts at the controller's start time [hypothesis: the
+  page says only what the flag forces].
+
+**Field of view of a shot's model.** A shot's model (`meshes\vatscameras\…`) carries an
+`NiCamera` whose frustum gives a horizontal angle of 2·atan(right / near) [documented:
+nif.xml NiCamera, its frustum fields (`schemas/nif/scene.json` NiCamera); observed:
+`simplefronthitl03.nif` and `snipercamhit01.nif`, right 0.767 at near 1, 75°]
+(`nvf_assets::camera_shot`). NVForever reads that angle like the FOV setting: the
+horizontal angle of a 4:3 view, the vertical angle kept at other aspects ("Hor+", §3)
+[hypothesis: the observed 75° equals the default FOV setting, which §3 measured as 4:3
+horizontal]. It holds the angle to 15–120° [design: #6909].
+
+## 6. Explosion shake: overlapping shakes
+
+An explosion near the player shakes the view for a moment (`nvf-play` `shake`; its
+strength and length are ours [design], the original's not measured). When several shakes
+overlap, the view shakes as hard as the strongest of them is at that moment; they do not
+add up [hypothesis: #9055; observer check 9055-overlapping-explosion-shakes]. Until
+#9055 they added up, capped at twice one full shake. A script that places an explosion
+on every frame then held the view at that cap: Mothership Zeta's ship battle
+(`DLC05BridgeStarSpinSCRIPT`) places `DLC05FF01cartShake` on every frame for 60 s
+[documented: Zeta.esm, the script's source text; observed: player report R-J3Q8V88R].
+With the strongest-one rule the same explosion placed again and again holds one steady
+shake of that explosion's strength.

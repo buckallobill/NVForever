@@ -1,0 +1,867 @@
+{
+ "format": "fnv.capture.steps/1",
+ "name": "itr230",
+ "title": "ITR NVSE 2.3.0 runtime-compiled probes",
+ "start": "Fresh level-one coc GSProspectorSaloonInterior; the settler control moves to Goodsprings. Use a disposable session with a Stimpak and no save writes. The controls change session state.",
+ "steps": [
+  {
+   "query": "ref rP\nref rT\nBegin Function { }\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nSetFunctionValue (GetNVSEVersionFull)\nEnd\n",
+   "label": "itr230.meta.nvse",
+   "field": "value"
+  },
+  {
+   "query": "ref rP\nref rT\nBegin Function { }\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nSetFunctionValue (GetJIPLNVersion)\nEnd\n",
+   "label": "itr230.meta.jip",
+   "field": "value"
+  },
+  {
+   "query": "ref rP\nref rT\nBegin Function { }\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nSetFunctionValue (IsPluginInstalled \"itr-nvse\")\nEnd\n",
+   "label": "itr230.meta.installed",
+   "field": "value"
+  },
+  {
+   "query": "ref rP\nref rT\nBegin Function { }\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nSetFunctionValue (GetPluginVersion \"itr-nvse\")\nEnd\n",
+   "label": "itr230.meta.version",
+   "field": "value"
+  },
+  {
+   "query": "ref rP\nref rT\nBegin Function { }\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nSetFunctionValue (GetCommandOpcode \"SetDismemberedLimbVelocity\")\nEnd\n",
+   "label": "itr230.opcode.SetDismemberedLimbVelocity",
+   "field": "value"
+  },
+  {
+   "query": "ref rP\nref rT\nBegin Function { }\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nSetFunctionValue (GetCommandOpcode \"GetActorCoverState\")\nEnd\n",
+   "label": "itr230.opcode.GetActorCoverState",
+   "field": "value"
+  },
+  {
+   "query": "ref rP\nref rT\nBegin Function { }\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nSetFunctionValue (GetCommandOpcode \"GetActorCoverInfo\")\nEnd\n",
+   "label": "itr230.opcode.GetActorCoverInfo",
+   "field": "value"
+  },
+  {
+   "query": "ref rP\nref rT\nBegin Function { }\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nSetFunctionValue (GetCommandOpcode \"SpawnTempParticle\")\nEnd\n",
+   "label": "itr230.opcode.SpawnTempParticle",
+   "field": "value"
+  },
+  {
+   "query": "ref rP\nref rT\nBegin Function { }\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nSetFunctionValue (GetCommandOpcode \"GetEligiblePerksEx\")\nEnd\n",
+   "label": "itr230.opcode.GetEligiblePerksEx",
+   "field": "value"
+  },
+  {
+   "query": "ref rP\nref rT\nBegin Function { }\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nSetFunctionValue (GetCommandOpcode \"GetCurrentDialogue\")\nEnd\n",
+   "label": "itr230.opcode.GetCurrentDialogue",
+   "field": "value"
+  },
+  {
+   "query": "ref rP\nref rT\nBegin Function { }\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nSetFunctionValue (GetCommandOpcode \"GetLimbGoneType\")\nEnd\n",
+   "label": "itr230.opcode.GetLimbGoneType",
+   "field": "value"
+  },
+  {
+   "query": "ref rP\nref rT\nBegin Function { }\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nSetFunctionValue (GetCommandOpcode \"GetRigidBodyCenterOfMass\")\nEnd\n",
+   "label": "itr230.opcode.GetRigidBodyCenterOfMass",
+   "field": "value"
+  },
+  {
+   "query": "ref rP\nref rT\nBegin Function { }\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nSetFunctionValue (GetCommandOpcode \"SetRigidBodyCenterOfMass\")\nEnd\n",
+   "label": "itr230.opcode.SetRigidBodyCenterOfMass",
+   "field": "value"
+  },
+  {
+   "query": "string_var sLine\nBegin Function { }\nlet sLine := GetCurrentDialogue\nSetFunctionValue (sLine)\nEnd\n",
+   "label": "itr230.dialogue.callerless",
+   "field": "value",
+   "text": true
+  },
+  {
+   "query": "ref rNull\nBegin Function { }\nSetFunctionValue (rNull.GetCurrentDialogue)\nEnd\n",
+   "label": "itr230.dialogue.null",
+   "field": "value",
+   "text": true
+  },
+  {
+   "query": "ref rP\nref rT\nBegin Function { }\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nSetFunctionValue (TypeOf (rP.GetCurrentDialogue))\nEnd\n",
+   "label": "itr230.dialogue.rP",
+   "field": "type",
+   "text": true
+  },
+  {
+   "query": "ref rP\nref rT\nBegin Function { }\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nSetFunctionValue (rP.GetCurrentDialogue)\nEnd\n",
+   "label": "itr230.dialogue.rP",
+   "field": "value",
+   "text": true
+  },
+  {
+   "query": "ref rP\nref rT\nBegin Function { }\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nSetFunctionValue (rP.GetActorCoverState)\nEnd\n",
+   "label": "itr230.cover.rP.GetActorCoverState",
+   "field": "value"
+  },
+  {
+   "query": "ref rP\nref rT\nBegin Function { }\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nSetFunctionValue (rP.GetActorCoverInfo)\nEnd\n",
+   "label": "itr230.cover.rP.GetActorCoverInfo",
+   "field": "value"
+  },
+  {
+   "query": "ref rP\nref rT\narray_var aCover\nBegin Function { }\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nlet aCover := rP.GetActorCoverInfo\nSetFunctionValue (aCover[\"hasCover\"])\nEnd\n",
+   "label": "itr230.cover.rP.GetActorCoverInfo",
+   "field": "hasCover"
+  },
+  {
+   "query": "ref rP\nref rT\narray_var aCover\nBegin Function { }\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nlet aCover := rP.GetActorCoverInfo\nSetFunctionValue (aCover[\"hasProcedure\"])\nEnd\n",
+   "label": "itr230.cover.rP.GetActorCoverInfo",
+   "field": "hasProcedure"
+  },
+  {
+   "query": "ref rP\nref rT\narray_var aCover\nBegin Function { }\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nlet aCover := rP.GetActorCoverInfo\nSetFunctionValue (aCover[\"state\"])\nEnd\n",
+   "label": "itr230.cover.rP.GetActorCoverInfo",
+   "field": "state"
+  },
+  {
+   "query": "ref rP\nref rT\narray_var aCover\nBegin Function { }\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nlet aCover := rP.GetActorCoverInfo\nSetFunctionValue (aCover[\"navmesh\"])\nEnd\n",
+   "label": "itr230.cover.rP.GetActorCoverInfo",
+   "field": "navmesh"
+  },
+  {
+   "query": "ref rP\nref rT\narray_var aCover\nBegin Function { }\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nlet aCover := rP.GetActorCoverInfo\nSetFunctionValue (aCover[\"triangle\"])\nEnd\n",
+   "label": "itr230.cover.rP.GetActorCoverInfo",
+   "field": "triangle"
+  },
+  {
+   "query": "ref rP\nref rT\nBegin Function { }\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nSetFunctionValue (TypeOf (rT.GetCurrentDialogue))\nEnd\n",
+   "label": "itr230.dialogue.rT",
+   "field": "type",
+   "text": true
+  },
+  {
+   "query": "ref rP\nref rT\nBegin Function { }\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nSetFunctionValue (rT.GetCurrentDialogue)\nEnd\n",
+   "label": "itr230.dialogue.rT",
+   "field": "value",
+   "text": true
+  },
+  {
+   "query": "ref rP\nref rT\nBegin Function { }\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nSetFunctionValue (rT.GetActorCoverState)\nEnd\n",
+   "label": "itr230.cover.rT.GetActorCoverState",
+   "field": "value"
+  },
+  {
+   "query": "ref rP\nref rT\nBegin Function { }\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nSetFunctionValue (rT.GetActorCoverInfo)\nEnd\n",
+   "label": "itr230.cover.rT.GetActorCoverInfo",
+   "field": "value"
+  },
+  {
+   "query": "ref rP\nref rT\narray_var aCover\nBegin Function { }\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nlet aCover := rT.GetActorCoverInfo\nSetFunctionValue (aCover[\"hasCover\"])\nEnd\n",
+   "label": "itr230.cover.rT.GetActorCoverInfo",
+   "field": "hasCover"
+  },
+  {
+   "query": "ref rP\nref rT\narray_var aCover\nBegin Function { }\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nlet aCover := rT.GetActorCoverInfo\nSetFunctionValue (aCover[\"hasProcedure\"])\nEnd\n",
+   "label": "itr230.cover.rT.GetActorCoverInfo",
+   "field": "hasProcedure"
+  },
+  {
+   "query": "ref rP\nref rT\narray_var aCover\nBegin Function { }\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nlet aCover := rT.GetActorCoverInfo\nSetFunctionValue (aCover[\"state\"])\nEnd\n",
+   "label": "itr230.cover.rT.GetActorCoverInfo",
+   "field": "state"
+  },
+  {
+   "query": "ref rP\nref rT\narray_var aCover\nBegin Function { }\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nlet aCover := rT.GetActorCoverInfo\nSetFunctionValue (aCover[\"navmesh\"])\nEnd\n",
+   "label": "itr230.cover.rT.GetActorCoverInfo",
+   "field": "navmesh"
+  },
+  {
+   "query": "ref rP\nref rT\narray_var aCover\nBegin Function { }\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nlet aCover := rT.GetActorCoverInfo\nSetFunctionValue (aCover[\"triangle\"])\nEnd\n",
+   "label": "itr230.cover.rT.GetActorCoverInfo",
+   "field": "triangle"
+  },
+  {
+   "query": "array_var aRows\nBegin Function { }\nlet aRows := GetEligiblePerksEx\nSetFunctionValue (ar_Size aRows)\nEnd\n",
+   "label": "itr230.perks.rejected.missing",
+   "field": "value"
+  },
+  {
+   "query": "array_var aRows\nBegin Function { }\nlet aRows := GetEligiblePerksEx PlayerREF\nSetFunctionValue (ar_Size aRows)\nEnd\n",
+   "label": "itr230.perks.rejected.actor",
+   "field": "value"
+  },
+  {
+   "query": "ref rP\nref rT\narray_var aRows\nBegin Function { }\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nlet aRows := GetEligiblePerksEx 0\nSetFunctionValue (ar_Size aRows)\nEnd\n",
+   "label": "itr230.perks.0",
+   "field": "value"
+  },
+  {
+   "query": "ref rP\nref rT\narray_var aRows\narray_var aEntry\nBegin Function { }\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nlet aRows := GetEligiblePerksEx 0 2\nlet aEntry := aRows[0]\nSetFunctionValue (aEntry[\"perk\"])\nEnd\n",
+   "label": "itr230.perks.0.2",
+   "field": "perk"
+  },
+  {
+   "query": "ref rP\nref rT\narray_var aRows\narray_var aEntry\nBegin Function { }\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nlet aRows := GetEligiblePerksEx 0 2\nlet aEntry := aRows[0]\nSetFunctionValue (aEntry[\"name\"])\nEnd\n",
+   "label": "itr230.perks.0.2",
+   "field": "name",
+   "text": true
+  },
+  {
+   "query": "ref rP\nref rT\narray_var aRows\narray_var aEntry\nBegin Function { }\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nlet aRows := GetEligiblePerksEx 0 2\nlet aEntry := aRows[0]\nSetFunctionValue (aEntry[\"status\"])\nEnd\n",
+   "label": "itr230.perks.0.2",
+   "field": "status",
+   "text": true
+  },
+  {
+   "query": "ref rP\nref rT\narray_var aRows\narray_var aEntry\nBegin Function { }\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nlet aRows := GetEligiblePerksEx 0 2\nlet aEntry := aRows[0]\nSetFunctionValue (aEntry[\"eligible\"])\nEnd\n",
+   "label": "itr230.perks.0.2",
+   "field": "eligible"
+  },
+  {
+   "query": "ref rP\nref rT\narray_var aRows\narray_var aEntry\nBegin Function { }\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nlet aRows := GetEligiblePerksEx 0 2\nlet aEntry := aRows[0]\nSetFunctionValue (aEntry[\"ownedRank\"])\nEnd\n",
+   "label": "itr230.perks.0.2",
+   "field": "ownedRank"
+  },
+  {
+   "query": "ref rP\nref rT\narray_var aRows\narray_var aEntry\nBegin Function { }\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nlet aRows := GetEligiblePerksEx 0 2\nlet aEntry := aRows[0]\nSetFunctionValue (aEntry[\"nextRank\"])\nEnd\n",
+   "label": "itr230.perks.0.2",
+   "field": "nextRank"
+  },
+  {
+   "query": "ref rP\nref rT\narray_var aRows\narray_var aEntry\nBegin Function { }\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nlet aRows := GetEligiblePerksEx 0 2\nlet aEntry := aRows[0]\nSetFunctionValue (aEntry[\"maxRank\"])\nEnd\n",
+   "label": "itr230.perks.0.2",
+   "field": "maxRank"
+  },
+  {
+   "query": "ref rP\nref rT\narray_var aRows\narray_var aEntry\nBegin Function { }\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nlet aRows := GetEligiblePerksEx 0 2\nlet aEntry := aRows[0]\nSetFunctionValue (ar_Size (aEntry[\"blockers\"]))\nEnd\n",
+   "label": "itr230.perks.0.2",
+   "field": "blockers"
+  },
+  {
+   "query": "ref rP\nref rT\narray_var aRows\narray_var aEntry\nBegin Function { }\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nlet aRows := GetEligiblePerksEx 0 2\nlet aEntry := aRows[0]\nSetFunctionValue (ar_Size (aEntry[\"indeterminate\"]))\nEnd\n",
+   "label": "itr230.perks.0.2",
+   "field": "indeterminate"
+  },
+  {
+   "query": "ref rP\nref rT\narray_var aRows\nBegin Function { }\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nlet aRows := GetEligiblePerksEx 4\nSetFunctionValue (ar_Size aRows)\nEnd\n",
+   "label": "itr230.perks.4",
+   "field": "value"
+  },
+  {
+   "query": "ref rP\nref rT\narray_var aRows\nBegin Function { }\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nlet aRows := GetEligiblePerksEx 8\nSetFunctionValue (ar_Size aRows)\nEnd\n",
+   "label": "itr230.perks.8",
+   "field": "value"
+  },
+  {
+   "query": "ref rP\nref rT\narray_var aRows\nBegin Function { }\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nlet aRows := GetEligiblePerksEx 16\nSetFunctionValue (ar_Size aRows)\nEnd\n",
+   "label": "itr230.perks.16",
+   "field": "value"
+  },
+  {
+   "query": "int iLevel\nBegin Function { }\nlet iLevel := PlayerREF.GetLevel\nSetFunctionValue (iLevel)\nEnd\n",
+   "label": "itr230.perks.level1",
+   "field": "level"
+  },
+  {
+   "query": "ref rP\nref rT\narray_var aRows\nBegin Function { }\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nlet aRows := GetEligiblePerksEx 256\nSetFunctionValue (ar_Size aRows)\nEnd\n",
+   "label": "itr230.perks.level1",
+   "field": "value"
+  },
+  {
+   "query": "ref rP\nref rT\narray_var aRows\narray_var aEntry\nBegin Function { }\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nlet aRows := GetEligiblePerksEx 256\nlet aEntry := aRows[0]\nSetFunctionValue (aEntry[\"perk\"])\nEnd\n",
+   "label": "itr230.perks.level1",
+   "field": "perk"
+  },
+  {
+   "query": "ref rP\nref rT\narray_var aRows\narray_var aEntry\nBegin Function { }\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nlet aRows := GetEligiblePerksEx 256\nlet aEntry := aRows[0]\nSetFunctionValue (aEntry[\"name\"])\nEnd\n",
+   "label": "itr230.perks.level1",
+   "field": "name",
+   "text": true
+  },
+  {
+   "query": "ref rP\nref rT\narray_var aRows\narray_var aEntry\nBegin Function { }\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nlet aRows := GetEligiblePerksEx 256\nlet aEntry := aRows[0]\nSetFunctionValue (aEntry[\"status\"])\nEnd\n",
+   "label": "itr230.perks.level1",
+   "field": "status",
+   "text": true
+  },
+  {
+   "query": "ref rP\nref rT\narray_var aRows\narray_var aEntry\nBegin Function { }\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nlet aRows := GetEligiblePerksEx 256\nlet aEntry := aRows[0]\nSetFunctionValue (aEntry[\"eligible\"])\nEnd\n",
+   "label": "itr230.perks.level1",
+   "field": "eligible"
+  },
+  {
+   "query": "ref rP\nref rT\narray_var aRows\narray_var aEntry\nBegin Function { }\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nlet aRows := GetEligiblePerksEx 256\nlet aEntry := aRows[0]\nSetFunctionValue (aEntry[\"ownedRank\"])\nEnd\n",
+   "label": "itr230.perks.level1",
+   "field": "ownedRank"
+  },
+  {
+   "query": "ref rP\nref rT\narray_var aRows\narray_var aEntry\nBegin Function { }\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nlet aRows := GetEligiblePerksEx 256\nlet aEntry := aRows[0]\nSetFunctionValue (aEntry[\"nextRank\"])\nEnd\n",
+   "label": "itr230.perks.level1",
+   "field": "nextRank"
+  },
+  {
+   "query": "ref rP\nref rT\narray_var aRows\narray_var aEntry\nBegin Function { }\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nlet aRows := GetEligiblePerksEx 256\nlet aEntry := aRows[0]\nSetFunctionValue (aEntry[\"maxRank\"])\nEnd\n",
+   "label": "itr230.perks.level1",
+   "field": "maxRank"
+  },
+  {
+   "query": "ref rP\nref rT\narray_var aRows\narray_var aEntry\nBegin Function { }\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nlet aRows := GetEligiblePerksEx 256\nlet aEntry := aRows[0]\nSetFunctionValue (ar_Size (aEntry[\"blockers\"]))\nEnd\n",
+   "label": "itr230.perks.level1",
+   "field": "blockers"
+  },
+  {
+   "query": "ref rP\nref rT\narray_var aRows\narray_var aEntry\nBegin Function { }\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nlet aRows := GetEligiblePerksEx 256\nlet aEntry := aRows[0]\nSetFunctionValue (ar_Size (aEntry[\"indeterminate\"]))\nEnd\n",
+   "label": "itr230.perks.level1",
+   "field": "indeterminate"
+  },
+  {
+   "query": "ref rP\nref rT\narray_var aRows\nBegin Function { }\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nlet aRows := GetEligiblePerksEx 0 2\nSetFunctionValue (ar_Size aRows)\nEnd\n",
+   "label": "itr230.perks.0.2",
+   "field": "value"
+  },
+  {
+   "query": "ref rP\nref rT\narray_var aRows\nBegin Function { }\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nlet aRows := GetEligiblePerksEx 0 64\nSetFunctionValue (ar_Size aRows)\nEnd\n",
+   "label": "itr230.perks.0.64",
+   "field": "value"
+  },
+  {
+   "query": "ref rP\nref rT\narray_var aRows\narray_var aEntry\narray_var aBlocks\narray_var aBlock\nBegin Function { }\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nlet aRows := GetEligiblePerksEx 256\nlet aEntry := aRows[0]\nlet aBlocks := aEntry[\"blockers\"]\nlet aBlock := aBlocks[0]\nSetFunctionValue (aBlock[\"argForm\"])\nEnd\n",
+   "label": "itr230.perks.blocker",
+   "field": "argForm"
+  },
+  {
+   "query": "ref rP\nref rT\narray_var aRows\narray_var aEntry\narray_var aBlocks\narray_var aBlock\nBegin Function { }\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nlet aRows := GetEligiblePerksEx 256\nlet aEntry := aRows[0]\nlet aBlocks := aEntry[\"blockers\"]\nlet aBlock := aBlocks[0]\nSetFunctionValue (aBlock[\"argValue\"])\nEnd\n",
+   "label": "itr230.perks.blocker",
+   "field": "argValue"
+  },
+  {
+   "query": "ref rP\nref rT\narray_var aRows\narray_var aEntry\narray_var aBlocks\narray_var aBlock\nBegin Function { }\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nlet aRows := GetEligiblePerksEx 256\nlet aEntry := aRows[0]\nlet aBlocks := aEntry[\"blockers\"]\nlet aBlock := aBlocks[0]\nSetFunctionValue (aBlock[\"comparison\"])\nEnd\n",
+   "label": "itr230.perks.blocker",
+   "field": "comparison",
+   "text": true
+  },
+  {
+   "query": "ref rP\nref rT\narray_var aRows\narray_var aEntry\narray_var aBlocks\narray_var aBlock\nBegin Function { }\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nlet aRows := GetEligiblePerksEx 256\nlet aEntry := aRows[0]\nlet aBlocks := aEntry[\"blockers\"]\nlet aBlock := aBlocks[0]\nSetFunctionValue (aBlock[\"currentValue\"])\nEnd\n",
+   "label": "itr230.perks.blocker",
+   "field": "currentValue"
+  },
+  {
+   "query": "ref rP\nref rT\narray_var aRows\narray_var aEntry\narray_var aBlocks\narray_var aBlock\nBegin Function { }\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nlet aRows := GetEligiblePerksEx 256\nlet aEntry := aRows[0]\nlet aBlocks := aEntry[\"blockers\"]\nlet aBlock := aBlocks[0]\nSetFunctionValue (aBlock[\"function\"])\nEnd\n",
+   "label": "itr230.perks.blocker",
+   "field": "function",
+   "text": true
+  },
+  {
+   "query": "ref rP\nref rT\narray_var aRows\narray_var aEntry\narray_var aBlocks\narray_var aBlock\nBegin Function { }\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nlet aRows := GetEligiblePerksEx 256\nlet aEntry := aRows[0]\nlet aBlocks := aEntry[\"blockers\"]\nlet aBlock := aBlocks[0]\nSetFunctionValue (aBlock[\"kind\"])\nEnd\n",
+   "label": "itr230.perks.blocker",
+   "field": "kind",
+   "text": true
+  },
+  {
+   "query": "ref rP\nref rT\narray_var aRows\narray_var aEntry\narray_var aBlocks\narray_var aBlock\nBegin Function { }\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nlet aRows := GetEligiblePerksEx 256\nlet aEntry := aRows[0]\nlet aBlocks := aEntry[\"blockers\"]\nlet aBlock := aBlocks[0]\nSetFunctionValue (aBlock[\"missingValue\"])\nEnd\n",
+   "label": "itr230.perks.blocker",
+   "field": "missingValue"
+  },
+  {
+   "query": "ref rP\nref rT\narray_var aRows\narray_var aEntry\narray_var aBlocks\narray_var aBlock\nBegin Function { }\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nlet aRows := GetEligiblePerksEx 256\nlet aEntry := aRows[0]\nlet aBlocks := aEntry[\"blockers\"]\nlet aBlock := aBlocks[0]\nSetFunctionValue (aBlock[\"requiredValue\"])\nEnd\n",
+   "label": "itr230.perks.blocker",
+   "field": "requiredValue"
+  },
+  {
+   "query": "ref rP\nref rT\narray_var aRows\narray_var aEntry\narray_var aBlocks\narray_var aBlock\nBegin Function { }\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nlet aRows := GetEligiblePerksEx 256\nlet aEntry := aRows[0]\nlet aBlocks := aEntry[\"blockers\"]\nlet aBlock := aBlocks[0]\nSetFunctionValue (aBlock[\"text\"])\nEnd\n",
+   "label": "itr230.perks.blocker",
+   "field": "text",
+   "text": true
+  },
+  {
+   "console": "player.setlevel 2"
+  },
+  {
+   "frames": 2
+  },
+  {
+   "query": "int iLevel\nBegin Function { }\nlet iLevel := PlayerREF.GetLevel\nSetFunctionValue (iLevel)\nEnd\n",
+   "label": "itr230.perks.level2",
+   "field": "level"
+  },
+  {
+   "query": "ref rP\nref rT\narray_var aRows\nBegin Function { }\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nlet aRows := GetEligiblePerksEx 256\nSetFunctionValue (ar_Size aRows)\nEnd\n",
+   "label": "itr230.perks.256",
+   "field": "value"
+  },
+  {
+   "query": "array_var aRows\nBegin Function { }\nlet aRows := GetEligiblePerksEx 256 1\nSetFunctionValue (ar_Size aRows)\nEnd\n",
+   "label": "itr230.perks.256.1",
+   "field": "value"
+  },
+  {
+   "query": "array_var aRows\nBegin Function { }\nlet aRows := GetEligiblePerksEx 256 2\nSetFunctionValue (ar_Size aRows)\nEnd\n",
+   "label": "itr230.perks.256.2",
+   "field": "value"
+  },
+  {
+   "query": "array_var aRows\nBegin Function { }\nlet aRows := GetEligiblePerksEx 0\nSetFunctionValue (ar_Size aRows)\nEnd\n",
+   "label": "itr230.perks.level2",
+   "field": "value"
+  },
+  {
+   "query": "array_var aRows\nBegin Function { }\nlet aRows := PlayerREF.GetEligiblePerksEx 0\nSetFunctionValue (ar_Size aRows)\nEnd\n",
+   "label": "itr230.perks.player.0",
+   "field": "value"
+  },
+  {
+   "query": "ref rP\nref rT\narray_var aRows\nBegin Function { }\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nlet aRows := rT.GetEligiblePerksEx 0\nSetFunctionValue (ar_Size aRows)\nEnd\n",
+   "label": "itr230.perks.rT.0",
+   "field": "value"
+  },
+  {
+   "query": "ref rP\nref rT\narray_var aRows\nBegin Function { }\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nlet aRows := rT.GetEligiblePerksEx 256\nSetFunctionValue (ar_Size aRows)\nEnd\n",
+   "label": "itr230.perks.rT.256",
+   "field": "value"
+  },
+  {
+   "console": "player.AddPerk 0010F09E"
+  },
+  {
+   "query": "array_var aRows\nBegin Function { }\nlet aRows := GetEligiblePerksEx 0\nSetFunctionValue (ar_Size aRows)\nEnd\n",
+   "label": "itr230.perks.owned.0",
+   "field": "value"
+  },
+  {
+   "query": "array_var aRows\nBegin Function { }\nlet aRows := GetEligiblePerksEx 8\nSetFunctionValue (ar_Size aRows)\nEnd\n",
+   "label": "itr230.perks.owned.8",
+   "field": "value"
+  },
+  {
+   "query": "array_var aRows\nBegin Function { }\nlet aRows := GetEligiblePerksEx 256\nSetFunctionValue (ar_Size aRows)\nEnd\n",
+   "label": "itr230.perks.owned.256",
+   "field": "value"
+  },
+  {
+   "console": "player.RemovePerk 0010F09E"
+  },
+  {
+   "query": "ref rP\nref rT\nBegin Function { }\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nSetFunctionValue (rP.GetLimbGoneType 0)\nEnd\n",
+   "label": "itr230.limb.rP.0",
+   "field": "value"
+  },
+  {
+   "query": "ref rP\nref rT\nBegin Function { }\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nSetFunctionValue (rP.GetLimbGoneType 1)\nEnd\n",
+   "label": "itr230.limb.rP.1",
+   "field": "value"
+  },
+  {
+   "query": "ref rP\nref rT\nBegin Function { }\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nSetFunctionValue (rP.GetLimbGoneType 2)\nEnd\n",
+   "label": "itr230.limb.rP.2",
+   "field": "value"
+  },
+  {
+   "query": "ref rP\nref rT\nBegin Function { }\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nSetFunctionValue (rP.GetLimbGoneType -1)\nEnd\n",
+   "label": "itr230.limb.rP.-1",
+   "field": "value"
+  },
+  {
+   "query": "ref rP\nref rT\nBegin Function { }\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nSetFunctionValue (rP.GetLimbGoneType 99)\nEnd\n",
+   "label": "itr230.limb.rP.99",
+   "field": "value"
+  },
+  {
+   "query": "ref rP\nref rT\nBegin Function { }\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nSetFunctionValue (rT.GetLimbGoneType 0)\nEnd\n",
+   "label": "itr230.limb.rT.0",
+   "field": "value"
+  },
+  {
+   "query": "ref rP\nref rT\nBegin Function { }\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nSetFunctionValue (rT.GetLimbGoneType 1)\nEnd\n",
+   "label": "itr230.limb.rT.1",
+   "field": "value"
+  },
+  {
+   "query": "ref rP\nref rT\nBegin Function { }\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nSetFunctionValue (rT.GetLimbGoneType 2)\nEnd\n",
+   "label": "itr230.limb.rT.2",
+   "field": "value"
+  },
+  {
+   "query": "ref rP\nref rT\nBegin Function { }\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nSetFunctionValue (rT.GetLimbGoneType -1)\nEnd\n",
+   "label": "itr230.limb.rT.-1",
+   "field": "value"
+  },
+  {
+   "query": "ref rP\nref rT\nBegin Function { }\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nSetFunctionValue (rT.GetLimbGoneType 99)\nEnd\n",
+   "label": "itr230.limb.rT.99",
+   "field": "value"
+  },
+  {
+   "query": "ref rP\nref rT\nBegin Function { }\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nSetFunctionValue (rT.SetDismemberedLimbVelocity 0 10 20 30)\nEnd\n",
+   "label": "itr230.limb.intact.velocity",
+   "field": "value"
+  },
+  {
+   "query": "ref rP\nref rT\nBegin Function { }\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nSetEventHandler \"ITR:OnEffectApplied\" (Begin Function {ref rTarget, ref rParent, int iIndex, ref rCaster}\nif rParent == GetFormFromMod \"FalloutNV.esm\" \"15169\"\n  PlayerREF.AuxVarSetFlt \"*nvf230OnEffectAppliedIndex\" iIndex -1\n  PlayerREF.AuxVarSetRef \"*nvf230OnEffectAppliedTarget\" rTarget -1\n  PlayerREF.AuxVarSetRef \"*nvf230OnEffectAppliedParent\" rParent -1\n  PlayerREF.AuxVarSetRef \"*nvf230OnEffectAppliedCaster\" rCaster -1\nendif\nEnd)\nSetFunctionValue (1)\nEnd\n",
+   "label": "itr230.effect.OnEffectApplied.register",
+   "field": "value"
+  },
+  {
+   "query": "ref rP\nref rT\nBegin Function { }\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nSetEventHandler \"ITR:OnEffectRemoved\" (Begin Function {ref rTarget, ref rParent, int iIndex, ref rCaster}\nif rParent == GetFormFromMod \"FalloutNV.esm\" \"15169\"\n  PlayerREF.AuxVarSetFlt \"*nvf230OnEffectRemovedIndex\" iIndex -1\n  PlayerREF.AuxVarSetRef \"*nvf230OnEffectRemovedTarget\" rTarget -1\n  PlayerREF.AuxVarSetRef \"*nvf230OnEffectRemovedParent\" rParent -1\n  PlayerREF.AuxVarSetRef \"*nvf230OnEffectRemovedCaster\" rCaster -1\nendif\nEnd)\nSetFunctionValue (1)\nEnd\n",
+   "label": "itr230.effect.OnEffectRemoved.register",
+   "field": "value"
+  },
+  {
+   "console": "player.equipitem 15169"
+  },
+  {
+   "frames": 5
+  },
+  {
+   "query": "ref rP\nref rT\nBegin Function { }\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nSetFunctionValue (rP.AuxVarSize \"*nvf230OnEffectRemovedIndex\")\nEnd\n",
+   "label": "itr230.effect.OnEffectRemoved",
+   "field": "count_before_dispel"
+  },
+  {
+   "query": "ref rP\nref rT\nBegin Function { }\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nSetFunctionValue (rP.AuxVarSize \"*nvf230OnEffectAppliedIndex\")\nEnd\n",
+   "label": "itr230.effect.OnEffectApplied",
+   "field": "count"
+  },
+  {
+   "query": "ref rP\nref rT\nBegin Function { }\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nSetFunctionValue (rP.AuxVarGetFlt \"*nvf230OnEffectAppliedIndex\" 0)\nEnd\n",
+   "label": "itr230.effect.OnEffectApplied.0",
+   "field": "index"
+  },
+  {
+   "query": "ref rP\nref rT\nBegin Function { }\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nSetFunctionValue (rP.AuxVarGetRef \"*nvf230OnEffectAppliedTarget\" 0)\nEnd\n",
+   "label": "itr230.effect.OnEffectApplied.0",
+   "field": "target"
+  },
+  {
+   "query": "ref rP\nref rT\nBegin Function { }\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nSetFunctionValue (rP.AuxVarGetRef \"*nvf230OnEffectAppliedParent\" 0)\nEnd\n",
+   "label": "itr230.effect.OnEffectApplied.0",
+   "field": "parent"
+  },
+  {
+   "query": "ref rP\nref rT\nBegin Function { }\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nSetFunctionValue (rP.AuxVarGetRef \"*nvf230OnEffectAppliedCaster\" 0)\nEnd\n",
+   "label": "itr230.effect.OnEffectApplied.0",
+   "field": "caster"
+  },
+  {
+   "query": "ref rP\nref rT\nBegin Function { }\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nSetFunctionValue (rP.AuxVarGetFlt \"*nvf230OnEffectAppliedIndex\" 1)\nEnd\n",
+   "label": "itr230.effect.OnEffectApplied.1",
+   "field": "index"
+  },
+  {
+   "query": "ref rP\nref rT\nBegin Function { }\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nSetFunctionValue (rP.AuxVarGetRef \"*nvf230OnEffectAppliedTarget\" 1)\nEnd\n",
+   "label": "itr230.effect.OnEffectApplied.1",
+   "field": "target"
+  },
+  {
+   "query": "ref rP\nref rT\nBegin Function { }\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nSetFunctionValue (rP.AuxVarGetRef \"*nvf230OnEffectAppliedParent\" 1)\nEnd\n",
+   "label": "itr230.effect.OnEffectApplied.1",
+   "field": "parent"
+  },
+  {
+   "query": "ref rP\nref rT\nBegin Function { }\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nSetFunctionValue (rP.AuxVarGetRef \"*nvf230OnEffectAppliedCaster\" 1)\nEnd\n",
+   "label": "itr230.effect.OnEffectApplied.1",
+   "field": "caster"
+  },
+  {
+   "query": "ref rP\nref rT\nBegin Function { }\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nSetFunctionValue (rP.AuxVarGetFlt \"*nvf230OnEffectAppliedIndex\" 2)\nEnd\n",
+   "label": "itr230.effect.OnEffectApplied.2",
+   "field": "index"
+  },
+  {
+   "query": "ref rP\nref rT\nBegin Function { }\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nSetFunctionValue (rP.AuxVarGetRef \"*nvf230OnEffectAppliedTarget\" 2)\nEnd\n",
+   "label": "itr230.effect.OnEffectApplied.2",
+   "field": "target"
+  },
+  {
+   "query": "ref rP\nref rT\nBegin Function { }\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nSetFunctionValue (rP.AuxVarGetRef \"*nvf230OnEffectAppliedParent\" 2)\nEnd\n",
+   "label": "itr230.effect.OnEffectApplied.2",
+   "field": "parent"
+  },
+  {
+   "query": "ref rP\nref rT\nBegin Function { }\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nSetFunctionValue (rP.AuxVarGetRef \"*nvf230OnEffectAppliedCaster\" 2)\nEnd\n",
+   "label": "itr230.effect.OnEffectApplied.2",
+   "field": "caster"
+  },
+  {
+   "query": "ref rP\nref rT\nBegin Function { }\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nSetFunctionValue (rP.AuxVarGetFlt \"*nvf230OnEffectAppliedIndex\" 3)\nEnd\n",
+   "label": "itr230.effect.OnEffectApplied.3",
+   "field": "index"
+  },
+  {
+   "query": "ref rP\nref rT\nBegin Function { }\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nSetFunctionValue (rP.AuxVarGetRef \"*nvf230OnEffectAppliedTarget\" 3)\nEnd\n",
+   "label": "itr230.effect.OnEffectApplied.3",
+   "field": "target"
+  },
+  {
+   "query": "ref rP\nref rT\nBegin Function { }\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nSetFunctionValue (rP.AuxVarGetRef \"*nvf230OnEffectAppliedParent\" 3)\nEnd\n",
+   "label": "itr230.effect.OnEffectApplied.3",
+   "field": "parent"
+  },
+  {
+   "query": "ref rP\nref rT\nBegin Function { }\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nSetFunctionValue (rP.AuxVarGetRef \"*nvf230OnEffectAppliedCaster\" 3)\nEnd\n",
+   "label": "itr230.effect.OnEffectApplied.3",
+   "field": "caster"
+  },
+  {
+   "console": "player.dispelallspells"
+  },
+  {
+   "frames": 1
+  },
+  {
+   "query": "ref rP\nref rT\nBegin Function { }\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nSetFunctionValue (rP.AuxVarSize \"*nvf230OnEffectRemovedIndex\")\nEnd\n",
+   "label": "itr230.effect.OnEffectRemoved",
+   "field": "count_after_dispel"
+  },
+  {
+   "query": "ref rP\nref rT\nBegin Function { }\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nSetFunctionValue (rP.AuxVarGetFlt \"*nvf230OnEffectRemovedIndex\" 0)\nEnd\n",
+   "label": "itr230.effect.OnEffectRemoved.0",
+   "field": "index"
+  },
+  {
+   "query": "ref rP\nref rT\nBegin Function { }\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nSetFunctionValue (rP.AuxVarGetRef \"*nvf230OnEffectRemovedTarget\" 0)\nEnd\n",
+   "label": "itr230.effect.OnEffectRemoved.0",
+   "field": "target"
+  },
+  {
+   "query": "ref rP\nref rT\nBegin Function { }\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nSetFunctionValue (rP.AuxVarGetRef \"*nvf230OnEffectRemovedParent\" 0)\nEnd\n",
+   "label": "itr230.effect.OnEffectRemoved.0",
+   "field": "parent"
+  },
+  {
+   "query": "ref rP\nref rT\nBegin Function { }\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nSetFunctionValue (rP.AuxVarGetRef \"*nvf230OnEffectRemovedCaster\" 0)\nEnd\n",
+   "label": "itr230.effect.OnEffectRemoved.0",
+   "field": "caster"
+  },
+  {
+   "query": "ref rP\nref rT\nBegin Function { }\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nSetFunctionValue (rP.AuxVarGetFlt \"*nvf230OnEffectRemovedIndex\" 1)\nEnd\n",
+   "label": "itr230.effect.OnEffectRemoved.1",
+   "field": "index"
+  },
+  {
+   "query": "ref rP\nref rT\nBegin Function { }\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nSetFunctionValue (rP.AuxVarGetRef \"*nvf230OnEffectRemovedTarget\" 1)\nEnd\n",
+   "label": "itr230.effect.OnEffectRemoved.1",
+   "field": "target"
+  },
+  {
+   "query": "ref rP\nref rT\nBegin Function { }\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nSetFunctionValue (rP.AuxVarGetRef \"*nvf230OnEffectRemovedParent\" 1)\nEnd\n",
+   "label": "itr230.effect.OnEffectRemoved.1",
+   "field": "parent"
+  },
+  {
+   "query": "ref rP\nref rT\nBegin Function { }\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nSetFunctionValue (rP.AuxVarGetRef \"*nvf230OnEffectRemovedCaster\" 1)\nEnd\n",
+   "label": "itr230.effect.OnEffectRemoved.1",
+   "field": "caster"
+  },
+  {
+   "query": "ref rP\nref rT\nBegin Function { }\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nSetEventHandler \"ITR:OnConsoleCommand\" (Begin Function { }\nPlayerREF.AuxVarSetFlt \"*nvf230OnConsoleCommand\" ((PlayerREF.AuxVarGetFlt \"*nvf230OnConsoleCommand\") + 1)\nEnd)\nSetFunctionValue (1)\nEnd\n",
+   "label": "itr230.counter.OnConsoleCommand.register",
+   "field": "value"
+  },
+  {
+   "query": "ref rP\nref rT\nBegin Function { }\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nSetFunctionValue (rP.AuxVarGetFlt \"*nvf230OnConsoleCommand\")\nEnd\n",
+   "label": "itr230.counter.OnConsoleCommand",
+   "field": "before"
+  },
+  {
+   "console": "GetGameSetting fJumpHeightMin"
+  },
+  {
+   "frames": 1
+  },
+  {
+   "query": "ref rP\nref rT\nBegin Function { }\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nSetFunctionValue (rP.AuxVarGetFlt \"*nvf230OnConsoleCommand\")\nEnd\n",
+   "label": "itr230.counter.OnConsoleCommand",
+   "field": "after"
+  },
+  {
+   "query": "ref rP\nref rT\nBegin Function { }\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nSetEventHandler \"ITR:OnCornerMessage\" (Begin Function { }\nPlayerREF.AuxVarSetFlt \"*nvf230OnCornerMessage\" ((PlayerREF.AuxVarGetFlt \"*nvf230OnCornerMessage\") + 1)\nEnd)\nSetFunctionValue (1)\nEnd\n",
+   "label": "itr230.counter.OnCornerMessage.register",
+   "field": "value"
+  },
+  {
+   "query": "ref rP\nref rT\nBegin Function { }\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nSetFunctionValue (rP.AuxVarGetFlt \"*nvf230OnCornerMessage\")\nEnd\n",
+   "label": "itr230.counter.OnCornerMessage",
+   "field": "before"
+  },
+  {
+   "console": "MessageEx \"ITR probe\""
+  },
+  {
+   "frames": 1
+  },
+  {
+   "query": "ref rP\nref rT\nBegin Function { }\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nSetFunctionValue (rP.AuxVarGetFlt \"*nvf230OnCornerMessage\")\nEnd\n",
+   "label": "itr230.counter.OnCornerMessage",
+   "field": "after"
+  },
+  {
+   "query": "ref rP\nref rT\nBegin Function { }\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nSetFunctionValue (SetEventHandler \"ITR:OnEffectApplied\" (Begin Function { }\nEnd))\nEnd\n",
+   "label": "itr230.register.ITR:OnEffectApplied",
+   "field": "value"
+  },
+  {
+   "query": "ref rP\nref rT\nBegin Function { }\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nSetFunctionValue (SetEventHandler \"ITR:OnEffectRemoved\" (Begin Function { }\nEnd))\nEnd\n",
+   "label": "itr230.register.ITR:OnEffectRemoved",
+   "field": "value"
+  },
+  {
+   "query": "ref rP\nref rT\nBegin Function { }\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nSetFunctionValue (SetEventHandler \"ITR:OnEntryPoint\" (Begin Function { }\nEnd))\nEnd\n",
+   "label": "itr230.register.ITR:OnEntryPoint",
+   "field": "value"
+  },
+  {
+   "query": "ref rP\nref rT\nBegin Function { }\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nSetFunctionValue (SetEventHandler \"ITR:OnDialogueText\" (Begin Function { }\nEnd))\nEnd\n",
+   "label": "itr230.register.ITR:OnDialogueText",
+   "field": "value"
+  },
+  {
+   "query": "ref rP\nref rT\nBegin Function { }\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nSetFunctionValue (SetEventHandler \"ITR:OnConsoleOpen\" (Begin Function { }\nEnd))\nEnd\n",
+   "label": "itr230.register.ITR:OnConsoleOpen",
+   "field": "value"
+  },
+  {
+   "query": "ref rP\nref rT\nBegin Function { }\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nSetFunctionValue (SetEventHandler \"ITR:OnConsoleClose\" (Begin Function { }\nEnd))\nEnd\n",
+   "label": "itr230.register.ITR:OnConsoleClose",
+   "field": "value"
+  },
+  {
+   "query": "ref rP\nref rT\nBegin Function { }\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nSetFunctionValue (SetEventHandler \"ITR:OnConsoleCommand\" (Begin Function { }\nEnd))\nEnd\n",
+   "label": "itr230.register.ITR:OnConsoleCommand",
+   "field": "value"
+  },
+  {
+   "query": "ref rP\nref rT\nBegin Function { }\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nSetFunctionValue (SetEventHandler \"ITR:OnVATSEnter\" (Begin Function { }\nEnd))\nEnd\n",
+   "label": "itr230.register.ITR:OnVATSEnter",
+   "field": "value"
+  },
+  {
+   "query": "ref rP\nref rT\nBegin Function { }\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nSetFunctionValue (SetEventHandler \"ITR:OnVATSLeave\" (Begin Function { }\nEnd))\nEnd\n",
+   "label": "itr230.register.ITR:OnVATSLeave",
+   "field": "value"
+  },
+  {
+   "query": "ref rP\nref rT\nBegin Function { }\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nSetFunctionValue (SetEventHandler \"ITR:OnKillCamStart\" (Begin Function { }\nEnd))\nEnd\n",
+   "label": "itr230.register.ITR:OnKillCamStart",
+   "field": "value"
+  },
+  {
+   "query": "ref rP\nref rT\nBegin Function { }\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nSetFunctionValue (SetEventHandler \"ITR:OnKillCamEnd\" (Begin Function { }\nEnd))\nEnd\n",
+   "label": "itr230.register.ITR:OnKillCamEnd",
+   "field": "value"
+  },
+  {
+   "query": "ref rP\nref rT\nBegin Function { }\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nSetFunctionValue (SetEventHandler \"ITR:OnCasinoBan\" (Begin Function { }\nEnd))\nEnd\n",
+   "label": "itr230.register.ITR:OnCasinoBan",
+   "field": "value"
+  },
+  {
+   "query": "ref rP\nref rT\nBegin Function { }\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nSetFunctionValue (SetEventHandler \"ITR:OnSteal\" (Begin Function { }\nEnd))\nEnd\n",
+   "label": "itr230.register.ITR:OnSteal",
+   "field": "value"
+  },
+  {
+   "query": "ref rP\nref rT\nBegin Function { }\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nSetFunctionValue (SetEventHandler \"ITR:OnWitnessed\" (Begin Function { }\nEnd))\nEnd\n",
+   "label": "itr230.register.ITR:OnWitnessed",
+   "field": "value"
+  },
+  {
+   "query": "ref rP\nref rT\nBegin Function { }\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nSetFunctionValue (SetEventHandler \"ITR:OnDoubleTap\" (Begin Function { }\nEnd))\nEnd\n",
+   "label": "itr230.register.ITR:OnDoubleTap",
+   "field": "value"
+  },
+  {
+   "query": "ref rP\nref rT\nBegin Function { }\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nSetFunctionValue (SetEventHandler \"ITR:OnKeyHeld\" (Begin Function { }\nEnd))\nEnd\n",
+   "label": "itr230.register.ITR:OnKeyHeld",
+   "field": "value"
+  },
+  {
+   "query": "ref rP\nref rT\nBegin Function { }\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nSetFunctionValue (SetEventHandler \"ITR:OnWeatherChange\" (Begin Function { }\nEnd))\nEnd\n",
+   "label": "itr230.register.ITR:OnWeatherChange",
+   "field": "value"
+  },
+  {
+   "query": "ref rP\nref rT\nBegin Function { }\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nSetFunctionValue (SetEventHandler \"ITR:OnCornerMessage\" (Begin Function { }\nEnd))\nEnd\n",
+   "label": "itr230.register.ITR:OnCornerMessage",
+   "field": "value"
+  },
+  {
+   "query": "ref rP\nref rT\nBegin Function { }\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nSetFunctionValue (SetEventHandler \"ITR:OnWeaponDrop\" (Begin Function { }\nEnd))\nEnd\n",
+   "label": "itr230.register.ITR:OnWeaponDrop",
+   "field": "value"
+  },
+  {
+   "query": "ref rP\nref rT\nBegin Function { }\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nSetFunctionValue (SetEventHandler \"ITR:OnPreWeaponSwitch\" (Begin Function { }\nEnd))\nEnd\n",
+   "label": "itr230.register.ITR:OnPreWeaponSwitch",
+   "field": "value"
+  },
+  {
+   "query": "ref rP\nref rT\nBegin Function { }\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nSetFunctionValue (SetEventHandler \"ITR:OnPreHealthDamage\" (Begin Function { }\nEnd))\nEnd\n",
+   "label": "itr230.register.ITR:OnPreHealthDamage",
+   "field": "value"
+  },
+  {
+   "query": "ref rP\nref rT\nBegin Function { }\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nSetFunctionValue (SetEventHandler \"ITR:OnPreDeath\" (Begin Function { }\nEnd))\nEnd\n",
+   "label": "itr230.register.ITR:OnPreDeath",
+   "field": "value"
+  },
+  {
+   "query": "ref rT\nref rP\nBegin Function { }\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nlet rP := GetFormFromMod \"FalloutNV.esm\" \"14\"\nrT.KillActor rP 1 1\nSetFunctionValue (1)\nEnd\n",
+   "label": "itr230.limb.kill",
+   "field": "value"
+  },
+  {
+   "frames": 5
+  },
+  {
+   "query": "ref rT\nBegin Function { }\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nSetFunctionValue (rT.GetLimbGoneType 0)\nEnd\n",
+   "label": "itr230.limb.gone.0",
+   "field": "value"
+  },
+  {
+   "query": "ref rT\nBegin Function { }\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nSetFunctionValue (rT.GetLimbGoneType 1)\nEnd\n",
+   "label": "itr230.limb.gone.1",
+   "field": "value"
+  },
+  {
+   "query": "ref rT\nBegin Function { }\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nSetFunctionValue (rT.GetLimbGoneType 2)\nEnd\n",
+   "label": "itr230.limb.gone.2",
+   "field": "value"
+  },
+  {
+   "query": "ref rT\nBegin Function { }\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nSetFunctionValue (rT.GetLimbGoneType 3)\nEnd\n",
+   "label": "itr230.limb.gone.3",
+   "field": "value"
+  },
+  {
+   "query": "ref rT\nBegin Function { }\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nSetFunctionValue (rT.GetLimbGoneType 4)\nEnd\n",
+   "label": "itr230.limb.gone.4",
+   "field": "value"
+  },
+  {
+   "query": "ref rT\nBegin Function { }\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nSetFunctionValue (rT.SetDismemberedLimbVelocity 1 50.0 0.0 100.0)\nEnd\n",
+   "label": "itr230.limb.gone.velocity",
+   "field": "value"
+  },
+  {
+   "query": "ref rT\nBegin Function { }\nlet rT := GetFormFromMod \"FalloutNV.esm\" \"104E85\"\nSetFunctionValue (rT.SetDismemberedLimbVelocity 0 50.0 0.0 100.0)\nEnd\n",
+   "label": "itr230.limb.gone.velocity_intact_control",
+   "field": "value"
+  },
+  {
+   "console": "coc Goodsprings"
+  },
+  {
+   "frames": 60
+  },
+  {
+   "query": "ref rNPC\nBegin Function { }\nlet rNPC := GetFormFromMod \"FalloutNV.esm\" \"104F06\"\nrNPC.Say HELLO\nSetFunctionValue (rNPC.GetCurrentDialogue)\nEnd\n",
+   "label": "itr230.dialogue.settler.hello",
+   "field": "value",
+   "text": true
+  },
+  {
+   "frames": 5
+  },
+  {
+   "query": "ref rNPC\nBegin Function { }\nlet rNPC := GetFormFromMod \"FalloutNV.esm\" \"104F06\"\nSetFunctionValue (rNPC.GetCurrentDialogue)\nEnd\n",
+   "label": "itr230.dialogue.settler.hello",
+   "field": "after_five_frames",
+   "text": true
+  }
+ ]
+}

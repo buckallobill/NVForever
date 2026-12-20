@@ -137,7 +137,10 @@ note covers the whole census, fire refraction and actors.
   Nightkin (0x0013AFDC) have no cloak script; the renderer has no base-specific exception.
 - [design: `stealth_field.rs`, `pipboy_arm.rs`] The player's body/arms path, rendering
   parameters and logs are unchanged. Only the player's Pip-Boy screen and glare are
-  drawn plain while its menus are on the model (owner choice, 2026-10-23).
+  drawn plain while its menus are on the model (owner choice, 2026-10-23), and its tab
+  buttons' glows with them, so the lit button keeps its glow (#7151; smoke
+  `stealth-boy-pipboy-glow`). Whether the original keeps the glow under a Stealth Boy
+  is not checked [hypothesis].
 - [hypothesis] The existing strength/period above provisionally apply to other actors
   too. Visual parity and the cave Nightkin/nightstalker question from #2557 remain
   observer check 170 (`docs/handoff/observer-checks.md`). [design, #2557] Smoke:

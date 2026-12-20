@@ -12,15 +12,16 @@ import tempfile
 import time
 import unittest
 from contextlib import redirect_stdout
+from unittest import mock
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(HERE))
 
-from smoke import choose, cli, front  # noqa: E402
+from smoke import choose, cli, front, runner  # noqa: E402
 from smoke.expect import Expect, ScenarioError, check_forbid, check_one, check_order  # noqa: E402
 from smoke.plan import merge, plan, shift  # noqa: E402
-from smoke.runner import FROM_SCRIPTS, Locks, Queue, aid_free_environ, game_env, judge  # noqa: E402
+from smoke.runner import FROM_SCRIPTS, MUTE, Locks, Queue, aid_free_environ, game_env, judge  # noqa: E402
 from smoke.scenarios import Timed, load, load_text  # noqa: E402
 
 LOG = [
@@ -200,7 +201,7 @@ class ScenarioFileTests(unittest.TestCase):
             load_text(text)
 
     def test_repo_scenario_file(self):
-        suite = load(HERE / "scenarios.toml")
+        suite = load(HERE / "scenarios")
         self.assertGreater(len(suite.scenarios), 40)
         for s in suite.scenarios:
             self.assertTrue(s.source, s.name)
@@ -216,7 +217,7 @@ class ScenarioFileTests(unittest.TestCase):
             return r.stdout.split()
 
         files = ls() + ls("--others", "--exclude-standard")
-        suite = load(HERE / "scenarios.toml")
+        suite = load(HERE / "scenarios")
         dead = [(s.name, g) for s in suite.scenarios for g in s.paths if not any(choose.matches(f, [g]) for f in files)]
         dead += [(c.name, g) for c in suite.checks for g in c.paths if not any(choose.matches(f, [g]) for f in files)]
         self.assertEqual(dead, [])
@@ -234,6 +235,109 @@ class ExeTests(unittest.TestCase):
             self.assertEqual(cli.newest_build(t, "x.exe"), t / "release-quick" / "x.exe")
             os.utime(t / "release" / "x.exe", (3000, 3000))
             self.assertEqual(cli.newest_build(t, "x.exe"), t / "release" / "x.exe")
+
+
+class BuildCommitTests(unittest.TestCase):
+    """The exe must be a build of the checkout as it is now (#7894): the commit its stamp
+    records (nvf_build::stamp_of) is HEAD, and no uncommitted build input is newer."""
+
+    def git(self, *args):
+        subprocess.run(["git", "-C", str(self.repo), "-c", "user.name=t", "-c", "user.email=t@t", *args],
+                       check=True, capture_output=True)
+
+    def head(self) -> str:
+        return subprocess.run(["git", "-C", str(self.repo), "rev-parse", "HEAD"], check=True,
+                              capture_output=True, text=True).stdout.strip()
+
+    def exe(self, commit: str, when: float | None = None) -> Path:
+        """A file with the stamp as the game's binary holds it: mark, commit, zeros."""
+        exe = self.repo.parent / "nvforever.exe"
+        exe.write_bytes(b"\x7fELF..." + runner.COMMIT_MARK + commit.encode() + b"\0" * 20 + b"more")
+        if when is not None:
+            os.utime(exe, (when, when))
+        return exe
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.repo = Path(self.tmp.name) / "repo"
+        (self.repo / "engine" / "x" / "src").mkdir(parents=True)
+        (self.repo / "engine" / "x" / "src" / "lib.rs").write_text("fn a() {}\n")
+        (self.repo / "docs").mkdir()
+        (self.repo / "docs" / "n.md").write_text("notes\n")
+        self.git("init", "-q")
+        self.git("add", "-A")
+        self.git("commit", "-qm", "one")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_the_stamp_is_read_out_of_the_file(self):
+        sha = "0123456789abcdef0123456789abcdef01234567"
+        self.assertEqual(runner.exe_commit(self.exe(sha)), sha)
+        self.assertEqual(runner.exe_commit(self.exe("unknown")), None, "a build without git")
+        exe = self.repo.parent / "old.exe"
+        exe.write_bytes(b"no stamp here")
+        self.assertEqual(runner.exe_commit(exe), None, "built before #7894")
+        exe.write_bytes(b"")
+        self.assertEqual(runner.exe_commit(exe), None, "empty")
+        self.assertEqual(runner.exe_commit(self.repo / "missing.exe"), None)
+
+    def test_a_build_of_head_is_fresh(self):
+        f = runner.exe_freshness(self.exe(self.head()), self.repo)
+        self.assertEqual(f.problems, [])
+        self.assertEqual(f.label(), self.head()[:10])
+
+    def test_a_build_of_an_earlier_commit_is_stale(self):
+        exe = self.exe(self.head())
+        (self.repo / "docs" / "n.md").write_text("more notes\n")
+        self.git("commit", "-qam", "two")
+        [p] = runner.exe_freshness(exe, self.repo).problems
+        self.assertIn(f"the checkout is at {self.head()[:10]} (1 commits behind)", p)
+
+    def test_another_checkouts_build_is_stale(self):
+        [p] = runner.exe_freshness(self.exe("ab" * 20), self.repo).problems
+        self.assertIn("built from ababababab", p)
+        self.assertIn("a commit this checkout does not have", p)
+
+    def test_no_stamp_is_stale(self):
+        exe = self.repo.parent / "old.exe"
+        exe.write_bytes(b"no stamp here")
+        [p] = runner.exe_freshness(exe, self.repo).problems
+        self.assertIn("records no commit", p)
+        self.assertEqual(runner.exe_freshness(exe, self.repo).label(), "an unrecorded commit")
+
+    def test_uncommitted_sources_count_by_their_time(self):
+        src = self.repo / "engine" / "x" / "src" / "lib.rs"
+        src.write_text("fn b() {}\n")
+        (self.repo / "engine" / "x" / "src" / "new.rs").write_text("fn c() {}\n")
+        os.utime(src, (1000, 1000))
+        os.utime(self.repo / "engine" / "x" / "src" / "new.rs", (1000, 1000))
+        (self.repo / "docs" / "n.md").write_text("not built\n")  # newer, but not a build input
+        f = runner.exe_freshness(self.exe(self.head(), when=2000), self.repo)
+        self.assertEqual(f.problems, [], "the build saw both changes")
+        self.assertEqual(sorted(f.dirty), ["engine/x/src/lib.rs", "engine/x/src/new.rs"])
+        self.assertEqual(f.label(), f"{self.head()[:10]} with uncommitted changes")
+        os.utime(src, (3000, 3000))
+        [p] = runner.exe_freshness(self.exe(self.head(), when=2000), self.repo).problems
+        self.assertIn("1 uncommitted sources are newer than nvforever.exe (e.g. engine/x/src/lib.rs)", p)
+
+    def test_a_run_stops_unless_allowed(self):
+        sc = self.repo / "s.toml"
+        sc.write_text(game("p"), encoding="utf-8")
+        exe = self.exe("ab" * 20)
+        argv = ["run", "--all", "--scenarios", str(sc), "--repo", str(self.repo), "--out", str(self.repo / "o"),
+                "--no-locks", "--exe", str(exe), "--data", "D"]
+        out = io.StringIO()
+        with redirect_stdout(out), self.assertRaises(SystemExit) as stop:
+            cli.main(argv)
+        self.assertIn("--allow-stale", str(stop.exception.code))
+        self.assertIn("stale build: nvforever.exe was built from ababababab", out.getvalue())
+        # Allowed: a warning, and the summary line names the build (the fake exe cannot start).
+        out = io.StringIO()
+        with redirect_stdout(out), mock.patch.object(cli, "run_launch", return_value=(0, "", 1.0)):
+            cli.main([*argv, "--allow-stale"])
+        self.assertIn("warning: nvforever.exe was built from ababababab", out.getvalue())
+        self.assertIn("; nvforever built from ababababab (stale, allowed)", out.getvalue())
 
 
 class SelectionTests(unittest.TestCase):
@@ -481,6 +585,55 @@ class JudgeTests(unittest.TestCase):
         v = judge(s, LOG, 0, platform="windows")
         self.assertEqual((v.status, v.xpass), ("PASS", []))
 
+    def test_exit_code_mark_is_known_only_where_named(self):
+        # #5282: a crash at exit (-11) that is a known bug must not fail the run where marked.
+        s = self.suite('exit_known_failing = { linux = "bug 2" }\nknown_exit = -11')
+        v = judge(s, LOG, -11, platform="linux")
+        self.assertEqual((v.status, [(o.what, o.known) for o in v.failures]), ("KNOWN", [("exit", "bug 2")]))
+        v = judge(s, LOG, -11, platform="windows")
+        self.assertEqual((v.status, [o.known for o in v.failures]), ("FAIL", [None]))
+
+    def test_exit_code_mark_reports_a_pass_where_named(self):
+        s = self.suite('exit_known_failing = { linux = "bug 2" }\nknown_exit = -11')
+        v = judge(s, LOG, 0, platform="linux")
+        self.assertEqual((v.status, v.xpass), ("PASS", ["exit code 0"]))
+        v = judge(s, LOG, 0, platform="windows")
+        self.assertEqual((v.status, v.xpass), ("PASS", []))
+
+    def test_exit_code_mark_does_not_cover_a_launch_error(self):
+        s = self.suite('exit_known_failing = "bug 2"\nknown_exit = -11')
+        self.assertEqual(judge(s, LOG, None, "timed out", platform="linux").status, "FAIL")
+
+    def test_xpass_note_is_printed_beside_a_pass_to_drop(self):
+        # #5282: a mark that passes by chance (1 run in 10) says how many passes it needs.
+        import types
+        from smoke.runner import report
+        s = self.suite('exit_known_failing = { linux = "bug 2" }\nknown_exit = -11\nxpass_note = "only after 10 passes in a row"')
+        v = judge(s, LOG, 0, platform="linux")
+        out = []
+        report(v, types.SimpleNamespace(name="a", shared=False), 1.0, Path("x.log"), say=out.append)
+        self.assertIn("      now passes, drop its known_failing: 'exit code 0' (only after 10 passes in a row)", out)
+        v = judge(s, LOG, -11, platform="linux")
+        out = []
+        report(v, types.SimpleNamespace(name="a", shared=False), 1.0, Path("x.log"), say=out.append)
+        self.assertFalse(any("10 passes" in line for line in out), out)
+
+    def test_exit_code_mark_covers_only_the_known_code(self):
+        # Another failing code under the mark (an error exit after the clean-exit line) fails.
+        s = self.suite('exit_known_failing = { linux = "bug 2" }\nknown_exit = -11')
+        v = judge(s, LOG, 1, platform="linux")
+        self.assertEqual((v.status, [o.known for o in v.failures]), ("FAIL", [None]))
+        v = judge(s, LOG, -6, platform="linux")
+        self.assertEqual(v.status, "FAIL")
+
+    def test_exit_code_mark_syntax(self):
+        with self.assertRaises(ScenarioError):
+            self.suite('exit_known_failing = { linnux = "why" }\nknown_exit = -11')
+        with self.assertRaises(ScenarioError):
+            self.suite('exit_known_failing = "why"')
+        with self.assertRaises(ScenarioError):
+            self.suite('known_exit = -11')
+
     def test_plain_string_is_known_on_every_platform(self):
         s = self.suite('expect = [{ text = "music summary: 9 started", known_failing = "bug 1" }]')
         for platform in ("linux", "windows", "macos"):
@@ -500,12 +653,12 @@ class JudgeTests(unittest.TestCase):
 
 class RoySayPauseTests(unittest.TestCase):
     def setUp(self):
-        self.scenario = load(HERE / "scenarios.toml").by_name()["roy-say-pause-resume"]
+        self.scenario = load(HERE / "scenarios").by_name()["roy-say-pause-resume"]
 
     def test_say_and_pause_inputs_share_the_world_clock(self):
         # [design, #2714: nvf-play/script.rs, test_aid.rs] SCRIPT and KEYS use
         # world_secs; PAUSE uses elapsed_secs and can open before a late Say.
-        launch, = plan(load(HERE / "scenarios.toml"), [self.scenario])
+        launch, = plan(load(HERE / "scenarios"), [self.scenario])
         env = game_env(launch)
         self.assertEqual(env[FROM_SCRIPTS], "1")
         self.assertNotIn("NVF_PLAY_TEST_PAUSE", env)
@@ -533,10 +686,26 @@ class GameEnvTests(unittest.TestCase):
                           + game("v", env='{ NVF_PLAY_TEST_SHOTS = "3" }')
                           + game("old", args='["--play"]', env=f'{{ {FROM_SCRIPTS} = "0" }}'))
         p, v, old = plan(suite, suite.scenarios)
-        self.assertEqual(game_env(p), {"NVF_PLAY_TEST_CONSOLE": "3:tgm", FROM_SCRIPTS: "1"})
+        self.assertEqual(game_env(p), {"NVF_PLAY_TEST_CONSOLE": "3:tgm", FROM_SCRIPTS: "1", MUTE: "1"})
         self.assertNotIn(FROM_SCRIPTS, game_env(v))  # no --play: no scripts to wait for
         self.assertEqual(game_env(old)[FROM_SCRIPTS], "0")  # a scenario keeps the old clock
         self.assertNotIn(FROM_SCRIPTS, p.env)  # the plan itself is unchanged
+
+    def test_every_game_launch_starts_muted_unless_the_run_or_the_scenario_is_audible(self):
+        suite = load_text(game("p", args='["--play"]') + game("v", env='{ NVF_PLAY_TEST_SHOTS = "3" }')
+                          + game("heard", args='["--play"]', env=f'{{ {MUTE} = "0" }}'))
+        p, v, heard = plan(suite, suite.scenarios)
+        self.assertEqual(game_env(p)[MUTE], "1")  # a `--play` launch
+        self.assertEqual(game_env(v)[MUTE], "1")  # and any other game launch
+        self.assertNotIn(MUTE, game_env(p, audible=True))  # `run --audible`
+        self.assertEqual(game_env(p, audible=True)[FROM_SCRIPTS], "1")  # the rest is the same
+        self.assertEqual(game_env(heard)[MUTE], "0")  # a scenario that is to be heard keeps it
+        self.assertNotIn(MUTE, p.env)  # the plan itself is unchanged
+        # The switch reaches the launches: `run --audible` makes the run's Env audible.
+        with tempfile.TemporaryDirectory() as d:
+            base = ["run", "--only", "p", "--repo", d, "--out", d, "--exe", "x.exe", "--data", "D", "--fnvtool", "t.exe"]
+            self.assertFalse(cli.resolve(cli.parser().parse_args(base), suite, print).audible)
+            self.assertTrue(cli.resolve(cli.parser().parse_args([*base, "--audible"]), suite, print).audible)
 
     def test_the_callers_switch_does_not_leak_in(self):
         os.environ[FROM_SCRIPTS] = "1"
@@ -594,7 +763,7 @@ class PlatformTests(unittest.TestCase):
         """The signal line is Linux's, the minidump Windows': on the owner's Windows smoke
         machine the Linux one would end with 0xC0000005 and fail both its expectations, and
         every later change to crash.rs would select it there again."""
-        suite = load(HERE / "scenarios.toml")
+        suite = load(HERE / "scenarios")
         by_name = suite.by_name()
         self.assertEqual(by_name["native-crash-signal"].platforms, ["linux"])
         self.assertEqual(by_name["native-crash-dump"].requires, ["WINDIR"])
@@ -664,6 +833,44 @@ class RequiresTests(unittest.TestCase):
         self.assertEqual([v.status for v in verdicts], ["FAIL"])
         run.assert_called_once()
 
+    def test_a_negated_variable_skips_when_it_is_set_and_runs_when_it_is_not(self):
+        import argparse
+        from unittest import mock
+        from smoke.runner import Env
+        suite = load_text(game("barred", extra=f'requires = ["!{self.VAR}"]\nexpect = ["music summary: 1 started"]'))
+        launches = plan(suite, suite.scenarios)
+
+        def run(fake):
+            with tempfile.TemporaryDirectory() as d:
+                env = Env(repo=Path(d), out=Path(d), exe=Path(d) / "nvforever.exe", data="D", fnvtool=None)
+                with mock.patch.object(cli, "run_launch", side_effect=lambda x, e, locks: fake(x, e)):
+                    return cli.run_launches(launches, env, None, 1, argparse.Namespace(context=3), lambda _: None)
+
+        def passing(x, e):
+            (e.out / f"{x.name}.log").write_text("\n".join(LOG), encoding="utf-8")
+            return 0, "", 1.0
+
+        self.assertEqual([v.status for v in run(passing)], ["PASS"])
+        os.environ[self.VAR] = ""
+        self.assertEqual([v.status for v in run(passing)], ["PASS"])
+        os.environ[self.VAR] = "1"
+        verdicts = run(self.never)
+        self.assertEqual([(v.status, v.reason) for v in verdicts], [("SKIP", f"unset {self.VAR}")])
+
+    def test_repo_developer_aid_scenarios(self):
+        """A scenario of the volumetric clouds or the light in the air that sets a developer aid (a debug variable a release
+        build does not read: engine/nvforever/src/dev_aids.rs) says which build it is for."""
+        suite = load(HERE / "scenarios")
+        aids = ("NVF_PLAY_DEBUG_VOLUMETRIC_CLOUDS", "NVF_PLAY_DEBUG_MEDIUM", "NVF_PLAY_DEBUG_FAIR_SUN", "NVF_PLAY_DEBUG_CLOUD_SHADOWS_SOURCE",
+                "NVF_PLAY_DEBUG_SOLID_CORES", "NVF_PLAY_TEST_SHOT_DIFF")
+        using = [s for s in suite.scenarios if any(k.startswith(aids) for k in s.env)]
+        self.assertTrue(using)
+        for s in using:
+            if s.name in ("volumetric-clouds-no-aids", "volumetric-light-no-aids"):
+                self.assertEqual(s.requires, ["!NVF_SMOKE_DEV_AIDS"])
+            else:
+                self.assertEqual(s.requires, ["NVF_SMOKE_DEV_AIDS"], s.name)
+
     def test_the_variable_reaches_the_game_unless_the_scenario_sets_its_own(self):
         os.environ[self.VAR] = "C:/bundle"
         self.assertEqual(aid_free_environ({})[self.VAR], "C:/bundle")
@@ -672,7 +879,7 @@ class RequiresTests(unittest.TestCase):
     def test_repo_dlss_scenarios(self):
         """Every DLSS hardware scenario waits for NVF_DLSS_DIR and inherits it; dlss-no-files
         runs everywhere on the empty fixture, which holds none of DLSS's four files."""
-        suite = load(HERE / "scenarios.toml")
+        suite = load(HERE / "scenarios")
         # The download's scenarios name folders of their own (test_repo_dlss_download_scenarios).
         dlss = {s.name: s for s in suite.scenarios if s.name.startswith("dlss-") and not s.name.startswith("dlss-download-")}
         self.assertIn("dlss-no-files", dlss)
@@ -696,7 +903,7 @@ class RequiresTests(unittest.TestCase):
         whose name starts smoke-dlss- (the only folders the aid's clear empties); the ones
         that need no network download from this machine only, the real ones wait for
         NVF_DLSS_DOWNLOAD_REAL."""
-        suite = load(HERE / "scenarios.toml")
+        suite = load(HERE / "scenarios")
         down = {s.name: s for s in suite.scenarios if s.name.startswith("dlss-download-")}
         self.assertEqual(set(down), {"dlss-download-decline", "dlss-download-offline", "dlss-download-404",
                                      "dlss-download-real", "dlss-download-real-restart"})
@@ -1006,3 +1213,29 @@ class ChildProcessTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SessionLockedTest(unittest.TestCase):
+    """#3277: a locked Windows session (LogonUI.exe running) is told apart."""
+
+    def run_with(self, stdout, code=0):
+        from unittest import mock
+        from smoke import runner
+        done = subprocess.CompletedProcess([], code, stdout=stdout, stderr="")
+        with mock.patch.object(runner.os, "name", "nt"), mock.patch.object(runner.subprocess, "run", return_value=done):
+            return runner.session_locked()
+
+    def test_logonui_running_is_locked(self):
+        self.assertTrue(self.run_with('"LogonUI.exe","1234","Console","1","40,000 K"\n'))
+
+    def test_no_logonui_is_unlocked(self):
+        self.assertFalse(self.run_with("INFO: No tasks are running which match the specified criteria.\n"))
+
+    def test_a_failed_list_tells_nothing(self):
+        self.assertIsNone(self.run_with("", code=1))
+
+    def test_not_windows_tells_nothing(self):
+        from unittest import mock
+        from smoke import runner
+        with mock.patch.object(runner.os, "name", "posix"):
+            self.assertIsNone(runner.session_locked())

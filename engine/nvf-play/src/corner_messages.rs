@@ -18,7 +18,7 @@
 //!   then [observed: hud.md §14.3]), the area is hidden and its clock stands still
 //!   [design], so a message is not used up behind a menu ([`held`], issue #1239).
 
-use crate::interface::{amber, at, bc_supported, face, file_name, plain_font, set_text, u, Face, Picture, Pictures, Set};
+use crate::interface::{amber, at, bc_supported, file_name, plain_font, set_text, u, Face, Picture, Pictures, Set};
 use crate::message_menu::MessagePanel;
 use crate::script_events::Note;
 use bevy::image::CompressedImageFormatSupport;
@@ -48,6 +48,17 @@ const LEADING: f32 = 2.0;
 /// The text is broken at what is left of the area's width [hypothesis: the screenshot's
 /// text breaks between 228 and 336 units, §4].
 pub(crate) const WRAP: f32 = AREA_WIDTH - TEXT_X;
+
+/// The width the text is broken at: [`WRAP`], or while Sharp what is left to where the
+/// vector bracket's line ends (`crate::vector_hud::MESSAGE_LINE_END`), so the text ends
+/// under it [design: "Yes, wrap at the line"].
+pub(crate) fn wrap(sharp: bool) -> f32 {
+    if sharp {
+        crate::vector_hud::MESSAGE_LINE_END - TEXT_X
+    } else {
+        WRAP
+    }
+}
 /// The bracket is drawn fainter than the icon and the text.
 pub(crate) const BRACKET_STRENGTH: f32 = 0.65;
 
@@ -77,6 +88,18 @@ pub struct CornerMessages {
     waiting: VecDeque<Note>,
     /// The message on screen and the seconds it has been there.
     showing: Option<(Note, f32)>,
+    /// True after [`CornerMessages::clear`] dropped an active message whose HUD entity
+    /// still needs despawning on the next draw pass [design].
+    despawn_needed: bool,
+    /// Another message was put on screen out of turn ([`CornerMessages::show_now`],
+    /// [`CornerMessages::withdraw`]): the next [`CornerMessages::step`] draws it.
+    swapped: bool,
+    /// The messages queued since the scripts last heard of them, for ShowOff's and ITR's
+    /// corner-message handlers ([`CornerMessages::take_announced`]): every line the
+    /// corner takes, whoever pushed it (a challenge, a critical hit, a co-op line), but
+    /// not one `fnv-game` has announced itself (`Note::already_queued`: MessageEx,
+    /// ShowMessage) [design, #9041: ELMO hears every corner message].
+    announced: Vec<(String, String, f64)>,
 }
 
 impl CornerMessages {
@@ -88,13 +111,66 @@ impl CornerMessages {
         if last == Some(&note) || self.waiting.len() >= MAX_WAITING {
             return false;
         }
+        self.announce(&note);
         self.waiting.push_back(note);
         true
     }
 
+    fn announce(&mut self, note: &Note) {
+        if !note.already_queued && self.announced.len() < MAX_WAITING {
+            self.announced.push((note.text.clone(), note.icon.clone().unwrap_or_default(), f64::from(seconds(note))));
+        }
+    }
+
+    /// The messages queued since the last call that the scripts' handlers have not heard
+    /// of: (text, icon path or "", seconds) (`fnv_game::Game::notify_corner_message`).
+    pub fn take_announced(&mut self) -> Vec<(String, String, f64)> {
+        std::mem::take(&mut self.announced)
+    }
+
+    /// Show `note` at once, before those waiting: the answer to the player's own key (a save
+    /// turned down), which waiting behind other messages came seconds late, after the next
+    /// save had been written [the playtest of #5771, 2026-12-06]. The message on screen goes
+    /// back to the head of the line, to be shown again in full; a copy of `note` waiting is
+    /// dropped.
+    pub fn show_now(&mut self, note: Note) {
+        self.announce(&note);
+        self.waiting.retain(|w| *w != note);
+        if let Some((was, _)) = self.showing.take().filter(|(was, _)| *was != note) {
+            self.waiting.push_front(was);
+        }
+        self.showing = Some((note, 0.0));
+        self.swapped = true;
+    }
+
+    /// Drop the messages `stale` picks where they show or wait (a refusal the next save has
+    /// made untrue); the next waiting message takes the screen. Returns whether any was there.
+    pub fn withdraw(&mut self, stale: impl Fn(&Note) -> bool) -> bool {
+        let had = self.waiting.len();
+        self.waiting.retain(|w| !stale(w));
+        let showing = self.showing.as_ref().is_some_and(|(n, _)| stale(n));
+        if showing {
+            self.showing = None;
+            self.swapped = true;
+        }
+        showing || self.waiting.len() != had
+    }
+
+    /// Clear all queued and currently displayed corner messages (`ClearMessageQueue`)
+    /// [documented: GECK wiki ClearMessageQueue; observed: hud1, 0 in its frame and the
+    /// next; design: clears both waiting and active messages and marks the HUD area for
+    /// immediate despawn]. Returns the total number of messages cleared.
+    pub fn clear(&mut self) -> usize {
+        let had_showing = self.showing.take().is_some();
+        let dropped = self.waiting.len() + usize::from(had_showing);
+        self.waiting.clear();
+        self.despawn_needed |= had_showing;
+        dropped
+    }
+
     /// Let `dt` seconds pass; `true` when another message (or none) is now on screen.
     pub fn step(&mut self, dt: f32) -> bool {
-        let mut changed = false;
+        let mut changed = std::mem::take(&mut self.swapped);
         if let Some((note, age)) = &mut self.showing {
             *age += dt;
             if *age >= seconds(note) + FADE {
@@ -119,6 +195,21 @@ impl CornerMessages {
         self.waiting.len()
     }
 
+    /// Total corner messages queued, including the one currently on screen
+    /// (`GetNumQueuedCornerMessages`) [documented: GECK wiki GetNumQueuedCornerMessages;
+    /// observed: hud1].
+    pub fn total(&self) -> usize {
+        self.waiting.len() + usize::from(self.showing.is_some())
+    }
+
+    pub(crate) fn needs_despawn(&self) -> bool {
+        self.despawn_needed
+    }
+
+    pub(crate) fn take_despawn(&mut self) -> bool {
+        std::mem::take(&mut self.despawn_needed)
+    }
+
     /// How strongly the message on screen is drawn: it comes during its first moment
     /// and goes after its time.
     pub fn strength(&self) -> f32 {
@@ -131,7 +222,7 @@ impl CornerMessages {
 /// The text's lines, from the area's corner.
 pub fn layout(text: &str, font: &Font) -> Vec<Set> {
     let pitch = font.size + LEADING;
-    let lines = font.lines(text.trim(), Some(WRAP));
+    let lines = font.lines(text.trim(), Some(wrap(crate::vector_font::sharp())));
     lines.into_iter().enumerate().map(|(i, line)| Set { line, x: TEXT_X, base: TEXT_BASE + pitch * i as f32 }).collect()
 }
 
@@ -145,7 +236,7 @@ struct Kit {
 
 impl Kit {
     fn load(data: Option<&GameData>, images: &mut Assets<Image>, bc: bool) -> Kit {
-        Kit { face: face(FONT, plain_font(36.0, 17.0), data, images, bc), pictures: Pictures::load(data) }
+        Kit { face: crate::interface::screen_face(FONT, plain_font(36.0, 17.0), data, images, bc), pictures: Pictures::load(data) }
     }
 
     fn picture(&mut self, path: &str, data: Option<&GameData>, images: &mut Assets<Image>, bc: bool) -> Option<Picture> {
@@ -167,11 +258,26 @@ impl Plugin for CornerMessagesPlugin {
 /// named in the corner, with the default icon (`fnv_game::Game::file_note`, issue #1163).
 /// One given behind a menu waits for it to close ([`held`]).
 fn note_notices(mut script: Option<ResMut<crate::script::ScriptState>>, mut corner: ResMut<CornerMessages>) {
-    let Some(rt) = script.as_deref_mut().and_then(|s| s.rt.as_mut()) else { return };
+    let Some(rt) = script.as_deref_mut().and_then(|s| s.rt.as_mut()) else {
+        corner.take_announced();
+        return;
+    };
+    if rt.game.hud.take_corner_clear() {
+        let dropped = corner.clear();
+        info!("corner messages: cleared {dropped} message(s) (ClearMessageQueue)");
+    }
     for note in rt.game.take_note_notices() {
         let text = rt.game.note_notice_text(note);
         info!("note notice: {text}");
         corner.push(Note::from(text));
+    }
+    // ShowOff's and ITR's corner-message handlers (#9041); they run on the game's next tick.
+    for (text, icon, seconds) in corner.take_announced() {
+        rt.game.notify_corner_message(&text, &icon, seconds);
+    }
+    let total = corner.total();
+    if rt.game.events.is_empty() && (rt.game.hud.corner_queue != total || !rt.game.hud.corner_queue_synced) {
+        rt.game.hud.sync_corner_queue(total);
     }
 }
 
@@ -200,7 +306,9 @@ fn spawn_area(commands: &mut Commands, note: &Note, kit: &mut Kit, data: Option<
         let [x, y, w, h] = BRACKET;
         match bracket {
             Some(p) => {
-                a.spawn((at(x, y, w, h), picture(p, faint), Part(BRACKET_STRENGTH)));
+                // In vector while Sharp (`crate::vector_hud`) [design:
+                // "the top item notification decoration is still not vector"].
+                a.spawn((at(x, y, w, h), picture(p, faint), Part(BRACKET_STRENGTH), crate::vector_hud::Decor::new(crate::vector_hud::Decoration::MessageBracket)));
             }
             // Without the game's picture: a line across and a shorter one down.
             None => {
@@ -237,7 +345,7 @@ pub(crate) fn held(panel_open: bool, state: Option<crate::PlayState>, driven: bo
 fn draw(
     mut commands: Commands,
     time: Res<Time>,
-    mut corner: ResMut<CornerMessages>,
+    (mut corner, mut script): (ResMut<CornerMessages>, Option<ResMut<crate::script::ScriptState>>),
     panel: Res<MessagePanel>,
     data: Option<Res<GameData>>,
     mut images: ResMut<Assets<Image>>,
@@ -246,37 +354,78 @@ fn draw(
     mut pictures: Query<(&mut ImageNode, &Part)>,
     mut texts: Query<(&mut TextColor, &Part)>,
     mut fills: Query<&mut BackgroundColor, With<Fill>>,
-    mut kit: Local<Option<Kit>>,
+    mut kit: Local<crate::interface::Kept<Kit>>,
     state: Option<Res<State<crate::PlayState>>>,
     driven: Option<Res<crate::player::ViewDriven>>,
-    (kill_cam, vats): (Option<Res<crate::kill_cam::KillCam>>, Option<Res<crate::vats_mode::VatsMode>>),
+    (kill_cam, vats, photo, mut rebuild): (Option<Res<crate::kill_cam::KillCam>>, Option<Res<crate::vats_mode::VatsMode>>, Option<Res<crate::photo_mode::PhotoMode>>, crate::interface::HudRebuild),
 ) {
     // The HUD's lengths at the UI scale (`crate::interface::hud_units`, #1631).
     let _hud = crate::interface::hud_units();
-    // (As under a kill camera while the classic VATS style plays its queued attacks.)
-    let held = held(panel.view.is_some(), state.map(|s| *s.get()), driven.is_some_and(|d| d.0), kill_cam.is_some_and(|k| k.active()) || vats.is_some_and(|v| v.playing_back()));
-    for (_, mut v) in &mut roots {
-        v.set_if_neq(if held { Visibility::Hidden } else { Visibility::Inherited });
+    if let Some(rt) = script.as_deref_mut().and_then(|s| s.rt.as_mut()) {
+        if rt.game.hud.take_corner_clear() {
+            let dropped = corner.clear();
+            info!("corner messages: cleared {dropped} message(s) (ClearMessageQueue)");
+        }
     }
-    if held {
-        return;
-    }
-    let changed = corner.bypass_change_detection().step(time.delta_secs());
-    let strength = corner.strength();
-    if changed {
+    let mut despawned = false;
+    if corner.needs_despawn() {
+        corner.bypass_change_detection().take_despawn();
         for (e, _) in &roots {
             commands.entity(e).despawn();
         }
+        despawned = true;
+    }
+    // (As under a kill camera while the classic VATS style plays its queued attacks.)
+    let cut = kill_cam.is_some_and(|k| k.active()) || vats.is_some_and(|v| v.playing_back());
+    // Photo mode holds them as a menu does, hidden with their clocks stopped, like the
+    // rest of the HUD (`crate::photo_mode`; its "Photo saved" is its own).
+    let photo = photo.is_some_and(|p| p.on);
+    let held = held(panel.view.is_some(), state.map(|s| *s.get()), driven.is_some_and(|d| d.0), cut || photo);
+    if !despawned {
+        for (_, mut v) in &mut roots {
+            v.set_if_neq(if held { Visibility::Hidden } else { Visibility::Inherited });
+        }
+    }
+    let sync_count = |script: &mut Option<ResMut<crate::script::ScriptState>>, total: usize| {
+        if let Some(rt) = script.as_deref_mut().and_then(|s| s.rt.as_mut()) {
+            if rt.game.events.is_empty() && (rt.game.hud.corner_queue != total || !rt.game.hud.corner_queue_synced) {
+                rt.game.hud.sync_corner_queue(total);
+            }
+        }
+    };
+    if held {
+        sync_count(&mut script, corner.total());
+        return;
+    }
+    // The HUD's scale changed (split screen): the message on screen is drawn again at it.
+    let rebuilt = rebuild.stale();
+    // The Menu Font row changed the letters (`crate::interface::Kept`): the message on
+    // screen is drawn again in the new ones, not logged again [design: the smoke tour of
+    // 2026-12-01, a message shown before the switch stayed in the old letters].
+    let relettered = kit.get().is_some() && kit.stale();
+    let stepped = corner.bypass_change_detection().step(time.delta_secs());
+    let changed = stepped || rebuilt || relettered;
+    sync_count(&mut script, corner.total());
+    let strength = corner.strength();
+    if changed {
+        if !despawned {
+            for (e, _) in &roots {
+                commands.entity(e).try_despawn();
+            }
+        }
         if let Some(note) = corner.showing() {
             let bc = bc_supported(formats.as_deref());
-            let kit = kit.get_or_insert_with(|| Kit::load(data.as_deref(), &mut images, bc));
-            info!(
-                "corner message: \"{}\" for {} s, icon {} ({} waiting)",
-                note.text.replace('\n', " / "),
-                seconds(note),
-                note.icon.as_deref().map_or("default".into(), file_name),
-                corner.waiting()
-            );
+            let kit = kit.get_or_make(|| Kit::load(data.as_deref(), &mut images, bc));
+            if stepped || rebuilt {
+                info!(
+                    "corner message: \"{}\" for {} s, icon {} ({} waiting){}",
+                    note.text.replace('\n', " / "),
+                    seconds(note),
+                    note.icon.as_deref().map_or("default".into(), file_name),
+                    corner.waiting(),
+                    note.log_tag()
+                );
+            }
             spawn_area(&mut commands, note, kit, data.as_deref(), &mut images, bc, strength);
         }
         return;
@@ -300,7 +449,7 @@ mod tests {
     use super::*;
 
     fn note(text: &str, seconds: Option<f32>) -> Note {
-        Note { text: text.into(), icon: None, seconds }
+        Note { text: text.into(), seconds, ..Note::default() }
     }
 
     /// Letters that take 17, spaces 13, lines of 36: about the game's font 7.
@@ -327,8 +476,8 @@ mod tests {
 
     #[test]
     fn the_screenshots_text_is_set_as_measured() {
-        // Too wide for one line: broken after "Well", as on the screenshot.
-        let l = layout("You are now Well Rested!", &font());
+        // Too wide for one line: broken after the fourth word, as on the screenshot (a line of our own, its words as long as that one's).
+        let l = layout("You can now rest easier!", &font());
         assert_eq!(l.len(), 2);
         assert_eq!((l[0].line.glyphs.len(), l[0].line.width), (13, 260.0));
         assert_eq!((l[0].x, l[0].base), (130.0, 30.0));
@@ -390,5 +539,392 @@ mod tests {
             c.push(note(&i.to_string(), None));
         }
         assert_eq!(c.waiting(), MAX_WAITING);
+    }
+
+    #[test]
+    fn clear_drops_showing_and_waiting_and_allows_new_messages() {
+        let mut c = CornerMessages::default();
+        assert_eq!(c.total(), 0);
+        assert!(c.push(note("first", Some(5.0))));
+        assert!(c.push(note("second", Some(5.0))));
+        assert_eq!(c.total(), 2);
+        assert!(c.step(0.0));
+        assert_eq!(c.showing().unwrap().text, "first");
+        assert_eq!(c.waiting(), 1);
+        assert_eq!(c.total(), 2);
+
+        // Clearing drops both active and waiting messages and flags visual despawn.
+        assert_eq!(c.clear(), 2);
+        assert_eq!(c.total(), 0);
+        assert!(c.showing().is_none());
+        assert_eq!(c.waiting(), 0);
+        assert!(c.needs_despawn());
+        // A second clear when already empty preserves the pending despawn flag.
+        assert_eq!(c.clear(), 0);
+        assert!(c.needs_despawn());
+        assert!(c.take_despawn());
+        assert!(!c.needs_despawn());
+
+        // Pushing the same or a new message after clear displays normally.
+        assert!(c.push(note("first", Some(2.0))));
+        assert_eq!(c.total(), 1);
+        assert!(c.step(0.0));
+        assert_eq!(c.showing().unwrap().text, "first");
+    }
+
+    /// A refused save's note comes at once, not behind the messages waiting (#5771): what it
+    /// pushed off the screen is shown again after it, in full; a save that is written after
+    /// all withdraws the note, and the line goes on.
+    #[test]
+    fn a_note_shown_now_jumps_the_line_and_a_withdrawn_one_goes() {
+        let mut c = CornerMessages::default();
+        c.push(note("quest", Some(5.0)));
+        c.push(note("item", Some(5.0)));
+        c.step(0.0);
+        c.step(3.0);
+        c.show_now(note("refused", None));
+        assert!(c.step(0.0), "the note is drawn the next frame");
+        assert_eq!((c.showing().unwrap().text.as_str(), c.strength()), ("refused", 0.0));
+        assert_eq!(c.waiting(), 2);
+        // The same note again restarts it rather than queueing a copy.
+        c.step(1.0);
+        c.show_now(note("refused", None));
+        assert!(c.step(0.0));
+        assert_eq!(c.waiting(), 2);
+        // Withdrawn on screen: the message it pushed off comes back from its start.
+        let refused = |n: &Note| n.text == "refused";
+        assert!(c.withdraw(refused));
+        assert!(c.step(0.0));
+        assert_eq!((c.showing().unwrap().text.as_str(), c.strength(), c.waiting()), ("quest", 0.0, 1));
+        assert!(!c.step(5.0));
+        // Withdrawn while waiting, or not there at all.
+        c.push(note("refused", None));
+        assert!(c.withdraw(refused));
+        assert!(!c.withdraw(refused));
+        assert_eq!(c.waiting(), 1);
+        assert_eq!(c.showing().unwrap().text, "quest");
+    }
+
+    fn run_query_num(world: &mut World, body: &str) -> f64 {
+        let mut script = world.resource_mut::<crate::script::ScriptState>();
+        let rt = script.rt.as_mut().unwrap();
+        let src = format!("Begin Function {{}}\n{body}\nEnd\n");
+        match rt.game.run_query(&src, fnv_game::game::RunCtx::default()).unwrap() {
+            fnv_script::vm::XVal::Num(x) => x,
+            other => panic!("expected number, got {other:?}"),
+        }
+    }
+
+    fn corner_test_app() -> App {
+        let mut app = App::new();
+        app.add_plugins(bevy::state::app::StatesPlugin)
+            .init_state::<crate::PlayState>()
+            .init_resource::<Time>()
+            .init_resource::<Assets<Image>>()
+            .init_resource::<MessagePanel>()
+            .insert_resource(crate::script::ScriptState::over_no_plugins())
+            .add_plugins(CornerMessagesPlugin);
+        app
+    }
+
+    #[test]
+    fn engine_messages_sync_and_clear_message_queue_clears_live_hud() {
+        let mut app = corner_test_app();
+
+        // Engine gameplay system pushes two corner notices directly to CornerMessages.
+        {
+            let mut corner = app.world_mut().resource_mut::<CornerMessages>();
+            assert!(corner.push(note("Notice one", Some(4.0))));
+            assert!(corner.push(note("Notice two", Some(4.0))));
+        }
+
+        // First update promotes "Notice one" onto screen, spawns AreaRoot, and syncs count=2.
+        app.update();
+        assert_eq!(app.world().resource::<CornerMessages>().showing().unwrap().text, "Notice one");
+        assert_eq!(app.world().resource::<CornerMessages>().waiting(), 1);
+        assert_eq!(app.world_mut().query_filtered::<Entity, With<AreaRoot>>().iter(app.world()).count(), 1);
+        assert_eq!(run_query_num(app.world_mut(), "SetFunctionValue (GetNumQueuedCornerMessages)"), 2.0);
+
+        // Even while held behind a menu, ClearMessageQueue clears CornerMessages, despawns
+        // AreaRoot immediately, and reports 0 in its frame and the next.
+        app.world_mut().resource_mut::<NextState<crate::PlayState>>().set(crate::PlayState::Menu);
+        app.update();
+        assert_eq!(run_query_num(app.world_mut(), "SetFunctionValue (GetNumQueuedCornerMessages)"), 2.0);
+        assert_eq!(
+            run_query_num(app.world_mut(), "ClearMessageQueue\nSetFunctionValue (GetNumQueuedCornerMessages)"),
+            0.0
+        );
+        app.update();
+        assert_eq!(app.world().resource::<CornerMessages>().total(), 0);
+        assert!(app.world().resource::<CornerMessages>().showing().is_none());
+        assert_eq!(app.world_mut().query_filtered::<Entity, With<AreaRoot>>().iter(app.world()).count(), 0);
+        assert_eq!(run_query_num(app.world_mut(), "SetFunctionValue (GetNumQueuedCornerMessages)"), 0.0);
+
+        // Returning to Playing and queuing a new message displays normally and drops back
+        // to 0 once its display time + fade finishes.
+        app.world_mut().resource_mut::<NextState<crate::PlayState>>().set(crate::PlayState::Playing);
+        app.update();
+        app.world_mut().resource_mut::<CornerMessages>().push(note("After clear", Some(2.0)));
+        app.update();
+        assert_eq!(app.world().resource::<CornerMessages>().showing().unwrap().text, "After clear");
+        assert_eq!(app.world_mut().query_filtered::<Entity, With<AreaRoot>>().iter(app.world()).count(), 1);
+        assert_eq!(run_query_num(app.world_mut(), "SetFunctionValue (GetNumQueuedCornerMessages)"), 1.0);
+
+        // Advance past display time + fade: message expires and GetNumQueuedCornerMessages returns 0.
+        app.world_mut().resource_mut::<Time>().advance_by(std::time::Duration::from_secs_f32(2.5));
+        app.update();
+        assert!(app.world().resource::<CornerMessages>().showing().is_none());
+        assert_eq!(app.world_mut().query_filtered::<Entity, With<AreaRoot>>().iter(app.world()).count(), 0);
+        assert_eq!(run_query_num(app.world_mut(), "SetFunctionValue (GetNumQueuedCornerMessages)"), 0.0);
+    }
+
+    #[test]
+    fn every_queued_corner_line_reaches_itr_listeners_once() {
+        // #9041: ELMO hears the corner messages only through ITR:OnCornerMessage, so the
+        // lines gameplay systems push themselves (a challenge, a critical hit) go there too;
+        // one `fnv-game` announced itself (MessageEx: `already_queued`) is not sent twice.
+        let mut app = corner_test_app();
+        {
+            let mut script = app.world_mut().resource_mut::<crate::script::ScriptState>();
+            let game = &mut script.rt.as_mut().unwrap().game;
+            let handler = r#"SetEventHandler "ITR:OnCornerMessage" (Begin Function {string_var text, int type, string_var icon, string_var sound, float seconds, int meta}
+PrintC "%z|%g" text seconds
+End)"#;
+            game.run_source(handler, fnv_game::game::RunCtx::default()).unwrap();
+        }
+        {
+            let mut corner = app.world_mut().resource_mut::<CornerMessages>();
+            assert!(corner.push(note("Challenge completed: Test", Some(3.0))));
+            assert!(corner.push(Note { text: "Already announced".into(), already_queued: true, ..Note::default() }));
+            // A repeat the corner leaves out is not announced either.
+            assert!(!corner.push(Note { text: "Already announced".into(), already_queued: true, ..Note::default() }));
+        }
+        app.update();
+        let mut script = app.world_mut().resource_mut::<crate::script::ScriptState>();
+        let game = &mut script.rt.as_mut().unwrap().game;
+        game.console_out.clear();
+        game.tick();
+        assert_eq!(game.console_out, ["Challenge completed: Test|3"]);
+        game.console_out.clear();
+        game.tick();
+        assert!(game.console_out.is_empty());
+    }
+
+    #[test]
+    fn vanilla_corner_messages_without_script_calls_behave_identically() {
+        let mut app = corner_test_app();
+        {
+            let mut corner = app.world_mut().resource_mut::<CornerMessages>();
+            corner.push(note("Vanilla one", Some(2.0)));
+            corner.push(note("Vanilla two", Some(2.0)));
+        }
+        app.update();
+        assert_eq!(app.world().resource::<CornerMessages>().showing().unwrap().text, "Vanilla one");
+        assert_eq!(app.world().resource::<CornerMessages>().waiting(), 1);
+        assert_eq!(app.world_mut().query_filtered::<Entity, With<AreaRoot>>().iter(app.world()).count(), 1);
+
+        // Held behind a menu keeps the message paused and hidden without clearing it.
+        app.world_mut().resource_mut::<NextState<crate::PlayState>>().set(crate::PlayState::Menu);
+        app.update();
+        app.world_mut().resource_mut::<Time>().advance_by(std::time::Duration::from_secs_f32(10.0));
+        app.update();
+        assert_eq!(app.world().resource::<CornerMessages>().showing().unwrap().text, "Vanilla one");
+        assert_eq!(app.world().resource::<CornerMessages>().waiting(), 1);
+
+        // Back in Playing, reset the frame delta before unpausing, then advance past
+        // display time + fade so "Vanilla two" takes over.
+        app.world_mut().resource_mut::<Time>().advance_by(std::time::Duration::ZERO);
+        app.world_mut().resource_mut::<NextState<crate::PlayState>>().set(crate::PlayState::Playing);
+        app.update();
+        assert_eq!(app.world().resource::<CornerMessages>().showing().unwrap().text, "Vanilla one");
+        app.world_mut().resource_mut::<Time>().advance_by(std::time::Duration::from_secs_f32(2.5));
+        app.update();
+        assert_eq!(app.world().resource::<CornerMessages>().showing().unwrap().text, "Vanilla two");
+        assert_eq!(app.world().resource::<CornerMessages>().waiting(), 0);
+    }
+
+    fn run_scripts_test_app() -> App {
+        use crate::script::{run_scripts, ScriptState};
+        use crate::sim::SimState;
+        use std::sync::LazyLock;
+
+        static SCHEMA: LazyLock<fnv_esm::Schema> = LazyLock::new(|| {
+            let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schemas/fnv");
+            fnv_esm::Schema::load_dir(root).unwrap()
+        });
+        static LO: LazyLock<fnv_esm::LoadOrder<'static>> = LazyLock::new(|| fnv_esm::LoadOrder::new(&[]).unwrap());
+        static INDEX: LazyLock<fnv_world::WorldIndex> = LazyLock::new(|| fnv_world::WorldIndex::build(&LO, &SCHEMA));
+
+        let script_state = ScriptState::over_no_plugins();
+        let (forms, refs) = {
+            let rt = script_state.rt.as_ref().unwrap();
+            (rt.game.world.forms, rt.game.world.placed)
+        };
+        let sim = SimState {
+            forms,
+            refs,
+            world: fnv_sim::World::new(forms, refs, fnv_sim::SimConfig::default()),
+        };
+
+        let mut app = App::new();
+        app.add_plugins(bevy::state::app::StatesPlugin)
+            .init_state::<crate::PlayState>()
+            .insert_resource(crate::PlayWorld(crate::PlayData {
+                lo: &LO,
+                schema: &SCHEMA,
+                index: &INDEX,
+                world: 0,
+                interior: None,
+                eye: [0.0; 3],
+                heading_deg: 0.0,
+                pitch_deg: 0.0,
+                auto_walk: 0.0,
+                start_at_cell_spot: false,
+                packages: false,
+            }))
+            .insert_resource(crate::Location { world: 0, interior: None })
+            .insert_resource(sim)
+            .insert_resource(script_state)
+            .init_resource::<Time>()
+            .init_resource::<Assets<Image>>()
+            .init_resource::<MessagePanel>()
+            .init_resource::<crate::pause::PlayClock>()
+            .init_resource::<crate::pause::Paused>()
+            .init_resource::<crate::pause::Page>()
+            .init_resource::<crate::loading::Loading>()
+            .init_resource::<crate::tiles::mods::ModsPage>()
+            .init_resource::<crate::phys::PhysState>()
+            .init_resource::<crate::script_hud::ScriptHud>()
+            .init_resource::<CornerMessages>()
+            .init_resource::<crate::quest_messages::QuestMessages>()
+            .add_message::<crate::RefChanged>()
+            .add_message::<crate::fade::RefFade>()
+            .add_message::<crate::RefRepose>()
+            .add_message::<crate::loading::TravelRequest>()
+            .add_message::<crate::OpenContainer>()
+            .add_message::<crate::ItemUsed>()
+            .add_message::<crate::furniture::UseFurniture>()
+            .add_message::<crate::terminal::OpenTerminal>()
+            .add_message::<crate::lockpick::OpenLockpick>()
+            .add_message::<crate::save::LoadRefused>()
+            .add_systems(Update, (run_scripts, note_notices, draw).chain());
+
+        let _ = app.world_mut().resource_mut::<crate::phys::PhysState>().place_player([0.0; 3], 60.0, 1000.0);
+        app
+    }
+
+    #[test]
+    fn run_scripts_syncs_engine_messages_and_intra_frame_clear_message_queue() {
+        use crate::script::ScriptState;
+
+        let mut app = run_scripts_test_app();
+
+        // Frame 1: an engine system queues a corner notice before scripts run.
+        app.world_mut().resource_mut::<CornerMessages>().push(note("Engine notice", Some(5.0)));
+        app.update();
+        assert_eq!(app.world().resource::<CornerMessages>().showing().unwrap().text, "Engine notice");
+        assert_eq!(run_query_num(app.world_mut(), "SetFunctionValue (GetNumQueuedCornerMessages)"), 1.0);
+
+        // Frame 2: console runs MessageEx -> ClearMessageQueue -> MessageEx in one frame.
+        let call = |line: &str| crate::console::ConsoleCall::programmatic(line.into(), None);
+        {
+            let mut script = app.world_mut().resource_mut::<ScriptState>();
+            script.console.push(call("MessageEx \"pre-clear\""));
+            script.console.push(call("ClearMessageQueue"));
+            script.console.push(call("MessageEx \"post-clear\""));
+        }
+        app.world_mut().resource_mut::<Time>().advance_by(std::time::Duration::from_millis(16));
+        app.update();
+
+        // Only "post-clear" survives in CornerMessages and GetNumQueuedCornerMessages reads 1.
+        let corner = app.world().resource::<CornerMessages>();
+        assert_eq!(corner.total(), 1);
+        assert_eq!(corner.showing().unwrap().text, "post-clear");
+        assert_eq!(corner.waiting(), 0);
+        assert_eq!(run_query_num(app.world_mut(), "SetFunctionValue (GetNumQueuedCornerMessages)"), 1.0);
+    }
+
+    #[test]
+    fn ui_clear_preserves_event_watermark_and_count_until_run_scripts_drains_events() {
+        let mut app = run_scripts_test_app();
+
+        // Frame 1: an existing corner message is showing on screen.
+        app.world_mut().resource_mut::<CornerMessages>().push(note("Old message", Some(5.0)));
+        app.update();
+        assert_eq!(app.world().resource::<CornerMessages>().showing().unwrap().text, "Old message");
+        assert_eq!(app.world_mut().query_filtered::<Entity, With<AreaRoot>>().iter(app.world()).count(), 1);
+
+        // Simulate a PlaySet::Ui script (e.g. terminal result script) running
+        // MessageEx "pre" -> ClearMessageQueue -> MessageEx "post" while leaving
+        // Game::events undrained until next frame's run_scripts.
+        let count = run_query_num(
+            app.world_mut(),
+            "MessageEx \"pre\"\nClearMessageQueue\nMessageEx \"post\"\nSetFunctionValue (GetNumQueuedCornerMessages)",
+        );
+        assert_eq!(count, 1.0);
+
+        // Run only note_notices + draw (before run_scripts): "Old message" is cleared and
+        // its AreaRoot despawned, while the event watermark and pending count=1 stay intact.
+        let mut ui_schedule = Schedule::default();
+        ui_schedule.add_systems((note_notices, draw).chain());
+        ui_schedule.run(app.world_mut());
+        assert!(app.world().resource::<CornerMessages>().showing().is_none());
+        assert_eq!(app.world_mut().query_filtered::<Entity, With<AreaRoot>>().iter(app.world()).count(), 0);
+        assert_eq!(run_query_num(app.world_mut(), "SetFunctionValue (GetNumQueuedCornerMessages)"), 1.0);
+        assert_eq!(app.world().resource::<crate::script::ScriptState>().rt.as_ref().unwrap().game.hud.corner_clear_event_index, Some(1));
+
+        // Next frame's run_scripts drains Game::events: "pre" is suppressed and only "post" shows.
+        app.world_mut().resource_mut::<Time>().advance_by(std::time::Duration::from_millis(16));
+        app.update();
+        let corner = app.world().resource::<CornerMessages>();
+        assert_eq!(corner.total(), 1);
+        assert_eq!(corner.showing().unwrap().text, "post");
+        assert_eq!(corner.waiting(), 0);
+        assert_eq!(run_query_num(app.world_mut(), "SetFunctionValue (GetNumQueuedCornerMessages)"), 1.0);
+    }
+
+    #[test]
+    fn run_scripts_preserves_pre_script_clear_and_message_counts() {
+        use crate::script::ScriptState;
+
+        let mut app = run_scripts_test_app();
+        let call = |line: &str| crate::console::ConsoleCall::programmatic(line.into(), None);
+
+        // Frame 1: two messages sit in CornerMessages from the prior frame.
+        {
+            let mut corner = app.world_mut().resource_mut::<CornerMessages>();
+            corner.push(note("Stale one", Some(5.0)));
+            corner.push(note("Stale two", Some(5.0)));
+        }
+        app.update();
+        assert_eq!(app.world().resource::<CornerMessages>().total(), 2);
+        assert_eq!(run_query_num(app.world_mut(), "SetFunctionValue (GetNumQueuedCornerMessages)"), 2.0);
+
+        // Simulate a pre-run_scripts script (PlaySet::Activation / dialogue) calling
+        // ClearMessageQueue before run_scripts runs in the same frame.
+        assert_eq!(
+            run_query_num(app.world_mut(), "ClearMessageQueue\nSetFunctionValue (GetNumQueuedCornerMessages)"),
+            0.0
+        );
+        app.world_mut().resource_mut::<ScriptState>().console.push(call("SetModLocalData \"after_clear\" (GetNumQueuedCornerMessages)"));
+        app.world_mut().resource_mut::<Time>().advance_by(std::time::Duration::from_millis(16));
+        app.update();
+        assert_eq!(run_query_num(app.world_mut(), "SetFunctionValue (GetModLocalData \"after_clear\")"), 0.0);
+        assert_eq!(app.world().resource::<CornerMessages>().total(), 0);
+
+        // Now push one message into CornerMessages, then simulate a pre-run_scripts
+        // MessageEx before run_scripts runs: run_scripts must read 2, not stale 1.
+        app.world_mut().resource_mut::<CornerMessages>().push(note("Existing", Some(5.0)));
+        app.update();
+        assert_eq!(run_query_num(app.world_mut(), "SetFunctionValue (GetNumQueuedCornerMessages)"), 1.0);
+        assert_eq!(
+            run_query_num(app.world_mut(), "MessageEx \"from activate\"\nSetFunctionValue (GetNumQueuedCornerMessages)"),
+            2.0
+        );
+        app.world_mut().resource_mut::<ScriptState>().console.push(call("SetModLocalData \"after_msg\" (GetNumQueuedCornerMessages)"));
+        app.world_mut().resource_mut::<Time>().advance_by(std::time::Duration::from_millis(16));
+        app.update();
+        assert_eq!(run_query_num(app.world_mut(), "SetFunctionValue (GetModLocalData \"after_msg\")"), 2.0);
+        assert_eq!(app.world().resource::<CornerMessages>().total(), 2);
     }
 }

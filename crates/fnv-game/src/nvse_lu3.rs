@@ -40,12 +40,16 @@ fn text(args: &[XVal], k: usize) -> String {
 /// The session state of batch 3.
 #[derive(Debug, Clone, Default)]
 pub struct Lu3State {
-    /// Perks whose entries a script changed: a copy of the record with the changes.
+    /// Perks whose definition a script changed for the session (entries, `SetPerkLevel`,
+    /// `SetPerkFlag`, `LNSetIsPlayable`): a copy of the record with the changes. Carried
+    /// across same-run loads via `Game::take_session` / `put_session`, not saved
+    /// [hypothesis: session-only, like other record setters].
     pub perk_edits: HashMap<FormId, PerkDef>,
     /// CopyFaceGenFrom's backup of an actor's look before its first copy, to undo it:
     /// its race, its sex and how many face matches it had.
     pub face_backup: HashMap<FormId, (Option<FormId>, bool, usize)>,
-    /// The player's cell at the last frame, for OnCellEnter and OnCellExit.
+    /// The player's cell at the last frame, for OnCellEnter and OnCellExit; `None` in a
+    /// game just started or loaded, so its first cell is entered (`Game::lu3_tick`).
     pub last_cell: Option<FormId>,
 }
 
@@ -56,15 +60,31 @@ impl Game<'_> {
         self.lu3.perk_edits.get(&perk).or_else(|| self.data.perks.get(&perk))
     }
 
+    /// Mutable session copy of a perk's definition (cloned from the authored record on
+    /// first edit); `None` when `perk` is not a `PERK` form.
+    pub(crate) fn perk_def_mut(&mut self, perk: FormId) -> Option<&mut PerkDef> {
+        if !self.lu3.perk_edits.contains_key(&perk) {
+            let def = self.data.perks.get(&perk)?.clone();
+            self.lu3.perk_edits.insert(perk, def);
+        }
+        self.lu3.perk_edits.get_mut(&perk)
+    }
+
     /// Each frame (`Game::tick`): the player's cell changed, so OnCellExit with the cell
     /// left, then OnCellEnter with the cell entered [documented: the pages, "when the
     /// player changes cells"; hypothesis: the exit first]. Exterior cells count when the
-    /// player crosses their borders [documented: OnCellEnter's note]. Nothing the first
-    /// frame (no cell left yet) [hypothesis].
+    /// player crosses their borders [documented: OnCellEnter's note]. The first frame the
+    /// player is in a cell after a game starts or a save loads (`last_cell` is not carried
+    /// across a load, `Game::take_session`) sends OnCellEnter with that cell and no
+    /// OnCellExit, as the player came from no cell [hypothesis, #8969: Desert Natural
+    /// Weathers sets its quest's worldspace only from its OnCellEnter handler, registered
+    /// in MenuMode 4 under GetGameRestarted, and its weather shuffle reads it; with nothing
+    /// sent there the shuffle did nothing until the player crossed a cell border. Observer
+    /// check 8969-cell-enter-after-load].
     pub(crate) fn lu3_tick(&mut self) {
         let now = self.cell_of(FormId::PLAYER_REF);
         let was = std::mem::replace(&mut self.lu3.last_cell, now);
-        if now == was || was.is_none() {
+        if now == was {
             return;
         }
         if let Some(c) = was {
@@ -115,11 +135,7 @@ pub(crate) fn nth_entry_of<'g>(g: &'g Game, perk: FormId, i: f64) -> Option<&'g 
 
 /// The perk's Nth entry to change for the session (a copy made the first time).
 pub(crate) fn perk_entry_mut<'g>(g: &'g mut Game, perk: FormId, i: f64) -> Option<&'g mut crate::data::PerkEntry> {
-    if !g.lu3.perk_edits.contains_key(&perk) {
-        let def = g.data.perks.get(&perk)?.clone();
-        g.lu3.perk_edits.insert(perk, def);
-    }
-    let d = g.lu3.perk_edits.get_mut(&perk)?;
+    let d = g.perk_def_mut(perk)?;
     let k = nth_entry(d, i)?;
     d.entries.get_mut(k)
 }
@@ -144,7 +160,7 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
             zero
         }
         // ---- the Anim Object's idle (ANIO DATA) [documented: Get/SetAnimObjectIdle];
-        // the setter takes an IDLE only [hypothesis].
+        // the setter takes an IDLE only (see docs/spec-notes/ext-lutana.md §10).
         "getanimobjectidle" | "getanioidle" => {
             let Some(a) = form(args, 0).filter(|&a| of_sig(g, a, &[b"ANIO"])) else { return Some(Ok(XVal::Ref(0))) };
             match crate::nvse::record_value(g, a, "DATA", "") {
@@ -169,13 +185,21 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
                 .collect();
             XVal::Array(g.ext.new_array(ArrayKind::StringMap, entries))
         }
-        // The colours are floats of 0 to 255 [documented: the schema's LSCT; the page's
-        // example sets 59.3]; a value that is no number sets nothing.
+        // Raw floats stored verbatim as f32 (no 0..255 clamping, and NaN stored verbatim)
+        // [documented: the schema's LSCT; observed: Fallout: New Vegas 1.4.0.525 +
+        // xNVSE 6.4.9 + JIP LN 57.30, 2026-11-23/24, GSDocMitchellHouse (0x00103DF9),
+        // 10 official base masters, `jip_09_lsct_text_rgb_clamp`
+        // (`tools/capture/nvse/catalogs/wave4a_extenders.json`):
+        // `PROBE|jip_09_lsct_text_rgb_clamp|n0=3,init=(255.0,180.0,53.0),over=(59.3,181.0,300.0),neg=(-10.0,100.0,50.0)`
+        // and `w4d_25_lsct_rgb_nan_and_password_key`
+        // (`tools/capture/nvse/catalogs/wave4d_extenders.json`, #3679 / #3803):
+        // `PROBE|w4d_25_lsct_rgb_nan_and_password_key|lsct(0=255.0,180.0,53.0|nan=-nan(ind),123.5,45.0)|door(0->1)|termRef(0->1)`;
+        // no DLL or source consulted].
         "setloadscreentypetextrgb" => {
             if let Some(t) = form(args, 0).filter(|&t| of_sig(g, t, &[b"LSCT"])) {
                 for (k, p) in ["font_1_red", "font_1_green", "font_1_blue"].iter().enumerate() {
-                    if let Some(v) = crate::nvse::field_number(num(args, k + 1, f64::NAN), 0.0, 255.0) {
-                        g.field_overrides.insert((t, format!("DATA/{p}")), XVal::Num(v));
+                    if let Some(XVal::Num(v)) = args.get(k + 1) {
+                        g.field_overrides.insert((t, format!("DATA/{p}")), XVal::Num(f64::from(*v as f32)));
                     }
                 }
             }
@@ -214,13 +238,17 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
             }
             zero
         }
-        // `flag state [actorBase]`: a Template Data flag, 1 Use Traits … 512 Use Script
-        // [documented: the page's table; ACBS template_flags]. One flag of the table at a
-        // time [hypothesis: the IDs are single bits].
+        // `flag state [actorBase]`: ACBS `template_flags` bits 1 Use Traits … 512 Use Script,
+        // accepting single bits or multi-bit masks [documented: the page's table; ACBS
+        // template_flags; observed: `w6d2_28_actor_template_setters_and_flags`,
+        // `w6d2p2_51_actor_template_flag_mask3`]. Clamping to `1..=0x3FF` (ignoring `raw <= 0`
+        // or bits outside `0x3FF`) is [design] / [hypothesis] (unprobed outside `1..=3` and
+        // the documented `1..=512` bit table).
         "setactortemplateflag" => {
-            let flag = num(args, 0, 0.0) as u64;
+            let raw = num(args, 0, 0.0) as i64;
             if let Some(a) = form(args, 2).or(subject).map(|f| base(g, f)).filter(|&a| of_sig(g, a, &[b"NPC_", b"CREA"])) {
-                if flag.is_power_of_two() && flag <= 512 {
+                if raw > 0 && (raw as u64) & !0x3FF == 0 {
+                    let flag = raw as u64;
                     let old = crate::nvse::record_value(g, a, "ACBS", "template_flags").and_then(|v| v.num().ok()).unwrap_or(0.0) as u64;
                     let new = if num(args, 1, 0.0) != 0.0 { old | flag } else { old & !flag };
                     g.field_overrides.insert((a, "ACBS/template_flags".into()), XVal::Num(new as f64));
@@ -276,8 +304,7 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
         }
         // `newBase` on a reference: its base for the session, of another type too
         // [documented: SetBaseForm, JIP LN 56.70]. The drawn reference changes when its
-        // 3D is built again [hypothesis: the page says it updates loaded 3D; engine
-        // follow-up].
+        // 3D is built again (see docs/spec-notes/ext-lutana.md §10; engine follow-up).
         "setbaseform" => {
             if let (Some(r), Some(b)) = (subject, form(args, 0)) {
                 if g.data.sig(b).is_some() && r != FormId::PLAYER_REF {
@@ -326,31 +353,34 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
             let (a, Some(p)) = (subject.unwrap_or(FormId::PLAYER_REF), form(args, 0).filter(|&p| g.data.perks.contains_key(&p))) else { return Some(Ok(zero)) };
             let max = g.data.perks.get(&p).map_or(1, |d| d.ranks.max(1));
             let rank = (num(args, 1, 0.0).max(0.0) as u8).min(max);
+            // rank == 0 (or negative, clamped to 0) leaves the held rank unchanged
+            // [observed: lu3 perkrank; Fallout: New Vegas 1.4.0.525 + xNVSE 6.4.9 +
+            // JIP LN 57.30, 2026-11-23, GSDocMitchellHouse (0x00103DF9), 10 official
+            // base masters, `b3_lut_13_set_perk_rank_clamp`
+            // (`tools/capture/nvse/catalogs/wave4b_extenders.json`, #3679):
+            // `PROBE|b3_lut_13_set_perk_rank_clamp|r0=0,after9=1,after0=1`; no DLL or
+            // source consulted].
             if rank == 0 {
                 return Some(Ok(zero));
             }
             if a != FormId::PLAYER_REF {
                 let held = &mut g.extra.entry(a).or_default().perks;
-                if rank == 0 {
-                    held.remove(&p);
-                } else {
-                    held.insert(p, rank);
-                }
+                held.insert(p, rank);
                 g.sync_perk_abilities_of(a);
             } else if num(args, 2, 0.0) != 0.0 {
-                if rank == 0 {
-                    g.player.teammate_perks.remove(&p);
-                } else {
-                    g.player.teammate_perks.insert(p);
-                }
+                g.player.teammate_perks.insert(p);
             } else {
                 let before = g.player.perks.get(&p).copied().unwrap_or(0);
                 if rank > before {
-                    while g.player.perks.get(&p).copied().unwrap_or(0) < rank {
+                    let mut held = before;
+                    while held < rank {
                         crate::perks::gain_rank(g, p);
+                        let next = g.player.perks.get(&p).copied().unwrap_or(0);
+                        if next <= held {
+                            break;
+                        }
+                        held = next;
                     }
-                } else if rank == 0 {
-                    g.player.perks.remove(&p);
                 } else if rank < before {
                     g.player.perks.insert(p, rank);
                 }
@@ -465,7 +495,12 @@ fn equip(g: &mut Game, a: FormId, item: FormId, health: f64, mods: Option<u8>, l
         }
     };
     let pick = fnv_sim::Pick { condition, mods };
+    g.itr_before_weapon_equip(a, item, pick, false);
     let Ok(e) = g.world.equip_at(a, item, pick) else { return };
+    // Named in the log, as EquipItem's (`crate::functions::items::equip_item`, #9038).
+    if a == FormId::PLAYER_REF && g.world.resolve_item(item).is_some_and(|it| it.kind == fnv_sim::forms::ItemKind::Weapon) {
+        tracing::info!("script: EquipItemData or SetEquippedData equips {} ({item}) on the player, taking off {:?}", g.data.name(item), e.unequipped);
+    }
     if !e.consumed && lock {
         let _ = g.world.lock_equip(a, item, Some(fnv_sim::world::EquipLock::NoUnequip));
     }

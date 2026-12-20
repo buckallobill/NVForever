@@ -63,7 +63,14 @@ this item). Everything below that is not tagged otherwise is [hypothesis].
 - **What can be held**: under the crosshair ray, within the activation reach (150), a
   reference whose collision became one dynamic body (placed clutter, a dropped item),
   or a corpse's ragdoll (the body nearest the hit). Not: living actors, static or
-  keyframed collision, a reference with several dynamic bodies.
+  keyframed collision, a reference with several dynamic bodies, and a body on the
+  non-collidable layer (15): the ray passes through it. The pickable plants White Horse
+  Nettle and Broc Flower have one dynamic box of 45 kg there [observed: `fnvtool nif
+  decode`]; held, they came off the ground whole (#3389). They stay rooted [hypothesis: the
+  players' report; observer check 278]. That body is placed fixed and touching nothing
+  (`fnv_phys` world.rs `rooted`), so walking into one, a blast or a body falling on it
+  leaves it be (#4917) [design: in the original nothing but the grab key moved them,
+  and one let go fell through the ground, observer check 278].
 - **Where**: the grip is the hit point on the body; it is wanted on the crosshair ray at
   the distance it was picked up at, no nearer than 50 units. The body hangs from that
   point and turns about it (its spin damped to 5 % a second).
@@ -76,7 +83,14 @@ this item). Everything below that is not tagged otherwise is [hypothesis].
 - **Let go**: when the key comes up (dropped, it falls); Use throws it along the view at
   2500 kg·units/s over its mass, at most 600 units/s; it is dropped when it is more than
   90 units from where it is wanted (caught on something), when play stops (a menu, VATS,
-  furniture) or when its body is gone (its cell unloaded).
+  furniture) or when its body is gone (its cell unloaded). Also when the input holds are
+  cancelled (a device lost or rebound, whose key-up may never come), and a grip the
+  physics keeps with no grab of the player's behind it is let go at once [design, #6943].
+- **Passed by the player's rays**: the player's own shots and swings, the crosshair's
+  pick and the aimed-at name pass the held body, which is carried in front of the eye
+  [design, #6943: a player reported an invisible mole rat carcass at the view that named
+  itself in the crosshair and stopped every shot until a reload]. Others' shots still
+  strike it.
 - **Weight**: a body heavier than `fGrabMaxWeightWalking` is not picked up; while one
   heavier than `fGrabMaxWeightRunning` is held the player walks. The plugins set
   neither, so 100 kg and 25 kg are used; a plugin's GMST of that name is read instead.
@@ -89,8 +103,18 @@ this item). Everything below that is not tagged otherwise is [hypothesis].
 ## 4. Scripts
 
 The engine tells `fnv_game` what is held (`Game::set_player_grab`) when a grab starts
-and ends. A change runs the OnRelease blocks of the object let go, then the OnGrab
-blocks of the one picked up (the player as their action reference). IsPlayerGrabbedRef
+and ends (manual release, throw, caught/out-of-range drop, play stopped by a menu/VATS/
+furniture, body or reference gone from simulation/physics, or physics teardown [design]).
+A change updates `senses.grabbed`, runs the OnRelease blocks and `OnPlayerRelease`
+extender event handlers of the object let go, then the OnGrab blocks and `OnPlayerGrab`
+extender event handlers of the one picked up (the player as the block action reference,
+and the grabbed/released reference as `arg0` and calling reference for `OnPlayerGrab` /
+`OnPlayerRelease`, plain and colon-qualified `:formType`) [documented: GECK wiki
+OnPlayerGrab, OnPlayerRelease; hypothesis: handler-vs-block order, colon-qualified
+`:formType` delivery, calling reference `this = grabbedRef`, and `IsPlayerGrabbedRef` /
+`GetPlayerGrabbedRef` reading the updated grab state inside handlers]. Repeating the same
+grab state is a no-op (zero double-fire), and when no `OnPlayerGrab` / `OnPlayerRelease`
+handlers are registered the event path allocates nothing [design]. IsPlayerGrabbedRef
 answers from it (0 at rest [observed: function probes, script-function-coverage.md]).
 Not saved: a save made while holding loads with nothing held.
 

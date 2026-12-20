@@ -387,12 +387,16 @@ fn publish_limbs(
     mut out: ResMut<ActorParts>,
     rigs: Query<(&ActorRig, &LimbRig, &InheritedVisibility, Option<&WeaponHold>)>,
     nodes: Query<&GlobalTransform>,
-    held: Query<(&HeldWeapon, &GlobalTransform, &Aabb), Without<OnBack>>,
+    held: Query<(Entity, &HeldWeapon, &GlobalTransform, &Aabb), Without<OnBack>>,
+    visual_base: Option<Res<crate::codemod_visual::BaseGlobals>>,
 ) {
+    let base = |entity| visual_base.as_deref().and_then(|poses| poses.get(entity));
+    let node = |entity| base(entity).or_else(|| nodes.get(entity).ok());
     out.by_ref.clear();
     // The shapes of the weapons in hand, by actor.
     let mut weapons: HashMap<u32, (FormId, Vec<ShapeBox>)> = HashMap::new();
-    for (h, g, aabb) in &held {
+    for (entity, h, drawn, aabb) in &held {
+        let g = base(entity).unwrap_or(drawn);
         weapons.entry(h.reference).or_insert_with(|| (h.weapon, Vec::new())).1.push((g.affine(), Vec3::from(aabb.center), Vec3::from(aabb.half_extents)));
     }
     for (rig, limb, vis, hold) in &rigs {
@@ -402,11 +406,11 @@ fn publish_limbs(
         let mut posed = PosedParts { data: limb.data, segments: Vec::new(), weapon: None };
         for (n, (part, kind, chain, tip)) in limb.chains.iter().enumerate() {
             // The ragdoll shape's width at the actor's scale (its bone's).
-            let scale = chain.first().and_then(|&e| nodes.get(e).ok()).map_or(1.0, |g| g.affine().matrix3.x_axis.length());
+            let scale = chain.first().and_then(|&e| node(e)).map_or(1.0, |g| g.affine().matrix3.x_axis.length());
             let radius = limb.radii.get(n).copied().flatten().map(|r| r * scale);
-            let mut pts: Vec<[f32; 3]> = chain.iter().filter_map(|&e| nodes.get(e).ok()).map(|g| nvf_play::space::to_game(g.translation())).collect();
+            let mut pts: Vec<[f32; 3]> = chain.iter().filter_map(|&e| node(e)).map(|g| nvf_play::space::to_game(g.translation())).collect();
             // A head that stops at the base of the skull ends at its crown instead.
-            if let (Some(tip), Some(end)) = (tip, chain.last().and_then(|&e| nodes.get(e).ok())) {
+            if let (Some(tip), Some(end)) = (tip, chain.last().and_then(|&e| node(e))) {
                 if pts.len() == chain.len() && pts.len() >= 2 {
                     *pts.last_mut().expect("two points") = nvf_play::space::to_game(end.transform_point(*tip));
                 }
@@ -564,5 +568,27 @@ mod tests {
         let (names, parents, bind) = biped();
         let chains = part_chains(&names, &parents, &bind, &[Some("Bip01 L Foot")]);
         assert_eq!(chains, vec![(0, vec![6])]);
+    }
+
+    /// A single-part torso BPTD rooted at a pelvis node under `Bip01 NonAccum` produces a
+    /// body-part chain for part 0 rather than falling back to the whole-actor capsule (#3435).
+    #[test]
+    fn a_single_part_pelvis_builds_a_part_zero_chain() {
+        let nodes: [(&str, Option<usize>, [f32; 3]); 7] = [
+            ("Scene Root", None, [0.0, 0.0, 0.0]),
+            ("Bip01", Some(0), [0.0, 0.0, 0.0]),
+            ("Bip01 NonAccum", Some(1), [0.0, 0.0, 0.0]),
+            ("Bip01 Pelvis", Some(2), [0.0, 0.0, 10.0]),
+            ("Bip01 Spine", Some(3), [10.0, 0.0, 10.0]),
+            ("Bip01 Head", Some(4), [20.0, 0.0, 10.0]),
+            ("Bip01 Tail", Some(3), [-10.0, 0.0, 10.0]),
+        ];
+        let names: Vec<Option<String>> = nodes.iter().map(|n| Some(n.0.to_string())).collect();
+        let parents: Vec<Option<usize>> = nodes.iter().map(|n| n.1).collect();
+        let bind: Vec<Vec3> = nodes.iter().map(|n| Vec3::from(n.2)).collect();
+        let chains = part_chains(&names, &parents, &bind, &[Some("Bip01 Pelvis")]);
+        assert!(!chains.is_empty() && chains.iter().all(|(part, chain)| *part == 0 && !chain.is_empty()), "{chains:?}");
+        assert_eq!(chains[0].1.first().copied(), Some(3), "starts at Bip01 Pelvis");
+        assert_eq!(chains[0].1.last().copied(), Some(5), "reaches Bip01 Head");
     }
 }

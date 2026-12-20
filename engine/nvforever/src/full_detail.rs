@@ -1,4 +1,4 @@
-//! The full-detail scenery ring (#2701, Stage 1; docs/design/graphics-enhanced.md §3.20):
+//! The full-detail scenery ring (#2701; docs/design/graphics-enhanced.md §3.20):
 //! with the settings page's Full-detail scenery row at 7 x 7 or 9 x 9, the full models of
 //! static scenery are drawn in the cells just beyond the loaded 5 x 5, out to 3 or 4 grid
 //! steps from the camera's cell, where the distant LOD blocks would stand in for them.
@@ -78,7 +78,7 @@ use bevy::light::NotShadowCaster;
 use bevy::math::Affine3A;
 use bevy::prelude::*;
 use fnv_esm::LoadOrder;
-use fnv_world::placed::{base_object, placement, placement_visible_when_distant, BaseObject, Placement};
+use fnv_world::placed::{base_object, placement_visible_when_distant, BaseObject, Placement};
 use fnv_world::CELL_SIZE;
 use nvf_assets::model::ModelCtx;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -460,6 +460,15 @@ impl FullDetailRing {
         self.radius == 0 || (self.spawning.is_empty() && !self.ahead.busy() && ring_cells(centre, loaded, self.radius).iter().all(|c| self.cells.contains_key(c)))
     }
 
+    /// Nothing of the ring is loading, fading or unloading: [`Self::idle`] around `centre`
+    /// (none indoors), every ring cell fully drawn and staying, none being spawned or
+    /// despawned, nothing read ahead. The benchmark's settings sweep waits for it before it
+    /// measures (#5229); the distant objects take the same cells' fades as movement
+    /// (distant_objects.rs `ring_moving`).
+    pub fn at_rest(&self, centre: Option<Grid>, loaded: i32) -> bool {
+        self.spawning.is_empty() && self.dying.is_empty() && !self.ahead.busy() && self.cells.values().all(RingCellState::full) && centre.is_none_or(|c| self.idle(c, loaded))
+    }
+
     /// Hide a ring cell and despawn it over the next frames; its idle rigs are stilled
     /// ([`fade_ring`]).
     fn retire(&mut self, commands: &mut Commands, e: Entity) {
@@ -499,10 +508,11 @@ pub fn fades_out(steps: i32, ring: i32, shrank: bool) -> bool {
     ring == 0 || steps > ring + 1 || (shrank && steps > ring)
 }
 
-/// Whether a cell whose references the size cut left out should get them now: it is no
-/// longer in the ring's outermost step.
-pub fn small_due(steps: i32, ring: i32, left_out: usize) -> bool {
-    left_out > 0 && steps < ring
+/// Whether a cell whose references the size cut left out should get them now: it is
+/// strictly inside the ring (no longer outermost, not yet inside the loaded radius) and
+/// not already standing by under a loaded cell (#5047).
+pub fn small_due(steps: i32, loaded: i32, ring: i32, under: bool, left_out: usize) -> bool {
+    !under && left_out > 0 && steps > loaded && steps < ring
 }
 
 /// What the ring does with a reference ([`ring_choice`]).
@@ -645,7 +655,11 @@ pub fn stream(
     let tile = terrain.settings.tile;
     {
         let FullDetailRing { cells, spawning, ahead, .. } = ring;
-        let area = AheadArea { centre, inner: loaded + 1, ring: outer, start: idle && !streamer.ahead.busy(), deadline: Some(deadline) };
+        // [design] The ring's reads are far ones, behind the loaded cells' (`near: loaded`
+        // puts every cell of the ring beyond it). What its cells left behind still wait for
+        // is not given up here: the loaded cells' read-ahead may want the same models, and
+        // what it wants is not seen from here.
+        let area = AheadArea { centre, inner: loaded + 1, ring: outer, near: loaded, give_up: false, start: idle && !streamer.ahead.busy(), deadline: Some(deadline) };
         world::read_ahead_cells(&world, ahead, area, |c| cells.contains_key(c) || spawning.contains_key(c), &streamer.hide, ring_models, tile, &mut models);
     }
     if !idle {
@@ -668,8 +682,9 @@ pub fn stream(
             ring.spawning.insert(c, sp);
         }
     }
-    // Drawn cells no longer outermost get what the size cut left out of them.
-    let mut due: Vec<Grid> = ring.cells.iter().filter(|(c, s)| !s.leaving && small_due(steps(**c, centre), outer, s.small.len())).map(|(c, _)| *c).collect();
+    // Drawn cells no longer outermost (and not entering/under a loaded cell) get what the
+    // size cut left out of them.
+    let mut due: Vec<Grid> = ring.cells.iter().filter(|(c, s)| !s.leaving && small_due(steps(**c, centre), loaded, outer, s.under, s.small.len())).map(|(c, _)| *c).collect();
     due.sort_by_key(|&c| order_key(c, centre));
     for c in due {
         if Instant::now() >= deadline {
@@ -691,7 +706,9 @@ pub fn stream(
     let mut missing: Vec<Grid> = want.into_iter().filter(|c| !ring.cells.contains_key(c) && !ring.spawning.contains_key(c)).collect();
     missing.sort_by_key(|&c| (streamer.loaded.contains_key(&c), order_key(c, centre)));
     for c in missing {
-        if Instant::now() >= deadline || !world::cell_ready(&world, &mut ring.ahead, c, &mut models) {
+        // Its models keep the far class the ring read them in (moved up within it).
+        let far = world::cell_priority(c, centre, loaded);
+        if Instant::now() >= deadline || !world::cell_ready(&world, &mut ring.ahead, c, &mut models, far) {
             // Drawn once read ahead (nearest first: a farther cell does not jump the queue).
             break;
         }
@@ -721,7 +738,7 @@ pub fn stream(
         && !ring.ahead.busy()
         && ring_cells(centre, loaded, outer).iter().all(|c| ring.cells.contains_key(c))
         && covers_at_rest(ring.cells.keys(), |c| streamer.fades.contains_key(c))
-        && ring.cells.iter().all(|(c, s)| !s.leaving && (s.under || s.level >= 1.0) && !small_due(steps(*c, centre), outer, s.small.len()));
+        && ring.cells.iter().all(|(c, s)| !s.leaving && (s.under || s.level >= 1.0) && !small_due(steps(*c, centre), loaded, outer, s.under, s.small.len()));
     ring.quiet = rests.then_some(key);
     ring.stats.ms += ms(started);
 }
@@ -854,7 +871,7 @@ enum Spawned {
 #[allow(clippy::too_many_arguments)]
 fn spawn_ring_ref(commands: &mut Commands, ctx: &RefCtx, sp: Target, kept: &mut Kept, r: u32, models: &mut ModelCtx, emittance: &mut EmittanceState, trees: &mut crate::tree::TreeCtx, ring: &mut FullDetailRing) -> Spawned {
     let world = ctx.world;
-    let Some(p) = placement(world.lo, world.schema, r) else { return Spawned::Done };
+    let Some(p) = world.index.placement(world.lo, world.schema, r) else { return Spawned::Done };
     let enabled = world.enabled(&p, 0);
     // Not enabled at the start: drawn when the game runs (its simulation hides it while it
     // is disabled, `activate::sync_visuals`), else (the viewer) left out; deleted: out.
@@ -907,7 +924,7 @@ fn spawn_ring_ref(commands: &mut Commands, ctx: &RefCtx, sp: Target, kept: &mut 
             return Spawned::Later;
         }
         if sp.outer && !flag && SIZE_CUT > 0.0 {
-            let radius = models.model_swapped(&path, false, &base.world_alt_textures).and_then(|m| m.bounds).map(|(lo, hi)| (hi - lo).length() * 0.5 * p.scale);
+            let radius = models.model_swapped(&path, false, &base.world_alt_textures).and_then(|m| m.bounds).map(|(lo, hi)| (hi - lo).length() * 0.5 * p.scale.abs());
             let centre = Vec2::new((ctx.centre.0 as f32 + 0.5) * CELL_SIZE, (ctx.centre.1 as f32 + 0.5) * CELL_SIZE);
             let distance = Vec2::new(p.position[0], p.position[1]).distance(centre);
             if radius.is_some_and(|radius| radius < SIZE_CUT * distance) {
@@ -1160,7 +1177,7 @@ pub struct FullDetailPlugin;
 impl Plugin for FullDetailPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<FullDetailRing>()
-            .add_systems(Update, (stream.run_if(world::world_not_held), fade_ring).chain().after(world::stream).before(fade::fade_cells))
+            .add_systems(Update, (stream.run_if(world::world_not_held).before(nvf_play::PlaySet::Sync), fade_ring).chain().after(world::stream).before(fade::fade_cells))
             .add_systems(Last, report);
     }
 }
@@ -1211,14 +1228,18 @@ mod tests {
     }
 
     /// The size cut never goes stale: references it left out of an outermost cell are due
-    /// once the cell is nearer, never while it is outermost.
+    /// once the cell moves into an inner ring step, never while it is outermost, inside the
+    /// loaded radius, or already covered by a loaded cell (#5047).
     #[test]
     fn left_out_references_come_back_when_the_cell_is_nearer() {
-        assert!(!small_due(4, 4, 12), "still outermost");
-        assert!(small_due(3, 4, 12), "now in the inner ring step");
-        assert!(!small_due(3, 4, 0), "nothing left out");
-        assert!(small_due(3, 4, 1));
-        assert!(!small_due(3, 3, 5) && small_due(2, 3, 5), "7 x 7: outermost is 3");
+        let loaded = 2;
+        assert!(!small_due(4, loaded, 4, false, 12), "still outermost");
+        assert!(small_due(3, loaded, 4, false, 12), "now in the inner ring step");
+        assert!(!small_due(3, loaded, 4, true, 12), "standing by under a loaded cell: no backfill");
+        assert!(!small_due(3, loaded, 4, false, 0), "nothing left out");
+        assert!(small_due(3, loaded, 4, false, 1));
+        assert!(!small_due(2, loaded, 4, false, 12), "inside loaded radius: replaced by loaded cell");
+        assert!(!small_due(3, loaded, 3, false, 5) && !small_due(2, loaded, 3, false, 5), "7 x 7 has no inner ring step to backfill");
     }
 
     /// CPU mirror of Bevy's `get_visibility_range_dither_level` and `visibility_range_dither`

@@ -25,7 +25,7 @@ const CHUNK_SIZE: f32 = CHUNK_CELLS as f32 * CELL_SIZE;
 /// Depth of the skirts hung from open mesh edges (game units).
 const SKIRT: f32 = 256.0;
 /// Colour where a base texture cannot be loaded (as terrain.rs draws it, sRGB).
-const NO_BASE_SRGB: [f32; 3] = [0.45, 0.42, 0.38];
+pub(crate) const NO_BASE_SRGB: [f32; 3] = [0.45, 0.42, 0.38];
 
 /// Generation parameters (also part of the cache key).
 #[derive(Clone, Debug)]
@@ -763,12 +763,12 @@ mod tests {
         cube.extend_from_slice(&own[128..].repeat(5));
         assert!(Dds::parse(&cube).is_ok());
         assert!(!cached_dds_usable(&cube));
-        // A legacy volume (capability bit 0x200000, depth 4): fnv-dds still parses it as
-        // one chain, but it is not what the writer emits.
+        // A legacy volume (capability bit 0x200000, depth 4): fnv-dds refuses it (#5132),
+        // and it is not what the writer emits either.
         let mut volume = own.clone();
         set(&mut volume, 24, 4);
         set(&mut volume, 112, 0x20_0000);
-        assert!(Dds::parse(&volume).is_ok());
+        assert!(Dds::parse(&volume).is_err());
         assert!(!cached_dds_usable(&volume));
         // Five levels for an 8×8 texture (at most four), with the data a parse needs.
         let mut deep = own.clone();

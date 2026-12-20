@@ -2,9 +2,9 @@
 //! The plugin supplies engine metadata, elapsed times and a guarded output path.
 
 mod plugin;
-pub use plugin::{finish_for_exit, FrameTelemetryPlugin};
+pub use plugin::{finish_at_process_end, finish_for_exit, FrameTelemetryPlugin, PROCESS_END_WAIT};
 
-mod git_paths;
+pub(crate) mod git_paths;
 
 pub mod capture;
 pub mod records;
@@ -109,3 +109,6 @@ fn parse_id(raw: Option<&str>, field: &'static str) -> Result<Option<String>, Co
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod codemod_schedule_tests;

@@ -221,6 +221,21 @@ In the interface file [documented: `menus\sleep_wait_menu.xml` and the files it 
     stand still, the running game clock stops (only the waited hours are added), and
     scripts run their MenuMode blocks (code 1012), not their GameMode blocks. Whether the
     picture stands still as well is the menu pause switch (`--menu-pause`).
+    One exception, for quests: after each hour passes, the GameMode block of every
+    running quest's script runs once, and GetSecondsPassed in that run is the seconds
+    of play the hour stands for (3600 over TimeScale: 120 s at 30)
+    (`fnv_game::Game::run_quests_for_waited_hour`). The game clock is not moved for it:
+    object scripts, timers and the first GameMode run after the menu count no waited
+    time. Why: a quest that counts seconds of play across GameMode runs was stopped
+    part-way by a wait that ran MenuMode blocks only. The Strip's street-light show
+    (VStreetLighting) sets `LightsOn` only after its last stage, and by day turns the
+    lamps off only when `LightsOn` is 1, so a wait begun during the dusk show left the
+    beams on by day until the next night [observed: NVForever before the change, #5766].
+    Now the show's stages finish in the first waited hours of the night and the day
+    branch turns the lamps off [hypothesis: the original's wait runs quest scripts
+    during the waited hours; observer check 5766-strip-lights-after-a-wait settles it,
+    and if its beams stay on, this exception goes]. A save made with the beams stuck on
+    keeps them on until the next night's show ends, by the script's own rule.
   - The people (actors living by their packages, `--npc-packages`). They stand still
     while the menu is up, like everything else. For each hour that passes in it:
     1. every actor the periodic choice covers chooses its package for the new hour
@@ -316,8 +331,8 @@ the rules behind them was captured:
   SetPCHasSleepWaitOverride name them]: `sNoWaitInCombat`, `sNoSleepCombat`,
   `sNoWaitHostilActorsNear`, `sNoSleepHostileActorsNear`, `sNoSleepInOwnedBed`,
   `sNoWaitUnderWater`, `sNoWaitWhileAlarmSounding`, `sNoWaitInCell`. Two have records in
-  FalloutNV.esm [observed]: "You cannot wait when enemies are nearby." and "You cannot
-  sleep when enemies are nearby.".
+  FalloutNV.esm [observed]: `sNoWaitHostilActorsNear` and `sNoSleepHostileActorsNear`, the
+  lines about enemies near for waiting and for sleeping.
 - "Hostiles nearby" is the check of `IsHostilesNearby`, "called when Sleep/Wait key is
   pressed", with a distance setting each for outdoors and indoors [documented: GECK wiki
   IsHostilesNearby]; the two settings have no record in the plugin [observed].
@@ -358,34 +373,36 @@ screen instead of the menu, in this order [engineering choice: the order]:
    the world now (radiation markers, irradiated water, explosions' zones: rads a second
    after Rad Resistance above 0, [radiation](radiation.md) §4); rads from aid items do
    not count. Its line is NVForever's.
-5. **A hostile actor near**: the "enemies are nearby" line for waiting or for sleeping
+5. **A hostile actor near**: the enemies-near line for waiting or for sleeping
    (the two texts FalloutNV.esm has). An actor is hostile when it is drawn, alive,
    enabled, not a teammate, not unconscious or restrained, and, by its Aggression:
    Aggressive and the player is an enemy of its factions; Very Aggressive and the
    player is not an ally or a friend of its factions [documented rule of who attacks
    whom, applied to the player as the one seen]; Frenzied [hypothesis: attacks
-   anyone]. Near is within 2048 units outdoors and 1024 indoors [engineering choice:
-   the two settings have no record and no source gives their values]; a plugin that
-   sets `fHostileActorExteriorDistance` or `fHostileActorInteriorDistance` is followed.
+   anyone]. Near is within `fHostileActorExteriorDistance` outdoors and
+   `fHostileActorInteriorDistance` indoors [documented: GECK wiki IsHostilesNearby]:
+   neither has a record in the masters, so their defaults hold, 3000 and 2000
+   [documented: GECK wiki "Complete List of GameSettings"; observed: probe w6d10_45,
+   builtin-gmst-defaults.md, Wave 6D-10] (#8957; NVForever used 2048 and 1024 before).
+   A plugin's record or a script's `SetNumericGameSetting` is followed
+   (`fnv_game::rest::hostile_distance`, also for fast travel, `GetPCCanFastTravel` and
+   `IsHostilesNearby`).
    NVForever's actors do not fight on their own yet, so this is "would attack", not "is
    attacking".
-6. **In combat** [owner request 2026-10-17]: a drawn actor in a combat state (Alert,
-   Combat, Lost) has the player on its target or alert list, which is what IsInCombat
-   on the player reads (`fnv_game::awareness`), limited to the drawn actors
-   [hypothesis: an actor in a cell no longer loaded keeps its combat state after the
-   player left (observed in the corpse-respawn smoke run: cazadors 28000 units away),
-   and the player who went away is not being fought]. It comes after rule 5
-   [hypothesis: in a fight the enemy is near, and the "enemies are nearby" line is the
-   original's own], so it catches a hunter farther away or one the player provoked.
-   The line is `sNoWaitInCombat` or `sNoSleepCombat` [documented names; no record in
-   FalloutNV.esm, so NVForever's wording unless a plugin sets them].
-7. **Trespassing** [owner request 2026-10-17]: the player is in an owned cell, not
+6. **Trespassing** [owner request 2026-10-17]: the player is in an owned cell, not
    public, that is not theirs (`fnv_game::crime`'s trespass cell, the one owners warn
    the player in): an NVForever line, no setting being known for it.
-8. **Someone else's bed** (sleeping only): the bed reference has an owner that is an
+7. **Someone else's bed** (sleeping only): the bed reference has an owner that is an
    actor other than the player, or a faction the player is not in: the
    `sNoSleepInOwnedBed` line [hypothesis: the reference's own owner, as `IsOwner` reads
    it; the cell's owner is not looked at]. The player still lies down on it.
+
+**Removed rule — In combat** [owner decision 2026-12-07, #5014]: Wait and Sleep are
+refused by nearby-hostile radius (`Refusal::HostilesNear`, rule 5) rather than by
+combat status at any distance (`Refusal::InCombat`, `sNoWaitInCombat` / `sNoSleepCombat`).
+An earlier rule followed drawn actors in Alert/Combat/Lost with the player on a target
+or alert list, which blocked outdoor Wait in Goodsprings (`wait-after-coyote-fight`)
+while a distant coyote remained in combat/search beyond the hostile radius.
 
 Where a text's setting has no record (all but the two about enemies), the line is
 NVForever's own wording; a plugin that sets the setting is followed.
@@ -486,15 +503,15 @@ Unattended runs (`NVF_PLAY_TEST_WAIT`, wait.rs), each expecting exit 0:
   NVF_PLAY_TEST_WAIT=24:hours=3,25:accept` with `--cell NovacPlayersRoom --play --hour
   22 --run-seconds 36`: "script: the player uses furniture 000CEB03 (a script's
   Activate)", "wait menu: the bed 000CEB03 has a script: its OnActivate block ran for
-  this sleep", three "sleep: hour …" lines, then "on screen: You are now Well Rested!"
-  and "1 sleeps told to a bed's script" in the wait summary.
+  this sleep", three "sleep: hour …" lines, then the Well Rested message on screen
+  (`on screen: … [message …]`, AbilityWellRestedStartMsg) and "1 sleeps told to a bed's script" in the wait summary.
 - Someone else's bed: `NVF_PLAY_TEST_NEAR=0010B20D NVF_PLAY_TEST_ACTIVATE=16` with
   `--cell GSHouseInterior02 --play --hour 22 --run-seconds 30`: the player lies down,
   then "wait menu: refused (sleep): the bed belongs to GoodspringsFaction; on screen:
   …".
 - Enemies near: `NVF_PLAY_TEST_WAIT=20:open,22:open,24:open,26:open` with `--cell
   Goodsprings --play --pos -46700,64897,4600 --hour 12 --run-seconds 29` (beside the
-  Fiend Violet): "wait menu: refused (wait): FiendVioletRef is hostile and within 2048
+  Fiend Violet): "wait menu: refused (wait): FiendVioletRef is hostile and within 3000
   units (outdoors); on screen: …" with the text of FalloutNV.esm, and "refused (… enemies
   near)" in the wait summary.
 - The people through a wait: `NVF_PLAY_TEST_WAIT=30:open,31:hours=4,32:accept` with

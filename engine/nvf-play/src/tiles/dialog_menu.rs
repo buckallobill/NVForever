@@ -6,7 +6,13 @@
 //!   read, `DialogMenu` is in the tree while a conversation runs (`Game::dialogue`; a
 //!   conversation never sets `Game::menu`) and `super::draw` draws its whole tree at the
 //!   hand-built menu's stacking level, the hand-built menu (`crate::dialogue_menu`) not
-//!   spawned. Off (the default), none of this runs.
+//!   spawned. Off (the default), nothing runs in vanilla conversations; only after a script
+//!   queries a `DialogMenu` UI path or registers an explicit menu `1009` hook
+//!   (`Game::dialog_menu_queried`) do [`install_hook`] and [`publish_system`] lazily sync
+//!   `DialogMenu` traits into `Game::ui_tree` while [`write_system`] remains off so vector
+//!   dialogue drawing and input are untouched (because [`publish_system`] runs before scripts,
+//!   a script whose first and only read comes during a conversation sees the tree on the next
+//!   frame; a hook registered at load latches early enough) [design, #6541].
 //! - **The rules stay in `crate::dialogue`**: it says what the menu shows (`dialogue::view`)
 //!   and which choice is selected. This module only writes that into the tree ([`write`]).
 //! - **When**: so scripts read what the model says and keep what they write, the model's view
@@ -1126,13 +1132,14 @@ pub(crate) fn boundary(game: &mut fnv_game::Game<'_>, written: &mut Written) {
     }
 }
 
-/// With the switch on, the runtime tells [`boundary`] of its transitions. Before anything of the
-/// frame can start a conversation.
+/// With the switch on (or after a script has queried `DialogMenu` / menu `1009`
+/// [design, #6541]), the runtime tells [`boundary`] of its transitions. Before anything
+/// of the frame can start a conversation.
 pub(crate) fn install_hook(mut script: ResMut<crate::script::ScriptState>, switch: Res<super::vanilla::TileMenus>, shared: Res<SharedWritten>) {
-    if !switch.dialog {
+    let Some(rt) = script.rt.as_mut().filter(|rt| rt.game.ui_dialogue_hook.is_none()) else { return };
+    if !switch.dialog && !rt.game.dialog_menu_queried() {
         return;
     }
-    let Some(rt) = script.rt.as_mut().filter(|rt| rt.game.ui_dialogue_hook.is_none()) else { return };
     let shared = shared.0.clone();
     rt.game.ui_dialogue_hook = Some(Box::new(move |g| {
         if let Ok(mut written) = shared.lock() {
@@ -1152,12 +1159,23 @@ fn keep_speaker(game: &fnv_game::Game<'_>, view: Option<&MenuView>, written: &mu
 }
 
 /// A frame's own first step, before its scripts: see the module notes. Nothing is decided here;
-/// [`write_system`] says what came of it.
+/// [`write_system`] says what came of it. When `TileMenus::dialog` is off, returns immediately
+/// with zero work unless a script has latched `Game::dialog_menu_queried` [design, #6541].
 pub(crate) fn publish_system(mut script: ResMut<crate::script::ScriptState>, switch: Res<super::vanilla::TileMenus>, files: super::MenuFiles, sim: Res<crate::sim::SimState>, creator: Option<Res<crate::creator::CreatorMenu>>, shared: Res<SharedWritten>) {
-    if !switch.dialog {
+    let Some(game) = script.rt.as_mut().map(|rt| &mut rt.game) else { return };
+    if !switch.dialog && !game.dialog_menu_queried() {
         return;
     }
-    let Some(game) = script.rt.as_mut().map(|rt| &mut rt.game).filter(|g| g.dialogue.is_some() && g.ui_files.is_some()) else { return };
+    if game.dialogue.is_none() || game.ui_files.is_none() {
+        if !switch.dialog {
+            if let Ok(mut written) = shared.0.lock() {
+                if written.published.is_some() || written.crop.is_some() || written.build_asked {
+                    written.forget(Some(&mut game.ui_tree));
+                }
+            }
+        }
+        return;
+    }
     let Ok(mut written) = shared.0.lock() else { return };
     ask_for_menu(game, &files, &mut written);
     if !prepare(&mut game.ui_tree, &mut written).yes() {
@@ -1190,6 +1208,7 @@ pub(crate) fn write_system(
     mut state: ResMut<DialogTiles>,
     shared: Res<SharedWritten>,
     hint: Res<GoodbyeHint>,
+    touch: Option<Res<crate::dialogue_touch::TouchDialogue>>,
 ) {
     if !switch.dialog {
         return;
@@ -1202,6 +1221,11 @@ pub(crate) fn write_system(
         return;
     };
     let game = &mut rt.game;
+    if touch.is_some_and(|t| t.enabled) {
+        written.fall_back(&mut game.ui_tree);
+        state.set_if_neq(DialogTiles::default());
+        return;
+    }
     if game.dialogue.is_none() || game.ui_files.is_none() {
         written.forget(Some(&mut game.ui_tree));
         state.set_if_neq(DialogTiles::default());
@@ -2295,5 +2319,164 @@ mod tests {
         assert_eq!(pictures_drawn(&ui, "m.dds"), 0, "no bar for a list that fits");
         assert!(!pieces(&ui).is_empty());
         assert_eq!(describe(&ui, &shown(&ui, choosing(vec![row("A.")]), 1, 0)), "tiles: DialogMenu drawn from tiles: speaker \"Nora\", 1 choices, selected 0, row heights [52], list y 300 height 70, scroll 0 of 0, bar false, dim 0, frame plain, hint false");
+    }
+
+    /// Minimal valid `menus\dialog\dialog_menu.xml` matching [`built`] and [`ROW_TEMPLATE`],
+    /// for exercising the real Bevy `install_hook` + `publish_system` pipeline.
+    fn dialog_menu_xml() -> String {
+        format!(
+            concat!(
+                r#"<menu name="DialogMenu"><class>&DialogMenu;</class><_MinListHeight>70</_MinListHeight>"#,
+                r#"<rect name="NOGLOW_BRANCH">"#,
+                r#"<image name="DM_TextBackground"><filename>p.dds</filename><width>800</width><x>40</x></image>"#,
+                r#"<hotrect name="DM_ClickRect"><height>900</height><width>900</width></hotrect>"#,
+                r#"<text name="DM_SpeakerNameLabel"></text>"#,
+                r#"<text name="DM_SpeakerText"><wrapwidth>400</wrapwidth></text>"#,
+                r#"<hotrect name="DM_TopicList"><_scroll_delta>4</_scroll_delta><clipwindow>1</clipwindow><x>100</x><y>300</y><width>700</width>"#,
+                r#"<hotrect name="lb_highlight_box"><width>600</width><x>30</x>"#,
+                r#"<image name="top"><filename>l.dds</filename><height>2</height><width>2</width></image>"#,
+                r#"<image name="left"><filename>l.dds</filename><height>2</height><width>2</width></image>"#,
+                r#"<image name="bottom"><filename>l.dds</filename><height>2</height><width>2</width></image>"#,
+                r#"<image name="right"><filename>l.dds</filename><height>2</height><width>2</width></image>"#,
+                r#"</hotrect>"#,
+                r#"<image name="lb_scrollbar"><alpha>0</alpha><height>40</height><width>30</width>"#,
+                r#"<image name="scrollbar_vert_up"><filename>u.dds</filename><target>1</target><height>5</height><width>30</width><y>15</y></image>"#,
+                r#"<image name="scrollbar_vert_down"><filename>d.dds</filename><target>1</target><height>5</height><width>30</width><y>20</y></image>"#,
+                r#"<hotrect name="scrollbar_vert_page_up"><target>1</target><height>5</height><width>30</width></hotrect>"#,
+                r#"<hotrect name="scrollbar_vert_page_down"><target>1</target><height>5</height><width>30</width><y>5</y></hotrect>"#,
+                r#"<image name="scrollbar_vert_marker"><filename>m.dds</filename><target>1</target><height>5</height><width>30</width><y>10</y></image>"#,
+                r#"</image></hotrect>"#,
+                r#"<rect name="DM_TopBracket"><image name="End"><filename>e.dds</filename></image></rect>"#,
+                r#"<rect name="DM_BottomBracket"><y>640</y><image name="End"><filename>e.dds</filename></image></rect>"#,
+                r#"</rect><template name="{tpl}">{row}</template></menu>"#
+            ),
+            tpl = ROW_TEMPLATE,
+            row = ROW_XML,
+        )
+    }
+
+    fn lazy_sync_app() -> App {
+        let mut app = App::new();
+        let mut script = crate::script::ScriptState::over_no_plugins();
+        {
+            let game = &mut script.rt.as_mut().unwrap().game;
+            let src = MemSource::default().with("menus\\dialog\\dialog_menu.xml", &dialog_menu_xml());
+            fnv_game::ui_loading::load(game, Box::new(src), ["menus\\dialog\\dialog_menu.xml".to_string()]);
+            game.dialogue = Some(fnv_game::dialogue::Conversation {
+                actor: fnv_sim::FormId(0x14),
+                through: None,
+                line: None,
+                choices: vec![fnv_game::dialogue::Choice {
+                    topic: fnv_sim::FormId(0x100),
+                    info: fnv_sim::FormId(0x200),
+                    chars: 5,
+                    prompt: false,
+                    goodbye: true,
+                    darkened: false,
+                    challenge: None,
+                    dumb: false,
+                }],
+                topic_list: true,
+                lines: 1,
+                then: None,
+                ending: false,
+            });
+        }
+        app.insert_resource(script)
+            .insert_resource(crate::sim::SimState::over_placed([]))
+            .insert_resource(super::super::vanilla::TileMenus { dialog: false, ..Default::default() })
+            .insert_resource(DialogTiles::default())
+            .insert_resource(SharedWritten::default())
+            .insert_resource(GoodbyeHint::default())
+            .insert_resource(super::super::draw::TileFonts::default())
+            .insert_resource(Assets::<Image>::default())
+            .add_systems(Update, (install_hook, publish_system, write_system, snapshot_system).chain());
+        app
+    }
+
+    #[test]
+    fn vector_mode_vanilla_conversation_does_zero_dialog_menu_work() {
+        let mut app = lazy_sync_app();
+        app.update();
+
+        let script = app.world().resource::<crate::script::ScriptState>();
+        let sim = app.world().resource::<crate::sim::SimState>();
+        let game = &script.rt.as_ref().unwrap().game;
+        assert!(!game.dialog_menu_queried());
+        assert!(game.ui_dialogue_hook.is_none(), "vanilla vector dialogue must not install hook");
+        assert!(game.ui_tree.menu(DIALOG_MENU).is_none(), "vanilla vector dialogue must not load DialogMenu XML");
+        assert!(crate::dialogue::view(game, sim).is_some(), "hand-built dialogue view remains available");
+        assert_eq!(game.menu, None, "MenuMode stays unset during conversation");
+        assert!(game.events.is_empty(), "no menu open/close events emitted");
+        assert!(app.world().resource::<SharedWritten>().0.lock().unwrap().published.is_none());
+        assert_eq!(*app.world().resource::<DialogTiles>(), DialogTiles::default());
+        assert!(!app.world().resource::<DialogTiles>().by_tiles());
+        assert!(!app.world().resource::<DialogTiles>().drawn());
+    }
+
+    #[test]
+    fn vector_mode_lazily_syncs_dialog_menu_after_mod_query_without_tile_drawing() {
+        let mut app = lazy_sync_app();
+
+        // Case 1: before any mod queries DialogMenu, nothing runs and hand-built view owns dialogue.
+        app.update();
+        let unlatched_view = {
+            let script = app.world().resource::<crate::script::ScriptState>();
+            let sim = app.world().resource::<crate::sim::SimState>();
+            let game = &script.rt.as_ref().unwrap().game;
+            assert!(game.ui_tree.menu(DIALOG_MENU).is_none());
+            assert_eq!(game.menu, None);
+            assert!(game.events.is_empty());
+            crate::dialogue::view(game, sim).expect("hand-built view present before latch")
+        };
+
+        // Case 2: a mod script queries a DialogMenu trait path; next frame installs hook and syncs traits.
+        app.world_mut()
+            .resource_mut::<crate::script::ScriptState>()
+            .rt
+            .as_mut()
+            .unwrap()
+            .game
+            .note_ui_path_queried("DialogMenu\\NOGLOW_BRANCH\\DM_SpeakerText\\string");
+        app.update();
+
+        {
+            let script = app.world().resource::<crate::script::ScriptState>();
+            let sim = app.world().resource::<crate::sim::SimState>();
+            let game = &script.rt.as_ref().unwrap().game;
+            assert!(game.ui_dialogue_hook.is_some(), "hook installed lazily after DialogMenu query");
+            assert!(game.ui_tree.menu(DIALOG_MENU).is_some(), "DialogMenu loaded lazily into ui_tree");
+            assert_eq!(game.ui_tree.get_float(&format!("{DIALOG_MENU}/_DialogVisible")), Some(1.0));
+            assert!(game.ui_tree.get_string(&format!("{NAME}/string")).is_some());
+            assert!(game.ui_tree.get_string(&format!("{LINE}/string")).is_some());
+            assert_eq!(rows(&game.ui_tree).len(), 1, "topic row published into ui_tree");
+            assert_eq!(
+                crate::dialogue::view(game, sim).as_ref(),
+                Some(&unlatched_view),
+                "hand-built dialogue view is unchanged after lazy sync"
+            );
+            assert_eq!(game.menu, None, "MenuMode stays unset after lazy sync");
+            assert!(game.events.is_empty(), "lazy sync emits no menu open/close events");
+        }
+        assert!(app.world().resource::<SharedWritten>().0.lock().unwrap().published.is_some());
+        assert_eq!(*app.world().resource::<DialogTiles>(), DialogTiles::default(), "tile drawing stays off");
+        assert!(!app.world().resource::<DialogTiles>().by_tiles());
+        assert!(!app.world().resource::<DialogTiles>().drawn());
+
+        // Ending dialogue cleans up published state and rows cleanly without touching MenuMode/events.
+        app.world_mut()
+            .resource_mut::<crate::script::ScriptState>()
+            .rt
+            .as_mut()
+            .unwrap()
+            .game
+            .dialogue = None;
+        app.update();
+        assert!(app.world().resource::<SharedWritten>().0.lock().unwrap().published.is_none());
+        let game = &app.world().resource::<crate::script::ScriptState>().rt.as_ref().unwrap().game;
+        assert!(rows(&game.ui_tree).is_empty());
+        assert_eq!(game.menu, None);
+        assert!(game.events.is_empty());
+        assert_eq!(*app.world().resource::<DialogTiles>(), DialogTiles::default());
     }
 }

@@ -44,7 +44,7 @@ pub mod read;
 mod input_tests;
 
 use super::frame::{self, Align, Card, Ctx, Kit, DIMMED, FADE, FILL, LINE, THICK};
-use super::labels::label;
+use super::labels::{built_in_label, label};
 use super::{Page, PageBody, PipBoy, PipBoyScreen};
 use crate::interface::{pipboy_amber as amber, at};
 use bevy::ecs::system::SystemParam;
@@ -248,13 +248,16 @@ pub struct StatsView {
     /// the others; the file gives its list the area's height, 542 from 100 down, which would
     /// reach the tab line].
     rows_shown: [usize; 5],
+    /// Optional explicit max scroll step per tab (from `list::counts` when variable-height
+    /// wrapped rows scroll on the tiled page); `None` uses `lens - rows_shown` [design].
+    scroll_most: [Option<usize>; 5],
     /// How many of the status page's buttons the view that draws it has.
     status_pages: usize,
 }
 
 impl Default for StatsView {
     fn default() -> StatsView {
-        StatsView { status: 0, selected: [0; 5], top: [0; 5], desc: 0, reputation: true, hover: None, limb: None, highlight: false, drawn_at: None, cycled: false, keep_limb: false, lens: [0; 5], desc_max: 0, rows_shown: [VISIBLE; 5], status_pages: 3 }
+        StatsView { status: 0, selected: [0; 5], top: [0; 5], desc: 0, reputation: true, hover: None, limb: None, highlight: false, drawn_at: None, cycled: false, keep_limb: false, lens: [0; 5], desc_max: 0, rows_shown: [VISIBLE; 5], scroll_most: [None; 5], status_pages: 3 }
     }
 }
 
@@ -283,15 +286,24 @@ impl StatsView {
         self.top[tab] = (self.top[tab] as i32 + by).clamp(0, most as i32) as usize;
     }
 
-    /// The furthest a tab's list scrolls: the first row shown when the last row is.
+    /// The furthest a tab's list scrolls: the first row shown when the last row is,
+    /// or the tiled scrollbar's `list::counts` maximum for variable-height lists [design].
     pub fn list_most(&self, tab: usize) -> usize {
-        self.lens[tab].saturating_sub(self.rows_shown[tab])
+        self.scroll_most[tab].unwrap_or_else(|| self.lens[tab].saturating_sub(self.rows_shown[tab]))
     }
+    pub fn list_page(&self, tab: usize) -> usize { self.rows_shown.get(tab).copied().unwrap_or(1) }
 
     /// How many rows the view that draws a tab's list shows at once: each view gives its own, as
     /// with the description's bound, and what is scrolled stays within it.
     pub fn set_rows_shown(&mut self, tab: usize, rows: usize) {
         self.rows_shown[tab] = rows.max(1);
+        self.top[tab] = self.top[tab].min(self.list_most(tab));
+    }
+
+    /// Explicit scroll bound for a tab's tiled list (when variable-height wrapped rows make
+    /// the scrollbar's step count differ from `lens - rows_shown`) [design].
+    pub fn set_scroll_most(&mut self, tab: usize, most: Option<usize>) {
+        self.scroll_most[tab] = most;
         self.top[tab] = self.top[tab].min(self.list_most(tab));
     }
 
@@ -328,6 +340,10 @@ impl StatsView {
     /// Choose a limb by key; the same one again chooses the whole body.
     pub fn choose_limb(&mut self, i: usize) {
         self.limb = if self.limb == Some(i) { None } else { Some(i) };
+        if matches!(self.hover, Some(Spot::Limb(_))) {
+            self.hover = None;
+            self.cycled = true;
+        }
     }
 
     /// How many of the status page's buttons the view that draws it has: each view gives its own,
@@ -379,15 +395,32 @@ pub struct Sources<'w> {
     sim: ResMut<'w, crate::sim::SimState>,
     script: Option<ResMut<'w, crate::script::ScriptState>>,
     play: Option<Res<'w, crate::PlayWorld>>,
+    p2c1: Option<Res<'w, crate::codemod_p2c1::Phase2c1Bridge>>,
 }
 
 #[derive(SystemParam)]
 pub struct Input<'w, 's> {
-    keys: crate::pad::ActionButtons<'w, KeyCode>,
+    keys: crate::pad::PageKeys<'w>,
     wheel: MessageReader<'w, 's, MouseWheel>,
+    touch_wheel: Option<Res<'w,super::touch_scroll::WheelFrame>>,
+    physical:Option<Res<'w,super::touch_scroll::PhysicalPriority>>,
     time: crate::pause::AidTime<'w>,
     asks: MessageWriter<'w, UseHint>,
     tiles: Option<Res<'w, crate::tiles::stats_menu::StatsTiles>>,
+    taken: Option<Res<'w, super::KeysTaken>>,
+}
+
+/// Keep a cached [`read::Forms`] aligned with the active [`crate::PlayWorld`]'s load
+/// order and schema, rebuilding on replacement and clearing when `PlayWorld` is absent.
+fn sync_forms<'a>(slot: &'a mut Option<read::Forms>, play: Option<&crate::PlayWorld>) -> Option<&'a mut read::Forms> {
+    let Some(play) = play else {
+        *slot = None;
+        return None;
+    };
+    if !slot.as_ref().is_some_and(|f| f.matches(play.lo, play.schema)) {
+        *slot = Some(read::Forms::new(play.lo, play.schema));
+    }
+    slot.as_mut()
 }
 
 /// What [`prepare`] keeps between frames.
@@ -435,10 +468,10 @@ pub fn prepare(
     // holds the view's keys and the wheel on every tab, by the rule the Pip-Boy's own keys
     // follow (`super::takes_keys`), and for the frame it closes in too: the press that closed
     // it was the box's, so A closing a tutorial over Status > RAD uses no RadAway.
-    let menu = src.script.as_ref().and_then(|s| s.rt.as_ref()).and_then(|rt| rt.game.menu);
-    let boxed = super::box_holds_keys(menu, input.tiles.as_deref());
+    let game = src.script.as_ref().and_then(|s| s.rt.as_ref()).map(|rt| &rt.game);
+    let boxed = super::box_holds_keys(game, input.tiles.as_deref());
     let was = std::mem::replace(&mut mem.boxed, boxed);
-    let held = boxed || was;
+    let held = boxed || was || input.taken.as_ref().is_some_and(|t| t.held_for_message());
     let Some(mut view) = view else {
         commands.init_resource::<StatsView>();
         return;
@@ -475,8 +508,10 @@ pub fn prepare(
             (AidStep::Perk(f), Some(g)) => *g.player.perks.entry(fnv_sim::FormId(f)).or_default() += 1,
             (AidStep::Fame(f, n), Some(g)) => g.player.reputation.entry(fnv_sim::FormId(f)).or_default()[1] += n,
             (AidStep::Perk(_) | AidStep::Fame(..), None) => warn!("NVF_PLAY_TEST_PIPBOY_STATS: {s:?} needs the scripts' game"),
-            (AidStep::Use(hint), _) => {
-                input.asks.write(UseHint { hint, limb: if hint == model::STIMPAK { view.limb } else { None } });
+            (AidStep::Use(hint), game) => {
+                let hardcore = game.as_ref().is_some_and(|g| g.hardcore());
+                let limb = if hint == model::STIMPAK || (hint == model::DOCTORS_BAG && hardcore) { view.limb } else { None };
+                input.asks.write(UseHint { hint, limb });
             }
             (AidStep::LongDesc, _) => long = true,
             _ => change(&mut view, |v| apply_aid(v, tab, s)),
@@ -493,12 +528,16 @@ pub fn prepare(
         // keyboard's A stepping from S.P.E.C.I.A.L. to a Status left on RAD uses no
         // RadAway (#1899).
         if !new {
-            change(&mut view, |v| ask = keys(&input.keys.snapshot(), v, tab));
+            let hardcore = src.script.as_ref().and_then(|s| s.rt.as_ref()).is_some_and(|rt| rt.game.hardcore());
+            change(&mut view, |v| ask = keys(&input.keys.snapshot(), v, tab, hardcore));
         }
         if let Some(a) = ask {
             input.asks.write(a);
         }
-        let pointer = screen.as_ref().and_then(|s| s.pointer);
+        let touch_lines=if input.physical.as_ref().is_some_and(|p|p.active) {0.0} else {input.touch_wheel.as_ref().map_or(0.0,|w|w.lines(&pip))};
+        let pointer = input.touch_wheel.as_ref().filter(|_|touch_lines!=0.0).and_then(|w|w.at)
+            .or_else(||screen.as_ref().and_then(|s|s.pointer));
+        mem.wheel+=touch_lines;
         for w in input.wheel.read() {
             mem.wheel += match w.unit {
                 MouseScrollUnit::Line => w.y,
@@ -521,13 +560,59 @@ pub fn prepare(
         input.wheel.clear();
     }
     // What is shown.
-    let Some(play) = src.play.as_ref() else {
+    let Some(forms) = sync_forms(&mut mem.forms, src.play.as_deref()) else {
         prepared.snap = None;
         return;
     };
-    let forms = mem.forms.get_or_insert_with(|| read::Forms::new(play.lo, play.schema));
     let script = src.script.as_mut().map(|s| s.bypass_change_detection());
     let mut snap = read::snapshot(forms, src.sim.bypass_change_detection(), script);
+    if let Some(p2c1) = src.p2c1.as_deref() {
+        for eff in p2c1.player_effect_lines() {
+            let changes: Vec<model::Change> = eff
+                .modifiers
+                .iter()
+                .map(|&(code, delta)| {
+                    let t = forms.value(code);
+                    let short_fallback = match code {
+                        fnv_game::actor_values::ACTION_POINTS => Some("AP"),
+                        fnv_game::actor_values::CARRY_WEIGHT => Some("CW"),
+                        fnv_game::actor_values::CRITICAL_CHANCE => Some("CRIT"),
+                        fnv_game::actor_values::HEALTH => Some("HP"),
+                        fnv_game::actor_values::DAMAGE_RESISTANCE => Some("DR"),
+                        fnv_game::actor_values::RAD_RESISTANCE => Some("RAD RES"),
+                        fnv_game::actor_values::SPEED_MULTIPLIER => Some("SPD"),
+                        76 => Some("DT"), // DamageThreshold in fnv_script::table::AV_NAMES
+                        _ => None,
+                    };
+                    let label = t
+                        .short
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| short_fallback.map(str::to_string))
+                        .unwrap_or(t.name);
+                    model::Change {
+                        value: label,
+                        amount: delta.abs(),
+                        detrimental: delta < 0.0,
+                    }
+                })
+                .collect();
+            let mods_text = model::changes_text(&changes);
+            let cat = match eff.category {
+                fnv_codemod::phase2c1::EffectCategory::Buff => "Buff",
+                fnv_codemod::phase2c1::EffectCategory::Debuff => "Debuff",
+                fnv_codemod::phase2c1::EffectCategory::Chem => "Chem",
+                fnv_codemod::phase2c1::EffectCategory::Disease => "Disease",
+            };
+            let secs = eff.remaining_secs.max(0.0);
+            let name = eff.name.clone();
+            let text = if mods_text.is_empty() {
+                format!("{cat} ({secs:.0}s)")
+            } else {
+                format!("{mods_text} ({secs:.0}s)")
+            };
+            snap.effects.push(model::EffectLine { name, text });
+        }
+    }
     if mem.long {
         for row in &mut snap.special {
             row.description = long_description();
@@ -609,10 +694,10 @@ pub fn draw(
     commands.entity(body).despawn_children().with_children(|p| {
         let value = figures;
         let cards = [
-            Card::new(LVL.0, LVL.1, label("sStatsLVLAbbrev", "LVL"), snap.level.map_or("--".into(), |l| l.to_string())),
-            Card::new(HP.0, HP.1, label("sStatsHP", "HP"), value(snap.hp)),
-            Card::new(AP.0, AP.1, label("sStatsAP", "AP"), value(snap.ap)),
-            Card::new(XP.0, XP.1, label("sStatsXP", "XP"), snap.xp_percent.map_or_else(|| value(snap.xp), |p| format!("{p:.0}%"))),
+            Card::new(LVL.0, LVL.1, built_in_label("sStatsLVLAbbrev"), snap.level.map_or("--".into(), |l| l.to_string())),
+            Card::new(HP.0, HP.1, built_in_label("sStatsHP"), value(snap.hp)),
+            Card::new(AP.0, AP.1, built_in_label("sStatsAP"), value(snap.ap)),
+            Card::new(XP.0, XP.1, built_in_label("sStatsXP"), snap.xp_percent.map_or_else(|| value(snap.xp), |p| format!("{p:.0}%"))),
         ];
         frame::heading(p, &mut c, Page::Stats.title(), &cards);
         match tab {
@@ -660,7 +745,7 @@ fn describe(view: &StatsView, snap: &Snapshot, tab: usize) -> String {
 }
 
 /// The page's keys (module notes); a hint's item to use.
-fn keys(keys: &ButtonInput<KeyCode>, view: &mut StatsView, tab: usize) -> Option<UseHint> {
+fn keys(keys: &ButtonInput<KeyCode>, view: &mut StatsView, tab: usize, hardcore: bool) -> Option<UseHint> {
     use KeyCode::*;
     if tab == 0 {
         if keys.just_pressed(ArrowUp) && view.status > 0 {
@@ -683,7 +768,7 @@ fn keys(keys: &ButtonInput<KeyCode>, view: &mut StatsView, tab: usize) -> Option
         for (i, k) in [KeyS, KeyE, KeyA, KeyX].into_iter().enumerate() {
             let shown = (view.status == 0 && i < 2) || (view.status == 1 && i >= 2);
             if shown && keys.just_pressed(k) {
-                ask = hint_pressed(view, i);
+                ask = hint_pressed(view, i, hardcore);
             }
         }
         return ask;
@@ -706,12 +791,21 @@ fn keys(keys: &ButtonInput<KeyCode>, view: &mut StatsView, tab: usize) -> Option
     None
 }
 
-/// A hint's key or button: the item to use (the Stimpak on the limb aimed at), or `None`
-/// for Rad-X, which is not used from here, or the separate limb-switch hint.
-pub(crate) fn hint_pressed(view: &StatsView, hint: usize) -> Option<UseHint> {
+/// Which hint item a click on a limb's bar, word or picture uses on CND: a Doctor's Bag in
+/// Hardcore mode (where Stimpaks mend no limb), else a Stimpak [observed: FalloutNV.esm MESG
+/// `HelpHealingLimbs`; design: #3431].
+pub(crate) fn limb_click_hint(hardcore: bool) -> usize {
+    if hardcore { model::DOCTORS_BAG } else { model::STIMPAK }
+}
+
+/// A hint's key or button: the item to use (a Stimpak on the limb aimed at, and in Hardcore
+/// a Doctor's Bag on the limb aimed at or on all limbs when none is aimed), or `None` for
+/// Rad-X, which is not used from here, or the separate limb-switch hint.
+pub(crate) fn hint_pressed(view: &StatsView, hint: usize, hardcore: bool) -> Option<UseHint> {
     match hint {
         model::STIMPAK => Some(UseHint { hint, limb: view.aimed() }),
-        model::DOCTORS_BAG | model::RADAWAY => Some(UseHint { hint, limb: None }),
+        model::DOCTORS_BAG => Some(UseHint { hint, limb: hardcore.then(|| view.aimed()).flatten() }),
+        model::RADAWAY => Some(UseHint { hint, limb: None }),
         SWITCH_LIMBS => None,
         _ => {
             info!("pipboy stats: {} (using it from the STATS page is not built)", HINT_KEYS[hint]);
@@ -759,12 +853,13 @@ fn on_out(out: On<PointerOut>, spots: Query<&Spot>, view: Option<ResMut<StatsVie
     });
 }
 
-fn on_click(click: On<PointerClick>, spots: Query<&Spot>, view: Option<ResMut<StatsView>>, pip: Res<PipBoy>, mut asks: MessageWriter<UseHint>) {
+fn on_click(click: On<PointerClick>, spots: Query<&Spot>, view: Option<ResMut<StatsView>>, pip: Res<PipBoy>, prepared: Option<Res<Prepared>>, mut asks: MessageWriter<UseHint>) {
     let (Ok(&spot), Some(mut view)) = (spots.get(click.entity), view) else { return };
     let tab = pip.tab();
+    let hardcore = prepared.as_ref().and_then(|p| p.snap.as_ref()).is_some_and(|s| s.hardcore);
     let ask = match spot {
-        Spot::Hint(i) => hint_pressed(&view, i),
-        Spot::Limb(i) => Some(UseHint { hint: model::STIMPAK, limb: Some(i) }),
+        Spot::Hint(i) => hint_pressed(&view, i, hardcore),
+        Spot::Limb(i) => Some(UseHint { hint: limb_click_hint(hardcore), limb: Some(i) }),
         _ => None,
     };
     if let Some(a) = ask {
@@ -813,7 +908,7 @@ fn status(p: &mut ChildSpawnerCommands, c: &mut Ctx, v: &mut StatsView, s: &Snap
     let o = STATUS.min;
     let h = c.line_height(2) + SUB_VERBUF;
     let mut spots = Vec::new();
-    let names = [label("sStatsCNDAbbrev", "CND"), label("sStatsRADAbbrev", "RAD"), label("sStatsEFFAbbrev", "EFF")];
+    let names = [built_in_label("sStatsCNDAbbrev"), built_in_label("sStatsRADAbbrev"), built_in_label("sStatsEFFAbbrev")];
     for (i, name) in names.iter().enumerate() {
         let r = Rect::new(o.x, o.y + h * i as f32, o.x + SUB_WIDTH, o.y + h * (i as f32 + 1.0));
         let selected = v.status == i;
@@ -959,6 +1054,29 @@ fn radiation(p: &mut ChildSpawnerCommands, c: &mut Ctx, s: &Snapshot) {
     }
 }
 
+fn fit_text_width(c: &Ctx, font: usize, s: &str, max_w: f32) -> String {
+    if max_w <= 0.0 || c.width(font, s) <= max_w {
+        return s.to_string();
+    }
+    let ellipsis = "...";
+    let mut out = String::new();
+    for ch in s.chars() {
+        let mut cand = out.clone();
+        cand.push(ch);
+        cand.push_str(ellipsis);
+        if c.width(font, &cand) > max_w {
+            break;
+        }
+        out.push(ch);
+    }
+    if out.is_empty() {
+        ellipsis.to_string()
+    } else {
+        out.push_str(ellipsis);
+        out
+    }
+}
+
 /// EFF: one line per source of changes, the list in the middle of the status area.
 fn effects(p: &mut ChildSpawnerCommands, c: &mut Ctx, s: &Snapshot) {
     let th = c.line_height(2);
@@ -973,12 +1091,19 @@ fn effects(p: &mut ChildSpawnerCommands, c: &mut Ctx, s: &Snapshot) {
     let height = EFF_ROW * s.effects.len() as f32;
     let mut y = STATUS.min.y + ((STATUS.height() - height) / 2.0).max(0.0);
     let line_w = EFF_WIDTH - SCROLLBAR - ITEM_OFFSET / 2.0 - HIGHLIGHT_END - EFF_ROW_X;
+    let gap = 24.0;
+    let max_name_w = (line_w * 0.55).max(EFF_CHANGES_X - gap);
     for (i, e) in s.effects.iter().enumerate() {
         if y + EFF_ROW > STATUS.max.y {
             break;
         }
-        c.text(p, 2, &e.name, x, y + EFF_TEXT_Y, Align::Left, c.bright());
-        c.text(p, 2, &e.text, x + EFF_CHANGES_X, y + EFF_TEXT_Y, Align::Left, c.bright());
+        let name_fit = fit_text_width(c, 2, &e.name, max_name_w);
+        let name_w = c.width(2, &name_fit);
+        let changes_offset = EFF_CHANGES_X.max(name_w + gap);
+        let avail_text_w = (line_w - changes_offset).max(40.0);
+        let text_fit = fit_text_width(c, 2, &e.text, avail_text_w);
+        c.text(p, 2, &name_fit, x, y + EFF_TEXT_Y, Align::Left, c.bright());
+        c.text(p, 2, &text_fit, x + changes_offset, y + EFF_TEXT_Y, Align::Left, c.bright());
         // A line under each but the last [hypothesis: none under the one line on the
         // screenshot].
         if i + 1 < s.effects.len() {
@@ -1056,6 +1181,9 @@ fn list(p: &mut ChildSpawnerCommands, c: &mut Ctx, v: &StatsView, tab: usize, ro
         }
         spots.push((up, Spot::ListUp));
         spots.push((down, Spot::ListDown));
+        super::scrollbar::hits(p, Page::Stats, tab, Rect::from_corners(up.min, down.max),
+            Rect::new(r.min.x,up.max.y,r.min.x+ARROW.x,down.min.y),
+            Rect::new(r.min.x,my,r.min.x+ARROW.x,my+mh),Vec2::ZERO);
     }
 }
 
@@ -1131,14 +1259,14 @@ fn general(p: &mut ChildSpawnerCommands, c: &mut Ctx, v: &mut StatsView, s: &Sna
         if let Some(st) = s.standings.get(v.selected[4]) {
             // The block: the picture 80 above it, 350 high; the title 20 under the
             // picture, the reputation's name 50 lower [observed: the owner's screenshots,
-            // "Liked" over "Goodsprings"; the file leaves it to the code].
+            // the title over "Goodsprings"; the file leaves it to the code].
             let h = 290.0 + th;
             let top = r.min.y + (GENERAL_HEIGHT - h) / 2.0;
             if let Some(icon) = &st.icon {
                 let zoom = ICON_ZOOM * c.picture_zoom(icon, 256.0);
                 c.image_cut(p, icon, bx - 32.0, top - 80.0, 256.0 * ICON_ZOOM, 350.0, zoom, c.bright());
             }
-            centred(p, c, st.title, mid, top + 290.0, bw);
+            centred(p, c, &st.title, mid, top + 290.0, bw);
             centred(p, c, &st.name, mid, top + 340.0, bw);
         }
     } else if let Some((karma, word, picture)) = s.karma {
@@ -1160,7 +1288,7 @@ fn general(p: &mut ChildSpawnerCommands, c: &mut Ctx, v: &mut StatsView, s: &Sna
     }
     if !s.hide_reputation {
         // The switch: the other list's name [hypothesis], its key after it.
-        let name = if v.reputation { label("sStatsGeneral", "General") } else { "Reputation" };
+        let name = if v.reputation { built_in_label("sStatsGeneral") } else { "Reputation" };
         let size = text_box(c, name, HINT_HORBUF, HINT_VERBUF);
         let right = GENERAL.x + GENERAL_SWITCH.x;
         let top = GENERAL.y + GENERAL_SWITCH.y;
@@ -1226,6 +1354,8 @@ pub fn use_hints(
     mut asks: MessageReader<UseHint>,
     mut sim: ResMut<crate::sim::SimState>,
     mut script: Option<ResMut<crate::script::ScriptState>>,
+    play: Option<Res<crate::PlayWorld>>,
+    mut forms: Local<Option<read::Forms>>,
     mut used: MessageWriter<crate::ItemUsed>,
     mut sounds: MessageWriter<crate::ui_sounds::UiSound>,
     mut active: ResMut<crate::menu::ActiveMenu>,
@@ -1235,12 +1365,13 @@ pub fn use_hints(
     // Laid out in the Pip-Boy's screen texture, at its size whatever the UI scale (#1631).
     let _canvas = crate::interface::original_units();
     use crate::ui_sounds::{UiEvent, UiMenu, UiSound};
+    let mut active_forms = sync_forms(&mut forms, play.as_deref());
     for &UseHint { hint, limb } in asks.read() {
-        let Some(item) = read::hint_item(&sim, hint) else {
+        let Some(item) = read::hint_item(active_forms.as_deref_mut(), &sim, hint) else {
             warn!("pipboy stats: hint {hint} names no item in the plugins");
             continue;
         };
-        let name = sim.name(item).unwrap_or("?").to_string();
+        let name = sim.name(item).as_deref().unwrap_or("?").to_string();
         let count = sim.world.item_count(FormId::PLAYER_REF, item).unwrap_or(0);
         // The player's tweak: no healing aid in a fight [design: docs/design/tweaks.md].
         if let Some(rt) = script.as_mut().and_then(|s| s.rt.as_mut()) {
@@ -1266,6 +1397,18 @@ pub fn use_hints(
             sounds.write(UiSound { menu: UiMenu::Inventory, event: UiEvent::Refused });
             continue;
         }
+        if let Some(rt) = script.as_mut().and_then(|s| s.rt.as_mut()).filter(|rt| rt.game.has_pre_activate_inventory_handlers()) {
+            let allowed = crate::script::with_world(rt, &mut sim, |rt| rt.game.pre_activate_inventory_item(FormId::PLAYER_REF, item, 0, true));
+            if !allowed {
+                info!("pipboy stats: {name} not used: activation prevented by script");
+                if let Some(m) = active.0.as_mut().filter(|m| m.mode == crate::menu::model::Mode::Inventory) {
+                    if m.refresh(&mut sim.world).is_ok() {
+                        crate::menu::sync_ysi_model(m, &mut rt.game);
+                    }
+                }
+                continue;
+            }
+        }
         if let Err(e) = sim.world.remove_item(FormId::PLAYER_REF, item, 1) {
             warn!("pipboy stats: {name} not used: {e}");
             continue;
@@ -1278,6 +1421,8 @@ pub fn use_hints(
         if let Some(m) = active.0.as_mut().filter(|m| m.mode == crate::menu::model::Mode::Inventory) {
             if let Err(e) = m.refresh(&mut sim.world) {
                 warn!("pipboy stats: the inventory's lists: {e}");
+            } else if let Some(rt) = script.as_mut().and_then(|s| s.rt.as_mut()) {
+                crate::menu::sync_ysi_model(m, &mut rt.game);
             }
         }
     }
@@ -1364,6 +1509,10 @@ fn apply_aid(view: &mut StatsView, tab: usize, s: AidStep) {
 #[cfg(test)]
 #[path = "hd_art_tests.rs"]
 mod hd_art_tests;
+
+#[cfg(test)]
+#[path = "dobj_aid_tests.rs"]
+mod dobj_aid_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1541,17 +1690,23 @@ mod tests {
     #[test]
     fn the_stimpak_goes_on_the_limb_pointed_at_or_chosen() {
         let mut v = StatsView::default();
-        assert_eq!(hint_pressed(&v, model::STIMPAK), Some(UseHint { hint: 0, limb: None }));
+        assert_eq!(hint_pressed(&v, model::STIMPAK, false), Some(UseHint { hint: 0, limb: None }));
         v.choose_limb(4);
         assert_eq!(v.aimed(), Some(4));
         v.hover = Some(Spot::Limb(1));
-        assert_eq!(hint_pressed(&v, model::STIMPAK), Some(UseHint { hint: 0, limb: Some(1) }));
-        // The Doctor's Bag is for every limb; the same key again is the whole body.
-        assert_eq!(hint_pressed(&v, model::DOCTORS_BAG), Some(UseHint { hint: 1, limb: None }));
+        assert_eq!(hint_pressed(&v, model::STIMPAK, false), Some(UseHint { hint: 0, limb: Some(1) }));
+        // Outside Hardcore the Doctor's Bag heals every limb; in Hardcore it aims at the
+        // hovered or chosen limb, or the whole body when none is aimed (#3431).
+        assert_eq!(hint_pressed(&v, model::DOCTORS_BAG, false), Some(UseHint { hint: 1, limb: None }));
+        assert_eq!(hint_pressed(&v, model::DOCTORS_BAG, true), Some(UseHint { hint: 1, limb: Some(1) }));
+        assert_eq!(limb_click_hint(false), model::STIMPAK);
+        assert_eq!(limb_click_hint(true), model::DOCTORS_BAG);
         v.hover = None;
+        assert_eq!(hint_pressed(&v, model::DOCTORS_BAG, true), Some(UseHint { hint: 1, limb: Some(4) }));
         v.choose_limb(4);
         assert_eq!(v.aimed(), None);
-        assert_eq!(hint_pressed(&v, model::RADAWAY), Some(UseHint { hint: model::RADAWAY, limb: None }));
+        assert_eq!(hint_pressed(&v, model::DOCTORS_BAG, true), Some(UseHint { hint: 1, limb: None }));
+        assert_eq!(hint_pressed(&v, model::RADAWAY, false), Some(UseHint { hint: model::RADAWAY, limb: None }));
     }
 
     #[test]

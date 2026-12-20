@@ -66,11 +66,21 @@ pub enum ControlRow {
     Sensitivity(InputDevice),
     /// A device's Vertical Sensitivity, a multiple of its horizontal look (#2201).
     Vertical(InputDevice),
+    /// A device's Pixel Velocity Match toggle: Monitor Distance 0% scaling while aiming.
+    AimPixelVelocity(InputDevice),
     /// A device's Aim Sensitivity: its look while aiming down the sights or through a scope,
     /// a multiple of the unzoomed look [design: owner 2026-11-15].
     AimSensitivity(InputDevice),
     /// With a controller only.
     Rumble,
+    /// The Hold time of the controller's Hold bindings (docs/design/controller.md §2a); with a
+    /// controller only.
+    HoldTime,
+    /// The Double-tap window of the controller's Double-tap bindings; with a controller only.
+    DoubleTap,
+    /// The Combo window of the controller's Combo bindings: how far apart its two buttons
+    /// may come down; with a controller only.
+    ComboWindow,
 }
 
 impl ControlRow {
@@ -80,10 +90,10 @@ impl ControlRow {
     /// controller Rumble.
     pub fn rows(device: InputDevice) -> Vec<ControlRow> {
         let mut out = vec![ControlRow::Device, ControlRow::AutomaticInput];
-        out.extend(GAME_CONTROLS.iter().map(|(c, _, _)| ControlRow::Binding(*c, device)));
-        out.extend([ControlRow::Invert, ControlRow::Sensitivity(device), ControlRow::Vertical(device), ControlRow::AimSensitivity(device)]);
+        out.extend(GAME_CONTROLS.iter().filter(|(c, _, _)| has_row(*c, device)).map(|(c, _, _)| ControlRow::Binding(*c, device)));
+        out.extend([ControlRow::Invert, ControlRow::Sensitivity(device), ControlRow::Vertical(device), ControlRow::AimPixelVelocity(device), ControlRow::AimSensitivity(device)]);
         if device == InputDevice::Controller {
-            out.push(ControlRow::Rumble);
+            out.extend([ControlRow::Rumble, ControlRow::HoldTime, ControlRow::DoubleTap, ControlRow::ComboWindow]);
         }
         out
     }
@@ -92,13 +102,13 @@ impl ControlRow {
     pub fn all() -> Vec<ControlRow> {
         let mut out = vec![ControlRow::Device, ControlRow::AutomaticInput];
         for d in [InputDevice::KeyboardMouse, InputDevice::Controller] {
-            out.extend(GAME_CONTROLS.iter().map(|(c, _, _)| ControlRow::Binding(*c, d)));
+            out.extend(GAME_CONTROLS.iter().filter(|(c, _, _)| has_row(*c, d)).map(|(c, _, _)| ControlRow::Binding(*c, d)));
         }
         out.push(ControlRow::Invert);
         for d in [InputDevice::KeyboardMouse, InputDevice::Controller] {
-            out.extend([ControlRow::Sensitivity(d), ControlRow::Vertical(d), ControlRow::AimSensitivity(d)]);
+            out.extend([ControlRow::Sensitivity(d), ControlRow::Vertical(d), ControlRow::AimPixelVelocity(d), ControlRow::AimSensitivity(d)]);
         }
-        out.push(ControlRow::Rumble);
+        out.extend([ControlRow::Rumble, ControlRow::HoldTime, ControlRow::DoubleTap, ControlRow::ComboWindow]);
         out
     }
 
@@ -112,13 +122,18 @@ impl ControlRow {
             ControlRow::Invert => GAME_CONTROLS.len() + 2,
             ControlRow::Sensitivity(_) => GAME_CONTROLS.len() + 3,
             ControlRow::Vertical(_) => GAME_CONTROLS.len() + 4,
-            ControlRow::AimSensitivity(_) => GAME_CONTROLS.len() + 5,
-            ControlRow::Rumble => GAME_CONTROLS.len() + 6,
+            ControlRow::AimPixelVelocity(_) => GAME_CONTROLS.len() + 5,
+            ControlRow::AimSensitivity(_) => GAME_CONTROLS.len() + 6,
+            ControlRow::Rumble => GAME_CONTROLS.len() + 7,
+            ControlRow::HoldTime => GAME_CONTROLS.len() + 8,
+            ControlRow::DoubleTap => GAME_CONTROLS.len() + 9,
+            ControlRow::ComboWindow => GAME_CONTROLS.len() + 10,
         }
     }
 
     /// The row as the log and the test aids name it (`device`, `bind:Jump`,
-    /// `padbind:Jump`, `invert`, `sensitivity`, `vertical`, `aim-sensitivity`, `rumble`).
+    /// `padbind:Jump`, `invert`, `sensitivity`, `vertical`, `aim-pixel-velocity`,
+    /// `aim-sensitivity`, `rumble`).
     pub fn name(self) -> String {
         match self {
             ControlRow::Device => "device".into(),
@@ -128,15 +143,22 @@ impl ControlRow {
             ControlRow::Invert => "invert".into(),
             ControlRow::Sensitivity(_) => "sensitivity".into(),
             ControlRow::Vertical(_) => "vertical".into(),
+            ControlRow::AimPixelVelocity(_) => "aim-pixel-velocity".into(),
             ControlRow::AimSensitivity(_) => "aim-sensitivity".into(),
             ControlRow::Rumble => "rumble".into(),
+            ControlRow::HoldTime => "hold-time".into(),
+            ControlRow::DoubleTap => "double-tap".into(),
+            ControlRow::ComboWindow => "combo-window".into(),
         }
     }
 
     /// The row's name in the layout table (after `controls:`), the same for both devices
-    /// (`bind:Jump`).
+    /// (`bind:Jump`), but a split hold's controller row, which stands beside its original
+    /// control (`padbind:Toggle Light`; `crate::bindings::SPLITS`)
+    /// [design: a split control is found where its original is].
     pub fn table_name(self) -> String {
         match self {
+            ControlRow::Binding(c, InputDevice::Controller) if crate::bindings::pad_placed(c) => format!("padbind:{}", Bindings::name(c)),
             ControlRow::Binding(c, _) => format!("bind:{}", Bindings::name(c)),
             other => other.name(),
         }
@@ -151,10 +173,25 @@ impl ControlRow {
             "invert" => ControlRow::Invert,
             "sensitivity" => ControlRow::Sensitivity(device),
             "vertical" => ControlRow::Vertical(device),
+            "aim-pixel-velocity" => ControlRow::AimPixelVelocity(device),
             "aim-sensitivity" => ControlRow::AimSensitivity(device),
             "rumble" if device == InputDevice::Controller => ControlRow::Rumble,
-            "rumble" => return None,
-            _ => ControlRow::Binding(Bindings::by_name(name.strip_prefix("bind:")?)?, device),
+            "hold-time" if device == InputDevice::Controller => ControlRow::HoldTime,
+            "double-tap" if device == InputDevice::Controller => ControlRow::DoubleTap,
+            "combo-window" if device == InputDevice::Controller => ControlRow::ComboWindow,
+            "rumble" | "hold-time" | "double-tap" | "combo-window" => return None,
+            _ => {
+                if let Some(n) = name.strip_prefix("padbind:") {
+                    let c = Bindings::by_name(n).filter(|c| crate::bindings::pad_placed(*c))?;
+                    return (device == InputDevice::Controller).then_some(ControlRow::Binding(c, device));
+                }
+                let c = Bindings::by_name(name.strip_prefix("bind:")?)?;
+                // A split hold's controller row is placed by its own name (`padbind:`).
+                if !has_row(c, device) || (device == InputDevice::Controller && crate::bindings::pad_placed(c)) {
+                    return None;
+                }
+                ControlRow::Binding(c, device)
+            }
         })
     }
 
@@ -169,12 +206,20 @@ impl ControlRow {
     }
 }
 
+/// Control `c` has a row with `device`: every control, but the controller's split holds
+/// with no key (`crate::bindings::PAD_ONLY`) with the keyboard and mouse.
+fn has_row(c: Control, device: InputDevice) -> bool {
+    device == InputDevice::Controller || !crate::bindings::PAD_ONLY.contains(&c)
+}
+
 /// A line of the settings page the keys can choose: a registered setting, one of the
 /// Controls tab's own rows, a category's heading, or the Tweaks tab's Category row.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RowId {
     /// Its index in `crate::settings::Settings`.
     Setting(usize),
+    /// A package or config entry, never an index in the player settings registry.
+    Package(usize),
     Control(ControlRow),
     /// A category's heading: Enter opens or closes it.
     Heading(Placement),
@@ -197,6 +242,7 @@ impl RowId {
             RowId::Setting(i) => list.get(i).map_or_else(|| format!("row {i}"), |s| s.key.to_string()),
             RowId::Control(c) => c.name(),
             RowId::Heading(p) => format!("[{}]", p.path()),
+        RowId::Package(i) => format!("package {i}"),
             RowId::Group => "category".into(),
         }
     }
@@ -207,6 +253,7 @@ impl RowId {
             RowId::Setting(i) => i,
             RowId::Control(c) => CONTROL_SOUND_BASE + c.ordinal(),
             RowId::Heading(p) => HEADING_SOUND_BASE + 1 + p.path().bytes().fold(0usize, |h, b| (h.wrapping_mul(31).wrapping_add(usize::from(b))) % 1_000_000),
+        RowId::Package(i) => 30_000 + i,
             RowId::Group => HEADING_SOUND_BASE,
         }
     }
@@ -271,17 +318,21 @@ impl SettingsScope {
     }
 }
 
-/// The rail's first two lines [design: #1953].
+/// The search box's name and the rail's first line [design: #1953, #6625].
 pub const SEARCH: &str = "Search";
 pub const CHANGED: &str = "Changed";
+pub(crate) const CODE_MODS_TAB: &str = "Code Mods";
 
-/// A line of the rail left of the column: Search, Changed, the tabs, then the page's
-/// Defaults and Back (drawn at the bottom right, reached by the rail's keys).
+/// A line of the rail left of the column: Changed, the tabs, then the page's Defaults and
+/// Back (drawn at the bottom right, reached by the rail's keys). The search is no rail
+/// line: its box is over the rows on every tab [design: #6625].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RailItem {
-    Search,
     Changed,
     Tab(&'static str),
+    /// The Simple and Advanced views' switch (#7674): first on the rail; true while the
+    /// Simple view is shown (its words name the other).
+    View(bool),
     Defaults,
     Back,
 }
@@ -290,26 +341,28 @@ impl RailItem {
     /// Its name in English (the log's).
     pub fn name(self) -> &'static str {
         match self {
-            RailItem::Search => SEARCH,
             RailItem::Changed => CHANGED,
             RailItem::Tab(t) => t,
+            RailItem::View(_) => "View",
             RailItem::Defaults => "Defaults",
             RailItem::Back => "Back",
         }
     }
 
-    /// The rail's line for scope `s`.
-    pub fn of(s: SettingsScope) -> RailItem {
+    /// The rail's line for scope `s`; none for the search's results, whose box is over the
+    /// rows [design: #6625].
+    pub fn of(s: SettingsScope) -> Option<RailItem> {
         match s {
-            SettingsScope::Tab(t) => RailItem::Tab(t),
-            SettingsScope::Search => RailItem::Search,
-            SettingsScope::Changed => RailItem::Changed,
+            SettingsScope::Tab(t) => Some(RailItem::Tab(t)),
+            SettingsScope::Search => None,
+            SettingsScope::Changed => Some(RailItem::Changed),
         }
     }
 }
 
 /// Where the keys are on the settings page: on the rows, on the rail (F6, a
-/// controller's Y), or in the search's text (typing) [design: #1953].
+/// controller's Y), or in the search's box over the rows (typing), on any tab
+/// [design: #1953, #6625].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum SettingsFocus {
     #[default]
@@ -318,11 +371,19 @@ pub enum SettingsFocus {
     SearchText,
 }
 
-/// The rail's lines: Search, Changed, every tab of `layout`, Defaults, Back.
+/// The rail's lines: Changed, every tab of `layout`, Defaults, Back.
 pub fn rail(layout: &ResolvedLayout) -> Vec<RailItem> {
-    let mut out = vec![RailItem::Search, RailItem::Changed];
+    let mut out = vec![RailItem::Changed];
     out.extend(layout.tab_names().into_iter().map(RailItem::Tab));
     out.extend([RailItem::Defaults, RailItem::Back]);
+    out
+}
+
+/// The rail as the page shows it (#7674): the View line first, over Changed, naming the view
+/// it switches to (`simple`: the Simple view is shown).
+pub fn rail_shown(layout: &ResolvedLayout, simple: bool) -> Vec<RailItem> {
+    let mut out = rail(layout);
+    out.insert(0, RailItem::View(simple));
     out
 }
 
@@ -330,6 +391,7 @@ pub fn rail(layout: &ResolvedLayout) -> Vec<RailItem> {
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct Visibility {
     pub device: InputDevice,
+    pub package_rows: usize,
     /// The HUD's and the Pip-Boy's colour are Custom (their sliders shown).
     pub colours: [bool; 2],
     /// The rows their module hides now, each with the row that stands for it
@@ -337,18 +399,25 @@ pub struct Visibility {
     pub hidden: Vec<(usize, usize)>,
 }
 
+pub(crate) fn package_rows(launch: Option<&crate::codemods::Launch>) -> usize {
+    let Some(launch) = launch else { return 0 };
+    launch.packages().map(|(id, _)| {
+        1 + if launch.enabled(id) { launch.schema(id).map_or(0, |s| s.keys.len()) } else { 0 }
+    }).sum()
+}
+
 impl Visibility {
     /// As the world has it now.
     pub fn of_world(world: &World) -> Visibility {
         let device = world.get_resource::<Bindings>().map_or(InputDevice::default(), |b| b.device);
         let hidden = world.get_resource::<crate::settings::Settings>().map(|s| s.hidden(world)).unwrap_or_default();
-        Visibility { hidden, ..Visibility::of(device, world.get_resource::<crate::ui_colour::CustomColours>()) }
+        Visibility { hidden, package_rows: package_rows(world.get_resource()), ..Visibility::of(device, world.get_resource::<crate::ui_colour::CustomColours>()) }
     }
 
     /// With `device` in use and the colours' Custom choices `flags`, no row hidden by its
     /// module.
     pub fn of(device: InputDevice, flags: Option<&crate::ui_colour::CustomColours>) -> Visibility {
-        Visibility { device, colours: [crate::ui_colour::custom_shown(flags, 0), crate::ui_colour::custom_shown(flags, 1)], hidden: Vec::new() }
+        Visibility { device, package_rows: 0, colours: [crate::ui_colour::custom_shown(flags, 0), crate::ui_colour::custom_shown(flags, 1)], hidden: Vec::new() }
     }
 
     /// The same with the rows their module hides now (`hidden`, [`HiddenRows`]).
@@ -486,6 +555,7 @@ pub fn home_tab(layout: &ResolvedLayout, id: RowId) -> &'static str {
         RowId::Setting(i) => layout.placement_of(i).map_or(TAB_ORDER[0], |p| p.tab),
         RowId::Control(_) => CONTROLS_TAB,
         RowId::Heading(p) => p.tab,
+        RowId::Package(_) => CODE_MODS_TAB,
         RowId::Group => TWEAKS_TAB,
     }
 }
@@ -523,6 +593,10 @@ pub fn project(layout: &ResolvedLayout, list: &[Setting], scope: SettingsScope, 
             LayoutEntry::Gap => ViewEntry::Gap,
         })
     }));
+    if tab == CODE_MODS_TAB && vis.package_rows != 0 {
+        if !out.is_empty() { out.push(ViewEntry::Gap); }
+        out.extend((0..vis.package_rows).map(|i| ViewEntry::Row(RowId::Package(i))));
+    }
     out
 }
 
@@ -744,16 +818,17 @@ pub fn normalize(layout: &ResolvedLayout, list: &[Setting], scope: SettingsScope
         RowId::Control(ControlRow::Binding(c, _)) => Some(RowId::Control(ControlRow::Binding(c, vis.device))),
         RowId::Control(ControlRow::Sensitivity(_)) => Some(RowId::Control(ControlRow::Sensitivity(vis.device))),
         RowId::Control(ControlRow::Vertical(_)) => Some(RowId::Control(ControlRow::Vertical(vis.device))),
+        RowId::Control(ControlRow::AimPixelVelocity(_)) => Some(RowId::Control(ControlRow::AimPixelVelocity(vis.device))),
         RowId::Control(ControlRow::AimSensitivity(_)) => Some(RowId::Control(ControlRow::AimSensitivity(vis.device))),
-        RowId::Control(ControlRow::Rumble) => Some(RowId::Control(ControlRow::Device)),
-        RowId::Control(_) | RowId::Heading(_) | RowId::Group => None,
+        RowId::Control(ControlRow::Rumble | ControlRow::HoldTime | ControlRow::DoubleTap | ControlRow::ComboWindow) => Some(RowId::Control(ControlRow::Device)),
+        RowId::Control(_) | RowId::Heading(_) | RowId::Group | RowId::Package(_) => None,
     });
     let listed = |id: &RowId| slot_of(&entries, *id).is_some();
     // A row whose category is closed: its heading.
     let closed = |id: RowId| match id {
         RowId::Setting(i) => layout.placement_of(i).map(RowId::Heading),
         RowId::Control(c) => layout.control_placement(&c.table_name()).map(RowId::Heading),
-        RowId::Heading(_) | RowId::Group => None,
+        RowId::Heading(_) | RowId::Group | RowId::Package(_) => None,
     };
     let selected = selected
         .filter(listed)
@@ -775,9 +850,9 @@ pub fn shown_as(list: &[Setting], id: RowId, vis: &Visibility) -> Option<RowId> 
             RowId::Setting(j) if j != i => shown_as(list, p, vis),
             _ => Some(p),
         }),
-        RowId::Control(ControlRow::Binding(_, d) | ControlRow::Sensitivity(d) | ControlRow::Vertical(d) | ControlRow::AimSensitivity(d)) if d != vis.device => Some(RowId::Control(ControlRow::Device)),
-        RowId::Control(ControlRow::Rumble) if vis.device != InputDevice::Controller => Some(RowId::Control(ControlRow::Device)),
-        RowId::Control(_) | RowId::Heading(_) | RowId::Group => Some(id),
+        RowId::Control(ControlRow::Binding(_, d) | ControlRow::Sensitivity(d) | ControlRow::Vertical(d) | ControlRow::AimPixelVelocity(d) | ControlRow::AimSensitivity(d)) if d != vis.device => Some(RowId::Control(ControlRow::Device)),
+        RowId::Control(ControlRow::Rumble | ControlRow::HoldTime | ControlRow::DoubleTap | ControlRow::ComboWindow) if vis.device != InputDevice::Controller => Some(RowId::Control(ControlRow::Device)),
+        RowId::Control(_) | RowId::Heading(_) | RowId::Group | RowId::Package(_) => Some(id),
     }
 }
 
@@ -818,6 +893,7 @@ pub fn placement(layout: &ResolvedLayout, id: RowId) -> Placement {
         RowId::Setting(i) => layout.placement_of(i).unwrap_or(Placement::tab(TAB_ORDER[0])),
         RowId::Control(c) => layout.control_placement(&c.table_name()).unwrap_or(Placement::tab(CONTROLS_TAB)),
         RowId::Heading(p) => p,
+        RowId::Package(_) => Placement::tab(CODE_MODS_TAB),
         RowId::Group => Placement::tab(TWEAKS_TAB),
     }
 }
@@ -919,7 +995,7 @@ pub fn search(layout: &ResolvedLayout, list: &[Setting], query: &str, control_wo
                 || match id {
                     RowId::Setting(i) => list.get(*i).is_some_and(|s| matches(&setting_haystack(s), &terms)),
                     RowId::Control(c) => matches(&control_words(*c).to_lowercase(), &terms),
-                    RowId::Heading(_) | RowId::Group => false,
+                    RowId::Heading(_) | RowId::Group | RowId::Package(_) => false,
                 }
         })
         .collect()
@@ -934,7 +1010,7 @@ pub fn changed(layout: &ResolvedLayout, settings: &[usize], control_changed: imp
         .filter(|id| match id {
             RowId::Setting(i) => settings.contains(i),
             RowId::Control(c) => control_changed(*c),
-            RowId::Heading(_) | RowId::Group => false,
+            RowId::Heading(_) | RowId::Group | RowId::Package(_) => false,
         })
         .collect()
 }
@@ -988,6 +1064,8 @@ impl SettingsLayout {
 mod tests {
     use super::*;
     use crate::settings::Settings;
+    // Shared page cases describe the desktop profile; Android grouping has its own controls.
+    use crate::settings_layout::{resolve_desktop_layout as resolve_layout, DESKTOP_TAB_ORDER as TAB_ORDER};
 
     /// The owner's fifth build note: places on the search and the Changed list close to
     /// their crumb (which the keys can choose), for the run only, apart from the tabs'.
@@ -1034,6 +1112,16 @@ mod tests {
         assert_eq!(sel, Some(RowId::Heading(game)));
         // Each place's rows, as listed.
         assert_eq!(place_counts(&l, &list, &found.changed, &vis), [(game, 1), (colours, 1), (heading(&list, &l, "god-mode"), 1)]);
+    }
+
+    /// #7674: the View line comes first on the rail, naming the other view; every tab stays.
+    #[test]
+    fn the_view_line_heads_the_rail() {
+        let list = registry(&ROWS);
+        let l = resolve_layout(&list);
+        assert_eq!(rail_shown(&l, true)[0], RailItem::View(true));
+        assert_eq!(rail_shown(&l, false)[0], RailItem::View(false));
+        assert_eq!(rail_shown(&l, true)[1..], rail(&l)[..]);
     }
 
     const NONE: Found = Found { search: Vec::new(), changed: Vec::new() };
@@ -1109,12 +1197,19 @@ mod tests {
         // The Controls tab: its own rows in the table's categories, the controller's with a controller only.
         let c = |device| names(&list, &project(&l, &list, SettingsScope::Tab(CONTROLS_TAB), &Visibility { device, ..Visibility::default() }, &NONE, &open()));
         let kb = c(InputDevice::KeyboardMouse);
-        assert_eq!(kb[..10], ["[Input]", "device", "automatic-input", "", "[Look]", "invert", "sensitivity", "vertical", "aim-sensitivity", ""]);
-        assert_eq!(kb[10..12], ["[Movement]", "bind:Forward"]);
-        assert_eq!(kb.iter().filter(|n| n.starts_with("bind:")).count(), GAME_CONTROLS.len(), "every control once");
+        assert_eq!(kb[..11], ["[Input]", "device", "automatic-input", "", "[Look]", "invert", "sensitivity", "vertical", "aim-pixel-velocity", "aim-sensitivity", ""]);
+        assert_eq!(kb[11..13], ["[Movement]", "bind:Forward"]);
+        assert_eq!(kb.iter().filter(|n| n.starts_with("bind:")).count(), GAME_CONTROLS.len() - crate::bindings::PAD_ONLY.len(), "every control with a key once");
         let pad = c(InputDevice::Controller);
-        assert_eq!(pad[..6], ["[Input]", "device", "button-style", "automatic-input", "rumble", ""]);
+        assert_eq!(pad[..9], ["[Input]", "device", "button-style", "automatic-input", "rumble", "hold-time", "double-tap", "combo-window", ""]);
         assert!(pad.iter().any(|n| n == "padbind:Jump"));
+        assert_eq!(pad.iter().filter(|n| n.starts_with("padbind:")).count(), GAME_CONTROLS.len(), "every control once with a controller");
+        // The split holds stand beside their original controls with a controller.
+        let at = |n: &str| pad.iter().position(|x| x == n).unwrap();
+        assert!(at("padbind:Toggle Light") > at("padbind:Menu Mode") && at("padbind:Toggle Light") < at("[Hotkeys]"));
+        assert!(at("padbind:Holster Weapon") > at("padbind:Ready Item") && at("padbind:Holster Weapon") < at("[Actions]"));
+        assert!(at("hold-time") < at("[Look]") && at("double-tap") < at("[Look]") && at("combo-window") < at("[Look]"));
+        assert!(!kb.iter().any(|n| n == "bind:Orbit Camera" || n == "hold-time"));
         // An empty tab, and a search that found nothing: nothing.
         assert!(project(&l, &list, SettingsScope::Tab("Tweaks"), &vis, &NONE, &open()).is_empty());
         assert!(project(&l, &list, SettingsScope::Search, &vis, &NONE, &open()).is_empty());
@@ -1342,12 +1437,13 @@ mod tests {
         assert_eq!(RowId::Control(ControlRow::Binding(Control::Jump, InputDevice::Controller)).name(&list), "padbind:Jump");
         assert_eq!(RowId::Heading(heading(&list, &l, "difficulty")).name(&list), "[Gameplay > Game]");
         assert_eq!(key(&list, "god-mode").name(&list), "god-mode");
-        assert_eq!(rail(&l).len(), 2 + TAB_ORDER.len() + 2);
+        // Changed, the tabs, Defaults and Back: no Search line (#6625).
+        assert_eq!(rail(&l).len(), 1 + TAB_ORDER.len() + 2);
         // Every Controls row has its place in the table.
         for c in ControlRow::all() {
             assert!(l.control_placement(&c.table_name()).is_some(), "{} has no place", c.name());
             assert_eq!(ControlRow::of_table(&c.table_name(), match c {
-                ControlRow::Binding(_, d) | ControlRow::Sensitivity(d) | ControlRow::Vertical(d) | ControlRow::AimSensitivity(d) => d,
+                ControlRow::Binding(_, d) | ControlRow::Sensitivity(d) | ControlRow::Vertical(d) | ControlRow::AimPixelVelocity(d) | ControlRow::AimSensitivity(d) => d,
                 _ => InputDevice::Controller,
             }), Some(c));
         }

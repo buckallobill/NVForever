@@ -1,12 +1,14 @@
 //! Authored portable player-command consumers; no game data or native parity claim.
 use crate::common::*;
 use fnv_esm::{LoadOrder, Plugin, Schema};
-use fnv_game::{actor_values as av, functions, game::{GameSnapshot, RunCtx}, trace::EventKind, Game, GameConfig, GameData};
-use fnv_script::{vm::XVal, FunctionTable};
+use fnv_game::{actor_values as av, cond, functions, game::{GameSnapshot, RunCtx}, trace::EventKind, Game, GameConfig, GameData};
+use fnv_script::{vm::{ArgValue, Value, XVal}, FunctionTable};
 use fnv_sim::{FormId, FormStore, RefTable, SimConfig, World};
 
 const REP: FormId = FormId(0x850);
 const OTHER_REP: FormId = FormId(0x851);
+const EXPELLED_FAC: FormId = FormId(0x870);
+const OTHER_FAC: FormId = FormId(0x871);
 const NPC: FormId = FormId(0x300);
 const ESSENTIAL_NPC: FormId = FormId(0x301);
 const REMOTE_NPC: FormId = FormId(0x302);
@@ -20,6 +22,7 @@ fn fixture() -> Fixture {
         sub(b"DATA", [100i32.to_le_bytes().to_vec(), vec![strength, 5, 5, 5, 5, 5, 5]].concat()),
     ]);
     let rep = |id, name| record(b"REPU", 0, id, &[sub(b"EDID", z(name)), sub(b"DATA", 20f32.to_le_bytes().to_vec())]);
+    let fac = |id, name| record(b"FACT", 0, id, &[sub(b"EDID", z(name))]);
     let placed = record(b"ACHR", 0, NPC.0, &[sub(b"EDID", z("ProgressionNeighborRef")), sub(b"NAME", 0x800u32.to_le_bytes().to_vec()), sub(b"DATA", vec![0; 24])]);
     let placed_essential = record(b"ACHR", 0, ESSENTIAL_NPC.0, &[sub(b"EDID", z("ProgressionEssentialRef")), sub(b"NAME", 0x800u32.to_le_bytes().to_vec()), sub(b"DATA", vec![0; 24])]);
     let placed_remote = record(b"ACHR", 0, REMOTE_NPC.0, &[sub(b"EDID", z("ProgressionRemoteRef")), sub(b"NAME", 0x800u32.to_le_bytes().to_vec()), sub(b"DATA", vec![0; 24])]);
@@ -34,6 +37,7 @@ fn fixture() -> Fixture {
     ].concat();
     let bytes = [tes4(),
         top(b"GMST", &settings),
+        top(b"FACT", &[fac(EXPELLED_FAC.0, "ExpelledFaction"), fac(OTHER_FAC.0, "OtherFaction")].concat()),
         top(b"NPC_", &[npc(7, "Player", 5), npc(0x800, "ProgressionNeighbor", 8)].concat()),
         top(b"REPU", &[rep(REP.0, "ProgressionRep"), rep(OTHER_REP.0, "ProgressionOtherRep")].concat()),
         top(b"CELL", &group(0i32.to_le_bytes(), 2, &group(0i32.to_le_bytes(), 3, &[cell, children, remote_cell, remote_children].concat()))),
@@ -148,9 +152,52 @@ fn exact_removal_keeps_fractions_other_axis_other_reputation_and_events() {
 }
 
 #[test]
-fn bad_arguments_and_explicit_empty_receivers_do_not_mutate_player_state() {
+fn explicit_null_receiver_continues_and_mutates_player_while_non_player_commands_still_abort() {
+    let f = fixture();
+    let mut g = game(&f);
+    let before_str = functions::actor_value_parts(&mut g, FormId::PLAYER_REF, av::STRENGTH).unwrap();
+    let neighbor_str = functions::actor_value(&mut g, NPC, av::STRENGTH).unwrap();
+
+    // Uninitialized `ref rNull` and explicit `let rNull := 0` both continue execution
+    // and mutate the player, matching w4g_06_player_cmds_explicit_receiver.
+    assert_eq!(
+        success(&mut g, "ref rNull\nrNull.ModPCAttribute Strength 1\nSetFunctionValue 1"),
+        XVal::Num(1.0)
+    );
+    assert_eq!(
+        functions::actor_value_parts(&mut g, FormId::PLAYER_REF, av::STRENGTH).unwrap(),
+        [before_str[0] + 1.0, before_str[1], before_str[2]]
+    );
+    assert_eq!(
+        success(&mut g, "ref rNull\nlet rNull := 0\nrNull.ModPCAttribute Strength 1\nSetFunctionValue 1"),
+        XVal::Num(1.0)
+    );
+    assert_eq!(
+        functions::actor_value_parts(&mut g, FormId::PLAYER_REF, av::STRENGTH).unwrap(),
+        [before_str[0] + 2.0, before_str[1], before_str[2]]
+    );
+    assert_eq!(functions::actor_value(&mut g, NPC, av::STRENGTH).unwrap(), neighbor_str);
+
+    // Sibling player-source commands share the same null-receiver policy.
+    let level = g.player_level();
+    assert_eq!(success(&mut g, "ref rNull\nrNull.AdvancePCLevel\nSetFunctionValue 1"), XVal::Num(1.0));
+    assert_eq!(g.player_level(), level + 1.0);
+    success(&mut g, "SetReputation ProgressionRep 0 3.5");
+    assert_eq!(
+        success(&mut g, "ref rNull\nrNull.RemoveReputationExact ProgressionRep 0 0.5\nSetFunctionValue 1"),
+        XVal::Num(1.0)
+    );
+    assert_eq!(g.player.reputation[&REP], [3.0, 0.0]);
+
+    // Non-player extender commands MUST still reject explicit null receivers before dispatch.
+    runtime_failure(&mut g, "ref rNull\nrNull.ClampToGround\nSetFunctionValue 1", "clamptoground called on no reference");
+    runtime_failure(&mut g, "ref rNull\nrNull.GetDroppedRefs\nSetFunctionValue 1", "getdroppedrefs called on no reference");
+}
+
+#[test]
+fn bad_arguments_and_unknown_nonzero_receivers_do_not_mutate_player_state() {
     let f = fixture(); let mut g = game(&f);
-    // A missing implementation could fail null-receiver admission in the VM too.
+    // A missing implementation could fail receiver admission in the VM too.
     // Require actual supported dispatch first, on a separate stateful control game.
     let mut admitted = game(&f);
     success(&mut admitted, "ModPCAttribute Strength 1\nRemoveReputationExact ProgressionRep 0 0.5\nAdvancePCLevel");
@@ -159,15 +206,15 @@ fn bad_arguments_and_explicit_empty_receivers_do_not_mutate_player_state() {
     assert_eq!(admitted.player_level(), g.player_level() + 1.0);
     let level = g.player_level();
     let strength = functions::actor_value_parts(&mut g, FormId::PLAYER_REF, av::STRENGTH).unwrap();
+    // Valid non-SPECIAL actor values succeed as a no-op without mutating state [observed: w6d5_26].
+    let repair_before = functions::actor_value_parts(&mut g, FormId::PLAYER_REF, av::REPAIR).unwrap();
+    success(&mut g, "ModPCAttribute Repair 1");
+    assert_eq!(functions::actor_value_parts(&mut g, FormId::PLAYER_REF, av::REPAIR).unwrap(), repair_before);
     for (body, reason) in [
-        ("ModPCAttribute Repair 1", "ModPCAttribute requires a SPECIAL attribute"),
         ("ModPCAttribute NoSuchAttribute 1", "no actor value named \"NoSuchAttribute\""),
         ("ModPCAttribute Strength \"bad\"", "parameter 2 is missing"),
         // Player resolves to reference 0x14; this fixture names its base, not the reference.
         ("RemoveReputationExact Player 0 1", "0x00000014 is not a reputation"),
-        ("ref receiver\nreceiver.AdvancePCLevel", "advancepclevel called on no reference"),
-        ("ref receiver\nreceiver.ModPCAttribute Strength 1", "modpcattribute called on no reference"),
-        ("ref receiver\nreceiver.RemoveReputationExact ProgressionRep 0 1", "removereputationexact called on no reference"),
         ("ref receiver\nlet receiver := 0x123456\nreceiver.ModPCAttribute Strength 1", "invalid calling reference"),
     ] {
         runtime_failure(&mut g, body, reason);
@@ -225,6 +272,7 @@ fn focused_vanilla_census_keeps_source_support_separate_from_native_encoding() {
         ("AdvancePCLevel", "AdvancePCLevel"),
         ("ModPCAttribute", "ModPCAttribute Strength 0"),
         ("RemoveReputationExact", "RemoveReputationExact ProgressionRep 0 0.25"),
+        ("SetPCExpelled", "SetPCExpelled ExpelledFaction 0"),
         ("ShowNameMenu", "ShowNameMenu"),
         ("KillAllActors", "KillAllActors"),
     ] {
@@ -232,13 +280,104 @@ fn focused_vanilla_census_keeps_source_support_separate_from_native_encoding() {
         assert_eq!(g.data.table.by_name(name), None, "native encoding is unmeasured");
         success(&mut g, source);
     }
+    assert_eq!(g.data.table.by_name("GetPCExpelled"), Some(0x10C1));
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schemas/script/functions.json");
     let catalogue = serde_json::from_str(&std::fs::read_to_string(root).unwrap()).unwrap();
     let (console, other) = functions::console::unhandled_unused(&catalogue);
-    assert_eq!((console.len(), other.len()), (33, 89));
-    for name in ["AdvancePCLevel", "ModPCAttribute", "RemoveReputationExact", "ShowNameMenu", "KillAllActors"] {
+    for name in [
+        "AdvancePCLevel", "ModPCAttribute", "RemoveReputationExact", "SetPCExpelled",
+        "GetPCExpelled", "ShowNameMenu", "KillAllActors", "ModScale", "GetArmorRatingUpperBody",
+        "ChallengeLocked",
+    ] {
         assert!(!console.iter().chain(&other).any(|n| n == name));
     }
+}
+
+#[test]
+fn set_and_get_pc_expelled_track_membership_ctda_persistence_and_guards() {
+    let f = fixture();
+    let mut g = game(&f);
+
+    // Real catalogue-backed CTDA parse for GetPCExpelled (condition index 193, opcode 0x10C1,
+    // ptFaction) using a nonidentity local-to-load-order FormID map.
+    const LOCAL_FAC: u32 = 0x123;
+    let ctda = |raw: u32| {
+        cond::parse(
+            &serde_json::json!({
+                "type": 0, "function": 193, "comparison_value_raw": 1.0f32.to_bits(),
+                "parameter1_raw": raw, "parameter2_raw": 0, "run_on": 0,
+            }),
+            &g.data.param_types,
+            &|id| (id == LOCAL_FAC).then_some(EXPELLED_FAC.0),
+        )
+        .unwrap()
+    };
+    let c_expelled = ctda(LOCAL_FAC);
+    assert_eq!(c_expelled.opcode(), 0x10C1);
+    assert!(matches!(c_expelled.params.as_slice(), [ArgValue::Value(Value::Ref(id))] if *id == EXPELLED_FAC.0));
+
+    // Initial state: not expelled, snapshot omits empty expelled_from.
+    assert_eq!(success(&mut g, "SetFunctionValue (GetPCExpelled ExpelledFaction)"), XVal::Num(0.0));
+    assert_eq!(g.eval_conditions(std::slice::from_ref(&c_expelled), Some(FormId::PLAYER_REF), None, "initial")[0].value, 0.0);
+    assert!(!serde_json::to_string(&g.checked_snapshot().unwrap()).unwrap().contains("expelled_from"));
+
+    // Join ExpelledFaction on both player and neighbor; also keep OtherFaction + enemy_of separate.
+    success(&mut g, "player.AddToFaction ExpelledFaction 2\nProgressionNeighborRef.AddToFaction ExpelledFaction 1\nSetPCEnemyOfFaction OtherFaction 1");
+    assert_eq!(success(&mut g, "SetFunctionValue (player.GetInFaction ExpelledFaction)"), XVal::Num(1.0));
+    assert_eq!(success(&mut g, "SetFunctionValue (player.GetFactionRank ExpelledFaction)"), XVal::Num(2.0));
+
+    // Valid explicit receiver still acts on the player, preserves faction rank/membership, and leaves neighbor untouched.
+    success(&mut g, "ProgressionNeighborRef.SetPCExpelled ExpelledFaction 1");
+    assert_eq!(success(&mut g, "SetFunctionValue (GetPCExpelled ExpelledFaction)"), XVal::Num(1.0));
+    assert_eq!(success(&mut g, "SetFunctionValue (GetPCExpelled OtherFaction)"), XVal::Num(0.0));
+    assert_eq!(g.eval_conditions(std::slice::from_ref(&c_expelled), Some(FormId::PLAYER_REF), None, "expelled")[0].value, 1.0);
+    assert!(g.conditions_pass(std::slice::from_ref(&c_expelled), Some(FormId::PLAYER_REF), None, "expelled pass"));
+    assert_eq!(success(&mut g, "SetFunctionValue (player.GetInFaction ExpelledFaction)"), XVal::Num(1.0));
+    assert_eq!(success(&mut g, "SetFunctionValue (player.GetFactionRank ExpelledFaction)"), XVal::Num(2.0));
+    assert_eq!(success(&mut g, "SetFunctionValue (ProgressionNeighborRef.GetFactionRank ExpelledFaction)"), XVal::Num(1.0));
+    assert_eq!(success(&mut g, "SetFunctionValue (GetPCEnemyOfFaction ExpelledFaction)"), XVal::Num(0.0));
+    assert_eq!(success(&mut g, "SetFunctionValue (GetPCEnemyOfFaction OtherFaction)"), XVal::Num(1.0));
+
+    // Save/restore preserves expelled_from and keeps CTDA & source readback agreeing.
+    let snap: GameSnapshot = serde_json::from_str(&serde_json::to_string(&g.checked_snapshot().unwrap()).unwrap()).unwrap();
+    let world = World::restore(&f.forms, &f.refs, &snap.sim).unwrap();
+    let mut restored = Game::restore(&f.data, world, g.cfg, &snap).unwrap();
+    assert_eq!(success(&mut restored, "SetFunctionValue (GetPCExpelled ExpelledFaction)"), XVal::Num(1.0));
+    assert_eq!(restored.eval_conditions(std::slice::from_ref(&c_expelled), Some(FormId::PLAYER_REF), None, "restored")[0].value, 1.0);
+
+    // Clearing the flag via ref expression clears GetPCExpelled while retaining faction rank/membership.
+    success(&mut restored, "ref rFac\nlet rFac := ExpelledFaction\nSetPCExpelled (rFac) 0");
+    assert_eq!(success(&mut restored, "SetFunctionValue (GetPCExpelled ExpelledFaction)"), XVal::Num(0.0));
+    assert_eq!(restored.eval_conditions(std::slice::from_ref(&c_expelled), Some(FormId::PLAYER_REF), None, "cleared")[0].value, 0.0);
+    assert_eq!(success(&mut restored, "SetFunctionValue (player.GetInFaction ExpelledFaction)"), XVal::Num(1.0));
+    assert_eq!(success(&mut restored, "SetFunctionValue (player.GetFactionRank ExpelledFaction)"), XVal::Num(2.0));
+
+    // Explicit null receiver still targets the player and continues execution.
+    assert_eq!(
+        success(&mut restored, "ref empty\nempty.SetPCExpelled ExpelledFaction 1\nSetFunctionValue (GetPCExpelled ExpelledFaction)"),
+        XVal::Num(1.0)
+    );
+    success(&mut restored, "ref empty\nempty.SetPCExpelled ExpelledFaction 0");
+    assert_eq!(success(&mut restored, "SetFunctionValue (GetPCExpelled ExpelledFaction)"), XVal::Num(0.0));
+
+    // Unknown non-zero receiver and invalid-input boundaries fail cleanly without mutating state.
+    runtime_failure(&mut restored, "ref receiver\nlet receiver := 0x123456\nreceiver.SetPCExpelled ExpelledFaction 1", "invalid calling reference");
+    runtime_failure(&mut restored, "SetPCExpelled ProgressionRep 1", "parameter 1 (0x00000850) is not a faction");
+    runtime_failure(&mut restored, "SetPCExpelled NoSuchFaction 1", "unknown faction \"NoSuchFaction\"");
+    // Vanilla opcode GetPCExpelled reports CallFailed and returns 0 on a non-faction form.
+    let before_bad_get = restored.events.len();
+    assert_eq!(query(&mut restored, "SetFunctionValue (GetPCExpelled ProgressionRep)"), Ok(XVal::Num(0.0)));
+    assert!(restored.events[before_bad_get..].iter().any(|e| matches!(
+        &e.kind,
+        EventKind::CallFailed { name, error, .. } if name == "GetPCExpelled" && error == "parameter 1 (0x00000850) is not a faction"
+    )));
+    assert!(restored.player.expelled_from.is_empty());
+
+    // Null-form CTDA shortcut returns 0 without CallFailed.
+    let c_null = ctda(0);
+    let before = restored.events.len();
+    assert_eq!(restored.eval_conditions(std::slice::from_ref(&c_null), Some(FormId::PLAYER_REF), None, "null")[0].value, 0.0);
+    assert!(!restored.events[before..].iter().any(|e| matches!(e.kind, EventKind::CallFailed { .. })));
 }
 
 #[test]
@@ -246,10 +385,14 @@ fn show_name_menu_opens_the_name_menu_and_guards_receivers() {
     let f = fixture();
     let mut g = game(&f);
 
-    // Invalid/empty receivers must fail without opening the menu.
-    runtime_failure(&mut g, "ref empty\nempty.ShowNameMenu", "shownamemenu called on no reference");
+    // Unknown non-zero receivers must fail without opening the menu.
     runtime_failure(&mut g, "ref r\nlet r := 0x123456\nr.ShowNameMenu", "invalid calling reference");
     assert_eq!(g.menu, None);
+
+    // Explicit null receiver opens menus::NAME (1051) and continues execution.
+    let mut g_null = game(&f);
+    assert_eq!(success(&mut g_null, "ref empty\nempty.ShowNameMenu\nSetFunctionValue (MenuMode 1051)"), XVal::Num(1.0));
+    assert_eq!(g_null.menu, Some(fnv_game::game::menus::NAME));
 
     // Omitted receiver opens menus::NAME (1051) and emits MenuOpened once.
     success(&mut g, "ShowNameMenu");
@@ -271,11 +414,18 @@ fn source_kill_all_actors_and_alias_share_the_loaded_area_kill_pass() {
     g.loaded_cells.insert(ROOM);
     success(&mut g, "ProgressionEssentialRef.SetActorRefEssential 1");
 
-    // Invalid receiver or killer must fail without killing or knocking out any loaded actor.
-    runtime_failure(&mut g, "ref empty\nempty.KillAllActors", "killallactors called on no reference");
+    // Unknown non-zero receiver or invalid killer must fail without killing or knocking out any loaded actor.
+    runtime_failure(&mut g, "ref r\nlet r := 0x123456\nr.KillAllActors", "invalid calling reference");
     runtime_failure(&mut g, "ref k\nlet k := 0x123456\nKillAllActors k", "invalid killer reference");
     runtime_failure(&mut g, "KillAllActors \"bad\"", "KillAllActors killer argument must be a reference");
     assert!(!g.is_dead(NPC) && !g.is_dead(ESSENTIAL_NPC) && !g.is_dead(REMOTE_NPC));
+
+    // Explicit null receiver still executes KillAllActors cleanly.
+    let mut g_null = game(&f);
+    g_null.loaded_cells.insert(ROOM);
+    assert_eq!(success(&mut g_null, "ref empty\nempty.KillAllActors\nSetFunctionValue 1"), XVal::Num(1.0));
+    assert!(g_null.is_dead(NPC));
+    assert!(!g_null.is_dead(FormId::PLAYER_REF));
 
     // KillAllActors with explicit killer kills loaded non-essential actors, knocks out
     // essential ones, attributes the killer, and spares the player and unloaded cells.
@@ -301,4 +451,42 @@ fn source_kill_all_actors_and_alias_share_the_loaded_area_kill_pass() {
     success(&mut g3, "ProgressionEssentialRef.SetActorRefEssential 1");
     let lines = functions::console::kill_all_actors(&mut g3, &functions::console::ConsoleCtx::default(), &[]).unwrap();
     assert_eq!(lines, vec!["KillAllActors >> 1 killed, 1 essential knocked out"]);
+}
+
+/// GetPCInFaction asks about the player's factions whatever the calling reference, as a
+/// script call and as a condition (index 132, opcode 0x1084), #6162.
+#[test]
+fn get_pc_in_faction_reads_the_players_membership() {
+    let f = fixture();
+    let mut g = game(&f);
+    const LOCAL_FAC: u32 = 0x123;
+    let c = cond::parse(
+        &serde_json::json!({
+            "type": 0, "function": 132, "comparison_value_raw": 1.0f32.to_bits(),
+            "parameter1_raw": LOCAL_FAC, "parameter2_raw": 0, "run_on": 0,
+        }),
+        &g.data.param_types,
+        &|id| (id == LOCAL_FAC).then_some(EXPELLED_FAC.0),
+    )
+    .unwrap();
+    assert_eq!(c.opcode(), 0x1084);
+    let neighbor = success(&mut g, "SetFunctionValue ProgressionNeighborRef");
+    let XVal::Ref(neighbor) = neighbor else { panic!("{neighbor:?}") };
+    let neighbor = FormId(neighbor);
+
+    assert_eq!(success(&mut g, "SetFunctionValue (GetPCInFaction ExpelledFaction)"), XVal::Num(0.0));
+    assert_eq!(g.eval_conditions(std::slice::from_ref(&c), Some(neighbor), None, "not a member")[0].value, 0.0);
+
+    // A member of the faction that is not the player changes nothing.
+    success(&mut g, "ProgressionNeighborRef.AddToFaction ExpelledFaction 1");
+    assert_eq!(success(&mut g, "SetFunctionValue (ProgressionNeighborRef.GetPCInFaction ExpelledFaction)"), XVal::Num(0.0));
+
+    success(&mut g, "player.AddToFaction ExpelledFaction 0");
+    assert_eq!(success(&mut g, "SetFunctionValue (GetPCInFaction ExpelledFaction)"), XVal::Num(1.0));
+    assert_eq!(success(&mut g, "SetFunctionValue (ProgressionNeighborRef.GetPCInFaction ExpelledFaction)"), XVal::Num(1.0));
+    assert_eq!(success(&mut g, "SetFunctionValue (GetPCInFaction OtherFaction)"), XVal::Num(0.0));
+    assert!(g.conditions_pass(std::slice::from_ref(&c), Some(neighbor), None, "member, asked on another subject"));
+
+    success(&mut g, "player.RemoveFromFaction ExpelledFaction");
+    assert_eq!(success(&mut g, "SetFunctionValue (GetPCInFaction ExpelledFaction)"), XVal::Num(0.0));
 }

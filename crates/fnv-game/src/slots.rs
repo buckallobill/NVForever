@@ -65,6 +65,25 @@ pub fn spin(rng: &mut ChaCha8Rng, reel_len: usize) -> [usize; REELS] {
     [(rng.next_u32() % n) as usize, (rng.next_u32() % n) as usize, (rng.next_u32() % n) as usize]
 }
 
+/// A spin with the player's Luck tilt (`crate::casino::luck_tilt`, casino-luck.md §5): a
+/// line that pays nothing is spun once more with a high Luck's chance, a paying one with
+/// a low Luck's; the second spin stands [hypothesis: the original's way is not in the
+/// data].
+pub fn spin_with_luck(rng: &mut ChaCha8Rng, reel: &[u8], tilt: f64) -> [usize; REELS] {
+    let n = reel.len().max(1);
+    let stops = spin(rng, n);
+    let pays = multiple(line_at(reel, stops)) > 0;
+    if crate::casino::luck_redraws(tilt, pays, rng) {
+        return spin(rng, n);
+    }
+    stops
+}
+
+/// The payline's symbols with the reels stopped at `stops`.
+pub fn line_at(reel: &[u8], stops: [usize; REELS]) -> [u8; REELS] {
+    stops.map(|s| reel.get(s % reel.len().max(1)).copied().unwrap_or(0))
+}
+
 /// The stop on `reel` that shows `symbol`, the first one (for the test aid).
 pub fn stop_of(reel: &[u8], symbol: u8) -> Option<usize> {
     reel.iter().position(|&s| s == symbol)
@@ -157,6 +176,16 @@ pub fn first_help(g: &mut Game) -> Option<(String, String)> {
     Some((m.title.clone().unwrap_or_default(), text))
 }
 
+/// A win's celebration in seconds for a line paying `multiple` times the bet: 0 on a
+/// loss, 0.8 s at 2 x growing with the prize to 3 s from about 90 x [design: length scales with the prize, up to 3 seconds, small wins get a short one;
+/// the curve].
+pub fn celebration(multiple: u32) -> f32 {
+    if multiple == 0 {
+        return 0.0;
+    }
+    (0.4 + 0.4 * (multiple as f32).log2()).clamp(0.8, 3.0)
+}
+
 /// A request from ShowSlotMachineMenuParams (slots.md §1); the engine opens the menu.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SlotsRequest {
@@ -165,12 +194,28 @@ pub struct SlotsRequest {
     pub max_bet: u32,
     /// 0: the casino's own.
     pub max_winnings: u32,
+    /// The reference whose script asked (the slot machine activated), if any: the engine
+    /// seats the player at it.
+    pub machine: Option<FormId>,
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use rand_core::SeedableRng;
+
+    #[test]
+    fn celebrations_grow_with_the_prize_to_three_seconds() {
+        assert_eq!(celebration(0), 0.0);
+        assert!((celebration(2) - 0.8).abs() < 1e-5);
+        assert_eq!(celebration(160), 3.0);
+        let mut last = 0.0;
+        for m in [2, 5, 10, 20, 40, 80] {
+            let s = celebration(m);
+            assert!(s > last && s <= 3.0, "{m}: {s}");
+            last = s;
+        }
+    }
 
     #[test]
     fn the_record_stops_make_the_reel() {
@@ -223,6 +268,30 @@ mod tests {
         assert_eq!(l.top(20), 20);
         assert_eq!(l.top(0), 1);
         assert_eq!(Limits::new(0, 0), Limits { min_bet: 1, max_bet: 1 });
+    }
+
+    #[test]
+    fn luck_tilts_the_reels_slightly() {
+        let r = reel(&[2; 7]);
+        let rate = |luck: f64| {
+            let mut rng = ChaCha8Rng::seed_from_u64(21);
+            let n = 200_000;
+            let tilt = crate::casino::luck_tilt_by(luck, crate::casino::TEST_STEP);
+            (0..n).filter(|_| multiple(line_at(&r, spin_with_luck(&mut rng, &r, tilt))) > 0).count() as f64 / n as f64
+        };
+        // A paying line, straight: a cherry on the left (1/7) or three of a symbol 1-6
+        // (6 x 1/343).
+        let p = 1.0 / 7.0 + 6.0 / 343.0;
+        let (low, mid, high) = (rate(1.0), rate(5.0), rate(10.0));
+        assert!((mid - p).abs() < 0.004, "{mid}");
+        assert!((high - (p + (1.0 - p) * 0.10 * p)).abs() < 0.004, "{high}");
+        assert!((low - (p - p * 0.08 * (1.0 - p))).abs() < 0.004, "{low}");
+        assert!(low < mid && mid < high);
+        // Neutral Luck spins exactly as the plain reels.
+        let (mut a, mut b) = (ChaCha8Rng::seed_from_u64(4), ChaCha8Rng::seed_from_u64(4));
+        for _ in 0..100 {
+            assert_eq!(spin_with_luck(&mut a, &r, 0.0), spin(&mut b, r.len()));
+        }
     }
 
     #[test]

@@ -13,6 +13,27 @@ use fnv_sim::FormId;
 use fnv_ui::TileId;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
+// The defaults published for ITR NVSE's [Events] settings (ext-itr.md §3).
+const DOUBLE_TAP_SECONDS: f64 = 0.30;
+const KEY_HELD_SECONDS: f64 = 0.50;
+const KEY_HELD_REPEAT_SECONDS: f64 = 0.25;
+// Avoid missing an exact threshold due to floating-point frame sums.
+const INPUT_TIME_EPSILON: f64 = 1e-9;
+
+#[derive(Debug, Clone, Default)]
+struct KeyGesture {
+    pressed_at: f64,
+    down: bool,
+    tap_pending: bool,
+    next_hold_at: f64,
+}
+
+#[derive(Debug, Clone, Default)]
+struct KeyGestures {
+    now: f64,
+    keys: BTreeMap<u16, KeyGesture>,
+}
+
 /// What lasts across a load: the plugin keeps it "in static memory" until the game is
 /// restarted [documented: SetFallDamageMult, SetNoWeaponSearch, SetPreventWeaponSwitch].
 #[derive(Debug, Clone, Default)]
@@ -92,12 +113,15 @@ pub struct RadioPlaying {
 #[derive(Debug, Clone, Default)]
 pub struct ItrState {
     pub kept: ItrKept,
+    /// Weapon slot callbacks suppress nested delivery.
+    pub(crate) dispatching_weapon_event: bool,
     /// DisableCrouching's actors.
     pub no_crouch: BTreeSet<FormId>,
     /// ForceCrouch's crouch (true) or stand (false), over DisableCrouching.
     pub crouch: BTreeMap<FormId, bool>,
     /// SetOnContactWatch's references.
     pub contact_watch: BTreeSet<FormId>,
+    pub(crate) active_contacts: BTreeSet<crate::itr_contacts::Contact>,
     /// SetAlertNS's alerts: the game time it ends, `None` for no timer.
     pub alerts: BTreeMap<FormId, Option<f64>>,
     /// SetAimZoomFirstPersonOnly; `None` never set (the INI's value: off, NVForever reads
@@ -108,8 +132,11 @@ pub struct ItrState {
     pub dialogue_camera: DialogueCamera,
     /// DisableKeyEx's mask groups by key: a key stays disabled while one is left.
     pub key_masks: BTreeMap<u16, BTreeSet<i64>>,
+    key_gestures: KeyGestures,
     /// SetEyeMesh's meshes by eyes form: left, right.
     pub eye_meshes: HashMap<FormId, (String, String)>,
+    /// Last audible track sent to ITR listeners, independent of broadcast scripts.
+    radio_track_event: Option<(FormId, FormId, String, bool)>,
     /// The injected radio queue (paths under Data\Sound\), at most 8, and its loop switch.
     pub radio_queue: VecDeque<String>,
     pub radio_loop: bool,
@@ -117,6 +144,7 @@ pub struct ItrState {
     pub radio_play_now: Option<String>,
     pub radio_skips: u32,
     pub radio_playing: Option<RadioPlaying>,
+    pub(crate) casino_bans: Vec<FormId>,
     pub tile_watches: Vec<TileWatch>,
     pub next_watch: u32,
     /// SetUIAlphaMap's textures (as the script names them) and SetUITexOffset's offsets
@@ -126,8 +154,74 @@ pub struct ItrState {
     /// ([`Game::itr_drop_gone_tile_textures`]) [design: #1833].
     pub alpha_maps: BTreeMap<TileId, String>,
     pub tex_offsets: BTreeMap<TileId, (f64, f64)>,
+    /// Monotonic counter bumped when `alpha_maps` or `tex_offsets` changes so the tile
+    /// HUD cache can stay active even when mods attach texture transforms [design].
+    pub(crate) tile_tex_gen: u64,
     /// SetWeaponEmissiveColor's red, green, blue and multiplier while it holds.
     pub emissive: Option<[f64; 4]>,
+    /// The corner messages queued since the last frame for `ITR:OnCornerMessage`'s
+    /// handlers: (text, icon path, seconds); filled only while one listens
+    /// (`Game::notify_corner_message`, `Game::corner_handlers_run`).
+    pub corner_pending: Vec<(String, String, f64)>,
+}
+
+impl Game<'_> {
+    /// Sample the same physical keyboard state as the JIP key edges. Timings and
+    /// dispatch are dormant unless an ITR input event has a listener.
+    pub(crate) fn itr_key_gestures(&mut self) {
+        let taps = self.handled("itr:ondoubletap");
+        let holds = self.handled("itr:onkeyheld");
+        let state = &mut self.other.itr.key_gestures;
+        if !taps && !holds {
+            if state.now != 0.0 || !state.keys.is_empty() {
+                *state = KeyGestures::default();
+            }
+            return;
+        }
+
+        state.now += self.cfg.frame_seconds;
+        let now = state.now;
+        let physical = &self.input.held;
+        state.keys.retain(|code, key| {
+            key.down &= physical.contains(code);
+            key.tap_pending &= taps && now - key.pressed_at <= DOUBLE_TAP_SECONDS + INPUT_TIME_EPSILON;
+            key.down || key.tap_pending
+        });
+        // Capture this frame's events before a callback can change the input state.
+        let mut events = Vec::new();
+        for &code in physical.range(..crate::script_input::MOUSE_BASE) {
+            let key = state.keys.entry(code).or_default();
+            if !key.down {
+                let double_tap = key.tap_pending;
+                *key = KeyGesture {
+                    pressed_at: now,
+                    down: true,
+                    tap_pending: taps && !double_tap,
+                    next_hold_at: now + KEY_HELD_SECONDS,
+                };
+                if double_tap {
+                    events.push(("ITR:OnDoubleTap", code, None));
+                }
+            } else if holds && now + INPUT_TIME_EPSILON >= key.next_hold_at {
+                // Keep the repeat cadence anchored to the press. A delayed sample
+                // reports elapsed time once and skips deadlines already missed.
+                let intervals = ((now + INPUT_TIME_EPSILON - key.next_hold_at) / KEY_HELD_REPEAT_SECONDS).floor() + 1.0;
+                key.next_hold_at += intervals * KEY_HELD_REPEAT_SECONDS;
+                events.push(("ITR:OnKeyHeld", code, Some(now - key.pressed_at)));
+            }
+        }
+        for (event, code, elapsed) in events {
+            let mut args = vec![XVal::Num(f64::from(code))];
+            args.extend(elapsed.map(XVal::Num));
+            self.dispatch_event(event, args, None);
+        }
+    }
+}
+
+impl ItrState {
+    pub fn tile_tex_revision(&self) -> u64 {
+        self.tile_tex_gen
+    }
 }
 
 /// The injected queue's size [documented: QueueRadioTrack, "up to 8 tracks"].
@@ -211,11 +305,51 @@ impl Game<'_> {
         r == FormId::PLAYER_REF || (r != b && matches!(self.data.sig(b).as_ref(), Some(b"NPC_" | b"CREA")))
     }
 
+    /// Whether any ITR handlers are listening for jump starts.
+    pub fn has_itr_jump_start_handlers(&self) -> bool {
+        self.handled("itr:onjumpstart")
+    }
+
+    /// Notify scripts when the character controller starts an actor's jump.
+    pub fn itr_jump_start(&mut self, actor: FormId) {
+        if self.has_itr_jump_start_handlers() {
+            self.dispatch_event("ITR:OnJumpStart", vec![XVal::Ref(actor.0)], Some(actor));
+        }
+    }
+
     /// The fall damage multiplier of an actor: its override, else the global one, 1 when
     /// neither was set [documented: GetFallDamageMult]. The engine's falls apply it.
     pub fn fall_damage_mult(&self, actor: FormId) -> f64 {
         let k = &self.other.itr.kept;
         k.fall_actors.get(&actor).copied().or(k.fall_global).unwrap_or(1.0)
+    }
+
+    /// Whether SetNoWeaponSearch switched off `actor`'s search for items in combat: it
+    /// fetches no weapon or ammunition (`fnv_ai::rearm`) and uses no stimpak
+    /// (`npc_stimpaks`) [documented: SetNoWeaponSearch, as #7379 reads the page;
+    /// docs/spec-notes/ext-itr.md §2].
+    pub fn no_weapon_search(&self, actor: FormId) -> bool {
+        self.other.itr.kept.no_weapon_search.contains(&actor)
+    }
+
+    /// Whether SetPreventWeaponSwitch stopped the combat AI's own weapon choices for
+    /// `actor`: no swap by combat style, by distance or into an empty hand, no body-weapon
+    /// switch; EquipItem still works [documented: SetPreventWeaponSwitch, as #7379 reads
+    /// the page; docs/spec-notes/ext-itr.md §2].
+    pub fn prevent_weapon_switch(&self, actor: FormId) -> bool {
+        self.other.itr.kept.prevent_weapon_switch.contains(&actor)
+    }
+
+    /// Whether any ITR handlers are listening for a landing.
+    pub fn has_itr_actor_landed_handlers(&self) -> bool {
+        self.handled("itr:onactorlanded")
+    }
+
+    /// Notify scripts when an actor returns to the ground.
+    pub fn itr_actor_landed(&mut self, actor: FormId, air_time: f32) {
+        if self.has_itr_actor_landed_handlers() {
+            self.dispatch_event("ITR:OnActorLanded", vec![XVal::Ref(actor.0), XVal::Num(f64::from(air_time))], Some(actor));
+        }
     }
 
     /// Crouching as ITR rules it: `Some(true/false)` ForceCrouch's word, `Some(false)`
@@ -242,6 +376,24 @@ impl Game<'_> {
         self.other.itr.radio_playing = p;
     }
 
+    /// Report what the player is listening to. With no handlers there is no
+    /// owned path or argument vector to build. Station and track forms identify
+    /// the playback for change detection. The handler receives the path and whether
+    /// it came from the injected queue.
+    pub fn report_itr_radio_track(&mut self, track: Option<(FormId, FormId, &str, bool)>) {
+        if !self.handled("itr:onradiotrackchange") {
+            self.other.itr.radio_track_event = None;
+            return;
+        }
+        let last = &mut self.other.itr.radio_track_event;
+        if last.as_ref().map(|(station, form, file, injected)| (*station, *form, file.as_str(), *injected)) == track {
+            return;
+        }
+        *last = track.map(|(station, form, file, injected)| (station, form, file.to_owned(), injected));
+        let (file, injected) = track.map_or(("", false), |(_, _, file, injected)| (file, injected));
+        self.dispatch_event("ITR:OnRadioTrackChange", vec![XVal::Str(file.to_owned()), XVal::Num(f64::from(u8::from(injected)))], None);
+    }
+
     /// A station's line starts or ends (`crate::radio`): what GetPlayingRadioTrack reads
     /// while the engine has said nothing else.
     pub(crate) fn itr_radio_line(&mut self, station: FormId, info: FormId, begins: bool) {
@@ -261,16 +413,35 @@ impl Game<'_> {
         if s.alpha_maps.is_empty() && s.tex_offsets.is_empty() {
             return;
         }
+        let before_a = s.alpha_maps.len();
+        let before_o = s.tex_offsets.len();
         let ui = &self.ui_tree;
         s.alpha_maps.retain(|t, _| ui.is_live(*t));
         s.tex_offsets.retain(|t, _| ui.is_live(*t));
+        if s.alpha_maps.len() != before_a || s.tex_offsets.len() != before_o {
+            s.tile_tex_gen = s.tile_tex_gen.wrapping_add(1);
+        }
+    }
+
+    /// Queue a transition for the ITR tick after the casino outcome commits.
+    pub(crate) fn itr_queue_casino_ban(&mut self, casino: FormId) {
+        if !self.tweaks.no_casino_bans && self.handled("itr:oncasinoban") && self.data.casinos.contains_key(&casino) && !self.other.itr.casino_bans.contains(&casino) {
+            self.other.itr.casino_bans.push(casino);
+        }
     }
 
     /// Once a frame: SetAlertNS timers that ran out (kept while the actor still fights
     /// [documented: SetAlertNS]) and the watched tile traits that changed, each firing
     /// ITR:OnTileValueChange (numbers) or ITR:OnTileStrValueChange (text) with the watch
-    /// id, the path and the new value [hypothesis: the events' parameters, no page].
+    /// id, the path and the new value (see docs/spec-notes/ext-itr.md §6).
     pub(crate) fn itr_tick(&mut self) {
+        if !self.other.itr.casino_bans.is_empty() {
+            for casino in std::mem::take(&mut self.other.itr.casino_bans) {
+                if crate::casino::script_winnings_level(self, casino) == 4 && self.handled("itr:oncasinoban") {
+                    self.dispatch_event("ITR:OnCasinoBan", vec![XVal::Ref(casino.0)], None);
+                }
+            }
+        }
         self.itr_drop_gone_tile_textures();
         if !self.other.itr.alerts.is_empty() {
             let now = self.time;
@@ -316,6 +487,30 @@ pub(crate) fn call(g: &mut Game, _ctx: &RunCtx, name: &str, subject: Option<Form
     let zero = XVal::Num(0.0);
     let actor = subject.filter(|&a| g.itr_is_actor(a));
     let v = match name {
+        "getlimbgonetype" | "setdismemberedlimbvelocity" | "setdismlimbvel" => {
+            let location = match args.first() {
+                Some(XVal::Num(n)) if (0.0..=14.0).contains(n) && n.fract() == 0.0 => *n as i32,
+                _ => return Some(Ok(zero)),
+            };
+            let Some(actor) = subject.filter(|&r| g.itr_is_actor(r) || g.def_following(r, |_| false).is_some()) else {
+                return Some(Ok(zero));
+            };
+            let Some(extra) = g.extra.get_mut(&actor) else { return Some(Ok(zero)) };
+            let Some(&exploded) = extra.limbs_gone.get(&location) else { return Some(Ok(zero)) };
+            if name == "getlimbgonetype" {
+                XVal::Num(if exploded { 2.0 } else { 1.0 })
+            } else {
+                let [Some(XVal::Num(x)), Some(XVal::Num(y)), Some(XVal::Num(z))] = [args.get(1), args.get(2), args.get(3)] else {
+                    return Some(Ok(zero));
+                };
+                let velocity = [*x as f32, *y as f32, *z as f32];
+                if !velocity.iter().all(|v| v.is_finite()) {
+                    return Some(Ok(zero));
+                }
+                extra.dismembered_limb_velocity.insert(location, velocity);
+                one
+            }
+        }
         // ---- fall damage ----
         // `[actor]`: the actor's override, else the global multiplier, 1 when unset
         // [documented: GetFallDamageMult].
@@ -374,7 +569,7 @@ pub(crate) fn call(g: &mut Game, _ctx: &RunCtx, name: &str, subject: Option<Form
                 } else {
                     s.no_crouch.remove(&a);
                 }
-                // A forced stance gives way to the new rule [hypothesis].
+                // A forced stance gives way to the new rule (see docs/spec-notes/ext-itr.md §2).
                 s.crouch.remove(&a);
             } else {
                 s.crouch.insert(a, on);
@@ -382,8 +577,8 @@ pub(crate) fn call(g: &mut Game, _ctx: &RunCtx, name: &str, subject: Option<Form
             one
         }
         // [documented: SetNoWeaponSearch; GetNoWeaponSearch; SetPreventWeaponSwitch;
-        // GetPreventWeaponSwitch]: kept across loads, read by the combat AI when it has
-        // those choices (ext-itr.md §2, follow-up).
+        // GetPreventWeaponSwitch]: kept across loads, read by the combat AI
+        // (`Game::no_weapon_search`, `Game::prevent_weapon_switch`; ext-itr.md §2).
         "setnoweaponsearch" | "setpreventweaponswitch" => {
             let Some(a) = actor else { return Some(Ok(zero)) };
             let k = &mut g.other.itr.kept;
@@ -397,14 +592,14 @@ pub(crate) fn call(g: &mut Game, _ctx: &RunCtx, name: &str, subject: Option<Form
         }
         "getnoweaponsearch" => yes(actor.is_some_and(|a| g.other.itr.kept.no_weapon_search.contains(&a))),
         "getpreventweaponswitch" => yes(actor.is_some_and(|a| g.other.itr.kept.prevent_weapon_switch.contains(&a))),
-        // [documented: SetOnContactWatch; GetOnContactWatch]: the contact events are the
-        // engine's physics' (follow-up); the switch is kept.
+        // Contact watches and their active pairs are reset when a save is loaded.
         "setoncontactwatch" => {
             let Some(r) = subject else { return Some(Ok(zero)) };
             if num(args, 0, 0.0) != 0.0 {
                 g.other.itr.contact_watch.insert(r);
             } else {
                 g.other.itr.contact_watch.remove(&r);
+                g.other.itr.active_contacts.retain(|contact| contact.watched != r);
             }
             one
         }
@@ -440,7 +635,7 @@ pub(crate) fn call(g: &mut Game, _ctx: &RunCtx, name: &str, subject: Option<Form
         }
         "getaimzoomfirstpersononly" => yes(g.other.itr.aim_zoom_first_person_only.unwrap_or(false)),
         // `enable x y z` in degrees; 0 releases it [documented: SetCameraAngle]. The
-        // page's return type is None: 0 [hypothesis]. An angle that is not a finite
+        // page's return type is None: 0 (see docs/spec-notes/ext-itr.md §3). An angle that is not a finite
         // number changes nothing [decision].
         "setcameraangle" => {
             let angle = [num(args, 1, 0.0), num(args, 2, 0.0), num(args, 3, 0.0)];
@@ -495,7 +690,7 @@ pub(crate) fn call(g: &mut Game, _ctx: &RunCtx, name: &str, subject: Option<Form
             }
         }
         // `angle enable` [documented: SetDialogueCameraAngleEnabled, "Allow or block an
-        // angle (0-11)"]; 1 done, 0 out of range [hypothesis].
+        // angle (0-11)"]; 1 done, 0 out of range (see docs/spec-notes/ext-itr.md §3).
         "setdialoguecameraangleenabled" => match usize::try_from(num(args, 0, -1.0) as i64).ok().filter(|a| *a <= 11) {
             Some(a) => {
                 g.other.itr.dialogue_camera.allowed[a] = num(args, 1, 0.0) != 0.0;
@@ -526,8 +721,8 @@ pub(crate) fn call(g: &mut Game, _ctx: &RunCtx, name: &str, subject: Option<Form
         }
         // ---- keys ----
         // `key [mask]`: DisableKey, kept under the mask group (0 when none), and
-        // ITR:OnKeyDisabled with the key and mask [documented: DisableKeyEx; hypothesis:
-        // the event's parameters, no page]. Any code is taken [observed: itr probes,
+        // ITR:OnKeyDisabled with the key and mask [documented: DisableKeyEx] (event params:
+        // see docs/spec-notes/ext-itr.md §3). Any code is taken [observed: itr probes,
         // DisableKeyEx 300 returns 1]; 0 only for a code outside 1-65535 [hypothesis].
         "disablekeyex" | "enablekeyex" => {
             let code = num(args, 0, -1.0) as i64;
@@ -539,8 +734,7 @@ pub(crate) fn call(g: &mut Game, _ctx: &RunCtx, name: &str, subject: Option<Form
                 g.input.disabled_keys.insert(k);
             } else {
                 // No mask releases the key; a mask releases that group's hold, the key
-                // coming free once no group holds it [hypothesis: the page says only
-                // "releases keys that were disabled under the matching group mask"].
+                // coming free once no group holds it (see docs/spec-notes/ext-itr.md §3).
                 if args.len() < 2 {
                     masks.clear();
                 } else {
@@ -557,8 +751,8 @@ pub(crate) fn call(g: &mut Game, _ctx: &RunCtx, name: &str, subject: Option<Form
         }
         // ---- race eyes and eye meshes ----
         // `race eyes`: the eyes join the race's list (GetRaceEyes, the race menu) if they
-        // are playable [documented: AddRaceEye]; 1 when added [hypothesis: the page gives
-        // no return]. RemoveRaceEye takes them off, ClearRaceEyes empties the list.
+        // are playable [documented: AddRaceEye]; 1 when added (see docs/spec-notes/ext-itr.md §3).
+        // RemoveRaceEye takes them off, ClearRaceEyes empties the list.
         // The list is the generic list 1 (`Game::generic_list`).
         "addraceeye" | "removeraceeye" | "clearraceeyes" => {
             let Some(race) = form(args, 0).filter(|&r| g.data.sig(r) == Some(*b"RACE")) else { return Some(Ok(zero)) };
@@ -587,7 +781,7 @@ pub(crate) fn call(g: &mut Game, _ctx: &RunCtx, name: &str, subject: Option<Form
         }
         // `eyes left [right]`: right is left when not given; paths under Meshes\ for the
         // engine's head model on its next Update3D (follow-up) [documented: SetEyeMesh;
-        // ClearEyeMesh]; 1 for an eyes form [hypothesis].
+        // ClearEyeMesh]; 1 for an eyes form (see docs/spec-notes/ext-itr.md §3).
         "seteyemesh" => {
             let Some(e) = form(args, 0).filter(|&e| g.data.sig(e) == Some(*b"EYES")) else { return Some(Ok(zero)) };
             let left = text(args, 1);
@@ -628,7 +822,7 @@ pub(crate) fn call(g: &mut Game, _ctx: &RunCtx, name: &str, subject: Option<Form
             one
         }
         // `value [creature]`: the creature base's DATA combat skill, above 255 kept at
-        // 255 (below 0 at 0 [hypothesis]; not a finite number, 0 [decision]); the calling
+        // 255 (below 0 at 0, see docs/spec-notes/ext-itr.md §2; not a finite number, 0 [decision]); the calling
         // reference's base when no creature
         // is given; 1 done [documented: SetCreatureCombatSkill]. GetCreatureCombatSkill
         // reads it.
@@ -653,19 +847,23 @@ pub(crate) fn call(g: &mut Game, _ctx: &RunCtx, name: &str, subject: Option<Form
             let max = i64::from(g.data.casinos.get(&c).map_or(0, |d| d.max_winnings));
             if num(args, 1, 0.0) != 0.0 {
                 g.player.casino_earnings.insert(c, max);
-                g.player.casino_levels.insert(c, 4);
+                let before = g.player.casino_levels.insert(c, 4).unwrap_or(0);
+                if before < 4 && max > 0 {
+                    g.itr_queue_casino_ban(c);
+                }
             } else if let Some(e) = g.player.casino_earnings.get_mut(&c) {
                 *e = max - 1;
                 let l = g.player.casino_levels.entry(c).or_insert(0);
                 *l = (*l).min(3);
             }
+            crate::casino::start_winnings_quest(g, c);
             one
         }
         // ---- challenges ----
         // `challenge amount`: forwards, as many steps as the challenge takes, so one call
         // can cross a recurring challenge's threshold more than once [documented:
         // ModChallenge, "Handles overflow"]; backwards, the progress less the amount, not
-        // below 0 and not undoing a completion [hypothesis]. 1 for a challenge.
+        // below 0 and not undoing a completion (see docs/spec-notes/ext-itr.md §4). 1 for a challenge.
         "modchallenge" => {
             let Some(c) = form(args, 0).filter(|c| g.data.challenge_defs.contains_key(c)) else { return Some(Ok(zero)) };
             let mut amount = num(args, 1, 0.0).trunc();
@@ -773,10 +971,11 @@ pub(crate) fn call(g: &mut Game, _ctx: &RunCtx, name: &str, subject: Option<Form
         // `path trait`: a positive id, the same one for a trait already watched, 0 when
         // 48 are watched [documented: WatchTileValue]; a trait that is not there is
         // watched too while its menu is [observed: itr probes, "HUDMainMenu"
-        // "_nvfnone" returns an id; the page says 0], 0 without the menu [hypothesis].
+        // "_nvfnone" returns an id; the page says 0], 0 without the menu (see docs/spec-notes/ext-itr.md §6).
         // The trait's path is the tile's path and the trait's name.
         "watchtilevalue" => {
             let path = format!("{}/{}", text(args, 0).trim_end_matches(['/', '\\']), text(args, 1));
+            g.note_ui_path_queried(&path);
             let v = g.ui_tree.get(&path).map(TileValue::from);
             if v.is_none() && g.ui_tree.menu(menu_of(&path)).is_none() {
                 return Some(Ok(zero));
@@ -805,19 +1004,23 @@ pub(crate) fn call(g: &mut Game, _ctx: &RunCtx, name: &str, subject: Option<Form
         // texture is not decoded here: the engine's tile renderer reads it when it draws
         // the tile (`nvf-play`'s `tiles::texmod`), so a texture not in the data (loose or
         // in an archive, under `Data\Textures\`) is the failure this side sees
-        // [hypothesis: existence as the test for "texture load failure"; a file there that
-        // does not decode is refused by the renderer only, said in its log]. While the host
+        // (existence as the test for "texture load failure", see docs/spec-notes/ext-itr.md §6;
+        // a file there that does not decode is refused by the renderer only, said in its log). While the host
         // gives no answer for the archives (no Data open, or a game made without the
         // engine) the file is taken as there [decision]. A refused call leaves the tile as
         // it was [hypothesis].
         "setuialphamap" => {
             let path = text(args, 0);
+            g.note_ui_path_queried(&path);
             let tex = text(args, 1);
             let Some(t) = g.ui_tree.find_tile(&path).filter(|_| !tex.trim().is_empty()) else { return Some(Ok(zero)) };
             if crate::mod_files::knows_archives() && !crate::mod_files::exists(&alpha_map_path(&tex)) {
                 return Some(Ok(zero));
             }
-            g.other.itr.alpha_maps.insert(t, tex);
+            if g.other.itr.alpha_maps.get(&t) != Some(&tex) {
+                g.other.itr.alpha_maps.insert(t, tex);
+                g.other.itr.tile_tex_gen = g.other.itr.tile_tex_gen.wrapping_add(1);
+            }
             one
         }
         // `tile x y`: wrapped into 0-1; image and radial tiles only [documented:
@@ -825,6 +1028,7 @@ pub(crate) fn call(g: &mut Game, _ctx: &RunCtx, name: &str, subject: Option<Form
         // to no number [decision].
         "setuitexoffset" => {
             let path = text(args, 0);
+            g.note_ui_path_queried(&path);
             let (x, y) = (num(args, 1, 0.0), num(args, 2, 0.0));
             if !x.is_finite() || !y.is_finite() {
                 return Some(Ok(zero));
@@ -833,13 +1037,17 @@ pub(crate) fn call(g: &mut Game, _ctx: &RunCtx, name: &str, subject: Option<Form
             if !matches!(g.ui_tree.tile(t).kind.as_str(), "image" | "radial") {
                 return Some(Ok(zero));
             }
-            g.other.itr.tex_offsets.insert(t, (wrap(x), wrap(y)));
+            let next = (wrap(x), wrap(y));
+            if g.other.itr.tex_offsets.get(&t) != Some(&next) {
+                g.other.itr.tex_offsets.insert(t, next);
+                g.other.itr.tile_tex_gen = g.other.itr.tile_tex_gen.wrapping_add(1);
+            }
             one
         }
         // ---- item mods ----
         // On an inventory reference: the weapon's mod bits (1, 2, 4) [documented:
         // GetItemModFlags]; SetItemModFlags `[flags]`, 1 by default, 0 takes them off
-        // [documented]; 1 done, 0 when the item could not be changed [hypothesis].
+        // [documented]; 1 done, 0 when the item could not be changed (see docs/spec-notes/ext-itr.md §6).
         "getitemmodflags" => match subject.and_then(|r| g.temp_item(r)) {
             Some((c, it)) => XVal::Num(f64::from(g.world.inventory_mut(c).map(|inv| inv.groups().find(|(i, _, _)| *i == it).map_or(0, |(_, e, _)| e.mods)).unwrap_or(0))),
             None => zero,

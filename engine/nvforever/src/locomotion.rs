@@ -9,7 +9,7 @@
 
 use bevy::prelude::*;
 use bevy::tasks::{ComputeTaskPool, ParallelSliceMut};
-use fnv_actor::locomotion::{choose, direction, hurt_move_in, wrap01, Blend, Body, Choice, ClipInfo, LocomotionSet, Move, Slot, HURT_FOLDER, RATE_MAX, RATE_MIN};
+use fnv_actor::locomotion::{choose_with_speed, hurt_move_in, wrap01, Blend, Body, Choice, ClipInfo, Dir, LocomotionSet, Move, Slot, HURT_FOLDER, RATE_MAX, RATE_MIN};
 use fnv_nav::follow::{heading_delta, SPOT_TURN_RATE, SPOT_TURN_START};
 use nvf_assets::actor::{bind_clip, clip_binding, ClipSource, PreparedSkeleton};
 use nvf_assets::anim_play::{BlendPlayer, BoundClip, Layer, PoseMask, MAX_LAYERS};
@@ -220,14 +220,16 @@ impl ClipSet {
     /// H2HIdle, did not change Idle]. Paths are under meshes. Also returns how many moves
     /// were replaced.
     pub fn with_replacements(&self, ctx: &mut impl ClipSource, skel: &PreparedSkeleton, paths: &[String]) -> (ClipSet, usize) {
+        self.with_replacements_for_stances(ctx, skel, paths, &[STANCE])
+    }
+
+    /// As [`Self::with_replacements`], matching files whose stem is any prefix in `stances`
+    /// followed by the move group (e.g. `SNEAK_STANCE`, `"hurtmt"`, `SWIM_STANCES`,
+    /// `ALERT_STANCE`) [hypothesis: replacement file stems match the stance prefix they override].
+    pub fn with_replacements_for_stances(&self, ctx: &mut impl ClipSource, skel: &PreparedSkeleton, paths: &[String], stances: &[&str]) -> (ClipSet, usize) {
         let mut set = self.clone();
         let mut n = 0;
-        for p in paths {
-            let p = p.replace('/', "\\");
-            let stem = p.rsplit('\\').next().unwrap_or("").to_ascii_lowercase();
-            let stem = stem.strip_suffix(".kf").unwrap_or(&stem).to_string();
-            let Some(m) = Move::ALL.into_iter().find(|m| stem == format!("{STANCE}{}", m.group().to_ascii_lowercase())) else { continue };
-            let path = format!("meshes\\{p}");
+        for (m, path) in replacement_files(paths, stances) {
             let Some(clip) = ctx.clip(&path) else { continue };
             let info = ClipInfo::from_parts(clip.start, clip.stop, &clip.text_keys, clip.accum_track());
             set.clips.insert(m, SetClip { bound: Arc::new(bind_move(skel, clip, m)), info, path });
@@ -272,7 +274,13 @@ impl ClipSet {
         let s = fnv_vfs::normalize(skeleton);
         let folder = s.rfind('\\').map_or("", |i| &s[..i]).to_string();
         let found = LocomotionSet::find(&folder, body, stance, |p| ctx.data().vfs.exists(p));
-        let (mut set, report) = ClipSet::bind_moves(ctx, skel, found);
+        let (mut set, mut report) = ClipSet::bind_moves(ctx, skel, found);
+        if stance == STANCE && !set.clips.contains_key(&Move::Idle) {
+            let present: Vec<String> = fnv_actor::locomotion::idle_fallbacks(&folder, body).into_iter().filter(|p| ctx.data().vfs.exists(p)).collect();
+            if let Some(path) = set.fill_missing_idle(ctx, skel, &present) {
+                report.push(format!("Idle stood in for by {path}"));
+            }
+        }
         set.jump = JumpClips::load(ctx, &folder, skel, stance);
         if stance == SNEAK_STANCE {
             // Crouched jumps have no plain loop (`sneakmtjump{loop,land}<dir>.kf` only,
@@ -332,6 +340,26 @@ impl ClipSet {
         (set, report)
     }
 
+    /// Give a set without an idle the first of `candidates` (VFS paths that exist, in the
+    /// order of `fnv_actor::locomotion::idle_fallbacks`) that loads, as its idle. A set
+    /// without an idle is dropped (`actors::ActorWorld::clip_set_stance`), and a creature
+    /// left with no set stands in its bind pose, the T-pose, until an attack or aim clip
+    /// covers it (#2980) [design: another of its own idles holds a pose of the creature's
+    /// instead]. Returns the path taken, `None` when the set has an idle already or no
+    /// candidate loads.
+    pub fn fill_missing_idle(&mut self, ctx: &mut impl ClipSource, skel: &PreparedSkeleton, candidates: &[String]) -> Option<String> {
+        if self.clips.contains_key(&Move::Idle) {
+            return None;
+        }
+        for path in candidates {
+            let Some(clip) = ctx.clip(path) else { continue };
+            let info = ClipInfo::from_parts(clip.start, clip.stop, &clip.text_keys, clip.accum_track());
+            self.clips.insert(Move::Idle, SetClip { bound: Arc::new(bind_move(skel, clip, Move::Idle)), info, path: path.clone() });
+            return Some(path.clone());
+        }
+        None
+    }
+
     /// `base` with the clips of `top` in place of its own for the moves `top` has that
     /// `keep` says yes to; `base` itself when there are none.
     fn overlay(base: &Arc<ClipSet>, top: &ClipSet, keep: impl Fn(Move) -> bool) -> Arc<ClipSet> {
@@ -383,11 +411,31 @@ impl ClipSet {
     }
 }
 
-/// [design, #2352] Apply the dart correction only to moving clips, including script
-/// replacements and hurt/weapon sets (`ClipSet` loaders).
+/// The files among `paths` (script replacements, under meshes) that take a move of one of
+/// `stances` in [`ClipSet::with_replacements_for_stances`], with that move, as `meshes\…`
+/// paths: those it reads.
+pub fn replacement_files(paths: &[String], stances: &[&str]) -> Vec<(Move, String)> {
+    let stances: Vec<String> = stances.iter().map(|s| s.to_ascii_lowercase()).collect();
+    paths
+        .iter()
+        .filter_map(|p| {
+            let p = p.replace('/', "\\");
+            let stem = p.rsplit('\\').next().unwrap_or("").to_ascii_lowercase();
+            let stem = stem.strip_suffix(".kf").unwrap_or(&stem);
+            let m = Move::ALL.into_iter().find(|m| {
+                let group = m.group().to_ascii_lowercase();
+                stances.iter().any(|stance| stem == format!("{stance}{group}"))
+            })?;
+            Some((m, format!("meshes\\{p}")))
+        })
+        .collect()
+}
+
+/// Apply the in-place policy for the selected move, including script replacements
+/// and hurt/weapon sets (`ClipSet` loaders; animation.md §9.13).
 fn bind_move(skel: &PreparedSkeleton, clip: Arc<nvf_assets::anim_play::Clip>, mv: Move) -> BoundClip {
     let bound = bind_clip(skel, clip);
-    if mv.is_moving() { bound.locomotion() } else { bound }
+    if mv.is_turn() { bound.turn_in_place() } else if mv.is_moving() { bound.locomotion() } else { bound }
 }
 
 /// A weapon stance's movement clips bound to one skeleton
@@ -434,7 +482,6 @@ struct Armed {
     moves: Arc<WeaponMoves>,
     stand: Arc<ClipSet>,
     sneak: Option<Arc<ClipSet>>,
-    hurt: Option<Arc<ClipSet>>,
 }
 
 /// An actor's locomotion state.
@@ -496,6 +543,16 @@ pub struct Locomotion {
     under: Under,
     /// Times "moves with no movement clip" was logged for this actor (once).
     clipless_logged: u8,
+    /// Whether "actor base layer fault" was logged for this actor ([`Locomotion::base_fault`], once).
+    baseless_logged: bool,
+    /// The set fading out is one the bed rest changed from (`swimming.rs`: between the
+    /// swimming and standing sets of an actor on the bed): while it fades, a creature
+    /// does not set off at once ([`Locomotion::step`]). Cleared when that fade ends.
+    pub bed_fade: bool,
+    /// Whether the actor also sets off at once while a change of set fades (creatures,
+    /// as on main). A person waits for that fade's end: setting off would drop the old
+    /// set's pose still showing (half crouched, say) in one frame [design, #3670].
+    pub set_off_across_sets: bool,
 }
 
 /// [design, #2352] The creature set's pose-only idle below movement, stance, aim,
@@ -522,16 +579,22 @@ struct Under {
 
 /// [design, #2352] Root-free idle at UNDER_PRIORITY. The timing-only source and
 /// bound tracks stay allocated while this Idle plays; masks live beside playback.
-/// The pose-only slot isolates it from every non-pose consumer.
+/// The pose-only slot isolates it from every non-pose consumer but one: its material
+/// tracks, which fill the members of shapes no playing clip drives
+/// (`material_anim::actor_material_values`), so a Securitron's scrolling screen static
+/// and face glow (only `mtidle.kf` keys them) keep running while it moves, turns or
+/// plays a special idle [hypothesis, observer check 169: in the original the idle's
+/// controllers on shapes no other sequence drives go on playing].
 fn under_clip(idle: &BoundClip) -> BoundClip {
     let c = &idle.clip;
     BoundClip {
-        // [design, #2352] Copy timing only; all controller/event payloads start empty.
+        // [design, #2352] Copy timing and material tracks only; controller/event
+        // payloads start empty.
         clip: Arc::new(nvf_assets::anim_play::Clip {
             name: String::new(), start: c.start, stop: c.stop, frequency: c.frequency,
             cycle_type: c.cycle_type, tracks: Vec::new(), priorities: Vec::new(),
             skipped: 0, accum_root: None, text_keys: Vec::new(), visibility: Vec::new(),
-            emitters: Vec::new(), materials: Vec::new(), free: Vec::new(),
+            emitters: Vec::new(), materials: c.materials.clone(), free: Vec::new(),
             free_visibility: Vec::new(), lights: Vec::new(),
         }),
         tracks: idle.tracks.iter().filter(|(i, _, _)| Some(*i) != idle.root).map(|(i, t, _)| (*i, t.clone(), UNDER_PRIORITY)).collect(),
@@ -544,8 +607,14 @@ fn under_clip(idle: &BoundClip) -> BoundClip {
 }
 
 impl Locomotion {
+    /// Every actor sets off at once from a standing clip, even part way through a fade
+    /// into one within its set (`Blend::set_off_at_once`): people as creatures (#3670),
+    /// else a person walking off during a fade into the idle or a turn slid on that
+    /// standing clip. Across a change of set only creatures do ([`Locomotion::set_off_across_sets`]).
     pub fn new(set: Arc<ClipSet>, phase: f32) -> Locomotion {
-        Locomotion { stand: set.clone(), set, blend: Blend::new(Move::Idle, phase), prev_set: None, velocity: [0.0; 2], turn: 0.0, hold: false, sneak: None, hurt: None, hurt_alert: None, sneaking: false, limping: false, swim: None, swimming: false, alert: None, alerted: false, pace: 1.0, gait_speed: 0.0, in_air: false, jump: Default::default(), armed: None, armed_on: false, armed_logged: Vec::new(), idle_under: false, under: Under::default(), clipless_logged: 0 }
+        let mut blend = Blend::new(Move::Idle, phase);
+        blend.set_off_at_once = true;
+        Locomotion { stand: set.clone(), set, blend, prev_set: None, velocity: [0.0; 2], turn: 0.0, hold: false, sneak: None, hurt: None, hurt_alert: None, sneaking: false, limping: false, swim: None, swimming: false, alert: None, alerted: false, pace: 1.0, gait_speed: 0.0, in_air: false, jump: Default::default(), armed: None, armed_on: false, armed_logged: Vec::new(), idle_under: false, under: Under::default(), clipless_logged: 0, baseless_logged: false, bed_fade: false, set_off_across_sets: false }
     }
 
     /// The standing set now (kNVSE's SetActorAnimationPath swaps it, anim_paths.rs).
@@ -553,9 +622,21 @@ impl Locomotion {
         self.stand.clone()
     }
 
-    /// Take `set` as the standing set and play from it now if it is the one in use.
-    pub fn replace_stand(&mut self, set: Arc<ClipSet>) {
-        self.stand = set;
+    /// Replace standing and optional posture sets (`sneak`, `hurt`, `swim`, `alert`)
+    /// together (kNVSE overrides on NPCs, `anim_paths.rs`) and switch to the active one.
+    pub fn replace_posture_sets(
+        &mut self,
+        stand: Arc<ClipSet>,
+        sneak: Option<Arc<ClipSet>>,
+        hurt: Option<Arc<ClipSet>>,
+        swim: Option<Arc<ClipSet>>,
+        alert: Option<Arc<ClipSet>>,
+    ) {
+        self.stand = stand;
+        self.sneak = sneak;
+        self.hurt = hurt;
+        self.swim = swim;
+        self.alert = alert;
         self.switch_set(self.posture_set());
     }
 
@@ -574,7 +655,12 @@ impl Locomotion {
     /// set where there is one, else the calm limping set wins over the alert stance
     /// [design]; either falls back to the upright set.
     /// With a weapon drawn each takes the armed form of the set where there is one
-    /// ([`Locomotion::set_armed`]).
+    /// ([`Locomotion::set_armed`]), and a crippled leg does not limp: the weapon's own
+    /// standing moves play [design: owner 2026-11-30, "it should not use the crippled
+    /// animation variant with weapon drawn"]. Most of the weapon limps
+    /// (`1hpforward_hurt.kf`, `1hmbackward_hurt.kf` …, 12 of 16) hold only `Bip01` and
+    /// `Bip01 NonAccum` tracks [observed: `fnvtool nif anim`, 2026-11-30], so the aim
+    /// clip's legs (priority 25) held the legs still while the actor slid along.
     fn posture_set(&self) -> Arc<ClipSet> {
         if let (true, Some(s)) = (self.swimming, &self.swim) {
             return s.clone();
@@ -583,8 +669,8 @@ impl Locomotion {
         let limp = if self.alerted { self.hurt_alert.as_ref().or(self.hurt.as_ref()) } else { self.hurt.as_ref() };
         let pick = if self.sneaking {
             armed.and_then(|a| a.sneak.as_ref()).or(self.sneak.as_ref())
-        } else if self.limping {
-            armed.and_then(|a| a.hurt.as_ref()).or(limp)
+        } else if self.limping && armed.is_none() {
+            limp
         } else {
             None
         };
@@ -594,12 +680,10 @@ impl Locomotion {
     /// Move with the drawn weapon's own clips (`moves`, `Some` while it is drawn) or
     /// unarmed again (`None`), blending from the old pose as between postures
     /// ([`Locomotion::switch_set`]). The armed sets are the actor's own with the weapon's
-    /// moves in place of the unarmed ones it has clips for ([`WeaponMoves`]): standing,
-    /// crouched (the stance's `sneak…` clips over the crouched set), and limping, where
-    /// the limping clips of the weapon go over the unarmed limping set, and the weapon's
-    /// turns too, as the player's body chooses (`player_clips::limping_move_clips` and
-    /// `limping_turn_clips`: the weapon's limp, the unarmed limp, then the weapon's
-    /// walk). Built from the standing set, not a creature's alert set (no creature draws
+    /// moves in place of the unarmed ones it has clips for ([`WeaponMoves`]): standing
+    /// and crouched (the stance's `sneak…` clips over the crouched set); a crippled leg
+    /// walks on the standing one, as the player's body does (no limp with a weapon
+    /// drawn, [`Locomotion::posture_set`]). Built from the standing set, not a creature's alert set (no creature draws
     /// a weapon stance). Returns whether anything changed; a stance without movement
     /// clips changes nothing.
     pub fn set_armed(&mut self, moves: Option<&Arc<WeaponMoves>>) -> bool {
@@ -616,7 +700,6 @@ impl Locomotion {
                         moves: m.clone(),
                         stand: ClipSet::overlay(&self.stand, &m.stand, |_| true),
                         sneak: self.sneak.as_ref().map(|s| ClipSet::overlay(s, &m.sneak, |_| true)),
-                        hurt: self.hurt.as_ref().map(|h| ClipSet::overlay(&ClipSet::overlay(h, &m.stand, Move::is_turn), &m.hurt, |_| true)),
                     });
                 }
                 self.armed_on = true;
@@ -728,9 +811,9 @@ impl Locomotion {
         let v = [self.velocity[0] / pace, self.velocity[1] / pace];
         let speed = v[0].hypot(v[1]);
         self.gait_speed += (speed - self.gait_speed) * (1.0 - (-dt.max(0.0) / GAIT_SMOOTHING).exp());
-        let mut choice = choose(|m| set.info(m), v, self.turn);
+        let (mut choice, dir) = choose_with_speed(|m| set.info(m), v, speed, self.turn);
         let cur = self.blend.cur.mv;
-        if let Some(kept) = held_gait(set, cur, choice.mv, v, self.gait_speed) {
+        if let Some(kept) = held_gait(set, cur, choice.mv, speed, dir, self.gait_speed) {
             choice = kept;
         }
         if choice.mv.is_moving() {
@@ -740,8 +823,20 @@ impl Locomotion {
         if self.blend.prev.is_none() {
             self.prev_set = None;
         }
+        self.bed_fade &= self.prev_set.is_some();
         let before = self.blend.cur.mv;
+        // While the bed rest's change of set fades (`bed_fade`), a creature does not set
+        // off at once (`Blend::set_off_at_once`): that would start the walk from the clip
+        // fading in and drop the other set's, still showing, in one frame; the walk waits
+        // for the fade's end (a blend time) [design, #2980: a lakelurk setting off from
+        // the bed part way through its swimming idle's fade into the standing one]. Other
+        // changes of set set off at once as before.
+        // A person does not set off at once while a change of set fades either
+        // (`set_off_across_sets`).
+        let at_once = self.blend.set_off_at_once;
+        self.blend.set_off_at_once = at_once && !self.bed_fade && (self.set_off_across_sets || self.prev_set.is_none());
         self.blend.step(choice, dt, |m| set.info(m));
+        self.blend.set_off_at_once = at_once;
         let dir = fnv_actor::jump::dir_index(fnv_actor::jump::jump_dir(self.velocity));
         let land_len = self.set.jump.get(true, dir).map(|c| c.clip.length());
         self.jump.step(self.in_air, dt, land_len);
@@ -750,6 +845,7 @@ impl Locomotion {
         if self.blend.prev.is_none() || self.blend.cur.mv != before {
             self.prev_set = None;
         }
+        self.bed_fade &= self.prev_set.is_some();
         // The idle's own phase: the blend's while the idle plays, else running on.
         if self.blend.cur.mv == Move::Idle {
             self.under.phase = self.blend.cur.phase;
@@ -832,6 +928,72 @@ impl Locomotion {
         };
         self.set.jump.get(land, fnv_actor::jump::dir_index(fnv_actor::jump::jump_dir(self.velocity)))
     }
+
+    /// The name of the set the actor plays from now ([`Locomotion::posture_set`]), for
+    /// the log.
+    pub fn posture_name(&self) -> &'static str {
+        if self.swimming && self.swim.is_some() {
+            return "swimming";
+        }
+        let armed = self.armed.as_ref().filter(|_| self.armed_on);
+        let limp = if self.alerted { self.hurt_alert.as_ref().or(self.hurt.as_ref()) } else { self.hurt.as_ref() };
+        if self.sneaking && armed.and_then(|a| a.sneak.as_ref()).or(self.sneak.as_ref()).is_some() {
+            return "crouched";
+        }
+        if !self.sneaking && self.limping && armed.is_none() && limp.is_some() {
+            return "limping";
+        }
+        match (armed.is_some(), self.alerted && self.alert.is_some()) {
+            (true, _) => "armed",
+            (false, true) => "alert",
+            (false, false) => "standing",
+        }
+    }
+
+    /// The file of `clip` when it is one of the clips of the set the actor plays from or
+    /// of the set it fades out of (for the log).
+    pub fn clip_path(&self, clip: &Arc<BoundClip>) -> Option<&str> {
+        [Some(&self.set), self.prev_set.as_ref()].into_iter().flatten().flat_map(|s| s.clips.values()).find(|c| Arc::ptr_eq(&c.bound, clip)).map(|c| c.path.as_str())
+    }
+
+    /// A fault of the actor's base layer (layer 0, its movement clip) after
+    /// [`Locomotion::layers`] filled `player`: no clip there (the set it plays from has
+    /// no clip for the move), or a weight or phase there that is not a finite number.
+    /// Says what layer 1 (the clip fading out) holds then. `None` when the base layer is
+    /// sound. What the body shows follows from the other layers and `BlendPlayer`'s
+    /// rules (a node no clip drives keeps its bind transform; a non-finite mix falls
+    /// back to it); this only reports the layer. A diagnostic (#2980: a creature that
+    /// looked T-posed until it fought, when the aim and attack clips covered its base
+    /// layer).
+    pub fn base_fault(&self, player: &BlendPlayer) -> Option<String> {
+        let mv = self.blend.cur.mv;
+        let fading = || {
+            player.layers[1].as_ref().map_or_else(
+                || "nothing on layer 1".to_string(),
+                |l| format!("layer 1 {} at weight {}", self.clip_path(&l.clip).map_or_else(|| format!("sequence {:?}", l.clip.clip.name), str::to_string), l.weight),
+            )
+        };
+        match &player.layers[0] {
+            None => {
+                let idle = self.set.clips.get(&Move::Idle).map_or("none", |c| c.path.as_str());
+                Some(format!("no {} clip in its {} set ({} clips, idle {idle}); {}", mv.group(), self.posture_name(), self.set.clips.len(), fading()))
+            }
+            Some(l) if !l.weight.is_finite() || !l.phase.is_finite() => {
+                Some(format!("its {} clip in its {} set has weight {} and phase {}; {}", mv.group(), self.posture_name(), l.weight, l.phase, fading()))
+            }
+            Some(_) => None,
+        }
+    }
+
+    /// [`Locomotion::base_fault`] the first time this actor has one (to log once).
+    pub fn base_fault_news(&mut self, player: &BlendPlayer) -> Option<String> {
+        if self.baseless_logged {
+            return None;
+        }
+        let fault = self.base_fault(player)?;
+        self.baseless_logged = true;
+        Some(fault)
+    }
 }
 
 /// How far past the walk/run switch point the speed must go before the gait changes,
@@ -847,12 +1009,12 @@ const GAIT_SMOOTHING: f32 = 0.2;
 
 /// The walk or run clip `cur` kept instead of `chosen`, when the two are the same move at
 /// the other gait and the smoothed speed `gait` has not gone [`GAIT_HYSTERESIS`] past the
-/// switch point; its rate for the speed of `v`.
-fn held_gait(set: &ClipSet, cur: Move, chosen: Move, v: [f32; 2], gait: f32) -> Option<Choice> {
+/// switch point; its rate for the unsmoothed `speed`.
+fn held_gait(set: &ClipSet, cur: Move, chosen: Move, speed: f32, dir: Option<Dir>, gait: f32) -> Option<Choice> {
     if !cur.is_moving() || !chosen.is_moving() || cur == chosen {
         return None;
     }
-    let dir = direction(v);
+    let dir = dir?;
     let (walk, run) = (Move::moving(dir, false), Move::moving(dir, true));
     if !((cur == walk && chosen == run) || (cur == run && chosen == walk)) {
         return None;
@@ -862,7 +1024,6 @@ fn held_gait(set: &ClipSet, cur: Move, chosen: Move, v: [f32; 2], gait: f32) -> 
         return None;
     }
     let switch = (w.speed * r.speed).sqrt();
-    let speed = v[0].hypot(v[1]);
     let keep = if cur == walk { gait < switch * GAIT_HYSTERESIS } else { gait > switch / GAIT_HYSTERESIS };
     let c = if cur == walk { w } else { r };
     keep.then(|| Choice { mv: cur, rate: (speed / c.speed).clamp(RATE_MIN, RATE_MAX) })
@@ -922,6 +1083,7 @@ type ActorAnimParts = (
     Option<&'static mut crate::creature_stance::CreatureStance>,
     Option<&'static Name>,
     Option<&'static crate::talk_clips::TalkClip>,
+    Option<&'static crate::limbs::ActorRig>,
 );
 
 /// Actors posed in one task of [`drive`] on the compute pool.
@@ -939,9 +1101,11 @@ pub fn drive(
     mut actors: Query<ActorAnimParts>,
     mut transforms: Query<&mut Transform>,
     mut cost: ResMut<ActorAnimCost>,
+    kill_cam: Option<Res<nvf_play::kill_cam::KillCam>>,
 ) {
     let t0 = std::time::Instant::now();
     let (dt, now) = (time.delta_secs(), time.elapsed_secs());
+    let target_scale = kill_cam.as_deref().and_then(nvf_play::kill_cam::KillCam::target_scale).map(|(id, s)| (id.0, s));
     let mut items: Vec<_> = actors.iter_mut().collect();
     // A dead actor's pose stands only while nothing else wrote its bones
     // (`BlendPlayer::pose_held`): asked here, before anything is written.
@@ -951,7 +1115,7 @@ pub fn drive(
         let mut c = ActorAnimCost::default();
         let (mut scratch, mut out) = (Vec::new(), Vec::new());
         for (item, written) in chunk.iter_mut() {
-            drive_one(item, *written, dt, now, &mut scratch, &mut out, &mut c);
+            drive_one(item, *written, dt, now, target_scale, &mut scratch, &mut out, &mut c);
         }
         (c, out)
     };
@@ -977,9 +1141,14 @@ type ActorAnimItem<'w, 's> = bevy::ecs::query::QueryItem<'w, 's, ActorAnimParts>
 /// One actor of [`drive`]: its clips chosen and blended and its bones sampled into
 /// `out` (written by the caller); `written` is [`BlendPlayer::written_since`] for a dead
 /// one. Only the actor's own components are touched.
-fn drive_one(item: &mut ActorAnimItem<'_, '_>, written: bool, dt: f32, now: f32, scratch: &mut Vec<(usize, Transform)>, out: &mut Vec<(Entity, Transform)>, cost: &mut ActorAnimCost) {
-    let (lo, player, weapon, dying, flinch, seated, idle, pose, creature, name, talk) = item;
-    let (flinch, seated, idle, name, talk) = (*flinch, *seated, *idle, *name, *talk);
+#[allow(clippy::too_many_arguments)]
+fn drive_one(item: &mut ActorAnimItem<'_, '_>, written: bool, dt: f32, now: f32, target_scale: Option<(u32, f32)>, scratch: &mut Vec<(usize, Transform)>, out: &mut Vec<(Entity, Transform)>, cost: &mut ActorAnimCost) {
+    let (lo, player, weapon, dying, flinch, seated, idle, pose, creature, name, talk, rig) = item;
+    let (flinch, seated, idle, name, talk, rig) = (*flinch, *seated, *idle, *name, *talk, *rig);
+    let dt = match (target_scale, rig) {
+        (Some((target, scale)), Some(rig)) if rig.reference == target => dt * scale,
+        _ => dt,
+    };
     // Set below for a standing actor's idle only.
     player.over_movement = 0;
     player.pose_only = None;
@@ -1052,6 +1221,9 @@ fn drive_one(item: &mut ActorAnimItem<'_, '_>, written: bool, dt: f32, now: f32,
     }
     cost.turn_frames += u64::from(lo.blend.cur.mv.is_turn());
     lo.layers(player);
+    if let Some(fault) = lo.base_fault_news(player) {
+        warn!("actor base layer fault: {}: {fault}", name.map_or("actor", |n| n.as_str()));
+    }
     let drawn = crate::attack_anims::drawn(weapon.as_deref());
     if let Some(w) = weapon.as_mut() {
         if !w.hold {
@@ -1392,6 +1564,75 @@ mod tests {
     use super::*;
 
     #[test]
+    fn turn_moves_remove_exported_root_basis_at_the_pose_consumer() {
+        use fnv_nif::anim::{Channel, TransformTrack};
+        let basis = Quat::from_euler(EulerRot::XYZ, 1.1, 0.4, -0.3);
+        let root_track = Arc::new(TransformTrack {
+            translation: Channel::Static(Some([0.0; 3])),
+            rotation: Channel::Static(Some([basis.w, basis.x, basis.y, basis.z])),
+            euler: None, scale: Channel::Static(None), per_cycle: None,
+        });
+        let body_track = Arc::new(TransformTrack { rotation: Channel::Static(Some([1.0, 0.0, 0.0, 0.0])), ..(*root_track).clone() });
+        let mut clip = (*death_clip(1.0).clip).clone();
+        clip.accum_root = Some("Bip01".into());
+        clip.tracks = vec![("Bip01".into(), root_track), ("Bip01 NonAccum".into(), body_track)];
+        clip.priorities = vec![26, 26];
+        let clip = Arc::new(clip);
+        let skel = PreparedSkeleton {
+            names: vec![Some("Scene Root".into()), Some("Bip01".into()), Some("Bip01 NonAccum".into())],
+            by_name: std::collections::HashMap::from([("Bip01".into(), 1), ("Bip01 NonAccum".into(), 2)]),
+            ..default()
+        };
+        let nodes = (1..=3).map(|i| Entity::from_raw_u32(i).unwrap()).collect();
+        let mut player = BlendPlayer::new(nodes, Arc::new(vec![Transform::IDENTITY; 3]));
+        let mut out = Vec::new();
+        for mv in [Move::TurnLeft, Move::TurnRight, Move::Idle, Move::Forward, Move::Backward] {
+            let bound = Arc::new(bind_move(&skel, clip.clone(), mv));
+            player.layers[0] = Some(Layer { clip: bound, phase: 0.5, weight: 1.0 });
+            player.sample(&mut out);
+            let root = out.iter().find(|(i, _)| *i == 1).unwrap().1.rotation;
+            let expected = if mv.is_turn() { Quat::IDENTITY } else { basis };
+            assert!(root.dot(expected).abs() > 1.0 - 1e-6, "{mv:?}: {root:?}");
+            assert!(out.iter().find(|(i, _)| *i == 2).unwrap().1.rotation.dot(Quat::IDENTITY).abs() > 1.0 - 1e-6);
+        }
+    }
+
+    #[test]
+    #[ignore = "requires local KF files in NVF_TURN_CLIP_DIR and NIF schema in NVF_NIF_SCHEMA"]
+    fn loaded_turn_assets_keep_accumulation_root_upright() {
+        use fnv_nif::anim::sequences;
+        use fnv_nif::scene::Decoded;
+        use fnv_nif::{NifFile, Schema};
+        let clips = std::path::PathBuf::from(std::env::var_os("NVF_TURN_CLIP_DIR").expect("NVF_TURN_CLIP_DIR"));
+        let schema_path = std::path::PathBuf::from(std::env::var_os("NVF_NIF_SCHEMA").expect("NVF_NIF_SCHEMA"));
+        let schema = Schema::load_dir(&schema_path).unwrap();
+        let skel = PreparedSkeleton {
+            by_name: std::collections::HashMap::from([("Bip01".into(), 1), ("Bip01 NonAccum".into(), 2)]),
+            ..default()
+        };
+        for (file, mv) in [("2haturnleft.kf", Move::TurnLeft), ("2haturnright.kf", Move::TurnRight), ("mtturnleft.kf", Move::TurnLeft), ("mtturnright.kf", Move::TurnRight)] {
+            let data = std::fs::read(clips.join(file)).unwrap();
+            let nif = NifFile::parse(&data, Some(&schema)).unwrap();
+            let decoded = Decoded::new(&nif, &data, &schema);
+            let sequence = sequences(&nif, &decoded).into_iter().next().expect("turn sequence");
+            let clip = Arc::new(nvf_assets::anim_play::Clip::from_sequence(&sequence));
+            assert_eq!(clip.accum_root.as_deref(), Some("Bip01"));
+            assert!(clip.tracks.iter().any(|(name, _)| name == "Bip01 NonAccum"));
+            let bound = Arc::new(bind_move(&skel, clip, mv));
+            let nodes = (1..=3).map(|i| Entity::from_raw_u32(i).unwrap()).collect();
+            let mut player = BlendPlayer::new(nodes, Arc::new(vec![Transform::IDENTITY; 3]));
+            let mut out = Vec::new();
+            for phase in [0.0, 0.25, 0.5, 0.75, 0.0] {
+                player.layers[0] = Some(Layer { clip: bound.clone(), phase, weight: 1.0 });
+                player.sample(&mut out);
+                let root = out.iter().find(|(i, _)| *i == 1).unwrap().1.rotation;
+                let up = root * Vec3::Z;
+                assert!(up.abs_diff_eq(Vec3::Z, 1e-4), "{file} at {phase}: root up {up:?}");
+            }
+        }
+    }
+
+    #[test]
     fn walk_test_script() {
         let v = 100.0;
         // 3 s out, 1 s stand, 2 s turn, 3 s back, 1 s, 2 s, 3 s out, 1 s, 4 s back, 1 s.
@@ -1445,7 +1686,7 @@ mod tests {
         assert!(step > 0.0);
         // The turn rate that goes with a step makes the chooser play the turn clips.
         let s = set();
-        let turn = |step: f32| choose(|m| s.info(m), [0.0; 2], -step / dt).mv;
+        let turn = |step: f32| fnv_actor::locomotion::choose(|m| s.info(m), [0.0; 2], -step / dt).mv;
         assert_eq!(turn(SPOT_TURN_RATE * dt), Move::TurnRight);
         assert_eq!(turn(-SPOT_TURN_RATE * dt), Move::TurnLeft);
     }
@@ -1470,6 +1711,85 @@ mod tests {
         assert!(!lo.set_swimming(true));
         assert!(lo.set_swimming(false));
         assert!(!Arc::ptr_eq(&lo.set, &swim));
+    }
+
+    #[test]
+    fn a_missing_or_non_finite_base_clip_is_told_once() {
+        let stand = set();
+        let mut lo = Locomotion::new(stand.clone(), 0.0);
+        let mut player = BlendPlayer::new(Vec::new(), Arc::new(Vec::new()));
+        lo.layers(&mut player);
+        assert_eq!(lo.base_fault(&player), None);
+        // The set it plays from has no clip for the move: nothing on layer 0.
+        let mut no_idle = (*stand).clone();
+        no_idle.clips.remove(&Move::Idle);
+        lo.swim = Some(Arc::new(no_idle));
+        lo.swimming = true;
+        lo.set = lo.posture_set();
+        lo.layers(&mut player);
+        assert!(player.layers[0].is_none());
+        assert_eq!(lo.base_fault_news(&player).as_deref(), Some("no Idle clip in its swimming set (4 clips, idle none); nothing on layer 1"));
+        assert_eq!(lo.base_fault_news(&player), None, "told once");
+        assert!(lo.base_fault(&player).is_some());
+        // A weight that is not a finite number.
+        let mut lo = Locomotion::new(stand.clone(), 0.0);
+        lo.layers(&mut player);
+        player.layers[0].as_mut().expect("idle").weight = f32::NAN;
+        assert_eq!(lo.base_fault(&player).as_deref(), Some("its Idle clip in its standing set has weight NaN and phase 0; nothing on layer 1"));
+    }
+
+    /// #3670: a person (no creature flag set) walking off part way through a turn's fade
+    /// back into the idle starts the walk at once, not when the fade ends: before, the
+    /// body slid on the standing clip for the rest of the fade.
+    #[test]
+    fn a_person_sets_off_at_once_during_a_fade_into_a_standing_clip() {
+        let mut lo = Locomotion::new(set(), 0.0);
+        // Turning on the spot, then the turn stops: a fade from the turn into the idle.
+        lo.turn = 2.0;
+        lo.step(1.0 / 60.0);
+        for _ in 0..30 {
+            lo.step(1.0 / 60.0);
+        }
+        assert!(matches!(lo.blend.cur.mv, Move::TurnLeft | Move::TurnRight), "turning: {:?}", lo.blend.cur.mv);
+        lo.turn = 0.0;
+        lo.step(1.0 / 60.0);
+        assert!(!lo.blend.cur.mv.is_moving() && lo.blend.prev.is_some(), "a fade into a standing clip runs");
+        // Walking off in the next frame, with that fade still running.
+        lo.velocity = [0.0, 85.26];
+        lo.step(1.0 / 60.0);
+        assert_eq!(lo.blend.cur.mv, Move::Forward, "the walk starts at once");
+    }
+
+    #[test]
+    fn a_creature_sets_off_at_once_within_a_change_of_set_except_the_bed_rest() {
+        // Limping (any change of set but the bed rest's): the walk starts at once, part
+        // way through the fade from the standing idle into the limping one, as on main.
+        let (stand, hurt) = (set(), set());
+        let start = |bed: bool| {
+            let mut lo = Locomotion::new(stand.clone(), 0.0);
+            lo.hurt = Some(hurt.clone());
+            lo.blend.set_off_at_once = true;
+            lo.set_off_across_sets = true;
+            assert!(lo.set_limping(true));
+            lo.bed_fade = bed;
+            lo.step(1.0 / 60.0);
+            assert!(lo.blend.prev.is_some() && lo.prev_set.is_some(), "the change of set fades");
+            lo.velocity = [0.0, 85.26];
+            lo.step(1.0 / 60.0);
+            lo
+        };
+        let lo = start(false);
+        assert_eq!(lo.blend.cur.mv, Move::Forward, "set off at once");
+        assert!(!lo.bed_fade);
+        // The bed rest's change of set: the walk waits for the fade's end.
+        let mut lo = start(true);
+        assert_eq!(lo.blend.cur.mv, Move::Idle, "waits");
+        assert!(lo.bed_fade);
+        for _ in 0..30 {
+            lo.step(1.0 / 60.0);
+        }
+        assert_eq!(lo.blend.cur.mv, Move::Forward);
+        assert!(!lo.bed_fade, "cleared once that fade ended");
     }
 
     #[test]
@@ -1654,6 +1974,37 @@ mod tests {
         Arc::new(s)
     }
 
+    #[test]
+    fn precomputed_gait_keeps_the_same_rate_at_hysteresis_edges() {
+        let mut set = (*set()).clone();
+        let mut run = set.clips[&Move::Forward].clone();
+        run.info.speed = 353.88;
+        set.clips.insert(Move::FastForward, run);
+        let walk = Move::Forward;
+        let run = Move::FastForward;
+        let switch = (set.info(walk).unwrap().speed * set.info(run).unwrap().speed).sqrt();
+        let upper = switch * GAIT_HYSTERESIS;
+        let lower = switch / GAIT_HYSTERESIS;
+        let fast_speed = switch.next_up();
+        let walk_speed = switch.next_down();
+
+        let (picked_fast, fast_dir) = choose_with_speed(|m| set.info(m), [0.0, fast_speed], fast_speed, 0.0);
+        assert_eq!(picked_fast.mv, run);
+        let kept_walk = held_gait(&set, walk, run, fast_speed, fast_dir, upper.next_down()).unwrap();
+        assert_eq!(kept_walk.mv, walk);
+        assert_eq!(kept_walk.rate.to_bits(), (fast_speed / set.info(walk).unwrap().speed).clamp(RATE_MIN, RATE_MAX).to_bits());
+        assert!(held_gait(&set, walk, run, fast_speed, fast_dir, upper).is_none());
+
+        let (picked_walk, walk_dir) = choose_with_speed(|m| set.info(m), [-0.0, walk_speed], walk_speed, 0.0);
+        assert_eq!(picked_walk.mv, walk);
+        let kept_run = held_gait(&set, run, walk, walk_speed, walk_dir, lower.next_up()).unwrap();
+        assert_eq!(kept_run.mv, run);
+        assert_eq!(kept_run.rate.to_bits(), (walk_speed / set.info(run).unwrap().speed).clamp(RATE_MIN, RATE_MAX).to_bits());
+        assert!(held_gait(&set, run, walk, walk_speed, walk_dir, lower).is_none());
+        assert!(held_gait(&set, run, Move::Idle, 0.0, None, lower).is_none());
+        assert!(held_gait(&set, run, Move::Backward, walk_speed, Some(Dir::Backward), lower).is_none());
+    }
+
     // [design, #2352] Synthetic idle: an animated wing (node 1), head (0), and root
     // (2). The other clips drive the head; no game tracks are used.
     fn wing_idle_set() -> Arc<ClipSet> {
@@ -1718,19 +2069,22 @@ mod tests {
 
         // [design, #2352] Synthetic equal-priority materials compete while the special
         // idle omits the wing. No game tracks or material names are used.
-        let material = |alpha| MaterialTrack {
-            shape: "SyntheticPanel".into(),
+        let on = |shape: &str, alpha| MaterialTrack {
+            shape: shape.into(),
             target: MaterialTarget::Alpha,
             values: Arc::new(ValueTrack::Float(Channel::Static(Some([alpha])))),
             cycle: None,
             priority: 20,
         };
+        let material = |alpha| on("SyntheticPanel", alpha);
         let mut set = (*wing_idle_set()).clone();
         let idle = &mut set.clips.get_mut(&Move::Idle).unwrap().bound;
         let bound_idle = Arc::get_mut(idle).unwrap();
         let track = bound_idle.tracks[0].1.clone();
         let source = Arc::make_mut(&mut bound_idle.clip);
         source.materials.push(material(0.0));
+        // A shape only the idle drives, as a Securitron's screen static in `mtidle.kf`.
+        source.materials.push(on("SyntheticScreen", 0.5));
         // [design, #2352] Populate every non-pose payload with synthetic controllers
         // so a future clone-and-strip fallback cannot silently retain one.
         let shows = BoolTrack { value: Some(false), keys: Vec::new() };
@@ -1758,15 +2112,21 @@ mod tests {
                 let mut special = Arc::try_unwrap(death_clip(9.0)).unwrap();
                 Arc::make_mut(&mut special.clip).materials.push(material(1.0));
                 player.layers[slot] = Some(Layer { clip: Arc::new(special), phase: 0.0, weight: 1.0 });
+                let value = |materials: &[(&str, MaterialTarget, [f32; 3], f32)], shape: &str| materials.iter().find(|(s, ..)| *s == shape).map(|m| m.2[0]);
                 {
                     let mut materials = Vec::new();
                     actor_material_values(&player, &mut materials);
-                    assert_eq!(materials, [("SyntheticPanel", MaterialTarget::Alpha, [1.0; 3], 1.0)]);
+                    assert_eq!(value(&materials, "SyntheticPanel"), Some(1.0));
+                    // Moving, the idle is not among the layers: without the idle under
+                    // them nothing drives the screen (it froze).
+                    assert_eq!(value(&materials, "SyntheticScreen"), (!moving).then_some(0.5), "moving {moving}");
                 }
 
                 let under = lo.under_layer(&mut player).expect("idle fills the omitted wing");
                 let view = &under.clip.clip;
-                assert!(view.materials.is_empty());
+                // The idle's material tracks come along (the one payload kept); they fill
+                // only what no layer drives.
+                assert_eq!(view.materials.len(), 2);
                 assert!(view.text_keys.is_empty());
                 assert!(view.visibility.is_empty());
                 assert!(view.free_visibility.is_empty());
@@ -1778,8 +2138,11 @@ mod tests {
                 player.pose_only = Some(under);
                 let mut materials = Vec::new();
                 actor_material_values(&player, &mut materials);
-                assert_eq!(materials, [("SyntheticPanel", MaterialTarget::Alpha, [1.0; 3], 1.0)]);
-                assert_eq!(lo.set.clips[&Move::Idle].bound.clip.materials.len(), 1);
+                // The special idle still wins the panel; the screen runs on, moving or not.
+                assert_eq!(value(&materials, "SyntheticPanel"), Some(1.0));
+                assert_eq!(value(&materials, "SyntheticScreen"), Some(0.5), "moving {moving}");
+                assert_eq!(materials.len(), 2);
+                assert_eq!(lo.set.clips[&Move::Idle].bound.clip.materials.len(), 2);
                 assert_eq!(player.layers[slot].as_ref().unwrap().clip.clip.materials.len(), 1);
                 let mut bones = Vec::new();
                 player.sample(&mut bones);
@@ -1969,13 +2332,12 @@ mod tests {
         assert!(lo.set_sneaking(true));
         assert!(Arc::ptr_eq(&lo.set, &sneak));
         assert!(lo.set_sneaking(false));
-        // Limping: the unarmed limp wins over the pistol's walk, the pistol's own limp and
-        // turn over the unarmed ones.
+        // A crippled leg with the weapon drawn: no limp, the pistol's own walk.
         assert!(lo.set_limping(true));
-        assert_eq!(path(&lo, Move::Forward), r"hurt\mtforward_hurt.kf");
-        assert_eq!(path(&lo, Move::Backward), r"hurt\1hpbackward_hurt.kf");
+        assert!(Arc::ptr_eq(&lo.set, &lo.armed.as_ref().unwrap().stand));
+        assert_eq!(path(&lo, Move::Forward), r"locomotion\1hpforward.kf");
         assert_eq!(path(&lo, Move::TurnLeft), "1hpturnleft.kf");
-        // Put away: the unarmed limp, faded from the armed one.
+        // Put away: the unarmed limp, faded from the armed walk.
         assert!(lo.set_armed(None));
         assert!(!lo.set_armed(None));
         assert!(Arc::ptr_eq(&lo.set, &hurt));
@@ -2009,5 +2371,107 @@ mod tests {
         let (mut lo2, mut wt2) = (Locomotion::new(set(), 0.0), WalkTest { base: Transform::IDENTITY, speed: 85.26, t: 0.0 });
         simulate(&mut wt2, &mut lo2, 1.0);
         assert_eq!(lo.blend, lo2.blend);
+    }
+
+    /// Clips by lower-case path, for the loaders that only call `clip()`.
+    struct MockClips {
+        clips: std::collections::HashMap<String, Arc<nvf_assets::anim_play::Clip>>,
+    }
+    impl ClipSource for MockClips {
+        fn data(&self) -> &nvf_assets::data::GameData {
+            unreachable!("the loaders tested only call clip()")
+        }
+        fn clip(&mut self, path: &str) -> Option<Arc<nvf_assets::anim_play::Clip>> {
+            self.clips.get(&path.to_ascii_lowercase()).cloned()
+        }
+    }
+    fn dummy_clip(name: &str) -> Arc<nvf_assets::anim_play::Clip> {
+        Arc::new(nvf_assets::anim_play::Clip {
+            name: name.into(),
+            start: 0.0,
+            stop: 1.0,
+            frequency: 1.0,
+            cycle_type: 0,
+            tracks: vec![],
+            priorities: vec![],
+            skipped: 0,
+            accum_root: None,
+            text_keys: vec![],
+            visibility: vec![],
+            emitters: vec![],
+            materials: vec![],
+            free: vec![],
+            free_visibility: vec![],
+            lights: vec![],
+        })
+    }
+
+    #[test]
+    fn a_creature_without_a_plain_idle_stands_in_another_of_its_idles() {
+        // The lakelurk's case as #2980 supposes it [hypothesis]: walks and turns, no
+        // `mtidle.kf` that loads. Without an idle the set was dropped and the creature
+        // stood in its bind pose.
+        let mut calm = ClipSet::clone(&set());
+        calm.clips.remove(&Move::Idle);
+        let skel = PreparedSkeleton::default();
+        let folder = r"meshes\creatures\mirelurkking";
+        let candidates: Vec<String> = fnv_actor::locomotion::idle_fallbacks(folder, Body::Male);
+        // Only the swimming idle there: it holds the pose.
+        let mut src = MockClips { clips: std::collections::HashMap::from([(format!(r"{folder}\swimidle.kf"), dummy_clip("Idle_Swim"))]) };
+        let mut s = calm.clone();
+        assert_eq!(s.fill_missing_idle(&mut src, &skel, &candidates).as_deref(), Some(r"meshes\creatures\mirelurkking\swimidle.kf"));
+        assert_eq!(s.clips[&Move::Idle].path, r"meshes\creatures\mirelurkking\swimidle.kf");
+        // A standing one too: the standing one wins, whatever order the files load in.
+        src.clips.insert(format!(r"{folder}\h2hidle.kf"), dummy_clip("H2HIdle"));
+        let mut s = calm.clone();
+        assert_eq!(s.fill_missing_idle(&mut src, &skel, &candidates).as_deref(), Some(r"meshes\creatures\mirelurkking\h2hidle.kf"));
+        // A candidate that does not load is passed over.
+        let listed = vec![format!(r"{folder}\sneakmtidle.kf"), format!(r"{folder}\swimidle.kf")];
+        let mut s = calm.clone();
+        assert_eq!(s.fill_missing_idle(&mut src, &skel, &listed).as_deref(), Some(r"meshes\creatures\mirelurkking\swimidle.kf"));
+        // Standing still, the creature plays it on layer 0 at full weight.
+        let mut lo = Locomotion::new(Arc::new(s), 0.0);
+        for _ in 0..30 {
+            lo.step(1.0 / 60.0);
+        }
+        assert_eq!((lo.blend.cur.mv, lo.blend.prev, lo.blend.weight()), (Move::Idle, None, 1.0));
+        assert_eq!(path(&lo, Move::Idle), r"meshes\creatures\mirelurkking\swimidle.kf");
+        // No other idle: nothing to stand in.
+        let mut s = calm.clone();
+        assert_eq!(s.fill_missing_idle(&mut MockClips { clips: Default::default() }, &skel, &candidates), None);
+        assert!(!s.clips.contains_key(&Move::Idle));
+    }
+
+    #[test]
+    fn a_set_with_its_idle_keeps_it() {
+        let mut s = ClipSet::clone(&set());
+        let mut src = MockClips { clips: std::collections::HashMap::from([(r"x\h2hidle.kf".to_string(), dummy_clip("H2HIdle"))]) };
+        assert_eq!(s.fill_missing_idle(&mut src, &PreparedSkeleton::default(), &[r"x\h2hidle.kf".to_string()]), None);
+        assert_eq!(s.clips[&Move::Idle].path, "mtIdle.kf");
+    }
+
+    #[test]
+    fn swim_stance_replacements_match_both_swimmt_and_swim_prefixes() {
+        let mut src = MockClips {
+            clips: std::collections::HashMap::from([
+                ("meshes\\custom\\swimmtforward.kf".into(), dummy_clip("SwimMTForward")),
+                ("meshes\\custom\\swimidle.kf".into(), dummy_clip("SwimIdle")),
+                ("meshes\\custom\\mtforward.kf".into(), dummy_clip("Forward")),
+                ("meshes\\custom\\sneakmtidle.kf".into(), dummy_clip("SneakIdle")),
+            ]),
+        };
+        let skel = PreparedSkeleton::default();
+        let base = ClipSet::default();
+        let paths = vec![
+            "custom\\swimmtforward.kf".into(),
+            "custom/swimidle.kf".into(),
+            "custom\\mtforward.kf".into(),
+            "custom\\sneakmtidle.kf".into(),
+        ];
+        let (replaced, count) = base.with_replacements_for_stances(&mut src, &skel, &paths, &SWIM_STANCES);
+        assert_eq!(count, 2);
+        assert_eq!(replaced.clips[&Move::Forward].path, "meshes\\custom\\swimmtforward.kf");
+        assert_eq!(replaced.clips[&Move::Idle].path, "meshes\\custom\\swimidle.kf");
+        assert!(!replaced.clips.contains_key(&Move::Backward));
     }
 }

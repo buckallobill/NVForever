@@ -1,0 +1,88 @@
+{
+  "schema": "nvf.nvse.probe.catalog/1",
+  "catalog_id": "wave4_ui_trait_defaults",
+  "description": "Wave 4 read-only staging probe for per-tile-kind omitted alpha/brightness/visible defaults on <menu>, <rect>, <text>, and pseudo-roots (screen/strings/globals). official_masters lists the 10 canonical base masters required by harness.py's schema validator; the 2026-12-08 isolated staging run itself loaded FalloutNV.esm only (no DLC masters enabled).",
+  "game_version": "Fallout: New Vegas 1.4.0.525 (040020D0)",
+  "xnvse_version": "6.4.9",
+  "official_masters": [
+    "FalloutNV.esm",
+    "DeadMoney.esm",
+    "HonestHearts.esm",
+    "OldWorldBlues.esm",
+    "LonesomeRoad.esm",
+    "GunRunnersArsenal.esm",
+    "CaravanPack.esm",
+    "ClassicPack.esm",
+    "MercenaryPack.esm",
+    "TribalPack.esm"
+  ],
+  "extender_versions": {
+    "JIP LN NVSE": "57.30 (5730)",
+    "JohnnyGuitarNVSE": "528"
+  },
+  "batches": [
+    {
+      "id": "w4_ui_trait_defaults",
+      "title": "Wave 4: Per-tile-kind omitted alpha/brightness/visible defaults",
+      "extender": "JIP LN NVSE",
+      "required_plugins": [
+        "jip_nvse.dll"
+      ],
+      "probes": [
+        {
+          "id": "w4_p6745_getuifloat_defaults",
+          "bucket": "ui_trait_defaults",
+          "extender": "JIP LN NVSE",
+          "required_plugins": [
+            "jip_nvse.dll"
+          ],
+          "optional_extender": false,
+          "requires_world": true,
+          "mutates_state": false,
+          "requires_fixture": null,
+          "requires_isolated_staging": true,
+          "spec_file": "docs/spec-notes/menu-xml.md",
+          "spec_line": 830,
+          "functions_tested": [
+            "GetUIFloat"
+          ],
+          "claim": "Verify live omitted alpha/brightness/visible values on HUDMainMenu (<menu>), HitPoints/XPMeter/RadiationMeter (<rect>), XPAmount (<text>), IM_HeadlineRect (<rect>), and screen/strings/globals.",
+          "expected": "HUDMainMenu=(255,-999,1); HitPoints=(-999,-999,2); XPMeter=(-999,-999,4096); XPAmount=(255,255,0); RadiationMeter=(-999,-999,4); IM_HeadlineRect/visible=1; screen/strings/globals=(-999,-999,-999).",
+          "script_lines": [
+            "float fMa = GetUIFloat \"HUDMainMenu\\alpha\"",
+            "float fMb = GetUIFloat \"HUDMainMenu\\brightness\"",
+            "float fMv = GetUIFloat \"HUDMainMenu\\visible\"",
+            "float fHa = GetUIFloat \"HUDMainMenu\\HitPoints\\alpha\"",
+            "float fHb = GetUIFloat \"HUDMainMenu\\HitPoints\\brightness\"",
+            "float fHv = GetUIFloat \"HUDMainMenu\\HitPoints\\visible\"",
+            "float fXa = GetUIFloat \"HUDMainMenu\\XPMeter\\alpha\"",
+            "float fXb = GetUIFloat \"HUDMainMenu\\XPMeter\\brightness\"",
+            "float fXv = GetUIFloat \"HUDMainMenu\\XPMeter\\visible\"",
+            "string_var sOut1 = sv_Construct \"PROBE|w4_p6745_getuifloat_defaults|menu=%g,%g,%g|hp=%g,%g,%g|xp=%g,%g,%g\" fMa fMb fMv fHa fHb fHv fXa fXb fXv",
+            "PrintToConsole \"%z\" sOut1",
+            "float fTa = GetUIFloat \"HUDMainMenu\\XPMeter\\XPAmount\\alpha\"",
+            "float fTb = GetUIFloat \"HUDMainMenu\\XPMeter\\XPAmount\\brightness\"",
+            "float fTv = GetUIFloat \"HUDMainMenu\\XPMeter\\XPAmount\\visible\"",
+            "float fRa = GetUIFloat \"HUDMainMenu\\RadiationMeter\\alpha\"",
+            "float fRb = GetUIFloat \"HUDMainMenu\\RadiationMeter\\brightness\"",
+            "float fRv = GetUIFloat \"HUDMainMenu\\RadiationMeter\\visible\"",
+            "float fHlv = GetUIFloat \"InventoryMenu\\GLOW_BRANCH\\IM_MainRect\\IM_HeadlineRect\\visible\"",
+            "string_var sOut2 = sv_Construct \"PROBE|w4_p6745_getuifloat_defaults|text=%g,%g,%g|rad=%g,%g,%g|hlv=%g\" fTa fTb fTv fRa fRb fRv fHlv",
+            "PrintToConsole \"%z\" sOut2",
+            "float fSca = GetUIFloat \"screen\\alpha\"",
+            "float fScb = GetUIFloat \"screen\\brightness\"",
+            "float fScv = GetUIFloat \"screen\\visible\"",
+            "float fSta = GetUIFloat \"strings\\alpha\"",
+            "float fStb = GetUIFloat \"strings\\brightness\"",
+            "float fStv = GetUIFloat \"strings\\visible\"",
+            "float fGla = GetUIFloat \"globals\\alpha\"",
+            "float fGlb = GetUIFloat \"globals\\brightness\"",
+            "float fGlv = GetUIFloat \"globals\\visible\"",
+            "string_var sOut3 = sv_Construct \"PROBE|w4_p6745_getuifloat_defaults|screen=%g,%g,%g|strings=%g,%g,%g|globals=%g,%g,%g\" fSca fScb fScv fSta fStb fStv fGla fGlb fGlv",
+            "PrintToConsole \"%z\" sOut3"
+          ]
+        }
+      ]
+    }
+  ]
+}

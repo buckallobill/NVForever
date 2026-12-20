@@ -15,13 +15,21 @@
 //! frame, from a depth that was drawn jittered at the render size and expanded by nearest
 //! texels (upscaler/prep.rs). `NVF_CAUSTICS_BEFORE_UPSCALER=0` keeps the post placement
 //! under an upscaler too, for comparisons.
+//!
+//! Jitter [design]: under TAA, FSR, DLSS or SGSR2 the depth this pass reads was drawn with
+//! the view's jittered projection, so a texel shows the point the unjittered projection puts
+//! a sub-pixel away. The uniform carries that shift ([`follow_jitter`], in the render world,
+//! where the upscalers set this frame's offset) and the shader adds it back before
+//! unprojecting, so the receivers, and the pattern on them, stay put from frame to frame.
 
+use bevy::camera::MainPassResolutionOverride;
 use bevy::core_pipeline::prepass::ViewPrepassTextures;
 use bevy::core_pipeline::tonemapping::tonemapping;
 use bevy::core_pipeline::{Core3d, Core3dSystems, FullscreenShader};
 use bevy::pbr::{DistanceFog, FogFalloff};
 use bevy::platform::collections::HashMap;
 use bevy::prelude::*;
+use bevy::render::camera::TemporalJitter;
 use bevy::render::diagnostic::RecordDiagnostics;
 use bevy::render::extract_component::{ComponentUniforms, DynamicUniformIndex, ExtractComponent, ExtractComponentPlugin, UniformComponentPlugin};
 use bevy::render::render_resource::binding_types::{sampler, texture_2d, texture_depth_2d, texture_depth_2d_multisampled, uniform_buffer};
@@ -44,6 +52,38 @@ struct UnderwaterCaustics {
     fog: Vec4,
     // Matching-height, loaded water planes, one bit per cell (row-major).
     wet: UVec4,
+    // xy: the NDC shift the view's jitter gave the depth this frame ([`jitter_ndc`]); zero
+    // without jitter. Written in the render world by [`follow_jitter`].
+    jitter: Vec4,
+}
+
+/// The NDC shift the view's [`TemporalJitter`] gives what it draws (the vendored bevy_render:
+/// camera.rs `TemporalJitter::jitter_projection`, applied by view/mod.rs
+/// `prepare_view_uniforms` to the unjittered `clip_from_view` with the main pass viewport's
+/// size, the render size under an upscaler). The jitter adds `shift` to the projection's
+/// z column; a perspective clip w is the view's -z, so a point the unjittered projection puts
+/// at `ndc` is drawn at `ndc - shift`, and the depth texel at `ndc` shows the point the
+/// unjittered projection puts at `ndc + shift`. Taken from Bevy's own function, so its sign
+/// and units (`offset * (2, -2) / main pass size`) follow the vendored code.
+fn jitter_ndc(jitter: &TemporalJitter, clip_from_view: Mat4, main_pass_size: Vec2) -> Vec2 {
+    let mut jittered = clip_from_view;
+    jitter.jitter_projection(&mut jittered, main_pass_size.max(Vec2::ONE));
+    (jittered.z_axis - clip_from_view.z_axis).truncate().truncate()
+}
+
+/// This frame's jitter shift into the uniform, before it is written (`UniformComponentPlugin`,
+/// in `PrepareResources`; this system writes the component it reads, so the weakly chained
+/// sets keep the order). In the render world because the upscalers set the offset there
+/// (upscaler/prep.rs `prepare`, in `PrepareViews`, for FSR, DLSS and SGSR2 alike); the
+/// game's TAA sets it in the main world (taa.rs `follow_camera`) and the camera extraction
+/// copies it. The same shift serves both placements: before the upscaler on the depth as
+/// drawn, and after tonemapping on that depth or on its nearest-texel expansion to the
+/// display size (an NDC shift does not depend on the texel size it is read at).
+fn follow_jitter(mut views: Query<(&mut UnderwaterCaustics, &ExtractedView, Option<&TemporalJitter>, Option<&MainPassResolutionOverride>)>) {
+    for (mut caustics, view, jitter, resolution) in &mut views {
+        let shift = jitter.map_or(Vec2::ZERO, |jitter| jitter_ndc(jitter, view.clip_from_view, view.main_pass_viewport(resolution).zw().as_vec2()));
+        caustics.jitter = shift.extend(0.0).extend(0.0);
+    }
 }
 
 /// Match the near-cell renderer (`world::spawn_water`), including No LOD Water
@@ -95,6 +135,7 @@ impl Plugin for UnderwaterCausticsPlugin {
         render_app
             .add_systems(RenderStartup, init)
             .add_systems(Render, prepare.in_set(RenderSystems::PrepareResources))
+            .add_systems(Render, follow_jitter.in_set(RenderSystems::PrepareViews).after(crate::upscaler::prep::prepare))
             .add_systems(
                 Core3d,
                 caustics_pass
@@ -114,7 +155,9 @@ impl Plugin for UnderwaterCausticsPlugin {
                     .in_set(Core3dSystems::EarlyPostProcess)
                     .after(crate::ssao::ao_before_fsr)
                     .before(crate::fsr::fsr_pass)
-                    .before(crate::dlss::dlss_pass),
+                    .before(crate::dlss::dlss_pass)
+                    .before(crate::upscaler::sgsr2::sgsr2_pass)
+                    .before(crate::upscaler::scale::scale_pass),
             );
     }
 }
@@ -126,9 +169,12 @@ fn follow_camera(
     world: Option<Res<crate::world::WorldData>>,
     streamer: Option<Res<crate::world::Streamer>>,
     sky: Option<Res<crate::sky::SkyState>>,
+    presets: Option<Res<crate::tone_presets::TonePresets>>,
+    creator: Option<Res<nvf_play::creator::CreatorMenu>>,
     time: Res<Time>,
     cameras: Query<(Entity, &GlobalTransform, &Projection, &Camera, Option<&DistanceFog>, Has<UnderwaterCaustics>), crate::fly::WorldCamera>,
 ) {
+    let in_studio = creator.as_deref().is_some_and(nvf_play::creator::CreatorMenu::in_studio);
     for (entity, transform, projection, camera_view, camera_fog, active) in &cameras {
         // Err: why the pass is off, said when it goes off (a camera bobbing at the
         // surface, a cell streaming in or out shows as lines in a row).
@@ -142,7 +188,8 @@ fn follow_camera(
             if streamer.interior.is_some() {
                 return Err("interior");
             }
-            let sun = crate::water::caustic_sun(sky);
+            let sun_scale = presets.as_deref().map_or(1.0, |t| t.effective_lighting(in_studio, false, sky.sun_elevation()).sun);
+            let sun = crate::water::caustic_sun_scaled(sky, sun_scale);
             if sun.w <= 0.0 {
                 return Err("no sun");
             }
@@ -194,6 +241,8 @@ fn follow_camera(
                 water: Vec4::new(height, origin.0 as f32, origin.1 as f32, fnv_world::CELL_SIZE),
                 fog,
                 wet: UVec4::new(wet, 0, 0, 0),
+                // This frame's jitter is known in the render world ([`follow_jitter`]).
+                jitter: Vec4::ZERO,
             })
         })();
         match data {
@@ -485,6 +534,41 @@ mod tests {
             assert_eq!(bound, expected, "multi={multi} before={before}");
             assert_eq!(texture_bindings(&source).len(), if before { 1 } else { 2 }, "multi={multi} before={before}");
         }
+    }
+
+    /// [design] A point drawn with Bevy's jittered projection, unprojected from the pixel it
+    /// lands on by the shader's arithmetic (`caustic_factor`: distance = near / depth, the
+    /// NDC plus `jitter_ndc`'s shift, divided by the unjittered scales `follow_camera` sends),
+    /// comes back where it was, for either sign of the offset. Without the shift it misses by
+    /// the jitter.
+    #[test]
+    fn a_jittered_depth_texel_unprojects_to_the_point_it_shows() {
+        use bevy::camera::CameraProjection;
+        let p = PerspectiveProjection { fov: 1.2, aspect_ratio: 16.0 / 9.0, near: 5.0, ..default() };
+        let clip_from_view = p.get_clip_from_view();
+        // follow_camera's scales.
+        let y = 1.0 / (p.fov * 0.5).tan();
+        let scales = Vec2::new(y / p.aspect_ratio, y);
+        let render_size = Vec2::new(1280.0, 720.0);
+        let point = Vec3::new(-130.0, 45.0, -700.0);
+        for offset in [Vec2::new(0.3, -0.2), Vec2::new(-0.45, 0.4), Vec2::new(0.5, 0.5)] {
+            let jitter = TemporalJitter { offset };
+            let shift = jitter_ndc(&jitter, clip_from_view, render_size);
+            // The units of the vendored function: twice the offset over the size, y flipped.
+            assert!((shift - offset * Vec2::new(2.0, -2.0) / render_size).abs().max_element() < 1e-7, "{offset}: {shift}");
+            let mut jittered = clip_from_view;
+            jitter.jitter_projection(&mut jittered, render_size);
+            let clip = jittered * point.extend(1.0);
+            let (ndc, depth) = (clip.truncate().truncate() / clip.w, clip.z / clip.w);
+            let distance = p.near / depth;
+            let unproject = |shift: Vec2| ((ndc + shift) * distance / scales).extend(-distance);
+            assert!((unproject(shift) - point).abs().max_element() < 1e-3, "{offset}: {}", unproject(shift));
+            // The error the shift removes: the offset's share of a pixel, on the receiver.
+            let miss = unproject(Vec2::ZERO) - point;
+            let expected = offset.abs() * 2.0 / render_size * distance / scales;
+            assert!((miss.truncate().abs() - expected).abs().max_element() < 1e-3, "{offset}: {miss}");
+        }
+        assert_eq!(jitter_ndc(&TemporalJitter::default(), clip_from_view, render_size), Vec2::ZERO);
     }
 
     #[test]

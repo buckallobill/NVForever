@@ -1,6 +1,9 @@
 //! Actor values from records and formulas, and their pools, on a synthetic plugin (no
 //! game data). docs/spec-notes/actor-values.md.
 
+#[path = "actor_values/natural8400.rs"]
+mod natural8400;
+
 use crate::common;
 
 use common::*;
@@ -261,12 +264,15 @@ fn a_creature_has_attributes_and_its_combat_skill() {
     for (i, want) in [8.0, 7.0, 6.0, 2.0, 3.0, 4.0, 5.0].into_iter().enumerate() {
         assert_eq!(get(&mut g, CREA_REF, av::STRENGTH + i as u16), want);
     }
-    for c in [av::BIG_GUNS, av::ENERGY_WEAPONS, av::EXPLOSIVES, av::MELEE_WEAPONS, av::GUNS] {
+    // Combat Skill stands for Unarmed too (#4365: CrRadroach's Unarmed 25 with Combat 25).
+    for c in [av::BIG_GUNS, av::ENERGY_WEAPONS, av::EXPLOSIVES, av::MELEE_WEAPONS, av::GUNS, av::UNARMED] {
         assert_eq!(get(&mut g, CREA_REF, c), 65.0);
     }
     assert_eq!(get(&mut g, CREA_REF, av::SNEAK), 40.0);
-    // No field: the formula. Barter from Charisma 2 and Luck 5: 2 + 4 + ⌈2.5⌉.
-    assert_eq!(get(&mut g, CREA_REF, av::BARTER), 9.0);
+    // A creature's other skills are 0, not the attribute formula (#4365: Science 0).
+    for c in [av::BARTER, av::LOCKPICK, av::MEDICINE, av::REPAIR, av::SCIENCE, av::SPEECH, av::SURVIVAL] {
+        assert_eq!(get(&mut g, CREA_REF, c), 0.0, "code {c}");
+    }
     assert_eq!(get(&mut g, CREA_REF, av::HEALTH), 120.0);
     assert_eq!(get(&mut g, CREA_REF, av::FATIGUE), 80.0);
     assert_eq!(get(&mut g, CREA_REF, av::SPEED_MULTIPLIER), 150.0);
@@ -485,6 +491,39 @@ fn the_character_revision_is_kept_from_an_add_on_copy_of_its_script() {
     assert_eq!((sheet.values[6], sheet.total, sheet.remaining()), (9, sum.max(40), sum.max(40) - sum));
 }
 
+/// #6526: the player's S.P.E.C.I.A.L. Points tweak sets the total when the script asked
+/// for the vanilla default (ShowLoveTesterMenuParams 40, SetSPECIALPoints 40,
+/// ShowSPECIALBookMenuParams 40 all pass SPECIAL_POINTS); a script that asked for another
+/// total stands, and AddSPECIALPoints still adds to the current attributes.
+#[test]
+fn the_special_points_tweak_sets_the_total_when_a_script_asks_for_the_default() {
+    let f = fixture();
+    let mut g = game(&f);
+    // The tweak at 70: the Vigor Tester (ShowLoveTesterMenuParams 40) opens on 70.
+    g.tweaks.special_points = 70;
+    call(&mut g, 0x1245, PLAYER, &[n(40.0)]);
+    assert_eq!(fnv_game::chargen::SpecialSheet::for_menu(&mut g).total, 70);
+    g.close_menu();
+    // SetSPECIALPoints 40 (the attributes page) takes the tweak too.
+    call(&mut g, 0x1218, PLAYER, &[n(40.0)]);
+    assert_eq!(fnv_game::chargen::SpecialSheet::for_menu(&mut g).total, 70);
+    g.close_menu();
+    // A script that asked for another total stands: SetSPECIALPoints 30.
+    call(&mut g, 0x1218, PLAYER, &[n(30.0)]);
+    assert_eq!(fnv_game::chargen::SpecialSheet::for_menu(&mut g).total, 30);
+    g.close_menu();
+    // AddSPECIALPoints 1 still grants 1 point regardless of the tweak.
+    let sum: i32 = fnv_game::chargen::SpecialSheet::of_player(&mut g).values.iter().sum();
+    call(&mut g, 0x1219, PLAYER, &[n(1.0)]);
+    let s = fnv_game::chargen::SpecialSheet::for_menu(&mut g);
+    assert_eq!(s.total, sum + 1);
+    assert_eq!(s.remaining(), 1);
+    // The default tweak (40) changes nothing: SetSPECIALPoints 40 gives 40.
+    let mut g2 = game(&f);
+    call(&mut g2, 0x1218, PLAYER, &[n(40.0)]);
+    assert_eq!(fnv_game::chargen::SpecialSheet::for_menu(&mut g2).total, 40);
+}
+
 /// SetSPECIALPoints from any script and Fallout 3's S.P.E.C.I.A.L. book
 /// (ShowSPECIALBookMenuParams, `ssbmp`) open the attributes page; only
 /// ShowLoveTesterMenuParams opens the Vigor Tester (owner 2026-11-02).
@@ -524,4 +563,44 @@ fn speed_mult_scales_the_players_speed() {
     // Never below standing still.
     call(&mut g, MOD, PLAYER, &[code(av::SPEED_MULTIPLIER), n(-500.0)]);
     assert_eq!(g.move_speed_mult(p), 0.0);
+}
+
+#[test]
+fn heal_rate_derives_from_endurance_tiers_and_gmsts() {
+    let mut f = fixture();
+    // Override Endurance 8 bonus to verify GMST lookup alongside default tiers.
+    f.forms.settings.insert("favdhealrateendurance8bonus".into(), fnv_sim::settings::Setting::Float(7.5));
+    let mut g = game(&f);
+
+    for (end, expected) in [
+        (1.0, 0.0),
+        (5.0, 0.0),
+        (6.0, 5.0),
+        (7.0, 5.0),
+        (8.0, 7.5),
+        (9.0, 10.0),
+        (10.0, 10.0),
+        (12.0, 10.0),
+    ] {
+        call(&mut g, SET, PLAYER, &[code(av::ENDURANCE), n(end)]);
+        assert_eq!(call(&mut g, GET_BASE, PLAYER, &[code(av::HEAL_RATE)]), expected, "base HealRate at END {end}");
+        assert_eq!(get(&mut g, PLAYER, av::HEAL_RATE), expected, "current HealRate at END {end}");
+    }
+
+    // Permanent modifier stacks on top of the derived base, and Hardcore does not zero the AV.
+    call(&mut g, SET, PLAYER, &[code(av::ENDURANCE), n(9.0)]);
+    call(&mut g, MOD, PLAYER, &[code(av::HEAL_RATE), n(2.0)]);
+    g.set_hardcore(true);
+    assert_eq!(call(&mut g, GET_BASE, PLAYER, &[code(av::HEAL_RATE)]), 10.0);
+    assert_eq!(get(&mut g, PLAYER, av::HEAL_RATE), 12.0);
+
+    // `fAVDHealRateBase` GMST override adds to every tier (including END 1–5 and END > 10).
+    let mut f_base = fixture();
+    f_base.forms.settings.insert("favdhealratebase".into(), fnv_sim::settings::Setting::Float(2.5));
+    let mut g_base = game(&f_base);
+    for (end, expected) in [(5.0, 2.5), (6.0, 7.5), (12.0, 12.5)] {
+        call(&mut g_base, SET, PLAYER, &[code(av::ENDURANCE), n(end)]);
+        assert_eq!(call(&mut g_base, GET_BASE, PLAYER, &[code(av::HEAL_RATE)]), expected, "base HealRate with fAVDHealRateBase at END {end}");
+        assert_eq!(get(&mut g_base, PLAYER, av::HEAL_RATE), expected, "current HealRate with fAVDHealRateBase at END {end}");
+    }
 }

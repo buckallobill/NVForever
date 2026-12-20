@@ -30,14 +30,28 @@ ALCH, as xEdit defines it [documented: xEdit ALCH, `schemas/fnv/objects.json`]:
 |---|---|
 | `ETYP` | equip type: 10 Chems, 11 Stimpak, 12 Food, 13 Alcohol (the hotkey icon) [documented: Equip Type] |
 | `DATA` | weight |
-| `ENIT` value | the base price ("Potion Value") |
-| `ENIT` flags | 1 No Auto-Calc (unused), 2 Food Item, 4 Medicine [documented: GetIngestibleFlag gives 2 Food, 4 Medicine] |
+| `ENIT` value | the base price ("Potion Value"), used when bit 1 is set (below) |
+| `ENIT` flags | 1 No Auto-Calc (xEdit adds "Unused"), 2 Food Item, 4 Medicine [documented: GetIngestibleFlag gives 2 Food, 4 Medicine] |
 | `ENIT` withdrawal effect | the actor effect (SPEL) an actor gets when it becomes addicted |
 | `ENIT` addiction chance | a number folded into the addiction formula (§5) |
 | `ENIT` sound - consume | the sound played on use (audio.md §12 plays it) |
 | `YNAM`, `ZNAM` | pick-up and drop sounds |
 | `EFID` + `EFIT` + `CTDA`… | the effects, each a base effect (MGEF) with magnitude, area, duration (seconds), range type and actor value, and the conditions that follow it |
 
+- **The value.** The editor's Auto-Calculate box: "if this box is checked, the cost will be
+  equal to the number of effects the Ingestible has, instead of the Potion Value field"
+  [documented: Ingestible]. The box is the `ENIT` No Auto-Calc bit cleared [observed:
+  o41a_aid_value_5461, ShowOff GetCalculatedItemValue, #5461]. In FalloutNV.esm every ALCH
+  with a price has the bit set (Stimpak 75, Nuka-Cola 20, RadAway 20), and the nine with it
+  clear all have value 0 [observed: `fnvtool esm decode --schema schemas/fnv`, ALCH ENIT]. Those nine are worth
+  their effect count: Sunset Sarsaparilla 3, Irradiated Sunset Sarsaparilla 4, Legate's
+  healing powder 2, human remains 2, Bitter Drink 1, Bleak Venom 1, Silver Sting 2,
+  Mother Darkness 3, Tremble 5 [observed: `fnvtool esm decode`, #5461]. The record's value
+  is kept as it is (`Item::value`, what `fnvtool sim items` and the lab's L4.sim.items
+  read); what an item is worth (`Item::worth`, the menus' VAL and barter) takes the count.
+  The original gives Sunset Sarsaparilla 3, Irradiated Sunset Sarsaparilla 4 and Tremble 5,
+  the effect count, while the record's value reads 0 [observed: o41a_aid_value_5461, ShowOff
+  GetCalculatedItemValue and JIP GetValueAlt, #5461].
 - Only base effects with "Self" may be used in ingestibles [documented: Ingestible].
 - An ingestible all of whose effects are Detrimental and Hostile is a poison [documented:
   Ingestible]; poisons are not modelled here.
@@ -91,7 +105,41 @@ The ActorValue page's three pools (actor-values.md §1) [documented: ActorValue]
     scripts.md §7.6].
   - With a duration it acts **magnitude per second** while it lasts [hypothesis: the
     Hardcore Stimpak restores 5 for 6 s where the normal one restores 30 at once; Nuka-Cola
-    2 for 25 s]. An ability (no duration) without Recover acts once [hypothesis].
+    2 for 25 s]. An ability (no duration) without Recover acts once [hypothesis], but for
+    a regeneration:
+  - **Regeneration** (#3471). The base effect `Regen` (0x000F3D42, named "Regeneration":
+    Health, flags Self and No Duration, no Recover) is the only Health one with No Duration
+    in FalloutNV.esm and the add-ons [observed: `fnvtool esm decode` of every MGEF in the ten
+    masters, 2026-11-24]. Its users: the
+    stages of radiation sickness `Radiation200` to `Radiation800` (Disease; 2, 4, 6, 8, on
+    `HasPerk RadChild`), and the Abilities `PerkSolarPowered` (1, outdoors from 6 to 18),
+    `RegenLow` (3) and `RegenMed` (5; `VLegateScript`, God), Dead Money's
+    `NVDLC01RegenDean` (1), `…02` (3) and `…03` (5) and `NVDLC01HologramRegen` (100), and
+    Old World Blues's `NVDLC03HologramRegen` (100) [observed]. The perks' words are "you
+    will regenerate more and more health" and "slowly regenerate lost Health" [observed:
+    PERK DESC of `RadChild`, `SolarPowered`], though the GECK wiki calls a No Duration
+    effect "instantaneous" [documented: Base Effect]. So in a permanent effect (an ability,
+    a stage's) such an effect that is neither Hostile nor Detrimental gives Health back
+    every frame while it is active, never past the maximum, magnitude ×
+    `fnv_game::aid::REGENERATION_RATE` (1) per real second [observed:
+    obs284_rad_child_regen, obs284_stage250: 2, 4, 6 and 8 at the stages, 1 for Solar
+    Powered, 5 for the Legate, 100 for Dead Money's holograms], and not on the dead
+    [hypothesis]. Cast once it acts at once. A stage change swaps the rate in the frame
+    [observed: obs284_rad_child_regen]; a perk added or lost is noticed within a second
+    (0.3 to 0.9 s [observed: obs284_rad_child_regen, obs284_stage250]), here at the next
+    condition check (§13). A wait gives the seconds its hours stand for (§6)
+    [hypothesis: observer check 3471-rad-child-regeneration-rate, still open for the Wait
+    menu; moving `GameHour` or `TimeScale` gave nothing extra [observed:
+    obs284_rad_child_regen]]. A game saved before
+    2026-11-23 holds it as a single restoration, which a load turns into the rate.
+  - Left acting once, for want of evidence that they repeat [hypothesis]: "Restore Health"
+    (without the flag) in `GhoulRadHeal` (10, with the subject in radiation), Lonesome
+    Road's `NVDLC04MarkedMenRadHeal` (15) and its worn `NVDLC04ArmorPowerNCRScorchedOE` (2),
+    and the limb restorations of `MS03PerkMutation` (1 each, from 400 rads) and
+    `NVDLC03TorsoRestoration` (100). "Damage Health" 10,000 of the fatal stages
+    (`Radiation1000`, `Dehydration1000`, `Starvation1000`, `SleepDeprivation1000`) is
+    Hostile and Detrimental and stays at once [observed: their records]. The Monocyte
+    Breeder and Old World Blues's regenerating helmets are Script effects [observed].
 - The **sign**: Detrimental lowers, the rest raise or restore [hypothesis: the effect names,
   "Increase …"/"Restore …" without the flag, "Reduce …"/"Damage …" with it].
 - **Values that grow** — Rad Level (rads), Dehydration, Hunger, Sleep Deprivation — go the
@@ -119,7 +167,12 @@ The ActorValue page's three pools (actor-values.md §1) [documented: ActorValue]
   outside Hardcore also runs `RestoreAllBodyPartsSCRIPT` (effect `RestoreAllLimbs`): with
   it every limb is whole after the use; in Hardcore its limbs get 36 × potency
   [observed: `fnvtool actor aid --use NVDoctorBag`, 2026-10-23, Medicine 15: a left arm
-  at 0 went to 100, and to 46.8 with `--hardcore`].
+  at 0 went to 100, and to 46.8 with `--hardcore`]. Used on one limb from the Pip-Boy's
+  CND page in Hardcore (pipboy.md §5.1, `Game::ingest_on` with `limb: Some(code)` on an
+  instant Limb Condition effect; duration effects like Hydra stay un-aimed), only that
+  limb is restored to full (`amount.max(100.0)`) and the others are untouched [design:
+  #3431; hypothesis: exact original-game Hardcore single-limb vs all-limbs magnitudes
+  remain to be captured].
 - **Hardcore on and off while the game runs** (SetHardcore, `Game::set_hardcore`):
   the needs and the weight of ammunition follow it; the simulation counts ammunition's
   weight by its own switch (`fnv_sim::World::set_hardcore`), which SetHardcore now
@@ -134,6 +187,167 @@ What reads the temporary pool now: `GetActorValue` and conditions, the Pip-Boy's
 (values, HP and AP), the HUD's health and AP bars (their maximum includes it), the carry
 capacity the menus show (§12). Not yet: combat's limb pools (they read the permanent
 Health).
+
+### Temporary Health at low Health (#4345)
+
+[observed: 2026-12-13, Fallout: New Vegas 1.4.0.525 (`040020D0`), Linux x86_64,
+Steam Proton 11.0-3, xNVSE 6.4.9, JIP LN 57.30 and ShowOff 1.84; ten official
+masters (indices 0–9: FalloutNV, TribalPack, MercenaryPack, ClassicPack, CaravanPack,
+DeadMoney, HonestHearts, OldWorldBlues, LonesomeRoad, GunRunnersArsenal); isolated
+staging, a new save after leaving Doc Mitchell's house; probes in
+`tools/capture/nvse/catalogs/issue4345_health_modifier_observations.json`]. JIP's
+supplied `jip_nvse.ini` (56.24) was unchanged. The enabled `GamePatches` entries were
+`bIgnoreDTDRFix`, `bProjImpactDmgFix`, `bGameDaysPassedFix`,
+`bHardcoreNeedsFix`, `bNoFailedScriptLocks`, `bDoublePrecision`,
+`bQttSelectShortKeys`, `bVoiceModulationFix` and `bSneakBoundingBoxFix`. This is an
+extended runtime, not a measurement with those patches disabled.
+
+The local results below are **manual transcriptions from private console screenshots**,
+not text logs or automatic match expectations. Use only a disposable save. Call the
+individual functions from the console, **not** the generated loop: it neither reloads
+between controls nor waits for natural expiry. Its tick waits were not used.
+
+**NPC controls** [observed, setup above]. For each of the four controls below, reload the same save,
+enter `GSDocMitchellHouse`, place an NPC from `FalloutNV.esm:0002E29D`, set Health to 100 and
+have it consume Buffout. After about five seconds with the console closed, damage it to
+20 Health, dispel Buffout and then withdrawal, and read again after about five seconds
+with the console closed. The cases successively add withdrawal, the Toughness ability
+and an enchanted hat. `active` lists `IsSpellTarget` for Buffout, withdrawal and
+Toughness; it does not identify an individual Health effect. In `_state`, `active` is
+before damage and `dead` at low HP; in `_settled` both are after the second wait.
+Withdrawal was added, but its pre-dispel flag was still 0. The ShowOff damage getter
+can be capped (ext-showoff.md, `GetActorValueDamage`), so its readout does not prove
+the native internal damage representation.
+
+```text
+PROBE|i4345_baseline|start=160.0|perm=100.0|low=20.0|buff=16.0|wd=16.0
+PROBE|i4345_baseline_state|damage=0.0/140.0/84.0/84.0|dead=0|active=1/0/0|per=5.0
+PROBE|i4345_baseline_settled|hp=16.0|perm=100.0|damage=84.0|dead=0|active=0/0/0|per=5.0
+PROBE|i4345_withdrawal|start=160.0|perm=100.0|low=20.0|buff=16.0|wd=16.0
+PROBE|i4345_withdrawal_state|damage=0.0/140.0/84.0/84.0|dead=0|active=1/0/0|per=5.0
+PROBE|i4345_withdrawal_settled|hp=16.0|perm=100.0|damage=84.0|dead=0|active=0/0/0|per=5.0
+PROBE|i4345_ability|start=160.0|perm=100.0|low=20.0|buff=16.0|wd=16.0
+PROBE|i4345_ability_state|damage=0.0/140.0/84.0/84.0|dead=0|active=1/0/1|per=5.0
+PROBE|i4345_ability_settled|hp=16.0|perm=100.0|damage=84.0|dead=0|active=0/0/1|per=5.0
+PROBE|i4345_hat|start=160.0|perm=100.0|low=20.0|buff=16.0|wd=16.0
+PROBE|i4345_hat_state|damage=0.0/140.0/84.0/84.0|dead=0|active=1/0/1|per=6.0
+PROBE|i4345_hat_settled|hp=16.0|perm=100.0|damage=84.0|dead=0|active=0/0/1|per=6.0
+```
+
+[observed] A fifth reload repeated `i4345_hat` setup, substituting its two manual
+helpers `nvf4345_exact_transition.gek` and `nvf4345_exact_settled.gek` for the dispel
+and settled steps. This omitted the intermediate damage queries, **not** ShowOff:
+
+```text
+NVF4345EXACT hp=160.0/20.0/16.0 dead=0 wd=0 ability=1 per=6.0
+```
+
+[documented: jojokengly, [#4345](https://github.com/LootJunkieAzza/NVForever/issues/4345)
+and [#4346](https://github.com/LootJunkieAzza/NVForever/pull/4346)] The earlier report
+was for a **placed NPC**, not the player, on Windows 11 x86_64, same reported game,
+masters, xNVSE and JIP versions. The following is quoted from the issue, not a local run:
+
+```text
+PROBE|w6d7p2_17_buffout_low_hp_and_dispel_settled|bufLow(hp=160.0->20.0->1.0,dead=0)|wd(0->0)|da(tgh=1,per=6.0->6.0)|rmEnch(s=1,per=6.0)
+```
+
+Our independently written hat case used the same named extras and Buffout-then-withdrawal
+order, not the original save or callback ticks. We did not repeat the `DispelAllSpells`
+and `RemoveSpell` checks that followed the earlier Health read. Neither the reason for
+1 vs 16 nor a proportional rule can be inferred from these runs.
+
+**Player** [observed, same environment]. The `issue4345_player_*` cases followed a
+preliminary NPC test in one session without reloading between cases. Each setup used
+`ResetHealth` and `SetAV Health 100`. Call setup, damage and result in that order:
+
+- Buffout: dispel at 20 HP.
+- Natural expiry: the first wait was invalid (console open). After at least 255 seconds
+  with it closed, `IsSpellTarget` returned 0. Only the later result is quoted.
+- Black Blood Sausage (`OldWorldBlues.esm:0133B3`, file-local ID): wait 30 seconds
+  before damage, then dispel at 10 HP. The wait was intended to let a separate
+  restoration effect end; that end was not independently verified.
+
+`hp` is before use / buffed / after damage / at the later read; `damage` and `dead`
+are at low HP / at the later read. `active` is `IsSpellTarget` on the item, not a
+test of whether its Health modifier alone remains.
+
+```text
+PROBE|issue4345_player_buff_dispel|hp=100.0/160.0/20.0/1.0|perm=100.0|damage=140.0/99.0|dead=0/0|active=1
+PROBE|issue4345_player_buff_expire|hp=100.0/160.0/20.0/1.2|perm=100.0|damage=140.0/98.8|dead=0/0|active=0
+PROBE|issue4345_player_sausage_dispel|hp=100.0/125.0/10.0/1.0|perm=100.0|damage=115.0/99.0|dead=0/0|active=1
+```
+
+The delayed read cannot establish Health at the instant of expiry. Other player
+effects, perks and addictions were not controlled. No local comparison with JIP
+patches disabled, ShowOff absent or Windows was made.
+
+**NPC component readings** [observed: 2026-12-13, same staging, `i4345_avinfo`].
+Reload the original starting save per case, `coc GSDocMitchellHouse`, use `av4345.gek`
+(Wastelander) or `av4345b.gek` (Easy Pete), `prid` the printed reference. Use the
+catalog's manual console steps: `GetAVInfo Health` and `GetAVInfo Endurance` before
+use, with the bonus, at 20 HP, immediately after `Dispel` without unpausing, and
+again after about five seconds of play. For Buffout, dispel withdrawal **after** the
+immediate sample. The Damage column is the signed console component, not ShowOff's
+magnitude. Arrows in the last three columns run from low HP to immediate removal.
+
+| Case | NPC / Health override | Item | HP: before / active / low / immediate / settled | Health Temp | Health Damage | Endurance |
+|---|---|---|---|---|---|---|
+| A | Wastelander / 100 | Buffout | 100 / 160 / 20 / 16 / 16 | 60 → 0 | −140 → −84 | 8 → 5 |
+| B1 | Wastelander / none | Buffout | 25 / 85 / 20 / 1 / 1 | 60 → 0 | −65 → −24 | 8 → 5 |
+| B2 | Easy Pete / none | Buffout | 65 / 125 / 20 / 1 / 1 | 60 → 0 | −105 → −64 | 7 → 4 |
+| C1 | Wastelander / none | Black Blood Sausage | 25 / 50.06 / 20 / 1 / 1 | 25 → 0 | −30 → −24 | 5 → 5 |
+| C2 | Wastelander / 100 | Black Blood Sausage | 100 / 125.10 / 20 / 1 / 1 | 25 → 0 | −105 → −99 | 5 → 5 |
+
+[observed] All five had `GetDead = 0`. Health Computed Base stayed at the pre-use
+value, Perm at 0 and Derived at 15 (marked `Ignored` for Easy Pete). A and C2 had
+an explicit 100 override. A's first Endurance sample was 4 before the outfit bonus
+appeared; B1 already had 5. Their outfits differed. In C1/C2 `HasMagicEffect` read
+0 for `0000014E` and 1 for `00031D78` before damage. The displayed Damage remainders
+were +0.06/+0.10; `DamageAV Health 30.06`/`105.10` brought both to 20.00. These
+cases isolate removal, not how restoration above the nominal maximum works.
+
+**Matched pair** [observed: 2026-12-14, same staging, `i4345_pair25`]. Place one
+Wastelander as in B1. Before making a shared checkpoint, equip `0001CBDB`, use
+`ResetHealth` and settle. The display still read 25.01; `DamageAV Health 0.01`
+brought it to 25.00 (Damage −0.00, no override). Reload that checkpoint for **each**
+arm, not two fresh placements. On the same reference turn processing off (`tai`) to
+prevent autonomous eating, dispel the food effect `0008C551` and allow five seconds
+of play. `ShowInventory` matched before and after; `avfx.gek` (`GetActiveEffects 7`)
+showed only `00072E2D`, additionally `00015163` while buffed, then only `00072E2D`.
+Only the second arm issued `SetAV Health 25`. `GetAVInfo Health` explicitly printed
+`SetAV override: 25.00` through the final sample; the natural arm had no override
+line. Reference Base / Derived / Computed Base were 10 / 15 / 25 in both.
+
+[observed] Both reproduced **B1** at low HP and removal. Endurance was
+5 / 8 / 8 / 5 / 5 (Temp 1 / 4 / 4 / 1 / 1). Both used the same five-second waits
+with the console closed after equip and after withdrawal dispel, `DamageAV Health 65`
+and the same paused low and immediate reads. Both were alive immediately and later.
+The item flag still read 1 immediately despite Health Temp 0; it settled to 0.
+These are console samples, not frame-accurate timings. A is an earlier comparison,
+not a third arm of this pair: the pool, damage, equipment and setup also differed.
+
+[observed] Neither an override flag, 15 displayed Derived, nor losing three
+Endurance alone distinguishes A. Its 16 HP were already visible with no Health Temp
+and Damage −84, not a lingering bonus or a later heal. C1/C2 show a damage change
+without an Endurance drop. [hypothesis] A transient recalculation is possible;
+neither its existence nor an order of operations or scaling rule is established.
+
+**NVForever rule** [hypothesis]: a living actor with positive Health survives losing
+a positive, timed Health modifier from a self-applied ingestible. Apply this at release
+(including expiry or a condition ceasing to hold), not to damage, spells, equipment or
+permanent effects. The player dispels support 1 HP; expiry and other ingestibles are
+extrapolations. The natural NPCs, matched 25 override and C2 also support 1 HP
+at dispel. Only survival agrees across all reports.
+
+[design] Remove the full bonus. Only if native Health crosses from positive to **zero
+or less**, reduce stored damage just enough to retain 1 HP, never more than the actor
+had or more than the remaining pools support. Damage is stored as a positive magnitude.
+For A this gives **1 HP / 99 damage, not 16 / 84**. Keep the same bounded fallback;
+there is no separate override or Endurance rule. Do not adjust damage for positive
+results (including fractions), dead or knocked-out actors,
+already nonpositive Health or a guest's substituted Health. Commit the adjustment and
+release together before notifying value handlers. No residual bonus, separate healing
+event or change to the death state.
 
 ## 4. Potency
 
@@ -239,8 +453,16 @@ Food:      fMagicSurvivalSkillBase + fMagicSurvivalSkillMult × Survival / 100  
   FalloutNV.esm); that effects go with them, and at the TimeScale's pace, is ours].
   Buffout (240 s) wears off in the second hour waited; the usage monitors (108,000 s)
   last 900 hours waited. Each effect runs one ScriptEffectUpdate with the hour's
-  seconds, a value changed by the second changes by the seconds of its duration left,
-  and an effect whose time is up finishes [hypothesis].
+  seconds, a value changed by the second changes by the seconds of its duration left
+  (a regeneration, §3, by all of them), and an effect whose time is up finishes
+  [hypothesis]. Conditions are checked before each step, with the clock already moved
+  [design: the game's own time stands still in the menu, so the once-a-second check
+  would not come round, and Solar Powered would heal all night]. **Known limit**: a
+  jump of several hours in one step (SetGameHour, fast travel) checks conditions once,
+  at the destination, and then advances the whole jump under that answer. Solar Powered
+  from 17:00 to 20:00 heals nothing, and from 3:00 to 9:00 the whole six hours. The
+  Sleep / Wait menu steps hour by hour, so its error is at most an hour. Not split into
+  intervals [design].
 - An effect with a duration whose conditions fail when it is applied (a Stimpak's
   Hardcore heal over time used outside Hardcore) is held inactive, as a spell's is
   (§5.3), and its time runs all the same: it goes when its duration has passed, with no
@@ -364,10 +586,15 @@ Rules (`crates/fnv-game/src/perks.rs`) [hypothesis unless said]:
 - The owner tab's conditions are evaluated with the owner as subject; an entry with
   conditions on another tab is not applied (no aid entry point of the masters has any).
 - Modify Positive Chem Duration lengthens the beneficial effects (neither Hostile nor
-  Detrimental) with a duration of an item whose equip type is Chems, not the usage
-  monitor [hypothesis: Chemist's "any chems you take last twice as long"; the wiki says
-  "any ingestible"]. The Stealth Boy's equip type is Chems [observed], so Chemist doubles
-  it here.
+  Detrimental) with a duration (`> 0`) of an item whose equip type is Chems (`ETYP 10`) or
+  Stimpak (`ETYP 11`, Hardcore Stimpak heal-over-time), not Food/Alcohol or the usage
+  monitor [documented: GECK wiki Entry Point, "Modify Positive Chem Duration"; observed
+  2026-11-25, Fallout: New Vegas 1.4.0.525 (040020D0) + xNVSE 6.4.9 + JIP LN NVSE 57.30
+  (5730), 10 official base masters, GSDocMitchellHouse (0x00103DF9), isolated staging,
+  committed probe `w6d7p2_14_chemist_durations_fixed` in
+  `tools/capture/nvse/catalogs/wave6d7_chemist_stimpak.json`:
+  `PROBE|w6d7p2_14_chemist_durations_fixed|buf(240.0->480.0)|beer(240.0->240.0)|steak(15.0->15.0)|sb(120.0->240.0)|hcStim(6.0->12.0)`].
+  The Stealth Boy's equip type is Chems [observed], so Chemist doubles it here.
 - Modify Radiation Consumed multiplies the rads an ingestible's effects give, any
   ingestible [documented: "Modifies the radiation from ingestibles"].
 - The other entry points are read where their systems are (combat, VATS, locks, weight,
@@ -426,6 +653,39 @@ Rules (`crates/fnv-game/src/needs.rs`):
   reached, added as AddSpell adds it; when the value falls below, it goes (RemoveSpell)
   and the lower stage's comes [hypothesis]. Rads' stages hold in every mode; the needs'
   only in Hardcore, and go when Hardcore is turned off [hypothesis].
+- [design: #5305] An instant drink that restores dehydration during MenuMode also
+  updates the player's dehydration stage. When enabled, the existing dehydration
+  corner notification is queued with that change while the menu or dialogue holds
+  play. This can change when it appears and its order among notifications after play
+  resumes. The regular game-mode needs tick and timed aid effects still wait for play
+  to resume.
+
+  The December 1, 2026 NVForever pilot (`boulder-city-hardcore`, main `6d4b01df2`,
+  normal speed) recorded dehydration at 139.65 after two drinks in the live run.
+  Step 47's `player.IsSpellTarget 0015FA1C` still returned 1, compared with 0 in
+  the headless run. [#5305 pilot report](https://github.com/LootJunkieAzza/NVForever/issues/5305)
+
+  The needs tick is gated on GameMode, so the old build would reconcile the stage on
+  the first eligible needs tick after Goodbye when play resumed. That timing is
+  inferred from the gate.
+
+  The original takes the stage's effect away at once, in play and in a menu alike
+  [observed: batch o43, 2026-12-13, nvf_capture console reads, nvfHardcore save, #7739]:
+  in play, the console read straight after `player.EquipItem WaterPurified` already has
+  the lower dehydration and `IsSpellTarget 0015FA1C` 0, and they stay so; with the
+  Pip-Boy open (menu 1003), the read after the drink, still in the menu, has the effect
+  gone; and the drink's own script call already reads it gone. Ours removes it on the
+  next game-mode frame in play, one frame after the original, and keeps that [design:
+  one frame cannot be seen; engine test
+  `dehydration_stage_clears_on_the_next_game_mode_frame`]; in a menu ours sets the stage
+  at once, as the original does. A drink during a conversation was not tried
+  [hypothesis: at once, as in a menu]; it is observer check
+  5305-dehydration-stage-removal-timing.
+
+  The same batch saw that after `SetAV Dehydration 230` (which puts on the first stage,
+  Minor Dehydration `0015FA1C`) a Purified Water lowers nothing, since the drink restores
+  toward the base value SetAV moved; `ModAV`, `DamageAV` and `ForceAV` by 230 each give
+  230 and the stage, and a drink then takes 80 off (230 to 150) [observed: batch o43].
 - Turning Hardcore off (SetHardcore 0, or the settings page's Gameplay switch "Hardcore
   mode", `hardcore` in `NVForever.ini`) also sets the three needs back to 0 at once, so
   their stages' effects go with them and the needs start from nothing if it is turned
@@ -435,8 +695,11 @@ Rules (`crates/fnv-game/src/needs.rs`):
 - Only the player has needs [design].
 - The HUD's words H20, FOD and SLP show each need's stage (hud.md §13; words
   [observed: hud.md §14.2]).
-- Not done: the refusal of a wait or sleep that would kill; the messages
-  `sDehydrationIncrease` and the like (the log says the stage instead).
+- A dehydration or sleep-deprivation stage changing shows the masters'
+  `sDehydrationIncrease` / `Decrease` / `NotSick` (and the `sSleepDeprevation…` set) in the
+  corner (`Game` need stages, `crates/fnv-game/src/needs.rs`; which change says which is a
+  hypothesis, observer check 194); the Disable Needs Messages tweak keeps them off.
+- Not done: the refusal of a wait or sleep that would kill.
 
 ## 12. Carry weight
 
@@ -541,6 +804,41 @@ true, an empty ability, invalid magic-item refusal and later synchronization of 
 different actor. These are NVForever implementation regressions, not native timing
 or original-mod acceptance claims.
 
+8a. **AddSpell, AddSpellNS and RemoveSpell return values**: AddSpell and AddSpellNS
+   return 1 when they give the actor a SPEL it lacked and 0 when it already has it or
+   the form is an enchantment or ingestible; RemoveSpell returns 1 for a SPEL, a second
+   call too [observed: Fallout: New Vegas `1.4.0.525` (`040020D0`) + `xNVSE 6.4.9` + `JIP LN NVSE 57.30 (5730)`, 2026-11-25, `GSDocMitchellHouse` (`0x00103DF9`), 10 official base masters, isolated clean-room staging copy, read-only `PrintToConsole` probe `w6d12_01_addspell_addspellns_removespell_returns_and_pools` (`tools/capture/nvse/catalogs/wave6d12_magic_effects_explosions_proj.json`); zero DLL, PDB, or third-party source consulted; reported in #4615]:
+
+   ```text
+   PROBE|w6d12_01_addspell_addspellns_removespell_returns_and_pools|add(1,0,is=1)|rem(1,1,is=1)|ns(1,0,is=1,r=1)|hp0(200,200,200)|hp1(200,200,200)|hp2(200,200,200)|bad(m=10,e=10,a=10)
+   ```
+
+   The catalogue lists all three as void; the values are returned anyway, so
+   `set x to AddSpell …` reads them. RemoveSpell of a form that is no SPEL returns 0,
+   and AddSpell called on a base form 0 [hypothesis: not measured].
+
+9. **Live `SetObjectEffect` (`EITM`) overrides**: `SetObjectEffect form [effect]` sets or
+   clears (when `effect` is omitted or null `0`) the object effect (`EITM`) of an `ARMO`,
+   `WEAP`, or `EXPL` base form [documented: GECK wiki SetObjectEffect], rejecting
+   mismatched enchantment types (`ENIT` type 3 Apparel for `ARMO`, type 2 Weapon for
+   `WEAP`/`EXPL`), invalid non-form second arguments, and unsupported base form types
+   [observed: gaps6, apparel enchantment refused on a pistol; hypothesis: `EXPL` requires
+   Weapon type and other record types or non-form second arguments are refused].
+   `Game::object_effect` and `Game::object_effect_override` unify `SetObjectEffect`
+   overrides ahead of authored `EITM` data for `GetObjectEffect`, `Game::worn_enchantments`
+   (filtered to `ARMO` + Apparel), and `Game::item_effect_text` / `GetItemEffectString`.
+   `TempCloneForm` snapshots effective `EITM` via `Game::snapshot_object_effect` so
+   pre-clone edits carry onto the clone while post-clone edits on the source or clone stay
+   isolated, including clone-of-clone chains [design: copy-at-clone snapshot isolation].
+   When an `ARMO` override changes, stale `worn_dispelled` entries for that item are
+   cleared and loaded actors' worn enchantments resync immediately [design: immediate
+   resync on live edit]. Overrides on loaded base forms carry across `Game::take_session`
+   / `Game::put_session` so startup (`gr_`) edits survive save loads within the same
+   session [hypothesis: session-scoped base-form edits are not save-baked; transient
+   `TempCloneForm` overrides are excluded]. Engine-side weapon/explosion hit-effect
+   consumers (`hit_effects.rs`) are not modified by this core-only change and can query
+   `Game::object_effect_override` in a follow-up.
+
 Not settled: GetActorValueModifier did not compile in the game's probe script (the
 function needs a different form), and the script name `PoisonResist` (the original answers
 125 on Victor: 25 + PoisonImmunity's 100) is missing from our decoder's actor value
@@ -565,4 +863,28 @@ An aid item's EFFECTS card (pipboy.md §5) is what using it would do to the play
 - With the item's potency (§4) [hypothesis: the original's Stimpak shows "HP +40" on the
   owner's screenshot, its record's instant effect 30, which fits a Medicine potency near
   1.33].
-- Without the scripts' game the record's effects are listed as before (no conditions).
+- A value that grows (rads, Hardcore's dehydration, hunger and sleep deprivation, §3) is
+  written the way it moves: a "Damage Rads" item reads `+`, a "Restore Rads" item `-`
+  (`fnv_game::aid::written_minus`), and the rads figure carries the perks' Modify
+  Radiation Consumed as the use does (§10) [design: the card says what the value will
+  do; a player read the earlier "Rads -10" on a Nuka-Cola as rads taken away, report
+  R-8E5EREHW, #6599; hypothesis: the original's card is not captured for these].
+- Without the scripts' game the record's effects are listed as before (no conditions),
+  with the same signs.
+
+### Wave 6D-7 Confirmed Aid & Hardcore Observations (2026-11-25)
+- **Potency rounding and detrimental effect exclusion** [observed 2026-11-25, Fallout: New Vegas 1.4.0.525 (`040020D0`) + `xNVSE 6.4.9` + `JIP LN NVSE 57.30 (5730)`, 10 official base masters, `GSDocMitchellHouse` (`0x00103DF9`), isolated clean-room staging, catalog `tools/capture/nvse/catalogs/wave6d7_actors_avs_aid_slots_observed.json`, probe `w6d7_13_aid_potency_rounding_detrimental_and_dual_flag`]: Stimpak Medicine scaling floors each effect (`stim(m33=58.00,m100=90.00,bh=95.00)`); `Beer` at Survival `100` scales beneficial STR/CHA to `+3` while leaving detrimental INT at `-1.00` (`beerSrv100(dS=3.00,dC=3.00,dI=-1.00)`).
+- **Repeat ingestible duration extension without magnitude stacking** [observed 2026-11-25, Fallout: New Vegas 1.4.0.525 (`040020D0`) + `xNVSE 6.4.9` + `JIP LN NVSE 57.30 (5730)`, 10 official base masters, `GSDocMitchellHouse` (`0x00103DF9`), isolated clean-room staging, catalog `tools/capture/nvse/catalogs/wave6d7_actors_avs_aid_slots_observed.json`, probe `w6d7p2_15_stacking_durations_fixed`]: consuming a second `Buffout` or `NukaCola` extends duration without stacking magnitude (`buf(s=8.0->10.0->10.0,n=3->3,l=239.9->479.9,d=240.0->480.0)|nuka(n=1->1,d=25.0->50.0)`).
+- **Usage monitor accumulation** [observed 2026-11-25, Fallout: New Vegas 1.4.0.525 (`040020D0`) + `xNVSE 6.4.9` + `JIP LN NVSE 57.30 (5730)`, 10 official base masters, `GSDocMitchellHouse` (`0x00103DF9`), isolated clean-room staging, catalog `tools/capture/nvse/catalogs/wave6d7_actors_avs_aid_slots_observed.json`, probe `w6d7_16_usage_monitor_addiction_and_withdrawal_sate`]: `GetSpellUsageNum` advances across two `Buffout` uses (`usage(0->30->60)|wd(has=0,str=5.0->5.0)|sate(has=0,str=7.0)|fix(wb=0,wj=0,str=5.0)`).
+- **Disabled actor abilities and `SetObjectEffect` timing** [observed 2026-11-25, Fallout: New Vegas 1.4.0.525 (`040020D0`) + `xNVSE 6.4.9` + `JIP LN NVSE 57.30 (5730)`, 10 official base masters, `GSDocMitchellHouse` (`0x00103DF9`), isolated clean-room staging, catalog `tools/capture/nvse/catalogs/wave6d7_actors_avs_aid_slots_observed.json`, probe `w6d7p2_21_disable_ability_and_setobjecteffect_settled`]: `Disable` suspends an NPC's Ability DR and `Enable` restores it (`disDR(en=25.0,dis=0.0,re=25.0)`); in original FNV `SetObjectEffect` on worn armor required re-equipping (`armo(p0=5.0,live=5.0,re=6.0)|expl(weapE=00044B30,ret=1,chg=0)`), while NVForever intentionally resyncs worn enchantments immediately (§13 item 9).
+- **`SetHardcore 0` stage spell clearing & `IsAlwaysHardcore`** [observed 2026-11-25, Fallout: New Vegas 1.4.0.525 (`040020D0`) + `xNVSE 6.4.9` + `JIP LN NVSE 57.30 (5730)`, 10 official base masters, `GSDocMitchellHouse` (`0x00103DF9`), isolated clean-room staging, catalog `tools/capture/nvse/catalogs/wave6d7_actors_avs_aid_slots_observed.json`, probe `w6d7_23_hardcore_toggle_need_reset_and_always_hardcore`]: `SetHardcore 0` clears active need stage spells (`hcOff(d=0.0,h=0.0,s=0.0,sp=1->0)`) and flips `IsAlwaysHardcore` (`always(1->0)`). Note: original FNV hid needs at `0.0` while preserving underlying values on `SetHardcore 1` (`hcBack(d=250.0,h=250.0,s=250.0,sp=0)`); NVForever retains the 2026-10-25 owner policy clearing needs on `SetHardcore 0`.
+- **Radiation and Dehydration stage boundaries** [observed 2026-11-25, Fallout: New Vegas 1.4.0.525 (`040020D0`) + `xNVSE 6.4.9` + `JIP LN NVSE 57.30 (5730)`, 10 official base masters, `GSDocMitchellHouse` (`0x00103DF9`), isolated clean-room staging, catalog `tools/capture/nvse/catalogs/wave6d7_actors_avs_aid_slots_observed.json`, probe `w6d7_24_rads_and_needs_stage_thresholds_and_replacement`]: stage 1 is absent at `199` and active at `200`, stage 4 (`800`) replaces stage 1, clearing to `0` removes stages, and Deadly Dehydration applies its stat penalties (`rad(199=0,200=1,800=0/1,clr=0)|deh(199=0,200=1,800=0/1,clr=0)|d800(e=-5.0,p=-2.0,i=0.0)`).
+- **`GetHardcoreTracking` / `ToggleHardcoreTracking` live return values** [observed 2026-11-25, Fallout: New Vegas 1.4.0.525 (`040020D0`) + `xNVSE 6.4.9` + `JIP LN NVSE 57.30 (5730)`, 10 official base masters, `GSDocMitchellHouse` (`0x00103DF9`), isolated clean-room staging, catalog `tools/capture/nvse/catalogs/wave6d7_actors_avs_aid_slots_observed.json`, probe `w6d7p2_25b_hardcore_tracking_toggle`]: JIP `GetHardcoreTracking` read `0` initially and `1` after `ToggleHardcoreTracking 0` (`trk(hc0=0,hc1=0,s1=0,s0=1)|sp(at0=1,at1=1)`).
+
+### Loaded actor lookup
+
+[design] Ability and worn-effect updates use current-cell buckets for created
+actors and actors away from their authored placements. A touched reference
+replaces its previous bucket membership. Current presence and package checks
+still decide eligibility, and actors with active or dispelled effects still get
+the cleanup pass when they leave loaded cells.

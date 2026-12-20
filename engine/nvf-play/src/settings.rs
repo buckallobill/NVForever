@@ -452,6 +452,11 @@ pub struct Settings(
     Vec<(&'static str, &'static str, ShownWhen)>,
     /// Rows whose note gives other words for a while ([`set_note_now`]).
     Vec<(&'static str, NoteNow)>,
+    /// Rows whose shared NEEDS rules the game answers itself ([`set_needs_in_game`]).
+    Vec<(&'static str, DisabledStatus)>,
+    /// Rows read once when the game starts, whose change takes effect at the next start
+    /// ([`set_applies_at_start`]).
+    Vec<&'static str>,
 );
 
 /// Whether a row is shown now ([`set_shown_when`]).
@@ -508,11 +513,23 @@ impl Settings {
         if let Some(status) = self.2.iter().find(|(k, _)| *k == key).and_then(|(_, f)| f(world)) {
             return Some(status);
         }
+        // A row whose NEEDS rules hold for the next start (the launcher's), while this run
+        // has its own state ([`set_needs_in_game`]).
+        if let Some((_, f)) = self.10.iter().find(|(k, _)| *k == key) {
+            return f(world);
+        }
         // A row whose parent is off or not on a choice it needs (the shared tables
         // `settings_layout::NEEDS` and `NEEDS_CHOICE`, which the launcher follows too).
         crate::settings_layout::needs(key).into_iter().find_map(|r| {
             let p = self.index(r.parent)?;
-            let holds = if r.choices.is_empty() { self.value(world, p) >= 0.5 } else { self.choices(p).is_some_and(|c| r.choices.contains(&(c.chosen)(world).as_str())) };
+            let holds = if r.choices.is_empty() {
+                self.value(world, p) >= 0.5
+            } else if let Some(c) = self.choices(p) {
+                r.choices.contains(&(c.chosen)(world).as_str())
+            } else {
+                // A switch: its choices are "On" and "Off".
+                r.choices.contains(&if self.value(world, p) >= 0.5 { "On" } else { "Off" })
+            };
             (!holds).then_some(r.why)
         })
     }
@@ -584,6 +601,32 @@ impl Settings {
         by_choice.chain(by_module).collect()
     }
 
+    /// Row `i`'s own greyed reason, as its module gives it ([`set_disabled_status`]), apart
+    /// from the words of its NEEDS rules and of [`set_needs_in_game`]: the first thing
+    /// [`Settings::disabled_status`] looks at. It may still depend on another row's state
+    /// (nvforever's DLSS model row is greyed while DLSS is not what draws).
+    pub fn own_status(&self, world: &World, i: usize) -> Option<&'static str> {
+        let key = self.0.get(i)?.key;
+        self.2.iter().find(|(k, _)| *k == key).and_then(|(_, f)| f(world))
+    }
+
+    /// Whether row `key` is read once when the game starts, so a change takes effect at the
+    /// next start ([`set_applies_at_start`]). Marked so far: nvforever's renderer rows read
+    /// at the start (checked against their notes by its benchmark tests), the HUD and menu
+    /// scale rows (checked by `interface`'s tests) and the reports' Send row (marked, not
+    /// under a test: its registry needs the reports plugin). A row of another module that
+    /// takes effect at the next start and is not marked reads false here.
+    pub fn applies_at_start(&self, key: &str) -> bool {
+        self.11.contains(&key)
+    }
+
+    /// Whether the game answers row `key`'s NEEDS rules itself ([`set_needs_in_game`]): its
+    /// greyed status is then this run's own answer, which the rows it needs may not decide
+    /// (nvforever's settings sweep checks it once those rows are set).
+    pub fn needs_in_game(&self, key: &str) -> bool {
+        self.10.iter().any(|(k, _)| *k == key)
+    }
+
     /// Every row's state as a number: [`Setting::value`], a list's chosen index (-1: not
     /// listed).
     pub fn values(&self, world: &World) -> Vec<f32> {
@@ -601,6 +644,22 @@ impl Settings {
     }
 }
 
+type IniMigration = fn(&str) -> String;
+
+/// A versioned row migration changes only the virtual text supplied to the
+/// existing INI parsers. Reading settings never writes the user's file.
+#[derive(Resource, Default)]
+struct IniMigrations(Vec<(&'static str, IniMigration)>);
+
+/// Register one idempotent virtual-text migration before stored rows are parsed.
+/// Re-registering an owner key replaces its hook without duplicating application.
+pub fn add_ini_migration(app: &mut App, key: &'static str, migrate: fn(&str) -> String) {
+    app.init_resource::<IniMigrations>();
+    let mut migrations=app.world_mut().resource_mut::<IniMigrations>();
+    if let Some(old)=migrations.0.iter_mut().find(|(owner,_)|*owner==key) {old.1=migrate;}
+    else {migrations.0.push((key,migrate));}
+}
+
 /// Register a switch of the settings page.
 pub fn add_setting(app: &mut App, s: Setting) {
     app.init_resource::<Settings>();
@@ -614,6 +673,25 @@ pub fn wait_for_pipelines(app: &mut App, key: &'static str) {
     if !settings.3.contains(&key) {
         settings.3.push(key);
     }
+}
+
+/// Mark a row that is read once when the game starts: a change takes effect at the next
+/// start, as its note says ([`note_says_next_start`]). The benchmark's settings sweep
+/// measures such a row in a process of its own (nvforever `benchmark/sweep.rs`) [design,
+/// #5229].
+pub fn set_applies_at_start(app: &mut App, key: &'static str) {
+    app.init_resource::<Settings>();
+    let mut settings = app.world_mut().resource_mut::<Settings>();
+    if !settings.11.contains(&key) {
+        settings.11.push(key);
+    }
+}
+
+/// Whether a row's note says its change takes effect only at the next start or after a
+/// restart: the words the rows marked by [`set_applies_at_start`] use.
+pub fn note_says_next_start(note: &str) -> bool {
+    let note = note.to_ascii_lowercase();
+    note.contains("next start") || note.contains("restart")
 }
 
 fn pipeline_change(world: &mut World, key: &str, changed: bool) {
@@ -649,6 +727,17 @@ pub fn set_shown_when(app: &mut App, key: &'static str, parent: &'static str, sh
     let mut settings = app.world_mut().resource_mut::<Settings>();
     settings.8.retain(|(k, _, _)| *k != key);
     settings.8.push((key, parent, shown));
+}
+
+/// Answer row `key`'s shared NEEDS rules (`settings_layout::NEEDS`, which the launcher
+/// follows by the saved values, for the next start) by `status` in the game: for a row whose
+/// parent takes effect at the next start, so this run's state decides whether it can apply
+/// now, whatever the parent row says until then [design, #3322 review].
+pub fn set_needs_in_game(app: &mut App, key: &'static str, status: DisabledStatus) {
+    app.init_resource::<Settings>();
+    let mut settings = app.world_mut().resource_mut::<Settings>();
+    settings.10.retain(|(k, _)| *k != key);
+    settings.10.push((key, status));
 }
 
 /// Give row `key`'s note `note`'s words, in place of its own, while it says something (module
@@ -968,6 +1057,46 @@ pub fn set_slider(world: &mut World, i: usize, v: f32) -> Option<f32> {
     Some(v)
 }
 
+/// The value of slider `s` that `text`, typed into its row, names (issue #6632) [design],
+/// fitted to the slider's range and steps ([`Slider::fit`]): a slider shown as a percentage
+/// takes the percent typed ("75" or "75%"); one showing words of its own ([`Slider::shown`]:
+/// degrees, "Off") goes by what its steps show, in English or as `page` draws them (the
+/// language shown): a step's words by name, else the step showing the number nearest the
+/// one typed (`nvf_settings_layout::menu::Step::parse`). `None`: nothing the slider takes.
+pub fn typed_slider(s: &Slider, text: &str, page: impl Fn(&str) -> String) -> Option<f32> {
+    use nvf_settings_layout::menu;
+    let v = match s.shown {
+        None => menu::typed_percent(text)?,
+        Some(_) => {
+            let mut steps: Vec<menu::Step> = Vec::new();
+            for value in slider_positions(s) {
+                let shown = s.text(value);
+                let drawn = page(&shown);
+                if drawn != shown {
+                    steps.push(menu::Step { value, label: drawn });
+                }
+                steps.push(menu::Step { value, label: shown });
+            }
+            menu::Step::parse(&steps, text)?
+        }
+    };
+    Some(s.fit(v))
+}
+
+/// Every value slider `s` reaches, from its least to 1 ([`Slider::fit`] of each step).
+pub fn slider_positions(s: &Slider) -> Vec<f32> {
+    let step = s.step.max(1e-3);
+    let (first, last) = ((s.min / step - 1e-4).ceil() as i64, (1.0 / step).round() as i64);
+    let mut out: Vec<f32> = Vec::new();
+    for k in first.min(last)..=last {
+        let value = s.fit(k as f32 * step);
+        if out.last() != Some(&value) {
+            out.push(value);
+        }
+    }
+    out
+}
+
 /// Put row `i` back to `v` (the page's Defaults): flip a switch, set a slider, pick a
 /// list's choice of that index.
 pub fn restore(world: &mut World, i: usize, v: f32) {
@@ -1031,6 +1160,26 @@ pub fn changed_rows(world: &World, baseline: &[f32]) -> Vec<usize> {
         .collect()
 }
 
+/// A warning line for each enabled plugin that does what one of NVForever's own features does
+/// while that feature is on (nvf_settings_layout `mod_overlap`, #8682): once, with the stored
+/// values applied. Warning only: nothing is turned off [design: the owner decides any
+/// pick-one rule, docs/owner-review.md].
+fn log_mod_overlaps(world: &mut World) {
+    for line in mod_overlap_lines(world) {
+        warn!("{line}");
+    }
+}
+
+/// [`log_mod_overlaps`]' lines: the load order's plugins against the rows as they are now.
+pub(crate) fn mod_overlap_lines(world: &World) -> Vec<String> {
+    let (Some(play), Some(settings)) = (world.get_resource::<crate::PlayWorld>(), world.get_resource::<Settings>()) else { return Vec::new() };
+    let row_on = |key: &str| settings.index(key).is_some_and(|i| (settings.list()[i].get)(world));
+    nvf_settings_layout::mod_overlap::find(play.lo.plugins.iter().map(|p| p.name.as_str()), row_on)
+        .iter()
+        .map(|f| format!("mod overlap ({}): {}", f.overlap.id, f.line()))
+        .collect()
+}
+
 /// The list rows' states as the INI keeps them now, for [`StartChoices`] when there is
 /// none (the page's first-shown Defaults, a run without [`apply_stored`]).
 pub fn choices_now(world: &World) -> StartChoices {
@@ -1045,9 +1194,58 @@ pub(crate) fn setup(app: &mut App) {
     app.add_systems(PostStartup, fix_ui_scale.after(apply_stored));
     app.add_systems(PostStartup, fix_smooth_terrain.after(apply_stored));
     app.add_systems(PostStartup, check_notes.after(apply_stored));
+    app.add_systems(PostStartup, log_mod_overlaps.after(apply_stored));
     // The page for the launcher, once every row is registered (crate::settings_menu).
     app.add_systems(PostStartup, crate::settings_menu::write_menu.after(check_notes));
     app.add_systems(Update, revert_unkept);
+}
+
+/// The play mode inside a benchmark process (`crate::BenchmarkRun`): the registry the play
+/// systems read, with no INI ([`SettingsFile`] `None`), no key bindings read and no
+/// launcher page written; the UI scale is fixed as at any start (systems order after it).
+/// nvforever's benchmark registration ([`setup_rows_only`]) adds its own one read of the
+/// rows it takes, when it takes any, and so the only `apply_stored` and
+/// `fix_smooth_terrain`: neither is added here, as a second copy of a system others order
+/// against is refused by the schedule.
+pub(crate) fn setup_for_benchmark(app: &mut App) {
+    app.init_resource::<Settings>();
+    app.insert_resource(SettingsFile(None));
+    app.add_systems(PostStartup, fix_ui_scale.after(apply_stored));
+}
+
+/// The rows' INI for a run without the settings page (nvforever's benchmark with
+/// `--benchmark-settings stored`): `file` is read once at `PostStartup` ([`apply_stored`],
+/// then the landscape's smoothing is fixed and the notes checked), then let go
+/// ([`SettingsFile`] `None`), so nothing later in the run can write it. Not the key
+/// bindings, the launcher's page (`settings_menu`) or the kept-choice timer: a run without
+/// the page has none of them.
+pub fn setup_rows_only(app: &mut App, file: SettingsFile) {
+    app.init_resource::<Settings>();
+    app.insert_resource(file);
+    app.add_systems(PostStartup, apply_stored);
+    app.add_systems(PostStartup, fix_smooth_terrain.after(apply_stored));
+    app.add_systems(PostStartup, check_notes.after(apply_stored));
+    app.add_systems(PostStartup, let_go_of_file.after(apply_stored).after(fix_smooth_terrain).after(check_notes).after(crate::lobby_settings::load));
+}
+
+/// After [`setup_rows_only`]'s read: no INI for the rest of the run.
+fn let_go_of_file(world: &mut World) {
+    world.insert_resource(SettingsFile(None));
+}
+
+/// Each row's state as the INI keeps it, (key, text), in the registry's order: a list's
+/// saved name, a switch's 1 or 0, a slider's number ([`Setting::stored_text`]).
+pub fn texts_now(world: &World) -> Vec<(&'static str, String)> {
+    let Some(settings) = world.get_resource::<Settings>() else { return Vec::new() };
+    settings
+        .list()
+        .iter()
+        .enumerate()
+        .map(|(i, s)| match settings.choices(i) {
+            Some(c) => (s.key, (c.save)(world)),
+            None => (s.key, s.stored_text(s.value(world))),
+        })
+        .collect()
 }
 
 /// Whether the landscape is smoothed is fixed for the run once the INI is read
@@ -1057,20 +1255,22 @@ pub fn fix_smooth_terrain() {
     info!("{}", crate::smooth_terrain::describe());
 }
 
-/// The UI scale is fixed for the run once the INI is read (`crate::interface::fix_ui_scale`).
-pub fn fix_ui_scale(menu: Option<Res<crate::menu_scale::MenuScale>>) {
+/// The UI scale is fixed for the run once the INI is read (`crate::interface::fix_ui_scale`);
+/// a game that starts in split screen draws its half's (`crate::split_screen::SplitAtStart`).
+pub fn fix_ui_scale(menu: Option<Res<crate::menu_scale::MenuScale>>, split: Option<Res<crate::split_screen::SplitAtStart>>, layout: Option<Res<crate::split_screen::SplitLayout>>) {
     let scale = menu.map_or_else(|| crate::interface::menu_scale_of(crate::interface::ui_scale_setting()), |menu| menu.scale());
     crate::menu_scale::publish(scale);
     crate::interface::fix_ui_scale();
+    if let Some(s) = split {
+        let half = s.layout.or(layout.map(|l| *l)).unwrap_or_default().half(s.screen);
+        crate::interface::set_split_ui(Some(crate::interface::split_ui_factors(half)), None);
+    }
 }
 
-/// `1`/`0` (also true/false, on/off, yes/no, any case).
+/// `1`/`0` (also true/false, on/off, yes/no, any case): the parser the launcher reads a switch by
+/// too (`nvf_settings_layout::parse_switch`).
 pub fn parse_switch(v: &str) -> Option<bool> {
-    match v.trim().to_ascii_lowercase().as_str() {
-        "1" | "true" | "on" | "yes" => Some(true),
-        "0" | "false" | "off" | "no" => Some(false),
-        _ => None,
-    }
+    nvf_settings_layout::parse_switch(v)
 }
 
 /// `text` (an INI, or empty) with every row's state, as kept there, in `[Settings]`.
@@ -1130,7 +1330,7 @@ pub fn apply_stored(world: &mut World) {
     world.insert_resource(StartStates(start));
     world.insert_resource(StartChoices(choices));
     let Some(path) = world.get_resource::<SettingsFile>().and_then(|f| f.0.clone()) else { return };
-    let text = match std::fs::read_to_string(&path) {
+    let mut text = match std::fs::read_to_string(&path) {
         Ok(t) => t,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
         Err(e) => {
@@ -1138,6 +1338,9 @@ pub fn apply_stored(world: &mut World) {
             return;
         }
     };
+    if let Some(migrations)=world.get_resource::<IniMigrations>() {
+        for (_,migrate) in &migrations.0 {text=migrate(&text);}
+    }
     // An older row's value as the values of the rows that took over from it (set_older_split).
     let text = world.resource::<Settings>().split_older(&text);
     let list = world.resource::<Settings>().list().to_vec();
@@ -1439,6 +1642,30 @@ mod tests {
 
     fn setting(key: &'static str, group: &'static str) -> Setting {
         Setting { key, group, label: key, note: "", switches: "", get: |w| w.resource::<Lamp>().0, set: |w, on| w.resource_mut::<Lamp>().0 = on, slider: None }
+    }
+
+    /// A made-up load order with a plugin of `nvf_settings_layout::mod_overlap`'s table: one
+    /// line while the overlapping row is on, none once it is off or without a load order (#8682).
+    #[test]
+    fn an_overlapping_mod_is_logged_while_its_feature_is_on() {
+        use crate::script_draw::tests::{record, sub};
+        let plugin = |name: &str| {
+            let hedr = [&1.34f32.to_le_bytes()[..], &0i32.to_le_bytes(), &0x800u32.to_le_bytes()].concat();
+            fnv_esm::Plugin::parse(&record(b"TES4", 0, 0, &[sub(b"HEDR", hedr)]), name.into()).unwrap()
+        };
+        let plugins: &'static [fnv_esm::Plugin] = Box::leak(vec![plugin("MadeUpBase.esm"), plugin("JustAssortedMods.esp")].into_boxed_slice());
+        let lo: &'static fnv_esm::LoadOrder<'static> = Box::leak(Box::new(fnv_esm::LoadOrder::new(plugins).unwrap()));
+        let play = crate::script_draw::tests::play_over(&[]);
+        let mut app = App::new();
+        app.insert_resource(Lamp(true));
+        add_setting(&mut app, setting("quick-loot", "Test"));
+        assert!(mod_overlap_lines(app.world()).is_empty(), "no load order, no line");
+        app.insert_resource(crate::PlayWorld(crate::PlayData { lo, ..play.0 }));
+        let lines = mod_overlap_lines(app.world());
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].starts_with("mod overlap (jlm-quick-loot): JustAssortedMods.esp is enabled"), "{}", lines[0]);
+        app.world_mut().resource_mut::<Lamp>().0 = false;
+        assert!(mod_overlap_lines(app.world()).is_empty(), "the player has picked the mod");
     }
 
     #[derive(Resource)]
@@ -1851,6 +2078,35 @@ reach=0.5
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Issue #6632: what the player types into a slider's row, fitted to its range and steps.
+    #[test]
+    fn a_typed_value_is_held_to_the_sliders_range_and_steps() {
+        let same = |t: &str| t.to_string();
+        // A percentage from 10% in steps of 5%.
+        let pct = Slider { get: |_| 0.0, set: |_, _| {}, min: 0.1, step: 0.05, shown: None };
+        assert_eq!(typed_slider(&pct, "75", same), Some(0.75));
+        assert_eq!(typed_slider(&pct, "75%", same), Some(0.75));
+        assert_eq!(typed_slider(&pct, "72", same), Some(0.7), "onto the nearest step");
+        assert_eq!(typed_slider(&pct, "3", same), Some(0.1), "under the least: the least");
+        assert_eq!(typed_slider(&pct, "250", same), Some(1.0), "over the most: the most");
+        assert_eq!((typed_slider(&pct, "", same), typed_slider(&pct, "loud", same), typed_slider(&pct, "-", same)), (None, None, None));
+        // Degrees of its own: 60 to 120 every 5, kept as a part.
+        let fov = Slider { get: |_| 0.0, set: |_, _| {}, min: 0.0, step: 1.0 / 12.0, shown: Some(|v| format!("{:.0}°", 60.0 + v * 60.0)) };
+        assert_eq!(typed_slider(&fov, "90", same), Some(fov.fit(0.5)));
+        assert_eq!(typed_slider(&fov, "118", same), Some(1.0));
+        assert_eq!(typed_slider(&fov, "10", same), Some(0.0));
+        // A word step, in English or as the page draws it in the language shown.
+        let lock = Slider { get: |_| 0.0, set: |_, _| {}, min: 0.0, step: 0.05, shown: Some(|v| if v <= 0.0 { "Off".to_string() } else { format!("{:.0}%", v * 100.0) }) };
+        let german = |t: &str| if t == "Off" { "Aus".to_string() } else { t.to_string() };
+        assert_eq!(typed_slider(&lock, "off", german), Some(0.0));
+        assert_eq!(typed_slider(&lock, "AUS", german), Some(0.0));
+        assert_eq!(typed_slider(&lock, "33", german), Some(0.35));
+        // Every value a slider reaches, once each.
+        assert_eq!(slider_positions(&pct).len(), 19);
+        assert_eq!((slider_positions(&pct)[0], *slider_positions(&pct).last().unwrap()), (0.1, 1.0));
+        assert_eq!(slider_positions(&fov).len(), 13);
+    }
+
     #[test]
     fn a_choice_is_a_slider_whose_steps_are_the_choices_and_survives_the_ini() {
         let shown: fn(f32) -> String = |v| ["off", "low", "high"][choice_index(v, 3)].to_string();
@@ -2162,6 +2418,37 @@ size=1920x1080;kept
         let ini = std::fs::read_to_string(&path).unwrap();
         assert!(ini.contains("first=x") && ini.contains("second=y"), "both stored values written: {ini}");
         assert_eq!(pair(&start(&ini, false)), ("x".into(), "y".into()), "and loaded again");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A run without the settings page (nvforever's benchmark with stored settings) reads
+    /// the INI once and then has none: a later change through the registry changes the row
+    /// but leaves the file as it was.
+    #[test]
+    fn rows_only_reads_the_ini_once_and_never_writes_it() {
+        let dir = std::env::temp_dir().join(format!("nvf-settings-rows-only-{}", std::process::id()));
+        let path = dir.join("NVForever.ini");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let text = "[Settings]
+lamp=0
+reach=0.5
+";
+        std::fs::write(&path, text).unwrap();
+        let mut app = App::new();
+        app.insert_resource(Lamp(true)).insert_resource(Reach(1.0));
+        add_setting(&mut app, setting("lamp", "Test"));
+        add_setting(&mut app, slider("reach"));
+        setup_rows_only(&mut app, SettingsFile(Some(path.clone())));
+        app.update();
+        assert!(!app.world().resource::<Lamp>().0, "the stored state applied");
+        assert!(app.world().resource::<SettingsFile>().0.is_none(), "the file is let go after the read");
+        assert_eq!(texts_now(app.world()), [("lamp", "0".to_string()), ("reach", "0.50".to_string())]);
+        assert_eq!(flip(app.world_mut(), 0), Some(true));
+        step_slider(app.world_mut(), 1, 1);
+        app.update();
+        assert!(app.world().resource::<Lamp>().0, "the row itself still changes");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text, "nothing is written");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

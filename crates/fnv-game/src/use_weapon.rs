@@ -21,14 +21,19 @@
 //!   fight).
 //! - **The package** [documented: xEdit PACK PKW3 field names; the meanings below are
 //!   our reading of them]: location 1 is where to stand, target 1 the weapon (a weapon
-//!   form, or an object type: then what the actor holds), target 2 whom to shoot. Fire
+//!   form, or an object type: 21 unarmed, 22 melee [hypothesis: #3668, from
+//!   Fallout3.esm and FalloutNV.esm package names]; 23 ("Weapons: None") and others stay
+//!   on whatever the actor holds until confirmed in the original), target 2
+//!   whom to shoot. Fire
 //!   count "Number of Bursts" fires that many volleys, "Repeat Fire" goes on for as
 //!   long as the package runs; each volley is a random number of shots between Shots
 //!   Per Volley min and max, and between volleys "Volley Fire" waits a random time
 //!   between Pause Between Volleys min and max while "Auto Fire" goes straight on
 //!   [hypothesis]. Spent, the package's goal is met (its end script runs) and the actor
 //!   stays in it until it chooses again [design, as a Dialogue package that has
-//!   talked]. A package's use waits while the actor is in combat, as other package
+//!   talked]; a list package aimed at an object (a practice target), chosen again, then
+//!   begins afresh and fires another round ([`Game::use_weapon_fires_again`], #5449)
+//!   [hypothesis]. A package's use waits while the actor is in combat, as other package
 //!   doings do [design]; with the package flag Continue During Combat its other doings
 //!   go on in combat (`Game::continues_during_combat`), and so does its fire, at the
 //!   package's own target from its stand ("Actor will continue to fire and stand at the
@@ -41,7 +46,16 @@
 //!   walk to its stand goes on in combat all the same, so this is not the ordinary combat
 //!   movement (docs/design/use-weapon.md §3).
 //! - **Weapon**: the function equips the named weapon when the actor carries it; the
-//!   page's "or grab one if one was nearby" is not built [design].
+//!   page's "or grab one if one was nearby" is not built [design]. A package's weapon
+//!   type the held weapon is not of has the actor take up what the engine's shooter
+//!   picks ([`Game::arm_for_weapon_use`]): the fists in place of a held grenade for an
+//!   unarmed package, a carried melee weapon for a melee one; the weapon it put away is
+//!   held again when the use ends ([`Game::drop_weapon_use`], a new use, a script's
+//!   use spent); a package's named weapon is taken up so too when the actor carries it
+//!   [design, #8274: the Misfits' practice grenades] [design, #3668: the Citadel initiates of TTW, given a frag grenade by
+//!   their script, stood holding it in their boxing ring once the grenade was no longer
+//!   thrown; the wiki's "equips it" for a Weapons: Melee package backs the melee case
+//!   only].
 //! - **Melee** (docs/design/use-weapon.md §3.1): with a melee weapon, fists or a
 //!   creature's own attack, each "shot" is a blow. Once in place, a script's use closes
 //!   in on its target within the reach the engine sets ([`WeaponUse::reach`]) and swings
@@ -63,14 +77,30 @@ pub enum Source {
     Package(FormId),
 }
 
+/// Weapon class requested by a Use Weapon package's target 1 object type
+/// ([hypothesis: #3668, from the Fallout3.esm and FalloutNV.esm package names; xEdit's
+/// `wbObjectTypeEnum` labels 21-23 differently — `package::object_type_name` keeps
+/// xEdit's labels and object type 23 ("Weapons: None", used by 32 of 52 vanilla Use
+/// Weapon packages) stays unmapped until confirmed in the original]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub enum WeaponType {
+    /// Object type 21 (e.g. `CitInitiatePracticeMeleeB0x24`, `LittleBusterUnarmedPractice8x4`): fists or an unarmed weapon.
+    Unarmed,
+    /// Object type 22 (e.g. `FortLegionarySparringPackage`, `VRRCInitiation1PACKAGE`): a carried melee weapon.
+    Melee,
+}
+
 /// One actor's weapon use (module notes).
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct WeaponUse {
     pub source: Source,
     /// A number of its own, so that a use given again is seen as new.
     pub seq: u64,
-    /// The weapon to use (a base form); `None`: the one it holds.
+    /// The weapon to use (a base form); `None`: chosen by [`Self::weapon_type`] or the one it holds.
     pub weapon: Option<FormId>,
+    /// Weapon class from a Use Weapon package's target 1 object type (21/22); `None`:
+    /// use [`Self::weapon`] or whatever the actor holds (including type 23 until confirmed).
+    pub weapon_type: Option<WeaponType>,
     /// Where to stand (a reference); `None`: where the package's location says, or
     /// where it is.
     pub stand: Option<FormId>,
@@ -111,6 +141,10 @@ pub struct WeaponUse {
     /// at the start of each of its frames, on a new use and at its end; read only while
     /// the actor is in Combat, so one left set as it leaves Combat means nothing [design].
     pub taken: bool,
+    /// What [`Game::arm_for_weapon_use`] changed for this use: the weapon it put away and
+    /// the one it took up (`None`: the fists); the first is held again when the use ends
+    /// while the actor still holds the second.
+    pub set_aside: Option<(FormId, Option<FormId>)>,
 }
 
 /// How near the "target should be here" reference the target has to be, game units
@@ -136,6 +170,7 @@ impl WeaponUse {
             source: Source::Script,
             seq: 0,
             weapon,
+            weapon_type: None,
             stand,
             target,
             target_here,
@@ -154,6 +189,7 @@ impl WeaponUse {
             done: shots == 0,
             reach: None,
             taken: false,
+            set_aside: None,
         }
     }
 
@@ -196,22 +232,68 @@ impl Game<'_> {
         w.seq = self.weapon_use_seq;
         // A new use is the shooter's until the fight says otherwise.
         w.taken = false;
-        self.weapon_uses.insert(actor, w);
+        w.set_aside = None;
+        if let Some(old) = self.weapon_uses.insert(actor, w) {
+            self.give_back_set_aside(actor, &old);
+        }
+    }
+
+    /// `actor` takes up `weapon` (`None`: its fists) for its weapon use in place of the
+    /// weapon it has equipped (module notes, Weapon). Returns whether its equipment
+    /// changed; the weapon put away is kept on the use ([`WeaponUse::set_aside`]) to be
+    /// held again when the use ends.
+    pub fn arm_for_weapon_use(&mut self, actor: FormId, weapon: Option<FormId>) -> bool {
+        if !self.weapon_uses.contains_key(&actor) {
+            return false;
+        }
+        let held = self.weapon_equipped(actor);
+        if held == weapon {
+            return false;
+        }
+        let changed = match weapon {
+            Some(w) => self.world.equip(actor, w).is_ok(),
+            None => held.is_some_and(|h| self.world.unequip(actor, h).unwrap_or(false)),
+        };
+        if !changed {
+            return false;
+        }
+        if let Some(u) = self.weapon_uses.get_mut(&actor) {
+            // A second change keeps the weapon the actor first held.
+            let first = u.set_aside.map(|(put, _)| put).or(held);
+            u.set_aside = first.map(|put| (put, weapon));
+        }
+        true
+    }
+
+    /// The weapon `old`'s use put away is held again, while the actor is alive, still
+    /// carries it and holds what the use had it take up.
+    fn give_back_set_aside(&mut self, actor: FormId, old: &WeaponUse) {
+        let Some((put, took)) = old.set_aside else { return };
+        if self.extra.get(&actor).is_some_and(|e| e.dead) || self.weapon_equipped(actor) != took {
+            return;
+        }
+        let carried = self.world.get(actor).ok().and_then(|s| s.inventory.as_ref()).is_some_and(|i| i.count(put) > 0);
+        if carried && self.world.equip(actor, put).is_ok() {
+            tracing::info!("use weapon: {} {actor} holds its {} again, its use over", self.data.name(actor), self.data.name(put));
+        }
     }
 
     /// The weapon use of an actor's Use Weapon package `package` (module notes); `None`
     /// when it names nobody to shoot.
     pub fn package_weapon_use(&self, actor: FormId, package: FormId) -> Option<WeaponUse> {
         let def = self.package_def(&package).filter(|d| d.ty == PackageType::UseWeapon)?;
-        let linked = || self.world.placed.get(actor).and_then(|r| r.linked);
+        // SetLinkedReference's link first, as for the package's other targets (#7058).
+        let linked = || self.linked_ref(actor);
         let target = match def.target2.map(|t| t.kind) {
             Some(TargetKind::Reference(Some(r))) => r,
             Some(TargetKind::LinkedReference) => linked()?,
             _ => return None,
         };
-        let weapon = match def.target.map(|t| t.kind) {
-            Some(TargetKind::ObjectId(Some(w))) if self.data.sig(w).as_ref() == Some(b"WEAP") => Some(w),
-            _ => None,
+        let (weapon, weapon_type) = match def.target.map(|t| t.kind) {
+            Some(TargetKind::ObjectId(Some(w))) if self.data.sig(w).as_ref() == Some(b"WEAP") => (Some(w), None),
+            Some(TargetKind::ObjectType(21)) => (None, Some(WeaponType::Unarmed)),
+            Some(TargetKind::ObjectType(22)) => (None, Some(WeaponType::Melee)),
+            _ => (None, None),
         };
         let p = def.use_weapon.unwrap_or_default();
         let lo = u32::from(p.shots_per_volley[0]).max(1);
@@ -219,6 +301,7 @@ impl Game<'_> {
             source: Source::Package(package),
             seq: 0,
             weapon,
+            weapon_type,
             stand: None,
             target,
             target_here: None,
@@ -237,7 +320,36 @@ impl Game<'_> {
             done: false,
             reach: None,
             taken: false,
+            set_aside: None,
         })
+    }
+
+    /// Whether `package`, `actor`'s current Use Weapon package from its list, chosen again
+    /// once its volleys are spent, begins afresh and fires again (module notes, The
+    /// package; [`Game::set_package`]): its goal is met, it is not the actor's script
+    /// package (AddScriptPackage lets those go: `Game::select_package`), not Once Per
+    /// Day (the choice leaves that one out for the day, or keeps it done), and its target
+    /// is an object that is there (a practice target or a marker), not an actor [design:
+    /// the staged shots and scripted kills of the masters aim at actors and run end
+    /// scripts that move a scene on, which must not run again at each choice; a target
+    /// gone ends the use for good] [hypothesis, #5449: the owner saw TTW's Citadel
+    /// initiates not shoot at their targets; on `CitInitiatePracticeRifleBASE` (Number of
+    /// Bursts 3) our run logged its 3 volleys in the first seconds, after which the
+    /// package stayed done for the rest of its hours. A practice range is read as rounds
+    /// of fire the package goes back to; the original's interval between rounds is not
+    /// observed, here it is the next periodic choice (`GameConfig::package_interval`)].
+    pub fn use_weapon_fires_again(&self, actor: FormId, package: FormId) -> bool {
+        let Some(e) = self.extra.get(&actor) else { return false };
+        if e.current_package != Some(package) || !e.package_goal_met || e.script_package == Some(package) {
+            return false;
+        }
+        let Some(def) = self.package_def(&package).filter(|d| d.ty == PackageType::UseWeapon) else { return false };
+        if def.has(flags::ONCE_PER_DAY) {
+            return false;
+        }
+        let Some(target) = self.package_weapon_use(actor, package).map(|w| w.target) else { return false };
+        let actor_target = target == FormId::PLAYER_REF || crate::functions::base_of(self, target).is_some_and(|b| crate::ai::is_actor_base(self.world.forms, b));
+        !actor_target && self.present(target)
     }
 
     /// An actor's weapon use, while it has one.
@@ -265,6 +377,14 @@ impl Game<'_> {
         }
     }
 
+    /// The actor is no longer where its weapon use wants it (put elsewhere, it walks to
+    /// its stand again, #7057): it holds its shots until it is there.
+    pub fn weapon_use_out_of_place(&mut self, actor: FormId) {
+        if let Some(w) = self.weapon_uses.get_mut(&actor) {
+            w.in_place = false;
+        }
+    }
+
     /// The fight took `actor`'s weapon use over this frame ([`WeaponUse::taken`]).
     pub fn weapon_use_taken(&mut self, actor: FormId) {
         if let Some(w) = self.weapon_uses.get_mut(&actor) {
@@ -289,7 +409,9 @@ impl Game<'_> {
         w.taken = false;
         match w.source {
             Source::Script => {
-                self.weapon_uses.remove(&actor);
+                if let Some(old) = self.weapon_uses.remove(&actor) {
+                    self.give_back_set_aside(actor, &old);
+                }
             }
             Source::Package(p) => {
                 if self.extra.get(&actor).and_then(|e| e.current_package) == Some(p) {
@@ -299,9 +421,11 @@ impl Game<'_> {
         }
     }
 
-    /// The actor's weapon use is let go, whatever it was doing (ResetAI, death).
+    /// The actor's weapon use is let go, whatever it was doing (ResetAI, death, Disable).
     pub fn drop_weapon_use(&mut self, actor: FormId) {
-        self.weapon_uses.remove(&actor);
+        if let Some(old) = self.weapon_uses.remove(&actor) {
+            self.give_back_set_aside(actor, &old);
+        }
     }
 }
 
@@ -318,6 +442,7 @@ pub fn use_weapon(g: &mut Game, ctx: &crate::functions::Ctx, a: &crate::function
     // The weapon in hand, when it carries one.
     let inventory = |g: &mut Game| g.world.get(actor).ok().and_then(|s| s.inventory.as_ref()).map(|i| (weapon.is_some_and(|w| i.count(w) > 0), weapon.is_some_and(|w| i.equipped().contains(&w))));
     if let (Some(w), Some((true, false))) = (weapon, inventory(g)) {
+        g.itr_before_weapon_equip(actor, w, fnv_sim::inventory::Pick::ANY, false);
         let _ = g.world.equip(actor, w);
     }
     let use_ = WeaponUse::of_script(weapon, stand, target, shots, flag(4, true), flag(5, true), flag(6, false), flag(7, false), target_here);

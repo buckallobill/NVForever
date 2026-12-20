@@ -63,6 +63,11 @@ pub(crate) fn lent() -> Option<*const Cast<'static>> {
     CASTER.with(|c| c.get())
 }
 
+/// Whether a physics caster is currently lent on this thread.
+pub fn has_caster() -> bool {
+    lent().is_some()
+}
+
 /// Run `body` with `p` (from [`lent`] or [`with_caster`]) answering [`cast`] on this
 /// thread, the one before put back when it returns or unwinds.
 ///

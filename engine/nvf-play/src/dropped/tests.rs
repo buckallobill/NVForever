@@ -53,6 +53,26 @@ fn with_flags(s: &RefState, enabled: bool, deleted: bool) -> RefState {
 }
 
 #[test]
+fn zero_esp_created_props_follow_render_and_physics_residency() {
+    use fnv_codemod::phase3b::{CODEMOD_INTERIOR_CELL_FORM_BASE as FIRST, CODEMOD_INTERIOR_CELL_FORM_END as END};
+
+    let ix = index();
+    for id in [FIRST, END - 1] {
+        let prop = state(Some(id), [1.0, 2.0, 3.0]);
+        let wanted = Placed::wanted(&ix, [(FormId(DROPPED), &prop)].into_iter());
+        let loaded = |cell| cell == RenderCell::Interior(id);
+        assert_eq!(plan(&wanted, &BTreeMap::new(), loaded).spawn, [DROPPED]);
+        assert_eq!(plan(&wanted, &wanted, |_| false).despawn, [DROPPED]);
+        assert_eq!(phys_cell(&ix, WORLD, Space::Interior(id), &prop), Some(PhysCell::Interior(id)));
+        assert_eq!(phys_cell(&ix, WORLD, Space::Interior(CELL_INT), &prop), None);
+        assert_eq!(phys_cell(&ix, WORLD, Space::Exterior, &prop), None);
+    }
+    for id in [FIRST - 1, END] {
+        assert_eq!(render_cell(&ix, &state(Some(id), [0.0; 3])), None);
+    }
+}
+
+#[test]
 fn cells_of_a_created_reference() {
     let ix = index();
     // Outdoors: the grid square containing it, whatever cell the drop recorded.
@@ -172,6 +192,20 @@ fn the_body_pose_gives_back_the_reference_pose() {
     assert!(max_diff(&ref_rotation(ref_angles(&rot)), &pose.rotation) < 1e-5);
 }
 
+#[test]
+fn the_reference_pose_gives_back_the_body_pose() {
+    let mut w = PhysWorld::new(PhysParams::default());
+    let pose = RefPose { form_id: DROPPED, position: [10.0, 20.0, 30.0], rotation: ref_rotation([0.3, -0.2, 1.0]), scale: 1.5 };
+    let local = Iso { translation: [1.0, 2.0, 3.0], rotation: axis(2, 0.5) };
+    w.add_ref(&pose, &[object(Motion::Static, 2.0, local)]);
+    let b = w.ref_bodies(DROPPED)[0];
+    let (t, r) = body_pose_from_ref(pose.position, &pose.rotation, &local, pose.scale);
+    for i in 0..3 {
+        assert!((t[i] - b.translation[i]).abs() < 1e-3, "{t:?} {b:?}");
+    }
+    assert!(max_diff(&r, &b.rotation) < 1e-5);
+}
+
 /// A world holding one created reference (as a snapshot would restore it).
 fn world_with(s: RefState) -> World<'static> {
     let forms: &'static FormStore = Box::leak(Box::default());
@@ -247,6 +281,45 @@ fn a_body_that_moves_into_the_next_square_changes_cell() {
     phys.world.step();
     assert_eq!(phys.settle_created(&ix, WORLD, &mut sim), vec![DROPPED]);
     assert_eq!(sim.peek(FormId(DROPPED)).unwrap().cell, Some(FormId(CELL_10)));
+}
+
+/// A drop put into a wall is pulled back in front of it, towards where it was dropped
+/// from; one with a free way stays, and a drop that moved forgets where it came from (#6804).
+#[test]
+fn a_drop_put_into_a_wall_is_pulled_back_in_front_of_it() {
+    let ix = index();
+    // A wall whose near face is at y 150 (a box 20 thick round y 160).
+    let mut phys = PhysState::default();
+    let wall = RefPose { form_id: 0x500, position: [100.0, 160.0, 40.0], rotation: ref_rotation([0.0; 3]), scale: 1.0 };
+    phys.world.add_ref(&wall, &[object(Motion::Static, 10.0, Iso::IDENTITY)]);
+    let from = [100.0, 100.0, 40.0];
+    // Put 55 ahead, inside the wall: its box (half 3) ends 2 short of the face.
+    let pose = RefPose { form_id: DROPPED, position: [100.0, 155.0, 40.0], rotation: ref_rotation([0.0; 3]), scale: 1.0 };
+    phys.world.add_ref(&pose, &[object(Motion::Dynamic, 3.0, Iso::IDENTITY)]);
+    assert!(phys.pull_back_from_wall(DROPPED, from));
+    let c = phys.world.ref_collision_middle(DROPPED).unwrap();
+    assert!((c[1] - (150.0 - crate::phys::DROP_WALL_CLEARANCE - 3.0)).abs() < 0.1, "{c:?}");
+    assert!((c[0] - 100.0).abs() < 1e-3 && (c[2] - 40.0).abs() < 1e-3, "{c:?}");
+    // In front of the wall with room to spare: left where it is.
+    assert!(!phys.pull_back_from_wall(DROPPED, from));
+    phys.world.remove_ref(DROPPED);
+    let free = RefPose { position: [100.0, 130.0, 40.0], ..pose };
+    phys.world.add_ref(&free, &[object(Motion::Dynamic, 3.0, Iso::IDENTITY)]);
+    assert!(!phys.pull_back_from_wall(DROPPED, from));
+    // Beyond the wall: back in front of it.
+    phys.world.remove_ref(DROPPED);
+    let beyond = RefPose { position: [100.0, 200.0, 40.0], ..pose };
+    phys.world.add_ref(&beyond, &[object(Motion::Dynamic, 3.0, Iso::IDENTITY)]);
+    assert!(phys.pull_back_from_wall(DROPPED, from));
+    assert!(phys.world.ref_collision_middle(DROPPED).unwrap()[1] < 150.0);
+    // Written back once physics moves it, it forgets where it was dropped from.
+    let mut s = state(Some(CELL_00), beyond.position);
+    s.dropped_from = Some(from);
+    let mut sim = world_with(s);
+    phys.created.insert(DROPPED, CreatedBody { local: Some(Iso::IDENTITY), dynamic: true, start: beyond.position, added_at: 0.0, settled: false, marks: 0, rested_at: None, sank: false });
+    phys.world.step();
+    assert_eq!(phys.settle_created(&ix, WORLD, &mut sim), vec![DROPPED]);
+    assert_eq!(sim.peek(FormId(DROPPED)).unwrap().dropped_from, None);
 }
 
 #[test]
@@ -362,10 +435,14 @@ fn temporary_scene_models_resolve_overrides_and_inherited_paths_consistently() {
         top(b"STAT", &[record(b"STAT", 0, 0xD10, &[string(b"MODL", "owned\\original.nif")]), record(b"STAT", 0, 0xD11, &[string(b"MODL", "owned\\tree.spt")])].concat()),
         top(b"PROJ", &record(b"PROJ", 0, 0xD20, &[string(b"MODL", "owned\\projectile.nif")])),
         top(b"MSTT", &record(b"MSTT", 0, 0xD30, &[string(b"MODL", "owned\\movable.nif")])),
+        top(b"MISC", &record(b"MISC", 0, 0xD40, &[
+            string(b"FULL", "Authored Magazine"), string(b"MODL", "owned\\magazine.nif"),
+            sub(b"DATA", [1u32.to_le_bytes(), 0.5f32.to_le_bytes()].concat()),
+        ])),
     ]);
     let mut sim = crate::sim::SimState::new(play.lo, play.schema, play.index);
     let original = FormId(0xD10);
-    assert_eq!(created_model_path(&play, &sim.world, original, 0).as_deref(), Some(r"meshes\owned\original.nif"));
+    assert_eq!(created_model_path(&play, &sim.world, original, None, 0).as_deref(), Some(r"meshes\owned\original.nif"));
     let cases = [
         // Isolate the reviewed original-SPT/replacement-NIF selector case first.
         (0xD11, Some("owned/replacement.nif"), Some(r"meshes\owned\replacement.nif"), true),
@@ -377,13 +454,180 @@ fn temporary_scene_models_resolve_overrides_and_inherited_paths_consistently() {
         (0xD11, None, None, false),
         (0xD20, Some("owned/projectile-visual.nif"), Some(r"meshes\owned\projectile-visual.nif"), true),
         (0xD30, None, Some(r"meshes\owned\movable.nif"), true),
+        (0xD40, None, Some(r"meshes\owned\magazine.nif"), true),
+        (0xD40, Some("owned/replacement-magazine.nif"), Some(r"meshes\owned\replacement-magazine.nif"), true),
+        (0xD40, Some("markers/own.nif"), None, false),
     ];
     for (i, (base, path, expected, drawn)) in cases.into_iter().enumerate() {
         let original = FormId(base);
         let alias = FormId(0xFF00_F000 + i as u32);
         let placed = sim.world.place_temporary_scene_base(alias, TemporarySceneBase { original, model_override: path.map(str::to_string) }, None, [0.0; 3], [0.0; 3], 1).unwrap();
         assert_eq!(sim.world.peek(placed).unwrap().base, alias);
-        assert_eq!(created_model_path(&play, &sim.world, alias, 0).as_deref(), expected);
-        assert_eq!(created_draws_model(&play, &sim.world, alias, 0), drawn);
+        assert_eq!(created_model_path(&play, &sim.world, alias, Some(placed), 0).as_deref(), expected);
+        assert_eq!(created_draws_model(&play, &sim.world, alias, Some(placed), 0), drawn);
+        if base == 0xD40 {
+            // With no asset data, add_created can distinguish an admitted path
+            // awaiting collision from a path rejected before loading.
+            let mut physics = crate::phys::PhysState::default();
+            let ctx = crate::phys::LoadCtx { d: &play, sim: &sim, data: None };
+            assert!(!physics.add_created(&ctx, placed.0));
+            let count = if drawn { "awaiting_collision" } else { "created_no_model" };
+            assert_eq!(physics.stats.counts.get(count), Some(&1));
+        }
+        if base == 0xD40 && drawn {
+            assert_eq!(
+                crate::activate::describe(&sim, play.index, placed.0),
+                Some(("Authored Magazine".into(), crate::activate::outcome::Action::Take { count: 1 })),
+            );
+        }
     }
+}
+
+/// One clone placed twice with a model change between (#9132, B42 Loot's hand item):
+/// each reference draws, and collides with, the model it was placed with.
+#[test]
+fn a_clone_placed_again_after_a_model_change_draws_each_placement_s_own_model() {
+    use crate::script_draw::tests::{play_over, record, sub, top};
+    use fnv_sim::world::TemporarySceneBase;
+    let string = |sig: &[u8; 4], s: &str| sub(sig, [s.as_bytes(), &[0]].concat());
+    let play = play_over(&[top(b"PROJ", &[record(b"PROJ", 0, 0xD20, &[string(b"MODL", "owned\\projectile.nif")]), record(b"PROJ", 0, 0xD21, &[string(b"MODL", "owned\\other.nif")])].concat())]);
+    let mut sim = crate::sim::SimState::new(play.lo, play.schema, play.index);
+    let (alias, original) = (FormId(0xFF00_F100), FormId(0xD20));
+    let place = |sim: &mut crate::sim::SimState, path: &str| {
+        sim.world.place_temporary_scene_base(alias, TemporarySceneBase { original, model_override: Some(path.into()) }, None, [0.0; 3], [0.0; 3], 1).unwrap()
+    };
+    let first = place(&mut sim, "owned/book.nif");
+    let second = place(&mut sim, "owned/grenade.nif");
+    assert_eq!(created_model_path(&play, &sim.world, alias, Some(first), 0).as_deref(), Some(r"meshes\owned\book.nif"));
+    assert_eq!(created_model_path(&play, &sim.world, alias, Some(second), 0).as_deref(), Some(r"meshes\owned\grenade.nif"));
+    assert_eq!(created_model_path(&play, &sim.world, alias, None, 0).as_deref(), Some(r"meshes\owned\grenade.nif"), "the next placement's model");
+    assert!(created_draws_model(&play, &sim.world, alias, Some(first), 0) && created_draws_model(&play, &sim.world, alias, Some(second), 0));
+    // Another original under the same alias is still refused.
+    assert!(sim.world.place_temporary_scene_base(alias, TemporarySceneBase { original: FormId(0xD21), model_override: None }, None, [0.0; 3], [0.0; 3], 1).is_err());
+}
+
+#[test]
+fn pending_spawn_keeps_dropped_sync_cache_open_until_model_loads() {
+    let key_before_spawn = DroppedSyncKey { epoch: 1, non_actor_gen: 7, cell_count: 1, cell_sig: 0x1234, drawn_len: 0 };
+    // Model still loading or missing during spawn: cache must stay None so the next frame retries.
+    let last_sync = next_sync_key(true, key_before_spawn);
+    assert_eq!(last_sync, None);
+    assert_ne!(last_sync, Some(key_before_spawn));
+
+    // Once the model becomes available and spawns (drawn_len increments, pending_spawn = false),
+    // the key is recorded and subsequent unchanged frames hit the cache.
+    let key_after_spawn = DroppedSyncKey { drawn_len: 1, ..key_before_spawn };
+    let cached = next_sync_key(false, key_after_spawn);
+    assert_eq!(cached, Some(key_after_spawn));
+}
+
+#[test]
+fn ash_and_goo_piles_are_static_whatever_their_model_says() {
+    for pile in ["DefaultAshPile1", "DefaultAshPile2", "defaultgoopile01", "DEFAULTASHPILE3"] {
+        assert!(is_static_pile(Some(pile)), "{pile}");
+    }
+    for other in ["Ash", "AshPileClutter", "BottleCap", ""] {
+        assert!(!is_static_pile(Some(other)), "{other}");
+    }
+    assert!(!is_static_pile(None));
+}
+
+/// The up axis of a reference at angles `rot`.
+fn up_of(rot: [f32; 3]) -> [f32; 3] {
+    let m = ref_rotation(rot);
+    [m[2], m[5], m[8]]
+}
+
+/// A pile is tilted so its up axis is the ground's normal, at most `PILE_MOST_TILT`, and
+/// keeps its heading; level ground leaves it as it was made (#7150).
+#[test]
+fn a_pile_tilts_to_the_ground_it_lies_on() {
+    use crate::phys::{pile_tilt, PILE_MOST_TILT};
+    let made = [0.0, 0.0, 1.2];
+    assert_eq!(pile_tilt(made, [0.0, 0.0, 1.0]), made);
+    assert_eq!(pile_tilt(made, [0.0, 0.0, 0.0]), made);
+    assert_eq!(pile_tilt(made, [0.3, 0.0, -0.9]), made);
+    // 20 degrees, sloping down towards -x and -y.
+    let a = 20f32.to_radians();
+    let n = [a.sin() * 0.6, a.sin() * 0.8, a.cos()];
+    let up = up_of(pile_tilt(made, n));
+    for i in 0..3 {
+        assert!((up[i] - n[i]).abs() < 1e-4, "{up:?} {n:?}");
+    }
+    // Its forward axis, seen from above, still points the way it was made.
+    let (m0, m1) = (ref_rotation(made), ref_rotation(pile_tilt(made, n)));
+    let (f0, f1) = ([m0[1], m0[4]], [m1[1], m1[4]]);
+    let cross = f0[0] * f1[1] - f0[1] * f1[0];
+    assert!(cross.abs() < 0.05, "heading kept: {f0:?} {f1:?}");
+    // A near wall under its middle tilts it only `PILE_MOST_TILT`.
+    let up = up_of(pile_tilt(made, [0.98, 0.0, 0.2]));
+    assert!((up[2].acos() - PILE_MOST_TILT).abs() < 1e-4, "{up:?}");
+    assert!(up[0] > 0.0 && up[1].abs() < 1e-4, "{up:?}");
+}
+
+/// Only a pile's heading counts: tilting a tilted pile to the same ground gives the same
+/// pose, so a grounded pile saved and loaded is not tilted further; a tilted pile on level
+/// ground lies level (#7150).
+#[test]
+fn tilting_a_pile_again_gives_the_same_pose() {
+    use crate::phys::pile_tilt;
+    let same = |a: [f32; 3], b: [f32; 3]| max_diff(&ref_rotation(a), &ref_rotation(b)) < 1e-4;
+    let a = 20f32.to_radians();
+    for n in [[a.sin() * 0.6, a.sin() * 0.8, a.cos()], [0.98, 0.0, 0.2], [0.0, -0.3, 0.95]] {
+        for made in [[0.0, 0.0, 1.2], [0.0, 0.0, -2.9], [0.2, -0.1, 0.4]] {
+            let once = pile_tilt(made, n);
+            let twice = pile_tilt(once, n);
+            assert!(same(once, twice), "{made:?} on {n:?}: {once:?} then {twice:?}");
+            assert!(same(pile_tilt(twice, n), once));
+        }
+    }
+    // Made leaning, on level ground: level, its heading kept.
+    let level = pile_tilt([0.2, -0.1, 0.4], [0.0, 0.0, 1.0]);
+    let up = up_of(level);
+    assert!(up[2] > 1.0 - 1e-5, "{up:?}");
+    let (m0, m1) = (ref_rotation([0.2, -0.1, 0.4]), ref_rotation(level));
+    let (f0, f1) = ([m0[1], m0[4]], [m1[1], m1[4]]);
+    assert!((f0[0] * f1[1] - f0[1] * f1[0]).abs() < 0.05 && f0[0] * f1[0] + f0[1] * f1[1] > 0.0, "heading kept: {f0:?} {f1:?}");
+}
+
+/// An ash or goo pile is put on the ground under it, on the bare surface and tilted to
+/// it, and given back to the simulation; with nothing under it, it stays (#7150).
+#[test]
+fn a_pile_is_put_on_the_ground_under_it() {
+    use crate::phys::{PILE_GROUND_BELOW, PILE_MOST_TILT};
+    let mut phys = PhysState::default();
+    // A slab 100 thick, its middle at (100, 100, 0), tilted: its top a slope through (100, 100, 50 / cos).
+    let slab_rot = [0.25, -0.1, 0.0];
+    let slab = RefPose { form_id: 0x500, position: [100.0, 100.0, 0.0], rotation: ref_rotation(slab_rot), scale: 1.0 };
+    phys.world.add_ref(&slab, &[object(Motion::Static, 50.0, Iso::IDENTITY)]);
+    phys.world.update_queries();
+    let n = up_of(slab_rot);
+    let top = 50.0 / n[2];
+    // Made in the air above the slope, and made with its feet a little into it.
+    for z in [top + 40.0, top - 5.0] {
+        let (pos, rot) = phys.pile_on_ground(DROPPED, [100.0, 100.0, z], [0.0, 0.0, 0.7]).expect("ground under it");
+        assert!((pos[2] - top).abs() < 0.05 && pos[0] == 100.0 && pos[1] == 100.0, "{pos:?}, the top at {top}");
+        let up = up_of(rot);
+        assert!(n[2].acos() < PILE_MOST_TILT);
+        for i in 0..3 {
+            assert!((up[i] - n[i]).abs() < 1e-3, "{up:?} {n:?}");
+        }
+    }
+    // Nothing under it within reach: none.
+    assert_eq!(phys.pile_on_ground(DROPPED, [100.0, 100.0, top + PILE_GROUND_BELOW + 50.0], [0.0; 3]), None);
+    assert_eq!(phys.pile_on_ground(DROPPED, [5000.0, 100.0, 0.0], [0.0; 3]), None);
+    // Grounded again (a save loaded: a new physics state sees the saved pose): the same pose.
+    let (pos, rot) = phys.pile_on_ground(DROPPED, [100.0, 100.0, top + 40.0], [0.0, 0.0, 0.7]).unwrap();
+    let (pos2, rot2) = phys.pile_on_ground(DROPPED, pos, rot).unwrap();
+    assert!((pos2[2] - pos[2]).abs() < 0.05 && pos2[0] == pos[0] && pos2[1] == pos[1], "{pos:?} then {pos2:?}");
+    assert!(max_diff(&ref_rotation(rot), &ref_rotation(rot2)) < 1e-4, "{rot:?} then {rot2:?}");
+    // The simulation takes the place.
+    let mut sim = world_with(state(Some(CELL_00), [100.0, 100.0, top + 40.0]));
+    let (pos, rot) = phys.pile_on_ground(DROPPED, [100.0, 100.0, top + 40.0], [0.0; 3]).unwrap();
+    phys.pile_grounds.push((DROPPED, pos, rot));
+    assert_eq!(phys.write_pile_grounds(&mut sim), vec![DROPPED]);
+    let s = sim.peek(FormId(DROPPED)).unwrap();
+    assert_eq!((s.pos, s.rot), (pos, rot));
+    assert!(phys.pile_grounds.is_empty());
+    assert!(phys.write_pile_grounds(&mut sim).is_empty());
 }

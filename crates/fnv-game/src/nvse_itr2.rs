@@ -38,7 +38,68 @@ pub struct RagdollAsk {
     pub flags: i64,
 }
 
-/// ITR's batch-2 session state (cleared by a load).
+/// A temporary NIF effect at a position and normal in game space.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TempParticleRequest {
+    pub nif_path: String,
+    pub position: [f32; 3],
+    pub normal: [f32; 3],
+    pub scale: f32,
+    pub duration: f32,
+}
+
+// [design, #5737] NVForever's own plain diagnostic wording for a missing or null caller.
+// Only opcode 0x40DE is observed in tools/capture/jip-probes/itr230.steps.json and the
+// Nexus changelog states only "a temporary particle NIF at a world position aligned to a
+// surface normal"; the parameter list (nifPath x y z nx ny nz scale duration [opt]) is
+// [hypothesis] pending a live call probe. Specifically, `scale`, `duration`, and the
+// optional 10th numeric argument (and parameter order) are our own guess ([hypothesis])
+// awaiting a live call probe.
+const TEMP_PARTICLE_CALLER_ERROR: &str = "SpawnTempParticle: missing or null calling reference";
+
+fn spawn_temp_particle(
+    g: &mut Game,
+    caller: Option<FormId>,
+    path: Option<&str>,
+    num: impl Fn(usize) -> Option<f64>,
+) -> Result<bool, String> {
+    let Some(caller) = caller.filter(|caller| caller.0 != 0) else {
+        return Err(TEMP_PARTICLE_CALLER_ERROR.into());
+    };
+    let valid_caller = match g.world.peek(caller) {
+        Some(state) => !state.deleted(),
+        None => caller == FormId::PLAYER_REF || g.world.placed.get(caller).is_some() || g.temp_item(caller).is_some(),
+    };
+    if !valid_caller {
+        return Err(TEMP_PARTICLE_CALLER_ERROR.into());
+    }
+    let Some(path) = path.map(str::trim).filter(|path| !path.is_empty()) else { return Ok(false) };
+    let mut floats = [0.0; 8];
+    for (i, value) in floats.iter_mut().enumerate() {
+        let Some(n) = num(i + 1).map(|n| n as f32).filter(|n| n.is_finite()) else { return Ok(false) };
+        *value = n;
+    }
+    if !path.rsplit_once('.').is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("nif")) || !crate::nvse_anim::file_exists(path) {
+        return Ok(false);
+    }
+    let [x, y, z, nx, ny, nz, scale, duration] = floats;
+    let path = crate::nvse_anim::path_key(path);
+    let nif_path = if path.starts_with("meshes\\") { path } else { format!("meshes\\{path}") };
+    queue(&mut g.other.itr2.temp_particles, TempParticleRequest {
+        nif_path, position: [x, y, z], normal: [nx, ny, nz], scale, duration,
+    });
+    Ok(true)
+}
+
+impl Game<'_> {
+    /// Drain the pending requests once the current world's renderer can consume them.
+    pub fn take_temp_particle_requests(&mut self) -> Vec<TempParticleRequest> {
+        std::mem::take(&mut self.other.itr2.temp_particles)
+    }
+}
+
+/// ITR's batch-2 state. The session keeps pending temporary particle requests.
+/// Loading clears the remaining state.
 #[derive(Debug, Clone, Default)]
 pub struct Itr2State {
     /// AddDialogueTopicEntry's entries (prompt, id) for the dialogue menu now shown.
@@ -66,6 +127,8 @@ pub struct Itr2State {
     pub start_new_game: bool,
     /// ToggleAllPrimitives: primitives and markers shown.
     pub primitives_shown: bool,
+    /// Waiting for the live renderer to consume them.
+    pub(crate) temp_particles: Vec<TempParticleRequest>,
 }
 
 /// AddDialogueTopicEntry's limits [documented: "between 0 and 16777215", "Up to 16"].
@@ -454,11 +517,15 @@ impl Game<'_> {
 
     /// GetPerkEligibility's answer for one perk (module notes, ext-itr.md §11).
     fn eligibility(&mut self, p: FormId, d: &Delta, flags: i64) -> Option<Eligibility> {
-        let def = self.data.perks.get(&p)?;
+        let level = d.level.unwrap_or_else(|| self.player_level());
+        self.eligibility_at_level(p, d, flags, level)
+    }
+
+    fn eligibility_at_level(&mut self, p: FormId, d: &Delta, flags: i64, level: f64) -> Option<Eligibility> {
+        let def = self.perk_def(p)?;
         let (is_trait, hidden, playable, min_level, max) = (def.is_trait, def.hidden, def.playable, def.min_level, def.ranks.max(1));
         let conds = def.conditions.clone().unwrap_or_default();
         let owned = self.perk_rank(p, d);
-        let level = d.level.unwrap_or_else(|| self.player_level());
         let meta = |kind: &'static str, text: &str| Req { kind, function: "PerkData".into(), cmp: "", current: 0.0, required: 0.0, arg_form: Some(p), arg_value: None, text: text.into() };
         let mut blockers = Vec::new();
         let mut scripted = false;
@@ -547,7 +614,7 @@ impl Game<'_> {
                 ("perk", XVal::Ref(p.0)),
                 ("name", XVal::Str(name)),
                 ("ownedRank", XVal::Num(f64::from(e.owned))),
-                ("nextRank", XVal::Num(f64::from((e.owned + 1).min(e.max)))),
+                ("nextRank", XVal::Num(f64::from(e.owned.saturating_add(1).min(e.max)))),
                 ("maxRank", XVal::Num(f64::from(e.max))),
                 ("eligible", yes(e.status == "takeable")),
                 ("status", XVal::Str(e.status.into())),
@@ -557,16 +624,59 @@ impl Game<'_> {
         )
     }
 
+    /// GetEligiblePerksEx flags are independent of GetPerkEligibility flags.
+    fn eligible_perks_ex(&mut self, flags: i64, override_level: f64) -> XVal {
+        const TRAITS: i64 = 4;
+        const MAXED: i64 = 8;
+        const HIDDEN_OR_CHALLENGE: i64 = 16;
+        const BLOCKED: i64 = 256;
+        let level = if override_level > 0.0 { override_level } else { self.player_level() };
+        let mut items = Vec::new();
+        for p in self.perks_in_order() {
+            let Some(def) = self.perk_def(p) else { continue };
+            let challenge = def.hidden || (!def.is_trait && def.min_level == 0);
+            if (def.is_trait && flags & TRAITS == 0)
+                || (challenge && flags & HIDDEN_OR_CHALLENGE == 0)
+                || (!def.playable && !challenge)
+                || (!self.coop_session && crate::coop_perks::is_coop_perk(p))
+            {
+                continue;
+            }
+            let maxed = self.player.perks.get(&p).copied().unwrap_or(0) >= def.ranks.max(1);
+            if maxed && flags & MAXED == 0 {
+                continue;
+            }
+            // Metadata was filtered above. Keep the Delta empty so CTDAs read live values.
+            let Some(mut entry) = self.eligibility_at_level(p, &Delta::default(), 1 | 2 | 4 | 8 | 16, level) else { continue };
+            // Flag 256 admits blocked non-maxed rows [design]. The identities of
+            // FNV's extra rows with a positive override are still unknown.
+            if maxed {
+                entry.status = "maxed";
+            } else if entry.status != "takeable" && flags & BLOCKED == 0 {
+                continue;
+            }
+            for req in &mut entry.blockers {
+                if req.kind == "Level" && req.cmp == ">=" {
+                    let (current, required) = (req.current, req.required);
+                    req.text = format!("Level {current}/{required}, missing {}", required - current);
+                }
+            }
+            items.push(self.eligibility_map(p, &entry));
+        }
+        list(self, items)
+    }
+
     /// Every perk, by least level then name (the level-up menu's order).
     fn perks_in_order(&self) -> Vec<FormId> {
-        let mut ps: Vec<(u8, String, FormId)> = self.data.perks.iter().map(|(&id, d)| (d.min_level, d.name.to_lowercase(), id)).collect();
+        let mut ps: Vec<(u8, String, FormId)> =
+            self.data.perks.keys().filter_map(|&id| self.perk_def(id).map(|d| (d.min_level, d.name.to_lowercase(), id))).collect();
         ps.sort();
         ps.into_iter().map(|(_, _, id)| id).collect()
     }
 
     /// GetPerkConditions' entries for one perk.
     fn perk_conditions(&mut self, p: FormId) -> Vec<XVal> {
-        let Some(def) = self.data.perks.get(&p) else { return Vec::new() };
+        let Some(def) = self.perk_def(p) else { return Vec::new() };
         let (min_level, is_trait, hidden, playable) = (def.min_level, def.is_trait, def.hidden, def.playable);
         let conds = def.conditions.clone().unwrap_or_default();
         let entries: Vec<EntryFilters> = def
@@ -699,6 +809,14 @@ pub(crate) fn call(g: &mut Game, _ctx: &RunCtx, name: &str, subject: Option<Form
     let zero = XVal::Num(0.0);
     let actor = subject.filter(|&a| g.itr_is_actor(a));
     let v = match name {
+        "spawntempparticle" => {
+            let path = match args.first() {
+                Some(XVal::Str(path)) => Some(path.as_str()),
+                _ => None,
+            };
+            return Some(spawn_temp_particle(g, subject, path, |i| args.get(i)?.num().ok()).map(|queued| XVal::Num(f64::from(u8::from(queued)))));
+        }
+
         // ---- the dialogue menu ----
         // `prompt id`: while the menu is open (or being built), id 0-16777215, at most 16
         // [documented: AddDialogueTopicEntry]. The engine's menu shows them (follow-up).
@@ -760,6 +878,12 @@ pub(crate) fn call(g: &mut Game, _ctx: &RunCtx, name: &str, subject: Option<Form
             s.order.clear();
             XVal::Num(n as f64)
         }
+        "getcurrentdialogue" => {
+            if subject.is_none_or(|r| r == FormId(0)) {
+                return Some(Err("Function GetCurrentDialogue requires a calling reference but none or NULL was provided".into()));
+            }
+            XVal::Str(actor.map_or_else(String::new, |actor| g.current_dialogue_text(actor)))
+        }
         // The lines of the entries shown; no array (0) with the menu closed [documented].
         "getdisplayeddialogueinfos" => match g.dialogue.as_ref().map(|d| d.choices.iter().map(|c| XVal::Ref(c.info.0)).collect::<Vec<_>>()) {
             Some(infos) => list(g, infos),
@@ -817,7 +941,7 @@ pub(crate) fn call(g: &mut Game, _ctx: &RunCtx, name: &str, subject: Option<Form
         // weapon's, else 1; the hit as combat deals it (OnHit and OnHitWith with the
         // attacker), or the bare damage with skipOnHit. FakeHitEx's limb damage on
         // locations 1-6 [documented: "Location 0 maps to torso (no limb damage)"], as
-        // condition points [hypothesis].
+        // condition points (see docs/spec-notes/ext-itr.md §8).
         "fakehit" | "fakehitex" => {
             let Some(target) = actor else { return Some(Ok(zero)) };
             let ex = name == "fakehitex";
@@ -845,12 +969,12 @@ pub(crate) fn call(g: &mut Game, _ctx: &RunCtx, name: &str, subject: Option<Form
             let finite = |v: f64| if v.is_finite() { v } else { 0.0 };
             let limb_damage = if ex { finite(num(args, 3, 0.0)).max(0.0) } else { 0.0 };
             let limb = (ex && (1..=6).contains(&loc) && limb_damage > 0.0).then_some(LimbHit { condition, health_percent: 0.0, damage: limb_damage, points: true });
+            let fatigue = if ex { finite(num(args, 2, 0.0)) } else { 0.0 };
             if skip {
                 g.effect_health_damage(target, damage, attacker);
             } else {
-                g.hit(target, damage, HitInfo { attacker, weapon, location, critical: false, limb });
+                g.hit(target, damage, HitInfo { attacker, weapon, location, critical: false, fatigue_damage: fatigue.max(0.0), limb, ..HitInfo::default() });
             }
-            let fatigue = if ex { finite(num(args, 2, 0.0)) } else { 0.0 };
             if fatigue > 0.0 {
                 crate::functions::add_actor_value_damage(g, target, crate::actor_values::FATIGUE, fatigue);
             }
@@ -875,8 +999,11 @@ pub(crate) fn call(g: &mut Game, _ctx: &RunCtx, name: &str, subject: Option<Form
                     one
                 }
                 Some(t) if g.itr_is_actor(t) && !g.is_dead(t) && t != a => {
+                    // An `ITR:OnPreStartCombat` veto leaves no forced target behind [design].
+                    if g.start_combat_outcome(a, t) == crate::awareness::CombatStart::Vetoed {
+                        return Some(Ok(zero));
+                    }
                     g.other.itr2.forced_targets.insert(a, t);
-                    g.start_combat(a, t);
                     one
                 }
                 Some(_) => zero,
@@ -884,7 +1011,7 @@ pub(crate) fn call(g: &mut Game, _ctx: &RunCtx, name: &str, subject: Option<Form
         }
         // `target`: [x, y, z] of where the actor last knew the target; 0 with no data
         // [documented: the four pages]. NVForever's awareness keeps one place per target,
-        // where it was last measured, so the four read it [hypothesis].
+        // where it was last measured, so the four read it (see docs/spec-notes/ext-itr.md §8).
         "gettargetdetectedlocation" | "gettargetinitiallocation" | "gettargetlastfullyvisiblelocation" | "gettargetlastseenlocation" => {
             let at = actor.zip(form(args, 0)).and_then(|(a, t)| g.awareness.actors.get(&a).and_then(|x| x.targets.get(&t)).map(|x| x.at));
             match at {
@@ -893,7 +1020,7 @@ pub(crate) fn call(g: &mut Game, _ctx: &RunCtx, name: &str, subject: Option<Form
             }
         }
         // The reload animation for the engine, on an actor with a weapon in hand
-        // [documented: ForceReload]; 0 without one [hypothesis].
+        // [documented: ForceReload]; 0 without one (see docs/spec-notes/ext-itr.md §8).
         "forcereload" => {
             let Some(a) = actor else { return Some(Ok(zero)) };
             if crate::functions::items::equipped_weapon(g, a).is_none() {
@@ -944,6 +1071,8 @@ pub(crate) fn call(g: &mut Game, _ctx: &RunCtx, name: &str, subject: Option<Form
             g.resurrect(a, false);
             if num(args, 0, 0.0) as i64 & 1 != 0 {
                 let _ = g.world.reset_inventory(a);
+                g.clear_npc_weapon_mods_roll(a);
+                g.maybe_apply_npc_weapon_mods(a);
             }
             one
         }
@@ -959,7 +1088,7 @@ pub(crate) fn call(g: &mut Game, _ctx: &RunCtx, name: &str, subject: Option<Form
         }
         // Ragdoll `[limb] [x y z] [spin] [duration] [flags]`, RagdollLimb `limb [x y z]`
         // (the catalogue's arguments; Ragdoll's page is the ragdoll form's): for the
-        // engine's physics; 1 on an actor [hypothesis].
+        // engine's physics; 1 on an actor (see docs/spec-notes/ext-itr.md §8).
         "ragdoll" | "ragdolllimb" => {
             let Some(a) = actor else { return Some(Ok(zero)) };
             let limb = num(args, 0, -1.0) as i64;
@@ -968,9 +1097,9 @@ pub(crate) fn call(g: &mut Game, _ctx: &RunCtx, name: &str, subject: Option<Form
             one
         }
         // [documented: IsRigidBodyAtRest]: an actor has no rigid body of its own (a
-        // character controller), 0 [observed: itr probes, the player reads 0;
-        // hypothesis for other actors]; the engine's bodies are not reported to the
-        // game, so another reference reads at rest [hypothesis; follow-up].
+        // character controller), 0 [observed: itr probes, the player reads 0]; the
+        // engine's bodies are not reported to the game, so another reference reads at
+        // rest (see docs/spec-notes/ext-itr.md §8; follow-up).
         "isrigidbodyatrest" => yes(subject.is_some() && actor.is_none()),
         // `x y z level` by the calling actor; `x y z level radius [flags] [topic]` by no
         // one: a detection event there, the level in place of the action sound
@@ -1021,6 +1150,26 @@ pub(crate) fn call(g: &mut Game, _ctx: &RunCtx, name: &str, subject: Option<Form
         }
         // `x y z radius`: [x, y, z, flags] each, at most 128, unsorted; 0 for a radius
         // outside (0, 8192] [documented: GetCoverPointsInRadius].
+        "getactorcoverstate" => XVal::Num(-1.0),
+        "getactorcoverinfo" => {
+            let pairs = actor.map_or_else(Vec::new, |r| {
+                let nav = g
+                    .data
+                    .itr_cover_meshes
+                    .get_or_init(|| {
+                        crate::itr_cover::CoverMeshes::build(&g.data.itr_cover_source, &g.data.sigs)
+                    })
+                    .locate(g, r);
+                vec![
+                    ("hasCover", XVal::Num(0.0)),
+                    ("hasProcedure", XVal::Num(0.0)),
+                    ("navmesh", XVal::Ref(nav.map_or(0, |(mesh, _)| mesh.0))),
+                    ("state", XVal::Num(-1.0)),
+                    ("triangle", XVal::Num(nav.map_or(-1.0, |(_, index)| index as f64))),
+                ]
+            });
+            smap(g, pairs)
+        }
         "getcoverpointsinradius" => {
             let r = num(args, 3, 0.0);
             if r <= 0.0 || r > MAX_COVER_RADIUS {
@@ -1036,7 +1185,7 @@ pub(crate) fn call(g: &mut Game, _ctx: &RunCtx, name: &str, subject: Option<Form
         // point that a sight line from the threat cannot reach, nearest first, [x, y, z,
         // flags, distance] each; max 8 by default, 1-32; 0 for a bad radius [documented:
         // GetBestCoverFromThreat]. Blocked: a cast from the threat to the point's chest
-        // height meets something first [hypothesis].
+        // height meets something first (see docs/spec-notes/ext-itr.md §9).
         "getbestcoverfromthreat" => {
             let r = num(args, 6, 0.0);
             if r <= 0.0 || r > MAX_COVER_RADIUS {
@@ -1138,7 +1287,7 @@ pub(crate) fn call(g: &mut Game, _ctx: &RunCtx, name: &str, subject: Option<Form
                 .filter(|&(d, _, _)| d <= max)
                 .filter(|&(_, _, p)| {
                     // The angle between where the player faces (Z rotation, clockwise from
-                    // north) and the reference, within `heading` degrees [hypothesis].
+                    // north) and the reference, within `heading` degrees (see docs/spec-notes/ext-itr.md §9).
                     heading <= 0.0 || {
                         let bearing = f64::from(p[0] - me[0]).atan2(f64::from(p[1] - me[1]));
                         let off = (bearing - facing).rem_euclid(std::f64::consts::TAU);
@@ -1167,7 +1316,7 @@ pub(crate) fn call(g: &mut Game, _ctx: &RunCtx, name: &str, subject: Option<Form
             }
         }
         // `[delta] [flags]`: the eligibility maps of the perks that can be taken
-        // [documented: GetEligiblePerks], by least level then name [hypothesis].
+        // [documented: GetEligiblePerks], by least level then name (see docs/spec-notes/ext-itr.md §10).
         "geteligibleperks" => {
             let d = g.delta_of(args.first());
             let flags = num(args, 1, 0.0) as i64;
@@ -1178,6 +1327,13 @@ pub(crate) fn call(g: &mut Game, _ctx: &RunCtx, name: &str, subject: Option<Form
                 }
             }
             list(g, items)
+        }
+        "geteligibleperksex" => {
+            let integer = |v: &XVal| matches!(v, XVal::Num(n) if n.is_finite() && n.fract() == 0.0);
+            if !matches!(args.len(), 1 | 2) || !args.iter().all(integer) {
+                return Some(Err("GetEligiblePerksEx expects flags:int [overrideLevel:int]".into()));
+            }
+            g.eligible_perks_ex(num(args, 0, 0.0) as i64, num(args, 1, 0.0))
         }
         // `perk [flags]`: the perk data gates, the top-level requirements and the entry
         // points' filters [documented: GetPerkConditions; flags change nothing].
@@ -1197,7 +1353,7 @@ pub(crate) fn call(g: &mut Game, _ctx: &RunCtx, name: &str, subject: Option<Form
             let mut perks: Vec<FormId> = g.data.perks.keys().copied().collect();
             perks.sort();
             for p in perks {
-                let Some(def) = g.data.perks.get(&p) else { continue };
+                let Some(def) = g.perk_def(p) else { continue };
                 let mut matches = Vec::new();
                 for e in &def.entries {
                     let crate::data::PerkEffect::EntryPoint(ep) = &e.effect else { continue };
@@ -1237,7 +1393,7 @@ pub(crate) fn call(g: &mut Game, _ctx: &RunCtx, name: &str, subject: Option<Form
                 // out unless owned [documented: "Owned relevant perks are returned"].
                 // Traits are listed [observed: itr probes, Fast Shot and Trigger
                 // Discipline read "blocked"]; the other gates leave a perk out.
-                if el.owned == 0 && el.gated && !g.data.perks.get(&p).is_some_and(|d| d.is_trait) {
+                if el.owned == 0 && el.gated && !g.perk_def(p).is_some_and(|d| d.is_trait) {
                     continue;
                 }
                 let all_contextual = matches.iter().all(|m| m.6);
@@ -1251,9 +1407,7 @@ pub(crate) fn call(g: &mut Game, _ctx: &RunCtx, name: &str, subject: Option<Form
                 } else if el.status == "takeable" {
                     "takeable"
                 // Only what the player raises holds it back, the level or actor values
-                // [hypothesis, fitted to the itr probes: Run 'n Gun, Hand Loader and The
-                // Professional read "future" with skill requirements; the traits Fast
-                // Shot and Trigger Discipline "blocked"; the page gives the names only].
+                // (see docs/spec-notes/ext-itr.md §10).
                 } else if !el.blockers.is_empty() && el.blockers.iter().all(|b| matches!(b.kind, "Level" | "ActorValue")) {
                     "future"
                 } else if el.status == "unknown" {
@@ -1327,15 +1481,14 @@ pub(crate) fn call(g: &mut Game, _ctx: &RunCtx, name: &str, subject: Option<Form
         }
         // On a container: how many kinds of item it holds, read without changing it
         // [documented: GetVisibleContainerInventoryCount]; NVForever rolls a container's
-        // leveled lists when it fills it, so what it holds is what it shows [hypothesis].
+        // leveled lists when it fills it, so what it holds is what it shows (see docs/spec-notes/ext-itr.md §11).
         "getvisiblecontainerinventorycount" => {
             let Some(c) = subject else { return Some(Ok(zero)) };
             let kinds: BTreeSet<FormId> = g.world.inventory_mut(c).map(|inv| inv.iter().filter(|(_, n)| *n > 0).map(|(i, _)| i).collect()).unwrap_or_default();
             XVal::Num(kinds.len() as f64)
         }
         // `[count]` on a reference: that many copies of its base placed at it (PlaceAtMe),
-        // the last one returned [hypothesis: no page; the name and the catalogue's Ref
-        // result].
+        // the last one returned (see docs/spec-notes/ext-itr.md §11).
         "duplicate" => {
             let Some(r) = subject else { return Some(Ok(XVal::Ref(0))) };
             let b = base(g, r);
@@ -1369,7 +1522,7 @@ pub(crate) fn call(g: &mut Game, _ctx: &RunCtx, name: &str, subject: Option<Form
         "showbartermenublacklist" | "showbartermenuwhitelist" => {
             let (Some(m), Some(l)) = (actor, form(args, 0).filter(|&l| g.data.sig(l) == Some(*b"FLST"))) else { return Some(Ok(zero)) };
             g.other.itr2.barter_filter = Some((l, name == "showbartermenuwhitelist"));
-            g.barter_requests.push(crate::game::BarterRequest { merchant: m, discount: num(args, 1, 0.0) as i32 });
+            g.barter_requests.push(crate::game::BarterRequest { merchant: m, discount: num(args, 1, 0.0) as i32, opened_in_game: false });
             one
         }
         // [documented: StartNewGame]: the engine goes to a new game (follow-up).
@@ -1378,10 +1531,10 @@ pub(crate) fn call(g: &mut Game, _ctx: &RunCtx, name: &str, subject: Option<Form
             one
         }
         // `cell`: CenterOnCell [documented: CenterOnCellAlt; the main menu's new session
-        // is the engine's]; 0 when the cell is not found [hypothesis].
+        // is the engine's]; 0 when the cell is not found (see docs/spec-notes/ext-itr.md §11).
         "centeroncellalt" | "coca" => yes(crate::functions::console::call_words(g, None, "CenterOnCell", &[text(args, 0)], "CenterOnCellAlt").is_ok()),
         // [documented: ToggleAllPrimitives]: the switch, for the engine's markers
-        // (follow-up); returns 0 as the console toggles do [hypothesis].
+        // (follow-up); returns 0 as the console toggles do (see docs/spec-notes/ext-itr.md §11).
         "toggleallprimitives" | "tap" => {
             g.other.itr2.primitives_shown = !g.other.itr2.primitives_shown;
             zero

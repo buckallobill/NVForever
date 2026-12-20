@@ -1,7 +1,10 @@
 # Tweaks
 
 The settings page's **Tweaks** tab: optional changes to how the game plays or what it
-shows, each off (or at "no change") unless the player sets it. The owner asked for
+shows, each off (or at "no change") in unmodded vanilla unless the player sets it (or,
+by maintainer decision 2026-11-24 / #3535, a mod-shipped modular override under
+`Data\NVSE\Plugins\Tweaks\INIs\*.ini` sets it at startup beneath `NVForever.ini`; see
+[stewie-modular-inis.md](../spec-notes/stewie-modular-inis.md)). The owner asked for
 the features of Stewie's Tweaks, a script-extender plugin for the original, as engine
 settings (2026-11-08, #1891).
 
@@ -44,6 +47,13 @@ settings (2026-11-08, #1891).
 - Each tweak is a row of the Tweaks tab, kept in `NVForever.ini` `[Settings]` under a
   `tweak-…` key (`crate::settings`). A switch is `switch!`; a multiplier is a slider
   from x0 to x2 in tenths, x1 in the middle.
+- **Mod-shipped modular INI overrides (maintainer decision 2026-11-24, #3535):**
+  `TweaksPlugin` applies recognized overrides from `Data\NVSE\Plugins\Tweaks\INIs\*.ini`
+  to `TweakSettings` in `PostStartup` before `crate::settings::apply_stored` reads
+  `NVForever.ini`, so explicit player choices saved in `NVForever.ini` always win while
+  unmentioned tweaks take the modular INI values. The base `nvse_stewie_tweaks.ini`
+  still does not set NVForever-owned options, and vanilla defaults are unchanged when
+  no modular INI files are installed ([stewie-modular-inis.md](../spec-notes/stewie-modular-inis.md)).
 - A tweak's options (the plugin's sub-settings) are added as rows of their own only
   when they change what the tweak does in a way a player would choose; the first batch
   keeps each tweak to one row and says in the catalogue which options are not built.
@@ -98,6 +108,7 @@ option.
 | Skill Book Effects | `bShowBookEffects` | `pipboy::items::info_of` (the points with the perks applied) |
 | Map Remembers Its Place | `bMapRemembersPosition` | `pipboy::data::opened` |
 | Faster Hacking Exit | `bFasterHackingTransition` | `terminal::timers`: 0.5 s instead of 2 s |
+| Faster Sleep and Wait | `bFasterSleepWait` | `wait::pass_hours`: `FASTER_HOUR_SECONDS` (0.15 s) instead of `HOUR_SECONDS` (0.5 s); vanilla pace unchanged when off (`Tweaks::faster_sleep_wait`, also exposed via `StewVal`/`StewieGetValue`) |
 
 ## Fourth batch (2026-11-08)
 
@@ -123,7 +134,7 @@ option.
 | Row | INI key | Where |
 |---|---|---|
 | Perks per Level (1–5) | `iPerksPerLevel` | `PerkSheet::of_player` |
-| S.P.E.C.I.A.L. Points (30–70) | `bCustomSpecialPoints` | `SpecialSheet::for_menu` when no script set a total |
+| S.P.E.C.I.A.L. Points (30–70) | `bCustomSpecialPoints` | `SpecialSheet::for_menu` when no script set a total, or one asked for the default 40 [design] |
 | Pick Any Lock | `bPickLocksWithoutSkill` | `lockpick::opening` (the skill asked of `may_pick`) |
 | Hack Any Terminal | `bHackTerminalsWithoutSkill` | `terminal::opening` |
 | No Terminal Lockout | `bNoLockFailedTerminals` | `terminal::hacked` |
@@ -152,7 +163,7 @@ saves load, and the frame's sync sets them from the settings again.
 |---|---|---|
 | Action Points per Kill (0–50) | `bKillsRewardAP` | `Game` hit outcome, beside the kill XP |
 | Action Points per Jump (0–50) | `bJumpingCostsAP` | `tweaks::ap_costs` (after the input, before physics) |
-| Action Points per Second Running (0–20) | `bRunningCostsAP` | `tweaks::ap_costs` |
+| Action Points per Second Running (0–20) | `bRunningCostsAP` | `tweaks::ap_costs`, plus sneak-running base (`tweak-sneak-run-ap-cost`, 0–20) and Endurance factor (`tweak-sneak-run-ap-endurance`, -1.0 to +1.0) using `fSneakAPDrainCostBase + fSneakRunAPEnduranceMult * (Endurance - 5)` [documented: Stewie Tweaks v10.05 generated `nvse_stewie_tweaks.ini` `[Running Costs AP]` comment, Readme & `AllTweaks.json`; hypothesis: sign vs. the v10.05 Readme's `(5 - Endurance)` standing-run formula is unobserved in the original binary; design: clamp at 0, off when base is 0, Endurance fallback of 5] |
 | No Travel on a Crippled Leg | `bNoFastTravelIfLegsCrippled` | `travel::answer`, `Refusal::CrippledLeg` (own text) |
 | Wait Only When Seated | `bOnlyAllowWaitWhileSitting` | `wait::refusal`, `Refusal::NotSeated` (own text) |
 
@@ -202,7 +213,7 @@ saves load, and the frame's sync sets them from the settings again.
 | Strength Resists Blasts | `bExplosionKnockdownAvoidanceUsesStrength` | `combat::fly` knockdown |
 | Drowning Takes AP First | `bDrowningDrainsAP` | `drowning::breathe` |
 | Aiming Draws the Weapon | `bAimingUnholstersWeapons` | `control::read_controls` |
-| Steepest Walkable Slope (30–80°) | `bBillyGoatMode` | `player::step` (`max_slope_deg`) |
+| Steepest Walkable Slope (32–82°, 47 the usual) | `bBillyGoatMode` | `player::step` (`max_slope_deg`) |
 | Jumping on a Crippled Leg (part) | `bCrippledLegsScaleJumpHeight` | `player::step` (`jump_height`) |
 
 ## Thirteenth batch (2026-11-09)
@@ -210,7 +221,7 @@ saves load, and the frame's sync sets them from the settings again.
 | Row | INI key | Where |
 |---|---|---|
 | Aid at Full Health | `bAllowAidAtMaxHealth` | `pipboy::stats::model::refusal_with` |
-| Grabbing Is Stealing | `bGrabbingItemsIsCrime` | `grab::grab` (`Game::player_stole`) |
+| Grabbing Is Stealing (+ Min Value, 0–500 caps) | `bGrabbingItemsIsCrime` (`fMinValue`) | `grab::grab` (`Game::grab_triggers_theft`, `Game::player_stole`) |
 | Merchants Keep to Their Lists | `bBarterCheckActorBuySellFlags` | `MenuModel::refresh_trade` (`vendor_lists_both`) |
 | Name the Key | `bLockNeedsKeyShowName` | `lockpick::open` refusal line |
 | No Skill Tags | `bNoSkillTags` | `dialogue` topic tags |
@@ -237,7 +248,7 @@ saves load, and the frame's sync sets them from the settings again.
 | Quiet Theft | `bStealingSendsNoAlarm` | `Game::player_stole` |
 | No XP for Companion Kills | `bNoCompanionKillXP` | `Game::kill_earns_xp` |
 | Companions Keep Their Weapons | `bNoDisarmCompanions` | `combat::hit_actor` |
-| Own Blasts Spare the Player | `bNoSelfExplosionDamage` | `combat::fly` blast loop |
+| Own Blasts Spare the Player (+ Non-Hostiles) | `bNoSelfExplosionDamage` | `combat::fly` blast loop (`Game::own_explosion_spares`) |
 | Sneak Criticals Melee Only | `bSneakCriticalsOnlyMeleeWeapons` | `combat::fly` shots |
 | Meltdown for Companions | `bAllowTeammatesUseMeltdown` | `combat::meltdown` |
 | Speed Scales the Jump | `bSpeedMultScalesJumpHeight` | `player::step` jump height |
@@ -419,6 +430,7 @@ unless the player binds them, so nothing changes until then.
 | Reload While Firing | `bReloadWhileFiring` | `fnv_combat::attack::Cycle` (`reload_in_recovery`, set by `combat::fire`) |
 | Semi-Auto Shot Queue (0–0.5 s) | `bSemiAutoQueue` | `fnv_combat::attack::Cycle` (`semi_auto_queue`) |
 | Crafting Uses Repair | `bRepairScalesCraftingCondition` | `crafting::make_recipe`; `fnv_game::tweaks::crafted_condition` (ours: 0.5 + Repair / 200) |
+| Crafted Item Condition | `fCraftedItemHealthPct` | `crafting::make_recipe`; `fnv_game::tweaks::crafted_output_condition` (`0.0` off / vanilla unchanged; `1..=100%` sets crafted weapon/armour condition when Crafting Uses Repair is off; also exposed via `StewVal`/`StewieGetValue`) |
 | No Healing In Combat | `bNoHealingInCombat` | `tweaks::healing_barred` in `menu::apply_input` and the Stats page's `use_hints`; a fight is `after_combat::AfterCombat::fighting`. The weapon hotkeys do not check yet |
 | Power Attack From a Block | `bPowerAttackIfBlocking` | `fnv_combat::melee::MeleeInput::instant_power`, set by `combat::melee` while Block is held. `bOnlyIfBlocking` is taken as on: outside a block the hold stays |
 | Slow Breath Regen (0–20 s/s) | `bSlowBreathRegen` | `Game::breath_rules` gives the player a finite `recover`; the breath meter already stays up until whole (`hud_breath::shown`), so `bShowBreathMeterOutOfWater` is already so |
@@ -427,7 +439,7 @@ unless the player binds them, so nothing changes until then.
 | Agility Scales Jump Height (0–0.2) | `bAgilityScalesJumpHeight` | `combat::stat_speed` puts 1 + mult x (Agility − 1) in `player::StatSpeed`'s second number, a factor on the jump height (the tweak's own formula) |
 | Force Lock Near the Sweet Spot (0–50 %) | `bLockpickForceBonusNearSweetSpot` | `lockpick::Picking::force_chance` adds `Settings::force_near_bonus` × (1 − distance / 90°); the falloff is ours (the tweak's formula is not all known) |
 | Contact Mines (Player), (Others) | `bContactMines` | `mines::tick`: an actor that sets a mine off within `CONTACT_DISTANCE` (24 units, ours) of its axis gets no fuse |
-| Sleep Healing Min Duration (0–12 h) | `bSleepHealingMinDuration` | `aid::hour_passed` calls `Game::pass_hours_healing` with healing held until the hour; every bed counts (who owns the bed is not known there); `bMiscStatRequiresSleepDuration` is not done |
+| Sleep Healing Min Duration (0–12 h, + Stat Needs Full Duration) | `bSleepHealingMinDuration` (`bMiscStatRequiresSleepDuration`) | `aid::hour_passed` calls `Game::pass_hours_healing` with healing held until the hour; every bed counts (who owns the bed is not known there); `Game::begin_rest` gates `TIMES_SLEPT` on `sleep_misc_stat_requires_duration` |
 | Barter Lowers Repair Costs (0–60 %) | `bBarterAffectsRepairCosts` | `repair::view` scales `RepairSettings::cost_mult` by `fnv_game::tweaks::barter_repair_factor` (ours; no perk modifiers) |
 | Armour Condition Penalty (x0–x2) | `bCustomArmorConditionPenalty` | `combat::target_armor` uses `CombatForms::armor_values_worn_with` and `fnv_combat::condition::armor_mult_with`; the repair menus still show DT at the original's x1 |
 | No Pip-Boy In Combat | `bNoPipBoyInCombat` | `menu::open_menus` keeps the inventory request shut while `after_combat::AfterCombat::fighting`, with a corner line (ours). Opening it for Action Points is not done |
@@ -456,7 +468,7 @@ unless the player binds them, so nothing changes until then.
 | Console Key | `iConsoleKey` | a key binding, `bindings::Control::Console` (`` ` `` by default, rebound on Controls > Additional Features like any control) read by `console::toggle` [design: owner 2026-11-16] |
 | Tab Closes Terminals | `bTabClosesTerminals` | `terminal::keys` sends Exit on Tab |
 | Tab Goes Back in the Pause Menu | `bTabBackInStartMenu` | `pause::choose`: Tab is Back on the main page's question and the load list; Settings and Controls keep Tab for their tabs |
-| Fast Travel From Anywhere | `bAllowUnsafeFastTravel` | `pipboy::data::travel::tweak_checks` drops the place refusal (Can't Travel From Here, Can't Fast Travel) |
+| Fast Travel From Anywhere | `bAllowUnsafeFastTravel` | `pipboy::data::travel::tweak_checks` drops the place refusal (an interior, Can't Fast Travel), as does `Game::can_fast_travel` |
 | V.A.T.S. Burst Stops on a Kill | `bVATSStopBurstIfTargetDead` | `vats_mode`: a burst's later rounds are held once the mark's target is dead |
 | Repair Needs the Weapon's Skill | `bRepairRequiresWeaponSkill` | `pipboy::repair::keys` refuses to open the list for a weapon whose `skill_req` is above the player's Repair |
 | Date Format | `iDateFormat` | `wait::model::DATE_STYLES` (as the game, day first, month first, year first; ours), set from `tweaks::sync` and read by the wait menu and the Pip-Boy heading |
@@ -526,10 +538,10 @@ unless the player binds them, so nothing changes until then.
 | No Landing Animation | `bRemoveLandingAnim` | nvforever `player_body` plays no landing clip for the player (`tweaks::NO_LAND_CLIP`); NPCs' landings (`actor_jumps`) are unchanged |
 | Compass: Only Mapped Places | `bHideInvisibleUndiscoveredLocations` | `compass::gather` leaves out unfound markers that `DataState::unmapped_of` finds neither Visible-flagged nor shown by a script, the nearest-unfound tweak's pick too |
 | S.P.E.C.I.A.L. Machine: Straight to the Summary | `bSkipVigorTesterSpecialPages` | `chargen::vigor::open_close` starts on `Page::Review` in the end pose of the turn from Charisma's page; the earlier pages are still there with ← |
-| Scope Delay (ms) | `bScopeVisibilityDelay` | `aim_zoom::zoom` counts the time at full zoom (`AimZoom::full_for`) and puts the scope up only after the slider's milliseconds; a reload already took the sights down |
+| Scope Delay (ms) | `bScopeVisibilityDelay` | `aim_zoom::zoom` counts the time since the scope would come up (the start of the aim, #6972; `AimZoom::ready_for`) and puts the scope up only after the slider's milliseconds; a reload already took the sights down |
 | No Pointer Over Message Boxes | `bHideCursorInMessageMenu` | `player::grab_cursor` hides the pointer (without capturing it) while `MessagePanel` has a box |
 | No Pointer in Conversations | `bHideCursorInDialog` | the same while `DialogueMenu` shows choices |
-| Level Up: Wheel Sets Skills | `bLevelUpScrollWheelSupport` | `levelup::input` turns the wheel into Raise / Lower of the chosen row on the skills page; the perks page still scrolls |
+| Level Up: Wheel Sets Skills | `bLevelUpScrollWheelSupport` | `levelup::input`, `chargen::input`, and `chargen::vigor` turn the wheel into Raise / Lower of the hovered or chosen stat on level-up skills, S.P.E.C.I.A.L. reallocation menus, and the Vigor Tester; the perks page still scrolls |
 | Compare Armor | `bCompareArmorStats` | `pipboy::items::info_of` adds the difference from the DT of the worn pieces sharing a biped slot, for armour not worn |
 | (already so) | `bSilentSneakPowerAttacks` | the player makes no sound of effort on any attack, so nothing to silence |
 | Detailed Stats | `bMoreDetailedStatsMenu` | `pipboy::stats::read` leaves the values uncapped and writes the mark as the signed difference from the permanent value (`Row::mark` is a `String` now) |
@@ -557,6 +569,8 @@ unless the player binds them, so nothing changes until then.
 | Disarming Needs Skill | `bDisarmRequiresSkill` | `Game::disarm_chances` (the readme's formulas: disarm = mult × (skill + Perception − 5) × 100 / required; set off = mult × (required − skill + 5 − Luck) × 2, each held to 0–100); `activate` rolls before the disarm and on a failure either queues the mine in `Mines::set_off` (no fuse) or says it is still armed |
 | Skills Capped by S.P.E.C.I.A.L. | `bCapSkillsBySPECIAL` | `SkillSheet::of_player` fills `SkillSheet::caps` from the readme's formula with the governing attribute (`actor_values::governing_attribute`); `value`, `can_raise` and `complete` read `cap(i)`. The readme gives no default numbers: 50 + 5 a point of the attribute, no Luck, at most 100 are ours |
 | Hold Breath Through a Scope | `bScopeHoldBreath` | `tweaks::hold_breath` sets `BREATH_HELD` while Shift is held with the scope up and pays `breath_ap` a second (let go with no AP left); nvforever `scope_view::sway` multiplies the sway's radius by `breath_sway` (20 % and 5 AP a second by default, ours) |
+| Held Breath: Down the Sights (#6527, not in the original; ours) | none | `tweaks::breath_aim` also allows the breath down a gun's sights with no scope up (`AimZoom::aimed`) while `breath_sights` is on, under Hold Breath Through a Scope's keys, AP cost and switch; `tweaks::sights_steady` is then `breath_sway`, which `combat::arm_sway` (a crippled arm's sway of the view) and nvforever `view_sway` (`SwayInput::steady`: the gun's drift down the sights) multiply their sway by. Iron sights have no wobble of their own and the shots' spread is not changed [design] |
+| Hotkey 2 (#6527, not in the original; ours) | none | `hotkey_two` puts `Hotkeys::1` on (`tweaks::sync`): `Hotkeys::is_ammo_swap` is then false for slot 2, so key 2 (the Ammo Swap control) uses slot 2 in `weapon_wheel::act`, the Pip-Boy's hotkey panel and the weapon wheel show and take an item there, and the D-pad/wheel stepping no longer skips it. Off, an item left in slot 2 is kept, unused. The Android touch hotbar names slot 2 by its item and clears it then; binding an item to it from the bar is not offered (drag one onto it in the Pip-Boy) [design] |
 | Wheel Zooms Scopes | `bAdjustableScopeZoom` | `aim_zoom::zoom` keeps `AimZoom::scope_zoom`, a share of the Sight FOV the wheel steps by 1.1 a notch between 0.5 and 2 while the scope is up, and forgets it when the scope goes down; the first-person wheel had no other use |
 | Mouse Wheel Changes Weapon | `bMousewheelScrollsWeaponHotkeys` | `weapon_wheel::read` steps from the slot of the weapon in hand to the next (up) or previous slot whose weapon `takes_hand`, and uses it as a tap does; first person only, not with a scope up (Wheel Zooms Scopes) or the wheel open |
 | Fade Pips by Distance | `bCompassNPCDistanceBasedAlpha` | `compass::place` keeps `CompassAlpha` beside `CompassView` (from `marks_far`'s distances): an actor's pip at 1 − distance / (fSneakMaxDistance, times fSneakExteriorDistanceMult outdoors), no fainter than 25 %; `draw` applies it |
@@ -595,35 +609,36 @@ unless the player binds them, so nothing changes until then.
 | Skip Radio Song | `iSkipRadioSongKey` | `bindings::Control::SkipRadioSong` sets `radio::Radio::skip`; the radio puts the received Pip-Boy station's line at its end (`skip_to_end`: its last part's time run out), so the line's end script runs and the station's own order picks the next; a script's conversation is not skipped. The station's programme is shared, so receivers playing it move on too |
 | Per-Bullet Looping Reloads | `bPerBulletLoopingReloads` | `fnv_combat::attack::Cycle::reload_presses` (set each tick from the game's tweaks): a round-by-round reload starts wanting one press's rounds, each Reload press while it opens or loads queues more (`queue_press`, up to the most), and it closes once that many are in |
 | Doors on the Compass | `bShowDoorsOnCompass` | `compass::doors_of` lists the place's teleport doors (not Hidden From Local Map), cached per space; `gather` adds those present within the reach as `Mark::Door`, drawn with `icon_local_door.dds`, faded by `DOOR_RANGE` under the switch. The tile HUD leaves them out (no door template) |
-| Armor Condition | `bArmorConditionLabel` | `combat::Combat::hud_armor` takes the lowest condition of the worn pieces a body hit strikes; `hud::armor_row` draws an `ARM` bar under the weapon's `CND` one (or in its place with no weapon), shown, red and flashing by `armor_look`'s thresholds |
+| Armor Condition | `bArmorConditionLabel` | `combat::Combat::hud_armor` takes the lowest condition of the worn pieces a body hit strikes; `hud::armor_row` draws an `ARM` bar aligned under the weapon's `CND` column (or in its place with no weapon), shown, red and flashing by `armor_look`'s thresholds; `Tweaks::armor_condition` is also exposed live via `StewVal`/`StewieGetValue` |
 | Barter Prices by Kind | `bUseCustomBarterPriceMultipliers` | `menu::model::BarterKindMults` (set from the tweaks by `tweaks::sync`): `refresh_trade` multiplies each row's worth by its kind's multiplier, buying on the merchant's side and selling on the player's, before the barter multiplier; `WaterPurified` keeps 1 under the water option |
 | More Precise RAD Meter | `bMorePreciseRadMeter` | `radiation::set_rad_decimals` (0 off): `value_text` writes the resisted rads a second with that many places, for the hand-built and tile HUDs both |
 | Hardcore Rules One by One | `bHardcoreTweaks` | ammo: `fnv_sim::inventory::WeightRules::ammo_weight` (the player's, from `Game::sync_perk_weights`) overrides the Hardcore switch in `totals_with`; companions: `functions::actor::essential`; sleep: `Game::pass_hours_healing` |
 | Equip Broken Items, Keep Broken Items Equipped | `bEquipBrokenItems`, `bKeepBrokenItemsEquipped` | `fnv_sim::World::set_player_equips_broken` (set each frame by the game) lifts `SimError::Broken` for the player; `combat::set_broken_kept`: `equip_sync` leaves a broken weapon in the hand, `wear_weapon` keeps the player's on breaking without the message, and `broken_in_hand` holds the trigger (gun and melee) until it is repaired |
 | Hostiles Prioritize Player | `bHostilesPrioritizePlayer` | `Game::prefer_player` runs after each fighter's targets settle: when `Awareness::own_target` is a teammate and the player is detected at the threshold, one roll (start or mid chance, from the awareness module's own sequence) sets `Awareness::prefer_player`, which `combat_target` honours while the player is detected; cleared out of Combat |
 | Key Repeat Acceleration | `bKeyRepeatAcceleration` | `key_repeat`: in a menu a held arrow, W/A/S/D or Page key (the pad's too, through `pad::menu_keys`) is released and pressed again after `FIRST_DELAY` then every `INTERVAL`; `Acceleration` (set by `tweaks::sync`) divides the interval by its multipliers after its delays |
-| Scale Explosion Shake | `bScaleExplosionShake` | `shake`: each `ExplosionFx` within reach (`rumble::explosion`'s pulse) adds a fading shake that turns the camera after it is placed; `ShakeScale` (set by `tweaks::sync`, 1 with the switch off) multiplies it |
+| Scale Explosion Shake | `bScaleExplosionShake` | `shake`: each `ExplosionFx` within reach (`rumble::explosion`'s pulse) starts a fading shake that turns the camera after it is placed (overlapping shakes do not add up: the strongest leads, #9055); `ShakeScale` (set by `tweaks::sync`, 1 with the switch off) multiplies it |
 | Take All Confirmation | `bTakeAllConfirmation` | `menu::model::MenuModel::take_all_confirm` (set by `tweaks::sync`): `apply` turns the first Take All of enough listed units into a status question (`confirming_take_all`); the next acting command, Take All included, ends it |
 | Repair All Confirmation | `bRepairAllConfirmation` | `repair::Open::confirming`: in `keys` a Repair All at or over the price only asks (the button's text, `View::confirming`, the tiles' `button_text` too); the next Repair All pays, a row's repair or a move takes it back |
 | Exterior and Interior Door Icons | `bInteriorExteriorMapDoorIcon` | `pipboy::data::read::Door::outside` (the destination door stands in a worldspace cell); under the switch a door's `MapMark::outside` picks `iron_exterior_door.dds` / `iron_interior_door.dds`, and when those are not in the load order the plain door, an interior one at `INSIDE_DOOR_DIM` |
 | Fatigue Indicator | `bHUDFatigueIndicator` | `hud_needs::watch` reads the player's Fatigue against its base under the switch; `fatigue_look` gives the word's look, `draw` sets it out as a sixth word at `FATIGUE_X`. The tile HUD's five texts are the file's and stay as they are |
 | Switch Device by Pressing | `bToggleControllerIfAttackPressed` | `tweaks::toggle_device` (PlaySet::Input): with the keyboard working, a pad's South just pressed sets `bindings::Bindings::device` to Controller; with the controller, a left click sets it back; not while the Controls tab listens for a binding |
-| Companions on the World Map | `bNoMinCompanionMapDistance`, `bMapShowUnconsciousCompanions`, `bCompanionsUseLocationFontOnMap` | base: `pipboy::data::map_companions` lists the teammates in exterior cells of the map's family, less those within `COMPANION_MIN_DISTANCE` of the player and the knocked out; `world_map` writes their names in font 2 under the arrow. The switches drop the distance, keep the knocked out (red) and use font 1. Hand-built Pip-Boy only |
+| Companions on the World Map | `bNoMinCompanionMapDistance`, `bMapShowUnconsciousCompanions`, `bCompanionsUseLocationFontOnMap` | base: `pipboy::data::map_companions` lists the teammates in exterior cells of the map's family (materialized or placed), less those within `COMPANION_MIN_DISTANCE` of the player and the knocked out; `world_map` and the tile-drawn `MapMenu` (`tiles::map_menu::map_companion_pieces`) write their names in font 2 under the arrow. The switches drop the distance, keep the knocked out (red) and use font 1 |
 | Summon Companions from the Map | `bMapSelectableCompanions` | `pipboy::data::world_map` keeps the companions within `SUMMON_REACH` of the highlight box (`DataState::companions_under`); a map click on them sends `SummonCompanions` in place of a travel ask, and `summon_companions` calls `Game::summon_teammates`, which places them as `bring_teammates` does (`place_beside_player`) |
 | Weapon poisons, No Poison Confirmation, Show Weapon Poison Effects | `bNoPoisonConfirm`, `bShowWeaponPoisonEffects` | base: `fnv_game::weapon_poison` (`is_poison`, `use_poison`, `take_poison_hit`; `PlayerState::weapon_poisons`, saved); `aid::use_poison` from the script layer's item use gives a refused or asking poison back; `combat::hit_items` adds the poison to a landed player hit's items. The switches: `Tweaks::no_poison_confirm`, `pipboy::items` (the card's line) |
 | Grenade indicator, Hide Grenade Indicator, No Indicator for Harmless Blasts, Mark Objects About to Explode | `bDisableGrenadeIndicator`, `bHideGrenadeIndicatorForNoDamageExplosions`, `bExplodingDestructibleIndicator` | base: `grenade_indicator` draws the menu files' `template_explosive_indicator` for each live grenade (`Combat::live_grenades`) whose blast reaches the player, on the grenade or on the view's edge pointing at it (observer check 190). The switches: `TweakSettings::no_grenade_indicator`, `grenade_indicator_skip_harmless` (explosion damage 0), `grenade_indicator_destructibles` (`Game::burning_explosives`) |
 | Repair Kits in the Repair List | `bUseWeaponRepairKitsInRepairMenu` | `fnv_game::repair` (`is_weapon_repair_kit`, `kit_condition`, the kit script's rule); `pipboy::repair::with_kits` adds the carried kits to a weapon's offer, `Session::after` gives a kit's result, Use takes one kit. The switch: `Tweaks::repair_kits_in_list` |
-| Idle vanity camera, Vanity Camera Returns to First Person | `bVanityCamReturnsToFirstPerson` | base: `vanity` starts the circling camera (`control::Orbit`) after `fVanityModeAutoDelay` (120) s without input and ends it at any input (observer check 191). The switch: `TweakSettings::vanity_returns_first`, read by `vanity::end_view` from `vanity` and from `control::read_controls`'s Toggle POV release |
+| Idle vanity camera, Vanity Camera Returns to First Person | `bVanityCamReturnsToFirstPerson` | base: `vanity` starts the circling camera (`control::Orbit`) after `fVanityModeAutoDelay` (120) s without input and ends it at any input (observer check 191). The switch: `TweakSettings::vanity_returns_first`, read by `vanity::end_view` from `vanity` and from `control::read_controls`'s Toggle POV release. The vanity camera on a key (Gameplay › Camera, #6536; player-body.md §1.4) starts only in third person, so the switch has nothing to put back after it |
 | Target Projectiles in V.A.T.S., Mines Too, Your Own Projectiles, Ignores Non-Explosive | `bTargetProjectilesInVATS`, `bVATSTargetPlayerProjectiles`, `bVATSIgnoreNonExplosiveProjectiles` | `vats_mode::projectile_under` picks from `Combat::vats_projectiles` by `ProjectileRules`; `mark_projectile` marks it (target FormId 0, `Spot::projectile`), `follow` tracks it and drops it when it ends; a landed shot asks `Combat::shoot_down`. Mines lying armed are marked as objects (`Mines::is_live`) and set off by the shot as destructibles. The switches: `Tweaks::vats_target_projectiles`, `vats_target_mines`, `vats_target_own_projectiles`, `vats_ignore_non_explosive` |
-| Revive Unconscious Companions | `bReviveUnconsciousCompanions` | `fnv_game::unconscious` (`can_revive`, `revive`: the master's Stimpak used up, then the usual getting up; `essential_down` for the time); `activate::actor_action_in` gives `Action::Revive`, Activate calls `revive`. The switches: `Tweaks::revive_companions`, `revive_down_seconds` |
+| Revive Unconscious Companions (+ On Changing Cells) | `bReviveUnconsciousCompanions` (`bReviveWhenChangingCells`) | `fnv_game::unconscious` (`can_revive`, `revive`: the master's Stimpak used up, then the usual getting up; `essential_down` for the time; `revive_companions_on_cell_change` wired from `tweaks::revive_companions_on_arrival`); `activate::actor_action_in` gives `Action::Revive`, Activate calls `revive`. The switches: `Tweaks::revive_companions`, `revive_down_seconds`, `revive_on_cell_change` |
 | Clicking the Tab Sorts | `bClickingActiveTabTogglesSorting` | `pipboy::apply_input` steps `PipBoy::item_sort` on a click on the open tab; `pipboy::items::keys` hands it to the model (`Command::SetSort`); `menu::model::SortBy::apply` orders the player's list after the category filter. The switch: `TweakSettings::tab_click_sorts` |
 | Repair Items Preview | `bRepairItemsPreview` | `pipboy::repair::keys` opens a `Session` with `preview` when Alt is held (the full-condition and skill checks skipped), and refuses Use in it. The switch: `Tweaks::repair_preview` |
+| WASD as Arrow Keys in Menus | `bUseWASDAsArrowKeys` | `menu::menu_keys` (Barter adds `A`/`D` on top of `ArrowLeft`/`ArrowRight` for column focus and maps `Space` to Accept while `Enter`/`NumpadEnter` keep picking items), `menu::quantity_keys` (`A`/`D` added to arrows, `Space`/`Enter` confirm), `wait::keys` (`Space` accept), and `crafting::keys` (`A`/`D` added to arrows for filter/quantity step, `Space` accept); vanilla bindings stay unchanged when off (`Tweaks::wasd_as_arrow_keys`, also exposed via `StewVal`/`StewieGetValue`) |
 | Crippled Legs: Pain When Falling | `bCrippledLimbsPlayPainSoundWhenFalling` | `falls::hurt` says the player's `Hit` combat line (`Game::combat_line`) when the fall's height reaches `Tweaks::crippled_fall_pain` and either leg is crippled (`falls::crippled_leg`) |
 | Quantity Menu Respects Companion Carry Cap | `bQuantityMenuRespectsCompanionCarryCap` | `menu::apply_input` sets `MenuModel::companion_carry` (the teammate's CarryWeight) before a store; `asks_quantity` caps the prompt by `menu::model::carry_cap` against the container list's weight. The switch: `Tweaks::quantity_companion_cap` |
 | Skip Death Camera | `bSkipDeathcamHotkey` | nvforever `death_cam::watch` moves the camera's clock to `SKIPPED` (past the fade and the slow motion) on Left Alt or a late left click. The switches: `TweakSettings::skip_death_cam`, `skip_death_cam_attack` |
 | Armor Prevents Blood Decals | `bArmorPreventsBloodDecals` | the projectile hit path in `combat.rs` sets `ImpactFx::no_decal` when `blood_stopped` (the weapon's damage against `target_armor`'s DT); `show_impact` now keeps a decal already refused. The switch: `Tweaks::armor_blocks_blood` |
-| Console in the Pause Menu | `bReplaceHelpWithConsole` | `pause::entries` adds `Entry::Console` after Settings; choosing it sets `Console::open_asked` and asks to resume; `console::toggle` opens it once the world is free. The switch: `TweakSettings::help_is_console` |
-| Robot Companions Heal With Scrap Metal | `bRobotCompanionsHealWithScrapMetal` | `fnv_game::companion_wheel`: `wheel_scrap` (robot, SpareParts carried) turns Use Stimpak's context and use to Scrap Metal; `scrap_heal` restores the health. The switches: `Tweaks::robots_heal_with_scrap`, `robot_heal_base`, `robot_heal_per_repair`, `robot_heal_expert` |
+| Console in the Pause Menu | `bReplaceHelpWithConsole` | `pause::entries` adds `Entry::Console` after Settings, labelled from `TweakSettings::console_label` (`[Help Button Replacer] sButtonLabel` [documented: Stewie Tweaks v10.05 Readme & generated `nvse_stewie_tweaks.ini`]; read at startup from `NVForever.ini` `[Settings] tweak-help-console-label` via `tweaks::read_help_console_label`, defaulting to `"Console"` when empty [design]); choosing it sets `Console::open_asked` and asks to resume; `console::toggle` opens it once the world is free. The switch: `TweakSettings::help_is_console` |
+| Robot Companions Heal With Scrap Metal | `bRobotCompanionsHealWithScrapMetal` | `fnv_game::companion_wheel`: `wheel_scrap` (robot, SpareParts carried) turns Heal's context and use to Scrap Metal; `scrap_heal` restores the health. The switches: `Tweaks::robots_heal_with_scrap`, `robot_heal_base`, `robot_heal_per_repair`, `robot_heal_expert` |
 | D-Pad Changes Weapon | `bWeaponCycleUpDownHotkeys` | `weapon_wheel::read` takes the D-pad's left and right from the controls Hotkey 4 and Ammo Swap and steps as the mouse wheel's tweak does. The switch: `TweakSettings::dpad_cycles_hotkeys` |
 | Location Discovered Sound | `bCustomLocationDiscoveredSound` | a `ChoiceList` row (`tweaks::pick_discovered_sound`) keeps `TweakSettings::discovered_sound`; `quest_messages` plays it for `QuestNotice::Discovered` by Editor ID |
 | Alternate Level-Up Sounds | `bAlternateLevelupSounds` | `xp_meter::alternate_level_sound` picks A or B for the coming level; `level_up` plays it by Editor ID. The rows: `amount!` counts and `sound_list!` lists (`TweakSettings::level_sound_*`) |
@@ -637,7 +652,7 @@ unless the player binds them, so nothing changes until then.
 | Low-health heartbeat, Heartbeat Fades | `bHeatbeatSoundsFade` | base: `heartbeat` loops `UIHealthHeartbeatALP` under `LOW`; `sfx::LoopScale` sets a loop's share of its volume. The switch: `TweakSettings::heartbeat_fade`, `heartbeat_fade_seconds` (`heartbeat::faded`) |
 | Terminal close fade, Terminal Fade Time | `bTerminalFadeTime` | base: `terminal::close` marks the backdrop and screen `FadeOut`, `fade_out` dims and removes them, `draw` keeps the picture while it fades. The switch: `TweakSettings::terminal_fade`, `terminal_fade_seconds` |
 | Loaded ammo marked, Containers Show Equipped Ammo | `bContainersShowEquippedAmmo` | `MenuModel::current_ammo` (set by `tweaks::sync` from `Combat::player_ammo`) marks `Row::loaded`, drawn as the equipped square (`pipboy::items`, `menu::look`). The switch: `TweakSettings::containers_show_ammo` |
-| Critical-hit message, Name the Limb | `bCriticalHitMessagesIncludeLimbName` | base: `combat::hit_actor` emits a `NoteShown` with the `sCriticalStrikeIcon` icon for the player's critical; the switch `Tweaks::crit_message_limb` adds `limb_name` of the part |
+| Critical-hit message, Name the Limb | `bCriticalHitMessagesIncludeLimbName` | base: `combat::hit_actor` emits a `NoteShown` with the default Vault Boy corner-message icon (`icon: None`, since `sCriticalStrikeIcon` is unused) for the player's critical; the switch `Tweaks::crit_message_limb` adds `limb_name` of the part |
 | Map marker added, Names the Place | `bDescriptiveMarkerAddedMessage` | base: `marker_added::watch` notes markers joining `PlayerState::map_markers` while played; the switch `TweakSettings::descriptive_marker_added` adds the name from `pipboy::data::read::markers` |
 | Hardcore need messages, Disable Needs Messages | `bDisableNeedsMessages` | base: `Game::update_need_stages` shows the masters' sDehydration/sSleepDeprevation Increase, Decrease or NotSick (`needs::need_change`); the switches `Tweaks::no_dehydration_messages`, `no_sleep_messages` |
 | Water Sources Show H2O | `bWaterSourcesShowH2O` | `activate`'s prompt for a water source adds `water_label` with the Dehydration change of its water's effect. The switch: `Tweaks::water_shows_h2o` |
@@ -650,7 +665,7 @@ unless the player binds them, so nothing changes until then.
 | Custom Popup Icons | `bCustomPopupIcons` | `needs::need_icon` gives the `NoteShown` its picture. The switch: `Tweaks::need_icons` |
 | Repair Only at a Workbench | `bPreventRepairIfNotAtWorkbench` | `Game::at_workbench` (the crosshair reference runs `CraftingWorkbenchRecipesScript`); `pipboy::repair::keys` refuses Open without it. The switch: `Tweaks::repair_at_workbench` |
 | Character Radiation | `bCharacterRadiation` | `Game::tick_actor_radiation` (after the player's `tick_radiation`) shifts each actor's Rads; `actor_radiation_stage` keeps its stage spell. The switches: `Tweaks::character_radiation`, `character_radiation_stages` |
-| Kill Camera Outside V.A.T.S., Focuses on the Hit Location | `bUseHitLocationInCinematicKillcams` | `combat::PLAYER_KILLS` (the player's kills, `hit_actor`); `kill_cam::update` makes a shot of one outside VATS mode after `fKillCameraCooldown`; `part_rise` sets `Show::focus`. The switches: `TweakSettings::kill_cam_outside_vats`, `kill_cam_hit_location` |
+| Kill Camera Outside V.A.T.S., Focuses on the Hit Location | `bUseHitLocationInCinematicKillcams` | `combat::PLAYER_KILLS` (non-VATS player kills, `hit_actor`); `kill_cam::update` builds an outside-VATS shot with `VATS_ACTION_KILL_CAM` (18) so `pick_camera_path` routes to `*KC` paths via `GetVATSValue(6, 18)`, applying `fKillCameraCooldown` only when a camera actually plays [design: #6910]; `part_rise` sets `Show::focus`. The switches: `TweakSettings::kill_cam_outside_vats`, `kill_cam_hit_location` |
 | (already so) | `bReloadSoundsAffectedByTimescale` | `audio_out::SoundSpeed` (from `script::time_multiplier`) sets the speed of every slowed category's sound, the `Sound:` keys of reload clips among them (`anim_sounds::sound_heard`) |
 | Region Name on the HUD | `bHUDShowRegionNames` | `fnv_game::nvse_jg5::player_region_name` (the player's cell's XCLR regions, the first with an RDMP map name, outdoors); `hud::place_name` draws it over the compass, kept per cell. The switch: `TweakSettings::hud_region_names` |
 | Move While the Pip-Boy Comes Up | `bMoveDuringOpenPipboyAnim` | `menu::open_menus` does not enter `PlayState::Menu` for the inventory; `menu::keep_menu_state` enters it once the Pip-Boy's phase is past Raising (at most 3 frames waiting for it to start). The switch: `TweakSettings::move_during_pipboy_raise` |
@@ -660,6 +675,7 @@ unless the player binds them, so nothing changes until then.
 | Hold and Release Throws | `bHoldAndReleaseThrowables` | `combat::fire`: the cycle's `WindUp` is not let reach 0 while the trigger is held (`WeaponAnim::throw_held`); nvforever `player_body` keeps the wound-up clip at its `Hit` key (`wound_hit`). The switch: `Tweaks::hold_release_throws` |
 | Enemies Can Disarm You | `bNPCsCanDisarmPlayer` | `hit_actor` pushes the player's crippled arm to `HitFeedback::disarms` (not their own hits); `combat::disarm` drops `Combat::weapon` with `drop_equipped` and says so on the HUD. The switch: `Tweaks::npcs_disarm_player` |
 | NPCs Drop Live Grenades | `bNPCsDropLiveGrenades` | `combat::death_drops`: a held grenade (`is_grenade`) is fired as an `ActorFire` straight down from 60 units up, its holder noted in `Combat::dropped_live`, so `actor_attacks` slows the projectile to `LIVE_DROP_SPEED`. The switch: `Tweaks::npcs_drop_live_grenades` |
+| Keep Chosen Ammo | `bRememberWeaponAmmos` (`tweak-keep-chosen-ammo`) | `combat::Combat::chosen_ammo` remembers the player's last chosen ammo type per weapon base form across Ammo Swap, weapon-wheel ammo swaps, holstered swaps, Full Reload Swaps Ammo, and Reload Swaps Spent Ammo, used on `equip_sync` (and weapon-wheel preview) when still in the weapon's ammo list and carried, falling back to `ammo_for` while retaining the remembered choice when temporarily out of stock; persisted in `EngineSnapshot::chosen_ammo` beside `magazine_ammo` (#1574) and remapped on load-order changes. Wired to `[Tweaks] bRememberWeaponAmmos` in `tweaks::apply_modular_overrides_to_settings` for modular `Data\NVSE\Plugins\Tweaks\INIs\*.ini` overrides beneath `NVForever.ini` (and queryable via `StewieGetValue`/`StewVal` across both `nvse_stewie_tweaks.ini` and `Tweaks\INIs\*.ini`; base `nvse_stewie_tweaks.ini` remains fallback-only per #3535) [documented: lStewieAl's Tweaks 10.05 (`https://www.nexusmods.com/newvegas/mods/66347`) `nvse_stewie_tweaks.ini` `[Tweaks]`: `; remember ammo type and count for all player weapons` / `bRememberWeaponAmmos = 0` (no DLL or source consulted); Remember Selected Ammo mod description ("Not let the game forget your selected ammo type after switching, unequipping or dropping the gun"), #3305, #3877; design: remembers the chosen ammo type per weapon base form while magazine ammo counts are already tracked per weapon via `magazine_ammo`; player only, off by default, saved with the game] |
 | (already so) | `bNoKillcamKillSound`, `bDisableHitShader`, `bNoScreenshotPopup`, `bNoInteriorBlackLoadingScreen` | NVForever plays no kill-camera kill sound, draws no hit shader, shows no screenshot message and shows an interior's picture rather than black; nothing to switch |
 
 Every tweak has now been looked at against the code: each "to do" row says what it
@@ -672,18 +688,22 @@ tweak asks ("already so").
 
 ## Next
 
-The "to do" rows, the ones Viva New Vegas turns on first. Not yet: reading a player's
-own `nvse_stewie_tweaks.ini` as the starting values (it would need the INI read from the
-game's Data folder, read-only).
+The "to do" rows, the ones Viva New Vegas turns on first. Not yet: importing a player's
+base `nvse_stewie_tweaks.ini` as starting values for NVForever-owned options (the base
+file remains fallback-only for `StewieGetValue` / unbound queries). By maintainer
+decision (2026-11-24, #3535), mod-shipped modular override folders
+(`Data\NVSE\Plugins\Tweaks\INIs\*.ini` and `Data\NVSE\Plugins\Tweaks\GameSettings\*.ini`)
+may override NVForever tweak settings and load-order GMSTs at startup beneath
+`NVForever.ini` ([stewie-modular-inis.md](../spec-notes/stewie-modular-inis.md)).
 
 ## Catalogue
 
 <!-- generated: the table below lists every tweak of AllTweaks.json (v9.87) by its INI key -->
 | Status | Count |
 |---|---|
-| done | 594 |
+| done | 595 |
 | to do | 0 |
-| unsure, skipped | 24 |
+| unsure, skipped | 23 |
 | n/a | 17 |
 | skipped: fix | 10 |
 
@@ -704,8 +724,8 @@ game's Data folder, read-only).
 | `bAutoUnlockTerminals` | done |  | 2 | Skip Easy Hacks (switch + margin slider; the XP option not built) |
 | `bAutoWeaponJamWhileFiring` | done |  |  | already so: every shot rolls the jam, mid-burst too |
 | `bBarterAffectsRepairCosts` | done |  | 3 | Barter Lowers Repair Costs (our rule: a percent off at Barter 100, in proportion below; no perk modifiers) |
-| `bBarterCheckActorBuySellFlags` | done |  | 2 | Merchants Keep to Their Lists (the ammo and perk options not built) |
-| `bBillyGoatMode` | done |  | 3 | Steepest Walkable Slope (30-80 degrees; one angle for walking, jumping and auto-walk) |
+| `bBarterCheckActorBuySellFlags` | done |  | 2 | Merchants Keep to Their Lists (Stimpaks follow Stimpaks, ignoring Chems; the ammo and perk options not built) |
+| `bBillyGoatMode` | done |  | 3 | Steepest Walkable Slope (32-82 degrees, 47 the usual; one angle for walking, jumping and auto-walk) |
 | `bCapSkillsBySPECIAL` | done |  | 5 | Skills Capped by S.P.E.C.I.A.L. (defaults ours: 50 + 5 per attribute point, cap 100) |
 | `bCharacterRadiation` | done |  | 1 | Character Radiation (with Sickness Too, its bAllowRadiationStages): every loaded living actor takes the rads of the markers and explosion zones where it stands, cut by its Rad Resistance; with the option the masters' radiation stages' effects follow its Rads. NVForever gives no actor but the player radiation otherwise, creatures included, so the switch covers creatures too |
 | `bClearNearbyPlayerMarker` | done |  | 1 | Clear Marker When Near (0 to 2000 units; goes once the player has been farther) |
@@ -716,7 +736,7 @@ game's Data folder, read-only).
 | `bCripplingDoesntDisarm` | done |  |  | Crippling Never Disarms |
 | `bCritChanceIgnoresFireRate` | done |  |  | Automatic Criticals Not Cut by Fire Rate |
 | `bCustomArmorConditionPenalty` | done |  | 1 | Armour Condition Penalty (x0 to x2 on the penalty below half condition; the repair menus still show DT at x1) |
-| `bCustomSpecialPoints` | done |  | 1 | S.P.E.C.I.A.L. Points (30 to 70; a script's own total still wins) |
+| `bCustomSpecialPoints` | done |  | 1 | S.P.E.C.I.A.L. Points (30 to 70; a script's own total still wins, except the default 40, which the tweak replaces) |
 | `bDisableFastTravel` | done |  |  | No Fast Travel |
 | `bDisableReloadingNonEmptyClip` | done |  | 2 | Reload Only When Empty (the energy-only and looping options not built) |
 | `bDisarmRequiresSkill` | done |  | 2 | Disarming Needs Skill, with the two multipliers |
@@ -734,14 +754,14 @@ game's Data folder, read-only).
 | `bFreeWildWasteland` | done |  |  | Free Wild Wasteland (editor ID WildWasteland, a trait on offer) |
 | `bFrenzyGrantsPlayerXP` | done |  |  | Frenzied Kills Earn Experience (Aggression 3) |
 | `bGodModePreventsJamAnims` | done |  |  | No Jams in God Mode |
-| `bGrabbingItemsIsCrime` | done |  | 1 | Grabbing Is Stealing (any value; the minimum-value option not built) |
+| `bGrabbingItemsIsCrime` | done |  | 1 | Grabbing Is Stealing with Grabbing Is Stealing: Min Value (`fMinValue`, slider 0–500 caps; stack count × base item value) |
 | `bHardcoreTweaks` | done |  | 3 | Hardcore Rules One by One: Ammo Has Weight, Companions Cannot Die, Sleep Heals, each whatever the mode |
 | `bHittingWeaponsDoesntDamageThem` | done |  |  | Shots Spare Weapons |
 | `bHoldToActivate` | done |  | 9 | Hold to Activate: E held half a second (ours) on containers and bodies, furniture and water, each a switch (bContainers, bFurniture, bWater). Not built: crafting (nothing marks a workbench), taking items while held, the stealing delay |
 | `bHoldToHolsterMeleeWeapons` | done |  |  | already so: a tap reloads, holstering needs the hold, and melee drops the reload |
 | `bHostilesPrioritizePlayer` | done |  | 3 | Hostiles Prioritize Player with Chance at the Start, Chance Mid-Fight and Detection Needed; one roll for each companion a fighter would pick |
 | `bImprovedHacking` | done |  | 10 | eight Hacking switches/options (symbols do nothing, no repeat guesses, dud when attempts full, duds spare tried words, mark guesses as duds, keep matching characters, compact guess log, replenish bonus attempts); overscroll and print-speed options not built |
-| `bJumpingCostsAP` | done |  | 3 | Action Points per Jump (slider 0-50; the combat-only and jump-anyway options not built) |
+| `bJumpingCostsAP` | done |  | 3 | Action Points per Jump (slider 0-50, plus Only in Danger (`bCombatOnly` checking player in danger per 9.70) and Jump Without Enough AP (`bJumpWithoutEnoughAP`)) |
 | `bJumpSwimsUpwards` | done |  | 2 | Jump Swims Upwards (at the walking stroke speed; the sub-options not offered) |
 | `bJumpWhileOverencumbered` | done |  |  | already so: NVForever never refuses the jump when over-encumbered |
 | `bKeepFallHeightOnLoad` | done |  |  | Keep Fall Height on Load (the save keeps the player's fall top) |
@@ -766,6 +786,7 @@ game's Data folder, read-only).
 | `bNoFastTravelIfLegsCrippled` | done |  | 1 | No Travel on a Crippled Leg (NVForever's own refusal text) |
 | `bNoFreeBarterItems` | done |  | 1 | Price for Worthless Things (slider, 0-10 caps) |
 | `bNoGrabOwnedItems` | done |  |  | No Grabbing Owned Items |
+| `bNoLockEncounterZoneLevels` | done |  |  | No Encounter Zone Level Lock: encounter zones recompute their level from the player's current level instead of freezing on first visit (`fnv_sim::zones`, `fnv_game::zones`, `GetZoneLevel`; [documented: lStewieAl's Tweaks 10.05 (`https://www.nexusmods.com/newvegas/mods/66347`) `nvse_stewie_tweaks.ini` `[Tweaks]`: `; don't freeze the level of encounter zones when they are first visited` / `bNoLockEncounterZoneLevels = 0`; no DLL or source consulted]; [design: respects zone `min_level` and `Match PC Below Minimum Level` including session overrides, while already-fixed references keep their fixed levels until cell reset]) |
 | `bNoLockFailedTerminals` | done |  |  | No Terminal Lockout |
 | `bNoPlayerStaggerAnims` | done |  |  | No Player Stagger |
 | `bNoSkillTags` | done |  | 6 | No Skill Tags (the outline, percent and XP options not built) |
@@ -799,18 +820,19 @@ game's Data folder, read-only).
 | `bReloadWhileFiring` | done |  |  | Reload While Firing (during the last shot's recovery) |
 | `bRememberBobbyPinHealth` | done |  |  | Remember Bobby Pin Wear (kept on the player in the save) |
 | `bRepairScalesCraftingCondition` | done |  |  | Crafting Uses Repair (half condition at Repair 0, whole at 100) |
+| `fCraftedItemHealthPct` | done |  |  | Crafted Item Condition: sets the condition percent of crafted weapons and armour (`crafting::make_recipe`, `fnv_game::tweaks::crafted_output_condition`; [documented: lStewieAl's Tweaks 10.05 (`https://www.nexusmods.com/newvegas/mods/66347`) `nvse_stewie_tweaks.ini` `[Tweaks]`: `; set the condition of the items returned from crafting (default is 80%)` / `fCraftedItemHealthPct = 80.000000`; no DLL or source consulted]; [design: defaults to `0.0` / off so unmodded vanilla crafting stays unchanged, clamped to `0.01..=1.0`, `bRepairScalesCraftingCondition` keeps precedence when enabled, and live `StewVal` binding]) |
 | `bRepairsRewardXP` | done |  | 1 | Experience per Repair (slider; Pip-Boy repairs) |
-| `bReviveUnconsciousCompanions` | done |  | 3 | Revive Unconscious Companions: a knocked-out companion's prompt is Revive (our word; sPrompt not built, no text field); E uses a Stimpak and they get up at once, else a corner line says one is needed. Revive: Companions Stay Down is fUnconsciousTime (0 keeps our 10 s) |
-| `bRunningCostsAP` | done |  | 8 | Action Points per Second Running (slider 0-20, a flat rate; the Endurance formula not built) |
+| `bReviveUnconsciousCompanions` | done |  | 3 | Revive Unconscious Companions: a knocked-out companion's prompt is Revive (our word; sPrompt not built, no text field); E uses a Stimpak and they get up at once, else a corner line says one is needed. Revive: Companions Stay Down is fUnconsciousTime (0 keeps our 10 s), and Revive: On Changing Cells is bReviveWhenChangingCells |
+| `bRunningCostsAP` | done |  | 8 | Action Points per Second Running (slider 0-20, flat rate for standing runs) plus Action Points per Second Sneak-Running and Sneak-Running AP: Endurance Factor (`fSneakAPDrainCostBase + fSneakRunAPEnduranceMult * (Endurance - 5)` [documented: Stewie Tweaks v10.05 generated `nvse_stewie_tweaks.ini` `[Running Costs AP]` comment, Readme & `AllTweaks.json`; hypothesis: sign vs. v10.05 Readme `(5 - Endurance)` standing-run formula unobserved in original binary; design: clamp at 0, off when base is 0, Endurance fallback of 5]) |
 | `bRunSlowerInWater` | done |  | 1 | Wading Pace (slider; deeper water slows more) |
 | `bScalePlayerMeleeReach` | done |  | 3 | Melee Reach (multiplier slider; the min and max options not built) |
 | `bScaleWeaponVolume` | done |  | 2 | Your Weapon Volume and Others' Weapon Volume (shot sounds scaled, in percent) |
-| `bScopeHoldBreath` | done |  | 7 | Hold Breath Through a Scope (Shift; the weapon requirement and key options not built) |
+| `bScopeHoldBreath` | done |  | 7 | Hold Breath Through a Scope (Shift, plus optional Activate key (`bActivateHoldsBreath`); the weapon requirement and custom keycode options not built) |
 | `bSellStolenItems` | done |  |  | already so: barter never checks stolen items |
 | `bSemiAutoQueue` | done |  | 2 | Semi-Auto Shot Queue (slider, up to 0.5 s before the weapon is ready) |
 | `bSeparateAlcoholEffects` | done |  |  | already so: effects are kept per item, so different drinks stack |
 | `bSkipVeryEasyLocksAtMaxSkill` | done |  | 2 | Skip Easy Locks (+ margin; full XP; use again to go through) |
-| `bSleepHealingMinDuration` | done |  | 2 | Sleep Healing Min Duration (hours; every bed, the bed's owner is not known; bMiscStatRequiresSleepDuration not done) |
+| `bSleepHealingMinDuration` | done |  | 2 | Sleep Healing Min Duration (hours; every bed, the bed's owner is not known) with Sleep Healing: Stat Needs Full Duration (`bMiscStatRequiresSleepDuration`, default on) |
 | `bSleepOnChairs` | done |  |  | Sleep on Chairs |
 | `bSlowBreathRegen` | done |  | 2 | Slow Breath Regen (seconds of breath a second at the surface; the meter already stays up until whole) |
 | `bSneakAttackWithoutCrouching` | done |  |  | Sneak Attacks Standing |
@@ -835,7 +857,6 @@ game's Data folder, read-only).
 | `iPerksPerLevel` | done |  | 1 | Perks per Level (1 to 5) |
 | `bMoreFrequentNPCLightUpdates` | unsure, skipped | yes | 1 | NVForever lights actors its own way; unclear what to change |
 | `bHipFireAnimsWhileScoped` | unsure, skipped |  |  | depends on alternate animations |
-| `bNoLockEncounterZoneLevels` | unsure, skipped |  |  | encounter-zone level locking not yet checked in NVForever |
 | `bSneakingDoesntForcePowerAttacks` | unsure, skipped |  |  | depends on separate animations |
 | `bStrengthAffectsAllThrowables` | unsure, skipped |  |  | how fThrowingStrengthPenalty shortens a throw is not documented (the GECK wiki export names the setting but has no page for it), and NVForever applies it to no throw yet |
 | `bUseArmorRepairKitsInRepairMenu` | unsure, skipped |  |  | the masters have no armour repair kit, and nothing in the data marks a mod's item as one or says how much it repairs |
@@ -871,7 +892,7 @@ game's Data folder, read-only).
 | `bNoScaleNpcDamageByCondition` | done |  |  | NPC Weapons Hit Whole |
 | `bNoScaleNpcDamageResistanceByCondition` | done |  |  | NPC Armour DR Ignores Condition |
 | `bNoScaleNpcDamageThresholdByCondition` | done |  |  | NPC Armour DT Ignores Condition |
-| `bNoSelfExplosionDamage` | done |  |  | Own Blasts Spare the Player |
+| `bNoSelfExplosionDamage` | done |  | 1 | Own Blasts Spare the Player with Own Blasts Spare Non-Hostiles (spares friendly and neutral living actors too) |
 | `bNoSelfMeltdownDamage` | done |  | 3 | No Self Meltdown Damage (the player and companions; the three sub-options as one) |
 | `bNoSneakAttacksCriticals` | done |  |  | No Sneak Criticals |
 | `bNoVATSTargetInvisible` | done |  |  | already so: cloaked actors are barred without Enhanced Sensors |
@@ -904,6 +925,7 @@ game's Data folder, read-only).
 | `bFasterControllerPOVRotate` | done | yes |  | Faster Controller Camera Circling (twice as fast, ours) |
 | `bFasterEnterLockpickMenu` | done | yes |  | already so: the lockpick menu opens at once |
 | `bFasterHackingTransition` | done | yes |  | Faster Hacking Exit (0.5 s instead of 2 s) |
+| `bFasterSleepWait` | done | yes |  | Faster Sleep and Wait: shortens the Sleep/Wait hour countdown (`wait::pass_hours`, `FASTER_HOUR_SECONDS` = 0.15 s vs default `HOUR_SECONDS` = 0.5 s; [documented: lStewieAl's Tweaks 10.05 (`https://www.nexusmods.com/newvegas/mods/66347`) `nvse_stewie_tweaks.ini` `[Tweaks]`: `; increase the hour countdown speed while waiting or sleeping` / `bFasterSleepWait = 1`; no DLL or source consulted]; [design: NVForever's own 0.15 s pace and `StewVal` binding]) |
 | `bFasterSaveMenuClose` | done | yes |  | already so: saving leaves the pause menu open, no wait |
 | `bGodmodePreventsLegCrippleSound` | done | yes |  | Quiet Landings in God Mode (NVForever's pain sound on a fall is the hard-landing sound) |
 | `bHideCrosshairInKillcams` | done | yes |  | already so: no crosshair in a kill camera |
@@ -986,7 +1008,7 @@ game's Data folder, read-only).
 | `bRemoveLandingAnim` | done |  |  | No Landing Animation (the player) |
 | `bRepairRequiresWeaponSkill` | done |  |  | Repair Needs the Weapon's Skill (Pip-Boy repair) |
 | `bRepeatJumping` | done |  |  | Hold to Keep Jumping |
-| `bRobotCompanionsHealWithScrapMetal` | done |  | 4 | Robot Companions Heal With Scrap Metal: for a robot companion (creature type Robot) the wheel's Use Stimpak takes the master's Scrap Metal and heals Health Each + Repair x per point + the Robotics Expert bonus (our defaults 20, 5 per 10 Repair, 25; the readme gives none). The item option (sHealingItemName) is not built: always Scrap Metal |
+| `bRobotCompanionsHealWithScrapMetal` | done |  | 4 | Robot Companions Heal With Scrap Metal: for a robot companion (creature type Robot) the wheel's Heal takes the master's Scrap Metal and heals Health Each + Repair x per point + the Robotics Expert bonus (our defaults 20, 5 per 10 Repair, 25; the readme gives none). The item option (sHealingItemName) is not built: always Scrap Metal |
 | `bScaleExplosionShake` | done |  | 2 | Scale Explosion Shake, camera multiplier; explosions now shake the view for everyone (`shake`, docs/owner-review.md); the HUD multiplier has no row: NVForever's HUD does not shake |
 | `bScopeVisibilityDelay` | done |  | 4 | Scope Delay (ms) (stops aiming while reloading was already so; the other options not built) |
 | `bSelectUnavailableRadios` | done | yes |  | Keep Stations Out of Range (the stations received before, while enabled; kept with the save) |
@@ -1010,7 +1032,7 @@ game's Data folder, read-only).
 | INI key | Status | VNV on | Options | Note |
 |---|---|---|---|---|
 | `bAddRGBSliders` | done | yes | 1 | already a row: Interface tab, hud-red / hud-green / hud-blue |
-| `bArmorConditionLabel` | done |  | 9 | Armor Condition row under the weapon's (Shown Below, Red Below, Flashing Below, In the Weapon's Place); hand-built HUD only, the body pieces' lowest condition |
+| `bArmorConditionLabel` | done |  | 9 | Armor Condition row aligned under the weapon's CND column (Shown Below, Red Below, Flashing Below, In the Weapon's Place; native X alignment covers `bAlignWithWeaponX`; live `StewVal`/`StewieGetValue`); hand-built HUD only, the body pieces' lowest condition |
 | `bEnemyHealthbarShowBuffedHP` | done | yes |  | Health Bars Count Buffs |
 | `bHideRedCrosshairOnDistantInvisibleTargets` | done | yes |  | Invisible Foes Stay Hidden (at any distance) |
 | `bColoredHUDBars` | done |  | 2 | Red Health / Action Point Bar Below (two shares) |
@@ -1020,7 +1042,7 @@ game's Data folder, read-only).
 | `bCompassLocationDistanceBasedAlpha` | done |  |  | Fade Places by Distance |
 | `bCompassNPCDistanceBasedAlpha` | done |  |  | Fade Pips by Distance |
 | `bCompassQuestHeightIndicator` | done |  |  | Quest Marker Height (a bar over or under it on the hand-built HUD's compass) |
-| `bCriticalHitMessagesIncludeLimbName` | done |  |  | Critical Hit Messages Name the Limb: NVForever now shows a corner message on the player's critical hits with the masters' sCriticalStrikeIcon (our words, owner-review 70); the tweak adds the limb struck |
+| `bCriticalHitMessagesIncludeLimbName` | done |  |  | Critical Hit Messages Name the Limb: NVForever now shows a corner message on the player's critical hits with the default Vault Boy corner icon (our words, owner-review 70; `sCriticalStrikeIcon` is documented unused on the GECK wiki, #3433); the tweak adds the limb struck |
 | `bCustomAddToInventoryMessageTimer` | done |  | 1 | Item Added Line Time (slider, seconds) |
 | `bCustomSubtitleDistance` | done |  | 1 | Subtitle Distance (slider, game units) |
 | `bDescriptiveMarkerAddedMessage` | done | yes |  | Map Marker Added Names the Place: NVForever now says "Map marker added" in the corner when a script's ShowMap adds a marker (`marker_added`, our words, owner-review 82); the tweak adds the marker's name |
@@ -1090,7 +1112,7 @@ game's Data folder, read-only).
 | `bHideCursorInDialog` | done | yes | 1 | No Pointer in Conversations |
 | `bImprovedRaceMenu` | done | yes | 3 | already so: the creator camera pans and zooms close |
 | `bInstantContinueButton` | done | yes |  | already so: Continue loads at once |
-| `bLevelUpScrollWheelSupport` | done | yes |  | Level Up: Wheel Sets Skills |
+| `bLevelUpScrollWheelSupport` | done | yes |  | Level Up: Wheel Sets Skills (also supports S.P.E.C.I.A.L. reallocation menus and Vigor Tester review/stat screens, including hovered +/- buttons and review numbers) |
 | `bLivingAnatomyShowDR` | done | yes | 1 | Living Anatomy Shows DR (the decimal and zero-hiding options not built) |
 | `bMapRemembersPosition` | done | yes | 1 | Map Remembers Its Place (in the session; the save-persistent option not built) |
 | `bNumberedComputerHotkeys` | done | yes | 1 | Number Keys on Terminals (1-9, 0 the tenth; the number prefix option not built) |
@@ -1101,7 +1123,8 @@ game's Data folder, read-only).
 | `bShowWeaponAmmoUseInMenus` | done | yes |  | Rounds per Shot |
 | `bSkipSkillMenuIfNoPointsToAssign` | done | yes |  | Perks First When No Points |
 | `bSortEquipableAmmo` | done | yes |  | Usable Ammo First |
-| `bSynchronizeContainerCategories` | done | yes | 1 | Matching Categories (also keeps the emptied category after transferring its last item, matching `bPreventSwitchWhenEmptyingCategory`) |
+| `bSynchronizeContainerCategories` | done | yes | 1 | Matching Categories, with Keep Emptied Category (`bPreventSwitchWhenEmptyingCategory`, default on under the disabled parent; off returns both synchronized columns to All when emptied) |
+| `bUseWASDAsArrowKeys` | done | yes |  | WASD as Arrow Keys in Menus: uses `A`/`D` as left/right arrows in Barter, Quantity, and Recipe menus and `Space` to accept in Sleep/Wait and Recipe menus while keeping vanilla bindings unchanged when off (`menu.rs`, `wait.rs`, `crafting.rs`; [documented: lStewieAl's Tweaks 10.05 (`https://www.nexusmods.com/newvegas/mods/66347`) `nvse_stewie_tweaks.ini` `[Tweaks]`: `; allow use of WASD keys as arrows in menus, and space to accept` / `bUseWASDAsArrowKeys = 1`; no DLL or source consulted]; [design: NVForever's own per-menu key routing and `StewVal` binding]) |
 | `bTakeAllInCompanionContainers` | done | yes |  | already so: Take All shows for companions |
 | `b12HourPipboyClock` | done |  |  | 12-Hour Pip-Boy Clock |
 | `b24HourSleepWaitClock` | done |  |  | already so: the wait clock is 24-hour |
@@ -1328,7 +1351,7 @@ game's Data folder, read-only).
 | `bRadiationCausesRadioStatic` | done |  | 1 | Radiation Brings Radio Static (whole at 10 rads/s, at most 80%: ours) |
 | `bRadioKeepPositionWhenLoading` | done |  |  | already so: the radio's programmes are not part of a save and run on through a load, so a song playing is never rewound |
 | `bReloadSoundsAffectedByTimescale` | done |  |  | already so: every effect sound, a reload's too, follows the engine's slow motion and SetGlobalTimeMultiplier (`audio_out::SoundSpeed`) |
-| `bReplaceHelpWithConsole` | done |  |  | Console in the Pause Menu: a Console entry where the original has Help (NVForever leaves Help out); it resumes the game and the console opens once the world is played. The label option (sButtonLabel) is not built: the entry says Console |
+| `bReplaceHelpWithConsole` | done |  |  | Console in the Pause Menu: a Console entry where the original has Help (NVForever leaves Help out); it resumes the game and the console opens once the world is played. `[Help Button Replacer] sButtonLabel` [documented: Stewie Tweaks v10.05 Readme & generated `nvse_stewie_tweaks.ini`] is wired via `NVForever.ini` `[Settings] tweak-help-console-label` (`tweaks::read_help_console_label` into `TweakSettings::help_console_label`, defaulting to `Console` when empty; no free-text input widget on the Tweaks tab [design]) |
 | `bRestoreLockedDoorSound` | done |  |  | already so: a refused lock plays DRSLocked |
 | `bScaleAshpileSize` | done |  | 2 | Ash Piles Fit the Body (the actor's scale, half to twice; not its bounds) |
 | `bScaleRadioVolume` | done |  | 2 | Radio Songs Volume / Radio Talk Volume (two sliders) |
@@ -1337,7 +1360,7 @@ game's Data folder, read-only).
 | `bTerminalFadeTime` | done |  | 1 | Terminal Fade Time (fFadeLength as its seconds): a closing terminal now fades out over the menu file's menufade, 0.25 s, for everyone (`terminal::CLOSE_FADE`); the tweak sets its own length, however the terminal was closed |
 | `bTogglePOVWhenHolsteringWeapon` | done |  |  | View Follows the Weapon |
 | `bUseConsoleOutputFile` | done |  | 1 | Console Output File (ConsoleOutput.txt in NVForever's folder; the name is ours, sFilename not offered) |
-| `bUseHitLocationInCinematicKillcams` | done |  |  | Kill Camera Focuses on the Hit Location: a kill camera looks at the part struck (head up, legs down, ours). The camera it speaks of, the original's outside V.A.T.S., is built as our own Kill Camera Outside V.A.T.S. switch (off by default: no setting gives its chance), with the masters' fKillCameraCooldown (20 s) between them and the Kill camera setting's rules |
+| `bUseHitLocationInCinematicKillcams` | done |  |  | Kill Camera Focuses on the Hit Location: a kill camera looks at the part struck (head up, legs down, ours). The camera it speaks of, the original's outside V.A.T.S., is built as our own Kill Camera Outside V.A.T.S. switch (off by default: no setting gives its chance), routing to `*KC` paths via `GetVATSValue(6, 18)` (`VATS_ACTION_KILL_CAM`) with the masters' `fKillCameraCooldown` (20 s) started only when a camera plays and the Kill camera setting's rules [design: #6910] |
 | `bVanityCamReturnsToFirstPerson` | done |  |  | Vanity Camera Returns to First Person: after the idle vanity camera (now built, `vanity`) or Toggle POV held, a view that was first person goes back to it |
 | `bVATSStopFollowingDeadTargets` | done | yes |  | V.A.T.S. Stops Following the Dead: a kill camera's place and look stop following its target once it is dead, held where they last saw it alive |
 | `bWeaponImpactEffects` | done | yes |  | Weapon Impact Effects: a shot on the weapon in an actor's hand (its hit volume's weapon part) takes the weapon's metal impact, with no blood spray or decal; holstered weapons have no hit volume in NVForever, so they are not struck |

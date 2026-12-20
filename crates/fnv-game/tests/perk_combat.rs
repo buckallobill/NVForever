@@ -47,6 +47,7 @@ const LIGHT_STEP: u32 = 0x713;
 const SPLASH: u32 = 0x714;
 const HEAVE: u32 = 0x715;
 const TRAVEL: u32 = 0x716;
+const HEAVY_MISC: u32 = 0x717;
 
 const P: FormId = FormId::PLAYER_REF;
 const GET_IS_ID: u16 = 72;
@@ -155,12 +156,21 @@ fn plugin_bytes() -> Vec<u8> {
     ]
     .concat();
     let npcs = [
-        record(b"NPC_", 0, 0x7, &[sub(b"EDID", z("Player"))]),
+        record(b"NPC_", 0, 0x7, &[sub(b"EDID", z("Player")), sub(b"DATA", [100i32.to_le_bytes().to_vec(), vec![5; 7]].concat())]),
         record(b"NPC_", 0, NPC, &[sub(b"EDID", z("Target")), sub(b"FULL", z("Target"))]),
         record(b"NPC_", 0, OTHER_NPC, &[sub(b"EDID", z("Other")), sub(b"FULL", z("Other"))]),
     ]
     .concat();
+    let gmsts = [
+        record(b"GMST", 0, 0x8A2, &[sub(b"EDID", z("fAVDCarryWeightsBase")), sub(b"DATA", 150.0f32.to_le_bytes().to_vec())]),
+        record(b"GMST", 0, 0x8A3, &[sub(b"EDID", z("fAVDCarryWeightMult")), sub(b"DATA", 10.0f32.to_le_bytes().to_vec())]),
+    ]
+    .concat();
     let weapons = [record(b"WEAP", 0, REVOLVER, &[sub(b"EDID", z("Revolver"))]), record(b"WEAP", 0, RIFLE, &[sub(b"EDID", z("Rifle"))])].concat();
+    let mut misc_data = Vec::with_capacity(8);
+    misc_data.extend(1i32.to_le_bytes());
+    misc_data.extend(10.0f32.to_le_bytes());
+    let misc = record(b"MISC", 0, HEAVY_MISC, &[sub(b"EDID", z("HeavyMisc")), sub(b"DATA", misc_data)]);
     let flst = record(b"FLST", 0, REVOLVERS, &[sub(b"EDID", z("Revolvers")), sub(b"LNAM", REVOLVER.to_le_bytes().to_vec())]);
     let achr = |id: u32, base: u32| record(b"ACHR", 0, id, &[sub(b"NAME", base.to_le_bytes().to_vec()), sub(b"DATA", vec![0; 24])]);
     let cell = record(b"CELL", 0, CELL, &[sub(b"EDID", z("TestCell"))]);
@@ -168,9 +178,11 @@ fn plugin_bytes() -> Vec<u8> {
     let children = group(CELL.to_le_bytes(), 6, &group(CELL.to_le_bytes(), 9, &refs));
     [
         tes4(),
+        top(b"GMST", &gmsts),
         top(b"PERK", &perks),
         top(b"NPC_", &npcs),
         top(b"WEAP", &weapons),
+        top(b"MISC", &misc),
         top(b"FLST", &flst),
         top(b"CELL", &group(0i32.to_le_bytes(), 2, &group(0i32.to_le_bytes(), 3, &[cell, children].concat()))),
     ]
@@ -276,6 +288,25 @@ fn defender_dt_by_rank_and_by_the_attackers_weapon() {
 }
 
 #[test]
+fn actor_value_selectors_accept_integers_and_whole_floats_without_truncation() {
+    let resolve = |selector: [u8; 4], function| {
+        let raw = [selector, 0.25_f32.to_le_bytes()].concat();
+        let ep = EntryPointDef { function, raw, ..EntryPointDef::default() };
+        perks::resolve(&ep, &mut |code| if code == 37 { 12.0 } else { 2.0 }, &mut || unreachable!())
+    };
+    for selector in [37_u32.to_le_bytes(), 37_f32.to_le_bytes()] {
+        assert_eq!(resolve(selector, perks::ADD_ACTOR_VALUE_MULT), Some(Op::Add(3.0)));
+        assert_eq!(resolve(selector, perks::SET_TO_ACTOR_VALUE_MULT), Some(Op::Set(3.0)));
+        assert_eq!(resolve(selector, perks::MULTIPLY_ACTOR_VALUE_MULT), Some(Op::Mul(3.0)));
+        assert_eq!(resolve(selector, perks::MULTIPLY_1_PLUS_ACTOR_VALUE_MULT), Some(Op::Mul(4.0)));
+    }
+    assert_eq!(resolve([0; 4], perks::ADD_ACTOR_VALUE_MULT), Some(Op::Add(0.5)));
+    for invalid in [-1.0, 37.5, 65536.0, f32::INFINITY, f32::NAN] {
+        assert_eq!(resolve(invalid.to_le_bytes(), perks::ADD_ACTOR_VALUE_MULT), None);
+    }
+}
+
+#[test]
 fn entry_functions_resolve_to_numbers() {
     let ep = |function: u8, value: Option<f32>, raw: Vec<u8>| EntryPointDef { function, value, raw, ..EntryPointDef::default() };
     let two = |a: [u8; 4], b: f32| [a.to_vec(), b.to_le_bytes().to_vec()].concat();
@@ -305,10 +336,10 @@ fn entry_functions_resolve_to_numbers() {
 /// as it was.
 #[test]
 fn vats_to_hit_perks_see_the_mark() {
-    use fnv_game::vats::VatsShot;
+    use fnv_game::vats::{VatsShot, VATS_ACTION_ATTACK};
     let f = fixture();
     let mut g = game(&f);
-    let shot = |condition| VatsShot { weapon: FormId(REVOLVER), target: FormId(NPC_REF), distance: 500.0, condition, success: false, height: 0.0 };
+    let shot = |condition| VatsShot { weapon: FormId(REVOLVER), target: FormId(NPC_REF), distance: 500.0, condition, success: false, height: 0.0, action: VATS_ACTION_ATTACK };
     assert_eq!(g.vats_hit_perks(shot(Some(25))).apply(40.0), 40.0, "no perks");
     g.player.perks.insert(FormId(SNIPER), 1);
     let head = g.vats_hit_perks(shot(Some(25)));
@@ -374,6 +405,44 @@ fn weight_perks_change_the_players_load() {
     assert_eq!(g.world.weight_rules(P), WeightRules::default(), "the rules go with the perks");
 }
 
+/// `GetIsPlayerOverencumbered`, its alias `IsPCOverencumbered`, and SUP's
+/// `IsPlayerOverencumbered` must apply `GET_MAX_CARRY_WEIGHT` perk entry points.
+#[test]
+fn overencumbered_functions_honor_max_carry_weight_perks() {
+    use fnv_game::game::RunCtx;
+    use fnv_script::vm::XVal;
+
+    let query = |g: &mut Game, expr: &str| match g
+        .run_query(&format!("Begin Function {{ }}\nSetFunctionValue ({expr})\nEnd\n"), RunCtx::default())
+        .unwrap()
+    {
+        XVal::Num(x) => x,
+        other => panic!("{expr} returned {other:?}"),
+    };
+
+    let f = fixture();
+    let mut g = game(&f);
+    let base_cap = g.world.encumbrance(P).unwrap().capacity;
+    let count = (base_cap / 10.0).floor() as i32 + 1;
+    g.world.add_item(P, FormId(HEAVY_MISC), count).unwrap();
+    let carried = g.world.carried_weight(P).unwrap();
+    assert!(carried > base_cap && carried < base_cap + 25.0, "carried {carried} should sit between {base_cap} and {}", base_cap + 25.0);
+
+    for func in ["GetIsPlayerOverencumbered", "IsPCOverencumbered", "IsPlayerOverencumbered"] {
+        assert_eq!(query(&mut g, func), 1.0, "{func} should be overencumbered without Hoarder");
+    }
+
+    g.player.perks.insert(FormId(HOARDER), 1);
+    for func in ["GetIsPlayerOverencumbered", "IsPCOverencumbered", "IsPlayerOverencumbered"] {
+        assert_eq!(query(&mut g, func), 0.0, "{func} should honor GET_MAX_CARRY_WEIGHT (+25)");
+    }
+
+    g.player.perks.clear();
+    for func in ["GetIsPlayerOverencumbered", "IsPCOverencumbered", "IsPlayerOverencumbered"] {
+        assert_eq!(query(&mut g, func), 1.0, "{func} should return to overencumbered when Hoarder is removed");
+    }
+}
+
 /// Silent Running: the player's running is ignored when it is the one detected.
 #[test]
 fn silent_running_ignores_the_players_running() {
@@ -437,4 +506,123 @@ fn set_nth_perk_entry_value1_changes_the_entry_points_value() {
     run(&mut g, "SetNthPerkEntryValue1 TravelLight 0 1.5");
     assert!((speed(&mut g) - 1.5).abs() < 1e-6, "{}", speed(&mut g));
     assert_eq!(run(&mut g, "SetFunctionValue (GetNthPerkEntryValue1 TravelLight 0)"), fnv_script::vm::XVal::Num(1.5));
+}
+
+#[test]
+fn player_add_perk_caps_at_data_ranks() {
+    let f = fixture();
+    let mut g = game(&f);
+    // BloodyMess has 1 rank, Toughness has 2 ranks [observed: w6d6p2_14_multirank_and_addperk_cap].
+    for _ in 0..4 {
+        perks::gain_rank(&mut g, FormId(BLOODY));
+        perks::gain_rank(&mut g, FormId(TOUGHNESS));
+    }
+    assert_eq!(g.player.perks.get(&FormId(BLOODY)).copied(), Some(1));
+    assert_eq!(g.player.perks.get(&FormId(TOUGHNESS)).copied(), Some(2));
+}
+
+#[test]
+fn add_perk_preserves_over_cap_saved_ranks_without_setting_quest_stage() {
+    let mut f = fixture();
+    let perk = FormId(TOUGHNESS);
+    let quest = FormId(0x7A3);
+    f.data.quests.insert(quest, fnv_game::quest::QuestDef {
+        form: quest,
+        stages: [(10, vec![])].into(),
+        ..Default::default()
+    });
+    f.data.perks.get_mut(&perk).unwrap().entries.push(fnv_game::data::PerkEntry {
+        rank: 1,
+        effect: fnv_game::data::PerkEffect::QuestStage { quest, stage: 10 },
+        ..Default::default()
+    });
+    let mut g = game(&f);
+    g.player.perks.insert(perk, 3);
+    g.player.perk_order.push(perk);
+    let npc = FormId(NPC_REF);
+    g.extra.entry(npc).or_default().perks.insert(perk, 4);
+
+    g.run_query("Begin Function {}\nPlayer.AddPerk Toughness\nEnd\n", Default::default()).unwrap();
+    assert_eq!(g.player.perks.get(&perk), Some(&3));
+    assert_eq!(g.player.perk_order, vec![perk]);
+    assert!(g.quests.get(&quest).is_none_or(|q| !q.stages_done.contains(&10)));
+
+    let ctx = fnv_game::game::RunCtx { self_ref: Some(npc), ..Default::default() };
+    g.run_query("Begin Function {}\nAddPerk Toughness\nEnd\n", ctx).unwrap();
+    assert_eq!(g.extra[&npc].perks.get(&perk), Some(&4));
+}
+
+#[test]
+fn equal_priority_perk_entries_execute_in_lifo_add_order() {
+    let f = fixture();
+    let mut g = game(&f);
+    let mk_perk = |name: &str, function: u8, value: f32| fnv_game::data::PerkDef {
+        name: name.into(),
+        playable: true,
+        min_level: 1,
+        ranks: 1,
+        entries: vec![fnv_game::data::PerkEntry {
+            effect: fnv_game::data::PerkEffect::EntryPoint(EntryPointDef {
+                point: perks::CALCULATE_GUN_SPREAD,
+                function,
+                value: Some(value),
+                param_type: Some(1),
+                conditions: Some(vec![]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let (p_set, p_add, p_mul) = (FormId(0x7A0), FormId(0x7A1), FormId(0x7A2));
+    g.lu3.perk_edits.insert(p_set, mk_perk("SteadyTest", perks::SET_VALUE, 0.0));
+    g.lu3.perk_edits.insert(p_add, mk_perk("PenaltyTest", perks::ADD_VALUE, 1.0));
+    g.lu3.perk_edits.insert(p_mul, mk_perk("FastShotTest", perks::MULTIPLY_VALUE, 1.2));
+    // Add Penalty then Steady: LIFO runs Steady (Set 0) then Penalty (Add 1) => 1.0.
+    perks::gain_rank(&mut g, p_add);
+    perks::gain_rank(&mut g, p_set);
+    assert!((g.entry_point(P, perks::CALCULATE_GUN_SPREAD, 10.0).0 - 1.0).abs() < 1e-6);
+    // Reverse add order (Steady then Penalty): LIFO runs Penalty (11) then Steady (Set 0) => 0.0.
+    g.player.perks.clear();
+    g.player.perk_order.clear();
+    perks::gain_rank(&mut g, p_set);
+    perks::gain_rank(&mut g, p_add);
+    assert!((g.entry_point(P, perks::CALCULATE_GUN_SPREAD, 10.0).0 - 0.0).abs() < 1e-6);
+    // Add Penalty then FastShot: LIFO runs FastShot (10*1.2=12) then Penalty (+1) => 13.0.
+    g.player.perks.clear();
+    g.player.perk_order.clear();
+    perks::gain_rank(&mut g, p_add);
+    perks::gain_rank(&mut g, p_mul);
+    assert!((g.entry_point(P, perks::CALCULATE_GUN_SPREAD, 10.0).0 - 13.0).abs() < 1e-6);
+
+    // Cross-writer sync: RemoveAllPerks clears perk_order alongside player.perks so
+    // re-adding in the opposite order does not inherit stale LIFO positions.
+    g.run_query("Begin Function { }\nPlayerREF.RemoveAllPerks\nEnd\n", Default::default()).unwrap();
+    assert!(g.player.perks.is_empty());
+    assert!(g.player.perk_order.is_empty());
+    perks::gain_rank(&mut g, p_set);
+    perks::gain_rank(&mut g, p_add);
+    assert!((g.entry_point(P, perks::CALCULATE_GUN_SPREAD, 10.0).0 - 0.0).abs() < 1e-6);
+
+    // Cross-writer sync: TraitSheet::apply pushes newly chosen traits and removes dropped
+    // traits from perk_order.
+    g.run_query("Begin Function { }\nPlayerREF.RemoveAllPerks\nEnd\n", Default::default()).unwrap();
+    let mut sheet = fnv_game::chargen::TraitSheet {
+        traits: vec![p_add, p_set],
+        chosen: [p_add].into_iter().collect(),
+        max: 2,
+        free: None,
+    };
+    sheet.apply(&mut g);
+    assert_eq!(g.player.perk_order, vec![p_add]);
+    // Choosing p_set second pushes it after p_add -> LIFO runs p_set (0) then p_add (+1) => 1.0.
+    sheet.chosen.insert(p_set);
+    sheet.apply(&mut g);
+    assert_eq!(g.player.perk_order, vec![p_add, p_set]);
+    assert!((g.entry_point(P, perks::CALCULATE_GUN_SPREAD, 10.0).0 - 1.0).abs() < 1e-6);
+    // Dropping p_set removes it from both perks and perk_order -> only p_add (+1) => 11.0.
+    sheet.chosen.remove(&p_set);
+    sheet.apply(&mut g);
+    assert_eq!(g.player.perk_order, vec![p_add]);
+    assert!((g.entry_point(P, perks::CALCULATE_GUN_SPREAD, 10.0).0 - 11.0).abs() < 1e-6);
 }

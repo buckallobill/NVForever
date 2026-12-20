@@ -115,7 +115,7 @@ impl Fixture {
         let mut data = empty_world_data();
         data.lo = Box::leak(Box::new(fnv_esm::LoadOrder::new(plugins).unwrap()));
         data.index = Box::leak(Box::new(fnv_world::WorldIndex::build(data.lo, data.schema)));
-        let mut residents = Residents::build(&data, &[], Clock { hour: 12.0, days_passed: 0.0, rate: 0.0 }, 80.0, false).unwrap();
+        let mut residents = Residents::build(&data, &[], Clock { hour: Some(12.0), days_passed: Some(0.0), rate: 0.0 }, 80.0, false).unwrap();
         let g = residents.own_game().unwrap();
         assert_eq!(g.data.idles.get(&FormId(MOVEMENT)).unwrap().section, 1);
         assert_eq!(g.data.idles.get(&FormId(CINEMATIC)).unwrap().section, 7);
@@ -138,7 +138,9 @@ impl Fixture {
             .init_resource::<crate::furniture::BodyOverride>().init_resource::<PlayerSeat>()
             .init_resource::<nvf_play::pipboy::PipBoy>().init_resource::<WeaponAnim>()
             .init_resource::<crate::death_cam::DeathCam>().init_resource::<crate::player_knockdown::PlayerKnockdown>()
-            .init_resource::<crate::weapon_lower::Ahead>().init_resource::<nvf_play::phys_load::PhysLoad>();
+            .init_resource::<crate::weapon_lower::Ahead>().init_resource::<nvf_play::phys_load::PhysLoad>()
+            // NVForever's Pip-Boy glance and the body's Pip-Boy check, which drive_body reads.
+            .init_resource::<nvf_play::pipboy::glance::Glance>().init_resource::<nvf_play::pipboy::glance::GlanceFace>().init_resource::<crate::pipboy_check::PlayerCheck>();
         let mut phys = PhysState::default();
         let heights = vec![0.0; fnv_world::land::SIDE * fnv_world::land::SIDE];
         phys.world.add_terrain((0, 0), &heights);
@@ -154,7 +156,7 @@ impl Fixture {
             assert!(camera.tracks.iter().any(|(name, _)| name == "Camera1st"));
             assert!(ctx.clip("meshes/OwnedThird.kf").is_some());
             Body {
-                worn: Vec::new(), look: None, change: Default::default(), female: false, scale: 1.0,
+                worn: Vec::new(), biped_models: Default::default(), look: None, change: Default::default(), female: false, scale: 1.0,
                 third: build_rig(&mut commands, parent, &world, &mut ctx, &a, View::Third, None).unwrap(),
                 first: Some(build_rig(&mut commands, parent, &world, &mut ctx, &a, View::First, None).unwrap()),
                 first_addons: Vec::new(),
@@ -181,10 +183,53 @@ impl Fixture {
         w.run_schedule(Update);
     }
 
+    /// A script's `DisablePlayerControls` movement lock, as the opening's wake-up sets it
+    /// before its idle (VCG01 stage 0, docs/spec-notes/idles.md).
+    fn lock_movement(&mut self, on: bool) {
+        self.app.world_mut().resource_mut::<crate::residents::Residents>().own_game().unwrap()
+            .player.controls_disabled[nvf_play::control::group::MOVEMENT] = on;
+    }
+
     fn held(&self) -> bool { self.app.world().resource::<PlayerSeat>().hold.is_some() }
     fn feet(&self) -> [f32; 3] { self.app.world().resource::<PhysState>().player.as_ref().unwrap().feet }
     fn forward(&mut self) { self.app.world_mut().resource_mut::<MoveIntent>().forward = 1.0; }
     fn moves(&self) -> u64 { self.app.world().resource::<nvf_play::phys_load::PhysLoad>().moves }
+}
+
+#[test]
+fn player_kf_prefetch_harvests_one_read_for_normalized_aliases() {
+    use std::time::{Duration, Instant};
+
+    let (mut app, _files) = crate::outfits::tests::asset_fixture();
+    let data = app.world().resource::<nvf_assets::GameData>().clone();
+    let path = data.vfs.data_dir().join("meshes/prefetch.kf");
+    std::fs::write(&path, clip("Camera1st")).unwrap();
+    let vfs = fnv_vfs::Vfs::open(data.vfs.data_dir(), &[]).unwrap();
+    let data = nvf_assets::GameData::new(Arc::new(vfs), data.schema);
+    app.insert_resource(data.clone());
+    {
+        let mut parts = app.world_mut().resource_mut::<ActorParts>();
+        parts.prefetch_clip(&data, "Meshes/Prefetch.KF");
+        parts.prefetch_clip(&data, r"meshes\prefetch.kf");
+    }
+    let timeout = Instant::now() + Duration::from_secs(10);
+    loop {
+        let count = app.world_mut().run_system_once(|mut parts: ResMut<ActorParts>, mut models: ModelCtx| {
+            parts.take_fetched(&mut models, 0.0)
+        }).unwrap();
+        if count != 0 {
+            assert_eq!(count, 1);
+            break;
+        }
+        assert!(Instant::now() < timeout, "prefetch did not finish");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    std::fs::remove_file(path).unwrap();
+    app.world_mut().run_system_once(|mut parts: ResMut<ActorParts>, mut models: ModelCtx| {
+        let mut ctx = ActorCtx { cache: &mut parts, models: &mut models };
+        let clip = ctx.clip("meshes/prefetch.kf").expect("the worker populated the clip cache");
+        assert!(clip.tracks.iter().any(|(name, _)| name == "Camera1st"));
+    }).unwrap();
 }
 
 #[test]
@@ -212,6 +257,7 @@ fn movement_camera_ecs_keeps_a_looping_overlay_free_to_step() {
 fn movement_camera_ecs_preserves_then_releases_a_cinematic_fade() {
     let mut f = Fixture::new();
     f.forward();
+    f.lock_movement(true);
     f.ask(CINEMATIC);
     f.frame(0.0);
     assert!(f.held(), "a cinematic holds on its zero-weight first frame");
@@ -236,6 +282,67 @@ fn movement_camera_ecs_preserves_then_releases_a_cinematic_fade() {
     for _ in 0..6 { f.frame(0.05); }
     assert!(f.app.world().resource::<PlayerIdles>().first.is_empty());
     assert!(!f.held());
+}
+
+/// #6148 (TTW's birth scene, CG00 stage 100): `player.RemoveScriptPackage` takes off the
+/// package whose Loop Forever idle turns the view, and in the same frame CG01 moves the
+/// player to another cell. The actual `idles::drive` and body step stop the idle and give
+/// the view back within its fade-out, at the new place, instead of holding it there.
+#[test]
+fn a_removed_script_package_lets_go_of_the_view_also_with_a_move_in_the_same_frame() {
+    const WHEELOUT: FormId = FormId(0xB01);
+    let mut f = Fixture::new();
+    f.lock_movement(true);
+    fn game(f: &mut Fixture) -> &mut fnv_game::Game<'static> {
+        f.app.world_mut().resource_mut::<crate::residents::Residents>().into_inner().own_game().unwrap()
+    }
+    {
+        let g = game(&mut f);
+        let e = g.extra.entry(FormId::PLAYER_REF).or_default();
+        (e.script_package, e.current_package) = (Some(WHEELOUT), Some(WHEELOUT));
+        g.ask_idle(FormId::PLAYER_REF, FormId(CINEMATIC), fnv_game::idles::IdleSource::PackageBegin);
+    }
+    f.frame(0.0);
+    for _ in 0..4 { f.frame(0.05); }
+    assert!(f.held(), "the package's Loop Forever idle holds the view");
+    // One frame: RemoveScriptPackage (as `functions::actor::remove_script_package` leaves
+    // the game) and a MoveTo far away.
+    {
+        let g = game(&mut f);
+        let e = g.extra.get_mut(&FormId::PLAYER_REF).unwrap();
+        (e.script_package, e.current_package) = (None, None);
+        g.package_idle_stops.push((FormId::PLAYER_REF, WHEELOUT));
+    }
+    f.app.world_mut().resource_mut::<Player>().placed = Some([3000.0, 3000.0, 0.0]);
+    f.frame(0.05);
+    assert!(game(&mut f).package_idle_stops.is_empty(), "the engine took the stop");
+    assert!(f.app.world().resource::<PlayerIdles>().first.playing().is_none(), "the idle is stopped at once");
+    for _ in 0..6 { f.frame(0.05); }
+    assert!(!f.held(), "the view is the player's again");
+    assert!(f.app.world().resource::<PlayerIdles>().first.is_empty());
+}
+
+#[test]
+fn script_camera_overlay_without_a_movement_lock_keeps_the_player_free() {
+    // B42 Inject's stimpak idle: `ForcePlayIdle` with a `Camera1st` track, movement not
+    // locked. Look and movement stay with the player, and nothing is put back after it
+    // [design, #5506].
+    let mut f = Fixture::new();
+    f.forward();
+    f.ask(CINEMATIC);
+    f.frame(0.0);
+    {
+        let idles = f.app.world().resource::<PlayerIdles>();
+        let playing = idles.first.playing().expect("the Camera1st request reached the first-person slot");
+        assert_eq!(playing.source, fnv_game::idles::IdleSource::Script);
+        assert!(!playing.holds, "an unlocked script overlay does not hold");
+        assert!(idles.held.is_none(), "no player position is captured");
+    }
+    let before = f.feet();
+    for _ in 0..20 { f.frame(0.05); }
+    assert!(!f.held());
+    assert!(f.moves() > 0, "the real player character-controller path ran");
+    assert!(f.feet()[1] - before[1] > 40.0, "the player walks on during the overlay: {:?} -> {:?}", before, f.feet());
 }
 
 #[test]

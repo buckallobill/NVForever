@@ -113,8 +113,8 @@ not observations of a running engine:
 
 [design] Current aid spellings are `NVF_PLAY_TEST_FRAME_TELEMETRY`, its `_GPU`, `_RUN_ID` and
 `_SCENARIO_ID` companions, `NVF_PLAY_TEST_SAMPLE`, `NVF_PLAY_TEST_PROFILE`, `NVF_PLAY_TEST_TOUR`,
-`NVF_PLAY_TEST_BATTLE`, `NVF_PLAY_TEST_GOD`, `NVF_PLAY_TEST_UNSEEN`, `NVF_PLAY_TEST_SCRIPT_MENUS`
-and `NVF_PLAY_TEST_STRESS`. Soak's clock aid is `NVF_PLAY_AIDS_FROM_SCRIPTS`, without `TEST`, and
+`NVF_PLAY_TEST_BATTLE`, `NVF_PLAY_TEST_GOD`, `NVF_PLAY_TEST_UNSEEN`, `NVF_PLAY_TEST_SCRIPT_MENUS`,
+`NVF_PLAY_TEST_STRESS` and `NVF_PLAY_TEST_MUTE`. Soak's clock aid is `NVF_PLAY_AIDS_FROM_SCRIPTS`, without `TEST`, and
 its events use `NVF_PLAY_TEST_SCRIPT` and `NVF_PLAY_TEST_KEYS` (`engine/nvf-play/src/test_aid.rs`,
 `pause.rs`, `stress.rs`; `engine/nvforever/src/frame_telemetry/mod.rs`, `stress_sample.rs`, `profile.rs`).
 The launcher still uses `--data`, `--play`, `--no-messages`, `--run-seconds`, `--cell`, `--pos`,

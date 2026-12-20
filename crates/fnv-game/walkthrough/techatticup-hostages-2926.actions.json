@@ -5,7 +5,8 @@
   "actions": [
     {"op": "note", "text": "Start as anywhere-i-wander.actions.json: Renolds gives VTechatticup stage 10. The trip and the Legionaries in the mine are not walked: the raiders are alive and in place."},
     {"op": "move_player", "to": "NVTecNCRRenoldsREF"},
-    {"op": "wait_talk", "start": true, "label": "explorer"},
+    {"op": "note", "text": "The explorers drop their pending StartConversation walk-up when they evaluate their packages (#4919). The player answers with Topic009 and Topic010 before speaking to Renolds."},
+    {"op": "player_activate", "target": "NVNelsonExplorer01REF", "label": "approach the explorer"},
     {"op": "choose", "topic": "nvNelsonExplorerBarknvNelsonLegionaryExplorerTopic009", "label": "explorer passing"},
     {"op": "choose", "topic": "nvNelsonExplorerBarknvNelsonLegionaryExplorerTopic010", "label": "explorer decanus"},
     {"op": "wait_talk"},

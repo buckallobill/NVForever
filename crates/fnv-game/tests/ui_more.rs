@@ -105,6 +105,33 @@ fn string(g: &Game, path: &str) -> String {
     g.ui_tree.get_string(path).unwrap_or_default()
 }
 
+#[test]
+fn xml_strings_expand_live_player_codes_and_preserve_script_writes() {
+    let f = fixture();
+    let mut g = game(&f);
+    let src = MemSource::default().with("codes.xml", r#"
+        <menu name="Codes">
+            <text name="Name">
+                <visible>&true;</visible><justify>&right;</justify>
+                <string>&PCName;</string>
+            </text>
+            <text name="Profile"><string><copy> &amp;PCName;: &pcname; (&PCSex;) &PCSexPronoun;/&PCSexPossessive; </copy></string></text>
+        </menu>
+    "#);
+    g.ui_tree.load_menu(&src, "codes.xml").unwrap();
+    let read = |g: &mut Game, path| fnv_game::ui_functions::call(g, "GetUIString", &[s(path)]).unwrap().unwrap();
+    g.player.name = Some("Courier Six".into());
+    assert_eq!(read(&mut g, "Codes/Name/string"), s("Courier Six"));
+    assert_eq!(read(&mut g, "Codes/Profile/string"), s("&PCName;: Courier Six (male) he/his"));
+    assert_eq!(g.ui_tree.get_float("Codes/Name/visible"), Some(1.0));
+    assert_eq!(g.ui_tree.get("Codes/Name/justify"), Some(&Value::Sym("right".into())));
+    g.player.name = Some("New Name".into());
+    assert_eq!(read(&mut g, "Codes/Name/string"), s("New Name"));
+    assert_eq!(fnv_game::ui_functions::call(&mut g, "SetUIStringAlt", &[s("Codes/Name/string"), s("&PCName;")]).unwrap().unwrap(), x(1.0));
+    g.player.name = Some("Another Name".into());
+    assert_eq!(read(&mut g, "Codes/Name/string"), s("&PCName;"));
+}
+
 /// The engine's frame as `tiles::update` has it: the gradients stepped, the tree worked
 /// out, the attachments pruned.
 fn frame(g: &mut Game, dt: f64) {
@@ -155,6 +182,15 @@ fn gradual_changes_step_on_real_time_and_the_readers_see_them() {
     // A trait not there starts nothing.
     assert_eq!(n(run(&mut g, "SetUIFloatGradual", &[s("TestMenu/Box/nope"), x(0.0), x(1.0), x(1.0)])), 0.0);
     assert!(g.ui_gradients.is_empty());
+    // A user trait not there is made on a tile that is, and the change runs on it (MCM
+    // Extender's `_MCMExt+Pulse`, #5900); on a tile not there nothing is made.
+    let pulse = "TestMenu/_Pulse";
+    assert_eq!(n(run(&mut g, "SetUIFloatGradual", &[s(pulse), x(1.0)])), 1.0);
+    assert_eq!(float(&g, pulse), 1.0);
+    run(&mut g, "SetUIFloatGradual", &[s(pulse), x(1.0), x(2.5), x(1.0), x(2.0)]);
+    frame(&mut g, 0.25);
+    assert_eq!(float(&g, pulse), 1.75);
+    assert_eq!(n(run(&mut g, "SetUIFloatGradual", &[s("TestMenu/Gone/_Pulse"), x(1.0)])), 0.0);
 }
 
 #[test]
@@ -196,14 +232,15 @@ fn string_reveal_letter_by_letter() {
 fn float_multiple_sets_the_tiles_inside_of_a_type() {
     let f = fixture();
     let mut g = game(&f);
-    // Images only (type 2): Pic and Pic2, not the text or the rect.
-    assert_eq!(n(run(&mut g, "SetUIFloatMultiple", &[s("TestMenu/Box"), s("alpha"), x(33.0), x(2.0)])), 2.0);
+    // Images only (type 2): Pic and Pic2, not the text or the rect; returns 0 [observed: w6d13_04].
+    assert_eq!(n(run(&mut g, "SetUIFloatMultiple", &[s("TestMenu/Box"), s("alpha"), x(33.0), x(2.0)])), 0.0);
     assert_eq!(float(&g, "TestMenu/Box/Pic/alpha"), 33.0);
     assert_eq!(float(&g, "TestMenu/Box/Inner/Pic2/alpha"), 33.0);
     assert_eq!(float(&g, "TestMenu/Box/Words/alpha"), 10.0);
-    assert_eq!(float(&g, "TestMenu/Box/alpha"), 255.0, "not the named tile itself");
-    // No type: every tile inside that has the trait.
-    assert_eq!(n(run(&mut g, "SetUIFloatMultiple", &[s("TestMenu/Box"), s("alpha"), x(1.0)])), 3.0);
+    assert_eq!(float(&g, "TestMenu/Box/alpha"), 255.0, "rect filtered out by type 2");
+    // No type: the named tile itself and every descendant that has the trait.
+    assert_eq!(n(run(&mut g, "SetUIFloatMultiple", &[s("TestMenu/Box"), s("alpha"), x(1.0)])), 0.0);
+    assert_eq!(float(&g, "TestMenu/Box/alpha"), 1.0, "includes the named tile itself");
     assert_eq!(float(&g, "TestMenu/Box/Words/alpha"), 1.0);
     assert_eq!(n(run(&mut g, "SetUIFloatMultiple", &[s("TestMenu/Nope"), s("alpha"), x(1.0)])), 0.0);
 }
@@ -402,12 +439,12 @@ fn traits_added_and_value_and_element_types() {
     assert_eq!(n(run(&mut g, "GetUIValueType", &[s("TestMenu/Box/Words/string")])), 2.0);
     assert_eq!(n(run(&mut g, "GetUIValueType", &[s("TestMenu/Box/Inner/Pic2/width")])), 3.0);
     assert_eq!(n(run(&mut g, "GetUIValueType", &[s("TestMenu/Box/nope")])), -1.0);
-    // 1 rect, 2 image, 3 text, 5 menu, -1 none.
+    // 1 rect, 2 image, 3 text, 5 menu, 0 none [observed: w6d13_03].
     assert_eq!(n(run(&mut g, "GetUIElementType", &[s("TestMenu/Box")])), 1.0);
     assert_eq!(n(run(&mut g, "GetUIElementType", &[s("TestMenu/Box/Pic")])), 2.0);
     assert_eq!(n(run(&mut g, "GetUIElementType", &[s("TestMenu/Box/Words")])), 3.0);
     assert_eq!(n(run(&mut g, "GetUIElementType", &[s("TestMenu")])), 5.0);
-    assert_eq!(n(run(&mut g, "GetUIElementType", &[s("")])), -1.0);
+    assert_eq!(n(run(&mut g, "GetUIElementType", &[s("")])), 0.0);
 }
 
 #[test]
@@ -415,7 +452,7 @@ fn cursor_inspection_resolves_missing_and_invalid_paths_and_rejects_unloaded_til
     let f = fixture();
     let mut g = game(&f);
     for args in [vec![], vec![s("Missing/Tile")]] {
-        assert_eq!(run(&mut g, "GetUIElementType", &args), x(-1.0));
+        assert_eq!(run(&mut g, "GetUIElementType", &args), x(0.0));
     }
     run(&mut g, "DumpTileInfo", &[]);
     run(&mut g, "DumpTileInfo", &[x(0.0), s("Missing/Tile")]);
@@ -435,8 +472,8 @@ fn cursor_inspection_resolves_missing_and_invalid_paths_and_rejects_unloaded_til
     g.console_out.clear();
     let tile = g.ui_pointer.over.unwrap();
     g.ui_tree.unload_tile(tile);
-    assert_eq!(run(&mut g, "GetUIElementType", &[]), x(-1.0));
-    assert_eq!(run(&mut g, "GetUIElementType", &[s("TestMenu/Box/Words")]), x(-1.0));
+    assert_eq!(run(&mut g, "GetUIElementType", &[]), x(0.0));
+    assert_eq!(run(&mut g, "GetUIElementType", &[s("TestMenu/Box/Words")]), x(0.0));
     run(&mut g, "DumpTileInfo", &[]);
     assert!(g.console_out.is_empty());
 }
@@ -501,7 +538,7 @@ fn dump_tile_info_to_the_console_and_an_array() {
     assert!(entries.contains(&(XKey::Str("alpha".into()), x(10.0))));
     assert!(entries.contains(&(XKey::Str("string".into()), s("abc"))));
     let none = run(&mut g, "DumpTileInfoToArray", &[s("TestMenu/Nope")]);
-    assert!(array(&g, &none).is_empty());
+    assert_eq!(none, XVal::Array(0), "missing tile returns ar_Null [observed: w6d13_04]");
 }
 
 #[test]
@@ -512,7 +549,7 @@ fn inspection_flushes_only_for_the_resolved_hud_tile() {
     let texts = Texts {
         radiation_word: String::new(), radiation_value: String::new(),
         xp_label: String::new(), xp_level_up: String::new(),
-        needs: Default::default(), sneak: None, prompt_key: None, prompt_verb: None,
+        needs: Default::default(), sneak: None, sneak_warning: false, prompt_key: None, prompt_verb: None,
         frame: Default::default(),
     };
     ui_hud::defer(&mut g, Shown { root: true, ..Default::default() }, texts, None);
@@ -535,7 +572,7 @@ fn inspection_flushes_only_for_the_resolved_hud_tile() {
         let texts = Texts {
             radiation_word: String::new(), radiation_value: String::new(),
             xp_label: String::new(), xp_level_up: String::new(),
-            needs: Default::default(), sneak: None, prompt_key: None, prompt_verb: None,
+            needs: Default::default(), sneak: None, sneak_warning: false, prompt_key: None, prompt_verb: None,
             frame: Default::default(),
         };
         ui_hud::defer(&mut g, Shown { root: true, ..Default::default() }, texts, None);
@@ -1154,13 +1191,78 @@ fn compiled_projection_source_command_reaches_typed_state_without_writing_ui_tra
 }
 
 #[test]
-fn projection_source_route_requires_reference_and_real_tree_reset_clears_requests() {
+fn projection_source_route_ignores_missing_reference_and_real_tree_reset_clears_requests() {
     let f=fixture();let mut g=game(&f);let args=[s("TestMenu/Box"),s("screen"),x(0.),x(0.),x(80.),x(40.)];
-    assert!(fnv_game::nvse::call(&mut g,&Default::default(),"projectuitile",None,&args).unwrap().is_err());
+    assert_eq!(fnv_game::nvse::call(&mut g,&Default::default(),"projectuitile",None,&args).unwrap(),Ok(x(0.)));
     assert_eq!(g.ui_extra.projections.source_requests(&g.ui_tree).count(),0);
-    assert!(fnv_game::nvse::call(&mut g,&Default::default(),"projectuitile",Some(FormId(REFERENCE)),&args).unwrap().is_ok());
+    assert_eq!(fnv_game::nvse::call(&mut g,&Default::default(),"projectuitile",Some(FormId(REFERENCE)),&args).unwrap(),Ok(x(0.)));
     assert_eq!(g.ui_extra.projections.source_requests(&g.ui_tree).count(),1);
     fnv_game::ui_more::tree_rebuilt(&mut g);assert_eq!(g.ui_extra.projections.source_requests(&g.ui_tree).count(),0);
+}
+
+#[test]
+fn project_ui_tile_returns_zero_and_continues_across_all_seven_observed_cases() {
+    let f = fixture();
+    let mut g = game(&f);
+    let ctx = fnv_game::game::RunCtx { self_ref: Some(FormId(REFERENCE)), ..Default::default() };
+
+    // Helper: runs ProjectUITile under strict GameConfig and returns (ret, ok_sentinel).
+    // If ProjectUITile aborted the script, run_query would return Err and unwrap would panic.
+    let run_case = |g: &mut Game<'_>, call_line: &str, run_ctx: fnv_game::game::RunCtx| -> (XVal, XVal) {
+        let script = format!(
+            "ref rNull\nfloat fRet\nint ok\nBegin Function {{ }}\nlet rNull := 0\nlet fRet := -9\nlet ok := 0\n{call_line}\nlet ok := 1\nSetFunctionValue (fRet * 10 + ok)\nEnd\n"
+        );
+        let encoded = g.run_query(&script, run_ctx).unwrap();
+        let ret = g.run_query(
+            &format!("ref rNull\nfloat fRet\nBegin Function {{ }}\nlet rNull := 0\nlet fRet := -9\n{call_line}\nSetFunctionValue fRet\nEnd\n"),
+            run_ctx,
+        ).unwrap();
+        (ret, encoded)
+    };
+
+    // 1. valid (64x64) -> returns 0.0, continues (ok=1), enqueues 64x64 request.
+    let (r, enc) = run_case(&mut g, "let fRet := ProjectUITile \"TestMenu/Box\" \"screen\" 0 0 64 64", ctx);
+    assert_eq!((r, enc), (x(0.), x(1.)));
+    assert_eq!(g.ui_extra.projections.source_requests(&g.ui_tree).count(), 1);
+
+    // 2. 1x1 withdrawal -> returns 0.0, continues (ok=1), withdraws active request.
+    let (r, enc) = run_case(&mut g, "let fRet := ProjectUITile \"TestMenu/Box\" \"screen\" 0 0 1 1", ctx);
+    assert_eq!((r, enc), (x(0.), x(1.)));
+    assert_eq!(g.ui_extra.projections.source_requests(&g.ui_tree).count(), 0);
+
+    // 3. missing tile path -> returns 0.0, continues (ok=1), enqueues nothing.
+    let (r, enc) = run_case(&mut g, "let fRet := ProjectUITile \"NoSuchMenu/NoSuchTile\" \"screen\" 0 0 64 64", ctx);
+    assert_eq!((r, enc), (x(0.), x(1.)));
+    assert_eq!(g.ui_extra.projections.source_requests(&g.ui_tree).count(), 0);
+
+    // 4. 0x0 viewport -> returns 0.0, continues (ok=1), enqueues nothing.
+    let (r, enc) = run_case(&mut g, "let fRet := ProjectUITile \"TestMenu/Box\" \"screen\" 0 0 0 0", ctx);
+    assert_eq!((r, enc), (x(0.), x(1.)));
+    assert_eq!(g.ui_extra.projections.source_requests(&g.ui_tree).count(), 0);
+
+    // 5. negative -10x-10 viewport -> returns 0.0, continues (ok=1), enqueues nothing.
+    let (r, enc) = run_case(&mut g, "let fRet := ProjectUITile \"TestMenu/Box\" \"screen\" 0 0 -10 -10", ctx);
+    assert_eq!((r, enc), (x(0.), x(1.)));
+    assert_eq!(g.ui_extra.projections.source_requests(&g.ui_tree).count(), 0);
+
+    // 6. fractional 64.7x64.7 viewport -> returns 0.0, continues (ok=1), enqueues rounded 65x65 request.
+    let (r, enc) = run_case(&mut g, "let fRet := ProjectUITile \"TestMenu/Box\" \"screen\" 0 0 64.7 64.7", ctx);
+    assert_eq!((r, enc), (x(0.), x(1.)));
+    {
+        let reqs: Vec<_> = g.ui_extra.projections.source_requests(&g.ui_tree).collect();
+        assert_eq!(reqs.len(), 1);
+        assert_eq!((reqs[0].1.viewport.width, reqs[0].1.viewport.height), (65, 65));
+    }
+
+    // 7. null ref (rNull = 0): returns 0.0, continues (ok=1), does NOT enqueue or fall back to self_ref,
+    //    and leaves the existing valid projection untouched.
+    let (r, enc) = run_case(&mut g, "let fRet := rNull.ProjectUITile \"TestMenu/Box\" \"other\" 0 0 64 64", ctx);
+    assert_eq!((r, enc), (x(0.), x(1.)));
+    let (r_no_self, enc_no_self) = run_case(&mut g, "let fRet := rNull.ProjectUITile \"TestMenu/Box\" \"other\" 0 0 64 64", fnv_game::game::RunCtx::default());
+    assert_eq!((r_no_self, enc_no_self), (x(0.), x(1.)));
+    let reqs: Vec<_> = g.ui_extra.projections.source_requests(&g.ui_tree).collect();
+    assert_eq!(reqs.len(), 1, "null-ref call must neither enqueue on null nor fall back to self_ref");
+    assert_eq!(reqs[0].0.block, "screen");
 }
 
 #[test]
@@ -1193,4 +1295,58 @@ fn corrected_projection_catalogue_metadata_drives_the_real_source_vm() {
     assert_eq!(withdrawn, x(0.));
     assert_eq!(g.ui_extra.projections.source_requests(&g.ui_tree).count(), 0);
     assert_eq!(g.ui_tree.trait_write_counts(), before);
+}
+
+
+#[test]
+fn get_ui_string_keeps_unknown_xml_entity_spelling_and_stock_symbols_typed() {
+    let f = fixture();
+    let mut g = game(&f);
+    let src = MemSource::default().with("entities.xml", r#"
+        <menu name="Entities">
+            <text name="Unknown"><string>&NoSuchCode;</string></text>
+            <text name="Copy"><string><copy>&AnExtraCode;</copy></string></text>
+            <text name="Button"><string>&XButtonA;</string></text>
+            <text name="Scale"><string>&scale;</string></text>
+        </menu>
+    "#);
+    g.ui_tree.load_menu(&src, "entities.xml").unwrap();
+    let read = |g: &mut Game, name| fnv_game::ui_functions::call(g, "GetUIString", &[s(name)]).unwrap().unwrap();
+    assert_eq!(read(&mut g, "Entities/Unknown/string"), s("&NoSuchCode;"));
+    assert_eq!(read(&mut g, "Entities/Copy/string"), s("&AnExtraCode;"));
+    for (path, symbol) in [("Entities/Button/string", "xbuttona"), ("Entities/Scale/string", "scale")] {
+        assert_eq!(read(&mut g, path), s(""));
+        assert_eq!(g.ui_tree.get(path), Some(&Value::Sym(symbol.into())));
+    }
+}
+
+#[test]
+fn runtime_script_runner_and_compile_script_share_hud_bar_owner_scope() {
+    let f = fixture();
+    let mut g = game(&f);
+    // Script Runner creates a HUD bar at startup; a CompileScript UDF updates/shows it later.
+    // Both execute under runtime mod index 0xFF and must share the same HUD bar owner scope,
+    // while unrelated ESP plugins remain isolated.
+    g.other.plugin = "ScriptRunner\\ln_hud_widget.txt".into();
+    assert_eq!(n(run(&mut g, "HudBarCreate", &[s("WidgetBar"), x(0.0), x(0.0), x(0.0)])), 1.0);
+    g.other.plugin = "CompileScript HudWidget/HandlerUDF.gek".into();
+    assert_eq!(n(run(&mut g, "HudBarExists", &[s("WidgetBar")])), 1.0);
+    assert_eq!(n(run(&mut g, "HudBarShowBar", &[s("WidgetBar"), x(1.0)])), 1.0);
+    assert_eq!(n(run(&mut g, "HudBarGetVisible", &[s("WidgetBar"), x(10.0)])), 1.0);
+    // An ESP plugin still cannot see or hide runtime-owned HUD bars.
+    g.other.plugin = "other.esp".into();
+    assert_eq!(n(run(&mut g, "HudBarExists", &[s("WidgetBar")])), 0.0);
+    run(&mut g, "HudBarShowBar", &[s("WidgetBar"), x(0.0)]);
+    // Named runtime callers (`query` / `console`) share the runtime 0xFF scope, and empty ""
+    // stays console's match-any wildcard.
+    g.other.plugin = "query".into();
+    assert_eq!(n(run(&mut g, "HudBarGetVisible", &[s("WidgetBar"), x(10.0)])), 1.0);
+    g.other.plugin = "console".into();
+    assert_eq!(n(run(&mut g, "HudBarGetVisible", &[s("WidgetBar"), x(10.0)])), 1.0);
+    g.other.plugin.clear();
+    assert_eq!(n(run(&mut g, "HudBarExists", &[s("WidgetBar")])), 1.0);
+    g.other.plugin = "CompileScript HudWidget/ProcessUDF.gek".into();
+    assert_eq!(n(run(&mut g, "HudBarGetVisible", &[s("WidgetBar"), x(10.0)])), 1.0);
+    run(&mut g, "HudBarDestroy", &[s("WidgetBar")]);
+    assert_eq!(n(run(&mut g, "HudBarExists", &[s("WidgetBar")])), 0.0);
 }

@@ -21,7 +21,7 @@
     {"op": "advance_seconds", "seconds": 1},
     {"op": "get_quest", "quest": "VMS23", "fields": ["var.bMessageDelivered"], "label": "messenger's note delivered"},
     {"op": "note", "text": "Crocker at the embassy: the note line (stage 5), then the Boomer ask while Volare! is under way (stage 10)."},
-    {"op": "say_info", "info": "0x0011CB62", "speaker": "VAmbassadorCrockerREF"},
+    {"op": "say_info", "info": "0x0011CB59", "speaker": "VAmbassadorCrockerREF"},
     {"op": "advance_seconds", "seconds": 1},
     {"op": "say_info", "info": "0x00117E68", "speaker": "VAmbassadorCrockerREF"},
     {"op": "advance_seconds", "seconds": 1},

@@ -20,16 +20,28 @@ struct Fixture { data: GameData, forms: FormStore, refs: RefTable }
 fn fixture() -> Fixture {
     let leading = [tes4(), top(b"NPC_", &record(b"NPC_", 0, 7, &[sub(b"EDID", z("Player"))]))].concat();
     let perk = record(b"PERK", 0, LOCAL_PERK, &[sub(b"EDID", z("OwnedConditionPerk")), sub(b"DATA", vec![0, 1, 3, 1, 0])]);
-    let weapon = |id, name: &str, scoped| {
+    let weapon = |id, name: &str, flags1: u8, flags2: u32, mod1_effect: u32, mod3: Option<&str>| {
         let data = [&0i32.to_le_bytes()[..], &100i32.to_le_bytes(), &1.0f32.to_le_bytes(), &10i16.to_le_bytes(), &[1u8]].concat();
-        let mut fields = vec![sub(b"EDID", z(name)), sub(b"DATA", data), sub(b"DNAM", vec![0; 204])];
-        if scoped { fields.push(sub(b"MOD3", z("Owned\\scope.nif"))); }
+        let mut dnam = vec![0u8; 204];
+        dnam[12] = flags1;
+        dnam[56..60].copy_from_slice(&flags2.to_le_bytes());
+        dnam[140..144].copy_from_slice(&mod1_effect.to_le_bytes());
+        let mut fields = vec![sub(b"EDID", z(name)), sub(b"DATA", data), sub(b"DNAM", dnam)];
+        if let Some(path) = mod3 {
+            fields.push(sub(b"MOD3", z(path)));
+        }
         record(b"WEAP", 0, id, &fields)
     };
     let npc = record(b"NPC_", 0, NPC_BASE, &[sub(b"EDID", z("OwnedSwimNpc"))]);
     let placed_npc = record(b"ACHR", 0, 0x804, &[sub(b"EDID", z("OwnedSwimNpcRef")), sub(b"NAME", NPC_BASE.to_le_bytes().to_vec())]);
     let cell = [record(b"CELL", 0, 0x805, &[sub(b"EDID", z("OwnedSwimCell")), sub(b"DATA", vec![1])]), group(0x805u32.to_le_bytes(), 6, &group(0x805u32.to_le_bytes(), 8, &placed_npc))].concat();
-    let owned = [tes4(), top(b"NPC_", &npc), top(b"PERK", &perk), top(b"WEAP", &[weapon(0x801, "OwnedIronWeapon", false), weapon(0x802, "OwnedScopedWeapon", true)].concat()), top(b"CELL", &cell)].concat();
+    let weapons = [
+        weapon(0x801, "OwnedIronWeapon", 0, 0, 0, None),
+        weapon(0x802, "OwnedScopedWeapon", 1 << 2, 0, 0, Some("Owned\\scope.nif")),
+        weapon(0x806, "OwnedModScopedWeapon", 1 << 2, 1 << 13, 14, Some("Owned\\modscope.nif")),
+    ]
+    .concat();
+    let owned = [tes4(), top(b"NPC_", &npc), top(b"PERK", &perk), top(b"WEAP", &weapons), top(b"CELL", &cell)].concat();
     let plugins = [Plugin::parse(&leading, "OwnedLeading.esm".into()).unwrap(), Plugin::parse(&owned, "OwnedConditions.esm".into()).unwrap()];
     let lo = LoadOrder::new(&plugins).unwrap();
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schemas");
@@ -144,4 +156,62 @@ fn player_swimming_ctda_tracks_player_motion_and_preserves_vanilla_is_swimming()
     let unknown = condition(&fresh, 0x6FFE, 0);
     assert_eq!(value(&mut fresh, &unknown), 0.0);
     assert_eq!(fresh.unhandled.get(&0x7FFE), Some(&1), "unrelated unknown condition opcode stays unhandled");
+}
+
+#[test]
+fn get_pc_using_scope_and_iron_sights_honor_effective_flags_mods_and_overrides() {
+    let f = fixture();
+    let mut g = game(&f);
+    q(&mut g, "PlayerREF.AddItem OwnedIronWeapon 1\nPlayerREF.AddItem OwnedScopedWeapon 1\nPlayerREF.AddItem OwnedModScopedWeapon 1");
+    g.jip2.told.aiming = true;
+
+    // 1. Vanilla non-scoped pistol: iron sights active, scope inactive.
+    q(&mut g, "PlayerREF.EquipItem OwnedIronWeapon");
+    assert_eq!((source(&mut g, "GetPCUsingScope"), source(&mut g, "GetPCUsingIronSights")), (0.0, 1.0));
+
+    // 2. Natively scoped rifle (HasScope=1, ScopeFromMod=0, MOD3 non-empty): scope active.
+    q(&mut g, "PlayerREF.EquipItem OwnedScopedWeapon");
+    assert_eq!((source(&mut g, "GetPCUsingScope"), source(&mut g, "GetPCUsingIronSights")), (1.0, 0.0));
+    assert_eq!(source(&mut g, "PlayerREF.IsEquippedWeaponScoped"), 1.0);
+
+    // 3. Unmodded ScopeFromMod weapon (e.g. 5.56mm Pistol GRA: MOD3 present, HasScope=1,
+    //    ScopeFromMod=1, no Increase Zoom mod attached) -> NOT scoped, iron sights active!
+    q(&mut g, "PlayerREF.EquipItem OwnedModScopedWeapon");
+    assert_eq!((source(&mut g, "GetPCUsingScope"), source(&mut g, "GetPCUsingIronSights")), (0.0, 1.0));
+    assert_eq!(source(&mut g, "PlayerREF.IsEquippedWeaponScoped"), 0.0);
+
+    // 4. Same weapon WITH Increase Zoom mod (slot 1 -> bit 0) attached -> scope active!
+    q(&mut g, "PlayerREF.SetEquippedWeaponModFlags 1");
+    assert_eq!((source(&mut g, "GetPCUsingScope"), source(&mut g, "GetPCUsingIronSights")), (1.0, 0.0));
+    assert_eq!(source(&mut g, "PlayerREF.IsEquippedWeaponScoped"), 2.0);
+
+    // Removing the zoom mod returns to iron sights.
+    q(&mut g, "PlayerREF.SetEquippedWeaponModFlags 0");
+    assert_eq!((source(&mut g, "GetPCUsingScope"), source(&mut g, "GetPCUsingIronSights")), (0.0, 1.0));
+
+    // 5. Runtime SetWeaponFlags2 0 clears ScopeFromMod -> scope becomes active immediately.
+    q(&mut g, "SetWeaponFlags2 0 OwnedModScopedWeapon");
+    assert_eq!((source(&mut g, "GetPCUsingScope"), source(&mut g, "GetPCUsingIronSights")), (1.0, 0.0));
+    // Re-enabling ScopeFromMod (1 << 13 = 8192) restores iron sights while unmodded.
+    q(&mut g, "SetWeaponFlags2 8192 OwnedModScopedWeapon");
+    assert_eq!((source(&mut g, "GetPCUsingScope"), source(&mut g, "GetPCUsingIronSights")), (0.0, 1.0));
+
+    // 6. Runtime SetWeaponFlag 2 0/1 and RemoveScopeModelPath/SetScopeModelPath overrides.
+    q(&mut g, "PlayerREF.EquipItem OwnedScopedWeapon");
+    q(&mut g, "SetWeaponFlag 2 0 OwnedScopedWeapon");
+    assert_eq!((source(&mut g, "GetPCUsingScope"), source(&mut g, "GetPCUsingIronSights")), (0.0, 1.0));
+    q(&mut g, "SetWeaponFlag 2 1 OwnedScopedWeapon");
+    assert_eq!((source(&mut g, "GetPCUsingScope"), source(&mut g, "GetPCUsingIronSights")), (1.0, 0.0));
+
+    // Removing MOD3 while keeping HasScope=1: GetPCUsingIronSights=1 while
+    // IsEquippedWeaponScoped stays 1, then SetScopeModelPath re-enters scope.
+    q(&mut g, "RemoveScopeModelPath OwnedScopedWeapon");
+    assert_eq!((source(&mut g, "GetPCUsingScope"), source(&mut g, "GetPCUsingIronSights")), (0.0, 1.0));
+    assert_eq!(source(&mut g, "PlayerREF.IsEquippedWeaponScoped"), 1.0);
+    q(&mut g, "SetScopeModelPath \"Owned\\empty_scope.nif\" OwnedScopedWeapon");
+    assert_eq!((source(&mut g, "GetPCUsingScope"), source(&mut g, "GetPCUsingIronSights")), (1.0, 0.0));
+
+    // Not aiming always returns (0, 0).
+    g.jip2.told.aiming = false;
+    assert_eq!((source(&mut g, "GetPCUsingScope"), source(&mut g, "GetPCUsingIronSights")), (0.0, 0.0));
 }

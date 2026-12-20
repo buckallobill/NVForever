@@ -692,6 +692,9 @@ struct Script {
     observe: Vec<(String, usize)>,
     /// Loose objects added before the walk (`props`).
     props: Vec<Prop>,
+    /// The character is freed when pinned by the feet, as the game's player is
+    /// (`"free_when_pinned": true`, `Character::free_when_pinned`, issue #6935).
+    free_when_pinned: bool,
 }
 
 /// A model's collision placed in the world before the walk, e.g. a clutter item for the
@@ -805,6 +808,7 @@ impl Script {
         Ok(Script {
             props,
             observe,
+            free_when_pinned: v.get("free_when_pinned").and_then(Value::as_bool).unwrap_or(false),
             start: [num(&start[0], "start[0]")?, num(&start[1], "start[1]")?],
             start_z: start.get(2).map(|z| num(z, "start[2]")).transpose()?,
             hz,
@@ -827,6 +831,7 @@ impl Script {
                 "bottom_flat" => c.bottom_flat = f,
                 "step_height" => c.step_height = f,
                 "step_width" => c.step_width = f,
+                "stair_step_height" => c.stair_step_height = f,
                 "max_slope_deg" => c.max_slope_deg = f,
                 "jump_height" => c.jump_height = f,
                 "skin" => c.skin = f,
@@ -894,6 +899,8 @@ fn walk_cmd(
     };
     let world = &mut b.world;
     let mut c = world.add_character(0, character, [x, y, start_z]);
+    c.free_when_pinned = script.free_when_pinned;
+    let mut freed = Vec::new();
     let total: usize = script.segments.iter().map(|s| s.steps).sum();
     let (mut step, mut path, mut prev) = (0usize, 0.0f64, c.feet);
     let (mut min_z, mut max_z) = (c.feet[2], c.feet[2]);
@@ -927,6 +934,9 @@ fn walk_cmd(
             let s = world.move_character(&mut c, input);
             world.step();
             step += 1;
+            if let Some(f) = c.freed.take() {
+                freed.push(json!({"step": step, "from": f.from, "to": f.to, "overhang": f.overhang}));
+            }
             jumps += (jump && was_grounded) as usize;
             landings += s.landed_speed.is_some() as usize;
             airborne += !s.grounded as usize;
@@ -980,6 +990,9 @@ fn walk_cmd(
         "touched": touched.iter().map(|(o, n)| json!({"owner": owner_json(o), "steps": n})).collect::<Vec<_>>(),
     });
     v["trace"] = json!(trace);
+    if script.free_when_pinned {
+        v["freed"] = json!(freed);
+    }
     if !props.is_empty() {
         v["props"] = json!(props
             .iter()

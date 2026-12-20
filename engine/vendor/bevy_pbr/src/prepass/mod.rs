@@ -226,26 +226,47 @@ type PreviousMeshFilter = Or<(With<Mesh3d>, With<MeshletMesh3d>)>;
 
 pub fn update_mesh_previous_global_transforms(
     mut commands: Commands,
-    views: Query<&Camera, Or<(With<Camera3d>, With<ShadowView>)>>,
+    views: Query<&Camera, (Or<(With<Camera3d>, With<ShadowView>)>, With<MotionVectorPrepass>)>,
     new_meshes: Query<
         (Entity, &GlobalTransform),
         (PreviousMeshFilter, Without<PreviousGlobalTransform>),
     >,
-    mut meshes: Query<(Ref<GlobalTransform>, &mut PreviousGlobalTransform), PreviousMeshFilter>,
+    mut meshes: ParamSet<(
+        Query<
+            (Ref<GlobalTransform>, &mut PreviousGlobalTransform),
+            (PreviousMeshFilter, Changed<GlobalTransform>),
+        >,
+        Query<(&GlobalTransform, &mut PreviousGlobalTransform), PreviousMeshFilter>,
+    )>,
+    mut was_active: Local<bool>,
 ) {
-    if !views.iter().any(|camera| camera.is_active) {
+    let active = views.iter().any(|camera| camera.is_active);
+    if !active {
+        *was_active = false;
         return;
     }
+
+    let backfill = !*was_active;
+    *was_active = true;
 
     for (entity, transform) in &new_meshes {
         let new_previous_transform = PreviousGlobalTransform(transform.affine());
         commands.entity(entity).try_insert(new_previous_transform);
     }
-    meshes.par_iter_mut().for_each(|(transform, mut previous)| {
-        if transform.is_changed_after(previous.last_changed()) {
-            *previous = PreviousGlobalTransform(transform.affine());
-        }
-    });
+    if backfill {
+        meshes.p1().par_iter_mut().for_each(|(transform, mut previous)| {
+            let next = PreviousGlobalTransform(transform.affine());
+            if *previous != next {
+                *previous = next;
+            }
+        });
+    } else {
+        meshes.p0().par_iter_mut().for_each(|(transform, mut previous)| {
+            if transform.is_changed_after(previous.last_changed()) {
+                *previous = PreviousGlobalTransform(transform.affine());
+            }
+        });
+    }
 }
 
 #[derive(Resource, Clone)]
@@ -853,6 +874,26 @@ pub fn init_prepass_view_bind_group(
     });
 }
 
+// NVForever (#5873): Exact BufferId-keyed cache for prepare_prepass_view_bind_group.
+type PrepassBufferKey = (BufferId, u64, Option<core::num::NonZeroU64>);
+
+/// Per-frame cache key for [`prepare_prepass_view_bind_group`] so steady-state frames
+/// avoid recreating identical view bind groups.
+#[doc(hidden)]
+#[derive(Default)]
+pub struct PrepassViewBindGroupCache {
+    no_motion_vectors_key: Option<(BindGroupLayoutId, [PrepassBufferKey; 3])>,
+    motion_vectors_key: Option<(BindGroupLayoutId, [PrepassBufferKey; 4])>,
+}
+
+#[inline]
+fn prepass_buffer_key(buf: &Buffer, resource: &BindingResource<'_>) -> Option<PrepassBufferKey> {
+    let BindingResource::Buffer(bb) = resource else {
+        return None;
+    };
+    Some((buf.id(), bb.offset, bb.size))
+}
+
 pub fn prepare_prepass_view_bind_group(
     render_device: Res<RenderDevice>,
     pipeline_cache: Res<PipelineCache>,
@@ -862,34 +903,92 @@ pub fn prepare_prepass_view_bind_group(
     previous_view_uniforms: Res<PreviousViewUniforms>,
     visibility_ranges: Res<RenderVisibilityRanges>,
     mut prepass_view_bind_group: ResMut<PrepassViewBindGroup>,
+    mut cache: Local<PrepassViewBindGroupCache>,
 ) {
-    if let (Some(view_binding), Some(globals_binding), Some(visibility_ranges_buffer)) = (
+    if let (
+        Some(view_binding),
+        Some(view_buf),
+        Some(globals_binding),
+        Some(globals_buf),
+        Some(visibility_ranges_buffer),
+    ) = (
         view_uniforms.uniforms.binding(),
+        view_uniforms.uniforms.buffer(),
         globals_buffer.buffer.binding(),
+        globals_buffer.buffer.buffer(),
         visibility_ranges.buffer().buffer(),
     ) {
-        prepass_view_bind_group.no_motion_vectors = Some(render_device.create_bind_group(
-            "prepass_view_no_motion_vectors_bind_group",
-            &pipeline_cache.get_bind_group_layout(&prepass_pipeline.view_layout_no_motion_vectors),
-            &BindGroupEntries::with_indices((
-                (0, view_binding.clone()),
-                (1, globals_binding.clone()),
-                (14, visibility_ranges_buffer.as_entire_binding()),
-            )),
-        ));
-
-        if let Some(previous_view_uniforms_binding) = previous_view_uniforms.uniforms.binding() {
-            prepass_view_bind_group.motion_vectors = Some(render_device.create_bind_group(
-                "prepass_view_motion_vectors_bind_group",
-                &pipeline_cache.get_bind_group_layout(&prepass_pipeline.view_layout_motion_vectors),
+        let visibility_binding = visibility_ranges_buffer.as_entire_binding();
+        let no_mv_layout =
+            pipeline_cache.get_bind_group_layout(&prepass_pipeline.view_layout_no_motion_vectors);
+        let no_mv_key = (|| {
+            Some((
+                no_mv_layout.id(),
+                [
+                    prepass_buffer_key(view_buf, &view_binding)?,
+                    prepass_buffer_key(globals_buf, &globals_binding)?,
+                    prepass_buffer_key(visibility_ranges_buffer, &visibility_binding)?,
+                ],
+            ))
+        })();
+        if prepass_view_bind_group.no_motion_vectors.is_none()
+            || no_mv_key.is_none()
+            || cache.no_motion_vectors_key != no_mv_key
+        {
+            prepass_view_bind_group.no_motion_vectors = Some(render_device.create_bind_group(
+                "prepass_view_no_motion_vectors_bind_group",
+                &no_mv_layout,
                 &BindGroupEntries::with_indices((
-                    (0, view_binding),
-                    (1, globals_binding),
-                    (2, previous_view_uniforms_binding),
-                    (14, visibility_ranges_buffer.as_entire_binding()),
+                    (0, view_binding.clone()),
+                    (1, globals_binding.clone()),
+                    (14, visibility_binding.clone()),
                 )),
             ));
+            cache.no_motion_vectors_key = no_mv_key;
         }
+
+        if let (Some(previous_view_uniforms_binding), Some(prev_view_buf)) = (
+            previous_view_uniforms.uniforms.binding(),
+            previous_view_uniforms.uniforms.buffer(),
+        ) {
+            let mv_layout =
+                pipeline_cache.get_bind_group_layout(&prepass_pipeline.view_layout_motion_vectors);
+            let mv_key = (|| {
+                Some((
+                    mv_layout.id(),
+                    [
+                        prepass_buffer_key(view_buf, &view_binding)?,
+                        prepass_buffer_key(globals_buf, &globals_binding)?,
+                        prepass_buffer_key(prev_view_buf, &previous_view_uniforms_binding)?,
+                        prepass_buffer_key(visibility_ranges_buffer, &visibility_binding)?,
+                    ],
+                ))
+            })();
+            if prepass_view_bind_group.motion_vectors.is_none()
+                || mv_key.is_none()
+                || cache.motion_vectors_key != mv_key
+            {
+                prepass_view_bind_group.motion_vectors = Some(render_device.create_bind_group(
+                    "prepass_view_motion_vectors_bind_group",
+                    &mv_layout,
+                    &BindGroupEntries::with_indices((
+                        (0, view_binding),
+                        (1, globals_binding),
+                        (2, previous_view_uniforms_binding),
+                        (14, visibility_binding),
+                    )),
+                ));
+                cache.motion_vectors_key = mv_key;
+            }
+        } else {
+            prepass_view_bind_group.motion_vectors = None;
+            cache.motion_vectors_key = None;
+        }
+    } else {
+        prepass_view_bind_group.no_motion_vectors = None;
+        prepass_view_bind_group.motion_vectors = None;
+        cache.no_motion_vectors_key = None;
+        cache.motion_vectors_key = None;
     }
 }
 
@@ -913,6 +1012,29 @@ pub struct SpecializedPrepassMaterialViewPipelineCache {
 #[derive(Resource, Deref, DerefMut, Default, Clone)]
 pub struct ViewKeyPrepassCache(HashMap<RetainedViewEntity, MeshPipelineKey>);
 
+fn prepass_view_key(
+    msaa_samples: u32,
+    depth_prepass: bool,
+    normal_prepass: bool,
+    motion_vector_prepass: bool,
+    invert_culling: bool,
+) -> MeshPipelineKey {
+    let mut view_key = MeshPipelineKey::from_msaa_samples(msaa_samples);
+    if depth_prepass {
+        view_key |= MeshPipelineKey::DEPTH_PREPASS;
+    }
+    if normal_prepass {
+        view_key |= MeshPipelineKey::NORMAL_PREPASS;
+    }
+    if motion_vector_prepass {
+        view_key |= MeshPipelineKey::MOTION_VECTOR_PREPASS;
+    }
+    if invert_culling {
+        view_key |= MeshPipelineKey::INVERT_CULLING;
+    }
+    view_key
+}
+
 pub fn check_prepass_views_need_specialization(
     mut view_key_cache: ResMut<ViewKeyPrepassCache>,
     mut dirty_specializations: ResMut<DirtySpecializations>,
@@ -925,16 +1047,13 @@ pub fn check_prepass_views_need_specialization(
     )>,
 ) {
     for (view, msaa, depth_prepass, normal_prepass, motion_vector_prepass) in views.iter_mut() {
-        let mut view_key = MeshPipelineKey::from_msaa_samples(msaa.samples());
-        if depth_prepass.is_some() {
-            view_key |= MeshPipelineKey::DEPTH_PREPASS;
-        }
-        if normal_prepass.is_some() {
-            view_key |= MeshPipelineKey::NORMAL_PREPASS;
-        }
-        if motion_vector_prepass.is_some() {
-            view_key |= MeshPipelineKey::MOTION_VECTOR_PREPASS;
-        }
+        let view_key = prepass_view_key(
+            msaa.samples(),
+            depth_prepass.is_some(),
+            normal_prepass.is_some(),
+            motion_vector_prepass.is_some(),
+            view.invert_culling,
+        );
 
         if let Some(current_key) = view_key_cache.get_mut(&view.retained_view_entity) {
             if *current_key != view_key {
@@ -1617,3 +1736,95 @@ pub type DrawDepthOnlyPrepass = (
     SetPrepassEmptyMaterialBindGroup<3>,
     DrawMesh,
 );
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bevy_app::{App, TaskPoolPlugin, Update};
+    use bevy_math::Vec3;
+    use bevy_transform::components::Transform;
+
+    #[test]
+    fn previous_global_transform_skips_without_motion_vectors_and_backfills_on_enable() {
+        let mut app = App::new();
+        app.add_plugins(TaskPoolPlugin::default())
+            .add_systems(Update, update_mesh_previous_global_transforms);
+
+        let cam = app.world_mut().spawn((Camera3d::default(), Camera::default())).id();
+        let mesh_a = app
+            .world_mut()
+            .spawn((
+                Mesh3d::default(),
+                GlobalTransform::from(Transform::from_xyz(1.0, 2.0, 3.0)),
+            ))
+            .id();
+
+        // Without `MotionVectorPrepass`, no `PreviousGlobalTransform` is inserted or updated.
+        app.update();
+        assert!(app.world().get::<PreviousGlobalTransform>(mesh_a).is_none());
+
+        // Enabling `MotionVectorPrepass` backfills `PreviousGlobalTransform` immediately.
+        app.world_mut().entity_mut(cam).insert(MotionVectorPrepass);
+        app.update();
+        assert_eq!(
+            app.world().get::<PreviousGlobalTransform>(mesh_a).map(|p| p.0),
+            Some(Transform::from_xyz(1.0, 2.0, 3.0).compute_affine())
+        );
+
+        // Moving the mesh while active updates `PreviousGlobalTransform`, while a static mesh
+        // is untouched on steady frames.
+        let mesh_static = app
+            .world_mut()
+            .spawn((
+                Mesh3d::default(),
+                GlobalTransform::from(Transform::from_xyz(9.0, 0.0, 0.0)),
+                PreviousGlobalTransform(Transform::from_xyz(9.0, 0.0, 0.0).compute_affine()),
+            ))
+            .id();
+        app.world_mut().clear_trackers();
+        app.world_mut()
+            .entity_mut(mesh_a)
+            .insert(GlobalTransform::from(Transform::from_xyz(4.0, 5.0, 6.0)));
+        app.update();
+        assert_eq!(
+            app.world().get::<PreviousGlobalTransform>(mesh_a).map(|p| p.0),
+            Some(Transform::from_xyz(4.0, 5.0, 6.0).compute_affine())
+        );
+        assert_eq!(
+            app.world().get::<PreviousGlobalTransform>(mesh_static).map(|p| p.0),
+            Some(Transform::from_xyz(9.0, 0.0, 0.0).compute_affine())
+        );
+
+        // Disabling `MotionVectorPrepass` skips updates while off; re-enabling backfills stale transforms.
+        app.world_mut()
+            .entity_mut(cam)
+            .remove::<MotionVectorPrepass>();
+        app.world_mut()
+            .entity_mut(mesh_a)
+            .insert(GlobalTransform::from(Transform::from_xyz(10.0, 11.0, 12.0)));
+        app.update();
+        assert_eq!(
+            app.world().get::<PreviousGlobalTransform>(mesh_a).map(|p| p.0),
+            Some(Transform::from_xyz(4.0, 5.0, 6.0).compute_affine())
+        );
+
+        app.world_mut().entity_mut(cam).insert(MotionVectorPrepass);
+        app.update();
+        assert_eq!(
+            app.world().get::<PreviousGlobalTransform>(mesh_a).map(|p| p.0),
+            Some(Transform::from_xyz(10.0, 11.0, 12.0).compute_affine())
+        );
+        let _ = Vec3::ZERO;
+    }
+
+    #[test]
+    fn prepass_view_key_propagates_invert_culling() {
+        let normal = prepass_view_key(1, true, false, false, false);
+        assert!(normal.contains(MeshPipelineKey::DEPTH_PREPASS));
+        assert!(!normal.contains(MeshPipelineKey::INVERT_CULLING));
+
+        let mirrored = prepass_view_key(1, true, false, false, true);
+        assert!(mirrored.contains(MeshPipelineKey::DEPTH_PREPASS));
+        assert!(mirrored.contains(MeshPipelineKey::INVERT_CULLING));
+    }
+}

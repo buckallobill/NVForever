@@ -1,0 +1,10 @@
+{
+  "schema": "fnv.phys.walk-script/1",
+  "description": "Synthetic input, not a capture (#6041): on the false stair 0x0400CA76 about 0.2 of the way up, beside where the player who reported it stood; settle, then run up it at 344 units/s for 2 s.",
+  "start": [8116.0, 7970.0, 18675.0],
+  "hz": 60,
+  "segments": [
+    {"steps": 30},
+    {"steps": 120, "velocity": [95.33, -330.53]}
+  ]
+}

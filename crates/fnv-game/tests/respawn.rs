@@ -143,8 +143,11 @@ fn plugin_bytes() -> Vec<u8> {
         cell(CELL_CONT, "TestContCell", &cont_refs),
     ]
     .concat();
+    // The ash pile AttachAshPile places (`fnv_game::ash_piles::ASH_PILE`, #7044).
+    let ash = record(b"ACTI", 0, 0x1B, &[sub(b"EDID", z("DefaultAshPile1")), sub(b"FULL", z("Ash Pile")), sub(b"MODL", z("Effects\\AshPile01.NIF"))]);
     [
         tes4(),
+        top(b"ACTI", &ash),
         top(b"GLOB", &globs),
         top(b"MISC", &[item(LOOT, "RespawnLoot"), item(STASH, "PlayerStash")].concat()),
         top(b"CONT", &[cont(CHEST_BASE, "RespawnChest", 2), cont(SAFE_CHEST_BASE, "SafeChest", 0)].concat()),
@@ -231,6 +234,96 @@ fn respawning_actors_come_back_when_their_cell_is_entered_after_three_days() {
     g.world.advance_hours(100.0).unwrap();
     g.player_entered(Some(FormId(CELL_A)));
     assert!(g.take_cell_resets().is_empty());
+}
+
+/// #7044: a Respawn actor turned to ash comes back without its pile, which no longer opens
+/// its inventory, and without the death shaders scripts played on its body; its culled
+/// body is listed for the engine to draw again.
+#[test]
+fn a_respawned_actor_leaves_no_ash_pile_or_death_shader_behind() {
+    let f = fixture();
+    let mut g = game(&f);
+    g.new_game();
+    g.player_entered(Some(FormId(CELL_A)));
+    let fiend = reference(RESPAWN_LIVING);
+    assert!(g.kill(fiend, Some(FormId::PLAYER_REF)));
+    let pile = g.attach_ash_pile(fiend, 1).unwrap();
+    let (goo, other) = (FormId(0x0009BA49), FormId(0x0009BA4B));
+    assert!(g.script_looks.play(fiend, goo, None, |_| None));
+    assert!(g.script_looks.play(FormId::PLAYER_REF, other, None, |_| None));
+    g.extra.get_mut(&fiend).unwrap().critical_stage = fnv_game::functions::CRITICAL_DISINTEGRATE_END;
+    assert!(g.culled(fiend));
+    g.script_looks.critical_changed.clear();
+
+    g.player_entered(Some(FormId(CELL_B)));
+    g.world.advance_hours(72.0).unwrap();
+    g.player_entered(Some(FormId(CELL_A)));
+    assert!(g.take_cell_resets()[0].respawned.contains(&fiend));
+    assert!(!g.is_dead(fiend));
+    assert!(g.world.peek(pile).is_none_or(|s| s.deleted()), "the pile goes");
+    assert_eq!(g.ash_pile_source(pile), None, "and leads to no inventory");
+    let on = |g: &Game, r: FormId| g.script_looks.shaders.iter().filter(|p| p.on == r).map(|p| p.shader).collect::<Vec<_>>();
+    assert!(on(&g, fiend).is_empty(), "its death shaders stop");
+    assert_eq!(on(&g, FormId::PLAYER_REF), [other]);
+    assert!(!g.culled(fiend));
+    assert!(g.script_looks.critical_changed.contains(&fiend), "drawn again");
+}
+
+/// #7044 follow-up: what the dead instance left outside its extra data does not come back
+/// with the respawned actor: effects that outlived its death, its fights and the fights
+/// scripts ordered, the yield it forgave, a pending walk-up greeting and a held Look.
+/// Crimes against the player stay, and so does an effect on another actor.
+#[test]
+fn a_respawned_actor_keeps_no_effect_fight_or_script_order_of_the_dead_one() {
+    let f = fixture();
+    let mut g = game(&f);
+    g.new_game();
+    g.player_entered(Some(FormId(CELL_A)));
+    let (fiend, p) = (reference(RESPAWN_LIVING), FormId::PLAYER_REF);
+    assert!(g.kill(fiend, Some(p)));
+    // A burn with "No Death Dispel" still running and a spell a script added (permanent),
+    // both on the body; one on the player that must stay.
+    let effect = |id: u32, target: FormId, permanent: bool| fnv_game::game::ActiveEffect {
+        id,
+        target,
+        source: FormId(0x0009_0001),
+        effect: FormId(0x0009_0002),
+        index: 0,
+        magnitude: 5,
+        duration: 1.0e6,
+        elapsed: 0.0,
+        permanent,
+        caster: None,
+        script: None,
+        change: None,
+        usage: 0.0,
+        worn: None,
+        inactive: false,
+    };
+    let base = g.next_effect;
+    g.effects.push(effect(base, fiend, false));
+    g.effects.push(effect(base + 1, fiend, true));
+    g.effects.push(effect(base + 2, p, false));
+    g.next_effect = base + 3;
+    g.awareness.forced.insert((fiend, p));
+    g.fighting.insert(fiend);
+    g.provocations.forgiven.insert(fiend, 1.0);
+    g.walk_up_greets.insert(fiend, None);
+    g.senses.looks.insert(fiend, fnv_game::functions::senses::Look { target: p, rotate_body: false });
+    g.player.crime_enemies.insert(fiend);
+
+    g.player_entered(Some(FormId(CELL_B)));
+    g.world.advance_hours(72.0).unwrap();
+    g.player_entered(Some(FormId(CELL_A)));
+    assert!(g.take_cell_resets()[0].respawned.contains(&fiend));
+    assert!(!g.effects.iter().any(|e| e.target == fiend), "its effects end: {:?}", g.effects);
+    assert!(g.effects.iter().any(|e| e.id == base + 2), "the player's stays");
+    assert!(!g.awareness.forced.iter().any(|&(a, _)| a == fiend), "no StartCombat order left");
+    assert!(!g.fighting.contains(&fiend));
+    assert!(!g.provocations.forgiven.contains_key(&fiend));
+    assert!(!g.walk_up_greets.contains_key(&fiend), "no walk-up greeting left");
+    assert!(!g.senses.looks.contains_key(&fiend), "no Look held");
+    assert!(g.player.crime_enemies.contains(&fiend), "crimes against the player stay");
 }
 
 /// Fallout 3's ResetInterior: the cell resets at its next load whenever it was left, and

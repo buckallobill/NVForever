@@ -49,7 +49,7 @@ use crate::pipboy::items::Info;
 use fnv_ui::{Ui, Value};
 
 pub use super::item_menu::{MenuTiles as ContainerTiles, MenuTile as ContainerTile, TileWheelTitle,
-    RowShown, ListShown, Snapshot, rows_shown, takes_input, hover_selects, row_commands};
+    RowShown, ListShown, Snapshot, rows_shown, takes_input, hover_selects, row_commands, row_commands_with};
 
 /// The menu's name [documented: container_menu.xml].
 pub const CONTAINER_MENU: &str = "ContainerMenu";
@@ -59,7 +59,7 @@ const SUBTITLE: &str = "ContainerMenu/NOGLOW_BRANCH/CM_Subtitle";
 const WEIGHT: &str = "ContainerMenu/NOGLOW_BRANCH/CM_ItemsRect/CM_Items_CapsLabel";
 const ARROW: &str = "ContainerMenu/NOGLOW_BRANCH/CM_ArrowIcon";
 const ICON: &str = "ContainerMenu/NOGLOW_BRANCH/CM_ItemIcon";
-const CARD: &str = "ContainerMenu/NOGLOW_BRANCH/CM_ItemData";
+pub(super) const CARD: &str = "ContainerMenu/NOGLOW_BRANCH/CM_ItemData";
 const TAKE_ALL: &str = "ContainerMenu/NOGLOW_BRANCH/CM_ButtonRect/CM_TakeAllButton";
 const EXIT: &str = "ContainerMenu/NOGLOW_BRANCH/CM_ButtonRect/CM_ExitButton";
 const TEMPLATE: &str = "CM_list_template";
@@ -101,11 +101,6 @@ pub fn built(ui: &Ui) -> Tiled {
     let mut paths: Vec<String> = [CONTAINER_MENU, BACKGROUND, SUBTITLE, WEIGHT, ARROW, ICON, CARD, TAKE_ALL, EXIT].iter().map(|s| (*s).to_string()).collect();
     paths.extend([TAKE_ALL, EXIT].map(|b| format!("{b}/button_text")));
     paths.extend(TITLES.iter().map(|s| (*s).to_string()));
-    for side in ["CM_ContainerRect/CM_Container", "CM_ItemsRect/CM_Items"] {
-        for arrow in ["LeftFilterArrow", "RightFilterArrow"] {
-            paths.push(format!("ContainerMenu/NOGLOW_BRANCH/{side}_{arrow}"));
-        }
-    }
     for list_path in LISTS {
         paths.push(format!("{list_path}/{}", list::HIGHLIGHT));
         for piece in [list::MARKER, list::UP, list::DOWN, list::PAGE_UP, list::PAGE_DOWN] {
@@ -116,7 +111,11 @@ pub fn built(ui: &Ui) -> Tiled {
     for card in super::item_card::CARDS.iter().chain(&[super::item_card::EFFECTS]) {
         paths.extend(super::item_card::CARD_TEXTS.map(|t| format!("{CARD}/{card}/{t}")));
     }
-    item_menu::built(ui, &PATHS, paths, &[("text", ROW_TEXT), ("image", ROW_MARK)])
+    // [design, #5931] VUI+ wraps the marker image in a rect. The writer sets the named
+    // tile's visibility, which applies to the wrapper's children too.
+    item_menu::built(ui, paths, || {
+        list::template_has_first_kinds(ui, CONTAINER_MENU, TEMPLATE, ROW, &[(&["text"], ROW_TEXT), (&["image", "rect"], ROW_MARK)])
+    })
 }
 
 /// Whether the open container menu is drawn from its tiles: the switch on, the menu files read,
@@ -133,11 +132,11 @@ pub fn is_container(m: Option<&MenuModel>) -> bool {
     m.is_some_and(|m| matches!(m.mode, Mode::Container(_)))
 }
 
-/// The weight label [observed: "Wg   52/200", three spaces; 289.50 carried reads 289, 49.50
-/// reads 49, so whole units cut off; the words are the hand-built menu's
-/// (`look::half_figure`)].
+/// The weight label [observed: three spaces; 289.50 carried reads 289, 49.50 reads 49, so
+/// whole units cut off]. The word is the hand-built menu's (`look::weight_word`, the
+/// setting `sInventoryWeight`) [design, #4495].
 fn weight_text(weight: f64, capacity: f64) -> String {
-    format!("Wg   {:.0}/{capacity:.0}", weight.floor())
+    format!("{}   {:.0}/{capacity:.0}", crate::menu::look::weight_word(), weight.floor())
 }
 
 fn weight_label(m: &MenuModel) -> String {
@@ -169,6 +168,7 @@ impl Snapshot {
             take_all: !m.list(Side::Container).rows.is_empty(),
             take_all_hint,
             note,
+            ysi_icons: m.ysi_icons,
         }
     }
 }
@@ -301,7 +301,7 @@ mod tests {
     }
 
     fn row(item: u32, text: &str) -> RowShown {
-        RowShown { key: RowKey { units: (FormId(item), None, 0), reference: None, nth: 0 }, name: format!("Item {item}"), text: text.into(), equipped: false }
+        RowShown { key: RowKey { units: (FormId(item), None, 0), reference: None, nth: 0 }, name: format!("Item {item}"), text: text.into(), equipped: false, dim: false, ysi: None }
     }
 
     fn snapshot(left: &[(u32, &str)], right: &[(u32, &str)], focus: Side, selected: usize) -> Snapshot {
@@ -324,6 +324,7 @@ mod tests {
             take_all: !right.is_empty(),
             take_all_hint: "[R]".into(),
             note: None,
+            ysi_icons: true,
         }
     }
 
@@ -503,11 +504,240 @@ mod tests {
         assert_eq!(of(&ui, &st, EXIT), None);
     }
 
+    const FILTER_ARROWS: [(&str, Side, i32, (f64, f64)); 4] = [
+        ("ContainerMenu/NOGLOW_BRANCH/CM_ItemsRect/CM_Items_LeftFilterArrow", Side::Player, -1, (105.0, 55.0)),
+        ("ContainerMenu/NOGLOW_BRANCH/CM_ItemsRect/CM_Items_RightFilterArrow", Side::Player, 1, (335.0, 55.0)),
+        ("ContainerMenu/NOGLOW_BRANCH/CM_ContainerRect/CM_Container_LeftFilterArrow", Side::Container, -1, (505.0, 55.0)),
+        ("ContainerMenu/NOGLOW_BRANCH/CM_ContainerRect/CM_Container_RightFilterArrow", Side::Container, 1, (735.0, 55.0)),
+    ];
+
+    fn menu_with_arrow_targets() -> Ui {
+        menu_changed(|xml| {
+            FILTER_ARROWS.iter().fold(xml.to_owned(), |xml, (path, _, by, _)| {
+                let name = path.rsplit('/').next().unwrap();
+                let x = if *by < 0 { 0 } else { 230 };
+                xml.replace(
+                    &format!(r#"<image name="{name}"/>"#),
+                    &format!(r#"<image name="{name}"><target>1</target><x>{x}</x>
+                        <width>10</width><height>10</height>
+                        <brightness><copy>80</copy><add><copy>95</copy><onlyif src="me()" trait="mouseover"/></add></brightness>
+                    </image>"#),
+                )
+            })
+        })
+    }
+
+    #[test]
+    fn stock_and_partially_unloaded_filter_arrows_keep_their_live_hits() {
+        use fnv_ui::input::{no_measure, Input, Pointer};
+        for remove_one in [false, true] {
+            let mut ui = menu_with_arrow_targets();
+            if remove_one {
+                let first = ui.find_tile(FILTER_ARROWS[0].0).unwrap();
+                ui.unload_tile(first);
+            }
+            assert_eq!(built(&ui), Tiled::Yes);
+            let mut st = ContainerTiles::default();
+            frame(&mut ui, &snapshot(&[(1, "One")], &[(2, "Two")], Side::Player, 0), &mut st);
+            let menus = [st.menu.unwrap()];
+            let mut pointer = Pointer::default();
+            for (path, side, by, at) in FILTER_ARROWS.into_iter().skip(usize::from(remove_one)) {
+                let arrow = ui.find_tile(path).unwrap();
+                let click = Input { at: Some(at), press: true, ..Default::default() };
+                let report = pointer.step(&mut ui, &menus, &click, &no_measure);
+                ui.update();
+                assert_eq!(pointer.active(&ui), Some(arrow));
+                assert_eq!(ui.tile(arrow).get("mouseover"), Some(&Value::Num(1.0)));
+                assert_eq!(ui.tile(arrow).get("brightness"), Some(&Value::Num(175.0)));
+                assert_eq!(report.clicks.len(), 1);
+                assert_eq!(st.clicked(&ui, report.clicks[0].tile), Some(ContainerTile::Arrow(side, by)));
+            }
+        }
+    }
+
+    #[test]
+    fn unloading_all_filter_arrows_keeps_title_and_row_targets() {
+        use fnv_ui::input::{no_measure, Input, Pointer};
+        let mut ui = menu_with_arrow_targets();
+        for (path, ..) in FILTER_ARROWS {
+            let tile = ui.find_tile(path).unwrap();
+            ui.unload_tile(tile);
+            assert_eq!(ui.find_tile(path), None);
+        }
+        assert_eq!(built(&ui), Tiled::Yes);
+        let mut st = ContainerTiles::default();
+        frame(&mut ui, &snapshot(&[(1, "One")], &[(2, "Two")], Side::Player, 0), &mut st);
+        let mut pointer = Pointer::default();
+        for (side, title) in item_menu::SIDES.into_iter().zip(TITLES) {
+            let title = ui.find_tile(title).unwrap();
+            pointer.script_click(&mut ui, title);
+            let report = pointer.step(&mut ui, &[st.menu.unwrap()], &Input::default(), &no_measure);
+            assert_eq!(report.clicks.len(), 1);
+            assert_eq!(st.clicked(&ui, report.clicks[0].tile), Some(ContainerTile::Title(side)));
+            let row = st.rows[side as usize][0].tile;
+            assert_eq!(st.clicked(&ui, row), Some(ContainerTile::Row(side, 0)));
+        }
+    }
+
+    #[test]
+    fn unloading_hovered_arrow_with_queued_click_clears_stale_pointer_state() {
+        use fnv_ui::input::{no_measure, Input, Pointer};
+        let mut ui = menu_with_arrow_targets();
+        let mut st = ContainerTiles::default();
+        frame(&mut ui, &snapshot(&[], &[], Side::Player, 0), &mut st);
+        let (path, _, _, at) = FILTER_ARROWS[0];
+        let arrow = ui.find_tile(path).unwrap();
+        let menus = [st.menu.unwrap()];
+        let hover = Input { at: Some(at), ..Default::default() };
+        let mut pointer = Pointer::default();
+        pointer.step(&mut ui, &menus, &hover, &no_measure);
+        assert_eq!(pointer.active(&ui), Some(arrow));
+        pointer.script_click(&mut ui, arrow);
+        assert!(pointer.pending());
+
+        ui.unload_tile(arrow);
+        assert_eq!(built(&ui), Tiled::Yes);
+        let report = pointer.step(&mut ui, &menus, &hover, &no_measure);
+        assert_eq!(pointer.active(&ui), None);
+        assert!(!pointer.pending());
+        assert_eq!(report.clicks.len(), 1);
+        assert_eq!(st.clicked(&ui, report.clicks[0].tile), None);
+    }
+
+    #[test]
+    fn row_marker_kind_preserves_equipped_visibility_and_authored_padding() {
+        use super::super::layout::{Kind, layout_visible};
+
+        for wrapper in [false, true] {
+            let mut ui = menu_changed(|xml| {
+                if !wrapper {
+                    return xml.to_owned();
+                }
+                xml.replace(
+                    r#"<text name="ListItemText"></text><image name="CM_list_template_ItemMarker"/>"#,
+                    r#"<text name="ListItemText">
+                        <x><copy>4</copy><add src="sibling(CM_list_template_ItemMarker)" trait="_SquarePadding"/></x>
+                    </text><rect name="CM_list_template_ItemMarker">
+                        <visible>0</visible><_SquarePadding>12</_SquarePadding>
+                        <image name="square"><filename>fixture.dds</filename><width>8</width><height>8</height></image>
+                    </rect>"#,
+                )
+            });
+            assert_eq!(built(&ui), Tiled::Yes);
+
+            let mut st = ContainerTiles::default();
+            let mut shown = snapshot(&[(1, "On"), (2, "Off")], &[], Side::Player, 0);
+            for marked in [0, 1] {
+                let rows = &mut shown.lists[Side::Player as usize].rows;
+                rows[marked].equipped = true;
+                rows[1 - marked].equipped = false;
+                frame(&mut ui, &shown, &mut st);
+
+                let pieces = layout_visible(&ui, st.menu.unwrap(), &list::lines_size, true);
+                for (index, row) in st.rows[Side::Player as usize].iter().enumerate() {
+                    let marker = list::child(&ui, row.tile, ROW_MARK).unwrap();
+                    let marked = index == marked;
+                    assert_eq!(ui.tile(marker).kind, if wrapper { "rect" } else { "image" });
+                    assert_eq!(ui.tile(marker).get("visible"), Some(&on(marked)));
+
+                    let image = if wrapper {
+                        let text = list::child(&ui, row.tile, ROW_TEXT).unwrap();
+                        assert_eq!(ui.tile(marker).get("_SquarePadding").map(Value::num), Some(12.0));
+                        assert_eq!(ui.tile(text).get("x").map(Value::num), Some(16.0));
+                        list::child(&ui, marker, "square").unwrap()
+                    } else {
+                        marker
+                    };
+                    let drawn = pieces.iter().find(|piece| piece.tile == image);
+                    assert_eq!(drawn.is_some(), marked);
+                    if let Some(drawn) = drawn {
+                        assert!(matches!(&drawn.kind, Kind::Image(_)));
+                        if wrapper {
+                            assert_eq!(drawn.rect.width, 8.0);
+                            assert_eq!(drawn.rect.height, 8.0);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn unexpected_marker_and_text_kinds_fall_back() {
+        let image = r#"<image name="CM_list_template_ItemMarker"/>"#;
+        for invalid in [
+            "",
+            r#"<rect name="RenamedMarker"/>"#,
+            r#"<text name="CM_list_template_ItemMarker"/>"#,
+            r#"<rect name="Other"><image name="CM_list_template_ItemMarker"/></rect>"#,
+        ] {
+            let ui = menu_changed(|xml| xml.replace(image, invalid));
+            assert_eq!(built(&ui), Tiled::No(format!("{TEMPLATE}/{ROW}/{ROW_MARK} missing")));
+        }
+        let ui = menu_changed(|xml| xml.replace(r#"<text name="ListItemText"></text>"#, r#"<image name="ListItemText"/>"#));
+        assert_eq!(built(&ui), Tiled::No(format!("{TEMPLATE}/{ROW}/{ROW_TEXT} missing")));
+    }
+
+    #[test]
+    fn text_marker_before_rect_falls_back() {
+        let ui = menu_changed(|xml| xml.replace(
+            r#"<image name="CM_list_template_ItemMarker"/>"#,
+            r#"<text name="CM_list_template_ItemMarker"/><rect name="CM_list_template_ItemMarker"/>"#,
+        ));
+        assert_eq!(built(&ui), Tiled::No(format!("{TEMPLATE}/{ROW}/{ROW_MARK} missing")));
+    }
+
+    #[test]
+    fn rect_marker_before_text_receives_visibility_writes() {
+        let mut ui = menu_changed(|xml| xml.replace(
+            r#"<image name="CM_list_template_ItemMarker"/>"#,
+            r#"<rect name="CM_list_template_ItemMarker"><visible>0</visible></rect>
+               <text name="CM_list_template_ItemMarker"><visible>0</visible></text>"#,
+        ));
+        assert_eq!(built(&ui), Tiled::Yes);
+
+        let mut st = ContainerTiles::default();
+        let mut shown = snapshot(&[(1, "Item")], &[], Side::Player, 0);
+        for equipped in [true, false] {
+            shown.lists[Side::Player as usize].rows[0].equipped = equipped;
+            frame(&mut ui, &shown, &mut st);
+            let row = st.rows[Side::Player as usize][0].tile;
+            let mut markers = ui.tile(row).children.iter().copied().map(|t| ui.tile(t))
+                .filter(|t| t.name == ROW_MARK);
+            let first = markers.next().unwrap();
+            assert_eq!(first.kind, "rect");
+            assert_eq!(first.get("visible"), Some(&on(equipped)));
+            let second = markers.next().unwrap();
+            assert_eq!(second.kind, "text");
+            assert_eq!(second.get("visible"), Some(&on(false)));
+        }
+    }
+
+    #[test]
+    fn named_template_before_rect_leaves_the_rect_as_the_live_marker() {
+        let mut ui = menu_changed(|xml| xml.replace(
+            r#"<image name="CM_list_template_ItemMarker"/>"#,
+            r#"<template name="CM_list_template_ItemMarker"><text name="Unused"/></template>
+               <rect name="CM_list_template_ItemMarker"><visible>0</visible></rect>"#,
+        ));
+        assert_eq!(built(&ui), Tiled::Yes);
+
+        let mut st = ContainerTiles::default();
+        let mut shown = snapshot(&[(1, "Item")], &[], Side::Player, 0);
+        shown.lists[Side::Player as usize].rows[0].equipped = true;
+        frame(&mut ui, &shown, &mut st);
+        let row = st.rows[Side::Player as usize][0].tile;
+        let marker = list::child(&ui, row, ROW_MARK).unwrap();
+        assert_eq!(ui.tile(marker).kind, "rect");
+        assert_eq!(ui.tile(marker).get("visible"), Some(&on(true)));
+    }
+
     #[test]
     fn missing_template_child_falls_back() {
         assert_eq!(built(&menu()), Tiled::Yes);
         for (name, missing) in [
             ("CM_ExitButton", EXIT),
+            ("CM_TakeAllButton", TAKE_ALL),
             ("CM_Items_CapsLabel", WEIGHT),
             ("CM_ArrowIcon", ARROW),
             ("CM_ItemsTitle", TITLES[1]),
@@ -725,5 +955,328 @@ mod tests {
         assert_eq!(st.row_in(Side::Player, 1, &now(&[1, 3])), None, "another item there");
         assert_eq!(st.row_in(Side::Player, 1, &now(&[1])), None, "the list shorter");
         assert_eq!(st.row_in(Side::Container, 0, &now(&[1])), None, "no such tile");
+    }
+
+    #[test]
+    fn ysi_row_icons_attach_when_ysi_xml_is_present_and_noop_when_absent() {
+        let tagged = fnv_game::ui_ysi::YsiItemDisplay {
+            tag: Some("(a01)".into()),
+            icon: Some("icons\\stimpak.dds".into()),
+            template: fnv_game::ui_ysi::YSI_DEFAULT_TEMPLATE.into(),
+        };
+        let mut s = snapshot(&[(1, "Stimpak"), (2, "Tin Can")], &[], Side::Player, 0);
+        s.lists[Side::Player as usize].rows[0].ysi = Some(tagged);
+
+        // Without ySI.xml: safe fallback, zero ySIImage tiles created.
+        let (mut plain_ui, mut plain_st) = (menu(), ContainerTiles::default());
+        frame(&mut plain_ui, &s, &mut plain_st);
+        let row0 = plain_st.rows[Side::Player as usize][0].tile;
+        assert!(list::child(&plain_ui, row0, fnv_game::ui_ysi::YSI_IMAGE_TILE).is_none());
+
+        // With ySI.xml injected into ContainerMenu: tagged row gets ySIDefault + filename,
+        // untagged row gets ySINoTag, and clicking ySIImage still maps to Row(0).
+        let ysi_xml = r#"
+<rect name="ySI">
+  <_ySI> 1 </_ySI>
+  <_ySIBlanks> 1 </_ySIBlanks>
+  <_ySIWidth> 24 </_ySIWidth>
+  <_ySIHeight> 24 </_ySIHeight>
+</rect>
+<template name="ySIDefault">
+  <image name="ySIImage">
+    <filename> icons\default.dds </filename>
+    <width> <copy src="ySI" trait="_ySIWidth"/> </width>
+    <height> <copy src="ySI" trait="_ySIHeight"/> </height>
+    <visible> 1 </visible>
+  </image>
+</template>
+<template name="ySINoTag">
+  <image name="ySIImage">
+    <filename> icons\blank.dds </filename>
+    <width> <copy src="ySI" trait="_ySIWidth"/> <onlyif src="ySI" trait="_ySIBlanks"/> </width>
+    <height> <copy src="ySI" trait="_ySIHeight"/> </height>
+    <visible> 1 </visible>
+  </image>
+</template>
+"#;
+        let (mut ui, mut st) = (menu(), ContainerTiles::default());
+        let src = MemSource::default().with(fnv_game::ui_ysi::YSI_XML_PATH, ysi_xml);
+        let root = ui.menu(CONTAINER_MENU).unwrap();
+        assert!(fnv_game::ui_ysi::publish_for_menu(&mut ui, &src, root, Some(1008)));
+        frame(&mut ui, &s, &mut st);
+
+        let r0_tile = st.rows[Side::Player as usize][0].tile;
+        let r1_tile = st.rows[Side::Player as usize][1].tile;
+        let img0 = list::child(&ui, r0_tile, fnv_game::ui_ysi::YSI_IMAGE_TILE).expect("tagged row icon");
+        let img1 = list::child(&ui, r1_tile, fnv_game::ui_ysi::YSI_IMAGE_TILE).expect("untagged row icon");
+        assert_eq!(ui.tile(img0).get("filename").map(Value::text).as_deref(), Some("icons\\stimpak.dds"));
+        assert_eq!(ui.tile(img0).get("width").map(Value::num), Some(24.0));
+        assert_eq!(ui.tile(img1).get("filename").map(Value::text).as_deref(), Some("icons\\blank.dds"));
+        assert_eq!(st.clicked(&ui, img0), Some(ContainerTile::Row(Side::Player, 0)));
+
+        // Disabling bAddInventoryIcons (ysi_icons = false) unloads existing ySIImage tiles
+        // and never instantiates ySINoTag even while ContainerMenu/ySI remains present.
+        let mut s_off = s.clone();
+        s_off.ysi_icons = false;
+        s_off.lists[Side::Player as usize].rows[0].ysi = None;
+        frame(&mut ui, &s_off, &mut st);
+        assert!(ui.find_tile("ContainerMenu/ySI").is_some(), "ySI tile stays readable by scripts");
+        assert!(list::child(&ui, st.rows[Side::Player as usize][0].tile, fnv_game::ui_ysi::YSI_IMAGE_TILE).is_none());
+        assert!(list::child(&ui, st.rows[Side::Player as usize][1].tile, fnv_game::ui_ysi::YSI_IMAGE_TILE).is_none());
+
+        // Fresh menu with ySI.xml present and ysi_icons = false creates zero ySIImage tiles.
+        let (mut ui_off, mut st_off) = (menu(), ContainerTiles::default());
+        let root_off = ui_off.menu(CONTAINER_MENU).unwrap();
+        assert!(fnv_game::ui_ysi::publish_for_menu(&mut ui_off, &src, root_off, Some(1008)));
+        frame(&mut ui_off, &s_off, &mut st_off);
+        assert!(ui_off.find_tile("ContainerMenu/ySI").is_some());
+        for row in &st_off.rows[Side::Player as usize] {
+            assert!(
+                list::child(&ui_off, row.tile, fnv_game::ui_ysi::YSI_IMAGE_TILE).is_none(),
+                "bAddInventoryIcons=0 must not instantiate ySIImage/ySINoTag tiles"
+            );
+        }
+    }
+
+    #[test]
+    fn container_stationary_blank_and_button_clicks_never_activate_keyboard_selected_row() {
+        use crate::menu::model::{Listing, MenuModel, Mode, Row, Side};
+        use fnv_sim::FormId;
+        use fnv_ui::input::{no_measure, Input};
+
+        let mut state = crate::script::ScriptState::over_no_plugins();
+        let game = &mut state.rt.as_mut().unwrap().game;
+        game.menu = Some(crate::script::MENU_CONTAINER);
+        game.ui_tree = menu_changed(|xml| {
+            xml.replace(
+                r#"<image name="CM_TakeAllButton"><alpha>0</alpha>"#,
+                r#"<image name="CM_TakeAllButton"><x>600</x><y>400</y><width>120</width><height>30</height><target>1</target><alpha>0</alpha>"#,
+            )
+            .replace(
+                r#"<image name="CM_ExitButton"><alpha>0</alpha>"#,
+                r#"<image name="CM_ExitButton"><x>600</x><y>440</y><width>120</width><height>30</height><target>1</target><alpha>0</alpha>"#,
+            )
+            .replace(
+                r#"<hotrect name="CM_list_template_container"><width>220</width><target>1</target>"#,
+                r#"<hotrect name="CM_list_template_container"><width>220</width><height>30</height><target>1</target>"#,
+            )
+        });
+        let menu = game.ui_tree.menu(CONTAINER_MENU).unwrap();
+        let container_ref = FormId(0x0010_8000);
+        let iron = FormId(0x0001_5001);
+        let medkit = FormId(0x0001_5169);
+        let make_row = |item, name: &str, source| Row {
+            item,
+            at: None,
+            name: name.into(),
+            count: 2,
+            weight: Some(1.0),
+            value: Some(5),
+            kind: None,
+            equipped: false,
+            quest: false,
+            condition: None,
+            icon: None,
+            price: None,
+            bartered: false,
+            loaded: false,
+            dim: false,
+            mods: 0,
+            mods_value: 0,
+            folder: None,
+            reference: None,
+            live: false,
+            source,
+            ysi: None,
+        };
+        let mut m = MenuModel::empty(Mode::Container(container_ref), "Crate".into());
+        m.lists = [
+            Listing { rows: vec![make_row(iron, "Iron", Some(container_ref))], ..Default::default() },
+            Listing { rows: vec![make_row(medkit, "Medkit", Some(FormId::PLAYER_REF))], ..Default::default() },
+        ];
+        m.focus = Side::Container;
+        m.selected = [0, 0];
+
+        let mut st = ContainerTiles::default();
+        let snap = Snapshot::of(&m, None, None, "[R]".into());
+        frame(&mut game.ui_tree, &snap, &mut st);
+        let cont_tile = st.row_tile(Side::Container, 0).unwrap().tile;
+        let take_all_tile = game.ui_tree.find_tile(TAKE_ALL).unwrap();
+        let exit_tile = game.ui_tree.find_tile(EXIT).unwrap();
+
+        let step = |game: &mut fnv_game::Game<'_>, at: (f64, f64), press: bool| {
+            let input = Input { at: Some(at), press, ..Input::default() };
+            game.ui_pointer.step(&mut game.ui_tree, &[menu], &input, &no_measure)
+        };
+
+        // 1. Opening Container focuses container row 0 (keyed).
+        st.sync_focus(&m, CARD, game);
+        assert_eq!(game.ui_pointer.active(&game.ui_tree), Some(cont_tile));
+
+        // 2. Move pointer to blank space (5, 5), idle across writer, then click -> zero clicks.
+        step(game, (5.0, 5.0), false);
+        st.sync_focus(&m, CARD, game);
+        let idle = step(game, (5.0, 5.0), false);
+        assert_eq!(idle.over, None);
+        st.sync_focus(&m, CARD, game);
+        let blank_click = step(game, (5.0, 5.0), true);
+        assert!(blank_click.clicks.is_empty(), "blank click in ContainerMenu must not click selected row");
+
+        // 3. Hover Take All and Exit, idle across writer, then click -> activates buttons, not row.
+        step(game, (650.0, 415.0), false);
+        st.sync_focus(&m, CARD, game);
+        let take_all = step(game, (650.0, 415.0), true);
+        assert_eq!(take_all.clicks.len(), 1);
+        assert_eq!(take_all.clicks[0].tile, take_all_tile);
+        assert_eq!(st.clicked(&game.ui_tree, take_all_tile), Some(ContainerTile::TakeAll));
+
+        step(game, (650.0, 455.0), false);
+        st.sync_focus(&m, CARD, game);
+        let exit = step(game, (650.0, 455.0), true);
+        assert_eq!(exit.clicks.len(), 1);
+        assert_eq!(exit.clicks[0].tile, exit_tile);
+        assert_eq!(st.clicked(&game.ui_tree, exit_tile), Some(ContainerTile::Exit));
+
+        // 4. Empty container side preserves Exit/Take All hover & click without clearing.
+        m.lists[Side::Container as usize].rows.clear();
+        m.focus = Side::Container;
+        st.sync_focus(&m, CARD, game);
+        assert_eq!(game.ui_pointer.active(&game.ui_tree), Some(exit_tile));
+        let empty_exit = step(game, (650.0, 455.0), true);
+        assert_eq!(empty_exit.clicks.len(), 1);
+        assert_eq!(empty_exit.clicks[0].tile, exit_tile);
+    }
+
+    #[test]
+    fn heading_hover_survives_category_changes_and_key_move_highlights_row() {
+        use crate::menu::model::{Category, Listing, MenuModel, Mode, Row, Side};
+        use fnv_game::game::MenuPick;
+        use fnv_sim::FormId;
+        use fnv_ui::input::{no_measure, Input};
+
+        let mut state = crate::script::ScriptState::over_no_plugins();
+        let game = &mut state.rt.as_mut().unwrap().game;
+        game.menu = Some(crate::script::MENU_CONTAINER);
+        game.ui_tree = menu_changed(|xml| {
+            xml.replace(
+                r#"<image name="CM_Items_LeftFilterArrow"/>"#,
+                r#"<image name="CM_Items_LeftFilterArrow"><x>0</x><y>0</y><width>20</width><height>20</height><target>1</target></image>"#,
+            )
+            .replace(
+                r#"<text name="CM_ItemsTitle"><string></string></text>"#,
+                r#"<text name="CM_ItemsTitle"><x>30</x><y>0</y><width>80</width><height>20</height><target>1</target><string></string></text>"#,
+            )
+            .replace(
+                r#"<image name="CM_ExitButton"><alpha>0</alpha>"#,
+                r#"<image name="CM_ExitButton"><x>600</x><y>440</y><width>120</width><height>30</height><target>1</target><alpha>0</alpha>"#,
+            )
+            .replace(
+                r#"<hotrect name="CM_list_template_container"><width>220</width><target>1</target>"#,
+                r#"<hotrect name="CM_list_template_container"><width>220</width><height>30</height><target>1</target>"#,
+            )
+        });
+        let menu = game.ui_tree.menu(CONTAINER_MENU).unwrap();
+        let container_ref = FormId(0x0010_8000);
+        let rounds = FormId(0x0000_4241);
+        let stimpak = FormId(0x0001_5169);
+        let make_row = |item, name: &str| Row {
+            item,
+            at: None,
+            name: name.into(),
+            count: 2,
+            weight: Some(1.0),
+            value: Some(5),
+            kind: None,
+            equipped: false,
+            quest: false,
+            condition: None,
+            icon: None,
+            price: None,
+            bartered: false,
+            loaded: false,
+            dim: false,
+            mods: 0,
+            mods_value: 0,
+            folder: None,
+            reference: None,
+            live: false,
+            source: Some(FormId::PLAYER_REF),
+            ysi: None,
+        };
+        let mut m = MenuModel::empty(Mode::Container(container_ref), "Crate".into());
+        m.lists = [
+            Listing::default(),
+            Listing { rows: vec![make_row(stimpak, "Stimpak"), make_row(rounds, "10mm Round")], ..Default::default() },
+        ];
+        m.focus = Side::Player;
+        m.selected = [0, 0];
+
+        let mut st = ContainerTiles::default();
+        let snap = Snapshot::of(&m, None, None, "[R]".into());
+        frame(&mut game.ui_tree, &snap, &mut st);
+        st.sync_focus(&m, CARD, game);
+
+        let arrow_tile = game.ui_tree.find_tile("ContainerMenu/NOGLOW_BRANCH/CM_ItemsRect/CM_Items_LeftFilterArrow").unwrap();
+        let title_tile = game.ui_tree.find_tile("ContainerMenu/NOGLOW_BRANCH/CM_ItemsRect/CM_ItemsTitle").unwrap();
+        let exit_tile = game.ui_tree.find_tile(EXIT).unwrap();
+
+        // Hover filter arrow at (110, 58): CM_ItemsRect is at (100, 50).
+        let step = |game: &mut fnv_game::Game<'_>, at: (f64, f64), press: bool| {
+            let input = Input { at: Some(at), press, ..Input::default() };
+            game.ui_pointer.step(&mut game.ui_tree, &[menu], &input, &no_measure)
+        };
+        step(game, (110.0, 58.0), false);
+        assert_eq!(game.ui_pointer.active(&game.ui_tree), Some(arrow_tile));
+        assert!(!game.ui_pointer.is_keyed());
+
+        // Category change updates the player list and selection under the hovered filter arrow.
+        m.category[Side::Player as usize] = Category::Ammo;
+        m.lists[Side::Player as usize].rows = vec![make_row(rounds, "10mm Round")];
+        m.selected[Side::Player as usize] = 0;
+        let snap_ammo = Snapshot::of(&m, None, None, "[R]".into());
+        frame(&mut game.ui_tree, &snap_ammo, &mut st);
+        st.sync_focus(&m, CARD, game);
+
+        assert_eq!(
+            game.ui_pointer.active(&game.ui_tree),
+            Some(arrow_tile),
+            "sync_focus must not steal pointer hover off filter arrow on category change"
+        );
+        assert!(!game.ui_pointer.is_keyed());
+        assert_eq!(st.clicked(&game.ui_tree, arrow_tile), Some(ContainerTile::Arrow(Side::Player, -1)));
+        assert_eq!(
+            game.menu_picks(crate::script::MENU_CONTAINER).selected,
+            Some(MenuPick::Item { owner: FormId::PLAYER_REF, item: rounds })
+        );
+
+        // Hover heading title and change category back: pointer stays on heading for wheel/clicks.
+        step(game, (150.0, 58.0), false);
+        assert_eq!(game.ui_pointer.active(&game.ui_tree), Some(title_tile));
+        m.category[Side::Player as usize] = Category::All;
+        m.lists[Side::Player as usize].rows = vec![make_row(stimpak, "Stimpak"), make_row(rounds, "10mm Round")];
+        let snap_all = Snapshot::of(&m, None, None, "[R]".into());
+        frame(&mut game.ui_tree, &snap_all, &mut st);
+        st.sync_focus(&m, CARD, game);
+        assert_eq!(game.ui_pointer.active(&game.ui_tree), Some(title_tile));
+        assert!(!game.ui_pointer.is_keyed());
+        assert_eq!(st.clicked(&game.ui_tree, title_tile), Some(ContainerTile::Title(Side::Player)));
+
+        // Hover Exit and move selection with keyboard/pad: the highlight moves onto the
+        // new row even though the pointer never left Exit, so a following key/pad
+        // activate hits the row, not Exit [design, #6788, #6969]. `MenuModel::apply`
+        // counts a Down move in `navigated` and clears `pointer_pick`.
+        step(game, (650.0, 455.0), false);
+        assert_eq!(game.ui_pointer.active(&game.ui_tree), Some(exit_tile));
+        m.selected[Side::Player as usize] = 1;
+        m.navigated = m.navigated.wrapping_add(1);
+        m.pointer_pick = false;
+        st.sync_focus(&m, CARD, game);
+        let row_tile = st.row_tile(Side::Player, 1).unwrap().tile;
+        assert_eq!(game.ui_pointer.active(&game.ui_tree), Some(row_tile));
+        assert!(game.ui_pointer.is_keyed());
+        assert_eq!(
+            game.menu_picks(crate::script::MENU_CONTAINER).selected,
+            Some(MenuPick::Item { owner: FormId::PLAYER_REF, item: rounds })
+        );
     }
 }

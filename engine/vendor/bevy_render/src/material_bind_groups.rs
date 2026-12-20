@@ -1014,6 +1014,15 @@ impl MaterialBindGroupBindlessAllocator {
             .free(material_binding_id.slot, &self.bindless_descriptor);
     }
 
+    /// NVForever texture view swap: see
+    /// [`MaterialBindGroupAllocators::replace_texture_view`].
+    fn replace_texture_view(&mut self, old: TextureViewId, new: &TextureView) -> usize {
+        self.slabs
+            .iter_mut()
+            .map(|slab| slab.replace_texture_view(old, new))
+            .sum()
+    }
+
     /// Returns the slab with the given bind group index.
     ///
     /// A [`MaterialBindGroupIndex`] can be fetched from a
@@ -1074,8 +1083,13 @@ impl MaterialBindlessSlab {
         slot_capacity: u32,
     ) -> Result<MaterialBindGroupSlot, ()> {
         // Locate pre-existing resources, and determine how many free slots we need.
+        // NVForever slab accounting: the free slots this slab has left, for
+        // `check_allocation` to stop at the first resource that cannot fit. An
+        // empty slab takes any material (see below), so it has no such limit.
+        let room = (self.allocated_resource_count > 0)
+            .then(|| slot_capacity.saturating_sub(self.allocated_resource_count));
         let Some(allocation_candidate) =
-            self.check_allocation(&unprepared_bind_group.binding_resources)
+            self.check_allocation(&unprepared_bind_group.binding_resources, room)
         else {
             return Err(());
         };
@@ -1173,15 +1187,35 @@ impl MaterialBindlessSlab {
     fn check_allocation(
         &self,
         unprepared_binding_resources: &UnpreparedBindingResources,
+        room: Option<u32>,
     ) -> Option<BindlessAllocationCandidate> {
         let mut allocation_candidate = BindlessAllocationCandidate {
             pre_existing_resources: HashMap::default(),
             needed_free_slots: 0,
         };
+        // NVForever slab accounting: a resource the slab lacks takes one slot
+        // however many of the material's bindless indices bind it (the binding
+        // arrays hold each resource once, with a reference count). Upstream
+        // counts it once per index here and in `insert_resources`, but `free`
+        // gives a slot back only when the last reference goes, so a slab's
+        // count rose with every such material that came and went and the slab
+        // ended up refusing materials while nearly empty.
+        let mut missing: HashSet<BindingResourceId> = HashSet::default();
+        let mut miss = |candidate: &mut BindlessAllocationCandidate, id: BindingResourceId| {
+            if missing.insert(id) {
+                candidate.needed_free_slots += 1;
+            }
+        };
 
         for &(bindless_index, ref unprepared_binding_resource) in
             unprepared_binding_resources.iter()
         {
+            // NVForever slab accounting: this slab is already known not to fit
+            // the material (the caller would refuse it for the same count), so
+            // the rest of its resources are not looked up.
+            if room.is_some_and(|room| allocation_candidate.needed_free_slots > room) {
+                return None;
+            }
             let bindless_index = BindlessIndex(bindless_index);
             match *unprepared_binding_resource {
                 UnpreparedBindingResource::Buffer(ref buffer) => {
@@ -1192,13 +1226,14 @@ impl MaterialBindlessSlab {
                         );
                         return None;
                     };
-                    match binding_array.find(BindingResourceId::Buffer(buffer.id())) {
+                    let id = BindingResourceId::Buffer(buffer.id());
+                    match binding_array.find(id) {
                         Some(slot) => {
                             allocation_candidate
                                 .pre_existing_resources
                                 .insert(bindless_index, slot);
                         }
-                        None => allocation_candidate.needed_free_slots += 1,
+                        None => miss(&mut allocation_candidate, id),
                     }
                 }
 
@@ -1210,13 +1245,14 @@ impl MaterialBindlessSlab {
                         );
                         return None;
                     };
-                    match binding_array.find(BindingResourceId::ShaderBuffer(shader_buffer.id())) {
+                    let id = BindingResourceId::ShaderBuffer(shader_buffer.id());
+                    match binding_array.find(id) {
                         Some(slot) => {
                             allocation_candidate
                                 .pre_existing_resources
                                 .insert(bindless_index, slot);
                         }
-                        None => allocation_candidate.needed_free_slots += 1,
+                        None => miss(&mut allocation_candidate, id),
                     }
                 }
 
@@ -1229,41 +1265,38 @@ impl MaterialBindlessSlab {
                     ref texture_view,
                 ) => {
                     let bindless_resource_type = BindlessResourceType::from(texture_view_dimension);
+                    let id =
+                        BindingResourceId::TextureView(texture_view_dimension, texture_view.id());
                     match self
                         .textures
                         .get(&bindless_resource_type)
                         .expect("Missing binding array for texture")
-                        .find(BindingResourceId::TextureView(
-                            texture_view_dimension,
-                            texture_view.id(),
-                        )) {
-                        Some(slot) => {
-                            allocation_candidate
-                                .pre_existing_resources
-                                .insert(bindless_index, slot);
-                        }
-                        None => {
-                            allocation_candidate.needed_free_slots += 1;
-                        }
-                    }
-                }
-
-                UnpreparedBindingResource::Sampler(sampler_binding_type, ref sampler) => {
-                    let bindless_resource_type = BindlessResourceType::from(sampler_binding_type);
-                    match self
-                        .samplers
-                        .get(&bindless_resource_type)
-                        .expect("Missing binding array for sampler")
-                        .find(BindingResourceId::Sampler(sampler.id()))
+                        .find(id)
                     {
                         Some(slot) => {
                             allocation_candidate
                                 .pre_existing_resources
                                 .insert(bindless_index, slot);
                         }
-                        None => {
-                            allocation_candidate.needed_free_slots += 1;
+                        None => miss(&mut allocation_candidate, id),
+                    }
+                }
+
+                UnpreparedBindingResource::Sampler(sampler_binding_type, ref sampler) => {
+                    let bindless_resource_type = BindlessResourceType::from(sampler_binding_type);
+                    let id = BindingResourceId::Sampler(sampler.id());
+                    match self
+                        .samplers
+                        .get(&bindless_resource_type)
+                        .expect("Missing binding array for sampler")
+                        .find(id)
+                    {
+                        Some(slot) => {
+                            allocation_candidate
+                                .pre_existing_resources
+                                .insert(bindless_index, slot);
                         }
+                        None => miss(&mut allocation_candidate, id),
                     }
                 }
             }
@@ -1295,29 +1328,35 @@ impl MaterialBindlessSlab {
             let binding_resource_id = BindingResourceId::from(unprepared_binding_resource);
             let increment_allocated_resource_count = match unprepared_binding_resource {
                 UnpreparedBindingResource::Buffer(buffer) => {
-                    let slot = self
+                    let array = self
                         .buffers
                         .get_mut(&bindless_index)
-                        .expect("Buffer binding array should exist")
-                        .insert(binding_resource_id, buffer.clone());
+                        .expect("Buffer binding array should exist");
+                    // NVForever slab accounting: a slot is taken only when the
+                    // resource was not in the array yet, whether or not an
+                    // earlier index of this material put it there (here and in
+                    // the three arms below).
+                    let fresh = array.find(binding_resource_id).is_none();
+                    let slot = array.insert(binding_resource_id, buffer.clone());
                     allocated_resource_slots.insert(bindless_index, slot);
 
                     debug_assert!(pre_existing_slot
                         .is_none_or(|pre_existing_slot| *pre_existing_slot == slot));
-                    pre_existing_slot.is_none()
+                    fresh
                 }
 
                 UnpreparedBindingResource::ShaderBuffer(shader_buffer) => {
-                    let slot = self
+                    let array = self
                         .shader_buffers
                         .get_mut(&bindless_index)
-                        .expect("Shader buffer binding array should exist")
-                        .insert(binding_resource_id, shader_buffer.clone());
+                        .expect("Shader buffer binding array should exist");
+                    let fresh = array.find(binding_resource_id).is_none();
+                    let slot = array.insert(binding_resource_id, shader_buffer.clone());
                     allocated_resource_slots.insert(bindless_index, slot);
 
                     debug_assert!(pre_existing_slot
                         .is_none_or(|pre_existing_slot| *pre_existing_slot == slot));
-                    pre_existing_slot.is_none()
+                    fresh
                 }
 
                 UnpreparedBindingResource::Data(data_range) => {
@@ -1340,30 +1379,32 @@ impl MaterialBindlessSlab {
                 UnpreparedBindingResource::TextureView(texture_view_dimension, texture_view) => {
                     let bindless_resource_type =
                         BindlessResourceType::from(*texture_view_dimension);
-                    let slot = self
+                    let array = self
                         .textures
                         .get_mut(&bindless_resource_type)
-                        .expect("Texture array should exist")
-                        .insert(binding_resource_id, texture_view.clone());
+                        .expect("Texture array should exist");
+                    let fresh = array.find(binding_resource_id).is_none();
+                    let slot = array.insert(binding_resource_id, texture_view.clone());
                     allocated_resource_slots.insert(bindless_index, slot);
 
                     debug_assert!(pre_existing_slot
                         .is_none_or(|pre_existing_slot| *pre_existing_slot == slot));
-                    pre_existing_slot.is_none()
+                    fresh
                 }
 
                 UnpreparedBindingResource::Sampler(sampler_binding_type, sampler) => {
                     let bindless_resource_type = BindlessResourceType::from(*sampler_binding_type);
-                    let slot = self
+                    let array = self
                         .samplers
                         .get_mut(&bindless_resource_type)
-                        .expect("Sampler should exist")
-                        .insert(binding_resource_id, sampler.clone());
+                        .expect("Sampler should exist");
+                    let fresh = array.find(binding_resource_id).is_none();
+                    let slot = array.insert(binding_resource_id, sampler.clone());
                     allocated_resource_slots.insert(bindless_index, slot);
 
                     debug_assert!(pre_existing_slot
                         .is_none_or(|pre_existing_slot| *pre_existing_slot == slot));
-                    pre_existing_slot.is_none()
+                    fresh
                 }
             };
 
@@ -1446,6 +1487,27 @@ impl MaterialBindlessSlab {
         // Release the slot ID.
         self.free_slots.push(slot);
         self.live_allocation_count -= 1;
+    }
+
+    /// NVForever texture view swap: puts `new` into every slot of this slab's
+    /// texture binding arrays that holds the view `old`, and marks the bind group
+    /// to be made again (as an allocation does) when any slot changed. Returns
+    /// the number of slots changed. The resource count does not change: each
+    /// slot still holds one resource with the same references.
+    fn replace_texture_view(&mut self, old: TextureViewId, new: &TextureView) -> usize {
+        let mut changed = 0;
+        for array in self.textures.values_mut() {
+            let new_id = new.binding_resource_id(array.resource_type);
+            let BindingResourceId::TextureView(dimension, _) = new_id else {
+                continue;
+            };
+            let old_id = BindingResourceId::TextureView(dimension, old);
+            changed += array.replace_resource(old_id, new_id, new);
+        }
+        if changed > 0 {
+            self.bind_group = None;
+        }
+        changed
     }
 
     /// Returns true if all the GPU resources in the given
@@ -2166,12 +2228,60 @@ where
         }
 
         let binding_resource_id = binding.resource.binding_resource_id(self.resource_type);
-        self.resource_to_slot.remove(&binding_resource_id);
+        // NVForever texture view swap: the key goes only when it points at this
+        // slot. After `replace_resource` two slots can hold the same resource for
+        // a while (the replaced one and one a later material took), and the map
+        // points at only one of them; removing the other must not unmap it.
+        if self.resource_to_slot.get(&binding_resource_id) == Some(&slot) {
+            self.resource_to_slot.remove(&binding_resource_id);
+        }
 
         *maybe_binding = None;
         self.free_slots.push(slot);
         self.len -= 1;
         true
+    }
+
+    /// NVForever texture view swap: puts `resource` (whose id is `new_id`) into
+    /// every slot that holds the resource `old_id`, keeping each slot's reference
+    /// count, and returns how many slots changed.
+    ///
+    /// The map then sends `new_id` to a replaced slot, unless the array already
+    /// held `new_id` in a slot of its own (a material prepared after the new
+    /// resource existed), which keeps it; `old_id` is unmapped. Until one of
+    /// them is freed the two slots hold the same resource, which `remove` allows
+    /// for.
+    fn replace_resource(
+        &mut self,
+        old_id: BindingResourceId,
+        new_id: BindingResourceId,
+        resource: &R,
+    ) -> usize
+    where
+        R: Clone,
+    {
+        if old_id == new_id {
+            return 0;
+        }
+        let resource_type = self.resource_type;
+        let mut first_replaced = None;
+        let mut changed = 0;
+        for (slot, binding) in self.bindings.iter_mut().enumerate() {
+            let Some(binding) = binding.as_mut() else {
+                continue;
+            };
+            if binding.resource.binding_resource_id(resource_type) != old_id {
+                continue;
+            }
+            binding.resource = resource.clone();
+            first_replaced.get_or_insert(slot as u32);
+            changed += 1;
+        }
+        if let Some(slot) = first_replaced {
+            self.resource_to_slot.remove(&old_id);
+            self.resource_to_slot.entry(new_id).or_insert(slot);
+        }
+        changed
     }
 }
 
@@ -2752,6 +2862,35 @@ impl MaterialBindGroupAllocators {
             ),
         );
     }
+
+    /// NVForever texture view swap: points every bindless material at `new`
+    /// where it bound the texture view `old`, and returns how many binding-array
+    /// slots changed.
+    ///
+    /// A bindless slab keeps its own clone of each texture view a material bound
+    /// when it was prepared, so an image whose `GpuImage` gets a new view (its
+    /// texture made again, for example at another size) is still drawn from the
+    /// old view until every material using it is prepared again. This changes
+    /// the slots in place, for every material type, slab and texture binding
+    /// array, and marks each changed slab's bind group to be made again in
+    /// [`prepare_material_bind_groups`]. Call it before that system in the same
+    /// frame.
+    ///
+    /// Non-bindless allocators are left unchanged: their prepared bind groups
+    /// hold the old view until the material is prepared again.
+    pub fn replace_texture_view(&mut self, old: TextureViewId, new: &TextureView) -> usize {
+        if old == new.id() {
+            return 0;
+        }
+        self.values_mut()
+            .map(|allocator| match allocator {
+                MaterialBindGroupAllocator::Bindless(allocator) => {
+                    allocator.replace_texture_view(old, new)
+                }
+                MaterialBindGroupAllocator::NonBindless(_) => 0,
+            })
+            .sum()
+    }
 }
 
 impl RenderMaterialBindings {
@@ -2905,5 +3044,248 @@ mod tests {
         // Can find an actual entry.
         let table = slab.get_bindless_index_table(BindlessIndex(2)).unwrap();
         assert_eq!(table.binding_number, BindingNumber(1));
+    }
+
+    // NVForever slab accounting (GPU-free: `wgpu`'s noop backend).
+    mod slab_accounting {
+        use super::*;
+        use crate::render_resource::{
+            Extent3d, Sampler, SamplerBindingType, SamplerDescriptor, TextureDescriptor,
+            TextureDimension, TextureFormat, TextureUsages, TextureView, TextureViewDescriptor,
+            TextureViewDimension, UnpreparedBindingResource,
+        };
+        use crate::test_utils::create_dummy_device;
+
+        /// A slab of a material type with three texture indices and a sampler index.
+        fn texture_slab() -> (BindlessDescriptor, MaterialBindlessSlab) {
+            let descriptor = BindlessDescriptor {
+                resources: vec![
+                    BindlessResourceType::Texture2d,
+                    BindlessResourceType::Texture2d,
+                    BindlessResourceType::Texture2d,
+                    BindlessResourceType::SamplerFiltering,
+                ]
+                .into(),
+                buffers: Default::default(),
+                index_tables: vec![BindlessIndexTableDescriptor {
+                    indices: BindlessIndex(0)..BindlessIndex(4),
+                    binding_number: BindingNumber(0),
+                }]
+                .into(),
+            };
+            let slab = MaterialBindlessSlab::new(&descriptor);
+            (descriptor, slab)
+        }
+
+        fn view(device: &RenderDevice) -> TextureView {
+            device
+                .create_texture(&TextureDescriptor {
+                    label: None,
+                    size: Extent3d {
+                        width: 1,
+                        height: 1,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: TextureDimension::D2,
+                    format: TextureFormat::Rgba8Unorm,
+                    usage: TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                })
+                .create_view(&TextureViewDescriptor::default())
+        }
+
+        /// A material that binds `views` at indices 0 to 2 and `sampler` at index 3.
+        fn material(views: [&TextureView; 3], sampler: &Sampler) -> BindGroupBuilder {
+            let mut builder = BindGroupBuilder::default();
+            for (index, view) in views.into_iter().enumerate() {
+                builder.binding_resources.push((
+                    index as u32,
+                    UnpreparedBindingResource::TextureView(TextureViewDimension::D2, view.clone()),
+                ));
+            }
+            builder.binding_resources.push((
+                3,
+                UnpreparedBindingResource::Sampler(SamplerBindingType::Filtering, sampler.clone()),
+            ));
+            builder
+        }
+
+        #[test]
+        fn a_resource_bound_at_several_indices_takes_one_slot() {
+            let (device, _queue) = create_dummy_device();
+            let (descriptor, mut slab) = texture_slab();
+            let sampler = device.create_sampler(&SamplerDescriptor::default());
+            let (a, b, c) = (view(&device), view(&device), view(&device));
+
+            // One view at three indices and a sampler are two resources, not four.
+            let first = slab
+                .try_allocate(&mut material([&a, &a, &a], &sampler), 3)
+                .unwrap();
+            assert_eq!(slab.allocated_resource_count, 2);
+            assert_eq!(slab.textures[&BindlessResourceType::Texture2d].len, 1);
+
+            // So a second material with a view of its own fits a slab of three slots.
+            let second = slab
+                .try_allocate(&mut material([&b, &b, &b], &sampler), 3)
+                .unwrap();
+            assert_eq!(slab.allocated_resource_count, 3);
+
+            // A third view has no slot left, and a refusal changes nothing.
+            assert!(slab
+                .try_allocate(&mut material([&c, &c, &c], &sampler), 3)
+                .is_err());
+            assert!(slab
+                .try_allocate(&mut material([&a, &c, &b], &sampler), 3)
+                .is_err());
+            assert_eq!(slab.allocated_resource_count, 3);
+            assert_eq!(slab.live_allocation_count, 2);
+
+            // Views the slab already holds need no slot, in any mix.
+            let mixed = slab
+                .try_allocate(&mut material([&a, &b, &a], &sampler), 3)
+                .unwrap();
+            assert_eq!(slab.allocated_resource_count, 3);
+            slab.free(mixed, &descriptor);
+            assert_eq!(slab.allocated_resource_count, 3);
+
+            // A freed material gives back what it took, and the slot is used again.
+            slab.free(first, &descriptor);
+            assert_eq!(slab.allocated_resource_count, 2);
+            let third = slab
+                .try_allocate(&mut material([&c, &c, &c], &sampler), 3)
+                .unwrap();
+            assert_eq!(slab.allocated_resource_count, 3);
+            slab.free(second, &descriptor);
+            slab.free(third, &descriptor);
+            assert_eq!(slab.allocated_resource_count, 0);
+            assert_eq!(slab.live_allocation_count, 0);
+        }
+
+        #[test]
+        fn the_count_does_not_rise_as_materials_come_and_go() {
+            let (device, _queue) = create_dummy_device();
+            let (descriptor, mut slab) = texture_slab();
+            let sampler = device.create_sampler(&SamplerDescriptor::default());
+            let kept = view(&device);
+            let keeper = slab
+                .try_allocate(&mut material([&kept, &kept, &kept], &sampler), 4)
+                .unwrap();
+            // Upstream's count rose by two with each of these and the slab was "full"
+            // after the first, with two of its four slots in use.
+            for _ in 0..64 {
+                let passing = view(&device);
+                let slot = slab
+                    .try_allocate(&mut material([&passing, &passing, &passing], &sampler), 4)
+                    .expect("a slab with free slots takes the material");
+                assert_eq!(slab.allocated_resource_count, 3);
+                slab.free(slot, &descriptor);
+                assert_eq!(slab.allocated_resource_count, 2);
+            }
+            slab.free(keeper, &descriptor);
+            assert_eq!(slab.allocated_resource_count, 0);
+        }
+
+        // NVForever texture view swap (GPU-free, as above).
+        mod texture_view_swap {
+            use super::*;
+
+            fn slot_of(slab: &MaterialBindlessSlab, view: &TextureView) -> Option<u32> {
+                slab.textures[&BindlessResourceType::Texture2d].find(
+                    BindingResourceId::TextureView(TextureViewDimension::D2, view.id()),
+                )
+            }
+
+            #[test]
+            fn a_replaced_view_takes_the_old_ones_slots_and_marks_the_bind_group() {
+                let (device, _queue) = create_dummy_device();
+                let (descriptor, mut slab) = texture_slab();
+                let sampler = device.create_sampler(&SamplerDescriptor::default());
+                let (old, other, new) = (view(&device), view(&device), view(&device));
+                let first = slab
+                    .try_allocate(&mut material([&old, &other, &old], &sampler), 8)
+                    .unwrap();
+                let second = slab
+                    .try_allocate(&mut material([&old, &old, &old], &sampler), 8)
+                    .unwrap();
+                let old_slot = slot_of(&slab, &old).unwrap();
+                let layout = device.create_bind_group_layout("texture view swap", &[]);
+                slab.bind_group = Some(device.create_bind_group("texture view swap", &layout, &[]));
+
+                // One slot holds the old view (both materials share it).
+                assert_eq!(slab.replace_texture_view(old.id(), &new), 1);
+                assert!(slab.bind_group.is_none());
+                assert_eq!(slot_of(&slab, &old), None);
+                assert_eq!(slot_of(&slab, &new), Some(old_slot));
+                assert!(slot_of(&slab, &other).is_some());
+                assert_eq!(slab.allocated_resource_count, 3);
+
+                // Nothing holds the old view any more: no change, the bind group stays.
+                slab.bind_group = Some(device.create_bind_group("texture view swap", &layout, &[]));
+                assert_eq!(slab.replace_texture_view(old.id(), &new), 0);
+                assert!(slab.bind_group.is_some());
+
+                // The references move with the slot: both frees give everything back.
+                slab.free(first, &descriptor);
+                assert_eq!(slot_of(&slab, &new), Some(old_slot));
+                slab.free(second, &descriptor);
+                assert_eq!(slot_of(&slab, &new), None);
+                assert_eq!(slab.allocated_resource_count, 0);
+                assert_eq!(slab.textures[&BindlessResourceType::Texture2d].len, 0);
+            }
+
+            #[test]
+            fn freeing_one_of_two_slots_with_the_same_view_keeps_the_others_key() {
+                let (device, _queue) = create_dummy_device();
+                let (descriptor, mut slab) = texture_slab();
+                let sampler = device.create_sampler(&SamplerDescriptor::default());
+                let (old, new) = (view(&device), view(&device));
+                let before = slab
+                    .try_allocate(&mut material([&old, &old, &old], &sampler), 8)
+                    .unwrap();
+                // A material prepared after the new view existed already holds it.
+                let after = slab
+                    .try_allocate(&mut material([&new, &new, &new], &sampler), 8)
+                    .unwrap();
+                let old_slot = slot_of(&slab, &old).unwrap();
+                let new_slot = slot_of(&slab, &new).unwrap();
+                assert_ne!(old_slot, new_slot);
+
+                // Both slots now hold the new view; the map keeps the slot it had.
+                assert_eq!(slab.replace_texture_view(old.id(), &new), 1);
+                assert_eq!(slot_of(&slab, &new), Some(new_slot));
+                let array = &slab.textures[&BindlessResourceType::Texture2d];
+                let new_id = BindingResourceId::TextureView(TextureViewDimension::D2, new.id());
+                assert!(array.slot_references(old_slot, new_id));
+                assert!(array.slot_references(new_slot, new_id));
+
+                // Freeing the replaced slot must not unmap the other one.
+                slab.free(before, &descriptor);
+                assert_eq!(slot_of(&slab, &new), Some(new_slot));
+
+                // A third material with the new view shares the mapped slot.
+                let third = slab
+                    .try_allocate(&mut material([&new, &new, &new], &sampler), 8)
+                    .unwrap();
+                assert_eq!(slot_of(&slab, &new), Some(new_slot));
+                slab.free(after, &descriptor);
+                slab.free(third, &descriptor);
+                assert_eq!(slot_of(&slab, &new), None);
+                assert_eq!(slab.allocated_resource_count, 0);
+            }
+
+            #[test]
+            fn the_same_view_changes_nothing() {
+                let (device, _queue) = create_dummy_device();
+                let (_descriptor, mut slab) = texture_slab();
+                let sampler = device.create_sampler(&SamplerDescriptor::default());
+                let kept = view(&device);
+                slab.try_allocate(&mut material([&kept, &kept, &kept], &sampler), 8)
+                    .unwrap();
+                assert_eq!(slab.replace_texture_view(kept.id(), &kept), 0);
+                assert!(slot_of(&slab, &kept).is_some());
+            }
+        }
     }
 }

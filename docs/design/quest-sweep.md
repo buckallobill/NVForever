@@ -4,12 +4,12 @@
 load order and lists the shapes that can leave a player stuck, without running a script.
 It is item 5 of issue #2365 (the soft-lock watchdog, the quest pilot, save/load at
 milestones and this sweep). Code: `crates/fnvtool/src/quest_sweep.rs`; smoke scenario
-`quest-sweep` in `tools/smoke/scenarios.toml`.
+`quest-sweep` in `tools/smoke/scenarios/`.
 
 The sweep is a **list of places to look**, not a verdict. It never decides a condition it
 cannot read statically, so every check below says which way it errs. A hit means the data
 has the shape; whether the original game gets out of it (a fade ending, a hard-coded rule)
-is a question for the observer (`docs/handoff/observer-checks.md`).
+is a question for the observer (`docs/handoff/observer-checks/`).
 
 ## How it reads the data
 

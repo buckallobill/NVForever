@@ -149,7 +149,9 @@ impl Game<'_> {
         let at = |g: &Game, r: FormId| g.world.peek(r).map(|p| p.pos).or_else(|| g.world.placed.get(r).map(|p| p.pos));
         let gap = |a: [f32; 3]| (0..3).map(|i| (a[i] - player[i]).powi(2)).sum::<f32>().sqrt() as f64;
         for w in watchers {
-            let out = |g: &Game, r: FormId| g.extra.get(&r).is_some_and(|e| e.dead || e.out_cold() || e.restrained || e.teammate);
+            let out = |g: &Game, r: FormId| {
+                g.has_teammate_flag(r) || g.extra.get(&r).is_some_and(|e| e.dead || e.out_cold() || e.restrained)
+            };
             if out(self, w) || !self.present(w) || self.provocations.holds(w, FormId::PLAYER_REF) {
                 continue;
             }
@@ -204,4 +206,21 @@ impl Game<'_> {
         let turning = self.provocations.grudges.get(&(actor, FormId::PLAYER_REF)).is_some_and(|g| g.why == Why::Aggro && self.time - g.since < AGGRO_TURN_SECONDS) && !self.awareness.state(actor).in_combat();
         (self.provocations.aggro_inside.contains(&actor) || turning || self.crimes.warning_now.contains(&actor)).then_some(FormId::PLAYER_REF)
     }
+}
+
+/// `[actor].GetActorAggroRadiusViolated` (`0x1076`, condition index 118): 1 while the
+/// player is violating `actor`'s aggro radius or `actor` holds an active aggro warning
+/// [documented: GECK wiki GetActorAggroRadiusViolated].
+pub fn get_actor_aggro_radius_violated(
+    g: &mut Game,
+    ctx: &crate::functions::Ctx,
+    _a: &crate::functions::Args,
+) -> Result<fnv_script::vm::Value, String> {
+    let Some(actor) = ctx.subject().ok().filter(|&r| r != FormId(0)) else {
+        return Ok(fnv_script::vm::Value::ZERO);
+    };
+    crate::functions::yes(
+        g.provocations.aggro_inside.contains(&actor)
+            || g.provocations.aggro_warnings.contains_key(&actor),
+    )
 }

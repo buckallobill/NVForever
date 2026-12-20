@@ -28,6 +28,12 @@
 //! (a short fast travel inside the loaded area, or out of a house and straight back,
 //! moves nobody [design, issue #1208]).
 //!
+//! The far side of a seamless door is loaded ahead out of the player's sight (#5771): the
+//! engine hands its actors over when it is loaded, the player still on this side
+//! ([`Ai::arrive_unseen`]). Only walks that also end out of sight are skipped there, so
+//! nobody is put where the player can see them appear; one whose walk ends in sight walks
+//! it [design, #5771].
+//!
 //! Not put anywhere: an actor that is dead, unconscious, restrained, rooted, with its
 //! AI off, not in the world, in a combat state (Alert, Combat, Lost) or just put
 //! somewhere by a script (MoveTo, [`SCRIPT_MOVE_HOLD`]); one whose
@@ -82,6 +88,19 @@ impl Ai {
     /// skipped. Returns what was done, or `None` when it was not put anywhere (already
     /// there, nowhere to go, or one of those left alone).
     pub fn arrive(&mut self, game: &mut Game, nav: &NavGraph, actor: FormId, near: &dyn Fn(Place) -> bool) -> Option<Arrival> {
+        self.arrive_where(game, nav, actor, near, &|_| true)
+    }
+
+    /// As [`Ai::arrive`] for a place loaded ahead out of the player's sight (module notes,
+    /// #5771): a walk is skipped only when it starts where `near` holds and ends where
+    /// `unseen` does.
+    pub fn arrive_unseen(&mut self, game: &mut Game, nav: &NavGraph, actor: FormId, near: &dyn Fn(Place) -> bool, unseen: &dyn Fn(Place) -> bool) -> Option<Arrival> {
+        self.arrive_where(game, nav, actor, near, unseen)
+    }
+
+    /// [`Ai::arrive`]'s work: walks that start where `near` holds and end where `lands`
+    /// does are skipped.
+    fn arrive_where(&mut self, game: &mut Game, nav: &NavGraph, actor: FormId, near: &dyn Fn(Place) -> bool, lands: &dyn Fn(Place) -> bool) -> Option<Arrival> {
         let a = self.agents.get(&actor)?;
         let held = game.extra.get(&actor).is_some_and(|e| e.dead || e.out_cold() || e.restrained);
         let put = self.script_moved.get(&actor).is_some_and(|t| game.time - t < SCRIPT_MOVE_HOLD);
@@ -109,9 +128,10 @@ impl Ai {
                 self.sandbox_step(game, nav, actor);
             }
             let Some(to) = self.skippable(actor) else { break };
-            // Only a walk that starts near the player (module notes).
+            // Only a walk that starts near the player (module notes), and, ahead of the
+            // player behind a seamless door, ends out of sight.
             let at = Place { space: self.agents[&actor].walker.space, pos: self.agents[&actor].walker.feet };
-            if !near(at) {
+            if !near(at) || !lands(to) {
                 break;
             }
             let a = self.agents.get_mut(&actor).expect("listed");
@@ -205,13 +225,17 @@ impl Ai {
 /// there (a hunter sent after the player would land beside them).
 fn placed_on_an_actor(game: &Game, actor: FormId, def: &PackageDef) -> bool {
     let refs = game.world.placed;
-    let is_actor = |r: FormId| r == FormId::PLAYER_REF || refs.get(r).is_some_and(|p| game.data.actors.contains_key(&p.base));
+    let is_actor = |r: FormId| {
+        r == FormId::PLAYER_REF
+            || refs.get(r).is_some_and(|p| game.data.actors.contains_key(&p.base))
+            || game.world.peek(r).is_some_and(|s| game.data.actors.contains_key(&s.base))
+    };
     if def.ty == PackageType::Guard && def.remain_near_reference() {
         return true;
     }
     match def.location.map(|l| l.kind) {
         Some(LocationKind::NearReference(Some(r))) => is_actor(r),
-        Some(LocationKind::NearLinked) => refs.get(actor).and_then(|p| p.linked).is_some_and(is_actor),
+        Some(LocationKind::NearLinked) => game.linked_ref(actor).is_some_and(is_actor),
         _ => false,
     }
 }

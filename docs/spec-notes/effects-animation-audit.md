@@ -118,6 +118,17 @@ look): their driven glows' stored values spread from 0 to over 3 with no value t
 cluster at [observed: the survey's "Driven glows" table], so the rule is not settled.
 Owner review: docs/owner-review.md "Securitron screen".
 
+A shape whose model stores multiplier 0 is left out of the rule: it keeps its texture
+as it is, whatever a track keys [hypothesis]. [design] The exception reads the stored
+multiplier, not the posed one: a shape stored above 0 whose keyed multiplier falls to 0
+follows the product down to black, as before, rather than keeping the colour of its
+last lit frame (the actor path poses the same material in place every frame). The lip-sync Securitron screen meshes that mods ship (the ones Nuclear
+Sunset packs in its creature archive) store multiplier 0 on both face shapes,
+`Screen01:0` and the talking shape, while `mtidle.kf` still keys the glow
+[observed: `nvsecuritronvictorscreen01.nif`, emissive 0.051, multiplier 0]; they are
+made to show their faces in the original, and drawn by the product the face was black
+whenever the idle played and showed only when no clip drove it (in combat).
+
 ## 3. Controllers that run by themselves
 
 One reader in `model.rs` takes every controller no sequence drives:
@@ -185,3 +196,21 @@ on those attachments. Existing actor material posing continues to target creatur
 shapes. CLAMP effect idles hold their final values in memory; actor idle serialization
 remains a gap, whereas placed fog groups already restore at their end. [hypothesis]
 Original appearance and timing require observer check 212.
+
+## Held player weapon idle material tracks
+
+- **File** [observed: `fnvtool nif decode` on `meshes\weapons\1handmelee\shishkebab.nif`
+  in `Fallout - Meshes.bsa`]: `WeapShishkebab` carries no `NiParticleSystem`. Its blade
+  fire is `NiTriStrips 'FlameEffectMesh'` (under `##VisCtrl`, `BSShaderNoLightingProperty`
+  with `textures\effects\FXFireScroll.dds` and `NiAlphaProperty` flags 4109) driven by two
+  active, looping `NiTextureTransformController` blocks (flags `0x0048`): `TT_TRANSLATE_V`
+  from 0 to 1.0667 s and `TT_TRANSLATE_U` from 0 to 4.3667 s.
+- **Built** [design; `engine/nvforever/src/player_body.rs`, `engine/nvforever/src/actor_materials.rs`]:
+  `nvf_assets::model` already extracts a weapon NIF's active free material controllers into
+  `PreparedModel::rig.idle.materials`. When `player_body::ensure_body` spawns a player
+  weapon model (first- or third-person), it keeps that clip and an elapsed clock on the
+  rig, advances the clock while unpaused in `drive_body`, and `actor_materials::pose_player`
+  evaluates those tracks for any `(shape, target)` not already driven by an active actor
+  `.kf` clip (so clip overrides keep precedence).
+- **Not built**: NPC held weapons (`engine/nvforever/src/weapons.rs`) load `PreparedPart`
+  and do not play their own model-level free material controllers yet.

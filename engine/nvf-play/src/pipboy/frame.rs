@@ -16,6 +16,9 @@ use bevy::prelude::*;
 use fnv_font::{Font, Line};
 use nvf_assets::GameData;
 
+#[cfg(test)]
+mod header_layout_tests;
+
 /// The menus' rectangle on the canvas: 50 in and down, 855 × 650.
 pub const MAIN: Rect = Rect { min: Vec2::new(50.0, 50.0), max: Vec2::new(905.0, 700.0) };
 /// Every line is 2 thick on a PC.
@@ -55,7 +58,7 @@ const TITLE_GAP: f32 = 20.0;
 const LEAD_LINE: f32 = 50.0;
 /// A card of figures: its title 5 in, its value right-aligned 10 from its right end,
 /// both 20 down, in font 2.
-const CARD_TEXT_X: f32 = 5.0;
+pub(crate) const CARD_TEXT_X: f32 = 5.0;
 const CARD_TEXT_Y: f32 = 20.0;
 const CARD_VALUE_IN: f32 = 10.0;
 /// The least room kept between a card's title and its value when the value is broken
@@ -378,14 +381,17 @@ pub fn lead_line_end() -> f32 {
 
 /// A page's title in its heading (font 4, 70 in, on the heading's line); where the line
 /// goes on after it. In the screen menu the title is left out, the header of page names
-/// standing on the line in its place ([`header`]), and the line runs on from the lead line
+/// standing on the line in its place ([`header`], lifting above it only when heading text
+/// runs into the boxes), and the line runs on from the lead line
 /// [design: the owner, 2026-10-31, not the page's name twice].
 pub fn heading_title(p: &mut ChildSpawnerCommands, c: &mut Ctx, title: &str) -> f32 {
     let (x0, y0) = (MAIN.min.x, MAIN.min.y);
     if c.kit.screen {
         return x0 + LEAD_LINE;
     }
-    let w = c.text(p, 4, title, x0 + TITLE_X, y0 - base(&c.kit.face(4).font) + THICK, Align::Left, c.bright());
+    let top=y0-base(&c.kit.face(4).font)+THICK;
+    let w = c.text(p, 4, title, x0 + TITLE_X, top, Align::Left, c.bright());
+    p.spawn((at(x0+TITLE_X,top,w,c.line_height(4)),super::tab_swipe::Strip(super::tab_swipe::Kind::Sections),Pickable::IGNORE));
     x0 + TITLE_X + w + TITLE_GAP
 }
 
@@ -437,6 +443,26 @@ pub fn card_value_lines(font: &Font, title: &str, width: f32, value: &str) -> Ve
     }
     let n = lines.len();
     lines.iter().enumerate().map(|(i, l)| format!("{}{}", l.join(", "), if i + 1 < n { "," } else { "" })).collect()
+}
+
+/// Where a card's condition meter stands for `title`, in a card `width` wide: `(x in,
+/// width)`. The file puts it 62 in and 72 short of the card's end [documented:
+/// item_stats_display.xml ConditionMeter], which leaves room for a short word; the label
+/// NVForever supplies for `sInventoryCondition`, "Condition" (`fnv_ui::strings::BUILT_IN`),
+/// is longer, and the meter covered its end (#6099). So, as the repair cards do
+/// (`crate::tiles::repair_cards::fit_meters`), a title wider than that room moves the meter's
+/// start to [`CARD_GAP`] past the title and keeps its right end; a title that fits, or one
+/// that would leave the meter no room, moves nothing [design].
+pub fn meter_span(font: &Font, title: &str, width: f32) -> (f32, f32) {
+    const IN: f32 = 62.0;
+    const SHORT: f32 = 72.0;
+    let end = width - SHORT + IN;
+    let start = CARD_TEXT_X + font.width(title) + CARD_GAP;
+    if start > IN && start < end {
+        (start, end - start)
+    } else {
+        (IN, width - SHORT)
+    }
 }
 
 /// A card: a line along its top, one fading down its right side, the title at the left
@@ -531,7 +557,7 @@ fn tab_line(p: &mut ChildSpawnerCommands, c: &mut Ctx, page: Page, current: usiz
         let top = r.min.y + (r.height() - text_h) / 2.0 + BOX_TEXT_DROP;
         c.text(p, 2, name, r.min.x + TAB_HORBUF / 2.0, top, Align::Left, bright);
         // The tab's box takes the pointer.
-        p.spawn((at(r.min.x, r.min.y, r.width(), r.height()), Clickable(PipBoyInput::Tab(i)), Pickable::default()))
+        p.spawn((at(r.min.x, r.min.y, r.width(), r.height()), Clickable(PipBoyInput::Tab(i)), super::tab_swipe::Strip(super::tab_swipe::Kind::Subtabs), Pickable::default()))
             .observe(super::on_click)
             .observe(on_tab_over)
             .observe(on_tab_out);
@@ -574,8 +600,11 @@ pub fn hover_boxes(mut pip: ResMut<PipBoy>, mut boxes: Query<(&TabHoverBox, &mut
     }
 }
 
+type ShownFrame = (Page, usize, Frame, bool, bool, u32);
+
 /// Rebuild the frame (and with it every page's body) when the Pip-Boy's page or tab
-/// changed, or it came up, or a page went over to its tiles or back. A page drawn from its
+/// changed, or it came up, or a page went over to its tiles or back, or the screen
+/// header lifted/settled for intruding heading text. A page drawn from its
 /// file (`crate::tiles::stats_menu::StatsTiles::ready` or
 /// `crate::tiles::inventory_menu::InventoryTiles::ready`, each the one decision) keeps the shell and
 /// the screen menu's header, and has none of the hand-built page: its heading and tab line are
@@ -596,19 +625,37 @@ pub fn draw(
     repair_tiles: Option<Res<crate::tiles::repair_menu::RepairTiles>>,
     map_tiles: Option<Res<crate::tiles::map_menu::MapTiles>>,
     item_mod_tiles: Option<Res<crate::tiles::item_mod_menu::ItemModTiles>>,
-    mut shown: Local<Option<(Page, usize, Frame, bool)>>,
+    mut shown: Local<Option<ShownFrame>>,
 ) {
     // Laid out in the Pip-Boy's screen texture, at its size whatever the UI scale (#1631).
     let _canvas = crate::interface::original_units();
     let Some(screen) = screen else { return };
-    let tiled = tiles.is_some_and(|t| t.ready.is_some()) || inventory.is_some_and(|t| t.ready.is_some());
-    // The repair page likewise (`crate::tiles::repair_menu::RepairTiles::ready`).
-    let tiled = tiled || repair_tiles.is_some_and(|t| t.ready.is_some());
-    // The weapon mod menu likewise (`crate::tiles::item_mod_menu::ItemModTiles::ready`).
-    let tiled = tiled || item_mod_tiles.is_some_and(|t| t.ready.is_some());
-    // The DATA page likewise, on the tabs it draws (`crate::tiles::map_menu::MapTiles::ready`).
-    let tiled = tiled || map_tiles.is_some_and(|t| t.ready.is_some());
-    let want = pip.shown().then(|| (pip.page, pip.tab(), pip.frame, tiled));
+    let active_pieces: Option<&[crate::tiles::draw::Piece]> = if let Some(t) = tiles.as_deref().filter(|t| t.ready.is_some()) {
+        Some(&t.pieces)
+    } else if let Some(t) = inventory.as_deref().filter(|t| t.ready.is_some()) {
+        Some(&t.pieces)
+    } else if let Some(t) = repair_tiles.as_deref().filter(|t| t.ready.is_some()) {
+        Some(&t.pieces)
+    } else if let Some(t) = item_mod_tiles.as_deref().filter(|t| t.ready.is_some()) {
+        Some(&t.pieces)
+    } else if let Some(t) = map_tiles.as_deref().filter(|t| t.ready.is_some()) {
+        Some(&t.pieces)
+    } else {
+        None
+    };
+    let tiled = active_pieces.is_some();
+    let lifted = if pip.shown() && pip.frame != Frame::Device {
+        active_pieces.filter(|pieces| !pieces.is_empty()).is_some_and(|pieces| {
+            let bc = crate::interface::bc_supported(formats.as_deref());
+            kit.load(data.as_deref(), &mut images, bc);
+            let face = kit.face(HEADER_FONT);
+            let widths = Page::ALL.map(|p| face.font.lines(p.title(), None).into_iter().next().map_or(0.0, |l| l.width));
+            header_intruded(&header_boxes(widths, face.font.size), pieces)
+        })
+    } else {
+        false
+    };
+    let want = pip.shown().then(|| (pip.page, pip.tab(), pip.frame, tiled, lifted, crate::cjk_font::revision()));
     if want == *shown && (want.is_none() || !roots.is_empty()) {
         return;
     }
@@ -616,7 +663,7 @@ pub fn draw(
     for e in &roots {
         commands.entity(e).despawn();
     }
-    let Some((page, tab, frame, tiled)) = want else { return };
+    let Some((page, tab, frame, tiled, lifted, _)) = want else { return };
     // The screen menu is plain, as the barter menu is: the device's own screen around the
     // pages is `device_screen.rs`'s, on the device only (docs/design/screen-menu.md §2).
     let device = frame == Frame::Device;
@@ -626,7 +673,7 @@ pub fn draw(
     commands.spawn((PipBoyRoot, root, UiTargetCamera(screen.camera), Name::new("Pip-Boy menus"))).with_children(|r| {
         // The shell every view of a page keeps: the screen menu's header.
         if !device {
-            header(r, &mut c, page);
+            header(r, &mut c, page, lifted);
         }
         if !tiled {
             hand_built_page(r, &mut c, page, tab);
@@ -655,8 +702,23 @@ const HEADER_GAP: f32 = TITLE_GAP * 2.0;
 /// standing on the heading's line (their foot on it), each as wide as its name and a
 /// tab's padding and as high as a tab.
 pub fn header_boxes(widths: [f32; 3], text_h: f32) -> [Rect; 3] {
-    let h = text_h + TAB_VERBUF;
-    let foot = MAIN.min.y + THICK;
+    header_boxes_at(widths, text_h, false)
+}
+
+/// Lifted header placement used only when the current page's heading text runs into
+/// [`header_boxes`]: keeps a tab's vertical padding above the heading line, with height
+/// capped to the top margin (docs/spec-notes/pipboy.md §5.1).
+pub fn header_boxes_lifted(widths: [f32; 3], text_h: f32) -> [Rect; 3] {
+    header_boxes_at(widths, text_h, true)
+}
+
+fn header_boxes_at(widths: [f32; 3], text_h: f32, lifted: bool) -> [Rect; 3] {
+    let (foot, h) = if lifted {
+        let foot = MAIN.min.y - TAB_VERBUF;
+        (foot, (text_h + TAB_VERBUF).min(foot))
+    } else {
+        (MAIN.min.y + THICK, text_h + TAB_VERBUF)
+    };
     let mut x = MAIN.min.x + TITLE_X - TAB_HORBUF / 2.0;
     widths.map(|w| {
         let r = Rect::new(x, foot - h, x + w + TAB_HORBUF, foot);
@@ -665,14 +727,52 @@ pub fn header_boxes(widths: [f32; 3], text_h: f32) -> [Rect; 3] {
     })
 }
 
+/// Whether any visible, non-empty heading text piece runs into the on-the-line header
+/// boxes (e.g. modded heading cards or long carry-weight figures).
+pub(crate) fn header_intruded(boxes: &[Rect; 3], pieces: &[crate::tiles::draw::Piece]) -> bool {
+    pieces.iter().any(|piece| {
+        if piece.colour[3] <= 0.0 {
+            return false;
+        }
+        let crate::tiles::draw::Look::Text { string, .. } = &piece.look else {
+            return false;
+        };
+        if string.trim().is_empty() {
+            return false;
+        }
+        let mut rect = Rect::new(
+            piece.rect.left as f32,
+            piece.rect.top as f32,
+            (piece.rect.left + piece.rect.width) as f32,
+            (piece.rect.top + piece.rect.height) as f32,
+        );
+        if let Some(clip) = piece.clip {
+            rect = rect.intersect(Rect::new(
+                clip.left as f32,
+                clip.top as f32,
+                (clip.left + clip.width) as f32,
+                (clip.top + clip.height) as f32,
+            ));
+        }
+        if rect.width() <= 0.0 || rect.height() <= 0.0 {
+            return false;
+        }
+        boxes.iter().any(|&b| {
+            let overlap = rect.intersect(b);
+            overlap.width() > 0.0 && overlap.height() > 0.0
+        })
+    })
+}
+
 /// The screen menu's header, in place of the page's title: STATS, ITEMS and DATA on the
-/// heading's line, the page shown boxed and filled as the tab shown is, the others
-/// dimmed; a name under the pointer boxed; a click shows its page.
-fn header(r: &mut ChildSpawnerCommands, c: &mut Ctx, page: Page) {
+/// heading's line (or lifted above it when `lifted` is true), the page shown boxed and
+/// filled as the tab shown is, the others dimmed; a name under the pointer boxed; a click
+/// shows its page.
+fn header(r: &mut ChildSpawnerCommands, c: &mut Ctx, page: Page, lifted: bool) {
     let line = amber(LINE);
     let text_h = c.line_height(HEADER_FONT);
     let widths = Page::ALL.map(|p| c.width(HEADER_FONT, p.title()));
-    for (p, b) in Page::ALL.into_iter().zip(header_boxes(widths, text_h)) {
+    for (p, b) in Page::ALL.into_iter().zip(header_boxes_at(widths, text_h, lifted)) {
         let selected = p == page;
         let local = Rect::new(0.0, 0.0, b.width(), b.height());
         // Centred in its box by the letters themselves: across by the line's width, down
@@ -680,9 +780,9 @@ fn header(r: &mut ChildSpawnerCommands, c: &mut Ctx, page: Page) {
         // 2026-10-31; the font's own baseline left the names high].
         let name = c.first_line(HEADER_FONT, p.title());
         let face = c.kit.face(HEADER_FONT);
-        let rise = name.glyphs.iter().map(|g| face.font.glyph(g.code).ascent).fold(0.0, f32::max);
+        let rise = name.glyphs.iter().map(|g| face.font.bitmap_glyph(g).ascent).fold(0.0, f32::max);
         let (x, base) = ((b.width() - name.width) / 2.0, (b.height() + rise) / 2.0);
-        r.spawn((at(b.min.x, b.min.y, b.width(), b.height()), Clickable(PipBoyInput::Page(p)), Pickable::default()))
+        r.spawn((at(b.min.x, b.min.y, b.width(), b.height()), Clickable(PipBoyInput::Page(p)), super::tab_swipe::Strip(super::tab_swipe::Kind::Sections), Pickable::default()))
             .with_children(|n| {
                 if selected {
                     c.boxed(n, local, line, Some(amber(FILL.0).with_alpha(FILL.1 / 255.0)));
@@ -785,6 +885,18 @@ mod tests {
         for l in lines(466.0, "HP +5, Rads -3, FOD +41, STR -1, H2O +10, AGL -2, END +1") {
             assert!(font.width(&l) <= room, "{l}");
         }
+    }
+
+    /// #6099: "Condition" ran under the condition meter, which stands 62 in.
+    #[test]
+    fn a_title_wider_than_its_place_moves_the_meter_and_keeps_its_right_end() {
+        let font = plain_font(31.0, 13.0);
+        // A short word fits before 62: the file's place.
+        assert_eq!(meter_span(&font, "CND", 176.0), (62.0, 104.0));
+        // "Condition", 9 x 13 = 117: the meter starts 10 past it and ends where it did.
+        assert_eq!(meter_span(&font, "Condition", 176.0), (132.0, 34.0));
+        // No room left for the meter: the file's place.
+        assert_eq!(meter_span(&font, "Condition", 120.0), (62.0, 48.0));
     }
 
     #[test]

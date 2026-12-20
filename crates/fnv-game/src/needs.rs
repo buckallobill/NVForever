@@ -133,11 +133,8 @@ impl Game<'_> {
 
     /// Raise (or, negative, lower) a need of the player, never below 0.
     pub(crate) fn shift_need(&mut self, code: u16, by: f64) {
-        let p = FormId::PLAYER_REF;
-        let now = fa::actor_value(self, p, code).unwrap_or(0.0);
-        let to = (now + by).max(0.0);
-        if to != now {
-            let _ = fa::shift_base(self, p, code, to - now);
+        if by != 0.0 {
+            let _ = fa::shift_growing_or_base(self, FormId::PLAYER_REF, code, by);
         }
     }
 
@@ -235,64 +232,71 @@ impl Game<'_> {
         d
     }
 
+    /// Threshold for a radiation or Hardcore need stage: `SetHardcoreStageThreshold`
+    /// override when present, else the authored stage threshold.
+    pub(crate) fn stage_threshold(&self, stage: FormId, authored: u32) -> u32 {
+        self.jip2.stage_thresholds.get(&stage).copied().unwrap_or(authored)
+    }
+
     /// The player gets the effect of the stage each need (and rads) has reached, and
     /// loses that of a stage left.
     pub(crate) fn update_need_stages(&mut self) {
+        for code in [RAD_LEVEL, DEHYDRATION, HUNGER, SLEEP_DEPRIVATION] {
+            self.update_need_stage(code);
+        }
+    }
+
+    pub(crate) fn update_need_stage(&mut self, code: u16) {
         let data = self.data;
-        if data.need_stages.is_empty() {
+        let p = FormId::PLAYER_REF;
+        let Some(stages) = data.need_stages.get(&code) else { return };
+        let hardcore = self.hardcore();
+        let held = self.player.need_stages.get(&code).copied();
+        let value = fa::actor_value(self, p, code).unwrap_or(0.0);
+        let want = if code == RAD_LEVEL || hardcore { stages.iter().rev().find(|s| value >= self.stage_threshold(s.stage, s.threshold) as f64) } else { None };
+        if want.map(|s| s.stage) == held {
             return;
         }
-        let p = FormId::PLAYER_REF;
-        let hardcore = self.hardcore();
-        for code in [RAD_LEVEL, DEHYDRATION, HUNGER, SLEEP_DEPRIVATION] {
-            let Some(stages) = data.need_stages.get(&code) else { continue };
-            let held = self.player.need_stages.get(&code).copied();
-            let value = fa::actor_value(self, p, code).unwrap_or(0.0);
-            let want = if code == RAD_LEVEL || hardcore { stages.iter().rev().find(|s| value >= s.threshold as f64) } else { None };
-            if want.map(|s| s.stage) == held {
-                continue;
+        if let Some(old) = held.and_then(|h| stages.iter().find(|s| s.stage == h)) {
+            // The record's effect and SetHardcoreStageEffect's (`crate::nvse_jip11`).
+            let gone: Vec<FormId> = [Some(old.spell), self.stage_spell(old.stage, old.spell)].into_iter().flatten().collect();
+            if let Some(x) = self.extra.get_mut(&p) {
+                x.spells.retain(|s| !gone.contains(s));
             }
-            if let Some(old) = held.and_then(|h| stages.iter().find(|s| s.stage == h)) {
-                // The record's effect and SetHardcoreStageEffect's (`crate::nvse_jip11`).
-                let gone: Vec<FormId> = [Some(old.spell), self.stage_spell(old.stage, old.spell)].into_iter().flatten().collect();
-                if let Some(x) = self.extra.get_mut(&p) {
-                    x.spells.retain(|s| !gone.contains(s));
-                }
-                self.dispel(p, None, |e| gone.contains(&e.source));
-            }
-            match want {
-                Some(s) => {
-                    self.player.need_stages.insert(code, s.stage);
-                    if let Some(spell) = self.stage_spell(s.stage, s.spell) {
-                        self.add_spell(p, spell);
-                    }
-                }
-                None => {
-                    self.player.need_stages.remove(&code);
+            self.dispel(p, None, |e| gone.contains(&e.source));
+        }
+        match want {
+            Some(s) => {
+                self.player.need_stages.insert(code, s.stage);
+                if let Some(spell) = self.stage_spell(s.stage, s.spell) {
+                    self.add_spell(p, spell);
                 }
             }
-            self.emit(EventKind::NeedStage { actor: p, value: code, level: value, stage: want.map(|s| s.stage), spell: want.map(|s| s.spell) });
-            // The masters' words for a dehydration or sleep stage changing, in the corner
-            // [observed: FalloutNV.esm sDehydrationIncrease / Decrease / NotSick,
-            // sSleepDeprevationIncrease / Decrease / NotSick; hypothesis: which change says
-            // which, and that hunger and radiation say nothing (no such settings); observer
-            // check 194]. The player's Disable Needs Messages tweak keeps them off
-            // [design: docs/design/tweaks.md].
-            let pos = |s: Option<FormId>| s.and_then(|s| stages.iter().position(|x| x.stage == s));
-            let change = need_change(pos(held), pos(want.map(|s| s.stage)));
-            let prefix = match code {
-                DEHYDRATION if !self.tweaks.no_dehydration_messages => Some("sDehydration"),
-                SLEEP_DEPRIVATION if !self.tweaks.no_sleep_messages => Some("sSleepDeprevation"),
-                _ => None,
-            };
-            if let (Some(prefix), Some(change)) = (prefix, change) {
-                let name = format!("{prefix}{change}");
-                if let Some(fnv_sim::settings::Setting::Str(text)) = self.world.setting_value(&name).cloned() {
-                    if !text.trim().is_empty() {
-                        // The player's Custom Popup Icons tweak gives the line a picture.
-                        let icon = self.tweaks.need_icons.then(|| need_icon(code)).flatten().map(str::to_string);
-                        self.emit(EventKind::NoteShown { text, icon, seconds: NEED_NOTE_SECONDS });
-                    }
+            None => {
+                self.player.need_stages.remove(&code);
+            }
+        }
+        self.emit(EventKind::NeedStage { actor: p, value: code, level: value, stage: want.map(|s| s.stage), spell: want.map(|s| s.spell) });
+        // The masters' words for a dehydration or sleep stage changing, in the corner
+        // [observed: FalloutNV.esm sDehydrationIncrease / Decrease / NotSick,
+        // sSleepDeprevationIncrease / Decrease / NotSick; hypothesis: which change says
+        // which, and that hunger and radiation say nothing (no such settings); observer
+        // check 194]. The player's Disable Needs Messages tweak keeps them off
+        // [design: docs/design/tweaks.md].
+        let pos = |s: Option<FormId>| s.and_then(|s| stages.iter().position(|x| x.stage == s));
+        let change = need_change(pos(held), pos(want.map(|s| s.stage)));
+        let prefix = match code {
+            DEHYDRATION if !self.tweaks.no_dehydration_messages => Some("sDehydration"),
+            SLEEP_DEPRIVATION if !self.tweaks.no_sleep_messages => Some("sSleepDeprevation"),
+            _ => None,
+        };
+        if let (Some(prefix), Some(change)) = (prefix, change) {
+            let name = format!("{prefix}{change}");
+            if let Some(fnv_sim::settings::Setting::Str(text)) = self.world.setting_value(&name).cloned() {
+                if !text.trim().is_empty() {
+                    // The player's Custom Popup Icons tweak gives the line a picture.
+                    let icon = self.tweaks.need_icons.then(|| need_icon(code)).flatten().map(str::to_string);
+                    self.emit(EventKind::NoteShown { text, icon, seconds: NEED_NOTE_SECONDS });
                 }
             }
         }

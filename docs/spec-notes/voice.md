@@ -134,6 +134,17 @@ in any voice, 15 have a file only in another voice's folder, and 5 belong to spe
   sound form instead (§6). What the game does for a line without a file (how long it
   shows the subtitle) is [hypothesis: not captured]; the runtime keeps its fitted length
   (§8).
+- Among them, lines players meet often [observed, #6810: dialogue lines against the
+  base-game and add-on archives]: the second response of most Old World Blues intro
+  slides (e.g. INFO 0x0300372F; the text is a stage direction marking it not to be
+  recorded), Ramos's lines through Hidden Valley's intercom (e.g. INFO 0x000A3D0D,
+  0x00164E24; the text only describes, in brackets, what the player hears), and
+  Snuffles' crippled GREETING at Sloan (INFO 0x00140E1F, a written dog sound; his voice
+  type `VoiceDoNotRecordF` has no folder in any archive). A text
+  rule cannot tell them apart: 696 responses whose text is only `{…}`, `[…]` or `<…>`
+  (grunts, Christine's breaths) do have files. The runtime counts a response without
+  a file as missing only when some voice has its file (`VoiceBank::recorded`); the
+  others it says silent for their text's length.
 
 ### 3.3 Sounds no line names
 
@@ -242,6 +253,16 @@ talk` set it by default (`--no-voice-lengths` or `FNVTOOL_VOICE_LENGTHS=0` keep 
 fitted length) and `nvforever --play` sets it once the index is built
 (`NVF_PLAY_VOICE_LENGTHS=0` keeps the fitted length).
 
+**Placeholder files** [design, #4825]: a file under 0.25 s that is also under a quarter
+of the response's fitted length (`fnv_game::voice::is_placeholder`) is a stand-in, not a
+reading, and the response keeps its fitted length. The "{no VO}" description lines ship
+with such files: Rex's examine branch (INFO 0015BA61, 89 characters, a 0.12 s file
+[observed: a player report's log, R-T37VBHCR]) was gone in 0.12 s before the text could
+be read, and now stays its fitted 6.7 s; a click still skips it. The file still plays.
+`fnvtool voice coverage --lengths` counts these files (`placeholder_sounds`, with up to
+20 examples). Whether the original keeps such lines up for their text's length is
+[hypothesis], for an observer check.
+
 **Doc Mitchell's intro lines** (the 23 he says by SayTo in the headless walk-through,
 `crates/fnv-game/walkthrough/intro.actions.json`; all are single responses in
 `maleuniquedocmitchell`) [observed: file headers]:
@@ -328,12 +349,19 @@ that they bound dialogue's attenuation, as the names say; nothing documents them
 speaker in another cell space (another interior, or inside while the player is
 outside) is not heard. While a line is out of hearing (2,000 units or more, or another
 cell) it is silent and its subtitle is not shown (`voice::audible`,
-`script_hud.rs`); both come back if the two come nearer while it lasts. The
+`script_hud.rs`); both come back if the two come nearer while it lasts. The subtitle
+goes before the voice does: once the line's gain is under 0.1 (−20 dB, reached at about
+1,620 units; `voice::SUBTITLE_MIN_GAIN`) [design, #5335: the owner read Tomas and
+Jacklyn's calls for help in their gunfight at almost twice the distance they could hear
+them; fainter lines are lost under the world's sounds. The owner chose −20 dB, the
+issue's figure, over −12 dB on 2026-12-02 (#5339); the original's own cut-off is
+observer check 205]. A line through a talking
+activator, a forced subtitle and the Subtitle Distance tweak keep theirs. The
 conversation with the player stays flat and whole. Log: `voice: playing … at <d> units,
 gain <g>` and `[out of hearing, …]`; at exit `voice summary: … N started out of the
 player's hearing`. Checked: Violet's NormalToAlert from 3,018 units, the Fiends'
 lines near Cook-Cook from 2,268 units, no subtitle; from 1,596 units gain 0.11 and a
-subtitle (alert.md §8).
+subtitle (alert.md §8; still shown under #5335's floor, which it is just above).
 
 **President Kimball's speech at Hoover Dam is heard beyond that range in the original**
 (#2750, owner 2026-11-15) [observed: owner, base game]: from the vertibird drop-off and

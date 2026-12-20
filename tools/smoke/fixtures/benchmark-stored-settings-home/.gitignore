@@ -1,0 +1,5 @@
+# NVForever's home for the benchmark-stored-settings smoke scenarios: only the made-up
+# NVForever.ini is the fixture; a run writes its reports, logs and cache beside it.
+/*
+!/.gitignore
+!/NVForever.ini

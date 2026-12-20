@@ -22,6 +22,7 @@ pub type Measure = Box<dyn Fn(f64, &str, f64) -> (f64, f64, f64) + Send + Sync>;
 /// The measure borrowed, as `string_dimensions` takes it.
 pub type MeasureRef<'a> = dyn Fn(f64, &str, f64) -> (f64, f64, f64) + 'a;
 
+
 /// A component AttachUIXML or AttachUIComponent made: injected into `HUDMainMenu`'s root
 /// [documented: AttachUIXML, "Internally, the components are injected into HUDMainMenu
 /// menu root"], to follow the named NiNode of the reference's model. The engine finds the
@@ -47,6 +48,11 @@ pub struct Placement {
     pub rect: String,
     pub at: Option<(f64, f64)>,
 }
+
+
+#[cfg(test)]
+#[path = "w6d13_ui_hud_parity_tests.rs"]
+mod w6d13_ui_hud_parity_tests;
 
 /// The tile functions' session state beyond the tree (not saved).
 #[derive(Default)]
@@ -102,6 +108,24 @@ pub(crate) fn yes(b: bool) -> XVal {
     XVal::Num(if b { 1.0 } else { 0.0 })
 }
 
+/// A user trait (`_name`) a gradual change names on a tile that is there but lacks it,
+/// made with the value 0 so the change has somewhere to run [hypothesis, from the
+/// original's behaviour with mods made for it: MCM Extender's search bar cursor reads
+/// `_search_cursor_<_MCMExt+Pulse>`, and no menu file declares `_MCMExt+Pulse`; only its
+/// `SetUIFloatGradual "StartMenu\_MCMExt+Pulse" 1 2.5 1 2` writes it, yet the original
+/// shows the cursor `|`, not the 0 a missing trait reads (#5900)]. A tile's own traits
+/// (`alpha`, `width`) are not made: the tile type decides those.
+fn made_user_trait(g: &mut Game, path: &str) -> Option<(TileId, usize)> {
+    let cut = path.rfind(['\\', '/'])?;
+    let (tile_path, name) = (&path[..cut], &path[cut + 1..]);
+    if !name.starts_with('_') || name.len() < 2 {
+        return None;
+    }
+    let tile = g.ui_tree.find_tile(tile_path)?;
+    g.ui_tree.set_trait(tile, name, Value::Num(0.0));
+    g.ui_tree.find_trait(path)
+}
+
 /// A trait's name as the tile holds it.
 pub(crate) fn trait_name(ui: &Ui, tile: TileId, k: usize) -> String {
     ui.tile(tile).traits[k].name.clone()
@@ -111,7 +135,7 @@ pub(crate) fn trait_name(ui: &Ui, tile: TileId, k: usize) -> String {
 /// the change, a start alone stops it and sets the start, more starts it [documented:
 /// SetUIFloatGradual, CacheUIGradual: "call the function again while omitting all but"
 /// the path (the index and trait), "Alternatively, do include the 2nd argument"]. A
-/// missing duration is 0, the end at once [hypothesis]. A start refused by a lock or for a
+/// missing duration is 0, the end at once (see docs/spec-notes/menu-xml.md §9). A start refused by a lock or for a
 /// mode not built gives false.
 pub(crate) fn gradual(g: &mut Game, owner: Owner, tile: TileId, name: &str, rest: &[XVal]) -> bool {
     match rest.len() {
@@ -187,8 +211,8 @@ pub(crate) fn reveal(g: &mut Game, tile: TileId, name: &str, rest: &[XVal]) -> b
 }
 
 /// SUP's element types: 1 rect, 2 image, 3 text, 4 3D, 5 menu [documented:
-/// GetUIElementType, SetUIFloatMultiple]; `nif` is the 3D tile [hypothesis]; `hotrect`,
-/// `radial`, `window` are in no list and read 0 [hypothesis].
+/// GetUIElementType, SetUIFloatMultiple]; `nif` is the 3D tile; `hotrect`, `radial`,
+/// `window` are in no list and read 0 (see docs/spec-notes/menu-xml.md §9).
 pub fn element_type(kind: &str) -> i64 {
     match kind {
         "rect" => 1,
@@ -295,11 +319,12 @@ pub fn bare_item_name(name: &str) -> String {
     }
 }
 
+
 /// SortUIListBox: `"key[,key…][$destination[$increment]]"`, each key `[-][#][@]path`;
 /// `-` reverses it, `#` sorts numerically (else alphabetically), `@` by the item name
 /// without quantity and mod marks; the destination trait (default `_y`) of each item is
 /// set in the sorted order, each the last one's plus the last one's increment trait
-/// (default `height`) [documented: SortUIListBox notes]. [hypothesis] The items are the
+/// (default `height`) [documented: SortUIListBox notes] (see docs/spec-notes/menu-xml.md §9). The items are the
 /// list's children that have the destination trait (a list's other children, its
 /// scroll bar, are not placed by it); the first sorted item takes the smallest
 /// destination value the items had, so the list stays where it was; alphabetic keys
@@ -604,6 +629,9 @@ pub fn call(g: &mut Game, name: &str, subject: Option<FormId>, args: &[XVal]) ->
     // (any menu's, the HUD's as a rule) [design], the path functions by their path; a
     // function on another menu leaves the HUD's writes kept back.
     let cursor_query = matches!(lname.as_str(), "getuielementtype" | "dumptileinfo");
+    if TREE_FUNCTIONS.contains(&lname.as_str()) {
+        g.note_ui_path_queried(&text(args, path_arg));
+    }
     let inspected = cursor_query.then(|| inspection_tile(g, &text(args, path_arg))).flatten();
     let on_hud = inspected.is_some_and(|t| crate::ui_functions::on_hud(&g.ui_tree.path_of(t)))
         || lname.starts_with("hudbar")
@@ -630,7 +658,7 @@ pub fn call(g: &mut Game, name: &str, subject: Option<FormId>, args: &[XVal]) ->
     Some(Ok(match lname.as_str() {
         // [documented: SetUIFloatGradual] `path [start [end [duration [mode]]]]`. No return
         // value is documented: 1 when the trait is there [design].
-        "setuifloatgradual" => match g.ui_tree.find_trait(&path) {
+        "setuifloatgradual" => match g.ui_tree.find_trait(&path).or_else(|| made_user_trait(g, &path)) {
             Some((t, k)) => {
                 let name = trait_name(&g.ui_tree, t, k);
                 yes(gradual(g, Owner::Jip, t, &name, args.get(1..).unwrap_or(&[])))
@@ -665,18 +693,16 @@ pub fn call(g: &mut Game, name: &str, subject: Option<FormId>, args: &[XVal]) ->
             }
             None => zero,
         },
-        // `path trait value [type]`: every tile in the one named, of the type when given
-        // [documented: SetUIFloatMultiple]. [hypothesis] Only tiles that have the trait
-        // (as SetUIFloat makes none), not the named tile itself; the count changed is
-        // returned [design: no return value is documented].
+        // `path trait value [type]`: the named tile itself and every descendant, of the
+        // type when given, that already has the trait; returns 0 [observed:
+        // w6d13_04_setuifloatmultiple_scope_filter_and_dumptileinfotoarray].
         // A non-finite value writes 0 [design: `finite`].
         "setuifloatmultiple" => match g.ui_tree.find_tile(&path) {
             Some(root) => {
                 let trait_ = text(args, 1);
                 let v = finite(args, 2);
                 let filter = opt(args, 3).map(|t| t as i64).filter(|&t| t != 0);
-                let mut stack: Vec<TileId> = g.ui_tree.tile(root).children.clone();
-                let mut n = 0;
+                let mut stack: Vec<TileId> = vec![root];
                 while let Some(t) = stack.pop() {
                     stack.extend(g.ui_tree.tile(t).children.iter().copied());
                     let tile = g.ui_tree.tile(t);
@@ -686,10 +712,9 @@ pub fn call(g: &mut Game, name: &str, subject: Option<FormId>, args: &[XVal]) ->
                     if let Some(k) = tile.trait_index(&trait_) {
                         let name = trait_name(&g.ui_tree, t, k);
                         g.ui_tree.set_trait(t, &name, Value::Num(v));
-                        n += 1;
                     }
                 }
-                XVal::Num(f64::from(n))
+                zero
             }
             None => zero,
         },
@@ -706,7 +731,7 @@ pub fn call(g: &mut Game, name: &str, subject: Option<FormId>, args: &[XVal]) ->
         // `path trait value`: the trait made on the tile, or set when it is there
         // [documented: AddTraitToTile]. The page allows only traits "which already has a
         // ID assign"; the original's trait ids are not known, so any name is taken
-        // [hypothesis]. 1 when the tile is there [design: no return value is documented].
+        // (see docs/spec-notes/menu-xml.md §9). 1 when the tile is there [design: no return value is documented].
         // An empty name makes no trait (0); a non-finite value writes 0 [design].
         "addtraittotile" => match g.ui_tree.find_tile(&path) {
             Some(t) if !text(args, 1).trim().is_empty() => {
@@ -718,8 +743,9 @@ pub fn call(g: &mut Game, name: &str, subject: Option<FormId>, args: &[XVal]) ->
         // -1 when no value is there [documented: GetUIValueType notes].
         "getuivaluetype" => XVal::Num(g.ui_tree.find_trait(&path).map_or(-1.0, |(t, k)| value_type(&g.ui_tree, t, k) as f64)),
         // Missing or nonexistent path falls back to the live highlighted tile
-        // [documented: GetUIElementType]. No tile returns -1 [design].
-        "getuielementtype" => XVal::Num(inspected.map_or(-1.0, |t| element_type(&g.ui_tree.tile(t).kind) as f64)),
+        // [documented: GetUIElementType]. No tile returns 0 [observed:
+        // w6d13_03_ui_inject_xml_loaded_valuetype_and_elementtype, et(m=5,r=1,t=3,i=2,x=0)].
+        "getuielementtype" => XVal::Num(inspected.map_or(0.0, |t| element_type(&g.ui_tree.tile(t).kind) as f64)),
         "sortuilistbox" => yes(sort_list_box(&mut g.ui_tree, &path, &text(args, 1))),
         // `text font wrap` and three output variables, which the VM takes off
         // (`fnv_script::vm`'s out_call): the answer is [0, width, height, lines].
@@ -748,12 +774,13 @@ pub fn call(g: &mut Game, name: &str, subject: Option<FormId>, args: &[XVal]) ->
             zero
         }
         // A string map of `Tilename` and every trait [documented: DumpTileInfoToArray];
-        // numbers as numbers, strings as strings [hypothesis]; empty when the path names
-        // no tile.
-        "dumptileinfotoarray" => {
-            let mut entries = Vec::new();
-            if let Some(t) = g.ui_tree.find_tile(&path) {
+        // numbers as numbers, strings as strings [hypothesis]; ar_Null when the path names
+        // no tile [observed: w6d13_04_setuifloatmultiple_scope_filter_and_dumptileinfotoarray,
+        // dump(sz=10,ht=1,tn=[T1],msz=-1)].
+        "dumptileinfotoarray" => match g.ui_tree.find_tile(&path) {
+            Some(t) => {
                 let tile = g.ui_tree.tile(t);
+                let mut entries = Vec::with_capacity(tile.traits.len() + 1);
                 entries.push((XKey::Str("Tilename".into()), XVal::Str(tile.name.clone())));
                 for tr in &tile.traits {
                     let v = match &tr.value {
@@ -762,9 +789,10 @@ pub fn call(g: &mut Game, name: &str, subject: Option<FormId>, args: &[XVal]) ->
                     };
                     entries.push((XKey::Str(tr.name.clone()), v));
                 }
+                XVal::Array(g.ext.new_array(ArrayKind::StringMap, entries))
             }
-            XVal::Array(g.ext.new_array(ArrayKind::StringMap, entries))
-        }
+            None => XVal::Array(0),
+        },
         _ => return None,
     }))
 }

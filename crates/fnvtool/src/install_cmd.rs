@@ -6,7 +6,7 @@ use fnv_install::{check_separation, original_user_dir, Config, EngineHome, GameI
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
-fn home_from(args: &HomeArg) -> anyhow::Result<EngineHome> {
+pub(crate) fn home_from(args: &HomeArg) -> anyhow::Result<EngineHome> {
     match &args.home {
         Some(h) => Ok(EngineHome::new(h)),
         None => EngineHome::user().context("cannot determine a home directory; pass --home or set NVFOREVER_HOME"),

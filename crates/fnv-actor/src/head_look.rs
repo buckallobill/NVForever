@@ -36,6 +36,15 @@ pub const PITCH_DOWN_LIMIT: f32 = 25.0 * PI / 180.0;
 /// limits widen by the spine's lean up to these ([`leaning_limits`]) [design].
 pub const NECK_UP_MAX: f32 = 75.0 * PI / 180.0;
 pub const NECK_DOWN_MAX: f32 = 60.0 * PI / 180.0;
+/// A bone above the neck leaning this far from upright (forward or back) still lets the
+/// head turn its full yaw to the side; leaning further the yaw narrows, evenly, to none
+/// at [`LEAN_YAW_NONE`] ([`leaning_yaw_limit`]). The yaw turns the head about that bone's
+/// own up axis, which a deep lean tips towards the front: the turn then rolls the face
+/// over to the side instead of turning it [design: #7148, a barkeeper leaning on the bar
+/// had his head twisted sideways towards the player]. A seated hunch (about 35°) keeps
+/// nearly all of it.
+pub const LEAN_YAW_FREE: f32 = 30.0 * PI / 180.0;
+pub const LEAN_YAW_NONE: f32 = 70.0 * PI / 180.0;
 /// A target further round than this (nearly straight behind) keeps the side the head
 /// was turned to, so the head does not flip from one shoulder to the other [design].
 pub const BEHIND: f32 = 150.0 * PI / 180.0;
@@ -146,9 +155,18 @@ pub fn leaning_limits(lean: f32) -> (f32, f32) {
     ((PITCH_DOWN_LIMIT + lean).clamp(PITCH_DOWN_LIMIT, NECK_DOWN_MAX), (PITCH_UP_LIMIT - lean).clamp(PITCH_UP_LIMIT, NECK_UP_MAX))
 }
 
-/// [`limited`] for a bone above the neck that leans `lean` radians ([`leaning_limits`]).
+/// The yaw limit for a bone above the neck that leans `lean` radians: `yaw_limit` up to
+/// [`LEAN_YAW_FREE`] from upright, narrowing evenly to none at [`LEAN_YAW_NONE`].
+pub fn leaning_yaw_limit(yaw_limit: f32, lean: f32) -> f32 {
+    let lean = if lean.is_finite() { lean.abs() } else { 0.0 };
+    let kept = 1.0 - ((lean - LEAN_YAW_FREE) / (LEAN_YAW_NONE - LEAN_YAW_FREE)).clamp(0.0, 1.0);
+    yaw_limit.abs() * kept
+}
+
+/// [`limited`] for a bone above the neck that leans `lean` radians ([`leaning_limits`],
+/// [`leaning_yaw_limit`]).
 pub fn limited_leaning(want: (f32, f32), yaw_limit: f32, lean: f32) -> (f32, f32) {
-    let y = yaw_limit.abs();
+    let y = leaning_yaw_limit(yaw_limit, lean);
     let (down, up) = leaning_limits(lean);
     (want.0.clamp(-y, y), want.1.clamp(-down, up))
 }
@@ -342,6 +360,26 @@ mod tests {
         assert!(close(down, d(45.0)) && close(up, PITCH_UP_LIMIT));
         assert!(close(leaning_limits(d(60.0)).0, NECK_DOWN_MAX));
         assert_eq!(leaning_limits(f32::NAN), (PITCH_DOWN_LIMIT, PITCH_UP_LIMIT));
+    }
+
+    #[test]
+    fn a_deep_lean_narrows_the_turn_to_the_side() {
+        let d = f32::to_radians;
+        // Upright, and a seated hunch: the whole yaw.
+        assert_eq!(leaning_yaw_limit(YAW_LIMIT, 0.0), YAW_LIMIT);
+        assert_eq!(leaning_yaw_limit(YAW_LIMIT, d(-30.0)), YAW_LIMIT);
+        assert!(leaning_yaw_limit(YAW_LIMIT, d(-35.0)) > d(50.0));
+        // Leaning on a bar (#7148): half way, half the turn; bent double, none.
+        assert!(close(leaning_yaw_limit(YAW_LIMIT, d(-50.0)), d(30.0)));
+        assert!(close(leaning_yaw_limit(YAW_LIMIT, d(-70.0)), 0.0));
+        assert_eq!(leaning_yaw_limit(YAW_LIMIT, d(-85.0)), 0.0);
+        // Leaning back as far: the same.
+        assert!(close(leaning_yaw_limit(YAW_LIMIT, d(50.0)), d(30.0)));
+        assert_eq!(leaning_yaw_limit(YAW_LIMIT, f32::NAN), YAW_LIMIT);
+        // The limit applied: the player 70° to the right of a barkeeper leaning 50°.
+        let (yaw, pitch) = limited_leaning((d(70.0), d(10.0)), YAW_LIMIT, d(-50.0));
+        assert!(close(yaw, d(30.0)) && close(pitch, d(10.0)));
+        assert!(close(limited_leaning((d(-70.0), 0.0), YAW_LIMIT, d(-60.0)).0, d(-15.0)));
     }
 
     #[test]

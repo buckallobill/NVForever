@@ -35,6 +35,17 @@ nvforever.cmd --help                     # every option
 nvf-viewer.cmd --mesh meshes\clutter\...
 ```
 
+On Windows, double-click `nvforever.exe` or use the graphical launcher for a start
+without a console. Pass `--console` to reuse the parent terminal or open a new console
+if there is no parent terminal. Redirected streams still go to their assigned pipes or
+files, and run logs still go to the NVForever home's `logs/` folder.
+
+Interactive shells can return to the prompt before a GUI executable exits. In Command
+Prompt, use `nvforever.cmd --help` to wait for output. In PowerShell, use
+`& .\nvforever.exe --help | Out-Host`. For PowerShell file redirection, use
+`& .\nvforever.cmd --help > help.txt 2> errors.txt` or
+`& .\nvforever.exe --help 2> errors.txt | Set-Content help.txt`.
+
 The explorer used to be what `nvforever` opened without `--play`; it now needs `--explore`
 (or `--cell` / `--pos` without `--play`).
 
@@ -48,6 +59,13 @@ home's `NVForever.ini`). Settings, saves, logs and crash reports go to
 `nvforever` finds `schemas/` beside itself, so it runs with or without its launcher.
 Run `nvf-viewer` through its launcher (or pass `--esm-schema` and `--nif-schema`): its
 built-in schema defaults point at the build machine's checkout.
+
+## Options that are off by default
+
+Some of NVForever's own features are off until you turn them on. **Seamless doors** (no loading screen through doors) is one of them: turn it
+on in Settings → NVF Features → World Interaction → Seamless Doors. Fast travel, loading a
+save and co-op sessions keep their loading screens either way. The other rows of the NVF
+Features tab are listed in `docs/settings-reference.md` in the repository.
 
 ## Reports
 

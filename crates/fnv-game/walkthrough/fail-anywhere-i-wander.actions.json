@@ -5,8 +5,8 @@
   "actions": [
     {"op": "note", "text": "Path: as anywhere-i-wander to 'VTechatticup 10'; then Renolds killed (the quest script sets VTechatticup 110 once he is dead). Kill stands in for each fight, by the player; travel is move_player."},
     {"op": "move_player", "to": "NVTecNCRRenoldsREF"},
-    {"op": "note", "text": "A Legion explorer from Nelson calls StartConversation on the player as its cell loads (nvNelsonExplorerBarkSCRIPT; the engine starts it at once, StartConversation's walk-up is a stand-in). The player answers peacefully (Topic009, then 010: go before the Decanus)."},
-    {"op": "wait_talk", "start": true, "label": "explorer"},
+    {"op": "note", "text": "The explorers drop their pending StartConversation walk-up when they evaluate their packages (#4919). The player answers with Topic009 and Topic010 before speaking to Renolds."},
+    {"op": "player_activate", "target": "NVNelsonExplorer01REF", "label": "approach the explorer"},
     {"op": "choose", "topic": "nvNelsonExplorerBarknvNelsonLegionaryExplorerTopic009", "label": "explorer passing"},
     {"op": "choose", "topic": "nvNelsonExplorerBarknvNelsonLegionaryExplorerTopic010", "label": "explorer decanus"},
     {"op": "wait_talk"},

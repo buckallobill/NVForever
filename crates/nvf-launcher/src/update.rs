@@ -40,13 +40,7 @@ pub fn programs() -> [String; 3] {
 }
 
 /// A release's file, as GitHub's release list gives it.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Asset {
-    pub name: String,
-    pub browser_download_url: String,
-    #[serde(default)]
-    pub size: u64,
-}
+pub use crate::news::Asset;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ArchiveKind {
@@ -96,9 +90,14 @@ pub fn test_aids() -> bool {
 /// it only catches damage; the address is what ties the archive to this project. Plain `http`
 /// to this machine only with the test aids.
 pub fn fetchable(url: &str, tag: &str, name: &str) -> bool {
-    let ours = url.strip_prefix(REPO_DOWNLOADS).and_then(|r| r.strip_prefix(tag)).and_then(|r| r.strip_prefix('/')).is_some_and(|file| file == name);
+    // A nightly's files come from the nightly repository, and only a nightly's (§2, §7).
+    let base = if tag.starts_with(news::NIGHTLY_TAG) { NIGHTLY_DOWNLOADS } else { REPO_DOWNLOADS };
+    let ours = url.strip_prefix(base).and_then(|r| r.strip_prefix(tag)).and_then(|r| r.strip_prefix('/')).is_some_and(|file| file == name);
     ours || (test_aids() && (url.starts_with("http://127.0.0.1:") || url.starts_with("http://localhost:")))
 }
+
+/// Where the nightly repository's releases keep their files (docs/design/nightly-channel.md §2).
+pub const NIGHTLY_DOWNLOADS: &str = "https://github.com/LootJunkieAzza/NVForever-Nightly/releases/download/";
 
 pub fn checksums_asset(assets: &[Asset]) -> Option<&Asset> {
     assets.iter().find(|a| a.name == CHECKSUMS)
@@ -181,7 +180,15 @@ impl Staging {
 /// installed, or a download given up on), to remove at start.
 pub fn stale_staging(cache: &Path, current: &str) -> Vec<PathBuf> {
     let Ok(rd) = fs::read_dir(updates_dir(cache)) else { return Vec::new() };
-    rd.flatten().filter(|e| !news::is_newer(&e.file_name().to_string_lossy(), current)).map(|e| e.path()).collect()
+    rd.flatten()
+        .filter(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            // A nightly's download folder is named by its tag; its version is the build id.
+            let version = name.strip_prefix(news::NIGHTLY_TAG).unwrap_or(&name);
+            !news::is_newer(version, current)
+        })
+        .map(|e| e.path())
+        .collect()
 }
 
 /// Whether the launcher in `dir` runs from a release folder the updater may change: not a
@@ -422,7 +429,7 @@ pub fn plan(install: &Path, payload_files: &[PathBuf], exists: impl Fn(&Path) ->
     }
     let mut aside: BTreeSet<PathBuf> = copy.iter().filter(|r| exists(&install.join(r))).cloned().collect();
     for f in old.map_or(&[][..], |m| &m.files[..]) {
-        if let Some(rel) = safe_rel(Path::new(f)).filter(|r| !ours(r) && !copy.contains(r)) {
+        if let Some(rel) = safe_rel(Path::new(f)).filter(|r| !ours(r) && !copy.iter().any(|c| same_rel(c, r))) {
             if exists(&install.join(&rel)) {
                 aside.insert(rel);
             }
@@ -579,19 +586,32 @@ fn commit(install: &Path, journal: &Journal, game: Option<&GameInstall>) -> Resu
 
 /// Carry out `plan` on `install` from `payload`: [`stage`] (nothing the install runs from
 /// changes; a failure leaves it as it was), then [`commit`] (renames only). Afterwards only
-/// `plan.backup` is kept under `update/previous/`. Nothing is written inside the game folder
-/// (`game`, the one the INI names) or the original game's user folder.
+/// `plan.backup` is kept under `update/previous/`; an older one that cannot be removed is
+/// said and left there, without failing the update (#4593). Nothing is written inside the
+/// game folder (`game`, the one the INI names) or the original game's user folder.
 pub fn apply(install: &Path, payload: &Path, plan: &Plan, game: Option<&GameInstall>) -> Result<(), String> {
     guard_plan(install, plan, game)?;
     let journal = stage(install, payload, plan)?;
     commit(install, &journal, game).map_err(|e| format!("the update stopped part-way ({e}); start the launcher again and it finishes it"))?;
     // One previous version is kept: the one just set aside (a roll back's source goes too).
-    if let Ok(rd) = fs::read_dir(previous_dir(install)) {
-        for e in rd.flatten().filter(|e| e.path() != plan.backup) {
-            let _ = fs::remove_dir_all(e.path());
-        }
+    // One that cannot be removed is left in place and said, rather than dropped (#4593).
+    for (path, e) in remove_older_versions(&previous_dir(install), &plan.backup) {
+        eprintln!("warning: the older version {} could not be removed: {e}", path.display());
     }
     Ok(())
+}
+
+/// Remove the kept versions under `previous` except `keep`; one that cannot be removed (a
+/// file in use on Windows, permissions) is returned with its error and stays on disk, so the
+/// caller can say so. The update itself has already finished by then (the swap is committed),
+/// so a failure here must not fail it.
+fn remove_older_versions(previous: &Path, keep: &Path) -> Vec<(PathBuf, std::io::Error)> {
+    let Ok(rd) = fs::read_dir(previous) else { return Vec::new() };
+    rd.flatten()
+        // Versions are folders; anything else beside them was never ours to remove.
+        .filter(|e| e.path() != keep && e.path().is_dir())
+        .filter_map(|e| fs::remove_dir_all(e.path()).err().map(|err| (e.path(), err)))
+        .collect()
 }
 
 /// The journal of a swap cut short, read and checked: every path a plain one below the
@@ -635,6 +655,17 @@ fn same_folder(a: &Path, b: &Path) -> bool {
                 x == y
             }
         }
+    }
+}
+
+/// Whether two install-relative paths name one file: the same text, without case on Windows
+/// (`foo.dll` and `Foo.dll` are one file on NTFS), with its case elsewhere.
+fn same_rel(a: &Path, b: &Path) -> bool {
+    let (x, y) = (a.to_string_lossy(), b.to_string_lossy());
+    if cfg!(windows) {
+        x.eq_ignore_ascii_case(&y)
+    } else {
+        x == y
     }
 }
 
@@ -781,6 +812,32 @@ pub fn install(install: &Path, ready: &Ready, current: &str, game: Option<&GameI
     let _ = fs::remove_dir_all(&ready.staging);
     Ok(ready.version.clone())
 }
+
+/// Install `ready` into a new, empty folder `dir` (the first nightly, in `<install>/nightly`,
+/// docs/design/nightly-channel.md §5): the same checked copy as an update, with nothing to set
+/// aside. Refused when `dir` already holds a game program (that is an update's job) or would be
+/// inside the game folder.
+pub fn install_new(dir: &Path, ready: &Ready, game: Option<&GameInstall>) -> Result<String, String> {
+    if dir.join(&programs()[0]).exists() {
+        return Err(format!("{} already holds NVForever", dir.display()));
+    }
+    if game.is_some_and(|g| g.contains(dir)) {
+        return Err("the folder is inside the game folder, which NVForever never writes to".into());
+    }
+    guard_write(dir, game).map_err(|e| e.to_string())?;
+    fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let exists = |p: &Path| p.exists();
+    let plan = plan(dir, &ready.files, exists, None, NOTHING_BEFORE, &ready.version)?;
+    apply(dir, &ready.payload, &plan, game)?;
+    // Nothing was set aside: no previous version to keep.
+    let _ = fs::remove_dir(&plan.backup);
+    let _ = fs::remove_dir(previous_dir(dir));
+    let _ = fs::remove_dir_all(&ready.staging);
+    Ok(ready.version.clone())
+}
+
+/// The version an empty folder is replaced from, for [`plan`]'s backup name (removed again).
+const NOTHING_BEFORE: &str = "none";
 
 /// Put the kept previous version back (the current one is kept in its place, so a second
 /// roll back goes forward again).
@@ -940,6 +997,33 @@ mod tests {
         assert!(plan(install, &[PathBuf::from("../x")], exists, None, "0.7.0", "0.8.0").is_err());
         assert!(plan(install, &[PathBuf::from("Update/installed.json")], exists, None, "0.7.0", "0.8.0").is_err());
         assert!(plan(install, &payload, exists, None, "0.7.0", "../0.8.0").is_err());
+    }
+
+    #[test]
+    fn relative_paths_compare_without_case_on_windows() {
+        assert!(same_rel(Path::new("schemas/a.toml"), Path::new("schemas/a.toml")));
+        assert_eq!(same_rel(Path::new("schemas/a.toml"), Path::new("schemas/A.toml")), cfg!(windows));
+    }
+
+    /// #4595: a release that renames a file only by case keeps the new file. NTFS treats
+    /// `schemas/a.toml` and `schemas/A.toml` as one file, so the old manifest's name must not
+    /// be retired after the new one is in place.
+    #[cfg(windows)]
+    #[test]
+    fn a_case_only_rename_keeps_the_new_file() {
+        let d = tmp("case");
+        let install = d.join("NVForever");
+        put(&install.join("schemas").join("a.toml"), "a 0.7.0");
+        let payload = d.join("payload");
+        put(&payload.join("schemas").join("A.toml"), "a 0.8.0");
+        let old = Manifest { version: "0.7.0".into(), files: vec!["schemas/a.toml".into()] };
+        let files = vec![PathBuf::from("schemas").join("A.toml")];
+        let p = plan(&install, &files, |p| p.exists(), Some(&old), "0.7.0", "0.8.0").unwrap();
+        assert_eq!(p.aside, vec![PathBuf::from("schemas").join("A.toml")], "the old name is the same file");
+        apply(&install, &payload, &p, None).unwrap();
+        assert_eq!(read(&install.join("schemas").join("A.toml")), "a 0.8.0");
+        assert!(read_manifest(&install).unwrap().files.contains(&"schemas/A.toml".to_string()));
+        let _ = fs::remove_dir_all(&d);
     }
 
     /// A release folder as a player has it: programs, a schema, a file of their own.
@@ -1110,6 +1194,7 @@ mod tests {
     /// fixture release on a local server into a fixture install; then the same with a
     /// checksum list that does not match, which must leave the install alone.
     #[test]
+    #[cfg_attr(windows, ignore = "opens a TCP listener on Windows")]
     fn update_from_a_local_release() {
         let Some(target) = target() else { return };
         let d = tmp("served");
@@ -1341,6 +1426,44 @@ mod tests {
         let _ = fs::remove_dir_all(&d);
     }
 
+    /// The kept version stays and every other one goes; a version that could not be removed
+    /// (the test below) is reported rather than dropped silently (#4593).
+    #[test]
+    fn older_versions_are_removed_and_the_kept_one_stays() {
+        let d = tmp("older-removal");
+        let previous = d.join("previous");
+        let (keep, old) = (previous.join("v0.8.0"), previous.join("v0.7.0"));
+        put(&keep.join(launcher_exe()), "kept");
+        put(&old.join(launcher_exe()), "old");
+        put(&previous.join("a stray file"), "not a version, never ours");
+        assert!(remove_older_versions(&previous, &keep).is_empty(), "nothing failed");
+        assert!(keep.join(launcher_exe()).is_file(), "the kept one is not touched");
+        assert!(!old.exists(), "the older one is gone");
+        assert!(previous.join("a stray file").is_file(), "only version folders are removed");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// A version held open (a file in use, as on Windows) cannot be removed: the failure names
+    /// its folder and leaves it on disk, so the message the update prints points at it.
+    #[cfg(windows)]
+    #[test]
+    fn a_version_that_cannot_be_removed_is_reported_and_kept() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let d = tmp("older-removal-stuck");
+        let previous = d.join("previous");
+        let (keep, stuck) = (previous.join("v0.8.0"), previous.join("v0.7.0"));
+        put(&keep.join(launcher_exe()), "kept");
+        put(&stuck.join(launcher_exe()), "stuck");
+        let held = fs::OpenOptions::new().read(true).share_mode(0).open(stuck.join(launcher_exe())).unwrap();
+        let failed = remove_older_versions(&previous, &keep);
+        assert_eq!(failed.len(), 1, "one version could not be removed");
+        assert_eq!(failed[0].0, stuck);
+        assert!(stuck.is_dir(), "it stays on disk, for the message to point at");
+        assert!(keep.join(launcher_exe()).is_file(), "the kept one is not touched");
+        drop(held);
+        fs::remove_dir_all(&d).unwrap();
+    }
+
     /// [`install`] and [`roll_back`] without [`check_install`] (a test folder under the
     /// system's temp folder has no game program to check against).
     fn install_unchecked(install: &Path, ready: &Ready, current: &str) -> Result<(), String> {
@@ -1353,5 +1476,52 @@ mod tests {
         let p = plan(install, &list_files(&dir).unwrap(), |p| p.exists(), read_manifest(install).as_ref(), current, &version)?;
         apply(install, &dir, &p, None)?;
         Ok(version)
+    }
+
+    #[test]
+    fn a_nightly_comes_from_the_nightly_repository_only() {
+        let name = "NVForever-nightly-20261212.1-x86_64-pc-windows-msvc.zip";
+        let (n, k) = archive_name("nightly-20261212.1", "x86_64-pc-windows-msvc");
+        assert_eq!((n.as_str(), k), (name, ArchiveKind::Zip), "the nightly workflow's archive name");
+        let ours = format!("{NIGHTLY_DOWNLOADS}nightly-20261212.1/{name}");
+        assert!(fetchable(&ours, "nightly-20261212.1", name));
+        // A nightly tag from the main repository, a stable tag from the nightly one: refused.
+        assert!(!fetchable(&format!("{REPO_DOWNLOADS}nightly-20261212.1/{name}"), "nightly-20261212.1", name));
+        assert!(!fetchable(&format!("{NIGHTLY_DOWNLOADS}v0.9.3/x.zip"), "v0.9.3", "x.zip"));
+        assert!(!fetchable(&ours, "nightly-20261213.1", name), "another nightly's file");
+    }
+
+    #[test]
+    fn nightly_downloads_older_than_this_one_are_stale() {
+        let d = tmp("stale-nightly");
+        for t in ["nightly-20261210.1", "nightly-20261212.1", "nightly-20261212.2", "nightly-20261213.1"] {
+            fs::create_dir_all(updates_dir(&d).join(t)).unwrap();
+        }
+        let mut stale: Vec<_> = stale_staging(&d, "20261212.1").into_iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
+        stale.sort();
+        assert_eq!(stale, ["nightly-20261210.1", "nightly-20261212.1"]);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn the_first_nightly_installs_into_an_empty_folder() {
+        let d = tmp("install-new");
+        let stable = d.join("NVForever");
+        fixture_install(&stable, "0.9.2");
+        let zip_path = d.join("NVForever-nightly-20261212.1-x86_64-pc-windows-msvc.zip");
+        fixture_zip(&zip_path, "NVForever-nightly-20261212.1-x86_64-pc-windows-msvc", "20261212.1", &[]);
+        let payload = unpack(&zip_path, ArchiveKind::Zip, &d.join("cache").join("unpacked")).unwrap();
+        let files = list_files(&payload).unwrap();
+        let ready = Ready { version: "20261212.1".into(), payload, files, staging: d.join("cache") };
+        let nightly = stable.join("nightly");
+        assert_eq!(install_new(&nightly, &ready, None), Ok("20261212.1".into()));
+        assert_eq!(read(&nightly.join(&programs()[0])), format!("{} 20261212.1", programs()[0]));
+        assert_eq!(read_manifest(&nightly).unwrap().version, "20261212.1");
+        assert_eq!(previous_version(&nightly), None, "nothing was replaced, so nothing is kept");
+        assert!(!previous_dir(&nightly).exists());
+        assert_eq!(read(&stable.join(&programs()[0])), format!("{} 0.9.2", programs()[0]), "the stable install is untouched");
+        // A second first install is refused: updates go through install().
+        assert!(install_new(&nightly, &ready, None).is_err());
+        let _ = fs::remove_dir_all(&d);
     }
 }

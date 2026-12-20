@@ -1,18 +1,21 @@
 //! FSR 3.1 frame generation (#1778): a frame made between each two real frames, from
 //! FidelityFX SDK 1.1.4's optical flow and frame interpolation (MIT, ported to wgpu in the
 //! vendored wgpu-ffx; docs/design/frame-generation.md). Off by default: Settings > Graphics >
-//! Frame generation, or `--frame-generation`. It needs FSR 3.1 upscaling drawing (any mode, Native
-//! AA too; not DLSS, whose output its passes do not take) and vsync (Vertical sync or Variable
-//! refresh).
+//! Frame generation, or `--frame-generation`. It needs FSR 3.1 or DLSS upscaling drawing (any mode, Native
+//! AA too) and vsync (Vertical sync or Variable refresh).
 //!
 //! Per real frame, in the camera's render schedule:
-//! - after FSR ([`crate::fsr::fsr_pass`]): frame interpolation's prepare pass dilates the
-//!   frame's depth and motion (the same inputs FSR gets);
+//! - after the upscaler ([`crate::fsr::fsr_pass`] or [`crate::dlss::dlss_pass`]): frame interpolation's prepare pass dilates the
+//!   frame's depth and motion (the same inputs the upscaler gets);
 //! - after the post passes and before the UI: a copy of the frame without the HUD;
-//! - after the UI, before Bevy's upscaling blit: optical flow on the HUD-less frame, then the
-//!   frame halfway between the previous real frame and this one, into a texture of its own.
-//!   AMD's HUD-less mode puts this frame's HUD pixels (wherever the frame with the HUD
-//!   differs from the one without) over it, so the HUD and menus are never interpolated.
+//! - after the UI, before Bevy's upscaling blit: the UI drawn a second time, alone, into a
+//!   texture of its own (`fg_ui_layer.rs`); optical flow on the HUD-less frame, then the frame
+//!   halfway between the previous real frame and this one (from the HUD-less frames only), into
+//!   a texture of its own, and the UI layer drawn over it, so the generated frame carries this
+//!   real frame's HUD exactly and the HUD and menus are never interpolated. With
+//!   `NVF_FG_UI_LAYER=0` (or a frame the layer could not be drawn for) AMD's HUD-less mode puts
+//!   this frame's HUD pixels over it instead, wherever the frame with the HUD differs from the
+//!   one without, weighted by how much: the HUD's faint parts then mix with the scene.
 //! - The window's images are not Bevy's while it runs (the vendored bevy_render's
 //!   `DeferredSwapchain`, 2026-11-08): the frame is drawn into a stand-in texture, and once
 //!   Bevy's `render_system` has submitted the frame's commands (and a screenshot's copy into the
@@ -73,14 +76,14 @@ use bevy::render::{
     view::{prepare_view_targets, prepare_windows, DeferredSwapchain, ExtractedWindow, SurfaceData, ViewTarget, STAND_INS},
     Extract, ExtractSchedule, Render, RenderApp, RenderSystems,
 };
-use bevy::ui_render::ui_pass;
+use bevy::ui_render::{ui_pass, UiCameraView};
 use wgpu_ffx::frameinterpolation::{
     FrameInterpolationContext, FrameInterpolationDispatchInfo, FrameInterpolationFlags, FrameInterpolationPrepareInfo, FrameInterpolationView,
 };
 use wgpu_ffx::opticalflow::{OpticalFlowContext, OpticalFlowDispatchInfo, OpticalFlowView};
 
-use crate::fsr::PreparedFsr;
 use crate::upscaler::prep::PreparedUpscale;
+use crate::upscaler::{Upscaler, UpscalerChoice};
 
 /// Which frame generation the Frame generation row (`--frame-generation`) asks for: none, FSR
 /// 3.1's (this module) or NVIDIA's DLSS Frame Generation through Streamline (`dlss/frame_gen.rs`,
@@ -162,16 +165,20 @@ pub struct DlssgRequest {
 
 /// Why the row's DLSS choice cannot run now, in the settings page's words: the loader's reason
 /// (`dlss::frame_generation_unavailable`: the files, the GPU, Windows' GPU scheduling, the
-/// driver), no upscaler drawing (DLSS-G takes the upscaler's depth and motion), or vsync on
+/// driver), no upscaler drawing (DLSS-G takes the upscaler's depth and motion), or Vertical sync
 /// (DLSS-G requires vsync off on Vulkan [observed: its requirements' "vsync off required yes",
 /// fork-notes `fg-spike-results.md`; documented: "VSync with Frame Generation is only supported
-/// on D3D12", `ProgrammingGuideDLSS_G.md` §22.5]).
+/// on D3D12", `ProgrammingGuideDLSS_G.md` §22.5]). Variable refresh is no bar: while DLSS-G is
+/// asked for it presents with vsync off and keeps its cap, through Reflex
+/// (`frame_pace::FramePace::presents_vsync`).
 pub fn dlss_unavailable_reason(world: &World) -> Option<&'static str> {
     if let Some(why) = crate::dlss::frame_generation_unavailable(|| crate::settings::dlss_download_offered(world)) {
         Some(why)
+    } else if crate::upscaler::effective(world).sgsr2().is_some() || crate::upscaler::effective(world).bilinear().is_some() {
+        Some("Needs FSR 3.1 or DLSS")
     } else if !crate::upscaler::temporal_active(world) {
         Some("Needs an upscaler")
-    } else if world.resource::<crate::frame_pace::FramePace>().sync.vsync() {
+    } else if world.resource::<crate::frame_pace::FramePace>().sync == crate::frame_pace::DisplaySync::Vsync {
         Some("Needs vsync off")
     } else {
         None
@@ -183,18 +190,23 @@ pub fn dlss_unavailable_reason(world: &World) -> Option<&'static str> {
 #[derive(Resource, Clone, Copy, Default)]
 pub struct FrameGenSupport(pub bool);
 
-/// Whether frame generation can run: on, supported, FSR the effective upscaler
-/// (`graphics::fsr_active`: never with DLSS drawing, #2198) and vsync on. DLSS draws in its own
-/// pass (`dlss::dlss_pass`) and only on a camera without FSR's component, so with FSR effective
-/// (also in a session that loaded Streamline, `NVF_DLSS_PRELOAD=1`) FSR's pass drew the frame
-/// frame generation follows.
+/// Whether `world`'s effective upscaler supplies the depth, motion and render state FSR 3.1
+/// frame generation reads (FSR 3.1 or DLSS, any mode).
+fn upscaler_supported(world: &World) -> bool {
+    matches!(crate::upscaler::effective(world), UpscalerChoice::Fsr(_) | UpscalerChoice::Dlss(_))
+}
+
+/// Whether frame generation can run: on, supported, FSR 3.1 or DLSS the effective upscaler
+/// (`upscaler::effective`), and vsync on. DLSS draws in its own pass (`dlss::dlss_pass`)
+/// using the shared `PreparedUpscale` view, so FSR 3.1 frame generation works with either
+/// FSR 3.1 or DLSS while DLSS-G is unloaded.
 pub fn usable(world: &World) -> bool {
     world.resource::<FrameGeneration>().fsr()
         // Never while Streamline's DLSS Frame Generation is loaded (DLSS Frame Generation, #2317): its
         // proxy swapchain paces and presents, the presenter's two presents would be its app frames.
         && !crate::dlss::frame_generation_loaded()
         && world.get_resource::<FrameGenSupport>().is_some_and(|s| s.0)
-        && crate::graphics::fsr_active(world)
+        && upscaler_supported(world)
         && world.resource::<crate::frame_pace::FramePace>().sync.vsync()
 }
 
@@ -202,10 +214,8 @@ pub fn usable(world: &World) -> bool {
 pub fn unavailable_reason(world: &World) -> Option<&'static str> {
     if !world.get_resource::<FrameGenSupport>().is_some_and(|s| s.0) {
         Some("Not on this GPU")
-    } else if crate::upscaler::effective(world).is_dlss() {
-        Some("Not with DLSS")
-    } else if !crate::graphics::fsr_active(world) {
-        Some("Needs FSR 3.1")
+    } else if !upscaler_supported(world) {
+        Some("Needs FSR 3.1 or DLSS")
     } else if !world.resource::<crate::frame_pace::FramePace>().sync.vsync() {
         Some("Needs vsync")
     } else {
@@ -275,7 +285,7 @@ impl Plugin for FrameGenPlugin {
                 prepare.in_set(RenderSystems::PrepareViews).after(crate::fsr::prepare).before(prepare_view_targets),
             )
             .add_systems(Render, render_stall.in_set(RenderSystems::PrepareResources).after(prepare_windows))
-            .add_systems(Core3d, prepare_pass.in_set(Core3dSystems::EarlyPostProcess).after(crate::fsr::fsr_pass))
+            .add_systems(Core3d, prepare_pass.in_set(Core3dSystems::EarlyPostProcess).after(crate::fsr::fsr_pass).after(crate::dlss::dlss_pass))
             .add_systems(Core3d, capture_hudless.after(Core3dSystems::PostProcess).before(ui_pass))
             .add_systems(Core3d, generate.after(ui_pass).before(upscaling))
             .init_resource::<Blit>()
@@ -362,17 +372,14 @@ fn storage_without_format(adapter: &wgpu::Adapter) -> bool {
 /// one `graphics::apply` puts on the camera in the same frame (FSR's prepare then sees the
 /// request and FSR's component together, as when both read `Graphics::fsr`).
 fn add_switch_systems(app: &mut App) {
-    app.add_systems(Update, (follow_switch, log_switch).after(crate::frame_pace::ApplyFramePace).after(crate::upscaler::follow_request));
+    app.add_systems(Update, request_dlssg.after(crate::upscaler::follow_request).before(crate::frame_pace::ApplyFramePace))
+        .add_systems(Update, (follow_switch, log_switch).after(crate::frame_pace::ApplyFramePace).after(crate::upscaler::follow_request));
 }
 
-/// FSR frame generation was asked for while DLSS-G is loaded (said once).
-static SAID_DLSSG: AtomicBool = AtomicBool::new(false);
-
-fn follow_switch(world: &mut World) {
-    if world.resource::<FrameGeneration>().fsr() && crate::dlss::frame_generation_loaded() && !SAID_DLSSG.swap(true, Ordering::Relaxed) {
-        warn!("frame generation: FSR 3.1 frame generation waits until Streamline's DLSS Frame Generation is unloaded");
-    }
-    // DLSS Frame Generation's request for the render world.
+/// DLSS Frame Generation's request for the render world, before the frame pacing: with Variable
+/// refresh, the window's present mode follows it (`frame_pace::apply_vsync`), so the swapchain
+/// DLSS-G's load makes in this frame's extraction is already made with vsync off.
+fn request_dlssg(world: &mut World) {
     let request = DlssgRequest {
         on: world.resource::<FrameGeneration>().kind == FrameGenKind::Dlss && dlss_unavailable_reason(world).is_none(),
         // At most what the GPU allows once it is known (`DLSSGState::numFramesToGenerateMax`).
@@ -383,6 +390,15 @@ fn follow_switch(world: &mut World) {
     };
     if *world.resource::<DlssgRequest>() != request {
         *world.resource_mut::<DlssgRequest>() = request;
+    }
+}
+
+/// FSR frame generation was asked for while DLSS-G is loaded (said once).
+static SAID_DLSSG: AtomicBool = AtomicBool::new(false);
+
+fn follow_switch(world: &mut World) {
+    if world.resource::<FrameGeneration>().fsr() && crate::dlss::frame_generation_loaded() && !SAID_DLSSG.swap(true, Ordering::Relaxed) {
+        warn!("frame generation: FSR 3.1 frame generation waits until Streamline's DLSS Frame Generation is unloaded");
     }
     let usable = usable(world);
     let playing = world.get_resource::<State<nvf_play::PlayState>>().is_none_or(|s| *s.get() == nvf_play::PlayState::Playing);
@@ -623,6 +639,12 @@ pub(crate) struct PreparedFrameGen {
     /// This frame may have a generated frame (playing).
     playing: bool,
     logged: AtomicBool,
+    /// The UI drawn alone (`fg_ui_layer.rs`) and its view; `None` with `NVF_FG_UI_LAYER=0`.
+    ui_layer: Option<(wgpu::Texture, wgpu::TextureView)>,
+    /// The pass that draws the UI layer over the generated frame (made the first time).
+    composite: Mutex<Option<crate::fg_ui_layer::Composite>>,
+    /// The UI layer could not be drawn once (said once; that frame used AMD's HUD-less mode).
+    ui_said: AtomicBool,
 }
 
 impl PreparedFrameGen {
@@ -636,7 +658,8 @@ impl PreparedFrameGen {
             output_size,
             hudless: std::array::from_fn(|_| texture("frame_gen_hudless", U::TEXTURE_BINDING | U::COPY_DST | U::COPY_SRC)),
             hudless_at: AtomicUsize::new(0),
-            outputs: std::array::from_fn(|_| texture("frame_gen_output", U::STORAGE_BINDING | U::TEXTURE_BINDING | U::COPY_SRC)),
+            // A render attachment too: the UI layer is drawn over it.
+            outputs: std::array::from_fn(|_| texture("frame_gen_output", U::STORAGE_BINDING | U::TEXTURE_BINDING | U::COPY_SRC | U::RENDER_ATTACHMENT)),
             output_next: AtomicU64::new(0),
             reals: std::sync::OnceLock::new(),
             real_next: AtomicU64::new(0),
@@ -645,9 +668,21 @@ impl PreparedFrameGen {
             history: AtomicBool::new(false),
             playing,
             logged: AtomicBool::new(false),
+            ui_layer: crate::fg_ui_layer::ENABLED.then(|| {
+                let size = wgpu::Extent3d { width: output_size.x, height: output_size.y, depth_or_array_layers: 1 };
+                let layer = crate::fg_ui_layer::layer_texture(device, size, FRAME_FORMAT, "frame_gen_ui_layer");
+                let view = layer.create_view(&wgpu::TextureViewDescriptor::default());
+                (layer, view)
+            }),
+            composite: Mutex::new(None),
+            ui_said: AtomicBool::new(false),
         }
     }
 }
+
+/// The format the frames are generated in (the main texture's, which the HUD-less copy is
+/// copied from).
+const FRAME_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 
 /// A display-sized texture in the format the frames are generated in.
 fn frame_texture(device: &wgpu::Device, size: UVec2, label: &str, usage: wgpu::TextureUsages) -> wgpu::Texture {
@@ -657,7 +692,7 @@ fn frame_texture(device: &wgpu::Device, size: UVec2, label: &str, usage: wgpu::T
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Rgba16Float,
+        format: FRAME_FORMAT,
         usage,
         view_formats: &[],
     })
@@ -675,12 +710,14 @@ fn prepare(
     queue: Res<RenderQueue>,
     request: Res<FrameGenRequest>,
     mut renderer: ResMut<FrameGenRenderer>,
-    mut views: Query<(Entity, Option<&PreparedUpscale>, Has<PreparedFsr>, &mut CameraMainTextureUsages, Option<&mut PreparedFrameGen>)>,
+    mut views: Query<(Entity, Option<&PreparedUpscale>, &mut CameraMainTextureUsages, Option<&mut PreparedFrameGen>)>,
 ) {
-    for (entity, prepared, fsr_draws, mut usages, old) in &mut views {
-        // Only a view FSR draws (frame generation is FSR's own); its sizes are the common
-        // prepared view's.
-        let Some(fsr) = prepared.filter(|f| fsr_draws && request.on && supports_size(f.output_size)) else {
+    for (entity, prepared, mut usages, old) in &mut views {
+        // Only a view FSR 3.1 or DLSS draws; its sizes are the common prepared view's.
+        let Some(upscaler) = prepared.filter(|u| {
+            let upscaler_draws = matches!(u.camera.settings.upscaler(), Upscaler::Fsr | Upscaler::Dlss);
+            upscaler_draws && request.on && supports_size(u.output_size)
+        }) else {
             if old.is_some() {
                 commands.entity(entity).remove::<PreparedFrameGen>();
             }
@@ -691,48 +728,48 @@ fn prepare(
         let pair = renderer.0.get_or_insert_with(|| {
             let device = device.wgpu_device();
             let flags = FrameInterpolationFlags::DEPTH_INVERTED | FrameInterpolationFlags::DEPTH_INFINITE | FrameInterpolationFlags::HDR_COLOR_INPUT;
-            (OpticalFlowContext::new(device, true), FrameInterpolationContext::new(device, flags, wgpu::TextureFormat::Rgba16Float))
+            (OpticalFlowContext::new(device, true), FrameInterpolationContext::new(device, flags, FRAME_FORMAT))
         });
         match old {
-            Some(mut old) if old.render_size == fsr.render_size && old.output_size == fsr.output_size => {
+            Some(mut old) if old.render_size == upscaler.render_size && old.output_size == upscaler.output_size => {
                 old.playing = request.playing;
             }
             _ => {
-                info!("frame generation: {}x{} -> {}x{}, a generated frame between each two real frames", fsr.render_size.x, fsr.render_size.y, fsr.output_size.x, fsr.output_size.y);
-                commands.entity(entity).insert(PreparedFrameGen::new(pair, device.wgpu_device(), &queue, fsr.render_size, fsr.output_size, request.playing));
+                info!("frame generation: {}x{} -> {}x{}, a generated frame between each two real frames", upscaler.render_size.x, upscaler.render_size.y, upscaler.output_size.x, upscaler.output_size.y);
+                commands.entity(entity).insert(PreparedFrameGen::new(pair, device.wgpu_device(), &queue, upscaler.render_size, upscaler.output_size, request.playing));
             }
         }
     }
 }
 
-/// Frame interpolation's prepare pass: this frame's depth and motion, as FSR got them, with
-/// FSR's jitter (as FidelityFX SDK 1.1.4's `ffxFsr3ContextDispatchFrameGenerationPrepare`
+/// Frame interpolation's prepare pass: this frame's depth and motion, as the upscaler got them,
+/// with its jitter (as FidelityFX SDK 1.1.4's `ffxFsr3ContextDispatchFrameGenerationPrepare`
 /// passes the upscaler's on; AMD's pass reads it only for display-resolution motion vectors).
 fn prepare_pass(
-    view: ViewQuery<(&PreparedUpscale, &PreparedFrameGen, Option<&ViewPrepassTextures>, &TemporalJitter), With<PreparedFsr>>,
+    view: ViewQuery<(&PreparedUpscale, &PreparedFrameGen, Option<&ViewPrepassTextures>, &TemporalJitter)>,
     renderer: Res<FrameGenRenderer>,
     mut ctx: RenderContext,
 ) {
-    let (fsr, fg, prepass, jitter) = view.into_inner();
+    let (upscaler, fg, prepass, jitter) = view.into_inner();
     let Some((_, interpolation)) = &renderer.0 else { return };
     let motion = prepass.and_then(|p| p.motion_vectors.as_ref());
-    // A frame FSR did not reconstruct (its spatial fallback) has no inputs worth reading.
-    let (Some(motion), true) = (motion, fsr.history_valid.load(Ordering::Relaxed)) else {
+    // A frame the upscaler did not reconstruct (its spatial fallback) has no inputs worth reading.
+    let (Some(motion), true) = (motion, upscaler.history_valid.load(Ordering::Relaxed)) else {
         fg.prepared.store(false, Ordering::Relaxed);
         return;
     };
-    let camera = &fsr.camera;
+    let camera = &upscaler.camera;
     let recording = crate::frame_pace::recording();
     interpolation.prepare(
         &mut fg.interpolation.lock().unwrap(),
         ctx.command_encoder(),
         &FrameInterpolationPrepareInfo {
-            depth: &fsr.depth,
+            depth: &upscaler.depth,
             motion_vectors: &motion.texture.texture,
-            render_size: fsr.render_size.to_array(),
-            // Bevy's offset is minus FSR's (fsr.rs `prepare`).
+            render_size: upscaler.render_size.to_array(),
+            // Bevy's offset is minus the upscaler's (upscaler/prep.rs / fsr.rs / dlss).
             jitter_offset: (-jitter.offset).to_array(),
-            motion_vector_scale: (-fsr.render_size.as_vec2()).to_array(),
+            motion_vector_scale: (-upscaler.render_size.as_vec2()).to_array(),
             camera_near: f32::MAX,
             camera_far: camera.near,
             camera_fov_y: camera.fov,
@@ -744,7 +781,7 @@ fn prepare_pass(
 }
 
 /// The frame as the post passes leave it, before the UI is drawn over it.
-fn capture_hudless(view: ViewQuery<(&ViewTarget, &PreparedFrameGen)>, mut ctx: RenderContext) {
+pub(crate) fn capture_hudless(view: ViewQuery<(&ViewTarget, &PreparedFrameGen)>, mut ctx: RenderContext) {
     let (target, fg) = view.into_inner();
     if !fg.prepared.load(Ordering::Relaxed) {
         return;
@@ -758,9 +795,15 @@ fn capture_hudless(view: ViewQuery<(&ViewTarget, &PreparedFrameGen)>, mut ctx: R
 /// the real frame, which Bevy's upscaling draws into the stand-in. Where the render thread
 /// presents (`NVF_FG_PRESENTER=0`), the generated frame goes into the main texture (so Bevy's
 /// upscaling shows it first) and the real one aside for [`show_real`].
-#[allow(clippy::too_many_arguments)]
+///
+/// The HUD: the passes interpolate the frame without it, and the UI drawn alone
+/// (`fg_ui_layer.rs`) is drawn over the generated frame, so it shows this real frame's HUD
+/// exactly. Without the layer (`NVF_FG_UI_LAYER=0`, or it could not be drawn) AMD's HUD-less
+/// mode takes the HUD from where the frame differs from its copy without it.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn generate(
-    view: ViewQuery<(&ViewTarget, &PreparedUpscale, &PreparedFrameGen, &ExtractedCamera), With<PreparedFsr>>,
+    world: &World,
+    view: ViewQuery<(&ViewTarget, &PreparedUpscale, &PreparedFrameGen, &ExtractedCamera, Option<&UiCameraView>)>,
     renderer: Res<FrameGenRenderer>,
     pending: Res<PendingReal>,
     pending_generated: Res<PendingGenerated>,
@@ -771,7 +814,7 @@ fn generate(
     windows: Query<(MainEntity, &ExtractedWindow, Option<&DeferredSwapchain>)>,
     mut ctx: RenderContext,
 ) {
-    let (target, fsr, fg, camera) = view.into_inner();
+    let (target, upscaler, fg, camera, ui) = view.into_inner();
     let Some((optical_flow, interpolation)) = &renderer.0 else { return };
     if !fg.prepared.swap(false, Ordering::Relaxed) || !fg.playing {
         // Nothing to interpolate from next frame: it starts again with a reset.
@@ -782,13 +825,26 @@ fn generate(
         fg.history.store(false, Ordering::Relaxed);
         return;
     };
-    let reset = fsr.reset || !fg.history.load(Ordering::Relaxed);
+    let reset = upscaler.reset || !fg.history.load(Ordering::Relaxed);
     let recording = crate::frame_pace::recording();
     let diagnostics = ctx.diagnostic_recorder();
     let diagnostics = diagnostics.as_deref();
     use bevy::render::diagnostic::RecordDiagnostics;
     let span = diagnostics.time_span(ctx.command_encoder(), "nvf_frame_generation");
     let main: &wgpu::Texture = target.main_texture();
+    // The UI alone, for a frame that gets a generated one; it must match the main texture,
+    // which the UI's pipelines are made for.
+    let ui_layer = fg.ui_layer.as_ref().filter(|(layer, _)| !reset && layer.format() == main.format() && layer.size() == main.size()).and_then(|(_, view)| {
+        match crate::fg_ui_layer::draw(world, ui, camera, &mut ctx, view) {
+            Ok(()) => Some(view),
+            Err(why) => {
+                if !fg.ui_said.swap(true, Ordering::Relaxed) {
+                    warn!("frame generation: {why}; such frames take the HUD from the frame without it (AMD's HUD-less mode) (said once)");
+                }
+                None
+            }
+        }
+    });
     let encoder = ctx.command_encoder();
     // This frame's HUD-less copy ([`capture_hudless`]) and the frame before's; the next frame
     // writes over the older one.
@@ -806,17 +862,20 @@ fn generate(
         min_max_luminance: [0.0, 80.0],
     });
     let frame_id = fg.frame_id.fetch_add(1, Ordering::Relaxed);
+    // With the UI layer the passes see the frame without the HUD only, and the layer goes over
+    // their result.
+    let (current, current_hudless) = if ui_layer.is_some() { (hudless, None) } else { (main, Some(hudless)) };
     interpolation.dispatch(&mut fg.interpolation.lock().unwrap(), encoder, &FrameInterpolationDispatchInfo {
-        current_backbuffer: main,
-        current_backbuffer_hudless: Some(hudless),
+        current_backbuffer: current,
+        current_backbuffer_hudless: current_hudless,
         output,
         optical_flow: &of_view,
-        render_size: fsr.render_size.to_array(),
+        render_size: upscaler.render_size.to_array(),
         camera_near: f32::MAX,
-        camera_far: fsr.camera.near,
-        camera_fov_y: fsr.camera.fov,
+        camera_far: upscaler.camera.near,
+        camera_fov_y: upscaler.camera.fov,
         view_space_to_meters_factor: 1.0 / 70.0,
-        frame_time_delta: fsr.camera.delta_ms,
+        frame_time_delta: upscaler.camera.delta_ms,
         reset,
         backbuffer_transfer_function: 2,
         min_max_luminance: [0.0, 80.0],
@@ -824,6 +883,12 @@ fn generate(
         previous_source: Some(previous),
     });
     drop(of_view);
+    if let Some(layer) = ui_layer {
+        let mut composite = fg.composite.lock().unwrap();
+        let composite = composite.get_or_insert_with(|| crate::fg_ui_layer::Composite::new(device.wgpu_device(), FRAME_FORMAT));
+        let output_view = output.create_view(&wgpu::TextureViewDescriptor::default());
+        composite.draw(device.wgpu_device(), encoder, layer, &output_view);
+    }
     fg.history.store(true, Ordering::Relaxed);
     stats.real.fetch_add(1, Ordering::Relaxed);
     // Where the camera draws this frame. A presenter's window: its stand-in. A window the
@@ -842,6 +907,11 @@ fn generate(
         generated.0.fetch_add(1, Ordering::Relaxed);
         if !fg.logged.swap(true, Ordering::Relaxed) {
             info!("frame generation active: {}x{}, generated frame presented first, the real frame second", fg.output_size.x, fg.output_size.y);
+            if ui_layer.is_some() {
+                info!("frame generation: the HUD is the UI drawn alone over each generated frame (premultiplied), not interpolated");
+            } else {
+                info!("frame generation: the HUD is taken from where the frame differs from its copy without it (AMD's HUD-less mode{})", if *crate::fg_ui_layer::ENABLED { "" } else { ", NVF_FG_UI_LAYER=0" });
+            }
         }
     };
     if reset {
@@ -891,6 +961,12 @@ fn hand_to_presenter(
     let out_of_band = latency.0.and_then(|presenting| crate::nv_low_latency::OutOfBandPresents::of(&presenting, latency.1.as_deref()));
     // Those of windows without a stand-in this frame are dropped with it.
     let mut generated_frames = std::mem::take(&mut *pending.0.lock().unwrap());
+    // NVForever (2026-12-03): not while frame generation is off. A deferred window is then
+    // the deferred present's (deferred_present.rs), whose stand-ins are not ours to hand
+    // over; frames left from before the switch are not shown.
+    if !request.on() {
+        return;
+    }
     for (entity, main, deferred, surface) in &windows {
         // Only a stand-in drawn this frame: a window `prepare_windows` passed over (no camera
         // draws to it, or Bevy still held an image) has last frame's, already handed over.
@@ -969,9 +1045,51 @@ fn present_generated(
 /// A full-screen copy of a texture into a window's image, per window format.
 #[derive(Resource, Default)]
 pub(crate) struct Blit {
-    pipelines: Vec<(wgpu::TextureFormat, wgpu::RenderPipeline)>,
+    pipelines: Vec<(wgpu::TextureFormat, Option<WindowHdr>, wgpu::RenderPipeline)>,
     layout: Option<wgpu::BindGroupLayout>,
     sampler: Option<wgpu::Sampler>,
+}
+
+/// What Bevy's blit to an HDR (scRGB) window does to the frame (the vendored
+/// bevy_core_pipeline `blit.wesl`, `NVF_HDR_GAMMA22` and `NVF_HDR_PAPER_WHITE`): the SDR range
+/// decoded with gamma 2.2, then scaled so the HUD's white shows at the HUD brightness. A frame
+/// still in the main texture's terms (the generated frame on its way to the presenter; the real
+/// frame set aside with `NVF_FG_PRESENTER=0`) gets the same on its way to the window, or every
+/// other frame shows at another brightness (#5685: the screen flickered with HDR on).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct WindowHdr {
+    /// The HUD's white in nits over scRGB's 80.
+    pub scale: f32,
+    pub gamma22: bool,
+}
+
+impl WindowHdr {
+    /// What Bevy's blit does to a window image in `format` now: `None` for an SDR window (the
+    /// same rule as the vendored `upscaling` module's pipeline key).
+    pub(crate) fn of(format: wgpu::TextureFormat) -> Option<Self> {
+        let nits = bevy::core_pipeline::upscaling::nvf_hdr_paper_white();
+        (nits > 0 && format == wgpu::TextureFormat::Rgba16Float).then(|| WindowHdr {
+            scale: nits as f32 / 80.0,
+            gamma22: bevy::core_pipeline::upscaling::NVF_HDR_GAMMA22.load(Ordering::Relaxed),
+        })
+    }
+
+    /// The blit's fragment shader: a plain copy, or Bevy's HDR window blit.
+    fn shader(hdr: Option<Self>) -> String {
+        let Some(hdr) = hdr else { return BLIT.to_string() };
+        let gamma = if hdr.gamma22 {
+            "    let c = clamp(color, vec3<f32>(0.0), vec3<f32>(1.0));
+    let enc = select(1.055 * pow(c, vec3<f32>(1.0 / 2.4)) - 0.055, c * 12.92, c <= vec3<f32>(0.0031308));
+    color = select(color, pow(enc, vec3<f32>(2.2)), color <= vec3<f32>(1.0));
+"
+        } else {
+            ""
+        };
+        BLIT.replace(
+            "    return vec4<f32>(textureSample(source, nearest, in.uv).rgb, 1.0);",
+            &format!("    var color = textureSample(source, nearest, in.uv).rgb;\n{gamma}    return vec4<f32>(color * {:?}, 1.0);", hdr.scale),
+        )
+    }
 }
 
 const BLIT: &str = "
@@ -988,8 +1106,19 @@ struct Out { @builtin(position) position: vec4<f32>, @location(0) uv: vec2<f32> 
 ";
 
 impl Blit {
-    /// Draw `source` over the whole of `target` (a view in `format`).
-    pub(crate) fn draw(&mut self, device: &wgpu::Device, encoder: &mut wgpu::CommandEncoder, source: &wgpu::TextureView, target: &wgpu::TextureView, format: wgpu::TextureFormat, label: &str) {
+    /// Draw `source` over the whole of `target` (a view in `format`), with `hdr` as Bevy's
+    /// blit to an HDR window does ([`WindowHdr`]) or as a plain copy.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn draw(
+        &mut self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        source: &wgpu::TextureView,
+        target: &wgpu::TextureView,
+        format: wgpu::TextureFormat,
+        hdr: Option<WindowHdr>,
+        label: &str,
+    ) {
         let layout = self
             .layout
             .get_or_insert_with(|| {
@@ -1003,8 +1132,10 @@ impl Blit {
                 })
             })
             .clone();
-        if !self.pipelines.iter().any(|(f, _)| *f == format) {
-            let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("frame_gen_blit"), source: wgpu::ShaderSource::Wgsl(BLIT.into()) });
+        if !self.pipelines.iter().any(|(f, h, _)| *f == format && *h == hdr) {
+            // The HUD brightness row moved: the pipeline for the old scale goes.
+            self.pipelines.retain(|(f, h, _)| !(*f == format && h.is_some() && hdr.is_some()));
+            let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("frame_gen_blit"), source: wgpu::ShaderSource::Wgsl(WindowHdr::shader(hdr).into()) });
             let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("frame_gen_blit"), bind_group_layouts: &[Some(&layout)], immediate_size: 0 });
             let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("frame_gen_blit"),
@@ -1022,7 +1153,7 @@ impl Blit {
                 multiview_mask: None,
                 cache: None,
             });
-            self.pipelines.push((format, pipeline));
+            self.pipelines.push((format, hdr, pipeline));
         }
         let sampler = self.sampler.get_or_insert_with(|| device.create_sampler(&wgpu::SamplerDescriptor { label: Some("frame_gen_blit"), ..default() })).clone();
         let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -1033,7 +1164,7 @@ impl Blit {
                 wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&sampler) },
             ],
         });
-        let pipeline = &self.pipelines.iter().find(|(f, _)| *f == format).unwrap().1;
+        let pipeline = &self.pipelines.iter().find(|(f, h, _)| *f == format && *h == hdr).unwrap().2;
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some(label),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -1077,7 +1208,8 @@ fn show_real(
             continue;
         };
         let source = real.create_view(&default());
-        blit.draw(device, &mut encoder, &source, view, format, "frame_gen_show_real");
+        // Set aside from the main texture before Bevy's blit: converted here as that blit does.
+        blit.draw(device, &mut encoder, &source, view, format, WindowHdr::of(format), "frame_gen_show_real");
     }
     queue.submit([encoder.finish()]);
     // Bevy's render_system presents it next.
@@ -1276,6 +1408,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_window_blits_are_valid_wgsl_and_only_the_hdr_one_converts() {
+        // #5685: with HDR on, the generated frame is converted as Bevy's window blit converts
+        // the real one; with it off, both are plain copies.
+        use wgpu::naga;
+        let plain = WindowHdr::shader(None);
+        assert_eq!(plain, BLIT);
+        for gamma22 in [true, false] {
+            let hdr = WindowHdr::shader(Some(WindowHdr { scale: 2.5, gamma22 }));
+            assert!(hdr.contains("color * 2.5"), "{hdr}");
+            assert_eq!(hdr.contains("pow(enc, vec3<f32>(2.2))"), gamma22, "{hdr}");
+        }
+        for source in [plain, WindowHdr::shader(Some(WindowHdr { scale: 2.5, gamma22: true })), WindowHdr::shader(Some(WindowHdr { scale: 1.0, gamma22: false }))] {
+            let module = naga::front::wgsl::parse_str(&source).unwrap_or_else(|e| panic!("{}", e.emit_to_string(&source)));
+            naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::empty()).validate(&module).unwrap_or_else(|e| panic!("{e:?}"));
+        }
+        // Only an fp16 window while the HDR surface is on is converted.
+        assert_eq!(WindowHdr::of(wgpu::TextureFormat::Bgra8UnormSrgb), None);
+    }
+
+    #[test]
     fn real_frames_are_capped_at_half_the_refresh_rate() {
         assert_eq!(real_frame_cap(Some(160_000)), 78);
         assert_eq!(real_frame_cap(Some(144_000)), 71);
@@ -1309,10 +1461,11 @@ mod tests {
         assert_eq!(srgb8(2.0), 255, "clamped");
     }
 
-    /// Frame generation follows the effective upscaler: held off with the DLSS reason while
-    /// DLSS draws, running on FSR while DLSS only waits for a restart.
+    /// Frame generation follows the effective upscaler: usable when FSR 3.1 or DLSS draws,
+    /// held off when SGSR 2 or no temporal upscaler draws, and running on FSR while DLSS waits
+    /// for a restart.
     #[test]
-    fn frame_generation_needs_fsr_drawing_and_says_so_with_dlss() {
+    fn frame_generation_needs_fsr_or_dlss_drawing() {
         use crate::upscaler::{DlssState, Session, UpscaleQuality, UpscalerChoice, UpscalerStatus};
         let mut app = App::new();
         app.insert_resource(crate::graphics::Graphics::preset(crate::graphics::Preset::Vanilla))
@@ -1320,28 +1473,28 @@ mod tests {
             .insert_resource(FrameGenSupport(true))
             .insert_resource(FrameGeneration { kind: FrameGenKind::Fsr })
             .insert_resource(crate::frame_pace::FramePace { sync: crate::frame_pace::DisplaySync::Vsync, cap: 0 });
-        assert_eq!(unavailable_reason(app.world()), Some("Needs FSR 3.1"));
+        assert_eq!(unavailable_reason(app.world()), Some("Needs FSR 3.1 or DLSS"));
         assert!(!usable(app.world()));
-        let ready = Session { streamline_loaded: true, dlss: DlssState::Ready, fsr: None };
+        let ready = Session { streamline_loaded: true, dlss: DlssState::Ready, fsr: None, sgsr2: None, metalfx: None };
         let mut status = UpscalerStatus::new(ready);
         status.update(UpscalerChoice::Dlss(UpscaleQuality::Quality));
         app.insert_resource(status);
         app.world_mut().resource_mut::<crate::graphics::Graphics>().upscaler = UpscalerChoice::Dlss(UpscaleQuality::Quality);
-        assert_eq!(unavailable_reason(app.world()), Some("Not with DLSS"));
-        assert!(!usable(app.world()), "DLSS effective: frame generation does not run");
+        assert_eq!(unavailable_reason(app.world()), None);
+        assert!(usable(app.world()), "DLSS effective: FSR 3.1 frame generation runs");
         // FSR asked for in the same session (Streamline loaded): FSR draws at once in its own
         // pass, through the interposer, so frame generation runs.
         app.world_mut().resource_mut::<crate::graphics::Graphics>().set_fsr(Some(UpscaleQuality::Quality));
         app.world_mut().resource_mut::<UpscalerStatus>().update(UpscalerChoice::Fsr(UpscaleQuality::Quality));
         assert_eq!(unavailable_reason(app.world()), None);
         assert!(usable(app.world()), "FSR effective with Streamline loaded");
-        // And back to DLSS: held off again.
-        app.world_mut().resource_mut::<crate::graphics::Graphics>().upscaler = UpscalerChoice::Dlss(UpscaleQuality::Quality);
-        app.world_mut().resource_mut::<UpscalerStatus>().update(UpscalerChoice::Dlss(UpscaleQuality::Quality));
-        assert_eq!(unavailable_reason(app.world()), Some("Not with DLSS"));
+        // SGSR 2 effective: frame generation stays held off.
+        app.world_mut().resource_mut::<crate::graphics::Graphics>().upscaler = UpscalerChoice::Sgsr2(UpscaleQuality::Quality);
+        app.world_mut().resource_mut::<UpscalerStatus>().update(UpscalerChoice::Sgsr2(UpscaleQuality::Quality));
+        assert_eq!(unavailable_reason(app.world()), Some("Needs FSR 3.1 or DLSS"));
         assert!(!usable(app.world()));
         // A session without Streamline, FSR drawing and DLSS asked for: FSR runs until the restart.
-        let stock = Session { streamline_loaded: false, dlss: DlssState::NotLoaded, fsr: None };
+        let stock = Session { streamline_loaded: false, dlss: DlssState::NotLoaded, fsr: None, sgsr2: None, metalfx: None };
         let mut status = UpscalerStatus::new(stock);
         status.update(UpscalerChoice::Fsr(UpscaleQuality::Balanced));
         status.update(UpscalerChoice::Dlss(UpscaleQuality::Quality));
@@ -1380,6 +1533,34 @@ mod tests {
         assert_eq!(app.world().resource::<crate::upscaler::UpscalerStatus>().effective().fsr(), Some(UpscaleQuality::Quality));
         assert!(app.world().resource::<FrameGenUsable>().0, "usable in the frame FSR became effective");
         assert!(app.world().resource::<crate::anti_lag::LatencyReduction>().by_frame_generation);
+    }
+
+    /// DLSS-G's request is made before the frame pacing, which sets the window's present mode
+    /// from it with Variable refresh: both in the same frame.
+    #[test]
+    fn the_dlssg_request_is_made_before_the_frame_pacing() {
+        #[derive(Resource, Default)]
+        struct Seen(u32);
+        let mut app = App::new();
+        app.insert_resource(crate::graphics::Graphics::preset(crate::graphics::Preset::Vanilla))
+            .insert_resource(crate::fsr::FsrSupport(true))
+            .insert_resource(FrameGenSupport(true))
+            .insert_resource(FrameGeneration { kind: FrameGenKind::Fsr })
+            .insert_resource(crate::frame_pace::FramePace { sync: crate::frame_pace::DisplaySync::Variable, cap: 0 })
+            .insert_resource(crate::frame_pace::Refresh::default())
+            .insert_resource(crate::anti_lag::LatencyReduction { on: false, by_frame_generation: false })
+            .init_resource::<DlssgFrames>()
+            .init_resource::<DlssgRequest>()
+            .init_resource::<FrameGenCap>()
+            .init_resource::<FrameGenUsable>()
+            .init_resource::<Seen>();
+        add_switch_systems(&mut app);
+        app.add_systems(Update, crate::upscaler::follow_request);
+        app.add_systems(Update, (|r: Res<DlssgRequest>, mut seen: ResMut<Seen>| seen.0 = r.frames).in_set(crate::frame_pace::ApplyFramePace));
+        app.update();
+        app.world_mut().resource_mut::<DlssgFrames>().0 = 2;
+        app.update();
+        assert_eq!(app.world().resource::<Seen>().0, 2, "the frame pacing sees this frame's request");
     }
 
     #[test]

@@ -88,6 +88,7 @@ fn mark(
     player: Option<Res<Player>>,
     phys: Option<Res<PhysState>>,
     combat: Option<Res<Combat>>,
+    vats: Option<Res<crate::vats_mode::VatsMode>>,
     drawn: Res<ActorDrawDistance>,
     mut script: Option<ResMut<ScriptState>>,
     mut sim: ResMut<SimState>,
@@ -99,7 +100,8 @@ fn mark(
         return;
     }
     *poll = 0.0;
-    let aiming = *state.get() == PlayState::Playing && control.aiming && control.weapon_out && combat.is_some();
+    let classic_vats = vats.as_deref().is_some_and(crate::vats_mode::VatsMode::classic_holds_aim);
+    let aiming = *state.get() == PlayState::Playing && control.aiming && control.weapon_out && !control.cinematic && !classic_vats && combat.is_some();
     let mut now: Vec<(FormId, FormId, &'static str)> = Vec::new();
     if let (true, Some(player), Some(phys), Some(rt)) = (aiming, player, phys, script.as_deref_mut().and_then(|s| s.rt.as_mut())) {
         let feet = player.feet;
@@ -115,7 +117,7 @@ fn mark(
                         continue;
                     }
                     let fighting = g.awareness.get(r).and_then(|a| a.combat_target()).is_some_and(|(t, _)| t == FormId::PLAYER_REF);
-                    if fighting || g.would_attack(r, FormId::PLAYER_REF) {
+                    if fighting || g.would_attack_player_in_view(r) {
                         out.push((r, shader, "Spotter"));
                     }
                 }

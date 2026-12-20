@@ -13,7 +13,8 @@
 //!   level-design.md §3.1 "Data"].
 //! - **Membership**: room membership is not stored per object (level-design.md §3.1), so
 //!   a placed object's mesh belongs to every room whose box, grown by [`MARGIN`], its
-//!   bounds touch, and to the unbounded space when it touches none. A mesh is drawn when
+//!   bounds touch, and to the unbounded space when no one of those boxes holds it whole
+//!   (it touches none, or reaches out of them: #4485). A mesh is drawn when
 //!   one of its rooms is. Walls and floors on a room's edge belong to both sides. Only the
 //!   meshes of placed objects and items are culled: actors, the player's body, dropped
 //!   items, lights, particles and effects are always drawn (actors walk between rooms;
@@ -31,6 +32,11 @@
 //! - **The narrower frustum** is a screen rectangle: a portal's corners projected, their
 //!   bounding rectangle cut by the rectangle the room was seen through. A portal with a
 //!   corner behind the camera passes the whole rectangle on (the camera is in or near it).
+//! - **Overlapping rooms**: with the camera in the boxes of several rooms (boxes that
+//!   overlap, as REPCONN's basement hall 0008D54B and the catwalk 000CD148 above it do),
+//!   it is in all of them: each is seen whole and the portals of each are followed
+//!   [design, #6938: from the hall's box alone the catwalk's portals were never followed,
+//!   and the rooms past the catwalk showed the fog colour].
 //! - **No room**: with the camera in no room (outside the boxes, in a cell without rooms,
 //!   or with no player camera), everything is drawn: never the void.
 //! - **Occlusion planes** (§3.2, `occlusion.rs`), in interiors (outdoors only with
@@ -40,9 +46,12 @@
 //!   bounds (which references are multibounds in New Vegas is open, §13).
 //!
 //! A culled mesh is moved to render layer [`CULL_LAYER`], which no camera or light sees;
-//! the meshes this module hides are marked [`RoomHidden`] and given back the default
-//! layer when their room is in view again (placed objects' meshes have no layers of
-//! their own). `--no-room-culling` turns rooms and portals off, `--no-occlusion-planes`
+//! the meshes this module hides are marked [`RoomHidden`] with the layers they had and get
+//! them back when their room is in view again: none for a placed object's mesh (it has no
+//! layers of its own), its place's twin layers in a seamless doors place of slot B or C
+//! (`place_layers.rs`). Only the current place is culled: a staged place's meshes get no
+//! rooms, and a crossing gives every hidden mesh back and reads the new place's rooms
+//! [design, #5771]. `--no-room-culling` turns rooms and portals off, `--no-occlusion-planes`
 //! the planes; the test aids
 //! `NVF_PLAY_TEST_ROOM_CULLING_CYCLE=<seconds>` turns it off and on again every that many
 //! seconds of real time (`rooms: culling off|on (test aid)`), and
@@ -50,8 +59,9 @@
 //! off|on (test aid)`), to compare frame times in one run.
 //!
 //! Logged: `rooms: <cell>: <n> rooms, <p> portals` when an interior with rooms loads, and
-//! `rooms: <cell>: camera in room <id>, <v> of <n> rooms in view, <h> meshes hidden`
-//! when that changes (at most a line a second), and at the exit
+//! `rooms: <cell>: camera in room <id>, <v> of <n> rooms in view, <h> meshes hidden` (and
+//! `, camera also in room <id>[, <id>…]` when the camera is in overlapping rooms) when that
+//! changes (at most a line a second), and at the exit
 //! `rooms summary: …` with the frames culled and the most meshes hidden. For the planes:
 //! `occlusion: <cell>: <n> planes` when an interior with planes loads, `occlusion: <n>
 //! planes in the loaded cells` outdoors when that changes, `occlusion: <n> planes in
@@ -60,6 +70,7 @@
 
 use crate::draw_distance::DrawClass;
 use crate::occlusion::{Plane, Shadow};
+use crate::place_layers::{self, PlaceLayered, PlaceRoot, PlaceSlots, Slot};
 use crate::world::{bevy_to_game, Streamer, WorldData};
 use bevy::camera::primitives::Aabb;
 use bevy::camera::visibility::RenderLayers;
@@ -151,9 +162,10 @@ pub struct Rooms {
     pub links: Vec<[usize; 2]>,
     /// The spaces in view this frame (`None` in it: the unbounded space); `None`: all.
     pub visible: Option<HashSet<Space>>,
+    /// The first room whose box holds the camera (others may too: module notes).
     pub camera_room: Option<usize>,
     last_log: f32,
-    logged: Option<(Option<usize>, usize, usize)>,
+    logged: Option<(Vec<usize>, usize, usize)>,
     pub frames_culled: u64,
     pub most_hidden: usize,
     /// `--no-occlusion-planes`.
@@ -178,9 +190,46 @@ pub struct Rooms {
     pub most_portals_blocked: usize,
 }
 
-/// The spaces a mesh belongs to ([`MARGIN`]); an empty list is the unbounded space.
+impl Rooms {
+    /// Forget the rooms, portals and planes read (another interior, or a seamless door
+    /// crossing).
+    fn forget(&mut self) {
+        self.rooms.clear();
+        self.portals.clear();
+        self.links.clear();
+        self.planes.clear();
+        self.plane_cells.clear();
+        self.plane_grid.clear();
+        self.visible = None;
+        self.logged = None;
+        self.planes_logged = None;
+    }
+}
+
+/// The spaces a mesh belongs to ([`MARGIN`]): the rooms it touches, and whether it is also
+/// in the unbounded space (it touches none, or it reaches out of every room it touches).
 #[derive(Component, Debug, Clone, Default)]
-pub struct InRooms(pub Vec<usize>);
+pub struct InRooms(pub Vec<usize>, pub bool);
+
+impl InRooms {
+    /// The spaces of a mesh with game-space bounds `min`–`max` among `rooms`. A mesh is in
+    /// the unbounded space too when no one room's grown box holds it whole [design, #4485:
+    /// past a doorway into the unbounded space (HELIOS One's tower, 0017B450; REPCONN's
+    /// basement), corridor pieces that also reach a corner of a neighbouring room's box
+    /// were that room's only, and were hidden while seen through the doorway, the fog
+    /// showing where the corridor should be].
+    pub fn of(rooms: &[RoomBox], min: Vec3, max: Vec3) -> InRooms {
+        let touched: Vec<usize> = rooms.iter().enumerate().filter(|(_, r)| r.touches(min, max, MARGIN)).map(|(i, _)| i).collect();
+        let corners = (0..8).map(|i| Vec3::new(if i & 1 == 0 { min.x } else { max.x }, if i & 2 == 0 { min.y } else { max.y }, if i & 4 == 0 { min.z } else { max.z }));
+        let held = touched.iter().any(|&i| corners.clone().all(|c| rooms[i].contains(c, MARGIN)));
+        InRooms(touched, !held)
+    }
+
+    /// Whether the mesh is in one of the spaces `visible` holds (`None`: the unbounded).
+    pub fn seen_in(&self, visible: &HashSet<Option<usize>>) -> bool {
+        (self.1 && visible.contains(&None)) || self.0.iter().any(|i| visible.contains(&Some(*i)))
+    }
+}
 
 /// A mesh's bounds in game space (axis-aligned), kept up as it moves.
 #[derive(Component, Debug, Clone, Copy)]
@@ -190,9 +239,10 @@ pub struct GameBounds(pub Vec3, pub Vec3);
 #[derive(Component)]
 pub struct Unroomed;
 
-/// A mesh this module moved to [`CULL_LAYER`].
+/// A mesh this module moved to [`CULL_LAYER`], with the layers it had (`None`: none of its
+/// own), which it gets back when shown.
 #[derive(Component)]
-pub struct RoomHidden;
+pub struct RoomHidden(pub Option<RenderLayers>);
 
 pub struct RoomsPlugin {
     pub off: bool,
@@ -221,7 +271,7 @@ impl Plugin for RoomsPlugin {
         if self.planes_outdoors && !self.planes_off {
             info!("occlusion: --occlusion-planes-outdoors: the planes of exterior cells hide meshes too");
         }
-        app.insert_resource(Rooms { off: self.off, cycle, planes_off: self.planes_off, planes_outdoors: self.planes_outdoors, planes_cycle, ..default() }).add_systems(Update, (load, assign, cull).chain().after(crate::draw_distance::apply_ranges)).add_systems(Last, report);
+        app.insert_resource(Rooms { off: self.off, cycle, planes_off: self.planes_off, planes_outdoors: self.planes_outdoors, planes_cycle, ..default() }).add_systems(Update, (swapped, load, assign, cull).chain().after(crate::draw_distance::apply_ranges)).add_systems(Last, report);
     }
 }
 
@@ -310,15 +360,7 @@ fn load(mut rooms: ResMut<Rooms>, streamer: Option<Res<Streamer>>, world: Option
     let interior = streamer.as_ref().and_then(|s| s.interior);
     if rooms.cell != interior {
         rooms.cell = interior;
-        rooms.rooms.clear();
-        rooms.portals.clear();
-        rooms.links.clear();
-        rooms.planes.clear();
-        rooms.plane_cells.clear();
-        rooms.plane_grid.clear();
-        rooms.visible = None;
-        rooms.logged = None;
-        rooms.planes_logged = None;
+        rooms.forget();
         if let (Some(cell), Some(world)) = (interior, world.as_ref()) {
             let (r, p, l) = read(world, cell);
             if !r.is_empty() {
@@ -359,25 +401,72 @@ fn load(mut rooms: ResMut<Rooms>, streamer: Option<Res<Streamer>>, world: Option
     rooms.plane_grid = grid;
 }
 
-/// Give new meshes of placed objects and items their rooms.
+/// Give new meshes of placed objects and items in the current place their rooms (a seamless
+/// door's staged place is not culled; `place_layers::in_current`).
 #[allow(clippy::type_complexity)]
 fn assign(
     mut commands: Commands,
     rooms: Res<Rooms>,
-    new: Query<(Entity, &DrawClass, &GlobalTransform, &Aabb), (With<RefVisual>, Without<InRooms>, Without<Unroomed>)>,
+    slots: Option<Res<PlaceSlots>>,
+    (parents, roots): (Query<&ChildOf>, Query<&PlaceRoot>),
+    new: Query<(Entity, &DrawClass, &GlobalTransform, &Aabb, Option<&PlaceLayered>), (With<RefVisual>, Without<InRooms>, Without<Unroomed>)>,
 ) {
     if rooms.rooms.is_empty() && rooms.planes.is_empty() {
         return;
     }
-    for (e, class, gt, aabb) in &new {
+    let slots = slots.as_deref().copied().unwrap_or_default();
+    for (e, class, gt, aabb, placed) in &new {
         if !matches!(class, DrawClass::Object | DrawClass::Item) {
             commands.entity(e).insert(Unroomed);
             continue;
         }
+        if !place_layers::in_current(e, placed, &slots, &parents, &roots) {
+            continue;
+        }
         let (min, max) = game_bounds(gt, aabb);
-        let in_rooms: Vec<usize> = rooms.rooms.iter().enumerate().filter(|(_, r)| r.touches(min, max, MARGIN)).map(|(i, _)| i).collect();
-        commands.entity(e).insert((InRooms(in_rooms), GameBounds(min, max)));
+        commands.entity(e).insert((InRooms::of(&rooms.rooms, min, max), GameBounds(min, max)));
     }
+}
+
+/// After a seamless door crossing (`nvf_play::seamless::PlaceSwap`) the current place is
+/// another. Seen here as a change of the current slot ([`PlaceSlots`]): every crossing
+/// changes it (two live places never share a slot), the render side writes it in the system
+/// that trades the world roots and the streamers, so nothing here runs ahead of them, and it
+/// needs no play mode. The place left is culled no more: its hidden meshes get their layers
+/// back and lose their rooms (the left interior's), and the new place's rooms are read
+/// ([`load`]) and given ([`assign`]) anew [design, #5771].
+fn swapped(
+    mut commands: Commands,
+    mut rooms: ResMut<Rooms>,
+    slots: Option<Res<PlaceSlots>>,
+    mut seen: Local<Option<Slot>>,
+    hidden: Query<(Entity, &RoomHidden, Option<&PlaceLayered>)>,
+    roomed: Query<Entity, With<InRooms>>,
+) {
+    let Some(current) = slots.map(|s| s.current) else { return };
+    if seen.replace(current).is_none_or(|was| was == current) {
+        return;
+    }
+    for (e, h, placed) in &hidden {
+        unhide(&mut commands, e, h, placed);
+    }
+    for e in &roomed {
+        commands.entity(e).try_remove::<(InRooms, GameBounds)>();
+    }
+    rooms.forget();
+    rooms.cell = None;
+    rooms.camera_room = None;
+    rooms.hidden_now = 0;
+}
+
+/// Give a mesh this module hid its layers back, as its place's slot wants them now
+/// (`place_layers::restored`).
+fn unhide(commands: &mut Commands, e: Entity, hidden: &RoomHidden, placed: Option<&PlaceLayered>) {
+    let mut c = commands.entity(e);
+    match place_layers::restored(placed, hidden.0.as_ref()) {
+        Some(layers) => c.try_insert(layers).try_remove::<RoomHidden>(),
+        None => c.try_remove::<(RenderLayers, RoomHidden)>(),
+    };
 }
 
 /// A mesh's bounds in game space (axis-aligned).
@@ -434,13 +523,14 @@ fn portal_rect(corners: &[Vec3], clip_from_game: &Mat4) -> Option<Rect2> {
     }
 }
 
-/// The spaces seen from `start` through the portals and linked rooms (module notes); a
-/// portal wholly in one of the planes' `shadows` is not followed (counted in `blocked`).
-pub fn visible_spaces(portals: &[Portal], links: &[[usize; 2]], start: Space, clip_from_game: &Mat4, shadows: &[Shadow], blocked: &mut usize) -> HashSet<Space> {
+/// The spaces seen from the `starts` (the spaces the camera is in, each seen whole)
+/// through the portals and linked rooms (module notes); a portal wholly in one of the
+/// planes' `shadows` is not followed (counted in `blocked`).
+pub fn visible_spaces(portals: &[Portal], links: &[[usize; 2]], starts: &[Space], clip_from_game: &Mat4, shadows: &[Shadow], blocked: &mut usize) -> HashSet<Space> {
     let hidden: Vec<bool> = portals.iter().map(|p| shadows.iter().any(|s| s.hides_points(&p.corners))).collect();
     *blocked = hidden.iter().filter(|h| **h).count();
-    let mut seen: HashMap<Space, Rect2> = HashMap::from([(start, FULL)]);
-    let mut queue: VecDeque<(Space, Rect2)> = VecDeque::from([(start, FULL)]);
+    let mut seen: HashMap<Space, Rect2> = starts.iter().map(|s| (*s, FULL)).collect();
+    let mut queue: VecDeque<(Space, Rect2)> = seen.iter().map(|(s, r)| (*s, *r)).collect();
     let mut steps = 0;
     while let Some((space, rect)) = queue.pop_front() {
         steps += 1;
@@ -496,7 +586,7 @@ fn cull(
     time: Res<Time<Real>>,
     mut rooms: ResMut<Rooms>,
     camera: Query<(&Camera, &GlobalTransform), With<nvf_play::PlayerCamera>>,
-    mut meshes: Query<(Entity, &InRooms, &mut GameBounds, Ref<GlobalTransform>, &Aabb, Has<RoomHidden>, Option<&RenderLayers>)>,
+    mut meshes: Query<(Entity, &mut InRooms, &mut GameBounds, Ref<GlobalTransform>, &Aabb, Option<&RoomHidden>, Option<&RenderLayers>, Option<&PlaceLayered>)>,
 ) {
     let rooms = &mut *rooms;
     if rooms.rooms.is_empty() && rooms.planes.is_empty() && rooms.hidden_now == 0 {
@@ -524,28 +614,34 @@ fn cull(
         Some(eye) if !rooms.planes_off && !rooms.planes_cycled_off => rooms.planes.iter().filter_map(|p| p.shadow_from(eye)).collect(),
         _ => Vec::new(),
     };
-    let start = eye.and_then(|p| rooms.rooms.iter().position(|r| r.contains(p, 0.0)));
+    // Every room whose box holds the eye: boxes may overlap (module notes).
+    let starts: Vec<usize> = eye.map(|p| rooms.rooms.iter().enumerate().filter(|(_, r)| r.contains(p, 0.0)).map(|(i, _)| i).collect()).unwrap_or_default();
+    let start = starts.first().copied();
     let mut blocked = 0;
     let visible = match (rooms.off || rooms.cycled_off, cam, start) {
-        (false, Some((c, gt)), Some(start)) => {
+        (false, Some((c, gt)), Some(_)) => {
             // Game space → Bevy world space is the world root's rotation (world.rs
             // `game_to_bevy`; an interior's cell entity sits at the origin).
             let bevy_from_game = crate::world::game_to_bevy().to_matrix();
             let clip_from_game = c.clip_from_view() * gt.to_matrix().inverse() * bevy_from_game;
-            Some(visible_spaces(&rooms.portals, &rooms.links, Some(start), &clip_from_game, &shadows, &mut blocked))
+            let spaces: Vec<Space> = starts.iter().map(|i| Some(*i)).collect();
+            Some(visible_spaces(&rooms.portals, &rooms.links, &spaces, &clip_from_game, &shadows, &mut blocked))
         }
         _ => None,
     };
     let mut hidden = 0usize;
     let mut by_planes = 0usize;
     let mut total = 0usize;
-    for (e, in_rooms, mut bounds, gt, aabb, was_hidden, layers) in &mut meshes {
+    for (e, mut in_rooms, mut bounds, gt, aabb, was_hidden, layers, placed) in &mut meshes {
         total += 1;
         if gt.is_changed() {
             let (min, max) = game_bounds(&gt, aabb);
             *bounds = GameBounds(min, max);
+            if !rooms.rooms.is_empty() {
+                *in_rooms = InRooms::of(&rooms.rooms, min, max);
+            }
         }
-        let in_view = visible.as_ref().is_none_or(|v| if in_rooms.0.is_empty() { v.contains(&None) } else { in_rooms.0.iter().any(|i| v.contains(&Some(*i))) });
+        let in_view = visible.as_ref().is_none_or(|v| in_rooms.seen_in(v));
         let behind_plane = in_view && shadows.iter().any(|s| s.hides_box(bounds.0, bounds.1));
         let show = in_view && !behind_plane;
         if !show {
@@ -555,12 +651,11 @@ fn cull(
             by_planes += 1;
         }
         match (show, was_hidden) {
-            (false, false) if layers.is_none() => {
-                commands.entity(e).insert((RenderLayers::layer(CULL_LAYER), RoomHidden));
+            // Only a mesh with no layers of its own (its place's twin of the world's layer aside).
+            (false, None) if place_layers::plain(placed, layers) => {
+                commands.entity(e).insert((RenderLayers::layer(CULL_LAYER), RoomHidden(layers.cloned())));
             }
-            (true, true) => {
-                commands.entity(e).remove::<(RenderLayers, RoomHidden)>();
-            }
+            (true, Some(h)) => unhide(&mut commands, e, h, placed),
             _ => {}
         }
     }
@@ -585,19 +680,24 @@ fn cull(
         rooms.visible = visible;
         return;
     }
-    let state = (start, visible.as_ref().map_or(rooms.rooms.len() + 1, |v| v.len()), hidden);
-    if rooms.logged != Some(state) && now - rooms.last_log >= 1.0 {
+    let state = (starts.clone(), visible.as_ref().map_or(rooms.rooms.len() + 1, |v| v.len()), hidden);
+    if rooms.logged.as_ref() != Some(&state) && now - rooms.last_log >= 1.0 {
         rooms.logged = Some(state);
         rooms.last_log = now;
         let cell = rooms.cell.unwrap_or(0);
         match (visible.as_ref(), start) {
-            (Some(v), Some(s)) => info!(
-                "rooms: {cell:08X}: camera in room {:08X}, {} of {} rooms in view{}, {hidden} meshes hidden",
-                rooms.rooms[s].id,
-                v.iter().filter(|x| x.is_some()).count(),
-                rooms.rooms.len(),
-                if v.contains(&None) { " and the unbounded space" } else { "" }
-            ),
+            (Some(v), Some(s)) => {
+                let also: Vec<String> = starts[1..].iter().map(|i| format!("{:08X}", rooms.rooms[*i].id)).collect();
+                info!(
+                    "rooms: {cell:08X}: camera in room {:08X}, {} of {} rooms in view{}, {hidden} meshes hidden{}{}",
+                    rooms.rooms[s].id,
+                    v.iter().filter(|x| x.is_some()).count(),
+                    rooms.rooms.len(),
+                    if v.contains(&None) { " and the unbounded space" } else { "" },
+                    if also.is_empty() { "" } else { ", camera also in room " },
+                    also.join(", ")
+                )
+            }
             _ => info!("rooms: {cell:08X}: camera in no room, every room drawn"),
         }
     }
@@ -663,12 +763,12 @@ mod tests {
         // behind the camera's back, far off; room 3 behind room 1's far portal.
         let p = |id, x: f32, a, b| Portal { id, corners: portal_corners(Vec3::new(x, 0.0, 0.0), Mat3::IDENTITY, Vec3::new(0.5, 50.0, 50.0)), rooms: [a, b] };
         let portals = vec![p(10, 200.0, Some(0), Some(1)), p(11, -300.0, Some(0), Some(2)), p(12, 600.0, Some(1), Some(3)), p(13, 900.0, Some(3), None)];
-        let v = visible_spaces(&portals, &[], Some(0), &camera(), &[], &mut 0);
+        let v = visible_spaces(&portals, &[], &[Some(0)], &camera(), &[], &mut 0);
         assert!(v.contains(&Some(0)) && v.contains(&Some(1)) && v.contains(&Some(3)) && v.contains(&None));
         assert!(!v.contains(&Some(2)), "the room behind the camera is not seen");
         // A portal off to the side, outside the first portal's rectangle, is not followed.
         let side = vec![p(10, 200.0, Some(0), Some(1)), Portal { id: 14, corners: portal_corners(Vec3::new(600.0, 2000.0, 0.0), Mat3::IDENTITY, Vec3::new(0.5, 50.0, 50.0)), rooms: [Some(1), Some(4)] }];
-        let v = visible_spaces(&side, &[], Some(0), &camera(), &[], &mut 0);
+        let v = visible_spaces(&side, &[], &[Some(0)], &camera(), &[], &mut 0);
         assert!(v.contains(&Some(1)) && !v.contains(&Some(4)));
     }
 
@@ -680,13 +780,26 @@ mod tests {
     fn linked_rooms_are_seen_together() {
         let p = |id, x: f32, a, b| Portal { id, corners: portal_corners(Vec3::new(x, 0.0, 0.0), Mat3::IDENTITY, Vec3::new(0.5, 50.0, 50.0)), rooms: [a, b] };
         let portals = vec![p(10, -300.0, Some(0), Some(4)), p(11, 600.0, Some(1), Some(2))];
-        let v = visible_spaces(&portals, &[[0, 1], [1, 3]], Some(0), &camera(), &[], &mut 0);
+        let v = visible_spaces(&portals, &[[0, 1], [1, 3]], &[Some(0)], &camera(), &[], &mut 0);
         assert!(v.contains(&Some(1)) && v.contains(&Some(3)), "linked rooms: {v:?}");
         assert!(v.contains(&Some(2)), "through the linked room's portal: {v:?}");
         assert!(!v.contains(&Some(4)), "the portal behind the camera");
         // Without links only the camera's room.
-        let v = visible_spaces(&portals, &[], Some(0), &camera(), &[], &mut 0);
+        let v = visible_spaces(&portals, &[], &[Some(0)], &camera(), &[], &mut 0);
         assert_eq!(v, HashSet::from([Some(0)]));
+    }
+
+    /// REPCONN's basement (#6938): the camera stands where the hall's box (0) and the
+    /// catwalk's (1) overlap. The hall has a portal only behind the camera; the catwalk one
+    /// ahead to room 2. From both starts the room past the catwalk is seen.
+    #[test]
+    fn a_camera_in_overlapping_rooms_follows_the_portals_of_each() {
+        let p = |id, x: f32, a, b| Portal { id, corners: portal_corners(Vec3::new(x, 0.0, 0.0), Mat3::IDENTITY, Vec3::new(0.5, 50.0, 50.0)), rooms: [a, b] };
+        let portals = vec![p(10, -300.0, Some(0), None), p(11, 400.0, Some(1), Some(2))];
+        let v = visible_spaces(&portals, &[], &[Some(0)], &camera(), &[], &mut 0);
+        assert_eq!(v, HashSet::from([Some(0)]), "from the hall's box alone");
+        let v = visible_spaces(&portals, &[], &[Some(0), Some(1)], &camera(), &[], &mut 0);
+        assert_eq!(v, HashSet::from([Some(0), Some(1), Some(2)]));
     }
 
     #[test]
@@ -705,7 +818,7 @@ mod tests {
         let wall = Plane::new(1, Vec3::new(400.0, 0.0, 0.0), Mat3::IDENTITY, Vec3::new(0.5, 200.0, 200.0));
         let shadows: Vec<Shadow> = wall.shadow_from(Vec3::ZERO).into_iter().collect();
         let mut blocked = 0;
-        let v = visible_spaces(&portals, &[], Some(0), &camera(), &shadows, &mut blocked);
+        let v = visible_spaces(&portals, &[], &[Some(0)], &camera(), &shadows, &mut blocked);
         assert!(v.contains(&Some(1)) && !v.contains(&Some(3)));
         assert_eq!(blocked, 1);
     }
@@ -716,5 +829,109 @@ mod tests {
         assert_eq!(portal_rect(&corners, &camera()), Some(FULL));
         let behind: Vec<Vec3> = corners.iter().map(|c| Vec3::new(-100.0 - c.x.abs(), c.y, c.z)).collect();
         assert_eq!(portal_rect(&behind, &camera()), None);
+    }
+    #[test]
+    fn a_mesh_reaching_out_of_its_rooms_is_in_the_unbounded_space_too() {
+        let room = RoomBox { id: 1, center: Vec3::ZERO, rot: Mat3::IDENTITY, half: Vec3::splat(100.0) };
+        // Inside the room: the room's only.
+        let inside = InRooms::of(&[room], Vec3::splat(-50.0), Vec3::splat(50.0));
+        assert_eq!((inside.0.as_slice(), inside.1), (&[0usize][..], false));
+        // Touching the room's corner, most of it out past a doorway (#4485): both.
+        let out = InRooms::of(&[room], Vec3::new(110.0, -50.0, -50.0), Vec3::new(600.0, 50.0, 50.0));
+        assert_eq!((out.0.as_slice(), out.1), (&[0usize][..], true));
+        let mut v = HashSet::new();
+        v.insert(None);
+        assert!(out.seen_in(&v) && !inside.seen_in(&v), "seen through a portal to the unbounded space");
+        // Touching no room: the unbounded space's only.
+        let far = InRooms::of(&[room], Vec3::splat(500.0), Vec3::splat(600.0));
+        assert!(far.0.is_empty() && far.1);
+    }
+
+    /// A seamless door crossing (#5771) gives the place left every mesh the rooms hid, on its
+    /// slot's layers, and drops their rooms and the interior's, so the new place is read anew.
+    #[test]
+    fn a_crossing_gives_back_what_rooms_hid_and_reads_the_new_place() {
+        let mut world = World::new();
+        world.insert_resource(Rooms { cell: Some(0x42), rooms: vec![room(1, [0.0; 3], [100.0; 3])], hidden_now: 2, ..default() });
+        world.insert_resource(PlaceSlots { current: Slot::B, staged: Some(Slot::A) });
+        let mut schedule = Schedule::default();
+        schedule.add_systems(swapped);
+        let hidden = |world: &mut World, before: Option<RenderLayers>, placed: Option<PlaceLayered>| {
+            let mut e = world.spawn((RenderLayers::layer(CULL_LAYER), RoomHidden(before), InRooms(vec![0], false), GameBounds(Vec3::ZERO, Vec3::ONE)));
+            if let Some(p) = placed {
+                e.insert(p);
+            }
+            e.id()
+        };
+        let twin = hidden(&mut world, Some(RenderLayers::layer(5)), Some(PlaceLayered(Slot::B)));
+        let plain = hidden(&mut world, None, None);
+        schedule.run(&mut world);
+        assert!(world.get::<RoomHidden>(twin).is_some(), "no crossing yet");
+        world.insert_resource(PlaceSlots { current: Slot::A, staged: Some(Slot::B) });
+        schedule.run(&mut world);
+        assert_eq!(world.get::<RenderLayers>(twin), Some(&RenderLayers::layer(5)));
+        assert_eq!(world.get::<RenderLayers>(plain), None);
+        for e in [twin, plain] {
+            assert!(world.get::<RoomHidden>(e).is_none() && world.get::<InRooms>(e).is_none() && world.get::<GameBounds>(e).is_none());
+        }
+        let rooms = world.resource::<Rooms>();
+        assert!(rooms.cell.is_none() && rooms.rooms.is_empty() && rooms.hidden_now == 0);
+    }
+
+    /// Regression test: interior meshes spawn with `Aabb` already present while `GlobalTransform`
+    /// is still `IDENTITY` until `TransformSystems::Propagate` runs in `PostUpdate`. `assign`
+    /// initially classifies them at `(0,0,0)` (unbounded); once `GlobalTransform` propagates into
+    /// their actual room on the next frame, `cull` must recompute `InRooms` instead of hiding the
+    /// entire interior into a void.
+    #[test]
+    fn cull_recomputes_in_rooms_after_initial_global_transform_propagation() {
+        let mut world = World::new();
+        world.insert_resource(Time::<Real>::default());
+        // Room centered far from origin, at game-space (3500, 4200, 1200).
+        let room_center = [3500.0, 4200.0, 1200.0];
+        world.insert_resource(Rooms {
+            cell: Some(0x0602_798D),
+            rooms: vec![room(1, room_center, [500.0, 500.0, 300.0])],
+            ..default()
+        });
+        // Active camera standing inside room 0 (converted to Bevy space: (x, z, -y)).
+        let cam_bevy = Vec3::new(3500.0, 1200.0, -4200.0);
+        world.spawn((
+            nvf_play::PlayerCamera,
+            Camera::default(),
+            GlobalTransform::from_translation(cam_bevy),
+        ));
+        // Mesh spawned at (0,0,0) GlobalTransform::IDENTITY (pre-propagation), like `world.rs`.
+        let mesh = world
+            .spawn((
+                nvf_play::RefVisual(0x1234),
+                DrawClass::Object,
+                GlobalTransform::IDENTITY,
+                Aabb::from_min_max(Vec3::splat(-20.0), Vec3::splat(20.0)),
+            ))
+            .id();
+
+        let mut schedule = Schedule::default();
+        schedule.add_systems((assign, cull).chain());
+
+        // Frame 1: `assign` sees IDENTITY -> classifies mesh as unbounded ([], true).
+        schedule.run(&mut world);
+        let assigned = world.get::<InRooms>(mesh).expect("assign inserted InRooms");
+        assert!(assigned.0.is_empty() && assigned.1, "initially unbounded at IDENTITY");
+
+        // PostUpdate propagates GlobalTransform to the mesh's real room-0 Bevy position.
+        *world.get_mut::<GlobalTransform>(mesh).unwrap() =
+            GlobalTransform::from_translation(Vec3::new(3520.0, 1180.0, -4210.0));
+
+        // Frame 2: `cull` sees `gt.is_changed()`, recomputes `InRooms` -> mesh is in room 0 and visible!
+        schedule.run(&mut world);
+        let updated = world.get::<InRooms>(mesh).unwrap();
+        assert_eq!(updated.0, vec![0], "mesh must be reassigned to room 0 after propagation");
+        assert!(!updated.1, "mesh fully inside room 0 is no longer unbounded");
+        assert!(
+            world.get::<RoomHidden>(mesh).is_none(),
+            "mesh inside camera's room must not be culled"
+        );
+        assert_eq!(world.resource::<Rooms>().hidden_now, 0);
     }
 }

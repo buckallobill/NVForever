@@ -5,6 +5,7 @@ the shapes described in docs/spec-notes/script-functions.md. Run from the repo r
 
     python3 -m unittest discover -s tools/capture/tests -v
 """
+import json
 import os
 import struct
 import sys
@@ -178,6 +179,28 @@ class Bytecode(unittest.TestCase):
         self.assertEqual(sf.source_lines(src), ["scn Foo", "Begin GameMode", "Disable", "End"])
 
 
+class HorseMetadata(unittest.TestCase):
+
+    def test_drivables_horse_metadata_survives_generation_without_plugin_data(self):
+        with tempfile.TemporaryDirectory() as directory:
+            scan = sf.scan_masters(directory, sf.canonical_map([], {}))
+        generated = {row["name"]: row for row in sf.build([], scan, {}, {})["functions"]}
+        schema = os.path.join(CAPTURE_DIR, "..", "..", "schemas", "script", "functions.json")
+        with open(schema, encoding="utf-8") as inp:
+            committed = {row["name"]: row for row in json.load(inp)["functions"]}
+        self.assertEqual(len(sf.DRIVABLES_HORSES), 12)
+        for name, opcode, returns, _, params, condition_types in sf.DRIVABLES_HORSES:
+            with self.subTest(name=name):
+                self.assertEqual(generated[name], committed[name])
+                self.assertEqual(generated[name]["opcodes"], [f"0x{opcode:04X}"])
+                self.assertEqual(generated[name]["returns"]["type"], returns)
+                self.assertEqual(generated[name].get("native_decode_deferred", False), bool(params))
+                self.assertEqual(generated[name].get("xedit_param_types"), condition_types)
+                self.assertEqual(generated[name].get("condition_index"),
+                                 opcode - 0x1000 if condition_types is not None else None)
+
+
+
 class EndToEnd(unittest.TestCase):
     def test_scan_and_build(self):
         src = ("scn TestScript\nshort b\nBegin OnActivate\n"
@@ -215,8 +238,59 @@ class EndToEnd(unittest.TestCase):
         mystery = by_name["MysteryCall"]
         self.assertEqual(mystery["origin"], "observed-only")
         self.assertEqual(mystery["opcodes"], ["0x1200"])
+        for name, opcode, params in (
+            ("IsDrivable", 0x4300, []),
+            ("CanUseVehicle", 0x430B, ["ptActor"]),
+            ("DrvGetVehicleUseFailure", 0x430C, ["ptActor"]),
+        ):
+            row = by_name[name]
+            self.assertEqual(row["family"], "extender")
+            self.assertEqual(row["observed_native_opcode"], f"0x{opcode:04X}")
+            self.assertNotIn("opcodes", row)
+            self.assertEqual(row["condition_index"], opcode - 0x1000)
+            self.assertEqual(row["xedit_param_types"], params)
+            self.assertEqual([p["kind"] for p in row.get("params", [])], ["reference"] if params else [])
         self.assertEqual(doc["anomalies"], [])
         self.assertIn("| ref.[FrobWidget]", sf.render_md(doc))
+
+        skip = by_name["SkipAnim"]
+        self.assertEqual(skip["family"], "vanilla")
+        self.assertEqual(skip["origin"], "GECK1")
+        self.assertEqual(skip["calling_reference"], "ref")
+        self.assertEqual(skip["returns"], {"type": "void", "name": None})
+        self.assertEqual(skip["wiki"], "https://geckwiki.com/index.php?title=SkipAnim")
+        self.assertNotIn("opcodes", skip)
+
+    def test_drivables_lifecycle_survives_generation_without_plugin_data(self):
+        with tempfile.TemporaryDirectory() as directory:
+            scan = sf.scan_masters(directory, sf.canonical_map([], {}))
+        generated = {row["name"]: row for row in sf.build([], scan, {}, {})["functions"]}
+        catalogue = os.path.join(CAPTURE_DIR, "..", "..", "schemas", "script", "functions.json")
+        with open(catalogue, encoding="utf-8") as inp:
+            committed = {row["name"]: row for row in json.load(inp)["functions"]}
+        self.assertEqual(len(sf.DRIVABLES_LIFECYCLE), 13)
+        for name, opcode, returns, _ in sf.DRIVABLES_LIFECYCLE:
+            with self.subTest(name=name):
+                self.assertEqual(generated[name], committed[name])
+                self.assertEqual(generated[name]["opcodes"], [f"0x{opcode:04X}"])
+                self.assertEqual(generated[name]["returns"]["type"], returns)
+                self.assertNotIn("condition_index", generated[name])
+
+    def test_drivables_status_survives_generation_without_plugin_data(self):
+        with tempfile.TemporaryDirectory() as directory:
+            scan = sf.scan_masters(directory, sf.canonical_map([], {}))
+        generated = {row["name"]: row for row in sf.build([], scan, {}, {})["functions"]}
+        schema = os.path.join(CAPTURE_DIR, "..", "..", "schemas", "script", "functions.json")
+        with open(schema, encoding="utf-8") as inp:
+            committed = {row["name"]: row for row in json.load(inp)["functions"]}
+        self.assertEqual(len(sf.DRIVABLES_STATUS), 20)
+        for name, opcode, returns, _, condition, _ in sf.DRIVABLES_STATUS:
+            with self.subTest(name=name):
+                self.assertEqual(generated[name], committed[name])
+                self.assertEqual(generated[name]["opcodes"], [f"0x{opcode:04X}"])
+                self.assertEqual(generated[name]["returns"]["type"], returns)
+                self.assertEqual(generated[name].get("condition_index"),
+                                 opcode - 0x1000 if condition else None)
 
 
 if __name__ == "__main__":

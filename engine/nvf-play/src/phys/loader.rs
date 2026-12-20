@@ -60,6 +60,12 @@ impl Loader {
         Loader { manual: Some(Mutex::default()), ..Default::default() }
     }
 
+    /// Whether the thread stopped (tests).
+    #[cfg(test)]
+    pub fn is_dead(&self) -> bool {
+        self.dead
+    }
+
     /// The requested cells, in request order.
     pub fn pending(&self) -> impl Iterator<Item = PhysCell> + '_ {
         self.queue.iter().map(|p| p.cell)

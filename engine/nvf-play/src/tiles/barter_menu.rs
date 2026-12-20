@@ -49,15 +49,11 @@ const PATHS: Paths = Paths {
 pub const HAND_BUILT_KEYS: [&str; 16] = ["A", "X", "W", "S", "xup", "xdown", "xleft", "xright", "xbuttona", "xbuttonb", "xbuttonx", "xbuttonlb", "xbuttonrb", "xbuttonlt", "xbuttonrt", "xbuttonstart"];
 
 /// [design] A short or restructured file keeps the entire hand-built view.
+/// Category UI scripts may unload the filter arrows; their bindings still apply when authored.
 pub fn built(ui: &Ui) -> Tiled {
     let mut paths: Vec<String> = [BARTER_MENU, BACKGROUND, ICON, CARD, FLOW, FLOW_ICON, AMOUNT, CAPS, ACCEPT, EXIT].into_iter().chain(PURSES).chain(PATHS.titles).map(str::to_owned).collect();
     for button in [ACCEPT, EXIT] {
         paths.extend(["button_text", "PCShortcutLabel"].map(|t| format!("{button}/{t}")));
-    }
-    for side in ["BM_ContainerRect/BM_Container", "BM_ItemsRect/BM_Items"] {
-        for arrow in ["LeftFilterArrow", "RightFilterArrow"] {
-            paths.push(format!("{BARTER_MENU}/NOGLOW_BRANCH/{side}_{arrow}"));
-        }
     }
     for path in PATHS.lists {
         paths.push(path.into());
@@ -70,7 +66,9 @@ pub fn built(ui: &Ui) -> Tiled {
     for card in super::item_card::CARDS.iter().chain(&[super::item_card::EFFECTS]) {
         paths.extend(super::item_card::CARD_TEXTS.map(|t| format!("{CARD}/{card}/{t}")));
     }
-    item_menu::built(ui, &PATHS, paths, &[("text", PATHS.row_text), ("text", PRICE), ("image", MARK)])
+    item_menu::built(ui, paths, || {
+        super::list::template_has_first_kinds(ui, BARTER_MENU, PATHS.template, PATHS.row, &[(&["text"], PATHS.row_text), (&["text"], PRICE), (&["image", "rect"], MARK)])
+    })
 }
 
 pub fn is_barter(m: Option<&MenuModel>) -> bool {
@@ -139,19 +137,148 @@ pub struct BarterTiles {
     pub(super) view: MenuTiles,
     shown: Option<Snapshot>,
     last_focus: Option<Side>,
+    normal_quote: Option<crate::menu::model::Trade>,
 }
 
 impl Default for BarterTiles {
-    fn default() -> Self { Self { view: MenuTiles::new(&PATHS), shown: None, last_focus: None } }
+    fn default() -> Self { Self { view: MenuTiles::new(&PATHS), shown: None, last_focus: None, normal_quote: None } }
 }
 
 impl BarterTiles {
     pub fn menu(&self) -> Option<fnv_ui::TileId> { self.view.menu }
+    pub(crate) fn normal_text_scale(&self)->f32 {self.view.text_scale()}
+
+    #[cfg(test)]
+    pub(crate) fn normal_touch_value(&self,side:Side)->f64 {self.view.value(side)}
+
+    pub(crate) fn normal_touch_quantity(&self, ui: &Ui) -> bool {
+        super::menus::normal_touch_quantity_shown(ui)
+    }
+
+    /// The ordinary native list's painted/clipped hit data. Disabled-side focus
+    /// rectangles do not steal the row: the physical adapter already resolves a
+    /// cross-column row through pointer_candidates. No file traits are changed here.
+    pub(crate) fn normal_touch_hit(&self, ui: &Ui, m: &MenuModel, point: Vec2, window: Vec2)
+        -> Option<crate::menu::normal_touch::Hit> {
+        use crate::menu::{model::Command, normal_touch::{Hit, Source, Target}};
+        use fnv_ui::input::{hit_candidates, no_measure, top_hit};
+        if self.normal_quote.as_ref()!=m.trade.as_ref(){return None}
+        if m.quantity.is_some() {
+            return super::menus::normal_touch_quantity_hit(ui, point, window);
+        }
+        let at=super::input::to_menu_units(point,window,Vec2::splat(0.5));
+        let menu=self.menu()?;
+        let mut candidates=hit_candidates(ui,menu,&no_measure);
+        for c in &mut candidates {
+            match self.view.clicked(ui,c.under) {
+                Some(MenuTile::Focus(_))=>c.event=None,
+                Some(MenuTile::Row(..))=>c.event=Some(c.under),
+                _=>{}
+            }
+        }
+        if let Some(picked)=top_hit(ui,&candidates,at) {
+            if let Some(what)=self.view.clicked(ui,picked.tile) {
+                let (target,pane,key)=match what {
+                    MenuTile::Row(side,index)=>{
+                        let index=self.view.row_at(m,side,index)?;
+                        let shown=self.shown.as_ref()?;
+                        let painted=shown.common.lists[side as usize].rows.get(index)?;
+                        let now=m.list(side).rows.get(index)?;
+                        let price=now.price.map_or_else(||"--".into(),barter::price_text);
+                        if painted.text!=crate::menu::look::row_text(now)
+                            || shown.rows[side as usize].get(index)!=Some(&(price,now.bartered)) {return None}
+                        (Target::Row(side,index),Some(side),self.view.row_tile(side, index)?.tile)
+                    }
+                    MenuTile::Arrow(side,by)=>(Target::Command(Command::Category(side,by)),None,picked.tile),
+                    MenuTile::Title(side)=>(Target::CategoryHeader(side),None,picked.tile),
+                    MenuTile::Accept=>(Target::Command(Command::Accept),None,picked.tile),
+                    MenuTile::Exit=>(Target::Command(Command::Close),None,picked.tile),
+                    MenuTile::Focus(side)=>(Target::Pane(side),Some(side),picked.tile),
+                    _=>return None,
+                };
+                return Some(Hit {source:Source::Tile(menu,key),target,pane,row_step:0.0});
+            }
+        }
+        // Padded finger targets around category arrows and titles so small header
+        // arrows and labels are easy to tap or swipe without resizing the artwork.
+        const HEADER_PAD: f64 = 16.0;
+        for c in candidates.iter().rev() {
+            let r = c.region();
+            if r.width <= 0.0 || r.height <= 0.0 {
+                continue;
+            }
+            if at.0 < r.left - HEADER_PAD || at.0 >= r.left + r.width + HEADER_PAD
+                || at.1 < r.top - HEADER_PAD || at.1 >= r.top + r.height + HEADER_PAD {
+                continue;
+            }
+            match self.view.clicked(ui, c.under) {
+                Some(MenuTile::Arrow(side, by)) => {
+                    return Some(Hit {
+                        source: Source::Direct(menu, c.under),
+                        target: Target::Command(Command::Category(side, by)),
+                        pane: None,
+                        row_step: 0.0,
+                    });
+                }
+                Some(MenuTile::Title(side)) => {
+                    return Some(Hit {
+                        source: Source::Direct(menu, c.under),
+                        target: Target::CategoryHeader(side),
+                        pane: None,
+                        row_step: 0.0,
+                    });
+                }
+                _ => {}
+            }
+        }
+        // The ordinary inactive-column focus rectangle can also be empty.
+        // Its actual clipped area remains a browse pane, never an action.
+        let c=candidates.iter().rev().find(|c|{
+            let r=c.region();
+            r.width>0.0 && r.height>0.0 && at.0>=r.left && at.0<r.left+r.width
+                && at.1>=r.top && at.1<r.top+r.height
+                && matches!(self.view.clicked(ui,c.under),Some(MenuTile::Focus(_)))
+        })?;
+        let Some(MenuTile::Focus(side))=self.view.clicked(ui,c.under) else{return None};
+        Some(Hit {source:Source::Tile(menu,c.under),target:Target::Pane(side),pane:Some(side),row_step:0.0})
+    }
+
+    /// Scroll this exact native view, without changing focus or selected item.
+    pub(crate) fn normal_touch_scroll(&mut self, ui: &mut Ui, side: Side, pixels: f64, window: Vec2) {
+        let Some(list)=self.view.list_tile(ui,side) else{return};
+        let Some(delta)=ui.tile(list).get("_scroll_delta").map(Value::num).filter(|d|d.is_finite() && *d>0.0) else{return};
+        let a=super::input::to_menu_units(Vec2::ZERO,window,Vec2::splat(0.5));
+        let b=super::input::to_menu_units(Vec2::Y,window,Vec2::splat(0.5));
+        let value=self.view.value(side)+pixels*(b.1-a.1)/delta;
+        if value.is_finite() && self.view.scroll_to(side,value) {
+            self.view.rewrite(ui);
+            ui.update();
+        }
+    }
 
     fn close(&mut self) {
+        self.normal_quote = None;
         self.view.close();
         self.shown = None;
         self.last_focus = None;
+    }
+}
+
+fn write_row_amounts(ui: &mut Ui, s: &Snapshot, view: &item_menu::MenuTiles) {
+    for side in SIDES {
+        let i = side as usize;
+        for ((row, (price, bartered)), shown) in view.rows[i].iter().zip(s.rows[i].iter().skip(view.row_start(side))).zip(s.common.lists[i].rows.iter().skip(view.row_start(side))) {
+            if let Some(t) = super::list::child(ui, row.tile, PRICE) {
+                ui.set_trait(t, "string", Value::Str(price.clone()));
+            }
+            if let Some(t) = super::list::child(ui, row.tile, MARK) {
+                ui.set_trait(t, "visible", on(*bartered || shown.equipped));
+                if ui.tile(t).kind != "rect" {
+                    // [documented: barter-menu.md sections 1 and 3] Open for an offered item.
+                    ui.set_trait(t, "filename", Value::Str(if *bartered { "interface\\shared\\marker\\square.dds" } else { "interface\\shared\\marker\\square_filled.dds" }.into()));
+                }
+            }
+        }
     }
 }
 
@@ -162,17 +289,8 @@ fn write(ui: &mut Ui, s: &Snapshot, st: &mut BarterTiles) {
     for side in SIDES {
         let i = side as usize;
         set(ui, PURSES[i], "string", Value::Str(s.purses[i].clone()));
-        for ((row, (price, bartered)), shown) in st.view.rows[i].iter().zip(&s.rows[i]).zip(&s.common.lists[i].rows) {
-            if let Some(t) = super::list::child(ui, row.tile, PRICE) {
-                ui.set_trait(t, "string", Value::Str(price.clone()));
-            }
-            if let Some(t) = super::list::child(ui, row.tile, MARK) {
-                ui.set_trait(t, "visible", on(*bartered || shown.equipped));
-                // [documented: barter-menu.md sections 1 and 3] Open for an offered item.
-                ui.set_trait(t, "filename", Value::Str(if *bartered { "interface\\shared\\marker\\square.dds" } else { "interface\\shared\\marker\\square_filled.dds" }.into()));
-            }
-        }
     }
+    write_row_amounts(ui, s, &st.view);
     if s.common.lists[s.common.focus as usize].selected.is_some() {
         st.last_focus = Some(s.common.focus);
     }
@@ -219,8 +337,12 @@ pub(super) fn write_system(
     (combat, play): (Option<Res<crate::combat::Combat>>, Option<Res<crate::PlayWorld>>),
     mut forms: Local<Option<crate::pipboy::stats::read::Forms>>, mut fonts: super::draw::FontKit,
     mut st: ResMut<BarterTiles>,
+    readability:Option<Res<crate::menu_readability::MenuReadability>>,
 ) {
     if !switch.barter { return; }
+    let scale=crate::menu::readability::size(readability.as_deref(),crate::menu_readability::MenuKind::Barter);
+    st.view.set_text_scale(scale);
+    let mode_changed = st.view.set_virtualization(fonts.virtualize_lists());
     let model = active.0.as_ref().filter(|_| is_barter(active.0.as_ref()));
     let Some(rt) = script.rt.as_ref() else { return };
     let game = &rt.game;
@@ -238,7 +360,7 @@ pub(super) fn write_system(
         let word = |key| fnv_game::ui_loading::game_string(game, key);
         let pad = crate::pad::at_menu(crate::script::MENU_BARTER);
         (word("sInventoryItems"), word("sInventoryCaps"), [
-            crate::pad::game_hint(&word("sPCMenuHintA"), &[KeyCode::KeyA], pad),
+            crate::pad::accept_hint(&word("sPCMenuHintA"), pad, game.tweaks.wasd_as_arrow_keys),
             crate::pad::game_hint(&word("sPCMenuHintX"), &[KeyCode::KeyX], pad),
         ])
     });
@@ -254,17 +376,34 @@ pub(super) fn write_system(
         let changed_menu = st.view.needs_snapshot(menu);
         st.view.is_new(menu, &s.common);
         if changed_menu || st.shown.as_ref() != Some(&s) {
+            let resized = st.shown.as_ref().is_none_or(|old| old.common.lists.iter().zip(&s.common.lists)
+                .any(|(before, after)| before.rows != after.rows));
+            if changed_menu || mode_changed || resized {
+                item_menu::measure_list_rows(ui, &s.common, &mut st.view, &mut fonts);
+            }
             write(ui, &s, &mut st);
             told = true;
-            st.shown = Some(s);
+                st.shown = Some(s);
         }
+            // A changed exact price can round to the same drawn text. The writer
+            // has still established that this current quote is what the view shows.
+            if st.normal_quote.as_ref() != m.trade.as_ref() {
+                st.normal_quote = m.trade.clone();
+            }
+    }
+    let rows_changed = item_menu::refresh_shown_windows(ui, &mut st.view, &mut fonts);
+    if let Some(shown) = st.shown.as_ref().filter(|_| rows_changed) {
+        write_row_amounts(ui, shown, &st.view);
     }
     let texts = super::menus::texts(ui, menu);
     st.view.settle_shown(ui, &mut |ui, sizes| {
         let size = fonts.menu_measure(&super::menus::fonts_of(ui, &texts));
-        super::menus::write_text_sizes_of(ui, &texts, sizes, &size)
+        super::menus::write_text_sizes_of(ui,&texts,sizes,&|font,text,wrap|
+            crate::menu::readability::measured(&size,scale,font,text,wrap))
     });
     mark_tiles(ui);
+    st.view.sync_focus(m, CARD, &mut rt.game);
+    let ui = &rt.game.ui_tree;
     if let (true, Some(s)) = (told, st.shown.as_ref()) {
         let picked = s.common.lists[s.common.focus as usize].selected;
         let selected = picked.and_then(|i| s.common.lists[s.common.focus as usize].rows.get(i));
@@ -301,6 +440,13 @@ pub(crate) mod tests {
     use crate::menu::model::RowKey;
     use fnv_sim::FormId;
     use fnv_ui::MemSource;
+
+    /// Install the actual writer in lean, authored normal-input Apps. This is a
+    /// provider seam, not a replacement snapshot/effect writer.
+    pub(crate) fn install_normal_writer(app: &mut App) {
+        app.init_resource::<super::super::draw::TileFonts>()
+            .add_systems(Update, write_system.after(crate::menu::MenuSystems));
+    }
 
     /// [design] A fixture written for these tests, with its own dimensions and simple
     /// dependencies. No expressions or values were taken from the game menu file.
@@ -347,7 +493,7 @@ pub(crate) mod tests {
     pub(crate) fn snapshot() -> Snapshot {
         let row = |id, equipped| item_menu::RowShown {
             key: RowKey { units: (FormId(id), None, 0), reference: None, nth: 0 },
-            name: format!("Item {id}"), text: format!("Item {id}"), equipped,
+            name: format!("Item {id}"), text: format!("Item {id}"), equipped, dim: false, ysi: None,
         };
         Snapshot {
             common: item_menu::Snapshot {
@@ -356,7 +502,7 @@ pub(crate) mod tests {
                 titles: ["Merchant".into(), "Personal items".into()], weight: String::new(), focus: Side::Player,
                 pointer_pick: false, asking: false, navigated: 0,
                 card: Some(Info { weight: Some("2.50".into()), value: Some("8".into()), ..Default::default() }),
-                icon: None, take_all: false, take_all_hint: String::new(), note: None,
+                icon: None, take_all: false, take_all_hint: String::new(), note: None, ysi_icons: true,
             },
             rows: [vec![("0.9".into(), true)], vec![("--".into(), false), ("18".into(), false), ("2".into(), false), ("3".into(), false)]],
             purses: ["Coins   200".into(), "Coins   40".into()], caps: "Coins".into(), hints: ["[A]".into(), "[X]".into()],
@@ -392,6 +538,142 @@ pub(crate) mod tests {
             assert!(!built(&ui).yes(), "{missing}");
         }
         assert!(!built(&Ui::new()).yes());
+    }
+
+    const IMAGE_MARKER: &str = r#"<image name="BM_list_template_ItemMarker"/>"#;
+
+    #[test]
+    fn unloaded_filter_arrows_keep_title_clicks_keyboard_bindings_and_list_controls() {
+        use fnv_ui::input::{no_measure, Input, Pointer};
+
+        let mut ui = fixture(|xml| xml);
+        for (name, binding) in PATHS.targets {
+            if let MenuTile::Arrow(side, _) = binding {
+                let (pane, _) = PATHS.titles[*side as usize].rsplit_once('/').unwrap();
+                let path = format!("{pane}/{name}");
+                let tile = ui.find_tile(&path).unwrap();
+                ui.unload_tile(tile);
+                assert!(ui.find_tile(&path).is_none());
+            }
+        }
+        assert_eq!(built(&ui), Tiled::Yes);
+        let mut st = BarterTiles::default();
+        frame(&mut ui, &snapshot(), &mut st);
+        let mut pointer = Pointer::default();
+        for side in SIDES {
+            let i = side as usize;
+            let title = ui.find_tile(PATHS.titles[i]).unwrap();
+            pointer.script_click(&mut ui, title);
+            let report = pointer.step(&mut ui, &[st.menu().unwrap()], &Input::default(), &no_measure);
+            assert_eq!(report.clicks.len(), 1);
+            assert_eq!(st.view.clicked(&ui, report.clicks[0].tile), Some(MenuTile::Title(side)));
+            assert_eq!(st.view.clicked(&ui, st.view.rows[i][0].tile), Some(MenuTile::Row(side, 0)));
+        }
+        assert!(st.view.scroll_to(Side::Player, 1.0));
+        st.view.rewrite(&mut ui);
+        ui.update();
+        let list = st.view.list_tile(&ui, Side::Player).unwrap();
+        assert_eq!(super::super::list::value_shown(&ui, list), Some(1.0));
+        for key in ["A", "X", "W", "S", "xleft"] {
+            assert!(HAND_BUILT_KEYS.contains(&key));
+            assert!(!super::super::menus::key_click_acts(BARTER_MENU, key, &HAND_BUILT_KEYS));
+        }
+    }
+
+    #[test]
+    fn authored_filter_arrows_keep_their_pointer_click_bindings() {
+        use fnv_ui::input::{no_measure, Input, Pointer};
+
+        let mut ui = fixture(|xml| xml);
+        let mut st = BarterTiles::default();
+        assert_eq!(built(&ui), Tiled::Yes);
+        frame(&mut ui, &snapshot(), &mut st);
+        let mut pointer = Pointer::default();
+        for (name, binding) in PATHS.targets {
+            let MenuTile::Arrow(side, by) = *binding else { continue };
+            let (pane, _) = PATHS.titles[side as usize].rsplit_once('/').unwrap();
+            let arrow = ui.find_tile(&format!("{pane}/{name}")).unwrap();
+            let x = if by < 0 { 10.0 } else { 36.0 };
+            for (trait_name, value) in [("x", x), ("y", 115.0), ("width", 20.0), ("height", 12.0), ("target", 1.0)] {
+                ui.set_trait(arrow, trait_name, Value::Num(value));
+            }
+            ui.update();
+            let pane_x = if side == Side::Player { 60.0 } else { 460.0 };
+            let click = Input { at: Some((pane_x + x + 5.0, 120.0)), press: true, ..Default::default() };
+            let report = pointer.step(&mut ui, &[st.menu().unwrap()], &click, &no_measure);
+            assert_eq!(report.clicks.len(), 1);
+            assert_eq!(report.clicks[0].tile, arrow);
+            assert_eq!(st.view.clicked(&ui, arrow), Some(*binding));
+        }
+    }
+
+    #[test]
+    fn admission_uses_the_first_same_named_live_marker() {
+        let rect = r#"<rect name="BM_list_template_ItemMarker"/>"#;
+        let text = r#"<text name="BM_list_template_ItemMarker"/>"#;
+        let template = r#"<template name="BM_list_template_ItemMarker"><text name="Unused"/></template>"#;
+        for accepted in [rect.into(), format!("{rect}{text}"), format!("{template}{rect}")] {
+            let mut ui = fixture(|xml| xml.replace(IMAGE_MARKER, &accepted));
+            assert_eq!(built(&ui), Tiled::Yes);
+            let mut st = BarterTiles::default();
+            frame(&mut ui, &snapshot(), &mut st);
+            let marker = super::super::list::child(&ui, st.view.rows[1][0].tile, MARK).unwrap();
+            assert_eq!(ui.tile(marker).kind, "rect");
+            assert_eq!(ui.tile(marker).get("visible"), Some(&on(true)));
+        }
+        for rejected in [format!("{text}{rect}"), format!("{text}{IMAGE_MARKER}")] {
+            let ui = fixture(|xml| xml.replace(IMAGE_MARKER, &rejected));
+            assert_eq!(built(&ui), Tiled::No(format!("{}/{}/{} missing", PATHS.template, PATHS.row, MARK)));
+        }
+    }
+
+    #[test]
+    fn both_marker_shapes_render_all_four_trade_states_and_clear_on_reuse() {
+        use super::super::{layout::{Kind, layout_visible}, list};
+
+        let image = r#"<image name="BM_list_template_ItemMarker"><width>7</width><height>7</height></image>"#;
+        let rect = r#"<rect name="BM_list_template_ItemMarker">
+            <_SquarePadding>11</_SquarePadding>
+            <image name="square"><width>7</width><height>7</height>
+                <filename>square.dds</filename>
+            </image></rect>"#;
+        for (wrapper, marker_xml) in [(false, image), (true, rect)] {
+            let mut ui = fixture(|xml| {
+                xml.replace(IMAGE_MARKER, marker_xml).replace(
+                    r#"<text name="ListItemText"/>"#,
+                    r#"<text name="ListItemText"><x><copy>3</copy><add src="sibling(BM_list_template_ItemMarker)" trait="_SquarePadding"/></x></text>"#,
+                )
+            });
+            assert_eq!(built(&ui), Tiled::Yes);
+            let mut st = BarterTiles::default();
+            let mut s = snapshot();
+            let mut original_row = None;
+            for (equipped, offered) in [(false, false), (true, false), (false, true), (true, true), (false, false)] {
+                s.common.lists[1].rows[0].equipped = equipped;
+                s.rows[1][0].1 = offered;
+                frame(&mut ui, &s, &mut st);
+                let row = st.view.rows[1][0].tile;
+                assert_eq!(row, *original_row.get_or_insert(row));
+                let marker = list::child(&ui, row, MARK).unwrap();
+                let visible = equipped || offered;
+                assert_eq!(ui.tile(marker).get("visible"), Some(&on(visible)));
+                let (picture, filename) = if wrapper {
+                    let text = list::child(&ui, row, PATHS.row_text).unwrap();
+                    assert_eq!(ui.tile(text).get("x").map(Value::num), Some(14.0));
+                    assert!(ui.tile(marker).get("filename").is_none());
+                    (list::child(&ui, marker, "square").unwrap(), "square.dds")
+                } else {
+                    (marker, if offered { "interface\\shared\\marker\\square.dds" } else { "interface\\shared\\marker\\square_filled.dds" })
+                };
+                assert_eq!(ui.tile(picture).get("filename").unwrap().text(), filename);
+                let pieces = layout_visible(&ui, st.menu().unwrap(), &list::lines_size, true);
+                let drawn = pieces.iter().find(|piece| piece.tile == picture);
+                assert_eq!(drawn.is_some(), visible);
+                if let Some(piece) = drawn {
+                    assert!(matches!(&piece.kind, Kind::Image(_)));
+                }
+            }
+        }
     }
 
     #[test]
@@ -602,5 +884,274 @@ pub(crate) mod tests {
         game.ui_tree.unload_tile(caps);
         assert!(!tiled(true, game, true));
         assert!(!super::super::menus::quantity_tiled(false, game, true, tiled(true, game, true)));
+    }
+
+    #[test]
+    fn barter_focus_sync_refreshes_picks_and_clears_stale_aid_across_transitions() {
+        use crate::menu::model::{Listing, MenuModel, Mode, Row, Trade};
+        use fnv_game::game::MenuPick;
+
+        let mut state = crate::script::ScriptState::over_no_plugins();
+        let game = &mut state.rt.as_mut().unwrap().game;
+        game.menu = Some(crate::script::MENU_BARTER);
+        game.ui_tree = fixture(|s| {
+            s.replace(
+                "<rect name=\"EffectsInfo\">",
+                "<rect name=\"AddictionInfo\"><visible>1</visible></rect><rect name=\"EffectsInfo\">",
+            )
+        });
+        let aid = FormId(0x101);
+        let gun = FormId(0x202);
+        let stock = FormId(0x0010_4C7A);
+        let also_from = FormId(0x0500_09F3);
+        let merchant = FormId(0x0010_4C79);
+        let make_row = |item: FormId, name: &str, bartered: bool, source: Option<FormId>| Row {
+            item,
+            at: None,
+            name: name.into(),
+            count: 1,
+            weight: Some(1.0),
+            value: Some(10),
+            kind: None,
+            equipped: false,
+            quest: false,
+            condition: None,
+            icon: None,
+            price: Some(10.0),
+            bartered,
+            loaded: false,
+            dim: false,
+            mods: 0,
+            mods_value: 0,
+            folder: None,
+            reference: None,
+            live: false,
+            source,
+            ysi: None,
+        };
+        let mut m = MenuModel::empty(Mode::Barter(merchant), "Merchant".into());
+        m.trade = Some(Trade {
+            merchant,
+            stock,
+            caps: FormId(0xF),
+            discount: 0,
+            skill: 50.0,
+            purse: [500, 100],
+            balance: 0,
+            offered: Default::default(),
+            prices: crate::menu::barter::Prices::default(),
+            sells: None,
+            withheld: Default::default(),
+            mult_set: Default::default(),
+            hidden: Default::default(),
+            also_from: vec![also_from],
+        });
+        m.lists = [
+            Listing { rows: vec![make_row(gun, "Pistol", false, Some(also_from))], ..Default::default() },
+            Listing { rows: vec![make_row(aid, "Tonic", false, Some(FormId::PLAYER_REF))], ..Default::default() },
+        ];
+        m.focus = Side::Player;
+        m.selected = [0, 0];
+
+        let mut st = BarterTiles::default();
+        let snap = Snapshot::of(&m, None, "Items".into(), "Caps".into(), ["A".into(), "X".into()]);
+        frame(&mut game.ui_tree, &snap, &mut st);
+        // 1. Initial player aid focus publishes player owner + focuses player row 0.
+        st.view.sync_focus(&m, CARD, game);
+        let player_tile = st.view.row_tile(Side::Player, 0).unwrap().tile;
+        let merchant_tile = st.view.row_tile(Side::Container, 0).unwrap().tile;
+        assert_eq!(game.ui_pointer.active(&game.ui_tree), Some(player_tile));
+        assert_eq!(
+            game.menu_picks(crate::script::MENU_BARTER).selected,
+            Some(MenuPick::Item { owner: FormId::PLAYER_REF, item: aid })
+        );
+
+        // 2. Synthetic Command::Hover onto merchant's `also_from` weapon sets `pointer_pick = true`
+        //    without hardware pointer hover on `merchant_tile`: focus must move to `merchant_tile`
+        //    and publish the `also_from` container (not `t.stock`).
+        m.pointer_pick = true;
+        m.focus = Side::Container;
+        m.selected[Side::Container as usize] = 0;
+        st.view.sync_focus(&m, CARD, game);
+        assert_eq!(game.ui_pointer.active(&game.ui_tree), Some(merchant_tile));
+        assert_eq!(
+            game.menu_picks(crate::script::MENU_BARTER).selected,
+            Some(MenuPick::Item { owner: also_from, item: gun })
+        );
+
+        // 3. Staged offer (player's Tonic offered onto merchant's column) still resolves player owner.
+        m.lists[Side::Container as usize].rows[0] = make_row(aid, "Tonic", true, Some(FormId::PLAYER_REF));
+        let snap2 = Snapshot::of(&m, None, "Items".into(), "Caps".into(), ["A".into(), "X".into()]);
+        frame(&mut game.ui_tree, &snap2, &mut st);
+        st.view.sync_focus(&m, CARD, game);
+        assert_eq!(
+            game.menu_picks(crate::script::MENU_BARTER).selected,
+            Some(MenuPick::Item { owner: FormId::PLAYER_REF, item: aid })
+        );
+
+        // 4. Genuine hardware pointer hover on player row 0 is preserved without forcing keyed=true.
+        assert!(game.ui_pointer.focus_tile(&mut game.ui_tree, player_tile, false));
+        m.pointer_pick = true;
+        m.focus = Side::Player;
+        m.selected[Side::Player as usize] = 0;
+        st.view.sync_focus(&m, CARD, game);
+        assert_eq!(game.ui_pointer.active(&game.ui_tree), Some(player_tile));
+        assert!(!game.ui_pointer.is_keyed());
+
+        // 5. Empty-side transition clears pointer focus, clears selected pick, and hides stale AddictionInfo.
+        m.lists[Side::Container as usize].rows.clear();
+        m.pointer_pick = false;
+        m.focus = Side::Container;
+        st.view.sync_focus(&m, CARD, game);
+        assert_eq!(game.ui_pointer.active(&game.ui_tree), None);
+        assert_eq!(game.menu_picks(crate::script::MENU_BARTER).selected, None);
+        assert_eq!(game.ui_tree.get_float("BarterMenu/NOGLOW_BRANCH/BM_ItemData/AddictionInfo/visible"), Some(0.0));
+    }
+
+    #[test]
+    fn barter_stationary_blank_and_button_clicks_never_activate_keyboard_selected_row() {
+        use crate::menu::model::{Listing, MenuModel, Mode, Row, Side, Trade};
+        use fnv_sim::FormId;
+        use fnv_ui::input::{no_measure, Input};
+
+        let mut state = crate::script::ScriptState::over_no_plugins();
+        let game = &mut state.rt.as_mut().unwrap().game;
+        game.menu = Some(crate::script::MENU_BARTER);
+        game.ui_tree = fixture(|xml| {
+            xml.replace(
+                r#"<rect name="BM_ButtonRect"><image name="BM_ButtonX">"#,
+                r#"<rect name="BM_ButtonRect"><x>600</x><y>400</y><image name="BM_ButtonX"><x>0</x><y>0</y><width>120</width><height>30</height><target>1</target>"#,
+            )
+            .replace(
+                r#"<image name="BM_ButtonB">"#,
+                r#"<image name="BM_ButtonB"><x>0</x><y>40</y><width>120</width><height>30</height><target>1</target>"#,
+            )
+            .replace(
+                r#"<hotrect name="BM_list_template_container"><width>220</width><target>1</target>"#,
+                r#"<hotrect name="BM_list_template_container"><width>220</width><height>30</height><target>1</target>"#,
+            )
+        });
+        let menu = game.ui_tree.menu(BARTER_MENU).unwrap();
+        let merchant = FormId(0x0010_4C79);
+        let stock = FormId(0x0010_4C80);
+        let medkit = FormId(0x0001_5169);
+        let gun = FormId(0x0000_434F);
+        let make_row = |item, name: &str, source| Row {
+            item,
+            at: None,
+            name: name.into(),
+            count: 3,
+            weight: Some(0.0),
+            value: Some(39),
+            kind: None,
+            equipped: false,
+            quest: false,
+            condition: None,
+            icon: None,
+            price: Some(39.0),
+            bartered: false,
+            loaded: false,
+            dim: false,
+            mods: 0,
+            mods_value: 0,
+            folder: None,
+            reference: None,
+            live: false,
+            source,
+            ysi: None,
+        };
+        let mut m = MenuModel::empty(Mode::Barter(merchant), "Merchant".into());
+        m.trade = Some(Trade {
+            merchant,
+            stock,
+            caps: FormId(0xF),
+            discount: 0,
+            skill: 50.0,
+            purse: [500, 100],
+            balance: 0,
+            offered: Default::default(),
+            prices: crate::menu::barter::Prices::default(),
+            sells: None,
+            withheld: Default::default(),
+            mult_set: Default::default(),
+            hidden: Default::default(),
+            also_from: Vec::new(),
+        });
+        m.lists = [
+            Listing { rows: vec![make_row(gun, "Pistol", Some(stock))], ..Default::default() },
+            Listing { rows: vec![make_row(medkit, "Medkit", Some(FormId::PLAYER_REF))], ..Default::default() },
+        ];
+        m.focus = Side::Player;
+        m.selected = [0, 0];
+
+        let mut st = BarterTiles::default();
+        let mut snap = Snapshot::of(&m, None, "Items".into(), "Caps".into(), ["A".into(), "X".into()]);
+        snap.chosen = true;
+        frame(&mut game.ui_tree, &snap, &mut st);
+        let player_tile = st.view.row_tile(Side::Player, 0).unwrap().tile;
+        let accept_tile = game.ui_tree.find_tile(ACCEPT).unwrap();
+        let exit_tile = game.ui_tree.find_tile(EXIT).unwrap();
+
+        let step = |game: &mut fnv_game::Game<'_>, at: (f64, f64), press: bool| {
+            let input = Input { at: Some(at), press, ..Input::default() };
+            game.ui_pointer.step(&mut game.ui_tree, &[menu], &input, &no_measure)
+        };
+
+        // 1. Opening Barter focuses player row 0 (keyed).
+        st.view.sync_focus(&m, CARD, game);
+        assert_eq!(game.ui_pointer.active(&game.ui_tree), Some(player_tile));
+        assert!(game.ui_pointer.is_keyed());
+
+        // 2. Move hardware pointer to blank space (5, 5), idle a frame with writer running, then click (5, 5).
+        let moved = step(game, (5.0, 5.0), false);
+        assert_eq!(moved.over, Some((Some(player_tile), None)));
+        st.view.sync_focus(&m, CARD, game);
+        let idle = step(game, (5.0, 5.0), false);
+        assert_eq!(idle.over, None, "stationary pointer on blank space must not thrash focus");
+        st.view.sync_focus(&m, CARD, game);
+        let blank_click = step(game, (5.0, 5.0), true);
+        assert!(blank_click.clicks.is_empty(), "blank click at (5,5) must not click selected row: {:?}", blank_click.clicks);
+
+        // 3. Keyboard switch onto merchant row while pointer stays parked at (5, 5), then stationary blank click.
+        m.focus = Side::Container;
+        st.view.sync_focus(&m, CARD, game);
+        let merchant_tile = st.view.row_tile(Side::Container, 0).unwrap().tile;
+        assert_eq!(game.ui_pointer.active(&game.ui_tree), Some(merchant_tile));
+        assert!(game.ui_pointer.is_keyed());
+        let blank_after_key = step(game, (5.0, 5.0), true);
+        assert!(blank_after_key.clicks.is_empty(), "blank click after keyboard selection must not fire on row");
+
+        // 4. Hover Exit and Accept, idle across writer frames, then click -> activates buttons, not row.
+        step(game, (650.0, 455.0), false);
+        st.view.sync_focus(&m, CARD, game);
+        let exit_click = step(game, (650.0, 455.0), true);
+        assert_eq!(exit_click.clicks.len(), 1);
+        assert_eq!(exit_click.clicks[0].tile, exit_tile);
+        assert_eq!(st.view.clicked(&game.ui_tree, exit_tile), Some(MenuTile::Exit));
+
+        step(game, (650.0, 415.0), false);
+        st.view.sync_focus(&m, CARD, game);
+        let accept_click = step(game, (650.0, 415.0), true);
+        assert_eq!(accept_click.clicks.len(), 1);
+        assert_eq!(accept_click.clicks[0].tile, accept_tile);
+        assert_eq!(st.view.clicked(&game.ui_tree, accept_tile), Some(MenuTile::Accept));
+
+        // 5. Real click directly over player row 0 still clicks that row.
+        step(game, (100.0, 15.0), false);
+        st.view.sync_focus(&m, CARD, game);
+        let row_click = step(game, (100.0, 15.0), true);
+        assert_eq!(row_click.clicks.len(), 1);
+        assert_eq!(row_click.clicks[0].tile, player_tile);
+        assert_eq!(st.view.clicked(&game.ui_tree, player_tile), Some(MenuTile::Row(Side::Player, 0)));
+
+        // 6. Empty side keeps Exit hover/click intact.
+        m.lists[Side::Container as usize].rows.clear();
+        m.focus = Side::Container;
+        step(game, (650.0, 455.0), false);
+        st.view.sync_focus(&m, CARD, game);
+        assert_eq!(game.ui_pointer.active(&game.ui_tree), Some(exit_tile));
+        let empty_exit = step(game, (650.0, 455.0), true);
+        assert_eq!(empty_exit.clicks.len(), 1);
+        assert_eq!(empty_exit.clicks[0].tile, exit_tile);
     }
 }

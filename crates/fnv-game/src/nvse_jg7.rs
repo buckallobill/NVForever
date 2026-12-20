@@ -15,6 +15,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 /// so for the process, not cleared by loading a save.
 static COMBAT_MUSIC_OFF: AtomicBool = AtomicBool::new(false);
 
+/// The one shared owner of a console, a query or a Script Runner file's ToggleDisableSaves:
+/// those "share one mod index" [documented: GECK wiki ToggleDisableSaves], so none of them
+/// releases a mod's block. `CONSOLE_OR_RUNTIME` ranks above any plugin name, so this is a
+/// distinct key whatever the load order holds.
+const CONSOLE_OR_RUNTIME: &str = "\u{1}console-or-runtime";
+
 /// Whether a script turned combat music off (ToggleCombatMusic); the engine's music
 /// (`nvf-play` music.rs) starts no battle music then.
 pub fn combat_music_off() -> bool {
@@ -80,9 +86,11 @@ pub struct Jg7State {
     /// SetNiLODLevel's global override; `None` reads -1, the default [observed:
     /// jg7 diagnostics, GetNiLODLevel -1 before any SetNiLODLevel].
     pub lod_level: Option<i64>,
-    /// ToggleDisableSaves: the plugins (load-order index of the calling script's form)
-    /// that disabled saving.
-    pub saves_disabled_by: BTreeSet<u8>,
+    /// ToggleDisableSaves: the calling script's plugin (its lower-case name) that disabled
+    /// saving. Every console, query and Script Runner call counts as one shared plugin,
+    /// `CONSOLE_OR_RUNTIME` (#7229: those share one mod index
+    /// [documented: "the console ... share one mod index"]).
+    pub saves_disabled_by: BTreeSet<String>,
     /// SetUIUpdateSound: 1 quest failed, 2 quest added, 3 quest completed, 4 location
     /// discovered.
     pub ui_sounds: HashMap<i64, FormId>,
@@ -111,17 +119,67 @@ impl Game<'_> {
         std::mem::take(&mut self.other.jg7.requests)
     }
 
+    /// GetYieldTimer's value: what is left of a positive SetYieldTimer (down to 0), a
+    /// negative one raw, 0 when never set (the `getyieldtimer` arm's notes).
+    /// `Game::player_yields` refuses the yield while it is above 0 (#7066).
+    pub fn yield_timer(&self) -> f64 {
+        self.other.jg7.yield_timer.map_or(0.0, |(v, at)| if v < 0.0 { v } else { (v - (self.time - at)).max(0.0) })
+    }
+
     /// HideItemBarterEx's flag for `item` at `vendor`: 0 shown, 1 shown on the player's
-    /// side only, 2 on the vendor's only, 3 hidden on both [documented]; the vendor's own
-    /// entry first, then the one for every vendor [hypothesis].
+    /// side only, 2 on the vendor's only, 3 hidden on both [documented]; the vendor
+    /// reference's own entry first, then its base form's, then the one for every vendor
+    /// [hypothesis].
     pub fn barter_hide_flag(&self, item: FormId, vendor: Option<FormId>) -> i64 {
         let h = &self.other.jg7.barter_hidden;
-        h.get(&(item, vendor)).or_else(|| h.get(&(item, None))).copied().unwrap_or(0)
+        let vendor_base = vendor.and_then(|v| self.world.placed.get(v).map(|p| p.base));
+        h.get(&(item, vendor))
+            .or_else(|| vendor_base.and_then(|b| h.get(&(item, Some(b)))))
+            .or_else(|| h.get(&(item, None)))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Active non-zero `HideItemBarterEx` flags for a barter session with `vendor`.
+    pub fn barter_hidden_for(&self, vendor: FormId) -> std::collections::BTreeMap<FormId, i64> {
+        let mut out = std::collections::BTreeMap::new();
+        for &(item, _) in self.other.jg7.barter_hidden.keys() {
+            if out.contains_key(&item) {
+                continue;
+            }
+            let flag = self.barter_hide_flag(item, Some(vendor));
+            if flag != 0 {
+                out.insert(item, flag);
+            }
+        }
+        out
     }
 
     /// Whether a script has disabled saving (ToggleDisableSaves) [documented].
     pub fn saves_disabled(&self) -> bool {
         !self.other.jg7.saves_disabled_by.is_empty()
+    }
+
+    /// Whether the level-up menu is enabled (`ToggleLevelUpMenu`, on by default) [documented].
+    pub fn level_up_menu_enabled(&self) -> bool {
+        !self.other.jg7.level_up_menu_off
+    }
+
+    /// The `SOUN` FormID set by `SetUIUpdateSound` for notification `kind` (`1` quest
+    /// failed, `2` quest added, `3` quest completed, `4` location discovered) [documented].
+    pub fn ui_update_sound(&self, kind: i64) -> Option<FormId> {
+        self.other.jg7.ui_sounds.get(&kind).copied()
+    }
+
+    /// The quest pushed to the top of the Pip-Boy quest list (`PushUIQuestToTop`) [documented].
+    pub fn top_ui_quest(&self) -> Option<FormId> {
+        self.other.jg7.top_quest
+    }
+
+    /// The custom map marker texture path set for `r` by `SetCustomMapMarkerIcon`,
+    /// if any (non-empty) [documented: SetCustomMapMarkerIcon].
+    pub fn custom_map_marker_icon(&self, r: FormId) -> Option<&str> {
+        self.other.jg7.marker_icons.get(&r).map(String::as_str).filter(|p| !p.trim().is_empty())
     }
 }
 
@@ -166,10 +224,13 @@ fn outputs(g: &mut Game, ret: f64, vals: &[f64]) -> XVal {
     XVal::Array(g.ext.new_array(ArrayKind::List, entries))
 }
 
-/// Hue (degrees), saturation and value (0-1) from 0-255 channels [documented: RGBtoHSV;
-/// the conversion is the standard hexcone one, hypothesis].
+/// Hue (degrees), saturation and value (0-1) from 0-255 channels without input clamping
+/// [documented: RGBtoHSV; observed: Fallout: New Vegas 1.4.0.525 + xNVSE 6.4.9 +
+/// JohnnyGuitarNVSE 528, 2026-11-24, `w6_t1_07_jg_hsv_rgb`
+/// (`tools/capture/nvse/catalogs/wave6_t1_jg_colors.json`, `ext-jg7.md`):
+/// `(300, -10, 128) -> (333.290, 1.033, 1.176)`].
 pub fn rgb_to_hsv(r: f64, g: f64, b: f64) -> [f64; 3] {
-    let (r, g, b) = (r.clamp(0.0, 255.0) / 255.0, g.clamp(0.0, 255.0) / 255.0, b.clamp(0.0, 255.0) / 255.0);
+    let (r, g, b) = (r / 255.0, g / 255.0, b / 255.0);
     let max = r.max(g).max(b);
     let d = max - r.min(g).min(b);
     let h = if d == 0.0 {
@@ -184,8 +245,8 @@ pub fn rgb_to_hsv(r: f64, g: f64, b: f64) -> [f64; 3] {
     [h, if max == 0.0 { 0.0 } else { d / max }, max]
 }
 
-/// 0-255 channels from hue, saturation and value, rounded [documented: HSVtoRGB; the
-/// hexcone conversion and the rounding, hypothesis].
+/// 0-255 channels from hue, saturation and value, rounded to whole channels [documented:
+/// HSVtoRGB; observed: same `w6_t1_07_jg_hsv_rgb` probe — `(30, 0.5, 0.5) -> (128, 96, 64)`].
 pub fn hsv_to_rgb(h: f64, s: f64, v: f64) -> [f64; 3] {
     let (h, s, v) = (h.rem_euclid(360.0), s.clamp(0.0, 1.0), v.clamp(0.0, 1.0));
     let c = v * s;
@@ -203,8 +264,13 @@ pub fn hsv_to_rgb(h: f64, s: f64, v: f64) -> [f64; 3] {
 }
 
 /// A `key = value` of an INI file's section, case-insensitively.
-fn ini_value(path: &std::path::Path, section: &str, key: &str) -> Option<String> {
-    let text = std::fs::read_to_string(path).ok()?;
+/// A Data text file through the merged Data: NVForever's layer, then the game's Data and
+/// the host's index (a Mod Organizer 2 merge's mod folders).
+fn data_text(rel: &str) -> Option<String> {
+    crate::mod_files::read_data_file(rel).map(|b| String::from_utf8_lossy(&b).into_owned())
+}
+
+fn ini_text_value(text: &str, section: &str, key: &str) -> Option<String> {
     let mut here = false;
     for line in text.lines() {
         let l = line.trim();
@@ -224,8 +290,23 @@ fn ini_value(path: &std::path::Path, section: &str, key: &str) -> Option<String>
     None
 }
 
+/// The owner of a ToggleDisableSaves call: the lower-case name of the calling script's
+/// plugin, or [`CONSOLE_OR_RUNTIME`] when a console, a query or a Script Runner file calls.
+///
+/// [`Game::other.plugin`] keys the same locks [`crate::nvse_other::OtherState::alt_locks`] holds, so
+/// this is the owner of record for a plugin. Console/query are empty there (game.rs
+/// `unit_plugin`) and a Script Runner file carries a non-load-order path; both share
+/// [`CONSOLE_OR_RUNTIME`], which ranks above any plugin name, so the console still cannot
+/// release a mod's block even scattered under 0xFF (#7229).
+pub(crate) fn mod_owner<'a>(g: &'a Game<'a>) -> &'a str {
+    let plugin = g.other.plugin.as_str();
+    g.data.load_order.iter()
+        .find(|l| l.eq_ignore_ascii_case(plugin))
+        .map_or(CONSOLE_OR_RUNTIME, |l| l.as_str())
+}
+
 /// The JohnnyGuitar batch-7 functions; `None` for any other name.
-pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormId>, args: &[XVal]) -> Option<Result<XVal, String>> {
+pub(crate) fn call(g: &mut Game, _ctx: &RunCtx, name: &str, subject: Option<FormId>, args: &[XVal]) -> Option<Result<XVal, String>> {
     let zero = XVal::Num(0.0);
 
     let v = match name {
@@ -244,30 +325,51 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
             g.other.jg7.menu_arrow_keys_off = name == "disablemenuarrowkeys";
             zero
         }
-        // `seconds`: counts down in game seconds from when it was set; 0 when run out or
-        // never set [documented: Get/SetYieldTimer; hypothesis: game time].
+        // `seconds`: positive values count down to 0 over time while negative values read
+        // back raw without clamping to 0 [documented: Get/SetYieldTimer; observed:
+        // 2026-11-25, FNV 1.4.0.525 + JohnnyGuitarNVSE 528,
+        // w6d8_22_yield_timer_countdown_and_negative_bounds:
+        // y0=0.000 y1=10.000 y2=9.314 dec=1 y3=0.000 y4=-5.000].
         "setyieldtimer" => {
             let now = g.time;
             g.other.jg7.yield_timer = Some((num(args, 0, 0.0), now));
             zero
         }
-        "getyieldtimer" => XVal::Num(g.other.jg7.yield_timer.map_or(0.0, |(v, at)| (v - (g.time - at)).max(0.0))),
-        // 0 is the default [documented: Get/SetViewmodelClipDistance].
+        "getyieldtimer" => XVal::Num(g.yield_timer()),
+        // 0 is the default [documented: Get/SetViewmodelClipDistance]; stores raw finite
+        // values including negatives without clamping to 0 [observed: Fallout: New Vegas
+        // 1.4.0.525 + xNVSE 6.4.9 + JohnnyGuitarNVSE 528, 2026-11-24, `GSDocMitchellHouse`
+        // (`0x00103DF9`), 10 official base masters, `jg_25_yield_timer_and_viewmodel_clip_neg`
+        // (`-5.00`) and `w4c_b3_05_jg7_bounds_heap` (`vc(0=0.0,neg=-5.0)`)].
         "setviewmodelclipdistance" => {
-            g.other.jg7.viewmodel_clip = num(args, 0, 0.0).max(0.0);
+            let v = num(args, 0, 0.0);
+            if v.is_finite() {
+                g.other.jg7.viewmodel_clip = v;
+            }
             zero
         }
         "getviewmodelclipdistance" => XVal::Num(g.other.jg7.viewmodel_clip),
         "setnilodlevel" => {
-            g.other.jg7.lod_level = int(args, 0);
+            // Positive float arguments truncate toward zero (1.5 -> 1)
+            // [observed: w6d3p2_22a_jg7_switches_and_lod_float: lod=-1,2,1,-1];
+            // negative-float truncation direction (trunc vs floor) [hypothesis];
+            // non-finite (NaN/inf) resetting lod_level to None (-1) [design].
+            let v = num(args, 0, f64::NAN);
+            g.other.jg7.lod_level = v.is_finite().then_some(v.trunc() as i64);
             zero
         }
         "getnilodlevel" => XVal::Num(g.other.jg7.lod_level.unwrap_or(-1) as f64),
-        // `on`: per plugin, the plugin of the calling script's form (its reference or
-        // quest) [documented: ToggleDisableSaves, "stored on a per-mod basis"; hypothesis:
-        // the form's load-order index names the mod]. Loading a save clears it.
+        // `on`: per mod, the plugin whose script calls it [documented: ToggleDisableSaves,
+        // "stored on a per-mod basis"]. The owner is the calling script's plugin
+        // (`other.plugin`, lower-case; see [`mod_owner`]) — not the reference the script
+        // runs on, which a key-handler or main-loop callback has none of (#7229: JAM's
+        // bullet time runs ToggleDisableSaves from a key handler and a main-loop callback,
+        // neither with a quest or self_ref, so the old reference-based owner keyed them
+        // differently and the block never cleared). A console, a query or a Script Runner
+        // file shares one owner and never releases a mod's block ("Does not work when set
+        // from the console"). Loading a save clears it.
         "toggledisablesaves" => {
-            let owner = ctx.quest.or(ctx.self_ref).map_or(0xFF, |f| (f.0 >> 24) as u8);
+            let owner = mod_owner(g).to_string();
             if num(args, 0, 0.0) != 0.0 {
                 g.other.jg7.saves_disabled_by.insert(owner);
             } else {
@@ -287,8 +389,12 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
             }
             zero
         }
-        // `reputation tier path`: 1 when set [documented: SetCustomReputationChangeIcon];
-        // a tier outside 1-4 or a form that is no REPU gives 0 [hypothesis].
+        // `reputation tier path`: 1 when set for tiers 1 and 4 on a `REPU`, and 0 for tiers
+        // 0 and 5 or a non-`REPU` form [documented: SetCustomReputationChangeIcon; observed:
+        // `b3_jg7_01_ui_sound_and_rep_icon_bounds` (`wave4b_extenders.json`) and
+        // `w4c_b3_05_jg7_bounds_heap` (`wave4c_extenders.json`), see
+        // docs/spec-notes/ext-jg7.md §1]; tiers 2 and 3 (and other out-of-range tiers beyond
+        // 0 and 5) remain [hypothesis].
         "setcustomreputationchangeicon" => {
             let (r, t, p) = (form(args, 0).filter(|&f| g.data.sig(f) == Some(*b"REPU")), int(args, 1).filter(|t| (1..=4).contains(t)), text(args, 2));
             match (r, t, p) {
@@ -303,12 +409,17 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
             g.other.jg7.dpc_hud_flags = Some(num(args, 0, 0.0).max(0.0) as u32);
             zero
         }
-        // `button on`: 0 Stats, 1 Items, 2 Data [documented: ToggleNthPipboyLight].
+        // `button on`: 0 Stats, 1 Items, 2 Data [documented: ToggleNthPipboyLight];
+        // returns 1 for button 0 and 0 for out-of-range button 3 [observed: w6d3p2_22b:
+        // pl=1,0]; returning 1 for buttons 1 and 2 and 0 for < 0 or non-integer indices
+        // [hypothesis].
         "togglenthpipboylight" => {
             if let Some(b) = int(args, 0).filter(|b| (0..3).contains(b)) {
                 g.other.jg7.pipboy_lights[b as usize] = num(args, 1, 0.0) != 0.0;
+                XVal::Num(1.0)
+            } else {
+                zero
             }
-            zero
         }
         "pushuiquesttotop" => {
             let q = form(args, 0).filter(|&f| g.data.sig(f) == Some(*b"QUST"));
@@ -371,10 +482,14 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
         // `[tab]`: opens the Pip-Boy on 1002 Inventory, 1003 Stats, 1023 Data, else where
         // it closed (the inventory here), or closes it when it is open [documented:
         // TogglePipBoy; hypothesis: the tab it last closed on is not kept, the inventory
-        // stands for it].
+        // stands for it]. The code is open at once, as `MenuMode` and `GetPipBoyMode` read
+        // it in the same frame [observed: w4c_b3_06_toggle_pipboy_tab]; the engine raises or
+        // lowers the real Pip-Boy for it (`Game::pipboy_requests`), and closes a Pip-Boy code
+        // it cannot show (issue #5713: a mod's call left 1002 open with no screen and every
+        // conversation after it waited behind it).
         "togglepipboy" => {
-            if g.menu_open(menus::PIPBOY) {
-                g.close_menu();
+            let open = if g.engine_menu_closed(menus::INVENTORY) {
+                None
             } else {
                 let tab = match int(args, 0) {
                     Some(1003) => menus::STATS,
@@ -382,7 +497,10 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
                     _ => menus::INVENTORY,
                 };
                 g.open_menu(tab);
-            }
+                Some(tab)
+            };
+            let (script, plugin) = (g.other.script, g.other.plugin.clone());
+            g.pipboy_requests.push(crate::game::PipBoyRequest { open, script, plugin });
             zero
         }
         "exitgamealt" => {
@@ -406,13 +524,18 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
             zero
         }
         // `marker|list path`: a map marker reference, or each one of a form list
-        // [documented: SetCustomMapMarkerIcon], for the session.
+        // [documented: SetCustomMapMarkerIcon], for the session. An empty path clears the
+        // override back to the marker's type icon [hypothesis].
         "setcustommapmarkericon" => {
             let (Some(f), Some(p)) = (form(args, 0), text(args, 1)) else { return Some(Ok(zero)) };
             let list = crate::functions::list_members(g, f);
             let markers = if list.is_empty() { vec![f] } else { list };
             for m in markers {
-                g.other.jg7.marker_icons.insert(m, p.clone());
+                if p.trim().is_empty() {
+                    g.other.jg7.marker_icons.remove(&m);
+                } else {
+                    g.other.jg7.marker_icons.insert(m, p.clone());
+                }
             }
             zero
         }
@@ -423,8 +546,8 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
         // reference that is no map marker [hypothesis].
         "getcustommapmarkericon" => {
             let Some(r) = subject else { return Some(Ok(XVal::Str(String::new()))) };
-            let p = g.other.jg7.marker_icons.get(&r).cloned().or_else(|| {
-                let kind = g.world.placed.get(r)?.map_marker.as_ref()?.kind;
+            let p = g.custom_map_marker_icon(r).map(str::to_string).or_else(|| {
+                let kind = g.marker_kind(r)?;
                 let name = MAP_MARKER_ICONS.get(kind as usize).copied().unwrap_or("settlement");
                 Some(format!("Interface\\Icons\\World Map\\icon_map_{name}.dds"))
             });
@@ -468,17 +591,24 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
                 Some(8) => "bJIPFixes",
                 _ => return Some(Ok(zero)),
             };
-            let path = crate::mod_files::data_dir().map(|d| d.join("NVSE").join("Plugins").join("JohnnyGuitar.ini"));
-            let on = path.and_then(|p| ini_value(&p, "MAIN", key)).and_then(|v| v.parse::<f64>().ok()).is_some_and(|v| v != 0.0);
+            // Through the merged Data (a Mod Organizer 2 mod folder holds it) [observed:
+            // Nuclear Sunset's JohnnyGuitar.ini, `bJIPFixes = 1`, sits only in its mod
+            // folders; read from the stock Data, MCM Extender showed "Please enable the
+            // following JohnnyGuitar patches: > JIP Fixes: 0 -> 1", log
+            // nvforever-20261125-154352-15152.log].
+            let text = data_text("NVSE\\Plugins\\JohnnyGuitar.ini");
+            let on = text.and_then(|t| ini_text_value(&t, "MAIN", key)).and_then(|v| v.parse::<f64>().ok()).is_some_and(|v| v != 0.0);
             yes(on)
         }
         // DefaultHeapInitialAllocMB of Data\NVSE\nvse_config.ini [documented:
-        // GetDefaultHeapSize], any section; 0 without it [hypothesis].
+        // GetDefaultHeapSize], any section; 200 (xNVSE default) when absent [observed:
+        // Fallout: New Vegas 1.4.0.525 + xNVSE 6.4.9 + JohnnyGuitarNVSE 528, 2026-11-24,
+        // `GSDocMitchellHouse` (`0x00103DF9`), 10 official base masters,
+        // `w4c_b3_05_jg7_bounds_heap`: `heap=200`].
         "getdefaultheapsize" => {
-            let path = crate::mod_files::data_dir().map(|d| d.join("NVSE").join("nvse_config.ini"));
-            let text = path.and_then(|p| std::fs::read_to_string(p).ok()).unwrap_or_default();
+            let text = data_text("NVSE\\nvse_config.ini").unwrap_or_default();
             let v = text.lines().filter_map(|l| l.split_once('=')).find(|(k, _)| k.trim().eq_ignore_ascii_case("DefaultHeapInitialAllocMB")).and_then(|(_, v)| v.trim().parse::<f64>().ok());
-            XVal::Num(v.unwrap_or(0.0))
+            XVal::Num(v.unwrap_or(200.0))
         }
         // ---- nothing values ----
         // A debugger breakpoint [documented: AsmBreak]: nothing [decision: NVForever
@@ -491,3 +621,11 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
     };
     Some(Ok(v))
 }
+
+#[cfg(test)]
+#[path = "w6d8_yield_timer_tests.rs"]
+mod w6d8_yield_timer_tests;
+
+#[cfg(test)]
+#[path = "w6d8_toggle_disable_saves_tests.rs"]
+mod w6d8_toggle_disable_saves_tests;

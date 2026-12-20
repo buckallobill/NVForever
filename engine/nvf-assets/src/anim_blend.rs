@@ -48,6 +48,16 @@ pub enum Mode {
     Synced,
 }
 
+/// Additive pose configuration for a layer (`SetAnimAdditive`, docs/design/knvse-anim.md):
+/// delta transforms relative to `reference` sampled at `ref_time` (or each bone's rest/bind
+/// pose when `reference` is `None`) are added on top of the blended base pose
+/// [documented: GECK wiki SetAnimAdditive; design].
+#[derive(Debug, Clone)]
+pub struct AdditivePose {
+    pub reference: Option<Arc<Clip>>,
+    pub ref_time: f32,
+}
+
 /// One clip playing on the skeleton.
 #[derive(Debug, Clone)]
 pub struct Layer {
@@ -57,6 +67,12 @@ pub struct Layer {
     pub sequence_priority: i32,
     /// Explicit deactivation easing; ordinary body clips keep DEFAULT_FADE.
     pub fade_out: f32,
+    /// When true (script-requested kNVSE sequences), `weight` also scales how much of a
+    /// bone this priority group claims over lower tiers so `SetAnimWeight` blends a solo
+    /// sequence against underlying clips (0.0 yields 100% to lower layers) [design].
+    pub weight_as_blend: bool,
+    /// Optional additive pose applied on top of the non-additive blend (`SetAnimAdditive`).
+    pub additive: Option<AdditivePose>,
     /// The caller's name for the role the clip plays (two roles may play one clip).
     pub tag: u32,
     pub mode: Mode,
@@ -259,6 +275,13 @@ pub struct Animator {
     pub locals: Vec<Transform>,
     /// Nodes outside the skeleton ([`Self::set_extra`]).
     extra: Vec<ExtraNode>,
+    /// Runtime nodes outside the skeleton and weapon model (`InsertNode` / `AttachModel`,
+    /// [`Self::set_runtime_extra`]): only written when a playing clip drives them (plus
+    /// one reset to `bind` when a clip stops driving them), so script-driven nodes such
+    /// as B42 True Leaning's `^LeanCam` are never overwritten by bind poses [design].
+    runtime_extra: Vec<ExtraNode>,
+    runtime_prev_driven: Vec<bool>,
+    runtime_write: Vec<bool>,
     /// Nodes held at the identity (the accumulation root).
     held: Vec<usize>,
     /// Nodes with a rest pose of their own in place of the bind pose ([`Self::set_rest`]).
@@ -434,7 +457,7 @@ impl Animator {
     pub fn new(skel: Arc<PreparedSkeleton>, nodes: Vec<Entity>, accum_root: Option<&str>) -> Animator {
         let held = accum_root.and_then(|r| clip_target(&skel, r)).into_iter().collect();
         let locals = skel.locals.clone();
-        Animator { skel, nodes, layers: Vec::new(), phase: 0.0, locals, extra: Vec::new(), held, rest: Vec::new(), extra_rest: None, scratch: Vec::new(), seams: None, wrapped: false, jumped: false, jump_seam: false, last_dt: 0.0, seamed: false, last_rotations: Vec::new() }
+        Animator { skel, nodes, layers: Vec::new(), phase: 0.0, locals, extra: Vec::new(), runtime_extra: Vec::new(), runtime_prev_driven: Vec::new(), runtime_write: Vec::new(), held, rest: Vec::new(), extra_rest: None, scratch: Vec::new(), seams: None, wrapped: false, jumped: false, jump_seam: false, last_dt: 0.0, seamed: false, last_rotations: Vec::new() }
     }
 
     /// Smooth the seams of looping clips: at a wrap the pose carries on and eases onto the
@@ -472,6 +495,38 @@ impl Animator {
         }
     }
 
+    /// Replace runtime-inserted and script-attached nodes (`InsertNode` / `AttachModel`,
+    /// e.g. B42 Inject's `B42AttachPointL`, `##Needle_B42`, `##Stim_B42`) that clips may
+    /// drive by name without disturbing weapon `extra` nodes or script-posed nodes that
+    /// no clip drives. No-op when the entity/name list is unchanged [design].
+    pub fn set_runtime_extra(&mut self, runtime: Vec<ExtraNode>) {
+        if self.runtime_extra.len() == runtime.len()
+            && self.runtime_extra.iter().zip(&runtime).all(|(a, b)| a.entity == b.entity && a.name == b.name)
+        {
+            return;
+        }
+        let mut prev_driven = vec![false; runtime.len()];
+        for (k, node) in runtime.iter().enumerate() {
+            if let Some(old) = self.runtime_extra.iter().position(|o| o.entity == node.entity) {
+                prev_driven[k] = self.runtime_prev_driven.get(old).copied().unwrap_or(false);
+            }
+        }
+        self.runtime_extra = runtime;
+        self.runtime_prev_driven = prev_driven;
+        self.runtime_write = vec![false; self.runtime_extra.len()];
+        let keep = self.skel.locals.len() + self.extra.len();
+        self.locals.truncate(keep);
+        for i in 0..self.layers.len() {
+            let bound = self.bind(&self.layers[i].clip);
+            self.layers[i].bound = bound;
+        }
+    }
+
+    /// The current runtime extra nodes bound to this animator.
+    pub fn runtime_extra(&self) -> &[ExtraNode] {
+        &self.runtime_extra
+    }
+
     /// Go on from where `old` is, for a model rebuilt in its place (another outfit, a new
     /// look): its clips with their times, weights and fades, its phase, and its last pose
     /// on the nodes of the same name. Without this the new model's clips fade in from
@@ -495,13 +550,29 @@ impl Animator {
     }
 
     /// The nodes a track named `name` drives: its skeleton node (not the root), else
-    /// every extra node of that name.
+    /// every weapon extra node or runtime-attached/inserted node of that name.
     fn targets(&self, name: &str) -> Vec<usize> {
         if self.skel.by_name.contains_key(name) {
             return clip_target(&self.skel, name).into_iter().collect();
         }
         let n = self.skel.locals.len();
-        self.extra.iter().enumerate().filter(|(_, x)| x.name == name).map(|(k, _)| n + k).collect()
+        let mut out: Vec<usize> = self.extra.iter().enumerate().filter(|(_, x)| x.name == name).map(|(k, _)| n + k).collect();
+        let r_base = n + self.extra.len();
+        let mut exact = false;
+        for (k, x) in self.runtime_extra.iter().enumerate() {
+            if x.name == name {
+                out.push(r_base + k);
+                exact = true;
+            }
+        }
+        if !exact {
+            for (k, x) in self.runtime_extra.iter().enumerate() {
+                if x.name.eq_ignore_ascii_case(name) {
+                    out.push(r_base + k);
+                }
+            }
+        }
+        out
     }
 
     /// `clip`'s tracks bound to nodes: (node, track index, priority).
@@ -518,10 +589,20 @@ impl Animator {
     /// each node of it (for reports).
     pub fn extra_driven<'a>(&'a self, clip: &Clip) -> Vec<&'a str> {
         let n = self.skel.locals.len();
+        let e_len = self.extra.len();
         let mut nodes: Vec<usize> = clip.tracks.iter().flat_map(|(name, _)| self.targets(name)).filter_map(|i| i.checked_sub(n)).collect();
         nodes.sort_unstable();
         nodes.dedup();
-        let mut out: Vec<&str> = nodes.into_iter().map(|k| self.extra[k].name.as_str()).collect();
+        let mut out: Vec<&str> = nodes
+            .into_iter()
+            .filter_map(|k| {
+                if k < e_len {
+                    self.extra.get(k).map(|x| x.name.as_str())
+                } else {
+                    self.runtime_extra.get(k - e_len).map(|x| x.name.as_str())
+                }
+            })
+            .collect();
         out.sort_unstable();
         out
     }
@@ -534,6 +615,11 @@ impl Animator {
         if let Some(p) = pose {
             self.rest.push((node, p));
         }
+    }
+
+    /// The rest pose [`Self::set_rest`] gave `node` (`None`: its bind pose).
+    pub fn rest_pose(&self, node: usize) -> Option<Transform> {
+        self.rest.iter().find(|(n, _)| *n == node).map(|(_, p)| *p)
     }
 
     /// Give the extra nodes (the weapon's parts) that `clip` drives the pose it leaves
@@ -596,6 +682,17 @@ impl Animator {
         self.push(clip, tag, weight, mode, fade_in)
     }
 
+    /// Raise the priority of layer `i`'s tracks by `by`: a clip played over another whose
+    /// tracks share its priority (an emote over the standing idle) takes the bones it drives
+    /// instead of sharing them.
+    pub fn lift(&mut self, i: usize, by: i32) {
+        if let Some(l) = self.layers.get_mut(i) {
+            for b in &mut l.bound {
+                b.2 += by;
+            }
+        }
+    }
+
     /// Drop every layer of role `tag` at once (no fade).
     pub fn cut(&mut self, tag: u32) {
         self.layers.retain(|l| l.tag != tag);
@@ -612,6 +709,8 @@ impl Animator {
             clip: clip.clone(),
             sequence_priority: 0,
             fade_out: DEFAULT_FADE,
+            weight_as_blend: false,
+            additive: None,
             tag,
             mode,
             bound,
@@ -740,8 +839,42 @@ impl Animator {
         self.layers.retain(|layer| layer.ease > 0.0 || !layer.leaving);
     }
 
+    /// Advance only the final pose's seam-smoothing clock by `dt` seconds, without
+    /// ticking clip time, layer fades or the locomotion phase. Used when a device
+    /// animation (such as the Pip-Boy raise/lower clip on menu real time) drives its
+    /// layer directly while the virtual world clock is held [design: pipboy.md §2].
+    pub fn advance_seam_clock(&mut self, dt: f32) {
+        if dt.is_finite() && dt > 0.0 {
+            self.last_dt += dt;
+        }
+    }
+
     /// Blend the layers into [`Self::locals`].
     pub fn pose(&mut self) {
+        self.blend_layers();
+        self.seamed = self.wrapped && self.seams.is_some();
+        if let Some(s) = self.seams.as_mut() {
+            s.smooth(&mut self.locals, self.wrapped, self.jump_seam, self.last_dt);
+            // A pose asked for again without time passing is not a second seam.
+            (self.wrapped, self.jump_seam) = (false, false);
+        }
+    }
+
+    /// Blend the layers into [`Self::locals`] without running seam smoothing or
+    /// updating rotation-alignment history. Used for temporary hidden poses (such as
+    /// Pip-Boy warm-up) so they neither freeze on `last_dt == 0` nor disturb the
+    /// live animator's smoothing history [design: pipboy.md §2].
+    pub fn pose_unsmoothed(&mut self) {
+        let saved_rotations = self.last_rotations.clone();
+        let saved_prev = self.runtime_prev_driven.clone();
+        let saved_write = self.runtime_write.clone();
+        self.blend_layers();
+        self.last_rotations = saved_rotations;
+        self.runtime_prev_driven = saved_prev;
+        self.runtime_write = saved_write;
+    }
+
+    fn blend_layers(&mut self) {
         let skel = &self.skel;
         self.scratch.clear();
         for (li, l) in self.layers.iter_mut().enumerate() {
@@ -759,8 +892,15 @@ impl Animator {
             if ease <= 0.0 || ease.is_nan() {
                 continue;
             }
+            if l.additive.is_some() {
+                continue;
+            }
+            let take_ease = if l.weight_as_blend { ease * l.weight.clamp(0.0, 1.0) } else { ease };
+            if take_ease <= 0.0 || !take_ease.is_finite() {
+                continue;
+            }
             for (slot, &(bone, track, priority)) in l.bound.iter().enumerate() {
-                self.scratch.push(Contribution { bone, priority: (l.sequence_priority, priority), weight: l.weight * ease, ease, layer: li as u16, track, slot: slot as u16 });
+                self.scratch.push(Contribution { bone, priority: (l.sequence_priority, priority), weight: l.weight * ease, ease: take_ease, layer: li as u16, track, slot: slot as u16 });
             }
         }
         self.scratch.sort_unstable_by_key(|c| (c.bone, Reverse(c.priority)));
@@ -777,6 +917,10 @@ impl Animator {
         // identity; extra nodes: their place in their model.
         self.locals.clone_from(&skel.locals);
         self.locals.extend(self.extra.iter().map(|x| x.bind));
+        let runtime_base = self.locals.len();
+        self.locals.extend(self.runtime_extra.iter().map(|x| x.bind));
+        self.runtime_write.resize(self.runtime_extra.len(), false);
+        self.runtime_write.fill(false);
         for &h in &self.held {
             self.locals[h] = Transform::IDENTITY;
         }
@@ -787,6 +931,9 @@ impl Animator {
         let mut i = 0;
         while i < self.scratch.len() {
             let bone = self.scratch[i].bone as usize;
+            if bone >= runtime_base {
+                self.runtime_write[bone - runtime_base] = true;
+            }
             // The bone's rest pose (set above).
             let bind = self.locals[bone];
             let (mut t, mut q, mut s) = (Vec3::ZERO, Vec4::ZERO, 0.0f32);
@@ -843,11 +990,81 @@ impl Animator {
                 self.locals[bone] = posed;
             }
         }
-        self.seamed = self.wrapped && self.seams.is_some();
-        if let Some(s) = self.seams.as_mut() {
-            s.smooth(&mut self.locals, self.wrapped, self.jump_seam, self.last_dt);
-            // A pose asked for again without time passing is not a second seam.
-            (self.wrapped, self.jump_seam) = (false, false);
+        // Apply additive layers (`SetAnimAdditive`) on top of the non-additive blend
+        // [documented: GECK wiki SetAnimAdditive; design].
+        let n_skel = self.skel.locals.len();
+        for l in &self.layers {
+            let Some(add) = &l.additive else { continue };
+            if l.ease <= 0.0 {
+                continue;
+            }
+            let eff = (l.weight * l.shown_ease()).clamp(0.0, 1.0);
+            if eff <= 0.0 || !eff.is_finite() {
+                continue;
+            }
+            let time = l.sample_time(phase);
+            let cycles = l.cycles();
+            let ref_time = add.reference.as_ref().map(|rc| cycle_time(add.ref_time, rc.start, rc.stop, rc.cycle_type));
+            for &(bone, track_idx, _) in &l.bound {
+                let bone = bone as usize;
+                let bind = self
+                    .rest
+                    .iter()
+                    .find(|(n, _)| *n == bone)
+                    .map(|(_, p)| *p)
+                    .unwrap_or_else(|| {
+                        if self.held.contains(&bone) {
+                            Transform::IDENTITY
+                        } else if bone < n_skel {
+                            self.skel.locals[bone]
+                        } else if bone < runtime_base {
+                            self.extra.get(bone - n_skel).map_or(Transform::IDENTITY, |x| x.bind)
+                        } else {
+                            self.runtime_extra.get(bone - runtime_base).map_or(Transform::IDENTITY, |x| x.bind)
+                        }
+                    });
+                if bone >= runtime_base {
+                    self.runtime_write[bone - runtime_base] = true;
+                }
+                let (track_name, track) = &l.clip.tracks[track_idx as usize];
+                let (ref_t, ref_r, ref_s) = match (&add.reference, ref_time) {
+                    (Some(rc), Some(rt)) => match rc.tracks.iter().find(|(n, _)| n == track_name) {
+                        Some((_, rtrack)) => (
+                            rtrack.translation.sample(rt).map_or(bind.translation, Vec3::from_array),
+                            rtrack.rotation_at(rt).map_or(bind.rotation, |[w, x, y, z]| Quat::from_xyzw(x, y, z, w).normalize()),
+                            rtrack.scale.sample(rt).map_or(bind.scale.x, |[x]| x),
+                        ),
+                        None => (bind.translation, bind.rotation, bind.scale.x),
+                    },
+                    _ => (bind.translation, bind.rotation, bind.scale.x),
+                };
+                let sample_t = track.translation.sample(time).map_or(ref_t, Vec3::from_array);
+                let sample_r = track.rotation_after(time, cycles).map_or(ref_r, |[w, x, y, z]| Quat::from_xyzw(x, y, z, w).normalize());
+                let sample_s = track.scale.sample(time).map_or(ref_s, |[x]| x);
+                let dt = sample_t - ref_t;
+                let mut dr = sample_r * ref_r.inverse();
+                if dr.w < 0.0 {
+                    dr = -dr;
+                }
+                let dr = dr.normalize();
+                let ds = if ref_s.abs() > 1e-6 { sample_s / ref_s } else { 1.0 };
+                let cur = self.locals[bone];
+                let posed = Transform {
+                    translation: cur.translation + dt * eff,
+                    rotation: (Quat::IDENTITY.slerp(dr, eff) * cur.rotation).normalize(),
+                    scale: cur.scale * Vec3::splat(1.0 + (ds - 1.0) * eff),
+                };
+                if posed.translation.is_finite() && posed.rotation.is_finite() && posed.scale.is_finite() {
+                    self.locals[bone] = posed;
+                }
+            }
+        }
+        self.runtime_prev_driven.resize(self.runtime_extra.len(), false);
+        for k in 0..self.runtime_extra.len() {
+            let active = self.runtime_write[k];
+            let prev = self.runtime_prev_driven[k];
+            self.runtime_write[k] = active || prev;
+            self.runtime_prev_driven[k] = active;
         }
     }
 
@@ -876,14 +1093,26 @@ impl Animator {
         (sum > 0.0 && q.length_squared() > 1e-12).then(|| Transform { translation: t / sum, rotation: Quat::from_vec4(q).normalize(), scale: Vec3::splat(s / sum) })
     }
 
-    /// Write the pose to the skeleton's node entities (the root excluded) and to the
-    /// extra nodes.
+    /// Write the pose to the skeleton's node entities (the root excluded), the weapon
+    /// extra nodes, and any runtime extra nodes driven by a clip (plus one reset to bind
+    /// when a clip stops driving them).
     pub fn apply(&self, transforms: &mut Query<&mut Transform>) {
-        let extra = self.extra.iter().map(|x| &x.entity).zip(self.locals.iter().skip(self.skel.locals.len()));
+        let n = self.skel.locals.len();
+        let e_len = self.extra.len();
+        let extra = self.extra.iter().map(|x| &x.entity).zip(self.locals.iter().skip(n).take(e_len));
         for (e, local) in self.nodes.iter().zip(&self.locals).skip(1).chain(extra) {
             if let Ok(mut tr) = transforms.get_mut(*e) {
                 if *tr != *local {
                     *tr = *local;
+                }
+            }
+        }
+        for (k, (x, local)) in self.runtime_extra.iter().zip(self.locals.iter().skip(n + e_len)).enumerate() {
+            if self.runtime_write.get(k).copied().unwrap_or(false) {
+                if let Ok(mut tr) = transforms.get_mut(x.entity) {
+                    if *tr != *local {
+                        *tr = *local;
+                    }
                 }
             }
         }
@@ -1650,5 +1879,182 @@ mod tests {
         // Bip01 held at the identity: B is at A (1, 0, 0) + (0, 2, 0).
         let m = a.model_space(3);
         assert!((m.translation - Vec3A::new(1.0, 2.0, 0.0)).length() < 1e-5);
+    }
+
+    #[test]
+    fn advance_seam_clock_moves_smoothed_pipboy_pose_without_ticking_ordinary_layers() {
+        let mut a = animator();
+        a.smooth_seams(Some(0.3));
+        let idle = clip(&[("A", [1.0, 0.0, 0.0], 10)], 2.0);
+        let pipboy = clip(&[("A", [9.0, 0.0, 0.0], 98)], 1.0);
+        a.begin();
+        a.want(&idle, 0, 1.0, Mode::Loop, 0.0);
+        a.end();
+        a.advance(0.1, 1.0);
+        a.pose();
+        assert!((a.locals[2].translation.x - 1.0).abs() < 1e-5);
+
+        // World clock held (dt = 0): without seam clock, smoothing freezes at shown (1.0).
+        a.begin();
+        a.want(&idle, 0, 1.0, Mode::Loop, 0.0);
+        let p = a.want(&pipboy, 90, 1.0, Mode::Once, 0.0);
+        a.layers[p].rate = 0.0;
+        a.layers[p].ease = 1.0;
+        a.end();
+        a.advance(0.0, 1.0);
+        a.pose();
+        assert!((a.locals[2].translation.x - 1.0).abs() < 1e-5, "zero dt holds shown pose");
+
+        // Advancing only the seam clock admits the raised pose without ticking idle time.
+        a.advance(0.0, 1.0);
+        a.advance_seam_clock(0.016);
+        a.pose();
+        assert!((a.locals[2].translation.x - 9.0).abs() < 1e-5, "smoothed pose reaches raised layer");
+        assert!((a.layers[0].time - 0.1).abs() < 1e-6, "ordinary idle clip stays held");
+    }
+
+    #[test]
+    fn pose_unsmoothed_ignores_zero_dt_and_preserves_seam_history() {
+        let mut a = animator();
+        a.smooth_seams(Some(0.3));
+        let idle = clip(&[("A", [1.0, 0.0, 0.0], 10)], 2.0);
+        let warm = clip(&[("A", [9.0, 0.0, 0.0], 98)], 1.0);
+        a.begin();
+        a.want(&idle, 0, 1.0, Mode::Loop, 0.0);
+        a.end();
+        a.advance(0.1, 1.0);
+        a.pose();
+        assert!((a.locals[2].translation.x - 1.0).abs() < 1e-5);
+
+        // Borrowed warm pose with last_dt == 0.0 must still evaluate the warm clip
+        // and leave seam history intact for the real frame.
+        a.advance(0.0, 1.0);
+        let saved_layers = a.layers.clone();
+        let saved_locals = a.locals.clone();
+        a.begin();
+        let p = a.want(&warm, 90, 1.0, Mode::Once, 0.0);
+        a.layers[p].ease = 1.0;
+        a.end();
+        a.pose_unsmoothed();
+        assert!((a.locals[2].translation.x - 9.0).abs() < 1e-5, "warm pose evaluates raw clip despite zero dt");
+        a.layers = saved_layers;
+        a.locals = saved_locals;
+
+        // Real frame on zero dt still shows the untouched pre-warm pose (1.0).
+        a.pose();
+        assert!((a.locals[2].translation.x - 1.0).abs() < 1e-5, "seam history was not overwritten by warm pose");
+    }
+
+    #[test]
+    fn script_weight_as_blend_and_additive_pose_compose_over_base_layers() {
+        let mut a = animator();
+        let base = clip(&[("A", [10.0, 0.0, 0.0], 50)], 1.0);
+        let overlay = clip(&[("A", [30.0, 0.0, 0.0], 1)], 1.0);
+        a.begin();
+        a.want(&base, 0, 1.0, Mode::Loop, 0.0);
+        let slot = a.want(&overlay, 0x4000_0001, 0.25, Mode::Once, 0.0);
+        a.layers[slot].sequence_priority = 2;
+        a.layers[slot].weight_as_blend = true;
+        a.end();
+        a.pose();
+        assert!((a.locals[2].translation.x - 15.0).abs() < 1e-5, "25% blend over base: {:?}", a.locals[2].translation);
+
+        // Weight 0.0 yields 100% to the base clip.
+        a.layers[slot].weight = 0.0;
+        a.pose();
+        assert!((a.locals[2].translation.x - 10.0).abs() < 1e-5, "0% blend restores base: {:?}", a.locals[2].translation);
+
+        // Vanilla layer (weight_as_blend = false) still owns its priority tier even at small weight.
+        a.layers[slot].weight_as_blend = false;
+        a.layers[slot].weight = 0.25;
+        a.pose();
+        assert!((a.locals[2].translation.x - 30.0).abs() < 1e-5, "vanilla layer keeps full priority share");
+
+        // Additive with bind-pose reference (A bind is x=1.0; add clip at x=5.0 -> delta +4.0).
+        a.cut(0x4000_0001);
+        let add_clip = clip(&[("A", [5.0, 0.0, 0.0], 1)], 1.0);
+        a.begin();
+        a.want(&base, 0, 1.0, Mode::Loop, 0.0);
+        let add_slot = a.want(&add_clip, 0x4000_0002, 0.5, Mode::Once, 0.0);
+        a.layers[add_slot].additive = Some(AdditivePose { reference: None, ref_time: 0.0 });
+        a.end();
+        a.pose();
+        assert!((a.locals[2].translation.x - 12.0).abs() < 1e-5, "bind-delta +4 * 0.5 over 10 = 12, got {:?}", a.locals[2].translation);
+
+        // Additive with explicit reference clip (ref at x=3.0; add clip at x=5.0 -> delta +2.0 * 1.0 over 10 = 12).
+        let ref_clip = clip(&[("A", [3.0, 0.0, 0.0], 1)], 1.0);
+        a.layers[add_slot].weight = 1.0;
+        a.layers[add_slot].additive = Some(AdditivePose { reference: Some(ref_clip), ref_time: 0.0 });
+        a.pose();
+        assert!((a.locals[2].translation.x - 12.0).abs() < 1e-5, "ref-delta +2 * 1.0 over 10 = 12, got {:?}", a.locals[2].translation);
+
+        // Additive rotation delta over a turned base clip.
+        let base_rot = turning("A", 30.0f32.to_radians(), 50);
+        let add_rot = turning("A", 40.0f32.to_radians(), 1);
+        let ref_rot = turning("A", 10.0f32.to_radians(), 1);
+        a.layers.clear();
+        a.begin();
+        a.want(&base_rot, 0, 1.0, Mode::Loop, 0.0);
+        let rslot = a.want(&add_rot, 0x4000_0003, 0.5, Mode::Once, 0.0);
+        a.layers[rslot].additive = Some(AdditivePose { reference: Some(ref_rot), ref_time: 0.0 });
+        a.end();
+        a.pose();
+        let expected = Quat::from_rotation_z(45.0f32.to_radians());
+        assert!(a.locals[2].rotation.angle_between(expected).to_degrees() < 0.1, "expected 45 deg, diff {} deg", a.locals[2].rotation.angle_between(expected).to_degrees());
+    }
+
+    #[test]
+    fn runtime_extra_drives_b42_nodes_without_clobbering_script_posed_nodes() {
+        let mut world = World::new();
+        let skel = skeleton();
+        let skel_nodes: Vec<_> = (0..4).map(|_| world.spawn(Transform::IDENTITY).id()).collect();
+        let weapon_slide = world.spawn(Transform::from_xyz(1.0, 0.0, 0.0)).id();
+        let attach_point = world.spawn(Transform::IDENTITY).id();
+        let needle = world.spawn(Transform::from_xyz(0.0, 2.0, 0.0)).id();
+        let lean_cam = world.spawn(Transform::from_xyz(9.0, 8.0, 7.0)).id();
+
+        let mut a = Animator::new(skel, skel_nodes, Some("Bip01"));
+        a.set_extra(vec![ExtraNode { name: "##Slide".into(), entity: weapon_slide, bind: Transform::from_xyz(1.0, 0.0, 0.0) }]);
+        a.set_runtime_extra(vec![
+            ExtraNode { name: "B42AttachPointL".into(), entity: attach_point, bind: Transform::IDENTITY },
+            ExtraNode { name: "##Needle_B42".into(), entity: needle, bind: Transform::from_xyz(0.0, 2.0, 0.0) },
+            ExtraNode { name: "LeanCam".into(), entity: lean_cam, bind: Transform::IDENTITY },
+        ]);
+
+        // Frame 1: B42 clip drives B42AttachPointL and ##needle_b42 (case-insensitive),
+        // while LeanCam is untouched by any clip.
+        let inject = clip(&[("B42AttachPointL", [3.0, 4.0, 5.0], 50), ("##needle_b42", [0.0, 6.0, 0.0], 50)], 1.0);
+        a.begin();
+        a.want(&inject, 1000, 1.0, Mode::Once, 0.0);
+        a.end();
+        a.pose();
+        {
+            let mut q = world.query::<&mut Transform>();
+            a.apply(&mut q.query_mut(&mut world));
+        }
+        assert_eq!(world.get::<Transform>(attach_point).unwrap().translation, Vec3::new(3.0, 4.0, 5.0));
+        assert_eq!(world.get::<Transform>(needle).unwrap().translation, Vec3::new(0.0, 6.0, 0.0));
+        assert_eq!(world.get::<Transform>(lean_cam).unwrap().translation, Vec3::new(9.0, 8.0, 7.0), "undriven runtime node must not be overwritten");
+        assert_eq!(world.get::<Transform>(weapon_slide).unwrap().translation, Vec3::new(1.0, 0.0, 0.0), "weapon extra stays at its bind");
+
+        // Frame 2: clip stops -> previously driven runtime nodes reset once to bind.
+        a.cut(1000);
+        a.pose();
+        {
+            let mut q = world.query::<&mut Transform>();
+            a.apply(&mut q.query_mut(&mut world));
+        }
+        assert_eq!(world.get::<Transform>(attach_point).unwrap().translation, Vec3::ZERO);
+        assert_eq!(world.get::<Transform>(needle).unwrap().translation, Vec3::new(0.0, 2.0, 0.0));
+        assert_eq!(world.get::<Transform>(lean_cam).unwrap().translation, Vec3::new(9.0, 8.0, 7.0));
+
+        // Frame 3: script moves attach_point after clip ended -> Animator leaves it untouched.
+        world.get_mut::<Transform>(attach_point).unwrap().translation = Vec3::new(11.0, 12.0, 13.0);
+        a.pose();
+        {
+            let mut q = world.query::<&mut Transform>();
+            a.apply(&mut q.query_mut(&mut world));
+        }
+        assert_eq!(world.get::<Transform>(attach_point).unwrap().translation, Vec3::new(11.0, 12.0, 13.0));
     }
 }

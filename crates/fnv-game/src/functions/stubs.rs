@@ -47,7 +47,7 @@ pub const IMPLEMENTABLE: &[(u16, &str)] = &[
 /// Why the stub `opcode` is one; `None` for an implemented or unknown opcode.
 pub fn status(opcode: u16) -> Option<Status> {
     match lookup(opcode)? {
-        Kind::Impl(_) => None,
+        Kind::Impl(_) | Kind::CodeMod { .. } => None,
         Kind::NoOp(why) => Some(Status::NoOp(why)),
         Kind::Stub(system) => Some(if let Some((_, w)) = ASSIGNED.iter().find(|(o, _)| *o == opcode) {
             Status::Assigned(w)

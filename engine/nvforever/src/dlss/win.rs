@@ -199,6 +199,7 @@ pub(super) fn start(app: &mut App) {
     let from = match source {
         FolderSource::EnvDir => ENV_DIR,
         FolderSource::BesideProgram => "beside the program",
+        FolderSource::OtherChannel => "the other channel's install, none beside the program",
     };
     note(Level::INFO, format!("folder {} ({from})", folder.display()));
     let missing = missing_files(&folder);
@@ -238,6 +239,9 @@ pub(super) fn start(app: &mut App) {
             return;
         }
     };
+    // An NVIDIA GPU beside another maker's: a second snapshot with only NVIDIA's driver, also
+    // before Streamline is loaded, for the device check to fall back on (#2921).
+    let narrowed = narrowed_probe(&snapshot);
     // What Streamline loads by name from here on is looked up in the program's folder, the DLSS
     // folder and System32 only (`limit_dll_search`).
     if let Err(why) = limit_dll_search(&folder) {
@@ -309,7 +313,7 @@ pub(super) fn start(app: &mut App) {
         let asked = if fg { "DLSS + DLSS Frame Generation + Reflex, frame-based tagging" } else { "DLSS" };
         note(Level::INFO, format!("slInit: {} (SDK 2.14.16, Vulkan, {asked}, plugins from the folder, over-the-air flags off, engine {} with a project id)", result.name(), env!("CARGO_PKG_VERSION")));
         // The device check, before the renderer is told about the interposer (preflight.rs).
-        match device_check(&api, &snapshot, fg) {
+        match device_check(&api, &snapshot, narrowed.as_ref(), fg) {
             Ok(()) => break,
             Err((reason, why)) => {
                 if std::mem::take(&mut fg) {
@@ -404,7 +408,7 @@ fn folder_allows_streamline(folder: &Path) -> Option<preflight::Pinned> {
 /// declines and the caller tries again with DLSS only: Streamline's device proxy refuses a
 /// device lacking any loaded plugin's required extension, which wgpu-hal turns into a panic
 /// [documented: `src/wrapper.cpp:816-829`; fork-notes `fg-facts.md` §2.1].
-fn device_check(api: &Api, snapshot: &Snapshot, frame_generation: bool) -> Result<(), (Unavailable, String)> {
+fn device_check(api: &Api, full: &Snapshot, narrowed: Option<&Snapshot>, frame_generation: bool) -> Result<(), (Unavailable, String)> {
     let (mut requirements, _) = self::requirements(api, FEATURE_DLSS, "DLSS").map_err(|why| (Unavailable::StreamlineRefused, why))?;
     note(Level::INFO, format!("requirements: DLSS asks for {requirements}"));
     if frame_generation {
@@ -415,19 +419,32 @@ fn device_check(api: &Api, snapshot: &Snapshot, frame_generation: bool) -> Resul
         }
         note_fg(Level::INFO, format!("requirements merged (DLSS, DLSS-G, Reflex): {requirements}"));
     }
-    let checked = preflight::judge(snapshot, &requirements).map_err(|d| (d.reason, d.why))?;
+    // The full snapshot first; when it fails and the one with only NVIDIA's driver passes, that
+    // filter is kept for the run (`keep_nvidia_only`), so the renderer sees what was checked.
+    let (checked, snapshot) = match preflight::judge(full, &requirements) {
+        Ok(checked) => (checked, full),
+        Err(declined) => match narrowed.map(|n| (preflight::judge(n, &requirements), n)) {
+            Some((Ok(checked), n)) => {
+                keep_nvidia_only(&declined.why);
+                (checked, n)
+            }
+            _ => return Err((declined.reason, declined.why)),
+        },
+    };
     note(Level::INFO, format!("device check: passed for {} (every GPU Vulkan exposes)", checked.join(", ")));
     // The same candidates `judge` checked, for the pin (preflight.rs `pin`); Bevy reads
     // `WGPU_ADAPTER_NAME` the same way (vendor/bevy_render/src/renderer/mod.rs:273-275).
     let picks = preflight::candidates(&snapshot.devices);
-    let user_name = std::env::var("WGPU_ADAPTER_NAME").ok();
+    // A GPU the player chose on the GPU row (gpu_choice.rs, #6636) stands as the variable does.
+    let user_name = std::env::var("WGPU_ADAPTER_NAME").ok().or_else(|| crate::gpu_choice::chosen().map(|g| g.name.clone()));
     let pin = match preflight::pin(&snapshot.devices, &picks, user_name.as_deref()) {
         Pin::Set(pin) => {
             note(Level::INFO, format!("adapter pin: the renderer is asked for {} (Bevy's adapter name), the one checked NVIDIA GPU", pin.name));
             Some(pin)
         }
         Pin::UserChose => {
-            note(Level::INFO, "adapter pin: none, WGPU_ADAPTER_NAME is set; every GPU Vulkan exposes passed the device check");
+            let by = if std::env::var_os("WGPU_ADAPTER_NAME").is_some() { "WGPU_ADAPTER_NAME is set" } else { "the GPU row chose one" };
+            note(Level::INFO, format!("adapter pin: none, {by}; every GPU Vulkan exposes passed the device check"));
             None
         }
         Pin::Declined(why) => {
@@ -437,6 +454,90 @@ fn device_check(api: &Api, snapshot: &Snapshot, frame_generation: bool) -> Resul
     };
     *adapters() = Some(Adapters { checked: picks.iter().map(|&i| Checked::of(&snapshot.devices[i])).collect(), pin });
     Ok(())
+}
+
+/// The GPUs again through the system's loader with only NVIDIA's driver
+/// (`VK_LOADER_DRIVERS_SELECT`, preflight.rs [`preflight::NVIDIA_DRIVER_GLOB`]), when `full`
+/// shows an NVIDIA GPU beside another maker's (#2921): a desktop CPU's integrated graphics,
+/// short of DLSS's extensions, otherwise keeps DLSS off on every such machine. The variable is
+/// set only for this probe; `keep_nvidia_only` sets it for the run when the device check needs
+/// it. `None` when the player set a filter or `WGPU_ADAPTER_NAME`, or chose another maker's GPU
+/// on the GPU row (their choice stands), the GPUs are one maker's, or the second snapshot cannot stand in for the first.
+fn narrowed_probe(full: &Snapshot) -> Option<Snapshot> {
+    if !preflight::mixed_vendors(&full.devices) {
+        return None;
+    }
+    if let Some(set) = [preflight::DRIVERS_SELECT, preflight::DRIVERS_DISABLE, "WGPU_ADAPTER_NAME"].into_iter().find(|v| std::env::var_os(v).is_some_and(|x| !x.is_empty())) {
+        note(Level::INFO, format!("NVIDIA's driver alone: not tried, {set} is set"));
+        return None;
+    }
+    // A GPU of another maker chosen on the GPU row (#6636) would be hidden by the filter.
+    if let Some(g) = crate::gpu_choice::chosen().filter(|g| g.vendor != 0 && g.vendor != preflight::NVIDIA_VENDOR) {
+        note(Level::INFO, format!("NVIDIA's driver alone: not tried, the GPU row chose {}", g.describe()));
+        return None;
+    }
+    // The loader reads the variable when an instance is made [documented: Vulkan-Loader
+    // `docs/LoaderInterfaceArchitecture.md`]; at start, before the renderer has made any.
+    std::env::set_var(preflight::DRIVERS_SELECT, preflight::NVIDIA_DRIVER_GLOB);
+    let narrowed = preflight::probe();
+    std::env::remove_var(preflight::DRIVERS_SELECT);
+    let narrowed = match narrowed {
+        Ok(n) => n,
+        Err(why) => {
+            note(Level::INFO, format!("NVIDIA's driver alone: the GPUs could not be read ({why}); not used"));
+            return None;
+        }
+    };
+    match preflight::narrowed_usable(full, &narrowed) {
+        Ok(()) => {
+            let names: Vec<&str> = narrowed.devices.iter().map(|d| d.name.as_str()).collect();
+            note(Level::INFO, format!("NVIDIA's driver alone ({}={}): the loader shows {}; used only if every GPU fails the device check", preflight::DRIVERS_SELECT, preflight::NVIDIA_DRIVER_GLOB, names.join(", ")));
+            Some(narrowed)
+        }
+        Err(why) => {
+            // An elevated process: the loader reads the filter only through its secure lookup
+            // and so ignores it (docs/dlss.md, "Started as administrator").
+            let elevated = if elevated() { "; this process runs elevated (as administrator, or with UAC off), where the Vulkan loader ignores the variable: see docs/dlss.md, Started as administrator" } else { "" };
+            note(Level::INFO, format!("NVIDIA's driver alone ({}={}): {why}{elevated}; not used", preflight::DRIVERS_SELECT, preflight::NVIDIA_DRIVER_GLOB));
+            None
+        }
+    }
+}
+
+/// Whether this process runs elevated: started as administrator, or any process with User
+/// Account Control off. The Vulkan loader then reads its environment variables only through
+/// its secure lookup [documented: Vulkan-Loader `docs/LoaderInterfaceArchitecture.md`,
+/// "Elevated Privilege Caveats"], and `VK_LOADER_DRIVERS_SELECT` is ignored [observed
+/// 2026-12-04: loader 1.4.363, UAC off, `vulkaninfo --summary` with the variable set still listed
+/// every driver's GPUs]. `false` when the token cannot be read.
+fn elevated() -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY};
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    let mut token: HANDLE = std::ptr::null_mut();
+    // SAFETY: the current process's pseudo-handle; `token` receives a handle closed below.
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
+        return false;
+    }
+    let mut elevation = TOKEN_ELEVATION { TokenIsElevated: 0 };
+    let mut written = 0u32;
+    // SAFETY: a TOKEN_ELEVATION-sized buffer for the TokenElevation class, and an open token.
+    let read = unsafe { GetTokenInformation(token, TokenElevation, (&raw mut elevation).cast(), std::mem::size_of::<TOKEN_ELEVATION>() as u32, &mut written) } != 0;
+    // SAFETY: the handle OpenProcessToken gave, closed once.
+    unsafe { CloseHandle(token) };
+    read && elevation.TokenIsElevated != 0
+}
+
+/// The loader's filter to NVIDIA's driver kept for the rest of the run (#2921): the renderer's
+/// instance, made through the interposer from the same system loader, then sees only the GPUs the
+/// narrowed device check passed. `why` is why the full check failed, for the log.
+fn keep_nvidia_only(why: &str) {
+    std::env::set_var(preflight::DRIVERS_SELECT, preflight::NVIDIA_DRIVER_GLOB);
+    note(
+        Level::INFO,
+        format!("device check: every GPU failed ({why}); NVIDIA's driver alone passed, so {}={} is kept for this run and the renderer sees only NVIDIA's GPUs", preflight::DRIVERS_SELECT, preflight::NVIDIA_DRIVER_GLOB),
+    );
 }
 
 /// What `slGetFeatureRequirements` reports beside the device check's [`Requirements`], for the
@@ -1283,6 +1384,39 @@ mod tests {
         unsafe { sl_log(LOG_TYPE_ERROR, std::ptr::null()) };
         let pending = super::super::PENDING.lock().unwrap();
         assert!(pending.iter().any(|(l, t)| *l == Level::WARN && t == "DLSS: sl: [sl] test line"));
+    }
+
+    /// #8610: a Streamline line that repeats (ignoring its time stamps and numbers) is said
+    /// once and counted, so a per-frame warning stops flooding the log; the first occurrence
+    /// is pushed (the crash and report logs keep it), the repeats are not.
+    #[test]
+    fn repeated_streamline_lines_are_folded_to_the_first() {
+        let first = "[16-36-15][sl][warn][tid:1][0s:0ms:0us]commonInterface.cpp:1[slEvaluateFeatureInternal] Exceeded VRAM budget, various performance issues including stuttering can be expected";
+        let second = "[16-36-19][sl][warn][tid:1][0s:4ms:12us]commonInterface.cpp:1[slEvaluateFeatureInternal] Exceeded VRAM budget, various performance issues including stuttering can be expected";
+        let different = "[16-36-19][sl][warn][tid:1][0s:4ms:12us]dlfgPresent.cpp:2[dlfgPresent] Out of order frame - will skip the present.";
+        assert_eq!(super::super::sl_key(first), super::super::sl_key(second), "only the time stamps differ");
+        assert_ne!(super::super::sl_key(first), super::super::sl_key(different));
+        super::super::SL_SAID.lock().unwrap().clear();
+        let pending_before = super::super::PENDING.lock().unwrap().len();
+        // SAFETY: NUL-terminated messages, as Streamline passes.
+        unsafe { sl_log(LOG_TYPE_WARN, first.as_ptr().cast()) };
+        unsafe { sl_log(LOG_TYPE_WARN, second.as_ptr().cast()) };
+        unsafe { sl_log(LOG_TYPE_WARN, different.as_ptr().cast()) };
+        unsafe { sl_log(LOG_TYPE_WARN, different.as_ptr().cast()) };
+        let pending = super::super::PENDING.lock().unwrap();
+        let sl: Vec<&String> = pending.iter().skip(pending_before).map(|(_, t)| t).filter(|t| t.starts_with("DLSS: sl: ")).collect();
+        assert_eq!(sl.len(), 2, "the repeats are not pushed: {sl:?}");
+        assert!(sl[0].contains("Exceeded VRAM budget") && sl[1].contains("Out of order frame"), "{sl:?}");
+        drop(pending);
+        let said = super::super::SL_SAID.lock().unwrap();
+        assert_eq!(said.len(), 2, "{said:?}");
+        assert!(said.iter().any(|(_, count)| *count == 2), "the repeat is counted: {said:?}");
+        drop(said);
+        super::super::report_sl();
+        // `report_sl` takes the folds; a second call says nothing.
+        assert!(super::super::SL_SAID.lock().unwrap().is_empty());
+        super::super::report_sl();
+        super::super::SL_SAID.lock().unwrap().clear();
     }
 
     #[test]

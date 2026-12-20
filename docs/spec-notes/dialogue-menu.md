@@ -193,7 +193,14 @@ Trudy's picture.
 ## 6. The menu drawn from its file: what code owns
 
 `[UI] TileMenus=DialogMenu` draws the menu from its file, off by default
-(`engine/nvf-play/src/tiles/dialog_menu.rs`, ui-tile-tree.md §6.2 step 3). This section is
+(`engine/nvf-play/src/tiles/dialog_menu.rs`, ui-tile-tree.md §6.2 step 3). With the switch
+off, nothing runs in vanilla conversations; only after a script queries a `DialogMenu` UI
+path or registers an explicit menu `1009` hook (`Game::dialog_menu_queried`) do
+`install_hook` and `publish_system` lazily build `DialogMenu` and sync its traits into
+`Game::ui_tree`, while `write_system` stays off so vector dialogue drawing and input are
+untouched (because `publish_system` runs before scripts, a script whose first and only read
+comes during a conversation sees the tree on the next frame; a hook registered at load latches
+early enough) [design, #6541]. This section is
 the contract between the file and the code. It says what code has to give the file, in
 NVForever's words, not how the file is laid out: the file itself places the rest, read at
 run time from the player's archives. Everything named below was read with `fnvtool ui tree

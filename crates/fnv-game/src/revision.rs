@@ -16,8 +16,12 @@
 //!
 //! - `SetLevel`, `ResetXP` and the closing `RewardXP` on the player do nothing (level and
 //!   experience stay, so no level-up comes again);
-//! - `RemovePerk` takes traits only (the trait menu that follows offers them again); the
-//!   other perks stay;
+//! - `RemovePerk` on the player does nothing, traits included: the trait menu that follows
+//!   opens with the player's traits taken, as the attributes page and the tag-skill menu
+//!   open on the player's S.P.E.C.I.A.L. and tags, and its Done gives and takes traits
+//!   through the perk path (`crate::chargen::TraitSheet::apply`) (#6551: the script names
+//!   only FalloutNV.esm's ten traits, so taking those alone dropped the base game's
+//!   traits and kept the add-ons' and mods');
 //! - `SetActorValue` of a skill on the player does nothing: a player's skill is its
 //!   formula over the (new) S.P.E.C.I.A.L., the tag bonus of the (new) tag skills and
 //!   the points spent at level-ups (`crate::actor_values`), so the points stay and the
@@ -27,6 +31,18 @@
 //!   `SetSPECIALPoints 40` gives the Vigor Tester the points the player's attributes add
 //!   up to now (40 or more): it opens on the player's S.P.E.C.I.A.L. to move points
 //!   around, not on 5 in each.
+//!
+//! - A trait given back in that trait menu also takes back what the script effects of
+//!   its abilities added with `ModActorValue` (#6142): Old World Blues' Skilled
+//!   (NVDLC03TraitSkilled, its ability NVDLC03TraitSkilledAE) runs `player.ModActorValue
+//!   <skill> 5` on all 13 skills in ScriptEffectStart and has no ScriptEffectFinish
+//!   [observed: `fnvtool script decompile`, OldWorldBlues.esm SCPT 0x01012EBB]. In the
+//!   original the script's `SetActorValue <skill> 0` clears it [hypothesis]; here those
+//!   calls keep the skills, so without this a trait dropped in the menu left its +5
+//!   behind. A trait kept keeps its ability, whose Start does not run again, so it adds
+//!   its bonus once. The amounts are recorded as the effect's script adds them
+//!   (`ActorExtra::ability_mods`, kept in saves). Value Modifier abilities (Good Natured)
+//!   need nothing: their effects end with the ability.
 //!
 //! The race, tag-skill and trait menus run as the script says. Each kept call is logged
 //! `revision: keeps ...`.
@@ -60,13 +76,53 @@ pub fn keeps(ctx: &Ctx, subject: FormId, what: impl FnOnce() -> String) -> bool 
     kept
 }
 
-/// Whether the revision keeps `perk` (anything but a trait); logged when the player has
-/// it.
+/// Whether the revision keeps `perk`: any perk or trait of the player's (#6551); logged
+/// when the player has it.
 pub fn keeps_perk(g: &Game, ctx: &Ctx, subject: FormId, perk: FormId) -> bool {
-    let is_trait = g.data.perks.get(&perk).is_some_and(|p| p.is_trait);
-    let kept = !is_trait && subject == FormId::PLAYER_REF && by_revision(ctx);
-    if kept && g.player.perks.contains_key(&perk) {
-        tracing::info!("revision: keeps the perk {}", g.data.name(perk));
+    let kept = subject == FormId::PLAYER_REF && by_revision(ctx);
+    if kept && g.player.perks.get(&perk).is_some_and(|&r| r > 0) {
+        let what = if g.perk_def(perk).is_some_and(|p| p.is_trait) { "trait" } else { "perk" };
+        tracing::info!("revision: keeps the {what} {}", g.data.name(perk));
     }
     kept
 }
+
+/// A `ModActorValue` run by the script effect of a perk ability (an ability effect whose
+/// source is a perk's ability spell) is recorded on its subject by that spell, for
+/// [`take_back_trait_mods`].
+pub(crate) fn note_ability_mod(g: &mut Game, ctx: &Ctx, subject: FormId, code: u16, d: f64) {
+    let Some(crate::game::InstKey::Effect { id }) = ctx.inst else { return };
+    let Some(spell) = g.effects.iter().find(|e| e.id == id && e.permanent).map(|e| e.source) else { return };
+    if !g.data.perk_ability_spells.contains(&spell) {
+        return;
+    }
+    let m = g.extra.entry(subject).or_default().ability_mods.entry(spell).or_default();
+    let v = m.get(&code).copied().unwrap_or(0.0) + d;
+    if v != 0.0 {
+        m.insert(code, v);
+    } else {
+        m.remove(&code);
+    }
+}
+
+/// A trait the player has is given back in the trait menu (`crate::chargen::TraitSheet::apply`):
+/// what its abilities' script effects added with `ModActorValue` is taken back (see the
+/// module notes).
+pub(crate) fn take_back_trait_mods(g: &mut Game, perk: FormId) {
+    if !g.player.perks.get(&perk).is_some_and(|&r| r > 0) || !g.perk_def(perk).is_some_and(|p| p.is_trait) {
+        return;
+    }
+    let spells: Vec<FormId> = g.perk_abilities().into_iter().filter(|&(p, _)| p == perk).map(|(_, s)| s).collect();
+    for spell in spells {
+        let Some(mods) = g.extra.get_mut(&FormId::PLAYER_REF).and_then(|x| x.ability_mods.remove(&spell)) else { continue };
+        for (code, d) in mods {
+            if crate::functions::actor::add_modifier(g, FormId::PLAYER_REF, code, -d).is_ok() {
+                tracing::info!("chargen: takes back {}'s {:+} to actor value {code} (its trait {} given back)", g.data.name(spell), d, g.data.name(perk));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "revision_tests.rs"]
+mod revision_tests;

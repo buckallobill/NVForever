@@ -3,6 +3,7 @@
 
 use super::*;
 use fnv_esm::raw::{write_subrecords, Subrecord};
+use fnv_game::data::MagicEffectDef;
 
 const P: FormId = FormId::PLAYER_REF;
 const MOD_PER: u32 = 0x850;
@@ -194,4 +195,337 @@ fn a_perk_is_listed_unless_hidden_playable_or_not() {
     assert!(!PerkData::of(&[0, 0, 1, 1, 1]).listed(), "Playable and Hidden: left out");
     assert!(PerkData::of(&[0, 0, 1, 0]).listed(), "4-byte DATA, not Playable: listed");
     assert_eq!(PerkData::of(&[]).ranks, 1, "no DATA: one rank");
+}
+
+/// #3400: an actor value's short name (AVIF ANAM) is read in the load order's code page,
+/// as FULL is: on a Russian install Windows-1251's "Крас." (Charisma's abbreviation, say),
+/// not the Latin-1 letters "Êðàñ." the font has no glyphs for.
+#[test]
+fn a_short_name_is_read_in_the_code_page() {
+    use fnv_util::text::CodePage;
+    let anam = [0xCA, 0xF0, 0xE0, 0xF1, b'.', 0];
+    assert_eq!(zstring(&anam, CodePage::Windows1251), "Крас.");
+    assert_eq!(zstring(b"CHR\0junk", CodePage::Windows1252), "CHR", "stops at the first NUL");
+    assert_ne!(zstring(&anam, CodePage::Windows1252), "Крас.");
+}
+
+#[test]
+fn pipboy_stats_snapshot_resolves_ttw_ini_karma_titles_for_levels_1_through_50() {
+    fn glob(fid: u32, edid: &str, v: f32) -> Vec<u8> {
+        record(b"GLOB", fid, &[sub(b"EDID", z(edid)), sub(b"FNAM", vec![b'f']), sub(b"FLTV", v.to_le_bytes().to_vec())])
+    }
+    let globs = [
+        glob(0x900, "KarmaVeryEvil", -750.0),
+        glob(0x901, "KarmaEvil", -250.0),
+        glob(0x902, "KarmaGood", 250.0),
+        glob(0x903, "KarmaVeryGood", 750.0),
+    ]
+    .concat();
+    let player = record(b"NPC_", 0x7, &[sub(b"EDID", z("Player")), sub(b"DATA", [100i32.to_le_bytes().to_vec(), vec![5; 7]].concat())]);
+    let bytes = [tes4(), top(b"GLOB", &globs), top(b"NPC_", &player)].concat();
+    let plugins: &'static [fnv_esm::Plugin] = Box::leak(Box::new([fnv_esm::Plugin::parse(&bytes, "Karma.esm".into()).unwrap()]));
+    let lo: &'static LoadOrder<'static> = Box::leak(Box::new(LoadOrder::new(plugins).unwrap()));
+    let schema: &'static Schema = Box::leak(Box::new(Schema::load_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../../schemas/fnv")).unwrap()));
+    let mut forms = Forms::new(lo, schema);
+    let mut sim = SimState::new(lo, schema, &fnv_world::WorldIndex::default());
+    let mut script = ScriptState::over_plugins(plugins);
+
+    // No TTW.ini and no sKarmicTitle* setting in the synthetic plugin: the title is the
+    // alignment word, and the tile's setting title is None.
+    {
+        let g = &mut script.rt.as_mut().unwrap().game;
+        g.player.level = Some(45);
+        gf::set_actor_value_current(g, P, av::KARMA, -500.0).unwrap();
+    }
+    let vanilla = snapshot(&mut forms, &mut sim, Some(&mut script));
+    assert_eq!(vanilla.karma_title.as_deref(), Some("Evil"));
+    assert_eq!(vanilla.karma_setting_title, None);
+
+    // Synthetic TTW.ini with level 1..=50 titles across Good, Neutral, and Evil.
+    let mut ini = String::from("[Karma Titles]\n");
+    for lvl in 1..=50 {
+        ini.push_str(&format!("sKarmicTitleGood{lvl}=SynthGood{lvl}\n"));
+        ini.push_str(&format!("sKarmicTitleNeutral{lvl}=SynthNeutral{lvl}\n"));
+        ini.push_str(&format!("sKarmicTitleEvil{lvl}=SynthEvil{lvl}\n"));
+    }
+    script.rt.as_mut().unwrap().game.mod_files.write_bytes("NVSE/Plugins/TTW.ini", ini.as_bytes());
+
+    let evil_45 = snapshot(&mut forms, &mut sim, Some(&mut script));
+    assert_eq!(evil_45.karma_title.as_deref(), Some("SynthEvil45"));
+    assert_eq!(evil_45.karma_setting_title.as_deref(), Some("SynthEvil45"));
+
+    {
+        let g = &mut script.rt.as_mut().unwrap().game;
+        g.player.level = Some(50);
+        gf::set_actor_value_current(g, P, av::KARMA, 800.0).unwrap();
+    }
+    let good_50 = snapshot(&mut forms, &mut sim, Some(&mut script));
+    assert_eq!(good_50.karma_title.as_deref(), Some("SynthGood50"));
+    assert_eq!(good_50.karma_setting_title.as_deref(), Some("SynthGood50"));
+
+    {
+        let g = &mut script.rt.as_mut().unwrap().game;
+        g.player.level = Some(31);
+        gf::set_actor_value_current(g, P, av::KARMA, 0.0).unwrap();
+    }
+    let neutral_31 = snapshot(&mut forms, &mut sim, Some(&mut script));
+    assert_eq!(neutral_31.karma_title.as_deref(), Some("SynthNeutral31"));
+    assert_eq!(neutral_31.karma_setting_title.as_deref(), Some("SynthNeutral31"));
+}
+
+#[test]
+fn pipboy_stats_karma_alignment_reads_runtime_karma_globals() {
+    let glob = |fid: u32, edid: &str, v: f32| {
+        record(b"GLOB", fid, &[sub(b"EDID", z(edid)), sub(b"FNAM", vec![b'f']), sub(b"FLTV", v.to_le_bytes().to_vec())])
+    };
+    let globs = [
+        glob(0x910, "KarmaVeryEvil", -750.0),
+        glob(0x911, "KarmaEvil", -250.0),
+        glob(0x912, "KarmaGood", 250.0),
+        glob(0x913, "KarmaVeryGood", 750.0),
+    ]
+    .concat();
+    let player = record(b"NPC_", 0x7, &[sub(b"EDID", z("Player")), sub(b"DATA", [100i32.to_le_bytes().to_vec(), vec![5; 7]].concat())]);
+    let bytes = [tes4(), top(b"GLOB", &globs), top(b"NPC_", &player)].concat();
+    let plugins: &'static [fnv_esm::Plugin] = Box::leak(Box::new([fnv_esm::Plugin::parse(&bytes, "KarmaRuntime.esm".into()).unwrap()]));
+    let lo: &'static LoadOrder<'static> = Box::leak(Box::new(LoadOrder::new(plugins).unwrap()));
+    let schema: &'static Schema = Box::leak(Box::new(Schema::load_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../../schemas/fnv")).unwrap()));
+    let mut forms = Forms::new(lo, schema);
+    let mut sim = SimState::new(lo, schema, &fnv_world::WorldIndex::default());
+    let mut script = ScriptState::over_plugins(plugins);
+
+    {
+        let g = &mut script.rt.as_mut().unwrap().game;
+        g.player.level = Some(1);
+        gf::set_actor_value_current(g, P, av::KARMA, 150.0).unwrap();
+    }
+    let before = snapshot(&mut forms, &mut sim, Some(&mut script));
+    assert_eq!(before.karma.as_ref().map(|(_, w, _)| *w), Some("Neutral"));
+
+    // Lower KarmaGood at runtime from 250 -> 100; Pip-Boy Stats must reflect "Good" immediately.
+    sim.world.set_global(FormId(0x912), 100.0).unwrap();
+    let after = snapshot(&mut forms, &mut sim, Some(&mut script));
+    assert_eq!(after.karma.as_ref().map(|(_, w, _)| *w), Some("Good"));
+}
+
+#[test]
+fn pipboy_stats_skips_unnamed_perks() {
+    let named_id = FormId(0x920);
+    let no_full_id = FormId(0x921);
+    let blank_full_id = FormId(0x922);
+    let perks = [
+        record(b"PERK", named_id.0, &[sub(b"EDID", z("NamedPerk")), sub(b"FULL", z("Named Perk")), sub(b"DATA", vec![0, 1, 1, 1, 0])]),
+        record(b"PERK", no_full_id.0, &[sub(b"EDID", z("HelperNoFull")), sub(b"DATA", vec![0, 1, 1, 1, 0])]),
+        record(b"PERK", blank_full_id.0, &[sub(b"EDID", z("HelperBlankFull")), sub(b"FULL", z("   ")), sub(b"DATA", vec![0, 1, 1, 1, 0])]),
+    ]
+    .concat();
+    let player = record(b"NPC_", 0x7, &[sub(b"EDID", z("Player")), sub(b"DATA", [100i32.to_le_bytes().to_vec(), vec![5; 7]].concat())]);
+    let bytes = [tes4(), top(b"PERK", &perks), top(b"NPC_", &player)].concat();
+    let plugins: &'static [fnv_esm::Plugin] = Box::leak(Box::new([fnv_esm::Plugin::parse(&bytes, "UnnamedPerks.esm".into()).unwrap()]));
+    let lo: &'static LoadOrder<'static> = Box::leak(Box::new(LoadOrder::new(plugins).unwrap()));
+    let schema: &'static Schema = Box::leak(Box::new(Schema::load_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../../schemas/fnv")).unwrap()));
+    let mut forms = Forms::new(lo, schema);
+    let mut sim = SimState::new(lo, schema, &fnv_world::WorldIndex::default());
+    let mut script = ScriptState::over_plugins(plugins);
+
+    {
+        let g = &mut script.rt.as_mut().unwrap().game;
+        g.player.perks.insert(named_id, 1);
+        g.player.perks.insert(no_full_id, 1);
+        g.player.perks.insert(blank_full_id, 1);
+    }
+
+    let snap = snapshot(&mut forms, &mut sim, Some(&mut script));
+    let names: Vec<&str> = snap.perks.iter().map(|r| r.name.as_str()).collect();
+    assert_eq!(names, vec!["Named Perk"]);
+}
+
+#[test]
+fn pipboy_stats_reads_growing_avs_from_av_damage_pool() {
+    let mut state = wearing(&[]);
+    let g = &mut state.rt.as_mut().unwrap().game;
+    gf::add_actor_value_damage(g, P, fnv_game::aid::RAD_LEVEL, 250.0);
+    gf::add_actor_value_damage(g, P, fnv_game::aid::DEHYDRATION, 300.0);
+    gf::add_actor_value_damage(g, P, fnv_game::aid::HUNGER, 175.0);
+    gf::add_actor_value_damage(g, P, fnv_game::aid::SLEEP_DEPRIVATION, 90.0);
+
+    assert_eq!(shown_and_permanent(g, fnv_game::aid::RAD_LEVEL), Some((250.0, 0.0)));
+    assert_eq!(shown_and_permanent(g, fnv_game::aid::DEHYDRATION), Some((300.0, 0.0)));
+    assert_eq!(shown_and_permanent(g, fnv_game::aid::HUNGER), Some((175.0, 0.0)));
+    assert_eq!(shown_and_permanent(g, fnv_game::aid::SLEEP_DEPRIVATION), Some((90.0, 0.0)));
+
+    gf::restore_actor_value_damage(g, P, fnv_game::aid::RAD_LEVEL, 100.0);
+    assert_eq!(shown_and_permanent(g, fnv_game::aid::RAD_LEVEL), Some((150.0, 0.0)));
+}
+
+/// MGEF DATA as [`mgef`], with its archetype (0 Value Modifier, 1 Script).
+fn mgef_of(fid: u32, edid: &str, full: &str, flags: u32, archetype: u32, av: i32) -> Vec<u8> {
+    let data = [u32s(&[flags]), 0f32.to_le_bytes().to_vec(), u32s(&[0]), vec![0xFF; 8], vec![0; 4], vec![0; 4], 1f32.to_le_bytes().to_vec(), vec![0; 24], vec![0; 8], u32s(&[archetype]), av.to_le_bytes().to_vec()].concat();
+    let mut subs = vec![sub(b"EDID", z(edid))];
+    if !full.is_empty() {
+        subs.push(sub(b"FULL", z(full)));
+    }
+    subs.push(sub(b"DATA", data));
+    record(b"MGEF", fid, &subs)
+}
+
+/// SPEL of SPIT `kind` (0 Actor Effect, 1 Disease, 4 Ability) with its effects.
+fn spel(fid: u32, edid: &str, full: &str, kind: u32, effects: Vec<Vec<Subrecord>>) -> Vec<u8> {
+    let mut subs = vec![sub(b"EDID", z(edid))];
+    if !full.is_empty() {
+        subs.push(sub(b"FULL", z(full)));
+    }
+    subs.push(sub(b"SPIT", [u32s(&[kind, 0, 0]), vec![0; 4]].concat()));
+    subs.extend(effects.into_iter().flatten());
+    record(b"SPEL", fid, &subs)
+}
+
+/// EFID + EFIT as [`effect`], lasting `duration` seconds (a cast spell's effect of
+/// duration 0 is over at once).
+fn lasting(base: u32, magnitude: u32, duration: u32, av: i32, conds: Vec<Subrecord>) -> Vec<Subrecord> {
+    let mut v = vec![sub(b"EFID", base.to_le_bytes().to_vec()), sub(b"EFIT", [u32s(&[magnitude, 0, duration, 0]), av.to_le_bytes().to_vec()].concat())];
+    v.extend(conds);
+    v
+}
+
+const XP_NOTE: u32 = 0x940;
+const SILENT_SCRIPT: u32 = 0x941;
+const REDUCE_END: u32 = 0x942;
+const WELL_RESTED: u32 = 0x950;
+const RAD_POISONING: u32 = 0x951;
+const UNNAMED: u32 = 0x952;
+const SCRIPT_ONLY: u32 = 0x953;
+const ENDURANCE: u16 = 7;
+
+/// The game, sim and records over a plugin of spells shaped as #7352's: Well Rested (an
+/// actor effect whose one effect is a Script effect flagged Display Name Only, FULL
+/// "+10% XP"), a disease (Endurance -2, and Perception +4 only while Luck is 7 or more,
+/// as radiation poisoning's Regen is only with Rad Child), a spell with no name and one
+/// whose only effect is a script effect without Display Name Only.
+fn spells_game(luck: f64) -> (Forms, SimState, ScriptState) {
+    let mgefs = [
+        mgef_of(XP_NOTE, "XpNoteEffect", "+10% XP", MagicEffectDef::DISPLAY_NAME_ONLY, 1, -1),
+        mgef_of(SILENT_SCRIPT, "SilentEffect", "Silent", 0, 1, -1),
+        mgef_of(REDUCE_END, "RedEnd", "", 2 | 4, 0, ENDURANCE as i32),
+        mgef(MOD_PER, "IncPer", 2, 6),
+    ]
+    .concat();
+    let spels = [
+        spel(WELL_RESTED, "WellRestedSpell", "Well Rested", 0, vec![lasting(XP_NOTE, 0, 600, -1, vec![])]),
+        spel(RAD_POISONING, "RadPoisoning", "Radiation Poisoning", 1, vec![lasting(REDUCE_END, 2, 600, ENDURANCE as i32, vec![]), lasting(MOD_PER, 4, 600, 6, vec![luck_at_least(7.0)])]),
+        spel(UNNAMED, "HelperSpell", "", 0, vec![lasting(MOD_PER, 1, 600, 6, vec![])]),
+        spel(SCRIPT_ONLY, "ScriptOnlySpell", "Script Only", 0, vec![lasting(SILENT_SCRIPT, 0, 600, -1, vec![])]),
+    ]
+    .concat();
+    let player = record(b"NPC_", 0x7, &[sub(b"EDID", z("Player")), sub(b"DATA", [100i32.to_le_bytes().to_vec(), vec![5; 7]].concat())]);
+    let bytes = [tes4(), top(b"MGEF", &mgefs), top(b"SPEL", &spels), top(b"NPC_", &player)].concat();
+    let plugins: &'static [fnv_esm::Plugin] = Box::leak(Box::new([fnv_esm::Plugin::parse(&bytes, "Spells.esm".into()).unwrap()]));
+    let lo: &'static LoadOrder<'static> = Box::leak(Box::new(LoadOrder::new(plugins).unwrap()));
+    let schema: &'static Schema = Box::leak(Box::new(Schema::load_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../../schemas/fnv")).unwrap()));
+    let forms = Forms::new(lo, schema);
+    let sim = SimState::new(lo, schema, &fnv_world::WorldIndex::default());
+    let mut script = ScriptState::over_plugins(plugins);
+    {
+        let g = &mut script.rt.as_mut().unwrap().game;
+        for (code, v) in [(PERCEPTION, 5.0), (ENDURANCE, 5.0), (LUCK, luck)] {
+            gf::set_actor_value_current(g, P, code, v).unwrap();
+        }
+        // As CastImmediateOnSelf: the spells' effects with their durations.
+        for spell in [WELL_RESTED, RAD_POISONING, UNNAMED, SCRIPT_ONLY] {
+            g.apply_magic_item(P, FormId(spell), Some(P), false);
+        }
+        assert_eq!(g.data.sig(FormId(WELL_RESTED)), Some(*b"SPEL"));
+        assert!(g.effects.iter().any(|e| e.target == P && e.source == FormId(WELL_RESTED)), "Well Rested is on the player: {:?}", g.effects);
+    }
+    (forms, sim, script)
+}
+
+/// #7352: an actor effect spell and a disease on the player are listed on EFF by the
+/// spell's name: Well Rested with its Display Name Only effect's name, the disease with
+/// its value changes; a spell with no name or nothing to show is not.
+#[test]
+fn active_spells_are_listed_on_eff() {
+    let (mut forms, mut sim, mut script) = spells_game(5.0);
+    let snap = snapshot(&mut forms, &mut sim, Some(&mut script));
+    let lines: Vec<(&str, &str)> = snap.effects.iter().map(|l| (l.name.as_str(), l.text.as_str())).collect();
+    let endurance = forms.short_name(ENDURANCE);
+    let rads = model::changes_text(&[Change { value: endurance, amount: 2.0, detrimental: true }]);
+    assert_eq!(lines, vec![("Well Rested", "+10% XP"), ("Radiation Poisoning", rads.as_str())]);
+}
+
+/// #7352's second case: an effect held inactive by its conditions (radiation poisoning's
+/// Regen without Rad Child) is not listed, and is once the condition holds.
+#[test]
+fn a_spell_effect_shows_while_its_condition_holds() {
+    let (mut forms, mut sim, mut script) = spells_game(7.0);
+    let snap = snapshot(&mut forms, &mut sim, Some(&mut script));
+    let line = snap.effects.iter().find(|l| l.name == "Radiation Poisoning").expect("the disease is listed");
+    let changes = [
+        Change { value: forms.short_name(ENDURANCE), amount: 2.0, detrimental: true },
+        Change { value: forms.short_name(PERCEPTION), amount: 4.0, detrimental: false },
+    ];
+    assert_eq!(line.text, model::changes_text(&changes));
+}
+
+#[test]
+fn only_aid_items_and_spells_are_sources_of_their_own_lines() {
+    assert!(listed_source(Some(*b"ALCH")));
+    assert!(listed_source(Some(*b"SPEL")));
+    assert!(!listed_source(Some(*b"ENCH")));
+    assert!(!listed_source(Some(*b"INGR")));
+    assert!(!listed_source(None));
+}
+
+/// #8387: the ITEMS card leaves out an apparel enchantment's effect whose conditions fail
+/// for the player now, by the game's own check, as the EFF list does (#2495): the glasses'
+/// Perception +2 shows only with Luck 7 [hypothesis: the original's card hides them].
+/// Without the scripts' game every effect shows.
+#[test]
+fn the_item_card_leaves_out_an_effect_whose_condition_fails() {
+    use crate::pipboy::items::info_of;
+    let plugins: &'static [fnv_esm::Plugin] = Box::leak(Box::new([plugin()]));
+    let lo: &'static LoadOrder<'static> = Box::leak(Box::new(LoadOrder::new(plugins).unwrap()));
+    let schema: &'static Schema = Box::leak(Box::new(Schema::load_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../../schemas/fnv")).unwrap()));
+    let mut forms = Forms::new(lo, schema);
+    let mut sim = SimState::new(lo, schema, &fnv_world::WorldIndex::default());
+    let mut script = ScriptState::over_plugins(plugins);
+    let row = |item: u32| crate::menu::model::Row {
+        item: FormId(item),
+        at: None,
+        name: "Thing".into(),
+        count: 1,
+        weight: None,
+        value: None,
+        kind: Some(fnv_sim::forms::ItemKind::Armor),
+        equipped: false,
+        quest: false,
+        condition: None,
+        icon: None,
+        price: None,
+        bartered: false,
+        loaded: false,
+        dim: false,
+        mods: 0,
+        mods_value: 0,
+        folder: None,
+        reference: None,
+        live: false,
+        source: None,
+        ysi: None,
+    };
+    let set_luck = |sim: &mut SimState, script: &mut ScriptState, v: f64| {
+        crate::script::with_world(script.rt.as_mut().unwrap(), sim, |rt| gf::set_actor_value_current(&mut rt.game, P, LUCK, v).unwrap());
+    };
+    set_luck(&mut sim, &mut script, 5.0);
+    assert_eq!(info_of(&row(GLASSES), None, &mut sim, Some(&mut forms), Some(&mut script)).effects, None);
+    // Effects without conditions always show.
+    let hat = info_of(&row(HAT), None, &mut sim, Some(&mut forms), Some(&mut script)).effects;
+    assert!(hat.as_deref().is_some_and(|t| t.matches('+').count() == 2), "{hat:?}");
+    assert_eq!(hat, info_of(&row(HAT), None, &mut sim, Some(&mut forms), None).effects);
+    set_luck(&mut sim, &mut script, 8.0);
+    let shown = info_of(&row(GLASSES), None, &mut sim, Some(&mut forms), Some(&mut script)).effects;
+    assert!(shown.as_deref().is_some_and(|t| t.ends_with("+2")), "{shown:?}");
+    // No game to ask: the card lists the effect as the record has it.
+    set_luck(&mut sim, &mut script, 5.0);
+    assert_eq!(info_of(&row(GLASSES), None, &mut sim, Some(&mut forms), None).effects, shown);
 }

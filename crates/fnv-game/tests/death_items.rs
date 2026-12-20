@@ -179,6 +179,26 @@ fn a_kill_adds_the_list_at_the_references_level_once() {
     assert_eq!(count(&mut g, ODD_REF, MEAT) + count(&mut g, ODD_REF, HIDE), 0);
 }
 
+/// A co-op guest's game is told an actor died (it does not run the kill): its body must
+/// still hold the death item, or an animal's body is empty for the guest.
+#[test]
+fn a_death_heard_from_the_host_gives_the_body_its_death_item_once() {
+    let f = fixture();
+    let mut g = game(&f);
+    g.player_entered(Some(FormId(ZONE_CELL)));
+    // Just marking it dead (what the guest did) adds nothing.
+    g.extra.entry(FormId(IN_ZONE)).or_default().dead = true;
+    assert_eq!(count(&mut g, IN_ZONE, HIDE), 0);
+    g.resurrect(FormId(IN_ZONE), false);
+    // The death as heard: the zone's level 5 gives the hide, as a kill does.
+    assert!(g.die_as_in_host_game(FormId(IN_ZONE)));
+    assert!(g.is_dead(FormId(IN_ZONE)));
+    assert_eq!((count(&mut g, IN_ZONE, HIDE), count(&mut g, IN_ZONE, MEAT), count(&mut g, IN_ZONE, TAIL)), (1, 0, 1));
+    // Heard again: nothing more.
+    assert!(!g.die_as_in_host_game(FormId(IN_ZONE)));
+    assert_eq!(count(&mut g, IN_ZONE, HIDE), 1);
+}
+
 #[test]
 fn a_resurrected_actor_that_dies_again_gets_another() {
     let f = fixture();

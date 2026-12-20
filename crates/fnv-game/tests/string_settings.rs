@@ -114,6 +114,52 @@ fn query(g: &mut Game, body: &str) -> Result<XVal, String> {
 fn value(g: &mut Game, expression: &str) -> XVal {
     query(g, &format!("SetFunctionValue ({expression})")).unwrap()
 }
+
+#[test]
+fn level_abbreviation_has_a_string_default_and_accepts_overrides() {
+    let mut f = fixture();
+    assert_eq!(value(&mut game(&f), "GetStringSetting \"sLevelAbbrev\""), XVal::Str("Level".into()));
+    f.forms.settings.insert("slevelabbrev".into(), Setting::Str("Lvl.".into()));
+    let mut g = game(&f);
+    assert_eq!(value(&mut g, "GetStringSetting \"SLEVELABBREV\""), XVal::Str("Lvl.".into()));
+    query(&mut g, "SetStringSetting \"sLevelAbbrev\" \"Lv\"").unwrap();
+    assert_eq!(value(&mut g, "GetStringSetting \"sLevelAbbrev\""), XVal::Str("Lv".into()));
+}
+
+#[test]
+fn onscreen_builtin_string_gmsts_resolve_when_omitted_and_accept_overrides() {
+    let mut f = fixture();
+    // Remove the fixture's explicit sTargetTypeTalk record to verify the built-in default.
+    f.forms.settings.remove("stargettypetalk");
+    let mut g = game(&f);
+    for (edid, expected) in [
+        ("sHelp", "Help"),
+        ("sTargetTypeTalk", "Talk"),
+        ("sTargetTypeOpen", "Open"),
+        ("sTargetTypeActivate", "Activate"),
+        ("sSneakHidden", "[HIDDEN]"),
+        ("sSneakDetected", "[DETECTED]"),
+    ] {
+        assert_eq!(
+            value(&mut g, &format!("GetStringSetting \"{edid}\"")),
+            XVal::Str(expected.into()),
+            "default for {edid}"
+        );
+    }
+    // Runtime SetStringSetting overrides built-in defaults cleanly.
+    query(&mut g, "SetStringSetting \"sHelp\" \"Manual\"").unwrap();
+    assert_eq!(value(&mut g, "GetStringSetting \"sHelp\""), XVal::Str("Manual".into()));
+    query(&mut g, "SetStringSetting \"sTargetTypeTalk\" \"Trade\"").unwrap();
+    assert_eq!(value(&mut g, "GetStringSetting \"sTargetTypeTalk\""), XVal::Str("Trade".into()));
+
+    // Explicit plugin GMST record wins over built-in default.
+    f.forms.settings.insert("shelp".into(), Setting::Str("Topics".into()));
+    f.forms.settings.insert("ssneakdetected".into(), Setting::Str("[SEEN]".into()));
+    let mut g_plugin = game(&f);
+    assert_eq!(value(&mut g_plugin, "GetStringSetting \"sHelp\""), XVal::Str("Topics".into()));
+    assert_eq!(value(&mut g_plugin, "GetStringSetting \"sSneakDetected\""), XVal::Str("[SEEN]".into()));
+    assert_eq!(value(&mut g_plugin, "GetStringSetting \"sTargetTypeOpen\""), XVal::Str("Open".into()));
+}
 #[test]
 fn source_driver_and_local_values_preserve_case_empty_and_percent_strings() {
     let f = fixture();
@@ -194,6 +240,49 @@ fn console_legacy_and_numeric_neighbors_share_readback_and_session_transfer() {
         value(&mut g, "GetStringSetting \"sMissingSetting\""),
         XVal::Str(String::new())
     );
+    // The fallback is `fnv_ui::strings::BUILT_IN`'s label, the one the menus draw:
+    // `inventory_menu.xml`'s headline shows `&-sInventoryWeight;` [documented], and the
+    // original's screen reads "Wg" there [observed: docs/spec-notes/screen-strings-observed.md,
+    // the Pip-Boy ITEMS page and the container menu, capture o40].
+    assert_eq!(
+        value(&mut g, "GetStringSetting \"sInventoryWeight\""),
+        XVal::Str("Wg".into())
+    );
+    assert_eq!(
+        value(&mut g, "GetStringSetting \"sInventoryCaps\""),
+        XVal::Str("Caps".into())
+    );
+    // Explicit ESM record overrides (including empty strings) and runtime SetStringSetting
+    // overrides always take precedence over `fnv_ui::strings::BUILT_IN` fallbacks.
+    {
+        let mut f_override = fixture();
+        f_override
+            .forms
+            .settings
+            .insert("sinventoryweight".into(), Setting::Str("CustomWeight".into()));
+        f_override
+            .forms
+            .settings
+            .insert("sinventorycaps".into(), Setting::Str(String::new()));
+        let mut g_override = game(&f_override);
+        assert_eq!(
+            value(&mut g_override, "GetStringSetting \"sInventoryWeight\""),
+            XVal::Str("CustomWeight".into())
+        );
+        assert_eq!(
+            value(&mut g_override, "GetStringSetting \"sInventoryCaps\""),
+            XVal::Str(String::new())
+        );
+        query(
+            &mut g_override,
+            "SetStringSetting \"sInventoryWeight\" \"RuntimeWeight\"",
+        )
+        .unwrap();
+        assert_eq!(
+            value(&mut g_override, "GetStringSetting \"sInventoryWeight\""),
+            XVal::Str("RuntimeWeight".into())
+        );
+    }
     let saved = g.world.snapshot();
     let session = g.world.take_session();
     let mut restored = World::restore(&f.forms, &f.refs, &saved).unwrap();

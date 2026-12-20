@@ -1,0 +1,98 @@
+{
+  "schema": "nvf.nvse.probe.catalog/1",
+  "catalog_id": "wave4_get_respawn",
+  "description": "Wave 4 read-only staging probe confirming GetRespawn opcode 5388 (0x150C) between GetPaired (5387 / 0x150B) and GetPermanent (5390 / 0x150E) and verifying live runtime returns across CONT, NPC_, CREA, MISC, WEAP, and SetContainerRespawns. official_masters lists the 10 canonical base masters required by harness.py; the 2026-12-08 isolated staging run loaded FalloutNV.esm only.",
+  "game_version": "Fallout: New Vegas 1.4.0.525 (040020D0)",
+  "xnvse_version": "6.4.9",
+  "official_masters": [
+    "FalloutNV.esm",
+    "DeadMoney.esm",
+    "HonestHearts.esm",
+    "OldWorldBlues.esm",
+    "LonesomeRoad.esm",
+    "GunRunnersArsenal.esm",
+    "CaravanPack.esm",
+    "ClassicPack.esm",
+    "MercenaryPack.esm",
+    "TribalPack.esm"
+  ],
+  "extender_versions": {
+    "JIP LN NVSE": "57.30 (5730)",
+    "JohnnyGuitarNVSE": "528"
+  },
+  "batches": [
+    {
+      "id": "w4_get_respawn",
+      "title": "Wave 4: GetRespawn opcode and actor-reference runtime behavior",
+      "extender": "xNVSE",
+      "required_plugins": [
+        "jip_nvse.dll"
+      ],
+      "probes": [
+        {
+          "id": "w4_p6850_get_respawn",
+          "bucket": "nvse_respawn",
+          "extender": "xNVSE",
+          "required_plugins": [
+            "jip_nvse.dll"
+          ],
+          "optional_extender": false,
+          "requires_world": true,
+          "mutates_state": false,
+          "requires_fixture": null,
+          "requires_isolated_staging": true,
+          "spec_file": "docs/spec-notes/simulation.md",
+          "spec_line": 157,
+          "functions_tested": [
+            "GetCommandOpcode",
+            "GetRespawn",
+            "GetPaired",
+            "GetPermanent",
+            "SetContainerRespawns"
+          ],
+          "claim": "Verify GetRespawn opcode (5388 / 0x150C) alongside GetPaired (5387 / 0x150B) and GetPermanent (5390 / 0x150E) and confirm GetRespawn returns 1 only on a placed actor reference whose base has Respawn, and 0 for containers (including SetContainerRespawns 1), base-form arguments, and non-actor forms.",
+          "expected": "GetRespawn_dec=5388 GetRespawn_hex=0x150C; cont0/cont1/after_set1/npc/crea_base/misc/weap=0; crea_ref=1.",
+          "script_lines": [
+            "int op = GetCommandOpcode \"GetRespawn\"",
+            "int opPaired = GetCommandOpcode \"GetPaired\"",
+            "int opPerm = GetCommandOpcode \"GetPermanent\"",
+            "PrintToConsole \"PROBE|w4_p6850_get_respawn|GetRespawn_dec=%g GetRespawn_hex=0x%X GetPaired_dec=%g GetPaired_hex=0x%X GetPermanent_dec=%g GetPermanent_hex=0x%X\" op op opPaired opPaired opPerm opPerm",
+            "ref rCont0 = GetFormFromMod \"FalloutNV.esm\" \"00179B2C\"",
+            "ref rCont1 = GetFormFromMod \"FalloutNV.esm\" \"00177BEE\"",
+            "ref rNpc = GetFormFromMod \"FalloutNV.esm\" \"00104C0C\"",
+            "ref rCrea = GetFormFromMod \"FalloutNV.esm\" \"001710AA\"",
+            "ref rMisc = GetFormFromMod \"FalloutNV.esm\" \"0000000F\"",
+            "ref rWeap = GetFormFromMod \"FalloutNV.esm\" \"000E3778\"",
+            "ref refCont0 = Player.PlaceAtMe rCont0 1",
+            "ref refCont1 = Player.PlaceAtMe rCont1 1",
+            "ref refNpc = Player.PlaceAtMe rNpc 1",
+            "ref refCrea = Player.PlaceAtMe rCrea 1",
+            "int c0b = GetRespawn rCont0",
+            "int c0r = refCont0.GetRespawn",
+            "int c1b = GetRespawn rCont1",
+            "int c1r = refCont1.GetRespawn",
+            "PrintToConsole \"PROBE|w4_p6850_get_respawn|cont0_base=%g cont0_ref=%g cont1_base=%g cont1_ref=%g\" c0b c0r c1b c1r",
+            "SetContainerRespawns 1 rCont0",
+            "int s1b = GetRespawn rCont0",
+            "int s1r = refCont0.GetRespawn",
+            "SetContainerRespawns 0 rCont0",
+            "int s0b = GetRespawn rCont0",
+            "int s0r = refCont0.GetRespawn",
+            "PrintToConsole \"PROBE|w4_p6850_get_respawn|cont0_after_set1_base=%g cont0_after_set1_ref=%g cont0_after_set0_base=%g cont0_after_set0_ref=%g\" s1b s1r s0b s0r",
+            "int nb = GetRespawn rNpc",
+            "int nr = refNpc.GetRespawn",
+            "int cb = GetRespawn rCrea",
+            "int cr = refCrea.GetRespawn",
+            "int mb = GetRespawn rMisc",
+            "int wb = GetRespawn rWeap",
+            "PrintToConsole \"PROBE|w4_p6850_get_respawn|npc_base=%g npc_ref=%g crea_base=%g crea_ref=%g misc_caps_base=%g weap_9mm_base=%g\" nb nr cb cr mb wb",
+            "refCont0.Disable",
+            "refCont1.Disable",
+            "refNpc.Disable",
+            "refCrea.Disable"
+          ]
+        }
+      ]
+    }
+  ]
+}

@@ -53,6 +53,13 @@
 //!   late tail of an impulse carries its level's energy. Density scales the comb lengths
 //!   (half to whole), Diffusion the all-pass gain (up to [`ALLPASS_GAIN`]). Room Rolloff
 //!   Factor is 0 in every preset and not used.
+//! - **The level** [design, #5830]: everything reflected plays [`LEVEL_TRIM_MB`] (10 dB)
+//!   under the preset's own levels. Taken as written, the presets are very wet (Small
+//!   Room's late reverb is 5 dB under the dry sound and rings 1.1 s, louder than Large
+//!   Room's), and the owner heard Doc Mitchell's small house as a large open space. The
+//!   original plays no reverb on PC as shipped (`bEnableEnviroEffectsOnPC=0`,
+//!   docs/spec-notes/audio.md §14.6), so the level is NVForever's own choice; the
+//!   presets' levels relative to one another, their delays and decay times are kept.
 //!
 //! Switched off by the Sound tab's Reverb switch (`reverb`, kept in the INI) or
 //! `nvforever --no-reverb`. A `reverb summary` line at the end.
@@ -65,6 +72,7 @@ use bevy::prelude::*;
 use fnv_combat::fx::Sound;
 use fnv_world::audio;
 use std::collections::HashMap;
+use std::sync::{Arc, OnceLock};
 
 /// An I3DL2 environment preset (`DSFXI3DL2Reverb`'s fields, in its order).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -135,11 +143,153 @@ pub static PRESETS: [Preset; 30] = [
 /// rooms, halls and passages.
 pub const OUTDOOR: [&str; 8] = ["Alley", "Forest", "City", "Mountains", "Quarry", "Plain", "Parkinglot", "Underwater"];
 
+/// DirectSound I3DL2 parameter bounds enforced before [`Reverb::new`] so custom
+/// presets from Code Mods can never allocate huge delay buffers or produce NaN/comb
+/// explosions [documented: Windows SDK `um/dsound.h` `DSFXI3DL2Reverb` ranges].
+pub const I3DL2_ROOM_RANGE: std::ops::RangeInclusive<i32> = -10_000..=0;
+pub const I3DL2_ROOM_HF_RANGE: std::ops::RangeInclusive<i32> = -10_000..=0;
+pub const I3DL2_ROOM_ROLLOFF_RANGE: std::ops::RangeInclusive<f32> = 0.0..=10.0;
+pub const I3DL2_DECAY_TIME_RANGE: std::ops::RangeInclusive<f32> = 0.1..=20.0;
+pub const I3DL2_DECAY_HF_RATIO_RANGE: std::ops::RangeInclusive<f32> = 0.1..=2.0;
+pub const I3DL2_REFLECTIONS_RANGE: std::ops::RangeInclusive<i32> = -10_000..=1_000;
+pub const I3DL2_REFLECTIONS_DELAY_RANGE: std::ops::RangeInclusive<f32> = 0.0..=0.3;
+pub const I3DL2_REVERB_RANGE: std::ops::RangeInclusive<i32> = -10_000..=2_000;
+pub const I3DL2_REVERB_DELAY_RANGE: std::ops::RangeInclusive<f32> = 0.0..=0.1;
+pub const I3DL2_DIFFUSION_RANGE: std::ops::RangeInclusive<f32> = 0.0..=100.0;
+pub const I3DL2_DENSITY_RANGE: std::ops::RangeInclusive<f32> = 0.0..=100.0;
+pub const I3DL2_HF_REFERENCE_RANGE: std::ops::RangeInclusive<f32> = 20.0..=20_000.0;
+
+#[inline]
+fn clamp_finite(value: f32, default: f32, min: f32, max: f32) -> f32 {
+    if value.is_finite() {
+        value.clamp(min, max)
+    } else {
+        default
+    }
+}
+
 impl Preset {
     /// One of the [`OUTDOOR`] presets.
     pub fn outdoor(&self) -> bool {
         OUTDOOR.contains(&self.name)
     }
+
+    /// Return a strictly clamped copy of all 12 I3DL2 fields (finite, non-NaN,
+    /// inside DirectSound bounds). Built-in [`PRESETS`] are already inside these
+    /// bounds so clamping is a bit-for-bit no-op for them.
+    pub fn clamped(&self) -> Preset {
+        Preset {
+            name: self.name,
+            room: self.room.clamp(*I3DL2_ROOM_RANGE.start(), *I3DL2_ROOM_RANGE.end()),
+            room_hf: self.room_hf.clamp(*I3DL2_ROOM_HF_RANGE.start(), *I3DL2_ROOM_HF_RANGE.end()),
+            room_rolloff: clamp_finite(
+                self.room_rolloff,
+                0.0,
+                *I3DL2_ROOM_ROLLOFF_RANGE.start(),
+                *I3DL2_ROOM_ROLLOFF_RANGE.end(),
+            ),
+            decay_time: clamp_finite(
+                self.decay_time,
+                1.49,
+                *I3DL2_DECAY_TIME_RANGE.start(),
+                *I3DL2_DECAY_TIME_RANGE.end(),
+            ),
+            decay_hf_ratio: clamp_finite(
+                self.decay_hf_ratio,
+                0.83,
+                *I3DL2_DECAY_HF_RATIO_RANGE.start(),
+                *I3DL2_DECAY_HF_RATIO_RANGE.end(),
+            ),
+            reflections: self
+                .reflections
+                .clamp(*I3DL2_REFLECTIONS_RANGE.start(), *I3DL2_REFLECTIONS_RANGE.end()),
+            reflections_delay: clamp_finite(
+                self.reflections_delay,
+                0.007,
+                *I3DL2_REFLECTIONS_DELAY_RANGE.start(),
+                *I3DL2_REFLECTIONS_DELAY_RANGE.end(),
+            ),
+            reverb: self
+                .reverb
+                .clamp(*I3DL2_REVERB_RANGE.start(), *I3DL2_REVERB_RANGE.end()),
+            reverb_delay: clamp_finite(
+                self.reverb_delay,
+                0.011,
+                *I3DL2_REVERB_DELAY_RANGE.start(),
+                *I3DL2_REVERB_DELAY_RANGE.end(),
+            ),
+            diffusion: clamp_finite(
+                self.diffusion,
+                100.0,
+                *I3DL2_DIFFUSION_RANGE.start(),
+                *I3DL2_DIFFUSION_RANGE.end(),
+            ),
+            density: clamp_finite(
+                self.density,
+                100.0,
+                *I3DL2_DENSITY_RANGE.start(),
+                *I3DL2_DENSITY_RANGE.end(),
+            ),
+            hf_reference: clamp_finite(
+                self.hf_reference,
+                5000.0,
+                *I3DL2_HF_REFERENCE_RANGE.start(),
+                *I3DL2_HF_REFERENCE_RANGE.end(),
+            ),
+        }
+    }
+
+    /// Construct a custom owned I3DL2 preset with all 12 fields clamped to safe bounds.
+    #[allow(clippy::too_many_arguments)]
+    pub fn custom_clamped(
+        room: i32,
+        room_hf: i32,
+        room_rolloff: f32,
+        decay_time: f32,
+        decay_hf_ratio: f32,
+        reflections: i32,
+        reflections_delay: f32,
+        reverb: i32,
+        reverb_delay: f32,
+        diffusion: f32,
+        density: f32,
+        hf_reference: f32,
+    ) -> Arc<Preset> {
+        Arc::new(
+            Preset {
+                name: "Custom",
+                room,
+                room_hf,
+                room_rolloff,
+                decay_time,
+                decay_hf_ratio,
+                reflections,
+                reflections_delay,
+                reverb,
+                reverb_delay,
+                diffusion,
+                density,
+                hf_reference,
+            }
+            .clamped(),
+        )
+    }
+}
+
+/// Cached `Arc<Preset>` for each of the 30 built-in [`PRESETS`] (zero allocation on hot paths).
+pub fn static_preset_arc(preset: &'static Preset) -> Arc<Preset> {
+    static ARCS: OnceLock<[Arc<Preset>; 30]> = OnceLock::new();
+    let table = ARCS.get_or_init(|| std::array::from_fn(|i| Arc::new(PRESETS[i])));
+    let base = PRESETS.as_ptr() as usize;
+    let ptr = (preset as *const Preset) as usize;
+    let stride = std::mem::size_of::<Preset>();
+    if ptr >= base && (ptr - base).is_multiple_of(stride) {
+        let idx = (ptr - base) / stride;
+        if idx < table.len() {
+            return Arc::clone(&table[idx]);
+        }
+    }
+    Arc::new(preset.clamped())
 }
 
 /// The preset of an `ANAM` name; `None` for "None", no name or one not listed.
@@ -158,6 +308,9 @@ pub const SPREAD: usize = 23;
 pub const ALLPASS_GAIN: f32 = 0.5;
 /// The longest tail played after a sound ends, seconds [design].
 pub const MAX_TAIL: f32 = 6.0;
+/// Millibels taken off everything reflected, early and late, below the preset's own
+/// levels (module notes, "The level") [design, #5830].
+pub const LEVEL_TRIM_MB: i32 = -1000;
 
 /// Millibels as a linear gain.
 pub fn gain_of_mb(mb: i32) -> f32 {
@@ -178,11 +331,23 @@ pub fn lowpass_coefficient(g: f32, hz: f32, rate: f32) -> f32 {
     ((b - disc.sqrt()) / (1.0 - g2)).clamp(0.0, 0.9999)
 }
 
+/// Flush subnormal floats (below -400 dB) to zero so decaying reverb tails never hit
+/// x86 denormal microcode stalls [design].
+#[inline(always)]
+fn ftz(x: f32) -> f32 {
+    if x.abs() < 1e-20 {
+        0.0
+    } else {
+        x
+    }
+}
+
 struct Comb {
     buf: Vec<f32>,
     at: usize,
     feedback: f32,
     damp: f32,
+    one_minus_damp: f32,
     store: f32,
     input_gain: f32,
 }
@@ -195,14 +360,17 @@ impl Comb {
         let hf_feedback = 10f32.powf(-3.0 * len as f32 / (t60 * preset.decay_hf_ratio.clamp(0.05, 1.0) * rate));
         let damp = lowpass_coefficient(hf_feedback / feedback, preset.hf_reference, rate);
         let input_gain = ((1.0 - feedback * feedback) / count as f32).sqrt();
-        Comb { buf: vec![0.0; len], at: 0, feedback, damp, store: 0.0, input_gain }
+        Comb { buf: vec![0.0; len], at: 0, feedback, damp, one_minus_damp: 1.0 - damp, store: 0.0, input_gain }
     }
 
+    #[inline(always)]
     fn run(&mut self, x: f32) -> f32 {
-        let out = self.buf[self.at];
-        self.store = out * (1.0 - self.damp) + self.store * self.damp;
-        self.buf[self.at] = x * self.input_gain + self.store * self.feedback;
-        self.at = (self.at + 1) % self.buf.len();
+        let at = self.at;
+        let out = self.buf[at];
+        self.store = ftz(out * self.one_minus_damp + self.store * self.damp);
+        self.buf[at] = ftz(x * self.input_gain + self.store * self.feedback);
+        let next = at + 1;
+        self.at = if next < self.buf.len() { next } else { 0 };
         out
     }
 }
@@ -214,11 +382,14 @@ struct Allpass {
 }
 
 impl Allpass {
+    #[inline(always)]
     fn run(&mut self, x: f32) -> f32 {
-        let delayed = self.buf[self.at];
-        let v = x + self.gain * delayed;
-        self.buf[self.at] = v;
-        self.at = (self.at + 1) % self.buf.len();
+        let at = self.at;
+        let delayed = self.buf[at];
+        let v = ftz(x + self.gain * delayed);
+        self.buf[at] = v;
+        let next = at + 1;
+        self.at = if next < self.buf.len() { next } else { 0 };
         delayed - self.gain * v
     }
 }
@@ -234,9 +405,10 @@ pub struct Reverb {
     early_gain: f32,
     late_gain: f32,
     hf_a: f32,
+    one_minus_hf_a: f32,
     hf_store: f32,
-    combs: [Vec<Comb>; 2],
-    allpasses: [Vec<Allpass>; 2],
+    combs: [[Comb; 8]; 2],
+    allpasses: [[Allpass; 4]; 2],
     /// Frames of tail still to play once the input has ended.
     tail: usize,
     rate: f32,
@@ -245,10 +417,11 @@ pub struct Reverb {
 }
 
 /// The reverb a sound plays through: the environment, and how much of the sound goes
-/// into it (module notes, "How much").
-#[derive(Debug, Clone, Copy, PartialEq)]
+/// into it (module notes, "How much"). Holds an owned/shared [`Arc<Preset>`] so both
+/// built-in ASPC presets and custom clamped I3DL2 presets share one path.
+#[derive(Debug, Clone, PartialEq)]
 pub struct RoomSend {
-    pub preset: &'static Preset,
+    pub preset: Arc<Preset>,
     /// 0 to 1, from the SOUN's Reverb Attenuation Control ([`send_of`]).
     pub send: f32,
     /// The reverb ends with the sound: no tail after it (a spoken line, [`for_voice`]).
@@ -256,17 +429,37 @@ pub struct RoomSend {
 }
 
 impl RoomSend {
-    /// The whole sound into `preset`.
+    /// The whole sound into built-in `preset`.
     pub fn full(preset: &'static Preset) -> RoomSend {
-        RoomSend { preset, send: 1.0, cut_at_end: false }
+        RoomSend { preset: static_preset_arc(preset), send: 1.0, cut_at_end: false }
+    }
+
+    /// Construct a [`RoomSend`] from an owned/shared [`Arc<Preset>`].
+    pub fn from_arc(preset: Arc<Preset>, send: f32, cut_at_end: bool) -> RoomSend {
+        let send = if send.is_finite() { send.clamp(0.0, 2.0) } else { 0.0 };
+        RoomSend { preset, send, cut_at_end }
     }
 
     /// This sound's reverb at `rate`.
     pub fn reverb(&self, rate: u32) -> Reverb {
-        let r = Reverb::new(self.preset, rate);
+        let r = Reverb::new(&self.preset, rate);
         let tail = if self.cut_at_end { 0 } else { r.tail };
-        Reverb { send: self.send.clamp(0.0, 1.0), tail, ..r }
+        let send = if self.send.is_finite() { self.send.clamp(0.0, 2.0) } else { 0.0 };
+        Reverb { send, tail, ..r }
     }
+}
+
+/// Scale a [`RoomSend`] by a mod reverb zone's `wet_scale * blend_factor` (`0.0..=2.0`).
+/// Leaves vanilla sends (`wet_scale == 1.0`) unchanged.
+pub fn scale_room_send(send: Option<RoomSend>, wet_scale: f32) -> Option<RoomSend> {
+    if !wet_scale.is_finite() || wet_scale <= 0.0 {
+        return None;
+    }
+    let mut r = send?;
+    if (wet_scale - 1.0).abs() > 1e-6 {
+        r.send = (r.send * wet_scale).clamp(0.0, 2.0);
+    }
+    Some(r)
 }
 
 /// `fDialogReverbAttenuation` of the [Audio] section of the install's
@@ -290,6 +483,9 @@ pub fn send_of(control_percent: f32) -> f32 {
 
 impl Reverb {
     pub fn new(preset: &Preset, rate: u32) -> Reverb {
+        // Strictly clamp all 12 I3DL2 fields before sizing buffers or computing filter coeffs.
+        let clamped = preset.clamped();
+        let preset = &clamped;
         // Buffers are sized by the rate: a broken file's rate of billions would ask for
         // gigabytes (an allocation failure ends the process), so it is held to the rates
         // sound files have.
@@ -299,22 +495,25 @@ impl Reverb {
         let late_delay = ((preset.reflections_delay + preset.reverb_delay) * r).round() as usize;
         let density = 0.5 + 0.5 * (preset.density / 100.0).clamp(0.0, 1.0);
         let combs = [0, SPREAD].map(|spread| {
-            COMBS.iter().map(|&n| Comb::new((((n + spread) as f32) * scale * density).round() as usize, preset, r, COMBS.len())).collect()
+            std::array::from_fn(|i| Comb::new((((COMBS[i] + spread) as f32) * scale * density).round() as usize, preset, r, COMBS.len()))
         });
         let ap_gain = ALLPASS_GAIN * (preset.diffusion / 100.0).clamp(0.0, 1.0);
         let allpasses = [0, SPREAD].map(|spread| {
-            ALLPASSES.iter().map(|&n| Allpass { buf: vec![0.0; ((((n + spread) as f32) * scale).round() as usize).max(1)], at: 0, gain: ap_gain }).collect()
+            std::array::from_fn(|i| Allpass { buf: vec![0.0; ((((ALLPASSES[i] + spread) as f32) * scale).round() as usize).max(1)], at: 0, gain: ap_gain })
         });
-        let room = gain_of_mb(preset.room);
+        let room = gain_of_mb(preset.room + LEVEL_TRIM_MB);
         let tail = ((preset.reflections_delay + preset.reverb_delay + preset.decay_time).min(MAX_TAIL) * r) as usize;
+        let line_len = late_delay.max(early_delay) + 1;
+        let hf_a = lowpass_coefficient(gain_of_mb(preset.room_hf), preset.hf_reference, r);
         Reverb {
-            line: vec![0.0; late_delay.max(early_delay) + 1],
+            line: vec![0.0; line_len],
             at: 0,
-            early_delay,
-            late_delay,
+            early_delay: early_delay.min(line_len - 1),
+            late_delay: late_delay.min(line_len - 1),
             early_gain: room * gain_of_mb(preset.reflections),
             late_gain: room * gain_of_mb(preset.reverb),
-            hf_a: lowpass_coefficient(gain_of_mb(preset.room_hf), preset.hf_reference, r),
+            hf_a,
+            one_minus_hf_a: 1.0 - hf_a,
             hf_store: 0.0,
             combs,
             allpasses,
@@ -336,17 +535,23 @@ impl Reverb {
 
     /// The reflected sound only, for one frame of mono input.
     fn wet(&mut self, x: f32) -> (f32, f32) {
-        self.hf_store = x * (1.0 - self.hf_a) + self.hf_store * self.hf_a;
+        self.hf_store = ftz(x * self.one_minus_hf_a + self.hf_store * self.hf_a);
         let n = self.line.len();
-        self.line[self.at] = self.hf_store;
-        let tap = |d: usize| self.line[(self.at + n - d.min(n - 1)) % n];
-        let early = tap(self.early_delay) * self.early_gain;
-        let late_in = tap(self.late_delay) * self.late_gain;
-        self.at = (self.at + 1) % n;
+        let at = self.at;
+        self.line[at] = self.hf_store;
+        let early_idx = if at >= self.early_delay { at - self.early_delay } else { at + n - self.early_delay };
+        let late_idx = if at >= self.late_delay { at - self.late_delay } else { at + n - self.late_delay };
+        let early = self.line[early_idx] * self.early_gain;
+        let late_in = self.line[late_idx] * self.late_gain;
+        let next = at + 1;
+        self.at = if next < n { next } else { 0 };
         let mut out = [0.0f32; 2];
         for (ear, o) in out.iter_mut().enumerate() {
-            let mut s: f32 = self.combs[ear].iter_mut().map(|c| c.run(late_in)).sum();
-            for a in self.allpasses[ear].iter_mut() {
+            let mut s = 0.0f32;
+            for c in &mut self.combs[ear] {
+                s += c.run(late_in);
+            }
+            for a in &mut self.allpasses[ear] {
                 s = a.run(s);
             }
             *o = early + s;
@@ -354,9 +559,21 @@ impl Reverb {
         (out[0], out[1])
     }
 
+    /// Initial wet send level configured when this reverb was built.
+    pub fn initial_send(&self) -> f32 {
+        self.send
+    }
+
     /// One frame: the dry frame with its reflections and reverb.
     pub fn process(&mut self, l: f32, r: f32) -> (f32, f32) {
         let (wl, wr) = self.wet(0.5 * (l + r) * self.send);
+        (l + wl, r + wr)
+    }
+
+    /// One frame with a live lock-free wet send override (`0.0..=2.0`).
+    pub fn process_with_send(&mut self, l: f32, r: f32, send: f32) -> (f32, f32) {
+        let s = if send.is_finite() { send.clamp(0.0, 2.0) } else { self.send };
+        let (wl, wr) = self.wet(0.5 * (l + r) * s);
         (l + wl, r + wr)
     }
 
@@ -373,20 +590,20 @@ impl Reverb {
 /// The reverb a sound effect is played through now: the listener's environment, with the
 /// share of the sound its Reverb Attenuation Control sends; none when reverb is off, the
 /// record keeps out of it or sends nothing (module notes).
-pub fn for_sound(room: Option<&'static Preset>, settings: &SfxSettings, s: &Sound) -> Option<RoomSend> {
+pub fn for_sound(room: Option<&Arc<Preset>>, settings: &SfxSettings, s: &Sound) -> Option<RoomSend> {
     if !settings.reverb || s.has("Environment Ignored") || s.has("Menu Sound") || crate::sfx::is_interface(s.edid.as_deref()) {
         return None;
     }
     let send = send_of(s.reverb_attenuation_percent);
-    room.filter(|_| send > 0.0).map(|preset| RoomSend { preset, send, cut_at_end: false })
+    room.filter(|_| send > 0.0).map(|preset| RoomSend { preset: Arc::clone(preset), send, cut_at_end: false })
 }
 
 /// The reverb a spoken line is played through (module notes, "Voices"): the listener's
 /// environment at [`VOICE_SEND`], cut at the line's end; none for a line not said at a
 /// place (`placed` false: the conversation with the player, a 2D line) or when either
 /// switch is off.
-pub fn for_voice(room: Option<&'static Preset>, reverb_on: bool, voice_reverb_on: bool, placed: bool) -> Option<RoomSend> {
-    room.filter(|_| reverb_on && voice_reverb_on && placed).map(|preset| RoomSend { preset, send: VOICE_SEND, cut_at_end: true })
+pub fn for_voice(room: Option<&Arc<Preset>>, reverb_on: bool, voice_reverb_on: bool, placed: bool) -> Option<RoomSend> {
+    room.filter(|_| reverb_on && voice_reverb_on && placed).map(|preset| RoomSend { preset: Arc::clone(preset), send: VOICE_SEND, cut_at_end: true })
 }
 
 /// The environment of the cell the listener is in (module notes).
@@ -395,13 +612,185 @@ pub struct RoomReverb {
     cell: Option<u32>,
     /// The acoustic space (ASPC) and its preset.
     pub space: Option<u32>,
-    pub preset: Option<&'static Preset>,
+    pub preset: Option<Arc<Preset>>,
+    /// Exact vanilla `XCAS` preset for the current cell, preserved across mod reverb overrides.
+    pub vanilla_preset: Option<&'static Preset>,
+    /// Active Code Mods 0.3 Pillar 8 spatial reverb zone override `(preset, wet_scale)`.
+    pub mod_override: Option<(Option<Arc<Preset>>, f32)>,
+    /// Active Code Mods 0.3.1 listener-attached reverb override (`set-listener-override`),
+    /// taking precedence over spatial zones and vanilla `XCAS`.
+    pub listener_override: Option<(Option<Arc<Preset>>, f32)>,
+    listener_fade: ListenerOverrideFade,
     outside: bool,
     /// CELL `XCAS` by cell.
     spaces: HashMap<u32, Option<u32>>,
     pub changes: u32,
     /// The environments the listener has been in, by name.
     pub heard: std::collections::BTreeSet<&'static str>,
+}
+
+impl RoomReverb {
+    fn sync_effective(&mut self, sfx: &mut Sfx) {
+        let (preset, scale) = if let Some((ref p, s)) = self.listener_override {
+            (p.clone(), s)
+        } else if let Some((ref p, s)) = self.mod_override {
+            (p.clone(), s)
+        } else {
+            (self.vanilla_preset.map(static_preset_arc), 1.0)
+        };
+        if let Some(ref p) = preset {
+            self.heard.insert(p.name);
+        }
+        self.preset = preset.clone();
+        sfx.room_reverb = preset;
+        sfx.room_reverb_wet_scale = scale;
+    }
+
+    /// Apply a Code Mods 0.3 spatial reverb zone override on top of the vanilla `XCAS` environment.
+    /// Works in both interiors and exteriors; [`Self::clear_mod_override`] restores exact vanilla state.
+    pub fn set_mod_override(&mut self, sfx: &mut Sfx, preset: Option<Arc<Preset>>, wet_scale: f32) {
+        let scale = if wet_scale.is_finite() { wet_scale.clamp(0.0, 2.0) } else { 1.0 };
+        self.mod_override = Some((preset, scale));
+        self.sync_effective(sfx);
+    }
+
+    /// Clear any active Code Mods 0.3 spatial reverb override and restore listener override or exact vanilla `XCAS` reverb.
+    pub fn clear_mod_override(&mut self, sfx: &mut Sfx) {
+        if self.mod_override.take().is_some() {
+            self.sync_effective(sfx);
+        }
+    }
+
+    /// Apply a Code Mods 0.3.1 listener-attached reverb override (`set-listener-override`).
+    pub fn set_listener_override(&mut self, sfx: &mut Sfx, preset: Option<Arc<Preset>>, wet_scale: f32) {
+        let scale = if wet_scale.is_finite() { wet_scale.clamp(0.0, 2.0) } else { 1.0 };
+        self.listener_override = Some((preset, scale));
+        self.sync_effective(sfx);
+    }
+
+    /// Clear any active Code Mods 0.3.1 listener-attached reverb override.
+    pub fn clear_listener_override(&mut self, sfx: &mut Sfx) {
+        self.listener_fade = ListenerOverrideFade::Idle;
+        if self.listener_override.take().is_some() {
+            self.sync_effective(sfx);
+        }
+    }
+
+    /// Synchronize and linearly ramp the Code Mods 0.3.1 listener-attached reverb override
+    /// (`set-listener-override`) using `fade_ms` / `clear_fade_ms` over frame `dt_secs`.
+    pub fn sync_listener_override(
+        &mut self,
+        sfx: &mut Sfx,
+        target: Option<(Preset, u32)>,
+        clear_fade_ms: u32,
+        dt_secs: f32,
+    ) {
+        let dt = if dt_secs.is_finite() {
+            dt_secs.max(0.0)
+        } else {
+            0.0
+        };
+        match target {
+            Some((preset, fade_ms)) => match self.listener_fade {
+                ListenerOverrideFade::Steady { target: cur } if cur == preset => {
+                    if self.listener_override.is_none() {
+                        self.set_listener_override(sfx, Some(Arc::new(preset)), 1.0);
+                    }
+                }
+                ListenerOverrideFade::FadingIn {
+                    target: cur,
+                    mut scale,
+                    ..
+                } if cur == preset => {
+                    if fade_ms == 0 {
+                        self.listener_fade = ListenerOverrideFade::Steady { target: preset };
+                        if let Some((Some(arc), _)) = self.listener_override.as_ref() {
+                            let arc = Arc::clone(arc);
+                            self.set_listener_override(sfx, Some(arc), 1.0);
+                        } else {
+                            self.set_listener_override(sfx, Some(Arc::new(preset)), 1.0);
+                        }
+                    } else if dt > 0.0 {
+                        scale = (scale + dt / (fade_ms as f32 / 1000.0)).clamp(0.0, 1.0);
+                        if scale >= 1.0 {
+                            self.listener_fade = ListenerOverrideFade::Steady { target: preset };
+                        } else {
+                            self.listener_fade = ListenerOverrideFade::FadingIn {
+                                target: preset,
+                                scale,
+                            };
+                        }
+                        if let Some((Some(arc), _)) = self.listener_override.as_ref() {
+                            let arc = Arc::clone(arc);
+                            self.set_listener_override(sfx, Some(arc), scale);
+                        } else {
+                            self.set_listener_override(sfx, Some(Arc::new(preset)), scale);
+                        }
+                    }
+                }
+                _ => {
+                    if fade_ms == 0 {
+                        self.listener_fade = ListenerOverrideFade::Steady { target: preset };
+                        self.set_listener_override(sfx, Some(Arc::new(preset)), 1.0);
+                    } else {
+                        let scale = if dt > 0.0 {
+                            (dt / (fade_ms as f32 / 1000.0)).clamp(0.0, 1.0)
+                        } else {
+                            0.0
+                        };
+                        if scale >= 1.0 {
+                            self.listener_fade = ListenerOverrideFade::Steady { target: preset };
+                        } else {
+                            self.listener_fade = ListenerOverrideFade::FadingIn {
+                                target: preset,
+                                scale,
+                            };
+                        }
+                        self.set_listener_override(sfx, Some(Arc::new(preset)), scale);
+                    }
+                }
+            },
+            None => {
+                if clear_fade_ms == 0 {
+                    self.clear_listener_override(sfx);
+                    return;
+                }
+                let Some((_, current_scale)) = self.listener_override else { return };
+                let (start_scale, elapsed) = match self.listener_fade {
+                    ListenerOverrideFade::FadingOut { start_scale, elapsed } => (start_scale, elapsed),
+                    _ => (current_scale, 0.0),
+                };
+                let elapsed = elapsed + dt;
+                let duration = clear_fade_ms as f32 / 1000.0;
+                if elapsed >= duration {
+                    self.clear_listener_override(sfx);
+                } else {
+                    self.listener_fade = ListenerOverrideFade::FadingOut { start_scale, elapsed };
+                    if let Some((_, scale)) = &mut self.listener_override {
+                        *scale = start_scale * (1.0 - elapsed / duration);
+                    }
+                    self.sync_effective(sfx);
+                }
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+enum ListenerOverrideFade {
+    #[default]
+    Idle,
+    FadingIn {
+        target: Preset,
+        scale: f32,
+    },
+    Steady {
+        target: Preset,
+    },
+    FadingOut {
+        start_scale: f32,
+        elapsed: f32,
+    },
 }
 
 fn follow(mut room: ResMut<RoomReverb>, d: Res<PlayWorld>, loc: Res<Location>, places: Option<Res<AudioPlaces>>, player: Option<Res<Player>>, sfx: Option<ResMut<Sfx>>) {
@@ -421,8 +810,13 @@ fn follow(mut room: ResMut<RoomReverb>, d: Res<PlayWorld>, loc: Res<Location>, p
     let preset = named.filter(|p| !outside || p.outdoor());
     room.space = space;
     room.outside = outside;
-    room.preset = preset;
-    sfx.room_reverb = preset;
+    room.vanilla_preset = preset;
+    if room.listener_override.is_none() && room.mod_override.is_none() {
+        let arc = preset.map(static_preset_arc);
+        room.preset = arc.clone();
+        sfx.room_reverb = arc;
+        sfx.room_reverb_wet_scale = 1.0;
+    }
     room.changes += 1;
     if let Some(p) = preset {
         room.heard.insert(p.name);
@@ -511,12 +905,12 @@ mod tests {
         let early = (p.reflections_delay * rate as f32).round() as usize;
         assert!(out[1..early].iter().all(|f| f.0 == 0.0 && f.1 == 0.0));
         let room_hf = lowpass_coefficient(gain_of_mb(p.room_hf), p.hf_reference, rate as f32);
-        let expect = gain_of_mb(p.room) * gain_of_mb(p.reflections) * (1.0 - room_hf);
+        let expect = gain_of_mb(p.room + LEVEL_TRIM_MB) * gain_of_mb(p.reflections) * (1.0 - room_hf);
         assert!((out[early].0 - expect).abs() < 1e-4, "{:?} vs {expect}", out[early]);
         // The late energy is near its level's (the combs' damping and the input
         // low-pass take some off), and the two ears differ.
         let late: f32 = out[early + 1..].iter().map(|f| f.0 * f.0).sum();
-        let level = (gain_of_mb(p.room) * gain_of_mb(p.reverb)).powi(2);
+        let level = (gain_of_mb(p.room + LEVEL_TRIM_MB) * gain_of_mb(p.reverb)).powi(2);
         assert!(late > 0.1 * level && late < 1.5 * level, "late energy {late} vs {level}");
         assert!(out.iter().any(|f| (f.0 - f.1).abs() > 1e-6));
         // Faded by the end: the last 50 ms are 50 dB under the first after the onset.
@@ -530,10 +924,10 @@ mod tests {
         assert_eq!(send_of(0.0), 1.0);
         assert_eq!(send_of(100.0), 0.0);
         assert!((send_of(80.0) - 0.2).abs() < 1e-6);
-        let p = preset(Some("Stone Corridor")).unwrap();
+        let p = static_preset_arc(preset(Some("Stone Corridor")).unwrap());
         let early = (p.reflections_delay * 22050.0).round() as usize;
         let reflected = |send: f32| {
-            let mut r = RoomSend { preset: p, send, cut_at_end: false }.reverb(22050);
+            let mut r = RoomSend { preset: Arc::clone(&p), send, cut_at_end: false }.reverb(22050);
             let first = r.process(1.0, 1.0);
             let mut out = vec![first];
             while let Some(f) = r.tail() {
@@ -542,7 +936,7 @@ mod tests {
             out[early].0
         };
         // The dry sound is whole; what is reflected scales with the send.
-        let mut r = RoomSend { preset: p, send: 0.2, cut_at_end: false }.reverb(22050);
+        let mut r = RoomSend { preset: Arc::clone(&p), send: 0.2, cut_at_end: false }.reverb(22050);
         assert_eq!(r.process(1.0, 1.0), (1.0, 1.0));
         assert!((reflected(0.2) - 0.2 * reflected(1.0)).abs() < 1e-5);
         assert_eq!(reflected(0.0), 0.0);
@@ -550,19 +944,19 @@ mod tests {
 
     #[test]
     fn voices_reverb_placed_and_cut_at_their_end() {
-        let p = preset(Some("Stone Corridor"));
+        let p = preset(Some("Stone Corridor")).map(static_preset_arc);
         // Only a line said at a place, with both switches on, in an environment.
-        let send = for_voice(p, true, true, true).unwrap();
+        let send = for_voice(p.as_ref(), true, true, true).unwrap();
         assert!(send.cut_at_end && (send.send - 0.85).abs() < 1e-6);
-        assert!(for_voice(p, true, true, false).is_none());
-        assert!(for_voice(p, false, true, true).is_none());
-        assert!(for_voice(p, true, false, true).is_none());
+        assert!(for_voice(p.as_ref(), true, true, false).is_none());
+        assert!(for_voice(p.as_ref(), false, true, true).is_none());
+        assert!(for_voice(p.as_ref(), true, false, true).is_none());
         assert!(for_voice(None, true, true, true).is_none());
         // The line is reverbed while it lasts and nothing plays after it.
         let rate = 22050;
         let mut r = send.reverb(rate);
         assert_eq!(r.seconds_left(), 0.0);
-        let early = (p.unwrap().reflections_delay * rate as f32).round() as usize;
+        let early = (p.as_ref().unwrap().reflections_delay * rate as f32).round() as usize;
         let mut out = vec![r.process(1.0, 1.0)];
         for _ in 0..early {
             out.push(r.process(0.0, 0.0));
@@ -570,7 +964,7 @@ mod tests {
         assert!(out[early].0 > 0.0, "reflected while the line plays");
         assert_eq!(r.tail(), None);
         // A world sound's send keeps its tail.
-        assert!(RoomSend::full(p.unwrap()).reverb(rate).seconds_left() > 1.0);
+        assert!(RoomSend::full(preset(Some("Stone Corridor")).unwrap()).reverb(rate).seconds_left() > 1.0);
     }
 
     #[test]
@@ -592,5 +986,145 @@ mod tests {
         };
         let (long, short) = (left_after("Auditorium", 0.4), left_after("Small Room", 0.4));
         assert!(long > 10.0 * short, "{long} vs {short}");
+    }
+
+    /// #5830: a sound sent whole into Small Room (Doc Mitchell's house) keeps its
+    /// reflections well under the dry sound, and its ringing a third of a second after
+    /// the sound stops is faint.
+    #[test]
+    fn small_room_stays_under_the_dry_sound() {
+        let p = preset(Some("Small Room")).unwrap();
+        let rate = 22050u32;
+        let mut r = Reverb::new(p, rate);
+        // Half a second of noise (a voice or a shot's body), then the tail.
+        let mut seed = 0x2545_f491u32;
+        let mut noise = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed as f32 / u32::MAX as f32 * 2.0 - 1.0
+        };
+        let n = rate as usize / 2;
+        let (mut dry, mut wet) = (0.0f64, 0.0f64);
+        for _ in 0..n {
+            let x = noise();
+            let (l, _) = r.process(x, x);
+            dry += (x * x) as f64;
+            wet += ((l - x) * (l - x)) as f64;
+        }
+        let db = |e: f64| 10.0 * e.log10();
+        let under = db(dry) - db(wet);
+        assert!(under >= 13.0, "the reflections are only {under:.1} dB under the dry sound");
+        // After the sound: the tail 0.3 s on is at least 30 dB under the dry level.
+        let skip = (0.3 * rate as f32) as usize;
+        let mut after = 0.0f64;
+        for i in 0..rate as usize / 10 + skip {
+            let Some((l, _)) = r.tail() else { break };
+            if i >= skip {
+                after += (l * l) as f64;
+            }
+        }
+        let dry_per_frame = dry / n as f64;
+        let after_per_frame = after / (rate as f64 / 10.0);
+        assert!(db(dry_per_frame) - db(after_per_frame.max(1e-30)) >= 30.0, "the tail is still {:.1} dB under", db(dry_per_frame) - db(after_per_frame));
+    }
+
+    #[test]
+    fn ftz_flushes_subnormals_without_altering_audible_samples() {
+        assert_eq!(ftz(0.0), 0.0);
+        assert_eq!(ftz(1e-30), 0.0);
+        assert_eq!(ftz(-1e-30), 0.0);
+        assert_eq!(ftz(1e-10), 1e-10);
+        assert_eq!(ftz(-0.25), -0.25);
+    }
+
+    #[test]
+    fn custom_preset_clamps_nan_inf_and_extremes_safely() {
+        let extreme = Preset::custom_clamped(
+            i32::MIN,
+            i32::MAX,
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            999_999,
+            100.0,
+            -999_999,
+            -5.0,
+            f32::NAN,
+            9999.0,
+            f32::INFINITY,
+        );
+        assert_eq!(extreme.room, -10_000);
+        assert_eq!(extreme.room_hf, 0);
+        assert_eq!(extreme.room_rolloff, 0.0);
+        assert_eq!(extreme.decay_time, 1.49);
+        assert_eq!(extreme.decay_hf_ratio, 0.83);
+        assert_eq!(extreme.reflections, 1_000);
+        assert_eq!(extreme.reflections_delay, 0.3);
+        assert_eq!(extreme.reverb, -10_000);
+        assert_eq!(extreme.reverb_delay, 0.0);
+        assert_eq!(extreme.diffusion, 100.0);
+        assert_eq!(extreme.density, 100.0);
+        assert_eq!(extreme.hf_reference, 5000.0);
+
+        // Reverb::new must produce finite output with bounded delay buffers on hostile inputs.
+        let hostile = Preset {
+            name: "Hostile",
+            room: 5000,
+            room_hf: 5000,
+            room_rolloff: -99.0,
+            decay_time: 1e9,
+            decay_hf_ratio: -10.0,
+            reflections: 50000,
+            reflections_delay: 999.0,
+            reverb: 50000,
+            reverb_delay: 999.0,
+            diffusion: -50.0,
+            density: 500.0,
+            hf_reference: 0.0,
+        };
+        let mut r = Reverb::new(&hostile, 48_000);
+        for i in 0..2048 {
+            let x = if i == 0 { 1.0 } else { 0.0 };
+            let (l, rr) = r.process(x, x);
+            assert!(l.is_finite() && rr.is_finite(), "non-finite sample at {i}: {l}, {rr}");
+        }
+        // Built-in presets remain bit-for-bit unchanged under clamped().
+        for p in &PRESETS {
+            assert_eq!(*p, p.clamped(), "built-in preset {} changed under clamped()", p.name);
+        }
+    }
+
+    #[test]
+    fn listener_override_fade_in_and_fade_out_ramp_wet_scale() {
+        let mut room = RoomReverb::default();
+        let mut sfx = Sfx::new(Default::default());
+        let vanilla = static_preset_arc(preset(Some("Stone Corridor")).unwrap());
+        room.vanilla_preset = Some(preset(Some("Stone Corridor")).unwrap());
+        sfx.room_reverb = Some(vanilla);
+        sfx.room_reverb_wet_scale = 1.0;
+
+        let target = *preset(Some("Cave")).unwrap();
+        // Activate with fade_ms = 500 at dt = 0.0 -> starts wet_scale at 0.0.
+        room.sync_listener_override(&mut sfx, Some((target, 500)), 0, 0.0);
+        assert_eq!(sfx.room_reverb_wet_scale, 0.0);
+        assert_eq!(room.listener_override.as_ref().unwrap().1, 0.0);
+
+        // Advance 250ms -> 0.5, then another 250ms -> 1.0 steady.
+        room.sync_listener_override(&mut sfx, Some((target, 500)), 0, 0.25);
+        assert!((sfx.room_reverb_wet_scale - 0.5).abs() < 1e-5);
+        room.sync_listener_override(&mut sfx, Some((target, 500)), 0, 0.25);
+        assert!((sfx.room_reverb_wet_scale - 1.0).abs() < 1e-5);
+
+        // Clear with fade_ms = 400 -> arms fade-out from 1.0, ramps down to 0.0 then clears.
+        room.sync_listener_override(&mut sfx, None, 400, 0.0);
+        assert!(room.listener_override.is_some());
+        assert!((sfx.room_reverb_wet_scale - 1.0).abs() < 1e-5);
+        room.sync_listener_override(&mut sfx, None, 400, 0.2);
+        assert!((sfx.room_reverb_wet_scale - 0.5).abs() < 1e-5);
+        room.sync_listener_override(&mut sfx, None, 400, 0.2);
+        assert!(room.listener_override.is_none());
+        assert_eq!(sfx.room_reverb_wet_scale, 1.0);
+        assert_eq!(sfx.room_reverb.as_ref().unwrap().name, "Stone Corridor");
     }
 }

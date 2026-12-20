@@ -463,6 +463,19 @@ fn tile_textures_follow_the_tile_not_its_path() {
     assert_eq!(fnv_game::nvse_itr1::wrap(-0.25), 0.75);
 }
 
+/// A trait of an injected tile that copies another tile's is worked out when the next line
+/// of the script reads it, not at the frame's end (a mod
+/// reads the screen's size from a tile it has just injected).
+#[test]
+fn an_injected_tile_reads_what_it_copies_at_once() {
+    let f = fixture();
+    let mut g = game(&f);
+    let screen = g.ui_tree.screen();
+    g.ui_tree.set_trait(screen, "width", fnv_ui::Value::Num(1280.0));
+    assert_eq!(num(&mut g, "InjectUIComponent \"TestMenu\" \"<rect name=%qSized%q><_sw><copy src=%qscreen()%q trait=%qwidth%q/></_sw></rect>\""), 1.0);
+    assert_eq!(num(&mut g, "GetUIFloatAlt \"TestMenu/Sized/_sw\""), 1280.0);
+}
+
 /// #1833: SetUIAlphaMap returns 0 for a texture that is not in the data, under
 /// `Data\Textures\` [documented: SetUIAlphaMap, "texture load failure", "relative to
 /// Data\Textures\"], and leaves the tile without it. The host's archive answer stands for

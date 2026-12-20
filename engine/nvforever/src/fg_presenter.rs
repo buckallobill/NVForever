@@ -282,7 +282,10 @@ fn run(received: &mpsc::Receiver<Job>, surface: &SharedSurface, device: &wgpu::D
             };
             let target = image.texture.create_view(&wgpu::TextureViewDescriptor { format: Some(view_format), ..Default::default() });
             let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("frame_gen_present_copy") });
-            blit.draw(device, &mut encoder, source, &target, view_format, "frame_gen_present_copy");
+            // A pair's first is the generated frame, still in the main texture's terms; the real
+            // frame (the stand-in) has been through Bevy's blit to the window (#5685).
+            let hdr = if paired && i == 0 { crate::frame_gen::WindowHdr::of(view_format) } else { None };
+            blit.draw(device, &mut encoder, source, &target, view_format, hdr, "frame_gen_present_copy");
             queue.submit([encoder.finish()]);
             if i + 1 == count {
                 shared.copied(job.index);

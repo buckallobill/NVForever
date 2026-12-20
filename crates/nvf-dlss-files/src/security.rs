@@ -125,7 +125,7 @@ use std::os::windows::io::AsRawHandle;
 use std::path::Path;
 
 use windows_sys::core::{BOOL, GUID, PCSTR, PWSTR};
-use windows_sys::Win32::Foundation::{LocalFree, HMODULE, HWND};
+use windows_sys::Win32::Foundation::{LocalFree, HANDLE, HMODULE, HWND};
 use windows_sys::Win32::Security::Cryptography::{
     CERT_CONTEXT, CERT_INFO, CERT_STRONG_SIGN_PARA, CERT_STRONG_SIGN_PARA_0, CMSG_SIGNER_INFO, CRYPT_INTEGER_BLOB, HCERTSTORE, CERT_CLOSE_STORE_FORCE_FLAG,
     CERT_FIND_SUBJECT_CERT, CERT_QUERY_CONTENT_FLAG_PKCS7_SIGNED_EMBED, CERT_QUERY_FORMAT_FLAG_BINARY, CERT_QUERY_OBJECT_FILE, CERT_STORE_PROV_PKCS7,
@@ -133,8 +133,9 @@ use windows_sys::Win32::Security::Cryptography::{
     CERT_NAME_ATTR_TYPE, szOID_COMMON_NAME,
 };
 use windows_sys::Win32::Security::WinTrust::{
-    WINTRUST_ACTION_GENERIC_VERIFY_V2, WINTRUST_DATA, WINTRUST_DATA_0, WINTRUST_FILE_INFO, WINTRUST_SIGNATURE_SETTINGS, WSS_GET_SECONDARY_SIG_COUNT,
-    WSS_VERIFY_SPECIFIC, WTD_CHOICE_FILE, WTD_REVOKE_NONE, WTD_STATEACTION_CLOSE, WTD_STATEACTION_VERIFY, WTD_UI_NONE,
+    CRYPT_PROVIDER_CERT, CRYPT_PROVIDER_SGNR, WINTRUST_ACTION_GENERIC_VERIFY_V2, WINTRUST_DATA, WINTRUST_DATA_0,
+    WINTRUST_FILE_INFO, WINTRUST_SIGNATURE_SETTINGS, WSS_GET_SECONDARY_SIG_COUNT, WSS_VERIFY_SPECIFIC, WTD_CACHE_ONLY_URL_RETRIEVAL,
+    WTD_CHOICE_FILE, WTD_REVOCATION_CHECK_NONE, WTD_REVOKE_NONE, WTD_STATEACTION_CLOSE, WTD_STATEACTION_VERIFY, WTD_UI_NONE,
 };
 use windows_sys::Win32::System::LibraryLoader::{LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32};
 
@@ -274,6 +275,51 @@ pub fn check_ngx(path: &Path, file: &File) -> Result<(), String> {
     Ok(())
 }
 
+/// Verify AMD's primary signature offline, and read the leaf certificate from the same
+/// WinTrust state. SDK artifact verification on 2026-11-29 found the AMD leaf certificate
+/// on both signed Vulkan binaries from the FidelityFX SDK v2.4.0 release.
+/// Both pinned binaries have the exact subject common name "Advanced Micro Devices".
+pub(crate) fn check_amd(path: &Path, file: &File) -> Result<(), String> {
+    const SIGNER: &str = "Advanced Micro Devices";
+    let wintrust = system_library("wintrust.dll").ok_or("wintrust.dll did not load")?;
+    // SAFETY: these symbols have the signatures declared in wintrust.h.
+    let (verify, provider, signer, cert) = unsafe {
+        let verify: WinVerifyTrust = get_proc(wintrust, c"WinVerifyTrust").ok_or("WinVerifyTrust is unavailable")?;
+        // Provider data is opaque here and is passed straight back to WinTrust.
+        let provider: unsafe extern "system" fn(HANDLE) -> *mut c_void =
+            get_proc(wintrust, c"WTHelperProvDataFromStateData").ok_or("WinTrust provider data is unavailable")?;
+        let signer: unsafe extern "system" fn(*mut c_void, u32, BOOL, u32) -> *mut CRYPT_PROVIDER_SGNR =
+            get_proc(wintrust, c"WTHelperGetProvSignerFromChain").ok_or("WinTrust signer data is unavailable")?;
+        let cert: unsafe extern "system" fn(*mut CRYPT_PROVIDER_SGNR, u32) -> *mut CRYPT_PROVIDER_CERT =
+            get_proc(wintrust, c"WTHelperGetProvCertFromChain").ok_or("WinTrust certificate data is unavailable")?;
+        (verify, provider, signer, cert)
+    };
+    let (primary, name) = verify_primary_with(verify, &wide(path.as_os_str()), file, WTD_CACHE_ONLY_URL_RETRIEVAL | WTD_REVOCATION_CHECK_NONE, |state| {
+        // SAFETY: the callback runs with the successful VERIFY state live. Each helper
+        // returns a pointer owned by that state and None if the requested entry is absent.
+        unsafe {
+            let provider = provider(state);
+            if provider.is_null() {
+                return None;
+            }
+            let signer = signer(provider, 0, 0, 0).as_mut()?;
+            let cert = cert(signer, 0).as_ref()?.pCert;
+            if cert.is_null() {
+                return None;
+            }
+            common_name(&Crypt32::load()?, cert)
+        }
+    });
+    if primary.status != 0 {
+        return Err(format!("Windows did not verify its signature (WinVerifyTrust 0x{:08x})", primary.status as u32));
+    }
+    match name.as_deref() {
+        Some(SIGNER) => Ok(()),
+        Some(name) => Err(format!("Unexpected Authenticode signer: {name}")),
+        None => Err("Windows did not identify an Authenticode signer".into()),
+    }
+}
+
 /// `path` opened for reading, sharing read access only (`preflight::open_shared_read`).
 fn open_for_checks(path: &Path) -> std::io::Result<File> {
     crate::open_shared_read(path)
@@ -379,6 +425,16 @@ struct PrimaryCheck {
 /// counts in `cSecondarySigs`; that the CLOSE call is needed even when VERIFY failed (made here,
 /// as the header does, `sl_security.h:454-456`).
 fn verify_primary(verify: WinVerifyTrust, path_w: &[u16], open: &File) -> PrimaryCheck {
+    verify_primary_with(verify, path_w, open, 0, |_| None::<()>).0
+}
+
+fn verify_primary_with<T>(
+    verify: WinVerifyTrust,
+    path_w: &[u16],
+    open: &File,
+    provider_flags: u32,
+    read_state: impl FnOnce(HANDLE) -> Option<T>,
+) -> (PrimaryCheck, Option<T>) {
     // The path is required ("This parameter cannot be NULL"), the handle optional; both name the
     // same file.
     let mut file = WINTRUST_FILE_INFO {
@@ -406,6 +462,7 @@ fn verify_primary(verify: WinVerifyTrust, path_w: &[u16], open: &File) -> Primar
         dwUnionChoice: WTD_CHOICE_FILE,
         Anonymous: WINTRUST_DATA_0 { pFile: &mut file },
         dwStateAction: WTD_STATEACTION_VERIFY,
+        dwProvFlags: provider_flags,
         pSignatureSettings: &mut settings,
         ..Default::default()
     };
@@ -415,11 +472,12 @@ fn verify_primary(verify: WinVerifyTrust, path_w: &[u16], open: &File) -> Primar
     // Read through the pointer Windows wrote through (`sl_security.h:434`).
     // SAFETY: `pSignatureSettings` still points at `settings`.
     let secondary_sigs = unsafe { (*data.pSignatureSettings).cSecondarySigs };
+    let extra = if status == 0 && !data.hWVTStateData.is_null() { read_state(data.hWVTStateData) } else { None };
     // Any state must be released by a call with CLOSE (`sl_security.h:454-456`).
     data.dwStateAction = WTD_STATEACTION_CLOSE;
     // SAFETY: as above.
     unsafe { verify(std::ptr::null_mut(), &mut action, std::ptr::from_mut(&mut data).cast()) };
-    PrimaryCheck { status, secondary_sigs }
+    (PrimaryCheck { status, secondary_sigs }, extra)
 }
 
 /// crypt32's functions used by [`is_signed_by_nvidia`] (`sl_security.h:150-162`) and, for the

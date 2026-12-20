@@ -15,13 +15,15 @@ fn choice(label: impl Into<String>, stored: impl Into<String>) -> Choice {
 }
 
 /// A display attached to the desktop: its device name (what `monitor=` keeps, `\\.\DISPLAY1`
-/// on Windows), its desktop size and position, and the sizes of its video modes.
+/// on Windows), its desktop size and position, the sizes of its video modes and whether it
+/// is the system's primary display.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Monitor {
     pub name: String,
     pub size: (u32, u32),
     pub position: (i32, i32),
     pub modes: Vec<(u32, u32)>,
+    pub primary: bool,
 }
 
 /// Display sync, as `DisplaySync::name` / `stored` have it (frame_pace.rs).
@@ -59,7 +61,7 @@ pub fn counter_low_choices() -> Vec<Choice> {
 
 /// Crosshair style (nvf-play reticle.rs `CrosshairStyle`, kept by its name).
 pub fn crosshair_choices() -> Vec<Choice> {
-    vec![choice("Cross", "Cross"), choice("Arrows", "Arrows")]
+    vec![choice("Cross", "Cross"), choice("Dot", "Dot"), choice("Cross and dot", "Cross and dot"), choice("Circle", "Circle"), choice("Arrows", "Arrows")]
 }
 
 /// The HUD's and the Pip-Boy's named colours (nvf-play ui_colour.rs `PRESETS`, Amber being
@@ -104,10 +106,11 @@ pub fn steps(key: &str) -> Option<Vec<String>> {
         "ui-scale" => Some((0..21).map(|i| format!("{}%", 50 + 5 * i)).collect()),
         "menu-scale" => Some((0..11).map(|i| format!("{}%", 50 + 5 * i)).collect()),
         // graphics.rs AA_CHOICES, SHADOW_FILTERS and SHADOW_RESOLUTIONS, shadow_rate.rs
-        // SUN_SHADOW_CHOICES.
+        // SUN_SHADOW_CHOICES, light_shadows.rs CHOICES.
         "anti-aliasing" => Some(["Off", "2x", "4x", "8x", "FXAA", "SMAA", "TAA"].map(String::from).to_vec()),
         "shadow-filter" => Some(["Fast", "Smooth", "Temporal"].map(String::from).to_vec()),
         "shadow-resolution" => Some(["2048", "4096"].map(String::from).to_vec()),
+        "light-shadows" => Some(["Off", "Performance", "Quality"].map(String::from).to_vec()),
         "sun-shadows" => Some(["Off", "Performance", "Quality"].map(String::from).to_vec()),
         // full_detail.rs FullDetail::CHOICES (#2701).
         "full-detail" => Some(["Off", "7 x 7", "9 x 9"].map(String::from).to_vec()),
@@ -116,6 +119,19 @@ pub fn steps(key: &str) -> Option<Vec<String>> {
         // Degrees in steps of 5 (engine settings.rs FOV_MIN..FOV_MAX, VIEWMODEL_FOV_*).
         "field-of-view" => Some((0..13).map(|i| format!("{}°", 50 + 5 * i)).collect()),
         "viewmodel-field-of-view" => Some((0..13).map(|i| format!("{}°", 30 + 5 * i)).collect()),
+        // The light in the air's strength, 0 % to 200 % in steps of 10 (engine
+        // settings.rs `air_strength_slider`: the stored part is strength / 2), and the terrain
+        // parallax's depth, likewise (`parallax_depth_slider`, #7342).
+        "volumetric-light-strength" | "terrain-parallax-depth" => Some((0..21).map(|i| format!("{}%", 10 * i)).collect()),
+        // The terrain parallax's contrast, 0 % to 100 % in steps of 10 (engine settings.rs
+        // `parallax_contrast_slider`: the stored part is the contrast itself, #7403).
+        "terrain-parallax-contrast" => Some((0..11).map(|i| format!("{}%", 10 * i)).collect()),
+        // The screen-space reflections' reach, the perceptual roughness 0.30 to 0.90 in steps of
+        // 0.05, shown with two decimals (engine surface_buffer/reflect.rs `ReflectionReach`: the
+        // stored part is (reach - 0.30) / 0.60).
+        "screen-space-reflections-reach" => Some((0..13).map(|i| format!("0.{:02}", 30 + 5 * i)).collect()),
+        // The Custom difficulty's three: 50-300% in steps of 5 (nvf-play difficulty.rs).
+        "difficulty-player-damage" | "difficulty-npc-damage" | "difficulty-kill-xp" => Some((0..51).map(|i| format!("{}%", 50 + 5 * i)).collect()),
         k if colour_of_part(k).is_some() => Some((0..=255).map(|i: u32| i.to_string()).collect()),
         _ => None,
     }
@@ -128,11 +144,35 @@ pub fn steps(key: &str) -> Option<Vec<String>> {
 pub fn named_choices(key: &str) -> Option<Vec<Choice>> {
     let names: &[&str] = match key {
         "button-style" => &["Auto", "Xbox", "PlayStation"],
-        "upscaler" => &["Off", "FSR 3.1", "DLSS"],
+        "upscaler" => &["Off", "FSR 3.1", "DLSS", "SGSR 2", "Bilinear", "MetalFX"],
         "upscaler-quality" => &["Native AA", "Quality", "Balanced", "Performance", "Ultra Performance"],
         "dlss-model" => &["Default", "K", "L", "M", "J"],
         "fsr-library" => &["Built-in", "Game folder"],
         "frame-generation-frames" => &["2x", "3x", "4x"],
+        "decal-limit" => &["100", "200", "300", "500"],
+        // nvforever cloud_height.rs `CHOICES` (#4727 part B), kept by name.
+        "cloud-height" => &["Default", "High", "Higher", "Highest"],
+        // nvforever texture_size.rs `CHOICES`.
+        "texture-size" => &["Full", "Half", "Quarter"],
+        // nvforever quality_governor.rs `Mode`, kept by name.
+        "adaptive-quality" => &["Off", "Balanced", "Aggressive"],
+        // nvf-play reticle/look.rs `SIZES`, `THICKNESSES`, `GAPS`, `COLOURS`, kept by name.
+        "crosshair-size" => &["Small", "Medium", "Large"],
+        "crosshair-thickness" => &["Thin", "Medium", "Thick"],
+        "crosshair-gap" => &["Tight", "Normal", "Wide"],
+        "crosshair-colour" => &["HUD colour", "White", "Green", "Cyan", "Yellow", "Pink"],
+        "crosshair-opacity" => &["25%", "40%", "55%", "70%", "85%", "100%"],
+        "crosshair-first-person" | "crosshair-third-person" => &["Dynamic", "Fixed", "Arrows", "Hidden"],
+        "crosshair-aim-first-person" => &["Hidden", "Same as hip", "Dot", "Big dot"],
+        "crosshair-aim-third-person" => &["Same as hip", "Dot", "Big dot", "Hidden"],
+        "crosshair-scoped" => &["Nothing", "Dot", "Big dot"],
+        "crosshair-no-gun" => &["Arrows", "Style", "Dot", "Hidden"],
+        "crosshair-spread-shows" => &["Gap", "Size", "Gap and size"],
+        "crosshair-spread-limit" => &["Narrow", "Medium", "Wide", "Unlimited"],
+        "crosshair-spread-speed" => &["Slow", "Normal", "Fast", "Instant"],
+        "crosshair-spread-scale" => &["50%", "75%", "100%", "150%", "200%", "250%", "300%"],
+        "crosshair-shotguns" => &["Pellets", "Aim"],
+        "crosshair-shotgun-style" => &["Same", "Cross", "Dot", "Cross and dot", "Circle", "Arrows"],
         _ => return None,
     };
     Some(names.iter().map(|n| choice(*n, *n)).collect())
@@ -141,6 +181,20 @@ pub fn named_choices(key: &str) -> Option<Vec<Choice>> {
 /// Frame generation (frame_gen.rs `FrameGenKind`: shown `FSR 3.1`, kept `fsr`).
 pub fn frame_gen_choices() -> Vec<Choice> {
     vec![choice("Off", "off"), choice("FSR 3.1", "fsr"), choice("DLSS", "dlss")]
+}
+
+/// Shared list aliases for the values that do not depend on a display or language directory.
+pub(crate) fn common_choices(key: &str) -> Option<Vec<Choice>> {
+    match key {
+        "display-sync" => Some(sync_choices()),
+        "frame-cap" => Some(cap_choices()),
+        "physics-rate" => Some(physics_choices()),
+        "fps-counter-low" => Some(counter_low_choices()),
+        "crosshair-style" => Some(crosshair_choices()),
+        "hud-colour" | "pipboy-colour" => Some(colour_choices()),
+        "frame-generation" => Some(frame_gen_choices()),
+        k => named_choices(k),
+    }
 }
 
 /// Rows whose value the game works out from the rows under them (quality.rs): the Quality
@@ -161,9 +215,10 @@ pub fn monitor_choices(monitors: &[Monitor]) -> Vec<Choice> {
     monitors.iter().enumerate().map(|(i, m)| choice(monitor_label(i, m), m.name.clone())).collect()
 }
 
-/// The display `monitor=` names, else the first (the game's rule).
+/// The display `monitor=` names, else the primary display, else the first (the game's rule,
+/// window_mode.rs `chosen_index`, #3334).
 pub fn chosen_monitor<'a>(monitors: &'a [Monitor], stored: Option<&str>) -> Option<&'a Monitor> {
-    stored.and_then(|s| monitors.iter().find(|m| m.name.eq_ignore_ascii_case(s.trim()))).or_else(|| monitors.first())
+    stored.and_then(|s| monitors.iter().find(|m| m.name.eq_ignore_ascii_case(s.trim()))).or_else(|| monitors.iter().find(|m| m.primary)).or_else(|| monitors.first())
 }
 
 /// Sizes offered when the displays cannot be asked (not Windows): the common ones.
@@ -251,9 +306,11 @@ pub fn chosen(key: &str, choices: &[Choice], value: &str) -> Option<usize> {
 /// The displays attached to the desktop, in the game's order. Asked of Windows
 /// (EnumDisplayDevicesW / EnumDisplaySettingsW, user32): the device names are the ones winit
 /// gives the game, so `monitor=` matches.
-#[cfg(windows)]
+#[cfg(all(windows, feature = "desktop"))]
+// The Win32 calls (#4592): the crate denies unsafe code everywhere else.
+#[allow(unsafe_code)]
 pub fn monitors() -> Vec<Monitor> {
-    use windows_sys::Win32::Graphics::Gdi::{EnumDisplayDevicesW, EnumDisplaySettingsW, DEVMODEW, DISPLAY_DEVICEW, DISPLAY_DEVICE_ATTACHED_TO_DESKTOP, ENUM_CURRENT_SETTINGS};
+    use windows_sys::Win32::Graphics::Gdi::{EnumDisplayDevicesW, EnumDisplaySettingsW, DEVMODEW, DISPLAY_DEVICEW, DISPLAY_DEVICE_ATTACHED_TO_DESKTOP, DISPLAY_DEVICE_PRIMARY_DEVICE, ENUM_CURRENT_SETTINGS};
     let wide = |w: &[u16]| String::from_utf16_lossy(&w[..w.iter().position(|c| *c == 0).unwrap_or(w.len())]);
     let blank_mode = || {
         // SAFETY: DEVMODEW is plain data (integers, arrays, unions of integers); all zeros is
@@ -290,7 +347,7 @@ pub fn monitors() -> Vec<Monitor> {
             }
             modes.push((mode.dmPelsWidth, mode.dmPelsHeight));
         }
-        out.push(Monitor { name: wide(&dd.DeviceName), size: (dm.dmPelsWidth, dm.dmPelsHeight), position: (p.x, p.y), modes });
+        out.push(Monitor { name: wide(&dd.DeviceName), size: (dm.dmPelsWidth, dm.dmPelsHeight), position: (p.x, p.y), modes, primary: dd.StateFlags & DISPLAY_DEVICE_PRIMARY_DEVICE != 0 });
     }
     out.sort_by_key(|m| m.position);
     out
@@ -298,7 +355,7 @@ pub fn monitors() -> Vec<Monitor> {
 
 /// Off Windows the displays are not asked (no display crate in the launcher): Resolution
 /// offers the common sizes and Monitor stays a text box.
-#[cfg(not(windows))]
+#[cfg(not(all(windows, feature = "desktop")))]
 pub fn monitors() -> Vec<Monitor> {
     Vec::new()
 }
@@ -343,6 +400,32 @@ mod tests {
             assert!(x.contains(&format!("=> \"{}\"", c.label)), "{c:?}");
         }
         assert!(x.contains("save: |w| w.resource::<CrosshairStyle>().name().to_string()"), "the crosshair style is kept by name");
+        // The crosshair's look rows (reticle/look.rs), kept by name.
+        let lk = play("reticle/look.rs");
+        for (key, table) in [
+            ("crosshair-size", "SIZES"),
+            ("crosshair-thickness", "THICKNESSES"),
+            ("crosshair-gap", "GAPS"),
+            ("crosshair-opacity", "OPACITIES"),
+            ("crosshair-first-person", "VIEW_MODES"),
+            ("crosshair-third-person", "VIEW_MODES"),
+            ("crosshair-aim-first-person", "AIM_FIRST"),
+            ("crosshair-aim-third-person", "AIM_THIRD"),
+            ("crosshair-scoped", "SCOPED"),
+            ("crosshair-no-gun", "NO_GUN"),
+            ("crosshair-spread-shows", "SPREAD_SHOWS"),
+            ("crosshair-spread-limit", "SPREAD_LIMITS"),
+            ("crosshair-spread-speed", "SPREAD_SPEEDS"),
+            ("crosshair-spread-scale", "SPREAD_SCALES"),
+            ("crosshair-shotguns", "SHOTGUNS"),
+            ("crosshair-shotgun-style", "SHOTGUN_STYLES"),
+        ] {
+            let names: Vec<String> = named_choices(key).unwrap().iter().map(|c| format!("\"{}\"", c.label)).collect();
+            assert!(lk.contains(&format!("pub const {table}: [&str; {}] = [{}];", names.len(), names.join(", "))), "{key}");
+        }
+        for c in named_choices("crosshair-colour").unwrap() {
+            assert!(lk.contains(&format!("(\"{}\", ", c.label)), "crosshair-colour: {c:?}");
+        }
         let u = play("ui_colour.rs");
         assert!(u.contains("pub const PRESETS: [(&str, [u8; 3]); 4] = [(\"Amber\", AMBER_RGB), (\"Green\", [26, 255, 128]), (\"Blue\", [46, 207, 255]), (\"White\", [230, 240, 255])];"));
         assert!(u.contains("pub const CUSTOM: &str = \"Custom\";"));
@@ -359,6 +442,26 @@ mod tests {
         assert_eq!(steps("viewmodel-field-of-view").unwrap()[5], "55°");
         assert_eq!(steps("ui-scale").unwrap()[10], "100%");
         assert_eq!(steps("menu-scale").unwrap().last().unwrap(), "100%");
+        // A stored 0.75 reads 150 %, as the game's page and its exported menu show it.
+        let strength = steps("volumetric-light-strength").unwrap();
+        assert_eq!((strength.len(), strength[0].as_str(), strength[15].as_str(), strength[20].as_str()), (21, "0%", "150%", "200%"));
+        assert_eq!(strength[(0.75f64 * 20.0).round() as usize], "150%");
+        assert_eq!(steps("terrain-parallax-depth"), Some(strength), "the terrain parallax's depth: the same steps (#7342)");
+        assert!(engine("settings.rs").contains("shown: Some(TerrainParallaxDepth::shown)") && engine("terrain.rs").contains("pub const PARALLAX_DEPTH_MOST: f32 = 2.0;"));
+        // #7403: the contrast's 11 steps; a stored 0.3 reads 30 %, as the game's page shows it.
+        let contrast = steps("terrain-parallax-contrast").unwrap();
+        assert_eq!((contrast.len(), contrast[0].as_str(), contrast[3].as_str(), contrast[10].as_str()), (11, "0%", "30%", "100%"));
+        assert_eq!(contrast[(0.3f64 * 10.0).round() as usize], "30%");
+        assert!(engine("settings.rs").contains("shown: Some(TerrainParallaxContrast::shown)") && engine("terrain.rs").contains("pub const PARALLAX_CONTRAST_STEPS: f32 = 10.0;"));
+        // The screen-space reflections' reach: 13 steps; a stored 0.5 reads 0.60, as the game's
+        // page shows it.
+        let reach = steps("screen-space-reflections-reach").unwrap();
+        assert_eq!((reach.len(), reach[0].as_str(), reach[3].as_str(), reach[12].as_str()), (13, "0.30", "0.45", "0.90"));
+        assert_eq!(reach[(0.5f64 * 12.0).round() as usize], "0.60");
+        let r = engine("surface_buffer/reflect.rs");
+        for c in ["pub(crate) const REACH_LEAST: f32 = 0.30;", "pub(crate) const REACH_MOST: f32 = 0.90;", "pub(crate) const REACH_STEP: f32 = 0.05;", "const STEPS: usize = 12;", "format!(\"{:.2}\", ReflectionReach::from_part(part).0)"] {
+            assert!(r.contains(c), "surface_buffer/reflect.rs no longer has {c}");
+        }
         assert_eq!(steps("pipboy-blue").unwrap().len(), 256);
         assert_eq!(colour_of_part("hud-green"), Some("hud-colour"));
         assert_eq!(preset_rgb("blue"), Some([46, 207, 255]));
@@ -376,7 +479,7 @@ mod tests {
         }
         assert!(pad.contains("save: |w| w.resource::<ButtonStyle>().name().to_string()"));
         let st = engine("settings.rs");
-        assert!(st.contains("const UPSCALERS: [(&str, Upscaler); 3] = [(\"Off\", Upscaler::Off), (\"FSR 3.1\", Upscaler::Fsr), (\"DLSS\", Upscaler::Dlss)];"));
+        assert!(st.contains("const UPSCALERS: [(&str, Upscaler); 6] = [(\"Off\", Upscaler::Off), (\"FSR 3.1\", Upscaler::Fsr), (\"DLSS\", Upscaler::Dlss), (\"SGSR 2\", Upscaler::Sgsr2), (\"Bilinear\", Upscaler::Bilinear), (\"MetalFX\", Upscaler::MetalFx)];"));
         assert!(st.contains("save: upscaler_chosen,") && st.contains("save: quality_chosen,") && st.contains("save: model_chosen,"));
         assert!(st.contains("const FSR_LIBRARY_BUILT_IN: &str = \"Built-in\";") && st.contains("const FSR_LIBRARY_FOLDER: &str = \"Game folder\";"));
         assert!(st.contains("const FRAMES_CHOICES: [&str; 3] = [\"2x\", \"3x\", \"4x\"];"));
@@ -397,6 +500,7 @@ mod tests {
         assert!(engine("shadow_rate.rs").contains("pub const SUN_SHADOW_CHOICES: [&str; 3] = [\"Off\", \"Performance\", \"Quality\"];"));
         assert!(gr.contains("pub const AA_CHOICES: [(&str, ScreenAa, Msaa); 7]") && gr.contains("pub const SHADOW_FILTERS: [(&str, ShadowFilteringMethod); 3]"));
         assert!(gr.contains("pub const SHADOW_RESOLUTIONS: [(&str, usize); 2]"));
+        assert!(engine("light_shadows.rs").contains("pub const CHOICES: [&str; 3] = [\"Off\", \"Performance\", \"Quality\"];"));
         let fd = engine("full_detail.rs");
         for w in steps("full-detail").unwrap() {
             assert!(fd.contains(&format!("(\"{w}\", FullDetail::")), "full_detail.rs: {w}");
@@ -407,6 +511,16 @@ mod tests {
             assert!(dob.contains(&format!("(\"{w}\", DistantObjects::")), "distant_objects.rs: {w}");
         }
         assert!(dob.contains("pub const CHOICES: [(&'static str, DistantObjects); 3]"));
+        // #4727 part B: the Cloud height row's names, in the game's order.
+        let ch = engine("cloud_height.rs");
+        let names: Vec<String> = named_choices("cloud-height").unwrap().into_iter().map(|c| c.label).collect();
+        let head = format!("pub const CHOICES: [(&str, f32); {}] = [", names.len());
+        let line = ch.lines().find(|l| l.starts_with(&head)).unwrap_or_else(|| panic!("cloud_height.rs: {head}"));
+        let mut at = 0;
+        for n in &names {
+            let w = format!("(\"{n}\", ");
+            at += line[at..].find(&w).unwrap_or_else(|| panic!("cloud_height.rs `CHOICES`: {n} after the one before it: {line}")) + w.len();
+        }
         assert!(st.contains("pub(crate) const LEGACY_KEY: &str = \"fsr-upscaling\";") && st.contains("set_older_key(app, UPSCALER_KEY, LEGACY_KEY)"));
         assert!(st.contains("if fnv_install::ini_get(&text, section, \"display-sync\").is_some() {") && st.contains("let Some(old) = fnv_install::ini_get(&text, section, \"vsync\")"), "the old vsync key is read only without display-sync");
         let q = engine("quality.rs");
@@ -425,7 +539,7 @@ mod tests {
     }
 
     fn monitor(name: &str, size: (u32, u32), modes: &[(u32, u32)]) -> Monitor {
-        Monitor { name: name.into(), size, position: (0, 0), modes: modes.to_vec() }
+        Monitor { name: name.into(), size, position: (0, 0), modes: modes.to_vec(), primary: false }
     }
 
     #[test]
@@ -457,6 +571,11 @@ mod tests {
         assert_eq!(chosen_monitor(&ms, Some("gone")).unwrap().name, r"\\.\DISPLAY1", "the first display");
         assert_eq!(chosen_monitor(&ms, None).unwrap().name, r"\\.\DISPLAY1");
         assert_eq!(chosen("monitor", &c, r"\\.\DISPLAY2"), Some(1));
+        // #3334: the primary display right of a portrait one is the default, as in the game.
+        let ms = [monitor(r"\\.\DISPLAY2", (1080, 1920), &[]), Monitor { primary: true, ..monitor(r"\\.\DISPLAY1", (3840, 2160), &[]) }];
+        assert_eq!(chosen_monitor(&ms, None).unwrap().name, r"\\.\DISPLAY1");
+        assert_eq!(chosen_monitor(&ms, Some("gone")).unwrap().name, r"\\.\DISPLAY1");
+        assert_eq!(chosen_monitor(&ms, Some(r"\\.\DISPLAY2")).unwrap().size, (1080, 1920));
     }
 
     /// Windows lists this machine's displays with their modes (none on a machine without

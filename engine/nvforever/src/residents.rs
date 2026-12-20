@@ -60,7 +60,7 @@ use crate::actors::ActorWorld;
 use crate::furniture::{GetUp, LeaveNow, OnFurniture, SitOn, SitRefused};
 use crate::locomotion::Locomotion;
 use crate::nav::{self, Lead, NavState};
-use crate::world::{CellKey, Streamer, WorldData, WorldRoot};
+use crate::world::{CellKey, StagedRoot, StagedStreamer, Streamer, WorldData, WorldRoot};
 use bevy::prelude::*;
 use fnv_actor::furniture_retry as retry;
 use fnv_ai::{Activity, Ai, AiConfig, AiEvent, Doing, Mover};
@@ -70,6 +70,7 @@ use fnv_nav::follow::{arc_step, heading_delta, heading_of, turn_towards, Advice,
 use fnv_nav::{NavGraph, Space, Steer, WalkEvent, Walker};
 use nvf_play::blocking::ActorBlocks;
 use nvf_play::phys::{NpcSpotRefused, PhysState};
+use nvf_play::seamless::{StagedArrivals, StagedRender};
 use fnv_sim::{clock, FormId, FormStore, RefTable, SimConfig, World};
 use nvf_assets::actor::ActorParts;
 use nvf_assets::model::ModelCtx;
@@ -81,10 +82,6 @@ mod guard_wander;
 mod knock_run;
 pub(crate) mod melee_knockback;
 mod sandbox_interrupt;
-
-/// Where the function catalogue is when `NVF_PLAY_SCRIPT_FUNCTIONS` is not set (as
-/// `nvf_play::script`).
-const DEFAULT_FUNCTIONS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../schemas/script/functions.json");
 
 /// The game's periodic package choice, seconds [documented: GECK wiki; packages.md §3].
 const PACKAGE_INTERVAL: f64 = 10.0;
@@ -184,6 +181,31 @@ fn place_frame<T: Copy>(want: &[T], may: bool, mut spent: impl FnMut() -> std::t
 /// keeps to the navmesh surface for this long, seconds [our choice].
 const PHYSICS_RETRY: f32 = 8.0;
 
+/// An actor left to the navmesh walker for a while: until when (elapsed seconds), and
+/// whether only because the walker took the last stretch of a walk (residents' `walk`,
+/// [`LAST_STRETCH`]). That one does not hold an actor that is fighting now: a creature
+/// handed to the walker for the last few units of a search, just before its fight began,
+/// ran its whole charge on the walker, which meets nobody, and ended inside the other
+/// creature it ran past (#3341: two radscorpions 47 units apart where their blocks keep
+/// them 113 apart). The other skips (stuck, fallen out of the world, nowhere to move it
+/// on to) hold a fighter too.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Skip {
+    until: f32,
+    last_stretch: bool,
+}
+
+impl Skip {
+    fn retry(until: f32) -> Skip {
+        Skip { until, last_stretch: false }
+    }
+
+    /// Whether the actor is left to the walker at `now`; `fighting`: it is in a fight.
+    fn holds(&self, now: f32, fighting: bool) -> bool {
+        now < self.until && !(fighting && self.last_stretch)
+    }
+}
+
 /// A stuck actor is moved on this far along its path (game units) [our choice: more than
 /// a brahmin's length, the longest of the common actors].
 const SKIP_AHEAD: f32 = 160.0;
@@ -281,6 +303,55 @@ fn skip_spot(phys: &mut PhysState, nav: &NavGraph, f: &fnv_nav::Follower, id: u3
     Err(refused)
 }
 
+/// Around the places on a stuck actor's path that had no room for its body: each is
+/// avoided within this radius, game units [design: a navmesh triangle's centre a little
+/// over a stride off the path still counts, so a wide triangle under a low roof (the floor
+/// of the camper north of Goodsprings, #5858) is costed].
+const NO_ROOM_AVOID_RADIUS: f32 = 96.0;
+
+/// How many times a triangle in [`NO_ROOM_AVOID_RADIUS`] costs, planning the way around
+/// [design: a way round the outside of an object costs a few times its length through it].
+const NO_ROOM_AVOID_COST: f32 = 50.0;
+
+/// A way around passes no place that had no room nearer than this, horizontally, game
+/// units [design: the body's radius, 22, and a little more].
+const NO_ROOM_KEEP_OFF: f32 = 32.0;
+
+/// A new path for `walker` from `feet` to its trip's goal that keeps off `blocked`, the
+/// places ahead on its path that had no room for its body (the character controller could
+/// not get on and nowhere along the way could it be put down), or `None` when the trip
+/// has none [design, #5858]. Before, the actor was left to the navmesh walker, which knows
+/// no collision and carried it on into what blocked it: Barton Thorn north of Goodsprings
+/// walked into a camper's low end and stood with his head through its roof.
+fn way_around(nav: &NavGraph, walker: &Walker, feet: [f32; 3], blocked: &[[f32; 3]], old: &fnv_nav::Follower) -> Option<fnv_nav::Follower> {
+    let trip = walker.trip.as_ref()?;
+    if blocked.is_empty() {
+        return None;
+    }
+    let mut params = trip.params.clone();
+    params.avoid.extend(blocked.iter().map(|&p| (p, NO_ROOM_AVOID_RADIUS)));
+    params.avoid_cost = params.avoid_cost.max(NO_ROOM_AVOID_COST);
+    let path = nav.find_path(fnv_nav::Place { space: walker.space, pos: feet }, trip.to, &params).ok()?;
+    if !keeps_off(&path, blocked) {
+        return None;
+    }
+    let mut f = fnv_nav::Follower::new(path);
+    f.goal_radius = old.goal_radius;
+    Some(f)
+}
+
+/// Whether no stretch of `path` passes within [`NO_ROOM_KEEP_OFF`] of a place in
+/// `blocked`, horizontally.
+fn keeps_off(path: &fnv_nav::Path, blocked: &[[f32; 3]]) -> bool {
+    let near = |a: [f32; 3], b: [f32; 3], p: [f32; 3]| {
+        let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+        let len2 = dx * dx + dy * dy;
+        let t = if len2 > 1e-6 { (((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / len2).clamp(0.0, 1.0) } else { 0.0 };
+        (a[0] + t * dx - p[0]).hypot(a[1] + t * dy - p[1]) < NO_ROOM_KEEP_OFF
+    };
+    path.legs.iter().all(|l| l.points.windows(2).all(|w| blocked.iter().all(|&p| !near(w[0], w[1], p))))
+}
+
 /// The stuck rule for actors moved by physics: detours, then moved on along the path.
 fn unstuck(speed: f32) -> Unstuck {
     let mut u = Unstuck::new(speed);
@@ -367,6 +438,28 @@ fn hop_or_obstacle(phys: &mut PhysState, id: u32, f: &fnv_nav::Follower, walker:
     let probe = |phys: &mut PhysState, h: f32| phys.ray([feet[0], feet[1], feet[2] + h], dir, reach * 2.0, filter.clone()).map(|hit| hit.distance);
     let (low, high) = (probe(phys, OBSTACLE_LOW), probe(phys, OBSTACLE_HIGH));
     if fnv_nav::jump::obstacle_jumpable(low, high, reach) {
+        // Where it would come down: the surface a body's radius past the obstacle's face.
+        // On top of a desk with its way going on along the floor, it does not jump
+        // (issue #5683); the stuck rule takes it round instead.
+        let past = low.unwrap_or(reach) + radius;
+        let from = [feet[0] + dir[0] * past, feet[1] + dir[1] * past, feet[2] + OBSTACLE_HIGH];
+        let top = phys.ray(from, [0.0, 0.0, -1.0], OBSTACLE_HIGH + OBSTACLE_LOW, filter.clone()).map(|hit| hit.point[2]);
+        let way = f.path.legs.get(f.leg).and_then(|l| l.points.get(f.next)).map_or(feet[2], |p| p[2]);
+        let step = fnv_phys::CharacterParams::default().step_height;
+        if fnv_nav::jump::obstacle_lands_on_top(top, feet[2], way, step) {
+            if hopped.insert(id, (usize::MAX, 0)) != Some((usize::MAX, 0)) {
+                info!(
+                    "actor jumps: {id:08X} does not jump an obstacle {:.0} ahead at ({:.0}, {:.0}, {:.0}): it would stand on top at z {:.0}, its way goes on at z {:.0}",
+                    low.unwrap_or(0.0),
+                    feet[0],
+                    feet[1],
+                    feet[2],
+                    top.unwrap_or(feet[2]),
+                    way
+                );
+            }
+            return (want, false);
+        }
         stats[5] += 1;
         info!("actor jumps: {id:08X} jumps an obstacle {:.0} ahead at ({:.0}, {:.0}, {:.0})", low.unwrap_or(0.0), feet[0], feet[1], feet[2]);
         return (want, true);
@@ -376,6 +469,33 @@ fn hop_or_obstacle(phys: &mut PhysState, id: u32, f: &fnv_nav::Follower, walker:
 
 /// The walker takes the last stretch of a walk, game units [our choice].
 const LAST_STRETCH: f32 = 64.0;
+
+/// A co-op guest's drawn copy of the host's actor a frame's move longer than its run
+/// would cover, up to this far (units), is caught up over a few frames rather than put
+/// on at once [design; observed: buckallobill, in game, FNV 1.4.0.525: a runner at
+/// about 516 units/s was put 49-57 units on in one frame on a guest; a script's move
+/// goes further].
+const CATCH_UP_MAX: f32 = 128.0;
+/// The run speed (units/s) taken for an actor with none known.
+const CATCH_UP_SPEED: f32 = 500.0;
+/// How much faster than its run a guest's copy catches up [design: a 50-unit lag at a
+/// 516 units/s run is gone in three frames at 60 fps].
+const CATCH_UP_RATE: f32 = 2.0;
+
+/// Where a guest draws the host's actor this frame: from where it was drawn (`from`)
+/// towards where the host has it (`to`), at most [`CATCH_UP_RATE`] times its run speed
+/// (`run`, units/s) in `dt` seconds; at `to` at once when that is further than
+/// [`CATCH_UP_MAX`] (a placement) or within a frame's catch-up.
+fn catch_up(from: [f32; 3], to: [f32; 3], run: f32, dt: f32) -> [f32; 3] {
+    let d = [to[0] - from[0], to[1] - from[1], to[2] - from[2]];
+    let far = (d[0] * d[0] + d[1] * d[1]).sqrt();
+    let reach = CATCH_UP_RATE * run.max(1.0) * dt.max(0.0);
+    if far > CATCH_UP_MAX || far <= reach {
+        return to;
+    }
+    let k = reach / far;
+    [from[0] + d[0] * k, from[1] + d[1] * k, from[2] + d[2] * k]
+}
 
 /// The length of one update of the walks of an hour passed in the Wait menu, seconds
 /// [our choice].
@@ -407,8 +527,8 @@ struct PhysMover<'a> {
     doors: &'a mut nvf_play::doors::Doors,
     phys: Option<&'a mut PhysState>,
     unstuck: &'a mut HashMap<u32, Unstuck>,
-    /// Actors left to the walker until this time (elapsed seconds).
-    skip_until: &'a mut HashMap<u32, f32>,
+    /// Actors left to the walker until this time, and why ([`Skip`]).
+    skip_until: &'a mut HashMap<u32, Skip>,
     /// The ledge each actor last went over (its path's leg and the hop's take-off point):
     /// counted and logged once.
     hopped: &'a mut HashMap<u32, (usize, usize)>,
@@ -431,6 +551,10 @@ struct PhysMover<'a> {
     /// Actors searching for a foe they lost or noticed (`fnv_ai::alert`): not moved on
     /// past what blocks them.
     searching: &'a HashSet<u32>,
+    /// Creatures in Combat (`fighting` has people only, `Core::aims`): physics walks them
+    /// to the end of their walks too, and the walker's last stretch given before the fight
+    /// no longer holds them ([`Skip`], #3341).
+    creatures_fighting: &'a HashSet<u32>,
 }
 
 /// An actor walking on with its AI off (SetActorsAI 0): where it was when the AI went
@@ -443,6 +567,61 @@ struct Coasting {
 }
 
 /// Whether `walker` is in the space whose collision `phys` has loaded.
+/// How often standing actors are looked at for a floor that has gone, seconds
+/// ([`Core::fall`]) [engineering choice: a ray or two an actor twice a second].
+const FALL_CHECK_EVERY: f32 = 0.25;
+/// It falls once it has had nothing under it for this long, seconds: collision that is
+/// only late (a reference enabled this frame, a cell streaming in) is back sooner
+/// [engineering choice].
+const FALL_AFTER: f32 = 0.25;
+/// Feet this near to where they stood on collision are at the same spot, game units.
+const FALL_SAME_SPOT: f32 = 16.0;
+
+/// Whether feet at `b` are where feet at `a` stood ([`FALL_SAME_SPOT`]).
+fn same_spot(a: [f32; 3], b: [f32; 3]) -> bool {
+    (0..3).all(|i| (a[i] - b[i]).abs() <= FALL_SAME_SPOT)
+}
+
+/// Whether a standing actor with no collision under its feet falls ([`Core::fall`]):
+/// when the floor it stood on there has gone, or when no navmesh is at its height
+/// either. With a navmesh and no floor ever seen, the floor is taken to be late.
+fn falls_without_floor(floor_gone: bool, navmesh: bool) -> bool {
+    floor_gone || !navmesh
+}
+
+#[cfg(test)]
+mod fall_tests {
+    use super::{falls_without_floor, same_spot};
+
+    #[test]
+    fn a_floor_that_has_gone_drops_its_actor_and_a_late_floor_does_not() {
+        // Calvert Mansion's drop-in tribal: stood on the marker, navmesh under him.
+        assert!(falls_without_floor(true, true));
+        // Enabled in mid-air, nothing there at all.
+        assert!(falls_without_floor(false, false));
+        assert!(falls_without_floor(true, false));
+        // Tobar on the Duchess Gambit's deck before her collision is back.
+        assert!(!falls_without_floor(false, true));
+    }
+
+    #[test]
+    fn the_spot_is_the_same_within_a_step() {
+        assert!(same_spot([0.0, 0.0, 100.0], [4.0, -3.0, 101.0]));
+        assert!(!same_spot([0.0, 0.0, 100.0], [40.0, 0.0, 100.0]));
+        assert!(!same_spot([0.0, 0.0, 100.0], [0.0, 0.0, 60.0]));
+    }
+}
+/// Nothing within this far under an actor's feet, collision or navmesh, and it falls, game
+/// units [engineering choice: as `nvf_play::phys`'s snap limit for a new character; over
+/// any marker left floating above a floor, under a storey].
+const FALL_GAP: f32 = 96.0;
+/// The rays under its feet start this far above them (feet resting in the contact shell).
+const FALL_RAY_UP: f32 = 8.0;
+/// An actor with no ground within this far below it is left where it is: nowhere to land.
+const FALL_REACH: f32 = 4000.0;
+/// A fall is given up after this long, seconds (caught on something it cannot stand on).
+const FALL_MAX: f32 = 8.0;
+
 fn in_loaded_space(walker: &Walker, phys: &PhysState) -> bool {
     match (walker.space, phys.space) {
         (Space::Interior(c), nvf_play::phys::cells::Space::Interior(i)) => c == i,
@@ -489,7 +668,12 @@ impl Mover for PhysMover<'_> {
         }
         let phys = self.phys.as_deref_mut()?;
         let here = in_loaded_space(walker, phys);
-        let skipped = self.skip_until.get(&id).is_some_and(|t| self.now < *t);
+        let fighting = self.fighting.contains_key(&actor) || self.creatures_fighting.contains(&id);
+        if let Some(s) = self.skip_until.get(&id).copied().filter(|s| self.now < s.until && fighting && s.last_stretch) {
+            info!("actor {id:08X} fights: back to the character controller from the walker's last stretch ({:.1} s of it left)", s.until - self.now);
+            self.skip_until.remove(&id);
+        }
+        let skipped = self.skip_until.get(&id).is_some_and(|s| s.holds(self.now, fighting));
         if !here || skipped || walker.follower.is_none() || !phys.ready_at(walker.feet) {
             phys.remove_npc(id);
             return None;
@@ -512,7 +696,7 @@ impl Mover for PhysMover<'_> {
         };
         // Fallen out of the world, or far off the path's height.
         if (feet[2] - walker.feet[2]).abs() > 400.0 {
-            self.skip_until.insert(id, self.now + PHYSICS_RETRY);
+            self.skip_until.insert(id, Skip::retry(self.now + PHYSICS_RETRY));
             self.stats[1] += 1;
             give_up(phys, walker, f);
             return None;
@@ -580,18 +764,20 @@ impl Mover for PhysMover<'_> {
             // to chairs, beds and markers, which the character cannot stand in. Not a
             // fighter's: its posts (cover, a peek point, a flank) are places to stand, and
             // the walker, which keeps to the navmesh and not the collision, left it half
-            // inside walls by its cover (owner's screenshot 2026-10-23) [design].
+            // inside walls by its cover (owner's screenshot 2026-10-23) [design]. Nor a
+            // fighting creature's: the walker meets nobody, and a radscorpion running at the
+            // player on it ran into the other one it passed (#3341).
             // On a mismatch the walker would end the walk on the navmesh under the feet, or
             // where there is none lift it towards the goal's height: a new path from here
             // first, as above.
-            Steer::Walk { remaining, .. } if remaining < LAST_STRETCH && f.leg + 1 == f.path.legs.len() && !self.fighting.contains_key(&actor) => {
+            Steer::Walk { remaining, .. } if remaining < LAST_STRETCH && f.leg + 1 == f.path.legs.len() && !self.fighting.contains_key(&actor) && !self.creatures_fighting.contains(&id) => {
                 match (judged && !f.fits_goal(feet)).then(|| walker.off_path(nav, feet, &f)).flatten() {
                     Some(new) => {
                         f = new;
                         (WalkEvent::Moved, [0.0, 0.0])
                     }
                     None => {
-                        self.skip_until.insert(id, self.now + 4.0);
+                        self.skip_until.insert(id, Skip { until: self.now + 4.0, last_stretch: true });
                         walker.feet = feet;
                         give_up(phys, walker, f);
                         return None;
@@ -600,8 +786,9 @@ impl Mover for PhysMover<'_> {
             }
             // Standing and facing away from the way to go: it turns on the spot first, as
             // the walker does (not counted as being stuck).
+            // (Not a sidestep, which keeps its heading: `fnv_nav::Walker::sidestep`.)
             Steer::Walk { dir, .. }
-                if dir != [0.0, 0.0] && (walker.turning || (!walker.moving && heading_delta(walker.heading, heading_of(dir)).abs() > walker.spot_turn_start)) =>
+                if !walker.sidestep && dir != [0.0, 0.0] && (walker.turning || (!walker.moving && heading_delta(walker.heading, heading_of(dir)).abs() > walker.spot_turn_start)) =>
             {
                 walker.turning = !walker.face(heading_of(dir), dt);
                 (WalkEvent::Turned, [0.0, 0.0])
@@ -611,8 +798,13 @@ impl Mover for PhysMover<'_> {
                     // The heading turns at the walking rate and the actor walks along it
                     // (an arc round a corner), slowing while it is off the way to go
                     // (fnv_nav::follow::arc_step).
-                    walker.heading = turn_towards(walker.heading, heading_of(h), walker.turn_rate * dt);
-                    let (along, slow) = arc_step(walker.heading, h);
+                    // A sidestep goes straight along its way, its heading kept.
+                    let (along, slow) = if walker.sidestep {
+                        (h, 1.0)
+                    } else {
+                        walker.heading = turn_towards(walker.heading, heading_of(h), walker.turn_rate * dt);
+                        arc_step(walker.heading, h)
+                    };
                     let speed = walker.moving_speed().min(remaining / dt.max(1e-3)) * slow;
                     let want = [along[0] * speed, along[1] * speed];
                     // Over a ledge link, or jumping what it walks into.
@@ -685,17 +877,45 @@ impl Mover for PhysMover<'_> {
                                 feet[0], feet[1], feet[2], why[0], why[1], why[2], why[3]
                             );
                         }
-                        if rounds >= SKIP_REFUSED_ROUNDS {
+                        // No room for its body anywhere ahead, where the navmesh is and the
+                        // collision is loaded: what blocks it is solid (a low roof, a
+                        // narrow gap) and the walker would carry it into it. A way around
+                        // that keeps off those places; with none the walk ends where the
+                        // body stands, as a walk whose goal's height does not fit does
+                        // (`Walker::off_path`): a package or a sandbox sees an arrival and
+                        // chooses again [design, #5858].
+                        if rounds >= SKIP_REFUSED_ROUNDS && why[3] > 0 && why[1] == 0 {
+                            self.refusals.forget(id);
+                            let blocked: Vec<[f32; 3]> = f.skip_candidates(feet, &SKIP_LADDER).into_iter().filter(|c| c.along > 0.0).map(|c| c.pos).collect();
+                            if let Some(new) = way_around(nav, walker, feet, &blocked, &f) {
+                                info!("actor {id:08X} has no room for its body on the way ahead after {rounds} tries: a way around it, {:.0} units", new.path.length);
+                                self.unstuck.insert(id, unstuck(walker.moving_speed()));
+                                f = new;
+                            } else {
+                                info!(
+                                    "actor {id:08X} has no room for its body on the way ahead after {rounds} tries and no way around: its walk ends at ({:.0}, {:.0}, {:.0}), not carried through",
+                                    feet[0], feet[1], feet[2]
+                                );
+                                self.unstuck.remove(&id);
+                                self.stats[1] += 1;
+                                phys.remove_npc(id);
+                                walker.travelled += (feet[0] - walker.feet[0]).hypot(feet[1] - walker.feet[1]);
+                                walker.feet = feet;
+                                walker.tri = fnv_nav::graph::NONE;
+                                walker.turning = false;
+                                walker.moving = false;
+                                return Some(WalkEvent::Arrived);
+                            }
+                        } else if rounds >= SKIP_REFUSED_ROUNDS {
                             info!("actor {id:08X} still has nowhere to be moved on to after {rounds} tries: on the navmesh surface for a while");
                             self.refusals.forget(id);
-                            self.skip_until.insert(id, self.now + PHYSICS_RETRY);
+                            self.skip_until.insert(id, Skip::retry(self.now + PHYSICS_RETRY));
                             self.unstuck.remove(&id);
                             self.stats[1] += 1;
                             walker.feet = feet;
                             give_up(phys, walker, f);
                             return None;
-                        }
-                        if let Some(u) = self.unstuck.get_mut(&id) {
+                        } else if let Some(u) = self.unstuck.get_mut(&id) {
                             u.skip_refused();
                         }
                         (WalkEvent::Moved, [0.0, 0.0])
@@ -703,7 +923,7 @@ impl Mover for PhysMover<'_> {
                 },
                 // Stuck: the navmesh surface from here, for a while.
                 _ => {
-                    self.skip_until.insert(id, self.now + PHYSICS_RETRY);
+                    self.skip_until.insert(id, Skip::retry(self.now + PHYSICS_RETRY));
                     self.unstuck.remove(&id);
                     self.stats[1] += 1;
                     walker.feet = feet;
@@ -777,8 +997,9 @@ impl Mover for PhysMover<'_> {
 /// keeps its own hour and day; after the start, everyone reads the game's calendar.
 #[derive(Clone, Copy)]
 pub struct Clock {
-    pub hour: f32,
-    pub days_passed: f32,
+    /// Launch overrides. An omitted value comes from the game's calendar.
+    pub hour: Option<f32>,
+    pub days_passed: Option<f32>,
     /// Game hours per second.
     pub rate: f64,
 }
@@ -875,8 +1096,6 @@ enum SeatOrder {
     GetUp,
     /// It never got on: the order to sit is taken back.
     Cancel,
-    /// Off the furniture: its walk goes on from where the furniture left it.
-    Stood,
 }
 
 /// One frame of a resident's seat: the next state and what to tell the furniture.
@@ -921,7 +1140,8 @@ fn next_seat(seat: Seat, drawn: bool, on: bool, frame: &retry::Now, restart: boo
         }
         (Seat::Ordered(f, _), _) if on => (Seat::Ordered(f, true), None),
         (Seat::Ordered(..) | Seat::GettingUp(_), false) => (Seat::None, None),
-        (Seat::GettingUp(_), true) if !on => (Seat::None, Some(SeatOrder::Stood)),
+        // The furniture driver hands over the exit pose when the actor gets off.
+        (Seat::GettingUp(_), true) if !on => (Seat::None, None),
         (s, _) => (s, None),
     }
 }
@@ -956,6 +1176,8 @@ struct Resident {
     named: bool,
     /// Handed to the AI (once the game state is there).
     joined: bool,
+    /// A never-loaded persistent handover starts in low process when off screen.
+    handover: bool,
     spawned: bool,
     /// Created by a script and not drawn yet: drawn in the first frame it is in view,
     /// past the read-ahead and the frame's spawn budget (`nav::Who::at_once`).
@@ -993,12 +1215,15 @@ struct Resident {
     /// Put at its package's place this frame after a script moved the clock
     /// ([`Core::after_hour_jump`]): off its furniture at once, as `moved`.
     jumped: bool,
-    /// Whether it cannot walk ([`cannot_walk`]), once looked up.
+    /// Whether it cannot walk ([`cannot_walk`], or flagged Immobile), once looked up.
     rooted: Option<bool>,
-    /// It cannot walk and its base has the Flies flag: a perched bird, in nobody's way
-    /// ([`flies`]).
+    /// Whether it has no movement animations ([`cannot_walk`]), once looked up: kept
+    /// so a change of its Immobile flag re-roots it without looking again (#7419).
+    walkless: bool,
+    /// It cannot walk and it is flagged Flies: a perched bird, in nobody's way
+    /// (`Game::flies`).
     perched: bool,
-    /// Its base is flagged Immobile ([`ACBS_IMMOBILE`]): with a Turning Speed of 0 it
+    /// It is flagged Immobile (`Game::is_immobile`): with a Turning Speed of 0 it
     /// never turns either ([`never_turns`]).
     immobile: bool,
     /// The space its walker was in at the last frame (the space of a door it has just
@@ -1023,6 +1248,83 @@ struct Resident {
     /// The clips it plays in its first second drawn after a script made it, enabled it or
     /// put it somewhere ([`FirstSteps`]).
     first_steps: Option<FirstSteps>,
+}
+
+#[derive(Default)]
+struct BodyTurn {
+    lock: Option<(u32, [f32; 3])>,
+    aim_at: Option<[f32; 3]>,
+    on: bool,
+    carried_off: bool,
+    instant: bool,
+}
+
+impl Resident {
+    fn drawn_heading(&mut self, agent: &fnv_ai::Agent, feet: [f32; 3], turn: BodyTurn, dt: f32) -> f32 {
+        let BodyTurn { lock, aim_at, on, carried_off, instant } = turn;
+        let w = &agent.walker;
+        // The frozen dialogue turn owns the body's heading. Retained combat aim
+        // cannot blend towards it when virtual time is paused.
+        if instant && !carried_off {
+            self.lock_held = None;
+            self.aim_heading = None;
+            self.posed_heading = None;
+            return w.heading;
+        }
+        let lock_target = lock.map(|(t, _)| t);
+        let held = lock_target.is_some() && self.lock_held == lock_target;
+        let lock = lock.map(|(_, at)| at);
+        self.lock_held = None;
+        // One that never turns (`fnv_ai::Ai::fix_heading`: Mr. House's screen) is drawn
+        // at its walker's heading, which nothing changes, with a target or without (#2150).
+        let aim = lock.or(aim_at).filter(|_| !agent.fixed);
+        let heading = match (aim, self.aim_heading.filter(|_| !agent.fixed)) {
+            (Some(t), from) => {
+                let want = heading_of([t[0] - feet[0], t[1] - feet[1]]);
+                let from = from.unwrap_or(w.heading);
+                // Standing, at the rate the AI turns a fighter (`fnv_ai::alert::combat_turn_rate`),
+                // so one that never moves is drawn as its walker turns; on the move, at the
+                // walking turn rate: the original's trooper turned slower from the moment it
+                // stepped off (275 down to about 90°/s) [observed 2026-11-06, capture
+                // o25_turn, docs/spec-notes/actors.md §8.9].
+                let rate = if agent.activity == Activity::Travelling { fnv_nav::follow::WALK_TURN_RATE } else { fnv_ai::alert::combat_turn_rate(heading_delta(from, want)) };
+                let hold = lock.is_some() && (held || heading_delta(from, want).abs() <= LOCK_HOLD);
+                let h = if hold { want } else { turn_towards(from, want, rate * dt) };
+                if hold {
+                    self.lock_held = lock_target;
+                }
+                self.aim_heading = Some(h);
+                h
+            }
+            (None, Some(from)) if heading_delta(from, w.heading).abs() > 0.05 && !on => {
+                let h = turn_towards(from, w.heading, fnv_nav::follow::WALK_TURN_RATE * 2.0 * dt);
+                self.aim_heading = Some(h);
+                h
+            }
+            _ => {
+                self.aim_heading = None;
+                w.heading
+            }
+        };
+        // An idle that holds its actor in place and carries the body away from the
+        // reference keeps the body facing as it did when the idle began: the AI turning
+        // the reference to whom it speaks swung the body sideways about it (Dad in Fallout
+        // 3's birth scene, `Bip01 NonAccum` about 144 units forward of his marker)
+        // [observed: owner's TTW run 2026-11-02, Dad turned 27° at his first line;
+        // hypothesis: the original does not turn such an actor]. An idle that leaves the
+        // body over its reference (a dialogue response's) still lets it turn. Let go, it
+        // turns back to the walker's heading as a fighter does.
+        match (carried_off, self.posed_heading) {
+            (true, Some(h)) => h,
+            (true, None) => *self.posed_heading.insert(heading),
+            (false, Some(h)) => {
+                self.posed_heading = None;
+                self.aim_heading = Some(h);
+                h
+            }
+            (false, None) => heading,
+        }
+    }
 }
 
 /// How long [`FirstSteps`] watches an actor's clips, seconds of it being drawn.
@@ -1059,18 +1361,6 @@ impl FirstSteps {
 /// to 21 frames past 10° while such fighters turned back at the turn rate (#1162).
 const LOCK_HOLD: f32 = 10.0 * std::f32::consts::PI / 180.0;
 
-/// ACBS flag bits 5, "Flies", and 23, "Immobile" [documented: xEdit wbDefinitionsFNV.pas
-/// CREA ACBS, schema `gameplay.json`].
-const ACBS_FLIES: u32 = 1 << 5;
-const ACBS_IMMOBILE: u32 = 1 << 23;
-
-/// Whether the base form's ACBS flags have `bit`.
-fn acbs_flag(world: &WorldData, base: u32, bit: u32) -> bool {
-    let Some((plugin, r)) = fnv_world::fields::winner(world.lo, base) else { return false };
-    let Ok(f) = fnv_world::fields::Fields::new(r, plugin, world.schema) else { return false };
-    &f.sig == b"CREA" && f.raw(b"ACBS").and_then(|s| s.data.get(..4)).is_some_and(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) & bit != 0)
-}
-
 /// An Immobile creature whose Turning Speed (CREA TNAM, `Game::creature_turning_speed`)
 /// is 0 never turns: a screen, not a turret. In FalloutNV.esm the Immobile creatures
 /// with 0 are MrHouse, MrHouseOFFLINE, YesManMainframe (the penthouse screens) and
@@ -1081,11 +1371,6 @@ fn acbs_flag(world: &WorldData, base: u32, bit: u32) -> bool {
 /// (`creature_pace::creature_turn_rate`).
 fn never_turns(immobile: bool, turning_speed: Option<f32>) -> bool {
     immobile && turning_speed == Some(0.0)
-}
-
-/// Whether the base form's ACBS flags have "Flies".
-fn flies(world: &WorldData, base: u32) -> bool {
-    acbs_flag(world, base, ACBS_FLIES)
 }
 
 /// A creature whose skeleton's folder has no movement animation (no `Forward` or
@@ -1133,15 +1418,38 @@ struct Core {
     guard_wander: Option<guard_wander::Probe>,
     list: Vec<Resident>,
     known: HashSet<u32>,
+    /// `Game::actor_flags_generation` when the residents' Immobile and Flies flags were
+    /// last read ([`Core::check_rooted`], #7419).
+    flags_gen: u64,
     /// Cells whose actors were handed over (`all`), and the worldspace whose grid squares
     /// the exterior ones are: a grid square names another cell in another worldspace.
     cells_seen: HashSet<CellKey>,
+    /// The `child-world-door-handoff` row (off by default; #3052): whether the persistent actors
+    /// behind a load door into a child worldspace are handed to the AI ([`Core::take_cells`]).
+    child_world_handoff: bool,
+    /// A co-op host: the exterior cells of other worldspaces (or of this one while the
+    /// host is indoors) around guests away from it whose actors were handed over, by
+    /// worldspace and grid square ([`ResidentsCore::take_cells`]).
+    far_seen: HashSet<(u32, (i32, i32))>,
+    /// Those worldspaces' persistent references by grid square, indexed once each.
+    far_persistent: HashMap<u32, HashMap<(i32, i32), Vec<u32>>>,
     cells_seen_world: u32,
     /// The game's loaded cells when actors placed elsewhere were last looked for there.
     loaded_seen: BTreeSet<FormId>,
+    /// Persistent actors by the cells their packages send them to, built the first time
+    /// it is asked ([`Self::take_bound_here`]).
+    bound_index: Option<HashMap<FormId, Vec<FormId>>>,
+    /// The game's loaded cells when actors bound for them were last looked for.
+    bound_seen: BTreeSet<FormId>,
+    /// Actors bound for the loaded cells taken in and not yet put at their package's
+    /// place ([`Self::place_bound`]).
+    bound_pending: Vec<FormId>,
     clock: Clock,
     /// The game's clock was set and its periodic choice switched on.
     prepared: bool,
+    /// The NPCs a load found seated, with their furniture (`Game::take_saved_seats`):
+    /// each is put back on at once when it becomes a resident (#3991).
+    saved_seats: HashMap<u32, u32>,
     /// The game's time of day at the last frame the choice ran.
     clock_text: String,
     /// Trips, arrivals, unreachable places, packages chosen.
@@ -1149,7 +1457,7 @@ struct Core {
     /// The character controller's stuck detection per actor, and who is left to the
     /// walker until when.
     unstuck: HashMap<u32, Unstuck>,
-    skip_until: HashMap<u32, f32>,
+    skip_until: HashMap<u32, Skip>,
     hopped: HashMap<u32, (usize, usize)>,
     barred: HashMap<u32, u32>,
     coasting: HashMap<u32, Coasting>,
@@ -1203,12 +1511,17 @@ struct Core {
     standing_by: [usize; 6],
     /// The game was held this frame (menu, conversation, loading screen): nobody walks.
     held_now: bool,
+    /// Speaker whose walker turned instantly in this frame's frozen dialogue update.
+    instant_speaker: Option<FormId>,
     /// Actors playing a hit reaction (the stagger of a crippled limb, `deaths.rs`) this
     /// frame: they stand until it ends (owner's playtest list 4 item 21) [design].
     staggering: HashSet<u32>,
     /// Actors an idle holds in place (`idles::IdleHolds`, docs/spec-notes/idles.md §15):
     /// they stand as a staggering actor does while it shows.
     posed: HashSet<u32>,
+    /// Actors a game places itself (a darts opponent, `darts_world.rs`): their AI does
+    /// not walk them; each is drawn where the game puts it ([`Residents::hold_pose`]).
+    scripted: HashMap<u32, RemotePose>,
     /// Creatures playing their unarmed stance's draw clip (`creature_stance.rs`: the
     /// ghoul's roar, the gecko's hiss) this frame: they stand until it ends, as a
     /// staggering actor does (#2686: an alerted ghoul slid across the floor roaring).
@@ -1221,9 +1534,24 @@ struct Core {
     /// How far their attack clips carry actors this frame (`attack_anims::AttackTravel`,
     /// game x, y): their characters move them ([`Core::carry`]).
     travel: HashMap<u32, [f32; 2]>,
+    /// Of those, the ones a code mod's root motion carries (its log's words),
+    /// and those of the last update.
+    mod_carried: HashSet<u32>,
+    mod_carried_last: HashSet<u32>,
     /// The actors carried in the last update: their characters are kept for it. Each
     /// with where its feet were when the carry began and the travel asked of it since.
     carried: HashMap<u32, ([f32; 3], f32)>,
+    /// The actors falling ([`Core::fall`]): their characters are kept until they land.
+    /// Each with where its feet were when it began to fall and when that was.
+    falling: HashMap<u32, ([f32; 3], f32)>,
+    /// When the standing actors are next looked at for a floor that has gone.
+    fall_check: f32,
+    /// Where each standing actor was last seen with collision under its feet, and since
+    /// when one has had none ([`Core::fall`]).
+    stood_on: HashMap<u32, [f32; 3]>,
+    unsupported: HashMap<u32, f32>,
+    /// Actors that began to fall and that landed, for the exit report.
+    falls: [usize; 2],
     /// Actors whose carry a hit reaction broke: the rest of that attack does not carry
     /// them (gone when the attack's travel ends).
     carry_broken: HashSet<u32>,
@@ -1268,9 +1596,13 @@ struct Core {
     /// their furniture, or found on it already), and actors left where they were because
     /// they were in the loaded area before the trip.
     arrivals: [usize; 3],
+    /// The arrival of the place drawn ahead behind a seamless door ([`Core::arrive_staged`],
+    /// #5771).
+    staged_arrival: StagedArrival,
 }
 
-/// A trip of the player behind a loading screen ([`Core::arrive`]).
+/// A trip of the player behind a loading screen ([`Core::arrive`]), or the arrival of a
+/// place staged behind a seamless door ([`Core::arrive_staged`]).
 struct Trip {
     /// The residents in the loaded area before it: they are never moved (a short fast
     /// travel inside the loaded area moves nobody, issue #1208).
@@ -1285,6 +1617,51 @@ struct Trip {
     /// The interiors behind the doors of the loaded cells, once they settled: actors in
     /// them are near the player ([`interiors_behind_doors`]).
     doors: Option<HashSet<u32>>,
+    /// A staged place's arrival ([`Core::arrive_staged`]): milliseconds spent placing in
+    /// all its frames, and in the slowest of them, and those frames (logged when it is over).
+    ms: [f64; 2],
+    frames: u32,
+}
+
+/// When the place drawn ahead behind a seamless door gets its arrival
+/// ([`Core::arrive_staged`], #5771): the place last seen staged (nvf-play's
+/// `seamless::StagedRender`), and its trip until it has run.
+#[derive(Default)]
+struct StagedArrival {
+    dest: Option<nvf_play::Location>,
+    trip: Option<Trip>,
+}
+
+impl StagedArrival {
+    /// Follow the place staged now: one staged anew (none before, or another) starts its
+    /// trip, leaving out `before` (the residents seen shortly before); the same place
+    /// staged through another of its doors keeps the trip it had, and none ends it.
+    /// Returns the place staged anew.
+    fn follow(&mut self, render: &StagedRender, before: impl FnOnce() -> HashSet<FormId>) -> Option<nvf_play::Location> {
+        if render.dest == self.dest {
+            return None;
+        }
+        self.dest = render.dest;
+        self.trip = render.dest.map(|_| Trip { before: before(), seen: HashSet::new(), settled: 0, put: [0; 2], doors: None, ms: [0.0; 2], frames: 0 });
+        render.dest
+    }
+
+    /// The trip to run this frame, once the place is loaded around its door's arrival:
+    /// `render.settled` starts over with each place staged, and the staged streamer's own
+    /// flag (`loaded`) may still be the last place's until its cells are dropped.
+    fn take_ready(&mut self, render: &StagedRender, loaded: bool) -> Option<Trip> {
+        if render.settled && loaded {
+            self.trip.take()
+        } else {
+            None
+        }
+    }
+
+    /// The place whose arrival is still to run or under way: nvf-play's staging waits for it
+    /// (`seamless::StagedArrivals`).
+    fn pending(&self) -> Option<nvf_play::Location> {
+        self.trip.as_ref().and(self.dest)
+    }
 }
 
 /// A resident the player saw in the loaded area within this many game hours before a
@@ -1346,11 +1723,24 @@ fn newly_loaded(seen: &mut HashSet<CellKey>, seen_world: &mut u32, world: u32, n
 /// they are put in].
 const TRIP_SETTLE_FRAMES: u32 = 2;
 
+/// Taking the residents of newly loaded cells ([`Core::take_cells`]) longer than this
+/// (milliseconds) is logged: a quarter of a 60 Hz frame [our choice, #5771 review N8].
+const SLOW_TAKE_MS: f64 = 4.0;
+
+/// A staged place's arrival ([`Core::arrive_staged`]) places residents for about this long
+/// a frame and goes on in the next: it runs in play, and 16 residents took 8.6 ms in one
+/// frame [our choice, #5771 review N8; observed: smoke `seamless-door-arrival`].
+const STAGED_ARRIVAL_BUDGET: std::time::Duration = std::time::Duration::from_millis(2);
+
 #[derive(Resource)]
 pub struct Residents {
     /// The game state of the package choice without `--play`.
     own: Option<Box<Game<'static>>>,
     core: Core,
+    /// A co-op guest's (`crate::coop`): the host runs the world, so no actor here thinks
+    /// (no package, walk or fight); each is drawn where the host draws it, by reference.
+    /// An actor the host has not drawn stays where it is. `None` in any other game.
+    pub remote: Option<HashMap<u32, RemotePose>>,
     /// Every actor of the loaded cells.
     pub all: bool,
     started: bool,
@@ -1362,6 +1752,135 @@ pub struct Residents {
 
 /// Standalone packages own their simulation; in play mode `SimState` owns it
 /// [design: `drive`]. Shared by drawing and prefetch so neither selects a stale world.
+impl Residents {
+    /// Apply pending Code Mods 0.2 Phase 2C `ai-patrols` directives into `fnv_ai::Ai`.
+    pub fn apply_codemod_ai(
+        &mut self,
+        sets: Vec<(u32, u64, nvf_play::codemod_p2a::fnv_codemod::phase2c::AiOrderSpec)>,
+        clears: Vec<u32>,
+    ) {
+        for actor in clears {
+            self.core.ai.clear_codemod_directive(FormId(actor));
+        }
+        for (actor, token, order) in sets {
+            let directive = crate::codemod_content::to_ai_directive(token, &order);
+            self.core.ai.set_codemod_directive(FormId(actor), directive);
+        }
+    }
+    /// A game places actor `id` itself from now on, here: its AI does not walk it until
+    /// [`Residents::release_pose`] (a darts opponent, `darts_world.rs`) [design].
+    pub fn hold_pose(&mut self, id: u32, pose: RemotePose) {
+        self.core.scripted.insert(id, pose);
+    }
+
+    /// Actor `id` is its AI's to walk again, from where it was last placed.
+    pub fn release_pose(&mut self, id: u32) {
+        self.core.scripted.remove(&id);
+    }
+
+    /// The fastest an actor runs here (its alert or calm run speed, units/s), for a
+    /// guest to tell a host NPC's script move from its run (`coop::NpcTrack::pose`).
+    pub fn top_speed(&self, id: u32) -> Option<f32> {
+        let id = FormId(id);
+        self.core.ai.agents.contains_key(&id).then(|| self.core.ai.alert_speeds(id).run.max(self.core.ai.calm_speeds(id).run))
+    }
+
+    /// Where actor `id`'s AI has it now (space, feet, heading), when it is a resident
+    /// this game runs (`coop::share_npcs`: an NPC the host stopped drawing).
+    pub fn walker_of(&self, id: u32) -> Option<(Space, [f32; 3], f32)> {
+        let a = self.core.ai.agents.get(&FormId(id))?;
+        Some((a.walker.space, a.walker.feet, a.walker.heading))
+    }
+
+    /// The furniture actor `id` is being put on at once (wanted so and not on it yet):
+    /// drawn but without `OnFurniture` for a frame or two, a co-op host sends it as on
+    /// it, not as off (`coop::sent_furniture`) [design].
+    pub fn being_put_on(&self, id: u32) -> Option<u32> {
+        let r = self.core.list.iter().find(|r| r.actor.0 == id)?;
+        match r.seat {
+            Seat::Wanted(f, true) => Some(f),
+            _ => None,
+        }
+    }
+
+    /// The furniture actor `id`'s AI has it on where it stands (a seat, a bed, a cross),
+    /// when it is a resident this game runs and is there, not on its way: the host sends
+    /// it for one it does not draw (`coop::share_npcs`), so a guest seats it there.
+    pub fn furniture_of(&self, id: u32) -> Option<u32> {
+        let a = self.core.ai.agents.get(&FormId(id))?;
+        seated_by_ai(a.activity, a.using.map(|f| f.0))
+    }
+
+    /// Co-op replication, the host's: the residents it simulates in its guests'
+    /// surroundings (`Streamer::coop_areas`) and does not draw itself, each as
+    /// (reference, base, space, feet, heading, walking). A guest draws them by these.
+    pub fn simulated_undrawn(&self, world: &WorldData, streamer: &Streamer) -> Vec<(u32, u32, Space, [f32; 3], f32, bool)> {
+        if streamer.coop_areas.is_empty() {
+            return Vec::new();
+        }
+        self.simulated_poses(world, streamer, |_, space, feet| !in_cells(world, streamer, space, feet))
+    }
+
+    /// Walkers in high process whose poses the caller needs.
+    pub fn simulated_poses(&self, world: &WorldData, streamer: &Streamer, keep: impl Fn(u32, Space, [f32; 3]) -> bool) -> Vec<(u32, u32, Space, [f32; 3], f32, bool)> {
+        self.core
+            .list
+            .iter()
+            .filter(|r| r.joined && !r.failed && r.present)
+            .filter_map(|r| {
+                let a = self.core.ai.agents.get(&r.actor)?;
+                let w = &a.walker;
+                // Co-op keeps classic doors: nothing is staged (#5771).
+                (keep(r.actor.0, w.space, w.feet) && simulated(world, streamer, None, w.space, w.feet)).then(|| {
+                    // Not under the land (`actor_feet::on_the_land`).
+                    let land = match w.space {
+                        Space::World(ws) => crate::actor_feet::land_height_in(world, ws, w.feet[0], w.feet[1]),
+                        Space::Interior(_) => None,
+                    };
+                    (r.actor.0, r.base, w.space, crate::actor_feet::on_the_land(w.feet, land), w.heading, a.activity == Activity::Travelling && w.moving)
+                })
+            })
+            .collect()
+    }
+}
+
+/// Where the host of a co-op game draws one of its actors ([`Residents::remote`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RemotePose {
+    pub feet: [f32; 3],
+    pub heading: f32,
+    pub moving: bool,
+    /// The furniture the host has it use (a chair, a bed, a cross), and whether it is on
+    /// it already (not walking up to it): a guest sits it there too.
+    pub furniture: Option<(u32, bool)>,
+    /// Where the host has it: its interior cell or the worldspace it stands in
+    /// (`nvf_coop::net::NpcState::space`; 0: not told, where it was here). It is drawn
+    /// only where that is loaded here [observed: buckallobill, in game, FNV 1.4.0.525:
+    /// MPs fighting inside on the host were drawn outside on a guest].
+    pub space: u32,
+}
+
+impl RemotePose {
+    /// What a guest takes the actor to be doing: there (its furniture wanted, so kept on
+    /// it) when standing, or whenever the host has it on furniture (going to it, getting
+    /// on, seated) even as its feet move: getting on moves the body, and taken as a walk
+    /// the guest's own getting on was told to get up [observed: buckallobill, in game,
+    /// FNV 1.4.0.525; the rule: design].
+    pub fn activity(&self) -> Activity {
+        if self.moving && self.furniture.is_none() {
+            Activity::Travelling
+        } else {
+            Activity::There
+        }
+    }
+}
+
+/// The furniture an actor's AI has it on ([`Residents::furniture_of`]): the one it
+/// uses, once it is there; none while it travels (on its way to it, or away).
+fn seated_by_ai(activity: Activity, using: Option<u32>) -> Option<u32> {
+    using.filter(|_| activity == Activity::There)
+}
+
 pub(crate) fn equipment_world<'a, 'w>(private: Option<&'a World<'w>>, shared: Option<&'a World<'w>>) -> Option<&'a World<'w>> {
     private.or(shared)
 }
@@ -1380,8 +1899,48 @@ fn hour_text(h: f32) -> String {
     format!("{:02}:{:02}", h.floor() as u32, ((h.fract() * 60.0).floor() as u32).min(59))
 }
 
+/// The cells a package's locations lie in: near a placed reference (that reference's cell)
+/// or in a cell ([`Core::take_bound_here`]).
+fn package_cells(def: &fnv_game::package::PackageDef, refs: &RefTable) -> Vec<FormId> {
+    [def.location, def.location2]
+        .into_iter()
+        .flatten()
+        .filter_map(|l| match l.kind {
+            fnv_game::package::LocationKind::NearReference(Some(r)) => refs.get(r).and_then(|p| p.cell),
+            fnv_game::package::LocationKind::InCell(Some(c)) => Some(c),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Every persistent placed actor by the cells its package list's locations lie in
+/// ([`Core::take_bound_here`]).
+fn bound_index(game: &Game) -> HashMap<FormId, Vec<FormId>> {
+    let refs = game.world.placed;
+    let mut out: HashMap<FormId, Vec<FormId>> = HashMap::new();
+    for (id, r) in &refs.refs {
+        if !matches!(&r.sig, b"ACHR" | b"ACRE") || r.flags & fnv_sim::refs::FLAG_PERSISTENT == 0 {
+            continue;
+        }
+        let mut cells: Vec<FormId> = game.package_list(*id).iter().filter_map(|p| game.package_def(p)).flat_map(|d| package_cells(d, refs)).collect();
+        cells.sort();
+        cells.dedup();
+        for c in cells.into_iter().filter(|c| Some(*c) != r.cell) {
+            out.entry(c).or_default().push(*id);
+        }
+    }
+    out
+}
+
 fn is_actor(refs: &RefTable, id: FormId) -> bool {
     refs.get(id).is_some_and(|r| matches!(&r.sig, b"ACHR" | b"ACRE"))
+}
+
+fn is_persistent_actor(refs: &RefTable, id: FormId) -> bool {
+    refs.get(id).is_some_and(|r| {
+        matches!(&r.sig, b"ACHR" | b"ACRE")
+            && (r.in_persistent_group || r.flags & fnv_sim::refs::FLAG_PERSISTENT != 0)
+    })
 }
 
 impl Residents {
@@ -1400,6 +1959,23 @@ impl Residents {
         a.walker.feet = feet;
         a.walker.heading = heading;
         a.walker.tri = fnv_nav::graph::NONE;
+        true
+    }
+
+    /// `actor` got up on another level than the one it was knocked down on (it fell while
+    /// it lay, `knockouts`): the game has it where it stands, its walker starts there, and
+    /// it takes up its package afresh as after a script's move ([`Ai::relocate`]), so the
+    /// walk it was on is not kept and it is not moved back along it (#7421). False for an
+    /// actor the AI does not look after.
+    pub fn got_up_elsewhere(&mut self, game: &mut fnv_game::Game, actor: FormId, feet: [f32; 3], heading: f32) -> bool {
+        if let Ok(st) = game.world.get(actor) {
+            st.pos = feet;
+            st.rot[2] = heading;
+        }
+        if !self.core.ai.agents.contains_key(&actor) {
+            return false;
+        }
+        self.core.ai.relocate(game, actor);
         true
     }
 
@@ -1425,9 +2001,25 @@ impl Residents {
         self.core.ai.set_pace(actor, pace);
     }
 
+    /// `actor`'s body for the ways planned for it (`nav_bodies.rs`, #5547).
+    pub fn set_nav_body(&mut self, actor: FormId, body: Option<fnv_ai::NavBody>) {
+        self.core.ai.set_nav_body(actor, body);
+    }
+
     /// Give `actor` speeds of its own (`creature_pace.rs`).
     pub fn set_speeds(&mut self, actor: FormId, speeds: fnv_ai::ActorSpeeds) {
         self.core.ai.set_speeds(actor, speeds);
+    }
+
+    /// Say whether the creature `actor`'s dodges are sidesteps (`creature_pace`: the
+    /// Ghost People, whose clips step sideways and back; `fnv_ai::Ai::sidesteps`).
+    pub fn set_sidesteps(&mut self, actor: FormId, on: bool) {
+        self.core.ai.set_sidesteps(actor, on);
+    }
+
+    /// Whether `actor` dodges with a sidestep, facing its target (`fnv_ai::Ai::sidesteps`).
+    pub fn sidesteps(&self, actor: FormId) -> bool {
+        self.core.ai.sidesteps(actor)
     }
 
     /// Whether actors standing or walking inside each other are moved apart
@@ -1449,8 +2041,12 @@ impl Residents {
     /// Resolve the named actors and, without `--play` (`shared` false), build the game
     /// state the package choice runs in.
     pub fn build(world: &WorldData, names: &[String], clock: Clock, walk_speed: f32, shared: bool) -> Result<Residents, String> {
-        let t0 = std::time::Instant::now();
         let refs: &'static RefTable = Box::leak(Box::new(RefTable::from_index(world.lo, world.schema, world.index)));
+        Self::build_with_refs(world, names, clock, walk_speed, shared, refs)
+    }
+
+    pub(crate) fn build_with_refs(world: &WorldData, names: &[String], clock: Clock, walk_speed: f32, shared: bool, refs: &'static RefTable) -> Result<Residents, String> {
+        let t0 = std::time::Instant::now();
         let mut all = false;
         let mut core = Core {
             // Test aid: conversations between NPCs anywhere in the loaded area.
@@ -1459,11 +2055,19 @@ impl Residents {
             guard_wander: guard_wander::Probe::from_env(refs),
             list: Vec::new(),
             known: HashSet::new(),
+            flags_gen: 0,
             cells_seen: HashSet::new(),
+            child_world_handoff: false,
+            far_seen: HashSet::new(),
+            far_persistent: HashMap::new(),
             cells_seen_world: 0,
             loaded_seen: BTreeSet::new(),
+            bound_index: None,
+            bound_seen: BTreeSet::new(),
+            bound_pending: Vec::new(),
             clock,
             prepared: false,
+            saved_seats: HashMap::new(),
             clock_text: String::new(),
             counts: [0; 4],
             unstuck: HashMap::new(),
@@ -1491,13 +2095,22 @@ impl Residents {
             walk_frames: [0; 3],
             standing_by: [0; 6],
             held_now: false,
+            instant_speaker: None,
             staggering: HashSet::new(),
             posed: HashSet::new(),
+            scripted: HashMap::new(),
             drawing: HashSet::new(),
             carried_off: HashSet::new(),
             breaking: HashSet::new(),
             travel: HashMap::new(),
+            mod_carried: HashSet::new(),
+            mod_carried_last: HashSet::new(),
             carried: HashMap::new(),
+            falling: HashMap::new(),
+            fall_check: 0.0,
+            stood_on: HashMap::new(),
+            unsupported: HashMap::new(),
+            falls: [0; 2],
             carry_broken: HashSet::new(),
             carries: [0; 2],
             knocks: HashMap::new(),
@@ -1513,6 +2126,7 @@ impl Residents {
             loaded_at: HashMap::new(),
             clock_hours: 0.0,
             arrivals: [0; 3],
+            staged_arrival: StagedArrival::default(),
         };
         for name in names.iter().flat_map(|n| n.split(',')).map(str::trim).filter(|n| !n.is_empty()) {
             if name.eq_ignore_ascii_case("all") {
@@ -1532,10 +2146,8 @@ impl Residents {
             None
         } else {
             let forms: &'static FormStore = Box::leak(Box::new(FormStore::build(world.lo, world.schema)));
-            let path = std::env::var_os("NVF_PLAY_SCRIPT_FUNCTIONS").map(std::path::PathBuf::from).unwrap_or_else(|| DEFAULT_FUNCTIONS.into());
-            let text = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-            let json: serde_json::Value = serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
-            let table = fnv_script::FunctionTable::load(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+            // The catalogue the scripts use: built in, or the explicit override (#7897).
+            let (json, table) = nvf_play::script::function_catalogue()?;
             let data: &'static GameData = Box::leak(Box::new(GameData::build(world.lo, world.schema, table, &json, refs)));
             let game = Game::new(data, World::new(forms, refs, SimConfig::default()), GameConfig::default());
             for r in &core.list {
@@ -1550,12 +2162,11 @@ impl Residents {
                 (
                     true,
                     format!(
-                        "ai: package choice ready in {:.2}s; {} named residents{}; the clock starts at {:02}:{:02} and runs {:.1} game minutes a second",
+                        "ai: package choice ready in {:.2}s; {} named residents{}; the clock starts at {} and runs {:.1} game minutes a second",
                         t0.elapsed().as_secs_f64(),
                         core.list.len(),
                         if all { " and every actor of the loaded cells" } else { "" },
-                        clock.hour.floor() as u32,
-                        (clock.hour.fract() * 60.0).floor() as u32,
+                        clock.hour.map_or_else(|| clock_text(&game), hour_text),
                         clock.rate * 60.0
                     ),
                 ),
@@ -1567,7 +2178,15 @@ impl Residents {
             startup.push((true, format!("test aid {START_PLACE_AID}=0: the start's residents are drawn after its loading screen, {SPAWNS_PER_FRAME} a frame")));
         }
         let start = StartPlacing { on: under_screen, game_frames: 0, placed: 0, told: false };
-        Ok(Residents { own, core, all, started: false, warned: false, startup, start })
+        Ok(Residents { own, core, remote: None, all, started: false, warned: false, startup, start })
+    }
+
+    pub(crate) fn clear_pilot_draws(&mut self, world: &mut bevy::prelude::World) {
+        for actor in &mut self.core.list {
+            if let Some(entity) = actor.root.take() {
+                world.despawn(entity);
+            }
+        }
     }
 
     /// The named references the cell streamer must leave to this module (with `all` it
@@ -1581,6 +2200,10 @@ impl Residents {
     /// This module's own game state (without `--play`).
     pub fn own_game(&mut self) -> Option<&mut Game<'static>> {
         self.own.as_deref_mut()
+    }
+
+    pub(crate) fn own_game_ref(&self) -> Option<&Game<'static>> {
+        self.own.as_deref()
     }
 
     /// Use the same simulation as `drive` for resident prefetch, including a resident
@@ -1636,30 +2259,157 @@ fn hand_off_body(commands: &mut Commands, (spawned, root): (&mut bool, &mut Opti
     faded
 }
 
-/// A conversation or a greeting holds `actor` where it stands (`Core::think`).
+/// A conversation, a SayTo line between two actors or a greeting holds `actor` where it
+/// stands (`Core::think`).
 fn held_by_talk(game: &Game, ai: &Ai, actor: FormId) -> bool {
-    (game.in_actor_conversation(actor) && !game.conversation_moves(actor)) || ai.holds_for_chat(actor) || game.greets_player(actor)
+    (game.in_actor_conversation(actor) && !game.conversation_moves(actor)) || game.in_say_to_between_actors(actor) || ai.holds_for_chat(actor) || game.greets_player(actor)
+}
+
+/// The places around the player tried for an actor brought along through a door whose
+/// place beside the player is off the navmesh: across the player's right and forward
+/// axes (the left first, as `fnv_game::followers` puts the first one), then the
+/// distances of [`BROUGHT_REACH`] [design, #5860].
+const BROUGHT_AROUND: [[f32; 2]; 8] = [[-1.0, 0.0], [1.0, 0.0], [-0.71, -0.71], [0.71, -0.71], [0.0, -1.0], [-0.71, 0.71], [0.71, 0.71], [0.0, 1.0]];
+const BROUGHT_REACH: [f32; 3] = [fnv_game::followers::BESIDE, 112.0, 64.0];
+/// What a place for one actor keeps from the walkable area's edge on the straight way
+/// from the player, and from another actor's place found this frame, game units [design:
+/// about a body's radius; two bodies' width].
+const BROUGHT_CLEAR: f32 = 18.0;
+const BROUGHT_APART: f32 = 64.0;
+
+/// The actors the player's change of cells brought along (`Game::brought_along`), put
+/// beside the player at a fixed distance whatever stands there, are moved where they can
+/// stand when that place is not on the navmesh within a straight walk of the player: to
+/// the first place of [`BROUGHT_AROUND`] that is. Done before the AI takes up their move.
+/// Boone, brought out of the Freeside gate's door, was put 160 units to the player's left,
+/// inside a building's wall, 44 units off the navmesh [observed: player report
+/// R-U46HUZHD and `fnvtool nav near`, #5860]. An actor with no such place is left where
+/// it was put, and a player off the navmesh changes nothing.
+fn brought_onto_navmesh(game: &mut Game, nav: &NavGraph) {
+    if game.brought_along.is_empty() {
+        return;
+    }
+    let Some(player) = fnv_ai::goal::place_of_ref(game, FormId::PLAYER_REF) else { return };
+    let Some(from) = nav.locate(player.space, player.pos, 64.0) else { return };
+    let heading = game.world.peek(FormId::PLAYER_REF).map_or(0.0, |s| s.rot[2]);
+    let (right, ahead) = ([heading.cos(), -heading.sin()], [heading.sin(), heading.cos()]);
+    let params = fnv_nav::PathParams::default();
+    let mut taken: Vec<[f32; 3]> = Vec::new();
+    let who: Vec<FormId> = game.brought_along.iter().copied().collect();
+    for id in who {
+        let Some(at) = fnv_ai::goal::place_of_ref(game, id).filter(|p| p.space == player.space).map(|p| p.pos) else { continue };
+        let stands = |p: [f32; 3], taken: &[[f32; 3]]| -> Option<[f32; 3]> {
+            let t = nav.locate(player.space, p, 96.0)?;
+            let q = [p[0], p[1], nav.height_on(t, p[0], p[1])];
+            nav.walkable_line(player.space, from, player.pos, q, BROUGHT_CLEAR, &params)?;
+            (!taken.iter().any(|o| (o[0] - q[0]).hypot(o[1] - q[1]) < BROUGHT_APART)).then_some(q)
+        };
+        if stands(at, &taken).is_some() {
+            taken.push(at);
+            continue;
+        }
+        let around = BROUGHT_REACH.iter().flat_map(|&r| BROUGHT_AROUND.iter().map(move |d| [(right[0] * d[0] + ahead[0] * d[1]) * r, (right[1] * d[0] + ahead[1] * d[1]) * r]));
+        let found = around.map(|d| [player.pos[0] + d[0], player.pos[1] + d[1], player.pos[2]]).find_map(|p| stands(p, &taken));
+        let name = game.world.placed.get(id).and_then(|p| p.edid.clone()).unwrap_or_default();
+        let Some(q) = found else {
+            info!("followers: {name} {id} brought along to ({:.0}, {:.0}, {:.0}), off the navmesh beside the player, and no place around the player on it: left there", at[0], at[1], at[2]);
+            continue;
+        };
+        taken.push(q);
+        let cell = game.world.peek(id).and_then(|s| s.cell);
+        let cell = cell.map(|c| game.world.placed.exterior_cell_at(c, q).unwrap_or(c));
+        if let Ok(s) = game.world.get(id) {
+            (s.cell, s.pos) = (cell, q);
+        }
+        info!("followers: {name} {id} brought along to ({:.0}, {:.0}, {:.0}), off the navmesh beside the player: put at ({:.0}, {:.0}, {:.0}) instead", at[0], at[1], at[2], q[0], q[1], q[2]);
+    }
+}
+
+/// Whether `r` is rooted, perched and Immobile, from its movement animations looked up
+/// already and its flags now. An Immobile creature (the turrets, Mr. House's screens) is
+/// held too: the flag "prevents movement" [documented: GECK wiki Animation Tab]. The two
+/// flags are each resident's own, through its leveled list's pick and its templates
+/// (`Game::is_immobile`, `Game::flies`), not its base record's (#7069).
+fn set_rooted(r: &mut Resident, game: &Game) {
+    let immobile = game.is_immobile(r.actor);
+    let rooted = r.walkless || immobile;
+    r.rooted = Some(rooted);
+    r.perched = rooted && game.flies(r.actor);
+    r.immobile = immobile;
+}
+
+/// Hand the AI a resident that cannot move: rooted, and its heading fixed when it never
+/// turns.
+fn root_in_ai(ai: &mut Ai, game: &Game, r: &Resident) {
+    ai.root(game, r.actor);
+    info!("ai: {} cannot move (no movement animations, or flagged Immobile): it stays where it is{}", r.label, if r.perched { "; it flies, so it is in nobody's way" } else { "" });
+    if never_turns(r.immobile, game.creature_turning_speed(FormId(r.base), r.actor)) {
+        ai.fix_heading(r.actor);
+        info!("ai: {} never turns (flagged Immobile, Turning Speed 0): it keeps its heading", r.label);
+    } else if game.is_fixture(r.actor) {
+        // A fixture that never fights (`fnv_game::Game::is_fixture`): Mr. House's
+        // chamber, Turning Speed 30, never turns either (#2431).
+        ai.fix_heading(r.actor);
+        info!("ai: {} never turns (a fixture: Immobile, Unaggressive, Helps Nobody, unarmed): it keeps its heading", r.label);
+    }
 }
 
 impl Core {
+    fn set_child_world_handoff(&mut self, enabled: bool) {
+        if enabled && !self.child_world_handoff {
+            // Revisit already loaded doors once. Existing residents are deduplicated by add.
+            self.cells_seen.clear();
+        }
+        self.child_world_handoff = enabled;
+    }
+
     /// Look up who of the listed creatures cannot walk ([`cannot_walk`], or flagged
     /// Immobile), before they are handed to the AI.
-    fn check_rooted(&mut self, world: &WorldData, data: &nvf_assets::GameData, actors: Option<&ActorWorld>) {
-        let mut by_base: HashMap<u32, (bool, bool, bool)> = HashMap::new();
+    fn check_rooted(&mut self, game: &Game, world: &WorldData, data: &nvf_assets::GameData, actors: Option<&ActorWorld>) {
+        // A flag changed at runtime (SetActorBaseFlagsLow/High, a leveled pick rolled
+        // again): those already looked up are read again, and the AI roots or lets go
+        // of each that changed. The flags take effect at once, with no cell reload
+        // [observed: issue #7419, a gecko made Immobile by SetActorBaseFlagsHigh stood
+        // through a Fatigue knockdown at once]. Only when the count moved (#7419) [design].
+        self.notice_flag_changes(game);
+        let mut by_base: HashMap<u32, bool> = HashMap::new();
         for r in self.list.iter_mut().filter(|r| r.rooted.is_none()) {
             let reference = r.actor.0;
-            let (rooted, perched, immobile) = *by_base.entry(r.base).or_insert_with(|| {
-                // An Immobile creature (the turrets, Mr. House's screens) is held too:
-                // the flag "prevents movement" [documented: GECK wiki Animation Tab].
-                // A leveled template's pick is the first resident's of that base
-                // [hypothesis: the picks of one base share a skeleton family].
-                let immobile = acbs_flag(world, r.base, ACBS_IMMOBILE);
-                let rooted = cannot_walk(world, data, actors, r.base, reference) || immobile;
-                (rooted, rooted && flies(world, r.base), immobile)
-            });
-            r.rooted = Some(rooted);
-            r.perched = perched;
-            r.immobile = immobile;
+            // A leveled template's pick is the first resident's of that base
+            // [hypothesis: the picks of one base share a skeleton family].
+            r.walkless = *by_base.entry(r.base).or_insert_with(|| cannot_walk(world, data, actors, r.base, reference));
+            set_rooted(r, game);
+        }
+    }
+
+    /// When `Game::actor_flags_generation` moved since the last frame,
+    /// [`Core::refresh_rooted`]: one comparison a frame otherwise (#7419) [design].
+    fn notice_flag_changes(&mut self, game: &Game) {
+        let generation = game.actor_flags_generation();
+        if generation != self.flags_gen {
+            self.flags_gen = generation;
+            self.refresh_rooted(game);
+        }
+    }
+
+    /// Read again the Immobile and Flies flags of the creatures looked up already, and
+    /// root, let go of or fix the heading of each joined one whose rooting changed
+    /// (#7419).
+    fn refresh_rooted(&mut self, game: &Game) {
+        for r in self.list.iter_mut().filter(|r| r.creature && r.rooted.is_some()) {
+            let before = (r.rooted, r.immobile);
+            set_rooted(r, game);
+            if (r.rooted, r.immobile) == before || !r.joined || r.failed {
+                continue;
+            }
+            if before.0 == Some(true) {
+                self.ai.unroot(r.actor);
+            }
+            if r.rooted == Some(true) {
+                root_in_ai(&mut self.ai, game, r);
+            } else {
+                info!("ai: {} can move again (no longer flagged Immobile)", r.label);
+            }
         }
     }
 
@@ -1673,9 +2423,13 @@ impl Core {
     /// leveled actor list, `fnv_game::Game::created_actors`): residents from where they
     /// were put, so they are drawn, walk, sense and fight as placed actors do [until
     /// 2026-10-16 they were drawn as a static model and never fought: owner's playtest].
+    /// Not another player's stand-in on a co-op host (`Game::coop_actors`): co-op draws
+    /// that one as its puppet, under the same reference, and a resident drawn too was a
+    /// second body of the player [design, #6070: the host drew the guest twice until
+    /// co-op's sweep took one away].
     fn take_created(&mut self, game: &Game) {
         for id in game.created_actors() {
-            if self.known.contains(&id.0) {
+            if self.known.contains(&id.0) || game.is_coop_actor(id) {
                 continue;
             }
             let Some(s) = game.world.peek(id) else { continue };
@@ -1683,7 +2437,8 @@ impl Core {
             let creature = matches!(game.world.forms.sig(base), Some(sig) if &sig == b"CREA" || &sig == b"LVLC");
             let label = format!("{} {id}", game.data.name(base));
             info!("ai [{}] {label}: created by a script (PlaceAtMe) at ({:.0}, {:.0}, {:.0}): a resident from there", self.clock_text, pos[0], pos[1], pos[2]);
-            self.add_resident(id, base.0, creature, 1.0, pos, label, true);
+            let draw_base = game.data.runtime_template_base(base).unwrap_or(base.0);
+            self.add_resident(id, draw_base, creature, 1.0, pos, label, true);
             if let Some(r) = self.list.last_mut().filter(|r| r.actor == id) {
                 r.first_steps = Some(FirstSteps::new("its creation by a script"));
                 r.at_once = true;
@@ -1695,7 +2450,7 @@ impl Core {
     /// they were put, not inside the object that made them or each other
     /// (`nvf_play::created_spots`; playtest list 7 item 4).
     fn spread_created(&mut self, game: &mut Game, phys: &mut nvf_play::phys::PhysState) {
-        let new: Vec<FormId> = game.created_actors().into_iter().filter(|id| !self.known.contains(&id.0)).collect();
+        let new: Vec<FormId> = game.created_actors().into_iter().filter(|id| !self.known.contains(&id.0) && !game.is_coop_actor(*id)).collect();
         let refs = game.world.placed;
         for (id, how) in nvf_play::created_spots::place(&mut game.world, refs, phys, &new) {
             match how {
@@ -1732,6 +2487,7 @@ impl Core {
             label,
             named,
             joined: false,
+            handover: false,
             spawned: false,
             at_once: false,
             root: None,
@@ -1742,7 +2498,7 @@ impl Core {
             last_feet: pos,
             drawn_feet: pos,
             standing_frames: StopRun::default(),
-            seat: Seat::None,
+            seat: self.saved_seats.remove(&id.0).map_or(Seat::None, |f| Seat::Wanted(f, true)),
             may_ask_again: false,
             stand: None,
             last_drawn: None,
@@ -1751,6 +2507,7 @@ impl Core {
             restart: false,
             // Only creatures: people walk with the race's clips.
             rooted: (!creature).then_some(false),
+            walkless: false,
             perched: false,
             immobile: false,
             moved: false,
@@ -1765,25 +2522,106 @@ impl Core {
         });
     }
 
-    /// With `all`: hand over the actors of the cells that have loaded since last time.
-    fn take_cells(&mut self, world: &WorldData, streamer: &Streamer, refs: &RefTable) {
-        let now: HashSet<CellKey> = match streamer.interior {
-            Some(c) => [CellKey::Interior(c)].into(),
-            None => streamer.loaded.keys().map(|g| CellKey::Exterior(*g)).collect(),
-        };
+    /// The actors of exterior cells, given by worldspace and grid square, that are not the
+    /// cells the host draws (`take_cells`): the cell's own references and the worldspace's
+    /// persistent ones standing in that square, as for the host's own cells.
+    fn take_far_cells(&mut self, world: &WorldData, refs: &RefTable, now: Vec<(u32, (i32, i32))>) {
+        let now: HashSet<(u32, (i32, i32))> = now.into_iter().collect();
+        let new: Vec<(u32, (i32, i32))> = now.difference(&self.far_seen).copied().collect();
+        self.far_seen = now;
+        let had = self.list.len();
+        for (w, g) in new {
+            let Some(ws) = world.index.worldspaces.get(&w) else { continue };
+            let persistent = self.far_persistent.entry(w).or_insert_with(|| {
+                let mut by_grid: HashMap<(i32, i32), Vec<u32>> = HashMap::new();
+                let pc = ws.persistent_cell.and_then(|c| world.index.cells.get(&c));
+                for &r in pc.map_or(&[][..], |c| &c.refs) {
+                    if let Some(p) = refs.get(FormId(r)) {
+                        by_grid.entry(fnv_world::cell_of(p.pos[0], p.pos[1])).or_default().push(r);
+                    }
+                }
+                by_grid
+            });
+            let mine: Vec<u32> = persistent.get(&g).cloned().unwrap_or_default();
+            let cell = ws.grid.get(&g).and_then(|c| world.index.cells.get(c));
+            for r in cell.into_iter().flat_map(|c| c.refs.iter().copied()).chain(mine) {
+                if is_actor(refs, FormId(r)) {
+                    self.add(refs, FormId(r), None);
+                }
+            }
+        }
+        if self.list.len() > had {
+            info!("ai: {} actors of the cells around co-op guests away from the host join ({} in all)", self.list.len() - had, self.list.len());
+        }
+    }
+
+    /// With `all`: hand over the actors of the cells that have loaded since last time, the
+    /// staged place's (`staged`, the far side of a seamless door drawn ahead, #5771) with the
+    /// current place's.
+    fn take_cells(&mut self, world: &WorldData, streamer: &Streamer, staged: Option<&Streamer>, refs: &RefTable) {
+        let mut now: HashSet<CellKey> = HashSet::new();
+        for s in std::iter::once(streamer).chain(staged) {
+            match s.interior {
+                Some(c) => {
+                    now.insert(CellKey::Interior(c));
+                }
+                None => now.extend(s.loaded.keys().map(|g| CellKey::Exterior(*g))),
+            }
+        }
+        // A co-op host: the cells around each guest away from it are simulated too
+        // (`crate::coop::areas`), so their actors join as the host's own cells' do. With only
+        // the host's cells and the interiors behind their doors taken, a guest away at Primm
+        // found it empty [observed: buckallobill, in game, FNV 1.4.0.525]. Exterior cells of the worldspace the
+        // host draws go by its grid (`WorldData::grid_cell`); those of any other worldspace
+        // (Freeside, the Strip, a DLC's), or of this one while the host is indoors, by
+        // [`Self::take_far_cells`].
+        let mut far = Vec::new();
+        for area in &streamer.coop_areas {
+            match area.space {
+                Space::Interior(c) => {
+                    now.insert(CellKey::Interior(c));
+                }
+                Space::World(w) if w == world.world && streamer.interior.is_none() => now.extend(area.cells.iter().map(|g| CellKey::Exterior(*g))),
+                Space::World(w) => far.extend(area.cells.iter().map(|g| (w, *g))),
+            }
+        }
+        self.take_far_cells(world, refs, far);
+        let t0 = std::time::Instant::now();
         let new = newly_loaded(&mut self.cells_seen, &mut self.cells_seen_world, world.world, now);
-        let before = self.list.len();
+        let (cells, before) = (new.len(), self.list.len());
         for key in new {
             let (cell, persistent) = match key {
                 CellKey::Exterior(g) => (world.grid_cell(g), world.persistent_by_grid.get(&g)),
                 CellKey::Interior(id) => (world.index.cells.get(&id), None),
             };
             let mut behind_doors = Vec::new();
+            let mut behind_worlds = Vec::new();
             for r in cell.into_iter().flat_map(|c| c.refs.iter()).chain(persistent.into_iter().flatten()) {
                 if is_actor(refs, FormId(*r)) {
                     self.add(refs, FormId(*r), None);
                 } else if let Some(tp) = refs.get(FormId(*r)).and_then(|d| d.teleport.as_ref()) {
-                    behind_doors.extend(refs.teleport_cell(tp).filter(|c| refs.world_of(*c).is_none() && key != CellKey::Interior(c.0)));
+                    if let Some(c) = refs.teleport_cell(tp) {
+                        match refs.world_of(c) {
+                            None if key != CellKey::Interior(c.0) => behind_doors.push(c),
+                            // A load door into a child worldspace (one with a parent, e.g.
+                            // Oasis behind WastelandDoorToOasis, Freeside, the Strip): hand
+                            // over that child worldspace's persistent actors so e.g. TTW's
+                            // Birch in Oasis can walk out to the gate [design, #3052]. Root
+                            // worldspaces (`parent.is_none()`, e.g. WastelandNV / Wasteland)
+                            // are excluded for both interior and exterior doors so standing
+                            // near an exit gate never dumps the whole wasteland's persistent
+                            // cell into AI at once.
+                            Some(dest_world)
+                                if self.child_world_handoff
+                                    && !behind_worlds.contains(&dest_world)
+                                    && (matches!(key, CellKey::Interior(_)) || dest_world.0 != world.world)
+                                    && world.index.worldspaces.get(&dest_world.0).is_some_and(|ws| ws.parent.is_some()) =>
+                            {
+                                behind_worlds.push(dest_world);
+                            }
+                            _ => {}
+                        }
+                    }
                 }
             }
             // The original's Mid-Low level: the actors of the interiors reached by doors
@@ -1802,8 +2640,29 @@ impl Core {
                     info!("ai: {} behind a door from the loaded cells, in {}: {}", names.len(), c.edid.as_deref().unwrap_or("an interior"), names.join(", "));
                 }
             }
+            for dest_world in behind_worlds {
+                let Some(pcell) = world.index.worldspaces.get(&dest_world.0).and_then(|ws| ws.persistent_cell) else { continue };
+                let Some(c) = world.index.cells.get(&pcell) else { continue };
+                let had = self.list.len();
+                for r in c.refs.iter().filter(|r| is_persistent_actor(refs, FormId(**r))) {
+                    self.add(refs, FormId(*r), None);
+                }
+                if self.list.len() > had {
+                    for resident in &mut self.list[had..] {
+                        resident.handover = true;
+                    }
+                    let names: Vec<&str> = self.list[had..].iter().map(|r| r.label.as_str()).collect();
+                    let wname = world.index.worldspaces.get(&dest_world.0).and_then(|ws| ws.edid.as_deref()).unwrap_or("a worldspace");
+                    info!("ai: {} persistent behind a door into {wname}: {}", names.len(), names.join(", "));
+                }
+            }
         }
-        if self.list.len() > before {
+        // A frame's budget watch (#5771 review N8: a staged place's cells come in while
+        // walking down a street): slow hand-overs are logged.
+        let ms = t0.elapsed().as_secs_f64() * 1e3;
+        if ms > SLOW_TAKE_MS {
+            info!("ai: the residents of {cells} newly loaded cell(s) taken in {ms:.1} ms ({} more, {} in all)", self.list.len() - before, self.list.len());
+        } else if self.list.len() > before {
             debug!("ai: {} more residents ({} in all)", self.list.len() - before, self.list.len());
         }
     }
@@ -1814,10 +2673,18 @@ impl Core {
     /// where it was put (an actor placed in a cell that is not loaded, moved into one
     /// that is or will be: Sunny Smiles to the gas station). [Until 2026-10-11 the AI
     /// kept such an actor where it had stood: owner playtest.]
-    fn take_moved(&mut self, game: &mut Game, all: bool, mut phys: Option<&mut PhysState>) {
+    fn take_moved(&mut self, game: &mut Game, all: bool, nav: &NavGraph, mut phys: Option<&mut PhysState>) {
+        brought_onto_navmesh(game, nav);
         let refs = game.world.placed;
         for (id, ours) in self.ai.moved_by_scripts(game) {
-            if !is_actor(refs, id) {
+            // An actor a script made (PlaceAtMe) is in no plugin's table of placed
+            // references, yet the AI looks after it (`ours`): it is moved as any other.
+            // Left out here, its character stayed where it was made, and the walker, which
+            // reads its place from its character, went on from there: a radscorpion made
+            // at the player and moved 600 units out 0.2 s later fought from beside the
+            // player in about half the runs, whenever its character already existed
+            // [observed: smoke `radscorpions-spacing-cadence`, 21 probe runs, #3366].
+            if !ours && !is_actor(refs, id) {
                 continue;
             }
             if let Some(run) = self.knocks.get_mut(&id.0) {
@@ -1851,6 +2718,13 @@ impl Core {
         }
     }
 
+    /// Keep the same load-time checks in both drive paths. Script package edits
+    /// alone do not constitute a new cell load.
+    fn take_other_placements(&mut self, game: &mut Game) {
+        self.take_placed_elsewhere(game);
+        self.take_bound_here(game);
+    }
+
     /// With `all`: the placed actors that stand in a loaded cell other than the one they
     /// were placed in (walked or moved there before a save, which puts them back there):
     /// residents from where they are. [Until 2026-10-26 a loaded save left them out, so
@@ -1878,18 +2752,115 @@ impl Core {
         }
     }
 
+    /// With `all`: the persistent actors placed anywhere (another worldspace, an interior
+    /// several doors away) whose package now sends them into a cell that has just loaded:
+    /// residents from where they were placed, so the low process brings them, through the
+    /// doors between (`fnv_ai::process`), or the trip's arrival puts them at their
+    /// package's place. Paradise Falls' gate in TTW: Sammy, placed in the ParadiseFalls
+    /// worldspace, and Forty, placed in an interior behind it, hold at marks in the
+    /// Wasteland beside Carter (`MQ07SammyHoldAtStartMark`, `MQ07FortyHoldAtStartMarker`)
+    /// and were never there, as only the loaded cells' actors and those one door away
+    /// joined (issue #5452) [design: the original processes every persistent actor at
+    /// the Low level, so one whose package leads here comes (GECK wiki (JIP)
+    /// GetActorProcessingLevel); which ones it brings is not known beyond that]. Only a
+    /// package location near a reference or in a cell counts, and only the package the
+    /// actor would choose now.
+    fn take_bound_here(&mut self, game: &mut Game) {
+        if self.bound_seen == game.loaded_cells {
+            return;
+        }
+        let new: Vec<FormId> = game.loaded_cells.difference(&self.bound_seen).copied().collect();
+        self.bound_seen = game.loaded_cells.clone();
+        let refs = game.world.placed;
+        let index = self.bound_index.get_or_insert_with(|| bound_index(game));
+        let mut found: Vec<FormId> = new.iter().filter_map(|c| index.get(c)).flatten().copied().filter(|a| !self.known.contains(&a.0)).collect();
+        found.sort();
+        found.dedup();
+        for id in found {
+            if !game.world.is_enabled(id).unwrap_or(false) || game.is_dead(id) {
+                continue;
+            }
+            let Some(package) = game.select_package(id) else { continue };
+            let Some(def) = game.package_def(&package) else { continue };
+            let Some(cell) = package_cells(def, refs).into_iter().find(|c| game.loaded_cells.contains(c)) else { continue };
+            self.add(refs, id, None);
+            self.bound_pending.push(id);
+            let label = self.list.last().map_or_else(|| id.to_string(), |r| r.label.clone());
+            info!("ai [{}] {label}: placed elsewhere, its package {} leads into {}, loaded now: a resident from where it was placed", self.clock_text, game.data.name(package), game.data.name(cell));
+        }
+    }
+
+    /// The actors [`Self::take_bound_here`] took in, once joined and the loaded cells
+    /// settled: put at their package's place, as the original's low process would have
+    /// had them there long before, unless a walk of theirs starts in sight; that one is
+    /// walked (`fnv_ai::Ai::arrive`) [design, #5452].
+    fn place_bound(&mut self, game: &mut Game, nav: &NavState, world: &WorldData, streamer: &Streamer, staged: Option<&Streamer>, mut phys: Option<&mut PhysState>) {
+        if self.bound_pending.is_empty() || !streamer.settled {
+            return;
+        }
+        self.join(game, Some((world, streamer, staged)));
+        let mut wait = Vec::new();
+        for id in std::mem::take(&mut self.bound_pending) {
+            let Some(r) = self.list.iter_mut().find(|r| r.actor == id && !r.failed) else { continue };
+            if !r.joined || !self.ai.agents.contains_key(&id) {
+                wait.push(id);
+                continue;
+            }
+            let out_of_sight = |p: fnv_nav::Place| drawn_in(world, streamer, staged, p.space, p.pos).is_none();
+            let Some(arr) = self.ai.arrive(game, &nav.graph, id, &out_of_sight) else { continue };
+            r.present = game.present(id);
+            if let Some(p) = phys.as_deref_mut() {
+                p.remove_npc(id.0);
+            }
+            self.unstuck.remove(&id.0);
+            self.skip_until.remove(&id.0);
+            self.skip_refusals.forget(id.0);
+            if let Some(f) = arr.furniture {
+                r.wants = Some(f.0);
+                r.seat = Seat::Wanted(f.0, true);
+            }
+            info!(
+                "ai [{}] {}: put at its package's place ({}), bound here from elsewhere: ({:.0}, {:.0}, {:.0}) in {}, from ({:.0}, {:.0}, {:.0}) in {}, {} walk(s) skipped",
+                self.clock_text,
+                r.label,
+                game.data.name(arr.package),
+                arr.to.pos[0],
+                arr.to.pos[1],
+                arr.to.pos[2],
+                nav::space_name(world, arr.to.space),
+                arr.from.pos[0],
+                arr.from.pos[1],
+                arr.from.pos[2],
+                nav::space_name(world, arr.from.space),
+                arr.walks
+            );
+        }
+        self.bound_pending = wait;
+    }
+
     /// Who is in the high process: the residents in the loaded area (the cells drawn
     /// around the camera, or its interior; `fnv_ai::process`). The others get a cheap
     /// update now and then: no conversations, hellos, searches or sandboxes far away
     /// (owner's playtest 2026-10-11: Fiends talked near Camp McCarran, heard from
     /// Crimson Caravan).
-    fn process_levels(&mut self, game: &Game, world: &WorldData, streamer: &Streamer) {
+    fn process_levels(&mut self, game: &Game, world: &WorldData, streamer: &Streamer, staged: Option<&Streamer>) {
         // A far walk stops where it comes into the loaded area (`fnv_ai::process`).
-        let loaded = match streamer.interior {
-            Some(c) => fnv_ai::LoadedArea { space: Space::Interior(c), cells: Default::default() },
-            None => fnv_ai::LoadedArea { space: Space::World(world.world), cells: streamer.loaded.keys().copied().collect() },
+        // Compare against `self.ai.loaded()` in place before allocating a new `LoadedArea`
+        // (avoids per-frame `HashSet` allocation + hashing on steady frames) [design].
+        let loaded_same = match (self.ai.loaded(), streamer.interior) {
+            (Some(prev), Some(c)) => prev.space == Space::Interior(c) && prev.cells.is_empty(),
+            (Some(prev), None) => {
+                prev.space == Space::World(world.world)
+                    && prev.cells.len() == streamer.loaded.len()
+                    && streamer.loaded.keys().all(|k| prev.cells.contains(k))
+            }
+            (None, _) => false,
         };
-        if self.ai.loaded() != Some(&loaded) {
+        if !loaded_same {
+            let loaded = match streamer.interior {
+                Some(c) => fnv_ai::LoadedArea { space: Space::Interior(c), cells: Default::default() },
+                None => fnv_ai::LoadedArea { space: Space::World(world.world), cells: streamer.loaded.keys().copied().collect() },
+            };
             self.ai.set_loaded(Some(loaded));
         }
         if let Ok(c) = game.world.calendar() {
@@ -1902,7 +2873,7 @@ impl Core {
             let Some(a) = self.ai.agents.get(&r.actor) else { continue };
             classified += 1;
             let (space, feet) = (a.walker.space, a.walker.feet);
-            let high = drawn(world, streamer, space, feet);
+            let high = simulated(world, streamer, staged, space, feet);
             r.been_loaded |= high;
             if high {
                 self.loaded_at.insert(r.actor, self.clock_hours);
@@ -1934,7 +2905,7 @@ impl Core {
                     f.path.legs.iter().skip(f.leg).any(|l| {
                         l.points.iter().any(|p| {
                             points += 1;
-                            drawn(world, streamer, l.space, *p)
+                            simulated(world, streamer, staged, l.space, *p)
                         })
                     })
                 });
@@ -1973,7 +2944,7 @@ impl Core {
     }
 
     /// The residents not handed to the AI yet are.
-    fn join(&mut self, game: &Game) {
+    fn join(&mut self, game: &Game, view: Option<(&WorldData, &Streamer, Option<&Streamer>)>) {
         for r in self.list.iter_mut().filter(|r| !r.joined) {
             r.joined = true;
             if let Err(e) = self.ai.add(game, r.actor) {
@@ -1982,16 +2953,13 @@ impl Core {
                 }
                 r.failed = true;
             } else if r.rooted == Some(true) {
-                self.ai.root(game, r.actor);
-                info!("ai: {} cannot move (no movement animations, or flagged Immobile): it stays where it is{}", r.label, if r.perched { "; it flies, so it is in nobody's way" } else { "" });
-                if never_turns(r.immobile, game.creature_turning_speed(FormId(r.base), r.actor)) {
-                    self.ai.fix_heading(r.actor);
-                    info!("ai: {} never turns (flagged Immobile, Turning Speed 0): it keeps its heading", r.label);
-                } else if game.is_fixture(r.actor) {
-                    // A fixture that never fights (`fnv_game::Game::is_fixture`): Mr.
-                    // House's chamber, Turning Speed 30, never turns either (#2431).
-                    self.ai.fix_heading(r.actor);
-                    info!("ai: {} never turns (a fixture: Immobile, Unaggressive, Helps Nobody, unarmed): it keeps its heading", r.label);
+                root_in_ai(&mut self.ai, game, r);
+            }
+            if r.handover {
+                if let (Some((world, streamer, staged)), Some(agent)) = (view, self.ai.agents.get(&r.actor)) {
+                    let (space, feet) = (agent.walker.space, agent.walker.feet);
+                    let level = level_for(simulated(world, streamer, staged, space, feet), false, streamer.buffer.holds(space, feet));
+                    self.ai.set_handover_level(game, r.actor, level);
                 }
             }
         }
@@ -2020,7 +2988,7 @@ impl Core {
         let before = recently_loaded(&self.loaded_at, self.clock_hours);
         info!("ai [{}] trip behind a loading screen: {} residents in the loaded area in the last {RECENTLY_LOADED_HOURS} game hour(s) stay where they are", self.clock_text, before.len());
         self.arrivals[2] += before.len();
-        self.trip = Some(Trip { before, seen: HashSet::new(), settled: 0, put: [0; 2], doors: None });
+        self.trip = Some(Trip { before, seen: HashSet::new(), settled: 0, put: [0; 2], doors: None, ms: [0.0; 2], frames: 0 });
     }
 
     /// While a trip is under way: the residents near the player (in the loaded area, the
@@ -2035,31 +3003,130 @@ impl Core {
     /// looked at once; the others are not touched (the low process keeps them). A
     /// resident a script moved this frame (MoveTo) stays where it was put. The trip ends
     /// [`TRIP_SETTLE_FRAMES`] after that and the screen let the game go.
-    fn arrive(&mut self, game: &mut Game, nav: &NavState, world: &WorldData, streamer: &Streamer, mut phys: Option<&mut PhysState>) {
+    fn arrive(&mut self, game: &mut Game, nav: &NavState, world: &WorldData, streamer: &Streamer, staged: Option<&Streamer>, phys: Option<&mut PhysState>) {
         if self.trip.is_none() {
             return;
         }
-        self.join(game);
+        self.join(game, Some((world, streamer, staged)));
         // Once the cells around the player are all in (the screen stays up for them):
         // before, a walk's end could be in a cell not loaded yet and the walk left to be
         // made in sight (Boone stopped in the gift shop, the dinosaur's cell not in).
         if !streamer.settled {
             return;
         }
-        let trip = self.trip.as_mut().expect("checked");
-        let doors = trip.doors.get_or_insert_with(|| interiors_behind_doors(world, streamer, game.world.placed));
-        let near = |p: fnv_nav::Place| drawn(world, streamer, p.space, p.pos) || streamer.buffer.holds(p.space, p.pos) || matches!(p.space, Space::Interior(c) if doors.contains(&c));
+        let mut trip = self.trip.take().expect("checked");
+        let doors = trip.doors.take().unwrap_or_else(|| interiors_behind_doors(world, streamer, game.world.placed));
+        let near = |p: fnv_nav::Place| drawn_in(world, streamer, staged, p.space, p.pos).is_some() || streamer.buffer.holds(p.space, p.pos) || matches!(p.space, Space::Interior(c) if doors.contains(&c));
+        let put = trip.put;
+        self.put_arrivals(&mut trip, game, nav, world, (&near, &|_| true), phys, None, "on arrival");
+        self.arrivals[0] += trip.put[0] - put[0];
+        self.arrivals[1] += trip.put[1] - put[1];
+        trip.doors = Some(doors);
+        if !game.loading {
+            trip.settled += 1;
+        }
+        if trip.settled >= TRIP_SETTLE_FRAMES {
+            info!("ai [{}] trip over: {} residents put at their package's place, {} seated at once", self.clock_text, trip.put[0], trip.put[1]);
+        } else {
+            self.trip = Some(trip);
+        }
+    }
+
+    /// The place drawn ahead behind a seamless door (`render`: nvf-play's
+    /// `seamless::StagedRender`, #5771) gets a loading screen's arrival ([`Core::arrive`])
+    /// once it is loaded, the player still on this side: its residents, and those of the
+    /// interiors behind its doors, not in the loaded area within [`RECENTLY_LOADED_HOURS`]
+    /// before are put at their package's place, on their furniture. Nobody sees it: the
+    /// place is never on screen, and a walk that would end in the place the player is in
+    /// is walked instead (`fnv_ai::Ai::arrive_unseen`). A place staged anew starts it, and
+    /// so does the place left at a crossing, kept as the staged one (the interiors behind
+    /// its doors). In play, not behind a screen: each frame places for about
+    /// [`STAGED_ARRIVAL_BUDGET`] and the rest go on in the next, the staged place not
+    /// ready meanwhile (`seamless::StagedArrivals`); it ends [`TRIP_SETTLE_FRAMES`] after a
+    /// frame that looked at everyone [design, #5771: the owner's arrival without the
+    /// loading screen; the budget, review N8: 16 residents took 8.6 ms in one frame].
+    #[allow(clippy::too_many_arguments)]
+    fn arrive_staged(&mut self, game: &mut Game, nav: &NavState, world: &WorldData, streamer: &Streamer, staged: Option<&Streamer>, render: StagedRender, phys: Option<&mut PhysState>) {
+        let (loaded_at, clock) = (&self.loaded_at, self.clock_hours);
+        if let Some(d) = self.staged_arrival.follow(&render, || recently_loaded(loaded_at, clock)) {
+            let space = d.interior.map_or(Space::World(d.world), Space::Interior);
+            // The game's clock: the AI's own text is set further on in the frame (`think`),
+            // empty on the first frames, when the place the session starts beside is staged.
+            self.clock_text = clock_text(game);
+            info!(
+                "ai [{}] {} staged behind a door: {} residents in the loaded area in the last {RECENTLY_LOADED_HOURS} game hour(s) stay where they are",
+                self.clock_text,
+                nav::space_name(world, space),
+                self.staged_arrival.trip.as_ref().map_or(0, |t| t.before.len())
+            );
+        }
+        let Some(staged) = staged else { return };
+        let Some(mut trip) = self.staged_arrival.take_ready(&render, staged.settled) else { return };
+        let t0 = std::time::Instant::now();
+        self.clock_text = clock_text(game);
+        self.join(game, Some((world, streamer, Some(staged))));
+        let doors = trip.doors.take().unwrap_or_else(|| interiors_behind_doors(world, staged, game.world.placed));
+        // In sight: the place the player is in.
+        let here = |p: fnv_nav::Place| in_cells(world, streamer, p.space, p.pos);
+        let near = |p: fnv_nav::Place| !here(p) && (in_cells(world, staged, p.space, p.pos) || matches!(p.space, Space::Interior(c) if doors.contains(&c)));
+        let unseen = |p: fnv_nav::Place| !here(p);
+        let all = self.put_arrivals(&mut trip, game, nav, world, (&near, &unseen), phys, Some(t0 + STAGED_ARRIVAL_BUDGET), "on staging");
+        trip.doors = Some(doors);
+        if all {
+            trip.settled += 1;
+        }
+        let ms = t0.elapsed().as_secs_f64() * 1e3;
+        (trip.ms, trip.frames) = ([trip.ms[0] + ms, trip.ms[1].max(ms)], trip.frames + 1);
+        if trip.settled >= TRIP_SETTLE_FRAMES {
+            info!(
+                "ai [{}] staging over: {} residents put at their package's place, {} seated at once, in {:.1} ms over {} frames (slowest {:.1} ms)",
+                self.clock_text, trip.put[0], trip.put[1], trip.ms[0], trip.frames, trip.ms[1]
+            );
+        } else {
+            self.staged_arrival.trip = Some(trip);
+        }
+    }
+
+    /// The arrival's placement ([`Core::arrive`], [`Core::arrive_staged`]): each resident
+    /// of `trip` looked at once, those in `trip.before` and one a script has just moved
+    /// (MoveTo) left as they are; one whose walker stands where `near` holds is put where
+    /// its package's walk ends, on its furniture (seated at once), skipping only walks that
+    /// start where `near` holds and end where `lands` does (`fnv_ai::Ai::arrive_unseen`).
+    /// Past `deadline`, after at least one walk worked out, it stops and returns false: the
+    /// residents not looked at yet are left for the next call. `how` names the occasion in
+    /// the log.
+    #[allow(clippy::too_many_arguments)]
+    fn put_arrivals(
+        &mut self,
+        trip: &mut Trip,
+        game: &mut Game,
+        nav: &NavState,
+        world: &WorldData,
+        (near, lands): (&dyn Fn(fnv_nav::Place) -> bool, &dyn Fn(fnv_nav::Place) -> bool),
+        mut phys: Option<&mut PhysState>,
+        deadline: Option<std::time::Instant>,
+        how: &str,
+    ) -> bool {
+        let mut worked = false;
         for r in self.list.iter_mut().filter(|r| r.joined && !r.failed) {
             // Each resident once; those seen shortly before, and one a script has just
             // moved (MoveTo), are left as they are.
-            if trip.before.contains(&r.actor) || !trip.seen.insert(r.actor) || r.moved {
+            if trip.before.contains(&r.actor) || trip.seen.contains(&r.actor) {
+                continue;
+            }
+            if worked && deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+                return false;
+            }
+            trip.seen.insert(r.actor);
+            if r.moved {
                 continue;
             }
             let Some(a) = self.ai.agents.get(&r.actor) else { continue };
             if !near(fnv_nav::Place { space: a.walker.space, pos: a.walker.feet }) {
                 continue;
             }
-            let arrival = self.ai.arrive(game, &nav.graph, r.actor, &near);
+            worked = true;
+            let arrival = self.ai.arrive_unseen(game, &nav.graph, r.actor, near, lands);
             r.present = game.present(r.actor);
             let Some(arr) = arrival else {
                 // Already at its place and on its furniture (the low process had it
@@ -2071,9 +3138,8 @@ impl Core {
                 if let (Some(f), Activity::There, true) = (a.using, a.activity, unseated) {
                     r.wants = Some(f.0);
                     r.seat = Seat::Wanted(f.0, true);
-                    self.arrivals[1] += 1;
                     trip.put[1] += 1;
-                    let line = format!("ai [{}] {}: already on {} at its package's place on arrival: seated at once", self.clock_text, r.label, game.data.name(f));
+                    let line = format!("ai [{}] {}: already on {} at its package's place {how}: seated at once", self.clock_text, r.label, game.data.name(f));
                     if r.named {
                         info!("{line}");
                     } else {
@@ -2082,7 +3148,6 @@ impl Core {
                 }
                 continue;
             };
-            self.arrivals[0] += 1;
             trip.put[0] += 1;
             // Its character, if it had one, is made again where it is now (as after a
             // MoveTo, [`Core::take_moved`]).
@@ -2096,11 +3161,10 @@ impl Core {
                 // Sat down at once, as found sitting (no walk up, no sitting-down clip).
                 r.wants = Some(f.0);
                 r.seat = Seat::Wanted(f.0, true);
-                self.arrivals[1] += 1;
                 trip.put[1] += 1;
             }
             let line = format!(
-                "ai [{}] {}: put at its package's place on arrival ({}): ({:.0}, {:.0}, {:.0}) in {}, {:.0} units from ({:.0}, {:.0}, {:.0}) in {}, {} walk(s) skipped{}",
+                "ai [{}] {}: put at its package's place {how} ({}): ({:.0}, {:.0}, {:.0}) in {}, {:.0} units from ({:.0}, {:.0}, {:.0}) in {}, {} walk(s) skipped{}",
                 self.clock_text,
                 r.label,
                 game.data.name(arr.package),
@@ -2119,13 +3183,7 @@ impl Core {
             // Every one: a trip puts few, and the smoke tests read where they came from.
             info!("{line}");
         }
-        if streamer.settled && !game.loading {
-            trip.settled += 1;
-        }
-        if trip.settled >= TRIP_SETTLE_FRAMES {
-            info!("ai [{}] trip over: {} residents put at their package's place, {} seated at once", self.clock_text, trip.put[0], trip.put[1]);
-            self.trip = None;
-        }
+        true
     }
 
     /// A script moved the clock by more than [`fnv_game::ai::SCRIPT_HOUR_JUMP`] since the
@@ -2138,11 +3196,11 @@ impl Core {
     /// (`fnv_ai::Ai::hour_jumped`). Residents in view are not moved: they walk to their
     /// new packages in sight [design, #2353]. Runs while a menu holds the game too (the
     /// console's `set GameHour to`).
-    fn after_hour_jump(&mut self, game: &mut Game, nav: &NavState, world: &WorldData, streamer: &Streamer, mut phys: Option<&mut PhysState>) {
+    fn after_hour_jump(&mut self, game: &mut Game, nav: &NavState, world: &WorldData, streamer: &Streamer, staged: Option<&Streamer>, mut phys: Option<&mut PhysState>) {
         let Some(jump) = game.take_hour_jump() else { return };
-        self.join(game);
+        self.join(game, Some((world, streamer, staged)));
         let doors = interiors_behind_doors(world, streamer, game.world.placed);
-        let unseen = |p: fnv_nav::Place| !drawn(world, streamer, p.space, p.pos) && (streamer.buffer.holds(p.space, p.pos) || matches!(p.space, Space::Interior(c) if doors.contains(&c)));
+        let unseen = |p: fnv_nav::Place| drawn_in(world, streamer, staged, p.space, p.pos).is_none() && (streamer.buffer.holds(p.space, p.pos) || matches!(p.space, Space::Interior(c) if doors.contains(&c)));
         let arrivals = self.ai.hour_jumped(game, &nav.graph, &unseen);
         self.clock_text = clock_text(game);
         info!(
@@ -2188,19 +3246,44 @@ impl Core {
         }
     }
 
-    /// One frame of the package choice and the walks in `game`. `own`: the game state is
-    /// this module's (it is ticked here).
+    /// Place actors with the current graph before applying this frame's script switches.
+    #[allow(clippy::too_many_arguments)]
+    fn process_arrivals(
+        &mut self,
+        game: &mut Game,
+        nav: &mut NavState,
+        world: &WorldData,
+        streamer: &Streamer,
+        staged: Option<&Streamer>,
+        staged_render: StagedRender,
+        mut phys: Option<&mut PhysState>,
+    ) {
+        {
+            let _span = info_span!("ai::arrive").entered();
+            self.after_hour_jump(game, nav, world, streamer, staged, phys.as_deref_mut());
+            self.arrive(game, nav, world, streamer, staged, phys.as_deref_mut());
+            self.arrive_staged(game, nav, world, streamer, staged, staged_render, phys.as_deref_mut());
+            self.place_bound(game, nav, world, streamer, staged, phys);
+        }
+        let _span = info_span!("ai::switch_navmeshes").entered();
+        self.switch_navmeshes(game, nav);
+    }
+
+    /// Apply script navmesh switches and door changes before ordinary AI plans its routes.
     /// The scripts' navmesh switches (EnableNavMesh, DisableNavmesh) and the game's door
     /// locks on the nav graph; actors whose way crossed a navmesh disabled or a door
     /// locked now plan again, and those that set a package aside as out of reach choose
-    /// again when a door was unlocked (`fnv_ai::Ai::apply_navmesh_switches`,
-    /// `apply_door_locks`).
+    /// again when a door was unlocked, a navmesh enabled or an obstacle disabled (#7051)
+    /// (`fnv_ai::Ai::apply_navmesh_switches`, `apply_door_locks`, `apply_obstacles`).
     fn switch_navmeshes(&mut self, game: &mut Game, nav: &mut NavState) {
         use crate::profile::{ai_count, AiCount};
+        let Some(graph) = nav.graph_mut() else {
+            return;
+        };
         ai_count(AiCount::NavPolls, 1);
         ai_count(AiCount::SwitchesPolled, game.nav_switches.navmeshes.len());
         let span = info_span!("ai::nav_switches").entered();
-        let switched = self.ai.apply_navmesh_switches(game, &mut nav.graph);
+        let switched = self.ai.apply_navmesh_switches(game, graph);
         drop(span);
         if let Some(replanned) = switched {
             ai_count(AiCount::SwitchesChanged, 1);
@@ -2212,7 +3295,7 @@ impl Core {
         // (`fnv_ai::Ai::apply_door_locks`).
         crate::profile::ai_lock_serial(game.world.lock_serial());
         let span = info_span!("ai::door_locks").entered();
-        let locks = self.ai.apply_door_locks(game, &mut nav.graph);
+        let locks = self.ai.apply_door_locks(game, graph);
         drop(span);
         if let Some(again) = locks {
             ai_count(AiCount::LocksChanged, 1);
@@ -2222,11 +3305,16 @@ impl Core {
         // Doors enabled or disabled since open or close their ways: load doors (issue
         // #2566) and doors that open in place (#2405) (`fnv_ai::Ai::apply_door_presence`).
         let span = info_span!("ai::door_presence").entered();
-        let doors = self.ai.apply_door_presence(game, &mut nav.graph);
+        let doors = self.ai.apply_door_presence(game, graph);
         drop(span);
         if let Some(again) = doors {
             let who: Vec<String> = again.iter().map(|a| format!("{:08X}", a.0)).collect();
-            info!("nav: doors enabled or disabled; {} not in the world now; {} actors choose their package again [{}]", nav.graph.disabled_doors.len(), again.len(), who.join(", "));
+            info!("nav: doors enabled or disabled; {} not in the world now; {} actors choose their package again [{}]", graph.disabled_doors.len(), again.len(), who.join(", "));
+        }
+        // A script's SetMinimalUse reaches the paths planned from now on
+        // (`fnv_ai::Ai::apply_minimal_use`, #7377).
+        if self.ai.apply_minimal_use(game, graph) {
+            info!("nav: SetMinimalUse changed doors; {} Minimal Use doors now", graph.minimal_use_doors.len());
         }
         // A door that opens in place that closed someone's way has opened (#2405,
         // `fnv_ai::Ai::apply_doors_opened`): the packages set aside come back.
@@ -2236,14 +3324,14 @@ impl Core {
         }
         // Obstacles enabled or disabled since cut or free the navmesh under them
         // (`fnv_ai::Ai::apply_obstacles`, docs/spec-notes/navmesh.md §7).
-        ai_count(AiCount::ObstaclesPolled, nav.graph.obstacles.len());
+        ai_count(AiCount::ObstaclesPolled, graph.obstacles.len());
         let span = info_span!("ai::obstacles").entered();
-        let obstacles = self.ai.apply_obstacles(game, &mut nav.graph);
+        let obstacles = self.ai.apply_obstacles(game, graph);
         drop(span);
         if let Some((changed, again)) = obstacles {
             ai_count(AiCount::ObstaclesChanged, 1);
-            let which: Vec<String> = changed.iter().map(|r| format!("{r:08X} {}", if nav.graph.obstacles.get(r).is_some_and(|o| o.enabled) { "on" } else { "off" })).collect();
-            info!("nav: obstacles switched [{}]; {} triangles cut now; {} actors plan their way again", which.join(", "), nav.graph.cut_triangles(), again.len());
+            let which: Vec<String> = changed.iter().map(|r| format!("{r:08X} {}", if graph.obstacles.get(r).is_some_and(|o| o.enabled) { "on" } else { "off" })).collect();
+            info!("nav: obstacles switched [{}]; {} triangles cut now; {} actors plan their way again", which.join(", "), graph.cut_triangles(), again.len());
         }
     }
 
@@ -2318,6 +3406,7 @@ impl Core {
             return;
         };
         let last = std::mem::take(&mut self.carried);
+        let last_mod = std::mem::replace(&mut self.mod_carried_last, self.mod_carried.clone());
         for (&id, &(from, asked)) in &last {
             let Some(feet) = phys.npcs.get(&id).map(|b| b.ch.feet) else { continue };
             if let Some(a) = self.ai.agents.get_mut(&FormId(id)).filter(|a| a.activity != Activity::Travelling) {
@@ -2330,9 +3419,10 @@ impl Core {
             if !travel.contains_key(&id) {
                 let _ = stop_body(Some(&mut *phys), id);
                 info!(
-                    "ai [{}] {} {id:08X}: its attack clip carried it {:.0} units of {asked:.0}, from ({:.0}, {:.0}, {:.0}) to ({:.0}, {:.0}, {:.0})",
+                    "ai [{}] {} {id:08X}: {} carried it {:.0} units of {asked:.0}, from ({:.0}, {:.0}, {:.0}) to ({:.0}, {:.0}, {:.0})",
                     self.clock_text,
                     game.data.name(FormId(id)),
+                    if last_mod.contains(&id) { "a code mod's root motion" } else { "its attack clip" },
                     (feet[0] - from[0]).hypot(feet[1] - from[1]),
                     from[0],
                     from[1],
@@ -2392,8 +3482,115 @@ impl Core {
         }
     }
 
+    /// Standing actors whose floor has gone fall (#5331). An NPC that is drawn, alive
+    /// and not walking has no character (only a walk, a knockback or an attack clip gives
+    /// it one), so it stayed at its height when what it stood on left the world: Calvert
+    /// Mansion's drop-in tribal stands on a collision marker over a hole in the ceiling,
+    /// and the script takes the marker away so that he falls into the room [observed:
+    /// DLC04MQ02LDSeq01Spawn03Dropin1, its enable parent ...Spawn03Spawner and the marker
+    /// 0x0A00DD80 with the opposite parent ...Spawn03Swap; the last wave is enabled in
+    /// mid-air the same way]. Every [`FALL_CHECK_EVERY`] seconds each such actor is looked
+    /// at for collision within [`FALL_GAP`] under its feet. One that has none for
+    /// [`FALL_AFTER`] seconds, with ground further down, gets a character where it stands
+    /// and the physics steps drop it, if either it was seen standing on collision at
+    /// that spot before (its floor has gone: the marker is navmeshed, two triangles of
+    /// NAVM 0x0A00B728, so the navmesh says nothing here) or there is no navmesh at its
+    /// height (it was put in the air). One that never had collision there but has a
+    /// navmesh stays: its floor is only not in the physics world yet (the Duchess Gambit's
+    /// deck, back some frames after Tobar is put on it, #5332). Its walker and its place
+    /// in the game follow the character until it stands or swims, or [`FALL_MAX`] seconds
+    /// have passed; then the character goes as any standing actor's does. People only:
+    /// creatures hover, fly and wait under water [engineering choice]. A knocked-out
+    /// actor falls as its ragdoll (`knockouts.rs`), a dead one as its corpse.
+    fn fall(&mut self, game: &mut Game, graph: &NavGraph, phys: &mut PhysState, now: f32) {
+        let gone = |game: &Game, id: u32| game.extra.get(&FormId(id)).is_some_and(|e| e.dead || e.knocked_out.is_some());
+        for (id, (from, since)) in std::mem::take(&mut self.falling) {
+            let Some(b) = phys.npcs.get_mut(&id) else { continue };
+            let (feet, landed) = (b.ch.feet, b.ch.grounded || b.ch.swimming);
+            let Some(a) = self.ai.agents.get_mut(&FormId(id)) else { continue };
+            // Walking again: the walk has its character and follows it itself.
+            if a.activity == Activity::Travelling && a.walker.follower.is_some() {
+                continue;
+            }
+            b.velocity = [0.0, 0.0];
+            a.walker.feet = feet;
+            a.walker.tri = fnv_nav::graph::NONE;
+            let place = fnv_nav::path::Place { space: a.walker.space, pos: feet };
+            let cell = fnv_ai::goal::cell_of_place(game.world.placed, &place);
+            let _ = game.set_actor_place(FormId(id), cell, feet, a.walker.heading);
+            if landed || gone(game, id) || now - since > FALL_MAX {
+                self.falls[1] += usize::from(landed);
+                info!(
+                    "ai [{}] {} {id:08X}: fell {:.0} units in {:.1} s, from ({:.0}, {:.0}, {:.0}) to ({:.0}, {:.0}, {:.0}){}",
+                    self.clock_text,
+                    game.data.name(FormId(id)),
+                    from[2] - feet[2],
+                    now - since,
+                    from[0],
+                    from[1],
+                    from[2],
+                    feet[0],
+                    feet[1],
+                    feet[2],
+                    if landed { "" } else { " (not landed: let go)" }
+                );
+            } else {
+                self.falling.insert(id, (from, since));
+            }
+        }
+        if now < self.fall_check {
+            return;
+        }
+        self.fall_check = now + FALL_CHECK_EVERY;
+        for r in self.list.iter().filter(|r| r.joined && !r.failed && r.present && r.spawned && !r.creature) {
+            let id = r.actor.0;
+            if self.falling.contains_key(&id) || phys.npcs.contains_key(&id) || self.on_furniture.contains(&id) || !matches!(r.seat, Seat::None) || gone(game, id) {
+                continue;
+            }
+            if game.extra.get(&r.actor).is_some_and(|e| e.restrained) {
+                continue;
+            }
+            let Some(a) = self.ai.agents.get(&r.actor).filter(|a| a.activity != Activity::Travelling) else { continue };
+            let feet = a.walker.feet;
+            if !in_loaded_space(&a.walker, phys) || !phys.ready_at(feet) {
+                continue;
+            }
+            if phys.ground_below(feet, FALL_RAY_UP, FALL_GAP).is_some() {
+                self.stood_on.insert(id, feet);
+                self.unsupported.remove(&id);
+                continue;
+            }
+            let floor_gone = self.stood_on.get(&id).is_some_and(|at| same_spot(*at, feet));
+            if !falls_without_floor(floor_gone, graph.locate(a.walker.space, feet, FALL_GAP).is_some()) {
+                self.unsupported.remove(&id);
+                continue;
+            }
+            let since = *self.unsupported.entry(id).or_insert(now);
+            if now - since < FALL_AFTER || phys.ground_below(feet, FALL_RAY_UP, FALL_REACH).is_none() {
+                continue;
+            }
+            self.unsupported.remove(&id);
+            self.stood_on.remove(&id);
+            if phys.add_npc_in_air(id, feet) {
+                info!(
+                    "ai [{}] {} {id:08X}: no collision within {FALL_GAP:.0} units under it at ({:.0}, {:.0}, {:.0}) ({}): it falls",
+                    self.clock_text,
+                    r.label,
+                    feet[0],
+                    feet[1],
+                    feet[2],
+                    if floor_gone { "what it stood on has gone" } else { "no navmesh there either" }
+                );
+                self.unstuck.remove(&id);
+                self.skip_refusals.forget(id);
+                self.falling.insert(id, (feet, now));
+                self.falls[0] += 1;
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
-    fn think(&mut self, game: &mut Game, own: bool, restored: bool, nav: &NavState, world: &WorldData, doors: &mut nvf_play::doors::Doors, mut phys: Option<&mut PhysState>, mut blocks: Option<&mut ActorBlocks>, dt: f32, now: f32, waited: u32) {
+    fn think(&mut self, game: &mut Game, own: bool, restored: bool, nav: &NavState, world: &WorldData, streamer: &Streamer, doors: &mut nvf_play::doors::Doors, mut phys: Option<&mut PhysState>, mut blocks: Option<&mut ActorBlocks>, dt: f32, now: f32, waited: u32, picture: (&Time<Virtual>, nvf_play::pause::MenuPause, nvf_play::dialogue_look::LookSettings)) {
         crate::profile::ai_count(crate::profile::AiCount::Think, 1);
         // Who a walker pushed since the last frame, and (below) who may be pushed in
         // the next: nobody while the game is held.
@@ -2403,8 +3600,9 @@ impl Core {
         });
         // Whoever is on furniture, or getting off it, does not walk yet; nor do two actors
         // talking to each other (`fnv_ai::social`), unless the script that started their
-        // conversation allowed movement (`Game::conversation_moves`); nor one saying its
-        // Goodbye greeting at the player (`Game::greets_player`).
+        // conversation allowed movement (`Game::conversation_moves`); nor the two of a
+        // SayTo line between actors (`Game::in_say_to_between_actors`, #8281); nor one
+        // saying its Goodbye greeting at the player (`Game::greets_player`).
         let mut held: HashSet<u32> = self
             .list
             .iter()
@@ -2423,6 +3621,7 @@ impl Core {
         // [design: owner 2026-10-31].
         self.breaking = self.posed.iter().copied().filter(|id| !held.contains(id) && self.ai.agents.get(&FormId(*id)).is_some_and(|a| a.activity == Activity::Travelling)).collect();
         held.extend(self.posed.iter().copied());
+        held.extend(self.scripted.keys().copied());
         // The victim of a planted explosive stands where it is from its panic to the blast
         // (`GetPlantedExplosive`; docs/spec-notes/pickpocket.md §5) [hypothesis: the issue
         // reads "slows or stops"; stopping is the plainer of the two].
@@ -2435,18 +3634,19 @@ impl Core {
         held.extend(panicking.iter().copied());
         self.prepare(game, restored);
         // A menu, a conversation or a loading screen holds the game: nobody moves.
-        self.held_now = game.menu.is_some() || game.loading || game.dialogue.is_some();
+        self.held_now = game.time_held() || game.loading;
+        // Hours passed in the Wait menu: the residents go on with their days (also when this
+        // player's menu does not hold the game, a co-op game with another player in play).
+        if waited > 0 && game.menu == Some(nvf_play::script::MENU_SLEEP_WAIT) && !self.ai.agents.is_empty() {
+            self.pass_hours(game, nav, world, waited, phys.as_deref_mut(), &held, now);
+        }
         if self.held_now {
             for b in phys.iter_mut().flat_map(|p| p.npcs.values_mut()) {
                 b.velocity = [0.0, 0.0];
             }
-            // Hours passed in the Wait menu: the residents go on with their days.
-            if waited > 0 && game.menu == Some(nvf_play::script::MENU_SLEEP_WAIT) && !self.ai.agents.is_empty() {
-                self.pass_hours(game, nav, world, waited, phys.as_deref_mut(), &held, now);
-            }
             // Who started the conversation with its Dialogue package goes on turning
             // to the player.
-            self.ai.update_held(game, dt);
+            self.instant_speaker = update_held_dialogue(&mut self.ai, game, dt, picture);
             // Enabled or disabled by a script the held game ran (a terminal's result, a
             // dialogue result): drawn or taken away now, not when the game goes on.
             self.note_presence(game);
@@ -2454,7 +3654,7 @@ impl Core {
         }
         {
             let _span = info_span!("ai::join").entered();
-            self.join(game);
+            self.join(game, Some((world, streamer, None)));
         }
         if own {
             // The game being played advances its own calendar (`nvf_play::sim`) and
@@ -2504,7 +3704,8 @@ impl Core {
         }
         let mut moved = [0usize; 6];
         let searching: HashSet<u32> = self.ai.agents.iter().filter(|(_, a)| a.search.is_some()).map(|(f, _)| f.0).collect();
-        let mut mover = PhysMover { doors, phys: phys.as_deref_mut(), unstuck: &mut self.unstuck, skip_until: &mut self.skip_until, hopped: &mut self.hopped, barred: &mut self.barred, now, stats: &mut moved, held: &held, refusals: &mut self.skip_refusals, coasting: &mut self.coasting, fighting: &self.aims, searching: &searching };
+        let creatures_fighting: HashSet<u32> = self.list.iter().filter(|r| r.creature && game.awareness.get(r.actor).is_some_and(|x| x.state == fnv_game::awareness::State::Combat)).map(|r| r.actor.0).collect();
+        let mut mover = PhysMover { doors, phys: phys.as_deref_mut(), unstuck: &mut self.unstuck, skip_until: &mut self.skip_until, hopped: &mut self.hopped, barred: &mut self.barred, now, stats: &mut moved, held: &held, refusals: &mut self.skip_refusals, coasting: &mut self.coasting, fighting: &self.aims, searching: &searching, creatures_fighting: &creatures_fighting };
         {
             // Every high-process actor's update and the low-process ones due (package,
             // goal and walk; path searches are `nav::find_path` inside).
@@ -2561,17 +3762,25 @@ impl Core {
             self.jumps[k] += moved[3 + k];
         }
         // Nobody stands inside anybody else (fnv_ai::apart): those the character
-        // controller walks, and those on furniture, are kept clear of but not moved.
+        // controller walks, and those on furniture, are kept clear of but not moved. A
+        // wide creature keeps the width its block has (`PhysState::actor_block_radii`,
+        // the scaled skeleton BBX) when it stands or walks on the navmesh too [design,
+        // #2535].
         let mut fixed = held.clone();
         fixed.extend(phys.as_deref().into_iter().flat_map(|p| p.npcs.keys().copied()));
         {
             let _span = info_span!("ai::keep_apart").entered();
-            self.ai.keep_apart(game, &nav.graph, dt, &fixed);
+            let no_widths = HashMap::new();
+            let widths = phys.as_deref().map_or(&no_widths, |p| &p.actor_block_radii);
+            self.ai.keep_apart(game, &nav.graph, dt, &fixed, widths);
         }
         // Hellos to the player and random conversations.
         {
             let _span = info_span!("ai::social").entered();
             self.ai.social(game, &nav.graph, dt);
+        }
+        if let Some(p) = phys.as_deref_mut() {
+            self.fall(game, &nav.graph, p, now);
         }
         // No character is kept for an actor that is not on its way, nor for one that is
         // dead, restrained or out cold: the AI no longer walks it (`fnv_ai`), so its
@@ -2579,11 +3788,18 @@ impl Core {
         // along with it and its block pushing the player (playtest list 7 item 14).
         if let Some(p) = phys {
             let held = |id: FormId| game.extra.get(&id).is_some_and(|e| e.dead || e.restrained || e.out_cold());
-            for (&id, b) in p.npcs.iter().filter(|(id, _)| held(FormId(**id))) {
+            for (&id, b) in p.npcs.iter().filter(|(id, _)| held(FormId(**id)) && !self.falling.contains_key(*id)) {
                 let f = b.ch.feet;
                 info!("ai [{}] {} {id:08X}: its character stops (dead, restrained or out cold) at ({:.0}, {:.0}, {:.0}), walking at {:.0} units/s", self.clock_text, game.data.name(FormId(id)), f[0], f[1], f[2], b.velocity[0].hypot(b.velocity[1]));
             }
-            let idle: Vec<u32> = p.npcs.keys().copied().filter(|id| held(FormId(*id)) || (!self.carried.contains_key(id) && self.ai.agents.get(&FormId(*id)).is_none_or(|a| a.activity != Activity::Travelling))).collect();
+            // (One falling keeps its character until it lands: `Core::fall` lets go of it.)
+            let idle: Vec<u32> = p
+                .npcs
+                .keys()
+                .copied()
+                .filter(|id| !self.falling.contains_key(id))
+                .filter(|id| held(FormId(*id)) || (!self.carried.contains_key(id) && self.ai.agents.get(&FormId(*id)).is_none_or(|a| a.activity != Activity::Travelling)))
+                .collect();
             for id in idle {
                 p.remove_npc(id);
                 self.unstuck.remove(&id);
@@ -2667,7 +3883,9 @@ impl Core {
                 if let Some(t) = use_target {
                     self.use_aims.insert(r.actor, t);
                 }
-                if tactics.posts.get(&r.actor).is_some_and(|p| p.kind == fnv_game::combat_group::PostKind::Cover) {
+                // A run to cover, or to hide from a target out of reach (§24), turns the
+                // way it goes.
+                if tactics.posts.get(&r.actor).is_some_and(|p| matches!(p.kind, fnv_game::combat_group::PostKind::Cover | fnv_game::combat_group::PostKind::Hide | fnv_game::combat_group::PostKind::Withdraw)) {
                     self.to_cover.insert(r.actor);
                 }
             }
@@ -2676,24 +3894,45 @@ impl Core {
         self.note(game, blocks, &held, now);
     }
 
-    /// The first think with a game: the package interval, and the start clock (`--hour`,
-    /// `--day`, which reach a new game only here). A game `restored` from a save has the
-    /// save's clock and keeps it (#1607).
+    /// The first think sets the package interval and applies the direct-start clock.
+    /// A restored game keeps the save's clock (#1607). New Game's clock belongs to
+    /// the script startup, even when this runs behind the loading screen.
     fn prepare(&mut self, game: &mut Game, restored: bool) {
         if self.prepared {
             return;
         }
         self.prepared = true;
         game.cfg.package_interval = Some(PACKAGE_INTERVAL);
+        // The seats the save had NPCs on: back on at once, no walk and no getting-on
+        // clip, when the body is drawn and its package still wants that furniture (#3991,
+        // observer check 220). Residents already known take theirs now, the rest when
+        // they join (`Core::add_resident`).
+        self.saved_seats = game.take_saved_seats().into_iter().map(|(a, f)| (a.0, f.0)).collect();
+        if !self.saved_seats.is_empty() {
+            info!("ai: {} NPC(s) the save had seated go back on their furniture at once", self.saved_seats.len());
+        }
+        for r in &mut self.list {
+            if let Some(f) = self.saved_seats.remove(&r.actor.0) {
+                r.seat = Seat::Wanted(f, true);
+            }
+        }
         if !restored {
-            for (edid, v) in [(clock::GAME_HOUR, self.clock.hour.rem_euclid(24.0)), (clock::GAME_DAYS_PASSED, self.clock.days_passed)] {
+            let hour = self.clock.hour.map(|hour| hour.rem_euclid(24.0));
+            let start = [(clock::GAME_HOUR, hour), (clock::GAME_DAYS_PASSED, self.clock.days_passed)];
+            for (edid, v) in start.into_iter().filter_map(|(edid, v)| v.map(|v| (edid, v))) {
                 if let Err(e) = set_global(game, edid, v) {
                     warn!("ai: {e}");
                 }
             }
         }
         if let Ok(c) = game.world.calendar() {
-            let whose = if restored { "the save's" } else { "the start clock's" };
+            let whose = if restored {
+                "the save's"
+            } else if self.clock.hour.is_some() || self.clock.days_passed.is_some() {
+                "the start clock's"
+            } else {
+                "the opening game's"
+            };
             info!("ai: the game's clock is {whose}: GameHour {:.3}, GameDaysPassed {:.3}", c.hour, c.days_passed);
         }
     }
@@ -2765,83 +4004,164 @@ impl Core {
                 r.waiting = None;
             }
             // Named residents in full; the crowd of `all` only when it sets off or fails.
-            let line = format!("ai [{hour}] {}: {}", r.label, describe(game.data, world, &e.event));
-            match e.event {
-                // The player's companions in full too (`fnv_game::followers`).
-                _ if r.named || game.is_teammate(e.actor) => info!("{line}"),
-                AiEvent::Trip { .. }
-                | AiEvent::Unreachable { .. }
-                | AiEvent::PutThere { .. }
-                | AiEvent::DoorsClosedToIt { .. }
-                | AiEvent::HeightWaived { .. }
-                | AiEvent::DoorRefused { .. }
-                | AiEvent::DoorWaitCancelled { .. }
-                | AiEvent::Resumed { .. }
-                | AiEvent::Approach { .. }
-                | AiEvent::Follow { .. }
-                | AiEvent::Talk { .. }
-                | AiEvent::NoTalk { .. }
-                | AiEvent::TalkUnseen { .. }
-                | AiEvent::LeadsPlayer { .. }
-                | AiEvent::LeadStuck { .. }
-                | AiEvent::WalkUp { .. }
-                | AiEvent::WalkedUp { .. }
-                | AiEvent::PushedBack { .. }
-                | AiEvent::Hello { .. }
-                | AiEvent::IdleChatter { .. }
-                | AiEvent::PlayerAction { .. }
-                | AiEvent::ObserveCombat { .. }
-                | AiEvent::SpectatorFlee { .. }
-                | AiEvent::Chat { .. }
-                | AiEvent::ChatApproach { .. }
-                | AiEvent::ChatGaveUp { .. }
-                | AiEvent::ChatBack { .. }
-                | AiEvent::LookTurn { .. }
-                | AiEvent::LookFaced { .. }
-                | AiEvent::LookHeld { .. }
-                | AiEvent::LookOver { .. }
-                | AiEvent::Search { .. }
-                | AiEvent::Hold { .. }
-                | AiEvent::Warn { .. }
-                | AiEvent::Close { .. }
-                | AiEvent::Pace { .. }
-                | AiEvent::Post { .. }
-                | AiEvent::NoPost { .. }
-                | AiEvent::PostFailed { .. }
-                | AiEvent::Flee { .. }
-                | AiEvent::FleeArrived { .. }
-                | AiEvent::Cornered { .. }
-                | AiEvent::SearchOver { .. }
-                | AiEvent::PackageHolds { .. }
-                | AiEvent::SearchBack { .. }
-                | AiEvent::Resettles { .. }
-                | AiEvent::TakesUpAgain { .. }
-                | AiEvent::BackHome { .. }
-                | AiEvent::BackUp { .. }
-                | AiEvent::WeaponUse { .. }
-                | AiEvent::WeaponUseOver
-                | AiEvent::EscortWaits { .. }
-                | AiEvent::EscortOn { .. }
-                | AiEvent::FindGoes { .. }
-                | AiEvent::Found { .. }
-                | AiEvent::Bought { .. }
-                | AiEvent::NothingFound { .. }
-                | AiEvent::UsesAt { .. }
-                | AiEvent::UsesItem { .. }
-                | AiEvent::AmbushWaits { .. }
-                | AiEvent::AmbushSprung { .. }
-                | AiEvent::FleeRuns { .. }
-                | AiEvent::Rearmed { .. }
-                | AiEvent::Fetch { .. }
-                | AiEvent::FetchGot { .. }
-                | AiEvent::FetchDropped { .. }
-                | AiEvent::RangeSwap { .. }
-                | AiEvent::RangeFists { .. }
-                | AiEvent::FleeSafe { .. } => info!("{line}"),
-                _ => debug!("{line}"),
+            let is_info = r.named
+                || game.is_teammate(e.actor)
+                || matches!(
+                    e.event,
+                    AiEvent::Trip { .. }
+                        | AiEvent::Unreachable { .. }
+                        | AiEvent::PutThere { .. }
+                        | AiEvent::DoorsClosedToIt { .. }
+                        | AiEvent::HeightWaived { .. }
+                        | AiEvent::DoorRefused { .. }
+                        | AiEvent::DoorWaitCancelled { .. }
+                        | AiEvent::Resumed { .. }
+                        | AiEvent::Approach { .. }
+                        | AiEvent::Follow { .. }
+                        | AiEvent::FollowNoWay { .. }
+                        | AiEvent::Talk { .. }
+                        | AiEvent::NoTalk { .. }
+                        | AiEvent::TalkUnseen { .. }
+                        | AiEvent::AwaitsTrigger { .. }
+                        | AiEvent::TalkTargetLeft { .. }
+                        | AiEvent::WalkUp { .. }
+                        | AiEvent::WalkedUp { .. }
+                        | AiEvent::PushedBack { .. }
+                        | AiEvent::Hello { .. }
+                        | AiEvent::IdleChatter { .. }
+                        | AiEvent::PlayerAction { .. }
+                        | AiEvent::ObserveCombat { .. }
+                        | AiEvent::SpectatorFlee { .. }
+                        | AiEvent::Chat { .. }
+                        | AiEvent::ChatApproach { .. }
+                        | AiEvent::ChatGaveUp { .. }
+                        | AiEvent::ChatBack { .. }
+                        | AiEvent::LookTurn { .. }
+                        | AiEvent::LookFaced { .. }
+                        | AiEvent::LookHeld { .. }
+                        | AiEvent::LookOver { .. }
+                        | AiEvent::Search { .. }
+                        | AiEvent::Hold { .. }
+                        | AiEvent::ToDoor { .. }
+                        | AiEvent::Warn { .. }
+                        | AiEvent::Close { .. }
+                        | AiEvent::Pace { .. }
+                        | AiEvent::NoPost { .. }
+                        | AiEvent::PostFailed { .. }
+                        | AiEvent::Flee { .. }
+                        | AiEvent::FleeArrived { .. }
+                        | AiEvent::Cornered { .. }
+                        | AiEvent::OutOfReach { .. }
+                        | AiEvent::Reachable { .. }
+                        | AiEvent::SearchOver { .. }
+                        | AiEvent::PackageHolds { .. }
+                        | AiEvent::SearchBack { .. }
+                        | AiEvent::Resettles { .. }
+                        | AiEvent::TakesUpAgain { .. }
+                        | AiEvent::BackHome { .. }
+                        | AiEvent::BackUp { .. }
+                        | AiEvent::WeaponUse { .. }
+                        | AiEvent::WeaponUseOver
+                        | AiEvent::EscortWaits { .. }
+                        | AiEvent::EscortOn { .. }
+                        | AiEvent::FindGoes { .. }
+                        | AiEvent::Found { .. }
+                        | AiEvent::Bought { .. }
+                        | AiEvent::NothingFound { .. }
+                        | AiEvent::UsesAt { .. }
+                        | AiEvent::UsesItem { .. }
+                        | AiEvent::AmbushWaits { .. }
+                        | AiEvent::AmbushSprung { .. }
+                        | AiEvent::FleeRuns { .. }
+                        | AiEvent::Rearmed { .. }
+                        | AiEvent::Fetch { .. }
+                        | AiEvent::FetchGot { .. }
+                        | AiEvent::FetchDropped { .. }
+                        | AiEvent::RangeSwap { .. }
+                        | AiEvent::RangeFists { .. }
+                        | AiEvent::FleeSafe { .. }
+                )
+                || matches!(e.event, AiEvent::Post { post, .. } if post != fnv_game::combat_group::PostKind::Sidestep);
+            if is_info {
+                info!("ai [{hour}] {}: {}", r.label, describe(game.data, world, &e.event));
+            } else {
+                debug!("ai [{hour}] {}: {}", r.label, describe(game.data, world, &e.event));
             }
         }
         self.ai.events.clear();
+    }
+
+    /// A co-op guest's frame in place of [`Core::think`] (`Residents::remote`): nobody
+    /// thinks; each actor the host draws is put where the host has it, with no physics
+    /// body of its own here to walk it anywhere else. The game is told that place too:
+    /// what is measured from the actor (where its lines are heard, a script's
+    /// GetDistance) is measured from where it is drawn [observed: buckallobill, in game,
+    /// FNV 1.4.0.525: with only the body moved, a guest heard the host's NPCs from where
+    /// its own game last had them].
+    fn follow(&mut self, game: &mut Game, remote: Option<&HashMap<u32, RemotePose>>, mut phys: Option<&mut PhysState>, blocks: Option<&mut ActorBlocks>, now: f32) {
+        self.join(game, None);
+        for r in &mut self.list {
+            let id = r.actor.0;
+            let Some(a) = self.ai.agents.get_mut(&r.actor) else { continue };
+            if let Some(p) = phys.as_deref_mut() {
+                p.remove_npc(id);
+            }
+            let Some(pose) = remote.and_then(|m| m.get(&id)) else {
+                a.walker.moving = false;
+                a.walker.turning = false;
+                a.walker.air = None;
+                if a.activity == Activity::Travelling {
+                    a.activity = Activity::There;
+                }
+                continue;
+            };
+            if pose.space != 0 {
+                let space = if game.world.placed.world_grid.contains_key(&FormId(pose.space)) { Space::World(pose.space) } else { Space::Interior(pose.space) };
+                if a.walker.space != space {
+                    info!("ai [{}] {id:#010X}: in {:#010X} in the host's world: drawn there only", clock_text(game), pose.space);
+                    a.walker.space = space;
+                }
+            }
+            a.walker.feet = pose.feet;
+            a.walker.heading = pose.heading;
+            a.walker.moving = pose.moving;
+            a.walker.turning = false;
+            a.walker.air = None;
+            a.walker.tri = fnv_nav::graph::NONE;
+            a.activity = pose.activity();
+            let place = fnv_nav::path::Place { space: a.walker.space, pos: pose.feet };
+            // Its cell as the walker's space gives it, or the one it has (no cell found).
+            let cell = fnv_ai::goal::cell_of_place(game.world.placed, &place).or_else(|| game.world.peek(FormId(id)).and_then(|s| s.cell));
+            let _ = game.set_actor_place(FormId(id), cell, pose.feet, pose.heading);
+            // On the furniture the host has it on: the drawing sits it there
+            // ([`Core::note`] makes it the one it wants), at once when it is on already.
+            a.using = pose.furniture.map(|(f, _)| FormId(f));
+            if let Some((f, on)) = pose.furniture {
+                if r.seat == Seat::None {
+                    r.seat = Seat::Wanted(f, on);
+                }
+            }
+        }
+        self.note(game, blocks, &HashSet::new(), now);
+    }
+
+    /// The actors a game places ([`Core::scripted`]) put where it has them, as a co-op
+    /// guest's are put where the host has them ([`Core::follow`]): no physics body walks
+    /// them meanwhile; one is made again where it stands once it is let go (`coast`).
+    fn place_scripted(&mut self, mut phys: Option<&mut PhysState>) {
+        for (&id, pose) in &self.scripted {
+            let Some(a) = self.ai.agents.get_mut(&FormId(id)) else { continue };
+            a.walker.feet = pose.feet;
+            a.walker.heading = pose.heading;
+            a.walker.moving = pose.moving;
+            a.walker.turning = false;
+            a.walker.air = None;
+            a.walker.tri = fnv_nav::graph::NONE;
+            a.activity = if pose.moving { Activity::Travelling } else { Activity::There };
+            if let Some(p) = phys.as_deref_mut() {
+                p.remove_npc(id);
+            }
+        }
     }
 
     /// Whether each resident is in the world and enabled, as the game has it now. Also
@@ -2878,19 +4198,24 @@ impl Core {
                     b.standing.insert(r.actor.0, [agent.walker.feet[0], agent.walker.feet[1]]);
                 }
             }
-            // The furniture it is to use, once it stands there.
-            r.wants = agent.using.filter(|_| agent.activity == Activity::There).map(|f| f.0);
+            // The furniture it is to use, once it stands there. None while it is dead or
+            // knocked out, also before the AI has let go of it (an update it skipped): a
+            // body that fell is not seated (#7043). SetUnconscious alone keeps it (a
+            // sleeper in bed, `RefExtra::fallen`).
+            let extra = game.extra.get(&r.actor);
+            let fallen = extra.is_some_and(|e| e.fallen());
+            r.wants = agent.using.filter(|_| agent.activity == Activity::There && !self.scripted.contains_key(&r.actor.0) && !fallen).map(|f| f.0);
             if agent.restarts != r.restarts {
                 r.restarts = agent.restarts;
                 r.restart = true;
             }
             // `held` dates from before this frame's `social`: a talk begun since counts too.
-            r.may_ask_again = matches!(r.seat, Seat::Waiting(..)) && !held.contains(&r.actor.0) && !held_by_talk(game, &self.ai, r.actor) && !game.ai_off(r.actor) && !game.extra.get(&r.actor).is_some_and(|e| e.dead || e.out_cold());
-            let still = agent.activity != Activity::Travelling && agent.walker.follower.is_none() && agent.using.is_none() && agent.talk.is_none();
-            r.stand = still.then(|| match agent.sandbox.as_ref().map(|s| s.doing) {
-                Some(Doing::AtIdleMarker(m)) => game.world.placed.get(m).map(|p| p.base),
-                _ => None,
-            });
+            r.may_ask_again = matches!(r.seat, Seat::Waiting(..)) && !held.contains(&r.actor.0) && !held_by_talk(game, &self.ai, r.actor) && !game.ai_off(r.actor) && !extra.is_some_and(|e| e.dead || e.out_cold());
+            // No idle marker's idles for one dead or out cold (#7043).
+            let still = agent.activity != Activity::Travelling && agent.walker.follower.is_none() && agent.using.is_none() && agent.talk.is_none() && !extra.is_some_and(|e| e.dead || e.out_cold());
+            // The idle marker it stands at: a sandbox's, a Patrol point's it waits at, a
+            // Use Item At's (`Ai::idle_marker`, #5544).
+            r.stand = still.then(|| self.ai.idle_marker(game, r.actor).and_then(|m| game.world.placed.get(m).map(|p| p.base)));
             // Doors that open in place: when it starts waiting and when it walks on.
             match (agent.waiting_at, r.waiting) {
                 (Some(d), w) if w.is_none_or(|w| w.0 != d) => {
@@ -3034,9 +4359,10 @@ fn describe(data: &GameData, world: &WorldData, e: &AiEvent) -> String {
             doors.len()
         ),
         AiEvent::CaughtUp { target, away, stop_at, .. } => format!("has caught up with {}: {away:.0} units away, stops within {stop_at:.0}", n(target)),
+        AiEvent::FollowNoWay { package, target, why, retry } => format!("finds no way after {} ({}): {why}; stands, tries again in {retry:.0}s", n(target), n(package)),
         AiEvent::NoTalk { package, why } => format!("does not talk ({}): {why}", n(package)),
-        AiEvent::LeadsPlayer { package, to, away } => format!("walks the player into its trigger location ({}): {away:.0} units away, to ({:.0}, {:.0}, {:.0})", n(package), to[0], to[1], to[2]),
-        AiEvent::LeadStuck { package, left } => format!("stops walking the player into its trigger location ({}): no nearer for {} s, {left:.0} units short; talks where the player stands", n(package), fnv_ai::carry::LEAD_STUCK_SECONDS),
+        AiEvent::AwaitsTrigger { package, away } => format!("waits for the player to step into its trigger location ({}): {away:.0} units away; the player is not walked", n(package)),
+        AiEvent::TalkTargetLeft { package, target } => format!("stops walking up to {}, who left for another space; back to its wait location ({})", n(target), n(package)),
         AiEvent::TalkUnseen { package, target, away } => format!("waits to talk to {} ({}): {away:.0} units away, with something solid between", n(target), n(package)),
         AiEvent::Hello { line, away } => format!("says hello to the player from {away:.0} units, line {line}"),
         AiEvent::IdleChatter { line, away } => format!("chatters ({away:.0} units from the player), line {line}"),
@@ -3079,6 +4405,10 @@ fn describe(data: &GameData, world: &WorldData, e: &AiEvent) -> String {
         AiEvent::SearchLook { seconds, .. } => format!("looks about for {seconds:.0}s"),
         AiEvent::Hold { target, away } => format!(
             "stops and faces {}, {away:.0} units away",
+            if *target == FormId::PLAYER_REF { "the player".to_string() } else { n(target) }
+        ),
+        AiEvent::ToDoor { target, length } => format!(
+            "runs to the load door {} went through, {length:.0} units to go, to follow",
             if *target == FormId::PLAYER_REF { "the player".to_string() } else { n(target) }
         ),
         AiEvent::Warn { target, away } => format!(
@@ -3152,6 +4482,19 @@ fn describe(data: &GameData, world: &WorldData, e: &AiEvent) -> String {
             if *from == FormId::PLAYER_REF { "the player".to_string() } else { n(from) },
             if *hides { "hides where it is, crouched" } else { "stands" }
         ),
+        AiEvent::OutOfReach { target, why, away, end, at } => format!(
+            "cannot reach {}, {away:.0} units away: {}, twice; it closes in no more (aimed at ({:.0}, {:.0}, {:.0}){})",
+            if *target == FormId::PLAYER_REF { "the player".to_string() } else { n(target) },
+            why.text(),
+            at[0],
+            at[1],
+            at[2],
+            end.map_or(String::new(), |e| format!(", its way ends at ({:.0}, {:.0}, {:.0})", e[0], e[1], e[2]))
+        ),
+        AiEvent::Reachable { target, away } => format!(
+            "can reach {} again, {away:.0} units away: it closes in",
+            if *target == FormId::PLAYER_REF { "the player".to_string() } else { n(target) }
+        ),
         AiEvent::SearchOver { why } => format!("stops searching: {why}"),
         AiEvent::PackageHolds { package, held: true } => format!("keeps to its package {} in the fight (Continue During Combat)", n(package)),
         AiEvent::PackageHolds { package, held: false } => format!("is let go by its package {} to fight (Continue During Combat)", n(package)),
@@ -3214,8 +4557,40 @@ fn describe(data: &GameData, world: &WorldData, e: &AiEvent) -> String {
     }
 }
 
-/// Whether a place is in the cells drawn now.
-fn drawn(world: &WorldData, streamer: &Streamer, space: Space, feet: [f32; 3]) -> bool {
+/// Under whose root a resident's body hangs: the current place's, or the staged place's
+/// (the far side of a seamless door, drawn ahead under `world::StagedRoot`; #5771).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Root {
+    Current,
+    Staged,
+}
+
+/// Whether a place is drawn here or in a co-op guest's surroundings the host simulates
+/// (`Streamer::coop_areas`, empty outside co-op): its residents are in the high process.
+/// So are the staged place's (`staged`): on the navmesh, with no physics character, as the
+/// co-op areas' are [design, #5771].
+fn simulated(world: &WorldData, streamer: &Streamer, staged: Option<&Streamer>, space: Space, feet: [f32; 3]) -> bool {
+    drawn_in(world, streamer, staged, space, feet).is_some() || streamer.coop_areas.iter().any(|a| a.holds(space, feet))
+}
+
+fn follows_host(world_logic_off: bool, has_remote_stream: bool) -> bool {
+    world_logic_off || has_remote_stream
+}
+
+/// Whether a place is in the cells drawn now, and under which root: the current place's
+/// cells, else the staged place's (`staged`: `None`, or empty, while nothing is staged).
+fn drawn_in(world: &WorldData, streamer: &Streamer, staged: Option<&Streamer>, space: Space, feet: [f32; 3]) -> Option<Root> {
+    if in_cells(world, streamer, space, feet) {
+        Some(Root::Current)
+    } else if staged.is_some_and(|s| in_cells(world, s, space, feet)) {
+        Some(Root::Staged)
+    } else {
+        None
+    }
+}
+
+/// Whether a place is in the cells `streamer` draws.
+fn in_cells(world: &WorldData, streamer: &Streamer, space: Space, feet: [f32; 3]) -> bool {
     match (space, streamer.interior) {
         (Space::Interior(c), Some(i)) => c == i,
         (Space::World(w), None) => w == world.world && streamer.loaded.contains_key(&fnv_world::cell_of(feet[0], feet[1])),
@@ -3239,9 +4614,11 @@ type Moves<'w, 's> = (
     ResMut<'w, crate::door_fade::DoorFades>,
     MessageWriter<'w, nvf_play::world_sounds::DoorPassed>,
     Option<ResMut<'w, crate::attack_anims::AttackTravel>>,
+    Option<Res<'w, nvf_play::codemod_p4a::RootMotionOverride>>,
     Option<MessageReader<'w, 's, nvf_play::combat::Knockback>>,
     Option<MessageReader<'w, 's, nvf_play::Travel>>,
     Option<ResMut<'w, nvf_play::loading::Loading>>,
+    Option<MessageReader<'w, 's, nvf_play::loading::TravelRequest>>,
 );
 
 type Held<'w, 's> = (
@@ -3254,37 +4631,90 @@ type Held<'w, 's> = (
     Query<'w, 's, (&'static RefVisual, &'static crate::creature_stance::CreatureStance), Without<crate::locomotion::Dying>>,
 );
 
+fn update_held_dialogue(
+    ai: &mut Ai,
+    game: &mut Game,
+    dt: f32,
+    (clock, mode, look): (&Time<Virtual>, nvf_play::pause::MenuPause, nvf_play::dialogue_look::LookSettings),
+) -> Option<FormId> {
+    if mode == nvf_play::pause::MenuPause::Original && clock.is_paused() {
+        return if look.enabled { ai.update_held_instant(game) } else { None };
+    }
+    ai.update_held(game, dt);
+    None
+}
+
+type ResidentStreaming<'w> = (
+    Option<Res<'w, ActorWorld>>,
+    ResMut<'w, crate::readahead::ReadAhead>,
+    Res<'w, crate::stream_pace::StreamPace>,
+    Option<Res<'w, nvf_play::door_handoff::ChildWorldHandoff>>,
+);
+
+type DriveTime<'w> = (
+    Res<'w, Time>,
+    Res<'w, Time<Virtual>>,
+    Option<Res<'w, nvf_play::pause::MenuPause>>,
+    Option<Res<'w, nvf_play::dialogue_look::LookSettings>>,
+);
+
+/// The two world roots, the staged place's streamer, what the render side reports of it and
+/// whose arrival is still to place (seamless doors, #5771).
+type Roots<'w, 's> = (
+    Query<'w, 's, Entity, With<WorldRoot>>,
+    Query<'w, 's, Entity, With<StagedRoot>>,
+    Option<Res<'w, StagedStreamer>>,
+    Option<Res<'w, StagedRender>>,
+    Option<ResMut<'w, StagedArrivals>>,
+);
+
 /// Run the package choice and the walks, log what happens, keep the visuals in step.
 #[allow(clippy::too_many_arguments)]
 pub fn drive(
     mut commands: Commands,
-    time: Res<Time>,
+    (time, virtual_time, menu_pause, dialogue_look): DriveTime,
     mut res: ResMut<Residents>,
     mut nav: ResMut<NavState>,
     world: Res<WorldData>,
     streamer: Res<Streamer>,
-    (actor_world, mut ahead): (Option<Res<ActorWorld>>, ResMut<crate::readahead::ReadAhead>),
+    (actor_world, mut ahead, pace, handoff): ResidentStreaming,
     mut parts: ResMut<ActorParts>,
     mut models: ModelCtx,
-    root: Query<Entity, With<WorldRoot>>,
+    (root, staged_root, staged_streamer, staged_render, mut arrivals): Roots,
     roots: Query<(Entity, &RefVisual, &ChildOf)>,
     mut actors: Query<(&mut Transform, Option<&mut Locomotion>), Without<OnFurniture>>,
     mut doors: ResMut<nvf_play::doors::Doors>,
     (script, mut sim, mut phys, mut blocks): PlayState,
     (seated, hours, flinches, fighters, idle_holds, mut refusals, stances): Held,
-    (mut door_fades, mut door_sounds, mut travel, mut knocks, trips, mut screen): Moves,
+    (mut door_fades, mut door_sounds, mut travel, mod_root, mut knocks, trips, mut screen, asked): Moves,
 ) {
     // Hours passed in the Wait menu since the last frame (`--play` only: without it
     // there is no menu and no such message).
     let waited = hours.map_or(0, |mut h| h.read().count() as u32);
+    // The staged place's arrival still to place, which nvf-play's staging waits for: none
+    // unless this frame's run sets it below (a frame that stops early holds nothing back).
+    if let Some(a) = arrivals.as_deref_mut().filter(|a| a.0.is_some()) {
+        a.0 = None;
+    }
     let Ok(root) = root.single() else { return };
+    // The place drawn ahead behind a seamless door (#5771), while there is one: its root
+    // and streamer. Its residents are drawn under its root.
+    let staged_place = staged_root.single().ok().zip(staged_streamer.as_deref().map(|s| &s.0).filter(|s| s.interior.is_some() || !s.loaded.is_empty()));
+    let staged = staged_place.map(|(_, s)| s);
+    let staged_render = staged_render.as_deref().copied().unwrap_or_default();
     // The frame's time, at most a whole frame of the virtual clock (as physics,
     // `nvf_play::phys::play_params`). It was capped at 0.1 s: below 10 frames a second the
     // actors walked and turned slower than the game's clock passed (Goodsprings at 6
     // frames a second: the settler of detection.md §5 came into view after the shot).
     let dt = time.delta_secs().min(nvf_play::phys::MAX_FRAME_SECONDS);
     let now = time.elapsed_secs();
+    let picture = (
+        &*virtual_time,
+        menu_pause.as_deref().copied().unwrap_or_default(),
+        dialogue_look.as_deref().copied().unwrap_or_default(),
+    );
     let res = &mut *res;
+    res.core.set_child_world_handoff(handoff.is_some_and(|h| h.on));
     // Start once the world around the camera has loaded (the actors can be seen).
     if !res.started {
         if !streamer.settled {
@@ -3296,7 +4726,12 @@ pub fn drive(
     // travel (not a script's MoveTo: `Loading::arriving`): who was in the loaded area
     // shortly before stays put; the others near the destination are put at their
     // package's place (`Core::arrive`).
-    if trips.is_some_and(|mut t| t.read().count() > 0) {
+    // A travel asked for this frame counts too: a door whose script runs Activate (Gomorrah's
+    // inner door, SCPT 0x00127959) asks in the scripts' pass, and its trip is sent only
+    // after this system has run; the guard started its weapons check in that frame again
+    // (#2835, pilot sweep 2026-11-18).
+    let asked = asked.is_some_and(|mut t| t.read().count() > 0);
+    if trips.is_some_and(|mut t| t.read().count() > 0) || asked {
         let arriving = screen.is_some_and(|mut s| std::mem::take(&mut s.arriving));
         if arriving {
             res.core.begin_trip();
@@ -3314,8 +4749,10 @@ pub fn drive(
     let starting = screen.as_deref().is_some_and(|l| l.starting());
     let all = res.all;
     // Who staggers (a hit reaction playing) stands until it ends.
-    res.core.on_furniture = seated.iter().map(|v| v.0).collect();
-    res.core.staggering = flinches.iter().filter(|(_, f)| now < f.at + f.clip.clip.length()).map(|(v, _)| v.0).collect();
+    res.core.on_furniture.clear();
+    res.core.on_furniture.extend(seated.iter().map(|v| v.0));
+    res.core.staggering.clear();
+    res.core.staggering.extend(flinches.iter().filter(|(_, f)| now < f.at + f.clip.clip.length()).map(|(v, _)| v.0));
     // So does a creature drawing its stance (#2686), from the frame before.
     let drawing: HashSet<u32> = stances.iter().filter(|(_, s)| s.holds_in_place()).map(|(v, _)| v.0).collect();
     for id in drawing.difference(&res.core.drawing) {
@@ -3328,6 +4765,15 @@ pub fn drive(
     // How far attack clips carry actors (`attack_anims.rs`), from the frame before.
     if let Some(t) = travel.as_deref_mut() {
         res.core.travel = t.take();
+    }
+    // And how far a code mod's root motion carries those standing without a walk
+    // (`codemod_p4a::RootMotionOverride::carried`): carried the same way.
+    res.core.mod_carried.clear();
+    for (&id, d) in mod_root.as_deref().map(|r| &r.carried).into_iter().flatten() {
+        let t = res.core.travel.entry(id).or_default();
+        t[0] += d[0];
+        t[1] += d[1];
+        res.core.mod_carried.insert(id);
     }
     // Melee blows' knockbacks on actors (`nvf_play::combat`).
     for k in knocks.iter_mut().flat_map(|k| k.read()).filter(|k| k.form_id != FormId::PLAYER_REF.0) {
@@ -3348,23 +4794,23 @@ pub fn drive(
     }
     // The game state: this module's, or the game being played (once its data is in).
     // Under the start's screen, the residents not handed to the AI yet, to draw.
+    res.core.instant_speaker = None;
     let start_bodies = match (res.own.as_deref_mut(), script, sim.as_deref_mut()) {
         (Some(game), _, _) => {
             if all {
-                res.core.take_cells(&world, &streamer, game.world.placed);
+                let _span = info_span!("ai::take_cells").entered();
+                res.core.take_cells(&world, &streamer, staged, game.world.placed);
             }
-            res.core.check_rooted(&world, &models.data, actor_world.as_deref());
-            res.core.take_moved(game, all, None);
+            res.core.check_rooted(game, &world, &models.data, actor_world.as_deref());
+            res.core.take_moved(game, all, &nav.graph, None);
             if all {
-                res.core.take_placed_elsewhere(game);
+                res.core.take_other_placements(game);
                 res.core.take_created(game);
             }
-            res.core.process_levels(game, &world, &streamer);
-            res.core.after_hour_jump(game, &nav, &world, &streamer, None);
-            res.core.arrive(game, &nav, &world, &streamer, None);
-            res.core.switch_navmeshes(game, &mut nav);
+            res.core.process_levels(game, &world, &streamer, staged);
+            res.core.process_arrivals(game, &mut nav, &world, &streamer, staged, staged_render, None);
             let _span = info_span!("ai::think").entered();
-            res.core.think(game, true, false, &nav, &world, &mut doors, None, None, dt, now, 0);
+            res.core.think(game, true, false, &nav, &world, &streamer, &mut doors, None, None, dt, now, 0, picture);
             // Without `--play` there is no start's screen.
             None
         }
@@ -3378,45 +4824,65 @@ pub fn drive(
                 return;
             };
             if all {
-                res.core.take_cells(&world, &streamer, sim.refs);
+                let _span = info_span!("ai::take_cells").entered();
+                res.core.take_cells(&world, &streamer, staged, sim.refs);
             }
-            res.core.check_rooted(&world, &models.data, actor_world.as_deref());
+            let remote = res.remote.as_ref();
             let core = &mut res.core;
             let (phys, blocks) = (phys.as_deref_mut(), blocks.as_deref_mut());
             let (world_ref, streamer_ref) = (&*world, &*streamer);
+            let (assets, actors_ref) = (&models.data, actor_world.as_deref());
             nvf_play::script::with_world(rt, sim, |rt| {
+                // In the played world, where the residents' leveled picks are read at their
+                // level (`Game::is_immobile`, `Game::flies`, #7069).
+                core.check_rooted(&rt.game, world_ref, assets, actors_ref);
                 let mut phys = phys;
                 let span = info_span!("ai::take_moved").entered();
-                core.take_moved(&mut rt.game, all, phys.as_deref_mut());
+                core.take_moved(&mut rt.game, all, &nav.graph, phys.as_deref_mut());
                 drop(span);
+                let follow = follows_host(rt.game.world_logic_off, remote.is_some());
                 if all {
-                    core.take_placed_elsewhere(&rt.game);
-                    if let Some(p) = phys.as_deref_mut() {
-                        core.spread_created(&mut rt.game, p);
+                    if follow {
+                        core.take_placed_elsewhere(&rt.game);
+                    } else {
+                        core.take_other_placements(&mut rt.game);
+                        if let Some(p) = phys.as_deref_mut() {
+                            core.spread_created(&mut rt.game, p);
+                        }
                     }
                     core.take_created(&rt.game);
                 }
+                // Joining, between poses, or following: local arrivals and package
+                // placement would move the host's actors even without a think step.
+                if follow {
+                    core.trip = None;
+                    let _ = rt.game.take_hour_jump();
+                    core.follow(&mut rt.game, remote, phys, blocks, now);
+                    return starting.then(|| core.start_bodies(&rt.game));
+                }
                 let span = info_span!("ai::process_levels").entered();
-                core.process_levels(&rt.game, world_ref, streamer_ref);
+                core.process_levels(&rt.game, world_ref, streamer_ref, staged);
                 drop(span);
-                let span = info_span!("ai::arrive").entered();
-                core.after_hour_jump(&mut rt.game, &nav, world_ref, streamer_ref, phys.as_deref_mut());
-                core.arrive(&mut rt.game, &nav, world_ref, streamer_ref, phys.as_deref_mut());
-                drop(span);
-                let span = info_span!("ai::switch_navmeshes").entered();
-                core.switch_navmeshes(&mut rt.game, &mut nav);
-                drop(span);
+                core.process_arrivals(&mut rt.game, &mut nav, world_ref, streamer_ref, staged, staged_render, phys.as_deref_mut());
                 let span = info_span!("ai::think").entered();
                 let restored = rt.restored_from_save;
-                core.think(&mut rt.game, false, restored, &nav, &world, &mut doors, phys, blocks, dt, now, waited);
+                core.think(&mut rt.game, false, restored, &nav, &world, &streamer, &mut doors, phys.as_deref_mut(), blocks, dt, now, waited, picture);
+                core.place_scripted(phys);
                 drop(span);
                 starting.then(|| core.start_bodies(&rt.game))
             })
         }
         _ => return,
     };
+    if let Some(a) = arrivals.as_deref_mut() {
+        let pending = res.core.staged_arrival.pending();
+        if a.0 != pending {
+            a.0 = pending;
+        }
+    }
     let equipment_world = equipment_world(res.own.as_deref().map(|g| &g.world), sim.as_deref().map(|s| &s.world));
     let mut spawn_stats = crate::actors::ActorStats::default();
+    let remote = res.remote.as_ref();
     let core = &mut res.core;
     // Load doors used: the doors' sounds where the listener is, the body left at the door
     // fades out, the one drawn at the other side fades in (`door_fade.rs`).
@@ -3426,7 +4892,8 @@ pub fn drive(
         let at = |d: u32| fnv_world::placed::placement(world.lo, world.schema, d).map(|p| p.position);
         for (space, d) in [(r.last_space, door), (now_space, to_door)] {
             if let (Some(space), Some(p)) = (space, at(d)) {
-                if drawn(&world, &streamer, space, p) {
+                // Where the listener is: the current place's doors, not the staged place's.
+                if drawn_in(&world, &streamer, None, space, p).is_some() {
                     door_sounds.write(nvf_play::world_sounds::DoorPassed { door: d, at: p });
                 }
             }
@@ -3444,12 +4911,16 @@ pub fn drive(
     if nav.travellers.is_empty() {
         nav.lead = core.list.first().and_then(|r| core.ai.agents.get(&r.actor)).map(|a| Lead { space: a.walker.space, feet: a.walker.feet, heading: a.walker.heading });
     }
-    let on_furniture: HashSet<u32> = seated.iter().map(|v| v.0).collect();
-    let mut budget = SPAWNS_PER_FRAME;
+    // Reuse `core.on_furniture` already populated from `seated` above instead of allocating a duplicate HashSet [design].
+    // Above 60 fps a frame gets the same share of itself (stream_pace.rs).
+    let mut budget = pace.count(SPAWNS_PER_FRAME);
     let _span = info_span!("ai::draw_and_place").entered();
+    if let Some(p) = phys.as_deref_mut() {
+        p.begin_standing_drawn();
+    }
     for r in core.list.iter_mut().filter(|r| r.joined && !r.failed) {
         // Furniture: sit once drawn; get up before leaving.
-        let on = on_furniture.contains(&r.actor.0);
+        let on = core.on_furniture.contains(&r.actor.0);
         let entity = r.root.filter(|_| r.spawned);
         let wants = r.wants;
         let restart = std::mem::take(&mut r.restart);
@@ -3507,16 +4978,6 @@ pub fn drive(
                 SeatOrder::Cancel => {
                     commands.entity(e).remove::<SitOn>();
                 }
-                SeatOrder::Stood => {
-                    // Up: the walk goes on from where the furniture left the actor, turned
-                    // as it left it (its back to the furniture): the walker's heading was
-                    // the one it sat down with, and the body snapped half about to it.
-                    if let (Ok((t, _)), Some(a)) = (actors.get(e), core.ai.agents.get_mut(&r.actor)) {
-                        a.walker.feet = t.translation.to_array();
-                        a.walker.heading = nav::tr_heading(t);
-                        a.walker.tri = fnv_nav::graph::NONE;
-                    }
-                }
             }
         }
         // A refusal of another request is over.
@@ -3525,7 +4986,13 @@ pub fn drive(
         }
         let Some(agent) = core.ai.agents.get(&r.actor) else { continue };
         let w = &agent.walker;
-        let visible = r.present && drawn(&world, &streamer, w.space, w.feet);
+        // Drawn in the current place, or in the staged one under its own root (#5771).
+        let drawn_at = if r.present { drawn_in(&world, &streamer, staged, w.space, w.feet) } else { None };
+        let visible = drawn_at.is_some();
+        let place_root = match (drawn_at, staged_place) {
+            (Some(Root::Staged), Some((e, _))) => e,
+            _ => root,
+        };
         if visible && !r.spawned && !r.at_once {
             if budget == 0 {
                 continue;
@@ -3541,7 +5008,30 @@ pub fn drive(
         // furniture has it (walking up to it, on it or getting off: `on`). One waiting for
         // a seat or refused one stands free and follows the landscape.
         let on_landscape = !on;
-        let feet = phys.as_deref_mut().map_or(w.feet, |p| p.npc_drawn_feet(r.actor.0).unwrap_or_else(|| p.standing_drawn_feet(r.actor.0, w.feet, on_landscape)));
+        // A co-op guest's actor the host draws: where the host draws it, a short jump
+        // caught up at a run's pace ([`catch_up`]), a long one (a script's move) at once.
+        let feet = if remote.is_some_and(|m| m.contains_key(&r.actor.0)) {
+            let top = if core.ai.agents.contains_key(&r.actor) { core.ai.alert_speeds(r.actor).run.max(core.ai.calm_speeds(r.actor).run) } else { CATCH_UP_SPEED };
+            if r.spawned && visible && !on {
+                catch_up(r.drawn_feet, w.feet, top, dt)
+            } else {
+                w.feet
+            }
+        } else if drawn_at == Some(Root::Staged) {
+            // [design, #5771] The staged place's collision is not the current physics
+            // world's: no character moves the resident, drawn at its walker's feet.
+            w.feet
+        } else {
+            phys.as_deref_mut().map_or(w.feet, |p| {
+                p.npc_drawn_feet(r.actor.0).unwrap_or_else(|| {
+                    let f = p.standing_drawn_feet(r.actor.0, w.feet, on_landscape);
+                    if matches!(drawn_at, Some(Root::Current)) {
+                        p.mark_standing_drawn(r.actor.0);
+                    }
+                    f
+                })
+            })
+        };
         let step = [feet[0] - r.drawn_feet[0], feet[1] - r.drawn_feet[1]];
         let moving = agent.activity == Activity::Travelling && step[0].hypot(step[1]) > 1e-4;
         if visible && r.spawned && !on && !core.held_now && agent.activity == Activity::Travelling {
@@ -3596,59 +5086,13 @@ pub fn drive(
         // A weapon use's aim is not turned by a lock on another target (one left from
         // before the use took the actor over, [`keeps_lock`]).
         let lock = fighters.as_deref().and_then(|f| f.lock_on(r.actor.0)).filter(|(t, _)| keeps_lock(*t, core.use_aims.get(&r.actor).copied()));
-        let lock_target = lock.map(|(t, _)| t);
-        let held = lock_target.is_some() && r.lock_held == lock_target;
-        let lock = lock.map(|(_, at)| at);
-        r.lock_held = None;
-        // One that never turns (`fnv_ai::Ai::fix_heading`: Mr. House's screen) is drawn
-        // at its walker's heading, which nothing changes, with a target or without (#2150).
-        let aim = lock.or_else(|| core.aims.get(&r.actor).copied()).filter(|_| !agent.fixed);
-        let heading = match (aim, r.aim_heading.filter(|_| !agent.fixed)) {
-            (Some(t), from) => {
-                let want = heading_of([t[0] - feet[0], t[1] - feet[1]]);
-                let from = from.unwrap_or(w.heading);
-                // Standing, at the rate the AI turns a fighter (`fnv_ai::alert::combat_turn_rate`),
-                // so one that never moves is drawn as its walker turns; on the move, at the
-                // walking turn rate: the original's trooper turned slower from the moment it
-                // stepped off (275 down to about 90°/s) [observed 2026-11-06, capture
-                // o25_turn, docs/spec-notes/actors.md §8.9].
-                let rate = if agent.activity == Activity::Travelling { fnv_nav::follow::WALK_TURN_RATE } else { fnv_ai::alert::combat_turn_rate(heading_delta(from, want)) };
-                let hold = lock.is_some() && (held || heading_delta(from, want).abs() <= LOCK_HOLD);
-                let h = if hold { want } else { turn_towards(from, want, rate * dt) };
-                if hold {
-                    r.lock_held = lock_target;
-                }
-                r.aim_heading = Some(h);
-                h
-            }
-            (None, Some(from)) if heading_delta(from, w.heading).abs() > 0.05 && !on => {
-                let h = turn_towards(from, w.heading, fnv_nav::follow::WALK_TURN_RATE * 2.0 * dt);
-                r.aim_heading = Some(h);
-                h
-            }
-            _ => {
-                r.aim_heading = None;
-                w.heading
-            }
-        };
-        // An idle that holds its actor in place and carries the body away from the
-        // reference keeps the body facing as it did when the idle began: the AI turning
-        // the reference to whom it speaks swung the body sideways about it (Dad in Fallout
-        // 3's birth scene, `Bip01 NonAccum` about 144 units forward of his marker)
-        // [observed: owner's TTW run 2026-11-02, Dad turned 27° at his first line;
-        // hypothesis: the original does not turn such an actor]. An idle that leaves the
-        // body over its reference (a dialogue response's) still lets it turn. Let go, it
-        // turns back to the walker's heading as a fighter does.
-        let heading = match (core.carried_off.contains(&r.actor.0), r.posed_heading) {
-            (true, Some(h)) => h,
-            (true, None) => *r.posed_heading.insert(heading),
-            (false, Some(h)) => {
-                r.posed_heading = None;
-                r.aim_heading = Some(h);
-                h
-            }
-            (false, None) => heading,
-        };
+        let heading = r.drawn_heading(agent, feet, BodyTurn {
+            lock,
+            aim_at: core.aims.get(&r.actor).copied(),
+            on,
+            carried_off: core.carried_off.contains(&r.actor.0),
+            instant: core.instant_speaker == Some(r.actor),
+        }, dt);
         let strafe = r.aim_heading.is_some();
         // How a fighter facing its target moves (the fight summary): forward, sideways or
         // back, by the angle between its step and its heading.
@@ -3662,8 +5106,17 @@ pub fn drive(
                 }
             }
         }
+        // [design, #5771] Its body under the other place's root (a script moved it across a
+        // door both of whose places are drawn): that body goes, drawn anew under its own.
+        if let (Some((staged_e, _)), Some(body)) = (staged_place, r.root.filter(|_| r.spawned)) {
+            let other = if place_root == root { staged_e } else { root };
+            if roots.get(body).is_ok_and(|(_, _, p)| p.parent() == other) {
+                let who = nav::Who { reference: r.actor.0, base: r.base, creature: r.creature, scale: r.scale, strafe: false, air: false, jumped: false, at_once: r.at_once };
+                let _ = nav::show_actor(&mut commands, root, false, actor_world.as_deref(), equipment_world, &mut ahead, &mut spawn_stats, &mut parts, &mut models, &roots, &mut actors, who, (&mut r.spawned, &mut r.root), (feet, heading), false, dt);
+            }
+        }
         let stage = (&mut r.spawned, &mut r.root);
-        if let Err(e) = nav::show_actor(&mut commands, root, visible, actor_world.as_deref(), equipment_world, &mut ahead, &mut spawn_stats, &mut parts, &mut models, &roots, &mut actors, nav::Who { reference: r.actor.0, base: r.base, creature: r.creature, scale: r.scale, strafe, air: agent.walker.air.is_some(), jumped: moved, at_once: r.at_once }, stage, (feet, heading), moving, dt) {
+        if let Err(e) = nav::show_actor(&mut commands, place_root, visible, actor_world.as_deref(), equipment_world, &mut ahead, &mut spawn_stats, &mut parts, &mut models, &roots, &mut actors, nav::Who { reference: r.actor.0, base: r.base, creature: r.creature, scale: r.scale, strafe, air: agent.walker.air.is_some(), jumped: moved, at_once: r.at_once }, stage, (feet, heading), moving, dt) {
             if r.named {
                 warn!("ai: {} could not be drawn ({e})", r.label);
             }
@@ -3709,7 +5162,8 @@ pub fn drive(
         let mut want = Vec::new();
         for b in bodies {
             let r = &mut core.list[b.index];
-            let visible = b.present && drawn(&world, &streamer, b.space, b.feet);
+            // Nothing is staged under the start's screen: the current place's cells only.
+            let visible = b.present && drawn_in(&world, &streamer, None, b.space, b.feet).is_some();
             if visible && !r.spawned {
                 want.push(b);
             } else if !visible && r.spawned {
@@ -3727,7 +5181,13 @@ pub fn drive(
         let (placed, left) = place_frame(&want, may, || t0.elapsed(), |b| {
             let r = &mut core.list[b.index];
             // Its drawn feet as the first frame of play will have them (no character yet).
-            let feet = phys.as_deref_mut().map_or(b.feet, |p| p.npc_drawn_feet(r.actor.0).unwrap_or_else(|| p.standing_drawn_feet(r.actor.0, b.feet, true)));
+            let feet = phys.as_deref_mut().map_or(b.feet, |p| {
+                p.npc_drawn_feet(r.actor.0).unwrap_or_else(|| {
+                    let f = p.standing_drawn_feet(r.actor.0, b.feet, true);
+                    p.mark_standing_drawn(r.actor.0);
+                    f
+                })
+            });
             let who = nav::Who { reference: r.actor.0, base: r.base, creature: r.creature, scale: r.scale, strafe: false, air: false, jumped: false, at_once: r.at_once };
             match nav::show_actor(&mut commands, root, true, Some(aw), equipment_world, &mut ahead, &mut spawn_stats, &mut parts, &mut models, &roots, &mut actors, who, (&mut r.spawned, &mut r.root), (feet, b.heading), false, 0.0) {
                 Err(e) => {
@@ -3881,6 +5341,7 @@ pub fn report(
         each.join("; ")
     );
     info!("ai: attack clips carried actors in {} actor updates, {} times there was no character to carry one", core.carries[0], core.carries[1]);
+    info!("ai: {} standing actors fell when nothing was under them, {} landed", core.falls[0], core.falls[1]);
     info!("knockback summary: {} knockbacks on actors, {:.0} units asked in all", core.knocked.0, core.knocked.1);
     let st = core.ai.social_stats();
     info!(
@@ -3981,12 +5442,80 @@ fn drawn_twice<K: Copy>(bodies: impl IntoIterator<Item = (u32, K, [f32; 3])>) ->
 }
 
 #[cfg(test)]
-mod tests {
-    use super::{carries_cell, drawn_twice, level_for, newly_loaded, recently_loaded, RunEnd, StopRun, RECENTLY_LOADED_HOURS};
+mod start_clock_tests;
+
+#[cfg(test)]
+pub(crate) mod tests {
+    #[test]
+    fn a_guest_holds_its_actors_even_before_the_first_host_pose() {
+        assert!(super::follows_host(true, false));
+        assert!(super::follows_host(true, true));
+        assert!(super::follows_host(false, true));
+        assert!(!super::follows_host(false, false));
+    }
+
+    pub(crate) fn with_test_walker(world: &crate::world::WorldData, game: &fnv_game::Game<'_>, actor: fnv_sim::FormId) -> super::Residents {
+        use super::{Clock, Residents};
+        let mut residents = Residents::build(world, &[], Clock { hour: Some(12.0), days_passed: Some(1.0), rate: 0.0 }, 100.0, true).unwrap();
+        residents.core.ai.add(game, actor).unwrap();
+        residents
+    }
+
+    use super::{carries_cell, drawn_twice, level_for, newly_loaded, package_cells, recently_loaded, RunEnd, StopRun, RECENTLY_LOADED_HOURS};
     use crate::world::CellKey;
     use fnv_ai::ProcessLevel;
     use fnv_sim::FormId;
     use std::collections::{HashMap, HashSet};
+    use super::Skip;
+
+    /// #5858: a way around a place that had no room for the body keeps off it, sideways
+    /// too (horizontally, whatever the heights), and one passing over it is refused.
+    #[test]
+    fn a_way_around_keeps_off_the_places_that_had_no_room() {
+        let leg = |points: Vec<[f32; 3]>| fnv_nav::path::Leg { space: fnv_nav::Space::World(1), points, corridor: Vec::new(), door: None, door_stops: Vec::new(), hops: Vec::new() };
+        let path = |points| fnv_nav::Path { legs: vec![leg(points)], length: 0.0, expanded: 0, start_snap: 0.0, goal_snap: 0.0 };
+        let through = path(vec![[0.0, 0.0, 0.0], [200.0, 0.0, 0.0]]);
+        let around = path(vec![[0.0, 0.0, 0.0], [0.0, 100.0, 0.0], [200.0, 100.0, 0.0]]);
+        let blocked = [[100.0, 0.0, 80.0]];
+        assert!(!super::keeps_off(&through, &blocked));
+        assert!(super::keeps_off(&around, &blocked));
+        assert!(!super::keeps_off(&around, &[[100.0, 100.0 - super::NO_ROOM_KEEP_OFF + 1.0, 0.0]]));
+        assert!(super::keeps_off(&around, &[[100.0, 100.0 - super::NO_ROOM_KEEP_OFF - 1.0, 0.0]]));
+    }
+
+    /// #5452: a package sends its actor into the cell of the reference it is near, or into
+    /// the cell it names; a location near the actor's own place or an object says nothing.
+    #[test]
+    fn a_package_leads_into_its_marks_cell_or_the_cell_it_names() {
+        use fnv_game::package::{Location, LocationKind, PackageDef};
+        const MARK: u32 = 0x3000;
+        const GATE_CELL: u32 = 0x4000;
+        const ROOM: u32 = 0x4001;
+        let mut refs = fnv_sim::RefTable::default();
+        let mut mark = crate::outfits::tests::placed_ref(MARK, *b"REFR");
+        mark.cell = Some(FormId(GATE_CELL));
+        refs.refs.insert(FormId(MARK), mark);
+        let at = |kind| Some(Location { kind, radius: 0 });
+        let hold = PackageDef { location: at(LocationKind::NearReference(Some(FormId(MARK)))), ..Default::default() };
+        assert_eq!(package_cells(&hold, &refs), vec![FormId(GATE_CELL)]);
+        let both = PackageDef { location: at(LocationKind::NearCurrent), location2: at(LocationKind::InCell(Some(FormId(ROOM)))), ..Default::default() };
+        assert_eq!(package_cells(&both, &refs), vec![FormId(ROOM)]);
+        let nowhere = PackageDef { location: at(LocationKind::NearReference(Some(FormId(0x9999)))), location2: at(LocationKind::NearEditor), ..Default::default() };
+        assert!(package_cells(&nowhere, &refs).is_empty());
+    }
+
+    /// #3341: the last stretch's skip lets a fighter go back to physics; a stuck one's
+    /// holds it, fighting or not, and every skip ends at its time.
+    #[test]
+    fn a_last_stretch_skip_does_not_hold_a_fighter() {
+        let stretch = Skip { until: 4.0, last_stretch: true };
+        assert!(stretch.holds(1.0, false));
+        assert!(!stretch.holds(1.0, true));
+        assert!(!stretch.holds(4.0, false));
+        let stuck = Skip::retry(8.0);
+        assert!(stuck.holds(1.0, false) && stuck.holds(1.0, true));
+        assert!(!stuck.holds(8.0, true));
+    }
 
     /// #2432, #2434: Freeside's worldspaces lie on the same grid squares. Going through a
     /// door from one into another (FreesideWorld to FreesideNorthWorld, that to
@@ -4084,6 +5613,60 @@ mod tests {
         assert!(!never_turns(true, None));
     }
 
+    /// #7419: a creature made Immobile at runtime (SetActorBaseFlagsHigh) is rooted by
+    /// the AI at once, with no cell reload, and one cleared of Immobile walks again.
+    #[test]
+    fn a_creature_made_immobile_at_runtime_is_rooted_and_walks_again_when_cleared() {
+        use super::{Clock, Residents};
+        use crate::outfits::tests::empty_world_data;
+        use fnv_script::vm::XVal;
+        use fnv_game::game::Game;
+        use fnv_sim::forms::{ActorBase, BaseData, BaseForm};
+        const GECKO: FormId = FormId(0x40);
+        let mut forms = fnv_sim::FormStore::default();
+        forms.sigs.insert(GECKO, *b"CREA");
+        forms.bases.insert(GECKO, BaseForm {
+            id: GECKO, sig: *b"CREA", edid: None, name: None, script: None, prompt: None,
+            voice_filter: false, data: BaseData::Actor(ActorBase { entries: vec![], attributes: None }),
+        });
+        let forms: &'static fnv_sim::FormStore = Box::leak(Box::new(forms));
+        let refs: &'static fnv_sim::RefTable = Box::leak(Box::new(fnv_sim::RefTable::default()));
+        let mut world = fnv_sim::World::new(forms, refs, Default::default());
+        let gecko = world.place(GECKO, Some(FormId(0x500)), [0.0; 3], [0.0; 3], 1).unwrap();
+        let empty = empty_world_data();
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schemas/script/functions.json");
+        let json = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let table = fnv_script::FunctionTable::load(&path).unwrap();
+        let mut data = fnv_game::GameData::build(empty.lo, empty.schema, table, &json, world.placed);
+        data.actors.insert(GECKO, fnv_game::data::ActorDef { sig: *b"CREA", ..Default::default() });
+        let mut g = Game::new(Box::leak(Box::new(data)), world, Default::default());
+        let mut residents = Residents::build(&empty_world_data(), &[], Clock { hour: Some(12.0), days_passed: Some(1.0), rate: 0.0 }, 100.0, true).unwrap();
+        residents.core.add_resident(gecko, GECKO.0, true, 1.0, [0.0; 3], "gecko".into(), false);
+        // Looked up as one that walks (it has its movement animations), and handed over.
+        residents.core.list[0].walkless = false;
+        super::set_rooted(&mut residents.core.list[0], &g);
+        residents.core.notice_flag_changes(&g);
+        residents.core.join(&g, None);
+        let rooted = |r: &Residents| (r.core.list[0].rooted, r.core.ai.agents[&gecko].rooted);
+        assert_eq!(rooted(&residents), (Some(false), false), "it walks");
+        let ctx = fnv_game::game::RunCtx { self_ref: None, action_ref: None, quest: None };
+        let set_high = |g: &mut Game, half: f64| fnv_game::nvse::call(g, &ctx, "setactorbaseflagshigh", Some(gecko), &[XVal::Num(half)]).unwrap().unwrap();
+        // Immobile is ACBS bit 23, bit 7 of the high half [documented: GECK wiki
+        // Animation Tab; the issue's run set 128].
+        set_high(&mut g, 128.0);
+        assert!(g.is_immobile(gecko));
+        residents.core.notice_flag_changes(&g);
+        assert_eq!(rooted(&residents), (Some(true), true), "made Immobile: rooted at once");
+        assert!(residents.core.list[0].immobile);
+        // Nothing changed: the next frame leaves it alone.
+        residents.core.notice_flag_changes(&g);
+        assert_eq!(rooted(&residents), (Some(true), true));
+        set_high(&mut g, 0.0);
+        residents.core.notice_flag_changes(&g);
+        assert_eq!(rooted(&residents), (Some(false), false), "cleared: it walks again");
+        assert!(!residents.core.ai.agents[&gecko].fixed);
+    }
+
     /// ResetAI on a seated actor whose package gives it the same chair again: it gets up
     /// by the exit clip, nothing tells it to sit while that plays, and once off it may sit
     /// down again (issue #2119). Without the restart the same chair changes nothing.
@@ -4098,7 +5681,7 @@ mod tests {
         assert_eq!(next_seat(seat, true, true, &now, false), (Seat::GettingUp(7), None));
         // Off: the walk goes on from where it stands; then it is told to sit again.
         let (seat, order) = next_seat(seat, true, false, &now, false);
-        assert_eq!((seat, order), (Seat::None, Some(SeatOrder::Stood)));
+        assert_eq!((seat, order), (Seat::None, None));
         let (seat, order) = next_seat(seat, true, false, &now, false);
         assert_eq!((seat, order), (Seat::Wanted(7, false), None));
         assert_eq!(next_seat(seat, true, false, &now, false), (Seat::Ordered(7, false), Some(SeatOrder::Sit(7, false))));
@@ -4208,6 +5791,140 @@ mod tests {
     }
 
     #[test]
+    fn frozen_dialogue_turns_the_body_without_a_virtual_time_delta() {
+        use super::update_held_dialogue;
+        use crate::outfits::tests::{actor_forms, game, OTHER};
+        use bevy::prelude::{Time, Virtual};
+        use fnv_nav::follow::{heading_delta, heading_of};
+        use nvf_play::pause::MenuPause;
+
+        let forms = Box::leak(Box::new(actor_forms(vec![])));
+        let refs = Box::leak(Box::new(fnv_sim::RefTable::default()));
+        let mut game = game(fnv_sim::World::new(forms, refs, Default::default()));
+        let cell = FormId(0x200);
+        let actor = game.world.place(OTHER, Some(cell), [0.0; 3], [0.0; 3], 1).unwrap();
+        game.set_actor_place(FormId::PLAYER_REF, Some(cell), [0.0, -100.0, 0.0], 0.0).unwrap();
+        let mut ai = fnv_ai::Ai::new(Default::default());
+        ai.add(&game, actor).unwrap();
+        game.dialogue = Some(fnv_game::dialogue::Conversation {
+            actor, through: None, line: None, choices: vec![], topic_list: false,
+            lines: 0, then: None, ending: false,
+        });
+        let mut clock = Time::<Virtual>::default();
+        let before = ai.agents[&actor].walker.heading;
+        let look = nvf_play::dialogue_look::LookSettings::default();
+        assert_eq!(update_held_dialogue(&mut ai, &mut game, 0.0, (&clock, MenuPause::Original, look)), None);
+        assert_eq!(ai.agents[&actor].walker.heading, before);
+        clock.pause();
+        assert_eq!(update_held_dialogue(&mut ai, &mut game, clock.delta_secs(), (&clock, MenuPause::Living, look)), None);
+        assert_eq!(ai.agents[&actor].walker.heading, before);
+        assert_eq!(update_held_dialogue(&mut ai, &mut game, clock.delta_secs(), (&clock, MenuPause::Original, look)), Some(actor));
+        let want = heading_of([0.0, -100.0]);
+        assert!(heading_delta(before, want).abs() > 1.0);
+        assert_eq!(ai.agents[&actor].walker.heading, want);
+        assert_eq!(game.world.peek(actor).unwrap().rot[2], want);
+    }
+
+    fn drawn_frozen_dialogue(no_look: bool) {
+        use super::{update_held_dialogue, BodyTurn, Clock, Residents};
+        use crate::outfits::tests::{actor_forms, empty_world_data, game, OTHER};
+        use bevy::prelude::{Time, Transform, Virtual};
+        use clap::Parser;
+        use fnv_nav::follow::{heading_delta, heading_of};
+        use nvf_play::pause::MenuPause;
+
+        let mut argv = vec!["nvforever", "--play"];
+        if no_look {
+            argv.push("--no-dialogue-look");
+        }
+        let look = crate::Args::try_parse_from(argv).unwrap().dialogue_look_settings();
+        let forms = Box::leak(Box::new(actor_forms(vec![])));
+        let refs = Box::leak(Box::new(fnv_sim::RefTable::default()));
+        let mut game = game(fnv_sim::World::new(forms, refs, Default::default()));
+        let cell = FormId(0x200);
+        let feet = [0.0; 3];
+        let actor = game.world.place(OTHER, Some(cell), feet, [0.0; 3], 1).unwrap();
+        game.set_actor_place(FormId::PLAYER_REF, Some(cell), [0.0, -100.0, 0.0], 0.0).unwrap();
+        game.dialogue = Some(fnv_game::dialogue::Conversation {
+            actor, through: None, line: None, choices: vec![], topic_list: false,
+            lines: 0, then: None, ending: false,
+        });
+        let mut residents = Residents::build(&empty_world_data(), &[], Clock { hour: Some(12.0), days_passed: Some(0.0), rate: 0.0 }, 100.0, true).unwrap();
+        residents.core.add_resident(actor, OTHER.0, false, 1.0, feet, actor.to_string(), false);
+        residents.core.ai.add(&game, actor).unwrap();
+        let before = residents.core.ai.agents[&actor].walker.heading;
+        let resident = &mut residents.core.list[0];
+        resident.aim_heading = Some(before);
+        let (mut app, root, _files) = bodies::app();
+        let state = bodies::frame_at(&mut app, root, (false, None), false, actor.0, (feet, before), 1.0 / 60.0);
+        let (true, Some(entity)) = state else { panic!("the resident was not drawn") };
+
+        let mut clock = Time::<Virtual>::default();
+        clock.pause();
+        assert_eq!(clock.delta_secs(), 0.0);
+        let speaker = update_held_dialogue(&mut residents.core.ai, &mut game, clock.delta_secs(), (&clock, MenuPause::Original, look));
+        let agent = &residents.core.ai.agents[&actor];
+        let heading = resident.drawn_heading(agent, feet, BodyTurn { instant: speaker == Some(actor), ..Default::default() }, clock.delta_secs());
+        assert_eq!(bodies::frame_at(&mut app, root, state, false, actor.0, (feet, heading), clock.delta_secs()), state);
+        let drawn = crate::nav::tr_heading(app.world().get::<Transform>(entity).unwrap());
+        let want = if no_look { before } else { heading_of([0.0, -100.0]) };
+        assert!(heading_delta(drawn, want).abs() < 1e-5);
+        assert_eq!(agent.walker.heading, want);
+        assert_eq!(game.world.peek(actor).unwrap().rot[2], want);
+    }
+
+    /// A fleeing actor runs away from the attacker behind it: no lock on the attacker
+    /// (`npc_combat::runs_off`), so it is drawn at its walker's heading along its way and
+    /// does not strafe (its step is drawn forward, `nav::step_motion`). Locked as a flight
+    /// to cover was before, it was drawn turning to the attacker and strafing: backwards
+    /// [observed in NVForever 2026-12-10, a Freeside thug fleeing to cover].
+    #[test]
+    fn a_fleeing_actor_is_drawn_facing_its_way_not_its_attacker() {
+        use super::{BodyTurn, Clock, Residents};
+        use crate::outfits::tests::{actor_forms, empty_world_data, game, OTHER};
+        use fnv_game::combat_group::{FleeBy, Flight};
+        use fnv_nav::follow::{heading_delta, heading_of};
+
+        let forms = Box::leak(Box::new(actor_forms(vec![])));
+        let refs = Box::leak(Box::new(fnv_sim::RefTable::default()));
+        let mut game = game(fnv_sim::World::new(forms, refs, Default::default()));
+        let cell = FormId(0x200);
+        let feet = [0.0; 3];
+        let actor = game.world.place(OTHER, Some(cell), feet, [0.0; 3], 1).unwrap();
+        let mut residents = Residents::build(&empty_world_data(), &[], Clock { hour: Some(12.0), days_passed: Some(0.0), rate: 0.0 }, 100.0, true).unwrap();
+        residents.core.add_resident(actor, OTHER.0, false, 1.0, feet, actor.to_string(), false);
+        residents.core.ai.add(&game, actor).unwrap();
+        // Its way runs to -y; the attacker chasing it is behind, at +y.
+        let way = heading_of([0.0, -100.0]);
+        let attacker = [0.0, 400.0, 0.0];
+        residents.core.ai.agents.get_mut(&actor).unwrap().walker.heading = way;
+        let fleeing = Flight { from: FormId(0x4E00_0EC3), from_at: attacker, since: 1.0, spot: Some(([0.0, -1700.0, 0.0], FleeBy::Cover)), arrived: None, forced: false, cornered: None };
+        let lock = (!crate::npc_combat::runs_off(Some(fleeing))).then_some((0x4E00_0EC3, attacker));
+        assert!(lock.is_none(), "fleeing to cover, on its way: no lock on its attacker");
+        let dt = 1.0 / 60.0;
+        let agent = &residents.core.ai.agents[&actor];
+        let resident = &mut residents.core.list[0];
+        resident.aim_heading = None;
+        let heading = resident.drawn_heading(agent, feet, BodyTurn { lock, ..Default::default() }, dt);
+        assert!(heading_delta(heading, way).abs() < 1e-5, "drawn along its way");
+        assert!(resident.aim_heading.is_none(), "not strafing: its run is drawn forward");
+        // The former lock on the attacker: drawn turning to it, strafing.
+        let heading = resident.drawn_heading(agent, feet, BodyTurn { lock: Some((0x4E00_0EC3, attacker)), ..Default::default() }, dt);
+        assert!(resident.aim_heading.is_some());
+        assert!(heading_delta(heading, heading_of([0.0, 400.0])).abs() < heading_delta(way, heading_of([0.0, 400.0])).abs());
+    }
+
+    #[test]
+    fn frozen_dialogue_snaps_the_drawn_body_with_retained_aim() {
+        drawn_frozen_dialogue(false);
+    }
+
+    #[test]
+    fn no_dialogue_look_suppresses_the_frozen_body_snap() {
+        drawn_frozen_dialogue(true);
+    }
+
+    #[test]
     fn private_world_prefetch_matches_resident_spawn_even_with_a_shared_world() {
         use super::{Clock, Residents};
         use crate::outfits::tests::{actor_forms, appearance_world, empty_world_data, equipped, game, OTHER};
@@ -4222,7 +5939,7 @@ mod tests {
         let outsider = private.place(OTHER, None, [0.0; 3], [0.0; 3], 1).unwrap();
         assert_eq!(shared.place(OTHER, None, [0.0; 3], [0.0; 3], 1).unwrap(), outsider);
         private.get(outsider).unwrap().inventory = Some(equipped());
-        let mut residents = Residents::build(&empty_world_data(), &[], Clock { hour: 12.0, days_passed: 1.0, rate: 0.0 }, 100.0, true).unwrap();
+        let mut residents = Residents::build(&empty_world_data(), &[], Clock { hour: Some(12.0), days_passed: Some(1.0), rate: 0.0 }, 100.0, true).unwrap();
         residents.own = Some(Box::new(game(private)));
         residents.core.known.insert(id.0);
         let private = &residents.own.as_ref().unwrap().world;
@@ -4260,7 +5977,7 @@ mod tests {
         let failed = world.place(OTHER, Some(room), c_at, [0.0; 3], 1).unwrap();
         world.set_enabled(b, false).unwrap();
         let g = game(world);
-        let mut residents = Residents::build(&empty_world_data(), &[], Clock { hour: 22.0, days_passed: 5.0, rate: 0.0 }, 100.0, true).unwrap();
+        let mut residents = Residents::build(&empty_world_data(), &[], Clock { hour: Some(22.0), days_passed: Some(5.0), rate: 0.0 }, 100.0, true).unwrap();
         for (id, at) in [(a, a_at), (b, b_at), (c, c_at), (failed, c_at)] {
             residents.core.add_resident(id, OTHER.0, false, 1.0, at, id.to_string(), false);
         }
@@ -4348,7 +6065,7 @@ mod tests {
             let mut g = game(fnv_sim::World::new(forms, refs, Default::default()));
             set_global(&mut g, clock::GAME_HOUR, 20.0).unwrap();
             set_global(&mut g, clock::GAME_DAYS_PASSED, 25.0).unwrap();
-            let mut residents = Residents::build(&empty_world_data(), &[], Clock { hour: 9.0, days_passed: 5.0, rate: 0.0 }, 100.0, true).unwrap();
+            let mut residents = Residents::build(&empty_world_data(), &[], Clock { hour: Some(9.0), days_passed: Some(5.0), rate: 0.0 }, 100.0, true).unwrap();
             residents.core.prepare(&mut g, restored);
             assert_eq!(g.world.global(FormId(0x200)).unwrap(), hour);
             assert_eq!(g.world.global(FormId(0x201)).unwrap(), days);
@@ -4372,6 +6089,43 @@ mod tests {
         assert!(!kept.contains(&earlier) && !kept.contains(&never));
         // A fast travel's hours later, nobody of the place left is kept.
         assert!(recently_loaded(&at, 5.5 * 24.0 + RECENTLY_LOADED_HOURS + 0.1).is_empty());
+    }
+
+    /// #5771: a place staged behind a seamless door gets its arrival once it is loaded
+    /// around its door's arrival, and not before (its residents not handed over yet, each
+    /// looked at once, would all be passed over). Staged again through another of its
+    /// doors it keeps that arrival: a new one would count its residents, seen while staged,
+    /// as seen shortly before and put nobody. A release ends it; the place left at a
+    /// crossing, kept as the staged one, gets one of its own. Until its arrival is over the
+    /// place is held back from ready (`pending`, nvf-play's `seamless::StagedArrivals`).
+    #[test]
+    fn a_place_staged_anew_gets_its_arrival_once_it_is_loaded() {
+        use nvf_play::seamless::StagedRender;
+        use nvf_play::Location;
+        let (hotel, street) = (Location { world: 1, interior: Some(0x10) }, Location { world: 1, interior: None });
+        let seen = || HashSet::from([FormId(7)]);
+        let mut s = super::StagedArrival::default();
+        let at = |settled| StagedRender { dest: Some(hotel), settled, declined: None };
+        assert_eq!(s.follow(&at(false), seen), Some(hotel));
+        assert_eq!(s.pending(), Some(hotel), "staging waits for the arrival from the start");
+        assert!(s.take_ready(&at(false), true).is_none(), "not loaded around its arrival yet");
+        assert!(s.take_ready(&at(true), false).is_none(), "the staged streamer not settled");
+        let render = at(true);
+        assert_eq!(s.follow(&render, || panic!("the hotel is staged already")), None);
+        let trip = s.take_ready(&render, true).expect("loaded: its arrival");
+        assert!(trip.before.contains(&FormId(7)) && trip.seen.is_empty());
+        assert!(s.take_ready(&render, true).is_none(), "taken once (the caller keeps it while it runs)");
+        // A frame's budget spent: the caller puts it back for the next frame, still pending.
+        s.trip = Some(trip);
+        assert_eq!(s.pending(), Some(hotel), "a half-run arrival still holds the place back");
+        assert!(s.take_ready(&render, true).is_some());
+        assert_eq!(s.pending(), None, "over (not put back): nothing to wait for");
+        // Released: nothing to run; the street kept as the staged place after a crossing.
+        assert_eq!(s.follow(&StagedRender::default(), seen), None);
+        assert!(s.trip.is_none() && s.pending().is_none());
+        let street = StagedRender { dest: Some(street), settled: true, declined: None };
+        assert_eq!(s.follow(&street, HashSet::new), street.dest);
+        assert!(s.take_ready(&street, true).is_some_and(|t| t.before.is_empty()));
     }
 
     fn ends(frames: &[bool]) -> Vec<RunEnd> {
@@ -4448,6 +6202,10 @@ mod tests {
         pub(super) const BOYD: u32 = 0x000F_0678;
 
         pub(super) fn frame(app: &mut App, world_root: Entity, state: (bool, Option<Entity>), door: bool, feet: [f32; 3]) -> (bool, Option<Entity>) {
+            frame_at(app, world_root, state, door, BOYD, (feet, 0.0), 1.0 / 60.0)
+        }
+
+        pub(super) fn frame_at(app: &mut App, world_root: Entity, state: (bool, Option<Entity>), door: bool, reference: u32, pose: ([f32; 3], f32), dt: f32) -> (bool, Option<Entity>) {
             app.world_mut()
                 .run_system_once(
                     move |mut commands: Commands,
@@ -4462,8 +6220,8 @@ mod tests {
                             super::super::hand_off_body(&mut commands, (&mut spawned, &mut root), 1.0);
                         }
                         let mut stats = crate::actors::ActorStats::default();
-                        let who = crate::nav::Who { reference: BOYD, base: crate::outfits::tests::OTHER.0, creature: false, scale: 1.0, strafe: false, air: false, jumped: false, at_once: true };
-                        crate::nav::show_actor(&mut commands, world_root, true, Some(&aw), None, &mut ahead, &mut stats, &mut parts, &mut models, &roots, &mut actors, who, (&mut spawned, &mut root), (feet, 0.0), false, 1.0 / 60.0).unwrap();
+                        let who = crate::nav::Who { reference, base: crate::outfits::tests::OTHER.0, creature: false, scale: 1.0, strafe: false, air: false, jumped: false, at_once: true };
+                        crate::nav::show_actor(&mut commands, world_root, true, Some(&aw), None, &mut ahead, &mut stats, &mut parts, &mut models, &roots, &mut actors, who, (&mut spawned, &mut root), pose, false, dt).unwrap();
                         (spawned, root)
                     },
                 )
@@ -4547,5 +6305,517 @@ mod tests {
         assert_eq!(state, (true, Some(stray)));
         assert_eq!(app.world().get::<Transform>(stray).unwrap().translation, Vec3::from_array(feet));
         assert_eq!(bodies(&mut app, world_root), (vec![stray], vec![stray]));
+    }
+
+    /// On a co-op host, another player's stand-in (a created actor of this world,
+    /// `Game::coop_actors`) is co-op's to draw as its puppet: it is never a resident, so
+    /// the world does not draw it a second body; an actor a script created still is
+    /// (#6070).
+    #[test]
+    fn a_co_op_player_s_stand_in_is_not_a_resident() {
+        use super::{Clock, Residents};
+        use crate::outfits::tests::{actor_forms, empty_world_data, game, OTHER};
+        let forms: &'static fnv_sim::FormStore = Box::leak(Box::new(actor_forms(vec![])));
+        let refs: &'static fnv_sim::RefTable = Box::leak(Box::new(fnv_sim::RefTable::default()));
+        let mut world = fnv_sim::World::new(forms, refs, Default::default());
+        let room = FormId(0x500);
+        let made = world.place(OTHER, Some(room), [0.0; 3], [0.0; 3], 1).unwrap();
+        let guest = world.place(OTHER, Some(room), [50.0, 0.0, 0.0], [0.0; 3], 1).unwrap();
+        let mut g = game(world);
+        g.coop_actors.insert(guest, "Guest".into());
+        let mut residents = Residents::build(&empty_world_data(), &[], Clock { hour: Some(12.0), days_passed: Some(1.0), rate: 0.0 }, 100.0, true).unwrap();
+        residents.core.take_created(&g);
+        let taken: Vec<FormId> = residents.core.list.iter().map(|r| r.actor).collect();
+        assert_eq!(taken, vec![made]);
+        // Taken again on a later frame (`take_created` runs on every full pass): still not.
+        residents.core.take_created(&g);
+        assert_eq!(residents.core.list.len(), 1);
+    }
+
+    fn placed_ref(id: FormId, sig: [u8; 4], base: FormId, cell: FormId, persistent: bool, teleport: Option<fnv_sim::refs::Teleport>) -> fnv_sim::refs::PlacedRef {
+        fnv_sim::refs::PlacedRef {
+            id,
+            sig,
+            edid: None,
+            base,
+            cell: Some(cell),
+            stored_in: Some(cell),
+            plugin: 0,
+            flags: if persistent { fnv_sim::refs::FLAG_PERSISTENT } else { 0 },
+            in_persistent_group: persistent,
+            pos: [100.0, 100.0, 0.0],
+            rot: [0.0; 3],
+            scale: None,
+            count: None,
+            ammo: None,
+            health: None,
+            owner: None,
+            lock: None,
+            teleport,
+            enable_parent: None,
+            linked: None,
+            patrol_idle: None,
+            patrol_topic: None,
+            merchant_container: None,
+            marker_reputation: None,
+            open_by_default: false,
+            primitive: None,
+            activate_parents: Vec::new(),
+            parent_activate_only: false,
+            ignored_by_sandbox: false,
+            prompt: None,
+            radiation: None,
+            radius: None,
+            encounter_zone: None,
+            level_modifier: None,
+            map_marker: None,
+            radio: None,
+        }
+    }
+
+    /// #3052: a load door from a loaded exterior cell into another worldspace (such as
+    /// WastelandDoorToOasis into Oasis) hands over that worldspace's persistent actors to
+    /// the AI, while leaving non-persistent references in that cell untouched.
+    #[test]
+    fn take_cells_hands_over_persistent_actors_behind_a_door_into_another_worldspace() {
+        use super::{Clock, Residents};
+        use crate::outfits::tests::{empty_world_data, OTHER};
+        use crate::world::Streamer;
+        use bevy::prelude::{default, Entity};
+        use fnv_sim::refs::Teleport;
+        use fnv_world::{Cell, WorldIndex, Worldspace};
+
+        let (w_main, w_oasis) = (0x10u32, 0x20u32);
+        let (c_main_ext, c_oasis_ext, c_oasis_pers) = (0x100u32, 0x200u32, 0x201u32);
+        let (d_gate, d_oasis, birch, temp_actor) = (FormId(0x1000), FormId(0x2000), FormId(0x3000), FormId(0x3001));
+
+        let mut ix = WorldIndex::default();
+        ix.worldspaces.insert(
+            w_main,
+            Worldspace { form_id: w_main, edid: Some("Wasteland".into()), grid: [((0, 0), c_main_ext)].into(), ..default() },
+        );
+        ix.worldspaces.insert(
+            w_oasis,
+            Worldspace {
+                form_id: w_oasis,
+                edid: Some("Oasis".into()),
+                parent: Some(w_main),
+                persistent_cell: Some(c_oasis_pers),
+                grid: [((0, 0), c_oasis_ext)].into(),
+                ..default()
+            },
+        );
+        ix.cells.insert(c_main_ext, Cell { form_id: c_main_ext, world: Some(w_main), grid: Some((0, 0)), refs: vec![d_gate.0], ..default() });
+        ix.cells.insert(c_oasis_ext, Cell { form_id: c_oasis_ext, world: Some(w_oasis), grid: Some((0, 0)), refs: vec![d_oasis.0], ..default() });
+        ix.cells.insert(c_oasis_pers, Cell { form_id: c_oasis_pers, world: Some(w_oasis), refs: vec![birch.0, temp_actor.0], ..default() });
+
+        let mut world = empty_world_data();
+        world.index = Box::leak(Box::new(ix));
+        world.world = w_main;
+
+        let mut refs = fnv_sim::RefTable::default();
+        refs.cell_world.insert(FormId(c_main_ext), FormId(w_main));
+        refs.cell_world.insert(FormId(c_oasis_ext), FormId(w_oasis));
+        refs.cell_world.insert(FormId(c_oasis_pers), FormId(w_oasis));
+        refs.world_grid.entry(FormId(w_main)).or_default().insert((0, 0), FormId(c_main_ext));
+        refs.world_grid.entry(FormId(w_oasis)).or_default().insert((0, 0), FormId(c_oasis_ext));
+        refs.world_persistent.insert(FormId(w_oasis), FormId(c_oasis_pers));
+        refs.refs.insert(d_gate, placed_ref(d_gate, *b"REFR", FormId(0x50), FormId(c_main_ext), true, Some(Teleport { door: d_oasis, pos: [100.0, 100.0, 0.0], rot: [0.0; 3], no_alarm: false })));
+        refs.refs.insert(d_oasis, placed_ref(d_oasis, *b"REFR", FormId(0x50), FormId(c_oasis_ext), true, Some(Teleport { door: d_gate, pos: [100.0, 100.0, 0.0], rot: [0.0; 3], no_alarm: false })));
+        refs.refs.insert(birch, placed_ref(birch, *b"ACHR", OTHER, FormId(c_oasis_ext), true, None));
+        refs.refs.insert(temp_actor, placed_ref(temp_actor, *b"ACHR", OTHER, FormId(c_oasis_ext), false, None));
+
+        let mut streamer = Streamer {
+            radius: 2, loaded: default(), fades: default(), fade_secs: 0.0,
+            settled: true, arrival: None, per_frame: 1, spawning: default(), dying: default(),
+            ahead: default(), hide: default(), interior: None, light_scale: 1.0, managed: default(),
+            manage_actors: false, stats: default(), buffer: default(), centre: None,
+            waiting: default(), model_overrides: default(), travels: 0, coop_areas: default(),
+        };
+        streamer.loaded.insert((0, 0), Entity::PLACEHOLDER);
+        // Off, the row's default: nothing behind the door is handed over.
+        let mut residents = Residents::build(&empty_world_data(), &[], Clock { hour: Some(12.0), days_passed: Some(1.0), rate: 0.0 }, 100.0, true).unwrap();
+        assert!(!residents.core.child_world_handoff);
+        residents.core.take_cells(&world, &streamer, None, &refs);
+        assert!(!residents.core.known.contains(&birch.0), "child-world-door-handoff off: Oasis's persistent actor is not handed over");
+        assert!(!residents.core.known.contains(&temp_actor.0));
+
+        // Enabling the row must work without leaving and re-entering the cell.
+        residents.core.set_child_world_handoff(true);
+        residents.core.take_cells(&world, &streamer, None, &refs);
+        assert!(residents.core.known.contains(&birch.0), "persistent actor in Oasis handed over");
+        assert!(!residents.core.known.contains(&temp_actor.0), "non-persistent actor not pulled from persistent cell");
+    }
+
+    /// #3052: an exterior load door from a child worldspace (e.g. Oasis) back to a root
+    /// worldspace (`parent: None`, e.g. Wasteland / WastelandNV) must neither dump distant
+    /// root-worldspace persistent actors into AI nor mark the whole root worldspace buffered
+    /// in `CellBuffer`.
+    #[test]
+    fn take_cells_does_not_dump_root_worldspace_persistent_actors_from_child_exit_door() {
+        use super::{Clock, Residents};
+        use crate::outfits::tests::{empty_world_data, OTHER};
+        use crate::world::Streamer;
+        use bevy::prelude::{default, Entity};
+        use fnv_nav::Space;
+        use fnv_sim::refs::Teleport;
+        use fnv_world::{Cell, WorldIndex, Worldspace};
+
+        let (w_main, w_oasis) = (0x10u32, 0x20u32);
+        let (c_main_ext, c_main_pers, c_oasis_ext) = (0x100u32, 0x101u32, 0x200u32);
+        let (d_gate, d_oasis, distant_wastelander) = (FormId(0x1000), FormId(0x2000), FormId(0x3000));
+
+        let mut ix = WorldIndex::default();
+        ix.worldspaces.insert(
+            w_main,
+            Worldspace {
+                form_id: w_main,
+                edid: Some("Wasteland".into()),
+                parent: None,
+                persistent_cell: Some(c_main_pers),
+                grid: [((0, 0), c_main_ext)].into(),
+                ..default()
+            },
+        );
+        ix.worldspaces.insert(
+            w_oasis,
+            Worldspace {
+                form_id: w_oasis,
+                edid: Some("Oasis".into()),
+                parent: Some(w_main),
+                grid: [((0, 0), c_oasis_ext)].into(),
+                ..default()
+            },
+        );
+        ix.cells.insert(c_main_ext, Cell { form_id: c_main_ext, world: Some(w_main), grid: Some((0, 0)), refs: vec![d_gate.0], ..default() });
+        ix.cells.insert(c_main_pers, Cell { form_id: c_main_pers, world: Some(w_main), refs: vec![distant_wastelander.0], ..default() });
+        ix.cells.insert(c_oasis_ext, Cell { form_id: c_oasis_ext, world: Some(w_oasis), grid: Some((0, 0)), refs: vec![d_oasis.0], ..default() });
+
+        let mut world = empty_world_data();
+        world.index = Box::leak(Box::new(ix));
+        world.world = w_oasis;
+
+        let mut refs = fnv_sim::RefTable::default();
+        refs.world_parents.insert(FormId(w_oasis), FormId(w_main));
+        refs.cell_world.insert(FormId(c_main_ext), FormId(w_main));
+        refs.cell_world.insert(FormId(c_main_pers), FormId(w_main));
+        refs.cell_world.insert(FormId(c_oasis_ext), FormId(w_oasis));
+        refs.world_grid.entry(FormId(w_main)).or_default().insert((0, 0), FormId(c_main_ext));
+        refs.world_grid.entry(FormId(w_oasis)).or_default().insert((0, 0), FormId(c_oasis_ext));
+        refs.world_persistent.insert(FormId(w_main), FormId(c_main_pers));
+        refs.refs.insert(d_gate, placed_ref(d_gate, *b"REFR", FormId(0x50), FormId(c_main_ext), true, Some(Teleport { door: d_oasis, pos: [100.0, 100.0, 0.0], rot: [0.0; 3], no_alarm: false })));
+        refs.refs.insert(d_oasis, placed_ref(d_oasis, *b"REFR", FormId(0x50), FormId(c_oasis_ext), true, Some(Teleport { door: d_gate, pos: [100.0, 100.0, 0.0], rot: [0.0; 3], no_alarm: false })));
+        refs.refs.insert(distant_wastelander, placed_ref(distant_wastelander, *b"ACHR", OTHER, FormId(c_main_ext), true, None));
+        refs.by_cell.entry(FormId(c_oasis_ext)).or_default().push(d_oasis);
+
+        let mut streamer = Streamer {
+            radius: 2, loaded: default(), fades: default(), fade_secs: 0.0,
+            settled: true, arrival: None, per_frame: 1, spawning: default(), dying: default(),
+            ahead: default(), hide: default(), interior: None, light_scale: 1.0, managed: default(),
+            manage_actors: false, stats: default(), buffer: default(), centre: None,
+            waiting: default(), model_overrides: default(), travels: 0, coop_areas: default(),
+        };
+        streamer.loaded.insert((0, 0), Entity::PLACEHOLDER);
+        streamer.buffer.note_doors(&refs, world.world, None, std::iter::once((0, 0)), &world.persistent_by_grid, true);
+
+        let mut residents = Residents::build(&empty_world_data(), &[], Clock { hour: Some(12.0), days_passed: Some(1.0), rate: 0.0 }, 100.0, true).unwrap();
+        residents.core.child_world_handoff = true;
+        residents.core.take_cells(&world, &streamer, None, &refs);
+
+        assert!(!residents.core.known.contains(&distant_wastelander.0), "exit door to root worldspace must not dump distant wasteland persistent actors");
+        assert!(!streamer.buffer.holds(Space::World(w_main), [100.0, 100.0, 0.0]), "exit door to root worldspace must not pin root worldspace buffered");
+        assert!(!streamer.buffer.holds(Space::World(w_main), [40960.0, 40960.0, 0.0]), "distant root worldspace cell must remain unbuffered");
+    }
+
+    /// #3052: assigning a package after the destination loads must not pull
+    /// a resident out of an unrelated interior. Entering its source still works.
+    #[test]
+    fn late_package_target_waits_for_source_load() {
+        use super::{Clock, Residents};
+        use crate::outfits::tests::{actor_forms, empty_world_data, OTHER};
+        use crate::world::Streamer;
+        use bevy::prelude::default;
+        use fnv_game::data::ActorDef;
+        use fnv_game::package::{Location, LocationKind, PackageDef, PackageType};
+        use fnv_script::vm::{ArgValue, Value};
+        use fnv_world::{Cell, WorldIndex};
+
+        let (source, target) = (FormId(0x500), FormId(0x501));
+        let (actor, package) = (FormId(0x700), FormId(0x900));
+        let mut ix = WorldIndex::default();
+        ix.cells.insert(source.0, Cell { form_id: source.0, refs: vec![actor.0], ..default() });
+        ix.cells.insert(target.0, Cell { form_id: target.0, ..default() });
+        let mut world = empty_world_data();
+        world.index = Box::leak(Box::new(ix));
+        let mut refs = fnv_sim::RefTable::default();
+        refs.refs.insert(actor, placed_ref(actor, *b"ACHR", OTHER, source, true, None));
+        refs.by_cell.entry(source).or_default().push(actor);
+        let refs: &'static fnv_sim::RefTable = Box::leak(Box::new(refs));
+
+        let forms: &'static fnv_sim::FormStore = Box::leak(Box::new(actor_forms(vec![])));
+        let empty = empty_world_data();
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schemas/script/functions.json");
+        let json = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let table = fnv_script::FunctionTable::load(&path).unwrap();
+        let mut data = fnv_game::GameData::build(empty.lo, empty.schema, table, &json, refs);
+        data.actors.insert(OTHER, ActorDef { sig: *b"NPC_", ..default() });
+        data.package_defs.insert(
+            package,
+            PackageDef { ty: PackageType::Travel, location: Some(Location { kind: LocationKind::InCell(Some(target)), radius: 0 }), ..default() },
+        );
+        let data: &'static fnv_game::GameData = Box::leak(Box::new(data));
+        let mut g = fnv_game::game::Game::new(data, fnv_sim::World::new(forms, refs, Default::default()), Default::default());
+
+        let mut residents = Residents::build(&empty_world_data(), &[], Clock { hour: Some(12.0), days_passed: Some(1.0), rate: 0.0 }, 100.0, true).unwrap();
+        let mut streamer = Streamer {
+            radius: 2, loaded: default(), fades: default(), fade_secs: 0.0,
+            settled: true, arrival: None, per_frame: 1, spawning: default(), dying: default(),
+            ahead: default(), hide: default(), interior: Some(target.0), light_scale: 1.0, managed: default(),
+            manage_actors: false, stats: default(), buffer: default(), centre: None,
+            waiting: default(), model_overrides: default(), travels: 0, coop_areas: default(),
+        };
+        let core = &mut residents.core;
+        g.loaded_cells.insert(target);
+        core.take_cells(&world, &streamer, None, refs);
+        core.take_other_placements(&mut g);
+        assert!(!core.known.contains(&actor.0));
+
+        // AddScriptPackage (schemas/script/functions.json).
+        let ctx = fnv_game::functions::Ctx {
+            unit: "late package".into(), opcode: 0x1097, on: Some(actor), self_ref: None,
+            action_ref: None, quest: None, inst: None, in_condition: false,
+        };
+        g.call_function(&ctx, &[ArgValue::Value(Value::Ref(package.0))]);
+        assert_eq!(g.select_package(actor), Some(package));
+        core.take_cells(&world, &streamer, None, refs);
+        core.take_other_placements(&mut g);
+        core.join(&g, Some((&world, &streamer, None)));
+        assert!(!core.known.contains(&actor.0));
+        assert!(!core.ai.agents.contains_key(&actor));
+
+        streamer.interior = Some(source.0);
+        g.loaded_cells.clear();
+        g.loaded_cells.insert(source);
+        core.take_cells(&world, &streamer, None, refs);
+        core.take_other_placements(&mut g);
+        core.join(&g, Some((&world, &streamer, None)));
+        assert!(core.ai.agents.contains_key(&actor));
+        assert!(!core.list.iter().find(|r| r.actor == actor).unwrap().handover);
+    }
+
+    /// #3052: the gate admits the child resident. A two-hop actor targeting
+    /// a marker in the same grid stays out. Placement uses the pre-switch graph.
+    #[test]
+    fn persistent_arrival_uses_destination_navmesh_before_script_disables_it() {
+        use super::{clock, set_global, Clock, Residents};
+        use crate::nav::NavState;
+        use crate::outfits::tests::{actor_forms, empty_world_data, OTHER};
+        use crate::world::Streamer;
+        use bevy::prelude::{default, Entity};
+        use fnv_game::data::ActorDef;
+        use fnv_game::package::{Location, LocationKind, PackageDef, PackageType};
+        use fnv_nav::record::{tri_flags, DoorLink, NavMeshRecord, Triangle};
+        use fnv_nav::{NavGraph, Space};
+        use fnv_sim::refs::Teleport;
+        use fnv_world::{Cell, WorldIndex, Worldspace};
+
+        let (w_waste, w_pfalls) = (0x10u32, 0x20u32);
+        let (c_waste_grid, c_waste_pers) = (0x100u32, 0x101u32);
+        let (c_pfalls_grid, c_pfalls_pers) = (0x200u32, 0x201u32);
+        let c_pad = 0x300u32;
+        let ext_grid = fnv_world::cell_of(-30486.5, 67220.2);
+        assert_eq!(ext_grid, (-8, 16));
+
+        let (d_waste_gate, d_pfalls_gate) = (FormId(0x1000), FormId(0x1001));
+        let (d_pfalls_to_pad, d_pad_out) = (FormId(0x1002), FormId(0x1003));
+        let (mark_forty, mark_sammy) = (FormId(0x2000), FormId(0x2001));
+
+        let (forty, sammy) = (FormId(0x3000), FormId(0x3001));
+        let base_sammy = FormId(0x4001);
+        let (pkg_forty, pkg_sammy) = (FormId(0x5000), FormId(0x5001));
+
+        let mut ix = WorldIndex::default();
+        ix.worldspaces.insert(
+            w_waste,
+            Worldspace {
+                form_id: w_waste,
+                edid: Some("Wasteland".into()),
+                parent: None,
+                persistent_cell: Some(c_waste_pers),
+                grid: [(ext_grid, c_waste_grid)].into(),
+                ..default()
+            },
+        );
+        ix.worldspaces.insert(
+            w_pfalls,
+            Worldspace {
+                form_id: w_pfalls,
+                edid: Some("ParadiseFalls".into()),
+                parent: Some(w_waste),
+                persistent_cell: Some(c_pfalls_pers),
+                grid: [((0, 0), c_pfalls_grid)].into(),
+                ..default()
+            },
+        );
+        ix.cells.insert(c_waste_grid, Cell { form_id: c_waste_grid, world: Some(w_waste), grid: Some(ext_grid), refs: vec![d_waste_gate.0], ..default() });
+        ix.cells.insert(c_waste_pers, Cell { form_id: c_waste_pers, world: Some(w_waste), refs: vec![mark_forty.0, mark_sammy.0], ..default() });
+        ix.cells.insert(c_pfalls_grid, Cell { form_id: c_pfalls_grid, world: Some(w_pfalls), grid: Some((0, 0)), refs: vec![d_pfalls_gate.0, d_pfalls_to_pad.0], ..default() });
+        ix.cells.insert(c_pfalls_pers, Cell { form_id: c_pfalls_pers, world: Some(w_pfalls), refs: vec![sammy.0], ..default() });
+        ix.cells.insert(c_pad, Cell { form_id: c_pad, edid: Some("PFallsEulogysPad".into()), refs: vec![d_pad_out.0, forty.0], ..default() });
+
+        let mut world = empty_world_data();
+        world.index = Box::leak(Box::new(ix));
+        world.world = w_waste;
+
+        let mut refs = fnv_sim::RefTable::default();
+        refs.world_parents.insert(FormId(w_pfalls), FormId(w_waste));
+        refs.cell_world.insert(FormId(c_waste_grid), FormId(w_waste));
+        refs.cell_world.insert(FormId(c_waste_pers), FormId(w_waste));
+        refs.cell_world.insert(FormId(c_pfalls_grid), FormId(w_pfalls));
+        refs.cell_world.insert(FormId(c_pfalls_pers), FormId(w_pfalls));
+        refs.world_grid.entry(FormId(w_waste)).or_default().insert(ext_grid, FormId(c_waste_grid));
+        refs.world_grid.entry(FormId(w_pfalls)).or_default().insert((0, 0), FormId(c_pfalls_grid));
+        refs.world_persistent.insert(FormId(w_waste), FormId(c_waste_pers));
+        refs.world_persistent.insert(FormId(w_pfalls), FormId(c_pfalls_pers));
+
+        let waste_gate_pos = [-30500.0, 67000.0, 11650.0];
+        let mut r_waste_gate = placed_ref(d_waste_gate, *b"REFR", FormId(0x50), FormId(c_waste_grid), true, Some(Teleport { door: d_pfalls_gate, pos: [100.0, 100.0, 0.0], rot: [0.0; 3], no_alarm: false }));
+        r_waste_gate.pos = waste_gate_pos;
+        refs.refs.insert(d_waste_gate, r_waste_gate);
+        refs.by_cell.entry(FormId(c_waste_grid)).or_default().push(d_waste_gate);
+
+        refs.refs.insert(d_pfalls_gate, placed_ref(d_pfalls_gate, *b"REFR", FormId(0x50), FormId(c_pfalls_grid), true, Some(Teleport { door: d_waste_gate, pos: waste_gate_pos, rot: [0.0; 3], no_alarm: false })));
+        refs.refs.insert(d_pfalls_to_pad, placed_ref(d_pfalls_to_pad, *b"REFR", FormId(0x50), FormId(c_pfalls_grid), true, Some(Teleport { door: d_pad_out, pos: [100.0, 100.0, 0.0], rot: [0.0; 3], no_alarm: false })));
+        refs.refs.insert(d_pad_out, placed_ref(d_pad_out, *b"REFR", FormId(0x50), FormId(c_pad), true, Some(Teleport { door: d_pfalls_to_pad, pos: [100.0, 100.0, 0.0], rot: [0.0; 3], no_alarm: false })));
+
+        // Persistent exterior markers explicitly keyed by the worldspace's persistent cell.
+        let mut r_mark_forty = placed_ref(mark_forty, *b"REFR", FormId(0x51), FormId(c_waste_pers), true, None);
+        r_mark_forty.pos = [-30486.5, 67220.2, 11650.0];
+        refs.refs.insert(mark_forty, r_mark_forty);
+        let mut r_mark_sammy = placed_ref(mark_sammy, *b"REFR", FormId(0x51), FormId(c_waste_pers), true, None);
+        r_mark_sammy.pos = [-30552.6, 67082.9, 11650.0];
+        refs.refs.insert(mark_sammy, r_mark_sammy);
+
+        refs.refs.insert(forty, placed_ref(forty, *b"ACHR", OTHER, FormId(c_pad), true, None));
+        let mut r_sammy = placed_ref(sammy, *b"ACHR", base_sammy, FormId(c_pfalls_pers), true, None);
+        r_sammy.pos = [120.0, 120.0, 0.0];
+        refs.refs.insert(sammy, r_sammy);
+        let refs: &'static fnv_sim::RefTable = Box::leak(Box::new(refs));
+
+        let mut forms = actor_forms(vec![]);
+        for (id, edid, val) in [
+            (0x210, clock::GAME_YEAR, 2281.0),
+            (0x211, clock::GAME_MONTH, 10.0),
+            (0x212, clock::GAME_DAY, 19.0),
+            (0x213, clock::GAME_HOUR, 12.0),
+            (0x214, clock::GAME_DAYS_PASSED, 1.0),
+        ] {
+            forms.edids.insert(edid.to_ascii_lowercase(), FormId(id));
+            forms.globals.insert(FormId(id), val);
+        }
+        let forms: &'static fnv_sim::FormStore = Box::leak(Box::new(forms));
+
+        let empty = empty_world_data();
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schemas/script/functions.json");
+        let json = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let table = fnv_script::FunctionTable::load(&path).unwrap();
+        let mut data = fnv_game::GameData::build(empty.lo, empty.schema, table, &json, refs);
+        data.actors.insert(OTHER, ActorDef { sig: *b"NPC_", packages: vec![pkg_forty], ..default() });
+        data.actors.insert(base_sammy, ActorDef { sig: *b"NPC_", packages: vec![pkg_sammy], ..default() });
+        data.package_defs.insert(
+            pkg_forty,
+            PackageDef { ty: PackageType::Travel, location: Some(Location { kind: LocationKind::NearReference(Some(mark_forty)), radius: 64 }), ..default() },
+        );
+        data.package_defs.insert(
+            pkg_sammy,
+            PackageDef { ty: PackageType::Travel, location: Some(Location { kind: LocationKind::NearReference(Some(mark_sammy)), radius: 64 }), ..default() },
+        );
+        let data: &'static fnv_game::GameData = Box::leak(Box::new(data));
+        let mut g = fnv_game::game::Game::new(data, fnv_sim::World::new(forms, refs, Default::default()), Default::default());
+        set_global(&mut g, clock::GAME_HOUR, 12.0).unwrap();
+
+        // Build minimal 3-space NavGraph: c_pad -> ParadiseFalls -> Wasteland.
+        let tri = Triangle { v: [0, 1, 2], edges: [-1, -1, -1], flags: tri_flags::DOOR, cover: 0 };
+        let m_pad = NavMeshRecord {
+            form_id: 0x6001,
+            cell: Some(c_pad),
+            vertices: vec![[0.0, 0.0, 0.0], [400.0, 0.0, 0.0], [0.0, 400.0, 0.0]],
+            triangles: vec![tri],
+            door_links: vec![DoorLink { door: d_pad_out.0, triangle: 0 }],
+            ..default()
+        };
+        let m_pfalls = NavMeshRecord {
+            form_id: 0x6003,
+            cell: Some(c_pfalls_grid),
+            vertices: vec![[0.0, 0.0, 0.0], [400.0, 0.0, 0.0], [0.0, 400.0, 0.0]],
+            triangles: vec![tri],
+            door_links: vec![
+                DoorLink { door: d_pfalls_gate.0, triangle: 0 },
+                DoorLink { door: d_pfalls_to_pad.0, triangle: 0 },
+            ],
+            ..default()
+        };
+        let m_waste = NavMeshRecord {
+            form_id: 0x6004,
+            cell: Some(c_waste_grid),
+            vertices: vec![[-31000.0, 66800.0, 11650.0], [-29500.0, 66800.0, 11650.0], [-31000.0, 68300.0, 11650.0]],
+            triangles: vec![tri],
+            door_links: vec![DoorLink { door: d_waste_gate.0, triangle: 0 }],
+            ..default()
+        };
+        let input = [
+            (&m_pad, Some(c_pad), Some(Space::Interior(c_pad))),
+            (&m_pfalls, Some(c_pfalls_grid), Some(Space::World(w_pfalls))),
+            (&m_waste, Some(c_waste_grid), Some(Space::World(w_waste))),
+        ];
+        let mut graph = NavGraph::assemble(&input);
+        graph.join_doors(&input, |door| {
+            let tp = refs.get(FormId(door))?.teleport?;
+            let dest_cell = refs.teleport_cell(&tp)?;
+            let space = match refs.world_of(dest_cell) {
+                Some(w) => Space::World(w.0),
+                None => Space::Interior(dest_cell.0),
+            };
+            Some((tp.door.0, tp.pos, tp.rot[2], space))
+        });
+        graph.place_doors(|door| refs.get(FormId(door)).map(|p| p.pos));
+        let mut nav = NavState::build(&empty_world_data(), &[], 100.0, false, false, false).unwrap();
+        nav.graph = graph.into();
+
+        let mut streamer = Streamer {
+            radius: 2, loaded: default(), fades: default(), fade_secs: 0.0,
+            settled: true, arrival: None, per_frame: 1, spawning: default(), dying: default(),
+            ahead: default(), hide: default(), interior: None, light_scale: 1.0, managed: default(),
+            manage_actors: false, stats: default(), buffer: default(), centre: None,
+            waiting: default(), model_overrides: default(), travels: 0, coop_areas: default(),
+        };
+        streamer.loaded.insert(ext_grid, Entity::PLACEHOLDER);
+        streamer.buffer.note_doors(refs, world.world, None, std::iter::once(ext_grid), &world.persistent_by_grid, true);
+
+        let mut residents = Residents::build(&empty_world_data(), &[], Clock { hour: Some(12.0), days_passed: Some(1.0), rate: 0.0 }, 100.0, true).unwrap();
+        residents.core.child_world_handoff = true;
+        g.loaded_cells.insert(FormId(c_waste_grid));
+        residents.core.take_cells(&world, &streamer, None, refs);
+        residents.core.take_other_placements(&mut g);
+        assert_eq!(g.select_package(forty), Some(pkg_forty));
+        assert!(!residents.core.known.contains(&forty.0), "a grid match alone is insufficient");
+        assert!(residents.core.known.contains(&sammy.0), "child-worldspace Sammy handed over");
+
+        // Without an active loading-screen Trip, nobody is teleported.
+        residents.core.join(&g, Some((&world, &streamer, None)));
+        residents.core.switch_navmeshes(&mut g, &mut nav);
+        residents.core.arrive(&mut g, &nav, &world, &streamer, None, None);
+        assert_eq!(residents.core.ai.agents[&sammy].walker.space, Space::World(w_pfalls));
+
+        // The load-door arrival must use the old graph even if a script turns off the
+        // destination mesh this frame. The switch still reaches ordinary AI afterwards.
+        residents.core.begin_trip();
+        g.nav_switches.navmeshes.insert(FormId(m_waste.form_id), false);
+        assert!(nav.graph.nearest(Space::World(w_waste), waste_gate_pos, 512.0).is_some());
+        residents.core.process_arrivals(&mut g, &mut nav, &world, &streamer, None, default(), None);
+        assert!(nav.graph.nearest(Space::World(w_waste), waste_gate_pos, 512.0).is_none());
+
+        assert!(!residents.core.ai.agents.contains_key(&forty));
+        assert_eq!(residents.core.ai.agents[&sammy].walker.space, Space::World(w_waste), "child-worldspace Sammy arrives at persistent exterior marker");
     }
 }

@@ -25,10 +25,11 @@ use bevy::prelude::*;
 use nvf_assets::actor::ShapeName;
 use nvf_assets::anim_play::BlendPlayer;
 use bevy::ecs::system::SystemParam;
+use bevy::image::CompressedImageFormatSupport;
 use nvf_assets::anim_play::MaterialTarget;
-use nvf_assets::material_anim::{actor_material_values, animator_material_values, pose_material, Driven, Look, StoredLook};
+use nvf_assets::material_anim::{actor_material_values, animator_material_values, pose_actor_material, Driven, Look, StoredLook};
 use std::collections::HashMap;
-use nvf_assets::NifMaterial;
+use nvf_assets::{GameData, NifMaterial, TextureCache};
 use nvf_play::fade::Fading;
 use nvf_play::RefVisual;
 
@@ -80,7 +81,10 @@ struct Slot {
 /// Find the drawn shapes named `name` (lower case) below `root`.
 fn find(root: Entity, name: &str, children: &Query<&Children>, names: &Query<&ShapeName>, out: &mut Vec<Entity>) {
     let mut stack = vec![root];
+    let mut visited = 0u64;
+    let before = out.len();
     while let Some(e) = stack.pop() {
+        visited += 1;
         if names.get(e).is_ok_and(|n| n.0 == name) {
             out.push(e);
         }
@@ -88,11 +92,31 @@ fn find(root: Entity, name: &str, children: &Query<&Children>, names: &Query<&Sh
             stack.extend(c.iter());
         }
     }
+    use crate::anim_probe::{add, K};
+    add(K::MatSearches, 1);
+    add(K::MatVisited, visited);
+    add(K::MatMisses, (out.len() == before) as u64);
 }
 
 /// A driven shape: what it wears, what its model stores, and whether it is drawn
 /// see-through (wearing a copy of its own already).
 type DrivenShape = (&'static MeshMaterial3d<NifMaterial>, &'static StoredLook, Has<Fading>, Option<&'static nvf_assets::nif_material::MaterialOverride>);
+
+#[derive(SystemParam)]
+struct GlowTextures<'w> {
+    // GameData is installed when the game archives are mounted.
+    data: Option<Res<'w, GameData>>,
+    cache: Option<ResMut<'w, TextureCache>>,
+    images: Option<ResMut<'w, Assets<Image>>>,
+    formats: Option<Res<'w, CompressedImageFormatSupport>>,
+}
+
+impl GlowTextures<'_> {
+    fn load(&mut self, path: &str) -> Option<Handle<Image>> {
+        self.cache.as_deref_mut()?.get(path, true, self.data.as_deref()?,
+            self.images.as_deref_mut()?, self.formats.as_deref())
+    }
+}
 
 /// What posing the driven materials of an actor needs.
 #[derive(SystemParam)]
@@ -102,6 +126,7 @@ pub struct Posing<'w, 's> {
     names: Query<'w, 's, &'static ShapeName>,
     shapes: Query<'w, 's, DrivenShape>,
     materials: ResMut<'w, Assets<NifMaterial>>,
+    glow: GlowTextures<'w>,
     refs: Query<'w, 's, &'static RefVisual>,
     found: Local<'s, Vec<Entity>>,
     frame: Local<'s, u32>,
@@ -112,6 +137,13 @@ impl Posing<'_, '_> {
     /// that `am` tracks, finding newly named ones (every frame for names not found yet,
     /// now and then for all: a weapon drawn or put on since).
     fn pose(&mut self, actor: Entity, am: &mut ActorMaterials, values: &[(&str, MaterialTarget, [f32; 3], f32)], look_again: bool) {
+        {
+            use crate::anim_probe::{add, K};
+            add(K::MatPoses, 1);
+            add(K::MatLookAgain, look_again as u64);
+            add(K::MatNames, values.len() as u64);
+            add(K::MatNameBytes, values.iter().map(|(s, ..)| s.len() as u64).sum());
+        }
         for (shape, ..) in values {
             let shape = shape.to_ascii_lowercase();
             if !am.searched.contains(&shape) {
@@ -157,11 +189,11 @@ impl Posing<'_, '_> {
             // Installing it also tells the top layer to derive its cloak again.
             let handle = if fading || slot.mine.as_ref() == Some(source) {
                 if let Some(mut m) = self.materials.get_mut(source) {
-                    pose_material(&mut m, &look, write, true);
+                    pose_actor_material(&mut m, &look, stored.0.mult, write, driven, |path| self.glow.load(path));
                 }
                 source.clone()
             } else if let Some(mut m) = self.materials.get(source).cloned() {
-                pose_material(&mut m, &look, write, true);
+                pose_actor_material(&mut m, &look, stored.0.mult, write, driven, |path| self.glow.load(path));
                 let h = self.materials.add(m);
                 slot.mine = Some(h.clone());
                 h
@@ -189,7 +221,7 @@ impl Posing<'_, '_> {
 pub fn pose(mut actors: Query<(Entity, &BlendPlayer, Option<&mut ActorMaterials>)>, mut posing: Posing) {
     let look_again = posing.tick();
     for (actor, player, am) in &mut actors {
-        if am.is_none() && player.layers.iter().flatten().all(|l| l.weight <= 0.0 || l.clip.clip.materials.is_empty()) {
+        if am.is_none() && !nvf_assets::material_anim::drives_materials(player) {
             continue;
         }
         let mut values = Vec::new();
@@ -206,21 +238,136 @@ pub fn pose(mut actors: Query<(Entity, &BlendPlayer, Option<&mut ActorMaterials>
     }
 }
 
+/// Append values from a held weapon model's own idle/free material tracks (such as
+/// `shishkebab.nif`'s looping `NiTextureTransformController`s on `FlameEffectMesh`) for
+/// any `(shape, target)` not already driven by a playing actor clip [design].
+pub(crate) fn append_weapon_material_values<'a>(
+    clip: &'a nvf_assets::anim_play::Clip,
+    clock: f32,
+    out: &mut Vec<(&'a str, MaterialTarget, [f32; 3], f32)>,
+) {
+    let clip_t = nvf_assets::anim_play::cycle_time(clip.start + clock, clip.start, clip.stop, clip.cycle_type);
+    for tr in &clip.materials {
+        let t = tr.cycle.map_or(clip_t, |c| c.time(clock));
+        let Some(v) = tr.values.at(t) else { continue };
+        if out.iter().any(|(s, target, ..)| *target == tr.target && s.eq_ignore_ascii_case(&tr.shape)) {
+            continue;
+        }
+        out.push((tr.shape.as_str(), tr.target, v, 0.0));
+    }
+}
+
+/// Play the controllers of their own of worn models (armour, headgear, any part of an
+/// actor) on the shapes they drive (`OwnMaterialTracks`, put on by
+/// `nvf_assets::actor::spawn_parts`): the Valence Radii-Accentuator's ring scrolls round
+/// the head, the Tesla armours' arcs flicker (#6515). They loop on their own cycles from
+/// when the shape is drawn, as a placed model's do from load [hypothesis: as for placed
+/// objects, docs/spec-notes/nif.md §6 "Controllers outside sequences"]. Each shape is
+/// posed as an actor's clips pose theirs (its own copy of its material, fades and
+/// stealth fields kept), with the shape as its own root.
+pub fn pose_own(time: Res<Time>, mut shapes: Query<(Entity, &mut nvf_assets::actor::OwnMaterialTracks, Option<&mut ActorMaterials>)>, mut posing: Posing) {
+    let look_again = posing.tick();
+    let dt = time.delta_secs();
+    for (shape, mut own, am) in &mut shapes {
+        own.clock += dt;
+        let own = own.into_inner();
+        let mut values = Vec::new();
+        own.values(&mut values);
+        match am {
+            Some(mut am) => posing.pose(shape, &mut am, &values, look_again),
+            None if values.is_empty() => {}
+            None => {
+                let mut fresh = ActorMaterials::default();
+                posing.pose(shape, &mut fresh, &values, look_again);
+                posing.commands.entity(shape).insert(fresh);
+            }
+        }
+    }
+}
+
 /// The same for the player's rigs (the body, and the first-person arms with the weapon
-/// in hand), whose clips an `Animator` plays (`player_body.rs`).
+/// in hand), whose clips an `Animator` plays (`player_body.rs`), plus any idle/free
+/// material tracks authored on the held weapon model itself.
 pub fn pose_player(body: Option<Res<crate::player_body::PlayerBody>>, mut posing: Posing, mut kept: ResMut<PlayerRigMaterials>) {
     let Some(body) = body else { return };
     let kept = &mut kept.0;
     let look_again = posing.tick();
-    let rigs = body.animators();
-    kept.retain(|e, _| rigs.iter().any(|(r, _)| r == e));
-    for (root, animator) in rigs {
+    let rigs = body.material_rigs();
+    kept.retain(|e, _| rigs.iter().any(|r| r.root == *e));
+    for rig in rigs {
         let mut values = Vec::new();
-        animator_material_values(animator, &mut values);
-        if values.is_empty() && !kept.contains_key(&root) {
+        animator_material_values(rig.animator, &mut values);
+        if let Some((clip, clock)) = rig.weapon_materials {
+            append_weapon_material_values(clip, clock, &mut values);
+        }
+        if values.is_empty() && !kept.contains_key(&rig.root) {
             continue;
         }
-        let am = kept.entry(root).or_default();
-        posing.pose(root, am, &values, look_again);
+        let am = kept.entry(rig.root).or_default();
+        posing.pose(rig.root, am, &values, look_again);
+    }
+}
+
+#[cfg(test)]
+#[path = "actor_materials/weapon_idle_tests.rs"]
+mod weapon_idle_tests;
+
+#[cfg(test)]
+#[path = "actor_materials/worn_own_tests.rs"]
+mod worn_own_tests;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fnv_nif::anim::{Channel, ValueTrack};
+    use nvf_assets::anim_play::{BoundClip, Clip, Layer, MaterialTrack};
+    use std::sync::Arc;
+
+    #[test]
+    fn actor_emissive_clip_binds_glow_only_on_the_driven_shape() {
+        let mut app = App::new();
+        app.init_resource::<Assets<NifMaterial>>().add_systems(Update, pose);
+        let (_inputs, mut fixture) = crate::decals::bc5_fixture::inputs();
+        app.insert_resource(fixture.remove_resource::<GameData>().unwrap())
+            .init_resource::<TextureCache>()
+            .init_resource::<Assets<Image>>();
+        let mut material = NifMaterial::default();
+        material.extension.actor_clip_glow_path = Some(Arc::from("textures/old.dds"));
+        let shared = app.world_mut().resource_mut::<Assets<NifMaterial>>().add(material);
+        let root = app.world_mut().spawn(BlendPlayer::new(Vec::new(), Arc::new(Vec::new()))).id();
+        let mut spawn = |name: &str| app.world_mut().spawn((
+            MeshMaterial3d(shared.clone()), ShapeName(name.into()),
+            StoredLook(Look::stored([0.0; 3], 1.0, 1.0)), ChildOf(root),
+        )).id();
+        let lamp = spawn("lamp");
+        let body = spawn("body");
+        let track = MaterialTrack {
+            shape: "LAMP".into(), target: MaterialTarget::SelfIllum,
+            values: Arc::new(ValueTrack::Point3(Channel::Static(Some([0.5; 3])))),
+            cycle: None, priority: 0,
+        };
+        let clip = Arc::new(Clip::from_controllers(vec![track], Vec::new(), Vec::new()));
+        app.world_mut().get_mut::<BlendPlayer>(root).unwrap().layers[0] =
+            Some(Layer { clip: Arc::new(BoundClip::bind(clip, |_| None)), phase: 0.0, weight: 1.0 });
+        assert!(app.world().resource::<Assets<Image>>().is_empty());
+        app.update();
+
+        let bound = |app: &App, entity| app.world().get::<MeshMaterial3d<NifMaterial>>(entity).unwrap().0.clone();
+        let posed = bound(&app, lamp);
+        assert_ne!(posed, shared);
+        assert_eq!(bound(&app, body), shared);
+        let materials = app.world().resource::<Assets<NifMaterial>>();
+        let lit = materials.get(&posed).unwrap();
+        assert_eq!(lit.base.emissive, LinearRgba::rgb(0.5, 0.5, 0.5));
+        let images = app.world().resource::<Assets<Image>>();
+        assert_eq!(images.len(), 1);
+        assert!(images.get(lit.base.emissive_texture.as_ref().unwrap()).is_some());
+        assert!(materials.get(&shared).unwrap().base.emissive_texture.is_none());
+
+        app.world_mut().get_mut::<BlendPlayer>(root).unwrap().layers[0] = None;
+        app.update();
+        let restored = app.world().resource::<Assets<NifMaterial>>().get(&posed).unwrap();
+        assert_eq!(restored.base.emissive, LinearRgba::BLACK);
+        assert!(restored.base.emissive_texture.is_none());
     }
 }

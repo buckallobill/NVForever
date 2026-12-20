@@ -164,17 +164,36 @@ fn record_setters_read_back() {
     assert_eq!(n(&mut g, "GetAnimObjectIdle TestAnimObject"), f64::from(IDLE_A));
     q(&mut g, "SetAnimObjectIdle TestAnimObject TestRock\nSetAnimObjectIdle TestAnimObject TestIdleB");
     assert_eq!(n(&mut g, "GetAnimObjectIdle TestAnimObject"), f64::from(IDLE_B));
-    // The loading screen type's text colour [documented: the page's 255 180 53].
+    // The loading screen type's text colour [documented: the page's 255 180 53];
+    // raw unclamped f32 floats (including NaN) stored verbatim
+    // [observed: jip_09_lsct_text_rgb_clamp, w4d_25_lsct_rgb_nan_and_password_key].
     assert_eq!(n(&mut g, "let aR := GetLoadScreenTypeTextRGB TestLoadType\nSetFunctionValue aR[\"r\"] * 1000000 + aR[\"g\"] * 1000 + aR[\"b\"]"), 255_180_053.0);
     q(&mut g, "SetLoadScreenTypeTextRGB TestLoadType 59.3 181 300");
-    assert_eq!(n(&mut g, "let aR := GetLoadScreenTypeTextRGB TestLoadType\nSetFunctionValue aR[\"b\"]"), 255.0);
+    assert_eq!(n(&mut g, "let aR := GetLoadScreenTypeTextRGB TestLoadType\nSetFunctionValue aR[\"b\"]"), 300.0);
     assert!((n(&mut g, "let aR := GetLoadScreenTypeTextRGB TestLoadType\nSetFunctionValue aR[\"r\"]") - 59.3).abs() < 1e-4);
+    q(&mut g, "SetLoadScreenTypeTextRGB TestLoadType -10 100 50");
+    assert_eq!(n(&mut g, "let aR := GetLoadScreenTypeTextRGB TestLoadType\nSetFunctionValue aR[\"r\"]"), -10.0);
+    g.run_query("float fNan\nBegin Function { }\nlet fNan := Log -1.0\nSetLoadScreenTypeTextRGB TestLoadType fNan 123.5 45\nEnd\n", RunCtx::default()).unwrap();
+    assert!(n(&mut g, "let aR := GetLoadScreenTypeTextRGB TestLoadType\nSetFunctionValue aR[\"r\"]").is_nan(), "NaN must be stored verbatim");
+    assert_eq!(n(&mut g, "let aR := GetLoadScreenTypeTextRGB TestLoadType\nSetFunctionValue aR[\"g\"]"), 123.5);
+    assert_eq!(n(&mut g, "let aR := GetLoadScreenTypeTextRGB TestLoadType\nSetFunctionValue aR[\"b\"]"), 45.0);
     q(&mut g, "SetLoadScreenTexture TestLoadScreen \"interface\\loading\\b.dds\"");
     // Race, template and template flag on the base.
     q(&mut g, "SetRace TestNpcA TestRaceB");
     assert_eq!(n(&mut g, "GetRace TestNpcA"), f64::from(RACE_B));
     q(&mut g, "TestNpcRef.LNSetActorTemplate TestNpcB");
     assert_eq!(n(&mut g, "GetActorTemplate TestNpcA"), f64::from(NPC_B));
+    // GetActorTemplateFlag accepts explicit baseForm even without TPLT, and
+    // SetActorTemplateFlag accepts multi-bit masks within 0x3FF [observed: w6d2_28, w6d2p2_51].
+    assert_eq!(n(&mut g, "GetActorTemplateFlag 1 TestNpcB"), 0.0);
+    q(&mut g, "SetActorTemplateFlag 3 1 TestNpcB");
+    assert_eq!(n(&mut g, "GetActorTemplateFlag 1 TestNpcB"), 1.0);
+    assert_eq!(n(&mut g, "GetActorTemplateFlag 2 TestNpcB"), 1.0);
+    q(&mut g, "SetActorTemplateFlag 2 0 TestNpcB");
+    assert_eq!(n(&mut g, "GetActorTemplateFlag 3 TestNpcB"), 1.0, "partial mask matches any set bit");
+    q(&mut g, "SetActorTemplateFlag 3 0 TestNpcB");
+    assert_eq!(n(&mut g, "GetActorTemplateFlag 1 TestNpcB"), 0.0);
+    assert_eq!(n(&mut g, "GetActorTemplateFlag 2 TestNpcB"), 0.0);
 }
 
 #[test]
@@ -200,17 +219,22 @@ fn perk_ranks_and_entries() {
     let mut g = game(&f);
     q(&mut g, "PlayerREF.SetPerkRank TestPerk 2");
     assert_eq!(n(&mut g, "PlayerREF.GetPerkRank TestPerk"), 2.0);
-    // Cut to the perk's 3 ranks; 0 takes it away.
+    // Cut to the perk's 3 ranks; 0 and negative leave the rank unchanged
+    // [observed: lu3 perkrank, b3_lut_13_set_perk_rank_clamp].
     q(&mut g, "PlayerREF.SetPerkRank TestPerk 9");
     assert_eq!(n(&mut g, "PlayerREF.GetPerkRank TestPerk"), 3.0);
     q(&mut g, "PlayerREF.SetPerkRank TestPerk 1");
     assert_eq!(n(&mut g, "PlayerREF.GetPerkRank TestPerk"), 1.0);
-    q(&mut g, "PlayerREF.SetPerkRank TestPerk 0");
-    // 0 changes nothing [observed: lu3 perkrank].
+    q(&mut g, "PlayerREF.SetPerkRank TestPerk 0 0");
     assert_eq!(n(&mut g, "PlayerREF.GetPerkRank TestPerk"), 1.0);
-    // An NPC holds it at that rank.
+    q(&mut g, "PlayerREF.SetPerkRank TestPerk -1 0");
+    assert_eq!(n(&mut g, "PlayerREF.GetPerkRank TestPerk"), 1.0);
+    // An NPC holds it at that rank; 0 leaves it unchanged.
     q(&mut g, "TestNpcRef.SetPerkRank TestPerk 2");
     assert_eq!(n(&mut g, "TestNpcRef.HasPerk TestPerk"), 1.0);
+    q(&mut g, "TestNpcRef.SetPerkRank TestPerk 0");
+    assert_eq!(n(&mut g, "TestNpcRef.HasPerk TestPerk"), 1.0);
+    assert_eq!(g.extra.get(&FormId(NPC_REF)).and_then(|e| e.perks.get(&FormId(PERK))), Some(&2));
     // The entries, changed for the session. Both are rank 0, priority 0: the ability
     // before the entry point, as Built to Last's [observed: L5.ext rerun, #2040].
     assert_eq!(n(&mut g, "GetNthPerkEntryForm TestPerk 0"), f64::from(SPELL_A));
@@ -223,6 +247,26 @@ fn perk_ranks_and_entries() {
     assert_eq!(s(&mut g, "GetNthPerkEntryString TestPerk 1"), "Poke");
     q(&mut g, "SetNthPerkEntryString TestPerk 1 \"Prod\"");
     assert_eq!(s(&mut g, "GetNthPerkEntryString TestPerk 1"), "Prod");
+}
+
+#[test]
+fn set_perk_rank_stops_at_the_lower_session_cap() {
+    let f = fixture();
+    let mut g = game(&f);
+    let perk = FormId(PERK);
+    q(&mut g, "PlayerREF.SetPerkRank TestPerk 2");
+    assert_eq!(n(&mut g, "PlayerREF.GetPerkRank TestPerk"), 2.0);
+
+    // The request admits authored rank 3, but gain_rank uses the session cap of 2.
+    let mut session_perk = g.data.perks[&perk].clone();
+    assert_eq!(session_perk.ranks, 3);
+    session_perk.ranks = 2;
+    g.lu3.perk_edits.insert(perk, session_perk);
+
+    assert_eq!(
+        q(&mut g, "PlayerREF.SetPerkRank TestPerk 3\nSetFunctionValue (PlayerREF.GetPerkRank TestPerk)"),
+        XVal::Num(2.0),
+    );
 }
 
 #[test]
@@ -250,13 +294,142 @@ fn world_and_deprecated() {
 fn cell_events_follow_the_player() {
     let f = fixture();
     let mut g = game(&f);
-    q(&mut g, "SetEventHandler \"OnCellEnter\" (Begin Function {ref rCell}\nPlayerREF.AuxVarSetRef \"*enter\" rCell\nEnd)\nSetEventHandler \"OnCellExit\" (Begin Function {ref rCell}\nPlayerREF.AuxVarSetRef \"*exit\" rCell\nEnd)");
-    // The first frame in a cell sends nothing.
+    q(&mut g, "SetEventHandler \"OnCellEnter\" (Begin Function {ref rCell}\nPlayerREF.AuxVarSetRef \"*enter\" rCell\nPlayerREF.AuxVarSetFlt \"*entered\" ((PlayerREF.AuxVarGetFlt \"*entered\") + 1)\nEnd)\nSetEventHandler \"OnCellExit\" (Begin Function {ref rCell}\nPlayerREF.AuxVarSetRef \"*exit\" rCell\nEnd)");
+    // The first frame in a cell enters it, with no cell left (#8969) [hypothesis].
     g.world.get(FormId::PLAYER_REF).unwrap().cell = Some(FormId(ROOM));
     g.tick();
-    assert_eq!(n(&mut g, "PlayerREF.AuxVarGetRef \"*enter\""), 0.0);
+    assert_eq!(n(&mut g, "PlayerREF.AuxVarGetRef \"*enter\""), f64::from(ROOM));
+    assert_eq!(n(&mut g, "PlayerREF.AuxVarGetRef \"*exit\""), 0.0);
+    // Staying in it sends nothing again.
+    g.tick();
+    assert_eq!(n(&mut g, "PlayerREF.AuxVarGetFlt \"*entered\""), 1.0);
     g.world.get(FormId::PLAYER_REF).unwrap().cell = Some(FormId(HALL));
     g.tick();
     assert_eq!(n(&mut g, "PlayerREF.AuxVarGetRef \"*enter\""), f64::from(HALL));
     assert_eq!(n(&mut g, "PlayerREF.AuxVarGetRef \"*exit\""), f64::from(ROOM));
+}
+
+/// The co-op perks are offered at a level-up only in a co-op game: a single player game
+/// lists what the original does (`fnv_game::coop_perks`).
+#[test]
+fn the_co_op_perks_are_offered_only_in_a_co_op_game() {
+    let mut f = fixture();
+    fnv_game::coop_perks::add(&mut f.data);
+    let mut g = game(&f);
+    let coop = [fnv_game::coop_perks::HEALING_HANDS, fnv_game::coop_perks::QUACK_SURGEON];
+    let sheet = fnv_game::levelup::PerkSheet::of_player(&mut g, 10);
+    assert!(sheet.perks.contains(&FormId(PERK)), "the plugin's perk is offered");
+    assert!(coop.iter().all(|p| !sheet.perks.contains(p)), "no co-op perk out of a session");
+    g.coop_session = true;
+    let sheet = fnv_game::levelup::PerkSheet::of_player(&mut g, 10);
+    assert!(coop.iter().all(|p| sheet.perks.contains(p)), "both in a session");
+}
+
+/// Session `SetPerkLevel`, `SetPerkFlag` (0 trait, 1 playable, 2 hidden), and
+/// `LNSetIsPlayable` on PERK forms must reach `PerkSheet::of_player`, `TraitSheet::of_player`,
+/// `chargen::requirement_line`, ITR `GetPerkEligibility`, `GetAllPerks`, and
+/// `revision::keeps_perk`, reset on fresh-run restore, and survive same-run `put_session`
+/// (#2272).
+#[test]
+fn perk_level_and_flag_overrides_reach_consumers_and_session() {
+    let f = fixture();
+    let mut g = game(&f);
+
+    // 1. Baseline defaults + non-PERK / out-of-range flag guards.
+    assert_eq!(n(&mut g, "GetPerkLevel TestPerk"), 1.0);
+    assert_eq!(n(&mut g, "GetPerkFlag TestPerk 0"), 0.0);
+    assert_eq!(n(&mut g, "GetPerkFlag TestPerk 1"), 1.0);
+    assert_eq!(n(&mut g, "GetPerkFlag TestPerk 2"), 0.0);
+    assert_eq!(n(&mut g, "IsTrait TestPerk"), 0.0);
+    assert_eq!(n(&mut g, "LNIsPlayable TestPerk"), 1.0);
+    assert!(fnv_game::levelup::PerkSheet::of_player(&mut g, 1).can_take(FormId(PERK)));
+    assert!(!fnv_game::chargen::TraitSheet::of_player(&g).traits.contains(&FormId(PERK)));
+    assert_eq!(fnv_game::chargen::requirement_line(&g, FormId(PERK)), "--");
+
+    q(&mut g, "SetPerkLevel TestJunk 8\nSetPerkFlag TestJunk 1 1\nSetPerkFlag TestPerk 3 1");
+    assert_eq!(n(&mut g, "GetPerkLevel TestJunk"), 0.0, "non-PERK form must stay 0");
+    assert_eq!(n(&mut g, "GetPerkFlag TestJunk 1"), 0.0, "non-PERK flag must stay 0");
+    assert_eq!(n(&mut g, "GetPerkFlag TestPerk 3"), 0.0, "out-of-range flag ID must stay 0");
+
+    // 2. SetPerkLevel reaches PerkSheet, requirement_line, and ITR GetPerkEligibility.
+    q(&mut g, "SetPerkLevel TestPerk 6");
+    assert_eq!(n(&mut g, "GetPerkLevel TestPerk"), 6.0);
+    assert_eq!(fnv_game::chargen::requirement_line(&g, FormId(PERK)), "Level 6--");
+    let sheet4 = fnv_game::levelup::PerkSheet::of_player(&mut g, 4);
+    assert!(sheet4.perks.contains(&FormId(PERK)));
+    assert!(!sheet4.can_take(FormId(PERK)), "level 4 player must see level-6 perk as faint");
+    let sheet6 = fnv_game::levelup::PerkSheet::of_player(&mut g, 6);
+    assert!(sheet6.can_take(FormId(PERK)), "level 6 player must be able to take level-6 perk");
+    g.player.level = Some(4);
+    assert_eq!(n(&mut g, "let aR := GetPerkEligibility TestPerk\nSetFunctionValue (aR[\"eligible\"])"), 0.0);
+    g.player.level = Some(6);
+    assert_eq!(n(&mut g, "let aR := GetPerkEligibility TestPerk\nSetFunctionValue (aR[\"eligible\"])"), 1.0);
+    // Min level 0 hides a perk from level-up offering (challenge-reward gate).
+    q(&mut g, "SetPerkLevel TestPerk 0");
+    assert!(!fnv_game::levelup::PerkSheet::of_player(&mut g, 10).perks.contains(&FormId(PERK)));
+    q(&mut g, "SetPerkLevel TestPerk 6");
+
+    // 3. Playable flag via LNSetIsPlayable & SetPerkFlag 1 reaches PerkSheet.
+    q(&mut g, "LNSetIsPlayable 0 TestPerk");
+    assert_eq!(n(&mut g, "LNIsPlayable TestPerk"), 0.0);
+    assert_eq!(n(&mut g, "GetPerkFlag TestPerk 1"), 0.0);
+    assert!(!fnv_game::levelup::PerkSheet::of_player(&mut g, 6).perks.contains(&FormId(PERK)));
+    q(&mut g, "SetPerkFlag TestPerk 1 1");
+    assert_eq!(n(&mut g, "LNIsPlayable TestPerk"), 1.0);
+    assert!(fnv_game::levelup::PerkSheet::of_player(&mut g, 6).can_take(FormId(PERK)));
+
+    // 4. Hidden flag (SetPerkFlag 2) reaches PerkSheet and GetAllPerks hidden filter.
+    q(&mut g, "SetPerkFlag TestPerk 2 1");
+    assert!(!fnv_game::levelup::PerkSheet::of_player(&mut g, 6).perks.contains(&FormId(PERK)));
+    q(&mut g, "PlayerREF.SetPerkRank TestPerk 1");
+    // Empty GetAllPerks returns Ar_Null (Ar_Size == -1).
+    assert_eq!(n(&mut g, "let aR := PlayerREF.GetAllPerks 0 0\nSetFunctionValue (Ar_Size aR)"), -1.0);
+    assert_eq!(n(&mut g, "let aR := PlayerREF.GetAllPerks 0 1\nSetFunctionValue (Ar_Size aR)"), 1.0);
+    q(&mut g, "SetPerkFlag TestPerk 2 0");
+    assert_eq!(n(&mut g, "let aR := PlayerREF.GetAllPerks 0 0\nSetFunctionValue (Ar_Size aR)"), 1.0);
+
+    // 5. Trait flag (SetPerkFlag 0) reaches IsTrait, TraitSheet, PerkSheet, and revision::keeps_perk (which keeps traits
+    // too, #6551).
+    let rev_ctx = fnv_game::functions::Ctx {
+        unit: fnv_game::revision::REVISION_UNIT.into(),
+        opcode: 0x11C5,
+        on: Some(FormId::PLAYER_REF),
+        self_ref: None,
+        action_ref: None,
+        quest: None,
+        inst: None,
+        in_condition: false,
+    };
+    assert!(fnv_game::revision::keeps_perk(&g, &rev_ctx, FormId::PLAYER_REF, FormId(PERK)), "non-trait perk is kept by revision");
+    q(&mut g, "SetPerkFlag TestPerk 0 1");
+    assert_eq!(n(&mut g, "IsTrait TestPerk"), 1.0);
+    assert!(fnv_game::revision::keeps_perk(&g, &rev_ctx, FormId::PLAYER_REF, FormId(PERK)), "trait perk is kept by revision too (#6551)");
+    assert!(fnv_game::chargen::TraitSheet::of_player(&g).traits.contains(&FormId(PERK)));
+    g.player.perks.remove(&FormId(PERK));
+    assert!(!fnv_game::levelup::PerkSheet::of_player(&mut g, 6).perks.contains(&FormId(PERK)));
+
+    // 6a. Fresh-run restore (without Session transfer) resets session-only overrides to authored PERK DATA.
+    q(&mut g, "SetPerkLevel TestPerk 8");
+    let snap: fnv_game::game::GameSnapshot = serde_json::from_str(&serde_json::to_string(&g.checked_snapshot().unwrap()).unwrap()).unwrap();
+    let fresh_world = World::restore(&f.forms, &f.refs, &snap.sim).unwrap();
+    let mut fresh = Game::restore(&f.data, fresh_world, GameConfig::default(), &snap).unwrap();
+    assert_eq!(n(&mut fresh, "GetPerkLevel TestPerk"), 1.0);
+    assert_eq!(n(&mut fresh, "GetPerkFlag TestPerk 0"), 0.0);
+    assert_eq!(n(&mut fresh, "IsTrait TestPerk"), 0.0);
+    assert!(!fnv_game::chargen::TraitSheet::of_player(&fresh).traits.contains(&FormId(PERK)));
+    assert!(fnv_game::levelup::PerkSheet::of_player(&mut fresh, 1).can_take(FormId(PERK)));
+
+    // 6b. Same-run restore with put_session preserves SetPerkLevel / SetPerkFlag overrides across load.
+    let session = g.take_session();
+    let world_session = g.world.take_session();
+    let mut same_world = World::restore(&f.forms, &f.refs, &snap.sim).unwrap();
+    same_world.put_session(world_session);
+    let mut same_run = Game::restore(&f.data, same_world, GameConfig::default(), &snap).unwrap();
+    same_run.put_session(session);
+    assert_eq!(n(&mut same_run, "GetPerkLevel TestPerk"), 8.0);
+    assert_eq!(n(&mut same_run, "GetPerkFlag TestPerk 0"), 1.0);
+    assert_eq!(n(&mut same_run, "IsTrait TestPerk"), 1.0);
+    assert_eq!(fnv_game::chargen::requirement_line(&same_run, FormId(PERK)), "Level 8--");
+    assert!(fnv_game::chargen::TraitSheet::of_player(&same_run).traits.contains(&FormId(PERK)));
+    assert!(!fnv_game::levelup::PerkSheet::of_player(&mut same_run, 10).perks.contains(&FormId(PERK)));
 }

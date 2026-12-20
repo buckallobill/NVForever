@@ -1,0 +1,85 @@
+{
+  "format": "fnv.capture.steps/1",
+  "name": "t108_pa_on",
+  "title": "Power Armor Training on from the same isolated baseline save",
+  "start": "In the isolated game copy, load the synthetic baseline save from off-a.steps.json.",
+  "steps": [
+    {
+      "field": "dismiss_1",
+      "label": "dismiss_1",
+      "query": "int iMenu\nBegin Function {}\nlet iMenu := GetActiveMenuMode\nif iMenu != 0\n  CloseActiveMenu\n  con_CloseAllMenus\nendif\nSetFunctionValue iMenu\nEnd"
+    },
+    {
+      "frames": 12
+    },
+    {
+      "field": "dismiss_2",
+      "label": "dismiss_2",
+      "query": "int iMenu\nBegin Function {}\nlet iMenu := GetActiveMenuMode\nif iMenu != 0\n  CloseActiveMenu\n  con_CloseAllMenus\nendif\nSetFunctionValue iMenu\nEnd"
+    },
+    {
+      "frames": 12
+    },
+    {
+      "field": "dismiss_3",
+      "label": "dismiss_3",
+      "query": "int iMenu\nBegin Function {}\nlet iMenu := GetActiveMenuMode\nif iMenu != 0\n  CloseActiveMenu\n  con_CloseAllMenus\nendif\nSetFunctionValue iMenu\nEnd"
+    },
+    {
+      "frames": 12
+    },
+    {
+      "field": "dismiss_4",
+      "label": "dismiss_4",
+      "query": "int iMenu\nBegin Function {}\nlet iMenu := GetActiveMenuMode\nif iMenu != 0\n  CloseActiveMenu\n  con_CloseAllMenus\nendif\nSetFunctionValue iMenu\nEnd"
+    },
+    {
+      "frames": 12
+    },
+    {
+      "field": "dismiss_5",
+      "label": "dismiss_5",
+      "query": "int iMenu\nBegin Function {}\nlet iMenu := GetActiveMenuMode\nif iMenu != 0\n  CloseActiveMenu\n  con_CloseAllMenus\nendif\nSetFunctionValue iMenu\nEnd"
+    },
+    {
+      "frames": 12
+    },
+    {
+      "field": "dismiss_6",
+      "label": "dismiss_6",
+      "query": "int iMenu\nBegin Function {}\nlet iMenu := GetActiveMenuMode\nif iMenu != 0\n  CloseActiveMenu\n  con_CloseAllMenus\nendif\nSetFunctionValue iMenu\nEnd"
+    },
+    {
+      "frames": 12
+    },
+    {
+      "field": "dismiss_7",
+      "label": "dismiss_7",
+      "query": "int iMenu\nBegin Function {}\nlet iMenu := GetActiveMenuMode\nif iMenu != 0\n  CloseActiveMenu\n  con_CloseAllMenus\nendif\nSetFunctionValue iMenu\nEnd"
+    },
+    {
+      "frames": 12
+    },
+    {
+      "field": "dismiss_8",
+      "label": "dismiss_8",
+      "query": "int iMenu\nBegin Function {}\nlet iMenu := GetActiveMenuMode\nif iMenu != 0\n  CloseActiveMenu\n  con_CloseAllMenus\nendif\nSetFunctionValue iMenu\nEnd"
+    },
+    {
+      "frames": 12
+    },
+    {
+      "field": "toggle_readback",
+      "label": "toggle_readback",
+      "query": "int iTraining\nstring_var sOut\nBegin Function {}\nSetPCCanUsePowerArmor 1\nlet iTraining := GetPCCanUsePowerArmor\nlet sOut := sv_Construct \"T108_PA|on|can_use=%g\" iTraining\nPrintToConsole \"%z\" sOut\nSetFunctionValue sOut\nsv_Destruct sOut\nEnd"
+    },
+    {
+      "field": "save_once",
+      "label": "save_once",
+      "query": "int iMenu\nBegin Function {}\nlet iMenu := GetActiveMenuMode\nif iMenu == 0\n  con_Save fosprobe_pa_on\nendif\nSetFunctionValue iMenu\nEnd"
+    },
+    {
+      "frames": 240
+    }
+  ]
+}

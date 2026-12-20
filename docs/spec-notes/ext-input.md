@@ -52,7 +52,8 @@ onto scancodes for D6; the mapping is D6's design, not a parity question.
 
 **IsKeyPressed** `IsKeyPressed scanCode[, ignoreStatus]`: 1 while that key is held. With
 `ignoreStatus` 2 it also counts a key disabled by DisableKey or DisableControl
-(xNVSE 6.4.5) [documented: IsKeyPressed; GetKeyPress notes].
+(xNVSE 6.4.5) [documented: IsKeyPressed; GetKeyPress notes]. NVForever tests bit 2, so
+any value with that bit set (6, for instance) also counts disabled keys [hypothesis].
 
 **IsControlPressed** `IsControlPressed controlCode[, ignoreStatus]`: 1 while the key or
 mouse button bound to that control is held; with 2, even when disabled (the argument
@@ -62,7 +63,7 @@ button layout [documented: IsControlPressed].
 **GetControl** `GetControl controlCode[, controlType]`: the code bound to a control.
 `controlType` (xNVSE 6.4.6): 0 keyboard scancode (default), 1 mouse scancode, 2
 DirectInput joystick (partly supported), 3 controller button code [documented:
-GetControl]. An unbound control: open.
+GetControl]. Unbound controls and out-of-range/unsupported `controlType` values (such as type `2` on control 27) return `-1` [observed: Fallout: New Vegas 1.4.0.525 (040020D0) + xNVSE 6.4.9, 2026-11-25, `GSDocMitchellHouse` (`0x00103DF9`), 10 official base masters, isolated staging copy, read-only, `w6d13_15_getcontrol_and_getaltcontrol_full_range_and_oob` (`tools/capture/nvse/catalogs/wave6d13_ui_controls_camera_anim.json`): `c0(17,-1,-1)|c4(-1,256,0)|c6(-1,257,1)|c13(33,258,2)|c27(44,t2=-1)|oob(-1,-1,-1,-1)`; no DLL or source consulted].
 
 **GetAltControl** `GetAltControl controlCode`: the mouse button bound to a control
 [documented: GetAltControl]. Unbound: open.
@@ -83,11 +84,30 @@ or DisableControl [documented: IsKeyDisabled, `FOSE.xml`].
 
 **DisableControl** `DisableControl controlCode` (dc) disables whatever key and mouse
 button are bound to a control; **EnableControl** (ec) restores it; with JIP they also
-cover a controller [documented: DisableControl; EnableControl].
+cover a controller [documented: DisableControl; EnableControl]. **IsControlDisabled**
+reads `1` both after `DisableControl c` and after `DisableKey` on a key bound to control
+`c`, returning `0` after `EnableKey` and for out-of-range control codes [observed: Fallout:
+New Vegas 1.4.0.525 (040020D0) + xNVSE 6.4.9, 2026-11-25, `GSDocMitchellHouse`
+(`0x00103DF9`), 10 official base masters, isolated staging copy, read-only,
+`w6d13_16_disable_enable_control_vs_key_cross_interaction`
+(`tools/capture/nvse/catalogs/wave6d13_ui_controls_camera_anim.json`):
+`k0=17|init(0,0)|disC(cd=1,kd=1,dk=1)|enC(0,0)|disK(kd=1,cd=1,dk=1)|enK=0|oob(0,0,0,0)`;
+no DLL or source consulted].
+
+On a controller [#8723]: DisableControl closes the control's controller binding too (the
+JIP sentence above), and DisableButton (§3a) every control whose binding uses a button it
+names; DisableKey closes only the keyboard key it names [hypothesis: the page names a
+scancode only; observer check 8723-disabled-activate-on-a-controller]. A controller press
+that began while its control was closed stays closed until the button is let go, even when
+the script enables it before the release [design, #8723].
 
 **TapKey** `TapKey scanCode` (tk): fakes a press of that key **for one frame**
 [documented: TapKey]. **TapControl** `TapControl controlCode` (tc): taps whatever is bound
 to the control, e.g. `TapControl 13` to switch the camera [documented: TapControl].
+A tap of a key or mouse button the player is holding is no press of its own: its frame
+ending leaves the player's hold down until the real release, and a real press during the
+tap's frame outlives the tap the same way [design, #7548; the pages say nothing of the
+overlap]. Whether the original lets go of the hold there is open (to observe).
 
 Open (to observe): whether a disabled key still reaches scripts that do not pass
 `ignoreStatus` (presumably not, given the flag); whether DisableKey/DisableControl last
@@ -123,7 +143,13 @@ bits sum to 63487, the "every button" value of the DisableButton page, so the ta
 that page agree [documented: both; the arithmetic is ours]. Trigger codes for the
 Hold/Release/Disable/Enable/IsTrigger functions: **0 left trigger, 1 right trigger**
 [documented: DisableTrigger, "XBox Controller Trigger Codes", pasted by the owner from
-geckwiki.com, 2026-10-25], the same numbers TapTrigger uses.
+geckwiki.com, 2026-10-25], the same numbers TapTrigger uses. Before `SetDeadZoneLS`/`RS`
+is called, `GetDeadZoneLS` defaults to `0.24` and `GetDeadZoneRS` defaults to `0.27`
+[observed: Fallout: New Vegas 1.4.0.525 (040020D0) + xNVSE 6.4.9 + JIP LN 57.30,
+2026-11-25, `GSDocMitchellHouse` (`0x00103DF9`), 10 official base masters, isolated
+staging copy, read-only, `w6d13_22_gamepad_controller_buttons_triggers_sticks_deadzones`
+(`tools/capture/nvse/catalogs/wave6d13_ui_controls_camera_anim.json`):
+`dz(0.24->0.35,0.27->0.40)`; no DLL or source consulted].
 
 ## 4. Session tests
 
@@ -131,6 +157,17 @@ geckwiki.com, 2026-10-25], the same numbers TapTrigger uses.
 after each load, and once per script per session, with the CenterOnCell and
 "second call in the same script" rules there [documented: GetGameLoaded;
 GetGameRestarted].
+
+## 4a. `IsControl` bitmask
+
+**IsControl** returns a bitmask: `1` for a game-bound key/button, `2` for a custom
+control set via `SetIsControl`, and `3` (`1 | 2`) when a bound key is also marked as a
+custom control [observed: Fallout: New Vegas 1.4.0.525 (040020D0) + xNVSE 6.4.9,
+2026-11-25, `GSDocMitchellHouse` (`0x00103DF9`), 10 official base masters, isolated
+staging copy, read-only, `w6d13_20_iscontrol_setiscontrol_custom_vs_bound_precedence`
+(`tools/capture/nvse/catalogs/wave6d13_ui_controls_camera_anim.json`):
+`unb(0,set=0->2,clr=0->0)|bnd(1,set=0->3,clr=0->1)|m256=1|oob(0,0)`; no DLL or source
+consulted].
 
 ## 5. Open (to observe), collected
 
@@ -153,6 +190,12 @@ a sample list]:
 156 Num Enter; 157 Right Control; 181 Num /; 184 Right Alt; 199 Home; 200 Up Arrow;
 201 Page Up; 203 Left Arrow; 205 Right Arrow; 207 End; 208 Down Arrow; 209 Page Down;
 210 Insert; 211 Delete.
+
+[documented: Microsoft DirectInput dinput.h] Page Up is DIK_PRIOR (0xC9) and
+Page Down is DIK_NEXT (0xD1), matching decimal 201 and 209 in
+[GECK DirectX Scancodes](https://geckwiki.com/index.php?title=DirectX_Scancodes).
+[design, #5508] Add both to the shared keyboard mapping so the script input snapshot
+publishes them for key queries and key-event handlers.
 
 Mouse (above the keyboard range): 256 left button; 257 right button; 258 middle/wheel
 button; 259-263 buttons 3-7; 264 wheel up; 265 wheel down.

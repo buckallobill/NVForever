@@ -159,6 +159,11 @@ def _frame(f, previous):
     require(value is None or uint(value), "invalid frame duration")
     require(f["duration_reason"] == ("no_previous_time_update" if value is None else None), "invalid duration reason")
     require(value is not None or previous is None and f["main_frame"] == 0, "null duration after first update")
+    if "codemod_ns" in f:
+        times = f["codemod_ns"]
+        require(isinstance(times, dict) and 0 < len(times) <= 256, "invalid code-mod timing count")
+        require(all(re.fullmatch(r"[a-z0-9-]{3,40}", mod) and uint(ns) for mod, ns in times.items()),
+                "invalid code-mod timing")
     markers = f["markers"]
     require(isinstance(markers, list) and len(markers) <= 8, "invalid marker count")
     for m in markers:
@@ -201,14 +206,21 @@ def validate(path):
             result["sha256"] = hashlib.file_digest(source, "sha256").hexdigest()
         records = []
         with path.open("rb") as source:
-            while raw := source.readline(16 * 1024 + 1):
-                require(len(raw) <= 16 * 1024, "line exceeds 16 KiB")
+            while raw := source.readline(24 * 1024 + 1):
+                require(len(raw) <= 24 * 1024, "line exceeds 24 KiB")
                 if not raw.endswith(b"\n"):
                     return {**result, "outcome": "truncated", "reasons": ["partial final line"]}, frames
                 record = _json(raw.decode("utf-8"))
                 require(isinstance(record, dict), "record must be an object")
                 require(record.get("type") in ("header", "frame", "diagnostic", "trailer"), "unsupported record type")
-                require(record["type"] not in ("frame", "diagnostic") or len(raw) - 1 <= 8192, "payload exceeds 8 KiB")
+                if record["type"] == "frame" and "codemod_ns" in record:
+                    base = {key: value for key, value in record.items() if key != "codemod_ns"}
+                    base_bytes = json.dumps(base, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+                    require(len(base_bytes) <= 8192, "base frame exceeds 8 KiB")
+                elif record["type"] in ("frame", "diagnostic"):
+                    require(len(raw) - 1 <= 8192, "payload exceeds 8 KiB")
+                else:
+                    require(len(raw) <= 16 * 1024, "line exceeds 16 KiB")
                 records.append(record)
         require(records and records[0]["type"] == "header", "missing first header")
         require(sum(r["type"] == "header" for r in records) == 1, "duplicate header")

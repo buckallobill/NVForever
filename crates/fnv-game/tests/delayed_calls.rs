@@ -87,6 +87,11 @@ fn fixture() -> Fixture {
             "HitPerSecs",
             "scn HitPerSecs\nint bonus\nBegin Function {bonus}\n  set PerSecsHits to PerSecsHits + bonus\nEnd\n",
         ),
+        udf_rec(
+            0xB09,
+            "MakeFrameLambdas",
+            "scn MakeFrameLambdas\nint iter\nint acc\nstring_var sTag\narray_var aVals\nref fnBump\nref fnRead\nBegin Function {iter}\n  let acc := iter\n  let sTag := \"iter\"\n  let aVals := Ar_List iter\n  let fnBump := (begin function {}\n    let acc += Ar_Size aVals\n  end)\n  let fnRead := ({} => acc)\n  Call fnBump\n  set Mode0Hits to Call fnRead\n  set Mode1Hits to Call ({int v} => v + acc) 1\n  CallWhile (begin function {}\n    if sv_Length sTag > 0\n      set WhileCalls to WhileCalls + 1\n    endif\n    let acc := 0\n  end) ({} => acc > 0) 4\nEnd\n",
+        ),
     ]
     .concat();
 
@@ -299,9 +304,191 @@ fn call_after_frames_call_for_seconds_and_call_while_per_seconds_respect_pause()
 }
 
 #[test]
-fn stewie_plugin_version_stays_at_941_gate() {
+fn stewie_plugin_version_stays_at_970_gate() {
     let f = fixture();
     let mut g = new_game(&f);
     run(&mut g, r#"set StewieVer to GetPluginVersion "lStewieAl's Tweaks""#);
-    assert_eq!(glob(&g, G_STEWIE_VER), 941.0);
+    assert_eq!(glob(&g, G_STEWIE_VER), 975.0);
+}
+
+#[test]
+fn call_while_sibling_lambdas_share_captured_locals() {
+    let f = fixture();
+    let mut g = new_game(&f);
+    // Stateless script (script runner / result script) creates two sibling lambdas in
+    // CallWhile that both read/mutate a shared local countdown `countdown`, then
+    // schedules a nested CallAfterSeconds 0 lambda on the final iteration.
+    run(
+        &mut g,
+        r#"
+        int countdown = 4
+        SetEventHandlerAlt "TestDone" (begin function {}
+            set Mode2Hits to Mode2Hits + 1
+        end)
+        CallWhile (begin function {}
+            set WhileCalls to WhileCalls + 1
+            if countdown <= 1
+                set Mode0Hits to Mode0Hits + 1
+                CallAfterSeconds 0 ({} => DispatchEventAlt "TestDone")
+            endif
+        end) ({} => countdown > 0 && (countdown -= 1)) 4
+        "#,
+    );
+    // Tick 1: countdown 4->3 (truthy), body runs (WhileCalls=1, countdown<=1 false)
+    g.tick();
+    assert_eq!(glob(&g, G_WHILE_CALLS), 1.0);
+    assert_eq!(glob(&g, G_MODE0), 0.0);
+    assert_eq!(glob(&g, G_MODE2), 0.0);
+    // Tick 2: countdown 3->2 (truthy), body runs (WhileCalls=2, countdown<=1 false)
+    g.tick();
+    assert_eq!(glob(&g, G_WHILE_CALLS), 2.0);
+    assert_eq!(glob(&g, G_MODE0), 0.0);
+    // Tick 3: countdown 2->1 (truthy), body sees shared countdown==1 -> queues CallAfterSeconds 0
+    g.tick();
+    assert_eq!(glob(&g, G_WHILE_CALLS), 3.0);
+    assert_eq!(glob(&g, G_MODE0), 1.0, "body lambda saw condition lambda's countdown mutation");
+    assert_eq!(glob(&g, G_MODE2), 0.0, "CallAfterSeconds 0 fires next frame");
+    // Tick 4: countdown 1->0 (falsy, CallWhile drops) AND CallAfterSeconds 0 dispatches TestDone
+    g.tick();
+    assert_eq!(glob(&g, G_WHILE_CALLS), 3.0);
+    assert_eq!(glob(&g, G_MODE0), 1.0);
+    assert_eq!(glob(&g, G_MODE2), 1.0, "nested CallAfterSeconds 0 dispatched event");
+}
+
+#[test]
+fn recursive_lambda_preserves_outer_param_while_sharing_outer_capture() {
+    let f = fixture();
+    let mut g = new_game(&f);
+    // Recursive lambda with parameter `iN` and shared outer capture `iSum`:
+    // inner calls must not clobber the outer frame's `iN`, while mutations to
+    // the captured outer `iSum` remain visible across all frames.
+    run(
+        &mut g,
+        r#"
+        int iSum
+        ref rRec
+        let iSum := 0
+        let rRec := (begin function {int iN}
+            let iSum += 1
+            if iN > 1
+                Call rRec (iN - 1)
+            endif
+            ; If the recursive call clobbered `iN`, this adds the wrong value.
+            set Mode0Hits to Mode0Hits + iN
+        end)
+        Call rRec 3
+        set Mode1Hits to iSum
+        "#,
+    );
+    // Expected: iN values after recursion unwind are 1 + 2 + 3 = 6; shared iSum = 3.
+    assert_eq!(glob(&g, G_MODE0), 6.0, "outer frame parameter preserved across recursion");
+    assert_eq!(glob(&g, G_MODE1), 3.0, "captured outer variable stayed shared across recursion");
+}
+
+#[test]
+fn deferred_inner_lambda_reads_outer_lambda_bound_parameter_after_return() {
+    let f = fixture();
+    let mut g = new_game(&f);
+    // An outer lambda binds parameter `iCode` and schedules a deferred inner lambda
+    // (`CallWhile` / `CallAfterSeconds`) that reads `iCode` on subsequent ticks after
+    // the outer lambda has already returned.
+    run(
+        &mut g,
+        r#"
+        int iTicks = 2
+        ref fnSchedule
+        ref fnReturned
+        let fnSchedule := (begin function {int iCode}
+            CallWhile (begin function {}
+                set Mode0Hits to Mode0Hits + iCode
+                let iTicks -= 1
+            end) ({} => iTicks > 0 && iCode == 205) 1
+            SetFunctionValue ({} => iCode)
+        end)
+        let fnReturned := Call fnSchedule 205
+        set Mode1Hits to Call fnReturned
+        "#,
+    );
+    // Returned closure immediately sees the bound `iCode` after `fnSchedule` returned.
+    assert_eq!(glob(&g, G_MODE1), 205.0, "returned closure must read outer lambda parameter after return");
+    // Deferred CallWhile runs across ticks and continues to read `iCode == 205`.
+    g.tick();
+    assert_eq!(glob(&g, G_MODE0), 205.0, "first CallWhile tick saw bound outer parameter");
+    g.tick();
+    assert_eq!(glob(&g, G_MODE0), 410.0, "second CallWhile tick saw bound outer parameter");
+    g.tick();
+    assert_eq!(glob(&g, G_MODE0), 410.0, "CallWhile stopped once shared iTicks reached 0");
+}
+
+#[test]
+fn repeated_lambda_creation_reclaims_and_bounds_capture_slots() {
+    let f = fixture();
+    let mut g = new_game(&f);
+
+    // Run a lambda-creating UDF 500 times (re-making sibling lambdas, running an
+    // Ar_Map temporary lambda, and scheduling a CallWhile with temporary lambdas).
+    for i in 1..=500 {
+        g.run_function(
+            &fnv_script::vm::XVal::Ref(0xB09),
+            None,
+            vec![fnv_script::vm::XVal::Num(f64::from(i))],
+            None,
+            RunCtx::default(),
+        )
+        .unwrap();
+        // Tick once so the CallWhile body runs once (setting acc := 0), then once more to drop it.
+        g.tick();
+        g.tick();
+        assert_eq!(glob(&g, G_MODE0), (i + 1) as f32);
+        assert_eq!(glob(&g, G_MODE1), (i + 2) as f32);
+    }
+    assert_eq!(glob(&g, G_WHILE_CALLS), 500.0);
+
+    let (allocated, live) = g.lambda_capture_stats();
+    assert!(
+        allocated <= 4 && live <= 4,
+        "lambda_captures must stay strictly bounded after 500 iterations, got allocated={allocated}, live={live}"
+    );
+    assert!(
+        g.ext.strings.len() <= 4 && g.ext.arrays.len() <= 4,
+        "promoted string_var and array_var locals must be freed on capture reclaim, got strings={}, arrays={}",
+        g.ext.strings.len(),
+        g.ext.arrays.len(),
+    );
+
+    // Save/load round-trip preserves determinism and keeps capture slots bounded post-load.
+    let snap = g.snapshot();
+    let mut restored = Game::restore(
+        &f.data,
+        World::new(&f.forms, &f.refs, SimConfig::default()),
+        GameConfig { strict: true, frame_seconds: 0.02, ..Default::default() },
+        &snap,
+    )
+    .unwrap();
+    assert_eq!(restored.lambda_capture_stats(), (0, 0));
+
+    for i in 1..=20 {
+        restored
+            .run_function(
+                &fnv_script::vm::XVal::Ref(0xB09),
+                None,
+                vec![fnv_script::vm::XVal::Num(f64::from(i))],
+                None,
+                RunCtx::default(),
+            )
+            .unwrap();
+        restored.tick();
+        restored.tick();
+    }
+    let (post_alloc, post_live) = restored.lambda_capture_stats();
+    assert!(
+        post_alloc <= 4 && post_live <= 4,
+        "post-load lambda_captures must stay strictly bounded, got allocated={post_alloc}, live={post_live}"
+    );
+    assert!(
+        restored.ext.strings.len() <= 4 && restored.ext.arrays.len() <= 4,
+        "post-load string_var and array_var tables must stay bounded, got strings={}, arrays={}",
+        restored.ext.strings.len(),
+        restored.ext.arrays.len(),
+    );
 }

@@ -15,7 +15,7 @@
 //!   the clock behind the screen is stopped, so they run on real time.
 
 use crate::hud_breath::{place_in, quad, shape_texture, spawn_pieces, to_root, MeterModel, Piece};
-use crate::interface::{amber, bc_supported, face, file_name, plain_font, set_line, u, Face, Pictures, FONT_FILES};
+use crate::interface::{amber, bc_supported, file_name, plain_font, set_line, u, Face, Pictures, FONT_FILES};
 use crate::tiles::draw::{line_pitch, text_lines};
 use crate::tiles::layout::Alignment;
 use bevy::image::CompressedImageFormatSupport;
@@ -122,7 +122,11 @@ pub fn tip_lines(font: &Font, text: &str, style: &TipStyle, window: Vec2) -> Vec
 pub struct Tip {
     pub text: String,
     pub style: TipStyle,
-    pub drawn_for: Option<Vec2>,
+    /// The window's logical size and scale factor, and the CJK font's revision, the tip was
+    /// drawn for: a scale change alone (a new run's window moving to a 150% display) leaves
+    /// the sharp letters' text measured at the old scale, so it is drawn again then too
+    /// [design].
+    pub drawn_for: Option<(Vec3, u32)>,
 }
 
 /// What the screens read once and keep: the emblem, its textures, the band and the font.
@@ -132,6 +136,8 @@ pub struct Look {
     emblem: Option<Option<Arc<Emblem>>>,
     pictures: Pictures,
     faces: HashMap<u8, Arc<Face>>,
+    /// The letters the faces were made with (`crate::vector_font::letters`).
+    letters: u32,
 }
 
 impl Look {
@@ -155,8 +161,8 @@ impl Look {
     }
 }
 
-/// Draw each tip for the window, again when its size changes: how the text wraps follows
-/// the window's shape. In the frame the screen comes up too (`crate::loading`'s chain).
+/// Draw each tip for the window, then reflow after a resize or a font fallback change.
+/// In the frame the screen comes up too (`crate::loading`'s chain).
 pub fn fit_tip(
     mut commands: Commands,
     windows: Query<&Window, With<PrimaryWindow>>,
@@ -171,18 +177,23 @@ pub fn fit_tip(
     let Ok(window) = windows.single() else { return };
     let Some(mut images) = images else { return };
     let size = Vec2::new(window.width(), window.height());
+    let layout = (size.extend(window.scale_factor()), crate::cjk_font::revision());
     let bc = bc_supported(formats.as_deref());
     let data = data.as_deref();
     let look = &mut *look;
+    if look.letters != crate::vector_font::letters() {
+        look.faces.clear();
+        look.letters = crate::vector_font::letters();
+    }
     for (entity, mut tip) in &mut tips {
-        if tip.drawn_for == Some(size) {
+        if tip.drawn_for == Some(layout) {
             continue;
         }
-        tip.drawn_for = Some(size);
+        tip.drawn_for = Some(layout);
         let number = font_number(&tip.style);
         let font = look.faces.entry(number).or_insert_with(|| {
             // The stand-in's size and advance are about those of the game's font 6.
-            Arc::new(face(FONT_FILES[usize::from(number) - 1], plain_font(34.0, 17.0), data, &mut images, bc))
+            Arc::new(crate::interface::screen_face(FONT_FILES[usize::from(number) - 1], plain_font(34.0, 17.0), data, &mut images, bc))
         });
         let font = font.clone();
         let image = data.and_then(|d| look.pictures.file(BAND_TEXTURE, d, &mut images, bc)).map(|(image, _)| image);
@@ -487,6 +498,38 @@ mod tests {
     }
 
     #[test]
+    fn a_font_revision_reflows_the_tip_at_the_same_window_size() {
+        use bevy::ecs::schedule::SingleThreadedExecutor;
+
+        crate::cjk_font::with_enabled_for_test(|| {
+            let mut app = App::new();
+            app.init_resource::<Assets<Image>>()
+                .init_resource::<Look>()
+                .add_systems(Update, fit_tip)
+                // The test font override is local to this thread.
+                .edit_schedule(Update, |schedule| {
+                    schedule.set_executor(SingleThreadedExecutor::new());
+                });
+            app.world_mut().spawn((
+                Window { resolution: bevy::window::WindowResolution::new(1280, 720), ..default() },
+                PrimaryWindow,
+            ));
+            let old_layout = (WIDE.extend(1.0), crate::cjk_font::revision().wrapping_sub(1));
+            let tip = app.world_mut().spawn(Tip {
+                text: "Loading tip".into(),
+                style: TipStyle::FALLBACK,
+                drawn_for: Some(old_layout),
+            }).id();
+            let old = app.world_mut().spawn(ChildOf(tip)).id();
+            app.update();
+            assert!(app.world().get_entity(old).is_err());
+            let new_layout = app.world().get::<Tip>(tip).unwrap().drawn_for.unwrap();
+            assert_eq!(new_layout.0.truncate(), WIDE);
+            assert_ne!(new_layout, old_layout);
+        });
+    }
+
+    #[test]
     fn the_style_picks_alignment_and_font() {
         let style = |font, side| TipStyle { font, alignment: side, ..TipStyle::FALLBACK };
         assert_eq!(alignment(&style(6, 1)), Alignment::Left);
@@ -561,5 +604,39 @@ mod tests {
         close(sequence_time(6.0, 0.0, 5.0), 1.0, 1e-5);
         close(sequence_time(1006.5, 1.0, 5.0), 2.5, 1e-3);
         assert_eq!(sequence_time(3.0, 2.0, 0.0), 2.0);
+    }
+
+    #[test]
+    fn fit_tip_keeps_font_9_unloaded_and_loads_tex_only_slot_6() {
+        use crate::interface::font_tex_tests::{synthetic_fnt, synthetic_tex, OwnedFontFiles};
+        let files = OwnedFontFiles::new(&[
+            ("glow_monofonto_vl_dialogs.fnt", synthetic_fnt("Glow_Monofonto_VL_Dialogs")),
+            ("Glow_Monofonto_VL_Dialogs.Tex", synthetic_tex(4, 2, [255, 255, 255, 255])),
+            ("nvfont_test.fnt", synthetic_fnt("NVFont_Test_0_Lod_A")),
+            ("nvfont_test_0_lod_a.tex", synthetic_tex(4, 4, [255, 255, 255, 255])),
+        ]);
+        let mut app = App::new();
+        app.init_resource::<Assets<Image>>()
+            .init_resource::<Look>()
+            .insert_resource(files.data())
+            .add_systems(Update, fit_tip);
+        app.world_mut().spawn((
+            Window { resolution: bevy::window::WindowResolution::new(1280, 720), ..default() },
+            PrimaryWindow,
+        ));
+        app.world_mut().spawn(Tip {
+            text: "Slot 6 tip".into(),
+            style: TipStyle { font: 6, ..TipStyle::FALLBACK },
+            drawn_for: None,
+        });
+        app.world_mut().spawn(Tip {
+            text: "Slot 9 tip".into(),
+            style: TipStyle { font: 9, ..TipStyle::FALLBACK },
+            drawn_for: None,
+        });
+        app.update();
+        let look = app.world().resource::<Look>();
+        assert!(look.faces.get(&6).is_some_and(|f| f.image.is_some()), "tex-only slot 6 should load");
+        assert!(look.faces.get(&9).is_some_and(|f| f.image.is_none()), "font 9 must stay unloaded through loading_look");
     }
 }

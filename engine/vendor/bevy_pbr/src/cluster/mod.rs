@@ -13,7 +13,7 @@ use bevy_math::{uvec4, UVec3, UVec4, Vec4};
 use bevy_render::{
     render_resource::{
         BindingResource, BufferBindingType, BufferUsages, DownlevelFlags, RawBufferVec, ShaderSize,
-        ShaderType, StorageBuffer, UniformBuffer,
+        ShaderType, UniformBuffer,
     },
     renderer::{RenderAdapter, RenderDevice, RenderQueue},
     sync_world::{MainEntity, RenderEntity},
@@ -243,8 +243,8 @@ enum ViewClusterBuffers {
         cluster_offsets_and_counts: UniformBuffer<GpuClusterOffsetsAndCountsUniform>,
     },
     Storage {
-        clusterable_object_index_lists: StorageBuffer<GpuClusterableObjectIndexListsStorage>,
-        cluster_offsets_and_counts: StorageBuffer<GpuClusterOffsetsAndCountsStorage>,
+        clusterable_object_index_lists: RawBufferVec<u32>,
+        cluster_offsets_and_counts: RawBufferVec<GpuClusterOffsetAndCounts>,
     },
 }
 
@@ -481,11 +481,12 @@ pub fn prepare_clusters_for_cpu_clustering(
     render_queue: Res<RenderQueue>,
     mesh_pipeline: Res<MeshPipeline>,
     global_clusterable_object_meta: Res<GlobalClusterableObjectMeta>,
-    views: Query<(
+    mut views: Query<(
         Entity,
         &ExtractedClusterableObjects,
         Option<&RenderViewLightProbes<EnvironmentMapLight>>,
         Option<&RenderViewLightProbes<IrradianceVolume>>,
+        Option<&mut ViewClusterBindings>,
     )>,
 ) {
     let render_device = render_device.into_inner();
@@ -493,9 +494,22 @@ pub fn prepare_clusters_for_cpu_clustering(
         mesh_pipeline.clustered_forward_buffer_binding_type,
         BufferBindingType::Storage { .. }
     );
-    for (entity, extracted_clusters, maybe_environment_maps, maybe_irradiance_volumes) in &views {
-        let mut view_clusters_bindings =
-            ViewClusterBindings::new(mesh_pipeline.clustered_forward_buffer_binding_type);
+    for (
+        entity,
+        extracted_clusters,
+        maybe_environment_maps,
+        maybe_irradiance_volumes,
+        existing_bindings,
+    ) in &mut views
+    {
+        // NVForever (#5873): Reuse existing ViewClusterBindings in place to avoid per-frame reallocation.
+        let mut new_bindings = None;
+        let view_clusters_bindings = match existing_bindings {
+            Some(bindings) => bindings.into_inner(),
+            None => new_bindings.insert(ViewClusterBindings::new(
+                mesh_pipeline.clustered_forward_buffer_binding_type,
+            )),
+        };
         view_clusters_bindings.clear();
 
         for record in &extracted_clusters.data {
@@ -577,7 +591,9 @@ pub fn prepare_clusters_for_cpu_clustering(
 
         view_clusters_bindings.write_buffers(render_device, &render_queue);
 
-        commands.entity(entity).insert(view_clusters_bindings);
+        if let Some(view_clusters_bindings) = new_bindings {
+            commands.entity(entity).insert(view_clusters_bindings);
+        }
     }
 }
 
@@ -595,6 +611,8 @@ impl ViewClusterBindings {
     }
 
     pub fn clear(&mut self) {
+        self.n_indices = 0;
+        self.n_offsets = 0;
         match &mut self.buffers {
             ViewClusterBuffers::Uniform {
                 clusterable_object_index_lists,
@@ -609,8 +627,8 @@ impl ViewClusterBindings {
                 cluster_offsets_and_counts,
                 ..
             } => {
-                clusterable_object_index_lists.get_mut().data.clear();
-                cluster_offsets_and_counts.get_mut().data.clear();
+                clusterable_object_index_lists.clear();
+                cluster_offsets_and_counts.clear();
             }
         }
     }
@@ -636,7 +654,7 @@ impl ViewClusterBindings {
                 cluster_offsets_and_counts,
                 ..
             } => {
-                cluster_offsets_and_counts.get_mut().data.push([
+                cluster_offsets_and_counts.push([
                     uvec4(
                         offset as u32,
                         counts.point_lights,
@@ -679,7 +697,7 @@ impl ViewClusterBindings {
                 clusterable_object_index_lists,
                 ..
             } => {
-                clusterable_object_index_lists.get_mut().data.push(index);
+                clusterable_object_index_lists.push(index);
             }
         }
 
@@ -711,8 +729,7 @@ impl ViewClusterBindings {
                 ..
             } => {
                 cluster_offsets_and_counts
-                    .get_mut()
-                    .data
+                    .values_mut()
                     .extend(iter::repeat_n(
                         GpuClusterOffsetAndCounts::default(),
                         clusters,
@@ -733,8 +750,7 @@ impl ViewClusterBindings {
                 ..
             } => {
                 clusterable_object_index_lists
-                    .get_mut()
-                    .data
+                    .values_mut()
                     .extend(iter::repeat_n(0, elements));
                 self.n_indices += elements;
             }
@@ -754,8 +770,30 @@ impl ViewClusterBindings {
                 clusterable_object_index_lists,
                 cluster_offsets_and_counts,
             } => {
-                clusterable_object_index_lists.write_buffer(render_device, render_queue);
-                cluster_offsets_and_counts.write_buffer(render_device, render_queue);
+                // NVForever (#5873): Grow storage cluster buffers by power-of-two capacity and write in place.
+                let index_cap = storage_buffer_capacity(clusterable_object_index_lists.len());
+                clusterable_object_index_lists.reserve(index_cap, render_device);
+                if !clusterable_object_index_lists.is_empty()
+                    && let Some(buffer) = clusterable_object_index_lists.buffer()
+                {
+                    render_queue.write_buffer(
+                        buffer,
+                        0,
+                        bytemuck::cast_slice(clusterable_object_index_lists.values()),
+                    );
+                }
+
+                let offset_cap = storage_buffer_capacity(cluster_offsets_and_counts.len());
+                cluster_offsets_and_counts.reserve(offset_cap, render_device);
+                if !cluster_offsets_and_counts.is_empty()
+                    && let Some(buffer) = cluster_offsets_and_counts.buffer()
+                {
+                    render_queue.write_buffer(
+                        buffer,
+                        0,
+                        bytemuck::cast_slice(cluster_offsets_and_counts.values()),
+                    );
+                }
             }
         }
     }
@@ -822,10 +860,17 @@ impl ViewClusterBuffers {
 
     fn storage() -> Self {
         ViewClusterBuffers::Storage {
-            clusterable_object_index_lists: StorageBuffer::default(),
-            cluster_offsets_and_counts: StorageBuffer::default(),
+            clusterable_object_index_lists: RawBufferVec::new(BufferUsages::STORAGE),
+            cluster_offsets_and_counts: RawBufferVec::new(BufferUsages::STORAGE),
         }
     }
+}
+
+// NVForever (#5873): Power-of-two capacity rounding for cluster storage buffers.
+#[inline]
+fn storage_buffer_capacity(len: usize) -> usize {
+    let min_len = len.max(1);
+    min_len.checked_next_power_of_two().unwrap_or(min_len)
 }
 
 // Compresses the offset and counts of point and spot lights so that they fit in
@@ -880,5 +925,35 @@ impl Default for GpuClusterOffsetsAndCountsUniform {
         Self {
             data: Box::new([UVec4::ZERO; ViewClusterBindings::MAX_UNIFORM_ITEMS]),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn storage_cluster_capacity_is_nonzero_power_of_two() {
+        assert_eq!(storage_buffer_capacity(0), 1);
+        assert_eq!(storage_buffer_capacity(1), 1);
+        assert_eq!(storage_buffer_capacity(2), 2);
+        assert_eq!(storage_buffer_capacity(3), 4);
+        assert_eq!(storage_buffer_capacity(4), 4);
+        assert_eq!(storage_buffer_capacity(5), 8);
+        assert_eq!(storage_buffer_capacity(1025), 2048);
+
+        let mut bindings = ViewClusterBindings::new(BufferBindingType::Storage { read_only: true });
+        bindings.push_index(7);
+        bindings.push_dummy_index();
+        bindings.push_offset_and_counts(0, &ClusterableObjectCounts::default());
+        assert_eq!(bindings.n_indices(), 2);
+        assert_eq!(bindings.n_offsets, 1);
+        bindings.clear();
+        assert_eq!(bindings.n_indices(), 0);
+        assert_eq!(bindings.n_offsets, 0);
+        bindings.reserve_clusters(4);
+        bindings.reserve_indices(8);
+        assert_eq!(bindings.n_offsets, 4);
+        assert_eq!(bindings.n_indices(), 8);
     }
 }

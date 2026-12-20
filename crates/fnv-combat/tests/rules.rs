@@ -64,18 +64,21 @@ fn gun_damage_skill_and_dt() {
 }
 
 #[test]
-fn a_damage_type_takes_its_resistance_in_place_of_dr() {
-    // weapon-data-fields.md §3: a laser is cut by Energy Resistance, not DR; DT first.
+fn a_damage_type_takes_its_resistance_as_well_as_dr() {
+    // DR cuts a laser's hit [observed, damage-armour.md §4] and Energy Resistance does
+    // too (see docs/spec-notes/weapon-data-fields.md §3); DT first.
     let laser = WeaponStats { resist: Some("Energy Resistance".into()), ..gun(20) };
     assert_eq!(damage::resistance_of(&laser), Some("Energy Resistance"));
     let d = hit(&laser, 1, &skilled(), &Target { dt: 5.0, dr: 50.0, resist: 20.0, ..Target::default() }, &[], HitPart::default(), 0.99);
-    assert!(close(d.dr, 20.0) && close(d.dealt, 12.0), "{d:?}");
-    // No resistance of that kind: all of what DT leaves.
+    assert!(close(d.dr, 50.0) && close(d.dealt, 6.0), "{d:?}");
+    // No resistance of that kind: DR alone.
     let d = hit(&laser, 1, &skilled(), &Target { dt: 5.0, dr: 50.0, ..Target::default() }, &[], HitPart::default(), 0.99);
-    assert!(close(d.dealt, 15.0));
-    // Capped as DR is (fMaxArmorRating 85).
+    assert!(close(d.dealt, 7.5));
+    // Named resistance caps at 100% (full immunity), bypassing fMaxArmorRating and dt_floor,
+    // and reports armour_penetrated=false in unpatched FNV (observed ap100=0 at DT=0, DR=0
+    // with bIgnoreDTDRFix=0).
     let d = hit(&laser, 1, &skilled(), &Target { resist: 100.0, ..Target::default() }, &[], HitPart::default(), 0.99);
-    assert!(close(d.dr, 85.0) && close(d.dealt, 3.0), "{d:?}");
+    assert!(close(d.dr, 0.0) && close(d.dealt, 0.0) && !d.armour_penetrated, "{d:?}");
     // None and Damage Resistance keep DR.
     for r in ["None", "Damage Resistance"] {
         let w = WeaponStats { resist: Some(r.into()), ..gun(20) };
@@ -84,13 +87,61 @@ fn a_damage_type_takes_its_resistance_in_place_of_dr() {
     }
 }
 
+#[test]
+fn named_resistance_caps_at_100_and_bypasses_dt_floor_while_dr_stays_capped_at_85() {
+    let head = HitPart { damage_mult: 2.0, head: true };
+    let emp = WeaponStats { resist: Some("EMP Resistance".into()), ..gun(5) };
+    let emp_piercing = WeaponStats { flags: vec!["Ignores Normal Weapon Resistance".into()], ..emp.clone() };
+    let fire = WeaponStats { resist: Some("Fire Resistance".into()), ..gun(20) };
+    let fire_piercing = WeaponStats { flags: vec!["Ignores Normal Weapon Resistance".into()], ..fire.clone() };
+    let ballistic = gun(20);
+
+    // Named resistance at 100%, 120%, and 999% clamps at 100% (0 HP and 0 limb damage,
+    // no negative damage/healing), even on a 2x headshot or with Ignores Normal Weapon
+    // Resistance set; armour_penetrated is false at >= 100% (observed unpatched ap100=0).
+    for w in [&emp, &emp_piercing] {
+        for resist in [100.0, 120.0, 999.0] {
+            let d = hit(w, 1, &skilled(), &Target { resist, ..Target::default() }, &[], head.clone(), 0.99);
+            assert!(close(d.dealt, 0.0), "resist={resist}: {d:?}");
+            assert!(close(d.limb_damage(1.0), 0.0), "resist={resist}: {d:?}");
+            assert!(!d.armour_penetrated, "resist={resist}: {d:?}");
+        }
+    }
+
+    // 85% named resistance scales below the 20% DT/DR floor (0.15 * 20 = 3.0 < 4.0;
+    // observed fr85=1.800 on 12.000 base, er85=2.475 on 16.500 base).
+    let d_fire85 = hit(&fire, 1, &skilled(), &Target { resist: 85.0, ..Target::default() }, &[], HitPart::default(), 0.99);
+    assert!(close(d_fire85.dealt, 3.0) && d_fire85.armour_penetrated, "{d_fire85:?}");
+
+    // Named resistance applies AFTER the 20% DT floor (DT=50 -> floor 4.0, then * 0.5 = 2.0;
+    // observed dt50_fr50=1.200 on 12.000, dt50_er50=1.650 on 16.500), with armour_penetrated=false.
+    let d_dt_floor = hit(&fire, 1, &skilled(), &Target { dt: 50.0, resist: 50.0, ..Target::default() }, &[], HitPart::default(), 0.99);
+    assert!(close(d_dt_floor.dealt, 2.0) && !d_dt_floor.armour_penetrated, "{d_dt_floor:?}");
+
+    // Partial named resistance (50% Fire Resistance) scales post-armour damage cleanly
+    // and is not bypassed by Ignores Normal Weapon Resistance (observed ign_fr50, ign_er50),
+    // while NVForever keeps Ignores Normal Weapon Resistance bypassing DT/DR per
+    // docs/spec-notes/weapon-data-fields.md §6 [decision].
+    let d_fire = hit(&fire, 1, &skilled(), &Target { resist: 50.0, ..Target::default() }, &[], HitPart::default(), 0.99);
+    assert!(close(d_fire.dealt, 10.0) && d_fire.armour_penetrated, "{d_fire:?}");
+    let d_fire_ign = hit(&fire_piercing, 1, &skilled(), &Target { dt: 50.0, resist: 50.0, ..Target::default() }, &[], HitPart::default(), 0.99);
+    assert!(close(d_fire_ign.dealt, 10.0) && d_fire_ign.armour_penetrated, "{d_fire_ign:?}");
+    let d_fire_dr = hit(&fire, 1, &skilled(), &Target { dr: 30.0, resist: 50.0, ..Target::default() }, &[], HitPart::default(), 0.99);
+    assert!(close(d_fire_dr.dealt, 7.0) && d_fire_dr.armour_penetrated, "{d_fire_dr:?}");
+
+    // General DamageResist 999% remains capped at fMaxArmorRating (85%) and bounded by
+    // dt_floor (20% = 4.0 on base 20), leaving vanilla behaviour completely unchanged.
+    let d_dr = hit(&ballistic, 1, &skilled(), &Target { dr: 999.0, ..Target::default() }, &[], HitPart::default(), 0.99);
+    assert!(close(d_dr.dr, 85.0) && close(d_dr.dealt, 4.0) && !d_dr.armour_penetrated, "{d_dr:?}");
+}
+
 /// Hits between NPCs in the original's NCR-Fiend fight (npc-behaviour-compare.md §9,
 /// combat-rules.md §18), with the records' values from FalloutNV.esm: a trooper (Guns
 /// 46) with a Service Rifle (18, crit 18) at 50 % on Cook-Cook (Metal Armor DT 12 +
 /// Raider Arclight Helmet DT 1) did exactly 2.1875, the 20 % floor of 10.9375. The same
 /// rule gives 5.9 on a Fiend (DT 5) and 15.9 for a critical on Cook-Cook. A Fiend (Guns
 /// 63) with a Hunting Rifle (52) at 45 % on a trooper (NCR Face Wrap Armor DT 10 at 35 %
-/// and Trooper Helmet DT 2) does 23.4.
+/// and Trooper Helmet DT 2) does 23.1.
 #[test]
 fn npc_against_npc_hits_of_the_originals_fight() {
     let rifle = |base: i32, crit: u32| WeaponStats { base_damage: base, crit_damage: crit, anim_type: Some("Rifle - Automatic (2 Hand)".into()), ..gun(base) };
@@ -110,7 +161,64 @@ fn npc_against_npc_hits_of_the_originals_fight() {
     assert!(crit.critical && near(crit.dealt, 15.9375), "{crit:?}");
     let trooper_dt = 10.0 * fnv_combat::condition::armor_mult(0.35) + 2.0;
     let d = shot(&rifle(52, 52), 63.0, 0.45, trooper_dt, 0.99);
-    assert!((d.dealt - 23.36).abs() < 0.01, "{d:?}");
+    // 10 × (1 − 0.15 × 0.8) + 2 = 10.8 DT (the armour slope of #7272).
+    assert!((d.dealt - 23.06).abs() < 0.01, "{d:?}");
+}
+
+/// The original's figures, hit by hit, at skill 50 with a weapon in full condition
+/// [observed 2026-11-21: the damage parity matrix, docs/spec-notes/damage-armour.md].
+#[test]
+fn armour_steps_match_the_measured_hits() {
+    let a = Attacker::default();
+    let near = |d: &damage::Damage, v: f32| (d.dealt - v).abs() < 0.01;
+    let (torso, head) = (HitPart::default(), HitPart { damage_mult: 2.0, head: true });
+    let on = |dt: f32, dr: f32| Target { dt, dr, ..Target::default() };
+    let rifle = WeaponStats { crit_damage: 52, ..gun(52) };
+    let pistol = WeaponStats { crit_damage: 16, ..gun(16) };
+    // The part's multiplier after DT, the floor and DR (#3215).
+    assert!(near(&hit(&pistol, 1, &a, &on(4.0, 0.0), &[], head.clone(), 0.99), 16.0));
+    assert!(near(&hit(&pistol, 1, &a, &on(11.0, 0.0), &[], torso.clone(), 0.99), 2.4));
+    assert!(near(&hit(&pistol, 1, &a, &on(11.0, 0.0), &[], head.clone(), 0.99), 4.8));
+    assert!(near(&hit(&rifle, 1, &a, &on(19.0, 30.0), &[], torso.clone(), 0.99), 14.0));
+    assert!(near(&hit(&rifle, 1, &a, &on(19.0, 30.0), &[], head.clone(), 0.99), 28.0));
+    // A critical: its bonus before DT, doubled on the head with the rest.
+    assert!(near(&hit(&pistol, 1, &a, &on(11.0, 0.0), &[], head.clone(), 0.0), 34.0));
+    assert!(near(&hit(&rifle, 1, &a, &on(11.0, 0.0), &[], head.clone(), 0.0), 160.0));
+    // DR does not cut the floor (#3216).
+    assert!(near(&hit(&pistol, 1, &a, &on(21.0, 30.0), &[], torso.clone(), 0.99), 2.4));
+    // Hollow Point (damage x1.75, DT x3): the floor is of the 39 before the ammunition.
+    let hp = [effect("Damage Mod", "Multiply", 1.75), effect("DT Mod", "Multiply", 3.0)];
+    let hp: Vec<&AmmoEffect> = hp.iter().collect();
+    assert!(near(&hit(&rifle, 1, &a, &on(2.0, 0.0), &hp, torso.clone(), 0.99), 62.25));
+    assert!(near(&hit(&rifle, 1, &a, &on(25.0, 0.0), &hp, torso.clone(), 0.99), 7.8));
+    assert!(near(&hit(&rifle, 1, &a, &on(24.0, 30.0), &hp, head.clone(), 0.99), 15.6));
+    // The ammunition's multiplier is on the critical bonus too (#3217).
+    assert!(near(&hit(&rifle, 1, &a, &on(0.0, 0.0), &hp, torso.clone(), 0.0), 159.25));
+    assert!(near(&hit(&rifle, 1, &a, &on(24.0, 30.0), &hp, torso.clone(), 0.0), 61.075));
+    let ap = [effect("Damage Mod", "Multiply", 0.95), effect("DT Mod", "Subtract", 15.0)];
+    let ap: Vec<&AmmoEffect> = ap.iter().collect();
+    assert!(near(&hit(&rifle, 1, &a, &on(11.0, 0.0), &ap, torso.clone(), 0.0), 86.45));
+    assert!(near(&hit(&rifle, 1, &a, &on(19.0, 30.0), &ap, torso.clone(), 0.99), 23.135));
+    // Buckshot (x1.2), 7 pellets of a 70 shotgun: the floor from 7.5, and a pellet's
+    // critical adds the weapon's whole 10.
+    let shotgun = WeaponStats { crit_damage: 10, ..gun(70) };
+    let buck = [effect("Damage Mod", "Multiply", 1.2)];
+    let buck: Vec<&AmmoEffect> = buck.iter().collect();
+    assert!(near(&hit(&shotgun, 7, &a, &on(0.0, 0.0), &buck, torso.clone(), 0.99), 9.0));
+    assert!(near(&hit(&shotgun, 7, &a, &on(11.0, 0.0), &buck, torso.clone(), 0.99), 1.5));
+    assert!(near(&hit(&shotgun, 7, &a, &on(5.0, 0.0), &buck, torso.clone(), 0.0), 16.0));
+    assert!(near(&hit(&shotgun, 7, &a, &on(18.0, 0.0), &buck, torso.clone(), 0.0), 3.5));
+    // DT leaves 4, DR would make it 2.8: the floor's 3.5 holds after DR too.
+    assert!(near(&hit(&shotgun, 7, &a, &on(17.0, 30.0), &buck, torso.clone(), 0.0), 3.5));
+    assert!(near(&hit(&shotgun, 7, &a, &on(25.0, 0.0), &buck, head.clone(), 0.0), 7.0));
+    // DR cuts a laser and a plasma rifle (the cell takes 2 off DT) (#3218).
+    let cell = [effect("DT Mod", "Subtract", 2.0)];
+    let cell: Vec<&AmmoEffect> = cell.iter().collect();
+    let laser = WeaponStats { resist: Some("Energy Resistance".into()), ..gun(22) };
+    let plasma = WeaponStats { resist: Some("Energy Resistance".into()), ..gun(47) };
+    assert!(near(&hit(&laser, 1, &a, &on(0.0, 30.0), &cell, torso.clone(), 0.99), 11.55));
+    assert!(near(&hit(&plasma, 1, &a, &on(24.0, 30.0), &cell, torso.clone(), 0.99), 9.275));
+    assert!(near(&hit(&laser, 1, &a, &on(21.0, 30.0), &cell, head, 0.99), 6.6));
 }
 
 #[test]
@@ -131,7 +239,7 @@ fn criticals() {
     assert!(close(c, 1.25));
     // A headshot on an unaware target always crits [design].
     let d = hit(&w, 1, &skilled(), &Target { unaware: true, ..Target::default() }, &[], HitPart { damage_mult: 2.0, head: true }, 0.99);
-    assert!(d.critical && close(d.dealt, 50.0));
+    assert!(d.critical && close(d.dealt, 60.0), "the part's x2 is on the critical bonus too: {d:?}");
     // No critical without a crit multiplier.
     let none = WeaponStats { crit_mult: 0.0, ..gun(20) };
     assert!(!hit(&none, 1, &skilled(), &Target { unaware: true, ..Target::default() }, &[], HitPart { damage_mult: 1.0, head: true }, 0.0).critical);
@@ -150,9 +258,11 @@ fn limb_damage_leaves_out_the_part_multiplier() {
     assert!(close(head.limb_damage(1.0), 20.0), "the head's ×2 is not in the limb damage");
     assert!(close(head.limb_damage(2.0), 40.0), "the weapon's Limb Dmg Mult is (a knife's 2)");
     assert!(close(head.limb_damage(0.0), 0.0) && close(head.limb_damage(-1.0), 0.0));
-    // Armour first, then the part multiplier comes out: DT 10 on the ×2 head hit.
+    // Armour first, then the part multiplier: DT 10 off the hit, then the head's ×2.
     let armoured = hit(&w, 1, &skilled(), &Target { dt: 10.0, ..Target::default() }, &[], HitPart { damage_mult: 2.0, head: true }, 0.99);
-    assert!(close(armoured.dealt, 30.0) && close(armoured.limb_damage(1.0), 15.0), "{armoured:?}");
+    assert!(close(armoured.dealt, 20.0) && close(armoured.limb_damage(1.0), 10.0), "{armoured:?}");
+    // The armour's wear takes the same damage: through the armour, before the head's ×2.
+    assert!(close(armoured.through_armour(), 10.0) && close(head.through_armour(), 20.0));
     // A part of multiplier 0 deals no health damage and so no limb damage.
     let none = hit(&w, 1, &skilled(), &Target::default(), &[], HitPart { damage_mult: 0.0, head: false }, 0.99);
     assert!(close(none.limb_damage(1.0), 0.0));
@@ -182,6 +292,29 @@ fn sneak_melee_unarmed() {
     let fists = WeaponStats { anim_type: Some("Hand to Hand".into()), ..gun(2) };
     let boxer = Attacker { unarmed_skill: 100.0, ..Attacker::default() };
     assert!(close(hit(&fists, 1, &boxer, &Target::default(), &[], HitPart::default(), 0.99).dealt, 7.5));
+}
+
+/// A creature's own blow: its DATA Damage in the Fists' place, no UnarmedDamage, and a
+/// critical adds its DATA Damage again [observed: issue #7420, a coyote's 15 with
+/// UnarmedDamage 0 and 50, 30 on a critical; combat-rules.md §2].
+#[test]
+fn creature_blow_no_unarmed_damage_critical_doubles() {
+    // The Fists with the coyote's DATA Damage 15 as base and critical damage.
+    let blow = WeaponStats { anim_type: Some("Hand to Hand".into()), crit_damage: 15, ..gun(15) };
+    let coyote = Attacker { creature: true, unarmed_skill: 100.0, unarmed_damage_bonus: 50.0, ..Attacker::default() };
+    let d = hit(&blow, 1, &coyote, &Target::default(), &[], HitPart::default(), 0.99);
+    assert!(!d.critical && close(d.base, 15.0) && close(d.dealt, 15.0), "{d:?}");
+    // The same with UnarmedDamage at its base: the same 15.
+    let plain = Attacker { creature: true, ..Attacker::default() };
+    assert!(close(hit(&blow, 1, &plain, &Target::default(), &[], HitPart::default(), 0.99).dealt, 15.0));
+    // A critical (CritChance 100): 15 + 15, before armour.
+    let sure = Attacker { crit_chance_bonus: 100.0, ..coyote.clone() };
+    let d = hit(&blow, 1, &sure, &Target::default(), &[], HitPart::default(), 0.5);
+    assert!(d.critical && close(d.crit_bonus, 15.0) && close(d.raw, 30.0) && close(d.dealt, 30.0), "{d:?}");
+    // A person's unarmed blow with the same figures keeps UnarmedDamage:
+    // 15 + (0.5 + 0.05 × 100) + 50.
+    let person = Attacker { creature: false, ..coyote };
+    assert!(close(hit(&blow, 1, &person, &Target::default(), &[], HitPart::default(), 0.99).dealt, 15.0 + 5.5 + 50.0));
 }
 
 #[test]
@@ -344,6 +477,10 @@ fn spread_formula_cone_bloom_recoil() {
     assert!(close(spread::deviation_deg(1.0, 0.0), 5.955));
     // The deviation is a diameter: the cone's half-angle is half of it.
     assert!(close(spread::cone_deg(1.0, 0.0, &fnv_combat::data::WeaponStats::default(), &[]), 5.955 / 2.0));
+    // The aim's cone leaves the weapon's own spread out (a shotgun's pellets, #6663).
+    let wide = fnv_combat::data::WeaponStats { min_spread: 2.0, ..Default::default() };
+    assert!(spread::cone_deg(1.0, 0.5, &wide, &[]) > spread::aim_cone_deg(1.0, 0.5, &[]));
+    assert!(close(spread::aim_cone_deg(1.0, 0.5, &[]), spread::cone_deg(1.0, 0.5, &fnv_combat::data::WeaponStats::default(), &[])));
     assert_eq!(spread::spread_dir([1.0, 0.0, 0.0], 0.0, 0.5, 0.5), [1.0, 0.0, 0.0]);
     for k in 0..20 {
         let d = spread::spread_dir([1.0, 0.0, 0.0], 10.0, k as f32 / 20.0, 0.37);
@@ -1373,6 +1510,24 @@ fn flame_fence_range() {
 }
 
 #[test]
+fn a_lobber_of_gravity_zero_falls_and_a_missile_of_zero_does_not() {
+    // #3441: the Nuka-grenade's PROJ is a Lobber with gravity 0; it is thrown on an arc
+    // like the frag grenade (gravity 1), not dead straight.
+    let t = CombatTuning::default();
+    let nuka = proj("Lobber", &["Explosion"], 1200.0, 0.0);
+    assert_eq!(nuka.fall(), 1.0);
+    let thrown = Projectile::spawn(&nuka, Some(BOOM), [0.0, 0.0, 100.0], [1.0, 0.0, 0.0], Some(1), G, &t);
+    assert_eq!(thrown.gravity, G);
+    assert!(fnv_combat::vats::throw_reach(nuka.speed, nuka.fall() * G).is_finite());
+    // The field is still a multiplier where it is set.
+    assert_eq!(proj("Lobber", &[], 1200.0, 1.5).fall(), 1.5);
+    // A missile of 0 keeps flying straight.
+    let missile = proj("Missile", &[], 3000.0, 0.0);
+    assert_eq!(missile.fall(), 0.0);
+    assert_eq!(Projectile::spawn(&missile, None, [0.0; 3], [1.0, 0.0, 0.0], Some(1), G, &t).gravity, 0.0);
+}
+
+#[test]
 fn lobbers_timer_proximity_detonation() {
     let t = CombatTuning::default();
     let empty = Toy { actors: vec![], fence: false, wall: None };
@@ -1446,6 +1601,14 @@ fn thrown_grenades_roll_launcher_rounds_do_not() {
     let fall = (2.0 * 110.0 / (1.5 * G)).sqrt();
     assert!((at - fall).abs() < 0.02 && (point[0] - 1750.0 * fall).abs() < 20.0, "{point:?} {at}");
     assert!(matches!(&ev[..], [ProjEvent::Hit { .. }, ProjEvent::Explode { point: p, .. }] if (p[0] - point[0]).abs() < 1e-3), "{ev:?}");
+    // A slow roll comes to rest before the fuse, as the original's taps did (o32_throw):
+    // 300 units/s keeps 180, which 140 a second stops in about 1.3 s, some 115 units on.
+    let tap = ProjectileStats { alt_trigger_timer: 2.5, ..proj("Lobber", &["Explosion", "Alt. Trigger"], 300.0, 1.0) };
+    let mut slow = Projectile::spawn(&tap, Some(BOOM), [0.0, 0.0, 20.0], [1.0, 0.0, 0.0], Some(1), G, &t);
+    fly(&mut slow, &floor, 2.2);
+    let (landed_at, _) = slow.first_contact.expect("it landed");
+    let rolled = slow.pos[0] - landed_at[0];
+    assert!(slow.landed && (80.0..160.0).contains(&rolled), "{rolled} {:?}", slow.pos);
     // A frag mine is no thrown grenade: it settles where it lands.
     let mine = ProjectileStats { alt_trigger_timer: 1.0, alt_trigger_proximity: 100.0, ..proj("Lobber", &["Explosion", "Alt. Trigger"], 0.0, 1.0) };
     assert!(!Projectile::spawn(&mine, Some(BOOM), [0.0; 3], [1.0, 0.0, 0.0], Some(1), G, &t).rolls);
@@ -1773,6 +1936,25 @@ fn the_radius_buff_keeps_the_inner_part_whole() {
 /// Rate 10) spends no round a shot: held, it fires at its rate with no reload between
 /// shots, from an empty magazine and with nothing carried.
 #[test]
+fn armour_penetrated_tracks_the_20_percent_floor_for_both_dt_and_pure_dr() {
+    let mut w = WeaponStats { base_damage: 22, projectile_count: 1, ..Default::default() };
+    w.skill = Some("Guns".into());
+    let a = Attacker { skill: 100.0, ..Default::default() };
+    // DT=17: 22-17=5 > 4.4 (penetrated); DT=18: 22-18=4 < 4.4 (clamped to floor).
+    let d17 = hit(&w, 1, &a, &Target { dt: 17.0, ..Default::default() }, &[], HitPart::default(), 0.99);
+    let d18 = hit(&w, 1, &a, &Target { dt: 18.0, ..Default::default() }, &[], HitPart::default(), 0.99);
+    assert!(d17.armour_penetrated && (d17.dealt - 5.0).abs() < 1e-4);
+    assert!(!d18.armour_penetrated && (d18.dealt - 4.4).abs() < 1e-4);
+    // Pure DR=79%: 22*0.21=4.62 > 4.4 (penetrated); DR=81% & DR=85%: clamped to floor 4.4.
+    let dr79 = hit(&w, 1, &a, &Target { dr: 79.0, ..Default::default() }, &[], HitPart::default(), 0.99);
+    let dr81 = hit(&w, 1, &a, &Target { dr: 81.0, ..Default::default() }, &[], HitPart::default(), 0.99);
+    let dr85 = hit(&w, 1, &a, &Target { dr: 85.0, ..Default::default() }, &[], HitPart::default(), 0.99);
+    assert!(dr79.armour_penetrated && (dr79.dealt - 4.62).abs() < 1e-3);
+    assert!(!dr81.armour_penetrated && (dr81.dealt - 4.4).abs() < 1e-4);
+    assert!(!dr85.armour_penetrated && (dr85.dealt - 4.4).abs() < 1e-4);
+}
+
+#[test]
 fn ammo_use_zero_spends_no_round_and_never_reloads() {
     let t = CombatTuning::default();
     let w = WeaponStats { clip_size: 1, ammo_use: 0, automatic: true, attack_shots_per_sec: 10.0, ..gun(20) };
@@ -1786,4 +1968,29 @@ fn ammo_use_zero_spends_no_round_and_never_reloads() {
         assert!((19..=21).contains(&n), "about 10 a second for 2 s from a magazine of {magazine}: {n}");
         assert_eq!(c.magazine, magazine);
     }
+}
+
+#[test]
+fn split_beam_applies_30_percent_damage_bonus_after_additive_damage_mods() {
+    use fnv_combat::data::WeaponMod;
+    let base = WeaponStats {
+        base_damage: 22,
+        projectile_count: 1,
+        skill: Some("EnergyWeapons".into()),
+        mods: vec![
+            WeaponMod { slot: 1, item: None, effect: Some("Split Beam".into()), value_a: 2.0, value_b: 0.0 },
+            WeaponMod { slot: 3, item: None, effect: Some("Increase Weapon Damage".into()), value_a: 3.0, value_b: 0.0 },
+        ],
+        ..Default::default()
+    };
+    let a = Attacker { skill: 100.0, ..Default::default() };
+    let split = base.modded(1);
+    assert_eq!(split.projectile_count, 3);
+    let d_split = hit(&split, split.projectile_count, &a, &Target::default(), &[], HitPart::default(), 0.99);
+    // 22 * 1.3 / 3 = 9.5333 per beam (28.60 total across 3 beams).
+    assert!((d_split.dealt * 3.0 - 28.6).abs() < 1e-3);
+    let both = base.modded(5);
+    let d_both = hit(&both, both.projectile_count, &a, &Target::default(), &[], HitPart::default(), 0.99);
+    // (22 + 3) * 1.3 / 3 = 10.8333 per beam (32.50 total across 3 beams).
+    assert!((d_both.dealt * 3.0 - 32.5).abs() < 1e-3);
 }

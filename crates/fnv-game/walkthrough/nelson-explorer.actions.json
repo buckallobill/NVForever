@@ -1,20 +1,20 @@
 {
  "format": "fnv.script.actions/1",
- "title": "Headless Nelson explorer challenge (nvNelsonExplorerBark): a Legion explorer stops the player (10) and takes him to the Decanus (100, complete)",
+ "title": "Headless Nelson explorer challenge (nvNelsonExplorerBark): the player approaches a Legion explorer (10) and takes him to the Decanus (100, complete)",
  "given": [],
  "actions": [
   {
    "op": "note",
-   "text": "Path: near Nelson a Legion explorer calls StartConversation on the player when his script first runs (nvNelsonExplorerBarkSCRIPT, while We Are Legion is below 10). The player answers that he is passing through (Topic009) and agrees to see the Decanus (Topic010: its end script sets 10 and talkedto); the quest script (delay 0.1 s) then moves the player to NelsonBarracksDeadSeaMarkerREF and sets 100 (Complete Quest). Stand-ins: travel by move_player; StartConversation's walk-up (the engine starts it at once). A second explorer's challenge is walked off (end_talk)."
+   "text": "The explorers drop their pending StartConversation walk-up when they evaluate their packages (#4919). The player approaches an explorer, says they are passing through (Topic009), and agrees to see the Decanus (Topic010: stage 10 and talkedto). The quest script moves the player to NelsonBarracksDeadSeaMarkerREF and completes the quest (100)."
   },
   {
    "op": "move_player",
    "to": "nvNelsonExplorer01REF"
   },
   {
-   "op": "wait_talk",
-   "start": true,
-   "label": "explorer stops the player"
+   "op": "player_activate",
+   "target": "NVNelsonExplorer01REF",
+   "label": "approach the explorer"
   },
   {
    "op": "choose",
@@ -29,10 +29,6 @@
   {
    "op": "wait_talk",
    "label": "explorer done"
-  },
-  {
-   "op": "note",
-   "text": "A second explorer's script calls StartConversation too, but finds no greeting. Only the first explorer stops the player: their greeting (0x0014E9FF, GetIsID nvNelsonLegionaryExplorer) is Say Once, and a Say Once line is not said again by another actor (observer check 31, #1113)."
   },
   {
    "op": "advance_seconds",

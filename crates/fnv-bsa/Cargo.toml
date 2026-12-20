@@ -10,6 +10,7 @@ fnv-util = { path = "../fnv-util" }
 fnv-inflate = { path = "../fnv-inflate" }
 thiserror.workspace = true
 rayon = "1"
+same-file = "1"
 tracing = "0.1"
 
 [dev-dependencies]

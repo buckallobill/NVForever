@@ -26,7 +26,12 @@ default = ["debug-lines"]
 debug-lines = ["rapier3d/debug-render"]
 # rapier's own stage timers, summed in `Stats::solver_us` (the engine's profile build turns
 # it on; results are unchanged, only timers are read).
-solver-timers = ["rapier3d/profiler"]
+solver-timers = ["rapier3d/profiler", "dep:windows-sys"]
+
+[target.'cfg(windows)'.dependencies]
+# Where the step runs (`step_cores`, #2082): the processor, its efficiency class and the
+# thread's cycles; only with `solver-timers`.
+windows-sys = { version = "0.61", optional = true, features = ["Win32_Foundation", "Win32_System_Kernel", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_System_WindowsProgramming"] }
 
 [dev-dependencies]
 proptest = "1"

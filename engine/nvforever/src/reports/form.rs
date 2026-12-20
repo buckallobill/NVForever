@@ -17,7 +17,11 @@
 //!   test run without it; `[Reports] Endpoint`; the project's server only from an official
 //!   build (or `NVF_REPORTS_PRODUCTION=1`). Otherwise the form says why and Send is off.
 //! - **Keys**: type into the description (Enter: a new line); Tab moves between the
-//!   description and the contact name; Ctrl+Enter sends; Esc closes. A click on a category, a
+//!   description and the contact name; Ctrl+Enter sends; Esc closes. Each field has a caret
+//!   (#6975): Left/Right move it a character, Up/Down a line of the description (by its
+//!   lines, not as they wrap), Home/End to the line's start or end (with Ctrl, the field's);
+//!   typing, Enter and Backspace act at it, Delete takes the character after it. It is drawn
+//!   as a lit block over the character it stands before. A click on a category, a
 //!   tick box, a field, Send or Cancel takes it. While the form is up the pause menu takes
 //!   no key or click (`nvf_play::pause::FormOver`).
 //! - **The answer**: the server's reference (`R-…`) is shown; a refusal or no answer says why and keeps the form to try again.
@@ -39,7 +43,7 @@ use bevy::render::view::screenshot::{Screenshot, ScreenshotCaptured};
 use fnv_install::reports::Reports;
 use fnv_install::EngineHome;
 use nvf_play::interface::{amber, font_units, u};
-use nvf_play::pause::{FormOver, Paused, ReportEntry};
+use nvf_play::pause::{FormOver, FormTextInput, Paused, ReportEntry};
 use nvf_play::ui_pointer::{Button as UiButton, PointerState};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -137,6 +141,9 @@ struct Form {
     ticks: [bool; 5],
     /// The keys type into the contact name (else the description).
     on_contact: bool,
+    /// The carets: byte offsets into `description` and `contact`, on a character boundary.
+    description_caret: usize,
+    contact_caret: usize,
     hidden: Vec<(Entity, Visibility)>,
     captured: Arc<Mutex<Option<Image>>>,
     thumb: Option<Handle<Image>>,
@@ -158,6 +165,22 @@ impl Form {
         let captured = self.captured.clone();
         let result = self.result.clone();
         *self = Form { captured, result, ticks: [true, true, true, false, false], ..Default::default() };
+    }
+
+    /// The field the keys type into, its caret and its length at most.
+    fn field(&mut self) -> (&mut String, &mut usize, usize) {
+        if self.on_contact {
+            (&mut self.contact, &mut self.contact_caret, MAX_CONTACT)
+        } else {
+            (&mut self.description, &mut self.description_caret, MAX_DESCRIPTION)
+        }
+    }
+
+    /// Focus a field from a click: its caret goes to its end.
+    fn focus(&mut self, contact: bool) {
+        self.on_contact = contact;
+        let (text, caret, _) = self.field();
+        *caret = text.len();
     }
 
     fn ticked(&self, t: Tick) -> bool {
@@ -215,20 +238,9 @@ fn size_text(n: usize) -> String {
 
 /// Where a hand report goes, or why it cannot go (module notes).
 fn endpoint() -> Result<String, String> {
-    let trimmed = |s: String| s.trim().trim_end_matches('/').to_string();
-    if let Some(e) = std::env::var("NVF_REPORTS_ENDPOINT").ok().filter(|v| !v.trim().is_empty()) {
-        return Ok(trimmed(e));
-    }
-    if let Some(why) = super::forced_off(super::DEVELOPER_DATA.get().copied().unwrap_or(false)) {
-        return Err(format!("This run does not send reports ({why}; NVF_REPORTS_ENDPOINT for a test server)"));
-    }
-    if let Some(e) = EngineHome::user().and_then(|h| Reports::load(&h).endpoint) {
-        return Ok(trimmed(e));
-    }
-    if super::OFFICIAL_BUILD || super::production_allowed() {
-        return Ok(upload::DEFAULT_ENDPOINT.to_string());
-    }
-    Err("This build does not send reports: only official releases send to the project's server".to_string())
+    let env = std::env::var("NVF_REPORTS_ENDPOINT").ok();
+    let ini = EngineHome::user().and_then(|h| Reports::load(&h).endpoint);
+    super::hand_destination(env.as_deref(), super::forced_off(super::developer_data()), ini.as_deref(), super::OFFICIAL_BUILD, super::production_allowed())
 }
 
 pub fn add(app: &mut App) {
@@ -251,10 +263,13 @@ fn in_game(paused: Option<&Paused>, script: Option<&nvf_play::script::ScriptStat
     paused.is_some_and(|p| p.0) && script.is_some_and(|s| s.rt.is_some())
 }
 
-fn clear_form_over(mut form: ResMut<Form>, mut over: ResMut<FormOver>) {
+fn clear_form_over(mut form: ResMut<Form>, mut over: ResMut<FormOver>, text_input: Option<ResMut<FormTextInput>>) {
     if form.closing {
         form.closing = false;
         over.set_if_neq(FormOver(false));
+        if let Some(mut text) = text_input {
+            text.set_if_neq(FormTextInput(false));
+        }
     }
 }
 
@@ -283,6 +298,7 @@ fn open(
     mut entry: ResMut<ReportEntry>,
     mut form: ResMut<Form>,
     mut over: ResMut<FormOver>,
+    text_input: Option<ResMut<FormTextInput>>,
     frame: Res<bevy::diagnostic::FrameCount>,
     roots: Query<(Entity, &Visibility), WindowRoots>,
     paused: Option<Res<Paused>>,
@@ -298,6 +314,9 @@ fn open(
     SNAPSHOT_NOW.store(true, Ordering::Relaxed);
     form.reset();
     over.set_if_neq(FormOver(true));
+    if let Some(mut text) = text_input {
+        text.set_if_neq(FormTextInput(true));
+    }
     OPEN.store(true, Ordering::Relaxed);
     form.hidden = roots.iter().filter(|(_, v)| **v != Visibility::Hidden).map(|(e, v)| (e, *v)).collect();
     for (e, _) in &form.hidden {
@@ -410,33 +429,46 @@ fn last_lines(text: &str, n: usize) -> (&str, usize) {
 }
 
 /// The screenshot as a PNG at most [`SHOT_WIDTH`] wide, its size, and a thumbnail (RGBA).
+/// HDR output's fp16 window (and a 10-bit one) is brought to 8-bit sRGB first (#8616).
 #[allow(clippy::type_complexity)]
 fn picture(img: &Image) -> Option<(Vec<u8>, (u32, u32), Option<(u32, u32, Vec<u8>)>)> {
-    use bevy::render::render_resource::TextureFormat;
-    let bgra = match img.texture_descriptor.format {
-        TextureFormat::Bgra8Unorm | TextureFormat::Bgra8UnormSrgb => true,
-        TextureFormat::Rgba8Unorm | TextureFormat::Rgba8UnormSrgb => false,
-        _ => return None,
-    };
-    let px = img.data.as_ref()?;
-    let mut max_w = SHOT_WIDTH;
-    let (png, w, h) = loop {
-        let (w, h, rgb) = scaled_rgb(img.width(), img.height(), px, bgra, max_w)?;
-        let png = encode_png(&rgb, w, h)?;
-        if png.len() <= MAX_SHOT || w <= THUMB_WIDTH {
-            break (png, w, h);
-        }
-        max_w = w / 2;
-    };
-    let thumb = scaled_rgb(img.width(), img.height(), px, bgra, THUMB_WIDTH).map(|(tw, th, t)| (tw, th, t.as_chunks::<3>().0.iter().flat_map(|[r, g, b]| [*r, *g, *b, 255]).collect()));
-    Some((png, (w, h), thumb))
+    picture_of(img.data.as_ref()?, img.width(), img.height(), img.texture_descriptor.format, nvf_play::window_shot::HdrScale::now())
 }
 
-/// `px` (`w`×`h`, 4 bytes a pixel, BGRA when `bgra`) as RGB, shrunk by a whole factor (the
-/// mean of each block) to at most `max_w` wide.
-fn scaled_rgb(w: u32, h: u32, px: &[u8], bgra: bool, max_w: u32) -> Option<(u32, u32, Vec<u8>)> {
+/// [`picture`] of `px` (`w`×`h` pixels of `format`), with the window blit's HDR scale `hdr`.
+#[allow(clippy::type_complexity)]
+fn picture_of(
+    px: &[u8],
+    w: u32,
+    h: u32,
+    format: bevy::render::render_resource::TextureFormat,
+    hdr: nvf_play::window_shot::HdrScale,
+) -> Option<(Vec<u8>, (u32, u32), Option<(u32, u32, Vec<u8>)>)> {
+    let rgb = match nvf_play::window_shot::rgb8(px, w, h, format, hdr) {
+        Ok(rgb) => rgb,
+        Err(e) => {
+            warn!("report form: screenshot {w}x{h} {format:?}: {e}");
+            return None;
+        }
+    };
+    let mut max_w = SHOT_WIDTH;
+    let (png, sw, sh) = loop {
+        let (sw, sh, small) = scaled_rgb(w, h, &rgb, max_w)?;
+        let png = encode_png(&small, sw, sh)?;
+        if png.len() <= MAX_SHOT || sw <= THUMB_WIDTH {
+            break (png, sw, sh);
+        }
+        max_w = sw / 2;
+    };
+    let thumb = scaled_rgb(w, h, &rgb, THUMB_WIDTH).map(|(tw, th, t)| (tw, th, t.as_chunks::<3>().0.iter().flat_map(|[r, g, b]| [*r, *g, *b, 255]).collect()));
+    Some((png, (sw, sh), thumb))
+}
+
+/// `rgb` (`w`×`h`, tight RGB) shrunk by a whole factor (the mean of each block) to at most
+/// `max_w` wide.
+fn scaled_rgb(w: u32, h: u32, rgb: &[u8], max_w: u32) -> Option<(u32, u32, Vec<u8>)> {
     let (w, h) = (w as usize, h as usize);
-    if w == 0 || h == 0 || px.len() < w * h * 4 {
+    if w == 0 || h == 0 || rgb.len() < w * h * 3 {
         return None;
     }
     let f = w.div_ceil(max_w.max(1) as usize).max(1);
@@ -451,11 +483,10 @@ fn scaled_rgb(w: u32, h: u32, px: &[u8], bgra: bool, max_w: u32) -> Option<(u32,
             for dy in 0..f {
                 let row = (y * f + dy) * w;
                 for dx in 0..f {
-                    let i = (row + x * f + dx) * 4;
-                    let (r, b) = if bgra { (px[i + 2], px[i]) } else { (px[i], px[i + 2]) };
-                    sum[0] += u32::from(r);
-                    sum[1] += u32::from(px[i + 1]);
-                    sum[2] += u32::from(b);
+                    let i = (row + x * f + dx) * 3;
+                    for (c, s) in sum.iter_mut().enumerate() {
+                        *s += u32::from(rgb[i + c]);
+                    }
                 }
             }
             let n = (f * f) as u32;
@@ -497,29 +528,47 @@ fn keys((mut typed, switching): (MessageReader<KeyboardInput>, Option<Res<nvf_pl
                 form.dirty = true;
             }
             (Phase::Open, Key::Backspace) => {
-                let f = &mut *form;
-                if f.on_contact { f.contact.pop() } else { f.description.pop() };
-                f.dirty = true;
+                let (text, caret, _) = form.field();
+                if caret::backspace(text, caret) {
+                    form.dirty = true;
+                }
+            }
+            (Phase::Open, Key::Delete) => {
+                let (text, caret, _) = form.field();
+                if caret::delete(text, caret) {
+                    form.dirty = true;
+                }
             }
             (Phase::Open, Key::Enter) if !form.on_contact => {
-                if form.description.chars().count() < MAX_DESCRIPTION {
-                    form.description.push('\n');
+                let (text, caret, cap) = form.field();
+                if caret::insert(text, caret, "\n", cap) {
+                    form.dirty = true;
+                }
+            }
+            (Phase::Open, key @ (Key::ArrowLeft | Key::ArrowRight | Key::ArrowUp | Key::ArrowDown | Key::Home | Key::End)) => {
+                let key = key.clone();
+                let (text, caret, _) = form.field();
+                let to = caret::moved(text, *caret, &key, ctrl);
+                if to != *caret {
+                    *caret = to;
                     form.dirty = true;
                 }
             }
             (Phase::Open, _) if !ctrl && !other_mods => {
                 let Some(t) = k.text.as_deref().filter(|t| !t.is_empty() && t.chars().all(|c| !c.is_control())) else { continue };
-                let f = &mut *form;
-                let (field, cap) = if f.on_contact { (&mut f.contact, MAX_CONTACT) } else { (&mut f.description, MAX_DESCRIPTION) };
-                for c in t.chars() {
-                    if field.chars().count() < cap {
-                        field.push(c);
-                    }
+                let (text, caret, cap) = form.field();
+                if caret::insert(text, caret, t, cap) {
+                    form.dirty = true;
                 }
-                f.dirty = true;
             }
             _ => {}
         }
+    }
+    // A controller's B (or Start) is Esc only as a pressed key (`nvf_play::pad::menu_keys`),
+    // with no typed event: it closes the form too ([design]: the controller backs
+    // out of every page of the pause menu). A real Esc has closed it above.
+    if held.just_pressed(KeyCode::Escape) {
+        close(&mut form, &mut commands);
     }
 }
 
@@ -533,11 +582,12 @@ fn clicks(pressed: Query<(&PointerState, &FormAct), Changed<PointerState>>, mut 
         (FormAct::Tick(t), Phase::Open) if form.available(t) => {
             form.ticks[t as usize] = !form.ticks[t as usize];
             if t == Tick::Contact {
-                form.on_contact = form.ticks[t as usize];
+                let on = form.ticks[t as usize];
+                form.focus(on);
             }
         }
-        (FormAct::Description, Phase::Open) => form.on_contact = false,
-        (FormAct::Contact, Phase::Open) => form.on_contact = true,
+        (FormAct::Description, Phase::Open) => form.focus(false),
+        (FormAct::Contact, Phase::Open) => form.focus(true),
         _ => return,
     }
     form.dirty = true;
@@ -567,6 +617,8 @@ fn test_aid(mut form: ResMut<Form>, real: Res<Time<Real>>, mut saves: MessageWri
             other => warn!("test aid NVF_PLAY_TEST_REPORT_FORM: {other:?} is not save, contact=<name> or category=<id>"),
         }
     }
+    form.description_caret = form.description.len();
+    form.contact_caret = form.contact.len();
     info!("test aid NVF_PLAY_TEST_REPORT_FORM: the form filled and sent");
     send(&mut form, &mut saves, real.elapsed_secs_f64());
 }
@@ -616,6 +668,20 @@ fn send(form: &mut Form, saves: &mut MessageWriter<nvf_play::save::SaveRequest>,
     start_sending(form);
 }
 
+/// The form's fields that say which nightly or profiler build `build` is, as the session summary does: the
+/// bare build id (`20261210.1`), left out when the nightly was built without one; nothing
+/// at all on a stable build.
+fn build_fields(build: &nvf_build::Build) -> Vec<(&'static str, String)> {
+    if build.channel == nvf_build::Channel::Stable {
+        return Vec::new();
+    }
+    let mut fields = vec![("channel", build.channel.as_str().to_string())];
+    if let Some(id) = build.id.as_deref().filter(|i| !i.is_empty()) {
+        fields.push(("build_id", id.to_string()));
+    }
+    fields
+}
+
 fn start_sending(form: &mut Form) {
     let Ok(url) = form.endpoint.0.clone() else { return };
     let identity = super::active().map(super::identity);
@@ -624,6 +690,8 @@ fn start_sending(form: &mut Form) {
         ("category", CATEGORIES[form.category].0.to_string()),
         ("build", env!("CARGO_PKG_VERSION").to_string()),
     ];
+    // A nightly says which one (docs/design/nightly-channel.md §8); a stable report is as before.
+    fields.extend(build_fields(nvf_build::this()));
     if form.ticked(Tick::Contact) && !form.contact.trim().is_empty() {
         fields.push(("contact", form.contact.trim().to_string()));
     }
@@ -690,7 +758,7 @@ fn answer_of(answer: Option<(u16, Vec<u8>)>) -> Result<String, String> {
             .and_then(|v| v.get("ref").and_then(|r| r.as_str()).map(str::to_string))
             .ok_or_else(|| format!("The server took it but sent no reference ({status})")),
         413 => Err("Too large for the server: untick the save or the screenshot.".into()),
-        429 => Err("The server takes 5 reports a day from one PC. Try again tomorrow.".into()),
+        429 => Err("This PC has sent as many reports today as the server takes. Try again tomorrow.".into()),
         503 => Err("Reports are switched off on the server for now.".into()),
         403 => Err("This build can no longer send reports; update NVForever.".into()),
         _ => Err(format!("The server refused it ({status}): {}", text.chars().take(200).collect::<String>())),
@@ -789,9 +857,8 @@ fn draw(mut commands: Commands, mut form: ResMut<Form>, roots: Query<Entity, Wit
             p.spawn(text_bundle("Send a report", TEXT * 1.6, bright));
             p.spawn(text_bundle("What went wrong? What did you do, what happened, and what did you expect?", TEXT, dim));
             // The description.
-            let shown = tail_chars(&f.description, 1200);
-            let caret = if open && !f.on_contact { "_" } else { "" };
-            let (body, color) = if f.description.is_empty() && !(open && !f.on_contact) { ("Click here and type".to_string(), faint) } else { (format!("{shown}{caret}"), bright) };
+            let focused = open && !f.on_contact;
+            let shown = caret::window(&f.description, f.description_caret, SHOWN_BEFORE, SHOWN);
             p.spawn((
                 UiButton,
                 FormAct::Description,
@@ -799,7 +866,11 @@ fn draw(mut commands: Commands, mut form: ResMut<Form>, roots: Query<Entity, Wit
                 BorderColor::all(if open && !f.on_contact { bright } else { faint }),
             ))
             .with_children(|d| {
-                d.spawn((text_bundle(body, TEXT, color), Node { width: Val::Percent(100.0), ..default() }));
+                if f.description.is_empty() && !focused {
+                    d.spawn((text_bundle("Click here and type", TEXT, faint), Node { width: Val::Percent(100.0), ..default() }));
+                } else {
+                    field_text(d, Node { width: Val::Percent(100.0), ..default() }, shown, focused, bright);
+                }
             });
             // The category.
             p.spawn(Node { flex_direction: FlexDirection::Row, column_gap: u(10.0), align_items: AlignItems::Center, ..default() }).with_children(|r| {
@@ -834,15 +905,15 @@ fn draw(mut commands: Commands, mut form: ResMut<Form>, roots: Query<Entity, Wit
                         }
                     }
                     if t == Tick::Contact && f.ticked(t) {
-                        let caret = if open && f.on_contact { "_" } else { "" };
+                        let focused = open && f.on_contact;
                         row.spawn((
                             UiButton,
                             FormAct::Contact,
                             Node { margin: UiRect::left(u(34.0)), width: u(360.0), padding: UiRect::all(u(4.0)), border: UiRect::all(Val::Px(1.0)), ..default() },
-                            BorderColor::all(if open && f.on_contact { bright } else { faint }),
+                            BorderColor::all(if focused { bright } else { faint }),
                         ))
                         .with_children(|c| {
-                            c.spawn(text_bundle(format!("{}{caret}", f.contact), TEXT, bright));
+                            field_text(c, Node::default(), caret::window(&f.contact, f.contact_caret, MAX_CONTACT, MAX_CONTACT), focused, bright);
                         });
                     }
                 });
@@ -878,7 +949,7 @@ fn draw(mut commands: Commands, mut form: ResMut<Form>, roots: Query<Entity, Wit
                     Phase::Sent => button(FormAct::Close, "Close  Esc", true),
                     Phase::Open => {
                         button(FormAct::Send, "Send  Ctrl+Enter", f.endpoint.0.is_ok() && !f.description.trim().is_empty());
-                        button(FormAct::Close, "Cancel  Esc", true);
+                        button(FormAct::Close, &format!("Cancel  {}", nvf_play::pad::hint_name(&[KeyCode::Escape], nvf_play::pad::PAUSE_AT)), true);
                     }
                     _ => button(FormAct::Close, "Sending...", false),
                 }
@@ -887,19 +958,154 @@ fn draw(mut commands: Commands, mut form: ResMut<Form>, roots: Query<Entity, Wit
     });
 }
 
-/// The last `n` characters of `s` (a long description shows its end, where the caret is).
-fn tail_chars(s: &str, n: usize) -> std::borrow::Cow<'_, str> {
-    let count = s.chars().count();
-    if count <= n {
-        return s.into();
+/// The description's characters shown at most, and how many of them before the caret
+/// [our choice: the box holds about this much].
+const SHOWN: usize = 1200;
+const SHOWN_BEFORE: usize = 900;
+
+/// A field's text with its caret: the text before it, the character it stands before (a
+/// space at a line's end) lit, then the rest. Unfocused, the text alone.
+fn field_text(p: &mut ChildSpawnerCommands, node: Node, (before, under, after): (String, String, String), focused: bool, color: Color) {
+    if !focused {
+        p.spawn((text_bundle(format!("{before}{under}{after}"), TEXT, color), node));
+        return;
     }
-    let skip = s.char_indices().nth(count - n).map_or(0, |(i, _)| i);
-    format!("...{}", &s[skip..]).into()
+    let font = TextFont { font_size: font_units(TEXT), ..default() };
+    let under = if under.is_empty() || under == "\n" { format!(" {under}") } else { under };
+    let mut chars = under.chars();
+    let lit = chars.next().map(String::from).unwrap_or_default();
+    let rest: String = chars.collect();
+    p.spawn((text_bundle(before, TEXT, color), node)).with_children(|t| {
+        t.spawn((TextSpan::new(lit), font.clone(), TextColor(Color::BLACK), bevy::text::TextBackgroundColor(color)));
+        t.spawn((TextSpan::new(format!("{rest}{after}")), font, TextColor(color)));
+    });
+}
+
+/// Editing a field at its caret: a byte offset into the text, kept on a character boundary.
+mod caret {
+    use bevy::input::keyboard::Key;
+
+    /// `at` on a character boundary of `s`, at most its end.
+    pub fn clamp(s: &str, at: usize) -> usize {
+        let mut at = at.min(s.len());
+        while !s.is_char_boundary(at) {
+            at -= 1;
+        }
+        at
+    }
+
+    /// Put `text` in at the caret, while the field is under `cap` characters; the caret
+    /// follows it. Whether anything went in.
+    pub fn insert(s: &mut String, at: &mut usize, text: &str, cap: usize) -> bool {
+        *at = clamp(s, *at);
+        let room = cap.saturating_sub(s.chars().count());
+        let mut changed = false;
+        for c in text.chars().take(room) {
+            s.insert(*at, c);
+            *at += c.len_utf8();
+            changed = true;
+        }
+        changed
+    }
+
+    /// Take the character before the caret.
+    pub fn backspace(s: &mut String, at: &mut usize) -> bool {
+        *at = clamp(s, *at);
+        let Some(c) = s[..*at].chars().next_back() else { return false };
+        *at -= c.len_utf8();
+        s.remove(*at);
+        true
+    }
+
+    /// Take the character after the caret.
+    pub fn delete(s: &mut String, at: &mut usize) -> bool {
+        *at = clamp(s, *at);
+        if *at >= s.len() {
+            return false;
+        }
+        s.remove(*at);
+        true
+    }
+
+    fn line_start(s: &str, at: usize) -> usize {
+        s[..at].rfind('\n').map_or(0, |i| i + 1)
+    }
+
+    fn line_end(s: &str, at: usize) -> usize {
+        s[at..].find('\n').map_or(s.len(), |i| at + i)
+    }
+
+    /// The offset `col` characters into the line starting at `start`, or its end.
+    fn column(s: &str, start: usize, col: usize) -> usize {
+        let end = line_end(s, start);
+        s[start..end].char_indices().nth(col).map_or(end, |(i, _)| start + i)
+    }
+
+    /// Where a movement key takes the caret (Ctrl with Home/End: the field's start/end).
+    /// Up on the first line goes to the start, Down on the last to the end.
+    pub fn moved(s: &str, at: usize, key: &Key, ctrl: bool) -> usize {
+        let at = clamp(s, at);
+        match key {
+            Key::ArrowLeft => s[..at].chars().next_back().map_or(at, |c| at - c.len_utf8()),
+            Key::ArrowRight => s[at..].chars().next().map_or(at, |c| at + c.len_utf8()),
+            Key::Home if ctrl => 0,
+            Key::End if ctrl => s.len(),
+            Key::Home => line_start(s, at),
+            Key::End => line_end(s, at),
+            Key::ArrowUp => {
+                let start = line_start(s, at);
+                if start == 0 {
+                    return 0;
+                }
+                column(s, line_start(s, start - 1), s[start..at].chars().count())
+            }
+            Key::ArrowDown => {
+                let end = line_end(s, at);
+                if end == s.len() {
+                    return s.len();
+                }
+                column(s, end + 1, s[line_start(s, at)..at].chars().count())
+            }
+            _ => at,
+        }
+    }
+
+    /// What of `s` is shown, around the caret: at most `shown` characters, `before` of them
+    /// before it when the text is long ("..." marks a cut end). The text before the caret,
+    /// the character it stands before (empty at the end), and the rest.
+    pub fn window(s: &str, at: usize, before: usize, shown: usize) -> (String, String, String) {
+        let at = clamp(s, at);
+        let count = s.chars().count();
+        let caret = s[..at].chars().count();
+        let first = caret.saturating_sub(before).min(count.saturating_sub(shown));
+        let byte = |n: usize| s.char_indices().nth(n).map_or(s.len(), |(i, _)| i);
+        let (b0, b1) = (byte(first), byte(first + shown));
+        let under_end = s[at..].chars().next().map_or(at, |c| at + c.len_utf8());
+        let end = b1.max(under_end);
+        let lead = if first > 0 { "..." } else { "" };
+        let tail = if end < s.len() { "..." } else { "" };
+        (format!("{lead}{}", &s[b0..at]), s[at..under_end].to_string(), format!("{}{tail}", &s[under_end..end]))
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bevy::render::render_resource::TextureFormat;
+    use nvf_play::window_shot::HdrScale;
+
+    #[test]
+    fn a_nightly_report_sends_the_bare_build_id() {
+        let stable = nvf_build::Build::from_vars("0.9.2", None, Some("20261210.1"));
+        assert!(build_fields(&stable).is_empty());
+        let nightly = nvf_build::Build::from_vars("0.9.2", Some("nightly"), Some("20261210.1"));
+        assert_eq!(build_fields(&nightly), vec![("channel", "nightly".to_string()), ("build_id", "20261210.1".to_string())]);
+        // A nightly built without an id says it is one and sends no id.
+        let bare = nvf_build::Build::from_vars("0.9.2", Some("nightly"), None);
+        assert_eq!(build_fields(&bare), vec![("channel", "nightly".to_string())]);
+        let profiler = nvf_build::Build::from_vars("0.9.2", Some("profiler"), Some("20261210.1"));
+        assert_eq!(build_fields(&profiler), vec![("channel", "profiler".to_string()), ("build_id", "20261210.1".to_string())]);
+    }
 
     #[test]
     fn switching_escape_keeps_the_report_open_until_a_fresh_escape() {
@@ -925,6 +1131,25 @@ mod tests {
     }
 
     #[test]
+    fn a_controllers_b_closes_the_report() {
+        // B is Esc as a pressed key only (`nvf_play::pad::menu_keys`): no typed event. The
+        // key state is set by hand (no InputPlugin, which clears a press made between two
+        // updates at the start of the next).
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins)
+            .init_resource::<ButtonInput<KeyCode>>()
+            .add_message::<KeyboardInput>()
+            .insert_resource(Form { phase: Phase::Open, ..default() })
+            .add_message::<nvf_play::save::SaveRequest>()
+            .add_systems(Update, keys);
+        app.update();
+        assert!(matches!(app.world().resource::<Form>().phase, Phase::Open));
+        app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::Escape);
+        app.update();
+        assert!(matches!(app.world().resource::<Form>().phase, Phase::Closed));
+    }
+
+    #[test]
     fn the_last_lines_of_a_log() {
         assert_eq!(last_lines("a\nb\nc\n", 2), ("b\nc", 2));
         assert_eq!(last_lines("a\nb\nc", 5), ("a\nb\nc", 3));
@@ -935,24 +1160,160 @@ mod tests {
     fn a_screenshot_is_shrunk_by_whole_blocks_and_swapped_to_rgb() {
         // 4x2 BGRA: blue pixels.
         let px: Vec<u8> = (0..8).flat_map(|_| [255, 0, 0, 255]).collect();
-        let (w, h, rgb) = scaled_rgb(4, 2, &px, true, 2).unwrap();
+        let rgb = nvf_play::window_shot::rgb8(&px, 4, 2, TextureFormat::Bgra8UnormSrgb, HdrScale::default()).unwrap();
+        let (w, h, rgb) = scaled_rgb(4, 2, &rgb, 2).unwrap();
         assert_eq!((w, h), (2, 1));
         assert_eq!(rgb, vec![0, 0, 255, 0, 0, 255]);
         assert!(encode_png(&rgb, w, h).is_some_and(|p| p.starts_with(b"\x89PNG")));
     }
 
+    /// The PNG's pixels, decoded.
+    fn png_rgb(png: &[u8]) -> (u32, u32, Vec<u8>) {
+        let mut r = png::Decoder::new(std::io::Cursor::new(png)).read_info().unwrap();
+        let mut buf = vec![0; r.output_buffer_size().unwrap()];
+        let info = r.next_frame(&mut buf).unwrap();
+        buf.truncate(info.buffer_size());
+        (info.width, info.height, buf)
+    }
+
+    /// HDR output on (#8616): the window is fp16 scRGB, the picture's white scaled to the
+    /// HUD's 200 nits (x2.5) and its 0..1 decoded with gamma 2.2; the report still gets a
+    /// PNG, and it shows the SDR picture (made-up pixels).
+    #[test]
+    fn an_hdr_fp16_window_gives_a_screenshot() {
+        let hdr = HdrScale { scale: 2.5, gamma22: true };
+        let f16 = |v: f32| -> [u8; 2] {
+            // Exact binary16 of the made-up values below (normal, 10-bit fraction).
+            let b = v.to_bits();
+            ((((b >> 23) & 0xFF) as u16 + 15 - 127) << 10 | ((b >> 13) & 0x3FF) as u16).to_le_bytes()
+        };
+        // White (1.0 x 2.5) and mid-grey (0.5^2.2 x 2.5, rounded to binary16) side by side, 2x1.
+        let px: Vec<u8> = [[2.5, 2.5, 2.5, 1.0], [0.5441, 0.5441, 0.5441, 1.0]].iter().flat_map(|p| p.iter().flat_map(|&c| f16(c))).collect();
+        let (png, size, thumb) = picture_of(&px, 2, 1, TextureFormat::Rgba16Float, hdr).expect("a picture");
+        assert_eq!(size, (2, 1));
+        let (_, _, rgb) = png_rgb(&png);
+        assert_eq!(&rgb[..3], &[255, 255, 255]);
+        assert!(rgb[3..].iter().all(|&c| c.abs_diff(128) <= 1), "{rgb:?}");
+        assert!(thumb.is_some());
+    }
+
+    /// A 10-bit window (`Rgb10a2Unorm`) gives a PNG too.
+    #[test]
+    fn a_ten_bit_window_gives_a_screenshot() {
+        let word = |r: u32, g: u32, b: u32| (r | (g << 10) | (b << 20) | (3 << 30)).to_le_bytes();
+        let px: Vec<u8> = [word(1023, 0, 0), word(0, 1023, 512)].concat();
+        let (png, size, _) = picture_of(&px, 2, 1, TextureFormat::Rgb10a2Unorm, HdrScale::default()).expect("a picture");
+        assert_eq!(size, (2, 1));
+        assert_eq!(png_rgb(&png).2, vec![255, 0, 0, 0, 255, 128]);
+    }
+
+    #[test]
+    fn an_unreadable_format_goes_without() {
+        assert!(picture_of(&[0; 4], 1, 1, TextureFormat::R32Float, HdrScale::default()).is_none());
+    }
+
     #[test]
     fn the_server_answer_becomes_a_reference_or_a_reason() {
         assert_eq!(answer_of(Some((202, br#"{"id":"x","ref":"R-K7Q2M9TB"}"#.to_vec()))), Ok("R-K7Q2M9TB".to_string()));
-        assert!(answer_of(Some((429, Vec::new()))).unwrap_err().contains("5 reports a day"));
+        assert!(answer_of(Some((429, Vec::new()))).unwrap_err().contains("as many reports today"));
         assert!(answer_of(Some((413, Vec::new()))).unwrap_err().contains("untick"));
         assert!(answer_of(None).unwrap_err().contains("No answer"));
         assert!(answer_of(Some((400, b"description required".to_vec()))).unwrap_err().contains("description required"));
     }
 
     #[test]
-    fn a_long_description_shows_its_end() {
-        assert_eq!(tail_chars("abc", 5), "abc");
-        assert_eq!(tail_chars("abcdef", 3), "...def");
+    fn a_long_description_shows_around_the_caret() {
+        let w = |s: &str, at, b, n| caret::window(s, at, b, n);
+        assert_eq!(w("abc", 3, 4, 5), ("abc".into(), "".into(), "".into()));
+        // At the end: its last characters, as before the caret.
+        assert_eq!(w("abcdef", 6, 2, 3), ("...def".into(), "".into(), "".into()));
+        assert_eq!(w("abcdef", 0, 2, 3), ("".into(), "a".into(), "bc...".into()));
+        assert_eq!(w("abcdefgh", 4, 2, 4), ("...cd".into(), "e".into(), "f...".into()));
+        assert_eq!(w("añb", 1, 4, 5), ("a".into(), "ñ".into(), "b".into()));
+    }
+
+    /// Run `keys` with these presses (Ctrl held when `ctrl`) on the form.
+    fn press(form: Form, keys_down: &[(Key, Option<&str>)], ctrl: bool) -> Form {
+        use bevy::input::ButtonState;
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins).init_resource::<ButtonInput<KeyCode>>().add_message::<KeyboardInput>().insert_resource(form).add_message::<nvf_play::save::SaveRequest>().add_systems(Update, keys);
+        if ctrl {
+            app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::ControlLeft);
+        }
+        for (key, text) in keys_down {
+            app.world_mut().write_message(KeyboardInput { key_code: KeyCode::Unidentified(bevy::input::keyboard::NativeKeyCode::Unidentified), logical_key: key.clone(), state: ButtonState::Pressed, text: text.map(Into::into), repeat: false, window: Entity::PLACEHOLDER });
+        }
+        app.update();
+        app.world_mut().remove_resource::<Form>().unwrap()
+    }
+
+    fn typed(s: &str) -> (Key, Option<&str>) {
+        (Key::Character(s.into()), Some(s))
+    }
+
+    #[test]
+    fn typing_in_the_middle_of_the_description() {
+        let mut f = Form { phase: Phase::Open, description: "héllo wörld".into(), ..default() };
+        f.description_caret = f.description.len();
+        // Four left: before the "ö".
+        let f = press(f, &[(Key::ArrowLeft, None), (Key::ArrowLeft, None), (Key::ArrowLeft, None), (Key::ArrowLeft, None), typed("ß"), typed("!")], false);
+        assert_eq!(f.description, "héllo wß!örld");
+        let f = press(f, &[(Key::Backspace, None), (Key::Delete, None)], false);
+        assert_eq!(f.description, "héllo wßrld");
+        let f = press(f, &[(Key::Home, None), (Key::ArrowRight, None), (Key::ArrowRight, None), (Key::Delete, None), (Key::Enter, None)], false);
+        assert_eq!(f.description, "hé\nlo wßrld");
+        assert_eq!(&f.description[f.description_caret..], "lo wßrld");
+    }
+
+    #[test]
+    fn up_and_down_keep_the_column() {
+        let s = "abcd\nxy\nñpqrs";
+        // From "c" (column 2) down: "xy" is shorter, its end; down again: column 2 of the last line.
+        let at = caret::moved(s, 2, &Key::ArrowDown, false);
+        assert_eq!(at, 7);
+        let at2 = caret::moved(s, at, &Key::ArrowDown, false);
+        assert_eq!(&s[at2..], "qrs");
+        assert_eq!(caret::moved(s, at2, &Key::ArrowUp, false), 7);
+        assert_eq!(caret::moved(s, 7, &Key::ArrowUp, false), 2);
+        assert_eq!(caret::moved(s, 2, &Key::ArrowUp, false), 0);
+        assert_eq!(caret::moved(s, at2, &Key::ArrowDown, false), s.len());
+        assert_eq!(caret::moved(s, 6, &Key::End, false), 7);
+        assert_eq!(caret::moved(s, 6, &Key::Home, false), 5);
+        assert_eq!(caret::moved(s, 6, &Key::Home, true), 0);
+        assert_eq!(caret::moved(s, 6, &Key::End, true), s.len());
+    }
+
+    #[test]
+    fn each_field_keeps_its_caret_and_cap() {
+        let mut f = Form { phase: Phase::Open, description: "abc".into(), contact: "zoë".into(), on_contact: true, ..default() };
+        f.ticks[Tick::Contact as usize] = true;
+        f.contact_caret = 2;
+        f.description_caret = 1;
+        let f = press(f, &[typed("ŭ"), (Key::Enter, None), (Key::Tab, None), typed("X")], false);
+        assert_eq!(f.contact, "zoŭë");
+        assert_eq!(f.description, "aXbc");
+        let mut f = Form { phase: Phase::Open, on_contact: true, contact: "a".repeat(MAX_CONTACT - 1), ..default() };
+        f.contact_caret = 0;
+        let f = press(f, &[typed("éé")], false);
+        assert_eq!(f.contact.chars().count(), MAX_CONTACT);
+        assert!(f.contact.starts_with('é') && f.contact_caret == 'é'.len_utf8());
+        // Ctrl+Home: the field's start.
+        let mut f = Form { phase: Phase::Open, description: "a\nb".into(), ..default() };
+        f.description_caret = 3;
+        let f = press(f, &[(Key::Home, None)], true);
+        assert_eq!(f.description_caret, 0);
+        assert_eq!(f.description, "a\nb");
+    }
+
+    #[test]
+    fn editing_past_the_ends_does_nothing() {
+        let mut s = String::from("ñ");
+        let mut at = 0;
+        assert!(!caret::backspace(&mut s, &mut at));
+        at = s.len();
+        assert!(!caret::delete(&mut s, &mut at));
+        assert_eq!(caret::clamp(&s, 1), 0);
+        assert_eq!(caret::moved(&s, 0, &Key::ArrowLeft, false), 0);
+        assert_eq!(caret::moved(&s, 2, &Key::ArrowRight, false), 2);
     }
 }

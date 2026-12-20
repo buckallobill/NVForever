@@ -82,6 +82,38 @@ to the right hip for pistols and across the back for rifles, first person to
 `Bip01 Translate`, out of view). Crouched, the crouched variants are used where they
 exist. The draw/holster timing follows the clips of the rig in view.
 
+The movement clips play at the ground speed over the speed their own strides carry
+(`pose_rig`, clamped to 0.25–2.5) [hypothesis: the game matches the clip's root motion to
+the ground speed]. **First-person pistol pace (#4941).** In the arms rig alone, with a
+pistol drawn (`1hp`, the clips `_1stperson\locomotion\1hp*.kf`), standing, on the adult's
+unhurt clips, they play instead at `pace × speed / full speed`: the full speed is the
+gait's in `MoveSpeeds::OBSERVED` (walk 86.8, run 344 units/s), times
+`1 − back share × (1 − BACK_SPEED_FRACTION)` as `nvf_play::player::velocity` slows a back
+step; the pace is `FIRST_PERSON_PISTOL_WALK_PACE` 1.23 walking and
+`FIRST_PERSON_PISTOL_RUN_PACE` 1.144 running (`first_person_pace`). At full speed that is
+1.94 steps a second walking forward, 2.17 back, 2.05 sideways and 2.86 running, against
+the original's 1.94, 2.18, 1.88–2.06 and 2.81–2.91 [observed: animation.md §9.5; the
+reporter's video of 2026-11-29, 1.88 walking and 2.73–2.93 running]; the ground-speed match
+gave 1.68 and 2.38. A slower or faster player (armour, perks) steps in proportion; over a
+sprint, `movement_rate` eases the rate out by `StanceMotion::sprint_share` from
+`first_person_pace` to the ground-speed match (`speed / expected_speed`, clamped to
+0.25–2.5), so the original's run pace does not multiply on top of the sprint's speed
+(#8380; at full sprint the pistol steps about 3.45 a second instead of 4.15). The
+constants are a fit [design]. The original's own ground speed with the pistol out is lower
+than ours and differs by direction (76.8 forward, 83.1 back, 62.3 sideways, 309.1 running,
+physics.md §6.3), but its step rates go as the clips' cycles in every direction. So at full
+speed the pace is the rate, whatever the speed there (animation.md §9.5). When
+`nvf_play`'s speeds come to follow the original's, the full speed `first_person_pace`
+divides by has to follow them too, or the bob slows with the speed.
+Left on the ground-speed match: the third-person rig, other weapons, fists and a holstered
+pistol (the `mt` clips), sneaking, swimming, limping (`locomotion\hurt\`, whose rate
+already matches the original's) and the toddler. What keeps time with the first-person
+phase speeds up with it: the first-person footsteps (`anim_sounds.rs` reads the arms rig
+while it shows), Weapon Inertia's bob and steps (`view_sway.rs`), Camera Motion's bob
+(`head_bob.rs`) and the sprint view; the original's footsteps keep time with its dips too
+[observed: the reporter's video, 2026-11-29, each walking footstep at the gun's lowest
+point].
+
 ### 1.4 Camera
 
 - First person: at the first-person rig's `Camera1st` node, looking along the view.
@@ -92,26 +124,102 @@ exist. The draw/holster timing follows the clips of the rig in view.
   circling angles, the shoulder offset fading to the centre as it turns away from
   behind; from first person the view shows the third-person body meanwhile. Let go, it
   swings back behind (time constant 0.15 s) and first person returns.
-- Detached (the settings page's Gameplay switch "Detached third-person camera", off by
-  default; the owner 2026-10-27): in third person with the weapon away the mouse turns
-  the camera, kept at its full shoulder offset, and not the player; moving, the player
-  turns to the pushed way (a sprung turn that eases in and out, a half turn
-  settling in about 0.6 s) as the camera sees it and walks straight ahead, so
-  Back runs towards the camera. Drawing the weapon (or first person, or the switch off)
-  turns the player to the camera's heading at once. The crosshair follows the camera's
-  line meanwhile [design: not in the original; `control::detach_camera`].
-- The crosshair's ray starts at the eye (`Player::eye`, the `Camera1st` position), so it
-  matches the first-person view; in third person it still starts there [engineering
-  choice; the game's third-person pick is not known].
+- Detached, 360-degree movement (the settings page's Gameplay › Camera switch "Detached
+  third-person camera", off by default; the owner 2026-10-27, and 2026-12-07, #6536, the
+  rows under it): in third person the mouse turns the camera, kept at its shoulder offset,
+  and not the player; moving, the player turns to the pushed way as the camera sees it and
+  walks straight ahead, so every way plays the forward clips (walk, run, crippled legs,
+  sneaking) and Back runs towards the camera; a jump turns in the air too. The turn follows
+  the pushed way at a rate set as the share of the turn left made each 1/60 s (Turn speed
+  while moving, 0.1 by default: `turn_rate` = −60 ln(1 − share) a second), worked out
+  exactly over each frame so it is the same at any frame rate, and from rest it first speeds
+  up at most 4 × rate² (`FREE_TURN_EASE`), so it eases in as well as out: a half turn within
+  3 degrees in about 0.7 s. `control::free_mode` says what the body does instead
+  (`FreeTurn::mode`): with the weapon out standing (unless the experimental 360 with the
+  weapon out is on), aiming, or a posture 360 while sneaking leaves out (Full, Not with the
+  weapon out, Off; Full by default), it turns to the camera's heading at Turn speed, weapon
+  out or aiming (0.2 by default; Auto Move turns to the camera's way at that speed
+  too) while the keys keep their meaning (`keys_for_body`), and once within half a degree
+  the camera is behind the player again; while a special idle plays on the player (the
+  game's IsIdlePlaying, `Game::idle_playing`) and Pause 360 during special idles is on (the
+  default), the body keeps its heading and moves the way the keys push. Firing with the
+  weapon out (Use held: shots, melee swings and throws) turns it to the camera's heading the
+  same way, whatever the rows, while the trigger is held and for 2 s after it is let go
+  (`FIRE_HOLD`, `control::fire_hold`; a held automatic counts from its last frame held, and a
+  new pull restarts the 2 s), then 360-degree movement resumes, so with 360 with the weapon
+  out on a shot from the hip goes where the crosshair points [design: owner 2026-12-16,
+  #8374]. First person or the
+  switch off turns the player to the camera's heading at once. The crosshair follows the
+  camera's line meanwhile. The log says `detached camera: …` when what it does changes, how
+  long each turn to the camera took, and an exit summary (`detached camera summary: …`)
+  [design: not in the original; `control::detach_camera`].
+- Lean into starts, stops and turns (the switch under it, on by default; the owner
+  2026-12-08, #6536): while it turns the body to travel (`FreeMode::Travel`) with the weapon
+  away, the third-person body leans about its feet: at a run, forward into a start and back
+  against a stop by the change of the smoothed forward speed (full at 100 motion units/s²,
+  at most 25° ahead and 17.5° back; a standing start peaks at 67), and at any gait into a
+  turn by the forward speed times the turn (full at 150, at most 12.5°), each following its
+  target over 0.12 s, so a start shows about 12°, a stop 8° and a quick half turn at a run
+  about 12° (half the first maximums and peaks, which the owner found over-exaggerated,
+  #7657). It has a fade of its own (0.2 s) and needs the player's own body in third person but
+  not Third-person body motion's switch or the Global Toggle, and adds to that motion's
+  lean when both are on, the sum within 24° (a soft clamp from 12°, `MAX_TOTAL_LEAN`; a
+  start with both on shows about 16°, where it passed 35° before #7657) (`third_motion.rs`,
+  `ThirdMotionSettings::accel_lean`). The log
+  says `detached camera lean: …` while it shows (debug) and `detached camera lean summary:
+  …, in all N degrees` (the most whole lean) at exit [design: not in the original; the maximums from the owner's request, #6536].
+- Holstered spot (the settings page's Gameplay › Camera switch "Holstered camera spot",
+  off by default; the owner 2026-12-07, #6536): in third person with the weapon away the
+  camera sits at a shoulder offset of its own (Holstered camera sideways and height, 0
+  and −10 by default: straight behind), with it drawn at the shoulder above. Drawing or
+  holstering moves the offset in a straight line between the two at most 25 units per
+  1/60 s, so the move takes as long at any frame rate; it moves in first person too, so
+  a change of view finds it in place.
+- Aiming spot (the switch "Closer camera while aiming", off by default until the owner
+  decides, docs/owner-review.md; the owner 2026-12-08, #6536): in third person, Block held with a gun drawn brings the camera in
+  close behind the right shoulder, looking past it: 35 right, 5 up and 70 behind by
+  default (Aiming camera sideways, height and distance), never farther than the wheel's
+  distance, the head and shoulder large at the lower left of the picture and the crosshair
+  clear of them; letting go takes it back, by the same straight move (offset and distance
+  together) at the same pace. Fists and melee weapons, which block, leave it. The
+  crosshair is placed from where the camera is, so the shots, which aim from the eye at
+  the point on its line, still land under it. The log says `camera: shoulder eased to
+  aiming`, `… to holstered` or `… to drawn` when the camera arrives [design: not in the
+  original; `control::wanted_spot`, `control::ease_spot`; values chosen from screenshots].
+- Vanity camera on a key (the settings page's Gameplay › Camera switch "Vanity camera on a
+  key", off by default, and the three sliders under it; the owner 2026-12-07, #6536): in third
+  person a double tap of the Vanity Camera key (Controls › Actions; Z by default, Grab's key,
+  `bindings::KeyTaps`) circles the camera as Toggle POV held does, without turning the
+  player, until the key's double tap again, any movement, Toggle POV, a menu or another camera;
+  then it swings back behind. The mouse swings it 5 times as far across and 3 times as far up
+  and down as it turns the view, and the camera comes no farther than 300 units from the
+  player (the wheel's zoom is kept for after) [design, #6536: the owner's chosen values;
+  hypothesis: the multiples' meaning]. The double tap's window is the keyboard's
+  (`control::DOUBLE_TAP`, 0.3 s): while the key works, Grab on it picks up on a hold of it
+  from then on and a single tap does nothing; in first person, or with the switch off, Z
+  grabs at once as in the original. The log says `vanity: on (key): …` and
+  `vanity: off (why)` [design: not in the original; `vanity::key`, `vanity::swing`,
+  `vanity::camera_distance`].
+- The crosshair's ray is the eye's view in first person (`Player::eye`, the `Camera1st`
+  position); in third person it is the camera's line from where it is level with the eye
+  (`control::Crosshair`), so what is activated and shot is what the crosshair is on, at
+  any shoulder offset (combat.md §5.1; playtest list 4, items 11 and 12).
 
 ### 1.4a Sway and bob of the arms (owner request 2026-10-20)
 
 The original's first-person arms and weapon lag behind a turn and bob as the player
-walks, but none of it is in the files: the first-person movement clips move only the
-root (`mt`) or have keyless tracks (`1hp`), there are no `2hr`/`2ha`/`2hh` movement
-clips in `_1stperson\locomotion`, and `Camera1st` hangs from `Bip01 Looking` beside the
-arms, so a clip moving that chain would move the view too [observed: `fnvtool nif
-decode` of the clips and `_1stperson\skeleton.nif`]. The executable names
+walks. The lag is in no file, and the bob only in some: the first-person movement clips
+of `1hp` and `1hm` move `Bip01 Translate` (the arms: about 0.9 units side to side and
+0.2 down walking) and `Camera1st` (the view: 0.2 walking, 0.5 running); the `mt` ones
+move only the root; there are no `2hr`/`2ha`/`2hh`/`2hl`/`2hm` ones in
+`_1stperson\locomotion`; and `Camera1st` hangs from `Bip01 Looking` beside the arms, so
+a clip moving that chain would move the view too [observed: `fnvtool nif decode` of the
+clips and `_1stperson\skeleton.nif`, animation.md §9.5]. Yet in the original everything
+bobs, one dip per footstep: the Varmint Rifle, raised fists (on the `mt` clips) and a
+pistol with a crippled leg (whose `hurt\1hp*` clips move nothing) [observed: videos of
+the original, 2026-11-28, animation.md §9.5]. So the bob is made by code as well
+[hypothesis]. With Weapon Inertia off, ours bobs only from the clips, so a rifle, fists
+and a limping pistol stay still (#4682, #4940). The executable names
 `fFirstPersonHandFollowMult`, `fFirstPersonHandChaseSeconds` and
 `fFirstPersonHandChaseSecondsAttack` [observed: its strings], so the hands chase the
 view by code [hypothesis; the values are not known]. NVForever's sway
@@ -391,7 +499,7 @@ itself turns exactly as the mouse says.
 - It turns and moves `Bip01 Translate` about the eye in the view's frame, after the
   clips are blended, so the camera does not move; it fades out (0.15 s) under the
   Pip-Boy, while an idle drives the view and in third person.
-- A switch, off by default since 2026-11-16 (`--weapon-sway` / `--no-weapon-sway`), Weapon Inertia on the settings page (key
+- A switch, on by default since 2026-11-30 (off from 2026-11-16; `--weapon-sway` / `--no-weapon-sway`), Weapon Inertia on the settings page (key
   `weapon-inertia`, "Weapon sway" and `weapon-sway` until 2026-11-15). The exit summary gives the most turn lag, the deepest bob and the
   deepest jump or landing dip.
 
@@ -469,6 +577,7 @@ settings-page.md) [design]:
 | Visual Only | `weapon-inertia` | Weapon Inertia | The arms' lag, steps, bob, jump and landing dip, the muzzle tip in the air, the breathing drift, the gun's recoil springs, the weapon's weight in all of it (§1.4a); `--no-weapon-sway`, a saved `weapon-sway` read as it |
 | | `animation-smoothing` | Animation Smoothing | Every first-person clip fade on the settling curve, the draw and holster played by their motion along it, eased starts and slow returns of attacks, reloads and jams, the aim's cross-over, the true iron sights' and the zoom's curve, the loop seams, the Pip-Boy's ease; at Weapon Handling's pace, else at the game's own (the aim at the true iron sights' 0.35 s / 0.3 s), so it changes the look only |
 | | `camera-motion` | Camera Motion | The head bob and the head's lag from the body's acceleration (§1.4a.1), the breathing camera, out of breath (the view's and the gun's breath faster and deeper after running), a blow's jolt of the view and the gun; `--no-head-bob`, a saved `head-bob` read as it |
+| | `third-person-motion` | Third-person body motion | Off by default (`--third-person-motion`, owner 2026-12-07, #6536): in third person the body leans, trails, turns into a diagonal run and sways on quick turns, and the camera trails, bobs and sits lower indoors; the rows under it tune each part (§1.4a.5) |
 
 The empty lines are `settings_layout::Section::gap` (`ViewEntry::Gap`), used only here, so
 the other tabs' lines are as they were. Smoke: `advanced-movement-menu` (the tab's lines in
@@ -606,14 +715,21 @@ three states on the settings page from every part on, then walk, aim, fire, jump
 crouch: the last times must be within the fades after the switch (about 6 s), not during
 the motion after it.
 
-The Global Toggle and Advanced Recoil are on by default; Movement Inertia, Weapon Handling,
-Animation Smoothing, Weapon Inertia and Camera Motion are off (each turned on by its own
-switch, `--movement-inertia`, `--weapon-handling`, `--animation-smoothing`, `--weapon-sway`,
-`--head-bob`, or on the page) [design: the owner, 2026-11-16, "make sure all advanced movement
-features are off by default except the improved/advanced recoil"]. A saved choice in the INI
-stays. At the start and at each change the log says which of the switches kept in
+The Global Toggle, Advanced Recoil and Weapon Inertia are on by default; Movement Inertia,
+Weapon Handling, Animation Smoothing and Camera Motion are off (each turned on by its own
+switch, `--movement-inertia`, `--weapon-handling`, `--animation-smoothing`, `--head-bob`, or
+on the page; Weapon Inertia off by `--no-weapon-sway`) [design: the owner, 2026-11-16, "make
+sure all advanced movement features are off by default except the improved/advanced recoil";
+Weapon Inertia on by default again by the owner's decision of 2026-11-30 on #4682 and #4940:
+the first-person clips stay as they are, nothing bobs by code with the row off, and the
+row's bob is the one shown where the clips leave the arms still (a two-handed weapon on the
+`mt` clips, a crippled leg's root-only `hurt\` clips, animation.md §9.5)]. A saved choice in
+the INI stays. At the start and at each change the log says which of the switches kept in
 `MovementInertia` are on (`advanced movement: Global Toggle on, ...`; smoke
-`advanced-movement-defaults`). Until 2026-11-16 all were on by default.
+`advanced-movement-defaults`), and the exit summary whether Weapon Inertia was (`player body
+summary: weapon sway on`). Until 2026-11-16 all were on by default. Third-person body motion
+(§1.4a.5) is off by default too, turned on by `--third-person-motion` or on the page [owner
+2026-12-07, #6536].
 
 ### 1.4a.4 Advanced Movement: Sprint (#3000)
 
@@ -645,7 +761,8 @@ by eye; the speed and the AP rate the request's in #3000].
   sprint ends and starts again only after Sprint is let go and AP came back. God mode spends
   none.
 - **What stops it**: Sprint let go, aiming or blocking, the trigger, a reload (#3000;
-  `Combat::player_reloading`, logged `sprint: ended (reloading)`), sneaking or
+  `Combat::player_reloading`, logged `sprint: ended (reloading)`), a pending hotkey swap
+  while the previous weapon is being put away [design, #5419], sneaking or
   crouching (the press stops it at once, eased out), over-encumbered, swimming or more than 30 units deep in water, a script's
   movement lock, no AP. A jump does not: its speed carries into the air. Held on, the sprint
   comes back once the stop is gone. The log: `sprint: started, …`, `sprint: ended (<why>)
@@ -663,7 +780,11 @@ by eye; the speed and the AP rate the request's in #3000].
 - **First person**: the gun goes into a sprint pose by the share (`sprint_view::pose`: the
   Lower Weapon pose's kind, further: 14° down, 16° in, 14° of cant, 1.5 units lower; rifles
   0.8 of it, heavy weapons and launchers 0.35, fists 0.5), faded through its own 0.3 s spring
-  under the Pip-Boy or an idle. The head bob grows to 1.4 × the run's (Camera Motion) and the
+  under the Pip-Boy or an idle. Upright melee weapons (`1hm`, `2hm`) take it, and the Lower
+  Weapon pose near a wall, without the turn in (`weapon_lower::turns_in`, #8382): the clip
+  holds the machete upright on the right, and the turn carried its blade across the middle
+  of the view (from about 0.35 right of the middle to 0; without it, about 0.2–0.4 right,
+  next to a wall too) [design; `2hm` held the same way: hypothesis until looked at in game]. The head bob grows to 1.4 × the run's (Camera Motion) and the
   gun's bob to 1.6 × (Weapon Inertia).
 - **Side sway** (the request in #3000: "make the camera shake/rotate to the sides also but only
   a little"; Camera Motion): the first-person view rolls up to 0.6° each way once a stride,
@@ -758,7 +879,99 @@ tuned by eye]:
   still lowers the camera (90 % in a second); a change over 40 units in a frame goes
   through at once. The exit summary gives the deepest first-person dip and the
   third-person pivot's frame-to-frame movement against the head's; smoke
-  `head-bob-first-person`, `head-bob-third-person`.
+  `head-bob-first-person`, `head-bob-third-person`. Third-person body motion (§1.4a.5, off by
+  default) adds a dip at each footfall, the camera's trail of a rise or a fall and its drop
+  indoors on top of this [owner 2026-12-07, #6536].
+
+### 1.4a.5 Third-person body motion (owner, 2026-12-07, #6536)
+
+NVF Features › Visual Only, after Camera Motion: the main switch Third-person body motion
+(`third-person-motion`, `--third-person-motion` / `--no-third-person-motion`), off by
+default [owner 2026-12-07, #6536], and under it the rows that tune it, greyed while it is off
+("Needs Third-person body motion."). In third person the body moves with the player's own
+motion on top of its clips, and the camera with it. NVForever's own feature: the motion is
+`engine/nvforever/src/third_motion.rs` (headless; every constant named there [design, tuned
+by eye]), the wiring `player_body.rs` [design throughout]:
+
+| Key | Row | Default | What it does |
+|---|---|---|---|
+| `third-person-motion` | Third-person body motion | off | Everything below; off, the body and the camera are as before, exactly, once its 0.2 s fade is over |
+| `third-person-head-look` | Head follows the view | Always | With the weapon away the head tilts with the view's pitch (at most 45°) and turns toward where the camera looks off the body's heading (the Detached camera, Toggle POV circling: at most 60°, held to 100° off, back to ahead by 140°, so a camera come round to the face lets the head go; #7805), always or only while moving; with it out the chest leads a quick look up or down instead (at most 10°) |
+| `third-person-diagonal` | Diagonal body turn | on | Running forward at an angle the hips turn into the run (at most 40°) and the spine turns back, so the upper body faces the aim |
+| `third-person-lean` | Body lean | 100 % | The body tips toward where it goes: about 6° ahead at a full run, less to the side (0–200 %, at most 12°) |
+| `third-person-lag` | Movement lag | 100 % | The body trails its movement (at most 12 units) and the camera trails a rise or a fall (at most 10 units) |
+| `third-person-turn-sway` | Turn sway | 100 % | A quick turn swings the body against it (at most 15°, 70 % while aiming); the neck keeps the head on the view |
+| `third-person-head-bob` | Third-person head bob | 100 % | Each footfall dips the camera and lifts it 0.2 s later, more the faster the player goes (at most 4 units) |
+| `third-person-interior-drop` | Lower camera indoors | 8 units | In an interior the camera sits lower, 0–16 units, easing over half a second |
+
+- **Where it hooks in.** `drive_body` updates the motion every frame in either view, so it
+  fades in and out, and draws it on the third-person body in third person only: the body's
+  root takes the lean, the diagonal turn and the sway after the heading's turn and the
+  sprint's lean (`sprint_view::lean`), about the feet, and the lag in the heading's frame;
+  `pose_rig` turns `Bip01 Spine` (the diagonal's counter-turn), `Bip01 Spine2` (the chest's
+  lead) and `Bip01 Neck1` (the sway's counter-turn, the turn toward the view, and the view's pitch
+  about the right of the head so turned, so it nods without rolling) on top of the posed
+  clips and of the turn back to the sights' facing (`keep_sights_facing`), each turn taken
+  into the bone's parent's frame from the posed chain as `head_look.rs` turns heads
+  (`turn_upper_body`); the third-person pivot (`BodyView::pivot`) takes the camera's
+  offset, so the camera's collision rays start from where it is.
+- **Down the sights** the upper body is the clips' own, square to the view: the spine takes
+  back the whole of the root's turn and the chest and the neck keep the clips' pose, so the
+  gun stays on the crosshair while the hips and the legs lean, turn and sway (eased over
+  0.2 s).
+- **Going to the left mirrors going to the right** [design, owner 2026-12-07 and
+  2026-12-08]. Not all of the original's left movement clips are mirror images of its right
+  ones: the unarmed walk and run left (`locomotion\male\mtleft.kf`, `mtfastleft.kf`, and the
+  women's) turn `Bip01 NonAccum` a quarter turn and run ahead that way, `+90°` against the
+  forward clip at every phase, where the right ones (`mtright.kf`, `mtfastright.kf`) step
+  sideways with the body square [observed: `fnvtool actor locomotion --samples`, §9.6 of
+  animation.md]. On top of that the diagonal turn stacked: ahead and to the left, the blend
+  came about 45° left before the motion's 40°. Measured the same way (the left clip's hips
+  against the right one's mirrored, on average), those pairs are 85° (walk) and 91° (run)
+  apart; `2hmfastleft.kf` 29°, the other weapons' runs 5°, every walk 5° (`h2hleft.kf`
+  too), the child's, limping, sneaking and swimming clips under 1° [observed]. So with the
+  motion on, in third person, with no weapon drawn, a set whose own clips to the left and
+  the right as they resolve are more than 45° apart so (`mirror_legs::NOT_MIRRORED`, worked
+  out once a set from the clips themselves) plays the clips going to the right, mirrored
+  (`player_body::mirror_legs`, `ClipKey::MoveMirrored`, made once a clip): the root's
+  travel, `Bip01 NonAccum`, `Bip01 Pelvis`, the legs and the middle of the upper body
+  (`Bip01 Spine` up to `Bip01 Head`, so the chest turns into the step and the head looks
+  ahead) go to the other side, reflected through the bind pose's middle and half a cycle on,
+  so the same foot leads; ahead and to the left the forward clip is mirrored too, so the
+  blend is the mirror image of ahead and to the right. The clavicles, the arms and the
+  hands keep the clip's own tracks, unmirrored. Every other set plays its own clips: with a
+  weapon drawn the arms hold it under the clip's own chest (under the mirrored chest the
+  rifle and the pistol swung across the body toward the step [design: NVForever's own test
+  screenshots, 2026-12-08]), and a weapon's own left clips, `h2hleft.kf` down the sights included, are
+  already the right ones' mirror images. The first-person rig, the NPCs and the motion
+  switched off play the original clips.
+- **Footfalls.** The head bob steps on the body's clips' `Left`/`Right` keys as the footstep
+  sounds hear them (`anim_sounds::PlayerFootstep`, one frame later).
+- **Standing aside.** It fades out in a conversation's close-up, while an idle plays on the
+  body or holds the view, with the Pip-Boy up (on the arm, or checked on the body), while a
+  script's sequence poses the body, in the character creator, on furniture and lying down,
+  and with the Global Toggle off (§1.4a.3); dead or knocked down it starts again from rest.
+- **Standing down for a script.** A script moving the third-person body's upper body by
+  nodes does the same motion itself, so the native one fades out rather than stack on it
+  (`script_moves_body`; logged once each time it starts: `third-person motion: standing
+  down, a script drives the body's own control nodes`): a script node
+  (`nif_mirror::InsertedNode`, a script's InsertNode) above `Bip01 Spine` or `Bip01 Neck1`,
+  or a turn or a place a script holds (SetNifBlockRotation, SetNifBlockTranslation:
+  `nif_mirror::ScriptHeldNode`, on a node for as long as its hold lives) on `Bip01 Spine`,
+  `Spine1`, `Spine2`, `Neck`, `Neck1` or `Head` or on a node of the rig above them (the
+  spine- and head-tracking nodes some skeletons carry). Only the nodes from those bones up
+  are looked at.
+- **Placements.** The game putting the player somewhere (a door, a load, a script's move: a
+  new `Player::placed`, or a step over 500 units in a frame) starts the motion from rest,
+  and that frame's step and turn are not counted in the body's ground speed, velocity and
+  turn rate: counted, a door's jump of thousands of units would run them up for most of a
+  second.
+- **Log.** `third-person motion: on` / `off` at the start and when the switch changes; a
+  debug line at most every 0.5 s while it shows (`third-person motion: lean <ahead> <side>
+  deg, diagonal ... deg, sway ... deg, lag ... units, camera ... units, head ... deg`); at
+  exit, when it showed, `third-person motion summary: <n> frames, most lean ... degrees,
+  ..., <n> bobs`. Smoke: `third-person-motion`, `third-person-motion-left`,
+  `third-person-motion-off`, `third-person-motion-settings`.
 
 ### 1.4b The weapon lowered near walls and friends (owner request 2026-10-26)
 
@@ -801,7 +1014,11 @@ and "Body in first person" on the settings page (key `first-person-body`).
 
 - On, first person draws the third-person body too, without its head parts (head, hair,
   headgear: the `HEAD_SLOTS` rule of the stand-in body), so looking down shows the
-  chest, legs and feet in the outfit worn. The view is unchanged: the camera stays at the
+  chest, legs and feet in the outfit worn. A piece covering the upper body and a head
+  slot (the radiation suits' hood) hides its head shapes alone: the shapes of head
+  partitions (body parts 1, 2, 13 and their neck sections), split from a shape of both,
+  and a body-labelled shape weighted to the head; a shape no partition says anything of
+  goes with the head (`first_person::head_by_shape`, `head_partitions`, #6525). The view is unchanged: the camera stays at the
   arms rig's `Camera1st`.
 - The body is moved to the view, not the view to the body: each frame it stands where
   its eyes are under the camera and 4 units behind (`OWN_BODY_BACK`), feet on the
@@ -810,7 +1027,12 @@ and "Body in first person" on the settings page (key `first-person-body`).
   in), as the arms rig alone follows the view.
 - While the arms rig's arms are up (weapon out, being drawn or put away) the body's own
   arms, hands, gloves and Pip-Boy are hidden (the shapes the arms rig draws,
-  `fnv_actor::first_person::shape_shows`), and its weapon while it is in the hand. With
+  `fnv_actor::first_person::shape_shows`), and every arm partition of worn armour that
+  overlaps the arms rig's arms, whether or not that rig draws the piece itself: a sleeve
+  by its partitions alone whole, a sleeve beside pads or a torso by its arm partitions
+  (3–6), even where a named `Arms…` shape already draws that arm, and of an outfit with no
+  `Arms…` shape every arm partition (`first_person::hidden_arm_partitions`, #5863); and
+  its weapon while it is in the hand. With
   the weapon away the body's arms hang at its sides and its weapon is in its holster.
 - On furniture the seated body is drawn without its head and the view is its eye, as
   before, and (owner decision 2026-10-10: "limited to a real person's head movement")
@@ -841,6 +1063,11 @@ and "Body in first person" on the settings page (key `first-person-body`).
   The player's heading and pitch are set to the level view nearest the leaning one.
   In third person the pivot is lifted up to 40 units (`LYING_PIVOT_UP`) so the camera
   clears the bed. Facts and what was seen: docs/spec-notes/furniture.md §7.
+- In a conversation's close-up (docs/design/dialogue-play.md §8.8, 2026-11-30) the
+  body is not drawn, upright, seated or lying, from the moment the zoom is wanted until
+  it has eased out; the conversation's aim has the view, so the seated and lying limits
+  above do not turn it back meanwhile, and a view left beyond them comes round at 4
+  rad/s afterwards. The shadow stays.
 - The shadow is the whole body's, head and arms included: §1.6.
 
 Checked 2026-10-10 on the owner's install [observed in NVForever: screenshots kept
@@ -888,10 +1115,12 @@ camera sees is as it was.
   Its shadow map therefore holds exactly what shaded the arms before this change: the
   world, the seen parts of the body, and the arms themselves. The arms rig's materials
   are copies with `NifSurface::shade_light` set; their fragment shader
-  (`nif_material.wesl` `with_shade_light`) reads both shadow maps and works the lit
-  colour out from two results of Bevy's lighting, with and without shadows (Bevy's
-  lighting has no opening for another shadow value; the small share of light is what
-  makes the sun's part of the light measurable that way). Since 2026-11-02 (#1374) the light draws only
+  (`nif_material.wesl` `apply_shade_light`) reads the shade light's map and the sun's
+  past-body depth (`shadow_past_body`) and passes `min(shade, past)` directly into
+  vendored `bevy_pbr`'s `apply_pbr_lighting` (under `@if(SHADE_LIGHT)`), which applies it
+  on the sun before sun visibility and zeroes the auxiliary shade light in a single
+  lighting pass (replacing an earlier two-pass linear extrapolation that amplified
+  `GAME_CLIP` channel clipping by `1 / ARMS_SHADE_SHARE = 1024`). Since 2026-11-02 (#1374) the light draws only
   the casters whose bounds come within 64 units of the line from the eye 96 units toward
   the sun, and no land (`near_shade_casters`, `terrain::LandMesh`; so steep ground within the
   24-unit body clearance, crouched against a cliff with the sun behind it or the lying
@@ -985,7 +1214,8 @@ body's own shadow).
 | Controls and camera | `engine/nvf-play/src/control.rs` | `PlayerControl` (sneak, weapon, Block, Always Run, Auto Move, view, distance, `Orbit`), `ControlSettings` (GMSTs), `BodyView`, `place_camera` |
 | Movement keys, mouse look | `engine/nvf-play/src/player.rs` | movement through the bindings; mouse look turns the orbit while Toggle POV is held; `Player::body_eye`, `BodySet` |
 | Body | `engine/nvforever/src/player_body.rs` (`PlayerBodyPlugin`, with `--play` and actors on) | both rigs, weapon models, clip caches, per-frame clip choice, eye and pivot, which rig is shown; the body in first person (§1.5: `PlayerBody::first_person_body`, `Seen`, `seated_heading`, `lying_view`); the shadow (§1.6: `Seen`, `show_rigs`, `ArmsShade`) |
-| Shade light for the arms | `engine/nvf-assets/src/nif_material.rs` (`NifSurface::shade_light`), `nif_material.wesl` (`with_shade_light`); layers in `engine/nvforever/src/sky.rs` (`SHADOW_LAYER`, `ARMS_LAYER`) | §1.6 |
+| Third-person body motion | `engine/nvforever/src/third_motion.rs` (the motion, headless: `ThirdMotion`), `player_body.rs` (`drive_body`, `turn_upper_body`, `script_moves_body`, `ClipKey::MoveMirrored`), `player_body/mirror_legs.rs` (the clips to the right mirrored for going left, the arms their own), `nif_mirror.rs` (`ScriptHeldNode`), `anim_sounds.rs` (`PlayerFootstep`) | §1.4a.5 |
+| Shade light for the arms | `engine/nvf-assets/src/nif_material.rs` (`NifSurface::shade_light`), `nif_material.wesl` (`apply_shade_light`); layers in `engine/nvforever/src/sky.rs` (`SHADOW_LAYER`, `ARMS_LAYER`) | §1.6 |
 | Shared part building | `engine/nvforever/src/actors.rs` (`part_uses`) | NPCs and the player build parts the same way |
 | Test aids | `engine/nvf-play/src/test_aid.rs` | `NVF_PLAY_TEST_EQUIP`, `NVF_PLAY_TEST_MOVE`, `NVF_PLAY_TEST_CONTROL` (`sneak`, `weapon`, `aim`, `view`, `jump`, `zoom=`, `orbit=<yaw>:<pitch>`, `release`); for a session played by hand, the debug switches `NVF_PLAY_DEBUG_GIVE` and `NVF_PLAY_DEBUG_EQUIP` (same values as the `TEST` ones, the run stays attended) |
 

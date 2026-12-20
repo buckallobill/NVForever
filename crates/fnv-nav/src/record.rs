@@ -233,8 +233,13 @@ fn zstring(b: &[u8]) -> String {
 
 /// Read a NAVM record of plugin `pi`.
 pub fn read_navm(lo: &LoadOrder, pi: usize, r: &Record) -> Result<NavMeshRecord, String> {
-    let subs = r.subrecords().map_err(|e| e.to_string())?;
     let form_id = lo.to_global(pi, r.header.form_id).ok_or("unmappable FormID")?;
+    read_navm_mapped(form_id, pi, r, |local| fid(lo, pi, local))
+}
+
+/// Read a stored NAVM with its global identity and a resolver for local references.
+pub fn read_navm_mapped(form_id: u32, pi: usize, r: &Record, map: impl Fn(u32) -> Option<u32>) -> Result<NavMeshRecord, String> {
+    let subs = r.subrecords().map_err(|e| e.to_string())?;
     let mut m = NavMeshRecord { form_id, plugin: pi, flags: r.header.flags, ..Default::default() };
     for s in &subs {
         let d = &s.data[..];
@@ -249,7 +254,7 @@ pub fn read_navm(lo: &LoadOrder, pi: usize, r: &Record) -> Result<NavMeshRecord,
             b"EDID" => m.edid = Some(zstring(d)),
             b"NVER" => m.version = rd.u32(),
             b"DATA" => {
-                m.cell = rd.u32().and_then(|c| fid(lo, pi, c));
+                m.cell = rd.u32().and_then(&map);
                 for c in m.counts.iter_mut() {
                     *c = rd.u32().unwrap_or(0);
                 }
@@ -285,7 +290,7 @@ pub fn read_navm(lo: &LoadOrder, pi: usize, r: &Record) -> Result<NavMeshRecord,
                     let door = rd.u32().unwrap();
                     let triangle = rd.u16().unwrap();
                     rd.u16();
-                    match fid(lo, pi, door) {
+                    match map(door) {
                         Some(door) => m.door_links.push(DoorLink { door, triangle }),
                         None => m.issues.push(format!("NVDP: door {door:08X} not mappable")),
                     }
@@ -301,7 +306,7 @@ pub fn read_navm(lo: &LoadOrder, pi: usize, r: &Record) -> Result<NavMeshRecord,
                     let kind = rd.u32().unwrap();
                     let nav = rd.u32().unwrap();
                     let triangle = rd.u16().unwrap();
-                    m.edge_links.push(EdgeLink { kind, navmesh: fid(lo, pi, nav), triangle });
+                    m.edge_links.push(EdgeLink { kind, navmesh: map(nav), triangle });
                 }
             }
             _ => m.issues.push(format!("unexpected subrecord {sig} ({} bytes)", d.len())),

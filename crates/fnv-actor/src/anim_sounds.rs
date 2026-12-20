@@ -6,6 +6,9 @@
 //! - `Sound: <SOUN editor ID> [node]` (any case) names the sound [observed: 3,530 keys
 //!   in `Fallout - Meshes.bsa`; 663 of 842 distinct names are SOUN editor IDs in
 //!   FalloutNV.esm, the rest add-on content's].
+//! - `SoundPath: <relative path>` (kNVSE, `docs/spec-notes/ext-knvse.md` §8) names a
+//!   `.wav`/`.ogg` file or a folder under `Data\Sound\` [documented: kNVSE Text keys
+//!   reference].
 //! - `Enum: Left` / `Enum: Right` are footfalls [hypothesis, actors.md §8.3]; the sound
 //!   is the footstep record `FST<material><gait><L|R>` of the ground's Havok material
 //!   [hypothesis from the record names; the table [`footstep_family`] is ours].
@@ -57,10 +60,55 @@ pub enum Side {
 pub enum KeySound<'a> {
     /// A SOUN by editor ID.
     Sound(&'a str),
+    /// A kNVSE `SoundPath:` file or folder path relative to `Data\Sound\`
+    /// (`docs/spec-notes/ext-knvse.md` §8). Normalize with [`normalize_sound_path`].
+    SoundPath(&'a str),
     /// A footfall.
     Foot(Side),
     /// The armour's rustle: armour (`Armor…`) or cloth (`Foley…`) sounds, at a gait.
     Foley { armor: bool, gait: Gait },
+}
+
+/// Normalize a kNVSE `SoundPath:` argument to a lowercase, `\`-separated path relative
+/// to `Data\Sound\` (`docs/spec-notes/ext-knvse.md` §8).
+///
+/// Converts `/` to `\`, collapses consecutive separators, trims leading and trailing
+/// separators, strips an optional single leading `data\sound\` or `sound\` prefix
+/// [design], and rejects empty paths, `:`, control characters, and `.` / `..` segments.
+pub fn normalize_sound_path(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains(':') || trimmed.chars().any(char::is_control) {
+        return None;
+    }
+    let mut norm = String::with_capacity(trimmed.len());
+    for c in trimmed.chars() {
+        let c = if c == '/' { '\\' } else { c.to_ascii_lowercase() };
+        if c == '\\' && (norm.is_empty() || norm.ends_with('\\')) {
+            continue;
+        }
+        norm.push(c);
+    }
+    let stripped = norm
+        .strip_prefix("data\\sound\\")
+        .or_else(|| norm.strip_prefix("sound\\"))
+        .unwrap_or(&norm)
+        .trim_matches('\\');
+    if stripped.is_empty() || stripped.split('\\').any(|seg| seg.is_empty() || seg == "." || seg == "..") {
+        return None;
+    }
+    Some(stripped.to_string())
+}
+
+/// Read an NVForever KF `ScriptLine: <command>` key, with a case-insensitive
+/// prefix and a nonempty trimmed command [design, `docs/spec-notes/ext-knvse.md`].
+pub fn parse_script_line(key: &str) -> Option<&str> {
+    let key = key.trim();
+    let (head, rest) = key.split_once(':')?;
+    if !head.trim().eq_ignore_ascii_case("scriptline") {
+        return None;
+    }
+    let cmd = rest.trim();
+    (!cmd.is_empty()).then_some(cmd)
 }
 
 /// Read one text key; `None` for keys that ask for no sound.
@@ -68,6 +116,9 @@ pub fn parse(key: &str) -> Option<KeySound<'_>> {
     let key = key.trim();
     let (head, rest) = key.split_once(':')?;
     let rest = rest.trim();
+    if head.eq_ignore_ascii_case("soundpath") {
+        return normalize_sound_path(rest).map(|_| KeySound::SoundPath(rest));
+    }
     if head.trim().eq_ignore_ascii_case("sound") {
         // `Sound: DRSVaultGearOpenSteam01 SoundNodeSteam`: the name, then the node.
         let name = rest.split_whitespace().next()?;
@@ -92,12 +143,23 @@ pub fn parse(key: &str) -> Option<KeySound<'_>> {
 
 /// The text keys a clip passed going from clip time `from` to `to` (both within
 /// `start..=stop`). A clip that went round (`to < from`) passed the keys after `from` and
-/// those up to `to`; `from` = `None` starts at the clip's start (keys there included).
+/// those up to `to`, from where it went back to: its `StartLoop` key when it has one and
+/// `to` is not before it (an idle that repeats its StartLoop..EndLoop stretch, `idle_play`
+/// `IdleKeys`), else its start. So the keys before a loop's stretch sound once, not on
+/// every pass (a switched-off protectron's `Sound: NPCRobotProtectronDeactivate` at
+/// 0.27 s, before its 3.53-3.90 s stretch, #5519). `from` = `None` starts at the clip's
+/// start (keys there included).
 pub fn passed<'a>(keys: &'a [(f32, String)], start: f32, from: Option<f32>, to: f32) -> impl Iterator<Item = &'a str> + 'a {
     let from = from.unwrap_or(start - 1e-4);
+    let back_to = loop_start(keys).filter(|l| to >= l - 1e-4).unwrap_or(start);
     keys.iter()
-        .filter(move |(t, _)| if to >= from { *t > from && *t <= to } else { *t > from || (*t >= start - 1e-4 && *t <= to) })
+        .filter(move |(t, _)| if to >= from { *t > from && *t <= to } else { *t > from || (*t >= back_to - 1e-4 && *t <= to) })
         .map(|(_, k)| k.as_str())
+}
+
+/// The time of a clip's `StartLoop` key (any case, spaces ignored), if it has one.
+fn loop_start(keys: &[(f32, String)]) -> Option<f32> {
+    keys.iter().find(|(_, k)| k.lines().any(|l| l.chars().filter(|c| !c.is_whitespace()).collect::<String>().eq_ignore_ascii_case("startloop"))).map(|(t, _)| *t)
 }
 
 /// The gait of a movement clip: its `Enum: Armor…`/`Foley…` keys say it; else its name
@@ -474,6 +536,42 @@ mod tests {
     }
 
     #[test]
+    fn sound_path_keys_are_parsed_and_normalized() {
+        assert_eq!(parse("SoundPath: fx\\synth\\reload_out.wav"), Some(KeySound::SoundPath("fx\\synth\\reload_out.wav")));
+        assert_eq!(parse("SoundPath:fx\\synth\\reload_in.ogg"), Some(KeySound::SoundPath("fx\\synth\\reload_in.ogg")));
+        assert_eq!(parse("soundPath: FX/Synth/Folder"), Some(KeySound::SoundPath("FX/Synth/Folder")));
+        assert_eq!(parse("SOUNDPATH: Sound\\fx\\synth\\bolt.wav"), Some(KeySound::SoundPath("Sound\\fx\\synth\\bolt.wav")));
+        assert_eq!(parse("SoundPath: fx\\synth pack\\mag click.wav\r\n"), Some(KeySound::SoundPath("fx\\synth pack\\mag click.wav")));
+
+        assert_eq!(normalize_sound_path("fx\\synth\\reload_out.wav").as_deref(), Some("fx\\synth\\reload_out.wav"));
+        assert_eq!(normalize_sound_path("FX/Synth/Folder/").as_deref(), Some("fx\\synth\\folder"));
+        assert_eq!(normalize_sound_path("Sound\\fx\\synth\\bolt.wav").as_deref(), Some("fx\\synth\\bolt.wav"));
+        assert_eq!(normalize_sound_path("Data/Sound/fx/synth/mag/").as_deref(), Some("fx\\synth\\mag"));
+        assert_eq!(normalize_sound_path("\\fx\\\\synth//take.ogg").as_deref(), Some("fx\\synth\\take.ogg"));
+        assert_eq!(normalize_sound_path("fx\\synth pack\\mag click.wav").as_deref(), Some("fx\\synth pack\\mag click.wav"));
+
+        // Colon must immediately follow SoundPath (no space before ':').
+        assert_eq!(parse("SoundPath : fx\\synth\\a.wav"), None);
+        // Empty, prefix-only, traversal, drive, and control-character paths are rejected.
+        for bad in [
+            "SoundPath:",
+            "SoundPath:   ",
+            "SoundPath: Sound\\",
+            "SoundPath: Data\\Sound\\",
+            "SoundPath: ..\\escape.wav",
+            "SoundPath: fx\\..\\escape.wav",
+            "SoundPath: Sound\\..\\escape.wav",
+            "SoundPath: .\\fx\\a.wav",
+            "SoundPath: fx\\.\\a.wav",
+            "SoundPath: C:\\Windows\\a.wav",
+            "SoundPath: fx\\bad\0.wav",
+            "SoundPath: fx\\line1\nline2.wav",
+        ] {
+            assert_eq!(parse(bad), None, "should reject {bad:?}");
+        }
+    }
+
+    #[test]
     fn keys_passed_in_a_step_and_round_the_end() {
         let k = keys(&[(0.0, "a"), (0.3, "b"), (0.9, "c"), (1.0, "d")]);
         assert_eq!(passed(&k, 0.0, None, 0.1).collect::<Vec<_>>(), ["a"]);
@@ -533,5 +631,41 @@ mod tests {
         assert!(foley_for(&heavy, false, Gait::Run).is_none());
         assert_eq!(worn_foley(vec![vec![], cloth.clone(), heavy.clone()]), heavy);
         assert_eq!(worn_foley(vec![cloth.clone()]), cloth);
+    }
+
+    #[test]
+    fn parse_script_line_handles_case_and_whitespace() {
+        assert_eq!(
+            parse_script_line(r#"ScriptLine: FixtureRef.AuxVarSetStr "*_Fixture" "Fixture\Prop.nif""#),
+            Some(r#"FixtureRef.AuxVarSetStr "*_Fixture" "Fixture\Prop.nif""#)
+        );
+        assert_eq!(parse_script_line("scriptLine: Player.Say Hit"), Some("Player.Say Hit"));
+        assert_eq!(parse_script_line("  SCRIPTLINE :  imod MoonshineIS  "), Some("imod MoonshineIS"));
+        assert_eq!(parse_script_line("ScriptLine:   "), None);
+        assert_eq!(parse_script_line("Sound: NPCHumanEatingFoodChewy"), None);
+        assert_eq!(parse_script_line("BlendIn:1"), None);
+        assert_eq!(parse_script_line("start"), None);
+    }
+
+    #[test]
+    fn a_loop_stretch_going_back_passes_only_its_own_keys() {
+        // MTSpecialIdle_Deactivate.kf's keys [observed: fnvtool nif decode, #5519].
+        let keys: Vec<(f32, String)> = [(0.0, "start"), (0.2667, "Sound: NPCRobotProtectronDeactivate"), (3.5333, "StartLoop"), (3.9, "EndLoop"), (4.0, "end")]
+            .iter()
+            .map(|(t, k)| (*t, k.to_string()))
+            .collect();
+        let sound = "Sound: NPCRobotProtectronDeactivate";
+        // Played from the start: the sound once.
+        assert!(passed(&keys, 0.0, None, 0.5).any(|k| k == sound));
+        // The stretch repeats, 3.90 back to 3.53: not the sound again.
+        let round: Vec<&str> = passed(&keys, 0.0, Some(3.88), 3.6).collect();
+        assert!(!round.contains(&sound), "{round:?}");
+        assert!(round.contains(&"EndLoop") && round.contains(&"StartLoop"), "{round:?}");
+        // Started over from the beginning (before StartLoop): heard again.
+        assert!(passed(&keys, 0.0, Some(3.88), 0.3).any(|k| k == sound));
+        // A clip without a loop stretch goes round its whole length, as before.
+        let plain: Vec<(f32, String)> = vec![(0.1, "Sound: A".into()), (0.9, "Sound: B".into())];
+        let round: Vec<&str> = passed(&plain, 0.0, Some(0.8), 0.2).collect();
+        assert_eq!(round, ["Sound: A", "Sound: B"]);
     }
 }

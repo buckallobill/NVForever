@@ -787,6 +787,7 @@ impl Evaluator {
         ctx.add_command_buffer(command_buffer);
         match evaluated {
             Some(r) if r.is_ok() => {}
+            Some(r) if r.drew() => self.count_warning("slEvaluateFeature", r),
             Some(r) => return self.failed_call("slEvaluateFeature", r),
             None => {
                 self.say_once("raw encoder", Level::WARN, "the evaluate's encoder is not a Vulkan one: the spatial fallback draws these frames");
@@ -931,14 +932,24 @@ impl Evaluator {
     /// A call that did not return `eOk`: said the first time for each call and result, counted
     /// always (the counts at shutdown).
     fn count_failure(&mut self, call: &'static str, result: SlResult) {
+        self.count_result(call, result, "the spatial fallback draws");
+        self.failed += 1;
+    }
+
+    /// A call that drew but warned (`SlResult::drew`, #6612): said the first time, counted
+    /// always; not a failure, DLSS's output is kept.
+    fn count_warning(&mut self, call: &'static str, result: SlResult) {
+        self.count_result(call, result, "DLSS drew the frame, its output is kept (Streamline's VRAM budget reads nothing left: lower the graphics settings)");
+    }
+
+    fn count_result(&mut self, call: &'static str, result: SlResult, what: &str) {
         match self.results.iter_mut().find(|(c, r, _)| *c == call && *r == result) {
             Some((_, _, count)) => *count += 1,
             None => {
-                note(Level::WARN, format!("{call}: {}; the spatial fallback draws (later {call} {} results are counted, the count at shutdown)", result.name(), result.name()));
+                note(Level::WARN, format!("{call}: {}; {what} (later {call} {} results are counted, the count at shutdown)", result.name(), result.name()));
                 self.results.push((call, result, 1));
             }
         }
-        self.failed += 1;
     }
 
     /// A failed call during a frame: counted, and the spatial fallback draws the frame.
@@ -1190,6 +1201,21 @@ mod tests {
 
     unsafe extern "C" fn no_options(_: *const ViewportHandle, _: *const DlssOptions) -> SlResult {
         SlResult(1)
+    }
+
+    #[test]
+    fn out_of_vram_is_a_warning_that_keeps_the_output() {
+        // #6612: Streamline gives eWarnOutOfVRAM only after an evaluate that returned eOk.
+        assert!(SlResult::WARN_OUT_OF_VRAM.drew() && SlResult::OK.drew());
+        assert_eq!(SlResult::WARN_OUT_OF_VRAM.name(), "eWarnOutOfVRAM");
+        assert!(!SlResult(1).drew() && !SlResult(38).drew(), "the errors did not draw");
+        let mut eval = Evaluator::new(no_optimal_settings, no_options);
+        eval.previous_was_dlss = true;
+        eval.count_warning("slEvaluateFeature", SlResult::WARN_OUT_OF_VRAM);
+        eval.count_warning("slEvaluateFeature", SlResult::WARN_OUT_OF_VRAM);
+        assert_eq!(eval.failed, 0, "not a failure");
+        assert!(eval.previous_was_dlss, "the history goes on");
+        assert_eq!((eval.results.len(), eval.results[0].2), (1, 2), "counted for the shutdown line, said once");
     }
 
     #[test]

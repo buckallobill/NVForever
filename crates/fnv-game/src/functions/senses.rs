@@ -27,6 +27,8 @@ pub struct Motion {
     pub run_mode: bool,
     /// Its character swims (the physics' state: `fnv_phys` character `swimming`).
     pub swimming: bool,
+    /// Its character is airborne (physics: not grounded and not swimming; `IsInAir`).
+    pub in_air: bool,
 }
 
 /// What the engine told the scripts, and the switches scripts set for it.
@@ -39,7 +41,8 @@ pub struct Senses {
     /// Actors whose lines always show their subtitle, heard or not
     /// (AlwaysShowActorSubtitles 1).
     pub always_subtitles: BTreeSet<FormId>,
-    /// Look: the reference each actor's head is held on, until StopLook. Not part of the
+    /// Look: the reference each actor's head is held on, until StopLook or the target
+    /// leaves the loaded area (`Game::end_looks_out_of_loaded_area`). Not part of the
     /// saved state yet.
     pub looks: BTreeMap<FormId, Look>,
     /// When ([`Game::time`]) the animating side last told whether each actor has its
@@ -59,6 +62,10 @@ pub struct Senses {
     /// crosshair's ray meets at any range (GetCrosshairRefEx), as the engine tells them.
     pub crosshair_ref: Option<FormId>,
     pub crosshair_far: Option<FormId>,
+    /// Whether the activation prompt is currently shown for `crosshair_ref` (`Some(bool)`
+    /// when supplied by the play loop, `None` falling back to `crosshair_ref.is_some()`
+    /// for headless callers) [design].
+    pub activation_prompt_shown: Option<bool>,
     /// The reference the player holds with the grab (`nvf-play` grab.rs), told by the
     /// engine ([`Game::set_player_grab`]); `None` while the player holds nothing. Not
     /// part of the saved state: a grab ends with the frame the game is saved in.
@@ -75,16 +82,25 @@ pub struct Senses {
     /// with when ([`Game::time`]) it was told ([`Game::set_camera_sights`]): what
     /// player.GetLineOfSight reads of a body, which the detection pairs leave out.
     pub camera_sees: BTreeMap<FormId, f64>,
+    /// How far the player's look input (mouse, stick) turned the view in the engine's last
+    /// frame, as the engine tells it (GetCameraMovement): the turn about Z, then about X,
+    /// in radians, with the game's signs (Z grows turning right, X grows looking down)
+    /// [hypothesis: the unit and the signs, from how B42 Recoil (Nexus #90536) uses the two values;
+    /// docs/spec-notes/ext-unlisted-rest.md]. Zero while nothing turned it (a headless run).
+    pub camera_movement: [f32; 2],
 }
 
 /// The ray under the crosshair, game space: where it starts (about the player's eye,
-/// `nvf_play::control::Crosshair::ray`), its unit direction and the distance to the first
-/// thing it hits within [`RETICLE_REACH`] (`None`: nothing).
+/// `nvf_play::control::Crosshair::ray`), its unit direction, the distance to the first
+/// thing it hits within [`RETICLE_REACH`] (`None`: nothing), and the body part location
+/// (`BodyLocation` enum, 0..=14) when that hit is on an actor with resolved body parts
+/// (`GetReticleTargetLimb`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Reticle {
     pub start: [f32; 3],
     pub dir: [f32; 3],
     pub hit: Option<f32>,
+    pub limb: Option<i32>,
 }
 
 /// How far the engine casts the crosshair's ray for PlaceAtReticle: the largest
@@ -101,7 +117,7 @@ impl Reticle {
 
 impl Default for Senses {
     fn default() -> Senses {
-        Senses { motion: BTreeMap::new(), first_person: true, always_subtitles: BTreeSet::new(), looks: BTreeMap::new(), weapon_told: BTreeMap::new(), open_states: BTreeMap::new(), anim: BTreeMap::new(), reticle: None, crosshair_ref: None, crosshair_far: None, grabbed: None, radiation: Default::default(), rad_zones: Vec::new(), rad_serial: 0, activating: BTreeMap::new(), camera_sees: BTreeMap::new() }
+        Senses { motion: BTreeMap::new(), first_person: true, always_subtitles: BTreeSet::new(), looks: BTreeMap::new(), weapon_told: BTreeMap::new(), open_states: BTreeMap::new(), anim: BTreeMap::new(), reticle: None, crosshair_ref: None, crosshair_far: None, activation_prompt_shown: None, grabbed: None, radiation: Default::default(), rad_zones: Vec::new(), rad_serial: 0, activating: BTreeMap::new(), camera_sees: BTreeMap::new(), camera_movement: [0.0; 2] }
     }
 }
 
@@ -126,15 +142,35 @@ impl Game<'_> {
         self.senses.motion.remove(&actor);
     }
 
+    /// Dispatch the extender's `OnPlayerGrab` / `OnPlayerRelease` event (plain and
+    /// colon-qualified `:formType`) for `r` [documented: GECK wiki OnPlayerGrab,
+    /// OnPlayerRelease; hypothesis: colon-qualified `:formType` dispatch and calling
+    /// reference `Some(r)`, matching `OnCrosshairOn`]. Free when no handler is registered.
+    fn dispatch_player_grab_event(&mut self, event: &str, lower: &str, prefix: &str, r: FormId) {
+        if !self.handlers.iter().any(|h| h.event == lower || h.event.starts_with(prefix)) {
+            return;
+        }
+        // Snapshot the canonical form type before callbacks can mutate the reference.
+        let ty = crate::functions::base_of(self, r)
+            .and_then(|base| self.data.sig(base))
+            .and_then(|sig| fnv_script::vm::form_type_code(&sig));
+        self.dispatch_event(event, vec![fnv_script::vm::XVal::Ref(r.0)], Some(r));
+        if let Some(ty) = ty {
+            self.dispatch_event(&format!("{event}:{ty}"), vec![fnv_script::vm::XVal::Ref(r.0)], Some(r));
+        }
+    }
+
     /// The engine tells what the player holds with the grab (docs/spec-notes/grab.md §4).
-    /// A change runs the OnRelease blocks of the reference let go, then the OnGrab
-    /// blocks of the one taken [documented: GECK wiki block-type list (OnGrab,
+    /// A change updates `senses.grabbed`, runs the OnRelease blocks and `OnPlayerRelease`
+    /// handlers for the reference let go, then the OnGrab blocks and `OnPlayerGrab`
+    /// handlers for the one taken [documented: GECK wiki block-type list (OnGrab,
     /// OnRelease) and the extender's OnPlayerGrab / OnPlayerRelease pages ("when the
     /// player picks up (Control Code 27) / releases (drops the grabbed ref)"); observed:
     /// codes 0x21 and 0x22, VCG01BrahminSkullSCRIPT sets CGTutorial stages 22 and 24 from
-    /// them, script-functions.md §3.3]. The order of a swap within one frame is
-    /// [hypothesis]; one grab key never swaps.
-    /// Returns which ran: (OnRelease, OnGrab).
+    /// them, script-functions.md §3.3]. Handler-vs-block order, colon-qualified form-type
+    /// delivery, and the order of a swap within one frame are [hypothesis]; one grab key
+    /// never swaps.
+    /// Returns which reference script blocks ran: (OnRelease, OnGrab).
     pub fn set_player_grab(&mut self, now: Option<FormId>) -> (bool, bool) {
         let before = self.senses.grabbed;
         if before == now {
@@ -142,14 +178,36 @@ impl Game<'_> {
         }
         self.senses.grabbed = now;
         let player = Some(FormId::PLAYER_REF);
-        let released = before.is_some_and(|r| self.ref_event(r, crate::game::event::ON_RELEASE, None, player));
-        let grabbed = now.is_some_and(|r| self.ref_event(r, crate::game::event::ON_GRAB, None, player));
+        let released = before.is_some_and(|r| {
+            let block = self.ref_event(r, crate::game::event::ON_RELEASE, None, player);
+            self.dispatch_player_grab_event("OnPlayerRelease", "onplayerrelease", "onplayerrelease:", r);
+            block
+        });
+        let grabbed = now.is_some_and(|r| {
+            let block = self.ref_event(r, crate::game::event::ON_GRAB, None, player);
+            self.dispatch_player_grab_event("OnPlayerGrab", "onplayergrab", "onplayergrab:", r);
+            block
+        });
         (released, grabbed)
     }
 
-    /// The engine tells whether the camera is in first person.
+    /// The engine tells whether the camera is in first person. Fires
+    /// `ShowOff:OnPOVChange` only on actual perspective transitions (`1` = first person,
+    /// `0` = third person), with calling reference `Player`; on 1P->3P `IsPC1stPerson`
+    /// still reads `1` inside the callback and `0` afterward, while on 3P->1P it reads
+    /// `1` inside and after [documented: GECK wiki ShowOff:OnPOVChange; observed
+    /// 2026-11-24: `w6t2p2_03_showoff_on_pov_change_toggle`].
     pub fn set_first_person(&mut self, on: bool) {
-        self.senses.first_person = on;
+        if self.senses.first_person == on {
+            return;
+        }
+        if on {
+            self.senses.first_person = true;
+            self.showoff_on_pov_change(true);
+        } else {
+            self.showoff_on_pov_change(false);
+            self.senses.first_person = false;
+        }
     }
 
     pub fn motion(&self, actor: FormId) -> Motion {
@@ -171,6 +229,34 @@ impl Game<'_> {
     /// it runs, the engine's `script_look.rs` the others).
     pub fn body_looks(&self) -> Vec<(FormId, FormId)> {
         self.senses.looks.iter().filter(|(_, l)| l.rotate_body).map(|(a, l)| (*a, l.target)).collect()
+    }
+
+    /// A script's Look ends once its target leaves the loaded area [documented: GECK wiki
+    /// Look, "until StopLook or the target leaves the loaded area"] (#7056): every frame
+    /// ([`Game::tick`]) the looks whose target is not in a loaded cell are let go, as
+    /// StopLook lets one go. A target that is disabled or deleted is let go the same way
+    /// [hypothesis: the wiki line names only leaving the loaded area; a script that
+    /// disables the target and enables it again would have to call Look again]. "In the
+    /// loaded area" is
+    /// [`Game::present_in_loaded_space`] in any space: a target moved from one loaded cell
+    /// to another keeps the look, and a run with no cells loaded (headless) keeps every
+    /// look. The player is always in the loaded area. Checked after the frame's scripts: a
+    /// MoveTo of the player loads its new cells at once (`Game::player_entered`), so a
+    /// target a script moves along with the player is never seen out of them.
+    pub(crate) fn end_looks_out_of_loaded_area(&mut self) {
+        if self.senses.looks.is_empty() {
+            return;
+        }
+        let gone: Vec<FormId> = self
+            .senses
+            .looks
+            .iter()
+            .filter(|(_, l)| l.target != FormId::PLAYER_REF && !self.present_in_loaded_space(l.target, None))
+            .map(|(a, _)| *a)
+            .collect();
+        for a in gone {
+            self.senses.looks.remove(&a);
+        }
     }
 }
 
@@ -233,7 +319,8 @@ impl Game<'_> {
 /// [documented: GECK wiki IsWaterObject, "Returns 1 if the object currently being
 /// activated is Placeable Water. Used in vanilla game for drinking animation"]. Placeable
 /// water is taken as an activator with a Water Type (ACTI WNAM: the sinks, toilets and
-/// pumps the player drinks from, [`Game::drink_water`]) [hypothesis]; "being activated"
+/// pumps the player drinks from), a placed water (PWAT) or cell water drunk from
+/// ([`Game::drink_water`], #8372) [hypothesis]; "being activated"
 /// as activated within [`ACTIVATING_SECONDS`] [design]. Its one use is the condition of
 /// the idle `ActWaterSource` [observed: FalloutNV.esm].
 pub fn is_water_object(g: &mut Game, ctx: &Ctx, _a: &Args) -> Result<Value, String> {
@@ -407,6 +494,18 @@ impl Game<'_> {
     /// to fight unless its package goes on during combat ("Continue During Combat")
     /// [hypothesis]. A teammate following the player sneaks while the player does
     /// [documented: GECK wiki SetPlayerTeammate].
+    /// Whether the owner of a detection event sneaks, for those who hear it: the player
+    /// by its own sneak state (`player_sneaking`, which [`Game::sneaks`] does not answer),
+    /// any other actor by [`Game::sneaks`] [design, #7363: an NPC's event is measured as
+    /// the player's is].
+    pub fn event_owner_sneaks(&self, owner: FormId, player_sneaking: bool) -> bool {
+        if owner == FormId::PLAYER_REF {
+            player_sneaking
+        } else {
+            self.sneaks(owner)
+        }
+    }
+
     pub fn sneaks(&self, actor: FormId) -> bool {
         if actor == FormId::PLAYER_REF || self.extra.get(&actor).is_some_and(|e| e.dead) {
             return false;
@@ -430,8 +529,9 @@ impl Game<'_> {
         if fighting && self.awareness.crouching.contains(&actor) {
             return true;
         }
-        // A person hiding at its flee spot, in any combat state (§12.2.1).
-        if self.at_flee_spot(actor) && self.world.placed.get(actor).is_some_and(|p| &p.sig == b"ACHR") {
+        // A person hiding at its flee spot, in any combat state (§12.2.1). A person by its
+        // base record, so a PlaceAtMe spawn counts as well as a placed ACHR (#5541).
+        if self.at_flee_spot(actor) && self.is_human_npc(actor) {
             return true;
         }
         // A teammate following the player imitates the player's sneak state
@@ -462,3 +562,274 @@ pub fn get_radiation_level(g: &mut Game, ctx: &Ctx, _a: &Args) -> Result<Value, 
     let r = ctx.subject()?;
     Ok(Value::Num(if r == FormId::PLAYER_REF { g.radiation().resisted } else { 0.0 }))
 }
+
+#[cfg(test)]
+mod player_grab_event_tests {
+    use crate::common::*;
+    use crate::game::{event, Game, GameConfig, RunCtx};
+    use crate::GameData;
+    use fnv_esm::{LoadOrder, Plugin, Schema};
+    use fnv_script::vm::XVal;
+    use fnv_script::FunctionTable;
+    use fnv_sim::{FormId, FormStore, RefTable, SimConfig, World};
+
+    const CELL_ID: u32 = 0x200;
+    const MISC_BASE: u32 = 0x800;
+    const ACTI_BASE: u32 = 0x801;
+    const SCRIPT_ID: u32 = 0x802;
+    const GRAB_LIST: u32 = 0x803;
+    const MISC_REF: FormId = FormId(0x300);
+    const ACTI_REF: FormId = FormId(0x301);
+
+    const G_BLOCK_GRAB: u32 = 0xA00;
+    const G_BLOCK_REL: u32 = 0xA01;
+    const G_PLAIN_GRAB: u32 = 0xA02;
+    const G_PLAIN_REL: u32 = 0xA03;
+    const G_TYPE_MISC_GRAB: u32 = 0xA04;
+    const G_TYPE_ACTI_GRAB: u32 = 0xA05;
+    const G_TYPE_WEAP_GRAB: u32 = 0xA06;
+    const G_TYPE_MISC_REL: u32 = 0xA07;
+    const G_FIRST_BASE: u32 = 0xA08;
+    const G_FIRST_LIST: u32 = 0xA09;
+    const G_ALT_FILTER: u32 = 0xA0A;
+    const G_ORDER: u32 = 0xA0B;
+    const G_GRAB_SEEN: u32 = 0xA0C;
+    const G_REL_SEEN: u32 = 0xA0D;
+    const G_NAME_OK: u32 = 0xA0E;
+
+    const UDF_GRAB: u32 = 0xB00;
+    const UDF_REL: u32 = 0xB01;
+
+    struct Fixture {
+        data: GameData,
+        forms: FormStore,
+        refs: RefTable,
+    }
+
+    fn glob(id: u32, edid: &str) -> Vec<u8> {
+        record(b"GLOB", 0, id, &[sub(b"EDID", z(edid)), sub(b"FNAM", vec![b'f']), sub(b"FLTV", 0f32.to_le_bytes().to_vec())])
+    }
+
+    fn udf(id: u32, edid: &str, source: &str) -> Vec<u8> {
+        let mut fields = vec![sub(b"EDID", z(edid))];
+        fields.extend(unit(0, &script(&[(0, None, Vec::new())]), &[], &[]));
+        fields.push(sub(b"SCTX", source.as_bytes().to_vec()));
+        record(b"SCPT", 0, id, &fields)
+    }
+
+    fn placed(id: FormId, edid: &str, base: u32) -> Vec<u8> {
+        let data = [0f32; 6].iter().flat_map(|v| v.to_le_bytes()).collect();
+        record(b"REFR", 0, id.0, &[sub(b"EDID", z(edid)), sub(b"NAME", base.to_le_bytes().to_vec()), sub(b"DATA", data)])
+    }
+
+    fn fixture() -> Fixture {
+        let globs = [
+            glob(G_BLOCK_GRAB, "BlockGrab"),
+            glob(G_BLOCK_REL, "BlockRel"),
+            glob(G_PLAIN_GRAB, "PlainGrab"),
+            glob(G_PLAIN_REL, "PlainRel"),
+            glob(G_TYPE_MISC_GRAB, "TypeMiscGrab"),
+            glob(G_TYPE_ACTI_GRAB, "TypeActiGrab"),
+            glob(G_TYPE_WEAP_GRAB, "TypeWeapGrab"),
+            glob(G_TYPE_MISC_REL, "TypeMiscRel"),
+            glob(G_FIRST_BASE, "FirstBase"),
+            glob(G_FIRST_LIST, "FirstList"),
+            glob(G_ALT_FILTER, "AltFilter"),
+            glob(G_ORDER, "OrderLog"),
+            glob(G_GRAB_SEEN, "GrabSeen"),
+            glob(G_REL_SEEN, "RelSeen"),
+            glob(G_NAME_OK, "NameOk"),
+        ]
+        .concat();
+        // Object script on ACTI_BASE with real OnGrab and OnRelease blocks (string_var admits SCTX).
+        let mut acti_scpt_fields = vec![sub(b"EDID", z("GrabActiScript"))];
+        acti_scpt_fields.extend(unit(
+            0,
+            &script(&[(event::ON_GRAB, None, Vec::new()), (event::ON_RELEASE, None, Vec::new())]),
+            &[],
+            &[],
+        ));
+        acti_scpt_fields.push(sub(
+            b"SCTX",
+            b"scn GrabActiScript\nstring_var sMarker\nBegin OnGrab\n  set BlockGrab to BlockGrab + 1\n  set OrderLog to OrderLog * 10 + 1\nEnd\nBegin OnRelease\n  set BlockRel to BlockRel + 1\n  set OrderLog to OrderLog * 10 + 2\nEnd\n".to_vec(),
+        ));
+        let scpts = [
+            record(b"SCPT", 0, SCRIPT_ID, &acti_scpt_fields),
+            udf(
+                UDF_GRAB,
+                "GrabEventUdf",
+                "scn GrabEventUdf\nref rItem\nstring_var sMarker\nBegin Function {rItem}\n  set PlainGrab to PlainGrab + 1\n  set OrderLog to OrderLog * 10 + 3\n  if eval (IsPlayerGrabbedRef rItem) && (GetPlayerGrabbedRef == rItem)\n    set GrabSeen to GrabSeen + 1\n  endif\n  if eval (GetCurrentEventName) == \"OnPlayerGrab\"\n    set NameOk to NameOk + 1\n  endif\nEnd\n",
+            ),
+            udf(
+                UDF_REL,
+                "RelEventUdf",
+                "scn RelEventUdf\nref rItem\nstring_var sMarker\nBegin Function {rItem}\n  set PlainRel to PlainRel + 1\n  set OrderLog to OrderLog * 10 + 4\n  if eval !(IsPlayerGrabbedRef rItem) && (GetPlayerGrabbedRef != rItem)\n    set RelSeen to RelSeen + 1\n  endif\n  if eval (GetCurrentEventName) == \"OnPlayerRelease\"\n    set NameOk to NameOk + 10\n  endif\nEnd\n",
+            ),
+        ]
+        .concat();
+        let misc = record(b"MISC", 0, MISC_BASE, &[sub(b"EDID", z("GrabMiscBase"))]);
+        let acti = record(b"ACTI", 0, ACTI_BASE, &[sub(b"EDID", z("GrabActiBase")), sub(b"SCRI", SCRIPT_ID.to_le_bytes().to_vec())]);
+        let flst = record(b"FLST", 0, GRAB_LIST, &[sub(b"EDID", z("GrabFilterList")), sub(b"LNAM", ACTI_BASE.to_le_bytes().to_vec())]);
+        let npc = record(b"NPC_", 0, FormId::PLAYER_BASE.0, &[sub(b"EDID", z("Player"))]);
+        let refs = [
+            record(b"ACHR", 0, FormId::PLAYER_REF.0, &[sub(b"EDID", z("PlayerREF")), sub(b"NAME", FormId::PLAYER_BASE.0.to_le_bytes().to_vec())]),
+            placed(MISC_REF, "GrabMiscRef", MISC_BASE),
+            placed(ACTI_REF, "GrabActiRef", ACTI_BASE),
+        ]
+        .concat();
+        let cell = [
+            record(b"CELL", 0, CELL_ID, &[sub(b"EDID", z("GrabCell"))]),
+            group(CELL_ID.to_le_bytes(), 6, &group(CELL_ID.to_le_bytes(), 9, &refs)),
+        ]
+        .concat();
+        let bytes = [
+            tes4(),
+            top(b"GLOB", &globs),
+            top(b"SCPT", &scpts),
+            top(b"MISC", &misc),
+            top(b"ACTI", &acti),
+            top(b"FLST", &flst),
+            top(b"NPC_", &npc),
+            top(b"CELL", &group(0i32.to_le_bytes(), 2, &group(0i32.to_le_bytes(), 3, &cell))),
+        ]
+        .concat();
+        let plugins = [Plugin::parse(&bytes, "PlayerGrabEvents.esm".into()).unwrap()];
+        let lo = LoadOrder::new(&plugins).unwrap();
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schemas");
+        let schema = Schema::load_dir(root.join("fnv")).unwrap();
+        let path = root.join("script/functions.json");
+        let catalogue = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let forms = FormStore::build(&lo, &schema);
+        let refs = RefTable::build(&lo, &schema);
+        let data = GameData::build(&lo, &schema, FunctionTable::load(&path).unwrap(), &catalogue, &refs);
+        assert_eq!(data.source_units.len(), 3, "all three synthetic scripts must be admitted from SCTX: {:?}", data.source_units);
+        assert!(data.source_units.iter().all(|u| u.error.is_none()), "source compile errors: {:?}", data.source_units);
+        Fixture { data, forms, refs }
+    }
+
+    fn game(f: &Fixture) -> Game<'_> {
+        Game::new(&f.data, World::new(&f.forms, &f.refs, SimConfig::default()), GameConfig { strict: true, ..Default::default() })
+    }
+
+    fn q(g: &mut Game, body: &str) -> XVal {
+        g.run_query(&format!("Begin Function {{}}\n{body}\nEnd\n"), RunCtx { self_ref: Some(FormId::PLAYER_REF), ..Default::default() })
+            .unwrap_or_else(|e| panic!("{body}: {e}"))
+    }
+
+    fn glob_val(g: &Game, id: u32) -> f32 {
+        g.world.global(FormId(id)).unwrap()
+    }
+
+    fn aux_ref(g: &mut Game, key: &str, idx: u32) -> FormId {
+        match q(g, &format!("SetFunctionValue (PlayerREF.AuxVarGetRef \"{key}\" {idx})")) {
+            XVal::Ref(r) => FormId(r),
+            v => panic!("AuxVarGetRef {key}[{idx}]: {v:?}"),
+        }
+    }
+
+    #[test]
+    fn on_player_grab_and_release_dispatch_plain_typed_filtered_symmetric_and_removed() {
+        let f = fixture();
+        let mut g = game(&f);
+
+        // Vanilla / no-handler control: unscripted ref produces (false, false) and no events.
+        assert_eq!(g.set_player_grab(Some(MISC_REF)), (false, false));
+        assert_eq!(g.set_player_grab(None), (false, false));
+
+        // Register plain UDFs, typed handlers (MISC=31, ACTI=21, WEAP=40), base/list filters, and SetEventHandlerAlt.
+        q(
+            &mut g,
+            "SetEventHandler \"OnPlayerGrab\" GrabEventUdf \"priority\"::2\n\
+             SetEventHandler \"OnPlayerRelease\" RelEventUdf \"priority\"::2\n\
+             SetEventHandler \"OnPlayerGrab\" (Begin Function {ref r}\n  PlayerREF.AuxVarSetRef \"*grabbed\" r -1\nEnd) \"priority\"::1\n\
+             SetEventHandler \"OnPlayerRelease\" (Begin Function {ref r}\n  PlayerREF.AuxVarSetRef \"*released\" r -1\nEnd) \"priority\"::1\n\
+             SetEventHandler \"OnPlayerGrab:31\" (Begin Function {ref r}\n  set TypeMiscGrab to TypeMiscGrab + 1\nEnd)\n\
+             SetEventHandler \"OnPlayerGrab:21\" (Begin Function {ref r}\n  set TypeActiGrab to TypeActiGrab + 1\nEnd)\n\
+             SetEventHandler \"OnPlayerGrab:40\" (Begin Function {ref r}\n  set TypeWeapGrab to TypeWeapGrab + 1\nEnd)\n\
+             SetEventHandler \"OnPlayerRelease:31\" (Begin Function {ref r}\n  set TypeMiscRel to TypeMiscRel + 1\nEnd)\n\
+             SetEventHandler \"OnPlayerGrab\" (Begin Function {ref r}\n  set FirstBase to FirstBase + 1\nEnd) \"first\"::GrabMiscBase\n\
+             SetEventHandler \"OnPlayerGrab\" (Begin Function {ref r}\n  set FirstList to FirstList + 1\nEnd) \"first\"::GrabFilterList\n\
+             SetEventHandlerAlt \"OnPlayerGrab\" (Begin Function {ref r}\n  set AltFilter to AltFilter + 1\nEnd) 0::GrabActiRef 1::GrabActiBase",
+        );
+
+        // Grab MISC_REF: fires plain, :31, first::GrabMiscBase; repeating does not double-fire.
+        assert_eq!(g.set_player_grab(Some(MISC_REF)), (false, false));
+        assert_eq!(g.set_player_grab(Some(MISC_REF)), (false, false));
+        assert_eq!(glob_val(&g, G_PLAIN_GRAB), 1.0);
+        assert_eq!(glob_val(&g, G_TYPE_MISC_GRAB), 1.0);
+        assert_eq!(glob_val(&g, G_TYPE_ACTI_GRAB), 0.0);
+        assert_eq!(glob_val(&g, G_TYPE_WEAP_GRAB), 0.0);
+        assert_eq!(glob_val(&g, G_FIRST_BASE), 1.0);
+        assert_eq!(glob_val(&g, G_FIRST_LIST), 0.0);
+        assert_eq!(glob_val(&g, G_ALT_FILTER), 0.0);
+        assert_eq!(glob_val(&g, G_GRAB_SEEN), 1.0);
+        assert_eq!(glob_val(&g, G_NAME_OK), 1.0);
+        assert_eq!(aux_ref(&mut g, "*grabbed", 0), MISC_REF);
+
+        // Direct swap MISC_REF -> ACTI_REF: releases MISC_REF first, then runs ACTI_REF's OnGrab block and handlers.
+        assert_eq!(g.set_player_grab(Some(ACTI_REF)), (false, true));
+        assert_eq!(glob_val(&g, G_PLAIN_REL), 1.0);
+        assert_eq!(glob_val(&g, G_TYPE_MISC_REL), 1.0);
+        assert_eq!(glob_val(&g, G_REL_SEEN), 1.0);
+        assert_eq!(aux_ref(&mut g, "*released", 0), MISC_REF);
+        assert_eq!(glob_val(&g, G_BLOCK_GRAB), 1.0);
+        assert_eq!(glob_val(&g, G_PLAIN_GRAB), 2.0);
+        assert_eq!(glob_val(&g, G_TYPE_ACTI_GRAB), 1.0);
+        assert_eq!(glob_val(&g, G_FIRST_LIST), 1.0);
+        assert_eq!(glob_val(&g, G_ALT_FILTER), 1.0);
+        assert_eq!(glob_val(&g, G_GRAB_SEEN), 2.0);
+        assert_eq!(glob_val(&g, G_NAME_OK), 12.0);
+        assert_eq!(aux_ref(&mut g, "*grabbed", 1), ACTI_REF);
+
+        // Release ACTI_REF: runs OnRelease block then OnPlayerRelease; repeating None does not double-fire.
+        assert_eq!(g.set_player_grab(None), (true, false));
+        assert_eq!(g.set_player_grab(None), (false, false));
+        assert_eq!(glob_val(&g, G_BLOCK_REL), 1.0);
+        assert_eq!(glob_val(&g, G_PLAIN_REL), 2.0);
+        assert_eq!(glob_val(&g, G_REL_SEEN), 2.0);
+        assert_eq!(glob_val(&g, G_NAME_OK), 22.0);
+        assert_eq!(aux_ref(&mut g, "*released", 1), ACTI_REF);
+        // Order: 3 (MISC grab) -> 4 (MISC release) -> 1 (ACTI OnGrab block) -> 3 (ACTI grab) -> 2 (ACTI OnRelease block) -> 4 (ACTI release).
+        assert_eq!(glob_val(&g, G_ORDER), 341324.0);
+
+        // RemoveEventHandler stops GrabEventUdf while typed/filter handlers still run.
+        assert_eq!(q(&mut g, "SetFunctionValue (RemoveEventHandler \"OnPlayerGrab\" GrabEventUdf)"), XVal::Num(1.0));
+        assert_eq!(g.set_player_grab(Some(MISC_REF)), (false, false));
+        assert_eq!(glob_val(&g, G_PLAIN_GRAB), 2.0, "removed handler must not fire");
+        assert_eq!(glob_val(&g, G_TYPE_MISC_GRAB), 2.0, "remaining typed handler still fires");
+        assert_eq!(g.set_player_grab(None), (false, false));
+        assert_eq!(glob_val(&g, G_PLAIN_REL), 3.0);
+        assert!(
+            g.events.iter().all(|e| !matches!(e.kind, crate::trace::EventKind::ScriptError { .. })),
+            "unexpected script errors: {:?}",
+            g.events
+        );
+    }
+
+    #[test]
+    fn get_is_activation_prompt_shown_respects_explicit_flag_and_headless_fallback() {
+        let f = fixture();
+        let mut g = game(&f);
+
+        // Headless default (`activation_prompt_shown == None`) falls back to `crosshair_ref.is_some()`.
+        assert_eq!(q(&mut g, "SetFunctionValue (GetIsActivationPromptShown)"), XVal::Num(0.0));
+        g.set_crosshair_ref(Some(MISC_REF));
+        assert_eq!(q(&mut g, "SetFunctionValue (GetIsActivationPromptShown)"), XVal::Num(1.0));
+
+        // Explicit `Some(false)` suppresses the prompt even when a ref is under the crosshair.
+        g.senses.activation_prompt_shown = Some(false);
+        assert_eq!(q(&mut g, "SetFunctionValue (GetIsActivationPromptShown)"), XVal::Num(0.0));
+
+        // Explicit `Some(true)` reports 1 while no menu is open, and 0 when a menu is open.
+        g.senses.activation_prompt_shown = Some(true);
+        assert_eq!(q(&mut g, "SetFunctionValue (GetIsActivationPromptShown)"), XVal::Num(1.0));
+        g.menu = Some(1002);
+        assert_eq!(q(&mut g, "SetFunctionValue (GetIsActivationPromptShown)"), XVal::Num(0.0));
+        g.menu = None;
+        assert_eq!(q(&mut g, "SetFunctionValue (GetIsActivationPromptShown)"), XVal::Num(1.0));
+    }
+}
+
+#[cfg(test)]
+#[path = "spawned_person_tests.rs"]
+mod spawned_person_tests;

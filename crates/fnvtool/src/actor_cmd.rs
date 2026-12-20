@@ -52,7 +52,7 @@ pub fn run(cmd: ActorCmd) -> anyhow::Result<Value> {
             let plugins = open_load_order(&lo)?;
             let order = LoadOrder::new(&plugins)?;
             let actors = ActorForms::build(&order, &schema);
-            let vfs = fnv_vfs::Vfs::open_for_plugins(&lo.data_dir, &lo.plugins).with_context(|| lo.data_dir.display().to_string())?;
+            let vfs = fnv_vfs::Vfs::open_for_plugins(&lo.data_dir, &lo.resolved()?).with_context(|| lo.data_dir.display().to_string())?;
             Ok(crate::actor_creator::report(&actors, |p| vfs.read(p).and_then(Result::ok)))
         }
         ActorCmd::Appearance { lo, schema, reference, cell, all, deterministic } => {
@@ -142,7 +142,7 @@ pub fn run(cmd: ActorCmd) -> anyhow::Result<Value> {
             let schema = Schema::load_dir(&schema_dir).with_context(|| schema_dir.display().to_string())?;
             let nif_dir = nif_schema.unwrap_or_else(|| schema_dir.parent().map(|p| p.join("nif")).unwrap_or_default());
             let nif = fnv_nif::Schema::load_dir(&nif_dir).with_context(|| nif_dir.display().to_string())?;
-            let vfs = fnv_vfs::Vfs::open_for_plugins(&lo_args.data_dir, &lo_args.plugins).with_context(|| lo_args.data_dir.display().to_string())?;
+            let vfs = fnv_vfs::Vfs::open_for_plugins(&lo_args.data_dir, &lo_args.resolved()?).with_context(|| lo_args.data_dir.display().to_string())?;
             let plugins = open_load_order(&lo_args)?;
             let lo = LoadOrder::new(&plugins)?;
             let mut v = crate::actor_creature_weapons::report(&lo, &schema, &vfs, &nif);
@@ -441,8 +441,18 @@ fn meshes(
         .collect();
     let mut first_person: BTreeMap<String, u64> = BTreeMap::new();
     let mut by_partition = Vec::new();
+    // Models with `Arms…` shapes that keep a sleeve inside a shape named for something else,
+    // beside other pieces: the arms draw that shape's arm partitions alone (#5839).
+    let mut limb_in_other = Vec::new();
     for model in &upper {
         let Ok(part) = load(model) else { continue };
+        if !fnv_actor::first_person::arms_by_partition(part.shape_names.iter().map(String::as_str)) {
+            for (n, bp) in &part.shape_body_parts {
+                if fnv_actor::first_person::limb_in_other_shape(n, bp.iter().copied()) {
+                    limb_in_other.push(json!({"model": model, "shape": n, "body_parts": bp}));
+                }
+            }
+        }
         let kind = if !fnv_actor::first_person::arms_by_partition(part.shape_names.iter().map(String::as_str)) {
             "Arms shapes"
         } else if part.shape_body_parts.iter().any(|(n, bp)| fnv_actor::first_person::partition_arm_shape(n, bp.iter().copied())) {
@@ -458,6 +468,7 @@ fn meshes(
         "schema": "fnv.actor.meshes/1",
         "upper_body_first_person": first_person,
         "upper_body_by_partition": by_partition,
+        "upper_body_limb_in_other_shapes": limb_in_other,
         "pairs": pairs.len(),
         "part_kinds": kinds,
         "armor_models": worn.len(),

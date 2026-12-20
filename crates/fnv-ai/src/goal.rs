@@ -237,6 +237,9 @@ pub struct Flee {
     pub from: Option<FormId>,
     /// Game units; [`flee_distance`] when the target names none.
     pub distance: f32,
+    /// Where it runs to: the package's location ([`Goal::Near`], [`Goal::Inside`]);
+    /// [`Goal::Here`] for "near current location", where it is already; `None` for a
+    /// package without a location, which runs straight away from the threat.
     pub to: Option<Box<Goal>>,
 }
 
@@ -286,49 +289,133 @@ pub enum Trigger {
     Never,
 }
 
-/// How far inside a trigger box's sides a target is walked to ([`Trigger::lead_point`])
-/// [our choice].
-const LEAD_MARGIN: f32 = 48.0;
-/// The share of a trigger radius a target is walked to within [our choice].
-const LEAD_INSIDE_RADIUS: f32 = 0.75;
+/// Standing collision capsule radius & height matching `fnv_phys::character::CharacterParams::default()`
+/// and `nvf_play::script_trigger`, so Dialogue/Ambush trigger boxes agree with OnTrigger
+/// capsule overlap at box/sphere boundaries (avoids freezing player controls outside a
+/// trigger box that AI considers unentered).
+const ACTOR_CAPSULE_RADIUS: f32 = 22.0;
+const ACTOR_CAPSULE_HEIGHT: f32 = 128.9;
 
-/// How much of an actor is tested against a trigger location's volume: its feet, its
-/// middle and its head, this far apart [our choice; the game tests the actor's
-/// collision object against trigger volumes, docs/spec-notes/level-design.md §11.2].
+/// Height steps when checking a point-only trigger fallback without an actor capsule.
 const BODY_STEP: f32 = 64.0;
 
-/// Whether a point is inside the volume a reference carries (REFR XPRM), where the
-/// reference is now.
-fn in_volume(game: &Game, reference: FormId, p: [f32; 3]) -> bool {
+/// Primitive volume carried by `reference` (script `AddPrimitive`/`SetPrimitiveBound` override
+/// via `Game::script_primitive`, which excludes shape 3 collision planes, else `REFR XPRM`).
+/// Returns `(is_sphere, half_extents_or_radius)`.
+fn trigger_primitive(game: &Game, reference: FormId) -> Option<(bool, [f32; 3])> {
+    if let Some((sphere, bounds)) = game.script_primitive(reference) {
+        return Some((sphere, bounds.map(f32::abs)));
+    }
+    let prim = game.world.placed.get(reference)?.primitive?;
+    Some((prim.sphere, prim.bounds.map(f32::abs)))
+}
+
+/// Whether an upright capsule at `feet` overlaps the volume carried by `reference`.
+fn capsule_in_volume(game: &Game, reference: FormId, feet: [f32; 3], radius: f32, height: f32) -> bool {
     let Some(placed) = game.world.placed.get(reference) else { return false };
-    let Some(prim) = placed.primitive else { return false };
+    let Some((sphere, bounds)) = trigger_primitive(game, reference) else { return false };
     let (pos, rot) = match game.world.peek(reference) {
         Some(s) => (s.pos, s.rot),
         None => (placed.pos, placed.rot),
     };
+    let trig_scale = (fnv_game::functions::scale_of(game, reference) as f32).max(0.0);
+    let scale = if trig_scale > 0.0 { trig_scale } else { 1.0 };
     // world = pos + R·local·scale, R row-major (`fnv_world::transform::ref_rotation`).
-    let r = fnv_world::transform::ref_rotation(rot);
-    let scale = placed.scale.filter(|s| *s > 0.0).unwrap_or(1.0);
-    let d = [p[0] - pos[0], p[1] - pos[1], p[2] - pos[2]];
-    let local = [0, 1, 2].map(|i| (r[i] * d[0] + r[3 + i] * d[1] + r[6 + i] * d[2]) / scale);
-    if prim.sphere {
-        local.iter().map(|v| v * v).sum::<f32>() <= prim.bounds[0] * prim.bounds[0]
+    let rot_m = fnv_world::transform::ref_rotation(rot);
+    let to_local = |p: [f32; 3]| -> [f32; 3] {
+        let d = [p[0] - pos[0], p[1] - pos[1], p[2] - pos[2]];
+        [0, 1, 2].map(|i| (rot_m[i] * d[0] + rot_m[3 + i] * d[1] + rot_m[6 + i] * d[2]) / scale)
+    };
+    let cap_r = radius.max(0.0);
+    let (lo, hi) = if height > 2.0 * cap_r { (cap_r, height - cap_r) } else { (height * 0.5, height * 0.5) };
+    let a = to_local([feet[0], feet[1], feet[2] + lo]);
+    let b = to_local([feet[0], feet[1], feet[2] + hi]);
+    let r = cap_r / scale;
+    let at = |t: f32| [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t];
+    if sphere {
+        let ab = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+        let len2: f32 = ab.iter().map(|v| v * v).sum();
+        let t = if len2 > 0.0 { (-(a[0] * ab[0] + a[1] * ab[1] + a[2] * ab[2]) / len2).clamp(0.0, 1.0) } else { 0.0 };
+        let p = at(t);
+        let d2: f32 = p.iter().map(|v| v * v).sum();
+        let reach = bounds[0] + r;
+        d2 <= reach * reach
     } else {
-        (0..3).all(|i| local[i].abs() <= prim.bounds[i])
+        let dist2 = |t: f32| -> f32 {
+            let p = at(t);
+            (0..3).map(|i| (p[i].abs() - bounds[i]).max(0.0)).map(|v| v * v).sum()
+        };
+        const GOLDEN: f32 = 0.618_034;
+        let (mut lo_t, mut hi_t) = (0.0f32, 1.0f32);
+        let (mut x1, mut x2) = (hi_t - GOLDEN * (hi_t - lo_t), lo_t + GOLDEN * (hi_t - lo_t));
+        let (mut f1, mut f2) = (dist2(x1), dist2(x2));
+        for _ in 0..40 {
+            if f1 <= f2 {
+                hi_t = x2;
+                (x2, f2) = (x1, f1);
+                x1 = hi_t - GOLDEN * (hi_t - lo_t);
+                f1 = dist2(x1);
+            } else {
+                lo_t = x1;
+                (x1, f1) = (x2, f2);
+                x2 = lo_t + GOLDEN * (hi_t - lo_t);
+                f2 = dist2(x2);
+            }
+        }
+        dist2(0.5 * (lo_t + hi_t)) <= r * r
     }
+}
+
+/// Whether `target_id`'s collision capsule at `feet` overlaps the trigger volume carried by
+/// `reference`. Uses the player's live physics capsule (`Game::player.live_capsule`) when
+/// available (matching `nvf_play::script_trigger`, including crouch resizing and ignoring
+/// `SetScale` on the physics collider), falling back to `22.0 × 128.9` scaled by `GetScale`
+/// for headless tests and ordinary NPCs.
+fn actor_in_volume(game: &Game, reference: FormId, target_id: FormId, feet: [f32; 3]) -> bool {
+    let (radius, height) = if target_id == FormId::PLAYER_REF {
+        if let Some([radius, height]) = game.player.live_capsule {
+            (radius, height)
+        } else {
+            let k = (fnv_game::functions::scale_of(game, target_id) as f32).max(0.0);
+            (ACTOR_CAPSULE_RADIUS * k, ACTOR_CAPSULE_HEIGHT * k)
+        }
+    } else {
+        let k = (fnv_game::functions::scale_of(game, target_id) as f32).max(0.0);
+        (ACTOR_CAPSULE_RADIUS * k, ACTOR_CAPSULE_HEIGHT * k)
+    };
+    capsule_in_volume(game, reference, feet, radius, height)
 }
 
 impl Trigger {
     /// Whether the target, standing at `target`, is in the trigger location of an
     /// actor standing at `feet`. Without a trigger location this always holds.
     pub fn holds(&self, game: &Game, feet: Place, target: Place) -> bool {
+        self.holds_inner(game, feet, None, target)
+    }
+
+    /// Like [`Trigger::holds`], testing `target_id`'s scaled collision capsule against
+    /// `XPRM` / `AddPrimitive` trigger volumes so AI trigger checks agree with script
+    /// `OnTrigger` volume checks.
+    pub fn holds_actor(&self, game: &Game, feet: Place, target_id: FormId, target: Place) -> bool {
+        self.holds_inner(game, feet, Some(target_id), target)
+    }
+
+    fn holds_inner(&self, game: &Game, feet: Place, target_id: Option<FormId>, target: Place) -> bool {
         let near = |place: Place, radius: f32| place.space == target.space && radius > 0.0 && dist(place.pos, target.pos) <= radius;
         match self {
             Trigger::None => true,
             Trigger::NearReference { reference, radius } => {
                 let Some(place) = place_of_ref(game, *reference) else { return false };
-                let body = |i: usize| [target.pos[0], target.pos[1], target.pos[2] + BODY_STEP * i as f32];
-                near(place, *radius) || place.space == target.space && (0..3).any(|i| in_volume(game, *reference, body(i)))
+                if near(place, *radius) {
+                    return true;
+                }
+                if place.space != target.space {
+                    return false;
+                }
+                match target_id {
+                    Some(id) => actor_in_volume(game, *reference, id, target.pos),
+                    None => (0..3).any(|i| capsule_in_volume(game, *reference, [target.pos[0], target.pos[1], target.pos[2] + BODY_STEP * i as f32], 0.0, 0.0)),
+                }
             }
             Trigger::Near { place, radius } => near(*place, *radius),
             Trigger::NearActor { radius } => near(feet, *radius),
@@ -337,60 +424,12 @@ impl Trigger {
         }
     }
 
-    /// Where to walk a target standing at `target` so that it is in the trigger
-    /// location: the nearest point a little inside its volume, or inside its radius,
-    /// at the target's height. `None` for a cell or no room.
-    pub fn lead_point(&self, game: &Game, feet: Place, target: Place) -> Option<[f32; 3]> {
-        let toward = |centre: Place, radius: f32| -> Option<[f32; 3]> {
-            if centre.space != target.space || radius <= 0.0 {
-                return None;
-            }
-            let (dx, dy) = (target.pos[0] - centre.pos[0], target.pos[1] - centre.pos[1]);
-            let len = dx.hypot(dy);
-            let keep = radius * LEAD_INSIDE_RADIUS;
-            if len <= keep {
-                return Some(target.pos);
-            }
-            Some([centre.pos[0] + dx / len * keep, centre.pos[1] + dy / len * keep, target.pos[2]])
-        };
-        match self {
-            Trigger::NearReference { reference, radius } => {
-                let place = place_of_ref(game, *reference)?;
-                if place.space != target.space {
-                    return None;
-                }
-                match game.world.placed.get(*reference).and_then(|p| p.primitive.map(|prim| (p, prim))) {
-                    Some((placed, prim)) if !prim.sphere => {
-                        let (pos, rot) = game.world.peek(*reference).map_or((placed.pos, placed.rot), |s| (s.pos, s.rot));
-                        let r = fnv_world::transform::ref_rotation(rot);
-                        let scale = placed.scale.filter(|s| *s > 0.0).unwrap_or(1.0);
-                        let d = [target.pos[0] - pos[0], target.pos[1] - pos[1], target.pos[2] - pos[2]];
-                        let mut local = [0, 1, 2].map(|i| (r[i] * d[0] + r[3 + i] * d[1] + r[6 + i] * d[2]) / scale);
-                        // x and y into the box, a margin inside its sides; the height kept.
-                        for (i, l) in local.iter_mut().enumerate().take(2) {
-                            let half = prim.bounds[i];
-                            let keep = (half - LEAD_MARGIN.min(half / 2.0)).max(0.0);
-                            *l = l.clamp(-keep, keep);
-                        }
-                        let w = [0, 1, 2].map(|i| (r[3 * i] * local[0] + r[3 * i + 1] * local[1] + r[3 * i + 2] * local[2]) * scale);
-                        Some([pos[0] + w[0], pos[1] + w[1], target.pos[2]])
-                    }
-                    Some((_, prim)) => toward(place, prim.bounds[0]),
-                    None => toward(place, *radius),
-                }
-            }
-            Trigger::Near { place, radius } => toward(*place, *radius),
-            Trigger::NearActor { radius } => toward(feet, *radius),
-            Trigger::None | Trigger::InCell(_) | Trigger::Never => None,
-        }
-    }
-
     /// Whether the trigger location is a place a target can be in: a volume, a radius
     /// above 0 or a cell. A reference with radius 0 and no volume of its own is not.
     pub fn has_room(&self, game: &Game) -> bool {
         match self {
             Trigger::None | Trigger::Never => false,
-            Trigger::NearReference { reference, radius } => *radius > 0.0 || game.world.placed.get(*reference).is_some_and(|p| p.primitive.is_some()),
+            Trigger::NearReference { reference, radius } => *radius > 0.0 || trigger_primitive(game, *reference).is_some(),
             Trigger::Near { radius, .. } | Trigger::NearActor { radius } => *radius > 0.0,
             Trigger::InCell(_) => true,
         }
@@ -417,6 +456,10 @@ pub fn cell_of_place(refs: &RefTable, place: &Place) -> Option<FormId> {
         Space::World(w) => refs.world_grid.get(&FormId(w))?.get(&fnv_world::cell_of(place.pos[0], place.pos[1])).copied(),
     }
 }
+
+/// How near the seat an actor sent to one stops: furniture takes it the last steps
+/// (`nvforever` `furniture.rs`) [design].
+pub const SEAT_REACH: f32 = 64.0;
 
 /// Where a reference is now (moved references included).
 pub fn place_of_ref(game: &Game, r: FormId) -> Option<Place> {
@@ -505,13 +548,13 @@ pub fn cell_anchor(nav: &NavGraph, refs: &RefTable, cell: FormId) -> Option<Plac
     Some(Place { space, pos: nav.centre(*best) })
 }
 
-/// The chain of linked references (XLKR) from `start`, as patrol points.
+/// The chain of linked references (XLKR or runtime SetLinkedReference) from `start`, as
+/// patrol points.
 fn route_from(game: &Game, start: FormId, repeatable: bool) -> Option<Route> {
-    let refs = game.world.placed;
     let mut ids = vec![start];
     let mut loops_to = None;
     let mut at = start;
-    while let Some(next) = refs.get(at).and_then(|r| r.linked) {
+    while let Some(next) = game.linked_ref(at) {
         if let Some(i) = ids.iter().position(|x| *x == next) {
             loops_to = Some(i);
             break;
@@ -544,7 +587,14 @@ fn route_from(game: &Game, start: FormId, repeatable: bool) -> Option<Route> {
 /// from it [documented: Patrol Package; observed: GSVictorRef, packages.md §3]. A Patrol
 /// with another location goes to that location [hypothesis].
 pub fn resolve(game: &Game, nav: &NavGraph, actor: FormId, def: &PackageDef) -> Goal {
-    let refs = game.world.placed;
+    // A seat the actor was sent to over its package (`fnv_game::armwrestle_table`): it
+    // goes there, whatever the package says [design].
+    if let Some(seat) = game.extra.get(&actor).and_then(|e| e.seat_override) {
+        return match place_of_ref(game, seat) {
+            Some(place) => Goal::Near { place, radius: SEAT_REACH, reference: Some(seat) },
+            None => Goal::Missing("the seat it was sent to is in no cell"),
+        };
+    }
     match def.ty {
         // A Use Weapon package stands at its location to shoot (`fnv_game::use_weapon`).
         PackageType::Travel | PackageType::Sandbox | PackageType::Sleep | PackageType::Eat | PackageType::Guard | PackageType::Wander | PackageType::Patrol | PackageType::UseWeapon => {}
@@ -574,7 +624,7 @@ pub fn resolve(game: &Game, nav: &NavGraph, actor: FormId, def: &PackageDef) -> 
         }
     }
     let Some(loc) = def.location else { return Goal::Here };
-    let linked = refs.get(actor).and_then(|r| r.linked);
+    let linked = game.linked_ref(actor);
     if def.ty == PackageType::Patrol {
         let start = match loc.kind {
             LocationKind::NearReference(r) => r,
@@ -629,7 +679,7 @@ fn stay_at(game: &Game, nav: &NavGraph, actor: FormId, loc: &Location) -> Goal {
 fn location_reference(game: &Game, actor: FormId, kind: LocationKind) -> Option<FormId> {
     match kind {
         LocationKind::NearReference(r) => r,
-        LocationKind::NearLinked => game.world.placed.get(actor).and_then(|r| r.linked),
+        LocationKind::NearLinked => game.linked_ref(actor),
         LocationKind::ObjectId(Some(b)) => nearest_object(game, actor, Wanted::Base(b)),
         LocationKind::ObjectType(c) if c != 0 => nearest_object(game, actor, Wanted::Type(c)),
         _ => None,
@@ -671,14 +721,25 @@ fn nearest_object(game: &Game, actor: FormId, wanted: Wanted) -> Option<FormId> 
 /// The goal of a Follow or Accompany package: its target, a reference or the actor's
 /// linked reference ([`Follow`]).
 fn follow(game: &Game, actor: FormId, def: &PackageDef) -> Goal {
-    let linked = game.world.placed.get(actor).and_then(|r| r.linked);
+    let linked = game.linked_ref(actor);
     let target = match def.target.map(|t| t.kind) {
+        // A companion a co-op guest leads follows that guest's stand-in where its package
+        // says "the player" (`fnv_game::coop_companions`).
+        Some(TargetKind::Reference(Some(r))) if r == FormId::PLAYER_REF => {
+            game.follow_target(actor)
+        }
         Some(TargetKind::Reference(Some(r))) => r,
         Some(TargetKind::LinkedReference) => match linked {
             Some(l) => l,
-            None => return Goal::Missing("the actor has no linked reference to follow"),
+            // Chosen all the same (`PackageDef::needs_linked_ref`), the package leaves the
+            // actor where it stands [observed: the Primm NCR trooper 0x00156FF5, no XLKR,
+            // stayed on its editor position on DefaultFollowLinkedClose in all four census
+            // samples, issue #6030].
+            None => return Goal::Here,
         },
-        Some(TargetKind::Reference(None)) => return Goal::Missing("the reference to follow is not in the load order"),
+        Some(TargetKind::Reference(None)) => {
+            return Goal::Missing("the reference to follow is not in the load order")
+        }
         _ => return Goal::NotCarriedOut("a follow package without a reference to follow"),
     };
     if target == actor {
@@ -697,15 +758,16 @@ fn follow(game: &Game, actor: FormId, def: &PackageDef) -> Goal {
 /// issue #2451) [documented: the package engages the actor "in a specific conversation
 /// with the player or another NPC"].
 fn talk(game: &Game, nav: &NavGraph, actor: FormId, def: &PackageDef) -> Goal {
-    let refs = game.world.placed;
-    let linked = refs.get(actor).and_then(|r| r.linked);
+    let linked = game.linked_ref(actor);
     let target = match def.target.map(|t| t.kind) {
         Some(TargetKind::Reference(Some(r))) => r,
         Some(TargetKind::LinkedReference) => match linked {
             Some(l) => l,
             None => return Goal::Missing("the actor has no linked reference to talk to"),
         },
-        Some(TargetKind::Reference(None)) => return Goal::Missing("the reference to talk to is not in the load order"),
+        Some(TargetKind::Reference(None)) => {
+            return Goal::Missing("the reference to talk to is not in the load order")
+        }
         _ => return Goal::NotCarriedOut("a dialogue package without a reference to talk to"),
     };
     let data = def.dialogue.unwrap_or_default();
@@ -734,8 +796,7 @@ fn talk(game: &Game, nav: &NavGraph, actor: FormId, def: &PackageDef) -> Goal {
 
 /// A location 2 as a trigger location (Dialogue and Ambush packages).
 fn trigger_of(game: &Game, actor: FormId, l: &Location) -> Trigger {
-    let refs = game.world.placed;
-    let linked = refs.get(actor).and_then(|r| r.linked);
+    let linked = game.linked_ref(actor);
     let radius = l.radius.max(0) as f32;
     match l.kind {
         LocationKind::NearReference(Some(reference)) => Trigger::NearReference { reference, radius },
@@ -753,7 +814,7 @@ fn trigger_of(game: &Game, actor: FormId, l: &Location) -> Trigger {
 fn target_ref(game: &Game, actor: FormId, def: &PackageDef, why_none: &'static str) -> Result<FormId, Goal> {
     match def.target.map(|t| t.kind) {
         Some(TargetKind::Reference(Some(r))) => Ok(r),
-        Some(TargetKind::LinkedReference) => game.world.placed.get(actor).and_then(|r| r.linked).ok_or(Goal::Missing("the actor has no linked reference")),
+        Some(TargetKind::LinkedReference) => game.linked_ref(actor).ok_or(Goal::Missing("the actor has no linked reference")),
         Some(TargetKind::Reference(None)) => Err(Goal::Missing("the package's target is not in the load order")),
         _ => Err(Goal::NotCarriedOut(why_none)),
     }
@@ -765,7 +826,11 @@ fn wanted(game: &Game, actor: FormId, def: &PackageDef) -> Result<Wanted, Goal> 
         None | Some(TargetKind::Other(_)) | Some(TargetKind::ObjectType(0)) => Wanted::Nothing,
         Some(TargetKind::ObjectType(c)) => Wanted::Type(c),
         Some(TargetKind::ObjectId(Some(b))) => Wanted::Base(b),
-        Some(TargetKind::ObjectId(None)) => return Err(Goal::Missing("the package's target is not in the load order")),
+        Some(TargetKind::ObjectId(None)) => {
+            return Err(Goal::Missing(
+                "the package's target is not in the load order",
+            ))
+        }
         Some(_) => Wanted::Reference(target_ref(game, actor, def, "")?),
     })
 }
@@ -810,7 +875,9 @@ fn find(game: &Game, nav: &NavGraph, actor: FormId, def: &PackageDef) -> Goal {
         Err(g) => return g,
     };
     let wanted = match wanted(game, actor, def) {
-        Ok(Wanted::Reference(r)) if r == actor => return Goal::Missing("the actor would find itself"),
+        Ok(Wanted::Reference(r)) if r == actor => {
+            return Goal::Missing("the actor would find itself")
+        }
         Ok(w) => w,
         Err(g) => return g,
     };
@@ -874,10 +941,34 @@ fn flee(game: &Game, nav: &NavGraph, actor: FormId, def: &PackageDef) -> Goal {
     let to = match def.location.map(|l| stay_at(game, nav, actor, &l)) {
         Some(g @ Goal::Missing(_)) => return g,
         Some(g @ (Goal::Near { .. } | Goal::Inside { .. })) => Some(Box::new(g)),
+        // "Near current location": the actor is at its destination wherever it stands,
+        // so it stays there, its threat at hand, instead of running as a package with
+        // no location does [observed: GoodspringsSettler03Ref on VTerrifyingPresencePackage
+        // (flee the player to 768; near the current location, 2,000), 200 units from the
+        // player, did not move in 0.4 game hours, in procedure FLEE, packages.md §4; the
+        // one Flee Not Combat package of the masters with this location; #8851].
+        Some(Goal::Here) if def.location.is_some_and(|l| l.kind == LocationKind::NearCurrent) => Some(Box::new(Goal::Here)),
         _ => None,
     };
     let n = def.target.map_or(0, |t| t.count_distance);
     Goal::Flee(Flee { from, distance: if n > 0 { n as f32 } else { flee_distance(game, actor) }, to })
+}
+
+/// Height of a floor for the furniture and idle markers an actor's package gives it:
+/// objects further above or below the actor than this are on another floor
+/// [our choice; the cap predates #7367].
+pub const SAME_FLOOR: f32 = 200.0;
+
+/// Whether an object `dz` units above (or below, negative) the actor may be used by a
+/// package whose reach across the floor is `reach`. A package of the whole cell
+/// ("in cell", infinite reach) uses every floor of it: a Sleep package's bed may be
+/// anywhere in the cell [documented: GECK wiki, Sleep Package; docs/design/actor-behaviour.md],
+/// a sandbox's objects come from the whole cell [design: actor-behaviour.md, Location
+/// radius]; one with a radius keeps to the actor's floor [design, #7367]. A sandbox object
+/// the actor finds no way to waits out the failed-route delays like any other
+/// (`Sandbox::failed`).
+pub fn on_reachable_floor(reach: f32, dz: f32) -> bool {
+    reach.is_infinite() || dz.abs() < SAME_FLOOR
 }
 
 /// The furniture a package gives an actor that has arrived at `at`, if any:
@@ -891,14 +982,17 @@ fn flee(game: &Game, nav: &NavGraph, actor: FormId, def: &PackageDef) -> Goal {
 /// - for an Eat package, the nearest seat within 256 units [documented: "sitting down
 ///   if furniture is available", Eat Package; the distance is our choice].
 ///
-/// Furniture given to another actor (`taken`: furniture to its user) is left alone.
+/// Furniture others hold (`held`, [`crate::Ai::held`]: kept for another actor, or the
+/// player or another actor is on it) is left alone, but for a bench's free seat (#5544),
+/// and so is a bed searched for that someone else owns (#5582); a bed the package names
+/// or links to is used whoever owns it.
 /// Sandbox and Wander packages choose for themselves (`crate::sandbox`). What the actor
 /// has no clips for is not given; what is searched for is not a cross either, what is
 /// named or linked may be ([`crate::furniture`]).
-pub fn package_furniture(game: &Game, taken: &std::collections::BTreeMap<FormId, FormId>, actor: FormId, def: &PackageDef, at: Place, eligibility: &mut crate::furniture::Eligibility) -> Option<FormId> {
+pub fn package_furniture(game: &Game, held: &crate::furniture::Held, actor: FormId, def: &PackageDef, at: Place, eligibility: &mut crate::furniture::Eligibility) -> Option<FormId> {
     let refs = game.world.placed;
     let flags = |r: FormId| refs.get(r).and_then(|p| game.data.furniture.get(&p.base)).copied();
-    let free = |r: &FormId| taken.get(r).is_none_or(|a| *a == actor);
+    let free = |r: &FormId| held.open(game, eligibility, *r);
     let loc = def.location?;
     // The package's place as one reference: a specific one, or the actor's linked
     // reference [observed: the crucified Powder Gangers of Nipton (vNiptonSurvivorCrucifix
@@ -908,7 +1002,7 @@ pub fn package_furniture(game: &Game, taken: &std::collections::BTreeMap<FormId,
     // crosses].
     let place_ref = match loc.kind {
         LocationKind::NearReference(Some(r)) => Some(r),
-        LocationKind::NearLinked => refs.get(actor).and_then(|p| p.linked),
+        LocationKind::NearLinked => game.linked_ref(actor),
         _ => None,
     };
     if let Some(r) = place_ref {
@@ -923,6 +1017,9 @@ pub fn package_furniture(game: &Game, taken: &std::collections::BTreeMap<FormId,
         _ => return None,
     };
     let cell = cell_of_place(refs, &at)?;
+    // Within the reach across the floor, on the actor's floor unless the package is the
+    // whole cell; the nearest in three dimensions, so a bed on the actor's floor wins over
+    // one about as far across but a floor up or down [design, #7367].
     let near: Vec<(f32, FormId)> = refs
         .by_cell
         .get(&cell)?
@@ -930,10 +1027,13 @@ pub fn package_furniture(game: &Game, taken: &std::collections::BTreeMap<FormId,
         .filter(|r| free(r) && flags(**r).is_some_and(|f| f & want != 0))
         .filter_map(|r| {
             let p = refs.get(*r)?;
-            let d = (p.pos[0] - at.pos[0]).hypot(p.pos[1] - at.pos[1]);
-            (d <= reach && (p.pos[2] - at.pos[2]).abs() < 200.0).then_some((d, *r))
+            let [dx, dy, dz] = [p.pos[0] - at.pos[0], p.pos[1] - at.pos[1], p.pos[2] - at.pos[2]];
+            (dx.hypot(dy) <= reach && on_reachable_floor(reach, dz)).then(|| (dx.hypot(dy).hypot(dz), *r))
         })
         .collect();
     let excluded = eligibility.excluded_casual(game, actor, near.iter().map(|x| x.1));
-    near.into_iter().filter(|x| !excluded.contains(&x.1)).min_by(|a, b| a.0.total_cmp(&b.0)).map(|x| x.1)
+    // A bed searched for is one the actor may sleep in (`furniture::may_sleep_in`, #5582);
+    // a seat of an Eat package is not held to its owner.
+    let open = |r: FormId| want != furniture::SLEEP || crate::furniture::may_sleep_in(game, actor, r);
+    near.into_iter().filter(|x| !excluded.contains(&x.1) && open(x.1)).min_by(|a, b| a.0.total_cmp(&b.0)).map(|x| x.1)
 }

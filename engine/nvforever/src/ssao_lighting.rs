@@ -2,8 +2,9 @@
 //! §3.1.2; the switch's default placement): instead of multiplying the finished picture
 //! (ssao.rs's post passes, now the fallback), the occlusion factor scales the display-value
 //! ambient term of the patched `apply_pbr_lighting` (lights/display_shader.rs `nvf_ambient`)
-//! and the light of lamps that cast no shadow ([`LAMPS`]), so the sun, the moon and every
-//! highlight stay as they are. An engineering choice, not the original game's.
+//! and the light of lamps that cast no shadow ([`LAMPS`]), so the sun and the moon stay as
+//! they are; the lamps' highlights and the environment map's light take the highlights'
+//! factor (`nvf_ao_spec`, [`HIGHLIGHTS`]). An engineering choice, not the original game's.
 //!
 //! The parts, built the way the sun visibility's are (sun_visibility.rs):
 //! - bevy_pbr's view component `NvfAmbientOcclusionBindings` (vendored, engine/vendor/README.md):
@@ -14,25 +15,30 @@
 //!   uniform;
 //! - ssao_lighting.wesl, imported as `nvforever::ssao_lighting` under that def:
 //!   `nvf_ambient_visibility`, a depth-aware 2 x 2 upsample of the half-resolution texels;
-//! - the text hook ([`hook`]), patched into `pbr_functions` by lights.rs right after the sun
-//!   visibility's hook: every statement it adds is under `@if(NVF_AMBIENT_OCCLUSION)`, and
-//!   the one line it replaces is kept word for word under `@if(!NVF_AMBIENT_OCCLUSION)`, so
-//!   without the def the shader text a pipeline compiles is what it was before.
+//! - the hook in the vendored `pbr_functions.wesl`, which the run's light loop def turns on
+//!   (`NVF_LIGHTS_DISPLAY` or `NVF_LIGHTS_PHYSICAL`, lights.rs; #6219): every statement it
+//!   adds is under `@if(NVF_AMBIENT_OCCLUSION)`, and each line it replaces is kept word for
+//!   word under `@if(!NVF_AMBIENT_OCCLUSION)`, so without the def the shader text a pipeline
+//!   compiles is what it was before.
 //!
 //! Who reads it (the def's default is the vendored rule: pipelines that write depth): water
 //! and refracting NIF shapes opt out (in no prepass: they would take the bed's or the
-//! wall's occlusion behind them), the landscape's blended layers opt in (they lie on the
-//! prepass's surface), grass and leaf cards read it unless their constants say otherwise
-//! (grass.rs `GRASS_READS_AMBIENT_OCCLUSION`, tree.rs `LEAVES_READ_AMBIENT_OCCLUSION`).
+//! wall's occlusion behind them), the landscape's blended layers, NIF surface decals
+//! (`nif_material.rs`; not multiply-blended ones, a factor on the occluded surface behind) and Bevy forward decals (`decal/forward.rs`) opt in (they project
+//! onto the prepass's surface; blended hair/cut-out `depth_write` shapes stay out because
+//! Bevy excludes blended draws from the depth prepass), and grass and leaf cards read it
+//! unless their constants say otherwise (grass.rs `GRASS_READS_AMBIENT_OCCLUSION`, tree.rs
+//! `LEAVES_READ_AMBIENT_OCCLUSION`).
 
 use bevy::asset::{load_internal_asset, uuid_handle};
+use bevy::pbr::NvfPrimaryKeyLight;
 use bevy::prelude::*;
 use bevy::render::render_resource::ShaderType;
+use bevy::render::sync_world::RenderEntity;
+use bevy::render::{Extract, ExtractSchedule, RenderApp};
 use bevy::shader::Shader;
 use std::sync::atomic::{AtomicU8, Ordering};
 
-pub mod hook;
-pub(crate) use hook::hook_patched;
 
 /// ssao_lighting.wesl, imported by the patched `apply_pbr_lighting` as
 /// `nvforever::ssao_lighting`.
@@ -66,7 +72,8 @@ pub const EXPONENT: f32 = 1.0;
 pub const LAMPS: f32 = 1.0;
 
 /// Whether the ambient's factor takes the multi-bounce fit by the surface's colour
-/// (ssao_lighting.wesl `nvf_ao_multibounce`; Jimenez et al. 2016, the "later multibounce"
+/// (ssao_lighting.wesl `nvf_ao_multibounce_display` on the display-value sum,
+/// `nvf_ao_multibounce_linear` on Physical lighting's linear light; Jimenez et al. 2016, the "later multibounce"
 /// #2897 left open): a light surface's creases keep the light it bounces into them, a dark
 /// one's stay dark, and coloured surfaces keep their colour in the shade [engineering
 /// choice: on; `NVF_PLAY_DEBUG_AO_MULTIBOUNCE=0` gives the plain factor, for comparing]. The
@@ -78,16 +85,83 @@ pub const MULTIBOUNCE: bool = true;
 /// `FALLBACK_TOLERANCE`) [engineering choice].
 pub const DISTANCE_TOLERANCE: f32 = 0.05;
 
+/// The share of the lamps' factor ([`LAMPS`]) that also reaches the light of a lamp whose
+/// shadow is looked up at the fragment (the ALC shadows row's lamps, the flashlight): 0..1
+/// [engineering choice, 2026-11-24: half. At 0, as it was, a room lit by casting lamps kept
+/// its occlusion on the ambient light alone (0.7% of pixels changed by the occlusion in Doc
+/// Mitchell's house against 2.5% with the lamps casting none); at 1 a crease the lamp's
+/// shadow already darkens is darkened twice]. `NVF_PLAY_DEBUG_AO_SHADOWED=<0..1>` gives
+/// another for a run.
+pub const SHADOWED_LAMPS: f32 = 0.5;
+
+/// [`SHADOWED_LAMPS`], or the test aid's (since #5170 read only in builds with the developer
+/// aids).
+pub fn shadowed_lamps() -> f32 {
+    static SHARE: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *SHARE.get_or_init(|| match crate::dev_aids::var("NVF_PLAY_DEBUG_AO_SHADOWED").and_then(|v| v.trim().parse::<f32>().ok()) {
+        Some(v) => {
+            bevy::log::info!("ambient occlusion: NVF_PLAY_DEBUG_AO_SHADOWED={v}");
+            v.clamp(0.0, 1.0)
+        }
+        None => SHADOWED_LAMPS,
+    })
+}
+
+/// The weight of the occlusion on the lamps' highlights (the specular part of point and spot
+/// lights; ssao_lighting.wesl `nvf_specular_visibility`): 0..1 [engineering choice,
+/// 2026-11-24: in full, the published specular occlusion as it is]. Not the sun's or the
+/// moon's, as their diffuse light takes none; not the ambient highlight, which the NIF and
+/// terrain shaders take back with the un-occluded factor (the hook in pbr_functions.wesl).
+/// `NVF_PLAY_DEBUG_AO_HIGHLIGHTS=<0..1>` (dev-aids) gives another for a run.
+pub const HIGHLIGHTS: f32 = 1.0;
+
+/// [`HIGHLIGHTS`], or the test aid's (since #5170 read only in builds with the developer aids).
+pub fn highlights() -> f32 {
+    static WEIGHT: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *WEIGHT.get_or_init(|| match crate::dev_aids::var("NVF_PLAY_DEBUG_AO_HIGHLIGHTS").and_then(|v| v.trim().parse::<f32>().ok()) {
+        Some(v) => {
+            bevy::log::info!("ambient occlusion: NVF_PLAY_DEBUG_AO_HIGHLIGHTS={v}");
+            v.clamp(0.0, 1.0)
+        }
+        None => HIGHLIGHTS,
+    })
+}
+
+/// ssao_lighting.wesl `nvf_specular_visibility` on the CPU, for the tests: a highlight's
+/// factor from the ambient's factor `g`, the cosine between normal and view, the roughness
+/// and the weight.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn specular_visibility(g: f32, n_dot_v: f32, roughness: f32, weight: f32) -> f32 {
+    let w = weight.clamp(0.0, 1.0);
+    if w <= 0.0 {
+        return 1.0;
+    }
+    let exponent = (-16.0 * roughness.clamp(0.0, 1.0) - 1.0).exp2();
+    let open = ((n_dot_v.max(0.0) + g).powf(exponent) - 1.0 + g).clamp(0.0, 1.0);
+    1.0 + (open - 1.0) * w
+}
+
 /// `NvfAmbientOcclusion` of ssao_lighting.wesl (field for field).
 #[derive(Clone, Copy, Debug, Default, PartialEq, ShaderType)]
 pub struct AmbientOcclusionLightingUniform {
     /// Exponent, debug view (1 on), fade end (game units), distance tolerance.
     pub params: Vec4,
-    /// Strength, the lamps' weight (0..1), the multi-bounce fit (1 on); w unused.
+    /// Strength, the lamps' weight (0..1), the multi-bounce fit (1 on), and 1 when Physical
+    /// PBR's sky visibility (.b) and sun contact shadow (.a) are packed in `nvf_ao_texture`.
     pub extra: Vec4,
+    /// The share of the lamps' factor on lamps whose shadow is looked up ([`SHADOWED_LAMPS`]),
+    /// the weight of the factor on the lamps' highlights ([`HIGHLIGHTS`]); z, w unused.
+    pub more: Vec4,
 }
 
 impl AmbientOcclusionLightingUniform {
+    /// Physical PBR's channels (sky visibility in .b, the sun's contact shadow in .a) are in
+    /// the occlusion texture (ssao.rs `physical_occlusion_vectors`).
+    pub fn with_physical(mut self, physical: bool) -> Self {
+        self.extra.w = if physical { 1.0 } else { 0.0 };
+        self
+    }
+
     /// The uniform for an occlusion raised to `exponent`, faded out at `fade_end` (game
     /// units), made with `strength`, on lamps without a shadow by `lamps` (held to 0..1), the
     /// ambient's factor with or without the multi-bounce fit ([`MULTIBOUNCE`]), with or
@@ -96,6 +170,7 @@ impl AmbientOcclusionLightingUniform {
         AmbientOcclusionLightingUniform {
             params: Vec4::new(exponent, if debug { 1.0 } else { 0.0 }, fade_end, DISTANCE_TOLERANCE),
             extra: Vec4::new(strength, lamps.clamp(0.0, 1.0), if multibounce { 1.0 } else { 0.0 }, 0.0),
+            more: Vec4::new(shadowed_lamps(), highlights(), 0.0, 0.0),
         }
     }
 }
@@ -138,15 +213,38 @@ pub struct SsaoLightingPlugin;
 impl Plugin for SsaoLightingPlugin {
     fn build(&self, app: &mut App) {
         load_internal_asset!(app, SHADER, "ssao_lighting.wesl", |s, _| Shader::from_wesl(s, "embedded://nvforever/ssao_lighting.wesl"));
+        if let Some(render_app) = app.get_sub_app_mut(RenderApp) {
+            render_app.add_systems(ExtractSchedule, extract_primary_key_light);
+        }
+    }
+}
+
+/// Extract [`NvfPrimaryKeyLight`] onto the render-world entity of [`crate::sky::Sun`]
+/// (the outdoor sun/moon or interior key light, never `ArmsShade` or auxiliary directional
+/// lights) so Physical lighting's screen-space contact shadow selects it by GPU flag bit
+/// rather than assuming index 0 (#6217).
+fn extract_primary_key_light(
+    mut commands: Commands,
+    suns: Extract<Query<RenderEntity, With<crate::sky::Sun>>>,
+    marked: Query<Entity, With<NvfPrimaryKeyLight>>,
+) {
+    for e in &marked {
+        if !suns.iter().any(|s| s == e) {
+            commands.entity(e).try_remove::<NvfPrimaryKeyLight>();
+        }
+    }
+    for e in &suns {
+        if !marked.contains(e) {
+            commands.entity(e).try_insert(NvfPrimaryKeyLight);
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::hook::*;
     use super::*;
     use crate::lights::unix_lines;
-    use crate::sun_visibility::tests::{balanced, block_after, code, code_lines, resolve_known};
+    use crate::sun_visibility::tests::{balanced, block_after, code, resolve_known};
 
     /// ssao_lighting.wesl's `NVF_AO_MIN_WEIGHT`: below it the factor is 1.
     const MIN_WEIGHT: f32 = 0.001;
@@ -156,96 +254,57 @@ mod tests {
         unix_lines(&std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path}: {e}")))
     }
 
-    /// The vendored source with the display-value patch and the sun visibility's hook (as
-    /// lights.rs makes them), then this hook.
-    fn hooked() -> (String, String) {
-        let display = crate::lights::display_patched(&vendored("pbr_functions.wesl")).expect("display patch applies");
-        let sun = crate::sun_visibility::hook_patched(&display).expect("sun hook applies");
-        let hooked = hook_patched(&sun).expect("ambient occlusion hook applies");
-        (sun, hooked)
+    /// The vendored `pbr_functions.wesl` as the display-value sum's run has it (#6219).
+    fn hooked() -> String {
+        crate::lights::hook_text::display()
     }
 
     fn wesl() -> String {
         unix_lines(include_str!("ssao_lighting.wesl"))
     }
 
-    /// Without the def nothing changes: each added text is comments and statements under
-    /// `@if(NVF_AMBIENT_OCCLUSION)`, the replaced line is kept under its negation, and taking
-    /// the additions out gives the input back word for word.
+    /// Bevy's lines the hook replaces on the display-value sum: (line, indent).
+    const KEPT_LINES: [&str; 4] = [
+        "        let nvf_ambient = view_bindings::lights.ambient_color.rgb * view_bindings::view.exposure * diffuse_occlusion;\n",
+        "        if nvf_display { nvf_direct += nvf_point_display(light_id, in.world_position.xyz, in.N) * shadow; }\n",
+        "        if nvf_display { nvf_direct += nvf_spot_display(light_id, in.world_position.xyz, in.N) * shadow; }\n",
+        "    let environment_light = environment_map::environment_map_light(\n",
+    ];
+
+    /// Without the def nothing of the hook is left: each line it replaces is kept word for
+    /// word under the def's negation, with its twin under the def, and resolved without the
+    /// def no name of the hook is in the code, with the sun's def on or off.
     #[test]
     fn hook_identity_without_the_def() {
-        let (input, hooked) = hooked();
-        assert_ne!(input, hooked);
-        for (_, text, place) in HOOK_EDITS {
-            if place == Place::Replace {
-                continue;
-            }
-            let code: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with("//")).collect();
-            // The def alone, or the def and more (first-person shapes: `&& !FIRST_PERSON_DEPTH`).
-            assert!(code[0].starts_with("@if(NVF_AMBIENT_OCCLUSION)") || code[0].starts_with("@if(NVF_AMBIENT_OCCLUSION && "), "{text}");
+        let hooked = hooked();
+        for line in KEPT_LINES {
+            let indent = &line[..line.len() - line.trim_start().len()];
+            assert_eq!(hooked.matches(&format!("{indent}@if(!NVF_AMBIENT_OCCLUSION)\n{line}")).count(), 1, "the line kept word for word under the negation: {line}");
         }
-        for (line, hooked_line) in [(AMBIENT_LINE, AMBIENT_LINE_HOOKED), (POINT_LINE, POINT_LINE_HOOKED), (SPOT_LINE, SPOT_LINE_HOOKED)] {
-            assert!(hooked_line.contains(&format!("        @if(!NVF_AMBIENT_OCCLUSION)\n{line}")), "the line kept word for word under the negation: {line}");
-            assert!(hooked_line.contains("        @if(NVF_AMBIENT_OCCLUSION)\n"), "its twin under the def: {line}");
-        }
-        let mut back = hooked.clone();
-        for (anchor, text, place) in HOOK_EDITS {
-            match place {
-                Place::Before => back = back.replacen(&format!("{text}{anchor}"), anchor, 1),
-                Place::After => back = back.replacen(&format!("{anchor}{text}"), anchor, 1),
-                Place::Replace => back = back.replacen(text, anchor, 1),
-            }
-        }
-        assert_eq!(back, input);
-        // Resolved without the def, the code lines are the input's, with the sun's def on
-        // or off.
         for sun in [false, true] {
-            let known = [("NVF_AMBIENT_OCCLUSION", false), ("NVF_SUN_VISIBILITY", sun)];
-            let want = resolve_known(&input, &known[1..]);
-            let got = resolve_known(&hooked, &known);
-            assert_eq!(code_lines(&got), code_lines(&want), "sun {sun}");
-            for name in ["nvf_ambient_visibility", "nvf_ao_debug", "nvf_lamp_visibility", "nvf_ao_lamps"] {
+            let got = resolve_known(&hooked, &[("NVF_AMBIENT_OCCLUSION", false), ("NVF_SUN_VISIBILITY", sun)]);
+            for line in KEPT_LINES {
+                assert_eq!(got.matches(line).count(), 1, "sun {sun}: {line}");
+            }
+            for name in ["nvf_ambient_visibility", "nvf_ao_debug", "nvf_ao_multibounce", "nvf_lamp_visibility", "nvf_ao_lamps"] {
                 assert!(!code(&got).contains(name), "sun {sun}: {name}");
             }
         }
     }
 
-    /// Each anchor occurs once where the hook looks for it (in the display- and
-    /// sun-patched source, from the previous edit on), and a missing one leaves the source
-    /// alone.
-    #[test]
-    fn each_anchor_occurs_once() {
-        let (input, _) = hooked();
-        assert_eq!(input.matches(HOOK_EDITS[0].0).count(), 1, "the import line");
-        assert_eq!(input.matches(AMBIENT_LINE).count(), 1, "the display-value ambient line");
-        assert_eq!(input.matches(LAMP_ANCHOR).count(), 1, "the point light loop");
-        assert_eq!(input.matches(POINT_LINE).count(), 1, "the point lights' display line");
-        assert_eq!(input.matches(SPOT_LINE).count(), 1, "the spot lights' display line");
-        // In the file's order, so each is found after the one before.
-        let order: Vec<usize> = HOOK_EDITS.iter().map(|(a, _, _)| input.find(a).unwrap()).collect();
-        assert!(order.windows(2).all(|w| w[0] < w[1]), "the anchors in the file's order");
-        // The debug view's anchor ends main_pass_post_lighting_processing, once in the file.
-        assert_eq!(input.matches(DEBUG_ANCHOR).count(), 1, "the debug view's anchor");
-        let at = input.find(DEBUG_ANCHOR).unwrap();
-        let last_fn = input[..at].rfind("\nfn ").expect("a function before it");
-        assert!(input[last_fn..].starts_with(DEBUG_FUNCTION), "the anchor is main_pass_post_lighting_processing's");
-        for (anchor, _, _) in HOOK_EDITS {
-            assert!(hook_patched(&input.replacen(anchor, "", 1)).is_none(), "missing {anchor:?}");
-        }
-        // The debug anchor in another function (Bevy moved it) is refused too.
-        let moved = input.replacen(DEBUG_ANCHOR, &format!("}}\nfn nvf_elsewhere(pbr_input: pbr_types::PbrInput, output_color: vec4<f32>) {{\n{DEBUG_ANCHOR}"), 1);
-        assert!(hook_patched(&moved).is_none());
-    }
-
-    /// The two lines left alone (module notes, HOOK_EDITS) are the same before and after.
+    /// Bevy's ambient light, diffuse occlusion and environment light lines are there once,
+    /// as Bevy wrote them.
     #[test]
     fn bevy_ambient_and_diffuse_occlusion_untouched() {
-        let (input, hooked) = hooked();
-        for wanted in ["ambient::ambient_light(in.world_position, in.N, in.V, NdotV,", "    let diffuse_occlusion = in.diffuse_occlusion;\n"] {
-            let lines = |s: &str| s.lines().filter(|l| l.contains(wanted.trim_end_matches('\n'))).map(str::to_string).collect::<Vec<_>>();
-            let before = lines(&input);
-            assert_eq!(before.len(), 1, "{wanted} once in the input");
-            assert_eq!(lines(&hooked), before, "{wanted}");
+        let hooked = hooked();
+        for wanted in [
+            "ambient::ambient_light(in.world_position, in.N, in.V, NdotV,",
+            "    let diffuse_occlusion = in.diffuse_occlusion;\n",
+            "    indirect_light += environment_light.diffuse * diffuse_occlusion;\n",
+            "        indirect_light += environment_light.specular * specular_occlusion;\n",
+        ] {
+            let lines = hooked.lines().filter(|l| l.contains(wanted.trim_end_matches('\n'))).count();
+            assert_eq!(lines, 1, "{wanted} once");
         }
     }
 
@@ -255,14 +314,11 @@ mod tests {
     /// every variant; the names imported are the WESL's.
     #[test]
     fn hook_resolves_with_and_without_the_def() {
-        let (_, hooked) = hooked();
+        let hooked = hooked();
         assert!(balanced(&hooked));
-        for (_, text, _) in HOOK_EDITS {
-            assert!(balanced(text), "{text}");
-        }
         for on in [false, true] {
             for sun in [false, true] {
-                let known = [("NVF_AMBIENT_OCCLUSION", on), ("NVF_SUN_VISIBILITY", sun)];
+                let known = [("NVF_AMBIENT_OCCLUSION", on), ("NVF_SUN_VISIBILITY", sun), ("NVF_RTGI_VOLUME", false)];
                 let r = resolve_known(&hooked, &known);
                 let case = format!("ambient occlusion {on}, sun {sun}");
                 assert!(!code(&r).contains("NVF_AMBIENT_OCCLUSION"), "{case}: every condition resolved");
@@ -274,11 +330,17 @@ mod tests {
                 assert!(!lighting.contains("nvf_ao_debug"), "{case}: no debug view in the lighting itself");
                 // The lamps: the factor formed once, then taken by the point and spot lights
                 // without a shadow, never by the directional lights.
-                assert_eq!(lighting.matches("let nvf_ao_lamps = nvf_ao_multibounce(nvf_lamp_visibility(nvf_ao_ambient), diffuse_color);").count(), usize::from(on), "{case}");
+                assert_eq!(lighting.matches("let nvf_ao_lamps = nvf_ao_multibounce_display(nvf_lamp_visibility(nvf_ao_ambient), diffuse_color);").count(), usize::from(on), "{case}");
+                // The display-value sum takes the display version of the fit, never the
+                // plain linear one (that is Physical lighting's and the RTGI bounce's).
+                assert!(!lighting.contains("nvf_ao_multibounce_linear("), "{case}: no linear fit on the display sum");
+                assert_eq!(lighting.matches("nvf_ao_multibounce_display(").count(), if on { 2 } else { 0 }, "{case}: the ambient and the lamps");
                 assert_eq!(lighting.matches("let nvf_ao_ambient = nvf_ambient_visibility(in.frag_coord.xy, -view_z);").count(), usize::from(on), "{case}: the texels are read once a fragment");
-                assert_eq!(lighting.matches("* select(nvf_ao_lamps, vec3(1.0),").count(), if on { 2 } else { 0 }, "{case}");
+                assert_eq!(lighting.matches("* mix(nvf_ao_lamps, nvf_ao_shadowed, select(0.0, shadows::nvf_shadow_fade(light_id),").count(), if on { 2 } else { 0 }, "{case}");
                 assert_eq!(lighting.matches("if nvf_display { nvf_direct += nvf_point_display(").count(), 1, "{case}: one point line");
                 assert_eq!(lighting.matches("if nvf_display { nvf_direct += nvf_spot_display(").count(), 1, "{case}: one spot line");
+                assert_eq!(lighting.matches("environment_light.diffuse *= nvf_ao_spec;").count(), usize::from(on), "{case}: environment map multi-scatter specular AO");
+                assert_eq!(lighting.matches("environment_light.specular *= nvf_ao_spec;").count(), usize::from(on), "{case}: environment map specular AO");
                 let directional = block_after(lighting, "for (var i: u32 = 0u; i < n_directional_lights; i = i + 1u) {");
                 assert!(!directional.contains("nvf_ao_lamps"), "{case}: the directional lights keep their light");
                 let post = block_after(&r, "fn main_pass_post_lighting_processing(");
@@ -287,38 +349,52 @@ mod tests {
                 if on {
                     let at = |s: &str| lighting.find(s).unwrap_or_else(|| panic!("{case}: {s}"));
                     assert!(at("let view_z") < at("= nvf_ambient_visibility("), "{case}: view_z before the factor is read");
-                    assert!(at("= nvf_ambient_visibility(") < at("* nvf_ao_multibounce(nvf_ao_ambient, diffuse_color);"), "{case}: the factor is read before the ambient line takes it");
-                    assert!(at("let diffuse_color") < at("* nvf_ao_multibounce("), "{case}: the diffuse colour exists where the ambient line takes it");
-                    assert!(at("* nvf_ao_multibounce(nvf_ao_ambient, diffuse_color);") < at("    // Total light\n"), "{case}");
+                    assert!(at("= nvf_ambient_visibility(") < at("* nvf_ao_multibounce_display(nvf_ao_ambient, diffuse_color);"), "{case}: the factor is read before the ambient line takes it");
+                    assert!(at("let diffuse_color") < at("* nvf_ao_multibounce_display("), "{case}: the diffuse colour exists where the ambient line takes it");
+                    assert!(at("* nvf_ao_multibounce_display(nvf_ao_ambient, diffuse_color);") < at("    // Total light\n"), "{case}");
                     assert!(at("let view_z") < at("let nvf_ao_lamps") && at("let nvf_ao_lamps") < at("    // Point lights (direct)\n"), "{case}: formed after view_z, before the loops");
-                    let point = at("nvf_point_display(light_id, in.world_position.xyz, in.N) * shadow * select(");
-                    let spot = at("nvf_spot_display(light_id, in.world_position.xyz, in.N) * shadow * select(");
+                    let point = at("nvf_point_display(light_id, in.world_position.xyz, in.N) * shadow * mix(nvf_ao_lamps, nvf_ao_shadowed, select(");
+                    let spot = at("nvf_spot_display(light_id, in.world_position.xyz, in.N) * shadow * mix(nvf_ao_lamps, nvf_ao_shadowed, select(");
                     assert!(point < at("    // Spot lights (direct)\n"), "{case}: in the point loop");
                     assert!(at("    // Spot lights (direct)\n") < spot && spot < at("    // directional lights (direct)\n"), "{case}: in the spot loop");
                     // Only where bevy_pbr leaves the light's shadow unread.
-                    assert_eq!(lighting.matches("(in.flags & MESH_FLAGS_SHADOW_RECEIVER_BIT) != 0u && (view_bindings::clustered_lights.data[light_id].flags & mesh_view_types::POINT_LIGHT_FLAGS_SHADOWS_ENABLED_BIT) != 0u)").count(), 2, "{case}");
+                    assert_eq!(lighting.matches("(in.flags & MESH_FLAGS_SHADOW_RECEIVER_BIT) != 0u && (view_bindings::clustered_lights.data[light_id].flags & mesh_view_types::POINT_LIGHT_FLAGS_SHADOWS_ENABLED_BIT) != 0u)").count(), 4, "{case}: each lamp line's diffuse and highlight");
+                    // The highlights: what Bevy's line added is taken back by the factor, for
+                    // the point and the spot lights, from the one factor read above.
+                    assert_eq!(lighting.matches("if nvf_display { direct_light -= light_contrib * (max(shadow, 0.0) * (1.0 - mix(nvf_ao_spec, nvf_ao_spec_shadowed, select(0.0, shadows::nvf_shadow_fade(light_id),").count(), 2, "{case}");
+                    assert_eq!(lighting.matches("let nvf_ao_spec = nvf_specular_visibility(nvf_ao_ambient, NdotV, roughness);").count(), 1, "{case}");
+                    assert!(at("let nvf_ao_spec =") < at("environment_light.diffuse *= nvf_ao_spec;"), "{case}: env map AO after nvf_ao_spec");
+                    assert!(at("environment_light.specular *= nvf_ao_spec;") < at("indirect_light += environment_light.diffuse * diffuse_occlusion;"), "{case}: env map AO before accumulation");
                     let p = |s: &str| post.find(s).unwrap_or_else(|| panic!("{case}: {s}"));
                     // After the fog (and the dither), before the alpha is premultiplied; the
                     // same position and distance as the ambient line's.
                     assert!(p("apply_fog(") < p("if nvf_ao_debug()") && p("if nvf_ao_debug()") < p("premultiply_alpha(pbr_input.material.flags"), "{case}");
                     assert!(post.contains("nvf_ambient_visibility(pbr_input.frag_coord.xy, -nvf_view_z)"));
-                    assert!(r.find("import nvforever::ssao_lighting::{nvf_ambient_visibility, nvf_ao_debug, nvf_ao_multibounce, nvf_lamp_visibility};").expect("import") < r.find("fn nvf_apply_pbr_lighting(").unwrap());
+                    assert!(r.find("import nvforever::ssao_lighting::{nvf_ambient_visibility, nvf_ao_debug, nvf_ao_multibounce_display, nvf_ao_multibounce_linear, nvf_lamp_visibility, nvf_shadowed_lamp_visibility, nvf_specular_visibility};").expect("import") < r.find("fn nvf_apply_pbr_lighting(").unwrap());
                 }
             }
         }
         // The debug view's distance is the lighting's `view_z`, written out the same way.
         let lighting_view_z = &hooked[hooked.find("    let view_z = dot(vec4<f32>(").unwrap()..];
         let lighting_view_z = &lighting_view_z[..lighting_view_z.find("in.world_position);").unwrap()];
-        let debug_view_z = &DEBUG_TEXT[DEBUG_TEXT.find("        let nvf_view_z = dot(vec4<f32>(").unwrap()..];
+        let debug_view_z = &hooked[hooked.find("        let nvf_view_z = dot(vec4<f32>(").unwrap()..];
         let debug_view_z = &debug_view_z[..debug_view_z.find("pbr_input.world_position);").unwrap()];
         fn rows(t: &str) -> Vec<&str> {
             t.lines().skip(1).map(str::trim).collect()
         }
         assert_eq!(rows(lighting_view_z), rows(debug_view_z));
         let wesl = wesl();
-        for f in ["fn nvf_ambient_visibility(frag: vec2<f32>, dist: f32) -> f32", "fn nvf_ao_debug() -> bool", "fn nvf_lamp_visibility(g: f32) -> f32"] {
+        for f in [
+            "fn nvf_ambient_visibility(frag: vec2<f32>, dist: f32) -> f32",
+            "fn nvf_ao_debug() -> bool",
+            "fn nvf_ao_multibounce_display(visibility: f32, albedo: vec3<f32>) -> vec3<f32>",
+            "fn nvf_ao_multibounce_linear(visibility: f32, albedo: vec3<f32>) -> vec3<f32>",
+            "fn nvf_lamp_visibility(g: f32) -> f32",
+        ] {
             assert!(wesl.contains(f), "ssao_lighting.wesl has {f}");
         }
+        // No unqualified `nvf_ao_multibounce` is left: each caller names the space it is in.
+        assert!(!wesl.contains("fn nvf_ao_multibounce("), "no fit without its colour space in the name");
         // The shadow condition the lamps' lines test is bevy_pbr's own for looking the
         // shadow up (both light loops).
         let functions = vendored("pbr_functions.wesl");
@@ -334,17 +410,19 @@ mod tests {
         let bindings = vendored("mesh_view_bindings.rs");
         assert!(wesl.contains("@group(0) @binding(43) var<uniform> nvf_ao: NvfAmbientOcclusion;"));
         assert!(wesl.contains("@group(0) @binding(44) var nvf_ao_texture: texture_2d<f32>;"));
+        assert!(wesl.contains("@group(0) @binding(56) var nvf_bent_normal_texture: texture_2d<f32>;"));
         assert!(bindings.contains("(43, uniform_buffer_sized(false, None)),"), "binding 43 a uniform");
         assert!(bindings.contains("                44,\n                texture_2d(TextureSampleType::Float { filterable: false }),"), "binding 44 an unfilterable float 2D texture");
-        assert!(bindings.contains("(43, ao.uniform.as_entire_binding()), (44, &ao.texture)"), "the bind group's entries");
-        // 43 and 44 are used once each in the layout (no other feature has them).
-        for n in ["(43,", "                44,\n"] {
+        assert!(bindings.contains("                56,\n                texture_2d(TextureSampleType::Float { filterable: false }),"), "binding 56 an unfilterable float 2D texture");
+        assert!(bindings.contains("(43, ao.uniform.as_entire_binding()),\n                    (44, &ao.texture),\n                    (56, &ao.bent_normal),"), "the bind group's entries");
+        // 43, 44 and 56 are used once each in the layout (no other feature has them).
+        for n in ["(43,", "                44,\n", "                56,\n"] {
             assert_eq!(bindings.matches(n).count(), if n.starts_with('(') { 2 } else { 1 }, "{n:?}");
         }
-        // The uniform: two vec4s in the Rust order.
-        let fields: Vec<usize> = ["params: vec4<f32>,", "extra: vec4<f32>,"].iter().map(|f| wesl.find(f).unwrap_or_else(|| panic!("{f}"))).collect();
+        // The uniform: three vec4s in the Rust order.
+        let fields: Vec<usize> = ["params: vec4<f32>,", "extra: vec4<f32>,", "more: vec4<f32>,"].iter().map(|f| wesl.find(f).unwrap_or_else(|| panic!("{f}"))).collect();
         assert!(fields.windows(2).all(|w| w[0] < w[1]));
-        assert_eq!(AmbientOcclusionLightingUniform::min_size().get(), 32, "two vec4s, as ssao_lighting.wesl's struct");
+        assert_eq!(AmbientOcclusionLightingUniform::min_size().get(), 48, "three vec4s, as ssao_lighting.wesl's struct");
         let u = AmbientOcclusionLightingUniform::new(EXPONENT, 7000.0, 0.4, 0.0, false, true);
         assert_eq!(u.params, Vec4::new(EXPONENT, 1.0, 7000.0, DISTANCE_TOLERANCE));
         assert_eq!(u.extra, Vec4::new(0.4, 0.0, 0.0, 0.0));
@@ -369,8 +447,41 @@ mod tests {
         naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::default())
             .validate(&module)
             .unwrap_or_else(|e| panic!("{e:?}"));
-        for f in ["nvf_ambient_visibility", "nvf_ao_debug", "nvf_lamp_visibility"] {
+        for f in ["nvf_ambient_visibility", "nvf_ao_debug", "nvf_ao_multibounce_display", "nvf_ao_multibounce_linear", "nvf_ao_display_to_linear", "nvf_ao_linear_to_display", "nvf_lamp_visibility", "nvf_physical_occlusion", "nvf_physical_bent_normal"] {
             assert!(module.functions.iter().any(|(_, func)| func.name.as_deref() == Some(f)), "{f}");
+        }
+    }
+
+    /// Each multi-bounce call site takes the fit of its own colour space (#5169, the
+    /// maintainer's review): the display-value hook's ambient line and lamps the display
+    /// version (the factor decoded by the sRGB curve, fitted, encoded back); Physical
+    /// lighting's lamps, sky light and fallback ambient (#4287) and the RTGI volume's bounce,
+    /// all linear light, the plain fit. Neither hook imports or calls the other's.
+    #[test]
+    fn each_light_path_takes_the_multibounce_fit_of_its_colour_space() {
+        let display = crate::lights::hook_text::display();
+        let physical = crate::lights::hook_text::physical();
+        let lighting = |t: &str| block_after(t, "fn nvf_apply_pbr_lighting(").to_string();
+        let calls = |text: &str, name: &str| text.matches(&format!("{name}(")).count();
+        // The display-value sum: the ambient line and the lamps take the display fit; the RTGI
+        // bounce (display-value lighting, but linear light) the plain fit, which the display
+        // hook's import brings in for it.
+        let (d, p) = (lighting(&display), lighting(&physical));
+        assert_eq!(calls(&d, "nvf_ao_multibounce_display"), 2, "the ambient line and the lamps");
+        assert_eq!(calls(&d, "nvf_ao_multibounce_linear"), 1, "the RTGI bounce alone");
+        assert!(d.contains("* nvf_ao_multibounce_display(nvf_ao_ambient, diffuse_color);"));
+        assert!(d.contains("let nvf_ao_lamps = nvf_ao_multibounce_display(nvf_lamp_visibility(nvf_ao_ambient), diffuse_color);"));
+        assert!(d.contains("let nvf_rtgi_occlusion = diffuse_occlusion * nvf_ao_multibounce_linear(nvf_ao_ambient, diffuse_color);"));
+        assert!(display.contains("import nvforever::ssao_lighting::{nvf_ambient_visibility, nvf_ao_debug, nvf_ao_multibounce_display, nvf_ao_multibounce_linear,"), "the display hook imports the plain fit for the RTGI bounce");
+        // Physical lighting's lamps, sky light and fallback ambient (#4287): the plain fit.
+        assert_eq!(calls(&p, "nvf_ao_multibounce_linear"), 3, "the lamps, the sky's light, the fallback ambient");
+        assert_eq!(calls(&physical, "nvf_ao_multibounce_display"), 0, "no display fit on linear light, nor in the physical import");
+        assert!(p.contains("let nvf_ao_lamps = nvf_ao_multibounce_linear(nvf_lamp_visibility(nvf_ao_ambient), diffuse_color);"));
+        assert!(p.contains("let nvf_ibl_diff_ao = diffuse_occlusion * nvf_ao_multibounce_linear(nvf_ao_ambient * nvf_ibl_sky_factor, diffuse_color);"));
+        assert!(p.contains("* diffuse_occlusion * nvf_ao_multibounce_linear(nvf_ao_ambient * mix(0.28, 1.0, clamp(nvf_sky_vis, 0.0, 1.0)), diffuse_color);"));
+        // No caller of an unqualified name is left (it is no longer in the WESL).
+        for text in [&display, &physical] {
+            assert!(!text.contains("nvf_ao_multibounce(") && !text.contains("nvf_ao_multibounce,"));
         }
     }
 
@@ -401,18 +512,19 @@ mod tests {
             return 1.0;
         }
         let t = (frag - 0.5) * 0.5;
-        let base = t.floor();
-        let f = t - base;
-        let first = (base.x as i32, base.y as i32);
+        let center = (t + 0.5).floor();
+        let center_i = (center.x as i32, center.y as i32);
         let tolerance = u.params.w * dist + 1.0;
         let (mut total, mut weight) = (0.0, 0.0);
-        for y in 0..2 {
-            for x in 0..2 {
-                let q = ((first.0 + x).clamp(0, tex.size.0 - 1), (first.1 + y).clamp(0, tex.size.1 - 1));
+        for dy in -1..=1 {
+            for dx in -1..=1 {
+                let offset = (center_i.0 + dx, center_i.1 + dy);
+                let q = (offset.0.clamp(0, tex.size.0 - 1), offset.1.clamp(0, tex.size.1 - 1));
                 let (open, d) = tex.load(q.0, q.1);
-                let bilinear = (if x == 1 { f.x } else { 1.0 - f.x }) * (if y == 1 { f.y } else { 1.0 - f.y });
+                let dxy = Vec2::new(offset.0 as f32 - t.x, offset.1 as f32 - t.y);
+                let spatial = (-2.0 * dxy.length_squared()).exp2();
                 let surface = if d > 0.0 { (1.0 - (d - dist).abs() / tolerance).max(0.0) } else { 0.0 };
-                let w = bilinear * surface;
+                let w = spatial * surface;
                 total += open * w;
                 weight += w;
             }
@@ -463,16 +575,24 @@ mod tests {
     }
 
     /// Where no texel holds the fragment's surface (something the depth prepass does not
-    /// have: water over the bed, a pole a pixel wide) the factor is 1, not a neighbour's.
+    /// have: water over the bed) the factor is 1, not a neighbour's. On an even pixel whose
+    /// own sample-0 texel holds another surface (e.g. an MSAA cut-out edge), surrounding
+    /// same-surface texels in the 3 x 3 neighbourhood supply the surface's factor instead of
+    /// popping to 1 (a bright outline halo).
     #[test]
     fn no_match_gives_one() {
         let tex = Texels::plane(4, 4, 0.1, 3000.0);
         assert_eq!(upsample(&tex, Vec2::new(3.5, 3.5), 300.0, &uniform()), 1.0);
-        // A texel on the surface but with no bilinear weight (pixel 2q exactly, its own
-        // texel a different surface) does not count either.
-        let mut tex = Texels::plane(4, 4, 0.1, 300.0);
-        tex.set(1, 1, (0.1, 3000.0));
-        assert_eq!(upsample(&tex, Vec2::new(2.5, 2.5), 300.0, &uniform()), 1.0);
+        // An even pixel (2.5, 2.5 -> texel (1, 1)) whose own texel holds another surface
+        // still picks up its surrounding same-surface neighbours instead of falling back to 1.
+        let mut tex = Texels::plane(4, 4, 0.35, 300.0);
+        tex.set(1, 1, (0.9, 3000.0));
+        let g = upsample(&tex, Vec2::new(2.5, 2.5), 300.0, &uniform());
+        assert!((g - 0.35).abs() < 1e-6, "even MSAA edge pixel takes surrounding surface AO: {g}");
+        // And the shader holds the 3 x 3 upsample formula.
+        let src = wesl();
+        assert!(src.contains("let center = vec2<i32>(floor(t + 0.5));"));
+        assert!(src.contains("let spatial = exp2(-2.0 * dot(dxy, dxy));"));
     }
 
     /// From the fade's end on (where the occlusion pass writes 1 anyway) nothing is read.
@@ -499,7 +619,8 @@ mod tests {
     }
 
     /// The exponent sets how the shown value falls. The display-value sum is shown as about
-    /// itself (light = texture × sum^2.2, shown ≈ light^(1/2.2)), so with the exponent built in,
+    /// itself (the texture's display value × the sum, lights/display_shader.rs; `shown` below
+    /// stands in for it with a 2.2 power both ways), so with the exponent built in,
     /// 1, the shown value of a surface lit by what the factor reaches falls by the factor
     /// itself, as the picture placement multiplies the shown picture by it; with the first
     /// value, 1/2.2, it was the light that fell by the factor and the shown value only by
@@ -544,8 +665,8 @@ mod tests {
         assert!(at(0.0) > at(0.5) && at(0.5) > at(1.0));
     }
 
-    /// ssao_lighting.wesl `nvf_ao_multibounce` for one channel, step for step.
-    fn multibounce(x: f32, albedo: f32, on: bool) -> f32 {
+    /// ssao_lighting.wesl `nvf_ao_multibounce_linear` for one channel, step for step.
+    fn multibounce_linear(x: f32, albedo: f32, on: bool) -> f32 {
         if !on {
             return x;
         }
@@ -554,9 +675,34 @@ mod tests {
         x.max(((x * k2 + k1) * x + k0) * x).clamp(0.0, 1.0)
     }
 
-    /// The multi-bounce fit: the plain factor while off; never below it; an open surface
-    /// stays open and a closed one closed; a lighter surface keeps more of its ambient in the
-    /// same crease; the shader holds the same constants.
+    /// ssao_lighting.wesl `nvf_ao_display_to_linear`, the sRGB decode.
+    fn display_to_linear(c: f32) -> f32 {
+        let x = c.max(0.0);
+        if x <= 0.04045 { x / 12.92 } else { ((x + 0.055) / 1.055).powf(2.4) }
+    }
+
+    /// ssao_lighting.wesl `nvf_ao_linear_to_display`, the sRGB encode, for one channel.
+    fn linear_to_display(c: f32) -> f32 {
+        let x = c.max(0.0);
+        if x <= 0.0031308 { x * 12.92 } else { 1.055 * x.powf(1.0 / 2.4) - 0.055 }
+    }
+
+    /// ssao_lighting.wesl `nvf_ao_multibounce_display` for one channel, step for step.
+    fn multibounce_display(x: f32, albedo: f32, on: bool) -> f32 {
+        if !on {
+            return x;
+        }
+        let x = x.clamp(0.0, 1.0);
+        if x >= 1.0 {
+            return 1.0;
+        }
+        linear_to_display(multibounce_linear(display_to_linear(x), albedo, true)).max(x).clamp(0.0, 1.0)
+    }
+
+    /// The multi-bounce fit on linear light (Physical lighting, the RTGI bounce): the plain
+    /// factor while off; never below it; an open surface stays open and a closed one closed;
+    /// a lighter surface keeps more of its ambient in the same crease; the shader holds the
+    /// same constants.
     #[test]
     fn the_multibounce_fit_lifts_light_surfaces_more_than_dark_ones() {
         let wesl = wesl();
@@ -565,15 +711,258 @@ mod tests {
         }
         const { assert!(MULTIBOUNCE) };
         for x in [0.0f32, 0.3, 0.6, 0.9, 1.0] {
-            assert_eq!(multibounce(x, 0.7, false), x);
+            assert_eq!(multibounce_linear(x, 0.7, false), x);
             for a in [0.0f32, 0.2, 0.5, 0.8, 1.0] {
-                assert!(multibounce(x, a, true) >= x - 1e-6, "never below the factor ({x}, {a})");
+                assert!(multibounce_linear(x, a, true) >= x - 1e-6, "never below the factor ({x}, {a})");
             }
         }
-        assert!((multibounce(1.0, 0.5, true) - 1.0).abs() < 1e-3, "open stays open");
-        assert_eq!(multibounce(0.0, 0.9, true), 0.0, "closed stays closed");
-        let (dark, light) = (multibounce(0.5, 0.1, true), multibounce(0.5, 0.9, true));
+        assert!((multibounce_linear(1.0, 0.5, true) - 1.0).abs() < 1e-3, "open stays open");
+        assert_eq!(multibounce_linear(0.0, 0.9, true), 0.0, "closed stays closed");
+        let (dark, light) = (multibounce_linear(0.5, 0.1, true), multibounce_linear(0.5, 0.9, true));
         assert!(light > dark + 0.1, "a light surface keeps more: {light} against {dark}");
         assert!((dark - 0.5).abs() < 0.03, "a dark one about the factor itself: {dark}");
+    }
+
+    /// The display-value sum's fit (`nvf_ao_multibounce_display`): the factor decoded by the
+    /// sRGB curve, the plain fit on that linear light, encoded back; the plain factor while
+    /// off; never below it; 1 stays 1 and 0 stays 0; a lighter surface keeps more. The
+    /// shader's sRGB pair is the display sum's own (`nvf_display_to_linear` and
+    /// `nvf_linear_to_display` in the vendored `pbr_functions.wesl`), constant for constant.
+    #[test]
+    fn the_display_multibounce_fits_the_linear_light_of_the_display_factor() {
+        let wesl = wesl();
+        for c in [
+            "let lin = nvf_ao_multibounce_linear(nvf_ao_display_to_linear(x), albedo);",
+            "select(clamp(max(vec3(x), nvf_ao_linear_to_display(lin)), vec3(0.0), vec3(1.0)), vec3(1.0), x >= 1.0)",
+        ] {
+            assert!(wesl.contains(c), "{c}");
+        }
+        // The same sRGB pair as the display sum's (the scalar decode spelled for an f32).
+        let display = crate::lights::hook_text::vendored();
+        let decode = "select(pow((x + 0.055) / 1.055, vec3(2.4)), x / 12.92, x <= vec3(0.04045))";
+        let encode = "select(1.055 * pow(x, vec3(1.0 / 2.4)) - 0.055, x * 12.92, x <= vec3(0.0031308))";
+        assert!(display.contains(decode) && display.contains(encode), "the display sum's pair moved");
+        assert!(wesl.contains(&decode.replace("vec3(2.4)", "2.4").replace("vec3(0.04045)", "0.04045")), "the decode");
+        assert!(wesl.contains(encode), "the encode");
+        for x in [0.0f32, 0.02, 0.3, 0.5, 0.6, 0.9, 1.0] {
+            assert_eq!(multibounce_display(x, 0.7, false), x, "off: the factor itself");
+            for a in [0.0f32, 0.2, 0.5, 0.8, 1.0] {
+                let d = multibounce_display(x, a, true);
+                assert!(d >= x, "never below the factor ({x}, {a})");
+                assert!((0.0..=1.0).contains(&d), "bounded ({x}, {a}): {d}");
+                // Its linear light is the plain fit of the factor's linear light, where the
+                // floor at the factor does not hold it.
+                let want = multibounce_linear(display_to_linear(x), a, true);
+                if linear_to_display(want) >= x {
+                    assert!((display_to_linear(d) - want).abs() < 1e-5, "({x}, {a}): {d}");
+                }
+            }
+        }
+        assert_eq!(multibounce_display(1.0, 0.5, true), 1.0, "open stays open");
+        assert_eq!(multibounce_display(0.0, 0.9, true), 0.0, "closed stays closed");
+        let (dark, light) = (multibounce_display(0.5, 0.1, true), multibounce_display(0.5, 0.9, true));
+        assert!(light > dark + 0.1, "a light surface keeps more: {light} against {dark}");
+        assert!((dark - 0.5).abs() < 0.03, "a dark one about the factor itself: {dark}");
+        // Not the plain fit on the display value: the decode changes the result.
+        assert!((multibounce_display(0.5, 0.8, true) - multibounce_linear(0.5, 0.8, true)).abs() > 0.01);
+    }
+
+    #[test]
+    fn a_highlight_in_a_crease_dims_and_an_open_one_does_not() {
+        // Open: whole, whatever the view or the roughness.
+        for (v, r) in [(1.0, 0.0), (0.3, 0.5), (0.05, 1.0)] {
+            assert_eq!(specular_visibility(1.0, v, r, 1.0), 1.0);
+        }
+        // A rough surface's highlight falls as its diffuse light does.
+        assert!((specular_visibility(0.5, 0.7, 1.0, 1.0) - 0.5).abs() < 1e-3);
+        // A smooth one keeps more looked at straight on, and loses it at a grazing view.
+        let (straight, grazing) = (specular_visibility(0.5, 1.0, 0.0, 1.0), specular_visibility(0.5, 0.1, 0.0, 1.0));
+        assert!(straight > 0.7 && grazing < 0.3 && grazing > 0.0, "{straight} {grazing}");
+        // Never brighter, never negative; the weight scales it and 0 leaves the highlight whole.
+        for g in [0.0, 0.2, 0.6, 1.0] {
+            for v in [0.0, 0.4, 1.0] {
+                for r in [0.0, 0.3, 1.0] {
+                    let f = specular_visibility(g, v, r, 1.0);
+                    assert!((0.0..=1.0).contains(&f), "{g} {v} {r}: {f}");
+                    assert_eq!(specular_visibility(g, v, r, 0.0), 1.0);
+                    assert!((specular_visibility(g, v, r, 0.5) - (1.0 + f) * 0.5).abs() < 1e-6);
+                }
+            }
+        }
+        assert_eq!(HIGHLIGHTS, 1.0);
+    }
+
+    /// WGSL's `smoothstep`.
+    fn smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
+        let t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
+        t * t * (3.0 - 2.0 * t)
+    }
+
+    /// The occlusion texture (r open, g distance, b sky visibility, a contact) and the bent
+    /// normal texture (xyz world normal, w confidence) side by side, for the mirror below.
+    struct BentTexels {
+        size: (i32, i32),
+        ao: Vec<Vec4>,
+        bent: Vec<Vec4>,
+    }
+
+    impl BentTexels {
+        fn plane(w: i32, h: i32, ao: Vec4, bent: Vec4) -> Self {
+            BentTexels { size: (w, h), ao: vec![ao; (w * h) as usize], bent: vec![bent; (w * h) as usize] }
+        }
+    }
+
+    /// ssao_lighting.wesl `nvf_physical_bent_normal`, step for step (WGSL's `round` rounds
+    /// half to even). `occlusion_weight` false gives the pull before the occlusion weight
+    /// (#6076 review), for comparison.
+    fn bent_normal(tex: &BentTexels, frag: Vec2, dist: f32, shading_n: Vec3, u: &AmbientOcclusionLightingUniform, occlusion_weight: bool) -> Vec3 {
+        if u.extra.w <= 0.5 || dist.is_nan() || dist <= 0.0 || dist >= u.params.z {
+            return shading_n;
+        }
+        let t = (frag - 0.5) * 0.5;
+        let center = (t.x.round_ties_even() as i32, t.y.round_ties_even() as i32);
+        let dist_blur = smoothstep(110.0, 420.0, dist);
+        let tol_near = (0.08 + 0.30 * dist_blur) * dist + 10.0;
+        let tol_soft = 0.60 * dist + 110.0;
+        let (mut sum_near, mut weight_near, mut sum_soft, mut weight_soft) = (Vec4::ZERO, 0.0, Vec4::ZERO, 0.0);
+        let (mut occ_near, mut occ_soft, mut tent_sum) = (0.0f32, 0.0f32, 0.0f32);
+        for dy in -1..=1 {
+            for dx in -1..=1 {
+                let q = ((center.0 + dx).clamp(0, tex.size.0 - 1), (center.1 + dy).clamp(0, tex.size.1 - 1));
+                let i = (q.1 * tex.size.0 + q.0) as usize;
+                let ao = tex.ao[i];
+                let off = (Vec2::new(q.0 as f32, q.1 as f32) - t).abs();
+                let tent = (1.5 - off.x).max(0.0) * (1.5 - off.y).max(0.0);
+                tent_sum += tent;
+                if ao.y <= 0.0 || ao.y >= 59000.0 {
+                    continue;
+                }
+                let bent = tex.bent[i];
+                if bent.w <= 0.01 {
+                    continue;
+                }
+                let gap = (ao.y - dist).abs();
+                let wn = tent * (1.0 - gap / tol_near).max(0.0);
+                let ws = tent * (1.0 - gap / tol_soft).max(0.0);
+                let occ = (1.0 - ao.x.min(ao.z)).clamp(0.0, 1.0);
+                sum_near += bent * wn;
+                weight_near += wn;
+                occ_near += occ * wn;
+                sum_soft += bent * ws;
+                weight_soft += ws;
+                occ_soft += occ * ws;
+            }
+        }
+        if weight_soft.is_nan() || weight_soft < MIN_WEIGHT {
+            return shading_n;
+        }
+        let avg_soft = sum_soft / weight_soft;
+        let avg_near = if weight_near >= MIN_WEIGHT { sum_near / weight_near } else { avg_soft };
+        let vol_blend = (dist_blur * 0.85).max(1.0 - smoothstep(0.35, 0.90, weight_near / tent_sum.max(1e-4)));
+        let chosen = avg_near.lerp(avg_soft, vol_blend);
+        let occ_soft_avg = occ_soft / weight_soft;
+        let occ_near_avg = if weight_near >= MIN_WEIGHT { occ_near / weight_near } else { occ_soft_avg };
+        let occlusion = occ_near_avg + (occ_soft_avg - occ_near_avg) * vol_blend;
+        let len2 = chosen.truncate().length_squared();
+        if len2.is_nan() || len2 <= 1e-4 {
+            return shading_n;
+        }
+        let bent_dir = chosen.truncate() / len2.sqrt();
+        let edge_conf = smoothstep(MIN_WEIGHT, 0.12, weight_soft);
+        let conf = chosen.w.clamp(0.0, 1.0) * edge_conf;
+        let align = smoothstep(-0.15, 0.35, bent_dir.dot(shading_n));
+        let pull = if occlusion_weight { 0.65 * conf * align * occlusion } else { 0.65 * conf * align };
+        if pull.is_nan() || pull <= 0.0 {
+            return shading_n;
+        }
+        let blended = shading_n.lerp(bent_dir, pull);
+        let b_len2 = blended.length_squared();
+        if b_len2 > 1e-5 { blended / b_len2.sqrt() } else { shading_n }
+    }
+
+    /// The WESL's bent-normal pull is the occlusion-weighted one the mirror follows (#6076
+    /// review): the occlusion from the larger of the texel's local (.r) and sky (.b)
+    /// occlusion, upsampled with the bent normal's weights, and no blend at zero pull.
+    #[test]
+    fn the_bent_normal_pull_is_weighted_by_the_occlusion_in_the_wesl() {
+        let wesl = wesl();
+        let start = wesl.find("fn nvf_physical_bent_normal(").expect("nvf_physical_bent_normal");
+        let body = &wesl[start..];
+        let body = &body[..body.find("\n}\n").expect("its end")];
+        for line in [
+            "let occ = clamp(1.0 - min(ao_texel.r, ao_texel.b), 0.0, 1.0);",
+            "occ_near += occ * wn;",
+            "occ_soft += occ * ws;",
+            "let occlusion = occ_near_avg + (occ_soft_avg - occ_near_avg) * vol_blend;",
+            "let pull = 0.65 * conf * align * occlusion;",
+            "if !(pull > 0.0) {\n        return shading_n;\n    }\n    let blended = mix(shading_n, bent_dir, pull);",
+        ] {
+            assert!(body.contains(line), "{line}");
+        }
+        assert_eq!(body.matches("textureLoad(nvf_ao_texture").count(), 1, "no new read of the occlusion texture");
+        assert!(!body.contains("0.65 * conf * align)"), "the unweighted pull is gone");
+    }
+
+    /// Physical lighting's uniform with the bent normal's channels on.
+    fn physical_uniform() -> AmbientOcclusionLightingUniform {
+        uniform().with_physical(true)
+    }
+
+    /// A tilted normal-mapped normal and a bent normal pointing up: the two the tests blend.
+    fn shading_and_bent() -> (Vec3, Vec4) {
+        (Vec3::new(0.3, 0.9, 0.1).normalize(), Vec4::new(0.0, 1.0, 0.0, 1.0))
+    }
+
+    /// #6076 review: on an open surface (local and sky occlusion both 1) the shading normal,
+    /// and so its normal map, is kept bit for bit, however confident the bent normal is.
+    #[test]
+    fn an_open_surface_keeps_its_shading_normal_bit_for_bit() {
+        let (n, bent) = shading_and_bent();
+        let tex = BentTexels::plane(8, 6, Vec4::new(1.0, 500.0, 1.0, 1.0), bent);
+        for frag in [Vec2::new(4.5, 4.5), Vec2::new(5.5, 4.5), Vec2::new(5.5, 5.5), Vec2::new(0.5, 0.5), Vec2::new(15.5, 11.5)] {
+            for dist in [60.0, 500.0, 2000.0] {
+                let got = bent_normal(&tex, frag, dist, n, &physical_uniform(), true);
+                assert_eq!(got.to_array().map(f32::to_bits), n.to_array().map(f32::to_bits), "{frag} {dist}");
+            }
+        }
+        // Before the weight the same surface was pulled toward the bent normal.
+        let old = bent_normal(&tex, Vec2::new(5.5, 5.5), 500.0, n, &physical_uniform(), false);
+        assert!(old.dot(Vec3::Y) > n.dot(Vec3::Y) + 0.01, "{old}");
+    }
+
+    /// Fully occluded texels (either channel closed) give exactly the old pull; half
+    /// occluded ones a pull in between.
+    #[test]
+    fn an_occluded_surface_takes_the_full_pull_and_a_half_one_less() {
+        let (n, bent) = shading_and_bent();
+        let u = physical_uniform();
+        let frag = Vec2::new(5.5, 5.5);
+        for ao in [Vec4::new(0.0, 500.0, 1.0, 1.0), Vec4::new(1.0, 500.0, 0.0, 1.0), Vec4::new(0.0, 500.0, 0.0, 1.0)] {
+            let tex = BentTexels::plane(8, 6, ao, bent);
+            let got = bent_normal(&tex, frag, 500.0, n, &u, true);
+            let old = bent_normal(&tex, frag, 500.0, n, &u, false);
+            assert_eq!(got.to_array().map(f32::to_bits), old.to_array().map(f32::to_bits), "{ao}");
+            assert!(got.dot(Vec3::Y) > n.dot(Vec3::Y) + 0.01, "{ao}: {got}");
+        }
+        let full = bent_normal(&BentTexels::plane(8, 6, Vec4::new(0.0, 500.0, 1.0, 1.0), bent), frag, 500.0, n, &u, true);
+        let half = bent_normal(&BentTexels::plane(8, 6, Vec4::new(0.5, 500.0, 0.8, 1.0), bent), frag, 500.0, n, &u, true);
+        let (up_n, up_half, up_full) = (n.dot(Vec3::Y), half.dot(Vec3::Y), full.dot(Vec3::Y));
+        assert!(up_n < up_half && up_half < up_full, "{up_n} {up_half} {up_full}");
+        // Without Physical lighting's channels nothing bends.
+        assert_eq!(bent_normal(&BentTexels::plane(8, 6, Vec4::new(0.0, 500.0, 0.0, 1.0), bent), frag, 500.0, n, &uniform(), true), n);
+    }
+
+    #[test]
+    fn primary_key_contact_shadow_uses_flag_bit_not_index_zero() {
+        let types = vendored("mesh_view_types.wesl");
+        let light_rs = vendored("light.rs");
+        assert!(types.contains("const DIRECTIONAL_LIGHT_FLAGS_NVF_PRIMARY_KEY_BIT: u32"), "WGSL primary key flag defined");
+        assert!(types.contains("= 1u << 5u;"), "WGSL primary key flag is bit 5");
+        assert!(light_rs.contains("const NVF_PRIMARY_KEY") && light_rs.contains("= 1 << 5;"), "Rust bitflag matches bit 5");
+        let physical = crate::lights::hook_text::physical();
+        let contact = &physical[physical.find("// NVForever sun contact shadow").expect("the physical contact shadow")..];
+        let contact = &contact[..contact.find("shadow *= nvf_sun_contact;").expect("its product")];
+        assert!(contact.contains("DIRECTIONAL_LIGHT_FLAGS_NVF_PRIMARY_KEY_BIT"));
+        assert!(!contact.contains("i == 0u"));
     }
 }

@@ -13,6 +13,10 @@
 //! - Water: distant water planes and their per-cell surfaces are dropped (they hold the
 //!   old worldspace's default water height and water type).
 //!
+//! A shared benchmark process (`benchmark/runtime.rs`, `--benchmark-process shared`) goes
+//! through the same reset between its scenes with [`switch_to`], also within one
+//! worldspace, with a new sky in place of the carried one.
+//!
 //! A child worldspace (WRLD `WNAM`) takes data from its parent by its `PNAM` flags
 //! [documented: xEdit names, schemas/fnv/world.json]. The world index follows them for
 //! land, default heights, water type and climate (`fnv_world::WorldIndex::take_parent_data`,
@@ -30,7 +34,7 @@ use bevy::prelude::*;
 use nvf_assets::GameData;
 
 /// The sky's entities, spawned by `sky::setup_sky`.
-type SkyEntity = Or<(With<SkyDome>, With<CloudLayer>, With<Sun>, With<Stars>, With<MoonDisc>)>;
+pub(crate) type SkyEntity = Or<(With<SkyDome>, With<CloudLayer>, With<Sun>, With<Stars>, With<MoonDisc>)>;
 
 /// [design: sky.rs::SkyState::carry_weather_from] A new sky keeps settings, clock,
 /// script wind, moons and weather overrides from the one it replaces.
@@ -42,12 +46,16 @@ fn carry_sky(from: &SkyState, s: &mut SkyState) {
     s.shadow_layout = from.shadow_layout;
     s.grade = from.grade;
     s.time_scale = from.time_scale;
-    s.clock_running = from.clock_running;
+    s.carry_clock_from(from);
     s.days_passed = from.days_passed;
     s.clock_seen = from.clock_seen;
     s.fog_override = from.fog_override;
+    s.weather_fog_overrides = from.weather_fog_overrides.clone();
+    s.weather_visual_overrides = from.weather_visual_overrides.clone();
     s.script_wind = from.script_wind;
     s.moon_textures = from.moon_textures.clone();
+    s.moonlight = from.moonlight;
+    s.cloud_upgrade = from.cloud_upgrade;
 }
 
 /// Seed current gates before restoring sampled placement and selecting weather
@@ -60,6 +68,9 @@ pub(crate) fn carry_climate_sky(from: &SkyState, s: &mut SkyState, global_value:
         }
     }
     carry_sky(from, s);
+    if from.world_image_space_id.is_some() && from.world_image_space_id == s.world_image_space_id {
+        s.image_space = from.image_space;
+    }
     s.carry_region_placement(from);
 }
 
@@ -90,9 +101,22 @@ pub fn script_sky(
     let mut remake = false;
     if let Some(c) = climate.filter(|&c| c != sky.climate.form_id && *failed != Some(c)) {
         let weather = sky.weather.edid.clone();
-        match SkyState::with_climate(&world, c, args.weather.as_deref(), weather.as_deref(), sky.hour, sky.rng) {
+        match SkyState::with_climate(&world, c, args.weather.as_deref(), weather.as_deref(), sky.real_hour(), sky.rng) {
             Ok(mut s) => {
+                // Preserve live SetWorldspaceImagespace / exterior SetCellImageSpace across
+                // same-worldspace climate rebuilds before carry_climate_sky runs.
+                let active_space = sky
+                    .world_image_space_id
+                    .filter(|&id| Some(id) != s.world_image_space_id)
+                    .or_else(|| crate::world::effective_worldspace_image_space_id(&world, Some(g)));
+                if active_space != s.world_image_space_id {
+                    s.world_image_space_id = active_space;
+                    s.image_space = active_space.and_then(|id| crate::world::effective_image_space(&world, Some(g), id));
+                }
                 carry_climate_sky(&sky, &mut s, |id| sim.world.global(fnv_sim::FormId(id)).ok());
+                if sky.is_previewing_hour() {
+                    s.set_preview_hour(sky.hour);
+                }
                 info!("sky: climate {:08X} -> {c:08X}{}: {}", sky.climate.form_id, if wanted.is_some() { " (a script's)" } else { "" }, s.describe());
                 *sky = s;
                 remake = true;
@@ -128,44 +152,83 @@ pub fn switch(
     sky_entities: Query<Entity, SkyEntity>,
     game: Res<GameData>,
     args: Res<Args>,
+    mut start_sky: Option<ResMut<crate::pilot::batch::StartSky>>,
 ) {
     let drawn = world.world;
     let Some(to) = msgs.read().last().and_then(|t| t.world).filter(|&w| w != drawn) else { return };
-    let Some(ws) = world.index.worldspaces.get(&to) else {
+    if !world.index.worldspaces.contains_key(&to) {
         warn!("travel into worldspace {to:08X}: not in the world index; staying in {:08X}", world.world);
         return;
-    };
-    let name = ws.edid.clone().unwrap_or_default();
+    }
+    let pinned = args.weather.as_deref();
+    // Not strict: a door keeps the previous sky or goes on without generated LOD.
+    let _ = switch_to(&mut commands, to, &mut world, &mut sky, &mut lod, &mut water, &sky_entities, &game, &args, false, |world, sky| {
+        if start_sky.as_mut().is_some_and(|start| start.take_destination(to)) {
+            return Ok(None);
+        }
+        let mut s = SkyState::new(world, pinned, None, sky.real_hour(), sky.rng)?;
+        carry_sky(sky, &mut s);
+        Ok(Some(s))
+    });
+}
+
+/// Draw worldspace `to` (which must be in the world index), even when it is the one drawn:
+/// its persistent references, the sky `make_sky` builds from the world and the sky it
+/// replaces, a fresh distant LOD state and no distant water. The sky builder can return
+/// `Ok(None)` to retain Pilot's restored sky while rebuilding its entities.
+/// `world::travel`, run after it, drops the loaded cells.
+/// A sky or generated-LOD error is a warning (the previous sky
+/// stays, the LOD goes without generated terrain) unless `strict`, where it is returned at
+/// once, as the start fails on it.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn switch_to<S: Into<Option<SkyState>>>(
+    commands: &mut Commands,
+    to: u32,
+    world: &mut WorldData,
+    sky: &mut SkyState,
+    lod: &mut LodState,
+    water: &mut DistantWater,
+    sky_entities: &Query<Entity, SkyEntity>,
+    game: &GameData,
+    args: &Args,
+    strict: bool,
+    make_sky: impl FnOnce(&WorldData, &SkyState) -> Result<S, String>,
+) -> Result<(), String> {
+    let name = world.index.worldspaces.get(&to).and_then(|ws| ws.edid.clone()).unwrap_or_default();
     info!("render: worldspace {:08X} -> {to:08X} ({name})", world.world);
     world.set_world(to);
 
-    match SkyState::new(&world, args.weather.as_deref(), None, sky.hour, sky.rng) {
-        Ok(mut s) => {
-            carry_sky(&sky, &mut s);
-            info!("render: {name}: {}", s.describe());
-            *sky = s;
-            for e in &sky_entities {
+    match make_sky(world, sky) {
+        Ok(replacement) => {
+            if let Some(s) = replacement.into() {
+                info!("render: {name}: {}", s.describe());
+                *sky = s;
+            }
+            for e in sky_entities {
                 commands.entity(e).despawn();
             }
             commands.run_system_cached(sky::setup_sky);
         }
+        Err(e) if strict => return Err(format!("sky of {name}: {e}")),
         Err(e) => warn!("render: sky of {name}: {e}; keeping the previous worldspace's sky"),
     }
 
-    lod.set_enabled(&mut commands, false);
+    lod.set_enabled(commands, false);
     // Also with --no-lod: the settings page can switch distant LOD on later.
     let gen = if args.no_lodgen {
         None
     } else {
-        match crate::lodgen_job(&args, &world, &game) {
+        match crate::lodgen_job(args, world, game) {
             Ok(job) => Some(GenState::new(job, args.lodgen_radius.max(0))),
+            Err(e) if strict => return Err(format!("generated LOD for {name}: {e}")),
             Err(e) => {
                 warn!("render: generated LOD for {name}: {e}");
                 None
             }
         }
     };
-    *lod = LodState::new(&world, crate::lod_settings(&args), !args.no_lod, gen).with_origin(crate::lod::grid_origin(&game, &world));
+    *lod = LodState::new(world, crate::lod_settings(args), !args.no_lod, gen).with_origin(crate::lod::grid_origin(game, world));
 
-    water.clear(&mut commands);
+    water.clear(commands);
+    Ok(())
 }

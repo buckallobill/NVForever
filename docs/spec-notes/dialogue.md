@@ -206,9 +206,15 @@ Category:Dialogue for the meanings]:
   28,608, Anger 2,660, Happy 2,158, Disgust 973, Surprise 947, Sad 859, Fear 773,
   Pained 425.
 - Response numbers: 874 lines are not numbered 1…n, and 583 store their responses out
-  of ascending number order. The runtime says responses in number order
-  [documented: xEdit "Response number" for the field; hypothesis that the number
-  decides where it differs from the stored order].
+  of ascending number order (531 of them in FalloutNV.esm alone) [observed: `fnvtool
+  dialogue lines`]. The responses are said in the order their TRDT subrecords are
+  stored, not by number (#6461): INFO 0x00129324 (Julie Farkas) stores numbers 1, 4,
+  2, 3, and only the stored order reads as one speech (its closing question
+  is the fourth response stored, number 3); in a sample of the other out-of-order lines
+  the stored order reads right and the number order does not [observed: the texts, 2026-12-07;
+  the reporter of #6461 observed the original saying them in stored order]. The number
+  only names the response's voice and lip files (voice.md §2.3)
+  [documented: xEdit "Response number" for the field].
 - 1,707 lines have a prompt. 8,114 have choices (28,215 links); 924 have link-from
   topics (1,293 links); 1,759 have follow-ups (2,477 links); 472 add topics (827
   links). 15 lines have both follow-ups and choices.
@@ -279,10 +285,53 @@ foremost.
 Runtime: the pass or fail line is simply the line of the topic the actor can say
 (§4); the choice carries the tag (`Challenge`: the form, the difficulty, and the needed
 and current level taken from the line's first GetActorValue-family condition run on
-the target) [hypothesis for where the game takes the two numbers from]. Choosing a
+the target, else from the first run on Reference PlayerREF) [hypothesis for where the
+game takes the two numbers from]. Of FalloutNV.esm's 1,097 lines with KNAM, 859 test
+the skill on the target, 113 on Reference PlayerREF only (Bill Ronte's Speech 50, INFO
+0x0011C0D9) and 18 on the subject only [observed: `fnvtool dialogue lines --all`,
+#7218]; a check on the subject tests the speaker and gives no level [hypothesis: data
+mistakes; what the original shows for them is not known]. Choosing a
 Speech check's line counts Speech Successes when the player meets the level and Speech
 Failures otherwise; other skills and perks count nothing [hypothesis; misc-stats.md §3,
 observer-checks.md item 70].
+
+**Fallout 3 style percentage speech challenges (`SPEECH_CHALLENGE` flag + DNAM 1–5, #3406):**
+A line carrying `info_flag::SPEECH_CHALLENGE` (0x0080) and a DNAM difficulty code 1–5
+(`Very Easy` … `Very Hard`), with or without `KNAM`, is rolled against the player's
+Speech skill, Charisma, Karma, weapon state, and the speaker's disposition and
+responsibility [documented: GECK wiki Speech Formula (Fallout 3) and Complete List of
+GameSettings; observed: `iSpeechChallengeDifficultyVeryEasy` 10, `Easy` 40, `Average`
+55, `Hard` 70, `VeryHard` 80, `fSpeechChallengeDispositionBase` 30.0,
+`fSpeechChallengeDispositionMultiplier` 1.0, `fSpeechChallengeMultiplier` 2.0,
+`fSpeechAutoSuccessThreshold` 0.9, `fDispTargetCharMult` 10.0 in FalloutNV.esm;
+`fSpeechChallengeSpeechBase` 50.0, `fDispTargetCharOffset` 5.0, `fDispTargetCharBase`
+0.0, `fDispActorRespMult` 1.0, `fDispActorRespBase` −50.0, `fDispTargetKarmaMult` 0.002,
+`fDispTargetWeaponBase` −10.0 from GECK wiki]:
+
+- `Pass Chance = Disposition Value × Speech Value × Difficulty Value`, clamped to `0.0..=1.0`,
+  with each factor floored at `0.0` before multiplication [design: avoids negative × negative].
+- When `SetDisposition`/`ModDisposition` overrode the actor's disposition toward the
+  player, that value replaces `Actor Disposition + Charisma Value` so Charisma is not
+  counted twice [design, matching `functions::actor::get_disposition`].
+- When `Pass Chance > fSpeechAutoSuccessThreshold` (default 0.9), the check always passes
+  [documented: GECK wiki Speech Formula (Fallout 3)] and reports `1.0` (`100%`) [hypothesis].
+- Choice display: the choice carries `Challenge::chance` even when `KNAM` is absent
+  (resolving `AVSpeech` 0x000004BB when present, else `"Speech"` [design]) and `nvf-play`
+  shows `[Speech NN%]` [documented: GECK wiki Category:Dialogue "Speech Challenge" and
+  Fallout Wiki "Speech (Fallout 3)"; hypothesis: nearest-percent rounding and exact
+  FNV/TTW label format not yet captured in-game, §7 item 19].
+- On pass: counts `Speech Successes`, awards `iXPRewardSpeechChallenge<class>` XP, and
+  speaks the challenge line.
+- On failure: counts `Speech Failures` (no XP), marks the challenge line said without
+  speaking it or running its result scripts (so a `Say Once` challenge cannot be retried
+  [documented: Fallout Wiki "Speech (Fallout 3)"; hypothesis: via the line's said state]),
+  and speaks the speaker's line of `SpeechChallengeFailure` (DIAL 0x000000FD) whose Link
+  From names the challenge topic, falling back to an unlinked `SpeechChallengeFailure`
+  line [documented: GECK wiki Topics Tab, SpeechChallengeFailure; observed: Fallout3.esm
+  has 74 linked and 113 unlinked failure lines, #3024; hypothesis: unlinked lines serve as
+  fallback]. If no failure line is sayable, emits `NoLine` and updates/removes the failed
+  choice without speaking the pass line [design]. New Vegas deterministic checks (`KNAM`
+  without `SPEECH_CHALLENGE`) are unchanged.
 
 ### 3.4 Follow-up lines (TCFU)
 
@@ -312,19 +361,67 @@ King's north bodyguard's Topic002. So a line with choices passes over its Goodby
 follow-ups and offers its choices; other follow-ups are said first, as above [design,
 issue #964; what the original does is observer check 65].
 
-When the player chooses a topic from a list, its lines that some line names as a
-follow-up are passed over while another line of the topic can be said; only when none
-can is a follow-up line taken [hypothesis, 2026-10-30; observer check 37]. Greetings and
-SayTo keep taking the first sayable line: the rule tried there too changed the Legion's,
-House's, Yes Man's and Dead Money's walkthroughs (greetings whose first line is some
-line's follow-up) [observed: `script cover`, five chains with step errors]. Why: six
-topics of the ten masters store a follow-up line first and a line that is no follow-up
-after it [observed: scratch survey of `fnvtool dialogue lines --all`]. One of them is
-the Think Tank's answer to "Topic001" in Old World Blues: its first line 0x01013555
-starts the five-line chain that Topic000's line 0x0101432E leads into, and the line
-after the chain, 0x01013559, is the only one offering Topic002, whose last line gives
-the Sink's Central Intelligence chip (the start of All My Friends Have Off Switches).
-Taking the first line would make the Sink unreachable.
+When the player chooses a topic from a list, the topic's own lines that carry on a
+chain inside it (a line stored under the same topic names them as its follow-up) are
+passed over while another line of the topic can be said; only when none can is one
+taken. Every other line is an opener: a line the topic shares (INFC / INFX, §1.2), and
+a line that only lines of other topics name as their follow-up [design, fitted to the
+data below, issue #8178; what the original says is observer check 37]. Greetings and
+SayTo take the first sayable line whatever it continues: passing lines over there
+changed the Legion's, House's, Yes Man's and Dead Money's walkthroughs (greetings whose
+first line is some line's follow-up) [observed: `script cover`, five chains with step
+errors, 2026-10-30].
+
+From 2026-10-30 to 2026-12-19 a chosen topic passed over every line that any line named
+as its follow-up [hypothesis then, fitted to one topic]. What the data shows [observed:
+`fnvtool dialogue lines --all`, `dialogue topics --topic`, `esm decode` of the DIAL
+records, FalloutNV.esm and OldWorldBlues.esm, 2026-12-19]:
+
+- **Shared lines are openers.** 168 topics of the two masters share at least one line
+  that is a follow-up of some line; in 20 of them a line that is no follow-up comes
+  later in the shared list. The shared line is placed by hand, with an index, and
+  carries the conditions that say when it applies: Mr. House's `MrHouseTopic241` lists
+  0x0015EB5D (while a quest variable is set; the follow-up of four lines) ahead of five
+  other lines, `MrHouseTopic149` 0x00120F07 ahead of 0x00120F0F.
+- **The Think Tank's closing topics** in Old World Blues (ten topics, e.g. 0x01014328
+  and 0x01014323) share, in index order, 0x0101356E (said while NVDLC03MQ02 is below
+  10; it carries on a chain under its own topic), 0x010153F9 (Say Once; the follow-up
+  of 0x010153DD under topic 0x010153D7) and the plain line 0x01013559. 0x010153F9 opens
+  the scene whose three choices lead to the 15-line chain ending in INFO 0x0101540B,
+  whose end script gives the player the Sonic Emitter; no other line of the add-on
+  gives one. Passing 0x010153F9 over said 0x01013559 every time, so the emitter was
+  never handed over (#8178).
+- **A follow-up of another topic's line is an opener.** The Think Tank's "Topic001"
+  (0x01013544) stores 0x01013555 first, the follow-up of Topic000's line 0x0101432E and
+  the line a third choice (0x0101137B) shares; then that line's own chain to
+  0x01014330, whose choices lead to the closing topics; then 0x01013559, which the
+  closing topics share and which alone offers Topic002, the way to the Sink's chip.
+  The question is answered with 0x01013555, and the chip line comes from a closing
+  topic once the Say Once scene line is spent. VMS46's `VRRCDianeTopic003` stores its
+  first delivery (the follow-up of two lines of other topics) before its second.
+- **A line that carries on a chain in its own topic is not an opener.** VMS30's
+  `VCFHSergeantCooperTopic003` stores 0x0012B979 (while VNelson is not completed), its
+  follow-ups 0x0014DFE1 and 0x00125C19 with no condition of their own, then 0x0014DFE2,
+  which leads into the same last line: with the first sayable line taken, 0x0014DFE2
+  could never be said. The Think Tank's `OLVLTopic006` stores the chain 0x01011335 …
+  0x01011338 before the line that leads into it, 0x01011333, which the two sibling
+  choices share at index 0: all three questions are answered with 0x01011333. 547 of
+  the 835 follow-up lines of the two masters are stored under their leader's topic.
+
+A follow-up that repeats its leader. Of the 2,477 follow-up links of FalloutNV.esm two
+lead to a line whose response says, word for word, a response of the line before it
+[observed: `fnvtool dialogue lines --all --text`, 2026-11-30]: Ranger Ghost's first
+greeting 0x0015E605 ("Heard your footsteps…" 1, "You a Courier? …" 2) leads to
+0x0015E608, which holds her choices and end script and only that second response again
+(numbered 2, with its own voice file); the sneaking greeting 0x0015E606 leads there too
+without saying it. Joana's Goodbye 0x0012589A ("Follow me, hon.") leads to the Goodbye
+line 0x001263FA of the same words. In 11 more links the follow-up's response numbers
+overlap its leader's, but the words differ (Colonel Moore, House, the Legate, Yes Man)
+and all are said. Runtime: a follow-up's first responses that only repeat a response
+the line before it said are passed over; with none left the follow-up is said silently
+(its scripts run, it counts as said, the conversation goes on from it) [design, issue
+#5120: the owner heard Ghost say it twice and she is to say it once; what the original
+does is not checked].
 
 ### 3.5 Link From (TCLF)
 
@@ -395,7 +492,8 @@ radio.md §5):
 places Run Immediately results at conversation generation. It does not define the precise
 selection point used here.
 
-[design] NVForever runs begin, then the flagged end, when the selected line starts:
+[design] NVForever runs begin, then the flagged end, when the selected line starts
+(except a Goodbye line between actors, below):
 player conversation (`crates/fnv-game/src/dialogue.rs`, `speak`), actor conversation,
 Say/SayTo and hello (`crates/fnv-game/src/game.rs`, `say_line`), and radio
 (`crates/fnv-game/src/radio.rs`, `radio_line_begins`). Line/state publication and response
@@ -405,6 +503,37 @@ the replacement. Completion, interruption and snapshot/load do not repeat that e
 Radio completion still dispatches its line-end notification, but skips the flagged end
 script; interruption has no completion call (`engine/nvf-play/src/radio.rs`). These are
 shared runtime timing choices, not a claim of an observed original selection point.
+
+**A Goodbye line between actors keeps its end for the end of the line** (#3407,
+[hypothesis]). In a conversation between actors (`LineKind::Conversation`), a line that
+has both Goodbye and Run Immediately runs its begin result as it starts and its end result
+when it is over, as a line without the flag does; cut short (the speaker disabled, dead or
+saying another line), its end result runs as it is cut, once, so that what the flag
+promised (the results are not lost with the line) still holds
+(`game::end_waits_for_line`, `Game::cut_line`). Every other line with the flag keeps the
+rule above: the player's conversations and their farewells, a Goodbye greeting, Say/SayTo,
+hellos, radio, and a line between actors without Goodbye. The evidence, and why it is a
+hypothesis:
+
+- [documented] The flag's only description is the one above (results at conversation
+  generation, "not when the line is spoken"). It does not say when a conversation between
+  two actors counts as generated, nor how the flag combines with Goodbye.
+- [observed: Fallout3.esm through TTW, as read for #2239 and #4126] Mister Burke's arrest
+  talk is `MS11BattleTopic`, eight Conversation lines started by Lucas Simms' Say To
+  package `MS11SimmsBattle`. Its last line, Burke's INFO 0x0603DA1A (9.18 s of voice), has
+  Goodbye and Run Immediately, and its end result sets `MS11.battle` to 2. That ends
+  Burke's seated package, and Simms' script (`LucasSimmsScript`: `BurkeShouldShootMe`,
+  Burke off his chair, a 3 s timer, `UseWeapon`) has Burke shoot within seconds, inside
+  the line.
+- [observed: owner's report of the original, #2235] "Simms confronts Burke, Burke answers
+  him and then turns on Simms and tries to kill him". Two player reports on NVForever
+  (v0.8.1, v0.9.0, #3407) say Burke fires before his line ends, which they took as a fault.
+- [hypothesis] So in the original the end result of that line comes after the line, or
+  something else holds Burke until it is over. The narrower of the two readings is taken:
+  only a Goodbye line of a conversation between actors, the one kind the observation
+  covers. Whether the original runs such an end at the line's start, at its end, or in
+  between, and whether a non-Goodbye line between actors behaves the same, is observer
+  check 3407-run-immediately-goodbye-between-actors.
 
 [design] Synthetic ordering, completion, interruption, replacement and saved speech
 coverage is in `crates/fnv-game/tests/dialogue.rs`; existing Goodbye coverage remains there.
@@ -457,9 +586,16 @@ A speaker **can say** a line when:
   said it (#1113); Say Once a Day stays per actor. The clock is GameDaysPassed × 24
   [design: `Game::game_hours`], which moves one per game hour as GameDaysPassed already
   grows by the fraction of the day (simulation.md §5b); that the timer runs on game time
-  at all is [hypothesis];
+  at all is [hypothesis]. A Say Once line with choices that the world cut off before the
+  player answered one (co-op: this player down, a loading screen, the player and the
+  speaker apart, combat; `ended::BROKEN`, `ended::COMBAT`) is not spent and may be said
+  again, its begin script with it [design, #7170: Sunny Smiles' Say Once greeting at
+  Ghost Town Gunfight stage 65 is the one way to stage 70]. The player leaving, or a
+  script ending the conversation, still spends it [hypothesis; observer check
+  7170-say-once-left];
 - it is the line's fixed speaker, if the line has one [documented: Category:Dialogue] —
-  unless the line has its own GetIsID condition on the speaker, which then decides
+  unless the line, or the quest the line belongs to, has a condition on the speaker
+  naming who says it, which then decides
   [observed 2026-10-31: the Lucky 38 elevator Victor said 0x00165102, whose fixed
   speaker is the entrance Victor and whose condition is GetIsID the elevator Victor;
   observer check 29]. A condition on the speaker naming a group (GetInFaction,
@@ -471,6 +607,15 @@ A speaker **can say** a line when:
   FalloutNV.esm have a fixed speaker and such a condition without GetIsID [observed]:
   the Cottonwood Cove explorer lines (7), the Tops' random bartender (3) and the
   Strip's Securitron messenger (9 with VVictorFaction, said by the messenger itself).
+  The quest's condition on the speaker counts too, since the quest's conditions gate
+  every line of the quest and are checked before the line's own [documented: Quest Data
+  Tab]: a line of a quest that names its speakers by condition is said by them even when
+  its fixed speaker is someone else [observed: ED-E's log and radio lines 0x00157F17
+  (EDELog1), 0x00158829 (EDELog2), 0x0015FF67 and 0x0015FF65 name the recorded voices
+  VHDMikeLawson, HVKnightEDE and VFSEDEScientist with no condition of their own; their
+  quest vDialogueEDE has GetIsID on the three ED-Es, so its ED-E says them — its Dialogue
+  packages EDEDialoguePackage02 and 03 started no conversation before, so the logs never
+  played; checks: `fnvtool dialogue talk` with the package, the companion-ede walkthrough].
   Such a line said by another actor plays the fixed speaker's voice file when the
   actor's own voice has none (voice.rs, as for a GetIsID line);
   - **a script's Say or SayTo** whose topic has no line passing this check, judged from
@@ -556,8 +701,12 @@ All of it is in `GameSnapshot`.
   no `dialogue_started`. What a conversation of that one line did is kept: the Add
   Topics list is applied when the line ends and the actor counts as having talked to
   the player (GetTalkedToPC); no SayToDone block runs [hypothesis for the three].
-  Talking to the actor again while it speaks cuts the line (no end result) and starts
-  the greeting afresh [hypothesis, as for a second SayTo]. A Goodbye line of a topic
+  The player talking to the actor again while it speaks does nothing: the line plays
+  to its end and no second line starts [player report #4683, 2026-11-26: "New phrase
+  should trigger only after previous phrase has ended"; the runtime's activation,
+  `Runtime::talk_after`, checks `Game::greets_player`]. Before #4683 it cut the line
+  and started the greeting afresh [hypothesis then, as for a second SayTo];
+  `Game::start_dialogue` called directly still does that. A Goodbye line of a topic
   named by StartConversation still opens a conversation that ends with it [hypothesis:
   the statement is about GREETING]. Through a talking activator the greeting opens a
   conversation that the line ends, as below [owner statement 2026-10-22, of the REPCONN
@@ -565,9 +714,12 @@ All of it is in `GameSnapshot`.
 - **StartConversation from afar walks up first** (issue #1544, 2026-11-05). "The actor
   will walk to the target" before the conversation [documented: GECK wiki
   StartConversation]. With the AI running, a speaker more than 300 units from the
-  player, or in another space, records a walk-up (`Game::walk_up_greet`). The AI runs it
-  to the player, planning the way again as the player moves, and opens the conversation
-  within 150 units (`Ai::walk_up_step`). With no way there, or at the end of its way, it
+  player, or in another space, records a walk-up (`Game::walk_up_greet`). The AI walks it
+  to the player at its walking pace, planning the way again as the player moves, and
+  opens the conversation within 150 units (`Ai::walk_up_step`) [observed: the original's
+  Goodsprings settler walked at about 85 units/s, #4935; it ran before]. The walk goes on
+  inside the actor's own package radius: before #4935 a sandboxer standing in its
+  sandbox "arrived" on the walk's first frame and talked from where it stood. With no way there, or at the end of its way, it
   opens it where it is. Its package waits meanwhile, and a change of package plans the
   walk-up again. A speaker the AI does not walk (its cell not loaded) talks once it is
   within 300 units of the player, never from afar; out of the loaded area (the low
@@ -580,9 +732,24 @@ All of it is in `GameSnapshot`.
   walk-up to greet again after the conversation. Refused opens and greetings that
   do not open a conversation leave it pending; other speakers' walks are unchanged.
   [observed 2026-11-05] The Legion explorers about Nelson (nvNelsonExplorerBarkSCRIPT
-  calls StartConversation Player once its GameMode runs) greeted from 10,099 units off.
-  Now explorer 01 runs over and greets from 147 units (smoke
-  `start-conversation-walks-up`).
+  calls StartConversation Player once its GameMode runs) greeted from 10,099 units off;
+  with the walk-up explorer 01 ran over and greeted from 147 units.
+  **In the original the walk-up has no range limit, and an EvaluatePackage drops it**
+  [observed: issue #4919, save nvftest, observer follow-up 2026-11-28]:
+  - a Goodsprings settler (GSSettlerAM, Sandbox, no Dialogue package) called by a script
+    walked over from 1,200, 2,887 and 6,274 units (two exterior cells apart), and the
+    menu opened 13.0, 45.9 and 79.7 s later, 121 units off;
+  - with `evp` after the call in the same script he stayed in his sandbox for 96 s;
+  - the explorers' script calls both (`StartConversation Player`, then `evp` on all six),
+    which is why in the original none of them came from 1,224 units in 200 s (check 45);
+    explorer 01, whose Dialogue package (512 units, GREETING) was current, came within
+    about 430 units in 2.1 s of a later call with no evp.
+
+  Ours: the script's EvaluatePackage drops the actor's pending walk-up
+  (`functions::actor::evaluate_package`; the engine's own package choices keep it
+  [hypothesis]), so the explorers stay (smoke `nelson-explorers-stay`). The settler's
+  walk-up gave up on its first step in ours until #4935 (smoke
+  `start-conversation-walks-up`, now on that settler).
 - **The rule above is for the player talking to the actor. When the actor starts the
   conversation** (a force greet: StartConversation with the player, or the actor's
   Dialogue package that is not Say To), a greeting with the Goodbye flag **opens a
@@ -603,6 +770,43 @@ All of it is in `GameSnapshot`.
   dialogue with chosen options from the player", is what makes "the game … pause in
   the background", unlike his earlier spoken lines; not yet captured]. §6 says what
   that means for scripts. The conversation's own lines go on in real time.
+- **Co-op: the speaker stays in the conversation until it closes.** In a co-op game the
+  world goes on behind a conversation (`Game::world_runs_in_menu`); the original's paused
+  world is kept for the speaker alone. A speaker of a player's conversation, this game's
+  own or another player's on the host (`Game::coop_talking`), stands where it is and is not
+  pushed (`Game::in_player_conversation`; the AI treats it as restrained, `fnv_ai`), and
+  the package changes its lines' scripts ask for (EvaluatePackage, AddScriptPackage,
+  RemoveScriptPackage, ResetAI) are held and taken up once the conversation has closed
+  (`Game::release_conversation_packages`). A condition or script that asks for the current
+  package meanwhile (GetIsCurrentPackage) reads the package that was asked for
+  (`Game::asked_package`), so a later line of the same conversation sees what an earlier
+  one set; 5 INFO conditions of FalloutNV.esm test it and 8 test GetCurrentAIPackage, which
+  reads Talking for the speaker either way [observed: FalloutNV.esm's INFO conditions, counted by
+  `cargo test -p fnv-game --test integration conditions_that_read_a_package -- --nocapture` with
+  `FNVLAB_DATA_DIR` set].
+  The begin script of INFO 0x00105D09 (Ghost Town Gunfight, VMS16) gives Sunny Smiles a
+  travel package, and she walked off in the middle of her own line [observed: FalloutNV.esm, INFO 0x00105D09,
+  by running the line's begin result in the engine's script interpreter against her reference
+  and reading which package it set: `cargo test -p fnv-game --test dialogue_hold_data
+  sunnys_sending_off_line_does_not_send_her_off_until_the_conversation_closes -- --nocapture`
+  with `FNVLAB_DATA_DIR` set; the NVForever co-op playtest where she walked off is no source
+  for the original game]. Line scripts keep their own times: the begin result runs as
+  the line starts and the end result when its last response is over, so a stage or item a
+  line sets is there for the next topic of the same conversation as in single player
+  [design: the co-op rule is ours; hypothesis: the original's AI does not move an actor that is talking to the
+  player, and what it was asked then takes effect after the conversation]. Single player
+  is unchanged.
+- **Co-op: combat breaks a conversation off after the line.** When the speaker is attacked
+  or goes into a combat state, or something fights the player, while the conversation runs
+  (`Game::break_off_for_combat`; the engine's co-op talk guard, `nvf-play` `coop_talk`, no
+  longer cuts the talk for a fight, only for the player down, a loading screen and walking
+  away), the line being said finishes
+  (its end result runs, its Add Topics join; nothing is rolled back) and the conversation
+  closes (`ended::COMBAT`, logged as `co-op: dialogue interrupted after <INFO> by combat`);
+  between lines it closes at once. The actor then fights, and the next talk starts from
+  the stage reached [design: in co-op the world does not stop behind a conversation; the line keeps its end script]. Single player is unchanged. A chain of
+  lines that never reaches a Goodbye keeps the conversation open as before [design: not special-cased;
+  hypothesis: no stuck chain exists, none was seen in the NVForever playtest or the tests].
 - **A line.** The begin result script runs when the line starts, the end result script
   when its last response is over [documented: Category:Dialogue]. Responses follow each
   other in number order; each lasts `Game::response_seconds` of real time (the one place a response
@@ -616,7 +820,10 @@ All of it is in `GameSnapshot`.
   topics [documented: xEdit "Add Topics"; hypothesis on the moment and that they stay
   known afterwards]; a Goodbye line ends the conversation [documented]; else the first
   follow-up the actor can say is said (§3.4) [owner statement]; else choices are offered;
-  with nothing to offer the conversation ends [hypothesis]. A `StartConversation player`
+  with nothing to offer the conversation ends [observed: observer check 72, 2026-11-26,
+  Sergeant Kilborn's vNiptonVulpes Topic003 (INFO 0x00138E1A), whose end script stops
+  the quest: the menu showed no topics and closed by itself within about 4 s of the line's
+  end, with no input; #1113]. A `StartConversation player`
   in the end result of the line that ends the conversation (Goodbye, or nothing to offer)
   is held and starts right after the conversation closes; when the conversation goes on
   it is refused, as any StartConversation while one runs (`Game::hold_force_greet`)
@@ -624,6 +831,14 @@ All of it is in `GameSnapshot`.
   lines, e.g. Anders' thanks in VMS46, INFO 0x00142A9C; the other 4 lines have neither
   the flag nor choices [observed: `fnvtool dialogue lines --all`]; observer check 39]. A
   conversation the end script ends some other way does not start it [design].
+- **A speaker that dies or goes during a line** (killed, disabled or deleted, as by the
+  line's own begin script) ends the conversation after that line: the line is said to its
+  end and its end result runs, then nothing more is offered (`actor_gone`, or `goodbye` for
+  a Goodbye line); between lines it ends at once, with no script [hypothesis, issue #7220:
+  Benny's INFO 0x0014785A kills him in its begin script and only its end script sets
+  `vBennySexTimer.bSexSceneDone`, which lifts the scene's MQ08AllBlackedOutISFX blackout
+  (SCPT 0x001672AF) [documented: FalloutNV.esm via `fnvtool script decompile`]; whether the
+  original says the line to its end is observer check 7220-speaker-killed-by-own-line].
 - **A chosen line with the Goodbye flag holds the player until it is said**, like the
   lines before it, and ends the conversation when it is over (`Game::finish_line`)
   [owner statement 2026-11-11, issue #2157: the last line of a conversation must hold
@@ -654,10 +869,13 @@ All of it is in `GameSnapshot`.
   heard and subtitled where the actor stands, like a SayTo line, and it does not hold
   the actor in place: the actor goes about its package while it speaks [design, from the
   statement: the player walks away]. It is never cut: another line of the actor, the
-  actor disabled, dead or deleted, or a fight ends it as if said to the end, as a
+  actor disabled, dead or deleted, or a fight (`State::Combat`, #883) ends it as if said to the end, as a
   Goodbye greeting at the player [hypothesis: a Goodbye line's end result sets quest
   stages and must not be lost; the owner's catch-all statement of 2026-10-27 was about
-  the greeting]. Game time and GameMode scripts run while it is said, as for any line
+  the greeting]. Searching states (`State::Alert` and `State::Lost`, #3663) do not end a
+  Goodbye greeting or farewell prematurely, so a Goodbye greeting started while its
+  speaker is searching plays out instead of being discarded on the same frame
+  [hypothesis: an NPC that only searches can be talked to]. Game time and GameMode scripts run while it is said, as for any line
   said in the world. Not moved, as they are not chosen: a Goodbye greeting that opens
   a conversation (a force greet, above), a Goodbye line of a topic named by
   StartConversation, and a Goodbye follow-up; each ends its conversation when it is
@@ -702,7 +920,50 @@ All of it is in `GameSnapshot`.
   Refusal; always with Always Darken [documented: Category:Dialogue flags].
 - **GOODBYE.** When the topic list holds no Goodbye line, the actor's line of the
   GOODBYE topic is offered last, if it has one [documented: Quest and Dialogue Tutorial;
-  Conversation Tab].
+  Conversation Tab]. **Its line ends the conversation when it is over, with or without
+  the Goodbye flag, unless it leads on: the actor can say a line of one of its own links
+  now, a follow-up, a choice, or a player topic whose line names GOODBYE in its Link
+  From (§3.5)** (`Game::ends_conversation`, issue #3477). The topic list is no link of
+  the line. Only links the actor can say something for count [design]: a Link From names
+  the topic, so it is a link of every actor's GOODBYE, and one actor's reply in a plugin
+  would otherwise bring the topic list back after everyone else's [documented: Quest and Dialogue Tutorial:
+  without a topic flagged Goodbye "the dialog will end with one of those GOODBYEs";
+  Conversation Tab: NPCs use the topic when the player exits the dialogue menu;
+  hypothesis: that this holds for its lines without the flag, observer check 283]. Such
+  an entry counts as a Goodbye (`Choice::goodbye`): Tab picks it. **Tab picks only a
+  Goodbye that does nothing but leave** (`Game::choice_only_leaves`, #6090): its line
+  offers no choices, follow-ups or Add Topics and has no result script with a statement,
+  or it is a line of the GOODBYE topic itself, whose scripts Tab still runs [documented:
+  Conversation Tab, NPCs use the topic when the player exits the menu].
+  A companion's orders carry the Goodbye flag too and give the order in a script
+  [observed: FalloutNV.esm, quest VNPCFollowers: FollowersWait (Boone's 0x000B16BD, ED-E's
+  0x001579BC) sets the companion's Waiting and calls EvaluatePackage in its begin script,
+  FollowersFiredYes runs SetPlayerTeammate 0 and more], so the first Goodbye offered can
+  be an order. When every Goodbye offered does something, Tab chooses none: a topic list
+  is left as #1595's [design: Tab is the way out, never an order; how the original's
+  Tab chooses among several Goodbyes is not checked]; at a line's own choices Tab is
+  refused, as at a forced conversation's choices without a Goodbye, and the player
+  chooses (#7006) [design; observer check 298]. Breaking off there would cut the quest's
+  line: Doc Mitchell's last choices after his Pip-Boy and jumpsuit lines (INFO 0x001057E5,
+  0x001057E6) are VCG01DocMitchellTopic083, 084 and 085; 083's and 084's lines follow up
+  into the farewell INFO 0x001057E7 (Goodbye, topic VCG01DocMitchellTopic076), and 085
+  has no line of its own but shares that one (Info Connection) [observed: `fnvtool
+  dialogue lines --quest VCG01` and `dialogue topics --topic 0x0015E136`, FalloutNV.esm,
+  2026-12-09]; its begin script runs `GSDocMitchellHouseIntDoorREF.SetDestroyed 0` and its
+  end script activates the casual/hardcore message and gives the controls back
+  (`EnablePlayerControls`) [observed: `fnvtool script decompile --form 0x001057E7`].
+  Broken off, the front door stayed destroyed (no activation) and the Pip-Boy held. The data [observed:
+  `fnvtool dialogue lines --topic GOODBYE`, 2026-11-23, FalloutNV.esm with its add-ons
+  and Fallout 3's six masters]: 2 of FalloutNV.esm's 274 lines have no flag (Keith's
+  0x0014E019, Jerry the Punk's 0x0014C483), 31 of Fallout3.esm's 861 (17 of quest
+  DialogueParadiseFalls, Pronto's 0x000384CF among them) and 1 of PointLookout.esm's 36;
+  no New Vegas add-on has one. All 34 are Conversation lines with no choices, follow-ups,
+  result scripts or Add Topics, and no line names GOODBYE in its Link From: they lead
+  nowhere, so ending cuts nothing off, and the exception is for plugins. Two of them are between NPCs (Mr. Brotch and
+  Freddie), whose exchange ends for want of links (§5.1). With the flag, 5 lines of
+  Fallout3.esm have choices as well (4 of them between NPCs); the flag ends the player's
+  conversation there, as before. With `GameConfig::goodbye_at_once` an unflagged line is
+  still held until it is over [design: the switch is about the flag].
 - **Known topics.** `AddTopic` and lines' Add Topics lists fill one list, newest first
   (above), kept for the whole game; every actor that can say a line of a known topic offers it [owner
   statement 2026-10-10: every actor has the line while its quest is active and the
@@ -721,10 +982,10 @@ All of it is in `GameSnapshot`.
   of its own.
 - **Not modelled:** IdleChatter (hellos and random conversations are §5.2, scripted
   conversations between actors §5.1), radio, combat and detection barks, the reaction
-  topics (PLAYERFIREWEAPON and the rest), Low/High Intelligence lines and
-  the Dumb Response, the quest flag "Allow Repeated Conversation Topics", the Fallout 3
-  speech-challenge roll and the SpeechChallengeFailure topic, lip sync and emotions on
-  faces.
+  topics (PLAYERFIREWEAPON and the rest), the quest flag "Allow Repeated Conversation
+  Topics", lip sync and emotions on faces. (Low/High Intelligence lines and Dumb Response
+  were added 2026-10-25; the Fallout 3 speech-challenge roll and `SpeechChallengeFailure`
+  routing are in §3.3, #3406.)
 
 ### 5.1 Conversations between two actors (`Game::start_actor_conversation`)
 
@@ -772,6 +1033,18 @@ Joe Cobb and Trudy (below).
   result at the start, end result at the end, in game time; only the first response in
   response order is said and timed [documented, above]; Say Once is kept as for SayTo.
   No SayToDone block runs [hypothesis].
+- **A result script that repeats its own line** (issue #4976). [documented] `SayTo`
+  speaks one line to a target, and `Say` speaks one line. [GECK wiki SayTo](https://geckwiki.com/index.php?oldid=39377),
+  [GECK wiki Say](https://geckwiki.com/index.php?oldid=39376).
+  [hypothesis] A `SayTo` from an NPC conversation line's result script with the same
+  speaker, listener and topic refers to the line the conversation is already playing or
+  has just finished. Ignore that speech request and run the rest of the result script at
+  its usual time. Issue #4976 reports the closing line played again just as it ended.
+  The ignored `SayTo` still ends: its SayToDone blocks run in the next frame, as for a
+  `SayTo` that found no line [hypothesis], so a script waiting on them goes on. In a begin
+  result the same rule also keeps the conversation's line from being cut and started
+  again as a plain `SayTo` line [design, follows from the above]. Observer check
+  4976-result-script-says-its-own-line asks the original.
 - **No topic twice** (2026-10-25): "If this box is unchecked, conversations will never use
   the same topic twice (in the same conversation)" [documented: GECK wiki Quest Data Tab,
   Allow Repeated Conversation Topics]. The next line's linked topics leave out one the
@@ -835,6 +1108,22 @@ three references enabled, the trigger entered) the runtime plays this through: J
 Cobb's line (8.80 s, its voice file's length), Trudy's answer (3.85 s), bArgumentOver 1,
 package 0010663E chosen, the conversation ended `no_links` after 2 lines. Before this
 section StartConversation with an actor was a stub, so the argument was never heard.
+
+**When Trudy is there** (#7257) [observed: FalloutNV.esm, the same tools, `fnvtool ai
+day`/`ai show`]. The three references are placed Initially Disabled (record flags 0x0C00).
+INFO 0015F8B6 is Sunny's last line of Back in the Saddle (VCG02LastObjective), and every way
+out of her tutorial reaches it through follow-ups: declining the geckos (0010A1E2), the wells
+(0010A1E3) or the campfire (0015D980) through 0015D97C, the campfire finished (VCG03's
+0015D9BE). The only other way in is Sunny's death: her OnDeath (GSSunnySmilesScript) sets
+`VFreeformGoodsprings.bAllowEnableTrudy`, and three trigger scripts (GSSaloonExitTriggerScript,
+GSSaloonTriggerScript, SunnySmilesTriggerSCRIPT) enable the three when the player walks in.
+So a player who skips Sunny, or takes the campfire part and never brings the ingredients,
+finds no Trudy and Ghost Town Gunfight (her line 00104C54, VMS16 5) cannot start; NVForever
+keeps that rule (owner review; observer check 7257-trudy-before-sunny asks the original).
+Until `VFreeformGoodsprings.TrudyToBar` is 1 (her lines, Joe Cobb's package 0010663E) she has
+no valid package and stays where she is placed; then she keeps the bar 8-20 and is in
+GSHouseInterior01 20-8. Smoke `trudy-after-sunny-declined` and `trudy-after-sunny-night`
+play the chain by day and by night.
 
 **A Dialogue package's Say To line to another actor leads on** (issue #2229,
 `Game::say_package_line`): when the line is a Conversation line, once it ends and its
@@ -924,13 +1213,20 @@ a five-line exchange at Nellis. 1,065 have Link From blank, so can start one
   or its package changed) [stand-in]. While they walk, wait and talk, neither does what
   its package has it do (no sandbox choice, no patrol), and the engine keeps whoever
   waits or talks where it stands; afterwards each goes back to its package's place, a
-  sandboxing actor going on from where it is, as after a push [hypothesis]. Both
+  sandboxing actor going on from where it is, as after a push [hypothesis]. A patroller
+  taken from a point during the point's idle time goes back to that point for the rest
+  of the wait (not arriving afresh: no second run of the point's script or topic) and
+  faces the point's heading again; one that stayed on its point turns back to it (#6519,
+  the NCR veteran ranger at the Legate's camp, 10,000 s at his point, who stood turned to
+  his partner after greeting him) [observed: the report's log; hypothesis: the original's
+  return]. Both
   actors rest a time drawn the same way when a conversation ends before either starts
   another [hypothesis: without it, in the engine in Vault 3 the same two Fiends started a
   second conversation the moment the first ended].
-- **Nobody talks** while asleep (a Sleep package), on its way, already talking, carrying
-  out a Dialogue package, dead or disabled, or while a menu or a conversation with the
-  player holds the game [hypothesis].
+- **Nobody talks** while asleep, on its way, already talking, carrying out a Dialogue
+  package, dead or disabled, or while a menu or a conversation with the player holds
+  the game [hypothesis]. Sleep includes a Sleep package and an actual sleeping actor
+  under another package [design]. See [sleeping sandboxers](sleeping-sandboxer-social.md).
 - **Turning**: the one saying a hello turns to the player, and both of a conversation
   between actors to each other, unless on furniture or on their way [hypothesis].
 - **Log**: `ai [hh:mm] <actor>: says hello to the player from N units, line …`,
@@ -951,6 +1247,7 @@ a five-line exchange at Nellis. 1,065 have Link From blank, so can start one
 | Magic effects, SayTo and Say lines of other actors | stand still, as in any menu | [the existing menu rules; hypothesis] |
 | A GameMode script that starts the conversation (StartConversation) | the rest of that frame's GameMode scripts wait until it is over | [the existing rule for a menu opened during GameMode; hypothesis] |
 | `GetTalkedToPC` | 1 once a conversation with the player has started; SayTo lines do not count | [documented: GetTalkedToPC; hypothesis on SayTo] |
+| `GetTalkedToPCParam` | Same as `GetTalkedToPC`, taking the actor reference as parameter 0 instead of the calling / run-on reference. [hypothesis] Returns 0 for null, missing, non-actor, or base forms. `SayTo` does not count | [documented: [GECK wiki GetTalkedToPCParam](https://geckwiki.com/index.php?title=GetTalkedToPCParam); hypothesis on null, missing, non-actor, and base forms and SayTo] |
 | `GetDialogueEmotion` | the emotion type of the response being said, else 0 | [documented: GetDialogueEmotion for the codes] |
 | `StartConversation player [topic]` | starts the conversation at once; ignored while one runs or when the actor has no line; the walk to the player needs AI packages | [documented: StartConversation; stand-in for the walk] |
 | `StartConversation <npc> [topic]` | the two actors talk to each other in the world (§5.1): no menu, the player overhears; `IsTalking` is 1 for the one saying a line | [documented: StartConversation, Conversation Tab; hypotheses in §5.1] |
@@ -1075,6 +1372,12 @@ up to C and F):
     to finish the line or walks on; what ends the line early (another line, a fight, the
     player out of earshot); whether a StartConversation from its end result waits for the
     line.
+19. Fallout 3 percentage speech challenges in the New Vegas engine (§3.3, #3406): what
+    the original shows on the choice row (exact `[Speech NN%]` wording, rounding vs
+    truncation, whether chances above `fSpeechAutoSuccessThreshold` show `100%` or the
+    raw percentage, and whether low chances use the red failure highlight), and whether
+    `fSpeechChallengeFailureBase`/`fSpeechChallengeFailureMultiplier` have any runtime
+    effect in New Vegas.
 
 ## 8. Tool contracts
 
@@ -1183,3 +1486,22 @@ because her conversations start from packages and activations that part of the
 walk-through does not set up (the player's position, her travel). The real-data test
 `crates/fnv-game/tests/dialogue_data.rs` runs the walk-through and checks both
 conversations and the end at VCG01 200.
+
+## Wave 6D-9 Live Observations (2026-11-25)
+
+- **Live `SayTo` state, `GetTalkedToPC` / `GetTalkedToPCParam`, and ShowOff `SayTo_Get*`** [observed 2026-11-25, Fallout: New Vegas 1.4.0.525 (`040020D0`) + `xNVSE 6.4.9` + `JIP LN NVSE 57.30 (5730)` + `ShowOffNVSE Plugin 184`, 10 official base masters, `GSDocMitchellHouse` (`0x00103DF9`), isolated clean-room staging (read-only `PrintToConsole`; zero writes to game install or Saves), catalog `tools/capture/nvse/catalogs/wave6d9_dialogue_quests_containers_barter.json`; no DLL, PDB, or third-party source consulted, probe `w6d9_13_say_sayto_talking_emotion_and_talkedtopc`: `PROBE|w6d9_13_say_sayto_talking_emotion_and_talkedtopc|tpc(0,0,d=0,0)|t1(tk=0->1,tpc=0,e=0)|st1(1,1,0,0)|dg(0,0,0)|t2(tk=0,e=0,tpc=0,top=1,inf=1)`]: confirms `SayTo` sets `IsTalking == 1`, populates `SayTo_GetTopic` and `SayTo_GetTopicInfo` (`st1(1,1,0,0)`), leaves `GetTalkedToPC == 0` (`tpc=0`), and leaves `GetDialogueSpeaker`/`Target`/`Subject` null outside DialogueMenu (`dg(0,0,0)`).
+- **GetDialogueSubject between actors** [hypothesis, #7074]: the speaker of the line being said, since who started a conversation between actors is not kept past its first line, whose speaker it is (`nvse_actor.rs` `dialogue_roles`). Open: a capture of Subject during an NPC-to-NPC conversation.
+- **GetDialogueSpeaker while the player chooses** [hypothesis, #7074]: the player's partner throughout, the player saying no line of its own (`nvse_actor.rs` `dialogue_roles`). Open: the values while the topic list is shown are not captured.
+- **`GetActorVoiceType`, `GetLastHitCritical`, and `GetDisposition` baseline** [observed 2026-11-25, Fallout: New Vegas 1.4.0.525 (`040020D0`) + `xNVSE 6.4.9` + `JIP LN NVSE 57.30 (5730)`, 10 official base masters, `GSDocMitchellHouse` (`0x00103DF9`), isolated clean-room staging (read-only `PrintToConsole`; zero writes to game install or Saves), catalog `tools/capture/nvse/catalogs/wave6d9_dialogue_quests_containers_barter.json`; no DLL, PDB, or third-party source consulted, probe `w6d9_23_disposition_mod_clamps_voice_and_lasthitcrit`: `PROBE|w6d9_23_disposition_mod_clamps_voice_and_lasthitcrit|disp(35,50=35,+80=35,-200=35)|vt(c1=1,c0=0,d1=1)|lhc(p=0,n=0)`; observed 2026-11-25, Fallout: New Vegas 1.4.0.525 (`040020D0`) + `xNVSE 6.4.9`, 10 official base masters, `GSDocMitchellHouse` (`0x00103DF9`), isolated clean-room staging (read-only `PrintToConsole`; zero writes to game install or Saves), catalog `tools/capture/nvse/catalogs/wave6d9_dialogue_quests_containers_barter.json`; no DLL, PDB, or third-party source consulted, probe `w6d9p3_23_moddisposition_clamps_doc`: `PROBE|w6d9p3_23_moddisposition_clamps_doc|doc(35,50=35,+80=35,-200=35,rest=35)`]: confirms `GetActorVoiceType` returns `VTYP` for `GSChet` and `DocMitchell`, `GetLastHitCritical` starts at `0`, and `GetDisposition` reads `35` on both NPCs during initial chargen frame.
+
+### Crocker's embassy force-greet in the NCR walkthroughs
+
+[observed: #5359] Reads with `fnvtool esm decode` and `fnvtool dialogue lines`
+of `FalloutNV.esm` from Fallout: New Vegas 1.4.0.525 Steam Ultimate Edition
+show PACK `0x00117E78` (`VMS23CrockerDialog`) opening DIAL `0x00117E63`
+(Topic013). Topic013 offers DIAL `0x00117E62` (Topic014), whose INFOs
+`0x0011CB5C` and `0x00117E66` link to DIAL `0x0011CB58` (Topic030).
+Topic030 INFO `0x0011CB59` and Topic020 INFO `0x0011CB62`
+(DIAL `0x00117E57`) both set QUST `0x00116B41` (`VMS23`) to stage 5.
+[design] The NCR walkthroughs execute `0x0011CB59` with `say_info` and
+ordinary condition checks, using the line on the force-greet route.

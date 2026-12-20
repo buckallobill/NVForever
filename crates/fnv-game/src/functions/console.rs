@@ -15,6 +15,37 @@ use fnv_script::vm::Value;
 use fnv_sim::settings::Setting;
 use fnv_sim::FormId;
 
+/// Split a command's first word from an optional calling-reference prefix.
+fn itr_console_head(head: &str, reference_prefix: bool) -> (Option<&str>, &str) {
+    match head.rsplit_once('.') {
+        Some((reference, command)) if reference_prefix && !reference.is_empty() && !command.is_empty() && head.parse::<f64>().is_err() => (Some(reference), command),
+        _ => (None, head),
+    }
+}
+
+/// Dispatch the submitted line before its command runs. Engine-only console words
+/// can contain a dot without a calling-reference prefix.
+pub fn itr_console_command(game: &mut Game, line: &str, selected: Option<FormId>, reference_prefix: bool) {
+    use fnv_script::vm::XVal;
+    if !game.handled("itr:onconsolecommand") {
+        return;
+    }
+    let Some(head) = line.split_whitespace().next() else { return };
+    let (prefix, command) = itr_console_head(head, reference_prefix);
+    let caller = match prefix {
+        Some(name) if game.has_console_local(name) => game.console_local_ref(name),
+        Some(name) => form(game, name).ok(),
+        None => selected,
+    };
+    game.dispatch_event("ITR:OnConsoleCommand", vec![
+        XVal::Str(command.to_ascii_lowercase()), XVal::Str(line.to_string()), XVal::Ref(caller.map_or(0, |r| r.0)),
+    ], None);
+}
+
+#[cfg(test)]
+#[path = "console/itr_command_tests.rs"]
+mod itr_command_tests;
+
 /// What a console command runs with.
 #[derive(Debug, Clone, Default)]
 pub struct ConsoleCtx {
@@ -109,8 +140,8 @@ pub fn registry() -> &'static [(&'static str, ConsoleImpl)] {
         ("PickRefByID", pick_ref_by_id),
         ("SetGameSetting", set_game_setting),
         ("SetStringSetting", set_string_setting),
-        ("GetINISetting", no_ini),
-        ("SetINISetting", no_ini),
+        ("GetINISetting", get_ini_setting),
+        ("SetINISetting", set_ini_setting),
         ("QuitGame", quit_game),
         ("CloseAllMenus", close_all_menus),
         ("SaveGame", save_game),
@@ -131,6 +162,9 @@ pub fn registry() -> &'static [(&'static str, ConsoleImpl)] {
         ("PersistentRefCount", persistent_ref_count),
         ("TestRaceSexTerimnal", test_race_sex_terminal),
         ("ClearScreenBlood", clear_screen_blood),
+        ("SetDefaultOpen", set_default_open),
+        ("ModScale", mod_scale),
+        ("SkipAnim", skip_anim),
     ]
 }
 
@@ -151,7 +185,7 @@ pub fn unhandled_unused(table_json: &serde_json::Value) -> (Vec<String>, Vec<Str
         if f["family"] != "vanilla" || f["script_calls"].as_u64().unwrap_or(0) > 0 {
             continue;
         }
-        if super::lookup_name(name).is_some() || lookup(name).is_some() || super::player_source::handles(name) || crate::vats::handles_area_query(name) || ENGINE_WORDS.iter().any(|w| w.eq_ignore_ascii_case(name)) {
+        if super::lookup_name(name).is_some() || lookup(name).is_some() || super::player_source::handles(name) || super::refs::handles_source(name) || super::objects::handles_source(name) || crate::anims::handles_source(name) || crate::vats::handles_area_query(name) || ENGINE_WORDS.iter().any(|w| w.eq_ignore_ascii_case(name)) {
             continue;
         }
         let in_console = f["categories"].as_array().into_iter().flatten().any(|c| c == "Console Functions");
@@ -274,8 +308,9 @@ fn quest_targets(g: &mut Game, ctx: &ConsoleCtx) -> Vec<QuestTarget> {
 fn door_into(g: &mut Game, cell: FormId, ignores_locks: bool) -> Option<(FormId, [f32; 3])> {
     let direct = g.doors_into(cell);
     let refs = g.world.placed;
+    let destroyed = g.destroyed_refs();
     let graph = g.other.objective_doors.get_or_insert_with(|| crate::quest_targets::DoorGraph::build(refs));
-    let door = crate::quest_targets::outdoor_marker_door(&g.world, graph, &direct, cell, ignores_locks)?;
+    let door = crate::quest_targets::outdoor_marker_door(&g.world, &destroyed, graph, &direct, cell, ignores_locks)?;
     let d = g.world.placed.get(door)?;
     Some((d.cell?, d.pos))
 }
@@ -457,7 +492,8 @@ pub fn get_actor_value_info(g: &mut Game, ctx: &ConsoleCtx, a: &[String]) -> Res
     let [base, modifier, damage] = crate::functions::actor_value_parts(g, r, code)?;
     let now = crate::functions::actor_value(g, r, code)?;
     let av = g.data.table.enum_name("actor_value", code).unwrap_or(name).to_string();
-    Ok(vec![format!("{av} ({code}) on {}: now {now:.2} = base {base:.2} + modifier {modifier:.2} - damage {damage:.2}", label(g, r))])
+    let sign = if crate::aid::grows(code) { '+' } else { '-' };
+    Ok(vec![format!("{av} ({code}) on {}: now {now:.2} = base {base:.2} + modifier {modifier:.2} {sign} damage {damage:.2}", label(g, r))])
 }
 
 /// `PickRefByID <reference>` (`prid`): select it for the console.
@@ -480,9 +516,10 @@ fn setting_text(s: &Setting) -> String {
 
 /// `SetGameSetting <setting> <value>` (`setgs`): change a game setting for this run. The
 /// value's kind follows the setting's (its Editor ID's first letter). Readers of the game
-/// layer (`World::setting_f32`, `GetGameSetting`) see it; the change is not saved, and
-/// values the engine read at start (from the records) do not change [hypothesis: the
-/// original keeps it until it quits, not in the save].
+/// layer (`World::setting_f32`, `GetGameSetting`) see it, and so do the settings the game
+/// keeps between rounds (detection, awareness timers, combat groups, provocations) on
+/// their next read (`World::settings_generation`, #7365); the change is not saved
+/// [hypothesis: the original keeps it until it quits, not in the save].
 pub fn set_game_setting(g: &mut Game, _ctx: &ConsoleCtx, a: &[String]) -> Result<Vec<String>, String> {
     let (Some(name), Some(v)) = (a.first(), a.get(1)) else { return Err("setgs <setting> <value>".into()) };
     let old = g.world.setting_value(name).cloned().ok_or_else(|| format!("No game setting {name}"))?;
@@ -505,10 +542,28 @@ pub fn set_string_setting(g: &mut Game, ctx: &ConsoleCtx, a: &[String]) -> Resul
     }
 }
 
-/// `GetINISetting` / `SetINISetting`: the engine keeps no INI settings store (the values
-/// it takes from the original's INIs are written into the code where they are used).
-pub fn no_ini(_g: &mut Game, _ctx: &ConsoleCtx, _a: &[String]) -> Result<Vec<String>, String> {
-    Err("INI settings are not built: the engine keeps no store of the original's INI values".into())
+/// A console line's words as the extender's arguments: each a string, its quotes gone.
+fn ini_args(a: &[String]) -> Vec<fnv_script::vm::XVal> {
+    a.iter().map(|w| fnv_script::vm::XVal::Str(w.trim_matches('"').to_string())).collect()
+}
+
+/// `GetINISetting "<setting:section>"`: the INI store the extender's `con_GetINISetting`
+/// reads (`nvse_console::ini_get`), the same line.
+pub fn get_ini_setting(g: &mut Game, _ctx: &ConsoleCtx, a: &[String]) -> Result<Vec<String>, String> {
+    if a.is_empty() {
+        return Err("GetINISetting \"<setting:section>\"".into());
+    }
+    Ok(crate::nvse_console::ini_get(g, &ini_args(a)))
+}
+
+/// `SetINISetting "<setting:section>" <value>`: the store `con_SetINISetting` changes
+/// (`nvse_console::ini_set`); nothing printed, as the extender's.
+pub fn set_ini_setting(g: &mut Game, _ctx: &ConsoleCtx, a: &[String]) -> Result<Vec<String>, String> {
+    if a.len() < 2 {
+        return Err("SetINISetting \"<setting:section>\" <value>".into());
+    }
+    crate::nvse_console::ini_set(g, &ini_args(a));
+    Ok(Vec::new())
 }
 
 // ---- the game ----------------------------------------------------------------------------
@@ -562,6 +617,8 @@ pub fn delete_reference(g: &mut Game, ctx: &ConsoleCtx, _a: &[String]) -> Result
     let what = label(g, r);
     g.extra.entry(r).or_default().marked_for_delete = true;
     g.world.set_deleted(r, true).map_err(|e| e.to_string())?;
+    // What scripts had it do ends with it, as on MarkForDelete (#7043).
+    super::refs::drop_orders(g, r);
     Ok(vec![format!("{what} deleted")])
 }
 
@@ -767,13 +824,15 @@ pub fn show_variable(g: &mut Game, _ctx: &ConsoleCtx, a: &[String]) -> Result<Ve
 }
 
 /// `PersistentRefCount` (`prc`): how many persistent references there are [documented:
-/// the catalogue's summary]: placed references flagged persistent or stored in a cell's
-/// persistent group, and the player, those removed for good left out; references made
-/// while playing (PlaceAtMe) are not persistent [hypothesis].
+/// the catalogue's summary]. Count persistent placed references, the player when
+/// persistent, and live persistent references created during play [design, #3705].
 pub fn persistent_ref_count(g: &mut Game, _ctx: &ConsoleCtx, _a: &[String]) -> Result<Vec<String>, String> {
-    let placed = g.world.placed;
-    let n = placed.refs.keys().filter(|&&r| g.persistent(r) && !g.extra.get(&r).is_some_and(|e| e.marked_for_delete)).count();
-    Ok(vec![format!("Persistent references: {}", n + 1)])
+    let counts = |r| g.persistent(r) && !g.extra.get(&r).is_some_and(|e| e.marked_for_delete);
+    let placed = g.world.placed.refs.keys().copied()
+        .filter(|&r| r != FormId::PLAYER_REF && counts(r)).count();
+    let created = g.world.created().filter(|(r, state)| !state.deleted() && counts(*r)).count();
+    let player = usize::from(counts(FormId::PLAYER_REF));
+    Ok(vec![format!("Persistent references: {}", placed + created + player)])
 }
 
 /// `TestRaceSexTerimnal` (the catalogue's spelling): the race menu, as ShowRaceMenu
@@ -794,8 +853,11 @@ pub fn clear_screen_blood(g: &mut Game, _ctx: &ConsoleCtx, _a: &[String]) -> Res
     Ok(vec!["Screen blood cleared".into()])
 }
 
-/// `CloseAllMenus` (`cam`): every open menu closes, the console too.
+/// `CloseAllMenus` (`cam`): every open menu closes, the console too. A menu a script
+/// asked for that the engine has not drawn yet never opens ([`Game::drop_undrawn_menus`],
+/// #6144).
 pub fn close_all_menus(g: &mut Game, _ctx: &ConsoleCtx, _a: &[String]) -> Result<Vec<String>, String> {
+    g.drop_undrawn_menus();
     g.console_requests.push(ConsoleRequest::CloseMenus);
     Ok(Vec::new())
 }
@@ -929,13 +991,7 @@ pub fn call_words(g: &mut Game, on: Option<FormId>, func: &str, args: &[String],
         values.push(v);
     }
     let ctx = crate::functions::Ctx { unit: unit.into(), opcode, on, self_ref: on, action_ref: None, quest: None, inst: None, in_condition: false };
-    let from = g.events.len();
-    let value = g.call_function(&ctx, &values);
-    if let Some(crate::trace::EventKind::CallFailed { error, .. }) =
-        g.events[from..].iter().map(|e| &e.kind).find(|k| matches!(k, crate::trace::EventKind::CallFailed { .. }))
-    {
-        return Err(format!("{fname}: {error}"));
-    }
+    let value = g.dispatch_function(&ctx, &values, None).map_err(|error| format!("{fname}: {error}"))?;
     let stub = match crate::functions::lookup(opcode).or_else(|| crate::functions::lookup_console(&fname)) {
         Some(crate::functions::Kind::Stub(why)) => Some(*why),
         _ => None,
@@ -993,6 +1049,59 @@ pub fn has_expression_operator(line: &str) -> bool {
         if c == '"' { quoted = !quoted; }
         !quoted && "+-*/%()<>=&|".contains(c)
     })
+}
+
+/// `ref.SetDefaultOpen defaultOpen`: set the calling reference's default open state
+/// [documented: GECK wiki SetDefaultOpen].
+pub fn set_default_open(g: &mut Game, ctx: &ConsoleCtx, a: &[String]) -> Result<Vec<String>, String> {
+    let r = ctx.on.ok_or("SetDefaultOpen requires a calling reference")?;
+    let [flag] = a else { return Err("SetDefaultOpen expects 1 argument (0 or 1)".into()) };
+    let v: i32 = flag.parse().map_err(|_| format!("SetDefaultOpen: {flag:?} is not an integer"))?;
+    let open = v != 0;
+    g.world.set_default_open(r, open).map_err(|e| e.to_string())?;
+    Ok(vec![format!("SetDefaultOpen >> {r} default_open = {}", usize::from(open))])
+}
+
+/// `ref.ModScale delta`: add `delta` to the calling reference's scale, clamped to `[0.5, 2.0]`
+/// [documented: GECK wiki ModScale; observed: `w6d10_06_scale_get_set_modscale_xscl_and_clamps`].
+pub fn mod_scale(g: &mut Game, ctx: &ConsoleCtx, a: &[String]) -> Result<Vec<String>, String> {
+    let r = ctx.on.ok_or("ModScale requires a calling reference")?;
+    let [delta_s] = a else { return Err("ModScale expects 1 argument (delta)".into()) };
+    let delta: f64 = delta_s.parse().map_err(|_| format!("ModScale: {delta_s:?} is not a number"))?;
+    let call_ctx = super::Ctx {
+        unit: std::sync::Arc::from("console"),
+        opcode: 0,
+        on: Some(r),
+        self_ref: None,
+        action_ref: None,
+        quest: None,
+        inst: None,
+        in_condition: false,
+    };
+    let arg = [fnv_script::vm::ArgValue::Value(Value::Num(delta))];
+    super::objects::mod_scale(g, &call_ctx, &super::Args(&arg))?;
+    Ok(vec![format!("ModScale >> {r} scale = {:.2}", super::objects::scale_of(g, r))])
+}
+
+/// `ref.SkipAnim`: skip the calling reference's current animation
+/// [documented: GECK wiki https://geckwiki.com/index.php?title=SkipAnim].
+pub fn skip_anim(g: &mut Game, ctx: &ConsoleCtx, a: &[String]) -> Result<Vec<String>, String> {
+    let r = ctx.on.ok_or("SkipAnim requires a calling reference")?;
+    if !a.is_empty() {
+        return Err("SkipAnim expects 0 arguments".into());
+    }
+    let call_ctx = super::Ctx {
+        unit: std::sync::Arc::from("console"),
+        opcode: 0,
+        on: Some(r),
+        self_ref: None,
+        action_ref: None,
+        quest: None,
+        inst: None,
+        in_condition: false,
+    };
+    crate::anims::skip_anim(g, &call_ctx, &super::Args(&[]))?;
+    Ok(vec![format!("SkipAnim >> {r}")])
 }
 
 /// Decide before calling a host function. Numeric words are literals, and a
@@ -1066,7 +1175,25 @@ mod tests {
         let (console, other) = unhandled_unused(&j);
         eprintln!("unhandled console functions: {console:?}
 unhandled other vanilla functions: {other:?}");
-        assert_eq!((console.len(), other.len()), (33, 89), "docs/design/console.md, What the console does not handle, sorts them");
+        // #5258, #5444, #6306, #5605, #7376, #8788 and #9047 land as independent registrations. Account for whichever are present.
+        let implemented = [
+            "GetWindSpeed",
+            "GetIsPlayableRace",
+            "GetArmorRatingUpperBody",
+            "GetWalkSpeed",
+            "ChallengeLocked",
+            "IsContinuingPackagePCNear",
+            "GetTalkedToPCParam",
+            "IsActorEvil",
+            "SameFactionAsPC",
+            "SameRace",
+            "SameRaceAsPC",
+            "GetPCIsClass",
+        ]
+            .into_iter()
+            .filter(|name| super::super::lookup_name(name).is_some())
+            .count();
+        assert_eq!((console.len(), other.len()), (33, 74 - implemented), "docs/design/console.md, What the console does not handle, sorts them");
         // `killall` reaches KillAllActors by its alias.
         assert_eq!(lookup_word(&t, "killall").map(|r| r.0).as_deref(), Some("KillAllActors"));
         assert_eq!(lookup_word(&t, "cam").map(|r| r.0).as_deref(), Some("CloseAllMenus"));

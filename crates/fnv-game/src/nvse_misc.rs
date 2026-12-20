@@ -74,12 +74,12 @@ pub(crate) fn call(g: &mut Game, name: &str, subject: Option<FormId>, args: &[XV
         "isquestitem" => yes(g.world.is_quest_item(item(g, 0))),
         "isplayable" => {
             let it = item(g, 0);
-            yes(g.playable_overrides.get(&it).copied().unwrap_or_else(|| g.world.forms.item(it).is_some_and(|i| !i.non_playable)))
+            yes(g.is_item_playable(it))
         }
         "ispowerarmor" => {
             let f = item(g, 0);
-            // SetIsPowerArmor's change first.
-            yes(g.other.power_armor.get(&f).copied().unwrap_or_else(|| g.world.forms.item(f).is_some_and(|i| i.power_armor)))
+            // SetIsPowerArmor and SetEquipmentBipedMask (BMDT bit 5) stay synchronized.
+            yes(g.other.power_armor.get(&f).copied().unwrap_or_else(|| g.world.effective_power_armor(f)))
         }
         // [documented: IsModLoaded] a plugin of the load order, by file name.
         "ismodloaded" => {
@@ -146,15 +146,20 @@ pub(crate) fn call(g: &mut Game, name: &str, subject: Option<FormId>, args: &[XV
         // `actor.SetClass class` (a base-game function scripts reach by name: the
         // catalogue has no opcode for it): the actor's base takes the class, kept in the
         // save (`FormChanges::classes`) [documented: SetClass, "Changes the class of the
-        // actor to the parameter"; hypothesis: on the base form, as SetEssential]. The
-        // autocalc the page names for actors with autocalc on is not run: NVForever reads
-        // the record's stats. A form that is no class changes nothing.
+        // actor to the parameter"; observed: w4f_04_set_class]. The autocalc the page
+        // names for actors with autocalc on is not run: NVForever reads the record's
+        // stats. Non-actor and null receivers continue without mutation; a non-CLAS or
+        // null class argument aborts the script at runtime leaving the actor's class
+        // unchanged [observed: w4g_05_isactordetected_and_setclass_invalid].
         "setclass" => {
-            let (Some(r), Some(class)) = (subject, form(args, 0)) else { return Some(Ok(XVal::Num(0.0))) };
+            let Some(class) = form(args, 0).filter(|&c| g.data.sig(c) == Some(*b"CLAS")) else {
+                return Some(Err("setclass requires a CLAS form".into()));
+            };
+            let Some(r) = subject else { return Some(Ok(XVal::Num(0.0))) };
             let b = crate::functions::base_of(g, r).unwrap_or(r);
             // Class changes belong to actors, including the actor selected for a
             // placed leveled list; a carrier's signature alone does not classify it.
-            if g.data.sig(class) == Some(*b"CLAS") && g.template_source(b, r, |_| false).is_some() {
+            if g.template_source(b, r, |_| false).is_some() {
                 g.forms.classes.insert(b, class);
             }
             XVal::Num(0.0)
@@ -221,9 +226,18 @@ pub(crate) fn call(g: &mut Game, name: &str, subject: Option<FormId>, args: &[XV
                 _ => XVal::Ref(0),
             }
         }
-        // [documented: ListAddReference] ListAddForm of the calling reference.
+        // [documented: ListAddReference; observed: `w6d11_02_listaddref_and_addformtoformlist_order`,
+        // `addRef(r0=0,m2=0,m1=-1,m3=-1,big=-1,dup=-1)|n1=2,base=2`] -2 appends and returns
+        // `old_len.saturating_sub(1)` (`m2=0` on a 1-element list), 0 on an empty list or
+        // 0..len inserts, while other negatives (-1, -3), >= len (999), and duplicates
+        // (with checkForDupes) return -1 without mutating; returning -1 on non-FLST targets
+        // (checking `g.unclone(l)` so cloned FLST records work) is [hypothesis] by analogy
+        // with `ListAddForm` (`w6d11_01_listaddform_indices_dupes_and_nonflst`, `bad=-1`).
         "listaddreference" => {
             let l = form(args, 0).unwrap_or(FormId(0));
+            if g.data.sig(g.unclone(l)) != Some(*b"FLST") {
+                return Some(Ok(XVal::Num(-1.0)));
+            }
             let Some(r) = subject else { return Some(Ok(XVal::Num(-1.0))) };
             let at = int(args, 1, -2);
             let dupes = args.get(2).is_some_and(XVal::truthy);
@@ -231,9 +245,19 @@ pub(crate) fn call(g: &mut Game, name: &str, subject: Option<FormId>, args: &[XV
             if dupes && list.contains(&r) {
                 return Some(Ok(XVal::Num(-1.0)));
             }
-            let i = usize::try_from(at).ok().filter(|&i| i <= list.len()).unwrap_or(list.len());
+            let old_len = list.len();
+            let (i, ret) = if at == -2 {
+                (old_len, old_len.saturating_sub(1))
+            } else if at == 0 && old_len == 0 {
+                (0, 0)
+            } else {
+                match usize::try_from(at) {
+                    Ok(i) if i < old_len => (i, i),
+                    _ => return Some(Ok(XVal::Num(-1.0))),
+                }
+            };
             list.insert(i, r);
-            XVal::Num(i as f64)
+            XVal::Num(ret as f64)
         }
         // [documented: PickOneOf] a random item both in the inventory and the list; 0
         // when none.
@@ -273,7 +297,7 @@ pub(crate) fn call(g: &mut Game, name: &str, subject: Option<FormId>, args: &[XV
         "comparenames" => {
             let a = form(args, 1).or(subject).map(|f| base(g, f));
             let b = form(args, 0).map(|f| base(g, f));
-            let name_of = |f: Option<FormId>| f.and_then(|f| g.name_overrides.get(&f).or_else(|| g.data.full_names.get(&f)).cloned()).unwrap_or_default().to_lowercase();
+            let name_of = |f: Option<FormId>| f.and_then(|f| g.name_overrides.get(&f).or_else(|| g.forms.saved_names.get(&f)).or_else(|| g.data.full_names.get(&f)).cloned()).unwrap_or_default().to_lowercase();
             XVal::Num(match name_of(a).cmp(&name_of(b)) {
                 std::cmp::Ordering::Less => -1.0,
                 std::cmp::Ordering::Equal => 0.0,
@@ -284,3 +308,7 @@ pub(crate) fn call(g: &mut Game, name: &str, subject: Option<FormId>, args: &[XV
     };
     Some(Ok(v))
 }
+
+#[cfg(test)]
+#[path = "w6d11_listaddref_tests.rs"]
+mod w6d11_listaddref_tests;

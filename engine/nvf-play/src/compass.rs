@@ -10,11 +10,16 @@
 //!   trooper; the pictures are the HUD file's `compass_npc_icon`, `glow_hud_tick_mark.dds`].
 //!   An actor that sneaks (as IsSneaking reads it) gets none (`fnv_game::Game::compass_shows`)
 //!   [observed: the owner, 2026-10-23].
-//! - **Map markers**: every map marker of the worldspace within Perception ×
-//!   [`MARKER_RANGE_PER_PERCEPTION`], while the player is outdoors: a hollow triangle
-//!   until the player has been there, a filled one after [observed: the owner's
-//!   screenshots in C:\fnv-private\Map Markers; the pictures `glow_hud_compass_landmark`
-//!   and `…_landmark_discovered.dds`].
+//! - **Map markers**: every map marker of the worldspace within the game setting
+//!   `iMapMarkerVisibleDistance` ([`marker_range`]; 10000 without it, the executable's
+//!   default [documented: GECK wiki "Complete List of GameSettings"]), found or not and
+//!   whatever the Perception, while the player is outdoors [hypothesis: that this setting
+//!   is the compass's cut-off: its name, and Oblivion's setting of the same name; observer
+//!   check 227, #2348]: a hollow triangle until the player has been there, a filled one
+//!   after [observed: the owner's screenshots in C:\fnv-private\Map Markers; the pictures
+//!   `glow_hud_compass_landmark` and `…_landmark_discovered.dds`]. The owner's playtest
+//!   list 5 item 12 asked for a range by Perception (Perception × 2048 until #2348); the
+//!   fixed range follows the original instead (docs/owner-review.md).
 //! - **Discovery**: the Pip-Boy's DATA page notes the markers the player comes within the
 //!   radius of (`crate::pipboy::data`); each new one shows "You have discovered" over its
 //!   name where quests are announced (`crate::quest_messages`), and gives the player
@@ -43,7 +48,7 @@
 //!   a quest mark or the player's marker more than [`HEIGHT_STEP`] above or below the
 //!   player's feet gets a short bar over or under its picture on the hand-built HUD
 //!   [design: docs/design/tweaks.md; NVForever's own sign, the tile-drawn HUD shows none].
-//! - The ranges are guesses: no game setting for them is in the masters [hypothesis].
+//! - The actors' range is a guess: no game setting for it is in the masters [hypothesis].
 //! - Who and what is near is looked at ten times a second ([`gather`], [`CompassNear`]);
 //!   where each mark stands on the compass is worked out every frame from the camera's
 //!   heading, the player's place and the actors' moving bodies ([`place`]), unrounded,
@@ -51,7 +56,7 @@
 //!   and in whole units, they stepped while the player turned or the actors walked,
 //!   where the original's glide, the owner's play of 2026-10-29].
 
-use crate::hud::{CompassMarks, COMPASS_HEADING, STRIP};
+use crate::hud::{CompassMarks, CompassTicks, COMPASS_HEADING, STRIP};
 use fnv_game::quest_targets::{DoorGraph, Place as QuestPlace};
 use crate::interface::{amber, at, bc_supported, texture, u};
 use crate::phys::PhysState;
@@ -70,11 +75,15 @@ use fnv_sim::FormId;
 use nvf_assets::GameData;
 use std::collections::BTreeSet;
 
-/// Game units of range per point of Perception for actors and for map markers
-/// [hypothesis: Perception 5 shows actors within about 21 m and markers within about
-/// 146 m (1 unit ≈ 1.43 cm); the owner asks for actors "in a close proximity"].
+/// Game units of range per point of Perception for actors [hypothesis: Perception 5
+/// shows actors within about 21 m (1 unit ≈ 1.43 cm); the owner asks for actors "in a
+/// close proximity"].
 pub const ACTOR_RANGE_PER_PERCEPTION: f32 = 300.0;
-pub const MARKER_RANGE_PER_PERCEPTION: f32 = 2048.0;
+/// How far the compass shows map markers without the game setting
+/// `iMapMarkerVisibleDistance`: the executable's default, 10000 [documented: GECK wiki
+/// "Complete List of GameSettings"]. The setting is not in FalloutNV.esm, and
+/// `FormStore::setting_f32` knows only the plugins' records.
+pub const MARKER_RANGE: f32 = 10000.0;
 /// The experience for finding a marker without the game setting [observed: its value].
 const DISCOVER_XP: f64 = 10.0;
 
@@ -101,12 +110,21 @@ pub const HEIGHT_STEP: f32 = 256.0;
 /// The bar: its size, and its gap from the picture's box [design].
 const RISE_BAR: Vec2 = Vec2::new(12.0, 3.0);
 const RISE_GAP: f32 = 2.0;
-/// The tick (a 32-texel picture, its bar at texel 9 [observed: hud.md §14.5]) drawn this
-/// size, its top this far down the compass window, its bar's middle on the bearing
-/// [design: fitted to the owner's screenshots, hud.md §11].
-const TICK_SIZE: f32 = 26.0;
-const TICK_TOP: f32 = 9.0;
+/// The tick's bar is at texel 9 of its 32-texel picture [observed: hud.md §14.5]; its
+/// middle stands on the bearing.
 const TICK_MIDDLE: f32 = 9.0 / 32.0;
+/// The original's actor ticks in the compass window: their group at y 10 [observed: hud.md
+/// §14.4, read from the original], each tick at y -10 in it, 32 x 32 [documented:
+/// `menus\prefabs\hudtemplates.xml`, `compass_npc_icon`]. Drawn in that box, a texel a
+/// unit: the bar's width and end agree with a frame of the original (hud.md §11).
+const NPC_GROUP_Y: f32 = 10.0;
+const NPC_ICON_Y: f32 = -10.0;
+const TICK_SIZE: f32 = 32.0;
+const TICK_TOP: f32 = NPC_GROUP_Y + NPC_ICON_Y;
+/// The bar is whole to the end of texel row 26 and weaker by half or more from there
+/// [observed: `glow_hud_tick_mark.dds` from `Fallout - Textures2.bsa`, decoded; hud.md
+/// §11], so its end reads 27 rows down.
+const TICK_BAR_ROWS: f32 = 27.0;
 /// The triangle (a 64-texel picture, the triangle's middle at texel 19, 15) drawn this
 /// size, its middle this far down the window.
 const LANDMARK_SIZE: f32 = 38.0;
@@ -260,8 +278,9 @@ static DOOR_RANGE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::
 
 /// The doors leading elsewhere (placed references with a teleport) of the player's place:
 /// the interior's, or the worldspace's cells and its persistent cell; less those hidden
-/// from the local map. FormID and place.
-fn doors_of(refs: &fnv_sim::refs::RefTable, loc: &Location) -> Vec<(u32, [f32; 3])> {
+/// from the local map. FormID and place. Seamless doors weigh the same doors
+/// (`crate::seamless::stage`, #5771).
+pub(crate) fn doors_of(refs: &fnv_sim::refs::RefTable, loc: &Location) -> Vec<(u32, [f32; 3])> {
     let mut cells: Vec<FormId> = match loc.interior {
         Some(c) => vec![FormId(c)],
         None => refs.cell_world.iter().filter(|(_, w)| w.0 == loc.world).map(|(c, _)| *c).chain(refs.world_persistent.get(&FormId(loc.world)).copied()).collect(),
@@ -278,6 +297,10 @@ fn doors_of(refs: &fnv_sim::refs::RefTable, loc: &Location) -> Vec<(u32, [f32; 3
         })
         .collect()
 }
+
+/// What the log last said of the map marker range: the range and the Perception (as `f32`
+/// bits), the markers in range and those on the compass (#2348).
+type RangeLogged = Option<(u32, u32, usize, usize)>;
 
 /// The doors of the place the compass last looked in ([`doors_of`]), by its space.
 type DoorCache = Option<(u32, Vec<(u32, [f32; 3])>)>;
@@ -298,13 +321,13 @@ impl Plugin for CompassPlugin {
             .init_resource::<CompassRise>()
             .init_resource::<CompassNear>()
             .add_systems(Update, place.after(PlaySet::Physics).before(PlaySet::Activation))
-            .add_systems(Update, (discover, crate::challenges::notices, gather, draw).chain().in_set(PlaySet::Ui).after(crate::hud::HudSet))
+            .add_systems(Update, (discover, crate::challenges::notices, crate::game_start::notice, gather, draw).chain().in_set(PlaySet::Ui).after(crate::hud::HudSet))
             .add_systems(Update, crate::pipboy::data::refresh_quest_targets.in_set(PlaySet::Ui));
         crate::save::add_save_hook(app, SAVE_HOOK);
     }
 }
 
-const SAVE_HOOK: SaveHook = SaveHook {
+pub(crate) const SAVE_HOOK: SaveHook = SaveHook {
     key: "map_markers_found",
     save: |w| serde_json::to_value(w.get_resource::<DataState>()?.discovered()).ok(),
     load: |w, v| {
@@ -349,9 +372,14 @@ pub(crate) fn discover(state: Option<ResMut<DataState>>, mut script: Option<ResM
     if rt.game.player.found_markers.len() != state.discovered().len() {
         rt.game.set_found_markers(state.discovered().iter().map(|&f| FormId(f)));
     }
-    let found = state.take_newly_found();
+    let found = state.take_newly_found(Some(&rt.game));
     if found.is_empty() {
         return;
+    }
+    // A co-op guest keeps what it found for its own save (coop-shared-progress.md §2),
+    // with joint progress on or off: the live found set is the host's (#6221).
+    if rt.game.coop_guest {
+        rt.game.player.claims.markers.extend(found.iter().map(|(f, _)| FormId(*f)));
     }
     let mut messages = messages;
     let xp = sim.forms.setting_f32("iXPRewardDiscoverMapMarker").map_or(DISCOVER_XP, |v| v as f64);
@@ -364,7 +392,7 @@ pub(crate) fn discover(state: Option<ResMut<DataState>>, mut script: Option<ResM
         // The player's tweak puts it in the corner instead of the banner [design: docs/design/tweaks.md].
         if in_corner && !name.trim().is_empty() {
             if let Some(c) = corner.as_deref_mut() {
-                c.push(format!("Discovered: {name}").into());
+                c.push(fnv_util::words::trf("Discovered: {name}", &[("name", &name)]).into());
             }
         } else if let (Some(m), false) = (messages.as_deref_mut(), name.trim().is_empty()) {
             m.push(QuestNotice::Discovered(name));
@@ -372,20 +400,32 @@ pub(crate) fn discover(state: Option<ResMut<DataState>>, mut script: Option<ResM
     }
 }
 
-/// The NPCs and creatures of the loaded cells (and those a script moved in), with their
-/// feet: a moving body's (`PhysState::npcs`) or the reference's place.
+/// The NPCs and creatures of the loaded cells (and those a script moved in), and every
+/// actor with a moving body (`PhysState::npcs`), with their feet: the body's or the
+/// reference's place.
 pub(crate) fn actors_near(g: &fnv_game::Game, bodies: &std::collections::HashMap<u32, [f32; 3]>) -> Vec<(FormId, [f32; 3])> {
     let placed = g.world.placed;
     let is_actor = |r: &FormId| placed.get(*r).is_some_and(|p| matches!(&p.sig, b"ACHR" | b"ACRE"));
-    let mut ids: BTreeSet<FormId> = g.loaded_cells.iter().filter_map(|c| placed.by_cell.get(c)).flatten().copied().filter(is_actor).collect();
-    ids.extend(g.moved.iter().copied().filter(is_actor));
-    ids.into_iter()
-        .filter(|r| g.cell_of(*r).is_some_and(|c| g.loaded_cells.contains(&c)))
+    let listed = g.loaded_cells.iter().filter_map(|c| placed.by_cell.get(c)).flatten().copied().chain(g.moved.iter().copied()).filter(is_actor);
+    let walking = bodies.keys().map(|&id| FormId(id));
+    chosen(listed, walking, |r| g.cell_of(r).is_some_and(|c| g.loaded_cells.contains(&c)))
+        .into_iter()
         .filter_map(|r| {
             let feet = bodies.get(&r.0).copied().or_else(|| g.world.peek(r).map(|s| s.pos)).or_else(|| placed.get(r).map(|p| p.pos))?;
             Some((r, feet))
         })
         .collect()
+}
+
+/// The actors [`actors_near`] looks at: those `listed` (the loaded cells' and the moved)
+/// whose cell is loaded now, and every one `walking` (with a moving body), wherever its
+/// cell is. A body is made only for an actor the world runs near the player, so its cell
+/// says nothing more (#3467: two Old World Blues lobotomites chased the player in from
+/// 3,000 units and fought it at 550 without a mark; their cells did not pass the test).
+fn chosen(listed: impl Iterator<Item = FormId>, walking: impl Iterator<Item = FormId>, in_loaded: impl Fn(FormId) -> bool) -> BTreeSet<FormId> {
+    let mut ids: BTreeSet<FormId> = listed.filter(|r| in_loaded(*r)).collect();
+    ids.extend(walking);
+    ids
 }
 
 /// How far the compass shows actors: the player's Perception × [`ACTOR_RANGE_PER_PERCEPTION`],
@@ -402,8 +442,26 @@ pub(crate) fn actor_range(g: &mut fnv_game::Game) -> f32 {
 /// The most a SPECIAL reaches [documented: GECK wiki Actor Value Indices, 1 to 10].
 const MAX_PERCEPTION: f32 = 10.0;
 
+/// How far the compass shows map markers: the load order's `iMapMarkerVisibleDistance`,
+/// else [`MARKER_RANGE`]; the player's Perception plays no part (see the module notes;
+/// [hypothesis: that this setting is the cut-off], #2348).
+pub(crate) fn marker_range(forms: &fnv_sim::FormStore) -> f32 {
+    forms.setting_f32("iMapMarkerVisibleDistance").unwrap_or(MARKER_RANGE)
+}
+
+/// The map markers of `markers` (form, place, found) within `range` of a player at
+/// `here`, measured across the ground, that `present` lets through (not disabled):
+/// hollow ([`Mark::Place`]) or filled ([`Mark::Found`]), whatever their bearing [design].
+pub(crate) fn markers_near(markers: &[(u32, [f32; 3], bool)], here: [f32; 2], range: f32, present: &dyn Fn(u32) -> bool) -> Vec<Near> {
+    markers
+        .iter()
+        .filter(|&&(form, pos, _)| present(form) && (pos[0] - here[0]).hypot(pos[1] - here[1]) <= range)
+        .map(|&(_, pos, found)| Near { mark: if found { Mark::Found } else { Mark::Place }, at: [pos[0], pos[1]], body: None, rise: 0 })
+        .collect()
+}
+
 /// Who and what is near, ten times a second.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)] // a Bevy system: its parameters
 fn gather(
     time: Res<Time>,
     state: Res<State<PlayState>>,
@@ -416,11 +474,11 @@ fn gather(
     mut sim: ResMut<SimState>,
     mut poll: Local<f32>,
     mut near: ResMut<CompassNear>,
-    mut logged: Local<[usize; 5]>,
+    mut logged: Local<[usize; 6]>,
     mut graph: Local<Option<DoorGraph>>,
     mut logged_quest: Local<Option<(usize, usize)>>,
     tweaks: Option<Res<crate::tweaks::TweakSettings>>,
-    (mut dead_seen, target, mut door_cache, mut logged_places): (Local<DeadSeen>, Option<Res<crate::activate::Target>>, Local<DoorCache>, Local<PlacesLogged>),
+    (mut dead_seen, target, mut door_cache, mut logged_places, mut logged_range, mut quest_door_cache, p2c1, p2c): (Local<DeadSeen>, Option<Res<crate::activate::Target>>, Local<DoorCache>, Local<PlacesLogged>, Local<RangeLogged>, Local<QuestDoorCache>, Option<Res<crate::codemod_p2c1::Phase2c1Bridge>>, Option<Res<crate::codemod_p2c::Phase2cBridge>>),
 ) {
     // The player's tweak leaves hostile actors off the compass [design: docs/design/tweaks.md].
     let hide_foes = tweaks.as_ref().is_some_and(|t| t.hide_enemy_markers);
@@ -454,6 +512,8 @@ fn gather(
     let mut perception = 5.0;
     // Actors in range and in the window left off because they sneak.
     let mut sneakers = 0;
+    // Living actors with a mark in range, in the window or not (the log, #3467).
+    let mut in_range = 0;
     if let Some(rt) = script.as_deref_mut().and_then(|s| s.rt.as_mut()) {
         let found = with_world(rt, &mut sim, |rt| {
             let g = &mut rt.game;
@@ -485,7 +545,8 @@ fn gather(
                     continue;
                 }
                 let fighting = g.awareness.get(r).and_then(|a| a.combat_target()).is_some_and(|(t, _)| t == FormId::PLAYER_REF);
-                let hostile = fighting || g.would_attack(r, FormId::PLAYER_REF);
+                // On a co-op guest, the host's verdict (`Game::would_attack_player_in_view`).
+                let hostile = fighting || g.would_attack_player_in_view(r);
                 if hostile {
                     let x = offset(heading, here, [at[0], at[1]]);
                     let unseen = ["Invisibility", "Chameleon"].iter().filter_map(|n| fnv_game::functions::av_by_name(n)).any(|c| fnv_game::functions::actor_value_capped(g, r, c) > 0.0);
@@ -518,12 +579,13 @@ fn gather(
             if shown {
                 marks.push(n.mark);
             }
+            in_range += usize::from(matches!(n.mark, Mark::Actor | Mark::Hostile | Mark::Companion));
             found_near.push(n);
         }
     }
     if let (Some(loc), Some(st)) = (location.as_deref(), markers.as_deref()) {
         if loc.interior.is_none() {
-            let range = perception.max(1.0) * MARKER_RANGE_PER_PERCEPTION;
+            let range = marker_range(sim.forms);
             PLACE_RANGE.store(range.to_bits(), std::sync::atomic::Ordering::Relaxed);
             // The player's tweak: a place not found yet shows only when the map shows it
             // [design: docs/design/tweaks.md].
@@ -532,21 +594,31 @@ fn gather(
             } else {
                 Default::default()
             };
-            for (form, pos, found) in st.markers_of(loc.world) {
-                if !sim.present(form) || unmapped.contains(&form) || (pos[0] - feet[0]).hypot(pos[1] - feet[1]) > range {
-                    continue;
+            let listed: Vec<_> = st.markers_of(loc.world).into_iter().filter(|(form, _, _)| !unmapped.contains(form)).collect();
+            let cm_base = fnv_codemod::phase2c1::CODEMOD_MARKER_FORM_BASE;
+            let cm_end = fnv_codemod::phase2c1::CODEMOD_MARKER_FORM_END;
+            let in_reach = markers_near(&listed, here, range, &|f| (f >= cm_base && f < cm_end) || sim.present(f));
+            let in_range = in_reach.len();
+            let mut shown = 0;
+            for n in in_reach {
+                if on_compass(offset(heading, here, n.at)) {
+                    marks.push(n.mark);
+                    shown += 1;
                 }
-                let mark = if found { Mark::Found } else { Mark::Place };
-                if on_compass(offset(heading, here, [pos[0], pos[1]])) {
-                    marks.push(mark);
-                }
-                found_near.push(Near { mark, at: [pos[0], pos[1]], body: None, rise: 0 });
+                found_near.push(n);
+            }
+            // The range and the markers in it, beside the Perception they do not depend on
+            // (#2348), whenever one of them changes.
+            let now = (range.to_bits(), perception.to_bits(), in_range, shown);
+            if *logged_range != Some(now) {
+                info!("compass: map markers within {range:.0} units (Perception {perception}): {in_range} in range, {shown} on the compass");
+                *logged_range = Some(now);
             }
             // The player's tweak: the nearest place not yet found shows at any distance
             // [design: docs/design/tweaks.md].
             if nearest_unfound {
                 let away = |pos: [f32; 3]| (pos[0] - feet[0]).hypot(pos[1] - feet[1]);
-                let nearest = st.markers_of(loc.world).into_iter().filter(|(form, _, found)| !found && sim.present(*form) && !unmapped.contains(form)).min_by(|a, b| away(a.1).total_cmp(&away(b.1)));
+                let nearest = listed.iter().copied().filter(|(form, _, found)| !found && sim.present(*form)).min_by(|a, b| away(a.1).total_cmp(&away(b.1)));
                 if let Some((_, pos, _)) = nearest.filter(|n| away(n.1) > range) {
                     if on_compass(offset(heading, here, [pos[0], pos[1]])) {
                         marks.push(Mark::Place);
@@ -584,9 +656,13 @@ fn gather(
     // many of those are in the compass's window now.
     let (mut placed, mut shown) = (0, 0);
     if let (Some(loc), Some(st)) = (location.as_deref(), markers.as_deref()) {
+        // The doors that were destroyed (`SetDestroyed`): no way leads through them, and a
+        // door destroyed or restored moves the marker (the cache forgets its routes).
+        let destroyed = script.as_deref().and_then(|s| s.rt.as_ref()).map(|rt| rt.game.destroyed_refs()).unwrap_or_default();
+        quest_door_cache.sync_serial((sim.world.lock_serial(), sim.world.presence_serial(), destroyed_stamp(&destroyed)));
         for c in st.marked_targets() {
             let graph = graph.get_or_insert_with(|| DoorGraph::build(sim.refs));
-            let Some((pos, door)) = quest_mark_at(&sim, loc, graph, c.target, c.ignores_locks) else { continue };
+            let Some((pos, door)) = quest_mark_at(&sim, &destroyed, loc, graph, &mut quest_door_cache.routes, c.target, c.ignores_locks) else { continue };
             let itself = door.is_none();
             // The player's tweak: quest targets past this far are left off [design: docs/design/tweaks.md].
             if quest_reach > 0.0 && (pos[0] - feet[0]).hypot(pos[1] - feet[1]) > quest_reach {
@@ -615,6 +691,40 @@ fn gather(
             let rise = if quest_height { rise_of(pos[2] - feet[2]) } else { 0 };
             found_near.push(Near { mark: Mark::Quest, at: [pos[0], pos[1]], body, rise });
         }
+        // Phase 2C.1: active Zero-ESP codemod quest objective markers on the HUD compass.
+        if let (Some(b2c1), Some(active_q)) = (p2c1.as_deref(), st.active_quest(None)) {
+            if let Some(cq) = b2c1.quest_by_form(active_q) {
+                for o in cq.objectives.values() {
+                    if o.state != fnv_codemod::phase2c1::ObjectiveState::Active {
+                        continue;
+                    }
+                    let pos_opt = match o.target {
+                        fnv_codemod::phase2c1::ObjectiveTarget::None => None,
+                        fnv_codemod::phase2c1::ObjectiveTarget::WorldPos { worldspace, position } => {
+                            (loc.interior.is_none() && loc.world == worldspace).then_some((position, None))
+                        }
+                        fnv_codemod::phase2c1::ObjectiveTarget::RefTarget(raw_ref) => {
+                            let resolved = p2c.as_deref().map(|b| b.resolve_world_ref(raw_ref)).unwrap_or(raw_ref);
+                            let graph = graph.get_or_insert_with(|| DoorGraph::build(sim.refs));
+                            quest_mark_at(&sim, &destroyed, loc, graph, &mut quest_door_cache.routes, FormId(resolved), false)
+                                .map(|(p, door)| (p, door.is_none().then_some(resolved).filter(|id| bodies.contains_key(id))))
+                        }
+                    };
+                    if let Some((pos, body)) = pos_opt {
+                        if quest_reach > 0.0 && (pos[0] - feet[0]).hypot(pos[1] - feet[1]) > quest_reach {
+                            continue;
+                        }
+                        placed += 1;
+                        if on_compass(offset(heading, here, [pos[0], pos[1]])) {
+                            marks.push(Mark::Quest);
+                            shown += 1;
+                        }
+                        let rise = if quest_height { rise_of(pos[2] - feet[2]) } else { 0 };
+                        found_near.push(Near { mark: Mark::Quest, at: [pos[0], pos[1]], body, rise });
+                    }
+                }
+            }
+        }
     }
     // The player's custom map marker, in the player's own place (module notes).
     let custom = script.as_deref().and_then(|s| s.rt.as_ref()).and_then(|rt| rt.game.custom_map_marker());
@@ -634,10 +744,10 @@ fn gather(
         *logged_quest = Some((placed, shown));
     }
     let count = |k: &[Mark]| marks.iter().filter(|m| k.contains(m)).count();
-    let counts = [count(&[Mark::Actor, Mark::Hostile, Mark::Companion]), count(&[Mark::Hostile]), count(&[Mark::Place, Mark::Found]), count(&[Mark::Found]), sneakers];
+    let counts = [count(&[Mark::Actor, Mark::Hostile, Mark::Companion]), count(&[Mark::Hostile]), count(&[Mark::Place, Mark::Found]), count(&[Mark::Found]), sneakers, in_range];
     if counts != *logged {
-        let [actors, hostile, markers, found, sneakers] = counts;
-        info!("compass: {actors} actors ({hostile} hostile), {markers} map markers ({found} found) on the compass, Perception {perception}, {sneakers} sneaking left off");
+        let [actors, hostile, markers, found, sneakers, in_range] = counts;
+        info!("compass: {actors} actors ({hostile} hostile), {markers} map markers ({found} found) on the compass, Perception {perception}, {sneakers} sneaking left off; {in_range} actors in range");
         *logged = counts;
     }
     near.0 = found_near;
@@ -705,12 +815,44 @@ fn place_moved(logged: &mut PlacesLogged, key: (u32, i32, usize), door: Option<F
     moved
 }
 
+/// Cached `DoorGraph::first_door` routes invalidated strictly by `World::lock_serial`,
+/// `World::presence_serial` and the set of destroyed references ([`destroyed_stamp`]) so 10 Hz `compass::gather` polls in interiors do not re-run
+/// whole-world door BFS every 100 ms when no door lock or presence changed [design].
+#[derive(Default)]
+struct QuestDoorCache {
+    serial: (u64, u64, u64),
+    routes: std::collections::HashMap<(QuestPlace, QuestPlace, bool), Option<FormId>>,
+}
+
+impl QuestDoorCache {
+    fn sync_serial(&mut self, serial: (u64, u64, u64)) {
+        if self.serial != serial {
+            self.serial = serial;
+            self.routes.clear();
+        }
+    }
+}
+
+/// A number that changes when the set of destroyed references does (their count and an
+/// order-free mix of their numbers).
+fn destroyed_stamp(destroyed: &std::collections::HashSet<FormId>) -> u64 {
+    destroyed.iter().fold(destroyed.len() as u64, |acc, r| acc ^ u64::from(r.0).wrapping_mul(0x9E37_79B9_7F4A_7C15))
+}
+
 /// Where the compass marks quest target `target` for a player at `loc` (see the module
 /// notes): the target itself in the player's cell or worldspace, else the door of the
 /// player's place that starts the way to it (`fnv_game::quest_targets::DoorGraph`);
 /// `None` when no way through doors is known. With the door, or `None` for the target
 /// itself.
-fn quest_mark_at(sim: &SimState, loc: &Location, graph: &DoorGraph, target: FormId, ignores_locks: bool) -> Option<([f32; 3], Option<FormId>)> {
+fn quest_mark_at(
+    sim: &SimState,
+    destroyed: &std::collections::HashSet<FormId>,
+    loc: &Location,
+    graph: &DoorGraph,
+    routes: &mut std::collections::HashMap<(QuestPlace, QuestPlace, bool), Option<FormId>>,
+    target: FormId,
+    ignores_locks: bool,
+) -> Option<([f32; 3], Option<FormId>)> {
     let refs = sim.refs;
     let (cell, pos) = match sim.world.peek(target) {
         Some(s) => (s.cell?, s.pos),
@@ -727,7 +869,9 @@ fn quest_mark_at(sim: &SimState, loc: &Location, graph: &DoorGraph, target: Form
     if here == there {
         return Some((pos, None));
     }
-    let door = graph.first_door(&sim.world, here, there, ignores_locks)?;
+    let door = (*routes
+        .entry((here, there, ignores_locks))
+        .or_insert_with(|| graph.first_door(&sim.world, destroyed, here, there, ignores_locks)))?;
     sim.world.peek(door).map(|s| s.pos).or_else(|| refs.get(door).map(|d| d.pos)).map(|p| (p, Some(door)))
 }
 
@@ -750,15 +894,59 @@ fn left_fade(x: f32) -> f32 {
     }
 }
 
+/// A mark's picture's box in the compass window, its left edge at `left`: `(left, top,
+/// width, height)`. The actor ticks (also hostile and companion) stand by the original's
+/// tick box (#3310); the other marks in the map marker's box [hypothesis: the quest and
+/// player pictures laid out as the landmark's, the same 40 x 50 at y 5 in the HUD file].
+fn mark_box(mark: Mark, left: f32, sharp: bool) -> (f32, f32, f32, f32) {
+    match mark {
+        Mark::Actor | Mark::Hostile | Mark::Companion => (left, TICK_TOP, TICK_SIZE, TICK_SIZE),
+        Mark::Place | Mark::Found | Mark::Quest | Mark::Player | Mark::Door => (left, landmark_top(mark, sharp), LANDMARK_SIZE, LANDMARK_SIZE),
+    }
+}
+
+/// The vector shape of a mark's picture while Sharp (`crate::vector_hud`).
+fn vector_shape(mark: Mark) -> crate::vector_hud::Decoration {
+    use crate::vector_hud::Decoration as D;
+    match mark {
+        Mark::Actor | Mark::Hostile | Mark::Companion => D::ActorTick,
+        Mark::Quest => D::QuestMark,
+        Mark::Place => D::PlaceMark,
+        Mark::Found => D::FoundMark,
+        Mark::Player => D::PlayerMark,
+        Mark::Door => D::DoorMark,
+    }
+}
+
+/// A map, quest, player or door mark's box's top in the window: while Sharp its shape's top
+/// a line's width under the letters' baseline (`crate::vector_hud::MARK_TOP`) [design: the
+/// review of the vector HUD, "only location/quest markers should be on the bottom"].
+fn landmark_top(mark: Mark, sharp: bool) -> f32 {
+    if sharp {
+        crate::vector_hud::MARK_TOP - crate::vector_hud::mark_anchor(vector_shape(mark)).y
+    } else {
+        LANDMARK_Y - LANDMARK_MIDDLE.y * LANDMARK_SIZE
+    }
+}
+
+/// How far right of its box's left a mark's picture's middle stands (on the bearing).
+fn mark_middle(mark: Mark, sharp: bool) -> f32 {
+    match (mark, sharp) {
+        (_, true) => crate::vector_hud::mark_anchor(vector_shape(mark)).x,
+        (Mark::Actor | Mark::Hostile | Mark::Companion, false) => TICK_MIDDLE * TICK_SIZE,
+        _ => LANDMARK_MIDDLE.x * LANDMARK_SIZE,
+    }
+}
+
 /// A mark's node's left edge in the compass window for a mark `x` right of the heading
 /// point: the tick's bar's middle, the triangle's middle on the bearing; without the
 /// game's pictures a 4-unit block's middle.
-fn mark_left(mark: Mark, x: f32, picture: bool) -> f32 {
+fn mark_left(mark: Mark, x: f32, picture: bool, sharp: bool) -> f32 {
     let x = COMPASS_HEADING + x;
-    match (mark, picture) {
-        (_, false) => x - 2.0,
-        (Mark::Actor | Mark::Hostile | Mark::Companion, true) => x - TICK_MIDDLE * TICK_SIZE,
-        _ => x - LANDMARK_MIDDLE.x * LANDMARK_SIZE,
+    if picture {
+        x - mark_middle(mark, sharp)
+    } else {
+        x - 2.0
     }
 }
 
@@ -772,14 +960,14 @@ type RiseBar = (i8, Entity);
 
 /// The above-or-below bar of a mark whose picture's box has its left edge at `left`:
 /// its left and top in the compass window.
-fn rise_bar_at(left: f32, rise: i8) -> (f32, f32) {
-    let top = LANDMARK_Y - LANDMARK_MIDDLE.y * LANDMARK_SIZE;
-    let x = left + LANDMARK_MIDDLE.x * LANDMARK_SIZE - RISE_BAR.x / 2.0;
+fn rise_bar_at(left: f32, rise: i8, mark: Mark, sharp: bool) -> (f32, f32) {
+    let top = landmark_top(mark, sharp);
+    let x = left + mark_middle(mark, sharp) - RISE_BAR.x / 2.0;
     let y = if rise > 0 { top - RISE_GAP - RISE_BAR.y } else { top + LANDMARK_SIZE + RISE_GAP };
     (x, y)
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn draw(
     mut commands: Commands,
     view: Res<CompassView>,
@@ -787,19 +975,31 @@ fn draw(
     mut images: ResMut<Assets<Image>>,
     formats: Option<Res<CompressedImageFormatSupport>>,
     layers: Query<Entity, With<CompassMarks>>,
+    under: Query<Entity, With<CompassTicks>>,
     added: Query<(), Added<CompassMarks>>,
     mut nodes: Query<&mut Node>,
     mut art: Local<Option<Art>>,
     mut spawned: Local<Spawned>,
     tweaks: Option<Res<crate::tweaks::TweakSettings>>,
-    (alpha, rise): (Option<Res<CompassAlpha>>, Option<Res<CompassRise>>),
+    (alpha, rise, mut was_sharp): (Option<Res<CompassAlpha>>, Option<Res<CompassRise>>, Local<Option<bool>>),
+    mut rebuild: crate::interface::HudRebuild,
+    mut ticks_logged: Local<[bool; 3]>,
 ) {
+    // The HUD made again (`crate::hud`): its new layer gets the marks from the next frame.
+    if rebuild.stale() {
+        spawned.0.clear();
+        return;
+    }
     let rise_of_mark = |k: usize| rise.as_ref().and_then(|r| r.0.get(k)).copied().unwrap_or(0);
     let companion = crate::tweaks::companion_colour(tweaks.as_deref());
     // The HUD's lengths at the UI scale (`crate::interface::hud_units`, #1631).
     let _hud = crate::interface::hud_units();
-    let Ok(layer) = layers.single() else { return };
-    let fresh = added.get(layer).is_ok();
+    let (Ok(layer), Ok(under)) = (layers.single(), under.single()) else { return };
+    // Drawn again when the Menu Font switch changes: the vector marks stand by their own
+    // shapes (`crate::vector_hud::mark_anchor`).
+    let sharp = crate::vector_font::sharp();
+    let switched = was_sharp.replace(sharp).is_some_and(|w| w != sharp);
+    let fresh = added.get(layer).is_ok() || switched;
     let alpha_changed = alpha.as_ref().is_some_and(|a| a.is_changed()) || rise.as_ref().is_some_and(|r| r.is_changed());
     if !view.is_changed() && !fresh && !alpha_changed {
         return;
@@ -824,35 +1024,33 @@ fn draw(
     let fade_left = tweaks.as_ref().is_some_and(|t| t.compass_fade_left);
     if !fade_left && !alpha_changed && !fresh && spawned.0.len() == view.0.len() && spawned.0.iter().zip(&view.0).all(|(a, b)| a.0 == b.0) {
         for (&(mark, entity, bar), &(_, x)) in spawned.0.iter().zip(&view.0) {
-            let left = mark_left(mark, x, image_of(mark).is_some());
+            let picture = image_of(mark).is_some();
+            let left = mark_left(mark, x, picture, sharp);
             if let Ok(mut node) = nodes.get_mut(entity) {
                 node.left = u(left);
             }
             if let Some((r, bar)) = bar {
                 if let Ok(mut node) = nodes.get_mut(bar) {
-                    node.left = u(rise_bar_at(left, r).0);
+                    node.left = u(rise_bar_at(left, r, mark, sharp && picture).0);
                 }
             }
         }
         return;
     }
     let mut out = Vec::with_capacity(view.0.len());
-    commands.entity(layer).despawn_related::<Children>().with_children(|p| {
-        for (k, &(mark, x)) in view.0.iter().enumerate() {
-            let image = image_of(mark);
-            let left = mark_left(mark, x, image.is_some());
-            let (node, colour) = match mark {
-                Mark::Actor | Mark::Hostile | Mark::Companion => {
-                    let colour = match mark {
-                        Mark::Hostile => crime_colour(),
-                        Mark::Companion => companion.unwrap_or_else(|| amber(255.0)),
-                        _ => amber(255.0),
-                    };
-                    (at(left, TICK_TOP, TICK_SIZE, TICK_SIZE), colour)
-                }
-                // The quest marker in the map marker's box (the same 40 x 50 at y 5 in the
-                // HUD file) [hypothesis: its picture is laid out as the landmark's].
-                Mark::Place | Mark::Found | Mark::Quest | Mark::Player | Mark::Door => (at(left, LANDMARK_Y - LANDMARK_MIDDLE.y * LANDMARK_SIZE, LANDMARK_SIZE, LANDMARK_SIZE), amber(255.0)),
+    commands.entity(layer).despawn_related::<Children>();
+    commands.entity(under).despawn_related::<Children>();
+    for (k, &(mark, x)) in view.0.iter().enumerate() {
+        let image = image_of(mark);
+        let layer = if matches!(mark, Mark::Actor | Mark::Hostile | Mark::Companion) { under } else { layer };
+        commands.entity(layer).with_children(|p| {
+            let left = mark_left(mark, x, image.is_some(), sharp);
+            let (bx, by, bw, bh) = mark_box(mark, left, sharp && image.is_some());
+            let node = at(bx, by, bw, bh);
+            let colour = match mark {
+                Mark::Hostile => crime_colour(),
+                Mark::Companion => companion.unwrap_or_else(|| amber(255.0)),
+                _ => amber(255.0),
             };
             let colour = if fade_left && !matches!(mark, Mark::Quest | Mark::Player) { colour.with_alpha(left_fade(x)) } else { colour };
             // The Fade Pips by Distance tweak (`CompassAlpha`).
@@ -860,25 +1058,56 @@ fn draw(
                 Some(a) => colour.with_alpha(colour.alpha() * a),
                 None => colour,
             };
+            // Where a tick kind is first drawn, once each (#3310, smoke `compass-tick-place`).
+            let kind = match mark {
+                Mark::Actor => Some(0),
+                Mark::Hostile => Some(1),
+                Mark::Companion => Some(2),
+                _ => None,
+            };
+            if let (Some(k), Some(_)) = (kind, image) {
+                if !std::mem::replace(&mut ticks_logged[k], true) {
+                    info!("compass: {mark:?} tick drawn {bw} x {bh} at y {by:.3} of the window, its bar ending at {end:.1}", end = by + TICK_BAR_ROWS / 32.0 * bh);
+                }
+            }
             let id = match image {
-                Some(image) => p.spawn((node, ImageNode { color: colour, image_mode: NodeImageMode::Stretch, ..ImageNode::new(image.clone()) })).id(),
+                Some(image) => {
+                    let mut e = p.spawn((node, ImageNode { color: colour, image_mode: NodeImageMode::Stretch, ..ImageNode::new(image.clone()) }));
+                    // In vector while Sharp (`crate::vector_hud`): the actors' ticks and the
+                    // quest, place, player and door marks.
+                    e.insert(crate::vector_hud::Decor::new(vector_shape(mark)));
+                    e.id()
+                }
                 // Without the game's pictures: a small block.
                 None => p.spawn((at(left, if matches!(mark, Mark::Actor | Mark::Hostile | Mark::Companion) { 10.0 } else { 40.0 }, 4.0, 12.0), BackgroundColor(colour))).id(),
             };
             // The height tweaks' bar over or under the picture.
             let r = rise_of_mark(k);
             let bar = (r != 0).then(|| {
-                let (bx, by) = rise_bar_at(left, r);
+                let (bx, by) = rise_bar_at(left, r, mark, sharp && image.is_some());
                 (r, p.spawn((at(bx, by, RISE_BAR.x, RISE_BAR.y), BackgroundColor(colour))).id())
             });
             out.push((mark, id, bar));
-        }
-    });
+        });
+    }
     spawned.0 = out;
 }
 
 #[cfg(test)]
 mod tests {
+    /// #3467: an actor with a moving body is looked at whatever its cell; one without a
+    /// body only when its cell is loaded.
+    #[test]
+    fn an_actor_with_a_body_is_looked_at_whatever_its_cell() {
+        use super::chosen;
+        use fnv_sim::FormId;
+        let loaded = |r: FormId| r.0 < 10;
+        // 1 placed in a loaded cell; 20 listed, its cell not loaded, no body; 30 walked in
+        // from a cell not loaded, with a body; 2 listed and with a body.
+        let ids = chosen([FormId(1), FormId(20), FormId(2)].into_iter(), [FormId(30), FormId(2)].into_iter(), loaded);
+        assert_eq!(ids.into_iter().collect::<Vec<_>>(), [FormId(1), FormId(2), FormId(30)]);
+    }
+
     use super::*;
 
     /// Two objectives marking one reference at two doors (one ignores locks) each keep
@@ -944,7 +1173,7 @@ mod tests {
         // The quest target behind the player is held at the band's left end (T12e).
         assert!(c.iter().any(|m| *m == (Mark::Quest, -COMPASS_VISIBLE)));
         // A mark's node keeps the fraction.
-        assert_eq!(mark_left(Mark::Place, 0.25, false), COMPASS_HEADING + 0.25 - 2.0);
+        assert_eq!(mark_left(Mark::Place, 0.25, false, false), COMPASS_HEADING + 0.25 - 2.0);
     }
 
     /// T12e: a quest target off the band is held at the end on its side; inside, at its
@@ -963,6 +1192,31 @@ mod tests {
         assert_eq!(pinned(12.5), 12.5);
     }
 
+    /// #2348: map markers show within `iMapMarkerVisibleDistance` (10000 without it, as
+    /// the masters lack it), found or not; the range takes no Perception.
+    #[test]
+    fn map_markers_show_within_the_game_setting_whatever_the_perception() {
+        use fnv_sim::settings::Setting;
+        let mut forms = fnv_sim::FormStore::default();
+        assert_eq!(marker_range(&forms), MARKER_RANGE);
+        assert_eq!(MARKER_RANGE, 10000.0);
+        // Unfound 9,000 units north of the player, found 11,000 south, and a disabled one
+        // 500 east: only the first is in range.
+        let markers = [(1, [0.0, 9000.0, 50.0], false), (2, [0.0, -11000.0, 0.0], true), (3, [500.0, 0.0, 0.0], true)];
+        let present = |f: u32| f != 3;
+        let near = markers_near(&markers, [0.0, 0.0], marker_range(&forms), &present);
+        assert_eq!(near, [Near { mark: Mark::Place, at: [0.0, 9000.0], body: None, rise: 0 }]);
+        // A found marker in range is filled.
+        let found = [(4, [6000.0, 7900.0, 0.0], true)];
+        assert_eq!(markers_near(&found, [0.0, 0.0], MARKER_RANGE, &|_| true), [Near { mark: Mark::Found, at: [6000.0, 7900.0], body: None, rise: 0 }]);
+        // A plugin's setting wins over the default, farther or nearer.
+        forms.settings.insert("imapmarkervisibledistance".into(), Setting::Int(12000));
+        assert_eq!(marker_range(&forms), 12000.0);
+        assert_eq!(markers_near(&markers, [0.0, 0.0], marker_range(&forms), &present).len(), 2);
+        forms.settings.insert("imapmarkervisibledistance".into(), Setting::Int(3000));
+        assert!(markers_near(&markers, [0.0, 0.0], marker_range(&forms), &present).is_empty());
+    }
+
     #[test]
     fn the_players_marker_is_held_at_an_end_and_keeps_its_rise() {
         let none = |_: u32| None;
@@ -973,10 +1227,65 @@ mod tests {
         assert_eq!(far[1].1, COMPASS_VISIBLE);
         assert_eq!((rise_of(HEIGHT_STEP + 1.0), rise_of(-HEIGHT_STEP - 1.0), rise_of(HEIGHT_STEP)), (1, -1, 0));
         // The bar stands over the picture for above, under it for below, on its middle.
-        let (x, above) = rise_bar_at(100.0, 1);
-        let (_, below) = rise_bar_at(100.0, -1);
+        let (x, above) = rise_bar_at(100.0, 1, Mark::Quest, false);
+        let (_, below) = rise_bar_at(100.0, -1, Mark::Quest, false);
         assert!(above < LANDMARK_Y && below > LANDMARK_Y);
         assert!((x + RISE_BAR.x / 2.0 - (100.0 + LANDMARK_MIDDLE.x * LANDMARK_SIZE)).abs() < 1e-4);
+    }
+
+    /// While Sharp the place, quest, player and door marks stand with their shapes' tops a
+    /// line's width under the letters' baseline and their middles on the bearing; the
+    /// actors' ticks keep their box's top (`crate::vector_hud::mark_anchor`).
+    #[test]
+    fn the_vector_marks_stand_under_the_letters_on_their_bearing() {
+        let baseline = crate::vector_hud::LETTER_BASE;
+        for mark in [Mark::Place, Mark::Found, Mark::Quest, Mark::Player, Mark::Door] {
+            let left = mark_left(mark, 12.5, true, true);
+            let (x, top, _, _) = mark_box(mark, left, true);
+            let anchor = crate::vector_hud::mark_anchor(vector_shape(mark));
+            assert!((top + anchor.y - (baseline + 3.0 / crate::vector_hud::GRID)).abs() < 1e-4, "{mark:?}");
+            assert!((x + anchor.x - (COMPASS_HEADING + 12.5)).abs() < 1e-4, "{mark:?}");
+        }
+        let (_, top, _, _) = mark_box(Mark::Hostile, 0.0, true);
+        assert_eq!(top, TICK_TOP);
+        let (x, above) = rise_bar_at(100.0, 1, Mark::Quest, true);
+        assert!(above < crate::vector_hud::MARK_TOP && (x + RISE_BAR.x / 2.0 - (100.0 + 13.0 / crate::vector_hud::GRID)).abs() < 1e-4);
+    }
+
+    /// #3310: an actor's tick (neutral, hostile, companion) is drawn in the box the file
+    /// and the original give it, a texel a unit, so its bar ends 27 units down the window
+    /// (30.9 before #3310, on the strip's line; 26.1 after its first change, the bar too
+    /// high and too thin), at any HUD scale; the map marker's box is unchanged.
+    #[test]
+    fn an_actor_tick_stands_where_the_originals_box_puts_its_bar() {
+        use crate::interface::units_at;
+        for mark in [Mark::Actor, Mark::Hostile, Mark::Companion] {
+            let left = mark_left(mark, 12.5, true, false);
+            let (x, top, w, h) = mark_box(mark, left, false);
+            // The group's y 10 and the tick's -10; 32 x 32.
+            assert_eq!((top, w, h), (0.0, 32.0, 32.0), "{mark:?}");
+            let bar_end = top + TICK_BAR_ROWS / 32.0 * h;
+            assert!((bar_end - 27.0).abs() < 1e-4, "{mark:?}: the bar ends at {bar_end}");
+            // The bar's middle stays on the bearing.
+            assert!((x + TICK_MIDDLE * w - (COMPASS_HEADING + 12.5)).abs() < 1e-4);
+        }
+        // The control: the map marker's box as before.
+        let place = mark_box(Mark::Place, 100.0, false);
+        assert_eq!(place, (100.0, LANDMARK_Y - LANDMARK_MIDDLE.y * LANDMARK_SIZE, LANDMARK_SIZE, LANDMARK_SIZE));
+        assert_eq!(mark_box(Mark::Quest, 100.0, false), place);
+        // At two HUD scales the tick keeps its place in the window: its node's top and the
+        // window's height scale together.
+        for scale in [1.0, 1.5] {
+            let _units = units_at(scale);
+            let window = at(0.0, 0.0, crate::hud::COMPASS.x, crate::hud::COMPASS.y);
+            let (x, y, w, h) = mark_box(Mark::Hostile, 40.0, false);
+            let tick = at(x, y, w, h);
+            let (Val::Vh(top), Val::Vh(height), Val::Vh(room)) = (tick.top, tick.height, window.height) else {
+                panic!("the HUD's nodes are in view heights");
+            };
+            assert!((top / room - TICK_TOP / crate::hud::COMPASS.y).abs() < 1e-6, "at {scale}");
+            assert!(((top + height * TICK_BAR_ROWS / 32.0) / room - 27.0 / crate::hud::COMPASS.y).abs() < 1e-6, "at {scale}");
+        }
     }
 
     #[test]
@@ -998,5 +1307,32 @@ mod tests {
             assert!(on_compass(x));
             assert!(!on_compass(x.signum() * 140.0));
         }
+    }
+
+    #[test]
+    fn quest_door_cache_preserves_routes_within_serial_and_clears_on_lock_or_presence_change() {
+        let mut cache = QuestDoorCache::default();
+        let key = (QuestPlace::Interior(FormId(0x10)), QuestPlace::World(FormId(0x20)), false);
+        cache.sync_serial((1, 1, 0));
+        cache.routes.insert(key, Some(FormId(0x30)));
+        cache.sync_serial((1, 1, 0));
+        assert_eq!(cache.routes.get(&key), Some(&Some(FormId(0x30))));
+        // Lock serial bump clears cached routes.
+        cache.sync_serial((2, 1, 0));
+        assert!(cache.routes.is_empty());
+        cache.routes.insert(key, None);
+        // Presence serial bump clears cached routes too.
+        cache.sync_serial((2, 2, 0));
+        assert!(cache.routes.is_empty());
+        // A door destroyed or restored clears them as well.
+        cache.routes.insert(key, Some(FormId(0x30)));
+        let one: std::collections::HashSet<FormId> = [FormId(0x133881)].into_iter().collect();
+        cache.sync_serial((2, 2, destroyed_stamp(&one)));
+        assert!(cache.routes.is_empty());
+        cache.routes.insert(key, Some(FormId(0x30)));
+        cache.sync_serial((2, 2, destroyed_stamp(&one)));
+        assert_eq!(cache.routes.len(), 1);
+        cache.sync_serial((2, 2, destroyed_stamp(&Default::default())));
+        assert!(cache.routes.is_empty());
     }
 }

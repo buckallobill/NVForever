@@ -53,9 +53,27 @@ package aimed at one: `a_dialogue_package_aimed_at_a_talking_activator_talks_to_
 - **Who speaks**: the activator's talking actor while it lives, else the activator itself
   [documented: SetTalkingActivatorActor "makes a talking activator use the dialogue of a
   given actor; with no actor it reverts to normal behaviour"; hypothesis: a dead actor
-  counts as none — the scripts test GetDead before setting it]. Its lines are chosen with
+  counts as none — some scripts test GetDead before setting it; the dam panel's does not]. Its lines are chosen with
   the actor as the speaker and said in its voice; the activator must be there, the actor
   need not be (Ramos is in the bunker, Benny in his suite).
+  **Exception [design, #5689]:** a script's `StartConversation player` (a force greet) on an
+  activator whose script-given talking actor is dead, when the activator has no line of its
+  own, says the dead actor's lines through the activator: Hoover Dam's control panel speaks
+  only for Yes Man's body, and its script (`VHDControlOverrideBoxSCRIPT`) tests no GetDead, so a dead body
+  left the panel with no line and No Gods, No Masters at stage 10 [observed: after the
+  upload step the support quest's script disables the body and stops its own quest, so nothing
+  resurrects a body dead at the dam]. After such a force greet
+  the player's own talk to the same activator opens the dead actor's lines too, as it would for
+  a living one (the mark is cleared when a script sets another actor or none, kept when the
+  same actor is set again, and not cleared if the body is resurrected and dies again [design]):
+  leaving the conversation early and talking again picks the greeting a plain
+  greet of him picks (for Yes Man a Goodbye line, which ends with that line and offers no topics;
+  his topics come only from the box's own force greet [observed: the greeting's record carries
+  the Goodbye flag; chain dam-panel-yes-man-dead shows only that the talk after stage 20 opens
+  a line, not how it ends; the talk after an early leave, before stage 20, is run by no chain,
+  so a player who leaves early may need the box's button again: unverified]). The player's first
+  use of an activator no script has made speak still gets nothing. What the original does: observer check
+  5689-dead-talking-actor.
 - **No talking actor set yet**: a talking activator no SetTalkingActivatorActor has
   reached speaks for the one actor the load order's scripts give it, when they name
   exactly one: the calls in its base's own script (on itself) and the calls of any
@@ -93,7 +111,7 @@ package aimed at one: `a_dialogue_package_aimed_at_a_talking_activator_talks_to_
 - **A Goodbye greeting** the player gets through one opens a conversation, as a force
   greet's does (dialogue.md §5): the dialogue menu holds the player while the line is
   said and the Goodbye flag then ends it [owner statement 2026-10-22: "even if the line
-  has a goodbye it still draws into dialogue"]. Chris Haversam's "I'm letting you in"
+  has a goodbye it still draws into dialogue"]. Chris Haversam's greeting that lets the player in
   (INFO 000CD87E) from the REPCONN intercom by the locked door
   (REPCONMidToTopDoorIntercom, RocketLabMid) is one: Chris is upstairs in RocketLabTop,
   and the line's end script unlocks the door [observed: FalloutNV.esm]. Said at the
@@ -172,3 +190,7 @@ sample while a menu is open (the game in a 1,280 × 720 window).
   the two conditions is false in the original here, or the bunker quests must have
   reached a stage]. NVForever says the line and keeps the conversation open (smoke
   `talking-activator-intercom`): a difference left open for the owner (owner-review).
+
+## Wave 6D-9 Live Observation (2026-11-25)
+
+- **`SetTalkingActivatorActor`, `IsTalkingActivatorActor`, `GetTalkingActivatorActor`, `IsActorTalkingThroughActivator`** [observed 2026-11-25, Fallout: New Vegas 1.4.0.525 (`040020D0`) + `xNVSE 6.4.9` + `JohnnyGuitarNVSE 528`, 10 official base masters, `GSDocMitchellHouse` (`0x00103DF9`), isolated clean-room staging (read-only `PrintToConsole`; zero writes to game install or Saves), catalog `tools/capture/nvse/catalogs/wave6d9_dialogue_quests_containers_barter.json`; no DLL, PDB, or third-party source consulted, probe `w6d9_22_talking_activators_actor_assignment_and_queries`: `PROBE|w6d9_22_talking_activators_actor_assignment_and_queries|pre(is=0,g=0,th=0)|set(is=1,oth=0,gRef=0,gBase=1,th=0)|clr(is=0,g=0)`]: confirms `SetTalkingActivatorActor` updates `IsTalkingActivatorActor` (`0 -> 1 -> 0`) and leaves `IsActorTalkingThroughActivator == 0` outside dialogue (`th=0`); in JohnnyGuitar 528, `GetTalkingActivatorActor` returned the assigned actor on the base `TACT` form (`gBase=1`) and `0` on the placed reference (`gRef=0`), noted here while preserving NVForever's existing placed-ref support.

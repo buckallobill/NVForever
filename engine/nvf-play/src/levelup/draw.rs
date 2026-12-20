@@ -4,7 +4,7 @@
 //! character-creation menus' (`crate::chargen::draw`).
 
 use super::model::{Page, Part, Row, View, PERK_ROWS, SKILL_ROWS};
-use crate::chargen::draw::{Align, Ctx, Which, BODY_H, THICK};
+use crate::chargen::draw::{Align, Ctx, Which, BODY_BASE, BODY_H, LINE_PITCH, THICK};
 use crate::chargen::lists::{marker, MAIN, ROW_H};
 use crate::interface::{amber, at};
 use bevy::prelude::*;
@@ -52,6 +52,13 @@ const ICON: [f32; 3] = [520.0, 0.0, 400.0];
 /// the width; the counter 20 under the second line in the title font.
 const INFO_Y: f32 = 385.0;
 const INFO_B: f32 = 335.0;
+const INFO_TEXT_Y: f32 = 20.0;
+/// A text longer than the box shows whole lines only and scrolls by lines, with the
+/// list's scroll bar at the box's right end, 6 inside the line fading down there
+/// [design: the original's bar beside the description (the trait menu's, 130 high, in
+/// chargen::lists) is not documented for this file; a description running out over the
+/// counter is not the original's]. See [`text_box`] for where the lines stand.
+const TEXT_BAR_GAP: f32 = 6.0;
 /// Reset, Continue / Done and Back: right-aligned 10 inside the right side, from 60
 /// down, each under the one before; a button is its text and 10 each side.
 const BUTTONS: Vec2 = Vec2::new(1014.0, 60.0);
@@ -70,25 +77,99 @@ const DIM_ROW: f32 = 128.0;
 const MINUS_PIC: [&str; 2] = ["interface\\shared\\arrow\\adjust_decrease.dds", "interface\\shared\\arrow\\adjust_decrease_over.dds"];
 const PLUS_PIC: [&str; 2] = ["interface\\shared\\arrow\\adjust_increase.dds", "interface\\shared\\arrow\\adjust_increase_over.dds"];
 
-/// Spawn the menu under `root` (a full-screen node).
-pub fn spawn(root: &mut ChildSpawnerCommands, v: &View, c: &mut Ctx) {
+/// Spawn the menu under `root` (a full-screen node). How many lines the description
+/// reaches past its box (0 when it fits).
+pub fn spawn(root: &mut ChildSpawnerCommands, v: &View, c: &mut Ctx) -> usize {
     let bright = amber(255.0);
+    let mut most = 0;
     root.spawn(Node { width: crate::interface::u(MAIN.x), height: crate::interface::u(MAIN.y), ..default() }).with_children(|p| {
-        c.line(p, 0.0, 0.0, HEAD_LINE, THICK, bright);
-        c.fade(p, 0.0, 0.0, HEAD_CORNER, false, bright);
-        let w = c.text(p, Which::Title, &v.title, TITLE_X, TITLE_Y, Align::Left, bright);
-        let h2 = TITLE_X + w + 20.0;
-        c.line(p, h2, 0.0, MAIN.x - h2, THICK, bright);
-        c.fade(p, MAIN.x - THICK, 0.0, HEAD_CORNER, false, bright);
+        // Sharp: the headline as one drawing (`Ctx::headline`); the game's font keeps
+        // upstream's pieces.
+        if c.sharp() {
+            let w = c.text(p, Which::Title, &v.title, TITLE_X, TITLE_Y, Align::Left, bright);
+            let h2 = TITLE_X + w + 20.0;
+            c.headline(p, 0.0, 0.0, MAIN.x, (HEAD_LINE, h2), HEAD_CORNER, bright);
+        } else {
+            c.line(p, 0.0, 0.0, HEAD_LINE, THICK, bright);
+            c.fade(p, 0.0, 0.0, HEAD_CORNER, false, bright);
+            let w = c.text(p, Which::Title, &v.title, TITLE_X, TITLE_Y, Align::Left, bright);
+            let h2 = TITLE_X + w + 20.0;
+            c.line(p, h2, 0.0, MAIN.x - h2, THICK, bright);
+            c.fade(p, MAIN.x - THICK, 0.0, HEAD_CORNER, false, bright);
+        }
         list(p, c, v);
         if let Some(icon) = v.icon.as_deref() {
             let [x, y, size] = ICON;
             c.image(p, icon, at(x, y, size, size), bright, ());
         }
-        info(p, c, v);
+        most = info(p, c, v);
         buttons(p, c, v);
         c.bottom_bracket(p, 0.0, MAIN.y, MAIN.x, bright);
     });
+    most
+}
+
+/// How far a body text's letters reach from a line's top: (above it, negative when the
+/// letters rise over it; below it), from the font's printable ASCII pictures (a picture's
+/// top stands `ascent` over the baseline, `BODY_BASE` under the line's top:
+/// `crate::interface::set_glyph`). A font without pictures: the line's own box.
+pub fn ink(font: &fnv_font::Font) -> (f32, f32) {
+    let (mut up, mut down) = (f32::MIN, f32::MIN);
+    for code in 33u8..=126 {
+        let g = font.glyph(code);
+        if g.drawn() {
+            up = up.max(g.ascent);
+            down = down.max(g.height - g.ascent);
+        }
+    }
+    if up == f32::MIN {
+        return (0.0, BODY_H);
+    }
+    (BODY_BASE - up, BODY_BASE + down)
+}
+
+/// Where the description's lines stand in the info rectangle.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TextBox {
+    /// The first line's top (what `Ctx::wrapped` takes).
+    pub top: f32,
+    /// Whole lines shown.
+    pub shown: usize,
+    /// The clip: from halfway between the line above's letters and the first line's, to
+    /// halfway between the last shown line's and the next one's, so a scrolled text shows
+    /// no part of a line at either end.
+    pub clip_top: f32,
+    pub clip_h: f32,
+}
+
+/// [design] The letters' room from the first line to the
+/// top of the rectangle stays what it was (the text 20 down), and the room from the last
+/// shown line's letters to the second line is the same: as many lines as come closest to
+/// that, centred between the two lines. `ink` is [`ink`]'s.
+pub fn text_box(ink: (f32, f32)) -> TextBox {
+    let (above, below) = ink;
+    let inside = INFO_Y + THICK;
+    let b = INFO_Y + INFO_B - THICK;
+    let space = b - inside;
+    let pad = (INFO_Y + INFO_TEXT_Y + above - inside).max(0.0);
+    let ink_h = below - above;
+    let block = |n: usize| (n as f32 - 1.0) * LINE_PITCH + ink_h;
+    let mut shown = 1;
+    let mut best = f32::MAX;
+    let mut n = 1;
+    while block(n) <= space {
+        let off = ((space - block(n)) / 2.0 - pad).abs();
+        if off < best - 0.01 {
+            (best, shown) = (off, n);
+        }
+        n += 1;
+    }
+    let gap = ((space - block(shown)) / 2.0).max(0.0);
+    let top = inside + gap - above;
+    let between = (LINE_PITCH - ink_h).max(0.0) / 2.0;
+    let clip_top = (top + above - between).max(inside);
+    let clip_h = (top + above - between + shown as f32 * LINE_PITCH).min(b) - clip_top;
+    TextBox { top, shown, clip_top, clip_h }
 }
 
 fn list(p: &mut ChildSpawnerCommands, c: &mut Ctx, v: &View) {
@@ -98,12 +179,23 @@ fn list(p: &mut ChildSpawnerCommands, c: &mut Ctx, v: &View) {
         Page::Perks => (PERK_LIST_Y, PERK_ROWS),
     };
     let h = shown as f32 * ROW_H;
+    let bar = marker(v.rows.len(), shown, v.scroll, h);
+    // Sharp: the menus' scroll bar; its ends still take the clicks.
+    let sharp = c.sharp();
+    if sharp && bar.is_some() {
+        c.sharp_scrollbar(p, LIST_X, y, BAR_W, h, bar, bright);
+    }
     p.spawn(at(LIST_X, y, LIST_W, h)).with_children(|l| {
-        if let Some((my, mh)) = marker(v.rows.len(), shown, v.scroll, h) {
-            c.image(l, "arrow_up.dds", at(0.0, 0.0, BAR_W, BAR_ARROW), bright, (Button, Part::ScrollUp));
-            c.image(l, "arrow_down.dds", at(0.0, h - BAR_ARROW, BAR_W, BAR_ARROW), bright, (Button, Part::ScrollDown));
-            if c.image(l, "vert_marker.dds", at(12.0, my, 6.0, mh), bright, ()).is_none() {
-                l.spawn((at(12.0, my, 6.0, mh), BackgroundColor(bright)));
+        if let Some((my, mh)) = bar {
+            if sharp {
+                l.spawn((at(0.0, 0.0, BAR_W, BAR_ARROW), Button, Part::ScrollUp));
+                l.spawn((at(0.0, h - BAR_ARROW, BAR_W, BAR_ARROW), Button, Part::ScrollDown));
+            } else {
+                c.image(l, "arrow_up.dds", at(0.0, 0.0, BAR_W, BAR_ARROW), bright, (Button, Part::ScrollUp));
+                c.image(l, "arrow_down.dds", at(0.0, h - BAR_ARROW, BAR_W, BAR_ARROW), bright, (Button, Part::ScrollDown));
+                if c.image(l, "vert_marker.dds", at(12.0, my, 6.0, mh), bright, ()).is_none() {
+                    l.spawn((at(12.0, my, 6.0, mh), BackgroundColor(bright)));
+                }
             }
         }
         let row_w = LIST_W - BAR_W - BOX_SHORT;
@@ -124,23 +216,45 @@ fn list(p: &mut ChildSpawnerCommands, c: &mut Ctx, v: &View) {
                         // arrow under the pointer too.
                         if r.minus {
                             let lit = v.hover == Some(Part::Minus(i));
-                            arrow(row, c, MINUS_PIC[usize::from(lit)], MINUS_X, "-", Part::Minus(i));
+                            if sharp {
+                                sharp_arrow(row, c, (lit, false), MINUS_X, Part::Minus(i));
+                            } else {
+                                arrow(row, c, MINUS_PIC[usize::from(lit)], MINUS_X, "-", Part::Minus(i));
+                            }
                         }
                         if r.plus {
                             let lit = v.hover == Some(Part::Plus(i)) || (i == v.selected && v.hover != Some(Part::Minus(i)));
-                            arrow(row, c, PLUS_PIC[usize::from(lit)], PLUS_X, "+", Part::Plus(i));
+                            if sharp {
+                                sharp_arrow(row, c, (lit, true), PLUS_X, Part::Plus(i));
+                            } else {
+                                arrow(row, c, PLUS_PIC[usize::from(lit)], PLUS_X, "+", Part::Plus(i));
+                            }
                         }
                     }
                     Page::Perks => {
                         let color = if r.dim { amber(DIM_ROW) } else { bright };
                         if r.marked {
-                            c.image(row, "square_filled.dds", at(MARK.x, MARK.y, MARK_SIZE, MARK_SIZE), color, ());
+                            if sharp {
+                                // Sharp: the picture's square in vector (`crate::vector_menu::marker`).
+                                c.drawing(row, &crate::vector_menu::marker(MARK_SIZE), MARK.x, MARK.y, color);
+                            } else {
+                                c.image(row, "square_filled.dds", at(MARK.x, MARK.y, MARK_SIZE, MARK_SIZE), color, ());
+                            }
                         }
                         c.wrapped(row, &r.text, PERK_TEXT_X, TEXT_Y, PERK_WRAP, color);
                     }
                 }
             });
         }
+    });
+}
+
+/// A row's "+" or "−" with Sharp on: the picture's shape as the menus' triangle in the
+/// picture's box (`crate::vector_menu::adjust_arrow`), filled when `lit` (the `_over` picture)
+/// and an outline otherwise, the "+" when `increase`; above the rows around it as [`arrow`].
+fn sharp_arrow(row: &mut ChildSpawnerCommands, c: &mut Ctx, (lit, increase): (bool, bool), x: f32, part: Part) {
+    row.spawn((at(x, ARROW_Y, ARROW, ARROW), Button, part, GlobalZIndex(crate::interface::TOP_MENU_Z + 1))).with_children(|a| {
+        c.drawing(a, &crate::vector_menu::adjust_arrow(ARROW, increase, lit), 0.0, 0.0, amber(255.0));
     });
 }
 
@@ -156,20 +270,54 @@ fn arrow(row: &mut ChildSpawnerCommands, c: &mut Ctx, picture: &str, x: f32, sig
     }
 }
 
-fn info(p: &mut ChildSpawnerCommands, c: &mut Ctx, v: &View) {
+/// The description's first line shown: the scroll asked, no further than the text reaches
+/// past its box (`most`).
+pub fn first_line(text_scroll: usize, most: usize) -> usize {
+    text_scroll.min(most)
+}
+
+/// The info rectangle; how many lines its text reaches past the box.
+fn info(p: &mut ChildSpawnerCommands, c: &mut Ctx, v: &View) -> usize {
     let bright = amber(255.0);
     let x = LIST_X + LIST_W + 10.0;
     let w = MAIN.x - x;
-    let len = w - 3.0;
     let b = INFO_Y + INFO_B - THICK;
-    for y in [INFO_Y, b] {
-        c.line(p, x, y, len, THICK, bright);
-        c.fade(p, x + w - THICK, y, HEAD_CORNER, false, bright);
+    if c.sharp() {
+        c.corner_lines(p, x, INFO_Y, w, &[0.0, INFO_B - crate::vector_menu::LINE], HEAD_CORNER, bright);
+    } else {
+        let len = w - 3.0;
+        for y in [INFO_Y, b] {
+            c.line(p, x, y, len, THICK, bright);
+            c.fade(p, x + w - THICK, y, HEAD_CORNER, false, bright);
+        }
     }
-    c.wrapped(p, &v.info, x, INFO_Y + 20.0, w - 40.0, bright);
+    // Whole lines, wrapping where they always did, the same room above the first and
+    // below the last ([`text_box`]); what does not fit is scrolled to, not drawn over
+    // the counter.
+    let tb = text_box(ink(&c.kit.body.font));
+    let wrap = w - 40.0;
+    let text_w = w - BAR_W - TEXT_BAR_GAP;
+    let total = c.kit.body.font.lines(&v.info, Some(wrap)).len();
+    let most = total.saturating_sub(tb.shown);
+    let first = first_line(v.text_scroll, most);
+    let (ct, ch) = (tb.clip_top, tb.clip_h);
+    p.spawn(Node { overflow: Overflow::clip(), ..at(x, ct, text_w, ch) }).with_children(|t| {
+        c.wrapped(t, &v.info, 0.0, tb.top - ct - first as f32 * LINE_PITCH, wrap, bright);
+    });
+    // The box takes the pointer so the wheel over it scrolls the text.
+    p.spawn((Button, Part::Text, at(x, ct, text_w, ch)));
+    if let Some((my, mh)) = marker(total, tb.shown, first, ch) {
+        let bx = x + text_w;
+        c.image(p, "arrow_up.dds", at(bx, ct, BAR_W, BAR_ARROW), bright, (Button, Part::TextUp));
+        c.image(p, "arrow_down.dds", at(bx, ct + ch - BAR_ARROW, BAR_W, BAR_ARROW), bright, (Button, Part::TextDown));
+        if c.image(p, "vert_marker.dds", at(bx + 12.0, ct + my, 6.0, mh), bright, ()).is_none() {
+            p.spawn((at(bx + 12.0, ct + my, 6.0, mh), BackgroundColor(bright)));
+        }
+    }
     if !v.counter.is_empty() {
         c.text(p, Which::Title, &v.counter, x, b + 20.0, Align::Left, bright);
     }
+    most
 }
 
 fn buttons(p: &mut ChildSpawnerCommands, c: &mut Ctx, v: &View) {
@@ -191,5 +339,55 @@ fn buttons(p: &mut ChildSpawnerCommands, c: &mut Ctx, v: &View) {
         c.text(p, Which::Body, label, BUTTONS.x - BUTTON_PAD, y + BUTTON_PAD, Align::Right, color);
         c.text(p, Which::Body, &hint, BUTTONS.x, y + BUTTON_PAD, Align::Left, color);
         p.spawn((Button, part, at(BUTTONS.x - bw, y, bw + 40.0, bh)));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The letters' room above the first line and below the last shown one.
+    fn pads(tb: TextBox, ink: (f32, f32)) -> (f32, f32) {
+        let top = tb.top + ink.0 - (INFO_Y + THICK);
+        let last = tb.top + (tb.shown as f32 - 1.0) * LINE_PITCH + ink.1;
+        (top, INFO_Y + INFO_B - THICK - last)
+    }
+
+    #[test]
+    fn the_room_above_and_below_the_lines_is_the_same() {
+        // Letters reaching 7 over a line's top and 23 under it: the menu font's ink as
+        // NVForever draws it, measured at about 1.5 pixels to the unit.
+        let ink = (-7.0, 23.0);
+        let tb = text_box(ink);
+        assert_eq!(tb.shown, 9, "Lucky Number's eleven lines: two to scroll");
+        let (above, below) = pads(tb, ink);
+        assert!((above - below).abs() < 0.01, "{above} vs {below}");
+        assert!((above - 11.0).abs() < 1.0, "the first line stays about where it was: {above}");
+        // The clip's ends fall between lines: the line above's letters and the next
+        // line's stay out, the shown lines' stay in.
+        assert!(tb.clip_top <= tb.top + ink.0 && tb.clip_top >= tb.top - LINE_PITCH + ink.1);
+        let end = tb.clip_top + tb.clip_h;
+        let last = tb.top + (tb.shown as f32 - 1.0) * LINE_PITCH;
+        assert!(end >= last + ink.1 && end <= last + LINE_PITCH + ink.0, "{end}");
+        assert!(tb.clip_top >= INFO_Y + THICK && end <= INFO_Y + INFO_B - THICK);
+    }
+
+    #[test]
+    fn a_font_without_pictures_still_lays_out() {
+        let ink = ink(&crate::interface::plain_font(31.0, 12.0));
+        assert_eq!(ink, (0.0, BODY_H));
+        let tb = text_box(ink);
+        assert!(tb.shown >= 8);
+        let (above, below) = pads(tb, ink);
+        assert!((above - below).abs() < 0.01);
+    }
+
+    #[test]
+    fn the_text_and_its_bar_stay_inside_the_box() {
+        let x = LIST_X + LIST_W + 10.0;
+        let w = MAIN.x - x;
+        let text_w = w - BAR_W - TEXT_BAR_GAP;
+        assert!(w - 40.0 <= text_w, "the wrap is unchanged and inside the clip");
+        assert!(x + text_w + BAR_W < MAIN.x - THICK, "the bar clears the fading line");
     }
 }

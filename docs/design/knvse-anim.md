@@ -31,9 +31,12 @@ original game (kNVSE 37) `[observed]`. No kNVSE source is read.
 - **Engine side, slice 2 (built for locomotion, `nvforever` anim_paths.rs):** an actor
   with replacement paths plays from its own copy of the standing set, a file whose stem
   is `mt` + a move's group taking that move; taking the paths back restores the shared
-  set. Still to build: the idles, script-played sequences and first person. The original
-  plan: the locomotion and idle code asks the game for
-  an actor's replacement of a group before taking the set's clip: a per-actor clip
+  set. The replacement clips are read on the read pool first; the actor keeps the set it
+  plays until they are in, a few frames (read in the frame its body was first drawn, three
+  clips took 25 ms of it [observed 2026-12-06, #5771]). Still to build: the idles,
+  script-played sequences and first person. The original plan: the locomotion and idle
+  code asks the game for an actor's replacement of a group before taking the set's clip:
+  a per-actor clip
   set made from the shared one with the replaced moves (`Locomotion::set` is an
   `Arc<ClipSet>` shared per skeleton and body, so a replacement clones it for that
   actor), and a script-played sequence goes through the idle player as a special idle.
@@ -54,8 +57,13 @@ slice 2 plays; CopyAnimationsToForm copies the entries too.
 
 GetAnimationAttributes, Get/SetGlobalAnimTime, the blend functions, SetAnimWeight,
 SetAnimAdditive, the text-key functions, CopyAnimationsToForm and the rest are built on
-the game side (`nvse_knvse.rs`, docs/spec-notes/ext-knvse.md). The engine's per-actor
-player does not read their state yet.
+the game side (`nvse_knvse.rs`, docs/spec-notes/ext-knvse.md). `AllowAttack` cooldown
+and flinch release is consumed for the player in `nvf-play` (`combat.rs`), and player
+playback consumes per-view script-sequence weights (`SetAnimWeight`), additive poses
+(`SetAnimAdditive`), blend transition durations/priorities/views/`timeSync` phase
+alignment (`CrossFadeAnims`, `BlendToAnim`, `BlendToAnimFromPose`), and clip metadata
+publication (`Game::set_sequence_info` from `anim_state.rs` and `script_sequences.rs`)
+[design].
 
 ## 5. The player, conditions and folders (2026-11-13)
 
@@ -77,7 +85,11 @@ player does not read their state yet.
   the rig's own folder: the one whose path ends as the clip's candidate does
   (`locomotion\male\mtforward.kf`), else one of that file name not in the other sex's
   folder [hypothesis: a replacement is named as the clip it replaces, as the mods'
-  folders do]. A change clears the rig's chosen clips.
+  folders do]. A change clears the rig's chosen clips. [design] Newly selected replacement
+  paths start reading and parsing on the asset read pool. Completed reads are cached for
+  the next pick. Each view keeps its last complete map until the replacement reads
+  settle, then activates the new map as a unit. The rig reuses parsed clip metadata by
+  normalized path when an override returns.
 - **Seen in Blue Moon:** Enhanced Movement's sprint plays `EM_SprintM\mtfastforward.kf`
   (third person) and `EM_Sprint_1stPerson\mtfastforward.kf` (first) while sprinting, the
   vanilla ones otherwise; Titans of the New West's power armour puts 408 third-person
@@ -97,10 +109,23 @@ player does not read their state yet.
 - **Script-played sequences on NPCs** (`nvforever` idles.rs, `play_npc_sequences`):
   PlayAnimationPath's sequence starts on the drawn actor's idle slot, bound to its
   skeleton, once or looping as on the player; DeactivateAnim stops it; an actor out of
-  view starts it again when drawn (smoke `knvse-npc-sequences`).
-- **NPCs' conditional paths** (anim_paths.rs): an actor with a conditional
-  SetActorAnimationPath gets `Game::anim_overrides_now` each frame, the world put back,
-  so the replacement comes and goes with its condition; the others keep
-  `Game::anim_overrides`.
-- **Still not built:** ActivateAnim's layered sequences on NPCs; NPCs' replacements
-  for anything but their standing locomotion.
+  view starts it again when drawn (smoke `knvse-npc-sequences`). ActivateAnim's layered
+  sequences play on `BlendPlayer::script_layers` with explicit sequence priority, weight,
+  ease-in/ease-out, clock/seek, and additive reference poses [design].
+- **Player body clip reporting** (`nvforever` anim_state.rs, player_body.rs): the active
+  rig's main body clip is reported in `AnimState::clip` and its header published via
+  `Game::set_sequence_info` for both player and NPCs [design].
+- **Idles and `ForcePlayIdle` / `ForceStopIdle` POV** (`nvforever` idles.rs): kNVSE
+  filename overrides apply to idle clips (`clip_path_for`) while leaving actors without
+  overrides unchanged [hypothesis: idle overrides match the overridden file name as
+  `Rig::clip` does]. `ForcePlayIdle` and `ForceStopIdle` accept optional `playerPOV`
+  (`1` third-person, `2` first-person) [documented: GECK wiki ForcePlayIdle, ForceStopIdle];
+  first-person arm-only idles without `Camera1st` play on the first-person rig without
+  locking camera/movement [design].
+- **NPCs' conditional paths and posture sets** (anim_paths.rs): an actor with a
+  conditional SetActorAnimationPath gets `Game::anim_overrides_now` each frame, the world
+  put back, so the replacement comes and goes with its condition; the others keep
+  `Game::anim_overrides`. Standing (`mt`), crouched (`sneakmt`), limping (`hurtmt`),
+  swimming (`swimmt` / `swim`), and alert (`h2h`) locomotion sets apply matching
+  replacements and restore their shared sets when cleared [design].
+- **Still not built:** NPCs' weapon-group overrides (attacks, reloads, aims, equips).

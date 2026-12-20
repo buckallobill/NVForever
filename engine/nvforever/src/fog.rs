@@ -4,7 +4,8 @@
 //! world shader reaches through `main_pass_post_lighting_processing`: NIF materials,
 //! terrain, trees, grass, water) a curve of the game's kind, the share of fog colour
 //! being ((distance − near) / (far − near))^power, clamped to 0..1 [hypothesis, fitted
-//! to Dead Money's frames]. It takes the place of Bevy's atmospheric fog, which nothing
+//! to Dead Money's frames]; indoors the curve is a straight line whatever power the cell
+//! stores ([`interior_power`], #5330). It takes the place of Bevy's atmospheric fog, which nothing
 //! here uses: [`falloff`] packs near, far and power where that fog keeps its extinction.
 
 use bevy::pbr::FogFalloff;
@@ -30,10 +31,52 @@ const BEVY_ATMOSPHERIC: &str = "    let extinction_factor = 1.0 - 1.0 / exp(dist
 /// (x its share, y its sun weight; Bevy's own use of the argument needs a directional light
 /// alpha above 0, which is never set): the two are blended once, as transmittances, the
 /// haze seen through the weather's fog. Without haze (`scattering.x` 0) the old two lines
-/// run unchanged [design, #2675].
+/// run unchanged [design, #2675]. The aerial perspective (aerial.rs, an enhanced-look switch)
+/// comes first: only when aerial.rs `nvf_aerial` resolved this fragment's in-scatter colour
+/// into the uniform's copy (`nvf_params[0]`, display values, alpha -2, which the CPU never
+/// writes (its lobe strength is within -1..1); `nvf_params[1].rgb` the channel weights,
+/// `nvf_params[2]` the sun colour in display values and the sun lobe's weight) the weather's
+/// share becomes one per channel, 1 - (1 - fog)^w, still one blend with the haze over it, and
+/// the sun lobe moves the finished pixel (linear light) toward the same blend with the sun
+/// colour as the in-scatter colour, by the lobe's weight times their luminance contrast, so
+/// it only ever brightens the pixel shown; otherwise the lines below run as before
+/// [design, #2993].
 const GAME_FOG: &str = "    let fog_t = clamp((distance - fog_params.be.x) / max(fog_params.be.y - fog_params.be.x, 1.0), 0.0, 1.0);
     let fog_share = select(0.0, pow(fog_t, fog_params.be.z), fog_t > 0.0) * fog_color.a;
     if fog_params.bi.x > 0.5 {
+        if fog_params.nvf_params[0].w < -1.5 {
+            // NVForever aerial perspective (aerial.rs): per-channel shares, the in-scatter colour,
+            // the sun lobe on the finished pixel.
+            let kept = 1.0 - clamp(fog_share, 0.0, 1.0);
+            var air_share = vec3<f32>(1.0);
+            if kept > 0.0 {
+                air_share = vec3<f32>(1.0) - pow(vec3<f32>(kept), max(fog_params.nvf_params[1].rgb, vec3<f32>(0.0)));
+            }
+            let air = fog_params.nvf_params[0].rgb;
+            let sun = fog_params.nvf_params[2].rgb;
+            var veil_share = air_share;
+            var veil = air;
+            var sun_veil = sun;
+            if scattering.x > 0.0 && fog_params.directional_light_color.a <= 0.0 {
+                let haze_share = clamp(scattering.x, 0.0, 1.0);
+                let haze_colour = mix(fog_color.rgb, fog_params.directional_light_color.rgb, clamp(scattering.y, 0.0, 1.0));
+                veil_share = vec3<f32>(1.0) - (vec3<f32>(1.0) - air_share) * (1.0 - haze_share);
+                let haze_part = pow(max(haze_colour, vec3<f32>(0.0)), vec3<f32>(1.0 / 2.2)) * (haze_share * (vec3<f32>(1.0) - air_share));
+                veil = (air * air_share + haze_part) / max(veil_share, vec3<f32>(1e-6));
+                sun_veil = (sun * air_share + haze_part) / max(veil_share, vec3<f32>(1e-6));
+            }
+            let shown = pow(max(input_color.rgb, vec3<f32>(0.0)), vec3<f32>(1.0 / 2.2));
+            var aerial = pow(mix(shown, veil, veil_share), vec3<f32>(2.2));
+            let lobe_weight = fog_params.nvf_params[2].w;
+            if lobe_weight > 0.0 {
+                let toward = pow(mix(shown, sun_veil, veil_share), vec3<f32>(2.2));
+                let luma = vec3<f32>(0.2126, 0.7152, 0.0722);
+                let toward_luma = dot(toward, luma);
+                let brightening = clamp((toward_luma - dot(aerial, luma)) / max(toward_luma, 1e-4), 0.0, 1.0);
+                aerial = mix(aerial, toward, clamp(lobe_weight * brightening, 0.0, 1.0));
+            }
+            return vec4<f32>(aerial, input_color.a);
+        }
         if scattering.x > 0.0 && fog_params.directional_light_color.a <= 0.0 {
             // NVForever desert haze (haze.rs): total share 1 - (1 - fog)(1 - haze), one blend.
             let haze_share = clamp(scattering.x, 0.0, 1.0);
@@ -57,6 +100,11 @@ static INSTALLED: AtomicBool = AtomicBool::new(false);
 pub fn installed() -> bool {
     INSTALLED.load(Ordering::Relaxed)
 }
+
+/// The systems that write into the main camera's fog after the sky does (haze.rs, aerial.rs):
+/// the cameras that copy that fog (the 3D scope's lens) run after them.
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+pub struct FogWriters;
 
 pub struct FogPlugin;
 
@@ -122,6 +170,20 @@ pub fn falloff(near: f32, far: f32, power: f32, display: bool, emissive_scale: f
     }
 }
 
+/// The power the interior fog's curve takes for a cell's stored fog power (XCLL, or its
+/// lighting template's): 1, a straight line from near to far, whatever is stored
+/// [hypothesis, #5330; world.md §6 "Fog power"]. The power curve was fitted on exterior
+/// frames only (Dead Money's Villa, the Mojave); no interior with a power other than 1 was
+/// compared with the original, and the first one seen, Calvert Mansion (DLC04Mansion01:
+/// 0..3,000, power 0.5), drew a third of its brown fog on walls 300 units away where the
+/// original shows far less. The stored power stays readable (GetInteriorLightingTraitNumeric)
+/// and in the log; only the drawn curve ignores it.
+/// Contested rule, docs/handoff/contested-rules.md (#7902): change it only with newer evidence there.
+/// contested-rule: interior-fog-power [observed: #5330, NVForever's Calvert Mansion against a tester's account of the original] [hypothesis: a straight line indoors; the power curve was fitted outdoors only]
+pub fn interior_power(_stored: f32) -> f32 {
+    1.0
+}
+
 /// The share of fog colour at `distance`, as the patched shader computes it.
 pub fn share(near: f32, far: f32, power: f32, distance: f32) -> f32 {
     let t = ((distance - near) / (far - near).max(1.0)).clamp(0.0, 1.0);
@@ -162,5 +224,23 @@ mod tests {
         assert!((share(1_000.0, 5_000.0, 1.0, 2_000.0) - 0.25).abs() < 1e-6);
         assert_eq!(share(350.0, 15_000.0, 0.21, 100.0), 0.0);
         assert_eq!(share(0.0, 100.0, 0.5, 1e6), 1.0);
+    }
+
+    /// #5330: indoors the stored fog power does not shape the curve. A made-up interior of
+    /// the kind seen (fog 0..2,000, power 0.5): a wall 200 units away takes a tenth of the fog
+    /// colour, not a third; powers above 1 are a straight line too.
+    /// Contested rule, docs/handoff/contested-rules.md (#7902): change it only with newer evidence there.
+    /// contested-rule: interior-fog-power [observed: #5330, NVForever's Calvert Mansion against a tester's account of the original] [hypothesis: a straight line indoors; the power curve was fitted outdoors only]
+    #[test]
+    fn interior_fog_is_a_straight_line_whatever_the_stored_power() {
+        for stored in [0.5, 0.6, 1.0, 1.5, 2.0, 0.0, -1.0] {
+            assert_eq!(interior_power(stored), 1.0, "stored power {stored}");
+        }
+        let room = |d: f32| share(0.0, 2_000.0, interior_power(0.5), d);
+        assert!((room(200.0) - 0.1).abs() < 1e-6);
+        assert!((room(1_000.0) - 0.5).abs() < 1e-6);
+        assert_eq!(room(2_000.0), 1.0);
+        // The curve as it was drawn before: about a third of the fog at 200 units.
+        assert!((share(0.0, 2_000.0, 0.5, 200.0) - 0.316).abs() < 0.001);
     }
 }

@@ -42,11 +42,12 @@ pub const DOCTORS_BAG: usize = 1;
 pub const RADAWAY: usize = 2;
 
 /// Why the CND page does not use a hint's item, or `None` when it does [design: owner's
-/// request 2026-10-23]: none carried; a Stimpak on the body at full health, or on a limb
+/// request 2026-10-23, #3431]: none carried; a Stimpak on the body at full health, or on a limb
 /// that is whole; a Stimpak on a limb in Hardcore mode, where it mends no limb
 /// [observed: FalloutNV.esm's help text, "In Hardcore Mode, a Doctor's Bag or an actual
-/// doctor is required"]; a Doctor's Bag when no limb is hurt. `hp` is current and whole,
-/// `limbs` each part's condition from 0 to 1 (as [`Snapshot::limbs`]).
+/// doctor is required"]; a Doctor's Bag on a limb that is whole, or on the body when no limb
+/// is hurt. `hp` is current and whole, `limbs` each part's condition from 0 to 1 (as
+/// [`Snapshot::limbs`]).
 pub fn refusal(hint: usize, limb: Option<usize>, count: i32, hp: (f64, f64), limbs: &[f64; 6], hardcore: bool) -> Option<String> {
     refusal_with(hint, limb, count, hp, limbs, hardcore, false)
 }
@@ -62,7 +63,8 @@ pub fn refusal_with(hint: usize, limb: Option<usize>, count: i32, hp: (f64, f64)
         (STIMPAK, Some(_)) if hardcore => Some("a Stimpak mends no limb in Hardcore mode".into()),
         (STIMPAK, Some(i)) if !at_full && limbs.get(i).is_none_or(|&c| c >= WHOLE) => Some(format!("the {} is not hurt", LIMB_NAMES.get(i).unwrap_or(&"limb"))),
         (STIMPAK, None) if !at_full && hp.0 >= hp.1 - 1e-6 => Some("health is full".into()),
-        (DOCTORS_BAG, _) if !at_full && limbs.iter().all(|&c| c >= WHOLE) => Some("no limb is hurt".into()),
+        (DOCTORS_BAG, Some(i)) if !at_full && limbs.get(i).is_none_or(|&c| c >= WHOLE) => Some(format!("the {} is not hurt", LIMB_NAMES.get(i).unwrap_or(&"limb"))),
+        (DOCTORS_BAG, None) if !at_full && limbs.iter().all(|&c| c >= WHOLE) => Some("no limb is hurt".into()),
         (STIMPAK | DOCTORS_BAG, _) => None,
         _ => Some("not used from the STATS page".into()),
     }
@@ -83,14 +85,17 @@ pub use fnv_game::item_text::{avif_form, changes_text, whole, Change};
 
 // The karma's alignment, the titles and their columns live with the rules
 // (`fnv_game::karma_titles`), which GetPlayerKarmaTitle reads too.
-pub use fnv_game::karma_titles::{karma_alignment, karma_column, karma_title, KARMA_TITLES};
+pub use fnv_game::karma_titles::{karma_alignment, karma_column, karma_title, karma_title_setting, karma_title_with_ttw, TtwKarmaTitles};
 
-/// The setting alone, without the table, for a view drawn from the menu's file. Unlike [`karma_title`] it also finds the two-digit names.
-pub fn karma_title_setting(level: i64, alignment: &str, setting: impl Fn(&str) -> Option<String>) -> Option<String> {
-    let level = level.clamp(1, 30) as usize;
-    // FalloutNV.esm spells levels below 10 with two digits (`sKarmicTitleNeutral01`) [documented: `fnvtool esm inventory`].
-    let column = ["Good", "Neutral", "Evil"][karma_column(alignment)];
-    [format!("sKarmicTitle{column}{level:02}"), format!("sKarmicTitle{column}{level}")].iter().find_map(|name| setting(name).filter(|s| !s.is_empty()))
+/// [`karma_title_setting`] with optional `Data\NVSE\Plugins\TTW.ini` `[Karma Titles]`
+/// overrides checked first (the INI file belongs to the player's installed data, not a
+/// repo fallback table). When `ttw` is empty, behaves identically to
+/// [`karma_title_setting`].
+pub fn karma_title_setting_with_ttw(level: i64, alignment: &str, ttw: &TtwKarmaTitles, setting: impl Fn(&str) -> Option<String>) -> Option<String> {
+    if let Some(title) = ttw.resolve(level, alignment) {
+        return Some(title.to_string());
+    }
+    karma_title_setting(level, alignment, setting)
 }
 
 /// The title of a reputation from the levels (0–3) of fame and infamy
@@ -154,7 +159,7 @@ pub struct EffectLine {
 pub struct Standing {
     pub form: FormId,
     pub name: String,
-    pub title: &'static str,
+    pub title: String,
     pub fame: f64,
     pub infamy: f64,
     pub icon: Option<String>,
@@ -317,10 +322,14 @@ mod tests {
         // None carried; this CND refusal helper does not handle the RAD actions.
         assert_eq!(refusal(STIMPAK, None, 0, (10.0, 100.0), &arm, false).as_deref(), Some("none carried"));
         assert!(refusal(2, None, 5, (10.0, 100.0), &arm, false).is_some());
-        // Hardcore: a Stimpak on a limb is refused, on the body it is not.
+        // Hardcore: a Stimpak on a limb is refused, on the body it is not; a Doctor's Bag on
+        // a hurt limb is allowed and on a whole limb is refused (unless Aid at Full Health).
         assert_eq!(refusal(STIMPAK, Some(2), 3, (60.0, 100.0), &arm, true).as_deref(), Some("a Stimpak mends no limb in Hardcore mode"));
         assert_eq!(refusal(STIMPAK, None, 3, (60.0, 100.0), &arm, true), None);
         assert_eq!(refusal(DOCTORS_BAG, None, 1, (100.0, 100.0), &arm, true), None);
+        assert_eq!(refusal(DOCTORS_BAG, Some(2), 1, (100.0, 100.0), &arm, true), None);
+        assert_eq!(refusal(DOCTORS_BAG, Some(3), 1, (100.0, 100.0), &arm, true).as_deref(), Some("the right arm is not hurt"));
+        assert_eq!(refusal_with(DOCTORS_BAG, Some(3), 1, (100.0, 100.0), &arm, true, true), None);
         assert_eq!(hint_text("RadAway", 0), "RadAway");
     }
 
@@ -336,26 +345,26 @@ mod tests {
         assert_eq!(karma_alignment(0.0, -750.0, -250.0, 250.0, 750.0).0, "Neutral");
         assert_eq!(karma_alignment(250.0, -750.0, -250.0, 250.0, 750.0).0, "Good");
         assert_eq!(karma_alignment(-800.0, -750.0, -250.0, 250.0, 750.0), ("Very Evil", "karma_evil"));
-        // The plugins' setting wins; the owner's table fills the rest; 30 and over share.
+        // The plugins' setting wins; a level without one takes the nearest in its column;
+        // none at all, the alignment word; 30 and over share.
         let esm = |n: &str| (n == "sKarmicTitleEvil29").then(|| "Demon Spawn".to_string());
         assert_eq!(karma_title(29, "Very Evil", esm), "Demon Spawn");
-        assert_eq!(karma_title(29, "Neutral", esm), "Gray Stranger");
-        assert_eq!(karma_title(1, "Good", |_| None), "Samaritan");
-        assert_eq!(karma_title(45, "Evil", |_| None), "Devil");
-        assert_eq!(karma_title(7, "Neutral", |_| None), "Vagabond of the Wastes");
+        assert_eq!(karma_title(45, "Evil", esm), "Demon Spawn");
+        assert_eq!(karma_title(29, "Neutral", esm), "Neutral");
+        assert_eq!(karma_title(1, "Good", |_| None), "Good");
         assert_eq!(karma_title_setting(29, "Very Evil", esm).as_deref(), Some("Demon Spawn"));
         assert_eq!(karma_title_setting(29, "Neutral", esm), None);
         let padded = |n: &str| (n == "sKarmicTitleNeutral01").then(|| "From the plugin".to_string());
         assert_eq!(karma_title_setting(1, "Neutral", padded).as_deref(), Some("From the plugin"));
-        assert_ne!(karma_title(1, "Neutral", padded), "From the plugin", "the hand-built page keeps the table");
+        assert_eq!(karma_title(1, "Neutral", padded), "From the plugin");
         assert_eq!(reputation_title(0, 0), "Neutral");
-        assert_eq!(reputation_title(3, 0), "Idolized");
-        assert_eq!(reputation_title(1, 1), "Mixed");
+        assert_eq!(reputation_title(3, 0), "Celebrated");
+        assert_eq!(reputation_title(1, 1), "Uncertain");
     }
 
     #[test]
     fn every_list_knows_its_rows_by_what_they_stand_for() {
-        let s = Snapshot { standings: vec![Standing { form: FormId(9), name: "A".into(), title: "T", fame: 1.0, infamy: 0.0, icon: None }], ..Snapshot::default() };
+        let s = Snapshot { standings: vec![Standing { form: FormId(9), name: "A".into(), title: "T".into(), fame: 1.0, infamy: 0.0, icon: None }], ..Snapshot::default() };
         assert_eq!(s.rows(4, true)[0].key, RowKey::Rep(FormId(9)));
         assert_eq!(Row::default().key, RowKey::None);
     }

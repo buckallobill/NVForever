@@ -89,6 +89,10 @@ struct LightingInput {
     /// What we call `F_ab` they call `AB`.
     F_ab: vec2<f32>,
 
+    /// NVForever EON diffuse view-invariant precomputation: `(1 - E_spec(NdotV)) / max(1 - E_spec_avg, 1e-4)`
+    /// computed once per fragment before the light loops instead of 4x per light [design].
+    nvf_eon_o_over_avg: vec3<f32>,
+
     /// The strength of the clearcoat layer.
     @if(STANDARD_MATERIAL_CLEARCOAT)
     clearcoat_strength: f32,

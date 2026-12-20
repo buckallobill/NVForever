@@ -11,6 +11,9 @@ use rayon::prelude::*;
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
+use std::ops::Deref;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, RwLock};
 
 use crate::extract::{self, first, global, has_flag, int, local_fid, num, text, Decoded, Issues};
 use crate::form::FormId;
@@ -74,6 +77,11 @@ pub struct Item {
     /// playtest list 7, item 7].
     #[serde(skip)]
     pub money: Option<i32>,
+    /// An ingestible with Auto-Calculate on: what it is worth, its effect count, in place of
+    /// `value` (the record's Potion Value, 0 on those) [documented: GECK wiki Ingestible;
+    /// #5461]. [`Item::worth`] gives it first.
+    #[serde(skip)]
+    pub auto_worth: Option<i32>,
     pub weight: Option<f32>,
     /// ARMO BMDT biped flags: the body slots the item occupies when worn.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -192,6 +200,47 @@ pub struct Item {
     pub weapon_traits: Option<WeaponTraits>,
 }
 
+impl Item {
+    /// Construct a minimal runtime item (used by Code Mods 0.2 `content.define`).
+    pub fn minimal(kind: ItemKind, value: Option<i32>, weight: Option<f32>) -> Self {
+        Self {
+            kind,
+            value,
+            auto_worth: None,
+            money: None,
+            weight,
+            slots: None,
+            projectile: None,
+            health: None,
+            non_playable: false,
+            cant_drop: false,
+            armor_class: ArmorClass::Light,
+            power_armor: false,
+            armor_dr: None,
+            armor_dt: None,
+            weapon_damage: None,
+            weight_mods: [0.0; 3],
+            drawable: kind == ItemKind::Weapon,
+            not_for_npcs: false,
+            thrown: false,
+            quest_item: false,
+            icon: None,
+            placed_count: None,
+            teaches: None,
+            cant_be_taken: false,
+            modulates_voice: false,
+            weapon_traits: None,
+        }
+    }
+
+    /// Whether this weapon can hurt anything ([`weapon_can_hurt`]: damage or a
+    /// projectile); an item whose damage is unknown (`weapon_damage` `None`, as a Code
+    /// Mods weapon's [`Item::minimal`]) counts as one that can.
+    pub fn can_hurt(&self) -> bool {
+        self.weapon_damage.is_none_or(|d| weapon_can_hurt(d, self.projectile.is_some()))
+    }
+}
+
 /// A weapon's WEAP fields that its damage per second and its use by an actor depend on
 /// [documented: xEdit wbDefinitionsFNV.pas WEAP DNAM, NAM0].
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -227,10 +276,10 @@ impl Item {
     /// and non-playable biped items (armour) not in the player's either, while
     /// non-playable weapons and ammo are [documented: GECK wiki "Unplayable Items"]. Other
     /// kinds never carry the flag in the records; set on one, it hides it everywhere.
-    /// What the item is worth in caps: its Value, or a note's or coin's
-    /// [`Item::money`].
+    /// What the item is worth in caps: an auto-calculated ingestible's
+    /// [`Item::auto_worth`], its Value, or a note's or coin's [`Item::money`].
     pub fn worth(&self) -> Option<i32> {
-        self.value.or(self.money)
+        self.auto_worth.or(self.value).or(self.money)
     }
 
     pub fn listed(&self, players: bool) -> bool {
@@ -343,9 +392,9 @@ pub enum BaseData {
     Furniture,
     Actor(ActorBase),
     LeveledItem(LeveledList),
-    /// PROJ, the base of a placed explosive (PGRE). `item` is the weapon that fires
-    /// this projectile, when exactly one does (what disarming yields).
-    /// `item`: the weapon that fires it, the loose item a disarmed one becomes; linked
+    /// PROJ, the base of a placed explosive (PGRE).
+    /// `item`: the loose item a disarmed one becomes (its Default Weapon Source, else a
+    /// weapon that fires it: `link_projectiles`); linked
     /// only when the PROJ's DATA flag "Can Be Disabled" is set (or it has no DATA)
     /// [documented: xEdit PROJ flags] (docs/spec-notes/object-fields.md §1).
     Projectile { item: Option<FormId>, can_be_disabled: bool },
@@ -384,6 +433,11 @@ pub(crate) fn ser_sig<S: serde::Serializer>(sig: &[u8; 4], s: S) -> Result<S::Ok
 /// Other record types the simulation reads: globals, game settings and encounter zones.
 pub const OTHER_SIGS: &[&[u8; 4]] = &[b"GLOB", b"GMST", b"ECZN"];
 
+/// Statics (STAT): only their editor ids are kept, in [`FormStore::edids`], so code can find
+/// a base-game static by name in the load order instead of by a FormID. Only the EDID
+/// subrecord is read (not the whole record), so the start pays little for it.
+const NAMED_SIGS: &[&[u8; 4]] = &[b"STAT"];
+
 /// An encounter zone (ECZN DATA) [documented: xEdit wbDefinitionsFNV.pas ECZN; GECK wiki
 /// GetZoneFlag bits]: docs/spec-notes/encounter-zones.md §1.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
@@ -403,6 +457,102 @@ pub const BASE_SIGS: &[&[u8; 4]] = &[
     b"CMNY", b"CONT", b"DOOR", b"ACTI", b"TACT", b"FURN", b"NPC_", b"CREA", b"LVLI", b"PROJ", b"TERM",
 ];
 
+/// Interior-mutable runtime overlay for Code Mods 0.2 `content.define`:
+/// holds runtime-defined `BaseForm`s, layered form patches, signatures,
+/// Editor IDs, and additive leveled-item injections with zero overhead when empty.
+/// Safe handle to a [`BaseForm`] borrowed either from the static load-order table
+/// (zero allocation) or from a reference-counted runtime overlay entry.
+#[derive(Clone, Debug)]
+pub enum FormRef<'a> {
+    Static(&'a BaseForm),
+    Runtime(Arc<BaseForm>),
+}
+
+impl Deref for FormRef<'_> {
+    type Target = BaseForm;
+
+    #[inline]
+    fn deref(&self) -> &BaseForm {
+        match self {
+            FormRef::Static(b) => b,
+            FormRef::Runtime(arc) => arc,
+        }
+    }
+}
+
+impl AsRef<BaseForm> for FormRef<'_> {
+    #[inline]
+    fn as_ref(&self) -> &BaseForm {
+        self
+    }
+}
+
+/// Safe handle to an [`Item`] borrowed either from the static load-order table
+/// or from a reference-counted runtime overlay entry.
+#[derive(Clone, Debug)]
+pub enum ItemRef<'a> {
+    Static(&'a Item),
+    Runtime(Arc<BaseForm>),
+}
+
+impl Deref for ItemRef<'_> {
+    type Target = Item;
+
+    #[inline]
+    fn deref(&self) -> &Item {
+        match self {
+            ItemRef::Static(i) => i,
+            ItemRef::Runtime(arc) => match &arc.data {
+                BaseData::Item(i) => i,
+                _ => unreachable!("ItemRef::Runtime always wraps BaseData::Item"),
+            },
+        }
+    }
+}
+
+impl AsRef<Item> for ItemRef<'_> {
+    #[inline]
+    fn as_ref(&self) -> &Item {
+        self
+    }
+}
+
+/// Safe handle to carried-item entries borrowed either from the static load-order
+/// table or from a reference-counted runtime overlay entry.
+#[derive(Clone, Debug)]
+pub enum EntriesRef<'a> {
+    Static(&'a [Entry]),
+    Runtime(Arc<BaseForm>),
+}
+
+impl Deref for EntriesRef<'_> {
+    type Target = [Entry];
+
+    #[inline]
+    fn deref(&self) -> &[Entry] {
+        match self {
+            EntriesRef::Static(entries) => entries,
+            EntriesRef::Runtime(arc) => match &arc.data {
+                BaseData::Container(c) => &c.entries,
+                BaseData::Actor(a) => &a.entries,
+                _ => unreachable!("EntriesRef::Runtime always wraps Container or Actor"),
+            },
+        }
+    }
+}
+
+#[derive(Default)]
+struct RuntimeFormOverlay {
+    /// Reference-counted active runtime or layered-patched `BaseForm`s.
+    /// Replacing or removing an entry drops only the overlay's `Arc`, so any
+    /// caller holding a `FormRef`/`ItemRef`/`EntriesRef` stays memory-safe.
+    bases: HashMap<FormId, Arc<BaseForm>>,
+    sigs: HashMap<FormId, [u8; 4]>,
+    edids: HashMap<String, FormId>,
+    /// Additive leveled-item injections keyed by `(list_id -> [(handle_token, entry)])`.
+    leveled_injections: HashMap<FormId, Vec<(u64, LeveledEntry)>>,
+}
+
 #[derive(Default)]
 pub struct FormStore {
     pub bases: BTreeMap<FormId, BaseForm>,
@@ -419,12 +569,16 @@ pub struct FormStore {
     /// Encounter zones (ECZN) by FormID.
     pub zones: HashMap<FormId, ZoneDef>,
     pub issues: Issues,
+    /// Fast-path guard: `false` when no Code Mods 0.2 runtime forms/patches/injections exist.
+    has_runtime_overlay: AtomicBool,
+    runtime_overlay: RwLock<RuntimeFormOverlay>,
 }
 
 impl FormStore {
     pub fn build(lo: &LoadOrder, schema: &Schema) -> FormStore {
         let mut store = FormStore::default();
         let mut wanted: Vec<(FormId, usize, &Record)> = Vec::new();
+        let mut named: Vec<(FormId, &Record)> = Vec::new();
         for (&g, defs) in &lo.index {
             let Some(d) = defs.last() else { continue };
             let r = lo.records[d.plugin as usize][d.ordinal as usize];
@@ -436,11 +590,20 @@ impl FormStore {
                 continue;
             }
             store.sigs.insert(FormId(g), r.header.sig);
-            if BASE_SIGS.contains(&&r.header.sig) || OTHER_SIGS.contains(&&r.header.sig) {
+            if NAMED_SIGS.contains(&&r.header.sig) {
+                named.push((FormId(g), r));
+            } else if BASE_SIGS.contains(&&r.header.sig) || OTHER_SIGS.contains(&&r.header.sig) {
                 wanted.push((FormId(g), d.plugin as usize, r));
             }
         }
         wanted.sort_by_key(|w| w.0);
+        named.sort_by_key(|w| w.0);
+        let names: Vec<(FormId, Option<String>)> = named.par_iter().map(|&(id, r)| (id, record_edid(r))).collect();
+        for (id, e) in names {
+            if let Some(e) = e {
+                store.edids.insert(e.to_ascii_lowercase(), id);
+            }
+        }
         let loaded: Vec<(FormId, Loaded, Issues)> = wanted
             .par_iter()
             .map(|&(id, pi, r)| {
@@ -484,14 +647,27 @@ impl FormStore {
         store
     }
 
-    pub fn get(&self, id: FormId) -> Option<&BaseForm> {
-        self.bases.get(&id)
+    pub fn get(&self, id: FormId) -> Option<FormRef<'_>> {
+        if self.has_runtime_overlay.load(Ordering::Acquire) {
+            if let Ok(ov) = self.runtime_overlay.read() {
+                if let Some(b) = ov.bases.get(&id) {
+                    return Some(FormRef::Runtime(Arc::clone(b)));
+                }
+            }
+        }
+        self.bases.get(&id).map(FormRef::Static)
     }
 
-    pub fn item(&self, id: FormId) -> Option<&Item> {
-        match &self.bases.get(&id)?.data {
-            BaseData::Item(i) => Some(i),
-            _ => None,
+    pub fn item(&self, id: FormId) -> Option<ItemRef<'_>> {
+        match self.get(id)? {
+            FormRef::Static(b) => match &b.data {
+                BaseData::Item(i) => Some(ItemRef::Static(i)),
+                _ => None,
+            },
+            FormRef::Runtime(arc) => match &arc.data {
+                BaseData::Item(_) => Some(ItemRef::Runtime(arc)),
+                _ => None,
+            },
         }
     }
 
@@ -503,7 +679,8 @@ impl FormStore {
     /// 9 and 49 without), by ShowOff's GetCalculatedItemValue, the value its page says
     /// the screen shows; docs/spec-notes/weapon-mods.md §6, issue #982].
     pub fn mods_value(&self, weapon: FormId, mods: u8) -> i32 {
-        let Some(t) = self.item(weapon).and_then(|i| i.weapon_traits.as_ref()) else { return 0 };
+        let Some(item) = self.item(weapon) else { return 0 };
+        let Some(t) = item.weapon_traits.as_ref() else { return 0 };
         t.mods
             .iter()
             .enumerate()
@@ -532,21 +709,66 @@ impl FormStore {
     }
 
     /// Carried-item entries of a container or actor base.
-    pub fn entries(&self, id: FormId) -> Option<&[Entry]> {
-        match &self.bases.get(&id)?.data {
-            BaseData::Container(c) => Some(&c.entries),
-            BaseData::Actor(a) => Some(&a.entries),
-            _ => None,
+    pub fn entries(&self, id: FormId) -> Option<EntriesRef<'_>> {
+        match self.get(id)? {
+            FormRef::Static(b) => match &b.data {
+                BaseData::Container(c) => Some(EntriesRef::Static(&c.entries)),
+                BaseData::Actor(a) => Some(EntriesRef::Static(&a.entries)),
+                _ => None,
+            },
+            FormRef::Runtime(arc) => match &arc.data {
+                BaseData::Container(_) | BaseData::Actor(_) => Some(EntriesRef::Runtime(arc)),
+                _ => None,
+            },
         }
     }
 
     pub fn by_edid(&self, edid: &str) -> Option<FormId> {
-        self.edids.get(&edid.to_ascii_lowercase()).copied()
+        let lower = edid.to_ascii_lowercase();
+        if self.has_runtime_overlay.load(Ordering::Relaxed) {
+            if let Ok(ov) = self.runtime_overlay.read() {
+                if let Some(&id) = ov.edids.get(&lower) {
+                    return Some(id);
+                }
+            }
+        }
+        self.edids.get(&lower).copied()
     }
 
     /// A numeric game setting by Editor ID.
     pub fn setting_f32(&self, edid: &str) -> Option<f32> {
         self.settings.get(&edid.to_ascii_lowercase())?.as_f32()
+    }
+
+    /// Override an existing load-order or built-in engine-default game setting's value
+    /// when `edid` exists in `self.settings` (or [`crate::settings::builtin_default`])
+    /// and `value` matches its kind (`Float`, `Int`, or `Str`). Unknown keys and kind
+    /// mismatches are ignored and return `false` [design].
+    pub fn apply_setting_override(&mut self, edid: &str, value: Setting) -> bool {
+        let k = edid.to_ascii_lowercase();
+        let kind_matches = |existing: &Setting, next: &Setting| {
+            matches!(
+                (existing, next),
+                (Setting::Float(_), Setting::Float(_))
+                    | (Setting::Int(_), Setting::Int(_))
+                    | (Setting::Str(_), Setting::Str(_))
+            )
+        };
+        if let Some(slot) = self.settings.get_mut(&k) {
+            if !kind_matches(slot, &value) {
+                return false;
+            }
+            *slot = value;
+            return true;
+        }
+        let Some(default) = crate::settings::builtin_default(&k) else {
+            return false;
+        };
+        if !kind_matches(default, &value) {
+            return false;
+        }
+        self.settings.insert(k, value);
+        true
     }
 
     /// A global's authored value by Editor ID.
@@ -556,28 +778,132 @@ impl FormStore {
     }
 
     pub fn sig(&self, id: FormId) -> Option<[u8; 4]> {
+        if self.has_runtime_overlay.load(Ordering::Relaxed) {
+            if let Ok(ov) = self.runtime_overlay.read() {
+                if let Some(&s) = ov.sigs.get(&id) {
+                    return Some(s);
+                }
+            }
+        }
         self.sigs.get(&id).copied()
+    }
+
+    /// Register or update a runtime-defined or layered-patched `BaseForm` in the overlay.
+    pub fn upsert_runtime_base(&self, form: BaseForm) {
+        let id = form.id;
+        let sig = form.sig;
+        let edid = form.edid.as_ref().map(|e| e.to_ascii_lowercase());
+        if let Ok(mut ov) = self.runtime_overlay.write() {
+            if ov.bases.get(&id).is_some_and(|cur| cur.as_ref() == &form) {
+                return;
+            }
+            ov.bases.insert(id, Arc::new(form));
+            ov.sigs.insert(id, sig);
+            if let Some(e) = edid {
+                ov.edids.insert(e, id);
+            }
+            self.has_runtime_overlay.store(true, Ordering::Release);
+        }
+    }
+
+    /// Remove a runtime-defined or layered-patched form from the overlay, immediately
+    /// reverting to the untouched vanilla base (if any).
+    pub fn remove_runtime_base(&self, id: FormId) {
+        if let Ok(mut ov) = self.runtime_overlay.write() {
+            ov.bases.remove(&id);
+            ov.sigs.remove(&id);
+            ov.edids.retain(|_, v| *v != id);
+            let active = !ov.bases.is_empty()
+                || !ov.sigs.is_empty()
+                || !ov.leveled_injections.is_empty();
+            self.has_runtime_overlay.store(active, Ordering::Release);
+        }
+    }
+
+    /// Register an additive leveled-item injection tagged with its owning handle token.
+    pub fn add_runtime_leveled_item(&self, list_id: FormId, token: u64, entry: LeveledEntry) {
+        if let Ok(mut ov) = self.runtime_overlay.write() {
+            ov.leveled_injections
+                .entry(list_id)
+                .or_default()
+                .push((token, entry));
+            self.has_runtime_overlay.store(true, Ordering::Release);
+        }
+    }
+
+    /// Remove an additive leveled-item injection by its owning handle token.
+    pub fn remove_runtime_leveled_item(&self, token: u64) {
+        if let Ok(mut ov) = self.runtime_overlay.write() {
+            for entries in ov.leveled_injections.values_mut() {
+                entries.retain(|(t, _)| *t != token);
+            }
+            ov.leveled_injections.retain(|_, entries| !entries.is_empty());
+            let active = !ov.bases.is_empty()
+                || !ov.sigs.is_empty()
+                || !ov.leveled_injections.is_empty();
+            self.has_runtime_overlay.store(active, Ordering::Release);
+        }
+    }
+
+    /// Return any active runtime leveled-item injections for `list_id`.
+    pub fn runtime_leveled_entries(&self, list_id: FormId) -> Vec<LeveledEntry> {
+        if !self.has_runtime_overlay.load(Ordering::Relaxed) {
+            return Vec::new();
+        }
+        self.runtime_overlay
+            .read()
+            .ok()
+            .and_then(|ov| ov.leveled_injections.get(&list_id).map(|v| v.iter().map(|(_, e)| *e).collect()))
+            .unwrap_or_default()
     }
 }
 
-/// Give every PROJ base the weapon that fires it, when exactly one weapon does.
+/// The weapon a placed projectile of `proj` turns into when disarmed, when its PROJ names
+/// no Default Weapon Source that is a weapon ([`link_projectiles`]), among the weapons
+/// that fire it: the one weapon; of several, the one from the projectile's own plugin;
+/// with none or several from there, the lowest load-order FormID of those (the earliest
+/// plugin's) [our choice, #5625: under TTW, FalloutNV.esm's frag mine, Fallout3.esm's
+/// `MQ04Mine` and Anchorage.esm's `DLC02WeapMineFrag`, all "Frag Mine", fire
+/// FalloutNV.esm's `MineFragProjectile`, and linking none left 637 placed mines with no
+/// prompt].
+pub fn disarmed_weapon(proj: FormId, weapons: &[FormId]) -> Option<FormId> {
+    let own: Vec<FormId> = weapons.iter().copied().filter(|w| w.plugin_index() == proj.plugin_index()).collect();
+    match own.as_slice() {
+        [w] => Some(*w),
+        [] => weapons.iter().copied().min(),
+        several => several.iter().copied().min(),
+    }
+}
+
+/// Give every PROJ base that can be disarmed the weapon it turns into: its DATA's Default
+/// Weapon Source when that is a weapon ("Projectile references store whichever weapon
+/// they fired from/as, and if they can be picked up ... they will be added to inventory
+/// as that weapon" [documented: GECK wiki Projectile, combat-rules.md §11]; FalloutNV.esm
+/// names 0x0000433C on MineFragProjectile and the C-4 weapon on the Hoover Dam charges
+/// [observed]), else [`disarmed_weapon`] of the weapons that fire it.
 fn link_projectiles(mut loaded: Vec<(FormId, Loaded, Issues)>) -> Vec<(FormId, Loaded, Issues)> {
     let mut firing: HashMap<FormId, Vec<FormId>> = HashMap::new();
+    let mut weapons: std::collections::HashSet<FormId> = std::collections::HashSet::new();
     for (id, l, _) in &loaded {
         if let Loaded::Base(b) = l {
-            if let BaseData::Item(Item { kind: ItemKind::Weapon, projectile: Some(p), .. }) = &b.data {
-                firing.entry(*p).or_default().push(*id);
+            if let BaseData::Item(Item { kind: ItemKind::Weapon, projectile, .. }) = &b.data {
+                weapons.insert(*id);
+                if let Some(p) = projectile {
+                    firing.entry(*p).or_default().push(*id);
+                }
             }
         }
     }
     for (_, l, issues) in &mut loaded {
         if let Loaded::Base(b) = l {
             if let BaseData::Projectile { item, can_be_disabled } = &mut b.data {
-                match firing.get(&b.id).map(Vec::as_slice) {
-                    Some([w]) if *can_be_disabled => *item = Some(*w),
-                    Some([_]) => {}
-                    Some(ws) => issues.note("PROJ fired by several weapons", || format!("{} {:?}", b.id, ws)),
-                    None => {}
+                let source = item.take().filter(|w| weapons.contains(w));
+                let ws = firing.get(&b.id).map(Vec::as_slice).unwrap_or_default();
+                if ws.len() > 1 && source.is_none() {
+                    issues.note("PROJ fired by several weapons, no Default Weapon Source", || format!("{} {:?}", b.id, ws));
+                }
+                if *can_be_disabled {
+                    *item = source.or_else(|| disarmed_weapon(b.id, ws));
                 }
             }
         }
@@ -591,6 +917,18 @@ enum Loaded {
     Setting(String, Setting),
     Zone(Option<String>, ZoneDef),
     Skip,
+}
+
+/// A record's editor id, read from its EDID subrecord alone.
+fn record_edid(r: &Record) -> Option<String> {
+    let mut edid = None;
+    // A record that does not parse has none; `FormStore::build` reports the base forms it cannot read.
+    let _ = r.visit_subrecords(|sig, data| {
+        if sig == b"EDID" && edid.is_none() {
+            edid = Some(fnv_util::text::decode_z(data));
+        }
+    });
+    edid
 }
 
 fn load_one(lo: &LoadOrder, schema: &Schema, id: FormId, pi: usize, r: &Record, issues: &mut Issues) -> Loaded {
@@ -615,6 +953,7 @@ fn load_one(lo: &LoadOrder, schema: &Schema, id: FormId, pi: usize, r: &Record, 
                         kind,
                         value: None,
                         money: None,
+                        auto_worth: None,
                         weight: None,
                         slots: None,
                         projectile: None,
@@ -766,7 +1105,15 @@ fn load_one(lo: &LoadOrder, schema: &Schema, id: FormId, pi: usize, r: &Record, 
             b"FURN" => BaseData::Furniture,
             b"LVLI" => BaseData::LeveledItem(leveled(lo, pi, id, &d, issues)),
             b"PROJ" => BaseData::Projectile {
-                item: None,
+                // Its Default Weapon Source, for now: `link_projectiles` keeps it when it is a weapon.
+                item: match first(&d, b"DATA").and_then(|v| v.get("default_weapon_source")).and_then(local_fid).map(|l| global(lo, pi, l)) {
+                    Some(Ok(g)) => g,
+                    Some(Err(l)) => {
+                        issues.note("FormID outside master list", || format!("{id} PROJ default weapon source 0x{l:08X}"));
+                        None
+                    }
+                    None => None,
+                },
                 can_be_disabled: first(&d, b"DATA").and_then(|v| v.get("flags")).is_none_or(|f| has_flag(f, "Can Be Disabled")),
             },
             _ => return Loaded::Skip,
@@ -786,6 +1133,24 @@ fn quest_flag(schema: &Schema, r: &Record) -> bool {
 /// Item types whose records have both a value and a weight field [documented: xEdit].
 fn kind_has_value_weight(kind: ItemKind) -> bool {
     !matches!(kind, ItemKind::Note | ItemKind::CasinoChip | ItemKind::CaravanMoney | ItemKind::CaravanCard)
+}
+
+/// The `ENIT` flag the editor's Auto-Calculate box leaves clear (xEdit names bit 0 "No
+/// Auto-Calc (Unused)") [documented: xEdit ALCH; observed: FalloutNV.esm with `fnvtool esm decode
+/// --schema schemas/fnv`, every ALCH with a price has it set, the nine without it have value 0;
+/// the original's value for them is the effect count, o41a_aid_value_5461, #5461].
+const AID_NO_AUTO_CALC: &str = "No Auto-Calc (Unused)";
+
+/// What an ingestible with Auto-Calculate on (the "No Auto-Calc" flag clear) is worth: the
+/// number of its effects, in place of its Potion Value (docs/spec-notes/aid-items.md §1)
+/// [documented: GECK wiki Ingestible, "the cost will be equal to the number of effects the
+/// Ingestible has, instead of the Potion Value field"]. `None` for one priced by its Potion
+/// Value. Sunset Sarsaparilla is one: the original gives it 3, its effect count
+/// [observed: o41a_aid_value_5461, #5461].
+fn aid_auto_worth(d: &[Decoded]) -> Option<i32> {
+    let enit = first(d, b"ENIT")?;
+    let auto = enit.get("flags").is_some_and(|f| !has_flag(f, AID_NO_AUTO_CALC));
+    auto.then(|| d.iter().filter(|x| &x.sig == b"EFID").count() as i32)
 }
 
 fn item(kind: ItemKind, d: &[Decoded]) -> Option<Item> {
@@ -881,6 +1246,10 @@ fn item(kind: ItemKind, d: &[Decoded]) -> Option<Item> {
             ItemKind::CaravanMoney => data.and_then(Value::as_i64).map(|v| v as i32),
             _ => None,
         },
+        auto_worth: match kind {
+            ItemKind::Aid => aid_auto_worth(d),
+            _ => None,
+        },
         weight: weight.map(|w| w as f32).filter(|w| w.is_finite()),
         slots: slots.map(|s| s as u32),
         // File-local here; made global by the caller.
@@ -950,6 +1319,20 @@ pub const THROWN_ANIM_TYPES: [&str; 4] = ["Grenade Throw (1 Hand)", "Thrown (1 H
 pub fn weapon_choice_damage(base: f32, explosion: f32, anim_type: Option<&str>, skill: Option<&str>) -> f32 {
     let thrown = anim_type.is_some_and(|a| THROWN_ANIM_TYPES.contains(&a));
     base + if thrown || skill == Some(EXPLOSIVES_SKILL) { 0.0 } else { explosion }
+}
+
+/// Whether a weapon can hurt anything: some base damage (WEAP DATA "Base Damage", or the
+/// choice damage of [`weapon_choice_damage`], which only adds to it) or a projectile (WEAP
+/// DNAM "Projectile"). No actor's own weapon choice takes one that cannot, so an actor
+/// carrying nothing else fights unarmed (issue #7803; docs/spec-notes/actors.md §9.3).
+/// The binoculars are such a weapon: base damage 0, no projectile [observed:
+/// fnvtool esm decode, FalloutNV.esm WEAP 0x000E6346 `WeapNVBinoculars`]. A weapon
+/// whose damage is all in what it fires (base 0, a projectile that explodes) is kept
+/// [hypothesis: the projectile is the only other way the record gives a weapon damage
+/// that the choice reads; that the original passes over a weapon that does no damage
+/// and fires nothing is the issue's hypothesis too].
+pub fn weapon_can_hurt(damage: f32, has_projectile: bool) -> bool {
+    damage > 0.0 || has_projectile
 }
 
 /// WEAP DNAM "Skill" of grenade rifles, launchers and other explosive weapons, as the
@@ -1126,4 +1509,52 @@ fn leveled(lo: &LoadOrder, pi: usize, id: FormId, d: &[Decoded], issues: &mut Is
         }
     }
     out
+}
+
+#[cfg(test)]
+mod aid_value_tests {
+    use super::*;
+    use fnv_esm::decode::SubStatus;
+    use serde_json::json;
+
+    fn sub(sig: &[u8; 4], value: Value) -> Decoded {
+        Decoded { sig: *sig, status: SubStatus::Ok, value: Some(value) }
+    }
+
+    fn enit(value: i64, set: &[&str]) -> Decoded {
+        sub(b"ENIT", json!({ "value": value, "flags": { "value": 0, "set": set } }))
+    }
+
+    #[test]
+    fn an_auto_calculated_ingestible_is_worth_its_effect_count() {
+        // Sunset Sarsaparilla's shape: value 0, "No Auto-Calc" clear, three effects (#5461).
+        let effects = || ["0x000F04AB", "0x0000014E", "0x00162BCB"].map(|e| sub(b"EFID", json!(e)));
+        let with = |first: Decoded| std::iter::once(first).chain(effects()).collect::<Vec<Decoded>>();
+        let auto = item(ItemKind::Aid, &with(enit(0, &[]))).unwrap();
+        assert_eq!((auto.value, auto.auto_worth, auto.worth()), (Some(0), Some(3), Some(3)), "the record's value is kept as it is");
+        // A priced one (a Stimpak's shape): the Potion Value, whatever its effects.
+        let priced = item(ItemKind::Aid, &with(enit(75, &[AID_NO_AUTO_CALC, "Medicine"]))).unwrap();
+        assert_eq!((priced.value, priced.auto_worth, priced.worth()), (Some(75), None, Some(75)));
+        // No ENIT: nothing auto-calculated.
+        assert_eq!(aid_auto_worth(&effects()), None);
+    }
+}
+
+#[cfg(test)]
+mod disarm_tests {
+    use super::*;
+
+    #[test]
+    fn a_projectile_fired_by_several_weapons_disarms_into_its_own_plugins() {
+        // #5625, TTW: MineFragProjectile (FalloutNV.esm) fired by three frag mines.
+        let proj = FormId(0x0000_43FA);
+        let (nv, fo3, anchorage) = (FormId(0x0000_433C), FormId(0x0302_8172), FormId(0x0A00_3F45));
+        assert_eq!(disarmed_weapon(proj, &[fo3, anchorage, nv]), Some(nv));
+        assert_eq!(disarmed_weapon(proj, &[nv]), Some(nv));
+        // None from the projectile's plugin: the earliest plugin's.
+        assert_eq!(disarmed_weapon(FormId(0x0500_0010), &[anchorage, fo3]), Some(fo3));
+        // Several from there: the lowest FormID.
+        assert_eq!(disarmed_weapon(proj, &[FormId(0x0000_5000), nv, fo3]), Some(nv));
+        assert_eq!(disarmed_weapon(proj, &[]), None);
+    }
 }

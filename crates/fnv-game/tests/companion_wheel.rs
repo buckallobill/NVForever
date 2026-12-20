@@ -18,12 +18,15 @@ use serde_json::Value as Json;
 
 const QUEST: u32 = 0x900;
 const NPC: u32 = 0x920;
+const ROBOT_CREA: u32 = 0x921;
 const SCRIPT: u32 = 0x930;
 const STIMPAK: u32 = 0x940;
+const SCRAP_METAL: u32 = 0x941;
 const FOLLOW: u32 = 0x950;
 const CELL: u32 = 0x200;
 const REF: u32 = 0x320;
 const OTHER_REF: u32 = 0x321;
+const ROBOT_REF: u32 = 0x322;
 
 /// The companion script's variables, as the shipped companions name them.
 const WAITING: u16 = 1;
@@ -104,6 +107,10 @@ fn plugin_bytes() -> Vec<u8> {
     let player = record(b"NPC_", 0, 0x7, &[sub(b"EDID", z("Player")), sub(b"DATA", [100i32.to_le_bytes().to_vec(), vec![5; 7]].concat())]);
     let enit = [u32s(&[1]), vec![4, 0, 0, 0], u32s(&[0]), f32b(0.0), u32s(&[0])].concat();
     let stim = record(b"ALCH", 0, STIMPAK, &[sub(b"EDID", z("Stimpak")), sub(b"ETYP", 11i32.to_le_bytes().to_vec()), sub(b"DATA", f32b(0.0)), sub(b"ENIT", enit)]);
+    let scrap = record(b"MISC", 0, SCRAP_METAL, &[sub(b"EDID", z("SpareParts")), sub(b"DATA", [1i32.to_le_bytes().to_vec(), f32b(1.0)].concat())]);
+    // Robot creature (creature_type = 6, Robot) with 100 base health (DATA bytes 4..8 = health: u32 in FNV CREA).
+    let crea_data = [vec![6u8, 0, 0, 0], 100u32.to_le_bytes().to_vec(), vec![0; 9]].concat();
+    let robot = record(b"CREA", 0, ROBOT_CREA, &[sub(b"EDID", z("EDE")), sub(b"DATA", crea_data)]);
     // A Follow package on the player (PTDT: a specific reference, the player).
     let pack = record(
         b"PACK",
@@ -137,14 +144,17 @@ fn plugin_bytes() -> Vec<u8> {
     }
     dial.extend(topic(STEALTHING, "FollowersStealthing", &line(0xB20, "Going quiet", vec![], vec![])));
     let placed = |id: u32, edid: &str| record(b"ACHR", 0, id, &[sub(b"EDID", z(edid)), sub(b"NAME", u32b(NPC)), sub(b"DATA", vec![0; 24])]);
+    let placed_robot = record(b"ACRE", 0, ROBOT_REF, &[sub(b"EDID", z("EDERef")), sub(b"NAME", u32b(ROBOT_CREA)), sub(b"DATA", vec![0; 24])]);
     let cell = record(b"CELL", 0, CELL, &[sub(b"EDID", z("WheelCell"))]);
-    let children = group(CELL.to_le_bytes(), 6, &group(CELL.to_le_bytes(), 9, &[placed(REF, "CompanionREF"), placed(OTHER_REF, "StrangerREF")].concat()));
+    let children = group(CELL.to_le_bytes(), 6, &group(CELL.to_le_bytes(), 9, &[placed(REF, "CompanionREF"), placed(OTHER_REF, "StrangerREF"), placed_robot].concat()));
     [
         tes4(),
         top(b"GMST", &gmst),
         top(b"SCPT", &scpt),
         top(b"NPC_", &[player, npc].concat()),
+        top(b"CREA", &robot),
         top(b"ALCH", &stim),
+        top(b"MISC", &scrap),
         top(b"PACK", &pack),
         top(b"QUST", &quest),
         top(b"DIAL", &dial),
@@ -228,7 +238,7 @@ fn wait_and_follow_say_the_followers_topics_and_their_results_set_waiting() {
     let f = fixture();
     let mut g = hired(&f);
     let b = button(&mut g, Command::StayFollow);
-    assert!(!b.alt && b.enabled && b.label == "Wait");
+    assert!(!b.alt && b.enabled && b.label == "Wait Here");
     let out = g.wheel_command(Command::StayFollow).unwrap();
     assert!(matches!(out, Outcome::Said { topic, .. } if topic == FormId(0xA01)), "{out:?}");
     // The begin script ran at once.
@@ -242,7 +252,7 @@ fn wait_and_follow_say_the_followers_topics_and_their_results_set_waiting() {
     assert!(matches!(out, Outcome::Said { topic, .. } if topic == FormId(0xA02)), "{out:?}");
     assert_eq!(var_of(&g, "Waiting"), 0.0);
     let b = button(&mut g, Command::StayFollow);
-    assert!(!b.alt && b.label == "Wait");
+    assert!(!b.alt && b.label == "Wait Here");
     assert!(g.line_goes_on_in_menu(companion()));
     assert!(g.speech[0].end_ran, "kept from running again at the line's end");
     frames(&mut g, 600);
@@ -275,7 +285,7 @@ fn talk_closes_the_wheel_and_inventory_asks_for_the_teammates_container() {
     let f = fixture();
     let mut g = hired(&f);
     let b = button(&mut g, Command::OpenInventory);
-    assert!(b.context.as_deref().is_some_and(|c| c == "WG 0/200"), "{b:?}");
+    assert!(b.context.as_deref().is_some_and(|c| c == "Wg 0/200"), "{b:?}");
     assert!(matches!(g.wheel_command(Command::OpenInventory).unwrap(), Outcome::Said { .. }));
     assert_eq!(g.teammate_containers, vec![companion()]);
     let out = g.wheel_command(Command::Talk).unwrap();
@@ -308,16 +318,56 @@ fn a_stimpak_is_used_on_a_hurt_companion() {
     let stim = FormId(STIMPAK);
     // Not hurt, no stimpak: the button cannot be used.
     assert!(!button(&mut g, Command::UseStimpak).enabled);
+    assert_eq!(g.wheel_unavailable_reason(Command::UseStimpak).as_deref(), Some("You have no stimpaks."));
     assert_eq!(g.wheel_command(Command::UseStimpak).unwrap(), Outcome::Refused);
     g.world.add_item(FormId::PLAYER_REF, stim, 2).unwrap();
     assert!(!button(&mut g, Command::UseStimpak).enabled, "at full health");
+    assert_eq!(g.wheel_unavailable_reason(Command::UseStimpak).as_deref(), Some("The companion is already at full health."));
     add_actor_value_damage(&mut g, companion(), HEALTH, 40.0);
     let b = button(&mut g, Command::UseStimpak);
     assert!(b.enabled, "{b:?}");
+    assert!(g.wheel_unavailable_reason(Command::UseStimpak).is_none());
     assert!(b.context.as_deref().is_some_and(|c| c.ends_with("Stimpak 2")), "{b:?}");
     let out = g.wheel_command(Command::UseStimpak).unwrap();
     assert!(matches!(out, Outcome::Stimpak { item, line: Some(l) } if item == stim && l == FormId(0xB0A)), "{out:?}");
     assert_eq!(g.world.item_count(FormId::PLAYER_REF, stim).unwrap(), 1);
+}
+
+#[test]
+fn robot_companion_scrap_heal_unavailable_reason_tracks_scrap_metal_not_stimpaks() {
+    let f = fixture();
+    let mut g = game(&f);
+    let stim = FormId(STIMPAK);
+    let scrap = FormId(SCRAP_METAL);
+    let ede = FormId(ROBOT_REF);
+    g.extra.entry(ede).or_default().teammate = true;
+    g.tweaks.robots_heal_with_scrap = true;
+    assert!(g.open_companion_wheel(ede));
+
+    // Case 1: Full health with Scrap Metal -> disabled with full-health reason.
+    g.world.add_item(FormId::PLAYER_REF, scrap, 2).unwrap();
+    let buttons = g.wheel_buttons(ede);
+    let stim_btn = buttons.iter().find(|b| b.command == Command::UseStimpak).unwrap();
+    assert!(!stim_btn.enabled, "full-health robot must have disabled heal button");
+    assert_eq!(g.wheel_unavailable_reason_for(ede, stim_btn).as_deref(), Some("The companion is already at full health."));
+    assert_eq!(g.wheel_unavailable_reason(Command::UseStimpak).as_deref(), Some("The companion is already at full health."));
+
+    // Case 2: Injured ED-E with Scrap Metal & NO Stimpaks -> enabled, NO unavailable reason.
+    add_actor_value_damage(&mut g, ede, HEALTH, 40.0);
+    let buttons = g.wheel_buttons(ede);
+    let stim_btn = buttons.iter().find(|b| b.command == Command::UseStimpak).unwrap();
+    assert!(stim_btn.enabled, "injured robot with scrap must have enabled heal button");
+    assert_eq!(g.wheel_unavailable_reason_for(ede, stim_btn), None);
+    assert_eq!(g.wheel_unavailable_reason(Command::UseStimpak), None);
+
+    // Case 3: Remove Scrap Metal and add Stimpaks -> disabled, reason names Scrap Metal (not Stimpaks).
+    g.world.remove_item(FormId::PLAYER_REF, scrap, 2).unwrap();
+    g.world.add_item(FormId::PLAYER_REF, stim, 3).unwrap();
+    let buttons = g.wheel_buttons(ede);
+    let stim_btn = buttons.iter().find(|b| b.command == Command::UseStimpak).unwrap();
+    assert!(!stim_btn.enabled, "robot without scrap must have disabled heal button even with stimpaks");
+    assert_eq!(g.wheel_unavailable_reason_for(ede, stim_btn).as_deref(), Some("You have no scrap metal."));
+    assert_eq!(g.wheel_unavailable_reason(Command::UseStimpak).as_deref(), Some("You have no scrap metal."));
 }
 
 #[test]
@@ -417,4 +467,127 @@ fn a_summoned_teammate_comes_to_the_players_side() {
     assert_eq!(got, vec![companion()]);
     let at = g.world.peek(companion()).unwrap().pos;
     assert!((at[0] - p[0]).hypot(at[1] - p[1]) < 400.0, "{at:?} beside {p:?}");
+}
+
+/// #3335: why an actor goes for the companion is named. A stranger with a grudge against
+/// the player attacks the player's teammate as it would the player, and the reason says so
+/// (the `alert:` log's `fights` line); with no grudge neither has a reason.
+#[test]
+fn the_reason_a_stranger_attacks_the_companion_names_the_player() {
+    use fnv_game::awareness::Hostile;
+    let f = fixture();
+    let mut g = game(&f);
+    let (c, other) = (companion(), FormId(OTHER_REF));
+    g.extra.entry(c).or_default().teammate = true;
+    assert_eq!(g.hostility_reason(other, c), None);
+    assert_eq!(g.hostility_reason(c, other), None);
+    assert!(g.hostility_text(other, c).is_none());
+    assert!(g.attacked_by(other, FormId::PLAYER_REF));
+    assert_eq!(g.hostility_reason(other, FormId::PLAYER_REF), Some(Hostile::Grudge));
+    assert_eq!(g.hostility_reason(other, c), Some(Hostile::AsAgainstThePlayer));
+    let text = g.hostility_text(other, c).unwrap();
+    assert!(text.contains("is the player's teammate, and it would attack the player: it holds a grudge against"), "{text}");
+    // The companion, aggressive, defends the player against it.
+    g.store(fnv_game::game::InstKey::Ref { reference: c }, Some(FormId(SCRIPT)), AGGRESSIVE, fnv_script::vm::Value::Num(1.0), "test", false);
+    assert_eq!(g.hostility_reason(c, other), Some(Hostile::DefendsThePlayer));
+    assert_eq!(g.would_attack(c, other), g.hostility_reason(c, other).is_some());
+}
+
+/// A guest's companion: hired by the host's script as a teammate, led by `GUEST`.
+const GUEST: u64 = 2;
+
+fn guests(f: &Fixture) -> Game<'_> {
+    let mut g = game(f);
+    g.extra.entry(companion()).or_default().teammate = true;
+    g.coop_party.claim(companion(), GUEST).unwrap();
+    g
+}
+
+#[test]
+fn a_companion_already_waiting_is_let_go_when_its_leader_is_back_though_the_session_ended_between() {
+    let f = fixture();
+    let mut g = guests(&f);
+    let stand = g.world.place(FormId::PLAYER_BASE, Some(FormId(CELL)), [0.0; 3], [0.0; 3], 1).unwrap();
+    let here = std::collections::BTreeMap::from([(GUEST, stand)]);
+    // The guest is there, then gone: the companion is put to wait by the roster.
+    g.time += 1.0;
+    g.coop_companions_tick(true, here.clone());
+    g.time += 1.0;
+    g.coop_companions_tick(true, Default::default());
+    assert_eq!(var_of(&g, "Waiting"), 1.0);
+    assert!(g.coop_party.links().all(|(_, l)| l.held), "the roster put it to wait");
+    // The session ends (or the host saves and loads) with the guest still away: the
+    // link is kept, `held` with it.
+    g.time += 1.0;
+    g.coop_companions_tick(false, Default::default());
+    g.time += 1.0;
+    g.coop_companions_tick(true, Default::default());
+    assert_eq!(var_of(&g, "Waiting"), 1.0, "still waiting");
+    assert!(g.coop_party.links().all(|(_, l)| l.held), "the first tick of the new session keeps what it held");
+    // The guest is back: the companion follows again.
+    g.time += 1.0;
+    g.coop_companions_tick(true, here);
+    assert_eq!(var_of(&g, "Waiting"), 0.0, "let go again: no Resume was lost");
+}
+
+#[test]
+fn a_companion_that_was_told_to_wait_stays_waiting_when_its_leader_comes_back() {
+    let f = fixture();
+    let mut g = guests(&f);
+    let stand = g.world.place(FormId::PLAYER_BASE, Some(FormId(CELL)), [0.0; 3], [0.0; 3], 1).unwrap();
+    g.set_ref_var_named(companion(), "Waiting", 1.0);
+    g.time += 1.0;
+    g.coop_companions_tick(true, Default::default());
+    assert!(g.coop_party.links().all(|(_, l)| !l.held), "it was waiting by its leader's word, not the roster's");
+    g.time += 1.0;
+    g.coop_companions_tick(true, std::collections::BTreeMap::from([(GUEST, stand)]));
+    assert_eq!(var_of(&g, "Waiting"), 1.0);
+}
+
+/// #7370: a teammate whose `Waiting` is set stays behind at a cell change whatever its
+/// package (od_03's Boone, on PATROL with `Waiting` 1, stayed inside), and so does one
+/// a script paused with Wait.
+#[test]
+fn a_waiting_teammate_stays_behind_on_any_package() {
+    let f = fixture();
+    let mut g = game(&f);
+    let c = companion();
+    g.extra.entry(c).or_default().teammate = true;
+    g.world.get(FormId::PLAYER_REF).unwrap().cell = Some(FormId(CELL));
+    g.world.get(c).unwrap().cell = Some(FormId(CELL));
+    g.set_ref_var_named(c, "Waiting", 1.0);
+    assert!(g.told_to_wait(c), "Waiting 1, no Guard package");
+    assert!(!g.bring_teammates(None).contains(&c));
+    g.set_ref_var_named(c, "Waiting", 0.0);
+    assert!(!g.told_to_wait(c));
+    assert!(g.bring_teammates(None).contains(&c), "Waiting 0: it comes along");
+    // Paused by Wait in its Follow package.
+    g.extra.entry(c).or_default().current_package = Some(FormId(FOLLOW));
+    g.extra.entry(c).or_default().waiting = Some(FormId(FOLLOW));
+    assert!(g.told_to_wait(c), "waits after Wait");
+    assert!(!g.bring_teammates(None).contains(&c));
+}
+
+#[test]
+fn the_hosts_cell_change_does_not_bring_a_companion_a_guest_leads() {
+    let f = fixture();
+    let mut g = game(&f);
+    g.extra.entry(companion()).or_default().teammate = true;
+    g.world.get(FormId::PLAYER_REF).unwrap().cell = Some(FormId(CELL));
+    g.world.get(companion()).unwrap().cell = Some(FormId(CELL));
+    assert!(g.bring_teammates(None).contains(&companion()), "the host's own teammate comes along");
+    g.coop_party.claim(companion(), GUEST).unwrap();
+    assert!(!g.bring_teammates(None).contains(&companion()), "the guest's does not");
+}
+
+#[test]
+fn the_host_neither_talks_to_nor_commands_a_companion_a_guest_leads() {
+    let f = fixture();
+    let mut g = guests(&f);
+    assert!(!g.has_companion_wheel(companion()), "no wheel for the host");
+    assert!(!g.open_companion_wheel(companion()));
+    assert!(g.start_dialogue(companion(), None).is_err(), "no conversation for the host");
+    // Once the guest lets it go, it is the host's again.
+    g.coop_party.release(companion());
+    assert!(g.has_companion_wheel(companion()));
 }

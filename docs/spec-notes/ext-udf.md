@@ -77,8 +77,13 @@ returns; a variable holding something other than a function script.
 - **Return with a value** (`return x`) is shown only in NVSEScript, the newer language;
   the ordinary-language examples use SetFunctionValue and then a bare `return`
   [documented: User Defined Function]. Plain `Return` stops the script there
-  [documented: Return]; that a value set before it still counts: [hypothesis, by the
-  fnShuffle example]. Whether `Return x` compiles in the ordinary language: open (probe
+  [documented: Return], and a value set before it still counts [observed: `udf.return_stops`
+  below; also 2026-11-23, `GSDocMitchellHouse` (`0x00103DF9`), fresh game, Fallout: New
+  Vegas 1.4.0.525 + xNVSE 6.4.9 with the 10 official base masters, clean-room black-box
+  script probe `core_07_udf_setfunctionvalue_then_return` (`#3678` / PR `#3679`,
+  `tools/capture/nvse/catalogs/wave4a_extenders.json`: `SetFunctionValue 77; Return;
+  SetFunctionValue 99` -> `77`); no DLL or source consulted]. Whether `Return x` compiles in
+  the ordinary language: open (probe
   udf/02).
 
 ## 4. The calling script: GetCallingScript
@@ -100,7 +105,12 @@ MapTo].
 - **Block form**: `(begin function {params} … end)` in parentheses, as an inline
   expression [documented: Lambda].
 - **One-line form**: `{params} => expr`. The expression's value is returned as if by
-  SetFunctionValue [documented: Lambda]. `({} => expr)` with no parameters. The
+  SetFunctionValue [documented: Lambda; observed: 2026-11-23, `GSDocMitchellHouse`
+  (`0x00103DF9`), fresh game, Fallout: New Vegas 1.4.0.525 + xNVSE 6.4.9 with the 10
+  official base masters, clean-room black-box script probe
+  `core_23_lambda_inline_expr_return` (`#3678` / PR `#3679`,
+  `tools/capture/nvse/catalogs/wave4a_extenders.json`: `({ int a } => a * 3 + 1)` called
+  with `5` -> `16`); no DLL or source consulted]. `({} => expr)` with no parameters. The
   expression runs to the end of what holds the lambda, an assignment included: `({} =>
   iInventory = iRefresh = 1)` sets both when the lambda runs [observed:
   JustAssortedMods.esp 4.6 ships that line in JLMScript, once stored in a ref and once as
@@ -167,6 +177,12 @@ and 2 count down in MenuMode as documented, while paused menus (`menus::CONSOLE`
 timers and `flags & 16` (`DontRunWhilePaused`) condition callbacks without advancing
 their countdown or evaluating/dropping their condition.
 
+[observed: 2026-11-23, `GSDocMitchellHouse` (`0x00103DF9`), fresh game, Fallout: New
+Vegas 1.4.0.525 + xNVSE 6.4.9 with the 10 official base masters, clean-room black-box
+script probe `core_30_call_after_seconds_runwhen` (`CallAfterSeconds`, `#3678` / PR `#3679`,
+`tools/capture/nvse/catalogs/wave4a_extenders.json`: `CallAfterSeconds 0.5 rFn 2` and
+`CallAfterSeconds 0.5 rFn 3` both schedule cleanly without compile or runtime error (`ok`));
+no DLL or source consulted].
 [hypothesis] Whether `runWhen` values above 2 behave identically to `runWhen == 2`,
 whether `FreezeTime` halts `CallAfterSeconds` in MenuMode, and the exact sub-frame
 tie-breaking at `0.0` seconds have not been observed in the original game.
@@ -211,3 +227,9 @@ One row per function the plan lists for this task (docs/handoff/extender-core-ta
 | udf.getself_no_ref | GetSelf in a Call without a calling reference | <NULL>, and an extender error in nvse.log | an error, not 0 |
 | udf.caller_valid / caller_text | GetCallingScript from a quest script | valid; $ gives <no name> | scripts have no name text |
 | lambda.result | a lambda {} => iP += 1 | 6 | += yields the assigned value |
+
+### Wave 6D-5 observations: UDF arg mismatches, recursion depth 30, and lambda closure lifetime
+
+- [observed: 2026-11-25, `GSDocMitchellHouse` (`0x00103DF9`), fresh New Game, Fallout: New Vegas 1.4.0.525 (`040020D0`) + xNVSE 6.4.9 with the 10 official base masters, isolated clean-room staging copy, strictly read-only `PrintToConsole` probe in `tools/capture/nvse/catalogs/wave6d5_promote_observed.json`; zero DLL, PDB, or third-party source consulted (JIP LN NVSE 57.30), `w6d5p2_36_udf_mismatches_fixed`] Missing UDF args default to `0` (`few1=130, few0=100`); extra args skip execution and return `0` (`many=0`); mismatched types default the param (`s2i=104`, `i2s=-1`); `Call rNull` and `Call rStim` continue execution in the caller without assigning (`cnull=10, cnon=10`): `PROBE|w6d5p2_36_udf_mismatches_fixed|ok2=134|few1=130|few0=100|many=0|s2i=104|i2s=-1|cnull=10|cnon=10` (the accompanying xNVSE console-log diagnostics printed alongside the probe are not emitted in the `PROBE|...` line).
+- [observed: 2026-11-25, `GSDocMitchellHouse` (`0x00103DF9`), fresh New Game, Fallout: New Vegas 1.4.0.525 (`040020D0`) + xNVSE 6.4.9 with the 10 official base masters, isolated clean-room staging copy, strictly read-only `PrintToConsole` probes in `tools/capture/nvse/catalogs/wave6d5_promote_observed.json`; zero DLL, PDB, or third-party source consulted (JIP LN NVSE 57.30 used only by `w6d5_37_udf_recursion_depth_limit`), `w6d5_37_udf_recursion_depth_limit` & `w6d5p3_37b_rec_return_val`] UDF recursion caps at max depth `30` (`2` outer harness frames + `28` inner frames: `d10` reaches `10` inner frames while `d29`/`d30`/`d31`/`d35` cap at `28`, with `r10=0` and `r29..r35=0`), and the caller continues execution (`d5=100`, `d28=100`, `d29=100`): `PROBE|w6d5_37_udf_recursion_depth_limit|d10(0:10)|d29(0:28)|d30(0:28)|d31(0:28)|d35(0:28)`; `PROBE|w6d5p3_37b_rec_return_val|d5=100|d28=100|d29=100`.
+- [observed: 2026-11-25, `GSDocMitchellHouse` (`0x00103DF9`), fresh New Game, Fallout: New Vegas 1.4.0.525 (`040020D0`) + xNVSE 6.4.9 with the 10 official base masters, isolated clean-room staging copy, strictly read-only `PrintToConsole` probe in `tools/capture/nvse/catalogs/wave6d5_promote_observed.json`; zero DLL, PDB, or third-party source consulted, `w6d5_38_lambda_capture_lifetime_and_reassign`] A lambda returned from an exited UDF does not retain its creator's dead local (`c1=1, c2=1`); reassigning a lambda `ref` variable (`l1=6, l2=105`) and chained assignment in one-line lambdas (`({} => iA = iB = 7)` -> `7, 7, 7`) both work: `PROBE|w6d5_38_lambda_capture_lifetime_and_reassign|closure(valid=1,c1=1,c2=1)|reassign(l1=6,l2=105)|chain(ret=7,a=7,b=7)`.

@@ -23,10 +23,12 @@ fn main() {
     let (mut refused, mut over) = (0, 0);
     for f in &files {
         let Ok(data) = std::fs::read(f) else { continue };
-        match fnv_dds::Dds::parse(&data) {
-            Ok(d) => {
+        match fnv_dds::normalize_dds(&data).and_then(|norm| {
+            let d = fnv_dds::Dds::parse(&norm)?;
+            Ok(norm.len() - d.header.data_offset() - d.header.expected_size(d.format))
+        }) {
+            Ok(extra) => {
                 // Counted from the end of the headers: 148 bytes in with a DX10 header.
-                let extra = data.len() - d.header.data_offset() - d.header.expected_size(d.format);
                 if extra > 0 {
                     over += 1;
                 }

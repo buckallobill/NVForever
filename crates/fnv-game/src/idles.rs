@@ -19,6 +19,39 @@ use fnv_script::vm::{ArgValue, Value};
 use fnv_sim::FormId;
 use serde::Serialize;
 
+/// What a walk down the idle tree below a node found (docs/spec-notes/idles.md §9).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Walk {
+    /// A leaf with a file whose way down passes, and the walk's own mark of its way
+    /// (gated for a fidget kind, a dialogue node for a talk gesture).
+    Found(FormId, bool),
+    /// The idle picked names no file and its "Must Return a File" is not checked:
+    /// nothing is played and no further sibling is tried [documented: GECK wiki Idle
+    /// Animations].
+    Stop,
+    /// Nothing below; `held` when a leaf was passed over by the caller's `held_back`
+    /// (a branch the caller keeps out, not one the tree's conditions left empty), so the
+    /// node above is not the idle picked [design].
+    Miss { held: bool },
+}
+
+impl Walk {
+    fn found(self) -> Option<(FormId, bool)> {
+        match self {
+            Walk::Found(leaf, mark) => Some((leaf, mark)),
+            _ => None,
+        }
+    }
+}
+
+/// Whether `d`, the idle the walk picked (its conditions passed and none of its
+/// children's did), ends the walk with nothing played: it names no file and its "Must
+/// Return a File" is not checked [documented: GECK wiki Idle Animations; xEdit
+/// wbIdleAnam for the bit's polarity, `IdleDef::no_file_stops`].
+fn picked_empty_stops(d: &IdleDef) -> bool {
+    !d.has_file() && d.no_file_stops
+}
+
 /// Why an idle is asked for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -141,12 +174,25 @@ impl IdleSource {
     }
 }
 
+/// Explicit player point-of-view override for `ForcePlayIdle` / `ForceStopIdle`
+/// (`playerPOV`: `1` third-person, `2` first-person) [documented: GECK wiki ForcePlayIdle,
+/// ForceStopIdle].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IdlePov {
+    Third,
+    First,
+}
+
 /// An actor is to play an idle.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct IdleRequest {
     pub actor: FormId,
     pub idle: FormId,
     pub source: IdleSource,
+    /// Optional explicit player rig target (`ForcePlayIdle` arg 2); `None` preserves
+    /// vanilla auto-routing by `Camera1st` track presence.
+    pub pov: Option<IdlePov>,
 }
 
 /// How often an idle's loop plays.
@@ -229,19 +275,13 @@ impl<'a> Game<'a> {
     }
 
     /// The current model file of an IDLE (or its `TempCloneForm` alias),
-    /// including `SetIdleAnimPath`'s session replacement. The renderer must
-    /// use the same path as script getters.
+    /// including `SetIdleAnimPath` / `SetModelPath` session replacements snapshotted
+    /// at `TempCloneForm` creation time. The renderer must use the same path as script
+    /// getters [observed: `w4g_13_isidleplaying_and_idle_replace`].
     pub fn idle_animation_path(&self, idle: FormId) -> Option<&str> {
         let def = self.idle_def(idle)?;
-        let mut cur = idle;
-        for _ in 0..=64 {
-            if let Some(fnv_script::vm::XVal::Str(path)) = self.field_overrides.get(&(cur, "MODL/".into())) {
-                return Some(path.as_str());
-            }
-            match self.clones.get(&cur).copied() {
-                Some(parent) => cur = parent,
-                None => break,
-            }
+        if let Some(fnv_script::vm::XVal::Str(path)) = self.field_overrides.get(&(idle, "MODL/".into())) {
+            return Some(path.as_str());
         }
         def.model.as_deref()
     }
@@ -257,6 +297,11 @@ impl<'a> Game<'a> {
     /// [hypothesis: only idles with a file can be listed or played by name; the editor
     /// lists only those in collections, documented], which is traced instead.
     pub fn ask_idle(&mut self, actor: FormId, idle: FormId, source: IdleSource) -> bool {
+        self.ask_idle_pov(actor, idle, source, None)
+    }
+
+    /// Queue `idle` on `actor` with an optional explicit player view override (`ForcePlayIdle`).
+    pub fn ask_idle_pov(&mut self, actor: FormId, idle: FormId, source: IdleSource, pov: Option<IdlePov>) -> bool {
         let reason = match self.idle_def(idle) {
             None => Some("not an idle animation"),
             Some(_) if !self.idle_has_file(idle) => Some("names no animation file"),
@@ -267,7 +312,7 @@ impl<'a> Game<'a> {
             return false;
         }
         self.emit(EventKind::IdleAsked { actor, idle, source });
-        self.idle_requests.push(IdleRequest { actor, idle, source });
+        self.idle_requests.push(IdleRequest { actor, idle, source, pov });
         true
     }
 
@@ -304,6 +349,48 @@ impl<'a> Game<'a> {
     /// The idle `actor` plays, as last told ([`Game::set_idle_playing`]).
     pub fn idle_playing(&self, actor: FormId) -> Option<FormId> {
         self.extra.get(&actor).and_then(|e| e.idle)
+    }
+
+    /// Whether the idle `actor` plays ([`Game::idle_playing`]) is flagged "No
+    /// Attacking": "When checked this will prevent attacking while the idle animation is
+    /// being played" [documented: GECK wiki Idle Animations; `IdleDef::no_attacking`].
+    /// The player's attacks are held by it (`nvf_play::combat`, #7378); NPC fighters read
+    /// the animating layer's idle (`npc_combat.rs`).
+    pub fn idle_blocks_attack(&self, actor: FormId) -> bool {
+        self.idle_playing(actor).and_then(|i| self.idle_def(i)).is_some_and(|d| d.no_attacking)
+    }
+
+    /// The latest special idle queued for `actor` this frame before the animating layer
+    /// drains [`Game::idle_requests`] [design]. Used by JIP LN's `IsIdlePlayingEx` so
+    /// same-frame `PlayIdleEx` -> `IsIdlePlayingEx` sequences observe the latest requested
+    /// idle before animation drain [hypothesis], while vanilla `IsIdlePlaying` keeps its
+    /// animating-layer check.
+    pub fn pending_idle_request(&self, actor: FormId) -> Option<FormId> {
+        self.idle_requests.iter().rev().find(|r| r.actor == actor).map(|r| r.idle)
+    }
+
+    /// Drop any queued or async-loading special-idle requests for `actor` [design].
+    pub fn clear_pending_idle_requests(&mut self, actor: FormId) {
+        self.idle_requests.retain(|r| r.actor != actor);
+        self.waiting_script_idles.remove(&actor);
+    }
+
+    /// Publish the script-requested special idles still waiting on async `.kf` loading in
+    /// the animating layer [design]. Replaces the previous snapshot each `drive` pass;
+    /// does not touch `idle_playing` or `last_idle`.
+    pub fn set_waiting_script_idles(&mut self, waiting: impl IntoIterator<Item = (FormId, FormId)>) {
+        self.waiting_script_idles.clear();
+        self.waiting_script_idles.extend(waiting);
+    }
+
+    /// The script-requested special idle currently waiting on async `.kf` loading for
+    /// `actor`, as last published by the animating layer [design]. Read only by JIP LN's
+    /// `IsIdlePlayingEx` so the async load window does not report `0` [hypothesis: the
+    /// original's behaviour during a clip load is unobserved], while vanilla
+    /// `IsIdlePlaying`, `IsLastIdlePlayed`, and `IsPlayerIdlePlaying` read only
+    /// [`Game::idle_playing`] / `last_idle`.
+    pub fn waiting_script_idle(&self, actor: FormId) -> Option<FormId> {
+        self.waiting_script_idles.get(&actor).copied()
     }
 
     /// The actor's current package and its idle collection, when it has one with idles
@@ -381,8 +468,10 @@ impl<'a> Game<'a> {
                 if !self.idle_allowed(actor, root) {
                     continue;
                 }
-                if let Some((leaf, gated)) = self.first_leaf(actor, root, Some(kind), kind.gates(data, root), held_back) {
-                    return gated.then_some(leaf);
+                match self.walk_from(actor, root, Some(kind), kind.gates(data, root), held_back) {
+                    Walk::Found(leaf, gated) => return gated.then_some(leaf),
+                    Walk::Stop => return None,
+                    Walk::Miss { .. } => {}
                 }
             }
             return None;
@@ -397,7 +486,17 @@ impl<'a> Game<'a> {
                 stack.extend(kids.iter().rev());
             }
         }
-        starts.into_iter().find_map(|s| self.idle_allowed(actor, s).then(|| self.first_leaf(actor, s, Some(kind), true, held_back)).flatten().map(|(leaf, _)| leaf))
+        for s in starts {
+            if !self.idle_allowed(actor, s) {
+                continue;
+            }
+            match self.walk_from(actor, s, Some(kind), true, held_back) {
+                Walk::Found(leaf, _) => return Some(leaf),
+                Walk::Stop => return None,
+                Walk::Miss { .. } => {}
+            }
+        }
+        None
     }
 
     /// The idle a fleeing `actor` plays from the idle tree now, or `None` (idles.md §13).
@@ -463,8 +562,10 @@ impl<'a> Game<'a> {
                 }
                 continue;
             }
-            if let Some((leaf, _)) = self.first_leaf(actor, root, None, true, held_back) {
-                return Some(leaf);
+            match self.walk_from(actor, root, None, true, held_back) {
+                Walk::Found(leaf, _) => return Some(leaf),
+                Walk::Stop => return None,
+                Walk::Miss { .. } => {}
             }
         }
         None
@@ -515,7 +616,12 @@ impl<'a> Game<'a> {
             if !self.idle_allowed(actor, root) {
                 continue;
             }
-            if let Some((leaf, _)) = self.first_leaf(actor, root, None, true, held_back) {
+            let leaf = match self.walk_from(actor, root, None, true, held_back) {
+                Walk::Found(leaf, _) => leaf,
+                Walk::Stop => return None,
+                Walk::Miss { .. } => continue,
+            };
+            {
                 let mut way = vec![leaf];
                 let mut at = leaf;
                 while at != root {
@@ -547,8 +653,10 @@ impl<'a> Game<'a> {
             if !self.idle_allowed(actor, root) {
                 continue;
             }
-            if let Some((leaf, _)) = self.first_leaf(actor, root, None, true, held_back) {
-                return Some(leaf);
+            match self.walk_from(actor, root, None, true, held_back) {
+                Walk::Found(leaf, _) => return Some(leaf),
+                Walk::Stop => return None,
+                Walk::Miss { .. } => {}
             }
         }
         None
@@ -583,8 +691,10 @@ impl<'a> Game<'a> {
             if !branch {
                 return Some(root);
             }
-            if let Some((leaf, _)) = self.first_leaf(actor, root, None, true, &|i| !off(i)) {
-                return Some(leaf);
+            match self.walk_from(actor, root, None, true, &|i| !off(i)) {
+                Walk::Found(leaf, _) => return Some(leaf),
+                Walk::Stop => return None,
+                Walk::Miss { .. } => {}
             }
         }
         None
@@ -628,8 +738,10 @@ impl<'a> Game<'a> {
             if !branch {
                 return Some(root);
             }
-            if let Some((leaf, _)) = self.first_leaf(actor, root, None, true, &|i| !look(i)) {
-                return Some(leaf);
+            match self.walk_from(actor, root, None, true, &|i| !look(i)) {
+                Walk::Found(leaf, _) => return Some(leaf),
+                Walk::Stop => return None,
+                Walk::Miss { .. } => {}
             }
         }
         None
@@ -640,25 +752,54 @@ impl<'a> Game<'a> {
     /// PlayIdleEx's pick under a parent idle (`crate::nvse_jip14`): its first leaf whose
     /// conditions, and its branches', pass.
     pub(crate) fn first_idle_leaf(&mut self, actor: FormId, parent: FormId) -> Option<FormId> {
-        self.first_leaf(actor, parent, None, true, &|_| false).map(|(leaf, _)| leaf)
+        self.first_leaf(actor, parent, None, true, &|_| false).found().map(|(leaf, _)| leaf)
     }
 
-    fn first_leaf(&mut self, actor: FormId, node: FormId, kind: Option<FidgetKind>, gated: bool, held_back: &dyn Fn(FormId) -> bool) -> Option<(FormId, bool)> {
+    /// [`Game::first_leaf`] below `start`, a root (or other node) whose own conditions
+    /// passed: when nothing below it is found and no leaf was held back, `start` is the
+    /// idle picked, and it stops the walk as any other node would ([`picked_empty_stops`]).
+    fn walk_from(&mut self, actor: FormId, start: FormId, kind: Option<FidgetKind>, gated: bool, held_back: &dyn Fn(FormId) -> bool) -> Walk {
+        match self.first_leaf(actor, start, kind, gated, held_back) {
+            Walk::Miss { held: false } if self.data.idles.get(&start).is_some_and(picked_empty_stops) => Walk::Stop,
+            w => w,
+        }
+    }
+
+    /// The walk below `node` (docs/spec-notes/idles.md §9): its children in chain order,
+    /// one whose conditions fail passed over for the next; a leaf whose conditions pass
+    /// is the pick when it names a file; a branch whose conditions pass is gone into the
+    /// same way, and when none of its children passes it is the idle picked. An idle
+    /// picked that names no file is passed over for its next sibling while its "Must
+    /// Return a File" is checked and ends the walk with nothing when it is not
+    /// ([`Walk::Stop`]) [documented: GECK wiki Idle Animations]. A leaf `held_back`
+    /// keeps out is passed over without a stop. A fileless leaf with the flag checked is
+    /// passed over without asking its conditions (they would change nothing), so the
+    /// walk draws GetRandomPercent as it did before the flag was read.
+    fn first_leaf(&mut self, actor: FormId, node: FormId, kind: Option<FidgetKind>, gated: bool, held_back: &dyn Fn(FormId) -> bool) -> Walk {
         let data = self.data;
+        let mut held = false;
         for &child in data.idle_children.get(&Some(node)).into_iter().flatten() {
             let leaf = !data.idle_children.contains_key(&Some(child));
-            if (leaf && (!data.idles[&child].has_file() || held_back(child))) || !self.idle_allowed(actor, child) {
+            let def = &data.idles[&child];
+            if leaf && def.has_file() && held_back(child) {
+                held = true;
+                continue;
+            }
+            if (leaf && !picked_empty_stops(def) && !def.has_file()) || !self.idle_allowed(actor, child) {
                 continue;
             }
             let gated = gated || kind.is_some_and(|k| k.gates(data, child));
             if leaf {
-                return Some((child, gated));
+                return if def.has_file() { Walk::Found(child, gated) } else { Walk::Stop };
             }
-            if let Some(found) = self.first_leaf(actor, child, kind, gated, held_back) {
-                return Some(found);
+            match self.first_leaf(actor, child, kind, gated, held_back) {
+                Walk::Miss { held: true } => held = true,
+                Walk::Miss { held: false } if picked_empty_stops(def) => return Walk::Stop,
+                Walk::Miss { held: false } => {}
+                w => return w,
             }
         }
-        None
+        Walk::Miss { held }
     }
 
     /// The actors in a conversation and their part in it, for the talking gestures
@@ -692,7 +833,8 @@ impl<'a> Game<'a> {
     /// - The walk is the fidgets' [hypothesis: animation.md §2.2; idles.md §9, the
     ///   editor's picking]: roots of the actor's folder in chain order, the first whose
     ///   conditions pass is gone into, and so on down; a node whose children all fail is
-    ///   left for its next sibling. The conditions' target is `partner` (the people's
+    ///   left for its next sibling, unless it names no file and its "Must Return a
+    ///   File" is not checked, which ends the walk with no gesture ([`Walk::Stop`]). The conditions' target is `partner` (the people's
     ///   branch for conversations between actors asks whether the target is the player).
     /// - The pick is kept only when a node on its way is a dialogue node
     ///   ([`talk_node`]) [design: the rest of the idle manager is not built]. The tree
@@ -713,9 +855,14 @@ impl<'a> Game<'a> {
                 continue;
             }
             let mut way = vec![root];
-            if let Some((leaf, talk)) = self.talk_leaf(actor, partner, root, talk_node(data, root), held_back, &mut way) {
-                found = talk.then_some((leaf, way));
-                break;
+            match self.talk_leaf(actor, partner, root, talk_node(data, root), held_back, &mut way) {
+                Walk::Found(leaf, talk) => {
+                    found = talk.then_some((leaf, way));
+                    break;
+                }
+                Walk::Miss { held: false } if data.idles.get(&root).is_some_and(picked_empty_stops) => break,
+                Walk::Stop => break,
+                Walk::Miss { .. } => {}
             }
         }
         std::mem::swap(&mut self.rng, &mut self.idle_rng);
@@ -726,24 +873,37 @@ impl<'a> Game<'a> {
     /// `partner` (the conditions' target), and whether a node on that way (or `talk`,
     /// said of those above) is a dialogue node ([`talk_node`]); `way` gets the nodes
     /// gone into, the leaf last. The walk of [`Game::weapon_fidget`] otherwise.
-    fn talk_leaf(&mut self, actor: FormId, partner: FormId, node: FormId, talk: bool, held_back: &dyn Fn(FormId) -> bool, way: &mut Vec<FormId>) -> Option<(FormId, bool)> {
+    fn talk_leaf(&mut self, actor: FormId, partner: FormId, node: FormId, talk: bool, held_back: &dyn Fn(FormId) -> bool, way: &mut Vec<FormId>) -> Walk {
         let data = self.data;
+        let mut held = false;
         for &child in data.idle_children.get(&Some(node)).into_iter().flatten() {
             let leaf = !data.idle_children.contains_key(&Some(child));
-            if (leaf && (!data.idles[&child].has_file() || held_back(child))) || !self.idle_allowed_with(actor, Some(partner), child) {
+            let def = &data.idles[&child];
+            if leaf && def.has_file() && held_back(child) {
+                held = true;
+                continue;
+            }
+            if (leaf && !picked_empty_stops(def) && !def.has_file()) || !self.idle_allowed_with(actor, Some(partner), child) {
                 continue;
             }
             let talk = talk || talk_node(data, child);
-            way.push(child);
             if leaf {
-                return Some((child, talk));
+                if !def.has_file() {
+                    return Walk::Stop;
+                }
+                way.push(child);
+                return Walk::Found(child, talk);
             }
-            if let Some(found) = self.talk_leaf(actor, partner, child, talk, held_back, way) {
-                return Some(found);
+            way.push(child);
+            match self.talk_leaf(actor, partner, child, talk, held_back, way) {
+                Walk::Miss { held: true } => held = true,
+                Walk::Miss { held: false } if picked_empty_stops(def) => return Walk::Stop,
+                Walk::Miss { held: false } => {}
+                w => return w,
             }
             way.pop();
         }
-        None
+        Walk::Miss { held }
     }
 
     /// The Begin (0), End (1) or Change (2) idle of a package, asked of its actor
@@ -996,6 +1156,12 @@ mod tests {
         // 0x55 Upper Body.
         assert_eq!(idle(None, Some(&[0x47, 1, 2, 0, 0, 0])).section, 7);
         assert_eq!(idle(None, Some(&[0x55, 1, 2, 0, 0, 0])).section, crate::data::IDLE_SECTION_UPPER_BODY);
+        // "Must Return a File" is checked while bit 0x80 is clear (xEdit), and the bit
+        // is not part of the section.
+        assert!(idle(None, Some(&[0x47, 1, 1, 0, 0, 0])).must_return_file());
+        let d = idle(None, Some(&[0x87, 1, 1, 0, 0, 0]));
+        assert_eq!((d.must_return_file(), d.no_file_stops, d.section, d.loose), (false, true, 7, false));
+        assert!(IdleDef::default().must_return_file());
     }
 
     #[test]
@@ -1091,5 +1257,34 @@ mod tests {
         // 9's previous is not a sibling: it starts a chain of its own, after 4's.
         assert_eq!(t[&Some(FormId(1))], vec![FormId(4), FormId(2), FormId(3), FormId(9)]);
         assert!(!t.contains_key(&Some(FormId(2))));
+    }
+
+    #[test]
+    fn waiting_script_idles_do_not_pollute_idle_playing_or_last_idle() {
+        let plugins: &[fnv_esm::Plugin] = &[];
+        let lo = fnv_esm::LoadOrder::new(plugins).unwrap();
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schemas");
+        let schema = fnv_esm::Schema::load_dir(root.join("fnv")).unwrap();
+        let path = root.join("script/functions.json");
+        let catalog: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let forms = fnv_sim::FormStore::build(&lo, &schema);
+        let refs = fnv_sim::RefTable::build(&lo, &schema);
+        let data = crate::data::GameData::build(&lo, &schema, fnv_script::FunctionTable::load(&path).unwrap(), &catalog, &refs);
+        let mut g = Game::new(&data, fnv_sim::World::new(&forms, &refs, fnv_sim::SimConfig::default()), crate::game::GameConfig::default());
+        let actor = FormId(0xFF00_0010);
+        let idle = FormId(0xFF00_0020);
+
+        g.set_waiting_script_idles([(actor, idle)]);
+        assert_eq!(g.waiting_script_idle(actor), Some(idle));
+        assert_eq!(g.idle_playing(actor), None);
+        assert_eq!(is_last_idle_played(&g, Some(actor), &[ArgValue::Value(Value::Ref(idle.0))]), 0.0);
+
+        g.clear_pending_idle_requests(actor);
+        assert_eq!(g.waiting_script_idle(actor), None);
+
+        g.set_waiting_script_idles([(actor, idle)]);
+        assert_eq!(g.waiting_script_idle(actor), Some(idle));
+        g.set_waiting_script_idles([]);
+        assert_eq!(g.waiting_script_idle(actor), None);
     }
 }

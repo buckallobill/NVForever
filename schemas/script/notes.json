@@ -4503,6 +4503,12 @@
    "bugs": []
   },
   {
+   "page": "SkipAnim",
+   "summary": "Skips the calling reference's current animation.",
+   "notes": [],
+   "bugs": []
+  },
+  {
    "page": "Sqrt",
    "summary": "Returns the square root of a value.",
    "notes": [

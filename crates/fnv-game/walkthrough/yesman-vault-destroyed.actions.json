@@ -214,11 +214,11 @@
     },
     {
       "op": "note",
-      "text": "L38TimerQuest's 15 s count runs before the cerebral-interface entry is listed."
+      "text": "L38TimerQuest's 15 s count runs before the cerebral-interface entry is listed. (L38TimerQuest's 15 s, counted at the quest delay of 5 s, opens the pod about 20 s after it was unsealed: the wait is 21 s, #4851)"
     },
     {
       "op": "advance_seconds",
-      "seconds": 20
+      "seconds": 21
     },
     {
       "op": "terminal",
@@ -443,6 +443,8 @@
       "op": "trigger_enter",
       "trigger": "scripted:0x0016AC74"
     },
+    {"op": "note", "text": "Mr. House's monitor at the bunker's vault door: the player turns him down; his last line (INFO 0x0014B658) unlocks SecuritronVaultDoorRef 0x0012AF42 and opens it, the way to the power regulators."},
+    {"op": "say_info", "info": "0x0014B658", "speaker": "SVMrHouseRef"},
     {
       "op": "move_player",
       "to": "SVPowerRegulator01Ref"

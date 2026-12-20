@@ -11,6 +11,8 @@ use fnv_sim::{FormId, FormStore, RefTable, SimConfig, World};
 
 const TUT_MSG: FormId = FormId(0x0000_0810);
 
+mod covered_message_tests;
+
 struct Fixture {
     data: GameData,
     forms: FormStore,

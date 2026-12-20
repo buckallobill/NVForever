@@ -45,6 +45,17 @@ impl Game<'_> {
     pub fn clones(&self) -> &std::collections::HashMap<FormId, FormId> {
         &self.clones
     }
+
+    /// Snapshot `source`'s session `MODL/` override (if any) onto `clone` at
+    /// `TempCloneForm` creation time so pre-clone `SetModelPath` / `SetIdleAnimPath`
+    /// edits carry onto `clone`, while post-clone edits to `source` remain isolated
+    /// [observed: `w4g_02_tempcloneform_world_proj_csty`,
+    /// `w4g_13_isidleplaying_and_idle_replace`].
+    pub(crate) fn snapshot_model_path(&mut self, source: FormId, clone: FormId) {
+        if let Some(val) = self.field_overrides.get(&(source, "MODL/".into())).cloned() {
+            self.field_overrides.insert((clone, "MODL/".into()), val);
+        }
+    }
 }
 
 /// The functions of this file; `None` for any other name.
@@ -104,9 +115,10 @@ pub(crate) fn call(g: &mut Game, name: &str, subject: Option<FormId>, args: &[XV
         // original's name, type and fields] a new form standing for the original, for the
         // session.
         "tempcloneform" => {
-            // [documented: TempCloneForm] An omitted form uses the caller's base;
-            // explicit null retains its existing no-clone result.
-            let original = if args.is_empty() { subject.and_then(|r| crate::functions::base_of(g, r)) } else { form(args, 0) };
+            // [documented: TempCloneForm; observed: `w6d5p3_27_tempcloneform_caller_clean`]
+            // An explicit non-null form overrides the calling reference; an omitted or
+            // explicit null (`0`) form falls back to the calling reference's base.
+            let original = form(args, 0).or_else(|| subject.and_then(|r| crate::functions::base_of(g, r)));
             let Some(f) = original else { return Some(Ok(XVal::Ref(0))) };
             let local = args.get(1).is_some_and(XVal::truthy);
             let id = match g.next_clone_identity(local) {
@@ -115,12 +127,28 @@ pub(crate) fn call(g: &mut Game, name: &str, subject: Option<FormId>, args: &[XV
             };
             g.snapshot_combat_style(f, id);
             g.snapshot_sound_traits(f, id);
+            g.snapshot_explosion_traits(f, id);
+            g.snapshot_sound_flags(f, id);
+            g.snapshot_magic_traits(f, id);
+            g.snapshot_magic_effects(f, id);
+            g.snapshot_ammo_traits(f, id);
+            g.snapshot_projectile_traits(f, id);
+            g.snapshot_weapon_sounds(f, id);
+            g.snapshot_object_effect(f, id);
+            g.snapshot_weapon_crit_damage(f, id);
+            g.snapshot_model_path(f, id);
             g.clones.insert(id, f);
             // A clone of an item goes into containers (MCM's list of mods, `World`).
             g.world.add_clone_item(id, f);
+            g.snapshot_armor_overrides(f, id);
             XVal::Ref(id.0)
         }
-        "isclonedform" => yes(form(args, 0).or(subject).is_some_and(|f| g.clones.contains_key(&f))),
+        // Both the cloned base form and a placed reference whose base is a temporary clone
+        // report 1 [observed: `w6d5_28_tempcloneform_scene_bases_placeatme`, icR=1, icB=1].
+        "isclonedform" => yes(form(args, 0).or(subject).is_some_and(|f| {
+            g.clones.contains_key(&f)
+                || crate::functions::base_of(g, f).is_some_and(|b| g.clones.contains_key(&b))
+        })),
         _ => return None,
     };
     Some(Ok(v))

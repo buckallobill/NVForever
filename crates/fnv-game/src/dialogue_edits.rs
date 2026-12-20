@@ -18,6 +18,10 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+#[cfg(test)]
+#[path = "said_history_tests.rs"]
+mod said_history_tests;
+
 /// The edited copies and what follows from them.
 #[derive(Debug, Clone, Default)]
 pub struct Edited {
@@ -79,9 +83,11 @@ impl<'a> DialogueView<'a> {
         self.recs.linked_from.get(&topic).or_else(|| self.data.linked_from.get(&topic)).map(Vec::as_slice).unwrap_or_default()
     }
 
-    /// Whether some line names `info` as a follow-up (no script adds one, §2).
-    pub fn is_follow_up(&self, info: &FormId) -> bool {
-        self.data.follow_up_targets.contains(info)
+    /// Whether `info` carries on a chain inside `topic`: it is stored under `topic` and a
+    /// line stored there too names it as a follow-up ([`GameData::chain_continuations`];
+    /// no script adds a follow-up or moves a line, §2).
+    pub fn continues_chain_in(&self, topic: FormId, info: &FormId) -> bool {
+        self.data.chain_continuations.contains(info) && self.info(info).is_some_and(|d| d.topic == Some(topic))
     }
 
     /// The text the player sees for a topic whose line would be `info`: the line's
@@ -128,13 +134,23 @@ impl Related {
 
 /// `position` as a place in a list of `len`: -1 (any negative) the end, 0 the
 /// beginning [documented: TopicInfoAddChoice]; past the end, nowhere [observed: sup2
-/// choices.add.past, 99 in a list of 13 added nothing; hypothesis: `len` itself is the
-/// end].
+/// choices.add.past, 99 in a list of 13 added nothing]; `len` itself appends for
+/// `TopicInfoAddChoice` (`allow_end = true`) [observed: Fallout: New Vegas 1.4.0.525 +
+/// xNVSE 6.4.9 + SUP NVSE 855, probe sup_04_topic_info_add_choice_at_len: 1], while
+/// `DialogResponseAddRelatedTopic` (`allow_end = false`) does not append at `position ==
+/// len` on a non-empty list [observed: Fallout: New Vegas 1.4.0.525 + xNVSE 6.4.9 +
+/// JohnnyGuitarNVSE 528, probe jg_38_dialog_response_related_add_pos: 10,10; no DLL or
+/// source consulted] (position 0 on an empty list still inserts [observed: sup2
+/// related.add.linkfrom]).
 pub fn insert_at(len: usize, position: f64) -> Option<usize> {
+    insert_at_mode(len, position, true)
+}
+
+pub fn insert_at_mode(len: usize, position: f64, allow_end: bool) -> Option<usize> {
     if position < 0.0 {
         Some(len)
     } else {
-        Some(position as usize).filter(|&at| at <= len)
+        Some(position as usize).filter(|&at| if allow_end { at <= len } else { at == 0 || at < len })
     }
 }
 
@@ -189,9 +205,9 @@ impl<'a> Game<'a> {
     /// became 12 with the topic first]. Link From also offers the line's topic after
     /// `item` ([`GameData::linked_from`]). Nothing goes into Follow Ups [observed: sup2
     /// related.add.followinfo and …followtopic, neither a line nor a topic was added].
-    pub(crate) fn add_related(&mut self, info: FormId, item: FormId, kind: Related, position: f64) -> bool {
+    pub(crate) fn add_related(&mut self, info: FormId, item: FormId, kind: Related, position: f64, allow_end: bool) -> bool {
         let Some(len) = self.dialogue_view().info(&info).map(|d| kind.list(d).len()) else { return false };
-        let Some(at) = insert_at(len, position).filter(|_| kind != Related::FollowUps) else { return true };
+        let Some(at) = insert_at_mode(len, position, allow_end).filter(|_| kind != Related::FollowUps) else { return true };
         let ok = self.edit_info(info, |d| match kind {
             Related::LinkFrom => d.link_from.insert(at, item),
             _ => d.choices.insert(at, item),
@@ -211,12 +227,18 @@ impl<'a> Game<'a> {
         ok
     }
 
-    /// Replace the choice at `position`; false when there is none there [documented:
-    /// TopicInfoReplaceChoice; hypothesis: nothing past the end].
+    /// Replace the choice at `position`; negative positions clamp to index 0 when the
+    /// choice list is non-empty, while positions past the end do nothing [documented:
+    /// TopicInfoReplaceChoice; observed: 2026-11-25, FNV 1.4.0.525 + SUP NVSE 855,
+    /// w6d9p2_16_replace_choice_neg_multi: n(10->10)|neg(chg0=1,chgLast=0)|rest=1;
+    /// design: non-finite positions (NaN/inf) are rejected as no-ops].
     pub(crate) fn replace_choice(&mut self, info: FormId, topic: FormId, position: f64) -> bool {
-        let at = position as i64;
-        let fits = self.dialogue_view().info(&info).is_some_and(|d| at >= 0 && (at as usize) < d.choices.len());
-        fits && self.edit_info(info, |d| d.choices[at as usize] = topic)
+        if !position.is_finite() {
+            return false;
+        }
+        let at = if position < 0.0 { 0usize } else { position as usize };
+        let fits = self.dialogue_view().info(&info).is_some_and(|d| at < d.choices.len());
+        fits && self.edit_info(info, |d| d.choices[at] = topic)
     }
 
     /// Write a line's DATA flags and the two rules read from them (Say Once, Goodbye).
@@ -231,7 +253,7 @@ impl<'a> Game<'a> {
     /// Whether the line has been said, for its Say Once flag: a value a script set first,
     /// else whether any actor said it.
     pub fn said_once(&self, info: FormId) -> bool {
-        self.dialogue_edits.said_once.get(&info).copied().unwrap_or_else(|| self.said.iter().any(|&(_, i)| i == info))
+        self.dialogue_edits.said_once.get(&info).copied().unwrap_or_else(|| self.said.contains_info(info))
     }
 
     /// Set the line's said-once value: `bake` writes it into the said lines the save
@@ -243,10 +265,14 @@ impl<'a> Game<'a> {
             if said {
                 self.said.insert((FormId(0), info));
             } else {
-                self.said.retain(|&(_, i)| i != info);
+                self.said.remove_info(info);
             }
         } else {
             self.dialogue_edits.said_once.insert(info, said);
         }
     }
 }
+
+#[cfg(test)]
+#[path = "w6d9_replace_choice_neg_tests.rs"]
+mod w6d9_replace_choice_neg_tests;

@@ -1,0 +1,16 @@
+# A made-up scene for the benchmark-scene-folder smoke scenario: a short Goodsprings route
+# (keys shortened from the stock goodsprings-day route, engine/nvforever/src/benchmark/vanilla.toml).
+schema_version = 1
+
+[[scenes]]
+id = "smoke-folder-view"
+world = "WastelandNV"
+cell = "Goodsprings"
+hour = 12.0
+weather = "NVWastelandClear"
+day = 1.0
+warmup_secs = 4.0
+waypoints = [
+  { x = -72650, y = 2150, z = 9210, yaw = 92, pitch = -17, duration_secs = 0 },
+  { x = -69750, y = 2220, z = 8890, yaw = 46, pitch = -15, duration_secs = 4 },
+]

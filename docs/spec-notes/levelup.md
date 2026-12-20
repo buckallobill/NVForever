@@ -50,6 +50,10 @@ pieces with the character-creation menus (chargen.md).
   chems and other enhancers, and the points added; points that would pass 100 are kept
   aside and add nothing. Left/right held repeats on a row. The rows and arrows click
   `UIMenuPrevNext`.
+- [hypothesis, #8353; observer check 8353-levelup-boosted-skill] NVForever shows a row at
+  its current value (items and chems included) but lets its "+" and its points go by the
+  skill's permanent value: a skill at 90 with a +10 item shows 100 and still takes 10
+  points into its permanent value (a player's report says the original allows this).
 - Perk list: x −15, y 60, 470 × 676; a row's name at 45, 20 wrapping at 360 and a small
   square (25, at 15, 17.5) when taken; rows click `UIMenuPrevNext`.
 - The chosen row's picture: 400 square at 520, 0. A 64-square "badge" picture at 475,
@@ -58,6 +62,12 @@ pieces with the character-creation menus (chargen.md).
   its top and one at 335 (less its thickness), each 3 short of the width with a line
   fading down at its right end; the text in font 2 at 0, 20 wrapping 40 short of the
   width; the counter in font 6 20 under the second line.
+  NVForever cuts the text off at the second line (nine lines of font 2 show) and scrolls
+  a longer one by lines: the wheel over it, or the arrows of a scroll bar drawn at the
+  box's right end only then; the scroll starts over at the top for each row [design:
+  before this the text ran on over the counter ("CHOOSE 1 PERK") with no way to read
+  it, observed 2026-12-04 on Lucky Number, eleven lines; the original's own handling of a
+  long description here is not captured].
 - Buttons right-aligned at 1014 from y 60, each under the one before.
 
 ## 3. What the screenshots add
@@ -120,8 +130,8 @@ pieces with the character-creation menus (chargen.md).
   Continue, Back and Done `UIMenuOK` [documented]; the row moving and the pointer onto a
   button `UIMenuFocus`, Reset and anything refused `UIMenuCancel` [design, as the
   tag-skill menu]; opening `MUSSuccess` (`mus_success`) [owner, 2026-10-24; observed:
-  the record]; `UILevelUpText` plays with the XP meter's LEVEL UP, 5 s before the menu
-  opens (experience.md §6).
+  the record]; `UILevelUpText` plays with the XP meter's LEVEL UP word, 2.15 s before the
+  menu opens (#8579) (experience.md §6).
 
 ## 6. Not built, or guessed
 
@@ -140,7 +150,7 @@ pieces with the character-creation menus (chargen.md).
   skill sheet (spend, take back, 100, reset, Done), the perk sheet
   (`fnv_game::levelup`); the menu model (pages, scrolling), the test aid, the sounds
   (`nvf-play`).
-- Smoke test `levelup-menu` (tools/smoke/scenarios.toml): the test aid
+- Smoke test `levelup-menu` (tools/smoke/scenarios/): the test aid
   `NVF_PLAY_TEST_LEVELUP` levels to 2 and plays both pages (refusals, a faint perk
   refused, a perk taken, given back, Back, Done with Intense Training), then
   `NVF_PLAY_TEST_CHARGEN` plays the attributes page (Done refused, a point given, taken
@@ -169,7 +179,14 @@ pieces with the character-creation menus (chargen.md).
   Stonewall (8) [observed: the levels are the records' DATA, `fnvtool esm decode`].
   Bug Stomper and Set Lasers for Fun (level 0, no condition: challenge rewards) are not
   listed. A faint row can be chosen to read it; taking it is refused [design: no sound
-  or message was seen].
+  or message was seen]. Session-only `SetPerkLevel`, `SetPerkFlag` (0 trait, 1 playable,
+  2 hidden), and `LNSetIsPlayable` on `PERK` forms update `Game::perk_def`
+  (`Lu3State::perk_edits`, carried across same-run loads via `Game::take_session` /
+  `put_session`, not saved in `GameSnapshot`) [documented: GECK wiki `SetPerkLevel` /
+  `SetPerkFlag` / `LNSetIsPlayable`; observed: `gaps2` / `gaps7` flag order, level
+  readback, and `0` return; hypothesis: session-only lifetime and live consumers], and
+  `PerkSheet::of_player`, `TraitSheet::of_player`, `chargen::requirement_line`, ITR perk
+  eligibility/conditions, `GetAllPerks`, and `revision::keeps_perk` read `Game::perk_def`.
 - **A row**: the perk's name, and the rank it would reach in brackets when the player
   has one already ("Swift Learner (2)"). A taken perk has the small square at its left.
 - **The text**: "Req: …", "Ranks: n" (all the perk's ranks: Swift Learner 3, Intense

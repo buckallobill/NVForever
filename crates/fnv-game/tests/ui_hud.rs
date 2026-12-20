@@ -6,7 +6,7 @@ use fnv_ui::{MemSource, Ui, Value};
 use crate::common;
 
 // Columns are 4:3, 16:10 and 16:9. The half-unit reticle offset follows the
-// truncated middle [hypothesis: hud.md §14, its child's 607.5/735.5/820.5].
+// truncated middle (see docs/spec-notes/hud.md §14, its child's 607.5/735.5/820.5).
 const PLACES: &[(&str, [f64; 3], f64)] = &[
     ("HitPoints", [40.0, 40.0, 40.0], 803.0),
     ("ActionPoints", [894.0, 1150.0, 1320.0], 803.0),
@@ -92,7 +92,7 @@ fn texts() -> Texts {
         xp_label: "XP".into(),
         xp_level_up: "LEVEL UP".into(),
         needs: ["H20", "FOD", "SLP", "RAD", "LMB"].map(String::from),
-        sneak: None,
+        sneak: None, sneak_warning: false,
         prompt_key: None,
         prompt_verb: None,
         frame: Default::default(),
@@ -353,6 +353,25 @@ fn standing_and_losing_the_prompt_keep_the_last_strings() {
 }
 
 #[test]
+fn the_warning_sneak_words_take_the_alternative_system_colour() {
+    // [observed: hud.md §9] `[CAUTION]` and `[DANGER]` in the HUD's alternative red, the
+    // calm words in its own colour; the colour goes with the string (#9054).
+    let mut ui = fixture();
+    let path = "HUDMainMenu/SneakMeter/sneak_nif/systemcolor";
+    for (word, warning, colour) in [("[HIDDEN]", false, 1.0), ("[CAUTION]", true, 2.0), ("[DANGER]", true, 2.0), ("[DETECTED]", false, 1.0)] {
+        let current = Texts { sneak: Some(word.into()), sneak_warning: warning, ..texts() };
+        ui_hud::write(&mut ui, all_shown(), &current);
+        ui.update();
+        assert_eq!(ui.get_float(path), Some(colour), "{word}");
+    }
+    // Standing keeps the last word and its colour, as it keeps the string.
+    ui_hud::write(&mut ui, all_shown(), &Texts { sneak: Some("[DANGER]".into()), sneak_warning: true, ..texts() });
+    ui_hud::write(&mut ui, Shown { root: true, ..Shown::default() }, &texts());
+    ui.update();
+    assert_eq!(ui.get_float(path), Some(2.0));
+}
+
+#[test]
 fn no_radiation_writes_plus_zero_and_needs_accept_plugin_words() {
     let mut ui = fixture();
     let current = Texts { radiation_value: "+9".into(), ..texts() };
@@ -434,7 +453,7 @@ fn copy_tree(omit: &[&str]) -> Ui {
     ui
 }
 
-// Ordering [observed: hud.md §14–§14.4]; uncaptured names [hypothesis: hud.md §14.6].
+// Ordering [observed: hud.md §14–§14.4]; uncaptured names (see docs/spec-notes/hud.md §14.6).
 fn assert_copy_paths(ui: &Ui) {
     for (parent, names) in [
         ("HitPoints", &["compass_window", "justify_left_text", "meter", "left_bracket"][..]),
@@ -478,6 +497,26 @@ fn assert_copy_paths(ui: &Ui) {
             ui.find_tile(&format!("HUDMainMenu/HitPoints/*:0/*:0/*:{i}"))
         );
     }
+}
+
+/// The crosshair copy has an alpha to read when its template leaves it out (a mod
+/// crosshair copies it to its own tiles every frame; absent it read -999 and no
+/// crosshair showed); a template's own alpha stays.
+#[test]
+fn the_crosshair_copy_has_an_alpha_to_read() {
+    let ui = copy_tree(&[]);
+    assert_eq!(ui.get_float("HUDMainMenu/ReticleCenter/reticle_center/alpha"), Some(255.0));
+    let files = MemSource::default().with(
+        "menus/hud.xml",
+        r#"<menu name="HUDMainMenu"><class>&hudmainmenu;</class>
+        <template name="template_reticle_center"><image name="reticle_center"><alpha>40</alpha><width>64</width><height>64</height></image></template>
+        <rect name="ReticleCenter"/></menu>"#,
+    );
+    let mut ui = Ui::new();
+    ui.load_menu(&files, "menus/hud.xml").unwrap();
+    ui_hud::build(&mut ui);
+    ui.update();
+    assert_eq!(ui.get_float("HUDMainMenu/ReticleCenter/reticle_center/alpha"), Some(40.0));
 }
 
 #[test]
@@ -992,4 +1031,62 @@ fn limb_timeline_restarts_all_broken_limbs_and_healing_starts_nothing() {
     assert!(input.frame.animation.limb_age.is_none());
     assert_eq!(ui.get_string("HUDMainMenu/crippled_limb_indicator/Head/filename").as_deref(), Some("Interface\\Stats\\head_broken.dds"));
     assert!(ui.get_float("HUDMainMenu/crippled_limb_indicator/Head/alpha").unwrap() < 0.0);
+}
+
+/// A mod's HUD text with no `width` of its own is left to the engine to measure, and stays
+/// so once the engine wrote one; a text whose file gives a width, and the vanilla pieces the
+/// engine measures on their own path, are not (#4493).
+#[test]
+fn mod_texts_without_a_width_are_measured_by_the_engine() {
+    let xml = r#"<menu name="HUDMainMenu"><rect name="ModClock"><text name="Clock"><string>12:00</string></text><text name="Sized"><width>50</width><string>x</string></text></rect><rect name="XPMeter"><text name="XPLabel"><string>XP</string></text></rect></menu>"#;
+    let mut ui = Ui::new();
+    ui.load_menu(&MemSource::default().with("hud.xml", xml), "hud.xml").unwrap();
+    let clock = ui.find_tile("HUDMainMenu/ModClock/Clock").unwrap();
+    let sized = ui.find_tile("HUDMainMenu/ModClock/Sized").unwrap();
+    let known = ui_hud::measured_texts(&ui);
+    let got = ui_hud::unmeasured_texts(&ui);
+    assert!(got.contains(&clock), "{got:?}");
+    assert!(!got.contains(&sized));
+    assert!(got.iter().all(|t| !known.contains(t)), "the vanilla pieces keep their own measure");
+    // Once the engine wrote its width (and marked it), it is still the engine's to measure.
+    ui.set_trait(clock, "width", Value::Num(40.0));
+    ui.set_trait(clock, ui_hud::MEASURED_MARK, Value::Num(1.0));
+    assert!(ui_hud::unmeasured_texts(&ui).contains(&clock));
+}
+
+#[test]
+fn script_moved_info_and_reticle_positions_persist_until_screen_or_scale_changes() {
+    let mut ui = fixture();
+    screen(&mut ui, 1280.0, 800.0);
+    ui_hud::write(&mut ui, all_shown(), &texts());
+    ui.update();
+    assert_eq!(ui.get_float("HUDMainMenu/Info/x"), Some(608.0));
+    assert_eq!(ui.get_float("HUDMainMenu/ReticleCenter/x"), Some(733.5));
+    // One-shot script relocation (e.g. moving HUDMainMenu/Info offscreen to replace the prompt).
+    assert!(ui.set_float("HUDMainMenu/Info/x", -5000.0));
+    assert!(ui.set_float("HUDMainMenu/ReticleCenter/x", -5000.0));
+    for _ in 0..3 {
+        ui_hud::write(&mut ui, all_shown(), &texts());
+        ui.update();
+    }
+    assert_eq!(ui.get_float("HUDMainMenu/Info/x"), Some(-5000.0));
+    assert_eq!(ui.get_float("HUDMainMenu/ReticleCenter/x"), Some(-5000.0));
+    // A screen-size change recomputes the layout and updates the coordinates.
+    screen(&mut ui, 1920.0, 1080.0);
+    ui_hud::write(&mut ui, all_shown(), &texts());
+    ui.update();
+    assert_eq!(ui.get_float("HUDMainMenu/Info/x"), Some(693.0));
+    assert_eq!(ui.get_float("HUDMainMenu/ReticleCenter/x"), Some(818.5));
+
+    // A startup script moving HUDMainMenu/Info offscreen right after ui_hud::build
+    // (before the very first ui_hud::write runs) keeps its override across steady frames.
+    let mut built = copy_tree(&[]);
+    assert_eq!(built.get_float("HUDMainMenu/Info/x"), Some(0.0));
+    assert!(built.set_float("HUDMainMenu/Info/x", -5000.0));
+    screen(&mut built, 1280.0, 720.0);
+    for _ in 0..3 {
+        ui_hud::write(&mut built, all_shown(), &texts());
+        built.update();
+    }
+    assert_eq!(built.get_float("HUDMainMenu/Info/x"), Some(-5000.0));
 }

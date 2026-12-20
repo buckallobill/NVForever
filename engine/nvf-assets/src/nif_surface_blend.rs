@@ -204,8 +204,8 @@ pub struct DetailQuadrant {
     pub normal_sampler: u16,
     /// The overlays in drawing order: diffuse and optional normal palette numbers, and
     /// whether the normal map is a two-component one. The first `folded` are folded into
-    /// the base draw (their colour takes the base material's colour and their normal maps
-    /// its decoding, terrain.wesl); the rest are separately drawn overflow layers.
+    /// the base draw (their colour takes the base material's colour); each normal map uses
+    /// its own format when decoded. The rest are separately drawn overflow layers.
     pub overlays: Vec<(u16, Option<u16>, bool)>,
     pub folded: usize,
     /// The base normal map is a two-component one (StandardMaterial's rule).
@@ -255,9 +255,7 @@ impl DetailQuadrant {
         let mut decode = u32::from(self.base_two_component) | u32::from(self.flip_y) << 1;
         for (k, &(diffuse, normal, two)) in self.overlays.iter().take(total).enumerate() {
             w[3] |= u32::from(normal.is_some()) << k;
-            // Folded overlays decode with the base's flags (terrain.wesl), overflow ones
-            // with their own material's.
-            let two = if k < self.folded { self.base_two_component } else { two };
+            // Folded and overflow normals both retain their own texture format.
             decode |= (u32::from(two) | u32::from(self.flip_y) << 1) << (2 + 2 * k);
             w[15 + k] = u32::from(diffuse) | u32::from(normal.unwrap_or(0)) << 16;
         }
@@ -451,7 +449,8 @@ pub fn source_material<'a>(ordinary: Option<&'a MeshMaterial3d<NifMaterial>>, bl
 /// put the landscape palette in the same table row in bindless mode.
 #[derive(Asset, AsBindGroup, Reflect, Debug, Clone)]
 #[data(50, NifSurfaceBlendUniform, binding_array(101))]
-#[bindless(limit(512), index_table(range(50..454), binding(100)))]
+#[cfg_attr(apple_metal, bindless(index_table(range(50..454), binding(100))))]
+#[cfg_attr(not(apple_metal), bindless(limit(512), index_table(range(50..454), binding(100))))]
 #[bind_group_data(NifSurfaceBlendKey)]
 pub struct NifSurfaceBlendColour {
     pub falloff: Vec4,
@@ -474,6 +473,9 @@ pub struct NifSurfaceBlendColour {
     /// terrain_repeat`, `anti_tiling`), as the ordinary type's uniform and key carry them.
     pub terrain_repeat: f32,
     pub anti_tiling: bool,
+    /// The source's authored metal gain (nif_material.rs `NifSurface::metal_gain`, #2981), in
+    /// the ordinary uniform's place (`terrain.y`).
+    pub metal_gain: f32,
     pub blended_cutout: Option<f32>,
     pub holes: Vec4,
     pub holes_edge: Vec4,
@@ -496,6 +498,8 @@ pub struct NifSurfaceBlendColour {
     /// How that height atlas is packed (the publication's [`HeightLayout`]); no binding,
     /// it reaches the shader through the key ([`NifSurfaceBlendKey`], [`blend_shader_defs`]).
     pub mesh_terrain_layout: HeightLayout,
+    pub skin: bool,
+    pub foliage: bool,
 }
 
 #[derive(Clone, Default, ShaderType)]
@@ -511,7 +515,8 @@ pub struct NifSurfaceBlendUniform {
     pub soft: Vec4,
     pub pipboy_a: Vec4,
     pub pipboy_b: Vec4,
-    /// The ordinary uniform's `terrain` (nif_material.rs `NifSurfaceUniform`), in its place.
+    /// The ordinary uniform's `terrain` (nif_material.rs `NifSurfaceUniform`: x the repeat,
+    /// y the metal gain), in its place.
     pub terrain: Vec4,
     pub mesh_terrain: Vec4,
     /// xy immutable publication origin, z enabled coverage (nine bits), w reserved.
@@ -521,7 +526,7 @@ pub struct NifSurfaceBlendUniform {
 
 impl From<&NifSurfaceBlendColour> for NifSurfaceBlendUniform {
     fn from(s: &NifSurfaceBlendColour) -> Self {
-        NifSurfaceBlendUniform { falloff: s.falloff, alpha_cut: s.alpha_cut, add_whole: s.add_whole, refraction: s.refraction * REFRACTION_SCREEN, fire_period: s.fire_period, emissive_rule: s.emissive_rule, holes: s.holes, holes_edge: s.holes_edge, soft: s.soft, pipboy_a: s.pipboy_a, pipboy_b: s.pipboy_b, terrain: Vec4::new(if crate::terrain_sampling::repeat_valid(s.terrain_repeat) { s.terrain_repeat } else { 0.0 }, 0.0, 0.0, 0.0), mesh_terrain: s.mesh_terrain, mesh_terrain_origin: s.mesh_terrain_origin, mesh_terrain_widths: s.mesh_terrain_widths }
+        NifSurfaceBlendUniform { falloff: s.falloff, alpha_cut: s.alpha_cut, add_whole: s.add_whole, refraction: s.refraction * REFRACTION_SCREEN, fire_period: s.fire_period, emissive_rule: s.emissive_rule, holes: s.holes, holes_edge: s.holes_edge, soft: s.soft, pipboy_a: s.pipboy_a, pipboy_b: s.pipboy_b, terrain: Vec4::new(if crate::terrain_sampling::repeat_valid(s.terrain_repeat) { s.terrain_repeat } else { 0.0 }, s.metal_gain, 0.0, 0.0), mesh_terrain: s.mesh_terrain, mesh_terrain_origin: s.mesh_terrain_origin, mesh_terrain_widths: s.mesh_terrain_widths }
     }
 }
 
@@ -550,6 +555,19 @@ impl From<&NifSurfaceBlendColour> for NifSurfaceBlendKey {
             // An object blended into the landscape, not a landscape layer: bevy_pbr's rule
             // decides its ambient occlusion.
             terrain_layer: false,
+            lod_terrain: false,
+            skin: s.skin,
+            foliage: s.foliage,
+            eye: false,
+            // Hair is never blended into the landscape.
+            hair: false,
+            outfit: false,
+            // A soft distance, as in the ordinary type's key (NVF_SOFT_FADE, #2868).
+            soft: s.soft.x > 0.0,
+            // HDR output, as in the ordinary type's key (a live switch prepares both again).
+            hdr: crate::nif_material::hdr_output(),
+            // An actor's head is never blended into the landscape.
+            shadow_both_sides: false,
         }, s.mesh_terrain_layout)
     }
 }
@@ -686,6 +704,7 @@ impl NifSurfaceBlendColour {
             pipboy_b: source.pipboy_b,
             terrain_repeat: source.terrain_repeat,
             anti_tiling: source.anti_tiling,
+            metal_gain: source.metal_gain,
             blended_cutout: source.blended_cutout,
             holes: source.holes,
             holes_edge: source.holes_edge,
@@ -696,6 +715,8 @@ impl NifSurfaceBlendColour {
             mesh_terrain_colour: Some(colour),
             mesh_terrain_height: Some(height.0),
             mesh_terrain_layout: height.1,
+            skin: source.skin,
+            foliage: source.foliage,
         }
     }
 }
@@ -705,6 +726,9 @@ impl MaterialExtension for NifSurfaceBlend {
     fn specialize(pipeline: &MaterialExtensionPipeline, descriptor: &mut RenderPipelineDescriptor, layout: &MeshVertexBufferLayoutRef, key: MaterialExtensionKey<Self>) -> Result<(), SpecializedMeshPipelineError> {
         NifSurface::specialize(pipeline, descriptor, layout, MaterialExtensionKey::<NifSurface> { mesh_key: key.mesh_key, bind_group_data: key.bind_group_data.0 })?;
         blend_interface(descriptor, key.bind_group_data.1);
+        // The landscape takes no bounce light, and this surface is partly the landscape's.
+        rtgi_volume_opt_out(descriptor);
+        rt_effects_opt_out(descriptor);
         Ok(())
     }
 }
@@ -727,6 +751,11 @@ mod tests {
     use super::*;
     use bevy::render::render_resource::{BindlessDescriptor, BindlessResourceType as R, FragmentState, MultisampleState};
     #[test]
+    fn blend_keeps_the_ordinary_material_slab_limit() {
+        assert_eq!(NifBlendMaterial::bindless_slot_count().unwrap().resolve(), NifMaterial::bindless_slot_count().unwrap().resolve());
+    }
+
+    #[test]
     fn enabled_interface_preserves_descriptors_and_keeps_blend_out_of_prepass() {
         for samples in [1, 4, 8] { for prepass in [false, true] {
             let mut descriptor = RenderPipelineDescriptor {
@@ -746,7 +775,7 @@ mod tests {
             assert_eq!(descriptor.fragment.as_ref().unwrap().shader_defs.contains(&"MESH_TERRAIN_BLEND".into()), !prepass);
         }}
         assert_eq!(NifSurfaceBlendUniform::min_size().get(), 192, "the ordinary rows up to #2551's terrain row (144 bytes), then three vec4s");
-        assert_eq!(crate::nif_material::NifSurfaceUniform::min_size().get(), 160, "the ordinary uniform: the same 144 bytes, then #2462's env row, which the blend type has not");
+        assert_eq!(crate::nif_material::NifSurfaceUniform::min_size().get(), 176, "the ordinary uniform: the same 144 bytes, then #2462's env row and #2841's env_how row, which the blend type has not");
     }
 
     fn textures(descriptor: &BindlessDescriptor) -> usize {
@@ -852,9 +881,10 @@ mod tests {
         assert_eq!(w[0], 1 | 2 | 4 | 8 | 2 << 8 | 3 << 12);
         assert_eq!(&w[28..], &[0, 0, 0, 0], "neither feature: words 28-31 zero");
         assert_eq!((w[1], w[2], w[3]), (3 | 4 << 16, 1 | 2 << 16, 0b101));
-        // Base: flip only. Folded overlays 0 and 1 decode as the base (two-component off even
-        // where their own map is one); overflow overlay 2 with its own two-component map.
-        assert_eq!(w[4], 0b10 | 0b10 << 2 | 0b10 << 4 | 0b11 << 6);
+        // Each folded or overflow map keeps its own format and the shared flip flag.
+        assert_eq!(w[4], 0b10 | 0b11 << 2 | 0b10 << 4 | 0b11 << 6);
+        let reverse = DetailQuadrant { base_two_component: true, overlays: vec![(5, Some(6), false), (8, Some(9), true)], folded: 1, flip_y: false, ..q.clone() }.words();
+        assert_eq!(reverse[4], 0b01_00_01, "BC5 base, three-component folded normal and BC5 overflow without flip");
         assert_eq!((f32::from_bits(w[5]), f32::from_bits(w[7]), f32::from_bits(w[12]), f32::from_bits(w[13]), f32::from_bits(w[14])), (0.5, 1.0, 0.25, -0.5, 256.0));
         assert_eq!((w[15], w[16], w[17], w[18]), (5 | 6 << 16, 7, 8 | 9 << 16, 0));
         assert_eq!(f32::from_bits(w[27]), -1.0, "the tangents' handedness");

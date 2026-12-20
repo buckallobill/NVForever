@@ -179,9 +179,9 @@ reading of the save:
   run, so GetPCCanFastTravel sees hostiles near. Where the save keeps an actor's death is
   not decoded (save-files.md §6.5: the 16 ACRE records of that layout are left out);
   the same is behind nvse.flags `acre.dead.before` and sup1's `closest.*` rows.
-- showoff3 `so3.items.bit20`, jip4 `quest.deadsea.5` and `.set5.restore`: rules the
-  no-save run matched by chance (GetEquippedItems' bit-20 mask now meets the worn suit;
-  GetQuestFlag 5's guess meets the new game's running quests), #2130.
+- jip4 `quest.deadsea.5` and `.set5.restore`: a rule the no-save run matched by chance
+  (GetQuestFlag 5's guess meets the new game's running quests), #2130. showoff3
+  `so3.items.bit20` is fixed: a mask with no slot bit picks nothing (#2130).
 
 Still differing in the save-dependent sets, by cause:
 

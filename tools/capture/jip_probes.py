@@ -9345,6 +9345,13 @@ import unlisted_rest_probes as _urp  # noqa: E402
 SETS.update(_urp.SETS)
 WRITING_SETS |= _urp.WRITING
 
+# MCM inside the pause menu and kNVSE on the player (#8796), not yet run in the original:
+# tools/capture/menu_anim_probes.py.
+import menu_anim_probes as _map  # noqa: E402
+
+SETS.update(_map.SETS)
+WRITING_SETS |= _map.WRITING
+
 def script(body):
     if body.startswith(("ref ", "float ")):
         return body + "\nEnd\n"

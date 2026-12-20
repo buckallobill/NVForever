@@ -7,7 +7,7 @@
 //! AMD's SDK calls it. Tools that replace a game's upscaler (OptiScaler) take those calls
 //! over, and a player can put AMD's own library there: FSR SDK 1.x's (FSR 3.1) or FSR SDK
 //! 2.x's loader with its upscaler library (FSR 4 where the GPU runs it). NVForever ships no
-//! such library: without one the port runs as before.
+//! such library. The launcher's optional download is tried after the manual candidates.
 //!
 //! The declarations follow the FidelityFX SDK 1.1.4 headers `ffx_api.h`, `ffx_api_types.h`,
 //! `ffx_upscale.h` and `vk/ffx_api_vk.h` (MIT, Copyright (C) 2024 Advanced Micro Devices,
@@ -49,7 +49,7 @@ pub(crate) struct Candidate {
 /// loader first (it finds its upscaler library, `amd_fidelityfx_upscaler_vk.dll`, itself),
 /// then SDK 1.x's single library.
 pub(crate) static CANDIDATES: [Candidate; 2] = [
-    Candidate { name: "amd_fidelityfx_loader_vk.dll", backend_type: CREATE_CONTEXT_DESC_TYPE_BACKEND_VK, upscaler_version: Some(UPSCALER_VERSION) },
+    Candidate { name: nvf_dlss_files::ffx::LOADER_NAME, backend_type: CREATE_CONTEXT_DESC_TYPE_BACKEND_VK, upscaler_version: Some(UPSCALER_VERSION) },
     Candidate { name: "amd_fidelityfx_vk.dll", backend_type: CREATE_CONTEXT_DESC_TYPE_BACKEND_VK_SDK1, upscaler_version: None },
 ];
 
@@ -83,17 +83,36 @@ pub(crate) fn set_enabled(on: bool) {
     }
 }
 
+/// The short name the settings page gives a FidelityFX library: SDK 2's loader or SDK 1's
+/// library. Kept to a few characters so the FSR library row's choice fits at 16:9 (#8615).
+fn library_label(name: &str) -> &'static str {
+    match CANDIDATES.iter().find(|candidate| candidate.name == name) {
+        Some(candidate) if candidate.upscaler_version.is_some() => "SDK 2",
+        Some(_) => "SDK 1",
+        None => "loaded",
+    }
+}
+
 /// What the settings page names as the folder's library: the one loaded (and whether it
-/// failed), before any load the first one whose file is beside the executable, else none.
+/// failed), before any load the first one whose file is beside the executable, else the
+/// verified download or none. Words stay short (at most 12 characters, #8615) so
+/// `Game folder (<words>)` fits the row's 392-unit value cell at 16:9.
 pub(crate) fn found() -> String {
     match std::sync::LazyLock::get(&LIBRARY) {
-        Some(Some(library)) if GAVE_UP.load(Ordering::Relaxed) => format!("{} failed", library.name),
-        Some(Some(library)) => library.name.to_string(),
+        Some(Some(library)) if GAVE_UP.load(Ordering::Relaxed) => format!("{} failed", library_label(library.name)),
+        Some(Some(library)) => library_label(library.name).into(),
         Some(None) => "none found".into(),
         None => {
             let folder = std::env::current_exe().ok().and_then(|exe| Some(exe.parent()?.to_path_buf()));
             let there = folder.and_then(|folder| CANDIDATES.iter().find(|candidate| folder.join(candidate.name).is_file()));
-            there.map_or("none found".into(), |candidate| candidate.name.to_string())
+            if let Some(candidate) = there {
+                return library_label(candidate.name).into();
+            }
+            #[cfg(windows)]
+            if std::env::current_exe().ok().and_then(|exe| Some(exe.parent()?.join(nvf_dlss_files::ffx::FOLDER_NAME).join(CANDIDATES[0].name))).is_some_and(|path| path.is_file()) {
+                return "downloaded".into();
+            }
+            "none found".into()
         }
     }
 }
@@ -336,7 +355,10 @@ pub(crate) type CreateContextFn = unsafe extern "C" fn(context: *mut *mut c_void
 pub(crate) type DestroyContextFn = unsafe extern "C" fn(context: *mut *mut c_void, allocator: *const c_void) -> ReturnCode;
 pub(crate) type DispatchFn = unsafe extern "C" fn(context: *mut *mut c_void, desc: *const Header) -> ReturnCode;
 
-/// The loaded library and the three entry points called. It stays loaded for the life of the process.
+#[cfg(windows)]
+type QueryFn = unsafe extern "C" fn(context: *mut *mut c_void, desc: *mut Header) -> ReturnCode;
+
+/// The loaded library and the entry points called. It stays loaded for the life of the process.
 pub(crate) struct Library {
     /// The name it was asked for by ([`Candidate::name`]).
     pub(crate) name: &'static str,
@@ -348,6 +370,10 @@ pub(crate) struct Library {
     pub(crate) create_context: CreateContextFn,
     pub(crate) destroy_context: DestroyContextFn,
     pub(crate) dispatch: DispatchFn,
+    #[cfg(windows)]
+    _downloaded: Option<nvf_dlss_files::ffx::Bundle>,
+    #[cfg(windows)]
+    query: Option<QueryFn>,
 }
 
 static LIBRARY: std::sync::LazyLock<Option<Library>> = std::sync::LazyLock::new(|| {
@@ -355,18 +381,28 @@ static LIBRARY: std::sync::LazyLock<Option<Library>> = std::sync::LazyLock::new(
         info!("FSR: the FidelityFX API path is off (NVF_FFX_API=0); the built-in FSR 3.1 runs");
         return None;
     }
-    for candidate in &CANDIDATES {
-        match sys::load(candidate) {
-            Ok(library) => {
-                info!("FSR: {} loaded from {}; the upscale goes through the FidelityFX API", library.name, library.path);
-                return Some(library);
-            }
-            Err(LoadError::NotThere) => {}
-            Err(LoadError::Failed(why)) => warn!("FSR: {} did not load ({why})", candidate.name),
+    let library = prefer_manual(
+        |candidate| report_load(candidate.name, sys::load(candidate)),
+        || report_load("downloaded SDK", sys::load_downloaded()),
+    )?;
+    info!("FSR: {} loaded from {}; the upscale goes through the FidelityFX API", library.name, library.path);
+    Some(library)
+});
+
+fn prefer_manual<T>(manual: impl FnMut(&Candidate) -> Option<T>, downloaded: impl FnOnce() -> Option<T>) -> Option<T> {
+    CANDIDATES.iter().find_map(manual).or_else(downloaded)
+}
+
+fn report_load(name: &str, result: Result<Library, LoadError>) -> Option<Library> {
+    match result {
+        Ok(library) => Some(library),
+        Err(LoadError::NotThere) => None,
+        Err(LoadError::Failed(why)) => {
+            warn!("FSR: {name} did not load ({why})");
+            None
         }
     }
-    None
-});
+}
 
 /// The library, loaded on the first call; `None` without one, with the setting off or
 /// `NVF_FFX_API=0`, or once it has failed in play.
@@ -393,12 +429,28 @@ enum LoadError {
 
 #[cfg(windows)]
 pub(crate) mod sys {
-    use std::ffi::CStr;
+    use std::ffi::{CStr, OsString};
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use std::path::Path;
 
+    use nvf_dlss_files::ffx::Bundle;
     use windows_sys::Win32::Foundation::{FreeLibrary, GetLastError, HMODULE};
-    use windows_sys::Win32::System::LibraryLoader::{GetModuleFileNameW, GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_APPLICATION_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32};
+    use windows_sys::Win32::System::LibraryLoader::{
+        GetModuleFileNameW, GetModuleHandleW, GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SAFE_CURRENT_DIRS,
+        LOAD_LIBRARY_SEARCH_APPLICATION_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32,
+    };
 
     use super::{Candidate, Library, LoadError};
+
+    // [design] Only System32 is searched for imports, with the safe-current-directory
+    // restriction as well. Windows validation on 2026-11-30 returned error 577 for both
+    // genuine SDK 2.4.0 DLLs with REQUIRE_SIGNED_TARGET. Bundle checks Authenticode.
+    // Win32 documents that LoadLibraryExW can still honor .local for a full path.
+    // The marker check and the loader call are separate. A writer in the executable's
+    // directory could change the marker in between, and the identity check comes after
+    // initialization. As with the DLSS preflight, this relies on the player's program
+    // directory being trusted against concurrent writers.
+    const DOWNLOADED_LOAD_FLAGS: u32 = LOAD_LIBRARY_SEARCH_SYSTEM32 | LOAD_LIBRARY_SAFE_CURRENT_DIRS;
 
     /// The file a loaded module came from.
     fn module_path(module: usize) -> String {
@@ -418,8 +470,86 @@ pub(crate) mod sys {
             return Err(LoadError::NotThere);
         }
         let wide: Vec<u16> = candidate.name.encode_utf16().chain([0]).collect();
+        load_module(candidate, &wide, LOAD_LIBRARY_SEARCH_APPLICATION_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32, None)
+    }
+
+    pub(super) fn load_downloaded() -> Result<Library, LoadError> {
+        let executable = std::env::current_exe().map_err(failed)?;
+        load_downloaded_at(&executable)
+    }
+
+    fn load_downloaded_at(executable: &Path) -> Result<Library, LoadError> {
+        let started = std::time::Instant::now();
+        let bundle = Bundle::open(executable).map_err(failed)?.ok_or(LoadError::NotThere)?;
+        super::info!("FSR: pinned AMD Vulkan DLL pair verified in {:.1} ms", started.elapsed().as_secs_f64() * 1000.0);
+        let loader = bundle.loader_path();
+        let effect = bundle.upscaler_path();
+        for path in [loader, effect] {
+            let name: Vec<u16> = path.file_name().expect("pinned DLL name").encode_wide().chain([0]).collect();
+            // SAFETY: the name is NUL-terminated. This only queries process state.
+            if !unsafe { GetModuleHandleW(name.as_ptr()) }.is_null() {
+                return Err(LoadError::Failed(format!("{} is already loaded", path.display())));
+            }
+        }
+        // AMD's v2.4.0 loader prefers an already loaded effect to the executable folder.
+        // Preload the verified effect by full path to keep a loose DLL from taking its place.
+        let effect_name = wide_path(effect);
+        bundle.check_redirection().map_err(failed)?;
+        // SAFETY: an absolute NUL-terminated path to the checked DLL, held open by the bundle.
+        let effect_module = unsafe { LoadLibraryExW(effect_name.as_ptr(), std::ptr::null_mut(), DOWNLOADED_LOAD_FLAGS) };
+        if effect_module.is_null() {
+            return Err(failed(std::io::Error::last_os_error()));
+        }
+        let result = if module_matches(effect_module, |path| bundle.matches_upscaler(path)) {
+            load_module(&super::CANDIDATES[0], &wide_path(loader), DOWNLOADED_LOAD_FLAGS, Some(bundle))
+        } else {
+            Err(LoadError::Failed("Windows redirected the pinned upscaler path".into()))
+        };
+        if result.is_err() {
+            // SAFETY: balance the reference acquired above. Success keeps it for the process.
+            unsafe { FreeLibrary(effect_module) };
+        }
+        result
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn the_downloaded_engine_route_refuses_dot_local_before_load() {
+        use std::fs;
+        let root = std::env::temp_dir().join(format!("nvf-ffx-redirection-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let executable = root.join("nvforever.exe");
+        let marker = root.join("nvforever.exe.local");
+        // Without the preflight refusal this would fail on the missing DLLs.
+        fs::create_dir(root.join(nvf_dlss_files::ffx::FOLDER_NAME)).unwrap();
+        fs::write(&executable, []).unwrap();
+        fs::write(marker, []).unwrap();
+        let result = load_downloaded_at(&executable);
+        fs::remove_dir_all(root).unwrap();
+        assert!(matches!(result, Err(LoadError::Failed(why)) if why.contains("redirection")));
+    }
+
+    fn failed(error: std::io::Error) -> LoadError {
+        LoadError::Failed(error.to_string())
+    }
+
+    fn wide_path(path: &Path) -> Vec<u16> {
+        path.as_os_str().encode_wide().chain([0]).collect()
+    }
+
+    fn module_matches(module: HMODULE, matches: impl FnOnce(&Path) -> std::io::Result<bool>) -> bool {
+        let mut name = vec![0u16; 32_768];
+        // SAFETY: the module is loaded and the buffer is writable for the specified length.
+        let length = unsafe { GetModuleFileNameW(module, name.as_mut_ptr(), name.len() as u32) } as usize;
+        length != 0 && length < name.len() && matches(Path::new(&OsString::from_wide(&name[..length]))).unwrap_or(false)
+    }
+
+    fn load_module(candidate: &Candidate, name: &[u16], flags: u32, downloaded: Option<Bundle>) -> Result<Library, LoadError> {
+        if let Some(bundle) = &downloaded {
+            bundle.check_redirection().map_err(failed)?;
+        }
         // SAFETY: a null-terminated name; the flags limit the search.
-        let module = unsafe { LoadLibraryExW(wide.as_ptr(), std::ptr::null_mut(), LOAD_LIBRARY_SEARCH_APPLICATION_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32) };
+        let module = unsafe { LoadLibraryExW(name.as_ptr(), std::ptr::null_mut(), flags) };
         if module.is_null() {
             // SAFETY: reads the calling thread's last error.
             let code = unsafe { GetLastError() };
@@ -427,13 +557,18 @@ pub(crate) mod sys {
             // 2.x's loader without `amd_fidelityfx_upscaler_vk.dll`, say).
             return Err(LoadError::Failed(if code == 126 { "Windows error 126: a library it needs is missing".into() } else { format!("Windows error {code}") }));
         }
+        if downloaded.as_ref().is_some_and(|bundle| !module_matches(module, |path| bundle.matches_loader(path))) {
+            // SAFETY: balance the reference acquired above.
+            unsafe { FreeLibrary(module) };
+            return Err(LoadError::Failed("Windows redirected the pinned loader path".into()));
+        }
         let symbol = |symbol: &CStr| {
             // SAFETY: a loaded module and a null-terminated name.
             unsafe { GetProcAddress(module, symbol.as_ptr().cast()) }.ok_or_else(|| format!("it has no {}", symbol.to_string_lossy()))
         };
         let entry_points = (|| Ok::<_, String>([symbol(c"ffxCreateContext")?, symbol(c"ffxDestroyContext")?, symbol(c"ffxConfigure")?, symbol(c"ffxQuery")?, symbol(c"ffxDispatch")?]))();
-        // All five are asked for, as a library of the API has them; three are called.
-        let [create_context, destroy_context, _configure, _query, dispatch] = match entry_points {
+        // Resolve the five API exports before publishing the library.
+        let [create_context, destroy_context, _configure, query, dispatch] = match entry_points {
             Ok(entry_points) => entry_points,
             Err(why) => {
                 // SAFETY: the module loaded above, unused: nothing of it was called.
@@ -451,6 +586,8 @@ pub(crate) mod sys {
                 create_context: std::mem::transmute::<unsafe extern "system" fn() -> isize, super::CreateContextFn>(create_context),
                 destroy_context: std::mem::transmute::<unsafe extern "system" fn() -> isize, super::DestroyContextFn>(destroy_context),
                 dispatch: std::mem::transmute::<unsafe extern "system" fn() -> isize, super::DispatchFn>(dispatch),
+                query: downloaded.as_ref().map(|_| std::mem::transmute::<unsafe extern "system" fn() -> isize, super::QueryFn>(query)),
+                _downloaded: downloaded,
             })
         }
     }
@@ -462,6 +599,10 @@ mod sys {
 
     /// AMD's library is a Windows DLL.
     pub(super) fn load(_candidate: &Candidate) -> Result<Library, LoadError> {
+        Err(LoadError::NotThere)
+    }
+
+    pub(super) fn load_downloaded() -> Result<Library, LoadError> {
         Err(LoadError::NotThere)
     }
 }
@@ -568,6 +709,32 @@ struct CreateDescs {
     backend: CreateBackendVk,
 }
 
+/// Diagnostic for the pinned SDK 2.4.0 API. Its provider can differ by GPU.
+#[cfg(windows)]
+fn log_downloaded_provider(query: QueryFn, context: &mut *mut c_void) {
+    // [documented: AMD FidelityFX SDK v2.4.0, api/include/ffx_api.h]
+    #[repr(C)]
+    struct ProviderVersion {
+        header: Header,
+        version_id: u64,
+        version_name: *const std::ffi::c_char,
+    }
+    const GET_PROVIDER_VERSION: u64 = 6;
+    let mut version = ProviderVersion {
+        header: Header { ty: GET_PROVIDER_VERSION, next: std::ptr::null_mut() },
+        version_id: 0,
+        version_name: std::ptr::null(),
+    };
+    // SAFETY: the context was just created by this library and the descriptor matches
+    // its pinned SDK header. The returned name is borrowed only during this call.
+    let result = unsafe { query(context, &mut version.header) };
+    if result == RETURN_OK && !version.version_name.is_null() {
+        // SAFETY: the SDK returns a NUL-terminated provider name on success.
+        let name = unsafe { std::ffi::CStr::from_ptr(version.version_name) };
+        info!("FSR: downloaded AMD FidelityFX SDK 2.4.0 initialized provider {}", name.to_string_lossy());
+    }
+}
+
 /// An upscale context of the library, for one pair of sizes.
 pub(crate) struct Upscaler {
     library: &'static Library,
@@ -626,6 +793,10 @@ impl Upscaler {
         let missing = missing_names();
         if !missing.is_empty() {
             info!("FSR: the FidelityFX API library asked for Vulkan functions this device does not have and did not call them: {missing}");
+        }
+        #[cfg(windows)]
+        if let Some(query) = library.query {
+            log_downloaded_provider(query, &mut context);
         }
         Ok(Self { library, context, _descs: descs, device: device.clone() })
     }
@@ -751,6 +922,40 @@ mod tests {
         let [sdk2, sdk1] = &CANDIDATES;
         assert_eq!((sdk2.name, sdk2.backend_type, sdk2.upscaler_version), ("amd_fidelityfx_loader_vk.dll", 0x0100_0003, Some(UPSCALER_VERSION)));
         assert_eq!((sdk1.name, sdk1.backend_type, sdk1.upscaler_version), ("amd_fidelityfx_vk.dll", 0x3, None));
+    }
+
+    #[test]
+    fn manual_candidates_precede_the_download_and_no_library_means_built_in() {
+        assert_eq!(prefer_manual(|c| Some(c.name), || panic!("manual SDK 2 wins")), Some(CANDIDATES[0].name));
+        assert_eq!(
+            prefer_manual(|c| c.upscaler_version.is_none().then_some(c.name), || panic!("manual SDK 1 wins")),
+            Some(CANDIDATES[1].name)
+        );
+        assert_eq!(prefer_manual(|_| None, || Some("verified ffx")), Some("verified ffx"));
+        assert_eq!(prefer_manual::<()>(|_| None, || None), None);
+    }
+
+    /// #8615: the row's value cell at 16:9 is 392 units, and the game's font measured the
+    /// old 48-character wording at 677 units (~14.1 a character). Every state's words are
+    /// at most 12 characters, so `Game folder (<words>)` is at most 26 characters and never
+    /// nests a parenthesis.
+    #[test]
+    fn the_found_words_fit_the_fsr_library_row() {
+        assert_eq!(library_label(CANDIDATES[0].name), "SDK 2");
+        assert_eq!(library_label(CANDIDATES[1].name), "SDK 1");
+        let words = CANDIDATES
+            .iter()
+            .flat_map(|candidate| {
+                let short = library_label(candidate.name);
+                [short.to_string(), format!("{short} failed")]
+            })
+            .chain(["downloaded".into(), "none found".into(), library_label("unlisted.dll").into()]);
+        for words in words {
+            assert!(words.len() <= 12, "{words:?} is {} characters", words.len());
+            assert!(!words.contains('(') && !words.contains(')'), "{words:?} has parentheses");
+            let shown = format!("Game folder ({words})");
+            assert!(shown.len() <= 26, "{shown:?} is {} characters", shown.len());
+        }
     }
 
     #[test]

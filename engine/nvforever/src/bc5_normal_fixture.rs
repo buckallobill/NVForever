@@ -19,6 +19,9 @@ pub fn dds(code: &[u8; 4], width: u32, height: u32, block: [u8; 16]) -> Vec<u8> 
     bytes
 }
 
+/// The DXT5 block of `painted.dds`: alpha 35 on every texel (both endpoints, index 0).
+pub const PAINTED: [u8; 16] = [35, 35, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255];
+
 pub fn inputs() -> (Inputs, World) {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
@@ -34,6 +37,9 @@ pub fn inputs() -> (Inputs, World) {
         std::fs::write(root.join("textures").join(name), dds(&code, w, h, block)).unwrap();
     }
     std::fs::write(root.join("textures/old.dds"), dds(b"DXT5", 4, 4, [255; 16])).unwrap();
+    // A painted specular mask (alpha 35): old.dds's all-255 alpha holds none as a normal map
+    // (nvf_assets `texture::FULL_MASK_MEAN`, #6232).
+    std::fs::write(root.join("textures/painted.dds"), dds(b"DXT5", 4, 4, PAINTED)).unwrap();
     let mut world = headless_world();
     world.insert_resource(GameData::new(Arc::new(fnv_vfs::Vfs::open(&root, &[]).unwrap()), Arc::new(fnv_nif::Schema::default())));
     world.init_resource::<TextureCache>();
@@ -45,16 +51,24 @@ pub fn inputs() -> (Inputs, World) {
     (Inputs(root), world)
 }
 
-pub fn normal(images: &Assets<Image>, handle: &Handle<Image>, size: UVec2) {
+pub fn normal(images: &Assets<Image>, handle: &Handle<Image>, size: UVec2, native: bool) {
     let image = images.get(handle).unwrap();
-    assert_eq!(image.texture_descriptor.format, TextureFormat::Rgba8Unorm);
     assert_eq!(image.size(), size);
+    if native {
+        let mut block = [0_u8; 16];
+        block[0] = 192;
+        block[8] = 63;
+        assert_eq!(image.texture_descriptor.format, TextureFormat::Bc5RgUnorm);
+        assert_eq!(image.data.as_deref(), Some(block.as_slice()));
+        return;
+    }
+    assert_eq!(image.texture_descriptor.format, TextureFormat::Rgba8Unorm);
     assert_eq!(image.data.as_deref(), Some([192, 63, 217, 255].repeat((size.x * size.y) as usize).as_slice()));
 }
 
 impl Drop for Inputs {
     fn drop(&mut self) {
-        for name in ["signed.dds", "partial.dds", "unsigned.dds", "old.dds"] {
+        for name in ["signed.dds", "partial.dds", "unsigned.dds", "old.dds", "painted.dds"] {
             let _ = std::fs::remove_file(self.0.join("textures").join(name));
         }
         let _ = std::fs::remove_dir(self.0.join("textures"));

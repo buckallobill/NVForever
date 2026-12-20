@@ -228,6 +228,12 @@ impl GpuReadbackBufferPool {
         }
     }
 
+    fn retire_buffer(&mut self, buffer: &Buffer) {
+        if let Some(buffers) = self.buffers.get_mut(&buffer.size()) {
+            buffers.retain(|entry| entry.buffer.id() != buffer.id());
+        }
+    }
+
     fn update(&mut self, max_unused_frames: usize) {
         for (_, buffers) in &mut self.buffers {
             // Tick all the buffers
@@ -268,8 +274,8 @@ struct GpuReadback {
     pub entity: Entity,
     pub src: ReadbackSource,
     pub buffer: Buffer,
-    pub rx: Receiver<(Entity, Buffer, Vec<u8>)>,
-    pub tx: Sender<(Entity, Buffer, Vec<u8>)>,
+    pub rx: Receiver<Option<Vec<u8>>>,
+    pub tx: Sender<Option<Vec<u8>>>,
 }
 
 fn sync_readbacks(
@@ -279,13 +285,15 @@ fn sync_readbacks(
     max_unused_frames: Res<GpuReadbackMaxUnusedFrames>,
 ) {
     readbacks.mapped.retain(|readback| {
-        if let Ok((entity, buffer, data)) = readback.rx.try_recv() {
-            main_world.trigger(ReadbackComplete { data, entity });
-            buffer_pool.return_buffer(&buffer);
-            false
-        } else {
-            true
+        match readback.rx.try_recv() {
+            Ok(Some(data)) => {
+                main_world.trigger(ReadbackComplete { data, entity: readback.entity });
+                buffer_pool.return_buffer(&readback.buffer);
+            }
+            Ok(None) => buffer_pool.retire_buffer(&readback.buffer),
+            Err(_) => return true,
         }
+        false
     });
 
     buffer_pool.update(max_unused_frames.0);
@@ -402,21 +410,66 @@ fn map_buffers(mut readbacks: ResMut<GpuReadbacks>) {
     let requested = readbacks.requested.drain(..).collect::<Vec<GpuReadback>>();
     for readback in requested {
         let slice = readback.buffer.slice(..);
-        let entity = readback.entity;
         let buffer = readback.buffer.clone();
         let tx = readback.tx.clone();
         slice.map_async(wgpu::MapMode::Read, move |res| {
-            res.expect("Failed to map buffer");
-            let buffer_slice = buffer.slice(..);
-            let data = buffer_slice.get_mapped_range().unwrap();
-            let result = Vec::from(&*data);
-            drop(data);
-            buffer.unmap();
-            if let Err(e) = tx.try_send((entity, buffer, result)) {
-                debug!("Failed to send readback result: {}", e);
-            }
+            complete_mapping(res, &tx, || {
+                // A failed range may already be unmapped or destroyed. Retire it
+                // without another wgpu operation in that case.
+                let data = buffer.slice(..).get_mapped_range().ok()?;
+                let result = Vec::from(&*data);
+                drop(data);
+                buffer.unmap();
+                Some(result)
+            });
         });
         readbacks.mapped.push(readback);
+    }
+}
+
+// `None` is a terminal completion too. The render world drops the failed staging buffer
+// and only sends a public ReadbackComplete event when it has usable bytes.
+fn complete_mapping(
+    mapped: Result<(), wgpu::BufferAsyncError>,
+    tx: &Sender<Option<Vec<u8>>>,
+    read: impl FnOnce() -> Option<Vec<u8>>,
+) {
+    let data = match mapped {
+        Err(error) => {
+            warn!("GPU readback map_async failed: {error}");
+            None
+        }
+        Ok(()) => {
+            let data = read();
+            if data.is_none() {
+                warn!("GPU readback get_mapped_range failed");
+            }
+            data
+        }
+    };
+    if let Err(error) = tx.try_send(data) {
+        debug!("Failed to send readback result: {error}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn map_failure_completes_without_reading_the_range() {
+        let (tx, rx) = async_channel::bounded(1);
+        complete_mapping(Err(wgpu::BufferAsyncError), &tx, || {
+            panic!("read after a failed map")
+        });
+        assert_eq!(rx.try_recv(), Ok(None));
+    }
+
+    #[test]
+    fn range_failure_completes_after_a_successful_map() {
+        let (tx, rx) = async_channel::bounded(1);
+        complete_mapping(Ok(()), &tx, || None);
+        assert_eq!(rx.try_recv(), Ok(None));
     }
 }
 

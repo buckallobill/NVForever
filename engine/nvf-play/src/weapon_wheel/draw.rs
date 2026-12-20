@@ -7,10 +7,11 @@
 //! - The eight slices and the hub: annular sectors drawn by a small shader
 //!   ([`SliceMaterial`], `slice.wesl`), near-black with a dim amber outline, the picked one
 //!   amber with a full outline and a bright arc outside the rim.
-//! - Each slot's picture: its item's own (`ICON`, the Pip-Boy's), tinted with the
-//!   interface colour, else the game's hotkey type icon for its kind
-//!   (`interface\icons\typeicons\hot_keys_icon_*.dds`); slot 2 the Ammo Swap icon. Its
-//!   number by the hub, its count (ammunition carried, or items) under the picture.
+//! - Each slot's picture: its `SetItemHotkeyIconPath` override when set, else its item's
+//!   own (`ICON`, the Pip-Boy's), tinted with the interface colour, else the game's hotkey
+//!   type icon for its kind (`interface\icons\typeicons\hot_keys_icon_*.dds`); slot 2 the
+//!   Ammo Swap icon. Its number by the hub, its count (ammunition carried, or items) under
+//!   the picture.
 //! - The hub: the picked slot's kind and name, its figures as bars (DAM, DPS, WG, VAL, CND
 //!   of a weapon; DT … of apparel), its ammunition; for slot 2 the equipped weapon's
 //!   ammunition choices and what of each is carried.
@@ -18,8 +19,8 @@
 //!   interface colour.
 
 use super::{WeaponWheel, DARKEN};
-use crate::hotkeys::{Hotkeys, AMMO_SWAP};
-use crate::interface::{amber, at, face, plain_font, set_line, Face, Pictures};
+use crate::hotkeys::Hotkeys;
+use crate::interface::{amber, at, plain_font, screen_face, set_line, Face, Pictures};
 use crate::sim::SimState;
 use crate::PlaySet;
 use bevy::image::CompressedImageFormatSupport;
@@ -35,14 +36,14 @@ use nvf_assets::GameData;
 /// The wheel's square, interface units, and how far above the middle of the view it
 /// stands [design: the owner's picture, the mockups].
 pub const SIZE: f32 = 824.0;
-const RAISE: f32 = 20.0;
+pub(crate) const RAISE: f32 = 20.0;
 /// The slices' radii, the hub's, the gap between slices (degrees each side) and the lit
 /// rim's band outside the slices.
 pub const OUTER: f32 = 372.0;
 pub const INNER: f32 = 178.0;
-const HUB: f32 = 168.0;
+pub(crate) const HUB: f32 = 168.0;
 const GAP: f32 = 1.6;
-const RIM: [f32; 2] = [380.0, 392.0];
+pub(crate) const RIM: [f32; 2] = [380.0, 392.0];
 // The rim stays inside the square, the hub inside the slices.
 const _: () = assert!(RIM[1] < SIZE / 2.0 && HUB < INNER && INNER < OUTER && OUTER < RIM[0]);
 
@@ -56,7 +57,7 @@ const ROW: f32 = 22.0;
 const RULE_ROOM: f32 = 10.0;
 const BAR_HALF: f32 = 112.0;
 /// An outline's width.
-const LINE: f32 = 2.0;
+pub(crate) const LINE: f32 = 2.0;
 /// An unpicked slice's picture and count are drawn at this strength; a slot whose item
 /// is not carried at half that.
 const DIM: f32 = 0.62;
@@ -67,10 +68,10 @@ const FULL_WEIGHT: f32 = 20.0;
 const FULL_VALUE: f32 = 2000.0;
 const FULL_DT: f32 = 40.0;
 
-const MATTE: &str = "Interface\\companion_wheel\\hud_comp_bkg.dds";
+pub(crate) const MATTE: &str = "Interface\\companion_wheel\\hud_comp_bkg.dds";
 const SWAP: &str = "Interface\\Icons\\typeicons\\hot_keys_icon_ammoswap.dds";
-const FONT_1: &str = "textures\\fonts\\glow_monofonto_large.fnt";
-const FONT_3: &str = "textures\\fonts\\glow_monofonto_medium.fnt";
+pub(crate) const FONT_1: &str = "textures\\fonts\\glow_monofonto_large.fnt";
+pub(crate) const FONT_3: &str = "textures\\fonts\\glow_monofonto_medium.fnt";
 const SHADER: &str = "embedded://nvf_play/weapon_wheel/slice.wesl";
 
 /// The slice shader's numbers (`slice.wesl`).
@@ -107,7 +108,7 @@ pub fn build(app: &mut App) {
 
 /// A slice's shape and colours: `from`/`to` in degrees clockwise from up, radii in
 /// interface units.
-fn slice_uniform(from: f32, to: f32, inner: f32, outer: f32, fill: Color, edge: Color, line: f32) -> SliceUniform {
+pub(crate) fn slice_uniform(from: f32, to: f32, inner: f32, outer: f32, fill: Color, edge: Color, line: f32) -> SliceUniform {
     let half = SIZE / 2.0;
     SliceUniform {
         fill: fill.to_linear().to_vec4(),
@@ -126,6 +127,8 @@ struct SliceView {
     empty: bool,
     /// Its item is not carried.
     gone: bool,
+    /// The slot is Ammo Swap (`Hotkeys::is_ammo_swap`).
+    swap: bool,
 }
 
 /// What the hub shows.
@@ -158,7 +161,8 @@ struct Kit {
 
 #[derive(Resource, Default)]
 struct WheelView {
-    kit: Option<Kit>,
+    /// Made again when the letters change (`crate::vector_font::screen_face`).
+    kit: crate::interface::Kept<Kit>,
     shown: Option<Shown>,
 }
 
@@ -183,13 +187,13 @@ fn ammo_name(c: &crate::combat::Combat, id: FormId) -> String {
 }
 
 /// The slices and the hub for what the slots hold now.
-fn shown(hotkeys: &Hotkeys, sim: &mut SimState, combat: Option<&crate::combat::Combat>, picked: usize, width: i32) -> Shown {
+fn shown(hotkeys: &Hotkeys, sim: &mut SimState, combat: Option<&crate::combat::Combat>, script: Option<&crate::script::ScriptState>, keep_chosen: bool, picked: usize, width: i32) -> Shown {
     let count = |sim: &SimState, id: Option<FormId>| crate::combat::player_count(sim, id);
     let in_hand = combat.and_then(|c| c.player_weapon());
     let mut slices = Vec::new();
     for (i, slot) in hotkeys.0.iter().enumerate() {
-        if i == AMMO_SWAP {
-            slices.push(SliceView { icon: Some(SWAP.into()), ..default() });
+        if hotkeys.is_ammo_swap(i) {
+            slices.push(SliceView { icon: Some(SWAP.into()), swap: true, ..default() });
             continue;
         }
         let Some(slot) = slot else {
@@ -200,24 +204,27 @@ fn shown(hotkeys: &Hotkeys, sim: &mut SimState, combat: Option<&crate::combat::C
         let item = sim.forms.item(id);
         let (carried, _) = crate::hotkeys::carried(&mut sim.world, *slot);
         let weapon = combat.and_then(|c| c.forms.weapons.get(&id));
-        let icon = item.and_then(|it| it.icon.clone()).filter(|p| !p.trim().is_empty()).or_else(|| item.map(|it| crate::pipboy::hotkey_panel::type_icon(it.kind, weapon.and_then(|w| w.skill.as_deref())).to_string()));
-        let n = match (item.map(|i| i.kind), combat, weapon) {
+        let icon = item.as_ref()
+            .and_then(|_| crate::hotkeys::icon_override(id, script))
+            .or_else(|| item.as_ref().and_then(|it| it.icon.clone()).filter(|p| !p.trim().is_empty()))
+            .or_else(|| item.as_ref().map(|it| crate::pipboy::hotkey_panel::type_icon(it.kind, weapon.and_then(|w| w.skill.as_deref())).to_string()));
+        let n = match (item.as_ref().map(|i| i.kind), combat, weapon) {
             (Some(ItemKind::Weapon), Some(c), Some(w)) if !c.forms.ammo_choices(w).is_empty() => {
-                let ammo = if in_hand == Some(id) { c.player_ammo() } else { c.forms.ammo_for(id, |a| count(sim, Some(a)) > 0) };
+                let ammo = if in_hand == Some(id) { c.player_ammo() } else { c.preferred_ammo_for(id, keep_chosen, |a| count(sim, Some(a)) > 0) };
                 Some(count(sim, ammo).to_string())
             }
             (Some(ItemKind::Weapon), _, _) if carried > 1 => Some(carried.to_string()),
             (Some(ItemKind::Aid | ItemKind::Book), _, _) => Some(carried.max(0).to_string()),
             _ => None,
         };
-        slices.push(SliceView { icon, count: n, empty: false, gone: carried <= 0 });
+        slices.push(SliceView { icon, count: n, empty: false, gone: carried <= 0, swap: false });
     }
-    let hub = hub(hotkeys, sim, combat, picked);
+    let hub = hub(hotkeys, sim, combat, keep_chosen, picked);
     Shown { picked, slices, hub, width }
 }
 
-fn hub(hotkeys: &Hotkeys, sim: &mut SimState, combat: Option<&crate::combat::Combat>, picked: usize) -> HubView {
-    if picked == AMMO_SWAP {
+fn hub(hotkeys: &Hotkeys, sim: &mut SimState, combat: Option<&crate::combat::Combat>, keep_chosen: bool, picked: usize) -> HubView {
+    if hotkeys.is_ammo_swap(picked) {
         let mut h = HubView { kind: "Ammo".into(), name: "Ammo Swap".into(), ..default() };
         let w = combat.and_then(|c| Some((c, c.player_weapon()?)));
         if let Some((c, stats)) = w.and_then(|(c, id)| Some((c, c.forms.weapons.get(&id)?))) {
@@ -233,8 +240,8 @@ fn hub(hotkeys: &Hotkeys, sim: &mut SimState, combat: Option<&crate::combat::Com
         return HubView { name: "Empty".into(), note: Some("Pip-Boy: select an item, press 1, 3-8".into()), ..default() };
     };
     let id = FormId(slot.item);
-    let name = crate::menu::model::display_name(sim.forms, id);
-    let Some(item) = sim.forms.item(id).cloned() else { return HubView { name, ..default() } };
+    let name = crate::menu::model::display_name(&sim.world, id);
+    let Some(item) = sim.forms.item(id) else { return HubView { name, ..default() } };
     let (carried, _) = crate::hotkeys::carried(&mut sim.world, slot);
     let mut h = HubView { kind: kind_name(item.kind).into(), name, ..default() };
     let condition = sim.world.peek(FormId::PLAYER_REF).and_then(|s| s.inventory.as_ref()).and_then(|i| i.condition_in_use(id));
@@ -253,7 +260,7 @@ fn hub(hotkeys: &Hotkeys, sim: &mut SimState, combat: Option<&crate::combat::Com
                         let a = c.player_ammo();
                         let (loaded, besides) = c.hud_weapon(sim).ammo.unwrap_or((0, 0));
                         h.ammo = Some((a.map_or_else(String::new, |a| ammo_name(c, a)), format!("{loaded} / {}", loaded + besides)));
-                    } else if let Some(a) = c.forms.ammo_for(id, |a| crate::combat::player_count(sim, Some(a)) > 0) {
+                    } else if let Some(a) = c.preferred_ammo_for(id, keep_chosen, |a| crate::combat::player_count(sim, Some(a)) > 0) {
                         h.ammo = Some((ammo_name(c, a), crate::combat::player_count(sim, Some(a)).to_string()));
                     }
                 }
@@ -292,7 +299,7 @@ fn base_of(face: &Face) -> f32 {
 
 /// One line of text, its top at `top`: centred on `x` (`align` 0), from `x` (-1) or
 /// ending at `x` (1).
-fn text(p: &mut ChildSpawnerCommands, face: &Face, s: &str, x: f32, top: f32, align: i32, color: Color) {
+pub(crate) fn text(p: &mut ChildSpawnerCommands, face: &Face, s: &str, x: f32, top: f32, align: i32, color: Color) {
     let Some(line) = face.font.lines(s.trim(), None).into_iter().next() else { return };
     let left = match align {
         0 => x - line.width / 2.0,
@@ -316,10 +323,12 @@ fn draw(
     hotkeys: Res<Hotkeys>,
     mut sim: ResMut<SimState>,
     combat: Option<Res<crate::combat::Combat>>,
+    script: Option<Res<crate::script::ScriptState>>,
     roots: Query<Entity, With<WheelRoot>>,
     mut darken: Query<(Entity, &mut BackgroundColor), With<Darken>>,
     windows: Query<&Window, With<PrimaryWindow>>,
     (data, formats): (Option<Res<GameData>>, Option<Res<CompressedImageFormatSupport>>),
+    tweaks: Option<Res<crate::tweaks::TweakSettings>>,
     mut images: ResMut<Assets<Image>>,
     mut materials: ResMut<Assets<SliceMaterial>>,
     mut view: ResMut<WheelView>,
@@ -335,7 +344,8 @@ fn draw(
         (Err(_), false) => {}
     }
     let width = windows.single().map_or(1280.0, |w| 960.0 * w.width() / w.height().max(1.0));
-    let now = wheel.open.map(|o| shown(&hotkeys, &mut sim, combat.as_deref(), o.picked, width.round() as i32));
+    let keep_chosen = tweaks.as_deref().is_some_and(|t| t.keep_chosen_ammo);
+    let now = wheel.open.map(|o| shown(&hotkeys, &mut sim, combat.as_deref(), script.as_deref(), keep_chosen, o.picked, width.round() as i32));
     if now == view.shown {
         return;
     }
@@ -346,9 +356,9 @@ fn draw(
     let Some(s) = now else { return };
     let bc = crate::interface::bc_supported(formats.as_deref());
     let data = data.as_deref();
-    let kit = view.kit.get_or_insert_with(|| Kit {
-        large: face(FONT_1, plain_font(31.0, 12.0), data, &mut images, bc),
-        medium: face(FONT_3, plain_font(25.0, 10.0), data, &mut images, bc),
+    let kit = view.kit.get_or_make(|| Kit {
+        large: screen_face(FONT_1, plain_font(31.0, 12.0), data, &mut images, bc),
+        medium: screen_face(FONT_3, plain_font(25.0, 10.0), data, &mut images, bc),
         pictures: Pictures::load(data),
     });
     let bright = amber(255.0);
@@ -388,14 +398,14 @@ fn draw(
                     continue;
                 }
                 if let Some(icon) = &v.icon {
-                    let side = if i == AMMO_SWAP { SWAP_ICON } else { ICON };
+                    let side = if v.swap { SWAP_ICON } else { ICON };
                     picture(m, kit, data, &mut images, bc, icon, at(mid.x - side / 2.0, mid.y - side / 2.0 - 6.0, side, side), bright.with_alpha(strength));
                 }
                 if let Some(n) = &v.count {
                     text(m, &kit.medium, n, mid.x, mid.y + 40.0, 0, bright.with_alpha(strength.max(0.68)));
                 }
             }
-            hub_text(m, kit, &s.hub, c, bright);
+            hub_text(m, kit, &s.hub, c, bright, &mut images);
         });
         let hint = "Release: use      1-8 or mouse: pick      Esc: cancel";
         text(r, &kit.medium, hint, width / 2.0, top + SIZE - 10.0, 0, bright.with_alpha(0.8));
@@ -552,12 +562,50 @@ fn hub_layout(h: &HubView, large: &fnv_font::Font, medium: &fnv_font::Font, r: f
     Vec::new()
 }
 
-fn hub_text(m: &mut ChildSpawnerCommands, kit: &Kit, h: &HubView, c: f32, bright: Color) {
+/// The hub's rule with Sharp on, `w` long: the kit's line, square-ended with the dark glow
+/// [design: "check all box UIs and make sure they have their Sharp
+/// font version"].
+fn sharp_rule(w: f32) -> crate::vector_menu::Drawing {
+    crate::vector_menu::Drawing::new(w, crate::vector_menu::LINE).hline(0.0, w, 0.0)
+}
+
+/// A figure's bar `w` by [`BAR_H`] with Sharp on: its outline the kit's frame, and `fill` of
+/// the room inside it lit, edge to edge with the frame's lines.
+fn sharp_bar(w: f32, fill: f32) -> (crate::vector_menu::Drawing, Option<crate::vector_menu::Drawing>) {
+    let line = crate::vector_menu::LINE;
+    let frame = crate::vector_menu::Drawing::new(w, BAR_H).frame(0.0, 0.0, w, BAR_H);
+    let lit = (w - 2.0 * line) * fill.clamp(0.0, 1.0);
+    let inside = (lit > 0.0).then(|| crate::vector_menu::Drawing::new(w, BAR_H).block(line, line, line + lit, BAR_H - line));
+    (frame, inside)
+}
+
+/// A figure's bar's height (the game's font: a box this high with a 1-pixel border).
+const BAR_H: f32 = 10.0;
+
+fn hub_text(m: &mut ChildSpawnerCommands, kit: &Kit, h: &HubView, c: f32, bright: Color, images: &mut Assets<Image>) {
+    // Sharp: the rule and the figures' bars in vector ([`sharp_rule`], [`sharp_bar`]); the
+    // game's font keeps upstream's fills and borders.
+    let sharp = crate::vector_menu::on();
     for piece in hub_layout(h, &kit.large.font, &kit.medium.font, HUB - HUB_PAD) {
         match piece {
             Piece::Text { big, s, y, alpha } => text(m, if big { &kit.large } else { &kit.medium }, &s, c, c + y, 0, bright.with_alpha(alpha)),
+            Piece::Rule { y, half } if sharp => {
+                // Its middle where the fill's was.
+                crate::vector_menu::spawn(m, &sharp_rule(2.0 * half), c - half, c + y + 0.75 - crate::vector_menu::LINE / 2.0, bright.with_alpha(0.5), images);
+            }
             Piece::Rule { y, half } => {
                 m.spawn((at(c - half, c + y, 2.0 * half, 1.5), BackgroundColor(bright.with_alpha(0.5))));
+            }
+            Piece::Bar { label, fill, value, y, half } if sharp => {
+                let y = c + y;
+                text(m, &kit.medium, label, c - half, y, -1, bright.with_alpha(0.9));
+                let (x0, w) = (c - half + 54.0, 2.0 * half - 138.0);
+                let (frame, inside) = sharp_bar(w, fill);
+                crate::vector_menu::spawn(m, &frame, x0, y + 6.0, bright.with_alpha(0.45), images);
+                if let Some(inside) = inside {
+                    crate::vector_menu::spawn(m, &inside, x0, y + 6.0, bright.with_alpha(0.9), images);
+                }
+                text(m, &kit.medium, &value, c + half, y, 1, bright.with_alpha(0.9));
             }
             Piece::Bar { label, fill, value, y, half } => {
                 let y = c + y;
@@ -579,6 +627,24 @@ fn hub_text(m: &mut ChildSpawnerCommands, kit: &Kit, h: &HubView, c: f32, bright
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::hotkeys::AMMO_SWAP;
+
+    #[test]
+    fn a_sharp_bar_fills_its_frame_edge_to_edge() {
+        use crate::vector_menu::LINE;
+        let rect = |p: &crate::vector_hud::Part| match &p.form {
+            crate::vector_hud::Form::Rect(r) => *r,
+            _ => panic!("a line is a rectangle"),
+        };
+        let (frame, inside) = sharp_bar(100.0, 0.5);
+        assert_eq!(frame.size, Vec2::new(100.0, BAR_H));
+        assert_eq!(frame.parts.len(), 4, "the four sides");
+        let lit = rect(&inside.unwrap().parts[0]);
+        assert_eq!(lit, Rect::new(LINE, LINE, LINE + (100.0 - 2.0 * LINE) * 0.5, BAR_H - LINE));
+        // Full: to the right side's inner edge; empty: no fill.
+        assert_eq!(rect(&sharp_bar(100.0, 1.0).1.unwrap().parts[0]).max.x, 100.0 - LINE);
+        assert!(sharp_bar(100.0, 0.0).1.is_none());
+    }
 
     #[test]
     fn the_slices_sit_inside_the_square() {
@@ -641,5 +707,84 @@ mod tests {
         assert_eq!(texts(&weapon), ["WEAPONS", "Sturdy Caravan", "Shotgun", "<  20ga  >", "2 / 40"]);
         assert_eq!(hub_layout(&weapon, &large, &medium, r).iter().filter(|p| matches!(p, Piece::Bar { .. })).count(), 5);
         assert!(texts(&empty).iter().all(|l| !l.ends_with("...")), "{:?}", texts(&empty));
+    }
+
+    #[test]
+    fn hotkey_icon_override_updates_and_restores_weapon_wheel_slice_icon() {
+        use fnv_game::game::RunCtx;
+        use fnv_sim::forms::{BaseData, BaseForm, FormStore, Item};
+
+        const PISTOL: FormId = FormId(0x0000_434F);
+        const AID: FormId = FormId(0x0001_5169);
+
+        let mut forms = FormStore::default();
+        let make_item = |kind: ItemKind, icon: Option<&str>| Item {
+            kind,
+            value: Some(10),
+            money: None,
+            auto_worth: None,
+            weight: Some(1.0),
+            slots: None,
+            projectile: None,
+            health: None,
+            non_playable: false,
+            cant_drop: false,
+            armor_class: Default::default(),
+            power_armor: false,
+            armor_dr: None,
+            armor_dt: None,
+            weapon_damage: None,
+            weight_mods: [0.0; 3],
+            drawable: false,
+            not_for_npcs: false,
+            thrown: false,
+            quest_item: false,
+            icon: icon.map(str::to_string),
+            placed_count: None,
+            teaches: None,
+            cant_be_taken: false,
+            modulates_voice: false,
+            weapon_traits: None,
+        };
+        forms.bases.insert(PISTOL, BaseForm { id: PISTOL, sig: *b"WEAP", edid: Some("TestPistol".into()), name: Some("Test Pistol".into()), script: None, prompt: None, voice_filter: false, data: BaseData::Item(make_item(ItemKind::Weapon, Some("Interface\\Icons\\PipboyImages\\Weapons\\test_pistol.dds"))) });
+        forms.bases.insert(AID, BaseForm { id: AID, sig: *b"ALCH", edid: Some("TestAid".into()), name: Some("Test Aid".into()), script: None, prompt: None, voice_filter: false, data: BaseData::Item(make_item(ItemKind::Aid, None)) });
+
+        let forms: &'static FormStore = Box::leak(Box::new(forms));
+        let refs: &'static fnv_sim::RefTable = Box::leak(Box::new(fnv_sim::RefTable::default()));
+        let mut sim = SimState { forms, refs, world: fnv_sim::World::new(forms, refs, fnv_sim::SimConfig::default()) };
+        let mut hotkeys = Hotkeys::default();
+        hotkeys.0[0] = Some(crate::hotkeys::Slot::new(PISTOL.0, 0));
+        hotkeys.0[2] = Some(crate::hotkeys::Slot::new(AID.0, 0));
+
+        let mut script = crate::script::ScriptState::over_no_plugins();
+
+        // Vanilla (no override): slot 1 uses ICON, slot 2 stays Ammo Swap, slot 3 uses type_icon.
+        let baseline = shown(&hotkeys, &mut sim, None, Some(&script), false, 0, 1280);
+        assert_eq!(baseline.slices[0].icon.as_deref(), Some("Interface\\Icons\\PipboyImages\\Weapons\\test_pistol.dds"));
+        assert_eq!(baseline.slices[AMMO_SWAP].icon.as_deref(), Some(SWAP));
+        assert_eq!(baseline.slices[2].icon.as_deref(), Some(crate::pipboy::hotkey_panel::type_icon(ItemKind::Aid, None)));
+        assert_eq!(shown(&hotkeys, &mut sim, None, None, false, 0, 1280), baseline);
+
+        // SetItemHotkeyIconPath with leading textures/ and forward slashes normalises cleanly.
+        let run = |script: &mut crate::script::ScriptState, body: &str| {
+            script.rt.as_mut().unwrap().game.run_query(&format!("Begin Function {{ }}\n{body}\nEnd\n"), RunCtx::default()).unwrap();
+        };
+        run(&mut script, &format!(r#"SetItemHotkeyIconPath {} "Textures/Interface/Icons/CustomWheel.dds""#, PISTOL.0));
+        let custom = shown(&hotkeys, &mut sim, None, Some(&script), false, 0, 1280);
+        assert_ne!(custom, baseline, "live wheel redraw triggers on override");
+        assert_eq!(custom.slices[0].icon.as_deref(), Some("interface\\icons\\customwheel.dds"));
+        assert_eq!(custom.slices[AMMO_SWAP].icon.as_deref(), Some(SWAP));
+        assert_eq!(custom.slices[2].icon.as_deref(), Some(crate::pipboy::hotkey_panel::type_icon(ItemKind::Aid, None)));
+
+        // Live update replaces the icon immediately.
+        run(&mut script, &format!(r#"SetItemHotkeyIconPath {} "\\interface\\icons\\updated_wheel.dds""#, PISTOL.0));
+        let updated = shown(&hotkeys, &mut sim, None, Some(&script), false, 0, 1280);
+        assert_ne!(updated, custom);
+        assert_eq!(updated.slices[0].icon.as_deref(), Some("interface\\icons\\updated_wheel.dds"));
+
+        // Clearing via "" restores the item's default icon.
+        run(&mut script, &format!(r#"SetItemHotkeyIconPath {} """#, PISTOL.0));
+        let restored = shown(&hotkeys, &mut sim, None, Some(&script), false, 0, 1280);
+        assert_eq!(restored, baseline);
     }
 }

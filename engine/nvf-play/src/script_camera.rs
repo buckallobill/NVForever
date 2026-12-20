@@ -3,10 +3,10 @@
 //! third-person camera (SetCameraTranslate, SetCameraRotate) are put on it, and the
 //! camera's place, angles and field of view are told to the game for
 //! GetCameraTranslation and WorldToScreen. The fly camera, when on, is
-//! left alone (`free_cam` puts the view there after this).
+//! left alone; `free_cam::fly` puts the view there first, so what is told is where the
+//! view really is (a script that projects through a camera it flew there reads it).
 
 use crate::control::PlayerControl;
-use crate::player::Player;
 use crate::script::ScriptState;
 use crate::{space, PlayerCamera, PlaySet};
 use bevy::prelude::*;
@@ -16,7 +16,7 @@ pub struct ScriptCameraPlugin;
 
 impl Plugin for ScriptCameraPlugin {
     fn build(&self, app: &mut App) {
-        app.add_systems(Update, script_camera.in_set(PlaySet::Physics).after(crate::control::place_camera));
+        app.add_systems(Update, script_camera.in_set(PlaySet::Physics).after(crate::control::place_camera).after(crate::free_cam::fly));
     }
 }
 
@@ -28,33 +28,42 @@ fn aim(from: [f32; 3], to: [f32; 3]) -> (f32, f32) {
     (d[0].atan2(d[1]), d[2].atan2(flat.max(1e-6)))
 }
 
-pub(crate) fn script_camera(mut script: Option<ResMut<ScriptState>>, control: Res<PlayerControl>, player: Option<Res<Player>>, mut cams: Query<(&mut Transform, &Projection), With<PlayerCamera>>) {
+pub(crate) fn script_camera(mut script: Option<ResMut<ScriptState>>, control: Res<PlayerControl>, mut cams: Query<(&mut Transform, &Projection), With<PlayerCamera>>) {
     let Some(rt) = script.as_deref_mut().and_then(|s| s.rt.as_mut()) else { return };
     let Ok((mut t, projection)) = cams.single_mut() else { return };
     let third = control.third_person_view();
+    {
+        let (yaw, pitch, roll) = t.rotation.to_euler(EulerRot::YXZ);
+        rt.game.ui.camera.natural_rotation = Some([-pitch.to_degrees(), roll.to_degrees(), (-yaw).to_degrees()]);
+    }
     let (fly, over, rot, track) = (rt.game.ui.camera.fly_on, rt.game.ui.camera.translate_override, rt.game.ui.camera.rotate_override, rt.game.ui.camera.rotate_track);
     if third && !fly {
-        if let (Some(o), Some(p)) = (over, player.as_deref()) {
-            // The player's frame: x right, y ahead, z up, turned by the heading.
-            let (s, c) = p.heading.sin_cos();
-            let at = [p.feet[0] + o[0] * c + o[1] * s, p.feet[1] - o[0] * s + o[1] * c, p.feet[2] + o[2]];
-            t.translation = space::to_bevy(at);
+        if let Some(o) = over {
+            // The override is a place in the world [hypothesis: ext-jg-nif-camera.md §2].
+            t.translation = space::to_bevy(o);
         }
-        if rot.iter().any(Option::is_some) || track.is_some() {
+        let base = rt.game.ui.camera.rotate_base;
+        if rot.iter().any(Option::is_some) || track.is_some() || base.is_some() {
             let (yaw, mut pitch, mut roll) = t.rotation.to_euler(EulerRot::YXZ);
             let mut heading = -yaw;
+            // A captured rotation (SetCameraRotate 1 -1) is what the axes are added to,
+            // and what an axis with no override holds.
+            if let Some(b) = base {
+                (heading, pitch, roll) = (b[2].to_radians(), -b[0].to_radians(), b[1].to_radians());
+            }
             if let Some(target) = track.and_then(|r| rt.game.ref_pos_rot(r)).map(|(p, _)| p) {
                 (heading, pitch) = aim(space::to_game(t.translation), target);
             }
             // X as the game's angles have it, down positive.
+            let off = base.unwrap_or([0.0; 3]);
             if let Some(x) = rot[0] {
-                pitch = -x.to_radians();
+                pitch = -(off[0] + x).to_radians();
             }
             if let Some(y) = rot[1] {
-                roll = y.to_radians();
+                roll = (off[1] + y).to_radians();
             }
             if let Some(z) = rot[2] {
-                heading = z.to_radians();
+                heading = (off[2] + z).to_radians();
             }
             t.rotation = Quat::from_euler(EulerRot::YXZ, -heading, pitch, roll);
         }

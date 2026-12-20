@@ -105,9 +105,19 @@ pub const JIP_NAMES: [&str; 1] = ["JIP NVSE Plugin"];
 /// missing" messages although NVForever runs the functions TTW calls from them
 /// (`TTW_GetPlugins` and the other `TTW_*`, StewieGetValue; `fnv_game::nvse_small`)
 /// [design, owner 2026-11-08: "technically the dll is present, just in engine"]:
-/// Stewie's Tweaks is reported at 941, the lowest TTW 3.4 accepts, and ttw_nvse at 1,
-/// as TTW only asks whether it is there. Most of Stewie's tweaks themselves are not
-/// built (ext-small.md).
+/// Stewie's Tweaks started at 941 (TTW 3.4's minimum), was promoted to 945 once the
+/// 9.42–9.45 changelog features and Casino Rewards Fix 1.1 consumers were verified
+/// (#3179), promoted to 960 once the 9.50–9.60 changelog features, live
+/// `StewVal`/`StewieGetValue` settings, live `GetPipBoyMode`, and menu search-bar tile
+/// publication were verified (#3183), promoted to 970 once the 9.65–9.70 changelog
+/// features, `bPreventSwitchWhenEmptyingCategory`, and Barter Categories Icons' menu-open,
+/// menu-click, and key/button event paths were verified (#3184), and promoted to 975 once
+/// the 9.71–9.75 features (`bRadiationCausesRadioStatic`, `bShowModNameInPerkDescriptions`
+/// live `StewVal`/`StewieGetValue` bindings, `bRememberWeaponAmmos`, `bRunningCostsAP`,
+/// `bBarterCheckActorBuySellFlags`, and modular `Tweaks\INIs`/`Tweaks\GameSettings` with
+/// explicit `NVForever.ini` override precedence) were verified (#3193, ext-version.md §5.1);
+/// ttw_nvse stays at 1, as TTW only asks whether it is there. Higher versions (980–1005)
+/// remain unpromoted until a gated feature requires and verifies them.
 ///
 /// The same holds for every other plugin whose functions the engine builds: a mod that
 /// asks `IsPluginInstalled "SUP NVSE Plugin"` before calling SUP's functions got 0 and
@@ -120,23 +130,49 @@ pub const JIP_NAMES: [&str; 1] = ["JIP NVSE Plugin"];
 ///   1.2 for both; GetPluginVersion, "usually the version times 100"]. The numbers read
 ///   on the owner's install for the plugins above are at or over the same figure for
 ///   theirs (JIP 57.30 = 57.30, JohnnyGuitar 528 = 5.28, ShowOff 184 ≥ 1.83, kNVSE 37 ≥ 30).
-/// - SUP, JIP PP LN, AnhNVSE, NX and UIO at [`UNOBSERVED_VERSION`]: their pages name no
-///   version and none was read in the original.
+/// - SUP, JIP PP LN, AnhNVSE, NX, UIO and ClimateControl at [`UNOBSERVED_VERSION`]:
+///   their catalogue functions have no documented version floor or observed version.
+/// - Improved Console (`"Improved Console"`) at `3.0` [documented: ext-version.md §2a
+///   registered name `"Improved Console"`; observed: Fallout: New Vegas 1.4.0.525 +
+///   xNVSE 6.4.9 + Improved Console v3 (10 official masters), `nvse.log` version `3`,
+///   `GetPluginVersion "Improved Console" == 3`]. It has no script functions of its own:
+///   NVForever provides persistent console locals (`int`/`float`/`ref`/`string_var`/
+///   `array_var`) and transparent expression/statement result printing directly in the
+///   interactive console (`docs/design/console.md`, `docs/spec-notes/ext-version.md` §5).
 ///
 /// UIO has no script functions: the engine reads its `uio\public` lists itself
 /// (`fnv_ui`), which is all the plugin does for a mod that asks whether it is there.
-/// Not reported, though the catalogue has functions of theirs: yUI (its two ySI trait
-/// functions are built, its menus are not, and a mod that finds it goes on to read its
-/// tiles), and the plugins whose registered name no page gives (ITR, One111, ppNVSE,
+/// `"yUI"` stays out of [`PLUGINS`] so unmodded vanilla sessions leave it absent, while
+/// `Host::dynamic_plugin_version` reports `"yUI"` at `140.0` only when yUI/ySI Data files
+/// are installed.
+///
+/// ITR NVSE as `"itr-nvse"` at `20300` (its 2.3.0) [observed, operator report: the
+/// `itr230` capture set, 2026-12-04, asks `IsPluginInstalled`/`GetPluginVersion
+/// "itr-nvse"` and names the plugin `itr-nvse` 20300 (2.3.0) in the original; ext-itr.md].
+/// Every ITR row of the function catalogue (126) reaches a handler
+/// (`crates/fnv-game/data/extender_registry.tsv`), and its events are dispatched
+/// (ext-itr.md, ITR:OnCornerMessage among them, #9041); ext-version.md §5 (#9040).
+///
+/// Still not reported: the plugins whose registered name no page gives (One111, ppNVSE,
 /// vheyes-nvse and the smaller ones): ext-version.md §6.
-pub const PLUGINS: [(&str, f64); 15] = [
+pub const PLUGINS: [(&str, f64); 22] = [
     ("JIP NVSE Plugin", JIP_VERSION),
     ("JIP LN NVSE", JIP_VERSION),
+    // Legacy Lutana NVSE alias: Lutana NVSE was merged into JIP LN NVSE in v40.00
+    // (2017-03-21) [documented: JIP LN NVSE Nexus mod 58277 changelog, v40.00].
+    // [observed: JIP Selective-Fire.esm v1.21 (Nexus mod 49478), QUST JIPSFMain
+    // (0x01000ADE) stage 0 result script, read with fnvtool esm decode] checks
+    // `IsPluginInstalled "lutana_nvse"` before checking `GetLNVersion > 12`. What
+    // original FNV with standalone JIP LN NVSE and no `lutana_nvse.dll` returns is
+    // unobserved here [hypothesis]; reporting `1` / `19.0` alongside JIP LN is an
+    // explicit compatibility choice [design: any version above 12 passes the JIP
+    // Selective-Fire gate; 19 is NVForever's pick].
+    ("lutana_nvse", 19.0),
     ("ShowOffNVSE Plugin", 184.0),
     ("kNVSE", 37.0),
     ("JohnnyGuitarNVSE", 528.0),
     ("MCM Extensions", 1.0),
-    ("lStewieAl's Tweaks", 941.0),
+    ("lStewieAl's Tweaks", 975.0),
     ("ttw_nvse", 1.0),
     ("CUI", 120.0),
     ("hNVSE", 120.0),
@@ -145,6 +181,21 @@ pub const PLUGINS: [(&str, f64); 15] = [
     ("AnhNVSE", UNOBSERVED_VERSION),
     ("Extensions for NVSE", UNOBSERVED_VERSION),
     ("UI Organizer Plugin", UNOBSERVED_VERSION),
+    ("ClimateControl", UNOBSERVED_VERSION),
+    ("Improved Console", 3.0),
+    // No script functions of their own; their work (engine speed-ups, a sharper local map)
+    // is the engine's own here, as UIO's lists are (ext-version.md §4). Nuclear Sunset's
+    // start-up Script Runner check shows "Outdated xNVSE plugins detected!" without them
+    // [observed in FadedLight's Nuclear Sunset fork: an installed copy's nvse.log,
+    // "Engine Optimizations; version 100", "HighResLocalMaps; version 12" (#4491)].
+    ("Engine Optimizations", 100.0),
+    ("HighResLocalMaps", 12.0),
+    // `"Plugins+"` (registered name in `docs/spec-notes/ext-version.md` §2a;
+    // correspondence with `ppNVSE` is [hypothesis]). Reports `UNOBSERVED_VERSION`
+    // pending an original-game capture [design].
+    ("Plugins+", UNOBSERVED_VERSION),
+    // ITR NVSE 2.3.0 [observed, operator report: itr230 capture, `itr-nvse` 20300].
+    ("itr-nvse", 20300.0),
 ];
 
 /// The version reported for a plugin the engine builds whose own number is neither
@@ -177,7 +228,16 @@ impl Vm<'_, '_> {
                 let id = |v: &XVal| if let XVal::Array(i) = v { Some(*i).filter(|&i| i != 0) } else { None };
                 let (Some(ia), Some(ib)) = (id(&a), id(&b)) else { return num(0.0) };
                 let store = self.store()?;
-                let list = store.array(ia).is_some_and(|x| x.kind == ArrayKind::List);
+                let (Some(ka), Some(kb)) = (store.array(ia).map(|x| x.kind), store.array(ib).map(|x| x.kind)) else {
+                    return num(0.0);
+                };
+                // Cross-kind concatenation is a no-op, and StringMap key collisions are
+                // case-insensitive [observed: `w6d11_19_ar_cat_jip_lists_maps_smap_case_and_cross`,
+                // `smap(a0=1,sz0=3,a1=99)|cross(st=2,sz=2)`].
+                if ka != kb {
+                    return num(0.0);
+                }
+                let list = ka == ArrayKind::List;
                 let mut len = store.array(ia).map_or(0, |x| x.entries.len());
                 let add: Vec<(XKey, XVal)> = store.array(ib).map(|x| x.entries.clone()).unwrap_or_default();
                 let have: Vec<XKey> = store.array(ia).map(|x| x.entries.iter().map(|(k, _)| k.clone()).collect()).unwrap_or_default();
@@ -185,7 +245,7 @@ impl Vm<'_, '_> {
                     if list {
                         self.set_element(&a, &XVal::Num(len as f64), v)?;
                         len += 1;
-                    } else if replace || !have.contains(&k) {
+                    } else if replace || !have.iter().any(|h| h.cmp(&k) == std::cmp::Ordering::Equal) {
                         self.set_element(&a, &k.value(), v)?;
                     }
                 }
@@ -260,10 +320,14 @@ impl Vm<'_, '_> {
                 let ok = i >= 0.0 && self.host.mod_name(i as u32).is_some();
                 num(if ok { i.trunc() } else { -1.0 })
             }
-            // [documented: GetFormFromMod; observed: "14" and "000014" give the player].
+            // [documented: GetFormFromMod; observed: "14" and "000014" give the player;
+            // observed: `w6d11_08_form_resolution_gffm_buildref_sourcemod`,
+            // `gffm(pad=1,d8=1,ox=1,lo=1,dm=1,mid=1,mmod=1)`].
             "getformfrommod" | "gffm" => {
                 let (p, h) = (text(val(self, 0)?).unwrap_or_default(), text(val(self, 1)?).unwrap_or_default());
-                Ok(Some(XVal::Ref(self.plugin_form(&p, &h).unwrap_or(0))))
+                let h = h.trim();
+                let h = h.strip_prefix("0x").unwrap_or(h);
+                Ok(Some(XVal::Ref(self.plugin_form(&p, h).unwrap_or(0))))
             }
             // [documented: StringToRef; observed: "00000014" gives the player] RefToString's
             // "Plugin:hex", or a whole FormID in hex.
@@ -278,8 +342,12 @@ impl Vm<'_, '_> {
             // [documented: RefToString; observed: "FalloutNV.esm:104C0C"] upper-case hex
             // without the mod index or leading zeros.
             "reftostring" => {
+                // Passed as an argument, RefToString describes the base form; called on
+                // a reference it describes the reference itself [documented: RefToString;
+                // observed: `w6d11_09_formid_strings_reftostring_stringtoref`,
+                // `rts(on=[FalloutNV.esm:104C0F],arg=[FalloutNV.esm:104C0C],dm=[DeadMoney.esm:13F71],nul=[])`].
                 let f = match c.args.first() {
-                    Some(a) => self.xeval(a)?.value()?.as_form(),
+                    Some(a) => self.xeval(a)?.value()?.as_form().map(|f| self.host.base_form(f).unwrap_or(f)),
                     None => match &c.on {
                         Some(e) => self.xeval(e)?.value()?.as_form(),
                         None => None,
@@ -458,9 +526,12 @@ impl Vm<'_, '_> {
                 })))
             }
             // The current or last hit of the actor it is called on (task J7,
-            // jip-hit-info.md §1): nothing, 0 or no form without a hit. Not built yet:
-            // projectiles and explosions (GetHitProjectile gives none, flag 8 0), fatigue
-            // damage, the 3D data.
+            // jip-hit-info.md §1): 0, no form, or ar_Null (Ar_Size -1) without a hit or on
+            // invalid GetHit3DData dataType [observed: 2026-11-23, GSDocMitchellHouse
+            // (0x00103DF9), Fallout: New Vegas 1.4.0.525 + xNVSE 6.4.9 + JIP LN 57.30 (10
+            // official base masters), #3678 / PR #3679 probe
+            // `w1_3606_hit_3d_dir_and_base_damage`: `Ar_Size (rDoc.GetHit3DData 0/1/2/9)`
+            // pre-hit returns `-1`].
             "gethitattacker" | "gethitweapon" | "gethitprojectile" | "gethithealthdamage" | "gethitlimbdamage" | "gethitfatiguedamage" | "gethitbaseweapondamage" | "gethitextendedflag" | "gethit3ddata" => {
                 let who = match &c.on {
                     Some(e) => self.xeval(e)?.value()?.as_form(),
@@ -471,17 +542,23 @@ impl Vm<'_, '_> {
                 let what = match n {
                     "gethitattacker" => "attacker",
                     "gethitweapon" => "weapon",
+                    "gethitprojectile" => "projectile",
                     "gethithealthdamage" => "health",
                     "gethitlimbdamage" => "limb",
+                    "gethitfatiguedamage" => "fatigue",
+                    "gethitbaseweapondamage" => "base_weapon",
                     "gethitextendedflag" => "flag",
-                    "gethit3ddata" => return self.jlist(Vec::new()).map(Some),
-                    "gethitprojectile" => return Ok(Some(XVal::Ref(0))),
-                    _ => return Ok(Some(XVal::Num(0.0))),
+                    "gethit3ddata" => "3d",
+                    _ => unreachable!("routed by name"),
                 };
-                Ok(Some(self.host.hit_value(who, what, k).unwrap_or(match what {
-                    "attacker" | "weapon" => XVal::Ref(0),
+                if let Some(v) = self.host.hit_value(who, what, k) {
+                    return Ok(Some(v));
+                }
+                Ok(Some(match what {
+                    "attacker" | "weapon" | "projectile" => XVal::Ref(0),
+                    "3d" => XVal::Array(0),
                     _ => XVal::Num(0.0),
-                })))
+                }))
             }
             // Names and text fields (jip-strings.md §3): a missing entry is "" [observed].
             "lngetname" => {
@@ -564,12 +641,14 @@ impl Vm<'_, '_> {
                 self.host.show_text(&text, buttons);
                 Ok(Some(XVal::Num(0.0)))
             }
+            "auxiliaryvariableeraseall" => self.aux_erase_all(c).map(Some),
             _ => self.jip_store_function(n, c),
         }
     }
 
     /// The regular-expression functions (jip-strings.md §1). The dialect is ECMAScript's
-    /// [hypothesis from ValidateRegex's error kinds]; `fancy-regex` has its groups,
+    /// [observed: `w4c_b1_24_jip_regex` (`wave4c_extenders.json`), see
+    /// docs/spec-notes/jip-strings.md §1]; `fancy-regex` has its groups,
     /// classes and back-references. An invalid pattern is a run-time error [decision: the
     /// original crashes, documented].
     pub(super) fn regex_function(&mut self, n: &str, c: &XCall) -> Result<XVal, VmError> {
@@ -610,7 +689,7 @@ impl Vm<'_, '_> {
                         if let Some(XExpr::Var { var, .. }) = c.args.get(1) {
                             self.write_var(var, XVal::Str(msg.clone()))?;
                         }
-                        XVal::Num(regex_error_code(&msg))
+                        XVal::Num(regex_error_code(&format!("{msg} {e:?}")))
                     }
                 }
             }
@@ -722,8 +801,9 @@ impl Vm<'_, '_> {
     pub(super) fn strmap_function(&mut self, n: &str, c: &XCall) -> Result<Option<XVal>, VmError> {
         let Some(op) = n.strip_prefix("auxstringmaparray") else { return Ok(None) };
         // `0|1`: every temporary (1) or saved (0) map, by name, each as a string map;
-        // no array when there is none [observed: sm.getall.0 none with no saved map,
-        // sm.getall.1 one with one temporary map; hypothesis: the flag picks the store].
+        // no array when there is none [observed: sm.getall.0, sm.getall.1, and
+        // `so_09_auxstrmap_getall_0_vs_1` (`wave4a_extenders.json`), see
+        // docs/spec-notes/ext-unlisted-rest.md §3].
         if op == "getall" {
             let temp = match self.jarg(c, 0)? {
                 Some(v) => v.num()? != 0.0,
@@ -895,6 +975,9 @@ impl Vm<'_, '_> {
         if aux && op == "getall" {
             return self.aux_get_all(c).map(Some);
         }
+        if !aux && op == "getall" {
+            return self.refmap_get_all(c).map(Some);
+        }
         let name = match self.jarg(c, 0)? {
             Some(XVal::Str(s)) => s.to_lowercase(),
             _ => return Err(VmError::Type(format!("{n} without a name"))),
@@ -954,11 +1037,6 @@ impl Vm<'_, '_> {
                 let keys = stores(self.store()?, &name).refmaps.get(&name).map(|m| m.iter().map(|(k, _)| XVal::Ref(*k)).collect()).unwrap_or_default();
                 self.jlist(keys)?
             }
-            "getall" => {
-                let pairs = stores(self.store()?, &name).refmaps.get(&name).cloned().unwrap_or_default();
-                let entries = pairs.into_iter().map(|(k, v)| (XKey::Num(f64::from(k)), v)).collect();
-                XVal::Array(self.store()?.new_array(ArrayKind::Map, entries))
-            }
             // [documented: RefMapArrayGetNext; observed: Next after the last pair is
             // ar_Null] a [key, value] list.
             "getfirst" | "getnext" => {
@@ -1008,6 +1086,42 @@ impl Vm<'_, '_> {
             _ => return Ok(None),
         };
         Ok(Some(v))
+    }
+
+    /// RefMapArrayGetAll class: a string map of RefMap name -> Map of key -> value for
+    /// class 0..=3 (0 permanent-private, 1 temporary-private, 2 permanent-public,
+    /// 3 temporary-public) [documented: RefMapArrayGetAll; observed:
+    /// `w6d11_39_refmap_iter_keys_getall_erase_validate`,
+    /// `ga(st=2,t=[StringMap],sz=1,has=1)`].
+    fn refmap_get_all(&mut self, c: &XCall) -> Result<XVal, VmError> {
+        let class = self.jindex(c, 0, 0)?;
+        let plugin = self.host.calling_plugin();
+        let x = self.store()?;
+        let s = if class.rem_euclid(2) == 1 { &x.jip_temp } else { &x.jip };
+        let private_class = (class & 2) == 0;
+        let maps: Vec<(String, Vec<(u32, XVal)>)> = s
+            .refmaps
+            .iter()
+            .filter_map(|(k, pairs)| {
+                let (bare, owner) = match k.split_once(PRIVATE) {
+                    Some((b, p)) => (b.to_string(), Some(p.to_string())),
+                    None => (k.clone(), None),
+                };
+                let public = bare.trim_start_matches('*').starts_with('_');
+                let shown = match &plugin {
+                    None => owner.is_none(),
+                    Some(p) if private_class => !public && owner.as_deref() == Some(p.as_str()),
+                    Some(_) => public,
+                };
+                shown.then(|| (bare, pairs.clone()))
+            })
+            .collect();
+        let mut entries = Vec::new();
+        for (k, pairs) in maps {
+            let inner = pairs.into_iter().map(|(f, v)| (XKey::Num(f64::from(f)), v)).collect();
+            entries.push((XKey::Str(k), XVal::Array(x.new_array(ArrayKind::Map, inner))));
+        }
+        Ok(XVal::Array(x.new_array(ArrayKind::StringMap, entries)))
     }
 
     /// AuxiliaryVariableSet…/Get…/GetType/GetSize/Erase/GetAsArray.
@@ -1103,8 +1217,10 @@ impl Vm<'_, '_> {
                 XVal::Num(count as f64)
             }
             "getasarray" => {
-                let Some(o) = self.jowner_opt(c, 1)? else { return self.jlist(Vec::new()).map(Some) };
-                let l = stores(self.store()?, name).aux.get(&o).and_then(|m| m.get(name)).cloned().unwrap_or_default();
+                let Some(o) = self.jowner_opt(c, 1)? else { return Ok(Some(XVal::Array(0))) };
+                let Some(l) = stores(self.store()?, name).aux.get(&o).and_then(|m| m.get(name)).cloned() else {
+                    return Ok(Some(XVal::Array(0)));
+                };
                 self.jlist(l)?
             }
             _ => return Ok(None),
@@ -1162,6 +1278,38 @@ impl Vm<'_, '_> {
         Ok(XVal::Array(x.new_array(ArrayKind::StringMap, entries)))
     }
 
+    /// AuxiliaryVariableEraseAll class [base]: erase every auxiliary variable on the owner
+    /// matching class 0..=3 (0 permanent-private, 1 temporary-private, 2 permanent-public,
+    /// 3 temporary-public) [documented: AuxiliaryVariableEraseAll; observed:
+    /// `w6d11_36_auxvar_scopes_erase_eraseall_and_namelen`, `ea(st=2,remT=0,remP=1)`].
+    fn aux_erase_all(&mut self, c: &XCall) -> Result<XVal, VmError> {
+        let class = self.jindex(c, 0, 0)?;
+        let Some(o) = self.jowner_opt(c, 1)? else { return Ok(XVal::Num(0.0)) };
+        let plugin = self.host.calling_plugin();
+        let x = self.store()?;
+        let s = if class.rem_euclid(2) == 1 { &mut x.jip_temp } else { &mut x.jip };
+        let private_class = (class & 2) == 0;
+        if let Some(m) = s.aux.get_mut(&o) {
+            m.retain(|k, _| {
+                let (bare, owner) = match k.split_once(PRIVATE) {
+                    Some((b, p)) => (b, Some(p)),
+                    None => (k.as_str(), None),
+                };
+                let public = bare.trim_start_matches('*').starts_with('_');
+                let erase = match &plugin {
+                    None => owner.is_none(),
+                    Some(p) if private_class => !public && owner == Some(p.as_str()),
+                    Some(_) => public,
+                };
+                !erase
+            });
+            if m.is_empty() {
+                s.aux.remove(&o);
+            }
+        }
+        Ok(XVal::Num(0.0))
+    }
+
     /// A form argument as a base form: a reference gives its base.
     fn jip_base(&mut self, v: XVal) -> Result<u32, VmError> {
         let f = v.value()?.as_form().unwrap_or(0);
@@ -1178,23 +1326,29 @@ impl Vm<'_, '_> {
 }
 
 /// ValidateRegex's code for a pattern error [documented: ValidateRegex lists the codes;
-/// which message is which is our reading, hypothesis]: 5 brackets, 6 parentheses,
-/// 7 braces, 3 escape, 4 back-reference, 9 range, 11 repeat, else 14 (unknown).
+/// observed: `w6d11_31_validateregex_error_codes_and_outvar` (`brk=5`, `par=6`, `brc=8`
+/// for `a{3,1}`, `rng=9` for `[z-a]`, `rep=11`, `esc=3`); `a{x}` (`bx=8:90`) still returns
+/// `0` under `fancy-regex`'s literal-`{` fallback (deferred follow-up); mapping of remaining
+/// `fancy-regex` error strings is our reading, hypothesis]: 5 brackets, 6 parentheses,
+/// 8 bad brace range, 7 other braces, 3 escape, 4 back-reference, 9 range, 11 repeat,
+/// else 14 (unknown).
 fn regex_error_code(msg: &str) -> f64 {
     let m = msg.to_ascii_lowercase();
     let has = |w: &[&str]| w.iter().any(|w| m.contains(w));
-    if has(&["class", "bracket"]) {
+    if has(&["repetitioncountinvalid", "invalid repetition count range", "repetition quantifier"]) {
+        8.0
+    } else if has(&["classrangeinvalid", "character class range", "range"]) {
+        9.0
+    } else if has(&["class", "bracket"]) {
         5.0
     } else if has(&["paren", "group"]) {
         6.0
-    } else if has(&["brace", "counted", "repetition quantifier"]) {
+    } else if has(&["brace", "counted"]) {
         7.0
     } else if has(&["backref"]) {
         4.0
-    } else if has(&["escape"]) {
+    } else if has(&["escape", "invalidhex"]) {
         3.0
-    } else if has(&["range"]) {
-        9.0
     } else if has(&["repeat", "repetition"]) {
         11.0
     } else {
@@ -1232,4 +1386,158 @@ fn fast_atan2(y: f64, x: f64) -> f64 {
         a = -a;
     }
     f64::from(a).to_degrees()
+}
+
+#[cfg(test)]
+mod hit_info_tests {
+    use crate::compile::{compile, Env, FormInfo};
+    use crate::vm::{ArgValue, ArrayKind, ExtStore, Host, RunOpts, Value, VarKind, Vm, XKey, XVal};
+    use crate::{decode, FunctionTable, RefIndex, VarDecl, VarRef};
+    use std::collections::HashMap;
+
+    struct NoForms;
+    impl Env for NoForms {
+        fn form(&self, _: &str) -> Option<FormInfo> {
+            None
+        }
+        fn info(&self, _: u32) -> Option<FormInfo> {
+            None
+        }
+        fn editor_id(&self, _: u32) -> Option<String> {
+            None
+        }
+        fn local_form(&self, local: u32) -> Option<u32> {
+            Some(local)
+        }
+        fn script_vars(&self, _: u32) -> Option<Vec<VarDecl>> {
+            None
+        }
+    }
+
+    struct HitHost {
+        ext: ExtStore,
+        vars: HashMap<u16, Value>,
+        calling: Option<u32>,
+        populated: bool,
+    }
+
+    impl Host for HitHost {
+        fn var_kind(&mut self, _: &VarRef) -> VarKind {
+            VarKind::Value
+        }
+        fn ext(&mut self) -> Option<&mut ExtStore> {
+            Some(&mut self.ext)
+        }
+        fn get_var(&mut self, var: &VarRef) -> Result<Value, String> {
+            let crate::ir::VarSlot::Local { index, .. } = var.var else { return Ok(Value::Num(0.0)) };
+            Ok(self.vars.get(&index).copied().unwrap_or(Value::Num(0.0)))
+        }
+        fn set_var(&mut self, var: &VarRef, value: Value) -> Result<(), String> {
+            if let crate::ir::VarSlot::Local { index, .. } = var.var {
+                self.vars.insert(index, value);
+            }
+            Ok(())
+        }
+        fn ref_value(&mut self, _: RefIndex) -> Result<Value, String> {
+            Ok(Value::Ref(0))
+        }
+        fn call(&mut self, _: u16, _: Option<Value>, _: &[ArgValue]) -> Result<Value, String> {
+            Ok(Value::Num(0.0))
+        }
+        fn calling_ref(&mut self) -> Option<u32> {
+            self.calling
+        }
+        fn hit_value(&mut self, actor: u32, what: &str, k: i64) -> Option<XVal> {
+            if !self.populated || actor != 0x0000_0014 {
+                return None;
+            }
+            Some(match what {
+                "attacker" => XVal::Ref(0x0000_00AA),
+                "weapon" => XVal::Ref(0x0000_00BB),
+                "projectile" => XVal::Ref(0xFF00_00CC),
+                "health" => XVal::Num(42.0),
+                "limb" => XVal::Num(12.5),
+                "fatigue" => XVal::Num(250.0),
+                "base_weapon" => XVal::Num(35.0),
+                "flag" => XVal::Num(if k == 8 { 1.0 } else { 0.0 }),
+                "3d" => {
+                    let vals: &[f64] = match k {
+                        0 => &[10.0, 20.0, 30.0],
+                        1 => &[0.0, 1.0, 0.0],
+                        2 => &[10.0, 20.0, 30.0, 0.0, 1.0, 0.0],
+                        _ => return None,
+                    };
+                    let entries = vals.iter().enumerate().map(|(i, &v)| (XKey::Num(i as f64), XVal::Num(v))).collect();
+                    XVal::Array(self.ext.new_array(ArrayKind::List, entries))
+                }
+                _ => return None,
+            })
+        }
+    }
+
+    fn run_block(host: &mut HitHost, decls: &str, body: &str) {
+        let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schemas/script/functions.json");
+        let table = FunctionTable::load(&p).expect("functions.json loads");
+        let src = format!("{decls}\nbegin GameMode\n{body}\nend\n");
+        let compiled = compile(&src, &table, &NoForms, None);
+        let errors: Vec<_> = compiled.errors().collect();
+        assert!(errors.is_empty(), "compile errors: {errors:?}");
+        let dec = decode(&compiled.bytes, &table);
+        assert!(dec.report.issues.is_empty(), "decode issues: {:?}", dec.report.issues);
+        host.vars.clear();
+        Vm::new(&table, host, RunOpts { strict: true, ..RunOpts::default() })
+            .run(&dec.program.blocks[0].body)
+            .expect("runs");
+    }
+
+    #[test]
+    fn hit_info_queries_route_to_host_and_fall_back_when_absent() {
+        let mut host = HitHost { ext: ExtStore::default(), vars: HashMap::new(), calling: Some(0x0000_0014), populated: false };
+        let decls = "ref rProj\nfloat fFat\nfloat fBase\nfloat fFlag8\nfloat fSz0\nfloat fSz1\nfloat fSz2\nfloat fSzBad\nfloat fP1\nfloat fA2\nfloat fB5";
+        let body = "\
+let rProj := GetHitProjectile
+let fFat := GetHitFatigueDamage
+let fBase := GetHitBaseWeaponDamage
+let fFlag8 := GetHitExtendedFlag 8
+let fSz0 := Ar_Size (GetHit3DData 0)
+let fSz1 := Ar_Size (GetHit3DData 1)
+let fSz2 := Ar_Size (GetHit3DData 2)
+let fSzBad := Ar_Size (GetHit3DData 9)";
+
+        // Absent hit -> null ref, 0.0, ar_Null (Ar_Size == -1).
+        run_block(&mut host, decls, body);
+        assert_eq!(host.vars[&1], Value::Ref(0));
+        assert_eq!(host.vars[&2], Value::Num(0.0));
+        assert_eq!(host.vars[&3], Value::Num(0.0));
+        assert_eq!(host.vars[&4], Value::Num(0.0));
+        assert_eq!(host.vars[&5], Value::Num(-1.0));
+        assert_eq!(host.vars[&6], Value::Num(-1.0));
+        assert_eq!(host.vars[&7], Value::Num(-1.0));
+        assert_eq!(host.vars[&8], Value::Num(-1.0));
+
+        // Populated hit -> routed values from Host::hit_value.
+        host.populated = true;
+        let body_full = format!(
+            "{body}\nlet fP1 := (GetHit3DData 0)[1]\nlet fA2 := (GetHit3DData 1)[1]\nlet fB5 := (GetHit3DData 2)[4]"
+        );
+        run_block(&mut host, decls, &body_full);
+        assert_eq!(host.vars[&1], Value::Ref(0xFF00_00CC));
+        assert_eq!(host.vars[&2], Value::Num(250.0));
+        assert_eq!(host.vars[&3], Value::Num(35.0));
+        assert_eq!(host.vars[&4], Value::Num(1.0));
+        assert_eq!(host.vars[&5], Value::Num(3.0));
+        assert_eq!(host.vars[&6], Value::Num(3.0));
+        assert_eq!(host.vars[&7], Value::Num(6.0));
+        assert_eq!(host.vars[&8], Value::Num(-1.0));
+        assert_eq!(host.vars[&9], Value::Num(20.0));
+        assert_eq!(host.vars[&10], Value::Num(1.0));
+        assert_eq!(host.vars[&11], Value::Num(1.0));
+
+        // Different calling ref receives absent defaults.
+        host.calling = Some(0x0000_0099);
+        run_block(&mut host, decls, body);
+        assert_eq!(host.vars[&1], Value::Ref(0));
+        assert_eq!(host.vars[&2], Value::Num(0.0));
+        assert_eq!(host.vars[&5], Value::Num(-1.0));
+    }
 }

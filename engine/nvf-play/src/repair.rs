@@ -8,7 +8,7 @@
 //! others after them and dim [observed: the owner's screenshots, C:\fnv-private\
 //! repairmenu: four bright rows, then five dim ones; the order within each part is ours,
 //! by name]. An item at full condition is not listed [owner's rule]. At the top right the
-//! vendor's "Repair Skill" and the player's "Caps"; under them "Repair All (total) A)"
+//! vendor's repair skill and the player's caps; under them "Repair All (total) A)"
 //! (dim when the player cannot pay the total) and "Done E)". For the row under the pointer
 //! or the keys: the item's picture, its condition and damage (weapons) or DT (armour) now
 //! and after the repair with the gains between ("+66 %", "+3"), and "Cost: N caps" (dim
@@ -24,7 +24,10 @@
 //! square at (223, 50), the gains in font 4 centred at 120 and 400, 90 down, the cards
 //! after the repair 140 down and the cost in font 6 230 down; the buttons right-aligned at
 //! 1010 from 75 down, 47 apart; the bottom bracket at 680. Observed: the screenshots for
-//! the words and how dim the dim rows are].
+//! the words and how dim the dim rows are]. With the Menu Font row at Sharp the headline,
+//! the cards' lines, the highlight box and the bottom bracket are the shared kit's
+//! (`crate::vector_menu`), their corners joined, and the equipped square and the arrow its
+//! square and triangle in the pictures' places.
 //!
 //! Test aid `NVF_PLAY_TEST_REPAIR=<seconds>:<action>[,…]`: `down`, `up`, `repair` (the
 //! chosen row), `all` (Repair All), `done`, `shot` (a screenshot `repair_menu.png` in the
@@ -36,12 +39,14 @@
 //! stay, [`draw`] spawns only a sheet that keeps the pointer from what is under the menu, and
 //! what the tiles are asked comes in as [`RepairServicesInput`].
 
-use crate::interface::{amber, bc_supported, face, plain_font, set_line, u, Face, Pictures};
+use crate::interface::{amber, bc_supported, plain_font, u, Pictures};
 use crate::pause::AidTime;
+use crate::menu::readability::Typeface as Face;
 use crate::script::ScriptState;
 use crate::sim::SimState;
 use crate::start_menu::{color, highlight_colors, Shade, LINE};
 use crate::ui_sounds::{UiEvent, UiMenu, UiSound};
+use crate::vector_menu::{self, Drawing, STUB};
 use crate::{PlaySet, PlayState};
 use bevy::image::CompressedImageFormatSupport;
 use bevy::input::mouse::AccumulatedMouseScroll;
@@ -89,13 +94,19 @@ const METER: Rect = Rect { min: Vec2::new(85.0, 17.0), max: Vec2::new(235.0, 37.
 /// The buttons' right end, top and spacing [documented: `RSM_ButtonRect`].
 const BUTTONS: Vec2 = Vec2::new(1010.0, 75.0);
 const BUTTON_STEP: f32 = 47.0;
-/// The sheet behind the menu [documented: `RSM_Background`, solid black at brightness 128
-/// and the background fill alpha, 1134 by 910 from (-55, -115)]: faint, as the original's,
-/// whose edge cannot be seen [observed: the owner's screenshot, 2026-10-19; the 0.75 of
-/// the other menus drew a dark box far past the frame]. The original also blurs the world
-/// behind the menu (not built). Ours darkens the whole screen as the character menus do:
-/// the owner found the world behind too bright for the text (playtest list 7 item 2,
-/// `crate::interface::top_menu_backing`) [design].
+// The sheet behind the menu [documented: `RSM_Background`, solid black at brightness 128
+// and the background fill alpha, 1134 by 910 from (-55, -115)]: faint, as the original's,
+// whose edge cannot be seen [observed: the owner's screenshot, 2026-10-19; the 0.75 of
+// the other menus drew a dark box far past the frame]. The original also blurs the world
+// behind the menu (not built). Ours darkens the whole screen as the character menus do:
+// the owner found the world behind too bright for the text (playtest list 7 item 2,
+// `crate::interface::top_menu_backing`) [design]. With the Menu Font row at Sharp only the
+// menu's box is dark, from its headline to its bottom bracket (baked with their lines,
+// `box_drawing`; the Box Background row's darkness), the rest of the screen as it is
+// [design: as the recipe menu, whose look this one shares: "crafting
+// menus should not make the whole screen dark - standardize it with the rest of the boxes -
+// dark background behind the box only and normal background elsewhere"].
+
 /// A row or a figure that cannot be had: dimmer than the rest [observed: the dim rows of
 /// the owner's screenshots stand at about two thirds of the bright ones].
 const DIM: f32 = 165.0;
@@ -108,6 +119,9 @@ const GAIN_FONT: usize = 4;
 const ROW_FONT: usize = 2;
 
 pub struct RepairPlugin;
+
+#[derive(SystemSet,Debug,Clone,Copy,PartialEq,Eq,Hash)]
+pub(crate) struct NormalInput;
 
 impl Plugin for RepairPlugin {
     fn build(&self, app: &mut App) {
@@ -124,7 +138,7 @@ impl Plugin for RepairPlugin {
         app.init_resource::<RepairServices>()
             .add_message::<RepairServicesInput>()
             .insert_resource(RepairAid(aid))
-            .add_systems(Update, (scripts_open, (keys, draw).chain().run_if(in_state(PlayState::Menu))).chain().in_set(PlaySet::Ui))
+            .add_systems(Update, (scripts_open, (keys.in_set(NormalInput), draw).chain().run_if(in_state(PlayState::Menu))).chain().in_set(PlaySet::Ui))
             .add_systems(OnExit(PlayState::Menu), close);
     }
 }
@@ -138,6 +152,17 @@ struct RepairAid(Vec<(f32, String)>);
 pub struct RepairServices(pub Option<Open>);
 
 impl RepairServices {
+    pub(crate) fn normal_same_session(&self,vendor:FormId,selected:usize)->bool {
+        self.0.as_ref().is_some_and(|o|o.vendor==vendor && o.selected==selected)
+    }
+    pub(crate) fn normal_guard(&self)->Option<crate::menu::normal_services::Guard> {
+        self.0.as_ref()?.normal_guard()
+    }
+    pub(crate) fn normal_matches(&self,guard:&crate::menu::normal_services::Guard)->bool {
+        let Some(o)=self.0.as_ref() else{return false};
+        let crate::menu::normal_services::Guard::Vendor {vendor,view}=guard else{return false};
+        *vendor==o.vendor && o.drawn.as_ref().is_some_and(|v|v.normal_matches(view))
+    }
     /// [design, #2403 / file refs] Logical repair choices and displayed conditions/costs;
     /// excludes `Open::navigated`, pointer state and drawing labels.
     pub fn progress(&self) -> Option<impl std::fmt::Debug + '_> {
@@ -166,6 +191,16 @@ pub struct Open {
 }
 
 impl Open {
+    pub(crate) fn normal_guard(&self)->Option<crate::menu::normal_services::Guard> {
+        Some(crate::menu::normal_services::Guard::Vendor {vendor:self.vendor,view:self.drawn.as_ref()?.clone()})
+    }
+    pub(crate) fn normal_owner_matches(&self,guard:Option<&crate::menu::normal_services::Guard>)->bool {
+        matches!(guard,Some(crate::menu::normal_services::Guard::Vendor {vendor,..}) if *vendor==self.vendor)
+    }
+
+    pub(crate) fn touch_view(&self) -> Option<(FormId, &View)> {
+        self.drawn.as_ref().map(|view| (self.vendor, view))
+    }
     /// What the menu showed last, for the tiles' writer: the view, and [`Open::pointer_pick`]
     /// and [`Open::navigated`].
     pub(crate) fn shown(&self) -> Option<(&View, bool, u32)> {
@@ -198,6 +233,8 @@ impl Open {
 /// on the hand-built menu do [design: repair.md §3.1].
 #[derive(Message, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RepairServicesInput {
+    /// Internal once-only request from the ordinary finger adapter.
+    CommitNormal(u64),
     /// The pointer came onto a row.
     Hover(usize),
     /// A click on a row not selected.
@@ -218,7 +255,7 @@ pub(crate) const BEYOND_WORDS: &str = "The vendor's skill is too low to repair t
 struct RepairRoot;
 
 #[derive(Component, Clone, Copy, PartialEq, Eq, Debug)]
-enum RepairButton {
+pub(crate) enum RepairButton {
     Row(usize),
     All,
     Done,
@@ -240,6 +277,8 @@ pub(crate) struct RowView {
     pub(crate) icon: Option<String>,
     /// ("DAM", now, after) or ("DT", now, after).
     pub(crate) stat: Option<(&'static str, i32, i32)>,
+    /// Resolved ySI tag/icon/template when ySI is active (`None` otherwise).
+    pub(crate) ysi: Option<fnv_game::ui_ysi::YsiItemDisplay>,
 }
 
 /// Everything the menu shows: drawn again when it changes.
@@ -260,6 +299,14 @@ pub(crate) struct View {
     pub(crate) labels: crate::pad::Labels,
 }
 
+impl View {
+    pub(crate) fn normal_matches(&self,other:&Self)->bool {
+        self.rows==other.rows && self.selected==other.selected && self.skill==other.skill
+            && self.caps==other.caps && self.total==other.total && self.all_ready==other.all_ready
+            && self.confirming==other.confirming && self.labels==other.labels
+    }
+}
+
 /// What `open` lists now (with the world in the runtime).
 fn view(rt: &mut crate::script::Runtime, sim: &mut SimState, combat: Option<&crate::combat::Combat>, open: &Open) -> View {
     let forms = sim.forms;
@@ -273,10 +320,12 @@ fn view(rt: &mut crate::script::Runtime, sim: &mut SimState, combat: Option<&cra
             settings.cost_mult *= fnv_game::tweaks::barter_repair_factor(off, barter);
         }
         let caps = rt.game.world.item_count(FormId::PLAYER_REF, CAPS).unwrap_or(0);
+        let ysi_on = rt.game.ysi_active();
         let groups: Vec<(FormId, Extra, i32)> = rt.game.world.inventory_mut(FormId::PLAYER_REF).map(|i| i.groups().collect()).unwrap_or_default();
         let mut rows = Vec::new();
         for (item, extra, count) in groups {
-            let Some(BaseData::Item(it)) = forms.get(item).map(|b| &b.data) else { continue };
+            let Some(form) = forms.get(item) else { continue };
+            let BaseData::Item(it) = &form.data else { continue };
             let gear = match it.kind {
                 ItemKind::Weapon => Gear::Weapon,
                 ItemKind::Armor if !it.non_playable => Gear::Armor,
@@ -304,9 +353,11 @@ fn view(rt: &mut crate::script::Runtime, sim: &mut SimState, combat: Option<&cra
                     ("DT", at(condition), at(to))
                 }),
             });
-            let name = crate::menu::model::display_name(forms, item);
+            // The world is the game's here (`with_world`): names a script set show (#7305).
+            let name = crate::menu::model::display_name(&rt.game.world, item);
             let label = if count > 1 { format!("{name} ({count})") } else { name.clone() };
-            rows.push(RowView { item, extra, count, name, label, condition, quote, ready, icon: it.icon.clone(), stat });
+            let ysi = ysi_on.then(|| rt.game.ysi_item_display(item)).flatten();
+            rows.push(RowView { item, extra, count, name, label, condition, quote, ready, icon: it.icon.clone(), stat, ysi });
         }
         // Those that can be repaired first [observed], by name within each part [design].
         rows.sort_by(|a, b| b.ready.cmp(&a.ready).then_with(|| a.label.cmp(&b.label)).then(a.condition.total_cmp(&b.condition)));
@@ -394,6 +445,7 @@ fn keys(
     mut moved: MessageReader<bevy::window::CursorMoved>,
     mut commands: Commands,
     mut on_tiles: MessageReader<RepairServicesInput>,
+    (mut touch,mut normal):(crate::maintenance_touch::Requests,crate::menu::normal_services::Commits),
     tweaks: Option<Res<crate::tweaks::TweakSettings>>,
 ) {
     let keys = keys.snapshot();
@@ -402,6 +454,8 @@ fn keys(
     let pointer_moved = moved.read().count() > 0;
     // What the tiles asked: read whatever else happens, so none of it waits for a later frame.
     let asked: Vec<RepairServicesInput> = on_tiles.read().copied().collect();
+    let normal_tokens:Vec<_>=asked.iter().filter_map(|a|if let RepairServicesInput::CommitNormal(t)=a {Some(*t)}else{None}).collect();
+    let mobile = touch.take(crate::maintenance_touch::Kind::Vendor);
     let Some(open) = menu.0.as_mut() else { return };
     let Some(rt) = script.and_then(|s| s.into_inner().rt.as_mut()) else { return };
     // A world aid (`crate::pause::WorldAidClock`).
@@ -417,7 +471,7 @@ fn keys(
         info!("repair menu: screenshot repair_menu.png");
         commands.spawn(bevy::render::view::screenshot::Screenshot::primary_window()).observe(bevy::render::view::screenshot::save_to_disk("repair_menu.png"));
     }
-    let v = open.drawn.clone().unwrap_or_else(|| view(rt, &mut sim, combat.as_deref(), open));
+    let mut v = open.drawn.clone().unwrap_or_else(|| view(rt, &mut sim, combat.as_deref(), open));
     let n = v.rows.len();
     let before = open.selected;
     let mut clicked = None;
@@ -443,22 +497,70 @@ fn keys(
     // After the keys: a click acts on the row it was on.
     open.chosen_on_tiles(&asked, n);
     let tile_asked = |a: RepairServicesInput| asked.contains(&a);
+    let mut touch_one = false;
+    let mut touch_done = false;
+    let mut normal_all=false;
+    // Existing physical/native selection has already run. Validate each mobile action
+    // against the actual current quote/unit/caps and current selection, not the last
+    // rendered vendor list. Only one confirmation may act in a batch.
+    for request in mobile {
+        if !crate::maintenance_touch::menu_allows(crate::maintenance_touch::Kind::Vendor, Some(&rt.game)) { continue; }
+        let live = view(rt, &mut sim, combat.as_deref(), open);
+        if !request.vendor(open.vendor, &live) { open.drawn = None; continue; }
+        use crate::maintenance_touch::Action;
+        match request.action {
+            Action::Select(i) if i < live.rows.len() => { open.selected = i; open.pointer_pick = true; open.drawn = None; }
+            Action::Scroll(by) => { open.first = crate::maintenance_touch::scroll(open.first, by, live.rows.len()); open.drawn = None; }
+            Action::Confirm if !touch_one => {
+                touch_one = live.rows.get(open.selected).is_some_and(|r| r.ready);
+                v = live;
+                if touch_one { break; }
+            }
+            Action::Cancel => { touch_done = true; break; }
+            _ => {}
+        }
+    }
+    // Resolve normal-menu touch only after existing physical/native selection.
+    // The actual current view/quote supplies eligibility; original repair_one
+    // and RepairAll below remain the only effect paths.
+    for token in normal_tokens {
+        let live=view(rt,&mut sim,combat.as_deref(),open);
+        let current=crate::menu::normal_services::Guard::Vendor {vendor:open.vendor,view:live};
+        let action=normal.resolve(token,&current,&rt.game,touch.enabled());
+        let crate::menu::normal_services::Guard::Vendor {view:live,..}=current else{continue};
+        use crate::menu::normal_services::Action;
+        match action {
+            Some(Action::Vendor(RepairServicesInput::Select(i)|RepairServicesInput::Hover(i))) if i<live.rows.len()=>{
+                open.selected=i;open.pointer_pick=true;open.drawn=None;
+            }
+            Some(Action::Vendor(RepairServicesInput::Repair))=>{
+                touch_one=live.rows.get(open.selected).is_some_and(|r|r.ready);v=live;
+                if touch_one {break}
+            }
+            Some(Action::Vendor(RepairServicesInput::All))=>{normal_all=true;v=live;break}
+            Some(Action::Vendor(RepairServicesInput::Done))=>{touch_done=true;break}
+            Some(Action::Browse(0,by))=>{
+                open.first=(open.first as i64).saturating_add(by).clamp(0,live.rows.len().saturating_sub(1) as i64) as usize;
+                open.pointer_pick=true;open.drawn=None;
+            }
+            _=>{},
+        }
+    }
     if open.selected != before {
         sounds.write(UiSound { menu: UiMenu::Repair, event: UiEvent::Focus });
         if std::mem::take(&mut open.confirming) {
             open.drawn = None;
         }
     }
-    if keys.any_just_pressed([KeyCode::KeyE, KeyCode::Escape, KeyCode::Tab]) || clicked == Some(RepairButton::Done) || act("done") || tile_asked(RepairServicesInput::Done) {
+    if keys.any_just_pressed([KeyCode::KeyE, KeyCode::Escape, KeyCode::Tab]) || clicked == Some(RepairButton::Done) || act("done") || tile_asked(RepairServicesInput::Done) || touch_done {
         info!("repair menu: done");
         sounds.write(UiSound { menu: UiMenu::Repair, event: UiEvent::Back });
         next.set(after_close(&rt.game));
         return;
     }
-    let forms = sim.forms;
     let vendor = open.vendor;
-    let one = keys.any_just_pressed([KeyCode::Enter, KeyCode::NumpadEnter]) || matches!(clicked, Some(RepairButton::Row(_))) || act("repair") || tile_asked(RepairServicesInput::Repair);
-    let all = keys.just_pressed(KeyCode::KeyA) || clicked == Some(RepairButton::All) || act("all") || tile_asked(RepairServicesInput::All);
+    let one = keys.any_just_pressed([KeyCode::Enter, KeyCode::NumpadEnter]) || matches!(clicked, Some(RepairButton::Row(_))) || act("repair") || tile_asked(RepairServicesInput::Repair) || touch_one;
+    let all = keys.just_pressed(KeyCode::KeyA) || clicked == Some(RepairButton::All) || act("all") || tile_asked(RepairServicesInput::All) || normal_all;
     // The player's Repair All Confirmation tweak: a Repair All at or over its price asks
     // first; any other repair takes the question back [design: docs/design/tweaks.md].
     let asks = tweaks.as_deref().filter(|t| t.repair_all_confirm).is_some_and(|t| v.total as f32 >= t.repair_all_threshold);
@@ -472,10 +574,12 @@ fn keys(
         sounds.write(UiSound { menu: UiMenu::Repair, event: UiEvent::Focus });
         return;
     }
-    open.confirming = false;
+    // An idle frame between deliberate presses is not another repair intent.
+    // Selection, close and a single repair retain their existing cancellation paths.
+    if one || all {open.confirming = false;}
     if one {
         let Some(r) = v.rows.get(open.selected.min(n.saturating_sub(1))) else { return };
-        let name = crate::menu::model::display_name(forms, r.item);
+        let name = crate::menu::model::display_name(&sim.world, r.item);
         match crate::script::with_world(rt, &mut sim, |rt| repair_one(rt, vendor, r)) {
             Ok((to, cost)) => {
                 info!("repair menu: repaired {name} {:.0}% -> {:.0}% for {cost} caps", r.condition * 100.0, to * 100.0);
@@ -516,32 +620,37 @@ struct RepairLook {
     gain: Face,
     row: Face,
     pictures: Pictures,
+    /// The letters it was made with (`crate::vector_font::letters`).
+    letters: u32,
 }
 
 /// A line of text whose top is at `top` (as the menu files place texts).
 fn text(p: &mut ChildSpawnerCommands, f: &Face, s: &str, x: f32, top: f32, c: Color) {
     if let Some(line) = f.font.lines(s, None).into_iter().next() {
-        set_line(p, f, &line, x, top + crate::pipboy::frame::base(&f.font), c);
+        crate::menu::readability::line(p,f,&line,Vec2::new(x,top+crate::pipboy::frame::base(&f.font)*f.scale),f.scale,c);
     }
 }
 
 fn right(p: &mut ChildSpawnerCommands, f: &Face, s: &str, x: f32, top: f32, c: Color) {
-    text(p, f, s, x - f.font.width(s), top, c);
+    text(p, f, s, x - f.width(s), top, c);
 }
 
 fn centred(p: &mut ChildSpawnerCommands, f: &Face, s: &str, x: f32, top: f32, c: Color) {
-    text(p, f, s, x - f.font.width(s) / 2.0, top, c);
+    text(p, f, s, x - f.width(s) / 2.0, top, c);
 }
 
 fn wrapped(p: &mut ChildSpawnerCommands, f: &Face, s: &str, x: f32, top: f32, width: f32, c: Color) {
-    for (i, line) in f.font.lines(s, Some(width)).iter().enumerate() {
-        set_line(p, f, line, x, top + crate::pipboy::frame::base(&f.font) + LINE_PITCH * i as f32, c);
+    for (i, line) in f.font.lines(s, Some(width/f.scale)).iter().enumerate() {
+        crate::menu::readability::line(p,f,line,Vec2::new(x,top+(crate::pipboy::frame::base(&f.font)+LINE_PITCH*i as f32)*f.scale),f.scale,c);
     }
 }
 
+/// Width reserved for a ySI row icon when ySI is active (0 in vanilla).
+const YSI_ICON_ADVANCE: f32 = 30.0;
+
 /// A row's height: its name's lines and the padding (the barter menu's rule).
-fn row_height(f: &Face, label: &str) -> f32 {
-    crate::menu::look::row_height(f.font.lines(label, Some(NAME_WRAP)).len().max(1))
+fn row_height(f: &Face, label: &str, wrap: f32) -> f32 {
+    (crate::menu::look::row_height(f.font.lines(label, Some(wrap/f.scale)).len().max(1))*f.scale).max(crate::menu::look::row_height(1))
 }
 
 fn at(x: f32, y: f32, w: f32, h: f32) -> Node {
@@ -558,11 +667,67 @@ fn bar(p: &mut ChildSpawnerCommands, r: Rect, fill: f32, c: Color) {
     p.spawn((at(r.min.x, r.min.y, r.width() * fill.clamp(0.0, 1.0), r.height()), BackgroundColor(c)));
 }
 
+/// The frames' lines' colour.
+fn frame_color() -> Color {
+    amber(200.0)
+}
+
+/// The headline in the kit's lines: along the top, open for the title from 50 to
+/// `title_end`, a short side down at its left, one at the right end of its middle part (at
+/// `v2`, before the caps) and one at its right; the corners joined.
+fn headline_drawing(title_end: f32, v2: f32) -> Drawing {
+    let l = vector_menu::LINE;
+    let mut d = Drawing::new(MAIN.x, STUB).hline(0.0, 50.0, 0.0).vline(0.0, 0.0, STUB);
+    if v2 + l > title_end {
+        d = d.hline(title_end, v2 + l, 0.0);
+    }
+    d.vline_left(v2 + l, 0.0, STUB).hline(v2 + 10.0, MAIN.x, 0.0).vline_left(MAIN.x, 0.0, STUB)
+}
+
+/// The headline and the bottom bracket (its line's top on `MAIN.y`, a `STUB` up at each end) in
+/// one drawing over the box's backing, so the backing ends on both lines' pixels.
+fn box_drawing(title_end: f32, v2: f32) -> Drawing {
+    let foot = MAIN.y + vector_menu::LINE;
+    let mut d = headline_drawing(title_end, v2);
+    d.size.y = foot;
+    d.bracket_up(0.0, MAIN.x, foot).fill(0.0, 0.0, MAIN.x, foot)
+}
+
+/// A card's lines in the kit's: a line along its top and a short side down at its right.
+fn card_drawing() -> Drawing {
+    Drawing::new(CARD.x, STUB).hline(0.0, CARD.x, 0.0).vline_left(CARD.x, 0.0, STUB)
+}
+
+/// The highlight box round a row `w` by `h`, in the kit's lines.
+fn highlight_drawing(w: f32, h: f32) -> Drawing {
+    Drawing::new(w, h).frame(0.0, 0.0, w, h)
+}
+
+/// The arrow between the figures now and after the repair with Sharp on, in its picture's
+/// box ([`ARROW`], 80 square): the menus' one triangle pointing down, hollow as the picture's
+/// outline is, as wide as the picture's head and its point where the picture's is, so 40
+/// deep from 21.25 to 61.25 [observed: `textures\interface\shared\arrow\repair_arrow_down.dds`,
+/// read 2026-12-01: in its 64 texels, two uprights from 18 down to a head across the whole
+/// width at 31 closing to its point at 49, its lines 3 texels thick; the head, 64 across and
+/// 18 deep, is not a right angle, so the triangle keeps the width and the point and runs up
+/// over the uprights, 17 to 49 against the picture's 18 to 49] [design: Menu Font Sharp].
+fn repair_arrow() -> Drawing {
+    let k = ARROW.width() / 64.0;
+    let (w, tip) = (64.0 * k, 49.0 * k);
+    Drawing::new(ARROW.width(), ARROW.height()).hollow_arrow(0.0, tip - w / 2.0, w, w / 2.0, vector_menu::Dir::Down)
+}
+
 /// A card as `card_info.xml`: a line along its top, a short side fading down at its
-/// right, the title at 5 and the value right-aligned 10 before the end, 20 down.
-fn card(p: &mut ChildSpawnerCommands, f: &Face, x: f32, y: f32, title: &str, value: &str, c: Color) {
-    rule(p, x, y, CARD.x, LINE);
-    rule(p, x + CARD.x - LINE, y, LINE, 40.0);
+/// right, the title at 5 and the value right-aligned 10 before the end, 20 down. With the
+/// sharp letters its lines are the kit's, one drawing, the corner joined.
+#[allow(clippy::too_many_arguments)]
+fn card(p: &mut ChildSpawnerCommands, f: &Face, x: f32, y: f32, title: &str, value: &str, c: Color, images: &mut Assets<Image>) {
+    if vector_menu::on() {
+        vector_menu::spawn(p, &card_drawing(), x, y, frame_color(), images);
+    } else {
+        rule(p, x, y, CARD.x, LINE);
+        rule(p, x + CARD.x - LINE, y, LINE, 40.0);
+    }
     text(p, f, title, x + 5.0, y + 8.0, c);
     if !value.is_empty() {
         right(p, f, value, x + CARD.x - 10.0, y + 8.0, c);
@@ -571,9 +736,9 @@ fn card(p: &mut ChildSpawnerCommands, f: &Face, x: f32, y: f32, title: &str, val
 
 /// Which rows show: from the first shown, moved as little as keeps the chosen one in
 /// view, as many as fit the list's height.
-fn window(look: &RepairLook, v: &View) -> std::ops::Range<usize> {
-    let heights: Vec<f32> = v.rows.iter().map(|r| row_height(&look.row, &r.label)).collect();
-    let mut first = v.first.min(v.selected);
+fn window(look: &RepairLook, v: &View, follow: bool, wrap: f32) -> std::ops::Range<usize> {
+    let heights: Vec<f32> = v.rows.iter().map(|r| row_height(&look.row, &r.label, wrap)).collect();
+    let mut first = if follow {v.first.min(v.selected)}else{v.first}.min(heights.len());
     loop {
         let mut used = 0.0;
         let mut end = first;
@@ -581,14 +746,15 @@ fn window(look: &RepairLook, v: &View) -> std::ops::Range<usize> {
             used += heights[end];
             end += 1;
         }
-        if v.selected < end || end >= heights.len() || first >= v.selected {
+        if !follow || v.selected < end || end >= heights.len() || first >= v.selected {
             return first..end.max(first + 1).min(heights.len());
         }
         first += 1;
     }
 }
 
-fn spawn(commands: &mut Commands, look: &mut RepairLook, v: &View, data: Option<&GameData>, images: &mut Assets<Image>, bc: bool, glyphs: &crate::pad::PadGlyphs) {
+fn spawn(commands: &mut Commands, look: &mut RepairLook, presentation:(&View,crate::menu::normal_services::Guard), data: Option<&GameData>, images: &mut Assets<Image>, bc: bool, glyphs: &crate::pad::PadGlyphs) {
+    let (v,guard)=presentation;
     let node = Node { position_type: PositionType::Absolute, left: Val::Percent(50.0), margin: UiRect::left(u(-MAIN.x / 2.0)), top: crate::interface::from_top((960.0 - MAIN.y) / 2.0, 0.5), width: u(MAIN.x), height: u(MAIN.y), ..default() };
     let bright = color(Shade::Bright);
     let dim = amber(DIM);
@@ -596,36 +762,80 @@ fn spawn(commands: &mut Commands, look: &mut RepairLook, v: &View, data: Option<
     let arrow = look.pictures.picture("interface\\shared\\arrow\\repair_arrow_down.dds", data, images, bc);
     let chosen = v.rows.get(v.selected);
     let icon = chosen.and_then(|r| r.icon.as_deref()).and_then(|i| look.pictures.picture(i, data, images, bc));
-    commands.spawn((RepairRoot, Node { position_type: PositionType::Absolute, width: Val::Percent(100.0), height: Val::Percent(100.0), ..default() }, GlobalZIndex(crate::interface::TOP_MENU_Z), crate::interface::top_menu_backing())).with_children(|root| {
+    let has_ysi = v.rows.iter().any(|r| r.ysi.is_some());
+    let icon_advance = if has_ysi { YSI_ICON_ADVANCE } else { 0.0 };
+    let name_x = NAME_X + icon_advance;
+    let name_wrap = NAME_WRAP - icon_advance;
+    let visible = window(look, v, false, name_wrap);
+    let row_icons: Vec<Option<crate::interface::Picture>> = visible
+        .clone()
+        .map(|i| {
+            v.rows[i]
+                .ysi
+                .as_ref()
+                .and_then(|d| d.icon.as_deref())
+                .and_then(|p| look.pictures.picture(p, data, images, bc))
+        })
+        .collect();
+    let sharp = vector_menu::on();
+    let mut screen = commands.spawn((RepairRoot, crate::menu::normal_services::Rendered::new(guard,look.row.scale), Node { position_type: PositionType::Absolute, width: Val::Percent(100.0), height: Val::Percent(100.0), ..default() }, GlobalZIndex(crate::interface::TOP_MENU_Z)));
+    // The whole screen darkened (the sheet's note above); Sharp: the box's backing baked
+    // with the headline's and the bottom bracket's lines (`box_drawing`) instead.
+    if !sharp {
+        screen.insert(crate::interface::top_menu_backing());
+    }
+    screen.with_children(|root| {
         root.spawn(node).with_children(|m| {
-            // The headline: "Repair Services", the vendor's skill and the player's caps,
-            // each part closed by a short side fading down [documented].
-            let title = "Repair Services";
-            let tw = look.title.font.width(title);
-            let caps = format!("Caps  {}", v.caps);
-            let v2 = (1010.0 - look.row.font.width(&caps) - 35.0).max(860.0);
-            rule(m, 0.0, 0.0, 50.0, LINE);
-            rule(m, tw + 90.0, 0.0, (v2 - tw - 90.0).max(0.0), LINE);
-            rule(m, v2 + 10.0, 0.0, (MAIN.x - v2 - 10.0).max(0.0), LINE);
-            for x in [0.0, v2, MAIN.x - LINE] {
-                rule(m, x, 0.0, LINE, 40.0);
+            // The headline: the title, the vendor's skill and the player's caps, each part
+            // closed by a short side fading down [documented]. The words here and on the
+            // buttons are the settings the menu files name (`sRepairServicesTitle`,
+            // `sRepairSkill`, `sInventoryCaps`, `sRepairAllItems`, `sDone`): the load order's
+            // text, else NVForever's own label [design, #4495: in place of the words read
+            // from the original's screen].
+            let word = crate::pipboy::labels::built_in_label;
+            let title = word("sRepairServicesTitle");
+            let tw = look.title.width(title);
+            let caps = format!("{}  {}", word("sInventoryCaps"), v.caps);
+            let v2 = (1010.0 - look.row.width(&caps) - 35.0).max(860.0);
+            if sharp {
+                vector_menu::spawn(m, &box_drawing(tw + 90.0, v2), 0.0, 0.0, frame_color(), images);
+            } else {
+                rule(m, 0.0, 0.0, 50.0, LINE);
+                rule(m, tw + 90.0, 0.0, (v2 - tw - 90.0).max(0.0), LINE);
+                rule(m, v2 + 10.0, 0.0, (MAIN.x - v2 - 10.0).max(0.0), LINE);
+                for x in [0.0, v2, MAIN.x - LINE] {
+                    rule(m, x, 0.0, LINE, 40.0);
+                }
             }
             text(m, &look.title, title, 70.0, -13.0, bright);
-            right(m, &look.row, &format!("Repair Skill  {}", v.skill), v2 - 15.0, 20.0, bright);
+            right(m, &look.row, &format!("{}  {}", word("sRepairSkill"), v.skill), v2 - 15.0, 20.0, bright);
             right(m, &look.row, &caps, 1005.0, 20.0, bright);
             // The list.
-            let mut y = LIST_TOP;
-            for i in window(look, v) {
+            m.spawn(Node {overflow:Overflow::clip(),..at(ROW_X,LIST_TOP,ROW_WIDTH+30.0,LIST_HEIGHT)}).with_children(|list| {
+            let mut y = 0.0;
+            for (slot, i) in visible.enumerate() {
                 let r = &v.rows[i];
-                let h = row_height(&look.row, &r.label);
+                let h = row_height(&look.row, &r.label, name_wrap);
                 let (line, fill) = highlight_colors();
                 let on = i == v.selected;
                 let c = if r.ready { bright } else { dim };
-                let n = Node { border: UiRect::all(u(LINE)), ..at(ROW_X, y, ROW_WIDTH + 30.0, h) };
-                m.spawn((Button, RepairButton::Row(i), n, BorderColor::all(if on { line } else { Color::NONE }), BackgroundColor(if on { fill } else { Color::NONE }))).with_children(|row| {
-                    wrapped(row, &look.row, &r.label, NAME_X, NAME_Y, NAME_WRAP, c);
+                let ysi_pic = &row_icons[slot];
+                let n = Node { border: UiRect::all(u(LINE)), ..at(0.0, y, ROW_WIDTH + 30.0, h) };
+                // With the sharp letters the highlight's lines are the kit's, drawn over the
+                // border's place (the children stand inside it).
+                list.spawn((Button, RepairButton::Row(i), n, BorderColor::all(if on && !sharp { line } else { Color::NONE }), BackgroundColor(if on { fill } else { Color::NONE }))).with_children(|row| {
+                    if on && sharp {
+                        vector_menu::spawn(row, &highlight_drawing(ROW_WIDTH + 30.0, h), -LINE, -LINE, line, images);
+                    }
+                    if let Some((img, rect)) = ysi_pic {
+                        row.spawn((at(NAME_X, 15.0*look.row.scale, 24.0, 24.0), ImageNode { rect: *rect, color: c, image_mode: NodeImageMode::Stretch, ..ImageNode::new(img.clone()) }));
+                    }
+                    wrapped(row, &look.row, &r.label, name_x, NAME_Y*look.row.scale, name_wrap, c);
                     bar(row, BAR, r.condition, c);
-                    if r.extra.equipped {
+                    if r.extra.equipped && sharp {
+                        // Sharp: the picture's square in vector (`vector_menu::marker`).
+                        vector_menu::spawn(row, &vector_menu::marker(MARKER.width()), MARKER.min.x, MARKER.min.y, c, images);
+                    } else if r.extra.equipped {
                         let node = at(MARKER.min.x, MARKER.min.y, MARKER.width(), MARKER.height());
                         match &marker {
                             Some((img, rect)) => {
@@ -639,6 +849,7 @@ fn spawn(commands: &mut Commands, look: &mut RepairLook, v: &View, data: Option<
                 });
                 y += h;
             }
+            });
             if v.rows.is_empty() {
                 // [observed: none; the words are ours, the original's `sNoItemsToRepair` is
                 // not in the masters].
@@ -660,13 +871,16 @@ fn spawn(commands: &mut Commands, look: &mut RepairLook, v: &View, data: Option<
                     if k == 1 && r.quote == Quote::Beyond {
                         break;
                     }
-                    card(m, &look.row, sx, sy + y, "CND", "", bright);
+                    card(m, &look.row, sx, sy + y, "CND", "", bright, images);
                     bar(m, Rect::from_corners(Vec2::new(sx, sy + y) + METER.min, Vec2::new(sx, sy + y) + METER.max), cnd, bright);
-                    card(m, &look.row, sx + STAT_X, sy + y, stat_title, &stat(k), bright);
+                    card(m, &look.row, sx + STAT_X, sy + y, stat_title, &stat(k), bright, images);
                 }
                 match r.quote {
                     Quote::Repair { to, cost } => {
-                        if let Some((img, rect)) = &arrow {
+                        if sharp {
+                            // Sharp: the picture's arrowhead as the menus' triangle (`repair_arrow`).
+                            vector_menu::spawn(m, &repair_arrow(), sx + ARROW.min.x, sy + ARROW.min.y, bright, images);
+                        } else if let Some((img, rect)) = &arrow {
                             m.spawn((at(sx + ARROW.min.x, sy + ARROW.min.y, ARROW.width(), ARROW.height()), ImageNode { rect: *rect, color: bright, image_mode: NodeImageMode::Stretch, ..ImageNode::new(img.clone()) }));
                         }
                         let g = crate::pipboy::frame::base(&look.gain.font);
@@ -682,28 +896,33 @@ fn spawn(commands: &mut Commands, look: &mut RepairLook, v: &View, data: Option<
                     }
                 }
             }
-            // The buttons [observed: "Repair All (285)  A)", "Done  E)"].
+            // The buttons: the word, the total in brackets, the key hint [observed: the
+            // order and the total; the words are the settings above].
             // A and E, with a controller X (`repair_services_menu.xml`'s Repair All) and B
             // (Esc) [#1662].
             let hint_at = crate::pad::at_menu(fnv_game::repair::REPAIR_SERVICES_MENU);
             // The player's Repair All Confirmation tweak: asking, the button says so [design:
             // our own words].
             let all = if v.confirming {
-                format!("Repair All ({})? Again to confirm  {}", v.total, crate::pad::hint_as(&[KeyCode::KeyA], hint_at, v.labels))
+                format!("{} ({})? Again to confirm  {}", word("sRepairAllItems"), v.total, crate::pad::hint_as(&[KeyCode::KeyA], hint_at, v.labels))
             } else {
-                format!("Repair All ({})  {}", v.total, crate::pad::hint_as(&[KeyCode::KeyA], hint_at, v.labels))
+                format!("{} ({})  {}", word("sRepairAllItems"), v.total, crate::pad::hint_as(&[KeyCode::KeyA], hint_at, v.labels))
             };
-            let done = format!("Done  {}", crate::pad::hint_as(&[KeyCode::KeyE, KeyCode::Escape], hint_at, v.labels));
+            let done = format!("{}  {}", word("sDone"), crate::pad::hint_as(&[KeyCode::KeyE, KeyCode::Escape], hint_at, v.labels));
+            let button_h = (48.0 * look.row.scale).max(48.0);
             for (k, (label, b, on)) in [(all.as_str(), RepairButton::All, v.all_ready), (done.as_str(), RepairButton::Done, true)].into_iter().enumerate() {
                 let w = crate::pad::hint_width(&look.row, label, glyphs);
-                m.spawn((Button, b, at(BUTTONS.x - w - 10.0, BUTTONS.y + k as f32 * BUTTON_STEP, w + 10.0, 44.0))).with_children(|t| {
-                    crate::pad::set_hint(t, &look.row, label, 0.0, crate::pipboy::frame::base(&look.row.font), if on { bright } else { dim }, glyphs);
+                m.spawn((Button, b, at(BUTTONS.x - w - 16.0, BUTTONS.y + k as f32 * BUTTON_STEP, w + 24.0, button_h))).with_children(|t| {
+                    crate::pad::set_hint(t, &look.row, label, 6.0, crate::pipboy::frame::base(&look.row.font), if on { bright } else { dim }, glyphs);
                 });
             }
             // The bottom bracket: a line along 680 with short sides fading up.
-            rule(m, 0.0, MAIN.y, MAIN.x, LINE);
-            rule(m, 0.0, MAIN.y - 40.0, LINE, 40.0);
-            rule(m, MAIN.x - LINE, MAIN.y - 40.0, LINE, 40.0);
+            // (In vector it is drawn with the headline, `box_drawing`.)
+            if !sharp {
+                rule(m, 0.0, MAIN.y, MAIN.x, LINE);
+                rule(m, 0.0, MAIN.y - 40.0, LINE, 40.0);
+                rule(m, MAIN.x - LINE, MAIN.y - 40.0, LINE, 40.0);
+            }
         });
     });
 }
@@ -723,8 +942,18 @@ fn draw(
     formats: Option<Res<CompressedImageFormatSupport>>,
     glyphs: Res<crate::pad::PadGlyphs>,
     (switch, mut was_tiled): (Option<Res<crate::tiles::vanilla::TileMenus>>, Local<bool>),
+    touch: Option<Res<crate::maintenance_touch::State>>,
+    (readability, mut drawn_for): (Option<Res<crate::menu_readability::MenuReadability>>, Local<Option<crate::vector_menu::DrawnFor>>),
 ) {
     let Some(open) = menu.0.as_mut() else { return };
+    if touch.as_ref().is_some_and(|s| s.visible()) {
+        if let Some(rt) = script.and_then(|s| s.into_inner().rt.as_mut()) {
+            // The alternate list owns its actual first row. Legacy window() keeps the
+            // selected row visible and would otherwise undo an intentional touch scroll.
+            open.drawn = Some(view(rt, &mut sim, combat.as_deref(), open));
+        }
+        return;
+    }
     // The one decision with the tiles' writer, whose drawing replaces this one.
     let tiled = switch.is_some_and(|s| s.repair_services) && script.as_ref().and_then(|s| s.rt.as_ref()).is_some_and(|rt| crate::tiles::repair_services_menu::tiled(true, &rt.game, true));
     if tiled {
@@ -744,24 +973,31 @@ fn draw(
         return;
     }
     let bc = bc_supported(formats.as_deref());
-    let Some(mut look) = look else {
-        let font = |n: usize, images: &mut Assets<Image>| face(crate::pipboy::frame::FONTS[n - 1], plain_font(30.0, 14.0), data.as_deref(), images, bc);
-        commands.insert_resource(RepairLook { title: font(TITLE_FONT, &mut images), gain: font(GAIN_FONT, &mut images), row: font(ROW_FONT, &mut images), pictures: Pictures::load(data.as_deref()) });
+    // Made again when the letters change (`crate::vector_font::screen_face`).
+    let Some(mut look) = look.filter(|l| l.letters == crate::vector_font::letters()) else {
+        let font = |n: usize, images: &mut Assets<Image>| crate::interface::screen_face(crate::pipboy::frame::FONTS[n - 1], plain_font(30.0, 14.0), data.as_deref(), images, bc);
+        commands.insert_resource(RepairLook { title: font(TITLE_FONT, &mut images).into(), gain: font(GAIN_FONT, &mut images).into(), row: font(ROW_FONT, &mut images).into(), pictures: Pictures::load(data.as_deref()), letters: crate::vector_font::letters() });
         return;
     };
+    let text_size=crate::menu::readability::size(readability.as_deref(),crate::menu_readability::MenuKind::Repair);
+    // The view and the letters too (`crate::vector_menu::DrawnFor`).
+    let now = Some(crate::vector_menu::drawn_for());
+    let resized=look.row.scale!=text_size || std::mem::replace(&mut *drawn_for, now) != now;
+    if resized {look.title.scale=text_size;look.gain.scale=text_size;look.row.scale=text_size;}
     let Some(rt) = script.and_then(|s| s.into_inner().rt.as_mut()) else { return };
     // Back from the tiles (the file gone, its tree dropped): the hand-built menu is drawn anew.
     let back = std::mem::take(&mut *was_tiled);
     let mut v = view(rt, &mut sim, combat.as_deref(), open);
-    v.first = window(&look, &v).start;
+    let wrap = NAME_WRAP - if v.rows.iter().any(|r| r.ysi.is_some()) { YSI_ICON_ADVANCE } else { 0.0 };
+    v.first = window(&look, &v, !open.pointer_pick, wrap).start;
     open.first = v.first;
-    if open.drawn.as_ref() == Some(&v) && !roots.is_empty() && !back {
+    if open.drawn.as_ref() == Some(&v) && !roots.is_empty() && !back && !resized {
         return;
     }
     for e in &roots {
         commands.entity(e).despawn();
     }
-    spawn(&mut commands, &mut look, &v, data.as_deref(), &mut images, bc, &glyphs);
+    spawn(&mut commands, &mut look, (&v,crate::menu::normal_services::Guard::Vendor {vendor:open.vendor,view:v.clone()}), data.as_deref(), &mut images, bc, &glyphs);
     open.selected = v.selected;
     open.drawn = Some(v);
 }
@@ -819,6 +1055,7 @@ pub fn report_progress_fixture(step: usize) -> RepairServices {
                 ready: true,
                 icon: None,
                 stat: None,
+                ysi: None,
             })
             .collect(),
         selected: o.selected,
@@ -832,6 +1069,9 @@ pub fn report_progress_fixture(step: usize) -> RepairServices {
     });
     RepairServices(Some(o))
 }
+
+#[cfg(test)]
+mod maintenance_tests;
 
 #[cfg(test)]
 mod tests {
@@ -859,6 +1099,50 @@ mod tests {
         let mut o = open();
         o.chosen_on_tiles(&[RepairServicesInput::Select(1), RepairServicesInput::Repair, RepairServicesInput::Hover(2)], 3);
         assert_eq!(o.selected, 1, "a pointer step after it in the frame moves nothing");
+    }
+
+    /// How many separate pieces `d`'s lines make at `scale` pixels a unit (pixels lit at least
+    /// half, joined side by side).
+    fn pieces(d: &Drawing, scale: f32) -> usize {
+        let shape = crate::vector_hud::Shape { glow: false, ..crate::vector_hud::Shape::new(d.size, d.parts.clone()) };
+        let mask = crate::vector_hud::ink(&shape, scale);
+        let (w, h) = (mask.width, mask.height);
+        let mut seen = vec![false; w * h];
+        let mut count = 0;
+        for start in 0..w * h {
+            if seen[start] || mask.alpha[start] < 0.5 {
+                continue;
+            }
+            count += 1;
+            let mut todo = vec![start];
+            seen[start] = true;
+            while let Some(i) = todo.pop() {
+                let (x, y) = (i % w, i / w);
+                for (nx, ny) in [(x.wrapping_sub(1), y), (x + 1, y), (x, y.wrapping_sub(1)), (x, y + 1)] {
+                    if nx < w && ny < h && !seen[ny * w + nx] && mask.alpha[ny * w + nx] >= 0.5 {
+                        seen[ny * w + nx] = true;
+                        todo.push(ny * w + nx);
+                    }
+                }
+            }
+        }
+        count
+    }
+
+    #[test]
+    fn the_sharp_lines_corners_join() {
+        // 50% on a 4K view (1.125 pixels a unit), 1080p, and a title and caps that end
+        // between pixels.
+        for scale in [1.125, 0.5625, 2.25] {
+            // The left corner, the middle part with the side before the caps, the right corner.
+            assert_eq!(pieces(&headline_drawing(213.7, 861.3), scale), 3, "{scale}");
+            // With the bottom bracket in the same drawing: its line and sides one piece more.
+            assert_eq!(pieces(&box_drawing(213.7, 861.3), scale), 4, "{scale}");
+            assert_eq!(pieces(&card_drawing(), scale), 1, "{scale}");
+            assert_eq!(pieces(&highlight_drawing(ROW_WIDTH + 30.0, 61.3), scale), 1, "{scale}");
+        }
+        // A title running up to the caps' side: no middle line, the side alone.
+        assert_eq!(headline_drawing(900.0, 861.3).parts.len(), 5);
     }
 
     #[test]

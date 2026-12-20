@@ -93,7 +93,8 @@ drawn); the refusal sound tells the player]:
    thrown weapon (§16); not a mine. Message: "VATS mode needs a weapon to aim."
    (Until 2026-10-20 guns only: "VATS mode needs a gun.")
 3. It is not reloading or jammed. Message: "Not while reloading."
-4. It has a round loaded. Message: "Out of ammo."
+4. It has a round loaded, or, in the Classic style only, spare rounds of its ammunition
+   to load (the first shot then reloads first, §9.1; #6480). Message: "Out of ammo."
 5. The player has the AP for one shot (§7). Message: "Not enough action points."
 
 With the weapon away, V draws it and enters as soon as it is out [design: a press that
@@ -116,11 +117,29 @@ needs no second press; until the weapon is out the mode waits, and a second V ca
   longer and lower (owner 2026-10-18: "more drawn out and lower pitch like the base
   game"), as for the death camera, but less than the clock: `audio_out::slowed_sound`,
   the square root of the engine's scale, no lower than 0.4 [design], so 0.71 while
-  firing and 0.4 while marking. Sounds already playing follow at once. Effects,
+  firing, and while marking as while firing (`VatsMode::sound_scale`: no slower than
+  firing's clock while targets are chosen) [design, #3784: at the 0.4 floor a voice
+  spoken while the player took 17 s to mark played as a drone a player read as broken
+  sound; owner-review.md]. Sounds already playing follow at once. Effects,
   footsteps and voices slow; music, radio and interface sounds (`UI…`, the UIVATS ones
   among them) keep their speed [hypothesis]. A script's SetGlobalTimeMultiplier still
   slows only the clock. The test aids' clock is the virtual one, so aids
   timed during marking stretch 20 times in real time (§13).
+- **The player's own aim runs on real time while marking** [design: owner, #6873:
+  "I don't want the aim down sight on the player to be slowed, allowing them to aim
+  effectively when marking. This is to help longer shots at range and scoped
+  weapons"]. `VatsMode::aim_on_real_time` (Marking, not the classic style, which does
+  not aim) and `vats_mode::aim_seconds`: the seconds these take a frame are the real
+  clock's, not the slowed one's: the aim and block clips' cross-overs in first and third
+  person (nvforever `player_body.rs`, `Frame::aim_dt`), the true iron sights' way to the
+  eye, the body squaring to the view, the arms' sway and breathing down the sights, the
+  scope's sway (`scope_view.rs`), the right stick's turn while aiming
+  (`player::mouse_look`; the mouse's turn takes no clock) and the zoom (`aim_zoom.rs`,
+  real time from the start). Everything else stays on the slowed clock: the world, the
+  NPCs, projectiles, sounds, the player's walk and the clips' own play. A held clock
+  (paused, a menu) holds the aim too, and the aim never runs slower than the game clock.
+  Firing keeps the aim as it is and runs on the firing clock. The AP a held breath costs
+  (the Hold Breath tweak) stays on the game clock.
 
 ## 5. The look
 
@@ -224,11 +243,23 @@ change the AP cost [hypothesis].
 - **A mark reserves** the cost; nothing is spent while marking. A mark is refused
   (`UIVATSInsufficientAP`, logged "Not enough action points") when `reserved + cost`
   would exceed the AP left now.
-- **Ammunition**: a mark is refused (the same sound, logged "No more rounds loaded") when
-  the marks would need more rounds than the magazine holds now: `marks × ammo_use ≤
-  magazine` [design: the rounds loaded, not those carried; Dead Eye does not reload
-  mid-sequence either]. God mode (a full magazine always) keeps the magazine's size as
-  the limit.
+- **Ammunition**: in Mark and Fire a mark is refused (the same sound, logged "No more
+  rounds loaded") when the marks would need more rounds than the magazine holds now:
+  `marks × ammo_use ≤ magazine`, the spare rounds carried not counted and nothing
+  reloaded mid-queue [design: the owner, 2026-12-15, "i dont want this to affect mark and
+  fire"; `vats_mode::entry_queue`]. In the Classic style it is refused when the marks
+  would need more rounds than the magazine holds now and the spare rounds of its
+  ammunition carried could load (`fnv_combat::vats::MarkQueue::with_spare`). A mark
+  whose first shot would find fewer rounds loaded than the weapon's Ammo Use counts on a
+  reload before it, up to the magazine's size from the spare rounds; a burst takes what
+  is loaded (a short one when fewer than a full burst remain, §16.1) and the mark after
+  it reloads [design: #6480, the player's report "VATS will not reload gun itself after
+  chamber empty even still have many AP left"; until then `marks × ammo_use ≤ magazine`,
+  "Dead Eye does not reload mid-sequence either"]. That the original reloads within a
+  VATS sequence is [hypothesis: observer check 6480-vats-reload-mid-queue]. A weapon
+  that regenerates its rounds (no reload by hand) and god mode (a full magazine always)
+  keep the magazine's size as the limit. Classic VATS shows the rounds the queue
+  reserves past the magazine off the spare count.
 - **Unmarking** frees that mark's reservation.
 - **Each shot fired spends** its cost (damage on Action Points), so a sequence cut short
   (§9.3) spends only what it fired. Leaving without firing spends nothing.
@@ -236,6 +267,28 @@ change the AP cost [hypothesis].
   the player's spent AP comes back at `fActionPointsRestoreRate` (0.06, FalloutNV.esm) ×
   the AP maximum per game second: a full bar of 92 AP in ≈ 17 s. Nothing regenerated AP
   before this (nothing spent it). Not while marking or firing.
+  Nor while a menu, a conversation or a loading screen holds game logic (the Pip-Boy, a
+  container, barter; `crate::pause::game_logic_held`): under `--menu-pause living` the
+  virtual clock runs in those menus, which hold the runtime's active effects, radiation
+  and needs (`Game::tick`), so the AP waits with them; logged `vats mode: AP regeneration
+  held … / goes on at <n> of <max> AP (<spent> spent)` when AP is spent [design: issue
+  #7009; the original's menus stopped script time and the world clock, layer5-captures.md
+  §10.1 [observed]].
+  The original holds them the same way [observed: capture job `o38b_pipboy_hold_7009`,
+  2026-12-11, save `nvfairport`, outdoors, not in Hardcore, one sample a frame]:
+  - **AP**: 60 AP spent, the Pip-Boy opened on its Stats page (`GetActiveMenuMode` 1003)
+    for 10 real seconds: the AP read 25.92 in every sample in the menu, and went on from
+    there once it closed. The first frame after closing gave +1.80 AP, about six frames'
+    worth (+0.30 a frame after that); a first run gave +1.95 [observed: `o38a`]. Nothing
+    is owed for the time in the menu.
+  - **Health regeneration** (Rad Child at rads 450, Health damaged by 300): Health stood at
+    600.0 for 10 s while a message box (`GetActiveMenuMode` 1001) was up, and the first
+    frame after it closed gave +0.13, the usual +0.25 a frame after that: no catch-up.
+    That run's menu was the message box, not the Pip-Boy [observed].
+  - **A chem's timer**: Jet (+15 AP, duration 240) lasted 240 real seconds with no menu,
+    and 271 s with the Pip-Boy up for about 31 s of them: the effect's clock stood
+    still in the Pip-Boy (14,362 frames from the cast to the end without the menu, 14,329
+    from closing the Pip-Boy to the end with it) [observed].
 
 ### 7.3 The pure rules
 
@@ -285,6 +338,22 @@ On E with at least one mark (`UIVATSReady`):
    - the shot leaves along the line from the eye to the point with **no spread, bloom or
      recoil** (owner: 100 % accuracy) and never jams [design];
    - the shot's AP is spent (§7.2).
+   Before each shot of a gun (single or burst) the magazine is looked at
+   (`fnv_combat::vats::magazine_step`, `VatsMode::magazine_holds`) [design: #6480]; in
+   Mark and Fire the spare rounds are passed as none, so it never reloads and a magazine
+   run dry ends the sequence:
+   - fewer rounds loaded than the shot takes and spare rounds carried: the queue waits
+     and asks combat for the reload (`VatsMode::take_reload`, as the player's Reload
+     would, which the mode holds, §11.5) every frame until it begins; it plays at the
+     player's reload rate in the mode's slow time and is waited for however long it
+     takes, then the queue goes on. A reload that has not begun within
+     `RELOAD_PATIENCE` (5 real seconds) ends the sequence ("the weapon did not
+     reload"). Log: `vats mode: <n> rounds loaded, <k> a shot; reloading from <s>
+     spare`, then `vats mode: reloaded, <n> rounds loaded; the queue goes on`;
+   - none to load (the queue's count can be outrun, for instance by ammunition taken
+     from the inventory meanwhile): the sequence ends ("out of ammo"), the marks left
+     unfired and their AP not spent (§9.3).
+   Nothing is reloaded after the last shot: the magazine stays as the sequence left it.
 3. After the last shot, `AFTER_LAST = 0.3 s` of game time (0.6 s real) [design], the
    mode is Off, the clock back at 1
    (`UIVATSExit`) and the grade fades out.
@@ -381,7 +450,7 @@ not overlap.
   - Firing, first person: the player's own aim stays as it is: a scoped rifle keeps
     its scope up through the marked shots, or the player lets go and fires unaimed
     [design]. Melee and thrown weapons do not aim while firing.
-  - Firing, third person: the body follows the NPCs' 20 m rule (owner 2026-10-23: "the
+  - Firing, third person (Dead Eye): the body follows the NPCs' 20 m rule (owner 2026-10-23: "the
     player will play his aiming animation if the target is far away greater than 20
     metres but he hip fires if its close by"; docs/design/combat-ai.md §10.6): a gun
     with sights (Sight FOV above 0) aims down them for a mark beyond 1,400 units of the
@@ -391,13 +460,26 @@ not overlap.
     third-person zoom and the walk while aiming follow as for a held Block. Log:
     `vats mode: third person, mark k N units away: aims down the sights (beyond 20 m)`
     or `… fires from the hip (within 20 m)`.
-  - The zoom runs on real time (`aim_zoom.rs`), so the sights come up at their usual
-    pace on the slowed clock; the arms' own aim clips run on the game clock and are
-    slowed with the world [observed in code; with true iron sights on, the gun is put
-    on the eye by the zoom's share, so the sight picture arrives at the usual pace].
+  - Firing, Classic VATS: sighted single-shot and burst guns raise the sights for the
+    aimed attack clips from frame 1 of playback at any distance and in either view
+    (unless the hip-fire tweak is on — entered not aiming, docs/design/tweaks.md),
+    without applying the 20 m hip-fire cutoff, weapon sight-FOV zoom (`aim_zoom`),
+    Spotter/Search and Mark highlights (`perk_marks`), crippled-arm sway (`arm_sway`),
+    or `GetPCUsingScope`/`GetPCUsingIronSights` script aim flags [design: #6906]. Melee,
+    thrown and unsighted guns do not raise sights. Log:
+    `vats mode: classic playback, the sights up` or `… down (no Sight FOV)`.
+  - Marking, the whole of the player's aim down the sights runs on real time (§4,
+    #6873): the zoom, the arms' aim clips in first and third person, the true iron
+    sights, the sway and a scope's sway come up, settle and go down at their usual
+    pace, and the view turns at its usual speed while aiming (mouse and right stick),
+    while the world stays at 0.05 [design: owner, #6873]. Before #6873 only the zoom
+    did, and the aim clips came up 20 times slower. Releasing the hold lowers the
+    sights at the usual pace; a tap still unmarks (`UNMARK_TAP`). Log (a smoke check):
+    `vats mode: sights up while marking in R s real time (G s game time, first person)`.
 - Movement, looking and the camera (Toggle POV too) keep working, slowed with
-  the world; sneaking ends the mode since 2026-10-25 (§11.8). Ready Item's reload and Ammo Swap are held while the mode is on [design: no
-  reload or ammunition change mid-mode].
+  the world (but for the aim while marking, above); sneaking ends the mode since 2026-10-25 (§11.8). Ready Item's reload and Ammo Swap are held while the mode is on [design: no
+  ammunition change mid-mode; the only reload is a Classic queue's own when the magazine
+  runs short, §9.1, #6480].
 - Controller: the same controls on their pad bindings (`Bindings::pad`), nothing extra.
 - `DisablePlayerControls` with the fighting group off refuses entering and ends the mode
   (§3, §9.3).
@@ -421,17 +503,22 @@ Owner 2026-10-25: "kick the player out of vats if he activates something, gets f
 dialogued, tries to wait (basically any action besides aiming and marking or accepting
 marks) or if he dies. i dont want the player to get stuck in vats" [design].
 
-- **Actions** (`vats_mode::LEAVING`, `leaving_press`): in Drawing, Marking or Firing a
-  press of Activate, Ready Item, Sneak, Jump, the Pip-Boy, Wait, a hotkey (Ammo Swap
-  too), Quick Save, Quick Load or Grab ends the mode at once and the press then does
+- **Actions** (`vats_mode::LEAVING`, `leaving_press`): in Drawing, Marking, or Dead Eye
+  Firing a press of Activate, Ready Item, Sneak, Jump, the Pip-Boy, Wait, a hotkey (Ammo
+  Swap too), Quick Save, Quick Load or Grab ends the mode at once and the press then does
   what it does outside it. The one exception is Activate while marking with a mark
   made: that accepts (§11.5). So E with nothing marked activates what is under the
   crosshair, and Wait opens the Wait menu (or is refused as usual, the mode ended all the
-  same). The other exception is the Pip-Boy (Menu Mode), whose own action comes on the
+  same). During Classic VATS playback (`Phase::Firing`), non-menu action keys (Activate,
+  Ready Item, Sneak, Jump, hotkeys, Grab) do not cancel playback, and Menu Mode, Wait,
+  and Quick Load pass through so opening the Pip-Boy, pause/Wait menu, or loading a save
+  still ends the mode via `!playing` (Quick Save also ends Classic playback unless a kill
+  camera is playing) [design: #6908].
+  The other exception is the Pip-Boy (Menu Mode), whose own action comes on the
   release (a tap opens the Pip-Boy) or after a hold (the flashlight, `flashlight.rs`): a
-  Menu Mode press made while the mode is on (Drawing, Marking or Firing) is the mode's
-  and is used up (`flashlight::MenuKeyHold::consume`), so it only leaves, or on the
-  controller's classic screen, where B is also the screen's Return, only returns; its
+  Menu Mode press made while the mode is on (Drawing, Marking, or Dead Eye Firing) is the
+  mode's and is used up (`flashlight::MenuKeyHold::consume`), so it only leaves, or on
+  the controller's classic screen, where B is also the screen's Return, only returns; its
   release opens no Pip-Boy and its hold switches no flashlight, and the next press out
   of the mode opens the Pip-Boy as usual [design, #2311: B, a controller's back button,
   left Dead Eye and opened the Pip-Boy on its release; Tab the same]. The
@@ -447,6 +534,34 @@ marks) or if he dies. i dont want the player to get stuck in vats" [design].
 - **Drawing** (V with the weapon away) gives up when the weapon is put away again or is
   not out within `DRAW_LIMIT` = 3 real seconds [design]. Log: `vats mode: entering
   cancelled (the weapon did not come out)`.
+
+### 11.9 The player stays where they stood (#8919)
+
+A player report (R-FYJWPM6N) had the player moving on their own while the attacks played,
+so that shots missed or hit scenery [observed: report R-FYJWPM6N]. The keys were already
+cleared (the classic style in `read_keys`, a kill camera in `kill_cam::hold_input`), but
+the player's step (`player::step`) still moved them with no key held: Movement Inertia's
+glide from the speed VATS was opened at (slowed with the world's clock, so it lasted
+through the attacks), a walking actor pushing a player who stands still (a standing
+player gives way, `crate::blocking`), a blow's knockback and an attack clip's travel
+(`Lunge`).
+
+- **Held** (`VatsMode::holds_player`, `player::vats_hold`): the classic style while it
+  chooses targets [documented: vats-classic.md §5, the player cannot move or dodge], and
+  either style while the attacks play [design: the hit chance was worked out from where
+  the player stood], as long as no movement key is asked for (Dead Eye's walk while
+  firing is the player's own, §11.5). Then the inertia comes to rest at once, the
+  player's block does not give way to walking actors and is not pushed, a knockback is
+  dropped (log `vats mode: a knockback on the player is dropped …`) and a ranged
+  attack's clip travel is dropped. Melee keeps its teleport and its swing's carry, which
+  are the attack's own. Falling and swimming keep their own rules [hypothesis: the
+  original lets a fall go on; observer check 8919].
+- **Log** (`player::VatsWatch`, the frame after each): `vats mode: the player at (x, y, z),
+  moving N units/s on opening (held still | free to walk)`, `vats mode: shot K: the player
+  D units from where VATS opened, moving N units/s`, and `vats mode: closing: the player
+  at (x, y, z), D units from where VATS opened, moving N units/s`.
+- What the original does with a knockback, a push or a fall during the attacks:
+  `docs/handoff/observer-checks/8919-vats-player-still.md`.
 
 ## 12. Script functions
 
@@ -473,7 +588,7 @@ while a shot leaves see it:
 | 3 | Target In List (a FLST) | 1 if the target's base or reference is in the list |
 | 4 | Target Distance | the distance from the player to the target, units |
 | 5 | Targeted Part (a body part's condition actor value) | 1 if the mark's part names that condition: the BPTD part's own Actor Value, as combat's limb hits read it (`fnv_game::combat::limb_condition`, 25–31) |
-| 6 | VATS Action | 1 for the code of the attack action (0) [hypothesis: Attack is the first] |
+| 6 | VATS Action | 1 if the parameter matches the shot's action: `0` (`VATS_ACTION_ATTACK`) for VATS attacks, `18` (`VATS_ACTION_KILL_CAM`) for real-time kill cameras outside VATS (§19.3) [hypothesis; observed: `*KC` paths test 18 `== 1`, their twins `== 0`, perk-entry-points.md §4; design: #6910] |
 | 7 | Is Success | 1 if the shot's hit roll succeeded (§17.4); 0 while a mark's chance is worked out |
 | 8–14 | Is Critical, Crit Effect Is, Crit Effect In List, Is Fatal, Explode Part, Dismember Part, Cripple Part | 0: none of them is known before the shot lands [design]; while a kill camera is chosen 8 and 11–14 answer about the landed shot (§19.3) |
 | 15 | Weapon Type Is (an animation type) | 1 if the weapon's DNAM animation type is it |
@@ -509,10 +624,12 @@ each frame. The `in_vats` flag in `fnv_combat::damage::Attacker` is the hit side
   - `vats mode: off (<n> shots fired, <ap> AP spent; <why>)`
   - at exit: `vats mode summary: entered <e> times, <m> marks, <s> shots, <ap> AP spent, <r> refused, <h> hit, <x> missed`
   - the hit chance's lines: §17.6
-- Scenarios in `tools/smoke/scenarios.toml`: `vats-mode-two-marks` (the Goodsprings dogs,
+- Scenarios in `tools/smoke/scenarios/`: `vats-mode-two-marks` (the Goodsprings dogs,
   a .357: enter, mark both, accept, two shots, 52 AP), `vats-mode-unmark` (mark, unmark,
   right click again: off with nothing fired or spent) and `vats-mode-ammo-limit` (one
-  round loaded: the second mark is refused); for bursts, melee and throws §16.4.
+  round loaded: the second mark is refused), `vats-mode-aim-realtime` and
+  `vats-mode-aim-realtime-third` (a held right click while marking: the sights are up
+  within 1.5 s of real time, #6873); for bursts, melee and throws §16.4.
 
 ## 14. Not built, for later
 
@@ -544,8 +661,8 @@ nothing here is matched to it. The weapon's kind is decided on entering
 
 | Kind | Which weapons | A mark is | Rounds limit | Mark reach |
 |---|---|---|---|---|
-| Single | guns without the WEAP "Is Automatic" flag (shotguns: one shot of all their pellets) | one shot | rounds loaded (§7.2) | projectile range, else 8,192 |
-| Burst | guns with "Is Automatic" | one burst (§16.1) | rounds loaded | as Single |
+| Single | guns without the WEAP "Is Automatic" flag (shotguns: one shot of all their pellets) | one shot | rounds loaded; in Classic also the spare rounds a reload loads (§7.2) | projectile range, else 8,192 |
+| Burst | guns with "Is Automatic" | one burst (§16.1) | as Single | as Single |
 | Melee | melee and unarmed weapons, the Fists | a teleport beside the mark and one swing (§16.2) | none | `MELEE_MARK_REACH` 350 (5 m) |
 | Thrown | weapons that spend themselves (Grenade Throw, Thrown; not mines) | one throw (§16.3) | the count carried | projectile range, no farther than the throw reaches (§16.3) |
 
@@ -578,10 +695,10 @@ a single-shot weapon's line is unchanged (`<n> AP a shot`).
   of game time, no fewer than 3 and no more than 8 shots (`BURST_MIN`, `BURST_MAX`). A
   record without a fire rate fires 3. So a burst lasts about 0.4 s of game time
   (0.8 s real at `FIRE_SCALE`) whatever the weapon.
-- **Rounds**: a burst takes `shots × Ammo Use` rounds, and only whole bursts are marked:
-  the marks stop when the rounds loaded do not cover another full burst (a carbine with
-  24 loaded takes 4 bursts of 5 and leaves 4) [design: simple and predictable; a short
-  last burst would need its own AP rule].
+- **Rounds**: a full burst takes `shots × Ammo Use` rounds; when fewer rounds remain
+  loaded than a full burst (at least `Ammo Use`), VATS still allows entering and queueing
+  a short last burst of `remaining / Ammo Use` shots at the weapon's normal attack AP
+  cost [design: #6908].
 - **AP**: one burst costs the weapon's attack cost once (the carbine's 20), not per round
   [design: the AP override is an attack's cost and a mark is one attack; with the
   observed costs a full bar of 92 AP buys 4 carbine bursts, about the magazine].
@@ -598,7 +715,9 @@ a single-shot weapon's line is unchanged (`<n> AP a shot`).
 
 Owner 2026-10-20: "for melee swap it to a teleport to target and attack but set it to a
 has to be in range within 5 meters or so for it to be allowed". (First written as a run
-at each mark; replaced before it was built into a run.)
+at each mark; replaced before it was built into a run.) Owner 2026-12-09 (#6990): the
+teleport holds for both styles, Classic as well as Dead Eye; a walking approach is not
+wanted.
 
 - **Marking** works as for guns, but only within `MELEE_MARK_REACH`, 350 units of the
   eye (5 m at 70 units a metre, `fnv-phys`): a click on an actor farther away marks
@@ -877,15 +996,24 @@ ours (§1), so where they fit in it is [design]. What they do comes from the rec
   `MUSMysteriousStrangerA01`, `A02`. The challenge "He Moves in Mysterious Ways"
   (NVChallengeMysterious) counts misc statistic 25, Mysterious Stranger Visits, to 15; its
   script adds Friendly Help.
-- Not used here: the camera path `MysteriousStrangerCameras` and its 13 shots (the
-  original's kill camera; VATS mode has none, §14).
+- Camera path `MysteriousStrangerCameras` and its 13 shots: Classic VATS asks for
+  `MysteriousStrangerCameras` via `GetVATSValue(16)` when the Stranger arrives (§19,
+  `docs/design/vats-classic.md` §8) [design: #6909]; Dead Eye does not (§14).
 
 ### 18.2 The helpers in VATS mode [design]
 
-- **When**: as each mark's attack starts (its AP spent: a shot's first round, a burst's,
-  a throw, a swing), if no helper is in the world already. One roll a mark
+- **When**: one roll a mark, if no helper is in the world already
   (`fnv_game::vats::pick_helper`): the Stranger on the first `odds.stranger` of the line,
-  Miss Fortune on the next `odds.fortune`, none after.
+  Miss Fortune on the next `odds.fortune`, none after. The classic style (vats-classic.md)
+  rolls as each mark's attack starts (its AP spent: a shot's first round, a burst's, a
+  throw), as before. The dead-eye style rolls a shot, burst or throw's helper *before* its
+  first round leaves (`helper_first`), and a helper who comes holds the player's rounds
+  until their own shot has left and `HELPER_LANDS` (0.1 game s) more, so it lands on a
+  living mark [design, #6815: a player found both helpers came only once the player's own
+  rounds had killed the mark, fired at a body and left; until then the roll came with the
+  round, and the helper fired `HELPER_DRAW` after it]. A mark whose target the helper
+  killed is dropped unspent, as any mark on a dead actor (§9.3). Swings roll at the swing
+  in both styles.
 - **Odds** (`Game::vats_helper_odds`): with Mysterious Stranger `fVATSStrangerOdds` when
   the mark's actor lives with at most `iVATSStrangerMaxHP` health; with Miss Fortune
   `fVATSFortuneOdds` when it lives [hypothesis: no limit is given for her]; each times the
@@ -899,7 +1027,17 @@ ours (§1), so where they fit in it is [design]. What they do comes from the rec
   turned to the mark (`Game::summon_vats_helper`, made as PlaceAtMe makes them). The
   Stranger's music plays as he comes (A01 or A02).
 - **The shot**: `HELPER_DRAW` (0.3 game s) after appearing, one shot of their weapon from
-  their eye straight at the mark's point (an `ActorFire`, no spread), through combat's own
+  their eye straight at the mark's point (an `ActorFire`, no spread). A dead-eye helper
+  whose mark has died (or is out of their sight) by then fires instead at the first other
+  queued mark whose actor lives, qualifies for them (the Stranger's `iVATSStrangerMaxHP`)
+  and is in their sight: the marks still to play first, then those played
+  (`helper_marks`, `helper_aim`); with none, they fire nothing and leave at once [design,
+  #6815: the player's "easier still" ask, kept to the marked targets]. A dead-eye helper's
+  shot strikes the mark it is aimed at whoever has stepped into the line (`ActorFire::sure`,
+  as an Always Hit weapon use), and their own mark needs no new sight test (they were placed
+  where they saw it) [observed: smoke `vats-helper-fires-first`, with a sight test on their
+  own mark two of three runs had the Stranger find no mark 0.3 s after he came, the dog
+  biting at the player; hypothesis: the dog's head had moved out of his line]. The shot goes through combat's own
   path: its sounds, projectile, hit, damage and the weapon's object effect, all the
   records'. The Stranger's 9,000 kills; Miss Fortune's 10 and her object effect do what
   its script rolls. They are the shooter, so the kill is not the player's (no XP, no
@@ -936,9 +1074,15 @@ regenerates at <m> x (the Action Point Regen perks)` when the factor changes.
   whose odds for them are above 0 (the player still needs the perk), or none.
 - Logs: `vats mode: <helper> comes for mark <k> (<ref>), <d> units from the player (<o>%
   odds, rolled <r>)`, `vats mode: <helper> appears (<ref>)`, `… fires at <ref> from <d>
-  units`, `… leaves`; the summary's `<h> helpers, <a> AP rewarded`.
+  units`, `… fires at <ref> from <d> units, not their mark <ref> (dead or out of sight)`,
+  `… has no living mark in sight to fire at`, `… leaves`; the summary's `<h> helpers, <a>
+  AP rewarded`.
 - Unit: `fnv-game` `vats` `one_helper_a_roll_the_stranger_first`, `perk_combat`
-  `vats_helpers_and_ap_perks`. Smoke: `vats-mysterious-stranger`, `vats-miss-fortune`,
+  `vats_helpers_and_ap_perks`; `nvf-play` `vats_mode`
+  `a_dead_eye_helper_tries_their_mark_then_the_marks_to_come_then_the_played`,
+  `a_dead_eye_helper_fires_before_the_players_round`. Smoke: `vats-mysterious-stranger`,
+  `vats-miss-fortune`, `vats-helper-fires-first` (the player's forced hit on a dog of 1
+  health: the Stranger's shot kills it first and the player's round is dropped),
   `vats-grim-reaper-nerves`.
 
 ## 19. Kill cameras (2026-10-24)
@@ -977,26 +1121,34 @@ against FalloutNV.esm's own tree (`fnv-game` test `camera_paths`, with game data
 
 ### 19.2 When a kill camera plays [design]
 
-VATS mode fires its marks in one run (§9), so a kill camera follows only the run's last
-mark: from the frame every mark's attack has started until 2 game seconds after the mode
-is off (a slow projectile), the last mark's actor is watched, and if it dies the kill
-camera starts. With the masters' data a kill camera plays on every such kill: the
-original's chance of one is not in our notes (the tree's GetRandomPercent conditions
-only choose between shots).
+VATS mode fires its marks in one run (§9): from the frame a mark's attack starts (with
+pre-shot liveness recorded in `vats_mode` before `combat` runs) until 2 game seconds after
+the mode is off (a slow projectile), each started mark's actor is watched, and if it dies
+the kill camera starts (`kill_cam::update` runs after `dismember::resolve`, so same-frame
+kills and dismemberment outcomes trigger on that frame). While a VATS kill camera plays,
+VATS mode stays in `Phase::Firing` until the camera finishes (a slow projectile kill
+landing on or after the frame the mode ends still plays its camera via `WATCH_AFTER` once
+VATS is off; the `killed by the last mark` log phrasing is retained for compatibility).
+With the masters' data a kill camera plays on every such kill: the original's chance of
+one is not in our notes (the tree's GetRandomPercent conditions only choose between
+shots).
 
 Since 2026-11-10 (the fork owner's playtests, docs/design/vats-classic.md §8.1), in both
 styles:
 
 - A mark still to play whose actor has died is dropped, and with none left the mode ends
-  2 real seconds later. Such a kill, by an earlier mark, shows no kill camera.
-- The last mark's actor is watched while a classic attack's camera still plays, and the
+  2 real seconds later when no kill camera plays (or immediately once a VATS kill camera
+  finishes). An early mark that kills its target still triggers the kill camera when the
+  setting and remaining enemies allow it.
+- Started marks' actors are watched while a classic attack's camera still plays, and the
   kill camera takes over from it. A near target died inside that camera, was dead before
   it was watched, and got no kill camera.
 - A corpse has no hit volume once its ragdoll is in the world (`hitvol.rs`). The camera
   then holds to the ragdoll's centre, followed smoothly (0.1 s), and to the last place
   seen when there is none. Before, it lost the target a frame after the kill and stood
   about the attacker, with the room about the two measured as none.
-- The last shot is held 3 real seconds longer.
+- The last shot is held 3 real seconds longer (`CLASSIC_HOLD` + `KILL_HOLD`, owner playtest
+  decision 2026-11-10).
 
 The settings page's Kill camera row (`kill-camera` in NVForever.ini, Gameplay; owner's
 playtest requests #1035 and #1037, 2026-10-31) narrows that [design: combat is not a
@@ -1009,6 +1161,15 @@ parity target; the original is thought to play one on any killing shot, hypothes
   player's.
 - **Every kill**: on every such kill, as before.
 - **Off**: never.
+
+When the Tweaks tab's **Kill Camera Outside V.A.T.S.** switch
+(`TweakSettings::kill_cam_outside_vats`, default `false`) is on, real-time kills by the
+player outside VATS mode (`combat::PLAYER_KILLS`, excluding VATS-originated hits and kills
+while VATS is active) also play a kill camera under the same `KillCamSetting` and
+`kill_cam_chance` rules, selecting the masters' `*KC` paths via `GetVATSValue(6, 18)`
+(`VATS_ACTION_KILL_CAM`) and waiting `fKillCameraCooldown` (20 s of unpaused virtual time) after each
+outside-VATS kill camera that actually plays (skipped kills do not consume the cooldown)
+[design: #6910].
 
 While one plays (#1034, #1036) [design] the HUD, the crosshair and the corner and quest
 notices are hidden (the notices wait, as under a message box), and the gameplay controls
@@ -1026,12 +1187,20 @@ entered; its first child chosen so wins, else the path itself when it has shots;
 passing path that gives nothing is passed over for its next sibling. The conditions run
 on the player with the target as target, while:
 
-- GetVATSValue answers about the last shot, with what is known once it landed: Is
-  Success 1, Is Fatal 1, Is Critical from the killing hit, Explode Part and Dismember
-  Part when a part of the target is gone (`Game::kill_outcome`), Cripple Part 0 [design];
-  VATS Action stays 1 only for action 0 (§12), so the `…KC` paths (action 18) and
-  `PlayerDeath` (15) are not taken [hypothesis: 18 is the original's kill camera outside
-  VATS, `fKillCameraCooldown`; 15 the player's death].
+- GetVATSValue answers about the shot, with its pre-rolled outcome (Classic VATS attack
+  cameras) or landed outcome (kill cameras): Is Success, Is Critical, Crit Effect Is (9,
+  matching `WEAP` `CRDT.effect` when critical), Crit Effect In List (10, matching an FLST
+  of critical effects when critical), Is Fatal (11), Explode Part (12), Dismember Part
+  (13), Cripple Part (14), Weapon Type Is (15), and Is Stranger (16, matching
+  `MysteriousStrangerCameras` during a Classic VATS Mysterious Stranger visit) [documented:
+  GECK wiki GetVATSValue, the names of 9–15; hypothesis: 16, observed only on
+  MysteriousStrangerCameras, perk-entry-points.md §4; design: #6909]; VATS Action (6)
+  compares against `VatsShot::action`
+  (`VATS_ACTION_ATTACK = 0` for VATS attacks, `VATS_ACTION_KILL_CAM = 18` for outside-VATS
+  real-time kills, so real-time kill cameras route to `DefaultHitsKC`, `MeleeWeaponAttackKC`,
+  `CloseCameras/*KC`, and `MrHouseKC` while VATS attacks skip them, and `PlayerDeath` (15)
+  remains untouched) [hypothesis: 18 is the original's kill camera outside VATS,
+  `fKillCameraCooldown`; 15 the player's death; design: #6910].
 - A GetDistance naming no reference measures to the target [hypothesis].
 - The area functions read the room measured by rays at the moment of the kill
   (`nvf_play::kill_cam::measure_room`): AreaFree, how far the way is free from the
@@ -1048,28 +1217,53 @@ landed, so its Shoot and Fly shots have passed].
 
 `nvf_play::kill_cam`:
 
-- It plays for its Max Time in real seconds (0.5 to 10) [hypothesis: with nothing to cut
-  to sooner, the most the page allows]; the world's clock runs at its Global time
-  multiplier (0.25 for most hit shots [observed]) in place of VATS mode's own scale, with
-  the sounds slowed as for VATS mode (§4); the player's and the target's multipliers are
-  not applied [design: one clock for the world]; its image space modifier plays.
+- It plays for its Max Time in real seconds (0.5 to 10, plus `CLASSIC_HOLD + KILL_HOLD`
+  on the last shot of a kill camera) [hypothesis: with nothing to cut to sooner, the most
+  the page allows]; the world's clock runs at its Global time multiplier (0.25 for most
+  hit shots [observed]) in place of VATS mode's own scale, with the sounds slowed as for
+  VATS mode (§4); the player's body, weapon cycle and queue scale by its Player time
+  multiplier (`KillCam::player_scale`, capped at `PLAYER_FASTEST` of real time), and the
+  target actor's locomotion, stance, combat pose, death, and idle clip advances in
+  `locomotion::drive` and `idles::drive` scale by its Target time multiplier
+  (`KillCam::target_scale`, when `time_target > 0.0`), while physics stepping and
+  hit-reaction elapsed timers stay on the world clock [documented: GECK wiki CameraShot
+  for the multiplier fields; design: #6909]; its image space modifier plays on kill
+  cameras.
 - The camera [hypothesis: the models carry no frame; this one puts their cameras where
   the shot names say, a front shot's at (−59, −226, 18) between the target and the
-  attacker, observed]: the model's animated root in a frame centred on the actor the shot
-  is held by (its Location; a projectile counts as the attacker) at its middle, +Y level
-  from the attacker to the target, +Z up; the frame follows the actor with Position
-  Follows Location, else it stays where the shot began. It looks at its Target actor's
-  middle moved Target % Between Actors of the way to the other actor (followed with
-  Rotation Follows Target, else as at the start), plus the model's own turn since its
-  first key as a sway. Don't Follow Bone is not told apart: the middle is used for every
-  shot [design]. It keeps in front of walls between the look point and it.
+  attacker, observed]: `CameraModel::sample` composes the animated root with the child
+  `NiCamera` node chain (`CameraModel::camera`) in a frame centred on the actor the shot
+  is held by (its Location: attacker, target, or tracked projectile via
+  `Combat::projectile_pose`, retaining the last projectile pose after impact and falling
+  back to the attacker when none was spawned [design: #6909]) at its middle, +Y level
+  from the attacker to the target (or projectile heading when Location is Projectile),
+  +Z up; when `START_AT_TIME_ZERO` is set the track starts at `0.0`, else at the
+  controller's `start_time` [hypothesis: inferred from the flag name; design: #6909]. With
+  Position Follows Location the frame follows the actor/projectile, else it stays where
+  the shot began. It looks at its Target actor's (or projectile's) middle moved Target %
+  Between Actors of the way to the other actor (followed with Rotation Follows Target,
+  else held at the initial look point), plus the model's own turn since its first key as a
+  sway. When `DONT_FOLLOW_BONE` is set, the camera drops only the bone-specific
+  hit-location focus offset (`focus` / `part_rise`) and anchors on the actor's center
+  while still honoring Position Follows Location and Rotation Follows Target [hypothesis:
+  inferred from the flag name; design: #6909]. It keeps in front of walls between the look
+  point and it.
+- When the model's `NiCamera` specifies a horizontal field of view (`CameraModel::fov_x`),
+  it is clamped to 15°–120°, converted to Bevy vertical FOV using the game's 4:3 Hor+
+  convention (`shot_vertical_fov` / `free_cam::vertical_fov`), and applied for the shot
+  (and carried across a model-driven attack's linger), then restored cleanly when the shot
+  and any linger end or switch to an angle or first-person shot; `KillCam::underlying`
+  exposes the saved pre-camera FOV so `aim_zoom`, `dialogue_zoom` and `free_cam` never
+  mistake the shot's FOV for the player's base FOV [design: #6909].
+- When `NO_TRACER` is set (`KillCam::no_tracer`), bullet tracer streaks and ballistic
+  hitscan tracer models are suppressed while the shot plays [hypothesis: inferred from the
+  flag name; design: #6909].
 - A First Person Camera shot leaves the view where it is (the slow motion and the
   modifier still play).
 - While a model's camera has the view, it counts as third person
   (`PlayerControl::cinematic`): the body is drawn, the first-person arms are not.
 - The player's death or any menu ends it.
-- Not built: the No Tracer flag; the shots' fields of view
-  (the player's stays); the death cameras (§19.5).
+- Not built: the death cameras (§19.5).
 
 ### 19.5 Death cameras
 
@@ -1083,6 +1277,11 @@ loaded but not played: the death camera is the owner's own design (`death_cam.rs
   <EDID>, …; room right/left/back/front …, target seen …`, or `… no camera path chosen`
 - `kill camera: shot <k> of <n> <EDID>: <model>, held by the <Location>, looking at the
   <Target>, <s> s at world speed <x>[, image space modifier <EDID>]`
+- `kill camera: a kill outside VATS mode (tweak), VATS Action 18: path <EDID> < <parent
+  EDID> < …; the next waits <s> s (fKillCameraCooldown)` for a real-time kill's camera
+  (§19.2, #6910)
+- `camera shot: the model's field of view, <x> degrees across (held to <h>; <v> high)` as a
+  shot's model field of view is put on the view (spec-notes/camera.md §5, #6909)
 - `kill camera: skipped, <n> enemies still in combat (<name> <ref>, …)` (Last enemy) or
   `kill camera: off in the settings` for a kill that shows none
 - `hud: hidden: the kill camera has the view` and `hud: back after the kill camera`;
@@ -1097,8 +1296,11 @@ loaded but not played: the death camera is the owner's own design (`death_cam.rs
 - Smoke: `vats-kill-cam` (one mark on a Goodsprings dog left with 1 health, the Fiends
   about it killed first: the shot kills it, a path and its shots play, the HUD goes and
   comes back, a held W and a look are held, the camera ends),
-  `vats-kill-cam-others-fighting` (another dog set on the player: skipped) and
-  `vats-kill-cam-off` (the row set to Off: none).
+  `vats-kill-cam-others-fighting` (another dog set on the player: skipped),
+  `vats-kill-cam-off` (the row set to Off: none), `kill-cam-outside-vats` (the tweak on: a
+  real-time kill's camera under a `*KC` path, the cooldown only when one plays) and
+  `vats-classic-camera-model` (a classic attack's camera through its NIF model and field
+  of view).
 
 ## 20. Placed objects as targets (2026-10-25)
 

@@ -29,7 +29,8 @@ pub struct LutanaState {
     /// (`Game::services`, `Game::aggro_radius`).
     pub services: HashMap<FormId, u32>,
     pub aggro_radius: HashMap<FormId, u32>,
-    /// SetRadius on a reference (its XRDS).
+    /// SetRadius on a reference (its XRDS), read by `GetRadius` and
+    /// `Game::radiation_markers_in`, and carried across same-run loads in `Game::Session`.
     pub ref_radius: HashMap<FormId, f32>,
     /// SetDefaultMessageTime's seconds.
     pub message_time: Option<f64>,
@@ -164,14 +165,23 @@ fn ai_record(g: &Game, f: FormId) -> Option<FormId> {
     g.data.actors.contains_key(&f).then_some(f)
 }
 
-/// The services as they stand for the actor record `rec`: SetServiceFlag's, else the AI
-/// data it uses (its own, or its template's with "Use AI Data").
-fn services_of(g: &Game, rec: FormId) -> u32 {
-    g.other.lutana.services.get(&rec).copied().unwrap_or_else(|| ai_source(g, rec).and_then(|s| g.data.actors.get(&s)).map_or(0, |d| d.services))
+/// The services as they stand for the actor record `rec` ([`ai_record`] of `f`, the form
+/// the script named): SetServiceFlag's, else the AI data `f` uses (its own, or its
+/// template's with "Use AI Data"). The template is resolved from `f`, not `rec`, so a
+/// placed reference whose template is a leveled list reads the actor the list picked for
+/// it, as `Game::services` does (#7032).
+fn services_of(g: &Game, rec: FormId, f: FormId) -> u32 {
+    g.other.lutana.services.get(&rec).copied().unwrap_or_else(|| ai_source(g, f).and_then(|s| g.data.actors.get(&s)).map_or(0, |d| d.services))
 }
 
-fn aggro_of(g: &Game, rec: FormId) -> u32 {
-    g.other.lutana.aggro_radius.get(&rec).copied().unwrap_or_else(|| ai_source(g, rec).and_then(|s| g.data.actors.get(&s)).map_or(0, |d| d.aggro_radius))
+/// The aggro radius as it stands for the actor record `rec` ([`ai_record`] of `f`):
+/// LNSetAggroRadius's, else the AI data `f` uses, its template resolved from `f` as
+/// `Game::aggro_radius` resolves it [observed: Fallout: New Vegas 1.4.0.525 with xNVSE
+/// 6.4.9 and JIP LN 57.30, `w7_s4_01_aggro_radius_and_ally_call_radius`:
+/// `VERGSCoyote6REF` (`0x00157B38`, base `VSpawnTier1CoyoteMed`, template the LVLC
+/// `VEncTier1CoyoteMed`) reads `aggr=1024`, `CrCoyote`'s radius; #7032].
+fn aggro_of(g: &Game, rec: FormId, f: FormId) -> u32 {
+    g.other.lutana.aggro_radius.get(&rec).copied().unwrap_or_else(|| ai_source(g, f).and_then(|s| g.data.actors.get(&s)).map_or(0, |d| d.aggro_radius))
 }
 
 /// The actor record whose AI data `f` (an actor reference or base) uses, following its
@@ -305,7 +315,7 @@ pub(crate) fn call(g: &mut Game, _ctx: &RunCtx, name: &str, subject: Option<Form
             zero
         }
         // `casino symbol stops`: the count as given; the page's "must equal 14" is the
-        // record's rule, not checked here [hypothesis].
+        // record's rule, not checked here (see docs/spec-notes/ext-lutana.md §2).
         "setcasinoreelstops" => {
             let (s, v) = (num(args, 1).map(|s| s as i64), num(args, 2).filter(|v| v.is_finite()).map(int_bits));
             if let (Some(s @ 1..=7), Some(v)) = (s, v) {
@@ -356,10 +366,11 @@ pub(crate) fn call(g: &mut Game, _ctx: &RunCtx, name: &str, subject: Option<Form
             zero
         }
         // `recipe item count`: a new entry first, also for an item already listed, a count
-        // of 0 too [observed: lutana1 rcpe.addinput, rcpe.addinput.zero,
-        // rcpe.addinput.existing]; a negative count adds nothing [hypothesis].
+        // of 0 or a negative count too [observed: lutana1 rcpe.addinput, rcpe.addinput.zero,
+        // rcpe.addinput.existing; Fallout: New Vegas 1.4.0.525 + xNVSE 6.4.9 + JIP LN 57.30,
+        // probe jip_02_recipe_add_neg_count: count -1 adds the entry (1 -> 2)].
         "addrecipeinputform" | "addrecipeoutputform" => {
-            let (item, count) = (form(args, 1), num(args, 2).filter(|v| v.is_finite() && *v >= 0.0).map(|v| v.trunc().min(U32.1) as u32));
+            let (item, count) = (form(args, 1), num(args, 2).filter(|v| v.is_finite()).map(|v| v.trunc().clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32));
             if let (Some(item), Some(count)) = (item, count) {
                 if let Some(r) = form(args, 0).and_then(|r| recipe_mut(g, r)) {
                     let entries = if name == "addrecipeinputform" { &mut r.ingredients } else { &mut r.outputs };
@@ -389,11 +400,15 @@ pub(crate) fn call(g: &mut Game, _ctx: &RunCtx, name: &str, subject: Option<Form
             }
             zero
         }
-        // `recipe item count`: the first entry's count, 0 too [observed: lutana1
-        // rcpe.setincount.0, rcpe.setoutcount.0]; an item not listed is not added
-        // [hypothesis]; a negative count is refused [hypothesis].
+        // `recipe item count`: the first entry's count, 0 or negative stored verbatim;
+        // an item not listed is not added [observed: lutana1 rcpe.setincount.0,
+        // rcpe.setoutcount.0; Fallout: New Vegas 1.4.0.525 + xNVSE 6.4.9 + JIP LN
+        // 57.30, 2026-11-24, `GSDocMitchellHouse` (`0x00103DF9`), 10 official base
+        // masters, `jip_03_recipe_set_neg_count` (-5 stored verbatim: 1 -> -5) and
+        // `w4d_15_recipe_unlisted_item` (`tools/capture/nvse/catalogs/wave4d_extenders.json`,
+        // #3679): `in(n:1->1,c:0->0)|out(n:1->1,c:0->0)`; no DLL or source consulted].
         "setrecipeinputcount" | "setrecipeoutputcount" => {
-            let (item, count) = (form(args, 1), num(args, 2).filter(|v| v.is_finite() && *v >= 0.0).map(|v| v.trunc().min(U32.1) as u32));
+            let (item, count) = (form(args, 1), num(args, 2).filter(|v| v.is_finite()).map(|v| v.trunc().clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32));
             if let (Some(item), Some(count)) = (item, count) {
                 if let Some(r) = form(args, 0).and_then(|r| recipe_mut(g, r)) {
                     let entries = if name == "setrecipeinputcount" { &mut r.ingredients } else { &mut r.outputs };
@@ -408,20 +423,27 @@ pub(crate) fn call(g: &mut Game, _ctx: &RunCtx, name: &str, subject: Option<Form
         // subcategory) only when one is given [documented: GetFormRecipes]: the later
         // plugin's first, each plugin's in FormID order [observed: lutana1
         // rcpe.formrecipes.*]. GetFormRecipeOutputs their outputs, each once [documented:
-        // GetFormRecipeOutputs], in that order [hypothesis: lutana1 rcpe.recipeoutputs.*
-        // show another order, with no rule found].
+        // GetFormRecipeOutputs], in that order (see docs/spec-notes/ext-lutana.md §3).
         "getformrecipes" | "getformrecipeoutputs" => {
-            let (Some(item), cat) = (form(args, 0), form(args, 1)) else { return Some(Ok(list(g, std::iter::empty()))) };
+            let is_outputs = name == "getformrecipeoutputs";
+            let (Some(item), cat) = (form(args, 0), form(args, 1)) else {
+                // [hypothesis: GetFormRecipeOutputs on null arg 0 returns ar_Null]
+                return Some(Ok(if is_outputs { XVal::Array(0) } else { list(g, std::iter::empty()) }));
+            };
             let mut ids: Vec<FormId> = g.data.recipes.keys().copied().collect();
             ids.sort_by_key(|f| (std::cmp::Reverse(f.0 >> 24), f.0));
             let using: Vec<&RecipeDef> = ids.iter().filter_map(|&id| recipe(g, id)).filter(|r| r.ingredients.iter().any(|e| e.0 == item) && cat.is_none_or(|c| r.listed_under(c))).collect();
-            let out: Vec<FormId> = if name == "getformrecipes" {
+            let out: Vec<FormId> = if !is_outputs {
                 using.iter().map(|r| r.form).collect()
             } else {
                 let mut seen = std::collections::HashSet::new();
                 using.iter().flat_map(|r| r.outputs.iter().map(|e| e.0)).filter(|o| seen.insert(*o)).collect()
             };
-            list(g, out.into_iter().map(|f| XVal::Ref(f.0)))
+            if is_outputs && out.is_empty() {
+                XVal::Array(0)
+            } else {
+                list(g, out.into_iter().map(|f| XVal::Ref(f.0)))
+            }
         }
         // ---- actors ----
         // `actor.ActorHasEffect effect`: an active effect of that base effect on the actor
@@ -436,27 +458,34 @@ pub(crate) fn call(g: &mut Game, _ctx: &RunCtx, name: &str, subject: Option<Form
         // record's, a "Use AI Data" template's until SetServiceFlag changes the NPC's
         // [observed: lutana1 actor.service.tender2.4, actor.setservice.tender2]
         // ([`ai_record`]).
+        // Returns 1 when any bit in the mask is set (0 for mask 0), matching GetZoneFlag
+        // [observed: 2026-11-25, FNV 1.4.0.525 + JIP LN 57.30,
+        // w6d9_38_vendor_service_flags_and_masks: pete(w=0->1->0,m3=0:1:1)].
         "getserviceflag" => {
-            let Some(rec) = form(args, 0).and_then(|f| ai_record(g, f)) else { return Some(Ok(zero)) };
-            let flags = services_of(g, rec);
+            let Some((f, rec)) = form(args, 0).and_then(|f| Some((f, ai_record(g, f)?))) else { return Some(Ok(zero)) };
+            let flags = services_of(g, rec, f);
             let bit = num(args, 1).map_or(0, |b| b as i64 as u32);
-            yes(bit != 0 && flags & bit == bit)
+            yes(flags & bit != 0)
         }
         // `npc flag on`: changes the NPC record's flags, which the vendor's services read
         // unless "Autocalc Service" takes the class's (`Game::services`).
         "setserviceflag" => {
-            let (Some(rec), Some(bit)) = (form(args, 0).and_then(|f| ai_record(g, f)), num(args, 1).map(|b| b as i64 as u32)) else { return Some(Ok(zero)) };
-            let now = services_of(g, rec);
+            let (Some((f, rec)), Some(bit)) = (form(args, 0).and_then(|f| Some((f, ai_record(g, f)?))), num(args, 1).map(|b| b as i64 as u32)) else { return Some(Ok(zero)) };
+            let now = services_of(g, rec, f);
             let new = if num(args, 2).unwrap_or(0.0) != 0.0 { now | bit } else { now & !bit };
             g.other.lutana.services.insert(rec, new);
             zero
         }
         // `[actorBase]`: the AI data's aggro radius [documented: LNGetAggroRadius], the
-        // calling reference's when no base is given; the NPC record's, as the services
-        // [hypothesis: the same AI data as lutana1 actor.setservice.tender2].
+        // calling reference's when no base is given; round-trips on the NPC record
+        // [observed: Fallout: New Vegas 1.4.0.525 + xNVSE 6.4.9 + JIP LN 57.30,
+        // 2026-11-24, `GSDocMitchellHouse` (`0x00103DF9`), 10 official base masters,
+        // `w4c_b6_02_service_flag_aggro` (`tools/capture/nvse/catalogs/wave4c_extenders.json`,
+        // #3679): `sf(1->1)|aggro(0->555)`; no DLL or source consulted; hypothesis:
+        // template isolation matches lutana1 actor.setservice.tender2].
         "lngetaggroradius" => {
-            let Some(rec) = form(args, 0).or(subject).and_then(|f| ai_record(g, f)) else { return Some(Ok(zero)) };
-            XVal::Num(f64::from(aggro_of(g, rec)))
+            let Some((f, rec)) = form(args, 0).or(subject).and_then(|f| Some((f, ai_record(g, f)?))) else { return Some(Ok(zero)) };
+            XVal::Num(f64::from(aggro_of(g, rec, f)))
         }
         // `radius [actorBase]`: read by the aggro checks too (`Game::aggro_radius`),
         // which still need the record's "Aggro Radius Behavior" on.
@@ -473,23 +502,26 @@ pub(crate) fn call(g: &mut Game, _ctx: &RunCtx, name: &str, subject: Option<Form
         // ZNAM of its Traits source (#2138); none DefaultCombatstyle [observed: lutana1
         // actor.combatstyle.doc, actor.combatstyle.ref.docref, actor.combatstyle.player].
         "getcombatstyle" => {
-            let own = if let Some(b) = form(args, 0) {
-                traits_source(g, b).and_then(|s| g.data.actors.get(&s)).and_then(|d| d.combat_style)
+            // Passing a placed reference or non-actor base as the explicit argument
+            // returns 0 (NULL) rather than DefaultCombatstyle
+            // [observed: w6d6p3_35_combat_style_precedence].
+            if let Some(b) = form(args, 0) {
+                if !g.data.actors.contains_key(&b) {
+                    return Some(Ok(XVal::Ref(0)));
+                }
+                let own = traits_source(g, b).and_then(|s| g.data.actors.get(&s)).and_then(|d| d.combat_style);
+                reff(own.or_else(|| g.data.by_edid("DefaultCombatstyle")))
             } else {
-                subject.and_then(|r| g.combat_style_id(r))
-            };
-            reff(own.or_else(|| g.data.by_edid("DefaultCombatstyle")))
+                let own = subject.and_then(|r| g.combat_style_id(r));
+                reff(own.or_else(|| g.data.by_edid("DefaultCombatstyle")))
+            }
         }
         // ---- perks ----
-        // [documented: IsTrait] PERK DATA Trait, SetPerkFlag's change first (`nvse_gaps`).
-        "istrait" => {
-            let Some(p) = form(args, 0) else { return Some(Ok(zero)) };
-            let rec = g.data.perks.get(&p).is_some_and(|d| d.is_trait);
-            yes(g.gaps.perk_flags.get(&(p, 0)).copied().unwrap_or(rec))
-        }
+        // [documented: IsTrait] PERK DATA Trait, `Game::perk_def` first (`SetPerkFlag`).
+        "istrait" => yes(form(args, 0).and_then(|p| g.perk_def(p)).is_some_and(|d| d.is_trait)),
         // `perk index`: an ability entry's spell, a quest stage entry's quest [documented:
         // "Ability for type 5, Quest for type 6"]; an entry point 0 (its leveled list is
-        // not kept decoded) [hypothesis], a negative index or past the entries 0.
+        // not kept decoded; see docs/spec-notes/ext-lutana.md §5), a negative index or past the entries 0.
         "getnthperkentryform" => {
             let e = form(args, 0).and_then(|p| num(args, 1).and_then(|i| crate::nvse_lu3::nth_entry_of(g, p, i)));
             reff(match e.map(|e| &e.effect) {
@@ -502,13 +534,26 @@ pub(crate) fn call(g: &mut Game, _ctx: &RunCtx, name: &str, subject: Option<Form
         // [documented: GetWorldspaceParentWorldspace] WRLD WNAM.
         "getworldspaceparentworldspace" | "getworldparentworld" => reff(form(args, 0).and_then(|w| record_ref(g, w, "WNAM"))),
         "getcellwaterform" => reff(cell_arg(g, args, 0).and_then(|c| cell_water(g, c))),
-        // `[cell]`: CELL XCLW, SetCellWaterHeight's first; an exterior cell without one its
-        // worldspace's default water height (DNAM) [hypothesis]; else 0.
+        // `[cell]`: CELL XCLW (SetCellWaterHeight's first). An unloaded exterior cell
+        // returns 0; a loaded exterior cell without XCLW returns `f32::MAX` (3.40282e+38,
+        // NOT the worldspace DNAM default water height); an interior cell returns its
+        // XCLW (e.g. -2147483648 when marked "no height") or 0 [observed: lutana1
+        // cell.waterheight.startcell, cell.waterheight.doccell; Fallout: New Vegas
+        // 1.4.0.525 + xNVSE 6.4.9 + JIP LN 57.30, 2026-11-24, Goodsprings (`0x000DAEBB`),
+        // 10 official base masters, `w4d_21_cell_water_height_ext`
+        // (`tools/capture/nvse/catalogs/wave4d_extenders.json`, #3679):
+        // `in=-2.14748e+09|gs(000DAEBB)=3.40282e+38,cur=3.40282e+38|golfUnl=0`;
+        // no DLL or source consulted].
         "getcellwaterheight" => {
             let Some(c) = cell_arg(g, args, 0) else { return Some(Ok(zero)) };
-            let own = record_num(g, c, "XCLW", "");
-            let world = || g.world.placed.cell_world.get(&c).and_then(|&w| record_num(g, w, "DNAM", "default_water_height"));
-            XVal::Num(own.or_else(world).unwrap_or(0.0))
+            if g.world.placed.cell_world.contains_key(&c) {
+                let loaded = g.buffered_cells().contains(&c) || g.cell_of(FormId::PLAYER_REF) == Some(c);
+                if !loaded {
+                    return Some(Ok(zero));
+                }
+                return Some(Ok(XVal::Num(record_num(g, c, "XCLW", "").unwrap_or(f64::from(f32::MAX)))));
+            }
+            XVal::Num(record_num(g, c, "XCLW", "").unwrap_or(0.0))
         }
         // `height [cell]`: for the session, read by GetCellWaterHeight; the water drawn
         // keeps the record's height (ext-lutana.md, follow-ups).
@@ -528,7 +573,7 @@ pub(crate) fn call(g: &mut Game, _ctx: &RunCtx, name: &str, subject: Option<Form
             string_map(g, xy.map_or_else(Vec::new, |(x, y)| vec![("x", x), ("y", y)]))
         }
         // `water`: the water type's actor effect (WATR XNAM) [documented:
-        // GetWaterFormEffect]; with no water, the player's cell's [hypothesis].
+        // GetWaterFormEffect]; with no water, the player's cell's (see docs/spec-notes/ext-lutana.md §5).
         "getwaterformeffect" => {
             let w = form(args, 0).or_else(|| g.cell_of(FormId::PLAYER_REF).and_then(|c| cell_water(g, c)));
             // SetWaterFormEffect's change first (`crate::nvse_jip8`).
@@ -541,24 +586,43 @@ pub(crate) fn call(g: &mut Game, _ctx: &RunCtx, name: &str, subject: Option<Form
             let c = subject.and_then(|r| g.cell_of(r));
             reff(c.and_then(|c| crate::nvse_jg5::cell_zone(g, c)))
         }
-        // `zone flag`: 1 Never Resets, 2 Match PC Below Minimum Level [documented: the
-        // pages' table]; 1 when any bit of `flag` is set [observed: lutana1
-        // zone.flag.vault11zone.3].
+        // `zone flag`: 1 Never Resets, 2 Match PC Below Minimum Level, plus full u8 flag
+        // byte storage for higher bits like 4 [documented: the pages' table; observed:
+        // lutana1 zone.flag.vault11zone.3; observed: Fallout: New Vegas 1.4.0.525
+        // (040020D0) + xNVSE 6.4.9 + AnhNVSE 131 + ShowOffNVSE Plugin 184 + JIP LN NVSE
+        // 57.30 (5730) + JohnnyGuitarNVSE 528, 2026-11-25,
+        // `w6d10_11_encounter_zone_getinzone_cell_ref_and_flags`: `fl(1,0,b4=0->1)`].
         "getzoneflag" => {
-            let (Some(d), Some(bit)) = (form(args, 0).and_then(|z| g.zone(z)), num(args, 1).map(|b| b as i64 as u8)) else { return Some(Ok(zero)) };
-            let flags = u8::from(d.never_resets) | u8::from(d.match_pc_below_min) << 1;
+            let (Some(z), Some(bit)) = (form(args, 0), num(args, 1).map(|b| b as i64 as u8)) else { return Some(Ok(zero)) };
+            let Some(d) = g.zone(z) else { return Some(Ok(zero)) };
+            let base_flags = crate::nvse::record_value(g, z, "DATA", "flags")
+                .and_then(|v| v.num().ok())
+                .map_or(0u8, |x| x as u8);
+            let mut flags = (base_flags & !3u8) | u8::from(d.never_resets) | (u8::from(d.match_pc_below_min) << 1);
+            if let Some(c) = g.other.zone_changes.get(&z) {
+                flags = (flags & !c.extra_flag_mask) | (c.extra_flag_bits & c.extra_flag_mask);
+            }
             yes(flags & bit != 0)
         }
         // `zone flag on`: read wherever the zone's flags are read through `Game::zone`.
         "setzoneflag" => {
             if let (Some(z), Some(bit)) = (form(args, 0).filter(|z| g.world.forms.zones.contains_key(z)), num(args, 1).map(|b| b as i64 as u8)) {
                 let on = num(args, 2).unwrap_or(0.0) != 0.0;
-                let c = g.other.zone_changes.entry(z).or_default();
                 if bit & 1 != 0 {
-                    c.never_resets = Some(on);
+                    g.other.zone_changes.entry(z).or_default().never_resets = Some(on);
                 }
                 if bit & 2 != 0 {
-                    c.match_pc_below_min = Some(on);
+                    g.world.set_zone_match_level(z, on);
+                }
+                let extra = bit & !3u8;
+                if extra != 0 {
+                    let c = g.other.zone_changes.entry(z).or_default();
+                    c.extra_flag_mask |= extra;
+                    if on {
+                        c.extra_flag_bits |= extra;
+                    } else {
+                        c.extra_flag_bits &= !extra;
+                    }
                 }
             }
             zero
@@ -570,15 +634,19 @@ pub(crate) fn call(g: &mut Game, _ctx: &RunCtx, name: &str, subject: Option<Form
         "getactivatorradiostation" => reff(form(args, 0).or(subject).map(|f| base(g, f)).and_then(|a| record_ref(g, a, "RNAM"))),
         // `form [activator]`: RNAM, VNAM, SNAM for the session, read by their getters
         // (GetActivatorSoundActivate/Looping, `nvse_plugins`).
-        "setactivatorradiostation" | "setactivatorsoundactivate" | "setactivatorsoundlooping" => {
-            let sub = match name {
-                "setactivatorradiostation" => "RNAM/",
-                "setactivatorsoundactivate" => "VNAM/",
-                _ => "SNAM/",
-            };
+        "setactivatorradiostation" | "setactivatorsoundlooping" => {
+            let sub = if name == "setactivatorradiostation" { "RNAM/" } else { "SNAM/" };
             let a = form(args, 1).or(subject).map(|f| base(g, f)).filter(|&a| g.data.sig(a) == Some(*b"ACTI"));
             if let Some(a) = a {
                 g.field_overrides.insert((a, sub.into()), XVal::Ref(form(args, 0).map_or(0, |f| f.0)));
+            }
+            zero
+        }
+        "setactivatorsoundactivate" => {
+            let a = form(args, 1).or(subject).map(|f| base(g, f)).filter(|&a| g.data.sig(g.unclone(a)) == Some(*b"ACTI"));
+            let s = form(args, 0).filter(|&f| g.data.sig(g.unclone(f)) == Some(*b"SOUN"));
+            if let (Some(a), Some(s)) = (a, s) {
+                g.field_overrides.insert((a, "VNAM/".into()), XVal::Ref(s.0));
             }
             zero
         }
@@ -592,12 +660,13 @@ pub(crate) fn call(g: &mut Game, _ctx: &RunCtx, name: &str, subject: Option<Form
             let unlocked = crate::data::terminal_flag::UNLOCKED;
             XVal::Num(t.and_then(|t| g.data.terminals.get(&t)).map_or(0.0, |d| if d.has(unlocked) { -1.0 } else { f64::from(d.difficulty) }))
         }
-        // `[terminal]`: TERM PNAM [documented: GetPasswordNote], SetPasswordNote's first.
-        "getpasswordnote" => reff(form(args, 0).or(subject).map(|f| base(g, f)).and_then(|t| record_ref(g, t, "PNAM"))),
+        // `[terminal]`: TERM PNAM [documented: GetPasswordNote], SetPasswordNote's first
+        // (`crate::terminal::password_note`, shared with `terminal::has_password` and
+        // `PlayerHasKey` and carried across same-run loads via `Game::Session`).
+        "getpasswordnote" => reff(form(args, 0).or(subject).map(|f| base(g, f)).and_then(|t| crate::terminal::password_note(g, t))),
         "setpasswordnote" => {
-            let t = form(args, 1).or(subject).map(|f| base(g, f)).filter(|&t| g.data.sig(t) == Some(*b"TERM"));
-            if let Some(t) = t {
-                g.field_overrides.insert((t, "PNAM/".into()), XVal::Ref(form(args, 0).map_or(0, |f| f.0)));
+            if let Some(t) = form(args, 1).or(subject).map(|f| base(g, f)) {
+                crate::terminal::set_password_note(g, t, form(args, 0));
             }
             zero
         }
@@ -662,39 +731,41 @@ pub(crate) fn call(g: &mut Game, _ctx: &RunCtx, name: &str, subject: Option<Form
             }
             zero
         }
-        // `ref.PlayerHasKey`: a door's or container's key carried, a terminal's password
-        // note among the player's notes or carried [documented: PlayerHasKey]; a load
-        // door with no lock of its own reads the other side's [hypothesis: as GetLockLevel].
+        // `ref.PlayerHasKey`: a door's or container's lock key carried, or a placed
+        // terminal reference's password note filed/carried [documented: PlayerHasKey;
+        // observed: Fallout: New Vegas 1.4.0.525 + xNVSE 6.4.9 + JIP LN 57.30, 2026-11-23/24,
+        // `GSDocMitchellHouse` (`0x00103DF9`), 10 official base masters,
+        // `b3_lut_06_player_has_key_terminal_note` (`tools/capture/nvse/catalogs/wave4b_extenders.json`, #3679):
+        // `PROBE|b3_lut_06_player_has_key_terminal_note|note=00133107,before=0,afterAddNote=0`
+        // (base `TERM` form returns `0`) and `w4d_25_lsct_rgb_nan_and_password_key`
+        // (`tools/capture/nvse/catalogs/wave4d_extenders.json`, #3679 / #3803):
+        // `PROBE|w4d_25_lsct_rgb_nan_and_password_key|lsct(0=255.0,180.0,53.0|nan=-nan(ind),123.5,45.0)|door(0->1)|termRef(0->1)`
+        // (placed `TERM` reference returns `1` once its password note is held); no DLL
+        // or source consulted]; a load door with no lock of its own reads the other side's
+        // [hypothesis: as GetLockLevel].
         "playerhaskey" => {
             let Some(r) = subject else { return Some(Ok(zero)) };
-            let key = if is_terminal(g, r) {
-                let b = base(g, r);
-                let note = record_ref(g, b, "PNAM");
-                if note.is_some_and(|n| g.player.notes.contains(&n)) {
-                    return Some(Ok(XVal::Num(1.0)));
-                }
-                note
-            } else {
-                g.world.lock_of(r).and_then(|l| l.key)
-            };
+            if (g.world.placed.get(r).is_some() || g.world.peek(r).is_some()) && is_terminal(g, r) {
+                return Some(Ok(yes(crate::terminal::has_password(g, base(g, r)))));
+            }
+            let key = g.world.lock_of(r).and_then(|l| l.key);
             yes(key.is_some_and(|k| g.world.item_count(FormId::PLAYER_REF, k).is_ok_and(|n| n > 0)))
         }
         // `[ref]`: XAPD "Parent Activate Only" [documented: IsParentActivateOnly; the
         // flag: `PlacedRef::parent_activate_only`].
         "isparentactivateonly" => yes(form(args, 0).or(subject).and_then(|r| g.world.placed.get(r)).is_some_and(|p| p.parent_activate_only)),
         // ---- form flags and playability ----
-        // `form flag`: 1 when every bit of `flag` is among the form's record flags
-        // [documented: GetFormFlag's table], as GetFlagsLow/High read them.
+        // `form flag`: 1 when any bit of `flag` is among the form's record flags
+        // [documented: GetFormFlag's table; observed: `w6d2_32_lutana_form_flag_service_and_casino`],
+        // as GetFlagsLow/High read them.
         "getformflag" => {
             let (Some(f), Some(bit)) = (form(args, 0), num(args, 1).map(|b| b as i64 as u32)) else { return Some(Ok(zero)) };
-            yes(bit != 0 && crate::nvse_other::record_flags_of(g, f) & bit == bit)
+            yes(bit != 0 && crate::nvse_other::record_flags_of(g, f) & bit != 0)
         }
         // `form flag on`: as SetFlagsLow/High store them, read by the same getters.
         "setformflag" => {
             if let (Some(f), Some(bit)) = (form(args, 0), num(args, 1).map(|b| b as i64 as u32)) {
-                let now = crate::nvse_other::record_flags_of(g, f);
-                let new = if num(args, 2).unwrap_or(0.0) != 0.0 { now | bit } else { now & !bit };
-                g.other.flags.insert(f, new);
+                g.set_record_flag_bits(f, bit, num(args, 2).unwrap_or(0.0) != 0.0);
             }
             zero
         }
@@ -731,9 +802,21 @@ pub(crate) fn call(g: &mut Game, _ctx: &RunCtx, name: &str, subject: Option<Form
             }
             zero
         }
+        // Non-`SPEL` replacement (`rStim`) leaves the existing VATS effect unchanged [observed:
+        // `w6d2_04_weapon_ammo_and_mod_traits`]; explicit null `0` no-op, omitted arg 1 clear,
+        // non-`WEAP` rejection, and `WEAP`/`SPEL` `unclone()` handling are [hypothesis]/[design].
         "setweaponvatseffect" => {
-            if let Some(w) = form(args, 0).filter(|&w| g.data.sig(w) == Some(*b"WEAP")) {
-                g.field_overrides.insert((w, "VATS/effect".into()), XVal::Ref(form(args, 1).map_or(0, |f| f.0)));
+            if let Some(w) = form(args, 0).filter(|&w| g.data.sig(g.unclone(w)) == Some(*b"WEAP")) {
+                match args.get(1) {
+                    None => {
+                        g.field_overrides.insert((w, "VATS/effect".into()), XVal::Ref(0));
+                    }
+                    Some(_) => {
+                        if let Some(sp) = form(args, 1).filter(|&f| g.data.sig(g.unclone(f)) == Some(*b"SPEL")) {
+                            g.field_overrides.insert((w, "VATS/effect".into()), XVal::Ref(sp.0));
+                        }
+                    }
+                }
             }
             zero
         }
@@ -787,16 +870,16 @@ pub(crate) fn call(g: &mut Game, _ctx: &RunCtx, name: &str, subject: Option<Form
             })
         }
         // `[light]`: a light base's radius (LIGH DATA); else the calling reference's XRDS
-        // (SetRadius's first), else its light base's radius [hypothesis], else 0
-        // [documented: GetRadius, "a reference (any type) or Light BaseForm"].
+        // (SetRadius's first), else 0 — does NOT fall back to a placed Light ref's base
+        // LIGH radius [documented: GetRadius, "a reference (any type) or Light BaseForm";
+        // observed: Fallout: New Vegas 1.4.0.525 + xNVSE 6.4.9 + JIP LN 57.30, probe
+        // jip_06_radius_ref_fallback_base: base LIGH 200.000, placed ref without XRDS
+        // 0.000].
         "getradius" => {
             if let Some(l) = form(args, 0) {
                 XVal::Num(record_num(g, l, "DATA", "radius").unwrap_or(0.0))
             } else if let Some(r) = subject {
-                let own = g.other.lutana.ref_radius.get(&r).copied().or_else(|| g.world.placed.get(r).and_then(|p| p.radius));
-                let b = base(g, r);
-                let light = || (g.data.sig(b) == Some(*b"LIGH")).then(|| record_num(g, b, "DATA", "radius")).flatten();
-                XVal::Num(own.map(|x| crate::nvse::record_float(f64::from(x))).or_else(light).unwrap_or(0.0))
+                XVal::Num(g.ref_radius(r).map_or(0.0, |x| crate::nvse::record_float(f64::from(x))))
             } else {
                 zero
             }
@@ -821,11 +904,11 @@ pub(crate) fn call(g: &mut Game, _ctx: &RunCtx, name: &str, subject: Option<Form
 /// Whether a form is playable, for the form types LNIsPlayable names; `None` for another
 /// type.
 fn playable(g: &Game, f: FormId) -> Option<bool> {
-    Some(match &g.data.sig(f)? {
-        b"WEAP" | b"ARMO" | b"AMMO" => g.playable_overrides.get(&f).copied().unwrap_or_else(|| g.world.forms.item(f).is_some_and(|i| !i.non_playable)),
+    Some(match &g.data.sig(g.unclone(f))? {
+        b"WEAP" | b"ARMO" | b"AMMO" => g.is_item_playable(f),
         b"RACE" => record_num(g, f, "DATA", "flags").is_some_and(|x| x as u64 & 1 != 0),
         b"HAIR" | b"EYES" => record_num(g, f, "DATA", "").is_some_and(|x| x as u64 & 1 != 0),
-        b"PERK" => g.gaps.perk_flags.get(&(f, 1)).copied().unwrap_or_else(|| g.data.perks.get(&f).is_some_and(|p| p.playable)),
+        b"PERK" => g.perk_def(f).is_some_and(|p| p.playable),
         _ => return None,
     })
 }
@@ -836,9 +919,18 @@ fn set_playable(g: &mut Game, f: FormId, on: bool) {
         let now = x.map_or(0, |x| x as u64);
         (if on { now | 1 } else { now & !1 }) as f64
     };
-    match g.data.sig(f).as_ref() {
-        Some(b"WEAP" | b"ARMO" | b"AMMO") => {
-            g.playable_overrides.insert(f, on);
+    match g.data.sig(g.unclone(f)).as_ref() {
+        Some(b"WEAP") => {
+            let now = record_num(g, f, "DNAM", "flags1").map_or(0, |x| x as u64);
+            let new = if on { now & !(1 << 7) } else { now | (1 << 7) };
+            g.field_overrides.insert((f, "DNAM/flags1".into()), XVal::Num(new as f64));
+            g.playable_overrides.remove(&f);
+            g.world.mutate_item_override(f, |ov| {
+                ov.non_playable = Some(!on);
+            });
+        }
+        Some(b"ARMO" | b"AMMO") => {
+            g.set_item_playable(f, on);
         }
         Some(b"RACE") => {
             let v = bit(record_num(g, f, "DATA", "flags"));
@@ -849,8 +941,17 @@ fn set_playable(g: &mut Game, f: FormId, on: bool) {
             g.field_overrides.insert((f, "DATA/".into()), XVal::Num(v));
         }
         Some(b"PERK") => {
-            g.gaps.perk_flags.insert((f, 1), on);
+            if let Some(p) = g.perk_def_mut(f) {
+                p.playable = on;
+            }
         }
         _ => {}
     }
 }
+
+#[cfg(test)]
+#[path = "w6d10_zone_flag_tests.rs"]
+mod w6d10_zone_flag_tests;
+#[cfg(test)]
+#[path = "w6d9_service_flag_mask_tests.rs"]
+mod w6d9_service_flag_mask_tests;

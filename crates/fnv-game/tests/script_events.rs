@@ -240,8 +240,11 @@ fn plugin_bytes() -> Vec<u8> {
     hurting.extend([sub(b"EFID", HURT_FX.to_le_bytes().to_vec()), sub(b"EFIT", [u32s(&[1, 0, 0, 1]), (-1i32).to_le_bytes().to_vec()].concat())]);
     let cell = record(b"CELL", 0, CELL, &[sub(b"EDID", z("TestCell"))]);
     let children = group(CELL.to_le_bytes(), 6, &group(CELL.to_le_bytes(), 9, &[placed(b"REFR", DOOR_REF, DOOR), placed(b"REFR", TRAP_REF, TRAP), placed(b"REFR", BOX_REF, BOX), placed(b"ACHR", NPC_REF, NPC), placed(b"ACHR", DAMAGED_REF, HURT_NPC), placed(b"ACHR", HIT_REF, HURT_NPC), placed(b"ACHR", KILL_ON_HIT_REF, KILL_ON_HIT_NPC), placed(b"ACHR", FAR_REF, FAR_NPC), placed(b"ACHR", NEAR_REF, NEAR_NPC)].concat()));
+    // fDyingTimer at 0, the old timing; the dying tests set it as FalloutNV.esm does (2).
+    let dying = record(b"GMST", 0, 0x880, &[sub(b"EDID", z("fDyingTimer")), sub(b"DATA", 0f32.to_le_bytes().to_vec())]);
     [
         tes4(),
+        top(b"GMST", &dying),
         top(b"MGEF", &[mgef(BURN_FX, "Burn"), mgef(OTHER_FX, "Other"), script_mgef(HURT_FX, "HurtFx", HURT_FX_SCRIPT)].concat()),
         top(b"ENCH", &[record(b"ENCH", 0, BURNING, &ench), record(b"ENCH", 0, HURTING, &hurting)].concat()),
         top(b"SCPT", &scripts),
@@ -388,13 +391,82 @@ fn on_death_of_a_damage_actor_value_waits_for_the_damaging_script_to_finish() {
     assert_eq!(count(&g, DAMAGED_REF, 2), 1.0, "OnDeath ran before the rest of the damaging block");
 }
 
+/// The test game with fDyingTimer at FalloutNV.esm's 2 s and half-second frames.
+fn dying_game(f: &Fixture) -> Game<'_> {
+    let mut g = game(f);
+    g.world.change_setting("fDyingTimer", fnv_sim::settings::Setting::Float(2.0)).unwrap();
+    g.cfg.frame_seconds = 0.5;
+    g
+}
+
+#[test]
+fn on_death_comes_when_the_dying_timer_runs_out() {
+    // In the original the OnDeath event came fDyingTimer (2 s) after a KillActor, while
+    // GetDead already read 1 (npc-behaviour-compare.md §16.3, #7372).
+    let f = fixture();
+    let mut g = dying_game(&f);
+    let npc = FormId(NPC_REF);
+    assert!(g.ref_event(npc, event::ON_ACTIVATE, None, None));
+    assert!(g.is_dead(npc) && g.is_dying(npc));
+    assert_eq!(count(&g, NPC_REF, 5), 0.0, "OnDeath ran at the death");
+    for _ in 0..3 {
+        g.tick();
+    }
+    assert!(g.is_dying(npc));
+    assert_eq!(count(&g, NPC_REF, 5), 0.0, "OnDeath ran after 1.5 s");
+    g.tick();
+    assert!(g.is_dead(npc) && !g.is_dying(npc));
+    assert_eq!(count(&g, NPC_REF, 5), 1.0, "OnDeath did not run after 2 s");
+    for _ in 0..4 {
+        g.tick();
+    }
+    assert_eq!(count(&g, NPC_REF, 5), 1.0);
+}
+
+#[test]
+fn an_actor_brought_back_while_dying_gets_no_on_death() {
+    let f = fixture();
+    let mut g = dying_game(&f);
+    let npc = FormId(NPC_REF);
+    assert!(g.ref_event(npc, event::ON_ACTIVATE, None, None));
+    g.tick();
+    g.resurrect(npc, false);
+    assert!(!g.is_dying(npc));
+    for _ in 0..6 {
+        g.tick();
+    }
+    assert_eq!(count(&g, NPC_REF, 5), 0.0);
+}
+
+#[test]
+fn a_save_made_while_an_actor_is_dying_keeps_its_on_death_to_come() {
+    let f = fixture();
+    let mut g = dying_game(&f);
+    let npc = FormId(NPC_REF);
+    assert!(g.ref_event(npc, event::ON_ACTIVATE, None, None));
+    g.tick();
+    let text = serde_json::to_string(&g.snapshot()).unwrap();
+    let back: fnv_game::game::GameSnapshot = serde_json::from_str(&text).unwrap();
+    let world = World::restore(&f.forms, &f.refs, &back.sim).unwrap();
+    let mut h = Game::restore(&f.data, world, g.cfg, &back).unwrap();
+    h.set_loaded([FormId(CELL)].into_iter().collect());
+    assert!(h.is_dying(npc));
+    for _ in 0..2 {
+        h.tick();
+    }
+    assert_eq!(count(&h, NPC_REF, 5), 0.0, "OnDeath ran after 1.5 s");
+    h.tick();
+    assert!(!h.is_dying(npc));
+    assert_eq!(count(&h, NPC_REF, 5), 1.0, "the save lost the OnDeath to come");
+}
+
 #[test]
 fn a_kill_finished_by_an_on_hit_script_is_the_attackers() {
     // The boxing gloves' script does `DamageAV Health 10` in its OnHit block: the hit that
     // ran the block is what killed.
     let f = fixture();
     let mut g = game(&f);
-    let info = HitInfo { attacker: Some(FormId::PLAYER_REF), weapon: None, location: 0, critical: false, limb: None };
+    let info = HitInfo { attacker: Some(FormId::PLAYER_REF), location: 0, ..HitInfo::default() };
     let r = g.hit(FormId(HIT_REF), 1.0, info);
     assert!(r.died, "{r:?}");
     assert!(r.xp > 0.0, "{r:?}");
@@ -411,7 +483,7 @@ fn a_kill_finished_by_a_hits_script_effect_is_the_attackers() {
     assert_eq!(applied.len(), 1);
     assert!(fnv_game::functions::actor_value(&mut g, FormId(NPC_REF), HEALTH).unwrap() <= 0.0, "the effect took it");
     assert!(!g.is_dead(FormId(NPC_REF)), "the hit that follows decides");
-    let info = HitInfo { attacker: Some(FormId::PLAYER_REF), weapon: None, location: 0, critical: false, limb: None };
+    let info = HitInfo { attacker: Some(FormId::PLAYER_REF), location: 0, ..HitInfo::default() };
     let r = g.hit(FormId(NPC_REF), 1.0, info);
     assert!(r.died, "{r:?}");
     assert!(r.xp > 0.0, "{r:?}");
@@ -445,7 +517,7 @@ fn an_actor_out_of_the_loaded_cells_runs_its_game_mode_when_processed() {
 fn a_harmless_hit_runs_on_hit_and_deals_no_damage() {
     let f = fixture();
     let mut g = game(&f);
-    let by = HitInfo { attacker: Some(FormId(NPC_REF)), weapon: None, location: -1, critical: false, limb: None };
+    let by = HitInfo { attacker: Some(FormId(NPC_REF)), location: -1, ..HitInfo::default() };
     let health = |g: &mut Game, r: u32| fnv_game::functions::actor_value(g, FormId(r), HEALTH).unwrap();
     // No OnHit block: nothing runs and its Health stays.
     let before = health(&mut g, NPC_REF);
@@ -466,7 +538,7 @@ fn ask(g: &mut Game, on: u32, opcode: u16) -> f64 {
 fn a_hit_finished_by_its_on_hit_script_is_the_killing_hit() {
     let f = fixture();
     let mut g = game(&f);
-    let r = g.hit(FormId(HIT_REF), 1.0, HitInfo { attacker: Some(FormId::PLAYER_REF), weapon: None, location: 3, critical: false, limb: None });
+    let r = g.hit(FormId(HIT_REF), 1.0, HitInfo { attacker: Some(FormId::PLAYER_REF), location: 3, ..HitInfo::default() });
     assert!(r.died, "{r:?}");
     assert_eq!(ask(&mut g, HIT_REF, GET_KILLING_BLOW_LIMB), 3.0);
     assert_eq!(ask(&mut g, HIT_REF, GET_CAUSE_OF_DEATH), 4.0, "no weapon");
@@ -480,7 +552,7 @@ fn a_hit_finished_by_its_script_effect_is_the_killing_hit() {
     g.apply_hit_effect(FormId(NPC_REF), FormId(HURTING), Some(FormId::PLAYER_REF));
     assert!(fnv_game::functions::actor_value(&mut g, FormId(NPC_REF), HEALTH).unwrap() <= 0.0, "the effect took it");
     assert!(!g.is_dead(FormId(NPC_REF)), "the hit that follows decides");
-    let r = g.hit(FormId(NPC_REF), 1.0, HitInfo { attacker: Some(FormId::PLAYER_REF), weapon: None, location: 3, critical: false, limb: None });
+    let r = g.hit(FormId(NPC_REF), 1.0, HitInfo { attacker: Some(FormId::PLAYER_REF), location: 3, ..HitInfo::default() });
     assert!(r.died, "{r:?}");
     assert_eq!(ask(&mut g, NPC_REF, GET_KILLING_BLOW_LIMB), 3.0);
 }
@@ -490,7 +562,7 @@ fn a_kill_actor_in_an_on_hit_block_is_no_killing_hit() {
     // A hit is running but did not kill: running is no proof of what killed.
     let f = fixture();
     let mut g = game(&f);
-    let r = g.hit(FormId(KILL_ON_HIT_REF), 1.0, HitInfo { attacker: Some(FormId::PLAYER_REF), weapon: None, location: 3, critical: false, limb: None });
+    let r = g.hit(FormId(KILL_ON_HIT_REF), 1.0, HitInfo { attacker: Some(FormId::PLAYER_REF), location: 3, ..HitInfo::default() });
     assert!(!r.died && g.is_dead(FormId(KILL_ON_HIT_REF)), "{r:?}");
     assert_eq!(ask(&mut g, KILL_ON_HIT_REF, GET_KILLING_BLOW_LIMB), -1.0);
     assert_eq!(ask(&mut g, KILL_ON_HIT_REF, GET_CAUSE_OF_DEATH), -1.0);

@@ -32,8 +32,13 @@ What this gets us, compared with the original game plus DLLs:
 - **Recreating the extenders' engine patches** (bug fixes, INI tweaks, performance hacks). These
   fix the original exe, not ours. Where a patch changes behaviour players rely on, it becomes
   a separate, named NVForever option, decided case by case (§9).
-- **Reading or importing `.nvse` co-saves** of the original game. NVForever's own saves carry
-  the extender state (§5.4). An importer could come later, alongside any `.fos` import.
+- **Reading or writing `.nvse` co-saves at runtime.** NVForever's own `.nvfsave` carries
+  the extender state (§5.4). The game reads `.fos` only on explicit import (#4984) and
+  never writes it. Only `fnvtool` reads sibling `.nvse` co-saves, through the offline
+  `fnvtool save inspect-fos` and `fnvtool save convert` commands
+  (`crates/fnv-save/src/nvse.rs`, `docs/spec-notes/nvse-cosaves.md`). This is the scope of the
+  [2026-12-01 owner decision](https://github.com/LootJunkieAzza/NVForever/pull/4760#issuecomment-7296223376),
+  recorded on [#4747](https://github.com/LootJunkieAzza/NVForever/issues/4747#issuecomment-7299420300).
 - **Other extenders**, such as ShowOff (173 function pages), kNVSE (28) and the long tail. The
   design leaves room for them (one module per origin) but they are not in this plan's scope. (Later work built several of them anyway: ShowOff,
   kNVSE, ITR, One111, ppNVSE and others, release v0.6.0; see docs/status.md.)
@@ -143,6 +148,27 @@ against the extender. The registry gets a second key, **by name** (with aliases)
 opcode keys come from the opcode table if one is available (§5.2). The same `Kind::Impl` /
 `Kind::Stub` / `Kind::NoOp` statuses apply, so `script-stubs` and the coverage tooling work
 unchanged.
+
+As built, the extender functions are dispatched by name through the script VM,
+`Game::ext_call` and the ordered dispatchers of `fnv_game::nvse` (`NVSE_DISPATCHERS`, each
+named by its module). The checked-in registry
+`crates/fnv-game/data/extender_registry.tsv` (#7895) lists each reachable extender name
+and alias with its owner (a dispatcher, `call` or `script`). `nvse::call` uses the owner
+to go straight to a dispatcher. A registry entry establishes that the name reaches
+code. A handler can still be a stub or implement only part of a command.
+
+The registry test and `fnvtool` coverage use the same probe. It first tries the name
+on the player in an empty game without arguments. For an unresolved `Set…` name it
+retries with two integers so both `value [form]` and `form value` setters get a value.
+Each attempt checks dispatchers, then `nvse::call`'s own handlers, then a compiled
+query for names the compiler recognizes. This lets a script alias reach its canonical
+setter and keeps words that evaluate as text out of the script results. Direct
+handlers such as `GetMDT` still count. Flow statements belong to the compiler.
+
+`crates/fnv-game/tests/extender_registry.rs` fails when a listed name stops reaching
+its owner, an unlisted one starts, or two dispatchers answer one name. Update the
+list in the same change as the handler. The test's header gives the command to
+regenerate it.
 
 ### 5.2 Getting the scripts: compile from source
 
@@ -279,11 +305,18 @@ render-state switches, the game's own caches. Each one is classified:
   Compiler parity (§5.2) is `L5.script.compile.vanilla`.
 - **Coverage tables**: `script-function-coverage.md`'s method extended with an origin column.
   Status per function as now: match / wrong / no-system / open.
-- **Smoke scenarios** (tools/smoke/scenarios.toml): one per phase, running a small test
+- **Smoke scenarios** (tools/smoke/scenarios/): one per phase, running a small test
   plugin (our own, written for the test, never a third-party mod) that uses the phase's
   functions and logs the results.
 - **Real mods** are only used on the owner's machine and are never committed. A list of
   target mods (§8) is the acceptance test.
+- **What a run missed** (#7896) [design]: a call of a function that is not built yields 0
+  and the script goes on, and a unit whose source does not compile keeps its extender bytes;
+  neither stops a run. Every run's log ends with `scripts: at exit: … calls of … functions
+  not built, … units fell back …` and its JSON (`fnv_game::script_misses`); the player
+  report carries the same (`script_misses`, player-reports.md §3.1), and the smoke runner
+  holds every game launch's against its ceiling in `tools/smoke/expected/script-misses.toml`
+  (a rise fails the launch; `tools/smoke/smoke/misses.py`).
 
 ## 7. Phases
 
@@ -343,10 +376,29 @@ so it parallelises well across sessions.
 2. **The mod list** for Phase 0 and acceptance: which mods you want to run (for example
    your usual load order, or a list of the most-used extender-dependent mods).
 3. **UI**: option (B) now and (A) later, or (A) in this plan (§5.6).
-4. **Extender patches** (§2, §9): treat them as "not our engine's bugs" by default, or go
-   through JIP's and JohnnyGuitar's fix lists and decide which behaviours become options.
+4. **Extender patches** (§2, §9): **ruled 2026-11-24 (#3607).** An extender's engine patch
+   (JIP LN's `[GamePatches]`, JohnnyGuitar's fixes) is not read from the extender's INI as
+   is. Each patch that is wanted becomes its own named NVForever option, **off by default**,
+   in its own issue and pull request, with a settings row
+   ([settings-page.md](settings-page.md) §0) and the INI comment it follows cited with the
+   extender's version.
 5. **Version to target**: the current releases of each extender at the time Phase 0 runs,
    captured against, or a fixed older version if your load order uses one.
+
+Ruled since the plan was written:
+
+- **Third-party NVSE plugins' INI and config files are read** (owner, 2026-11-24; #3576,
+  #3583, #3591, #3572, #3601, #3544, #3628, #3630). NVForever runs no plugin DLL (§2), but
+  where a plugin is configured by a file in the load order (MoonlightNVSE.ini,
+  BetterCaravan.ini, BulletSnap.ini and the like), the engine may honour it. Each key cites
+  the mod's page, its version and the INI comment that defines it. Behaviour NVForever adds
+  beyond what the file and its documentation say is tagged `[design]` and said to be
+  NVForever's own, not the plugin's.
+- **Mod-shipped Stewie's Tweaks INIs** (`Tweaks\INIs`, `Tweaks\GameSettings`) may set
+  NVForever's own tweak settings at start-up (owner, 2026-11-24; #3535); a value the player
+  stores in `NVForever.ini` still wins.
+- **The reported Stewie's Tweaks version is 945** (owner, 2026-11-24; #3665), with the live
+  Casino Rewards Fix run of [ext-version.md](../spec-notes/ext-version.md) §5.1 waived.
 
 ## 9. Risks
 

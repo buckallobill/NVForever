@@ -33,7 +33,13 @@ pub const MODE_OFF: u8 = 0;
 pub const MODE_TARGET_SELECT: u8 = 1;
 pub const MODE_PLAYBACK: u8 = 4;
 
-/// The marked shot leaving now.
+/// `GetVATSValue(6, action)` VATS Action codes [hypothesis: Attack is action 0, real-time
+/// kill camera is action 18; observed: `FalloutNV.esm`'s `*KC` camera paths test
+/// `GetVATSValue(6, 18)`].
+pub const VATS_ACTION_ATTACK: u32 = 0;
+pub const VATS_ACTION_KILL_CAM: u32 = 18;
+
+/// The marked shot leaving now (or a real-time killing shot evaluated for a `*KC` kill camera).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct VatsShot {
     pub weapon: FormId,
@@ -49,11 +55,14 @@ pub struct VatsShot {
     pub success: bool,
     /// The marked point's height over the player's feet, game units (GetVATSTargetHeight).
     pub height: f64,
+    /// `GetVATSValue(6, action)` VATS Action: [`VATS_ACTION_ATTACK`] (0) for VATS attacks,
+    /// [`VATS_ACTION_KILL_CAM`] (18) for real-time / outside-VATS kill cameras.
+    pub action: u32,
 }
 
-/// How a shot came out, once it has landed (a kill camera's choice,
-/// `crate::camera_paths`): GetVATSValue's Is Critical, Is Fatal, Explode Part,
-/// Dismember Part and Cripple Part.
+/// How a shot came out (pre-rolled for classic VATS attack cameras or once it has landed
+/// for a kill camera, `crate::camera_paths`): GetVATSValue's Is Critical, Crit Effect,
+/// Is Fatal, Explode Part, Dismember Part, Cripple Part and Is Stranger.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct VatsOutcome {
     pub critical: bool,
@@ -61,6 +70,7 @@ pub struct VatsOutcome {
     pub explode: bool,
     pub dismember: bool,
     pub cripple: bool,
+    pub stranger: bool,
 }
 
 /// The room about the attacker and the target, game units, for the VATS area functions
@@ -89,10 +99,44 @@ pub struct VatsState {
     pub player_damage_mult: Option<f32>,
 }
 
+/// The ITR event for a transition into or out of firing playback.
+pub fn itr_playback_event(was_firing: bool, is_firing: bool) -> Option<(&'static str, &'static str)> {
+    match (was_firing, is_firing) {
+        (false, true) => Some(("itr:onvatsenter", "ITR:OnVATSEnter")),
+        (true, false) => Some(("itr:onvatsleave", "ITR:OnVATSLeave")),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+#[path = "vats/itr_playback_tests.rs"]
+mod itr_playback_tests;
+
 impl Game<'_> {
     /// The engine's VATS mode state and the shot leaving now (only while firing).
     pub fn set_vats(&mut self, mode: u8, shot: Option<VatsShot>) {
         self.vats = VatsState { mode, shot: shot.filter(|_| mode == MODE_PLAYBACK), outcome: None, room: None, player_damage_mult: self.vats.player_damage_mult };
+    }
+
+    /// Exit active VATS mode/targeting screen and queue a one-shot camera/mode exit
+    /// request for the engine (`EndVATScam`) [documented: GECK wiki EndVATScam; design:
+    /// clears `vats` and `ui_vats` immediately and records `end_vats_cam_requested` for
+    /// the engine to consume via `take_end_vats_cam_request`].
+    pub fn end_vats_cam(&mut self) {
+        self.vats = VatsState::default();
+        self.ui_vats = false;
+        self.other.end_vats_cam_requested = true;
+    }
+
+    /// Whether `EndVATScam` requested ending VATS mode/camera since the engine last
+    /// consumed it.
+    pub fn end_vats_cam_requested(&self) -> bool {
+        self.other.end_vats_cam_requested
+    }
+
+    /// Consume and clear a pending `EndVATScam` request for the engine.
+    pub fn take_end_vats_cam_request(&mut self) -> bool {
+        std::mem::take(&mut self.other.end_vats_cam_requested)
     }
 }
 
@@ -224,7 +268,9 @@ impl Game<'_> {
         if self.is_ghost(r) {
             return Some("a ghost");
         }
-        let flies = self.stats_def(r).is_some_and(|d| d.flies);
+        let flies = self
+            .stats_source(r)
+            .is_some_and(|(id, d)| &d.sig == b"CREA" && self.acbs_flag(id, d, crate::actor_values::acbs::FLIES, |d| d.flies));
         if flies && crate::functions::actor_value(self, r, crate::actor_values::AGGRESSION).unwrap_or(0.0) < 1.0 {
             return Some("an unaggressive flying creature");
         }
@@ -295,11 +341,12 @@ fn param_num(a: &Args) -> Option<i64> {
 /// | 3 | Target In List | 1 if the target or its base is in the list |
 /// | 4 | Target Distance | units from the player to the target |
 /// | 5 | Targeted Part | 1 if the marked part's condition actor value is the parameter |
-/// | 6 | VATS Action | 1 for action 0 [hypothesis: Attack is the first action] |
+/// | 6 | VATS Action | 1 if the parameter matches the shot's action (`0` for VATS attack, `18` for a kill camera outside VATS) [hypothesis; observed: the `*KC` paths test 18 `== 1`, their twins `== 0`; perk-entry-points.md §4] |
 /// | 7 | Is Success | 1 if the shot's hit roll succeeded (vats-mode.md §17.4) |
-/// | 8, 11–14 | Is Critical, Is Fatal, Explode, Dismember, Cripple Part | 1 if the landed shot did so, when a kill camera is chosen; 0 before the shot lands [design] |
-/// | 9, 10 | Crit Effect Is, Crit Effect In List | 0: critical effects are not told [design] |
+/// | 8, 11–14 | Is Critical, Is Fatal, Explode, Dismember, Cripple Part | 1 if the shot's outcome did so (pre-rolled for classic VATS cameras or landed for kill cameras); 0 otherwise |
+/// | 9, 10 | Crit Effect Is, Crit Effect In List | 1 if the shot is critical and the weapon's CRDT critical effect matches the parameter (or is in the form list) |
 /// | 15 | Weapon Type Is | 1 if the weapon's DNAM animation type is the parameter |
+/// | 16 | Is Stranger | 1 during a Mysterious Stranger visit [hypothesis; observed: FalloutNV.esm's only use is on MysteriousStrangerCameras; perk-entry-points.md §4] |
 ///
 /// The codes [hypothesis] from the parameters FalloutNV.esm's 248 GetVATSValue conditions
 /// give them [observed: 0, 2 and 3 a form; 4, 7, 12–14, 16 and 17 none, 11 none on the
@@ -319,15 +366,25 @@ pub fn get_vats_value(g: &mut Game, _ctx: &Ctx, a: &Args) -> Result<Value, Strin
         3 => in_list(g, param_form(a), &target),
         4 => return Ok(Value::Num(s.distance)),
         5 => param_num(a).is_some_and(|c| s.condition.map(i64::from) == Some(c)),
-        6 => param_num(a).unwrap_or(0) == 0,
+        6 => param_num(a).unwrap_or(0) == i64::from(s.action),
         7 => s.success,
-        // Known once the shot has landed, for a kill camera's choice (vats-mode.md §19).
+        // Known from the shot's outcome (pre-rolled for classic VATS cameras or landed
+        // for a kill camera, vats-mode.md §19).
         8 => g.vats.outcome.is_some_and(|o| o.critical),
+        9 => {
+            g.vats.outcome.is_some_and(|o| o.critical)
+                && param_form(a).is_some_and(|want| g.data.weapon_crit_effects.get(&s.weapon) == Some(&want))
+        }
+        10 => {
+            g.vats.outcome.is_some_and(|o| o.critical)
+                && g.data.weapon_crit_effects.get(&s.weapon).is_some_and(|&eff| in_list(g, param_form(a), &[eff]))
+        }
         11 => g.vats.outcome.is_some_and(|o| o.fatal),
         12 => g.vats.outcome.is_some_and(|o| o.explode),
         13 => g.vats.outcome.is_some_and(|o| o.dismember),
         14 => g.vats.outcome.is_some_and(|o| o.cripple),
         15 => param_num(a).is_some_and(|t| g.data.weapon_anim_types.get(&s.weapon) == Some(&t)),
+        16 => g.vats.outcome.is_some_and(|o| o.stranger),
         _ => false,
     };
     Ok(Value::bool(b))

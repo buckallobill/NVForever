@@ -19,8 +19,44 @@
 //! the world too) and `_AUDIO_REOPEN`; `_VIGOR` counts from its menu's first frame and
 //! `_RADIO` on the radio's own clock. Without the switch every aid counts from the start.
 //!
+//! With `NVF_PLAY_TEST_WAIT_READY=1` instead (the seamless doors' scenarios, which spawn
+//! the player at the spot they test) the aids that act on the world wait until the game
+//! is fully loaded and count from 0 there, and so do GOTO, FACE, `_PAUSE`, `_PAUSE_MENU`
+//! and `_SETTINGS` (`crate::pause::AidTime::stage_secs`). Fully loaded ([`ReadyLook`],
+//! [`staging_missing`]): playing (no loading screen, no menu, not paused), the player
+//! placed, the scripts made, no cells left to draw or to put in physics, no actor waiting
+//! for its parts, no pipeline compiling; and with the `seamless-doors` row on, a place
+//! staged behind a door ready and its cells streamed; all of it for [`READY_FRAMES`]
+//! frames and [`READY_SECS`] in a row. The log says `test aid: ready after <s> s (…)`;
+//! after [`READY_CAP_SECS`] it says
+//! `test aid: not ready after 60 s; the aids go on (missing: …)` and starts them anyway.
+//! `--run-seconds` is lengthened by the wait.
+//!
+//! With `NVF_PLAY_TEST_WAIT_CROSSING=1` as well, the same aids' clock stands still while a
+//! seamless door's crossing moves the player, a held black included, and goes on from
+//! there after it ([`wait_crossings`]): a scenario's next E then comes once the first
+//! crossing into a place never drawn is over, however long its pipelines take on the
+//! machine (#7325). `--run-seconds` is lengthened by the crossings too.
+//!
+//! - `NVF_PLAY_TEST_START_SETTINGS=<key>[,…]`: switch these rows of the settings page on at
+//!   the start, once the INI is read, as a click on each row would (`settings: <key> on`);
+//!   a row on already stays on.
+//!
 //! - `NVF_PLAY_TEST_SHOT_FLATNESS=1`: each of those shots also logs how much of the view is
-//!   one colour ([`one_colour_percent`]), for a scenario to check without reading the file.
+//!   one colour and that colour's brightest channel ([`one_colour`]: `<n> % of the view is one
+//!   colour (level <l> of 255)`), for a scenario to check without reading the file: a view the
+//!   world is not drawn into is one bright colour, a black one one dark colour.
+//! - `NVF_PLAY_TEST_SHOT_LEVELS=1`: each of those shots also logs the mean colour of two bands
+//!   of the view ([`band_levels`]: `levels top (r, g, b), ground (r, g, b)`), the top three tenths
+//!   (the sky in a level view) and the rows from 55 % to 80 % down (the ground before the
+//!   player, above the HUD), 0-255 a channel, for a scenario to check how bright the sky and the
+//!   ground are drawn (#6054).
+//! - `NVF_PLAY_TEST_SHOT_DIFF=1`: each of those shots also logs how far it is from the one before
+//!   and from the one before that ([`picture_difference`]), with the tolerance that gives another
+//!   pair as far apart in time ([`difference_tolerance`]), for a scenario that switches something
+//!   between shots of one still view; to three decimals, so a scenario's comparison of the
+//!   printed values is not decided by rounding (#8049). Only in tests, debug builds and builds with the `dev-aids`
+//!   feature (nvforever dev_aids.rs).
 //! - `NVF_PLAY_TEST_SHOTS=<seconds>[:<path.png>][,...]`: save a screenshot at each time,
 //!   to the path given, else as `play-<seconds>s.png` in `NVF_PLAY_TEST_SHOT_DIR`
 //!   (default: the current folder).
@@ -43,7 +79,8 @@
 //!   unless carried, and equips it (`World::equip`; a weapon for the player body to draw).
 //! - `NVF_PLAY_TEST_MOVE=<seconds>:<forward>:<right>[:walk][,...]` holds the movement keys
 //!   from each time on: `forward` and `right` in −1..1 (W/S, D/A), `walk` as Shift held;
-//!   `<seconds>:0:0` stops.
+//!   `<seconds>:0:0` stops. Each change is logged with where the player's feet are then
+//!   (`test aid: movement keys forward 1 right 0, feet at (x, y, z)`).
 //! - `NVF_PLAY_TEST_CONTROL=<seconds>:<what>[,...]` presses a control at each time:
 //!   `sneak` (Left Ctrl), `weapon` (R), `aim` (the right mouse button, pressed or
 //!   released), `view` (F), `jump` (Space), `zoom=<units>` (the third-person distance),
@@ -53,9 +90,12 @@
 //!   `swap` (Ammo Swap), `aimactor` (turn the view to the nearest actor's aim point: its
 //!   torso, or the middle of its single capsule), `aimflat` (face the nearest actor
 //!   with the view level, as a player looking ahead at a short creature), `aimcorpse` (to the trunk of the
-//!   nearest ragdoll), `aimnpc` (the same, NPCs only),
+//!   nearest ragdoll), `aimmate` (to the nearest other co-op player here, one that is down
+//!   first: where its body lies, else its feet; its stand-in has no hit volume for `aimref`),
+//!   `aimnpc` (the same, NPCs only),
 //!   `aimnpc=<share>` (at that share of the NPC's height, 0 feet to 1 top: the head or
-//!   legs for limb hits; `aimnpc=<share>@<n>` at that height over body part `n`'s centre,
+//!   legs for limb hits; `aimnpc=<share>:<ref>` the same at the placed NPC `<ref>` (FormID hex)
+//!   only, whatever stands nearer; `aimnpc=<share>@<n>` at that height over body part `n`'s centre,
 //!   e.g. the forehead of a leaning NPC whose head is off the body's middle), `aimpart=<n>` (at the nearest NPC's body part `n`, its index in
 //!   the NPC's BPTD, step C8), `aimref=<FormID hex>` (at the collision body of a placed
 //!   object, e.g. a bottle to shoot), `equip=<FormID hex>` (give one unless carried and
@@ -103,15 +143,65 @@
 //!   placed reference with a dynamic body for that long after its cell loads — offsets,
 //!   turns, speeds and the overlaps found after the first step (physics.md §4.3.1).
 //!
+//! - `NVF_PLAY_TEST_PBR_MOUNT_PACK=1` (nvf-assets pbr_field/reflect.rs) and
+//!   `NVF_PLAY_TEST_PBR_GROUND_PACK=1` (nvf-assets pbr_field/ground.rs, with nvforever
+//!   terrain.rs `ground_pack_diffuses`): generated authored sets written into a fresh folder
+//!   of the run under an explicit `NVFOREVER_HOME` and mounted over every other loose layer
+//!   for that run only; the ground pack gives every landscape texture the load order names a
+//!   height-only set (a ridged `_p` from a formula, depth 0.08) for the terrain parallax
+//!   (#3322), and with `=alpha` a diffuse too: one flat colour a texture, a checkerboard in
+//!   the alpha (#3789); `=alpha-height`: no sets, and a diffuse with the height map in its
+//!   alpha (#3486).
+//! - `NVF_PLAY_TEST_TONE_PRESET=1|2|3` (nvforever tone_presets.rs, #4690): writes a test
+//!   preset ("Smoke Dusk" for `1`, "Smoke Stage 2" carrying `[lighting]`, `[adaptation]`,
+//!   and `[atmosphere]` for `2`, or "Smoke Stage 3" with the `smoke-warm.cube` 3D LUT for
+//!   `3`) into the `Tonemapping` folder of an explicit `NVFOREVER_HOME` before the folder is
+//!   read.
+//! - `NVF_PLAY_TEST_TERRAIN_PARALLAX_AB=<seconds>[:hold][:grazing|head-on][,...]` (nvforever
+//!   terrain_parallax_ab.rs): three screenshots at each time, the Terrain parallax switch
+//!   off, on, off (or left alone with `hold`), optionally from its own pose on a spot of
+//!   ground the march moves, and log lines for what lies under the view's centre and how the
+//!   ground's texture there moved between them (`moved`, `still`, `bare`, ...).
+//! - `NVF_PLAY_TEST_PICK_LOG=1` (activate.rs): each new crosshair target is logged with
+//!   what it was picked from: the raw first collision hit, every render box the view ray
+//!   enters (entry and exit distances, rough, bed) and the boxes set aside (#3323).
+//!
+//! - `NVF_PLAY_TEST_POSE_WATCH=[<seconds>:]<text>[,<text>...]` (nvforever's
+//!   `swimming.rs`): from that time on, a line whenever what a watched actor plays
+//!   changes (its name contains a text, any case): its base layer's and fading layer's
+//!   clips and weights, its set, its idle layers, whether it has a character and whether
+//!   that swims and rests on the bed (#2980). It only measures.
+//! - `NVF_PLAY_TEST_BODY_WATCH=<text>[,<text>...]` (nvforever's `body_watch.rs`): a line
+//!   whenever the bodies a watched actor (its name contains a text, any case) is drawn by
+//!   change places, counted under the current place's root and the staged one's (seamless
+//!   doors, #5771), and one for each at the exit. It only measures.
+//!
 //! With any `NVF_PLAY_TEST_*` variable set the run is unattended ([`Unattended`]): the
 //! cursor is not grabbed, so the desktop's mouse neither leaves the user nor turns the
 //! view (as with `--auto-walk`). Not the aids that only measure ([`MEASURING_AIDS`]:
 //! `NVF_PLAY_TEST_SAMPLE`, `NVF_PLAY_TEST_PROFILE`, `NVF_PLAY_TEST_PROFILE_COUNTS`,
 //! `NVF_PLAY_TEST_PROFILE_HITCH_MS`, `NVF_PLAY_TEST_PROFILE_HITCH_SPANS`,
-//! `NVF_PLAY_TEST_TILE_COUNTS`, `NVF_PLAY_TEST_HITVOL_SCAN`,
-//! `NVF_PLAY_TEST_HITVOL_COMPARE`, `NVF_PLAY_TEST_MOD_LOG`, `NVF_PLAY_TEST_GAME_DIGEST`): with them alone the run is played by
+//! `NVF_PLAY_TEST_PROFILE_SOLVER_SPANS`, `NVF_PLAY_TEST_TILE_COUNTS`, `NVF_PLAY_TEST_HITVOL_SCAN`,
+//! `NVF_PLAY_TEST_HITVOL_COMPARE`, `NVF_PLAY_TEST_MOD_LOG`, `NVF_PLAY_TEST_GAME_DIGEST`,
+//! `NVF_PLAY_TEST_POSE_WATCH`, `NVF_PLAY_TEST_BODY_WATCH`, and `NVF_PLAY_TEST_MUTE`, which
+//! only silences the output device, `crate::audio_out`): with them alone the run is played by
 //! hand as usual and only logs its frame times, and a load's new run keeps them
 //! (nvforever handoff.rs) [owner 2026-10-27: hitch logging for a session played from MO2].
+//!
+//! An unattended run reads none of the desktop's keys, mouse buttons, touches and
+//! controllers ([`leave_out_desktop_input`]; its pointer is not grabbed, so the mouse turns
+//! no view either): only the aids drive it, and their own input (`NVF_PLAY_TEST_KEYS`, the
+//! pause menu aid's keys, the movement and look aids) still arrives. A dropped press is
+//! logged (`test aid: the desktop's key …`) [design:
+//! keys pressed in smoke runs' windows that had the focus, the owner at the machine while
+//! they ran, walked the player through a seamless door, opened and shut it and started a
+//! conversation, failing three scenarios, 2026-12-05].
+//!
+//! `NVF_PLAY_HANDS_ON=1` (not a test aid; the smoke runner's `--hands-on`): an unattended run
+//! takes the desktop's keys, mouse and controllers and has the mouse grabbed while its window
+//! has the focus, so whoever watches it can look around, aim and play as usual while the aids
+//! drive it ([`HandsOn`]) [owner 2026-12-04: "make it so i can control the smoke test"].
+//! Everything else stays unattended.
 //!
 //! Debug switches for a session played by hand (off unless set; development tools, not
 //! part of a release; the run stays attended):
@@ -129,6 +219,8 @@ use bevy::prelude::*;
 use bevy::render::view::screenshot::{save_to_disk, Screenshot, ScreenshotCaptured};
 use fnv_sim::FormId;
 use std::path::{Path, PathBuf};
+#[cfg(any(test, debug_assertions, feature = "dev-aids"))]
+use std::sync::Mutex;
 
 pub mod melee_knockback;
 pub(crate) mod activation_sweep;
@@ -207,8 +299,12 @@ enum Press {
     AimActor,
     AimFlat,
     AimCorpse,
+    /// `aimmate`: the nearest other co-op player here ([`nearest_mate`]).
+    AimMate,
     AimNpc,
     AimNpcAt(f32),
+    /// A share of one named NPC's height (`aimnpc=<share>:<ref>`).
+    AimNpcRef(f32, u32),
     /// A share of the NPC's height, over a body part's centre.
     AimNpcOver(f32, u8),
     AimPart(u8),
@@ -238,6 +334,7 @@ fn press(rest: &str) -> Result<Press, String> {
         "aimactor" => Press::AimActor,
         "aimflat" => Press::AimFlat,
         "aimcorpse" => Press::AimCorpse,
+        "aimmate" => Press::AimMate,
         "aimnpc" => Press::AimNpc,
         "aimvats" => Press::AimVats,
         _ => {
@@ -247,6 +344,8 @@ fn press(rest: &str) -> Result<Press, String> {
                 Press::Condition(p)
             } else if let Some((Ok(h), Ok(n))) = rest.strip_prefix("aimnpc=").and_then(|v| v.split_once('@')).map(|(h, n)| (h.trim().parse::<f32>(), n.trim().parse::<u8>())) {
                 Press::AimNpcOver(h, n)
+            } else if let Some((Ok(h), Ok(id))) = rest.strip_prefix("aimnpc=").and_then(|v| v.split_once(':')).map(|(h, r)| (h.trim().parse::<f32>(), u32::from_str_radix(r.trim().trim_start_matches("0x"), 16))) {
+                Press::AimNpcRef(h, id)
             } else if let Some(Ok(h)) = rest.strip_prefix("aimnpc=").map(|h| h.trim().parse::<f32>()) {
                 Press::AimNpcAt(h)
             } else if let Some(Ok(n)) = rest.strip_prefix("aimcreaturepart=").map(|n| n.trim().parse::<u8>()) {
@@ -260,7 +359,7 @@ fn press(rest: &str) -> Result<Press, String> {
             } else if let Some(Ok((y, p))) = rest.strip_prefix("orbit=").map(look_angles) {
                 Press::Orbit(y, p)
             } else {
-                return Err(format!("{rest:?}: expected sneak, weapon, aim, view, jump, zoom=<units>, orbit=<yaw>:<pitch>, release, fire, reload, swap or aimactor"));
+                return Err(format!("{rest:?}: expected sneak, weapon, aim, view, jump, zoom=<units>, orbit=<yaw>:<pitch>, release, fire, reload, swap, aimactor or aimmate"));
             }
         }
     })
@@ -344,7 +443,17 @@ pub(crate) struct RealPresses {
 }
 
 /// Press and let go the `NVF_PLAY_TEST_KEYS` inputs, right after Bevy read the real ones.
-pub(crate) fn real_presses(time: crate::pause::AidTime, mut p: ResMut<RealPresses>, mut keys: ResMut<ButtonInput<KeyCode>>, mut mouse: ResMut<ButtonInput<MouseButton>>, mut wheel: MessageWriter<bevy::input::mouse::MouseWheel>, mut pads: Query<&mut Gamepad>, mut switching: Option<ResMut<crate::pad::SwitchingInput>>) {
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn real_presses(
+    time: crate::pause::AidTime,
+    mut p: ResMut<RealPresses>,
+    mut keys: ResMut<ButtonInput<KeyCode>>,
+    mut mouse: ResMut<ButtonInput<MouseButton>>,
+    mut wheel: MessageWriter<bevy::input::mouse::MouseWheel>,
+    primary: Query<Entity, With<bevy::window::PrimaryWindow>>,
+    mut pads: Query<&mut Gamepad>,
+    mut switching: Option<ResMut<crate::pad::SwitchingInput>>,
+) {
     let Some(now) = time.world_secs() else { return };
     let p = &mut *p;
     let mut pad = p.pad.and_then(|e| pads.get_mut(e).ok());
@@ -399,7 +508,8 @@ pub(crate) fn real_presses(time: crate::pause::AidTime, mut p: ResMut<RealPresse
                 }
             }
             RealInput::Wheel(y) => {
-                wheel.write(bevy::input::mouse::MouseWheel { unit: bevy::input::mouse::MouseScrollUnit::Line, x: 0.0, y, window: Entity::PLACEHOLDER, phase: bevy::input::touch::TouchPhase::Moved });
+                let window = primary.single().unwrap_or(Entity::PLACEHOLDER);
+                wheel.write(bevy::input::mouse::MouseWheel { unit: bevy::input::mouse::MouseScrollUnit::Line, x: 0.0, y, window, phase: bevy::input::touch::TouchPhase::Moved });
             }
         }
         info!("test aid: real input {input:?} pressed");
@@ -453,17 +563,19 @@ fn take_due<T: Clone>(due: &mut Vec<(f32, T)>, now: f32) -> Vec<T> {
 }
 
 /// The test aids that only log what the run costs or does (nvforever stress_sample.rs and
-/// profile.rs, [`crate::tiles`], [`crate::hitvol`]): they leave the run attended, and a
-/// load's new run keeps them. A run that only measures and must not wait for anyone also
-/// sets `NVF_PLAY_TEST_UNATTENDED`, which does nothing but drive the run: `drives_run` looks
-/// at the name alone, so any value counts, and a load's new run drops it like any driving
-/// aid (`profile-slow-frames`).
-pub const MEASURING_AIDS: [&str; 10] = [
+/// profile.rs, [`crate::tiles`], [`crate::hitvol`]), or only silence it: they leave the run
+/// attended, and a load's new run keeps them. A run that only measures and must not wait
+/// for anyone also sets `NVF_PLAY_TEST_UNATTENDED`, which does nothing but drive the run:
+/// `drives_run` looks at the name alone, so any value counts, and a load's new run drops it
+/// like any driving aid (`profile-slow-frames`).
+pub const MEASURING_AIDS: [&str; 14] = [
     "NVF_PLAY_TEST_SAMPLE",
     "NVF_PLAY_TEST_PROFILE",
     "NVF_PLAY_TEST_PROFILE_COUNTS",
     "NVF_PLAY_TEST_PROFILE_HITCH_MS",
     "NVF_PLAY_TEST_PROFILE_HITCH_SPANS",
+    // Keeps rapier's own spans in the profile build (nvforever profile.rs, #2871).
+    "NVF_PLAY_TEST_PROFILE_SOLVER_SPANS",
     "NVF_PLAY_TEST_TILE_COUNTS",
     "NVF_PLAY_TEST_HITVOL_SCAN",
     "NVF_PLAY_TEST_HITVOL_COMPARE",
@@ -471,6 +583,14 @@ pub const MEASURING_AIDS: [&str; 10] = [
     crate::mod_log::ENV,
     // Logs digests of the game's state at given times (nvforever game_digest.rs).
     "NVF_PLAY_TEST_GAME_DIGEST",
+    // Logs what watched actors play (nvforever swimming.rs pose watch, #2980).
+    "NVF_PLAY_TEST_POSE_WATCH",
+    // Logs where watched actors' bodies hang (nvforever body_watch.rs, seamless doors, #5771).
+    "NVF_PLAY_TEST_BODY_WATCH",
+    // Gives the output device silence, the smoke runner's default for every game it starts
+    // (`crate::audio_out`): a run it is the only aid of is attended as before, and a load's
+    // new run stays muted.
+    crate::audio_out::MUTE_AID,
 ];
 
 /// Whether this environment variable is a test aid that drives the run (any
@@ -487,6 +607,246 @@ pub struct Unattended(pub bool);
 impl Unattended {
     pub fn from_env() -> Unattended {
         Unattended(std::env::vars_os().any(|(k, _)| k.to_str().is_some_and(drives_run)))
+    }
+}
+
+/// `NVF_PLAY_HANDS_ON` set: the desktop's input reaches an unattended run, and the mouse is
+/// grabbed and turns the view (module notes).
+#[derive(Resource, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HandsOn(pub bool);
+
+impl HandsOn {
+    pub fn from_env() -> HandsOn {
+        HandsOn(std::env::var("NVF_PLAY_HANDS_ON").is_ok_and(|v| !v.is_empty() && v != "0"))
+    }
+}
+
+/// An unattended run not taken by whoever watches it leaves out the desktop's input (module
+/// notes): each frame's keys, mouse buttons and touches are dropped at the frame's start,
+/// before the aids that type as the window does (the pause menu aid) add theirs and Bevy
+/// reads them, and a controller of the desktop loses its `Gamepad` once Bevy has connected
+/// it, so nothing reads it (the aids' scripted controller keeps its own). The mouse's motion
+/// and wheel stay: the pointer is not grabbed, so the motion turns no view, and the aids'
+/// own wheel notches and scripts' fake mouse moves (`FakeMouseMovement`) come in the same
+/// messages a frame later, from where they could not be told apart.
+fn leave_out_desktop_input(app: &mut App) {
+    app.add_systems(Startup, || info!("test aid: the desktop's keys, mouse buttons and controllers are left out: the aids drive this run (NVF_PLAY_HANDS_ON=1 lets whoever watches it take part)"))
+        .add_systems(First, drop_desktop_input.after(bevy::ecs::message::MessageUpdateSystems))
+        .add_systems(PreUpdate, drop_desktop_pads.after(bevy::input::InputSystems).before(crate::pad::device::automatic).before(crate::pad::menu_keys).before(crate::pad::update_stick_buttons));
+}
+
+fn drop_desktop_input(
+    keys: Option<ResMut<Messages<bevy::input::keyboard::KeyboardInput>>>,
+    buttons: Option<ResMut<Messages<bevy::input::mouse::MouseButtonInput>>>,
+    touches: Option<ResMut<Messages<bevy::input::touch::TouchInput>>>,
+) {
+    use bevy::input::ButtonState::Pressed;
+    if let Some(mut keys) = keys {
+        for k in keys.drain().filter(|k| k.state == Pressed && !k.repeat) {
+            info!("test aid: the desktop's key {:?} left out (an unattended run)", k.key_code);
+        }
+    }
+    if let Some(mut buttons) = buttons {
+        for b in buttons.drain().filter(|b| b.state == Pressed) {
+            info!("test aid: the desktop's mouse button {:?} left out (an unattended run)", b.button);
+        }
+    }
+    if let Some(mut touches) = touches {
+        touches.clear();
+    }
+}
+
+/// A controller an aid makes stand in for a real one (split screen's stand-in controllers,
+/// nvforever `split::test_pads`): not the desktop's, so an unattended run keeps it
+/// ([`drop_desktop_pads`]; #7387: they were left out with the desktop's).
+#[derive(Component, Debug, Clone, Copy, Default)]
+pub struct AidPad;
+
+fn drop_desktop_pads(mut commands: Commands, pads: Query<Entity, (With<Gamepad>, Without<AidPad>)>, presses: Option<Res<RealPresses>>) {
+    let scripted = presses.and_then(|p| p.pad);
+    for pad in pads.iter().filter(|p| Some(*p) != scripted) {
+        info!("test aid: a controller of the desktop ({pad}) left out (an unattended run)");
+        commands.entity(pad).remove::<Gamepad>();
+    }
+}
+
+/// `NVF_PLAY_TEST_START_SETTINGS=<key>[,…]`: switch these rows on at the start, once the
+/// INI is read and before the world is drawn, as a player whose INI has them on: through
+/// `crate::settings::flip`, which logs `settings: <key> on` (module notes).
+fn switch_on_at_start(world: &mut World, keys: &[String]) {
+    for key in keys {
+        let found = world.get_resource::<crate::settings::Settings>().and_then(|s| s.index(key).map(|i| (i, (s.list()[i].get)(world))));
+        match found {
+            None => warn!("test aid NVF_PLAY_TEST_START_SETTINGS: no row {key:?}"),
+            Some((_, true)) => info!("test aid NVF_PLAY_TEST_START_SETTINGS: {key} is on already"),
+            Some((i, false)) => {
+                info!("test aid NVF_PLAY_TEST_START_SETTINGS: {key}");
+                if crate::settings::flip(world, i).is_none() {
+                    warn!("test aid NVF_PLAY_TEST_START_SETTINGS: {key} is not a switch that can be flipped (a list, a slider or greyed)");
+                }
+            }
+        }
+    }
+}
+
+/// `NVF_PLAY_TEST_WAIT_READY`: every condition holds for this many frames in a row
+/// ([`ReadyWatch`]) [design].
+pub const READY_FRAMES: u32 = 30;
+/// ... and for at least this long on the aids' clock (seconds) [design].
+pub const READY_SECS: f32 = 0.5;
+/// After this long on the aids' clock (seconds) the gate gives up and the aids go on,
+/// logged with what is still missing [design: the staged saloon's pipelines took 25-30 s
+/// to compile on a cold start beside two other smoke games, ViewAgent's runs 2026-12-05].
+pub const READY_CAP_SECS: f32 = 60.0;
+/// While it waits, the gate says what is missing this often (seconds) [design].
+pub const READY_TELL_SECS: f32 = 10.0;
+
+/// What a staged place still needs before the game counts as ready (`None`: nothing, the
+/// row is off, or nothing is staged): ready (render and physics in) and its streamer
+/// settled. Nothing staged is not waited for: a spot with no door to stage in reach (a
+/// worldspace gate's) would hold the gate to its cap, and where a door is in reach the
+/// selection (5 Hz) stages it within the frames the gate counts.
+pub fn staging_missing(row_on: bool, staged: Option<(crate::seamless::Phase, crate::Location)>, render: &crate::seamless::StagedRender) -> Option<&'static str> {
+    let (phase, dest) = staged.filter(|_| row_on)?;
+    if phase == crate::seamless::Phase::Loading {
+        return Some("the staged place loading");
+    }
+    if render.dest != Some(dest) || !render.settled {
+        return Some("the staged place's cells streaming");
+    }
+    None
+}
+
+/// One frame's look at whether the game is fully loaded (`NVF_PLAY_TEST_WAIT_READY`).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct ReadyLook {
+    /// Playing: no loading screen, no menu, the game not paused.
+    pub playing: bool,
+    /// The player's character stands in the world.
+    pub placed: bool,
+    /// The scripts are made (or off), no save waiting for them.
+    pub scripts: bool,
+    /// No cells left to draw around the camera, and every cell in physics.
+    pub cells: bool,
+    /// No actor around the player waiting for its parts (`Loading::actors_busy`).
+    pub actors: bool,
+    /// No pipeline the view asked for still compiling (`Loading::pipelines_busy`, from
+    /// nvforever's pipeline gate).
+    pub pipelines: bool,
+    /// [`staging_missing`].
+    pub staging: Option<&'static str>,
+}
+
+impl ReadyLook {
+    /// What is missing, in the log's words (empty: ready).
+    pub fn missing(&self) -> Vec<&'static str> {
+        let checks = [(self.playing, "play (a screen or a menu is up)"), (self.placed, "the player placed"), (self.scripts, "the scripts"), (self.cells, "cells"), (self.actors, "actors"), (self.pipelines, "pipelines")];
+        checks.into_iter().filter(|(ok, _)| !ok).map(|(_, what)| what).chain(self.staging).collect()
+    }
+}
+
+/// The readiness gate's state from frame to frame.
+#[derive(Debug, Default)]
+pub struct ReadyWatch {
+    /// Frames in a row everything held, and since when (the aids' clock).
+    streak: u32,
+    since: Option<f32>,
+    /// When the gate last said what was missing.
+    told: Option<f32>,
+}
+
+impl ReadyWatch {
+    /// One frame at `now` (the aids' clock) in which everything held or not: whether the
+    /// game counts as ready now ([`READY_FRAMES`] frames in a row over [`READY_SECS`] at
+    /// least).
+    pub fn frame(&mut self, ready: bool, now: f32) -> bool {
+        if !ready {
+            (self.streak, self.since) = (0, None);
+            return false;
+        }
+        self.streak += 1;
+        let since = *self.since.get_or_insert(now);
+        self.streak >= READY_FRAMES && now - since >= READY_SECS
+    }
+}
+
+/// `NVF_PLAY_TEST_WAIT_READY=1`: holds the aids' clocks (`crate::pause::WorldAidClock`,
+/// `AidTime::stage_secs`) until the game is fully loaded ([`ReadyLook`] for
+/// [`READY_FRAMES`] frames and [`READY_SECS`] in a row), then starts them from 0; logs
+/// `test aid: ready after <s> s (…)`, or after [`READY_CAP_SECS`] gives up and starts them
+/// anyway (module notes). It reads the aids' clock from its parts, as
+/// `crate::script::start_world_aids` does (an `AidTime` would hold the clock it writes:
+/// Bevy's B0002).
+#[allow(clippy::type_complexity)] // a Bevy system: its parameters
+pub(crate) fn wait_ready(
+    (time, play_clock, state, paused): (Res<Time>, Res<crate::pause::PlayClock>, Res<State<crate::PlayState>>, Res<crate::pause::Paused>),
+    (loading, phys, script): (Res<crate::loading::Loading>, Res<PhysState>, Option<Res<crate::script::ScriptState>>),
+    (row, staged, render): (Option<Res<crate::seamless::SeamlessSettings>>, Option<Res<crate::seamless::Staged>>, Option<Res<crate::seamless::StagedRender>>),
+    clock: Option<ResMut<crate::pause::WorldAidClock>>,
+    mut watch: Local<ReadyWatch>,
+) {
+    let Some(mut clock) = clock.filter(|c| c.waits_ready()) else { return };
+    // The aids' clock (`AidTime::elapsed_secs`).
+    let now = time.elapsed_secs() + play_clock.stopped_secs();
+    if clock.at(now).is_some() {
+        return;
+    }
+    let place = staged.as_deref().and_then(|s| s.place.as_ref()).map(|s| (s.phase, s.link.dest));
+    let row_on = row.is_some_and(|r| r.on);
+    let look = ReadyLook {
+        playing: *state.get() == crate::PlayState::Playing && !paused.0 && !loading.active(),
+        placed: phys.player.is_some(),
+        scripts: script.as_deref().is_none_or(|s| !s.loading() && !s.pending_game_waiting()),
+        cells: !loading.render_busy && phys.loading_done(),
+        actors: !loading.actors_busy,
+        pipelines: !loading.pipelines_busy,
+        staging: staging_missing(row_on, place, &render.as_deref().copied().unwrap_or_default()),
+    };
+    let missing = look.missing();
+    let residents = || loading.start_actors.map_or("no residents in view at the start".to_string(), |a| format!("{} residents drawn under the start's screen, {} after it", a.placed, a.left));
+    if watch.frame(missing.is_empty(), now) {
+        let staged = match place {
+            _ if !row_on => "none, the row is off".to_string(),
+            Some((_, dest)) => format!("{dest:?}, ready"),
+            None => "none".to_string(),
+        };
+        info!("test aid: ready after {now:.2} s (cells drawn and in physics, {}; no pipeline compiling for {READY_FRAMES} frames; staged {staged}); the aids count from 0", residents());
+        clock.ready(now);
+        return;
+    }
+    if now >= READY_CAP_SECS {
+        warn!("test aid: not ready after {READY_CAP_SECS:.0} s; the aids go on (missing: {}; {})", missing.join(", "), residents());
+        clock.ready(now);
+        return;
+    }
+    clock.waiting(now);
+    if !missing.is_empty() && watch.told.is_none_or(|t| now - t >= READY_TELL_SECS) {
+        if watch.told.is_some() {
+            info!("test aid: waiting for the game to be ready, {now:.1} s: missing {}", missing.join(", "));
+        }
+        watch.told = Some(now);
+    }
+}
+
+/// `NVF_PLAY_TEST_WAIT_CROSSING=1`: the world aids' clock stands still while a seamless
+/// door's crossing moves the player (`crate::pause::WorldAidClock::crossing`), so a step
+/// due during a held black comes once it is over; logs `test aid: the world aids' clock
+/// stood still <s> s for a seamless crossing` as each crossing ends [design, #7325]. It
+/// reads the aids' clock from its parts, as [`wait_ready`] does.
+pub(crate) fn wait_crossings(
+    (time, play_clock): (Res<Time>, Res<crate::pause::PlayClock>),
+    staged: Option<Res<crate::seamless::Staged>>,
+    clock: Option<ResMut<crate::pause::WorldAidClock>>,
+) {
+    let Some(mut clock) = clock.filter(|c| c.waits_crossings()) else { return };
+    let now = time.elapsed_secs() + play_clock.stopped_secs();
+    let under_way = staged.as_deref().is_some_and(|s| s.crossing());
+    // Nothing to write between crossings.
+    if !under_way && !clock.crossing_under_way() {
+        return;
+    }
+    if let Some(stood) = clock.crossing(under_way, now) {
+        info!("test aid: the world aids' clock stood still {stood:.2} s for a seamless crossing (NVF_PLAY_TEST_WAIT_CROSSING)");
     }
 }
 
@@ -509,7 +869,24 @@ struct Aids {
 }
 
 pub(crate) fn setup(app: &mut App) {
-    app.insert_resource(Unattended::from_env());
+    app.insert_resource(Unattended::from_env()).insert_resource(HandsOn::from_env());
+    if HandsOn::from_env().0 {
+        app.add_systems(Startup, || info!("test aid: NVF_PLAY_HANDS_ON: the desktop's keys, mouse and controllers reach the run, the mouse grabbed, while the aids drive it"));
+    } else if Unattended::from_env().0 {
+        leave_out_desktop_input(app);
+    }
+    if let Ok(v) = std::env::var("NVF_PLAY_TEST_START_SETTINGS") {
+        let keys: Vec<String> = v.split(',').map(|k| k.trim().to_string()).filter(|k| !k.is_empty()).collect();
+        app.add_systems(PostStartup, (move |world: &mut World| switch_on_at_start(world, &keys)).after(crate::settings::apply_stored));
+    }
+    if crate::pause::WorldAidClock::from_env().waits_ready() {
+        app.add_systems(Startup, || info!("test aid: NVF_PLAY_TEST_WAIT_READY: the aids wait until the game is fully loaded, then count from 0"))
+            .add_systems(Update, wait_ready.in_set(PlaySet::Input).before(crate::control::read_controls));
+    }
+    if crate::pause::WorldAidClock::from_env().waits_crossings() {
+        app.add_systems(Startup, || info!("test aid: NVF_PLAY_TEST_WAIT_CROSSING: the world aids' clock stands still while a seamless crossing is under way"))
+            .add_systems(Update, wait_crossings.in_set(PlaySet::Input).before(crate::control::read_controls));
+    }
     activation_sweep::setup(app);
     // The test aid and the debug switch of the same name do the same; only the test aid
     // makes the run unattended.
@@ -597,7 +974,7 @@ pub(crate) fn setup(app: &mut App) {
     }
     app.insert_resource(aids).add_systems(
         Update,
-        (take_shots, face_reference, goto_and_look, keys_and_controls).chain().in_set(PlaySet::Input).after(crate::control::read_controls),
+        (take_shots, face_reference, goto_and_look.after(crate::player::mouse_look), keys_and_controls).chain().in_set(PlaySet::Input).after(crate::control::read_controls),
     );
 }
 
@@ -613,14 +990,17 @@ fn keys_and_controls(
     play: Res<crate::PlayWorld>,
     mut sim: ResMut<SimState>,
     mut flashlight: ResMut<crate::flashlight::Flashlight>,
-    (vats, script): (Res<crate::vats_mode::VatsMode>, Option<Res<crate::script::ScriptState>>),
+    (vats, script, mates): (Res<crate::vats_mode::VatsMode>, Option<Res<crate::script::ScriptState>>, Option<Res<crate::coop_mates::SocialMates>>),
 ) {
     let Some(now) = time.world_secs() else { return };
     for m in take_due(&mut aids.moves, now) {
-        info!("test aid: movement keys forward {} right {}{}", m.forward, m.right, if m.walk { " walking" } else { "" });
+        // Where the feet are when the keys change: a run can check how far each hold went.
+        let feet = phys.player.as_ref().map(|c| format!(", feet at ({:.0}, {:.0}, {:.0})", c.feet[0], c.feet[1], c.feet[2])).unwrap_or_default();
+        info!("test aid: movement keys forward {} right {}{}{feet}", m.forward, m.right, if m.walk { " walking" } else { "" });
         aids.held = Some(m);
     }
     if let Some(m) = aids.held {
+        intent.analog_scale = m.analog_scale;
         (intent.forward, intent.right, intent.walk) = (m.forward, m.right, m.walk);
     }
     let presses = take_due(&mut aids.presses, now);
@@ -636,9 +1016,9 @@ fn keys_and_controls(
             Press::Jump => intent.jump = true,
             Press::Zoom(d) => control.distance = d.clamp(crate::control::MIN_DISTANCE, crate::control::MAX_DISTANCE),
             Press::Orbit(yaw, pitch) => {
-                control.orbit = crate::control::Orbit { yaw, pitch, held: true, moved: true, free: false };
+                control.orbit = crate::control::Orbit { yaw, pitch, held: true, moved: true, ..default() };
             }
-            Press::Release => control.orbit.held = false,
+            Press::Release => control.orbit = control.orbit.released(),
             Press::Fire => aids.fire_held = !aids.fire_held,
             Press::Reload => control.reload = true,
             Press::Lower => control.lowered = !control.lowered,
@@ -650,8 +1030,10 @@ fn keys_and_controls(
                 player.pitch = 0.0;
             }
             Press::AimCorpse => aim_at_nearest_corpse(&phys, &mut player, cross.as_ref()),
+            Press::AimMate => aim_at_nearest_mate(mates.as_deref().map_or(&[][..], |m| &m.mates), &mut player, cross.as_ref()),
             Press::AimNpc => aim_at_nearest_actor(&phys, &mut player, cross.as_ref(), |id| play.index.refs.get(&id).is_some_and(|e| &e.sig == b"ACHR"), None),
             Press::AimNpcAt(h) => aim_at_nearest_actor(&phys, &mut player, cross.as_ref(), |id| play.index.refs.get(&id).is_some_and(|e| &e.sig == b"ACHR"), Some(Aim::Share(h))),
+            Press::AimNpcRef(h, r) => aim_at_nearest_actor(&phys, &mut player, cross.as_ref(), |id| id == r, Some(Aim::Share(h))),
             Press::AimNpcOver(h, n) => aim_at_nearest_actor(&phys, &mut player, cross.as_ref(), |id| play.index.refs.get(&id).is_some_and(|e| &e.sig == b"ACHR"), Some(Aim::ShareOver(h, n))),
             Press::AimPart(n) => aim_at_nearest_actor(&phys, &mut player, cross.as_ref(), |id| play.index.refs.get(&id).is_some_and(|e| &e.sig == b"ACHR"), Some(Aim::Part(n))),
             Press::AimCreaturePart(n) => aim_at_nearest_actor(&phys, &mut player, cross.as_ref(), |id| play.index.refs.get(&id).is_some_and(|e| &e.sig == b"ACRE"), Some(Aim::Part(n))),
@@ -752,6 +1134,29 @@ fn aim_at_nearest_corpse(phys: &PhysState, player: &mut Player, cross: Option<&C
     info!("test aid: aiming at the corpse of {id:08X} ({:.0} units away, at ({:.0}, {:.0}, {:.0}))", d2(c).sqrt(), c[0], c[1], c[2]);
 }
 
+/// The other co-op player `aimmate` aims at, and where: of those here and in touch, a down
+/// one first, then the nearest to `eye`; a down one where its body lies
+/// ([`crate::coop_mates::Mate::body`], the point a revive aims at), else its feet.
+pub(crate) fn nearest_mate(mates: &[crate::coop_mates::Mate], eye: [f32; 3]) -> Option<(&crate::coop_mates::Mate, [f32; 3])> {
+    let d2 = |c: [f32; 3]| (c[0] - eye[0]).powi(2) + (c[1] - eye[1]).powi(2) + (c[2] - eye[2]).powi(2);
+    mates
+        .iter()
+        .filter(|m| m.here && !m.lost)
+        .map(|m| (m, if m.down { m.body.unwrap_or(m.feet) } else { m.feet }))
+        .min_by(|a, b| b.0.down.cmp(&a.0.down).then(d2(a.1).total_cmp(&d2(b.1))))
+}
+
+fn aim_at_nearest_mate(mates: &[crate::coop_mates::Mate], player: &mut Player, cross: Option<&Crosshair>) {
+    let eye = player.eye();
+    let Some((m, c)) = nearest_mate(mates, eye) else {
+        warn!("test aid: aimmate: no other player here");
+        return;
+    };
+    (player.heading, player.pitch) = Crosshair::aim_at(cross, eye, c);
+    let d = ((c[0] - eye[0]).powi(2) + (c[1] - eye[1]).powi(2) + (c[2] - eye[2]).powi(2)).sqrt();
+    info!("test aid: aiming at player {} ({}{}) at ({:.0}, {:.0}, {:.0}), {d:.0} units away, from the eye at ({:.0}, {:.0}, {:.0})", m.id, m.name, if m.down { ", down" } else { "" }, c[0], c[1], c[2], eye[0], eye[1], eye[2]);
+}
+
 fn take_shots(time: crate::pause::AidTime, mut aids: ResMut<Aids>, mut commands: Commands) {
     let Some(now) = time.world_secs() else { return };
     for path in take_due(&mut aids.shots, now) {
@@ -762,21 +1167,115 @@ fn take_shots(time: crate::pause::AidTime, mut aids: ResMut<Aids>, mut commands:
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let mut shot = commands.spawn(Screenshot::primary_window());
         shot.observe(save_to_disk(path));
+        #[cfg(any(test, debug_assertions, feature = "dev-aids"))]
+        if std::env::var_os("NVF_PLAY_TEST_SHOT_DIFF").is_some() {
+            let name = name.clone();
+            shot.observe(move |ev: On<ScreenshotCaptured>| {
+                let size = ev.image.texture_descriptor.size;
+                let Some(data) = ev.image.data.as_deref() else { return };
+                let shot: Shot = ((size.width, size.height), data.to_vec());
+                let mut last = LAST_SHOTS.lock().expect("the last shots");
+                for ((was, pixels), which) in last.iter().rev().zip(["the shot before", "two shots before"]) {
+                    if *was == shot.0 {
+                        let (levels, changed) = picture_difference(pixels, data, was.0 as usize, was.1 as usize);
+                        // Three decimals: a scenario compares these printed values, and at two a tie
+                        // decided its strict comparisons (#8049).
+                        info!("test aid: {name}: {levels:.3} levels of 255 from {which} (tolerance {:.3}), {changed:.1} % of the view changed", difference_tolerance(levels));
+                    }
+                }
+                if last.len() == 2 {
+                    last.remove(0);
+                }
+                last.push(shot);
+            });
+        }
+        if std::env::var_os("NVF_PLAY_TEST_SHOT_LEVELS").is_some() {
+            let name = name.clone();
+            shot.observe(move |ev: On<ScreenshotCaptured>| {
+                let size = ev.image.texture_descriptor.size;
+                let bgra = matches!(ev.image.texture_descriptor.format, bevy::render::render_resource::TextureFormat::Bgra8Unorm | bevy::render::render_resource::TextureFormat::Bgra8UnormSrgb);
+                if let Some(data) = ev.image.data.as_deref() {
+                    let (w, h) = (size.width as usize, size.height as usize);
+                    let [top, ground] = [(0.0, 0.3), (0.55, 0.8)].map(|(a, b)| band_levels(data, w, h, a, b, bgra));
+                    info!(
+                        "test aid: {name}: levels top ({:.1}, {:.1}, {:.1}), ground ({:.1}, {:.1}, {:.1})",
+                        top[0], top[1], top[2], ground[0], ground[1], ground[2]
+                    );
+                }
+            });
+        }
         if std::env::var_os("NVF_PLAY_TEST_SHOT_FLATNESS").is_some() {
             shot.observe(move |ev: On<ScreenshotCaptured>| {
                 let size = ev.image.texture_descriptor.size;
                 if let Some(data) = ev.image.data.as_deref() {
-                    info!("test aid: {name}: {} % of the view is one colour", one_colour_percent(data, size.width as usize, size.height as usize));
+                    let (percent, level) = one_colour(data, size.width as usize, size.height as usize);
+                    info!("test aid: {name}: {percent} % of the view is one colour (level {level} of 255)");
                 }
             });
         }
     }
 }
 
+/// A shot's size and pixels.
+#[cfg(any(test, debug_assertions, feature = "dev-aids"))]
+type Shot = ((u32, u32), Vec<u8>);
+
+/// The last two shots, the older first (`NVF_PLAY_TEST_SHOT_DIFF`; pictures of the window, kept
+/// while the aid is on).
+#[cfg(any(test, debug_assertions, feature = "dev-aids"))]
+static LAST_SHOTS: Mutex<Vec<Shot>> = Mutex::new(Vec::new());
+
+/// How far a picture may be from one it should equal, where two of the same kind as far apart in
+/// time differ by `levels` [engineering choice: half as much again, and a tenth of a level for a
+/// view that stood still].
+#[cfg(any(test, debug_assertions, feature = "dev-aids"))]
+fn difference_tolerance(levels: f64) -> f64 {
+    1.5 * levels + 0.1
+}
+
+/// Test aid `NVF_PLAY_TEST_SHOT_DIFF`: the mean absolute difference of two pictures of one size
+/// over the view, its lower fifth left out (the HUD), in levels of 255 over the three colour
+/// channels, and the share of its pixels (percent) with a channel that moved by 4 levels or more.
+/// Four bytes a pixel, row by row.
+#[cfg(any(test, debug_assertions, feature = "dev-aids"))]
+fn picture_difference(a: &[u8], b: &[u8], width: usize, height: usize) -> (f64, f64) {
+    let (mut sum, mut changed, mut seen) = (0u64, 0u64, 0u64);
+    for (p, q) in a.as_chunks::<4>().0.iter().zip(b.as_chunks::<4>().0).take(width * (height * 4 / 5)) {
+        let d = [0, 1, 2].map(|i| p[i].abs_diff(q[i]));
+        sum += d.iter().map(|&d| u64::from(d)).sum::<u64>();
+        changed += u64::from(d.iter().any(|&d| d >= 4));
+        seen += 1;
+    }
+    let seen = seen.max(1) as f64;
+    (sum as f64 / (3.0 * seen), 100.0 * changed as f64 / seen)
+}
+
 /// Test aid `NVF_PLAY_TEST_SHOT_FLATNESS`: the share of the view, its lower fifth left out
-/// (the HUD), taken by its commonest colour at 32 levels a channel. A view the world has not
-/// been drawn into is one colour (#1520). `pixels`: four bytes each, row by row.
-fn one_colour_percent(pixels: &[u8], width: usize, height: usize) -> u32 {
+/// (the HUD), taken by its commonest colour at 32 levels a channel, and that colour's
+/// brightest channel (the lower end of its level, 0-248). A view the world has not been drawn
+/// into is one colour (#1520): the clear colour, bright; a black one is one dark colour.
+/// `pixels`: four bytes each, row by row.
+/// Test aid `NVF_PLAY_TEST_SHOT_LEVELS`: the mean red, green and blue (0-255) of the rows from
+/// `from` to `to` (shares of the height, top down), every fourth pixel of every fourth row.
+/// `pixels`: four bytes each, row by row, blue first when `bgra`.
+fn band_levels(pixels: &[u8], width: usize, height: usize, from: f64, to: f64, bgra: bool) -> [f64; 3] {
+    let rows = |share: f64| ((height as f64 * share) as usize).min(height);
+    let (mut sum, mut seen) = ([0u64; 3], 0u64);
+    for y in (rows(from)..rows(to)).step_by(4) {
+        for x in (0..width).step_by(4) {
+            if let Some(p) = pixels.get((y * width + x) * 4..(y * width + x) * 4 + 3) {
+                let rgb = if bgra { [p[2], p[1], p[0]] } else { [p[0], p[1], p[2]] };
+                for (s, c) in sum.iter_mut().zip(rgb) {
+                    *s += u64::from(c);
+                }
+                seen += 1;
+            }
+        }
+    }
+    sum.map(|s| s as f64 / seen.max(1) as f64)
+}
+
+fn one_colour(pixels: &[u8], width: usize, height: usize) -> (u32, u8) {
     let mut counts = std::collections::HashMap::<[u8; 3], u32>::new();
     let mut seen = 0u32;
     for y in (0..height * 4 / 5).step_by(4) {
@@ -787,11 +1286,12 @@ fn one_colour_percent(pixels: &[u8], width: usize, height: usize) -> u32 {
             }
         }
     }
-    counts.values().max().map_or(0, |n| n * 100 / seen.max(1))
+    counts.into_iter().max_by_key(|&(c, n)| (n, c)).map_or((0, 0), |(c, n)| (n * 100 / seen.max(1), c.into_iter().max().unwrap_or(0) << 3))
 }
 
 fn face_reference(time: crate::pause::AidTime, mut aids: ResMut<Aids>, sim: Res<SimState>, mut phys: ResMut<PhysState>, mut player: ResMut<Player>) {
-    for id in take_due(&mut aids.face, time.elapsed_secs()) {
+    // The stage's clock (`AidTime::stage_secs`): nothing is due before it starts.
+    for id in take_due(&mut aids.face, time.stage_secs().unwrap_or(f32::NEG_INFINITY)) {
         let Some(at) = sim.world.peek(id).map(|s| s.pos).or_else(|| sim.refs.get(id).map(|p| p.pos)) else {
             warn!("test aid: face {id}: unknown reference");
             continue;
@@ -825,12 +1325,13 @@ fn goto_and_look(
     mut aids: ResMut<Aids>,
     mut phys: ResMut<PhysState>,
     mut player: ResMut<Player>,
-    locks: Res<crate::control::ControlLocks>,
+    (locks, crossing, idle_hold): (Res<crate::control::ControlLocks>, Option<Res<crate::seamless::fade::Held>>, Option<Res<crate::control::IdleHold>>),
     mut stats: ResMut<crate::control::LockStats>,
     (driven, kill_cam): (Option<Res<crate::player::ViewDriven>>, Option<Res<crate::kill_cam::KillCam>>),
     (state, zoom): (Res<State<crate::PlayState>>, Option<Res<crate::dialogue_zoom::DialogueZoom>>),
+    mut turned: Option<ResMut<crate::player::LookTurn>>,
 ) {
-    let now = time.elapsed_secs();
+    let now = time.stage_secs().unwrap_or(f32::NEG_INFINITY);
     if phys.player.is_some() {
         for at in take_due(&mut aids.gotos, now) {
             let hit = phys.place_player(at, 60.0, 1000.0);
@@ -850,7 +1351,7 @@ fn goto_and_look(
     }
     // The looks are world aids (`crate::pause::WorldAidClock`, they go with the
     // screenshots); the go-tos set the stage before the scripts' first frame and keep the
-    // aids' clock, as the faces do.
+    // stage's clock, as the faces do.
     let Some(now) = time.world_secs() else { return };
     for (h, p) in take_due(&mut aids.looks, now) {
         // The aid stands in for the mouse, which a zoomed conversation's lock holds
@@ -861,8 +1362,13 @@ fn goto_and_look(
         }
         // The aid stands in for the mouse, which a script's lock holds (control.rs).
         if locks.looking {
-            info!("test aid: look heading {:.1} pitch {:.1} ignored: a script has disabled looking", h.to_degrees(), p.to_degrees());
-            stats.held[crate::control::group::LOOKING] += 1;
+            let by = crate::seamless::fade::lock_holder(crossing.as_deref(), idle_hold.as_deref(), crate::control::group::LOOKING);
+            if by == crate::seamless::fade::LockHolder::Script {
+                info!("test aid: look heading {:.1} pitch {:.1} ignored: a script has disabled looking", h.to_degrees(), p.to_degrees());
+                stats.held[crate::control::group::LOOKING] += 1;
+            } else {
+                info!("test aid: look heading {:.1} pitch {:.1} ignored: {} (looking)", h.to_degrees(), p.to_degrees(), by.why());
+            }
             continue;
         }
         // As the mouse, held while an animation drives the view (`ViewDriven`).
@@ -876,23 +1382,74 @@ fn goto_and_look(
             continue;
         }
         info!("test aid: look heading {:.1} pitch {:.1}", h.to_degrees(), p.to_degrees());
+        let before = (player.heading, player.pitch);
         (player.heading, player.pitch) = (h, p);
+        // A mouse turn, as the scripts' GetCameraMovement sees it (`player::tell_look_turn`).
+        if let Some(t) = turned.as_deref_mut() {
+            t.0 = crate::player::look_turn(before, (h, p));
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     #[test]
+    fn aimmate_takes_a_down_player_first_at_its_body_and_skips_the_absent() {
+        use crate::coop_mates::Mate;
+        let mate = |id, feet: [f32; 3], down, body, here, lost| Mate { id, feet, down, body, here, lost, ..Default::default() };
+        let eye = [0.0, 0.0, 120.0];
+        let near_up = mate(2, [50.0, 0.0, 0.0], false, None, true, false);
+        let far_down = mate(1, [200.0, 0.0, 0.0], true, Some([210.0, 30.0, 10.0]), true, false);
+        let mates = [near_up.clone(), far_down];
+        let (m, at) = super::nearest_mate(&mates, eye).unwrap();
+        assert_eq!((m.id, at), (1, [210.0, 30.0, 10.0]));
+        // Down with its body not known yet: its feet.
+        let feet_only = [mate(1, [80.0, 0.0, 0.0], true, None, true, false)];
+        assert_eq!(super::nearest_mate(&feet_only, eye).unwrap().1, [80.0, 0.0, 0.0]);
+        // Up players only: the nearest, at its feet.
+        let ups = [mate(3, [300.0, 0.0, 0.0], false, None, true, false), near_up];
+        assert_eq!(super::nearest_mate(&ups, eye).map(|(m, at)| (m.id, at)), Some((2, [50.0, 0.0, 0.0])));
+        // Elsewhere or out of touch: no one.
+        let gone = [mate(1, [10.0, 0.0, 0.0], true, None, false, false), mate(2, [10.0, 0.0, 0.0], true, None, true, true)];
+        assert!(super::nearest_mate(&gone, eye).is_none());
+        assert!(super::nearest_mate(&[], eye).is_none());
+    }
+
+    #[test]
     fn a_flat_view_is_one_colour_and_a_varied_one_is_not() {
         let (w, h) = (64, 40);
         let flat = [92u8, 116, 148, 255].repeat(w * h);
-        assert_eq!(one_colour_percent(&flat, w, h), 100);
+        assert_eq!(one_colour(&flat, w, h), (100, 144), "one colour, its brightest channel's level");
         let varied: Vec<u8> = (0..w * h).flat_map(|i| [(i % 251) as u8, (i % 127) as u8 * 2, (i % 61) as u8 * 4, 255]).collect();
-        assert!(one_colour_percent(&varied, w, h) < 10);
+        assert!(one_colour(&varied, w, h).0 < 10);
         // The lower fifth is the HUD's: not counted.
         let mut hud = flat.clone();
         hud[(h * 4 / 5) * w * 4..].fill(0);
-        assert_eq!(one_colour_percent(&hud, w, h), 100);
+        assert_eq!(one_colour(&hud, w, h), (100, 144));
+        assert_eq!(one_colour(&[0u8, 0, 0, 255].repeat(w * h), w, h), (100, 0), "a black view: one dark colour");
+    }
+
+    /// A red sky over a black ground (#6054): the top band reads the sky's colour, the ground
+    /// band the ground's, in red, green, blue order whichever way the window stores them.
+    #[test]
+    fn band_levels_read_sky_and_ground_apart() {
+        let (w, h) = (64, 40);
+        let mut rgba = Vec::with_capacity(w * h * 4);
+        for y in 0..h {
+            let c: [u8; 4] = if y < h / 2 { [200, 60, 40, 255] } else { [10, 0, 4, 255] };
+            for _ in 0..w {
+                rgba.extend_from_slice(&c);
+            }
+        }
+        assert_eq!(band_levels(&rgba, w, h, 0.0, 0.3, false), [200.0, 60.0, 40.0]);
+        assert_eq!(band_levels(&rgba, w, h, 0.55, 0.8, false), [10.0, 0.0, 4.0]);
+        let bgra: Vec<u8> = rgba.as_chunks::<4>().0.iter().flat_map(|p| [p[2], p[1], p[0], p[3]]).collect();
+        assert_eq!(band_levels(&bgra, w, h, 0.0, 0.3, true), [200.0, 60.0, 40.0]);
+        // Half sky, half ground: the mean of the two.
+        assert_eq!(band_levels(&rgba, w, h, 0.0, 1.0, false), [105.0, 30.0, 22.0]);
+        // An empty band or picture reads 0, not NaN.
+        assert_eq!(band_levels(&rgba, w, h, 0.5, 0.5, false), [0.0; 3]);
+        assert_eq!(band_levels(&[], 0, 0, 0.0, 1.0, false), [0.0; 3]);
     }
 
     use super::*;
@@ -910,6 +1467,40 @@ mod tests {
         assert_eq!(real_input("pad-X:0.2"), Ok((RealInput::Pad(GamepadButton::West), 0.2)));
         assert_eq!(real_input("pad-A"), Ok((RealInput::Pad(GamepadButton::South), 0.0)));
         assert!(real_input("pad-unknown").is_err());
+    }
+
+    /// An unattended run leaves out the desktop's input: a key held down and a mouse button
+    /// pressed in its window and a controller of the desktop reach nothing, while the aids'
+    /// input arrives: `NVF_PLAY_TEST_KEYS`' key, a key the pause menu aid types as the window
+    /// does before Bevy reads it, and the aids' scripted controller.
+    #[test]
+    fn an_unattended_run_leaves_out_the_desktops_input_and_takes_the_aids() {
+        use bevy::input::keyboard::{Key, KeyboardInput};
+        use bevy::input::mouse::MouseButtonInput;
+        use bevy::input::ButtonState;
+        let key = |code: KeyCode| KeyboardInput { key_code: code, logical_key: Key::Character("x".into()), state: ButtonState::Pressed, text: None, repeat: false, window: Entity::PLACEHOLDER };
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, bevy::input::InputPlugin));
+        app.init_resource::<crate::pause::PlayClock>();
+        let scripted = app.world_mut().spawn(Gamepad::default()).id();
+        let desktop = app.world_mut().spawn(Gamepad::default()).id();
+        app.insert_resource(RealPresses { due: vec![(0.0, (RealInput::Key(KeyCode::KeyE), 0.5))], down: Vec::new(), pad: Some(scripted) });
+        app.add_systems(PreUpdate, real_presses.after(bevy::input::InputSystems));
+        // The pause menu aid's way: the window's message, written before Bevy reads it.
+        app.add_systems(PreUpdate, (move |mut out: MessageWriter<KeyboardInput>| {
+            out.write(key(KeyCode::KeyT));
+        })
+        .before(bevy::input::InputSystems));
+        leave_out_desktop_input(&mut app);
+        // The desktop's: W and the left mouse button pressed in the window before the frame.
+        app.world_mut().write_message(key(KeyCode::KeyW));
+        app.world_mut().write_message(MouseButtonInput { button: MouseButton::Left, state: ButtonState::Pressed, window: Entity::PLACEHOLDER });
+        app.update();
+        let keys = app.world().resource::<ButtonInput<KeyCode>>();
+        assert!(keys.pressed(KeyCode::KeyE) && keys.pressed(KeyCode::KeyT), "the aids' keys arrive");
+        assert!(!keys.pressed(KeyCode::KeyW), "the desktop's key is left out");
+        assert!(!app.world().resource::<ButtonInput<MouseButton>>().pressed(MouseButton::Left), "and its mouse button");
+        assert!(app.world().get::<Gamepad>(scripted).is_some() && app.world().get::<Gamepad>(desktop).is_none(), "the desktop's controller left out, the scripted one kept");
     }
 
     /// The stick aid pushes the synthetic controller's left stick and lets it go.
@@ -998,6 +1589,30 @@ mod tests {
     }
 
     #[test]
+    fn scripted_wheel_targets_primary_window_for_script_input() {
+        use bevy::input::mouse::MouseWheel;
+        use bevy::window::{PrimaryWindow, Window};
+
+        let mut app = App::new();
+        app.add_plugins(bevy::input::InputPlugin)
+            .add_message::<MouseWheel>()
+            .init_resource::<Time>()
+            .init_resource::<crate::pause::PlayClock>()
+            .insert_resource(RealPresses {
+                due: vec![(0.0, (RealInput::Wheel(-1.0), 0.0))],
+                down: Vec::new(),
+                pad: None,
+            })
+            .add_systems(PreUpdate, real_presses.after(bevy::input::InputSystems));
+        let win = app.world_mut().spawn((Window::default(), PrimaryWindow)).id();
+        app.update();
+        let events: Vec<MouseWheel> = app.world().resource::<Messages<MouseWheel>>().iter_current_update_messages().copied().collect();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].window, win, "scripted wheel must target PrimaryWindow so script_input publishes DIK 264/265");
+        assert_eq!(events[0].y, -1.0);
+    }
+
+    #[test]
     fn parses_and_fires_once() {
         let dir = Path::new("out");
         assert_eq!(
@@ -1020,10 +1635,13 @@ mod tests {
         assert!(!drives_run("NVF_PLAY_TEST_PROFILE"));
         assert!(!drives_run("NVF_PLAY_TEST_PROFILE_HITCH_MS"));
         assert!(!drives_run("NVF_PLAY_TEST_PROFILE_HITCH_SPANS"));
+        assert!(!drives_run("NVF_PLAY_TEST_PROFILE_SOLVER_SPANS"));
         assert!(!drives_run("NVF_PLAY_TEST_TILE_COUNTS"));
         // The mod log's run is the owner's, by hand: with the aid driving it the cursor
         // was not grabbed and the mouse did not turn the view (the first run of 2026-11-12).
         assert!(!drives_run(crate::mod_log::ENV));
+        // The smoke runner mutes every game; a run with no other aid stays as it was.
+        assert!(!drives_run(crate::audio_out::MUTE_AID));
         assert!(drives_run("NVF_PLAY_TEST_UNATTENDED"));
         assert!(drives_run("NVF_PLAY_TEST_GOD"));
         assert!(drives_run("NVF_PLAY_TEST_SAMPLE_X"), "only the exact names measure");
@@ -1050,9 +1668,11 @@ mod tests {
         assert_eq!(press("weapon").unwrap(), Press::Weapon);
         assert_eq!(press("fire").unwrap(), Press::Fire);
         assert_eq!(press("aimactor").unwrap(), Press::AimActor);
+        assert_eq!(press("aimmate").unwrap(), Press::AimMate);
         assert_eq!(press("aimflat").unwrap(), Press::AimFlat);
         assert_eq!(press("aimnpc=0.9").unwrap(), Press::AimNpcAt(0.9));
         assert_eq!(press("aimnpc=0.95@0").unwrap(), Press::AimNpcOver(0.95, 0));
+        assert_eq!(press("aimnpc=0.92:000F5704").unwrap(), Press::AimNpcRef(0.92, 0x000F_5704));
         assert_eq!(press("aimref=0010A202").unwrap(), Press::AimRef(0x10A202));
         assert_eq!(press("aimpart=4").unwrap(), Press::AimPart(4));
         assert_eq!(press("aimcreaturepart=1").unwrap(), Press::AimCreaturePart(1));
@@ -1060,5 +1680,47 @@ mod tests {
         assert!(press("shoot").is_err());
         assert_eq!(press("orbit=180:0").unwrap(), Press::Orbit(std::f32::consts::PI, 0.0));
         assert_eq!(press("release").unwrap(), Press::Release);
+    }
+
+    #[test]
+    fn the_readiness_gate_needs_an_unbroken_run_of_frames_and_time() {
+        let mut w = ReadyWatch::default();
+        let dt = 1.0 / 60.0;
+        // 30 good frames at 60 a second are only 0.48 s: not yet.
+        let frames: Vec<bool> = (0..READY_FRAMES).map(|n| w.frame(true, 10.0 + n as f32 * dt)).collect();
+        assert!(frames.iter().all(|r| !r), "30 frames over less than {READY_SECS} s");
+        assert!(w.frame(true, 10.0 + 0.5), "30 frames and {READY_SECS} s");
+        // One bad frame starts the count again.
+        let mut w = ReadyWatch::default();
+        for n in 0..40 {
+            w.frame(true, 20.0 + n as f32 * dt);
+        }
+        assert!(!w.frame(false, 20.7));
+        assert!(!w.frame(true, 21.5), "a fresh run of frames");
+        // Slow frames: half a second passes in a few, the frame count still holds it.
+        let mut w = ReadyWatch::default();
+        assert!((0..READY_FRAMES - 1).all(|n| !w.frame(true, 30.0 + n as f32 * 0.25)));
+        assert!(w.frame(true, 40.0));
+    }
+
+    /// The gate waits for a staged place until it is ready and its streamer settled for
+    /// it; with the row off, or nothing staged (a spot with no door in reach), it waits for
+    /// none.
+    #[test]
+    fn a_staged_place_holds_the_gate_until_it_is_ready_and_streamed() {
+        use crate::seamless::{Phase, StagedRender};
+        let saloon = crate::Location { world: 0xDA726, interior: Some(0x106185) };
+        let other = crate::Location { world: 0xDA726, interior: Some(0x1) };
+        let settled = StagedRender { dest: Some(saloon), settled: true, declined: None };
+        assert_eq!(staging_missing(false, Some((Phase::Loading, saloon)), &default()), None, "the row off");
+        assert_eq!(staging_missing(true, None, &default()), None, "nothing staged");
+        assert_eq!(staging_missing(true, Some((Phase::Loading, saloon)), &settled), Some("the staged place loading"));
+        // The streamer settled for another place does not count.
+        let elsewhere = StagedRender { dest: Some(other), ..settled };
+        assert_eq!(staging_missing(true, Some((Phase::Ready, saloon)), &elsewhere), Some("the staged place's cells streaming"));
+        assert_eq!(staging_missing(true, Some((Phase::Ready, saloon)), &settled), None);
+        // What the log lists, in order.
+        let look = ReadyLook { playing: true, placed: true, scripts: true, cells: false, actors: true, pipelines: false, staging: Some("the staged place loading") };
+        assert_eq!(look.missing(), vec!["cells", "pipelines", "the staged place loading"]);
     }
 }

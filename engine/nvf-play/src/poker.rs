@@ -134,13 +134,16 @@ impl Casino {
 #[derive(Message, Clone, Copy, Debug)]
 pub struct OpenPoker {
     pub casino: Casino,
+    /// The poker table in the world it was opened at, if any.
+    pub table: Option<FormId>,
 }
 
 /// The table's picture, drawn by the engine while it is open; `anchors`: where each seat's
 /// label goes, as fractions of the view from its top left (the engine projects the seats).
+/// No picture: the table stands at a table in the world, seen by the game's own camera.
 #[derive(Resource, Clone, Debug)]
 pub struct PokerView {
-    pub image: Handle<Image>,
+    pub image: Option<Handle<Image>>,
     pub anchors: Vec<Vec2>,
 }
 
@@ -170,9 +173,14 @@ pub struct Session {
     next_hand: Option<f32>,
     /// Sounds to play (`sound`): when (aid seconds) and which record.
     pub cues: Vec<(f32, &'static str)>,
+    /// Hands won by a person at the table, to show as highlights then.
+    pub wins: Vec<(f32, String)>,
     /// Hands played and won by the player, for the summary.
     hands: u32,
     won: u32,
+    /// The poker table in the world this was opened at: the engine
+    /// draws the table there, the room around it.
+    pub table_ref: Option<FormId>,
 }
 
 impl Session {
@@ -344,7 +352,7 @@ fn run_aid(time: AidTime, mut aid: ResMut<PokerAid>, mut sim: ResMut<SimState>, 
         info!("test aid NVF_PLAY_TEST_POKER: {step:?}");
         match step {
             AidStep::Open(casino) => {
-                open.write(OpenPoker { casino });
+                open.write(OpenPoker { casino, table: None });
             }
             AidStep::Seed(s) => aid.seed = Some(s),
             AidStep::Caps(n) => {
@@ -416,9 +424,9 @@ fn open(
         }
         return;
     }
+    let buy_in = have.min(BUY_IN);
     let seed = aid.seed.unwrap_or_else(|| seed_now(now));
     let mut rng = ChaCha8Rng::seed_from_u64(seed ^ 0x5EA7);
-    let buy_in = have.min(BUY_IN);
     let mut seats = vec![Seat::new("You", buy_in, Style { tightness: 0.5, aggression: 0.5, bluff: 0.05 })];
     for i in 1..=OPPONENTS {
         let (lo, hi) = OPPONENT_STACK;
@@ -432,9 +440,16 @@ fn open(
         table.seats[1..].iter().map(|s| format!("{} {} (tight {:.2}, aggressive {:.2}, bluff {:.2})", s.name, s.stack, s.style.tightness, s.style.aggression, s.style.bluff)).collect::<Vec<_>>().join(", ")
     );
     stats.opened += 1;
-    screen.0 = Some(Session {
+    let mut s = new_session(table, asked.casino, buy_in, now);
+    s.table_ref = asked.table;
+    screen.0 = Some(s);
+    next.set(PlayState::Menu);
+}
+
+fn new_session(table: Table, casino: Casino, buy_in: u32, now: f32) -> Session {
+    Session {
         table,
-        casino: asked.casino,
+        casino,
         buy_in,
         status: None,
         raise_to: 2 * BIG_BLIND,
@@ -447,10 +462,11 @@ fn open(
         next_choice: None,
         next_hand: Some(now + 1.0),
         cues: Vec::new(),
+        wins: Vec::new(),
         hands: 0,
         won: 0,
-    });
-    next.set(PlayState::Menu);
+        table_ref: None,
+    }
 }
 
 fn keys(keys: crate::pad::ActionButtons<KeyCode>, scroll: Option<Res<AccumulatedMouseScroll>>, screen: Res<PokerScreen>, mut out: MessageWriter<PokerInput>) {
@@ -572,6 +588,10 @@ fn log_events(s: &mut Session, events: &[Event], now: f32) {
                 s.cues.push((now + 0.3, sound::COLLECT_CHIPS));
                 if *seat == PLAYER {
                     s.cues.push((now + 0.1, sound::WIN));
+                }
+                // The player's win is a highlight.
+                if *seat == PLAYER {
+                    s.wins.push((now + 0.3, fnv_util::words::tr("YOU WIN THE HAND").to_string()));
                 }
                 let who = if *seat == PLAYER { "You win".to_string() } else { format!("{} wins", name(*seat)) };
                 let line = format!("{who} {amount}{with}");
@@ -774,6 +794,8 @@ pub fn report_progress_fixture(step: usize) -> PokerScreen {
         cues: vec![],
         hands: 0,
         won: 0,
+        wins: vec![],
+        table_ref: None,
     }))
 }
 
@@ -810,5 +832,95 @@ mod tests {
         assert_eq!(settlement(260, 200), 60);
         assert_eq!(settlement(0, 200), -200);
         assert_eq!(settlement(200, 200), 0);
+    }
+
+    fn test_session(stacks: &[u32]) -> Session {
+        let seats = stacks
+            .iter()
+            .enumerate()
+            .map(|(i, &chips)| Seat::new(&format!("Seat {i}"), chips, Style { tightness: 0.5, aggression: 0.5, bluff: 0.0 }))
+            .collect();
+        let mut table = Table::new(seats, SMALL_BLIND, BIG_BLIND, 42);
+        table.start_hand().unwrap();
+        Session {
+            table,
+            casino: Casino::Plain,
+            buy_in: stacks[PLAYER],
+            status: None,
+            raise_to: 2 * BIG_BLIND,
+            opened: 0.0,
+            dealt_at: 0.0,
+            street_at: [0.0; 3],
+            auto: false,
+            ended: None,
+            leaving: None,
+            next_choice: None,
+            next_hand: None,
+            cues: Vec::new(),
+            hands: 0,
+            won: 0,
+            wins: Vec::new(),
+            table_ref: None,
+        }
+    }
+
+    fn press_key_a(session: Session) -> Session {
+        let mut app = App::new();
+        let mut keys_input = ButtonInput::<KeyCode>::default();
+        keys_input.press(KeyCode::KeyA);
+        app.add_plugins(MinimalPlugins)
+            .init_resource::<crate::pause::PlayClock>()
+            .insert_resource(keys_input)
+            .insert_resource(PokerScreen(Some(session)))
+            .add_message::<PokerInput>()
+            .add_systems(Update, (keys, apply).chain());
+        app.update();
+        app.world_mut().resource_mut::<PokerScreen>().0.take().unwrap()
+    }
+
+    #[test]
+    fn key_a_all_in_respects_closed_raise_rights() {
+        let mut s = test_session(&[200, 200, 35]);
+        s.table.act(PLAYER, Action::Raise(30)).unwrap();
+        s.table.act(1, Action::Call).unwrap();
+        s.table.act(2, Action::AllIn).unwrap();
+        assert_eq!(s.table.to_act, Some(PLAYER));
+        assert_eq!(s.table.legal(PLAYER), fnv_game::poker::Legal { to_call: 5, raise: None });
+
+        let choices = screen::choices(&s);
+        assert!(choices.iter().any(|(label, cmd, on)| *cmd == PokerInput::AllIn && !on && label.contains("ALL IN")));
+
+        let after = press_key_a(s);
+        assert_eq!(after.table.seats[PLAYER].bet, 35);
+        assert_eq!(after.table.seats[PLAYER].stack, 165);
+        assert!(!after.table.seats[PLAYER].all_in);
+        assert_eq!(after.table.current_bet, 35);
+    }
+
+    #[test]
+    fn key_a_all_in_allows_true_short_call_and_open_raise() {
+        // True short all-in call when stack <= owed.
+        let mut short_call = test_session(&[25, 200, 200]);
+        short_call.table.act(PLAYER, Action::Call).unwrap();
+        short_call.table.act(1, Action::Call).unwrap();
+        short_call.table.act(2, Action::Raise(50)).unwrap();
+        assert_eq!(short_call.table.to_act, Some(PLAYER));
+        assert_eq!(short_call.table.legal(PLAYER), fnv_game::poker::Legal { to_call: 15, raise: None });
+        assert!(screen::choices(&short_call).iter().any(|(_, cmd, on)| *cmd == PokerInput::AllIn && *on));
+
+        let after_short = press_key_a(short_call);
+        assert!(after_short.table.seats[PLAYER].all_in);
+        assert_eq!(after_short.table.seats[PLAYER].stack, 0);
+        assert_eq!(after_short.table.seats[PLAYER].bet, 25);
+        assert_eq!(after_short.table.current_bet, 50);
+
+        // Open raise rights still allow full AllIn raise.
+        let open_raise = test_session(&[200, 200, 200]);
+        assert!(screen::choices(&open_raise).iter().any(|(_, cmd, on)| *cmd == PokerInput::AllIn && *on));
+        let after_open = press_key_a(open_raise);
+        assert!(after_open.table.seats[PLAYER].all_in);
+        assert_eq!(after_open.table.seats[PLAYER].stack, 0);
+        assert_eq!(after_open.table.seats[PLAYER].bet, 200);
+        assert_eq!(after_open.table.current_bet, 200);
     }
 }

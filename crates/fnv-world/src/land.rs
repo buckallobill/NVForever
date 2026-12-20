@@ -3,8 +3,10 @@
 
 use crate::fields::{formid_of, global, num, winner, Fields};
 use crate::CELL_SIZE;
-use fnv_esm::{LoadOrder, Schema};
+use fnv_esm::{LoadOrder, Record, Schema};
 use serde_json::Value;
+use std::collections::HashMap;
+use std::sync::{LazyLock, RwLock};
 
 /// Vertices per cell edge.
 pub const SIDE: usize = 33;
@@ -111,6 +113,33 @@ impl LandParts {
     pub const HEIGHTS: LandParts = LandParts { heights: true, normals: false, colors: false, layers: false };
 }
 
+/// The default land height of each LAND's worldspace (WRLD `DNAM`, its parent's with Use
+/// Land Data), by the LAND record's address in its loaded plugin: unique to that load
+/// order while its plugins live. [`crate::WorldIndex::build`] notes it ([`note_default_height`]).
+static DEFAULT_HEIGHTS: LazyLock<RwLock<HashMap<usize, f32>>> = LazyLock::new(Default::default);
+
+fn record_key(r: &Record) -> usize {
+    r as *const Record as usize
+}
+
+/// Note the default land height of `r`'s worldspace (`crate::WorldIndex::build`).
+pub(crate) fn note_default_height(r: &Record, height: f32) {
+    if let Ok(mut m) = DEFAULT_HEIGHTS.write() {
+        m.insert(record_key(r), height);
+    }
+}
+
+fn default_height(r: &Record) -> Option<f32> {
+    DEFAULT_HEIGHTS.read().ok()?.get(&record_key(r)).copied()
+}
+
+/// Read a LAND. A LAND without heights (no `VHGT`) is flat at its worldspace's default land
+/// height, with normals straight up, when that is known (#5681) [hypothesis: the
+/// greenhouses of Sharecropper Farms (GreenhouseWorld01, default land height 1000) have
+/// such LANDs, with texture layers, under rooms whose every reference stands at z 1000,
+/// and players of the original walk on ground there; 407 of FalloutNV.esm's 29,363 LANDs
+/// have no `VHGT`, nearly all in Freeside's, Gomorrah's and Boulder City's worldspaces
+/// (world.md §3)].
 pub fn load_land(lo: &LoadOrder, schema: &Schema, fid: u32, parts: LandParts) -> Option<Land> {
     let (pi, r) = winner(lo, fid)?;
     let f = Fields::new(r, pi, schema).ok()?;
@@ -125,11 +154,20 @@ pub fn load_land(lo: &LoadOrder, schema: &Schema, fid: u32, parts: LandParts) ->
             Some(heights_from_vhgt(num(&v, "offset")? as f32, &steps))
         });
     }
+    let flat = if f.subs.iter().any(|s| &s.sig == b"VHGT") { None } else { default_height(r) };
+    if let Some(h) = flat {
+        if parts.heights {
+            land.heights = Some(vec![h; SIDE * SIDE]);
+        }
+    }
     if parts.normals {
         // The schema reads the components as u8; they are signed [observed: world.md §3].
         land.normals = f.get(b"VNML").and_then(|v| {
             grid(&v, |c| Some([num(c, "x")? as u8 as i8, num(c, "y")? as u8 as i8, num(c, "z")? as u8 as i8]))
         });
+        if land.normals.is_none() && flat.is_some() {
+            land.normals = Some(vec![[0, 0, 127]; SIDE * SIDE]);
+        }
     }
     if parts.colors {
         land.colors = f
@@ -187,6 +225,17 @@ pub fn land_texture(lo: &LoadOrder, schema: &Schema, ltex: u32) -> Option<LandTe
         t.normal = nonempty(tf.string(b"TX01"));
     }
     Some(t)
+}
+
+/// The diffuse (TXST TX00, as stored: relative to `textures\`) of every LTEX record the load
+/// order's winning version names, in form-id order; `None` for an LTEX without a texture set
+/// or TX00. The landscape layers' textures: nvforever `terrain::ground_pack_diffuses` (the
+/// test aid's ground pack) and `fnvtool pbr survey` (which pack textures are ground
+/// diffuses) read the same list.
+pub fn ltex_diffuses(lo: &LoadOrder, schema: &Schema) -> Vec<Option<String>> {
+    let mut ids: Vec<u32> = lo.index.iter().filter(|(_, defs)| defs.last().is_some_and(|d| &lo.records[d.plugin as usize][d.ordinal as usize].header.sig == b"LTEX")).map(|(&id, _)| id).collect();
+    ids.sort_unstable();
+    ids.into_iter().map(|id| land_texture(lo, schema, id).and_then(|t| t.diffuse)).collect()
 }
 
 #[cfg(test)]

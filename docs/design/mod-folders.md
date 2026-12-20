@@ -8,6 +8,10 @@ engine does the merge itself, inside its own virtual file system (#1526): point 
 instance and a profile, and the profile's enabled mods' loose files are read as if they sat in
 `Data`, the overwrite folder last, and the profile's `plugins.txt` decides the load order.
 
+The `[documented: MO2 …]` citations in this page name Mod Organizer 2's GPL-3.0 source code,
+read as documentation per `LEGAL.md` ("Sources we use"; #7251), citing the MO2 file or function
+for each claim (see also `docs/spec-notes/mod-organizer-profile.md`).
+
 The instance and the profile stay MO2's: installing mods, ordering them and ticking plugins is
 still done in MO2 (on Windows, or in a Windows install shared with a Linux one). NVForever
 only reads the profile. Nothing is written into the game folder or into MO2's folders.
@@ -61,6 +65,45 @@ order is in `plugins.txt`, and a profile MO2 has not written yet has neither. A 
 is opened from the highest layer that has it (overwrite, then the mods from the highest
 priority down), else from `Data`.
 
+## Folders that are never mods
+
+A folder in the mods folder whose name starts with a dot is not a mod and not a group of mods
+[observed in the code: the launcher's mod rows, `load_mod_rows` and `find_mod_dir` in
+`crates/nvf-launcher/src/app.rs`; the plugin scans, `crates/fnv-install/src/plugins.rs`
+`skip_plugin_dir`; the engine's file system, `crates/fnv-vfs/src/lib.rs`]. The launcher uses one:
+
+- `mods/.nvf-installing/` holds each install's copy while it is made (`<pid>-<n>`), renamed to
+  `<pid>-<n>.ready` once it is complete, and then renamed into `mods/<name>` (#5396). It is on
+  the same disk as the mods it becomes, so the last step is a rename, never a copy.
+- `lock` in it is the install lock: one install into a mods folder at a time, across launchers.
+- `<pid>-<n>.journal` is written (and flushed to disk) before a mod being replaced is moved into
+  `recycle`, and removed once the new one is in place. A launcher start that finds a journal
+  whose mod is missing puts the old folder back from recycle; one it cannot put right stays and
+  is shown. Dead copies are removed at the next start.
+
+Folders with these names at the top of the mods folder are not mods either, in the launcher's
+mod rows and in the folders it passes as `--mod-layer` [design: `not_a_mod_folder` in
+`crates/fnv-install/src/plugins.rs`, used by `mod_content_layers` and the launcher's
+`is_tool_dir`]:
+
+- an installer's or archive's leftovers: `fomod`, `meta`, `optional`, `docs`, `source`,
+  `__macosx`;
+- the names of folders inside `Data` (`meshes`, `textures`, `sound`, `music`, `video`, `menus`,
+  `interface`, `scripts`, `facegen`, `shaders`, `lodsettings`, `trees`, `materials`,
+  `distantlod`, `lsdata`, `nvse`): the engine's file system reads them there as loose
+  files, not as a mod (`is_asset_dir`, `crates/fnv-vfs/src/lib.rs`), and the game writes the
+  files it makes there at their `Data` path. `Data` itself stays a mod: the game never writes
+  `mods/Data`, and a Data-rooted archive unpacked into the mods folder makes one;
+- `config` and `gameroot`, the other two folders the game writes there (the `Data\Config` INIs,
+  and files beside the game program: `crates/fnv-game/src/mod_files.rs`);
+- an MO2 separator's folder, `<name>_separator`: a line of the list, not a mod.
+
+A line in `mod-order.txt` naming one of them is left out of the list, and the launcher's log
+(`logs/mods.log`) says so. The plugin scan's own list (`skip_plugin_dir`) and the file
+system's are not changed by this, nor is `mod_folder_layers`, the engine's own list when
+it starts without `--mod-layer` (a change to what the engine reads, left for later). A mod
+cannot be renamed to one of these names.
+
 ## Archives in mods
 
 A `.bsa` at a mod's root is visible in the merged `Data` under usvfs, and the game loads the
@@ -104,9 +147,9 @@ into the profile; a save is only ever written to NVForever's own folder.
   instance's own settings) are not read: a profile with neither the key nor its folder/copies
   is taken as off.
 - **The INI text the game reads**, lowest precedence first:
-  1. `<profile>/Fallout.ini`, then `<profile>/FalloutPrefs.ini` — the profile's own copies,
-     only with local settings on. The prefs file wins a key in both, as the game reads it
-     after `Fallout.ini`.
+  1. `<profile>/Fallout.ini`, then `<profile>/FalloutPrefs.ini`, then
+     `<profile>/FalloutCustom.ini` — the profile's own copies, only with local settings on.
+     A later file wins a key in several, as the game reads them in that order (#4491).
   2. `<profile>/initweaks.ini` — MO2 rewrites this file from the enabled mods' INI tweaks in
      priority order plus the profile's own, and adds `[Archive] bInvalidateOlderFiles=1`
      [documented: MO2 `Profile::createTweakedIniFile`]. Its keys sit above the INIs'.

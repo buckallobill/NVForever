@@ -17,6 +17,8 @@ const COUNTER: u32 = 0x800;
 const WEAP: u32 = 0x810;
 const IMOD: u32 = 0x811;
 const IMOD2: u32 = 0x812;
+const IMOD_ALPHA: u32 = 0x813;
+const IMOD_BETA: u32 = 0x814;
 const AMMO_A: u32 = 0x820;
 const AMMO_B: u32 = 0x821;
 const AMMO_C: u32 = 0x822;
@@ -83,7 +85,13 @@ fn fixture() -> Fixture {
         WEAP,
         &[sub(b"EDID", z("Gun")), sub(b"DATA", vec![0; 15]), sub(b"NAM0", u32s(&[AMMO_LIST])), sub(b"WMI1", u32s(&[IMOD]))],
     );
-    let imods = [record(b"IMOD", 0, IMOD, &[sub(b"EDID", z("Scope"))]), record(b"IMOD", 0, IMOD2, &[sub(b"EDID", z("Silencer"))])].concat();
+    let imods = [
+        record(b"IMOD", 0, IMOD, &[sub(b"EDID", z("Scope"))]),
+        record(b"IMOD", 0, IMOD2, &[sub(b"EDID", z("Silencer"))]),
+        record(b"IMOD", 0, IMOD_ALPHA, &[sub(b"EDID", z("ModAlpha"))]),
+        record(b"IMOD", 0, IMOD_BETA, &[sub(b"EDID", z("ModBeta"))]),
+    ]
+    .concat();
     let ammo = |id: u32, edid: &str| record(b"AMMO", 0, id, &[sub(b"EDID", z(edid))]);
     let ammos = [ammo(AMMO_A, "RoundA"), ammo(AMMO_B, "RoundB"), ammo(AMMO_C, "RoundC")].concat();
     let flst = record(b"FLST", 0, AMMO_LIST, &[sub(b"EDID", z("GunAmmo")), sub(b"LNAM", u32s(&[AMMO_A])), sub(b"LNAM", u32s(&[AMMO_B])), sub(b"LNAM", u32s(&[AMMO_C]))]);
@@ -320,8 +328,11 @@ fn the_player_the_sights_and_the_rest() {
     // The degradation multiplier: fDamageToWeaponValue until set.
     let XVal::Num(d) = val(&mut g, "SetWeaponDegradationMult Gun") else { panic!() };
     assert!((d - 0.2).abs() < 1e-6, "{d}");
+    // The weapon's wear sees no script's value until one is set (#9157).
+    assert_eq!(g.pp_degradation_override(FormId(WEAP)), None);
     query(&mut g, "SetWeaponDegradationMult Gun 0.5");
     assert_eq!(val(&mut g, "SetWeaponDegradationMult Gun"), x(0.5));
+    assert_eq!(g.pp_degradation_override(FormId(WEAP)), Some(0.5));
     // EvaluateString [documented: its example].
     assert_eq!(val(&mut g, "EvaluateString \"IsFormValid Gun\""), x(1.0));
     assert_eq!(val(&mut g, "EvaluateString \"Counter > 3\""), x(0.0));
@@ -391,3 +402,83 @@ fn evaluate_string_is_bounded() {
     assert_eq!(val(&mut g, "EvaluateString \"Counter < 100000\""), x(0.0));
 }
 
+#[test]
+fn clean_room_devkit_loader() {
+    let f = fixture();
+    let mut g = game(&f);
+
+    // Empty root (no Devkit directory): vanilla state untouched.
+    let tmp = std::env::temp_dir().join(format!("nvf_pp_devkit_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let empty_root = tmp.join("vanilla_data");
+    std::fs::create_dir_all(&empty_root).unwrap();
+    assert_eq!(fnv_game::nvse_pp_devkit::load_devkit_from_roots(&[empty_root], &f.data, &mut g.pp), 0);
+    assert!(g.pp.slots.is_empty());
+    assert!(g.pp.slot_mods.is_empty());
+    assert!(g.pp.traits.is_empty());
+
+    // Populate a clean-room Data/Devkit tree with Pre-Processor/.trait and Mods/*.kit.
+    let mod_root = tmp.join("mod_data");
+    let pre = mod_root.join("Devkit").join("Pre-Processor");
+    let mods = mod_root.join("Devkit").join("Mods").join("TestKitMod");
+    std::fs::create_dir_all(&pre).unwrap();
+    std::fs::create_dir_all(&mods).unwrap();
+    std::fs::write(
+        pre.join("TestTraits.trait"),
+        "Type: 40\nTestPair: int int\nTestVec: *string float float float\n",
+    )
+    .unwrap();
+    std::fs::write(
+        mods.join("TestItem.kit"),
+        r#"
+// Clean-room Devkit test definitions
+Link: Gun {
+    Slot: "SlotA" {
+        Add: ModAlpha {
+            AttachedModel: "Meshes\Test\ModA.nif"
+        }
+    }
+    TestPair: 7 3
+    TestVec: "TestNode" 1 2.5 3.0
+    LinkedItem: ModBeta
+}
+"#,
+    )
+    .unwrap();
+
+    let count = fnv_game::nvse_pp_devkit::load_devkit_from_roots(&[mod_root], &f.data, &mut g.pp);
+    let _ = std::fs::remove_dir_all(&tmp);
+    assert_eq!(count, 2);
+
+    // Pre-processor schema recorded.
+    assert_eq!(g.pp.trait_schemas.get("testpair").map(Vec::as_slice), Some(&["int".to_string(), "int".to_string()][..]));
+
+    // Extended slot + compatible mod + attached model path wired.
+    // Defining a Devkit slot on the base form does NOT make HasExtendedMods return 1
+    // until an extended mod is actually attached (ext-pp.md §3).
+    assert!(g.pp.slots.contains("slota"));
+    assert_eq!(val(&mut g, "HasExtendedMods Gun"), x(0.0));
+    assert_eq!(query(&mut g, "array_var a\nlet a := GetAllModsInSlot Gun \"SlotA\"\nSetFunctionValue a[\"SlotA\"]"), XVal::Ref(IMOD_ALPHA));
+    assert_eq!(val(&mut g, "AttachMod Gun \"SlotA\" ModAlpha"), x(1.0));
+    assert_eq!(val(&mut g, "HasExtendedMods Gun"), x(1.0));
+    assert_eq!(val(&mut g, "GetAllAttachedWeaponMods Gun \"slota\""), XVal::Ref(IMOD_ALPHA));
+    let slot_entry = &g.pp.slot_mods[&FormId(WEAP)]["slota"].1[0];
+    assert_eq!(slot_entry.item_mod, FormId(IMOD_ALPHA));
+    assert_eq!(slot_entry.attached_model.as_deref(), Some("Meshes\\Test\\ModA.nif"));
+
+    // Form traits: numbers, strings, and resolved form refs.
+    assert_eq!(val(&mut g, "GetFormTrait 0 Gun \"TestPair\""), x(7.0));
+    assert_eq!(val(&mut g, "GetFormTrait 1 Gun \"TestPair\""), x(3.0));
+    assert_eq!(query(&mut g, "string_var t\nlet t := GetFormTrait 0 Gun \"TestVec\"\nSetFunctionValue t"), s("TestNode"));
+    assert_eq!(val(&mut g, "GetFormTrait 3 Gun \"TestVec\""), x(3.0));
+    assert_eq!(val(&mut g, "GetFormTrait 0 Gun \"LinkedItem\""), XVal::Ref(IMOD_BETA));
+    assert_eq!(val(&mut g, "HasFormTrait 0 Gun \"TestPair\""), x(1.0));
+    assert_eq!(val(&mut g, "HasFormTrait 9 Gun \"TestPair\""), x(0.0));
+    assert_eq!(val(&mut g, "GetFormTrait 0 Gun \"MissingTrait\""), x(0.0));
+
+    // Akimbo functions keep "no Devkit" behavior until a documented source is found (§7).
+    assert_eq!(val(&mut g, "IsAkimboForm Gun"), x(0.0));
+    assert_eq!(val(&mut g, "HasAkimboSet RoundA RoundB"), x(0.0));
+    assert_eq!(query(&mut g, "ref l\nref r\nGetAkimboWeaponsAlt Gun l r\nSetFunctionValue l"), XVal::Ref(0));
+    assert_eq!(query(&mut g, "ref l\nref r\nGetAkimboWeaponsAlt Gun l r\nSetFunctionValue r"), XVal::Ref(0));
+}

@@ -104,6 +104,48 @@ pub const BACK_OFF_WITHIN: f32 = 256.0;
 pub const BACK_OFF_SLACK: f32 = 64.0;
 /// One step back, game units [design].
 pub const BACK_OFF_STEP: f32 = 192.0;
+/// A fighter's cover is given up once the one it hides from comes nearer the middle of
+/// its edge than this, game units [design, #8979]. Such a target stands at the cover:
+/// the cover hides it from the fighter as much as the fighter from it, and the step back
+/// from a target this near ([`BACK_OFF_WITHIN`]) and the cover's post pulled the fighter
+/// in turn. Cook-Cook, hiding from the player 1,000 units off, had the player put 100
+/// units in front of him beyond his cover; sight was blocked at 130 units and he went
+/// between his cover and steps back, never firing, for 25 s (smoke `flamer-burns-player`).
+/// Less than [`COVER_MIN_TARGET`], so cover just taken is not given up at once.
+pub const COVER_LEAVE_NEAR: f32 = BACK_OFF_WITHIN;
+
+/// Why a fighter gives up the cover it has ([`cover_ends`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CoverEnd {
+    /// The one it hides from is no longer beyond its edge, or its target is out of its
+    /// weapon's reach from it.
+    NotBehind,
+    /// The one it hides from, or its target, stands at it ([`COVER_LEAVE_NEAR`]): with
+    /// more than one enemy, the target that walks up to cover taken from a distant
+    /// gunman ends it too.
+    AtCover,
+}
+
+/// Whether a fighter keeps its cover `cv`: `from_chest` where the one it hides from is,
+/// `tfeet` where its target stands, `max_range` how far from its target it may fight.
+pub fn cover_ends(cv: &Cover, from_chest: [f32; 3], tfeet: [f32; 3], max_range: f32) -> Option<CoverEnd> {
+    if !cv.edge.faces(from_chest) || flat(cv.edge.mid, tfeet) > max_range {
+        Some(CoverEnd::NotBehind)
+    } else if flat(cv.edge.mid, from_chest).min(flat(cv.edge.mid, tfeet)) < COVER_LEAVE_NEAR {
+        Some(CoverEnd::AtCover)
+    } else {
+        None
+    }
+}
+
+/// Whether a gunman with its target `near` ([`back_off_band`]) steps back from it: only
+/// while it `sees` it [design, #8979]. The step back is to fire from a better distance
+/// ("backtracking in order to go backwards" while it fires); from a target it does not
+/// see it walks straight back with whatever hides the target still between them, and
+/// never closes in to see it again (a post comes before closing in, `fnv_ai::alert`).
+pub fn steps_back(near: bool, sees: bool) -> bool {
+    near && sees
+}
 
 /// Where a gunman steps back from its target and how far it goes on: (within, until),
 /// flat distances [design, #2351]. `clearance`: its blast's ([`npc_combat::GunReach::clearance`],
@@ -402,7 +444,7 @@ pub struct Room {
 }
 
 pub fn room(phys: &mut PhysState, at: [f32; 3]) -> Room {
-    let mut filter = fnv_phys::Filter { exclude_layers: fnv_phys::layers::character_ignores().union(fnv_phys::layers::actor_volumes()), ..Default::default() };
+    let mut filter = fnv_phys::Filter { exclude_layers: fnv_phys::layers::object_ignores().union(fnv_phys::layers::actor_volumes()), ..Default::default() };
     filter.exclude.extend(phys.npcs.values().map(|n| n.ch.key()));
     let mut nearest = ROOM_REACH;
     let mut way = [0.0f32; 2];
@@ -540,6 +582,65 @@ pub fn find_cover(nav: &NavGraph, mut phys: Option<&mut PhysState>, space: Space
         }
     }
     low
+}
+
+/// A fighter whose target is out of its reach (docs/design/combat-ai.md §24, #5260) looks
+/// for a hiding place this far at most, game units [design: as far as it runs to cover].
+pub const HIDE_RADIUS: f32 = COVER_MAX_RUN;
+/// Hiding from a target out of reach, it moves on once its target has had a line of fire
+/// on it there this long, seconds [design: a glimpse is no line of fire].
+pub const HIDE_SEEN_FOR: f32 = 1.0;
+/// It looks again whether its target sees it there this often, seconds [design: rays are
+/// not free].
+pub const HIDE_LOOK_EVERY: f32 = 0.25;
+/// It moves on at most this often, seconds [design: a fighter hit on its way does not
+/// turn about at every hit].
+pub const HIDE_MOVE_GAP: f32 = 2.0;
+/// With nowhere to hide it moves this far away from its target, game units [design: out
+/// of a thrown weapon's or a pistol's reach, and out of sight behind the ground's lie].
+pub const WITHDRAW_STEP: f32 = 1024.0;
+
+/// A hiding place from a target out of reach (docs/design/combat-ai.md §24) for a fighter
+/// at `feet`, its target's eyes at `from` [design]: behind a navmesh cover edge within
+/// `radius` that faces the target, nearest first, not within [`TAKEN_RADIUS`] of a place
+/// in `avoid` (others' posts, places given up). `place` turns the place wanted behind the
+/// edge (and the way in from it) into the spot, if it has room there and the target has
+/// no line of fire on it (`spot_with_room`, `detection::clear_sight` in the game). Unlike
+/// a gunman's cover ([`find_cover`]) it needs no peek point and no distance from the
+/// target: it is there not to be shot.
+pub fn find_hide(nav: &NavGraph, space: Space, feet: [f32; 3], from: [f32; 3], radius: f32, avoid: &[[f32; 3]], mut place: impl FnMut([f32; 3], [f32; 2]) -> Option<[f32; 3]>) -> Option<[f32; 3]> {
+    let mut edges: Vec<CoverEdge> = nav.cover_edges_near(space, feet, radius).into_iter().filter(|e| e.faces(from)).collect();
+    edges.sort_by(|a, b| flat(a.mid, feet).total_cmp(&flat(b.mid, feet)));
+    for e in edges.into_iter().take(COVER_CANDIDATES * 2) {
+        let want = e.behind(COVER_STANDOFF);
+        if avoid.iter().any(|t| flat(*t, want) < TAKEN_RADIUS) {
+            continue;
+        }
+        let Some(spot) = place(want, [-e.out[0], -e.out[1]]) else { continue };
+        if avoid.iter().any(|t| flat(*t, spot) < TAKEN_RADIUS) {
+            continue;
+        }
+        return Some(spot);
+    }
+    None
+}
+
+/// With nowhere to hide from a target at `from` out of its reach, where a fighter at `feet`
+/// goes (docs/design/combat-ai.md §24) [design]: `step` units straight away from it,
+/// turning up to 90° either way where the navmesh does not go on, on the navmesh and
+/// farther from the target than it is (as a flight's last try, `fnv_ai::alert`), not
+/// within [`TAKEN_RADIUS`] of a place in `avoid` (others' posts, places given up, as
+/// [`find_hide`]): a place the AI found no way to is not taken again (#8764).
+pub fn withdraw_point(nav: &NavGraph, space: Space, feet: [f32; 3], from: [f32; 3], step: f32, avoid: &[[f32; 3]]) -> Option<[f32; 3]> {
+    let (dx, dy) = (feet[0] - from[0], feet[1] - from[1]);
+    let base = if dx.hypot(dy) > 1.0 { dy.atan2(dx) } else { 0.0 };
+    let now = flat(feet, from);
+    [0.0f32, 30.0, -30.0, 60.0, -60.0, 90.0, -90.0].into_iter().find_map(|turn| {
+        let h = base + turn.to_radians();
+        let want = [feet[0] + step * h.cos(), feet[1] + step * h.sin(), feet[2]];
+        let (_, p) = nav.nearest(space, want, 512.0)?;
+        (flat(p, from) > now + step * 0.25 && flat(p, feet) > AT_POST && !avoid.iter().any(|t| flat(*t, p) < TAKEN_RADIUS)).then_some(p)
+    })
 }
 
 /// A bound for a melee fighter at `feet` closing on a gunman whose eyes are at `eyes`
@@ -809,6 +910,143 @@ mod tests {
     fn cover_at(behind: [f32; 3]) -> Cover {
         let edge = CoverEdge { tri: 0, a: behind, b: behind, mid: behind, out: [1.0, 0.0] };
         Cover { behind, peek: behind, edge, phase: Phase::Going, low: false, from: 1, room: [0.0, 0.0] }
+    }
+
+    const W: Space = Space::World(0x3C);
+
+    /// A flat navmesh of 10 × 10 squares of 100 units from the origin, each two triangles,
+    /// with a rock (a hole) at square (5, 5), from (500, 500) to (600, 600); the triangles
+    /// round it are listed as cover.
+    fn rock_nav() -> NavGraph {
+        use fnv_nav::record::{NavMeshRecord, Triangle};
+        let n = 10usize;
+        let vid = |i: usize, j: usize| (j * (n + 1) + i) as u16;
+        let mut vertices = Vec::new();
+        for j in 0..=n {
+            for i in 0..=n {
+                vertices.push([i as f32 * 100.0, j as f32 * 100.0, 0.0]);
+            }
+        }
+        let hole = (5usize, 5usize);
+        let mut index = std::collections::HashMap::new();
+        for j in 0..n {
+            for i in 0..n {
+                if (i, j) != hole {
+                    for h in 0..2 {
+                        let k = index.len() as i16;
+                        index.insert((i, j, h), k);
+                    }
+                }
+            }
+        }
+        let at = |i: isize, j: isize, h: usize| -> i16 { if i < 0 || j < 0 { -1 } else { index.get(&(i as usize, j as usize, h)).copied().unwrap_or(-1) } };
+        let mut triangles = vec![Triangle { v: [0; 3], edges: [-1; 3], flags: 0, cover: 0 }; index.len()];
+        for (&(i, j, h), &k) in &index {
+            let (a, b, c, d) = (vid(i, j), vid(i + 1, j), vid(i + 1, j + 1), vid(i, j + 1));
+            let (ii, jj) = (i as isize, j as isize);
+            triangles[k as usize] = if h == 0 {
+                Triangle { v: [a, b, c], edges: [at(ii, jj - 1, 1), at(ii + 1, jj, 1), at(ii, jj, 1)], flags: 0, cover: 1 }
+            } else {
+                Triangle { v: [a, c, d], edges: [at(ii, jj, 0), at(ii, jj + 1, 0), at(ii - 1, jj, 0)], flags: 0, cover: 1 }
+            };
+        }
+        let cover_triangles = index.iter().filter(|((i, j, _), _)| (4..=6).contains(i) && (4..=6).contains(j)).map(|(_, &k)| k as u16).collect();
+        let m = NavMeshRecord { form_id: 0x10, vertices, triangles, cover_triangles, ..Default::default() };
+        NavGraph::assemble(&[(&m, Some(0), Some(W))])
+    }
+
+    /// Out of reach (combat-ai.md §24, #5260): it hides behind the rock from its target,
+    /// nearest first, never at a place given up or taken, and only where the target has
+    /// no line of fire on it.
+    #[test]
+    fn a_fighter_out_of_reach_hides_behind_cover_from_its_target() {
+        let nav = rock_nav();
+        // The target north of the rock, the fighter south of it.
+        let target = [550.0, 950.0, 60.0];
+        let feet = [550.0, 250.0, 0.0];
+        let all = |want: [f32; 3], _: [f32; 2]| Some(want);
+        let spot = find_hide(&nav, W, feet, target, HIDE_RADIUS, &[], all).expect("the rock");
+        // Behind its south side, the rock between it and the target.
+        assert!((spot[0] - 550.0).abs() < 1e-3 && (spot[1] - (500.0 - COVER_STANDOFF)).abs() < 1e-3, "{spot:?}");
+        // That place given up (it was hit there): another side of the rock that hides it.
+        let next = find_hide(&nav, W, feet, target, HIDE_RADIUS, &[spot], all).expect("another side");
+        assert!(flat(next, spot) >= TAKEN_RADIUS, "{next:?}");
+        assert!(next[1] < 600.0, "not the side facing the target: {next:?}");
+        // A target south of it, between it and the rock's south side: the north side.
+        let south = find_hide(&nav, W, [550.0, 950.0, 0.0], [550.0, 100.0, 60.0], HIDE_RADIUS, &[], all).expect("the north side");
+        assert!((south[1] - (600.0 + COVER_STANDOFF)).abs() < 1e-3, "{south:?}");
+        // Where the target would see it (the collision world's say), nowhere.
+        assert_eq!(find_hide(&nav, W, feet, target, HIDE_RADIUS, &[], |_, _| None), None);
+        // Too far to run to.
+        assert_eq!(find_hide(&nav, W, [50.0, 50.0, 0.0], target, 200.0, &[], all), None);
+    }
+
+    /// Nowhere to hide: it goes away from its target, on the navmesh, turning where the
+    /// navmesh ends.
+    #[test]
+    fn a_fighter_with_nowhere_to_hide_moves_away_from_its_target() {
+        let nav = rock_nav();
+        let target = [550.0, 950.0, 60.0];
+        let feet = [250.0, 450.0, 0.0];
+        let p = withdraw_point(&nav, W, feet, target, 400.0, &[]).expect("away");
+        assert!(flat(p, target) > flat(feet, target) + 100.0, "{p:?}");
+        assert!(nav.nearest(W, p, 1.0).is_some(), "on the navmesh: {p:?}");
+        // Against the navmesh's south edge: straight on is off it, so it turns.
+        let edge = [550.0, 20.0, 0.0];
+        let q = withdraw_point(&nav, W, edge, [550.0, 400.0, 60.0], 400.0, &[]).expect("turned");
+        assert!(flat(q, [550.0, 400.0, 0.0]) > flat(edge, [550.0, 400.0, 0.0]), "{q:?}");
+        assert!((q[0] - edge[0]).abs() > 100.0, "sideways: {q:?}");
+        // On the far side already, nothing farther: none.
+        assert_eq!(withdraw_point(&nav, W, [990.0, 10.0, 0.0], [10.0, 990.0, 60.0], 400.0, &[]), None);
+        // A place given up (no way there) is not taken again: it turns to another, and
+        // with every way given up there is none (#8764).
+        let mut avoid = vec![p];
+        let r = withdraw_point(&nav, W, feet, target, 400.0, &avoid).expect("another way");
+        assert!(flat(r, p) >= TAKEN_RADIUS, "{r:?} {p:?}");
+        assert!(flat(r, target) > flat(feet, target) + 100.0, "{r:?}");
+        while let Some(next) = withdraw_point(&nav, W, feet, target, 400.0, &avoid) {
+            assert!(avoid.iter().all(|a| flat(*a, next) >= TAKEN_RADIUS), "{next:?}");
+            avoid.push(next);
+            assert!(avoid.len() <= 7, "at most one place a turn: {avoid:?}");
+        }
+    }
+
+    /// #8979 (smoke `flamer-burns-player`): a gunman hiding from a far target behind a
+    /// wall has that target put 120 units in front of it, beyond the wall, on the line it
+    /// came from (as the test aid FACE does). Sight is not stale or blocked by its own
+    /// body: the wall it hides behind blocks it, at that distance too, and a step straight
+    /// back keeps the wall between. So the cover ends (the target is at it), and a target
+    /// it does not see is no reason to step back.
+    #[test]
+    fn a_target_put_at_the_fighters_cover_ends_it_and_no_blind_step_back() {
+        let nav = rock_nav();
+        // A wall 20 units thick along the rock's south side, 200 high.
+        let mut phys = wall([550.0, 510.0, 100.0], [60.0, 10.0, 100.0]);
+        let eye = 112.0;
+        let feet = [550.0, 250.0, 0.0];
+        let far = Threat { actor: 7, chest: [550.0, 1500.0, 90.0] };
+        let cv = find_cover(&nav, Some(&mut phys), W, feet, far, far.chest, eye, COVER_SEARCH_DEFAULT, 2000.0, &[], false).expect("the wall hides it");
+        assert!((cv.behind[1] - (500.0 - COVER_STANDOFF)).abs() < 1e-3, "behind the south side: {cv:?}");
+        assert_eq!(cover_ends(&cv, far.chest, [550.0, 1500.0, 0.0], 2000.0), None, "kept against the far target");
+        let eyes = [cv.behind[0], cv.behind[1], cv.behind[2] + eye];
+        // The target put 120 units in front of it, beyond the wall.
+        let tfeet = [cv.behind[0], cv.behind[1] + 120.0, 0.0];
+        let tchest = [tfeet[0], tfeet[1], 90.0];
+        assert!(!crate::detection::clear_sight(Some(&mut phys), eyes, tchest), "the cover's wall blocks the near target");
+        // Before #8979 the edge still faced it and was in reach: the cover was kept.
+        assert!(cv.edge.faces(tchest) && flat(cv.edge.mid, tfeet) <= 2000.0);
+        assert_eq!(cover_ends(&cv, tchest, tfeet, 2000.0), Some(CoverEnd::AtCover));
+        // Gone round the edge, it is no longer behind it.
+        assert_eq!(cover_ends(&cv, [550.0, 300.0, 90.0], [550.0, 300.0, 0.0], 2000.0), Some(CoverEnd::NotBehind));
+        // A step straight back from it leaves the wall between them: no step back blind.
+        let back = back_off(cv.behind, tfeet, BACK_OFF_STEP);
+        assert!(!crate::detection::clear_sight(Some(&mut phys), [back[0], back[1], back[2] + eye], tchest));
+        assert!(!steps_back(true, false) && steps_back(true, true) && !steps_back(false, true));
+        // Cover taken from a distant gunman ends as well when its target, another, stands
+        // at it.
+        assert_eq!(cover_ends(&cv, far.chest, tfeet, 2000.0), Some(CoverEnd::AtCover));
+        // Cover just taken (at least COVER_MIN_TARGET from its target) is not given up.
+        const { assert!(COVER_LEAVE_NEAR < COVER_MIN_TARGET) };
     }
 
     #[test]

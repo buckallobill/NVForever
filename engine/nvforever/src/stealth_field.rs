@@ -19,10 +19,18 @@
 //! The Pip-Boy's screen and its glare are the one exception: while the menus are on it
 //! (`pipboy_arm.rs`) they are drawn plain, so the menus can be read and used; the rest of
 //! the arm and the Pip-Boy stay see-through, and both refract again once the Pip-Boy is
-//! down (owner, 2026-10-23) [design].
+//! down (owner, 2026-10-23) [design]. The tab buttons' glows (`StatsGlow`, `ItemsGlow`,
+//! `DataGlow`: `PipBoyPart::Glow`) go with them: while the menus are on the screen they
+//! are drawn plain, so the lit button of the current page keeps its glow, and they refract
+//! again once the Pip-Boy is down (#7151, a player report) [design]. The screen and glare
+//! get their own materials back from `pipboy_arm.rs`, which swaps them for the menus'; the
+//! glows, which nothing else swaps, get theirs back here.
 //!
 //! Log lines: `stealth field: on (Chameleon 75): <n> meshes see-through (refracting,
-//! strength 0.030)` and `stealth field: off`.
+//! strength 0.030)`, `stealth field: <n> Pip-Boy button glows drawn plain while the menus
+//! are up` and `stealth field: off`; for an NPC, `stealth field: <name> <ref> on
+//! (Chameleon 95: from <magic item> <id> (<effect>, ability) 95)`, naming each source
+//! ([`chameleon_sources`], #9140).
 
 use crate::limbs::ActorRig;
 use crate::pipboy_arm::PipBoyPart;
@@ -54,7 +62,7 @@ const BLEND_CUT: f32 = 0.5;
 #[derive(Resource, Default)]
 pub struct StealthField {
     pub on: bool,
-    originals: HashMap<Entity, Handle<NifMaterial>>,
+    originals: HashMap<Entity, (Handle<NifMaterial>, Handle<NifMaterial>)>,
 }
 
 pub struct StealthFieldPlugin;
@@ -71,19 +79,47 @@ impl Plugin for StealthFieldPlugin {
 }
 
 impl StealthField {
+    pub(crate) fn wrap(&mut self, e: Entity, handle: &mut Handle<NifMaterial>, materials: &mut Assets<NifMaterial>) -> bool {
+        let Some(copy) = materials.get(&*handle).map(see_through) else { return false };
+        let copy = materials.add(copy);
+        self.originals.insert(e, (std::mem::replace(handle, copy.clone()), copy));
+        true
+    }
+
     /// Give `e` its own material back and stop making it see-through: the material it
     /// had before the field, or `None` when the field had not touched it. The
     /// see-through copy is dropped.
     pub fn take_original(&mut self, e: Entity, current: &Handle<NifMaterial>, materials: &mut Assets<NifMaterial>) -> Option<Handle<NifMaterial>> {
-        let original = self.originals.remove(&e)?;
-        materials.remove(current);
-        Some(original)
+        let (original, copy) = self.originals.remove(&e)?;
+        materials.remove(&copy);
+        (copy == *current).then_some(original)
+    }
+
+    /// If the field wraps this projection, keep its restore target live when the
+    /// projection retires. A foreign swap is never treated as our field copy.
+    pub(crate) fn projection_wrapped(&self, e: Entity, current: &Handle<NifMaterial>, projected: &Handle<NifMaterial>) -> bool {
+        self.originals.get(&e).is_some_and(|(original, copy)| original == projected && copy == current)
+    }
+
+    pub(crate) fn underlying(&self, e: Entity, current: &Handle<NifMaterial>) -> Option<Handle<NifMaterial>> {
+        self.originals.get(&e).filter(|(_, copy)| copy == current).map(|(source, _)| source.clone())
+    }
+
+    pub(crate) fn replace_source(&mut self, e: Entity, expected: &Handle<NifMaterial>, source: &Handle<NifMaterial>, materials: &mut Assets<NifMaterial>) {
+        if let Some((original, copy)) = self.originals.get_mut(&e) {
+            if original == expected {
+                if let Some(replacement) = materials.get(source).map(see_through) {
+                    if let Some(mut field_copy) = materials.get_mut(&*copy) { *field_copy = replacement; }
+                }
+                *original = source.clone();
+            }
+        }
     }
 
     /// As the field does when it makes `e` see-through, for a test of what takes it back.
     #[cfg(test)]
-    pub(crate) fn keep_original(&mut self, e: Entity, original: Handle<NifMaterial>) {
-        self.originals.insert(e, original);
+    pub(crate) fn keep_original(&mut self, e: Entity, original: Handle<NifMaterial>, copy: Handle<NifMaterial>) {
+        self.originals.insert(e, (original, copy));
     }
 }
 
@@ -115,32 +151,69 @@ pub(crate) fn apply(
     // The player's tweak drops the shimmer while the Pip-Boy is up [design: docs/design/tweaks.md].
     let in_pipboy = pip_screen.as_ref().is_some_and(|s| s.on_model) && script.as_ref().and_then(|s| s.rt.as_ref()).is_some_and(|rt| rt.game.tweaks.no_stealth_shimmer_in_pipboy);
     let want = chameleon >= 1.0 && !in_pipboy;
+    let menus_on_screen = pip_screen.is_some_and(|s| s.on_model);
+    wear((chameleon, want, menus_on_screen), &body.roots(), &parts, &mut field, &children, &mut meshes, &mut materials);
+}
+
+/// Whether a Pip-Boy part stays plain under the field: the screen, the glare and the tab
+/// buttons' glows, while the menus are on the screen (owner 2026-10-23; #7151) [design].
+fn kept_plain(part: Option<&PipBoyPart>, menus_on_screen: bool) -> bool {
+    menus_on_screen && matches!(part, Some(PipBoyPart::Screen | PipBoyPart::Glare | PipBoyPart::Glow(_)))
+}
+
+/// The field on the player's meshes under `roots` for this frame: `chameleon` the
+/// player's Chameleon, `want` whether the field is on, `menus_on_screen` whether the
+/// Pip-Boy's menus are on its screen.
+fn wear(
+    (chameleon, want, menus_on_screen): (f64, bool, bool),
+    roots: &[Entity],
+    parts: &Query<&PipBoyPart>,
+    field: &mut StealthField,
+    children: &Query<&Children>,
+    meshes: &mut Query<&mut MeshMaterial3d<NifMaterial>>,
+    materials: &mut Assets<NifMaterial>,
+) {
     if want {
         // Every frame: a weapon drawn or an outfit changed brings new meshes.
         let mut fresh = 0;
-        let menus_on_screen = pip_screen.is_some_and(|s| s.on_model);
-        for root in body.roots() {
+        let mut glows_back = 0;
+        for &root in roots {
             for e in children.iter_descendants(root) {
-                if field.originals.contains_key(&e) || (menus_on_screen && matches!(parts.get(e), Ok(PipBoyPart::Screen | PipBoyPart::Glare))) {
+                let part = parts.get(e).ok();
+                if kept_plain(part, menus_on_screen) {
+                    // A glow made see-through before the Pip-Boy came up gets its own
+                    // material back here; the screen and glare get theirs in pipboy_arm.rs.
+                    if matches!(part, Some(PipBoyPart::Glow(_))) {
+                        if let Ok(mut handle) = meshes.get_mut(e) {
+                            let current = handle.0.clone();
+                            if let Some(original) = field.take_original(e, &current, materials) {
+                                handle.0 = original;
+                                glows_back += 1;
+                            }
+                        }
+                    }
+                    continue;
+                }
+                if field.originals.contains_key(&e) {
                     continue;
                 }
                 let Ok(mut handle) = meshes.get_mut(e) else { continue };
-                let Some(copy) = materials.get(&handle.0).map(see_through) else { continue };
-                let copy = materials.add(copy);
-                field.originals.insert(e, std::mem::replace(&mut handle.0, copy));
-                fresh += 1;
+                if field.wrap(e, &mut handle.0, &mut *materials) { fresh += 1; }
             }
         }
         if !field.on {
             info!("stealth field: on (Chameleon {chameleon:.0}): {fresh} meshes see-through (refracting, strength {STRENGTH:.3})");
             field.on = true;
         }
+        if glows_back > 0 {
+            info!("stealth field: {glows_back} Pip-Boy button glows drawn plain while the menus are up");
+        }
     } else if field.on {
-        for (e, original) in field.originals.drain() {
+        for (e, (original, copy)) in field.originals.drain() {
             if let Ok(mut handle) = meshes.get_mut(e) {
-                materials.remove(&handle.0);
-                handle.0 = original;
+                if handle.0 == copy { handle.0 = original; }
             }
+            materials.remove(&copy);
         }
         field.on = false;
         info!("stealth field: off");
@@ -168,6 +241,8 @@ struct ActorTarget {
     name: String,
     chameleon: f64,
     dead: bool,
+    /// Where its Chameleon comes from, for the log ([`chameleon_sources`]); empty without.
+    from: String,
 }
 
 #[derive(SystemParam)]
@@ -200,6 +275,47 @@ impl ActorDrawing<'_, '_> {
     }
 
     fn sync(&mut self, targets: impl IntoIterator<Item = ActorTarget>) {
+        // Fast path: when no actor currently has an active stealth field, check whether
+        // any target requests one before scanning world-wide Changed<Children/ChildOf/Material>
+        // queries or walking ancestor chains [design, #2557].
+        if self.fields.0.is_empty() {
+            let mut active_targets: Vec<ActorTarget> = Vec::new();
+            for target in targets {
+                if !target.dead && target.chameleon >= 1.0 {
+                    active_targets.push(target);
+                }
+            }
+            if active_targets.is_empty() {
+                // Drain removed-children events so they do not accumulate across idle frames.
+                for _ in self.removed_children.read() {}
+                return;
+            }
+            // Fall through with only the actors requesting a fresh stealth field; no existing
+            // fields need dirty-ancestor tracking yet.
+            for _ in self.removed_children.read() {}
+            for target in active_targets {
+                let ActorTarget { root, reference, name, chameleon, from, .. } = target;
+                let mut field = ActorField { reference, name, originals: HashMap::new(), pending: false };
+                let descendants: HashSet<_> = std::iter::once(root).chain(self.children.iter_descendants(root)).collect();
+                for e in descendants {
+                    let mut meshes = self.meshes.p1();
+                    let Ok(mut current) = meshes.get_mut(e) else {
+                        continue;
+                    };
+                    let Some(copy) = self.materials.get(&current.0).map(see_through) else {
+                        field.pending = true;
+                        continue;
+                    };
+                    let copy = self.materials.add(copy);
+                    let original = std::mem::replace(&mut current.0, copy.clone());
+                    self.commands.entity(e).insert(MaterialOverride { source: original.clone(), copy: copy.clone() });
+                    field.originals.insert(e, (original, copy));
+                }
+                info!("stealth field: {} 0x{reference:08X} on (Chameleon {chameleon:.0}{from})", field.name);
+                self.fields.0.insert(root, field);
+            }
+            return;
+        }
         // [design, #2557] Hierarchy edits and new/replaced material handles dirty only
         // their ancestors. Idle actors never walk descendants or access materials.
         let mut dirty = HashSet::new();
@@ -243,7 +359,7 @@ impl ActorDrawing<'_, '_> {
             }
         }
         for target in targets {
-            let ActorTarget { root, reference, name, chameleon, dead } = target;
+            let ActorTarget { root, reference, name, chameleon, dead, from } = target;
             let want = !dead && chameleon >= 1.0;
             if !want {
                 if let Some(field) = self.fields.0.remove(&root) {
@@ -295,7 +411,7 @@ impl ActorDrawing<'_, '_> {
                 field.originals.insert(e, (original, copy));
             }
             if fresh {
-                info!("stealth field: {} 0x{reference:08X} on (Chameleon {chameleon:.0})", field.name);
+                info!("stealth field: {} 0x{reference:08X} on (Chameleon {chameleon:.0}{from})", field.name);
             }
             self.fields.0.insert(root, field);
         }
@@ -308,14 +424,44 @@ fn apply_actors(script: Option<Res<ScriptState>>, actors: Query<(Entity, &ActorR
     let game = script.as_ref().and_then(|s| s.rt.as_ref()).map(|rt| &rt.game);
     drawing.sync(actors.iter().filter(|(_, rig)| rig.reference != FormId::PLAYER_REF.0).map(|(root, rig)| {
         let reference = FormId(rig.reference);
-        ActorTarget {
-            root,
-            reference: rig.reference,
-            name: game.map_or_else(|| format!("0x{:08X}", rig.base), |g| g.data.name(FormId(rig.base))),
-            chameleon: game.map_or(0.0, |g| fnv_game::functions::actor_value_temporary(g, reference, CHAMELEON)),
-            dead: game.is_some_and(|g| g.is_dead(reference)),
-        }
+        let dead = game.is_some_and(|g| g.is_dead(reference));
+        let chameleon = if dead { 0.0 } else { game.map_or(0.0, |g| fnv_game::functions::actor_value_temporary(g, reference, CHAMELEON)) };
+        let (name, from) = if !dead && chameleon >= 1.0 {
+            let name = game.map_or_else(|| format!("0x{:08X}", rig.base), |g| g.data.name(FormId(rig.base)));
+            (name, game.map(|g| chameleon_sources(g, reference, chameleon)).unwrap_or_default())
+        } else {
+            (String::new(), String::new())
+        };
+        ActorTarget { root, reference: rig.reference, name, chameleon, dead, from }
     }));
+}
+
+/// Where `actor`'s Chameleon (`total`, its temporary modifier) comes from, for the log
+/// line of its stealth field (#9140: a player saw ordinary super mutants cloaked, and
+/// nothing said why): `: from <magic item> 0x… (<base effect>[, ability][, worn …]) <n>,
+/// …`, each active effect that raises it, and what is left over (a script's ModAV, a
+/// codemod) as `<n> from elsewhere`.
+fn chameleon_sources(g: &fnv_game::Game, actor: FormId, total: f64) -> String {
+    let mut parts = Vec::new();
+    let mut from_effects = 0.0;
+    for e in g.effects.iter().filter(|e| e.target == actor && !e.inactive) {
+        let Some(c) = e.change.as_ref().filter(|c| c.code == CHAMELEON && c.applied != 0.0) else { continue };
+        from_effects += c.applied;
+        let how = match (e.permanent, e.worn) {
+            (_, Some(item)) => format!(", worn {} {item}", g.data.name(item)),
+            (true, None) => ", ability".to_string(),
+            (false, None) => String::new(),
+        };
+        parts.push(format!("{} {} ({}{how}) {:.0}", g.data.name(e.source), e.source, g.data.name(e.effect), c.applied));
+    }
+    let rest = total - from_effects;
+    if rest.abs() >= 0.5 {
+        parts.push(format!("{rest:.0} from elsewhere (a script's ModAV or a codemod)"));
+    }
+    if parts.is_empty() {
+        return String::new();
+    }
+    format!(": from {}", parts.join(", "))
 }
 
 #[cfg(test)]
@@ -367,7 +513,7 @@ mod tests {
     fn actor(app: &mut App, chameleon: f64) -> Entity {
         let root = app.world_mut().spawn_empty().id();
         let reference = 0xFF000000 + app.world().resource::<Targets>().0.len() as u32;
-        app.world_mut().resource_mut::<Targets>().0.push(ActorTarget { root, reference, name: "TestActor".into(), chameleon, dead: false });
+        app.world_mut().resource_mut::<Targets>().0.push(ActorTarget { root, reference, name: "TestActor".into(), chameleon, dead: false, from: String::new() });
         root
     }
 
@@ -657,8 +803,8 @@ mod tests {
             let old_cloak = worn(&app, body);
             app.world_mut().resource_mut::<Alphas>().0.insert(FormId(reference), 0.5);
             app.update();
-            let faded = app.world().get::<crate::effect_shaders::Faded>(body).unwrap();
-            assert_eq!(faded.original, original);
+            let faded = app.world().get::<nvf_play::fade::Fading>(body).unwrap();
+            assert_eq!(faded.original(), &original);
             let plain = app.world().get::<MaterialOverride>(body).unwrap().source.clone();
             let materials = app.world().resource::<Assets<NifMaterial>>();
             assert!(!materials.contains(old_cloak.id()));
@@ -686,7 +832,7 @@ mod tests {
                 assert_eq!(worn(&app, body), original);
                 assert!(!refracts(&app, body));
                 assert_eq!(app.world().resource::<Assets<NifMaterial>>().get(&original).unwrap().base.base_color.alpha(), 1.0);
-                assert!(app.world().get::<crate::effect_shaders::Faded>(body).is_none());
+                assert!(app.world().get::<nvf_play::fade::Fading>(body).is_none());
                 app.update();
             }
         }
@@ -927,5 +1073,94 @@ mod tests {
         assert!((c.extension.alpha_cut - 0.4).abs() < 1e-6);
         let hair = nvf_assets::nif_material::nif_material(StandardMaterial { alpha_mode: AlphaMode::Blend, ..default() });
         assert!((see_through(&hair).extension.alpha_cut - BLEND_CUT).abs() < 1e-6);
+    }
+
+    #[test]
+    fn idle_fast_path_skips_writes_and_transitions_cleanly_on_chameleon_activation() {
+        let mut app = app();
+        let a = actor(&mut app, 0.0);
+        let (body, original) = mesh(&mut app, a);
+        app.update();
+        assert!(app.world().resource::<ActorFields>().0.is_empty());
+        assert_eq!(worn(&app, body), original);
+        // Second idle frame must perform zero material writes.
+        app.update();
+        assert_eq!(app.world().resource::<Writes>().0, 0);
+        // Enabling Chameleon from the idle fast path cloaks the actor and records originals.
+        app.world_mut().resource_mut::<Targets>().0[0].chameleon = 80.0;
+        app.update();
+        assert_eq!(app.world().resource::<ActorFields>().0.len(), 1);
+        assert_ne!(worn(&app, body), original);
+        // Turning Chameleon back off restores original material and returns to idle state.
+        app.world_mut().resource_mut::<Targets>().0[0].chameleon = 0.0;
+        app.update();
+        assert!(app.world().resource::<ActorFields>().0.is_empty());
+        assert_eq!(worn(&app, body), original);
+    }
+
+    /// The player's field this frame, for [`player_app`]: (Chameleon, menus on the
+    /// screen) and the body's root.
+    #[derive(Resource)]
+    struct PlayerNow(f64, bool, Entity);
+
+    fn player_app() -> (App, Entity) {
+        let mut app = App::new();
+        let root = app.world_mut().spawn_empty().id();
+        app.init_resource::<StealthField>().init_resource::<Assets<NifMaterial>>().insert_resource(PlayerNow(0.0, false, root)).add_systems(
+            Update,
+            |now: Res<PlayerNow>, parts: Query<&PipBoyPart>, mut field: ResMut<StealthField>, children: Query<&Children>, mut meshes: Query<&mut MeshMaterial3d<NifMaterial>>, mut materials: ResMut<Assets<NifMaterial>>| {
+                wear((now.0, now.0 >= 1.0, now.1), &[now.2], &parts, &mut field, &children, &mut meshes, &mut materials);
+            },
+        );
+        (app, root)
+    }
+
+    /// #7151: the tab buttons' glows, made see-through with the arm while the Pip-Boy is
+    /// down, are drawn plain while the menus are on the screen and refract again once it
+    /// is down; the rest of the arm refracts throughout.
+    #[test]
+    fn pipboy_button_glows_are_drawn_plain_while_the_menus_are_up() {
+        use nvf_play::pipboy::Page;
+        let (mut app, root) = player_app();
+        let (arm, _) = mesh(&mut app, root);
+        let (glow, glow_original) = mesh(&mut app, root);
+        let (other_glow, other_original) = mesh(&mut app, root);
+        app.world_mut().entity_mut(glow).insert(PipBoyPart::Glow(Page::Items));
+        app.world_mut().entity_mut(other_glow).insert(PipBoyPart::Glow(Page::Data));
+        // A Stealth Boy with the Pip-Boy down: everything refracts.
+        app.world_mut().resource_mut::<PlayerNow>().0 = 75.0;
+        app.update();
+        assert!(refracts(&app, arm) && refracts(&app, glow) && refracts(&app, other_glow));
+        let copy = worn(&app, glow);
+        // The Pip-Boy up: the glows wear their own materials, the copies are dropped.
+        app.world_mut().resource_mut::<PlayerNow>().1 = true;
+        app.update();
+        assert_eq!(worn(&app, glow), glow_original);
+        assert_eq!(worn(&app, other_glow), other_original);
+        assert!(!app.world().resource::<Assets<NifMaterial>>().contains(copy.id()));
+        assert!(refracts(&app, arm));
+        // And stay plain while it is up.
+        app.update();
+        assert_eq!(worn(&app, glow), glow_original);
+        // The Pip-Boy down: they refract again.
+        app.world_mut().resource_mut::<PlayerNow>().1 = false;
+        app.update();
+        assert!(refracts(&app, glow) && refracts(&app, other_glow));
+        // The field off: every mesh has its own material back.
+        app.world_mut().resource_mut::<PlayerNow>().0 = 0.0;
+        app.update();
+        assert_eq!(worn(&app, glow), glow_original);
+        assert!(!refracts(&app, arm));
+    }
+
+    #[test]
+    fn only_the_screen_glare_and_glows_stay_plain_and_only_with_the_menus_up() {
+        use nvf_play::pipboy::Page;
+        for part in [PipBoyPart::Screen, PipBoyPart::Glare, PipBoyPart::Glow(Page::Stats)] {
+            assert!(kept_plain(Some(&part), true));
+            assert!(!kept_plain(Some(&part), false));
+        }
+        assert!(!kept_plain(Some(&PipBoyPart::Button(Page::Stats)), true));
+        assert!(!kept_plain(None, true));
     }
 }

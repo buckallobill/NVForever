@@ -4,6 +4,9 @@
 
 use crate::common;
 
+#[path = "ui_functions/childcount.rs"]
+mod childcount;
+
 use common::*;
 use fnv_esm::{LoadOrder, Plugin, Schema};
 use fnv_game::game::{Game, GameConfig};
@@ -15,13 +18,13 @@ use fnv_sim::{FormStore, RefTable, SimConfig, World};
 use fnv_ui::MemSource;
 use serde_json::Value as Json;
 
-struct Fixture {
+pub(super) struct Fixture {
     data: GameData,
     forms: FormStore,
     refs: RefTable,
 }
 
-fn fixture() -> Fixture {
+pub(super) fn fixture() -> Fixture {
     let plugins = vec![Plugin::parse(&tes4(), "Empty.esm".into()).unwrap()];
     let lo = LoadOrder::new(&plugins).unwrap();
     let schema = Schema::load_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../../schemas/fnv")).unwrap();
@@ -46,7 +49,7 @@ fn files() -> MemSource {
         .with("menus\\prefabs\\mod\\gauge.xml", "<text name=\"ModText\"> <string> hello </string> </text>")
 }
 
-fn game(f: &Fixture) -> Game<'_> {
+pub(super) fn game(f: &Fixture) -> Game<'_> {
     let world = World::new(&f.forms, &f.refs, SimConfig::default());
     let mut g = Game::new(&f.data, world, GameConfig::default());
     let src = files();
@@ -122,7 +125,7 @@ fn deferred_hud_writes_are_made_before_a_script_reads_the_tree() {
         xp_label: "XP".into(),
         xp_level_up: "LEVEL UP".into(),
         needs: ["H20", "FOD", "SLP", "RAD", "LMB"].map(String::from),
-        sneak: None,
+        sneak: None, sneak_warning: false,
         prompt_key: None,
         prompt_verb: None,
         frame: Default::default(),
@@ -158,7 +161,7 @@ fn deferred_hud_writes_carry_the_measured_text_widths() {
         xp_label: "XP".into(),
         xp_level_up: "LEVEL UP".into(),
         needs: ["H20", "FOD", "SLP", "RAD", "LMB"].map(String::from),
-        sneak: None,
+        sneak: None, sneak_warning: false,
         prompt_key: None,
         prompt_verb: Some("Talk".into()),
         frame: Default::default(),
@@ -191,7 +194,7 @@ fn deferred(f: &Fixture) -> Game<'_> {
         xp_label: "XP".into(),
         xp_level_up: "LEVEL UP".into(),
         needs: ["H20", "FOD", "SLP", "RAD", "LMB"].map(String::from),
-        sneak: None,
+        sneak: None, sneak_warning: false,
         prompt_key: None,
         prompt_verb: None,
         frame: Default::default(),
@@ -261,7 +264,7 @@ fn mcm_functions_stand_for_start_menu_traits() {
     let f = fixture();
     let mut g = game(&f);
     // MCM's child and grandchild count from 1 in file order, 0 stopping at the level
-    // above (menu-xml.md §10 [hypothesis, from MCM's files]): `1 1` is the first child's
+    // above (see docs/spec-notes/menu-xml.md §10): `1 1` is the first child's
     // first child, `0 0` the MCM rect.
     let src = MemSource::default().with(
         "menus\\start.xml",
@@ -395,7 +398,7 @@ fn a_click_on_the_hud_makes_its_deferred_writes() {
         xp_label: String::new(),
         xp_level_up: String::new(),
         needs: Default::default(),
-        sneak: None,
+        sneak: None, sneak_warning: false,
         prompt_key: None,
         prompt_verb: None,
         frame: Default::default(),
@@ -512,6 +515,162 @@ fn a_huge_click_count_is_capped() {
 }
 
 #[test]
+fn keyboard_controller_selection_event_fires_on_key_navigation_not_pointer() {
+    use fnv_game::ui_input;
+    use fnv_ui::input::{no_measure, Input};
+    let f = fixture();
+    let mut g = game(&f);
+    let src = MemSource::default().with(
+        "menus\\kbnav.xml",
+        r#"<menu name="InventoryMenu"> <class> &InventoryMenu; </class>
+           <_overs> 0 </_overs> <_kbMatch> 0 </_kbMatch> <_kbMenu> 0 </_kbMenu>
+           <_kbAny> 0 </_kbAny> <_kbOther> 0 </_kbOther>
+           <rect name="Main"> <x> 100 </x> <y> 100 </y>
+             <hotrect name="RowA"> <id> 29 </id> <target> &true; </target>
+               <x> 10 </x> <y> 10 </y> <width> 200 </width> <height> 40 </height>
+               <xdown> <ref src="sibling(RowB)" trait="mouseover"/> </xdown>
+             </hotrect>
+             <hotrect name="RowB"> <id> 29 </id> <target> &true; </target>
+               <x> 10 </x> <y> 60 </y> <width> 200 </width> <height> 40 </height>
+               <xup> <ref src="sibling(RowA)" trait="mouseover"/> </xup>
+               <xdown> <ref src="me()" trait="mouseover"/> </xdown>
+             </hotrect>
+           </rect> </menu>"#,
+    );
+    let menu = g.ui_tree.load_menu(&src, "menus\\kbnav.xml").unwrap();
+    g.ui_tree.update();
+    query(
+        &mut g,
+        r#"SetOnMouseoverChangeEventHandler (Begin Function {int m}
+ModUIFloat "InventoryMenu/_overs" 1
+End) 1 1002
+SetOnKBCTrlUIDeltaHandler 1 (Begin Function {int m}
+ModUIFloat "InventoryMenu/_kbMatch" 1
+SetUIFloat "InventoryMenu/_kbMenu" m
+End) 0 1002
+SetOnKBCTrlUIDeltaHandler 1 (Begin Function {int m}
+ModUIFloat "InventoryMenu/_kbAny" 1
+End) 0 0
+SetJohnnyOnKeyboardControllerSelectionChangeEventHandler 1 (Begin Function {int m}
+ModUIFloat "InventoryMenu/_kbOther" 1
+End) 0 1053"#,
+    );
+    let get = |g: &mut Game, t: &str| n(run(g, "GetUIFloat", &[s(&format!("InventoryMenu/{t}"))]));
+
+    // Pointer hover onto RowA fires SetOnMouseoverChangeEventHandler only.
+    ui_input::step(&mut g, &[menu], &pointer_at(150.0, 120.0), &no_measure);
+    assert_eq!(get(&mut g, "_overs"), 1.0);
+    assert_eq!(get(&mut g, "_kbMatch"), 0.0);
+    assert_eq!(get(&mut g, "_kbAny"), 0.0);
+    assert_eq!(get(&mut g, "_kbOther"), 0.0);
+
+    // Keyboard/controller xdown moves RowA -> RowB and fires matching 1002 + wildcard 0.
+    ui_input::step(&mut g, &[menu], &Input { pads: vec!["xdown".into()], ..pointer_at(150.0, 120.0) }, &no_measure);
+    assert_eq!(get(&mut g, "_overs"), 2.0);
+    assert_eq!(get(&mut g, "_kbMatch"), 1.0);
+    assert_eq!(get(&mut g, "_kbMenu"), 1002.0);
+    assert_eq!(get(&mut g, "_kbAny"), 1.0);
+    assert_eq!(get(&mut g, "_kbOther"), 0.0);
+
+    // Self-referencing xdown on RowB does not change highlight and does not fire again.
+    ui_input::step(&mut g, &[menu], &Input { pads: vec!["xdown".into()], ..pointer_at(150.0, 120.0) }, &no_measure);
+    assert_eq!(get(&mut g, "_overs"), 2.0);
+    assert_eq!(get(&mut g, "_kbMatch"), 1.0);
+    assert_eq!(get(&mut g, "_kbAny"), 1.0);
+
+    // Keyboard/controller xup moves RowB -> RowA and fires again.
+    ui_input::step(&mut g, &[menu], &Input { pads: vec!["xup".into()], ..pointer_at(150.0, 120.0) }, &no_measure);
+    assert_eq!(get(&mut g, "_overs"), 3.0);
+    assert_eq!(get(&mut g, "_kbMatch"), 2.0);
+    assert_eq!(get(&mut g, "_kbAny"), 2.0);
+
+    // Pure pointer move onto RowB with a self-referencing xdown in the same frame must not
+    // falsely claim keyboard navigation.
+    ui_input::step(&mut g, &[menu], &Input { pads: vec!["xdown".into()], ..pointer_at(150.0, 175.0) }, &no_measure);
+    assert_eq!(get(&mut g, "_overs"), 4.0);
+    assert_eq!(get(&mut g, "_kbMatch"), 2.0);
+    assert_eq!(get(&mut g, "_kbAny"), 2.0);
+
+    // Game restore flushes session-only JohnnyGuitar handlers.
+    let saved = g.snapshot();
+    let restored = Game::restore(&f.data, World::new(&f.forms, &f.refs, SimConfig::default()), GameConfig::default(), &saved).unwrap();
+    assert!(!restored.jg8_listening(fnv_game::nvse_jg8::Ev::KeyboardSelection));
+}
+
+#[test]
+fn set_ui_string_alt_xml_entity_strings_hide_tiles_and_match_expressions() {
+    use fnv_ui::input::{hit, no_measure};
+    use fnv_ui::Value;
+
+    let f = fixture();
+    let mut g = game(&f);
+    let src = MemSource::default().with(
+        "menus\\barter_test.xml",
+        r#"<menu name="BarterTest">
+  <rect name="Panel">
+    <text name="Title">
+      <id>1</id>
+      <target>&true;</target>
+      <x>10</x>
+      <y>10</y>
+      <width>100</width>
+      <height>20</height>
+      <visible>&true;</visible>
+      <justify>&left;</justify>
+      <_flag>&true;</_flag>
+      <_pic_0>off.dds</_pic_0>
+      <_pic_1>on.dds</_pic_1>
+      <filename><copy src="me()" trait="_flag"/><copy src="me()" trait="_pic_"/></filename>
+      <_is_centered><copy>1</copy><onlyif><copy src="me()" trait="justify"/><eq>&center;</eq></onlyif></_is_centered>
+      <string>ALL ITEMS</string>
+    </text>
+  </rect>
+</menu>"#,
+    );
+    let menu = g.ui_tree.load_menu(&src, "menus\\barter_test.xml").unwrap();
+    g.ui_tree.update();
+    let tile = g.ui_tree.find_tile("BarterTest/Panel/Title").unwrap();
+
+    // Initially visible (x=10..110, y=10..30), left-justified, _flag = &true; -> on.dds.
+    // Static XML `<visible>&true;</visible>` parses as Value::Sym("true") and reads 1.0 via GetUIFloat.
+    assert!(g.ui_tree.tile(tile).get("visible").is_none_or(Value::truthy));
+    assert_eq!(n(run(&mut g, "GetUIFloat", &[s("BarterTest/Panel/Title/visible")])), 1.0);
+    assert!(hit(&g.ui_tree, &[menu], (20.0, 20.0), &no_measure).is_some());
+    assert_eq!(g.ui_tree.get_string("BarterTest/Panel/Title/filename").as_deref(), Some("on.dds"));
+    assert_eq!(g.ui_tree.get_float("BarterTest/Panel/Title/_is_centered"), Some(0.0));
+
+    // SetUIString / SetUIStringAlt store entity tokens as verbatim strings whose numeric
+    // GetUIFloat / GetUIFloatAlt readback is 0.0 for "&false", "&true", and "&center"
+    // [observed: w4d_43_nif_selector_and_ui_entities].
+    assert_eq!(n(run(&mut g, "SetUIString", &[s("BarterTest/Panel/Title/visible"), s("&false")])), 1.0);
+    assert!(!g.ui_tree.tile(tile).get("visible").is_none_or(Value::truthy), "&false string must hide tile");
+    assert!(hit(&g.ui_tree, &[menu], (20.0, 20.0), &no_measure).is_none());
+    assert_eq!(n(run(&mut g, "GetUIFloat", &[s("BarterTest/Panel/Title/visible")])), 0.0);
+    assert_eq!(n(run(&mut g, "GetUIFloatAlt", &[s("BarterTest/Panel/Title/visible")])), 0.0);
+    assert_eq!(run(&mut g, "GetUIString", &[s("BarterTest/Panel/Title/visible")]), s("&false"));
+
+    // SetUIString / SetUIStringAlt ".../visible" "&true" keeps GetUIFloat == 0.0 (not 1.0)
+    // and preserves "&true" verbatim for GetUIString.
+    assert_eq!(n(run(&mut g, "SetUIString", &[s("BarterTest/Panel/Title/visible"), s("&true")])), 1.0);
+    assert_eq!(n(run(&mut g, "GetUIFloat", &[s("BarterTest/Panel/Title/visible")])), 0.0);
+    assert_eq!(n(run(&mut g, "GetUIFloatAlt", &[s("BarterTest/Panel/Title/visible")])), 0.0);
+    assert_eq!(run(&mut g, "GetUIString", &[s("BarterTest/Panel/Title/visible")]), s("&true"));
+    assert!(g.ui_tree.tile(tile).get("visible").is_none_or(Value::truthy), "&true string must show tile");
+    assert!(hit(&g.ui_tree, &[menu], (20.0, 20.0), &no_measure).is_some());
+
+    // Entity strings also work in XML <eq>, suffix-<copy>, and text justification (x=10, w=100 -> -40..60),
+    // while reading 0.0 via GetUIFloat.
+    assert_eq!(n(run(&mut g, "SetUIStringAlt", &[s("BarterTest/Panel/Title/justify"), s("&center")])), 1.0);
+    assert_eq!(n(run(&mut g, "GetUIFloat", &[s("BarterTest/Panel/Title/justify")])), 0.0);
+    assert_eq!(n(run(&mut g, "SetUIStringAlt", &[s("BarterTest/Panel/Title/_flag"), s("&false")])), 1.0);
+    g.ui_tree.update();
+    assert_eq!(g.ui_tree.get_float("BarterTest/Panel/Title/_is_centered"), Some(1.0));
+    assert_eq!(g.ui_tree.get_string("BarterTest/Panel/Title/filename").as_deref(), Some("off.dds"));
+    assert!(hit(&g.ui_tree, &[menu], (-20.0, 20.0), &no_measure).is_some());
+    assert!(hit(&g.ui_tree, &[menu], (80.0, 20.0), &no_measure).is_none());
+}
+
+#[test]
 fn barter_and_container_menu_click_handlers_support_wildcards_indices_and_removal() {
     use fnv_game::game::RunCtx;
     use fnv_game::ui_input;
@@ -519,10 +678,10 @@ fn barter_and_container_menu_click_handlers_support_wildcards_indices_and_remova
     let f = fixture();
     let mut g = game(&f);
 
-    // Keep Stewie plugin gate pinned at 941 while building #3184 menu-click consumers.
+    // Stewie plugin gate promoted to 970 (#3184) with menu-click consumers verified.
     assert_eq!(
         g.run_query("Begin Function { }\nSetFunctionValue (GetPluginVersion \"lStewieAl's Tweaks\")\nEnd\n", RunCtx::default()).unwrap(),
-        XVal::Num(941.0),
+        XVal::Num(975.0),
     );
 
     let src = MemSource::default()
@@ -631,4 +790,72 @@ SetOnMenuClickEventHandler f 0 "bartermenu\BARTERCATEGORIES""#,
     ui_input::step(&mut g, &[container], &Input { press: true, ..pointer_at(40.0, 25.0) }, &no_measure);
     assert_eq!(g.ui_tree.get_float("ContainerMenu/_hits"), Some(1.0));
     assert_eq!(g.ui_tree.get_float("ContainerMenu/_menuId"), Some(1008.0));
+}
+
+#[test]
+fn click_menu_tile_resolves_target_hotrect_child_and_fires_menu_click_event() {
+    use fnv_game::ui_input;
+    let f = fixture();
+    let mut g = game(&f);
+    let src = MemSource::default().with(
+        "menus\\hotchild.xml",
+        r#"<menu name="ChildMenu"> <class> &QuantityMenu; </class>
+           <_hits> 0 </_hits> <_id> 0 </_id> <_name> "" </_name>
+           <rect name="Main">
+             <hotrect name="ActionBtn"> <id> 7 </id> <target> &true; </target>
+               <text name="Label"> <string> OK </string> </text>
+             </hotrect>
+             <image name="Plain"> <id> 8 </id> </image>
+           </rect> </menu>"#,
+    );
+    g.ui_tree.load_menu(&src, "menus\\hotchild.xml").unwrap();
+    g.ui_tree.update();
+    query(
+        &mut g,
+        r#"SetOnMenuClickEventHandler (Begin Function {int m, int t, string_var sN}
+ModUIFloat "ChildMenu/_hits" 1
+SetUIFloat "ChildMenu/_id" t
+SetUIString "ChildMenu/_name" sN
+End) 1 "ChildMenu/Main/ActionBtn""#,
+    );
+    // Child inside a target <hotrect> resolves to the owning target <hotrect>.
+    assert_eq!(n(run(&mut g, "ClickMenuTile", &[s("ChildMenu/Main/ActionBtn/Label")])), 1.0);
+    assert_eq!(g.ui_tree.get_float("ChildMenu/Main/ActionBtn/clicked"), Some(1.0));
+    // Non-target tile outside any target <hotrect> still returns 0.
+    assert_eq!(n(run(&mut g, "ClickMenuTile", &[s("ChildMenu/Main/Plain")])), 0.0);
+    let report = ui_input::idle(&mut g).expect("queued script click is reported");
+    assert_eq!(report.clicks.len(), 1);
+    assert_eq!(g.ui_tree.get_float("ChildMenu/Main/ActionBtn/clicked"), Some(0.0));
+    assert_eq!(g.ui_tree.get_float("ChildMenu/_hits"), Some(1.0));
+    assert_eq!(g.ui_tree.get_float("ChildMenu/_id"), Some(7.0));
+    assert_eq!(g.ui_tree.get_string("ChildMenu/_name").as_deref(), Some("actionbtn"));
+}
+
+#[test]
+fn set_ui_string_creates_omitted_builtin_string_traits_matching_tile_kind() {
+    let f = fixture();
+    let mut g = game(&f);
+    let src = MemSource::default().with(
+        "menus\\sample_barter.xml",
+        r#"<menu name="BarterMenu"> <class> &BarterMenu; </class>
+           <rect name="ContentRect">
+             <text name="LabelText"> <font> 2 </font> </text>
+             <image name="BadgeIcon"> <width> 24 </width> </image>
+           </rect> </menu>"#,
+    );
+    g.ui_tree.load_menu(&src, "menus\\sample_barter.xml").unwrap();
+    g.ui_tree.update();
+    g.menu = Some(fnv_game::game::menus::BARTER);
+    assert_eq!(n(run(&mut g, "SetUIStringAlt", &[s("BarterMenu\\ContentRect\\LabelText\\string"), s("1234")])), 1.0);
+    assert_eq!(n(run(&mut g, "SetUIStringAlt", &[s("BarterMenu\\ContentRect\\BadgeIcon\\filename"), s("textures\\test\\badge.dds")])), 1.0);
+    assert_eq!(n(run(&mut g, "SetUIStringAlt", &[s("BarterMenu\\ContentRect\\BadgeIcon\\texatlas"), s("textures\\test\\atlas.xml")])), 0.0);
+    assert_eq!(n(run(&mut g, "SetUIStringAlt", &[s("BarterMenu\\ContentRect\\BadgeIcon\\clicksound"), s("UIActivate")])), 0.0);
+    assert_eq!(n(run(&mut g, "SetUIStringAlt", &[s("BarterMenu\\ContentRect\\LabelText\\clicksound"), s("UIActivate")])), 0.0);
+    assert_eq!(n(run(&mut g, "SetUIStringAlt", &[s("BarterMenu\\ContentRect\\LabelText\\filename"), s("nope.dds")])), 0.0);
+    assert_eq!(n(run(&mut g, "SetUIStringAlt", &[s("BarterMenu\\ContentRect\\BadgeIcon\\string"), s("nope")])), 0.0);
+    assert_eq!(n(run(&mut g, "SetUIStringAlt", &[s("BarterMenu\\ContentRect\\LabelText\\bogus"), s("nope")])), 0.0);
+    assert_eq!(g.ui_tree.get_string("BarterMenu/ContentRect/LabelText/string").as_deref(), Some("1234"));
+    assert_eq!(g.ui_tree.get_string("BarterMenu/ContentRect/BadgeIcon/filename").as_deref(), Some("textures\\test\\badge.dds"));
+    assert_eq!(g.ui_tree.get_string("BarterMenu/ContentRect/BadgeIcon/texatlas"), None);
+    assert_eq!(g.ui_tree.get_string("BarterMenu/ContentRect/LabelText/clicksound"), None);
 }

@@ -69,8 +69,8 @@ pub enum ExtCmd {
         detail: bool,
     },
     /// Static call coverage over the game's compiled units (fnv.ext.connections/1).
-    /// Does not run scripts or placeholder probes. Named calls remain unchecked; a
-    /// registered handler does not prove its effect or native/mod compatibility.
+    /// Does not run scripts or placeholder probes. Named calls are checked against the
+    /// extender, game and console registries; a registered handler does not prove its effect or native/mod compatibility.
     Connections {
         #[command(flatten)]
         lo: LoadOrderArgs,
@@ -161,8 +161,9 @@ pub enum ExtCmd {
     },
     /// Compile the JIP Script Runner files (`Data\NVSE\plugins\scripts\*.txt`,
     /// fnv_game::script_runner) against the load order, and with `--run` run the game
-    /// restart and new-game files in a headless new game (fnv.ext.script_runner/1): each
-    /// file's name and whether it compiled (ran), or the error. No script text is printed.
+    /// restart, new-game, and game-exit files in a headless new game
+    /// (fnv.ext.script_runner/1): each file's name and whether it compiled (ran), or the
+    /// error. No script text is printed.
     ScriptRunner {
         #[command(flatten)]
         lo: LoadOrderArgs,
@@ -176,7 +177,7 @@ pub enum ExtCmd {
         /// in order. Only read.
         #[arg(long = "root")]
         roots: Vec<PathBuf>,
-        /// Also run the files of the game restart, then of a new game.
+        /// Also run the files of the game restart, new game, and game exit.
         #[arg(long)]
         run: bool,
         /// Include private unit names and printed/error text in the new diagnostics.
@@ -188,6 +189,10 @@ pub enum ExtCmd {
         /// depend on what the player installed.
         #[arg(long)]
         no_data_files: bool,
+        /// Also compile the user-defined function files (`NVSE\user_defined_functions`)
+        /// without running them, and list the functions each calls that nothing knows.
+        #[arg(long)]
+        udf: bool,
     },
     /// Write the compiled script units that have no source text (route 1 input) to a
     /// directory: each unit's bytes as `<n>.scda`, and `units.json` with its plugin, owner,
@@ -250,7 +255,7 @@ pub fn run(cmd: ExtCmd) -> anyhow::Result<Value> {
             let data = fnv_game::GameData::build(&order, &schema, table, &fjson, &refs);
             let report = fnv_game::connections::check(&data, &only).map_err(anyhow::Error::msg)?;
             Ok(json!({"schema": "fnv.ext.connections/1", "plugins": report, "executed": false,
-                "scope": "Compiled calls and static registrations only. Unchecked means no verdict; registration is not effect/native/mod acceptance."}))
+                "scope": "Compiled calls and static registrations only; calls by name are checked against the same registries. Registration is not effect/native/mod acceptance."}))
         }
         ExtCmd::ModLog { log, previous, detail, summary } => {
             let read = |p: &Path| -> anyhow::Result<crate::mod_log_digest::Digest> {
@@ -293,7 +298,7 @@ pub fn run(cmd: ExtCmd) -> anyhow::Result<Value> {
             let start = match &save {
                 Some(p) => {
                     let fos = fnv_save::fos::Fos::parse(&std::fs::read(p).with_context(|| p.display().to_string())?).with_context(|| p.display().to_string())?;
-                    Some(fnv_game::ext_save::save_given(&fos, &fnv_game::ext_save::Loaded { data: &data, forms: &forms, refs: &refs }, &lo.plugins).map_err(anyhow::Error::msg)?)
+                    Some(fnv_game::ext_save::save_given(&fos, &fnv_game::ext_save::Loaded { data: &data, forms: &forms, refs: &refs }, &lo.resolved()?).map_err(anyhow::Error::msg)?)
                 }
                 None => None,
             };
@@ -327,11 +332,11 @@ pub fn run(cmd: ExtCmd) -> anyhow::Result<Value> {
             }
             Ok(doc)
         }
-        ExtCmd::ScriptRunner { lo, schema, functions, roots, run, detail, no_data_files } => script_runner(&lo, &schema, functions, roots, run, detail, no_data_files),
+        ExtCmd::ScriptRunner { lo, schema, functions, roots, run, detail, no_data_files, udf } => script_runner(&lo, &schema, functions, roots, run, detail, no_data_files, udf),
         ExtCmd::Queries { lo, schema, functions, steps, start_cell, save, trace, ini, config } => {
             // Mods' files as `script run` sees them: the Data folder (and its archives)
             // read-only, `--config` for Data\Config; nothing is written to disk.
-            let vfs = std::sync::Arc::new(fnv_vfs::Vfs::open_for_plugins(&lo.data_dir, &lo.plugins).ok());
+            let vfs = std::sync::Arc::new(fnv_vfs::Vfs::open_for_plugins(&lo.data_dir, &lo.resolved().unwrap_or_default()).ok());
             let v2 = vfs.clone();
             let archives: Vec<String> = vfs.as_ref().as_ref().map(|v| v.archives().map(str::to_string).collect()).unwrap_or_default();
             let lookup: fnv_game::mod_files::Lookup = std::sync::Arc::new(move |p: &str| match vfs.as_ref() {
@@ -340,10 +345,10 @@ pub fn run(cmd: ExtCmd) -> anyhow::Result<Value> {
                 _ => 0,
             });
             let reader: fnv_game::mod_files::Reader = std::sync::Arc::new(move |p: &str| v2.as_ref().as_ref().and_then(|v| v.read(p)).and_then(Result::ok));
-            fnv_game::mod_files::set_roots(fnv_game::mod_files::Roots { read: vec![lo.data_dir.clone()], config, write: None, lookup: Some(lookup), reader: Some(reader), archives });
+            fnv_game::mod_files::set_roots(fnv_game::mod_files::Roots { hosted_from: None, read: vec![lo.data_dir.clone()], config, write: None, lookup: Some(lookup), reader: Some(reader), archives, list: None });
             // The menus' tile tree, as the engine loads it at its start, so the UI
             // functions read the HUD's traits (ui_loading::load).
-            if let Ok(v) = fnv_vfs::Vfs::open_for_plugins(&lo.data_dir, &lo.plugins) {
+            if let Ok(v) = fnv_vfs::Vfs::open_for_plugins(&lo.data_dir, &lo.resolved().unwrap_or_default()) {
                 let v = std::sync::Arc::new(v);
                 fnv_game::ui_loading::set_headless_menus(std::sync::Arc::new(move |w: &fnv_sim::World<'_>| {
                     let files = fnv_game::ui_loading::UiFiles::new(v.clone(), w);
@@ -374,7 +379,7 @@ pub fn run(cmd: ExtCmd) -> anyhow::Result<Value> {
             }
             let mut save_notes = None;
             if let Some(fos) = &fos {
-                let (given, notes) = fnv_game::ext_save::save_given(fos, &fnv_game::ext_save::Loaded { data: &data, forms: &forms, refs: &refs }, &lo.plugins).map_err(anyhow::Error::msg)?;
+                let (given, notes) = fnv_game::ext_save::save_given(fos, &fnv_game::ext_save::Loaded { data: &data, forms: &forms, refs: &refs }, &lo.resolved()?).map_err(anyhow::Error::msg)?;
                 input["given"] = json!(given);
                 input["new_game"] = json!(true);
                 save_notes = Some(notes);
@@ -506,15 +511,16 @@ pub(crate) fn query_input(job: &Value, start_cell: Option<&str>) -> anyhow::Resu
 }
 
 /// `ext script-runner`: the Script Runner files of `roots` and Data, compiled (and run).
-fn script_runner(lo: &LoadOrderArgs, schema: &Path, functions: Option<PathBuf>, mut roots: Vec<PathBuf>, run: bool, detail: bool, no_data_files: bool) -> anyhow::Result<Value> {
+#[allow(clippy::too_many_arguments)]
+fn script_runner(lo: &LoadOrderArgs, schema: &Path, functions: Option<PathBuf>, mut roots: Vec<PathBuf>, run: bool, detail: bool, no_data_files: bool, udf: bool) -> anyhow::Result<Value> {
     use fnv_game::script_runner::{Moment, SrRun};
     let fp = functions.unwrap_or_else(|| schema.join("..").join("script").join("functions.json"));
-    let vfs = std::sync::Arc::new(fnv_vfs::Vfs::open_for_plugins(&lo.data_dir, &lo.plugins).ok());
+    let vfs = std::sync::Arc::new(fnv_vfs::Vfs::open_for_plugins(&lo.data_dir, &lo.resolved().unwrap_or_default()).ok());
     let reader: fnv_game::mod_files::Reader = std::sync::Arc::new(move |p: &str| vfs.as_ref().as_ref().and_then(|v| v.read(p)).and_then(Result::ok));
     if !no_data_files {
         roots.push(lo.data_dir.clone());
     }
-    fnv_game::mod_files::set_roots(fnv_game::mod_files::Roots { read: roots, config: None, write: None, lookup: None, reader: Some(reader), archives: Vec::new() });
+    fnv_game::mod_files::set_roots(fnv_game::mod_files::Roots { hosted_from: None, read: roots, config: None, write: None, lookup: None, reader: Some(reader), archives: Vec::new(), list: None });
     let ftext = std::fs::read_to_string(&fp).with_context(|| fp.display().to_string())?;
     let fjson: Value = serde_json::from_str(&ftext).with_context(|| fp.display().to_string())?;
     let table = FunctionTable::load(&fp).with_context(|| fp.display().to_string())?;
@@ -543,11 +549,24 @@ fn script_runner(lo: &LoadOrderArgs, schema: &Path, functions: Option<PathBuf>, 
         "failed": failed,
         "compile": compiled,
     });
+    if udf {
+        let udfs = g.compile_udf_files();
+        let failed = udfs.iter().filter(|r| r.result.is_err()).count();
+        doc["udf"] = json!({
+            "files": udfs.len(),
+            "failed": failed,
+            "rows": udfs.iter().map(|r| match &r.result {
+                Ok(u) => json!({"file": r.path, "ok": true, "unknown": u}),
+                Err(e) => json!({"file": r.path, "ok": false, "error": e}),
+            }).collect::<Vec<_>>(),
+        });
+    }
     if run {
         let restart = rows(g.run_script_runner(Moment::Restart));
         g.new_game();
         let new_game = rows(g.run_script_runner(Moment::NewGame));
-        doc["ran"] = json!({"restart": restart, "new_game": new_game});
+        let exit = rows(g.run_exit_scripts());
+        doc["ran"] = json!({"restart": restart, "new_game": new_game, "exit": exit});
         doc["diagnostics"] = crate::runner_diagnostics::document(&g.events, detail);
     }
     Ok(doc)
@@ -1111,7 +1130,7 @@ End
         let schema = Schema::load_dir(root().join("schemas/fnv")).unwrap();
         let table = FunctionTable::load(&fp).unwrap();
         let fjson: Value = serde_json::from_str(&std::fs::read_to_string(&fp).unwrap()).unwrap();
-        let source = "scn OwnedConnections\nstring_var ownedSourceSelection\nBegin GameMode\nif 0\nNvfDiagnosticOwnedMissing\nSv_Length \"owned\"\nendif\nEnd\n";
+        let source = "scn OwnedConnections\nstring_var ownedSourceSelection\nBegin GameMode\nif 0\nNvfDiagnosticOwnedMissing\nSv_Length \"owned\"\nDisableAllActors\nActorHasEffect\nendif\nEnd\n";
         let header = record(b"TES4", 1, 0, &[sub(b"HEDR", [1.34f32.to_le_bytes(), 0i32.to_le_bytes(), 0x800u32.to_le_bytes()].concat())]);
         let bytes = [header, group(*b"SCPT", &script(0x800, &[0x1D, 0, 0, 0], &[], Some(source)))].concat();
         let plugins = vec![Plugin::parse(&bytes, "OwnedDiagnostic.esm".into()).unwrap()];
@@ -1130,7 +1149,10 @@ End
         assert_eq!(absent.status, fnv_game::connections::Status::Unknown);
         assert_eq!((absent.units, absent.calls), (1, 1));
         let named = functions.iter().find(|f| f.name.eq_ignore_ascii_case("Sv_Length")).unwrap();
-        assert_eq!(named.status, fnv_game::connections::Status::Unchecked);
+        assert_eq!(named.status, fnv_game::connections::Status::Vm);
+        let status = |n: &str| functions.iter().find(|f| f.name.eq_ignore_ascii_case(n)).map(|f| (f.status, f.reason.clone()));
+        assert_eq!(status("DisableAllActors"), Some((fnv_game::connections::Status::Unhandled, None)));
+        assert_eq!(status("ActorHasEffect"), Some((fnv_game::connections::Status::Registered, Some("extender: nvse_lutana".into()))));
         assert!(fnv_game::connections::check(&data, &std::collections::BTreeSet::from(["other.esp".into()])).unwrap().is_empty());
     }
 
@@ -1156,4 +1178,65 @@ End
         assert!(summary["entries"].as_array().unwrap().iter().any(|r| r["kind"] == "printed" && r["words"].as_str().unwrap().contains("authored-print-witness")));
     }
 
+    #[test]
+    fn script_runner_compiles_and_runs_gx_exit_stage() {
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let base = std::env::temp_dir().join(format!("nvf-ext-sr-gx-{}-{stamp}", std::process::id()));
+        let data = base.join("Data");
+        let mods = base.join("mods");
+        let scripts = mods.join("NVSE/Plugins/Scripts");
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::create_dir_all(scripts.join("optional")).unwrap();
+        std::fs::write(data.join("OwnedSR.esm"), plugin()).unwrap();
+        std::fs::write(scripts.join("gr_start.txt"), "RegisterSRScript \"optional\\gx_late.txt\"\n").unwrap();
+        std::fs::write(scripts.join("gx_flush.txt"), "PrintC \"gx-exit-witness\"\n").unwrap();
+        std::fs::write(scripts.join("optional/gx_late.txt"), "PrintC \"gx-late-witness\"\n").unwrap();
+
+        let lo = LoadOrderArgs {
+            data_dir: data.clone(),
+            plugins: vec!["OwnedSR.esm".into()],
+        };
+        let doc = script_runner(&lo, &root().join("schemas/fnv"), None, vec![mods.clone()], true, true, true, false).unwrap();
+        assert_eq!(doc["schema"], "fnv.ext.script_runner/1");
+        assert_eq!(doc["files"], 2);
+        assert_eq!(doc["compiled"], 2);
+        assert_eq!(doc["failed"], 0);
+        assert_eq!(doc["ran"]["restart"], json!([{"file": "gr_start.txt", "ok": true}]));
+        assert_eq!(doc["ran"]["new_game"], json!([]));
+        assert_eq!(
+            doc["ran"]["exit"],
+            json!([{"file": "gx_flush.txt", "ok": true}, {"file": "optional\\gx_late.txt", "ok": true}])
+        );
+        let entries = doc["diagnostics"]["entries"].as_array().unwrap();
+        assert!(entries.iter().any(|r| r["kind"] == "printed" && r["words"].as_str().unwrap().contains("gx-exit-witness")));
+        assert!(entries.iter().any(|r| r["kind"] == "printed" && r["words"].as_str().unwrap().contains("gx-late-witness")));
+
+        // `--udf`: every file under NVSE\User_Defined_Functions compiled, none run.
+        let udfs = mods.join("NVSE/User_Defined_Functions/sub");
+        std::fs::create_dir_all(&udfs).unwrap();
+        std::fs::write(udfs.join("unknown.txt"), "Begin Function { }\r\nUdfScanNoSuchFn 1\r\nudfscannosuchfn 2\r\nUdfScanOtherMissing\r\nEnd\r\n").unwrap();
+        std::fs::write(udfs.join("broken.gek"), "int x\nbegin GameMode\nlet x <<= 2\nend\n").unwrap();
+        std::fs::write(mods.join("NVSE/User_Defined_Functions/clean.txt"), "Begin Function { }\r\nSetFunctionValue 1\r\nEnd\r\n").unwrap();
+        let scan = script_runner(&lo, &root().join("schemas/fnv"), None, vec![mods.clone()], false, false, true, true).unwrap();
+        assert_eq!(scan["udf"]["files"], 3);
+        assert_eq!(scan["udf"]["failed"], 1);
+        let udf_rows = scan["udf"]["rows"].as_array().unwrap();
+        let udf_row = |name: &str| udf_rows.iter().find(|r| r["file"].as_str().unwrap().replace('/', "\\").eq_ignore_ascii_case(name)).unwrap_or_else(|| panic!("{name} in {udf_rows:?}"));
+        assert_eq!(udf_row("clean.txt")["ok"], true);
+        assert_eq!(udf_row("clean.txt")["unknown"], json!([]));
+        assert_eq!(udf_row("sub\\broken.gek")["ok"], false);
+        assert!(udf_row("sub\\broken.gek")["error"].as_str().is_some_and(|e| !e.is_empty()));
+        // The nested path, and each unknown function once whatever the case of the call.
+        assert_eq!(udf_row("sub\\unknown.txt")["unknown"], json!(["UdfScanNoSuchFn", "UdfScanOtherMissing"]));
+        assert!(scan.get("ran").is_none(), "--udf runs nothing");
+
+        // Absent gx_ files: ran.exit stays empty.
+        std::fs::remove_file(scripts.join("gr_start.txt")).unwrap();
+        std::fs::remove_file(scripts.join("gx_flush.txt")).unwrap();
+        let empty = script_runner(&lo, &root().join("schemas/fnv"), None, vec![mods], true, false, true, false).unwrap();
+        assert_eq!(empty["files"], 0);
+        assert_eq!(empty["ran"]["exit"], json!([]));
+
+        std::fs::remove_dir_all(&base).ok();
+    }
 }

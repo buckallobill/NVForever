@@ -1,0 +1,370 @@
+{
+ "format": "fnv.observe.campaign/1",
+ "name": "kilborn_disguise_unseen",
+ "title": "Check 297 (#6699): NCR Trooper Armor, Kilborn killed silently (Kill player) 3,000 units east of the gate, out of the troopers' sight. Does anything happen at all?",
+ "save": "nvfairport",
+ "defaults": {
+  "fields": "full",
+  "events": "fight",
+  "every": 5,
+  "depth": 1,
+  "settle_frames": 120,
+  "close_menus_after": 300,
+  "extra": [
+   [
+    "relation",
+    "num",
+    "GetFactionRelation player"
+   ],
+   [
+    "crime_enemy",
+    "num",
+    "GetActorCrimePlayerEnemy"
+   ],
+   [
+    "faction_enemy",
+    "num",
+    "GetActorFactionPlayerEnemy"
+   ]
+  ],
+  "extra_header": [
+   [
+    "pc_enemy_ncr",
+    "num",
+    "player.GetAV Variable01"
+   ],
+   [
+    "pc_enemy_ncr_armor",
+    "num",
+    "player.GetAV Variable02"
+   ],
+   [
+    "pc_enemy_ncr_armor_enemy",
+    "num",
+    "player.GetAV Variable03"
+   ],
+   [
+    "ncr_infamy",
+    "num",
+    "player.GetAV Variable04"
+   ],
+   [
+    "murderer",
+    "num",
+    "IsPCAMurderer"
+   ],
+   [
+    "armor_worn",
+    "num",
+    "player.GetAV Variable05"
+   ],
+   [
+    "in_armor_enemy",
+    "num",
+    "player.GetAV Variable06"
+   ],
+   [
+    "pulse_quest",
+    "num",
+    "player.GetAV Variable07"
+   ],
+   [
+    "trp2_relation",
+    "num",
+    "player.GetAV Variable08"
+   ],
+   [
+    "menu",
+    "num",
+    "GetActiveMenuMode"
+   ]
+  ],
+  "timed": [
+   {
+    "after": 1,
+    "repeat": true,
+    "script": {
+     "decls": [
+      "float fV"
+     ],
+     "names": [
+      "NCRFactionNV",
+      "ArmorNCRFactionNV",
+      "ArmorNCRFactionNVEnemy",
+      "RepNVNCR",
+      "ArmorNVNCRTrooper",
+      "DisguiseFactionPulseQuest",
+      "0x00178A29"
+     ],
+     "lines": [
+      "let fV := GetPCEnemyOfFaction {0}",
+      "player.SetAV Variable01 fV",
+      "let fV := GetPCEnemyOfFaction {1}",
+      "player.SetAV Variable02 fV",
+      "let fV := GetPCEnemyOfFaction {2}",
+      "player.SetAV Variable03 fV",
+      "let fV := GetReputation {3} 0",
+      "player.SetAV Variable04 fV",
+      "let fV := player.GetEquipped {4}",
+      "player.SetAV Variable05 fV",
+      "let fV := player.GetInFaction {2}",
+      "player.SetAV Variable06 fV",
+      "let fV := GetQuestRunning {5}",
+      "player.SetAV Variable07 fV",
+      "let fV := {6}.GetFactionRelation player",
+      "player.SetAV Variable08 fV"
+     ]
+    }
+   }
+  ]
+ },
+ "sessions": [
+  {
+   "name": "arrive",
+   "console_first": [
+    "tgm"
+   ],
+   "hour": 12,
+   "hours": 0.1,
+   "go": {
+    "cow": [
+     "WastelandNV",
+     -21,
+     -25
+    ]
+   },
+   "track": [
+    "0x001370C9",
+    "0x00140DAC",
+    "0x00178A29",
+    "0x00178A2A",
+    "0x00178A2B",
+    "0x00178A2C",
+    "0x001650BC",
+    "0x001650BB",
+    "0x001650BA",
+    "0x00161442",
+    "0x00161441",
+    "0x0016315A",
+    "0x00161445",
+    "0x00140DA7",
+    "0x00140DAD"
+   ],
+   "do_first": [
+    [
+     "player.SetPos X -81300"
+    ],
+    [
+     "player.SetPos Y -100500"
+    ],
+    [
+     "player.SetPos Z 11030"
+    ],
+    [
+     "player.additem 000EE692 1"
+    ]
+   ],
+   "timed": [
+    {
+     "after": 1,
+     "repeat": true,
+     "script": {
+      "decls": [
+       "float fV"
+      ],
+      "names": [
+       "NCRFactionNV",
+       "ArmorNCRFactionNV",
+       "ArmorNCRFactionNVEnemy",
+       "RepNVNCR",
+       "ArmorNVNCRTrooper",
+       "DisguiseFactionPulseQuest",
+       "0x00178A29"
+      ],
+      "lines": [
+       "let fV := GetPCEnemyOfFaction {0}",
+       "player.SetAV Variable01 fV",
+       "let fV := GetPCEnemyOfFaction {1}",
+       "player.SetAV Variable02 fV",
+       "let fV := GetPCEnemyOfFaction {2}",
+       "player.SetAV Variable03 fV",
+       "let fV := GetReputation {3} 0",
+       "player.SetAV Variable04 fV",
+       "let fV := player.GetEquipped {4}",
+       "player.SetAV Variable05 fV",
+       "let fV := player.GetInFaction {2}",
+       "player.SetAV Variable06 fV",
+       "let fV := GetQuestRunning {5}",
+       "player.SetAV Variable07 fV",
+       "let fV := {6}.GetFactionRelation player",
+       "player.SetAV Variable08 fV"
+      ]
+     }
+    },
+    {
+     "after": 30,
+     "script": {
+      "names": [
+       "ArmorNVNCRTrooper"
+      ],
+      "lines": [
+       "player.EquipItem {0} 0 0"
+      ]
+     }
+    }
+   ],
+   "note": "The armour is equipped from a script, not the console: the console's equipitem did not run the armour's OnEquip script (NCRFactionOutfitWarningScript) in the first run. Whether a script's EquipItem does is a [hypothesis]; the header columns in_armor_enemy, pulse_quest and trp2_relation show whether it ran."
+  },
+  {
+   "name": "crime",
+   "hours": 0.25,
+   "track": [
+    "0x001370C9",
+    "0x00140DAC",
+    "0x00178A29",
+    "0x00178A2A",
+    "0x00178A2B",
+    "0x00178A2C",
+    "0x001650BC",
+    "0x001650BB",
+    "0x001650BA",
+    "0x00161442",
+    "0x00161441",
+    "0x0016315A",
+    "0x00161445",
+    "0x00140DA7",
+    "0x00140DAD"
+   ],
+   "do_first": [
+    [
+     "player.SetPos X -77900"
+    ],
+    [
+     "player.SetPos Y -100400"
+    ],
+    [
+     "player.SetPos Z 11030"
+    ]
+   ],
+   "timed": [
+    {
+     "after": 1,
+     "repeat": true,
+     "script": {
+      "decls": [
+       "float fV"
+      ],
+      "names": [
+       "NCRFactionNV",
+       "ArmorNCRFactionNV",
+       "ArmorNCRFactionNVEnemy",
+       "RepNVNCR",
+       "ArmorNVNCRTrooper",
+       "DisguiseFactionPulseQuest",
+       "0x00178A29"
+      ],
+      "lines": [
+       "let fV := GetPCEnemyOfFaction {0}",
+       "player.SetAV Variable01 fV",
+       "let fV := GetPCEnemyOfFaction {1}",
+       "player.SetAV Variable02 fV",
+       "let fV := GetPCEnemyOfFaction {2}",
+       "player.SetAV Variable03 fV",
+       "let fV := GetReputation {3} 0",
+       "player.SetAV Variable04 fV",
+       "let fV := player.GetEquipped {4}",
+       "player.SetAV Variable05 fV",
+       "let fV := player.GetInFaction {2}",
+       "player.SetAV Variable06 fV",
+       "let fV := GetQuestRunning {5}",
+       "player.SetAV Variable07 fV",
+       "let fV := {6}.GetFactionRelation player",
+       "player.SetAV Variable08 fV"
+      ]
+     }
+    },
+    {
+     "after": 60,
+     "script": {
+      "names": [
+       "0x001370C9"
+      ],
+      "lines": [
+       "{0}.MoveTo player 0 120 0",
+       "{0}.SetRestrained 1"
+      ]
+     }
+    },
+    {
+     "after": 80,
+     "script": {
+      "names": [
+       "0x001370C9"
+      ],
+      "lines": [
+       "if {0}.GetDead == 0",
+       "  {0}.Kill player",
+       "endif"
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "name": "outpost_after",
+   "hours": 0.15,
+   "track": [
+    "0x001370C9",
+    "0x00140DAC",
+    "0x00178A29",
+    "0x00178A2A",
+    "0x00178A2B",
+    "0x00178A2C",
+    "0x001650BC",
+    "0x001650BB",
+    "0x001650BA",
+    "0x00161442",
+    "0x00161441",
+    "0x0016315A",
+    "0x00161445",
+    "0x00140DA7",
+    "0x00140DAD"
+   ],
+   "do_first": [
+    [
+     "player.SetPos X -81300"
+    ],
+    [
+     "player.SetPos Y -100500"
+    ],
+    [
+     "player.SetPos Z 11030"
+    ]
+   ]
+  },
+  {
+   "name": "hq",
+   "hours": 0.15,
+   "go": {
+    "moveto": "0x00140DA7"
+   },
+   "track": [
+    "0x001370C9",
+    "0x00140DAC",
+    "0x00178A29",
+    "0x00178A2A",
+    "0x00178A2B",
+    "0x00178A2C",
+    "0x001650BC",
+    "0x001650BB",
+    "0x001650BA",
+    "0x00161442",
+    "0x00161441",
+    "0x0016315A",
+    "0x00161445",
+    "0x00140DA7",
+    "0x00140DAD"
+   ]
+  }
+ ]
+}

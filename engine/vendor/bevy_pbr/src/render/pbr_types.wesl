@@ -121,6 +121,22 @@ struct PbrInput {
     /// Multiplier applied to all directional lights before cascade and contact shadows,
     /// use this for custom shadow maps. Defaults to 1.0.
     directional_shadow_factor: f32,
+    /// NVForever (crown shadow, nvforever tree.wesl): world centre (xyz) and radius (w) of
+    /// a SpeedTree crown; the directional shadow is taken where the ray to the light
+    /// leaves it. w = 0: off.
+    @if(NVF_CROWN_SHADOW)
+    nvf_crown: vec4<f32>,
+    /// NVForever (first-person shade light, nvf_assets nif_material.wesl): when
+    /// `nvf_shade_shadow >= 0.0`, directional light `nvf_shade_sun` takes
+    /// `nvf_shade_shadow` as its cascade shadow value (before sun visibility) and
+    /// `nvf_shade_aux` (the auxiliary `ArmsShade` light) is skipped (`shadow = 0.0`).
+    /// Negative: off.
+    @if(SHADE_LIGHT)
+    nvf_shade_shadow: f32,
+    @if(SHADE_LIGHT)
+    nvf_shade_sun: u32,
+    @if(SHADE_LIGHT)
+    nvf_shade_aux: u32,
 };
 
 /// Creates a PbrInput with default values
@@ -149,6 +165,14 @@ fn pbr_input_new() -> PbrInput {
 
     pbr_input.flags = 0u;
     pbr_input.directional_shadow_factor = 1.0;
+    @if(NVF_CROWN_SHADOW)
+    pbr_input.nvf_crown = vec4<f32>(0.0);
+    @if(SHADE_LIGHT)
+    pbr_input.nvf_shade_shadow = -1.0;
+    @if(SHADE_LIGHT)
+    pbr_input.nvf_shade_sun = 0u;
+    @if(SHADE_LIGHT)
+    pbr_input.nvf_shade_aux = 0u;
 
     return pbr_input;
 }

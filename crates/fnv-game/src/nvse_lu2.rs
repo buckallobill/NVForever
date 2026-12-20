@@ -47,6 +47,10 @@ pub struct State {
     /// SetMapMarkerHidden / Travel / Visible's flags and SetMapMarkerType's types, by
     /// marker reference (`Game::marker_flags`, read by the Pip-Boy's map too).
     pub marker_flags: HashMap<FormId, u8>,
+    /// Mask of `MARKER_*` flag bits explicitly set or cleared by a script
+    /// (`SetMapMarkerVisible`, `SetMapMarkerTravel`, `SetMapMarkerHidden`), distinct
+    /// from the authored `FNAM` bits.
+    pub marker_flag_overrides: HashMap<FormId, u8>,
     pub marker_kind: HashMap<FormId, u8>,
     /// SetRadio…'s radio data, by station reference.
     pub radio: HashMap<FormId, fnv_sim::refs::RadioData>,
@@ -60,6 +64,61 @@ impl Game<'_> {
     pub fn marker_flags(&self, r: FormId) -> Option<u8> {
         let m = self.world.placed.get(r).and_then(|p| p.map_marker)?;
         Some(self.other.lutana.lu2.marker_flags.get(&r).copied().unwrap_or(m.flags))
+    }
+
+    /// Whether a script explicitly overrode `bit` (`MARKER_VISIBLE`, `MARKER_TRAVEL`, or
+    /// `MARKER_HIDDEN`) on map marker `r`: `Some(true)` when set on, `Some(false)` when
+    /// cleared, `None` when the bit still comes from the authored `FNAM` record (or `r`
+    /// is no map marker).
+    pub fn marker_flag_override(&self, r: FormId, bit: u8) -> Option<bool> {
+        let mask = self.other.lutana.lu2.marker_flag_overrides.get(&r).copied()?;
+        if mask & bit == 0 {
+            return None;
+        }
+        Some(self.marker_flags(r)? & bit != 0)
+    }
+
+    /// Clear a script override bit on `r` (used when `ShowMap` re-enables travel after a
+    /// prior `SetMapMarkerTravel 0`).
+    pub(crate) fn clear_marker_flag_override(&mut self, r: FormId, bit: u8) {
+        if let Some(mask) = self.other.lutana.lu2.marker_flag_overrides.get_mut(&r) {
+            *mask &= !bit;
+            if *mask == 0 {
+                self.other.lutana.lu2.marker_flag_overrides.remove(&r);
+            }
+        }
+    }
+
+    /// Effective `MARKER_TRAVEL` bit for map marker `r` (`GetMapMarkerTravel`,
+    /// `GetMapMarkerVisible`, and Pip-Boy fast-travel):
+    /// - Explicit `SetMapMarkerTravel` override wins (`Some(on)`), cleared if a subsequent
+    ///   `ShowMap r 1` re-enables travel.
+    /// - Otherwise `true` when the player discovered `r` (`found_markers`), `ShowMap r 1`
+    ///   or `ShowAllMapMarkers` with travel enabled it on a shown marker, or the authored
+    ///   `FNAM` record sets BOTH `MARKER_VISIBLE` and `MARKER_TRAVEL` (`FNAM & 3 == 3`)
+    ///   [observed: observer check 252 (#3468, `o31_mapmarker_visible` control + probe
+    ///   plugin: authored `FNAM=3` reads Vis=2/Trv=1 while authored `FNAM=2` alone reads
+    ///   Vis=0/Trv=0; `ShowMap 1` and discovery set Vis=2/Trv=1) and the 2026-11-22 live
+    ///   map-marker probe documented in `docs/spec-notes/ext-lutana.md` §9
+    ///   (`SetMapMarkerTravel 1` alone reads Vis=0/Trv=1; `SetMapMarkerTravel 0` on
+    ///   `FNAM=3` reads Vis=1/Trv=0)].
+    pub fn marker_travel(&self, r: FormId) -> bool {
+        let Some(m) = self.world.placed.get(r).and_then(|p| p.map_marker) else {
+            return false;
+        };
+        if let Some(on) = self.marker_flag_override(r, MARKER_TRAVEL) {
+            return on;
+        }
+        if self.player.found_markers.contains(&r) {
+            return true;
+        }
+        if m.flags & (MARKER_VISIBLE | MARKER_TRAVEL) == (MARKER_VISIBLE | MARKER_TRAVEL) {
+            return true;
+        }
+        let flags = self.marker_flags(r).unwrap_or(m.flags);
+        let hidden = flags & MARKER_HIDDEN != 0;
+        let shown = self.map_marker_shown(r, hidden);
+        shown && (self.player.travel_markers.contains(&r) || self.player.all_markers.is_some_and(|a| a.shown && a.travel))
     }
 
     /// A map marker's type as it stands (the icon it shows).
@@ -90,6 +149,13 @@ impl Game<'_> {
     fn set_marker_flag(&mut self, r: FormId, bit: u8, on: bool) {
         if let Some(f) = self.marker_flags(r) {
             self.other.lutana.lu2.marker_flags.insert(r, if on { f | bit } else { f & !bit });
+            *self.other.lutana.lu2.marker_flag_overrides.entry(r).or_insert(0) |= bit;
+            if !on && bit == MARKER_VISIBLE {
+                self.player.map_markers.remove(&r);
+            }
+            if !on && bit == MARKER_TRAVEL {
+                self.player.travel_markers.remove(&r);
+            }
         }
     }
 }
@@ -115,7 +181,7 @@ pub(crate) fn call(g: &mut Game, _ctx: &RunCtx, name: &str, subject: Option<Form
         // and is not changed.
         "ismapmarker" => yes(subject.and_then(|r| g.marker_flags(r)).is_some()),
         "getmapmarkerhidden" => yes(subject.and_then(|r| g.marker_flags(r)).is_some_and(|f| f & MARKER_HIDDEN != 0)),
-        "getmapmarkertravel" => yes(subject.and_then(|r| g.marker_flags(r)).is_some_and(|f| f & MARKER_TRAVEL != 0)),
+        "getmapmarkertravel" => yes(subject.is_some_and(|r| g.marker_travel(r))),
         "getmapmarkertype" => XVal::Num(subject.and_then(|r| g.marker_kind(r)).map_or(0.0, f64::from)),
         "setmapmarkerhidden" | "setmapmarkertravel" | "setmapmarkervisible" => {
             let bit = match name {
@@ -128,11 +194,16 @@ pub(crate) fn call(g: &mut Game, _ctx: &RunCtx, name: &str, subject: Option<Form
             }
             zero
         }
-        // `typeID`, 0 None … 14 Vault [documented: the page's table]; another number is
-        // kept as given [hypothesis].
+        // `typeID`, 0 None … 14 Vault [documented: the page's table]; values outside
+        // 0..=14 are ignored without overwriting [observed: Fallout: New Vegas 1.4.0.525
+        // (040020D0) + xNVSE 6.4.9 + JIP LN NVSE 57.30 (5730), 2026-11-25,
+        // `w6d10_37_mapmarker_name_type_oob_and_reputation`: `ty(3,14=14,20=14,-1=14)`].
         "setmapmarkertype" => {
-            if let Some(r) = subject.filter(|&r| g.marker_kind(r).is_some()) {
-                g.other.lutana.lu2.marker_kind.insert(r, num(args, 0, 0.0).clamp(0.0, 255.0) as u8);
+            let ty = num(args, 0, -1.0);
+            if ty.is_finite() && (0.0..=14.0).contains(&ty) {
+                if let Some(r) = subject.filter(|&r| g.marker_kind(r).is_some()) {
+                    g.other.lutana.lu2.marker_kind.insert(r, ty.trunc() as u8);
+                }
             }
             zero
         }
@@ -146,14 +217,32 @@ pub(crate) fn call(g: &mut Game, _ctx: &RunCtx, name: &str, subject: Option<Form
         "getradioradius" => XVal::Num(subject.and_then(|r| g.radio_data(r)).map_or(0.0, |d| f64::from(d.radius))),
         "getradiostatic" => XVal::Num(subject.and_then(|r| g.radio_data(r)).map_or(0.0, |d| f64::from(d.static_percent))),
         "getradioposref" => XVal::Ref(subject.and_then(|r| g.radio_data(r)).and_then(|d| d.position_ref).map_or(0, |p| p.0)),
+        // Out-of-range broadcast types outside 0..=4 and negative radius/static values
+        // leave the field unchanged (not clamped), and SetRadioStatic accepts values > 100
+        // unclamped [observed: 2026-11-25, FNV 1.4.0.525 + JIP LN 57.30,
+        // w6d9_21_radio_xrdo_radius_static_type_posref_bounds: ty(1,5=1,-1=1)|rad(0.0,500=0.0,-100=0.0)|st(0.0,150=0.0,-10=0.0)|pos(set=0,rest=1);
+        // w6d9p2_20_radio_xrdo_radius_mode: ty(1->0:0->2:2)|rad(500=500.0,-100=500.0)|st(50=50.0,150=150.0,-10=150.0)|pos=1].
         "setradiobroadcasttype" | "setradioradius" | "setradiostatic" | "setradioposref" => {
             let Some(r) = subject else { return Some(Ok(zero)) };
             let x = num(args, 0, 0.0);
             let pos = form(args, 0);
             g.set_radio(r, |d| match name {
-                "setradiobroadcasttype" => d.range = x.clamp(0.0, 4.0) as u32,
-                "setradioradius" => d.radius = x.max(0.0) as f32,
-                "setradiostatic" => d.static_percent = x.clamp(0.0, 100.0) as f32,
+                "setradiobroadcasttype" => {
+                    let v = x.trunc();
+                    if v.is_finite() && (0.0..=4.0).contains(&v) {
+                        d.range = v as u32;
+                    }
+                }
+                "setradioradius" => {
+                    if x.is_finite() && x >= 0.0 {
+                        d.radius = x as f32;
+                    }
+                }
+                "setradiostatic" => {
+                    if x.is_finite() && x >= 0.0 {
+                        d.static_percent = x as f32;
+                    }
+                }
                 _ => d.position_ref = pos,
             });
             zero
@@ -167,7 +256,7 @@ pub(crate) fn call(g: &mut Game, _ctx: &RunCtx, name: &str, subject: Option<Form
         }
         // `index item health modFlags`: SetHotkeyItem with the unit's health (-1 any) and
         // weapon mod flags [documented: SetHotkey]; keys 1-8 as SetHotkeyItem, an item the
-        // player carries [hypothesis: as SetHotkeyItem].
+        // player carries (see docs/spec-notes/ext-lutana.md §9).
         "sethotkey" => {
             let Some(k) = usize::try_from(num(args, 0, 0.0) as i64 - 1).ok().filter(|&k| k < 8) else { return Some(Ok(zero)) };
             let Some(item) = form(args, 1) else { return Some(Ok(zero)) };
@@ -211,9 +300,9 @@ pub(crate) fn call(g: &mut Game, _ctx: &RunCtx, name: &str, subject: Option<Form
         // GetIngestibleFlag and the Medicine and Survival boosts of using it read it
         // (`Game::ingest_on`).
         "setingestibleflag" => {
-            let (Some(i), bit) = (form(args, 0).filter(|&i| g.data.sig(i) == Some(*b"ALCH")), num(args, 1, 0.0) as i64) else { return Some(Ok(zero)) };
+            let (Some(i), bit) = (form(args, 0).filter(|&i| g.data.sig(g.unclone(i)) == Some(*b"ALCH")), num(args, 1, 0.0) as i64) else { return Some(Ok(zero)) };
             if bit == 2 || bit == 4 {
-                let now = crate::nvse::record_value(g, i, "ENIT", "flags").and_then(|v| v.num().ok()).unwrap_or(0.0) as u32;
+                let now = u32::from(g.effect_flags(i));
                 let new = if num(args, 2, 0.0) != 0.0 { now | bit as u32 } else { now & !(bit as u32) };
                 g.field_overrides.insert((i, "ENIT/flags".into()), XVal::Num(f64::from(new)));
             }
@@ -247,7 +336,7 @@ pub(crate) fn call(g: &mut Game, _ctx: &RunCtx, name: &str, subject: Option<Form
         // `form`: the plugins that hold it, defining or overriding, in load order
         // [documented: GetFormMods' example].
         "getformmods" => {
-            let Some(f) = form(args, 0) else { return Some(Ok(list(g, Vec::new()))) };
+            let Some(f) = form(args, 0) else { return Some(Ok(XVal::Array(0))) };
             let names: Vec<XVal> = g.data.form_plugins(f).into_iter().map(XVal::Str).collect();
             list(g, names)
         }
@@ -255,3 +344,11 @@ pub(crate) fn call(g: &mut Game, _ctx: &RunCtx, name: &str, subject: Option<Form
     };
     Some(Ok(v))
 }
+
+#[cfg(test)]
+#[path = "w6d10_mapmarker_type_tests.rs"]
+mod w6d10_mapmarker_type_tests;
+
+#[cfg(test)]
+#[path = "w6d9_radio_xrdo_bounds_tests.rs"]
+mod w6d9_radio_xrdo_bounds_tests;

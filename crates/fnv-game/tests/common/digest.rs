@@ -47,15 +47,15 @@ macro_rules! value_fields {
 pub fn data_lines(d: &GameData) -> Vec<String> {
     let mut out = Vec::new();
     map_fields!(
-        out, d, scripts, infos, topics, shared_lines, linked_from, follow_up_targets, topic_defs, packages, patrol_scripts, package_defs, messages, terminals, notes,
+        out, d, scripts, infos, topics, shared_lines, linked_from, chain_continuations, topic_defs, packages, patrol_scripts, package_defs, messages, terminals, notes,
         form_lists, repair_lists, menu_icons, actors, combat_styles, leveled_actors, form_script, edids, edid_of, form_flags, item_order, object_bounds, full_names,
         sigs, reputations, reputation_names, challenges, challenge_thresholds, challenge_defs, regions, magic_effects, effect_items, ingestibles, spell_types,
         spell_flags, race_spells, voices_without_default, armor_enchantments, enchantment_types, child_races, race_older, race_younger, faction_reactions,
-        faction_flags, faction_reputations, cells, owner_ranks, destructibles, weapon_skills, weapon_anim_types, furniture, idle_markers, idles, idle_children,
+        faction_flags, faction_reputations, cells, owner_ranks, destructibles, weapon_skills, weapon_anim_types, weapon_crit_effects, furniture, idle_markers, idles, idle_children,
         image_modifiers, station_flags, perks, actor_value_infos, recipes, camera_paths, camera_shots, recipe_categories, casinos, caravan_cards, caravan_decks,
         need_stages, water_effects, drink_waters, water_damage, radiation_markers, class_services, unit_by_key,
     );
-    value_fields!(out, d, load_order, plugin_versions, quests, lines_moved_by_previous, top_level, greeting, goodbye, ini_texts, scripted_by_cell, default_objects, issues);
+    value_fields!(out, d, load_order, plugin_versions, quests, lines_moved_by_previous, top_level, greeting, goodbye, ini_texts, scripted_by_cell, template_scripted_by_cell, default_objects, issues);
     // In order, with each unit's whole text: the units' ids are their places in this list.
     out.push(format!("units: {} {:016x}", d.units.len(), text_digest(&d.units.iter().map(|c| format!("{:?} {:?} {} {}", c.unit, c.program, c.raw, c.key())).collect::<Vec<_>>())));
     out.push(format!("read_issues: {:016x} {:016x}", ordered(&d.read_issues.counts), ordered(&d.read_issues.samples)));

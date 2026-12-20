@@ -6,6 +6,16 @@ default). A page of its own rather than a section of `generated-lod.md`: that pa
 the distant meshes' bake, while this feature has its own height source, a GPU producer and
 a lighting term, and draws on the generated LOD only as one possible height source.
 
+**Beyond this map's window** (about 45,000 to 82,000 units away) a second, coarser map takes
+over with the row on, in both lighting modes: the far map of [far-shadows.md](far-shadows.md)
+(the same side, four times the texel, 128 × 128 cells, objects from the Level-4 blocks within
+their drawn reach; marched by the same pass into rows `side..2·side` of the same target, and
+read by the same receivers as `T = mix(T_all, min(T_near, T_out), w)`). This page describes the near map; what
+it says of the map's edge is the near map's edge. `NVF_PLAY_DEBUG_TERRAIN_SHADOWS_FAR=off`
+(dev-aids builds) leaves the far map out. With the row on the near map's cells are also raised by
+the placed statics' full models, in both lighting modes (far-shadows.md §9, with the same cut
+out of the cascades' cells); `NVF_PLAY_DEBUG_TERRAIN_SHADOWS_STATICS=off` leaves them out.
+
 Stages: T0 the height source (`engine/nvforever/src/sun_heightfield.rs`), T1 the
 shadow-height producer (`engine/nvforever/src/terrain_shadows.rs`, `terrain_shadows.wesl`),
 T2 the receivers (`engine/nvforever/src/sun_visibility.wesl`, through the sun visibility of
@@ -24,6 +34,90 @@ results, not the frame's whole cost: a recentring copies the grid, a publication
 grid and uploads its image, and T1 then dispatches the whole map in one frame [design: the
 code; the frame cost is not measured].
 
+**The image's mip chain** (#6074). Each publication uploads the full maximum-height mip
+chain with the heights: level m holds, per texel, the highest valid height of the
+`2^m × 2^m` texels of level 0 under it and whether any of them is valid (G = 1), down to one
+texel (10 levels at 512, 11 at 1,024; `sun_heightfield.rs` `build_max_mip_pyramid`,
+`max_mip_level`). This is the maximum mipmap of Tevs et al. [documented: A. Tevs, I. Ihrke,
+H.-P. Seidel, "Maximum mipmaps for fast, accurate, and scalable dynamic height field
+rendering", I3D 2008]; T1's march reads it ("The march" below). The chain adds a third to
+the image (8 MiB → about 10.7 MiB at 1,024 × 1,024, 2 MiB → about 2.7 MiB at 512) [derived
+from the format]. Each publication is a new image asset, so Bevy uploads the whole chain
+into a new texture (reusing the old texture would rewrite level 0 only) [design].
+
+**Under Physical lighting: a finer grid with object occluders** (#6074; `physical-pbr`,
+graphics-enhanced.md §3.25, off in every preset). With Physical lighting on when T0 starts
+(`sun_heightfield.rs` `grid_layout`), the map keeps its footprint and recentring and changes
+three things [design]:
+- 1,024 × 1,024 texels of 128 units (`PHYSICAL_SIDE`, `PHYSICAL_TEXEL`): still 131,072
+  units, 32 × 32 cells, but 32 texels a cell, one LAND vertex spacing a texel, so a texel is
+  the highest of the 2 × 2 LAND vertices on its square. The per-texel overshoot on slopes
+  (T1's "Bounds", T2's bias) halves with the texel.
+- Two loader threads (`PHYSICAL_LOADER_THREADS`) in place of `LOADER_THREADS`.
+- Object occluders: each cell's tile is raised (per texel, the larger value wins) by the
+  heights of the distant-object LOD block that covers it, so mesas, cliffs and large
+  buildings that are objects rather than LAND cast terrain shadows too
+  (`RecordSource::cell_occluder_tile`, `run_request`).
+- Not in the cells the sun's cascades reach (#6482): a publication holds the LAND heights
+  alone in every cell within ⌈R / 4,096⌉ cells (Chebyshev) of the camera's cell, R the last
+  cascade's far bound (8,000 units: the 5 × 5 cells around the camera; 12,000 with Longer
+  sun shadows: 7 × 7), while the sun casts shadow maps. The cascades shade the drawn objects
+  there, and `Vsolid = min(C, T)` would shade them a second time with the Level-4 stand-in,
+  a texel wider than the object and solid under any opening [design: `ObjectCut`,
+  `HeightGrid::heights_cut`, `update_heightfield`; test
+  `object_occluders_stay_out_of_the_cascades_cells`]. The grid keeps each cell's LAND tile
+  beside its merged one; a new cut (the camera's cell or the cascades change) publishes
+  again. Whole cells, so the cut moves only with the camera's cell: objects between the
+  cascades' end and the cut's edge cast no shadow, as with the row off, and a near object no
+  longer casts a long shadow past the cascades through T. With Sun shadows off nothing is
+  cut. The cascades end at a view depth, not a distance, so toward the screen's sides they
+  reach past R and past the cut's edge; the objects there are drawn from the LOD blocks
+  beyond the loaded 5 × 5 cells, so C and T see about the same shape [hypothesis: read from
+  the code, not pictured].
+
+The object occluders come from the Level-4 object LOD blocks the game already draws
+(`lod.rs`: `meshes\landscape\lod\<world>\blocks\<world>.level4.x<X>.y<Y>.nif`, the square
+found from the worldspace's LOD grid origin, `lod::align`, `lod::named_grid_origin`; a child
+worldspace with Use LOD Data reads its parent's, as `lod.rs` does). A block is rasterised
+top-down into a max-height grid at T0's texel (128 × 128 texels for the 4 × 4 cells of a
+square at 128 units) by `rasterize_lod_block_heights`: every shape's triangles are moved to
+game space through all the nodes above it, shapes hidden in the file (flag bit 0 on the
+shape or a node above it) are left out as the drawn model leaves them out, and each triangle
+stamps the interpolated height at every texel centre inside it plus each vertex's own texel
+(so a thin spire or crest is not lost between centres). Triangles that are nearly vertical
+or tiny in plan are skipped, so tree and bush cards, fences and slivers cast nothing:
+twice the plan area under 64 square units, or a normal whose up component is under 0.14 of
+its length (steeper than about 82°) [design: `rasterize_triangle_max`]. Heights outside
+±100,000 units are dropped. A cell with no block keeps its LAND heights alone; the LAND
+validity rule is unchanged (a cell with no LAND is invalid even if a block covers it).
+
+**The block cache** [design: `sun_heightfield.rs` `BlockCache`, `LOD_BLOCK_CACHE_SQUARES`].
+A rasterised square serves its 16 cells, so squares are kept: at most 128 of them, keyed by
+worldspace and the square's south-west cell, each with the texel side it was made at (a
+lookup at another side is a miss and is made again). A square with no block file is kept as
+an empty entry so its file is not looked for again. The 32 × 32-cell window touches at most
+9 × 9 = 81 squares (8 × 8 when it lines up with the LOD grid), so the cap holds the whole
+window with room for a recentring. At 128 × 128 f32 heights a square is 64 KiB, so a full
+cache is at most 8 MiB. When full, the entry evicted is one of another worldspace if any,
+otherwise the one farthest (Chebyshev distance in cells) from the square being added. The
+lock is taken only to look up and to store, never across the file read and the parse; two
+loader threads missing the same square at once both make it, and the second store replaces
+the first with the same heights. Without Physical lighting none of this runs: T0 reads LAND
+only, at 512 × 512 and 256 units, as before (test `display_value_grid_keeps_its_layout`).
+
+What changes in memory at 1,024 × 1,024 [derived from the formats]: T0's image about
+10.7 MiB with its mips, the CPU grid and snapshot 4 MiB of heights each plus masks, T1's two
+`Rgba32Float` targets 16 MiB each (32 MiB, against 8 MiB at 512), the block cache up to
+8 MiB. Physical lighting is fixed for the run at start (`nvf_assets::authored::physical_pbr`),
+so the grid is too [design: `Work::new`]. T2's terms counted in texels follow the map's
+texel size (the uniform carries it, `nvf_sun.terrain.z`): at 128 units the band's floor is
+32 units and the edge fade 512 units, half the figures given under T2 for 256.
+
+Not measured yet: the loader's time per cell with occluders (a block parse per square), the
+pass at 1,024 texels against 512 (four times the texels), and how often an object block
+adds shadow that LAND alone did not (pictures before and after are the PR's own, not in
+this note).
+
 ## T1: the shadow-height map
 
 **What it computes.** For each texel, the shadow height
@@ -38,33 +132,53 @@ direction is the idea of horizon mapping [documented: N. Max, "Horizon mapping: 
 bump-mapped surfaces", The Visual Computer 4(2), 1988]. A max-height mipmap lets a march
 over a height field skip space without stepping over a ridge [documented: A. Tevs, I. Ihrke,
 H.-P. Seidel, "Maximum mipmaps for fast, accurate, and scalable dynamic height field
-rendering", I3D 2008]; T1 does not build one yet (below). The shadow-height form, the step
-schedule and the cadence rule are engineering choices for this engine, not taken from
-those papers.
+rendering", I3D 2008]; T1's march has used one since #6074 (T0's image carries the chain,
+above; "The march" below). The shadow-height form, the early stop and the cadence rule are
+engineering choices for this engine, not taken from those papers.
 
 **The pass** (`terrain_shadows.rs` module notes): a compute pass, one invocation per texel
-(8 × 8 workgroups), reading T0's image with `textureLoad` and writing an `Rg32Float` storage
-texture (`Rgba32Float` since T2): R = S, G = the horizontal distance to the texel that gave
-S (T2's penumbra), −1e30 / 0 where nothing casts, B = the ground's relief around the texel
-(T2's bias). `Rgba32Float` write-only storage is a guaranteed format in wgpu 30 without
-optional features [documented: wgpu-types 30.0.2
-`TextureFormat::guaranteed_format_features`]. It runs in the render graph's `Begin` set,
-only on a frame with a new job; the result is published when the render world has recorded
-the whole dispatch, into one of two targets (the other stays published meanwhile).
+(8 × 8 workgroups), reading T0's image with `textureLoad` and writing an `Rgba16Float`
+storage texture (#8249; previously `Rgba32Float`): R = relative shadow height `S − base_y`
+(`base_y = 0.5 · (bottom + top)`), G = the horizontal distance to the texel that gave S
+divided by 32 (T2's penumbra, fitting the 741,455-unit far diagonal cleanly in `f16`),
+−65,000 / 0 where nothing casts, B = the ground's relief around the texel (T2's bias),
+A = relative ground height `H − base_y` (near) or `S_all − base_y` (far). `Rgba16Float`
+write-only storage is a guaranteed core WebGPU format in wgpu 30 without optional features
+[documented: wgpu-types 30.0.2 `TextureFormat::guaranteed_format_features`]. It runs in the render graph's `Begin` set, only on frames with an active job; the result is published
+when the render world has recorded the whole job, into one of two targets (the other stays
+published meanwhile). A first publication (when no map is published yet) dispatches the whole map
+in one frame so shadows appear at once; subsequent updates while a front map is already published
+time-slice each march across frames in horizontal bands of 128 rows (`TIME_SLICE_ROWS`, 4 frames at
+512 × 512, 8 frames at 1,024 × 1,024; at most one band of one map per frame, near then far;
+[design: #8587 slice 2a; Bauer 2019, SIGGRAPH Advances in Real-Time Rendering, slides 34–35]),
+restarting from row 0 with a new job id if the near or far heightfield changes mid-job so two
+versions are never mixed in the back buffer.
 
-**The march** [engineering choice]. From the receiver texel's centre, at most 96 samples at
-`t_i = 0.5·i + b·i²` texels, b set so the last sample lands on the ray's reach: the nearer
-of the map's edge and `(max − min) / tan(e)`, past which nothing on the map can rise above
-its lowest height. The samples are held 1e-3 texel short of the reach, so the last one lies
-in the last texel the ray crosses inside the map, never on the edge itself (until
-2026-11-17 it fell on or past the edge and ended the march, so a caster in the last step
-before the edge cast nothing). High sun therefore takes few samples (cheap [hypothesis]: the
-pass's time is not measured), and low sun covers the whole map
-with steps that grow as the square root of the distance. Every sampled texel is scored with
-the ray's exact entry distance into it, as the brute-force CPU reference
-(`sun_heightfield::shadow_height_reference`) scores it, and the march stops once a ray
-falling from the map's highest height cannot beat the best so far. The receiver's own texel
-is left out (its maximum is the receiver's own ground), as in the reference.
+**The march** (since #6074: a maximum-mipmap walk [documented: Tevs, Ihrke, Seidel, I3D
+2008, as above]; the details are [design]). From the receiver texel's centre along L, up to
+the ray's reach: the nearer of the map's edge and `(max − min) / tan(e)`, past which nothing
+on the map can rise above its lowest height. The walk starts just past the receiver's own
+texel at mip level 0 and repeats, at most 384 times (`MAX_ITERS`):
+- take the texel of level 0 under the ray at distance t, and the level-m cell holding it
+  (`2^m` texels a side), with the ray's entry and exit distances into that cell;
+- if the cell has no valid texel, or its maximum minus the ray's fall at the cell's entry
+  (`H_max − entry·tan(e)`) cannot beat the best so far, nothing in it can: jump to its exit
+  and go up one level (at most to the last level, `max_mip`: 9 at 512, 10 at 1,024);
+- otherwise, above level 0 go down one level and look again; at level 0 score the texel
+  with the ray's exact entry distance into it (`H − entry·tan(e)`), as the brute-force CPU
+  reference (`sun_heightfield::shadow_height_reference`) scores it, and step to its exit.
+
+Each jump past an exit adds 1e-4 texel (`CELL_EPS`) so the next lookup lands in the next
+cell. The walk stops at the reach, at the map's edge, or once a ray falling from the map's
+highest height cannot beat the best so far. The receiver's own texel is left out (its
+maximum is the receiver's own ground), as in the reference. A coarse cell's entry is never
+later than the entry of any texel inside it, so a skip is safe: a skipped cell cannot hold a
+better texel. High sun reaches a few texels; low sun crosses the map in a few dozen coarse
+jumps where the ground is low, and walks texel by texel only around casters that may win
+[hypothesis: the pass's time is not measured]. `STEPS` (96) and `STEP_MIN` stay in the
+uniform for its layout and the CPU tests, the shader no longer reads them. The quadratic
+schedule this replaced (at most 96 samples at `t_i = 0.5·i + b·i²` texels, 14.5-texel steps
+at the full diagonal) could step over a caster narrower than its step.
 
 **Bounds.**
 - The march visits a subset of the texels the reference visits and scores them alike: its
@@ -78,22 +192,25 @@ is left out (its maximum is the receiver's own ground), as in the reference.
   (90, 1,000) against the reference's (100, 20,000) gives about 0.08 against 0.69 for a
   receiver at 16 under tan e = 0.2), and the bilinear filter has no pointwise reference.
   Ordering rendered visibility would need a receiver-level reference.
-- It is lighter only where it steps over a texel. The longest step is 0.5 texel while the
-  reach is under 48 texels and 14.5 texels (3,700 units) at the full diagonal of 724 texels
-  (`max_step`, test `steps_grow_with_reach`). A caster at least as long along the ray as the
-  local step is always sampled, and for a flat-topped caster S is then within
-  `tan(e) · step` of the reference (tested on synthetic ridges); a narrower caster can be
-  missed. A caster the map's edge cuts shorter than the step is still sampled, by the last
-  sample (only a sliver under 1e-3 texel is missed; tests
-  `march_reaches_casters_near_the_map_edge`, `march_matches_reference_at_low_sun_from_every_side`).
-  A receiver standing on a caster can see the caster's rest as narrower than the step, when
-  its ray leaves it sideways right after the receiver's own texel. Replacing the texel read with a max-pyramid read at the step's level would make
-  the march conservative instead; that is the planned refinement if pictures show leaks.
+- The walk skips only cells that provably cannot beat the best, and scores every other
+  texel the ray crosses at level 0, so a caster one texel wide is no longer stepped over
+  (test `tevs_max_mip_catches_single_texel_far_ridge`: a one-texel ridge 400 texels away on
+  a 512 map, which the quadratic schedule's 14.5-texel steps missed, found within one unit
+  of the reference's S and G; the older tests `march_matches_reference_on_ridge`,
+  `march_reaches_casters_near_the_map_edge` and
+  `march_matches_reference_at_low_sun_from_every_side` hold it to the reference too). Two
+  limits remain. The 384-step cap ends a walk early where the ray must go texel by texel
+  for long (rough ground near the ray's height for many texels at a grazing sun, worst at
+  1,024 texels with a diagonal of 1,448); such a walk keeps the best found so far, so it can
+  only come out lighter [hypothesis: not seen in a test or a picture]. And cells are tested
+  with 1e-4-texel nudges in f32, so a ray passing exactly through a cell corner can in
+  principle skip a corner texel [hypothesis].
 - The heightfield keeps each texel's highest point, so on a slope facing the light S can
   stand up to one texel's relief above the receiver's own ground (test
   `slope_overshoot_is_within_a_texel_of_relief`): T2 needs a slope-scaled bias of about
   `texel · |slope|` (as built: "The bias" under T2).
-- Rays end at the map's edge: a ridge beyond it casts nothing. With T0's recentring the
+- Rays end at the map's edge: a ridge beyond it casts nothing into this map (the far map's
+  S_out brings it in, far-shadows.md). With T0's recentring the
   camera stays at least 11 cells (45,056 units) from the edge.
 
 **Cadence** [engineering choice, #2671 plan]. A new map only when T0's version changes or
@@ -154,10 +271,22 @@ objects, actors, grass, leaves, tree cards, water). The CPU mirrors in sun_visib
 (`terrain_visibility`, `terrain_lit`, `solid_visibility`) follow the shader line for line;
 the constants are in both, a test compares them [design: the files].
 
-**The map as read** (`terrain_shadows.rs` module notes): `Rgba32Float`, R = S, G = the
-caster's horizontal distance, B = the ground's relief around the texel (below), row 0 the
-southernmost; `uv = P.xz · uv_scale + uv_offset`, texel (i, j) spans uv `[i, i+1]/side`.
-Where nothing casts, and on texels with no terrain, R = −1e30 and B = 0.
+**The map as read** (`terrain_shadows.rs` module notes): `Rgba16Float` (#8249), R = `S − base_y`,
+G = caster horizontal distance / 32, B = the ground's relief around the texel (below), row 0
+the southernmost; `uv = P.xz · uv_scale + uv_offset`, texel (i, j) spans uv `[i, i+1]/side`.
+Where nothing casts, and on texels with no terrain, R = −65,000 (`NO_SHADOW_F16`) and B = 0;
+receivers subtract each half's `base_y` from `P.y` once before comparing against R or A.
+
+**A, the ground's height** [design, #6079]. Since #6079 the producer also writes the texel's
+own ground height (stored as `H − base_y` in `Rgba16Float`, and −65,000 `NO_SHADOW_F16` on
+texels with no terrain; before, A was always 0). It is written whether or not there is a
+light to march towards (steps 0 included), so the map keeps the ground's height at night.
+The shadow filter above does not read A. Its one reader is the local-light and ground haze
+pass of the volumetric medium (`medium_air_local.wesl` `sample_terrain_haze`, under Physical
+lighting only), which mixes the four texels' A bilinearly, leaving out those below −60,000
+and adding `base_y` back, to place the ground dust and the valley mist above the ground
+(graphics-enhanced.md, Volumetric light). The CPU mirror `produce_output` writes raw world
+heights (`produce_output_f16` applies the `Rgba16Float` encoding).
 
 **The filter.** The texel-space position `x = uv · side` is taken half a texel back
 (`c = x − 0.5`); the four texels around it (`floor(c)` and `+1`, indices clamped to the map,
@@ -241,8 +370,12 @@ would shorten every shadow by its factor times a texel. The relief costs the pro
 more loads a texel per map and widens the output from `Rg32Float` to `Rgba32Float` (4 MB a
 target at 512 × 512, two targets).
 
-**Edges.** T fades to 1 over the map's last 4 texels (1,024 units; smoothstep of the
-distance to the nearest edge) and is 1 outside the map, before any texture read
+**Edges.** Without a far map, the near term fades to 1 over the map's last 4 texels (1,024
+units; smoothstep of the distance to the nearest edge) and is 1 outside the map, before any
+texture read; with the far map published, that same edge weight `w` combines the two maps as
+`T = mix(T_all, min(T_near, T_out), w)`, so near shadows fade toward the far map's
+every-caster term rather than toward 1, and past the near map `T_all` alone shades
+(far-shadows.md §4)
 [engineering choice: marches end at the edge, so near it nothing is known]. Texels with no
 terrain hold S = −1e30 and shade nothing (test `invalid_texels_shade_nothing`); the bilinear
 filter fades a shadow into such a hole over one texel. Test `map_edge_fades_out`.
@@ -283,10 +416,11 @@ smoke `terrain-shadows`).
 **Freshness.** The image is bound by handle: T1's two targets alternate, and
 `prepare_sun_visibility` compares the bound texture view with the uploaded one every frame,
 so each publication is read from the frame it is extracted on. Nothing relies on a new
-texture per version: T0's new versions are written into the same GPU texture and view
-(the vendored `GpuImage` preparation reuses a texture of the same descriptor with
-`COPY_DST`; earlier notes said every version made a new one, which was wrong), and T1 makes
-a bind group per dispatch; a kept view whose contents change needs nothing rebuilt.
+texture per version, though since #6074 each T0 version is one: a new image asset, so the
+whole mip chain is uploaded (the vendored `GpuImage` preparation, reusing a texture of the
+same descriptor with `COPY_DST`, writes level 0 only; before #6074 T0 had no chain and its
+versions went into the same texture). T1 makes a bind group per dispatch, so it reads
+whichever texture T0's handle names.
 The combine reads nothing of the cascades' configuration, so a cascade change needs no
 update of the uniform. Between two publications the
 map stands still while the sun moves: the step is accepted, not blended [engineering choice:
@@ -336,6 +470,19 @@ change with the row (the cascades already shade it) and ground beyond it does; w
 shadows off a shaded flat area darkens. In three aerial views about 0.3-0.5 % of the pixels
 were slightly brighter with the row on: that was the end band of an earlier version
 (above), since replaced by the plain `min(C, T)`; the views were not taken again.
+
+**The sun's cascades are not changed by this feature.** Terrain shadows take over where the
+cascades end (`Vsolid = min(C, T)`, C = 1 past the last cascade). Their reach is the Shadow
+distance row's distance (`--shadow-distance`, 8,000 units by default) times 1, or times 1.5
+with the row Longer sun shadows (`fine-shadows`, `graphics.rs` `FINE_SHADOW_REACH`), in
+both lighting modes. At 8,000 units with Longer sun shadows the far bounds are 700 / 2,000 /
+5,000 / 12,000 units (Quality, 2,048-texel maps), 1,500 / 3,500 / 7,000 / 12,000 (Quality,
+4,096), 1,500 / 4,500 / 12,000 (Performance) [design: `sky.rs` `shadow_cascade_layout` and
+its test]. A draft of #6074 stretched the row to 3.5 times (28,000 units) under Physical
+lighting, holding the next-to-last bound at 0.34 of the last; that was taken out after
+review, so the row keeps its one meaning. Under Physical lighting T0's finer grid shades from
+the cascades' end on as in display-value mode, and the object occluders from the edge of
+the cells the cascades reach (#6482; "Under Physical lighting" above).
 
 **Not run or not shown yet**: the producer's own GPU time, spikes and a lower-end GPU;
 upscalers and MSAA with the row on; how a publication looks while the sun moves (the run

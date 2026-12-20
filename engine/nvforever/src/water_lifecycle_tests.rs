@@ -3,6 +3,7 @@ use super::*;
 use crate::authored_test_records::{record, sub, tes4, top, z};
 use crate::fly::FlyCam;
 use crate::world::{game_to_bevy, ReadAhead, StreamStats};
+use bevy::ecs::system::RunSystemOnce;
 use bevy::mesh::skinning::SkinnedMeshInverseBindposes;
 use bevy::pbr::DistanceFog;
 use fnv_esm::{LoadOrder, Plugin as EsmPlugin, Schema};
@@ -12,6 +13,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 const WATER: u32 = 0x800;
+const WATER_REMAPPED: u32 = 0x801;
 
 struct EmptyData(PathBuf);
 impl Drop for EmptyData {
@@ -21,25 +23,48 @@ impl Drop for EmptyData {
 }
 
 fn setup() -> (App, Entity, EmptyData) {
+    setup_flags(2, 0)
+}
+
+/// [`setup`] with these CELL DATA flags on every cell (2: has water, 8: No LOD Water) and
+/// WRLD DATA flags on the worldspace (0x10: No LOD Water).
+fn setup_flags(cell_flags: u8, world_flags: u8) -> (App, Entity, EmptyData) {
     // WaterVisual's documented record fields, as decoded by schemas/fnv/sky.json.
     // No image files or installed records are needed by this authored water type.
     let mut visual = vec![0; 196];
     visual[44..48].copy_from_slice(&[20, 170, 210, 0]);
     visual[144..148].copy_from_slice(&7_f32.to_le_bytes());
     visual[148..152].copy_from_slice(&321_f32.to_le_bytes());
+    let mut remapped_visual = vec![0; 196];
+    remapped_visual[40..44].copy_from_slice(&[210, 40, 20, 0]);
+    remapped_visual[44..48].copy_from_slice(&[190, 30, 15, 0]);
+    remapped_visual[144..148].copy_from_slice(&11_f32.to_le_bytes());
+    remapped_visual[148..152].copy_from_slice(&444_f32.to_le_bytes());
     let bytes = [
         tes4(),
         top(
             b"WATR",
-            &record(
-                b"WATR",
-                0,
-                WATER,
-                &[
-                    sub(b"EDID", z("AuthoredLifecycleWater")),
-                    sub(b"DNAM", visual),
-                ],
-            ),
+            &[
+                record(
+                    b"WATR",
+                    0,
+                    WATER,
+                    &[
+                        sub(b"EDID", z("AuthoredLifecycleWater")),
+                        sub(b"DNAM", visual),
+                    ],
+                ),
+                record(
+                    b"WATR",
+                    0,
+                    WATER_REMAPPED,
+                    &[
+                        sub(b"EDID", z("AuthoredRemappedWater")),
+                        sub(b"DNAM", remapped_visual),
+                    ],
+                ),
+            ]
+            .concat(),
         ),
     ]
     .concat();
@@ -56,6 +81,7 @@ fn setup() -> (App, Entity, EmptyData) {
     let mut ws = Worldspace {
         form_id: 1,
         water: Some(WATER),
+        data_flags: world_flags,
         ..Default::default()
     };
     for (n, grid) in [(-1, 0), (0, 0), (1, 0), (4, 0)].into_iter().enumerate() {
@@ -67,7 +93,7 @@ fn setup() -> (App, Entity, EmptyData) {
                 form_id: id,
                 world: Some(1),
                 grid: Some(grid),
-                data_flags: 2,
+                data_flags: cell_flags,
                 water_height: Some(100.0),
                 water_type: Some(WATER),
                 ..Default::default()
@@ -112,6 +138,7 @@ fn setup() -> (App, Entity, EmptyData) {
         centre: None,
         waiting: Vec::new(),
         model_overrides: HashMap::new(),
+        coop_areas: Vec::new(),
         travels: 0,
     };
     static NEXT: AtomicUsize = AtomicUsize::new(0);
@@ -137,7 +164,9 @@ fn setup() -> (App, Entity, EmptyData) {
         .init_resource::<Assets<ShaderBuffer>>()
         .init_resource::<Assets<SkinnedMeshInverseBindposes>>()
         .init_resource::<ModelCache>()
-        .init_resource::<TextureCache>();
+        .init_resource::<TextureCache>()
+        // Whole budgets, as main's: `distant_water`'s surface reads follow the pace.
+        .insert_resource(crate::stream_pace::StreamPace::new(crate::stream_pace::Mode::Off));
     a.world_mut().spawn((WorldRoot, game_to_bevy()));
     let camera = a
         .world_mut()
@@ -303,7 +332,11 @@ fn lod_and_interior_changes_reconcile_real_planes_without_camera_or_count_change
 }
 
 fn fog_setup() -> (App, Entity, EmptyData) {
-    let (mut a, camera, dir) = setup();
+    fog_setup_flags(2, 0)
+}
+
+fn fog_setup_flags(cell_flags: u8, world_flags: u8) -> (App, Entity, EmptyData) {
+    let (mut a, camera, dir) = setup_flags(cell_flags, world_flags);
     let mut sky = crate::sky::authored_session_sky();
     sky.fog_override = Some((17.0, 4500.0));
     a.insert_resource(sky)
@@ -426,4 +459,337 @@ fn leaving_water_into_an_interior_restores_current_lighting_and_preference() {
                 .to_linear()
                 .blue
     );
+}
+
+#[test]
+fn worldspace_clear_resets_loaded_seen_and_rebuilds_planes() {
+    let (mut a, _, _dir) = setup();
+    a.add_systems(Update, distant_water);
+    settle_distant_water(&mut a);
+    let local0 = local_plane(&mut a, (0, 0));
+    a.update();
+    assert!(!a.world().resource::<DistantWater>().planes.contains_key(&(0, 0)));
+    assert_eq!(a.world().resource::<DistantWater>().loaded_seen, vec![(0, 0)]);
+
+    let old_planes: Vec<_> = a.world().resource::<DistantWater>().planes.values().copied().collect();
+    a.world_mut().resource_mut::<Streamer>().loaded.remove(&(0, 0));
+    a.world_mut().despawn(local0);
+    a.world_mut().run_system_once(|mut commands: Commands, mut dw: ResMut<DistantWater>| {
+        // A cell the read budget left for later: the old worldspace's, not to be read in
+        // the new one.
+        dw.unread.push_back((9, 9));
+        // A surface the old worldspace's loaded cell had there (the near rule, a No LOD
+        // Water cell's): the new one has no cell at (9, 9).
+        dw.surfaces.insert((9, 9), Some((1.0, WATER)));
+        dw.wet.insert((9, 9), [0.0; 4]);
+        dw.clear(&mut commands);
+    }).unwrap();
+    let dw = a.world().resource::<DistantWater>();
+    assert!(dw.planes.is_empty());
+    assert!(dw.loaded_seen.is_empty());
+    assert!(dw.unread.is_empty());
+    assert!(!dw.surface_known((9, 9)));
+    a.world_mut().resource_scope(|w, mut dw: Mut<DistantWater>| {
+        let world = w.resource::<WorldData>();
+        assert_eq!(dw.near_surface(world, (9, 9)), None, "the old worldspace's surface is forgotten");
+        assert_eq!(dw.wet_area(world, (9, 9)), None);
+    });
+    assert!(old_planes.iter().all(|e| a.world().get_entity(*e).is_err()));
+
+    settle_distant_water(&mut a);
+    let dw = a.world().resource::<DistantWater>();
+    assert!(dw.planes.contains_key(&(0, 0)));
+    assert_eq!(dw.planes.len(), 3);
+}
+
+#[test]
+fn newly_spawned_water_material_gets_current_sky_in_same_frame() {
+    let (mut a, _, _dir) = setup();
+    let sky = crate::sky::authored_session_sky();
+    let upper = Vec3::from_array(sky.color(ColorType::SkyUpper)).extend(1.0);
+    let horizon = Vec3::from_array(sky.color(ColorType::Horizon)).extend(1.0);
+    assert_ne!(upper, Vec4::ONE, "authored sky must differ from WaterParams placeholder Vec4::ONE");
+    a.insert_resource(sky)
+        .add_systems(Update, (distant_water, update_water_sky.after(distant_water)));
+    settle_distant_water(&mut a);
+    let cache = a.world().resource::<WaterCache>();
+    let mats = a.world().resource::<Assets<WaterMaterial>>();
+    assert_eq!(cache.materials.len(), 1);
+    let mat = mats.get(cache.materials.values().next().unwrap()).unwrap();
+    assert_eq!(mat.params.sky_upper, upper);
+    assert_eq!(mat.params.sky_horizon, horizon);
+}
+
+#[test]
+fn lens_camera_and_hdr_emissive_restore_sync_with_underwater_fog_in_same_frame() {
+    let (mut a, camera, _dir) = fog_setup();
+    let mut screen = crate::imagespace::ScreenModifiers::default();
+    let mut graded_hdr = fnv_world::imagespace::Hdr::default();
+    graded_hdr.v[fnv_world::imagespace::HDR_EMISSIVE_MULT] = 2.0;
+    screen.set_hdr_for_test(fnv_world::imagespace::Hdr::default(), graded_hdr);
+    a.insert_resource(screen)
+        .add_systems(
+            PostUpdate,
+            crate::scope_view::sync_lens_fog.after(crate::underwater::underwater_fog),
+        );
+    let lens = a
+        .world_mut()
+        .spawn((crate::scope_view::LensCamera, DistanceFog::default()))
+        .id();
+
+    a.world_mut().get_mut::<Transform>(camera).unwrap().translation.y = 50.0;
+    a.update();
+    let main_under = a.world().get::<DistanceFog>(camera).unwrap().clone();
+    let lens_under = a.world().get::<DistanceFog>(lens).unwrap().clone();
+    assert!(matches!(
+        main_under.falloff,
+        bevy::pbr::FogFalloff::Linear { start: 7.0, end: 321.0 }
+    ));
+    assert_falloff(&lens_under, &main_under);
+
+    a.world_mut().get_mut::<Transform>(camera).unwrap().translation.y = 200.0;
+    a.update();
+    let sky = a.world().resource::<SkyState>();
+    let rgb = sky.color(fnv_world::sky::ColorType::Fog);
+    let expected = DistanceFog {
+        color: Color::linear_rgba(rgb[0], rgb[1], rgb[2], 1.0),
+        falloff: crate::fog::falloff(17.0, 4500.0, sky.fog_power(), true, sky.emissive_scale() * 2.0),
+        ..Default::default()
+    };
+    assert_falloff(a.world().get::<DistanceFog>(camera).unwrap(), &expected);
+    assert_falloff(a.world().get::<DistanceFog>(lens).unwrap(), &expected);
+}
+
+/// The ripples' and reflection's surface for a loaded cell: the distant one where there is
+/// one, and the cell's own plane, with its wet part, in No LOD Water cells and worldspaces,
+/// which have none.
+#[test]
+fn near_surface_keeps_no_lod_water_cells_and_worlds() {
+    for (cell_flags, world_flags, distant) in [(2, 0, true), (2 | 8, 0, false), (2, 0x10, false)] {
+        let (mut a, _, _dir) = setup_flags(cell_flags, world_flags);
+        a.world_mut().resource_scope(|w, mut dw: Mut<DistantWater>| {
+            let world = w.resource::<WorldData>();
+            assert_eq!(dw.surface(world, (0, 0)).is_some(), distant, "{cell_flags:#x} {world_flags:#x}");
+            assert_eq!(dw.near_surface(world, (0, 0)), Some((100.0, WATER)), "{cell_flags:#x} {world_flags:#x}");
+            // Its wet part too (no landscape: the whole cell), which the reflection's
+            // on-screen test reads.
+            assert_eq!(dw.wet_area(world, (0, 0)), Some([0.0, 0.0, CELL_SIZE, CELL_SIZE]), "{cell_flags:#x} {world_flags:#x}");
+            // The near rule's cached surface gives distant water none where it has none.
+            assert_eq!(dw.surface(world, (0, 0)).is_some(), distant, "{cell_flags:#x} {world_flags:#x}: after near_surface");
+            // A grid square without a cell.
+            assert_eq!(dw.near_surface(world, (9, 9)), None);
+            assert_eq!(dw.wet_area(world, (9, 9)), None);
+        });
+    }
+}
+
+/// Review 2026-11-30: the vanilla look took the camera cell's water from the distant
+/// water, which has none for No LOD Water cells (Zion Canyon's) and worldspaces (Big
+/// MT's), though their loaded cells draw a plane; under it the camera kept the weather's
+/// fog. Now the cell's own plane, as with Water effects.
+#[test]
+fn classic_mode_underwater_fog_in_no_lod_water_cells_and_worlds() {
+    for (cell_flags, world_flags) in [(2 | 8, 0), (2, 0x10)] {
+        let (mut a, camera, _dir) = fog_setup_flags(cell_flags, world_flags);
+        // The distant water has no surface there.
+        let distant = a.world_mut().resource_scope(|w, mut dw: Mut<DistantWater>| dw.surface(w.resource::<WorldData>(), (0, 0)));
+        assert_eq!(distant, None);
+        a.world_mut().get_mut::<Transform>(camera).unwrap().translation.y = 50.0;
+        a.update();
+        assert!(
+            matches!(a.world().get::<DistanceFog>(camera).unwrap().falloff, bevy::pbr::FogFalloff::Linear { start: 7.0, end: 321.0 }),
+            "cell flags {cell_flags:#x}, world flags {world_flags:#x}: the water's under-water fog"
+        );
+    }
+}
+
+#[test]
+fn classic_mode_underwater_fog_honors_water_remaps() {
+    let (mut a, camera, _dir) = fog_setup();
+    a.insert_resource(WaterRemaps([(WATER, WATER_REMAPPED)].into_iter().collect()));
+    a.world_mut().get_mut::<Transform>(camera).unwrap().translation.y = 50.0;
+    a.update();
+    let fog = a.world().get::<DistanceFog>(camera).unwrap();
+    assert!(matches!(
+        fog.falloff,
+        bevy::pbr::FogFalloff::Linear { start: 11.0, end: 444.0 }
+    ));
+    assert!(fog.color.to_linear().red > fog.color.to_linear().blue);
+}
+
+#[test]
+fn plugin_schedules_order_water_materials_and_auxiliary_camera_fog_handoffs() {
+    use bevy::ecs::schedule::Schedules;
+    let mut app = App::new();
+    // Register consumers BEFORE producers so order comes strictly from schedule constraints.
+    app.add_plugins((
+        crate::scope_view::ScopeViewPlugin,
+        crate::extra_camera::ExtraCameraPlugin,
+        crate::reflection::ReflectionPlugin,
+        crate::ripples::RipplesPlugin,
+        crate::underwater::UnderwaterFogPlugin,
+    ));
+    add_update_systems(&mut app);
+
+    let mut update = app.world_mut().resource_mut::<Schedules>().remove(Update).unwrap();
+    update.initialize(app.world_mut()).expect("Update schedule builds");
+    let u_names: Vec<String> = update.systems().expect("initialized").map(|(_, s)| s.name().to_string()).collect();
+    let u_at = |n: &str| u_names.iter().position(|s| s.ends_with(n)).unwrap_or_else(|| panic!("{n} not in {u_names:?}"));
+    assert!(u_at("water::distant_water") < u_at("water::update_water_sky"), "{u_names:?}");
+    assert!(u_at("water::distant_water") < u_at("ripples::update_ripples"), "{u_names:?}");
+
+    let mut post = app.world_mut().resource_mut::<Schedules>().remove(PostUpdate).unwrap();
+    post.initialize(app.world_mut()).expect("PostUpdate schedule builds");
+    let p_names: Vec<String> = post.systems().expect("initialized").map(|(_, s)| s.name().to_string()).collect();
+    let p_at = |n: &str| p_names.iter().position(|s| s.ends_with(n)).unwrap_or_else(|| panic!("{n} not in {p_names:?}"));
+    let fog = p_at("underwater::underwater_fog");
+    assert!(fog < p_at("reflection::update_reflection"), "{p_names:?}");
+    assert!(fog < p_at("scope_view::sync_lens_fog"), "{p_names:?}");
+    assert!(fog < p_at("extra_camera::sync"), "{p_names:?}");
+}
+
+#[test]
+fn async_distant_water_reads_land_records_off_main_thread_and_spawns_wet_planes_only() {
+    use bevy::tasks::{AsyncComputeTaskPool, TaskPool};
+    AsyncComputeTaskPool::get_or_init(TaskPool::default);
+
+    const LAND_WET: u32 = 0x950;
+    const LAND_DRY: u32 = 0x951;
+    let vhgt = |offset: f32| -> Vec<u8> {
+        let mut buf = vec![0u8; 4 + fnv_world::land::SIDE * fnv_world::land::SIDE + 3];
+        buf[0..4].copy_from_slice(&offset.to_le_bytes());
+        buf
+    };
+    let mut visual = vec![0; 196];
+    visual[44..48].copy_from_slice(&[20, 170, 210, 0]);
+    let bytes = [
+        tes4(),
+        top(
+            b"WATR",
+            &record(b"WATR", 0, WATER, &[sub(b"EDID", z("AsyncWater")), sub(b"DNAM", visual)]),
+        ),
+        top(
+            b"LAND",
+            &[
+                record(b"LAND", 0, LAND_WET, &[sub(b"VHGT", vhgt(0.0))]),
+                record(b"LAND", 0, LAND_DRY, &[sub(b"VHGT", vhgt(50.0))]),
+            ]
+            .concat(),
+        ),
+    ]
+    .concat();
+    let plugins = Box::leak(
+        vec![EsmPlugin::parse(&bytes, "AsyncWaterLand.esm".into()).unwrap()].into_boxed_slice(),
+    );
+    let lo = Box::leak(Box::new(LoadOrder::new(plugins).unwrap()));
+    let schemas = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../schemas");
+    let schema = Box::leak(Box::new(Schema::load_dir(schemas.join("fnv")).unwrap()));
+    let mut index = fnv_world::WorldIndex::default();
+    let mut ws = Worldspace {
+        form_id: 1,
+        water: Some(WATER),
+        ..Default::default()
+    };
+    for (id, grid, land) in [(0x900, (-1, 0), Some(LAND_WET)), (0x901, (0, 0), Some(LAND_DRY))] {
+        ws.grid.insert(grid, id);
+        index.cells.insert(
+            id,
+            Cell {
+                form_id: id,
+                world: Some(1),
+                grid: Some(grid),
+                data_flags: 2,
+                water_height: Some(100.0),
+                water_type: Some(WATER),
+                land,
+                ..Default::default()
+            },
+        );
+    }
+    index.worldspaces.insert(1, ws);
+    let world = WorldData {
+        lo,
+        schema,
+        index: Box::leak(Box::new(index)),
+        world: 1,
+        persistent_by_grid: HashMap::new(),
+        imposters: Box::leak(Box::new(fnv_world::imposter::ImposterRegions::build(lo, schema))),
+        weather_regions: &[],
+        dropped_plugins: Vec::new(),
+    };
+    let mut lod = LodState::new(&world, crate::lod::LodSettings::default(), true, None);
+    lod.choose_for_test(vec![(4, -4, 0), (4, 0, 0)]);
+    let streamer = Streamer {
+        radius: 1,
+        loaded: HashMap::new(),
+        fades: HashMap::new(),
+        fade_secs: 0.0,
+        settled: true,
+        arrival: None,
+        per_frame: 1,
+        spawning: HashMap::new(),
+        dying: Vec::new(),
+        ahead: ReadAhead::default(),
+        hide: Vec::new(),
+        interior: None,
+        light_scale: 1.0,
+        managed: HashSet::new(),
+        manage_actors: false,
+        stats: StreamStats::default(),
+        buffer: Default::default(),
+        centre: None,
+        waiting: Vec::new(),
+        model_overrides: HashMap::new(),
+        coop_areas: Vec::new(),
+        travels: 0,
+    };
+    static NEXT_ASYNC: AtomicUsize = AtomicUsize::new(0);
+    let dir = EmptyData(std::env::temp_dir().join(format!(
+        "nvf-water-async-{}-{}",
+        std::process::id(),
+        NEXT_ASYNC.fetch_add(1, Ordering::Relaxed)
+    )));
+    std::fs::create_dir(&dir.0).unwrap();
+    let data = GameData::open_for_plugins(&dir.0, &[] as &[&str], &schemas.join("nif")).unwrap();
+
+    let mut a = App::new();
+    a.add_plugins(TransformPlugin)
+        .insert_resource(world)
+        .insert_resource(lod)
+        .insert_resource(streamer)
+        .insert_resource(data)
+        .init_resource::<DistantWater>()
+        .init_resource::<WaterCache>()
+        .init_resource::<Assets<Mesh>>()
+        .init_resource::<Assets<NifMaterial>>()
+        .init_resource::<Assets<Image>>()
+        .init_resource::<Assets<WaterMaterial>>()
+        .init_resource::<Assets<ShaderBuffer>>()
+        .init_resource::<Assets<SkinnedMeshInverseBindposes>>()
+        .init_resource::<ModelCache>()
+        .init_resource::<TextureCache>()
+        .insert_resource(crate::stream_pace::StreamPace::new(crate::stream_pace::Mode::Off))
+        .add_systems(Update, distant_water);
+    a.world_mut().spawn((WorldRoot, game_to_bevy()));
+
+    // First update dispatches async LAND reads rather than reading synchronously on the main thread.
+    a.update();
+    assert!(!a.world().resource::<DistantWater>().planes.contains_key(&(-1, 0)));
+
+    // Poll until the background batch completes and distant_water spawns the wet plane.
+    for _ in 0..200 {
+        a.update();
+        let dw = a.world().resource::<DistantWater>();
+        if dw.pending_reads.is_empty() && dw.ready.is_empty() && dw.unread.is_empty() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let dw = a.world().resource::<DistantWater>();
+    assert!(dw.pending_reads.is_empty() && dw.in_flight.is_empty());
+    assert!(dw.planes.contains_key(&(-1, 0)), "wet cell below water height spawns a distant plane");
+    assert!(!dw.planes.contains_key(&(0, 0)), "dry cell above water height spawns no distant plane");
+    assert!(dw.surface_known((-1, 0)));
+    assert!(dw.surface_known((0, 0)));
+    let _ = dir;
 }

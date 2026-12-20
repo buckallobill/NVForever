@@ -96,6 +96,40 @@ whenever `IsAnimPlaying` is 0, and on load. Nothing plays `Forward` or `Backward
   when a reference's model is swapped or its root sought (`NotLightSource`). Smoke
   scenario `lights-disable`.
 
+### Standalone dimmer controllers
+
+- [documented: nif.xml TimeControllerFlags / NiTimeController] Controller flags
+  encode Active (`0x8`), manager-controlled (`0x20`), and cycle mode (bits 1–2);
+  `NiTimeController` carries `frequency`, `phase`, `start`, and `stop` times.
+- [hypothesis] In the original game, a standalone (non-manager-controlled)
+  `NiLightDimmerController` drives a point or spot light from a float
+  interpolator and scales the LIGH light's intensity by it.
+- [observed: `docs/spec-notes/nif-engine-gap-audit.md` §3.3 and §1 above] No
+  surveyed base-game mesh carries a standalone (free) `NiLightDimmerController`
+  (`monumentlight01.nif` holds the sole sequence-driven controller, with
+  constant `1.0` keys; counts are seq 1 / free 0 / off 0). This path serves
+  mod models and leaves unmodded base-game playback unchanged.
+- [design] NVForever selects the first readable active controller outside a
+  manager, targeting a point or spot light. The shared cycle reader defaults an
+  absent start, stop, or phase to zero and uses frequency 1 if there is no
+  positive frequency. Reject non-finite resolved timing or span and reversed
+  bounds. Spawn samples at zero elapsed time and the first light update anchors
+  the clock. The cycle multiplies elapsed time by frequency, adds phase, then
+  loops, reverses, or clamps within the start/stop interval. Equal bounds hold
+  the start time.
+- [design] If a sample is unavailable or non-finite, use the target's stored dimmer,
+  or 1 if the stored value is absent or non-finite. Floor negative values at zero.
+  Multiply the light record's intensity and any record flicker or pulse by the
+  sampled dimmer.
+- [design] With black DATA colour, prefer the controller target's finite, usable
+  undimmed diffuse colour so that a stored dimmer of zero can still animate a
+  light on. If that colour is missing, black, or invalid and the ordinary model
+  colour fallback supplies the light's colour, keep the record's intensity and
+  any record flicker or pulse without applying the standalone dimmer. Scripted
+  record colour edits reapply the same rule. Returning to a nonblack record
+  colour resumes dimmer sampling on the original playback clock. Placed and
+  script-created LIGH references use the same source and playback path.
+
 ## 3. Open questions
 
 - **The klaxon at rest** [hypothesis]: while no group plays (alarm not raised), the light

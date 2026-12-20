@@ -100,8 +100,12 @@ layer 27, Invisible Wall, as it passes trigger volumes; what stands behind such 
 the target. The Gun Runners' kiosk (`nv_gunrun_kiosk.nif`, one static body on layer 27,
 306 vertices) stood between the crosshair and the Vendortron inside it (GunRunnerProtectron,
 VendortronRef 0x000F2EAA), so it could not be talked to [observed: fnvtool collide objects,
-#1602]. [hypothesis: by the layer's name; sight and blast cover pass the layer too.] Shots
-and the player still stop at it, and PlaceAtReticle's far ray stops at it.
+#1602]. "The player can activate / loot objects through this layer" [documented: GECK
+wiki "Collision layer", INVISIBLE WALL]. Shots and the player still stop at it, and
+PlaceAtReticle's far ray stops at it. Collision on the see-through layers (Transparent,
+Transparent Small, Transparent Small Anim) still takes the crosshair, but a living actor
+to talk to just behind it is the target when nothing else is offered (#3233,
+docs/spec-notes/simulation.md §5 "Talking through bars").
 
 **Helipad ladder targeting diagnostics (#2528).** [design:
 `engine/nvf-play/src/activate.rs::find_target`, `activate/pick.rs::choose`]
@@ -169,6 +173,19 @@ Open/Close rather than Travel, its FULL supplies Ladder, and absent XATO leaves
 the action unchanged. Default activation toggles that reference's open state.
 [hypothesis, #2528] The opposite body-side placement explains why the plain member
 wins from the landing; exact surface ordering cannot be proved from OBND alone.
+
+**A plain door yields to a load door in its place.** [design, #2528:
+`activate/pick.rs::{to_load_twin,load_twin}`, `TWIN_REACH`] When the crosshair picks
+a door with no XTEL and a door with an XTEL stands in the same cell within 8 units of
+its origin (the nearest such), the load door is the target instead, so the landing
+offers the teleporting ladder `00164C64` and E takes the player along it. A double
+door's leaves stand a leaf's width apart, so they are untouched; the load door must be
+activatable now (present, not refused or disabled), else the plain door stays. The
+plain door is not removed and a script can still activate it by reference.
+[hypothesis] The original offers the teleporting member from the landing (the
+player's report on #2528: the original's ladder takes the player down); observer
+check 171 asks which member and prompt it shows from each side. Smoke scenario
+`helipad-ladder-landing-crosshair` repeats the 2026-11-14 sweep's look 7.
 Whether the original offers this plain door or suppresses it is still unknown.
 
 **No documented animation-based exclusion.** [documented: offline GECK wiki,
@@ -218,7 +235,7 @@ picked through that floor by the bounds fallback. It can still win through the
 down through the floor cannot select the buried door. The transformed OBND above
 does not prove that the actual top ladder geometry is wholly buried.
 
-**Sweep and activation checks.** [design: `tools/smoke/scenarios.toml`,
+**Sweep and activation checks.** [design: `tools/smoke/scenarios/`,
 `engine/nvf-play/src/test_aid/activation_sweep.rs`, `reticle.rs::draw`]
 `helipad-ladder-top-crosshair` uses three configured standing spots and three
 headings per spot (the configured heading, plus/minus 30 degrees), at pitch
@@ -248,7 +265,7 @@ the supplied run settled spot 3 below the deck, as recorded above.
 activation target. [documented: offline GECK wiki GetCrosshairRef,
 https://geckwiki.com/index.php?title=GetCrosshairRef, snapshot 2026-10-28]
 The documented query includes non-activatable references and ignores objects
-without collision. [design: `tools/smoke/scenarios.toml`] The unchanged
+without collision. [design: `tools/smoke/scenarios/`] The unchanged
 `helipad-ladder-top-direct`, `helipad-ladder-bottom-crosshair` and
 `helipad-ladder-bottom-direct` scenarios retain their separate E/direct paths;
 their console XATO diagnostic is an override, not necessarily the drawn prompt.
@@ -294,7 +311,8 @@ is saved: the partner remains the source. Existing snapshots keep their format.
 
 [hypothesis, #2538: not tested in capture run15b_a] A key, pick or script `Unlock`
 through either side unlocks that one source lock. `Lock` on the lockless side creates
-its own lock, as on any door. An own lock always wins, even when unlocked or keyless;
+its own lock, as on any door. A package's lock-doors flag locks the source lock
+instead, keeping its level and key (#7050). An own lock always wins, even when unlocked or keyless;
 two locks on a pair remain independent. Broken-lock and Infiltrator second-try state
 also use the source reference. Only one XTEL hop is followed; an empty pair or a
 missing partner gives no lock [design, #2538: bounded lookup].
@@ -314,3 +332,19 @@ identity, script key replacement without changing access or level, own-lock
 precedence, save restoration, prompts and navigation. Smoke
 `repconn-load-door-lock` exercises the reported tunnel door; it was written without
 running the game.
+
+## 6. Spatial Distance & Cell Space Boundaries (Wave 6D-10)
+
+- `GetDistance`, `GetDistance2D`, and `GetDistance3D` all require both references to share
+  the same space (same interior cell or same exterior worldspace), returning `f32::MAX`
+  (`340282346638528859811704183484516925440.0`) for cross-interior and interior-vs-exterior
+  pairs [observed: Fallout: New Vegas 1.4.0.525 (040020D0) + xNVSE 6.4.9 + JIP LN NVSE
+  57.30 (5730), 2026-11-25, `GSDocMitchellHouse` (`0x00103DF9`), 10 official base masters,
+  read-only console probe `w6d10_02_distance_same_cell_cross_int_and_ext_sentinels`
+  (`tools/capture/nvse/catalogs/wave6d10_world_weather_water_map.json`):
+  `PROBE|w6d10_02_distance_same_cell_cross_int_and_ext_sentinels|same(665.1,665.1,665.1)|self(0.0,0.0,0.0)|dres(857.0,851.3,857.0)|xInt(gt=1:340282346638528859811704183484516925440.0,gt2=1:340282346638528859811704183484516925440.0,gt3=1:340282346638528859811704183484516925440.0)|xExt(gt=1:340282346638528859811704183484516925440.0,gt2=1:340282346638528859811704183484516925440.0,gt3=1:340282346638528859811704183484516925440.0)`;
+  zero DLL, PDB, or third-party source consulted].
+
+## Wave 6D-9 Live Observations (2026-11-25)
+
+- **ActionRef, `SetLinkedReference`, `GetParentCell`/`GetInSameCell`/`IsInInterior`, and disabled actor `Activate`** [observed 2026-11-25, Fallout: New Vegas 1.4.0.525 (`040020D0`) + `xNVSE 6.4.9` + `JIP LN NVSE 57.30 (5730)`, 10 official base masters, `GSDocMitchellHouse` (`0x00103DF9`), isolated clean-room staging (read-only `PrintToConsole`; zero writes to game install or Saves), catalog `tools/capture/nvse/catalogs/wave6d9_dialogue_quests_containers_barter.json`; no DLL, PDB, or third-party source consulted, probes `w6d9_31_activate_actionref_linkedref_parentcell_and_disabled`: `PROBE|w6d9_31_activate_actionref_linkedref_parentcell_and_disabled|act(0,0,hc=0)|lnk(1->0)|par=0|cell(pc=1,s1=1,s0=0,in=1)|disAct(3,1,3)` and `w6d9p2_31_disabled_actor_activate_ticks`: `PROBE|w6d9p2_31_disabled_actor_activate_ticks|dis=1->0|os(3->3->3)`]: confirms `GetActionRef`/`IsActionRef`/`HasActionRef` return `0` outside activation, `SetLinkedReference` sets and 0-arg clears `GetLinkedRef` (`lnk(1->0)`), `GetParentCell`/`GetInSameCell`/`IsInInterior` match, and once `Disable` takes effect (`dis=1` after ticks) a disabled actor cannot activate a door (`os(3->3->3)`).

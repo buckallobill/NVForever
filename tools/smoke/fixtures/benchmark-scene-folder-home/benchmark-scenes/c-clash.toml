@@ -1,0 +1,16 @@
+# Reuses a stock scene's id (benchmark-scene-folder smoke scenario): the folder skips the
+# scene with one warning, so `goodsprings-day` always means the built-in scene.
+schema_version = 1
+
+[[scenes]]
+id = "goodsprings-day"
+world = "WastelandNV"
+cell = "Goodsprings"
+hour = 12.0
+weather = "NVWastelandClear"
+day = 1.0
+warmup_secs = 4.0
+waypoints = [
+  { x = -72650, y = 2150, z = 9210, yaw = 92, pitch = -17, duration_secs = 0 },
+  { x = -69750, y = 2220, z = 8890, yaw = 46, pitch = -15, duration_secs = 4 },
+]

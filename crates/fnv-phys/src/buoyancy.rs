@@ -66,7 +66,12 @@ impl PhysWorld {
         let (mut lo, mut hi) = (f32::INFINITY, f32::NEG_INFINITY);
         for &c in b.colliders() {
             let Some(co) = self.w.colliders.get(c) else { continue };
-            let a = co.compute_aabb();
+            // Buoyancy uses the actual submerged share. The cached box for broad-phase
+            // queries can be larger than the hull when it rotates.
+            let a = co.shape().as_shape::<crate::hull::Hull>().map_or_else(
+                || co.compute_aabb(),
+                |hull| rapier3d::parry::shape::Shape::compute_aabb(hull.polyhedron(), co.position()),
+            );
             lo = lo.min(a.mins.z / self.k);
             hi = hi.max(a.maxs.z / self.k);
         }
@@ -75,9 +80,9 @@ impl PhysWorld {
 
     /// The share of a body's height under water (0 to 1), and none out of water.
     fn submerged(&self, h: RigidBodyHandle) -> Option<f32> {
-        let (lo, hi) = self.body_height(h)?;
         let c = self.w.bodies.get(h)?.center_of_mass() / self.k;
         let surface = self.water_surface_for([c.x, c.y, c.z])?;
+        let (lo, hi) = self.body_height(h)?;
         let f = ((surface - lo) / (hi - lo).max(1e-3)).clamp(0.0, 1.0);
         (f > 0.0).then_some(f)
     }
@@ -106,6 +111,9 @@ impl PhysWorld {
         let g = self.params.gravity * self.k * dt;
         let mut changes = Vec::new();
         for h in self.w.islands.active_bodies() {
+            if self.is_vehicle_body(h) {
+                continue;
+            }
             let Some(b) = self.w.bodies.get(h).filter(|b| b.is_dynamic() && !b.is_sleeping()) else { continue };
             let Some(lift) = self.lift_of(b) else { continue };
             if let Some(f) = self.submerged(h) {

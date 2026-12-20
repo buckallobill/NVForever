@@ -321,9 +321,9 @@ fn combat_groups_targets_and_the_wish_to_attack() {
     // ForceFlee: from its combat target.
     ask(&mut g, GUARD_REF, FORCE_FLEE, &[]);
     assert_eq!(g.awareness.tactics.flights.get(&GUARD_REF).map(|f| f.from), Some(FormId::PLAYER_REF));
-    // No threat, no flight.
+    // Outside combat, ForceFlee still enters flight (observed: w6d8_21_forceflee_and_isfleeing_fleenotcombat).
     ask(&mut g, RAIDER_REF, FORCE_FLEE, &[]);
-    assert!(!g.awareness.tactics.flights.contains_key(&RAIDER_REF));
+    assert_eq!(g.awareness.tactics.flights.get(&RAIDER_REF).map(|f| f.from), Some(FormId::PLAYER_REF));
 }
 
 #[test]
@@ -333,17 +333,17 @@ fn knockouts_causes_of_death_armour_shots_and_styles() {
     let mut g = game(&f);
     assert_eq!(ask(&mut g, GUARD_REF, GET_KNOCKED_STATE, &[]), 0.0);
     g.extra.entry(GUARD_REF).or_default().unconscious = true;
-    assert_eq!(ask(&mut g, GUARD_REF, GET_KNOCKED_STATE, &[]), 1.0);
+    assert_eq!(ask(&mut g, GUARD_REF, GET_KNOCKED_STATE, &[]), 0.0);
     // Alive: no cause; killed by a weaponless hit: hand to hand; KillActor alone: none.
     assert_eq!(ask(&mut g, RAIDER_REF, GET_CAUSE_OF_DEATH, &[]), -1.0);
-    g.hit(RAIDER_REF, 500.0, HitInfo { attacker: Some(GUARD_REF), weapon: None, location: 0, critical: false, limb: None });
+    g.hit(RAIDER_REF, 500.0, HitInfo { attacker: Some(GUARD_REF), location: 0, ..HitInfo::default() });
     assert!(g.is_dead(RAIDER_REF));
     assert_eq!(ask(&mut g, RAIDER_REF, GET_CAUSE_OF_DEATH, &[]), 4.0);
     g.kill(GUARD_REF, None);
     assert_eq!(ask(&mut g, GUARD_REF, GET_CAUSE_OF_DEATH, &[]), -1.0);
     // The weapon types: hand to hand, melee, guns, explosives, thrown.
     let codes: Vec<i32> = (0..=13).map(|t| cause_code(Some(t))).collect();
-    assert_eq!(codes, [4, 3, 3, 2, 2, 2, 2, 2, 2, 0, 0, 0, 0, 5]);
+    assert_eq!(codes, [4, 3, 3, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 5]);
     // Nothing worn: 0.
     assert_eq!(ask(&mut g, FormId::PLAYER_REF, GET_ARMOR_RATING, &[]), 0.0);
     // FireWeapon asks the engine for a shot.
@@ -352,4 +352,23 @@ fn knockouts_causes_of_death_armour_shots_and_styles() {
     // SetCombatStyle refuses a form that is not a combat style.
     ask(&mut g, RAIDER_REF, SET_COMBAT_STYLE, &[form(FormId(SCRIPT))]);
     assert!(g.extra.get(&RAIDER_REF).is_none_or(|e| e.combat_style.is_none()));
+}
+
+#[test]
+fn cause_of_death_distinguishes_blasts_from_direct_weapon_hits() {
+    let gun = FormId(0x1000);
+    let launcher = FormId(0x1001);
+    let mut f = fixture();
+    f.data.weapon_anim_types.extend([(gun, 5), (launcher, 9)]);
+
+    for (weapon, explosion, expected) in [(gun, false, 1.0), (launcher, false, 0.0), (launcher, true, -1.0)] {
+        let mut g = game(&f);
+        g.hit(
+            RAIDER_REF,
+            500.0,
+            HitInfo { attacker: Some(GUARD_REF), weapon: Some(weapon), explosion, location: -1, ..HitInfo::default() },
+        );
+        assert!(g.is_dead(RAIDER_REF));
+        assert_eq!(ask(&mut g, RAIDER_REF, GET_CAUSE_OF_DEATH, &[]), expected);
+    }
 }

@@ -16,11 +16,9 @@ the passes are in the vendored `wgpu-ffx` (`opticalflow.rs`, `frameinterpolation
 **Settings > Graphics > Frame generation: FSR 3.1**, or `--frame-generation`. Off by default,
 saved like every row. It runs when:
 
-- FSR 3.1 is the upscaler that draws, in any mode (Native AA too): it reads the depth and
-  motion FSR gets. Not with DLSS ([dlss-upscaling](dlss-upscaling.md)): frame generation
-  assumes FSR drew the frame, and DLSS's pass makes none of FSR's state; with FSR asked for
-  in a session that loaded Streamline (`NVF_DLSS_PRELOAD=1`), it runs as usual
-  (`frame_gen::usable`, `graphics::fsr_active`, by the effective upscaler);
+- FSR 3.1 or DLSS is the upscaler that draws, in any mode (Native AA too): it reads the
+  upscaled colour, depth and motion the upscaler gets (`frame_gen::usable`,
+  `frame_gen::upscaler_supported`, by the effective upscaler);
 - vsync is on (Vertical sync or Variable refresh): the two frames are paced by the swapchain;
 - the GPU runs the passes: Vulkan with SPIR-V passthrough and read-write storage textures in
   the formats they use (`frame_gen::FrameGenPlugin::finish`);
@@ -31,7 +29,7 @@ saved like every row. It runs when:
   capabilities [observed: their `OpCapability`s], and wgpu-hal 30 does not enable the Vulkan
   1.0 features that would allow them otherwise.
 
-Otherwise the FSR 3.1 choice is dimmed with the reason ("Not on this GPU", "Not with DLSS", "Needs FSR 3.1",
+Otherwise the FSR 3.1 choice is dimmed with the reason ("Not on this GPU", "Needs FSR 3.1 or DLSS",
 "Needs vsync", checked in that order)
 and the log says `frame generation: on but not running (...)`. While it runs, real frames are
 capped slightly below half the refresh rate (78 at 160 Hz) and latency reduction is on
@@ -85,7 +83,22 @@ linear unchanged (`RawRGBToLinear`, transfer function 2).
 
 ### The HUD and menus
 
-AMD's "HUD-less" mode does it: the passes get the frame without the HUD (to interpolate) and
+**The UI as a layer of its own** (2026-11-23, `fg_ui_layer.rs`): after Bevy's `ui_pass` the
+camera's UI phase is drawn a second time, alone, into a display-sized texture cleared to
+transparent black. Every Bevy UI pipeline blends with `ALPHA_BLENDING`, so that texture holds
+the UI premultiplied by its coverage, and `frame = layer.rgb + (1 - layer.a) * frame without
+UI`. The passes then interpolate the frames without the HUD only (no HUD-less mode), and the
+layer is drawn over the generated frame (premultiplied "over"). The generated frame carries
+this real frame's HUD exactly, its see-through and faint parts included. Cost: the UI drawn
+twice and one full-screen blend a real frame. `NVF_FG_UI_LAYER=0` keeps the mode below, for
+comparisons.
+
+*Why it was needed* [observed: #3595, the HP bar's ticks doubled or
+smeared in motion]: the HUD-less mode below takes the HUD's pixel in proportion to how much the
+two frames differ, saturating at about 10% (`CalculateStaticContentFactor`), so the HUD's
+faint parts (glow, soft edges, see-through fills) were mixed with the interpolated scene.
+
+Before the layer (and with `NVF_FG_UI_LAYER=0`), AMD's "HUD-less" mode does it: the passes get the frame without the HUD (to interpolate) and
 the frame with it. Where the two differ, the generated frame takes this frame's HUD pixels
 (`computeInpainting`, weighted by how static they are). So the HUD is never interpolated: the
 generated frame shows the newer real frame's HUD. *Observed* (2026-11-07, Goodsprings, FSR
@@ -162,7 +175,9 @@ Limits and notes:
   apart). The real frame's present falls about 1 ms after the next frame's submit, so the
   render thread is not held [observed 2026-11-08: it kept the cap].
 - **Variable refresh** keeps vsync on (FIFO relaxed); the cap is the lower of the frame
-  generation cap and the page's cap.
+  generation cap and half the page's or variable refresh's cap: those count frames shown, two
+  for each real frame, as they do for DLSS-G (`frame_pace::own_cap`; until 2026-11-23 the
+  page's cap held the real frames here, so a limit of 60 showed 120).
 - **Vsync off** is not supported: the second present would replace the first at once.
 - **Screenshots** (`--screenshot`, F12): Bevy points the camera's output at a screenshot
   texture of its own, and only after the render graph copies it to the screenshot's buffer and
@@ -173,6 +188,14 @@ Limits and notes:
   this one, and the real frame is presented once, so the screenshot and the screen both show
   it. The presenter is handed the frame after `render_system`, once that copy is in the
   stand-in.
+- **HDR output** (#5685): Bevy's blit to an HDR (scRGB) window decodes the SDR range with gamma
+  2.2 and scales it so the HUD's white shows at the HUD brightness (vendored bevy_core_pipeline
+  `blit.wesl`). The real frame reaches the window through that blit (into the stand-in), the
+  generated frame does not: it is still in the main texture's terms. So the presenter's copy of
+  the generated frame does the same decode and scale (`frame_gen::WindowHdr`), as does the copy
+  of the real frame with `NVF_FG_PRESENTER=0`, which is set aside from the main texture. Before,
+  both were plain copies, and with HDR on every other frame showed at another brightness: the
+  screen flickered [observed: player report R-RVLNVLHL; cause read from the code].
 - **An outdated or lost window surface** (a resize, alt-tab, a display mode or HDR change): the
   presenter skips its images and marks the surface; Bevy's `create_surfaces` reconfigures it on
   the render thread before the next frame, size changed or not. The presenter never configures

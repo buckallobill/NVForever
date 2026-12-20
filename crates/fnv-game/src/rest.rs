@@ -122,8 +122,8 @@ pub fn show_sleep_wait_menu(g: &mut Game, _ctx: &Ctx, a: &Args) -> Result<Value,
     none()
 }
 
-/// Whether `actor` counts as a hostile actor for the menu's "enemies are nearby"
-/// refusal. The original's rule is inside its program and not described by any source
+/// Whether `actor` counts as a hostile actor for the menu's enemies-near
+/// refusal (`sNoWaitHostilActorsNear`). The original's rule is inside its program and not described by any source
 /// read (wait-menu.md §9), and NVForever's actors do not fight on their own yet, so this
 /// is what the records say an actor would do on seeing the player [engineering choice]:
 /// a living, enabled actor that is not the player's teammate, unconscious or restrained,
@@ -145,6 +145,18 @@ pub fn hostile_to_player(g: &mut Game, actor: FormId) -> bool {
     let hostile = g.would_attack(actor, FormId::PLAYER_REF);
     tracing::debug!(%actor, hostile, "hostile to the player?");
     hostile
+}
+
+/// How near, in game units, a hostile actor refuses Wait, Sleep and fast travel
+/// (wait-menu.md §9 rule 5, fast-travel.md rule 5) and makes `IsHostilesNearby` true:
+/// the game setting `fHostileActorExteriorDistance` outdoors,
+/// `fHostileActorInteriorDistance` indoors [documented: GECK wiki IsHostilesNearby]. A
+/// value a script set this run or a plugin's record wins; else the built-in default,
+/// 3000 / 2000 (`fnv_sim::settings::BUILTIN_DEFAULTS`, #8957).
+pub fn hostile_distance(world: &fnv_sim::World, indoors: bool) -> f32 {
+    let name = if indoors { "fHostileActorInteriorDistance" } else { "fHostileActorExteriorDistance" };
+    // A record of the wrong size (`Setting::Raw`) falls back to the default as well.
+    world.setting_f32(name).or_else(|| fnv_sim::settings::builtin_default(name)?.as_f32()).unwrap_or_default()
 }
 
 /// Whether the player may not sleep in `bed` because of who owns it, and the owner. The

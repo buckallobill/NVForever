@@ -25,7 +25,8 @@
 //!   Bevy's own, and the call sites only swap `bevy::audio::AddAudioSource` for
 //!   [`AddAudioSource`] here.
 //! - A watcher thread owns the device. It reopens on: the stream's error callback
-//!   (device gone or the stream invalidated; underruns are ignored), the default output
+//!   (device gone or the stream invalidated; underruns are ignored, and an error about the
+//!   timing information only is logged once while the stream plays on, #5496), the default output
 //!   device's id changing (polled every [`POLL`]: one `GetDefaultAudioEndpoint` call,
 //!   cheaper and simpler than a COM `IMMNotificationClient`, works on any cpal host, and
 //!   1 s is inside the ~2 s the owner allowed), and the test aid. Opening tries the
@@ -94,9 +95,12 @@
 //!   stops. The stop is the playing's, never the cached sound's (its samples are shared
 //!   by every player of the file).
 //!
-//! Log lines: `audio output: opened <device> (<rate> Hz, <channels> ch)`, `audio output:
+//! Log lines: `audio output: opened <device> (<rate> Hz, <channels> ch, buffer <frames> frames, <ms> ms)`
+//! (`buffer the device's default` when rodio asked for none; #7598), `audio output:
 //! reopening (<why>)`, `audio output: no device (<why>); sound runs silent until one
-//! appears`, and at the end `audio output summary: opened N times, M reopens, X s mixed,
+//! appears`, `audio output: the stream stopped N times in a row, each within 2 s of opening
+//! (last: <why>); trying again in N s` (#5496, #8573: the wait doubles with each further
+//! quick failure, 5 s to 60 s, and a device change or asked-for reopen tries at once), and at the end `audio output summary: opened N times, M reopens, X s mixed,
 //! Y s since the last open`, then `audio categories: music X s, footstep X s, voice X s,
 //! effects X s, radio X s heard; volumes master N%, music N%, …` (the seconds in which a
 //! category's mixer had sound, before its volume), then `audio categories after volumes:
@@ -104,12 +108,35 @@
 //! turned down leaves to be heard; #1077), then `audio mix: pre peak P, N samples over
 //! full scale; post peak Q, M samples over full scale; K frames limited` (the mix bus's
 //! measurements, peaks to nine decimals: `pre` the summed mix before the limiter, `post`
-//! after it, K the stereo frames it played below unity gain). The stop counts are told
-//! by `crate::sfx`'s report (`sfx hard stops: …`).
+//! after it, K the stereo frames it played below unity gain), then `audio output: the
+//! device got X s, peak P` (what the taps handed the output devices, measured where it
+//! leaves the game, after the mute aid: `(muted: NVF_PLAY_TEST_MUTE)` and a peak of 0 with
+//! it), then `audio output glitches: N underruns, M late pulls` (#7598). The stop counts
+//! are told by `crate::sfx`'s report (`sfx hard stops: …`).
 //!
-//! Test aid (unattended runs only; no effect unless set):
-//! `NVF_PLAY_TEST_AUDIO_REOPEN=<seconds>[,...]` drops the device and opens the default
-//! one again at each time, as a switch of device would.
+//! **Output glitches** (#7598) [design]: an underrun the stream reports and a late pull
+//! of the device's tap (a gap between two pulls longer than the device's buffer lasts,
+//! [`LateWatch`]) are counted in [`Stats`]. The first of the run is warned of at once
+//! (`audio output: the device ran short of sound (…)`), then at most one warning every
+//! [`GLITCH_LOG_EVERY`] (5 min) counts those since the last (`audio output: N underruns,
+//! M late pulls in the last X s (…in all)`), and the exit summary gives the totals; so a
+//! player report's log and warning counts show them without flooding ([`GlitchLog`]).
+//! cpal 0.17 reports underruns from ALSA and JACK only, not WASAPI [observed: cpal 0.17.3
+//! source]: on Windows only the late pulls can show them. The buffer size is rodio's
+//! (about 50 ms, `DeviceSinkBuilder::from_device`) [observed: rodio 0.22.2 source]; it is
+//! left as it is until a report shows underruns.
+//!
+//! Test aids (no effect unless set):
+//! - `NVF_PLAY_TEST_AUDIO_REOPEN=<seconds>[,...]` drops the device and opens the default
+//!   one again at each time, as a switch of device would.
+//! - `NVF_PLAY_TEST_MUTE=1` ([`MUTE_AID`]; the smoke runner sets it for every game it starts,
+//!   `run --audible` leaves it out) [owner 2026-12-05: the tests start with the game muted]:
+//!   the device plays silence and nothing else changes. Every sound plays, ends and is
+//!   logged; the volumes, the mix bus's measurements and the summaries above are those of
+//!   the sound as heard (the device's tap measures each block, then hands the device
+//!   zeros); the device opens and reopens as ever. It drives nothing (one of
+//!   `crate::test_aid`'s measuring aids), so the run stays attended and a load's new run
+//!   keeps it. Log at the start: `test aid: muted (sound systems running): …`.
 
 use std::num::NonZero;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -137,6 +164,18 @@ const CHANNELS: u16 = 2;
 const BLOCK: usize = 512;
 /// How often the watcher drains the mixer while there is no device.
 const DRAIN_STEP: Duration = Duration::from_millis(10);
+/// A stream that fails this soon after it opened counts toward [`FailStreak`] (#5496).
+const QUICK_FAIL: Duration = Duration::from_secs(2);
+/// After this many quick stream failures in a row the watcher stops reopening at once and
+/// waits [`BACKOFF_FIRST`] before the next try (#5496, #8573) [design].
+const GIVE_UP_AFTER: u32 = 5;
+/// The first wait after [`GIVE_UP_AFTER`] quick failures; each further quick failure doubles
+/// it, up to [`BACKOFF_MAX`] (#8573) [design]. A passing CPU spike that starves the stream
+/// (the player's report: POLLERR on every reopen while a cell loads) is over well within it.
+const BACKOFF_FIRST: Duration = Duration::from_secs(5);
+/// The longest wait between tries: a device that keeps failing is tried once a minute for
+/// the rest of the run, never given up for good (#8573) [design].
+const BACKOFF_MAX: Duration = Duration::from_secs(60);
 /// How long a change of volume takes to reach its new level.
 pub const VOLUME_EASE: Duration = Duration::from_millis(20);
 /// A sample louder than this counts as sound for the categories' summary.
@@ -220,14 +259,33 @@ pub struct KeepsSpeed;
 #[derive(Resource, Clone)]
 pub struct SoundVolumes(Arc<Levels>);
 
-struct Levels {
-    master: AtomicU32,
-    categories: [AtomicU32; 5],
+/// Cache-line-isolated meter counters so audio-thread `fetch_add` bursts never dirty
+/// the read-mostly volume sliders cache line [design].
+#[repr(align(64))]
+#[derive(Default)]
+struct MeterCounters {
     /// Stereo frames in which each category's mixer had sound.
     heard: [AtomicU64; 5],
     /// The same, after the category's volume and the master's.
     audible: [AtomicU64; 5],
 }
+
+#[repr(align(64))]
+struct Levels {
+    master: AtomicU32,
+    /// A share of every category's sound on top of the master's: split screen lowers the
+    /// other half's game during a conversation (nvforever `split/sound.rs`); 1 otherwise.
+    duck: AtomicU32,
+    categories: [AtomicU32; 5],
+    /// Bumped whenever master, duck or a category changes so [`Gain`] skips redundant
+    /// slider loads and easing math in the steady state [design].
+    gen: AtomicU64,
+    meters: MeterCounters,
+}
+
+/// Stereo frames accumulated locally in [`Gain`] before flushing `heard`/`audible`
+/// with a single relaxed `fetch_add` (cuts audio-thread atomic RMWs 128x) [design].
+const GAIN_METER_BATCH: u64 = 128;
 
 /// The volumes a new player starts with, in [`SoundCategory::ALL`]'s order: the
 /// original's (`fDefaultMusicVolume` 0.6, `fDefaultFootVolume` 0.5, `fDefaultVoiceVolume`
@@ -241,9 +299,10 @@ impl Default for SoundVolumes {
         let level = |v: f32| AtomicU32::new(v.to_bits());
         SoundVolumes(Arc::new(Levels {
             master: level(1.0),
+            duck: level(1.0),
             categories: DEFAULT_VOLUMES.map(level),
-            heard: Default::default(),
-            audible: Default::default(),
+            gen: AtomicU64::new(1),
+            meters: MeterCounters::default(),
         }))
     }
 }
@@ -255,6 +314,7 @@ impl SoundVolumes {
 
     pub fn set_master(&self, v: f32) {
         self.0.master.store(v.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
+        self.0.gen.fetch_add(1, Ordering::Release);
     }
 
     pub fn get(&self, c: SoundCategory) -> f32 {
@@ -263,11 +323,23 @@ impl SoundVolumes {
 
     pub fn set(&self, c: SoundCategory, v: f32) {
         self.0.categories[c.index()].store(v.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
+        self.0.gen.fetch_add(1, Ordering::Release);
     }
 
-    /// What a category's sound is played at: its volume times the master's.
+    /// The duck in force (split screen, nvforever `split/sound.rs`): 1 for none.
+    pub fn duck(&self) -> f32 {
+        f32::from_bits(self.0.duck.load(Ordering::Relaxed))
+    }
+
+    pub fn set_duck(&self, v: f32) {
+        self.0.duck.store(v.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
+        self.0.gen.fetch_add(1, Ordering::Release);
+    }
+
+    /// What a category's sound is played at: its volume times the master's (and the
+    /// duck's, [`SoundVolumes::duck`]); a change is eased to.
     pub fn gain(&self, c: SoundCategory) -> f32 {
-        self.master() * self.get(c)
+        self.master() * self.get(c) * self.duck()
     }
 }
 
@@ -278,21 +350,63 @@ struct Gain {
     volumes: SoundVolumes,
     category: SoundCategory,
     now: f32,
+    target: f32,
+    seen_gen: u64,
     /// Samples of the stereo frame being counted for the summary, and whether one had
     /// sound before and after the gain.
     counted: u16,
     heard: bool,
     audible: bool,
+    /// Local stereo-frame batch flushed every [`GAIN_METER_BATCH`] frames (and on drop)
+    /// to avoid per-frame atomic RMWs on the mixer thread [design].
+    batch_frames: u64,
+    heard_pending: u64,
+    audible_pending: u64,
 }
 
 impl Gain {
     fn new(inner: MixerSource, volumes: SoundVolumes, category: SoundCategory) -> Gain {
+        let seen_gen = volumes.0.gen.load(Ordering::Acquire);
         let now = volumes.gain(category);
-        Gain { inner, volumes, category, now, counted: 0, heard: false, audible: false }
+        Gain {
+            inner,
+            volumes,
+            category,
+            now,
+            target: now,
+            seen_gen,
+            counted: 0,
+            heard: false,
+            audible: false,
+            batch_frames: 0,
+            heard_pending: 0,
+            audible_pending: 0,
+        }
+    }
+
+    #[inline]
+    fn flush_meters(&mut self) {
+        let idx = self.category.index();
+        if self.heard_pending > 0 {
+            self.volumes.0.meters.heard[idx].fetch_add(self.heard_pending, Ordering::Relaxed);
+            self.heard_pending = 0;
+        }
+        if self.audible_pending > 0 {
+            self.volumes.0.meters.audible[idx].fetch_add(self.audible_pending, Ordering::Relaxed);
+            self.audible_pending = 0;
+        }
+        self.batch_frames = 0;
+    }
+}
+
+impl Drop for Gain {
+    fn drop(&mut self) {
+        self.flush_meters();
     }
 }
 
 /// The most a gain moves per sample ([`VOLUME_EASE`] for the whole way).
+#[inline]
 fn ease_step() -> f32 {
     1.0 / (VOLUME_EASE.as_secs_f32() * RATE as f32 * CHANNELS as f32)
 }
@@ -300,26 +414,35 @@ fn ease_step() -> f32 {
 impl Iterator for Gain {
     type Item = rodio::Sample;
 
+    #[inline]
     fn next(&mut self) -> Option<rodio::Sample> {
-        let target = self.volumes.gain(self.category);
-        let step = ease_step();
-        self.now += (target - self.now).clamp(-step, step);
+        let g = self.volumes.0.gen.load(Ordering::Acquire);
+        if g != self.seen_gen {
+            self.seen_gen = g;
+            self.target = self.volumes.gain(self.category);
+        }
+        let diff = self.target - self.now;
+        if diff != 0.0 {
+            let step = ease_step();
+            self.now += diff.clamp(-step, step);
+        }
         let s = self.inner.next().unwrap_or(0.0);
+        let out = s * self.now;
         self.heard |= s.abs() > HEARD;
-        self.audible |= (s * self.now).abs() > HEARD;
+        self.audible |= out.abs() > HEARD;
         self.counted += 1;
         if self.counted == CHANNELS {
-            if self.heard {
-                self.volumes.0.heard[self.category.index()].fetch_add(1, Ordering::Relaxed);
-            }
-            if self.audible {
-                self.volumes.0.audible[self.category.index()].fetch_add(1, Ordering::Relaxed);
-            }
+            self.heard_pending += u64::from(self.heard);
+            self.audible_pending += u64::from(self.audible);
             self.counted = 0;
             self.heard = false;
             self.audible = false;
+            self.batch_frames += 1;
+            if self.batch_frames >= GAIN_METER_BATCH {
+                self.flush_meters();
+            }
         }
-        Some(s * self.now)
+        Some(out)
     }
 }
 
@@ -338,33 +461,108 @@ impl Source for Gain {
     }
 }
 
+/// Samples pulled per `guarded` panic-boundary call inside [`GuardedSource`]: amortises
+/// `catch_unwind` + thread-local guard overhead 256x without crossing rodio span
+/// boundaries [design].
+const GUARD_CHUNK: usize = 256;
+
 /// A playing sound that ends, instead of taking the audio output thread down with it, when
 /// its decoder panics on a broken part of its file (nvf_assets::guard); every sound
 /// played goes through one. A sample that is not a number (a garbled float file, a gain
 /// from a broken place) is silence, so it cannot spread through the mix and the reverb.
 struct GuardedSource<S> {
     inner: S,
+    buf: [rodio::Sample; GUARD_CHUNK],
+    pos: usize,
+    len: usize,
+    /// Format of the span currently held in `buf[pos..len]`, preserved until the buffer
+    /// drains so mid-stream format changes on `inner` do not leak into the previous span.
+    buf_channels: rodio::ChannelCount,
+    buf_sample_rate: rodio::SampleRate,
+    /// True when the chunk in `buf` reached the end of `inner`'s current span (or EOF),
+    /// so `current_span_len` must report `Some(len - pos)` instead of adding the next span.
+    span_ended: bool,
     dead: bool,
 }
 
 impl<S: Source> GuardedSource<S> {
     fn new(inner: S) -> Self {
-        GuardedSource { inner, dead: false }
+        let buf_channels = inner.channels();
+        let buf_sample_rate = inner.sample_rate();
+        GuardedSource {
+            inner,
+            buf: [0.0; GUARD_CHUNK],
+            pos: 0,
+            len: 0,
+            buf_channels,
+            buf_sample_rate,
+            span_ended: false,
+            dead: false,
+        }
     }
 }
 
 impl<S: Source> Iterator for GuardedSource<S> {
     type Item = rodio::Sample;
 
+    #[inline]
     fn next(&mut self) -> Option<rodio::Sample> {
+        if self.pos < self.len {
+            let s = self.buf[self.pos];
+            self.pos += 1;
+            return Some(s);
+        }
         if self.dead {
             return None;
         }
-        match nvf_assets::guard::guarded(|| Ok(self.inner.next())) {
-            Ok(s) => s.map(|x| if x.is_finite() { x } else { 0.0 }),
+        let inner = &mut self.inner;
+        let buf = &mut self.buf;
+        match nvf_assets::guard::guarded(|| {
+            let span_before = inner.current_span_len();
+            let channels = inner.channels();
+            let sample_rate = inner.sample_rate();
+            let limit = match span_before {
+                Some(0) => 1,
+                Some(n) => n.min(GUARD_CHUNK),
+                None => GUARD_CHUNK,
+            };
+            let mut n = 0;
+            let mut eof = false;
+            while n < limit {
+                match inner.next() {
+                    Some(x) => {
+                        buf[n] = if x.is_finite() { x } else { 0.0 };
+                        n += 1;
+                    }
+                    None => {
+                        eof = true;
+                        break;
+                    }
+                }
+            }
+            let span_ended = eof || span_before.is_some_and(|s| s > 0 && n >= s);
+            Ok((n, channels, sample_rate, span_ended))
+        }) {
+            Ok((0, _, _, _)) => {
+                self.pos = 0;
+                self.len = 0;
+                self.span_ended = false;
+                None
+            }
+            Ok((n, channels, sample_rate, span_ended)) => {
+                self.pos = 1;
+                self.len = n;
+                self.buf_channels = channels;
+                self.buf_sample_rate = sample_rate;
+                self.span_ended = span_ended;
+                Some(self.buf[0])
+            }
             Err(e) => {
                 warn!("audio output: a sound's file broke while playing ({e}); it stops");
                 self.dead = true;
+                self.pos = 0;
+                self.len = 0;
+                self.span_ended = false;
                 None
             }
         }
@@ -376,19 +574,35 @@ impl<S: Source> Source for GuardedSource<S> {
         if self.dead {
             Some(0)
         } else {
-            self.inner.current_span_len()
+            let buffered = self.len - self.pos;
+            if buffered > 0 && self.span_ended {
+                Some(buffered)
+            } else {
+                self.inner.current_span_len().map(|rem| buffered.saturating_add(rem))
+            }
         }
     }
     fn channels(&self) -> rodio::ChannelCount {
-        self.inner.channels()
+        if self.pos < self.len {
+            self.buf_channels
+        } else {
+            self.inner.channels()
+        }
     }
     fn sample_rate(&self) -> rodio::SampleRate {
-        self.inner.sample_rate()
+        if self.pos < self.len {
+            self.buf_sample_rate
+        } else {
+            self.inner.sample_rate()
+        }
     }
     fn total_duration(&self) -> Option<Duration> {
         self.inner.total_duration()
     }
     fn try_seek(&mut self, pos: Duration) -> Result<(), rodio::source::SeekError> {
+        self.pos = 0;
+        self.len = 0;
+        self.span_ended = false;
         self.inner.try_seek(pos)
     }
 }
@@ -438,6 +652,19 @@ pub fn register_settings(app: &mut App) {
                 slider: None,
             },
         );
+        add_setting(
+            app,
+            Setting {
+                key: "sound-occlusion",
+                group: GROUP_SOUND,
+                label: "Sound occlusion",
+                note: "Sounds behind walls, floors and closed doors are quieter and duller, as if heard through them. Off: every sound is heard as if in plain view.",
+                switches: "--sound-occlusion",
+                get: |w| w.resource::<crate::sfx::SfxSettings>().occlusion,
+                set: |w, on| w.resource_mut::<crate::sfx::SfxSettings>().occlusion = on,
+                slider: None,
+            },
+        );
     }
     if app.world().contains_resource::<crate::voice::VoiceSettings>() {
         add_setting(
@@ -466,6 +693,8 @@ pub struct AudioOut {
     stats: Arc<Stats>,
     /// The mix bus the watcher's device (or drain) pulls.
     bus: Arc<Mutex<MixBus>>,
+    /// [`MUTE_AID`]: the devices are handed silence (for the report).
+    muted: bool,
 }
 
 impl AudioOut {
@@ -496,7 +725,14 @@ impl AudioOut {
         });
         let (tx, rx) = channel();
         let bus = Arc::new(Mutex::new(MixBus::new(source)));
-        (AudioOut { mixer, categories, watcher: tx, stats: Arc::new(Stats::default()), bus }, rx)
+        (AudioOut { mixer, categories, watcher: tx, stats: Arc::new(Stats::default()), bus, muted: false }, rx)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn drain_samples(&self, samples: usize) -> Vec<f32> {
+        let mut output = Vec::with_capacity(samples);
+        pull(&self.bus, &self.stats, samples, |sample| output.push(sample));
+        output
     }
 
     /// Takes `samples` (even) from the bus at once, as the drain does without a device:
@@ -527,8 +763,98 @@ pub(crate) fn test_output<T: Decodable + Asset>(app: &mut App) {
 
 enum Command {
     Reopen(&'static str),
-    /// The open stream reported an error (sent from cpal's thread).
-    StreamFailed(String),
+    /// The stream of the given open (the watcher's count of opens) reported an error (sent
+    /// from cpal's thread, the first time only). An error of an older open is stale (#8573).
+    StreamFailed(u64, String),
+    /// The open stream reported an error it plays on after (sent from cpal's thread, the
+    /// first time only).
+    StreamWarned(String),
+}
+
+/// What the watcher does with an error from the open stream (#5496).
+#[derive(Debug, PartialEq, Eq)]
+enum StreamErrorAction {
+    /// Count it and keep the stream: an underrun, which the device recovers from by
+    /// itself (#7598: counted in [`Stats::underruns`], logged by [`GlitchLog`]).
+    Count,
+    /// Say so once and keep the stream: the error is about the timing information only.
+    /// cpal's ALSA backend reports a hardware timestamp that reads a hair before the
+    /// stream's trigger timestamp ("get_htstamp ... was earlier than get_trigger_htstamp",
+    /// cpal 0.17 `stream_timestamp_hardware`) and skips that period, but the stream goes
+    /// on [observed: cpal 0.17.3 source, `output_stream_worker` continues]. Reopening
+    /// starts a new trigger time and meets the same check again: the 130 reopens of #5496.
+    Warn,
+    /// Reopen the device: it is gone, the stream was invalidated, or the backend failed.
+    Reopen,
+}
+
+fn stream_error_action(e: &rodio::cpal::StreamError) -> StreamErrorAction {
+    use rodio::cpal::StreamError;
+    match e {
+        StreamError::BufferUnderrun => StreamErrorAction::Count,
+        StreamError::BackendSpecific { err } if err.description.contains("get_trigger_htstamp") => StreamErrorAction::Warn,
+        _ => StreamErrorAction::Reopen,
+    }
+}
+
+/// One open stream's errors as its error callback sees them: what to tell the watcher.
+struct StreamErrors {
+    generation: u64,
+    warned: bool,
+    failed: bool,
+}
+
+impl StreamErrors {
+    fn new(generation: u64) -> StreamErrors {
+        StreamErrors { generation, warned: false, failed: false }
+    }
+
+    /// The message for the watcher about `e`, if any: a warning and a failure the first time
+    /// each, nothing for an underrun (counted by the caller). cpal's ALSA worker reports a
+    /// POLLERR and polls again without preparing the device, so the same error comes back at
+    /// once, over and over, until the stream is dropped [observed: cpal 0.17.3 source,
+    /// `poll_descriptors_and_prepare_buffer` and `output_stream_worker`]; queued behind the
+    /// reopen, the copies were counted as quick failures of the streams opened after it
+    /// [hypothesis: the four reopens within 0.4 s of #8573's report] (#8573).
+    fn tell(&mut self, e: &rodio::cpal::StreamError) -> Option<Command> {
+        match stream_error_action(e) {
+            StreamErrorAction::Count => None,
+            StreamErrorAction::Warn if self.warned => None,
+            StreamErrorAction::Warn => {
+                self.warned = true;
+                Some(Command::StreamWarned(e.to_string()))
+            }
+            StreamErrorAction::Reopen if self.failed => None,
+            StreamErrorAction::Reopen => {
+                self.failed = true;
+                Some(Command::StreamFailed(self.generation, e.to_string()))
+            }
+        }
+    }
+}
+
+/// Stream failures soon after opening, in a row: a device whose stream fails every time
+/// it opens is not reopened in a tight loop (#5496), but tried again after a wait that
+/// grows, never given up for the rest of the run (#8573).
+#[derive(Default)]
+struct FailStreak {
+    count: u32,
+}
+
+impl FailStreak {
+    /// The open stream failed `open_for` after it opened: `None` to reopen at once, else how
+    /// long to wait before the next try. A failure later than [`QUICK_FAIL`] starts the count
+    /// over (and the wait with it).
+    fn failed(&mut self, open_for: Duration) -> Option<Duration> {
+        self.count = if open_for < QUICK_FAIL { self.count + 1 } else { 1 };
+        let over = self.count.checked_sub(GIVE_UP_AFTER + 1)?;
+        Some(BACKOFF_FIRST.saturating_mul(1u32 << over.min(16)).min(BACKOFF_MAX))
+    }
+
+    /// The default device changed or a reopen was asked for: try again from nothing.
+    fn reset(&mut self) {
+        *self = FailStreak::default();
+    }
 }
 
 #[derive(Default)]
@@ -547,6 +873,15 @@ struct Stats {
     post_peak: AtomicU32,
     post_over: AtomicU64,
     limited: AtomicU64,
+    /// What the taps handed the output devices ([`Tap`]): the samples and the loudest of
+    /// them (bits as the peaks above), after the mute aid.
+    handed: AtomicU64,
+    handed_peak: AtomicU32,
+    /// Underruns the open stream reported (`StreamError::BufferUnderrun`; #7598).
+    underruns: AtomicU64,
+    /// Late pulls: the device's tap waited longer than the device's buffer lasts between
+    /// two pulls ([`LateWatch`]; #7598).
+    late: AtomicU64,
 }
 
 impl Stats {
@@ -883,7 +1218,7 @@ impl StopControl {
         self.0.stop.load(Ordering::Relaxed)
     }
 
-    fn set_speed(&self, speed: f32) {
+    pub(crate) fn set_speed(&self, speed: f32) {
         self.0.speed.store(speed.to_bits(), Ordering::Relaxed);
     }
 }
@@ -907,6 +1242,7 @@ pub(crate) struct DeclickSource<S> {
     /// The gain of the frame being played and the samples of it still to come.
     gain: f32,
     left: u16,
+    channels: u16,
     /// Fading (a stop was seen at a frame's start); ended (it never plays again).
     fading: bool,
     done: bool,
@@ -914,7 +1250,8 @@ pub(crate) struct DeclickSource<S> {
 
 impl<S: Source> DeclickSource<S> {
     fn new(inner: S, control: &StopControl) -> DeclickSource<S> {
-        DeclickSource { inner, control: control.0.clone(), gain: 1.0, left: 0, fading: false, done: false }
+        let channels = inner.channels().get().max(1);
+        DeclickSource { inner, control: control.0.clone(), gain: 1.0, left: 0, channels, fading: false, done: false }
     }
 
     /// How much the gain falls in a frame of the source: [`DECLICK_FADE`] of playing time
@@ -954,7 +1291,7 @@ impl<S: Source> Iterator for DeclickSource<S> {
                 self.fading = true;
                 self.gain = (self.gain - self.step()).max(0.0);
             }
-            self.left = self.inner.channels().get().max(1);
+            self.left = self.channels;
         }
         self.left -= 1;
         if self.fading && self.gain <= 0.0 {
@@ -990,6 +1327,50 @@ impl<S: Source> Source for DeclickSource<S> {
     }
     fn try_seek(&mut self, pos: Duration) -> Result<(), rodio::source::SeekError> {
         self.inner.try_seek(pos)
+    }
+}
+
+/// Modulates a live or pending sound's volume and playback speed without
+/// restarting it. Updates `PlaybackSettings` (so pending-decode sounds and
+/// future `SoundSpeed` changes inherit the new pitch/volume) and, if an active
+/// `AudioSink` is already attached, applies the new volume/speed immediately
+/// (keeping `StopControl`'s declick fade speed synchronized).
+#[allow(clippy::too_many_arguments)]
+pub fn modulate_sound(
+    settings: &mut PlaybackSettings,
+    sink: Option<&mut AudioSink>,
+    control: Option<&StopControl>,
+    category: SoundCategory,
+    keeps_speed: bool,
+    global_volume: f32,
+    slow_speed: f32,
+    linear_volume: f32,
+    pitch: f32,
+) {
+    let clamped_vol = if linear_volume.is_finite() {
+        linear_volume.clamp(0.0, 4.0)
+    } else {
+        0.0
+    };
+    let clamped_pitch = if pitch.is_finite() {
+        pitch.clamp(0.1, 4.0)
+    } else {
+        1.0
+    };
+    settings.volume = Volume::Linear(clamped_vol);
+    settings.speed = clamped_pitch;
+    if let Some(sink) = sink {
+        let effective_vol = Some(clamped_vol * global_volume)
+            .filter(|v| v.is_finite())
+            .unwrap_or(0.0)
+            .clamp(0.0, 4.0);
+        let effective_speed =
+            (clamped_pitch * speed_factor(slow_speed, category, keeps_speed)).clamp(0.05, 8.0);
+        sink.set_volume(Volume::Linear(effective_vol));
+        sink.set_speed(effective_speed);
+        if let Some(c) = control {
+            c.set_speed(effective_speed);
+        }
     }
 }
 
@@ -1039,13 +1420,20 @@ pub struct AudioOutPlugin;
 impl Plugin for AudioOutPlugin {
     fn build(&self, app: &mut App) {
         let volumes = SoundVolumes::default();
-        let (out, rx) = AudioOut::new(&volumes);
+        let (mut out, rx) = AudioOut::new(&volumes);
+        let muted = mutes(std::env::var(MUTE_AID).ok().as_deref());
+        out.muted = muted;
         let (shared, thread_tx, thread_stats) = (out.bus.clone(), out.watcher.clone(), out.stats.clone());
         if let Err(e) = std::thread::Builder::new()
             .name("audio output".into())
-            .spawn(move || watch(shared, rx, thread_tx, thread_stats))
+            .spawn(move || watch(shared, rx, thread_tx, thread_stats, muted))
         {
             warn!("audio output: no watcher thread ({e}); no sound");
+        }
+        if muted {
+            app.add_systems(Startup, || {
+                info!("test aid: muted (sound systems running): NVF_PLAY_TEST_MUTE gives the output device silence; every sound, volume and measurement is as heard")
+            });
         }
         app.insert_resource(out)
             .insert_resource(volumes)
@@ -1053,7 +1441,7 @@ impl Plugin for AudioOutPlugin {
             .init_resource::<SoundSpeed>()
             .init_resource::<SoundStops>()
             .add_systems(Update, test_reopen)
-            .add_systems(PostUpdate, follow_sound_speed.before(AudioOutSystems))
+            .add_systems(PostUpdate, (follow_sound_speed, follow_split_sound.run_if(resource_exists::<SplitSound>)).before(AudioOutSystems))
             .add_systems(Last, report)
             .add_audio_source::<AudioSource>()
             .init_asset_loader::<AudioLoader>();
@@ -1062,6 +1450,31 @@ impl Plugin for AudioOutPlugin {
 
 #[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct AudioOutSystems;
+
+/// Split screen's player 2 (nvforever `split.rs`, `split/sound.rs`): while the players
+/// are together (`own_world` false) this game plays only its interface's sounds
+/// ([`KeepsSpeed`]) and the voice of its own conversation ([`OwnConversation`]); player
+/// 1's game plays the world for both, so nothing is heard twice. While they are apart,
+/// this game plays its own world too [design: player 2
+/// gets sounds when they are not in the same area as the host].
+#[derive(Resource, Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SplitSound {
+    pub own_world: bool,
+}
+
+impl SplitSound {
+    /// Whether a sound plays muted in this game (`split` its [`SplitSound`], if it is
+    /// player 2's).
+    pub fn mutes(split: Option<&SplitSound>, keeps: bool, own_conversation: bool) -> bool {
+        split.is_some_and(|s| !s.own_world) && !keeps && !own_conversation
+    }
+}
+
+/// The voice of this game's player's own conversation: split screen's player 2 always
+/// plays it ([`SplitSound`]); a conversation runs in that player's own game, so no other
+/// game plays it.
+#[derive(Component, Clone, Copy, Debug, Default)]
+pub struct OwnConversation;
 
 /// A `PlaybackMode::Despawn` sound: despawned when it ends (Bevy's marker is crate-private).
 #[derive(Component)]
@@ -1084,20 +1497,28 @@ impl AddAudioSource for App {
     }
 }
 
+/// [design] rodio 0.22.2 (source/repeat.rs) buffers the first pass for replay.
+/// A looping PcmDecoder wraps internally, so that pass would grow forever.
+/// A duration still cuts a finite clip out of the stream for rodio to repeat.
+fn needs_buffered_repeat(source: &dyn std::any::Any, settings: &PlaybackSettings) -> bool {
+    matches!(settings.mode, PlaybackMode::Loop)
+        && (settings.duration.is_some() || !source.downcast_ref::<crate::sfx::PcmSound>().is_some_and(crate::sfx::PcmSound::loops_in_decoder))
+}
+
 /// Starts every `AudioPlayer<T>` without a sink whose asset has loaded (as Bevy's
 /// `play_queued_audio_system`, plain sinks only).
 #[allow(clippy::type_complexity)]
 fn play_queued<T: Decodable + Asset>(
     out: Option<Res<AudioOut>>,
     sources: Res<Assets<T>>,
-    global: Res<GlobalVolume>,
+    (global, split): (Res<GlobalVolume>, Option<Res<SplitSound>>),
     slow: Res<SoundSpeed>,
-    queued: Query<(Entity, &AudioPlayer<T>, &PlaybackSettings, Option<&SoundCategory>, Has<KeepsSpeed>), Without<AudioSink>>,
+    queued: Query<(Entity, &AudioPlayer<T>, &PlaybackSettings, Option<&SoundCategory>, Has<KeepsSpeed>, Has<OwnConversation>), Without<AudioSink>>,
     mut warned: Local<bool>,
     mut commands: Commands,
 ) {
     let Some(out) = out else { return };
-    for (entity, player, settings, category, keeps) in &queued {
+    for (entity, player, settings, category, keeps, own_conversation) in &queued {
         let Some(source) = sources.get(&player.0) else { continue };
         if settings.spatial && !*warned {
             *warned = true;
@@ -1118,7 +1539,7 @@ fn play_queued<T: Decodable + Asset>(
         let control = StopControl::new(speed);
         // The whole sound, its repeat included, goes through the declick (a stop inside
         // the repeat would let the repeat start it again).
-        let looped = matches!(settings.mode, PlaybackMode::Loop);
+        let looped = needs_buffered_repeat(source, settings);
         match (settings.start_position, settings.duration, looped) {
             (Some(s), Some(d), true) => append_declicked(&sink, decoder.skip_duration(s).take_duration(d).repeat_infinite(), &control),
             (Some(s), None, true) => append_declicked(&sink, decoder.skip_duration(s).repeat_infinite(), &control),
@@ -1130,7 +1551,7 @@ fn play_queued<T: Decodable + Asset>(
             (None, None, false) => append_declicked(&sink, decoder, &control),
         }
         let mut sink = AudioSink::new(sink);
-        if settings.muted {
+        if settings.muted || SplitSound::mutes(split.as_deref(), keeps, own_conversation) {
             sink.mute();
         }
         sink.set_speed(speed);
@@ -1145,6 +1566,22 @@ fn play_queued<T: Decodable + Asset>(
             PlaybackMode::Despawn => e.insert((sink, control, DespawnWhenDone)),
             PlaybackMode::Remove => e.insert((sink, control, RemoveWhenDone)),
         };
+    }
+}
+
+/// Split screen's player 2: when the players come together or go apart ([`SplitSound`]),
+/// the world's sounds already playing go silent or are heard (a loop's ambience, a song
+/// from a radio), as new ones start.
+#[allow(clippy::type_complexity)]
+fn follow_split_sound(split: Option<Res<SplitSound>>, mut sinks: Query<(&mut AudioSink, &PlaybackSettings, Has<KeepsSpeed>, Has<OwnConversation>)>) {
+    let Some(split) = split.filter(|s| s.is_changed()) else { return };
+    for (mut sink, settings, keeps, own_conversation) in &mut sinks {
+        let mute = settings.muted || SplitSound::mutes(Some(&split), keeps, own_conversation);
+        if mute && !sink.is_muted() {
+            sink.mute();
+        } else if !mute && sink.is_muted() {
+            sink.unmute();
+        }
     }
 }
 
@@ -1221,18 +1658,55 @@ fn cleanup_finished<T: Decodable + Asset>(
     }
 }
 
+/// Test aid `NVF_PLAY_TEST_MUTE=1` (module notes): the device plays silence, all else as heard.
+pub const MUTE_AID: &str = "NVF_PLAY_TEST_MUTE";
+
+/// Whether [`MUTE_AID`]'s value mutes the device: `1`. Any other value (`0`, as a smoke
+/// scenario that is to be heard sets it) or none leaves the sound on.
+fn mutes(value: Option<&str>) -> bool {
+    value.is_some_and(|v| v.trim() == "1")
+}
+
 /// The device's view of the run-long mixer: never ends (silence when nothing plays), so
-/// the device mixer keeps it.
+/// the device mixer keeps it. Muted ([`MUTE_AID`]), it hands the device silence once the
+/// bus has measured each block, so the bus runs as for a device that is heard.
 struct Tap {
     shared: Arc<Mutex<MixBus>>,
     stats: Arc<Stats>,
+    muted: bool,
     buf: Vec<f32>,
     pos: usize,
+    late: LateWatch,
 }
 
 impl Tap {
-    fn new(shared: Arc<Mutex<MixBus>>, stats: Arc<Stats>) -> Tap {
-        Tap { shared, stats, buf: Vec::with_capacity(BLOCK), pos: 0 }
+    fn new(shared: Arc<Mutex<MixBus>>, stats: Arc<Stats>, muted: bool, buffer: Option<Duration>) -> Tap {
+        Tap { shared, stats, muted, buf: Vec::with_capacity(BLOCK), pos: 0, late: LateWatch::new(buffer) }
+    }
+}
+
+/// Late pulls of the device's tap (#7598) [design]: the device asks for sound while it
+/// still holds at most one buffer of it, so a gap between two pulls longer than the
+/// buffer lasts means it ran out in between [hypothesis: holds for a stream that fills
+/// its whole buffer, as cpal's WASAPI and ALSA streams do]. Counted where the backend
+/// reports no underruns of its own: cpal 0.17 reports them on ALSA and JACK only, not
+/// on WASAPI [observed: cpal 0.17.3 source, `StreamError::BufferUnderrun` sent only from
+/// `host/alsa` and `host/jack`]. A stream whose buffer size is not known is not watched.
+struct LateWatch {
+    limit: Option<Duration>,
+    last: Option<Instant>,
+}
+
+impl LateWatch {
+    fn new(limit: Option<Duration>) -> LateWatch {
+        LateWatch { limit, last: None }
+    }
+
+    /// A pull at `now`: whether it came late (the first pull after opening never does).
+    fn pull(&mut self, now: Instant) -> bool {
+        let late = matches!((self.limit, self.last), (Some(limit), Some(last)) if now.saturating_duration_since(last) > limit);
+        self.last = Some(now);
+        late
     }
 }
 
@@ -1242,7 +1716,15 @@ impl Iterator for Tap {
     fn next(&mut self) -> Option<rodio::Sample> {
         if self.pos == self.buf.len() {
             self.buf.clear();
-            pull(&self.shared, &self.stats, BLOCK, |s| self.buf.push(s));
+            let muted = self.muted;
+            if self.late.pull(Instant::now()) {
+                self.stats.late.fetch_add(1, Ordering::Relaxed);
+            }
+            pull(&self.shared, &self.stats, BLOCK, |s| self.buf.push(if muted { 0.0 } else { s }));
+            // What the device gets, measured where it leaves the game.
+            let peak = self.buf.iter().fold(0.0f32, |p, s| p.max(s.abs()));
+            self.stats.handed.fetch_add(self.buf.len() as u64, Ordering::Relaxed);
+            self.stats.handed_peak.fetch_max(peak.to_bits(), Ordering::Relaxed);
             self.pos = 0;
         }
         self.pos += 1;
@@ -1284,8 +1766,10 @@ fn device_name(device: &rodio::cpal::Device) -> String {
     device.description().map(|d| d.name().to_string()).unwrap_or_else(|_| "an unnamed device".into())
 }
 
-/// Opens the default output device, else the first other one that opens, and taps the mixer.
-fn open(shared: &Arc<Mutex<MixBus>>, tx: &Sender<Command>, stats: &Arc<Stats>) -> Result<MixerDeviceSink, String> {
+/// Opens the default output device, else the first other one that opens, and taps the mixer
+/// (muted with [`MUTE_AID`]: [`Tap`]).
+/// `generation` tags the stream's errors (#8573).
+fn open(shared: &Arc<Mutex<MixBus>>, tx: &Sender<Command>, stats: &Arc<Stats>, muted: bool, generation: u64) -> Result<MixerDeviceSink, String> {
     let host = rodio::cpal::default_host();
     let mut candidates: Vec<rodio::cpal::Device> = host.default_output_device().into_iter().collect();
     let default = candidates.first().and_then(|d| d.id().ok());
@@ -1296,10 +1780,15 @@ fn open(shared: &Arc<Mutex<MixBus>>, tx: &Sender<Command>, stats: &Arc<Stats>) -
     for device in candidates {
         let name = device_name(&device);
         let tx = tx.clone();
+        let counts = stats.clone();
+        let mut errors = StreamErrors::new(generation);
         let opened = DeviceSinkBuilder::from_device(device).and_then(|b| {
             b.with_error_callback(move |e: rodio::cpal::StreamError| {
-                if !matches!(e, rodio::cpal::StreamError::BufferUnderrun) {
-                    let _ = tx.send(Command::StreamFailed(e.to_string()));
+                if stream_error_action(&e) == StreamErrorAction::Count {
+                    counts.underruns.fetch_add(1, Ordering::Relaxed);
+                }
+                if let Some(command) = errors.tell(&e) {
+                    let _ = tx.send(command);
                 }
             })
             .open_stream()
@@ -1308,8 +1797,13 @@ fn open(shared: &Arc<Mutex<MixBus>>, tx: &Sender<Command>, stats: &Arc<Stats>) -
             Ok(mut sink) => {
                 sink.log_on_drop(false);
                 let config = sink.config();
-                info!("audio output: opened {name} ({} Hz, {} ch)", config.sample_rate(), config.channel_count());
-                sink.mixer().add(Tap::new(shared.clone(), stats.clone()));
+                let buffer = match config.buffer_size() {
+                    rodio::cpal::BufferSize::Fixed(frames) => Some(*frames),
+                    rodio::cpal::BufferSize::Default => None,
+                };
+                let lasts = buffer.map(|f| Duration::from_secs_f64(f as f64 / config.sample_rate().get() as f64));
+                info!("audio output: opened {name} ({} Hz, {} ch, {})", config.sample_rate(), config.channel_count(), buffer_text(buffer, lasts));
+                sink.mixer().add(Tap::new(shared.clone(), stats.clone(), muted, lasts));
                 stats.opens.fetch_add(1, Ordering::Relaxed);
                 stats.frames_at_open.store(stats.frames.load(Ordering::Relaxed), Ordering::Relaxed);
                 return Ok(sink);
@@ -1322,21 +1816,92 @@ fn open(shared: &Arc<Mutex<MixBus>>, tx: &Sender<Command>, stats: &Arc<Stats>) -
     Err(first_err.unwrap_or_else(|| "no output device".into()))
 }
 
+/// The opened line's buffer size: frames asked for and how long they last.
+fn buffer_text(frames: Option<u32>, lasts: Option<Duration>) -> String {
+    match (frames, lasts) {
+        (Some(f), Some(d)) => format!("buffer {f} frames, {:.1} ms", d.as_secs_f64() * 1000.0),
+        _ => "buffer the device's default".into(),
+    }
+}
+
+/// How often at most a line counts the glitches since the last one (#7598) [design].
+const GLITCH_LOG_EVERY: Duration = Duration::from_secs(300);
+
+/// The rate-limited log of output glitches (#7598) [design]: the first underrun or late
+/// pull of the run gets a line at once; after it, one line every [`GLITCH_LOG_EVERY`] at
+/// most, and only when there were more; the exit summary gives the totals.
+#[derive(Default)]
+struct GlitchLog {
+    /// The totals (underruns, late pulls) the last line told.
+    told: (u64, u64),
+    last_line: Option<Instant>,
+}
+
+impl GlitchLog {
+    /// The line to log at `now` for the run's totals so far, if any.
+    fn line(&mut self, underruns: u64, late: u64, now: Instant) -> Option<String> {
+        if (underruns, late) == self.told {
+            return None;
+        }
+        let line = match self.last_line {
+            None => format!(
+                "audio output: the device ran short of sound ({underruns} underruns, {late} late pulls so far); a sound may have popped. Further ones are counted every {} s and at exit",
+                GLITCH_LOG_EVERY.as_secs()
+            ),
+            Some(last) if now.saturating_duration_since(last) >= GLITCH_LOG_EVERY => format!(
+                "audio output: {} underruns, {} late pulls in the last {:.0} s ({underruns} and {late} in all)",
+                underruns - self.told.0,
+                late - self.told.1,
+                now.saturating_duration_since(last).as_secs_f64()
+            ),
+            Some(_) => return None,
+        };
+        self.told = (underruns, late);
+        self.last_line = Some(now);
+        Some(line)
+    }
+}
+
 /// The watcher thread: owns the device, reopens it on a change, drains the mixer without one.
-fn watch(shared: Arc<Mutex<MixBus>>, rx: std::sync::mpsc::Receiver<Command>, tx: Sender<Command>, stats: Arc<Stats>) {
+fn watch(shared: Arc<Mutex<MixBus>>, rx: std::sync::mpsc::Receiver<Command>, tx: Sender<Command>, stats: Arc<Stats>, muted: bool) {
     let mut device: Option<MixerDeviceSink> = None;
     let mut last_default = default_id();
     let mut next_poll = Instant::now();
     let mut last_drain = Instant::now();
     let mut reported_none = false;
     let mut reason: Option<String> = Some(String::new());
+    let mut opened_at = Instant::now();
+    let mut streak = FailStreak::default();
+    // The opens so far (tags each stream's errors) and when the back-off's wait ends.
+    let mut generation: u64 = 0;
+    let mut retry_at: Option<Instant> = None;
+    let mut glitches = GlitchLog::default();
     loop {
         let wait = if device.is_some() { next_poll.saturating_duration_since(Instant::now()) } else { DRAIN_STEP };
         match rx.recv_timeout(wait) {
-            Ok(Command::Reopen(why)) => reason = Some(why.to_string()),
-            // A stale error from a device already dropped would be harmless: reopening is cheap.
-            Ok(Command::StreamFailed(e)) if device.is_some() => reason = Some(format!("the stream stopped: {e}")),
-            Ok(Command::StreamFailed(_)) | Err(RecvTimeoutError::Timeout) => {}
+            Ok(Command::Reopen(why)) => {
+                streak.reset();
+                retry_at = None;
+                reason = Some(why.to_string());
+            }
+            // An error of a stream already dropped is stale: counted, it would charge the
+            // new stream with the old one's failure (#8573).
+            Ok(Command::StreamFailed(of, e)) if device.is_some() && of == generation => match streak.failed(opened_at.elapsed()) {
+                None => reason = Some(format!("the stream stopped: {e}")),
+                Some(wait) => {
+                    warn!(
+                        "audio output: the stream stopped {} times in a row, each within {} s of opening (last: {e}); trying again in {} s",
+                        streak.count,
+                        QUICK_FAIL.as_secs(),
+                        wait.as_secs()
+                    );
+                    device = None;
+                    last_drain = Instant::now();
+                    retry_at = Some(Instant::now() + wait);
+                }
+            },
+            Ok(Command::StreamWarned(e)) => warn!("audio output: the device reported ({e}); only timing information, the stream plays on"),
+            Ok(Command::StreamFailed(..)) | Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => return,
         }
         let now = Instant::now();
@@ -1348,15 +1913,27 @@ fn watch(shared: Arc<Mutex<MixBus>>, rx: std::sync::mpsc::Receiver<Command>, tx:
         }
         if now >= next_poll {
             next_poll = now + POLL;
+            if let Some(line) = glitches.line(stats.underruns.load(Ordering::Relaxed), stats.late.load(Ordering::Relaxed), now) {
+                warn!("{line}");
+            }
             let current = default_id();
             if current != last_default {
                 last_default = current;
                 if last_default.is_some() && reason.is_none() {
+                    streak.reset();
+                    retry_at = None;
                     reason = Some("the default output device changed".into());
                 }
             }
             if device.is_none() && reason.is_none() {
-                reason = Some(String::new());
+                match retry_at {
+                    Some(at) if now < at => {}
+                    Some(_) => {
+                        retry_at = None;
+                        reason = Some("trying again after the stream kept stopping".into());
+                    }
+                    None => reason = Some(String::new()),
+                }
             }
         }
         let Some(why) = reason.take() else { continue };
@@ -1367,9 +1944,11 @@ fn watch(shared: Arc<Mutex<MixBus>>, rx: std::sync::mpsc::Receiver<Command>, tx:
         // The old stream goes first: one tap pulls the mixer at a time.
         device = None;
         last_drain = Instant::now();
-        match open(&shared, &tx, &stats) {
+        generation += 1;
+        match open(&shared, &tx, &stats, muted, generation) {
             Ok(d) => {
                 device = Some(d);
+                opened_at = Instant::now();
                 reported_none = false;
             }
             Err(e) if !reported_none => {
@@ -1410,21 +1989,179 @@ fn report(mut exit: MessageReader<AppExit>, out: Res<AudioOut>, volumes: Res<Sou
             frames as f64 / RATE as f64,
             frames.saturating_sub(s.frames_at_open.load(Ordering::Relaxed)) as f64 / RATE as f64,
         );
-        let heard = SoundCategory::ALL.map(|c| format!("{} {:.1} s", c.name(), volumes.0.heard[c.index()].load(Ordering::Relaxed) as f64 / RATE as f64));
+        let heard = SoundCategory::ALL.map(|c| format!("{} {:.1} s", c.name(), volumes.0.meters.heard[c.index()].load(Ordering::Relaxed) as f64 / RATE as f64));
         let levels = SoundCategory::ALL.map(|c| format!("{} {:.0}%", c.name(), volumes.get(c) * 100.0));
         info!("audio categories: {} heard; volumes master {:.0}%, {}", heard.join(", "), volumes.master() * 100.0, levels.join(", "));
-        let audible = SoundCategory::ALL.map(|c| format!("{} {:.1} s", c.name(), volumes.0.audible[c.index()].load(Ordering::Relaxed) as f64 / RATE as f64));
+        let audible = SoundCategory::ALL.map(|c| format!("{} {:.1} s", c.name(), volumes.0.meters.audible[c.index()].load(Ordering::Relaxed) as f64 / RATE as f64));
         info!("audio categories after volumes: {} audible", audible.join(", "));
         let m = s.mix();
         info!(
             "audio mix: pre peak {:.9}, {} samples over full scale; post peak {:.9}, {} samples over full scale; {} frames limited",
             m.pre_peak, m.pre_over, m.post_peak, m.post_over, m.limited
         );
+        let handed = s.handed.load(Ordering::Relaxed);
+        info!(
+            "audio output: the device got {:.1} s, peak {:.9}{}",
+            (handed / CHANNELS as u64) as f64 / RATE as f64,
+            f32::from_bits(s.handed_peak.load(Ordering::Relaxed)),
+            if out.muted { " (muted: NVF_PLAY_TEST_MUTE)" } else { "" }
+        );
+        info!(
+            "audio output glitches: {} underruns, {} late pulls",
+            s.underruns.load(Ordering::Relaxed),
+            s.late.load(Ordering::Relaxed)
+        );
     }
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn self_looping_pcm_never_builds_a_replay_buffer() {
+        use super::{needs_buffered_repeat, Decodable, PlaybackSettings};
+        let finite = crate::sfx::PcmSound::from_samples(vec![0.25, -0.25], 1, 22050);
+        let looping = finite.with_controls(None, None, true);
+        let mut settings = PlaybackSettings::LOOP;
+        assert!(needs_buffered_repeat(&finite, &settings));
+        assert!(!needs_buffered_repeat(&looping, &settings));
+        let mut decoder = looping.decoder();
+        for _ in 0..100_000 {
+            assert_eq!(decoder.next(), Some(0.25));
+            assert_eq!(decoder.next(), Some(-0.25));
+        }
+        settings.start_position = Some(std::time::Duration::from_secs(1));
+        assert!(!needs_buffered_repeat(&looping, &settings));
+        settings.duration = Some(std::time::Duration::from_secs(2));
+        assert!(needs_buffered_repeat(&looping, &settings));
+        assert!(!needs_buffered_repeat(&finite, &PlaybackSettings::ONCE));
+    }
+
+
+    #[test]
+    fn a_timestamp_out_of_order_is_warned_not_reopened() {
+        use super::{stream_error_action, StreamErrorAction};
+        use rodio::cpal::{BackendSpecificError, StreamError};
+        // The player's line, cpal 0.17.3's ALSA backend (#5496).
+        let description = "get_htstamp `43676.678380145` was earlier than get_trigger_htstamp `43676.678544264`".to_string();
+        assert_eq!(stream_error_action(&StreamError::BackendSpecific { err: BackendSpecificError { description } }), StreamErrorAction::Warn);
+        assert_eq!(stream_error_action(&StreamError::BufferUnderrun), StreamErrorAction::Count);
+        assert_eq!(stream_error_action(&StreamError::DeviceNotAvailable), StreamErrorAction::Reopen);
+        assert_eq!(stream_error_action(&StreamError::StreamInvalidated), StreamErrorAction::Reopen);
+        let other = BackendSpecificError { description: "snd_pcm_writei failed".into() };
+        assert_eq!(stream_error_action(&StreamError::BackendSpecific { err: other }), StreamErrorAction::Reopen);
+    }
+
+    #[test]
+    fn quick_failures_in_a_row_wait_before_the_next_try() {
+        use super::{FailStreak, BACKOFF_FIRST, BACKOFF_MAX, GIVE_UP_AFTER, QUICK_FAIL};
+        use std::time::Duration;
+        let quick = Duration::from_millis(5);
+        let mut streak = FailStreak::default();
+        for _ in 0..GIVE_UP_AFTER {
+            assert_eq!(streak.failed(quick), None, "reopened at once");
+        }
+        assert_eq!(streak.failed(quick), Some(BACKOFF_FIRST), "the sixth quick failure in a row waits");
+        streak.reset();
+        assert_eq!(streak.failed(quick), None, "a device change tries again at once");
+        // A stream that played a while before it failed starts the count over.
+        for _ in 0..GIVE_UP_AFTER - 1 {
+            assert_eq!(streak.failed(quick), None);
+        }
+        assert_eq!(streak.failed(QUICK_FAIL + Duration::from_secs(1)), None);
+        assert_eq!(streak.count, 1);
+        // A device that never plays is tried again for the whole run, the wait doubling up
+        // to the cap and staying there.
+        let mut streak = FailStreak::default();
+        let waits: Vec<_> = (0..1000).filter_map(|_| streak.failed(quick)).collect();
+        assert_eq!(waits.len(), 1000 - GIVE_UP_AFTER as usize, "never given up");
+        assert_eq!(&waits[..4], &[BACKOFF_FIRST, BACKOFF_FIRST * 2, BACKOFF_FIRST * 4, BACKOFF_FIRST * 8]);
+        assert!(waits.iter().all(|w| *w <= BACKOFF_MAX));
+        assert_eq!(waits.last(), Some(&BACKOFF_MAX));
+    }
+
+    /// #8573, made-up sequence shaped like the report: a CPU spike fails six streams in a
+    /// row within 2 s of opening; the watcher waits, and once the spike has passed the next
+    /// stream plays on, and a later failure is reopened at once.
+    #[test]
+    fn a_passing_spike_waits_then_plays_again() {
+        use super::{FailStreak, BACKOFF_FIRST, GIVE_UP_AFTER};
+        use std::time::Duration;
+        let mut streak = FailStreak::default();
+        let spike = [10, 80, 100, 90, 120, 50].map(Duration::from_millis);
+        let actions: Vec<_> = spike.iter().map(|t| streak.failed(*t)).collect();
+        assert!(actions[..GIVE_UP_AFTER as usize].iter().all(Option::is_none));
+        assert_eq!(actions[GIVE_UP_AFTER as usize], Some(BACKOFF_FIRST));
+        // After the wait the stream plays for minutes, then fails once: reopened at once.
+        assert_eq!(streak.failed(Duration::from_secs(300)), None);
+    }
+
+    /// #8573: one stream's flood of the same error is one message, tagged with its open.
+    #[test]
+    fn a_stream_reports_its_failure_once() {
+        use super::{Command, StreamErrors};
+        use rodio::cpal::{BackendSpecificError, StreamError};
+        let pollerr = || StreamError::BackendSpecific { err: BackendSpecificError { description: "`alsa::poll()` returned POLLERR".into() } };
+        let mut errors = StreamErrors::new(7);
+        assert!(matches!(errors.tell(&pollerr()), Some(Command::StreamFailed(7, _))));
+        for _ in 0..1000 {
+            assert!(errors.tell(&pollerr()).is_none(), "the repeats are not sent");
+        }
+        assert!(errors.tell(&StreamError::BufferUnderrun).is_none(), "an underrun is only counted");
+        let stamp = BackendSpecificError { description: "get_htstamp `1.0` was earlier than get_trigger_htstamp `1.1`".into() };
+        assert!(matches!(errors.tell(&StreamError::BackendSpecific { err: stamp.clone() }), Some(Command::StreamWarned(_))));
+        assert!(errors.tell(&StreamError::BackendSpecific { err: stamp }).is_none(), "warned once");
+    }
+
+    /// #7598: underruns and late pulls are counted, the first gets a line at once and the
+    /// rest at most one line every `GLITCH_LOG_EVERY`, only when there were more.
+    #[test]
+    fn glitches_are_logged_at_once_then_rate_limited() {
+        use super::{GlitchLog, GLITCH_LOG_EVERY};
+        use std::time::{Duration, Instant};
+        let t0 = Instant::now();
+        let mut log = GlitchLog::default();
+        assert_eq!(log.line(0, 0, t0), None, "no glitch, no line");
+        let first = log.line(1, 0, t0).expect("the first underrun is told at once");
+        assert!(first.contains("1 underruns, 0 late pulls so far"), "{first}");
+        // A burst of underruns within the interval: no line each.
+        for n in 2..1000 {
+            assert_eq!(log.line(n, 3, t0 + Duration::from_secs(n / 10)), None, "{n}: one line per interval at most");
+        }
+        let later = t0 + GLITCH_LOG_EVERY;
+        let line = log.line(1000, 3, later).expect("the interval's count is told");
+        assert!(line.contains("999 underruns, 3 late pulls in the last 300 s (1000 and 3 in all)"), "{line}");
+        // Nothing new: no line however long it has been.
+        assert_eq!(log.line(1000, 3, later + GLITCH_LOG_EVERY * 4), None);
+        assert!(log.line(1000, 4, later + GLITCH_LOG_EVERY * 4).is_some(), "a late pull alone is told too");
+    }
+
+    /// #7598: a pull later than the device's buffer lasts counts; the first pull after
+    /// opening and a stream of unknown buffer never do.
+    #[test]
+    fn a_pull_later_than_the_buffer_lasts_counts() {
+        use super::LateWatch;
+        use std::time::{Duration, Instant};
+        let t0 = Instant::now();
+        let ms = Duration::from_millis;
+        let mut w = LateWatch::new(Some(ms(46)));
+        assert!(!w.pull(t0), "the first pull");
+        assert!(!w.pull(t0 + ms(10)), "a device period");
+        assert!(!w.pull(t0 + ms(56)), "exactly the buffer");
+        assert!(w.pull(t0 + ms(103)), "47 ms: the buffer ran dry");
+        assert!(!w.pull(t0 + ms(110)));
+        let mut unknown = LateWatch::new(None);
+        assert!(!unknown.pull(t0));
+        assert!(!unknown.pull(t0 + Duration::from_secs(5)));
+    }
+
+    #[test]
+    fn the_opened_line_names_the_buffer() {
+        use super::buffer_text;
+        use std::time::Duration;
+        assert_eq!(buffer_text(Some(2048), Some(Duration::from_secs_f64(2048.0 / 44_100.0))), "buffer 2048 frames, 46.4 ms");
+        assert_eq!(buffer_text(None, None), "buffer the device's default");
+    }
+
     use super::*;
     use rodio::buffer::SamplesBuffer;
 
@@ -1443,6 +2180,36 @@ mod tests {
         ] {
             assert_eq!(SoundCategory::of_effect(edid), c, "{edid:?}");
         }
+    }
+
+    /// Outside split screen the duck stays at 1 and the gain is the master's times the
+    /// category's, to the bit: nothing of split screen reaches a single player's sound
+    /// (only split screen's `split/sound.rs` sets the duck).
+    #[test]
+    fn without_split_screen_the_duck_changes_no_gain() {
+        let volumes = SoundVolumes::default();
+        volumes.set_master(0.73);
+        volumes.set(SoundCategory::Voice, 0.41);
+        assert_eq!(volumes.duck(), 1.0);
+        for c in SoundCategory::ALL {
+            assert_eq!(volumes.gain(c).to_bits(), (volumes.master() * volumes.get(c)).to_bits(), "{c:?}");
+        }
+        assert!(!SplitSound::mutes(None, false, false), "no SplitSound: no sound is muted");
+    }
+
+    /// `follow_split_sound` runs only in split screen's player 2 (the one game with a
+    /// [`SplitSound`]): a single player's app never runs it.
+    #[test]
+    fn a_single_players_app_never_runs_follow_split_sound() {
+        #[derive(Resource, Default)]
+        struct Ran(u32);
+        let mut app = App::new();
+        app.init_resource::<Ran>().add_systems(Update, (|mut r: ResMut<Ran>| r.0 += 1).run_if(resource_exists::<SplitSound>));
+        app.update();
+        assert_eq!(app.world().resource::<Ran>().0, 0);
+        app.insert_resource(SplitSound::default());
+        app.update();
+        assert_eq!(app.world().resource::<Ran>().0, 1);
     }
 
     #[test]
@@ -1472,8 +2239,8 @@ mod tests {
         // With nothing playing: silence, not the end.
         let rest = gain.by_ref().take(RATE as usize * 2).last();
         assert_eq!(rest, Some(0.0));
-        assert!(volumes.0.heard[SoundCategory::Music.index()].load(Ordering::Relaxed) > 0);
-        assert_eq!(volumes.0.heard[SoundCategory::Voice.index()].load(Ordering::Relaxed), 0);
+        assert!(volumes.0.meters.heard[SoundCategory::Music.index()].load(Ordering::Relaxed) > 0);
+        assert_eq!(volumes.0.meters.heard[SoundCategory::Voice.index()].load(Ordering::Relaxed), 0);
     }
 
     #[test]
@@ -1485,8 +2252,8 @@ mod tests {
         radio.add(ones(RATE as usize));
         assert!(gain.by_ref().take(RATE as usize).all(|s| s == 0.0));
         let count = |c: &[AtomicU64; 5]| c[SoundCategory::Radio.index()].load(Ordering::Relaxed);
-        assert!(count(&volumes.0.heard) > 0);
-        assert_eq!(count(&volumes.0.audible), 0);
+        assert!(count(&volumes.0.meters.heard) > 0);
+        assert_eq!(count(&volumes.0.meters.audible), 0);
     }
 
     #[test]
@@ -1574,8 +2341,8 @@ mod tests {
         let shared = Arc::new(bus_of(&samples));
         let stats = Arc::new(Stats::default());
         // One device's tap takes a block, then it goes and another taps the same bus.
-        let first: Vec<f32> = Tap::new(shared.clone(), stats.clone()).take(BLOCK).collect();
-        let second: Vec<f32> = Tap::new(shared.clone(), stats.clone()).take(BLOCK).collect();
+        let first: Vec<f32> = Tap::new(shared.clone(), stats.clone(), false, None).take(BLOCK).collect();
+        let second: Vec<f32> = Tap::new(shared.clone(), stats.clone(), false, None).take(BLOCK).collect();
         // As one tap pulling the same mix all along: the limiter's delay and gain went on
         // from one tap to the next (its history kept), nothing lost or played twice.
         let (one, one_stats) = (bus_of(&samples), Stats::default());
@@ -1591,6 +2358,36 @@ mod tests {
         assert_eq!(m, one_stats.mix());
         assert!(m.limited > 0);
         assert_eq!(stats.frames.load(Ordering::Relaxed), (2 * BLOCK / CHANNELS as usize) as u64);
+    }
+
+    /// The mute aid ([`MUTE_AID`]): the device gets silence, and the bus measures the mix and
+    /// moves on as it does for a device that is heard, so a smoke run's sound lines (what
+    /// played, the meters, the peaks) are those of the sound as heard.
+    #[test]
+    fn a_muted_tap_gives_the_device_silence_and_measures_the_mix_as_heard() {
+        let samples = known_mix();
+        let tap = |muted| {
+            let stats = Arc::new(Stats::default());
+            let out: Vec<f32> = Tap::new(Arc::new(bus_of(&samples)), stats.clone(), muted, None).take(2 * BLOCK).collect();
+            (out, stats)
+        };
+        let (heard, heard_stats) = tap(false);
+        let (muted, muted_stats) = tap(true);
+        assert!(heard[2 * LIMIT_LOOKAHEAD..].iter().any(|&s| s != 0.0), "without the aid the mix reaches the device");
+        assert!(muted.iter().all(|&s| s == 0.0), "with it the device gets silence");
+        assert_eq!(muted_stats.mix(), heard_stats.mix(), "the measurements are the heard mix's");
+        assert!(muted_stats.mix().pre_peak > 1.0 && muted_stats.mix().limited > 0);
+        assert_eq!(muted_stats.frames.load(Ordering::Relaxed), heard_stats.frames.load(Ordering::Relaxed));
+        // The report's `the device got` line: the samples handed and their peak, the heard
+        // mix's without the aid, 0 with it.
+        let handed = |s: &Stats| (s.handed.load(Ordering::Relaxed), f32::from_bits(s.handed_peak.load(Ordering::Relaxed)));
+        let peak = heard.iter().fold(0.0f32, |p, s| p.max(s.abs()));
+        assert_eq!(handed(&heard_stats), (2 * BLOCK as u64, peak));
+        assert!(peak > 0.5 && peak <= LIMIT_THRESHOLD);
+        assert_eq!(handed(&muted_stats), (2 * BLOCK as u64, 0.0));
+        // Only `1` mutes: a scenario that is to be heard sets `0`.
+        assert!(mutes(Some("1")) && mutes(Some(" 1 ")));
+        assert!(!mutes(None) && !mutes(Some("0")) && !mutes(Some("")));
     }
 
     /// `frames` through a fresh limiter starting at frame number `start`: what comes out,
@@ -1853,5 +2650,159 @@ mod tests {
         v.set(SoundCategory::Radio, 1.5);
         v.set_master(-1.0);
         assert_eq!((v.get(SoundCategory::Radio), v.master(), v.gain(SoundCategory::Radio)), (1.0, 0.0, 0.0));
+    }
+
+    #[test]
+    fn guarded_source_chunks_samples_sanitizes_non_finite_and_stops_on_panic() {
+        struct SpanSource {
+            samples: Vec<f32>,
+            pos: usize,
+            panic_at: Option<usize>,
+        }
+        impl Iterator for SpanSource {
+            type Item = rodio::Sample;
+            fn next(&mut self) -> Option<Self::Item> {
+                if self.panic_at == Some(self.pos) {
+                    panic!("synthetic decoder panic");
+                }
+                let v = *self.samples.get(self.pos)?;
+                self.pos += 1;
+                Some(v)
+            }
+        }
+        impl Source for SpanSource {
+            fn current_span_len(&self) -> Option<usize> {
+                Some(self.samples.len().saturating_sub(self.pos))
+            }
+            fn channels(&self) -> rodio::ChannelCount {
+                std::num::NonZero::new(1).unwrap()
+            }
+            fn sample_rate(&self) -> rodio::SampleRate {
+                std::num::NonZero::new(48_000).unwrap()
+            }
+            fn total_duration(&self) -> Option<Duration> {
+                None
+            }
+        }
+
+        let mut samples = vec![0.5f32; GUARD_CHUNK + 10];
+        samples[3] = f32::NAN;
+        samples[GUARD_CHUNK + 1] = f32::INFINITY;
+        let mut g = GuardedSource::new(SpanSource { samples, pos: 0, panic_at: None });
+        assert_eq!(g.current_span_len(), Some(GUARD_CHUNK + 10));
+        assert_eq!(g.next(), Some(0.5));
+        assert_eq!(g.current_span_len(), Some(GUARD_CHUNK + 9));
+        let rest: Vec<f32> = g.collect();
+        assert_eq!(rest.len(), GUARD_CHUNK + 9);
+        assert_eq!(rest[2], 0.0, "NaN sanitized to 0.0");
+        assert_eq!(rest[GUARD_CHUNK], 0.0, "INFINITY sanitized to 0.0");
+
+        let mut panicking = GuardedSource::new(SpanSource { samples: vec![0.25; 10], pos: 0, panic_at: Some(0) });
+        assert_eq!(panicking.next(), None);
+        assert_eq!(panicking.current_span_len(), Some(0));
+        assert_eq!(panicking.next(), None);
+    }
+
+    #[test]
+    fn guarded_source_preserves_span_boundary_and_format_until_buffer_drains() {
+        // Multi-span decoder whose channels and sample_rate change immediately once the
+        // last sample of span 0 is pulled from `inner`.
+        struct MultiSpanSource {
+            spans: Vec<(u16, u32, Vec<f32>)>,
+            span_idx: usize,
+            sample_idx: usize,
+        }
+        impl MultiSpanSource {
+            fn current(&self) -> &(u16, u32, Vec<f32>) {
+                &self.spans[self.span_idx.min(self.spans.len() - 1)]
+            }
+        }
+        impl Iterator for MultiSpanSource {
+            type Item = rodio::Sample;
+            fn next(&mut self) -> Option<Self::Item> {
+                while self.span_idx < self.spans.len() {
+                    let samples = &self.spans[self.span_idx].2;
+                    if self.sample_idx < samples.len() {
+                        let v = samples[self.sample_idx];
+                        self.sample_idx += 1;
+                        if self.sample_idx == samples.len() && self.span_idx + 1 < self.spans.len() {
+                            self.span_idx += 1;
+                            self.sample_idx = 0;
+                        }
+                        return Some(v);
+                    }
+                    self.span_idx += 1;
+                    self.sample_idx = 0;
+                }
+                None
+            }
+        }
+        impl Source for MultiSpanSource {
+            fn current_span_len(&self) -> Option<usize> {
+                if self.span_idx >= self.spans.len() {
+                    Some(0)
+                } else {
+                    Some(self.spans[self.span_idx].2.len().saturating_sub(self.sample_idx))
+                }
+            }
+            fn channels(&self) -> rodio::ChannelCount {
+                std::num::NonZero::new(self.current().0).unwrap()
+            }
+            fn sample_rate(&self) -> rodio::SampleRate {
+                std::num::NonZero::new(self.current().1).unwrap()
+            }
+            fn total_duration(&self) -> Option<Duration> {
+                None
+            }
+        }
+
+        // Case 1: short span (< GUARD_CHUNK) followed by a different-format span.
+        let mut g = GuardedSource::new(MultiSpanSource {
+            spans: vec![
+                (1, 22_050, vec![0.1, 0.2, 0.3, 0.4, 0.5]),
+                (2, 48_000, vec![0.6, 0.7, 0.8, 0.9]),
+            ],
+            span_idx: 0,
+            sample_idx: 0,
+        });
+        assert_eq!((g.current_span_len(), g.channels().get(), g.sample_rate().get()), (Some(5), 1, 22_050));
+        for rem_after in (1..=4).rev() {
+            assert!(g.next().is_some());
+            assert_eq!(
+                (g.current_span_len(), g.channels().get(), g.sample_rate().get()),
+                (Some(rem_after), 1, 22_050),
+                "span 0 must keep its own remaining length and format while buffered"
+            );
+        }
+        // Draining the last sample of span 0 exposes span 1's length and format.
+        assert_eq!(g.next(), Some(0.5));
+        assert_eq!((g.current_span_len(), g.channels().get(), g.sample_rate().get()), (Some(4), 2, 48_000));
+        for rem_after in (0..=3).rev() {
+            assert!(g.next().is_some());
+            assert_eq!((g.current_span_len(), g.channels().get(), g.sample_rate().get()), (Some(rem_after), 2, 48_000));
+        }
+        assert_eq!(g.next(), None);
+
+        // Case 2: span longer than GUARD_CHUNK (256 + 5) transitioning to a second span.
+        let span0_len = GUARD_CHUNK + 5;
+        let mut g2 = GuardedSource::new(MultiSpanSource {
+            spans: vec![
+                (1, 22_050, vec![0.25; span0_len]),
+                (2, 44_100, vec![0.75; 7]),
+            ],
+            span_idx: 0,
+            sample_idx: 0,
+        });
+        for i in 0..span0_len {
+            assert_eq!(g2.next(), Some(0.25));
+            let rem = span0_len - 1 - i;
+            if rem > 0 {
+                assert_eq!((g2.current_span_len(), g2.channels().get(), g2.sample_rate().get()), (Some(rem), 1, 22_050));
+            } else {
+                assert_eq!((g2.current_span_len(), g2.channels().get(), g2.sample_rate().get()), (Some(7), 2, 44_100));
+            }
+        }
+        let rest: Vec<f32> = g2.collect();
+        assert_eq!(rest, vec![0.75; 7]);
     }
 }

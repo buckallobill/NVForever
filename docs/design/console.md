@@ -8,7 +8,7 @@ it is tagged otherwise.
 
 Code: `engine/nvf-play/src/console.rs`, the toggles also in
 `crates/fnv-game/src/functions/toggles.rs` and `engine/nvforever/src/console_toggles.rs`.
-Smoke tests: `console` and `console-toggles` in `tools/smoke/scenarios.toml`.
+Smoke tests: `console` and `console-toggles` in `tools/smoke/scenarios/`.
 
 ## Opening and closing
 
@@ -48,24 +48,53 @@ A statement is one script function call, spelled as script source spells it:
   world as a script's changes do. The reply is `<Function> on <reference> >> <value>`,
   or the failure the call reported.
 
-- A statement the reader above does not take goes through the script compiler
-  (docs/spec-notes/script-compiler.md §7) and runs at once as a one-line result script
-  on the selected reference: `set` with an expression for the value (`set TimeScale to
-  10 + 2 * 10`), or a refused call holding an operator or a parenthesis. The reply is
-  `<statement> >> ran`, then the compiler's warnings; a compile error is the reply instead.
-  A local variable has no meaning there: name the owner (`set SunnyRef.var to …`).
-
-- `eval <expression>` explicitly prints the compiler's result rather than `ran`
-  [design: explicit `eval` syntax and `<expression> >> <value>` reply format].
-  It uses the selected receiver and handles numbers, forms, strings and a preview
-  of up to 16 array entries (nested arrays by ID) [design: 16-entry preview cap
-  and non-recursive array labeling]. A temporary array is formatted before the VM
-  sweeps it; empty or multi-line input is rejected [design]. Regular console
-  commands still use existing dispatch.
-  [documented: [Improved Console's public description](https://www.nexusmods.com/newvegas/mods/70801?tab=description)]
-  Expression results are one part of that provider's behavior; persistent console
-  locals and transparent result printing for all command spellings are not
-  implemented.
+- A statement, declaration, or expression the direct vanilla word reader does not take
+  goes through the script compiler (`docs/spec-notes/script-compiler.md` §7,
+  `Game::run_console_line`) and runs on the selected reference:
+  - **Persistent console locals** (`int`/`short`/`long`, `float`, `ref`, `string_var`,
+    `array_var`, inline `let` declarations) persist across interactive console lines
+    within the current game (`Game::console_locals`) [documented: [Improved Console's public description](https://www.nexusmods.com/newvegas/mods/70801?tab=description)].
+    Re-declaring an existing variable with a different type releases any previous
+    `string_var` or `array_var` handle and resets its slot; a compile error leaves
+    existing locals untouched. Locals clear on `new_game` and are not carried across
+    save loads or serialized into saves [design].
+  - **Transparent result printing**: bare expressions (`5 + 5`, `x`, `a[0]`,
+    `player.GetAV Health + 10`), extender function calls (`GetModelPath TestBox`,
+    `ar_List 1, 9`, `IsPluginInstalled "Improved Console"`), initializers (`int x = 5`),
+    and assignments (`let x := x + 1`, `set TimeScale to 10 + 2 * 10`) print their
+    formatted result value (`<line> >> <value>`) without requiring an `eval` prefix
+    [documented: [Improved Console's public description](https://www.nexusmods.com/newvegas/mods/70801?tab=description);
+    design: `<line> >> <value>` / `<line> >> ran` reply format]. Bare declarations with
+    no initializer (`int x`) reply `<line> >> ran`. Compile-mode selection happens before
+    execution so a failing host call is never retried.
+  - `eval <expression>` remains supported and shares the same persistent console locals
+    and formatting: numbers, forms, quoted strings, and a bounded preview of up to 16
+    array entries (nested arrays by ID) [design: 16-entry preview cap and non-recursive
+    array labeling]. Temporary arrays are formatted before the VM sweeps them; arrays
+    bound to a persistent console `array_var` stay retained until released or cleared.
+    Empty or multi-line `eval` input is rejected [design]. Regular vanilla console
+    commands keep their existing dispatch.
+  - With persistent console locals and transparent expression/statement result printing
+    built in, NVForever reports `"Improved Console"` as installed in
+    `fnv_script::vm::jip::PLUGINS` (see `docs/spec-notes/ext-version.md` §5).
+  - **OBScript REPL mode (`REPL>`)** [design: NVForever's own interactive REPL mode, not
+    from Improved Console]: `Ctrl+Space` or `repl` toggles between the default `> ` prompt
+    and the `REPL> ` prompt (`repl on` and `repl off` set it explicitly; `repl vars` lists
+    session locals with their types and formatted values; `repl reset` clears all session
+    locals and frees their `string_var` and `array_var` handles).
+    - **Line routing in REPL mode**: console-only words (such as `prid`, `help`, `coc`,
+      `cls`, `repl`, and registered console-only print commands when the line has no
+      expression operator) and `tai` (`ToggleActorsAI`) run first; every other line goes
+      through the script compiler (`Game::run_console_line_with_repl` with `repl_mode: true`).
+    - **Implicit binding rules (REPL mode only)**: when `repl_mode` is on, an undeclared
+      `let <name> := <expr>`, `let <name> = <expr>`, or `<name> := <expr>` binds a new
+      persistent session local whose type (`float`, `ref`, `string_var`, or `array_var`) is
+      inferred from the evaluated value. Existing form names, script or console functions,
+      and OBScript keywords cannot be implicitly bound, and a compile or runtime error binds
+      nothing (leaving session locals unchanged and sweeping temporary handles). When
+      `repl_mode` is off (including `Game::run_console_line`, which delegates to
+      `Game::run_console_line_with_repl(..., false)`), implicit undeclared `let` binding does
+      not run and default console behavior stays unchanged.
 
 Console commands of its own:
 
@@ -78,6 +107,7 @@ Console commands of its own:
 | `cow <world> <x> <y>` (`CenterOnWorld`), `coe <x> <y>` (`CenterOnExterior`) | travel to the exterior cell at grid square (x, y) of the worldspace named (Editor ID or FormID), or of the current one for `coe` (inside an interior, the one last walked in) [documented: GECK wiki]; arriving at the cell's centre on its landscape (no landscape: the worldspace's default land height; water above it: its surface) [hypothesis: where in the cell is undocumented], settled by the arrival rule; a square the worldspace has no cell at prints `No exterior cell at …` |
 | `tgm` | god mode on or off while no script runs (with scripts running it is ToggleGodMode, below) |
 | `cls`, `clear` | empty the scrollback |
+| `repl`, `repl on`, `repl off`, `repl vars`, `repl reset` | toggle OBScript REPL mode (`REPL>` prompt; same as `Ctrl+Space`), turn it on or off, list persistent session locals (`repl vars`), or clear them and release their `string_var`/`array_var` handles (`repl reset`) [design: NVForever's own] |
 | `tcg [radius]` (ToggleCollisionGeometry) | the collision view: every physics collider's outline drawn as lines, coloured by kind (terrain, static, keyframed, dynamic awake and asleep, characters, hit volumes, ragdolls, gore, triggers), within the radius of the camera (3000 game units unless given); again: off. The original's command for a colour-coded view of collision geometry [documented: Fallout Wiki "Fallout: New Vegas console commands", GECK wiki ToggleCollisionGeometry]; not in the function catalogue, so the console handles the word itself; our colours, by kind not by modelled layer [design]. At start: `NVF_COLLISION_VIEW=1` or `=<radius>`. Log: `console: Collision geometry on (within … units of the camera)` / `off`, then `collision view: <n> segments …`. Details: docs/spec-notes/physics.md §9 |
 
 ## Console-only functions
@@ -136,9 +166,14 @@ KillAllActors is a vanilla function the catalogue gives neither an opcode nor th
 category, so the table does not number it; the console finds such a function by name or
 alias among the table's unnumbered functions (`console::lookup_word`).
 
-Not built: `GetINISetting` / `SetINISetting` (the engine keeps no store of the original's
-INI values; they are constants in the code that uses them: the commands say so), the
-other console-only functions not listed here or in the camera/toggle tables (see "What
+`GetINISetting "<setting:section>"` / `SetINISetting "<setting:section>" <value>` use the
+INI store the extender's `con_GetINISetting` / `con_SetINISetting` use (`nvse_settings`:
+the game's INI text, then the session's changes; `nvse_console::ini_get` / `ini_set`):
+Get prints `name = value` or `No INI setting <name>` [design: the console's line is not
+documented], Set prints nothing and never writes the game's INI files [decision];
+`RefreshINI` reads the files again (#9048).
+
+Not built: the other console-only functions not listed here or in the camera/toggle tables (see "What
 the console does not handle").
 
 ## What the console does not handle
@@ -172,15 +207,24 @@ menu words `delete`, `depth`, `front`, `iso`, `reload`, `stack`,
 `use`, `usz`, `visible` [hypothesis for each: from its catalogue summary; revisit one
 when a player or a capture campaign asks for it].
 
-**The other 90** are script functions no master calls, many listed by the wiki as
+**The other 75 before #5258** are script functions no master calls, many listed by the wiki as
 unused in New Vegas (`ModPCSkill`, `GetFactionReaction`, …) or as conditions with an opcode
-(`GetGold`, `SameFaction`, …). `GetCurrentWeatherPercent`, `IsSnowing`,
+(`GetGold`, …). `GetCurrentWeatherPercent`, `IsSnowing`,
 `IsPleasant` and `IsCloudy` now read the reported weather sample and are no longer
 in this unhandled list. `ModPCAttribute` and `RemoveReputationExact` now run through
 the existing source compiler fallback; `AdvancePCLevel` was already excluded as an
-engine word. The expected source census is 33/90. All four console controls,
+engine word. The expected source census was 33/90, then 33/85; 33/77 since #3615
+(2026-11-23) registered eight base-game functions players' games call (SameFaction,
+SameSex, HasFriendDisposition, GetFatiguePercentage, GetTimeDead, GetLastHitCritical,
+GetIsObjectType, GetVampire); 33/76 since #3787 registered SameSexAsPC; 33/75 since
+`ModScale` was wired through `functions::objects::handles_source` and `console::registry`. All four console controls,
 including that census, passed in hosted checkout `098f6d07` (parents `72b385a5`,
 `c7aa2c76`; [run](https://github.com/LootJunkieAzza/NVForever/actions/runs/44168232041)).
+The two independent #5258 registrations, GetWindSpeed and GetIsPlayableRace, each
+lower the other-functions count by one, as do GetArmorRatingUpperBody (#5444),
+GetWalkSpeed (#6306), ChallengeLocked (#5605), and IsContinuingPackagePCNear (#7376).
+IsActorEvil (#6397) and SameFactionAsPC (#8788) lower it by one too, and SameRace,
+SameRaceAsPC and GetPCIsClass (#9047) by three.
 Earlier partial results remain recorded in PR #2772. Native
 encoding remains unmeasured: [player source commands](../spec-notes/player-source-commands.md). Thirteen that Fallout 3's scripts call came
 off the list on 2026-11-03 (`functions::fo3`, Tale of Two Wastelands), and fourteen more
@@ -306,6 +350,10 @@ says `console: unselected <FormID>`.
 ## Keys
 
 Enter runs the line, Up/Down recall earlier lines, Page Up/Down scroll the scrollback.
+
+The input line keeps a cursor and selection [design]: Left/Right move by character (or collapse an active selection to its left/right edge), Home/End move to the start/end of the line, Ctrl+Left/Right move by word, Shift with Left/Right/Home/End (and Ctrl+Shift+Left/Right) extends the selection, Backspace/Delete remove the selection or the previous/next character, Ctrl+Backspace/Delete remove the previous/next word, and typed characters insert at the cursor (replacing any active selection, held to 1000 characters). Mouse selection is also supported inside the console panel [design]: left-click and drag in the input line or scrollback selects text, double-click selects a word, triple-click selects a line, and Shift+click extends the selection.
+
+Clipboard shortcuts [design] (nvf-play `clipboard`): Ctrl+A selects the input line (or the visible scrollback when the output is focused and the input is empty), Ctrl+C copies the active input or scrollback selection to the system clipboard, Ctrl+X cuts the input selection to the system clipboard, and Ctrl+V pastes the system clipboard's text at the cursor (replacing any active selection) as one edit: text only, the first non-blank line of a multi-line paste, control characters and backquotes dropped, the line held to 1000 characters. The console reads and writes the system clipboard on Windows (Win32 `GetClipboardData` / `SetClipboardData` with `GlobalAlloc`) and Linux (X11 and Wayland via `arboard` `get_text` / `set_text`); macOS reads and writes nothing. Shift+Insert is not handled.
 
 ## Log and test aid
 

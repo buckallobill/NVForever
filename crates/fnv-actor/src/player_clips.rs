@@ -171,6 +171,52 @@ pub fn limping_turn_clips(drawn: Option<&str>, left: bool) -> Vec<String> {
     out
 }
 
+/// Standing with `SetPCToddler 1`: prefers the toddler locomotion clips
+/// (`locomotion\toddler\mt*.kf`, observed in `_1stperson` and TTW/FO3 meshes;
+/// `docs/spec-notes/animation.md` §3.1), then child walk clips (`locomotion\child\`),
+/// then normal walk clips so a toddler never falls back to adult running clips
+/// [documented: GECK wiki SetPCToddler; hypothesis: fallback order when toddler clips are absent].
+pub fn toddler_move_clips(stance: Stance, female: bool, fast: bool, dir: Dir, drawn: Option<&str>) -> Vec<String> {
+    if stance != Stance::Stand {
+        return move_clips(stance, female, fast, dir, drawn);
+    }
+    let d = dir.name();
+    let mut out = Vec::new();
+    if fast {
+        out.push(format!(r"locomotion\toddler\mtfast{d}.kf"));
+    }
+    out.push(format!(r"locomotion\toddler\mt{d}.kf"));
+    if fast {
+        out.push(format!(r"locomotion\child\mtfast{d}.kf"));
+    }
+    out.push(format!(r"locomotion\child\mt{d}.kf"));
+    out.extend(move_clips(Stance::Stand, female, false, dir, drawn));
+    out
+}
+
+/// Standing idle with `SetPCToddler 1`: `locomotion\toddler\mtidle.kf`, then
+/// `locomotion\child\mtidle.kf`, then [`idle_clips`].
+pub fn toddler_idle_clips(stance: Stance) -> Vec<String> {
+    if stance != Stance::Stand {
+        return idle_clips(stance);
+    }
+    let mut out = vec![r"locomotion\toddler\mtidle.kf".to_string(), r"locomotion\child\mtidle.kf".to_string()];
+    out.extend(idle_clips(Stance::Stand));
+    out
+}
+
+/// Turning on the spot with `SetPCToddler 1`: `locomotion\toddler\mtturn*.kf`, then
+/// `locomotion\child\mtturn*.kf`, then [`turn_clips`].
+pub fn toddler_turn_clips(stance: Stance, drawn: Option<&str>, left: bool) -> Vec<String> {
+    if stance != Stance::Stand {
+        return turn_clips(stance, drawn, left);
+    }
+    let t = if left { "turnleft" } else { "turnright" };
+    let mut out = vec![format!(r"locomotion\toddler\mt{t}.kf"), format!(r"locomotion\child\mt{t}.kf")];
+    out.extend(turn_clips(Stance::Stand, drawn, left));
+    out
+}
+
 /// How the weapon is pointed: level, or towards the aim-up or aim-down extreme.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Aim {
@@ -617,6 +663,34 @@ mod tests {
         assert_eq!(idle_clips(Stance::Stand), [r"locomotion\mtidle.kf", "mtidle.kf"]);
     }
 
+    /// #7866: every weapon kind's standing movement looks for its own clip first, then the
+    /// unarmed ones, ending with the first-person folder's `locomotion\mt{,fast}<dir>.kf`
+    /// (the folder has movement clips only for `1hp` and `1hm` [documented: animation.md
+    /// §9.5]), so a two-handed weapon's arms rig always has a movement clip to play.
+    #[test]
+    fn every_weapon_kind_falls_back_to_the_unarmed_movement() {
+        for p in ["1hp", "1hm", "h2h", "2hr", "2ha", "2hh", "2hm", "2hl", "1gt", "1md", "1lm"] {
+            for fast in [false, true] {
+                let f = if fast { "fast" } else { "" };
+                for dir in [Dir::Forward, Dir::Backward, Dir::Left, Dir::Right] {
+                    let d = dir.name();
+                    let c = move_clips(Stance::Stand, false, fast, dir, Some(p));
+                    assert_eq!(c[0], format!(r"locomotion\{p}{f}{d}.kf"), "{p} {d} {fast}: its own first");
+                    assert_eq!(c.last().unwrap(), &format!(r"locomotion\mt{f}{d}.kf"), "{p} {d} {fast}: the first-person unarmed clip last");
+                    assert!(c.contains(&format!(r"locomotion\male\mt{f}{d}.kf")), "{p} {d} {fast}: the third-person unarmed clip");
+                }
+            }
+            // Sneaking the posture's own clip follows the weapon's.
+            assert_eq!(move_clips(Stance::Sneak, false, true, Dir::Forward, Some(p)), [format!("sneak{p}fastforward.kf"), "sneakmtfastforward.kf".into(), "sneakmtforward.kf".into()]);
+        }
+        // The two-handed guns walking ahead in first person: no clip of their own there,
+        // so `locomotion\mtforward.kf`, the clip a holstered weapon walks with.
+        for p in ["2hr", "2ha", "2hh"] {
+            assert_eq!(move_clips(Stance::Stand, false, false, Dir::Forward, Some(p)), [format!(r"locomotion\{p}forward.kf"), r"locomotion\male\mtforward.kf".into(), r"locomotion\mtforward.kf".into()]);
+        }
+        assert_eq!(move_clips(Stance::Stand, false, false, Dir::Forward, None), [r"locomotion\male\mtforward.kf", r"locomotion\mtforward.kf"]);
+    }
+
     #[test]
     fn weapon_files() {
         assert_eq!(aim_clips(Stance::Sneak, "1hp", Aim::Up, false), ["sneak1hpaimup.kf", "1hpaimup.kf"]);
@@ -657,6 +731,34 @@ mod tests {
             ["2hhturnleft.kf", r"locomotion\2hhturnleft.kf", r"locomotion\hurt\mtturnleft.kf", r"locomotion\mtturnleft.kf", "mtturnleft.kf"]
         );
         assert_eq!(limping_turn_clips(None, false), [r"locomotion\hurt\mtturnright.kf", r"locomotion\mtturnright.kf", "mtturnright.kf"]);
+    }
+
+    #[test]
+    fn toddler_clips_prefer_toddler_then_child_then_walk_fallback() {
+        assert_eq!(
+            toddler_move_clips(Stance::Stand, false, false, Dir::Forward, None),
+            [
+                r"locomotion\toddler\mtforward.kf",
+                r"locomotion\child\mtforward.kf",
+                r"locomotion\male\mtforward.kf",
+                r"locomotion\mtforward.kf",
+            ]
+        );
+        // Even if fast is requested, toddler walk precedes child/adult fallback and never falls back to adult fast run.
+        let fast = toddler_move_clips(Stance::Stand, true, true, Dir::Left, None);
+        assert_eq!(fast[0], r"locomotion\toddler\mtfastleft.kf");
+        assert_eq!(fast[1], r"locomotion\toddler\mtleft.kf");
+        assert_eq!(fast[2], r"locomotion\child\mtfastleft.kf");
+        assert_eq!(fast[3], r"locomotion\child\mtleft.kf");
+        assert!(fast.iter().skip(4).all(|p| !p.contains("fast")));
+        assert_eq!(
+            toddler_idle_clips(Stance::Stand),
+            [r"locomotion\toddler\mtidle.kf", r"locomotion\child\mtidle.kf", r"locomotion\mtidle.kf", "mtidle.kf"]
+        );
+        assert_eq!(
+            toddler_turn_clips(Stance::Stand, None, true),
+            [r"locomotion\toddler\mtturnleft.kf", r"locomotion\child\mtturnleft.kf", r"locomotion\mtturnleft.kf", "mtturnleft.kf"]
+        );
     }
 
     #[test]

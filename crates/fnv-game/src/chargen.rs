@@ -166,7 +166,18 @@ impl SpecialSheet {
                     s.total = sum + n;
                     s.floor = s.values;
                 }
-                crate::functions::ui::SpecialMenu::Set(n) => s.total = n,
+                crate::functions::ui::SpecialMenu::Set(n) => {
+                    // The player's tweak sets the total when the script asked for the
+                    // vanilla default and did not override it (#6526): Doc Mitchell's
+                    // Vigor Tester (ShowLoveTesterMenuParams 40) and the S.P.E.C.I.A.L.
+                    // book pass 40, which is SPECIAL_POINTS, so a non-default tweak wins.
+                    // A script that asked for another total stands.
+                    s.total = if n == SPECIAL_POINTS && g.tweaks.special_points != SPECIAL_POINTS {
+                        g.tweaks.special_points
+                    } else {
+                        n
+                    };
+                }
             }
         } else {
             // The player's tweak sets the total when no script did [design: docs/design/tweaks.md].
@@ -366,9 +377,15 @@ pub struct TraitSheet {
 
 impl TraitSheet {
     pub fn of_player(g: &Game) -> TraitSheet {
-        let mut traits: Vec<FormId> = g.data.perks.iter().filter(|(_, p)| p.is_trait && p.playable && !p.hidden).map(|(&id, _)| id).collect();
-        traits.sort_by_key(|id| (g.data.perks[id].name.to_lowercase(), *id));
-        let chosen = traits.iter().copied().filter(|t| g.player.perks.contains_key(t)).collect();
+        let mut traits: Vec<FormId> = g
+            .data
+            .perks
+            .keys()
+            .copied()
+            .filter(|id| g.perk_def(*id).is_some_and(|p| p.is_trait && p.playable && !p.hidden))
+            .collect();
+        traits.sort_by_key(|id| (g.perk_def(*id).map(|p| p.name.to_lowercase()).unwrap_or_default(), *id));
+        let chosen = traits.iter().copied().filter(|t| g.player.perks.get(t).is_some_and(|&r| r > 0)).collect();
         let max = g.world.setting_f32("iTraitMenuMaxNumTraits").map_or(DEFAULT_MAX_TRAITS, |v| v.max(0.0) as usize);
         // The trait's editor ID [observed: `WildWasteland` in FalloutNV.esm], taken only
         // when it names a trait on offer.
@@ -400,15 +417,42 @@ impl TraitSheet {
         self.chosen.iter().filter(|&&t| Some(t) != self.free).count()
     }
 
-    /// Done: the player has exactly the sheet's traits among those on offer (one rank
-    /// each). What a trait does is its perk's effects, which are not modelled yet.
+    /// Done: the player has exactly the sheet's traits among those on offer, one rank
+    /// each, given and taken through the perk path as AddPerk and RemovePerk do (#6551):
+    /// a trait taken gains its rank with [`crate::perks::gain_rank`] (its Quest + Stage
+    /// effects run) and tells JohnnyGuitar's perk handlers; one given back takes back what
+    /// its abilities' scripts added ([`crate::revision::take_back_trait_mods`]) and tells
+    /// the handlers; the trait's abilities then follow at once
+    /// ([`Game::sync_perk_abilities_of`]), and its entry points apply while it is held. A
+    /// trait kept is left as it is, but a rank above 1 comes down to 1 [design: a trait
+    /// has one rank, "Ranks: 1"].
     pub fn apply(&self, g: &mut Game) {
-        for t in &self.traits {
-            if self.chosen.contains(t) {
-                g.player.perks.entry(*t).or_insert(1);
-            } else {
-                g.player.perks.remove(t);
+        let mut changed = false;
+        for &t in &self.traits {
+            let held = g.player.perks.get(&t).copied().unwrap_or(0);
+            if self.chosen.contains(&t) {
+                if held == 0 {
+                    let after = crate::perks::gain_rank(g, t);
+                    tracing::info!("chargen: takes the trait {}", g.data.name(t));
+                    g.perk_event(t, true, 0, after);
+                    changed = true;
+                } else if held > 1 {
+                    g.player.perks.insert(t, 1);
+                    changed = true;
+                }
+            } else if g.player.perks.contains_key(&t) {
+                crate::revision::take_back_trait_mods(g, t);
+                g.player.perks.remove(&t);
+                g.player.perk_order.retain(|&p| p != t);
+                if held > 0 {
+                    tracing::info!("chargen: gives back the trait {}", g.data.name(t));
+                    g.perk_event(t, false, 0, 0);
+                }
+                changed = true;
             }
+        }
+        if changed {
+            g.sync_perk_abilities_of(FormId::PLAYER_REF);
         }
     }
 }
@@ -416,7 +460,7 @@ impl TraitSheet {
 /// Whether the player meets a perk's requirements (a perk without readable conditions
 /// is taken to have none).
 pub fn requirements_met(g: &mut Game, perk: FormId) -> bool {
-    let Some(conds) = g.data.perks.get(&perk).and_then(|p| p.conditions.clone()) else { return true };
+    let Some(conds) = g.perk_def(perk).and_then(|p| p.conditions.clone()) else { return true };
     g.conditions_pass(&conds, Some(FormId::PLAYER_REF), None, "trait requirement")
 }
 
@@ -470,7 +514,7 @@ fn requirement(g: &Game, c: &Condition) -> Option<String> {
 /// Conditions joined with OR are written with "or" between them [hypothesis: no
 /// screenshot shows one].
 pub fn requirement_line(g: &Game, perk: FormId) -> String {
-    let p = g.data.perks.get(&perk);
+    let p = g.perk_def(perk);
     let mut line = match p {
         Some(p) if p.min_level > 1 => format!("Level {}", p.min_level),
         _ => String::new(),

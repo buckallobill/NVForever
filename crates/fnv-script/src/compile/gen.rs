@@ -80,6 +80,23 @@ fn lambda_open(low: &str) -> Option<(usize, usize)> {
     None
 }
 
+/// Where a line starts with `begin function` (no leading `(` on the same line), used
+/// when a script writes `ref r = (\n\tbegin function { ... }` across two lines: returns
+/// the byte offset right after `function` [observed: Alternative Repairing (Nexus mod
+/// 52510), Alternative Repairing.esp scripts `altrepBreakdownArmorPromptUDF` and
+/// `altrepBreakdownWeapPromptUDF` write multiline block lambdas with `(` at the end of a
+/// line followed by `begin function { ... }` on the next line].
+fn bare_lambda_open(low: &str) -> Option<usize> {
+    let trimmed = low.trim_start();
+    let r = trimmed.strip_prefix("begin")?;
+    let r2 = r.trim_start();
+    if r2.len() < r.len() && r2.starts_with("function") {
+        Some(low.len() - r2.len() + "function".len())
+    } else {
+        None
+    }
+}
+
 /// Where a line opens a lambda in the arrow form that spans lines, `({int iBtn} =>` with
 /// nothing after the arrow, its body on the next lines and a line starting with `)` closing
 /// it [observed: FreePostMojave.esm ships `MessageBoxExAlt ({int iBtn} =>` and `CallWhen
@@ -106,7 +123,7 @@ struct Chain {
 pub(super) struct Gen<'a> {
     table: &'a FunctionTable,
     env: &'a dyn Env,
-    vars: Vec<VarDecl>,
+    pub(super) vars: Vec<VarDecl>,
     refs: Vec<RefSlot>,
     /// The spelling each reference list entry was first used with.
     claims: Vec<Option<String>>,
@@ -116,7 +133,7 @@ pub(super) struct Gen<'a> {
     /// The extender's runtime compiler's refusals apply ([`super::compile_runtime`]).
     pub(super) runtime: bool,
     /// Lower-case names of the locals the source declares `ref`.
-    ref_vars: std::collections::HashSet<String>,
+    pub(super) ref_vars: std::collections::HashSet<String>,
     /// Seed reference list forms by lower-case Editor ID.
     seed_edids: HashMap<String, u32>,
     blocks: HashMap<String, u16>,
@@ -147,6 +164,8 @@ pub(super) struct Gen<'a> {
     in_arg_any: bool,
     /// Inside parentheses: an expression, where a string variable is its value.
     in_paren: bool,
+    /// [`Self::xexpr`] calls open: how deep the expression being parsed is nested.
+    xnest: usize,
     /// Compiling a line that is a call on its own (not `let`, `if eval` or any other
     /// expression).
     call_line: bool,
@@ -237,6 +256,7 @@ impl<'a> Gen<'a> {
             in_args: false,
             in_arg_any: false,
             in_paren: false,
+            xnest: 0,
             call_line: false,
             set_line: false,
             declared_types_win: false,
@@ -249,7 +269,11 @@ impl<'a> Gen<'a> {
         self.diags.push(Diag { line: self.line, kind, error, detail: detail.into() });
     }
 
-    pub(super) fn unit(mut self, src: &str) -> Compiled {
+    pub(super) fn unit(self, src: &str) -> Compiled {
+        self.unit_with_ref_vars(src).0
+    }
+
+    pub(super) fn unit_with_ref_vars(mut self, src: &str) -> (Compiled, std::collections::HashSet<String>) {
         let mut long = Vec::new();
         let lines = self.take_lambdas(lex::join_open_conditions(lex::lines(src, &mut long)));
         for n in long {
@@ -275,7 +299,7 @@ impl<'a> Gen<'a> {
             self.text = s.text.clone();
             self.statement(&s.kw);
         }
-        Compiled { bytes: self.out, variables: self.vars, refs: self.refs, diags: self.diags }
+        (Compiled { bytes: self.out, variables: self.vars, refs: self.refs, diags: self.diags }, self.ref_vars)
     }
 
     /// Take the block-form lambdas (`(begin function {…}` … `end)`, which span lines
@@ -301,6 +325,17 @@ impl<'a> Gen<'a> {
                 let names: Vec<String> = names;
                 open.push((l.clone(), l.text[..at].to_string(), names, Vec::new(), false));
                 continue;
+            }
+            if let Some(end_fn) = bare_lambda_open(&low) {
+                let target = open.last_mut().map_or(&mut out, |o| &mut o.3);
+                if let Some(prev) = target.pop_if(|prev| prev.text.trim_end().ends_with('(')) {
+                    let before = prev.text.trim_end().strip_suffix('(').unwrap().to_string();
+                    let after = &l.text[end_fn..];
+                    let after = after.find('}').map_or(after, |c| &after[..c]);
+                    let names: Vec<String> = after.split(['{', '}', ',', ' ']).filter(|w| !w.is_empty()).map(str::to_string).collect();
+                    open.push((prev, before, names, Vec::new(), false));
+                    continue;
+                }
             }
             let closes = {
                 let t = low.trim_start();
@@ -377,7 +412,7 @@ impl<'a> Gen<'a> {
         self.loops = saved.4;
         self.line = saved.5;
         self.text = saved.6;
-        let body = crate::decode::decode(&bytes, self.table).program.top;
+        let body = crate::decode::decode_source(&bytes, self.table).program.top;
         let index = self.next_lambda();
         Some(crate::ir::XExpr::Lambda { params, body, value: None, index })
     }
@@ -448,6 +483,8 @@ impl<'a> Gen<'a> {
         };
         if ty == DeclType::Ref {
             self.ref_vars.insert(name.to_ascii_lowercase());
+        } else if self.declared_types_win {
+            self.ref_vars.remove(&name.to_ascii_lowercase());
         }
         // A record's variable list can only say Integer or FloatOrRef: the editor with xNVSE
         // stores a string_var as Integer and an array_var as FloatOrRef [observed:
@@ -1075,6 +1112,9 @@ impl<'a> Gen<'a> {
             put16(&mut body, e.len() as u16);
             body.extend_from_slice(&e);
         }
+        if opcode == op::IF && self.chains.len() + self.loops == crate::MAX_NESTING {
+            self.block_too_deep();
+        }
         let at = self.emit(None, opcode, &body);
         let new = Chain { skip_at: at, stmt: here };
         if opcode == op::IF {
@@ -1090,6 +1130,13 @@ impl<'a> Gen<'a> {
         }
     }
 
+    /// An `If`, `While` or `ForEach` inside [`crate::MAX_NESTING`] open ones: an error, as
+    /// the decoder would not rebuild it (#7909). The statement is still written so the
+    /// markers after it pair up.
+    fn block_too_deep(&mut self) {
+        self.diag("nested_too_deep", true, format!("blocks nested deeper than {} levels", crate::MAX_NESTING));
+    }
+
     fn statement(&mut self, kw: &Kw) {
         // A line read with the extender's grammar must close its strings [observed: the
         // GECK's "Mismatched quotes", ext-bytecode.md §7]; a vanilla line's unclosed string
@@ -1102,11 +1149,13 @@ impl<'a> Gen<'a> {
             return;
         }
         // In a compiler-override block the vanilla statements take the extender's grammar,
-        // and so does a vanilla `if` or `set` that calls an extender function
-        // (`if rItem.GetBaseObject == rGun`) [observed: the peer's nvse-inv probes compile in
-        // the original with xNVSE].
-        if self.co || (matches!(kw, Kw::If(_) | Kw::ElseIf(_) | Kw::Set { .. }) && (self.calls_extender() || self.calls_unknown())) {
-            let x = lex::xtokens(&self.text);
+        // and so does a vanilla `if` or `set` that calls an extender function or contains
+        // an inline declaration (`if rItem.GetBaseObject == rGun`,
+        // `if TestExpr ref r = …`) [observed: the peer's nvse-inv probes compile in
+        // the original with xNVSE; documented: Inline variable declaration].
+        if self.co || (matches!(kw, Kw::If(_) | Kw::ElseIf(_) | Kw::Set { .. }) && (self.calls_extender() || self.calls_unknown() || self.has_inline_decl())) {
+            let mut x = lex::xtokens(&self.text);
+            parse::inline_decls(&mut x);
             let mapped = match kw {
                 Kw::If(_) => Some(Kw::IfEval(x[1..].to_vec())),
                 Kw::ElseIf(_) => Some(Kw::ElseIfEval(x[1..].to_vec())),
@@ -1126,6 +1175,12 @@ impl<'a> Gen<'a> {
             }
         }
         self.statement_inner(kw)
+    }
+
+    /// Whether the current line contains an inline variable declaration
+    /// (`int x = …`, `ref r := …`, `(float f)`).
+    fn has_inline_decl(&self) -> bool {
+        !parse::inline_decls(&mut lex::xtokens(&self.text)).is_empty()
     }
 
     /// Whether the line names an extender function (one the vanilla table does not know),
@@ -1148,8 +1203,10 @@ impl<'a> Gen<'a> {
     /// ship compiled bytes with an inline expression there, in units with no other
     /// extender statement (#2275)].
     fn x_call_line(&mut self, toks: &[Tok]) -> bool {
-        let vanilla = self.function(&toks[0]).is_some();
-        (self.extended || self.unknown_calls) && (!vanilla || toks.iter().any(|t| t.kind == lex::Kind::Open))
+        let function = self.function(&toks[0]);
+        function.as_ref().and_then(|(_, info)| self.table.get(info.opcode)).is_some_and(|f| {
+            f.native_decode_deferred && f.params.iter().any(|p| p.kind == "string")
+        }) || ((self.extended || self.unknown_calls) && (function.is_none() || toks.iter().any(|t| t.kind == lex::Kind::Open)))
     }
 
     /// In a mod's source compiled by the engine ([`super::Seed::unknown_calls`]): whether
@@ -1282,6 +1339,9 @@ impl<'a> Gen<'a> {
             Kw::While(toks) => {
                 let e = self.xwhole(toks).unwrap_or(crate::ir::XExpr::Num { value: 0.0, text: "0".into() });
                 let json = serde_json::to_vec(&e).unwrap_or_default();
+                if self.chains.len() + self.loops == crate::MAX_NESTING {
+                    self.block_too_deep();
+                }
                 self.emit(None, op::X_WHILE, &json);
                 self.loops += 1;
             }
@@ -1306,6 +1366,9 @@ impl<'a> Gen<'a> {
                     source: crate::ir::XExpr::Num { value: 0.0, text: "0".into() },
                 });
                 let json = serde_json::to_vec(&head).unwrap_or_default();
+                if self.chains.len() + self.loops == crate::MAX_NESTING {
+                    self.block_too_deep();
+                }
                 self.emit(None, op::X_FOREACH, &json);
                 self.loops += 1;
             }
@@ -1323,10 +1386,24 @@ impl<'a> Gen<'a> {
             Kw::GoTo(n) => {
                 self.emit(None, op::X_GOTO, &n.to_le_bytes());
             }
+            Kw::GoToExpr(toks) => {
+                let Some(e) = self.xwhole(toks) else { return };
+                let json = serde_json::to_vec(&e).expect("xexpr serialises");
+                self.emit(None, op::X_GOTO_EXPR, &json);
+            }
             Kw::Break | Kw::Continue => {
                 if self.loops == 0 {
-                    self.diag("outside_a_loop", true, if matches!(kw, Kw::Break) { "break" } else { "continue" });
-                    return;
+                    let word = if matches!(kw, Kw::Break) { "break" } else { "continue" };
+                    if self.unknown_calls {
+                        // Mod sources compiled at runtime (e.g. LumenTimeOfDayPlayAnims.gek)
+                        // occasionally write top-level `continue` where `return` was meant:
+                        // warn and emit the opcode so the VM leaves the block instead of
+                        // aborting compilation [hypothesis]. Strict compilation keeps the error.
+                        self.diag("outside_a_loop", false, word);
+                    } else {
+                        self.diag("outside_a_loop", true, word);
+                        return;
+                    }
                 }
                 self.emit(None, if matches!(kw, Kw::Break) { op::X_BREAK } else { op::X_CONTINUE }, &[]);
             }

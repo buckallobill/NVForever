@@ -31,6 +31,12 @@
 //!   a fighter reloads (`npc_combat::Fighters::reloading`) with the settings page's
 //!   `reload-slows` on [design: owner 2026-10-27], the player's rule too. The legs are
 //!   read every [`INTERVAL`], the reload every frame (a reload can be shorter).
+//! - **Weapon drawn**: no limp; the weapon's own walk and run play, slowed as above
+//!   [design: owner 2026-11-30]. 12 of the 16 `1hp`/`1hm` limping clips hold only the
+//!   root tracks (`Bip01`, `Bip01 NonAccum`) [observed: `fnvtool nif anim`], so with
+//!   them the aim clip held the legs still. The player's body follows the same rule.
+//!   This departs from the original, which limps with a pistol out [observed: first
+//!   person, 2.01-2.12 steps a second walking, animation.md §9.5].
 //!
 //! The player limps too: `player_body.rs` plays the same folder's clips (and the
 //! first-person folder's) while `nvf_play::combat::PlayerLimbs` says a leg is crippled.
@@ -144,7 +150,13 @@ fn limp(
         let game = &mut rt.game;
         for (rig, mut lo) in &mut actors {
             let id = FormId(rig.reference);
-            let want = LEGS.iter().any(|&c| game.is_crippled(id, c));
+            // A corpse does not limp (#6602: dead ghouls drawn again were set limping).
+            if game.is_dead(id) {
+                continue;
+            }
+            // No limp under Ignore Crippled Limbs (72) [documented: GECK wiki Stats List,
+            // "movement animations and speed are unaffected by having crippled legs"].
+            let want = !game.ignores_crippled_limbs(id) && LEGS.iter().any(|&c| game.is_crippled(id, c));
             // Slower on crippled legs, limping clips or not; given next frame.
             let pace = game.leg_speed_mult(id) as f32;
             if stats.legs.get(&rig.reference).copied().unwrap_or(1.0) != pace {

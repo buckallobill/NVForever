@@ -1,6 +1,6 @@
 # The totals `fnvtool script cover <Data> <the ten masters> --schema schemas/fnv --actions
 # crates/fnv-game/walkthrough` must print (its "summary"): the smoke scenario
-# walkthrough-coverage (tools/smoke/scenarios.toml) expects each value below, by its JSON
+# walkthrough-coverage (tools/smoke/scenarios/) expects each value below, by its JSON
 # path, to equal the run's (docs/handoff/mq-walkthrough-2026-10-27.md §5).
 #
 # A branch that adds a chain or makes one reach further raises these numbers and changes
@@ -16,6 +16,19 @@ completed = 166
 
 [summary.stages]
 total = 1405
+# 941 -> 940 (missing_settable 102 -> 103): VMQTops 45, Benny's escape passage, is no longer
+# reached. 6136429a9 (round 15 chain fixes) took the passage's trigger out of
+# fail-benny-fled: talked out of the ambush, Benny is disabled by his line's script and only
+# his flee package unlocks the passage's elevator, so a player on that path finds it locked
+# (the chain's note); the passage's end in 2EOVault21 has no navmesh either. #3522.
+# 940 -> 941 (missing_settable 103 -> 102; results stage 830 -> 831, info 1681 -> 1689;
+# lines.said 2512 -> 2558): #8178. The Think Tank's closing choice now says its shared Say
+# Once scene line, so old-world-blues-sink (and the new old-world-blues-emitter-handover)
+# walk the first talk as the data lays it out: the technologies chain, the emitter scene and
+# its 15-line hand-over, the force-field lines whose last end script sets
+# NVDLC03SonicEmitterQuest 10. 46 lines more in old-world-blues-sink, none lost in any chain
+# [measured: fnvtool script cover --log-dir, this branch against a build with main's rule,
+# 2026-12-19; companion-boone draws another line of one Random Death pool].
 reached = 941
 settable = 1043
 by_variable = 0
@@ -34,7 +47,14 @@ total = 3488
 # teacher and Dog say the extra lines. Every chain's own mq-* scenario passes.
 # 1194 -> 1195: #2687's new chain there-stands-the-grass-spore-purge (Keely's line 0x000F43F8 said,
 # V22TrapGasSCRIPT 0x000EF405's OnHitWith and OnDestructionStageChange run on the purge gas).
-touched = 1195
+# 1195 -> 1208 (blocks.run 1649 -> 1662, lines.said 2491 -> 2507, actors.touched 268 -> 269,
+# results info 1666 -> 1673, terminal 46 -> 48): a rise measured on main 21c22cbe2 against
+# 807cf2304 (1203 / 1657 there, #3522), from the merges since the last update (the quest
+# pilot's chain stand-ins among them); written as measured, each chain's mq-* scenario keeps
+# its own milestones.
+# lines.said 2507 -> 2508, results info 1673 -> 1675 (#1113): that-lucky-old-sun says goodbye
+# to Fantastic, whose GOODBYE line 0x000E360D (begin and end scripts) gives the password note.
+touched = 1208
 
 [summary.blocks]
 total = 5690
@@ -47,7 +67,10 @@ total = 5690
 # (+4) and Mobius's (+3) lines, and NVDLC03MobiusIntercomSCRIPT runs one more block.
 # 1647 -> 1649: #2687's new chain there-stands-the-grass-spore-purge (Keely's line 0x000F43F8 said,
 # V22TrapGasSCRIPT 0x000EF405's OnHitWith and OnDestructionStageChange run on the purge gas).
-run = 1649
+# 1662 -> 1665 (#5948): main dbe5def64 runs more since 3c64e25a9, merged through dialogue,
+# runner and walkthrough changes (#5761 the Hoover Dam panel's dead actor, #5479 Crocker's
+# force greet, #5482 Edwards's escort, #5494, #5472 and others); not traced line by line.
+run = 1665
 
 [summary.lines]
 total = 28896
@@ -70,12 +93,30 @@ total = 28896
 # same with and without the change [measured 2026-11-14, lonesome-road-launch, fnvtool script run].
 # 2489 -> 2491: #2687's new chain there-stands-the-grass-spore-purge (Keely's line 0x000F43F8 said,
 # V22TrapGasSCRIPT 0x000EF405's OnHitWith and OnDestructionStageChange run on the purge gas).
-said = 2491
+# 2508 -> 2510: #5013, a quest's speaker conditions open a fixed-speaker line. The
+# companion-ede chain now plays ED-E's audio logs of "ED-E My Love" (vDialogueEDE) through
+# EDEDialoguePackage02/03, and lines 0x00157F17 and 0x00158829 are said; both are in that
+# chain's coverage log on main [measured 2026-12-01, fnvtool script cover --log-dir] (#5129).
+# 2510 -> 2515 (#5948): main dbe5def64 runs more since 3c64e25a9, merged through dialogue,
+# runner and walkthrough changes (#5761 the Hoover Dam panel's dead actor, #5479 Crocker's
+# force greet, #5482 Edwards's escort, #5494, #5472 and others); not traced line by line.
+# 2515 -> 2512 (#7324): c47bd5779 (#7195, a script's Say on a dead or disabled speaker is
+# refused up front) no longer starts three lines the next frame cut unheard: 0x00106502
+# (SSHQJacklyn's ref 0x00106515: nipton, cold-cold-heart, fail-nipton, fail-killed-givers-2)
+# and 0x000BAF83 / 0x000BAF88 (the nightkin ref 0x000B9A2D: doctors, companion-arcade); the
+# old engine logged each as line_started then line_ended cut in the next frame [measured:
+# fnvtool script run on b93e6d606 against c47bd5779]. fail-killed-givers-2 now says
+# 0x00175180 where it said 0x00175187 (same count).
+# 2512 -> 2558: #8178, the Think Tank's first talk (under summary.stages).
+said = 2558
 
 [summary.actors]
 with_lines = 704
 # 267 -> 268: #2687's new chain there-stands-the-grass-spore-purge (Keely's line 0x000F43F8 said,
 # V22TrapGasSCRIPT 0x000EF405's OnHitWith and OnDestructionStageChange run on the purge gas).
+# 269 -> 270: #5013's two audio-log lines above (companion-ede): one more actor says a line (#5129).
+# 270 -> 268 (#7324): SSHQJacklyn and LvlChupacabraNightkin, whose only lines said were the
+# three unheard ones under summary.lines (#7195 refuses them).
 touched = 268
 
 [summary.results.info]
@@ -83,7 +124,11 @@ total = 8639
 # 1662 -> 1663: the begin script of ED-E's first greeting (EnablePlayerControls, #2378).
 # 1663 -> 1666: #2687's new chain there-stands-the-grass-spore-purge (Keely's line 0x000F43F8 said,
 # V22TrapGasSCRIPT 0x000EF405's OnHitWith and OnDestructionStageChange run on the purge gas).
-run = 1666
+# 1675 -> 1681 (#5948): main dbe5def64 runs more since 3c64e25a9, merged through dialogue,
+# runner and walkthrough changes (#5761 the Hoover Dam panel's dead actor, #5479 Crocker's
+# force greet, #5482 Edwards's escort, #5494, #5472 and others); not traced line by line.
+# 1681 -> 1689: #8178, the Think Tank's first talk (under summary.stages).
+run = 1689
 
 [summary.results.package]
 total = 558
@@ -91,11 +136,12 @@ run = 30
 
 [summary.results.stage]
 total = 1040
-run = 830
+# 830 -> 831: #8178, NVDLC03SonicEmitterQuest 10 (under summary.stages).
+run = 831
 
 [summary.results.terminal]
 total = 384
-run = 46
+run = 48
 
 [summary.untouched_quests]
 main = 4

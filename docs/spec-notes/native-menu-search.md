@@ -59,7 +59,85 @@ three ignored. Both strict Clippy checks and all seven required checks passed.
 This later documentation-only successor preserves all executable/fixture bytes
 and has no additional runtime result; these are headless consumer checks.
 
-Physical Control-F/text input, search-bar admission and publication, foreign UI
-write ownership, repair key routing and original-mod startup remain separate
-integration work. No replacement barter UI, provider-version increase, parser or
+## Tile publication
+
+[documented: public shipped Stewie Tweaks loose XML prefab files under
+`Data/menus/prefabs/lStewieAl/MenuSearch/` — zero DLL inspection; workload observation of
+Pip-Boy UI Tweaks script offset propagation across `InventoryMenu\IM_SearchBar`,
+`StatsMenu\SM_SearchBar`, and `MapMenu\MM_SearchBar`] When `bMenuSearch` is enabled,
+Stewie's menu search attaches a `<text>` search-bar tile under supported menus via the
+shipped loose XML prefabs under `Data/menus/prefabs/lStewieAl/MenuSearch/`:
+
+| Prefab file (`Data/menus/prefabs/lStewieAl/MenuSearch/...`) | Tile name | Target menu (Class ID) | Notes |
+|---|---|---|---|
+| `Barter.xml` | `BM_SearchBar` | `BarterMenu` (1053) | Standalone menu root |
+| `Container.xml` | `CM_SearchBar` | `ContainerMenu` (1008) | Standalone menu root |
+| `Inventory.xml` | `IM_SearchBar` | `InventoryMenu` (1002) | Always-loaded Pip-Boy menu root |
+| `LevelUp.xml` | `BM_SearchBar` | `LevelUpMenu` (1027) | `LevelUp.xml` itself defines `BM_SearchBar` upstream (not a copy error) |
+| `Map.xml` | `MM_SearchBar` | `MapMenu` (1023) | Always-loaded Pip-Boy menu root |
+| `Recipe.xml` | `RM_SearchBar` | `RecipeMenu` (1077) | Standalone menu root |
+| `SaveLoad.xml` | `RM_SearchBar` | Save/Load panel (`StartMenu`, 1013) | Sub-panel prefab, not a standalone menu root class; documented for provenance and not injected onto `StartMenu` root |
+| `Stats.xml` | `SM_SearchBar` | `StatsMenu` (1003) | Always-loaded Pip-Boy menu root |
+
+[design] `fnv_game::ui_search_bar::publish_for_menu` is gated behind
+`ui_search_bar::menu_search_enabled(game)` during `ui_loading::load` (persistent menus)
+and `ui_loading::sync` (transient menus):
+
+- **Off by default (`bMenuSearch = 0`):** no search-bar tiles are injected and vanilla
+  menu tile trees and tile counts remain completely unchanged.
+- **Enabled (`bMenuSearch = 1`):** checked via `Game::tweaks.menu_search` (authoritative
+  when engine settings are bound via `Game::bind_stewie_stat_settings`), falling back to
+  `[Tweaks] bMenuSearch` in `NVSE\Plugins\nvse_stewie_tweaks.ini` for unbound headless
+  runs.
+
+When enabled, `publish_for_menu` follows this precedence:
+
+1. If `<Menu>/<Tile>` already exists, it is kept as-is and only missing default traits
+   are materialized.
+2. Otherwise, if `menus\prefabs\lStewieAl\MenuSearch\<Menu>.xml` exists in the VFS, it
+   is injected via `Ui::inject_file` so mod overrides, XML expressions, and sibling
+   tiles (such as search-icon tiles reading `sibling(IM_SearchBar)`) take precedence
+   without redistributing any mod assets.
+3. Otherwise, a clean-room hidden `<text>` fallback tile is injected with default
+   traits (`string` `""`, `visible` `0`, `x`/`y`/`width`/`height`/`_OffsetX`/`_OffsetY`
+   `0`) so scripts querying or writing `_OffsetX`/`_OffsetY` or search text succeed
+   without `-999` failures. Missing default traits are materialized only when absent,
+   never overwriting explicit XML traits or expressions.
+
+[hypothesis] Defaulting missing `_OffsetX`/`_OffsetY`/`x`/`y`/`width`/`height` traits
+to `0` and `visible` to `0` when no prefab file is installed is a clean-room fallback
+not separately observed in the original game without Stewie's prefabs.
+`ui_search_bar::write_query` and `ui_search_bar::read_offsets` provide the core bridge
+for engine search-bar sync. The tiled inventory's physical input and rendering are
+described below. Other menus' input and rendering, foreign UI write ownership,
+repair key routing and original-mod startup remain separate integration work.
+No replacement barter UI, provider-version increase, parser or
 compiler change, native numeric admission or full Stewie/mod support is claimed.
+
+## Tiled inventory input
+
+[design, #5837] With `bMenuSearch` enabled, either Control key plus F focuses
+`InventoryMenu/IM_SearchBar` on the tiled Pip-Boy Items page in Device and flat
+views. An empty focused tile shows a caret while its script-visible query
+stays empty. Focus owns the keyboard through the frame that releases it, including
+the ordinary inventory shortcuts. Modal menus, quantity prompts, the console,
+pause, other text fields and a live tiled HUD cursor take precedence. On
+focus loss or takeover, the tile stays visible only if its retained query
+is nonempty.
+
+[design, #5837] The shortcut uses the order of physical key events, including
+a complete press and release within one frame. A press of the configured
+console binding takes precedence on the same frame. Captured keys stay
+suppressed through their physical release frame, including after leaving Items.
+
+[design, #5837] Printable text appends up to the model's limit, and Backspace
+removes the last scalar. Control, Super and plain Alt shortcuts do not enter
+text. Shift and AltGr can produce text. Edits refresh the model and publish
+the query to the tile. Enter releases focus and keeps the filter, while the
+fullscreen chord keeps search focused. The fullscreen handler ignores repeat-only
+Alt+Enter and Alt+NumpadEnter edges only while Menu Search is suppressing that
+Enter key after resetting it. Fresh presses still switch fullscreen. With
+`bMenuSearch = 0` and no search-captured keys, fullscreen keeps its existing
+behavior, including during loading screens. Escape clears the filter and releases
+focus without closing the Pip-Boy. Leaving Items or closing the Pip-Boy clears the
+transient query.

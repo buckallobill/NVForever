@@ -6,6 +6,8 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+# PNG-encoded `.dds` fallback ([hypothesis: D3DX9 magic-byte sniffing]; [design]), the same version used by fnv-game / nvf-play / Bevy.
+png = "0.18"
 thiserror.workspace = true
 
 [dev-dependencies]

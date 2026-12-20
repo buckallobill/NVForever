@@ -1,0 +1,26 @@
+{
+  "format": "fnv.capture.steps/1",
+  "name": "w6d_reset_quest_sge_external",
+  "title": "External ResetQuest on Start Game Enabled quests",
+  "start": "Fresh original Fallout: New Vegas via COC GSProspectorSaloonInterior",
+  "steps": [
+    {
+      "query": "Begin Function {}\n  SetFunctionValue (ar_List (GetNVSEVersion) (GetNVSERevision) (GetNVSEBeta) (GetPluginVersion \"JIP LN NVSE Plugin\"))\nEnd",
+      "field": "registered_plugins",
+      "label": "registered_plugins"
+    },
+    {
+      "query": "Begin Function {}\n  ref rDeadSea = GetFormFromMod \"FalloutNV.esm\" \"125E7E\"\n  ref rFfGs = GetFormFromMod \"FalloutNV.esm\" \"104C66\"\n  ref rCtrl = GetFormFromMod \"FalloutNV.esm\" \"1446AF\"\n  int iDsInit = GetQuestRunning rDeadSea\n  if iDsInit == 0\n    StartQuest rDeadSea\n  endif\n  int iDsPre = GetQuestRunning rDeadSea\n  ResetQuest rDeadSea\n  int iDsImm = GetQuestRunning rDeadSea\n  int iFfInit = GetQuestRunning rFfGs\n  if iFfInit == 0\n    StartQuest rFfGs\n  endif\n  int iFfPre = GetQuestRunning rFfGs\n  ResetQuest rFfGs\n  int iFfImm = GetQuestRunning rFfGs\n  int iCtInit = GetQuestRunning rCtrl\n  StartQuest rCtrl\n  int iCtPre = GetQuestRunning rCtrl\n  ResetQuest rCtrl\n  int iCtImm = GetQuestRunning rCtrl\n  Player.AuxVarSetFlt \"*rq3936_ds_init\" iDsInit\n  Player.AuxVarSetFlt \"*rq3936_ds_pre\" iDsPre\n  Player.AuxVarSetFlt \"*rq3936_ds_imm\" iDsImm\n  Player.AuxVarSetFlt \"*rq3936_ff_init\" iFfInit\n  Player.AuxVarSetFlt \"*rq3936_ff_pre\" iFfPre\n  Player.AuxVarSetFlt \"*rq3936_ff_imm\" iFfImm\n  Player.AuxVarSetFlt \"*rq3936_ct_init\" iCtInit\n  Player.AuxVarSetFlt \"*rq3936_ct_pre\" iCtPre\n  Player.AuxVarSetFlt \"*rq3936_ct_imm\" iCtImm\n  SetFunctionValue 1\nend",
+      "field": "external_reset",
+      "label": "External job \u2014 reset three running quests"
+    },
+    {
+      "frames": 2
+    },
+    {
+      "query": "Begin Function {}\n  ref rDeadSea = GetFormFromMod \"FalloutNV.esm\" \"125E7E\"\n  ref rFfGs = GetFormFromMod \"FalloutNV.esm\" \"104C66\"\n  ref rCtrl = GetFormFromMod \"FalloutNV.esm\" \"1446AF\"\n  int iDsInit = Player.AuxVarGetFlt \"*rq3936_ds_init\"\n  int iDsPre = Player.AuxVarGetFlt \"*rq3936_ds_pre\"\n  int iDsImm = Player.AuxVarGetFlt \"*rq3936_ds_imm\"\n  int iDsPost = GetQuestRunning rDeadSea\n  int iFfInit = Player.AuxVarGetFlt \"*rq3936_ff_init\"\n  int iFfPre = Player.AuxVarGetFlt \"*rq3936_ff_pre\"\n  int iFfImm = Player.AuxVarGetFlt \"*rq3936_ff_imm\"\n  int iFfPost = GetQuestRunning rFfGs\n  int iCtInit = Player.AuxVarGetFlt \"*rq3936_ct_init\"\n  int iCtPre = Player.AuxVarGetFlt \"*rq3936_ct_pre\"\n  int iCtImm = Player.AuxVarGetFlt \"*rq3936_ct_imm\"\n  int iCtPost = GetQuestRunning rCtrl\n  string_var sOut = sv_Construct \"vdeadsea=%g,%g,%g,%g|vffgs=%g,%g,%g,%g\" iDsInit iDsPre iDsImm iDsPost iFfInit iFfPre iFfImm iFfPost\n  let sOut := sOut + (sv_Construct \"|ctrl_vmq03a=%g,%g,%g,%g\" iCtInit iCtPre iCtImm iCtPost)\n  PrintToConsole \"PROBE|w6d_reset_quest_sge_external|%z\" sOut\n  string_var sEvidence = sv_Construct \"PROBE|w6d_reset_quest_sge_external|%z\" sOut\n  SetFunctionValue sEvidence\n  sv_Destruct sOut sEvidence\nend",
+      "field": "following_frame",
+      "label": "Following frames \u2014 print exact quest states"
+    }
+  ]
+}

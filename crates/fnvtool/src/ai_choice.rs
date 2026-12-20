@@ -39,6 +39,7 @@ fn letter(c: PackageCheck) -> char {
         PackageCheck::NoLinkedRef => 'l',
         PackageCheck::OncePerDay => 'o',
         PackageCheck::Unreachable => 'u',
+        PackageCheck::Talked => 't',
         PackageCheck::ConditionsFail => 'c',
     }
 }

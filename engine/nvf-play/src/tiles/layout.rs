@@ -23,6 +23,19 @@ pub const OWN_ALPHA: &str = "_NVFOwnAlpha";
 /// model, so the other T15 menus' hotrects stay as they are.
 pub const HOTRECT_FILL: &str = "_NVFHotrectFill";
 
+/// The private trait of a text tile whose zoom scales its glyphs and its written box.
+/// [design] An engine-written mark, in no game file, mirroring CLIP_WINDOW_BY_CLIPS
+/// (fnv_ui::input, PR 7020): an ordinary trait to the tree, so generic trait dumps list
+/// it and a file naming it would be read too. Only mark_zoom_scaled_texts writes it, and
+/// only under a ConditionInfo carrying the mod-only ConditionLabel runs, so no stock
+/// file, whose zoom the original does not apply (menu-xml.md T12e), can trigger scaling.
+pub const ZOOM_SCALE_TEXT: &str = "_NVFZoomScaleText";
+
+/// Whether text_scale may scale this tile: it carries the engine mark above.
+fn zoom_scaled_text(tile: &Tile) -> bool {
+    tile.get(ZOOM_SCALE_TEXT).is_some_and(Value::truthy)
+}
+
 /// [design] Rectangle in the tree's screen units, without viewport scaling.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Rect {
@@ -115,10 +128,10 @@ pub enum Kind {
 ///
 /// - `angle`: radians [documented: GECK wiki "Rotation UI directives", `Rotateangle` "sets
 ///   the rotation degree of an element, in radians", its example 1.570796 "Pi/2
-///   rotation"]; a positive angle turns the tile clockwise on the screen, the view's y
-///   running down [hypothesis: the wiki gives no sense; `map_menu.xml` turns its player
-///   arrow by the code, and a heading runs clockwise from north; the same sense as Bevy's
-///   `UiTransform` rotation and the hand-built DATA page's arrow and dotted lines].
+///   rotation"]; a positive angle turns the tile counter-clockwise on the screen (with y
+///   running down) [observed: FalloutNV.exe 1.4.0.525, 2026-12-08, menu-xml.md §3.1.4;
+///   pipboy.md §5.3 (`PathLineTemplate` `rotateangle` +0.377 for a target up and to the
+///   right)].
 /// - `pivot`: the point turned about, in interface units from the tile's own box's top
 ///   left: `rotateaxisx` "relative to X coordinate of an element", `rotateaxisy` the same
 ///   for Y [documented: the wiki page, its example `width` / 2 "the X center of the
@@ -140,11 +153,11 @@ pub struct Turn {
 
 impl Turn {
     /// Where the point `at` (interface units, as `rect`) of a tile whose unturned box is
-    /// `rect` stands once turned.
+    /// `rect` stands once turned (counter-clockwise on screen for positive `angle`).
     pub fn point(self, rect: Rect, at: (f64, f64)) -> (f64, f64) {
         let (ox, oy) = (rect.left + self.pivot.0, rect.top + self.pivot.1);
         let (dx, dy) = (at.0 - ox, at.1 - oy);
-        let (sin, cos) = self.angle.sin_cos();
+        let (sin, cos) = (-self.angle).sin_cos();
         (ox + dx * cos - dy * sin, oy + dx * sin + dy * cos)
     }
 
@@ -154,12 +167,12 @@ impl Turn {
         [(l, t), (r, t), (r, b), (l, b)].map(|c| self.point(rect, c))
     }
 
-    /// How far a node turned about its own box's middle (as Bevy turns a UI node) must be
-    /// moved so that it stands turned about [`Turn::pivot`] instead: `(I - R)(pivot -
-    /// middle)` for a box `width` by `height`, in interface units.
+    /// How far a node turned about its own box's middle (as Bevy turns a UI node, by
+    /// `-self.angle`) must be moved so that it stands turned about [`Turn::pivot`] instead:
+    /// `(I - R)(pivot - middle)` for a box `width` by `height`, in interface units.
     pub fn shift(self, width: f64, height: f64) -> (f64, f64) {
         let (px, py) = (self.pivot.0 - width / 2.0, self.pivot.1 - height / 2.0);
-        let (sin, cos) = self.angle.sin_cos();
+        let (sin, cos) = (-self.angle).sin_cos();
         (px - (px * cos - py * sin), py - (px * sin + py * cos))
     }
 }
@@ -194,6 +207,13 @@ pub struct DrawItem {
 pub type Measure<'a> = dyn Fn(f64, &str, Option<f64>) -> (f64, f64) + 'a;
 
 #[derive(Clone, Copy)]
+enum Locus {
+    Additive,
+    Full,
+    ExplicitFalse,
+}
+
+#[derive(Clone, Copy)]
 struct Context {
     rect: Rect,
     depth: f64,
@@ -202,15 +222,15 @@ struct Context {
     clip: Option<Rect>,
     /// The crop without the parent's own window, for a tile marked outside it.
     clip_above: Option<Rect>,
+    /// The box of the nearest active ancestor `<clipwindow>` for `<clips>` descendants.
+    window: Option<Rect>,
     t15: bool,
-    /// Children are placed from a tile only when its `locus` is on, else from where the
-    /// tile itself was placed from ([`layout_by_locus`]).
-    by_locus: bool,
+    locus: Locus,
 }
 
 impl Default for Context {
     fn default() -> Self {
-        Self { rect: Rect::default(), depth: 0.0, alpha: 255.0, visible: true, clip: None, clip_above: None, t15: false, by_locus: false }
+        Self { rect: Rect::default(), depth: 0.0, alpha: 255.0, visible: true, clip: None, clip_above: None, window: None, t15: false, locus: Locus::Additive }
     }
 }
 
@@ -229,6 +249,76 @@ fn symbol(tile: &Tile, name: &str) -> Option<String> {
     }
 }
 
+fn is_condition_run(tile: &Tile) -> bool {
+    ["ConditionLabel", "ConditionLabelDiv", "ConditionLabelMax"]
+        .iter()
+        .any(|name| tile.name.eq_ignore_ascii_case(name))
+}
+
+/// Stamp [`ZOOM_SCALE_TEXT`] on each of `texts` standing under a `ConditionInfo` that
+/// carries a live mod-only `ConditionLabel` run ([design]: the engine identifies the
+/// mod's subtree by those names the way `modern_minimap::mark_window` finds its window,
+/// then writes its own mark; written once, guarded like that mark).
+/// `menus::write_text_sizes_of` calls this every frame before reading [`text_scale`], so
+/// the drawing reads the mark already written, as `clips_window_by_clips` does.
+pub(super) fn mark_zoom_scaled_texts(ui: &mut Ui, texts: &[TileId]) {
+    for &t in texts {
+        if zoom_scaled_text(ui.tile(t)) {
+            continue;
+        }
+        let mut ancestor = ui.tile(t).parent;
+        while let Some(id) = ancestor {
+            let tile = ui.tile(id);
+            if tile.name.eq_ignore_ascii_case("ConditionInfo")
+                && tile.children.iter().map(|&c| ui.tile(c)).any(|c| c.live && is_condition_run(c))
+            {
+                ui.set_trait(t, ZOOM_SCALE_TEXT, Value::Num(1.0));
+                break;
+            }
+            ancestor = tile.parent;
+        }
+    }
+}
+
+/// Resolve a marked text tile's scale from its zoom trait (100 = 1.0, non-positive or
+/// omitted = 1.0). Unmarked tiles return 1.0 whatever their zoom: stock text ignores
+/// zoom in the original (menu-xml.md T12e: the Hardcore HUD words at zoom 75 draw full
+/// size), and only the engine mark above, which no stock file triggers, opts a mod tile
+/// in. For TrueCondition's three side-by-side runs inside ConditionInfo, also clamp the
+/// group uniformly to the ConditionMeter backing width so the last glyph stays inside
+/// the meter [design].
+pub(super) fn text_scale(ui: &Ui, id: TileId, measure: &Measure<'_>) -> f64 {
+    let tile = ui.tile(id);
+    if !zoom_scaled_text(tile) {
+        return 1.0;
+    }
+    let zoom = text_zoom(tile);
+    let Some(parent) = tile.parent.map(|parent| ui.tile(parent)).filter(|parent| is_condition_run(tile) && parent.name.eq_ignore_ascii_case("ConditionInfo")) else {
+        return zoom;
+    };
+    let Some(meter) = parent.children.iter().map(|&child| ui.tile(child)).find(|child| child.live && child.name.eq_ignore_ascii_case("ConditionMeter")) else {
+        return zoom;
+    };
+    let authored = zoom.clamp(0.01, 1.0);
+    // Reserve room for the authored inset and a small trailing margin inside the backing.
+    let available = number(meter, "width", 0.0) - 8.0;
+    if available <= 0.0 {
+        return authored;
+    }
+    let width: f64 = parent
+        .children
+        .iter()
+        .map(|&child| ui.tile(child))
+        .filter(|run| run.live && is_condition_run(run))
+        .map(|run| {
+            let text = run.get("string").map(Value::text).unwrap_or_default();
+            let (width, _) = measure(number(run, "font", 0.0), &text, None);
+            width * text_zoom(run).clamp(0.01, 1.0)
+        })
+        .sum();
+    if width > available { authored * available / width } else { authored }
+}
+
 fn text_zoom(tile: &Tile) -> f64 {
     let zoom = number(tile, "zoom", 100.0);
     if zoom > 0.0 && zoom.is_finite() { zoom / 100.0 } else { 1.0 }
@@ -237,7 +327,9 @@ fn text_zoom(tile: &Tile) -> f64 {
 fn kind(tile: &Tile) -> Kind {
     match tile.kind.as_str() {
         "image" => Kind::Image(Image {
-            filename: tile.get("filename").map(Value::text).unwrap_or_default(),
+            // [design] Strip surrounding double quotes that menu XML or script trait
+            // writes sometimes include around `<filename>` paths.
+            filename: tile.get("filename").map(Value::text).map(|s| s.trim_matches('"').to_string()).unwrap_or_default(),
             zoom: number(tile, "zoom", 100.0),
             tile: optional(tile, "tile"),
             cropx: optional(tile, "cropx"),
@@ -258,7 +350,7 @@ fn kind(tile: &Tile) -> Kind {
         }),
         "hotrect" => Kind::Hotrect,
         "nif" => Kind::Nif(Nif {
-            filename: tile.get("filename").map(Value::text).unwrap_or_default(),
+            filename: tile.get("filename").map(Value::text).map(|s| s.trim_matches('"').to_string()).unwrap_or_default(),
             animation: tile.get("animation").map(|v| v.text().trim().to_string()).filter(|a| !a.is_empty()),
         }),
         "radial" => Kind::Radial,
@@ -307,22 +399,59 @@ fn place(tile: &Tile, kind: &Kind, parent: Context, measure: &Measure<'_>) -> Co
             _ => parent.alpha * number(tile, "alpha", 255.0).clamp(0.0, 255.0) / 255.0,
         },
         visible: parent.visible && tile.get("visible").is_none_or(Value::truthy),
-        clip: if tile.get(fnv_ui::input::OUTSIDE_CLIP).is_some_and(Value::truthy) { parent.clip_above } else { parent.clip },
+        clip: fnv_ui::input::window_clip(
+            tile,
+            if tile.get(fnv_ui::input::OUTSIDE_CLIP).is_some_and(Value::truthy) { parent.clip_above } else { parent.clip },
+            parent.window,
+            Rect::intersect,
+        ),
         clip_above: parent.clip_above,
+        window: parent.window,
         t15: parent.t15,
-        by_locus: parent.by_locus,
+        locus: parent.locus,
     }
 }
 
 /// What a tile's children stand in: `context` is the tile's own, `above` its parent's.
-fn children_context(tile: &Tile, mut context: Context, above: Context) -> Context {
+fn children_context(tile: &Tile, is_rect: bool, mut context: Context, above: Context) -> Context {
+    // [observed: FalloutNV.exe 1.4.0.525, 2026-12-08, GSDocMitchellHouse, pure-vanilla
+    // FalloutNV.esm + BSAs, xNVSE 6.4.9, JIP LN 57.30, JohnnyGuitar 528, 1280x720
+    // windowed, isolated staging copy] A `<rect>`'s own `alpha` is not passed to its
+    // children regardless of `locus` or color traits (menu-xml.md §3.1.1).
+    // [design] Apply this `<rect>` non-propagation in `layout_hud_overlay`
+    // (`Locus::ExplicitFalse`, fixing HUD overlays such as Loot Menu for FNV, Nexus
+    // `#61723`, `menus\prefabs\lootmenu\text_box.xml`, no DLL or source consulted) here
+    // rather than in `place`, so a colored `<rect>`'s own `DrawItem.alpha` keeps its own
+    // alpha (an `alpha=0` colored `<rect>` does not paint a solid box) while its children
+    // inherit `above.alpha`. Standard `layout()` (`Locus::Additive`) and
+    // `layout_by_locus()` (`Locus::Full`) vanilla menus remain unchanged.
+    if is_rect && matches!(context.locus, Locus::ExplicitFalse) {
+        context.alpha = above.alpha;
+    }
     context.clip_above = context.clip;
+    // Under `Locus::Full` (StartMenu / Mods pages), match `fnv_ui::input` (`by_locus`):
+    // any `<clipwindow> 1` activates `context.window` so descendant `<clips> 1` tiles
+    // opt into the ancestor clipwindow (applied in `place` via `window_clip`) rather
+    // than self-clipping their own children to a collapsed self-rect. Standard
+    // `Locus::Additive` menus and `Locus::ExplicitFalse` HUD overlays only activate
+    // `context.window` when marked `CLIP_WINDOW_BY_CLIPS` (`clips_window_by_clips`).
+    let by_locus = matches!(context.locus, Locus::Full);
+    let sets_window = if by_locus { tile.get("clipwindow").is_some_and(Value::truthy) } else { fnv_ui::input::clips_window_by_clips(tile) };
+    if sets_window {
+        context.window = Some(context.clip.map_or(context.rect, |clip| clip.intersect(context.rect)));
+    }
     // `clips`, or a `clipwindow` its menu turned on: the same rule as under the pointer.
-    if fnv_ui::input::clips_children(tile) {
+    let clip_window_on = tile.get("clipwindow").is_some_and(Value::truthy) && tile.get(fnv_ui::input::CLIP_WINDOW_ON).is_some_and(Value::truthy);
+    let clips_self = if by_locus && above.window.is_some() { clip_window_on } else { fnv_ui::input::clips_children(tile) };
+    if clips_self {
         context.clip = Some(context.clip.map_or(context.rect, |clip| clip.intersect(context.rect)));
     }
     // A mark only a menu's model writes (`fnv_ui::input::NO_ORIGIN`), the same under the pointer.
-    let no_locus = context.by_locus && !tile.get("locus").is_some_and(Value::truthy);
+    let no_locus = match context.locus {
+        Locus::Additive => false,
+        Locus::Full => !tile.get("locus").is_some_and(Value::truthy),
+        Locus::ExplicitFalse => tile.get("locus").is_some_and(|value| !value.truthy()),
+    };
     if no_locus || tile.get(fnv_ui::input::NO_ORIGIN).is_some_and(Value::truthy) {
         context.rect.left = above.rect.left;
         context.rect.top = above.rect.top;
@@ -336,7 +465,13 @@ fn children_context(tile: &Tile, mut context: Context, above: Context) -> Contex
 /// keeps its unturned box in `rect` and its turn in `turn` ([`Turn`]).
 /// `t15` is `tiles::interface_screen`'s switch gate for the hotrect-alpha hypothesis.
 pub fn layout(ui: &Ui, root: TileId, measure: &Measure<'_>, t15: bool) -> Vec<DrawItem> {
-    layout_in(ui, root, measure, Context { t15, ..Default::default() })
+    layout_in(ui, root, measure, Context { t15, ..Default::default() }, false)
+}
+
+/// [`layout`] pruning hidden subtrees (`visible == false`) before measuring hidden text
+/// or walking hidden descendants [design: `visible` is strictly monotonic downward].
+pub fn layout_visible(ui: &Ui, root: TileId, measure: &Measure<'_>, t15: bool) -> Vec<DrawItem> {
+    layout_in(ui, root, measure, Context { t15, ..Default::default() }, true)
 }
 
 /// [`layout`] with the `locus` rule: a tile's `x` and `y` count from the nearest tile
@@ -345,13 +480,66 @@ pub fn layout(ui: &Ui, root: TileId, measure: &Measure<'_>, t15: bool) -> Vec<Dr
 /// tile's place; observed: MCM's window, its `MCM` rect without `locus` and its background
 /// copying that rect's `x` and `y`, stood at the rect's place in the original, the owner's
 /// screenshots 2026-11-12, menu-xml.md §10.1]. Used for the start menu's Mods page only
-/// (`super::mods`); the HUD and the other tile menus keep [`layout`]'s rule until they are
-/// checked against it (a follow-up) [design].
+/// (`super::mods`). The HUD mod overlay uses [`layout_hud_overlay`]. Other tile menus
+/// keep [`layout`]'s rule until they are checked against it [design].
 pub fn layout_by_locus(ui: &Ui, root: TileId, measure: &Measure<'_>, t15: bool) -> Vec<DrawItem> {
-    layout_in(ui, root, measure, Context { t15, by_locus: true, ..Default::default() })
+    layout_in(ui, root, measure, Context { t15, locus: Locus::Full, ..Default::default() }, false)
 }
 
-fn layout_in(ui: &Ui, root: TileId, measure: &Measure<'_>, start: Context) -> Vec<DrawItem> {
+/// [`layout_by_locus`] pruning hidden subtrees (`visible == false`) [design].
+pub fn layout_by_locus_visible(ui: &Ui, root: TileId, measure: &Measure<'_>, t15: bool) -> Vec<DrawItem> {
+    layout_in(ui, root, measure, Context { t15, locus: Locus::Full, ..Default::default() }, true)
+}
+
+/// [design] The HUD mod overlay keeps additive placement unless a tile explicitly
+/// turns off its locus. Its children then use the same origin as that tile.
+pub(super) fn layout_hud_overlay(ui: &Ui, root: TileId, measure: &Measure<'_>, t15: bool) -> Vec<DrawItem> {
+    layout_in(ui, root, measure, Context { t15, locus: Locus::ExplicitFalse, ..Default::default() }, true)
+}
+
+/// [design] Lay out an isolated live subtree rooted at `root` without inheriting ancestor
+/// offsets, clips, alpha, or hidden flags from tiles above `root` (used by projected-UI
+/// painting so a subtree kept hidden in the main HUD can render into an off-screen target).
+pub fn layout_isolated(ui: &Ui, root: TileId, measure: &Measure<'_>, t15: bool) -> Vec<DrawItem> {
+    if !ui.is_live(root) {
+        return Vec::new();
+    }
+    walk_subtree(ui, root, Context { t15, ..Default::default() }, measure, true)
+}
+
+/// [design] A single tile's laid-out rectangle, inherited clip window and visibility,
+/// including container tiles such as `<hotrect>` that [`layout`] skips emitting as
+/// drawable items.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TileBox {
+    pub rect: Rect,
+    pub clip: Option<Rect>,
+    pub visible: bool,
+}
+
+/// [design] Lay out one live tile (including `<hotrect>` containers) using the exact
+/// ancestor walk of [`layout`]; returns `None` when the tile or any ancestor is not live.
+pub fn tile_box(ui: &Ui, root: TileId, measure: &Measure<'_>, t15: bool) -> Option<TileBox> {
+    tile_box_in(ui, root, measure, Context { t15, ..Default::default() })
+}
+
+/// [design] [`tile_box`] as [`layout_hud_overlay`] places a HUD mod tile (a tile's
+/// `<locus> &false;` kept): where the drawing puts it.
+pub(super) fn hud_overlay_box(ui: &Ui, root: TileId, measure: &Measure<'_>) -> Option<TileBox> {
+    tile_box_in(ui, root, measure, Context { locus: Locus::ExplicitFalse, ..Default::default() })
+}
+
+fn tile_box_in(ui: &Ui, root: TileId, measure: &Measure<'_>, start: Context) -> Option<TileBox> {
+    let tile = ui.tile(root);
+    if !tile.live {
+        return None;
+    }
+    let parent = ancestor_context(ui, root, measure, start)?;
+    let context = place(tile, &kind(tile), parent, measure);
+    Some(TileBox { rect: context.rect, clip: context.clip, visible: context.visible })
+}
+
+fn ancestor_context(ui: &Ui, root: TileId, measure: &Measure<'_>, start: Context) -> Option<Context> {
     let mut ancestors = Vec::new();
     let mut at = ui.tile(root).parent;
     while let Some(id) = at {
@@ -362,10 +550,25 @@ fn layout_in(ui: &Ui, root: TileId, measure: &Measure<'_>, start: Context) -> Ve
     for id in ancestors.into_iter().rev() {
         let tile = ui.tile(id);
         if !tile.live {
-            return Vec::new();
+            return None;
         }
-        context = children_context(tile, place(tile, &kind(tile), context, measure), context);
+        let tile_kind = kind(tile);
+        context = children_context(tile, matches!(tile_kind, Kind::Rect), place(tile, &tile_kind, context, measure), context);
     }
+    Some(context)
+}
+
+fn layout_in(ui: &Ui, root: TileId, measure: &Measure<'_>, start: Context, visible_only: bool) -> Vec<DrawItem> {
+    let Some(context) = ancestor_context(ui, root, measure, start) else {
+        return Vec::new();
+    };
+    if visible_only && !context.visible {
+        return Vec::new();
+    }
+    walk_subtree(ui, root, context, measure, visible_only)
+}
+
+fn walk_subtree(ui: &Ui, root: TileId, context: Context, measure: &Measure<'_>, visible_only: bool) -> Vec<DrawItem> {
     let mut out = Vec::new();
     let mut stack = vec![(root, context)];
     while let Some((id, parent)) = stack.pop() {
@@ -373,16 +576,40 @@ fn layout_in(ui: &Ui, root: TileId, measure: &Measure<'_>, start: Context) -> Ve
         if !tile.live {
             continue;
         }
+        if visible_only && (!parent.visible || tile.get("visible").is_some_and(|v| !v.truthy())) {
+            continue;
+        }
         let kind = kind(tile);
+        let is_rect = matches!(kind, Kind::Rect);
         let context = place(tile, &kind, parent, measure);
-        let fill = matches!(kind, Kind::Hotrect) && tile.get(HOTRECT_FILL).is_some_and(Value::truthy);
+        // Leaf non-target `<hotrect>` tiles with explicit `<alpha>`, no `<filename>`, and either
+        // their own `<systemcolor>`, explicit `<red>`/`<green>`/`<blue>`, or dark
+        // `<brightness>0</brightness>` paint as filled boxes while ordinary unmarked highlight
+        // hotrects keep drawing nothing until `HOTRECT_FILL`
+        // [observed: FalloutNV.exe 1.4.0.525, 2026-12-08, menu-xml.md; design, #6785].
+        let explicit_fill = matches!(kind, Kind::Hotrect)
+            && tile.get("alpha").is_some()
+            && tile.get("filename").is_none()
+            && !tile.get("target").is_some_and(Value::truthy)
+            && !tile.children.iter().any(|&c| ui.tile(c).live)
+            && (tile.get("systemcolor").is_some()
+                || tile.get("red").is_some()
+                || tile.get("green").is_some()
+                || tile.get("blue").is_some()
+                || number(tile, "brightness", 255.0) == 0.0);
+        let fill = matches!(kind, Kind::Hotrect) && (tile.get(HOTRECT_FILL).is_some_and(Value::truthy) || explicit_fill);
         if fill || !matches!(kind, Kind::Menu | Kind::Hotrect) {
+            let alpha = if explicit_fill && !tile.get(OWN_ALPHA).is_some_and(Value::truthy) {
+                parent.alpha * number(tile, "alpha", 255.0).clamp(0.0, 255.0) / 255.0
+            } else {
+                context.alpha
+            };
             out.push(DrawItem {
                 tile: id,
                 kind,
                 rect: context.rect,
                 depth: context.depth,
-                alpha: context.alpha,
+                alpha,
                 visible: context.visible,
                 clip: context.clip,
                 colour: Colour {
@@ -396,7 +623,7 @@ fn layout_in(ui: &Ui, root: TileId, measure: &Measure<'_>, start: Context) -> Ve
                 turn: turn(ui, tile),
             });
         }
-        let parent = children_context(tile, context, parent);
+        let parent = children_context(tile, is_rect, context, parent);
         let mut children = tile.children.clone();
         children.sort_by(|&a, &b| number(ui.tile(a), "depth", 0.0).total_cmp(&number(ui.tile(b), "depth", 0.0)));
         stack.extend(children.into_iter().rev().map(|id| (id, parent)));
@@ -442,6 +669,55 @@ mod tests {
     }
 
     #[test]
+    fn text_scale_ignores_unmarked_zoom_and_defaults_non_positive_to_one() {
+        let (ui, root) = tree(
+            r#"
+            <menu name="M">
+                <text name="Plain"><string>25</string></text>
+                <text name="Zero"><string>25</string><zoom>0</zoom></text>
+                <text name="Scaled"><string>22 (+4)</string><zoom>75</zoom></text>
+                <text name="Hidden"><string>25</string><zoom>0.1</zoom></text>
+            </menu>"#,
+        );
+        let measure = |_: f64, s: &str, _: Option<f64>| (s.len() as f64 * 10.0, 20.0);
+        let tile = |name: &str| ui.find_tile(&format!("M/{name}")).unwrap();
+        assert_eq!(text_scale(&ui, tile("Plain"), &measure), 1.0);
+        assert_eq!(text_scale(&ui, tile("Zero"), &measure), 1.0);
+        assert_eq!(text_scale(&ui, tile("Scaled"), &measure), 1.0, "stock zoom 75, unmarked");
+        assert_eq!(text_scale(&ui, tile("Hidden"), &measure), 1.0, "stock zoom 0.1, unmarked");
+        let items = layout(&ui, root, &measure, true);
+        let scaled = items.iter().find(|i| ui.tile(i.tile).name == "Scaled").unwrap();
+        assert!((scaled.rect.width - 70.0).abs() < 1e-6);
+        assert!((scaled.rect.height - 20.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn text_scale_honors_zoom_only_on_engine_marked_condition_text() {
+        let (mut ui, _root) = tree(
+            r#"<menu name="InventoryMenu"><rect name="ConditionInfo"><rect name="ConditionMeter"><width>120</width><height>16</height></rect><text name="ConditionLabel"><string>45</string><zoom>80</zoom></text><text name="CI_TitleText"><string>CND</string><zoom>80</zoom></text></rect><text name="Stock"><string>H2O</string><zoom>75</zoom></text></menu>"#,
+        );
+        let measure = |_: f64, s: &str, _: Option<f64>| (s.len() as f64 * 10.0, 20.0);
+        let label = ui.find_tile("InventoryMenu/ConditionInfo/ConditionLabel").unwrap();
+        let title = ui.find_tile("InventoryMenu/ConditionInfo/CI_TitleText").unwrap();
+        let stock = ui.find_tile("InventoryMenu/Stock").unwrap();
+        assert_eq!(text_scale(&ui, label, &measure), 1.0, "unmarked until the engine stamps it");
+        mark_zoom_scaled_texts(&mut ui, &[label, title, stock]);
+        assert!(zoom_scaled_text(ui.tile(label)) && zoom_scaled_text(ui.tile(title)));
+        assert!(!zoom_scaled_text(ui.tile(stock)));
+        assert!((text_scale(&ui, label, &measure) - 0.8).abs() < 1e-9);
+        assert!((text_scale(&ui, title, &measure) - 0.8).abs() < 1e-9);
+        assert_eq!(text_scale(&ui, stock, &measure), 1.0, "stock zoom 75 stays full size");
+        // A stock ConditionInfo (no mod-only ConditionLabel run) never earns the mark.
+        let (mut ui, _root) = tree(
+            r#"<menu name="InventoryMenu"><rect name="ConditionInfo"><rect name="ConditionMeter"><width>120</width></rect><text name="CI_TitleText"><string>CND</string><zoom>80</zoom></text></rect></menu>"#,
+        );
+        let title = ui.find_tile("InventoryMenu/ConditionInfo/CI_TitleText").unwrap();
+        mark_zoom_scaled_texts(&mut ui, &[title]);
+        assert!(!zoom_scaled_text(ui.tile(title)));
+        assert_eq!(text_scale(&ui, title, &measure), 1.0);
+    }
+
+    #[test]
     fn a_hotrects_alpha_is_not_passed_to_its_children() {
         // [design] A text button's shape (text_box.xml): an alpha-0 hotrect over its text,
         // under a rect at half strength.
@@ -465,6 +741,29 @@ mod tests {
         let items = layout(&ui, root, &unmeasured, true);
         assert_eq!(items.len(), 1, "the hotrect itself draws nothing");
         assert_eq!((items[0].alpha, items[0].visible), (255.0, true));
+    }
+
+    #[test]
+    fn tile_box_lays_out_hotrects_with_inherited_clip_and_visibility() {
+        let (mut ui, _) = tree(
+            r#"<menu name="M"><rect name="W"><x>10</x><y>20</y><width>200</width><height>120</height><clips>&true;</clips>
+              <hotrect name="Bar"><x>5</x><y>6</y><width>18</width><height>90</height>
+                <hotrect name="Marker"><y>12</y><width>18</width><height>24</height><visible>&false;</visible></hotrect>
+              </hotrect>
+            </rect></menu>"#,
+        );
+        let bar = ui.find_tile("M/W/Bar").unwrap();
+        let marker = ui.find_tile("M/W/Bar/Marker").unwrap();
+        assert!(layout(&ui, bar, &unmeasured, true).is_empty(), "hotrect emits no draw item");
+        let bar_box = tile_box(&ui, bar, &unmeasured, true).expect("hotrect still lays out");
+        assert_eq!(bar_box.rect, Rect { left: 15.0, top: 26.0, width: 18.0, height: 90.0 });
+        assert_eq!(bar_box.clip, Some(Rect { left: 10.0, top: 20.0, width: 200.0, height: 120.0 }));
+        assert!(bar_box.visible);
+        let marker_box = tile_box(&ui, marker, &unmeasured, true).unwrap();
+        assert_eq!(marker_box.rect, Rect { left: 15.0, top: 38.0, width: 18.0, height: 24.0 });
+        assert!(!marker_box.visible);
+        ui.unload_tile(marker);
+        assert_eq!(tile_box(&ui, marker, &unmeasured, true), None, "dead tile is not laid out");
     }
 
     #[test]
@@ -713,7 +1012,7 @@ mod tests {
 
     #[test]
     fn a_quarter_turn_about_a_corner_and_about_the_middle() {
-        // [design] A 40 x 10 picture at (10, 20), turned a quarter (pi / 2) clockwise.
+        // [design, #6770] A 40 x 10 picture at (10, 20), turned a quarter (+pi / 2) counter-clockwise.
         let (mut ui, root) = tree(
             r#"<menu name="M"><image name="P"><filename>p.dds</filename><x>10</x><y>20</y><width>40</width><height>10</height>
               <rotateangle>1.5707963267948966</rotateangle></image></menu>"#,
@@ -723,10 +1022,10 @@ mod tests {
         assert_eq!(it.rect, Rect { left: 10.0, top: 20.0, width: 40.0, height: 10.0 }, "the box is the unturned one");
         let turn = it.turn.expect("turned");
         assert_eq!(turn.pivot, (0.0, 0.0), "no axis traits: the top left");
-        // About its top left: the right end swings down, the box now 10 wide and 40 down.
+        // About its top left (+pi/2 CCW): the right end swings up, the bottom edge swings right.
         let c = turn.corners(it.rect);
-        assert!(close(c[0], (10.0, 20.0)) && close(c[1], (10.0, 60.0)) && close(c[2], (0.0, 60.0)) && close(c[3], (0.0, 20.0)), "{c:?}");
-        assert!(close(turn.shift(40.0, 10.0), (-25.0, 15.0)), "a node turned about its middle is moved back onto the corner");
+        assert!(close(c[0], (10.0, 20.0)) && close(c[1], (10.0, -20.0)) && close(c[2], (20.0, -20.0)) && close(c[3], (20.0, 20.0)), "{c:?}");
+        assert!(close(turn.shift(40.0, 10.0), (-15.0, -25.0)), "a node turned about its middle is moved back onto the corner");
         // About its middle (the axis traits half its size, as the arrows'): the middle stays.
         let p = ui.find_tile("M/P").unwrap();
         ui.set_trait(p, "rotateaxisx", Value::Num(20.0));
@@ -736,15 +1035,15 @@ mod tests {
         let turn = it.turn.unwrap();
         assert!(close(turn.point(it.rect, (30.0, 25.0)), (30.0, 25.0)));
         let c = turn.corners(it.rect);
-        assert!(close(c[0], (35.0, 5.0)) && close(c[2], (25.0, 45.0)), "{c:?}");
+        assert!(close(c[0], (25.0, 45.0)) && close(c[2], (35.0, 5.0)), "{c:?}");
         assert!(close(turn.shift(40.0, 10.0), (0.0, 0.0)), "Bevy's own pivot, nothing to move");
-        // About its left middle (the dotted lines'): that point stays, the line points down.
+        // About its left middle (the dotted lines'): that point stays, +pi/2 points up.
         ui.set_trait(p, "rotateaxisx", Value::Num(0.0));
         ui.update();
         let it = item(&ui);
         let turn = it.turn.unwrap();
         assert!(close(turn.point(it.rect, (10.0, 25.0)), (10.0, 25.0)));
-        assert!(close(turn.point(it.rect, (50.0, 25.0)), (10.0, 65.0)));
+        assert!(close(turn.point(it.rect, (50.0, 25.0)), (10.0, -15.0)));
     }
 
     #[test]
@@ -774,5 +1073,200 @@ mod tests {
         ui.unload_tile(rect);
         assert!(layout(&ui, root, &unmeasured, false).is_empty());
         assert!(layout(&ui, rect, &unmeasured, false).is_empty());
+    }
+
+    #[test]
+    fn locus_full_clips_descendant_inside_clipwindow_clips_to_ancestor_without_self_clipping_children() {
+        // An ancestor `<clipwindow> 1` container with a descendant `<clips> 1` row
+        // (0-width, 36-tall) holding a text title and a dropdown list at y=36.
+        let (ui, root) = tree(
+            r#"<menu name="M">
+              <hotrect name="ScrollWindow">
+                <x>10</x><y>20</y><width>300</width><height>400</height><locus>1</locus><clipwindow>1</clipwindow>
+                <rect name="ListContainer">
+                  <locus>1</locus>
+                  <hotrect name="ListRow">
+                    <x>10</x><y>0</y><width>0</width><height>36</height><alpha>0</alpha><locus>1</locus><clips>1</clips>
+                    <text name="RowTitle"><x>25</x><y>4</y><string>Entry Header</string></text>
+                    <rect name="DropdownList">
+                      <x>0</x><y>36</y><locus>1</locus>
+                      <text name="DropdownItem"><x>25</x><y>0</y><string>Sub Entry</string></text>
+                    </rect>
+                  </hotrect>
+                </rect>
+              </hotrect>
+            </menu>"#,
+        );
+        let measure = |_: f64, s: &str, _: Option<f64>| (s.len() as f64 * 10.0, 20.0);
+        let items = layout_by_locus_visible(&ui, root, &measure, true);
+        let expected_window = Some(Rect { left: 10.0, top: 20.0, width: 300.0, height: 400.0 });
+        let at = |name: &str| items.iter().find(|i| ui.tile(i.tile).name == name).unwrap();
+        assert_eq!(at("RowTitle").clip, expected_window, "RowTitle must inherit ancestor ScrollWindow clipwindow, not 0-width ListRow self-rect");
+        assert_eq!(at("DropdownItem").clip, expected_window, "DropdownItem at y=36 must inherit ancestor ScrollWindow clipwindow, not be clipped by ListRow height=36");
+        assert_eq!(at("RowTitle").rect.width, 120.0);
+        assert_eq!(at("DropdownItem").rect.top, 56.0);
+    }
+
+    #[test]
+    fn additive_and_hud_overlay_layouts_leave_unmarked_clipwindow_and_clips_unchanged() {
+        let (ui, root) = tree(
+            r#"<menu name="M">
+              <hotrect name="ScrollWindow">
+                <x>10</x><y>20</y><width>300</width><height>400</height><locus>1</locus><clipwindow>1</clipwindow>
+                <rect name="ListContainer">
+                  <locus>1</locus>
+                  <hotrect name="ListRow">
+                    <x>10</x><y>0</y><width>0</width><height>36</height><locus>1</locus><clips>1</clips>
+                    <text name="RowTitle"><x>25</x><y>4</y><string>Entry Header</string></text>
+                  </hotrect>
+                  <text name="DirectClips"><x>5</x><y>5</y><clips>1</clips><string>Direct</string></text>
+                </rect>
+              </hotrect>
+            </menu>"#,
+        );
+        let measure = |_: f64, s: &str, _: Option<f64>| (s.len() as f64 * 10.0, 20.0);
+        let self_row_clip = Some(Rect { left: 20.0, top: 20.0, width: 0.0, height: 36.0 });
+
+        for items in [layout(&ui, root, &measure, true), layout_hud_overlay(&ui, root, &measure, false)] {
+            let at = |name: &str| items.iter().find(|i| ui.tile(i.tile).name == name).unwrap();
+            // Unmarked `<clipwindow> 1` does NOT activate `context.window` outside `Locus::Full`,
+            // so `<clips> 1` keeps self-clipping its children and DirectClips gets no ancestor window clip.
+            assert_eq!(at("RowTitle").clip, self_row_clip);
+            assert_eq!(at("DirectClips").clip, None);
+        }
+    }
+
+    #[test]
+    fn image_and_nif_filenames_trim_surrounding_double_quotes() {
+        let (ui, root) = tree(
+            r#"<menu name="M">
+              <image name="QuotedImg"><filename>"Interface\Icons\PipboyImages\sample.dds"</filename></image>
+              <image name="PlainImg"><filename>Interface\Icons\PipboyImages\plain.dds</filename></image>
+              <nif name="QuotedNif"><filename>"Meshes\Interface\sample.nif"</filename></nif>
+              <nif name="PlainNif"><filename>Meshes\Interface\plain.nif</filename></nif>
+            </menu>"#,
+        );
+        let measure = |_: f64, _: &str, _: Option<f64>| (0.0, 0.0);
+        let items = layout(&ui, root, &measure, true);
+        let at = |name: &str| items.iter().find(|i| ui.tile(i.tile).name == name).unwrap();
+
+        assert!(matches!(&at("QuotedImg").kind, Kind::Image(img) if img.filename == r"Interface\Icons\PipboyImages\sample.dds"));
+        assert!(matches!(&at("PlainImg").kind, Kind::Image(img) if img.filename == r"Interface\Icons\PipboyImages\plain.dds"));
+        assert!(matches!(&at("QuotedNif").kind, Kind::Nif(nif) if nif.filename == r"Meshes\Interface\sample.nif"));
+        assert!(matches!(&at("PlainNif").kind, Kind::Nif(nif) if nif.filename == r"Meshes\Interface\plain.nif"));
+    }
+
+    #[test]
+    fn leaf_non_target_hotrect_with_explicit_alpha_emits_fill_while_interactive_and_vanilla_hotrects_do_not() {
+        let (ui, root) = tree(
+            r#"<menu name="BarterMenu">
+              <rect name="PanelBackground">
+                <hotrect name="DarkBackground"><x>10</x><y>20</y><width>300</width><height>200</height><alpha>127.5</alpha><brightness>0</brightness></hotrect>
+                <hotrect name="TintedBackground"><x>10</x><y>20</y><width>300</width><height>200</height><alpha>127.5</alpha><systemcolor>&hudmain;</systemcolor></hotrect>
+                <hotrect name="RgbProbeLeaf"><x>10</x><y>20</y><width>120</width><height>40</height><red>255</red><green>0</green><blue>255</blue><alpha>255</alpha></hotrect>
+                <hotrect name="VanillaHighlight"><x>10</x><y>20</y><width>300</width><height>200</height><alpha>255</alpha></hotrect>
+                <hotrect name="Focus"><x>10</x><y>20</y><width>300</width><height>200</height><alpha>255</alpha><brightness>0</brightness><target>1</target></hotrect>
+                <hotrect name="Row"><x>10</x><y>20</y><width>300</width><height>30</height><alpha>255</alpha><brightness>0</brightness>
+                  <text name="Label"><string>Row</string></text>
+                </hotrect>
+                <hotrect name="OmittedAlpha"><x>10</x><y>20</y><width>300</width><height>200</height><brightness>0</brightness></hotrect>
+              </rect>
+            </menu>"#,
+        );
+        let measure = |_: f64, _: &str, _: Option<f64>| (20.0, 20.0);
+        let items = layout(&ui, root, &measure, true);
+        let names: Vec<&str> = items.iter().map(|i| ui.tile(i.tile).name.as_str()).collect();
+        assert!(names.contains(&"DarkBackground"), "dark explicit-alpha leaf hotrect must paint: {names:?}");
+        assert!(names.contains(&"TintedBackground"), "systemcolor explicit-alpha leaf hotrect must paint: {names:?}");
+        assert!(names.contains(&"RgbProbeLeaf"), "explicit-RGB explicit-alpha leaf hotrect must paint: {names:?}");
+        assert!(!names.contains(&"VanillaHighlight"), "unmarked vanilla highlight hotrect must not paint: {names:?}");
+        assert!(!names.contains(&"Focus"), "target hotrect must not paint: {names:?}");
+        assert!(!names.contains(&"Row"), "parent hotrect must not paint: {names:?}");
+        assert!(!names.contains(&"OmittedAlpha"), "omitted-alpha hotrect must not paint: {names:?}");
+    }
+
+    #[test]
+    fn hud_overlay_rect_alpha_does_not_propagate_to_children() {
+        let (ui, root) = tree(
+            r#"<menu name="M">
+              <rect name="UncoloredLocusOn">
+                <locus>1</locus><alpha>0</alpha>
+                <text name="UncoloredText"><string>Label</string></text>
+                <image name="UncoloredImg"><filename>icon.dds</filename></image>
+              </rect>
+              <rect name="ColoredLocusOn">
+                <locus>1</locus><red>255</red><green>0</green><blue>0</blue><alpha>0</alpha>
+                <text name="ColoredText"><string>Label</string></text>
+                <image name="ColoredImg"><filename>icon.dds</filename></image>
+              </rect>
+              <rect name="LocusOff">
+                <locus>0</locus><alpha>0</alpha>
+                <text name="LocusOffText"><string>Label</string></text>
+                <image name="LocusOffImg"><filename>icon.dds</filename></image>
+              </rect>
+              <rect name="ChildOwnAlpha">
+                <locus>1</locus><alpha>0</alpha>
+                <text name="HalfText"><alpha>128</alpha><string>Half</string></text>
+                <image name="ZeroImg"><alpha>0</alpha><filename>icon.dds</filename></image>
+              </rect>
+              <rect name="HiddenRect">
+                <locus>1</locus><alpha>0</alpha><visible>0</visible>
+                <text name="HiddenText"><string>Hidden</string></text>
+                <image name="HiddenImg"><filename>icon.dds</filename></image>
+              </rect>
+            </menu>"#,
+        );
+        let measure = |_: f64, _: &str, _: Option<f64>| (40.0, 20.0);
+        let items = layout_hud_overlay(&ui, root, &measure, false);
+        let find = |name: &str| items.iter().find(|i| ui.tile(i.tile).name == name);
+        let at = |name: &str| find(name).unwrap_or_else(|| panic!("missing {name}"));
+
+        // Uncolored rect (locus=1, alpha=0) preserves children at 255.
+        assert_eq!(at("UncoloredText").alpha, 255.0);
+        assert_eq!(at("UncoloredImg").alpha, 255.0);
+
+        // Colored rect (alpha=0) keeps its own alpha=0 (so it does not paint a solid box)
+        // while still preserving its children at 255.
+        assert_eq!(at("ColoredLocusOn").alpha, 0.0);
+        assert_eq!(at("ColoredText").alpha, 255.0);
+        assert_eq!(at("ColoredImg").alpha, 255.0);
+
+        // locus=0 rect (alpha=0) also preserves children at 255.
+        assert_eq!(at("LocusOffText").alpha, 255.0);
+        assert_eq!(at("LocusOffImg").alpha, 255.0);
+
+        // Child's own alpha still applies.
+        assert_eq!(at("HalfText").alpha, 128.0);
+        assert_eq!(at("ZeroImg").alpha, 0.0);
+
+        // visible=0 on the rect still hides its children.
+        assert!(find("HiddenRect").is_none());
+        assert!(find("HiddenText").is_none());
+        assert!(find("HiddenImg").is_none());
+
+        // Ancestor rect above the layout root also does not propagate alpha=0.
+        let child_root = ui.find_tile("M/UncoloredLocusOn/UncoloredText").unwrap();
+        let sub_items = layout_hud_overlay(&ui, child_root, &measure, false);
+        assert_eq!(sub_items.len(), 1);
+        assert_eq!(sub_items[0].alpha, 255.0);
+    }
+
+    #[test]
+    fn additive_and_full_locus_layouts_keep_rect_alpha_propagation_unchanged() {
+        let (ui, root) = tree(
+            r#"<menu name="M">
+              <rect name="Box">
+                <locus>1</locus><alpha>0</alpha>
+                <text name="ChildText"><string>Label</string></text>
+                <image name="ChildImg"><filename>icon.dds</filename></image>
+              </rect>
+            </menu>"#,
+        );
+        let measure = |_: f64, _: &str, _: Option<f64>| (40.0, 20.0);
+        for items in [layout(&ui, root, &measure, false), layout(&ui, root, &measure, true), layout_by_locus(&ui, root, &measure, false), layout_by_locus(&ui, root, &measure, true)] {
+            let at = |name: &str| items.iter().find(|i| ui.tile(i.tile).name == name).unwrap();
+            assert_eq!(at("ChildText").alpha, 0.0);
+            assert_eq!(at("ChildImg").alpha, 0.0);
+        }
     }
 }

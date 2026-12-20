@@ -7,7 +7,8 @@
 //! (`fnv_game::terminal::opening`). Winning the hacking game is the lock picking's
 //! crime when someone else owns the terminal (`crate::lockpick::LockOpened`). The menu
 //! lists the items whose conditions hold; choosing one runs its result script, shows its
-//! result text at the bottom, shows its note or opens its sub menu.
+//! result text at the bottom, shows its note or opens its sub menu. A result script that
+//! opens the barter menu (ShowBarterMenu) closes the terminal first ([`leave_for_barter`]).
 //!
 //! The screen is drawn into a picture ([`TerminalImage`]) that the engine puts on the
 //! screen of the game's monitor model (nvforever `terminal_view.rs`), as the original
@@ -24,10 +25,15 @@
 //! pointer moves it and a click enters. The cursor follows the pointer at once, but its
 //! hover sound (`UiEvent::Focus`) is asked for at most once every [`HOVER_SOUND_GAP`] of
 //! real time (a sound whose file is still being read can start later); the moves in
-//! between are silent and their sounds are dropped, not played later (#2216) [design]. A key's move always sounds. In the menu Up / Down choose, Enter or E
+//! between are silent and their sounds are dropped, not played later (#2216) [design]. A key's move
+//! is not held here; `crate::ui_sounds` holds every menu's hover sound, keys' too, to the same
+//! gap (#8383) [design]. In the menu Up / Down choose, Enter or E
 //! (or a click) takes the item. Tab or Backspace go back: from a note to the list, from a
 //! sub menu to its parent, else out of the terminal; Esc leaves at once. [hypothesis: the
-//! original's PC keys beyond Tab are not captured]
+//! original's PC keys beyond Tab are not captured] An open note names its way back at the
+//! right of the bottom line ([`back_hint`]: "[Tab] Back", "[B] Back" with a controller),
+//! since a player who did not know it left notes by closing the terminal (#8728) [design;
+//! observer check 8728].
 //!
 //! A terminal whose model has "Open" and "Close" sequences (the wall terminal
 //! `Terminals\Terminal01.NIF`: the keyboard slides out, then the screen; its "Open" is
@@ -50,6 +56,7 @@
 //! pointer's moves onto another character, or showing it, and how many of them sounded).
 
 pub mod screen;
+pub mod touch;
 
 use crate::interface::bc_supported;
 use crate::pause::{AidTime, Paused};
@@ -83,8 +90,10 @@ pub const LOCKED_SECONDS: f32 = 1.5;
 
 /// The pointer's hover sound in the hacking game is asked for at most this often (real time):
 /// the hover record's file is a click 66.6 ms long (issue #2216), so this is that rounded
-/// up, whatever the frame rate [design]. Keys and the menu's rows are not held to it.
-pub const HOVER_SOUND_GAP: Duration = Duration::from_millis(70);
+/// up, whatever the frame rate [design]. The menus' own gap, one constant for both
+/// ([`crate::ui_sounds::HOVER_SOUND_GAP`], #8383): this one only decides which pointer
+/// moves the hacking screen asks a sound for (and counts the rest).
+pub const HOVER_SOUND_GAP: Duration = crate::ui_sounds::HOVER_SOUND_GAP;
 
 /// The game's word list [observed: `Fallout - Misc.bsa`].
 pub const DICTIONARY: &str = "menus\\falloutdict.txt";
@@ -170,9 +179,10 @@ pub struct TerminalPointer {
 #[derive(Resource, Default)]
 pub struct PowerAid(pub bool);
 
-/// The menu's rows on the canvas as last drawn, for the pointer.
+/// The menu's rows on the canvas as last drawn, for the pointer, and an open note's window
+/// (for paging it).
 #[derive(Resource, Default)]
-struct MenuRows(Vec<(usize, Rect)>);
+struct MenuRows(screen::Drawn);
 
 /// The game's word list, read once.
 #[derive(Resource, Default)]
@@ -469,6 +479,7 @@ fn parse_aid(v: &str) -> Result<Vec<(f32, AidStep)>, String> {
                 "symbol" => AidStep::Input(TerminalInput::Aid(AidPick::Symbol)),
                 "item" => AidStep::Input(TerminalInput::Aid(AidPick::Item(arg.trim().parse().map_err(|_| format!("{what:?}: expected item:<n>"))?))),
                 "back" => AidStep::Input(TerminalInput::Back),
+                "select" => AidStep::Input(TerminalInput::Select),
                 "exit" => AidStep::Input(TerminalInput::Exit),
                 "power" => AidStep::Power,
                 "point" => AidStep::Input(TerminalInput::Point(
@@ -484,6 +495,9 @@ fn parse_aid(v: &str) -> Result<Vec<(f32, AidStep)>, String> {
         })
         .collect()
 }
+
+#[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct TerminalDrawSet;
 
 pub struct TerminalPlugin;
 
@@ -505,21 +519,26 @@ impl Plugin for TerminalPlugin {
             .init_resource::<PowerAid>()
             .init_resource::<MenuRows>()
             .init_resource::<TerminalOpening>()
+            .init_resource::<touch::Settings>()
+            .init_resource::<touch::TouchState>()
             .init_resource::<ReadEntries>()
             .insert_resource(TerminalAid { steps, science: None })
             .add_message::<OpenTerminal>()
             .add_message::<TerminalInput>()
-            .add_systems(Startup, (read_words, setup_image))
+            .add_systems(Startup, (read_words, setup_image, touch::load))
             .add_systems(
                 Update,
-                (run_aid, follow_open, open, backdrop, (keys, mouse, apply, timers).chain().run_if(in_state(PlayState::Menu)), draw)
+                (run_aid, follow_open, open, backdrop, touch::input, (keys, mouse, apply, leave_for_barter, timers).chain().run_if(in_state(PlayState::Menu)), draw.in_set(TerminalDrawSet))
                     .chain()
                     .after(crate::menu::open_menus)
                     .in_set(PlaySet::Ui),
             )
+            .add_systems(Update, touch::draw.after(draw).in_set(PlaySet::Ui))
             .add_systems(OnExit(PlayState::Menu), close)
             .add_systems(Update, fade_out.in_set(PlaySet::Ui))
             .add_systems(Last, report);
+        #[cfg(any(target_os = "android", test))]
+        touch::register(app);
     }
 }
 
@@ -564,6 +583,7 @@ fn backdrop(
     screen: Res<TerminalScreen>,
     image: Option<Res<TerminalImage>>,
     monitor: Option<Res<MonitorView>>,
+    touch: Res<touch::Settings>,
     roots: Query<(Entity, &screen::Backdrop)>,
     flat: Query<(&ComputedNode, &UiGlobalTransform), With<screen::FlatScreen>>,
     windows: Query<&Window, With<PrimaryWindow>>,
@@ -579,7 +599,7 @@ fn backdrop(
     }
     // The flat picture until the monitor is drawn (the engine draws it a frame or more
     // after the terminal opens), then the monitor; `None` once closed.
-    let want = open.then_some(monitor.is_none());
+    let want = open.then_some(monitor.is_none() || touch.enabled);
     let have = roots.iter().next().map(|(_, b)| b.flat);
     if want != have {
         for (e, _) in &roots {
@@ -823,10 +843,14 @@ pub fn step_cursor(p: &Puzzle, cursor: usize, dx: i32, dy: i32) -> usize {
 /// How long the granted screen stays with the Faster Hacking tweak [design: docs/design/tweaks.md].
 const FAST_GRANTED_SECONDS: f32 = 0.5;
 
-fn keys(keys: crate::pad::ActionButtons<KeyCode>, screen: Res<TerminalScreen>, mut out: MessageWriter<TerminalInput>, tweaks: Option<Res<crate::tweaks::TweakSettings>>) {
+fn keys(keys: crate::pad::ActionButtons<KeyCode>, screen: Res<TerminalScreen>, mut out: MessageWriter<TerminalInput>, mut touch: Option<ResMut<touch::TouchState>>, tweaks: Option<Res<crate::tweaks::TweakSettings>>) {
     let keys = keys.snapshot();
     use KeyCode::*;
     let Some(s) = screen.0.as_ref() else { return };
+    if let Some(touch) = touch.as_deref_mut().filter(|t| t.configuring()) {
+        if keys.just_pressed(Escape) { touch.close_options(); }
+        return;
+    }
     let mut send = |i| {
         out.write(i);
     };
@@ -837,7 +861,7 @@ fn keys(keys: crate::pad::ActionButtons<KeyCode>, screen: Res<TerminalScreen>, m
         send(TerminalInput::Exit);
         return;
     }
-    if keys.any_just_pressed([Tab, Backspace]) {
+    if keys.any_just_pressed(back_keys(false).iter().copied()) {
         send(TerminalInput::Back);
         return;
     }
@@ -869,10 +893,30 @@ fn keys(keys: crate::pad::ActionButtons<KeyCode>, screen: Res<TerminalScreen>, m
     }
 }
 
+/// The words an open note shows for going back to the list (#8728), for the device in use:
+/// the key that goes back ("[Tab] Back"; "[Backspace] Back" while the player's tweak makes
+/// Tab close the terminal) or the controller's button for it ("[B] Back", #8304), in the
+/// bracket shape of the dialogue's Goodbye hint [design: our own words, LEGAL.md].
+pub fn back_hint(tab_closes: bool) -> String {
+    back_hint_as(tab_closes, crate::pad::labels())
+}
+
+/// The keys that go back a page from a note ([`keys`]): Tab or Backspace, Backspace alone
+/// under the tweak; the first is the one named.
+fn back_keys(tab_closes: bool) -> &'static [KeyCode] {
+    if tab_closes { &[KeyCode::Backspace] } else { &[KeyCode::Tab, KeyCode::Backspace] }
+}
+
+/// [`back_hint`] with the labels `l`.
+fn back_hint_as(tab_closes: bool, l: crate::pad::Labels) -> String {
+    let key = crate::pad::hint_name_as(back_keys(tab_closes), crate::pad::at_menu(MENU_TERMINAL), l);
+    format!("[{key}] {}", fnv_util::words::tr("Back"))
+}
+
 /// The pointer on the screen's canvas ([`TerminalPointer`]) puts the cursor on the dump
 /// character or the menu row under it, and a click enters that.
 fn mouse(
-    screen: Res<TerminalScreen>,
+    (screen, touch): (Res<TerminalScreen>, Res<touch::Settings>),
     buttons: crate::pad::ActionButtons<MouseButton>,
     pointer: Res<TerminalPointer>,
     rows: Res<MenuRows>,
@@ -882,6 +926,7 @@ fn mouse(
 ) {
     let buttons = buttons.snapshot();
     let Some(s) = screen.0.as_ref() else { return };
+    if touch.enabled { return; } // The accessible flat adapter owns its own hit targets.
     match &s.page {
         Page::Hacking(h) => {
             let under = pointer.canvas.and_then(screen::canvas_index);
@@ -901,8 +946,14 @@ fn mouse(
                 out.write(TerminalInput::Select);
             }
         }
+        // A click on an open note turns its page (#3409) [hypothesis: as E].
+        Page::Menu(m) if m.note.is_some() => {
+            if pointer.canvas.is_some() && buttons.just_pressed(MouseButton::Left) {
+                out.write(TerminalInput::Select);
+            }
+        }
         Page::Menu(_) => {
-            let under = pointer.canvas.and_then(|p| rows.0.iter().find(|(_, r)| r.contains(p)).map(|(i, _)| *i));
+            let under = pointer.canvas.and_then(|p| rows.0.rows.iter().find(|(_, r)| r.contains(p)).map(|(i, _)| *i));
             if under != *last_row {
                 *last_row = under;
                 if let Some(i) = under {
@@ -922,11 +973,33 @@ fn mouse(
     }
 }
 
+/// A script asked for the barter menu while the terminal is up (a result script's
+/// ShowBarterMenu: the Lucky 38 suite's "Upgrade Suite?", #7737): the terminal closes,
+/// and the barter menu opens over the world once it has (`crate::menu` holds the request
+/// while a terminal is open) [hypothesis: the owner's recollection that the original
+/// closes the terminal; an observer check can confirm].
+pub(crate) fn leave_for_barter(screen: Res<TerminalScreen>, script: Option<Res<ScriptState>>, mut next: ResMut<NextState<PlayState>>) {
+    if screen.0.is_none() {
+        return;
+    }
+    if script.as_ref().and_then(|s| s.rt.as_ref()).is_some_and(|rt| !rt.game.barter_requests.is_empty()) {
+        leave(&mut next, "a script opens the barter menu");
+    }
+}
+
 /// Close the terminal: back to the world.
 fn leave(next: &mut NextState<PlayState>, why: &str) {
     info!("terminal: closed ({why})");
     next.set(PlayState::Playing);
 }
+
+type TerminalApplyOut<'w> = (
+    MessageWriter<'w, UiSound>,
+    MessageWriter<'w, crate::lockpick::LockOpened>,
+    ResMut<'w, ReadEntries>,
+    Res<'w, MenuRows>,
+    Option<ResMut<'w, crate::codemod_p2b::Phase2bEventQueue>>,
+);
 
 #[allow(clippy::too_many_arguments)]
 fn apply(
@@ -939,7 +1012,8 @@ fn apply(
     real: Res<Time<Real>>,
     mut stats: ResMut<TerminalStats>,
     mut rng: Local<Option<ChaCha8Rng>>,
-    (mut sounds, mut opened, mut read): (MessageWriter<UiSound>, MessageWriter<crate::lockpick::LockOpened>, ResMut<ReadEntries>),
+    touch: Option<Res<touch::TouchState>>,
+    (mut sounds, mut opened, mut read, drawn, mut p2b_hooks): TerminalApplyOut,
 ) {
     let now = time.elapsed_secs();
     // The hover sound's gap is real time: the menu's pause and the game's speed do not
@@ -965,7 +1039,11 @@ fn apply(
             }
         }
     }
+    let mut entered = false;
     for &cmd in input.read() {
+        let committing = matches!(cmd, TerminalInput::Select | TerminalInput::Aid(_));
+        if committing && (entered || touch.as_deref().is_some_and(touch::TouchState::configuring)) { continue; }
+        if committing { entered = true; }
         let Some(s) = screen.0.as_mut() else { return };
         let Some(rt) = script.as_mut().and_then(|s| s.rt.as_mut()) else { return };
         let (reference, base) = (s.reference, s.base);
@@ -988,6 +1066,9 @@ fn apply(
                 let at = match cursor_step(h, cmd, real_now) {
                     CursorStep::Pick(at) => at,
                     CursorStep::Moved(focus) => {
+                        if let TerminalInput::Step(dx, dy) = cmd {
+                            info!("terminal: step ({dx}, {dy}): the cursor on character {}", h.cursor);
+                        }
                         stats.count_hover(cmd, focus);
                         if focus == Focus::Sound {
                             sound(UiEvent::Focus);
@@ -1016,6 +1097,9 @@ fn apply(
                         // karma, and the owner's side that sees it turns hostile
                         // (`crate::crime`; the owner, 2026-10-22).
                         opened.write(crate::lockpick::LockOpened { reference: reference.0, owner: None, how: crate::lockpick::OpenedBy::Hacked });
+                        if let Some(q) = p2b_hooks.as_deref_mut().filter(|q| q.wants(crate::codemod_p2b::Phase2bHook::Hack)) {
+                            q.push(crate::codemod_p2b::Phase2bEvent::Hack { reference, granted: true, locked_out: false, guesses: stats.guesses });
+                        }
                         h.ended = Some(now);
                     }
                     Outcome::LockedOut => {
@@ -1024,6 +1108,9 @@ fn apply(
                         stats.locked_out += 1;
                         info!("terminal: >{entered}: wrong word, no attempts left: the terminal is locked for good");
                         rules::hacked(&mut rt.game, reference, false);
+                        if let Some(q) = p2b_hooks.as_deref_mut().filter(|q| q.wants(crate::codemod_p2b::Phase2bHook::Hack)) {
+                            q.push(crate::codemod_p2b::Phase2bEvent::Hack { reference, granted: false, locked_out: true, guesses: stats.guesses });
+                        }
                         h.ended = Some(now);
                     }
                     Outcome::DudRemoved => {
@@ -1067,9 +1154,21 @@ fn apply(
                         }
                         None
                     }
-                    // Up / Down scroll a note a line [design].
+                    // Up / Down scroll a note a line [design], no further than its last lines
+                    // show (as the screen last drew it); E, Enter or a click turns to its next
+                    // page, and nothing on the last (#3409) [hypothesis: the player's memory
+                    // of the original; observer check 255].
                     TerminalInput::Step(_, dy) if m.note.is_some() => {
-                        m.scroll = (m.scroll as i32 + dy).max(0) as usize;
+                        let window = drawn.0.note.filter(|w| Some(w.note) == m.note);
+                        m.scroll = note_scroll(m.scroll, window, dy);
+                        None
+                    }
+                    TerminalInput::Select if m.note.is_some() => {
+                        if let Some(next) = drawn.0.note.filter(|w| Some(w.note) == m.note).and_then(|w| w.next_page()) {
+                            info!("terminal: note turned to line {next}");
+                            m.scroll = next;
+                            sound(UiEvent::Focus);
+                        }
                         None
                     }
                     TerminalInput::Step(_, dy) if m.note.is_none() && !m.items.is_empty() => {
@@ -1209,6 +1308,24 @@ fn timers(time: AidTime, mut screen: ResMut<TerminalScreen>, mut sim: ResMut<Sim
     }
 }
 
+/// A note's scroll after a step of `dy` lines from `scroll`: never above its first line, nor
+/// past its last lines' `window` (when the screen has drawn it).
+fn note_scroll(scroll: usize, window: Option<screen::NoteWindow>, dy: i32) -> usize {
+    let s = (scroll.min(window.map_or(usize::MAX, |w| w.last_first())) as i64 + dy as i64).max(0) as usize;
+    window.map_or(s, |w| s.min(w.last_first()))
+}
+
+/// A key for the page the screen shows, whatever is chosen, scrolled or guessed on it: its
+/// text types out again when this changes (`screen::Typed`, #3327) [hypothesis: the
+/// original types out a page as it comes up, not when the selection moves].
+fn page_key(s: &Session) -> String {
+    match &s.page {
+        Page::Hacking(_) => "h".into(),
+        Page::LockedOut(_) => "lockout".into(),
+        Page::Menu(m) => format!("m{}:{}:{:?}", m.terminal.0, m.parents.len(), m.note),
+    }
+}
+
 /// A key for what the screen shows: it is drawn again when this changes.
 fn view_key(s: &Session) -> String {
     match &s.page {
@@ -1217,6 +1334,9 @@ fn view_key(s: &Session) -> String {
         Page::Menu(m) => format!("m{}:{:?}:{}:{}:{}:{}:{:?}:{}", m.terminal.0, m.items, m.selected, m.hidden, m.scroll, m.result, m.note, m.parents.len()),
     }
 }
+
+/// The page last drawn and when it came up ([`page_key`], seconds).
+type PageShown = (String, f32);
 
 #[allow(clippy::too_many_arguments)]
 fn draw(
@@ -1229,17 +1349,25 @@ fn draw(
     roots: Query<Entity, With<screen::ScreenRoot>>,
     fading: Query<Entity, With<FadeOut>>,
     mut blinks: Query<&mut Visibility, With<screen::Blink>>,
+    mut typed: Query<(&screen::Typed, &mut Node)>,
     time: Res<Time<Real>>,
     image: Option<Res<TerminalImage>>,
-    (mut rows, read): (ResMut<MenuRows>, Res<ReadEntries>),
+    (mut rows, read, tweaks): (ResMut<MenuRows>, Res<ReadEntries>, Option<Res<crate::tweaks::TweakSettings>>),
     mut faces: Local<Option<screen::Faces>>,
-    mut shown: Local<Option<String>>,
+    mut shown: Local<Option<(String, u32)>>,
+    (mut page, mut logged): (Local<Option<PageShown>>, Local<Option<String>>),
 ) {
     // The screen is laid out in its own texture, at its size whatever the UI scale; the
     // picture of it on the window scales (`screen::spawn_backdrop`, #1631).
     let _canvas = crate::interface::original_units();
     let grey = grey_read();
-    let key = screen.0.as_ref().map(|s| format!("{}:{grey}", view_key(s)));
+    // The way back from a note names the device in use: a change of it draws a note's page
+    // again (only a note's: no other page shows it, peer review on #8932).
+    let back = back_hint(tweaks.as_ref().is_some_and(|t| t.tab_closes_terminals));
+    let key = screen.0.as_ref().map(|s| {
+        let on_note = matches!(&s.page, Page::Menu(m) if m.note.is_some());
+        (format!("{}:{grey}:{}", view_key(s), if on_note { back.as_str() } else { "" }), crate::cjk_font::revision())
+    });
     // A closing screen keeps its picture while it fades (`fade_out`); one opened meanwhile
     // takes its place at once.
     if !fading.is_empty() {
@@ -1252,9 +1380,22 @@ fn draw(
         *shown = None;
     }
     let on = ((time.elapsed_secs() / screen::BLINK_SECONDS) as u32).is_multiple_of(2);
+    // The page's text types out from when it came up (a closed screen starts again).
+    let now = time.elapsed_secs();
+    let this_page = screen.0.as_ref().map(page_key);
+    if page.as_ref().map(|p| &p.0) != this_page.as_ref() {
+        *page = this_page.map(|k| (k, now));
+    }
+    let typed_for = page.as_ref().map_or(f32::INFINITY, |p| now - p.1);
     if key == *shown {
         for mut v in &mut blinks {
             v.set_if_neq(if on { Visibility::Inherited } else { Visibility::Hidden });
+        }
+        for (t, mut node) in &mut typed {
+            let w = crate::interface::u(t.shown(typed_for));
+            if node.width != w {
+                node.width = w;
+            }
         }
         return;
     }
@@ -1262,10 +1403,28 @@ fn draw(
         commands.entity(e).despawn();
     }
     *shown = key;
-    rows.0.clear();
+    rows.0 = screen::Drawn::default();
     let (Some(s), Some(rt), Some(image)) = (screen.0.as_ref(), script.as_ref().and_then(|s| s.rt.as_ref()), image) else { return };
     let faces = faces.get_or_insert_with(|| screen::load_faces(data.as_deref(), &mut images, bc_supported(formats.as_deref())));
-    rows.0 = screen::spawn(&mut commands, image.camera, faces, s, &rt.game, on, grey.then_some(&*read));
+    // An open image note's picture (#6147): read when the page is drawn.
+    let bc = bc_supported(formats.as_deref());
+    let picture = match &s.page {
+        Page::Menu(m) => m.note.and_then(|n| screen::note_picture(rt.game.data.notes.get(&n)).map(|p| (n, p))),
+        _ => None,
+    };
+    let picture = picture.and_then(|(n, path)| {
+        let loaded = data.as_deref().and_then(|d| crate::interface::texture(&path, d, &mut images, bc));
+        let key = Some(page_key(s));
+        if *logged != key {
+            *logged = key;
+            match &loaded {
+                Some(_) => info!("terminal: note {} shows its picture {path}", rt.game.data.name(n)),
+                None => warn!("terminal: note {}: its picture {path} could not be read; its name is shown", rt.game.data.name(n)),
+            }
+        }
+        loaded
+    });
+    rows.0 = screen::spawn(&mut commands, image.camera, faces, s, &rt.game, on, grey.then_some(&*read), typed_for, picture.as_ref(), &back);
 }
 
 /// How long the screen fades out as it closes, seconds [documented:
@@ -1305,7 +1464,7 @@ fn fade_out(mut commands: Commands, time: Res<Time<Real>>, mut fading: Query<(En
 }
 
 #[allow(clippy::too_many_arguments)]
-fn close(
+pub(crate) fn close(
     mut commands: Commands,
     mut screen: ResMut<TerminalScreen>,
     roots: Query<Entity, With<screen::ScreenRoot>>,
@@ -1404,6 +1563,23 @@ mod tests {
     use super::*;
     use fnv_game::hacking::{Word, ATTEMPTS, DUMP_CHARS};
 
+    /// #8728: an open note names its way back for the device in use, a key that goes back a
+    /// page and not one that closes the terminal.
+    #[test]
+    fn a_note_names_its_way_back() {
+        use crate::pad::Labels;
+        assert_eq!(back_hint_as(false, Labels::Keys), "[Tab] Back");
+        assert_eq!(back_hint_as(false, Labels::Xbox), "[B] Back", "B goes back a page (#8304)");
+        // The tweak makes Tab close the terminal: Backspace still goes back, and is named.
+        assert_eq!(back_hint_as(true, Labels::Keys), "[Backspace] Back");
+        assert_eq!(back_hint_as(true, Labels::Xbox), "[B] Back");
+        for tab_closes in [false, true] {
+            let named = back_keys(tab_closes)[0];
+            assert!(named != KeyCode::Escape && !(tab_closes && named == KeyCode::Tab), "{tab_closes}: {named:?}");
+            assert!(back_keys(false).contains(&named), "the key named goes back in `keys`");
+        }
+    }
+
     #[test]
     fn read_entries_are_kept_by_terminal_and_item() {
         let mut r = ReadEntries::default();
@@ -1463,6 +1639,24 @@ mod tests {
         assert_eq!(aid_pick(&p, AidPick::Wrong), Some(9));
         assert_eq!(aid_pick(&p, AidPick::Brackets), None);
         assert_eq!(aid_pick(&p, AidPick::Symbol), Some(0));
+    }
+
+    #[test]
+    /// #3409: E turns a long note a page on, the last page keeping its last lines in view;
+    /// on the last page it does nothing. Up / Down stop at the ends; a note that fits has
+    /// no next page.
+    fn a_long_note_turns_by_pages() {
+        let w = |first| screen::NoteWindow { note: FormId(7), first, shown: 16, total: 40 };
+        assert_eq!(w(0).next_page(), Some(16));
+        assert_eq!(w(16).next_page(), Some(24), "the last page shows the last 16 lines");
+        assert_eq!(w(24).next_page(), None, "nothing after the last page");
+        assert_eq!(screen::NoteWindow { note: FormId(7), first: 0, shown: 9, total: 9 }.next_page(), None, "a note that fits");
+        assert_eq!(note_scroll(24, Some(w(24)), 1), 24, "Down stops at the last lines");
+        assert_eq!(note_scroll(24, Some(w(24)), -1), 23);
+        assert_eq!(note_scroll(0, Some(w(0)), -1), 0);
+        assert_eq!(note_scroll(90, Some(w(24)), -1), 23, "a scroll past the end comes back from the end");
+        assert_eq!(note_scroll(3, None, 1), 4, "not drawn yet: a line on");
+        assert_eq!(parse_aid("5:select").unwrap(), vec![(5.0, AidStep::Input(TerminalInput::Select))]);
     }
 
     #[test]

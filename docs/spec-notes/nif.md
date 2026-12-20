@@ -428,6 +428,29 @@ quaternions [documented: nif.xml hkQuaternion vs Quaternion].
   Whether the game writes depth for blended shapes is open; within one blended mesh
   the triangles are drawn in their stored order.
 
+  Solid shapes that blend (#4290). The Goodsprings water tank and its hatch are one shape
+  (`nv_watertank.nif`, `DieselTankNV:2`): flags 4333 (blend, no test), BSShaderFlags2 bit 0
+  ZBuffer_Write set [documented: nif.xml for the names; observed: the values and the stored order, `fnvtool nif decode`], the hatch's side wall
+  last in the stored order, so here it was drawn over the tank's end. In the original the tank hides it from the end, and
+  from three other sides the hatch shows where it should; two lanterns of the Gomorrah (`spherelight.nif`, `moroccanlanternorange.nif`) hide
+  their own far side and the antique Mr Handy's saw blades do not cover their hubs [observed, captured 2026-11-25, the pictures private].
+  That the original writes depth there is a [hypothesis]. The game's renderer draws a placed shape of that kind (blended, lit, ZBuffer_Write,
+  nine tenths of its texture's texels solid, no environment map) a second time as its solid core, which
+  holds the depth [engineering choice; docs/design/volumetric-medium.md, "Solid cores of blended shapes"].
+  The same kind of shape with a plain environment map (not a window's) writes its depth in the main pass
+  while it blends, as hair does, wherever it is drawn, an actor's hands and first person included, where no core is made
+  (`nif_spawn::blend_writes_depth`, #6174): fragments below alpha 0.05 are dropped (`BLEND_DEPTH_CUT`), the rest
+  are drawn as before and write depth [engineering choice]. The AER14 Prototype (`weapons\2handrifle\laserrifleUnique.nif`,
+  `LaserRifle:0`: flags 4333, ZBuffer_Write, `shinybright_e.dds` with a mask, `laserrifleUnique.dds` with about 0.7 % of its
+  texels below 224 of 255) drew see-through in first and third person without it [observed: player report R-SGWR8VH2;
+  fnvtool nif decode]. Of the 4,125 shapes the base game's models draw blended, the rule takes 29 in 19 models: the AER14
+  Prototype's two, the laser rifle's beam splitter and shifter optics, three shapes each of `multiplasrifle.nif` and `multiplasrifle02.nif`, the plasma
+  caster, the displacer glove, the alien blaster (`dlc05alienrifle.nif`), the Tesla cannon component, and among clutter a drinking
+  glass, a shot glass, the pressure cooker and the cooking stove's pot and pan [observed 2026-12-10, `cargo run --release -p
+  nvf-assets --example blend_opaque_survey -- <Data> schemas/nif` over `Fallout - Meshes`, `- Textures`, `- Textures2`, `- Misc`
+  and `Update`, which calls the rule's own code]. Other blended shapes still write no depth (some have a core while the
+  light in the air is drawn; observer check 6174-aer14-blend-writes-depth asks the original).
+
   One kind of shape is cut by alpha without a NiAlphaProperty: object LOD blocks, whose
   shader sets BSShaderFlags2 bit 2 "LOD_Building" [documented: nif.xml]. The renderers
   alpha-test those at alpha above 128 [hypothesis; evidence in world.md §7 "Objects"].
@@ -678,6 +701,17 @@ quaternions [documented: nif.xml hkQuaternion vs Quaternion].
   copy on a triangle of no area in every render layer (`TransmissionAnchor`); otherwise
   the shader would read a white stand-in. Cost: one copy of the frame per view and frame.
 
+  The sum is right only where the copy is the frame the shape is drawn over. The
+  shape's own inputs are white for the light beams of #6248 (`FXSoftGlowBeamMulti.dds`,
+  white vertex colours and emissive), yet players saw red cones there. A copy brighter in
+  red than the picture would do that, since the linear light added to reach a fixed
+  display step grows with the value behind [hypothesis, #6248; the input is not yet
+  named]. A channel of the copy, or of the colour or alpha, that is NaN or infinite adds
+  nothing [design, #6248]. The developer aid `NVF_ADD_DISPLAY=copy` draws the copy where
+  an additive shape would add, so the shapes vanish where the copy matches the frame;
+  `NVF_ADD_DISPLAY=linear` adds in linear light without reading it
+  (`nif_material::AddDisplayAid`).
+
   Why the fixed power (alpha^1.5, `ADD_ALPHA_POWER`, fitted in the Saloon) was replaced
   [observed, `nvforever` against the original's frames, `C:\fnv-private\references\owb`
   and `fx_audit`, 2026-10-23]:
@@ -801,7 +835,11 @@ quaternions [documented: nif.xml hkQuaternion vs Quaternion].
      difference (`nif_material.wesl`, `nif_material::fogged_addition`). In a view without
      HDR (tonemapping in the shader) that is the tonemapped step the colour makes over the
      fog [engineering choice]. Every additive shape takes the rule; beyond the fog's end
-     one now adds nothing where it added the fog colour × alpha.
+     one now adds nothing where it added the fog colour × alpha. Where black through that
+     step stays exactly black (the shape's fog flag clear, no tonemapping in the shader, no
+     occlusion debug view) the run on black is skipped and the difference is the colour held
+     at 0, the same numbers; an added fragment with nothing to add is dropped before the
+     fog (nif_material.rs "Blended fragments that draw nothing") [design, #6502].
   2. The vertex colours were made linear at the vertices and blended linear
      ("Unlit vertex colours as display values").
 
@@ -837,8 +875,105 @@ quaternions [documented: nif.xml hkQuaternion vs Quaternion].
   in display values): p = 1, q = 1 (the old blend) 0.052, and 0.096 where behind is
   0.2 or darker; p = 1.5, q = 1 0.037, and 0.037 there; the best, p = 1.4, q = 1.1,
   0.036. The same power as additive shapes; the share behind is kept so smoke still
-  hides as much of the room as before. Lit blended shapes (glass, hair edges) are not
-  changed. Open: no frame was measured against the game's yet.
+  hides as much of the room as before. Lit blended hair edges and landscape layers are not
+  changed; every other lit alpha blend, glass and not glass alone, since #5910 (next
+  entry). Open: no frame
+  was measured against the game's yet.
+- **Alpha blend of lit glass** (#5910, player report: the Prospector Saloon's drinking
+  glasses and a "broken pane" read milky). The glasses on the bar are `DrinkingGlass02`
+  (`clutter\junk\drinkingglass01.nif`, e.g. 0x00107CBF) [observed: `fnvtool world refs`]:
+  one shape, NiAlphaProperty 0x10ED (SRC_ALPHA / INV_SRC_ALPHA, no test), material alpha
+  1, Environment_Mapping without the window flag, `KitchenUtensils01.dds` with slot-5 mask
+  `KitchenUtensils01_em.dds` and cube `ShinyBright_e.dds` [observed: `fnvtool nif
+  decode`]. Sampled at the glass's vertex UVs the texture is grey (mean 115, 115, 104 of
+  255) at alpha 149 of 255 (0.58), the mask's red 39 of 255 (0.15); the cube's faces are
+  dark on average (means 14-46 of 255) with bright streaks [observed: the textures,
+  2026-12-10]. So the glass is a grey, a little over half opaque, by its own texture: the
+  original's frame of the same glass (observer-checks.md 274) also "hides about half of
+  what is behind it" by day and is "a pale, bluish film" over a dark ground by night.
+  - The environment map is not what makes it milky: with `NVF_PLAY_DEBUG_ENV_STRENGTH=0`
+    the glasses' pixels change by under 1 level of 255 (frames of the smoke scenario's
+    view, 2026-12-10) [observed].
+  - The blend: Bevy forms colour × alpha + behind × (1 − alpha) in linear light, the game
+    in display values [hypothesis, as "Additive blend"]. Linear light is always the
+    brighter of the two, most where a lit glass stands over a dark wall: display 0.35 at
+    alpha 0.58 over 0.1 is 0.245 in display values and 0.279 in linear light. A lit
+    alpha-blended shape now takes the unlit shapes' factor (`blend_colour_scale`,
+    `nif_material::LIT_BLEND_DISPLAY_DEF`), which gives 0.248 there [hypothesis: the
+    fit of the previous entry, alpha 0.01-0.6, reused for lit colour; not measured against
+    the original's frame]. Only with the original's lighting order (not under Physical
+    lighting), and not on hair, landscape layers, the Pip-Boy screen or premultiplied
+    (window) glass. The glass stays as opaque as its alpha says; it is dimmer, not
+    clearer. The def is not limited to glass: every other lit SRC_ALPHA / INV_SRC_ALPHA
+    shape takes it too (`nif_material::lit_blend_display_applies`), decals and cobwebs
+    drawn so among them. Only frames of the Prospector Saloon's glasses were looked at;
+    frames of other lit blends (decals, cobwebs and the like) were not checked.
+  - The "broken pane" over the counter: the bar's back wall holds `RestroomMirror02`/`03`
+    (0x00107C89, 0x00107D66-0x00107D69 at x -22, z 3570), whose `RestroomMirror0N:1` is
+    `BrokenGlassSheet01.dds`, alpha-tested (NiAlphaProperty 0x12EC, threshold 128: 64 %
+    of the texels pass, grey 63, 67, 62 of 255 where they do), Environment_Mapping without
+    the window flag, the diffuse itself as the slot-5 mask, glossiness 100 [observed]. It
+    is not blended, so the change above leaves it; drawn opaque grey, lamp-lit, it reads
+    as pale shards over the dark wall. The windows of the room (`nvgsrmwindowseparate.nif`,
+    `NV_StoreGlass.dds`, window flag) are not over the counter. Whether the original's
+    mirror shards are darker is open: observer check
+    `docs/handoff/observer-checks/5910-prospector-glass.md`.
+- **Unlit shapes faded by vertex alpha alone** (2026-11-23, #3443). The cone of light at
+  the end of Lonesome Road's silo lift (`NVDLC04Silo2Elevator`, placed by
+  `NVDLC04SiloElevatorShaft06Ref`) is `Object03:0` of
+  `nvdlc04\dungeons\silo\silo_elevator\nvdlc04_silo-elevator-shaft06.nif` [observed,
+  `fnvtool nif decode`]: 113 vertices, a cone 506 units high with an outer and an inner
+  side and a disc on the floor, all white, alpha 1 at the lamp, 0.1 just under it, 0 at
+  the cone's foot, 0.16 falling to 0 across the disc; BSShaderNoLightingProperty, flags
+  0x82000048 (Vertex_Alpha and bit 6), no file name; emissive white × 3, material alpha 1.
+  No controller drives its material; the sequences `Forward` and `Right` only move the
+  nodes above it. It has no NiAlphaProperty, nor has any node above it, so it was drawn
+  opaque, and being opaque, unlit and without External Emittance as a picture with its
+  light held to 1: a flat white cone (player report R-F8KPPE34).
+
+  The archive has the same shape a second time, in an unsplit model of the whole shaft
+  (`nvdlc04_silo-elevator-shaft.nif`, `Object03`, not placed in that cell): vertices,
+  normals, colours, strips, material and shader property are equal, and there it stores a
+  NiAlphaProperty 0x10ED (blend SRC_ALPHA / INV_SRC_ALPHA, no test) [observed, both
+  decoded and compared]. The property was lost with the split [hypothesis].
+
+  Survey of the visible BSShaderNoLightingProperty shapes of every archive of the base
+  game and the add-ons (7,409, editor markers left out) [observed]: 1,528 name no texture,
+  set Vertex_Alpha and have a vertex alpha below 1. 1,507 of those store a
+  NiAlphaProperty, 1,458 SRC_ALPHA / INV_SRC_ALPHA, 41 SRC_ALPHA / ONE, 8 others. 21 store
+  none:
+  - black patches (14, 13 of them with decal flags): the dark under the gurneys
+    (`clutter\hospital\gurney01.nif`, `gurney01pad01`, `gurney01pad02`,
+    `gurney02broken01`, `gurney02broken01pad01`; 58 placed), at tunnel mouths
+    (`metroexttunnelexitb01` and its Pitt copy, `mettunneltranstoext01` and Old World
+    Blues' copy), under Lonesome Road's elevated rails (`metroexrailstr01`, `02`), in the
+    planetarium's domes (`planetariumstardome01`, `02`) and the Tops' courtyard
+    (`nv_thetops-casino02courtyard.nif`);
+  - the purifier's fog shells (`ppurityfxtankfog01.nif`, `dlc03ppurityfxtankrun.nif`, two
+    shapes each; none placed in this game);
+  - two shapes named after light beams in static collections (`scolcasding04glow.nif`
+    `FXLightBeamW02001`, 28 placed in the Tops casino, 11 units across, and
+    `scolstripmaplanter.nif` `FXLightBeam01001`, 2 on the Strip): orange, 48 and 24
+    vertices, the vertex colours of the beams' editor markers (`EditorMarker:0`: 24
+    vertices, (1, 0.5, 0), alpha 0 to 1), so probably those, merged in [hypothesis];
+  - the silo's cone.
+
+  With no texture, one colour over all vertices and no light, the vertex alpha is the only
+  picture such a shape has. The GECK wiki says of bit 6, beside switching on the falloff,
+  that it "also enables alpha effects" [documented: GECK wiki "NIF Shader Properties",
+  "Empty"]; 13 of the 21 set it, so it does not mark the class. The wiki gives decals no
+  blend of their own.
+
+  What the renderers do [hypothesis, `nif_spawn::fades_by_vertex_alpha`]: an unlit shape
+  with no NiAlphaProperty, no texture, Vertex_Alpha and some vertex alpha below 1 is
+  blended SRC_ALPHA / INV_SRC_ALPHA, as its twin asks, and takes every rule of such blends
+  (the stored multiplier, the view-angle falloff, the √alpha scale above, no shadow).
+  Bit 3 itself is asked for, not Dynamic_Alpha (bit 19), which also takes the vertex alpha
+  ("Vertex colours"): no unlit shape, hidden ones and editor markers included, has bit 19
+  without bit 3, no texture and no NiAlphaProperty [observed, the same survey].
+  Textured ones stay opaque (the lit map boards, `nv_pleximap01.nif`, alpha 0.75 all over;
+  the Lucky 38's light bands), and so do shapes whose vertex alpha is 1 throughout. Open:
+  whether the original blends the 21 (observer-checks.md 286).
 - **Soft intersections** (unlit effect shapes that meet an opaque surface). The Strip's
   street lamp beam `effects\ambient\fxlightbeamnvstrip.nif` [observed, `fnvtool nif
   decode`, `fnvtool world refs --world TheStripWorldNew`] is two crossed vertical panels
@@ -863,12 +998,89 @@ quaternions [documented: nif.xml hkQuaternion vs Quaternion].
   halo (owner's frames). Whether the original pulses it is not known: its frames show it
   bright.
 
+  Billboard glow cards fade (#8385) [design]: a shape under a billboard node of its model
+  (nvf-assets `model::ModelNode::billboard`; the flag holds on paths that never turn the
+  node: a ragdoll pose, object LOD, an attachment) whose
+  brightness is over 1 and not over 2 (`nif_spawn::billboard_glow_card`,
+  `nif_spawn::BURN_LIMIT`) does not burn. The Prospector Saloon's table lanterns carry a
+  separate billboard glow card (`FXBasicGlowBillboard`, white × 1.2, placed at scale 0.2,
+  its lower part inside the tabletop [taken from issue #8385, which reports it as
+  observed with `fnvtool world refs` and `nif decode`: base 0x0004EEDC, references
+  0x00109745 and 0x00109743; not read again for this change]), which counted as burning
+  and, per the player report in #8385, was cut along a hard line by the table. Every
+  shape not under a billboard node keeps the rule above, and billboards over 2 keep the
+  exemption. Brightness alone cannot pick the cards out [taken from the survey in
+  #8385's comment, over `Fallout -
+  Meshes.bsa` and `Update.bsa`]: of 3,306 visible shapes the fade would reach if they did
+  not burn, 1,332 (in 240 models) are over 1 and up to 2; 625 of those are under a
+  billboard node (109 models: halo cards, explosions, muzzle flashes, beams) and 707 are
+  not, many of them glows mounted flat on a surface (the Pip-Boy's screen glows at 1.8,
+  power armour lights and a lit window pane at 2.0, weapon energy planes at 1.5, terminal
+  screens, an indicator light at 1.125, below the halo's 1.2), which a fade would dim
+  against what they sit on. 850 of the 1,332 have a scale animated somewhere above them.
+  The cards that now fade include first-person and other muzzle flashes, explosions and
+  impacts drawn from a model with such a card: their look near surfaces changes, and a
+  part within 32 units of the eye is thinned by the near fade (gone within 8; nif_material.rs
+  module notes "Soft intersections") [hypothesis: not yet compared in pictures].
+
+  The fade distance: a quarter of the shape's own largest side (in the shape's own
+  units), at most `SOFT_DISTANCE` and at least 1 unit [engineering choice, nif_material.rs
+  `soft_distance`]. A billboard glow card has that side times the reference's scale
+  (`placed_soft_distance`, #8385); every other soft shape keeps its distance unchanged at
+  every reference scale [design: a fade that follows the placed size for every shape
+  changed the look of scaled light rays (a room's window beams placed at about a third
+  of their size grew brighter across the room, seen in before/after stills of #8385's
+  branch), so it is left for a change of its own]. The card's material stores the side in
+  its own units, and the model loader stores beside it the scale its model gives the
+  shape (the nodes from below the root down to the shape); the shader multiplies the side
+  by the shape's drawn scale over that model scale, which for a placed model is the
+  reference's scale. Node scales inside the model stay out of the distance: a 64-unit
+  card under a node of scale 0.5, placed at scale 1, fades over 16 units, not 8. The
+  saloon's card (128 units across in its own units, no node scale above it, 25.6 as
+  placed) would fade over 32 units by its own size, longer than it is tall as placed; at
+  the reference's scale 0.2 it fades over 6.4 [hypothesis: arithmetic from #8385's
+  reading of the model and records].
+
+  A card keeps the model-size distance, the one dimmer effect cards (up to 1) already
+  have, where the shader cannot take its drawn scale for a reference's [design: the
+  shader sees only the drawn scale]:
+  - the model loader stores no side when the model's own clips or free-running
+    controllers scale the shape, a node above it or the root (`Props::scale_animated`,
+    `model::clip_scales_node`: a scale channel with keys, or a pose scale that differs
+    from the node's stored one; on the root any scale channel, a pose equal to the stored
+    scale included, since the pose replaces the reference's transform), and when the
+    shape is skinned (`Props::skinned`: its joints move it, which the instance transform
+    the shader reads does not show);
+  - drawn with a scale that is not uniform: its shortest axis more than 1% short of its
+    longest (`SOFT_SCALE_UNIFORM`: a beam stretched to its length by nvforever
+    shot_fx.rs), or its volume (the size of the determinant) more than 3% short of the
+    longest axis cubed (a sheared one: a turned card under a node stretched along one
+    axis can have three equal axes). A mirrored uniform scale counts as uniform.
+
+  A world reference at scale 1 keeps the unscaled distance exactly (within
+  `SOFT_SCALE_SAME`). What the check above does not see acts like a reference's scale, so
+  the fade follows the drawn size, held to 1..160: a scale applied to the whole drawn
+  model from outside its own clips. That is an animation from a separate file played on
+  the model, a script's node scale (nif_mirror.rs), the root node's own transform where a
+  path draws it with a depth prepass (object LOD, lod.rs; the debris and gore pieces,
+  dismember.rs), and attachment and holder paths that place the model under a scaled
+  node or bone (anim_objects.rs, a creature's parts on a bone in actors.rs,
+  codemod_anim.rs, nif_attachments.rs, the grass-fire holder that grows its flames in
+  grass_fire_fx.rs). Weapons (weapons.rs) also multiply in a root, but they are actor
+  parts, whose materials never mark a billboard; the dialogue Pip-Boy clears the soft
+  fade; the terminal, roulette and scope overlay cameras have no depth prepass, so no
+  distance fade runs there, only the near fade (the scope's lens camera has one, but
+  draws the world's references). Shapes built outside the model loader (particles, which
+  take their distance from the emitter's radius, actor parts, the viewer's spawn) are
+  never billboard glow cards and keep the rule and distance they had.
+
   What the renderers do [engineering choice, nif_material.rs module notes "Soft
   intersections"]: every unlit shape that adds or blends (additive SRC_ALPHA / ONE and
   ONE / ONE, SRC_ALPHA / INV_SRC_ALPHA; light beams, glows, smoke and dust sheets and all
   particle systems, and since 2026-10-23 decal-flagged ones; not multiply shapes or
   refracting shells) fades out linearly
-  over `SOFT_DISTANCE` (160 units, view depth) in front of the opaque surface behind it,
+  over `SOFT_DISTANCE` (160 units, view depth; less for small shapes, the fade distance
+  above) in front of the opaque surface behind it,
   read from the view's depth prepass. Where the shape lies along that surface (the
   shape's and the surface's facings, both from screen derivatives, within about 25°;
   full fade-out from 18° to 32°) it is not faded, so light spots and haze cards laid on
@@ -937,6 +1149,17 @@ quaternions [documented: nif.xml hkQuaternion vs Quaternion].
   decal's own offset would not. The draw order of blended decals is not changed
   (`StandardMaterial::depth_bias` would move it too, so the offset goes through the
   material's pipeline key instead).
+
+  Shapes in the plane of another without a decal bit [hypothesis, #5798]: an opaque or
+  alpha-tested shape with a triangle in the plane of an earlier shape of its model,
+  overlapping it, gets the same 64 steps as `StandardMaterial::depth_bias`
+  (`model::draw_over_earlier`; object LOD excepted), so it is drawn over that shape
+  every frame, as the file's order would draw it. Without it both pass the depth test
+  and whichever is drawn last wins, which changes from frame to frame: The Pitt's
+  market walls (`dlcpittmarketmidstr2way01.nif` in Fallout 3, the `scol\dlcpittscolmarketbld*`
+  pieces whose sub-meshes overlap), a bottle's label, a fridge's door. Blended shapes
+  are left out, as the material's bias would also move them in the draw order. The
+  model's log says which: `<path>: N shape(s) drawn over an earlier shape they lie on`.
 
   Effect [observed, `nvf-viewer --screenshot`, before and after]:
   - the lifted decals drew correctly before: the reversed 32-bit depth buffer resolves
@@ -1141,6 +1364,33 @@ quaternions [documented: nif.xml hkQuaternion vs Quaternion].
   1,173 vertices, about −3e38 on 476, denormals on 129 and 1.0 on 464; drawn with them its trim boards came out flat
   pale blue (owner's fly-cam screenshot). The renderers use vertex alpha only with the
   flag, clamp colours to 0..1 and replace non-finite values by 1 [hypothesis].
+  One kind of shape takes its vertex alpha without the flag: a **baked shadow patch**, the
+  dark polygon a piece of furniture carries on the floor under it. `CardTable01:1` of
+  `meshes\clutter\casino\cardtable01.nif` [observed, decoded with `fnvtool nif decode`]:
+  a BSShaderNoLightingProperty with no texture and shader flags 0x82000000 (no
+  Vertex_Alpha), NiAlphaProperty 0x10ED (blending, SRC_ALPHA / INV_SRC_ALPHA), 20 vertices
+  1.09 units above the floor, every colour 0 0 0, alpha 0 along the outline and 0.7 inside.
+  With the alpha taken as 1 it was an opaque black octagon with a hard outline; the stored
+  alpha is the picture of a shadow, which only shows if it is drawn [hypothesis: the
+  original draws it; no frame of the original was compared, playtest 2026-11-25]. The
+  renderers take the vertex alpha of an unlit shape with no texture, that blend, and
+  vertex colours all black with an alpha that varies (nvf-assets nif_spawn.rs
+  `baked_shadow_patch`) and do not fade it where
+  it meets the floor (§6 "Soft intersections": the fade's test that a shape lies along the
+  surface behind it failed from a few metres away, so the patch came and went as the
+  camera moved).
+  Census [observed 2026-11-25, `crates/fnv-nif/examples/baked_shadow_survey.rs` over the
+  base game's and the add-ons' mesh archives]: 1,314 visible shapes meet the rule, 1,125 of
+  them with Vertex_Alpha set and 189 without. 812 lie flat (nine tenths or more of their
+  area faces up or down: floors under furniture, ceilings round recessed lights), 502 do
+  not (the shade painted behind posters, paintings and signs, in doorways and stairwells,
+  on walls). 196 reach an alpha of 0.95 or more somewhere: recessed ceiling lights, the
+  dark of tunnel mouths, doorways and wall holes, the shading of whole buildings
+  (`novac_motel.nif`, 1,208 vertices): darkness rather than a shadow, which is why the
+  patches are drawn as stored and not by a strength of their own (tried for a day,
+  2026-11-25: at 75% a tunnel mouth's black let a quarter of what lies behind it through).
+  37 more shapes are black with a varying alpha but have no such blend (9 flat, 28 not; 14
+  with Vertex_Alpha, drawn by "Unlit shapes faded by vertex alpha alone" below).
 - **Normal maps** use DirectX-style green: +G points *down* the image (towards
   increasing v), +R to the right [observed]. Seven texture sets in `Fallout -
   Textures.bsa` ship a parallax height map (`_p`) beside the normal map (`_n`): McCarran
@@ -1150,6 +1400,45 @@ quaternions [documented: nif.xml hkQuaternion vs Quaternion].
   corr(G, dH/dy) from −0.24 to −0.93, the sign of a downward green axis. Bevy assumes
   upward green (glTF), so the renderers set `flip_normal_map_y`. Unflipped, bumps were
   lit from below: rock faces looked inside-out and glistened at the wrong edges.
+- **Parallax height maps** (#2979).
+  *The format.* Texture-set slot 3 holds the height map [documented: nif.xml
+  BSShaderTextureSet; GECK wiki "Texture Set", "NIF Shader Properties": "Height Map
+  (Parallax) (Needs 'Parallax Shader Index 15' shader flag set)"]. nif.xml names
+  BSShaderFlags bit 11 "Parallax_Shader_Index_15" and bit 28 "Parallax_Occlusion", and
+  gives BSShaderPPLightingProperty `parallax_max_passes` and `parallax_scale` after the
+  refraction fields (bs_version > 24) [documented]. The maps are heights, brighter =
+  higher (above, "Normal maps").
+  *The shipped data* (asset-survey results, not game runs) [observed: a per-shape survey
+  of the base game and DLC meshes, 66,539 triangle shapes, run for upstream issue #2979
+  (its text gives the counts; the tables stay private)]: 510 shapes in 281 models have a
+  slot-3 texture, all 510 set bit 11, no shape sets bit 11 without one, and none sets bit
+  28; they use 20 distinct height textures, 397 of the shapes under `meshes\dungeons` and
+  64 under `meshes\architecture`. One texture replacer sets slot 3 on 2,037 of its 4,970
+  shapes [observed: the same survey run over that replacer].
+  *How the original renders them: not known.* The GECK wiki describes bit 11's effect as
+  "pretty weak" unless combined with bit 28 (parallax occlusion), the passes as "the total
+  number of parallax passes ... decent around 60" and the scale as "a multiplier for the
+  strength" [documented: GECK wiki "NIF Shader Properties"; a community description, not
+  checked]. Not known: how deep the original's relief is, whether it is one offset or
+  stepped, whether it fades with distance, how the two fields enter, whether the DXT1
+  maps are read as one channel or as luminance, and which shapes it leaves flat (observer
+  check #265).
+  *What NVForever implements* [design; the depth and method are **provisional**
+  [hypothesis] until observer check #265 and a frame-cost measurement]: a
+  BSShaderPPLightingProperty with bit 11 and a non-empty slot 3 draws that texture as its
+  height map (`nif_spawn::game_height_slot`; bit 28 is not asked), whatever the Authored
+  materials setting, read from the red channel by the march authored `_p` maps use, **on
+  by default** at a depth of 0.015 UV units (`authored::GAME_PARALLAX_DEPTH`; switch
+  `NVF_GAME_PARALLAX_DEPTH=<0..0.08>`, 0 off), with the authored height maps' method and
+  layers (`relief:4`, 8 layers; their switches). The shapes: by default **opaque only**,
+  single-sided, not a decal, lit, not refracting, no effect shader's holes, and with
+  tangents on the drawn mesh (an actor's texture-swap copy takes it only when the mesh it
+  draws already has them: armour whose drawn mesh starts without tangents and gains a
+  slot-3 map only through a record's texture set (TXST TX04) stays flat, a known limit);
+  alpha-tested shapes draw it too under the development switch
+  `NVF_PBR_PARALLAX_MASK=1` (docs/spec-notes/pbr-materials.md "Height maps").
+  `parallax_scale` and `parallax_max_passes` are decoded and not used. An authored `_p`
+  for the same diffuse replaces the game's map.
 - **Stored tangents** (2026-11-19). A shape-data block with bit 12 of its flags set stores
   "Tangents" then "Bitangents", one vector per vertex each, after its normals
   [documented: nif.xml NiGeometryData, condition `Has Normals` and `(Data Flags | BS Data
@@ -1186,9 +1475,18 @@ quaternions [documented: nif.xml hkQuaternion vs Quaternion].
   The static models' renderer uses them so (`nvf_assets::tangents`): a sign left open
   takes the remainder's (+ without one); a shape with a zero vector, a bitangent along
   its normal, a value that is not finite or arrays of the wrong length at a vertex a
-  triangle uses generates its tangents, as do actor parts [design]. That the original's
-  shader reads its normal maps in this stored frame is a [hypothesis]; it is the frame
-  the files carry. The models whose vertices differ most from the generator's (to look at
+  triangle uses generates its tangents [design]. Actor parts (skinned bodies, armour,
+  heads, creatures; `nvf_assets::actor`) take them the same way, with the same checks
+  [design]: a skinned shape's data block is the same block with the same flag, and the
+  engine draws it from that block's own vertices: the skin adds joint weights per vertex,
+  the dismemberment partitions only choose triangles over those vertices
+  (`actor::shape_partitions`, through each partition's vertex map), and a cut body or a
+  FaceGen head copies or moves vertices with their tangents. That those files' arrays
+  follow the frame above is a [hypothesis]: the sample above holds no `characters`,
+  `armor` or `creatures` models. A run logs the actor parts' counts apart
+  (`actor parts: normal-map tangents of …`). That the original's shader reads its normal
+  maps in this stored frame is a [hypothesis]; it is the frame the files carry. The
+  models whose vertices differ most from the generator's (to look at
   in game): Novac's `novac_home04burned.nif` (18 %), `novac_bungalow*.nif` (13-14 %),
   `novac_dino.nif` (10 %), `novac_motel02.nif`; Goodsprings' `scol\scolgshouse02.nif` and
   `06` (14 %, `NVRanchHouse01`), `noso\nv_noso_ranchhouse0*.nif`, the Nellis AFB sign, the
@@ -1260,8 +1558,17 @@ quaternions [documented: nif.xml hkQuaternion vs Quaternion].
   as a constant (`nif_spawn::UNMASKED_SPECULAR`) [hypothesis: the game's highlight on
   these objects is that of an ordinary surface; how its shader reads a DXT1 normal map's
   alpha is not known, and an in-game picture of the vending machine in sunlight from the
-  side would settle it]. The 5 R8G8B8 normal maps decode with alpha 255 and are not
-  covered.
+  side would settle it]. **Alpha left white** (#6232): a normal map whose alpha averages
+  250 of 255 or more gets the same constant (`texture::FULL_MASK_MEAN`). Of the 2,998 maps
+  with alpha, 16 do (the next averages 245.6): three distant (LOD) building maps, a
+  dumpster, a cafeteria tray, the roulette table, the Gauss rifle, the Ripper and the gore
+  caps `gore\meatcapgore01_n.dds` (254.8, no texel under 226) and `gore\fxbasegore_n.dds`
+  [observed: `normal_mask_survey.rs`, which lists them]. Read as a full mask, the caps'
+  dark red meat (`MeatCapGore01.dds`, mean RGB 42 / 7 / 3) got an F0 of 0.16, 50 times
+  the median mask's, and drew as crumpled silvery foil (player report; our frames of
+  Chet's severed arm, warm light: gold foil before, red meat after) [hypothesis: an
+  unpainted channel, as for DXT1; a frame of the original's caps would settle it]. The 5
+  R8G8B8 normal maps decode with alpha 255 and fall under the same rule.
   Ambient light is diffuse only in the renderers: Bevy adds a specular part for its
   ambient light whenever F0 ≥ 0.02, which the NIF material shader subtracts again
   [hypothesis: the game's ambient is a flat colour term, highlights come from lights and
@@ -1270,7 +1577,9 @@ quaternions [documented: nif.xml hkQuaternion vs Quaternion].
   with bright cracked regions, mean 80/255) showed the mask as a frosted grey-white
   sheen, brighter at night with the brighter night ambient; in game the panes are dark
   [observed, owner's screenshot]. The windows' environment map (slot 4
-  `shinybright_e.dds`, mask slot 5 `_m`, window-environment flag) is not drawn yet.
+  `shinybright_e.dds`, mask slot 5 `_m`, window-environment flag) is drawn since #2462
+  ("Window glass and environment maps" below; shapes without the window flag since
+  #2841, "Environment maps on other shapes").
 - **Hair** [observed, `characters\hair\hairbun.nif`]: both shapes have a
   NiMaterialProperty with specular colour (0, 0, 0) and glossiness 10, and a
   BSShaderPPLightingProperty with shader flags 0x82040101 — Specular (bit 0), Alpha
@@ -1348,6 +1657,28 @@ quaternions [documented: nif.xml hkQuaternion vs Quaternion].
   soft outer band blends over it instead of hiding it. Whether the game draws its hair
   this way, alpha-tests it, or does something else that comes out the same is not known
   [hypothesis]. Smoke checks `hair-solid-chet`, `hair-shaved-mohawk`.
+- **Hair strand direction** (2026-11-23, #1503): the hair textures paint their strands
+  along curves that turn across the texture, so neither texture axis is the strand. Over
+  the NoHat shapes of the 67 HAIR models, the texture's V axis follows the painted strands
+  no better than a line straight down the head: |cos| 0.74 on average for both, against
+  0.64 for a random line [observed: the structure tensor of the diffuse texture's luma
+  against each shape's UVs]. With Subsurface scattering on (which needs Physical lighting;
+  graphics-enhanced.md §3.26) the strand direction is therefore read per fragment from the
+  strokes themselves, at the mip about 128 texels across, and falls back to the line down
+  the head where the texels are flat [design]. In that mode only, hair takes a strand
+  highlight, which sets aside the "no specular" reading of "Hair" above on purpose: it is
+  NVForever's own look, not a claim about what the original's hair shader does with the
+  normal-map alpha or the `_hl` map, which stays open [design, #1503].
+- **Eye shapes** (2026-11-23, #1503): every human eye mesh looks along its own +Y with +Z
+  up at the shape's identity transform, and maps its texture straight along that gaze: the
+  foremost vertex has UV (0.51, 0.46), the topmost v 0.19, the lowest v 0.88; v grows
+  downward and the corner by the nose is at low u in both eyes, the right eye mirroring
+  the left [observed: `meshes\characters\head\eyelefthuman.nif` (49 vertices),
+  `eyerighthuman.nif`, `eyelefthumanfemale.nif`, `eyerighthumanfemale.nif`]. The iris of
+  the eye textures is a disc of radius about 0.19 round (0.50, 0.44) [observed:
+  `textures\characters\eyes\eyeblue.dds` and `eyedarkbrown.dds`, 128 x 128]. The cornea,
+  iris depth and lid shading drawn from these under Subsurface scattering are NVForever's
+  own look (graphics-enhanced.md §3.26) [design].
 - **Window glass and environment maps** (#2462). The observation window of Camp
   McCarran's interrogation room (`CampMCTermInt02`, reference 000FB2F4, base `VWindow01`)
   is `dungeons\vault\accessories\vwindow01.nif` [observed: `fnvtool world refs`,
@@ -1392,14 +1723,259 @@ quaternions [documented: nif.xml hkQuaternion vs Quaternion].
     sense if it shows; an observer frame of the window from both sides would settle it:
     observer-checks.md 249].
     The reflection does not depend on the lights, so the pane shows from its dark side
-    too.
-  - Cube axes: the game is Z-up; a cube map's faces are laid out for a Y-up lookup (+Y
+    too. Since #6255 this holds for blended window shapes only; an opaque one is scaled
+    by the scene light ("Environment maps on other shapes", Light).
+  - Cube axes (window shapes; the others since #4392: next entry): the game is Z-up; a cube map's faces are laid out for a Y-up lookup (+Y
     the third face). The lookup direction is the game-space reflection (x, y, z) taken as
     (x, z, y) [hypothesis: unverified against the original; on a blurry 32-texel cube it
     only places the streaks].
   - Shapes with Environment_Mapping alone (metal, most bottles: 1,663 PP files carry bit
-    7 in all) are left as they were [design: the scope of #2462; reflections on all of
-    them would change the look of much of the clutter and want their own check].
+    7 in all) were left as they were by #2462 [design: its scope]; since #2841 they reflect
+    too (next bullet), and the distance fade described there applies to window shapes as
+    well.
+- **Environment maps on other shapes** (#2841; the lookup changed by #4392, last bullets of this
+  entry). What is documented about the effect:
+  - "Environment Mapping: Enables environment mapping on the object"; the texture set's
+    "Texture 5: Environment Map (Cubemap) (Needs "Environment Mapping" shader flag set)"
+    and "Texture 6: Environment Mask (Needs "Environment Mapping" shader flag set)"
+    (slots 4 and 5 counted from 0, as nif.xml's BSShaderTextureSet; "Texture-set slots"
+    above); "Environment Map Scale: Only used by BSShaderPPLightingProperty and
+    Lighting30ShaderProperty if environment mapping is enabled. Controls the brightness
+    multiplier of the cubemap" [documented: GECK wiki "NIF Shader Properties"].
+  - "Window Environment Mapping: Broken from how it worked in Oblivion, simply flips the
+    cubemap orientation in Fallout 3 and New Vegas" [documented: same page]. Which axis
+    flips is not stated. Lighting30ShaderProperty: "cubemap orientation is flipped",
+    "Cubemap lighting breaks on weather transition" [documented: same page].
+  - Shader Flags 2 "Env Map Fade: Fades the cubemap's brightness based on the distance to
+    the nearest light. Makes environment mapped objects not "glow" at all times"
+    [documented: same page; the bit is 15, nif.xml `envmap_light_fade`, schemas/nif
+    scene.json]. "Eye Environment Mapping: Different form of environment mapping, light
+    doesn't fade" [documented: same page]. Whether a shape without bit 15 depends on light
+    at all, and the fade's curve, are not stated.
+  - `fEnvMapLOD1` 1500, "Distance at which Environment mapping effects (fake environment
+    reflections) start to fade on objects", and `fEnvMapLOD2` 1800, "Max distance to render
+    Environment mapping effects (fake environment reflections) on objects" [documented:
+    GECK wiki "INI Settings", Display]. "Stinger Prop" (Shader Flags 2) "Disables distance
+    related limitations (specular, env mapping fades)" [documented: GECK wiki "NIF Shader
+    Properties"]; its bit is not in nif.xml's names (bits 23-31 are unknown there), so it
+    is not read.
+  - Nothing documents what a shape with the flag and a cube but no slot-5 mask does,
+    which channel of the mask is read, or whether the diffuse colour, the Specular flag or
+    the glossiness changes the reflection.
+
+  Counted in the data files [documented: asset survey, 2026-11-16: every visible,
+  textured BSShaderPPLightingProperty shape of the base and DLC archives' models, decoded
+  with fnv-nif's schema reader and its texture sets resolved through the archives (DDS
+  headers read for cube and channel facts); a count of the data, not something seen
+  running; the survey's tables are not committed]: 5,437 shapes in 2,251 models set
+  Environment_Mapping without the window flag (940 shapes in 558 models set both). Of the
+  5,437, 5,207 (95.8 %) name a slot-4 file that is a cube map; 214 name none (the wine
+  bottle `clutter\food\winebottle01.nif`, dog eyes, the Pimp-Boy), 6 name a flat
+  texture and 10 a file not in the archives. Four cubes cover 94.8 % of them:
+  `textures\effects\shinybright_e.dds` (2,410 shapes), `chrome_e.dds` (1,368),
+  `bronze_e.dds` (788) and `shinydull_e.dds` (587), each 32 × 32 DXT1 faces. 4,427 (81.4
+  %) name a slot-5 mask, 287 of the 316 masks found are grey and 29 have an alpha
+  channel (`weapons\1handpistol\10mmpistol_m.dds`); 1,010 name none (the whiskey bottles,
+  the cafeteria drinking glass, the milk bottle). `environment_map_scale` is 1 on 91.9 %
+  (29 values from 0.1 to 10; the Sunset Sarsaparilla bottles `ssbottle02.nif` 1.2 and
+  `ssbottle01.nif` 0.5, the Sierra Madre chip 2). 299 are skinned (robots, armour); 41 %
+  of the weapons' shapes are such shapes, 88.9 % of those masked. 337 lit files set Env
+  Map Fade, among them `clutter\junk\sodabottle01.nif` (gap audit §2.1).
+
+  Extensionless slot-4 paths [observed: read-only Fallout: New Vegas 1.4.0.525
+  data scan, 2026-12-02]. A scan of `BSShaderTextureSet` slot 4 in 86,735
+  archived and loose NIF entries and `TX04` in 3,277 plugin `TXST` records found
+  no extensionless path in the base-game or official FNV DLC archives and masters.
+  The [Nova Arizona](https://www.nexusmods.com/newvegas/mods/85915) archive
+  `NovaArizona - Main.bsa` contains
+  `meshes\aznovaarizona\architecture\dolansprings\azdolanspringsstorewindow.nif`.
+  In that model, `NV_GenStoreWindow:6` uses shader block 13 with Environment_Mapping
+  set and texture-set block 14, whose slot 4 names `textures\effects\shinybright_e`.
+  A loose `meshes\clutter\junk\toolbox01.nif` of unattributed origin names
+  `textures\effects\shinydull_e` in blocks 22 and 28, both linked to
+  Environment_Mapping shaders. Both corresponding `.dds` files in the installed
+  data and in the base-game archive Fallout - Textures2.bsa declare all six cube
+  faces. These paths and shader links can be reproduced
+  with `fnvtool nif decode --schema schemas/nif` on each NIF (use `--path` for the
+  archive member). The installed Nova Arizona release number was unverified.
+
+  These examples require the environment-cube lookup in slot 4. The adjacent
+  slot-5 mask and the diffuse and normal paths in these texture sets are already
+  empty or have extensions. Whether the original game tries `.dds` for the
+  extensionless cube path is [hypothesis]. The scan reads asset data only.
+
+  What captures of the original showed (jobs envmap, envmap2 … envmap5, run 2026-11-16 at
+  Primm, first person, 1280 × 720; measured in linear light; the pictures stay private).
+  Exteriors only: interior shots fail in the capture setup, so nothing here is observed
+  indoors.
+  - The bright patches are fixed in the world [observed, firm]: a cooking pot turned in
+    place keeps its bright patches where they were while its painted dirt turns with it
+    (envmap4), and the held 10mm Pistol's sheen changes with the player's heading (mean
+    0.05 facing north or east, 0.22 facing south or west, envmap4). That this is the cube
+    lookup is a hypothesis: whether the cube or the sun's own highlight makes those patches
+    cannot be told, and no cube content (horizon, sky) can be recognised.
+  - A streak's place does not follow the light's direction, its colour does [observed]: a
+    narrow streak on a static Sunset Sarsaparilla bottle (`ssbottle01.nif`) keeps its
+    screen place under the sun, a fire and the moon, is warm by day and nearly neutral at
+    night, and is not painted (its ratio to the glass beside it goes from 6.1 to 3.2-3.4)
+    (envmap2, envmap3). That the view sets its place is an inference [hypothesis]: the
+    camera did not move in those shots.
+  - It dims with the scene light [observed for that one static bottle; hypothesis as a
+    rule]: from day to night its excess over the glass falls to 0.33×, the glass beside it
+    to 0.70×, the ground to 0.07-0.10× (envmap2's day shot, with the sun and a fire lit,
+    against envmap3's night shots). Fitted against NVForever's unscaled term at the same
+    cameras, the original needs 3.75-7.75 times that term by day and about none at night
+    on that bottle [hypothesis, medium: the fit trades the term against a free gain on the
+    rest].
+  - Env Map Fade (flags 2 bit 15): no visible difference in these scenes [observed]: a
+    fire-made highlight vanished with the fire on the flagged Nuka-Cola bottle and the 10mm
+    Pistol as on unflagged bottles and on the no-cube wine bottle (envmap3), and the
+    flagged bottle did not lose more than an unflagged one as the fire got farther
+    (envmap2).
+  - No clear "glow in the dark" [observed]: at night the env-mapped bottles kept about the
+    no-cube control's share of their day brightness, some somewhat more: the Sarsaparilla
+    bottles 1.1-2.0× of the control's night/day ratio, the Nuka-Cola bottle 0.7-1.1×
+    (confounded by the night light lighting upright sides about three times more, and on
+    the blended bottle by the darkening ground seen through it); the control is the wine
+    bottle, which has the Environment_Mapping flag but no cube (envmap, envmap3).
+  - Strength: by day the fit asks for 1 to 8.5 times NVForever's strength-1 term,
+    depending on the object (Nuka-Cola bottle about 1, the Sarsaparilla bottles 3.5-8.5)
+    [hypothesis, medium: the same fit]; the absolute strength and whether
+    `environment_map_scale` applies are **open** (the two Sarsaparilla bottles' glass
+    differs in colour, 4.0-4.6× under moonlight, so their scales 1.2 and 0.5 cannot be read
+    off them).
+  - Alpha weighting on blended shapes: **open** (the test glass, the cafeteria
+    `drinkingglass01.nif` placed in the air, drew opaque, transmission below about 0.1,
+    envmap4).
+  - Distance fade: **open**. The running original reported `fEnvMapLOD1` 1500 and
+    `fEnvMapLOD2` 1800 (envmap, GetNumericINISetting); setting both to 1 in memory changed
+    no picture at 51-1,200 units (envmap5); a crate at 600-1,900 units showed no sheen to
+    lose (envmap4).
+
+  Separate from this change, it limits any fit of the strength: the original lights the
+  sides of small upright objects much more than NVForever does. The no-cube wine bottle is
+  1.4-1.7× NVForever main's by day and 3.3-3.8× at night at the same cameras, while the
+  ground is 0.86-0.91× and 0.63-0.66× [observed: envmap against NVForever main].
+
+  The lookup (#4392; the Goodsprings camper `mobilehomeasnv.nif`, `chrome_e.dds` behind the
+  mask `car05_m.dds`, the original captured at hours 8, 13.1 and 17, the pictures private):
+  - In the original the body reflects in soft, broad areas cut out by the mask; they do not
+    follow the dents of the normal map `car03_n.dds`, the curved rear has no streak, and the
+    inner wall seen through the rear window is bright [observed].
+  - So, for shapes without the window flag, the reflection is taken at the interpolated
+    normal, and the cube is looked up by the game-space direction (x, y, z) as it is, not as
+    (x, z, y) [hypothesis: the pair comes closest of the variants tried, judged by eye, at one
+    model; the strength was not compared, as the sun and sky differ there].
+  - Window shapes keep the lookup of #2669 [design: not captured again].
+
+  What the renderers draw (nvf_assets `env_map.rs`, `nif_spawn::shape_env`): a lit shape
+  with Environment_Mapping, a slot-4 file that loads as a cube map and a scale above 0
+  reflects that cube (its lookup above; windows keep theirs), whether or not the
+  window flag is set [design, #2841]. Shapes with the flag but no usable cube are drawn as
+  before, as are unlit shapes [design: the wiki gives the scale to the lit shaders only],
+  and so is object LOD block geometry (LOD_Building) without the window flag, which
+  stands beyond the loaded cells, farther than `fEnvMapLOD2` [design]; window shapes keep
+  #2462's gate there too. A slot-4 file that is a flat texture (6 shapes) is reported once
+  as an info line, not a warning; one flagged as a cube map without six faces is a
+  warning [design]. A reflecting exterior STAT or SCOL shape is not given
+  the opt-in mesh-terrain blend (off by default in both looks), which has no
+  environment bindings: the reflection, the original's own effect, wins over
+  NVForever's addition [design; docs/design/graphics-enhanced.md "Selection"]. The window flag stays a property of its own on the
+  material, so the two sets can take different cube orientations. The same wiki page says
+  Lighting30ShaderProperty, "a pixel shader 3.0 upgrade to BSShaderPPLightingProperty",
+  also has its "cubemap orientation … flipped", and that it is "Used by the engine for
+  decals, hair and advanced effect combinations (e.g. parallax + cube mapping)"
+  [documented: GECK wiki "NIF Shader Properties"]. `schemas/nif/scene.json` defines
+  `Lighting30ShaderProperty` as a fieldless subclass of `BSShaderPPLightingProperty`
+  [documented: nif.xml `<niobject name="Lighting30ShaderProperty" inherit="BSShaderPPLightingProperty">`]
+  (#3282): `Fallout - Meshes.bsa` stores 10 blocks across 4 files (all 7 shapes of
+  `weapons\1handpistol\32snubnose.nif` and 3 `scol\scolgshouse0{2,3,7}.nif` shapes), and
+  Fallout 3 / TTW archives add 15 more across 8 files (`Fallout3 - Meshes.bsa`: 3 shapes
+  of `weapons\1handpistol\mesmetron.nif` plus 5 SCOL shapes; `BrokenSteel - Main.bsa`: 4
+  SCOL shapes; `TaleOfTwoWastelands - Main.bsa`: 3 architecture shapes) [observed:
+  `fnvtool nif coverage` / `fnvtool nif decode`]. The renderers read
+  `Lighting30ShaderProperty` through `BSShaderPPLightingProperty` inheritance and keep the
+  same cube orientation for now [hypothesis]; whether its cubemap is flipped (or switched
+  at run time for parallax + cube mapping) remains part of observer check 273. Choices, each tagged, with the observer check that would settle it:
+  - Strength and view: the cube read along the view reflected about the interpolated
+    normal (#4392, "The lookup" above; the normal-mapped one before; world-fixed, which fits the bright patches observed), × the scale × the mask,
+    added to the lit colour [hypothesis for the lookup, the strength and
+    the scale; observer check 271]. By day L (next bullet) is at most 1, so the default
+    can only dim the strength-1 term, while the fit asks for up to 8.5 times the term on
+    some objects (a Sarsaparilla bottle): the day strength is **open** and deliberately left at 1.
+  - Light: × the scene light L, per channel the ambient colour plus the sun's or moon's
+    (indoors the cell's ambient plus directional colour), as display values without any
+    N·L, held to 1 (`env_map::scene_light`, `env_scene_light` in nif_material.wesl)
+    [hypothesis, from the dimming and the light colour observed on the static bottle;
+    observer check 275]. The shader takes them from the view's light uniforms, which in a
+    world view hold the colours NVForever lights with: outdoors the weather's colours ×
+    `AMBIENT_SHARE` 0.9, `SUN_SHARE` 0.75, `MOON_SHARE` 0.5 (sky.rs) with the sunlight's
+    fade and the lightning flash, not the records' bytes as stored; indoors XCLL's ambient
+    and directional colours × the directional fade. Point lights are not in L (no evidence
+    either way). L follows the sun light's fade near the horizon, so for a few degrees of
+    sun height around sunrise and sunset the reflection dips towards the ambient part
+    alone, as the lit surfaces do. Blended window shapes (glass) keep #2462's unscaled
+    term by default (`NVF_PLAY_DEBUG_ENV_LIGHT_WINDOW=scene` scales them too). A shape
+    with the window flag that is drawn opaque or alpha-tested takes L like the shapes
+    without the flag (`EnvAids::light_for`; `NVF_PLAY_DEBUG_ENV_LIGHT` decides it)
+    [hypothesis, #6255: #2462's reason for the unscaled term, a bright reflection on a
+    nearly clear pane, does not hold on an opaque surface. The Vikki and Vance cashier
+    cage's counter, `furniture\dinercounter01.nif` (one shape `DinerCounter01:0`, shader
+    flags 0x82200181 with bits 7 and 21, no NiAlphaProperty in the file (its caps
+    `dinercountercap01.nif`, `dinercountercap02.nif` neither), `environment_map_scale`
+    1.0, slot 4 `textures\effects\ShinyBright_e.dds`, slot 5 `DinerTable01_m.dds`, black
+    emissive and specular colours) [observed: `fnvtool nif decode`, issue #6255], drew
+    the cube at full strength in the dim casino and read as a glow (a player's
+    screenshot, report R-9JCZLJBZ) [observed]. The original's frame at that spot is not
+    captured (interior captures fail in the capture setup): observer check
+    `docs/handoff/observer-checks/6255-window-envmap-opaque-light.md`]. Views without the world
+    view's display-value lights (the minigame views) keep the term unscaled.
+  - No slot-5 mask: masked by the normal map's alpha (full strength when the normal map
+    has no alpha channel) [hypothesis; observer check 272]. At full strength the Throwing
+    Spear (`weapons\1handgrenadethrow\spear.nif`, `chrome_e.dds`, scale 1, no mask) drew
+    grey chrome over its wooden shaft and grip wrap; the original shows the wrap's own
+    colour with highlights on its ridges and no grey sheen [observed: capture job
+    spear_4783 against NVForever's three variants at the same place, #4783]. The spear's
+    normal-map alpha is mid-grey on its metal parts and near black on the wood
+    [observed: the texture]. Window shapes keep full strength (#2462's rule;
+    `NVF_PLAY_DEBUG_ENV_NO_MASK_WINDOW`).
+  - Cube orientation: the game-space reflection (x, y, z) as it is; window shapes take it as
+    (x, z, y) [hypothesis: #4392, "The lookup" above; the wiki says the two differ by a flip;
+    observer check 273].
+  - A blended shape without the window flag keeps its blend, so its reflection is
+    weighted by its alpha like the rest of its colour; window shapes stay premultiplied
+    (#2462) [hypothesis, the conservative choice: hair, cell fades, blended cut-outs and
+    material animation key on the blend mode; observer check 274]. A blended cut-out (a
+    tested shape whose texture is a mask, `nif_spawn::blended_cutout`) stays blended
+    whether or not it has the window flag, so its reflection is added inside the blend
+    [design, as merged with #2669].
+  - Env Map Fade (flags 2 bit 15) changes nothing [hypothesis, from no difference
+    observed in the exterior captures, against the wiki's documented fade; observer check
+    275].
+  - Camera distance: no fade by default [design, #2841: a fade would apply to window
+    shapes too and change #2462's pictures, and it is unobserved; a follow-up change
+    takes it up]. Under `NVF_PLAY_DEBUG_ENV_DISTANCE_FADE=1`: whole up to 1500 units, none
+    from 1800, linear between, by the distance to the shape node's origin (the mesh
+    instance's translation, usually the reference's), so a long shape fades as a whole,
+    while a model whose parts sit under nodes of their own (the HELIOS One reflector row,
+    its reflectors about 240 units apart [documented: `heliosone_solarreflector_row.nif`
+    node translations, read with `fnvtool`]) fades part by part; on window shapes too
+    [hypothesis for the curve and the origin, documented distances, the fade unobserved;
+    observer check 276]. A blended window shape (drawn premultiplied) keeps its colour ×
+    alpha even where its reflection has faded out or its strength is 0 [design].
+  - A shape with the flag and no slot-4 file reflects nothing (no default cube)
+    [hypothesis; observer check 277].
+  - The mask's red channel is read, as for windows [hypothesis; only the 29 masks with
+    an alpha channel could differ].
+
+  Debug switches `NVF_PLAY_DEBUG_ENV_*` vary each of these from the same build, for
+  comparing frames with the original's (`env_map.rs` module docs: strength, no-mask rule,
+  orientation per set, normal per set, blend per set, light per set (scene light, none, or a
+  received-light stand-in), the distance fade (off unless set), and
+  `NVF_PLAY_DEBUG_ENV_NON_WINDOW=0` for
+  #2462's set alone). The model log names each model's reflecting shapes without the
+  window flag ("N shape(s) with an environment map, no window flag: …", model.rs); smoke
+  `env-maps-saloon`, `env-maps-saloon-before`.
 
 ## 7. Coverage status
 

@@ -162,8 +162,26 @@
       "label": "Benny in his suite"
     },
     {
+      "op": "note",
+      "text": "The presidential suite's elevator door (VTopsElevatortoPresidentialREF, 0x0010E1CD, locked at level 255) wants TopsPresidentialKey, which only BennyREF carries [observed: pilot rerun]. Seven Tops lines give it (INFO 0x0011984B, 0x0011985F, 0x00119841, 0x0011C8EA, 0x0011C8E8, 0x0011C8E0, 0x00147834: 'player.additem 0x00115F06 1') [observed: decompiled]; which of them this branch hears is not checked [hypothesis], so the chain stands in for it: the player is given the key."
+    },
+    {
+      "op": "add_item",
+      "to": "player",
+      "item": "TopsPresidentialKey",
+      "count": 1
+    },
+    {
       "op": "trigger_enter",
       "trigger": "scripted:0x0006919D"
+    },
+    {
+      "op": "note",
+      "text": "The elevator takes the player up into the suite (stand-in for the ride and the walk: move_player to the suite's trigger), so the player is in Benny's space when the suite trigger turns him on the player: a script's StartCombat across spaces does nothing (#6974), and from the lobby his OnStartCombat never ran (#7324)."
+    },
+    {
+      "op": "move_player",
+      "to": "scripted:0x001197B8"
     },
     {
       "op": "trigger_enter",

@@ -1,0 +1,30 @@
+# Two camera paths for the smoke scenario benchmark-shared-bad-weather: the second scene names a
+# weather no load order has, so the run must fail before the window opens. Cell names and
+# keys only, as tools/smoke/fixtures/benchmark-shared.toml.
+schema_version = 1
+
+[[scenes]]
+id = "shared-saloon"
+world = "WastelandNV"
+cell = "GSProspectorSaloonInterior"
+hour = 20.0
+weather = "NVWastelandClear"
+day = 1.0
+warmup_secs = 4.0
+waypoints = [
+  { x = -115, y = -310, z = 3535, yaw = 352, pitch = -3, duration_secs = 0 },
+  { x = -115, y = -150, z = 3535, yaw = 320, pitch = -6, duration_secs = 4 },
+]
+
+[[scenes]]
+id = "shared-strip"
+world = "TheStripWorldNew"
+cell = "StripGomorrah"
+hour = 22.0
+weather = "NVFSmokeNoSuchWeather"
+day = 1.0
+warmup_secs = 4.0
+waypoints = [
+  { x = -1100, y = 5500, z = 2060, yaw = 328, pitch = 1, duration_secs = 0 },
+  { x = -520, y = 5350, z = 1880, yaw = 232, pitch = -12, duration_secs = 4 },
+]

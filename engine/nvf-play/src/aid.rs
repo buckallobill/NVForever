@@ -13,6 +13,7 @@
 //! hour waited or slept (aid-items.md §6, §11), and at exit
 //! `aid summary: …`.
 
+use fnv_util::words::{tr, trf};
 use crate::script::{with_world, Runtime, ScriptState};
 use crate::sim::SimState;
 use bevy::prelude::*;
@@ -97,6 +98,11 @@ fn change_text(c: &ValueChange, duration: f64) -> String {
         ChangeKind::Once => "at once".to_string(),
         ChangeKind::PerSecond => format!("a second for {duration:.0} s"),
     };
+    if c.parts && fnv_game::aid::LIMB_CONDITIONS.contains(&c.code) {
+        if let Some(l) = c.limb {
+            return format!("{} {:+.1} {how}", av_name(l), c.amount.max(100.0));
+        }
+    }
     let limbs = if c.parts { ", limbs too" } else { "" };
     format!("{} {:+.1} {how}{limbs}", av_name(c.code), c.amount)
 }
@@ -110,13 +116,13 @@ pub fn use_poison(rt: &mut Runtime, item: FormId) {
     let name = |rt: &Runtime, f: FormId| rt.game.data.name(f);
     let used = rt.game.use_poison(item);
     let text = match used {
-        PoisonUse::Applied { weapon } => format!("{} poisoned with {}", name(rt, weapon), name(rt, item)),
+        PoisonUse::Applied { weapon } => trf("{weapon} poisoned with {item}", &[("weapon", &name(rt, weapon)), ("item", &name(rt, item))]),
         // [design: our own words]
-        PoisonUse::Asks { weapon } => format!("Use {} again to poison your {}", name(rt, item), name(rt, weapon)),
+        PoisonUse::Asks { weapon } => trf("Use {item} again to poison your {weapon}", &[("item", &name(rt, item)), ("weapon", &name(rt, weapon))]),
         // The game's own words [observed: FalloutNV.esm sPoisonNoWeaponMessage], ours without them.
         PoisonUse::NoWeapon => match rt.game.world.setting_value("sPoisonNoWeaponMessage") {
             Some(fnv_sim::settings::Setting::Str(s)) if !s.trim().is_empty() => s.clone(),
-            _ => "Equip a weapon that can be poisoned first.".into(),
+            _ => tr("Equip a weapon that can be poisoned first.").into(),
         },
     };
     if !matches!(used, PoisonUse::Applied { .. }) {
@@ -291,7 +297,7 @@ pub fn after_tick(rt: &mut Runtime, from: usize) {
 
 /// An hour of a wait or a sleep has passed on the clock (world swapped in): it passes for
 /// the player's effects and needs too (`fnv_game::Game::pass_hours`), and the log says
-/// what changed.
+/// what changed; then the running quests' scripts run their GameMode block for it.
 pub fn hour_passed(rt: &mut Runtime, sleeping: bool, hour: u32) {
     let from = rt.game.events.len();
     // The player's tweak: a sleep heals only from its set hour on [design: docs/design/tweaks.md].
@@ -316,6 +322,9 @@ pub fn hour_passed(rt: &mut Runtime, sleeping: bool, hour: u32) {
         p.effects_ended,
         if needs.is_empty() { String::new() } else { format!("; {}", needs.join(", ")) }
     );
+    // The running quests' GameMode blocks, once for the hour (#5766,
+    // `fnv_game::Game::run_quests_for_waited_hour`).
+    rt.game.run_quests_for_waited_hour(p.seconds);
     after_tick(rt, from);
 }
 

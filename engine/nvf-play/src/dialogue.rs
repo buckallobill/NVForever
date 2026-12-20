@@ -45,7 +45,13 @@
 //!   Space or Activate pick the selected one, a click picks the one under the cursor. A
 //!   choice the actor has answered before is dimmed (`Choice::darkened`); a skill or perk
 //!   line carries its tag, and the frame of one the player falls short of is red.
-//! - **Leaving.** Tab says goodbye: it picks the offered Goodbye choice. A chosen line
+//! - **Leaving.** Tab says goodbye: it picks the offered Goodbye choice that does nothing
+//!   but leave (`Game::choice_only_leaves`: no script, nothing offered after it), never a
+//!   companion's Wait or a workbench, which carry the Goodbye flag too (#6090); when every
+//!   Goodbye offered at a topic list does something, Tab leaves it without choosing one;
+//!   at a line's own choices Tab is then refused, as where none is offered (#7006: Doc
+//!   Mitchell's last choices all lead to the farewell whose end script opens his door, so
+//!   breaking off there soft-locked a new game). A chosen line
 //!   with the Goodbye flag is said on this screen like the lines before it, the player
 //!   held, and ends the conversation when it is over [owner statement 2026-11-11, issue
 //!   #2157: the last line of a conversation must hold the player like the rest; said in
@@ -62,7 +68,8 @@
 //!   when it is over [hypothesis, as before]. At a topic list (the top level)
 //!   without a Goodbye choice, Tab leaves it and a log line names the actor (#1595: Julie
 //!   Farkas's top level has no Goodbye in the data) [design]; at a line's own choices
-//!   without one Tab is refused (a forced conversation; a log line says so).
+//!   without a Goodbye that only leaves Tab is refused (a forced conversation; a log line
+//!   says so): the player chooses, and the chosen line's scripts run.
 //! - **The views.** The rules are here; a view only shows them and asks. The hand-built
 //!   menu's buttons and the menu drawn from its file (`crate::tiles::dialog_menu`) both come
 //!   back through [`ViewInput`]: hover, pick, a step and skip, held to the list they were for
@@ -84,7 +91,8 @@
 //!   choice (0-based, as `fnvtool dialogue talk`'s `index`), a topic's Editor ID or hex
 //!   FormID picks that topic, any other text picks the choice that reads so (ignoring
 //!   case; a part of it if only one choice contains it; quotes force text), `leave`
-//!   leaves as Tab does, `skip` skips the response being said, and `break` presses
+//!   leaves as Tab does (and breaks off where Tab is refused), `tab` presses Tab as the
+//!   player does (refused where the player's is), `skip` skips the response being said, and `break` presses
 //!   Shift+Tab (which does something only with the debug switch).
 //!
 //! `NVF_PLAY_TEST_TALK_DELAY=<seconds>` (default [`AID_CHOOSE_SECONDS`]) is how long the
@@ -143,6 +151,8 @@ pub enum Step {
     Skip,
     /// Leave as Tab does (the Goodbye choice), else break off.
     Leave,
+    /// Tab as the player presses it: refused where the player's is (#7006).
+    Tab,
     /// Shift+Tab: breaks the conversation off if the debug switch allows it.
     Break,
 }
@@ -166,6 +176,7 @@ fn parse_step(s: &str) -> Step {
     }
     match s.to_ascii_lowercase().as_str() {
         "leave" => Step::Leave,
+        "tab" => Step::Tab,
         "skip" => Step::Skip,
         "break" => Step::Break,
         _ => match s.parse::<usize>() {
@@ -210,6 +221,8 @@ pub struct Offer {
     pub edid: Option<String>,
     pub text: String,
     pub goodbye: bool,
+    /// The choice does nothing but end the conversation (`Game::choice_only_leaves`).
+    pub only_leaves: bool,
 }
 
 fn listed(offers: &[Offer]) -> String {
@@ -241,7 +254,7 @@ pub fn pick(step: &Step, offers: &[Offer]) -> Result<usize, String> {
                 _ => Err(format!("{s:?} is part of several choices (offered: {})", listed(offers))),
             }
         }
-        Step::Skip | Step::Leave | Step::Break => Err("not a choice".into()),
+        Step::Skip | Step::Leave | Step::Tab | Step::Break => Err("not a choice".into()),
     }
 }
 
@@ -258,17 +271,26 @@ pub fn challenge_tag(name: &str, needed: Option<f64>, have: Option<f64>) -> Stri
     }
 }
 
+/// The tag of a Fallout 3 style percentage speech challenge: "[Speech 75%]"
+/// [documented: GECK wiki Category:Dialogue "Speech Challenge" (percentage chance of
+/// success) and Fallout Wiki "Speech (Fallout 3)" (`[Speech 25%]`); hypothesis: rounding
+/// to the nearest whole percent and exact FNV/TTW label format not yet captured in-game].
+pub fn speech_challenge_tag(name: &str, chance: f64) -> String {
+    let pct = (chance.clamp(0.0, 1.0) * 100.0).round() as i64;
+    format!("[{name} {pct}%]")
+}
+
 // ---- reading the conversation -----------------------------------------------------------
 
 /// A dialogue text as it is shown (the dialogue menu's line and choices, subtitles):
-/// without the acting notes in braces, "{Sadly - her dog died}Okay." reading "Okay."
-/// [owner statement 2026-10-11: the original shows no `{…}` content, Ringo's caravan
-/// question shows no "{questioning}"; observed: 5,634 of FalloutNV.esm's response
-/// texts carry such a note, 4,617 of them at the start]. A note the data closes with
-/// ")" instead of "}" ("{KAI-zar)Caesar awaits!", 4 texts) ends there, one never closed
-/// runs to the end, and a stray "}" goes [design]. Square brackets stay: "[SUCCEEDED]",
-/// "[FAILED]" and "[You hear static.]" are shown by the original [owner statement
-/// 2026-10-11 names only braces]. The spaces left around a note are closed up.
+/// without the acting notes in braces, "{Gloomy}Fine." reading "Fine." (an example of
+/// our own) [owner statement 2026-10-11: the original shows no `{…}` content, the
+/// acting note on Ringo's caravan question is not shown; observed: 5,634 of
+/// FalloutNV.esm's response texts carry such a note, 4,617 of them at the start]. A note
+/// the data closes with ")" instead of "}" (4 texts) ends there, one never closed runs
+/// to the end, and a stray "}" goes [design]. Square brackets stay: the "[SUCCEEDED]"
+/// and "[FAILED]" tags and bracketed stage lines are shown by the original [owner
+/// statement 2026-10-11 names only braces]. The spaces left around a note are closed up.
 pub fn shown_text(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
@@ -291,7 +313,7 @@ pub fn shown_text(text: &str) -> String {
 /// The name an actor is shown by: its template's or base form's display name, else its
 /// Editor ID (`SimState::ref_name`).
 fn speaker_name(g: &Game, sim: &SimState, actor: FormId) -> String {
-    sim.ref_name(Some(g), actor.0).map(str::to_string).unwrap_or_else(|| g.data.name(actor))
+    sim.ref_name(Some(g), actor.0).map(std::borrow::Cow::into_owned).unwrap_or_else(|| g.data.name(actor))
 }
 
 /// The text of the response being said in the conversation, if it has any.
@@ -305,6 +327,10 @@ fn response_text(g: &Game) -> Option<String> {
     (!text.is_empty()).then_some(text)
 }
 
+pub(crate) fn observe_classic(state: &mut crate::dialogue_touch::classic_state::State, game: &Game) {
+    state.observe(game, |g| crate::voice::talk_line(response_text(g), crate::voice::dialogue_subtitles()));
+}
+
 /// The subtitle of the response being said in the conversation: "Speaker: text".
 pub fn subtitle(g: &Game, sim: &SimState) -> Option<String> {
     let c = g.dialogue.as_ref()?;
@@ -314,7 +340,7 @@ pub fn subtitle(g: &Game, sim: &SimState) -> Option<String> {
 fn offers(g: &Game, choices: &[Choice]) -> Vec<Offer> {
     choices
         .iter()
-        .map(|c| Offer { topic: c.topic, edid: g.data.edid_of.get(&c.topic).cloned(), text: shown_text(&g.shown_choice_text(c)), goodbye: c.goodbye })
+        .map(|c| Offer { topic: c.topic, edid: g.data.edid_of.get(&c.topic).cloned(), text: shown_text(&g.shown_choice_text(c)), goodbye: c.goodbye, only_leaves: g.choice_only_leaves(c) })
         .collect()
 }
 
@@ -330,7 +356,21 @@ fn row_label(text: &str, fallback: &str, tag: Option<String>) -> String {
 }
 
 fn tag_of(g: &Game, c: &Challenge) -> String {
-    challenge_tag(&challenge_name(g.data, c.form), c.needed, c.have)
+    tag_of_data(g.data, c)
+}
+
+fn tag_of_data(data: &GameData, c: &Challenge) -> String {
+    if let Some(chance) = c.chance {
+        let name = if data.actor_value_infos.contains_key(&c.form) || data.perks.contains_key(&c.form) {
+            challenge_name(data, c.form)
+        } else {
+            // Synthetic load orders without an AVSpeech AVIF record fall back to "Speech"
+            // instead of displaying a raw FormID [design].
+            "Speech".to_string()
+        };
+        return speech_challenge_tag(&name, chance);
+    }
+    challenge_tag(&challenge_name(data, c.form), c.needed, c.have)
 }
 
 /// The name a check's tag shows: an actor value's AVIF FULL ("Speech"), a perk's FULL;
@@ -366,7 +406,8 @@ pub(crate) fn view_named(g: &Game, speaker: String) -> Option<MenuView> {
         return None;
     }
     if c.line.is_some() || c.choices.is_empty() {
-        return Some(MenuView { speaker, line: response_text(g), choices: Vec::new(), goodbye: false });
+        // Talk subtitles off: the line is heard, not shown (#7519, `crate::voice::talk_line`).
+        return Some(MenuView { speaker, line: crate::voice::talk_line(response_text(g), crate::voice::dialogue_subtitles()), choices: Vec::new(), goodbye: false });
     }
     let choices = c
         .choices
@@ -404,7 +445,7 @@ pub(crate) fn log_event(data: &GameData, e: &Event) {
                 .iter()
                 .enumerate()
                 .map(|(i, c)| {
-                    let check = c.challenge.as_ref().map_or_else(String::new, |t| format!(" (check {})", challenge_tag(&challenge_name(data, t.form), t.needed, t.have)));
+                    let check = c.challenge.as_ref().map_or_else(String::new, |t| format!(" (check {})", tag_of_data(data, t)));
                     let marks = format!("{}{}{check}", if c.goodbye { " (goodbye)" } else { "" }, if c.darkened { " (dimmed)" } else { "" });
                     format!("{i}) {:?} [{}]{marks}", data.choice_text(c.topic, c.info), n(c.topic))
                 })
@@ -503,6 +544,20 @@ impl TalkAid {
     }
 }
 
+/// Something else chooses for the player in this run (nvforever's quest pilot): an
+/// unattended run then neither leaves a conversation nobody scripted nor breaks a long
+/// one off; whoever chooses does both.
+static PILOTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// See [`PILOTED`].
+pub fn set_piloted(on: bool) {
+    PILOTED.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn piloted() -> bool {
+    PILOTED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// The dialogue screen: the selection, the test aid and what is drawn.
 #[derive(Resource, Default)]
 pub struct DialogueScreen {
@@ -533,6 +588,16 @@ impl DialogueScreen {
     /// excludes aid timers and the key counter, which also advances at list boundaries.
     pub fn progress(&self) -> impl std::fmt::Debug + '_ {
         (self.list, self.selected, self.framed)
+    }
+
+    /// After an act: the selection on a choice still offered. A failed speech challenge
+    /// with no failure line takes its own row away and leaves the list (the lines said, so
+    /// [`DialogueScreen::list`]) as it was; the last row's selection stood past the end and
+    /// the draw before the next input framed nothing (#7553, BUG-0192) [design].
+    fn keep_in(&mut self, conv: Option<&fnv_game::dialogue::Conversation>) {
+        if let Some(c) = conv {
+            self.selected = self.selected.min(c.choices.len().saturating_sub(1));
+        }
     }
 
     fn new(talks: Vec<TalkScript>, unattended: bool) -> DialogueScreen {
@@ -604,13 +669,19 @@ enum Act {
     LeaveTopicList,
 }
 
-/// What Tab (`Act::Leave`) does: the offered Goodbye choice (`goodbye`, its index); at a
-/// topic list without one (`topic_list`), leave it, so no top level traps the player
-/// [design, #1595: Julie Farkas's top level has no Goodbye in the data; observer check 12
-/// asks whether the original's Tab leaves any topic list]; else, forced, break off, or be
-/// refused (a line's own choices without a Goodbye: a forced conversation).
-fn resolve(act: Act, goodbye: Option<usize>, topic_list: bool) -> Act {
-    match (act, goodbye) {
+/// What Tab (`Act::Leave`) does: the offered Goodbye choice that only leaves (`leave`,
+/// its index; `Game::choice_only_leaves`); at a topic list without one (`topic_list`),
+/// leave it, so no top level traps the player [design, #1595: Julie Farkas's top level
+/// has no Goodbye in the data; observer check 12 asks whether the original's Tab leaves
+/// any topic list], also where its Goodbyes each do something (a companion's Wait, its
+/// workbench), so none is run [design, #6090: Tab is the way out, not an order]; at a
+/// line's own choices without one, forced (the aids), break off, else be refused: a
+/// forced conversation, whose choices may all lead to a line the quest needs (#7006: Doc
+/// Mitchell's last three choices all end in the farewell 0x001057E7, whose end script
+/// opens his door; breaking off there skipped it) [design; observer check 298 asks the
+/// original].
+fn resolve(act: Act, leave: Option<usize>, topic_list: bool) -> Act {
+    match (act, leave) {
         (Act::Leave { .. }, Some(i)) => Act::Choose(i),
         (Act::Leave { .. }, None) if topic_list => Act::LeaveTopicList,
         (Act::Leave { force: true }, None) => Act::BreakOff,
@@ -668,12 +739,15 @@ pub struct ViewInput {
     pub pick: Option<usize>,
     /// A click meant to skip the line being said.
     pub skip: bool,
+    /// A quick-exit action (such as tapping the Pip-Boy power button) that leaves
+    /// dialogue only when a normal exit/goodbye option is available.
+    pub leave: bool,
 }
 
 impl ViewInput {
     /// This input if it was for the list `now`, else nothing: the list on screen was replaced
     /// after the view read it.
-    fn for_list(self, now: Option<&ListId>) -> ViewInput {
+    pub(crate) fn for_list(self, now: Option<&ListId>) -> ViewInput {
         if self.list.as_ref() == now {
             self
         } else {
@@ -718,6 +792,7 @@ pub struct DialoguePlugin;
 
 impl Plugin for DialoguePlugin {
     fn build(&self, app: &mut App) {
+        crate::ScriptStep::Dialogue.configure(app);
         let talks = match std::env::var("NVF_PLAY_TEST_TALK") {
             Ok(v) => match parse_talks(&v) {
                 Ok(t) => {
@@ -739,7 +814,7 @@ impl Plugin for DialoguePlugin {
             // After the keys of a script's menu (a key that answers a message box is not
             // also a choice), before the frame's scripts (a choice's line starts in the
             // frame it was made).
-            .add_systems(Update, input.in_set(PlaySet::Scripts).after(crate::script_hud::menu_keys).before(crate::script::run_scripts))
+            .add_systems(Update, input.in_set(crate::ScriptStep::Dialogue).after(crate::script_hud::menu_keys).before(crate::script::run_scripts))
             .add_plugins(crate::dialogue_menu::DialogueMenuPlugin)
             .add_systems(Update, (sync_state, draw).chain().in_set(PlaySet::Ui).before(crate::dialogue_menu::DrawMenu));
     }
@@ -757,7 +832,7 @@ pub fn held(g: &Game) -> bool {
 pub(crate) fn input(
     keys: crate::pad::ActionButtons<KeyCode>,
     controls: ControlInput,
-    scroll: Res<AccumulatedMouseScroll>,
+    (scroll, orbit): (Res<AccumulatedMouseScroll>, Option<Res<crate::dialogue_orbit::DialogueOrbit>>),
     time: (crate::pause::AidTime, Res<Time<Real>>),
     state: Res<State<PlayState>>,
     paused: Res<Paused>,
@@ -767,11 +842,20 @@ pub(crate) fn input(
     mut script: ResMut<ScriptState>,
     mut sim: ResMut<SimState>,
     mut view_input: ResMut<ViewInput>,
+    touch: Option<ResMut<crate::dialogue_touch::TouchFrame>>,
+    classic: Option<ResMut<crate::dialogue_touch::classic_state::State>>,
+    classic_menus: crate::dialogue_touch::classic_state::Menus,
 ) {
     let keys = keys.snapshot();
     use KeyCode::*;
     // Taken whatever happens below: what a view asked is for this frame only.
-    let asked = std::mem::take(&mut *view_input);
+    let mut asked = std::mem::take(&mut *view_input);
+    let touch_active = touch.as_ref().is_some_and(|t| t.active);
+    let mut barter = false;
+    if let Some(mut touch) = touch.filter(|t| t.active) {
+        barter = std::mem::take(&mut touch.barter);
+        asked = std::mem::take(&mut touch.asked);
+    }
     // Like the scripts: not under the pause menu, not before the player stands in the
     // world.
     if paused.0 || phys.player.is_none() {
@@ -781,7 +865,19 @@ pub(crate) fn input(
     let st = &mut *script;
     // The aids' clock: it goes on while the picture stands still (`crate::pause`).
     let now = time.0.elapsed_secs();
+    if barter && st.held {
+        return;
+    }
     let Some(rt) = st.rt.as_mut() else { return };
+    if let Some(mut classic) = classic {
+        observe_classic(&mut classic, &rt.game);
+    }
+    if barter {
+        if *state.get() == PlayState::Dialogue && !classic_menus.blocked() {
+            with_world(rt, &mut sim, |rt| crate::dialogue_touch::classic_state::request(&mut rt.game, asked.list.as_ref()));
+        }
+        return;
+    }
     let mut notes: Vec<serde_json::Value> = Vec::new();
 
     // The aid's conversations whose time has come, on the world aids' clock
@@ -793,7 +889,7 @@ pub(crate) fn input(
             rt.activate_as_player(r).map(|done| (r, done))
         });
         let error = match r {
-            Ok((r, ByHand::Talk)) => {
+            Ok((r, ByHand::Talk(_))) => {
                 info!("test aid NVF_PLAY_TEST_TALK: the player activated {who} ({r}); {} steps answer the conversation", s.steps.len());
                 sc.aid.driver = rt.game.dialogue_actor().map(|actor| Driver { actor, steps: s.steps.into() });
                 None
@@ -855,7 +951,7 @@ pub(crate) fn input(
     let list_now = list_id(&rt.game);
     let mut asked = asked.for_list(list_now.as_ref());
     // What the view asked is held to its list; the hand-built buttons carry theirs below.
-    let by_tiles = asked.list.is_some();
+    let by_tiles = asked.list.is_some() && !touch_active;
     let offered = offers(&rt.game, &conv.choices);
     let chosen_for = |since: Option<f32>, limit: f32| since.is_some_and(|t| now - t >= limit);
 
@@ -893,6 +989,7 @@ pub(crate) fn input(
                         (Act::Leave { force: true }, "test aid")
                     }
                     Some(Step::Leave) => (Act::Leave { force: true }, "test aid"),
+                    Some(Step::Tab) => (Act::Leave { force: false }, "test aid (Tab)"),
                     Some(step) => match pick(&step, &offered) {
                         Ok(i) => {
                             info!("test aid NVF_PLAY_TEST_TALK: step {step:?} picks choice {i}");
@@ -908,11 +1005,11 @@ pub(crate) fn input(
             }
             _ => {}
         }
-    } else if sc.unattended && choosing && chosen_for(sc.choosing_since, UNATTENDED_CHOOSE_SECONDS) {
+    } else if sc.unattended && !piloted() && choosing && chosen_for(sc.choosing_since, UNATTENDED_CHOOSE_SECONDS) {
         info!("dialogue: unattended run and no NVF_PLAY_TEST_TALK script for this conversation: leaving it");
         act = Some((Act::Leave { force: true }, "unattended run"));
     }
-    if sc.unattended && chosen_for(sc.talk_since, UNATTENDED_TALK_LIMIT) {
+    if sc.unattended && !piloted() && chosen_for(sc.talk_since, UNATTENDED_TALK_LIMIT) {
         warn!("dialogue: unattended run: the conversation has run for {UNATTENDED_TALK_LIMIT} s: breaking it off");
         act = Some((Act::BreakOff, "unattended run"));
     }
@@ -920,7 +1017,14 @@ pub(crate) fn input(
     // The player.
     if act.is_none() && *state.get() == PlayState::Dialogue {
         let shift = keys.any_pressed([ShiftLeft, ShiftRight]);
-        let confirm = keys.any_just_pressed([Enter, NumpadEnter, Space]) || controls.just_pressed(Control::Activate);
+        // On a controller pad A is Enter here (`crate::pad::menu_keys`, as it goes down); an
+        // Activate on that button is not read again (#7322).
+        let confirm = confirm_of(
+            keys.any_just_pressed([Enter, NumpadEnter, Space]),
+            activate_is_enter(&controls.bindings),
+            controls.just_pressed(Control::Activate),
+            crate::bindings::keys_with_pad() && controls.physical_just_pressed(Control::Activate),
+        );
         if keys.just_pressed(Tab) && shift {
             // Only with the debug switch; otherwise Shift+Tab does nothing (it is not Tab).
             if sc.debug_break {
@@ -936,15 +1040,21 @@ pub(crate) fn input(
             let len = conv.choices.len();
             let digits = [Digit1, Digit2, Digit3, Digit4, Digit5, Digit6, Digit7, Digit8, Digit9];
             let pads = [Numpad1, Numpad2, Numpad3, Numpad4, Numpad5, Numpad6, Numpad7, Numpad8, Numpad9];
-            let wheel = scroll.delta.y;
+            // The free camera has the wheel and the pointer while the right button holds it
+            // (`crate::dialogue_orbit`, #6623): no scrolling and no hover then.
+            let camera_holds = orbit.as_deref().is_some_and(|o| o.grabs(controls.mouse.pressed(MouseButton::Right)));
+            let wheel = if camera_holds { 0.0 } else { scroll.delta.y };
             // The hand-built buttons ask as the tiles do, for the list they were spawned or last
             // brought up to date for.
-            for (i, b) in clicks.iter().filter(|(_, b)| b.1 == list_now) {
+            for (i, b) in clicks.iter().filter(|(_, b)| !touch_active && b.1 == list_now) {
                 match i {
                     PointerState::Pressed => asked.pick = Some(b.0),
                     PointerState::Hovered => asked.hover = Some(b.0),
                     PointerState::None => {}
                 }
+            }
+            if camera_holds {
+                asked.hover = None;
             }
             let (up, down) = (keys.any_just_pressed([ArrowUp, KeyW]) || wheel > 0.0, keys.any_just_pressed([ArrowDown, KeyS]) || wheel < 0.0);
             // The list drawn from its file opens with nothing framed and the first press frames
@@ -963,17 +1073,22 @@ pub(crate) fn input(
                 act = Some((Act::Choose(i), if by_tiles { "tile click" } else { "click" }));
             } else if confirm {
                 act = Some((Act::Choose(selected), "Enter"));
-            } else if keys.just_pressed(Tab) {
-                act = Some((Act::Leave { force: false }, "Tab"));
+            } else if asked.leave || keys.just_pressed(Tab) {
+                act = Some((Act::Leave { force: false }, if asked.leave { "power button" } else { "Tab" }));
             }
         }
     }
 
     if let Some((act, by)) = act {
-        let goodbye = offered.iter().position(|o| o.goodbye);
-        let act = resolve(act, goodbye, conv.topic_list);
-        if act == Act::LeaveTopicList {
-            info!("dialogue: {by} leaves {}'s topic list, which offers no Goodbye (#1595: the data's or a condition's gap)", conv.actor);
+        let leave = offered.iter().position(|o| o.only_leaves);
+        let goodbye = offered.iter().any(|o| o.goodbye);
+        let act = resolve(act, leave, conv.topic_list);
+        match act {
+            Act::LeaveTopicList if goodbye => {
+                info!("dialogue: {by} leaves {}: every Goodbye offered does something (a command, a script), so none is chosen (#6090)", conv.actor)
+            }
+            Act::LeaveTopicList => info!("dialogue: {by} leaves {}'s topic list, which offers no Goodbye (#1595: the data's or a condition's gap)", conv.actor),
+            _ => {}
         }
         let (op, index, error) = with_world(rt, &mut sim, |rt| {
             rt.player_action(|g| match act {
@@ -981,6 +1096,7 @@ pub(crate) fn input(
                 Act::Skip => ("skip", None, (!g.skip_response()).then(|| "nothing to skip".to_string())),
                 Act::BreakOff => ("break_off", None, (!g.end_dialogue()).then(|| "no conversation".to_string())),
                 Act::LeaveTopicList => ("leave", None, (!g.end_dialogue()).then(|| "no conversation".to_string())),
+                Act::Leave { .. } if goodbye => ("leave", None, Some("a line's own choices, whose every Goodbye does something (a script, a line after it): choose one (#7006)".to_string())),
                 Act::Leave { .. } => ("leave", None, Some("this conversation offers no goodbye".to_string())),
             })
         });
@@ -991,10 +1107,40 @@ pub(crate) fn input(
             (None, _) => info!("dialogue: {op} {index:?} by {by}"),
         }
         notes.push(serde_json::json!({"kind": "talk_input", "op": op, "index": index, "by": by, "error": error}));
+        sc.keep_in(rt.game.dialogue.as_ref());
     }
     for n in notes {
         st.trace_note(n);
     }
+}
+
+/// Whether the controller's Activate sits on the button that is Enter in a conversation
+/// (`crate::pad::menu_keys`: pad A, as it goes down), so the conversation takes that press
+/// from Enter alone. Read as Activate too it would count twice when Activate shares its
+/// button with a hold or a double tap (`Grab=Hold A`): the resolver gives that Activate
+/// on the release, after Enter already skipped the line on the press, and the release
+/// then chose the reply shown next [observed: #7322's report, a DualSense through
+/// DS4Windows; the two readings: this module and `crate::pad::resolver`]. A combo on the
+/// button is still read as Activate (its own press, not A's alone). The keyboard and
+/// mouse keep their Activate.
+pub(crate) fn activate_is_enter(b: &crate::bindings::Bindings) -> bool {
+    use crate::pad::binding::PadBinding;
+    if b.device != crate::bindings::InputDevice::Controller {
+        return false;
+    }
+    let button = match b.pad_binding(Control::Activate) {
+        Some(PadBinding::Press(crate::pad::PadInput::Button(x)) | PadBinding::Hold(x) | PadBinding::Double(x)) => x,
+        _ => return false,
+    };
+    let at = crate::pad::MenuAt { code: Some(fnv_game::game::menus::DIALOGUE), tab: 0 };
+    crate::pad::menu_key_at(button, at) == Some(KeyCode::Enter)
+}
+
+/// The conversation's confirm this frame: Enter or Space gone down, or Activate. When
+/// Activate sits on the controller's Enter button ([`activate_is_enter`]) only its keyboard
+/// key counts (`keys_activate`, with Keys With Pad): the button's press is Enter's.
+fn confirm_of(enter: bool, activate_on_enter: bool, activate: bool, keys_activate: bool) -> bool {
+    enter || if activate_on_enter { keys_activate } else { activate }
 }
 
 /// `PlayState::Dialogue` exactly while a conversation runs, unless an engine menu
@@ -1049,7 +1195,7 @@ fn sync_state(
 pub struct ChoiceButton(pub usize, pub Option<ListId>);
 
 /// Hand the menu what it shows and the selection.
-fn draw(script: Option<Res<ScriptState>>, sim: Res<SimState>, screen: Res<DialogueScreen>, mut menu: ResMut<DialogueMenu>) {
+pub(crate) fn draw(script: Option<Res<ScriptState>>, sim: Res<SimState>, screen: Res<DialogueScreen>, mut menu: ResMut<DialogueMenu>) {
     let v = script.as_ref().and_then(|s| s.rt.as_ref()).and_then(|rt| view(&rt.game, &sim));
     if menu.view != v {
         menu.view = v;
@@ -1064,18 +1210,129 @@ fn draw(script: Option<Res<ScriptState>>, sim: Res<SimState>, screen: Res<Dialog
 }
 
 #[cfg(test)]
+pub(crate) fn install_classic_input_fixture(app: &mut App) {
+    app.init_resource::<DialogueScreen>()
+        .init_resource::<ViewInput>()
+        .init_resource::<Paused>()
+        .init_resource::<crate::pause::PlayClock>()
+        .add_systems(Update, input.in_set(PlaySet::Scripts))
+        .add_systems(Update, draw.in_set(PlaySet::Ui).before(crate::dialogue_menu::DrawMenu));
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #7322: a conversation worked by a controller, frame by frame, as `input` reads it:
+    /// pad A as Enter on its way down (`crate::pad::menu_keys`), Activate as the resolver
+    /// gives it (`crate::pad::resolver`), and [`confirm_of`]. A confirm while a line is said
+    /// skips it and the replies come up; a confirm on the replies chooses.
+    struct PadTalk {
+        bindings: crate::bindings::Bindings,
+        resolver: crate::pad::resolver::PadResolver,
+        /// A down last frame.
+        was: bool,
+        /// The replies are up (the line was skipped).
+        choosing: bool,
+        chosen: usize,
+        /// Whether Activate is left to Enter ([`activate_is_enter`]); off: as before the fix.
+        fixed: bool,
+    }
+
+    impl PadTalk {
+        fn new(fixed: bool) -> PadTalk {
+            use crate::pad::binding::PadBinding;
+            use crate::pad::PadInput;
+            let mut bindings = crate::bindings::Bindings::game_defaults();
+            bindings.device = crate::bindings::InputDevice::Controller;
+            bindings.set_pad_binding(Control::Activate, Some(PadBinding::Press(PadInput::Button(GamepadButton::South))));
+            bindings.set_pad_binding(Control::Grab, Some(PadBinding::Hold(GamepadButton::South)));
+            PadTalk { bindings, resolver: Default::default(), was: false, choosing: false, chosen: 0, fixed }
+        }
+
+        /// One frame with A down or up.
+        fn frame(&mut self, a: bool) {
+            use crate::pad::resolver::{ButtonNow, Timing};
+            let now = ButtonNow { pressed: a, just_pressed: a && !self.was, just_released: !a && self.was };
+            self.was = a;
+            let binds = self.bindings.pad_bindings();
+            self.resolver.step(&binds, Timing::default(), |b| if b == GamepadButton::South { now } else { ButtonNow::default() }, 1.0 / 60.0);
+            let at = crate::pad::MenuAt { code: Some(fnv_game::game::menus::DIALOGUE), tab: 0 };
+            let enter = now.just_pressed && crate::pad::menu_key_at(GamepadButton::South, at) == Some(KeyCode::Enter);
+            let activate = self.resolver.get(Control::Activate).map_or(now.just_pressed, |v| v.just_pressed());
+            let on_enter = self.fixed && activate_is_enter(&self.bindings);
+            if confirm_of(enter, on_enter, activate, false) {
+                if self.choosing {
+                    self.chosen += 1;
+                } else {
+                    self.choosing = true;
+                }
+            }
+        }
+
+        fn press(&mut self, held: usize, after: usize) {
+            for _ in 0..held {
+                self.frame(true);
+            }
+            for _ in 0..after {
+                self.frame(false);
+            }
+        }
+    }
+
+    #[test]
+    fn one_pad_a_press_that_skips_a_line_chooses_no_reply() {
+        // As reported: Activate=A and Grab=Hold A. Before the fix the press skipped (Enter)
+        // and its release chose (the resolver's Activate).
+        let mut before = PadTalk::new(false);
+        before.press(6, 4);
+        assert!(before.choosing && before.chosen == 1, "the reported double reading: skip and choose");
+
+        let mut t = PadTalk::new(true);
+        assert!(activate_is_enter(&t.bindings));
+        t.press(6, 4);
+        assert!(t.choosing, "the press skipped the line");
+        assert_eq!(t.chosen, 0, "and chose no reply");
+        // A later, separate press chooses.
+        t.press(6, 4);
+        assert_eq!(t.chosen, 1, "a second press chooses");
+        // Held past the Hold time (Grab's hold): still one press, one choice.
+        t.press(40, 4);
+        assert_eq!(t.chosen, 2, "a long press is one choice too");
+    }
+
+    #[test]
+    fn activate_is_read_as_before_off_the_controllers_enter() {
+        use crate::pad::binding::PadBinding;
+        use crate::pad::PadInput;
+        let mut b = crate::bindings::Bindings::game_defaults();
+        b.set_pad_binding(Control::Activate, Some(PadBinding::Press(PadInput::Button(GamepadButton::South))));
+        // Keyboard and mouse: Activate as ever.
+        b.device = crate::bindings::InputDevice::KeyboardMouse;
+        assert!(!activate_is_enter(&b));
+        assert!(confirm_of(false, false, true, false), "E confirms");
+        // A controller with Activate on another button: Activate confirms.
+        b.device = crate::bindings::InputDevice::Controller;
+        b.set_pad_binding(Control::Activate, Some(PadBinding::Press(PadInput::Button(GamepadButton::West))));
+        assert!(!activate_is_enter(&b));
+        // On A: Enter's, and E with Keys With Pad still confirms.
+        b.set_pad_binding(Control::Activate, Some(PadBinding::Press(PadInput::Button(GamepadButton::South))));
+        assert!(activate_is_enter(&b));
+        assert!(!confirm_of(false, true, true, false) && confirm_of(false, true, false, true) && confirm_of(true, true, false, false));
+    }
 
     #[test]
     fn tab_leaves_a_topic_list_without_goodbye() {
         let tab = Act::Leave { force: false };
-        // A Goodbye choice offered: Tab picks it, at the top level or not.
+        // A Goodbye choice that only leaves: Tab picks it, at the top level or not.
         assert_eq!(resolve(tab, Some(2), true), Act::Choose(2));
         assert_eq!(resolve(tab, Some(0), false), Act::Choose(0));
-        // #1595: Julie Farkas's top level offers none; Tab still leaves it.
+        // #1595: Julie Farkas's top level offers none; Tab still leaves it. #6090: a
+        // companion's top level, whose Goodbyes all give orders: left, none run.
         assert_eq!(resolve(tab, None, true), Act::LeaveTopicList);
-        // A line's own choices without one: a forced conversation, Tab is refused...
+        // A line's own choices with no Goodbye that only leaves (none, or each does
+        // something: #7006, Doc Mitchell's last choices, all leading to the farewell that
+        // opens his door): a forced conversation, Tab is refused and nothing is cut...
         assert_eq!(resolve(tab, None, false), tab);
         // ...unless forced (the aids), which break off.
         assert_eq!(resolve(Act::Leave { force: true }, None, false), Act::BreakOff);
@@ -1104,7 +1361,7 @@ mod tests {
                 TalkScript { at: 3.0, after: None, who: Some("SunnyREF".into()), steps: vec![] },
             ]
         );
-        assert_eq!(parse_talks("1:*=Break|skip").unwrap()[0].steps, vec![Step::Break, Step::Skip]);
+        assert_eq!(parse_talks("1:*=Break|skip|tab").unwrap()[0].steps, vec![Step::Break, Step::Skip, Step::Tab]);
         // The debug switch is off unless it is given a value that is not a "no".
         assert!(!debug_switch(None));
         for off in ["", "0", "off", "FALSE", " no "] {
@@ -1121,7 +1378,7 @@ mod tests {
     }
 
     fn offer(topic: u32, edid: &str, text: &str, goodbye: bool) -> Offer {
-        Offer { topic: FormId(topic), edid: Some(edid.into()), text: text.into(), goodbye }
+        Offer { topic: FormId(topic), edid: Some(edid.into()), text: text.into(), goodbye, only_leaves: goodbye }
     }
 
     #[test]
@@ -1152,21 +1409,21 @@ mod tests {
 
     #[test]
     fn acting_notes_in_braces_are_not_shown() {
-        assert_eq!(shown_text("{questioning}You know how to play Caravan?"), "You know how to play Caravan?");
-        assert_eq!(shown_text("{Sadly - her dog died}Okay. Well... good luck to you."), "Okay. Well... good luck to you.");
+        assert_eq!(shown_text("{curious}Seen any geckos lately?"), "Seen any geckos lately?");
+        assert_eq!(shown_text("{Tired - long walk}Right. See you around."), "Right. See you around.");
         // In the middle and at the end; the spaces around a note close up.
-        assert_eq!(shown_text("Look alive, {beat} guys. {Stern}"), "Look alive, guys.");
-        assert_eq!(shown_text("[FAILED] {Angered, cutting the player off}Enough."), "[FAILED] Enough.");
+        assert_eq!(shown_text("Keep moving, {pause} folks. {Firm}"), "Keep moving, folks.");
+        assert_eq!(shown_text("[FAILED] {Annoyed, interrupting}No."), "[FAILED] No.");
         // A note closed by a parenthesis, a stray brace, a note never closed.
-        assert_eq!(shown_text("{Angered}What are you doing standing around, whelp? {KAI-zar)Caesar awaits!"), "What are you doing standing around, whelp? Caesar awaits!");
-        assert_eq!(shown_text("{thrilled}}It is? It will?"), "It is? It will?");
+        assert_eq!(shown_text("{Gruff}Where's the shipment, pal? {SHIP-ment)Bring it here!"), "Where's the shipment, pal? Bring it here!");
+        assert_eq!(shown_text("{pleased}}Really? Truly?"), "Really? Truly?");
         assert_eq!(shown_text("Wait {unfinished"), "Wait");
         // Square brackets stay; text without notes is unchanged but for its ends.
-        assert_eq!(shown_text("[You hear static.]"), "[You hear static.]");
-        assert_eq!(shown_text("  Howdy.  "), "Howdy.");
-        assert_eq!(shown_text("{Laughs}"), "");
+        assert_eq!(shown_text("[A radio hums.]"), "[A radio hums.]");
+        assert_eq!(shown_text("  Hello there.  "), "Hello there.");
+        assert_eq!(shown_text("{Coughs}"), "");
         // A choice's row reads without its note too.
-        assert_eq!(row_label("{lie} I'm with the NCR.", "TopicLie", None), "I'm with the NCR.");
+        assert_eq!(row_label("{lie} I sell brooms.", "TopicLie", None), "I sell brooms.");
     }
 
     fn list(lines: u32, topics: &[u32]) -> ListId {
@@ -1211,9 +1468,67 @@ mod tests {
         assert_eq!(challenge_tag("Speech", Some(40.0), Some(37.0)), "[Speech 37/40]");
         assert_eq!(challenge_tag("Speech", Some(40.0), None), "[Speech 40]");
         assert_eq!(challenge_tag("Terrifying Presence", None, None), "[Terrifying Presence]");
+        assert_eq!(speech_challenge_tag("Speech", 0.0), "[Speech 0%]");
+        assert_eq!(speech_challenge_tag("Speech", 0.424), "[Speech 42%]");
+        assert_eq!(speech_challenge_tag("Speech", 0.426), "[Speech 43%]");
+        assert_eq!(speech_challenge_tag("Speech", 1.0), "[Speech 100%]");
+        assert_eq!(speech_challenge_tag("Speech", 1.5), "[Speech 100%]");
+        assert_eq!(speech_challenge_tag("Speech", -0.2), "[Speech 0%]");
         assert_eq!(row_label(" Goodbye. ", "GOODBYE", None), "Goodbye.");
         assert_eq!(row_label("Trust me", "TopicSkill", Some("[Speech 40]".into())), "[Speech 40]  Trust me");
+        assert_eq!(row_label("Tell me where he is.", "MegMoriarty", Some("[Speech 35%]".into())), "[Speech 35%]  Tell me where he is.");
         // A topic without a name still shows something to pick.
         assert_eq!(row_label("", "TopicNameless", None), "(TopicNameless)");
+    }
+
+    #[test]
+    fn speech_challenge_choice_tag_uses_percentage_and_respects_no_skill_tags() {
+        let lo = fnv_esm::LoadOrder::new(&[]).unwrap();
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schemas");
+        let schema = fnv_esm::Schema::load_dir(root.join("fnv")).unwrap();
+        let functions = root.join("script/functions.json");
+        let json: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&functions).unwrap()).unwrap();
+        let forms = fnv_sim::FormStore::build(&lo, &schema);
+        let refs = fnv_sim::RefTable::build(&lo, &schema);
+        let mut data = GameData::build(&lo, &schema, fnv_script::FunctionTable::load(&functions).unwrap(), &json, &refs);
+        data.actor_value_infos.insert(
+            FormId(0x0000_04BB),
+            fnv_game::data::ActorValueInfo { name: "Speech".into(), short_name: "Speech".into(), ..Default::default() },
+        );
+        let fo3_with_avif = Challenge { form: FormId(0x0000_04BB), difficulty: Some(3), chance: Some(0.45), needed: None, have: None, skill: Some(43) };
+        let fo3_missing_avif = Challenge { form: FormId(0), difficulty: Some(4), chance: Some(0.14175), needed: None, have: None, skill: Some(43) };
+        let nv_check = Challenge { form: FormId(0x0000_04BB), difficulty: None, chance: None, needed: Some(50.0), have: Some(35.0), skill: Some(43) };
+        assert_eq!(tag_of_data(&data, &fo3_with_avif), "[Speech 45%]");
+        assert_eq!(tag_of_data(&data, &fo3_missing_avif), "[Speech 14%]");
+        assert_eq!(tag_of_data(&data, &nv_check), "[Speech 35/50]");
+
+        // Full view_named path: percentage tag shown with short = false, hidden under no_skill_tags,
+        // while a New Vegas check under threshold stays short = true.
+        let world = fnv_sim::World::new(&forms, &refs, fnv_sim::SimConfig::default());
+        let mut g = Game::new(&data, world, fnv_game::game::GameConfig::default());
+        g.dialogue = Some(fnv_game::dialogue::Conversation {
+            actor: FormId(0x10),
+            through: None,
+            line: None,
+            choices: vec![
+                Choice { topic: FormId(0x20), info: FormId(0x21), chars: 7, prompt: false, goodbye: false, darkened: false, challenge: Some(fo3_with_avif), dumb: false },
+                Choice { topic: FormId(0x22), info: FormId(0x23), chars: 7, prompt: false, goodbye: false, darkened: false, challenge: Some(nv_check), dumb: false },
+            ],
+            topic_list: true,
+            lines: 1,
+            then: None,
+            ending: false,
+        });
+        let shown = view_named(&g, "Moriarty".into()).unwrap();
+        assert_eq!(shown.choices.len(), 2);
+        assert!(shown.choices[0].label.starts_with("[Speech 45%]  "), "{}", shown.choices[0].label);
+        assert!(!shown.choices[0].short);
+        assert!(shown.choices[1].label.starts_with("[Speech 35/50]  "), "{}", shown.choices[1].label);
+        assert!(shown.choices[1].short);
+
+        g.tweaks.no_skill_tags = true;
+        let hidden = view_named(&g, "Moriarty".into()).unwrap();
+        assert!(!hidden.choices[0].label.contains("[Speech"));
+        assert!(!hidden.choices[1].label.contains("[Speech"));
     }
 }

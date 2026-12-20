@@ -6,24 +6,37 @@ use fnv_script::vm::{ArrayKind, XKey, XVal};
 use fnv_sim::FormId;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+
 /// xNVSE's outer list contains one path array per current objective target; each
 /// path ends with the target (GECK wiki GetCurrentQuestObjectiveTeleportLinks).
 /// SUP's Alt interface instead returns the first visible marker of each path.
+///
+/// The targets share one search of the door graph from the player's place
+/// ([`crate::quest_targets::DoorWays`]), with the same paths as one search per target
+/// gives. The ways found are kept until something they depend on changes
+/// ([`crate::quest_targets::DoorRoutes`]): HUD scripts ask on every frame. The quest's state is read in place instead of copied [observed:
+/// 2026-12-12, the script profiler, 244 plugins: about 540 µs a call on average, up to
+/// 31 ms; hypothesis: the 31 ms is the first call, which builds the door graph from
+/// every placed reference once].
 pub(crate) fn objective_teleport_links(g: &mut Game, flat: bool) -> XVal {
     use crate::quest_targets::{DoorGraph, Place};
     let mut paths = Vec::new();
     if let Some(quest) = g.ui.active_quest {
-        let current = g.quest_state(quest).objectives.iter()
-            .find(|(_, o)| o.displayed && !o.completed).map(|(&i, _)| i);
+        let current = g.quests.get(&quest).and_then(|s| s.objectives.iter()
+            .find(|(_, o)| o.displayed && !o.completed).map(|(&i, _)| i));
         let here = g.cell_of(FormId::PLAYER_REF).map(|c| Place::of_cell(g.world.placed, c));
         if let (Some(current), Some(here)) = (current, here) {
             let targets = g.check_quest_targets(quest);
-            g.other.objective_doors.get_or_insert_with(|| DoorGraph::build(g.world.placed));
-            let graph = g.other.objective_doors.as_ref().expect("initialized above");
-            for target in targets.into_iter().filter(|t| t.objective == current && t.shown) {
-                let Some(there) = g.cell_of(target.target).map(|c| Place::of_cell(g.world.placed, c)) else { continue; };
-                let Some(mut path) = graph.path(&g.world, here, there, target.ignores_locks) else { continue; };
-                path.push(target.target);
+            let destroyed = g.destroyed_refs();
+            let wanted: Vec<(FormId, Place, bool)> = targets.into_iter().filter(|t| t.objective == current && t.shown)
+                .filter_map(|t| Some((t.target, Place::of_cell(g.world.placed, g.cell_of(t.target)?), t.ignores_locks)))
+                .collect();
+            let other = &mut g.other;
+            let graph = &*other.objective_doors.get_or_insert_with(|| DoorGraph::build(g.world.placed));
+            for (target, there, ignores_locks) in wanted {
+                let Some(way) = other.objective_routes.path(graph, &g.world, &destroyed, here, there, ignores_locks) else { continue; };
+                let mut path = way.to_vec();
+                path.push(target);
                 paths.push(path);
             }
         }
@@ -45,14 +58,27 @@ pub(crate) fn objective_teleport_links(g: &mut Game, flat: bool) -> XVal {
 /// "changes are NOT savebaked" [documented]; the rest [hypothesis]).
 #[derive(Debug, Default)]
 pub struct OtherState {
+    pub drivables: crate::drivables::DrivablesState,
+    pub ccc: crate::nvse_jip_ccc::CccState,
     /// Bounded SetMaxAniso request; last call wins until the renderer consumes it. Not saved.
     pub(crate) texture_filter_level: Option<u16>,
+    /// Reload/jam transitions captured at `Game::set_anim_state` for Code Mods 0.2 Phase 2B. Not saved.
+    pub(crate) codemod_reload_events: Vec<(FormId, FormId, bool)>,
     /// The immutable placed-door graph, built lazily; run-time lock state is read
     /// for every route. Not persisted or rebuilt on each minimap callback.
     pub objective_doors: Option<crate::quest_targets::DoorGraph>,
+    /// The ways found through it, as long as they hold. Not saved.
+    pub(crate) objective_routes: crate::quest_targets::DoorRoutes,
+    /// Last objective index returned by GetCurrentObjective (0 initially, retained after
+    /// completion or ClearActiveQuest until another active quest has an open objective)
+    /// [observed: 2026-11-25, FNV 1.4.0.525 + JIP LN 57.30, w6d9p2_05_getcurrentobjective_details].
+    pub last_current_objective: i32,
     /// The plugin and the script whose code made the extender call now running
     /// (`Exec::ext_call`); "" and `None` for the console, a query or a runtime script.
     pub plugin: String,
+    /// Whether the currently executing unit is a runtime caller with no load-order plugin
+    /// of its own (`crate::game::is_runtime_caller`).
+    pub(crate) runtime_caller: bool,
     pub script: Option<FormId>,
     /// DisablePlayerControlsAlt's locks, by the plugin that set them [documented: "stored
     /// on a per-mod basis"], in the order of `Player::controls_disabled`.
@@ -78,11 +104,20 @@ pub struct OtherState {
     pub echo: bool,
     /// SetPlayerCurrentAmmoRounds, for the engine's combat to take.
     pub set_magazine: Option<u32>,
+    /// One-shot `EndVATScam` exit request for the engine (`Game::take_end_vats_cam_request`).
+    pub end_vats_cam_requested: bool,
     /// AddPackageAt's, RemovePackageAt's and RemoveAllPackages' package lists, by actor
     /// base form (`Game::package_list`).
     pub package_lists: HashMap<FormId, Vec<FormId>>,
     /// SetFlagsLow/High's record flags.
-    pub flags: HashMap<FormId, u32>,
+    flags: HashMap<FormId, u32>,
+    /// Explicit `SetPersistent` session overrides (separate from `flags` so unrelated
+    /// `SetReferenceFlag` / `SetFlagsLow` writes do not clear persistent-group refs whose
+    /// static record lacks bit `0x400`) [design]. Not saved, like `flags`: a load reads
+    /// the authored persistence again [observed: o46e2_setpersistent_reload_7902].
+    pub persistent_overrides: HashMap<FormId, bool>,
+    /// SetActorBaseFlagsLow/High's 32-bit ACBS flags, by actor base form.
+    pub acbs_flags: HashMap<FormId, u32>,
     /// Con_SCOF's file name (nothing is written).
     pub scof: Option<String>,
     /// AddAnimation's and DelAnimation's lists, by actor base.
@@ -93,16 +128,15 @@ pub struct OtherState {
     pub lev_actors: HashMap<FormId, crate::nvse_leveled::LevList>,
     /// Generic*Form's changed lists, by (list code, form) (`Game::generic_list`).
     pub generic: HashMap<(i64, FormId), Vec<FormId>>,
-    /// SetOwningFactionRequiredRank's ranks, by reference (over the record's XRNK).
+    /// SetOwningFactionRequiredRank's ranks, by reference (over the record's XRNK), read
+    /// through `Game::owner_rank` / `Game::ownership_in` and carried across same-run loads
+    /// in `Game::Session`.
     pub owner_ranks: HashMap<FormId, i32>,
-    /// SetZoneMinLevel's and SetZoneOwner's changes, by encounter zone (`nvse_anh`).
+    /// SetZoneOwner's and session SetZoneFlag bit-1 changes, by encounter zone (`nvse_anh`).
+    /// Carried across same-run loads in `Game::Session`.
     pub zone_changes: HashMap<FormId, crate::nvse_anh::ZoneChange>,
     /// SetShowOffDebugMode's switch (nothing more is printed).
     pub showoff_debug: bool,
-    /// SetRefEncounterZone's and SetCellEncounterZone's zones (None: removed), by
-    /// reference and by cell (`nvse_jg2`).
-    pub ref_zones: HashMap<FormId, Option<FormId>>,
-    pub cell_zones: HashMap<FormId, Option<FormId>>,
     /// LandTextureAddGrass's and LandTextureRemoveGrass's grass lists (`nvse_jip5`).
     pub ltex_grasses: HashMap<FormId, Vec<FormId>>,
     /// Lutana batch 1's record changes (`nvse_lutana`).
@@ -236,9 +270,42 @@ impl<'a> Game<'a> {
     /// - a reference made at run time reads 0x108 (PlaceAtMe'd creature 264), with 0x400
     ///   for an NPC (1288).
     fn record_flags(&self, f: FormId) -> u32 {
-        if let Some(&v) = self.other.flags.get(&f) {
-            return v;
+        let flags = self.other.flags.get(&f).copied().unwrap_or_else(|| self.base_record_flags(f));
+        // A live (session) persistence override is authoritative for this bit.
+        let bit = fnv_sim::refs::FLAG_PERSISTENT;
+        match self.other.persistent_overrides.get(&f) {
+            Some(true) => flags | bit,
+            Some(false) => flags & !bit,
+            None => flags,
         }
+    }
+
+    fn store_record_flags(&mut self, f: FormId, flags: u32, writes_persistence: bool) {
+        if self.is_inactive_inventory_handle(f) {
+            return;
+        }
+        if writes_persistence && (f == FormId::PLAYER_REF
+            || self.world.placed.get(f).is_some()
+            || (f.is_dynamic() && self.world.peek(f).is_some())
+            || self.temp_item(f).is_some())
+        {
+            self.other.persistent_overrides.insert(f, flags & fnv_sim::refs::FLAG_PERSISTENT != 0);
+        }
+        self.other.flags.insert(f, flags);
+    }
+
+    pub(crate) fn clear_reference_flag_overrides(&mut self, reference: FormId) {
+        self.other.persistent_overrides.remove(&reference);
+        self.other.flags.remove(&reference);
+    }
+
+    pub(crate) fn set_record_flag_bits(&mut self, f: FormId, mask: u32, on: bool) {
+        let flags = self.record_flags(f);
+        let next = if on { flags | mask } else { flags & !mask };
+        self.store_record_flags(f, next, mask & fnv_sim::refs::FLAG_PERSISTENT != 0);
+    }
+
+    fn base_record_flags(&self, f: FormId) -> u32 {
         if f == FormId::PLAYER_REF {
             return 0x408;
         }
@@ -256,17 +323,80 @@ impl<'a> Game<'a> {
     /// A base form's script, RemoveScript's and SetScript's changes first.
     pub fn base_script(&self, base: FormId) -> Option<FormId> {
         match self.other.scripts.get(&base) {
-            Some(s) => *s,
+            Some(s) => (*s).filter(|&id| self.data.enabled_script(id).is_some()),
             None => self.data.script_of_base(base),
         }
     }
 }
 
+/// The start of the Alt lock keys NVForever's own mini-games in the world hold the
+/// player's controls under (the drinking contest's `nvforever:drink_contest`): no
+/// plugin's name starts so [design]. Such a lock is not a story scene
+/// ([`Game::story_locks`]); it holds the corner and quest notices while it lasts (nvf-play
+/// `corner_messages::in_world_game`).
+pub const ENGINE_GAME_LOCK_PREFIX: &str = "nvforever:";
+
 impl Game<'_> {
-    /// The control groups locked now: DisablePlayerControls' and every plugin's
-    /// DisablePlayerControlsAlt's (the engine reads this).
+    /// The groups held by a story script's DisablePlayerControls ([`Game::story_locked`])
+    /// and any plugin's Alt lock: what a co-op host's scene holds its guests with [design:
+    /// only story scenes]. A lock from the script of something the host
+    /// uses (a companion's repair message boxes, an activator, a terminal) is the host's
+    /// alone.
+    /// NVForever's own in-world mini-games' locks ([`ENGINE_GAME_LOCK_PREFIX`], the
+    /// drinking contest's) are each game's own, not a scene: every player at the table
+    /// holds its own controls, so a guest is not put on the host's spot.
+    pub fn story_locks(&self) -> [bool; 7] {
+        let mut out = [false; 7];
+        for ((o, d), s) in out.iter_mut().zip(self.player.controls_disabled).zip(self.story_locked) {
+            *o = d && s;
+        }
+        for (_, locks) in self.other.alt_locks.iter().filter(|(k, _)| !k.starts_with(ENGINE_GAME_LOCK_PREFIX)) {
+            for (o, l) in out.iter_mut().zip(locks) {
+                *o |= l;
+            }
+        }
+        out
+    }
+
+    /// Whether the script calling with `ctx` tells a story: a quest's script or stage
+    /// result, a dialogue result (each runs for a quest), or the script of a trigger
+    /// volume (a placed reference whose script has a trigger block: the level designers'
+    /// story triggers). An object script on anything else (an activator, a companion, a
+    /// terminal) is the player's own business there.
+    pub fn is_story_caller(&self, ctx: &crate::functions::Ctx) -> bool {
+        if ctx.quest.is_some() {
+            return true;
+        }
+        let Some(r) = ctx.self_ref else { return false };
+        let Some(base) = self.world.placed.get(r).map(|p| p.base) else { return false };
+        let Some(unit) = self.data.script_of_base(base).and_then(|s| self.data.script(s)) else { return false };
+        [crate::game::event::ON_TRIGGER_ENTER, crate::game::event::ON_TRIGGER, crate::game::event::ON_TRIGGER_LEAVE].iter().any(|&b| unit.has_block(b))
+    }
+
+    /// [`Game::controls_locked`] without NVForever's own in-world mini-games' locks
+    /// ([`ENGINE_GAME_LOCK_PREFIX`]): what a co-op scene holds this player with. At a
+    /// drinking contest's table the other drinkers' bodies stay drawn.
+    pub fn scene_locks(&self) -> [bool; 7] {
+        let mut out = self.player.controls_disabled;
+        for (o, l) in out.iter_mut().zip(self.coop_host_locks) {
+            *o |= l;
+        }
+        for (_, locks) in self.other.alt_locks.iter().filter(|(k, _)| !k.starts_with(ENGINE_GAME_LOCK_PREFIX)) {
+            for (o, l) in out.iter_mut().zip(locks) {
+                *o |= l;
+            }
+        }
+        out
+    }
+
+    /// The control groups locked now: DisablePlayerControls', every plugin's
+    /// DisablePlayerControlsAlt's and, on a co-op guest, the host's scene's
+    /// ([`Game::coop_host_locks`]) (the engine reads this).
     pub fn controls_locked(&self) -> [bool; 7] {
         let mut out = self.player.controls_disabled;
+        for (o, l) in out.iter_mut().zip(self.coop_host_locks) {
+            *o |= l;
+        }
         for locks in self.other.alt_locks.values() {
             for (o, l) in out.iter_mut().zip(locks) {
                 *o |= l;
@@ -330,11 +460,16 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
                         && d.band == crate::detection::Band::Detected)))
         }
         // Four-character record signature, separate from GetObjectType's numeric
-        // result (docs/spec-notes/form-type-source-call.md).
+        // result (docs/spec-notes/form-type-source-call.md). Strictly ASCII
+        // case-sensitive and requires an actual reference (placed, spawned, player,
+        // or temporary inventory ref), rejecting direct base forms with 0 [observed:
+        // w4g_01_getisformtype_case].
         "getisformtype" => {
             let wanted = match args.first() { Some(XVal::Str(s)) => s.as_bytes(), _ => &[] };
-            let actual = subject.and_then(|reference| g.data.sig(base(g, reference)));
-            yes(wanted.len() == 4 && actual.is_some_and(|signature| signature.eq_ignore_ascii_case(wanted)))
+            let actual = subject
+                .and_then(|reference| crate::functions::base_of(g, reference).filter(|&b| b != reference))
+                .and_then(|base_form| g.data.sig(base_form));
+            yes(wanted.len() == 4 && actual.is_some_and(|signature| signature.as_slice() == wanted))
         }
         // [documented: AddItemOwnership; AddItemHealthPercentOwner] `item count [health
         // 0–1] owner rank`: the items come owned (the rank is not kept [hypothesis]), at
@@ -354,17 +489,30 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
             }
             zero
         }
-        // [documented: AddSpellNS] AddSpell without its message.
+        // [documented: AddSpellNS] AddSpell without its message. The catalogue lists a
+        // void return, but it reads as AddSpell does: 1 when newly added, 0 when the actor
+        // had it or the form is no SPEL [observed: #4615,
+        // `w6d12_01_addspell_addspellns_removespell_returns_and_pools`, `ns(1,0,is=1,r=1)`;
+        // docs/spec-notes/aid-items.md].
         "addspellns" => {
             let (Some(a), Some(s)) = (subject, form(args, 0)) else { return Some(Ok(zero)) };
-            if let Err(e) = crate::functions::console::call_words(g, Some(a), "AddSpell", &[format!("{:08X}", s.0)], "AddSpellNS") {
-                return Some(Err(e));
+            if g.data.sig(g.unclone(s)) != Some(*b"SPEL") {
+                return Some(Ok(zero));
             }
+            match crate::functions::console::call_words(g, Some(a), "AddSpell", &[format!("{:08X}", s.0)], "AddSpellNS") {
+                Ok(called) => match called.value {
+                    fnv_script::vm::Value::Num(x) => XVal::Num(x),
+                    _ => zero,
+                },
+                Err(e) => return Some(Err(e)),
+            }
+        }
+        // [documented: EndVATScam] exits VATS mode and queues a one-shot camera/mode exit
+        // request for the engine (`Game::end_vats_cam`, `Game::take_end_vats_cam_request`).
+        "endvatscam" => {
+            g.end_vats_cam();
             zero
         }
-        // [documented: EndVATScam] leaves VATS [hypothesis: NVForever has no VATS camera
-        // yet; nothing to end].
-        "endvatscam" => zero,
         // [documented: ForEachInList] the UDF runs once per form of the list, in order.
         "foreachinlist" => {
             let (Some(l), Some(f)) = (form(args, 0), args.get(1).cloned()) else { return Some(Ok(zero)) };
@@ -410,12 +558,20 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
             });
             XVal::Ref(hit.and_then(|h| h.form).unwrap_or(0))
         }
-        // [documented: GetCurrentObjective] the active quest's first objective shown and
-        // not done [hypothesis: which objective counts as current], else -1 [hypothesis].
+        // [documented: GetCurrentObjective] the active quest's open displayed objective
+        // [hypothesis: lowest-index tie-break when multiple objectives are displayed, since
+        // w6d9p2_05 displayed 30 then 10 where 10 is both lowest and most-recently-displayed];
+        // 0 before any active objective and retains the last active objective index after all
+        // objectives complete or ClearActiveQuest [observed: 2026-11-25, FNV 1.4.0.525 +
+        // JIP LN 57.30, w6d9p2_05_getcurrentobjective_details:
+        // orig=00000000,co0=0|coF=10,coS=10|d30=10,all=10,clr=10].
         "getcurrentobjective" => {
-            let q = g.ui.active_quest.unwrap_or(FormId(0));
-            let st = g.quest_state(q);
-            XVal::Num(st.objectives.iter().find(|(_, o)| o.displayed && !o.completed).map_or(-1.0, |(&i, _)| f64::from(i)))
+            let cur = g
+                .ui
+                .active_quest
+                .and_then(|q| g.quest_state(q).objectives.iter().find(|(_, o)| o.displayed && !o.completed).map(|(&i, _)| i))
+                .unwrap_or(g.other.last_current_objective);
+            XVal::Num(f64::from(cur))
         }
         // [documented: GetDefaultForms; GetNthDefaultForm; SetNthDefaultForm] the DOBJ
         // list [hypothesis: the game's own systems keep reading the record's].
@@ -461,7 +617,7 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
             let at = usize::from(name == "getnthexplicitref");
             let s = form(args, at).map(|f| if g.data.sig(f) == Some(*b"SCPT") { f } else { g.data.script_of_base(base(g, f)).unwrap_or(f) }).or(g.other.script);
             let refs: Vec<u32> = s
-                .and_then(|s| g.data.script(s))
+                .and_then(|s| g.data.enabled_script(s))
                 .map(|c| c.unit.refs.iter().map(|r| if let fnv_script::unit::RefSlot::Form(f) = r { *f } else { 0 }).collect())
                 .unwrap_or_default();
             if at == 0 {
@@ -503,7 +659,7 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
             let s = if g.data.sig(f) == Some(*b"SCPT") { Some(f) } else { g.data.script_of_base(base(g, f)) };
             let event = args.get(2).map(|_| num(args, 2, -1.0));
             let found = op >= 0.0
-                && s.and_then(|s| g.data.script(s)).is_some_and(|c| {
+                && s.and_then(|s| g.data.enabled_script(s)).is_some_and(|c| {
                     c.program.blocks.iter().filter(|b| event.is_none_or(|e| f64::from(b.event) == e)).any(|b| serde_json::to_value(b).is_ok_and(|v| calls_opcode(&v, op as u64)))
                 });
             yes(found)
@@ -516,7 +672,9 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
             let new = if set { form(args, 0) } else { None };
             let b = form(args, usize::from(set)).or(subject).map(|f| base(g, f)).unwrap_or(FormId(0));
             if g.world.has_placed_temporary_base(b) {
-                return Some(Err("script changes after temporary scene placement are not supported yet".into()));
+                let error = format!("{name}: script changes on {b} after temporary scene placement are not supported yet");
+                tracing::warn!("{error}");
+                return Some(Err(error));
             }
             let before = g.base_script(b);
             if before.is_some() || set {
@@ -544,7 +702,7 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
         // equipping does not].
         "setispowerarmor" => {
             let f = form(args, 1).or(subject).map(|f| base(g, f)).unwrap_or(FormId(0));
-            g.other.power_armor.insert(f, num(args, 0, 0.0) != 0.0);
+            g.set_armo_power_armor(f, num(args, 0, 0.0) != 0.0);
             zero
         }
         // Formatted by the VM (`Vm::host_function`), then here.
@@ -555,9 +713,6 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
             }
             zero
         }
-        // [documented: Sv_Set; observed: nvse-fifth, `Sv_Set "n=%g" 3 sText` leaves the
-        // string empty] it does nothing [hypothesis: the function is left over].
-        "sv_set" => zero,
         // [documented: GetSoldItemInvRef; observed: outside an OnSell 00000000; OnSell is
         // not sent yet].
         "getsolditeminvref" => XVal::Ref(0),
@@ -589,7 +744,7 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
             let disable = name.starts_with("disable");
             let dflt = if disable { [true, true, true, true, false, false, false] } else { [true; 7] };
             let which = alt_groups(ex, args, dflt, dflt);
-            let key = g.other.plugin.clone();
+            let key = alt_lock_owner(&g.other.plugin, g.other.runtime_caller).to_owned();
             let locks = g.other.alt_locks.entry(key.clone()).or_default();
             for (l, w) in locks.iter_mut().zip(which) {
                 if w {
@@ -605,9 +760,10 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
         "getplayercontrolsdisabledalt" | "getplayercontrolsdisabledaltex" | "gpcdex" => {
             let how = num(args, 0, 0.0) as i64;
             let which = alt_groups(name.ends_with("ex"), args.get(1..).unwrap_or(&[]), [true; 7], [false; 7]);
+            let owner = alt_lock_owner(&g.other.plugin, g.other.runtime_caller);
             let mut locked = [false; 7];
             for (p, l) in &g.other.alt_locks {
-                if how >= 1 || *p == g.other.plugin {
+                if how >= 1 || p == owner {
                     for (o, x) in locked.iter_mut().zip(l) {
                         *o |= x;
                     }
@@ -672,9 +828,14 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
             let out = match name {
                 "addpackageat" => {
                     let Some(p) = form(args, 0) else { return Some(Ok(zero)) };
-                    // -1 appends and gives the index of the last package before it; an
-                    // index past the end gives -1 and adds nothing [observed: nvse-seventh,
-                    // Doc's 10 packages: -1 gave 9, 99 gave -1, 0 gave 0].
+                    // Non-PACK forms return 0 without mutating the list, and -1 append on
+                    // an empty list returns 0 (not -1), while on a non-empty list of n it
+                    // returns n - 1 [observed: 2026-11-25, FNV 1.4.0.525 + JIP LN 57.30,
+                    // w6d8p2_03_package_list_add_remove_doc: add0=0 cnt1=10 addEnd=9
+                    // cnt2=11 addHi=-1 addBad=0 cntBad=11 emp=0 addEmp=0 cntAE=1].
+                    if g.data.sig(p) != Some(*b"PACK") {
+                        return Some(Ok(zero));
+                    }
                     let i = num(args, 1, -1.0) as i64;
                     let n = list.len();
                     match usize::try_from(i) {
@@ -685,7 +846,7 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
                         Ok(_) => XVal::Num(-1.0),
                         Err(_) => {
                             list.push(p);
-                            XVal::Num(n as f64 - 1.0)
+                            XVal::Num(n.saturating_sub(1) as f64)
                         }
                     }
                 }
@@ -758,8 +919,8 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
         // SetModelPath(Ex), SetIconPath(Ex), SetTexturePath,
         // SetBipedModelPath(Ex), SetBipedIconPath(Ex)]: the scope model is MOD3 [observed:
         // the sniper rifle's MOD3 is interface\HUD\mildotscope.NIF]. The getters see the
-        // change; the drawn models do not [hypothesis: "If the replaced model is already
-        // loaded, then it will need to be reloaded"; NVForever reads the record's].
+        // change. The renderer also reads session paths for weapons (weapon-mods.md §8)
+        // and the player's worn biped models (actors.md §2.3).
         "getscopemodelpath" | "getbipediconpath" => {
             let (sub, at) = if name == "getscopemodelpath" {
                 ("MOD3", 0)
@@ -787,10 +948,19 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
             };
             let f = form(args, if biped { 2 } else { 1 }).or(subject).map(|f| base(g, f));
             if let (Some(f), false) = (f, sub.is_empty()) {
-                if sub == "MODL" && g.world.has_placed_temporary_base(f) {
-                    return Some(Err("model replacement after temporary scene placement is not supported yet".into()));
+                // A placed temporary clone takes the new model: references placed after
+                // draw it, those placed before keep theirs (#9132; temporary-scene-bases.md
+                // [hypothesis]). The original of a placed clone stays frozen, as its
+                // aliases inherit from it.
+                if sub == "MODL" && g.world.temporary_scene_base(f).is_none() && g.world.has_placed_temporary_base(f) {
+                    let error = format!("{name}: model replacement on {f}, the original of a placed temporary clone, is not supported yet");
+                    tracing::warn!("{error}");
+                    return Some(Err(error));
                 }
                 g.field_overrides.insert((f, format!("{sub}/")), XVal::Str(path));
+                if name == "setmodelpath" {
+                    return Some(Ok(XVal::Num(1.0)));
+                }
             }
             zero
         }
@@ -806,7 +976,13 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
             let m = (num(args, 0, 0.0) as i64 as u32) & 0xFFFF;
             let v = g.record_flags(f);
             let new = if name == "setflagslow" { (v & 0xFFFF_0000) | m } else { (v & 0xFFFF) | (m << 16) };
-            g.other.flags.insert(f, new);
+            // A created NPC's synthesized record flags can already have this bit
+            // even though the reference is nonpersistent. A low-word write makes
+            // that bit explicit. An unchanged authored group ref keeps its membership.
+            let bit = fnv_sim::refs::FLAG_PERSISTENT;
+            let writes_persistence = (v ^ new) & bit != 0
+                || (name == "setflagslow" && f.is_dynamic() && g.persistent(f) != (new & bit != 0));
+            g.store_record_flags(f, new, writes_persistence);
             zero
         }
         // [documented: GetHairFlags; GetEyesFlags; SetHairFlags `hair mask`;
@@ -829,7 +1005,13 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
         // equipped weapon (1, 2, 4 for mods 1–3).
         "setequippedweaponmodflags" => {
             let a = subject.unwrap_or(FormId(0));
-            let m = (num(args, 0, 0.0) as i64 as u32 & 7) as u8;
+            // Values outside 0..=7 are ignored, preserving existing mod flags
+            // [observed: w6d6p2_29_set_mod_flags_edges].
+            let raw = num(args, 0, -1.0);
+            if !raw.is_finite() || raw.fract() != 0.0 || !(0.0..=7.0).contains(&raw) {
+                return Some(Ok(zero));
+            }
+            let m = raw as u8;
             if let Some(w) = crate::functions::items::equipped_weapon(g, a) {
                 if let Ok(inv) = g.world.inventory_mut(a) {
                     let worn = inv.groups().find(|(i, e, _)| *i == w && e.equipped).map(|(_, e, _)| e);
@@ -843,4 +1025,143 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
         _ => return None,
     };
     Some(Ok(v))
+}
+
+#[cfg(test)]
+#[path = "w6d8_addpackageat_tests.rs"]
+mod w6d8_addpackageat_tests;
+
+/// [design] Normalize a calling script's plugin identity to its per-plugin control-lock
+/// owner key using the same runtime-caller rule as `Exec::calling_plugin`
+/// (`crate::game::is_runtime_caller`): ESP/ESM plugins keep their own name, while
+/// runtime callers with no plugin of their own (`query`, `console`, `CompileScript`,
+/// `ScriptRunner\...`, and `SR`-owned units) share NVForever's synthetic runtime `0xFF`
+/// owner slot (`"runtime:ff"`) [hypothesis: mirroring xNVSE/JIP where runtime scripts
+/// execute under mod index `0xFF`].
+fn alt_lock_owner(plugin: &str, runtime_caller: bool) -> &str {
+    if runtime_caller || crate::game::is_runtime_caller(plugin, None) {
+        "runtime:ff"
+    } else {
+        plugin
+    }
+}
+
+#[cfg(test)]
+mod alt_lock_tests {
+    use super::alt_lock_owner;
+    use crate::common::*;
+    use crate::game::{is_runtime_caller, Game, GameConfig, RunCtx};
+    use crate::GameData;
+    use fnv_esm::{LoadOrder, Plugin, Schema};
+    use fnv_script::vm::XVal;
+    use fnv_script::{FunctionTable, UnitOwner};
+    use fnv_sim::{FormStore, RefTable, SimConfig, World};
+    use serde_json::Value as Json;
+
+    fn minimal_fixture() -> (GameData, FormStore, RefTable) {
+        let bytes = [tes4(), top(b"NPC_", &record(b"NPC_", 0, 0x7, &[sub(b"EDID", z("Player"))]))].concat();
+        let plugins = vec![Plugin::parse(&bytes, "AltLock.esm".into()).unwrap()];
+        let lo = LoadOrder::new(&plugins).unwrap();
+        let schema = Schema::load_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../../schemas/fnv")).unwrap();
+        let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schemas/script/functions.json");
+        let j: Json = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+        let table = FunctionTable::load(&p).unwrap();
+        let forms = FormStore::build(&lo, &schema);
+        let refs = RefTable::build(&lo, &schema);
+        let data = GameData::build(&lo, &schema, table, &j, &refs);
+        (data, forms, refs)
+    }
+
+    #[test]
+    fn alt_lock_owner_unifies_runtime_ff_scripts_and_keeps_esps_separate() {
+        assert_eq!(alt_lock_owner("", false), "runtime:ff");
+        assert_eq!(alt_lock_owner("console", false), "runtime:ff");
+        assert_eq!(alt_lock_owner("query", false), "runtime:ff");
+        assert_eq!(alt_lock_owner("CompileScript", false), "runtime:ff");
+        assert_eq!(alt_lock_owner("CompileScript Sample\\OnConsume.gek", false), "runtime:ff");
+        assert_eq!(alt_lock_owner("ScriptRunner\\gr_sample.txt", false), "runtime:ff");
+        assert_eq!(alt_lock_owner("ScriptRunner/gr_sample.txt", false), "runtime:ff");
+        // SR-owned units share runtime:ff even when their diagnostic plugin string is custom.
+        let sr_owner = UnitOwner::Other { sig: "SR".into(), form: 0, ordinal: 0 };
+        assert!(is_runtime_caller("custom_sr_label", Some(&sr_owner)));
+        assert_eq!(alt_lock_owner("custom_sr_label", true), "runtime:ff");
+        assert_eq!(alt_lock_owner("FalloutNV.esm", false), "FalloutNV.esm");
+        assert_eq!(alt_lock_owner("MyMod.esp", false), "MyMod.esp");
+    }
+
+    #[test]
+    fn alt_locks_runtime_callers_share_runtime_owner_without_leaking_to_esps() {
+        let (data, forms, refs) = minimal_fixture();
+        let world = World::new(&forms, &refs, SimConfig::default());
+        let mut g = Game::new(&data, world, GameConfig::default());
+        let ctx = RunCtx::default();
+
+        // Runtime CompileScript locks controls with an explicit bitmask (`30100`).
+        g.other.plugin = "CompileScript SampleAnim.gek".to_string();
+        g.other.runtime_caller = false;
+        assert_eq!(
+            crate::nvse::call(&mut g, &ctx, "disableplayercontrolsaltex", None, &[XVal::Num(30100.0)]).unwrap().unwrap(),
+            XVal::Num(0.0)
+        );
+        // ScriptRunner sees the lock as its own (how = 0) and unlocks it cleanly.
+        g.other.plugin = "ScriptRunner\\gr_sample.txt".to_string();
+        assert_eq!(
+            crate::nvse::call(&mut g, &ctx, "getplayercontrolsdisabledaltex", None, &[XVal::Num(0.0), XVal::Num(30100.0)])
+                .unwrap()
+                .unwrap(),
+            XVal::Num(1.0)
+        );
+        assert_eq!(
+            crate::nvse::call(&mut g, &ctx, "enableplayercontrolsaltex", None, &[XVal::Num(30100.0)]).unwrap().unwrap(),
+            XVal::Num(0.0)
+        );
+        assert!(g.other.alt_locks.is_empty(), "runtime:ff lock should be cleared and removed");
+
+        // Console locks share the same runtime:ff slot with CompileScript, ScriptRunner, and SR-owned units.
+        g.run_console_line("DisablePlayerControlsAltEx 16", ctx).unwrap();
+        assert!(g.other.alt_locks.contains_key("runtime:ff"), "console must use runtime:ff lock slot");
+        g.other.plugin = "custom_sr_unit".to_string();
+        g.other.runtime_caller = is_runtime_caller(
+            &g.other.plugin,
+            Some(&UnitOwner::Other { sig: "SR".into(), form: 0, ordinal: 0 }),
+        );
+        assert_eq!(
+            crate::nvse::call(&mut g, &ctx, "getplayercontrolsdisabledaltex", None, &[XVal::Num(0.0), XVal::Num(16.0)])
+                .unwrap()
+                .unwrap(),
+            XVal::Num(1.0)
+        );
+        assert_eq!(
+            crate::nvse::call(&mut g, &ctx, "enableplayercontrolsaltex", None, &[XVal::Num(16.0)]).unwrap().unwrap(),
+            XVal::Num(0.0)
+        );
+        assert!(g.other.alt_locks.is_empty(), "SR-owned caller should clear console's runtime:ff lock");
+
+        // A separate ESP plugin's lock must stay isolated from runtime:ff unlocks.
+        g.other.plugin = "MyMod.esp".to_string();
+        g.other.runtime_caller = false;
+        crate::nvse::call(&mut g, &ctx, "disableplayercontrolsaltex", None, &[XVal::Num(16.0)]).unwrap().unwrap();
+        g.other.plugin = "ScriptRunner\\gr_sample.txt".to_string();
+        crate::nvse::call(&mut g, &ctx, "enableplayercontrolsaltex", None, &[XVal::Num(16.0)]).unwrap().unwrap();
+        // Still locked by MyMod.esp (how=1 any plugin -> 1, how=0 self -> 0 for ScriptRunner, 1 for MyMod.esp).
+        assert_eq!(
+            crate::nvse::call(&mut g, &ctx, "getplayercontrolsdisabledaltex", None, &[XVal::Num(1.0), XVal::Num(16.0)])
+                .unwrap()
+                .unwrap(),
+            XVal::Num(1.0)
+        );
+        assert_eq!(
+            crate::nvse::call(&mut g, &ctx, "getplayercontrolsdisabledaltex", None, &[XVal::Num(0.0), XVal::Num(16.0)])
+                .unwrap()
+                .unwrap(),
+            XVal::Num(0.0)
+        );
+        g.other.plugin = "MyMod.esp".to_string();
+        assert_eq!(
+            crate::nvse::call(&mut g, &ctx, "getplayercontrolsdisabledaltex", None, &[XVal::Num(0.0), XVal::Num(16.0)])
+                .unwrap()
+                .unwrap(),
+            XVal::Num(1.0)
+        );
+    }
 }

@@ -7,6 +7,7 @@ use bevy_render::{
     mesh::morph::MorphTargetsResource,
     render_resource::*,
     renderer::{RenderAdapter, RenderDevice},
+    settings::WgpuLimits,
 };
 
 use crate::{binding_arrays_are_usable, render::skin::MAX_JOINTS, skin, LightmapSlab};
@@ -240,50 +241,73 @@ pub struct MeshLayouts {
 }
 
 impl MeshLayouts {
+    /// Returns true when `model_only`, `skinned`, and `skinned_motion` can share a single
+    /// unified `@group(2)` storage-buffer layout (`bindings [0, 9, 1, 6]`), avoiding
+    /// `@group(2)` layout mismatches and cascading `@group(3)`/`@group(4)` rebinds in
+    /// `wgpu_core` when switching between unskinned and skinned pipelines.
+    #[inline]
+    pub fn unified_layouts_enabled(limits: &WgpuLimits) -> bool {
+        !skin::skins_use_uniform_buffers(limits) && limits.max_storage_buffers_per_shader_stage >= 12
+    }
+
     /// Prepare the layouts used by the default bevy [`Mesh`].
     ///
     /// [`Mesh`]: bevy_mesh::Mesh
     pub fn new(render_device: &RenderDevice, render_adapter: &RenderAdapter) -> Self {
+        let limits = render_device.limits();
+        let bindless_lightmaps = binding_arrays_are_usable(render_device, render_adapter);
+        Self::from_limits(&limits, bindless_lightmaps)
+    }
+
+    pub(crate) fn from_limits(limits: &WgpuLimits, bindless_lightmaps: bool) -> Self {
+        let (model_only, skinned, skinned_motion) = if Self::unified_layouts_enabled(limits) {
+            let unified = Self::skinned_motion_layout_for_limits(limits);
+            (unified.clone(), unified.clone(), unified)
+        } else {
+            (
+                Self::model_only_layout_for_limits(limits),
+                Self::skinned_layout_for_limits(limits),
+                Self::skinned_motion_layout_for_limits(limits),
+            )
+        };
         MeshLayouts {
-            model_only: Self::model_only_layout(render_device),
-            lightmapped: Self::lightmapped_layout(render_device, render_adapter),
-            skinned: Self::skinned_layout(render_device),
-            skinned_motion: Self::skinned_motion_layout(render_device),
-            morphed: Self::morphed_layout(render_device),
-            morphed_motion: Self::morphed_motion_layout(render_device),
-            morphed_skinned: Self::morphed_skinned_layout(render_device),
-            morphed_skinned_motion: Self::morphed_skinned_motion_layout(render_device),
+            model_only,
+            lightmapped: Self::lightmapped_layout_for_limits(limits, bindless_lightmaps),
+            skinned,
+            skinned_motion,
+            morphed: Self::morphed_layout_for_limits(limits),
+            morphed_motion: Self::morphed_motion_layout_for_limits(limits),
+            morphed_skinned: Self::morphed_skinned_layout_for_limits(limits),
+            morphed_skinned_motion: Self::morphed_skinned_motion_layout_for_limits(limits),
         }
     }
 
     // ---------- create individual BindGroupLayouts ----------
 
-    fn model_only_layout(render_device: &RenderDevice) -> BindGroupLayoutDescriptor {
-        let limits = render_device.limits();
+    fn model_only_layout_for_limits(limits: &WgpuLimits) -> BindGroupLayoutDescriptor {
         BindGroupLayoutDescriptor::new(
             "mesh_layout",
             &BindGroupLayoutEntries::with_indices(
                 ShaderStages::VERTEX,
                 (
-                    (0, layout_entry::model(&limits)),
-                    (9, layout_entry::metadata(&limits)),
+                    (0, layout_entry::model(limits)),
+                    (9, layout_entry::metadata(limits)),
                 ),
             ),
         )
     }
 
     /// Creates the layout for skinned meshes.
-    fn skinned_layout(render_device: &RenderDevice) -> BindGroupLayoutDescriptor {
-        let limits = render_device.limits();
+    fn skinned_layout_for_limits(limits: &WgpuLimits) -> BindGroupLayoutDescriptor {
         BindGroupLayoutDescriptor::new(
             "skinned_mesh_layout",
             &BindGroupLayoutEntries::with_indices(
                 ShaderStages::VERTEX,
                 (
-                    (0, layout_entry::model(&limits)),
-                    (9, layout_entry::metadata(&limits)),
+                    (0, layout_entry::model(limits)),
+                    (9, layout_entry::metadata(limits)),
                     // The current frame's joint matrix buffer.
-                    (1, layout_entry::skinning(&limits)),
+                    (1, layout_entry::skinning(limits)),
                 ),
             ),
         )
@@ -291,42 +315,40 @@ impl MeshLayouts {
 
     /// Creates the layout for skinned meshes with the infrastructure to compute
     /// motion vectors.
-    fn skinned_motion_layout(render_device: &RenderDevice) -> BindGroupLayoutDescriptor {
-        let limits = render_device.limits();
+    fn skinned_motion_layout_for_limits(limits: &WgpuLimits) -> BindGroupLayoutDescriptor {
         BindGroupLayoutDescriptor::new(
             "skinned_motion_mesh_layout",
             &BindGroupLayoutEntries::with_indices(
                 ShaderStages::VERTEX,
                 (
-                    (0, layout_entry::model(&limits)),
-                    (9, layout_entry::metadata(&limits)),
+                    (0, layout_entry::model(limits)),
+                    (9, layout_entry::metadata(limits)),
                     // The current frame's joint matrix buffer.
-                    (1, layout_entry::skinning(&limits)),
+                    (1, layout_entry::skinning(limits)),
                     // The previous frame's joint matrix buffer.
-                    (6, layout_entry::skinning(&limits)),
+                    (6, layout_entry::skinning(limits)),
                 ),
             ),
         )
     }
 
     /// Creates the layout for meshes with morph targets.
-    fn morphed_layout(render_device: &RenderDevice) -> BindGroupLayoutDescriptor {
-        let limits = render_device.limits();
+    fn morphed_layout_for_limits(limits: &WgpuLimits) -> BindGroupLayoutDescriptor {
         let mut entries: ArrayVec<BindGroupLayoutEntry, 5> = ArrayVec::new();
 
         entries.extend(
             [
-                (0, layout_entry::model(&limits)),
-                (9, layout_entry::metadata(&limits)),
+                (0, layout_entry::model(limits)),
+                (9, layout_entry::metadata(limits)),
                 // The current frame's morph weight buffer.
-                (2, layout_entry::weights(&limits)),
-                (3, layout_entry::targets(&limits)),
+                (2, layout_entry::weights(limits)),
+                (3, layout_entry::targets(limits)),
             ]
             .iter()
             .map(|(binding, entry)| entry.build(*binding, ShaderStages::VERTEX)),
         );
 
-        if !skin::skins_use_uniform_buffers(&limits) {
+        if !skin::skins_use_uniform_buffers(limits) {
             entries.push(layout_entry::morph_descriptors().build(8, ShaderStages::VERTEX));
         }
 
@@ -335,25 +357,24 @@ impl MeshLayouts {
 
     /// Creates the layout for meshes with morph targets and the infrastructure
     /// to compute motion vectors.
-    fn morphed_motion_layout(render_device: &RenderDevice) -> BindGroupLayoutDescriptor {
-        let limits = render_device.limits();
+    fn morphed_motion_layout_for_limits(limits: &WgpuLimits) -> BindGroupLayoutDescriptor {
         let mut entries: ArrayVec<BindGroupLayoutEntry, 6> = ArrayVec::new();
 
         entries.extend(
             [
-                (0, layout_entry::model(&limits)),
-                (9, layout_entry::metadata(&limits)),
+                (0, layout_entry::model(limits)),
+                (9, layout_entry::metadata(limits)),
                 // The current frame's morph weight buffer.
-                (2, layout_entry::weights(&limits)),
-                (3, layout_entry::targets(&limits)),
+                (2, layout_entry::weights(limits)),
+                (3, layout_entry::targets(limits)),
                 // The previous frame's morph weight buffer.
-                (7, layout_entry::weights(&limits)),
+                (7, layout_entry::weights(limits)),
             ]
             .iter()
             .map(|(binding, entry)| entry.build(*binding, ShaderStages::VERTEX)),
         );
 
-        if !skin::skins_use_uniform_buffers(&limits) {
+        if !skin::skins_use_uniform_buffers(limits) {
             entries.push(layout_entry::morph_descriptors().build(8, ShaderStages::VERTEX));
         }
 
@@ -362,26 +383,24 @@ impl MeshLayouts {
 
     /// Creates the bind group layout for meshes with both skins and morph
     /// targets.
-    fn morphed_skinned_layout(render_device: &RenderDevice) -> BindGroupLayoutDescriptor {
-        let limits = render_device.limits();
-
+    fn morphed_skinned_layout_for_limits(limits: &WgpuLimits) -> BindGroupLayoutDescriptor {
         let mut entries: ArrayVec<BindGroupLayoutEntry, 6> = ArrayVec::new();
 
         entries.extend(
             [
-                (0, layout_entry::model(&limits)),
-                (9, layout_entry::metadata(&limits)),
+                (0, layout_entry::model(limits)),
+                (9, layout_entry::metadata(limits)),
                 // The current frame's joint matrix buffer.
-                (1, layout_entry::skinning(&limits)),
+                (1, layout_entry::skinning(limits)),
                 // The current frame's morph weight buffer.
-                (2, layout_entry::weights(&limits)),
-                (3, layout_entry::targets(&limits)),
+                (2, layout_entry::weights(limits)),
+                (3, layout_entry::targets(limits)),
             ]
             .iter()
             .map(|(binding, entry)| entry.build(*binding, ShaderStages::VERTEX)),
         );
 
-        if !skin::skins_use_uniform_buffers(&limits) {
+        if !skin::skins_use_uniform_buffers(limits) {
             entries.push(layout_entry::morph_descriptors().build(8, ShaderStages::VERTEX));
         }
 
@@ -390,49 +409,46 @@ impl MeshLayouts {
 
     /// Creates the bind group layout for meshes with both skins and morph
     /// targets, in addition to the infrastructure to compute motion vectors.
-    fn morphed_skinned_motion_layout(render_device: &RenderDevice) -> BindGroupLayoutDescriptor {
-        let limits = render_device.limits();
-
+    fn morphed_skinned_motion_layout_for_limits(limits: &WgpuLimits) -> BindGroupLayoutDescriptor {
         let mut entries: ArrayVec<BindGroupLayoutEntry, 8> = ArrayVec::new();
 
         entries.extend(
             [
-                (0, layout_entry::model(&limits)),
-                (9, layout_entry::metadata(&limits)),
+                (0, layout_entry::model(limits)),
+                (9, layout_entry::metadata(limits)),
                 // The current frame's joint matrix buffer.
-                (1, layout_entry::skinning(&limits)),
+                (1, layout_entry::skinning(limits)),
                 // The current frame's morph weight buffer.
-                (2, layout_entry::weights(&limits)),
-                (3, layout_entry::targets(&limits)),
+                (2, layout_entry::weights(limits)),
+                (3, layout_entry::targets(limits)),
                 // The previous frame's joint matrix buffer.
-                (6, layout_entry::skinning(&limits)),
+                (6, layout_entry::skinning(limits)),
                 // The previous frame's morph weight buffer.
-                (7, layout_entry::weights(&limits)),
+                (7, layout_entry::weights(limits)),
             ]
             .iter()
             .map(|(binding, entry)| entry.build(*binding, ShaderStages::VERTEX)),
         );
 
-        if !skin::skins_use_uniform_buffers(&limits) {
+        if !skin::skins_use_uniform_buffers(limits) {
             entries.push(layout_entry::morph_descriptors().build(8, ShaderStages::VERTEX));
         }
 
         BindGroupLayoutDescriptor::new("morphed_skinned_motion_mesh_layout", &entries)
     }
 
-    fn lightmapped_layout(
-        render_device: &RenderDevice,
-        render_adapter: &RenderAdapter,
+    fn lightmapped_layout_for_limits(
+        limits: &WgpuLimits,
+        bindless_lightmaps: bool,
     ) -> BindGroupLayoutDescriptor {
-        let limits = render_device.limits();
-        if binding_arrays_are_usable(render_device, render_adapter) {
+        if bindless_lightmaps {
             BindGroupLayoutDescriptor::new(
                 "lightmapped_mesh_layout",
                 &BindGroupLayoutEntries::with_indices(
                     ShaderStages::VERTEX,
                     (
-                        (0, layout_entry::model(&limits)),
-                        (9, layout_entry::metadata(&limits)),
+                        (0, layout_entry::model(limits)),
+                        (9, layout_entry::metadata(limits)),
                         (4, layout_entry::lightmaps_texture_view_array()),
                         (5, layout_entry::lightmaps_sampler_array()),
                     ),
@@ -444,8 +460,8 @@ impl MeshLayouts {
                 &BindGroupLayoutEntries::with_indices(
                     ShaderStages::VERTEX,
                     (
-                        (0, layout_entry::model(&limits)),
-                        (9, layout_entry::metadata(&limits)),
+                        (0, layout_entry::model(limits)),
+                        (9, layout_entry::metadata(limits)),
                         (4, layout_entry::lightmaps_texture_view()),
                         (5, layout_entry::lightmaps_sampler()),
                     ),
@@ -698,5 +714,44 @@ impl MeshLayouts {
             &pipeline_cache.get_bind_group_layout(&self.morphed_skinned_motion),
             &entries,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn storage_buffer_devices_unify_model_only_skinned_and_skinned_motion_layouts() {
+        let storage_limits = WgpuLimits {
+            max_storage_buffers_per_shader_stage: 12,
+            ..WgpuLimits::default()
+        };
+        assert!(MeshLayouts::unified_layouts_enabled(&storage_limits));
+        let layouts = MeshLayouts::from_limits(&storage_limits, true);
+        assert_eq!(layouts.model_only, layouts.skinned);
+        assert_eq!(layouts.skinned, layouts.skinned_motion);
+        let bindings: Vec<u32> = layouts.model_only.entries.iter().map(|e| e.binding).collect();
+        assert_eq!(bindings, vec![0, 9, 1, 6]);
+        assert_ne!(layouts.morphed, layouts.model_only);
+        assert_ne!(layouts.lightmapped, layouts.model_only);
+
+        let low_storage_limits = WgpuLimits {
+            max_storage_buffers_per_shader_stage: 11,
+            ..WgpuLimits::default()
+        };
+        assert!(!MeshLayouts::unified_layouts_enabled(&low_storage_limits));
+        let split_layouts = MeshLayouts::from_limits(&low_storage_limits, false);
+        assert_ne!(split_layouts.model_only, split_layouts.skinned);
+        assert_ne!(split_layouts.skinned, split_layouts.skinned_motion);
+
+        let uniform_limits = WgpuLimits {
+            max_storage_buffers_per_shader_stage: 0,
+            ..WgpuLimits::default()
+        };
+        assert!(!MeshLayouts::unified_layouts_enabled(&uniform_limits));
+        let uniform_layouts = MeshLayouts::from_limits(&uniform_limits, false);
+        assert_ne!(uniform_layouts.model_only, uniform_layouts.skinned);
+        assert_ne!(uniform_layouts.skinned, uniform_layouts.skinned_motion);
     }
 }

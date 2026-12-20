@@ -502,7 +502,7 @@ pub fn spawn_model(
     let mut out = SpawnedWeapon::default();
     for s in part.shapes.iter().filter(|s| !s.cap) {
         let names = || s.ancestors.iter().filter_map(|(n, _)| n.as_deref()).chain(s.name.as_deref());
-        let bone = names().find_map(|n| skel.by_name.get(bones.get(n)?.trim()).copied());
+        let bone = names().find_map(|n| nvf_assets::actor::upb_bone(bones, n, &skel.by_name));
         let tr = Transform::from_matrix(Mat4::from(part.root * s.transform));
         let e = commands.spawn((Mesh3d(s.mesh.clone()), MeshMaterial3d(s.material.clone()), tr)).id();
         if let Some((_, names)) = &s.skin {
@@ -633,7 +633,7 @@ type ReparentItem<'a> = (&'a mut WeaponHold, &'a BlendPlayer, Option<&'a crate::
 
 /// [design, #2512] Hang the weapon from its draw-cycle bone and apply the current
 /// attack/reload visibility sample after `locomotion::drive` advanced it.
-pub fn reparent(mut commands: Commands, mut q: Query<ReparentItem>) {
+pub fn reparent(mut commands: Commands, mut q: Query<ReparentItem>, parents: Query<&ChildOf>) {
     for (mut w, player, pose, name, package_hidden) in &mut q {
         for (node, shown) in w.part_visibility(pose.and_then(|p| p.weapon_visibility.as_ref())) {
             info!("npc weapon part: {} {node} {}", name.map_or("actor", |n| n.as_str()), if shown { "shown" } else { "hidden" });
@@ -658,8 +658,14 @@ pub fn reparent(mut commands: Commands, mut q: Query<ReparentItem>) {
         // Without a `Weapon` node the root stands in (`Stance::no_weapon_node`): it hangs
         // from nothing, or the root would become its own bone's child.
         let Some(p) = w.parent_node().filter(|_| !w.stance.no_weapon_node) else { continue };
-        if p != w.parent {
-            commands.entity(player.nodes[p]).add_child(player.nodes[w.stance.weapon_node]);
+        // Compared with where the node really hangs, not only with the bone the hold last
+        // chose: a hold made for a weapon the actor swapped to starts out believing the
+        // node hangs from its bind bone (the right hand) while the previous weapon's
+        // holster left it on the hip, and a two-handed stance draws from the same hand it
+        // holsters at, so the node was never moved and the weapon hung at the hip.
+        let node = player.nodes[w.stance.weapon_node];
+        if p != w.parent || parents.get(node).map_or(true, |c| c.parent() != player.nodes[p]) {
+            commands.entity(player.nodes[p]).add_child(node);
             w.parent = p;
         }
     }
@@ -956,5 +962,26 @@ mod tests {
         // through the aim clip, which has no track; hidden again half way through putting
         // it away.
         assert_eq!(seen, [(Stage::Holstered, false), (Stage::Equipping, true), (Stage::Unequipping, false)]);
+    }
+
+    #[test]
+    fn swapped_in_two_handed_weapon_is_hung_from_the_hand_it_draws_at() {
+        // The actor's old weapon was holstered on the hip (node 3); the new hold believes the
+        // node hangs from the bind bone (7, the right hand), which a two-handed stance both
+        // holsters at and draws from.
+        let mut app = App::new();
+        app.add_systems(Update, reparent);
+        let nodes: Vec<Entity> = (0..10).map(|_| app.world_mut().spawn_empty().id()).collect();
+        app.world_mut().entity_mut(nodes[8]).insert(ChildOf(nodes[3]));
+        let mut st = Arc::try_unwrap(stance()).ok().unwrap();
+        st.holster = "Bip01 R Hand".into();
+        for f in st.facts.values_mut() {
+            f.prn = vec![(0.5, "Bip01 R Hand".to_string())];
+        }
+        let w = WeaponHold::new(Arc::new(st), false, 7);
+        assert_eq!(w.parent_node(), Some(7));
+        app.world_mut().spawn((w, BlendPlayer::new(nodes.clone(), Arc::new(vec![Transform::IDENTITY; 10]))));
+        app.update();
+        assert_eq!(app.world().get::<ChildOf>(nodes[8]).map(|c| c.parent()), Some(nodes[7]), "the weapon node moves to the hand");
     }
 }

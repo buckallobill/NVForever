@@ -27,6 +27,7 @@
 //! pocket: it dies` (or `: it lives, the explosion does not hurt its kind`), and at exit
 //! `pickpocket summary: …`.
 
+use fnv_util::words::trf;
 use crate::activate::HudMessage;
 use crate::combat::{Combat, DESTRUCTION_BLAST_HEIGHT};
 use crate::script::ScriptState;
@@ -103,7 +104,7 @@ pub(crate) fn arm_given(
     victim: FormId,
     given: &[(FormId, i32)],
 ) -> Vec<Placed> {
-    let name = sim.ref_name(Some(&rt.game), victim.0).map_or_else(|| victim.to_string(), str::to_string);
+    let name = sim.ref_name(Some(&rt.game), victim.0).map_or_else(|| victim.to_string(), std::borrow::Cow::into_owned);
     let mut placed = Vec::new();
     let mut live = Vec::new();
     for &(item, n) in given {
@@ -148,7 +149,7 @@ pub(crate) fn arm_given(
 }
 
 #[derive(Resource, Default)]
-struct Stats {
+pub(crate) struct Stats {
     opened: u32,
     taken: u32,
     caught: u32,
@@ -164,7 +165,7 @@ impl Plugin for PickpocketPlugin {
         app.init_resource::<Stats>()
             .add_message::<OpenPickpocket>()
             .add_message::<Pickpocketed>()
-            .add_systems(Update, (results, blasts.run_if(resource_exists::<Combat>)).chain().in_set(PlaySet::Activation))
+            .add_systems(Update, (results, blasts.run_if(resource_exists::<Combat>)).chain().in_set(PlaySet::Activation).after(crate::combat::CombatSteps).after(crate::falls::hurt))
             .add_systems(Update, count_opened)
             .add_systems(Last, summary);
     }
@@ -173,11 +174,11 @@ impl Plugin for PickpocketPlugin {
 /// The text after a victim's name when it caught the player before: `sNoPickPocketAgain`
 /// ("has already caught you." [observed: FalloutNV.esm]).
 pub fn caught_before_line(sim: &SimState, name: &str) -> String {
-    let tail = match sim.forms.settings.get("snopickpocketagain") {
-        Some(fnv_sim::settings::Setting::Str(s)) if !s.trim().is_empty() => s.trim().to_string(),
-        _ => "has already caught you.".into(),
-    };
-    format!("{name} {tail}")
+    match sim.forms.settings.get("snopickpocketagain") {
+        Some(fnv_sim::settings::Setting::Str(s)) if !s.trim().is_empty() => format!("{name} {}", s.trim()),
+        // Without the setting, our own words as one text (#3146).
+        _ => trf("{name} has already caught you.", &[("name", &name)]),
+    }
 }
 
 /// Whether `item` is a live explosive once placed in a pocket: a weapon whose projectile
@@ -200,7 +201,7 @@ fn results(mut done: MessageReader<Pickpocketed>, mut sim: ResMut<SimState>, mut
     for p in done.read() {
         let Some(rt) = script.as_deref_mut().and_then(|s| s.rt.as_mut()) else { continue };
         let victim = p.victim;
-        let name = sim.ref_name(Some(&rt.game), victim.0).map_or_else(|| victim.to_string(), str::to_string);
+        let name = sim.ref_name(Some(&rt.game), victim.0).map_or_else(|| victim.to_string(), std::borrow::Cow::into_owned);
         for &(item, n) in &p.taken {
             stats.taken += 1;
             crate::script::with_world(rt, &mut sim, |rt| rt.game.pickpocket_took(victim, item, n));
@@ -226,14 +227,14 @@ fn results(mut done: MessageReader<Pickpocketed>, mut sim: ResMut<SimState>, mut
             let turned = crate::script::with_world(rt, &mut sim, |rt| rt.game.pickpocket_caught(victim));
             info!("pickpocket: caught by {name} {victim} with {}{}", item_name(&sim, item), if turned { ": it turns on the player" } else { "" });
             if let Some(h) = hud.as_deref_mut() {
-                h.show(format!("{name} caught you"));
+                h.show(trf("{name} caught you", &[("name", &name)]));
             }
         }
     }
 }
 
 /// Planted explosives whose time is up go off where their victims stand.
-fn blasts(mut sim: ResMut<SimState>, mut script: Option<ResMut<ScriptState>>, mut c: ResMut<Combat>, mut stats: ResMut<Stats>) {
+pub(crate) fn blasts(mut sim: ResMut<SimState>, mut script: Option<ResMut<ScriptState>>, mut c: ResMut<Combat>, mut stats: ResMut<Stats>) {
     let Some(rt) = script.as_deref_mut().and_then(|s| s.rt.as_mut()) else { return };
     if rt.game.pickpocket.planted.is_empty() {
         return;
@@ -272,5 +273,5 @@ fn count_opened(mut open: MessageReader<OpenPickpocket>, mut stats: ResMut<Stats
 }
 
 fn item_name(sim: &SimState, id: FormId) -> String {
-    sim.name(id).map_or_else(|| id.to_string(), str::to_string)
+    sim.name(id).map_or_else(|| id.to_string(), std::borrow::Cow::into_owned)
 }

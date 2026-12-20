@@ -228,15 +228,36 @@ pub fn with_latency_swapchain<R>(call: impl FnOnce(vk::SwapchainKHR) -> R) -> Op
 /// word, which only names the tool that wrote it [documented: SPIR-V specification 2.3,
 /// "Physical Layout"], so the module means the same, but a driver's own shader cache sees
 /// new code and compiles every pipeline afresh: a first launch after a driver update, on
-/// demand. A new number each run gives a cold driver cache each run.
+/// demand. A new number each run gives a cold driver cache each run; NVForever (2026-12-11,
+/// LootJunkieAzza/NVForever#7331): `run` picks that number itself, from the clock, so a smoke
+/// scenario (whose environment is fixed text) starts cold every time.
 pub(crate) fn spirv_salt() -> Option<u32> {
     static SALT: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
-    *SALT.get_or_init(|| {
-        std::env::var("NVF_PLAY_TEST_SPIRV_SALT")
-            .ok()
-            .and_then(|v| v.trim().parse::<u32>().ok())
-            .filter(|&n| n != 0)
-    })
+    *SALT.get_or_init(|| std::env::var("NVF_PLAY_TEST_SPIRV_SALT").ok().and_then(|v| parse_spirv_salt(&v)))
+}
+
+/// NVForever (2026-12-11): the salt `NVF_PLAY_TEST_SPIRV_SALT` names: a number (not 0), or
+/// `run` for one taken from the clock's nanoseconds (never 0).
+fn parse_spirv_salt(v: &str) -> Option<u32> {
+    let v = v.trim();
+    if v == "run" {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_nanos());
+        return Some((nanos as u32 ^ (nanos >> 32) as u32) | 1);
+    }
+    v.parse::<u32>().ok().filter(|&n| n != 0)
+}
+
+#[cfg(test)]
+mod nvf_salt_tests {
+    #[test]
+    fn a_salt_is_a_number_or_one_per_run() {
+        assert_eq!(super::parse_spirv_salt("12345"), Some(12345));
+        assert_eq!(super::parse_spirv_salt(" 7 "), Some(7));
+        assert_eq!(super::parse_spirv_salt("0"), None, "0 changes nothing, so it is no salt");
+        assert_eq!(super::parse_spirv_salt("cold"), None);
+        let run = super::parse_spirv_salt("run").expect("a salt from the clock");
+        assert_ne!(run, 0);
+    }
 }
 
 /// NVForever (2026-11-16): how many swapchains have been created so far in the process (any
@@ -244,6 +265,26 @@ pub(crate) fn spirv_salt() -> Option<u32> {
 /// sees it move knows that a layer tracking the new swapchain (Streamline's Reflex) has seen it.
 pub fn swapchains_made() -> u64 {
     swapchain::swapchains_made()
+}
+
+/// NVForever (2026-11-26): Test-only re-exports for the swapchain acquire-fence timeout
+/// and error-mapping helpers (`engine/nvforever/tests/swapchain_acquire_timeout.rs`).
+#[doc(hidden)]
+pub mod nvf_swapchain_test_support {
+    pub use super::swapchain::{
+        map_acquire_next_image_error, map_present_error, wait_and_reset_acquire_fence,
+        MAX_ACQUIRE_FENCE_WAITS,
+    };
+}
+
+/// NVForever (2026-12-04): Test-only re-exports for `CpuToGpu` staging candidate ordering,
+/// multi-type heap-size-guarded fallback, and resource-budget precheck alignment
+/// (`engine/nvforever/tests/cpu_to_gpu_staging.rs`).
+#[doc(hidden)]
+pub mod nvf_cpu_to_gpu_test_support {
+    pub use super::device::cpu_to_gpu_budget_memory_type_bits;
+    pub use gpu_allocator::vulkan::{cpu_to_gpu_memory_type_candidates, try_allocate_in_order};
+    pub use gpu_allocator::AllocationError;
 }
 
 #[expect(missing_debug_implementations, reason = "TODO?")]
@@ -1698,9 +1739,13 @@ fn map_pipeline_err(err: vk::Result) -> crate::DeviceError {
 
 /// Returns [`crate::DeviceError::Unexpected`] or panics if the `internal_error_panic`
 /// feature flag is enabled.
-fn get_unexpected_err(_err: vk::Result) -> crate::DeviceError {
+fn get_unexpected_err(err: vk::Result) -> crate::DeviceError {
+    // NVForever (2026-11-26): log the underlying VkResult before returning
+    // DeviceError::Unexpected, which otherwise erases the driver error code in crash logs.
+    log::error!("Unexpected Vulkan error: {err:?} (code {})", err.as_raw());
+
     #[cfg(feature = "internal_error_panic")]
-    panic!("Unexpected Vulkan error: {_err:?}");
+    panic!("Unexpected Vulkan error: {err:?}");
 
     #[allow(unreachable_code)]
     crate::DeviceError::Unexpected

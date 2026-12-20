@@ -6,7 +6,8 @@
 //!   with the reference deleted, as `crate::world_sounds` hears pick-ups) and items taken
 //!   out of a container in the container menu ([`ItemsTaken`]); a dead actor's inventory
 //!   is not owned through its cell [hypothesis]. A pick-up a load puts back was judged
-//!   when it happened: it is not judged again.
+//!   when it happened: it is not judged again. Nor is one a script had another actor make
+//!   (`RefChanged::taker`, #3918: Ringo taking his own ammo).
 //! - **Locks**: the lockpicking menu's crime hook (`crate::lockpick::LockOpened`), and a
 //!   terminal hacked, the same crime as a lock picked (the owner, 2026-10-22).
 //! - **Trespass**: [`fnv_game::Game::crime_tick`] four times a second of game time.
@@ -61,7 +62,7 @@ pub struct ItemsTaken {
 
 #[derive(Resource, Default)]
 struct CrimeStats {
-    /// Picked-up references already judged.
+    /// Reference changes that can no longer imply a new pickup on their own.
     picked: HashSet<u32>,
     last_tick: f64,
     crimes: std::collections::BTreeMap<Kind, (u32, u32)>,
@@ -90,8 +91,9 @@ fn report_deeds(
         return;
     }
     let Some(rt) = script.as_deref_mut().and_then(|s| s.rt.as_mut()) else { return };
+    let committed: HashSet<_> = picked.iter().filter(|change| !change.restored && change.transfer.is_some()).map(|change| change.form_id).collect();
     let mut items = Vec::new();
-    for RefChanged { form_id: id, restored } in picked {
+    for RefChanged { form_id: id, restored, taker, transfer, bought } in picked {
         let Some(s) = sim.world.peek(FormId(id)) else { continue };
         // In the save as picked up: judged before it, as `picked` would say had this
         // process seen it.
@@ -101,17 +103,49 @@ fn report_deeds(
             }
             continue;
         }
-        let item = matches!(sim.forms.get(s.base).map(|b| &b.data), Some(BaseData::Item(_)));
+        // Bought from its owner in a trade (#5913): paid for, and judged, so a later
+        // notice of the same reference is no theft either.
+        if bought {
+            stats.picked.insert(id);
+            debug!("crime: {} bought from its owner, not stolen", FormId(id));
+            continue;
+        }
+        // Picked up by another actor (a script's `ref.Activate actor`): not the player's
+        // theft, though the player carries some of the same item (#3918).
+        if let Some(t) = taker.filter(|&t| t != FormId::PLAYER_REF.0) {
+            if s.deleted() {
+                stats.picked.insert(id);
+            }
+            debug!("crime: {} picked up by {}, not the player", FormId(id), FormId(t));
+            continue;
+        }
+        // Every confirmed activation is its own transfer, even for a reference
+        // already picked up or when Quick Use consumed the last copy.
+        if let Some((item, count)) = transfer {
+            stats.picked.insert(id);
+            items.push((FormId(id), item, count, true));
+            continue;
+        }
+        // A reference-change notice may accompany the confirmed transfer.
+        if committed.contains(&id) {
+            continue;
+        }
+        let item = matches!(sim.forms.get(s.base).as_deref().map(|b| &b.data), Some(BaseData::Item(_)));
         // Gone into the player's inventory, not removed by a script.
         let carried = sim.world.peek(FormId::PLAYER_REF).and_then(|p| p.inventory.as_ref()).is_some_and(|inv| inv.count(s.base) > 0);
         if item && s.deleted() && carried && stats.picked.insert(id) {
-            items.push((FormId(id), s.base, s.count.max(1)));
+            items.push((FormId(id), s.base, s.count.max(1), false));
         }
     }
     with_world(rt, &mut sim, |rt| {
         let g = &mut rt.game;
-        for (r, base, count) in items {
-            if g.player_stole(Some(r), None, base, count) {
+        for (r, base, count, confirmed) in items {
+            let theft = if confirmed {
+                g.player_transferred_theft(Some(r), None, base, count)
+            } else {
+                g.player_stole(Some(r), None, base, count)
+            };
+            if theft {
                 info!("crime: the player took {} ({r}) x{count}, owned by someone else", g.data.name(base));
             }
         }
@@ -122,7 +156,7 @@ fn report_deeds(
                 continue;
             }
             for (item, count) in t.items {
-                if g.player_stole(None, Some(t.container), item, count) {
+                if g.player_transferred_theft(None, Some(t.container), item, count) {
                     info!("crime: the player took {} x{count} out of {}, owned by someone else", g.data.name(item), t.container);
                 }
             }
@@ -199,7 +233,7 @@ fn show_notes(
                 };
                 let line = setting(text).unwrap_or_else(|| if change > 0.0 { "You gained Karma".into() } else { "You lost Karma".into() });
                 if let Some(c) = corner.as_deref_mut() {
-                    c.push(Corner { text: line, icon: setting(image).map(|i| i.to_ascii_lowercase()), seconds: None });
+                    c.push(Corner { text: line, icon: setting(image).map(|i| i.to_ascii_lowercase()), ..Corner::default() });
                 }
                 // A SOUN record: among the sound records, not the form store's Editor IDs
                 // (which index no SOUN, so the karma sound never played, #3095).
@@ -244,6 +278,11 @@ fn show_notes(
                 let what = if now { "trespasses in" } else { "left" };
                 info!("crime: the player {what} {} (owned by {})", g.data.name(cell), g.data.name(owner));
             }
+            Note::TakeBack { actor, item } => info!("crime: {} tries to take {} back before attacking", name(g, actor), g.data.name(item)),
+            Note::TakeBackEnded { actor, given_back, attacked } => {
+                let how = if given_back { "the player gave the item up" } else if attacked { "it turned on the player" } else { "it can no longer try" };
+                info!("crime: {}'s take-back ended: {how}", name(g, actor));
+            }
             Note::NoAlarm { door, cell } => info!("crime: the player came through {door}, a No Alarm door, into {}: no trespass alarm there", g.data.name(cell)),
         }
     }
@@ -268,6 +307,9 @@ fn summary(mut exit: MessageReader<AppExit>, stats: Res<CrimeStats>) {
 
 #[cfg(test)]
 mod tests {
+    #[path = "scripted_pickup_tests.rs"]
+    mod scripted_pickup_tests;
+
     use super::*;
     use crate::sim::test_world::{item_base, placed, sim};
     use bevy::ecs::message::Messages;
@@ -314,7 +356,7 @@ mod tests {
     #[test]
     fn a_pickup_the_load_restores_is_not_judged_and_a_real_one_beside_it_is() {
         let mut app = after_two_pickups();
-        tell(&mut app, &[RefChanged { form_id: IN_THE_SAVE, restored: true }, RefChanged::new(JUST_TAKEN)]);
+        tell(&mut app, &[RefChanged::restored(IN_THE_SAVE), RefChanged::new(JUST_TAKEN)]);
         app.update();
         assert_eq!(judged(&mut app), (1, 1), "the real pick-up alone");
         // The restored one counts as judged, as in the run that picked it up: a later
@@ -322,6 +364,80 @@ mod tests {
         tell(&mut app, &[RefChanged::new(IN_THE_SAVE)]);
         app.update();
         assert_eq!(judged(&mut app), (0, 0));
+    }
+
+    /// #3918: Ringo's script has him pick up his own ammo; the player carries rounds of the
+    /// same kind. Another actor's pick-up is not the player's theft, then or later.
+    #[test]
+    fn an_actor_s_scripted_pickup_is_not_the_player_s_theft() {
+        let mut app = after_two_pickups();
+        const RINGO: u32 = 0x0010_4C7C;
+        tell(&mut app, &[RefChanged { taker: Some(RINGO), ..RefChanged::new(IN_THE_SAVE) }]);
+        app.update();
+        assert_eq!(judged(&mut app), (0, 0), "Ringo took it");
+        tell(&mut app, &[RefChanged::new(IN_THE_SAVE)]);
+        app.update();
+        assert_eq!(judged(&mut app), (0, 0), "judged once, as Ringo's");
+        // The player's own pick-up beside it still counts.
+        tell(&mut app, &[RefChanged::new(JUST_TAKEN)]);
+        app.update();
+        assert_eq!(judged(&mut app), (1, 1));
+    }
+
+    /// #5913: Blake's books bought in the trade leave the world into the player's pack as a
+    /// pick-up would; bought, they are no theft, then or at a later notice.
+    #[test]
+    fn an_owned_item_bought_from_its_owner_is_not_theft() {
+        let mut app = after_two_pickups();
+        tell(&mut app, &[RefChanged { bought: true, ..RefChanged::new(IN_THE_SAVE) }]);
+        app.update();
+        assert_eq!(judged(&mut app), (0, 0), "bought");
+        tell(&mut app, &[RefChanged::new(IN_THE_SAVE)]);
+        app.update();
+        assert_eq!(judged(&mut app), (0, 0), "judged once, as bought");
+        tell(&mut app, &[RefChanged::new(JUST_TAKEN)]);
+        app.update();
+        assert_eq!(judged(&mut app), (1, 1), "the one taken without paying");
+    }
+
+    #[test]
+    fn itr_quick_use_reports_an_owned_pickup_after_consuming_its_last_copy() {
+        const AID: FormId = FormId(0x100);
+        let mut app = crate::activate::tests::scene(&[(IN_THE_SAVE, 60.0)]);
+        {
+            let mut sim = app.world_mut().resource_mut::<SimState>();
+            let item = sim.world.get(FormId(IN_THE_SAVE)).unwrap();
+            item.extra.owner = Some(FormId(OWNER));
+            item.count = 1;
+        }
+        let mut script = ScriptState::over_no_plugins();
+        let game = &mut script.rt.as_mut().unwrap().game;
+        game.tweaks.quick_use = true;
+        game.run_source(r#"SetEventHandler "ITR:OnSteal" (Begin Function {ref thief, ref target, ref item, ref owner, int count}
+PrintC "%i|%g" item count
+End)"#, Default::default()).unwrap();
+        app.insert_resource(script)
+            .init_resource::<CrimeStats>()
+            .add_message::<ItemsTaken>()
+            .add_message::<LockOpened>()
+            .add_message::<crate::ItemUsed>()
+            .add_systems(Update, report_deeds.after(crate::activate::activate));
+        app.update();
+        {
+            let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+            keys.press(KeyCode::ShiftLeft);
+            keys.press(KeyCode::KeyE);
+        }
+        app.update();
+        let mut sim = app.world_mut().resource_mut::<SimState>();
+        assert!(sim.world.peek(FormId(IN_THE_SAVE)).unwrap().deleted());
+        assert_eq!(sim.world.item_count(FormId::PLAYER_REF, AID).unwrap(), 0);
+        let game = &app.world().resource::<ScriptState>().rt.as_ref().unwrap().game;
+        assert_eq!(game.console_out, ["00000100|1"]);
+        tell(&mut app, &[RefChanged::new(IN_THE_SAVE)]);
+        app.update();
+        let game = &app.world().resource::<ScriptState>().rt.as_ref().unwrap().game;
+        assert_eq!(game.console_out, ["00000100|1"]);
     }
 
     #[test]

@@ -25,7 +25,7 @@ Producers write the main-world resource `SunVisibility` (`engine/nvforever/src/s
 | `cloud_enabled` | `bool` | Cloud shadows is switched on: the views take the cloud variant whether or not `cloud` is set; without `cloud` the cloud is neutral (K = 1) |
 | `cloud` | `Option<CloudVisibility { image, uv_scale, uv_offset, plane_height, strength }>` | K: a transmittance texture (red, 1 clear, 0 opaque) on a horizontal plane `plane_height` up, looked up where the ray from the receiver towards the light meets it, at uv = hit.xz × `uv_scale` + `uv_offset` (repeating); K = 1 − `strength` × (1 − texel) |
 | `terrain_enabled` | `bool` | Terrain shadows is switched on: the views take the terrain variant whether or not `terrain` is set; without `terrain` it is neutral (T = 1, Vsolid = C) |
-| `terrain` | `Option<TerrainVisibility { image, uv_scale, uv_offset, texel, side }>` | T: the shadow-height map over world xz (#2671, terrain_shadows.rs; `Rgba32Float`, R S, G caster distance, B relief), read at uv = xz × `uv_scale` + `uv_offset` |
+| `terrain` | `Option<TerrainVisibility { image, uv_scale, uv_offset, texel, side, far_offset }>` | T: the shadow-height map over world xz (#2671, terrain_shadows.rs; `Rgba32Float`, R S, G caster distance, B relief), read at uv = xz × `uv_scale` + `uv_offset`; with `far_offset` the far map in rows `side..2·side` of the same image ([far-shadows.md](far-shadows.md)) |
 | `debug` | `DebugMode` (`Off`, `Cloud`, `Terrain`, `Combined`) | the debug view |
 
 Axes are Bevy's world axes (y up), units game units. In the shader
@@ -35,16 +35,28 @@ Axes are Bevy's world axes (y up), units game units. In the shader
   gives V; `nvf_sun_visibility_parts` gives K, T, Vsolid and V together.
 - The resources sit in the mesh view bind group at bindings 39 (uniform
   `NvfSunVisibility`: cloud uv transform, plane height, strength, horizon fade; terrain uv
-  transform, two unused words (0), texel size, side; feature mask, debug mode), 40 (cloud texture,
+  transform, two words (the far map's uv offset, docs/design/far-shadows.md; 0 without it), texel size, side; feature mask (bit 64 the far map), debug mode), 40 (cloud texture,
   filterable), 41 (terrain map, declared unfilterable and read with `textureLoad` only; a
   one-texel stand-in that casts nothing until a map is uploaded, and while it stands in the
   written uniform's terrain bit is cleared, `usable_uniform`, so T = 1 and Vsolid = C
   before any load) and 42 (a linear, repeating
   sampler, for 40) (`engine/vendor/bevy_pbr/src/render/mesh_view_bindings.rs`,
-  `NvfSunVisibilityBindings`; engine/vendor/README.md).
+  `NvfSunVisibilityBindings`; engine/vendor/README.md). Since #3032 stage 2i M2 also 45 and 46,
+  the volumetric clouds' light volume's near and far front sets, and the uniform's `volume` and
+  `light_volume` blocks (both in the shader's struct with bindings 45-46 alone): with the volumetric clouds on, K comes from the light volume where it has
+  data (graphics-enhanced.md §3.23, "Ground shadows from the light volume"; mask bit 4, bit 8 for
+  the developer aid `NVF_PLAY_DEBUG_CLOUD_SHADOWS_SOURCE=volume`, not in release builds); with bit 4 clear K is the layers' as
+  before, word for word. Bindings 45 and 46 are in the layout only with the cloud variant, while the
+  Volumetric clouds row is on (`volume_layout`), on an
+  adapter with room for them (`CloudVolumeRoom`, measured once, when they are first wanted, and logged in one
+  line: the fullest pipeline's fragment textures with them, the view layout's at its fullest
+  and the world material with the most outside binding arrays, plus 4 kept free, against
+  `max_sampled_textures_per_shader_stage`); otherwise the views have the weather-only layout
+  and K is the layers' whatever the aid asks.
 - Shader defs: `NVF_SUN_VISIBILITY` while the plumbing is on for the view,
   `NVF_CLOUD_VISIBILITY` while Cloud shadows is switched on (or the test producer sets a
-  cloud), `NVF_TERRAIN_VISIBILITY` while Terrain shadows is switched on.
+  cloud), `NVF_TERRAIN_VISIBILITY` while Terrain shadows is switched on, `NVF_CLOUD_VOLUME`
+  with bindings 45-46 (the light volume's reader compiled in).
 - Switched on and published are kept apart: the switch alone decides the markers, the
   layout key bit, the pipeline key bits and the shader defs; the publication only fills
   the uniform and the texture. Switched on with nothing published, the uniform carries a
@@ -69,8 +81,8 @@ terrain and object shadow maps. Beyond the last cascade C is 1 (Bevy's
 end at the cascades' cut-off line as with the row off. K multiplies, as clouds are a different medium from the
 solid occluders. With sun shadows off C is 1 and Vsolid = T.
 
-Where it acts (`HOOK_EDITS` in sun_visibility.rs, patched into bevy_pbr's
-`apply_pbr_lighting` after lights.rs's display-value edits): in the directional light loop,
+Where it acts (the `NVF_SUN_VISIBILITY` hook written in the vendored bevy_pbr's
+`apply_pbr_lighting`, `pbr_functions.wesl`, since #6219): in the directional light loop,
 the outdoor sun's `shadow` becomes V before the light is added, so Bevy's `direct_light`,
 the display-value sum `nvf_direct` and the transmitted lobe (`transmitted_shadow`) all take
 it. It is outside the `MESH_FLAGS_SHADOW_RECEIVER_BIT` condition, so tree leaves, distant
@@ -81,7 +93,11 @@ Only the sun: the `Sun` light (sky.rs) carries the marker `OutdoorSunLight` whil
 extracted as bevy_pbr's `NvfOutdoorSun`, which sets `DIRECTIONAL_LIGHT_FLAGS_NVF_OUTDOOR_SUN_BIT`
 in its GPU flags; the hook tests that bit. At night the same light is the moon's, so V
 applies to the moonlight too. Indoors the same entity is the cell's directional light and
-is unmarked. The first-person arms' shade light and menu views' lights never carry it.
+is unmarked. Indoors is one rule for the sun visibility, the cloud shadows' producer, the
+volumetric clouds and the light in the air (sky.rs `indoors`, #5077): the streamer holds an
+interior cell, or the sky has interior lighting; an interior cell without lighting of its own
+leaves the sky's unset and is indoors by the streamer's cell alone. The first-person arms'
+shade light and menu views' lights never carry it.
 
 Which views: the world camera (`FlyCam`), the water reflection camera and a scope's lens
 camera. While Cloud shadows is switched on they keep their bindings, layout key bit and
@@ -105,7 +121,8 @@ off).
 What the off path still costs [documented: the code; hypothesis: negligible, unmeasured]:
 
 - At start: the shader `sun_visibility.wesl` is loaded, the debug aids are read, and the
-  hooked copy of `apply_pbr_lighting` is made as a string (lights.rs, `hook_patched`).
+  run's `NVF_LIGHTS_*` defs are set on `pbr_functions` (lights.rs; the hook itself is in the
+  vendored text, #6219).
 - Every frame: run-condition checks (`resource_changed`, `marking_needed`, the cloud
   producer's switch and change checks), extraction's early return and preparation's empty
   query; in the vendored bevy_pbr, the views' query reads an optional component
@@ -147,14 +164,11 @@ views is built again, as any view key change does; it is the only thing that doe
   `nvf_sun_visibility(pos, L, 1.0, view_z)` (water casts and receives no cascade shadow).
   The reflection image is not multiplied. The water body is lit by `apply_pbr_lighting`
   and takes V through the hook.
-- The first-person arms' `with_shade_light` (`engine/nvf-assets/src/nif_material.wesl`)
-  rebuilds the sun's part of their light from two `apply_pbr_lighting` results (module
-  notes of nif_material.rs, "Shade light"). With the sun's value V(C) in both (C = 1 for
-  the unshadowed one) and the shade light's unchanged:
-  `missing = (V(1) − V(own)) + share × (1 − shade)` and
-  `k = (V(1) + share − V(wanted)) / missing`. With V(C) = C (no def, or indoors) these are
-  the old `(1 − own) + share × (1 − shade)` and `(1 + share − wanted) / missing` term for
-  term; the derivation is in the shader. The finished colour is not multiplied.
+- The first-person arms (`SHADE_LIGHT`, `engine/nvf-assets/src/nif_material.wesl`
+  `apply_shade_light`) compute `wanted = min(shade, shadow_past_body)` and pass it into
+  vendored `bevy_pbr`'s `apply_pbr_lighting` before its `NVF_SUN_VISIBILITY`
+  hook runs: the sun takes `V(wanted)` inside the single lighting pass and the auxiliary
+  shade light (`ArmsShade`, never flagged with `OUTDOOR_SUN_BIT`) is zeroed directly.
 - Terrain: see §5a.
 
 ## 5a. Terrain shadows (#2671, stage T2)
@@ -174,6 +188,19 @@ shadows; off by default and in every preset; Continue waits for its pipelines), 
 formulas, their reasons, what is unmeasured and what is open for tuning:
 [terrain-shadows.md, "T2: the receivers"](terrain-shadows.md#t2-the-receivers). Smoke:
 `terrain-shadows`.
+
+Since #6074 the shadow-height map behind T is marched with a maximum mipmap of the
+heights [documented: A. Tevs, I. Ihrke, H.-P. Seidel, "Maximum mipmaps for fast, accurate,
+and scalable dynamic height field rendering", I3D 2008], so narrow distant ridges are no
+longer stepped over; under Physical lighting (§3.25 of graphics-enhanced.md) the heights
+are a 1,024 × 1,024 grid of 128-unit texels over the same 131,072 units, raised by the
+Level-4 object LOD blocks (mesas, cliffs, large buildings), with a cache of at most 128
+rasterised LOD squares [design]. T reads the texel size from the uniform, so nothing here
+changes with the grid. The details and constants:
+[terrain-shadows.md, "T0: the height source" and "The march"](terrain-shadows.md#t0-the-height-source).
+The sun's cascades (C) are not changed by it: Longer sun shadows reaches 1.5 times the
+shadow distance in both lighting modes, and T takes over where the last cascade ends
+(terrain-shadows.md, "The sun's cascades are not changed by this feature").
 
 ## 6. Not yet proved
 
@@ -204,7 +231,7 @@ pipeline; the cost, on and off.
 - The producer drops compositions from before a worldspace or weather change and clears
   its output on world travel; the wind's displacement is accumulated, so a direction
   change turns the drift and never moves the pattern (cloud_shadows.rs module notes).
-- Smoke: `cloud-shadows` (tools/smoke/scenarios.toml).
+- Smoke: `cloud-shadows` (tools/smoke/scenarios/).
 - The label says "(experimental)", after the existing parenthesised suffix of "3D scopes
   (test)" (settings.rs; translated in each lang file), and the note says the look is still
   being tuned: the relative rule (§7a) and the calibration (§8) are first values.
@@ -274,3 +301,13 @@ aid `NVF_PLAY_DEBUG_CLOUD_SHADOW=<plane height>,<repeat>,<strength>[,<direction>
   are still open.
 - Night: the moon's light takes the same factor at the same strength [engineering choice,
   not looked at].
+
+## 9. One sun contact term a frame
+
+[design: roadmap decision of 2026-12-09, #6214; graphics-enhanced.md §8.4] A frame has at
+most one screen-space term that darkens the sun's direct light near a contact. Today that
+is the occlusion pass's sun contact under Physical lighting (with Ambient occlusion on;
+graphics-enhanced.md §3.25). Where the Bend
+screen-space sun shadows row (#5963) is on, Bend is that term and the occlusion pass's contact is skipped, so
+the two never both darken a pixel. A feature that adds another such term says here which
+one it replaces.

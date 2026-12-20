@@ -1,0 +1,82 @@
+{
+  "schema": "nvf.nvse.probe.catalog/1",
+  "catalog_id": "wave6d14_sup_dump_load_order",
+  "description": "Wave 6D-14 isolated-staging SUP NVSE probe invoking DumpLoadOrder and immediately inspecting SUPNVSE.log via ReadStringFromFile in the same script, printing the first, middle, and last lines of the load-order block.",
+  "game_version": "Fallout: New Vegas 1.4.0.525 (040020D0)",
+  "xnvse_version": "6.4.9",
+  "official_masters": [
+    "FalloutNV.esm",
+    "DeadMoney.esm",
+    "HonestHearts.esm",
+    "OldWorldBlues.esm",
+    "LonesomeRoad.esm",
+    "GunRunnersArsenal.esm",
+    "CaravanPack.esm",
+    "ClassicPack.esm",
+    "MercenaryPack.esm",
+    "TribalPack.esm"
+  ],
+  "extender_versions": {
+    "JIP LN NVSE": "57.30 (5730)",
+    "SUP NVSE Plugin": "855"
+  },
+  "batches": [
+    {
+      "id": "w6d14_sup_dump_load_order",
+      "title": "Wave 6D-14 SUP NVSE DumpLoadOrder log format probe",
+      "extender": "SUP NVSE Plugin / JIP LN NVSE",
+      "required_plugins": [
+        "jip_nvse.dll",
+        "supNVSE.dll"
+      ],
+      "probes": [
+        {
+          "id": "w6d14_sup_dump_load_order",
+          "bucket": "ext_sup5",
+          "extender": "SUP NVSE Plugin",
+          "required_plugins": [
+            "jip_nvse.dll",
+            "supNVSE.dll"
+          ],
+          "optional_extender": false,
+          "requires_world": true,
+          "mutates_state": true,
+          "requires_fixture": null,
+          "requires_isolated_staging": true,
+          "spec_file": "docs/spec-notes/ext-sup5.md",
+          "spec_line": 82,
+          "functions_tested": [
+            "DumpLoadOrder",
+            "ReadStringFromFile"
+          ],
+          "claim": "Invoke SUP NVSE DumpLoadOrder and immediately read SUPNVSE.log in the same script inside an isolated staging copy to observe the appended opening marker, XX (D):Plugin rows, and closing marker.",
+          "expected": "Print line count and first (---Load order---), middle (05 (5):GunRunnersArsenal.esm), and last (---Load order end---) lines of the load-order block in SUPNVSE.log.",
+          "script_lines": [
+            "DumpLoadOrder",
+            "string_var sLog = ReadStringFromFile \"SUPNVSE.log\"",
+            "array_var aL = sv_Split sLog \"%r\"",
+            "int iN = ar_Size aL",
+            "int iStart = 0",
+            "int iIdx = 0",
+            "while iIdx < iN",
+            "  string_var sCur = aL[iIdx]",
+            "  if (sv_Find \"---Load order---\" sCur) >= 0",
+            "    let iStart := iIdx",
+            "  endif",
+            "  let iIdx += 1",
+            "loop",
+            "string_var sFirst = \"\"",
+            "string_var sMid = \"\"",
+            "string_var sLast = \"\"",
+            "if iN > iStart",
+            "  let sFirst := aL[iStart]",
+            "  let sMid := aL[iStart + ((iN - iStart) / 2)]",
+            "  let sLast := aL[iN - 1]",
+            "endif",
+            "PrintToConsole \"PROBE|w6d14_sup_dump_load_order|pre=%g|n=%g|first=[%z]|mid=[%z]|last=[%z]\" iStart iN sFirst sMid sLast"
+          ]
+        }
+      ]
+    }
+  ]
+}

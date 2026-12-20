@@ -86,6 +86,51 @@ impl Drop for OwnedFiles {
 }
 
 #[test]
+fn own_texture_size_matches_full_reads_for_dds_headers_and_tga() {
+    let valid = super::tests::authored_rgba_dds(16, 32);
+    let mut bad_magic = valid.clone();
+    bad_magic[0] = b'X';
+    let mut bad_size = valid.clone();
+    bad_size[16..20].fill(0);
+    let mut dx10 = valid[..128].to_vec();
+    dx10[80..84].copy_from_slice(&4u32.to_le_bytes());
+    dx10[84..88].copy_from_slice(b"DX10");
+    for field in [28u32, 3, 0, 1, 0] {
+        dx10.extend(field.to_le_bytes());
+    }
+    dx10.extend_from_slice(&valid[128..]);
+    let files = OwnedFiles::new(&[
+        ("header.dds", valid.clone()),
+        ("dx10.dds", dx10.clone()),
+        ("dx10-short.dds", dx10[..147].to_vec()),
+        ("short.dds", valid[..19].to_vec()),
+        ("short-payload.dds", valid[..130].to_vec()),
+        ("magic.dds", bad_magic),
+        ("zero.dds", bad_size),
+        ("alias.dds", tga(2, 1, 1, 24, 0, &[1, 2, 3])),
+    ]);
+    let data = files.data();
+    let mut pictures = Pictures::load(Some(&data));
+    let mut images = Assets::<Image>::default();
+    for (name, expected) in [
+        ("HEADER.dds", Some(Vec2::new(16.0, 32.0))),
+        ("dx10.dds", Some(Vec2::new(16.0, 32.0))),
+        ("dx10-short.dds", None),
+        ("short.dds", None),
+        ("short-payload.dds", None),
+        ("magic.dds", None),
+        ("zero.dds", None),
+        ("alias.dds", Some(Vec2::ONE)),
+        ("missing.dds", None),
+    ] {
+        let bits = |size: Vec2| [size.x.to_bits(), size.y.to_bits()];
+        let full = pictures.own_sized(name, Some(&data), &mut images, true).map(|(_, _, size)| bits(size));
+        assert_eq!(full, expected.map(bits), "{name}");
+        assert_eq!(own_texture_size(name, &data, true).map(bits), full, "{name}");
+    }
+}
+
+#[test]
 fn corrupt_dds_and_recognizable_invalid_tga_remain_failures_without_image_assets() {
     let bad_dds = b"DDS ".to_vec();
     let bad_tga = tga(10, 1, 1, 32, 32, &[129, 1, 2, 3, 4]);
@@ -123,7 +168,7 @@ fn corrupt_dds_and_recognizable_invalid_tga_remain_failures_without_image_assets
 }
 
 #[test]
-fn original_dds_compression_mips_bc_errors_and_font_decoder_are_preserved() {
+fn original_dds_compression_mips_bc_fallback_and_font_decoder_are_preserved() {
     let block = [0, 248, 0, 0, 0, 0, 0, 0];
     let bytes = dds(2, &[block, block].concat());
     let normal = decode_texture(&bytes, true, nvf_assets::texture::dds_image).unwrap();
@@ -143,11 +188,18 @@ fn original_dds_compression_mips_bc_errors_and_font_decoder_are_preserved() {
     );
     assert_eq!(top.texture_descriptor.mip_level_count, 1);
     assert_eq!(top.data.as_deref(), Some(block.as_slice()));
-    let old_error =
-        nvf_assets::texture::dds_image(&bytes, true, false).expect_err("unsupported BC");
+    // Android's DDS decoder now supports devices without BC sampling. The TGA
+    // admission layer must preserve that exact decoded mip chain and colour intent.
+    let fallback = decode_texture(&bytes, false, nvf_assets::texture::dds_image)
+        .expect("DDS CPU fallback is preserved");
     assert_eq!(
-        decode_texture(&bytes, false, nvf_assets::texture::dds_image).expect_err("same BC refusal"),
-        old_error
+        fallback.texture_descriptor.format,
+        TextureFormat::Rgba8UnormSrgb
+    );
+    assert_eq!(fallback.texture_descriptor.mip_level_count, 2);
+    assert_eq!(
+        fallback.data.as_deref(),
+        Some([255, 0, 0, 255].repeat(4 * 4 + 2 * 2).as_slice())
     );
     let files = OwnedFiles::new(&[("owned_bc.dds", bytes)]);
     let data = files.data();

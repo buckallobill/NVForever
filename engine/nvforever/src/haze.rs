@@ -29,7 +29,9 @@
 //!
 //! **The fog uniform's free fields** carry it (the view bind group does not grow): `bi.z`
 //! the density at the base height (0: off), `directional_light_exponent` the base height
-//! (Bevy y), `directional_light_color.rgb` the haze colour toward the sun, its alpha 0.
+//! (Bevy y), `directional_light_color.rgb` the haze colour toward the sun, its alpha 0, or
+//! minus the weather's own fog far while a visual preset's `fog_density` scales the fog's
+//! distances ([`reach_far_alpha`]: the haze's reach stays the weather's).
 
 use bevy::pbr::{DistanceFog, FogFalloff};
 use bevy::prelude::*;
@@ -154,11 +156,34 @@ pub fn density(near: f32, far: f32, power: f32, strength: f32, wind: f32, multip
     if d.is_finite() && d > 0.0 { d } else { 0.0 }
 }
 
+/// The haze's own far in the fog uniform's `directional_light_color` alpha: 0 (the shader then
+/// takes the fog's far, `be.y`, as before) while a visual preset leaves the fog's distances
+/// alone (`fog_density` exactly 1, `tone_presets.rs`), else minus the weather's unscaled
+/// [`effective_far`]. A preset's `fog_density` scales `be.y` (sky.rs `apply_cell_fog_scaled`);
+/// the haze's reach must not follow it, so that only `[atmosphere] haze` changes the haze. A
+/// negative alpha keeps Bevy's own fog scattering off as 0 does (it runs only above 0) and
+/// passes `GAME_FOG`'s `<= 0` test. Not finite: 0.
+pub fn reach_far_alpha(near: f32, far: f32, fog_density: f32) -> f32 {
+    if fog_density == 1.0 {
+        return 0.0;
+    }
+    let f = effective_far(near, far);
+    if f.is_finite() && f > 0.0 { -f } else { 0.0 }
+}
+
+/// The far `nvf_haze` takes its reach from: the alpha's (negated) when it is below 0
+/// ([`reach_far_alpha`]), else the fog uniform's `be.y`. The shader's mirror, for the tests.
+#[cfg(test)]
+pub fn shader_reach_far(be_y: f32, alpha: f32) -> f32 {
+    if alpha < 0.0 { -alpha } else { be_y }
+}
+
 /// The haze's share for a fragment `distance` away whose height is `rise` above the
 /// camera's (negative below), the camera `camera_above` the base height, with the fog far
-/// `far` (the uniform's, [`effective_far`]): what `nvf_haze` computes. The mean density is
-/// taken over the whole ray, camera to fragment; only the length counted is held to the
-/// reach, so for a fragment at a given height the share never falls with distance.
+/// `far` (the uniform's, [`effective_far`], or the shader's `shader_reach_far`): what `nvf_haze`
+/// computes. The mean density is taken over the whole ray, camera to fragment; only the length
+/// counted is held to the reach, so for a fragment at a given height the share never falls
+/// with distance.
 pub fn share(density: f32, far: f32, distance: f32, camera_above: f32, rise: f32) -> f32 {
     if !density.is_finite() || density <= 0.0 || distance.is_nan() || distance <= 0.0 {
         return 0.0;
@@ -211,7 +236,7 @@ const BEVY_APPLY_FOG: &str = "@if(DISTANCE_FOG)\nfn apply_fog(";
 const BEVY_FOG_CALL: &str = "        return package::render::fog::atmospheric_fog(fog_params, input_color, distance, scattering);";
 /// The call with the haze in the scattering argument (`view_to_world` and
 /// `view_world_position` are `apply_fog`'s own).
-const HAZE_FOG_CALL: &str = "        return package::render::fog::atmospheric_fog(fog_params, input_color, distance, nvf_haze(fog_params, view_to_world, view_world_position, distance, scattering));";
+pub(crate) const HAZE_FOG_CALL: &str = "        return package::render::fog::atmospheric_fog(fog_params, input_color, distance, nvf_haze(fog_params, view_to_world, view_world_position, distance, scattering));";
 
 /// `nvf_haze`, put before `apply_fog`. The `NVF_HAZE_*` words are the Rust constants above,
 /// written in by [`haze_function`].
@@ -222,7 +247,9 @@ const HAZE_FUNCTION: &str = "// NVForever (nvforever haze.rs HAZE_FUNCTION): the
 // weight, 0) for the game's fog (nvforever fog.rs GAME_FOG) in the scattering argument. The fog
 // uniform holds the density at the base height (bi.z; 0: off, the argument goes through as it
 // came), the base height (directional_light_exponent) and the colour toward the sun
-// (directional_light_color.rgb; its alpha stays 0, so Bevy's own scattering stays off).
+// (directional_light_color.rgb; its alpha is 0 or below, so Bevy's own scattering stays off:
+// below 0 it is minus the far the reach is taken from, the weather's own while a visual preset
+// scales the fog's distances, nvforever haze.rs reach_far_alpha; at 0 the fog's far be.y).
 @if(DISTANCE_FOG)
 fn nvf_haze(
     fog_params: mesh_view_types::Fog,
@@ -237,7 +264,11 @@ fn nvf_haze(
     }
     let k: f32 = NVF_HAZE_FALLOFF;
     let lowest: f32 = -NVF_HAZE_BELOW;
-    let reach = min(distance, NVF_HAZE_REACH * fog_params.be.y);
+    var reach_far = fog_params.be.y;
+    if fog_params.directional_light_color.a < 0.0 {
+        reach_far = -fog_params.directional_light_color.a;
+    }
+    let reach = min(distance, NVF_HAZE_REACH * reach_far);
     let base_y = fog_params.directional_light_exponent;
     let y0 = max(view_world_position.y - base_y, lowest);
     let y1 = max(view_world_position.y + view_to_world.y - base_y, lowest);
@@ -279,7 +310,7 @@ fn haze_edits() -> [(&'static str, String); 2] {
 
 /// `source` with [`haze_edits`] made; `None` unless each anchor is there exactly once
 /// (Bevy changed).
-fn haze_patched(source: &str) -> Option<String> {
+pub(crate) fn haze_patched(source: &str) -> Option<String> {
     let edits = haze_edits();
     if edits.iter().any(|(from, _)| source.matches(from).count() != 1) {
         return None;
@@ -297,8 +328,19 @@ const PATCH_PENDING: u8 = 0;
 const PATCH_IN_PLACE: u8 = 1;
 const PATCH_FAILED: u8 = 2;
 
+/// Whether the haze's edits of `pbr_functions` are in place (the aerial perspective, aerial.rs,
+/// composes with its fog call).
+pub(crate) fn edits_in_place() -> bool {
+    PATCH.load(Ordering::Relaxed) == PATCH_IN_PLACE
+}
+
+/// Whether the haze's edits were tried and not made (Bevy changed).
+pub(crate) fn edits_failed() -> bool {
+    PATCH.load(Ordering::Relaxed) == PATCH_FAILED
+}
+
 #[derive(Resource)]
-struct HazeShader {
+pub(crate) struct HazeShader {
     handle: Handle<Shader>,
     patched: bool,
 }
@@ -307,7 +349,7 @@ struct HazeShader {
 /// the switch off the density is 0 and the call gives what it gave). Pipelines that already
 /// use it are rebuilt. Fails safe: Bevy's text not as expected leaves its shader alone and
 /// the haze off. No log line on success (the switch off keeps the log as it was).
-fn patch_haze(mut state: ResMut<HazeShader>, mut shaders: ResMut<Assets<Shader>>) {
+pub(crate) fn patch_haze(mut state: ResMut<HazeShader>, mut shaders: ResMut<Assets<Shader>>) {
     if state.patched {
         return;
     }
@@ -337,10 +379,14 @@ pub struct HazePlugin;
 impl Plugin for HazePlugin {
     fn build(&self, app: &mut App) {
         let handle: Handle<Shader> = app.world().resource::<AssetServer>().load(PBR_FUNCTIONS);
-        app.insert_resource(HazeShader { handle, patched: false })
-            .add_systems(PreUpdate, patch_haze)
-            .add_systems(Update, update_haze.after(crate::sky::update_sky));
+        app.insert_resource(HazeShader { handle, patched: false });
+        add_systems(app);
     }
+}
+
+/// The plugin's systems (apart from its shader handle, for the scheduling test in aerial.rs).
+pub(crate) fn add_systems(app: &mut App) {
+    app.add_systems(PreUpdate, patch_haze).add_systems(Update, update_haze.after(crate::sky::update_sky).in_set(crate::fog::FogWriters));
 }
 
 /// What the log last said of the haze.
@@ -410,11 +456,12 @@ fn clear(fog: &mut DistanceFog) {
 }
 
 /// The haze's figures for the log.
-fn describe(weather: Option<&str>, w: f32, wind: f32, d: f32, far: f32, multiplier: f32) -> String {
+fn describe(weather: Option<&str>, w: f32, wind: f32, d: f32, far: f32, debug_mult: f32, preset_mult: f32) -> String {
     let at = |distance: f32| 100.0 * share(d, far, distance, 0.0, 0.0);
-    let debug = if multiplier != 1.0 { format!(", debug x{multiplier}") } else { String::new() };
+    let debug = if debug_mult != 1.0 { format!(", debug x{debug_mult}") } else { String::new() };
+    let preset = if preset_mult != 1.0 { format!(", preset x{preset_mult:.2}") } else { String::new() };
     format!(
-        "{}: weight {w:.2}, wind x{:.2}{debug}, {:.0} % at 20,000 units and {:.0} % at 60,000 on the base height, reach {:.0}",
+        "{}: weight {w:.2}, wind x{:.2}{debug}{preset}, {:.0} % at 20,000 units and {:.0} % at 60,000 on the base height, reach {:.0}",
         weather.unwrap_or("the weather"),
         wind_factor(wind),
         at(20_000.0),
@@ -425,10 +472,13 @@ fn describe(weather: Option<&str>, w: f32, wind: f32, d: f32, far: f32, multipli
 
 /// Every frame after the sky: with the switch on, outdoors, write the haze's numbers into
 /// the camera's fog from the sky as it is now; otherwise leave the fog as the sky set it.
+#[allow(clippy::too_many_arguments)]
 fn update_haze(
     graphics: Option<Res<crate::graphics::Graphics>>,
     sky: Option<Res<SkyState>>,
     world: Option<Res<WorldData>>,
+    presets: Option<Res<crate::tone_presets::TonePresets>>,
+    creator: Option<Res<nvf_play::creator::CreatorMenu>>,
     time: Res<Time>,
     mut cams: Query<(&Transform, &mut DistanceFog), With<FlyCam>>,
     mut state: Local<HazeState>,
@@ -455,7 +505,7 @@ fn update_haze(
         state.logged = None;
         return;
     };
-    let multiplier = *state.debug.get_or_insert_with(|| match debug_multiplier(std::env::var(DEBUG_VAR).ok().as_deref()) {
+    let base_multiplier = *state.debug.get_or_insert_with(|| match debug_multiplier(std::env::var(DEBUG_VAR).ok().as_deref()) {
         Ok(Some(m)) => {
             info!("debug switch {DEBUG_VAR}: the desert haze's density x{m}");
             m
@@ -466,13 +516,18 @@ fn update_haze(
             1.0
         }
     });
+    let in_studio = creator.as_deref().is_some_and(nvf_play::creator::CreatorMenu::in_studio);
+    let preset_atmo = presets.as_deref().map(|t| t.effective_atmosphere(in_studio, sky.interior.is_some(), sky.sun_elevation()));
+    let preset_haze = preset_atmo.map_or(1.0, |a| a.haze);
+    let fog_density = preset_atmo.map_or(1.0, |a| a.fog_density);
+    let multiplier = if preset_haze == 1.0 { base_multiplier } else { base_multiplier * preset_haze };
 
     // The weather's fog, as the sky gave it to the fog uniform this frame (sky.rs update_sky).
     let range = sky.fog_override.map(|(n, f)| (n, f, 1.0)).or_else(|| sky.fog());
     let (near, far, strength) = range.unwrap_or((0.0, 0.0, 0.0));
     let power = sky.fog_power();
     let wind_now = f32::from(sky.weather.wind_speed);
-    let wind = sky.prev.as_ref().map_or(wind_now, |p| f32::from(p.wind_speed) + (wind_now - f32::from(p.wind_speed)) * sky.fade);
+    let wind = sky.look.prev.as_ref().map_or(wind_now, |p| f32::from(p.wind_speed) + (wind_now - f32::from(p.wind_speed)) * sky.look.fade);
     let w = weight(near, far, power, strength);
     let d = density(near, far, power, strength, wind, multiplier);
     let far_now = effective_far(near, far);
@@ -492,8 +547,9 @@ fn update_haze(
     let base = follow(state.base, ground, time.delta_secs(), seconds);
     state.base = Some(base);
 
-    // Into the fog uniform's free fields (Bevy y is game z).
-    let colour = Color::LinearRgba(LinearRgba::new(target[0], target[1], target[2], 0.0));
+    // Into the fog uniform's free fields (Bevy y is game z). The alpha carries the haze's own
+    // far while a visual preset's fog_density moves the fog's (`reach_far_alpha`; 0 otherwise).
+    let colour = Color::LinearRgba(LinearRgba::new(target[0], target[1], target[2], reach_far_alpha(near, far, fog_density)));
     if fog.directional_light_color != colour {
         fog.directional_light_color = colour;
     }
@@ -513,14 +569,14 @@ fn update_haze(
     let name = sky.weather.edid.as_deref();
     if !state.active {
         state.active = true;
-        info!("haze: desert haze on: {}, base z {base:.0}", describe(name, w, wind, d, far_now, multiplier));
+        info!("haze: desert haze on: {}, base z {base:.0}", describe(name, w, wind, d, far_now, base_multiplier, preset_haze));
         state.logged = Some(Logged { weather: name.map(str::to_string), weight: w, density: d });
     } else if sky.time_scale <= 0.0 {
         let notable = state.logged.as_ref().is_none_or(|l| {
             l.weather.as_deref() != name || (l.weight - w).abs() >= 0.1 || (d > 0.0) != (l.density > 0.0) || (l.density > 0.0 && !(0.8..=1.25).contains(&(d / l.density)))
         });
         if notable {
-            info!("haze: {}", describe(name, w, wind, d, far_now, multiplier));
+            info!("haze: {}", describe(name, w, wind, d, far_now, base_multiplier, preset_haze));
             state.logged = Some(Logged { weather: name.map(str::to_string), weight: w, density: d });
         }
     }
@@ -696,6 +752,51 @@ mod tests {
         }
     }
 
+    /// A visual preset's `fog_density` moves the fog's far (`be.y`), never the haze: its reach
+    /// and optical depth stay what they are at 1 for every value in the preset's range, and
+    /// Default leaves the uniform's alpha at 0 (the shader's old path).
+    #[test]
+    fn a_preset_fog_density_leaves_the_haze_as_it_is() {
+        let (near, far, power) = CLEAR;
+        let mut sky = SkyState::default();
+        sky.fog_override = Some((near, far));
+        // The fog uniform's far as the sky writes it (sky.rs apply_cell_fog_scaled).
+        let be_y = |fog_density: f32| {
+            let mut fog = DistanceFog::default();
+            crate::sky::apply_cell_fog_scaled(&sky, &mut fog, 1.0, false, fog_density, 1.0, 1.0);
+            match fog.falloff {
+                FogFalloff::Atmospheric { extinction, .. } => extinction.y,
+                FogFalloff::Linear { end, .. } => end,
+                other => panic!("{other:?}"),
+            }
+        };
+        let reach_far = |fog_density: f32| shader_reach_far(be_y(fog_density), reach_far_alpha(near, far, fog_density));
+        assert_eq!(reach_far_alpha(near, far, 1.0), 0.0, "Default: the alpha as before");
+        let base = reach_far(1.0);
+        assert_eq!(base, be_y(1.0));
+        assert_eq!(base, effective_far(near, far));
+        // The density is the weather's (update_haze reads the unscaled range): no fog_density in it.
+        let d = density(near, far, power, 1.0, WIND_NORMAL, 1.0);
+        assert!(d > 0.0);
+        for fog_density in [0.0, 2e-4, 0.1, 0.5, 1.0, 2.0, 3.0] {
+            assert_eq!(reach_far(fog_density), base, "fog_density {fog_density}: the reach's far");
+            for distance in [1_000.0, 20_000.0, 60_000.0, 99_999.0, 150_000.0, 1e6] {
+                for (camera_above, rise) in [(128.0, 0.0), (0.0, 2_000.0), (2_000.0, -3_000.0)] {
+                    assert_eq!(
+                        share(d, reach_far(fog_density), distance, camera_above, rise),
+                        share(d, base, distance, camera_above, rise),
+                        "fog_density {fog_density}, distance {distance}"
+                    );
+                }
+            }
+        }
+        // The fog itself still follows the preset: farther below 1, nearer above.
+        assert!(be_y(0.5) > base && be_y(0.1) > be_y(0.5) && be_y(2.0) < base && be_y(3.0) < be_y(2.0));
+        // A far that is not finite gives no alpha (the fog's far then, as before).
+        assert_eq!(reach_far_alpha(0.0, f32::INFINITY, 0.5), 0.0);
+        assert_eq!(shader_reach_far(5_000.0, 0.0), 5_000.0);
+    }
+
     #[test]
     fn the_sun_colour_is_gone_at_night() {
         let fog = [0.3, 0.35, 0.45];
@@ -812,6 +913,7 @@ mod tests {
     directional_light_exponent: f32,
     bi: vec3<f32>,
     mode: u32,
+    nvf_params: array<vec4<f32>, 3>,
 }
 struct DirectionalLight {
     color: vec4<f32>,

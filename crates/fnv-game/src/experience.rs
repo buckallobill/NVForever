@@ -36,6 +36,7 @@ pub const DEFAULT_XP_BUMP: f64 = 150.0;
 
 /// Where experience came from ([`award`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u32)]
 pub enum Source {
     Kill,
     PickLock,
@@ -75,24 +76,29 @@ impl Source {
 /// 1.25 to 1.5 by level, Logan's Loophole's 0 (all with conditions on the player)], then
 /// it is added to `PlayerState::xp`. The result drops its fraction, as `RewardXP` does
 /// with its number, after rounding to thousandths [hypothesis: the meter and the Pip-Boy
-/// show whole numbers; design: the rounding undoes the 32-bit factors' error]. Nothing
-/// is earned from a gain of 0 or less, and a loss is not changed by perks (`RewardXP`
-/// with a negative number) [hypothesis]. The experience added. Logged `xp: +<n> XP from
-/// <source>[ (<amount> before <perk>, ...)]`.
+/// show whole numbers; design: the rounding undoes the 32-bit factors' error]. A loss
+/// (`RewardXP` with a negative number) goes through the same factors, so `-n` then `n`
+/// nets 0 (Skilled: -1000 takes 900); the experience can go below 0, nothing clamps it,
+/// and no level is taken away [observed: observer batch o37 on #6977]. The player's XP
+/// tweak scales a loss as it does a gain, so the two still net 0 [design]; the code
+/// mods' XP hook sees gains only (its output is nonnegative). The experience added.
+/// Logged `xp: <+n|-n> XP from <source>[ (<amount> before <perk>, ...)]`.
 pub fn award(g: &mut Game, source: Source, amount: f64) -> f64 {
     if amount == 0.0 {
         return 0.0;
     }
-    let (gained, by) = if amount > 0.0 {
-        let (v, by) = g.entry_point(FormId::PLAYER_REF, crate::perks::ADJUST_EXPERIENCE_POINTS, amount);
-        // The player's XP tweak, after the perks [design: docs/design/tweaks.md].
-        let v = v * g.tweaks.xp_multiplier;
-        // The factors are 32-bit (1.3 is 1.2999999523): to thousandths first, so that
-        // 100 × 1.3 is 130, not 129.
-        (((v.max(0.0) * 1000.0).round() / 1000.0).trunc(), by)
+    let (v, by) = g.entry_point(FormId::PLAYER_REF, crate::perks::ADJUST_EXPERIENCE_POINTS, amount);
+    // The player's XP tweak, after the perks [design: docs/design/tweaks.md].
+    let v = v * g.tweaks.xp_multiplier;
+    let v = if amount > 0.0 {
+        g.code_mod_hook(crate::code_mod::Hook::XpReward { source: source as u32 }, v).max(0.0)
     } else {
-        (amount.trunc(), Vec::new())
+        // A loss stays a loss (a negative factor would make it a gain).
+        v.min(0.0)
     };
+    // The factors are 32-bit (1.3 is 1.2999999523): to thousandths first, so that
+    // 100 × 1.3 is 130, not 129; the fraction is dropped towards 0 either way.
+    let gained = ((v * 1000.0).round() / 1000.0).trunc();
     g.player.xp += gained;
     if by.is_empty() {
         tracing::info!("xp: {gained:+} XP from {}", source.name());
@@ -219,26 +225,24 @@ pub fn standing(g: &Game) -> Standing {
     Standing { xp: g.player.xp, level, max: max_level(g), this: total_for(level, base, bump), next: total_for(level + 1, base, bump) }
 }
 
-/// Whether the player has the experience for the next level and is under the cap, and
-/// is not in character generation: there "the player will not level up (although XP will
-/// accumulate" [documented: GECK wiki SetInCharGen]; after `SetInCharGen 0` the levels
-/// earned meanwhile come one after another.
+/// Whether the player has the experience for the next level and is under the cap, is
+/// not in character generation (`SetInCharGen 1` [documented: GECK wiki SetInCharGen]),
+/// and has not had the level-up menu disabled by `ToggleLevelUpMenu 0` [documented:
+/// GECK wiki ToggleLevelUpMenu]. After re-enabling, levels earned meanwhile come one
+/// after another.
 pub fn level_up_due(g: &Game) -> bool {
-    !g.player.in_chargen && standing(g).due()
+    !g.player.in_chargen && g.level_up_menu_enabled() && standing(g).due()
 }
 
 /// The living actors that keep the level-up menu shut: those fighting the player
 /// (Combat) or searching for them (Alert, Lost: the sneak word's [CAUTION]) with the
 /// player among their targets or an alarm the player raised [owner, 2026-10-16: "the
 /// level up screen should not show up until the player is out of combat and not in a
-/// cautious state (enemies are looking for the player)"].
+/// cautious state (enemies are looking for the player)"]. Who counts is the sneak word's
+/// rule ([`Game::hunts_player`]): not a disabled actor, one with its AI off, nor one
+/// searching for a player it would not attack (#3139).
 pub fn hunters(g: &Game) -> usize {
-    let me = FormId::PLAYER_REF;
-    g.awareness
-        .actors
-        .iter()
-        .filter(|(id, a)| a.state.in_combat() && !g.is_dead(**id) && (a.targets.contains_key(&me) || a.alarms.iter().any(|x| x.owner == me)))
-        .count()
+    g.awareness.actors.keys().filter(|&&id| g.hunts_player(id)).count()
 }
 
 /// The player takes the level earned: the level goes up by one and the level-up menu

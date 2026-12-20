@@ -231,12 +231,13 @@ impl Game<'_> {
         if r == FormId::PLAYER_REF || self.is_dead(r) || !self.present(r) || self.is_ghost(r) {
             return Some(Refusal::NotAllowed);
         }
-        if self.extra.get(&r).is_some_and(|e| e.teammate || e.out_cold()) {
+        if self.has_teammate_flag(r) || self.extra.get(&r).is_some_and(|e| e.out_cold()) {
             return Some(Refusal::NotAllowed);
         }
-        let creature = base_of(self, r).and_then(|b| self.data.actors.get(&b)).is_some_and(|d| &d.sig == b"CREA");
-        if creature && !self.base_data_def(r).is_some_and(|d| d.allow_pickpocket) {
-            return Some(Refusal::NotAllowed);
+        if let Some((id, d)) = self.base_data_source(r) {
+            if &d.sig == b"CREA" && !self.acbs_flag(id, d, crate::actor_values::acbs::ALLOW_PICKPOCKET, |d| d.allow_pickpocket) {
+                return Some(Refusal::NotAllowed);
+            }
         }
         let fighting_player = self.awareness.get(r).is_some_and(|a| a.state.in_combat() && a.targets.contains_key(&FormId::PLAYER_REF));
         // The player's tweak lets a fleeing actor's pockets be picked [design: docs/design/tweaks.md].
@@ -310,7 +311,8 @@ impl Game<'_> {
     /// victim's base), so karma as for any theft (`crime.md` §3.1: an unseen theft costs
     /// karma too), and one more Pockets Picked [hypothesis: one per successful take].
     pub fn pickpocket_took(&mut self, victim: FormId, item: FormId, count: i32) {
-        if let Some(owner) = base_of(self, victim) {
+        let owner = base_of(self, victim);
+        if let Some(owner) = owner {
             let o = Ownership { owner, rank: None, from_cell: false };
             let s = self.crime_settings();
             if self.karma_for_theft_from(&o) {
@@ -319,6 +321,7 @@ impl Game<'_> {
             }
         }
         self.count_stat(crate::misc_stats::POCKETS_PICKED, 1.0);
+        self.itr_steal(Some(victim), item, owner, count);
     }
 
     /// The victim noticed the player's hand in its pocket: it says Pickpocket, turns on
@@ -339,6 +342,7 @@ impl Game<'_> {
             self.caught_detects(victim);
         }
         let owner = base_of(self, victim);
+        self.itr_witnessed(Kind::Pickpocket, Some(victim), &[victim]);
         self.crimes.notes.push(Note::Crime { kind: Kind::Pickpocket, victim: owner, seen_by: vec![victim], hostile: if turned { vec![victim] } else { Vec::new() } });
         turned
     }
@@ -354,6 +358,14 @@ impl Game<'_> {
         if let Some(at) = crate::awareness::position(self, FormId::PLAYER_REF) {
             self.observe_threat(victim, FormId::PLAYER_REF, &det, at);
         }
+    }
+
+    /// Build a planted [`Explosive`] payload from an `EXPL` form (or `TempCloneForm` of
+    /// one) using its live session traits (`Game::explosion_traits`, respecting
+    /// `SetExplosionTraitNumeric` damage and `SetExplosionTraitForm` `EITM` overrides).
+    pub fn explosive_from_explosion(&self, explosion: FormId, resist: Option<u16>) -> Option<Explosive> {
+        let t = self.explosion_traits(explosion)?;
+        Some(Explosive { damage: f64::from(t.damage), resist, enchantment: t.enchantment })
     }
 
     /// The player placed `item` in `victim`'s pocket, a live explosive (the engine knows
@@ -433,7 +445,7 @@ impl Game<'_> {
             .into_iter()
             .flatten()
             .filter(|ei| {
-                let Some(m) = data.magic_effects.get(&ei.effect) else { return false };
+                let Some(m) = self.magic_effect_def(ei.effect) else { return false };
                 let harmful = m.has(crate::data::MagicEffectDef::DETRIMENTAL) || m.has(crate::data::MagicEffectDef::HOSTILE);
                 harmful && ei.magnitude > 0 && ei.actor_value.or(m.actor_value) == Some(crate::actor_values::HEALTH)
             })
@@ -489,7 +501,7 @@ impl Game<'_> {
             let killed = self.explosive_harms(p.victim, &p.blast);
             if killed {
                 let weapon = crate::functions::equipped_weapon_of(self, FormId::PLAYER_REF);
-                self.extra.entry(p.victim).or_default().last_hit = Some(crate::game::LastHit { attacker: Some(FormId::PLAYER_REF), weapon, location: -1, critical: false });
+                self.extra.entry(p.victim).or_default().last_hit = Some(crate::game::LastHit { attacker: Some(FormId::PLAYER_REF), weapon, location: -1, critical: false, explosion: false });
                 self.pickpocket.blast_witnesses = p.seen_by;
                 self.kill(p.victim, Some(FormId::PLAYER_REF));
                 self.pickpocket.blast_witnesses.clear();

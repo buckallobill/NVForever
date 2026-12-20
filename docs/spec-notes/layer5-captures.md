@@ -564,25 +564,27 @@ without dialogue (`EvaluatePackage`, then xNVSE's `GetCurrentPackage`; `q5b_tria
   The run-on subject of these conditions is the package's actor; GetQuestVariable,
   GetStage, GetObjectiveDisplayed and GetQuestCompleted do not depend on it.
 
-**(c) Stray Else/ElseIf/EndIf.** TecMineHostage (FalloutNV SCPT 0x00123191) compiles
-`if GetDead == 0 … endif / elseif GetDead == 1 / activate / endif` in its OnActivate
-block. Its only effect is that `Activate` (the default activation, a dead hostage's loot
-menu), so it can be seen only when the block runs on a dead hostage. A scripted
-`Activate player` never runs the block (finding f), so the first trials (dead hostage →
+**(c) Stray Else/ElseIf/EndIf.** TecMineHostage (FalloutNV SCPT 0x00123191) has, in its
+OnActivate block, a condition on the hostage being alive whose block is closed, followed
+by an ElseIf on the hostage being dead with no open If before it, a call to the default
+activation inside it, and a closing EndIf. Its only effect is that default activation (a
+dead hostage's loot menu), so it can be seen only when the block runs on a dead hostage.
+A scripted `Activate player` never runs the block (finding f), so the first trials (dead hostage →
 loot menu) showed nothing about the marker. With `Activate player 1` (`q5b_trial_test3`,
 scenario `L5.quest.dead_activation`, both runs):
 - a dead actor without an OnActivate block (a Techatticup legionary) → loot menu (default);
 - ED-E's disabled body (dead; its OnActivate sets `vDialogueEDE.bEDEExamined` and shows a
   message, never calls Activate) → message box, variable 1, **no** loot menu: the block
   replaces the default on a dead actor too;
-- the dead hostage → **loot menu**: the `activate` after the stray ElseIf ran;
+- the dead hostage → **loot menu**: the default activation after the stray ElseIf ran;
 - the living hostage with `Freed` 1 → nothing opens; with `Freed` 0 → its message box.
 A clearer case is a quest script: BeatrixFX (0x0017BA11, script 0x0017B778, delay 0.1 s)
-counts `timer` up with GetSecondsPassed; after `if timer > 1.5 && bump == 0 … endif` come
-six `elseif timer > T && bump == n … endif` pairs (T = 2, 2.3, 2.5, 3.5, 4.5, 5.5) that set
-`bump` to n + 1. After StartQuest, `bump` went 0 → 1 → 2 → … → 7, each step at the first
-run past its threshold (timer 1.547, 2.062, 2.375, 2.547, 3.562, 4.547, 5.562 s), and at
-9.078 s the closing `if timer > 9` stopped the quest (`q5b_trial_test3`; scenario
+counts a timer up with GetSecondsPassed. A first If, on the timer passing a threshold
+while a step counter is 0, is closed; six stray ElseIfs follow, each closed by its own
+EndIf, each testing a later threshold together with the next step number and advancing
+the counter by one. After StartQuest, the counter (`bump`) went 0 → 1 → 2 → … → 7, each
+step at the first run past its threshold (timer 1.547, 2.062, 2.375, 2.547, 3.562, 4.547,
+5.562 s), and at 9.078 s a last condition, on the timer passing 9 s, stopped the quest (`q5b_trial_test3`; scenario
 `L5.quest.stray_elseif`, both runs: values 0…7, then not running, `reset` 0, `bump` 7). So
 an ElseIf reached after its chain was closed tests its condition and runs its body when
 true. Whether a branch taken just before it would suppress it is not exercised (no two
@@ -594,12 +596,13 @@ thresholds fell in one run) [hypothesis: the marker acts as a new If].
   OnActivate block is empty), sampled every game loop, changed on every loop before,
   across and after `Activate player 1` (2–3 ticks of 1/64 s per loop; `q5b_trial_doc2`,
   `q5b_trial_doc3`): no run is skipped or doubled on the activation frame.
-- OnActivate runs inside the Activate call: the house door's OnActivate
-  (`set DocMitchellREF.PlayerLeft to 1`, then `activate`) had set the variable when it was
+- OnActivate runs inside the Activate call: the house door's OnActivate (which sets a
+  variable on DocMitchellREF and then calls the default activation) had set the variable
+  when it was
   read on the next line of the script that called `Activate player 1`, and the player was
   outside afterwards (scenario `L5.quest.ref_activation`, both runs).
-- OnAdd and GameMode of an item: JarPistolPowder (OnAdd Player sets `killme`; GameMode
-  adds 200 PowderPistol and calls RemoveMe). In the script that added the jar: jar 1,
+- OnAdd and GameMode of an item: JarPistolPowder (its OnAdd, when the player takes it,
+  sets a flag; its GameMode then gives the player 200 PowderPistol and removes the jar). In the script that added the jar: jar 1,
   powder 0; at the first sample one frame later: jar 0, powder 200 (`q5b_trial_doc`;
   scenario `L5.quest.onadd_gamemode`, both runs). So an item's GameMode runs while it is
   in the player's inventory, and its OnAdd had run before that GameMode, at the latest in
@@ -848,18 +851,18 @@ Great Khans (30), Followers (50), Freeside (70) (scale = the REPU's DATA value, 
   fame or infamy below 15 % counts as none (fame 1 of 10: all three axes 1).
 - **Grid.** Fame and infamy each at 0, 5, … 100 % of the scale (21 × 21) on all five
   reputations: identical tables, a 4 × 4 grid of the two levels. GetReputationThreshold
-  (mixed, good, bad) and the title from the GECK wiki's GetReputationThreshold page
-  [documented]:
+  (mixed, good, bad):
 
 | fame level \ infamy level | 0 (< 15 %) | 1 (15–50 %) | 2 (50–100 %) | 3 (≥ 100 %) |
 |---|---|---|---|---|
-| 0 | 1, 1, 1 Neutral | 0, 0, 4 Shunned | 0, 0, 5 Hated | 0, 0, 6 Vilified |
-| 1 | 0, 4, 0 Accepted | 3, 0, 0 Mixed | 0, 0, 2 Sneering Punk | 0, 0, 3 Merciful Thug |
-| 2 | 0, 5, 0 Liked | 0, 2, 0 Smiling Troublemaker | 4, 0, 0 Unpredictable | 2, 0, 0 Dark Hero / Soft-Hearted Devil |
-| 3 | 0, 6, 0 Idolized | 0, 3, 0 Good-Natured Rascal | 2, 0, 0 Dark Hero / Soft-Hearted Devil | 5, 0, 0 Wild Child |
+| 0 | 1, 1, 1 | 0, 0, 4 | 0, 0, 5 | 0, 0, 6 |
+| 1 | 0, 4, 0 | 3, 0, 0 | 0, 0, 2 | 0, 0, 3 |
+| 2 | 0, 5, 0 | 0, 2, 0 | 4, 0, 0 | 2, 0, 0 |
+| 3 | 0, 6, 0 | 0, 3, 0 | 2, 0, 0 | 5, 0, 0 |
 
-  Exactly one axis is non-zero, except Neutral, where all three are 1 (as the wiki says).
-  Which of the two names of mixed 2 the game shows is not visible through these functions
+  Exactly one axis is non-zero, except with neither fame nor infamy, where all three are 1
+  (as the wiki says). Fame 2 with infamy 3 and fame 3 with infamy 2 share mixed tier 2;
+  which title the game shows for each is not visible through these functions
   [hypothesis: it depends on which level is higher].
 
 **(b) Effect scripts of aid items** (`q5c_trial_fx`, save `nvfdoc`; scenarios
@@ -989,7 +992,7 @@ C:/fnv-private/goldens/quest3/quest3_<name>.trace.json`.
 - Script order: one quest script against one kind of object script (§9.3 c). Effect
   scripts, inventory items' scripts and actors' scripts against quest scripts in a frame
   are not captured; MenuMode quest delays still not (scripts.md §10).
-- Which name of mixed level 2 (Dark Hero or Soft-Hearted Devil) applies, and anything that
+- Which title the original shows for each of the two cells of mixed tier 2, and anything that
   is shown only in the Pip-Boy, are not visible through script functions.
 - Effects: a duration-0 effect's Update and Finish run inside the call or not at all (not
   distinguishable with RestoreAllLimbs, whose three blocks do the same). Effects on actors

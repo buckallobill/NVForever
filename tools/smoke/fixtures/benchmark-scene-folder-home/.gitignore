@@ -1,0 +1,6 @@
+# NVForever's home for the benchmark-scene-folder smoke scenario: only the made-up scene
+# files under benchmark-scenes/ are the fixture; a run writes its reports, logs and cache
+# beside them.
+/*
+!/.gitignore
+!/benchmark-scenes/

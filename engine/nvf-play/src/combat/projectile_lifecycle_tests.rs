@@ -61,7 +61,7 @@ fn lifecycle_app_from(plugin: fnv_esm::Plugin, flags: u16) -> App {
         .add_message::<PlaySound>().add_message::<crate::sfx::ScaledSound>().add_message::<ActorHit>().add_message::<ActorPush>()
         .add_message::<ImpactFx>().add_message::<WeaponBroken>().add_message::<Knockback>()
         .add_message::<ExplosionFx>().add_message::<crate::world_sounds::ImpactPicked>()
-        .add_message::<crate::RefChanged>().add_message::<crate::Travel>()
+        .add_message::<crate::RefChanged>().add_message::<crate::Travel>().add_message::<crate::seamless::PlaceSwap>()
         .add_message::<CasingFx>().add_message::<LoopSound>()
         .add_systems(Startup, init_combat)
         .add_systems(Update, (super::super::fire, actor_attacks, fly, leave_space_shots).chain());
@@ -300,6 +300,41 @@ fn natural_expiry_travel_and_no_runtime_keep_their_existing_boundaries() {
     a.world_mut().remove_resource::<ScriptState>().unwrap();
     step(&mut a, 1.0 / 60.0);
     assert!(a.world().resource::<Combat>().flying.iter().any(|f| f.rref == Some(last)), "missing runtime is not a deletion request");
+}
+
+/// #5771: a seamless door's crossing leaves the place left's shots behind, as a door
+/// travel's loading screen does (#1986): the flight in the air and the hitscan hit on its
+/// way are dropped with their script references, and the hit is never delivered in the
+/// place entered, whose coordinates the place left can share.
+#[test]
+fn a_seamless_crossing_drops_the_place_lefts_flights_and_hits() {
+    use crate::seamless::{PlaceSwap, SwapMode};
+    let swap = PlaceSwap {
+        from: crate::Location { world: 1, interior: Some(CELL.0) },
+        to: crate::Location { world: 1, interior: Some(0x7777) },
+        door: 0x100,
+        partner: 0x101,
+        cell: 0x7777,
+        feet: [0.0; 3],
+        heading_deg: 0.0,
+        mode: SwapMode::Cut,
+    };
+    let mut a = lifecycle_app(0, 1, 5000.0);
+    let (r, id) = launch(&mut a, "OwnedGun");
+    a.world_mut().resource_mut::<Messages<PlaceSwap>>().write(swap);
+    step(&mut a, 1.0 / 60.0);
+    retired(&a, r, id);
+    assert!(a.world().resource::<Combat>().flying.is_empty());
+    let mut a = lifecycle_app(1, 1, 5000.0);
+    ground_and_down(&mut a);
+    let (r, id) = launch(&mut a, "OwnedGun");
+    assert_eq!(a.world().resource::<Combat>().pending.len(), 1);
+    a.world_mut().resource_mut::<Messages<PlaceSwap>>().write(swap);
+    step(&mut a, 1.0 / 60.0);
+    retired(&a, r, id);
+    assert!(a.world().resource::<Combat>().ghosts.is_empty());
+    step(&mut a, 0.2);
+    assert_eq!(a.world().resource::<CombatStats>().world_hits, 0, "the hit due in the place left is not delivered");
 }
 
 #[test]

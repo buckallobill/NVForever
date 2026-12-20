@@ -133,9 +133,26 @@ impl Game<'_> {
         names.iter().position(|n| !n.is_empty() && n.eq_ignore_ascii_case(name)).map(|i| ADDED_VAR_BASE + i as u16)
     }
 
+    /// The name AddScriptVariable gave `index` in `script`, if that slot is active.
+    pub fn added_var_name(&self, script: FormId, index: u16) -> Option<&str> {
+        let slot = usize::from(index.checked_sub(ADDED_VAR_BASE)?);
+        self.other.jip10.added_vars.get(&script)?.get(slot).filter(|n| !n.is_empty()).map(String::as_str)
+    }
+
+    /// Whether `script` is currently disabled via `SetScriptDisabled`.
+    pub fn is_script_disabled(&self, script: FormId) -> bool {
+        self.other.jip10.disabled_scripts.contains(&script)
+    }
+
     /// Whether a script's blocks are not to run: SetScriptDisabled's script, or the
     /// event's block switched off for the instance's reference or its base
     /// (SetScriptEventDisabled), unless FakeScriptEvent runs it.
+    ///
+    /// Asked before every block run of every script, so the forms to check are a pair in
+    /// place, not a vector: once a mod had switched off any one event, each run of any
+    /// script allocated one [observed: 2026-12-12, the script profiler, 244-plugin load
+    /// order: scripts average 2.1 ms a frame, some run 186 times a frame; that this was a
+    /// visible part is a hypothesis].
     pub(crate) fn script_blocked(&self, key: InstKey, script: FormId, event: u16) -> bool {
         let j = &self.other.jip10;
         if j.disabled_scripts.contains(&script) {
@@ -144,10 +161,17 @@ impl Game<'_> {
         if j.faking || j.disabled_events.is_empty() {
             return false;
         }
-        let forms: Vec<FormId> = match key {
-            InstKey::Ref { reference } => vec![reference, crate::functions::base_of(self, reference).unwrap_or(reference)],
-            InstKey::Item { item, .. } => vec![item],
-            _ => Vec::new(),
+        let pair: [FormId; 2];
+        let forms: &[FormId] = match key {
+            InstKey::Ref { reference } => {
+                pair = [reference, crate::functions::base_of(self, reference).unwrap_or(reference)];
+                &pair
+            }
+            InstKey::Item { item, .. } => {
+                pair = [item, item];
+                &pair[..1]
+            }
+            _ => &[],
         };
         forms.iter().any(|f| j.disabled_events.get(f).is_some_and(|e| e.contains(&event)))
     }
@@ -172,10 +196,12 @@ fn event_code(g: &Game, name: &str) -> Option<u16> {
     g.data.table.blocks.iter().find(|(_, n)| n.eq_ignore_ascii_case(name.trim())).map(|(c, _)| *c)
 }
 
-/// GetObjectiveTargets gives an objective's targets: shown and not done, or changed by a
-/// script [observed: one done objective gave none; hypothesis: the rule].
+/// GetObjectiveTargets and GetObjectiveHasTarget return targets only while the objective
+/// is displayed and not completed — even if AddObjectiveTarget/SetObjectiveNthTarget
+/// mutated its targets before completion [observed: 2026-11-25, FNV 1.4.0.525 + JIP LN
+/// 57.30, w6d9_06_objective_targets_add_remove_set_nth: un(-1->-1)|disp=2|add2=2,hasD=1|oob=2|set0HasDr=1|rmHasD=0|doneN=-1].
 fn targets_kept(g: &Game, q: FormId, i: i32) -> bool {
-    g.objective_targets_changed(q, i) || g.quests.get(&q).and_then(|s| s.objectives.get(&i)).is_some_and(|o| o.displayed && !o.completed)
+    g.quests.get(&q).and_then(|s| s.objectives.get(&i)).is_some_and(|o| o.displayed && !o.completed)
 }
 
 /// A quest is shown in the Pip-Boy: it has a name and an objective shown or done
@@ -220,7 +246,7 @@ pub(crate) fn call(g: &mut Game, _ctx: &RunCtx, name: &str, subject: Option<Form
             zero
         }
         // `quest index n ref`: the n-th target becomes the reference; past the end
-        // nothing [hypothesis].
+        // nothing (see docs/spec-notes/jip-scripts-10.md §1).
         "setobjectiventhtarget" => {
             let (Some(q), Some(i), Some(n), Some(t)) = (quest_at(g, 0), num(args, 1), num(args, 2), form(args, 3)) else { return Some(Ok(zero)) };
             let i = i as i32;
@@ -252,8 +278,8 @@ pub(crate) fn call(g: &mut Game, _ctx: &RunCtx, name: &str, subject: Option<Form
             }
             zero
         }
-        // The active quest's objectives shown and not done, by index [hypothesis: the
-        // page says "active quest objectives"; the elements are the objective indices].
+        // The active quest's objectives shown and not done, by index (see
+        // docs/spec-notes/jip-scripts-10.md §1).
         "getactiveobjectives" => {
             let open: Vec<XVal> = g.ui.active_quest.and_then(|q| g.quests.get(&q)).map(|s| s.objectives.iter().filter(|(_, o)| o.displayed && !o.completed).map(|(&i, _)| XVal::Num(f64::from(i))).collect()).unwrap_or_default();
             list(g, open)
@@ -280,16 +306,18 @@ pub(crate) fn call(g: &mut Game, _ctx: &RunCtx, name: &str, subject: Option<Form
             zero
         }
         // `quest stage`: as SetStage, then GetStage is the stage even below the highest
-        // done: the stages above it are no longer done [documented: "set the specified
-        // quest's highest completed stage ... even if it is lower"; hypothesis: the
-        // stages above read as not done].
+        // done, without clearing GetStageDone for higher completed stages [documented:
+        // "set the specified quest's highest completed stage ... even if it is lower";
+        // observed: Fallout: New Vegas 1.4.0.525 + xNVSE 6.4.9 + JIP LN 57.30, probe
+        // jip_29_setstagealt_clears_higher: SetStage 20 then SetStageAlt 10 -> GetStage=10,
+        // GetStageDone 20 == 1].
         "setstagealt" => {
             let (Some(q), Some(s)) = (quest_at(g, 0), num(args, 1)) else { return Some(Ok(zero)) };
             let s = s as i32;
             g.set_stage(q, s);
             if let Some(st) = g.quests.get_mut(&q) {
-                st.stages_done.retain(|&d| d <= s);
                 st.stages_done.insert(s);
+                st.current_stage = Some(s);
             }
             zero
         }
@@ -309,7 +337,7 @@ pub(crate) fn call(g: &mut Game, _ctx: &RunCtx, name: &str, subject: Option<Form
                 }
                 v
             };
-            held.retain(|p| hidden || !g.data.perks.get(p).is_some_and(|d| d.hidden));
+            held.retain(|&p| hidden || !g.perk_def(p).is_some_and(|d| d.hidden));
             refs(g, held)
         }
         // `[forTeammates]` [documented].
@@ -322,6 +350,7 @@ pub(crate) fn call(g: &mut Game, _ctx: &RunCtx, name: &str, subject: Option<Form
                     let all: Vec<FormId> = g.player.perks.keys().copied().collect();
                     for p in all {
                         if g.player.perks.remove(&p).is_some() {
+                            g.player.perk_order.retain(|&held| held != p);
                             g.perk_event(p, false, 0, 0);
                         }
                     }
@@ -405,7 +434,7 @@ pub(crate) fn call(g: &mut Game, _ctx: &RunCtx, name: &str, subject: Option<Form
             zero
         }
         // `scriptVars linkedRefs auxVars refMaps` [documented]. NVForever does not keep
-        // which mod added a variable or a link: every one goes [hypothesis]; the aux
+        // which mod added a variable or a link: every one goes (see docs/spec-notes/jip-scripts-10.md §3); the aux
         // variables and RefMaps by the calling mod (1) or the public ones (2) [documented].
         "clearjipsaveddata" => {
             if num(args, 0).is_some_and(|x| x != 0.0) {
@@ -442,7 +471,7 @@ pub(crate) fn call(g: &mut Game, _ctx: &RunCtx, name: &str, subject: Option<Form
             if scripts.is_empty() {
                 scripts.push(f);
             }
-            for s in scripts.into_iter().filter(|s| g.data.scripts.contains_key(s)) {
+            for s in scripts.into_iter().filter(|s| g.data.enabled_script(*s).is_some()) {
                 if on != 0.0 {
                     g.other.jip10.disabled_scripts.insert(s);
                 } else {
@@ -529,7 +558,7 @@ pub(crate) fn call(g: &mut Game, _ctx: &RunCtx, name: &str, subject: Option<Form
             let v = match (slot, args.get(1)) {
                 (0..=17, Some(v @ (XVal::Num(_) | XVal::Ref(_)))) => Some(v.clone()),
                 (18 | 19, Some(v @ XVal::Str(_))) => Some(v.clone()),
-                // No value clears the slot [hypothesis].
+                // No value clears the slot (see docs/spec-notes/jip-scripts-10.md §4).
                 (0..=19, None) => None,
                 _ => return Some(Ok(zero)),
             };
@@ -606,8 +635,8 @@ pub(crate) fn call(g: &mut Game, _ctx: &RunCtx, name: &str, subject: Option<Form
             yes(g.mod_files.write_root_text(&path, body))
         }
         // `indent "text"` (formatted by the VM): a line in `Mod Logs\<mod>.log` under the
-        // game's folder, a tab per indent level [documented: the folder and name;
-        // hypothesis: the indent]. A script of no mod writes nothing [hypothesis].
+        // game's folder, a tab per indent level [documented: the folder and name];
+        // a script of no mod writes nothing (see docs/spec-notes/jip-scripts-10.md §5).
         "modlogprint" => {
             let plugin = g.other.plugin.clone();
             let Some(t) = text(args, 1).filter(|_| !plugin.is_empty()) else { return Some(Ok(zero)) };
@@ -629,3 +658,7 @@ pub(crate) fn call(g: &mut Game, _ctx: &RunCtx, name: &str, subject: Option<Form
     };
     Some(Ok(v))
 }
+
+#[cfg(test)]
+#[path = "w6d9_objective_targets_tests.rs"]
+mod w6d9_objective_targets_tests;

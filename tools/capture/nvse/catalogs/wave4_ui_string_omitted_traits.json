@@ -1,0 +1,87 @@
+{
+  "schema": "nvf.nvse.probe.catalog/1",
+  "catalog_id": "wave4_ui_string_omitted_traits",
+  "description": "Wave 4 isolated staging probe for SetUIString/SetUIStringAlt on omitted built-in string traits (<text> string, <image> filename/texatlas, clicksound, mismatched kinds, unknown traits). official_masters lists the 10 canonical base masters required by harness.py's schema validator; the 2026-12-08 isolated staging run itself loaded FalloutNV.esm only (no DLC masters enabled).",
+  "game_version": "Fallout: New Vegas 1.4.0.525 (040020D0)",
+  "xnvse_version": "6.4.9",
+  "official_masters": [
+    "FalloutNV.esm",
+    "DeadMoney.esm",
+    "HonestHearts.esm",
+    "OldWorldBlues.esm",
+    "LonesomeRoad.esm",
+    "GunRunnersArsenal.esm",
+    "CaravanPack.esm",
+    "ClassicPack.esm",
+    "MercenaryPack.esm",
+    "TribalPack.esm"
+  ],
+  "extender_versions": {
+    "JIP LN NVSE": "57.30 (5730)",
+    "JohnnyGuitarNVSE": "528"
+  },
+  "batches": [
+    {
+      "id": "w4_ui_string_omitted_traits",
+      "title": "Wave 4: SetUIString* on omitted built-in string traits",
+      "extender": "JIP LN NVSE",
+      "required_plugins": [
+        "jip_nvse.dll"
+      ],
+      "probes": [
+        {
+          "id": "w4_p6744_setuistring_omitted_traits",
+          "bucket": "ui_string_traits",
+          "extender": "JIP LN NVSE",
+          "required_plugins": [
+            "jip_nvse.dll"
+          ],
+          "optional_extender": false,
+          "requires_world": true,
+          "mutates_state": true,
+          "requires_fixture": null,
+          "requires_isolated_staging": true,
+          "spec_file": "docs/spec-notes/menu-xml.md",
+          "spec_line": 925,
+          "functions_tested": [
+            "GetUIString",
+            "SetUIString",
+            "SetUIStringAlt"
+          ],
+          "claim": "SetUIString/SetUIStringAlt materialize omitted string on <text> and update IM_ItemIcon/filename on <image>, while omitted texatlas, clicksound, mismatched kinds, and unknown traits remain empty no-ops.",
+          "expected": "text_omitted_string=''->'probe_txt_1'->'probe_txt_2'; IM_ItemIcon/filename 'Interface\\Shared\\empty.dds'->'Interface\\Icons\\Glow_Pipboy_Icons\\Items\\items_caps.dds'->'Interface\\Icons\\Glow_Pipboy_Icons\\Items\\items_stimpak.dds'; texatlas/clicksound/mismatch/bogustrait remain ''.",
+          "script_lines": [
+            "string_var s0 = GetUIString \"HUDMainMenu\\XPMeter\\XPAmount\\string\"",
+            "SetUIString \"HUDMainMenu\\XPMeter\\XPAmount\\string\" \"probe_txt_1\"",
+            "string_var s1 = GetUIString \"HUDMainMenu\\XPMeter\\XPAmount\\string\"",
+            "SetUIStringAlt \"HUDMainMenu\\XPMeter\\XPAmount\\string\" \"probe_txt_2\"",
+            "string_var s2 = GetUIString \"HUDMainMenu\\XPMeter\\XPAmount\\string\"",
+            "SetUIString \"HUDMainMenu\\XPMeter\\XPAmount\\clicksound\" \"UIActivate\"",
+            "string_var sTxtCs = GetUIString \"HUDMainMenu\\XPMeter\\XPAmount\\clicksound\"",
+            "SetUIString \"HUDMainMenu\\XPMeter\\XPAmount\\filename\" \"bad.dds\"",
+            "string_var sTxtMis = GetUIString \"HUDMainMenu\\XPMeter\\XPAmount\\filename\"",
+            "SetUIString \"HUDMainMenu\\XPMeter\\XPAmount\\bogustrait\" \"bad\"",
+            "string_var sTxtUnk = GetUIString \"HUDMainMenu\\XPMeter\\XPAmount\\bogustrait\"",
+            "string_var sOut1 = sv_Construct \"PROBE|w4_p6744_setuistring_omitted_traits|txt=%z,%z,%z|txt_noop=%z,%z,%z\" s0 s1 s2 sTxtCs sTxtMis sTxtUnk",
+            "PrintToConsole \"%z\" sOut1",
+            "SetUIString \"HUDMainMenu\\HitPoints\\HPMeter\\texatlas\" \"atlas.xml\"",
+            "string_var sImgTa = GetUIString \"HUDMainMenu\\HitPoints\\HPMeter\\texatlas\"",
+            "SetUIString \"HUDMainMenu\\HitPoints\\HPMeter\\clicksound\" \"UIActivate\"",
+            "string_var sImgCs = GetUIString \"HUDMainMenu\\HitPoints\\HPMeter\\clicksound\"",
+            "SetUIString \"HUDMainMenu\\HitPoints\\HPMeter\\string\" \"bad\"",
+            "string_var sImgMis = GetUIString \"HUDMainMenu\\HitPoints\\HPMeter\\string\"",
+            "SetUIString \"HUDMainMenu\\HitPoints\\HPMeter\\bogustrait\" \"bad\"",
+            "string_var sImgUnk = GetUIString \"HUDMainMenu\\HitPoints\\HPMeter\\bogustrait\"",
+            "string_var sFn0 = GetUIString \"InventoryMenu\\GLOW_BRANCH\\IM_MainRect\\IM_ItemIcon\\filename\"",
+            "SetUIString \"InventoryMenu\\GLOW_BRANCH\\IM_MainRect\\IM_ItemIcon\\filename\" \"Interface\\Icons\\Glow_Pipboy_Icons\\Items\\items_caps.dds\"",
+            "string_var sFn1 = GetUIString \"InventoryMenu\\GLOW_BRANCH\\IM_MainRect\\IM_ItemIcon\\filename\"",
+            "SetUIStringAlt \"InventoryMenu\\GLOW_BRANCH\\IM_MainRect\\IM_ItemIcon\\filename\" \"Interface\\Icons\\Glow_Pipboy_Icons\\Items\\items_stimpak.dds\"",
+            "string_var sFn2 = GetUIString \"InventoryMenu\\GLOW_BRANCH\\IM_MainRect\\IM_ItemIcon\\filename\"",
+            "string_var sOut2 = sv_Construct \"PROBE|w4_p6744_setuistring_omitted_traits|img_noop=%z,%z,%z,%z|fn=%z,%z,%z\" sImgTa sImgCs sImgMis sImgUnk sFn0 sFn1 sFn2",
+            "PrintToConsole \"%z\" sOut2"
+          ]
+        }
+      ]
+    }
+  ]
+}

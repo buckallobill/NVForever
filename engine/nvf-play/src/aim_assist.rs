@@ -44,7 +44,7 @@ use crate::settings::{add_setting, Setting, Slider};
 use crate::sim::SimState;
 use crate::{PlaySet, PlayState};
 use bevy::prelude::*;
-use bevy::window::{CursorGrabMode, CursorOptions, PrimaryWindow};
+use bevy::window::{CursorOptions, PrimaryWindow};
 use fnv_phys::{layers, Filter, Key, Owner};
 use fnv_sim::settings::Setting as GameSetting;
 use fnv_sim::FormId;
@@ -282,7 +282,11 @@ pub fn sight_filter(player: Option<Key>, npcs: impl Iterator<Item = u32>) -> Fil
 /// (or its own capsule) first, or nothing up to it.
 pub fn seen(q: &fnv_phys::Queries<'_>, filter: &Filter, origin: [f32; 3], c: &Candidate) -> bool {
     let to = [c.aim[0] - origin[0], c.aim[1] - origin[1], c.aim[2] - origin[2]];
-    match q.ray(origin, to, c.distance + FRICTION_RADIUS, filter) {
+    seen_hit(q.ray(origin, to, c.distance + FRICTION_RADIUS, filter), c)
+}
+
+fn seen_hit(hit: Option<fnv_phys::world::RayHit>, c: &Candidate) -> bool {
+    match hit {
         Some(h) => match h.owner {
             Owner::Actor { form_id, .. } => form_id == c.form_id,
             Owner::Character { id } => id == c.form_id,
@@ -355,7 +359,7 @@ fn assist(
     state: Res<State<PlayState>>,
     (settings, bindings, pads): (Res<AimAssist>, Res<Bindings>, crate::pad::ActionPads),
     (locks, look, free_cam, kill_cam): (Res<ControlLocks>, Option<Res<crate::dialogue::FreeLook>>, Option<Res<crate::free_cam::FreeCam>>, Option<Res<crate::kill_cam::KillCam>>),
-    (vats, driven, cursor, seat): (Option<Res<crate::vats_mode::VatsMode>>, Option<Res<crate::player::ViewDriven>>, Query<&CursorOptions, With<PrimaryWindow>>, Option<Res<crate::furniture::PlayerSeat>>),
+    (vats, driven, cursor, seat, without_focus): (Option<Res<crate::vats_mode::VatsMode>>, Option<Res<crate::player::ViewDriven>>, Query<&CursorOptions, With<PrimaryWindow>>, Option<Res<crate::furniture::PlayerSeat>>, Option<Res<crate::split_screen::PlayerTwo>>),
     control: Res<PlayerControl>,
     mut player: ResMut<Player>,
     phys: Option<ResMut<PhysState>>,
@@ -375,7 +379,7 @@ fn assist(
         on: settings.on,
         controller: bindings.device == InputDevice::Controller,
         playing,
-        grabbed: cursor.single().is_ok_and(|c| c.grab_mode != CursorGrabMode::None),
+        grabbed: crate::player::look_input_on(&cursor, without_focus.is_some()),
         looking_locked: locks.looking,
         wheel: control.wheel,
         orbit: control.orbit.active(),
@@ -421,7 +425,7 @@ fn assist(
                 .filter(|c| {
                     let (r, g) = (FormId(c.form_id), &mut rt.game);
                     let fighting = g.awareness.get(r).and_then(|x| x.combat_target()).is_some_and(|(t, _)| t == FormId::PLAYER_REF);
-                    !g.is_dead(r) && (fighting || g.would_attack(r, FormId::PLAYER_REF))
+                    !g.is_dead(r) && (fighting || g.would_attack_player_in_view(r))
                 })
                 .copied()
                 .collect()
@@ -432,8 +436,13 @@ fn assist(
         Some(mut p) if !foes.is_empty() => {
             let p = &mut *p;
             let filter = sight_filter(p.player.as_ref().map(|c| c.key()), p.npcs.keys().copied());
-            let q = p.world.queries();
-            foes.into_iter().filter(|c| seen(&q, &filter, origin, c)).collect()
+            foes.into_iter().filter(|c| {
+                // The sight filter passes walking capsules but still tests actor hit volumes.
+                let to = std::array::from_fn(|i| c.aim[i] - origin[i]);
+                let reach = c.distance + FRICTION_RADIUS;
+                let q = p.world.queries_for_ray(origin, to, reach, &filter);
+                seen_hit(q.ray(origin, to, reach, &filter), c)
+            }).collect()
         }
         _ => Vec::new(),
     };

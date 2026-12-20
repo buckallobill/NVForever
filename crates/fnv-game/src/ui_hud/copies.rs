@@ -1,6 +1,7 @@
 //! Template copies beside the existing drawing [design: ui-tile-tree.md §4.1].
 
 use super::{Shown, Texts};
+use fnv_ui::expr::{Arg, Op, Src};
 use fnv_ui::{MemSource, TileId, Ui, Value};
 
 /// Kinds supplied by the drawing, including its unused player marker [design].
@@ -26,6 +27,12 @@ pub struct CompassMark {
 /// Prompt details shared with the drawing [design]. Height 42/80 gives the two
 /// captured subtitle positions; other heights follow the same rule [hypothesis:
 /// hud.md §14.3]. Text widths use the game's fonts [design: hud.md §14.8].
+/// `height` is the name's measured height at the name tile's font and `wrapwidth`
+/// ([`super::prompt_name_tile`]): a text tile's height is its font's tallest glyph and
+/// a line pitch for each line after the first, 42 and 80 for one and two lines of font
+/// 7 [observed: menu-xml.md §3.1.2], so a long name that wraps is two lines high and
+/// what stands under it (the `[EMPTY]` line, a mod's weight row) stays clear of its
+/// second line (#6229).
 #[derive(Clone, Debug)]
 pub struct Prompt {
     pub name: String,
@@ -92,6 +99,56 @@ impl Default for Frame {
     }
 }
 
+/// True when `src` names the parent tile: `parent()` or the bare `parent` spelling
+/// the stock/VUI+ files use.
+fn is_parent_src(src: &Src) -> bool {
+    matches!(src, Src::Parent) || matches!(src, Src::Named(name) if name.eq_ignore_ascii_case("parent"))
+}
+
+/// True when `ops` copies `trait_name` from the parent tile, including through
+/// nested operator sequences (`<sub><copy src="parent" trait="x"/></sub>`).
+fn expr_copies_parent_trait(ops: &[Op], trait_name: &str) -> bool {
+    ops.iter().any(|op| match &op.arg {
+        Arg::Ref { src, name } => is_parent_src(src) && name.eq_ignore_ascii_case(trait_name),
+        Arg::Seq(inner) => expr_copies_parent_trait(inner, trait_name),
+        _ => false,
+    })
+}
+
+/// True when `tile`'s `trait_name` expression copies that trait from its parent.
+fn trait_copies_parent(ui: &Ui, tile: TileId, trait_name: &str) -> bool {
+    ui.tile(tile)
+        .trait_index(trait_name)
+        .and_then(|index| ui.tile(tile).traits[index].expr.as_deref())
+        .is_some_and(|ops| expr_copies_parent_trait(ops, trait_name))
+}
+
+/// Marks only the VUI+ meter wrapper pattern with [`fnv_ui::input::NO_ORIGIN`]
+/// [design, #7014]: a `template_meter` subtree whose root `<rect name="meter">`
+/// wrapper omits `<locus>` and whose child copies the wrapper's parent `x`/`y`,
+/// so `HUDMainMenu`'s additive layout does not double-apply the wrapper's `(x, y)`
+/// onto that child (Vanilla UI Plus `menus\prefabs\hudtemplates.xml`; zero DLL/source
+/// consulted). Stock `template_meter` is an `<image>` root and both stock compass
+/// group rect templates set `<locus>1</locus>` authored `y` 5 (runtime `y` 30/10
+/// below), so they never match. Every other omitted-locus `<rect>` in any other
+/// template subtree is left untouched: this is deliberately narrower than marking
+/// every locus-less copied rect.
+fn mark_meter_wrapper_rects(ui: &mut Ui, root: TileId) {
+    let mut stack = vec![root];
+    while let Some(id) = stack.pop() {
+        let tile = ui.tile(id);
+        let children = tile.children.clone();
+        let is_omitted_locus_rect = tile.kind == "rect" && tile.trait_index("locus").is_none();
+        let child_copies_parent_xy = children
+            .iter()
+            .any(|&child| trait_copies_parent(ui, child, "x") && trait_copies_parent(ui, child, "y"));
+        if is_omitted_locus_rect && child_copies_parent_xy {
+            ui.set_trait(id, fnv_ui::input::NO_ORIGIN, Value::Num(1.0));
+        }
+        stack.extend(children);
+    }
+}
+
 /// All HUD code-copy creation goes here [design]. The copies are `Origin::Code`, so
 /// the tile renderer does not draw them as mod tiles.
 /// Includes are already expanded in loaded templates [documented:
@@ -100,6 +157,11 @@ fn code_copy(ui: &mut Ui, at: &str, template: &str, name: &str) -> Option<TileId
     let tile = ui.add_code_tile_from_template(&MemSource::default(), at, template, Some(name))?;
     // Keep separate pools even when templates are missing or share names [design].
     ui.set_trait(tile, "_NVFHudTemplate", Value::Str(template.into()));
+    // Narrow [design, #7014] gate: only `template_meter` subtrees can mark a
+    // wrapper; compass groups and every other template keep their authored locus.
+    if template == "template_meter" {
+        mark_meter_wrapper_rects(ui, tile);
+    }
     Some(tile)
 }
 
@@ -108,11 +170,17 @@ fn num(ui: &mut Ui, tile: TileId, name: &str, value: f64) {
 }
 
 fn string(ui: &mut Ui, tile: TileId, value: &str) {
-    ui.set_trait(tile, "string", Value::Str(value.into()));
+    ui.set_trait_str(tile, "string", value);
 }
 
 fn find(ui: &Ui, path: &str) -> Option<TileId> {
-    ui.find_tile(&format!("HUDMainMenu/{path}")).filter(|id| ui.tile(*id).get("_NVFHudTemplate").is_some())
+    let root = ui.find_tile("HUDMainMenu")?;
+    find_under(ui, root, path)
+}
+
+#[inline]
+pub(super) fn find_under(ui: &Ui, parent: TileId, path: &str) -> Option<TileId> {
+    ui.find_child_path(parent, path).filter(|id| ui.tile(*id).get("_NVFHudTemplate").is_some())
 }
 
 /// Called once after building each HUD menu, including save-load rebuilds [design].
@@ -120,6 +188,25 @@ fn find(ui: &Ui, path: &str) -> Option<TileId> {
 /// Uncaptured copy names retain template names [hypothesis: hud.md §14.6];
 /// template identifiers/names [documented: menus/prefabs/hudtemplates.xml].
 pub fn build(ui: &mut Ui) {
+    build_named(ui, &|_, ours| ours.to_string());
+}
+
+/// [`build`], each word the code writes asked of `word` (a game setting's name and
+/// NVForever's own word): the load order's setting when it defines one, else ours in the
+/// language shown, as `crate::ui_loading::load` does it (#5956) [design].
+pub fn build_named(ui: &mut Ui, word: &dyn Fn(&str, &'static str) -> String) {
+    // Seed engine-owned `x`/`y` layout traits on `Info`, `InfoWrap`, and `ReticleCenter`
+    // when omitted from `hud_main_menu.xml`, so startup scripts
+    // (`SetUIFloatMultiple "HUDMainMenu/Info" "x" -5000`) running before the first HUD
+    // write find and override them cleanly [design].
+    if let Some(root) = ui.find_tile("HUDMainMenu") {
+        for name in ["Info", "InfoWrap", "ReticleCenter"] {
+            if let Some(tile) = ui.find_child_path(root, name) {
+                ui.seed_code_trait(tile, "x", Value::Num(0.0));
+                ui.seed_code_trait(tile, "y", Value::Num(0.0));
+            }
+        }
+    }
     // [observed: private jobs hud_jip file_0032, hud_prompt2 p0-p8,
     // hud_enemy2 e5] Last created is *:0; same-name indices also run backwards.
     // [hypothesis] The name copy retains the template name; it was not read by name.
@@ -186,20 +273,34 @@ pub fn build(ui: &mut Ui) {
     }
     if let Some(tile) = find(ui, "ReticleCenter/reticle_center") {
         num(ui, tile, "depth", 1.0);
+        // [design] The crosshair's own alpha, there to be read when the template leaves it
+        // out, as the ammo copy's below: the renderer already draws the picture at 255,
+        // and an absent trait otherwise reads -999. A mod crosshair that hides this
+        // picture and draws its own copies this alpha to its tiles every frame, so at
+        // -999 no crosshair showed at all [hypothesis: the original keeps a readable
+        // alpha here, 255 while the crosshair shows; hud.md §14.4]. A template's own
+        // alpha wins, and later script writes stay: this runs only when copies are built.
+        if ui.tile(tile).trait_index("alpha").is_none() {
+            num(ui, tile, "alpha", 255.0);
+        }
     }
-    for (path, text) in [
-        ("HitPoints/justify_left_text", "HP"),
-        ("ActionPoints/justify_right_text:0", "CND"),
-        ("ActionPoints/justify_right_text:2", "AP"),
-        ("Info/justify_left_text:0", "VAL"),
-        ("Info/justify_right_text:0", "--"),
-        ("Info/justify_left_text:1", "WG"),
-        ("Info/justify_right_text:1", "--"),
-        ("Info/justify_center_text:0", "[EMPTY]"),
-        ("Info/justify_center_text:1", "Locked"),
+    // The settings a localized install's language plugin defines for these words
+    // [observed: the GMST records of a Russian install's `FalloutNV_lang.esp`, read with `fnvtool esm decode --edid`, 2026-12-14, #5956;
+    // hypothesis: which setting is which word, by their names, as the menu file names none].
+    for (path, setting, text) in [
+        ("HitPoints/justify_left_text", "sHitPointsShort", "HP"),
+        ("ActionPoints/justify_right_text:0", "sStatsCNDAbbrev", "CND"),
+        ("ActionPoints/justify_right_text:2", "sActionPointsShort", "AP"),
+        ("Info/justify_left_text:0", "", "VAL"),
+        ("Info/justify_right_text:0", "", "--"),
+        ("Info/justify_left_text:1", "", "WG"),
+        ("Info/justify_right_text:1", "", "--"),
+        ("Info/justify_center_text:0", "sEmpty", "[EMPTY]"),
+        ("Info/justify_center_text:1", "sLocked", "Locked"),
     ] {
         if let Some(tile) = find(ui, path) {
-            string(ui, tile, text);
+            let text = if setting.is_empty() { text.to_string() } else { word(setting, text) };
+            string(ui, tile, &text);
         }
     }
     if let Some(tile) = find(ui, "ActionPoints/justify_right_text:1") {
@@ -263,23 +364,23 @@ fn share(value: f64) -> f64 {
     }
 }
 
-pub(super) fn write(ui: &mut Ui, shown: Shown, texts: &Texts) {
+pub(super) fn write_under(ui: &mut Ui, root: TileId, shown: Shown, texts: &Texts) {
     let input = &texts.frame;
     // Whole ticks, AP right anchored; condition nearest unit [observed: hud.md §14.3].
     for (path, value, right) in [("HitPoints/meter", input.health, false), ("ActionPoints/meter:1", input.action_points, true)] {
-        if let Some(tile) = find(ui, path) {
+        if let Some(tile) = find_under(ui, root, path) {
             let width = (share(value) * 37.0).floor() * 8.0;
             num(ui, tile, "width", width);
             num(ui, tile, "x", if right { 30.0 + 296.0 - width } else { 20.0 });
         }
     }
-    if let Some(tile) = find(ui, "ActionPoints/meter:0") {
+    if let Some(tile) = find_under(ui, root, "ActionPoints/meter:0") {
         num(ui, tile, "width", (59.0 * share(input.condition.unwrap_or(0.0))).round());
     }
-    if let Some(tile) = find(ui, "ActionPoints/justify_right_text:1") {
+    if let Some(tile) = find_under(ui, root, "ActionPoints/justify_right_text:1") {
         string(ui, tile, &input.ammo);
     }
-    if let Some(tile) = find(ui, "ReticleCenter/reticle_center") {
+    if let Some(tile) = find_under(ui, root, "ReticleCenter/reticle_center") {
         // Keep user0/user1 as the template's strings: their numeric reads are 0
         // [observed: hud.md §14.4]. Select the loaded alternate [design].
         num(ui, tile, "systemcolor", if input.aim_hostile && !shown.aiming { 2.0 } else { 1.0 });
@@ -288,16 +389,16 @@ pub(super) fn write(ui: &mut Ui, shown: Shown, texts: &Texts) {
             ui.set_trait(tile, "filename", picture);
         }
     }
-    write_prompt(ui, shown, input);
+    write_prompt(ui, root, shown, input);
     if shown.radiation {
-        if let Some(tile) = ui.find_tile("HUDMainMenu/RadiationMeter/radiation_pointer") {
+        if let Some(tile) = ui.find_child_path(root, "RadiationMeter/radiation_pointer") {
             num(ui, tile, "x", radiation_pointer_x(input.radiation));
         }
     }
-    write_enemy(ui, shown, input);
-    write_needs(ui, input);
-    write_animations(ui, shown, input);
-    write_marks(ui, &input.marks);
+    write_enemy(ui, root, shown, input);
+    write_needs(ui, root, input);
+    write_animations(ui, root, shown, input);
+    write_marks(ui, root, &input.marks);
 }
 
 /// [observed: private job hud_radiation2 r_in_000-r_in_990; hypothesis: the rule
@@ -308,52 +409,54 @@ pub(super) fn radiation_pointer_x(rads: f64) -> f64 {
     15.0 + 0.3 * rads
 }
 
-fn write_prompt(ui: &mut Ui, shown: Shown, input: &Frame) {
+fn write_prompt(ui: &mut Ui, root: TileId, shown: Shown, input: &Frame) {
     let prompt = input.prompt.as_ref().filter(|_| shown.info);
     let on = prompt.is_some();
-    if let Some(prompt) = prompt {
-        for (path, text) in [
-            ("Info/justify_right_text:0", prompt.value.as_str()),
-            ("Info/justify_right_text:1", prompt.weight.as_str()),
-            ("Info/justify_center_text:2", prompt.name.as_str()),
-            ("Info/justify_center_text:1", prompt.lock_text.as_str()),
-        ] {
-            if let Some(tile) = find(ui, path) {
-                string(ui, tile, text);
+    if let Some(info) = super::find_info(ui, root) {
+        if let Some(prompt) = prompt {
+            for (path, text) in [
+                ("justify_right_text:0", prompt.value.as_str()),
+                ("justify_right_text:1", prompt.weight.as_str()),
+                ("justify_center_text:2", prompt.name.as_str()),
+                ("justify_center_text:1", prompt.lock_text.as_str()),
+            ] {
+                if let Some(tile) = find_under(ui, info, path) {
+                    string(ui, tile, text);
+                }
+            }
+            if let Some(tile) = find_under(ui, info, "justify_center_text:2") {
+                num(ui, tile, "height", prompt.height);
             }
         }
-        if let Some(tile) = find(ui, "Info/justify_center_text:2") {
-            num(ui, tile, "height", prompt.height);
-        }
-    }
-    // [observed: private job hud_prompt2 p2-p8] Hidden strings and alphas persist.
-    for path in ["info_seperator", "justify_left_text:0", "justify_right_text:0", "justify_left_text:1", "justify_right_text:1", "justify_center_text:0", "justify_center_text:1", "justify_center_text:2"] {
-        if let Some(tile) = find(ui, &format!("Info/{path}")) {
-            let visible = match path {
-                "justify_center_text:2" | "justify_center_text:1" => on,
-                "justify_center_text:0" => prompt.is_some_and(|p| !p.locked),
-                _ => prompt.is_some_and(|p| p.item),
-            };
-            num(ui, tile, "visible", f64::from(visible));
-            if let Some(p) = prompt {
-                let alpha = match path {
-                    "justify_center_text:0" => p.empty && !p.locked,
-                    "justify_center_text:1" => p.locked,
-                    _ => true,
+        // [observed: private job hud_prompt2 p2-p8] Hidden strings and alphas persist.
+        for path in ["info_seperator", "justify_left_text:0", "justify_right_text:0", "justify_left_text:1", "justify_right_text:1", "justify_center_text:0", "justify_center_text:1", "justify_center_text:2"] {
+            if let Some(tile) = find_under(ui, info, path) {
+                let visible = match path {
+                    "justify_center_text:2" | "justify_center_text:1" => on,
+                    "justify_center_text:0" => prompt.is_some_and(|p| !p.locked),
+                    _ => prompt.is_some_and(|p| p.item),
                 };
-                num(ui, tile, "alpha", if alpha { 255.0 } else { 0.0 });
+                num(ui, tile, "visible", f64::from(visible));
+                if let Some(p) = prompt {
+                    let alpha = match path {
+                        "justify_center_text:0" => p.empty && !p.locked,
+                        "justify_center_text:1" => p.locked,
+                        _ => true,
+                    };
+                    num(ui, tile, "alpha", if alpha { 255.0 } else { 0.0 });
+                }
+            }
+        }
+        if let Some(tile) = ui.find_child_path(info, "justify_center_hotrect") {
+            num(ui, tile, "visible", if on { 2.0 } else { 0.0 });
+            if on {
+                if let Some(label) = ui.find_child_path(tile, "PCShortcutLabel") {
+                    num(ui, label, "visible", 1.0);
+                }
             }
         }
     }
-    if let Some(tile) = ui.find_tile("HUDMainMenu/Info/justify_center_hotrect") {
-        num(ui, tile, "visible", if on { 2.0 } else { 0.0 });
-    }
-    if on {
-        if let Some(tile) = ui.find_tile("HUDMainMenu/Info/justify_center_hotrect/PCShortcutLabel") {
-            num(ui, tile, "visible", 1.0);
-        }
-    }
-    if let Some(tile) = ui.find_tile("HUDMainMenu/Subtitles") {
+    if let Some(tile) = ui.find_child_path(root, "Subtitles") {
         // [observed: private job hud_prompt2 p8_gone] Raised y persists for 19.9 s.
         // [hypothesis] A later prompt height replaces the previous offset.
         let y = prompt.map_or_else(|| ui.tile(tile).get("_NVFSubtitleY").map_or(660.0, Value::num), |p| 660.0 - (p.height.max(0.0) + 8.0));
@@ -365,28 +468,27 @@ fn write_prompt(ui: &mut Ui, shown: Shown, input: &Frame) {
     }
 }
 
-fn write_enemy(ui: &mut Ui, shown: Shown, input: &Frame) {
+fn write_enemy(ui: &mut Ui, root: TileId, shown: Shown, input: &Frame) {
+    let Some(enemy_root) = ui.find_child_path(root, "EnemyHealth") else { return };
     let enemy = input.enemy.as_ref();
     // [design, #2659] Shown owns visibility: classic VATS also shows full-health targets
     // (engine/nvf-play/src/tiles/mod.rs::HudTiles::shown).
     let visible = shown.enemy && enemy.is_some();
     if let Some(enemy) = enemy {
-        if let Some(tile) = ui.find_tile("HUDMainMenu/EnemyHealth") {
-            num(ui, tile, "systemcolor", if enemy.hostile { 2.0 } else { 1.0 });
-        }
-        if let Some(tile) = find(ui, "EnemyHealth/meter") {
+        num(ui, enemy_root, "systemcolor", if enemy.hostile { 2.0 } else { 1.0 });
+        if let Some(tile) = find_under(ui, enemy_root, "meter") {
             // [observed: private jobs hud_enemy2 e5, hud_enemy3 n2, h1, g2;
             // hypothesis: rule between shares 0.156, 0.178, 0.5, 1.0].
             let width = 16.0 * (share(enemy.health) * 15.0).floor();
             num(ui, tile, "width", width);
             num(ui, tile, "x", 171.0 - width / 2.0);
         }
-        if let Some(tile) = find(ui, "EnemyHealth/justify_center_text") {
+        if let Some(tile) = find_under(ui, enemy_root, "justify_center_text") {
             string(ui, tile, &enemy.name);
         }
     }
     for name in ["enemy_health_bracket", "meter", "justify_center_text"] {
-        if let Some(tile) = find(ui, &format!("EnemyHealth/{name}")) {
+        if let Some(tile) = find_under(ui, enemy_root, name) {
             num(ui, tile, "visible", f64::from(visible));
         }
     }
@@ -408,10 +510,11 @@ fn limb_word(crippled: usize) -> (f64, f64) {
     }
 }
 
-fn write_needs(ui: &mut Ui, input: &Frame) {
+fn write_needs(ui: &mut Ui, root: TileId, input: &Frame) {
+    let Some(hc) = ui.find_child_path(root, "HardcoreMode") else { return };
     // [observed: private job hud_hardcore2 hc0-hc11] Fixed places in every mode.
     for (i, (name, x)) in [("Dehydration", 0.0), ("Hunger", 55.0), ("Sleep", 109.0), ("Rads", 162.0), ("LMBs", 218.0)].into_iter().enumerate() {
-        let Some(tile) = ui.find_tile(&format!("HUDMainMenu/HardcoreMode/{name}")) else { continue };
+        let Some(tile) = ui.find_child_path(hc, name) else { continue };
         let (alpha, colour) = if i == 4 {
             limb_word(input.crippled.iter().filter(|c| **c).count())
         } else if i < 3 && !input.hardcore {
@@ -436,41 +539,44 @@ fn write_needs(ui: &mut Ui, input: &Frame) {
     }
 }
 
-fn write_animations(ui: &mut Ui, shown: Shown, input: &Frame) {
+fn write_animations(ui: &mut Ui, root: TileId, shown: Shown, input: &Frame) {
     use super::timelines::{level_alpha, limb_alpha, xp_alpha};
     let xp = input.animation.xp.as_ref();
-    for name in ["XPBracket", "XPPointer", "XPAmount", "XPLabel", "XPLastLevel", "XPNextLevel", "XPLevelUp"] {
-        let Some(tile) = ui.find_tile(&format!("HUDMainMenu/XPMeter/{name}")) else { continue };
-        let alpha = xp.map_or(if name == "XPLevelUp" { 255.0 } else { 0.0 }, |s| if name == "XPLevelUp" { level_alpha(s.age) } else { xp_alpha(s.age) });
-        let visible = shown.corners && xp.is_some_and(|s| if name == "XPLevelUp" { s.level_up && s.age >= 7.2 } else { s.age < 6.0 });
-        num(ui, tile, "alpha", alpha);
-        num(ui, tile, "visible", f64::from(visible));
-        if let Some(s) = xp {
-            match name {
-                "XPAmount" => string(ui, tile, &format!("+{:.0}", s.amount)),
-                "XPLastLevel" => string(ui, tile, &s.level.to_string()),
-                "XPNextLevel" => string(ui, tile, &(s.level + 1).to_string()),
-                "XPPointer" => {
-                    // [observed: private jobs hud_xp_limbs x1-x2b, hud_xp_limbs2 x9;
-                    // hypothesis: interpolation, level 1 XP 10..200 only].
-                    let t = ((s.age - 2.0) / 2.0).clamp(0.0, 1.0);
-                    num(ui, tile, "x", 55.0 + 215.0 * share(s.from + (s.to - s.from) * t));
+    if let Some(xp_root) = ui.find_child_path(root, "XPMeter") {
+        for name in ["XPBracket", "XPPointer", "XPAmount", "XPLabel", "XPLastLevel", "XPNextLevel", "XPLevelUp"] {
+            let Some(tile) = ui.find_child_path(xp_root, name) else { continue };
+            let alpha = xp.map_or(if name == "XPLevelUp" { 255.0 } else { 0.0 }, |s| if name == "XPLevelUp" { level_alpha(s.age) } else { xp_alpha(s.age) });
+            let visible = shown.corners && xp.is_some_and(|s| if name == "XPLevelUp" { s.level_up && s.age >= 7.2 } else { s.age < 6.0 });
+            num(ui, tile, "alpha", alpha);
+            num(ui, tile, "visible", f64::from(visible));
+            if let Some(s) = xp {
+                match name {
+                    "XPAmount" => string(ui, tile, &format!("+{:.0}", s.amount)),
+                    "XPLastLevel" => string(ui, tile, &s.level.to_string()),
+                    "XPNextLevel" => string(ui, tile, &(s.level + 1).to_string()),
+                    "XPPointer" => {
+                        // [observed: private jobs hud_xp_limbs x1-x2b, hud_xp_limbs2 x9;
+                        // hypothesis: interpolation, level 1 XP 10..200 only].
+                        let t = ((s.age - 2.0) / 2.0).clamp(0.0, 1.0);
+                        num(ui, tile, "x", 55.0 + 215.0 * share(s.from + (s.to - s.from) * t));
+                    }
+                    _ => {}
                 }
-                _ => {}
             }
         }
     }
+    let Some(limb_root) = ui.find_child_path(root, "crippled_limb_indicator") else { return };
     // [observed: private job hud_xp_limbs l1-l3] One run only; zoom and places.
-    for (name, limb, x, y, w, h) in [
-        ("Head", Some(0), 0.0, 40.0, 63.75, 69.0),
-        ("Face", None, 13.88, 62.5, 36.0, 48.0),
-        ("Torso", Some(1), -10.5, 104.5, 76.5, 96.0),
-        ("Left_Arm", Some(2), 57.0, 104.5, 75.0, 39.0),
-        ("Right_Arm", Some(3), -76.5, 100.75, 72.0, 40.5),
-        ("Left_Leg", Some(4), 24.75, 169.0, 54.0, 84.0),
-        ("Right_Leg", Some(5), -38.25, 166.75, 63.0, 84.0),
+    for (name, limb, x, y, w, h, tex, tex_broken) in [
+        ("Head", Some(0), 0.0, 40.0, 63.75, 69.0, "Interface\\Stats\\head.dds", "Interface\\Stats\\head_broken.dds"),
+        ("Face", None, 13.88, 62.5, 36.0, 48.0, "", ""),
+        ("Torso", Some(1), -10.5, 104.5, 76.5, 96.0, "Interface\\Stats\\torso.dds", "Interface\\Stats\\torso_broken.dds"),
+        ("Left_Arm", Some(2), 57.0, 104.5, 75.0, 39.0, "Interface\\Stats\\left_arm.dds", "Interface\\Stats\\left_arm_broken.dds"),
+        ("Right_Arm", Some(3), -76.5, 100.75, 72.0, 40.5, "Interface\\Stats\\right_arm.dds", "Interface\\Stats\\right_arm_broken.dds"),
+        ("Left_Leg", Some(4), 24.75, 169.0, 54.0, 84.0, "Interface\\Stats\\left_leg.dds", "Interface\\Stats\\left_leg_broken.dds"),
+        ("Right_Leg", Some(5), -38.25, 166.75, 63.0, 84.0, "Interface\\Stats\\right_leg.dds", "Interface\\Stats\\right_leg_broken.dds"),
     ] {
-        let Some(tile) = ui.find_tile(&format!("HUDMainMenu/crippled_limb_indicator/{name}")) else { continue };
+        let Some(tile) = ui.find_child_path(limb_root, name) else { continue };
         let broken = limb.is_some_and(|i| input.animation.broken[i]);
         for (key, value) in [("x", x), ("y", y), ("width", w), ("height", h), ("zoom", 75.0), ("visible", 1.0)] {
             num(ui, tile, key, value);
@@ -479,16 +585,16 @@ fn write_animations(ui: &mut Ui, shown: Shown, input: &Frame) {
         num(ui, tile, "alpha", alpha);
         if limb.is_some() {
             num(ui, tile, "systemcolor", if broken { 2.0 } else { 1.0 });
-            let stem = name.to_ascii_lowercase();
-            ui.set_trait(tile, "filename", Value::Str(format!("Interface\\Stats\\{stem}{}.dds", if broken { "_broken" } else { "" })));
+            ui.set_trait_str(tile, "filename", if broken { tex_broken } else { tex });
         }
     }
 }
 
-fn write_marks(ui: &mut Ui, marks: &[CompassMark]) {
-    let window = "HitPoints/compass_window";
+fn write_marks(ui: &mut Ui, root: TileId, marks: &[CompassMark]) {
+    let Some(window) = ui.find_child_path(root, "HitPoints/compass_window") else { return };
     // Reuse slots, hiding the surplus [design]. Ten NPC slots were captured;
     // overflow slots and the other pools grow only as needed [hypothesis: hud.md §14.6].
+    let mut slots = Vec::with_capacity(16);
     for (group, template, name, kinds) in [
         ("compass_npc_icon_group", "compass_npc_icon", "compass_npc_icon", &[MarkKind::Actor, MarkKind::Hostile][..]),
         ("compass_icon_group:0", "template_compass_icon_player", "compass_icon", &[MarkKind::Player][..]),
@@ -500,29 +606,44 @@ fn write_marks(ui: &mut Ui, marks: &[CompassMark]) {
             &[MarkKind::Place, MarkKind::Found][..],
         ),
     ] {
-        let path = format!("HUDMainMenu/{window}/{group}");
-        let Some(parent) = find(ui, &format!("{window}/{group}")) else {
+        let Some(parent) = find_under(ui, window, group) else {
             continue;
         };
-        let mut slots: Vec<_> = ui
-            .tile(parent)
-            .children
-            .iter()
-            .rev()
-            .copied()
-            .filter(|id| ui.tile(*id).get("_NVFHudTemplate").is_some_and(|v| v.text() == template))
-            .collect();
-        let incoming: Vec<_> = marks.iter().filter(|m| kinds.contains(&m.kind)).collect();
-        while slots.len() < incoming.len() {
-            let Some(tile) = code_copy(ui, &path, template, name) else {
-                break;
-            };
-            slots.push(tile);
+        slots.clear();
+        slots.extend(
+            ui.tile(parent)
+                .children
+                .iter()
+                .rev()
+                .copied()
+                .filter(|id| ui.tile(*id).get("_NVFHudTemplate").is_some_and(|v| v.text() == template)),
+        );
+        let incoming_count = marks.iter().filter(|m| kinds.contains(&m.kind)).count();
+        if slots.len() < incoming_count {
+            let path = format!("HUDMainMenu/HitPoints/compass_window/{group}");
+            let mut grew = false;
+            while slots.len() < incoming_count {
+                let Some(tile) = code_copy(ui, &path, template, name) else {
+                    break;
+                };
+                slots.push(tile);
+                grew = true;
+            }
+            if grew {
+                slots.clear();
+                slots.extend(
+                    ui.tile(parent)
+                        .children
+                        .iter()
+                        .rev()
+                        .copied()
+                        .filter(|id| ui.tile(*id).get("_NVFHudTemplate").is_some_and(|v| v.text() == template)),
+                );
+            }
         }
-        slots = ui.tile(parent).children.iter().rev().copied()
-            .filter(|id| ui.tile(*id).get("_NVFHudTemplate").is_some_and(|v| v.text() == template)).collect();
-        for (i, tile) in slots.into_iter().enumerate() {
-            let Some(mark) = incoming.get(i) else {
+        let mut incoming = marks.iter().filter(|m| kinds.contains(&m.kind));
+        for &tile in &slots {
+            let Some(mark) = incoming.next() else {
                 num(ui, tile, "visible", 0.0);
                 continue;
             };

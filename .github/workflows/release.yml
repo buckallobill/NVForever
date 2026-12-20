@@ -17,7 +17,7 @@ on:
         required: true
 
 # Read only for every job; the publish job alone may write (it creates the release and
-# uploads its files). The build job runs every dependency's build script, so it holds no
+# uploads its files). The build jobs run every dependency's build script, so they hold no
 # token that can push or change a release (#1999). Third-party actions are pinned to
 # commit SHAs, their tag in a comment (Dependabot moves tag pins; rust-toolchain's follows
 # its `stable` branch, which may need a hand update). tools/release/check_workflows.py
@@ -30,94 +30,16 @@ env:
   TAG: ${{ inputs.tag || github.ref_name }}
 
 jobs:
+  # Builds and packs every program, the Windows ones signed when the repository has a
+  # certificate (#6163): build.yml, shared with nightly.yml (#7914). The signing secrets
+  # go there by name and reach its package job alone; see build.yml.
   build:
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: windows-latest
-            target: x86_64-pc-windows-msvc
-            exe: .exe
-            archive: zip
-          # Pinned, not ubuntu-latest: a Linux program needs at least the glibc of the
-          # system it was built on. ubuntu-latest moved to 26.04 (glibc 2.43), which no
-          # Steam Deck has, and the loader refused the game before it could write a log
-          # [observed 2026-11-19, objdump -T on the v0.6.0-v0.8.0 tarballs]. 24.04 has
-          # glibc 2.39; the "Linux glibc floor" step below holds the binaries to it.
-          - os: ubuntu-24.04
-            target: x86_64-unknown-linux-gnu
-            exe: ""
-            archive: tar.gz
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
-        with:
-          toolchain: stable
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          workspaces: |
-            . -> target
-            engine -> target
-      - name: Linux system libraries for Bevy
-        if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y libasound2-dev libudev-dev libwayland-dev libxkbcommon-dev
-
-      - name: Build fnvtool and the launcher
-        run: cargo build --release --locked -p fnvtool -p nvf-launcher
-      - name: Build nvforever and nvf-viewer
-        run: cargo build --release --locked -p nvforever -p nvf-viewer
-        working-directory: engine
-        # Only builds made here may send player reports to the project's server
-        # (engine/nvforever/src/reports/mod.rs); local builds never do.
-        env:
-          NVF_OFFICIAL_BUILD: "1"
-
-      # The newest glibc any shipped binary asks for must not pass the floor: on an older
-      # system the loader refuses the program with no window and no log. Weak references
-      # (std's optional pidfd calls) are listed too, so they count; they sit at 2.39.
-      - name: Linux glibc floor
-        if: runner.os == 'Linux'
-        shell: bash
-        run: |
-          floor=2.39
-          fail=0
-          for b in target/release/fnvtool target/release/nvforever-launcher engine/target/release/nvforever engine/target/release/nvf-viewer; do
-            need=$(objdump -T "$b" | grep -o 'GLIBC_[0-9][0-9.]*' | sed 's/^GLIBC_//' | sort -uV | tail -1)
-            echo "$b needs glibc $need (floor $floor)"
-            if [ "$(printf '%s\n%s\n' "$floor" "$need" | sort -V | tail -1)" != "$floor" ]; then
-              echo "::error file=.github/workflows/release.yml::$b needs glibc $need, newer than the floor $floor"
-              fail=1
-            fi
-          done
-          exit $fail
-
-      - name: Package
-        shell: bash
-        run: |
-          name="NVForever-${TAG}-${{ matrix.target }}"
-          mkdir -p "dist/$name"
-          cp "target/release/fnvtool${{ matrix.exe }}" "dist/$name/"
-          cp "target/release/nvforever-launcher${{ matrix.exe }}" "dist/$name/"
-          cp "engine/target/release/nvforever${{ matrix.exe }}" "dist/$name/"
-          cp "engine/target/release/nvf-viewer${{ matrix.exe }}" "dist/$name/"
-          cp -r schemas "dist/$name/schemas"
-          cp -r lang "dist/$name/lang"
-          cp README.md LICENSE LEGAL.md tools/release/README-release.md "dist/$name/"
-          # The notices of every third-party package the programs are built from.
-          python tools/release/third_party_licenses.py --target "${{ matrix.target }}" --out "dist/$name/THIRD-PARTY-LICENSES.txt"
-          if [ "${{ runner.os }}" = "Windows" ]; then
-            cp tools/release/nvforever.cmd tools/release/nvf-viewer.cmd "dist/$name/"
-            (cd dist && 7z a -tzip "$name.zip" "$name" > /dev/null)
-          else
-            cp tools/release/nvforever.sh tools/release/nvf-viewer.sh "dist/$name/"
-            chmod +x "dist/$name/"*.sh "dist/$name/nvforever" "dist/$name/nvf-viewer" "dist/$name/fnvtool" "dist/$name/nvforever-launcher"
-            tar -C dist -czf "dist/$name.tar.gz" "$name"
-          fi
-      - uses: actions/upload-artifact@v7
-        with:
-          name: ${{ matrix.target }}
-          path: dist/*.${{ matrix.archive }}
+    uses: ./.github/workflows/build.yml
+    with:
+      archive_name: NVForever-${{ inputs.tag || github.ref_name }}
+    secrets:
+      WINDOWS_CERT_PFX_BASE64: ${{ secrets.WINDOWS_CERT_PFX_BASE64 }}
+      WINDOWS_CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
 
   publish:
     needs: build
@@ -128,15 +50,28 @@ jobs:
       - uses: actions/checkout@v7
       - uses: actions/download-artifact@v8
         with:
+          # The archives only, not the build jobs' loose programs.
+          pattern: archive-*
           path: dist
           merge-multiple: true
       - name: Checksums
         run: cd dist && sha256sum * > SHA256SUMS.txt
+      # The tag's notes, then the note on code signing (#6163): which one follows from
+      # whether build.yml's package job had a certificate to sign with. Only whether the secret is
+      # set reaches this job, never its value.
+      - name: Release notes
+        shell: bash
+        env:
+          SIGNED: ${{ secrets.WINDOWS_CERT_PFX_BASE64 != '' }}
+        run: |
+          if [ "$SIGNED" = "true" ]; then note=windows-signed.md; else note=windows-unsigned.md; fi
+          { cat "tools/release/notes/${TAG}.md"; echo; cat "tools/release/notes-footer/$note"; } > "$RUNNER_TEMP/notes.md"
+          echo "Release notes end with tools/release/notes-footer/$note"
       - uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3
         with:
           tag_name: ${{ env.TAG }}
           target_commitish: ${{ github.sha }}
           name: NVForever ${{ env.TAG }}
-          body_path: tools/release/notes/${{ env.TAG }}.md
+          body_path: ${{ runner.temp }}/notes.md
           prerelease: true
           files: dist/*

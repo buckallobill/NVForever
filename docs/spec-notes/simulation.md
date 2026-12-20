@@ -35,7 +35,14 @@ not visible in the data and stays **[hypothesis]** until the in-game captures of
   DNAM `projectile` [documented: xEdit]); for 290 placed explosives exactly one weapon
   fires the base projectile — Frag Mine 219, Powder Charge 33, Satchel Charge 25, Plasma
   Mine 10, Bottlecap Mine 3, all with the Land Mine or Mine Drop animation type — and 7
-  use projectiles that several weapons fire [observed]. They are armed mines and charges;
+  use projectiles that several weapons fire [observed]: the Hoover Dam C-4 charges
+  (`VHDLegionOliverRangerC4Projectile`). The weapon a placed one becomes is its PROJ DATA's
+  Default Weapon Source when that is a weapon [documented: GECK wiki Projectile,
+  combat-rules.md §11; the C-4 charges name `WeapNVC4PlasticExplosive` 0x001221C1,
+  `MineFragProjectile` the frag mine 0x0000433C, observed], else the weapon that fires it,
+  of several the one from the projectile's own plugin, else the lowest FormID [our
+  choice, #5625: under Tale of Two Wastelands three "Frag Mine" weapons fire
+  `MineFragProjectile`]. They are armed mines and charges;
   the player's activation disarms one into that weapon, left lying where it was [owner
   2026-10-19; how they trigger, burn and go off: combat-rules.md §11a]. In game [observed 2026-10-08, `bl_placed_mines`, Nipton house 8,
   god mode on]: the four frag mines stayed enabled and did not move for 600 game loops
@@ -147,7 +154,27 @@ not visible in the data and stays **[hypothesis]** until the in-game captures of
   returns 0 and reads back; hypothesis: session-only lifetime, like `base_edits`]
   and are read by `World::reset_containers` (timed cell respawn and `ResetInterior`)
   as well as `World::restocks` (merchant container restocking) [hypothesis: live
-  container-respawn consumers read the updated `CONT` Respawns flag].
+  container-respawn consumers read the updated `CONT` Respawns flag]. `GetRespawn`
+  (`5388` / `0x150C`, built-in xNVSE / NVSE command, `nvse_gaps.rs`, not JIP LN) is
+  absent from JIP LN (`57.30`) and JohnnyGuitar (`5.28`) `RegisterCommand` lines in
+  `nvse.log`, compiles with zero or one optional `baseForm` argument, returns `1`
+  only on a placed actor reference (`ref.GetRespawn`) whose actor base has the Respawn
+  flag, and returns `0` for containers (both `CONT` Respawns `0`/`1` and after
+  `SetContainerRespawns 1`), base-form calls (`GetRespawn baseForm` even on a
+  respawning `CREA`), and non-actor forms (`MISC`/`WEAP`) [observed: FalloutNV.exe
+  `1.4.0.525` (`040020D0`) + `xNVSE 6.4.9` + `JIP LN 57.30` + `JohnnyGuitar 5.28`,
+  `2026-12-08`, `GSDocMitchellHouse`, pure vanilla `FalloutNV.esm` only, isolated
+  clean-room staging copy, committed probe `w4_p6850_get_respawn` in
+  `tools/capture/nvse/catalogs/wave4_get_respawn.json`: `GetRespawn_dec=5388
+  GetRespawn_hex=0x150C GetPaired_dec=5387 GetPaired_hex=0x150B GetPermanent_dec=5390
+  GetPermanent_hex=0x150E`, `cont0_base=0 cont0_ref=0`, `cont1_base=0 cont1_ref=0`,
+  `cont0_after_set1_base=0 cont0_after_set1_ref=0`, `npc_base=0 npc_ref=0`,
+  `crea_base=0 crea_ref=1`, `misc_caps_base=0 weap_9mm_base=0`; no DLL, PDB, or
+  third-party source consulted]. Unprobed cases — leveled/templated actor refs
+  (`LVLN`/`LVLC`), live `SetActorBaseFlagsLow` overrides, placed non-actor refs,
+  `ref.GetRespawn arg` with both a reference and an argument, and no calling target —
+  route through `Game::respawns(subject)` when `subject` is present, returning `0`
+  without a target [hypothesis / design].
 - **Respawn**: when a cell is loaded again after staying unloaded for at least the
   respawn delay, its containers whose base has the Respawns flag return to their
   authored state (new leveled roll, anything left inside lost; lock restored
@@ -267,6 +294,16 @@ not visible in the data and stays **[hypothesis]** until the in-game captures of
   simulation still applies the Ringo rule to every merchant container
   (`world::is_merchant_restock_day`) [hypothesis, refuted for Chet], to be revisited
   with a capture that reads Chet's box daily.
+  **The two weekdays are game settings** (#7070): `iMerchantRespawnDay1` and
+  `iMerchantRespawnDay2`, "Day of the week merchants will restock", defaults 0 (Sunday)
+  and 3 (Wednesday); setting both below 0 or above 6 stops restocking [documented: GECK
+  wiki Merchant Restocking]. No master defines either [observed: 2026-12-09], so the
+  engine's built-in defaults give Ringo's days 0 and 3 above. The simulation reads both
+  (`World::merchant_restock_days`, built-in defaults in `settings::builtin_default`), so a
+  plugin or `SetNumericGameSetting` that changes them moves the restock days; a value
+  outside 0..=6 is never a restock day. GetDayOfWeek's numbering (GameDaysPassed modulo 7,
+  0 Sunday) is the weekday they are matched against [hypothesis: the setting's days and
+  GetDayOfWeek's are the same count].
   A merchant box whose base lacks the Respawns flag (Primm, Prospector's Den,
   0x0017409C, base `VLootSackVendorWastelandT2RSPros`; `bl_primm_restock`, both
   substitutes) was emptied and **never refilled in 7 days** of daily reads [observed]; so
@@ -728,6 +765,11 @@ average either way, but 60–140 in the original. A container's CNTO count is ta
   are one item; picked up from the ground, it is no longer listed (#1032) [hypothesis:
   the original's corpses list the weapon lying beside them, from the owner's report;
   not captured]. Such a drop gets its collision at once and falls (#1033).
+  In co-op the host's world makes the drop and shares the reference with every player; a
+  guest's game makes none and takes the unit out of its own copy of the body without
+  placing a reference (`World::take_death_weapon`), so the host's reference is the only
+  copy and the body's hand lets go [design]. A guest's corpse menu does not list that
+  reference beside the body yet: the shared item does not say which body dropped it.
 - **Crosshair activation in the game** (`engine/nvf-play/src/activate.rs`; values and
   rules to be captured, none observed yet):
   - **Reach**: 150 game units from the eye [hypothesis: placeholder, about two metres at
@@ -746,8 +788,91 @@ average either way, but 60–140 in the original. A container's CNTO count is ta
     the floor [hypothesis]): any other box the ray enters before the first collision hit
     wins over it, nearer or not, so an item beside a body is taken rather than the body
     searched; with no such box the body is picked by its box as before (#3125) [design].
+    **A bed yields to what lies in it**: when a box of a bed (furniture whose FURN marker
+    flags include Sleep, bit 31; furniture.md §1) holds, along the ray, the whole stretch
+    through another reference's precise box (not an actor's rough one) that the player
+    can activate and that the ray enters before the first collision hit as it met it, or
+    within the 2 units behind it that pick.rs's `SURFACE_SLACK` allows (#3333; not a door
+    found behind that hit), every box of that bed is set aside, and the rest is
+    picked by the nearest rule above. Full containment decides only this setting aside;
+    nothing else changes. A bed's box runs from the floor to the top of its headboard and
+    encloses what lies on the mattress, so the ray entered it before a suitcase lying
+    there and the bed won (#3323: the Suitcase 0x000AFA24 on BedQueenRight 0x000D72C7 in
+    BisonSteve02 [documented: FalloutNV.esm]) [design; reported: the player's issue says
+    the suitcase can be looted in the original, not captured; observer check
+    3323-suitcase-on-a-bed]. The render boxes are each
+    drawn mesh's bounds, not the base's OBND (SuitCase02's OBND is all zeros
+    [documented: FalloutNV.esm]). When no bed box wholly holds the suitcase's stretch
+    (the suitcase hanging over the bed's edge), nothing is set aside and the nearest rule
+    decides, whichever box that is; the bed's collision hit before the suitcase's box, and
+    the bare mattress, pick the bed. Another bed's box sets nothing aside either. Chairs, benches and activators do not yield: a chair's back keeps
+    its prompt over a switch behind it. A wall before the suitcase still hides it, two
+    boxes over the same stretch both stay, and an actor's rough box sets nothing aside
+    (a sleeper's bed still yields to the sleeper, below). Beds are known from the script
+    runtime's records; without it nothing is set aside.
     The console's click keeps the plain nearest rule. Collision on the trigger layer (12)
-    does not block the ray [hypothesis].
+    does not block the ray [hypothesis]. Nor does the Invisible Wall layer (27): "the
+    player can activate / loot objects through this layer" [documented: GECK wiki
+    "Collision layer", INVISIBLE WALL; #1602, docs/spec-notes/cells-refs.md].
+  - **Inside the target** (#3351; `activate/pick.rs` `choose_inside`): when the target
+    chosen so has a render box, an activatable reference the ray reaches within that box
+    takes its place: its collision hit lying between the box's entry and exit, or its own
+    box (not a rough one) lying wholly between them, the nearest first, and so on inwards
+    [design]. What a collision hit hides stays hidden, so a closed door or lid covers
+    what is behind it. The case: the open locker in the Sloan barracks (QJLocker01
+    0x000E7610, `clutter\lockercabinet02.nif`, a CONT at 2736.6, -735.1, 16282.8) with a
+    first aid kit (0x000E7612, a CONT with collision of its own, at 2774.2, -736.6,
+    16359.6) on its upper shelf and Duck and Cover! (0x000E7613, at 2771.6, -731.4,
+    16324.6) with burned books on the lower one [observed: `fnvtool world refs --cell
+    0x000E5CCE`, FalloutNV.esm]. The locker's collision is hollow: rays from 135 units
+    in front, straight in, hit the kit at 132.5 units, a burned book (0x000E7615) at
+    125.3, the back wall at 149.2 where a shelf is empty, and the closed half's door at
+    114.6 [observed: `fnvtool phys cell --cell 0x000E5CCE --ray 2774,-600,16362,0,-1,0,400`
+    and the same at x 2756 and 2771 with z 16327, and x 2700]. The ray enters the
+    locker's own render box at its front, before anything on the shelves, so by the
+    nearest rule alone the locker was always the target [observed: player reports
+    R-BHSP2X8C and R-C6VJTJFT]. What the original picks there is not captured
+    [hypothesis: the things on an open shelf, as the reports expect]. Only a container
+    gives way to anything inside it; an activator gives way only to an item (a reference
+    whose prompt is Take) lying in its box, never to another activator (#3323) [design,
+    #3937]. The case: a note on top of a table radio (0x0301057F) in an Old World Blues
+    interior (0x030086CB); the radio's box reaches over the note, so the radio was the
+    target wherever the crosshair was on the note [observed: player report R-FQ39PUHZ,
+    every pick `target 0x0301057F Radio (Activate) by Bounds at 55-87`].
+  - **Talking through bars** (#3233; `engine/nvf-play/src/activate/see_through.rs`): when
+    the ray's first hit is a reference's collision on a see-through layer, Transparent (3),
+    Transparent Small (26) or Transparent Small Anim (28), and nothing is offered (no
+    activatable collision hit, no render box entered before it), every hit along the ray
+    within reach is read in order, past the colliders on those layers; if the first other
+    thing is a living actor whose prompt is Talk, that actor is the target (by collision,
+    at its own distance; the log line says "through" and the bars' reference) [design].
+    A closed door hides what is behind it on any layer, a see-through one included; an
+    open one on those layers is passed [design]. E on such a target only opens the
+    conversation (`script::talk_by_hand`, `fnv_game::Game::start_dialogue`): it is not an
+    activation, so no OnActivate block, perks' choices (Cannibal, Mister Sandman),
+    companion wheel or default action runs, and an actor asleep is not woken through the
+    bars [design]. The Vault 3 captives stand behind JailCellDoorway01 (0x000EF3FA, a STAT
+    with one collision object on layer 3): three rays from the player's eye at the
+    report's spot toward Rick Lancer (V3Prisoner01Ref 0x000F47B0, placed at -2773, 4664,
+    5888) hit it 25.2 to 27.5 units out [observed: `fnvtool phys cell --cell Vault3b
+    --ray -2723,4553,6005,-50,110.7,-25,200` and the same with the direction's z -60 and
+    -10, FalloutNV.esm, 2026-11-21]; started again along the first ray at 26 and 30 units
+    it hit the same bars 6.4 and 2.4 units on, and at 35, 45 and 60 units it hit nothing
+    within its 200 units [observed: the same command with those five origins]. The
+    layers are the ones actors see through ("Actors can see through this layer type"
+    [documented: GECK wiki "Collision layer", TRANSPARENT, TRANSPARENT SMALL];
+    Transparent Small Anim by its name [hypothesis]); for the activation pick the wiki
+    says only that nothing but projectiles passes Transparent, so the original's
+    crosshair on these layers is an observer question (observer-checks.md #251). The
+    rule is kept narrow on purpose [design]: only Talk passes, so items, containers,
+    doors, a body to search and a pocket to pick behind bars, a fence or a window stay
+    out of reach (render-bounds picks still count only before the first collision hit,
+    and the activation ray itself still stops on the bars); anything else between the
+    bars and the actor (a wall, a closed door) hides the actor; GetCrosshairRef and
+    PlaceAtReticle's far ray keep the first collision hit. Shots (`layers::shot_ignores`)
+    and movement are not changed. Starting the conversation checks no line of sight or
+    distance (`fnv_game::Game::start_dialogue`; the walk-up distance is for force greets
+    only), so the bars do not refuse it.
   - **A bed someone lies on yields to the sleeper**: when the target chosen above is a bed
     an actor other than the player is on (a bed marker, IDs 1 to 9, at any stage of
     getting on, sleeping or getting off; furniture.md §2) and that actor's body is within
@@ -768,6 +893,10 @@ average either way, but 60–140 in the original. A container's CNTO count is ta
       game time) when the exit is slower, then with it still on the bed. One still
       getting on or already getting off is talked to at once, as any actor, by the
       ordinary dialogue [design].
+    - [design, #5232] A successful conversation start, greeting or companion wheel
+      for the woken actor fulfils the queued talk. This includes dialogue started by
+      scripts and dialogue packages. The queue is consumed before any opening line
+      scripts run, so closing the conversation cannot open it again.
     - Squire Maxson (a child, TTW's CitadelBRing) was seen lying across the middle of a
       wide bed rather than on one side (#3231's second report) [observed: the report's
       screenshot]. Unresolved: whether the bed's entry marker and the clips' offsets put
@@ -809,6 +938,11 @@ average either way, but 60–140 in the original. A container's CNTO count is ta
   28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 (GameMonth 9 = October); day 31 of month 11
   rolls to day 1, month 0 of the next year; **February 2280 has 28 days** — no leap days,
   although 2280 is a Gregorian leap year.
+- **Starting a play session** [design]: New Game keeps the calendar from the
+  load order and opening scripts. After the opening quest's initial scripts,
+  an explicit `--hour` or `--day` replaces its own value. The script startup
+  applies those values with or without NPC packages. A direct start uses the
+  launch clock, and a restored save keeps its calendar.
   While the player is in menus the clock keeps running at TimeScale (a first capture read
   GameHour 14.136 for 14), so fractional time is not compared
   (docs/spec-notes/xnvse-capture.md §5).
@@ -1096,3 +1230,19 @@ position); a cell's worldspace is `RefTable::world_of`. Not a scenario.
   `from_world`, `from_cell`, `from_cell_name` (EDID, else `"x,y"`), `pos`, `to_door`,
   `to_world`, `to_cell`, `to_cell_name`, `to_pos`, `to_rot` (XTEL), `back` (the
   destination door's XTEL points back), `lock` (`{level, key}` or null).
+
+### NPC equipment review skips broken armor (`w6d7_33`)
+- **Broken `0%`-condition armor ignored** [observed 2026-11-25, Fallout: New Vegas 1.4.0.525 (`040020D0`) + `xNVSE 6.4.9` + `JIP LN NVSE 57.30 (5730)`, 10 official base masters, `GSDocMitchellHouse` (`0x00103DF9`), isolated clean-room staging, committed probe `w6d7_33_npc_auto_outfit_and_additem_review_equipment` in `tools/capture/nvse/catalogs/wave6d7_npc_broken_armor.json`]: an NPC upgrades from Leather Armor to Metal Armor when Metal Armor is added, but keeps intact Metal Armor rather than equipping higher-DT `0%`-condition Combat Armor (`PROBE|w6d7_33_npc_auto_outfit_and_additem_review_equipment|lth=1|met=1|afterBrkCmb(m=1,c=0,s2=1)|wep10(eq=0,s5=0)`).
+
+### Wave 6D-7 Live Observation (2026-11-25)
+- **`RemoveAllTypedItems` code `0`, quest items, and non-playable items** [observed 2026-11-25, Fallout: New Vegas 1.4.0.525 (`040020D0`) + `xNVSE 6.4.9` + `JIP LN NVSE 57.30 (5730)`, 10 official base masters, `GSDocMitchellHouse` (`0x00103DF9`), isolated clean-room staging, catalog `tools/capture/nvse/catalogs/wave6d7_actors_avs_aid_slots_observed.json`, probe `w6d7_34_remove_all_typed_items_and_quest_nonplayable`]: type code `0` is a no-op (`code0=1`), NPC removal strips quest items while keeping non-playable items (`npc(l=0,q=0,np=1,w=1,dstL=1,dstQ=1)`), and player removal preserves both quest and non-playable items (`pl(q=1,np=1)`).
+
+## Wave 6D-10 Live Clean-Room World, Cell & Reference Baselines
+
+- **Cell interior, worldspace & parent-cell queries (`IsInInterior`, `GetInCell`, `GetInCellParam`, `GetInWorldspace`, `GetParentCell`, `GetParentWorldspace`):** `IsInInterior` returns `1` for `Player` and `rTrudy` (`104C6D`, in `GSProspectorSaloon`) and `0` for exterior marker `rMm` (`0CDF51`); `GetInCell` passed cell forms `rDocC` (`103DF9`, returning `1`) and `rSalC` (`106185`, returning `0`); `GetInCellParam` returns `1` for `Player`, `DocMitchellREF`, and `rTrudy` in their own cells, `0` for `rTrudy` in `rDocC`, and completes returning `1` on non-actor `DocMitchellDresserRef` (`103E37`) in `nvseprobe_s_w6d10_01_nonactor.gek` (`nonAct(2,1)`); `GetInWorldspace` returns `0` for `Player` indoors and `1` for non-actor `rMm` in `WastelandNV` (`ws(0,1)`); `GetParentCell` and `GetParentWorldspace` match `rDocC`/`rSalC`/`0`/`rWnv` (`pc(1,1,mNz=0)|pw(1,1)`) [observed: Fallout: New Vegas 1.4.0.525 (040020D0) + xNVSE 6.4.9 + JIP LN NVSE 57.30 (5730), 2026-11-25, `GSDocMitchellHouse` (`0x00103DF9`), 10 official base masters, read-only console probe `w6d10_01_cell_interior_worldspace_and_in_cell_prefix` (`tools/capture/nvse/catalogs/wave6d10_world_weather_water_map.json`): `PROBE|w6d10_01_cell_interior_worldspace_and_in_cell_prefix|int(1,1,0)|inC(1,0)|par(1,1,1,0)|ws(0,1)|pc(1,1,mNz=0)|pw(1,1)|nonAct(2,1)`; zero DLL, PDB, or third-party source consulted].
+- **`SetPos` / `SetAngle` frame timing:** `SetPos` deltas remain `0.00, 0.00, 0.00` on the same tick and read `25.50, -12.25, 10.00` after +2 ticks; `SetAngle` writes (`Z=135.0`, `X=-45.0`, `Y=405.0`) stay unchanged same-tick (`same(z=270.0,x=0.0,y=-0.0)`) and read back raw values at +2 ticks (`post(z=135.0,x=-45.0,y=405.0)`); a subsequent `rObj.SetAngle Z -45.0` still reads `135.0` on the same tick (`negSame=135.0`) [observed: Fallout: New Vegas 1.4.0.525 (040020D0) + xNVSE 6.4.9 + JIP LN NVSE 57.30 (5730), 2026-11-25, `GSDocMitchellHouse` (`0x00103DF9`), 10 official base masters, read-only console probe `w6d10_03_pos_angle_setpos_setangle_same_vs_next_tick` (`tools/capture/nvse/catalogs/wave6d10_world_weather_water_map.json`): `PROBE|w6d10_03_pos_angle_setpos_setangle_same_vs_next_tick|posD(0.00,0.00,0.00)|az0=270.0|same(z=270.0,x=0.0,y=-0.0)|postD(25.50,-12.25,10.00)|post(z=135.0,x=-45.0,y=405.0)|negSame=135.0`; zero DLL, PDB, or third-party source consulted].
+- **`GetHeadingAngle` quadrants & non-actors:** with `Player` facing `270.0` (West), cardinal markers yield `N=90.0`, `E=180.0`, `S=-90.0`, `W=-0.0`, self `-0.0`; non-actor references (`DocMitchellDresserRef` `103E37` and `GSDocMitchellHouseIntDoorREF` `103E61`) always read `0.00` [observed: Fallout: New Vegas 1.4.0.525 (040020D0) + xNVSE 6.4.9, 2026-11-25, `GSDocMitchellHouse` (`0x00103DF9`), 10 official base masters, read-only console probe `w6d10_05_heading_angle_actor_vs_nonactor_and_quadrants` (`tools/capture/nvse/catalogs/wave6d10_world_weather_water_map.json`): `PROBE|w6d10_05_heading_angle_actor_vs_nonactor_and_quadrants|pAz=270.0|card(N=90.0,E=180.0,S=-90.0,W=-0.0,self=-0.0)|nonAct(dresP=0.00,dresD=0.00,doorP=0.00)`; zero DLL, PDB, or third-party source consulted].
+- **`PlaceAtMe` item/marker spawning & `IsPersistent`/`SetPersistent`:** calling `PlaceAtMe` with count `5` on stackable `Caps001` (`0x0000000F`, `MISC`) adds `5` cell references (`dN=5`) with `GetRefCount == 1` (`rc0=1`, `dist=111.0`); `PlaceAtMe` count `3` on `XMarker` (`0x0000003B`) adds `3` references (`xmk(dN=3,rc=1)`); `rStack.IsPersistent` reads `0 -> 1 -> 0` across `SetPersistent 1` and `SetPersistent 0` (`pers(0,1,0)`) [observed: Fallout: New Vegas 1.4.0.525 (040020D0) + xNVSE 6.4.9 + JIP LN NVSE 57.30 (5730), 2026-11-25, `GSDocMitchellHouse` (`0x00103DF9`), 10 official base masters, read-only console probe `w6d10_07_placeatme_count_dist_dir_and_refcount_edges` (`tools/capture/nvse/catalogs/wave6d10_world_weather_water_map.json`): `PROBE|w6d10_07_placeatme_count_dist_dir_and_refcount_edges|item(dN=5,rc0=1,dist=111.0)|setRC(10=10,z=10,neg=10)|pers(0,1,0)|xmk(dN=3,rc=1)`; zero DLL, PDB, or third-party source consulted].
+- **`Disable` / `Enable` / `MoveTo` / `MoveToMarkerWithFade` / `MarkForDelete`:** `rA.Disable 0` sets `GetDisabled=1` immediately (`d0(h0=0,dis=1,h1=0,mfD=857.0)`), and `rA.MoveToMarkerWithFade rDres 0 0 0` stays at `857.0` same-tick and completes to `0.0` by +2 ticks (`post(mfD=0.0,...)`); `rB.Disable 1` stays `GetDisabled=0` same-tick (`fade0=0`), becomes `1` by +2 ticks (`fade1=1`), and `rB.Enable 0` immediately clears it (`en=0`); `rC.MoveTo Player 0 0 0` resets `rC`'s `GetAngle X`/`GetAngle Y` from `45.0`/`30.0` to `0.0`/`-0.0` (`mv(x=0.0,y=-0.0)`); `rC.Disable 0; rC.MarkForDelete` drops `GetNumRefsInCell` (type `31`) by `-1` same-tick (`del0=-1`) and `-3` by +2 ticks (`del1=-3`) [observed: Fallout: New Vegas 1.4.0.525 (040020D0) + xNVSE 6.4.9 + JIP LN NVSE 57.30 (5730), 2026-11-25, `GSDocMitchellHouse` (`0x00103DF9`), 10 official base masters, read-only console probe `w6d10_08_enable_disable_fade_moveto_and_markfordelete` (`tools/capture/nvse/catalogs/wave6d10_world_weather_water_map.json`): `PROBE|w6d10_08_enable_disable_fade_moveto_and_markfordelete|d0(h0=0,dis=1,h1=0,mfD=857.0)|fade0=0|mv(x=0.0,y=-0.0)|del0=-1|post(mfD=0.0,fade1=1,en=0,del1=-3)`; zero DLL, PDB, or third-party source consulted].
+- **Cell reference walking & `GetNumRefs`:** `GetNumRefs` (`all=442`, `act=1`, `itm=157`, `GetNumRefsInCell` actors=`1`, unloaded `GSProspectorSaloon` `sal(all=27,act=10)`), `GetFirstRef`/`GetNextRef` actor walk excludes `Player` (`walk(n=1,pc=0)`), and `GetRefs` distance filtering returns `8` at radius `50` and `442` at radius `5000` (`dist(p50=8,p5k=442,d50=0,cAct=1)`) [observed: Fallout: New Vegas 1.4.0.525 (040020D0) + xNVSE 6.4.9, 2026-11-25, `GSDocMitchellHouse` (`0x00103DF9`), 10 official base masters, read-only console probe `w6d10_09_ref_walk_first_next_num_refs_and_maxdistance` (`tools/capture/nvse/catalogs/wave6d10_world_weather_water_map.json`): `PROBE|w6d10_09_ref_walk_first_next_num_refs_and_maxdistance|num(all=442,act=1,itm=157,cAct=1)|sal(all=27,act=10)|walk(n=1,pc=0)|dist(p50=8,p5k=442,d50=0,cAct=1)`; zero DLL, PDB, or third-party source consulted].
+- **Parent-cell ownership (`GetParentCellOwner` / `GetParentCellOwningFactionRequiredRank`):** matches base interior cell owners and required ranks for `Player` (`00000014:0`), `rTrudy` (`00104C6C:0`), and `rChet` (`00104C78:0`) (`own(p=00000014:0,t=00104C6C:0,c=00104C78:0)`) [observed: Fallout: New Vegas 1.4.0.525 (040020D0) + xNVSE 6.4.9 + JIP LN NVSE 57.30 (5730), 2026-11-25, `GSDocMitchellHouse` (`0x00103DF9`), 10 official base masters, read-only console probe `w6d10_10_cell_coords_water_height_north_rot_and_owner_rank` (`tools/capture/nvse/catalogs/wave6d10_world_weather_water_map.json`): `PROBE|w6d10_10_cell_coords_water_height_north_rot_and_owner_rank|xy(in=0,0,sz=2|omSz=2)|wh(cave=204.0,rat=-1044.0,set=123.5,neg=-50.25)|nr(gas=0.0,st=0.0,doc=0.0)|own(p=00000014:0,t=00104C6C:0,c=00104C78:0)`; zero DLL, PDB, or third-party source consulted].

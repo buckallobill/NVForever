@@ -1,13 +1,16 @@
 //! Keeps NVForever and the original game apart.
 //!
 //! Policy (docs/design/install-layout.md):
-//! - The original game install is **read-only input**. NVForever never writes into it,
-//!   never runs from inside it, and never touches the original game's per-user folder
-//!   (`Documents\My Games\FalloutNV`: its INIs and saves) or its plugin list
+//! - The original game install is **read-only input**. NVForever never writes into it
+//!   and never runs from inside it. Original saves in the game's per-user folder
+//!   (`Documents\My Games\FalloutNV`) are read on explicit import only, never written
+//!   (owner decision 2026-12-01, #4984). The original INIs remain unused. NVForever
+//!   never writes the original plugin list
 //!   (`%LOCALAPPDATA%\FalloutNV\plugins.txt`).
 //! - Everything NVForever writes (settings, saves, logs, its own mods) lives under its own
-//!   **home** directory, chosen by `NVFOREVER_HOME` or a platform default (Windows:
-//!   `Documents\My Games\NVForever`); caches go to the local data folder.
+//!   **home** directory, chosen by `NVFOREVER_HOME`, the launcher's Home folder setting
+//!   ([`home_location`]) or a platform default (Windows: `Documents\My Games\NVForever`);
+//!   caches go to the local data folder.
 //! - The game's location is kept in the home's `NVForever.ini`; before a run,
 //!   [`GameInstall::missing_files`] names any base game file NVForever needs that is absent.
 //! - Which plugins load, and in what order, is NVForever's own `plugins.txt` in the home
@@ -16,9 +19,23 @@
 //!
 //! Path containment is checked on canonicalized paths, case-insensitively on Windows.
 
+/// A line to stderr that never panics. `std::eprintln!` panics when the write fails, and a
+/// game's stderr can be a pipe whose reader has gone (the launcher's, #8657); the line is
+/// then lost, not the game. Shadows `std::eprintln!` in this crate.
+macro_rules! eprintln {
+    ($($t:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stderr(), $($t)*);
+    }};
+}
+
+pub mod home_location;
 pub mod mo2;
+pub mod mod_order;
+pub mod mod_tags;
 pub mod plugins;
 pub mod reports;
+pub mod steam;
 
 use serde::Deserialize;
 use std::fmt;
@@ -31,6 +48,11 @@ pub const CONFIG_FILE: &str = "NVForever.ini";
 /// is no INI yet.
 pub const LEGACY_CONFIG_FILE: &str = "nvforever.json";
 pub const HOME_ENV: &str = "NVFOREVER_HOME";
+/// Set by the launcher on the game it starts: that run's stderr is the launcher's pipe,
+/// which the launcher reads only until that run's own process ends
+/// (`crates/nvf-launcher/src/watch.rs`, `DRAIN_GRACE`). A load handoff's new run must not
+/// inherit it, or its stderr is a pipe nobody reads (#8657); the run log has its lines.
+pub const LAUNCHER_STDERR_ENV: &str = "NVF_LAUNCHER_STDERR";
 
 /// Files in the game's `Data` folder NVForever cannot run without: the base master, the
 /// archives of the game's `SArchiveList` (`fnv_vfs::DEFAULT_ARCHIVE_LIST`, [observed]
@@ -144,68 +166,108 @@ pub struct EngineHome {
     /// the per-user default on Windows, where it stays in the local data folder so that
     /// gigabytes of cache never land in (possibly synced) Documents.
     pub cache_root: PathBuf,
+    /// The nightly channel's view of the home (docs/design/nightly-channel.md §6): its saves
+    /// in `saves/Nightly` and its cache in `<cache_root>/nightly`, so a nightly can never
+    /// damage a stable save, and never mixes its cache formats with a stable build's (every
+    /// nightly is the same version to Cargo). The INI, `plugins.txt`, mods and logs stay
+    /// shared. Set from the build ([`nvf_build::channel`]); [`EngineHome::for_channel`]
+    /// gives the other channel's view. The profiler channel is kept apart the same way, in
+    /// `saves/Profiler` and `<cache_root>/profiler` [design: #8602].
+    channel: nvf_build::Channel,
 }
+
+/// The nightly channel's folder in `saves` (docs/design/nightly-channel.md §6).
+pub const NIGHTLY_SAVES: &str = "Nightly";
+/// The nightly channel's folder in the cache.
+pub const NIGHTLY_CACHE: &str = "nightly";
+
+/// The profiler channel's folder in `saves` [design: #8602].
+pub const PROFILER_SAVES: &str = "Profiler";
+/// The profiler channel's folder in the cache [design: #8602].
+pub const PROFILER_CACHE: &str = "profiler";
 
 /// The per-user local data directory (`directories` crate): Windows
 /// `%LOCALAPPDATA%\NVForever` (the Local AppData known folder), macOS
 /// `~/Library/Application Support/NVForever`, other Unix `$XDG_DATA_HOME/nvforever` or
 /// `~/.local/share/nvforever`. The home of earlier builds on Windows.
-fn local_data_dir() -> Option<PathBuf> {
+pub(crate) fn local_data_dir() -> Option<PathBuf> {
     let name = if cfg!(any(windows, target_os = "macos")) { "NVForever" } else { "nvforever" };
     directories::BaseDirs::new().map(|d| d.data_local_dir().join(name))
 }
 
-fn home_env_set() -> bool {
-    std::env::var_os(HOME_ENV).is_some_and(|s| !s.is_empty())
-}
-
 impl EngineHome {
-    /// `NVFOREVER_HOME` if set; else on Windows `Documents\My Games\NVForever` (the
-    /// Documents known folder, so a redirected Documents is followed; beside the original
-    /// game's `My Games\FalloutNV`, never inside it), elsewhere the local data directory.
+    /// The home's folder, in order ([`home_location::resolve`]): `NVFOREVER_HOME` if set;
+    /// else the folder the launcher's Home folder setting chose, when it exists
+    /// ([`home_location::LOCATION_FILE`], #6080); else on Windows
+    /// `Documents\My Games\NVForever` (the Documents known folder, so a redirected Documents
+    /// is followed; beside the original game's `My Games\FalloutNV`, never inside it),
+    /// elsewhere the local data directory.
     pub fn default_root() -> Option<PathBuf> {
-        if let Some(h) = std::env::var_os(HOME_ENV).filter(|s| !s.is_empty()) {
-            return Some(PathBuf::from(h));
-        }
-        if cfg!(windows) {
-            directories::UserDirs::new().and_then(|u| u.document_dir().map(|d| d.join("My Games").join("NVForever")))
-        } else {
-            local_data_dir()
-        }
+        home_location::current().map(|c| c.root)
     }
 
     /// The home this user runs with: [`EngineHome::default_root`], with the cache in the
-    /// local data folder on Windows unless `NVFOREVER_HOME` chose the home.
+    /// local data folder on Windows when the home is the default one (a chosen home or
+    /// `NVFOREVER_HOME` keeps it in `<home>\cache`).
     pub fn user() -> Option<EngineHome> {
-        let root = EngineHome::default_root()?;
+        let choice = home_location::current()?;
         let cache_root = match local_data_dir() {
-            Some(l) if cfg!(windows) && !home_env_set() => l.join("cache"),
-            _ => root.join("cache"),
+            Some(l) if cfg!(windows) && choice.source == home_location::HomeSource::Default => l.join("cache"),
+            _ => choice.root.join("cache"),
         };
-        Some(EngineHome { root, cache_root })
+        Some(EngineHome { root: choice.root, cache_root, channel: nvf_build::channel() })
     }
 
-    /// The home of earlier builds (`%LOCALAPPDATA%\NVForever`) on Windows when
-    /// `NVFOREVER_HOME` is not set: its settings and saves are brought over once
+    /// The home of earlier builds (`%LOCALAPPDATA%\NVForever`) on Windows when the home is
+    /// the default one: its settings and saves are brought over once
     /// ([`EngineHome::adopt_legacy`]).
     pub fn legacy() -> Option<EngineHome> {
-        if home_env_set() || !cfg!(windows) {
+        let default = home_location::current().is_some_and(|c| c.source == home_location::HomeSource::Default);
+        if !default || !cfg!(windows) {
             return None;
         }
-        local_data_dir().map(EngineHome::new)
+        // Earlier builds were all stable: their saves are stable saves.
+        local_data_dir().map(|d| EngineHome::new(d).for_channel(nvf_build::Channel::Stable))
     }
 
     /// A home with everything under `root` (tests, `--home`, `NVFOREVER_HOME`).
     pub fn new(root: impl Into<PathBuf>) -> EngineHome {
         let root = root.into();
-        EngineHome { cache_root: root.join("cache"), root }
+        EngineHome { cache_root: root.join("cache"), root, channel: nvf_build::channel() }
     }
 
-    pub fn config_file(&self) -> PathBuf {
-        self.root.join(CONFIG_FILE)
+    /// This home as the given channel sees it: the stable launcher copies saves into the
+    /// nightly's folder and removes the nightly's cache through it.
+    pub fn for_channel(&self, channel: nvf_build::Channel) -> EngineHome {
+        EngineHome { channel, ..self.clone() }
     }
+
+    /// The channel whose view of the home this is.
+    pub fn channel(&self) -> nvf_build::Channel {
+        self.channel
+    }
+
+    /// Whether this is the nightly channel's view of the home.
+    pub fn is_nightly(&self) -> bool {
+        self.channel == nvf_build::Channel::Nightly
+    }
+
+    /// `NVForever.ini` in the home. When there is no file of exactly that name but one
+    /// whose name differs only in case (`nvforever.ini`, made by hand on a case-sensitive
+    /// file system), that file is the one read and written, as the game's own files are
+    /// found ([`child_ci`], #995). Every reader and writer of the INI goes through here.
+    pub fn config_file(&self) -> PathBuf {
+        child_ci(&self.root, CONFIG_FILE).unwrap_or_else(|| self.root.join(CONFIG_FILE))
+    }
+    /// The saves: `<home>/saves`, `<home>/saves/Nightly` on the nightly channel, `<home>/saves/Profiler` on the profiler channel. A stable
+    /// build never lists the nightly's (save lists read the folder's files, not its folders).
     pub fn saves(&self) -> PathBuf {
-        self.root.join("saves")
+        let saves = self.root.join("saves");
+        match self.channel {
+            nvf_build::Channel::Stable => saves,
+            nvf_build::Channel::Nightly => saves.join(NIGHTLY_SAVES),
+            nvf_build::Channel::Profiler => saves.join(PROFILER_SAVES),
+        }
     }
     pub fn logs(&self) -> PathBuf {
         self.root.join("logs")
@@ -214,8 +276,13 @@ impl EngineHome {
     pub fn screenshots(&self) -> PathBuf {
         self.root.join("screenshots")
     }
+    /// The cache: [`EngineHome::cache_root`], or its `nightly` / `profiler` folder on those channels.
     pub fn cache(&self) -> PathBuf {
-        self.cache_root.clone()
+        match self.channel {
+            nvf_build::Channel::Stable => self.cache_root.clone(),
+            nvf_build::Channel::Nightly => self.cache_root.join(NIGHTLY_CACHE),
+            nvf_build::Channel::Profiler => self.cache_root.join(PROFILER_CACHE),
+        }
     }
     /// NVForever's own mod folder (plugins/archives/loose files layered over the
     /// read-only game Data). Mods are never installed into the game's Data folder.
@@ -246,6 +313,10 @@ impl EngineHome {
         // INI marks the home as set up, so saves are copied once and a save deleted here
         // later does not come back.
         Config::load(old)?.save(self, None)?;
+        // The old home's player has started the game before.
+        let p = self.config_file();
+        let text = std::fs::read_to_string(&p).map_err(|e| InstallError::Io(p.clone(), e))?;
+        write_whole(&p, after_first_start(&text).as_bytes())?;
         let mut copied = Vec::new();
         let Ok(entries) = std::fs::read_dir(old.saves()) else { return Ok(copied) };
         for e in entries.flatten() {
@@ -265,8 +336,8 @@ impl EngineHome {
 }
 
 /// The original game's per-user folder (INIs, saves; its plugins.txt is in
-/// `%LOCALAPPDATA%\FalloutNV` [observed]). NVForever must not
-/// read or write it. Windows: `Documents\My Games\FalloutNV` [documented: community/xEdit
+/// `%LOCALAPPDATA%\FalloutNV` [observed]). Original saves here are read on explicit import only, never
+/// written (owner decision 2026-12-01, #4984). Windows: `Documents\My Games\FalloutNV` [documented: community/xEdit
 /// docs; verify on the user's PC], where Documents is the Documents known folder, so a
 /// Documents folder redirected (e.g. to OneDrive or another drive) is followed.
 pub fn original_user_dir() -> Option<PathBuf> {
@@ -300,7 +371,7 @@ pub fn original_load_order_dir() -> Option<PathBuf> {
 }
 
 /// The original game's folders outside its install: its user folder and its load order's.
-fn original_dirs() -> impl Iterator<Item = PathBuf> {
+pub(crate) fn original_dirs() -> impl Iterator<Item = PathBuf> {
     [original_user_dir(), original_load_order_dir()].into_iter().flatten()
 }
 
@@ -338,20 +409,29 @@ pub fn check_separation(home: &EngineHome, game: &GameInstall, exe: Option<&Path
             )));
         }
     }
-    for u in original_dirs() {
-        if is_within(&home.root, &u) || is_within(&u, &home.root) {
-            v.push(Violation(format!(
-                "NVForever home {} overlaps the original game's user folder {}",
-                home.root.display(),
-                u.display()
-            )));
-        }
-    }
+    v.extend(original_overlaps(&home.root));
     v
 }
 
+/// The original game's folders outside its install that `home` is inside or holds.
+pub(crate) fn original_overlaps(home: &Path) -> Vec<Violation> {
+    original_dirs()
+        .filter(|u| is_within(home, u) || is_within(u, home))
+        .map(|u| Violation(format!("NVForever home {} overlaps the original game's user folder {}", home.display(), u.display())))
+        .collect()
+}
+
+/// The folders NVForever never writes into, as far as this process knows them: the game
+/// install it remembered ([`remember_game`]) and the original game's user and load-order
+/// folders ([`original_user_dir`], [`original_load_order_dir`]). A folder the player picks
+/// for NVForever's own output (Photo Mode's photos, #6639) is refused inside any of them;
+/// [`guard_write`] holds the same line for every single file.
+pub fn protected_folders() -> Vec<PathBuf> {
+    GAME_IN_USE.get().map(|g| g.root.clone()).into_iter().chain(original_dirs()).collect()
+}
+
 /// The game install this process reads, set once at start-up ([`remember_game`]).
-static GAME_IN_USE: std::sync::OnceLock<GameInstall> = std::sync::OnceLock::new();
+pub(crate) static GAME_IN_USE: std::sync::OnceLock<GameInstall> = std::sync::OnceLock::new();
 
 /// Remember the game install this process reads, so that [`guard_write`] refuses writes
 /// into it even where the caller has no [`GameInstall`] at hand (a save, a test aid's
@@ -413,9 +493,9 @@ pub fn guard_write(path: &Path, game: Option<&GameInstall>) -> Result<(), Instal
 /// ```
 ///
 /// `Path` is the original game's install folder (the one holding `Data`), read-only input.
-/// `CodePage` is the code page of the game's 8-bit text (`fnv_util::text`, #1439): 1252
-/// (the default, English installs), 1251 (Russian) or 1250 (Central European); written
-/// only by hand, never by [`Config::save`].
+/// `CodePage` is the encoding of the game's text (`fnv_util::text`, #1439): 1252
+/// (the default, English installs), 1251 (Russian), 1250 (Central European), or
+/// 936 (GB18030/GBK for simplified Chinese). [`Config::save`] preserves this setting.
 /// Saving changes only the keys it owns and keeps every other line, so the file can carry
 /// comments and settings of later builds.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -424,6 +504,8 @@ pub struct Config {
     pub game_dir: Option<PathBuf>,
     /// `[Text] CodePage`, as written (checked where it is used); None: not set.
     pub code_page: Option<String>,
+    /// `[Interface] CjkFontPath`, absolute or relative to the INI.
+    pub cjk_font_path: Option<PathBuf>,
 }
 
 /// `nvforever.json` of earlier builds; unknown keys are ignored.
@@ -453,21 +535,35 @@ impl Config {
         };
         let c: LegacyConfig =
             serde_json::from_str(&text).map_err(|e| InstallError::Config(format!("{}: {e}", legacy.display())))?;
-        Ok(Config { game_dir: c.game_dir, code_page: None })
+        Ok(Config {
+            game_dir: c.game_dir,
+            ..Config::default()
+        })
     }
 
     pub fn from_ini(text: &str) -> Config {
         Config {
             game_dir: ini_get(text, "Game", "Path").filter(|s| !s.is_empty()).map(PathBuf::from),
             code_page: ini_get(text, "Text", "CodePage").filter(|s| !s.is_empty()),
+            cjk_font_path: ini_get(text, "Interface", "CjkFontPath")
+                .map(|path| path.trim_matches('"').trim().to_owned())
+                .filter(|path| !path.is_empty())
+                .map(PathBuf::from),
         }
     }
 
-    /// `text` (an existing INI, or empty) with this config's keys set.
+    /// `text` (an existing INI, or empty) with this config's keys set. A new INI is marked
+    /// as not started with yet ([`FIRST_START_KEY`]).
     pub fn to_ini(&self, text: &str) -> String {
-        let base = if text.trim().is_empty() { INI_HEADER.to_string() } else { text.to_string() };
+        let new = text.trim().is_empty();
+        let base = if new { INI_HEADER.to_string() } else { text.to_string() };
         let path = self.game_dir.as_ref().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
-        ini_set(&base, "Game", "Path", &path)
+        let t = ini_set(&base, "Game", "Path", &path);
+        if new {
+            with_first_start(&t)
+        } else {
+            t
+        }
     }
 
     pub fn save(&self, home: &EngineHome, game: Option<&GameInstall>) -> Result<(), InstallError> {
@@ -547,6 +643,27 @@ pub fn ini_get(text: &str, section: &str, key: &str) -> Option<String> {
         }
     }
     None
+}
+
+/// `[Game] FirstStart`: `1` in an INI NVForever has not started with yet. Whatever makes a
+/// new INI (the first start, `fnvtool setup`, the launcher) writes it, and the engine's
+/// start sets it to `0` [design, #3909: an INI without the key was made before it, by a
+/// player who has started the game, so nothing is taken for a first start].
+pub const FIRST_START_KEY: &str = "FirstStart";
+
+/// `text` marked as an INI the engine has not started with yet ([`FIRST_START_KEY`]).
+pub fn with_first_start(text: &str) -> String {
+    ini_set(text, "Game", FIRST_START_KEY, "1")
+}
+
+/// Whether the INI `text` is marked as not started with yet ([`FIRST_START_KEY`]).
+pub fn first_start_pending(text: &str) -> bool {
+    ini_get(text, "Game", FIRST_START_KEY).is_some_and(|v| v.trim() == "1")
+}
+
+/// `text` marked as started with ([`FIRST_START_KEY`] `0`).
+pub fn after_first_start(text: &str) -> String {
+    ini_set(text, "Game", FIRST_START_KEY, "0")
 }
 
 /// `text` with `key=value` in `[section]`: the first such line replaced, else the key added
@@ -671,7 +788,53 @@ pub fn is_within(inner: &Path, outer: &Path) -> bool {
 
 #[cfg(test)]
 mod tests {
+    /// The smoke runner starts every game launch without a home of its own from the INI a
+    /// fresh install gets (tools/smoke/smoke/player.py, #7903): its fixture is this, with an
+    /// empty `Path=` the runner fills in.
+    #[test]
+    fn the_smoke_runs_fresh_ini_is_the_launchers() {
+        let fixture = include_str!("../../../tools/smoke/fixtures/fresh-install.ini").replace("\r\n", "\n");
+        assert_eq!(Config::default().to_ini(""), fixture, "update tools/smoke/fixtures/fresh-install.ini to match");
+        assert!(first_start_pending(&fixture));
+    }
+
     use super::*;
+
+    /// This crate's `eprintln!` loses the line, not the program, when stderr is a pipe
+    /// whose reader has gone (#8657): a child of this test with its stderr piped writes only
+    /// after the pipe is closed. `std::eprintln!` would panic there.
+    #[test]
+    fn a_line_to_a_closed_stderr_pipe_does_not_panic() {
+        let dir = tmp("closed-stderr");
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--ignored", "--exact", "tests::writes_after_the_pipe_closes", "--nocapture", "--test-threads=1"])
+            .env("NVF_CLOSED_STDERR_TEST", &dir)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        drop(child.stderr.take());
+        std::fs::write(dir.join("closed"), b"").unwrap();
+        let ended = child.wait().unwrap();
+        assert!(ended.success(), "the writer: {ended}");
+        assert!(dir.join("done").exists(), "the writer did not get past its lines");
+    }
+
+    #[test]
+    #[ignore = "entered only by a_line_to_a_closed_stderr_pipe_does_not_panic"]
+    fn writes_after_the_pipe_closes() {
+        let dir = PathBuf::from(std::env::var_os("NVF_CLOSED_STDERR_TEST").expect("the parent test only"));
+        let start = std::time::Instant::now();
+        while !dir.join("closed").exists() {
+            assert!(start.elapsed() < std::time::Duration::from_secs(60), "the parent never closed the pipe");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        for n in 0..100 {
+            eprintln!("a warning into a closed pipe ({n})");
+        }
+        std::fs::write(dir.join("done"), b"").unwrap();
+    }
 
     fn tmp(name: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("nvf-install-{}-{name}", std::process::id()));
@@ -691,6 +854,8 @@ mod tests {
         assert!(matches!(guard_write(&inside, None), Err(InstallError::WriteDenied { .. })));
         assert!(matches!(guard_write(&root.join("game").join("shot.png"), None), Err(InstallError::WriteDenied { .. })));
         assert!(guard_write(&root.join("elsewhere").join("trace.jsonl"), None).is_ok());
+        // The same install is among the folders a chosen output folder may not be in.
+        assert!(protected_folders().iter().any(|p| is_within(&root.join("game"), p)));
     }
 
     /// The original's load-order folder is guarded as its user folder is, and a home
@@ -816,17 +981,67 @@ mod tests {
         assert_eq!(Config::load(&home).unwrap(), c);
         let text = std::fs::read_to_string(home.config_file()).unwrap();
         assert!(text.starts_with("; NVForever settings") && text.contains("\n[Game]\nPath="), "{text}");
+        // #3909: a new INI is marked as not started with yet; a save keeps the mark's value.
+        assert!(first_start_pending(&text), "{text}");
+        let again = Config { game_dir: Some(t.join("Other")), ..Config::default() }.to_ini(&after_first_start(&text));
+        assert!(!first_start_pending(&again), "{again}");
+        assert!(!first_start_pending("[Game]\nPath=F:\\FNV\n"), "an INI from before the key has been started with");
+        std::fs::remove_dir_all(&t).ok();
+    }
+
+    /// A hand-made `nvforever.ini` on a case-sensitive file system is the INI read and
+    /// written: a save does not put a second `NVForever.ini` beside it. With both names
+    /// present the exact one wins, as `child_ci` finds it (#995).
+    #[test]
+    fn an_existing_ini_is_used_whatever_its_case() {
+        let t = tmp("cfg-case");
+        let home = EngineHome::new(t.join("home"));
+        home.create().unwrap();
+        let lower = home.root.join("nvforever.ini");
+        std::fs::write(&lower, "[Game]\nPath=F:\\FNV\n").unwrap();
+        let exact = home.root.join(CONFIG_FILE);
+        if exact.exists() {
+            // A case-insensitive file system (Windows, macOS): both names are one file, so
+            // there is no other case to find.
+            std::fs::remove_dir_all(&t).ok();
+            return;
+        }
+        assert_eq!(home.config_file(), lower);
+        assert_eq!(Config::load(&home).unwrap().game_dir, Some(PathBuf::from("F:\\FNV")));
+        Config { game_dir: Some(PathBuf::from("D:\\FNV")), ..Config::default() }.save(&home, None).unwrap();
+        assert!(!exact.exists(), "the save made a second INI");
+        assert_eq!(Config::load(&home).unwrap().game_dir, Some(PathBuf::from("D:\\FNV")));
+        std::fs::write(&exact, "[Game]\nPath=G:\\FNV\n").unwrap();
+        assert_eq!(home.config_file(), exact);
         std::fs::remove_dir_all(&t).ok();
     }
 
     #[test]
     fn code_page_is_read_and_kept() {
-        let c = Config::from_ini("[Game]\nPath=C:\\FNV\n\n[Text]\nCodePage = 1251\n");
-        assert_eq!(c.code_page.as_deref(), Some("1251"));
         assert_eq!(Config::from_ini("[Text]\nCodePage=\n").code_page, None);
-        // Saving the game folder keeps the hand-written code page.
-        let again = Config { game_dir: Some(PathBuf::from("D:\\FNV")), ..Config::default() }.to_ini("[Text]\nCodePage=1251\n");
-        assert_eq!(Config::from_ini(&again).code_page.as_deref(), Some("1251"));
+        for page in ["1251", "936", "65001", "UTF-8"] {
+            let ini = format!("[Game]\nPath=C:\\FNV\n\n[Text]\nCodePage = {page}\n");
+            assert_eq!(Config::from_ini(&ini).code_page.as_deref(), Some(page));
+            let again = Config { game_dir: Some(PathBuf::from("D:\\FNV")), ..Config::default() }.to_ini(&ini);
+            assert_eq!(Config::from_ini(&again).code_page.as_deref(), Some(page));
+        }
+    }
+
+    #[test]
+    fn cjk_font_path_is_optional_and_kept_when_saving() {
+        let text = "[Interface]\nCjkFontPath = \"fonts/My CJK font.otf\"\n";
+        let path = Path::new("fonts/My CJK font.otf");
+        assert_eq!(Config::from_ini(text).cjk_font_path.as_deref(), Some(path));
+        assert_eq!(
+            Config::from_ini("[Interface]\nCjkFontPath=\n").cjk_font_path,
+            None
+        );
+        assert_eq!(
+            Config::from_ini(&Config::default().to_ini(text))
+                .cjk_font_path
+                .as_deref(),
+            Some(path)
+        );
     }
 
     #[test]
@@ -885,6 +1100,38 @@ c=2
     }
 
     #[test]
+    fn the_nightly_keeps_its_saves_and_cache_apart() {
+        let home = EngineHome::new("/h");
+        assert!(!home.is_nightly(), "tests build as stable");
+        let nightly = home.for_channel(nvf_build::Channel::Nightly);
+        assert_eq!(nightly.saves(), Path::new("/h/saves/Nightly"));
+        assert_eq!(nightly.cache(), Path::new("/h/cache/nightly"));
+        // Shared: the settings, mods and logs.
+        assert_eq!(nightly.config_file(), home.config_file());
+        assert_eq!(nightly.mods(), home.mods());
+        assert_eq!(nightly.logs(), home.logs());
+        let stable = nightly.for_channel(nvf_build::Channel::Stable);
+        assert_eq!(stable.saves(), Path::new("/h/saves"));
+        assert_eq!(stable.cache(), Path::new("/h/cache"));
+    }
+
+    #[test]
+    fn the_profiler_keeps_its_saves_and_cache_apart() {
+        let home = EngineHome::new("/h");
+        let profiler = home.for_channel(nvf_build::Channel::Profiler);
+        assert_eq!(profiler.channel(), nvf_build::Channel::Profiler);
+        assert!(!profiler.is_nightly());
+        assert_eq!(profiler.saves(), Path::new("/h/saves/Profiler"));
+        assert_eq!(profiler.cache(), Path::new("/h/cache/profiler"));
+        assert_eq!(profiler.config_file(), home.config_file());
+        assert_eq!(profiler.mods(), home.mods());
+        assert_eq!(profiler.logs(), home.logs());
+        let nightly = profiler.for_channel(nvf_build::Channel::Nightly);
+        assert_eq!(nightly.saves(), Path::new("/h/saves/Nightly"));
+        assert_eq!(nightly.for_channel(nvf_build::Channel::Stable).saves(), Path::new("/h/saves"));
+    }
+
+    #[test]
     fn legacy_json_is_read_and_adopted() {
         let t = tmp("legacy");
         let old = EngineHome::new(t.join("old"));
@@ -898,6 +1145,7 @@ c=2
         assert_eq!(new.adopt_legacy(&old).unwrap(), ["a.nvfsave"]);
         assert_eq!(Config::load(&new).unwrap().game_dir, Some(PathBuf::from("F:\\FNV")));
         assert!(new.config_file().is_file());
+        assert!(!first_start_pending(&std::fs::read_to_string(new.config_file()).unwrap()), "an old home's player has started before (#3909)");
         assert_eq!(std::fs::read(new.saves().join("b.nvfsave")).unwrap(), b"2");
         assert!(old.saves().join("a.nvfsave").is_file());
         // Once the INI is there, nothing is taken again.

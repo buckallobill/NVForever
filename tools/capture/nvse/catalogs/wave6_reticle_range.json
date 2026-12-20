@@ -1,0 +1,277 @@
+{
+  "schema": "nvf.nvse.probe.catalog/1",
+  "catalog_id": "wave6_reticle_range",
+  "description": "Clean-room read-only console probe verifying JIP LN GetReticleRange miss sentinel, maxRange cutoff/clamping, omitted-argument defaults, and collisionFilter behavior across exterior open sky, exterior ground, exterior distant horizon/terrain, and interior actor vs wall geometry (#5468).",
+  "game_version": "Fallout: New Vegas 1.4.0.525 (040020D0)",
+  "xnvse_version": "6.4.9",
+  "official_masters": [
+    "FalloutNV.esm",
+    "DeadMoney.esm",
+    "HonestHearts.esm",
+    "OldWorldBlues.esm",
+    "LonesomeRoad.esm",
+    "GunRunnersArsenal.esm",
+    "CaravanPack.esm",
+    "ClassicPack.esm",
+    "MercenaryPack.esm",
+    "TribalPack.esm"
+  ],
+  "extender_versions": {
+    "JIP LN NVSE": "57.30 (5730)"
+  },
+  "batches": [
+    {
+      "id": "w6_reticle_range",
+      "title": "Wave 6 - JIP LN GetReticleRange Miss, MaxRange & Filter Parity Probe (#5468)",
+      "extender": "xNVSE 6.4.9 + JIP LN 57.30",
+      "required_plugins": [
+        "jip_nvse.dll"
+      ],
+      "probes": [
+        {
+          "id": "w6_reticle_range_miss_and_filter",
+          "bucket": "camera_crosshair",
+          "extender": "JIP LN NVSE",
+          "required_plugins": [
+            "jip_nvse.dll"
+          ],
+          "optional_extender": false,
+          "requires_world": true,
+          "mutates_state": false,
+          "requires_fixture": false,
+          "requires_isolated_staging": true,
+          "spec_file": "docs/spec-notes/jip-physics-13.md",
+          "spec_line": 77,
+          "functions_tested": [
+            "GetReticleRange",
+            "GetReticlePos"
+          ],
+          "claim": "Measure GetReticleRange across 0/1/2-arg forms in exterior Goodsprings (0x000CDF51) open sky (SetAngle X -75), ground (SetAngle X 75), distant terrain >300u (SetAngle X 0), and interior GSDocMitchellHouse (0x00103DF9) aiming at DocMitchellRef (0x00104C0F) ~100u ahead with wall behind (#5468).",
+          "expected": "Record exact verbatim floats for miss sentinels, maxRange clamping/miss, filter 0/6/8/19 actor vs static geometry, and GetReticlePos size on sky miss.",
+          "script_lines": [
+            "ref rMark = GetFormFromMod \"FalloutNV.esm\" \"CDF51\"",
+            "Player.MoveTo rMark"
+          ],
+          "wait_ticks_after": 4,
+          "helper_scripts": {
+            "nvseprobe_s_w6_rr_m1.gek": [
+              "float fR = GetReticleRange 19 -1",
+              "SetFunctionValue fR"
+            ]
+          },
+          "extra_steps": [
+            {
+              "suffix": "sky_aim",
+              "wait_ticks": 2,
+              "script_lines": [
+                "TogglePlayerSneaking 0",
+                "Player.SetAngle X -75",
+                "Player.SetAngle Z 0"
+              ]
+            },
+            {
+              "suffix": "sky_read",
+              "wait_ticks": 2,
+              "script_lines": [
+                "array_var aSkyPos = GetReticlePos",
+                "int iPosSz = ar_Size aSkyPos",
+                "float r0 = GetReticleRange",
+                "float rf0 = GetReticleRange 0",
+                "float rf19 = GetReticleRange 19",
+                "float r19_300 = GetReticleRange 19 300",
+                "float r0_300 = GetReticleRange 0 300",
+                "float r19_1000 = GetReticleRange 19 1000",
+                "float r19_0 = GetReticleRange 19 0",
+                "float r19_m1 = -9999",
+                "ref rHm1 = CompileScript \"nvseprobe_s_w6_rr_m1.gek\"",
+                "if rHm1",
+                "  let r19_m1 := Call rHm1",
+                "endif",
+                "Player.AuxVarSetFlt \"*w6rr_posSz\" iPosSz",
+                "Player.AuxVarSetFlt \"*w6rr_r0\" r0",
+                "Player.AuxVarSetFlt \"*w6rr_rf0\" rf0",
+                "Player.AuxVarSetFlt \"*w6rr_rf19\" rf19",
+                "Player.AuxVarSetFlt \"*w6rr_r19_300\" r19_300",
+                "Player.AuxVarSetFlt \"*w6rr_r0_300\" r0_300",
+                "Player.AuxVarSetFlt \"*w6rr_r19_1000\" r19_1000",
+                "Player.AuxVarSetFlt \"*w6rr_r19_0\" r19_0",
+                "Player.AuxVarSetFlt \"*w6rr_r19_m1\" r19_m1",
+                "Player.SetAngle X 75",
+                "Player.SetAngle Z 0"
+              ]
+            },
+            {
+              "suffix": "gnd_read",
+              "wait_ticks": 2,
+              "script_lines": [
+                "float g0 = GetReticleRange",
+                "float g19_300 = GetReticleRange 19 300",
+                "float g19_30 = GetReticleRange 19 30",
+                "float g0_30 = GetReticleRange 0 30",
+                "float g19_0 = GetReticleRange 19 0",
+                "float gf19 = GetReticleRange 19",
+                "float gf0 = GetReticleRange 0",
+                "Player.AuxVarSetFlt \"*w6rr_g0\" g0",
+                "Player.AuxVarSetFlt \"*w6rr_g19_300\" g19_300",
+                "Player.AuxVarSetFlt \"*w6rr_g19_30\" g19_30",
+                "Player.AuxVarSetFlt \"*w6rr_g0_30\" g0_30",
+                "Player.AuxVarSetFlt \"*w6rr_g19_0\" g19_0",
+                "Player.AuxVarSetFlt \"*w6rr_gf19\" gf19",
+                "Player.AuxVarSetFlt \"*w6rr_gf0\" gf0",
+                "Player.SetAngle X 0",
+                "Player.SetAngle Z 0"
+              ]
+            },
+            {
+              "suffix": "hor_z0",
+              "wait_ticks": 2,
+              "script_lines": [
+                "float h0 = GetReticleRange",
+                "float h19_300 = GetReticleRange 19 300",
+                "float h0_300 = GetReticleRange 0 300",
+                "float h19_5000 = GetReticleRange 19 5000",
+                "Player.AuxVarSetFlt \"*w6rr_hZ\" 0",
+                "Player.AuxVarSetFlt \"*w6rr_h0\" h0",
+                "Player.AuxVarSetFlt \"*w6rr_h19_300\" h19_300",
+                "Player.AuxVarSetFlt \"*w6rr_h0_300\" h0_300",
+                "Player.AuxVarSetFlt \"*w6rr_h19_5000\" h19_5000",
+                "Player.SetAngle Z 90"
+              ]
+            },
+            {
+              "suffix": "hor_z90",
+              "wait_ticks": 2,
+              "script_lines": [
+                "float best = Player.AuxVarGetFlt \"*w6rr_h0\"",
+                "if best <= 300 || best > 5000",
+                "  float h0 = GetReticleRange",
+                "  if h0 > 300 && h0 <= 5000",
+                "    float h19_300 = GetReticleRange 19 300",
+                "    float h0_300 = GetReticleRange 0 300",
+                "    float h19_5000 = GetReticleRange 19 5000",
+                "    Player.AuxVarSetFlt \"*w6rr_hZ\" 90",
+                "    Player.AuxVarSetFlt \"*w6rr_h0\" h0",
+                "    Player.AuxVarSetFlt \"*w6rr_h19_300\" h19_300",
+                "    Player.AuxVarSetFlt \"*w6rr_h0_300\" h0_300",
+                "    Player.AuxVarSetFlt \"*w6rr_h19_5000\" h19_5000",
+                "  endif",
+                "endif",
+                "Player.SetAngle Z 180"
+              ]
+            },
+            {
+              "suffix": "hor_z180",
+              "wait_ticks": 2,
+              "script_lines": [
+                "float best = Player.AuxVarGetFlt \"*w6rr_h0\"",
+                "if best <= 300 || best > 5000",
+                "  float h0 = GetReticleRange",
+                "  if h0 > 300 && h0 <= 5000",
+                "    float h19_300 = GetReticleRange 19 300",
+                "    float h0_300 = GetReticleRange 0 300",
+                "    float h19_5000 = GetReticleRange 19 5000",
+                "    Player.AuxVarSetFlt \"*w6rr_hZ\" 180",
+                "    Player.AuxVarSetFlt \"*w6rr_h0\" h0",
+                "    Player.AuxVarSetFlt \"*w6rr_h19_300\" h19_300",
+                "    Player.AuxVarSetFlt \"*w6rr_h0_300\" h0_300",
+                "    Player.AuxVarSetFlt \"*w6rr_h19_5000\" h19_5000",
+                "  endif",
+                "endif",
+                "Player.SetAngle Z 270"
+              ]
+            },
+            {
+              "suffix": "hor_z270",
+              "wait_ticks": 4,
+              "script_lines": [
+                "float best = Player.AuxVarGetFlt \"*w6rr_h0\"",
+                "if best <= 300 || best > 5000",
+                "  float h0 = GetReticleRange",
+                "  if h0 > 300 && h0 <= 5000",
+                "    float h19_300 = GetReticleRange 19 300",
+                "    float h0_300 = GetReticleRange 0 300",
+                "    float h19_5000 = GetReticleRange 19 5000",
+                "    Player.AuxVarSetFlt \"*w6rr_hZ\" 270",
+                "    Player.AuxVarSetFlt \"*w6rr_h0\" h0",
+                "    Player.AuxVarSetFlt \"*w6rr_h19_300\" h19_300",
+                "    Player.AuxVarSetFlt \"*w6rr_h0_300\" h0_300",
+                "    Player.AuxVarSetFlt \"*w6rr_h19_5000\" h19_5000",
+                "  endif",
+                "endif",
+                "ref rDoc = GetFormFromMod \"FalloutNV.esm\" \"104C0F\"",
+                "Player.MoveTo rDoc"
+              ]
+            },
+            {
+              "suffix": "int_setup",
+              "wait_ticks": 2,
+              "script_lines": [
+                "ref rDoc = GetFormFromMod \"FalloutNV.esm\" \"104C0F\"",
+                "Player.SetPos X 1200",
+                "Player.SetPos Y 1600",
+                "Player.SetPos Z 7360",
+                "Player.SetAngle X 18",
+                "Player.SetAngle Z 90",
+                "rDoc.SetRestrained 1",
+                "rDoc.SetPos X 1300",
+                "rDoc.SetPos Y 1600",
+                "rDoc.SetPos Z 7360",
+                "rDoc.SetAngle X 0",
+                "rDoc.SetAngle Z 270"
+              ]
+            },
+            {
+              "suffix": "int_read",
+              "wait_ticks": 0,
+              "script_lines": [
+                "ref rDoc = GetFormFromMod \"FalloutNV.esm\" \"104C0F\"",
+                "ref rCr = GetCrosshairRef",
+                "int iCrDoc = 0",
+                "if rCr == rDoc",
+                "  let iCrDoc := 1",
+                "endif",
+                "int iSit = rDoc.GetSitting",
+                "float a0 = GetReticleRange",
+                "float af0_300 = GetReticleRange 0 300",
+                "float af19_300 = GetReticleRange 19 300",
+                "float af6_300 = GetReticleRange 6 300",
+                "float af8_300 = GetReticleRange 8 300",
+                "float af19_50 = GetReticleRange 19 50",
+                "float af0_50 = GetReticleRange 0 50",
+                "float af19_1000 = GetReticleRange 19 1000",
+                "rDoc.SetRestrained 0",
+                "int iPosSz = Player.AuxVarGetFlt \"*w6rr_posSz\"",
+                "float r0 = Player.AuxVarGetFlt \"*w6rr_r0\"",
+                "float rf0 = Player.AuxVarGetFlt \"*w6rr_rf0\"",
+                "float rf19 = Player.AuxVarGetFlt \"*w6rr_rf19\"",
+                "float r19_300 = Player.AuxVarGetFlt \"*w6rr_r19_300\"",
+                "float r0_300 = Player.AuxVarGetFlt \"*w6rr_r0_300\"",
+                "float r19_1000 = Player.AuxVarGetFlt \"*w6rr_r19_1000\"",
+                "float r19_0 = Player.AuxVarGetFlt \"*w6rr_r19_0\"",
+                "float r19_m1 = Player.AuxVarGetFlt \"*w6rr_r19_m1\"",
+                "float g0 = Player.AuxVarGetFlt \"*w6rr_g0\"",
+                "float g19_300 = Player.AuxVarGetFlt \"*w6rr_g19_300\"",
+                "float g19_30 = Player.AuxVarGetFlt \"*w6rr_g19_30\"",
+                "float g0_30 = Player.AuxVarGetFlt \"*w6rr_g0_30\"",
+                "float g19_0 = Player.AuxVarGetFlt \"*w6rr_g19_0\"",
+                "float gf19 = Player.AuxVarGetFlt \"*w6rr_gf19\"",
+                "float gf0 = Player.AuxVarGetFlt \"*w6rr_gf0\"",
+                "float hZ = Player.AuxVarGetFlt \"*w6rr_hZ\"",
+                "float h0 = Player.AuxVarGetFlt \"*w6rr_h0\"",
+                "float h19_300 = Player.AuxVarGetFlt \"*w6rr_h19_300\"",
+                "float h0_300 = Player.AuxVarGetFlt \"*w6rr_h0_300\"",
+                "float h19_5000 = Player.AuxVarGetFlt \"*w6rr_h19_5000\"",
+                "string_var sSky = sv_Construct \"sky(posSz=%g,r0=%g,rf0=%g,rf19=%g,r19_300=%g,r0_300=%g,r19_1000=%g,r19_0=%g,r19_m1=%g)\" iPosSz r0 rf0 rf19 r19_300 r0_300 r19_1000 r19_0 r19_m1",
+                "string_var sGnd = sv_Construct \"gnd(g0=%g,g19_300=%g,g19_30=%g,g0_30=%g,g19_0=%g,gf19=%g,gf0=%g)\" g0 g19_300 g19_30 g0_30 g19_0 gf19 gf0",
+                "string_var sHor = sv_Construct \"hor(z=%g,h0=%g,h19_300=%g,h0_300=%g,h19_5000=%g)\" hZ h0 h19_300 h0_300 h19_5000",
+                "string_var sInt = sv_Construct \"int(cr=%g,sit=%g,a0=%g,af0_300=%g,af19_300=%g,af6_300=%g,af8_300=%g,af19_50=%g,af0_50=%g,af19_1000=%g)\" iCrDoc iSit a0 af0_300 af19_300 af6_300 af8_300 af19_50 af0_50 af19_1000",
+                "PrintToConsole \"PROBE|w6_reticle_range_miss_and_filter|%z|%z|%z|%z\" sSky sGnd sHor sInt",
+                "sv_Destruct sSky sGnd sHor sInt"
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,577 @@
+{
+  "schema": "nvf.nvse.probe.catalog/1",
+  "catalog_id": "wave6d14_named_resist_cap",
+  "description": "Wave 6D-14 read-only parity probes observing named elemental resistance clamping (0, 50, 85, 100, 120), DT floor ordering, and Ignores Normal Weapon Resistance interaction on FireResist and EnergyResist.",
+  "game_version": "Fallout: New Vegas 1.4.0.525 (040020D0)",
+  "xnvse_version": "6.4.9",
+  "official_masters": [
+    "FalloutNV.esm",
+    "DeadMoney.esm",
+    "HonestHearts.esm",
+    "OldWorldBlues.esm",
+    "LonesomeRoad.esm",
+    "GunRunnersArsenal.esm",
+    "CaravanPack.esm",
+    "ClassicPack.esm",
+    "MercenaryPack.esm",
+    "TribalPack.esm"
+  ],
+  "extender_versions": {
+    "JIP LN NVSE": "57.30 (5730)",
+    "ShowOffNVSE Plugin": "184"
+  },
+  "batches": [
+    {
+      "id": "w6d14_named_resist_cap",
+      "title": "Wave 6D-14 named elemental resistance cap and Ignores Normal Weapon Resistance probes",
+      "extender": "JIP LN NVSE / ShowOffNVSE",
+      "required_plugins": [
+        "jip_nvse.dll",
+        "ShowOffNVSE.dll"
+      ],
+      "probes": [
+        {
+          "id": "w6d14_named_resist_cap",
+          "bucket": "combat_damage_armour",
+          "extender": "JIP LN NVSE / ShowOffNVSE",
+          "required_plugins": [
+            "jip_nvse.dll",
+            "ShowOffNVSE.dll"
+          ],
+          "optional_extender": false,
+          "requires_world": true,
+          "mutates_state": true,
+          "requires_fixture": null,
+          "requires_isolated_staging": false,
+          "spec_file": "docs/spec-notes/weapon-data-fields.md",
+          "spec_line": 42,
+          "functions_tested": [
+            "TempCloneForm",
+            "SetWeaponFlag",
+            "GetWeaponFlags1",
+            "FireWeapon",
+            "SetOnHitEventHandler",
+            "GetHitHealthDamage",
+            "GetHitBaseWeaponDamage",
+            "GetArmourPenetrated",
+            "GetAV",
+            "SetAV"
+          ],
+          "claim": "Observe WeapFlamer direct-hit damage and target Health delta at DT=0, DR=0 across FireResist=0, 50, 85, 100, 120, at DT=50 + FireResist=50, and with Ignores Normal Weapon Resistance (weapon flag 0) ON at FireResist=50, 100 and DT=50.",
+          "expected": "Record GetHitHealthDamage and before/after Health across FireResist=0, 50, 85, 100, 120, DT=50+FireResist=50, and flag 0 ON.",
+          "script_lines": [
+            "ref rBase = GetFormFromMod \"FalloutNV.esm\" \"2E29D\"",
+            "ref rT = Player.PlaceAtMe rBase 1 90 0",
+            "Player.AuxVarSetRef \"*w6d14f_t\" rT",
+            "Player.AuxVarSetFlt \"*w6d14f_n\" 0",
+            "rT.SetAV Health 10000",
+            "rT.SetAV DamageThreshold 0",
+            "rT.SetAV DamageResist 0",
+            "rT.SetAV FireResist 0",
+            "rT.SetRestrained 1",
+            "float fPx = Player.GetPos X",
+            "float fPy = Player.GetPos Y",
+            "float fPz = Player.GetPos Z",
+            "rT.SetPos X fPx",
+            "rT.SetPos Y (fPy + 85)",
+            "rT.SetPos Z fPz",
+            "rT.SetAngle Z 180",
+            "Player.SetAngle Z 0",
+            "Player.SetAngle X 15",
+            "ref rCb = CompileScript \"nvseprobe_s_w6d14f_cb.gek\"",
+            "Player.AuxVarSetRef \"*w6d14f_cb\" rCb",
+            "SetOnHitEventHandler rCb 1 rT",
+            "ref rFlm = GetFormFromMod \"FalloutNV.esm\" \"432D\"",
+            "ref rCl = TempCloneForm rFlm",
+            "Player.AuxVarSetRef \"*w6d14f_w\" rCl",
+            "Player.AuxVarSetFlt \"*w6d14f_wf0\" (GetWeaponFlags1 rCl)",
+            "ref rFuel = GetFormFromMod \"FalloutNV.esm\" \"29371\"",
+            "Player.AuxVarSetFlt \"*w6d14f_ew\" (Player.GetBaseAV EnergyWeapons)",
+            "Player.AuxVarSetFlt \"*w6d14f_cc\" (Player.GetBaseAV CritChance)",
+            "Player.SetAV EnergyWeapons 100",
+            "Player.SetAV CritChance 0",
+            "Player.AddItemHealthPercent rCl 1 1.0",
+            "Player.AddItem rFuel 200 1",
+            "Player.EquipItem rCl 0 1",
+            "Player.SetWeaponOut 1"
+          ],
+          "wait_ticks_after": 12,
+          "helper_scripts": {
+            "nvseprobe_s_w6d14f_cb.gek": [
+              "begin Function { ref rArg1 }",
+              "ref rTgt = GetSelfAlt",
+              "Player.AuxVarSetFlt \"*w6d14f_n\" ((Player.AuxVarGetFlt \"*w6d14f_n\") + 1)",
+              "Player.AuxVarSetFlt \"*w6d14f_hd\" (rTgt.GetHitHealthDamage)",
+              "Player.AuxVarSetFlt \"*w6d14f_bd\" (rTgt.GetHitBaseWeaponDamage)",
+              "Player.AuxVarSetFlt \"*w6d14f_ap\" (rTgt.GetArmourPenetrated)"
+            ]
+          },
+          "extra_steps": [
+            {
+              "suffix": "s1_fr0",
+              "wait_ticks": 4,
+              "script_lines": [
+                "ref rT = Player.AuxVarGetRef \"*w6d14f_t\"",
+                "ref rCl = Player.AuxVarGetRef \"*w6d14f_w\"",
+                "rT.DispelAllSpells",
+                "rT.RestoreAV Health 10000",
+                "rT.SetAV DamageThreshold 0",
+                "rT.SetAV DamageResist 0",
+                "rT.SetAV FireResist 0",
+                "Player.AuxVarSetFlt \"*w6d14f_hd\" -1",
+                "Player.AuxVarSetFlt \"*w6d14f_hb0\" (rT.GetAV Health)",
+                "Player.FireWeapon rCl"
+              ]
+            },
+            {
+              "suffix": "s2_fr50",
+              "wait_ticks": 4,
+              "script_lines": [
+                "ref rT = Player.AuxVarGetRef \"*w6d14f_t\"",
+                "ref rCl = Player.AuxVarGetRef \"*w6d14f_w\"",
+                "Player.AuxVarSetFlt \"*w6d14f_ha0\" (rT.GetAV Health)",
+                "Player.AuxVarSetFlt \"*w6d14f_d0\" (Player.AuxVarGetFlt \"*w6d14f_hd\")",
+                "Player.AuxVarSetFlt \"*w6d14f_b0\" (Player.AuxVarGetFlt \"*w6d14f_bd\")",
+                "rT.DispelAllSpells",
+                "rT.RestoreAV Health 10000",
+                "rT.SetAV FireResist 50",
+                "Player.AuxVarSetFlt \"*w6d14f_hd\" -1",
+                "Player.AuxVarSetFlt \"*w6d14f_hb50\" (rT.GetAV Health)",
+                "Player.FireWeapon rCl"
+              ]
+            },
+            {
+              "suffix": "s3_fr85",
+              "wait_ticks": 4,
+              "script_lines": [
+                "ref rT = Player.AuxVarGetRef \"*w6d14f_t\"",
+                "ref rCl = Player.AuxVarGetRef \"*w6d14f_w\"",
+                "Player.AuxVarSetFlt \"*w6d14f_ha50\" (rT.GetAV Health)",
+                "Player.AuxVarSetFlt \"*w6d14f_d50\" (Player.AuxVarGetFlt \"*w6d14f_hd\")",
+                "rT.DispelAllSpells",
+                "rT.RestoreAV Health 10000",
+                "rT.SetAV FireResist 85",
+                "Player.AuxVarSetFlt \"*w6d14f_hd\" -1",
+                "Player.AuxVarSetFlt \"*w6d14f_hb85\" (rT.GetAV Health)",
+                "Player.FireWeapon rCl"
+              ]
+            },
+            {
+              "suffix": "s4_fr100",
+              "wait_ticks": 4,
+              "script_lines": [
+                "ref rT = Player.AuxVarGetRef \"*w6d14f_t\"",
+                "ref rCl = Player.AuxVarGetRef \"*w6d14f_w\"",
+                "Player.AuxVarSetFlt \"*w6d14f_ha85\" (rT.GetAV Health)",
+                "Player.AuxVarSetFlt \"*w6d14f_d85\" (Player.AuxVarGetFlt \"*w6d14f_hd\")",
+                "rT.DispelAllSpells",
+                "rT.RestoreAV Health 10000",
+                "rT.SetAV FireResist 100",
+                "Player.AuxVarSetFlt \"*w6d14f_hd\" -1",
+                "Player.AuxVarSetFlt \"*w6d14f_hb100\" (rT.GetAV Health)",
+                "Player.FireWeapon rCl"
+              ]
+            },
+            {
+              "suffix": "s5_fr120",
+              "wait_ticks": 4,
+              "script_lines": [
+                "ref rT = Player.AuxVarGetRef \"*w6d14f_t\"",
+                "ref rCl = Player.AuxVarGetRef \"*w6d14f_w\"",
+                "Player.AuxVarSetFlt \"*w6d14f_ha100\" (rT.GetAV Health)",
+                "Player.AuxVarSetFlt \"*w6d14f_d100\" (Player.AuxVarGetFlt \"*w6d14f_hd\")",
+                "Player.AuxVarSetFlt \"*w6d14f_ap100\" (Player.AuxVarGetFlt \"*w6d14f_ap\")",
+                "rT.DispelAllSpells",
+                "rT.RestoreAV Health 10000",
+                "rT.SetAV FireResist 120",
+                "Player.AuxVarSetFlt \"*w6d14f_hd\" -1",
+                "Player.AuxVarSetFlt \"*w6d14f_hb120\" (rT.GetAV Health)",
+                "Player.FireWeapon rCl"
+              ]
+            },
+            {
+              "suffix": "s6_dt50_fr50",
+              "wait_ticks": 4,
+              "script_lines": [
+                "ref rT = Player.AuxVarGetRef \"*w6d14f_t\"",
+                "ref rCl = Player.AuxVarGetRef \"*w6d14f_w\"",
+                "Player.AuxVarSetFlt \"*w6d14f_ha120\" (rT.GetAV Health)",
+                "Player.AuxVarSetFlt \"*w6d14f_d120\" (Player.AuxVarGetFlt \"*w6d14f_hd\")",
+                "rT.DispelAllSpells",
+                "rT.RestoreAV Health 10000",
+                "rT.SetAV DamageThreshold 50",
+                "rT.SetAV FireResist 50",
+                "Player.AuxVarSetFlt \"*w6d14f_hd\" -1",
+                "Player.AuxVarSetFlt \"*w6d14f_hbdtfr\" (rT.GetAV Health)",
+                "Player.FireWeapon rCl"
+              ]
+            },
+            {
+              "suffix": "s7_ign_fr50",
+              "wait_ticks": 4,
+              "script_lines": [
+                "ref rT = Player.AuxVarGetRef \"*w6d14f_t\"",
+                "ref rCl = Player.AuxVarGetRef \"*w6d14f_w\"",
+                "Player.AuxVarSetFlt \"*w6d14f_hadtfr\" (rT.GetAV Health)",
+                "Player.AuxVarSetFlt \"*w6d14f_ddtfr\" (Player.AuxVarGetFlt \"*w6d14f_hd\")",
+                "SetWeaponFlag 0 1 rCl",
+                "Player.AuxVarSetFlt \"*w6d14f_wf1\" (GetWeaponFlags1 rCl)",
+                "rT.DispelAllSpells",
+                "rT.RestoreAV Health 10000",
+                "rT.SetAV DamageThreshold 0",
+                "rT.SetAV FireResist 50",
+                "Player.AuxVarSetFlt \"*w6d14f_hd\" -1",
+                "Player.AuxVarSetFlt \"*w6d14f_hbi50\" (rT.GetAV Health)",
+                "Player.FireWeapon rCl"
+              ]
+            },
+            {
+              "suffix": "s8_ign_fr100",
+              "wait_ticks": 4,
+              "script_lines": [
+                "ref rT = Player.AuxVarGetRef \"*w6d14f_t\"",
+                "ref rCl = Player.AuxVarGetRef \"*w6d14f_w\"",
+                "Player.AuxVarSetFlt \"*w6d14f_hai50\" (rT.GetAV Health)",
+                "Player.AuxVarSetFlt \"*w6d14f_di50\" (Player.AuxVarGetFlt \"*w6d14f_hd\")",
+                "rT.DispelAllSpells",
+                "rT.RestoreAV Health 10000",
+                "rT.SetAV FireResist 100",
+                "Player.AuxVarSetFlt \"*w6d14f_hd\" -1",
+                "Player.AuxVarSetFlt \"*w6d14f_hbi100\" (rT.GetAV Health)",
+                "Player.FireWeapon rCl"
+              ]
+            },
+            {
+              "suffix": "s9_ign_dt50",
+              "wait_ticks": 4,
+              "script_lines": [
+                "ref rT = Player.AuxVarGetRef \"*w6d14f_t\"",
+                "ref rCl = Player.AuxVarGetRef \"*w6d14f_w\"",
+                "Player.AuxVarSetFlt \"*w6d14f_hai100\" (rT.GetAV Health)",
+                "Player.AuxVarSetFlt \"*w6d14f_di100\" (Player.AuxVarGetFlt \"*w6d14f_hd\")",
+                "rT.DispelAllSpells",
+                "rT.RestoreAV Health 10000",
+                "rT.SetAV FireResist 0",
+                "rT.SetAV DamageThreshold 50",
+                "Player.AuxVarSetFlt \"*w6d14f_hd\" -1",
+                "Player.AuxVarSetFlt \"*w6d14f_hbidt\" (rT.GetAV Health)",
+                "Player.FireWeapon rCl"
+              ]
+            },
+            {
+              "suffix": "done",
+              "wait_ticks": 0,
+              "script_lines": [
+                "ref rT = Player.AuxVarGetRef \"*w6d14f_t\"",
+                "ref rCb = Player.AuxVarGetRef \"*w6d14f_cb\"",
+                "ref rCl = Player.AuxVarGetRef \"*w6d14f_w\"",
+                "float fHaidt = rT.GetAV Health",
+                "float fDidt = Player.AuxVarGetFlt \"*w6d14f_hd\"",
+                "int iN = Player.AuxVarGetFlt \"*w6d14f_n\"",
+                "int iF0 = Player.AuxVarGetFlt \"*w6d14f_wf0\"",
+                "int iF1 = Player.AuxVarGetFlt \"*w6d14f_wf1\"",
+                "int iAp100 = Player.AuxVarGetFlt \"*w6d14f_ap100\"",
+                "float fB0 = Player.AuxVarGetFlt \"*w6d14f_b0\"",
+                "float fD0 = Player.AuxVarGetFlt \"*w6d14f_d0\"",
+                "float fD50 = Player.AuxVarGetFlt \"*w6d14f_d50\"",
+                "float fD85 = Player.AuxVarGetFlt \"*w6d14f_d85\"",
+                "float fD100 = Player.AuxVarGetFlt \"*w6d14f_d100\"",
+                "float fD120 = Player.AuxVarGetFlt \"*w6d14f_d120\"",
+                "float fDdtfr = Player.AuxVarGetFlt \"*w6d14f_ddtfr\"",
+                "float fDi50 = Player.AuxVarGetFlt \"*w6d14f_di50\"",
+                "float fDi100 = Player.AuxVarGetFlt \"*w6d14f_di100\"",
+                "float fHp0 = (Player.AuxVarGetFlt \"*w6d14f_hb0\") - (Player.AuxVarGetFlt \"*w6d14f_ha0\")",
+                "float fHp50 = (Player.AuxVarGetFlt \"*w6d14f_hb50\") - (Player.AuxVarGetFlt \"*w6d14f_ha50\")",
+                "float fHp85 = (Player.AuxVarGetFlt \"*w6d14f_hb85\") - (Player.AuxVarGetFlt \"*w6d14f_ha85\")",
+                "float fHp100 = (Player.AuxVarGetFlt \"*w6d14f_hb100\") - (Player.AuxVarGetFlt \"*w6d14f_ha100\")",
+                "float fHp120 = (Player.AuxVarGetFlt \"*w6d14f_hb120\") - (Player.AuxVarGetFlt \"*w6d14f_ha120\")",
+                "float fHpdtfr = (Player.AuxVarGetFlt \"*w6d14f_hbdtfr\") - (Player.AuxVarGetFlt \"*w6d14f_hadtfr\")",
+                "float fHpi50 = (Player.AuxVarGetFlt \"*w6d14f_hbi50\") - (Player.AuxVarGetFlt \"*w6d14f_hai50\")",
+                "float fHpi100 = (Player.AuxVarGetFlt \"*w6d14f_hbi100\") - (Player.AuxVarGetFlt \"*w6d14f_hai100\")",
+                "float fHpidt = (Player.AuxVarGetFlt \"*w6d14f_hbidt\") - fHaidt",
+                "SetOnHitEventHandler rCb 0 rT",
+                "rT.Disable",
+                "rT.MarkForDelete",
+                "ref rFuel = GetFormFromMod \"FalloutNV.esm\" \"29371\"",
+                "Player.UnequipItem rCl 0 1",
+                "Player.RemoveItem rCl 1 1",
+                "Player.RemoveItem rFuel 200 1",
+                "Player.SetAV EnergyWeapons (Player.AuxVarGetFlt \"*w6d14f_ew\")",
+                "Player.SetAV CritChance (Player.AuxVarGetFlt \"*w6d14f_cc\")",
+                "string_var sA = sv_Construct \"n=%g|f1=%g->%g|base=%.3f|ap100=%g|fr0=%.3f(dh=%.3f)|fr50=%.3f(dh=%.3f)|fr85=%.3f(dh=%.3f)|fr100=%.3f(dh=%.3f)|fr120=%.3f(dh=%.3f)\" iN iF0 iF1 fB0 iAp100 fD0 fHp0 fD50 fHp50 fD85 fHp85 fD100 fHp100 fD120 fHp120",
+                "string_var sB = sv_Construct \"dt50_fr50=%.3f(dh=%.3f)|ign_fr50=%.3f(dh=%.3f)|ign_fr100=%.3f(dh=%.3f)|ign_dt50=%.3f(dh=%.3f)\" fDdtfr fHpdtfr fDi50 fHpi50 fDi100 fHpi100 fDidt fHpidt",
+                "PrintToConsole \"PROBE|w6d14_named_resist_cap|%z|%z\" sA sB"
+              ]
+            }
+          ]
+        },
+        {
+          "id": "w6d14_energy_resist_cap",
+          "bucket": "combat_damage_armour",
+          "extender": "JIP LN NVSE / ShowOffNVSE",
+          "required_plugins": [
+            "jip_nvse.dll",
+            "ShowOffNVSE.dll"
+          ],
+          "optional_extender": false,
+          "requires_world": true,
+          "mutates_state": true,
+          "requires_fixture": null,
+          "requires_isolated_staging": false,
+          "spec_file": "docs/spec-notes/weapon-data-fields.md",
+          "spec_line": 42,
+          "functions_tested": [
+            "TempCloneForm",
+            "SetWeaponFlag",
+            "GetWeaponFlags1",
+            "FireWeapon",
+            "SetOnHitEventHandler",
+            "GetHitHealthDamage",
+            "GetHitBaseWeaponDamage",
+            "GetArmourPenetrated",
+            "GetAV",
+            "SetAV"
+          ],
+          "claim": "Cross-check WeapLaserRifle (hitscan, no DoT) direct-hit damage and target Health delta at DT=0, DR=0 across EnergyResist=0, 50, 85, 100, 120, at DT=50 + EnergyResist=50, and with Ignores Normal Weapon Resistance (weapon flag 0) ON at EnergyResist=50, 100 and DT=50.",
+          "expected": "Record GetHitHealthDamage and before/after Health across EnergyResist=0, 50, 85, 100, 120, DT=50+EnergyResist=50, and flag 0 ON.",
+          "script_lines": [
+            "ref rBase = GetFormFromMod \"FalloutNV.esm\" \"2E29D\"",
+            "ref rT = Player.PlaceAtMe rBase 1 90 0",
+            "Player.AuxVarSetRef \"*w6d14e_t\" rT",
+            "Player.AuxVarSetFlt \"*w6d14e_n\" 0",
+            "rT.SetAV Health 10000",
+            "rT.SetAV DamageThreshold 0",
+            "rT.SetAV DamageResist 0",
+            "rT.SetAV EnergyResist 0",
+            "rT.SetRestrained 1",
+            "float fPx = Player.GetPos X",
+            "float fPy = Player.GetPos Y",
+            "float fPz = Player.GetPos Z",
+            "rT.SetPos X fPx",
+            "rT.SetPos Y (fPy + 85)",
+            "rT.SetPos Z fPz",
+            "rT.SetAngle Z 180",
+            "Player.SetAngle Z 0",
+            "Player.SetAngle X 15",
+            "ref rCb = CompileScript \"nvseprobe_s_w6d14e_cb.gek\"",
+            "Player.AuxVarSetRef \"*w6d14e_cb\" rCb",
+            "SetOnHitEventHandler rCb 1 rT",
+            "ref rLas = GetFormFromMod \"FalloutNV.esm\" \"4336\"",
+            "ref rCl = TempCloneForm rLas",
+            "Player.AuxVarSetRef \"*w6d14e_w\" rCl",
+            "Player.AuxVarSetFlt \"*w6d14e_wf0\" (GetWeaponFlags1 rCl)",
+            "ref rMfc = GetFormFromMod \"FalloutNV.esm\" \"4485\"",
+            "Player.AuxVarSetFlt \"*w6d14e_ew\" (Player.GetBaseAV EnergyWeapons)",
+            "Player.AuxVarSetFlt \"*w6d14e_cc\" (Player.GetBaseAV CritChance)",
+            "Player.SetAV EnergyWeapons 100",
+            "Player.SetAV CritChance 0",
+            "Player.AddItemHealthPercent rCl 1 1.0",
+            "Player.AddItem rMfc 100 1",
+            "Player.EquipItem rCl 0 1",
+            "Player.SetWeaponOut 1"
+          ],
+          "wait_ticks_after": 6,
+          "helper_scripts": {
+            "nvseprobe_s_w6d14e_cb.gek": [
+              "begin Function { ref rArg1 }",
+              "ref rTgt = GetSelfAlt",
+              "Player.AuxVarSetFlt \"*w6d14e_n\" ((Player.AuxVarGetFlt \"*w6d14e_n\") + 1)",
+              "Player.AuxVarSetFlt \"*w6d14e_hd\" (rTgt.GetHitHealthDamage)",
+              "Player.AuxVarSetFlt \"*w6d14e_bd\" (rTgt.GetHitBaseWeaponDamage)",
+              "Player.AuxVarSetFlt \"*w6d14e_ap\" (rTgt.GetArmourPenetrated)"
+            ]
+          },
+          "extra_steps": [
+            {
+              "suffix": "s1_er0",
+              "wait_ticks": 4,
+              "script_lines": [
+                "ref rT = Player.AuxVarGetRef \"*w6d14e_t\"",
+                "ref rCl = Player.AuxVarGetRef \"*w6d14e_w\"",
+                "rT.RestoreAV Health 10000",
+                "rT.SetAV DamageThreshold 0",
+                "rT.SetAV DamageResist 0",
+                "rT.SetAV EnergyResist 0",
+                "Player.AuxVarSetFlt \"*w6d14e_hd\" -1",
+                "Player.AuxVarSetFlt \"*w6d14e_hb0\" (rT.GetAV Health)",
+                "Player.FireWeapon rCl"
+              ]
+            },
+            {
+              "suffix": "s2_er50",
+              "wait_ticks": 4,
+              "script_lines": [
+                "ref rT = Player.AuxVarGetRef \"*w6d14e_t\"",
+                "ref rCl = Player.AuxVarGetRef \"*w6d14e_w\"",
+                "Player.AuxVarSetFlt \"*w6d14e_ha0\" (rT.GetAV Health)",
+                "Player.AuxVarSetFlt \"*w6d14e_d0\" (Player.AuxVarGetFlt \"*w6d14e_hd\")",
+                "Player.AuxVarSetFlt \"*w6d14e_b0\" (Player.AuxVarGetFlt \"*w6d14e_bd\")",
+                "rT.RestoreAV Health 10000",
+                "rT.SetAV EnergyResist 50",
+                "Player.AuxVarSetFlt \"*w6d14e_hd\" -1",
+                "Player.AuxVarSetFlt \"*w6d14e_hb50\" (rT.GetAV Health)",
+                "Player.FireWeapon rCl"
+              ]
+            },
+            {
+              "suffix": "s3_er85",
+              "wait_ticks": 4,
+              "script_lines": [
+                "ref rT = Player.AuxVarGetRef \"*w6d14e_t\"",
+                "ref rCl = Player.AuxVarGetRef \"*w6d14e_w\"",
+                "Player.AuxVarSetFlt \"*w6d14e_ha50\" (rT.GetAV Health)",
+                "Player.AuxVarSetFlt \"*w6d14e_d50\" (Player.AuxVarGetFlt \"*w6d14e_hd\")",
+                "rT.RestoreAV Health 10000",
+                "rT.SetAV EnergyResist 85",
+                "Player.AuxVarSetFlt \"*w6d14e_hd\" -1",
+                "Player.AuxVarSetFlt \"*w6d14e_hb85\" (rT.GetAV Health)",
+                "Player.FireWeapon rCl"
+              ]
+            },
+            {
+              "suffix": "s4_er100",
+              "wait_ticks": 4,
+              "script_lines": [
+                "ref rT = Player.AuxVarGetRef \"*w6d14e_t\"",
+                "ref rCl = Player.AuxVarGetRef \"*w6d14e_w\"",
+                "Player.AuxVarSetFlt \"*w6d14e_ha85\" (rT.GetAV Health)",
+                "Player.AuxVarSetFlt \"*w6d14e_d85\" (Player.AuxVarGetFlt \"*w6d14e_hd\")",
+                "rT.RestoreAV Health 10000",
+                "rT.SetAV EnergyResist 100",
+                "Player.AuxVarSetFlt \"*w6d14e_hd\" -1",
+                "Player.AuxVarSetFlt \"*w6d14e_hb100\" (rT.GetAV Health)",
+                "Player.FireWeapon rCl"
+              ]
+            },
+            {
+              "suffix": "s5_er120",
+              "wait_ticks": 4,
+              "script_lines": [
+                "ref rT = Player.AuxVarGetRef \"*w6d14e_t\"",
+                "ref rCl = Player.AuxVarGetRef \"*w6d14e_w\"",
+                "Player.AuxVarSetFlt \"*w6d14e_ha100\" (rT.GetAV Health)",
+                "Player.AuxVarSetFlt \"*w6d14e_d100\" (Player.AuxVarGetFlt \"*w6d14e_hd\")",
+                "Player.AuxVarSetFlt \"*w6d14e_ap100\" (Player.AuxVarGetFlt \"*w6d14e_ap\")",
+                "rT.RestoreAV Health 10000",
+                "rT.SetAV EnergyResist 120",
+                "Player.AuxVarSetFlt \"*w6d14e_hd\" -1",
+                "Player.AuxVarSetFlt \"*w6d14e_hb120\" (rT.GetAV Health)",
+                "Player.FireWeapon rCl"
+              ]
+            },
+            {
+              "suffix": "s6_dt50_er50",
+              "wait_ticks": 4,
+              "script_lines": [
+                "ref rT = Player.AuxVarGetRef \"*w6d14e_t\"",
+                "ref rCl = Player.AuxVarGetRef \"*w6d14e_w\"",
+                "Player.AuxVarSetFlt \"*w6d14e_ha120\" (rT.GetAV Health)",
+                "Player.AuxVarSetFlt \"*w6d14e_d120\" (Player.AuxVarGetFlt \"*w6d14e_hd\")",
+                "rT.RestoreAV Health 10000",
+                "rT.SetAV DamageThreshold 50",
+                "rT.SetAV EnergyResist 50",
+                "Player.AuxVarSetFlt \"*w6d14e_hd\" -1",
+                "Player.AuxVarSetFlt \"*w6d14e_hbdter\" (rT.GetAV Health)",
+                "Player.FireWeapon rCl"
+              ]
+            },
+            {
+              "suffix": "s7_ign_er50",
+              "wait_ticks": 4,
+              "script_lines": [
+                "ref rT = Player.AuxVarGetRef \"*w6d14e_t\"",
+                "ref rCl = Player.AuxVarGetRef \"*w6d14e_w\"",
+                "Player.AuxVarSetFlt \"*w6d14e_hadter\" (rT.GetAV Health)",
+                "Player.AuxVarSetFlt \"*w6d14e_ddter\" (Player.AuxVarGetFlt \"*w6d14e_hd\")",
+                "SetWeaponFlag 0 1 rCl",
+                "Player.AuxVarSetFlt \"*w6d14e_wf1\" (GetWeaponFlags1 rCl)",
+                "rT.RestoreAV Health 10000",
+                "rT.SetAV DamageThreshold 0",
+                "rT.SetAV EnergyResist 50",
+                "Player.AuxVarSetFlt \"*w6d14e_hd\" -1",
+                "Player.AuxVarSetFlt \"*w6d14e_hbi50\" (rT.GetAV Health)",
+                "Player.FireWeapon rCl"
+              ]
+            },
+            {
+              "suffix": "s8_ign_er100",
+              "wait_ticks": 4,
+              "script_lines": [
+                "ref rT = Player.AuxVarGetRef \"*w6d14e_t\"",
+                "ref rCl = Player.AuxVarGetRef \"*w6d14e_w\"",
+                "Player.AuxVarSetFlt \"*w6d14e_hai50\" (rT.GetAV Health)",
+                "Player.AuxVarSetFlt \"*w6d14e_di50\" (Player.AuxVarGetFlt \"*w6d14e_hd\")",
+                "rT.RestoreAV Health 10000",
+                "rT.SetAV EnergyResist 100",
+                "Player.AuxVarSetFlt \"*w6d14e_hd\" -1",
+                "Player.AuxVarSetFlt \"*w6d14e_hbi100\" (rT.GetAV Health)",
+                "Player.FireWeapon rCl"
+              ]
+            },
+            {
+              "suffix": "s9_ign_dt50",
+              "wait_ticks": 4,
+              "script_lines": [
+                "ref rT = Player.AuxVarGetRef \"*w6d14e_t\"",
+                "ref rCl = Player.AuxVarGetRef \"*w6d14e_w\"",
+                "Player.AuxVarSetFlt \"*w6d14e_hai100\" (rT.GetAV Health)",
+                "Player.AuxVarSetFlt \"*w6d14e_di100\" (Player.AuxVarGetFlt \"*w6d14e_hd\")",
+                "rT.RestoreAV Health 10000",
+                "rT.SetAV EnergyResist 0",
+                "rT.SetAV DamageThreshold 50",
+                "Player.AuxVarSetFlt \"*w6d14e_hd\" -1",
+                "Player.AuxVarSetFlt \"*w6d14e_hbidt\" (rT.GetAV Health)",
+                "Player.FireWeapon rCl"
+              ]
+            },
+            {
+              "suffix": "done",
+              "wait_ticks": 0,
+              "script_lines": [
+                "ref rT = Player.AuxVarGetRef \"*w6d14e_t\"",
+                "ref rCb = Player.AuxVarGetRef \"*w6d14e_cb\"",
+                "ref rCl = Player.AuxVarGetRef \"*w6d14e_w\"",
+                "float fHaidt = rT.GetAV Health",
+                "float fDidt = Player.AuxVarGetFlt \"*w6d14e_hd\"",
+                "int iN = Player.AuxVarGetFlt \"*w6d14e_n\"",
+                "int iF0 = Player.AuxVarGetFlt \"*w6d14e_wf0\"",
+                "int iF1 = Player.AuxVarGetFlt \"*w6d14e_wf1\"",
+                "int iAp100 = Player.AuxVarGetFlt \"*w6d14e_ap100\"",
+                "float fB0 = Player.AuxVarGetFlt \"*w6d14e_b0\"",
+                "float fD0 = Player.AuxVarGetFlt \"*w6d14e_d0\"",
+                "float fD50 = Player.AuxVarGetFlt \"*w6d14e_d50\"",
+                "float fD85 = Player.AuxVarGetFlt \"*w6d14e_d85\"",
+                "float fD100 = Player.AuxVarGetFlt \"*w6d14e_d100\"",
+                "float fD120 = Player.AuxVarGetFlt \"*w6d14e_d120\"",
+                "float fDdter = Player.AuxVarGetFlt \"*w6d14e_ddter\"",
+                "float fDi50 = Player.AuxVarGetFlt \"*w6d14e_di50\"",
+                "float fDi100 = Player.AuxVarGetFlt \"*w6d14e_di100\"",
+                "float fHp0 = (Player.AuxVarGetFlt \"*w6d14e_hb0\") - (Player.AuxVarGetFlt \"*w6d14e_ha0\")",
+                "float fHp50 = (Player.AuxVarGetFlt \"*w6d14e_hb50\") - (Player.AuxVarGetFlt \"*w6d14e_ha50\")",
+                "float fHp85 = (Player.AuxVarGetFlt \"*w6d14e_hb85\") - (Player.AuxVarGetFlt \"*w6d14e_ha85\")",
+                "float fHp100 = (Player.AuxVarGetFlt \"*w6d14e_hb100\") - (Player.AuxVarGetFlt \"*w6d14e_ha100\")",
+                "float fHp120 = (Player.AuxVarGetFlt \"*w6d14e_hb120\") - (Player.AuxVarGetFlt \"*w6d14e_ha120\")",
+                "float fHpdter = (Player.AuxVarGetFlt \"*w6d14e_hbdter\") - (Player.AuxVarGetFlt \"*w6d14e_hadter\")",
+                "float fHpi50 = (Player.AuxVarGetFlt \"*w6d14e_hbi50\") - (Player.AuxVarGetFlt \"*w6d14e_hai50\")",
+                "float fHpi100 = (Player.AuxVarGetFlt \"*w6d14e_hbi100\") - (Player.AuxVarGetFlt \"*w6d14e_hai100\")",
+                "float fHpidt = (Player.AuxVarGetFlt \"*w6d14e_hbidt\") - fHaidt",
+                "SetOnHitEventHandler rCb 0 rT",
+                "rT.Disable",
+                "rT.MarkForDelete",
+                "ref rMfc = GetFormFromMod \"FalloutNV.esm\" \"4485\"",
+                "Player.UnequipItem rCl 0 1",
+                "Player.RemoveItem rCl 1 1",
+                "Player.RemoveItem rMfc 100 1",
+                "Player.SetAV EnergyWeapons (Player.AuxVarGetFlt \"*w6d14e_ew\")",
+                "Player.SetAV CritChance (Player.AuxVarGetFlt \"*w6d14e_cc\")",
+                "string_var sA = sv_Construct \"n=%g|f1=%g->%g|base=%.3f|ap100=%g|er0=%.3f(dh=%.3f)|er50=%.3f(dh=%.3f)|er85=%.3f(dh=%.3f)|er100=%.3f(dh=%.3f)|er120=%.3f(dh=%.3f)\" iN iF0 iF1 fB0 iAp100 fD0 fHp0 fD50 fHp50 fD85 fHp85 fD100 fHp100 fD120 fHp120",
+                "string_var sB = sv_Construct \"dt50_er50=%.3f(dh=%.3f)|ign_er50=%.3f(dh=%.3f)|ign_er100=%.3f(dh=%.3f)|ign_dt50=%.3f(dh=%.3f)\" fDdter fHpdter fDi50 fHpi50 fDi100 fHpi100 fDidt fHpidt",
+                "PrintToConsole \"PROBE|w6d14_energy_resist_cap|%z|%z\" sA sB"
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

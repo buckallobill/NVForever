@@ -3,7 +3,8 @@
 Only decisions that change how the game plays and that need **you**: design choices,
 feel, and places where NVForever chose to differ from the original. Most important first.
 Anything that asks "what does the original do here?" is not here: the observer can
-answer it, and it is in [observer-checks.md](handoff/observer-checks.md).
+answer it, and it is in [observer-checks.md](handoff/observer-checks.md) or, the newer ones,
+in [observer-checks/](handoff/observer-checks/README.md).
 
 Condensed 2026-10-24 from the full running log (8,300 lines, 2026-10-09 to 2026-10-23).
 Merge records, tooling, look-only guesses and items already ruled were dropped. The full
@@ -17,12 +18,26 @@ and 2026-10-25 were folded in below (items 27-32). That last full copy is
 in their spec notes.
 
 **Adding an item:** one bullet in the right tier, what was chosen and what changes if you
-rule otherwise, with its spec link. If the original game can answer it, add it to
-observer-checks.md instead. **Ruling on one:** delete the bullet and note the ruling in
-the spec it links to.
+rule otherwise, with its spec link. If the original game can answer it, add a file to
+[observer-checks/](handoff/observer-checks/README.md) instead. **Ruling on one:** delete
+the bullet and note the ruling in the spec it links to.
 
 ## Tier 1: felt in every fight or every session
 
+- **A melee creature barely faster than you cannot keep hitting you when you back away
+  (#3256).** [observed: runs on the Searchlight Airport runway, main 069ef9bde,
+  2026-11-21, the player backing away at a run for 12 s, 20,000 health, no god mode]
+  A feral ghoul (runs 384 units/s against your 273) lands 11 to 12 blows, a coyote (366)
+  6 to 7, about what they land on a standing player. A young gecko (286) lands 2 to 3,
+  with 4 to 5.5 s between blows, against 10 on a standing player. The cause is not the
+  chase: every blow that lands knocks you back about 50 units (the knockback rule), and
+  at a 13 units/s advantage the gecko needs about 4 s to make that up. Three ways to
+  change it, none built: (a) such a creature begins its forward lunge from as far as the
+  lunge carries it (tried: it then lunges every 1.7 s, but half the lunges miss and the
+  blows that land do not go up); (b) no knockback on the player from a creature's
+  ordinary blow; (c) leave it, if the original is the same. Observer check 253 asks the
+  original. Until you rule, nothing changes
+  ([combat rules](spec-notes/combat-rules.md), "Knockback").
 - **Automatic device switching (#2200).** [design, #2200] Switch the saved two-device
   choice on fresh use, default ON with a Controls/INI opt-out; ignore only the switching
   press edge, preserve all releases, and require the old device idle at frame start with
@@ -73,6 +88,8 @@ the spec it links to.
    - [design, #2010] A Lost search with no completed share for 300 s gives up, even
      with shares still pending; each completed share renews that safety deadline.
      A different bound changes how long unavailable navigation/AI holds combat.
+     Out of the loaded area nobody searches: it gives up once its target has been
+     hidden for 30 s (#3390).
      ([alert section 2](design/alert.md))
    - Fire only with the target within 30° ahead, turning at 240°/s.
    - Creatures start blows on the run from up to 200 units beyond reach (minimum
@@ -106,7 +123,8 @@ the spec it links to.
     ([camera §4.1](spec-notes/camera.md))
 11. **Scope sway.** Sways by `scopewobble.nif`, at most half of spread × 5.955°, halved
     unless you fired in the last 0.5 s (about 1° for a new character's sniper rifle).
-    The scope comes up 0.25 s after Block. ([weapon-scopes](spec-notes/weapon-scopes.md))
+    The scope comes up as Block is pressed, the zoom running behind it (#6972; was 0.25 s
+    later, at full zoom). ([weapon-scopes](spec-notes/weapon-scopes.md))
 12. **Blood on the screen when hurt.** ceil(lost/max × 25) splats for 20 s, at most 25,
     and it can cover the view in fights. Less? ([screen-splatter §4](spec-notes/screen-splatter.md))
 27. **NPCs use their stimpaks.** A hurt NPC (in a fight, or hit within the last 15 s) uses
@@ -159,7 +177,57 @@ the spec it links to.
     into fights you start (they join once the other side fights back), say where.
     Observer check 217 asks the original. ([combat-ai §10.3](design/combat-ai.md))
 
+- **While VATS targets are chosen, world sounds and voices slow only as far as while
+  VATS fires (0.71 speed), no longer to 0.4 (#3784).** A player took 17 s to mark in the
+  NCRCF fight and read the voices, played more than an octave down all that time, as
+  broken sound. Your "more drawn out and lower pitch like the base game" still holds;
+  rule otherwise for the old 0.4 drone, or for silence (or ducking) while marking.
+  [docs/design/vats-mode.md](design/vats-mode.md) §4.
+
+- **Does a StartCombat order end when the search gives up (#5126)?** [design conflict] Since
+  36771e3f5 (#4990) an actor a script ordered to fight keeps the order after its party's
+  complete searches find nothing, until StopCombat, death, disabling or unloading; its tests
+  require that. The smoke scenario `lost-fighter-two-searches` expects the documented rule,
+  "N complete searches … before dropping out of combat" [documented: GECK wiki Combat
+  Search], for every fight. #4990 itself (Securitrons dropping the order after 1.6 s) needs
+  the order to survive short gaps only. Recommendation: the order ends with the finished
+  searches, and survives everything shorter; then the two tests of 36771e3f5 change.
+
+- **Seamless doors: off by default, or on (#8574)?** [owner 2026-12-04, #5771; player report
+  R-ASKY3K9N, 0.10.0] The NVF Features row Seamless doors (World Interaction) is off by
+  default, so every load door shows its loading screen until a player turns it on. A player
+  on 0.10.0 took the release notes' "no loading screen through doors" to mean always and
+  reported the loading screens as a bug; the notes and README-release now name the row.
+  Choices: (a) keep it off, as now; (b) turn it on by default (every new player gets it;
+  fast travel, saves and co-op keep their loading screens either way).
+  ([seamless-doors](design/seamless-doors.md), [settings reference](settings-reference.md))
+
 ## Tier 2: movement and controls feel
+
+- **Sprint while over-encumbered with Run While Overencumbered on (#8286).** [design,
+  #3000] Sprint never starts over the carry limit, even when the Run While Overencumbered
+  tweak lets you run (paying AP). A player 2.7 lb over could run normally but found Sprint
+  dead with no clue why. A press now says so in a corner message. Ruled otherwise, the tweak
+  could let Sprint run too, both AP costs paid. Until you rule, Sprint stays off over the
+  limit ([sprint.rs](../engine/nvf-play/src/sprint.rs), "What stops it").
+
+- **The closer aiming camera and how fast the camera moves between spots (#6799).**
+  [design, #6799] Gameplay › Camera's `aim-shoulder-camera` (the third-person camera
+  coming in over the shoulder while you aim) is a choice to make: ship it on or off?
+  And the camera's move between its spots (behind you, over the shoulder, the aiming
+  spot) now takes about 2 frames, close to a cut; about 0.4 s would glide instead, but
+  lag behind a quick aim. Which do you want?
+
+- **A stair's taller riser (#5797).** [design, #5797] The neoclassical stairs (Tenpenny
+  Tower, the Museum of Technology, Hoover Dam's observation deck stairs, The Pitt) end in a
+  32-unit riser, over the 24-unit step height. Now, while you are walking up a stair (a
+  step up of at least 12 within the last 64 units walked), a riser up to 34 is climbed
+  onto a top deep enough to stand on; ledges met from level ground, thin walls and
+  railings stay as they were. NPCs and followers get the same rule. The alternative is a
+  step height of 34 everywhere, which also walks you onto knee-high counters and walls of
+  25-34 (the thin-wall limit of #2511 would change). Observer check
+  `5797-step-height-ledges` can say which the original does.
+  ([physics §6.9.6](spec-notes/physics.md))
 
 - **Harmless authored drops without Allow Falls (#2532).** [design, #2532]
   Use `fJumpFallHeightMin` (`SAFE_DROP_HEIGHT` fallback 600) as the per-link safety
@@ -305,6 +373,94 @@ the spec it links to.
 
 ## Tier 3: rules where we chose to differ, or that the original has no answer for
 
+- **The level-up sound now starts with the LEVEL UP text, not at the filled XP bar
+  (#8579).** [observed: player report R-LYFN7XAV] Your rule of 2026-10-24 ("when the xp bar
+  is filled it should play the ui_leveluptext.wav") was made while LEVEL UP replaced the
+  amount during the meter; since LEVEL UP comes alone at 7.2 s it led the text by 3.2 s.
+  The menu still opens at 9.35 s. Rule otherwise and it goes back to 4.0 s, with "+n XP"
+  on screen ([experience.md](spec-notes/experience.md) §6; observer check
+  8579-level-up-sound-moment).
+- **Who follows you through a load door mid-fight, and how fast (#5580).** [observed: one
+  Fiend came in 1.7 s after the player; the rest is design] A fighter that has you
+  detected, in Combat, within `fCombatSearchCheckDoorDistance` (1,536) of the door runs to
+  it and comes through 1.7 s after you once there, at the latest 1.7 s plus its distance
+  at 300 units/s; not again for 3 s; put on the marker, or 64 units beside it when taken.
+  A Guard that continues during combat, a creature that cannot open doors, a fleeing or
+  Alert/Lost actor stays behind. Rule otherwise and the delay, the reach or who is
+  eligible changes; e.g. only melee fighters, or no follower past a short reach. Across a
+  seamless door (the NVF row) fighters still stay behind, as smoke `seamless-door-chase`
+  holds: should they follow there too?
+  ([combat-door-pursuit.md](spec-notes/combat-door-pursuit.md) §2).
+- **A save made inside a trigger does not enter the trigger again on load (#7353).**
+  [design] Ours keeps who is inside each trigger with the save
+  ([script_trigger.rs](../engine/nvf-play/src/script_trigger.rs) `SAVE_HOOK`). The
+  original does not: a player saved inside the Boomers' artillery field before Volare!
+  read the field's ActorCount 1 before the save and 2 after the load [observed: o43g,
+  2026-12-13], which is how ours left the barrage aimed at the player for good before
+  #7353. If you rule for the original's way, saves stop keeping trigger occupancy and
+  the Nellis barrage bug can come back.
+
+- **A companion's stray shots are forgiven like your own in a fight, Neutrals included
+  (#6310).** [design] A companion's hit on someone it is not fighting counts as your
+  friendly fire, judged by how that actor stands to you, always with the in-combat
+  allowances: an ally of yours never turns, a friend or a neutral bystander only after
+  more than 4 hits (iFriendHitCombatAllowed in FalloutNV.esm) within fFriendHitTimer, and then on
+  the companion alone. Companions also hold fire or step aside when anyone who would not
+  attack you is in the way. Your own hits still turn a neutral at once. Choices: (a) keep
+  it; (b) a neutral turns at a companion's first stray hit, as at yours. Observer check
+  6310-companion-stray-hits asks the original
+  ([provocation module notes](../crates/fnv-game/src/provocation.rs)).
+
+- **Sound occlusion: off by default, on the Sound tab, and voices muffled too (#6028).**
+  [design] Physics rays muffle placed sounds behind walls, floors and closed doors: up to
+  10.5 dB quieter through a 1 kHz low-pass. It is a new Sound tab row, Sound occlusion,
+  off by default and in no preset. Choices: (a) keep it there, off; (b) turn it on by
+  default; (c) move it to NVF Features (recommended if you count it as a gameplay change:
+  it changes how well you hear enemies behind cover). Lines said at a place are muffled
+  as well (a talking actor in a closed room); say if voices should stay clear instead.
+  The strength (10.5 dB, 1 kHz) is a first guess to tune by ear
+  ([audio §14.8](spec-notes/audio.md)).
+
+- **Companions leave alone a coward a script set on you (#6091).** [design] When a
+  script starts a Cowardly actor's fight with you and you did nothing to it (the Silver
+  Rush intro's customer, made to run out that way), Boone, ED-E and the others no longer
+  shoot it, and it is not set on them either, so its friends (the Van Graffs) are not
+  drawn into a fight with your companions. A brave actor a script sets on you (General
+  Oliver) is still fought, and one you hit is fair game. Choices: (a) keep it; (b)
+  companions fight anyone a script sets on you, as before. Powder Gangers stay hostile
+  after a console reputation change: their enmity is the game's own one-shot script
+  (Vilified), not ours. Observer check 6091-companions-scripted-fights-and-console-reputation
+  asks the original ([followers §3](design/followers.md)).
+
+- **Killing soldiers of a side you started a fight with costs karma (#3401).** [design:
+  your earlier ask that killing innocents cost karma] A Neutral NPC killed in a fight the
+  player started is a murder, −25 karma each (a quarter of `fKarmaModKillingEvilActor`).
+  Legion soldiers are Neutral in the data (karma 0; VCaesarsLegionFaction has no Evil
+  flag), so opening fire on Nipton's Legion costs 25 karma per legionary, while Vulpes
+  (Very Evil) gives +100. Players on Discord and in #3401 expect no karma for Neutral
+  enemies, as they believe the original does (not observed yet). Choices: (a) keep it;
+  (b) a Neutral NPC already fighting the player when it dies is no murder, whoever
+  started the fight, which keeps the cost for shooting bystanders; (c) Neutral kills give
+  no karma at all, as HelpKarma's rule reads. Until you rule, (a) stays
+  ([crime-karma §4](spec-notes/crime-karma.md)).
+- **Chinese and other multi-byte game text, and a bundled font (#1443 step 4).** [design,
+  #1443] NVForever's own words have a Simplified Chinese file (`lang/zh.toml`) and the
+  menus draw it with a CJK font only when the system has one or `[Interface] CjkFontPath`
+  names one; nothing is bundled. Game text in Chinese needs plugins in a multi-byte
+  encoding (`[Text] CodePage=936` reads GBK/GB18030; which encoding community
+  translations use is not known) and the game's 256-glyph `.fnt` fonts cannot draw it.
+  Nothing more is built until you choose: (a) leave it as now (a font the player
+  supplies), (b) bundle an open-licence CJK font (about 10-20 MB per weight; licence and
+  size to pick), or (c) also draw every game-font text through it when the code page is
+  936. ([fonts §2](spec-notes/fonts.md), lang/README.md "Simplified Chinese and fonts")
+- **Switching the game's language means another game folder (#1443 step 2).** [design,
+  #1443] A language is a different set of data files, and Steam keeps one install of the
+  game, so a second language is a copy of the folder. The launcher's Game folder page
+  already restarts into another folder; no in-game Language-of-the-game row is built (the
+  settings page's Language row switches NVForever's own words live). Keep it in the
+  launcher, or add an in-game row that lists game folders and restarts into one?
+  (lang/README.md, `crates/nvf-launcher` Game folder page)
+
 - **Saving while a mod's temporary clone is placed (#3147).** [design, #3147] While a
   reference whose base was made by `TempCloneForm` is alive, every save is refused
   whole (`Game::checked_snapshot`; a failed save now says so in a corner message). A mod
@@ -317,25 +473,29 @@ the spec it links to.
   In battle-50, 34 corpses were held still moving at their time limit: 26 shot corpses
   at the 1 s `MAX_AWAKE_SHOVED` (your item 51), 8 fresh ones (7 at the 3 s
   `MAX_AWAKE_CROWDED`, an engineering choice kept as a cost guard when `MAX_AWAKE` went
-  to 8 s), with a head, hand or foot turning 0.7-4 rad/s. Neither changed. Longer limits
+  to 8 s), with a head, hand or foot turning 0.7-4 rad/s. Neither changed. Since
+  2026-12-13 actors' joints hold their stored friction (the cause: a round head rolling on
+  the ground under viscous damping alone), and in battle-50 88 % of fresh corpses come to
+  rest by themselves (68 % before), 12.5 % are held at their limit (32 %). Longer limits
   would let more settle, at the solver cost they guard against. Keep both, or raise the
   crowded one? ([ragdoll §4](spec-notes/ragdoll.md), "Corpses in a crowd")
 - [design, #2659] **Selected-part mesh boundary:** mixed-mesh triangles are selected at
   a mean bone-weight share of `PART_TRIANGLE_SHARE = 0.5`, then filled at the same mask
   opacity as whole parts. A different threshold changes the boundary, not its strength;
   coarse meshes may need finer clipping. [Classic VATS §12](design/vats-classic.md#12-the-selected-part-lit-on-the-target-2026-11-10).
-- **SayTo's "no target look" flag turns nobody (#2796).** [hypothesis, #2796] A SayTo with
-  `noTargetLookFlag` 1 now turns neither the speaker nor the target, so Curtis talks into
-  his radio in the McCarran tower without turning to the player below. Without the flag
-  the speaker still turns to whom it talks (your 2026-10-11 rule). This changes the 22
-  shipped SayTo calls to the player that carry the flag (the monorail guards would warn
-  you without turning). The narrower reading, the speaker stays only when the target is
-  the player, is a one-line change. ([dialogue-play §9.2](design/dialogue-play.md))
+- **SayTo's "no target look" flag turns the speaker again (#3989).** [observed, check 218]
+  The original turns a standing speaker to its target with the flag as without it; only
+  the target is not made to look. NVForever now does the same, so Curtis may turn to the
+  player for his radio call in the McCarran tower again (#2796), until what keeps him
+  still in the original (his package or idle there, check 218's open part) is matched.
+  ([dialogue-play §9.2](design/dialogue-play.md))
 - **Hold CLAMP effect idles (#2685).** [design, #2685] `HOLD_CLAMP_EFFECT_IDLES` keeps
   a CLAMP actor idle with material/emitter tracks at its exact end until replacement or
   stop, overriding repeat counts. This keeps attached chamber effects and pod glow;
   disabling it restores finite-idle fade-out. Review the generalization to other
   effect idles ([idles section 10.1](spec-notes/idles.md#101-chamber-effects-and-external-kf-controllers-2685)).
+  Now held only for idles a script or package asks for: a Securitron's own fidgets
+  (CLAMP, screen-keyed) froze its body when held.
 - **Terrain smoothing: which recipe by default (#2149, #2676).** [design, #2149]
   The default is the contributor's pick from nine variants compared in game and
   screenshots on 2026-11-15, for you to confirm or change: **detail, 4 × 4, bound 8,
@@ -451,6 +611,11 @@ the spec it links to.
   property, and ruling otherwise means a per-model exception. Check the storm in game at
   night in HVDustStorm ([activators section 6.1](spec-notes/activators.md)).
 
+- **Map markers on the compass use a fixed range (#2348).** [design, owner 2026-11-18]
+  The maintainer chose `iMapMarkerVisibleDistance` (10,000 units by default) for found
+  and unfound places, replacing the Perception-based range from playtest list 5 item 12.
+  Quest targets remain visible at any distance. ([hud §11](spec-notes/hud.md); observer check 227)
+
 19. **Walking away from a conversation.** The world freezes while you talk, as in the
     original, and walking off does not end it. Should walking off end it where the line
     allows leaving? ([dialogue](design/dialogue.md))
@@ -485,13 +650,10 @@ the spec it links to.
     Slash, Mauler, Lights Out, Grand Slam: WEAP VATS/VANM) need a choice per mark, which
     VATS mode does not have, so they are not built. Wanted, and how would you pick one
     (a key cycling the mark's attack)? ([weapon-data-fields §7](spec-notes/weapon-data-fields.md))
-31a. **Which VATS style V starts (a contribution from the fork h9x000,
-    2026-11-11).** A classic style is built: the original's flow, the world stopped, a
-    target and a body part chosen from their chances, a queue of attacks, cameras as
-    they play. It is one row away on the settings page ("V.A.T.S. style"); Dead Eye,
-    your VATS mode ("Mark and Fire" on that page, a name of ours for you to change),
-    stays what V starts until you say otherwise (the fork's owner plays Classic as the
-    default). What Dead Eye shares with it and so changes too: marks on a dead target
+31a. **The classic VATS style's other choices (a contribution from the fork h9x000,
+    2026-11-11).** You ruled on 2026-11-24 that Classic is what V starts; Dead Eye
+    ("Mark and Fire" on the settings page, a name of ours for you to change) stays one
+    row away. What Dead Eye shares with Classic and so changes too: marks on a dead target
     are dropped and the mode ends 2 s later, the HUD hides from the first shot, the
     enemy bar is at the top, explosives hold the mode's end, and every kill camera's
     last shot is held 3 s longer (vats-classic.md §13).
@@ -507,8 +669,9 @@ the spec it links to.
     icon setting `sCriticalStrikeIcon`. Show a message or the icon?
     ([combat-rules §4](spec-notes/combat-rules.md))
 33. **3D scopes (test version built, off by default).** The gun stays on screen and the
-    zoomed world shows in its scope's lens: "3D scopes (test)" on the settings page, or
-    `--scope-3d`. It works for 17 scope models (sniper, hunting, varmint/Ratslayer, 9mm,
+    zoomed world shows in its scope's lens: `--scope-3d` on the command line
+    (its settings-page row was removed at the owner's request, #7806). It works for 17 scope models
+    (sniper, hunting, varmint/Ratslayer, 9mm,
     laser, trail carbine); other scoped guns keep the original overlay. It costs about
     1.7 ms a frame while aiming (5.7 → 7.4 ms in Goodsprings). Keep it, make it the default, and should the view around
     the lens zoom a little (now 0.2 of the way) or not at all? ([scope-3d-lens](design/scope-3d-lens.md))
@@ -537,11 +700,6 @@ the spec it links to.
    killed in one spot: if corpses lying inside each other look wrong, the size limit can
    come down or the rule go. [ragdoll.md](spec-notes/ragdoll.md), "Corpse against corpse".
 
-40. **Hotkeyed weapons come in holstered (your ruling, #1106).** A weapon picked by a
-   number key or the weapon wheel is equipped holstered; a weapon in hand is put away
-   first, and Ready Item draws the new one. The original may draw it. Kept here only so
-   it is on record as a difference; if you want a drawn weapon to stay drawn on a swap,
-   it is one function (`holster_for_new_weapon`). [weapon-wheel.md §4](design/weapon-wheel.md)
 42. **Cheaper moon shadows (#1369, #1371): a look by eye.** By night the moon's shadows
    reach 3,000 units in one cascade at 2048² (by day: the settings' cascades and reach,
    2048² since #1367), and while the light is under a tenth of its strength at the
@@ -639,7 +797,10 @@ the spec it links to.
     rules stay. The race's flag, not the actor's name, says who is a child. Two calls
     of ours: the child flees even before it is hurt (children take no damage, so the "once hurt" rule would never start it), and a
     scripted UseWeapon on a child in a fight no longer draws its weapon either. Observer
-    check 178 asks what the original does. ([combat-ai §12.2](design/combat-ai.md))
+    check 178 asks what the original does. Since 2026-12-05 (#6084, your pick "scripted
+    fights only"): a child fights the target a script's StartCombat gave it, until
+    StopCombat (Fallout 3's birthday party, Butch against the young player).
+    ([combat-ai §12.2](design/combat-ai.md))
 71. **Armour only ever worn has no look on the ground (#2439).** The two floating
     backpacks at the Fort were not the slaves' packs. They are two placed references of
     the Slave Backpack armour (0x0013732C and 0x0013732D), 565 and 913 units up with
@@ -789,15 +950,20 @@ the spec it links to.
     In NCR armour on the Legion route, every NCR soldier at Hoover Dam attacked: the
     player's enemy flag with NCRFactionNV (a crime, SetPCEnemyOfFaction) won over the
     friendship the armour's script sets up with ArmorNCRFactionNV, so nobody was fooled.
-    Ours now: such a flag does not count while the actor is also in a faction that is
-    the player's ally or friend (the disguise faction); only sniffers (the rangers, MPs,
+    Ours now, as the original showed at the Mojave Outpost (#6699): the first of an
+    actor's factions in its record's order that is flagged or the player's friend
+    decides. The dam soldiers the smoke test reads list ArmorNCRFactionNV first and are fooled; the Mojave
+    Outpost's gate troopers list NCRFactionNV first and attack a disguised murderer,
+    as they did in the original; only sniffers (the rangers, MPs,
     Captain Graham) within the disguise pulse's 25 ft, about 533 units, and in sight see
     through it, and then a fight they start blows the cover for the dam. A flag on the
     disguise faction itself (a murder seen while disguised) still counts. The soldiers
     it fools take the player for a friend, so a sniffer's alarm (a glimpse or a fight)
-    no longer turns them on the player. If the disguise now seems too
-    forgiving (it fools after any crime but one done in disguise), say so. Observer
-    check 173 asks the original. ([disguises §3, §4](spec-notes/disguises.md))
+    no longer turns them on the player. That answered check 173's question. The
+    dam's pre-battle engineers list NCRFactionNV first, so with smoke `ncr-disguise-dam`'s
+    stand-in flag (SetPCEnemyOfFaction NCRFactionNV) one now turns on the disguised
+    player (marked known there). Whether the Legion route sets that flag, or only lowers
+    the reputation, decides whether that happens in play: say if you have seen it. ([disguises §3, §4](spec-notes/disguises.md))
 
 80. **Scripts cannot disable the player (#2617).** On the Legion route the intake tower
     trigger VHDIntakeTowerLegionaryDespawnScript disables whoever walks in once the
@@ -875,6 +1041,36 @@ the spec it links to.
   seen. Ruling otherwise: such corpses are shown dead without a ragdoll (no physics, no
   fall-through warnings from them) ([physics §4.3](spec-notes/physics.md),
   [dead-on-spawn §3](spec-notes/dead-on-spawn.md))
+- **Trudy and Joe Cobb appear only once Sunny's tutorial is over (#7257).** [observed:
+  FalloutNV.esm] Both start disabled; only Sunny's last line (0x0015F8B6, reached from every
+  way out of Back in the Saddle and the campfire) or Sunny's death enables them. A player who
+  skips Sunny, or takes the campfire part and never brings the ingredients, finds no Trudy,
+  so Ghost Town Gunfight never starts (a player report). NVForever keeps the data's rule;
+  smoke `trudy-after-sunny-declined`/`-night` show the chain works. Ruling otherwise: enable
+  them on the player's first entry into the saloon after leaving Doc Mitchell. Observer check
+  7257-trudy-before-sunny asks the original ([dialogue §5.1](spec-notes/dialogue.md)).
+
+- **`[UI] TileMenus=StartMenu,-StartMenu` turns the start menu's Mods page off (#7552).**
+  [design] A list naming both the Mods page and its opt-out, in either order and any case,
+  used to keep the page on (the name set it, the opt-out only cleared a default). It now
+  turns it off: the opt-out wins, as #976's "on unless the list names `-StartMenu`" reads.
+  Each name alone and the empty list are unchanged. If you rule that the name should win,
+  or the last of the two, only `TileMenus::for_run` changes
+  ([ui-tile-tree.md](design/ui-tile-tree.md) §6).
+
+- **Co-op hosts whose skills already climbed from a guest's Skilled are not repaired (#8166).** The fix stops a Party-mode guest's traits being cast on the host's player, but a host save that already took the extra +5s keeps them; the save records them per ability (`ability_mods` under NVDLC03TraitSkilledAE, a trait the host does not hold). Chosen: no repair, since the original keeps Skilled's +5 after a plain RemovePerk and the record cannot tell the two apart. Ruled otherwise: on load, take back a held-by-no-perk ability's recorded mods for co-op hosts ([coop-quest-sync.md](design/coop-quest-sync.md), `crate::revision::take_back_trait_mods`).
+
+- **A mod that overlaps an NVForever feature: warn only, or make the player pick one (#8682).**
+  [design] With a known overlapping plugin enabled and its feature on (so far one entry: Just
+  Loot Menu in `JustAssortedMods.esp` against Quick Loot, from
+  [quick-loot.md](design/quick-loot.md) §2), the launcher's Mods page shows a line, the
+  feature's row on its Settings page carries a line under its note, and the game logs
+  `mod overlap (…)` at start. Both stay on; nothing is turned off. Proposed, not built: when
+  the launcher finds one, or the player turns the feature on with the mod enabled, ask which
+  to keep and turn the feature's row off (or leave the mod off) by their answer; the game
+  itself would never switch a mod off. Ruling for it adds that prompt in the launcher (and
+  the game's Settings page) from the same table, `nvf_settings_layout::mod_overlap`;
+  ruling against keeps the warnings.
 
 ## Not a gameplay decision: what the extender work needs from you (2026-10-25)
 
@@ -1024,3 +1220,13 @@ Not a gameplay decision, and not needed before phase M5. The script host (an aut
 route with no compiler) runs either Lua or GECK/xNVSE-style script compiled by
 NVForever's own compiler. Hooks for ESP scripts are a third option.
 [code-mods](design/code-mods.md) §12.1, §17 item 8.
+
+## Launcher: the mod list on the game's command line (2026-12-10)
+
+Not a gameplay decision. The launcher gives the game its mod list as one `--mod-layer
+<folder>` per enabled mod. Windows caps a command line at 32,767 characters, which a list of
+roughly 300 to 400 mods under a usual path fills [hypothesis: estimated, not measured]. The launcher
+now refuses such a start with a message (#7248). The lasting fix is an engine change: a
+launch option that names a file holding the list (say `--mod-layers-file <path>`), written by
+the launcher before each start. Yes, or keep the refusal and the per-mod arguments?
+[launcher-mods](design/launcher-mods.md), umbrella #7235.

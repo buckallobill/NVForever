@@ -64,13 +64,21 @@ Laid out in `schemas/fnv/objects.json` [documented: xEdit wbDefinitionsFNV.pas]:
 - **The shoe**: the casino's number of decks, shuffled; before a deal, when the dealt
   share has reached the casino's share, it is shuffled again [documented: §2; hypothesis:
   checked between rounds only].
+- **Luck**: away from 5, a card that would bust the player's hand (high Luck) or the
+  dealer's (low Luck) may go back into the shoe for another ([casino-luck.md](casino-luck.md)
+  §6; the Luck loading screen gives Luck a small effect on gambling [observed:
+  `fnvtool esm decode --edid LuckLoadScreen09`, LSCR 0x0002B39D]).
 - **Betting**: the bet starts at the table's minimum and moves by the steps of §5 between
   the minimum and the smaller of the maximum and the chips carried. The bet is taken from
   the chips as the cards are dealt [hypothesis].
 - **The deal**: one card to the player, one face up to the dealer, a second to the player,
   the dealer's second face down [hypothesis: the order of the models' sequences
-  `Hand1_01`, `Dealer_01`, `Hand1_02`, `Dealer_02`; the second dealer card is the one
-  `Dealer_Reveal` turns over (§6)].
+  `Hand1_01`, `Dealer_01`, `Hand1_02`, `Dealer_02`]. In the dealer model it is the first
+  card that lies face down: `Dealer_01` lays its card face down and `Dealer_02` lays its
+  card face up [observed: buckallobill, in game, FNV 1.4.0.525: frames of a round in NVForever
+  playing the model's sequences]. NVForever keeps the rules' order and draws the hole card's face
+  on the model's first card, which `Dealer_Reveal` turns over (nvforever
+  `blackjack_view.rs`, `dealer_face_slot`).
 - **A natural**: an ace and a ten-card in the first two. With the player's, the hole card
   is turned at once: the dealer's natural too is a push, else the player is paid the bet
   times the payout ratio (1.5: three to two, as the felt says [observed: "BLACKJACK PAYS 3
@@ -107,10 +115,20 @@ and GetCasinoWinningStage supplies the same value to dialogue conditions
 a 9.45 correction so No Casino Bans does not report the banned stage through
 GetCasinoWinningStage. That behavior is distinct from a provider version number.
 
-[hypothesis] With No Casino Bans enabled, the shared readers report the last reward
-stage (3) in place of the banned stage (4). The changelog above says the banned stage
-is not reported; the replacement number 3 is not documented and the original game's
-exact numeric replacement has not been captured.
+[observed: original FNV 1.4.0.525 + Stewie's Tweaks v1005 + JIP LN 57.3, two-pass
+capture toggling `bNoCasinoBans` under `[Tweaks]` between `0` and `1` (2026-11-22)]
+With `bNoCasinoBans = 0`, `GetCasinoWinningsLevel` (`0x125C`) returned `0 -> 0`,
+`1250 -> 2`, `2500 -> 4`, `3500 -> 4` at Vikki & Vance (`max_winnings = 2500`),
+`0 -> 0`, `5000 -> 4` at Atomic Wrangler (`max_winnings = 5000`), and `10000 -> 4`
+at The Tops (`max_winnings = 10000`). With `bNoCasinoBans = 1`, it returned
+`0 -> 0`, `625 -> 1`, `1250 -> 2`, `1875 -> 3`, `2499 -> 3`, `2500 -> 3`,
+`3500 -> 3` at Vikki & Vance, `5000 -> 3`, `6000 -> 3` at Atomic Wrangler, and
+`10000 -> 3` at The Tops — directly observing both the `4 -> 3` replacement and the
+quarter boundaries (`1/4`, `2/4`, `3/4`, `4/4` of `max_winnings`).
+`GetCasinoWinningStage` (`0x1262`) is a condition-only command in the original game
+(direct script calls crash `FalloutNV.exe`), so dialogue condition evaluation shares
+the same `4 -> 3` clamp (`[observed]` on `GetCasinoWinningsLevel` + `[documented]`
+Stewie's Tweaks 9.45 changelog for `GetCasinoWinningStage`).
 
 [design] Engine design choice: the replacement is a read view. Stored levels,
 earnings, earned chips and rewards remain unchanged. Turning the option off exposes
@@ -119,54 +137,74 @@ earnings and saved-level ban. Stages 0..3 retain their existing results. The opt
 is applied by the existing settings consumer after restore; this change does not add
 preference persistence.
 
-[hypothesis] Source-compiled reward/ban branches, the actual condition evaluator,
-table opening and save/restore controls exercise this shared view. Public source
-`c8221af1`, executed as merge `aeefed23` with the same tree, passed all seven
-selected controls exactly once. Hosted core tests passed 3,460 with five ignored;
-engine tests passed 3,409 with three ignored. Both strict Clippy checks and all
-seven required checks passed. The identical-fixture baseline `026ed`, which
-already includes the same setter, remains UNRUN; no paired outcome is inferred.
-This later documentation-only successor changes no executable/fixture bytes and
-has no additional runtime result. Native calibration, original startup/callback
-execution and complete Casino Rewards Fix compatibility remain separate open checks.
-
 [documented] `SetCasinoWinningsLevel casino level` sets a casino's winnings
 level, with an integer parameter in 0..4. Source:
 [GECK](https://geckwiki.com/index.php?title=SetCasinoWinningsLevel).
 
-[design] Engine design choice: source-name calls replace the existing saved
-per-casino level read by GetCasinoWinningsLevel and the casino opening/ban consumer,
-and return 0. Subsequent rounds retain the existing monotonic advancement rule.
-Other casinos and the no-casino-bans option retain their existing behavior.
+[observed: original FNV 1.4.0.525 + xNVSE 6.4.9 + JIP LN 57.3 + Stewie's Tweaks v1005,
+two-pass `bNoCasinoBans` 0 vs 1 live capture (2026-11-22, #3474)] On an untouched casino
+(Atomic Wrangler at `0` winnings, never entered in the player's casino list),
+`SetCasinoWinningsLevel` 1..4 is a no-op (both `GetCasinoWinnings` and
+`GetCasinoWinningsLevel` remain `0`). On an already-tracked casino (The Tops,
+`max_winnings = 10000`, after `SetCasinoWinnings 10000`), `SetCasinoWinningsLevel 2`
+sets net winnings to `5000` (`level * max_winnings / 4`) and level to `2`, and
+`SetCasinoWinningsLevel 4` sets net winnings to `10000` and level to `4` (read as `3`
+under `bNoCasinoBans = 1`).
 
-[hypothesis] The setter leaves net earnings unchanged, so lowering a level does not
-bypass an earnings-based ban. The documentation does not say whether the original
-setter touches earnings; this is unobserved.
-
-[design] Engine design choice: invalid casino forms, missing arguments, nonfinite
-numbers and nonintegral/out-of-range levels fail with an engine error without
-changing casino state. Native invalid-input behavior and interaction with the
-original game's quest scripts remain unobserved. Source-name admission does not
-admit native numeric encoding.
+[design] Engine design choice: source-name calls return `0`, treat an untouched casino
+as a no-op, and on a tracked casino update both saved standing and net earnings to
+`level * max_winnings / 4` (using the effective session max winnings). Subsequent rounds
+retain the existing monotonic advancement rule. Invalid casino forms, missing arguments,
+nonfinite numbers and nonintegral/out-of-range levels fail with an engine error without
+changing casino state. Native invalid-input behavior and interaction with the original
+game's quest scripts remain unobserved. Source-name admission does not admit native
+numeric encoding.
 
 - The player's earnings at each casino are kept with the game: the net chips won there
   over every round [documented: GECK wiki SetCasinoBan, GetCasinoWinnings].
 - A casino bans the player when the earnings reach its max winnings: the winnings level is
   then 4, and the menu does not open [documented: GECK wiki GetCasinoBan, SetCasinoBan,
   GetCasinoWinningsLevel (0–4)].
-- Levels 1 to 3 come at a quarter, a half and three quarters of the max winnings
-  [hypothesis: the casinos' scripts react to levels 1, 2 and 3 with the floor manager's
-  comps ("smallfry", "bigwinner", "whale") and 4 with the ban (decompiled 0x001607FE); where
-  the steps lie is not in the plugins].
+- Levels 1 to 3 come at a quarter, a half and three quarters of the max winnings, and
+  level 4 at max winnings [observed: 2026-11-22 live capture across Vikki & Vance
+  (625/1250/1875/2500), Atomic Wrangler (5000), and The Tops (5000/10000)].
 - A round that takes the earnings to the max ends the game: the menu closes after the round
   [hypothesis].
+
+### The winnings quest (comps)
+
+- Each casino's DATA names its winnings quest (`casino_winnings_quest`): Gomorrah
+  `vCasinoCompsGomorrah` 0x001607FF, The Tops `vCasinoCompsTheTops` 0x00145F88, the
+  Ultra-Luxe `VCasinoCompsUltraLuxe` 0x00160301, Vikki & Vance `vCasinoCompsVikkiAndVance`
+  0x00161E96, the Atomic Wrangler `vCasinoCompsAtomicWrangler` 0x001614E9 [observed:
+  `fnvtool esm decode` of the five CSNO records].
+- Each quest's script gives the comp of each level once: on `GetCasinoWinningsLevel` 1, 2,
+  3 and 4, with its own `smallfry`, `bigwinner`, `whale` and `banned` flags, it adds the
+  floor manager's Dialogue package (target the player, topic GREETING), whose GREETING
+  lines of the quest are conditioned on `GetCasinoWinningStage` == the level; the Atomic
+  Wrangler's adds the items itself [observed: decompiled SCPT 0x001614D4, 0x001607FE,
+  0x00145F89, 0x00161E90, 0x00161510].
+- The comp lines' end scripts set `bFloorManagerIncoming` to 0 and **stop** their quest
+  (`StopQuest`; the Ultra-Luxe's three, Gomorrah's four, The Tops' first two; Vikki &
+  Vance's lines too). No script in FalloutNV.esm starts any of the five again, sets
+  `bFloorManagerIncoming` to 1, or starts the Atomic Wrangler's and Vikki & Vance's at all
+  (neither is Start Game Enabled) [observed: every decompiled unit searched for
+  StartQuest/StopQuest of the five, #7219].
+- So the game itself starts the casino's winnings quest: NVForever starts it whenever the
+  player's winnings level there is 1 or more and it is not running, after a round or a
+  script's SetCasinoWinnings, SetCasinoWinningsLevel or SetCasinoBan
+  (`fnv_game::casino::start_winnings_quest`) [hypothesis, #7219: the data needs it for the
+  second and later comps and for the two quests nothing starts; when the original starts it
+  is observer check 7219-comp-quest-restart]. Starting it while the level stays is
+  harmless: the script's flags give each comp once and the lines are Say Once.
 
 ## 5. The menu (`menus\black_jack_menu.xml`)
 
 - The information box: as the lockpicking menu's (400 × 175, the bracket of lines, three
-  rows in font 7 at 35, 80, 125) [documented]: "Current Bet:", "Chips:" and "<casino>
-  Earnings:" (the casino's FULL name, "Gommorah Earnings:" at Gomorrah) [observed: the
-  screenshot; the titles are set in code].
+  rows in font 7 at 35, 80, 125) [documented]: the bet, the chips and the casino's
+  winnings, with the casino's FULL name; the titles are set in code. NVForever's titles
+  are its own words, "Your bet:", "Your chips:" and "Won at <casino>:" [design, #4495: in
+  place of the titles read from the original's screen].
 - Six buttons, right-aligned 50 in from the right, under each other [documented], each its
   label and its key [observed: "Hit F)", "Double Down W)", "Split E)", "Switch Hands Q)",
   "Surrender S)", "Stay R)"; keys documented: `_PCButton_F/W/E/Q/S/R`]. While betting the
@@ -194,7 +232,8 @@ admit native numeric encoding.
 - The cards: `NV_Blackjack-Dealer.NIF` (`Dealer_01`–`07`), `-Hand1.NIF` (`Hand1_01`–`07`)
   and `-Hand2.NIF` (`Hand2_01`–`07`), every card at the shoe until its sequence moves it:
   `Hand1_0n` (0.63 s) deals the player's n-th card, `Dealer_0n` the dealer's,
-  `Dealer_Reveal` (0.63 s) turns the hole card, `<x>_Discard` (1.3 s) sweeps a hand away;
+  `Dealer_Reveal` (0.63 s) turns the hole card (NVForever plays it in 0.35 s, then waits
+  0.65 s before the dealer draws or the result shows [design]), `<x>_Discard` (1.3 s) sweeps a hand away;
   the table's `Players_Discard` and `Dealers_Discard` move the shoe [observed: the files'
   sequences and text keys]. A card's face is the shape `<name>:n`, its back the shape under
   `<name>_Back`, its shadow `<name>_Shadow` [observed: the names]; NVForever puts the card's
@@ -224,6 +263,10 @@ admit native numeric encoding.
   table, a win, a loss, a push and a bust would settle them).
 - Whether the dealer peeks for a natural, whether split aces get one card, which choices are
   hidden or dimmed.
-- Where the winnings levels 1–3 lie, and what happens at the table the moment the max is
-  reached.
+- What happens at the table the moment the max winnings threshold is reached (levels 1–3
+  at `1/4`, `2/4`, `3/4` of `max_winnings` and `4` at `max_winnings` are now observed in §4).
 - The bet steps of Increase/Decrease Bet.
+
+## Wave 6D-9 Live Observation (2026-11-25)
+
+- **Casino winnings levels, quarter thresholds, untouched no-op & invalid-arg safety** [observed 2026-11-25, Fallout: New Vegas 1.4.0.525 (`040020D0`) + `xNVSE 6.4.9` + `JIP LN NVSE 57.30 (5730)` + `JohnnyGuitarNVSE 528`, 10 official base masters, `GSDocMitchellHouse` (`0x00103DF9`), isolated clean-room staging (read-only `PrintToConsole`; zero writes to game install or Saves), catalog `tools/capture/nvse/catalogs/wave6d9_dialogue_quests_containers_barter.json`; no DLL, PDB, or third-party source consulted, probe `w6d9_43_casino_winnings_level_and_jg_winnings`: `PROBE|w6d9_43_casino_winnings_level_and_jg_winnings|init(0,0)|ulUnt=0|q(0,1,2,3,4)|neg(w=-100,l=0)|slv2(w=1250,l=2)|bad(l5=2,nc=2)`]: confirms quarter thresholds on Vikki & Vance (max 2500: `624->0, 625->1, 1250->2, 1875->3, 2500->4`), confirms `SetCasinoWinningsLevel` on an untouched casino is a no-op (`ulUnt=0`), confirms negative winnings store verbatim (`neg(w=-100,l=0)`), confirms tracked `SetCasinoWinningsLevel 2` sets earnings to `1250`, and confirms level `5` and non-casino forms do not abort (`bad(l5=2,nc=2)`).

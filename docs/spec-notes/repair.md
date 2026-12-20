@@ -1,5 +1,44 @@
 # Spec note: repair
 
+## Android touch presentation (source increment)
+
+[design] Android uses a compact maintenance sheet for player donor repair and
+vendor repair. It is an alternate mobile presentation of the existing sessions,
+not a claim that touch operates the original menu-file widgets. The same sheet
+works when the existing native-file presentation is selected and when its
+hand-built fallback is selected. Existing keyboard, mouse and controller routes
+and the repair formulas in this note remain authoritative.
+
+[design] `touch-maintenance-v1` is a saved Menus switch, on by default on Android
+and off on desktop. Turning it off restores the ordinary maintenance presentation;
+changing it cancels pending sheet actions and retains owned contacts until neutral.
+Invalid presentation metadata is refused before drawing: logical dimensions and
+48-pixel targets must remain finite after UI-scale conversion. Supported normal
+scales are unchanged; fresh valid metadata can rebuild the sheet.
+
+[design] A touch selects a row without consuming anything. A separate confirmation
+shows the selected target, donor and resulting condition, or the vendor's quoted
+condition/caps/skill requirements. Cancel changes neither equipment nor caps.
+Scrolling changes the visible list without choosing a different donor or item.
+Confirmation carries the painted item/unit/quote identity and is checked again
+inside the existing action consumer before any inventory mutation. A changed
+selection, missing item, changed quote, modal, source or input owner rejects that
+old confirmation. Repeated delivery must not consume a second donor or charge
+twice.
+
+[design] The parent Android input coordinator supplies the current full-window UI
+camera, logical viewport and safe insets and remains the sole raw touch reader.
+The sheet never writes hardware button state. Real hardware intent hides/cancels
+the touch sheet; returning touch restores it with an action-free contact. An
+already-consumed controller return restores it without costing an additional tap.
+The touch surface owns its entire panel and closing drain, so its contacts cannot
+also act on the underlying native, hand-built or dialogue surface.
+
+[design] This source increment requires actual App controls for donor consumption,
+vendor charging, refusal, cancellation, late refresh and hardware handoff in both
+presentation configurations. Authored or merely compiled controls do not establish
+runtime or Android device coverage.
+
 Tags as in `nif.md`: `[documented]` cites a page or file, `[observed]` says what was
 looked at, `[hypothesis]` is a reading that nothing has confirmed yet. `[design]` marks
 what is NVForever's own, `[owner]` a rule the owner set.
@@ -97,8 +136,13 @@ screen's height):
 
 **What the screenshots add** [observed]:
 
-- The words: "Repair Services", "Repair Skill  100", "Caps  18", "Repair All (285)  A)",
-  "Done  E)", "CND", "DAM", "+66 %" (the percent sign small), "+3", "Cost: 98 caps".
+- The words: the title; the skill and the caps, each with its figure two spaces after
+  it; Repair All with its total in brackets and its key hint; Done with its hint; the
+  condition and damage cards; the gains ("+66 %", the percent sign small; "+3"); the
+  cost with its figure. NVForever's hand-built page writes the settings the menu files
+  name for the title, skill, caps and buttons (`sRepairServicesTitle`, `sRepairSkill`,
+  `sInventoryCaps`, `sRepairAllItems`, `sDone`), and its own "Cost: N caps" [design,
+  #4495: in place of the words read from the screen].
 - The rows the player can have repaired come first and bright (Minigun, Sturdy Caravan
   Shotgun, Weathered 10mm Pistol, Mercenary's Grenade Rifle at 11, 11, ?, 1 caps), the
   others after them, dim at about two thirds (Straight Razor 32, Varmint Rifle 98, 9mm
@@ -148,7 +192,9 @@ for the settings above.
 **A title wider than its place**: the file's meter stands 85 in, which leaves room for a short
 word, and the label NVForever supplies for `sInventoryCondition` is longer. The meter then
 starts 10 past the title and keeps its right end, so it is shorter than the original's while
-that label is in use; a plugin's shorter setting leaves the file's place [design].
+that label is in use; a plugin's shorter setting leaves the file's place. It gives up at most half its
+width: a title that would leave it less leaves the file's place, as one that leaves none did,
+so the bar is never squeezed to a sliver (#6559) [design].
 
 **What the captures said** [observed: private jobs run07_repair_services and
 run07c_repair_services, 1280x720, read and in their pictures; the second has rows lit]:
@@ -312,7 +358,8 @@ epairmenuPlayer, Repair 17]:
 - A physical repair or mod-menu key is consumed for the rest of its frame, including
   when it closes the list. ITEMS keeps its open-list guards and also checks `KeysTaken`,
   cleared once per frame in Bevy's `First` schedule; the closing Enter/Space (controller
-  A maps to Enter) cannot also toggle equipment. Mouse messages do not mark keys, and
+  A maps to Enter) cannot also toggle equipment. Mouse messages and guarded Android
+  maintenance requests do not mark physical keys, and
   a fresh press on the following frame reaches ITEMS normally [design, #2553:
   `engine/nvf-play/src/pipboy.rs`, `pipboy/repair.rs`, `pipboy/item_mod.rs`,
   `pipboy/items.rs`, `engine/nvf-play/src/pad.rs`]. The tile repair page retains these
@@ -321,7 +368,7 @@ epairmenuPlayer, Repair 17]:
   Regression coverage: `repair_keys_closing_the_list_preserve_worn_state` drives the
   real handlers with Enter, NumpadEnter and Space on synthetic inventories; smoke
   `pipboy-repair-enter` injects real Enter through `NVF_PLAY_TEST_KEYS` [design:
-  `engine/nvf-play/src/pipboy/repair.rs`, `tools/smoke/scenarios.toml`].
+  `engine/nvf-play/src/pipboy/repair.rs`, `tools/smoke/scenarios/`].
 - The hint: "Maintain R)" from 75 % (weapons) or 50 % (apparel), "Repair R)" below;
   dim when R would do nothing. "Mod X)" is drawn under it for weapons with mod slots
   (pipboy.md §5); the mod menu itself is not built.
@@ -334,12 +381,15 @@ epairmenuPlayer, Repair 17]:
   effect, `RepairKitEffect` ("Repairs Current Weapon"), whose script `RepairKitEffectSCRIPT`
   reads the player's GetWeaponHealthPerc, adds 10 points below Repair 25, 15 below 50, 20
   below 75, 25 below 100 and 30 at 100, and sets the weapon in hand to that with
-  SetWeaponHealthPerc (at most 99.83 % [documented: GECK wiki]). Used from the inventory it
-  runs as any aid item. Under the Tweaks tab's Repair Kits in the Repair List
-  (`bUseWeaponRepairKitsInRepairMenu`) the kits carried are parts in any weapon's repair
-  list, after the others, and one raises that weapon by the same rule
-  (`fnv_game::repair::kit_condition`) [design: the kit's script is not run, so a mod's kit
-  that changes the script but keeps the effect repairs by the master's rule].
+  `SetWeaponHealthPerc`. The 99.83% figure comes from the GECK wiki [documented: GECK wiki
+  `SetWeaponHealthPerc`]. The [observed cap](#wave-6d-9-setweaponhealthperc-cap-formula)
+  uses `(h - 1) / h` for base health `h`, giving 99.83% at 600 HP and 99.90% at
+  1,000 HP. Used from the inventory, the kit runs as any aid item. Under the Tweaks tab's
+  Repair Kits in the Repair List (`bUseWeaponRepairKitsInRepairMenu`), the kits carried are
+  parts in any weapon's repair list, after the others. The menu applies the same skill
+  bands with a fixed 99.83% cap on increases (`fnv_game::repair::kit_condition`)
+  [design: the menu uses its own calculation, so a mod's kit that changes the script
+  but keeps the effect still uses the menu calculation].
 
 ### 5.1 The page drawn from its file
 
@@ -419,3 +469,54 @@ it; a long list, the brackets moving with the scroll; the choose text's period (
 **The seam with the ITEMS page**: the page's adapter (`tiles/inventory_menu.rs`, on its own branch)
 leaves ITEMS hand-built while a repair list is open, so that its body draws the list. With both
 switches on, this page takes that place; the two have to be checked together when both land.
+
+### Android presentation with Main's repair preferences
+
+[design] The optional maintenance sheet reads the same repair Session and Part
+records as the ordinary menu. Preview sessions display a disabled preview-only
+confirmation, and kit rows display the shared Session::after gain and kit action.
+A changed preview mode retires the old scroll/confirmation source. The existing
+consumer still owns eligibility, exact unit consumption and inventory refresh.
+Main's workbench/mod-skill requirements remain Open-only predicates for both
+physical and touch confirmation; this merge adds no stricter touch-only policy.
+Any future change to that policy must use a shared all-input effect boundary.
+[qualification] New actual-consumer controls cover preview reopen/stale
+confirmation, one-kit consumption and matching physical/touch Open-only behavior.
+They are source-authored and remain uncompiled/unrun until separately qualified.
+
+
+### Ordinary vendor-menu finger input and typography
+
+[design] With the saved touch maintenance preference On (the Android default),
+vendor repair now uses the ordinary native-file or hand-built menu, with finger
+End taps and vertical list dragging. Dragging changes only that list's browse
+position; it does not select, repair or pay. A tap on another row selects it; a
+tap on the selected row requests the same repair as the existing pointer. The
+original consumer remains responsible for condition, skill, caps, exact unit and
+quote checks, caps transfer, and the Repair All confirmation tweak. Done follows
+the same original close path. The alternate vendor sheet is not prepared by the
+new ordinary-menu route. Off retains ordinary physical controls.
+
+[design] When the optional Repair All confirmation is required, idle frames keep
+the pending question. A deliberate selection, single repair or close retains its
+existing cancellation behavior; another Repair All confirms through the original
+cost and inventory consumer. This applies to physical and touch input alike.
+
+Repair menu size changes font metrics/wrapping and measured rows in the existing
+clipped viewport, with a 51-unit minimum hand-built row and larger explicit XML
+row heights preserved. Paint, current native hit data and End admission use the
+same size. Changed effective settings retire pending finger input; equivalent
+values preserve it. Late script, creator, loading, device, geometry or source
+changes refuse a proposal before the original effect.
+
+This scope is vendor RepairServices. Pip-Boy item donor repair and weapon-mod
+selection retain their existing touch presentation and saved On/Off behavior;
+normal-menu conversion of those paths is separate work. At source `62e54d8`,
+R40 executed the thirteen ordinary service controls: nine passed and four failed.
+The failures cover confirmation, target publication and physical row geometry;
+they are retained as the correction baseline. The correction's owning input and
+geometry checks do not establish a phone outcome.
+
+## Wave 6D-9 `SetWeaponHealthPerc` cap formula
+
+- **`SetWeaponHealthPerc 100` caps at `(base_health - 1) / base_health`** [observed: 2026-11-25, Fallout: New Vegas 1.4.0.525 (040020D0) + xNVSE 6.4.9 + JIP LN NVSE 57.30 (5730), 10 official base masters, GSDocMitchellHouse (0x00103DF9), isolated clean-room staging (read-only PrintToConsole; zero writes to game install or Saves), committed catalog `tools/capture/nvse/catalogs/wave6d9_dialogue_quests_containers_barter.json`, `w6d9_41_weapon_health_perc_set_mod_and_unarmed_cap`: `PROBE|w6d9_41_weapon_health_perc_set_mod_and_unarmed_cap|unarm=100.00|eq50=50.00|s100=98.75|s50=50.00|m+25=75.00|mLo=100.00|mHi=100.00` and `w6d9p2_41_weapon_health_cap_formula`: `PROBE|w6d9p2_41_weapon_health_cap_formula|cap(80=98.75,200=99.50,600=99.83,1000=99.90)|mod(-40=10.00,-60=100.00)`; no DLL, PDB, or third-party source consulted]: rather than a fixed `99.83%` constant (which was only `599/600` on a 600-HP weapon), `SetWeaponHealthPerc 100` caps at 1 HP below the weapon's base health (`79/80 = 98.75%`, `199/200 = 99.50%`, `599/600 = 99.83%`, `999/1000 = 99.90%`). `[design]`: when base health is missing or `<= 1`, NVForever keeps `0.9983` as a fallback cap.

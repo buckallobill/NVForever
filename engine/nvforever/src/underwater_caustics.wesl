@@ -10,6 +10,9 @@ struct Caustics {
     water: vec4<f32>,
     fog: vec4<f32>,
     wet: vec4<u32>,
+    // xy: the NDC shift of this frame's jitter (underwater_caustics.rs `jitter_ndc`), zero
+    // without jitter.
+    jitter: vec4<f32>,
 }
 @if(MULTISAMPLED) @group(0) @binding(0) var depth: texture_depth_multisampled_2d;
 @if(!MULTISAMPLED) @group(0) @binding(0) var depth: texture_depth_2d;
@@ -34,7 +37,10 @@ fn caustic_factor(pixel: vec2<i32>, viewport_uv: vec2<f32>) -> f32 {
     // The sky dome can have nonzero depth. Keep it and distant fog unmodified.
     if distance > 4096.0 { return 1.0; }
     if any(viewport_uv < vec2(0.0)) || any(viewport_uv > vec2(1.0)) { return 1.0; }
-    let ndc = viewport_uv * vec2(2.0, -2.0) + vec2(-1.0, 1.0);
+    // The depth was drawn with the jittered projection: the texel shows the point the
+    // unjittered one (the scales below) puts at its NDC plus the jitter's shift. Without it
+    // the receivers move by up to half a render pixel each frame and the pattern swims.
+    let ndc = viewport_uv * vec2(2.0, -2.0) + vec2(-1.0, 1.0) + caustics.jitter.xy;
     let view = vec3(ndc * distance / caustics.projection.xy, -distance);
     let receiver = (caustics.world_from_view * vec4(view, 1.0)).xyz;
     // Match bevy_pbr::pbr_functions::apply_fog: radial world-space distance,

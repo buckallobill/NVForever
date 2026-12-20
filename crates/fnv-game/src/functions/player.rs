@@ -6,12 +6,22 @@ use fnv_script::vm::Value;
 use fnv_sim::FormId;
 
 pub fn reward_xp(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
+    // Muted while co-op replays claimed stages: given live already, or a scene for a
+    // player who wasn't there (`crate::coop_joint`) [design].
+    if g.coop_replaying {
+        return none();
+    }
     let n = a.num(0)?.trunc();
     // The revision's XP given back: the experience was never taken (`crate::revision`).
     if crate::revision::keeps(ctx, FormId::PLAYER_REF, || format!("the experience ({n} XP not given again)")) {
         return none();
     }
     crate::experience::award(g, crate::experience::Source::Script, n);
+    // For co-op guests: part of a completed quest's reward, or script XP of its own
+    // (`crate::coop_rewards`). A challenge's reward is the host's own.
+    if !matches!(ctx.inst, Some(crate::game::InstKey::Challenge { .. })) {
+        g.coop_rewards.gain(g.frame, n, 0);
+    }
     none()
 }
 
@@ -35,30 +45,61 @@ pub fn has_perk(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
     if a.num_or(1, 0.0) != 0.0 {
         return yes(g.player.teammate_perks.contains(&perk));
     }
+    // A co-op host's perk-trigger script run on another player's behalf: that player's
+    // character's perks (`crate::coop`, the trigger notes). Random encounters stay the
+    // host's.
+    if let Some(p) = g.coop_acting.filter(|p| g.is_coop_actor(*p)) {
+        return yes(g.coop_has_perk(p, perk));
+    }
     yes(g.player.perks.contains_key(&perk))
 }
 
+/// AddPerk gives one rank more, up to the perk's last, and returns the rank the target
+/// holds after the call (at its last rank already: that rank; a perk not given: the rank
+/// held, 0 when none) [hypothesis: from the scripts' use, #9168: the challenge reward
+/// scripts (FalloutNV.esm SCPT 0x0015EABB and ten more) store AddPerk's result and pass
+/// it to the ShowMessage that names the rank; the GECK wiki names no return
+/// value; the original's message not yet read: observer check 9168].
 pub fn add_perk(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
     let r = ctx.subject_or_player();
     let perk = a.form(0)?;
     if r != FormId::PLAYER_REF {
         let max = g.data.perks.get(&perk).map_or(1, |p| p.ranks.max(1));
         let rank = g.extra.entry(r).or_default().perks.entry(perk).or_default();
-        *rank = rank.saturating_add(1).min(max);
-        tracing::info!("perks: {} gains {} (rank {rank})", g.data.name(r), g.data.name(perk));
-        return none();
-    }
-    if a.num_or(1, 0.0) != 0.0 {
-        g.player.teammate_perks.insert(perk);
-    } else {
-        let before = g.player.perks.get(&perk).copied().unwrap_or(0);
-        crate::perks::gain_rank(g, perk);
-        let after = g.player.perks.get(&perk).copied().unwrap_or(0);
-        if after != before {
-            g.perk_event(perk, true, before, after);
+        if *rank < max {
+            *rank += 1;
+            tracing::info!("perks: {} gains {} (rank {rank})", g.data.name(r), g.data.name(perk));
         }
+        return rank_value(*rank);
     }
-    none()
+    // A companion perk (a personal quest's) is the host's alone [design]: a co-op guest's game never
+    // gives it, nor its own world replaying what it claimed as a guest (`crate::coop_uniques`).
+    let teammates = a.num_or(1, 0.0) != 0.0;
+    if !teammates && (g.coop_guest || g.coop_replaying) && g.coop_uniques().is_companion_perk(perk) {
+        tracing::info!("co-op: {} is a companion perk, the host's alone: not given to this guest", g.data.name(perk));
+        return rank_value(g.player.perks.get(&perk).copied().unwrap_or(0));
+    }
+    if teammates {
+        g.player.teammate_perks.insert(perk);
+        // The teammate perks have no ranks: held is rank 1 [hypothesis].
+        return rank_value(1);
+    }
+    let before = g.player.perks.get(&perk).copied().unwrap_or(0);
+    crate::perks::gain_rank(g, perk);
+    let after = g.player.perks.get(&perk).copied().unwrap_or(0);
+    if after != before {
+        if g.story_counts(ctx) {
+            g.coop_story.record_perk(perk, before);
+            tracing::info!("co-op story: {} gave the player perk {}", ctx.unit, g.data.name(perk));
+        }
+        g.perk_event(perk, true, before, after);
+    }
+    rank_value(after)
+}
+
+/// A perk's rank as a script value.
+fn rank_value(rank: u8) -> Result<Value, String> {
+    Ok(Value::Num(rank.into()))
 }
 
 pub fn remove_perk(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
@@ -78,7 +119,12 @@ pub fn remove_perk(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
     }
     if a.num_or(1, 0.0) != 0.0 {
         g.player.teammate_perks.remove(&perk);
-    } else if g.player.perks.remove(&perk).is_some() {
+    } else if let Some(before) = g.player.perks.remove(&perk) {
+        g.player.perk_order.retain(|&p| p != perk);
+        if g.story_counts(ctx) {
+            g.coop_story.record_perk(perk, before);
+            tracing::info!("co-op story: {} took perk {} from the player", ctx.unit, g.data.name(perk));
+        }
         g.perk_event(perk, false, 0, 0);
     }
     none()
@@ -131,12 +177,17 @@ pub fn set_player_tag_skill(g: &mut Game, _ctx: &Ctx, a: &Args) -> Result<Value,
 }
 
 pub fn add_achievement(g: &mut Game, _ctx: &Ctx, a: &Args) -> Result<Value, String> {
+    // Muted while co-op replays claimed stages: given live already, or a scene for a
+    // player who wasn't there (`crate::coop_joint`) [design].
+    if g.coop_replaying {
+        return none();
+    }
     g.player.achievements.insert(a.int(0)?);
     none()
 }
 
 /// The seven control groups: movement, Pip-Boy, fighting, POV, looking, rollover text,
-/// sneaking. With no parameters `DisablePlayerControls` disables the first four and
+/// sneaking. With no parameters `DisablePlayerControls` disables the first three and
 /// `EnablePlayerControls` enables all seven [documented: GECK wiki pages of both].
 /// A parameter left out of a short list takes `missing` (docs/spec-notes/controls.md §5.2).
 fn controls(a: &Args, default: [bool; 7], missing: bool) -> [bool; 7] {
@@ -151,15 +202,30 @@ fn controls(a: &Args, default: [bool; 7], missing: bool) -> [bool; 7] {
 }
 
 pub fn disable_player_controls(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
-    // A left-out parameter is 0: the group is left as it is [hypothesis; §5.2 has a
-    // capture that does not fit any simple rule].
-    let which = controls(a, [true, true, true, true, false, false, false], false);
-    for (d, w) in g.player.controls_disabled.iter_mut().zip(which) {
-        *d |= w;
+    // Omitted arguments in both 0-arg and short-arg calls take per-slot default
+    // [movement, Pip-Boy, fighting] = 1, [POV, looking, rollover, sneaking] = 0
+    // [observed: w6d13_13_disable_enable_player_controls_short_arg_matrix,
+    // d0=1110000|d11=1110000].
+    const DEFAULT: [bool; 7] = [true, true, true, false, false, false, false];
+    let mut which = DEFAULT;
+    for (i, o) in which.iter_mut().enumerate() {
+        if i < a.len() {
+            *o = a.num_or(i, 0.0) != 0.0;
+        }
     }
+    // A co-op guest runs no world scripts but what it sets off itself (a door's
+    // OnActivate): their locks would never be taken off here, where the script that does
+    // so runs only in the host's world. A guest is held only by the host's scenes
+    // (`Game::coop_host_locks`) [design].
+    if g.coop_guest {
+        tracing::info!("co-op: {} would disable this guest's controls {which:?}: not here (only the host's scenes hold a guest)", ctx.unit);
+        return none();
+    }
+    let story = g.is_story_caller(ctx);
     // Who holds the controls, for the players' reports (#3044).
     if which.iter().any(|w| *w) {
-        g.player.controls_disabled_by = Some(crate::game::ControlsCaller { unit: ctx.unit.to_string(), quest: ctx.quest, reference: ctx.on.or(ctx.self_ref) });
+        let caller = crate::game::ControlsCaller { unit: ctx.unit.to_string(), quest: ctx.quest, reference: ctx.on.or(ctx.self_ref) };
+        g.player.disable_control_groups(&mut g.story_locked, caller, which, story);
     }
     none()
 }
@@ -172,14 +238,7 @@ pub fn enable_player_controls(g: &mut Game, _ctx: &Ctx, a: &Args) -> Result<Valu
     // the opening turned it off; read with a left-out 0 the player could never sneak
     // again. controls.md §5.2].
     let which = controls(a, [true; 7], true);
-    for (d, w) in g.player.controls_disabled.iter_mut().zip(which) {
-        if w {
-            *d = false;
-        }
-    }
-    if !g.player.controls_disabled.iter().any(|d| *d) {
-        g.player.controls_disabled_by = None;
-    }
+    g.player.enable_control_groups(&mut g.story_locked, &which);
     none()
 }
 
@@ -256,8 +315,14 @@ pub fn set_hardcore(g: &mut Game, _ctx: &Ctx, a: &Args) -> Result<Value, String>
 pub fn show_map(g: &mut Game, _ctx: &Ctx, a: &Args) -> Result<Value, String> {
     let m = a.form(0)?;
     g.player.map_markers.insert(m);
+    if g.marker_flag_override(m, crate::nvse_lu2::MARKER_VISIBLE) == Some(false) {
+        g.clear_marker_flag_override(m, crate::nvse_lu2::MARKER_VISIBLE);
+    }
     if a.num_or(1, 0.0) != 0.0 {
         g.player.travel_markers.insert(m);
+        if g.marker_flag_override(m, crate::nvse_lu2::MARKER_TRAVEL) == Some(false) {
+            g.clear_marker_flag_override(m, crate::nvse_lu2::MARKER_TRAVEL);
+        }
     }
     none()
 }
@@ -279,19 +344,34 @@ impl Game<'_> {
 
 /// `marker.GetMapMarkerVisible`: 0 not on the map, 1 on it without fast travel, 2 on it
 /// and a fast-travel target [documented: GECK wiki GetMapMarkerVisible, "Marker State"].
-/// A marker the player found reads 2 [observed: the Goodsprings marker in the save
-/// nvftest, capture `fa_batch1_queries`]; ShowMap's canTravel and ShowAllMapMarkers'
-/// travel flag give 2 to the others. The marker's Hidden flag is not read here: a marker
-/// counts as not hidden [engineering choice: the game crate has no marker data; the
-/// Pip-Boy map reads it]; markers authored Visible are not known here either (0 until
-/// found or shown).
+/// Before discovery, authored `FNAM` flags read 0 (`0`), 1 (`1` Visible), 2 (`3`
+/// Visible | Can Travel To, e.g. Honest Hearts' Southern Passage), and 0 (`2` Can Travel
+/// To alone); `ShowMap 0` gives 1 (and leaves a marker already at 2 at 2), `ShowMap 1`
+/// and player discovery give 2 (and set `GetMapMarkerTravel` to 1); `SetMapMarkerVisible`
+/// sets/clears only bit 0, `SetMapMarkerTravel 1` alone keeps 0 while setting travel,
+/// `SetMapMarkerTravel 0` drops 2 to 1, and `SetMapMarkerHidden 1` does not zero it
+/// [observed: observer check 252 (#3468, `o31_mapmarker_visible` control + probe plugin)
+/// and the 2026-11-22 live map-marker probe documented in `docs/spec-notes/ext-lutana.md` §9].
 pub fn get_map_marker_visible(g: &mut Game, ctx: &Ctx, _a: &Args) -> Result<Value, String> {
     let r = ctx.subject()?;
+    let flags = g.marker_flags(r);
+    let hidden = flags.is_some_and(|f| f & crate::nvse_lu2::MARKER_HIDDEN != 0);
+    let visible_flag = flags.is_some_and(|f| f & crate::nvse_lu2::MARKER_VISIBLE != 0);
+    let script_visible = g.marker_flag_override(r, crate::nvse_lu2::MARKER_VISIBLE);
     let found = g.player.found_markers.contains(&r);
-    if !(found || g.map_marker_shown(r, false)) {
+    let shown = g.map_marker_shown(r, hidden);
+    let visible = match script_visible {
+        Some(false) => shown,
+        _ => found || shown || visible_flag,
+    };
+    if !visible {
         return Ok(Value::Num(0.0));
     }
-    let travel = found || g.player.travel_markers.contains(&r) || g.player.all_markers.is_some_and(|a| a.shown && a.travel);
+    let travel = if flags.is_some() {
+        g.marker_travel(r)
+    } else {
+        found || (shown && (g.player.travel_markers.contains(&r) || g.player.all_markers.is_some_and(|a| a.shown && a.travel)))
+    };
     Ok(Value::Num(if travel { 2.0 } else { 1.0 }))
 }
 
@@ -386,6 +466,21 @@ pub fn unlock_challenge(g: &mut Game, _ctx: &Ctx, a: &Args) -> Result<Value, Str
     none()
 }
 
+/// The challenge's active lock state [hypothesis]. The GECK references describe the
+/// start-disabled flag and the command that enables progression.
+/// https://geckwiki.com/index.php?title=ChallengeLocked
+/// https://geckwiki.com/index.php?title=UnlockChallenge
+pub(super) fn challenge_locked(g: &mut Game, _ctx: &Ctx, a: &Args) -> Result<Value, String> {
+    let locked = a.opt_form(0).is_some_and(|id| {
+        g.data.challenges.get(&id).is_some_and(|flags| flags & crate::challenges::START_DISABLED != 0)
+            && !g.player.challenges.get(&id).is_some_and(|state| state.unlocked)
+    });
+    yes(locked)
+}
+
+#[cfg(test)]
+mod challenge_locked_tests;
+
 /// 1 once the challenge was completed (a recurring one at least once) [documented:
 /// catalogue summary]. Completion is reported by the challenge system (Layer 6) or a
 /// runner input.
@@ -433,9 +528,9 @@ pub fn set_pc_can_use_power_armor(g: &mut Game, _ctx: &Ctx, a: &Args) -> Result<
 }
 
 /// The message the player gets on trying to wear power armour without the training: the
-/// masters' `PowerArmorMessage` ("You lack the specialized training needed to move in
-/// Power Armor.", a message box) [observed: MESG 00058FEF, the one message of the
-/// masters with that text; hypothesis: that the engine shows it on the refusal, as the
+/// masters' `PowerArmorMessage` (a message box saying the player lacks the training to
+/// move in power armour) [observed: MESG 00058FEF, the one message of the masters that
+/// says so; hypothesis: that the engine shows it on the refusal, as the
 /// box flag says it is a box]. It waits for the open menu (the Pip-Boy) to close, as any
 /// message box shown under a menu (`Game::show_box`). Returns the message, `None` when
 /// the load order has none.

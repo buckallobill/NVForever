@@ -29,7 +29,7 @@ Observed:
   gives "This blip! has a blip! as a blip!" [observed: regex.search, regex.search0,
   regex.replace]. A `\b` inside a script string reaches the regex as written: the script
   compiler does not treat it as an escape.
-- `ValidateRegex "["` gives 5 [observed: regex.validate], as documented.
+- `ValidateRegex "["` gives 5 [observed: regex.validate], as documented; extended error-code sweep: valid `^[a-z]+$` returns `0` (out-var empty), `[abc` returns `5`, `(abc` returns `6`, `a{3,1}` and `a{x}` return `8` (`bad brace`), `[z-a]` returns `9`, `*abc` returns `11`, and `\x` returns `3`, with the out-var error text populated on every non-zero error [observed: 2026-11-25, `GSDocMitchellHouse` (`0x00103DF9`), Fallout: New Vegas 1.4.0.525 + xNVSE 6.4.9, 10 official base masters, read-only `PrintToConsole` probe `w6d11_31_validateregex_error_codes_and_outvar` (`tools/capture/nvse/catalogs/wave6d11_lists_arrays_strings_aux_math.json`): `ok=0:0|brk=5:70|par=6:70|brc=8:90|rng=9:111|rep=11:89|esc=3:103|bx=8:90`; no DLL or source consulted]. NVForever unwraps `fancy-regex`'s error chain so `a{3,1}` maps to `8` and `[z-a]` maps to `9`; `a{x}` still returns `0` under `fancy-regex`'s literal-`{` fallback (deferred follow-up if strict ECMAScript brace rejection is wanted).
 - The target must be a string_var. A literal string there does not compile; use
   `(sv_Construct "…")` or a string_var variable [observed: jip_rx_trial, see
   xnvse-capture.md §5].
@@ -40,8 +40,15 @@ statement fails, the script goes on), the same decision as for Sv_Replace with a
 old text.
 
 **Dialect.** The wiki does not name it. ValidateRegex's error names are the error kinds
-of the C++ standard library's regex [hypothesis: the dialect is that library's default,
-ECMAScript]. Behaviour to keep: whole-string match for RegexMatch, `\b`, groups,
+of the C++ standard library's regex (`std::regex` ECMAScript dialect: `\d+`, lookahead
+`(?=...)`, lazy quantifier `+?`, backreference `\1`, and `ValidateRegex "[unclosed"`
+returning `5`) [observed: Fallout: New Vegas 1.4.0.525 + xNVSE 6.4.9 + JIP LN 57.30,
+2026-11-24, `GSDocMitchellHouse` (`0x00103DF9`), 10 official base masters, read-only
+`PrintToConsole` probe `w4c_b1_24_jip_regex`
+(`tools/capture/nvse/catalogs/wave4c_extenders.json`, #3679, testing `sv_RegexMatch`,
+`sv_RegexReplace`, `sv_RegexSearch`, and `ValidateRegex`):
+`PROBE|w4c_b1_24_jip_regex|dig=1,look=1,lazy=1,back=1,rep=[item X cost X],srchN=3(s0=[1]),valBad=5`;
+no DLL or source consulted]. Behaviour to keep: whole-string match for RegexMatch, `\b`, groups,
 `[^ ]`, `.*`. A Rust implementation needs back-references (ECMAScript has them), which
 the `regex` crate lacks. Candidate: `fancy-regex` (dependencies.md), anchored with
 `^(?:…)$` for RegexMatch. Owner review is not needed: the observed cases decide it.
@@ -50,7 +57,7 @@ the `regex` crate lacks. Candidate: `fancy-regex` (dependencies.md), anchored wi
 
 | Function | Origin | Behaviour | Observed |
 |---|---|---|---|
-| RefToString | JIP | a load-order-independent key for a form: `<plugin file>:<form ID without the mod index, hex, no leading zeros>`. Called on a reference it describes the reference; given a reference as an argument it describes the **base form** [documented: RefToString] | Doc Mitchell's base form = "FalloutNV.esm:104C0C" (as the wiki's example); the player reference = "FalloutNV.esm:14" [observed: reftostring.base, reftostring.player] |
+| RefToString | JIP | a load-order-independent key for a form: `<plugin file>:<form ID without the mod index, hex, no leading zeros>`. Called on a reference it describes the reference; given a reference as an argument it describes the **base form** [documented: RefToString] | Doc Mitchell's base form = "FalloutNV.esm:104C0C" (as the wiki's example); the player reference = "FalloutNV.esm:14" [observed: reftostring.base, reftostring.player]; `rDocR.RefToString` returns `"FalloutNV.esm:104C0F"` while `RefToString rDocR` returns base `"FalloutNV.esm:104C0C"`, DeadMoney `"DeadMoney.esm:13F71"`, null `""` [observed: 2026-11-25, `GSDocMitchellHouse` (`0x00103DF9`), Fallout: New Vegas 1.4.0.525 + xNVSE 6.4.9 + JIP LN NVSE 57.30 (5730), 10 official base masters, read-only `PrintToConsole` probe `w6d11_09_formid_strings_reftostring_stringtoref` (`tools/capture/nvse/catalogs/wave6d11_lists_arrays_strings_aux_math.json`): `rts(on=[FalloutNV.esm:104C0F],arg=[FalloutNV.esm:104C0C],dm=[DeadMoney.esm:13F71],nul=[])`; no DLL or source consulted] |
 | StringToRef | JIP | the form back from RefToString's text, or from GetFormIDString's eight hex digits [documented: StringToRef] | "FalloutNV.esm:104C0C" → 00104C0C [observed: stringtoref.modkey]; "00000014" → the player [observed: jip-getters/stringtoref.player] |
 
 The upper-case hex and the dropped leading zeros come from the observed keys.
@@ -82,7 +89,18 @@ SetActorFullNameAlt) also changes the base form, and the change is **permanent a
 in the save**, unlike SetName and LNSetName [documented: SetFullNameAlt]. SetRefName
 names one reference (read back by LNGetName). SetFormDescription, SetObjectiveText,
 SetBodyPartName, SetMapMarkerName, SetStringSetting, SetLoadScreenTexture and
-SetProjectileMuzzleFlash replace the field the matching getter reads. The texts of
+SetProjectileMuzzleFlash replace the field the matching getter reads; `SetMapMarkerName`
+(`Game::map_marker_name_override`) also reaches the Pip-Boy World and Local Maps,
+discovery notices, and HUD marker names, and `SetMapMarkerRep`
+(`Game::map_marker_reputation_override`) reaches the World Map reputation line
+[design]; passing a valid `REPU` sets it, omitting the argument clears it, and passing
+`0` or a non-`REPU` form (`ALCH` Stimpak) is a no-op that preserves the prior reputation
+[observed: Fallout: New Vegas 1.4.0.525 (040020D0) + xNVSE 6.4.9 + JIP LN NVSE 57.30
+(5730), 2026-11-25, `GSDocMitchellHouse` (`0x00103DF9`), 10 official base masters,
+read-only console probe `w6d10_37_mapmarker_name_type_oob_and_reputation`
+(`tools/capture/nvse/catalogs/wave6d10_world_weather_water_map.json`):
+`PROBE|w6d10_37_mapmarker_name_type_oob_and_reputation|nm([Goodsprings]->[W6D10 Town],docLen=0)|ty(3,14=14,20=14,-1=14)|rep(0=00104C22,nov=1,badEqNov=1,nullZ=0,omitZ=1)`;
+zero DLL, PDB, or third-party source consulted]. The texts of
 SetFormDescription and SetObjectiveText are formatted strings (up to 20 values)
 [documented: their pages]. Whether the others last past a reload is not documented
 [hypothesis: no, like base-game form changes without a save record]. Probing this needs

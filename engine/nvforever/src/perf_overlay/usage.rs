@@ -19,7 +19,8 @@
 //! counters; the game's processor time and its working set are separate requests too, so
 //! the RAM row alone reads no processor time and the CPU row alone no memory counters.
 //! [design, #2249] On Linux, `/proc`, NVML, amdgpu sysfs and DRM client stats supply
-//! these parts (`linux`); unavailable readings stay `None` for the UI to explain.
+//! these parts (`linux`). Android uses procfs, a process CPU clock and readable mobile
+//! GPU counters (`android`, #5128). Unavailable readings stay `None` for the UI to explain.
 //!
 //! Each showing has a generation ([`Shared::show`] bumps it). The sampler tags what it
 //! publishes with the generation it collected under, and the game takes only what was
@@ -123,7 +124,7 @@ impl Shared {
         self.want.store(bit(cpu, WANT_CPU) | bit(gpu, WANT_GPU) | bit(process_cpu, WANT_PROCESS_CPU) | bit(ram, WANT_RAM), Ordering::Relaxed);
     }
 
-    #[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
+    #[cfg_attr(not(any(windows, target_os = "linux", target_os = "macos", target_os = "android")), allow(dead_code))]
     fn wants(&self, part: u8) -> bool {
         self.want.load(Ordering::Relaxed) & part != 0
     }
@@ -149,7 +150,7 @@ impl Shared {
 
     /// Store a collection made under `generation`, tagged with it (the sampler thread's,
     /// Windows' or Linux's, and in the tests on any other target).
-    #[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
+    #[cfg_attr(not(any(windows, target_os = "linux", target_os = "macos", target_os = "android")), allow(dead_code))]
     fn publish(&self, generation: u32, u: Usage) {
         let percent = |v: Option<f32>| v.map_or(NONE, |p| (p.clamp(0.0, 100.0) * 10.0).round() as u32);
         self.cpu.store(percent(u.cpu), Ordering::Relaxed);
@@ -161,10 +162,11 @@ impl Shared {
     }
 }
 
-/// Where the sampler's readings come from: Windows' counters (`windows::Counters`) or
-/// Linux's `/proc` and sysfs readers (`linux::Counters`), both on the sampler thread, and
-/// a stand-in in the tests.
-#[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
+/// Where the sampler's readings come from: Windows' counters (`windows::Counters`),
+/// Linux's `/proc` and sysfs readers (`linux::Counters`), macOS's Mach/IOKit readers
+/// (`macos::Counters`), or Android's procfs and GPU counter readers (`android::Counters`),
+/// and a stand-in in the tests.
+#[cfg_attr(not(any(windows, target_os = "linux", target_os = "macos", target_os = "android")), allow(dead_code))]
 pub trait Source {
     /// Collect the machine's CPU counter and read it: a rate, so none until the second
     /// collection since it was last forgotten.
@@ -187,7 +189,7 @@ pub trait Source {
 
 /// The sampler's own state between collections: the generation it last collected under
 /// and the game's processor time at its last collection (seconds, and when).
-#[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
+#[cfg_attr(not(any(windows, target_os = "linux", target_os = "macos", target_os = "android")), allow(dead_code))]
 #[derive(Default)]
 pub struct Baselines {
     generation: Option<u32>,
@@ -198,7 +200,7 @@ pub struct Baselines {
 /// them under the generation they were collected for; a new generation (a new showing,
 /// even one that began and ended between two turns) starts every rate afresh. False: the
 /// overlay is hidden, nothing was collected.
-#[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
+#[cfg_attr(not(any(windows, target_os = "linux", target_os = "macos", target_os = "android")), allow(dead_code))]
 pub fn step(shared: &Shared, b: &mut Baselines, src: &mut impl Source) -> bool {
     if !shared.is_on() {
         src.forget(true, true);
@@ -242,6 +244,36 @@ pub fn step(shared: &Shared, b: &mut Baselines, src: &mut impl Source) -> bool {
     true
 }
 
+#[cfg(any(target_os = "android", test))]
+mod android;
+
+#[cfg(any(target_os = "linux", target_os = "android", test))]
+fn cpu_percent((was_busy, was_total): (u64, u64), (busy, total): (u64, u64)) -> Option<f32> {
+    let (dbusy, dtotal) = (busy.saturating_sub(was_busy), total.saturating_sub(was_total));
+    (dtotal > 0).then(|| (100.0 * dbusy as f32 / dtotal as f32).clamp(0.0, 100.0))
+}
+
+#[cfg(any(target_os = "linux", target_os = "android", test))]
+/// The machine's busy and total ticks from `/proc/stat`'s `cpu` line: idle and iowait
+/// are not busy, everything else is [documented: proc(5)]. The guest figures are
+/// already in user and nice, so the first eight numbers are the whole line
+/// [documented: kernel/sched/cputime.c, `account_guest_time` adds guest time to
+/// `CPUTIME_USER` or `CPUTIME_NICE` as well as to `CPUTIME_GUEST`].
+fn cpu_ticks(stat: &str) -> Option<(u64, u64)> {
+    let line = stat.lines().find(|l| l.starts_with("cpu "))?;
+    let mut fields = line.split_whitespace();
+    if fields.next()? != "cpu" {
+        return None;
+    }
+    let v: Vec<u64> = fields.take(8).map(|f| f.parse().ok()).collect::<Option<_>>()?;
+    if v.len() < 8 {
+        return None;
+    }
+    let total: u64 = v.iter().sum();
+    let idle = v[3] + v[4];
+    Some((total.saturating_sub(idle), total))
+}
+
 /// Starts the sampler thread (none where the parts are not read) and returns what it fills
 /// in.
 pub fn start() -> Arc<Shared> {
@@ -257,6 +289,21 @@ pub fn start() -> Arc<Shared> {
     {
         let s = shared.clone();
         if let Err(e) = std::thread::Builder::new().name("fps-usage".into()).spawn(move || linux::run(&s)) {
+            bevy::log::warn!("fps counter: no CPU/GPU usage thread: {e}");
+        }
+    }
+    #[cfg(target_os = "android")]
+    {
+        let s = shared.clone();
+        if let Err(e) = std::thread::Builder::new().name("fps-usage".into()).spawn(move || android::run(&s)) {
+            bevy::log::warn!("fps counter: no CPU/GPU usage thread: {e}");
+        }
+    }
+    // macOS: Mach, libproc and IOKit readings (`macos`).
+    #[cfg(target_os = "macos")]
+    {
+        let s = shared.clone();
+        if let Err(e) = std::thread::Builder::new().name("fps-usage".into()).spawn(move || macos::run(&s)) {
             bevy::log::warn!("fps counter: no CPU/GPU usage thread: {e}");
         }
     }
@@ -460,6 +507,237 @@ mod windows {
     }
 }
 
+/// macOS's readings for the overlay, on the sampler thread like Windows' and Linux's.
+/// - Machine CPU: `host_statistics(HOST_CPU_LOAD_INFO)`, the summed user/system/idle/nice
+///   ticks of every core [documented: mach/host_info.h]; busy = all but idle, as Activity
+///   Monitor's "% CPU" over the machine (user + system).
+/// - GPU: the GPU's own utilisation, `PerformanceStatistics` → `Device Utilization %` of
+///   the first `IOAccelerator` in the IORegistry (the AGX driver's figure, what Activity
+///   Monitor's GPU History draws) [observed on M5 Pro: `ioreg -r -c IOAccelerator`]. It is
+///   the whole GPU's, not the game's alone (`gpu_game` false).
+/// - The game's CPU: `getrusage(RUSAGE_SELF)` user + system time, every thread.
+/// - The game's RAM: `proc_pid_rusage(RUSAGE_INFO_V2)` `ri_phys_footprint`, the figure
+///   Activity Monitor's Memory column shows; on unified memory it includes the game's
+///   Metal allocations [documented: libproc.h; the resident size would leave out
+///   compressed and GPU-owned pages].
+#[cfg(target_os = "macos")]
+mod macos {
+    use std::ffi::{c_char, c_void, CString};
+    use std::time::{Duration, Instant};
+
+    use core_foundation_sys::base::{kCFAllocatorDefault, CFGetTypeID, CFRelease, CFTypeRef};
+    use core_foundation_sys::dictionary::{CFDictionaryGetTypeID, CFDictionaryGetValue, CFDictionaryRef, CFMutableDictionaryRef};
+    use core_foundation_sys::number::{kCFNumberSInt64Type, CFNumberGetTypeID, CFNumberGetValue, CFNumberRef};
+    use core_foundation_sys::string::{kCFStringEncodingUTF8, CFStringCreateWithCString, CFStringRef};
+
+    use super::{step, Baselines, Shared, Source};
+
+    /// As on Windows and Linux: a collection a second while the overlay shows.
+    const PERIOD: Duration = Duration::from_secs(1);
+
+    type IoObject = u32;
+    #[link(name = "IOKit", kind = "framework")]
+    extern "C" {
+        fn IOServiceMatching(name: *const c_char) -> CFMutableDictionaryRef;
+        fn IOServiceGetMatchingServices(main_port: u32, matching: CFDictionaryRef, existing: *mut IoObject) -> i32;
+        fn IOIteratorNext(iterator: IoObject) -> IoObject;
+        fn IORegistryEntryCreateCFProperty(entry: IoObject, key: CFStringRef, allocator: *const c_void, options: u32) -> CFTypeRef;
+        fn IOObjectRelease(object: IoObject) -> i32;
+    }
+
+    /// A CFString made once and released with the reader.
+    struct CfStr(CFStringRef);
+    impl CfStr {
+        fn new(s: &str) -> Option<CfStr> {
+            let c = CString::new(s).ok()?;
+            // SAFETY: a valid NUL-terminated UTF-8 string; the result is owned (Create rule).
+            let r = unsafe { CFStringCreateWithCString(kCFAllocatorDefault, c.as_ptr(), kCFStringEncodingUTF8) };
+            (!r.is_null()).then_some(CfStr(r))
+        }
+    }
+    impl Drop for CfStr {
+        fn drop(&mut self) {
+            // SAFETY: owned since `new`.
+            unsafe { CFRelease(self.0 as CFTypeRef) }
+        }
+    }
+
+    /// The first IOAccelerator (Apple Silicon has one GPU) and the two keys read from it.
+    struct Gpu {
+        service: IoObject,
+        stats_key: CfStr,
+        util_key: CfStr,
+    }
+    impl Gpu {
+        fn open() -> Option<Gpu> {
+            let name = CString::new("IOAccelerator").ok()?;
+            // SAFETY: IOServiceMatching returns a dictionary that IOServiceGetMatchingServices
+            // consumes (one reference); the iterator and every service it hands out are
+            // released here or by Drop.
+            unsafe {
+                let matching = IOServiceMatching(name.as_ptr());
+                if matching.is_null() {
+                    return None;
+                }
+                let mut it: IoObject = 0;
+                if IOServiceGetMatchingServices(0, matching as CFDictionaryRef, &mut it) != 0 {
+                    return None;
+                }
+                let service = IOIteratorNext(it);
+                IOObjectRelease(it);
+                if service == 0 {
+                    return None;
+                }
+                let gpu = Gpu { service, stats_key: CfStr::new("PerformanceStatistics")?, util_key: CfStr::new("Device Utilization %")? };
+                Some(gpu)
+            }
+        }
+
+        fn read(&self) -> Option<f32> {
+            // SAFETY: the property is owned (Create rule) and released below; the value
+            // looked up in it is borrowed from it and read before the release; type ids are
+            // checked before the casts.
+            unsafe {
+                let stats = IORegistryEntryCreateCFProperty(self.service, self.stats_key.0, kCFAllocatorDefault, 0);
+                if stats.is_null() {
+                    return None;
+                }
+                let mut out = None;
+                if CFGetTypeID(stats) == CFDictionaryGetTypeID() {
+                    let v = CFDictionaryGetValue(stats as CFDictionaryRef, self.util_key.0 as *const c_void);
+                    if !v.is_null() && CFGetTypeID(v) == CFNumberGetTypeID() {
+                        let mut n: i64 = 0;
+                        if CFNumberGetValue(v as CFNumberRef, kCFNumberSInt64Type, &mut n as *mut i64 as *mut c_void) {
+                            out = Some((n as f32).clamp(0.0, 100.0));
+                        }
+                    }
+                }
+                CFRelease(stats);
+                out
+            }
+        }
+    }
+    impl Drop for Gpu {
+        fn drop(&mut self) {
+            // SAFETY: the service was handed out by IOIteratorNext and is released once.
+            unsafe { IOObjectRelease(self.service) };
+        }
+    }
+
+    struct Counters {
+        cpu: Option<(u64, u64)>,
+        gpu: Option<Gpu>,
+        start: Instant,
+    }
+
+    pub fn run(shared: &Shared) {
+        let mut src = Counters { cpu: None, gpu: Gpu::open(), start: Instant::now() };
+        let cpu_ok = cpu_ticks().is_some();
+        let gpu_ok = src.gpu.as_ref().and_then(Gpu::read).is_some();
+        if cpu_ok || gpu_ok {
+            bevy::log::info!("fps counter: usage sources cpu {} (host_statistics) gpu {} (IOAccelerator Device Utilization %)", cpu_ok, gpu_ok);
+        } else {
+            bevy::log::warn!("fps counter: no CPU or GPU source, CPU/GPU use Not available");
+        }
+        let mut baselines = Baselines::default();
+        loop {
+            let collected = step(shared, &mut baselines, &mut src);
+            std::thread::sleep(if collected { PERIOD } else { PERIOD / 4 });
+        }
+    }
+
+    /// The machine's (busy, total) ticks over every core.
+    fn cpu_ticks() -> Option<(u64, u64)> {
+        let mut info = libc::host_cpu_load_info { cpu_ticks: [0; libc::CPU_STATE_MAX as usize] };
+        let mut count = (std::mem::size_of::<libc::host_cpu_load_info>() / std::mem::size_of::<libc::integer_t>()) as libc::mach_msg_type_number_t;
+        // SAFETY: `info` is a host_cpu_load_info and `count` its size in integer_t, as
+        // HOST_CPU_LOAD_INFO_COUNT; mach_host_self's send right is the task's own (not
+        // released, as is usual for the host port).
+        #[allow(deprecated)]
+        let kr = unsafe { libc::host_statistics(libc::mach_host_self(), libc::HOST_CPU_LOAD_INFO, &mut info as *mut _ as libc::host_info_t, &mut count) };
+        if kr != libc::KERN_SUCCESS {
+            return None;
+        }
+        let t = info.cpu_ticks.map(u64::from);
+        let idle = t[libc::CPU_STATE_IDLE as usize];
+        let total: u64 = t.iter().sum();
+        Some((total - idle, total))
+    }
+
+    impl Source for Counters {
+        fn machine_cpu(&mut self) -> Option<f32> {
+            let now = cpu_ticks()?;
+            let (was_busy, was_total) = self.cpu.replace(now)?;
+            let (dbusy, dtotal) = (now.0.saturating_sub(was_busy), now.1.saturating_sub(was_total));
+            (dtotal > 0).then(|| (100.0 * dbusy as f32 / dtotal as f32).clamp(0.0, 100.0))
+        }
+
+        fn gpu(&mut self) -> Option<f32> {
+            self.gpu.as_ref()?.read()
+        }
+
+        fn forget(&mut self, cpu: bool, _gpu: bool) {
+            if cpu {
+                self.cpu = None;
+            }
+        }
+
+        fn process_cpu_secs(&mut self) -> Option<f64> {
+            let mut ru = std::mem::MaybeUninit::<libc::rusage>::zeroed();
+            // SAFETY: getrusage fills the rusage it is given.
+            if unsafe { libc::getrusage(libc::RUSAGE_SELF, ru.as_mut_ptr()) } != 0 {
+                return None;
+            }
+            // SAFETY: filled by the successful call above.
+            let ru = unsafe { ru.assume_init() };
+            let secs = |t: libc::timeval| t.tv_sec as f64 + t.tv_usec as f64 * 1e-6;
+            Some(secs(ru.ru_utime) + secs(ru.ru_stime))
+        }
+
+        fn working_set_mb(&mut self) -> Option<u64> {
+            let mut ri = std::mem::MaybeUninit::<libc::rusage_info_v2>::zeroed();
+            // SAFETY: RUSAGE_INFO_V2 fills a rusage_info_v2; the pointer is to one.
+            let r = unsafe { libc::proc_pid_rusage(libc::getpid(), libc::RUSAGE_INFO_V2, ri.as_mut_ptr() as *mut libc::rusage_info_t) };
+            if r != 0 {
+                return None;
+            }
+            // SAFETY: filled by the successful call above.
+            Some(unsafe { ri.assume_init() }.ri_phys_footprint / (1024 * 1024))
+        }
+
+        fn now(&mut self) -> f64 {
+            self.start.elapsed().as_secs_f64()
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn the_machine_cpu_ticks_rise_and_busy_is_part_of_total() {
+            let (b1, t1) = cpu_ticks().expect("host_statistics");
+            std::thread::sleep(Duration::from_millis(50));
+            let (b2, t2) = cpu_ticks().unwrap();
+            assert!(b1 <= t1 && b2 <= t2 && t2 >= t1);
+        }
+
+        #[test]
+        fn the_process_readings_are_there() {
+            let mut c = Counters { cpu: None, gpu: None, start: Instant::now() };
+            assert!(c.process_cpu_secs().unwrap() > 0.0);
+            assert!(c.working_set_mb().unwrap() > 0);
+        }
+
+        #[test]
+        fn the_gpu_reads_a_percentage() {
+            let gpu = Gpu::open().expect("an IOAccelerator");
+            let v = gpu.read().expect("Device Utilization %");
+            assert!((0.0..=100.0).contains(&v));
+        }
+    }
+}
+
 /// [design, #2249] Linux's `/proc` CPU/RAM readers and optional GPU sources.
 /// [documented] CPU busy ticks and process utime/stime, resident VmRSS: proc(5).
 /// [design] GPU source semantics and priority: docs/design/settings-page.md.
@@ -470,7 +748,7 @@ mod linux {
     use std::time::{Duration, Instant};
 
     use super::super::{drm_usage::DrmUsage, nvml::Nvml};
-    use super::{step, Baselines, Shared, Source};
+    use super::{cpu_percent, cpu_ticks, step, Baselines, Shared, Source};
 
     /// As on Windows: a collection a second while the overlay shows.
     const PERIOD: Duration = Duration::from_secs(1);
@@ -587,10 +865,7 @@ mod linux {
         fn machine_cpu(&mut self) -> Option<f32> {
             let now = cpu_ticks(&fs::read_to_string("/proc/stat").ok()?)?;
             let last = self.cpu.replace(now);
-            let (busy, total) = now;
-            let (was_busy, was_total) = last?;
-            let (dbusy, dtotal) = (busy.saturating_sub(was_busy), total.saturating_sub(was_total));
-            (dtotal > 0).then(|| (100.0 * dbusy as f32 / dtotal as f32).clamp(0.0, 100.0))
+            cpu_percent(last?, now)
         }
 
         fn gpu(&mut self) -> Option<f32> {
@@ -630,26 +905,6 @@ mod linux {
         fn now(&mut self) -> f64 {
             self.start.elapsed().as_secs_f64()
         }
-    }
-
-    /// The machine's busy and total ticks from `/proc/stat`'s `cpu` line: idle and iowait
-    /// are not busy, everything else is [documented: proc(5)]. The guest figures are
-    /// already in user and nice, so the first eight numbers are the whole line
-    /// [documented: kernel/sched/cputime.c, `account_guest_time` adds guest time to
-    /// `CPUTIME_USER` or `CPUTIME_NICE` as well as to `CPUTIME_GUEST`].
-    fn cpu_ticks(stat: &str) -> Option<(u64, u64)> {
-        let line = stat.lines().find(|l| l.starts_with("cpu "))?;
-        let mut fields = line.split_whitespace();
-        if fields.next()? != "cpu" {
-            return None;
-        }
-        let v: Vec<u64> = fields.take(8).map(|f| f.parse().ok()).collect::<Option<_>>()?;
-        if v.len() < 8 {
-            return None;
-        }
-        let total: u64 = v.iter().sum();
-        let idle = v[3] + v[4];
-        Some((total.saturating_sub(idle), total))
     }
 
     /// The process's processor time in seconds from `/proc/<pid>/stat`: utime and stime

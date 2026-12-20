@@ -65,7 +65,8 @@ original unless it carries a tag.
    when the player falls short [documented: Category:Dialogue "AV/Perk"; where the two
    numbers come from is the runtime's hypothesis, dialogue.md §3.3]; the frame of one
    the player falls short of is red (dialogue-menu.md §3).
-4. **The end.** A chosen line with the Goodbye flag is said on the dialogue screen like
+4. **The end.** A chosen line with the Goodbye flag (or the GOODBYE topic's line without
+   it, #3477, dialogue.md §5) is said on the dialogue screen like
    the lines before it, the player held, and ends the conversation when it is over
    [owner statement 2026-11-11, issue #2157: the last line of a conversation must hold
    the player; said in the world, a quest's line can be interrupted in play]. The
@@ -93,7 +94,7 @@ original unless it carries a tag.
 | | Up / Down, W / S, mouse wheel | move the selection |
 | | Enter, Space, Activate (E) | pick the selected choice |
 | | left click on a choice (hovering selects it) | picks it |
-| | Tab | says goodbye: picks the offered Goodbye choice; the actor says its goodbye line and the conversation ends when it is over (§1 item 4); at a topic list (the top level) without one, leaves it (#1595); refused at a line's own choices without one; refused when no Goodbye choice is offered |
+| | Tab | says goodbye: picks the offered Goodbye choice; the actor says its goodbye line and the conversation ends when it is over (§1 item 4); at a topic list (the top level) without one that only leaves, leaves it (#1595, #6090); refused at a line's own choices without one that only leaves, so the player chooses and the chosen line's scripts run (#7006: Doc Mitchell's last choices) |
 | Any time | Esc | the pause menu (Resume goes back to the conversation) |
 
 - The original leaves a conversation with Tab [hypothesis: the coordinator's brief of
@@ -178,8 +179,9 @@ a third state beside `Playing` and `Menu`.
   - a topic's Editor ID or hex FormID: that topic's choice;
   - any other text: the choice that reads so, ignoring case; a part of it if exactly one
     choice contains it; quotes force text (`"3"`, `'leave'`);
-  - `leave`: as Tab; `skip`: skips the response being said (taken while the actor
-    speaks).
+  - `leave`: as Tab, breaking off where Tab is refused; `tab`: Tab as the player
+    presses it, refused where the player's is (#7006; the next step then chooses);
+    `skip`: skips the response being said (taken while the actor speaks).
 - When the steps run out, or a step names nothing that is offered (a warning), the aid
   leaves: by the Goodbye choice if one is offered, else by breaking off (this safety net
   exists only in aid-driven runs and does not need the debug switch below).
@@ -472,14 +474,30 @@ original's values, unless a line carries another tag. What is known of the origi
     conversation holds the world, turns its head, and walks on afterwards);
   - an actor under the walk test (`--actor-walk-test`);
   - an actor that is not standing in its idle;
-  - an actor marked `dialogue_look::BodyHeld`: in furniture or lying down.
-    **Nothing marks actors so yet: the engine seats nobody** (furniture use is AI,
-    Layer 6; `GetSitting` is a stub). What the engine can tell today is whether an actor
-    is dead or a ragdoll, whether the navmesh walker or the walk test moves it, and
-    whether it plays its standing idle. Every living actor is drawn standing, also
-    where the original would have it on a chair (Doc Mitchell during the psych test),
-    so a body that turns is a standing body. Whoever seats actors later has to insert
-    `BodyHeld`.
+  - an actor marked `dialogue_look::BodyHeld`: in furniture or lying down
+    (`furniture.rs` marks the actors it seats or lays down). (Until furniture use was
+    built every living actor was drawn standing, and nothing marked actors so.)
+- **Posture** (2026-11-30) [design, #6134], read each frame from
+  the chest as posed (the bone above the turned neck, against its bind pose;
+  `dialogue_look::posture`):
+  - **standing**: as above (the body part data's 60°, at most 80°, from the chest; 30°
+    up or down from the level), unchanged;
+  - **seated**: marked `BodyHeld` with the chest within 60° of upright (a chair, a stool,
+    a counter). The body stays; the head turns in the chest's own frame, at most 45° to
+    a side of the chest and 20° up or down from the level (the limits in the chest's
+    frame moved by its lean, never narrower than 20° against it, as head tracking's
+    `leaning_limits`: a hunched actor still lifts its head to a standing player;
+    `limited_seated`);
+  - **lying down**: the chest more than 60° from upright, in furniture or not (a bed, a
+    bedroll, the ground). Neither head nor body turns: the head stays where it rests and
+    only lip sync moves the face (a head that head tracking had on the player eases back
+    over 0.6 s); the view still aims at the face (§8.2). Before, the head was turned in
+    the actor's upright space whatever the posture, which twisted a sleeping Chet's neck
+    sideways off his collar [observed: v0.8.1 player screenshots, 2026-11-30, #6134].
+  The 60° is a [hypothesis] that no idle of a standing or seated actor leans its chest
+  that far; no idle was measured. A posture that changes during the conversation (an
+  actor getting up) changes the rule from that frame on, logged as "dialogue look:
+  <actor> is <posture> now".
 - **Nobody turns** (the view still turns to the actor, §8.2) when the actor
   - is dead or a ragdoll: never touched, and dropped at once if it dies while facing;
   - is not a human-style NPC: a creature, a robot, a talking activator [design: their
@@ -491,9 +509,13 @@ original's values, unless a line carries another tag. What is known of the origi
 
 - **Opening.** When the conversation starts the view eases onto the actor's face over
   0.4 s (smoothstep). The face is a point 5 units in front of and 6 above the drawn
-  head bone [design; the eyes are about 9 and 7, `player_body.rs`]; for an actor
-  without a drawn head, a point at 90 % of its hit volume's height, else 112 units
-  above its reference.
+  head bone [design; the eyes are about 9 and 7, `player_body.rs`], for a human-style
+  NPC whether its head turns or not and with `dialogue-look` off (one rule,
+  `nvforever` `dialogue_look::face_point`, since 2026-11-30; before, an NPC whose head
+  did not turn and every speaker with the turning off were aimed at the bare bone); a
+  creature or a robot is aimed at its head bone itself (§8.8). For an actor without a
+  drawn head, a point at 90 % of its hit volume's height, else 112 units above its
+  reference.
 - **The zoom locks the view; free look does not zoom.** **Owner decision 2026-11-13**
   (issue #2254): "want it split so free look camera does not zoom and when zoom lock
   the camera". While the conversation is zoomed (§8.8) the view follows the speaker's
@@ -518,8 +540,16 @@ original's values, unless a line carries another tag. What is known of the origi
 - **View angles** [design: `dialogue_look.rs`, `dialogue_zoom.rs`]: this turn changes
   heading and pitch, with no roll. Zoom controls the field of view and the third-person
   camera's travel separately (§8.8).
-- **The player's body** (third person, the first-person arms) follows the view's
-  heading as it always does; the player's own head is not turned separately.
+- **The player's body** (third person) follows the view's heading as it always does;
+  the player's own head is not turned separately. **The first-person arms and held
+  weapon are hidden for the whole conversation**, whoever started it (activation,
+  ForceGreet, a Dialogue package), and come back as they were (drawn or holstered)
+  when it ends (`player_body::sync_dialogue_rig_visibility`, issue #4975) [hypothesis:
+  the original is reported not to show the raised weapon in the conversation view;
+  not captured]. Before #4975 they followed the view, and a drawn weapon pointed into
+  the speaker's face after a ForceGreet. With the close-up (§8.8) the body drawn in
+  first person (`--first-person-body`) goes too, and a seat or a bed no longer takes
+  the view back from the conversation (§8.8, "The player's own body and view").
 
 ### 8.3 Pausing
 
@@ -535,7 +565,9 @@ original's values, unless a line carries another tag. What is known of the origi
 
 ### 8.4 Switches, test aid, log
 
-- `nvforever --no-dialogue-look`: nobody turns (actor and view).
+- `nvforever --no-dialogue-look`: the actor does not turn; nor does the view, unless the
+  close-up (`dialogue-zoom`, on by default) takes the conversation: then the view turns
+  onto the speaker's face and follows it as with the turning on (§8.8; since 2026-11-30).
 - `nvforever --dialogue-recentre`: the view comes back onto the actor each time the
   choices appear (off by default; `--no-dialogue-recentre` is still accepted and does
   nothing).
@@ -559,6 +591,9 @@ original's values, unless a line carries another tag. What is known of the origi
 dialogue look: <actor> faces the player with head and body (standing in its idle): the player is <a>° off its front, the body turns <a>° in <s> s from heading <h>°; the head turns up to <l>° to a side (<where the limit is from>) and 30° up or down, on <bones>
 dialogue look: <actor> faces the player with its head (standing in its idle; the body stays: the player is <a>° off its front, within 30°); …
 dialogue look: <actor> faces the player with its head only (<why>): the player is <a>° off its front; …
+dialogue look: <actor> faces the player with its head only (it is in furniture): …; seated: the head turns up to 45° to a side of its chest and 20° up or down from the level, in its chest's frame, on <bones>
+dialogue look: <actor> lies down (its chest <t>° from upright): it does not turn to the player, its head stays where it rests and only its lips and eyes move; the player is <a>° off its front
+dialogue look: <actor> is <standing | seated | lying down> now: its head turns by that rule
 dialogue look: <actor> does not turn to the player: <why>
 dialogue look: <actor> is not drawn as an actor: nobody turns to the player
 dialogue look: <actor> stops facing the player: the head (yaw <y>°, pitch <p>°) eases back over 0.60 s, the body keeps its heading <h>°
@@ -766,8 +801,11 @@ and turned away by `NVF_PLAY_TEST_LOOK`.
 
 `engine/nvf-play/src/dialogue_zoom.rs`; the original's side is §8.5. Setting
 `dialogue-zoom` (Gameplay, on by default), `--no-dialogue-zoom`; it does not need
-`dialogue-look`, whose turning it only aims (with that off the renderer still says where
-the face is, and the view narrows where it looks).
+`dialogue-look`. With that off nobody turns to the player, but the view still turns onto
+the speaker's face and follows it, exactly as with it on (the renderer still says where
+the face is, `nvforever` `dialogue_look.rs`) [design, #6134]. Until
+then the view narrowed wherever the player happened to look and the zoom's lock kept it
+there, which could leave the speaker out of the picture.
 
 - **Field of view.** The vertical angle in which a head of `HEAD_HEIGHT`, 15.5 units, at
   the distance to the face fills 0.30 of the view's height: `2 atan(15.5 / (0.6 d))`, so the
@@ -775,18 +813,34 @@ the face is, and the view narrows where it looks).
   drawn in our run, about 185 of 720 px from 394 units at 8.7°]. About 32° from 90 units,
   10° from 300. Never wider than the view the player has (nearer than about 45 units at the
   default, the view stays), never narrower than 6° [design]. It follows a speaker walking
-  up over 0.5 s, not the mouse.
+  up over 0.5 s, not the mouse. On a conversation's first frame the renderer has not
+  drawn the head yet and the distance comes from the hit volume's point; when the drawn
+  head comes (the next frame) its distance is taken at once instead of being followed
+  over 0.5 s from the volume's, which a seated or hatted speaker has far off its face
+  [design, #6134].
 - **Times.** In 0.8 s, out 0.3 s [observed: fitted, rough]; smoothstep.
 - **Framing.** The opening turn (and `--dialogue-recentre`'s) aims under the face so that
   the head bone sits 0.38 of the height from the top, which puts the face's centre at
-  about 0.32: `atan(0.24 tan(v/2))` below it [design: `dialogue_zoom::face_drop`]. After
+  about 0.32: `atan(0.24 tan(v/2))` below it [design: `dialogue_zoom::face_drop`], `v`
+  being the field of view the camera shows that frame. Until 2026-11-30 `v` was the
+  field of view the zoom eases to, so while the view still narrowed (0.8 s, longer than
+  the aim's 0.4 s) the face sat lower than its place and slid up into it. After
   the 0.4 s opening ease, follow continues throughout the conversation, including while
   choices wait. Moving-face follow uses an exponential time constant of 0.08 s
   (`FACE_FOLLOW_SECONDS`) to soften frame-to-frame movement, taking the short way
   across heading wrap [design, #2254]. The zoom locks the view: mouse and stick cannot
   turn it and the cursor stays free; there is no timed hold expiry and no free look
   while zoomed [owner decision 2026-11-13, #2254, §8.2]. With `dialogue-look` off the
-  zoom still locks: nobody turns and the view stays where it was, narrowed.
+  zoom still locks, on the face: the actor does not turn, the view does.
+- **The face point is the face as drawn** (2026-12-10) [design, #7007]. `nvforever`
+  `dialogue_look.rs` works it out from the skeleton after the feet are put on the ground
+  (`foot_ik.rs`), which lowers the body of an actor whose root stands over the floor by
+  up to 28 units. Until then the two ran in no set order: Chris Haversam in the REPCONN
+  basement, his root 16 units over the floor, had his face drawn 16 units under the
+  point the view aimed at, its centre about 0.65 of the height from the top and his chest
+  in view [observed: smoke `dialogue-zoom-haversam`, 2026-12-10; player report in #7007].
+  Log at a conversation's end: `dialogue look: the face point given to the view for
+  <actor> was at most <n> units from the face as drawn (<frames> frames)`.
 - **Looking around as the zoom eases out** (after the conversation) is scaled by the zoom
   (`tan(v/2)` against the unzoomed view's), mouse and stick, so the picture moves as far
   as it does unzoomed, and is back to the usual rate as the zoom goes [design].
@@ -801,6 +855,36 @@ the face is, and the view narrows where it looks).
   touched, so a script's IsPC1stPerson and a save see the player's own view. The detached
   camera (`control.rs`) gives its angle to the heading first; the zoom's lock then holds
   the view (§8.2).
+- **The player's own body and view** (`player_body::TalkZoom`, 2026-11-30) [design, #6134;
+  the original's close-up shows no player body, observed from third person, §8.5]:
+  - The body drawn in first person (`--first-person-body`, upright, seated or lying) is
+    not seen from the frame the zoom is wanted until it has eased all the way out, so it
+    never comes back into a narrowed view still aimed at the speaker. Before, looking
+    steeply down at a speaker lying in bed put the player's own chest, knee and arms in
+    the frame [observed: v0.8.1 player screenshots, 2026-11-30, #6134, Chet in bed], and
+    from third person the body came on in first person as the camera reached the eye
+    (`TALK_CAMERA_CLOSE`; read from `player_body.rs` on `6d4b01df2`, #6134). As with the
+    slot machine's camera (`PlayerBody::out_of_view`) it still casts its shadow. Without
+    the zoom (the setting off, or a conversation the zoom does not take) it is drawn as
+    before. The arms and weapon go for the whole conversation, zoom or not (§8.2, #4975).
+  - While the zoom is wanted (and from third person while the camera is at the eye) the
+    conversation's heading and pitch have the view: a seat (with the body drawn in first
+    person; without it the seated view is free anyway) does not turn it back within the
+    neck's reach or above 75° down, a bed does not turn it back within the lying head's
+    reach, and no sprint roll starts. The body's own view of the camera (a bed's
+    leaning picture, a sprint's roll, a script's lean; not an idle that drives the view,
+    as the opening's wake-up) gives way to the conversation's upright one as the zoom
+    comes in and comes back as it eases out (a turn over the zoom's 0.8 s and 0.3 s, not
+    a snap). The view itself is not turned back after a conversation (§8.2): a seat or a
+    bed then brings a view beyond the neck's reach round at 4 rad/s, as when sitting
+    down (`NECK_RETURN_RATE`); a seat's 75° down limit applies at once. Those limits are
+    the owner's of 2026-10-10 for the player's own looking (player-body.md §1.5); the
+    close-up is the conversation's view, not the player's head turning [design].
+  - The classic VATS style's target view uses the same zoom and gets the same.
+  - Log: `player body: the dialogue zoom hides the body drawn in first person` and
+    `player body: the dialogue zoom no longer hides the body drawn in first person`, when
+    it starts and stops hiding a body that would be drawn. Smoke: `dialogue-zoom-own-body`
+    (first person) and `dialogue-zoom-own-body-third` (from third person).
 - **No zoom**: through a talking activator (not in this version; logged once), a dead
   speaker, one that is not drawn, the free camera, the character creator, a kill camera.
   The Vigor Tester sets its own field of view: the zoom lets go at once. All else eases out.
@@ -816,7 +900,7 @@ the face is, and the view narrows where it looks).
 - Framing diagnostic [design, #2254]: at the end of a conversation lasting at least 6 seconds,
   `dialogue look: framing after <s> s: <actor> offset <degrees> degrees (locked=<bool>)`
   reports the last frame's larger heading/pitch error from the framing target after follow.
-- Smoke [design: `tools/smoke/scenarios.toml`]: `dialogue-zoom-lock-hold`,
+- Smoke [design: `tools/smoke/scenarios/`]: `dialogue-zoom-lock-hold`,
   `dialogue-zoom-lock-motion` (the look test aid obeys the same lock as the mouse; not
   raw mouse injection), `dialogue-zoom`, `dialogue-zoom-off`, `dialogue-zoom-no-look`,
   `dialogue-zoom-third`, `dialogue-zoom-frozen`, `dialogue-zoom-victor`, `dialogue-zoom-marcus`, `dialogue-zoom-house`, and `talking-activator-intercom` for the
@@ -849,6 +933,41 @@ the face is, and the view narrows where it looks).
 - Open: not compared with
   the shots yet: the times, the blur's strength and range (its picture is the fixed radius of
   image-modifiers.md §8.5, which may be too little for the far hall view).
+
+### 8.9 The free camera (an option, off by default, #6623)
+
+The original holds the view on the speaker's face, with mouse look and the camera's zoom
+off, until the conversation ends [observed: as the issue describes the original, #6623].
+NVForever offers more as an option (`dialogue-free-camera`, Gameplay › Dialogue, after
+"Close In on the Speaker"; `nvforever --dialogue-free-camera`), in
+`engine/nvf-play/src/dialogue_orbit.rs`. Every number here is a design choice.
+
+- **Over the close-up only**: the camera can be moved while the close-up holds the view
+  (`dialogue_look::view_locked`); without the close-up the player looks around already.
+  The row is greyed while "Close In on the Speaker" is off (`settings_layout::NEEDS`).
+- **The input the dialogue screen leaves**: the mouse moved with the right button held
+  circles the camera round the face; the wheel with the right button held pulls back or
+  comes in (the screen then neither scrolls nor takes the pointer's hover); Page Up /
+  Page Down (a controller's bumpers) come in and pull back; the right stick circles; the
+  middle button or R3 puts it back on the close-up. The left button, the wheel without the
+  right button, the keys and the D-pad stay the screen's.
+- **Limits**: all the way round; from 30° under the face to 70° over it; from the
+  close-up's own distance (no nearer) to 300 units further back. A wall or floor between
+  the face and the camera brings it in front, as the third-person camera.
+- **The view widens as it pulls back**: `DialogueZoom::set_widen` gives back the close-up's
+  narrowing by the share pulled back, so all the way back the player's own field of view
+  shows; circling alone keeps the close-up's framing. The zoom keeps its ease and its
+  ownership of the field of view.
+- **The body**: once the camera is 30 units off the eye the player's body is drawn as in
+  third person (`PlayerControl::talk_orbit`, counted by `third_person_view`); scripts and
+  saves still see the player's own view, and `control::place_camera` places the close-up as
+  if the free camera were not there, the start and end of its ease.
+- **The return**: when the conversation ends, the close-up stops holding, the option goes
+  off or the middle button / R3 is pressed, the camera eases back onto the close-up over
+  0.5 s (real time, so `--menu-pause original` does not hold it; the Esc pause menu does),
+  the field of view with it; the close-up then eases out as before.
+- Log, starting `dialogue orbit:`: the camera leaves the close-up, and is back on it.
+- Not yet checked in a running game (the change was made without game data).
 
 ## 9. Turning to whom a line is said (2026-10-11, `claude/sayto-facing`)
 
@@ -885,15 +1004,14 @@ conversation between actors):
 - the **listener** looks at the speaker [documented for SayTo, §9.1]: head only for a
   SayTo line [design]; head and body in a conversation between actors, where it speaks
   next [design: `fnv_ai::social` already turned both bodies];
-- SayTo with `noTargetLookFlag` 1: nobody turns, body or head, and no head is left with
-  a forced look afterwards (`LineLook::Nobody`) [hypothesis, observer check 218; #2796,
-  2026-11-16]. The listener staying still is the wiki's (§9.1); the speaker not turning
-  to the target is read from the flag's name and the shipped data: 22 SayTo calls to the
-  player pass it (the McCarran monorail guards' warnings, Curtis's radio call in the
-  McCarran tower), and with the player as the target the wiki's reading alone would do
-  nothing. Curtis's call only works with his back to the player. Until #2796 the flag
-  turned the speaker only; the 2026-10-11 rule above still holds for every SayTo without
-  it (owner-review.md, Tier 3);
+- SayTo with `noTargetLookFlag` 1: the speaker turns as without it, the listener is not
+  made to look (`LineLook::Speaker`) [observed: observer check 218, base game
+  2026-11-25: a standing Ringo turned his body to the player in about 0.8 s with flag 1
+  as with flag 0, 3 of 3 and 2 of 2 runs; walking on his package he turned with
+  neither flag; #3989]. From #2796 (2026-11-16) to #3989 the flag turned nobody, read
+  from its name and Curtis's radio call in the McCarran tower, which only works with his
+  back to the player; by the observation that comes from his package or idle there, not
+  the flag (still open in check 218);
 - StartConversation with `headTrack` 0: nobody turns, for every line of that
   conversation (`LineLook::Nobody`, carried from line to line) [hypothesis: left out, it
   is on];
@@ -936,7 +1054,8 @@ SayTo from the speaker's script.
   turns depends on its skeleton and was not checked. The same with `--no-npc-packages`: `speech_look.rs`
   turned her -160° in 1.06 s, ending at +0°. To the player 96° off: ended at +0°. With
   `noTargetLookFlag` 1 to GoodspringsSettler04Ref and to Cheyenne: only Sunny turned
-  (ended at -1° and +0°); since #2796 nobody turns for those lines.
+  (ended at -1° and +0°); from #2796 to #3989 nobody turned for those lines, since then
+  Sunny turns again.
 - The unattended opening (`--new-game`): Doc Mitchell's 13 SayTo lines to the player in
   the first 90 s turn his head; while he sits on his chair (001059B0) the body stays, as
   §8.1 has it for sitting actors. The opening's idle summary and stage 55 are as before.

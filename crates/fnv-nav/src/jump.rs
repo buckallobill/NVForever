@@ -96,9 +96,34 @@ pub fn obstacle_jumpable(low: Option<f32>, high: Option<f32>, reach: f32) -> boo
     low.is_some_and(|d| d <= reach) && high.is_none_or(|d| d > reach)
 }
 
+/// Whether a jump over an obstacle would leave the actor standing on top of it, off its way:
+/// `top` is the height of the surface a body's radius past the obstacle's near face (`None`:
+/// nothing there), `feet` the actor's feet, `way` the height of the point of its path it
+/// walks to, `step` the step its controller climbs. The jump is refused when that surface
+/// is more than a step above the feet and the way does not climb to it: a desk or a table
+/// in a room, not a fence it clears or a step its way goes up [design, issue #5683: Boone,
+/// following the player into Julie Farkas's room, jumped her desk and stood on it;
+/// actor-jumps.md §4].
+pub fn obstacle_lands_on_top(top: Option<f32>, feet: f32, way: f32, step: f32) -> bool {
+    top.is_some_and(|t| t > feet + step && way < t - step)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_desk_beside_the_way_is_not_jumped_onto_but_a_fence_or_a_climbing_step_is() {
+        let step = 24.0;
+        // Issue #5683: a desk top 55 above the feet, the way on along the floor.
+        assert!(obstacle_lands_on_top(Some(376.0), 321.0, 321.0, step));
+        // A fence: past it, the ground at the feet's height.
+        assert!(!obstacle_lands_on_top(Some(321.0), 321.0, 321.0, step));
+        // Nothing found under the probe (a drop beyond): not on top of anything.
+        assert!(!obstacle_lands_on_top(None, 321.0, 321.0, step));
+        // A high step the way itself climbs.
+        assert!(!obstacle_lands_on_top(Some(361.0), 321.0, 361.0, step));
+    }
 
     #[test]
     fn a_drop_steps_off_and_lands_on_the_point() {

@@ -11,7 +11,14 @@ import package::{
 import bevy_render::maths::project_onto;
 
 @group(constants::MATERIAL_BIND_GROUP) @binding(200)
-var<uniform> inv_depth_fade_factor: f32;
+var<uniform> forward_decal_fade: ForwardDecalFade;
+
+// NVForever decal front fade (forward.rs `front_fade_factor`): a surface in front of the
+// decal's plane fades out over its own distance.
+struct ForwardDecalFade {
+    inv_depth_fade_factor: f32,
+    inv_front_fade_factor: f32,
+}
 
 struct ForwardDecalInformation {
     world_position: vec4<f32>,
@@ -46,7 +53,12 @@ fn get_forward_decal_info(in: VertexOutput) -> ForwardDecalInformation {
     let uv = in.uv + delta_uv;
 
     let world_position = vec4(in.world_position.xyz + V * diff_depth_abs, in.world_position.w);
-    let alpha = saturate(1.0 - (normal_depth * inv_depth_fade_factor));
+    // The surface lies at the decal's fragment moved diff_depth away from the camera
+    // (against V), so its height above the decal's plane along the normal is
+    // -dot(V * diff_depth, N): negative behind the plane, positive in front of it.
+    let in_front = dot(V * diff_depth, in.world_normal) < 0.0;
+    let inv_fade = select(forward_decal_fade.inv_depth_fade_factor, forward_decal_fade.inv_front_fade_factor, in_front);
+    let alpha = saturate(1.0 - (normal_depth * inv_fade));
 
     return ForwardDecalInformation(world_position, uv, alpha);
 }

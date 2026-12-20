@@ -50,16 +50,20 @@ impl Game<'_> {
     /// Whether `item` is a poison: an ingestible with effects, all of them Detrimental and
     /// Hostile [documented: GECK wiki Ingestible].
     pub fn is_poison(&self, item: FormId) -> bool {
-        if !self.data.ingestibles.contains_key(&item) {
+        if self.ingestible_def(item).is_none() {
             return false;
         }
-        let Some(effects) = self.data.effect_items.get(&item).filter(|e| !e.is_empty()) else { return false };
-        effects.iter().all(|e| self.data.magic_effects.get(&e.effect).is_some_and(|m| m.has(MagicEffectDef::DETRIMENTAL) && m.has(MagicEffectDef::HOSTILE)))
+        let effects = self.effect_list(item);
+        !effects.is_empty() && effects.iter().all(|e| self.magic_effect_def(e.effect).is_some_and(|m| m.has(MagicEffectDef::DETRIMENTAL) && m.has(MagicEffectDef::HOSTILE)))
     }
 
-    /// Whether `weapon` takes a poison: a Melee Weapons or Unarmed weapon [hypothesis, module notes].
+    /// Whether `weapon` takes a poison: Melee Weapons (incl. thrown knives) or Unarmed
+    /// [observed: w6d6p2_32_weapon_poison_classes_settled].
     pub fn poisonable(&self, weapon: FormId) -> bool {
-        self.data.weapon_skills.get(&weapon).is_some_and(|&s| s == i64::from(crate::actor_values::MELEE_WEAPONS) || s == i64::from(crate::actor_values::UNARMED))
+        self.data
+            .weapon_skills
+            .get(&self.unclone(weapon))
+            .is_some_and(|&s| s == i64::from(crate::actor_values::MELEE_WEAPONS) || s == i64::from(crate::actor_values::UNARMED))
     }
 
     /// The player used the poison `item` (already taken from the inventory): it goes on the

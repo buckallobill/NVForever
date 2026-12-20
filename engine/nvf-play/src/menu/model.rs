@@ -38,7 +38,10 @@
 //! simulation and the status line says so [documented: GECK wiki Category:Items, the
 //! player cannot drop one]. Storing one in a container is allowed [hypothesis: the page
 //! does not mention containers]. They cannot be sold [documented: the same page], so the
-//! barter menu does not list them [hypothesis: hidden rather than refused].
+//! barter menu does not list them [hypothesis: hidden rather than refused]. Keys
+//! (`ItemKind::Key`, `KEYM`) are also excluded from both sides of the barter menu (#3432)
+//! [hypothesis: issue #3432 reports that keys do not appear in barter in the original
+//! engine], while remaining listed in the inventory (`Keyring` folder) and in containers.
 //!
 //! Barter ([`Mode::Barter`], [`Trade`]): items are put up from either side and listed on
 //! the other side, first, marked, until the trade is accepted [observed: the owner's
@@ -99,8 +102,8 @@ pub struct Row {
     pub name: String,
     pub count: i32,
     /// Weight of one unit as authored (`None`: not decoded). Ammunition weighs nothing in
-    /// the totals outside Hardcore mode (the simulation's rule), but its row shows the
-    /// authored weight.
+    /// the totals outside Hardcore mode (the simulation's rule); the item figures show the
+    /// weight the player's rules count (`crate::pipboy::items::info_of`, #7396).
     pub weight: Option<f32>,
     /// Value of one unit.
     pub value: Option<i32>,
@@ -120,6 +123,9 @@ pub struct Row {
     /// The ammo the player's weapon loads: marked as equipped is (it is not equipped in
     /// the inventory's sense).
     pub loaded: bool,
+    /// Ammo the player's weapon cannot fire, in the Pip-Boy: its row is drawn at half
+    /// brightness [observed: observer check 288, #3442].
+    pub dim: bool,
     /// A weapon's attached mods (`Extra::mods`): its units are a row of their own, named
     /// with " +" (docs/spec-notes/weapon-mods.md §3).
     pub mods: u8,
@@ -136,6 +142,14 @@ pub struct Row {
     /// A live explosive planted in this pocket (`Extra::live`): a row of its own, named
     /// with [`LIVE_NOTE`], that no command takes, moves or puts up (#1640).
     pub live: bool,
+    /// Inventory container holding this row's units (for example the player, a merchant's
+    /// main stock container, or an extra `also_from` merchant container) so `GetSelectedItemRef`
+    /// resolves the true owner across multi-container merchants and staged barter offers
+    /// [design, #6788].
+    pub source: Option<FormId>,
+    /// Resolved ySI sorting tag, icon texture path, and XML template when ySI is active
+    /// (`None` in vanilla sessions without ySI) [design: `docs/spec-notes/ysi-filename.md`].
+    pub ysi: Option<fnv_game::ui_ysi::YsiItemDisplay>,
 }
 
 /// What a live explosive's row says after its name (`fnv_game::pickpocket`, a grenade or
@@ -155,10 +169,11 @@ pub fn live_refusal(name: &str) -> String {
     format!("Cannot take or move {name}")
 }
 
-/// A folder of the inventory's Misc tab: the keys and the Caravan cards are listed in
-/// one row each, which opens on a list of them [owner's playtest list 7 item 6: "a
-/// keyring item that all keys are added to ... the same for caravan cards", so the Misc
-/// tab is not cluttered; design: the rows' names and places are NVForever's].
+/// A folder of the inventory's list: vanilla Misc's keys and Caravan cards, or a clickable
+/// ySI Pip-Boy category/subfolder ([`Folder::Ysi`], indexing `MenuModel::ysi_categories`)
+/// [owner's playtest list 7 item 6: "a keyring item that all keys are added to ... the same
+/// for caravan cards"; design: the rows' names and places and ySI category folding are
+/// NVForever's].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Folder {
     /// KEYM items.
@@ -166,14 +181,18 @@ pub enum Folder {
     /// The player's Caravan cards: those AddCardToPlayer gave (`fnv_game::caravan`, kept
     /// outside the inventory, [`MenuModel::cards`]) and any CCRD item carried.
     Cards,
+    /// A clickable ySI category or nested subfolder (`index` into
+    /// `YsiCategoryIndex::categories`) [design: `docs/spec-notes/yui-ini.md`].
+    Ysi(u32),
 }
 
 impl Folder {
-    /// The folder row's name.
+    /// The folder row's default name.
     pub fn name(self) -> &'static str {
         match self {
             Folder::Keys => "Keyring",
             Folder::Cards => "Caravan Cards",
+            Folder::Ysi(_) => "Category",
         }
     }
 
@@ -187,7 +206,7 @@ impl Folder {
 pub enum FolderRow {
     /// Opens the folder.
     Open(Folder),
-    /// Back to the Misc list (the first row inside a folder).
+    /// Back to the parent folder or tab root (the first row inside a folder).
     Back,
 }
 
@@ -201,7 +220,41 @@ impl Row {
             FolderRow::Open(f) => f.name().to_string(),
             FolderRow::Back => BACK.to_string(),
         };
-        Row { item: FormId(0), at: None, name, count, weight: None, value: None, kind: None, equipped: false, quest: false, condition: None, icon: None, price: None, bartered: false, loaded: false, mods: 0, mods_value: 0, folder: Some(f), reference: None, live: false }
+        Row { item: FormId(0), at: None, name, count, weight: None, value: None, kind: None, equipped: false, quest: false, condition: None, icon: None, price: None, bartered: false, loaded: false, dim: false, mods: 0, mods_value: 0, folder: Some(f), reference: None, live: false, source: None, ysi: None }
+    }
+
+    /// A clickable ySI category or subfolder row carrying its resolved display name, member
+    /// row count, large preview picture (`icon`), sorting tag, and row `ySIImage` icon/template
+    /// [design: `docs/spec-notes/yui-ini.md`].
+    fn of_ysi_category(id: u32, cat: &fnv_game::yui_ini::YsiCategoryDef, count: i32) -> Row {
+        Row {
+            item: FormId(0),
+            at: None,
+            name: cat.name.clone(),
+            count,
+            weight: None,
+            value: None,
+            kind: None,
+            equipped: false,
+            quest: false,
+            condition: None,
+            icon: cat.preview_icon.clone(),
+            price: None,
+            bartered: false,
+            loaded: false,
+            dim: false,
+            mods: 0,
+            mods_value: 0,
+            folder: Some(FolderRow::Open(Folder::Ysi(id))),
+            reference: None,
+            live: false,
+            source: None,
+            ysi: Some(fnv_game::ui_ysi::YsiItemDisplay {
+                tag: Some(cat.tag.clone()),
+                icon: cat.row_icon.clone(),
+                template: cat.template.clone(),
+            }),
+        }
     }
 }
 
@@ -247,8 +300,28 @@ pub fn shown(forms: &FormStore, item: FormId, players: bool) -> bool {
     b.name.as_deref().is_some_and(|n| !n.trim().is_empty()) && forms.item(item).is_none_or(|i| i.listed(players))
 }
 
-/// Display name of a form: its FULL name, else its Editor ID, else its FormID.
-pub fn display_name(forms: &FormStore, id: FormId) -> String {
+/// Display name of a form: the name a script gave it at run time or a save baked in
+/// (SetName and its family, as GetName reads it: `World::renamed`, #7305), else its FULL
+/// name, else its Editor ID, else its FormID.
+pub fn display_name(world: &World<'_>, id: FormId) -> String {
+    renamed_or_record(world.renamed(id), world.forms, id)
+}
+
+/// [`display_name`] with the run-time names taken beforehand (`World::renames`).
+pub fn display_name_in(renames: &BTreeMap<FormId, String>, forms: &FormStore, id: FormId) -> String {
+    renamed_or_record(renames.get(&id).map(String::as_str), forms, id)
+}
+
+fn renamed_or_record(renamed: Option<&str>, forms: &FormStore, id: FormId) -> String {
+    match renamed.filter(|n| !n.trim().is_empty()) {
+        Some(n) => n.to_string(),
+        None => record_name(forms, id),
+    }
+}
+
+/// [`display_name`] from the records alone: their FULL name, else the Editor ID, else
+/// the FormID. Only for a form no script can rename.
+pub fn record_name(forms: &FormStore, id: FormId) -> String {
     match forms.get(id) {
         Some(b) => b.name.clone().filter(|n| !n.trim().is_empty()).or_else(|| b.edid.clone()).unwrap_or_else(|| id.to_string()),
         None => id.to_string(),
@@ -257,8 +330,9 @@ pub fn display_name(forms: &FormStore, id: FormId) -> String {
 
 /// A failed command in words for the player: items by name, not FormID. Starts with
 /// "Cannot" (the menu draws such lines as warnings).
-pub fn plain_error(forms: &FormStore, e: &SimError) -> String {
-    let name = |id: &FormId| forms.get(*id).and_then(|b| b.name.clone().or_else(|| b.edid.clone())).unwrap_or_else(|| "this item".into());
+pub fn plain_error(world: &World<'_>, e: &SimError) -> String {
+    let forms = world.forms;
+    let name = |id: &FormId| world.renamed(*id).filter(|n| !n.trim().is_empty()).map(str::to_string).or_else(|| forms.get(*id).and_then(|b| b.name.clone().or_else(|| b.edid.clone()))).unwrap_or_else(|| "this item".into());
     match e {
         SimError::NotEquippable(item) => format!("Cannot equip or use {}", name(item)),
         SimError::NotCarried { item, .. } => format!("Cannot find {} in the inventory", name(item)),
@@ -344,16 +418,56 @@ impl SortBy {
     }
 }
 
-/// The order rows are listed in: put-up rows first, then by name in byte order, then the
-/// best condition first.
+/// The order rows are listed in: put-up rows first, then (when `by_ysi_tag` is true and
+/// any row carries a ySI sorting tag) by ySI tag byte order with untagged rows after
+/// tagged ones [hypothesis: `docs/spec-notes/ysi-filename.md`], then by name in byte
+/// order, then the best condition first. When `by_ysi_tag` is false or no row carries a
+/// ySI tag the order is unchanged from vanilla.
+fn sort_rows_by(rows: &mut [Row], by_ysi_tag: bool) {
+    let has_ysi = by_ysi_tag
+        && rows
+            .iter()
+            .any(|r| r.ysi.as_ref().and_then(|y| y.tag.as_deref()).is_some_and(|t| !t.is_empty()));
+    if has_ysi {
+        let key = |r: &Row| {
+            let tag = r
+                .ysi
+                .as_ref()
+                .and_then(|y| y.tag.as_deref())
+                .filter(|t| !t.is_empty());
+            (
+                !r.bartered,
+                tag.is_none(),
+                tag.unwrap_or("").as_bytes().to_vec(),
+                r.name.as_bytes().to_vec(),
+                r.item,
+                std::cmp::Reverse(r.at.map(f32::to_bits)),
+                r.mods,
+            )
+        };
+        rows.sort_by_cached_key(key);
+    } else {
+        let key = |r: &Row| (!r.bartered, r.name.as_bytes().to_vec(), r.item, std::cmp::Reverse(r.at.map(f32::to_bits)), r.mods);
+        rows.sort_by_cached_key(key);
+    }
+}
+
+/// Marks the ammo rows `firable` leaves out as dim (`Row::dim`); `None` dims nothing.
+/// Only ammo rows: a weapon or a stimpak is never dim [observed: observer check 288].
+fn mark_dim(rows: &mut [Row], firable: Option<&[FormId]>) {
+    for r in rows.iter_mut() {
+        r.dim = r.kind == Some(ItemKind::Ammo) && firable.is_some_and(|f| !f.contains(&r.item));
+    }
+}
+
 fn sort_rows(rows: &mut [Row]) {
-    let key = |r: &Row| (!r.bartered, r.name.as_bytes().to_vec(), r.item, std::cmp::Reverse(r.at.map(f32::to_bits)), r.mods);
-    rows.sort_by_cached_key(key);
+    sort_rows_by(rows, true);
 }
 
 /// The rows of `holder`'s inventory, sorted by name.
 pub fn listing(world: &mut World<'_>, holder: FormId) -> Result<Listing, SimError> {
     let forms = world.forms;
+    let renames = world.renames();
     let hardcore = world.config().hardcore;
     // The holder's perks (Pack Rat, Heavyweight) in the total (perk-entry-points.md §7).
     let rules = world.weight_rules(holder);
@@ -371,7 +485,7 @@ pub fn listing(world: &mut World<'_>, holder: FormId) -> Result<Listing, SimErro
             hidden += 1;
             continue;
         }
-        let kind = it.map(|i| i.kind);
+        let kind = it.as_ref().map(|i| i.kind);
         let at = matches!(kind, Some(ItemKind::Weapon | ItemKind::Armor)).then(|| extra.condition_or_whole());
         // Groups of one item come together (`Inventory::groups`); live units are a row of
         // their own.
@@ -380,26 +494,28 @@ pub fn listing(world: &mut World<'_>, holder: FormId) -> Result<Listing, SimErro
             r.equipped |= extra.equipped;
             continue;
         }
-        let name = modded_name(display_name(forms, item), extra.mods);
+        let name = modded_name(display_name_in(&renames, forms, item), extra.mods);
         rows.push(Row {
             item,
             at,
             name: if extra.live { live_name(name) } else { name },
             count,
-            weight: it.and_then(|i| i.weight),
-            value: it.and_then(|i| i.worth()),
+            weight: it.as_ref().and_then(|i| i.weight),
+            value: it.as_ref().and_then(|i| i.worth()),
             kind,
             equipped: extra.equipped,
             quest: false, // below, once the inventory is no longer borrowed
             condition: at,
-            icon: it.and_then(|i| i.icon.clone()),
+            icon: it.as_ref().and_then(|i| i.icon.clone()),
             price: None,
-            bartered: false, loaded: false,
+            bartered: false, loaded: false, dim: false,
             mods: extra.mods,
             mods_value: forms.mods_value(item, extra.mods),
             folder: None,
             reference: None,
             live: extra.live,
+            source: Some(holder),
+            ysi: None,
         });
     }
     for r in &mut rows {
@@ -423,27 +539,29 @@ fn add_dropped_beside(world: &World<'_>, holder: FormId, l: &mut Listing) {
         if !shown(forms, s.base, false) {
             continue;
         }
-        let kind = it.map(|i| i.kind);
+        let kind = it.as_ref().map(|i| i.kind);
         let at = matches!(kind, Some(ItemKind::Weapon | ItemKind::Armor)).then(|| s.extra.condition_or_whole());
         let row = Row {
             item: s.base,
             at,
-            name: modded_name(display_name(forms, s.base), s.extra.mods),
+            name: modded_name(display_name(world, s.base), s.extra.mods),
             count: s.count.max(1),
-            weight: it.and_then(|i| i.weight),
-            value: it.and_then(|i| i.worth()),
+            weight: it.as_ref().and_then(|i| i.weight),
+            value: it.as_ref().and_then(|i| i.worth()),
             kind,
             equipped: false,
             quest: world.is_quest_item(s.base),
             condition: at,
-            icon: it.and_then(|i| i.icon.clone()),
+            icon: it.as_ref().and_then(|i| i.icon.clone()),
             price: None,
-            bartered: false, loaded: false,
+            bartered: false, loaded: false, dim: false,
             mods: s.extra.mods,
             mods_value: forms.mods_value(s.base, s.extra.mods),
             folder: None,
             reference: Some(r),
             live: false,
+            source: None,
+            ysi: None,
         };
         l.weight += f64::from(row.weight.unwrap_or(0.0)) * f64::from(row.count);
         l.value += (row.value.unwrap_or(0) + row.mods_value) as i64 * row.count as i64;
@@ -521,15 +639,20 @@ impl Category {
         Self::ORDER[(i + by).rem_euclid(n) as usize]
     }
 
-    /// The player's list title [observed: "ITEMS", "MISC"; the others hypotheses].
+    /// The player's list title [observed: "ITEMS", "MISC"; the others hypotheses]. A
+    /// localized install's language plugin names them (`sContainerItemsTitle`,
+    /// `sInventoryWeapons` … `sInventoryAmmo`) [observed: the GMST records of a Russian install's `FalloutNV_lang.esp`, read with `fnvtool esm decode --edid`, 2026-12-14, #5956;
+    /// hypothesis: `sContainerItemsTitle` is the menus' word for all items, by its
+    /// name], and its words are shown; else ours in the language shown.
     pub fn title(self) -> &'static str {
+        use crate::pipboy::labels::word;
         match self {
-            Category::All => "ITEMS",
-            Category::Weapons => "WEAPONS",
-            Category::Apparel => "APPAREL",
-            Category::Aid => "AID",
-            Category::Misc => "MISC",
-            Category::Ammo => "AMMO",
+            Category::All => word("sContainerItemsTitle", "ITEMS"),
+            Category::Weapons => word("sInventoryWeapons", "WEAPONS"),
+            Category::Apparel => word("sInventoryApparel", "APPAREL"),
+            Category::Aid => word("sInventoryAid", "AID"),
+            Category::Misc => word("sInventoryMisc", "MISC"),
+            Category::Ammo => word("sInventoryAmmo", "AMMO"),
         }
     }
 }
@@ -559,7 +682,17 @@ impl RowKey {
     pub fn at(rows: &[Row], index: usize) -> Option<RowKey> {
         let row = rows.get(index)?;
         let (units, reference) = (row.units(), row.reference);
-        let nth = rows[..index].iter().filter(|r| r.units() == units && r.reference == reference).count() as u32;
+        let nth = match row.folder {
+            Some(FolderRow::Open(Folder::Ysi(id))) => 0x8000_0000 | id,
+            _ => rows[..index]
+                .iter()
+                .filter(|r| {
+                    r.units() == units
+                        && r.reference == reference
+                        && !matches!(r.folder, Some(FolderRow::Open(Folder::Ysi(_))))
+                })
+                .count() as u32,
+        };
         Some(RowKey { units, reference, nth })
     }
 }
@@ -586,6 +719,11 @@ pub enum Command {
     /// The next commands hold only if the row is still there ([`MenuModel::row_is`]);
     /// `crate::menu::apply_input` drops them otherwise.
     Expect(RowGuard),
+    /// Internal one-shot touch envelope. Only menu::apply_input may resolve it
+    /// against its exact live barter guard; the plain model treats it as a no-op.
+    CommitBarter(u64),
+    /// One-shot normal-presentation touch, resolved only by menu::apply_input.
+    CommitNormalBarter(u64),
     Up,
     Down,
     PageUp,
@@ -609,6 +747,9 @@ pub enum Command {
     /// from the container, store from the player). Barter: put one unit up, or take one
     /// back. Inventory: equip or unequip it (aid items are used).
     One,
+    /// Container and barter menus: move one unit without opening the quantity prompt
+    /// (`quantity-select-short-keys` Ctrl shortcut, #3799) [design].
+    OneSingle,
     /// Container and barter menus: the same for the whole selected stack.
     Stack,
     /// Container menu: take everything from the container.
@@ -620,6 +761,9 @@ pub enum Command {
     Accept,
     /// Inventory: drop one unit of the selected stack into the world.
     Drop,
+    /// Inventory: drop one unit without opening the quantity prompt
+    /// (`quantity-select-short-keys` Ctrl shortcut, #3799) [design].
+    DropSingle,
     /// Inventory: drop the whole selected stack.
     DropStack,
     /// Inventory: leave the open Misc folder ([`Folder`]).
@@ -657,9 +801,15 @@ pub struct Quantity {
     /// The row it is for.
     pub side: Side,
     pub row: usize,
+    /// Stable item identity when the list can reorder while the prompt is open (co-op barter).
+    pub item: Option<FormId>,
+    /// Stable row-units identity when multiple rows share `item` (condition/mods in co-op barter).
+    pub units: Option<Units>,
     /// The stack's size, the most it can move.
     pub max: i32,
     pub amount: i32,
+    /// The prompt's line instead of "How many?" (the co-op trade's price, `crate::coop_social::barter`).
+    pub label: Option<&'static str>,
 }
 
 impl Quantity {
@@ -714,6 +864,14 @@ pub struct Trade {
     /// A script's price multipliers, buying and selling (SetBarterPriceMult,
     /// `fnv_game::nvse_jip12`), in place of the rules'.
     pub mult_set: [Option<f32>; 2],
+    /// Items hidden by `HideItemBarterEx` for this merchant (`1` hidden on vendor's side,
+    /// `2` hidden on player's side, `3` hidden on both) [documented: HideItemBarterEx].
+    pub hidden: BTreeMap<FormId, i64>,
+    /// Other containers whose goods the merchant sells beside its stock ([`owned_stock`],
+    /// #6167: owned by an Allow Sell faction of the merchant's, or by the merchant and moved
+    /// there by a script): listed in its column and bought from after the stock. What the player
+    /// sells still goes into [`Trade::stock`].
+    pub also_from: Vec<FormId>,
 }
 
 /// Whether the merchant sells an item: `None` when it does, else the name of the service
@@ -766,11 +924,43 @@ impl Trade {
         [self.mult(Side::Container), self.mult(Side::Player)]
     }
 
+    /// What holds a side's caps, in the order they are paid from: the merchant's stock,
+    /// then the merchant's own inventory when the stock is a merchant container. The Sink
+    /// CIU (Old World Blues) keeps its 10000 caps in its own CNTO and its merchant
+    /// container is an empty footlocker (#9033); caravan already counts both
+    /// (`caravan::caps_of`, caravan.md §3) [hypothesis: the original pays from both;
+    /// observer check 9033-merchant-own-caps].
+    fn caps_holders(&self, side: Side) -> impl Iterator<Item = FormId> {
+        let own = (side == Side::Container && self.stock != self.merchant).then_some(self.merchant);
+        std::iter::once(self.holder(side)).chain(own)
+    }
+
+    /// The caps a side holds ([`Trade::caps_holders`]); a merchant with no inventory of its
+    /// own adds none.
+    fn caps_held(&self, world: &mut World<'_>, side: Side) -> Result<i32, SimError> {
+        let mut n = world.item_count(self.holder(side), self.caps)?.max(0);
+        for h in self.caps_holders(side).skip(1) {
+            n = n.saturating_add(world.item_count(h, self.caps).unwrap_or(0).max(0));
+        }
+        Ok(n)
+    }
+
     /// What holds a side's items.
     fn holder(&self, side: Side) -> FormId {
         match side {
             Side::Container => self.stock,
             Side::Player => PLAYER,
+        }
+    }
+
+    /// Whether `HideItemBarterEx` hides `item` on `side` (`1` hidden on vendor's side,
+    /// `2` hidden on player's side, `3` hidden on both) [documented: HideItemBarterEx].
+    pub fn is_hidden(&self, item: FormId, side: Side) -> bool {
+        match self.hidden.get(&item).copied().unwrap_or(0) {
+            1 => side == Side::Container,
+            2 => side == Side::Player,
+            3 => true,
+            _ => false,
         }
     }
 
@@ -806,6 +996,10 @@ pub struct MenuModel {
     /// The two columns change category together (the Matching Categories tweak, set
     /// by `crate::tweaks`).
     pub sync_categories: bool,
+    /// When `sync_categories` is on, keep an emptied non-All category selected instead of
+    /// switching both columns back to All (`bPreventSwitchWhenEmptyingCategory`, set by
+    /// `crate::tweaks`).
+    pub prevent_switch_when_emptying_category: bool,
     /// The player cannot offer items in a barter (the No Selling tweak, set by
     /// `crate::tweaks`).
     pub no_selling: bool,
@@ -821,6 +1015,14 @@ pub struct MenuModel {
     /// Respects Companion Carry Cap tweak, set by `crate::menu` before a store): the
     /// quantity asked stops at what it can still carry.
     pub companion_carry: Option<f32>,
+    /// The container is a teammate whose Carry Weight this is (set by `crate::menu` before
+    /// every command that moves items, whatever the tweaks): what the player gives it stops
+    /// at that weight, with its name and the load order's `sTeammateOverencumbered` (#7067).
+    pub teammate_capacity: Option<f32>,
+    /// Items went between the two lists since the menu opened (set by `crate::menu`):
+    /// closing a container menu on a living actor then has him review his equipment
+    /// (`fnv_game::functions::review_after_trade`, #6092).
+    pub moved_items: bool,
     /// The player's menu tweaks, set by `crate::tweaks`: Take All leaves the menu open;
     /// equipped items are left out of the player's side in barter and containers;
     /// category titles in title case.
@@ -832,6 +1034,12 @@ pub struct MenuModel {
     confirming_take_all: bool,
     /// The player's Store All tweak: Shift with Take All stores instead.
     pub store_all: bool,
+    /// Named NVForever option `quantity-select-short-keys` (off by default; #3799):
+    /// Shift transfers/drops the full stack, Ctrl transfers/drops one unit skipping the
+    /// quantity prompt, and picking up a weightless stack (`count > 1`) from a container
+    /// opens the quantity prompt [documented: JIP LN v57.30 `jip_nvse.ini`
+    /// `bQttSelectShortKeys`; design: docs/spec-notes/quantity-select-short-keys.md].
+    pub qtt_select_short_keys: bool,
     /// The player's tweak: the barter figure shows the whole total, past what the
     /// merchant can pay [design: docs/design/tweaks.md].
     pub full_barter_total: bool,
@@ -850,12 +1058,24 @@ pub struct MenuModel {
     /// The ammo the player's carried weapons can fire, listed first in the inventory
     /// under the player's Sort Equipable Ammo tweak (empty: no such order) [design: docs/design/tweaks.md].
     pub usable_ammo: Vec<FormId>,
+    /// Whether tile adapters should instantiate `ySIImage` row icons (`yUI.ini`
+    /// `[Sorting and Icons] bAddInventoryIcons`, gated by `bSortingIcons`) [design:
+    /// `docs/spec-notes/yui-ini.md`].
+    pub ysi_icons: bool,
     /// The ammo the player's weapon loads now (`crate::combat::Combat::player_ammo`, set by
     /// `crate::tweaks` each frame): its row in the player's inventory carries the
     /// equipped mark; in a container's player column too under the player's Containers
     /// Show Equipped Ammo tweak (`ammo_mark_in_containers`).
     pub current_ammo: Option<FormId>,
     pub ammo_mark_in_containers: bool,
+    /// The ammo the player's weapon can fire (`fnv_combat::data::FormStore::ammo_choices`
+    /// of `crate::combat::Combat::player_weapon`, set by `crate::tweaks` each frame):
+    /// every other ammo row of the player's inventory is dimmed (`Row::dim`). Empty
+    /// with the fists out (every ammo row dim); `None` when not known (no dimming).
+    pub firable_ammo: Option<Vec<FormId>>,
+    /// What the log last said of the Ammo tab's rows ([`MenuModel::refresh`]): said again
+    /// only when it changes.
+    ammo_told: String,
     pub title_case_categories: bool,
     /// The price of things worth nothing in a barter (the tweak; 0: as they are).
     pub free_item_price: f32,
@@ -870,6 +1090,8 @@ pub struct MenuModel {
     pub title: String,
     /// The last command's result or error, shown in the menu.
     pub status: Option<String>,
+    /// The respawn subtitle resolved when an ordinary container opens.
+    pub(super) respawn_warning: Option<String>,
     /// References created by drops (the simulation has them; nothing renders them yet).
     pub dropped: Vec<FormId>,
     /// The barter menu's trade.
@@ -880,11 +1102,28 @@ pub struct MenuModel {
     amount: Option<i32>,
     /// The container menu is picking a living actor's pocket ([`Steal`]).
     pub steal: Option<Steal>,
-    /// Inventory: the Misc folder open, if any ([`Folder`]).
+    /// A co-op guest's container menu: quest items are the host's (it carries the
+    /// quests) and are not listed (design).
+    pub guest: bool,
+    /// Inventory: the folder open, if any ([`Folder`]).
     pub folder: Option<Folder>,
+    /// Inventory: active Pip-Boy ySI category & subfolder definitions (empty in vanilla or
+    /// when `yUI.ini` `[Sorting and Icons] bEnableCategories = 0`) [design:
+    /// `docs/spec-notes/yui-ini.md`].
+    ysi_categories: fnv_game::yui_ini::YsiCategoryIndex,
+    /// Inventory: ancestor stack of open [`Folder::Ysi`] indices for multi-level subfolder
+    /// navigation (`Back` pops back to the parent category before returning to tab root).
+    ysi_folder_stack: Vec<u32>,
+    /// Inventory: ySI category just exited via `Back`, restored onto the matching category
+    /// row when [`MenuModel::apply_ysi_options`] rebuilds folded rows.
+    last_exited_folder: Option<Folder>,
     /// Inventory: the player's Caravan cards, one entry a card, set by the engine from
     /// the scripts' game ([`MenuModel::set_cards`]).
     pub cards: Vec<FormId>,
+    /// A co-op trade between two players drawn on the barter screen
+    /// (`crate::coop_social::barter`): its rows and commands are that module's, not
+    /// [`MenuModel::apply`]'s.
+    pub coop: bool,
 }
 
 /// What a command did besides changing the model.
@@ -915,6 +1154,9 @@ pub struct Applied {
     /// World references the player picked up from the menu (a corpse's dropped weapon,
     /// [`Row::reference`]): gone from the world, as a pick-up there would leave them.
     pub picked: Vec<FormId>,
+    /// World references the player bought from the merchant ([`buy_owned_loose`]): gone
+    /// from the world as [`Applied::picked`], but paid for, never theft (#5913).
+    pub bought: Vec<FormId>,
 }
 
 /// Take a corpse's dropped weapon from its loot menu: the player picks the reference up,
@@ -928,6 +1170,199 @@ fn take_reference(world: &mut World<'_>, r: FormId, picked: &mut Vec<FormId>) ->
         }
         _ => Ok(0),
     }
+}
+
+/// The merchant's own items lying loose beside it, which its barter menu offers as well
+/// as its stock: the item references in the merchant's cell owned by it (its base or its
+/// reference), enabled and not taken, however far from it [observed: observer checks 256
+/// and its follow-up, 2026-11-28, #3350: Blake's barter menu listed `VBSPsychologyBook`
+/// and `VBSPediatricsBook`, persistent references owned by him on the Crimson Caravan's
+/// ground, and also his owned loose beer (one row of 8) and 0x00032C75 (one row of 4),
+/// which are not persistent; none of them was in his merchant container or his own
+/// inventory. Hypothesis: the reach is his cell, by the counts (more units than lie
+/// within 320 units of him); ownership by his faction or by the cell is not counted, as
+/// it was not checked].
+pub fn owned_loose(world: &World<'_>, merchant: FormId) -> Vec<FormId> {
+    let placed = world.placed;
+    let (cell, base) = match world.peek(merchant) {
+        Some(s) => (s.cell, s.base),
+        None => match placed.get(merchant) {
+            Some(p) => (p.cell, p.base),
+            None => return Vec::new(),
+        },
+    };
+    let Some(cell) = cell else { return Vec::new() };
+    let owns = |o: Option<FormId>| o.is_some_and(|o| o == base || o == merchant);
+    placed
+        .by_cell
+        .get(&cell)
+        .into_iter()
+        .flatten()
+        .copied()
+        .filter(|&r| {
+            let Some(p) = placed.get(r) else { return false };
+            let (item, gone, owner) = match world.peek(r) {
+                Some(s) => (s.base, s.deleted(), s.extra.owner),
+                None => (p.base, false, p.owner),
+            };
+            !gone && owns(owner) && world.forms.item(item).is_some() && world.is_enabled(r).unwrap_or(false)
+        })
+        .collect()
+}
+
+/// The containers besides its stock whose goods a merchant sells (#6167): container
+/// references now in the merchant's cell, enabled and not deleted, the stock and the
+/// merchant themselves left out, that are
+/// - owned by one of `factions` (the merchant's factions with the Allow Sell flag)
+///   [documented: GECK Category:Factions, Allow Sell, "vendors of the faction may sell
+///   items the faction owns" (docs/spec-notes/actor-behaviour.md §3)]; or
+/// - owned by the merchant (its base or its reference) and in a cell other than the one
+///   the plugin places them in: a script moved them there (MoveTo), as Gun Runners'
+///   Arsenal moves Mick's chest (`NVDLC05VendorContainerMickAndRalphREF`, owned by
+///   VFSMick, placed in the holding cell `NVDLC05VendorChestsCell`) to his shop
+///   [observed: fnvtool on the owner's GunRunnersArsenal.esm, 2026-12-06]. The cell now
+///   is the reference's saved state, so it holds after a save and load.
+///
+/// A container the merchant owns that is still in its authored cell (Blake's stand
+/// boxes) is not sold from: taking from it stays a theft [hypothesis: maintainer decision
+/// 2026-12-06 on #6193, until question 3 of observer check 6167-allow-sell-containers
+/// answers]. The reach, the merchant's cell, is as for [`owned_loose`] [hypothesis: the
+/// same observer check].
+pub fn owned_stock(world: &World<'_>, merchant: FormId, stock: FormId, factions: &[FormId]) -> Vec<FormId> {
+    let placed = world.placed;
+    let (cell, base) = match world.peek(merchant) {
+        Some(s) => (s.cell, s.base),
+        None => match placed.get(merchant) {
+            Some(p) => (p.cell, p.base),
+            None => return Vec::new(),
+        },
+    };
+    let Some(cell) = cell else { return Vec::new() };
+    let mut here: Vec<FormId> = placed.by_cell.get(&cell).into_iter().flatten().copied().filter(|&r| world.peek(r).is_none_or(|s| s.cell == Some(cell))).collect();
+    world.changed_in_cell(cell, &mut here);
+    here.sort();
+    here.dedup();
+    here.retain(|&r| {
+        if r == stock || r == merchant {
+            return false;
+        }
+        let (item, gone, owner) = match world.peek(r) {
+            Some(s) => (s.base, s.deleted(), s.extra.owner),
+            None => match placed.get(r) {
+                Some(p) => (p.base, false, p.owner),
+                None => return false,
+            },
+        };
+        // Moved: its cell now is not the one the plugin places it in.
+        let moved = placed.get(r).is_some_and(|p| p.cell != Some(cell));
+        let sold = owner.is_some_and(|o| factions.contains(&o) || (moved && (o == base || o == merchant)));
+        sold && !gone && world.forms.sig(item) == Some(*b"CONT") && world.is_enabled(r).unwrap_or(false)
+    });
+    here
+}
+
+/// Add `container`'s rows ([`listing`]) to the merchant's column: each to a row of the
+/// same units if there is one.
+fn add_listing(world: &mut World<'_>, container: FormId, l: &mut Listing) -> Result<(), SimError> {
+    let more = listing(world, container)?;
+    if more.rows.is_empty() {
+        return Ok(());
+    }
+    l.weight += more.weight;
+    l.value += more.value;
+    l.hidden += more.hidden;
+    for r in more.rows {
+        match l.rows.iter_mut().find(|row| row.item == r.item && row.at == r.at && row.mods == r.mods && row.reference.is_none() && r.reference.is_none()) {
+            Some(row) => row.count += r.count,
+            None => l.rows.push(r),
+        }
+    }
+    sort_rows(&mut l.rows);
+    Ok(())
+}
+
+/// Add the merchant's owned loose items ([`owned_loose`]) to its column: one row per
+/// item, its units added to a row of the same units (stock or loose) if there is one
+/// [observed: Blake's eight loose beers are one row, observer follow-up to check 256].
+fn add_owned_loose(world: &World<'_>, merchant: FormId, l: &mut Listing) {
+    let forms = world.forms;
+    let mut added = false;
+    for r in owned_loose(world, merchant) {
+        let (item, count) = match world.peek(r) {
+            Some(s) => (s.base, s.count.max(1)),
+            None => match world.placed.get(r) {
+                Some(p) => (p.base, p.count.unwrap_or(1).max(1)),
+                None => continue,
+            },
+        };
+        if !shown(forms, item, false) {
+            continue;
+        }
+        let it = forms.item(item);
+        l.weight += f64::from(it.as_ref().and_then(|i| i.weight).unwrap_or(0.0)) * f64::from(count);
+        l.value += it.as_ref().and_then(|i| i.worth()).unwrap_or(0) as i64 * count as i64;
+        if let Some(row) = l.rows.iter_mut().find(|row| row.item == item && row.at.is_none() && row.mods == 0) {
+            row.count += count;
+            continue;
+        }
+        l.rows.push(Row {
+            item,
+            at: None,
+            name: display_name(world, item),
+            count,
+            weight: it.as_ref().and_then(|i| i.weight),
+            value: it.as_ref().and_then(|i| i.worth()),
+            kind: it.as_ref().map(|i| i.kind),
+            equipped: false,
+            quest: world.is_quest_item(item),
+            condition: None,
+            icon: it.as_ref().and_then(|i| i.icon.clone()),
+            price: None,
+            bartered: false,
+            loaded: false,
+            dim: false,
+            mods: 0,
+            mods_value: 0,
+            folder: None,
+            reference: Some(r),
+            live: false,
+            source: None,
+            ysi: None,
+        });
+        added = true;
+    }
+    if added {
+        sort_rows(&mut l.rows);
+    }
+}
+
+/// Buy `left` units of `item` from the merchant's owned loose items ([`owned_loose`]):
+/// each reference goes into the player's inventory (owned by no one: bought, not
+/// stolen) and leaves the world, as a pick-up there would ([`Applied::bought`]). Returns
+/// the units moved.
+fn buy_owned_loose(world: &mut World<'_>, merchant: FormId, item: FormId, mut left: i32, bought: &mut Vec<FormId>) -> Result<i32, SimError> {
+    let mut moved = 0;
+    for r in owned_loose(world, merchant) {
+        if left <= 0 {
+            break;
+        }
+        let s = world.get(r)?;
+        if s.base != item {
+            continue;
+        }
+        let have = s.count.max(1);
+        let n = have.min(left);
+        if n < have {
+            s.count = have - n;
+        }
+        world.add_item(PLAYER, item, n)?;
+        if n == have {
+            world.set_deleted(r, true)?;
+        }
+        bought.push(r);
+        (moved, left) = (moved + n, left - n);
+    }
+    Ok(moved)
 }
 
 /// The container menu on a living actor's inventory while the player sneaks: each take
@@ -1011,7 +1446,7 @@ impl MenuModel {
     /// Open the container menu. Fails when the reference has no inventory.
     pub fn open_container(world: &mut World<'_>, container: FormId) -> Result<MenuModel, SimError> {
         let base = world.get(container)?.base;
-        let title = display_name(world.forms, base);
+        let title = display_name(world, base);
         let mut m = MenuModel::empty(Mode::Container(container), title);
         m.focus = Side::Container;
         m.refresh(world)?;
@@ -1030,7 +1465,7 @@ impl MenuModel {
     /// when either has no inventory.
     pub fn open_barter(world: &mut World<'_>, merchant: FormId, stock: FormId, caps: FormId, skill: f32, discount: i32) -> Result<MenuModel, SimError> {
         let base = world.get(merchant)?.base;
-        let title = display_name(world.forms, base);
+        let title = display_name(world, base);
         let mut m = MenuModel::empty(Mode::Barter(merchant), title);
         m.trade = Some(Trade {
             merchant,
@@ -1045,10 +1480,20 @@ impl MenuModel {
             sells: None,
             withheld: Vec::new(),
             mult_set: [None; 2],
+            hidden: BTreeMap::new(),
+            also_from: Vec::new(),
         });
         m.focus = Side::Player;
         m.refresh(world)?;
         Ok(m)
+    }
+
+    /// Sell from `containers` too ([`owned_stock`]), and list the trade again.
+    pub fn set_also_from(&mut self, world: &mut World<'_>, containers: Vec<FormId>) -> Result<(), SimError> {
+        if let Some(t) = self.trade.as_mut() {
+            t.also_from = containers;
+        }
+        self.refresh(world)
     }
 
     /// Limit the merchant's rows to what it sells, and list the trade again.
@@ -1059,7 +1504,26 @@ impl MenuModel {
         self.refresh(world)
     }
 
-    fn empty(mode: Mode, title: String) -> MenuModel {
+    /// Apply active `HideItemBarterEx` item flags for this merchant and list the trade again.
+    pub fn set_barter_hidden(&mut self, world: &mut World<'_>, hidden: BTreeMap<FormId, i64>) -> Result<(), SimError> {
+        if let Some(t) = self.trade.as_mut() {
+            t.hidden = hidden;
+        }
+        self.refresh(world)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_empty(mode: Mode) -> MenuModel {
+        Self::empty(mode, String::new())
+    }
+
+    /// Test-only empty inventory model for unit tests without a synthetic player plugin.
+    #[cfg(test)]
+    pub(crate) fn empty_inventory() -> MenuModel {
+        MenuModel::empty(Mode::Inventory, "Inventory".into())
+    }
+
+    pub(crate) fn empty(mode: Mode, title: String) -> MenuModel {
         MenuModel {
             mode,
             search: Default::default(),
@@ -1072,15 +1536,19 @@ impl MenuModel {
             lists: [Listing::default(), Listing::default()],
             category: [Category::All; 2],
             sync_categories: false,
+            prevent_switch_when_emptying_category: true,
             no_selling: false,
             vendor_lists_both: false,
             hide_misc_quest: false,
             sort: SortBy::Name,
             companion_carry: None,
+            teammate_capacity: None,
+            moved_items: false,
             take_all_stays: false,
             take_all_confirm: None,
             confirming_take_all: false,
             store_all: false,
+            qtt_select_short_keys: false,
             full_barter_total: false,
             barter_caps_change: false,
             hide_equipped_barter: false,
@@ -1090,8 +1558,11 @@ impl MenuModel {
             hide_hotkeyed_repair: false,
             hotkeyed: Vec::new(),
             usable_ammo: Vec::new(),
+            ysi_icons: true,
             current_ammo: None,
+            firable_ammo: None,
             ammo_mark_in_containers: false,
+            ammo_told: String::new(),
             title_case_categories: false,
             free_item_price: 0.0,
             barter_kind_mults: None,
@@ -1099,13 +1570,19 @@ impl MenuModel {
             encumbrance: Err(String::new()),
             title,
             status: None,
+            respawn_warning: None,
             dropped: Vec::new(),
             trade: None,
             quantity: None,
             amount: None,
             steal: None,
+            guest: false,
             folder: None,
+            ysi_categories: fnv_game::yui_ini::YsiCategoryIndex::default(),
+            ysi_folder_stack: Vec::new(),
+            last_exited_folder: None,
             cards: Vec::new(),
+            coop: false,
         }
     }
 
@@ -1159,10 +1636,17 @@ impl MenuModel {
                 }
                 let forms = world.forms;
                 let all = l.rows.len();
-                l.rows.retain(|r| self.category[side as usize].holds_item(r.kind, forms.item(r.item)));
+                l.rows.retain(|r| self.category[side as usize].holds_item(r.kind, forms.item(r.item).as_deref()));
                 self.filtered[side as usize] = all - l.rows.len();
                 if side == Side::Container && self.steal.as_ref().is_some_and(|s| !s.worn) {
                     l.rows.retain(|r| !r.equipped);
+                }
+                if side == Side::Container && self.guest {
+                    let before = l.rows.len();
+                    l.rows.retain(|r| !r.quest);
+                    if l.rows.len() != before {
+                        bevy::log::info!("menu: {} quest item row(s) left out: the host's quests' (co-op guest)", before - l.rows.len());
+                    }
                 }
                 // The player's tweak keeps worn things out of a container's exchange [design: docs/design/tweaks.md].
                 if side == Side::Player && self.hide_equipped_containers && matches!(self.mode, Mode::Container(_)) {
@@ -1186,6 +1670,26 @@ impl MenuModel {
                         r.loaded = true;
                     }
                 }
+                // Ammo the weapon cannot fire is dimmed in the Pip-Boy; a weapon's other
+                // kinds stay at full strength, and with the fists out every ammo row is dim
+                // [observed: observer check 288, #3442].
+                if side == Side::Player && self.mode == Mode::Inventory {
+                    mark_dim(&mut l.rows, self.firable_ammo.as_deref());
+                }
+                // The Ammo tab's rows in the log, so a report about its marks can be read
+                // (#3442): how many, and which carries the loaded mark.
+                if self.mode == Mode::Inventory && self.category[side as usize] == Category::Ammo {
+                    let marked = match (l.rows.iter().find(|r| r.loaded), self.current_ammo) {
+                        (Some(r), _) => format!("{:?} ({}) carries the loaded mark", r.name, r.item),
+                        (None, Some(a)) => format!("none carries the loaded mark: the weapon loads {a}, which is not in the list"),
+                        (None, None) => "none carries the loaded mark: the weapon loads no ammo".to_string(),
+                    };
+                    let told = format!("menu: Ammo tab: {} rows, {marked}", l.rows.len());
+                    if told != self.ammo_told {
+                        bevy::log::info!("{told}");
+                        self.ammo_told = told;
+                    }
+                }
                 // The player's tweak: the list by value or weight, the most first, name
                 // order kept between equals [design: docs/design/tweaks.md].
                 if self.mode == Mode::Inventory {
@@ -1196,7 +1700,7 @@ impl MenuModel {
                     if self.hide_misc_quest {
                         l.rows.retain(|r| !r.quest);
                     }
-                    self.fold(&mut l, forms);
+                    self.fold(&mut l, world);
                 }
                 self.lists[side as usize] = l;
             }
@@ -1217,6 +1721,327 @@ impl MenuModel {
         Ok(())
     }
 
+    /// Install the active Pip-Boy ySI category & subfolder definitions (`None` clears them
+    /// so vanilla inventory listing is restored). Resets an open `Folder::Ysi` if its index
+    /// no longer exists in the updated table [design: `docs/spec-notes/yui-ini.md`].
+    pub fn set_ysi_categories(&mut self, index: Option<fnv_game::yui_ini::YsiCategoryIndex>) {
+        self.ysi_categories = index.unwrap_or_default();
+        if let Some(Folder::Ysi(id)) = self.folder {
+            if id as usize >= self.ysi_categories.categories.len() {
+                self.folder = None;
+                self.ysi_folder_stack.clear();
+                self.last_exited_folder = None;
+            }
+        }
+    }
+
+    /// Pip-Boy Inventory tab index (`0..=4`) matching ySI JSON `"tab"` values (`None` for
+    /// `Category::All`).
+    fn tab_index(cat: Category) -> Option<u8> {
+        match cat {
+            Category::Weapons => Some(0),
+            Category::Apparel => Some(1),
+            Category::Aid => Some(2),
+            Category::Misc => Some(3),
+            Category::Ammo => Some(4),
+            Category::All => None,
+        }
+    }
+
+    fn has_ysi_categories_for_tab(&self, tab: u8) -> bool {
+        self.ysi_categories.categories.iter().any(|c| c.tab == tab)
+    }
+
+    fn ysi_category_name(&self, id: u32) -> &str {
+        self.ysi_categories
+            .categories
+            .get(id as usize)
+            .map_or("Category", |c| c.name.as_str())
+    }
+
+    /// Walk `cat_id` -> ancestors up to root, returning `[root, ..., cat_id]`.
+    fn ysi_category_chain(&self, mut cat_id: u32) -> Vec<u32> {
+        let mut chain = Vec::new();
+        for _ in 0..16 {
+            let Some(def) = self.ysi_categories.categories.get(cat_id as usize) else {
+                break;
+            };
+            if chain.contains(&cat_id) {
+                break;
+            }
+            chain.push(cat_id);
+            let Some(parent) = def.parent else {
+                break;
+            };
+            cat_id = parent;
+        }
+        chain.reverse();
+        chain
+    }
+
+    /// Attach resolved ySI sorting tags and icon display metadata to all non-folder rows,
+    /// re-sorting each column's item rows while keeping folder rows (`Keyring`, `Caravan
+    /// Cards`, `Back`) pinned at the top and preserving bartered-first, usable-ammo-first,
+    /// `SortBy` (`Value`/`Weight`), and each column's selected row [design:
+    /// `docs/spec-notes/ysi-filename.md`].
+    pub fn apply_ysi(&mut self, resolve: impl FnMut(FormId) -> Option<fnv_game::ui_ysi::YsiItemDisplay>) {
+        self.apply_ysi_options(true, true, resolve);
+    }
+
+    /// Honor `yUI.ini` `[Sorting and Icons]` `bSortInventory` (`sort_by_tag`),
+    /// `bAddInventoryIcons` (`add_icons`), and `bEnableCategories` (via
+    /// [`MenuModel::set_ysi_categories`]) independently while preserving folder prefix rows,
+    /// bartered-first, usable-ammo-first, `SortBy`, and column selection [design:
+    /// `docs/spec-notes/yui-ini.md`].
+    pub fn apply_ysi_options(
+        &mut self,
+        sort_by_tag: bool,
+        add_icons: bool,
+        mut resolve: impl FnMut(FormId) -> Option<fnv_game::ui_ysi::YsiItemDisplay>,
+    ) {
+        self.ysi_icons = add_icons;
+        let has_ysi_cats = self.mode == Mode::Inventory && !self.ysi_categories.categories.is_empty();
+        let columns = self.columns();
+        for &side in columns {
+            let i = side as usize;
+            let keep = self.selected_row(side).map(|r| (r.units(), r.bartered, r.folder, r.live));
+            let rows = &mut self.lists[i].rows;
+            let folder_prefix = rows.iter().take_while(|r| r.folder.is_some()).count();
+            let items = &mut rows[folder_prefix..];
+            if !sort_by_tag && !add_icons && !(side == Side::Player && has_ysi_cats) {
+                for r in items.iter_mut() {
+                    r.ysi = None;
+                }
+                continue;
+            }
+            for r in items.iter_mut() {
+                if r.folder.is_none() {
+                    r.ysi = resolve(r.item);
+                }
+            }
+            if side == Side::Player && has_ysi_cats {
+                self.fold_ysi_categories(sort_by_tag, add_icons, keep);
+                continue;
+            }
+            sort_rows_by(items, sort_by_tag);
+            if self.mode == Mode::Inventory && !self.usable_ammo.is_empty() {
+                items.sort_by_key(|r| !self.usable_ammo.contains(&r.item));
+            }
+            if self.mode == Mode::Inventory {
+                self.sort.apply(items);
+            }
+            if !add_icons {
+                for r in items.iter_mut() {
+                    r.ysi = None;
+                }
+            }
+            let at = keep.and_then(|k| self.lists[i].rows.iter().position(|r| (r.units(), r.bartered, r.folder, r.live) == k));
+            self.selected[i] = at.unwrap_or(self.selected[i]).min(self.lists[i].rows.len().saturating_sub(1));
+            self.ensure_visible(side);
+        }
+    }
+
+    /// Group the player's Pip-Boy inventory rows into clickable ySI category and nested
+    /// subfolder rows when `yUI.ini` `[Sorting and Icons] bEnableCategories = 1` and the
+    /// active tab has category definitions [design: `docs/spec-notes/yui-ini.md`].
+    fn fold_ysi_categories(
+        &mut self,
+        sort_by_tag: bool,
+        add_icons: bool,
+        keep: Option<(Units, bool, Option<FolderRow>, bool)>,
+    ) {
+        let i = Side::Player as usize;
+        let Some(tab) = Self::tab_index(self.category[i]).filter(|&t| self.has_ysi_categories_for_tab(t)) else {
+            let rows = &mut self.lists[i].rows;
+            let folder_prefix = rows.iter().take_while(|r| r.folder.is_some()).count();
+            let items = &mut rows[folder_prefix..];
+            sort_rows_by(items, sort_by_tag);
+            if !self.usable_ammo.is_empty() {
+                items.sort_by_key(|r| !self.usable_ammo.contains(&r.item));
+            }
+            self.sort.apply(items);
+            if !add_icons {
+                for r in items.iter_mut() {
+                    r.ysi = None;
+                }
+            }
+            let at = keep.and_then(|k| self.lists[i].rows.iter().position(|r| (r.units(), r.bartered, r.folder, r.live) == k));
+            self.selected[i] = at.unwrap_or(self.selected[i]).min(self.lists[i].rows.len().saturating_sub(1));
+            self.ensure_visible(Side::Player);
+            return;
+        };
+
+        // Guard against duplicate folding if `apply_ysi_options` is called twice without a
+        // fresh `refresh`.
+        let already_folded = self.lists[i]
+            .rows
+            .iter()
+            .any(|r| matches!(r.folder, Some(FolderRow::Open(Folder::Ysi(_)))))
+            || (matches!(self.folder, Some(Folder::Ysi(_)))
+                && self.lists[i]
+                    .rows
+                    .first()
+                    .is_some_and(|r| r.folder == Some(FolderRow::Back)));
+        if already_folded {
+            if !add_icons {
+                for r in &mut self.lists[i].rows {
+                    r.ysi = None;
+                }
+            }
+            return;
+        }
+
+        // Active search at tab root keeps all matching items flat so players can search
+        // across collapsed categories directly.
+        let searching = !self.search_text().is_empty();
+        if searching && self.folder.is_none() {
+            let rows = &mut self.lists[i].rows;
+            sort_rows_by(rows, sort_by_tag);
+            if !self.usable_ammo.is_empty() {
+                rows.sort_by_key(|r| !self.usable_ammo.contains(&r.item));
+            }
+            self.sort.apply(rows);
+            if !add_icons {
+                for r in rows.iter_mut() {
+                    r.ysi = None;
+                }
+            }
+            let at = keep.and_then(|k| self.lists[i].rows.iter().position(|r| (r.units(), r.bartered, r.folder, r.live) == k));
+            self.selected[i] = at.unwrap_or(self.selected[i]).min(self.lists[i].rows.len().saturating_sub(1));
+            self.ensure_visible(Side::Player);
+            return;
+        }
+
+        let flat = std::mem::take(&mut self.lists[i].rows);
+        let mut built: Vec<Row> = Vec::new();
+        let mut prefix_back = false;
+
+        match self.folder {
+            None => {
+                // Tab root: group each row under its root category (for this tab) when the
+                // category meets its `min_count` threshold.
+                let mut counts: BTreeMap<u32, usize> = BTreeMap::new();
+                let mut row_root: Vec<Option<u32>> = Vec::with_capacity(flat.len());
+                for r in &flat {
+                    let root = r
+                        .ysi
+                        .as_ref()
+                        .and_then(|y| y.tag.as_deref())
+                        .and_then(|t| self.ysi_categories.tag_to_category.get(t).copied())
+                        .and_then(|cid| self.ysi_category_chain(cid).first().copied())
+                        .filter(|&rid| {
+                            self.ysi_categories
+                                .categories
+                                .get(rid as usize)
+                                .is_some_and(|c| c.tab == tab)
+                        });
+                    if let Some(rid) = root {
+                        *counts.entry(rid).or_insert(0) += 1;
+                    }
+                    row_root.push(root);
+                }
+                let mut emitted: std::collections::BTreeSet<u32> = std::collections::BTreeSet::new();
+                for (r, root) in flat.into_iter().zip(row_root) {
+                    if let Some(rid) = root {
+                        let cat = &self.ysi_categories.categories[rid as usize];
+                        let n = counts.get(&rid).copied().unwrap_or(0);
+                        if n >= cat.min_count.max(1) {
+                            if emitted.insert(rid) {
+                                built.push(Row::of_ysi_category(rid, cat, n as i32));
+                            }
+                            continue;
+                        }
+                    }
+                    built.push(r);
+                }
+            }
+            Some(Folder::Ysi(open_id)) => {
+                prefix_back = true;
+                // Keep only items belonging to `open_id` (directly or under any descendant
+                // subfolder). When not searching, collapse immediate child subfolders whose
+                // item row count meets `child.min_count`.
+                let mut in_folder: Vec<(Row, Option<u32>)> = Vec::new();
+                let mut child_counts: BTreeMap<u32, usize> = BTreeMap::new();
+                for r in flat {
+                    let Some(cid) = r
+                        .ysi
+                        .as_ref()
+                        .and_then(|y| y.tag.as_deref())
+                        .and_then(|t| self.ysi_categories.tag_to_category.get(t).copied())
+                    else {
+                        continue;
+                    };
+                    let chain = self.ysi_category_chain(cid);
+                    let Some(pos) = chain.iter().position(|&id| id == open_id) else {
+                        continue;
+                    };
+                    let immediate_child = (!searching).then(|| chain.get(pos + 1).copied()).flatten();
+                    if let Some(ch) = immediate_child {
+                        *child_counts.entry(ch).or_insert(0) += 1;
+                    }
+                    in_folder.push((r, immediate_child));
+                }
+                let mut emitted: std::collections::BTreeSet<u32> = std::collections::BTreeSet::new();
+                for (r, child) in in_folder {
+                    if let Some(ch) = child {
+                        let cat = &self.ysi_categories.categories[ch as usize];
+                        let n = child_counts.get(&ch).copied().unwrap_or(0);
+                        if n >= cat.min_count.max(1) {
+                            if emitted.insert(ch) {
+                                built.push(Row::of_ysi_category(ch, cat, n as i32));
+                            }
+                            continue;
+                        }
+                    }
+                    built.push(r);
+                }
+            }
+            Some(Folder::Keys | Folder::Cards) => {
+                built = flat;
+            }
+        }
+
+        sort_rows_by(&mut built, sort_by_tag);
+        if !self.usable_ammo.is_empty() {
+            built.sort_by_key(|r| !self.usable_ammo.contains(&r.item));
+        }
+        self.sort.apply(&mut built);
+
+        if prefix_back {
+            let mut rows = Vec::with_capacity(built.len() + 1);
+            rows.push(Row::of_folder(FolderRow::Back, 0));
+            rows.extend(built);
+            built = rows;
+        }
+        if !add_icons {
+            for r in &mut built {
+                r.ysi = None;
+            }
+        }
+        self.lists[i].rows = built;
+
+        let exited = self.last_exited_folder.take();
+        let at = exited
+            .and_then(|f| {
+                self.lists[i]
+                    .rows
+                    .iter()
+                    .position(|r| r.folder == Some(FolderRow::Open(f)))
+            })
+            .or_else(|| {
+                keep.and_then(|k| {
+                    self.lists[i]
+                        .rows
+                        .iter()
+                        .position(|r| (r.units(), r.bartered, r.folder, r.live) == k)
+                })
+            });
+        self.selected[i] = at
+            .unwrap_or(self.selected[i])
+            .min(self.lists[i].rows.len().saturating_sub(1));
+        self.ensure_visible(Side::Player);
+    }
+
     /// The barter lists: each side's own rows less what it put up, and what the other
     /// side put up; prices; the caps on each side and the trade's balance.
     fn refresh_trade(&mut self, world: &mut World<'_>) -> Result<(), SimError> {
@@ -1230,17 +2055,39 @@ impl MenuModel {
         let mut weights = [0.0; 2];
         for side in [Side::Container, Side::Player] {
             let i = side as usize;
-            let l = listing(world, t.holder(side))?;
+            let mut l = listing(world, t.holder(side))?;
+            if side == Side::Container {
+                for &c in &t.also_from {
+                    add_listing(world, c, &mut l)?;
+                }
+                add_owned_loose(world, t.merchant, &mut l);
+            }
             weights[i] = l.weight;
-            t.purse[i] = world.item_count(t.holder(side), t.caps)?;
+            t.purse[i] = t.caps_held(world, side)?;
             let mult = t.mult(side);
             let prices = t.prices;
             let mut withheld = Vec::new();
             own[i] = l
                 .rows
                 .into_iter()
-                // A live explosive (`Row::live`) is not for trade (#1640).
-                .filter(|r| r.item != t.caps && !r.quest && !r.live && !(side == Side::Player && hide_equipped && r.equipped) && !(side == Side::Player && hotkeyed.contains(&r.item)))
+                // Caps, quest items, keys (`ItemKind::Key`, #3432), and live explosives
+                // (`Row::live`, #1640) are not for trade; items hidden by
+                // `HideItemBarterEx` (`t.is_hidden`) stay off the requested side(s).
+                .filter(|r| {
+                    r.item != t.caps
+                        // A merchant's owned loose item is offered though it is a quest
+                        // item (observer check 256: Blake's two books, `owned_loose`).
+                        && (!r.quest || r.reference.is_some())
+                        && !r.live
+                        && r.kind != Some(ItemKind::Key)
+                        && world.resolve_item(r.item).is_none_or(|i| i.kind != ItemKind::Key)
+                        && !t.is_hidden(r.item, side)
+                        && !(side == Side::Player && hide_equipped && r.equipped)
+                        // A merchant with no merchant container trades from its own
+                        // inventory: what it wears or holds is not for sale (#6941).
+                        && !(side == Side::Container && r.equipped)
+                        && !(side == Side::Player && hotkeyed.contains(&r.item))
+                })
                 .filter(|r| {
                     // The player's tweak holds the player's side to the merchant's list too [design: docs/design/tweaks.md].
                     let why = (side == Side::Container || both_sides).then(|| t.sells.as_ref().and_then(|s| (s.0)(r.item))).flatten();
@@ -1253,7 +2100,7 @@ impl MenuModel {
                     // The player's Barter Prices by Kind tweak: the merchant's things are
                     // bought, the player's sold [design: docs/design/tweaks.md].
                     let kind = kind_mults.map_or(1.0, |k| {
-                        let water = world.forms.get(r.item).and_then(|f| f.edid.as_deref()).is_some_and(|e| e.eq_ignore_ascii_case(PURIFIED_WATER));
+                        let water = world.forms.get(r.item).as_deref().and_then(|f| f.edid.as_deref()).is_some_and(|e| e.eq_ignore_ascii_case(PURIFIED_WATER));
                         k.of(side == Side::Container, r.kind, water)
                     });
                     // The player's tweak puts a price on things that are worth nothing [design: docs/design/tweaks.md].
@@ -1294,7 +2141,7 @@ impl MenuModel {
         for side in [Side::Container, Side::Player] {
             let i = side as usize;
             let mut rows = std::mem::take(&mut shown[i]);
-            rows.retain(|r| self.category[i].holds_item(r.kind, world.forms.item(r.item)));
+            rows.retain(|r| self.category[i].holds_item(r.kind, world.forms.item(r.item).as_deref()));
             sort_rows(&mut rows);
             let value = rows.iter().map(|r| r.value.unwrap_or(0) as i64 * r.count as i64).sum();
             self.lists[i] = Listing { rows, weight: weights[i], value, hidden: 0 };
@@ -1304,7 +2151,46 @@ impl MenuModel {
 
     /// The Misc tab's folders: outside them, the keys and the cards are one row each at
     /// the top (only when there are some); inside one, a "Back" row and what it holds.
-    fn fold(&self, l: &mut Listing, forms: &FormStore) {
+    /// When ySI defines Misc-tab categories (`tab == 3`), Caravan cards from `AddCardToPlayer`
+    /// are merged into `l.rows` and vanilla Keyring/Caravan Cards pre-folding is deferred to
+    /// [`MenuModel::fold_ysi_categories`] so ySI's own Misc categories govern grouping.
+    fn fold(&self, l: &mut Listing, world: &World<'_>) {
+        let forms = world.forms;
+        if self.has_ysi_categories_for_tab(3) {
+            if !self.cards.is_empty() {
+                for &card in &self.cards {
+                    match l.rows.iter_mut().find(|r| r.item == card) {
+                        Some(r) => r.count += 1,
+                        None => l.rows.push(Row {
+                            item: card,
+                            at: None,
+                            name: display_name(world, card),
+                            count: 1,
+                            weight: None,
+                            value: None,
+                            kind: Some(ItemKind::CaravanCard),
+                            equipped: false,
+                            quest: false,
+                            condition: None,
+                            icon: forms.item(card).and_then(|i| i.icon.clone()),
+                            price: None,
+                            bartered: false,
+                            loaded: false,
+                            dim: false,
+                            mods: 0,
+                            mods_value: 0,
+                            folder: None,
+                            reference: None,
+                            live: false,
+                            source: None,
+                            ysi: None,
+                        }),
+                    }
+                }
+                sort_rows(&mut l.rows);
+            }
+            return;
+        }
         let (inside, rest): (Vec<Row>, Vec<Row>) = std::mem::take(&mut l.rows).into_iter().partition(|r| Folder::Keys.holds(r.kind) || Folder::Cards.holds(r.kind));
         match self.folder {
             None => {
@@ -1323,7 +2209,7 @@ impl MenuModel {
                             None => held.push(Row {
                                 item: card,
                                 at: None,
-                                name: display_name(forms, card),
+                                name: display_name(world, card),
                                 count: 1,
                                 weight: None,
                                 value: None,
@@ -1333,12 +2219,14 @@ impl MenuModel {
                                 condition: None,
                                 icon: forms.item(card).and_then(|i| i.icon.clone()),
                                 price: None,
-                                bartered: false, loaded: false,
+                                bartered: false, loaded: false, dim: false,
                                 mods: 0,
                                 mods_value: 0,
                                 folder: None,
                                 reference: None,
                                 live: false,
+                                source: None,
+                                ysi: None,
                             }),
                         }
                     }
@@ -1346,6 +2234,30 @@ impl MenuModel {
                 }
                 l.rows = std::iter::once(Row::of_folder(FolderRow::Back, 0)).chain(held).collect();
             }
+        }
+    }
+
+    /// Leave the active folder: pops one level of [`MenuModel::ysi_folder_stack`] for nested
+    /// ySI subfolders or returns to the tab root (`None`), remembering the exited folder so
+    /// selection restores onto its row.
+    fn exit_folder(&mut self, world: &mut World<'_>) -> Result<String, SimError> {
+        match self.folder {
+            Some(Folder::Ysi(leaving)) => {
+                let parent = self.ysi_folder_stack.pop().map(Folder::Ysi);
+                self.last_exited_folder = Some(Folder::Ysi(leaving));
+                self.enter(world, parent)?;
+                Ok(match parent {
+                    Some(Folder::Ysi(pid)) => format!("Back to {}", self.ysi_category_name(pid)),
+                    _ => format!("Back to {}", self.category[Side::Player as usize].title()),
+                })
+            }
+            Some(_) => {
+                self.ysi_folder_stack.clear();
+                self.last_exited_folder = None;
+                self.enter(world, None)?;
+                Ok("Back to Misc".into())
+            }
+            None => Ok(String::new()),
         }
     }
 
@@ -1451,6 +2363,8 @@ impl MenuModel {
                 }
                 self.category[i] = cat;
                 self.folder = None;
+                self.ysi_folder_stack.clear();
+                self.last_exited_folder = None;
                 self.selected[i] = 0;
                 self.scroll[i] = 0;
                 if self.sync_categories {
@@ -1496,12 +2410,12 @@ impl MenuModel {
             Command::Close => out.close = true,
             Command::Back => {
                 if self.mode == Mode::Inventory && self.folder.is_some() {
-                    if let Err(e) = self.enter(world, None) {
+                    if let Err(e) = self.exit_folder(world) {
                         self.status = Some(format!("Cannot list the inventories: {e}"));
                     }
                 }
             }
-            Command::Amount(_) | Command::AmountStep(_) | Command::AmountOk | Command::AmountCancel => {}
+            Command::CommitBarter(_) | Command::CommitNormalBarter(_) | Command::Amount(_) | Command::AmountStep(_) | Command::AmountOk | Command::AmountCancel => {}
             _ => {
                 // The player's Take All Confirmation tweak: the first Take All asks, the next
                 // does it; anything else takes the question back [design: docs/design/tweaks.md].
@@ -1511,20 +2425,44 @@ impl MenuModel {
                     self.status = Some(format!("Take all {n} items? Take All again to confirm"));
                     return out;
                 }
-                if let Some(q) = self.asks_quantity(cmd) {
+                if let Some(q) = self.asks_quantity(world, cmd) {
                     self.quantity = Some(q);
                     self.status = None;
                     return out;
                 }
+                let had_rows = [Side::Container, Side::Player].map(|s| !self.lists[s as usize].rows.is_empty());
                 let r = self.act(world, cmd, &mut out);
                 self.amount = None;
                 self.status = Some(match r {
                     Ok(msg) => msg,
-                    Err(e) => plain_error(world.forms, &e),
+                    Err(e) => plain_error(world, &e),
                 });
                 if out.changed {
                     if let Err(e) = self.refresh(world) {
                         self.status = Some(format!("Cannot list the inventories: {e}"));
+                    } else if self.sync_categories
+                        && !self.prevent_switch_when_emptying_category
+                        && matches!(self.mode, Mode::Container(_) | Mode::Barter(_))
+                    {
+                        // When synchronized categories allow switching on empty
+                        // (`bPreventSwitchWhenEmptyingCategory = 0`), emptying a non-All
+                        // category returns both columns to All [design; Stewie's Tweaks
+                        // public INI `nvse_stewie_tweaks.ini`].
+                        let emptied = self.columns().iter().any(|&side| {
+                            let i = side as usize;
+                            self.category[i] != Category::All
+                                && had_rows[i]
+                                && self.lists[i].rows.is_empty()
+                                && self.search_hidden(side) == 0
+                        });
+                        if emptied {
+                            self.category = [Category::All; 2];
+                            self.selected = [0; 2];
+                            self.scroll = [0; 2];
+                            if let Err(e) = self.refresh(world) {
+                                self.status = Some(format!("Cannot list the inventories: {e}"));
+                            }
+                        }
                     }
                 }
             }
@@ -1553,8 +2491,66 @@ impl MenuModel {
         self.confirming_take_all
     }
 
-    /// The prompt asked for by `cmd` on the selected row, if its stack is large enough.
-    fn asks_quantity(&self, cmd: Command) -> Option<Quantity> {
+    /// Whether `r` is effectively weightless for the player (ammo outside Hardcore mode,
+    /// kinds marked weightless by `WeightRules`, or items with weight `<= 0` / none)
+    /// [design: docs/spec-notes/quantity-select-short-keys.md].
+    fn row_is_weightless(world: &World<'_>, r: &Row) -> bool {
+        let rules = world.weight_rules(PLAYER);
+        let ammo_has_weight = rules.ammo_weight.unwrap_or(world.config().hardcore);
+        if r.kind == Some(ItemKind::Ammo) && !ammo_has_weight {
+            return true;
+        }
+        if r.kind.is_some_and(|k| rules.weightless(k, false, false)) {
+            return true;
+        }
+        r.weight.unwrap_or(0.0) <= 0.0
+    }
+
+    /// What one unit of `r` adds to `holder`'s carried weight under `holder`'s weight rules
+    /// (ammo outside Hardcore mode and the weightless kinds weigh nothing), as the row's
+    /// authored weight gives it.
+    fn unit_weight_for(world: &World<'_>, holder: FormId, r: &Row) -> f32 {
+        let rules = world.weight_rules(holder);
+        let ammo_has_weight = rules.ammo_weight.unwrap_or(world.config().hardcore);
+        let w = r.weight.unwrap_or(0.0).max(0.0);
+        match r.kind {
+            Some(ItemKind::Ammo) if !ammo_has_weight => 0.0,
+            Some(k) => rules.effective_unit(w, k, false, false),
+            None => w,
+        }
+    }
+
+    /// How many of `want` units of `r` the teammate `c` still has room for under its Carry
+    /// Weight (`teammate_capacity`; all of them when it is not a teammate) (#7067). A
+    /// weightless item always fits, also on a teammate already over [hypothesis].
+    fn teammate_fits(&self, world: &mut World<'_>, c: FormId, r: &Row, want: i32) -> i32 {
+        let Some(cap) = self.teammate_capacity else { return want };
+        let unit = Self::unit_weight_for(world, c, r);
+        if unit <= 0.0 {
+            return want;
+        }
+        let Ok(carried) = world.carried_weight(c) else { return want };
+        // A load exactly at the Carry Weight still fits [hypothesis]; the small slack keeps
+        // a sum such as 0.1 × 10 from falling a unit short.
+        let room = f64::from(cap) - carried + 1e-4;
+        ((room / f64::from(unit)).floor().max(0.0) as i64).min(i64::from(want)) as i32
+    }
+
+    /// The line shown when a teammate cannot take what it is given: its name and the load
+    /// order's `sTeammateOverencumbered` (#7067), our own words without it.
+    fn teammate_full_line(&self, world: &World<'_>) -> String {
+        let line = match world.setting_value("sTeammateOverencumbered") {
+            Some(fnv_sim::settings::Setting::Str(s)) if !s.trim().is_empty() => s.clone(),
+            // [design: our own words]
+            _ => "has no room for that.".into(),
+        };
+        format!("{} {line}", self.title)
+    }
+
+    /// The prompt asked for by `cmd` on the selected row, if its stack is large enough
+    /// (or, with `quantity-select-short-keys` enabled, when picking up a weightless stack
+    /// of more than one unit from a container).
+    fn asks_quantity(&self, world: &World<'_>, cmd: Command) -> Option<Quantity> {
         let asks = matches!((self.mode, cmd), (Mode::Container(_) | Mode::Barter(_), Command::One) | (Mode::Inventory, Command::Drop));
         let r = self.selected_row(self.focus)?;
         // The player's tweak: storing with a companion, no more than it can carry (at
@@ -1563,13 +2559,54 @@ impl MenuModel {
             (Mode::Container(_), Side::Player, Some(cap)) => carry_cap(r.count, r.weight.unwrap_or(0.0), cap - self.lists[Side::Container as usize].weight as f32),
             _ => r.count,
         };
-        (asks && self.amount.is_none() && r.count > ASK_QUANTITY_ABOVE && r.folder.is_none() && !r.live && r.kind != Some(ItemKind::CaravanCard)).then_some(Quantity {
+        let weightless_container_pickup = self.qtt_select_short_keys
+            && matches!((self.mode, self.focus, cmd), (Mode::Container(_), Side::Container, Command::One))
+            && Self::row_is_weightless(world, r)
+            && r.count > 1;
+        let threshold_met = r.count > ASK_QUANTITY_ABOVE || weightless_container_pickup;
+        (asks && self.amount.is_none() && threshold_met && r.folder.is_none() && !r.live && r.kind != Some(ItemKind::CaravanCard)).then_some(Quantity {
             cmd,
             side: self.focus,
             row: self.selected[self.focus as usize],
+            item: None,
+            units: None,
             max,
             amount: max,
+            label: None,
         })
+    }
+
+    /// The live row a quantity prompt targets, preferring its stable unit/item identity when set.
+    pub fn quantity_row(&self, q: &Quantity) -> Option<&Row> {
+        let rows = &self.list(q.side).rows;
+        match (q.units, q.item) {
+            (Some(units), _) => rows.iter().find(|r| r.units() == units),
+            (None, Some(item)) => rows.iter().find(|r| r.item == item),
+            (None, None) => rows.get(q.row),
+        }
+    }
+
+    /// The weapon units an inventory drop is about to commit, if any.
+    pub(super) fn itr_inventory_drop(&self, world: &World<'_>, cmd: Command) -> Option<(FormId, i32, Pick)> {
+        if self.mode != Mode::Inventory {
+            return None;
+        }
+        let (row, count) = if let Some(q) = self.quantity {
+            if cmd != Command::AmountOk || q.cmd != Command::Drop {
+                return None;
+            }
+            (self.lists[q.side as usize].rows.get(q.row)?, q.amount)
+        } else {
+            if !matches!(cmd, Command::Drop | Command::DropSingle | Command::DropStack)
+                || self.asks_quantity(world, cmd).is_some()
+            {
+                return None;
+            }
+            let row = self.selected_row(self.focus)?;
+            (row, if cmd == Command::DropStack { row.count } else { 1 })
+        };
+        (row.kind == Some(ItemKind::Weapon) && !world.is_quest_item(row.item))
+            .then(|| (row.item, count, row.pick()))
     }
 
     /// A command while the prompt is open: only the prompt's own (and Close, as Cancel).
@@ -1600,7 +2637,6 @@ impl MenuModel {
 
     /// The commands that change inventories; returns the status message.
     fn act(&mut self, world: &mut World<'_>, cmd: Command, out: &mut Applied) -> Result<String, SimError> {
-        let forms = world.forms;
         let sel = self.selected_row(self.focus).cloned();
         let name = |r: &Row| r.name.clone();
         match (self.mode, cmd) {
@@ -1630,13 +2666,27 @@ impl MenuModel {
             (Mode::Container(c), Command::StoreAll) => {
                 let rows: Vec<Row> = self.lists[Side::Player as usize].rows.iter().filter(|r| r.folder.is_none() && !r.equipped && !r.quest).cloned().collect();
                 let mut n: i64 = 0;
+                // A teammate takes what fits under its Carry Weight, row by row in list
+                // order; what is left stays with the player and the line is said once
+                // [hypothesis] (#7067).
+                let mut left = false;
                 for r in &rows {
-                    n += world.transfer_at(PLAYER, c, r.item, r.count, r.pick())? as i64;
+                    let fits = self.teammate_fits(world, c, r, r.count);
+                    left |= fits < r.count;
+                    if fits > 0 {
+                        n += world.transfer_at(PLAYER, c, r.item, fits, r.pick())? as i64;
+                    }
                 }
                 out.changed = n > 0;
-                Ok(if n == 0 { "Nothing to store".into() } else { format!("Stored everything ({n} items)") })
+                Ok(if left {
+                    self.teammate_full_line(world)
+                } else if n == 0 {
+                    "Nothing to store".into()
+                } else {
+                    format!("Stored everything ({n} items)")
+                })
             }
-            (Mode::Container(c), Command::One | Command::Stack) => {
+            (Mode::Container(c), Command::One | Command::OneSingle | Command::Stack) => {
                 let Some(r) = sel else { return Ok("Nothing selected".into()) };
                 let (from, to) = match self.focus {
                     Side::Container => (c, PLAYER),
@@ -1660,7 +2710,22 @@ impl MenuModel {
                         });
                     }
                 }
-                let want = self.want(cmd == Command::One, &r);
+                let want = self.want(matches!(cmd, Command::One | Command::OneSingle), &r);
+                // Giving to a teammate, no more than its Carry Weight still holds (#7067):
+                // One and OneSingle (the prompt's amount too) are refused whole when they do
+                // not fit, the whole stack gives what fits [hypothesis].
+                let mut left = false;
+                let want = match self.focus {
+                    Side::Player => {
+                        let fits = self.teammate_fits(world, c, &r, want);
+                        if fits < want && (cmd != Command::Stack || fits == 0) {
+                            return Ok(self.teammate_full_line(world));
+                        }
+                        left = fits < want;
+                        fits
+                    }
+                    Side::Container => want,
+                };
                 if let Some(st) = self.steal.as_mut() {
                     let chance = st.chance(&r, want);
                     if !st.unnoticed(chance) {
@@ -1680,16 +2745,19 @@ impl MenuModel {
                 if self.focus == Side::Player && n > 0 && self.steal.is_some() {
                     out.given.push((r.item, n));
                 }
+                if left {
+                    return Ok(self.teammate_full_line(world));
+                }
                 let verb = if self.focus == Side::Container { "Took" } else { "Stored" };
                 Ok(format!("{verb} {} x{n}", name(&r)))
             }
-            (Mode::Barter(_), Command::One | Command::Stack) => {
+            (Mode::Barter(_), Command::One | Command::OneSingle | Command::Stack) => {
                 let Some(r) = sel else { return Ok("Nothing selected".into()) };
                 if r.live {
                     self.amount = None;
                     return Ok(live_refusal(&r.name));
                 }
-                let want = self.want(cmd == Command::One, &r);
+                let want = self.want(matches!(cmd, Command::One | Command::OneSingle), &r);
                 let Some(t) = self.trade.as_mut() else { return Ok(String::new()) };
                 out.changed = true;
                 if r.bartered {
@@ -1715,13 +2783,22 @@ impl MenuModel {
             (Mode::Inventory, Command::One) => {
                 let Some(r) = sel else { return Ok("Nothing selected".into()) };
                 match r.folder {
+                    Some(FolderRow::Open(Folder::Ysi(id))) => {
+                        if let Some(Folder::Ysi(prev)) = self.folder {
+                            self.ysi_folder_stack.push(prev);
+                        }
+                        self.last_exited_folder = None;
+                        self.enter(world, Some(Folder::Ysi(id)))?;
+                        return Ok(format!("Opened {}", self.ysi_category_name(id)));
+                    }
                     Some(FolderRow::Open(f)) => {
+                        self.ysi_folder_stack.clear();
+                        self.last_exited_folder = None;
                         self.enter(world, Some(f))?;
                         return Ok(format!("Opened {}", f.name()));
                     }
                     Some(FolderRow::Back) => {
-                        self.enter(world, None)?;
-                        return Ok("Back to Misc".into());
+                        return self.exit_folder(world);
                     }
                     None => {}
                 }
@@ -1743,7 +2820,7 @@ impl MenuModel {
                 }
                 let e = match world.equip_at(PLAYER, r.item, r.pick()) {
                     Err(SimError::EquipLocked { item, .. }) if item == r.item => return Ok(format!("{} can't be equipped", name(&r))),
-                    Err(SimError::EquipLocked { item, .. }) => return Ok(format!("{} can't be equipped while {} is worn", name(&r), display_name(forms, item))),
+                    Err(SimError::EquipLocked { item, .. }) => return Ok(format!("{} can't be equipped while {} is worn", name(&r), display_name(world, item))),
                     Err(SimError::NoPowerArmorTraining(_)) => {
                         out.power_armor_refused = true;
                         return Ok(format!("Cannot wear {} without Power Armor Training", name(&r)));
@@ -1753,14 +2830,14 @@ impl MenuModel {
                 if e.consumed {
                     out.used = Some(r.item);
                 }
-                let off: Vec<String> = e.unequipped.iter().map(|&i| display_name(forms, i)).collect();
+                let off: Vec<String> = e.unequipped.iter().map(|&i| display_name(world, i)).collect();
                 Ok(match (e.consumed, off.is_empty()) {
                     (true, _) => format!("Used {}", name(&r)),
                     (false, true) => format!("Equipped {}", name(&r)),
                     (false, false) => format!("Equipped {} (took off {})", name(&r), off.join(", ")),
                 })
             }
-            (Mode::Inventory, Command::Drop | Command::DropStack) => {
+            (Mode::Inventory, Command::Drop | Command::DropSingle | Command::DropStack) => {
                 let Some(r) = sel else { return Ok("Nothing selected".into()) };
                 // A folder row is no item; the cards AddCardToPlayer gave are not in the
                 // inventory [design: carried CCRD items are not dropped either].
@@ -1770,7 +2847,7 @@ impl MenuModel {
                 if r.kind == Some(ItemKind::CaravanCard) {
                     return Ok(format!("{} can't be dropped", name(&r)));
                 }
-                let want = self.want(cmd == Command::Drop, &r);
+                let want = self.want(matches!(cmd, Command::Drop | Command::DropSingle), &r);
                 let created = match world.player_drop_item_at(r.item, want, r.pick()) {
                     Err(SimError::QuestItem(_)) => return Ok(format!("{} is a quest item and can't be dropped", name(&r))),
                     other => other?,
@@ -1780,8 +2857,8 @@ impl MenuModel {
                 out.created = created;
                 Ok(format!("Dropped {} x{want}", name(&r)))
             }
-            (Mode::Container(_) | Mode::Barter(_), Command::Drop | Command::DropStack) => Ok("Drop from the inventory menu (Tab)".into()),
-            (Mode::Inventory, Command::Stack | Command::TakeAll | Command::StoreAll) => Ok("No container open".into()),
+            (Mode::Container(_) | Mode::Barter(_), Command::Drop | Command::DropSingle | Command::DropStack) => Ok("Drop from the inventory menu (Tab)".into()),
+            (Mode::Inventory, Command::OneSingle | Command::Stack | Command::TakeAll | Command::StoreAll) => Ok("No container open".into()),
             _ => Ok(String::new()),
         }
     }
@@ -1801,11 +2878,36 @@ impl MenuModel {
             world.transfer_at(PLAYER, t.stock, u.0, n, units_pick(u))?;
         }
         for (u, &n) in &t.offered[merchant] {
-            world.transfer_at(t.stock, PLAYER, u.0, n, units_pick(u))?;
+            // From its stock first, then from its other containers (`owned_stock`), then
+            // from its owned loose items (`owned_loose`).
+            let mut moved = world.transfer_at(t.stock, PLAYER, u.0, n, units_pick(u))?;
+            for &c in &t.also_from {
+                if moved >= n {
+                    break;
+                }
+                moved += world.transfer_at(c, PLAYER, u.0, n - moved, units_pick(u))?;
+            }
+            if moved < n && u.1.is_none() && u.2 == 0 {
+                buy_owned_loose(world, t.merchant, u.0, n - moved, &mut out.bought)?;
+            }
         }
         let paid = t.paid();
         match paid {
-            p if p > 0 => world.transfer(t.stock, PLAYER, t.caps, p as i32)?,
+            // From its stock first, then its own inventory ([`Trade::caps_holders`]).
+            p if p > 0 => {
+                let mut left = p as i32;
+                for (k, h) in t.caps_holders(Side::Container).collect::<Vec<_>>().into_iter().enumerate() {
+                    if left <= 0 {
+                        break;
+                    }
+                    let have = if k == 0 { left } else { world.item_count(h, t.caps).unwrap_or(0).clamp(0, left) };
+                    if have > 0 {
+                        left -= world.transfer(h, PLAYER, t.caps, have)?;
+                    }
+                }
+                p as i32 - left
+            }
+            // Caps the merchant is paid go to its stock, as its goods do.
             p if p < 0 => world.transfer(PLAYER, t.stock, t.caps, (-p) as i32)?,
             _ => 0,
         };
@@ -1859,7 +2961,7 @@ pub fn nearest_container(
                 Some(s) => (s.base, s.pos, s.deleted()),
                 None => (p.base, p.pos, false),
             };
-            let is_container = matches!(forms.get(base).map(|b| &b.data), Some(BaseData::Container(_)));
+            let is_container = matches!(forms.get(base).as_deref().map(|b| &b.data), Some(BaseData::Container(_)));
             let present = !gone && world.is_enabled(p.id).unwrap_or(true);
             let d = ((at[0] - pos[0]).powi(2) + (at[1] - pos[1]).powi(2) + (at[2] - pos[2]).powi(2)).sqrt();
             (is_container && present).then_some((p.id, d))
@@ -1919,6 +3021,12 @@ impl BarterKindMults {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+#[path = "model/ysi_categories_tests.rs"]
+mod ysi_categories_tests;
+#[cfg(test)]
+#[path = "model/rename_tests.rs"]
+mod rename_tests;
 /// [design, #2403] Synthetic list/quantity/confirmation states for detector regressions.
 #[cfg(feature = "report-test-support")]
 #[doc(hidden)]
@@ -1939,12 +3047,14 @@ pub fn report_progress_fixture(mode: Mode, step: usize) -> MenuModel {
             icon: None,
             price: None,
             bartered: false,
-            loaded: false,
+            loaded: false, dim: false,
             mods: 0,
             mods_value: 0,
             folder: None,
             reference: None,
             live: false,
+            source: None,
+            ysi: None,
         })
         .collect();
     m.lists = [Listing { rows: rows.clone(), ..Default::default() }, Listing { rows, ..Default::default() }];
@@ -1958,7 +3068,7 @@ pub fn report_progress_fixture(mode: Mode, step: usize) -> MenuModel {
         m.category[0] = Category::Weapons;
     }
     if step >= 4 {
-        m.quantity = Some(Quantity { cmd: Command::One, side: Side::Player, row: 0, max: 3, amount: 1 });
+        m.quantity = Some(Quantity { cmd: Command::One, side: Side::Player, row: 0, item: None, units: None, max: 3, amount: 1, label: None });
     }
     if step >= 5 {
         m.quantity.as_mut().unwrap().amount = 2;
@@ -1995,6 +3105,8 @@ pub fn report_trade_progress_fixture(step: usize) -> MenuModel {
         sells: None,
         withheld: vec![],
         mult_set: [None; 2],
+        hidden: BTreeMap::new(),
+        also_from: Vec::new(),
     };
     if step >= 1 {
         t.offered[0].insert((FormId(100), None, 0), 1);

@@ -90,9 +90,23 @@ pub struct RuntimeImages {
     /// The last revision given, over every name, so an entry removed and set again never
     /// gets a revision it had.
     revision: u64,
+    /// Monotonic revision bumped whenever an entry's presentation (`RecipientTurn`) changes,
+    /// without altering `entry.revision` or [`Self::stamp`] [design].
+    presentation_revision: u64,
 }
 
 impl RuntimeImages {
+    /// Monotonic revision bumped whenever any runtime image entry is added, updated, or removed [design].
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    /// Monotonic revision bumped whenever any runtime image entry's presentation (`RecipientTurn`)
+    /// changes without altering texture revision or [`Self::stamp`] [design].
+    pub fn presentation_revision(&self) -> u64 {
+        self.presentation_revision
+    }
+
     fn next(&mut self) -> u64 {
         self.revision += 1;
         self.revision
@@ -110,9 +124,13 @@ impl RuntimeImages {
 
     /// The generated raster stays WorldNorth. Present it in the explicitly
     /// configured orthonormal marker frame without changing generic XML angles.
+    /// Converts the marker frame into the XML counter-clockwise `Turn::angle`
+    /// convention so Bevy painting (`draw::turned`, rotating by `-turn.angle`)
+    /// applies `-atan2(sin, cos)` [design, #6770; observed: menu-xml.md §3.1.4,
+    /// pipboy.md §5.3].
     pub fn set_recipient_axes(&mut self, name: &str, recipient: TileId, cos: f64, sin: f64) -> bool {
         if ![cos,sin].into_iter().all(f64::is_finite) || (cos*cos+sin*sin-1.).abs() > 1e-9 { return false; }
-        self.set_recipient_turn(name, recipient, -sin.atan2(cos))
+        self.set_recipient_turn(name, recipient, sin.atan2(cos))
     }
 
     /// Present this generated entry in a declared marker frame, scoped to a full
@@ -121,26 +139,36 @@ impl RuntimeImages {
     fn set_recipient_turn(&mut self, name: &str, recipient: TileId, angle: f64) -> bool {
         if !angle.is_finite() || angle.abs() > std::f64::consts::TAU { return false; }
         let Some(entry) = self.entries.get_mut(&key(name)) else { return false };
-        entry.presentation = Some(RecipientTurn { recipient, angle });
+        let next = Some(RecipientTurn { recipient, angle });
+        if entry.presentation != next {
+            entry.presentation = next;
+            self.presentation_revision = self.presentation_revision.wrapping_add(1);
+        }
         true
     }
 
     /// The texels of `name`'s texture changed in place (the same handle): a new revision.
-    /// False when there is no such entry.
+    /// False when there is no such entry, and then nothing changes: [`Self::revision`] counts
+    /// entries added, updated or removed, so a name with no entry does not move it (#7555).
     pub fn touch(&mut self, name: &str) -> bool {
-        let revision = self.next();
-        match self.entries.get_mut(&key(name)) {
-            Some(entry) => {
-                entry.revision = revision;
-                true
-            }
-            None => false,
+        if !self.entries.contains_key(&key(name)) {
+            return false;
         }
+        let revision = self.next();
+        if let Some(entry) = self.entries.get_mut(&key(name)) {
+            entry.revision = revision;
+        }
+        true
     }
 
     /// Take `name`'s entry away: its tiles draw nothing. False when there was none.
     pub fn remove(&mut self, name: &str) -> bool {
-        self.entries.remove(&key(name)).is_some()
+        if self.entries.remove(&key(name)).is_some() {
+            self.next();
+            true
+        } else {
+            false
+        }
     }
 
     /// The entry a tile's `filename` names.
@@ -293,6 +321,11 @@ mod tests {
         assert_eq!(pieces.iter().find(|p|p.tile==a).unwrap().turn,None);
         assert_eq!(pieces.iter().find(|p|p.tile==b).unwrap().turn.unwrap().angle,1.,"same runtime filename gives no authority over another TileId");
         assert_eq!(ui.get_float("Owned/A/rotateangle"),Some(1.));assert_eq!(ui.get_float("Owned/B/rotateangle"),Some(1.));
+        assert!(images.set_recipient_axes("one",a,0.,1.));
+        let (mut pieces,_) = super::super::draw::pieces(&ui,root,&|_,_,_|(0.,0.),super::super::draw::Select::Whole {kept:&[],strip:None},true);
+        mark(&mut pieces,Some(&images),&mut Told::default());present(&mut pieces,Some(&images),Some(&ui));
+        let turned = super::super::draw::turned(pieces.iter().find(|p|p.tile==a).unwrap());
+        assert!((turned.rotation.sin + 1.0).abs() < 1e-6 && turned.rotation.cos.abs() < 1e-6, "quarter-turn axes (0, 1) rotate Bevy quad by -pi/2");
     }
     #[test] fn ordinary_foreign_set_releases_presentation_while_invalid_axes_leave_it_unchanged() {
         let (ui,_,a,_)=ui_for_presentation();let mut images=RuntimeImages::default();images.set("one",Handle::default(),Vec2::splat(2.));

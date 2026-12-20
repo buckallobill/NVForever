@@ -1,0 +1,26 @@
+# A battle whose first side names a leveled actor (benchmark-battle-leveled-refused smoke
+# scenario): LvlNCRTrooper's template is the leveled list VarNCRTrooper with every template
+# flag set [observed: fnvtool esm decode --edid LvlNCRTrooper, FalloutNV.esm], so a strict
+# staging refuses it before anything is placed. Route and spots as the stock
+# battle-goodsprings scene's (engine/nvforever/src/benchmark/vanilla.toml), shortened.
+schema_version = 1
+
+[[scenes]]
+id = "smoke-battle-leveled"
+world = "WastelandNV"
+cell = "Goodsprings"
+hour = 12.0
+weather = "NVWastelandClear"
+day = 1.0
+warmup_secs = 4.0
+waypoints = [
+  { x = -72650, y = 2150, z = 9210, yaw = 92, pitch = -17, duration_secs = 0 },
+  { x = -69750, y = 2220, z = 8890, yaw = 46, pitch = -15, duration_secs = 4 },
+]
+
+[scenes.battle]
+player = { x = -68375, y = 2800 }
+sides = [
+  { base = "LvlNCRTrooper", count = 25, x = -69375, y = 4800 },
+  { base = "VLegionaryWastelandRecruit", count = 25, x = -67375, y = 4800 },
+]

@@ -33,7 +33,11 @@
 //! (<label>): <outcome>`, `companion wheel: closed (<how>)`; at exit, when it was used,
 //! `companion wheel summary: …`.
 
-use crate::interface::{amber, at, face, plain_font, set_line, Face, Pictures};
+pub mod touch;
+#[cfg(test)]
+mod pad_tests;
+
+use crate::interface::{amber, at, plain_font, screen_face, set_line, Face, Pictures};
 use crate::pause::AidTime;
 use crate::script::{with_world, ScriptState};
 use crate::script_hud::ScriptHud;
@@ -159,6 +163,22 @@ pub fn hit(p: Vec2) -> Result<Option<usize>, ()> {
     Ok(SLICES.iter().position(|s| (s.from..s.to).contains(&a)))
 }
 
+/// How far the left stick is pushed before it points at a slice (of its full travel, dead
+/// zone taken off) [engineering choice, #7350].
+const STICK_AIM: f32 = 0.5;
+
+/// The slice the left stick `stick` (x right, y up) points at, as the pointer at that angle
+/// halfway across the ring would: `None` while it rests near the middle or points into a
+/// gap between the slices. How the original's wheel takes the stick is not checked
+/// [hypothesis, #7350].
+pub fn aimed(stick: Vec2) -> Option<usize> {
+    if stick.length() < STICK_AIM {
+        return None;
+    }
+    let p = Vec2::new(stick.x, -stick.y).normalize() * ((INNER + OUTER) / 2.0);
+    hit(p).ok().flatten()
+}
+
 /// The next usable button from `from`, stepping `by` (±1) round the wheel.
 pub fn step(buttons: &[WheelButton], from: Option<usize>, by: i32) -> Option<usize> {
     let n = buttons.len() as i32;
@@ -187,6 +207,8 @@ pub struct Session {
     pub companion: FormId,
     pub name: String,
     pub buttons: Vec<WheelButton>,
+    /// Reasons read from the same rules as button eligibility.
+    pub unavailable: Vec<Option<String>>,
     /// The button picked (under the pointer, or stepped to).
     pub selected: Option<usize>,
     /// The pointer is over Exit.
@@ -250,11 +272,17 @@ impl Plugin for CompanionWheelPlugin {
         app.init_resource::<WheelScreen>()
             .init_resource::<WheelStats>()
             .init_resource::<WheelView>()
+            .init_resource::<touch::Settings>()
+            .init_resource::<touch::TouchState>()
+            .add_systems(Startup, touch::load)
             .insert_resource(WheelAid { steps, last: None })
             .add_message::<WheelInput>()
-            .add_systems(Update, (run_aid, open, (keys, apply).chain().run_if(in_state(PlayState::Menu)), follow_game, draw).chain().in_set(PlaySet::Ui))
+            .add_systems(Update, (run_aid, open, follow_game, touch::input, (keys, apply).chain().run_if(in_state(PlayState::Menu)), draw).chain().in_set(PlaySet::Ui))
+            .add_systems(Update, touch::draw.after(draw).in_set(PlaySet::Ui))
             .add_systems(OnExit(PlayState::Menu), close)
             .add_systems(Last, report);
+        #[cfg(any(target_os = "android", test))]
+        touch::register(app);
     }
 }
 
@@ -312,28 +340,38 @@ fn open(
     if screen.0.as_ref().is_some_and(|s| s.companion == c) {
         return;
     }
-    let buttons = with_world(rt, &mut sim, |rt| rt.game.wheel_buttons(c));
+    let (buttons, unavailable) = with_world(rt, &mut sim, |rt| {
+        let buttons = rt.game.wheel_buttons(c);
+        let unavailable = buttons.iter().map(|b| rt.game.wheel_unavailable_reason_for(c, b)).collect();
+        (buttons, unavailable)
+    });
     let base = sim.base_of(c.0).unwrap_or(c);
-    let name = sim.name(base).map(str::to_string).unwrap_or_else(|| rt.game.data.name(c));
+    let name = sim.name(base).map(std::borrow::Cow::into_owned).unwrap_or_else(|| rt.game.data.name(c));
     info!("companion wheel: open on {} ({}) (MenuMode {}): {}", rt.game.data.name(c), name, fnv_game::companion_wheel::MENU_CODE, describe(&buttons));
     stats.opened += 1;
-    screen.0 = Some(Session { companion: c, name, buttons, selected: None, exit_hover: false, fresh: true, refreshed: time.elapsed_secs() });
+    screen.0 = Some(Session { companion: c, name, buttons, unavailable, selected: None, exit_hover: false, fresh: true, refreshed: time.elapsed_secs() });
     if *state.get() != PlayState::Menu {
         next.set(PlayState::Menu);
     }
 }
 
-/// The pointer, the keys and clicks.
+/// The pointer, the keys and clicks, and the left stick. A controller's D-pad left and
+/// right, A and B come here as the arrow keys, Enter and Esc (`crate::pad::menu_keys`);
+/// the stick points at a slice ([`aimed`], #7350).
+#[allow(clippy::too_many_arguments)]
 fn keys(
     keys: crate::pad::ActionButtons<KeyCode>,
+    pads: crate::pad::ActionPads,
     mouse: crate::pad::ActionButtons<MouseButton>,
     windows: Query<&Window, With<PrimaryWindow>>,
     exit: Query<&PointerState, (Changed<PointerState>, With<ExitButton>)>,
-    mut screen: ResMut<WheelScreen>,
+    (mut screen, touch): (ResMut<WheelScreen>, Option<Res<touch::Settings>>),
     mut out: MessageWriter<WheelInput>,
+    mut last_pointer: Local<Option<Vec2>>,
 ) {
     let keys = keys.snapshot();
     let mouse = mouse.snapshot();
+    let pointer_enabled = touch.is_none_or(|settings| !settings.enabled);
     use KeyCode::*;
     let Some(s) = screen.0.as_mut() else { return };
     if s.fresh {
@@ -341,12 +379,14 @@ fn keys(
         return;
     }
     // The pointer in interface units from the wheel's centre.
-    if let Some((p, size)) = windows.single().ok().and_then(|w| Some((w.cursor_position()?, Vec2::new(w.width(), w.height())))) {
+    if let Some((p, size)) = windows.single().ok().filter(|_| pointer_enabled).and_then(|w| Some((w.cursor_position()?, Vec2::new(w.width(), w.height())))) {
         // Where the pointer is on the wheel as drawn at the UI scale (#1631).
         let p = crate::interface::from_menu_frame(p, size, crate::interface::MIDDLE);
         let k = 960.0 / size.y.max(1.0);
         let centre = Vec2::new(size.x * k / 2.0, 480.0 - RAISE);
-        match hit(p * k - centre) {
+        let moved = last_pointer.is_none_or(|before| before != p);
+        *last_pointer = Some(p);
+        if moved { match hit(p * k - centre) {
             Ok(Some(i)) => {
                 if s.selected != Some(i) {
                     s.selected = Some(i);
@@ -355,9 +395,13 @@ fn keys(
             }
             Ok(None) => s.exit_hover = false,
             Err(()) => s.exit_hover = true,
-        }
+        } }
     }
-    if exit.iter().any(|i| *i == PointerState::Pressed) || keys.any_just_pressed([KeyE, Escape]) {
+    if let Some(i) = aimed(crate::pad::stick(&pads, true)) {
+        s.selected = Some(i);
+        s.exit_hover = false;
+    }
+    if (pointer_enabled && exit.iter().any(|i| *i == PointerState::Pressed)) || keys.any_just_pressed([KeyE, Escape]) {
         out.write(WheelInput::Close);
         return;
     }
@@ -366,7 +410,7 @@ fn keys(
     } else if keys.any_just_pressed([ArrowLeft, KeyA]) {
         s.selected = step(&s.buttons, s.selected, -1);
     }
-    let clicked = mouse.just_pressed(MouseButton::Left) && !s.exit_hover;
+    let clicked = pointer_enabled && mouse.just_pressed(MouseButton::Left) && !s.exit_hover;
     if clicked || keys.any_just_pressed([Enter, NumpadEnter, Space]) {
         if let Some(b) = s.selected.and_then(|i| s.buttons.get(i)) {
             out.write(WheelInput::Use(b.command));
@@ -387,7 +431,7 @@ fn apply(
 ) {
     let inputs: Vec<WheelInput> = input.read().copied().collect();
     let Some(rt) = script.as_mut().and_then(|s| s.rt.as_mut()) else { return };
-    for i in inputs {
+    if let Some(i) = inputs.into_iter().next() {
         let Some(s) = screen.0.as_mut() else { return };
         match i {
             WheelInput::Close => {
@@ -395,7 +439,6 @@ fn apply(
                 info!("companion wheel: closed (the player)");
                 screen.0 = None;
                 next.set(PlayState::Playing);
-                return;
             }
             WheelInput::Use(command) => {
                 let label = s.buttons.iter().find(|b| b.command == command).map_or("?", |b| b.label);
@@ -410,6 +453,7 @@ fn apply(
                     Ok(Outcome::Stimpak { item, line }) => format!("{} used on {}{}", g.data.name(*item), g.data.name(c), line.map_or_else(String::new, |l| format!(": {}", said(l)))),
                     Ok(Outcome::BackUp) => format!("{} is told to back up", g.data.name(c)),
                     Ok(Outcome::Refused) => "the button cannot be used now".to_string(),
+                    Ok(Outcome::Asked) => "asked the host (a guest's companion)".to_string(),
                     Err(e) => format!("failed: {e}"),
                 };
                 info!("companion wheel: {} ({label}): {line}", command.name());
@@ -428,12 +472,20 @@ fn apply(
                     next.set(PlayState::Playing);
                     return;
                 }
-                s.buttons = with_world(rt, &mut sim, |rt| rt.game.wheel_buttons(c));
+                let (buttons, unavailable) = with_world(rt, &mut sim, |rt| {
+                    let buttons = rt.game.wheel_buttons(c);
+                    let unavailable = buttons.iter().map(|b| rt.game.wheel_unavailable_reason_for(c, b)).collect();
+                    (buttons, unavailable)
+                });
+                s.buttons = buttons;
+                s.unavailable = unavailable;
                 s.refreshed = time.elapsed_secs();
                 // The command took effect as the reply started (`Game::wheel_command`).
                 if let Some(b) = s.buttons.iter().find(|b| b.command == command) {
                     info!("companion wheel: {} now shows {}", command.name(), b.label);
                 }
+                // All producers share one actual command per frame; the full input
+                // batch was already drained, so duplicate taps cannot run next frame.
             }
         }
     }
@@ -458,10 +510,15 @@ fn follow_game(mut screen: ResMut<WheelScreen>, mut script: Option<ResMut<Script
     if now - s.refreshed >= REFRESH {
         s.refreshed = now;
         let c = s.companion;
-        let b = with_world(rt, &mut sim, |rt| rt.game.wheel_buttons(c));
+        let (b, unavailable) = with_world(rt, &mut sim, |rt| {
+            let b = rt.game.wheel_buttons(c);
+            let u = b.iter().map(|btn| rt.game.wheel_unavailable_reason_for(c, btn)).collect();
+            (b, u)
+        });
         if b != s.buttons {
             s.buttons = b;
         }
+        s.unavailable = unavailable;
     }
 }
 
@@ -497,7 +554,8 @@ struct Kit {
 
 #[derive(Resource, Default)]
 struct WheelView {
-    kit: Option<Kit>,
+    /// Made again when the letters change (`crate::vector_font::screen_face`).
+    kit: crate::interface::Kept<Kit>,
 }
 
 /// Text centred on `cx`, its first line's top at `top`, wrapped at `wrap`.
@@ -521,7 +579,7 @@ fn picture(p: &mut ChildSpawnerCommands, kit: &mut Kit, data: Option<&GameData>,
 }
 
 /// What was drawn last.
-type Shown = (Vec<WheelButton>, Option<usize>, bool, Option<String>, i32);
+type Shown = (Vec<WheelButton>, Vec<Option<String>>, Option<usize>, bool, Option<String>, i32);
 
 #[derive(Default, PartialEq)]
 struct Drawn(Option<Shown>);
@@ -540,7 +598,7 @@ fn draw(
     mut shown: Local<Drawn>,
 ) {
     let width = windows.single().map_or(1280.0, |w| 960.0 * w.width() / w.height().max(1.0));
-    let now = Drawn(screen.0.as_ref().map(|s| (s.buttons.clone(), s.selected, s.exit_hover, hud.wheel_line.clone(), width.round() as i32)));
+    let now = Drawn(screen.0.as_ref().map(|s| (s.buttons.clone(), s.unavailable.clone(), s.selected, s.exit_hover, hud.wheel_line.clone(), width.round() as i32)));
     if now == *shown {
         return;
     }
@@ -551,9 +609,9 @@ fn draw(
     let Some(s) = screen.0.as_ref() else { return };
     let bc = crate::interface::bc_supported(formats.as_deref());
     let data = data.as_deref();
-    let kit = view.kit.get_or_insert_with(|| Kit {
-        font1: face(FONT_1, plain_font(31.0, 12.0), data, &mut images, bc),
-        font3: face(FONT_3, plain_font(25.0, 10.0), data, &mut images, bc),
+    let kit = view.kit.get_or_make(|| Kit {
+        font1: screen_face(FONT_1, plain_font(31.0, 12.0), data, &mut images, bc),
+        font3: screen_face(FONT_3, plain_font(25.0, 10.0), data, &mut images, bc),
         pictures: Pictures::load(data),
     });
     let left = (width - SIZE) / 2.0;
@@ -603,6 +661,9 @@ fn draw(
                     }
                 }
             }
+            if let Some(reason) = s.selected.and_then(|i| s.unavailable.get(i)).and_then(Option::as_deref) {
+                centred(m, &kit.font3, reason, cx, CONTEXT_Y - top + 72.0, Some(LABEL_WRAP), bright);
+            }
             // Exit in the hub (text_box.xml).
             let w = kit.font1.font.lines(EXIT, None).first().map_or(0.0, |l| l.width) + HOR_BUF;
             let h = kit.font1.font.size + VER_BUF;
@@ -625,6 +686,7 @@ pub fn report_progress_fixture(step: usize) -> WheelScreen {
         companion: FormId(42),
         name: "Synthetic companion".into(),
         buttons: vec![WheelButton { command: Command::Talk, alt: false, enabled: true, label: "Synthetic command", context: None }],
+        unavailable: vec![None],
         selected: (step >= 1).then_some(0),
         exit_hover: step >= 2,
         fresh: false,
@@ -696,9 +758,15 @@ mod tests {
 
     #[test]
     fn the_smoke_scenarios_steps_parse() {
-        // Every NVF_PLAY_TEST_WHEEL value in tools/smoke/scenarios.toml (a bare `open` there
+        // Every NVF_PLAY_TEST_WHEEL value in tools/smoke/scenarios/ (a bare `open` there
         // once made the whole list fail at run time).
-        let text = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../tools/smoke/scenarios.toml")).unwrap();
+        let mut text = String::new();
+        for entry in std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../../tools/smoke/scenarios")).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_some_and(|e| e == "toml") {
+                text += &std::fs::read_to_string(path).unwrap();
+            }
+        }
         let mut n = 0;
         for part in text.split("NVF_PLAY_TEST_WHEEL = \"").skip(1) {
             let value = part.split('"').next().unwrap();

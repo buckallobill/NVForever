@@ -87,6 +87,9 @@ pub struct FaceGenCache {
     /// Copies of materials made the game's own for good (#2981, [`Self::role_legacy`]), by
     /// source, while both exist (weak: the ids only).
     legacy_copies: HashMap<AssetId<NifMaterial>, AssetId<NifMaterial>>,
+    /// Copies of head materials drawn from both sides in the shadow maps
+    /// ([`Self::shadow_closed`]), likewise.
+    shadow_copies: HashMap<AssetId<NifMaterial>, AssetId<NifMaterial>>,
 }
 
 /// `meshes\a\b.nif` → `meshes\a\b.<ext>`.
@@ -280,6 +283,23 @@ impl FaceGenCache {
         let h = materials.add(m);
         self.legacy_copies.retain(|source, copy| materials.contains(*source) && materials.contains(*copy));
         self.legacy_copies.insert(material.id(), h.id());
+        h
+    }
+
+    /// `material` drawn from both sides in the shadow maps (`NifSurface::shadow_both_sides`):
+    /// one copy per material, so the faces that take no tint still share it.
+    pub fn shadow_closed(&mut self, materials: &mut Assets<NifMaterial>, material: &Handle<NifMaterial>) -> Handle<NifMaterial> {
+        if materials.get(material).is_none_or(|m| m.extension.shadow_both_sides) {
+            return material.clone();
+        }
+        if let Some(h) = self.shadow_copies.get(&material.id()).and_then(|&id| materials.get_strong_handle(id)) {
+            return h;
+        }
+        let Some(mut m) = materials.get(material).cloned() else { return material.clone() };
+        m.extension.shadow_both_sides = true;
+        let h = materials.add(m);
+        self.shadow_copies.retain(|source, copy| materials.contains(*source) && materials.contains(*copy));
+        self.shadow_copies.insert(material.id(), h.id());
         h
     }
 

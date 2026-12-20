@@ -27,23 +27,65 @@ pub struct CameraModel {
     pub fov_x: Option<f32>,
 }
 
+fn mat3_rotation(m: Mat3) -> Option<Quat> {
+    let (x, y, z) = (m.x_axis, m.y_axis, m.z_axis);
+    let (lx, ly, lz) = (x.length(), y.length(), z.length());
+    if !lx.is_finite() || !ly.is_finite() || !lz.is_finite() || lx < 1e-6 || ly < 1e-6 || lz < 1e-6 {
+        return None;
+    }
+    let ortho = Mat3::from_cols(x / lx, y / ly, z / lz);
+    if ortho.determinant() <= 0.0 {
+        return None;
+    }
+    let q = Quat::from_mat3(&ortho);
+    q.is_finite().then(|| q.normalize())
+}
+
 impl CameraModel {
-    /// The root's place `t` seconds into its animation, held at the ends: the track's
-    /// translation and rotation where it has them, the stored ones elsewhere.
-    pub fn root_at(&self, t: f32) -> (Vec3, Quat) {
+    fn root_transform_at(&self, t: f32, start_at_zero: bool) -> (Vec3, Quat, f32) {
         let stored = Mat3::from_cols_array(&self.root.rotation).transpose(); // stored row-major
         let mut at = Vec3::from_array(self.root.translation);
-        let mut turn = Quat::from_mat3(&stored).normalize();
+        let mut turn = mat3_rotation(stored).unwrap_or(Quat::IDENTITY);
+        let mut scale = if self.root.scale.is_finite() && self.root.scale > 1e-4 { self.root.scale } else { 1.0 };
         if let Some((track, start, stop)) = &self.track {
-            let t = (start + t.max(0.0)).min(stop.max(*start));
+            let t = if start_at_zero {
+                t.max(0.0).min(stop.max(0.0))
+            } else {
+                (start + t.max(0.0)).min(stop.max(*start))
+            };
             if let Some(p) = track.translation.sample(t) {
                 at = Vec3::from_array(p);
             }
             if let Some([w, x, y, z]) = track.rotation_at(t) {
                 turn = Quat::from_xyzw(x, y, z, w).normalize();
             }
+            if let Some([s]) = track.scale.sample(t) {
+                if s.is_finite() && s > 1e-4 {
+                    scale = s;
+                }
+            }
         }
+        (at, turn, scale)
+    }
+
+    /// The root's place `t` seconds into its animation, held at the ends: the track's
+    /// translation and rotation where it has them, the stored ones elsewhere.
+    pub fn root_at(&self, t: f32) -> (Vec3, Quat) {
+        let (at, turn, _) = self.root_transform_at(t, false);
         (at, turn)
+    }
+
+    /// The camera's place and rotation in the model's space `t` seconds into playback,
+    /// composing the animated root with the child `NiCamera` chain ([`Self::camera`]).
+    /// With `start_at_zero`, playback begins at time `0.0` (`CAMS` `START_AT_TIME_ZERO`)
+    /// rather than the controller's `start_time`.
+    pub fn sample(&self, t: f32, start_at_zero: bool) -> (Vec3, Quat) {
+        let (at, turn, scale) = self.root_transform_at(t, start_at_zero);
+        let root_affine = Affine3A::from_scale_rotation_translation(Vec3::splat(scale), turn, at);
+        let cam_affine = root_affine * self.camera;
+        let pos = Vec3::from(cam_affine.translation);
+        let rot = mat3_rotation(Mat3::from(cam_affine.matrix3)).unwrap_or(turn);
+        (pos, rot)
     }
 
     /// How long the root's animation runs, seconds.
@@ -79,7 +121,7 @@ pub fn read_camera_model(file: &NifFile, dec: &Decoded) -> Option<CameraModel> {
     for &b in chain.iter().rev().skip(1) {
         camera *= affine(&local_of(b)?);
     }
-    let root_t = if root == cam { NifTransform::IDENTITY } else { local_of(root)? };
+    let root_t = local_of(root)?;
     // The root's own controller.
     let track = file.blocks.iter().enumerate().find_map(|(i, b)| {
         if b.type_name != "NiTransformController" {
@@ -100,6 +142,14 @@ pub fn read_camera_model(file: &NifFile, dec: &Decoded) -> Option<CameraModel> {
         _ => None,
     };
     Some(CameraModel { root: root_t, track, camera, fov_x })
+}
+
+impl crate::model::ModelCache {
+    /// Register a pre-built camera shot model at `path` (normalized as
+    /// [`ModelCtx::camera_model`] looks it up).
+    pub fn insert_camera_model(&mut self, path: &str, model: Option<Arc<CameraModel>>) {
+        self.camera_models.insert(fnv_vfs::normalize(path), model);
+    }
 }
 
 impl ModelCtx<'_> {
@@ -147,5 +197,73 @@ mod tests {
         assert!((m.root_at(1.0).0 - Vec3::new(0.0, -150.0, 20.0)).length() < 1e-3);
         assert!((m.root_at(9.0).0 - Vec3::new(0.0, -100.0, 20.0)).length() < 1e-3, "held at the end");
         assert!(m.root_at(1.0).1.angle_between(Quat::IDENTITY) < 1e-4, "no rotation keys: the stored turn");
+    }
+
+    #[test]
+    fn sample_composes_child_camera_transform_with_animated_root() {
+        let rot_z_90 = Quat::from_rotation_z(std::f32::consts::FRAC_PI_2);
+        let rot_keys = Keys {
+            kind: KeyKind::Linear,
+            keys: vec![
+                Key { time: 0.0, value: [1.0, 0.0, 0.0, 0.0], forward: [0.0; 4], backward: [0.0; 4], tbc: [0.0; 3] },
+                Key { time: 2.0, value: [rot_z_90.w, rot_z_90.x, rot_z_90.y, rot_z_90.z], forward: [0.0; 4], backward: [0.0; 4], tbc: [0.0; 3] },
+            ],
+        };
+        let track = TransformTrack {
+            translation: Channel::Static(Some([10.0, -100.0, 20.0])),
+            rotation: Channel::Keys(rot_keys),
+            euler: None,
+            scale: Channel::Static(None),
+            per_cycle: None,
+        };
+        let cam_rot = Quat::from_rotation_x(0.25);
+        let mut m = model(Some(track));
+        m.camera = Affine3A::from_rotation_translation(cam_rot, Vec3::new(0.0, -50.0, 5.0));
+
+        // At t = 0: root rotation is identity, so child offset adds directly.
+        let (p0, r0) = m.sample(0.0, false);
+        assert!((p0 - Vec3::new(10.0, -150.0, 25.0)).length() < 1e-3, "{p0}");
+        assert!(r0.angle_between(cam_rot) < 1e-4, "{r0:?}");
+
+        // At t = 2: root turned +90° about Z, so child offset (0, -50, 5) becomes (+50, 0, 5).
+        let (p2, r2) = m.sample(2.0, false);
+        assert!((p2 - Vec3::new(60.0, -100.0, 25.0)).length() < 1e-3, "{p2}");
+        assert!(r2.angle_between((rot_z_90 * cam_rot).normalize()) < 1e-4, "{r2:?}");
+        // Relative sway cancels the static child camera rotation.
+        let sway = (r2 * r0.inverse()).normalize();
+        assert!(sway.angle_between(rot_z_90) < 1e-3, "{sway:?}");
+    }
+
+    #[test]
+    fn sample_respects_start_at_time_zero_against_controller_start() {
+        let keys = Keys {
+            kind: KeyKind::Linear,
+            keys: vec![
+                Key { time: 0.0, value: [0.0, 0.0, 10.0], forward: [0.0; 3], backward: [0.0; 3], tbc: [0.0; 3] },
+                Key { time: 2.0, value: [0.0, -100.0, 10.0], forward: [0.0; 3], backward: [0.0; 3], tbc: [0.0; 3] },
+                Key { time: 6.0, value: [0.0, -300.0, 10.0], forward: [0.0; 3], backward: [0.0; 3], tbc: [0.0; 3] },
+            ],
+        };
+        let track = TransformTrack {
+            translation: Channel::Keys(keys),
+            rotation: Channel::Static(None),
+            euler: None,
+            scale: Channel::Static(None),
+            per_cycle: None,
+        };
+        let m = CameraModel {
+            root: NifTransform::IDENTITY,
+            track: Some((Arc::new(track), 2.0, 6.0)),
+            camera: Affine3A::IDENTITY,
+            fov_x: None,
+        };
+
+        // Without START_AT_TIME_ZERO: playback begins at controller start_time (2.0).
+        assert!((m.sample(0.0, false).0 - Vec3::new(0.0, -100.0, 10.0)).length() < 1e-3);
+        assert!((m.sample(4.0, false).0 - Vec3::new(0.0, -300.0, 10.0)).length() < 1e-3);
+        // With START_AT_TIME_ZERO: playback begins at 0.0 and still clamps at stop_time (6.0).
+        assert!((m.sample(0.0, true).0 - Vec3::new(0.0, 0.0, 10.0)).length() < 1e-3);
+        assert!((m.sample(2.0, true).0 - Vec3::new(0.0, -100.0, 10.0)).length() < 1e-3);
+        assert!((m.sample(9.0, true).0 - Vec3::new(0.0, -300.0, 10.0)).length() < 1e-3);
     }
 }

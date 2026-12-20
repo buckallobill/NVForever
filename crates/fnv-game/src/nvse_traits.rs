@@ -11,19 +11,68 @@ use fnv_script::vm::XVal;
 use fnv_sim::FormId;
 use serde_json::Value as Json;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static NEXT_TRAIT_STATE_ID: AtomicU64 = AtomicU64::new(1);
 
 /// The session's trait changes: (form, function family, trait or colour slot) -> value.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct TraitState {
     pub values: HashMap<(FormId, u8, i64), f64>,
     pub sources: HashMap<FormId, String>,
     pub ism: HashMap<(FormId, i64), u32>,
+    /// Unique per-`Game` instance identity so renderer caches never reuse session trait
+    /// state across a restored or recreated `Game`.
+    pub instance_id: u64,
+    /// Monotonic revision bumped whenever `SetImageSpaceTrait` (`0..=32`) or
+    /// `SetWorldspaceImagespace` changes an active image-space override
+    /// (`SetCellImageSpace` applies on next cell load and does not bump this revision).
+    pub image_space_revision: u64,
+    /// Monotonic revision bumped whenever `SetWeatherTraitNumeric` changes a weather fog
+    /// trait (`15..=20`: day/night near/far/power).
+    pub weather_fog_revision: u64,
+    /// Monotonic revision bumped whenever `SetWeatherRGBColor`,
+    /// `SetWeatherImageSpaceMod`, or `SetWeatherTransitionTimeOverride` changes a live
+    /// weather visual override.
+    pub weather_visual_revision: u64,
+}
+
+impl Default for TraitState {
+    fn default() -> Self {
+        Self {
+            values: HashMap::new(),
+            sources: HashMap::new(),
+            ism: HashMap::new(),
+            instance_id: NEXT_TRAIT_STATE_ID.fetch_add(1, Ordering::Relaxed),
+            image_space_revision: 0,
+            weather_fog_revision: 0,
+            weather_visual_revision: 0,
+        }
+    }
 }
 
 impl TraitState {
     /// A session override for an active image-space modifier's renderer consumer.
     pub fn image_modifier_override(&self, form: FormId, trait_id: i64) -> Option<f64> {
         self.values.get(&(form, IMAD, trait_id)).copied()
+    }
+
+    /// Record a live change to an `IMGS` trait (`SetImageSpaceTrait`) or worldspace
+    /// image-space assignment (`SetWorldspaceImagespace`).
+    pub(crate) fn note_image_space_change(&mut self) {
+        self.image_space_revision = self.image_space_revision.wrapping_add(1);
+    }
+
+    /// Record a live change to a weather fog trait (`15..=20`).
+    pub(crate) fn note_weather_fog_change(&mut self) {
+        self.weather_fog_revision = self.weather_fog_revision.wrapping_add(1);
+    }
+
+    /// Record a live change to a weather RGB colour (`SetWeatherRGBColor`), weather
+    /// image-space adapter (`SetWeatherImageSpaceMod`), or weather transition override
+    /// (`SetWeatherTransitionTimeOverride`).
+    pub(crate) fn note_weather_visual_change(&mut self) {
+        self.weather_visual_revision = self.weather_visual_revision.wrapping_add(1);
     }
 }
 
@@ -81,6 +130,135 @@ impl Game<'_> {
     /// (including any override snapshotted at `TempCloneForm` creation time).
     pub fn sound_trait_override(&self, f: FormId, slot: i64) -> Option<f64> {
         self.traits.values.get(&(f, SOUND, slot)).copied()
+    }
+
+    /// Unique `(game_instance_id, image_space_revision)` token for renderer consumers
+    /// tracking live `SetImageSpaceTrait` (`0..=32`) updates without work on unchanged
+    /// frames. `SetCellImageSpace` follows the documented next-load rule and does not
+    /// bump this revision.
+    pub fn image_space_sync_token(&self) -> (u64, u64) {
+        (self.traits.instance_id, self.traits.image_space_revision)
+    }
+
+    /// Unique `(game_instance_id, weather_fog_revision)` token for renderer consumers
+    /// tracking live `SetWeatherTraitNumeric` fog updates (`15..=20`) without work on
+    /// unchanged frames.
+    pub fn weather_fog_sync_token(&self) -> (u64, u64) {
+        (self.traits.instance_id, self.traits.weather_fog_revision)
+    }
+
+    /// Active session `SetImageSpaceTrait` overrides (`0..=32`) for `form`.
+    pub fn image_space_trait_overrides(&self, form: FormId) -> Vec<(i64, f64)> {
+        let mut out = Vec::new();
+        for slot in 0..=32 {
+            if let Some(&v) = self.traits.values.get(&(form, IMGS, slot)) {
+                out.push((slot, v));
+            }
+        }
+        out
+    }
+
+    /// Active session `SetWeatherTraitNumeric` fog overrides (`15..=20`: day near/far,
+    /// night near/far, day/night power) for `weather`, if any slot was overridden.
+    pub fn weather_fog_override(&self, weather: FormId) -> Option<[Option<f32>; 6]> {
+        let mut slots = [None; 6];
+        let mut any = false;
+        for (i, dst) in slots.iter_mut().enumerate() {
+            if let Some(&v) = self.traits.values.get(&(weather, WEATHER, 15 + i as i64)) {
+                let v = v as f32;
+                if v.is_finite() {
+                    *dst = Some(v);
+                    any = true;
+                }
+            }
+        }
+        any.then_some(slots)
+    }
+
+    /// Active session `SetWeatherTraitNumeric` fog overrides (`15..=20`) across all
+    /// overridden `WTHR` forms, keyed by weather FormID.
+    pub fn weather_fog_overrides(&self) -> HashMap<u32, [Option<f32>; 6]> {
+        let mut out: HashMap<u32, [Option<f32>; 6]> = HashMap::new();
+        for (&(form, fam, slot), &v) in &self.traits.values {
+            if fam == WEATHER && (15..=20).contains(&slot) {
+                let v = v as f32;
+                if v.is_finite() {
+                    out.entry(form.0).or_insert([None; 6])[(slot - 15) as usize] = Some(v);
+                }
+            }
+        }
+        out
+    }
+
+    /// Unique `(game_instance_id, weather_visual_revision)` token for renderer consumers
+    /// tracking live `SetWeatherRGBColor`, `SetWeatherImageSpaceMod`, and
+    /// `SetWeatherTransitionTimeOverride` updates without work on unchanged frames.
+    pub fn weather_visual_sync_token(&self) -> (u64, u64) {
+        (self.traits.instance_id, self.traits.weather_visual_revision)
+    }
+
+    /// Active session `SetWeatherRGBColor` overrides for `NAM0` colour types (`0..=9`,
+    /// excluding type `2` which lives in `PNAM` cloud layers) across times `0..=5`, keyed
+    /// by weather FormID.
+    pub fn weather_color_overrides(&self) -> HashMap<u32, [[Option<[u8; 3]>; 6]; fnv_world::sky::COLOR_TYPES]> {
+        let mut out: HashMap<u32, [[Option<[u8; 3]>; 6]; fnv_world::sky::COLOR_TYPES]> = HashMap::new();
+        for (&(form, fam, slot), &v) in &self.traits.values {
+            if fam != COLOR || slot < 0 || !v.is_finite() {
+                continue;
+            }
+            let layer = slot % 4;
+            let ty = (slot / 24) as usize;
+            let time = ((slot % 24) / 4) as usize;
+            if ty >= fnv_world::sky::COLOR_TYPES || ty == 2 || time >= 6 || layer != 0 {
+                continue;
+            }
+            let packed = v.max(0.0) as i64;
+            let rgb = [
+                ((packed / 1_000_000) & 255) as u8,
+                ((packed / 1_000 % 1_000) & 255) as u8,
+                ((packed % 1_000) & 255) as u8,
+            ];
+            out.entry(form.0).or_insert([[None; 6]; fnv_world::sky::COLOR_TYPES])[ty][time] = Some(rgb);
+        }
+        out
+    }
+
+    /// Active session `SetWeatherRGBColor` type-2 (`PNAM` lower cloud layers `0..=3`)
+    /// overrides across times `0..=5`, keyed by weather FormID.
+    pub fn weather_cloud_color_overrides(&self) -> HashMap<u32, [[Option<[u8; 3]>; 6]; 4]> {
+        let mut out: HashMap<u32, [[Option<[u8; 3]>; 6]; 4]> = HashMap::new();
+        for (&(form, fam, slot), &v) in &self.traits.values {
+            if fam != COLOR || slot < 0 || !v.is_finite() {
+                continue;
+            }
+            let ty = slot / 24;
+            let time = ((slot % 24) / 4) as usize;
+            let layer = (slot % 4) as usize;
+            if ty != 2 || time >= 6 || layer >= 4 {
+                continue;
+            }
+            let packed = v.max(0.0) as i64;
+            let rgb = [
+                ((packed / 1_000_000) & 255) as u8,
+                ((packed / 1_000 % 1_000) & 255) as u8,
+                ((packed % 1_000) & 255) as u8,
+            ];
+            out.entry(form.0).or_insert([[None; 6]; 4])[layer][time] = Some(rgb);
+        }
+        out
+    }
+
+    /// Active session `SetWeatherImageSpaceMod` overrides (`0IAD..5IAD`, times `0..=5`),
+    /// keyed by weather FormID. `Some(0)` represents an explicit clear to no adapter,
+    /// distinct from `None` (keep authored record).
+    pub fn weather_adapter_overrides(&self) -> HashMap<u32, [Option<u32>; 6]> {
+        let mut out: HashMap<u32, [Option<u32>; 6]> = HashMap::new();
+        for (&(form, time), &imad) in &self.traits.ism {
+            if (0..=5).contains(&time) {
+                out.entry(form.0).or_insert([None; 6])[time as usize] = Some(imad);
+            }
+        }
+        out
     }
 }
 
@@ -238,9 +416,13 @@ pub(crate) fn call(g: &mut Game, name: &str, args: &[XVal]) -> Option<Result<XVa
     let v = match name {
         "getsoundtraitnumeric" => XVal::Num(if (0..=12).contains(&t) { g.sound_trait_override(x, t).unwrap_or_else(|| sound_trait(g, x, t)) } else { 0.0 }),
         // Static attenuation is kept negated and whole [observed: 7 reads -7, -26.43
-        // reads -26]; the distances keep their stored steps.
+        // reads -26]; the distances keep their stored steps. Trait 12 is ignored/unwritable
+        // [observed: Fallout: New Vegas 1.4.0.525 + xNVSE 6.4.9 + JIP LN 57.30, 2026-11-24,
+        // `GSDocMitchellHouse` (`0x00103DF9`), 10 official base masters,
+        // `w4c_b1_21_sound_and_diff_bounds`: `SetSoundTraitNumeric rSnd 12 77` left
+        // `GetSoundTraitNumeric rSnd 12` at `0`].
         "setsoundtraitnumeric" => {
-            if (0..=12).contains(&t) {
+            if (0..=11).contains(&t) {
                 let v = num(args, 2, 0.0);
                 let kept = match t {
                     0 => (v / 5.0).trunc() * 5.0,
@@ -254,8 +436,10 @@ pub(crate) fn call(g: &mut Game, name: &str, args: &[XVal]) -> Option<Result<XVa
         }
         "getsoundsourcefile" => XVal::Str(g.sound_source_override(x).map(str::to_string).unwrap_or_else(|| g.sub(x, *b"FNAM").and_then(Json::as_str).unwrap_or("").to_string())),
         "setsoundsourcefile" => {
-            if let Some(XVal::Str(p)) = args.get(1) {
-                g.traits.sources.insert(x, p.clone());
+            if g.data.sig(g.unclone(x)) == Some(*b"SOUN") {
+                if let Some(XVal::Str(p)) = args.get(1) {
+                    g.traits.sources.insert(x, p.clone());
+                }
             }
             zero
         }
@@ -270,7 +454,10 @@ pub(crate) fn call(g: &mut Game, name: &str, args: &[XVal]) -> Option<Result<XVa
                     Some(s) => (v * s).trunc().clamp(0.0, 255.0) / s,
                     None => v,
                 };
-                g.traits.values.insert((x, WEATHER, t), kept);
+                let prev = g.traits.values.insert((x, WEATHER, t), kept);
+                if (15..=20).contains(&t) && prev.map(f64::to_bits) != Some(kept.to_bits()) {
+                    g.traits.note_weather_fog_change();
+                }
             }
             zero
         }
@@ -285,16 +472,25 @@ pub(crate) fn call(g: &mut Game, name: &str, args: &[XVal]) -> Option<Result<XVa
             if name == "getweatherrgbcolor" {
                 XVal::Num(changed(g, COLOR, slot).unwrap_or_else(|| weather_color(g, x, t, time, layer)))
             } else {
-                // RRRGGGBBB [observed: rgb-ui, 31 values fit]: above 255255255 the call is
-                // ignored; the parts are packed unmasked as R + G·256 + B·65536 and read
-                // back as bytes, the rest carried into B (100999999 reads 100232002).
-                let v = num(args, 3, 0.0).max(0.0) as i64;
-                if v > 255_255_255 {
+                // RRRGGGBBB [observed: rgb-ui, 31 values fit; observed: Fallout: New Vegas
+                // 1.4.0.525 (040020D0) + xNVSE 6.4.9 + JIP LN NVSE 57.30 (5730), 2026-11-25,
+                // `w6d10_15_weather_rgb_color_nam0_pnam_layers_and_packing`:
+                // `set(ok=120200050,cry=100232002,ov=100232002,neg=100232002,p2=10020030)`]:
+                // negative values and values above 255255255 are ignored without overwriting;
+                // the parts are packed unmasked as R + G·256 + B·65536 and read back as
+                // bytes, the rest carried into B (100999999 reads 100232002).
+                let raw = num(args, 3, -1.0);
+                if !raw.is_finite() || !(0.0..=255_255_255.0).contains(&raw) {
                     return Some(Ok(zero));
                 }
+                let v = raw as i64;
                 let w = v / 1_000_000 + (v / 1000 % 1000) * 256 + (v % 1000) * 65536;
                 let (r, gg, b) = (w & 255, (w >> 8) & 255, w >> 16);
-                g.traits.values.insert((x, COLOR, slot), (r * 1_000_000 + gg * 1000 + b) as f64);
+                let packed = (r * 1_000_000 + gg * 1000 + b) as f64;
+                let prev = g.traits.values.insert((x, COLOR, slot), packed);
+                if prev.map(f64::to_bits) != Some(packed.to_bits()) {
+                    g.traits.note_weather_visual_change();
+                }
                 zero
             }
         }
@@ -308,13 +504,28 @@ pub(crate) fn call(g: &mut Game, name: &str, args: &[XVal]) -> Option<Result<XVa
         }
         "setweatherimagespacemod" => {
             let time = num(args, 1, -1.0) as i64;
-            g.traits.ism.insert((x, time), form(args, 2).map_or(0, |f| f.0));
+            if g.data.sig(g.unclone(x)) == Some(*b"WTHR") && (0..=5).contains(&time) {
+                let next = match args.get(2) {
+                    None => Some(0),
+                    Some(_) => form(args, 2).filter(|&f| g.data.sig(g.unclone(f)) == Some(*b"IMAD")).map(|f| f.0),
+                };
+                if let Some(id) = next {
+                    let prev = g.traits.ism.insert((x, time), id);
+                    if prev != Some(id) {
+                        g.traits.note_weather_visual_change();
+                    }
+                }
+            }
             zero
         }
         "getimagespacetrait" => XVal::Num(if (0..=32).contains(&t) { changed(g, IMGS, t).unwrap_or_else(|| imgs_trait(g, x, t)) } else { 0.0 }),
         "setimagespacetrait" => {
             if (0..=32).contains(&t) {
-                g.traits.values.insert((x, IMGS, t), num(args, 2, 0.0));
+                let v = num(args, 2, 0.0);
+                let prev = g.traits.values.insert((x, IMGS, t), v);
+                if prev.map(f64::to_bits) != Some(v.to_bits()) {
+                    g.traits.note_image_space_change();
+                }
             }
             zero
         }
@@ -329,3 +540,7 @@ pub(crate) fn call(g: &mut Game, name: &str, args: &[XVal]) -> Option<Result<XVa
     };
     Some(Ok(v))
 }
+
+#[cfg(test)]
+#[path = "w6d10_weatherrgb_neg_tests.rs"]
+mod w6d10_weatherrgb_neg_tests;

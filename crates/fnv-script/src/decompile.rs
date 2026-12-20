@@ -213,6 +213,7 @@ impl Decompiler<'_> {
                     XUnary::Unbox => "*",
                     XUnary::Box => "&",
                     XUnary::Not => "!",
+                    XUnary::BitNot => "~",
                 };
                 format!("({sym}{})", self.xexpr(e))
             }
@@ -281,6 +282,7 @@ impl Decompiler<'_> {
                 Stmt::Break => out.push("break".into()),
                 Stmt::Label { n } => out.push(format!("label {n}")),
                 Stmt::GoTo { n } => out.push(format!("goto {n}")),
+                Stmt::GoToExpr { expr } => out.push(format!("goto {}", self.xexpr(expr))),
                 Stmt::Continue => out.push("continue".into()),
                 Stmt::Unmatched { marker, cond, .. } => out.push(match marker {
                     Marker::Else => "else".into(),

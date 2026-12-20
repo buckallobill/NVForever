@@ -1,6 +1,7 @@
 //! Manages mesh vertex and index buffers.
 
 use alloc::borrow::Cow;
+use core::ops::Range;
 use bevy_app::{App, Plugin};
 use bevy_asset::AssetId;
 use bevy_derive::{Deref, DerefMut};
@@ -22,6 +23,7 @@ use bevy_mesh::morph::MorphAttributes;
 use crate::{
     mesh::{Mesh, MeshMetadata, MeshVertexBufferLayouts, RenderMesh},
     render_asset::{prepare_assets, ExtractedAssets},
+    render_resource::Buffer,
     renderer::{RenderAdapter, RenderDevice, RenderQueue},
     slab_allocator::{
         Slab, SlabAllocationBufferSlice, SlabAllocator, SlabAllocatorSettings, SlabId, SlabItem,
@@ -29,6 +31,22 @@ use crate::{
     },
     GpuResourceAppExt, Render, RenderApp, RenderSystems,
 };
+
+/// NVForever (#4792) [design]: upper bound on `AssetIndex::index()` cached in `MeshAllocator::dense_cache`.
+const DENSE_CACHE_MAX_INDEX: usize = 1 << 20;
+
+/// Cached per-mesh slab IDs and element ranges for O(1) array-indexed lookup
+/// by `AssetId::Index`, avoiding 3–4 `HashMap<MeshAllocationKey, _>` probes per
+/// mesh per pass on the render thread.
+#[derive(Clone, Default)]
+struct DenseMeshAlloc {
+    generation: u32,
+    vertex: Option<(MeshSlabId, Range<u32>)>,
+    index: Option<(MeshSlabId, Range<u32>)>,
+    metadata: Option<(MeshSlabId, Range<u32>)>,
+    #[cfg(feature = "morph")]
+    morph_target: Option<(MeshSlabId, Range<u32>)>,
+}
 
 /// A plugin that manages GPU memory for mesh data.
 pub struct MeshAllocatorPlugin;
@@ -56,6 +74,22 @@ pub struct MeshAllocator {
     /// WebGL 2. On this platform, we must give each vertex array its own
     /// buffer, because we can't adjust the first vertex when we perform a draw.
     general_vertex_slabs_supported: bool,
+
+    /// Dense O(1) lookup table indexed by `AssetId::Index` slot.
+    dense_cache: Vec<Option<DenseMeshAlloc>>,
+
+    /// Dense O(1) slab buffer lookup table indexed by `SlabId::id`.
+    dense_buffers: Vec<Option<Buffer>>,
+
+    /// Number of slabs in `slab_allocator` as of the last `refresh_dense_buffers`.
+    cached_slab_count: usize,
+
+    /// Set when any slab GPU buffer was created, replaced, or removed since the last
+    /// `refresh_dense_buffers`.
+    slabs_dirty: bool,
+
+    #[cfg(test)]
+    dense_buffer_refreshes: u64,
 }
 
 /// Tunable parameters that customize the behavior of the allocator.
@@ -240,7 +274,80 @@ impl FromWorld for MeshAllocator {
         Self {
             slab_allocator,
             general_vertex_slabs_supported,
+            dense_cache: Vec::new(),
+            dense_buffers: Vec::new(),
+            cached_slab_count: 0,
+            slabs_dirty: false,
+            #[cfg(test)]
+            dense_buffer_refreshes: 0,
         }
+    }
+}
+
+/// NVForever mesh allocator counts (#3057: a profile build's 74 ms frame in the South Vegas
+/// ruins held 23.7 ms "in mesh allocation and freeing"; a count of the allocations, frees
+/// and bytes tells whether the allocator is the cost): every run of
+/// [`allocate_and_free_meshes`] adds its meshes written, its meshes freed and its time, and
+/// every slab buffer made (a new slab, or a slab grown into a new buffer) of any slab
+/// allocator adds its bytes and the bytes copied out of the old buffer. Read with
+/// [`nvf_mesh_alloc`]; the worst run's time is taken (reset) by each read.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct NvfMeshAlloc {
+    /// Runs of [`allocate_and_free_meshes`], their time in all and the longest run since
+    /// the last read (milliseconds).
+    pub runs: u64,
+    pub ms: f64,
+    pub worst_ms: f64,
+    /// Meshes written (new or changed) and meshes freed.
+    pub written: u64,
+    pub freed: u64,
+    /// Slab buffers made, their bytes, and the bytes copied from the buffers they replaced.
+    pub slabs_made: u64,
+    pub slab_bytes: u64,
+    pub copied_bytes: u64,
+}
+
+impl NvfMeshAlloc {
+    /// What was added after `before` (the worst run is this read's own).
+    pub fn since(&self, before: &NvfMeshAlloc) -> NvfMeshAlloc {
+        NvfMeshAlloc {
+            runs: self.runs.saturating_sub(before.runs),
+            ms: (self.ms - before.ms).max(0.0),
+            worst_ms: self.worst_ms,
+            written: self.written.saturating_sub(before.written),
+            freed: self.freed.saturating_sub(before.freed),
+            slabs_made: self.slabs_made.saturating_sub(before.slabs_made),
+            slab_bytes: self.slab_bytes.saturating_sub(before.slab_bytes),
+            copied_bytes: self.copied_bytes.saturating_sub(before.copied_bytes),
+        }
+    }
+}
+
+/// [`NvfMeshAlloc`]'s sums: runs, microseconds, worst microseconds, written, freed, slabs
+/// made, slab bytes, copied bytes.
+static NVF_MESH_ALLOC: [core::sync::atomic::AtomicU64; 8] = [const { core::sync::atomic::AtomicU64::new(0) }; 8];
+
+/// Count a slab buffer made, `bytes` long, with `copied` bytes copied into it.
+pub(crate) fn nvf_count_slab(bytes: u64, copied: u64) {
+    use core::sync::atomic::Ordering::Relaxed;
+    NVF_MESH_ALLOC[5].fetch_add(1, Relaxed);
+    NVF_MESH_ALLOC[6].fetch_add(bytes, Relaxed);
+    NVF_MESH_ALLOC[7].fetch_add(copied, Relaxed);
+}
+
+/// The mesh allocator's counts so far ([`NvfMeshAlloc`]); takes the worst run's time.
+pub fn nvf_mesh_alloc() -> NvfMeshAlloc {
+    use core::sync::atomic::Ordering::Relaxed;
+    let n = |i: usize| NVF_MESH_ALLOC[i].load(Relaxed);
+    NvfMeshAlloc {
+        runs: n(0),
+        ms: n(1) as f64 / 1000.0,
+        worst_ms: NVF_MESH_ALLOC[2].swap(0, Relaxed) as f64 / 1000.0,
+        written: n(3),
+        freed: n(4),
+        slabs_made: n(5),
+        slab_bytes: n(6),
+        copied_bytes: n(7),
     }
 }
 
@@ -254,11 +361,15 @@ pub fn allocate_and_free_meshes(
     render_device: Res<RenderDevice>,
     render_queue: Res<RenderQueue>,
 ) {
+    // NVForever mesh allocator counts.
+    let began = std::time::Instant::now();
     // Clear the list of meshes displaced by last frame's slab growth.
     mesh_allocator.clear_displaced_keys();
 
-    // Process removed or modified meshes.
-    mesh_allocator.free_meshes(&extracted_meshes);
+    // Process removed or modified meshes that are not being re-extracted this frame;
+    // re-extracted meshes reuse their existing slab slices in place when their layout and
+    // size are unchanged inside `allocate_meshes`.
+    mesh_allocator.free_meshes_except_extracted(&extracted_meshes);
 
     // Process newly-added or modified meshes.
     mesh_allocator.allocate_meshes(
@@ -268,14 +379,213 @@ pub fn allocate_and_free_meshes(
         &render_device,
         &render_queue,
     );
+
+    // NVForever mesh allocator counts.
+    {
+        use core::sync::atomic::Ordering::Relaxed;
+        let us = began.elapsed().as_micros() as u64;
+        NVF_MESH_ALLOC[0].fetch_add(1, Relaxed);
+        NVF_MESH_ALLOC[1].fetch_add(us, Relaxed);
+        NVF_MESH_ALLOC[2].fetch_max(us, Relaxed);
+        NVF_MESH_ALLOC[3].fetch_add(extracted_meshes.extracted.len() as u64, Relaxed);
+        NVF_MESH_ALLOC[4].fetch_add((extracted_meshes.removed.len() + extracted_meshes.modified.len()) as u64, Relaxed);
+    }
 }
 
 impl MeshAllocator {
+    #[inline]
+    fn split_index_id(mesh_id: &AssetId<Mesh>) -> Option<(usize, u32)> {
+        match *mesh_id {
+            AssetId::Index { index, .. } => {
+                let bits = index.to_bits();
+                let slot = (bits & 0xffff_ffff) as usize;
+                if slot < DENSE_CACHE_MAX_INDEX {
+                    Some((slot, (bits >> 32) as u32))
+                } else {
+                    None
+                }
+            }
+            AssetId::Uuid { .. } => None,
+        }
+    }
+
+    #[inline]
+    fn dense_slice<'a>(&'a self, slot_range: &'a Option<(MeshSlabId, Range<u32>)>) -> Option<MeshBufferSlice<'a>> {
+        let (slab_id, range) = slot_range.as_ref()?;
+        let buffer = self.dense_buffers.get(slab_id.id.get() as usize)?.as_ref()?;
+        Some(SlabAllocationBufferSlice::new(buffer, range.clone()))
+    }
+
+    #[inline]
+    fn slab_buffer_matches(&self, slab_id: MeshSlabId) -> bool {
+        let current = self
+            .slab_allocator
+            .slabs
+            .get(&slab_id)
+            .and_then(|slab| slab.buffer())
+            .map(Buffer::id);
+        let cached = self
+            .dense_buffers
+            .get(slab_id.id.get() as usize)
+            .and_then(Option::as_ref)
+            .map(Buffer::id);
+        current.is_some() && current == cached
+    }
+
+    fn mesh_buffers_match(&self, mesh_id: &AssetId<Mesh>) -> bool {
+        let check = |slab: Option<&MeshSlabId>| slab.is_none_or(|&s| self.slab_buffer_matches(s));
+        let base_ok = check(self.mesh_id_to_vertex_slab(mesh_id))
+            && check(self.mesh_id_to_index_slab(mesh_id))
+            && check(self.mesh_id_to_metadata_slab(mesh_id));
+        #[cfg(feature = "morph")]
+        {
+            base_ok && check(self.mesh_id_to_morph_target_slab(mesh_id))
+        }
+        #[cfg(not(feature = "morph"))]
+        {
+            base_ok
+        }
+    }
+
+    fn dense_mesh_matches_in_place(&self, mesh_id: &AssetId<Mesh>) -> bool {
+        let Some((slot, generation)) = Self::split_index_id(mesh_id) else {
+            return false;
+        };
+        let Some(entry) = self.dense_cache.get(slot).and_then(Option::as_ref) else {
+            return false;
+        };
+        if entry.generation != generation {
+            return false;
+        }
+        let check = |cached: &Option<(MeshSlabId, Range<u32>)>,
+                     actual_slab: Option<&MeshSlabId>,
+                     class: ElementClass| {
+            match (cached, actual_slab) {
+                (None, None) => true,
+                (Some((cached_slab, cached_range)), Some(&slab_id)) if *cached_slab == slab_id => {
+                    self.slab_buffer_matches(slab_id)
+                        && self
+                            .slab_allocation_slice(&MeshAllocationKey::new(*mesh_id, class), slab_id)
+                            .is_some_and(|sl| sl.range == *cached_range)
+                }
+                _ => false,
+            }
+        };
+        let base_ok = check(
+            &entry.vertex,
+            self.mesh_id_to_vertex_slab(mesh_id),
+            ElementClass::Vertex,
+        ) && check(
+            &entry.index,
+            self.mesh_id_to_index_slab(mesh_id),
+            ElementClass::Index,
+        ) && check(
+            &entry.metadata,
+            self.mesh_id_to_metadata_slab(mesh_id),
+            ElementClass::Metadata,
+        );
+        #[cfg(feature = "morph")]
+        {
+            base_ok
+                && check(
+                    &entry.morph_target,
+                    self.mesh_id_to_morph_target_slab(mesh_id),
+                    ElementClass::MorphTarget,
+                )
+        }
+        #[cfg(not(feature = "morph"))]
+        {
+            base_ok
+        }
+    }
+
+    fn refresh_dense_buffers(&mut self) {
+        let max_id = self
+            .slab_allocator
+            .slabs
+            .keys()
+            .map(|id| id.id.get() as usize)
+            .max();
+        match max_id {
+            None => self.dense_buffers.clear(),
+            Some(max_id) => {
+                self.dense_buffers.clear();
+                self.dense_buffers.resize(max_id + 1, None);
+                for (slab_id, slab) in &self.slab_allocator.slabs {
+                    if let Some(buf) = slab.buffer() {
+                        self.dense_buffers[slab_id.id.get() as usize] = Some(buf.clone());
+                    }
+                }
+            }
+        }
+        self.cached_slab_count = self.slab_allocator.slabs.len();
+        self.slabs_dirty = false;
+        #[cfg(test)]
+        {
+            self.dense_buffer_refreshes += 1;
+        }
+    }
+
+    fn refresh_dense_mesh(&mut self, mesh_id: &AssetId<Mesh>) {
+        let Some((slot, generation)) = Self::split_index_id(mesh_id) else {
+            return;
+        };
+        let vertex = self.mesh_id_to_vertex_slab(mesh_id).copied().and_then(|s| {
+            self.slab_allocation_slice(&MeshAllocationKey::new(*mesh_id, ElementClass::Vertex), s)
+                .map(|sl| (s, sl.range))
+        });
+        let index = self.mesh_id_to_index_slab(mesh_id).copied().and_then(|s| {
+            self.slab_allocation_slice(&MeshAllocationKey::new(*mesh_id, ElementClass::Index), s)
+                .map(|sl| (s, sl.range))
+        });
+        let metadata = self.mesh_id_to_metadata_slab(mesh_id).copied().and_then(|s| {
+            self.slab_allocation_slice(&MeshAllocationKey::new(*mesh_id, ElementClass::Metadata), s)
+                .map(|sl| (s, sl.range))
+        });
+        #[cfg(feature = "morph")]
+        let morph_target = self.mesh_id_to_morph_target_slab(mesh_id).copied().and_then(|s| {
+            self.slab_allocation_slice(
+                &MeshAllocationKey::new(*mesh_id, ElementClass::MorphTarget),
+                s,
+            )
+            .map(|sl| (s, sl.range))
+        });
+        #[cfg(feature = "morph")]
+        let any = vertex.is_some() || index.is_some() || metadata.is_some() || morph_target.is_some();
+        #[cfg(not(feature = "morph"))]
+        let any = vertex.is_some() || index.is_some() || metadata.is_some();
+        if any {
+            if self.dense_cache.len() <= slot {
+                self.dense_cache.resize(slot + 1, None);
+            }
+            self.dense_cache[slot] = Some(DenseMeshAlloc {
+                generation,
+                vertex,
+                index,
+                metadata,
+                #[cfg(feature = "morph")]
+                morph_target,
+            });
+        } else if let Some(cell) = self.dense_cache.get_mut(slot)
+            && cell.as_ref().is_some_and(|e| e.generation == generation)
+        {
+            *cell = None;
+        }
+    }
+
     /// Returns the buffer and range within that buffer of the metadata for
     /// the mesh with the given ID.
     ///
     /// If the mesh wasn't allocated, returns None.
+    #[inline]
     pub fn mesh_metadata_slice(&self, mesh_id: &AssetId<Mesh>) -> Option<MeshBufferSlice<'_>> {
+        if let Some((slot, generation)) = Self::split_index_id(mesh_id) {
+            let entry = self.dense_cache.get(slot)?.as_ref()?;
+            if entry.generation != generation {
+                return None;
+            }
+            return self.dense_slice(&entry.metadata);
+        }
         self.slab_allocation_slice(
             &MeshAllocationKey::new(*mesh_id, ElementClass::Metadata),
             *self.mesh_id_to_metadata_slab(mesh_id)?,
@@ -306,7 +616,15 @@ impl MeshAllocator {
     /// the mesh with the given ID.
     ///
     /// If the mesh wasn't allocated, returns None.
+    #[inline]
     pub fn mesh_vertex_slice(&self, mesh_id: &AssetId<Mesh>) -> Option<MeshBufferSlice<'_>> {
+        if let Some((slot, generation)) = Self::split_index_id(mesh_id) {
+            let entry = self.dense_cache.get(slot)?.as_ref()?;
+            if entry.generation != generation {
+                return None;
+            }
+            return self.dense_slice(&entry.vertex);
+        }
         self.slab_allocation_slice(
             &MeshAllocationKey::new(*mesh_id, ElementClass::Vertex),
             *self.mesh_id_to_vertex_slab(mesh_id)?,
@@ -317,7 +635,15 @@ impl MeshAllocator {
     /// the mesh with the given ID.
     ///
     /// If the mesh has no index data or wasn't allocated, returns None.
+    #[inline]
     pub fn mesh_index_slice(&self, mesh_id: &AssetId<Mesh>) -> Option<MeshBufferSlice<'_>> {
+        if let Some((slot, generation)) = Self::split_index_id(mesh_id) {
+            let entry = self.dense_cache.get(slot)?.as_ref()?;
+            if entry.generation != generation {
+                return None;
+            }
+            return self.dense_slice(&entry.index);
+        }
         self.slab_allocation_slice(
             &MeshAllocationKey::new(*mesh_id, ElementClass::Index),
             *self.mesh_id_to_index_slab(mesh_id)?,
@@ -329,7 +655,15 @@ impl MeshAllocator {
     ///
     /// If the mesh has no morph target data or wasn't allocated, returns None.
     #[cfg(feature = "morph")]
+    #[inline]
     pub fn mesh_morph_target_slice(&self, mesh_id: &AssetId<Mesh>) -> Option<MeshBufferSlice<'_>> {
+        if let Some((slot, generation)) = Self::split_index_id(mesh_id) {
+            let entry = self.dense_cache.get(slot)?.as_ref()?;
+            if entry.generation != generation {
+                return None;
+            }
+            return self.dense_slice(&entry.morph_target);
+        }
         self.slab_allocation_slice(
             &MeshAllocationKey::new(*mesh_id, ElementClass::MorphTarget),
             *self.mesh_id_to_morph_target_slab(mesh_id)?,
@@ -342,7 +676,21 @@ impl MeshAllocator {
     /// If the mesh wasn't allocated, or has no index data in the case of the
     /// index buffer, the corresponding element in the returned tuple will be
     /// None.
+    #[inline]
     pub fn mesh_slabs(&self, mesh_id: &AssetId<Mesh>) -> Option<MeshSlabs> {
+        if let Some((slot, generation)) = Self::split_index_id(mesh_id) {
+            let entry = self.dense_cache.get(slot)?.as_ref()?;
+            if entry.generation != generation {
+                return None;
+            }
+            return Some(MeshSlabs {
+                vertex_slab_id: entry.vertex.as_ref()?.0,
+                index_slab_id: entry.index.as_ref().map(|(s, _)| *s),
+                metadata_slab_id: entry.metadata.as_ref().map(|(s, _)| *s),
+                #[cfg(feature = "morph")]
+                morph_target_slab_id: entry.morph_target.as_ref().map(|(s, _)| *s),
+            });
+        }
         Some(MeshSlabs {
             vertex_slab_id: self.mesh_id_to_vertex_slab(mesh_id).cloned()?,
             index_slab_id: self.mesh_id_to_index_slab(mesh_id).cloned(),
@@ -432,65 +780,79 @@ impl MeshAllocator {
             let vertex_buffer_size = mesh.get_vertex_buffer_size() as u64;
             if vertex_buffer_size == 0 {
                 warn!("Mesh {:?} contains no vertices.", mesh_id);
+                allocation_stage.free(&MeshAllocationKey::new(*mesh_id, ElementClass::Metadata));
+                allocation_stage.free(&MeshAllocationKey::new(*mesh_id, ElementClass::Vertex));
+                allocation_stage.free(&MeshAllocationKey::new(*mesh_id, ElementClass::Index));
+                #[cfg(feature = "morph")]
+                allocation_stage.free(&MeshAllocationKey::new(*mesh_id, ElementClass::MorphTarget));
                 continue;
             }
 
             // Allocate metadata.
+            let metadata_key = MeshAllocationKey::new(*mesh_id, ElementClass::Metadata);
             if mesh.final_aabb.is_some() || mesh.final_uv_ranges.iter().any(Option::is_some) {
                 // If storage buffers are unsupported, we allocate uniform buffers for each mesh.
                 if crate::storage_buffers_are_unsupported(&render_device.limits()) {
                     allocation_stage.allocate_large(
-                        &MeshAllocationKey::new(*mesh_id, ElementClass::Metadata),
+                        &metadata_key,
                         ElementLayout::metadata(false),
                     );
                 } else {
-                    allocation_stage.allocate(
-                        &MeshAllocationKey::new(*mesh_id, ElementClass::Metadata),
+                    allocation_stage.allocate_or_reuse(
+                        &metadata_key,
                         size_of::<MeshMetadata>() as u64,
                         ElementLayout::metadata(true),
                         mesh_allocator_settings,
                     );
                 }
+            } else {
+                allocation_stage.free(&metadata_key);
             }
 
             // Allocate vertex data. Note that we can only pack mesh vertex data
             // together if the platform supports it.
+            let vertex_key = MeshAllocationKey::new(*mesh_id, ElementClass::Vertex);
             let vertex_element_layout = ElementLayout::vertex(mesh_vertex_buffer_layouts, mesh);
             if self.general_vertex_slabs_supported {
-                allocation_stage.allocate(
-                    &MeshAllocationKey::new(*mesh_id, ElementClass::Vertex),
+                allocation_stage.allocate_or_reuse(
+                    &vertex_key,
                     vertex_buffer_size,
                     vertex_element_layout,
                     mesh_allocator_settings,
                 );
             } else {
-                allocation_stage.allocate_large(
-                    &MeshAllocationKey::new(*mesh_id, ElementClass::Vertex),
-                    vertex_element_layout,
-                );
+                allocation_stage.allocate_large(&vertex_key, vertex_element_layout);
             }
 
             // Allocate index data.
+            let index_key = MeshAllocationKey::new(*mesh_id, ElementClass::Index);
             if let (Some(index_buffer_data), Some(index_element_layout)) =
                 (mesh.get_index_buffer_bytes(), ElementLayout::index(mesh))
             {
-                allocation_stage.allocate(
-                    &MeshAllocationKey::new(*mesh_id, ElementClass::Index),
+                allocation_stage.allocate_or_reuse(
+                    &index_key,
                     index_buffer_data.len() as u64,
                     index_element_layout,
                     mesh_allocator_settings,
                 );
+            } else {
+                allocation_stage.free(&index_key);
             }
 
             // Allocate morph target data.
             #[cfg(feature = "morph")]
-            if let Some(morph_targets) = mesh.get_morph_targets() {
-                allocation_stage.allocate(
-                    &MeshAllocationKey::new(*mesh_id, ElementClass::MorphTarget),
-                    morph_targets.len() as u64 * size_of::<MorphAttributes>() as u64,
-                    MORPH_ATTRIBUTE_ELEMENT_LAYOUT,
-                    mesh_allocator_settings,
-                );
+            {
+                let morph_key = MeshAllocationKey::new(*mesh_id, ElementClass::MorphTarget);
+                if let Some(morph_targets) = mesh.get_morph_targets() {
+                    allocation_stage.allocate_or_reuse(
+                        &morph_key,
+                        morph_targets.len() as u64 * size_of::<MorphAttributes>() as u64,
+                        MORPH_ATTRIBUTE_ELEMENT_LAYOUT,
+                        mesh_allocator_settings,
+                    );
+                } else {
+                    allocation_stage.free(&morph_key);
+                }
             }
         }
 
@@ -508,6 +870,36 @@ impl MeshAllocator {
             self.copy_mesh_index_data(mesh_id, mesh, render_device, render_queue);
             #[cfg(feature = "morph")]
             self.copy_mesh_morph_target_data(mesh_id, mesh, render_device, render_queue);
+        }
+
+        if !extracted_meshes.extracted.is_empty() || !self.keys_displaced_by_slab_growth().is_empty()
+        {
+            if self.slab_allocator.slabs.len() != self.cached_slab_count
+                || !self.keys_displaced_by_slab_growth().is_empty()
+            {
+                self.slabs_dirty = true;
+            }
+            for (mesh_id, _) in &extracted_meshes.extracted {
+                if !self.dense_mesh_matches_in_place(mesh_id) {
+                    self.refresh_dense_mesh(mesh_id);
+                    if !self.slabs_dirty && !self.mesh_buffers_match(mesh_id) {
+                        self.slabs_dirty = true;
+                    }
+                }
+            }
+            if !self.keys_displaced_by_slab_growth().is_empty() {
+                let displaced: Vec<AssetId<Mesh>> = self
+                    .keys_displaced_by_slab_growth()
+                    .iter()
+                    .map(|k| k.mesh_id)
+                    .collect();
+                for mesh_id in displaced {
+                    self.refresh_dense_mesh(&mesh_id);
+                }
+            }
+            if self.slabs_dirty {
+                self.refresh_dense_buffers();
+            }
         }
     }
 
@@ -624,8 +1016,68 @@ impl MeshAllocator {
         );
     }
 
+    /// Frees allocations for removed/modified meshes that will not be re-extracted this
+    /// frame; meshes in `extracted_meshes.extracted` are handled in `allocate_meshes` so
+    /// unchanged layouts/sizes reuse their GPU slab slots in place.
+    fn free_meshes_except_extracted(&mut self, extracted_meshes: &ExtractedAssets<RenderMesh>) {
+        if extracted_meshes.removed.is_empty()
+            && extracted_meshes.modified.is_empty()
+            && extracted_meshes.added.is_empty()
+        {
+            return;
+        }
+        let mut meshes_to_free: Vec<AssetId<Mesh>> = Vec::new();
+        let candidates = extracted_meshes
+            .removed
+            .iter()
+            .chain(extracted_meshes.modified.iter())
+            .chain(extracted_meshes.added.iter());
+        if extracted_meshes.extracted.len() <= 16 {
+            for id in candidates {
+                if !extracted_meshes
+                    .extracted
+                    .iter()
+                    .any(|(extracted_id, _)| extracted_id == id)
+                {
+                    meshes_to_free.push(*id);
+                }
+            }
+        } else {
+            let extracted_ids: bevy_platform::collections::HashSet<AssetId<Mesh>> =
+                extracted_meshes.extracted.iter().map(|(id, _)| *id).collect();
+            for id in candidates {
+                if !extracted_ids.contains(id) {
+                    meshes_to_free.push(*id);
+                }
+            }
+        }
+
+        if meshes_to_free.is_empty() {
+            return;
+        }
+
+        let mut deallocation_stage = self.slab_allocator.stage_deallocation();
+        for mesh_id in &meshes_to_free {
+            deallocation_stage.free(&MeshAllocationKey::new(*mesh_id, ElementClass::Metadata));
+            deallocation_stage.free(&MeshAllocationKey::new(*mesh_id, ElementClass::Vertex));
+            deallocation_stage.free(&MeshAllocationKey::new(*mesh_id, ElementClass::Index));
+            #[cfg(feature = "morph")]
+            deallocation_stage.free(&MeshAllocationKey::new(*mesh_id, ElementClass::MorphTarget));
+        }
+
+        deallocation_stage.commit();
+        if self.slab_allocator.slabs.len() != self.cached_slab_count {
+            self.slabs_dirty = true;
+            self.refresh_dense_buffers();
+        }
+        for mesh_id in &meshes_to_free {
+            self.refresh_dense_mesh(mesh_id);
+        }
+    }
+
     /// Frees allocations for meshes that were removed, modified, or re-extracted
     /// this frame.
+    #[cfg(test)]
     fn free_meshes(&mut self, extracted_meshes: &ExtractedAssets<RenderMesh>) {
         let mut deallocation_stage = self.slab_allocator.stage_deallocation();
 
@@ -637,13 +1089,15 @@ impl MeshAllocator {
         // the new ones, so it's exactly that set. This catches a mesh
         // removed from `Assets` and reinserted under the same ID, which arrives as
         // `Removed` then `Added` and so never appears in `modified`.
-        let meshes_to_free = extracted_meshes
+        let meshes_to_free: Vec<AssetId<Mesh>> = extracted_meshes
             .removed
             .iter()
             .chain(extracted_meshes.modified.iter())
-            .chain(extracted_meshes.added.iter());
+            .chain(extracted_meshes.added.iter())
+            .copied()
+            .collect();
 
-        for mesh_id in meshes_to_free {
+        for mesh_id in &meshes_to_free {
             deallocation_stage.free(&MeshAllocationKey::new(*mesh_id, ElementClass::Metadata));
             deallocation_stage.free(&MeshAllocationKey::new(*mesh_id, ElementClass::Vertex));
             deallocation_stage.free(&MeshAllocationKey::new(*mesh_id, ElementClass::Index));
@@ -652,6 +1106,10 @@ impl MeshAllocator {
         }
 
         deallocation_stage.commit();
+        self.refresh_dense_buffers();
+        for mesh_id in &meshes_to_free {
+            self.refresh_dense_mesh(mesh_id);
+        }
     }
 }
 
@@ -792,6 +1250,11 @@ mod tests {
         MeshAllocator {
             slab_allocator: SlabAllocator::new(),
             general_vertex_slabs_supported,
+            dense_cache: Vec::new(),
+            dense_buffers: Vec::new(),
+            cached_slab_count: 0,
+            slabs_dirty: false,
+            dense_buffer_refreshes: 0,
         }
     }
 
@@ -1188,5 +1651,90 @@ mod tests {
             },
             32,
         );
+    }
+
+    #[test]
+    fn dense_index_cache_matches_slab_allocations_across_alloc_reextract_and_free() {
+        let (render_device, render_queue) = create_dummy_device();
+        let settings = MeshAllocatorSettings::default();
+        let mut mesh_vertex_buffer_layouts = MeshVertexBufferLayouts::default();
+        let mut mesh_allocator = mesh_allocator(true);
+
+        let id_gen0 = AssetId::<Mesh>::from(bevy_asset::AssetIndex::from_bits(7u64));
+        let id_gen1 = AssetId::<Mesh>::from(bevy_asset::AssetIndex::from_bits(7u64 | (1u64 << 32)));
+        let extracted = extracted_mesh(id_gen0, full_mesh());
+        mesh_allocator.allocate_meshes(
+            &settings,
+            &extracted,
+            &mut mesh_vertex_buffer_layouts,
+            &render_device,
+            &render_queue,
+        );
+
+        assert!(mesh_allocator.mesh_vertex_slice(&id_gen0).is_some());
+        assert!(mesh_allocator.mesh_index_slice(&id_gen0).is_some());
+        assert!(mesh_allocator.mesh_metadata_slice(&id_gen0).is_some());
+        assert!(mesh_allocator.mesh_slabs(&id_gen0).is_some());
+        assert!(mesh_allocator.mesh_vertex_slice(&id_gen1).is_none());
+        assert!(mesh_allocator.mesh_slabs(&id_gen1).is_none());
+
+        // Re-extract as vertex-only mesh: index/metadata must disappear from dense cache too.
+        let bare = extracted_mesh(id_gen0, test_mesh());
+        mesh_allocator.free_meshes_except_extracted(&bare);
+        mesh_allocator.allocate_meshes(
+            &settings,
+            &bare,
+            &mut mesh_vertex_buffer_layouts,
+            &render_device,
+            &render_queue,
+        );
+        assert!(mesh_allocator.mesh_vertex_slice(&id_gen0).is_some());
+        assert!(mesh_allocator.mesh_index_slice(&id_gen0).is_none());
+        assert!(mesh_allocator.mesh_metadata_slice(&id_gen0).is_none());
+        assert!(mesh_allocator.mesh_slabs(&id_gen0).unwrap().index_slab_id.is_none());
+
+        // Free completely.
+        mesh_allocator.free_meshes(&bare);
+        assert!(mesh_allocator.mesh_vertex_slice(&id_gen0).is_none());
+        assert!(mesh_allocator.mesh_slabs(&id_gen0).is_none());
+    }
+
+    #[test]
+    fn in_place_mesh_update_skips_dense_buffer_rebuild() {
+        let (render_device, render_queue) = create_dummy_device();
+        let settings = MeshAllocatorSettings::default();
+        let mut mesh_vertex_buffer_layouts = MeshVertexBufferLayouts::default();
+        let mut mesh_allocator = mesh_allocator(true);
+
+        let id = AssetId::<Mesh>::from(bevy_asset::AssetIndex::from_bits(12u64));
+        let initial = extracted_mesh(id, full_mesh());
+        mesh_allocator.allocate_meshes(
+            &settings,
+            &initial,
+            &mut mesh_vertex_buffer_layouts,
+            &render_device,
+            &render_queue,
+        );
+        let refreshes_after_initial = mesh_allocator.dense_buffer_refreshes;
+        assert_eq!(refreshes_after_initial, 1);
+        let initial_slabs = mesh_allocator.mesh_slabs(&id).unwrap();
+
+        // Repeated in-place morph/particle updates of the same size/layout must not rebuild
+        // `dense_buffers` while keeping `dense_cache` valid.
+        for _ in 0..8 {
+            let modified = modified_mesh(id, full_mesh());
+            mesh_allocator.free_meshes_except_extracted(&modified);
+            mesh_allocator.allocate_meshes(
+                &settings,
+                &modified,
+                &mut mesh_vertex_buffer_layouts,
+                &render_device,
+                &render_queue,
+            );
+            assert_eq!(mesh_allocator.dense_buffer_refreshes, refreshes_after_initial);
+            assert_eq!(mesh_allocator.mesh_slabs(&id), Some(initial_slabs));
+            assert!(mesh_allocator.mesh_vertex_slice(&id).is_some());
+            assert!(mesh_allocator.mesh_index_slice(&id).is_some());
+        }
     }
 }

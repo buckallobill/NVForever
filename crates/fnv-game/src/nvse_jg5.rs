@@ -30,8 +30,6 @@ pub struct Jg5State {
     /// A model's alternate textures a script changed, a whole copy of the record's, by
     /// form and subrecord (read through [`alt_textures`]).
     pub alt_textures: HashMap<(FormId, [u8; 4]), Vec<AltTexture>>,
-    /// SetWorldspaceEncounterZone's zones (None: removed), read through [`cell_zone`].
-    pub world_zones: HashMap<FormId, Option<FormId>>,
     /// SetRegionMapName's map blocks: the name and the header's priority (read through
     /// [`region_map`]).
     pub region_maps: HashMap<FormId, (String, u8)>,
@@ -119,7 +117,16 @@ pub fn alt_textures(g: &Game, form: FormId, sub: [u8; 4]) -> Vec<AltTexture> {
     if let Some(v) = g.other.jg5.alt_textures.get(&(form, sub)) {
         return v.clone();
     }
-    let Some(Json::Array(rows)) = g.data.record_fields.get(&form).and_then(|f| f.iter().find(|(s, _)| *s == sub)).map(|(_, v)| v) else { return Vec::new() };
+    let orig = g.unclone(form);
+    // Inheriting a source form's session alt-texture overrides when a TempCloneForm has no
+    // clone-local entry yet, and isolating clone writes from the source form, are
+    // [hypothesis] / [design] (w6d3_26 verified clone write/readback without re-reading source).
+    if orig != form {
+        if let Some(v) = g.other.jg5.alt_textures.get(&(orig, sub)) {
+            return v.clone();
+        }
+    }
+    let Some(Json::Array(rows)) = g.data.record_fields.get(&orig).and_then(|f| f.iter().find(|(s, _)| *s == sub)).map(|(_, v)| v) else { return Vec::new() };
     rows.iter()
         .filter_map(|r| {
             let shape = r.get("shape_name").and_then(Json::as_str).unwrap_or_default().to_string();
@@ -134,7 +141,7 @@ pub fn alt_textures(g: &Game, form: FormId, sub: [u8; 4]) -> Vec<AltTexture> {
 /// (MO4S) [documented: GetArmorAltTextures's model IDs; the subrecords: the models'
 /// order in ARMO, as `setbipedmodelpath` reads them (MODL, MOD3, MOD2, MOD4)].
 fn alt_sub(g: &Game, f: FormId, model: Option<i64>) -> Option<[u8; 4]> {
-    match (g.data.sig(f)?, model) {
+    match (g.data.sig(g.unclone(f))?, model) {
         (s, _) if &s == b"WEAP" => Some(*b"MODS"),
         (s, Some(1)) if &s == b"ARMO" => Some(*b"MODS"),
         (s, Some(2)) if &s == b"ARMO" => Some(*b"MO3S"),
@@ -155,26 +162,14 @@ fn alt_mut<'a>(g: &'a mut Game, f: FormId, sub: [u8; 4]) -> &'a mut Vec<AltTextu
 
 /// The encounter zone of a cell as it stands now: SetCellEncounterZone's (`nvse_jg2`),
 /// else the cell's own (CELL XEZN), else SetWorldspaceEncounterZone's for its
-/// worldspace, else the worldspace's (WRLD XEZN) [hypothesis: as
-/// `fnv_sim::RefTable::cell_zone`, a script's change in place of the record's].
+/// worldspace, else the worldspace's (WRLD XEZN) (`fnv_sim::World::cell_zone_of`).
 pub fn cell_zone(g: &Game, cell: FormId) -> Option<FormId> {
-    if let Some(z) = g.other.cell_zones.get(&cell) {
-        return *z;
-    }
-    let placed = g.world.placed;
-    if let Some(z) = placed.cell_zones.get(&cell) {
-        return Some(*z);
-    }
-    let w = placed.world_of(cell)?;
-    world_zone(g, w)
+    g.world.cell_zone_of(cell)
 }
 
 /// A worldspace's encounter zone: SetWorldspaceEncounterZone's, else WRLD XEZN.
 fn world_zone(g: &Game, w: FormId) -> Option<FormId> {
-    match g.other.jg5.world_zones.get(&w) {
-        Some(z) => *z,
-        None => g.world.placed.world_zones.get(&w).copied(),
-    }
+    g.world.world_zone_of(w)
 }
 
 /// A region's map block (its name and priority): SetRegionMapName's, else the record's
@@ -255,8 +250,7 @@ pub fn player_region_name(g: &Game) -> Option<String> {
     if interior(g, cell) {
         return None;
     }
-    let regions = g.data.record_fields.get(&cell).into_iter().flatten().filter(|(s, _)| s == b"XCLR").flat_map(|(_, v)| v.as_array().cloned().unwrap_or_else(|| vec![v.clone()])).filter_map(|v| hex_form(Some(&v)));
-    regions.into_iter().find_map(|reg| region_map(g, reg).map(|m| m.0).filter(|n| !n.trim().is_empty()))
+    g.cell_regions(cell).into_iter().find_map(|reg| region_map(g, reg).map(|m| m.0).filter(|n| !n.trim().is_empty()))
 }
 
 pub(crate) fn location_name(g: &Game, r: FormId) -> String {
@@ -277,14 +271,15 @@ pub(crate) fn location_name(g: &Game, r: FormId) -> String {
 /// The first map name among the regions an exterior cell is in, in CELL XCLR order
 /// ([`location_name`]).
 pub(crate) fn region_map_name(g: &Game, cell: FormId) -> Option<String> {
-    let regions: Vec<FormId> = g.data.record_fields.get(&cell).into_iter().flatten().filter(|(s, _)| s == b"XCLR").flat_map(|(_, v)| v.as_array().cloned().unwrap_or_else(|| vec![v.clone()])).filter_map(|v| hex_form(Some(&v))).collect();
-    regions.into_iter().find_map(|reg| region_map(g, reg).map(|m| m.0).filter(|n| !n.is_empty()))
+    g.cell_regions(cell).into_iter().find_map(|reg| region_map(g, reg).map(|m| m.0).filter(|n| !n.is_empty()))
 }
 
 /// The functions of this file; `None` for any other name.
 pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormId>, args: &[XVal]) -> Option<Result<XVal, String>> {
     let zero = XVal::Num(0.0);
     let of_sig = |g: &Game, f: Option<FormId>, sig: &[u8; 4]| f.filter(|&f| g.data.sig(f) == Some(*sig));
+    // Scoped unclone helper for alt-texture and FaceGen commands only (do not widen shared `of_sig`).
+    let uncloned_of_sig = |g: &Game, f: Option<FormId>, sig: &[u8; 4]| f.filter(|&f| g.data.sig(g.unclone(f)) == Some(*sig));
     let field = |g: &Game, f: FormId, sub: &str, path: &str| crate::nvse::record_value(g, f, sub, path);
     let v = match name {
         // ---- alternate textures ----
@@ -296,10 +291,10 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
             // lists 0, 1, 2]; an armour model outside 1-4 gives no array [observed: jg5,
             // models 0 and 5 read ar_Size -1].
             let f = form(args, 0);
-            if name == "getarmoralttextures" && of_sig(g, f, b"ARMO").is_some() && !(1..=4).contains(&index(args, 1).unwrap_or(0)) {
+            if name == "getarmoralttextures" && uncloned_of_sig(g, f, b"ARMO").is_some() && !(1..=4).contains(&index(args, 1).unwrap_or(0)) {
                 return Some(Ok(XVal::Array(0)));
             }
-            let sub = f.and_then(|f| alt_sub(g, f, index(args, 1)).filter(|_| (name == "getweaponalttextures") == (g.data.sig(f) == Some(*b"WEAP"))));
+            let sub = f.and_then(|f| alt_sub(g, f, index(args, 1)).filter(|_| (name == "getweaponalttextures") == (g.data.sig(g.unclone(f)) == Some(*b"WEAP"))));
             let mut rows = match (f, sub) {
                 (Some(f), Some(sub)) => alt_textures(g, f, sub),
                 _ => Vec::new(),
@@ -309,12 +304,14 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
         }
         // `form [model]`: a map from each 3D index to its texture set [documented:
         // GetAltTexturesEx]; an armour without a model ID reads model 3, the male world
-        // model [observed: jg5, MS18RangerBattlearmor and the radiation suit], and a model
-        // outside 1-4 gives no array [observed: jg5, models 0 and 5].
+        // model [observed: jg5, MS18RangerBattlearmor and the radiation suit; see
+        // ext-jg5.md row 24 for w6d3_26/w6d3p2_26b ArmorCombat def=-1 note], and a model
+        // outside 1-4 gives no array [observed: jg5, models 0 and 5]. Accepting
+        // TempCloneForm forms here is [hypothesis] / [design].
         "getalttexturesex" => {
             let f = form(args, 0);
             let model = index(args, 1).unwrap_or(3);
-            if of_sig(g, f, b"ARMO").is_some() && !(1..=4).contains(&model) {
+            if uncloned_of_sig(g, f, b"ARMO").is_some() && !(1..=4).contains(&model) {
                 return Some(Ok(XVal::Array(0)));
             }
             let rows: Vec<AltTexture> = f.and_then(|f| Some((f, alt_sub(g, f, Some(model))?))).map(|(f, s)| alt_textures(g, f, s)).unwrap_or_default();
@@ -325,10 +322,11 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
         // index takes the texture set, or a new one is added for it [documented:
         // SetWeaponAltTexture, SetArmorAltTexture and their notes]; 1 when done. A new
         // entry has no shape name, and a form that is not a texture set changes nothing
-        // [hypothesis].
+        // (see docs/spec-notes/ext-jg5.md). TempCloneForm write/readback [observed: w6d3_26]; clone isolation
+        // from the source form [hypothesis] / [design].
         "setweaponalttexture" | "setarmoralttexture" => {
             let armor = name == "setarmoralttexture";
-            let f = of_sig(g, form(args, 0), if armor { b"ARMO" } else { b"WEAP" });
+            let f = uncloned_of_sig(g, form(args, 0), if armor { b"ARMO" } else { b"WEAP" });
             let k = usize::from(armor);
             let sub = f.and_then(|f| alt_sub(g, f, if armor { index(args, 1) } else { None }));
             let (Some(f), Some(sub), Some(at), Some(set)) = (f, sub, index(args, k + 1), of_sig(g, form(args, k + 2), b"TXST")) else { return Some(Ok(zero)) };
@@ -341,13 +339,20 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
             XVal::Num(1.0)
         }
         // `weapon index`: that 3D index's alternate texture removed, every one for -1
-        // [documented: ClearWeaponAltTexture]; 1 when one was removed [hypothesis].
+        // [documented: ClearWeaponAltTexture]; -1 returns 1 even when no overrides exist,
+        // while a specific empty index returns 0 [observed: Fallout: New Vegas 1.4.0.525 +
+        // xNVSE 6.4.9 + JohnnyGuitarNVSE 528, 2026-11-24, `GSDocMitchellHouse` (`0x00103DF9`),
+        // 10 official base masters, `w4c_b6_06_clear_weap_alt_tex`: `emp5=0,all=1`].
         "clearweaponalttexture" => {
             let (Some(f), Some(at)) = (of_sig(g, form(args, 0), b"WEAP"), index(args, 1)) else { return Some(Ok(zero)) };
-            if alt_textures(g, f, *b"MODS").iter().all(|a| at != -1 && i64::from(a.index) != at) {
+            if at == -1 {
+                alt_mut(g, f, *b"MODS").clear();
+                return Some(Ok(XVal::Num(1.0)));
+            }
+            if alt_textures(g, f, *b"MODS").iter().all(|a| i64::from(a.index) != at) {
                 return Some(Ok(zero));
             }
-            alt_mut(g, f, *b"MODS").retain(|a| at != -1 && i64::from(a.index) != at);
+            alt_mut(g, f, *b"MODS").retain(|a| i64::from(a.index) != at);
             XVal::Num(1.0)
         }
         // ---- armour ----
@@ -356,7 +361,7 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
         // Get/SetFacegenModelFlag; the subrecords: schema common.json].
         "getfacegenmodelflag" | "setfacegenmodelflag" => {
             let f = form(args, 0).or(subject).map(|f| base(g, f));
-            let (Some(f), Some(bit @ 0..=3)) = (of_sig(g, f, b"ARMO"), index(args, 1)) else { return Some(Ok(zero)) };
+            let (Some(f), Some(bit @ 0..=3)) = (uncloned_of_sig(g, f, b"ARMO"), index(args, 1)) else { return Some(Ok(zero)) };
             let sub = if num(args, 2, 0.0) != 0.0 { "MOSD" } else { "MODD" };
             let flags = match field(g, f, sub, "") {
                 Some(XVal::Num(x)) => x as u64,
@@ -370,15 +375,20 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
                 zero
             }
         }
-        // `path female form`: the male (ICON) or female (ICO2) icon, read by
-        // GetBipedIconPath [documented: SetBipedIconPathAlt].
+        // `path female form`: the male (ICON) or female (ICO2) icon of an ARMO (including
+        // TempCloneForm), read by GetBipedIconPath [documented: SetBipedIconPathAlt];
+        // returns 1 on valid ARMO/clone and does not mutate non-ARMO forms
+        // [observed: w6d3p2_25]; returning 0 on non-ARMO and source-record clone isolation
+        // are [hypothesis].
         "setbipediconpathalt" => {
-            let f = form(args, 2).or(subject).map(|f| base(g, f));
+            let f = form(args, 2).or(subject).map(|f| base(g, f)).filter(|&f| g.data.sig(g.unclone(f)) == Some(*b"ARMO"));
             if let (Some(path), Some(f)) = (text(args, 0), f) {
                 let sub = if num(args, 1, 0.0) != 0.0 { "ICO2" } else { "ICON" };
                 g.field_overrides.insert((f, format!("{sub}/")), XVal::Str(path));
+                XVal::Num(1.0)
+            } else {
+                zero
             }
-            zero
         }
         // ---- worldspaces ----
         // `world [path]`: the map texture (WRLD ICON), under Data\Textures [documented:
@@ -402,15 +412,15 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
             if form(args, 1).is_some() && z.is_none() {
                 return Some(Ok(zero));
             }
-            g.other.jg5.world_zones.insert(w, z);
+            g.world.set_world_zone(w, z);
             XVal::Num(1.0)
         }
         // ---- regions ----
         // `region`: the map name (RDMP) [documented: GetRegionMapName]; a region without
-        // map data fails the call [observed: jg5, 0x123CE3, "script call failed";
-        // hypothesis: a form that is no region too]. `region name`: a region without map
+        // map data fails the call [observed: jg5, 0x123CE3, "script call failed"] (a non-region
+        // also fails; see docs/spec-notes/ext-jg5.md). `region name`: a region without map
         // data gains it [documented: SetRegionMapName; observed: jg5], at priority 0
-        // [hypothesis]; 1 when done [observed: jg5].
+        // (see docs/spec-notes/ext-jg5.md); 1 when done [observed: jg5].
         "getregionmapname" => match of_sig(g, form(args, 0), b"REGN").and_then(|r| region_map(g, r)) {
             Some(m) => XVal::Str(m.0),
             None => return failed(name),
@@ -432,19 +442,30 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
         // SetExplosionSound], read by GetExplosionTraitForm; `projectile which sound`:
         // 1 the projectile's sound, 2 countdown, 3 disable (PROJ DATA) [documented:
         // SetProjectileSound]. A form that is not a sound changes nothing [hypothesis].
-        "setexplosionsound" | "setprojectilesound" => {
-            let expl = name == "setexplosionsound";
-            let f = of_sig(g, form(args, 0), if expl { b"EXPL" } else { b"PROJ" });
-            let key = match (expl, index(args, 1)) {
-                (true, Some(1)) => "DATA/sound_1",
-                (true, Some(2)) => "DATA/sound_2",
-                (false, Some(1)) => "DATA/sound",
-                (false, Some(2)) => "DATA/sound_countdown",
-                (false, Some(3)) => "DATA/sound_disable",
+        "setexplosionsound" => {
+            let f = form(args, 0).filter(|&f| g.data.sig(g.unclone(f)) == Some(*b"EXPL"));
+            let key = match index(args, 1) {
+                Some(1) => "DATA/sound_1",
+                Some(2) => "DATA/sound_2",
                 _ => "",
             };
-            if let (Some(f), Some(s), false) = (f, of_sig(g, form(args, 2), b"SOUN"), key.is_empty()) {
+            let s = form(args, 2).filter(|&s| g.data.sig(g.unclone(s)) == Some(*b"SOUN"));
+            if let (Some(f), Some(s), false) = (f, s, key.is_empty()) {
                 g.field_overrides.insert((f, key.into()), XVal::Ref(s.0));
+            }
+            zero
+        }
+        "setprojectilesound" => {
+            let p = form(args, 0).filter(|&f| g.data.sig(g.unclone(f)) == Some(*b"PROJ"));
+            let s = form(args, 2).filter(|&f| g.data.sig(g.unclone(f)) == Some(*b"SOUN"));
+            let key = match index(args, 1) {
+                Some(1) => "DATA/sound",
+                Some(2) => "DATA/sound_countdown",
+                Some(3) => "DATA/sound_disable",
+                _ => "",
+            };
+            if let (Some(p), Some(s), false) = (p, s, key.is_empty()) {
+                g.field_overrides.insert((p, key.into()), XVal::Ref(s.0));
             }
             zero
         }
@@ -475,20 +496,31 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
             list(g, out.into_iter().map(|r| XVal::Ref(r.0)))
         }
         // `mod`: the weapons whose mod slots (WMI1-3) hold it, in FormID order
-        // [documented: GetWeaponsForMod; hypothesis: the order].
+        // [documented: GetWeaponsForMod; hypothesis: the order (native `w0=00176E5B` is not
+        // ascending FormID)]; non-IMOD returns ar_Null (`ar_Size == -1`) and valid IMOD
+        // `0x129878` returns 3 weapons [observed: Fallout: New Vegas 1.4.0.525 + xNVSE
+        // 6.4.9 + JohnnyGuitarNVSE 528, 2026-11-24, `GSDocMitchellHouse` (`0x00103DF9`),
+        // 10 official base masters, `w4c_b3_02_region_loc_weapmod` (`badModN=-1`) and
+        // `w6t2_30_jg5_get_weapons_for_mod_and_armor_alt_tex`
+        // (`tools/capture/nvse/catalogs/wave6_t2_observed_matches.json`):
+        // `wMod(n=3,w0=00176E5B,bad=-1)`].
         "getweaponsformod" => {
-            let m = of_sig(g, form(args, 0), b"IMOD");
-            let mut ws: Vec<FormId> = match m {
-                Some(m) => g.data.sigs.iter().filter(|(_, s)| *s == b"WEAP").map(|(&w, _)| w).filter(|&w| ["WMI1", "WMI2", "WMI3"].iter().any(|s| matches!(field(g, w, s, ""), Some(XVal::Ref(r)) if r == m.0))).collect(),
-                None => Vec::new(),
-            };
+            let Some(m) = of_sig(g, form(args, 0), b"IMOD") else { return Some(Ok(XVal::Array(0))) };
+            let mut ws: Vec<FormId> = g
+                .data
+                .sigs
+                .iter()
+                .filter(|(_, s)| *s == b"WEAP")
+                .map(|(&w, _)| w)
+                .filter(|&w| ["WMI1", "WMI2", "WMI3"].iter().any(|s| matches!(field(g, w, s, ""), Some(XVal::Ref(r)) if r == m.0)))
+                .collect();
             ws.sort();
             list(g, ws.into_iter().map(|w| XVal::Ref(w.0)))
         }
         // `effect`: the actor effect's type (SPEL SPIT), 0 actor effect, 1 disease,
         // 2 power, 3 lesser power, 4 ability, 5 poison, 10 addiction; -1 for anything
         // else [documented: GetActorEffectType].
-        "getactoreffecttype" => XVal::Num(of_sig(g, form(args, 0), b"SPEL").and_then(|s| g.data.spell_types.get(&s)).map_or(-1.0, |&t| t as f64)),
+        "getactoreffecttype" => XVal::Num(form(args, 0).and_then(|s| g.spell_type(s)).map_or(-1.0, |t| t as f64)),
         // ---- camera shots ----
         // `shot [flags]`: CAMS DATA flags, bits 0-5 [documented: Get/SetCameraShotFlags].
         "getcamerashotflags" => XVal::Num(form(args, 0).and_then(|s| camera_shot(g, s)).map_or(0.0, |c| f64::from(c.flags))),
@@ -517,7 +549,7 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
         // jg5, CamDefaultShoot]. The setter gives 1 when it set the trait [observed: jg5,
         // traits 1 and 6]; a code is kept as given even outside the field's table
         // [observed: jg5, location 7 reads 7], the kill camera keeping the shot's last
-        // valid one; a number that is not finite changes nothing [hypothesis].
+        // valid one; a number that is not finite changes nothing (see docs/spec-notes/ext-jg5.md).
         "getcamerashottraitnumeric" => {
             let (shot, t) = (form(args, 0), index(args, 1));
             if let Some(&code) = shot.zip(t).and_then(|k| g.other.jg5.shot_codes.get(&k)) {
@@ -602,9 +634,15 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
             })
         }
         // `r g b`: the colour packed as R × 65536 + G × 256 + B [documented: GetRGBColor;
-        // observed: jg5, 255 128 1 reads 16744449, 1 0 0 65536, 0 0 1 1]; channels are
-        // taken whole, as given [hypothesis: the probes stayed in 0-255].
-        "getrgbcolor" => XVal::Num(num(args, 0, 0.0).trunc() * 65536.0 + num(args, 1, 0.0).trunc() * 256.0 + num(args, 2, 0.0).trunc()),
+        // observed: jg5, 255 128 1 reads 16744449, 1 0 0 65536, 0 0 1 1]; any channel
+        // outside 0..=255 returns 0 [observed: Fallout: New Vegas 1.4.0.525 + xNVSE 6.4.9
+        // + JohnnyGuitarNVSE 528, clean-room script probe jg_16_rgb_color_out_of_range:
+        // (256,0,0), (0,256,0), (-1,0,0) -> 0,0,0; no DLL or source consulted].
+        "getrgbcolor" => {
+            let (r, g, b) = (num(args, 0, 0.0).trunc(), num(args, 1, 0.0).trunc(), num(args, 2, 0.0).trunc());
+            let ok = |c: f64| c.is_finite() && (0.0..=255.0).contains(&c);
+            XVal::Num(if ok(r) && ok(g) && ok(b) { r * 65536.0 + g * 256.0 + b } else { 0.0 })
+        }
         _ => return None,
     };
     let _ = ctx;

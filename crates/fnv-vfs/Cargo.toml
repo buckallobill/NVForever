@@ -5,10 +5,22 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+contained-fs = ["dep:cap-std", "dep:cap-fs-ext", "dep:getrandom", "dep:libc", "dep:windows-sys"]
+
 [dependencies]
+cap-std = { version = "=4.0.3", optional = true }
+cap-fs-ext = { version = "=4.0.3", optional = true }
+getrandom = { version = "0.4", optional = true }
 fnv-bsa = { path = "../fnv-bsa" }
 thiserror.workspace = true
 tracing = "0.1"
+
+[target.'cfg(unix)'.dependencies]
+libc = { version = "0.2", optional = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"], optional = true }
 
 [dev-dependencies]
 # The required-files list of the install check must cover what the VFS loads.

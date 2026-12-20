@@ -17,15 +17,15 @@
 use bevy::prelude::*;
 
 /// What V starts: the settings page's "V.A.T.S. style" (`vats-style` in NVForever.ini).
-/// Dead Eye is the default until the owner has ruled on docs/owner-review.md item 31a
-/// [design: the owner's review of #2102, 2026-11-11; the fork's owner plays Classic].
+/// Classic is the default [design: the owner's ruling of 2026-11-24 on owner-review item
+/// 31a; Dead Eye was the default until then].
 #[derive(Resource, Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum VatsStyle {
     /// The original's flow: the world stopped or slowed, a target and its parts chosen
     /// from a list (docs/design/vats-classic.md).
+    #[default]
     Classic,
     /// NVForever's own slow-time mark and fire (docs/design/vats-mode.md).
-    #[default]
     DeadEye,
 }
 
@@ -117,14 +117,52 @@ fn slowdown_text(v: f32) -> String {
     }
 }
 
-/// One actor the classic style may target.
+/// What a classic VATS target is (vats-classic.md §3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ClassicTarget {
+    /// A living actor with a hit volume.
+    Actor(u32),
+    /// A placed `VATS Targetable` destructible object or live armed mine.
+    Object(u32),
+    /// A live thrown grenade (or projectile under the Target Projectiles tweak) in flight.
+    Projectile(u64),
+}
+
+impl ClassicTarget {
+    /// The actor reference FormID if this target is an actor.
+    pub fn actor(self) -> Option<u32> {
+        match self {
+            ClassicTarget::Actor(id) => Some(id),
+            _ => None,
+        }
+    }
+
+    /// The world reference FormID if this target is an actor or placed object.
+    pub fn ref_id(self) -> Option<u32> {
+        match self {
+            ClassicTarget::Actor(id) | ClassicTarget::Object(id) => Some(id),
+            ClassicTarget::Projectile(_) => None,
+        }
+    }
+
+    /// Compact identifier for logs (8-hex FormID for actors/objects, `proj:<id>` for projectiles).
+    pub fn log_id(self) -> String {
+        match self {
+            ClassicTarget::Actor(id) | ClassicTarget::Object(id) => format!("{id:08X}"),
+            ClassicTarget::Projectile(id) => format!("proj:{id}"),
+        }
+    }
+}
+
+/// One target the classic style may target.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Candidate {
-    pub actor: u32,
-    /// Its bearing from the line the player looked along on entering, radians: negative
-    /// to the left, positive to the right.
+    pub target: ClassicTarget,
+    /// Its horizontal ordering across the entering view (NDC X when the camera frustum is
+    /// available, else bearing in radians): negative to the left, positive to the right.
     pub bearing: f32,
-    /// Its angle off that line, radians (up and down counted too).
+    /// Its distance from the view center (NDC radius from center when the camera frustum
+    /// is available, else angle off the entry line in radians).
     pub off: f32,
 }
 
@@ -193,7 +231,7 @@ pub fn bearing_of(dir: [f32; 3], to: [f32; 3]) -> (f32, f32) {
 /// [design: the sources say the target nearest the crosshair comes first; the order of
 /// the others is ours].
 pub fn order(c: &mut [Candidate]) -> Option<usize> {
-    c.sort_by(|a, b| a.bearing.total_cmp(&b.bearing).then(a.actor.cmp(&b.actor)));
+    c.sort_by(|a, b| a.bearing.total_cmp(&b.bearing).then(a.target.cmp(&b.target)));
     (0..c.len()).min_by(|&i, &j| c[i].off.total_cmp(&c[j].off))
 }
 
@@ -358,7 +396,7 @@ mod tests {
 
     #[test]
     fn styles_go_by_name() {
-        assert_eq!(VatsStyle::default(), VatsStyle::DeadEye, "Dead Eye until owner-review 31a is answered");
+        assert_eq!(VatsStyle::default(), VatsStyle::Classic, "Classic, the owner's ruling of 2026-11-24");
         for s in VatsStyle::ALL {
             assert_eq!(VatsStyle::by_name(s.name()), Some(s));
         }
@@ -372,12 +410,12 @@ mod tests {
         let look = [0.0, 1.0, 0.0];
         let c = |actor, to: [f32; 3]| {
             let (bearing, off) = bearing_of(look, to);
-            Candidate { actor, bearing, off }
+            Candidate { target: ClassicTarget::Actor(actor), bearing, off }
         };
         let mut list = vec![c(1, [500.0, 500.0, 0.0]), c(2, [-50.0, 900.0, 0.0]), c(3, [-700.0, 400.0, 0.0])];
         let first = order(&mut list).unwrap();
-        assert_eq!(list.iter().map(|c| c.actor).collect::<Vec<_>>(), [3, 2, 1]);
-        assert_eq!(list[first].actor, 2);
+        assert_eq!(list.iter().map(|c| c.target).collect::<Vec<_>>(), [ClassicTarget::Actor(3), ClassicTarget::Actor(2), ClassicTarget::Actor(1)]);
+        assert_eq!(list[first].target, ClassicTarget::Actor(2));
         assert!(list[0].bearing < 0.0 && list[2].bearing > 0.0);
         assert_eq!(order(&mut []), None);
     }

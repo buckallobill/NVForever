@@ -1,0 +1,109 @@
+{
+  "schema": "nvf.nvse.probe.catalog/1",
+  "catalog_id": "wave6d6_split_beam_calculated",
+  "description": "Measures the effect of Split Beam and Focus Optics on JohnnyGuitar calculated weapon damage and DPS.",
+  "game_version": "Fallout: New Vegas 1.4.0.525 (040020D0)",
+  "xnvse_version": "6.4.9",
+  "official_masters": [
+    "FalloutNV.esm",
+    "DeadMoney.esm",
+    "HonestHearts.esm",
+    "OldWorldBlues.esm",
+    "LonesomeRoad.esm",
+    "GunRunnersArsenal.esm",
+    "CaravanPack.esm",
+    "ClassicPack.esm",
+    "MercenaryPack.esm",
+    "TribalPack.esm"
+  ],
+  "extender_versions": {
+    "JIP LN NVSE": "57.30 (5730)",
+    "JohnnyGuitarNVSE": "528"
+  },
+  "batches": [
+    {
+      "id": "w6d6_split_beam_calculated",
+      "title": "Calculated weapon damage and DPS with Split Beam",
+      "extender": "JIP LN NVSE",
+      "required_plugins": [
+        "jip_nvse.dll",
+        "johnnyguitar.dll"
+      ],
+      "probes": [
+        {
+          "id": "w6d6_split_beam_calculated",
+          "bucket": "weapon_mods",
+          "extender": "JIP LN NVSE",
+          "required_plugins": [
+            "jip_nvse.dll",
+            "johnnyguitar.dll"
+          ],
+          "optional_extender": false,
+          "requires_world": true,
+          "mutates_state": true,
+          "requires_fixture": null,
+          "requires_isolated_staging": true,
+          "spec_file": "docs/spec-notes/weapon-mods.md",
+          "spec_line": 106,
+          "functions_tested": [
+            "GetInvRefsForItem",
+            "SetWeaponRefModFlags",
+            "GetCalculatedWeaponDamage",
+            "GetCalculatedWeaponDPS",
+            "GetWeaponItemModValue1",
+            "GetWeaponItemModValue2"
+          ],
+          "claim": "Compare unmodded damage and DPS with Split Beam, Focus Optics, and both weapon mods.",
+          "expected": "Split Beam multiplies calculated damage by 1.30 and leaves calculated DPS unchanged.",
+          "script_lines": [
+            "ref rLas = GetFormFromMod \"FalloutNV.esm\" \"4336\"",
+            "Player.AuxVarSetFlt \"*p423_v1a\" (GetWeaponItemModValue1 1 rLas)",
+            "Player.AuxVarSetFlt \"*p423_v1b\" (GetWeaponItemModValue2 1 rLas)",
+            "Player.AuxVarSetFlt \"*p423_ew\" (Player.GetBaseAV EnergyWeapons)",
+            "Player.AuxVarSetFlt \"*p423_cc\" (Player.GetBaseAV CritChance)",
+            "Player.SetAV EnergyWeapons 100",
+            "Player.SetAV CritChance 0",
+            "Player.RemoveItem rLas 99 1",
+            "Player.AddItemHealthPercent rLas 1 1.0",
+            "array_var aR = Player.GetInvRefsForItem rLas",
+            "ref rI = aR[0]",
+            "rI.SetWeaponRefModFlags 0",
+            "Player.AuxVarSetFlt \"*p423_c0\" (rI.GetCalculatedWeaponDamage)",
+            "Player.AuxVarSetFlt \"*p423_p0\" (rI.GetCalculatedWeaponDPS)",
+            "rI.SetWeaponRefModFlags 1",
+            "Player.AuxVarSetFlt \"*p423_c1\" (rI.GetCalculatedWeaponDamage)",
+            "Player.AuxVarSetFlt \"*p423_p1\" (rI.GetCalculatedWeaponDPS)",
+            "rI.SetWeaponRefModFlags 4",
+            "Player.AuxVarSetFlt \"*p423_c4\" (rI.GetCalculatedWeaponDamage)",
+            "rI.SetWeaponRefModFlags 5",
+            "Player.AuxVarSetFlt \"*p423_c5\" (rI.GetCalculatedWeaponDamage)",
+            "rI.SetWeaponRefModFlags 0"
+          ],
+          "wait_ticks_after": 5,
+          "extra_steps": [
+            {
+              "suffix": "result",
+              "wait_ticks": 0,
+              "script_lines": [
+                "float fV1a = Player.AuxVarGetFlt \"*p423_v1a\"",
+                "float fV1b = Player.AuxVarGetFlt \"*p423_v1b\"",
+                "float fC0 = Player.AuxVarGetFlt \"*p423_c0\"",
+                "float fP0 = Player.AuxVarGetFlt \"*p423_p0\"",
+                "float fC1 = Player.AuxVarGetFlt \"*p423_c1\"",
+                "float fP1 = Player.AuxVarGetFlt \"*p423_p1\"",
+                "float fC4 = Player.AuxVarGetFlt \"*p423_c4\"",
+                "float fC5 = Player.AuxVarGetFlt \"*p423_c5\"",
+                "ref rLas = GetFormFromMod \"FalloutNV.esm\" \"4336\"",
+                "Player.RemoveItem rLas 1 1",
+                "Player.SetAV EnergyWeapons (Player.AuxVarGetFlt \"*p423_ew\")",
+                "Player.SetAV CritChance (Player.AuxVarGetFlt \"*p423_cc\")",
+                "string_var svC = sv_Construct \"v1=(%.2f,%.2f)|calc(0=%.2f/%.2f,1=%.2f/%.2f,4=%.2f,5=%.2f)\" fV1a fV1b fC0 fP0 fC1 fP1 fC4 fC5",
+                "PrintToConsole \"PROBE|w6d6_split_beam_calculated|%z\" svC"
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

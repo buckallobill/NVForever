@@ -1,0 +1,10 @@
+id = "hello"
+name = "Hello"
+version = "0.1.0"
+api = "0.1"
+component = "mod.wasm"
+authors = ["Code mod author"]
+license = "MIT OR Apache-2.0"
+description = "Logs a greeting with game time and a deterministic random number."
+permissions = ["script.functions", "save"]
+function-prefix = "Hello_"

@@ -48,7 +48,7 @@ reuses, unchanged:
 | View | forced to first person, given back after (`saved_pov`) | untouched; third person stays third person |
 | Body | left arm and device drawn, screen textured with the image | nothing drawn; the arm never moves |
 | Behind the menu | the world, through the device's glass | the whole screen blacked out evenly, 0.98, square to its edges (§3.3) |
-| Page choice | three buttons on the device (`PipBoyInput::Page` from the body's hit test) | a header on the heading's line, in place of the page's title (§3.1) |
+| Page choice | three buttons on the device (`PipBoyInput::Page` from the body's hit test) | a header on the heading's line by default, lifting above it only when heading text runs into it (§3.1) |
 | Size | the device's screen, about half the view [observed: the owner's screenshots] | the header and the canvas 92% of the view's height, centred (§3.3) |
 | Background picture | `Interface\Shared\Background\pipboy.dds`, 90 in the menu file and a fitted 120 here (`device_screen.rs`, pipboy.md §3), scanlines over it | neither: the shade shows through, as behind the barter menu; scanlines off [design: they belong to the device's glass] |
 | Raise/lower sounds | the Pip-Boy's own (`pipboy/sounds.rs`) | the sounds the container and barter menus play on opening and closing (`ui_sounds.rs`); tab, page and hover sounds unchanged |
@@ -92,13 +92,16 @@ under them).
   through (ITEMS and STATS by `frame::heading`, the repair list and the mod menu by
   `heading_named`, DATA by its own heading); in the screen menu (`Kit::screen`) it draws
   nothing and the line runs on from the lead line to the first card.
-- The names stand above the line, their boxes' feet on it (`frame::header_boxes`), from
-  where the title starts (x 70). The cards of figures hang below the line (from x 215 on
-  ITEMS, 270 on STATS) [documented: `inventory_menu.xml`, `card_info.xml`], so the names,
-  about 485 across, pass over them without touching. They lie in the canvas's top margin of
-  50, which the screen menu shows.
+- By default the names stand on the line, their boxes' feet on it (`frame::header_boxes`),
+  from where the title starts (x 70). The stock cards hang below the line (from x 215 on
+  ITEMS, 270 on STATS) [documented: `inventory_menu.xml`, `card_info.xml`], so on stock
+  pages the names pass over them without touching. Only when visible heading text actually
+  intersects those boxes (modded heading cards, long carry-weight values) does the shell
+  lift them above the line by the tab's vertical padding (`frame::header_boxes_lifted`,
+  height capped to the canvas's top margin of 50).
 - The names are in the title's font (font 4), left to right in the device's order. Each
-  sits in a box as wide as a tab's (its text and 35) and as high (its text and 15), the
+  sits in a box as wide as a tab's (its text and 35) and as high (its text and 15, capped
+  at the space above the heading when lifted), the
   boxes 40 apart; each is centred in its box by its letters: across by the line's width,
   down by the tallest letter's rise (the font's own baseline left them high; owner,
   2026-10-31).
@@ -193,10 +196,11 @@ would need a widened layout. Left open (§7); the first build keeps 4:3 with sid
 - **Unit tests** in `pipboy.rs`: the frame for each setting and Pip-Boy worn; in the screen
   menu `raise` reaches `Up` and `lower` reaches `Down` in one step and nothing is on the
   arm; the page and tab survive closing and a frame change.
-- **Header layout test** in `frame.rs` (`header_boxes`, pure): the names' boxes are apart,
-  stand on the heading's line inside the canvas's top margin, start where the title does
-  and end before the right quarter of the menus.
-- **Smoke scenarios** (`tools/smoke/scenarios.toml`): `pipboy-screen-menu` turns Use
+- **Header layout tests** in `frame.rs` (`the_header_names_stand_on_the_heading_line`)
+  and `frame/header_layout_tests.rs`: stock pages keep all three pickable page buttons on
+  the heading line; intruding modded heading cards or long carry-weight figures lift them
+  into the top margin with matching click hitboxes and zero overlap.
+- **Smoke scenarios** (`tools/smoke/scenarios/`): `pipboy-screen-menu` turns Use
   Pip-Boy off (the Pip-Boy and glove taken off), opens the screen menu at 1920 × 1080 (the
   image made larger), changes page and tab, clicks a tab through the flat image, then turns
   it on (both put on) and opens the menus on the model's screen; `pipboy-screen-menu-unworn` unequips the Pip-Boy (`player.unequipitem

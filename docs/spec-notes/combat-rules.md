@@ -18,7 +18,7 @@ them.
 
 | Value | Default | Shapes |
 |---|---|---|
-| `dt_floor` | 0.2 | DT never removes more than 80 % of a hit |
+| `dt_floor` | 0.2 | Armour never removes more than 80 % of a hit [observed: damage-armour.md §2] |
 | `headshot_unaware_crit` | true | a headshot on an unaware target is a critical |
 | `bloom_per_shot`, `bloom_per_min_spread`, `bloom_auto_mult` | 0.08 + 0.04 × Min Spread, × 0.5 for automatics | spread added per shot (spread units) |
 | `bloom_max`, `bloom_recovery` | 1.0 (about 6° of deviation, 3° of cone), 2.0 /s | bloom cap; how fast it shrinks once settling |
@@ -54,6 +54,17 @@ For one projectile (or one swing) that hits [documented unless marked]:
    - Unarmed: weapon damage × multiplier × condition + UnarmedDamage
      (`fAVDUnarmedDamageBase` + `fAVDUnarmedDamageMult` × Unarmed) + the crippled-arm
      term.
+   - A creature's own blow (no weapon drawn, CREA DATA Damage in the Fists' place):
+     its DATA Damage alone, without UnarmedDamage, neither the Unarmed-skill base nor
+     the actor value's modifiers; and its critical adds its DATA Damage again, 2 × DATA
+     Damage before armour [observed: issue #7420, 2026-12-11, Fallout: New Vegas
+     1.4.0.525, a spawned `CrCoyote` (DATA Damage 15) on an unarmoured settler: 15 a
+     blow with UnarmedDamage 0 and after `ModAV UnarmedDamage 50` alike, 30 a blow on
+     11 of 11 hits with CritChance 100] (`Attacker::creature`; `nvf_play::combat` sets
+     the critical damage to DATA Damage over the Fists' 0). Its blow takes no weapon
+     condition: the Fists' condition is not read, the blow is whole [design: a creature
+     carries no Fists]. The crippled-arm term on a creature's blow was not measured
+     and stays as for a person's [hypothesis].
    - The crippled-arm term is weapon damage × (`fDamageArmConditionBase` − 1 +
      `fDamageArmConditionMult` × arm condition) / 2.
    - The condition multiplier is the original's hard-coded one: full damage at and above
@@ -92,14 +103,21 @@ For one projectile (or one swing) that hits [documented unless marked]:
      attacks included [documented: GECK wiki Weapons, Crit % Mult: "will not cause any
      critical hits, even for sneak attacks"].
    - Critical damage (through "Calculate My Critical Hit Damage") is added before
-     armour. For shotguns it is shared among the projectiles [design].
+     armour and before the ammunition's Damage Mod, which multiplies it with the rest;
+     each projectile of a shotgun adds the whole of it [observed 2026-11-21:
+     damage-armour.md §3].
 7. **Armour.**
    - DT comes from the target, then ammo DT Mod effects, then the attacker's and
      defender's DT perk hooks. A weapon with "Ignores Normal Weapon Resistance" skips
      DT and DR [design: the page says the flag did not work in the original].
-   - After DT, at least `dt_floor` of the hit remains [design].
-   - DR (after ammo DR Mod effects, capped at `fMaxArmorRating`) then takes its
-     percentage.
+   - DR (after ammo DR Mod effects, capped at `fMaxArmorRating`) takes its percentage
+     of what DT leaves, for every damage type; a weapon's own resistance (§ the damage
+     type, weapon-data-fields.md §3) cuts it as well.
+   - The hit never deals less than `dt_floor` of its damage and critical bonus before
+     the ammunition's Damage Mod, whatever DT and DR took.
+   - The body part's multiplier comes last, on what armour let through.
+   - These four in this order are the original's [observed 2026-11-21:
+     damage-armour.md §1, §2 and §4].
    - A teammate's DT and DR are × (1 + Companion Nerve) before the ammo effects and
      perks [documented: as step 3, "armor"; hypothesis: that armour means both, and
      the order] (`Target::nerve`). Its energy and fire resistances are not changed.
@@ -318,8 +336,11 @@ between them in the original [observed: owner playtest, #2739].
   [documented: GECK wiki Weapons].
   - The sentry bot's launcher now fires every 0.967 s (its `a:R`), not 0.63 s. That is
     still no barrage-length pause: by the player's rule the clip's end (2.0 s) is not
-    waited for. Whether the original waits for the end, switches to its gun between
-    missiles, or has another pause is observer check 221 [hypothesis].
+    waited for. The original switches to its gun after each missile [observed
+    2026-11-25, observer check 221]: the Hardened Sentry Bot fires one missile per
+    launcher turn of about 4.6 s, then about 5.7 s of gatling bursts, a missile every
+    9.9-10.4 s at 1,100-1,250 units; the Army one's minigun turns last 6-18 s; neither
+    spends the missiles in its inventory.
   - The wiki also says Semi-Automatic Fire Delay Max "determines semi-auto weapon's fire
     rate when used by actors" [documented: GECK wiki Weapons]; NVForever waits that delay
     after each shot besides the cycle's interval (npc_combat module notes).
@@ -395,6 +416,35 @@ between them in the original [observed: owner playtest, #2739].
   - A thrown frag grenade (`GrenadeFragProjectile`, Lobber, speed 1,200, gravity 1.0;
     the attack held 30 loops, aimed level; one run, o26_gl frag0): its figures are under
     "A thrown grenade rolls" and "Throw speed" below.
+  - **A Lobber whose gravity is 0 falls under the full gravity** (#3441) [hypothesis;
+    observer check 289]. The load order's Lobbers with gravity 0 [observed: PROJ DATA
+    of the ten masters, 2026-11-23] are:
+    - `NVDLC05GrenadeNukaProjectile`, `NVDLC05MFCGrenadeProjectile` and
+      `NVDLC05MFCMineClusterProjectile2` (GunRunnersArsenal.esm);
+    - `MineBottleCapProjectile`, `MinePlasmaProjectile` and `MinePulseProjectile`
+      (FalloutNV.esm).
+
+    The other 33 have 1.0, except 1.5 for `NVDLC0525mmGrenadeProjectileTimed`; the frag
+    mine has 1.0. With the field taken only as a multiplier, a thrown Nuka-grenade flew
+    dead straight and had unlimited reach (player report, #3441). So a Lobber of 0 now
+    takes a multiplier of 1.0 (`ProjectileStats::fall`, the same rule as Bouncy Mult's
+    0). Its flight, its reach in VATS, an NPC's throw choice and the aim of the low arc
+    all use it. A Missile of 0 still flies straight.
+  - **An NPC's lobbed shot.** A Securitron's grenade launcher (`WeapNVSecuritronLauncher`,
+    max range 2,000, spread 2) fires `SecuritronGrenadeProjectile`: a Missile of speed
+    2,000, gravity 1.5, range 10,000 [observed: FalloutNV.esm WEAP/PROJ DATA]. Fired along
+    the line to its target, it falls 0.5 × 1,030 × t² below it: about 130 units at 1,000
+    units out, 500 at 2,000, so it lands well short; in the original it lands on its
+    target [observed: player report, Freeside's Securitrons in both games]. A gunman whose
+    round gravity bends (not hitscan, not a beam, PROJ gravity × the world's above 0)
+    now launches it on the low arc through its aim point: for speed v, flat distance d,
+    height h above the launch point and gravity g, tan θ = (v² − √(v⁴ − g(g d² + 2 h
+    v²))) / (g d); beyond that reach (no root), at 45° towards it. Its spread is then
+    drawn around that direction as before [design: the same solution as a scripted weapon
+    use and an NPC's grenade throw; how the original chooses its angle is not known,
+    hypothesis: the low arc]. The flight's gravity is constant and its step averages the
+    velocity over each frame, so the solved arc is the arc flown, with no drag to match.
+    Other shots still go straight along the line.
 - **Explosions.**
   - Without Alt. Trigger, the explosion goes off on impact.
   - With it, a lobber bounces (× its bouncy multiplier, else `default_bounce`) and
@@ -405,31 +455,53 @@ between them in the original [observed: owner playtest, #2739].
     roll, launcher rounds go off where they first land). At a contact the speed into the
     surface keeps `fGrenadeRestitution` of itself, out of it (0.01 in FalloutNV.esm
     [observed]; its meaning [hypothesis: from its name]), the speed along it keeps
-    `grenade_roll_keep` (0.9) at the first landing, and the grenade goes on along the
-    surface; on ground (a normal at least 0.7 up) it rolls, its speed falling as
-    e^(−0.66 × t) (`grenade_roll_damping`), until it is slower than 40 units/s or its fuse
-    ends. Both shares are fitted to the original's frag grenade [observed: o26_gl frag0,
-    distances from where it left the hand: it touched down 513 units out after 0.58 s,
-    bounced under 15 units, rolled off at about 636 units/s and slowed at 0.66 a second
-    (rms 2.6 units), to 1,206 units by 2.47 s, still moving when the record ended; the
-    0.9 is its speed just after over just before]. Ours does the same since PR #1788
-    (smoke `frag-grenade-roll`). `fGrenadeFriction` (5.0 in FalloutNV.esm) is
+    `grenade_roll_keep` (0.6) at the first landing, and the grenade goes on along the
+    surface; on ground (a normal at least 0.7 up) it rolls, losing 140 units/s every
+    second (`grenade_roll_friction`), until it is slower than 40 units/s or its fuse
+    ends. Both are fitted to the original's frag grenade [observed: o32_throw,
+    2026-11-25/26, nine throws on the runway, FireWeapon taps and holds of 5-120 loops,
+    positions every game loop; observer follow-up 2026-11-28 on #1785]:
+    - the share of the ground speed kept at touchdown differs by throw, 0.33-0.36 for the
+      FireWeapon taps, about 0.6 for 5-10 loops, 0.48 and 0.71 for two 30-loop throws,
+      0.8-1.0 at 60-120 loops (median 0.61); after it one hop of 13-69 units, then 1-3
+      small ones [hypothesis: the share depends on how the grenade hits, not only on its
+      speed];
+    - the slow rolls come to a full stop (the taps at 502 and 588 units from the hand);
+      one constant friction fits each roll within a few units, 117-178 units/s² below
+      600 units/s of roll and 279-418 above 850;
+    - every grenade goes off 2.46-2.48 s after it leaves the hand, where it has got to:
+      5 loops 745 units out, 10 loops 969, 30 loops 1,267-1,313, 60 loops 1,844, 120
+      loops 1,705, 30 with Heave Ho! 1,921.
+
+    With 0.6 and 140 the distances at 1.0, 1.5 and 2.0 s and at the fuse come within
+    about 50 units of the 5-, 10-, 30- and 120-loop throws and Heave Ho!'s [observed: a
+    fit over the nine throws' figures, rms 124 units against 157 for the 0.9 and e^(−0.66 t)
+    fitted before to o26 frag0, whose speeds were misread]; the taps, which kept only a
+    third, roll about 150 units too far, and the 60-loop throw, which skimmed on at its
+    full speed, about 400 short (smoke `frag-grenade-roll`, `frag-grenade-tap`). `fGrenadeFriction` (5.0 in FalloutNV.esm) is
     not used [hypothesis: a Havok friction; our grenade is no rigid body]. The grenade
     model's own body (`GrenadeFrag.NIF` bhkRigidBody: mass 5, friction 0.5, restitution
     0.4, linear damping 0.1, angular damping 0.05) is not used either [observed values].
-  - **Throw speed, open** (issue #1785). Ours throws at the PROJ speed (1,200 for
-    `GrenadeFragProjectile`) times the throwing perks. The original's left at about 950
-    units/s across the ground (949-955 over its first 0.35 s, aimed level), slowed to
-    about 650-770 in the last 0.2 s before touchdown, and touched down 513 units from where
-    it left (about 563 from the player) after 0.58 s; its height over that flight fits a
-    fall under about 570 units/s² from a slight downward start (a rough fit, less than the
-    686.7 rule) [observed: o26_gl frag0; times from the floor clock, floor(GameDaysPassed)
-    × 24 + GameHour, on which JIP's projectile lifetime reaches 1 at 1.00 s and the 40 mm
-    round flies at 1,746-1,754 units/s; the 534 units after 0.61 s and the 490 units/s²
-    first written from the same run are replaced by these, read again from its samples].
-    Nothing in the data gives 950 (no throw setting in the
-    masters but `fGrenadeFriction` and `fGrenadeRestitution`; the weapon's Animation
-    Multiplier and Attack Multiplier are 1.0), so ours keeps the PROJ speed.
+  - **Throw speed: by how long attack is held** (issue #1785). In the original a thrown
+    grenade leaves faster the longer attack is held, up to its PROJ speed [observed:
+    o32_throw, 2026-11-25/26, the Searchlight Airport runway, aimed level, the game window
+    focused, `HoldControl 4` for N game loops then `ReleaseControl 4`; frag grenade (PROJ
+    1,200): 5 loops 627 units/s across the ground, 10 loops 715, 30 loops 912-952, 60 loops
+    about 1,180-1,200, 120 loops about 1,170; a `FireWeapon` throw with no hold 554-601;
+    the Nuka-grenade at 60 loops 1,239]. No throw slows in the air, and every one falls
+    under the full gravity (690-700 units/s² where the fit is clean). Heave Ho! multiplies
+    the speed by 1.5 on top (1,430 against 952 at 30 loops). o26 frag0's figures written
+    here before (about 950 slowing to 650-770, a fall of about 570) were misread from the
+    floor clock: the same 30-loop throw now holds 912-952 to touchdown at 513-514 units.
+    Ours: the player's grenade (a `Grenade Throw (1 Hand)` weapon whose projectile
+    explodes) leaves at its PROJ speed × (0.5 + 0.5 × the share of its wind-up, attack
+    pressed to the clip's `Hit` key, that attack was held), the whole speed when attack is
+    still held as it leaves, then times the throwing perks (`combat::throw_hold_share`)
+    [hypothesis: the share over our clip's 0.87 s wind-up fits the figures (0.55, 0.60,
+    0.79 and 1.0 at 5, 10, 30 and 60 loops, against 0.52, 0.60, 0.78 and 0.99) as well as
+    a rise over 1 s; that mines, thrown weapons and NPCs' throws keep their PROJ speed; that
+    VATS mode's throws do]. Smoke `frag-grenade-roll` (held 0.5 s: 940 units/s, down at
+    553 units after 0.59 s) and `frag-grenade-tap` (0.1 s: 668 units/s).
   - Detonating projectiles wait for `detonate()` (C-4).
   - Anything else ends after 60 s [design].
 - **Melee swing.** A fan of `melee_rays` rays over ±`melee_arc_deg` at the eye, as
@@ -639,19 +711,49 @@ Examples [observed, seed 1, skill 50, 100 HP target]:
     45, the Strip crowd 45, Violet 170; hand-set Cook-Cook 215 (level 14, Base 180,
     Endurance 8), Doc Mitchell 65, Trudy 75, the Geckoman 70, Ramos 25;
     npc-behaviour-compare.md §9]. Until 2026-10-19 this was Endurance × 5 + level × 5
-    for every NPC, 10 more for most and 75 more for Cook-Cook.
-  - Creature: its DATA Health.
+    for every NPC, 10 more for most and 75 more for Cook-Cook. At runtime the
+    auto-calculated END input is unmodified; the hand-set input includes SetAV and
+    the permanent modifier [observed: [NPC natural Health](npc-natural-health.md),
+    #8400]. This is about the computed base, not when current Health refreshes.
+  - Creature: its DATA Health; for a creature whose ACBS has "PC Level Mult", its DATA
+    Health × its level (ED-E: 18, so 180 at level 10, 720 at 40) [hypothesis, #8386: the
+    45 such creatures in FalloutNV.esm hold about a tenth of the fixed-level ones of their
+    kind (the Black Mountain nightkin 18 at levels 14 to 18, the fixed nightkin 175, 250
+    and 360 at levels 6, 9 and 12; BMRoadblock1Mutant 20 at 10 to 16), and one companion
+    guide's figures for Lily (240, 528, 888 at levels 10, 22, 37) are 24 × the level each
+    time; the GECK wiki's Stats Tab - Creatures calls Health "the amount of health the
+    creature has" and names no level; the caravan brahmin (100 at levels 5 to 15, ordinary
+    brahmin 40) fit less well; observer check 8386-creature-level-health]. A Health of 0
+    stays a corpse on spawn. Until #8386 every creature had its DATA Health as it stood,
+    so ED-E had 18 at every level. Health's damage is kept apart from the maximum, so a save
+    from before has a creature at full health at the new full health.
   - Player: `fAVDHealthEnduranceOffset` + Endurance × 20 + (level − 1) × 5 + Base
     Health [hypothesis until captured].
   - The settings' names and values are observed (combat-data.md §3).
   - Level comes from ACBS, or for "PC Level Mult" the player's level × the multiplier
-    within the calculated bounds [documented: Stats Tab pages].
+    within the calculated bounds [documented: Stats Tab pages], rounded to the nearest
+    whole number [hypothesis: one companion guide's levels (ED-E or Lily 22 at player level
+    30, 37 at 50) suggest the fraction is cut off instead; observer check
+    8386-creature-level-health].
   - A template with the "Stats" flag supplies the stats.
 - **A hit** (`Game::hit`):
   - Health's damage part grows (as `DamageAV`).
   - The last hit (location, critical, attacker, weapon) is kept for `GetHitLocation`,
     which is now implemented.
   - OnHit runs with the attacker, then OnHitWith with the weapon.
+  - Order within the hit: JIP's hit handlers, then the xNVSE `OnHit` and `OnHitWith`
+    events (SetEventHandler), then the damage, then the target's OnHit and OnHitWith
+    blocks [documented: SetEventHandler's event table, the events run "before damage,
+    unlike the OnHit block" (ext-events.md §2); SetOnHitEventHandler, before the damage;
+    observed: npc-behaviour-compare.md §16.3, the event reported Health 1.76 on the
+    killing shot; hypothesis: JIP's handlers before xNVSE's] (#7373). Until 2026-12-12
+    the events ran with the blocks, after the damage.
+  - A hit on a corpse (enabled and not deleted) deals nothing, credits no one and does
+    not kill again, but becomes its last hit (`GetHitLocation`; the killing hit stays)
+    and runs the xNVSE events and the blocks [documented: GECK wiki OnHit, "Still runs
+    on dead actors. If a filter is needed, check GetDead or GetLifeState."] (#7374).
+    JIP's hit handlers and the weapon's own OnHit block do not run on it [hypothesis:
+    the wiki does not say]. Until 2026-12-12 a corpse ran nothing.
   - Child races and Invulnerable creatures take nothing.
   - Essential actors (base flag or `SetActorRefEssential`) fall unconscious at 1 health
     instead of dying [design]; they get up again (docs/spec-notes/unconscious.md).
@@ -694,7 +796,8 @@ Examples [observed, seed 1, skill 50, 100 HP target]:
 - **Checked** [observed 2026-10-09, `nvforever --cell Goodsprings --play`, exit 0, "run
   finished"; screenshots kept privately]:
   - **Raven** (creature, 6 health): killed by one 9mm hit, its OnHit script ran, +1 XP
-    (very easy creature). Later hits on the corpse did nothing.
+    (very easy creature). Later hits on the corpse did nothing (it ran no OnHit then;
+    since #7374 a corpse's OnHit runs, nothing else changes).
   - **Goodsprings Settler** (55 health, Field Hand Outfit, DT 2): 7 hits (7.2 each, a
     23.2 critical) killed it, +10 XP.
   - **The body:** it lay in the death pose, the crosshair showed "Search", and
@@ -711,6 +814,23 @@ Examples [observed, seed 1, skill 50, 100 HP target]:
   don't use the gun cycle.
   - A tap of Use swings on release (`fnv_combat::melee`). Holding Use for `power_hold`
     (0.4 s) starts a power attack [design].
+  - An **Automatic** melee weapon (WEAP flags: the Ripper, the Chainsaw, the Thermic
+    Lance) swings on the press. Their attack clips have an internal loop: the Ripper's
+    and the Chainsaw's `AttackSpin`, the Lance's `AttackSpin2` (`1hmattackspin.kf`:
+    `Fire` 0.433 s, `Loop` 0.600, end 0.867; `2hmattackspin.kf` and `2hmattackspin2.kf`:
+    `Fire` 0.267, `Loop` 1.0, end 1.533, both rigs) [observed: fnvtool combat form,
+    FalloutNV.esm; fnvtool nif decode, Fallout - Meshes.bsa]. `Fire` works like `Hit` and
+    starts the loop, `Loop` jumps back to it [documented: GECK wiki NiTextKeyExtraData].
+    So while Use is held the one swing keeps the blade out, its clip going round from
+    `Fire` to `Loop`, with a blow at `Fire` and then every 1 ÷ Fire Rate (1 s for all
+    three) [documented: GECK wiki, Weapons, Automatic: "Holding the attack button down
+    will cause the weapon to fire continuously", at Fire Rate shots a second; hypothesis:
+    that a melee weapon's blows follow Fire Rate, not each pass of the loop]. Let go, the
+    clip plays out from where it is (the pull back) with no further blow (#5805). An
+    automatic weapon whose clip has no such loop swings again each time the swing before
+    allows (its clip's next-attack key, else its end) (#5684). Its hold is never a power
+    attack [hypothesis, issue #5684: the hold is taken by the sustained attack; Power
+    Attack If Blocking still gives one].
   - **Combos.** An attack clip's `a:` text key names the attack group to play next,
     and its time is when the clip may be interrupted for it [documented: GECK wiki
     NiTextKeyExtraData: `a:R` plays AttackRight, `a:7` Attack7, a blank key a random
@@ -950,6 +1070,11 @@ Examples [observed, seed 1, skill 50, 100 HP target]:
     rates are untested; irregular frames were not tested separately.
 - **Blocking.** `damage::blocked` takes `block` (60 %) off a melee hit taken while
   blocking [design]. Nothing attacks the player yet; NPC melee (Layer 6 AI) will use it.
+  While the player holds Block with fists or a melee weapon (`MeleeInput::blocking`),
+  tapping or holding Attack starts no swing, sound, or hit unless the opt-in
+  `Power Attack From a Block` tweak (`bPowerAttackIfBlocking`, `instant_power`) is on
+  [observed: player report in #3753; design: mid-block input suppression and post-block
+  Scribe Counter timing pending an original-game capture].
 - **The body.** A power attack plays `{prefix}attackpower.kf` (`1hmattackpower.kf`,
   `h2hattackpower.kf`). Normal swings use the weapon's attack animation, falling back to
   its `_a` variant (`1hmattackright_a.kf`).
@@ -980,8 +1105,9 @@ module notes).
   Attack is added to the attack chance now too [documented]. The fields are CSTD's
   `power_attack_chance` (u8), `recoil_stagger_bonus_to_power`,
   `unconscious_bonus_to_power_attack` (f32) [documented: schemas/fnv/ai.json, xEdit
-  layout]. Recoiling is the existing test (its blow was blocked); staggering is not told
-  to the decision yet. Every actor gets a style (its own, else `DefaultCombatstyle`); with
+  layout]. Recoiling is its blow blocked; staggering is a hit reaction still playing on
+  it, an NPC's or creature's (`Flinch`, its clip not over) or the player's
+  (`Combat::player_flinching`) (#7379). Every actor gets a style (its own, else `DefaultCombatstyle`); with
   no style record at all the chance is the creatures' fallback 25 % [design: owner
   2026-10-16, random power attacks where the rule is not found].
 - **Which.** With the flag "Choose Attack using % Chance" (CSTD flags bit 0) a roll of
@@ -1112,6 +1238,13 @@ module notes).
   - the stages' explosions go off 40 units above the object [design] and can damage
     other objects.
 
+  [hypothesis, #4798] A destroyed object in a burning stage continues advancing
+  through the stage's timed self-damage. Additional hits from outside do not
+  advance it. A destruction-stage blast can damage other destructibles and
+  does not damage its emitter. Observer check
+  [4798-burning-vehicle-stage-damage](../handoff/observer-checks/4798-burning-vehicle-stage-damage.md)
+  covers the original-game timing and stage progression.
+
   [design] Numerical policy (`crates/fnv-game/src/combat.rs`,
   `destruction_damage_threshold` / `destruction_threshold_reached`;
   `crates/fnv-game/src/functions/objects.rs`, `destruction_stage`): compute the required
@@ -1170,18 +1303,38 @@ the player puts down. Code: `fnv_combat::mine` (rules), `nvf_play::mines` (in pl
   player's own mines never go off for the player. They spare the player's teammates too,
   which is a hypothesis: they are the player's side. `iProjectileMineShooterCanTrigger` is
   1 in the data, which the owner's rule overrides; what the setting does is open.
-- **Fuse** [owner 2026-10-19: the player's Explosives skill sets how long you have, about
-  3 s nominal]: the PROJ timer × (0.35 + 0.65 × the Explosives of whoever set it off ÷
-  100), never below `fMinesDelayMin` [design, #1659]. For the frag mine (timer 3) that is
-  1.05 s at Explosives 0, 1.44 s at 20, 2.03 s at 50 and 3 s at 100.
-  - Why: the curve before, timer × Explosives ÷ 100 [hypothesis: linear], gave a starting
-    character (Explosives 10–20) 0.3–0.6 s, about two blinks of the light: less than a
-    human reaction and a step back, so a mine could not be escaped or disarmed once it
-    beeped. A third of the timer at 0 gives about a second; the skill still adds the rest,
-    up to the whole timer at 100. How the original scales it is not known.
+  A creature flagged "Flies" never sets one off [documented: GECK wiki Animation Tab,
+  "floor projectiles like mines do not get triggered"]: cazadors, bloatflies, eyebots and
+  Mister Gutsies, ED-E among them, the flag read through a leveled list's pick or a "Use
+  Model/Animation" template (`Game::flies`; `functions::sets_off_mine`, #7360).
+- **Fuse**: the curve depends on who set the mine off (#6156; `fnv_combat::mine::MineRules::fuse_by`).
+  - **An NPC**: `fMinesDelayMin` + the PROJ timer × its Explosives ÷ 100 [documented: GECK
+    wiki, Projectile, Alt. Trigger > Timer: "If Proximity is > 0, the timer will be modified
+    by the triggering actor's skill in Explosives: FMinesDelayMin + (Timer * Explosives
+    skill / 100)"]. For the frag mine (timer 3, `fMinesDelayMin` 0.2): 0.2 s at Explosives
+    0, 0.65 s at 15, 1.7 s at 50 and 3.2 s at 100.
+  - **A creature**: the same with Explosives 0, so `fMinesDelayMin` alone (0.2 s) [documented:
+    the same page, "the game considers creatures to have no skill score for this"]. This is
+    the mine timer only: elsewhere a creature's Combat Skill stands for its Explosives
+    (`fnv_game::actor_values`). A player report from the original agrees:
+    enemies walking onto a frag mine blew up "nearly instantly regardless of skill level".
+  - **The player** (and a co-op guest's stand-in) [owner 2026-10-19: the player's Explosives
+    skill sets how long you have, about 3 s nominal]: the PROJ timer × (0.35 + 0.65 × the
+    player's Explosives ÷ 100), never below `fMinesDelayMin` [design, #1659; kept for the
+    player only by #6156]. For the frag mine that is 1.05 s at Explosives 0, 1.44 s at 20,
+    2.03 s at 50 and 3 s at 100. Under the documented formula the player would have 0.2 s
+    at 0 and 3.2 s at 100; whether the original's player takes that formula too is
+    observer check 6156-mine-fuse-by-who-sets-it-off.
+  - Why the player's curve: the linear timer × Explosives ÷ 100 [hypothesis] it replaced
+    gave a starting character (Explosives 10–20) 0.3–0.6 s, about two blinks of the light:
+    less than a human reaction and a step back, so a mine could not be escaped or disarmed
+    once it beeped. A third of the timer at 0 gives about a second; the skill adds the rest,
+    up to the whole timer at 100. That reason is about the player's reaction, so it does
+    not apply to NPCs or creatures.
   - The capture `cl_d_mines_live` (simulation.md §1), where a mine went off between 0.5
-    and 1.5 s after the player stepped on it, still fits at Explosives up to 23. That
-    save's Explosives was not recorded.
+    and 1.5 s after the player stepped on it, fits the player's curve at Explosives up to
+    23, and the documented formula at Explosives 10 to 43. That save's Explosives was not
+    recorded.
   - Once started, the fuse burns even if the actor leaves [design], and the light blinks
     and the countdown ticks for all of it.
 - **Tick and light** [owner 2026-10-19: live mines show the red-orange light; it blinks
@@ -1230,6 +1383,17 @@ the player puts down. Code: `fnv_combat::mine` (rules), `nvf_play::mines` (in pl
   marker, mines owned by an actor base (XOWN naming an NPC_), `DisableAllMines`. Also the
   Light Step perk (mines do not go off for the player), and the Explosives chance of
   setting one off while disarming, which the owner's rule leaves out.
+
+### 11a.1 Co-op [design]
+
+The host's world holds every mine; a guest's game draws them.
+
+- A thrown mine is a `repl::Trap` the host checks (space, kind, room: at most 32 mines thrown by one guest lying about) and makes; a refused one goes back to the guest's inventory. The guest tells the host its Explosives (the fuse) and Light Step (whether its stand-in sets a mine off).
+- A guest sends a disarm request without creating an item or taking XP. The host checks that the mine is still live and in reach, performs the disarm once and confirms it to the guest for XP and the disarm statistic. With Pick Up Disarmed, only the successful guest gets the item, directly. Otherwise a disarmed mine's item lies where the mine was, owned as the mine was, and is one copy every player sees and takes like a dropped item.
+- Stand-ins and NPCs trigger mines. A player's mine spares its placer and teammates; other players only with the lobby's Friendly Fire off, and then a player's blast or hit does not hurt another player either. With it on, the original rules apply.
+- The blast is dealt once, by the host, and shown on each guest without damage.
+- Scripted traps are not part of this; they wait on the guest scripted-activation relay.
+- Known gap: with a guest's Disarm Requires Skill tweak on, a failed disarm that should set the mine off does nothing (the guest's `Mines::set_off` is ignored and not relayed to the host).
 
 ## 11b. Thrown weapons land (2026-10-24)
 
@@ -1456,7 +1620,15 @@ bottles (quest `VCG02`, "Back in the Saddle"), which a shot neither counted nor 
     every shot that lands on a placed object.
   - [hypothesis] OnHit's subject is the attacking actor. That page gives a projectile
     reference for a ranged hit on a non-actor; we have no projectile references.
-  - Melee blows only strike actors so far (§10), so they run no object's blocks.
+  - A melee blow that meets no actor but strikes a placed object within its reach (the
+    ray straight ahead that shows the blow's impact) runs the object's OnHit blocks with
+    the attacker, its OnHitWith blocks with the weapon and the `OnHit` event handlers,
+    then its OnMagicEffectHit blocks for the weapon's object effect, and a destructible
+    object takes the blow's damage with no armour, as a shot's does [documented: GECK
+    wiki OnHit, on an object that is not a weapon the block runs when an actor hits it;
+    design: the shot's path]. Such a blow pushes nothing and does not wear the weapon
+    [design]. Only the player's blows do this; other actors' blows strike actors only
+    (§10). Mods rely on it: Forced Entry damages locks from `SetEventHandler "OnHit"`.
 - **`IsWeaponOut`** [documented: catalogue]: 1 while the actor has a weapon out; the
   value changes when the weapon is attached to the weapon node. The engine reports the
   player's (`WeaponAnim::ready`: drawn and in hand). No one reports other actors yet:
@@ -1681,6 +1853,24 @@ animation.md §9.9.
 - A model is not shown until it has flown the length it reaches behind its origin
   [design]: the minigun round's streak (220 units behind the bullet) ran back through
   the gun and the shooter in its first frame [observed].
+- **Co-op: another player's game's shots** [design, issue #7764]. A projectile exists only
+  in the game that simulates it, so a guest drew an NPC's flame breath, beam or bolt as a
+  muzzle flash alone. The host sends each shot that leaves its game whose flight is worth
+  the bytes (a flame, a beam, a missile that is not found at once; not a hitscan bullet, a
+  lobbed grenade or a mine) to the guests in its place and within 9000 units: the PROJ,
+  the weapon, the shooter, where it left and which way (`nvf_coop::repl::Shot`, item
+  0x16, required feature 7764 revision 1), no more than 10 a second for one shooter and projectile. The
+  guest steps a copy of the flight through its own world by the same projectile rules
+  (`nvf_play::remote_shot`), draws it as its own shots are, and shows the weapon's impact
+  and its sound where it lands. The copy has no explosion and writes no hit, push or
+  damage: the blast, the damage and the burning are the host's world's. [hypothesis: ten
+  a second reads as the whole stream of a flamer; not compared with the original.]
+  [design] The host measures time from launch to collection, capped at 250 ms.
+  The reliable stream does not refresh this age on resend, so a lost packet
+  can still make a flight appear late. Audience selection uses the host
+  player's place. Guests in another interior receive no flights there.
+  Remote visuals do not contribute local detection sounds. A beam without
+  a fade is visible for its arrival frame only.
 - **Open:** whether the game draws a hitscan bullet at all outside its tracer chance,
   and at what speed; whether a billboard shows +z or −z (the flash glows and the beam
   show with +z); the flame's model has no shape of its own (add-on nodes only): its
@@ -1814,7 +2004,7 @@ Owner's request, 2026-10-11. Code: `fnv_combat::condition`, `fnv_sim::inventory`
   | Setting | Value | Used |
   |---|---|---|
   | `fDamageToWeaponValue` | 0.2 | health a weapon loses per attack |
-  | `fDamageToArmorPercentage` | 0.35 | share of a hit's damage the armour loses |
+  | `fDamageToArmorPercentage` | 0.35 | share of a hit's damage through armour (up to the total DT) the armour loses |
   | `fDamageToWeaponGunMult`, `…EnergyMult`, `…LauncherMult`, `…MeleeMult` | 0.03, 0.04, 0.06, 0.05 | no |
   | `fVATSDamageToWeaponMult` | 1.0 | no |
   | `fDamageGunWeapCondBase`, `fDamageGunWeapCondMult` | 0.66, 0.34 | no |
@@ -1825,7 +2015,14 @@ Owner's request, 2026-10-11. Code: `fnv_combat::condition`, `fnv_sim::inventory`
   two we use are read by `Rules` like the other settings.
 - **Weapon wear.** Each attack takes `fDamageToWeaponValue` health points, or the
   record's Damage to Weapon Mult in its place when its override flag is set, with the
-  ammunition's Weapon Condition effects applied (`condition::weapon_wear`).
+  ammunition's Weapon Condition effects applied (`condition::weapon_wear`). A script's
+  SetWeaponDegradationMult for the weapon's base takes the place of both (since
+  2026-12-20, #9157; `condition::weapon_wear_with`, `Game::pp_degradation_override`)
+  [documented: the page, it "overrides the fDamageToWeaponValue"; hypothesis: that it
+  also wins over the record's override, and that the ammunition's effects still scale it;
+  docs/handoff/observer-checks/9157-weapon-degradation-mult.md]. It changes how much a
+  weapon wears, not whether an NPC's weapon wears at all, which the record still decides
+  (below) [hypothesis].
   - [documented: GECK wiki SetWeaponDegradationMult (ppNVSE): the record's value
     "overrides the fDamageToWeaponValue when calculating the per shot degradation", and
     its example's 0.5 "will degrade 0.5 per shot".] Until 2026-10-20 ours multiplied the
@@ -1854,9 +2051,74 @@ Owner's request, 2026-10-11. Code: `fnv_combat::condition`, `fnv_sim::inventory`
     spent, not worn. The Fists are not an item and do not wear.
   - The per-class multipliers (gun, energy, launcher, melee) and the weapon's damage
     play no part [hypothesis: with them the 10mm Pistol would not come out near 395].
-- **Armour wear.** A hit takes `fDamageToArmorPercentage` of its damage before armour
-  from the armour it lands on, as health points (`condition::armor_wear`)
-  [hypothesis: the setting's role, from its name].
+- **Armour wear.** A hit takes `fDamageToArmorPercentage` × min(D, DT) from the armour
+  it lands on, as health points (`condition::armor_wear`, since #6157): D is the hit's
+  damage after DT and DR and before the body part's multiplier
+  (`damage::Damage::through_armour`; a blast's damage dealt), DT the player's total DT
+  over every worn piece, at their condition (`nvf_play::combat::target_armor`). Until
+  then ours took 0.35 of the damage before armour, and players saw a full-condition
+  armour worn to nothing within one fight (#6157).
+  - **The original** loses `fDamageToArmorPercentage` (0.35) × min(D, DT) per hit,
+    where D is the hit's damage after DT and DR and before the body part multiplier,
+    and DT is the player's total DT (every worn piece); only the piece hit loses it
+    [observed: batch o41, #7739, campaign o41_armor_wear; observer check
+    6157-armour-wear-rate, answered on #7731]. A 10mm hit (16.06
+    before armour) took 1.75 off a settler's outfit (total DT 5) and 1.12 off combat
+    armour (total DT 18, D 3.21); larger hits on combat armour, a critical and a C4
+    blast, took 6.30 (0.35 × 18). Head hits took what body hits took, although their
+    Health damage was doubled. So ours wears about 3 times (settler's outfit) to 5
+    times (combat armour) faster. Built 2026-12-13 (#6157): ours now takes the same
+    1.75, 1.12 and 6.30 (`tests/condition.rs`,
+    `armour_wears_by_the_damage_through_it_up_to_the_total_dt`).
+  - [hypothesis, not observed] Which DT: the player's DT as `GetAV DamageThreshold`
+    reads it (the worn armour at its condition plus the DamageThreshold actor value),
+    not the DT the hit met, so ammunition that lowers DT (armour piercing) and the
+    attacker's perks do not change the wear. The run used plain 10mm rounds, where both
+    are the same. With JIP's localized DT and DR on, the total is still every piece's.
+  - **What is built** is the gunshot rule for armour without DR, as o41 measured it.
+    Two cases wear otherwise in the original (batch o44 below) and are **open, not
+    built**: ours still takes 0.35 × min(D, DT) for them.
+  - **Open: armour with DR** [observed: batch o44, 2026-12-13, #7739, observer check
+    6157-armour-wear-rate rerun, posted on #7947]. Settler outfit and combat helmet
+    (total DT 5) with `player.ModAV DamageResist 40`, the same NCR trooper's 10mm
+    Pistol, 38 hits: body hits took 6.64 Health (= (16.06 − 5) × 0.6) and **1.50** body
+    condition in 29 of 29 plain hits; head hits took 13.27 Health and 1.50 off the
+    helmet; a larger hit (19.84 Health) took 2.116. So DR lowers the wear, and with DR
+    the larger hit was not held to a ceiling of 0.35 × DT as in o41. The rule is not
+    found. Ruled out against these figures: 0.35 × min(D, DT) (1.75), 0.35 × D (2.32),
+    0.35 × min(D before DR, DT) (1.75), 0.35 × min(D, DT) × (1 − DR) (1.05); and any
+    rule capped at 0.35 × DT, which the 2.116 exceeds. Ours takes 1.75.
+  - **Open: blasts** [observed: batch o44, same run; `player.PlaceAtMe` of an explosion
+    on the player, Health raised by 3000 and healed between]. Body condition lost; the
+    helmet lost nothing in any blast (ours shares a blast's wear between head and body,
+    `Zone::All`):
+
+    | explosion | settler outfit (DT 5): Health / body | combat armour (DT 18): Health / body |
+    |---|---|---|
+    | MineFragExplosion | 57.0 / 3.85 | 59.92 / 2.83 |
+    | MineFragExplosion | 57.0 / 3.85 | 49.2 / 6.58 |
+    | GrenadeFragExplosion | 74.99 / 3.51 | 74.93 / 3.53 |
+    | GrenadeFragExplosion | 72.0 / 4.55 | 74.85 / 3.55 |
+    | 25mmGrenadeExplosion | 29.96 / 1.41 | 19.2 / 5.18 |
+    | C4Explosion | (session ended first) | 139.2 / 10.78 |
+
+    Blasts wear more than the gunshot ceiling of 0.35 × DT: 3.85 off the settler
+    outfit against 1.75, 10.78 off combat armour against 6.30. In o41 a C4 blast took
+    6.30 and a frag mine 0.37 (0.35 × 1.06). Ruled out against these figures: 0.35 ×
+    min(Health lost, DT) (every settler-outfit blast is over 1.75, and three
+    combat-armour ones over 6.30); a fixed share of the Health lost (about 4.7 % in
+    five blasts, 3.51/74.99 to 3.55/74.85 and 1.41/29.96, 2.83/59.92, but 6.8 % for
+    3.85/57.0, 6.3 % for 4.55/72.0, 13.4 % for 6.58/49.2, 27 % for 5.18/19.2 and 7.7 %
+    for 10.78/139.2). [hypothesis] The blast's damage reaches several body parts and
+    only the upper body's piece was read; the run does not settle it. Both open cases
+    need a new observer check (#6157).
+  - **The JIP cap** [documented: GECK wiki SetDamageToArmorMaxPercent, "the maximum
+    condition damage a single attack hit can inflict to any worn armor item, as a
+    percentage of the armor base health"]. Each piece struck loses at most that share of
+    its base health to one hit (`condition::armor_wear_capped`, `Rules::damage_to_armor_max`,
+    synced from `Game`'s `damage_to_armor_max` each frame). It is 1 until a script sets
+    it [observed: jip-records-7.md §5], so unmodded it caps nothing; a mod's call to
+    SetDamageToArmorMaxPercent now changes the wear (#6157).
   - Where it lands [design: the owner's rule]: a hit on a head part (Head 1, Head 2,
     Brain) wears what is worn on the head, any other hit what is worn on the upper
     body, an explosion both (`condition::Zone`, `CombatForms::armor_struck`).
@@ -1864,7 +2126,8 @@ Owner's request, 2026-10-11. Code: `fnv_combat::condition`, `fnv_sim::inventory`
     Mask; "on the upper body" is the Upper Body slot [documented: xEdit's slot names;
     observed: a power armour helmet sets exactly those six, body armour sets Upper
     Body].
-  - Pieces struck together share the loss evenly. A head hit on a bare head, or a body
+  - Pieces struck together share the loss evenly [design; the original's runs read
+    only the piece a shot hit, and its blasts wore only the body, batch o44 above]. A head hit on a bare head, or a body
     hit on an actor with no body armour, wears nothing.
   - A target that takes no damage (dead, a child, invulnerable) does not wear.
   - **Only the player's armour wears.** In the original an NPC's armour kept its
@@ -1903,8 +2166,29 @@ Owner's request, 2026-10-11. Code: `fnv_combat::condition`, `fnv_sim::inventory`
     npc-behaviour-compare.md]. Every actor's shots and blows use its weapon's real
     condition;
   - a piece of armour gives all its DT and DR at and above half condition; below,
-    `1 − (0.5 − condition)` of them (`condition::armor_mult`): half at zero. Armour at
-    zero stays worn.
+    `1 − (0.5 − condition) × penalty × 0.8` of them (`condition::armor_mult`), the
+    penalty 1.0 by default: 60 % at zero. Armour at zero stays worn. The documented
+    formula has no 0.8 and gives half at zero, but the original's worn Leather Armor,
+    Reinforced (DT 10, health 250) showed DT 10 at 125 health, 8 at 62 and 6 at 1, on
+    its Pip-Boy card and in the heading after a re-equip, with `SetArmorConditionPenalty`
+    reading 1.0 [observed: #7272, capture `o299_hover`]; 0.8 fits both points
+    (`ARMOR_CONDITION_SLOPE`) [hypothesis: that it multiplies the penalty, so a
+    script's or the Custom Armor Condition Penalty tweak's value scales it too]. The
+    original's heading and `GetAV DamageThreshold` kept the figure of the last equip
+    until the armour was equipped again; ours counts the current condition [observed:
+    #7272]. The Pip-Boy item card shows the same condition-scaled DT (#7256).
+  - the Pip-Boy weapon card's DAM is the damage a shot does: the base damage times the
+    condition's share above and the skill bonus (`fDamageSkillBase` +
+    `fDamageSkillMult` × skill / 100), rounded; DPS is that damage a second. The
+    original's 9mm Pistol (base 16, health 150) read DAM 9, 9, 8 and 5 at 100, 75, 50 and
+    10 % condition, DPS 34, 34, 29 and 22 [observed: #7273, capture `o299_hover`]. The
+    DAM column fits a Guns skill from 13 to 18 [hypothesis: the save's Guns; the skill
+    was not read]. The DPS column falls less than DAM (22 of 34 where the condition's
+    share is 0.56): the card's DPS is `(DAM + Critical Chance % × critical damage ×
+    critical multiplier) × shots a second`, as JohnnyGuitar's `GetCalculatedWeaponDPS`
+    reads (`fnv_game::nvse_gaps`), whose critical part does not fall with condition; a
+    rate of 2.94 a second and 2.19 a shot from criticals fit all four rows [hypothesis:
+    fitted, the record's rate and the player's Critical Chance were not read].
   - An NPC's weapons and armour start at the condition its leveled lists give them:
     the COED after an LVLO (the CondNV… lists, e.g. CondNVServiceRiflelLoot: a Service
     Rifle at 30 to 60 %) [documented: GECK wiki Container, "Health %"; observed: the
@@ -1941,7 +2225,8 @@ Owner's request, 2026-10-11. Code: `fnv_combat::condition`, `fnv_sim::inventory`
     The settler's health did not change. Seen in the log only: the settler was too far
     off in the screenshot to see the empty hand.
   - Torso hits on a settler: its Field Hand Outfit lost 4.4 points per hit (0.35 of
-    12.5), 100 → 95.6 → 91.3 → 86.9 → 82.6 %.
+    12.5), 100 → 95.6 → 91.3 → 86.9 → 82.6 % (the rule of 2026-10-11, before #6157;
+    NPCs' armour no longer wears).
 - **Not built:** repair (the owner: later); NPCs' own shots wearing their weapons and
   hits on the player's armour and weapon (NPCs do not attack yet; the code paths take
   any actor); jamming, slower fire and wider spread of a worn weapon; a worn item's
@@ -2058,10 +2343,17 @@ parity. No associations yields the existing null/zero convention. Queries store 
 new lifetime state: ordinary World/Game snapshot and restore retain association,
 while a fresh world inherits none.
 
-[hypothesis] Native ordering, exact empty-array/null representation and unusual
-unloaded/disabled-owner timing remain probe questions. The getter relies on existing
-producer association; death/VATS production and the full installed hover mod are not
-qualified by getter tests or a manually seeded association.
+[observed: Fallout: New Vegas 1.4.0.525 + xNVSE 6.4.9, 2026-11-24, `GSDocMitchellHouse`
+(`0x00103DF9`), 10 official base masters, `w4d_42_vanilla_faction_class_kill_drop`
+(`tools/capture/nvse/catalogs/wave4d_extenders.json`, #3679): `dropSz=-1` (`ar_Size (GetDroppedRefs)`
+called without a reference when no dropped weapons exist); no DLL or source consulted] When no
+dropped weapons are associated, `GetDroppedRefs` returns `ar_Null` (`ar_Size == -1`), not an
+empty array (`0`).
+
+[hypothesis] Native ordering of multiple dropped refs and unusual unloaded/disabled-owner
+timing remain probe questions. The getter relies on existing producer association; death/VATS
+production and the full installed hover mod are not qualified by getter tests or a manually
+seeded association.
 
 [design] Four authored controls in the shared `fnv-game` integration binary use
 compiled source, actual World placements and explicitly seeded existing associations.
@@ -2096,3 +2388,61 @@ with `AsciiToChar 59`; exact title text, counts and references remain unchanged.
 The production getter and compiler/array/receiver policies are unchanged. These
 further corrected fixtures are unexecuted at correction authoring. The historical
 three passes are scoped to `5a61bc59`, not transferred to its successor or baseline.
+
+### `CrippleLimb` valid limb index range `0..=6` [observed]
+
+- [observed: Fallout: New Vegas `1.4.0.525` (`040020D0`) + `xNVSE 6.4.9` + `JIP LN NVSE 57.30 (5730)`, 2026-11-25, `GSDocMitchellHouse` (`0x00103DF9`), 10 official base masters, isolated clean-room staging copy (strictly read-only `PrintToConsole` probe; zero DLL, PDB, or third-party source consulted), `w6d6p2_40_cripple_limb_all_indices` (`tools/capture/nvse/catalogs/wave6d6_cripple_limb_brain.json`)]: `CrippleLimb` maps indices `0..=6` to AVs `25..=31` (`PerceptionCondition` through `BrainCondition`, bitmask `1..64`), while `-1` and `7` are no-ops (`0`):
+
+```text
+PROBE|w6d6p2_40_cripple_limb_all_indices|masks(-1..7)=0,1,2,4,8,16,32,64,0
+```
+
+### `GetCalculatedWeaponDamage` GMSTs, `TempCloneForm`, and EP 0 perks [observed]
+
+- [observed: Fallout: New Vegas `1.4.0.525` (`040020D0`) + `xNVSE 6.4.9` + `JIP LN NVSE 57.30 (5730)` + `JohnnyGuitarNVSE 528`, 2026-11-25, `GSDocMitchellHouse` (`0x00103DF9`), 10 official base masters, isolated clean-room staging copy (strictly read-only `PrintToConsole` probe; zero DLL, PDB, or third-party source consulted), `w6d6_06_calc_weapon_damage_dps_guns_melee_unarmed` (`tools/capture/nvse/catalogs/wave6d6_calc_weapon_damage.json`)]: `GetCalculatedWeaponDamage` resolves `TempCloneForm` weapon skills (`cl=22.00`), applies `Calculate Weapon Damage` perks (`BloodyMess` `22.00 -> 23.10`), caps skill at `100` (`g150=22.00`), and reads `fDamageWeaponMult` (`gmst2=44.00`):
+
+```text
+PROBE|w6d6_06_calc_weapon_damage_dps_guns_melee_unarmed|10mm=22.00/60.50|smg=19.00/171.00|cl=22.00|kn=13.00/24.00|bk(100,0)=24.25,19.25|pf(100,0)=46.25,41.25|g150=22.00|bm=23.10|fsFinDps=63.52|gmst2=44.00
+```
+
+- [documented: GECK wiki Weapon Damage Formula; hypothesis: `GetCalculatedWeaponDamage` reads `fDamageSkillBase` and `fDamageSkillMult`]: `w6d6_06` did not vary `fDamageSkillBase` or `fDamageSkillMult`; `weapon_damage` reads both GMSTs with defaults `0.5` / `0.5` to match the documented weapon damage skill formula (`fDamageSkillBase + fDamageSkillMult * skill / 100`).
+- `GetCalculatedWeaponDPS` leaves `scaled` unperked: in `w6d6_06`, `fsFinDps=63.52` (`60.50 * 1.05 = 63.525`) was taken with both `BloodyMess` (`+5%` EP 0) and `Finesse` (`+5%` CritChance) active simultaneously, so EP 0 application inside `GetCalculatedWeaponDPS` is not isolated by this probe.
+
+### `GetCalculatedWeaponDPS` automatic fire-rate crit division [observed]
+
+- [observed: Fallout: New Vegas `1.4.0.525` (`040020D0`) + `xNVSE 6.4.9` + `JIP LN NVSE 57.30 (5730)` + `JohnnyGuitarNVSE 528`, 2026-11-25, `GSDocMitchellHouse` (`0x00103DF9`), 10 official base masters, isolated clean-room staging copy (strictly read-only `PrintToConsole` probe; zero DLL, PDB, or third-party source consulted), `w6d6p2_06b_calc_dmg_dps_perks_ammo_gmst` (`tools/capture/nvse/catalogs/wave6d6_calc_weapon_dps_auto.json`)]: For automatic `Weap10mmSMG` (`base=19, crit_damage=19, crit_mult=1.0, fire_rate=9.0`) at `CritChance=50%`, `GetCalculatedWeaponDPS` divides `crit_percent_mult` by `fire_rate` (`(19 + 0.5*(1/9)*19)*9 = 180.50`, not `256.50`), while `FastShot`, `TriggerDiscipline`, `BetterCriticals`, and `Slayer` leave `GetCalculatedWeaponDPS` unchanged:
+
+```text
+PROBE|w6d6p2_06b_calc_dmg_dps_perks_ammo_gmst|smg(fr=9.00,as=9.00,c50=180.50)|std=0.00/0.00|hp=0.00/0.00|fs=60.50|td=60.50|c50=90.75|bc=90.75|kn(0=13.00/24.00,hh=15.60,sl=24.00)|gmst(g0=12.65,sb25=7.15,sm1=33.00)
+```
+
+### Wave 6D-6 combat, critical, ammo-effect, explosion, and limb observations [observed]
+
+- [observed: Fallout: New Vegas `1.4.0.525` (`040020D0`) + `xNVSE 6.4.9` + `JIP LN NVSE 57.30 (5730)` + `ShowOffNVSE Plugin 184` + `JohnnyGuitarNVSE 528`, 2026-11-25, `GSDocMitchellHouse` (`0x00103DF9`), 10 official base masters, isolated clean-room staging copy (strictly read-only `PrintToConsole` probes; zero DLL, PDB, or third-party source consulted; `tools/capture/nvse/catalogs/wave6d6_promote_observed.json`), `w6d6_08_crit_chance_damage_and_sneak_order`, `w6d6_09_ammo_effects_order_and_spread`, `w6d6p2_09_ammo_effects_equipped`, `w6d6p2_11_explosion_perks_radius_and_defenses`, `w6d6_43_limb_damage_formula_and_small_frame`]:
+  - Critical hit adds `+22` (`33.00` on Hard `0.75x`), `BetterCriticals` scales crit damage by `1.5x` (`41.25`), and `crit_mult=0` suppresses crits (`16.50`, `f1=0`).
+  - `AddAmmoEffect`/`RemoveAmmoEffect` maintain form lists, reject duplicate adds (`dup=0`), and equipped 10mm `GetCalculatedActorSpread` stays `0.0750` across std/HP/JHP ammo.
+  - `MineFragExplosion` deals `75.00` on a placed restrained NPC, and torso hits record both health (`16.50`) and limb condition drop (`0.37`, `ec=99.6`).
+  - Note: calling `Player.GetCalculatedWeaponDamage` with an omitted weapon arg returned `0.00` under `JIP LN NVSE 57.30 (5730)` (`w6d6_09`, `w6d6p2_09`); existing NVForever callers use equipped-weapon fallback pending maintainer sign-off.
+
+```text
+PROBE|w6d6_08_crit_chance_damage_and_sneak_order|cc(L5,L10)=5.0,5.0|crit=33.00(f1=1)|bc=41.25|bcHh=41.25|cm0=16.50(f1=0)
+PROBE|w6d6_09_ammo_effects_order_and_spread|n=0->2->1|add=1,1,dup=0,rm=1|e0=00160C4C,e1=00160C45|tr=0,1,1.65|dmg(std,hp,jhp)=0.00,0.00,0.00|spr=1.000
+PROBE|w6d6p2_09_ammo_effects_equipped|dmg(std,hp,jhp)=0.00,0.00,0.00|spr(std,hp,jhp)=0.0750,0.0750,0.0750
+PROBE|w6d6p2_11_explosion_perks_radius_and_defenses|n=6|b0=0.00|d0=0.00|tgh=75.00|htd=75.00|d100=75.00
+PROBE|w6d6_43_limb_damage_formula_and_small_frame|torso(loc=0,h=16.50,l=0.37,ec=99.6)|sf(h=16.50,l=0.37,ec=99.6)|head(loc=0,h=16.50,l=0.37,pc=100.0)
+```
+
+
+### Code mod damage hook
+[design] After difficulty, immunity and conversation checks, before health and hit
+processing, `DamageInput { target: u32, attacker: option<u32>, weapon: option<u32>,
+base: f64 }` yields `DamageOutput { damage: f64 }`. Damage is nonnegative health points.
+
+### Held projectile weapons without ammunition (#8891)
+
+[design] Use the same thrown and laid animation families as
+`Combat::player_weapon_is_throwable` and `fnv_sim::forms::THROWN_ANIM_TYPES`
+when deciding whether a player's shot spends the weapon itself. An empty set
+of ammunition choices alone cannot distinguish a grenade from a held launcher
+whose special ammunition is unavailable. Keep the latter on the normal empty
+magazine path. This safeguard does not implement junk selection or loading.

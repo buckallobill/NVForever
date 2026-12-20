@@ -8,9 +8,12 @@ struct OwnedInputs {
     root: PathBuf,
     data: PathBuf,
     nvf: PathBuf,
+    /// The process-wide mod-file roots are this fixture's until it is dropped (#5645).
+    _roots: std::sync::MutexGuard<'static, ()>,
 }
 impl OwnedInputs {
     fn new() -> Self {
+        let roots = crate::mod_roots_test_lock();
         let base = std::env::var_os("NVF_STEWIE_PROFILE_HOME")
             .expect("set NVF_STEWIE_PROFILE_HOME to a dedicated test directory");
         let base = PathBuf::from(base);
@@ -34,7 +37,7 @@ impl OwnedInputs {
             write: None,
             ..default()
         });
-        Self { root, data, nvf }
+        Self { root, data, nvf, _roots: roots }
     }
     fn profile(&self, ignore_rate: u8, scale: f64) {
         std::fs::write(self.data.join("NVSE/Plugins/nvse_stewie_tweaks.ini"), format!("[Tweaks]\nbCritChanceIgnoresFireRate={ignore_rate}\nbScaleCriticalDamage=1\n[Critical Hits]\nfCriticalDamageMult={scale}\n")).unwrap();
@@ -120,6 +123,55 @@ fn damage(tweaks: &fnv_game::tweaks::Tweaks) -> fnv_combat::damage::Damage {
     )
 }
 
+/// The four controls below that point the process-wide mod-file roots at a fixture of
+/// their own (#7904). Each runs alone in a fresh child process of this test binary, so no
+/// other test sees its roots or its scripts; this control is what runs them, in every
+/// ordinary `cargo test`, on every platform CI tests.
+const OWNED_PROCESS_CONTROLS: [&str; 4] = [
+    "script::stewie_profile_tests::application_defaults_ignore_original_ini_at_startup_and_live_choices_reach_restore_without_version_uplift",
+    "script::stewie_profile_tests::scheduled_restore_reads_current_settings_at_restart_and_deferred_load",
+    "script::stewie_profile_tests::current_profile::current_explicit_profile_source_values_match_actual_critical_rules_without_rewriting_ini",
+    "script::stewie_profile_tests::inventory_settings::loaded_inventory_choices_reach_startup_and_restore_without_importing_conflicting_file_values",
+];
+
+#[test]
+fn stewie_profile_controls_run_each_in_a_fresh_process() {
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let home = std::env::temp_dir().join(format!("nvf-stewie-profile-{}-{stamp}", std::process::id()));
+    std::fs::create_dir_all(&home).unwrap();
+    let children: Vec<_> = OWNED_PROCESS_CONTROLS
+        .iter()
+        .map(|name| {
+            let child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--ignored", "--exact", name, "--test-threads=1"])
+                .env("NVF_STEWIE_PROFILE_HOME", &home)
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            (*name, child)
+        })
+        .collect();
+    let mut failed = Vec::new();
+    for (name, child) in children {
+        let output = child.wait_with_output().unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        // `--exact` with a name that no longer exists runs nothing and still exits 0.
+        if !output.status.success() || !stdout.contains("1 passed") {
+            failed.push(format!(
+                "{name}: {}\n{stdout}\n{}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr)
+            ));
+        }
+    }
+    let _ = std::fs::remove_dir_all(&home);
+    assert!(failed.is_empty(), "{}", failed.join("\n\n"));
+}
+
 fn check_rate_cache(rt: &mut Runtime, sim: &mut SimState, moment: Moment, key: &str, expected: f64) {
     let read = format!("SetFunctionValue (GetModLocalData \"{key}\")");
     source(rt, &format!("SetModLocalData \"{key}\" 9"));
@@ -129,7 +181,7 @@ fn check_rate_cache(rt: &mut Runtime, sim: &mut SimState, moment: Moment, key: &
 }
 
 #[test]
-#[ignore = "process-local ModFiles roots: run this exact selector alone with dedicated NVF_STEWIE_PROFILE_HOME and --test-threads=1"]
+#[ignore = "entered only by stewie_profile_controls_run_each_in_a_fresh_process (process-wide mod-file roots)"]
 fn application_defaults_ignore_original_ini_at_startup_and_live_choices_reach_restore_without_version_uplift() {
     let files = OwnedInputs::new();
     let file = SettingsFile(Some(files.nvf.clone()));
@@ -177,9 +229,11 @@ fn application_defaults_ignore_original_ini_at_startup_and_live_choices_reach_re
     assert_eq!(with_profile.crit_chance, ordinary.crit_chance);
     assert_eq!(with_profile.crit_bonus, ordinary.crit_bonus);
     assert_eq!(with_profile.dealt, ordinary.dealt);
-    // Preserve the original dependency predicate and a real message branch. This
-    // bounded behavior repair is not a version-based popup bypass.
-    assert_eq!(source(&mut rt, "if eval (GetPluginVersion \"lStewieAl's Tweaks\") < 960\nMessageBoxEx \"Unsupported compatibility level\"\nSetFunctionValue 0\nreturn\nendif\nSetFunctionValue 1"), XVal::Num(0.0));
+    // Preserve the dependency predicate and real message branch: `< 970` passes now that
+    // #3184 is promoted, while unpromoted `< 980` (#3193) still queues the real guard warning.
+    assert_eq!(source(&mut rt, "if eval (GetPluginVersion \"lStewieAl's Tweaks\") < 970\nMessageBoxEx \"Unsupported compatibility level\"\nSetFunctionValue 0\nreturn\nendif\nSetFunctionValue 1"), XVal::Num(1.0));
+    assert!(rt.game.front_box().is_none(), "promoted 970 gate must not trigger warning");
+    assert_eq!(source(&mut rt, "if eval (GetPluginVersion \"lStewieAl's Tweaks\") < 980\nMessageBoxEx \"Unsupported compatibility level\"\nSetFunctionValue 0\nreturn\nendif\nSetFunctionValue 1"), XVal::Num(0.0));
     assert!(
         rt.game.front_box().is_some(),
         "the real guard warning stays queued; it is never suppressed or dismissed"
@@ -189,7 +243,7 @@ fn application_defaults_ignore_original_ini_at_startup_and_live_choices_reach_re
             &mut rt,
             "SetFunctionValue (GetPluginVersion \"lStewieAl's Tweaks\")"
         ),
-        XVal::Num(941.0)
+        XVal::Num(975.0)
     );
     let saved = with_world(&mut rt, &mut sim, |rt| rt.game.snapshot());
     let bytes = serde_json::to_vec(&saved).unwrap();
@@ -275,7 +329,7 @@ fn application_defaults_ignore_original_ini_at_startup_and_live_choices_reach_re
 }
 
 #[test]
-#[ignore = "process-local ModFiles roots: run this exact selector alone with dedicated NVF_STEWIE_PROFILE_HOME and --test-threads=1"]
+#[ignore = "entered only by stewie_profile_controls_run_each_in_a_fresh_process (process-wide mod-file roots)"]
 fn scheduled_restore_reads_current_settings_at_restart_and_deferred_load() {
     let files = OwnedInputs::new();
     std::fs::write(
@@ -328,7 +382,7 @@ fn scheduled_restore_reads_current_settings_at_restart_and_deferred_load() {
     app.add_plugins(crate::tweaks::TweaksPlugin)
         .insert_resource(SettingsFile(Some(files.nvf.clone())))
         .insert_resource(state)
-        .insert_resource(PendingGame(Box::new(saved), files.root.join("owned-restore.nvfsave")))
+        .insert_resource(PendingGame(Box::new(saved), files.root.join("owned-restore.nvfsave"), Default::default()))
         .insert_resource(SimState { forms, refs, world: World::new(forms, refs, default()) })
         .insert_resource(PlayWorld(PlayData {
             lo: &LO,
@@ -362,6 +416,7 @@ fn scheduled_restore_reads_current_settings_at_restart_and_deferred_load() {
         .add_message::<ItemUsed>()
         .add_message::<crate::furniture::UseFurniture>()
         .add_message::<crate::terminal::OpenTerminal>()
+        .add_message::<crate::lockpick::OpenLockpick>()
         .add_message::<crate::save::LoadRefused>();
 
     let world = app.world_mut();

@@ -253,10 +253,11 @@ pub enum Stmt {
     While { cond: XExpr, body: Vec<Stmt> },
     /// `foreach <var> <- <source>` … `loop` [documented: ForEach].
     ForEach { head: XForEach, body: Vec<Stmt> },
-    /// `Label n` and `GoTo n` [documented: Label; GoTo]: a GoTo goes on after the label of
-    /// that number in its statement list or one around it.
+    /// `Label n` and `GoTo n` / `GoTo <expr>` [documented: Label; GoTo]: a GoTo goes on
+    /// after the label of that number in its statement list or one around it.
     Label { n: i32 },
     GoTo { n: i32 },
+    GoToExpr { expr: XExpr },
     /// `break`: leave the innermost loop [documented: While; ForEach].
     Break,
     /// `continue`: the innermost loop's next round [documented: While; ForEach].
@@ -402,6 +403,8 @@ pub enum XUnary {
     /// `&`: a one-element array.
     Box,
     Not,
+    /// `~`: bitwise NOT.
+    BitNot,
 }
 
 /// `:=` and the compound assignments.
@@ -467,6 +470,36 @@ pub enum XExpr {
         #[serde(default)]
         index: u32,
     },
+}
+
+impl XExpr {
+    /// The tree's depth (a leaf is 1), measured without recursion so a tree of any depth
+    /// can be measured; a lambda's statements are its own and not counted, its `value`
+    /// is. Stops counting at `cap`: the answer is then at least `cap`.
+    pub fn depth_capped(&self, cap: usize) -> usize {
+        let mut deepest = 0;
+        let mut todo: Vec<(&XExpr, usize)> = vec![(self, 1)];
+        while let Some((e, d)) = todo.pop() {
+            deepest = deepest.max(d);
+            if deepest >= cap {
+                return deepest;
+            }
+            let d = d + 1;
+            match e {
+                XExpr::Call { call } => {
+                    todo.extend(call.on.iter().map(|o| (&**o, d)));
+                    todo.extend(call.args.iter().map(|a| (a, d)));
+                }
+                XExpr::Unary { e, .. } => todo.push((e, d)),
+                XExpr::Binary { l, r, .. } => todo.extend([(&**l, d), (&**r, d)]),
+                XExpr::Member { l, .. } => todo.push((l, d)),
+                XExpr::Assign { target, value, .. } => todo.extend([(&**target, d), (&**value, d)]),
+                XExpr::Lambda { value, .. } => todo.extend(value.iter().map(|v| (&**v, d))),
+                XExpr::Num { .. } | XExpr::Str { .. } | XExpr::Var { .. } | XExpr::Ref { .. } | XExpr::Enum { .. } | XExpr::Axis { .. } => {}
+            }
+        }
+        deepest
+    }
 }
 
 /// The event code NVForever gives a `Begin Function {…}` block (a user-defined function,

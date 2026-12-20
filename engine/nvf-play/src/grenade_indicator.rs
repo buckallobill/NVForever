@@ -142,12 +142,21 @@ fn draw(
     mut images: ResMut<Assets<Image>>,
     formats: Option<Res<CompressedImageFormatSupport>>,
     cameras: Query<(&Camera, &GlobalTransform), With<PlayerCamera>>,
-    mut marks: Query<(&Mark, &mut Node, &mut UiTransform, &mut Visibility)>,
+    mut marks: Query<(Entity, &Mark, &mut Node, &mut UiTransform, &mut Visibility)>,
     mut read: Local<Option<Read>>,
-    mut last: Local<usize>,
+    (mut last, mut rebuild): (Local<usize>, crate::interface::HudRebuild),
 ) {
     // The HUD's lengths at the UI scale (`crate::interface::hud_units`, #1631).
     let _hud = crate::interface::hud_units();
+    // The HUD's scale changed (split screen): the marks are made again at it.
+    if rebuild.stale() {
+        for (e, ..) in &marks {
+            commands.entity(e).try_despawn();
+        }
+        *read = None;
+        *last = 0;
+        return;
+    }
     let places = wanted(&view, combat.as_deref(), sim.as_deref(), script.as_deref(), tweaks.as_deref());
     if read.is_none() {
         if places.is_empty() {
@@ -169,7 +178,9 @@ fn draw(
             commands
                 .spawn((Mark(i), Node { position_type: PositionType::Absolute, width: Val::Px(0.0), height: Val::Px(0.0), ..default() }, UiTransform::default(), Visibility::Hidden, GlobalZIndex(3), Pickable::IGNORE))
                 .with_children(|p| {
-                    p.spawn((picture, ImageNode { rect: Some(rect), color: colour, image_mode: NodeImageMode::Stretch, ..ImageNode::new(image.clone()) }, Pickable::IGNORE));
+                    // In vector while Sharp (`crate::vector_hud`).
+                    let decor = crate::vector_hud::Decor::new(crate::vector_hud::Decoration::Grenade);
+                    p.spawn((picture, ImageNode { rect: Some(rect), color: colour, image_mode: NodeImageMode::Stretch, ..ImageNode::new(image.clone()) }, decor, Pickable::IGNORE));
                 });
         }
         info!("hud: grenade indicator read: {:.0} x {:.0} texels", texels.x, texels.y);
@@ -179,7 +190,7 @@ fn draw(
     let Some(Read::Pool) = read.as_ref() else { return };
     let camera = cameras.single().ok();
     let mut shown = 0;
-    for (mark, mut node, mut turn, mut vis) in &mut marks {
+    for (_, mark, mut node, mut turn, mut vis) in &mut marks {
         let place = places.get(mark.0).zip(camera).and_then(|(p, (cam, t))| {
             let size = cam.logical_viewport_size()?;
             let world = space::to_bevy(*p);

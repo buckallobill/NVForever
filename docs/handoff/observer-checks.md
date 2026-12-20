@@ -1,5 +1,10 @@
 # Observer checks: gameplay guesses the original game can settle
 
+**This file takes no new checks** (#3674). A new check is a file of its own in
+[observer-checks/](observer-checks/README.md), so that pull requests adding checks do not
+conflict here. The numbered checks below stay until they are settled, keep their numbers,
+and get their partial answers here.
+
 Guesses about how the original behaves that a capture can settle without the owner.
 The observer can run scripts, take screenshots, record video, and tap keys, so it can
 also drive menus. Sorted by how much of the game each check moves, most first.
@@ -121,7 +126,9 @@ engine if needed, and delete the item here.
    or it starts alerted. Answers #1341's question.
 3. **Damage numbers.** Ours:
    - Power attacks do 3× standing and 2× moving.
-   - A damage type uses its resistance in place of DR (capped at 85 %, after DT).
+   - A damage type uses its resistance (capped at 85 %, after DT) as well as DR. That DR
+     cuts laser and plasma hits is answered [observed 2026-11-21: damage-armour.md §4,
+     #3218]; whether the resistance itself cuts them is still open.
    - Rippers, Chainsaw and Thermic Lance ignore DT/DR.
    - `fCombatPlayerLimbDamageMult` halves damage to the player's limbs.
    - Difficulty multipliers are 2/1.5/1/0.75/0.5 dealt and the inverse taken, including
@@ -451,7 +458,7 @@ engine if needed, and delete the item here.
     - Sneak-indicator states. Does a following companion (or an actor on a Follow
       package on the player) seeing the player leave the word at [HIDDEN]? Does a
       neutral (non-hostile) NPC seeing the player give [DETECTED]? (#1159)
-    - Compass ticks within PER × 300; markers within PER × 2048.
+    - Compass ticks within PER × 300 (markers: check 227).
     - "How many?" asks only above 5 (barter) or above 1 (crafting).
     - The crafting filter arrows.
     - Wait pace: 1 hour per 0.5 s, and it can be cancelled.
@@ -760,15 +767,25 @@ The numbers above stay put so links to them hold; each item here gives its own p
     follow-up line first and another line after it, e.g. the Think Tank's "Topic001"
     (`NVDLC03DialogueKleinNVDLC03DoctorOLVLTopic001`): 0x01013555 (the five-line
     technologies chain that Topic000's line 0x0101432E leads into) and 0x01013559
-    ("FINE. SO... YES."), whose choice Topic002 is the only way to the Sink's chip.
-    Ours now passes over follow-up lines of a topic the player chooses while another line
-    of it can be said (greetings and SayTo not: [dialogue §3.4](../spec-notes/dialogue.md))
-    [hypothesis]. To check: in the first
-    Think Tank talk, after agreeing to help, pick the technologies question and see which
-    line answers, and whether "a place to stay" is offered next. The others: Doc
+    (Klein's agreement), whose choice Topic002 is the only way to the Sink's chip.
+    Ours passes over the topic's own lines that carry on a chain inside it (a line of
+    the same topic names them as its follow-up) while another line can be said; a line
+    the topic shares, and a follow-up of another topic's line, is said like any other
+    ([dialogue §3.4](../spec-notes/dialogue.md)) [design, #8178]. From 2026-10-30 to
+    2026-12-19 it passed over every follow-up line, which kept the Think Tank from ever
+    opening its Sonic Emitter scene (the scene line 0x010153F9 is shared by the closing
+    topics and is the follow-up of a line elsewhere). To check: in the first Think Tank
+    talk, after agreeing to help, pick the technologies question and see which line
+    answers (ours: the technologies chain 0x01013555, then three choices); pick choices
+    until one that ends the talk and see whether Dr. O
+    interrupts and the emitter is handed over
+    ([8178-think-tank-emitter](observer-checks/8178-think-tank-emitter.md)); afterwards
+    whether the topic about lodging there is offered. The others: Doc
     Mitchell's VCG01DocMitchellTopic076 (never chosen), Mr. House's MrHouseTopic154,
-    VMS46 Diane's VRRCDianeTopic003, the Think Tank's OLVLTopic006 (Dala's 0x01011333 now
-    leads into Klein's 0x01011335) and Dr. O's OLVLTopic036.
+    VMS46 Diane's VRRCDianeTopic003 (which delivery is offered first), the Think Tank's
+    OLVLTopic006 (ours: Dala's 0x01011333, then Klein's 0x01011335), Dr. O's
+    OLVLTopic036, and Sergeant Cooper's VMS30 Topic003 with Nelson already retaken
+    (ours: 0x0014DFE2).
 
 38. **Does a block whose parameter is a form list run for any member?** (P3: Old World
     Blues' force fields.) `Begin OnHitWith NVDLC03SonicWeaponList` (SCPT 0x01016AB4,
@@ -801,15 +818,37 @@ The numbers above stay put so links to them hold; each item here gives its own p
     pause the game, and effects do not change while it is paused.
 43. **Does a newly started quest's script run before its first delay?** (P2.) Old World
     Blues: wake in the Think Tank and talk to Dr. Klein at once. Do the Big Empty's random
-    encounters (NVDLC03Enc 10) start? (§10 stall 2.)
+    encounters (NVDLC03Enc 10) start? (§10 stall 2.) — answered 2026-11-26 (o34_43a/b/c,
+    save nvftest, #1113): **no**. After a console `StartQuest NVDLC03MQ01` its script first
+    ran 98-99 game loops later (about 1.65 s), in 4 launches of 4, counted from the start;
+    started and set to 100 on the next loop, the stopped quest's script never ran in 600
+    loops, so Act1XP and NVDLC03Enc 10 stayed unset [observed]. The older chains' stall is
+    the original's too: the data's own. Ours waits the quest's delay (5 s for 0) before the
+    first run; the original's first wait differs from quest to quest (VMS40Timer about
+    3.9 s, scripts.md "Script delay"), so it stays unmodelled.
 44. **What does `RemoveItem <item> 0` do?** — answered 2026-10-31 (o5_00, issue #1113):
     nothing, and the script goes on (12 Stimpaks and 21 caps stayed; the next line ran).
     Built (#1113): ours returns without removing anything (functions/items.rs
     `remove_item`).
 45. **Does a second Nelson explorer stop the player right after the first?** (P3; §10
-    stall 4.)
+    stall 4.) — answered 2026-11-26 (o34_45_nelson, o34_45b_probe, o34_45c_nelson, save
+    nvftest, VDeadSea 0, #1113): **only when the player walks within 512 units of him**,
+    and that conversation closes at once with nothing said (his only greeting, Say Once,
+    was said by explorer 01). With the player 1,224 units from explorer 01 nobody came in
+    200 s, though nvNelsonExplorerBarkSCRIPT calls `StartConversation Player` and `evp`
+    on its first GameMode; inside 512 units (nvNelsonExplorerBarkPackage, a Dialogue
+    package to the player) he stopped the player within 17 loops [observed]. Ours walks
+    the speaker up from any distance (`Game::walk_up_greet`, as the GECK wiki's
+    StartConversation says), so the far explorers' call differs: #4919.
 46. **Does the HELIOS One west-terminal password go to the player from Fantastic's line?**
-    (P3; §10 stall 5.)
+    (P3; §10 stall 5.) — answered 2026-11-26 (o34_46_fantastic, save nvftest, VMS03 10,
+    #1113): **yes**. The line is GOODBYE 0x000E360D (Goodbye, Say Once; GetIsID Fantastic,
+    VMS03 >= 10); its end script `AddNote VMS03HeliosTerminalWestPassword` names no
+    reference, and GetHasNote read 0 before it and 1 after, with or without `player.`
+    [observed]. Ours does the same (`functions/player.rs` `add_note` files the note with
+    the player whoever runs it). The walkthrough's stall was its own: it closed the talk
+    without the goodbye and counted the note with GetItemCount; mq-that-lucky-old-sun now
+    says goodbye and reads GetHasNote.
 47. **Does a talking activator's scripted `Activate player` start its conversation?** —
     answered 2026-10-31 (o9_02, owner save nvfTopsAmbush: Benny's own invitation taken,
     VMQTops 20, BennyAmbush 2, BennyGoToPresidential 0): **yes**. The trigger's script
@@ -823,7 +862,12 @@ The numbers above stay put so links to them hold; each item here gives its own p
     for the player instead (owner). (§11 stall 1.)
 48. **Can Oliver be talked into retreating on House's path?** (P3.) After "You will because
     the alternative is worse", which reply does he give (Topic065 has two lines with the same
-    conditions, 0x00159932 and 0x001596BD)? (§11 stall 2.)
+    conditions, 0x00159932 and 0x001596BD)? (§11 stall 2.) — answered 2026-11-26
+    (o34_48_oliver, save nvftest, #1113): **0x00159932, three times of three** (the topic
+    started by script; neither line is Random) [observed]. As ours: the first line whose
+    conditions pass wins, so 0x001596BD's retreat lines are unreachable from Topic065 in
+    the original too, the data's own. Not checked: reaching the topic from the earlier
+    line by hand, on House's path.
 49. **Does attacking Daniel during Flight from Zion start Chaos in Zion at once?** (P3; a hit
     starts no AI combat headless.) Also: attacked at the Northern Passage, does Jed go down
     unconscious, and does Happy Trails fail? (§11 stall 3.)
@@ -1156,7 +1200,11 @@ The numbers above stay put so links to them hold; each item here gives its own p
     vMOSgtKilborn`], and talked to again he greets with 0x001754C6 and offers nothing.
     NVForever closes the conversation when the line ends (dialogue.md "When a line ends":
     with nothing to offer the conversation ends [hypothesis]). Does the original close it,
-    or does the menu stay open with nothing but a way out?
+    or does the menu stay open with nothing but a way out? — answered 2026-11-26
+    (o34_72_kilborn, save nvftest, #1113): **it closes by itself.** Started on Topic003 by
+    script, Kilborn said both responses; by 22 s the quest was at 100 and stopped and the
+    menu showed his face with no topics and no way out; by 26 s the game was back (menu 0),
+    with no input [observed]. As ours (dialogue.md "When a line ends").
 
 ## Added 2026-11-01 (the pause column MCM waits for, issue #976 T11)
 
@@ -1327,12 +1375,18 @@ The numbers above stay put so links to them hold; each item here gives its own p
 
 ## Added 2026-11-05 (placed particle scale, issue #1547)
 
-87. **Does a placed reference's scale size its particles?** (P2; particles.md §7.7.) The
+87. **Does a placed reference's scale size its particles?** (P2; particles.md §7.7, #3673.) The
     Ultra-Luxe fountain's ULFountainFX (0x0016566E) is placed at scale 0.5. Take a frame of the
     original at hour 12 from about (1176, -700, 1080), facing north, and the same frame in
     NVForever. Check the size of the drops against the basin, how high the spray goes, and
     whether it comes out of the spout. If the original's spray is the file's full size, the
     rule in §7.7 is wrong and the cause of the misplaced spray lies elsewhere.
+    Also compare placed smoke in FalloutNV.esm (#3673): `dlc03fxdarksmoke.nif` at scale
+    0.23 (`0x000E72EF`, WastelandNV 28255, 32694, 5595) against the one at scale 1
+    (`0x00137F86`, -31401, -95650, 6918), measuring puff size beside nearby geometry in
+    the original. If that comparison supports radius scaling, re-check the Ultra-Luxe
+    fountain (`0x0016566E`) and tyre smoke (`fxtiresmoke.nif`) before and after testing
+    the candidate rule.
 
 ## Added 2026-11-05 (leveled rolls and locks, issue #1567)
 
@@ -2050,6 +2104,11 @@ heading 75) with NVFExtProbe.esp loaded, as the jip-probes sets run.
      when the healing and the rads apply (ours: at the activation, before the animation),
      read from the health bar and the RAD meter frame by frame. Ours until then:
      [design, #2349].
+     **Partly answered 2026-12-19** (#8582): movement and mouse look are held while the
+     drink plays, in first and in third person [observed: Fallout: New Vegas 1.4.0.525
+     (Steam), Doc Mitchell's sink 00103E58, E tapped or held, then W and the mouse, at
+     `sgtm 0.25`]; built (idles.md §16.2). Still open: the length and when the healing
+     and the rads apply.
 
 ## Added 2026-11-14 (a script moving the clock, issue #2353)
 
@@ -2420,8 +2479,10 @@ already talking takes over at once, same topic or another; nothing is queued or 
      reference flags. [observed: supplied main-session run 2026-11-14 23:14,
      `ov15/smoke-2528b/*.log`] Ours at spot 3, feet near (67950,19440,4802),
      selected plain `00164C65` at yaw 236, pitches 0/-30/-60, drawing Open / Ladder.
-     [hypothesis, #2528] Ours retains ordinary non-teleport Open/Close toggling for
-     that member; whether the original offers it at all is unknown. To check:
+     [design, #2528, 2026-12-13] Ours now hands the crosshair from that plain member
+     to the teleporting one in its place (`pick::to_load_twin`, cells-refs.md §5), so
+     the landing offers the travel; whether the original offers the plain member at
+     all is unknown. To check:
      approach this face from that landing and the opposite face from the south
      (the separate lower smoke approach is near (67942.7,19320.5,4806)). Record
      actual feet/view, targeted reference (distinguish the two IDs), prompt or its
@@ -2469,7 +2530,9 @@ already talking takes over at once, same topic or another; nothing is queued or 
      500 units, in sight) and note whether it attacks and the others follow. Nobody
      attacking until the ranger is near agrees with ours; everyone attacking at once
      says the flag beats the disguise (then the disguise works only through the
-     reputation reset, reputation.md §4).
+     reputation reset, reputation.md §4). **Answered at the Mojave Outpost** (#6699,
+     2026-12-08): neither; the order of the actor's factions decides (disguises.md §3,
+     "The Mojave Outpost captures").
 
 ## Added 2026-11-14 (a murder's faction enemies, #2456)
 
@@ -2626,12 +2689,15 @@ already talking takes over at once, same topic or another; nothing is queued or 
 186. **Does a Dialogue package walk the player into its trigger location?** (P2; #2453,
      packages.md §3.) The GECK wiki says the target "will walk towards that location when
      the dialogue package starts" when Do Not Control Target Movement is off [documented];
-     ours walks the player, once within the activate distance and in sight, to 48 units
-     inside the trigger box at walking pace and greets there [hypothesis]. On a save before the Hidden Valley bunker, sneak past the
+     ours never walks the player [design: owner decision 2026-12-10, #7293]: the actor
+     waits until the player steps into the trigger box and greets there [hypothesis]. On a save before the Hidden Valley bunker, sneak past the
      intercom into HiddenValley01 and stop on the stairs about 300 units from Ramos's
      RamosWaitingMarker: record the player's position every frame, whether the controls
      are taken, the pace, and when the dialogue menu opens, relative to the box
      HVRamosTargetDialogTriggerREF (y from -6132 to -5408).
+     If the original does walk the player, also record whether the mouse still turns the
+     view during the walk. A second case: Sunny Smiles's
+     VCG02SunnySmilesDialogueSneakStart on a new game.
 
 ## Added 2026-11-12 (the player's marker on the compass)
 
@@ -2801,7 +2867,7 @@ already talking takes over at once, same topic or another; nothing is queued or 
      GetDetectionValue read -100 for a detector in combat without line of sight.
      These captures did not time detection loss or the search after breaking sight.
 
-     [design, #2573; tools/smoke/scenarios.toml] `detection-combat-target-sneak`
+     [design, #2573; tools/smoke/scenarios/] `detection-combat-target-sneak`
      uses the cleared Searchlight Airport runway at hour 12 with god mode. The
      player sneaks from 2 s and stands still. Fighter GoodspringsSettler01Ref
      (00104F03) and watcher GoodspringsSettler03Ref (00104F0A) have Perception 5 and
@@ -3174,20 +3240,24 @@ already talking takes over at once, same topic or another; nothing is queued or 
      Guard05 (their health). Also: does a Securitron help when the player alone fights
      Oliver before the guards are down (it has its guard then)?
 
-## Added 2026-11-16 (SayTo's noTargetLookFlag, #2796)
+## Answered 2026-11-25 (SayTo's noTargetLookFlag, #2796)
+
 
 218. **Does `SayTo` with `noTargetLookFlag` 1 turn the speaker to its target?** (P2; #2796,
-     dialogue-play.md §9.2.) When an NPC runs `SayTo player <topic> 0 1`, does the speaker
-     turn to face the player? Ours: nobody turns, body or head [hypothesis]; without the
-     flag the speaker turns head and body to the target [owner decision 2026-10-11]. The
-     GECK wiki says only that the target "is not forced to look at the speaker"
-     [documented: GECK wiki SayTo]. Two places to watch: Camp McCarran's tower at night
-     during I Put a Spell on You (VMS08), entering the tower trigger with Curtis
-     (`CaptainCurtisREF` 0x000F6283) on the walkway behind the player's back: does he turn
-     for "Lupa, this is Frumentarius Picus, over." (VMS08CurtisRadio1) or keep talking
-     into the radio; and one of the McCarran monorail guards' warnings to the player.
-     Read his heading (`GetAngle Z`) and `GetHeadingAngle player` before and at the end of
-     the line. If he turns, the flag is the wiki's alone (only the target stays still).
+     dialogue-play.md §9.2.) Answered [observed, base game, 2026-11-25: capture jobs `o31_218_sayto_flag`, `o31_218b_sayto_flag` (outputs in the private capture folder)]:
+     **yes, the flag does not stop the speaker turning.** Ringo (nvftest, GSGasStation)
+     was moved 150 units in front of the player and faced away (GetHeadingAngle player
+     180), then `RingoRef.SayTo player GREETING 0 <flag>`: standing, he turned his body
+     to the player in about 0.8 s (≈ 30° per 6 frames, GetHeadingAngle 180 → 0) with flag 1
+     in 3 of 3 runs and with flag 0 in 2 of 2, the same rate; with no SayTo he stayed at 180.
+     Walking on his own package (his position changing every sample, procedure 48) he did
+     not turn with either flag (2 runs each). So the turn depends on whether the speaker is
+     free to turn, not on the flag; the flag can only be the wiki's (the *target* is not
+     made to look) [documented: GECK wiki SayTo]. Ours turns nobody with flag 1
+     (`crates/fnv-game/src/functions/misc.rs` `say_to`, test
+     `say_to_with_no_target_look_turns_nobody`): it differs. Still open: why Curtis does
+     not turn for VMS08CurtisRadio1 in the original (#2796's case: his package or idle at
+     the walkway, not the flag), and what the flag does to the target.
 
 ## Added 2026-11-16 (a talking activator's Say and SayTo, #2768)
 
@@ -3206,44 +3276,45 @@ already talking takes over at once, same topic or another; nothing is queued or 
      read `<activator>.IsTalking` and `<actor>.IsTalking`, and note whether a SayToDone
      block in the activator's script runs when it ends (a script print).
 
-## Added 2026-11-16 (an NPC saved while seated, #2797)
+## Answered 2026-11-25 (an NPC saved while seated, #2797)
+
 
 220. **Does an NPC saved while seated come back seated after a load?** (P2; #2797,
-     save-load.md §3.4, furniture.md.) Ours: a load stands every actor up (the saved
-     furniture use is cleared, GetSitting reads 0) and the NPC's AI seats it again from
-     where it stands if its package still sends it to a seat; the provisional reading of
-     the original is the same, it stands up and re-seats through its AI [hypothesis].
-     In Goodsprings at 09:00, with Easy Pete (`EasyPeteRef`) on his porch chair
-     (0x0010634A, `GetSitting` 3), save, load that save at once and log
-     `EasyPeteRef.GetSitting` every half second from the first frame for 20 s, with
-     `GetPos x/y`. If it reads 3 from the first frame with no getting-on, the original
-     keeps the seat in the save and puts the body straight back on it; if it reads 0
-     then 2, 3 (or he walks first), ours matches. The same with Colonel Hsu on his office
-     chair (0x000FB33A, CampMCTermInt02) gives a second case.
+     save-load.md §3.4, furniture.md.) Answered [observed, base game, 2026-11-25: capture jobs `o31_220a_pete_save`, `o31_220b_pete_load` (outputs in the private capture folder)]:
+     **yes, the original keeps the seat in the save.** Easy Pete (nvftest, GameHour set to
+     9, `GetSitting` 3 on his porch chair at -67968.8, 3450.4, 8387.3) was saved
+     (`save nvfo31pete`); on loading that save his `GetSitting` read 3 at the same position
+     to the tenth of a unit from the first sample (about 2 s after the load, when the
+     capture job could start) through 40 samples over 20 s: no 0, no getting-on (2), no
+     step. Ours stands every actor up on a load and lets the AI seat them again
+     (`Game::stand_everyone_up`): it differs. Not covered: the first 2 s after the load
+     (a re-seat that fast would also have moved him), Colonel Hsu's chair.
 
 ## Added 2026-11-16 (sentry bot missile pause, #2739)
 
+
 221. **How long does a sentry bot wait between two missile shots, and does it switch to its
-     gun between them?** (P1; #2739, combat-rules.md §4.1, combat-ai.md §19.) The owner saw
-     a pause between missiles in the original and none in NVForever [observed: owner
-     playtest]. The launcher `SentryBotMissileLauncher2HL` (0x00057E8F) has Clip Size 1,
-     Reload Animation ReloadB, 1.5789 Attack Shots/Sec and a Semi-Automatic Fire Delay of
-     0.1-0.5 s [documented: fnvtool esm decode, FalloutNV.esm]; the sentry bot's
-     `2hlattackleft.kf` runs 2.0 s with `Hit` at 0.067 s and `a:R` at 0.967 s, and its
-     folder has no reload clip [documented: fnvtool bsa list / nif decode, Fallout -
-     Meshes.bsa]. Ours now: a missile every 0.967 s (the player's rule: the next shot from
-     the `a:` key), no reload, the launcher kept until distance or a crippled limb makes
-     another gun suit [hypothesis]. Place a Hardened Sentry Bot (`CrSentryBotGLHard`
-     0x000E585D, launcher and laser gatling) about 1,500 units from the player in the
-     open, in combat with the player (god mode), and record a video of at least 30 s; then
-     the same with `CrSentryBotMGArmy` (0x000A5C6F, launcher and minigun), and once with
-     its gun arm crippled if the console allows. What to read off: the time from one
-     missile's launch to the next (0.97 s, 2.0 s for the whole clip, or longer); whether
-     anything like a reload plays between them; whether the gun fires between two
-     missiles and for how long; at what distances it uses the launcher at all; and how
-     many missiles it fires in a fight (does it run out: its inventory holds AmmoMissile
-     x1 plus up to four from AmmoMissilelauncher75). Also whether a robot whose folder has
-     no reload clip (Mister Gutsy's plasma gun or flamer) ever pauses as if reloading.
+     gun between them?** (P1; #2739, combat-rules.md §4.1, combat-ai.md §19.) Answered
+     [observed, base game, 2026-11-25: capture jobs `o31_221_sentry_missiles`, `o31_221b_sentry_hits` (outputs in the private capture folder)], no video: nvfairport,
+     player in god mode standing on the runway, each bot placed 1,500 units off with
+     StartCombat, `GetEquippedObject 5` every 2 frames, the hits on the player by weapon
+     from xNVSE's OnHitWith. **It fires one missile, then switches to its gun.**
+     - `CrSentryBotGLHard` (launcher and laser gatling), 40 s: launcher and gatling take
+       turns, 4.4-4.6 s with the launcher (the first turn 6.9 s) and 5.7-5.8 s with the
+       gatling (switches at
+       1.1, 8.0, 13.7, 18.3, 24.0, 28.6, 34.4, 38.8 s). Each launcher turn gives **one**
+       missile hit, 1.6-4.3 s after it was equipped (hits at 5.4, 15.8, 25.7, 36.0 s:
+       a missile every 9.9-10.4 s). Each gatling turn gives two bursts of 5-11 hits about
+       1.1-1.5 s apart.
+     - `CrSentryBotMGArmy` (launcher and minigun), 40 s: launcher 0-6.3 s (no hit seen),
+       minigun 6.3-12.5, launcher 12.5-17.1 (one missile, 14.4 s), minigun 17.1-35.0
+       (bursts every 4.5-5.5 s), launcher 35.0 (one missile, 36.9 s): missiles 22.5 s apart.
+     - Neither bot's `GetItemCount AmmoMissile` (4 and 2), Electron Charge Pack or 5mm count
+       went down: the fight spends none of its inventory, so it does not run out in 40 s.
+     - Both stopped closing in at about 1,110-1,330 units and held there.
+     Ours fires a missile every 0.967 s and keeps the launcher: it differs. Not covered:
+     a crippled gun arm, Mister Gutsy's guns, what plays between the missile and the switch
+     (the video).
 
 ## Answered 2026-11-16 (sky and grade, Capital Wasteland against the Mojave)
 
@@ -3293,8 +3364,8 @@ already talking takes over at once, same topic or another; nothing is queued or 
      MegatonWorld squares (-1, -7) and (1, -6), ParadiseFalls (-9, 15) and (-9, 16),
      GNRroofWorld (flat at about 12,280 over the parent's ground at about 10,700). Stand
      in each and read the player's z on the ground (`player.GetPos Z`): the child's
-     height or the parent's. NVForever keeps the child's own LAND and takes the parent's
-     only where the child has none. Also: per-cell water in ParadiseFalls (Use Water
+     height or the parent's. NVForever takes the parent's LAND on every square where the
+     parent has one, the child's own too (#3755; before, it kept the child's own). Also: per-cell water in ParadiseFalls (Use Water
      Data), which NVForever does not take from the parent's cells.
 226. **What do SetStage and the objective functions do on a quest already completed or
      failed?** (P2; #2958; `crates/fnv-game/src/game.rs` `set_stage`, `set_objective`.)
@@ -3306,40 +3377,58 @@ already talking takes over at once, same topic or another; nothing is queued or 
      separated: whether CompleteAllObjectives or the stage's Complete Quest flag completed
      the objective; FailAllObjectives; what the Pip-Boy lists for such a quest.
 
+## Added 2026-11-14 (the compass's map marker range, #2348)
 
-## Added 2026-11-17 (OK on a message box without buttons, #2925)
+227. **How far does the compass show map markers, and does Perception change it?** (P2;
+     #2348, hud.md §11.) Ours since #2348: within `iMapMarkerVisibleDistance` (10000 by
+     the executable's default [documented: GECK wiki "Complete List of GameSettings"]),
+     found and unfound alike, whatever the Perception [hypothesis: the setting's name,
+     and Oblivion's setting of the same name]. Before it, Perception × 2048. To check:
+     walk straight away from a known marker and note where it leaves the compass (about
+     10,000 units expected; `player.getpos x` / `y` at that point and the marker's place
+     give the distance). Then `setgs iMapMarkerVisibleDistance 3000` and check that the
+     cut-off follows. Repeat with one found and one unfound marker, and at Perception 1
+     and 10 (`player.setav perception`), to confirm Perception plays no part.
+
+
+## Answered 2026-11-25 (OK on a message box without buttons, #2925)
+
 
 240. **What does GetButtonPressed give after OK on a message box that has no buttons?**
-     (P2; #2925, scripts.md §7.2 engine API.) The GECK wiki says a message box with no
-     buttons shows a default OK button and that GetButtonPressed gives the pressed
-     button's index from zero once, then -1 [documented: GECK wiki ShowMessage,
-     GetButtonPressed]; it does not say what the default OK gives. Ours: 0, once, then -1,
-     to the script that showed the box; a corner message (no Message Box flag) gives -1
-     [hypothesis: inferred from SCPT 0x000E9483, the Broken Mr. Handy in
-     BlackMountainTreasure, whose GameMode block waits for button 0 after BMRhondaFixMsg,
-     0x000E9551, a box without buttons]. In the Black Mountain treasure room with Science
-     60, activate REFR 0x000E84A4, pick "[Science] Check the robot's circuitry.", press OK
-     on the second box: if the robot gets up (`000E84A4.GetDead` 0, its new name, the
-     prompt no longer "Search"), the original gives 0. For a direct reading, a test
-     plugin's script that shows a buttonless message box and prints GetButtonPressed every
-     frame for a second after the OK (PrintC) gives the value and how many times it comes.
+     (P2; #2925, scripts.md §7.2 engine API.) Answered [observed, base game, 2026-11-25: capture jobs `o31_240_buttonless_ok` (outputs in the private capture folder)]:
+     **0.** In BlackMountainTreasure with Science 100, `RhondaREF.Activate player 1` opened
+     BMRhondaBrokenMsg (MenuMode 1001, two rows); JIP's ClickMenuButton on
+     `MessageMenu/NOGLOW_BRANCH/MM_MainRect/MM_ButtonList/MM_Button:0` (the lower row,
+     `_y` 52: "[Science] Check the robot's circuitry.", button 1) opened BMRhondaFixMsg
+     (one row, the default OK); a click on its OK closed it and Rhonda's GameMode block
+     took button 0: `RhondaREF.GetDead` went from 1 to 0 within a second. Ours gives 0:
+     the same. Two traps for the next run: a scripted `Activate player` skips the
+     OnActivate block (a dead creature's loot menu, 1008, opened); `Activate player 1` runs
+     it. The rows' names count from the bottom: `MM_Button:0` is the last row.
 
-## Added 2026-11-17 (SendAssaultAlarm on a faction with no member present, #2926)
+## Answered 2026-11-25 (SendAssaultAlarm on a faction with no member present, #2926)
+
 
 241. **What does `SendAssaultAlarm Player <faction>` do when no member of the faction is
-     present and alive?** (P3; #2926, crime-karma.md §3.5.) The wiki says only that it picks
-     "an NPC in the … faction" in place of the player [documented: GECK wiki
-     SendAssaultAlarm]. Ours: nobody turns and no crime is counted; the calling actor is
-     never the stand-in [hypothesis]. In Techatticup Mine, kill every raider of
-     `CaesarsLegionTechMineFaction` (0x001400F9) with the console, then free an NCR
-     hostage (`TechMineNCRHostage2REF`, button "Untie him."): log
-     `TechMineNCRHostage2REF.GetAlarmed`, `player.IsInCombat` and the hostage's combat
-     target for 10 s, and whether the second hostage's message box still opens. Then once
-     with the raiders alive: which raider turns (the nearest, the first in some order, or
-     all of them) and whether the guards at the entrance join. Ours picks the first member
-     in FormID order: TecLegionaryRaider5REF (0x0011F654) of 17 present and alive
-     [observed: our headless walkthrough techatticup-hostages-2926, #2926 probe].
-
+     present and alive?** (P3; #2926, crime-karma.md §3.5.) Answered
+     [observed, base game, 2026-11-25: capture jobs `o31_241a_alarm_dead`, `o31_241b_alarm_alive` (outputs in the private capture folder)]: nvftest, god mode, `coc
+     TechatticupMineInterior`, then `TechMineNCRHostage2REF.SendAssaultAlarm player
+     CaesarsLegionTechMineFaction` (the hostage script's line, run from a job).
+     - **All 17 members killed first** (`Kill`, no killer; two runs): nothing. For 10 s no
+       member, the hostage nor the player was in combat; afterwards
+       `TechMineNCRHostage1REF.Activate player 1` opened its message box (MenuMode 1001),
+       so the second hostage can still be freed. Ours: the same.
+     - **Members alive**: not one member but every one within about 1,900 units. 7 of the 17
+       were in combat 0.5 s later (6 on the player), 9 by 1.5 s, and the same 9 for the
+       rest of the 10 s, all with the player as their target: those 145-1,872 units from the
+       player (TecLegionaryRaider5REF 0x0011F654 among them); none of the 8 at 2,038 units
+       and more joined. None had been in combat before the call. Ours turned the first member
+       in FormID order (0x0011F654) and let the combat-group alarm spread it; since #7055 it
+       turns every member present, alive, loaded and not ignoring crime within 1,900 units
+       of the player (crime-karma.md §3.5): whether that gives the same 9 is to be checked
+       in a headless run.
+     Not covered: crime gold (the job's `player.GetCrimeGold` did not compile), the
+     guards at the entrance outside the cell.
 
 ## Added 2026-11-15 (radscorpion spacing and melee cadence, #2535)
 
@@ -3395,7 +3484,10 @@ already talking takes over at once, same topic or another; nothing is queued or 
      [design, #2535] The widened block keeps standing creatures apart but not
      moving ones, and the change from walking to standing can let one creature
      pass briefly into the other. Both are left for the follow-up on the character
-     controller's movement path.
+     controller's movement path. [design, #2535, 2026-12-13] Since #3341 a fighting
+     creature is walked by the character controller to its walk's end, and
+     `fnv_ai::apart` keeps creatures their widths apart where no block does; the
+     chase question moved to observer check 2535-wide-creatures-moving-apart.
 
 ## Added 2026-11-21 (script effects shown by name, #3119)
 
@@ -3431,6 +3523,17 @@ already talking takes over at once, same topic or another; nothing is queued or 
      damage-stage field fits every case found too. They differ on Point Lookout's
      DLC04DarMuckBubble (0x0A012C5E: index 1, damage stage 3, at 40 %): damage one to under
      40 % with the console (`DamageObject`) and print `GetDestructionStage` (2 or 3).
+     A second case, in the base game and needing no console (#3298): the mantis egg in the
+     Goodsprings schoolhouse (0x0010AC54, V22MantisOotheca: health 1; stages index 0 at
+     100 %, index 1 at 99 % with Cap Damage and Destroy and 50 points a second of its own
+     damage, index 2 at 0 %; damage-stage fields 0, 1, 2 [observed: fnvtool esm decode]).
+     Its script places 12 nymphs (four `PlaceAtMe … 3`) on each OnDestructionStageChange
+     where `GetDestructionStage` is 1 or 2 [observed: fnvtool script decompile, SCPT
+     0x000EF406]. Shoot the egg once and count the nymphs. 12 says index + 1 (our two
+     stage changes, to index 1 and then 2, read 2 and 3). 24 does not settle it: the
+     damage-stage field gives it (the changes read 1 and 2), and so does index + 1 if
+     the original also runs the block for index 0 (reading 1, 2, 3). Ours: 12 since
+     #3053; the smoke scenario `mantis-egg-spawn` expected at least 20 before it.
 
 ## Added 2026-11-21 (greetings of two quests at equal priority, #3199, #3061)
 
@@ -3466,3 +3569,860 @@ already talking takes over at once, same topic or another; nothing is queued or 
      the room side while strafing past, to see whether the streaks move with the view.
      Streaks moving with the view as bright as the frame agree with ours; a pane that is
      only a faint grey film, or nothing, says the reflection is weighted by alpha.
+
+## Added 2026-11-21 (the angles SetNifBlockRotation sets on a drawn node, #3135, #3138)
+
+250. **Which way does SetNifBlockRotation turn a drawn node?** (P3; #3138,
+     [nif-blocks](../design/nif-blocks.md) Conventions.) NVForever takes a node's angles
+     as those of the transpose of the rotation it is drawn with [observed: the 10mm
+     pistol's ProjectileNode reads 90 0 90 in GetNifBlockRotation, its file matrix's rows
+     taken as columns], and so draws a set angle turned the other way from the plain
+     right-handed rotation [hypothesis: B42 True Leaning's lean right steps the view +22
+     along X and turns its nodes -18° about Y, a roll right only so]. In the original,
+     with a pistol drawn in first person, read `player.GetNifBlockTranslationAlt "Bip01 R
+     Hand" x y z 1 2` (the world place), run `player.SetNifBlockRotation "Bip01 Translate"
+     0 0 30 0 2`, wait a frame and read it again; do the same in NVForever from the same
+     place and heading. The hand moving the same way in both settles it. The reading
+     back, `player.GetNifBlockRotation "Bip01 Translate" "Z" 0 2`, should be 30 in both.
+
+## Added 2026-11-21 (talking through cell bars, #3233)
+
+251. **Does the crosshair pass collision on the Transparent layer (3), and on Transparent
+     Small (26/28): can the player talk to, take, open or search what stands behind it?**
+     (P2; #3233, simulation.md §5 "Talking through bars".) The wiki says nothing but
+     projectiles passes Transparent and that actors see through it [documented: GECK wiki
+     "Collision layer"]; it says the player activates and loots through Invisible Wall
+     (27) only. Ours: Talk alone passes the see-through layers, when nothing else is
+     offered [design]. In Vault 3 (Vault3b), stand at the cell bars (JailCellDoorway01,
+     0x000EF3FA, layer 3) with Rick Lancer (V3Prisoner01Ref 0x000F47B0) behind them: does
+     the prompt show Talk and does E open the conversation? With an item dropped behind
+     the bars (`player.drop` then nudge it in, or one placed there with `PlaceAtMe`), is it
+     offered? A screenshot of each prompt answers it; `GetCrosshairRef` printed at the
+     bars says which reference the crosshair holds.
+
+## Added 2026-11-21 (GetMapMarkerVisible on a marker authored Visible, #3268)
+
+252. **What does GetMapMarkerVisible return for a map marker the player has not found
+     whose record is authored Visible?** (P2; #3268, #3338.) **Answered 2026-11-22**
+     [observed: base game + xNVSE 6.4.9 + JIP LN, plugin version 10, save `nvfdoc`;
+     campaign `o31_mapmarker_visible` as a control (`o31_ctrl`) and again with a probe
+     plugin that overrode three FalloutNV.esm markers' `FNAM` (`o31_esp`); outputs
+     `obs_o31_ctrl_*`, `obs_o31_esp_*` in the private capture folder]: the authored flags
+     count before the player finds the marker. Visible alone reads 1, Visible | Can Travel
+     To reads 2, Can Travel To alone reads 0, no flags 0. The full rule and the readings
+     are in pipboy.md §5.3. #3268 is right for Visible alone and gives 1 where the
+     original gives 2 for Visible | Can Travel To. In the base game it matters for one
+     marker only: no FalloutNV.esm marker sets any `FNAM` flag (189 of 189), and of the
+     add-ons only Honest Hearts' Southern Passage (0x01008885 file-local, `FNAM` 3) does
+     [observed: every MapMarker reference of the six masters, 2026-11-22]. Not covered:
+     the Hidden flag (4).
+
+## Added 2026-11-21 (melee creatures and a player who backs away, #3256)
+
+253. **How often is a player who backs away hit by a melee creature?** (P1: the owner's
+     playtest of 2026-11-21 found it far too easy to back away; #3256, combat-rules.md
+     "Knockback".) Ours [observed: main 069ef9bde, 12 s of backing away at a run]: a feral
+     ghoul 11 to 12 blows, a coyote 6 to 7, a young gecko 2 to 3 (10 on a standing
+     player), because each blow knocks the player back about 50 units and the gecko gains
+     only 13 units a second. In the original, on open flat ground (the Searchlight Airport
+     runway serves), let one creature at a time attack: a young gecko, a coyote, a feral
+     ghoul and a person with a melee weapon. For each, count the blows that take health
+     over 12 s (a) standing still, (b) holding the back key at a run, (c) at a walk
+     (Caps Lock). Note also whether a blow moves the player (knockback), and whether the
+     creature stops and starts on the way at a walk. Counts near ours for the gecko mean
+     the difference from a standing player is the original's too; counts near the standing
+     ones mean the original closes the gap in a way ours does not (a lunge from further
+     off, a faster chase, or no knockback on the player).
+
+## Added 2026-11-22 (terminal text typing out, #3327)
+
+254. **How fast and in what order does a terminal's text type out?** (P3: #3327; hacking.md
+     §7 "Typing out".) Ours [design]: each page's lines one after another, each left to
+     right, at 600 characters a second; a page starts again only when another page comes
+     up (not when the selection moves); no key skips it; no sound. In the original, record
+     at 60 fps: (a) an unlocked terminal with a long welcome text and several entries
+     (Goodsprings' schoolhouse or any office terminal), from activation to the last
+     character; (b) taking an entry that opens a note, and Tab back to the list; (c) a
+     locked terminal's hacking screen as it comes up, and after a wrong word. Count the
+     frames each page takes and the characters it shows, and say whether lines type one
+     after another or together, whether the selection box types with its row, whether a
+     key or click finishes it at once, and which sound plays while it types
+     (`UIHackingCharSingle`, `…Multiple` or the loop `UIHackingCharScrollLP`).
+
+## Added 2026-11-22 (a terminal note longer than the screen, #3409)
+
+255. **How does the player read on in a terminal entry longer than the screen?** (P3: #3409;
+     hacking.md §7.) Ours [hypothesis]: E, Enter or a click turns a page (the last page
+     shows the last lines), nothing on the last page; Up / Down scroll a line. In the
+     original, open a long entry (a long log, e.g. Vault 11's overseer entries or a
+     Lucky 38 terminal) and note how many lines a page holds, what E and a click do on the
+     first and on the last page (next page, back to the list, nothing), whether Up / Down
+     or the mouse wheel scroll, and any "more" mark the screen shows.
+
+## Added 2026-11-22 (Blake's books for Bitter Springs Infirmary Blues, #3350)
+
+256. **Does a merchant sell the owned items lying at its stand?** (P2: #3350, a player could
+     not buy the two books VMS40 asks for; barter-menu.md §4.) Ours [design]: the barter
+     list is the merchant container's stock alone. Blake's two books lie on his stand,
+     owned by him, and can only be taken as a theft. In the original, with VMS40 at stage
+     10 (`setstage VMS40 10`), go to Blake at the Crimson Caravan Company:
+     (a) open his barter menu and look for "Stress and the Modern Refugee: A Primer" and
+     "Tiny, Tiny Babies: All You Need to Know About Pediatric Medicine", and note their
+     prices;
+     (b) look at his stand for the two books (the upper shelf by the first aid boxes,
+     the lower shelf by the water bottles) and say whether the crosshair shows Take or
+     Steal;
+     (c) if they are in the list, buy one and see whether the one on the stand goes.
+     In the list: the rule is wider than the merchant container (owned loose items near
+     the merchant, or these two only), and a scan of owned items at other merchants'
+     stands sizes it. Not in the list: the original's way is the theft (or a speech or
+     barter line not in our list).
+
+## Added 2026-11-23 (two navmeshes of one cell with no link, #3473)
+
+279. **Do actors walk up the stairs to the Sunset Sarsaparilla HQ's prize room?** (P2:
+     #3473, the quest pilot cannot reach Allen Marks' terminal in Legend of the Star;
+     navmesh.md §1.2.) The stairs and the two rooms are a navmesh of their own with no
+     link to the rest of the cell [observed: records]. In the original, with VMS09a at
+     stage 10 or later (the door unlocked) and a follower (Boone, or ED-E), walk from the
+     lobby up the stairs into the prize room and wait there 30 s: does the follower come
+     up after the player, wait at the foot of the stairs, or appear in the room some other
+     way (a jump to the player)? Then wait outside the room and `prid` the follower,
+     `MoveTo` it into the prize room, and see whether it walks back down to the player.
+     If it climbs, the original joins such navmeshes by a rule the records do not hold
+     (say how near the two edges are: 17 to 31 units across, a step of 31 or more); if
+     it does not, the rooms are the player's alone in the original too.
+
+## Added 2026-11-23 (Harland's greeting as the player leaves, #3464)
+
+280. **Does Harland greet a player who leaves his room in the REPCONN basement?** (P2:
+     #3464, a player could not leave; packages.md §3.) His Dialogue package has an
+     activate distance of 1200 and the doorway trigger as its trigger location; a second
+     trigger 370 units out on the way to the stairs calls `ResetAI` on him. In the
+     original, with VMS01 at stage 30 (the ghouls' friend not found yet): talk to Harland
+     and say goodbye, then walk out of his room towards the stairs and on past the reset
+     trigger. Say whether he greets again on the way out (where: in the doorway, past the
+     reset trigger, not at all), whether the player is walked back towards the doorway
+     or held, and whether coming back into the doorway greets again. If he greets past
+     the reset trigger without walking the player back, NVForever's 30 s rule matches;
+     if he never greets on the way out, the activate distance or sight is read
+     differently by the original.
+
+## Added 2026-11-22 (ammo the equipped weapon cannot fire, #3442)
+
+288. **Does the Pip-Boy's Ammo tab dim the ammo the equipped weapon cannot fire?** (P3:
+     #3442, a player expected it; with check 193, the mark on the loaded ammo.) Ours
+     [design]: every row at full strength; the loaded ammo's row carries the equipped
+     square. In the original, carry four kinds of ammo (12 gauge, 20 gauge, 9mm, .357)
+     and equip a 12 gauge shotgun, then open ITEMS, Ammo and take a frame; equip the 9mm
+     pistol and take another; holster the weapon and take a third; equip nothing (fists)
+     and take a fourth. For each frame say which rows are dimmer than the others (sample
+     the text's colour of a full-strength row and of a dim one), which row carries the
+     square, and whether a dim row can still be selected, dropped or put on a hotkey.
+     With a weapon that takes several kinds (12 gauge and its slugs, or the .357 with
+     .38 Special), say whether the other kinds it can fire are at full strength.
+     **Answered 2026-11-22** (PR #3466's comments): dim at about half, the weapon's other
+     kinds full, every ammo row dim with the fists, a dim row still selectable; built in
+     pipboy.md §5 ITEMS (#3442).
+
+## Added 2026-11-21 (placing the custom map marker with the mouse, #3324)
+
+262. **What does a left click on an empty spot of the Pip-Boy's World Map and Local Map do
+     with the keyboard and mouse?** (P2; #3324, pipboy.md Place Marker.) The capture of
+     2026-11-10 showed placement with the X button [observed]; a player reports the
+     original places it with the mouse, and how is [hypothesis]. Ours [design]: a click
+     (press and release within 6 units) away from any marker does what X does (the same
+     question box, or under the No Place Marker Popup tweak an answer at once), of the place
+     under the highlight box; a click with a World Map marker under the box asks to travel;
+     a right click does nothing. On the World Map at 1280x720, click once an
+     empty spot well away from any marker, once a spot about 20 px from one (inside the
+     highlight box's reach), and once with the right button; repeat on the Local Map, once
+     on a door icon. Screenshot each result: whether a box asks (and its words) or the
+     marker appears at once, where it lands against the pointer, and whether a press dragged
+     a few pixels still counts as a click.
+
+## Added 2026-11-21 (blood on the world behind a shot actor, #3318)
+
+263. **Where does a shot on an actor leave blood on the walls and floor near it, and
+     which impact is it?** (P2; #3318, impact-decals.md §4a.) The engine rolls
+     `fCombatEnvironmentBloodChance` (default 0.75, FalloutNV.esm does not set it) and
+     casts up to 512 units from the hit in the projectile's direction, first surface only,
+     with the hit body part's impact [documented: GECK wiki ITR:OnWoundSpray,
+     FCombatEnvironmentBloodChance]. Ours [hypothesis]: a second line straight down when
+     the shot's line meets nothing; the body part's severable blood impact data set,
+     else its explodable one. Shoot an NPC in the chest ten times with a BB gun
+     (`resurrect` if it dies): in the Goodsprings general store from the door (counter
+     and wall behind Chet), and in the open street with nothing behind the target. Count
+     the splatters on the counter or wall (about 7 in 10 at 0.75), and whether any appear
+     on the ground below the target in the open (a frame after each shot does it); the
+     splatters' size tells the spurt's decal (`BloodSpoutRedData`, 70-90 wide) from the
+     bullet's (`BallisticOrganicImpact`, 12-19).
+     **Partly answered 2026-11-22** [observed: base game + xNVSE 6.4.9 + JIP LN, plugin
+     version 10, save `nvfdoc`, first person, the window in front; job `o263_blood_10`].
+     Setup:
+     - `fCombatEnvironmentBloodChance` read 0.75.
+     - The player, at the spot `coc GSGeneralStore` arrives at (near the door), aimed at
+       Chet's chest (his position + 95, eye + 120) and fired a BB gun with
+       `TapControl 4`, 10 times. `tgm` and `tcai` were on, and a screenshot was taken
+       45 loops after each shot.
+     - Chet was then moved outside onto the road at (-18, 0), 200 units in front of the
+       player, and shot 10 more times.
+     - Chet's health shows which shots hit (0.4–0.5 off per hit). The aim was a
+       script's, not a person's.
+     Results:
+     - **Store: one splatter in 6 hits.** Hits fell on shots 2, 3, 5, 6, 8 and 9. After
+       shot 6 a single cluster of about five dark-red drops appeared on the plank wall
+       just right of Chet (from the shooter), about level with his chest. No other shot
+       left a mark visible at 1280 × 720 from about 580 units, on the wall or the
+       counter.
+     - **Open street: blood on the ground below the target.** The road was clean before.
+       After the first street shot, a hit, one red splatter lay on the road at Chet's
+       feet. The line of fire was level there (pitch −0.1°), with open road beyond.
+       Chet walked away down the road during the next shots, so whether later hits mark
+       the ground was not seen.
+     - **Not measured: the splatters' size**, so which decal they are is still open.
+
+## Added 2026-11-21 (is the HUD's condition bar see-through, #3309)
+
+264. **Does the world show through the HUD's weapon condition bar in the original?** (P3;
+     #3309, hud.md §4, §14.3 and §14.7.) A player report says the original draws the bar
+     with transparent parts and NVForever's is solid. The report's screenshot is
+     NVForever's: its fill reads (175, 125, 45) and its ground (100, 71, 26) over a bright
+     sky [observed: the screenshot attached to #3309]; that both are opaque there is
+     inferred from the colours they are drawn with and the sky beside them [hypothesis].
+     Static evidence, which does not prove the original never shows the bar translucent:
+     the ground's template `MeterBackground` is the plain picture `solid.dds` with no
+     `alpha` trait [documented: hudtemplates.xml], and the fill's picture `vats_bar.dds`
+     has an opaque block [documented: the texture]. On the private shots `hud_corners2` c0
+     and c4 the original's fill reads 175/255 and its ground 100/255 of the HUD's colour
+     [observed: hud.md §14.7]. Both NVForever drawings draw that. A fill translucent over
+     an opaque ground reads the same whatever lies behind the bar, so one background is
+     not enough. At 1280 x 720, a weapon at about three quarters' condition:
+     - four frames: the bright sky behind the bottom right corner and dark ground there,
+       each with HUD Opacity (the Display page's slider [documented: GECK wiki, Complete
+       List of GameSettings, `sHUDOpacity`]) at its highest and at a lower setting. In
+       each, sample the filled part and the uncovered ground right of the fill
+       separately, and the world just outside the bar;
+     - if xNVSE can read them, `GetUIFloat` of `alpha` on the fill
+       (`HUDMainMenu/ActionPoints/*:1`), on `ActionPoints/MeterBackground` and on
+       `ActionPoints` itself, at both slider settings;
+     - a low-condition sequence: bring the weapon to about 10 % (hud.md §14.3 records the
+       fill's `alpha` moving between samples there) and take several frames a fraction
+       of a second apart, with the fill's `alpha` read beside each, to see whether the
+       world shows through the fill while it flashes and from what condition it starts.
+     And what is the slider's default?
+
+## Added 2026-11-21 (the game's own parallax height maps, #2979)
+
+265. **How deep is the original's parallax on shapes with a slot-3 height map, and is it one
+     offset or stepped?** (P2; #2979, nif.md §6 "Parallax height maps", pbr-materials.md
+     "The game's own height maps".) What NVForever implements since #2979 [design]: a lit
+     shape with BSShaderFlags bit 11 and a slot-3 texture draws it as parallax, on by
+     default, at 0.015 UV units, with relief mapping (at most 8 layers, then 4 refinement
+     steps), the step's divisor held at a view steepness of at least 0.15 (about 81 degrees
+     from the normal; the grazing clamp), no fade with distance, and only on opaque,
+     single-sided, non-decal, lit shapes; cut-outs (alpha-tested shapes) stay flat unless
+     the development switch `NVF_PBR_PARALLAX_MASK=1` is set. Whether the original draws
+     them anything like this is the [hypothesis] this check settles; the GECK wiki calls bit
+     11 alone "pretty weak" [documented: GECK wiki "NIF Shader Properties"]. In the
+     original, take frames of (a) a McCarran flagstone floor and (b) a rubble pile (one of
+     the seven `_p` texture sets nif.md §6 "Normal maps" lists), each at a steep view
+     (looking almost straight down), a shallow one (eye height, the surface running away
+     from the camera) and a grazing one (the eye a few centimetres above the floor, looking
+     along it), close (under 2 m) and far (about 15 m). Compare with NVForever at the same
+     views, once at the default and once with `NVF_GAME_PARALLAX_DEPTH=0` (flat). Read: how
+     far a stone's edge moves between the steep and shallow frames (in texels of the floor
+     texture), whether stones hide the grout behind them at the shallow view (stepped or
+     occlusion mapping) or only slide (a single offset), what the grazing view does (the
+     texture smeared, the relief flattened, or nothing odd), whether the relief is gone in
+     the far frames (a distance fade), whether a cut-out with a height map shows relief, and
+     whether the concrete impact decal shows any. The depth switch (0 to 0.08) and
+     `NVF_PBR_PARALLAX_METHOD=occlusion|relief:<n>` let the default be fitted to the frames.
+
+## Added 2026-11-21 (the music under the Pip-Boy radio, #3311)
+
+266. **What does the Pip-Boy radio do to the music?** (P2; #3311, audio.md §13.2 item 9,
+     radio.md §8.) A player's report says the place's music should stop while the radio
+     is on. Ours: while the Pip-Boy plays its station (a line or song sounding now or
+     within 8 s) the place's music is turned down to silence over 3 s and plays on
+     unheard, battle music keeps its level over the radio, a placed radio leaves the
+     music alone, and the place's music fades back in over 3 s where it has got to when
+     the radio is turned off [hypothesis]. In Goodsprings at noon
+     (`player.setpos x -69000`, `y 3500`, `z 8900`), with the music playing, turn the
+     Pip-Boy radio on to Mojave Music Radio: does the music fade or cut, and how fast?
+     Turn the radio off: does the music come back at once, after a wait, or only on the
+     next place, and does it resume or start its track again? With the radio on, let
+     Violet's dogs see the player (north of town): does the battle music play over the
+     radio, and does the radio go quiet under it? Then two cases apart, which ours
+     treats differently: (a) at the edge of a Radius station's range, where the station
+     is still received but heard as nearly all static (Black Mountain Radio near
+     `x -47300`, `y 5300`, `z 9000`, radio.md §8), does the music stay away (ours: yes
+     while any of the song is heard under the static, no once it is all static)? (b) walked out of reception
+     altogether, the Pip-Boy still on, does the music come back (ours: yes)? Last, with
+     the Radio volume at 0 and a station playing: is the music still turned down (ours:
+     no)?
+
+## Added 2026-11-21 (relief on the landscape's texture layers, #3322)
+
+268. **Does the original draw any parallax or relief on the landscape's texture layers?**
+     (P3; #3322, pbr-materials.md "Terrain layers: parallax".) NVForever's terrain
+     parallax is an addition of its own until this is answered; ours assumes the original
+     draws none, as no landscape texture set is known to name a height texture
+     [hypothesis]. Outside Goodsprings at noon, stand on a stony layer (gravel or rocks
+     painted over the dirt base), look down at about 30 degrees and strafe slowly sideways
+     for a few seconds, then crouch and repeat closer: stones whose painted bumps slide
+     against each other as the view moves say the original draws relief; texels that move
+     rigidly with the ground say it draws none. The data offers none: no LTEX texture set
+     of FalloutNV.esm names a `TX04` map [documented: counted with fnvtool, 2026-11-21;
+     pbr-materials.md "Terrain layers: parallax"].
+
+## Added 2026-11-21 (a lakelurk standing on a deep lake bed, #2980)
+
+269. **How does a creature that swims stand on a lake bed deeper than it is tall?**
+     (P3; #2980, physics.md §6.6 "Actors standing on the bed".) Ours since #2980: an
+     actor whose character swims (on the ground with its feet 115 or more under the
+     surface; only an actor on its way has a character, not one that stands idle or
+     holds its ground in a fight) but stands still
+     with its feet on the bed plays its standing idle (`mirelurkking\mtidle.kf` for a
+     lakelurk); moving, its swimming clips [hypothesis]. Before, it held its swimming
+     idle (`swimidle.kf`) there; that this is the T-pose a player reported for idle
+     lakelurks is [hypothesis] too (an idle one has no character, so never swims). At
+     Boulder Beach (Lake Mead, surface 2600), from the shore at (56992, 37536) walk east
+     to about x 58300 (feet about 250 under the surface), `tgm` on, `placeatme 00145EDB`
+     (CrLakelurkCG), and look at it for 10 s (with `tai` if it moves at once); then `tai`
+     again and let it come at you, and watch it whenever it stands still on the bottom.
+     A lakelurk standing on the bottom in its standing idle agrees with ours; one held in
+     the floating swim pose (limbs out, slow loop) says the original keeps the swimming
+     idle at rest, and one that rises to float near the surface says swimming actors
+     have buoyancy. Note also how an idle lakelurk on the shore looks before it is alerted
+     (a T-pose there in the original would make #2980 the original's own look).
+     **Partly answered 2026-11-22** [observed: base game + xNVSE 6.4.9 + JIP LN, plugin
+     version 10, save `nvfdoc`, the window in front; campaigns `o33_lakelurk_bed`,
+     `o34_lakelurk_near`, `o35_lakelurk_deep`, `o36_lakelurk_view`, fight field set every
+     game loop]:
+     - **Where it lands.** With the player at (58300, 37536, 2380), `PlaceAtMe`
+       CrLakelurkCG at 250 units put the lakelurk on the deep bed about 3,000 units east,
+       at about (61200–61300, 38700–38800), in both runs. A `MoveTo` beside the player
+       afterwards did not take.
+     - **No buoyancy.** With AI on, it rose from where it was placed (z 1302–1332) to
+       z 1409–1413 within half a second and stayed there. That was the bed: the player,
+       put at z 1420 on the same spot, stood upright on the sand in the screenshot. It
+       never rose toward the surface while it wandered (procedure 7, about 13 s), stood
+       idle (procedure 0, about 25 s), or held its ground in combat without moving
+       (procedure 13, about 35 s).
+     - **While it wandered** over about 130 units, its z stayed within 2 units (1408.7–1410.7).
+       The terrain's `LAND` heights under those points read 1306–1336. Why they lie
+       75–105 units below the bed the player stood on was not looked into.
+     - **Not seen: its pose.** In every screenshot the lakelurk was out of view, behind
+       the bed's rocks. `GetAnimAction` read -1 throughout. The shore idle was not
+       observed: the placed lakelurk again landed on the deep bed.
+     Still open: the pose at rest on the bed (standing idle or swim idle) and the
+     T-pose question, which need someone at the controls.
+
+## Added 2026-11-21 (Dead Money's hologram colours, #3017)
+
+270. **How does a Dead Money hologram look in each threat state, and does its membrane
+     fade with its flicker?** (P2; #3017, effect-shaders.md §4, §5, §9.) The three shaders
+     (`NVDLC01HologramNeutral` blue, `NVDLC01HologramAttention` yellow,
+     `NVDLC01HologramAggressive` red) are additive membranes with "Edge Effect Inverse"
+     [observed: the maintainer's decode in #3017]. Ours since #3017: the edge darkens the
+     rim instead of adding a pale one, the membrane stays on through SetActorAlpha and
+     fades with the actor's alpha (gone at 0), a threat colour played on a hologram ends
+     its other colour, and a neutral play over a threat colour is not played [hypothesis,
+     each]. In the Sierra Madre casino (or the Villa),
+     take one 1280 x 720 frame of one hostile hologram calm (blue, the player beyond 600
+     units), noticing (yellow, within 600) and attacking (red); then (a) whether the rim
+     of each is darker or brighter than the middle; (b) during a flicker (the hologram
+     blinks out), whether the coloured glow stays visible while the body is gone; (c) after
+     a save loaded with the hologram in combat (its ability script plays the red shader
+     without stopping the blue one), whether one colour shows or a blue-red mix. Ours
+     shows red alone [hypothesis]; (d) after a save loaded with the hologram alerted but
+     not fighting, whether it stays yellow or turns blue about a second later (ours: stays
+     yellow) [hypothesis].
+     **Partly answered 2026-11-22** [observed: the maintainer's run in #3423, base game + all
+     DLC + xNVSE + JIP LN, save `nvfdoc`, `coc NVDLC01Vault`, 1280 x 720; job
+     `o270_holograms`]. No Dead Money save: a hologram (CREA `NVDLC01CrHologramVaultMale`)
+     was placed with `PlaceAtMe` in the Sierra Madre vault and never turned hostile.
+     - **Calm look:** at 200 units pale cyan, about (167, 233, 241) over its pixels; by eye
+       its edges read brighter than its middle, which carries horizontal scan lines.
+       Whether the blue membrane or the model's own texture makes the bright edge was not
+       separated, so it neither confirms nor rules out ours (a darkening edge).
+     - **Yellow and red: not seen.** With `pms` of `NVDLC01HologramAttention` and then
+       `NVDLC01HologramAggressive` (after `sms` of the others) it stayed pale cyan, only
+       dimmer or brighter between frames.
+     - **SetActorAlpha:** at 0.5 unchanged by eye, at 0.1 still plainly visible (about 0.7
+       of its brightness), at 0 nothing drawn and no glow left without the body, also
+       after `sms`. Ours agrees at 0; ours fades the membrane in step with the alpha
+       between, which the 0.1 frame does not show.
+     Still open: (b) the colours during its own flicker, (c) and (d) after a save loaded
+     in combat or alert, and the threat colours; they need a hostile security hologram
+     with its emitter, in the casino or the Villa, from a Dead Money save.
+
+## Added 2026-11-16 (environment maps on other shapes, #2841)
+
+Each can be compared with ours from one build: the debug switches
+`NVF_PLAY_DEBUG_ENV_*` (engine/nvf-assets/src/env_map.rs) draw the variants named
+below; frames at the same view and window size on both sides. The items' FormIDs come
+from the GECK or `fnvtool`; they are placed with `player.placeatme` in a lit interior
+such as the Prospector Saloon (GSProspectorSaloonInterior).
+
+Status lines below come from captures of the original, jobs envmap, envmap2 … envmap5
+(run 2026-11-16 at Primm, first person, 1280 × 720; nif.md §6 "Environment maps on
+other shapes" has the numbers). They are exteriors only: interior shots fail in the
+capture setup, so every part of a check that needs an interior is still open.
+
+271. **How strong is the reflection on a masked prop without the window flag, and does it
+     follow the view?** (P3; #2841, nif.md §6 "Environment maps on other shapes".) Ours:
+     the cube read along the view reflected about the normal, × the shape's
+     `environment_map_scale` × its slot-5 mask, added to the lit colour [hypothesis]. Place
+     an empty Sunset Sarsaparilla bottle (SSBottleEmpty, `ssbottle02.nif`, scale 1.2) and
+     a full one (SSBottleFull, `ssbottle01.nif`, scale 0.5) side by side about 100 units
+     in front of the player; take one frame, then strafe slowly past them and take two
+     more. Highlights that move across the glass with the view agree with ours; how much
+     brighter the empty bottle's are than the full one's says whether the scale
+     multiplies as ours does (about 2.4 times). Compare with `NVF_PLAY_DEBUG_ENV_STRENGTH`
+     at 0.5 and 2.
+     *Status: partly answered.* The bright patches are fixed in the world (a pot turned
+     in place, the held pistol at four headings) and a streak's place does not follow the
+     light's direction [observed]; that the view sets it is an inference (the camera did
+     not move) and that the patches are the cube is a hypothesis. A fit asks for 1-8.5
+     times our strength-1 term by day depending on the object [hypothesis, medium]; ours
+     stays at 1 by day (the scene light can only dim it). Still open: the absolute
+     strength, and whether the scale
+     multiplies: the two bottles' glass differs in colour (4.0-4.6× under moonlight), so
+     they cannot show it; a pair with the same texture and different scales is needed.
+272. **Does a shape with Environment_Mapping and a cube but no slot-5 mask reflect?** (P3;
+     #2841, nif.md §6.) Ours: masked by the normal map's alpha, window shapes at full
+     strength (#4783) [hypothesis]. Place
+     an empty whiskey bottle (WhiskeyBottle01Empty01, `whiskeybottle01empty.nif`,
+     `shinydull_e.dds`, no mask) and a cafeteria drinking glass (DrinkingGlass01,
+     `clutter\cafeteria\drinkingglass01.nif`, no mask) in front of the player and take a
+     frame, then one strafing past. Even streaks over the whole bottle agree with ours;
+     none at all, or streaks only where the normal map's alpha is bright, match
+     `NVF_PLAY_DEBUG_ENV_NO_MASK=none` or `=normal-alpha`.
+     *Status: open.* The whiskey bottle is patterned with one glossy patch, not evenly
+     washed; the cafeteria glass is evenly milky [observed]; their own textures cannot be
+     told from an unmasked term. 2026-11-27 (#4783, capture job spear_4783, Goodsprings at
+     noon): the Throwing Spear's grip wrap (`chrome_e.dds`, no mask) shows its own warm
+     colour with highlights on the ridges, no grey chrome [observed], which rules out full
+     strength on that shape; at that view the normal-map alpha (dark on the wrap) and no
+     reflection look alike, so which of the two holds is still open.
+273. **Which way is the cube turned on a shape without the window flag, and on a window?**
+     (P3; #2841, nif.md §6.) The GECK wiki says the window flag "simply flips the cubemap
+     orientation" without saying which axis. Ours until #4392: both read the game-space reflection
+     (x, y, z) as (x, z, y); since then only windows do [hypothesis]. In Lucky 38, frame a shape that reflects
+     `textures\effects\nv\nvl38reflect_e.dds` (a distinctive cube; 9 shapes in 6 models
+     set it without the window flag) from a level view and from looking down at it, and
+     do the same for a window shape (both flags) under any cube, e.g. the observation
+     window of check 249. Compare where the bright parts of the cube land with
+     `NVF_PLAY_DEBUG_ENV_AXES` (`base`, `flip-x`, `flip-y`, `flip-z`, `swap-yz`) and
+     `NVF_PLAY_DEBUG_ENV_AXES_WINDOW`.
+     *Status: partly answered.* The bright patches are fixed in the world, not in the
+     object or the view [observed, firm: envmap4's pot and held pistol]; whether they are
+     the cube or the sun's own highlight cannot be told, so that the cube lookup is
+     world-fixed is a hypothesis. Which axis is up and what the window flag flips are
+     open: no cube content could be recognised. For shapes without the window flag the Goodsprings camper, captured
+     2026-11-25, fits the direction (x, y, z) unchanged and the interpolated normal
+     [hypothesis; nif.md §6, #4392], now the default (`NVF_PLAY_DEBUG_ENV_AXES=swap-yz`, `NVF_PLAY_DEBUG_ENV_NORMAL=vertex`). Windows and Lucky 38 stay open. Lucky 38 is an interior: not captured.
+     The wiki also says Lighting30ShaderProperty flips the cube orientation and is "Used
+     by the engine for … advanced effect combinations (e.g. parallax + cube mapping)": if
+     the engine switches a PPLighting shape with parallax and a cube to it at run time,
+     such shapes would show a flipped cube too [hypothesis]; frame one if any is found.
+274. **On blended glass without the window flag, is the reflection weighted by the glass's
+     alpha?** (P3; #2841, nif.md §6.) Ours: the shape keeps its blend, so its reflection
+     fades with its alpha like the rest of its colour; window shapes are drawn with the
+     reflection over the blend (check 249) [hypothesis]. Place a drinking glass
+     (DrinkingGlass02, `clutter\junk\drinkingglass01.nif`, masked) in front of a dark
+     wall and take a frame close up (about 60 units) and one strafing. A faint film whose
+     streaks are no brighter than the glass itself agrees with ours; bright streaks over a
+     nearly clear glass match `NVF_PLAY_DEBUG_ENV_BLEND=premultiplied`.
+     *Status: open.* The glass tried (the cafeteria glass placed in the air) drew opaque
+     in the original, transmission below about 0.1 [observed], so it had no faint alpha
+     to compare; the junk drinking glass named here is the one to use.
+     **Partly answered 2026-11-22** [observed: job `oenv2_reflections`]. The junk drinking
+     glass (DrinkingGlass02, 0005B633, placed) was held 60 units ahead of the flying
+     player, the view 20° down onto the rocky ground. It was framed at 23:00 and at
+     12:00, then moved 20 units to each side.
+     - The same screen patch (75 x 140 pixels) was read with the glass over it and
+       without it (the glass moved aside).
+     - At night the glass reads brighter and bluer than the ground behind it: mean RGB
+       (47, 48, 55) over (20, 19, 21). Its brightest 2 % reads 107 over 37, as pale
+       bands up its side.
+     - At noon it reads darker than the ground behind it: (78, 72, 55) over
+       (133, 119, 88), brightest 2 % 109 over 150.
+     - So this glass is far from clear: by day it hides about half of what is behind it.
+       By night it carries a pale, bluish film over 2× as bright as the ground. That fits
+       a term not weighted down by a faint alpha, but with an alpha this high, ours and
+       the premultiplied reading may not differ much [hypothesis].
+275. **Does the reflection depend on the light, with and without Env Map Fade?** (P3;
+     #2841, nif.md §6.) The wiki: Env Map Fade (Shader Flags 2 bit 15) "Fades the
+     cubemap's brightness based on the distance to the nearest light". Ours (since the
+     captures below): shapes without the window flag are scaled by the scene light, the
+     ambient colour plus the sun's or moon's (an interior's ambient plus directional),
+     without N·L, held to 1; point lights are left out; the flag changes nothing
+     [hypothesis]. Place a Nuka-Cola bottle (NukaColaBottle, `sodabottle01.nif`, sets the
+     bit) and a Sunset Sarsaparilla bottle (SSBottleEmpty, `ssbottle02.nif`, which does
+     not: its shader flags 2 are 1) side by side, first under a lamp, then in a dark
+     corner of the same interior (or with the lamp's light switched off), and frame both
+     each time; then the same in two interiors with dark and bright cell lighting.
+     Streaks that follow the cell's light and not the lamp agree with ours; streaks that
+     follow the lamp match `NVF_PLAY_DEBUG_ENV_LIGHT=all` (or `=fade-flag` if only the
+     Nuka-Cola bottle's do; both rough stand-ins); streaks as bright in the dark as in
+     the light match `=off`.
+     *Status: partly answered (exteriors).* A streak on a static Sarsaparilla bottle kept
+     its place under sun, fire and moon, took the light's colour and fell to 0.33× from
+     day to night while the ground fell to 0.07-0.10× [observed for that bottle;
+     hypothesis as a rule]; the fit needs about none of the term at night. The flag
+     showed no difference: fire-made highlights vanished with the fire on flagged and
+     unflagged bottles alike [observed]. No clear glow in the dark: at night the
+     env-mapped bottles kept about the share of their day brightness that the no-cube wine
+     bottle (Environment_Mapping flag, no cube) kept, some somewhat more: the
+     Sarsaparilla bottles 1.1-2.0×, the Nuka-Cola bottle 0.7-1.1× (confounded by the night
+     light's direction, and on the blended bottle by the ground seen through it)
+     [observed]. Open: interiors, the
+     role of point lights, and what L is exactly (sun intensity, ambient, or a light sum
+     at the surface).
+     **Interiors, 2026-11-22** [observed: job `oenv_reflections`]. A Nuka-Cola bottle and
+     an empty Sarsaparilla bottle were held side by side 50 units ahead, in GSGeneralStore
+     (lit by its windows) and in Vault34a (dark). Each was framed three ways: alone, with
+     a placed light (LIGH VaultWhite256, 00004034) 20 units above them, and after that
+     light was disabled.
+     - The placed light raised the mean brightness of both bottles' boxes by about the
+       same share: the Nuka-Cola bottle 1.45× in the store and 1.41× in the vault, the
+       Sarsaparilla bottle 1.52× and 1.33×. Their brightest 2 % rose by 1.4-1.6×.
+       Disabling the light gave back the first frame's numbers exactly. So a point light
+       changes how the bottles look, whether it is their diffuse light or the
+       reflection's.
+     - The Env Map Fade flag again made no difference that could be seen.
+     - Between the rooms, the wall behind the bottles read 127 in the store and 12.5 in
+       the vault. The bottles read 24 and 19 (Nuka-Cola) and 24 and 22 (Sarsaparilla).
+       They kept about 0.8-0.9 of their brightness in a room about ten times darker.
+     - Rough: the boxes take in some floor and background, and the frames are single
+       views, so streaks were not told apart from the glass's own colour.
+276. **Do reflections fade out between 1,500 and 1,800 units from the camera?** (P3;
+     #2841, nif.md §6.) The INI settings `fEnvMapLOD1` 1500 and `fEnvMapLOD2` 1800
+     [documented: GECK wiki "INI Settings"]. Ours: no fade by default [design, kept out of
+     #2841 because it would change window shapes too]; under
+     `NVF_PLAY_DEBUG_ENV_DISTANCE_FADE=1`, whole up to 1,500 units, none from 1,800,
+     linear between, on window shapes too [hypothesis for the curve]. In a long
+     room or outdoors at night, frame a shiny prop (e.g. a cooking pot, MSTT CookingPot01,
+     `metalpot.nif`) from 1,200, 1,500, 1,650, 1,800 and 2,000 units, with the same view
+     direction. A reflection that is whole at 1,500, about half at 1,650 and gone at
+     1,800 agrees with the switch's fade; no change agrees with the default; a sudden cut
+     says neither is right. The switch's fade goes by the distance to
+     the shape node's origin (usually the reference's), so a long shape fades as a
+     whole and a model whose parts sit under nodes of their own fades part by part.
+     *Status: open.* The running original reported 1500 and 1800 (envmap); setting both
+     to 1 in memory changed no picture at 51-1,200 units (envmap5), so either the setting
+     does not apply live or the fade does not act there; a crate at 600-1,900 units
+     showed no sheen to lose (envmap4). Use an object with a strong visible sheen, the
+     camera fixed and the object moved, at a fixed game time.
+     **Tried 2026-11-22: no fade seen, weak** [observed: jobs `oenv_reflections`,
+     `oenv2_reflections`].
+     - The setup: the player flying (`tcl`) 9,000 units above Goodsprings with
+       `fov 15`, the view fixed due north and level. A placed cooking pot (CookingPot01)
+       was moved along the view to 300, 600, 1,200, 1,500, 1,650, 1,800 and 2,000 units,
+       at its height, at 12:00 and 23:00, with the sky behind it.
+     - At noon its pixels darker than the sky read: mean 80, 78, 84, 88, 88, 91, 92;
+       95th percentile 132, 124, 130, 136, 136, 139, 140. There is no step down between
+       1,500 and 1,800; the slow rise fits the sky mixing in at its edges as it shrinks.
+     - But the pot showed no distinct moving sheen at any distance, only a matte grey
+       with a pale rim, so this does not rule a fade out. The night frames look the same
+       by eye.
+277. **Does a shape with Environment_Mapping but no cube in slot 4 reflect anything?**
+     (P3; #2841, nif.md §6.) 214 such shapes in the data (the wine bottle Wine,
+     `clutter\food\winebottle01.nif`, 238 placements; the Pimp-Boy). Ours: no reflection
+     (no default cube) [hypothesis]. Frame a wine bottle close up and strafing. A plain
+     bottle agrees with ours; moving highlights say the game supplies a cube of its own
+     (as the wiki says it does for Eye Environment Mapping).
+     *Status: partly answered.* The wine bottle's glass is near black in every view, with
+     no streak like the env-mapped bottles' [observed]; its glass texture is very dark,
+     so a weak default cube would be hard to see. A lighter bit-7 shape without a cube
+     (the Pimp-Boy's) would settle it.
+     **Tried 2026-11-22, not settled** [observed: job `oenv2_reflections`; base game +
+     xNVSE + JIP LN, save `nvfdoc`]. The Pimp-Boy (ARMO PimpBoy 0011BACB, placed with
+     `PlaceAtMe`) was framed at noon 45 units ahead, the player flying (`tcl`) 9,000
+     units above Goodsprings. An empty Sarsaparilla bottle stood beside it, and the pair
+     was moved 15 units left and right of the view between frames. Its gold body and top
+     face read bright, and its silver rings show bright and dark bands with white glints
+     in all three frames. Whether the bands move across the rings with the view, as a
+     cube's would, or are the sun's highlight, could not be told from three frames
+     [hypothesis: either]. A turntable of frames in a dim interior, where the sun's
+     highlight is gone, would separate them.
+
+## Added 2026-11-22 (the grab key on pickable plants, #3389)
+
+278. **Can the grab key pick up a White Horse Nettle or a Broc Flower?** (P3: #3389;
+     grab.md §3.) Ours [hypothesis]: no, the grab ray passes through a body on the
+     non-collidable layer, and these two plants' only body (a dynamic box of 45 kg) is
+     there. In the original, by Goodsprings (the nettles south of the town, 0016AF22 at
+     -68223, -3810), harvest one and not another, then hold Z on each; also shoot or throw
+     a grenade at one. Say whether either moves.
+     **Partly answered 2026-11-22** [observed: base game + xNVSE 6.4.9 + JIP LN, plugin
+     version 10, save `nvfdoc`, first person, the window in front; jobs
+     `o278_grab_plants` and `o278b_grab_broc`]. For each plant, the player stood 70
+     units west of it facing east. At pitches 30–82° in 4° steps the job read
+     `GetCrosshairRef`, held the grab control (`GetControl 27`: key 44, Z) for 40 game
+     loops while lifting the view 25°, read JIP `GetPlayerGrabbedRef` and the plant's
+     position, then released the key. One of each pair was first harvested with
+     `Activate player 1`. A screenshot confirmed this for the nettle: no prompt on the
+     picked one, "E) Pick White Horse Nettle" on the other.
+     - **White Horse Nettle: yes, it can be grabbed, harvested or not.** Both 0016AF22
+       (harvested) and 0016C86D (not) were named by `GetPlayerGrabbedRef` at pitches 30°
+       and 38°. While held they rose 20–26 units and shifted 2–10 sideways, and they
+       stayed displaced after release.
+       - At 34° and 42° the crosshair named the nettle but nothing was grabbed. From 46°
+         on, no grab took for either nettle.
+       - After the 30°–38° grabs, the harvested nettle was read at z 7932–7941, about
+         170 units below where it was placed, through the ground. At the 42° release it
+         read its placed position again.
+     - **Broc Flower: no grab.** Both 0016D423 (harvested) and 0016D425 (not), in cell
+       (-15, -1), were named by the crosshair at 30–70°. `GetPlayerGrabbedRef` stayed 0
+       at every aim, and neither plant moved.
+     - **Shot and explosion: neither plant moved** [observed: job `o278c_shots_blast`].
+       The console's `placeatme 179DA` after `prid` did not go off in the first two runs
+       (no blast in the screenshots, and the first run crashed at that step). A script's
+       `rR.PlaceAtMe` of the same frag grenade explosion (000179DA) did go off: there is a
+       flash three frames after it. It was placed at the unharvested nettle 0016C86D and
+       at the unharvested Broc Flower 0016D425, the player 400 units away. Each plant's
+       position (x, y, z) and heading read the same before and 3 s after, to 0.1.
+       Before that, three 9mm shots were fired at each from 150 units, aimed by script at
+       its base. A bullet mark appeared on the ground at the Broc Flower's foot, and
+       neither plant's reading changed. Whether a bullet struck the plant itself was not
+       confirmed: the crosshair read no reference at 150 units. These positions are
+       meaningful because the same reading followed the grabbed nettles above.
+
+## Added 2026-11-23 (enemies left behind in another cell, #3390)
+
+281. **How long does an enemy left in an unloaded cell stay in combat with the player?**
+     (P2: #3390; alert.md §2.) Ours [design]: it is hidden 1 s after it was last measured,
+     Lost at 15 s without detecting the player (fCombatDetectionLostTime), Normal once
+     hidden for 30 s (fCombatTargetLostRemoveTime), since nothing searches there. In the
+     original, have an interior enemy (the Broc Flower cave's rats) fight the player, read
+     its `IsInCombat`, `GetCombatTarget` and `GetCurrentAIProcedure` and the player's
+     `IsInCombat` once a second, leave by the load door and go on reading for 5 minutes,
+     sneaking now and then to see the sneak word. Say when each ends, whether the enemy
+     follows through the door, and whether it fights on at once when the player goes back
+     in after 20 s and after 2 minutes. Then the same outdoors: outrun an enemy until its
+     cell unloads.
+
+## Added 2026-11-23 (the GOODBYE topic without the Goodbye flag, #3477)
+
+283. **Does a GOODBYE line without the Goodbye flag end the conversation?** (P2; #3477,
+     dialogue.md §5.) Ours since #3477 [hypothesis]: yes, when the line is over, if
+     nothing it links to can be said (none in the data links anywhere). Talk to Keith (NPC
+     1EKeith 000F839C, reference 000F83A5, Aerotech Suite 200, cell
+     AerotechOfficeInterior02) and pick the generic Goodbye at the end of his topic list
+     (INFO 0014E019): does the dialogue menu close after the line, or does his topic list
+     come back? Note also whether the generic Goodbye is offered at all, as his only
+     flagged entry is the game of Caravan. Jerry the Punk (reference 001413BF) has the
+     other line, 0014C483; in Fallout 3, Pronto (Paradise Falls) has 000384CF.
+
+## Added 2026-11-23 (fast travel from an interior, #3434)
+
+285. **Does an interior refuse fast travel, and does CELL DATA bit 2 turn that round?**
+     (P2: #3434; fast-travel.md §2.) Ours: every interior refuses with the map's box and
+     `sNoFastTravelCell`'s text [documented: GECK wiki EnableFastTravel]; with bit 2 set
+     an interior allows travel and an exterior refuses it [hypothesis: "Invert Fast
+     Travel Behavior" on the wiki's GetCellFlag page, against the editor's "Can't Travel
+     From Here"]. No cell of the masters sets the bit, so set it by script.
+     - Needs xNVSE, JIP LN and ShowOff; a save in Goodsprings with no hostile near, the
+       player not over-encumbered. First `EnableFastTravel 1` and `ShowMap` with
+       canTravel 1 on Primm's marker (000CDF46), then `coc GSGeneralStore` (001057F1).
+     - (a) **Unflagged interior**: read `GetCellFlag` 2 and 7 of the cell (expect 0, 0)
+       and `GetPCCanFastTravel`; then open the Pip-Boy's World Map, click Primm, and take
+       a screenshot: the question, or a refusal? If a refusal, its text, whether it is a
+       box with a button or a corner message, and whether the map stays up; compare with
+       `GetGameSetting sNoFastTravelCell`. Expect 0 and that text.
+     - (b) **Flagged interior**: `SetCellFlag GSGeneralStore 2 1`, read both again and
+       click Primm again. Expect 1 and the question; 0 and the refusal mean the bit does
+       not invert. Answer No. If (b) reads as (a), leave by the door, come back with the
+       flag still set and read once more (it may be read only on entry). Clear the flag.
+     - (c) **Flagged exterior**: in Goodsprings read `GetPCCanFastTravel` (expect 1), set
+       the bit on the player's parent cell, read again, click Primm and take a
+       screenshot; clear it. Expect 0 and the same text.
+     - (d) **Fake exterior**: in GSGeneralStore with bit 2 clear, `SetCellFlag
+       GSGeneralStore 7 1` (leave and re-enter if nothing changes) and read
+       `GetPCCanFastTravel`. Ours: 1 [hypothesis]. With Dead Money loaded,
+       `coc NVDLC01stealthTest` (bit 7 in its record) reads the same with no script.
+
+## Added 2026-11-23 (unlit shapes faded by vertex alpha alone, #3443)
+
+286. **Is an unlit shape with a fading vertex alpha, no texture and no NiAlphaProperty
+     see-through?** (P3: #3443; nif.md §6 "Unlit shapes faded by vertex alpha alone".)
+     Ours [hypothesis]: yes, blended by its vertex alpha. Two places in the original:
+     - base game: a bare gurney in the Camp McCarran Concourse (`CampMCTermInt01`,
+       `gurney01.nif`, 000FBA8F at 4032, -616, 18240), from standing height beside it. Its
+       shape `Gurney01:2` is a black sheet of 144 × 64 units lying under it, alpha 0.6 to 0
+       towards the edges. Say whether the floor under the gurney shows a soft dark patch, a
+       hard-edged black rectangle or nothing.
+     - Lonesome Road: the end of the silo lift (`NVDLC04Silo2Elevator`), from -87, 3502,
+       2069 facing 167°. Ride the lift, or play `Right` on
+       `NVDLC04SiloElevatorShaft01Ref` to `06Ref` and enable
+       `NVDLC04SiloElevatorLightsEndREF`. Say whether the cone of light (350 units wide,
+       500 high, from 0, 3126, 2575 down) lets the hall behind it through, how bright it
+       is, and whether it lightens the floor under it.
+
+## Added 2026-11-23 (a thrown Lobber with gravity 0, #3441)
+
+289. **Does a thrown Nuka-grenade arc like a frag grenade?** (P2; #3441, combat-rules.md
+     "A Lobber whose gravity is 0".) Its PROJ (`NVDLC05GrenadeNukaProjectile`, GRA) is a
+     Lobber with gravity 0.0; the frag grenade's (`GrenadeFragProjectile` 000043F9) has
+     1.0. Ours [hypothesis]: a Lobber of 0 falls under the full gravity, so both arcs
+     match at the same speed. On flat open ground (the Goodsprings playground), aim level
+     and throw one of each: does the Nuka-grenade drop and land at about the frag's
+     distance, or fly straight on? Throw a plasma mine (`MinePlasmaProjectile`, also 0)
+     and a frag mine (1.0) the same way and say whether they land at the same distance.
+
+## Added 2026-11-23 (the meal on the table eating idles, #3610)
+
+290. **Where is the plate of a table eating idle?** (P3; #3610, idles.md §10 "Objects
+     hung from the accumulation root".) Ours [hypothesis, #6944]: `aogenericmeal.nif`
+     hangs from `Bip01 NonAccum` as the eating clip poses it, so the plate lies flat about
+     41 units in front of the seated actor and 92 above the floor. In Primm's NCR tent (cell PrimmTentsHayes), when Lt.
+     Hayes (PrimmHayesREF) sits at the table and plays `SitTableChairEatB` (or
+     `PrimmHayesREF.PlayIdle SitTableChairEatB` once he is seated), say whether a plate
+     of food appears on the table in front of him, and roughly where it sits relative to
+     his chest and to the table top. A student's `aostudenttestpaper.nif` hangs the same
+     way, if one is easier to find.
+
+## Added 2026-11-23 (how long the quest lines stay, #3436)
+
+291. **How long do "Quest added", "Quest completed" and "Location discovered" stay on
+     screen, and how do they come and go?** (P2; #3436, quest-messages.md §5–§6, hud.md
+     "Location discovered".) Ours [design]: each banner 4 s, an objective list 4 s and
+     1.5 s more for each objective after the first, each fading in and out over 0.25 s,
+     the name's letters coming in over 0.6 s; a player found them too fast against the
+     original (#3436). The data does not say: `hud_main_menu.xml` gives the HUD's
+     `menufade` 0.25 and no times for `QuestReminder`, and `fDefaultNoticeTextDisplayTime`
+     (0.5) is not known to apply. Record at 60 fps, from the first frame a line shows to
+     the last: (a) the first "Quest added" of a new game (Ain't That a Kick in the Head, at
+     Doc Mitchell's); (b) its
+     objective line after the banner, and a list of two or more objectives; (c) "Quest
+     completed"; (d) "Location discovered" with its name and "+10 XP" (walk into
+     Goodsprings Source from the town). For each: when the words appear, when the name
+     has fully come in (and whether it comes letter by letter or fades), when it starts
+     to go and how long the fade lasts, and the gap before the next line.
+
+## Added 2026-11-23 (HasFriendDisposition's friend level, #3615)
+
+292. **At what disposition does HasFriendDisposition turn 1, and towards whom?** (P3;
+     #3615, `crates/fnv-game/src/functions/actor.rs` `FRIEND_DISPOSITION`.) Ours
+     [hypothesis]: 1 when the actor's disposition towards the player is 70 or more. The
+     GECK wiki speaks of a "friend disposition game setting" without naming it, and no
+     GMST in FalloutNV.esm is one. In the console, select an NPC (Sunny Smiles in the
+     Prospector Saloon), `SetDisposition player 100`, then `GetDisposition player` and
+     `HasFriendDisposition`; lower it in steps (`SetDisposition player 80`, 70, 60, 50 ...)
+     and note the lowest value at which it still reads 1. Then `SetDisposition` towards
+     another actor at 100 with the player's at 0: does it read 1 (not towards the player
+     only)?
+
+## Added 2026-11-28 (the Melee Damage actor value and a placed explosion, #2130, #2131)
+
+293. **What does the Melee Damage actor value read at other Strengths?** (P3; #2130,
+     `crates/fnv-game/src/actor_values.rs` `MELEE_DAMAGE`.) The extender lab read 2.0 at
+     Strength 5 (gaps7 `crit.av.meleedamage`), where FalloutNV.esm's
+     `fAVDMeleeDamageStrengthMult` 0.5 and `fAVDMeleeDamageStrengthOffset` 0 give 2.5, as
+     ours does. In the console on the player: `player.GetAV Strength`,
+     `player.GetAV MeleeDamage`; then `player.SetAV Strength` 1, 3, 7 and 10 and read
+     MeleeDamage after each (and once with `player.ModAV Strength 1` in place of SetAV).
+     Note also the base Strength (`player.GetBaseAV Strength`) and any perk or worn item
+     that changes Strength.
+
+294. **Does a placed frag mine explosion hurt the player next to it?** (P3; #2131.) The
+     lab's `L5.ext.jip.hits` placed `MineFragExplosion` (0x0007078B) on the player with
+     PlaceAtMe and saw no hit on 2026-11-08, but two hits and 100 health on 2026-10-26
+     (jip-hit-info.md section 2). At Goodsprings, god mode off, full health: note
+     `player.GetAV Health`, run `player.PlaceAtMe 7078B 1`, wait 3 s and read Health
+     again; repeat five times, standing and crouched, and once 300 units away
+     (`player.PlaceAtMe 7078B 1 300 0`). Does the blast always hurt, never, or only
+     sometimes, and how much?
+## Added 2026-11-28 (ySI mode-1 direct targets and weapon sound level, #4803)
+
+295. **How does yUI classify direct mode-1 targets, missing IDs and missing weapon sound levels?**
+     (P2; #4803, ysi-filename.md, "Source mapping".) In a separate staging copy of
+     Fallout: New Vegas 1.4.0.525 with xNVSE 6.4.9 and yUI 1.4d (140), enable sorting
+     icons and use a small Sorting Icons JSON fixture with a distinctive fallback tag.
+     Read `ySIGetTrait "tag"` on inventory items with these high-priority rules:
+     (a) `formlist: 1` pointing at an armor record directly, with that armor and a
+     different armor as controls; (b) `formlist: 1` pointing at an unused local ID in
+     the same loaded plugin, with a real `FLST` as a control; (c) `weaponSoundLevel: 0`
+     and then `weaponSoundLevel: 2` on a test weapon without `VNAM`, with authored
+     `VNAM` 0 and 2 weapons as controls. Record the winning tag or refusal in each
+     case. Ours [hypothesis]: direct matching for (a), fallback for (b), and the 0
+     rule wins while the 2 rule falls through for (c).
+
+## Added 2026-11-25 (Red Glare and add-on scope appearance, #3225)
+
+296. **What do the Red Glare's and Old World Blues' scopes look like when aimed in the
+     original?** (P2; #3225, `docs/spec-notes/weapon-scopes.md` §3.) Ours [design]:
+     `nvdlc04redglarescope.nif`'s `SuperRedFilter:0` (flags 4163 `ZERO`/`SRC_COLOR`,
+     vertex colour R 0.73–1.00, G 0.33–0.63, B 0.24–0.41) multiplies the zoomed world
+     inside the rectangular `Scope:0` window, `Additive:5` and `TintRing:0` add on top,
+     and `Plane01:0` (`Laserscope_o.dds`) blends over it; `nvdlc03circletechscopegreen.nif`
+     (K9000) and `nvdlc03circletechscopered.nif` (FIDO) apply their `BlueEdge:0` /
+     `RedEdge:0` multiply vignette and `GreenFilter:0` / `RedFilter:0` additive tint the
+     same way. Capture a frame aimed down the Red Glare (`NVDLC04WeapRedGlare`) in daylight
+     or a lit interior (and optionally the K9000/FIDO and Gauss Rifle) and confirm the
+     window shape, red tint strength, reticle colour/opacity, and edge framing.
+     In NVForever, stand beside reflective water with clouds visible in its mirror.
+     Note the water and reflected clouds before aiming, then aim the Red Glare with
+     the water and sky in view. Verify the tint is confined to the scope overlay:
+     the water reflection itself receives zero `SuperRedFilter:0` tint and no
+     mirror-only clouds leak into the scope pass. Capture aimed and unaimed frames.
+
+## Added 2026-12-09 (owned-cell trespass, Ringo's gas station, #6692)
+
+297. **Does an owner warn and then attack a player who stands in his owned, not public
+     interior, entered through an unlocked door, and does a running quest with him change
+     that?** (P2; #6692, crime-karma.md §3.3, check 10.) The base game never owns
+     GSGasStation (0x00109038): its CELL has no XOWN in any official master, no
+     base-game script calls SetCellOwnership on it [observed: FalloutNV.esm and the nine
+     add-on masters, 2026-12-09], and the 28 original saves in the owner's Saves folder
+     that hold the cell changed carry no owner for it [observed: fnv-save `Fos::cells`,
+     change flag 3 absent]. The player report's `GSGasStation (owned by
+     GoodspringsRingoFaction)` therefore came from that player's load order
+     [hypothesis]. Ours, once a cell is owned and not public: the owner's people who see
+     the player warn (GuardTrespass) twice 5 s apart, then attack, quest or not
+     [hypothesis, check 10]. In the original, on a fresh game, `coc GSGasStation`, run
+     `SetCellOwnership GSGasStation GoodspringsRingoFaction`, then stand 30 s about 300
+     units from Ringo with weapons holstered, reading `player.IsTrespassing` and
+     `RingoRef.GetTrespassWarningLevel` every 5 s: (a) before talking to him (VMS16 not
+     started), (b) after his greeting (VMS16 at stage 10), (c) after leaving and coming
+     back in through the door. Record any GuardTrespass line, weapon draw and attack.
+     The smoke scenario `ringo-gas-station-owned` is the same set-up in NVForever.
+
+## Added 2026-12-09 (Tab at a line's own choices, #7006)
+
+298. **What does Tab do at a line's own choices when every Goodbye offered runs a
+     script?** (P2; #7006, `docs/spec-notes/dialogue.md` §5 GOODBYE,
+     `docs/design/dialogue-play.md` §2.) On a new game, at VCG01 stage 115 Doc Mitchell
+     gives the Pip-Boy and the jumpsuit (INFO 0x001057E4, then 0x001057E5 or 0x001057E6)
+     and offers VCG01DocMitchellTopic083, 084 and 085; all three lead to his farewell
+     0x001057E7, whose begin script makes his front door usable again
+     (`GSDocMitchellHouseIntDoorREF.SetDestroyed 0`). Press Tab (and, separately, the
+     Pip-Boy key) at those choices and say whether the menu stays, a choice is taken
+     (which), or the conversation ends; if it ends, whether the front door can then be
+     used. Also Tab at one of the psych test's answers (Doc's chair, VCG01 stage 80).
+     Ours [design]: Tab is refused at a line's own choices unless a Goodbye that only
+     leaves is offered; the player chooses, so the farewell's scripts run.
+
+## Added 2026-12-10 (the Pip-Boy item card's DT at low condition, #7256)
+
+299. **Does the Pip-Boy item card show a worn item's figure at its condition, or the
+     record's?** (P2; #7256, pipboy.md §4 ITEMS, combat-rules.md "What a worn item is
+     worth".) Ours: the armour card's DT is the ARMO DNAM DT whatever the condition, while
+     the heading's DT adds each worn piece at its condition (full from half condition up,
+     `1 − (0.5 − condition)` of it below), so a player at low condition saw "DT 10" on
+     Leather Armor, Reinforced (0x001264FE, DNAM DT 10) and "DT 9.6" in the heading with a
+     Ranger Helmet (DT 4) worn too [observed: player report R-ZQC9HM8F]. The weapon card is
+     the same: DAM is the WEAP base damage, DPS is at the condition
+     (`pipboy/items.rs::weapon_dps`). In the original, on any save: (a) give the player
+     Leather Armor, Reinforced (DATA health 250) and equip it, set its health with
+     `player.SetEquippedCurrentHealth 250 2` (NVSE; slot 2, the upper body), then 125, 62
+     and 1, and at each read the ITEMS card's DT and the heading's DT; (b) the armour at
+     62 carried, not worn: the card's DT; (c) a 9mm Pistol in hand at full, 75 %, 50 % and
+     10 % health (`SetEquippedCurrentHealth <points> 5`): the card's DAM and DPS. Ours
+     moves the card to the heading's figure if (a) shows the card falling below half
+     condition [hypothesis: the issue's "done when"].
+

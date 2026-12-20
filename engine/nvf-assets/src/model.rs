@@ -14,7 +14,8 @@ use crate::anim_play::{Clip, MaterialTarget, MaterialTrack, OwnCycle, Playing};
 use crate::material_anim::{MaterialSlot, RigMaterials};
 use crate::data::GameData;
 use crate::nif_material::NifMaterial;
-use crate::nif_spawn::{affine, build_mesh, is_editor_marker, shaded_model, shape_material_with, shape_props, shape_skin, to_bevy, StoreTextures, TextureSource};
+use crate::nif_spawn::{affine, is_editor_marker, shaded_model, shape_material_with, shape_props, to_bevy, AdmittedShape, NumericRejections, StoreTextures, TextureSource};
+use crate::read_pool::ReadPriority;
 use crate::texture::{worker_texture, worker_texture_exact, TextureCache, TextureSnapshot, TextureUsage, WorkerTextures};
 use bevy::asset::AssetHandleProvider;
 use bevy::image::CompressedImageFormats;
@@ -35,6 +36,7 @@ use std::sync::Arc;
 
 pub use fnv_world::alt_textures::AltTexture;
 mod attachment;
+pub mod geometry;
 pub use attachment::ModelObject;
 
 #[derive(Debug, Clone)]
@@ -67,10 +69,18 @@ pub struct PreparedShape {
     /// Its material's stored glow and alpha, for clips that drive them (a held weapon's
     /// bulbs, `material_anim`).
     pub look: crate::material_anim::Look,
+    /// The diffuse texture the shape names when it could not be loaded (as the NIF names
+    /// it), so its material has no base texture: nvforever's distant LOD logs it (#3096).
+    pub missing_diffuse: Option<String>,
+    /// The number of its block in the file, the same in every variant of the model
+    /// ([`geometry`]).
+    pub block: u32,
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct PreparedModel {
+    /// Typed extras from the source NIF, shared between prepared variants.
+    pub extra_data: Arc<crate::NifExtraData>,
     /// Source graph for `model_for_attachment`, from that same cached decode.
     /// Ordinary/streamed models leave this empty.
     pub objects: Vec<ModelObject>,
@@ -96,6 +106,8 @@ pub struct PreparedModel {
     /// drives it (docs/spec-notes/model-lights.md): where it hangs in the rig, so that the
     /// light of a LIGH reference can follow its model (nvforever `lights.rs`).
     pub light: Option<ModelLight>,
+    /// Standalone light intensity animation for a LIGH source using this model.
+    pub light_dimmer: Option<Arc<ModelLightDimmer>>,
     /// The file joins Havok bodies with constraints (a swinging trap's log and chains,
     /// a hanging lamp): its rig is built though no sequence moves it, so that the bodies
     /// can move its nodes (nvforever `swing_traps.rs`).
@@ -105,6 +117,40 @@ pub struct PreparedModel {
     /// the blast throws them. Its rig is built too, so that the bodies can move its nodes
     /// once they fall (nvforever `wrecks.rs`).
     pub loose: bool,
+}
+
+/// An active standalone NiLightDimmerController and its target's rest values.
+#[derive(Debug)]
+pub struct ModelLightDimmer {
+    values: Channel<1>,
+    cycle: OwnCycle,
+    fallback: f32,
+    diffuse: Option<[f32; 3]>,
+}
+
+impl ModelLightDimmer {
+    /// Prepare a float track with finite controller timing and a stored fallback dimmer.
+    pub fn from_track(values: Channel<1>, cycle: OwnCycle, fallback: f32, diffuse: Option<[f32; 3]>) -> Option<Self> {
+        if ![cycle.start, cycle.stop, cycle.phase, cycle.frequency, cycle.stop - cycle.start].into_iter().all(f32::is_finite)
+            || cycle.stop < cycle.start
+        {
+            return None;
+        }
+        let fallback = if fallback.is_finite() { fallback } else { 1.0 };
+        Some(Self { values, cycle, fallback, diffuse })
+    }
+
+    /// The nonnegative intensity multiplier after elapsed seconds of playback.
+    pub fn at(&self, elapsed: f32) -> f32 {
+        let t = self.cycle.time(elapsed);
+        let sample = t.is_finite().then(|| self.values.sample(t)).flatten();
+        sample.map_or(self.fallback, |v| v[0]).max(0.0)
+    }
+
+    /// The target's undimmed colour for a LIGH with a black DATA colour.
+    pub fn diffuse(&self) -> Option<[f32; 3]> {
+        self.diffuse
+    }
 }
 
 /// A light inside a model whose colour or dimmer a sequence drives. Lights are not
@@ -190,6 +236,19 @@ pub fn billboard_above(nodes: &[ModelNode], n: Option<usize>) -> Option<usize> {
         at = nodes[i].parent;
     }
     None
+}
+
+/// Whether a clip of the model scales node `name` (stored scale `stored`; `root`: the
+/// model's root) so that its drawn scale is not the reference's scale alone (#8385,
+/// `nif_spawn::Props::scale_animated`): a scale channel with keys (`keyed`, names in lower
+/// case); a pose scale (`posed`) that differs from the stored one by more than
+/// `nif_material::SOFT_SCALE_SAME`; and on the root any scale channel at all, a pose
+/// equal to the stored scale included: a reference's transform replaces the root's, and
+/// the pose then replaces that.
+fn clip_scales_node(keyed: &HashSet<String>, posed: &[(String, f32)], name: Option<&str>, stored: f32, root: bool) -> bool {
+    name.map(str::to_ascii_lowercase).is_some_and(|n| {
+        keyed.contains(&n) || posed.iter().any(|(m, v)| *m == n && (root || (v - stored).abs() > crate::nif_material::SOFT_SCALE_SAME))
+    })
 }
 
 /// Node `n`'s transform from the model's root (the root's own excluded, as in
@@ -335,6 +394,8 @@ pub struct RigShape {
     pub animated: bool,
     /// [design, #2685] Manager morphs bound by sequence name, sampled per instance.
     pub morph: Option<Arc<crate::morph::SequenceMorph>>,
+    /// As [`PreparedShape::block`].
+    pub block: u32,
 }
 
 impl RigShape {
@@ -368,7 +429,9 @@ pub struct Rig {
     pub door: Option<DoorClips>,
     /// Every named sequence that moves a node or drives a material of this file, in file
     /// order: the animation groups scripts play by name (PlayGroup, nvforever
-    /// `object_anims.rs`; docs/spec-notes/activators.md §5).
+    /// `object_anims.rs`; docs/spec-notes/activators.md §5). Sequences that drive only
+    /// the file's particle systems are among them when a script plays one (#7223,
+    /// `particle_only_groups`).
     pub groups: Vec<Clip>,
     /// What the model plays once from when it is put in the world as an effect (an
     /// explosion, an impact, a muzzle flash; `nvforever::shot_fx`): its `Idle` or
@@ -386,7 +449,7 @@ impl Rig {
     /// Whether the model has a sequence besides those played by themselves or by doors
     /// (Idle, SpecialIdle, Open, Close): one only a script plays.
     pub fn has_script_groups(&self) -> bool {
-        self.groups.iter().any(|c| !["idle", "specialidle", "open", "close"].iter().any(|n| c.name.eq_ignore_ascii_case(n)))
+        self.groups.iter().any(|c| !NOT_SCRIPT_GROUPS.iter().any(|n| c.name.eq_ignore_ascii_case(n)))
     }
 }
 
@@ -636,7 +699,7 @@ fn material_tracks_of_own(file: &NifFile, dec: &Decoded, inactive: bool) -> Vec<
                 }
             }
             // On the shape's shader property, not its material.
-            "BSRefractionStrengthController" if file.blocks.get(prop as usize).is_some_and(|p| p.type_name == "BSShaderPPLightingProperty") => MaterialTarget::Refraction,
+            "BSRefractionStrengthController" if dec.is_a(prop as usize, "BSShaderPPLightingProperty") => MaterialTarget::Refraction,
             "BSRefractionStrengthController" => continue,
             _ if !file.blocks.get(prop as usize).is_some_and(|p| p.type_name == "NiMaterialProperty") => continue,
             "NiAlphaController" => MaterialTarget::Alpha,
@@ -728,6 +791,40 @@ fn model_light(file: &NifFile, dec: &Decoded) -> Option<ModelLight> {
 
 /// `clip` when it can be played ([`Clip::check`]); a broken one is logged and dropped
 /// (once per model: prepared models are cached).
+/// The names of the groups a model's own idle and door logic plays, not a script
+/// (`Rig::has_script_groups`).
+const NOT_SCRIPT_GROUPS: [&str; 4] = ["idle", "specialidle", "open", "close"];
+
+/// Whether `seq` has a track on a particle system of the file (`systems`, their names):
+/// a `NiPSys…` controller, the emitter's birth rate and on/off or one of its speed,
+/// radius, life span or gravity [observed: #7223, `dlc04fxceilingcrashdebris.nif`'s
+/// `Forward`].
+fn drives_particles(seq: &fnv_nif::anim::Sequence, systems: &HashSet<String>) -> bool {
+    seq.tracks.iter().any(|t| t.controller_type.as_deref().is_some_and(|c| c.starts_with("NiPSys")) && t.node_name.as_ref().is_some_and(|n| systems.contains(n)))
+}
+
+/// [design, #7223] The named sequences of a model that drive its particle systems and
+/// nothing `moves` counts (no node, material, visibility, light or morph of the file),
+/// as clips: every one of them when at least one is a group only scripts play
+/// (`Forward`, not Idle, SpecialIdle, Open or Close), else none, so a model whose
+/// particle-only sequence is just its Idle keeps emitting on its own, unrigged, as before.
+fn particle_only_groups(seqs: &[fnv_nif::anim::Sequence], systems: &HashSet<String>, moves: impl Fn(&Clip) -> bool) -> Vec<Clip> {
+    let found: Vec<Clip> = seqs
+        .iter()
+        .filter(|s| s.name.as_deref().is_some_and(|n| !n.is_empty()) && drives_particles(s, systems))
+        .map(Clip::from_sequence)
+        .filter(|c| !moves(c))
+        .collect();
+    let scripted = found.iter().any(|c| !NOT_SCRIPT_GROUPS.iter().any(|n| c.name.eq_ignore_ascii_case(n)));
+    if scripted { found } else { Vec::new() }
+}
+
+/// The Idle among particle-only groups, else the SpecialIdle: what a rigged particle
+/// model plays from load, so its idle emitters keep running.
+fn particle_idle(groups: &[Clip]) -> Option<Clip> {
+    ["idle", "specialidle"].iter().find_map(|want| groups.iter().find(|c| c.name.eq_ignore_ascii_case(want)).cloned())
+}
+
 fn playable(path: &str, clip: Clip) -> Option<Clip> {
     match clip.check() {
         Ok(()) => Some(clip),
@@ -747,6 +844,31 @@ fn own_cycle(c: &Struct, flags: i64) -> OwnCycle {
         phase: c.float("phase").unwrap_or(0.0),
         cycle_type: (flags >> 1) & 3,
     }
+}
+
+/// A free float controller targeting a point or spot light
+/// [hypothesis: docs/spec-notes/model-lights.md].
+fn model_light_dimmer(file: &NifFile, dec: &Decoded) -> Option<ModelLightDimmer> {
+    let kind = |index: i32| file.blocks.get(index as usize).map(|b| b.type_name.as_str());
+    file.blocks.iter().zip(&dec.blocks).filter(|(b, _)| b.type_name == "NiLightDimmerController").find_map(|(_, block)| {
+        let controller = block.as_ref().ok()?;
+        let flags = controller.int("flags").unwrap_or(0);
+        if flags & 0x8 == 0 || flags & 0x20 != 0 {
+            return None;
+        }
+        let target = controller.block_ref("target")?;
+        if !matches!(kind(target), Some("NiPointLight" | "NiSpotLight")) {
+            return None;
+        }
+        let light = dec.get(target)?;
+        let interp = controller.block_ref("interpolator")?;
+        let ValueTrack::Float(values) = value_track(dec, interp, kind(interp)?)? else { return None };
+        let diffuse = light.floats("diffuse_color")
+            .and_then(|c| c.get(..3))
+            .and_then(|c| <[f32; 3]>::try_from(c).ok())
+            .filter(|c| c.iter().all(|v| v.is_finite()) && c.iter().any(|v| *v > 0.0));
+        ModelLightDimmer::from_track(values, own_cycle(controller, flags), light.float("dimmer").unwrap_or(1.0), diffuse)
+    })
 }
 
 /// What a node controller no sequence drives plays.
@@ -926,10 +1048,21 @@ pub struct ModelCache {
     /// Models prepared on worker threads ([`ModelCtx::models_ready`]) by cache key: the
     /// work under way, and the work done that waits for [`ModelCtx::take_fetched`].
     fetching: HashMap<String, Task<Fetched>>,
+    /// The read pool's tickets of the work in `fetching` asked for here ([`ModelCtx::fetch`]),
+    /// to move it up or give it up while it waits for a thread, each with the priority it
+    /// was last asked or raised with, so asking again with the same one locks no queue.
+    tickets: HashMap<String, (crate::read_pool::ReadTicket, ReadPriority)>,
     fetched: HashMap<String, Fetched>,
+    /// Worker completions and main-thread take-ins counted so far ([`Self::pool_completions`]).
+    pool_done: u64,
     /// The copy of the texture cache's list last sent to workers, with the cache's
     /// generation then; reused while a worker still holds it and the cache is unchanged.
     snapshot: Option<(u64, std::sync::Weak<TextureSnapshot>)>,
+    /// The meshes each cached model drew that the other variants of its file may share
+    /// ([`SharedGeometry`]): by path, then by cache key, each mesh by its [`GeometryKey`]
+    /// and asset id. No handle is held here: the handles are the cached models' own, so an
+    /// entry is no reason to keep a mesh.
+    geometry: HashMap<String, HashMap<String, DrawnGeometry>>,
 }
 
 impl ModelCache {
@@ -951,6 +1084,41 @@ impl ModelCache {
         self.fetching.len() + self.fetched.len()
     }
 
+    /// [design] Give up the models of `gone` (the cells the streamer let go of) still waiting
+    /// for a read-pool thread, unless `kept` (the cells it still reads ahead) asks for them
+    /// too: their work is dropped without running. One begun runs to its end and is taken in
+    /// as before. Another asker that still wants one (a ring cell, a distant object) asks
+    /// for it again the next time it looks and is queued anew. The number given up.
+    pub fn give_up_keyed<'k>(&mut self, gone: impl IntoIterator<Item = &'k ReadyKey>, kept: impl IntoIterator<Item = &'k ReadyKey>) -> usize {
+        if self.tickets.is_empty() {
+            return 0;
+        }
+        let kept: std::collections::HashSet<&str> = kept.into_iter().map(|k| k.key.as_str()).collect();
+        let mut n = 0;
+        for k in gone {
+            if kept.contains(k.key.as_str()) {
+                continue;
+            }
+            let Some((ticket, _)) = self.tickets.get(&k.key).copied() else { continue };
+            if ticket.cancel() {
+                // Dropping the task with its ticket given up: the job never begins.
+                self.fetching.remove(&k.key);
+                self.tickets.remove(&k.key);
+                n += 1;
+            }
+        }
+        n
+    }
+
+    /// Monotonic progress counter for worker-prepared models: [`ModelCtx::take_fetched`]
+    /// increments it both when a worker task finishes and when a fetched model is taken in
+    /// on the main thread, so a wait for the read pool sees progress while workers finish
+    /// and while the main thread drains `fetched` under a frame budget
+    /// (`nvforever::world`) [design].
+    pub fn pool_completions(&self) -> u64 {
+        self.pool_done
+    }
+
     /// Prepared models held now (remembered failures not counted).
     pub fn held(&self) -> usize {
         self.map.values().filter(|m| m.is_some()).count()
@@ -960,9 +1128,11 @@ impl ModelCache {
     /// time (`crate::release`); the number dropped.
     pub fn release(&mut self, s: &mut crate::release::ModelSweeps, hints: &mut crate::release::ImageHints, materials: &Assets<NifMaterial>, now: f64, keep: crate::release::KeepLimits) -> usize {
         use crate::release::held_beyond;
-        let entries = self.map.iter().filter_map(|(k, m)| m.as_ref().map(|m| (k.clone(), model_in_use(m))));
+        let copies = self.mesh_copies();
+        let entries = self.map.iter().filter_map(|(k, m)| m.as_ref().map(|m| (k.clone(), model_in_use(m, &copies))));
         let drop = s.models.sweep_timed(now, entries.collect::<Vec<_>>(), keep.secs, keep.max, |_| None);
         for (k, since) in &drop {
+            self.forget_geometry(k);
             if let Some(Some(m)) = self.map.remove(k) {
                 let rig = m.rig.iter().flat_map(|r| &r.shapes).map(|s| &s.material);
                 for h in m.shapes.iter().map(|s| &s.material).chain(rig) {
@@ -1019,24 +1189,192 @@ impl ModelCache {
 }
 
 /// Whether anything besides the cache holds a prepared model: its `Arc` (rigs, other
-/// caches) or a handle of its shapes or rig (spawned entities).
-fn model_in_use(m: &Arc<PreparedModel>) -> bool {
+/// caches) or a handle of its shapes or rig (spawned entities). `mesh_copies`: the copies of
+/// each mesh handle the whole cache holds ([`ModelCache::mesh_copies`]).
+///
+/// [design] A mesh is counted against the copies of every cached model, not of this one
+/// alone: variants of a file share the meshes they draw alike ([`SharedGeometry`]), and
+/// counted against its own copies only, each variant would see the others' copies as a
+/// holder and none would ever go. A mesh no other entry shares counts as before. A holder
+/// of a shared mesh cannot be told apart by variant, so every variant sharing it stays
+/// while it is drawn (they go together once nothing draws it); materials and skins are
+/// never shared and count per entry as before.
+fn model_in_use(m: &Arc<PreparedModel>, mesh_copies: &HashMap<usize, usize>) -> bool {
     if Arc::strong_count(m) > 1 {
         return true;
     }
+    let rig = m.rig.iter().flat_map(|r| &r.shapes).map(|s| &s.mesh);
+    for mesh in m.shapes.iter().map(|s| &s.mesh).chain(rig) {
+        if let Handle::Strong(a) = mesh {
+            if Arc::strong_count(a) > mesh_copies.get(&(Arc::as_ptr(a) as usize)).copied().unwrap_or(0) {
+                return true;
+            }
+        }
+    }
     let mut h = crate::release::Holders::default();
     for s in &m.shapes {
-        h.add(&s.mesh);
         h.add(&s.material);
     }
     for s in m.rig.iter().flat_map(|r| &r.shapes) {
-        h.add(&s.mesh);
         h.add(&s.material);
         if let Some((b, _)) = &s.skin {
             h.add(b);
         }
     }
     h.held_elsewhere()
+}
+
+/// [design] A drawn mesh by its shape's block and a hash of everything the GPU is given of
+/// it ([`geometry_key`]).
+pub(crate) type GeometryKey = (u32, u64);
+
+/// The shareable meshes one preparation drew, each by its key and asset id.
+type DrawnGeometry = Vec<(GeometryKey, AssetId<Mesh>)>;
+
+/// The path part of a cache key: the marks of the variants follow it (`model_key`, `|cpu`,
+/// `|swap…`, `|1stperson`, `|attachment`, `|overlay`, `|actor-idle-…`). Archive paths hold no `|`.
+fn path_of_key(key: &str) -> &str {
+    key.split_once('|').map_or(key, |(path, _)| path)
+}
+
+/// [design] Geometry shared between the variants of one file.
+///
+/// A file is cached once per variant: plain, with CPU meshes, first person, each list of
+/// alternate textures, for attachments, per external idle. Each variant used to make every
+/// mesh again, so the same vertex and index buffers went to the GPU once per variant. Now a
+/// preparation is offered the meshes the cached variants of its file drew, by
+/// [`GeometryKey`]: a mesh it makes with the same key is not put in the stores; the
+/// sibling's handle is taken instead. Materials (and skins) are always its own.
+///
+/// What may share is decided by the mesh itself, not by the kind of variant: the key hashes
+/// the finished mesh, after the material build changed it. A texture swap or the first-person
+/// form usually draws the same arrays, but not always: a swap that adds a normal map (or an
+/// authored set with one) gives the mesh tangents the base lacks, and then the hashes differ
+/// and the variant keeps a mesh of its own. Never shared: meshes whose vertices morph (their
+/// data stays in the main world and is rewritten by mesh id, `crate::morph`) and the rig's
+/// skinned copies (each with skinned bounds and bind poses of its own).
+///
+/// Only what is already cached is offered: a variant prepared while its base is still on a
+/// worker thread makes meshes of its own, as before. The file is still read and parsed for
+/// each variant (its materials need its properties); only the GPU copies are saved.
+#[derive(Default)]
+pub(crate) struct SharedGeometry {
+    /// The cached siblings' meshes this preparation may take.
+    offered: HashMap<GeometryKey, Handle<Mesh>>,
+    /// The meshes this preparation drew that a later sibling may take: made here or taken.
+    drawn: DrawnGeometry,
+}
+
+impl SharedGeometry {
+    /// The mesh for a shape's finished `mesh` (`block`: the shape's block): a cached
+    /// sibling's with the same geometry, else `mesh` put into `sink`. `shareable`: false for
+    /// a mesh that must stay this variant's own (see the type's notes).
+    fn mesh(&mut self, sink: &mut impl ModelSink, block: u32, mesh: Mesh, shareable: bool) -> Handle<Mesh> {
+        let key = if shareable { geometry_key(block, &mesh) } else { None };
+        let handle = match key.and_then(|k| self.offered.get(&k)) {
+            Some(h) => h.clone(),
+            None => sink.mesh(mesh),
+        };
+        if let Some(k) = key {
+            self.drawn.push((k, handle.id()));
+        }
+        handle
+    }
+}
+
+/// [design] The key a drawn mesh is shared by ([`SharedGeometry`]): the shape's block and a
+/// hash of the mesh's topology, asset usage, ray-tracing flag, box, every attribute (id,
+/// format and bytes, in the mesh's own attribute order) and its indices. Two meshes of a
+/// file's shape with the same key are taken to be the same: a 64 bit hash (the fixed
+/// foldhash state, the same on every thread), compared only between meshes of one shape of
+/// one file. `None` for a mesh whose data is gone (taken by the renderer) or that has
+/// skinned bounds.
+fn geometry_key(block: u32, mesh: &Mesh) -> Option<GeometryKey> {
+    use std::hash::{BuildHasher, Hash, Hasher};
+    if mesh.skinned_mesh_bounds().is_some() {
+        return None;
+    }
+    let attributes = mesh.try_attributes().ok()?;
+    let mut h = bevy::platform::hash::FixedHasher.build_hasher();
+    mesh.primitive_topology().hash(&mut h);
+    mesh.asset_usage.hash(&mut h);
+    mesh.enable_raytracing.hash(&mut h);
+    mesh.final_aabb.as_ref().map(|b| [b.min, b.max].map(|p| p.to_array().map(f32::to_bits))).hash(&mut h);
+    for (attribute, values) in attributes {
+        attribute.id.hash(&mut h);
+        attribute.format.hash(&mut h);
+        let bytes = values.get_bytes();
+        bytes.len().hash(&mut h);
+        h.write(bytes);
+    }
+    match mesh.try_indices() {
+        Ok(bevy::mesh::Indices::U16(i)) => {
+            1u8.hash(&mut h);
+            i.hash(&mut h);
+        }
+        Ok(bevy::mesh::Indices::U32(i)) => {
+            2u8.hash(&mut h);
+            i.hash(&mut h);
+        }
+        Err(_) => 0u8.hash(&mut h),
+    }
+    Some((block, h.finish()))
+}
+
+impl ModelCache {
+    /// Put a prepared model (`None`: a failure) under `key`, with the meshes it drew that
+    /// the other variants of its file may share ([`SharedGeometry::drawn`]).
+    fn put(&mut self, key: String, m: Option<Arc<PreparedModel>>, drawn: DrawnGeometry) {
+        if m.is_some() && !drawn.is_empty() {
+            self.geometry.entry(path_of_key(&key).to_string()).or_default().insert(key.clone(), drawn);
+        }
+        self.map.insert(key, m);
+    }
+
+    /// What the cached variants of the model at `path` (normalised) offer a new variant
+    /// ([`SharedGeometry`]): their shareable meshes by key, the handles their own.
+    fn shared_geometry(&self, path: &str) -> SharedGeometry {
+        let mut offered = HashMap::new();
+        for (key, drawn) in self.geometry.get(path).into_iter().flatten() {
+            let Some(Some(m)) = self.map.get(key) else { continue };
+            for (k, id) in drawn {
+                if offered.contains_key(k) {
+                    continue;
+                }
+                let rig = m.rig.iter().flat_map(|r| &r.shapes).map(|s| &s.mesh);
+                if let Some(h) = m.shapes.iter().map(|s| &s.mesh).chain(rig).find(|h| h.id() == *id) {
+                    offered.insert(*k, h.clone());
+                }
+            }
+        }
+        SharedGeometry { offered, drawn: Vec::new() }
+    }
+
+    /// Forget the shareable meshes of the entry under `key` (it is being dropped).
+    fn forget_geometry(&mut self, key: &str) {
+        let path = path_of_key(key);
+        if let Some(keys) = self.geometry.get_mut(path) {
+            keys.remove(key);
+            if keys.is_empty() {
+                self.geometry.remove(path);
+            }
+        }
+    }
+
+    /// The copies of each mesh handle the cached models hold, all entries told, by the
+    /// handle's shared pointer (as `release::Holders` tells them): for [`model_in_use`].
+    fn mesh_copies(&self) -> HashMap<usize, usize> {
+        let mut out = HashMap::new();
+        for m in self.map.values().flatten() {
+            let rig = m.rig.iter().flat_map(|r| &r.shapes).map(|s| &s.mesh);
+            for h in m.shapes.iter().map(|s| &s.mesh).chain(rig) {
+                if let Handle::Strong(a) = h {
+                    *out.entry(Arc::as_ptr(a) as usize).or_insert(0) += 1;
+                }
+            }
+        }
+        out
+    }
 }
 
 /// The asset stores [`prepare_into`] puts a model's meshes, materials and skins into.
@@ -1070,6 +1408,12 @@ impl TextureSource for Stores<'_> {
     }
     fn alpha_is_mask(&self, raw_path: &str) -> bool {
         self.textures.alpha_is_mask(raw_path)
+    }
+    fn alpha_is_opaque(&self, raw_path: &str) -> bool {
+        self.textures.alpha_is_opaque(raw_path)
+    }
+    fn solid_texels(&self, raw_path: &str) -> crate::texture::SolidTexels {
+        self.textures.solid_texels(raw_path)
     }
     fn resolve(&self, raw_path: &str) -> String {
         self.textures.resolve(raw_path)
@@ -1157,6 +1501,12 @@ impl TextureSource for Deferred {
     fn alpha_is_mask(&self, raw_path: &str) -> bool {
         self.workers.alpha_is_mask(raw_path, &self.data)
     }
+    fn alpha_is_opaque(&self, raw_path: &str) -> bool {
+        self.workers.alpha_is_opaque(raw_path, &self.data)
+    }
+    fn solid_texels(&self, raw_path: &str) -> crate::texture::SolidTexels {
+        self.workers.solid_texels(raw_path, &self.data)
+    }
     fn resolve(&self, raw_path: &str) -> String {
         crate::texture::resolved_path(raw_path, |p| self.data.vfs.exists(p))
     }
@@ -1203,13 +1553,135 @@ pub(crate) fn is_lod_model(path: &str) -> bool {
     fnv_vfs::normalize(path).starts_with("meshes\\landscape\\lod\\")
 }
 
-/// A model prepared on a worker thread, waiting for the main thread.
-type Fetched = (Result<PreparedModel, String>, DeferredAssets);
+/// A model prepared on a worker thread, waiting for the main thread, with the meshes it
+/// drew that its file's other variants may share ([`SharedGeometry`]).
+type Fetched = (Result<PreparedModel, String>, DeferredAssets, DrawnGeometry);
 
 /// The cache key of a model: its normalised path, marked for the copy that keeps CPU
 /// meshes, for the first-person copy and for a list of alternate textures (by the list's
 /// hash). The CPU mark keeps a copy without CPU meshes from answering
 /// [`ModelCtx::model_with_cpu`].
+/// A triangle's plane in the model's space: its unit normal in thousandths, turned to
+/// point to the positive side of its first non-zero axis, and its distance from the
+/// origin in sixteenths of a unit.
+type PlaneKey = [i32; 4];
+
+/// A triangle by its plane and its extent (smallest and largest corner).
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct PlaneTriangle {
+    plane: PlaneKey,
+    min: Vec3,
+    max: Vec3,
+}
+
+/// The triangles of `mesh` placed by `t` (the shape's transform below the model's root),
+/// by plane; degenerate ones are left out.
+fn plane_triangles(mesh: &Mesh, t: Affine3A) -> Vec<PlaneTriangle> {
+    let Some(VertexAttributeValues::Float32x3(p)) = mesh.attribute(Mesh::ATTRIBUTE_POSITION) else { return Vec::new() };
+    let Some(indices) = mesh.indices() else { return Vec::new() };
+    let indices: Vec<usize> = indices.iter().collect();
+    indices
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .filter(|c| c.iter().all(|&i| i < p.len()))
+        .filter_map(|c| {
+            let [a, b, d] = [0, 1, 2].map(|k| t.transform_point3(Vec3::from_array(p[c[k]])));
+            let n = (b - a).cross(d - a).try_normalize()?;
+            let first = [n.x, n.y, n.z].into_iter().find(|v| v.abs() > 1e-3).unwrap_or(1.0);
+            let n = if first < 0.0 { -n } else { n };
+            let plane = [(n.x * 1000.0).round() as i32, (n.y * 1000.0).round() as i32, (n.z * 1000.0).round() as i32, (n.dot(a) * 16.0).round() as i32];
+            Some(PlaneTriangle { plane, min: a.min(b).min(d), max: a.max(b).max(d) })
+        })
+        .collect()
+}
+
+/// Side of the cells [`CoplanarTriangles`] files triangles under (units).
+const COPLANAR_CELL: f32 = 128.0;
+
+/// The triangles of a model's shapes taken so far, by plane and by the cells of
+/// [`COPLANAR_CELL`] units their extents touch, so a triangle is compared only with those
+/// near it (a floor of thousands of triangles in one plane stays cheap). A triangle
+/// touching more than [`MAX_CELLS`] cells is kept once, by plane alone.
+#[derive(Default)]
+struct CoplanarTriangles {
+    cells: HashMap<(PlaneKey, [i32; 3]), Vec<Extent>>,
+    large: HashMap<PlaneKey, Vec<Extent>>,
+}
+
+/// A triangle's smallest and largest corner.
+type Extent = (Vec3, Vec3);
+
+/// The most cells a triangle is filed under (see [`CoplanarTriangles`]).
+const MAX_CELLS: i32 = 16;
+
+/// The cells a triangle's extent touches, or none when it touches more than
+/// [`MAX_CELLS`].
+fn coplanar_cells(min: Vec3, max: Vec3) -> Option<impl Iterator<Item = [i32; 3]>> {
+    let lo = (min / COPLANAR_CELL).floor().as_ivec3();
+    let hi = (max / COPLANAR_CELL).floor().as_ivec3();
+    let n = (hi - lo + IVec3::ONE).as_i64vec3();
+    (n.x * n.y * n.z <= MAX_CELLS as i64).then(|| (lo.x..=hi.x).flat_map(move |x| (lo.y..=hi.y).flat_map(move |y| (lo.z..=hi.z).map(move |z| [x, y, z]))))
+}
+
+/// Whether two coplanar extents overlap by more than half a unit along two axes (not
+/// only along an edge).
+fn extents_overlap(a: Extent, b: Extent) -> bool {
+    let o = a.1.min(b.1) - a.0.max(b.0);
+    o.min_element() > -0.01 && [o.x, o.y, o.z].iter().filter(|&&v| v > 0.5).count() >= 2
+}
+
+impl CoplanarTriangles {
+    /// Whether `tri` lies on a triangle taken before: the same plane and extents that
+    /// overlap ([`extents_overlap`]).
+    fn overlaps(&self, tri: &PlaneTriangle) -> bool {
+        let e = (tri.min, tri.max);
+        let hit = |list: Option<&Vec<Extent>>| list.is_some_and(|l| l.iter().any(|&x| extents_overlap(e, x)));
+        if hit(self.large.get(&tri.plane)) {
+            return true;
+        }
+        match coplanar_cells(tri.min, tri.max) {
+            Some(mut cells) => cells.any(|cell| hit(self.cells.get(&(tri.plane, cell)))),
+            // A large triangle: against every filed one of its plane.
+            None => self.cells.iter().any(|((plane, _), l)| *plane == tri.plane && l.iter().any(|&x| extents_overlap(e, x))),
+        }
+    }
+
+    fn extend(&mut self, tris: Vec<PlaneTriangle>) {
+        for t in tris {
+            match coplanar_cells(t.min, t.max) {
+                Some(cells) => {
+                    for cell in cells {
+                        self.cells.entry((t.plane, cell)).or_default().push((t.min, t.max));
+                    }
+                }
+                None => self.large.entry(t.plane).or_default().push((t.min, t.max)),
+            }
+        }
+    }
+}
+
+/// Depth bias, towards the camera, of a shape that lies on an earlier shape of its model
+/// (#5798): the decal's constant ([`crate::nif_material::DECAL_BIAS`]), a
+/// few steps of the depth buffer.
+pub const COINCIDENT_BIAS: f32 = crate::nif_material::DECAL_BIAS as f32;
+
+/// A shape that lies on an earlier shape of its model, in the same plane (The Pitt's
+/// `dlcpittmarketmidstr2way01.nif`: the torn wallpaper `:1` over the bare wall `:0`, both
+/// alpha-tested; Lonesome Road's copy cuts the two into different triangles) is drawn
+/// over it: with the same depths both pass the
+/// depth test and the one drawn last would win, a different one from frame to frame. The
+/// original draws a model's shapes in their file order, so the later one lies on top
+/// [hypothesis, #5798]. Opaque and alpha-tested shapes only: on a blended shape the
+/// material's depth bias would also move it in the draw order. Returns whether it was set.
+fn draw_over_earlier(material: &mut NifMaterial) -> bool {
+    if !matches!(material.base.alpha_mode, AlphaMode::Opaque | AlphaMode::Mask(_)) {
+        return false;
+    }
+    material.base.depth_bias += COINCIDENT_BIAS;
+    true
+}
+
 fn model_key(path: &str, keep_cpu: bool, first_person: bool, swaps: &[AltTexture]) -> String {
     let mut key = if first_person { format!("{path}|1stperson") } else { path.to_string() };
     if keep_cpu {
@@ -1222,6 +1694,28 @@ fn model_key(path: &str, keep_cpu: bool, first_person: bool, swaps: &[AltTexture
         key = format!("{key}|swap{:016x}", h.finish());
     }
     key
+}
+
+/// [design] One plain model of a list asked for again and again
+/// ([`ModelCtx::models_ready_keyed`]): its normalised path, alternate textures and cache key,
+/// made once. A cell waiting for its models asks every frame, and building the path and
+/// key anew for each of its references each time was an allocation per reference per
+/// frame. The key is the one [`ModelCtx::models_ready`] makes for the same path and list;
+/// it depends on nothing but them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReadyKey {
+    key: String,
+    path: String,
+    swaps: Vec<AltTexture>,
+}
+
+impl ReadyKey {
+    /// The key of the model at `path` drawn with `swaps` (none: the plain model).
+    pub fn new(path: &str, swaps: Vec<AltTexture>) -> Self {
+        let path = fnv_vfs::normalize(path);
+        let key = model_key(&path, false, false, &swaps);
+        Self { key, path, swaps }
+    }
 }
 
 #[derive(SystemParam)]
@@ -1266,7 +1760,12 @@ impl ModelCtx<'_> {
             let (Some(name), Some(Ok(node))) = (&o.name, dec.blocks.get(o.block)) else { continue };
             for &e in node.refs("extra_data").unwrap_or_default() {
                 if let Some(x) = dec.get(e).filter(|x| x.text("name").is_some_and(|n| n.eq_ignore_ascii_case(key))) {
-                    out.extend(x.text("string_data").map(|s| (name.clone(), s.to_string())));
+                    // Every `UPB` string of a node is kept (`actor::add_node_string`,
+                    // #5327); of another key the last, as before.
+                    match x.text("string_data") {
+                        Some(s) if key.eq_ignore_ascii_case("UPB") => crate::actor::add_node_string(&mut out, name, s),
+                        s => out.extend(s.map(|s| (name.clone(), s.to_string()))),
+                    }
                 }
             }
         }
@@ -1278,6 +1777,23 @@ impl ModelCtx<'_> {
         self.load(path, false)
     }
 
+    /// [design, #7980] A model prepared from `bytes` the caller has read itself (a code
+    /// mod's own mesh, read from its package by `nvf_play::codemod_p2a::Phase2aBridge`),
+    /// parsed and prepared as [`Self::model`] prepares a file of the game's archives.
+    /// `name` names it in the log (it is not looked up in the archives); the textures it
+    /// names are still found in the game's data. Not kept in the model cache (no path
+    /// there can read it again): the caller keeps the model it gets.
+    pub fn model_from_bytes(&mut self, name: &str, bytes: &[u8]) -> Result<PreparedModel, String> {
+        let mut share = SharedGeometry::default();
+        let mut stores = Stores {
+            textures: StoreTextures { textures: &mut self.textures, data: &self.data, images: &mut self.images, formats: self.formats.as_deref() },
+            meshes: &mut self.meshes, materials: &mut self.materials,
+            bindposes: &mut self.bindposes, morphs: &mut self.cache.morphs,
+        };
+        let asked = Asked { bytes: Some(bytes), ..default() };
+        crate::guard::guarded(|| prepare_unguarded(&mut stores, name, asked, &mut share))
+    }
+
     /// Attachment variant: capture node/property identities in the same decode as
     /// geometry. Stored in the ordinary model cache/sweeper under its own key, so
     /// ordinary world streaming does not retain an unused second scene graph.
@@ -1285,16 +1801,18 @@ impl ModelCtx<'_> {
         let path = fnv_vfs::normalize(path);
         let key = format!("{}|attachment", model_key(&path, false, false, &[]));
         if let Some(model) = self.cache.map.get(&key) { return model.clone(); }
+        let mut share = self.cache.shared_geometry(&path);
         let mut stores = Stores {
             textures: StoreTextures { textures: &mut self.textures, data: &self.data, images: &mut self.images, formats: self.formats.as_deref() },
             meshes: &mut self.meshes, materials: &mut self.materials,
             bindposes: &mut self.bindposes, morphs: &mut self.cache.morphs,
         };
-        let model = match crate::guard::guarded(|| prepare_unguarded(&mut stores, &path, false, false, &[], true, None)) {
+        let asked = Asked { attachments: true, ..default() };
+        let model = match crate::guard::guarded(|| prepare_unguarded(&mut stores, &path, asked, &mut share)) {
             Ok(model) => Some(Arc::new(model)),
             Err(error) => { crate::guard::failed(&mut self.cache.failures, "model", format!("{key}: {error}")); None }
         };
-        self.cache.map.insert(key, model.clone());
+        self.cache.put(key, model.clone(), share.drawn);
         model
     }
 
@@ -1318,7 +1836,7 @@ impl ModelCtx<'_> {
             return Some(self.take_in(key, f));
         }
         if !self.cache.fetching.contains_key(&key) {
-            self.fetch(key, path, true, Vec::new(), &mut None);
+            self.fetch(key, path, true, Vec::new(), &mut None, ReadPriority::default());
         }
         None
     }
@@ -1330,32 +1848,41 @@ impl ModelCtx<'_> {
         let key = model_key(&path, true, false, &[]);
         let c = &self.cache;
         if !(c.map.contains_key(&key) || c.fetched.contains_key(&key) || c.fetching.contains_key(&key)) {
-            self.fetch(key, path, true, Vec::new(), &mut None);
+            self.fetch(key, path, true, Vec::new(), &mut None, ReadPriority::default());
         }
     }
 
     /// Like [`Self::model`], drawn with the first-person form of each texture that has
     /// one (`crate::texture::first_person_texture`): the weapon in the arms rig's hands.
     pub fn model_first_person(&mut self, path: &str) -> Option<Arc<PreparedModel>> {
-        self.load_as(path, false, true, &[])
+        self.load_as(path, Asked { first_person: true, ..default() })
     }
 
     /// Like [`Self::model`] (or [`Self::model_first_person`]), with a record's alternate
     /// textures on the shapes they name (`fnv_world::alt_textures`; texture-swaps.md):
     /// a copy of the model of its own, cached by the list. No list: the plain model.
     pub fn model_swapped(&mut self, path: &str, first_person: bool, swaps: &[AltTexture]) -> Option<Arc<PreparedModel>> {
-        self.load_as(path, false, first_person, swaps)
+        self.load_as(path, Asked { first_person, swaps, ..default() })
     }
 
     fn load(&mut self, path: &str, keep_cpu: bool) -> Option<Arc<PreparedModel>> {
-        self.load_as(path, keep_cpu, false, &[])
+        self.load_as(path, Asked { keep_cpu, ..default() })
     }
 
-    fn load_as(&mut self, path: &str, keep_cpu: bool, first_person: bool, swaps: &[AltTexture]) -> Option<Arc<PreparedModel>> {
+    /// [design] Close-up overlays have their own near camera, far from the player
+    /// camera that drives streaming. Pin their textures at the configured floor.
+    pub fn model_pinned(&mut self, path: &str) -> Option<Arc<PreparedModel>> {
+        self.load_as(path, Asked { overlay: true, ..default() })
+    }
+
+    /// Like [`Self::model_pinned`], retaining CPU meshes for the monitor screen.
+    pub fn model_with_cpu_pinned(&mut self, path: &str) -> Option<Arc<PreparedModel>> {
+        self.load_as(path, Asked { overlay: true, keep_cpu: true, ..default() })
+    }
+
+    fn load_as(&mut self, path: &str, asked: Asked<'_>) -> Option<Arc<PreparedModel>> {
         let path = fnv_vfs::normalize(path);
-        // The first-person copy is kept apart from the model's own, and so is each
-        // retextured copy (by its list's hash).
-        let key = model_key(&path, keep_cpu, first_person, swaps);
+        let key = asked.cache_key(&path);
         if let Some(m) = self.cache.map.get(&key) {
             return m.clone();
         }
@@ -1365,15 +1892,23 @@ impl ModelCtx<'_> {
         if let Some(f) = self.cache.fetched.remove(&key) {
             return self.take_in(key, f);
         }
-        let m = match self.prepare(&path, keep_cpu, first_person, swaps) {
+        // One still waiting for a read-pool thread is given up: a worker would only build it
+        // again (begun, it runs to its end and is dropped when it comes in).
+        if let Some(&(ticket, _)) = self.cache.tickets.get(&key) {
+            if ticket.cancel() {
+                self.cache.fetching.remove(&key);
+                self.cache.tickets.remove(&key);
+            }
+        }
+        let mut share = self.cache.shared_geometry(&path);
+        let m = match self.prepare(&path, asked, &mut share) {
             Ok(m) => Some(Arc::new(m)),
             Err(e) => {
                 crate::guard::failed(&mut self.cache.failures, "model", format!("{key}: {e}"));
                 None
             }
         };
-        self.cache.map.insert(key, m.clone());
-        m
+        self.cache_prepared(key, m, share.drawn)
     }
 
     /// Whether every model of `wanted` (path, alternate textures) is prepared (or known
@@ -1394,15 +1929,68 @@ impl ModelCtx<'_> {
             if self.cache.fetching.contains_key(&key) || self.cache.fetched.contains_key(&key) {
                 continue;
             }
-            self.fetch(key, path, false, swaps.to_vec(), &mut shared);
+            self.fetch(key, path, false, swaps.to_vec(), &mut shared, ReadPriority::default());
         }
         ready
     }
 
+    /// [`Self::models_ready`] for keys made ahead ([`ReadyKey`]): the same answer and the
+    /// same requests in the same order, with nothing built for a model already prepared
+    /// or under way.
+    pub fn models_ready_keyed<'k>(&mut self, wanted: impl IntoIterator<Item = &'k ReadyKey>) -> bool {
+        self.ready_keyed(wanted, None)
+    }
+
+    /// [`Self::models_ready_keyed`] asked with `priority` (the streamer's, by how soon the
+    /// cell is needed): new requests take their turn on the read pool by it, and one still
+    /// waiting for a thread is moved up to it if it comes first.
+    pub fn models_ready_keyed_at<'k>(&mut self, wanted: impl IntoIterator<Item = &'k ReadyKey>, priority: ReadPriority) -> bool {
+        self.ready_keyed(wanted, Some(priority))
+    }
+
+    fn ready_keyed<'k>(&mut self, wanted: impl IntoIterator<Item = &'k ReadyKey>, priority: Option<ReadPriority>) -> bool {
+        let mut ready = true;
+        let mut shared = None;
+        for k in wanted {
+            if self.cache.map.contains_key(&k.key) {
+                continue;
+            }
+            ready = false;
+            if self.cache.fetching.contains_key(&k.key) {
+                // Only a priority before the last one asked goes to the queue: a cell waited
+                // on asks every frame.
+                if let Some((p, (ticket, last))) = priority.zip(self.cache.tickets.get_mut(&k.key)) {
+                    if p.before(*last) {
+                        ticket.raise(p);
+                        *last = p;
+                    }
+                }
+                continue;
+            }
+            if self.cache.fetched.contains_key(&k.key) {
+                continue;
+            }
+            self.fetch(k.key.clone(), k.path.clone(), false, k.swaps.clone(), &mut shared, priority.unwrap_or_default());
+        }
+        ready
+    }
+
+    /// Keep a covered interior's prepared models alive until its final spawn slice.
+    pub fn reserve_models(&mut self, pending: &mut Vec<ReadyKey>, reserved: &mut Vec<Arc<PreparedModel>>) -> bool {
+        self.models_ready_keyed_at(pending.iter(), ReadPriority::NOW);
+        pending.retain(|k| {
+            let Some(model) = self.cache.map.get(&k.key) else { return true };
+            reserved.extend(model.iter().cloned());
+            false
+        });
+        pending.is_empty()
+    }
+
     /// Prepare the model at `path` (normalised) on a worker thread under `key`, taken in
     /// by [`Self::take_fetched`]. `shared`: the texture list and handle providers, made
-    /// on the first call and reused for the rest of a batch.
-    fn fetch(&mut self, key: String, path: String, keep_cpu: bool, swaps: Vec<AltTexture>, shared: &mut Option<(Arc<TextureSnapshot>, Providers)>) {
+    /// on the first call and reused for the rest of a batch. `priority`: its turn on the read
+    /// pool (`crate::read_pool`).
+    fn fetch(&mut self, key: String, path: String, keep_cpu: bool, swaps: Vec<AltTexture>, shared: &mut Option<(Arc<TextureSnapshot>, Providers)>, priority: ReadPriority) {
         if shared.is_none() {
             let providers = Providers {
                 meshes: self.meshes.get_handle_provider(),
@@ -1414,11 +2002,25 @@ impl ModelCtx<'_> {
         }
         let (cached, providers) = shared.clone().expect("made above");
         let mut sink = self.deferred_with(cached, providers);
-        let task = crate::read_pool::read_pool().spawn(async move {
-            let m = prepare_into(&mut sink, &path, keep_cpu, false, &swaps);
-            (m, sink.out)
+        // The meshes of the variants already cached; a variant still under way offers none
+        // (`SharedGeometry`).
+        let mut share = self.cache.shared_geometry(&path);
+        let asked = std::time::Instant::now();
+        let (task, ticket) = crate::read_pool::spawn_at(priority, async move {
+            let m = prepare_into(&mut sink, &path, Asked { keep_cpu, swaps: &swaps, ..default() }, &mut share);
+            crate::read_pool::record_ready(asked);
+            (m, sink.out, share.drawn)
         });
+        self.cache.tickets.insert(key.clone(), (ticket, priority));
         self.cache.fetching.insert(key, task);
+    }
+
+    /// A [`crate::TextureWarmer`] for a read-pool task: decodes textures into the worker
+    /// list the main thread's loads take from, skipping those the cache holds now.
+    pub fn texture_warmer(&mut self) -> crate::TextureWarmer {
+        let cached = self.texture_snapshot();
+        let bc = self.formats.as_deref().is_none_or(|f| f.0.contains(CompressedImageFormats::BC));
+        crate::TextureWarmer::new((*self.data).clone(), cached, self.textures.workers.clone(), self.images.get_handle_provider(), bc)
     }
 
     fn deferred_with(&self, cached: Arc<TextureSnapshot>, providers: Providers) -> Deferred {
@@ -1499,13 +2101,17 @@ impl ModelCtx<'_> {
     pub fn take_fetched(&mut self, now: f64, budget: Option<std::time::Duration>) -> usize {
         let t0 = std::time::Instant::now();
         let cache = &mut *self.cache;
+        let mut done = 0;
         cache.fetching.retain(|key, task| match check_ready(task) {
             Some(f) => {
+                cache.tickets.remove(key);
                 cache.fetched.insert(key.clone(), f);
+                done += 1;
                 false
             }
             None => true,
         });
+        cache.pool_done += done;
         // After the work done is collected: its textures are all in the shared list.
         self.textures.take_workers(&mut self.images, now);
         let mut n = 0;
@@ -1518,12 +2124,13 @@ impl ModelCtx<'_> {
             self.take_in(key, f);
             n += 1;
         }
+        self.cache.pool_done += n as u64;
         n
     }
 
     /// Put one model prepared on a worker thread into the stores and the cache (unless
     /// it was prepared here meanwhile).
-    fn take_in(&mut self, key: String, (m, out): Fetched) -> Option<Arc<PreparedModel>> {
+    fn take_in(&mut self, key: String, (m, out, drawn): Fetched) -> Option<Arc<PreparedModel>> {
         if let Some(m) = self.cache.map.get(&key) {
             return m.clone();
         }
@@ -1535,7 +2142,18 @@ impl ModelCtx<'_> {
                 None
             }
         };
-        self.cache.map.insert(key, m.clone());
+        self.cache_prepared(key, m, drawn)
+    }
+
+    fn cache_prepared(&mut self, key: String, m: Option<Arc<PreparedModel>>, drawn: DrawnGeometry) -> Option<Arc<PreparedModel>> {
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        if let Some(model) = m.as_ref().filter(|_| crate::texture::terrain_bc1_prototype()) {
+            // Only the final shape materials count, after swaps and authored replacements.
+            let normals = model.shapes.iter().filter_map(|s| self.materials.get(&s.material))
+                .filter_map(|m| m.base.normal_map_texture.as_ref()).map(Handle::id);
+            self.textures.record_mesh_normals(normals);
+        }
+        self.cache.put(key, m.clone(), drawn);
         m
     }
 
@@ -1547,18 +2165,20 @@ impl ModelCtx<'_> {
         if let Some(model) = self.cache.map.get(&key) {
             return model.clone();
         }
+        let mut share = self.cache.shared_geometry(&path);
         let mut stores = Stores {
             textures: StoreTextures { textures: &mut self.textures, data: &self.data, images: &mut self.images, formats: self.formats.as_deref() },
             meshes: &mut self.meshes, materials: &mut self.materials,
             bindposes: &mut self.bindposes, morphs: &mut self.cache.morphs,
         };
-        let model = crate::guard::guarded(|| prepare_unguarded(&mut stores, &path, false, false, &[], false, Some(clip)))
+        let asked = Asked { external: Some(clip), ..default() };
+        let model = crate::guard::guarded(|| prepare_unguarded(&mut stores, &path, asked, &mut share))
             .map(Arc::new).map_err(|e| warn!("anim object: {path}: {e}")).ok();
-        self.cache.map.insert(key, model.clone());
+        self.cache.put(key, model.clone(), share.drawn);
         model
     }
 
-    fn prepare(&mut self, path: &str, keep_cpu: bool, first_person: bool, swaps: &[AltTexture]) -> Result<PreparedModel, String> {
+    fn prepare(&mut self, path: &str, asked: Asked<'_>, share: &mut SharedGeometry) -> Result<PreparedModel, String> {
         let mut stores = Stores {
             textures: StoreTextures { textures: &mut self.textures, data: &self.data, images: &mut self.images, formats: self.formats.as_deref() },
             meshes: &mut self.meshes,
@@ -1566,35 +2186,100 @@ impl ModelCtx<'_> {
             bindposes: &mut self.bindposes,
             morphs: &mut self.cache.morphs,
         };
-        prepare_into(&mut stores, path, keep_cpu, first_person, swaps)
+        prepare_into(&mut stores, path, asked, share)
     }
 }
 
 /// Prepare the model at `path` (normalised) into `sink`'s asset stores: on the main
-/// thread ([`Stores`]) or on a worker thread ([`Deferred`]).
+/// thread ([`Stores`]) or on a worker thread ([`Deferred`]), taking the meshes `share`
+/// offers where they are the same ([`SharedGeometry`]).
 /// A panic while preparing is that model's failure, not the game's (guard.rs).
-fn prepare_into(sink: &mut impl ModelSink, path: &str, keep_cpu: bool, first_person: bool, swaps: &[AltTexture]) -> Result<PreparedModel, String> {
-    crate::guard::guarded(|| prepare_unguarded(sink, path, keep_cpu, first_person, swaps, false, None))
+fn prepare_into(sink: &mut impl ModelSink, path: &str, asked: Asked<'_>, share: &mut SharedGeometry) -> Result<PreparedModel, String> {
+    crate::guard::guarded(|| prepare_unguarded(sink, path, asked, share))
 }
 
-fn prepare_unguarded(sink: &mut impl ModelSink, path: &str, keep_cpu: bool, first_person: bool, swaps: &[AltTexture], attachments: bool, external: Option<&Clip>) -> Result<PreparedModel, String> {
+/// Which variant of a model [`prepare_unguarded`] makes: the marks of its cache key
+/// (`model_key`), with the attachment copy's scene graph and an external idle's clip.
+#[derive(Clone, Copy, Default)]
+struct Asked<'a> {
+    /// Keep a CPU copy of every shape's mesh ([`PreparedShape::cpu`]).
+    keep_cpu: bool,
+    /// The first-person form of the textures.
+    first_person: bool,
+    overlay: bool,
+    /// A record's alternate textures.
+    swaps: &'a [AltTexture],
+    /// Capture the scene graph for [`ModelCtx::model_for_attachment`].
+    attachments: bool,
+    /// An external idle's clip ([`ModelCtx::model_for_idle`]).
+    external: Option<&'a Clip>,
+    /// The file's bytes, read by the caller instead of from the archives
+    /// ([`ModelCtx::model_from_bytes`]).
+    bytes: Option<&'a [u8]>,
+}
+
+impl Asked<'_> {
+    fn cache_key(self, path: &str) -> String {
+        let mut key = model_key(path, self.keep_cpu, self.first_person, self.swaps);
+        // A world cache hit would bypass the texture requests that pin shared
+        // images and queue already-low ones for restoration in stream_census.
+        if self.overlay { key.push_str("|overlay"); }
+        key
+    }
+
+    fn texture_scope(self) -> crate::texture::StreamScope {
+        crate::texture::stream_scope(!self.first_person && !self.overlay)
+    }
+}
+
+fn prepare_unguarded(sink: &mut impl ModelSink, path: &str, asked: Asked<'_>, share: &mut SharedGeometry) -> Result<PreparedModel, String> {
+    let Asked { keep_cpu, first_person, swaps, attachments, external, bytes: given, .. } = asked;
+    let _streams = asked.texture_scope();
+
     let game = sink.data().clone();
-    let bytes = game.read(path).ok_or("not in any archive")?;
+    // Where this file's time goes, for the exit's summary (#3149).
+    let mut timed = crate::load_times::Timed::start(&crate::load_times::DRAWN);
+    let read;
+    let bytes: &[u8] = match given {
+        Some(b) => b,
+        None => {
+            read = game.read(path).ok_or_else(|| {
+                crate::data::note_absent(&game, path);
+                "not in any archive"
+            })?;
+            &read
+        }
+    };
+    timed.read();
     let schema = game.schema.clone();
-    let file = NifFile::parse(&bytes, Some(&schema)).map_err(|e| e.to_string())?;
+    let file = NifFile::parse(bytes, Some(&schema)).map_err(|e| e.to_string())?;
+    timed.parsed();
     if file.size_table_ignored {
         // Its size table is wrong; the blocks were split by decoding them (#3198).
         bevy::log::info!("model: {path}: its block-size table does not fit its blocks; read block by block");
     }
-    let dec = Decoded::new(&file, &bytes, &schema);
+    let dec = Decoded::new(&file, bytes, &schema);
+    timed.decoded();
+    // Which textures this mesh names, by its archive (#6069: the reports' missing textures).
+    crate::texture_namers::note_mesh(&game, path, &file, &dec);
     let objects = scene_objects(&file, &dec);
     let by_block: HashMap<usize, &SceneObject> = objects.iter().map(|o| (o.block, o)).collect();
+    // A mesh a particle emitter starts its particles on is not drawn (#8787).
+    let emitter_meshes = crate::particles::emitter_mesh_blocks(&dec);
+    let shown_emitters = emitter_meshes.iter().filter(|&&b| dec.blocks.get(b).and_then(|s| s.as_ref().ok()).and_then(|s| s.int("flags")).unwrap_or(0) & 1 == 0).count();
+    if shown_emitters > 0 {
+        bevy::log::info!("model: {path}: {shown_emitters} particle emitter mesh(es) without the hidden flag not drawn");
+    }
     let hidden_self = |b: usize| {
         dec.blocks[b].as_ref().ok().and_then(|s| s.int("flags")).unwrap_or(0) & 1 != 0
             || is_editor_marker(by_block.get(&b).and_then(|o| o.name.as_deref()))
+            || emitter_meshes.contains(&b)
     };
 
-    let mut out = PreparedModel::default();
+    let mut out = PreparedModel {
+        extra_data: Arc::new(crate::NifExtraData::from_decoded(&file, &dec)),
+        ..default()
+    };
     let mut shape_objects = HashMap::new();
     let (mut nodes, node_index) = model_nodes(&objects);
     for (block, i) in &node_index {
@@ -1610,6 +2295,7 @@ fn prepare_unguarded(sink: &mut impl ModelSink, path: &str, keep_cpu: bool, firs
             nodes[*i].damage_stages = Some(field("min").zip(field("max")).unwrap_or((1, i32::MAX)));
         }
     }
+    out.light_dimmer = model_light_dimmer(&file, &dec).map(Arc::new);
     out.nodes = nodes;
     out.particles = file.blocks.iter().any(|b| matches!(b.type_name.as_str(), "NiParticleSystem" | "BSStripParticleSystem"));
     let root = objects.iter().find(|o| o.parent.is_none()).map(|r| r.block);
@@ -1640,6 +2326,24 @@ fn prepare_unguarded(sink: &mut impl ModelSink, path: &str, keep_cpu: bool, firs
     // controllers no sequence drives.
     let special = || seqs.iter().filter(|s| s.name.as_deref().is_some_and(|n| n.to_ascii_lowercase().starts_with("specialidle"))).map(Clip::from_sequence).find(&moves);
     let effect = effect_clip(&file, &dec, idle.clone().or_else(special)).filter(moves);
+    // [design, #7223] Sequences that drive only the file's particle systems, kept when a
+    // script plays one of them (Point Lookout's collapse dust, `Forward`): the reference
+    // is rigged so `PlayGroup` finds them, and its emitters follow the one playing
+    // (particles.md §6.7). Its Idle or SpecialIdle of that kind plays from load.
+    let systems: HashSet<String> = file
+        .blocks
+        .iter()
+        .zip(&dec.blocks)
+        .filter(|(b, _)| matches!(b.type_name.as_str(), "NiParticleSystem" | "BSStripParticleSystem"))
+        .filter_map(|(_, d)| d.as_ref().ok().and_then(|s| s.text("name")).map(str::to_string))
+        .collect();
+    let particle_groups = particle_only_groups(&seqs, &systems, moves);
+    if !particle_groups.is_empty() {
+        info!("{path}: sequence(s) [{}] drive only its particle systems: rigged so scripts play them", particle_groups.iter().map(|c| c.name.as_str()).collect::<Vec<_>>().join(", "));
+        if idle.is_none() {
+            idle = particle_idle(&particle_groups);
+        }
+    }
     // Controllers that run by themselves (scrolling smoke and dust textures) play
     // with the idle clip, each on its own cycle; a model without one gets a clip of
     // its own for them.
@@ -1681,6 +2385,7 @@ fn prepare_unguarded(sink: &mut impl ModelSink, path: &str, keep_cpu: bool, firs
     let mut door = named("open").zip(named("close")).and_then(|(open, close)| Some(DoorClips { open: playable(path, open)?, close: playable(path, close)? }));
     // Every named sequence that animates this file (scripts' PlayGroup).
     let mut groups: Vec<Clip> = seqs.iter().filter(|s| s.name.is_some()).map(Clip::from_sequence).filter(&moves).filter_map(|c| playable(path, c)).collect();
+    groups.extend(particle_groups.into_iter().filter_map(|c| playable(path, c)));
     // [design, #2685] Prepare external idle targets before choosing material features
     // and rig nodes, including models whose own controllers only blend KF values.
     if let Some(clip) = external {
@@ -1743,6 +2448,26 @@ fn prepare_unguarded(sink: &mut impl ModelSink, path: &str, keep_cpu: bool, firs
         .chain(effect.iter())
         .flat_map(|c| c.visibility.iter().map(|(n, ..)| n.clone()).chain(c.free_visibility.iter().map(|(n, ..)| n.clone())))
         .collect();
+    // Nodes a clip of the rig scales (#8385), by name in lower case: a scale channel that
+    // moves (keys, a spline, a path), and the pose scales of the others (`Static`)
+    // ([`clip_scales_node`]). A soft shape at or below such a node keeps its model-size
+    // fade distance (`Props::scale_animated`). Only the model's own clips and free-running
+    // controllers are seen: an animation from a separate file played on the model, or a
+    // script's node scale, acts like a reference's scale.
+    let mut scale_keyed: HashSet<String> = HashSet::new();
+    let mut scale_posed: Vec<(String, f32)> = Vec::new();
+    for c in idle.iter().chain(door.iter().flat_map(|d| [&d.open, &d.close])).chain(groups.iter()).chain(effect.iter()) {
+        for (n, track) in c.tracks.iter().map(|(n, t)| (n, t)).chain(c.free.iter().map(|(n, t, _)| (n, t))) {
+            match &track.scale {
+                Channel::Static(None) => {}
+                Channel::Static(Some([v])) => scale_posed.push((n.to_ascii_lowercase(), *v)),
+                _ => {
+                    scale_keyed.insert(n.to_ascii_lowercase());
+                }
+            }
+        }
+    }
+    let scale_animated = |x: &SceneObject| clip_scales_node(&scale_keyed, &scale_posed, x.name.as_deref(), x.transform.scale, x.parent.is_none());
     // The light a clip of the rig drives.
     out.light = first_light.filter(|l| idle.iter().chain(groups.iter()).any(|c| c.lights.iter().any(|t| t.light == l.name)));
     // Rig nodes: the root first, then every object reachable from it.
@@ -1809,10 +2534,18 @@ fn prepare_unguarded(sink: &mut impl ModelSink, path: &str, keep_cpu: bool, firs
     // Shapes without any property beside shaded ones: editor geometry (`Props::is_helper`).
     let shaded = shaded_model(&file, &dec);
     let mut editor_shapes: Vec<String> = Vec::new();
+    let mut rejected = NumericRejections::default();
     // Shapes drawn with a window environment map, and how (nif.md §6 "Window glass and
     // environment maps").
     let mut env_shapes: Vec<String> = Vec::new();
     let mut env_how = String::new();
+    // Shapes without the window flag drawn with an environment map, each with how
+    // (nif.md §6 "Environment maps on other shapes").
+    let mut other_env: Vec<String> = Vec::new();
+    // The triangles of the shapes taken so far, by plane (`plane_triangles`), and the
+    // shapes drawn over an earlier one they lie on (#5798).
+    let mut earlier_triangles = CoplanarTriangles::default();
+    let mut drawn_over: Vec<String> = Vec::new();
     for o in objects.iter().filter(|o| !o.is_node) {
         // Walk to the root: accumulate the transform below the root's own and look
         // for hidden ancestors.
@@ -1823,6 +2556,12 @@ fn prepare_unguarded(sink: &mut impl ModelSink, path: &str, keep_cpu: bool, firs
         let mut hidden = hidden_self(o.block);
         let mut for_good = hidden && !shown_by_track(o.block);
         let mut ancestors = Vec::new();
+        // Under a billboard node (`ModelNode::billboard`, below the root as `billboard_above`
+        // asks; the flag holds on paths that never turn the node, a ragdoll pose, LOD, an
+        // attachment), and whether a clip scales the shape or a node above it, the root
+        // included (#8385, `nif_spawn::billboard_glow_card`).
+        let mut billboard = false;
+        let mut scaled = scale_animated(o);
         let mut cur = o.parent;
         let mut depth = 0;
         while let Some(p) = cur {
@@ -1830,7 +2569,9 @@ fn prepare_unguarded(sink: &mut impl ModelSink, path: &str, keep_cpu: bool, firs
             if po.parent.is_some() {
                 t = affine(&po.transform) * t;
                 ancestors.extend(po.name.clone());
+                billboard |= node_index.get(&p).is_some_and(|&i| out.nodes[i].billboard.is_some());
             }
+            scaled |= scale_animated(po);
             hidden |= hidden_self(p);
             for_good |= hidden_self(p) && !shown_by_track(p);
             cur = po.parent;
@@ -1849,8 +2590,11 @@ fn prepare_unguarded(sink: &mut impl ModelSink, path: &str, keep_cpu: bool, firs
         // Object LOD (the landscape's LOD chunks and blocks, nvforever lod.rs) takes no
         // authored set (#2981): its atlases are not the textures a pack's sets name.
         props.no_authored = is_lod_model(path);
-        props.animated_emissive = emissive_shapes.contains(&shape_name);
+        props.animated_emissive = emissive_shapes.contains(&shape_name)
+            || crate::nif_spawn::material_emissive_controlled(&file, &dec, o.block);
         props.animated_alpha = alpha_shapes.contains(&shape_name);
+        props.billboard = billboard;
+        props.scale_animated = scaled;
         if props.is_helper(shaded) {
             if props.is_bare() {
                 editor_shapes.push(shape_name);
@@ -1866,7 +2610,10 @@ fn prepare_unguarded(sink: &mut impl ModelSink, path: &str, keep_cpu: bool, firs
             first_textures += props.use_first_person_textures(|p| game.vfs.exists(p));
             first_worn += props.first_person_texture_count();
         }
-        let Some((mut mesh, tris, stored)) = build_mesh(data) else { continue };
+        let Some(AdmittedShape { mut mesh, triangles: tris, skin, stored }) = rejected.admit(o.block, &dec, shape, data) else { continue };
+        // A skinned shape is moved by its joints, which the shader's instance transform does
+        // not show: it keeps its model-size fade distance (#8385).
+        props.skinned = skin.is_some();
         let managed_morph = managed_morphs.get(&o.block).filter(|m| m.num_vertices() == mesh.count_vertices()).cloned();
         if managed_morph.is_some() {
             // [design, #2685] Keep the source available for private rig mesh copies.
@@ -1886,11 +2633,40 @@ fn prepare_unguarded(sink: &mut impl ModelSink, path: &str, keep_cpu: bool, firs
             })
         });
         // The normal map's tangents: those the file stores (crate::tangents).
-        let (material, _missing) = shape_material_with(&props, &mut mesh, sink, crate::tangents::Tangents::Stored(&stored));
-        if material.extension.env.x > 0.0 {
+        let (mut material, missing_diffuse) = shape_material_with(&props, &mut mesh, sink, crate::tangents::Tangents::Stored(&stored, crate::tangents::Shapes::Models));
+        // A billboard glow card's scale in its model (from below the root, which a placed
+        // reference replaces): its fade then follows the reference's scale (#8385,
+        // `nif_material::placed_soft_distance`). Only where a side is stored, so every other
+        // shape's material is what it was before #8385.
+        if material.extension.soft.y > 0.0 {
+            material.extension.soft.z = crate::nif_material::largest_axis_scale(&t);
+        }
+        if !rejected.accept_mesh(o.block, &mesh) {
+            continue;
+        }
+        // Not on object LOD, which nvforever's lod.rs pushes back with a bias of its own
+        // (and whose large blocks would only cost time here).
+        if !props.no_authored {
+            let planar = plane_triangles(&mesh, t);
+            let repeated = planar.iter().filter(|tri| earlier_triangles.overlaps(tri)).count();
+            if repeated > 0 && draw_over_earlier(&mut material) {
+                drawn_over.push(format!("{shape_name} ({repeated} triangles)"));
+            }
+            earlier_triangles.extend(planar);
+        }
+        if material.extension.env.x > 0.0 && material.extension.env_how.z > 0.5 {
             let over = if matches!(material.base.alpha_mode, AlphaMode::Premultiplied) { "over the blend" } else { "added" };
-            env_how = format!("{}, scale {:.2}, {over}", props.textures.get(4).map_or("-", String::as_str), material.extension.env.x);
+            // Glass (blended) is unscaled by default, #2462's line; a window shape drawn
+            // opaque is scaled by the scene light (env_map.rs `EnvAids::light_for`, #6255).
+            let light = match material.extension.env_how.y {
+                y if y > 1.5 => ", by scene light",
+                y if y > 0.5 => ", by received light",
+                _ => "",
+            };
+            env_how = format!("{}, scale {:.2}, {over}{light}", props.textures.get(4).map_or("-", String::as_str), material.extension.env.x);
             env_shapes.push(shape_name.clone());
+        } else if material.extension.env.x > 0.0 {
+            other_env.push(format!("{shape_name} ({})", crate::env_map::describe(props.textures.get(4).map_or("-", String::as_str), &material)));
         }
         if let Some(VertexAttributeValues::Float32x3(p)) = mesh.attribute(Mesh::ATTRIBUTE_POSITION) {
             for v in p {
@@ -1901,7 +2677,6 @@ fn prepare_unguarded(sink: &mut impl ModelSink, path: &str, keep_cpu: bool, firs
                 });
             }
         }
-        let skin = shape_skin(&dec, shape, mesh.count_vertices());
         if skin.is_some() {
             out.skinned += 1;
         }
@@ -1926,7 +2701,10 @@ fn prepare_unguarded(sink: &mut impl ModelSink, path: &str, keep_cpu: bool, firs
             }
             _ => None,
         };
-        let mesh = sink.mesh(mesh);
+        // The finished mesh, or a cached sibling's with the same geometry (`SharedGeometry`);
+        // a morphing mesh is always the variant's own.
+        let shareable = morph.is_none() && managed_morph.is_none();
+        let mesh = share.mesh(&mut *sink, o.block as u32, mesh, shareable);
         if let Some(m) = &morph {
             sink.morph(mesh.id(), m.clone());
             if let Some((skinned, ..)) = &rig_skinned {
@@ -1942,7 +2720,7 @@ fn prepare_unguarded(sink: &mut impl ModelSink, path: &str, keep_cpu: bool, firs
                 let animated = animated_shapes.contains(&shape_name);
                 let (e, m) = props.emissive_parts();
                 let look = (shape_name.clone(), e, m, props.alpha_part());
-                r.shapes.push(RigShape { node, mesh, material: material.clone(), skin, look, refraction: props.refraction_part(), animated, morph: managed_morph });
+                r.shapes.push(RigShape { node, mesh, material: material.clone(), skin, look, refraction: props.refraction_part(), animated, morph: managed_morph, block: o.block as u32 });
             }
         }
         // A shape only a visibility track shows is the rig's alone.
@@ -1965,6 +2743,8 @@ fn prepare_unguarded(sink: &mut impl ModelSink, path: &str, keep_cpu: bool, firs
                 let (e, m) = props.emissive_parts();
                 crate::material_anim::Look::stored(e, m, props.alpha_part())
             },
+            missing_diffuse,
+            block: o.block as u32,
         });
         out.triangles += tris;
     }
@@ -1977,10 +2757,17 @@ fn prepare_unguarded(sink: &mut impl ModelSink, path: &str, keep_cpu: bool, firs
     if !env_shapes.is_empty() {
         info!("{path}: {} shape(s) with a window environment map ({env_how}): {}", env_shapes.len(), env_shapes.join(", "));
     }
+    if !drawn_over.is_empty() {
+        info!("{path}: {} shape(s) drawn over an earlier shape they lie on: {}", drawn_over.len(), drawn_over.join("; "));
+    }
+    if !other_env.is_empty() {
+        info!("{path}: {} shape(s) with an environment map, no window flag: {}", other_env.len(), other_env.join("; "));
+    }
     if !swaps.is_empty() {
         info!("{path}: texture swap: {} entr(ies), {} shape(s) retextured: {}", swaps.len(), swapped.len(), swapped.join(", "));
     }
     if attachments { out.objects = attachment::objects(&objects, &dec, &shape_objects, rig.as_ref().map(|(_, index)| index)); }
+    rejected.report(path);
     out.rig = rig.map(|(r, _)| r);
     Ok(out)
 }
@@ -1989,6 +2776,197 @@ fn prepare_unguarded(sink: &mut impl ModelSink, path: &str, keep_cpu: bool, firs
 mod tests {
     use super::*;
     use fnv_nif::scene::Transform as NifTransform;
+
+    #[test]
+    fn a_clip_scales_a_node_by_keys_a_changed_pose_or_any_root_channel() {
+        let keyed: HashSet<String> = HashSet::from(["glow".to_string()]);
+        let posed = vec![("card".to_string(), 0.5f32), ("top".to_string(), 0.5f32)];
+        // Scale keys, whatever the stored scale.
+        assert!(clip_scales_node(&keyed, &posed, Some("Glow"), 1.0, false));
+        // A pose that differs from the stored scale, and one that equals it.
+        assert!(clip_scales_node(&keyed, &posed, Some("Card"), 1.0, false));
+        assert!(!clip_scales_node(&keyed, &posed, Some("Card"), 0.5, false));
+        // On the root any scale channel counts, a pose equal to the stored scale included:
+        // the reference's transform replaces the root's and the pose replaces that.
+        assert!(clip_scales_node(&keyed, &posed, Some("Top"), 0.5, true));
+        // No channel: not scaled, root or not; unnamed nodes are never named by a clip.
+        assert!(!clip_scales_node(&keyed, &posed, Some("Other"), 0.5, true));
+        assert!(!clip_scales_node(&keyed, &posed, None, 0.5, true));
+    }
+
+    fn psys_track(system: &str, controller: &str) -> fnv_nif::anim::Track {
+        fnv_nif::anim::Track {
+            node_name: Some(system.into()),
+            controller_type: Some(controller.into()),
+            priority: None,
+            data: fnv_nif::anim::TrackData::Other("NiFloatInterpolator".into()),
+            bools: None,
+            controller_id: None,
+            values: None,
+            interpolator_id: None,
+        }
+    }
+
+    fn sequence(name: &str, cycle_type: i64, stop: f32, tracks: Vec<fnv_nif::anim::Track>) -> fnv_nif::anim::Sequence {
+        fnv_nif::anim::Sequence { block: 0, name: Some(name.into()), start_time: 0.0, stop_time: stop, frequency: 1.0, cycle_type, accum_root_name: None, text_keys: Vec::new(), tracks }
+    }
+
+    fn systems(names: &[&str]) -> HashSet<String> {
+        names.iter().map(|n| n.to_string()).collect()
+    }
+
+    /// #7223: a model whose only sequence, `Forward`, has particle tracks alone (Point
+    /// Lookout's ceiling-crash dust: the emitter's birth rate, speed and gravity) gets it
+    /// as a group a script can play, played once over the sequence's own time; nothing
+    /// plays it from load (no Idle among them).
+    #[test]
+    fn a_particle_only_forward_is_a_group_scripts_play() {
+        let seqs = [sequence("Forward", 2, 4.92, vec![
+            psys_track("PCloudRocks", "NiPSysEmitterCtlr"),
+            psys_track("PCloudRocks", "NiPSysEmitterSpeedCtlr"),
+            psys_track("PCloudSmokeCeiling", "NiPSysGravityStrengthCtlr"),
+        ])];
+        let groups = particle_only_groups(&seqs, &systems(&["PCloudRocks", "PCloudSmokeCeiling"]), |_: &Clip| false);
+        assert_eq!(groups.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["Forward"]);
+        let forward = &groups[0];
+        assert_eq!((forward.start, forward.stop, forward.cycle_type), (0.0, 4.92, 2), "the sequence's own timing, played once");
+        assert!(forward.check().is_ok(), "a clip with no transform track still plays");
+        assert_eq!(forward.emitters.iter().map(|e| e.system.as_str()).collect::<Vec<_>>(), ["PCloudRocks"]);
+        assert!(particle_idle(&groups).is_none(), "silent until a script asks");
+        let rig = Rig { nodes: Vec::new(), shapes: Vec::new(), idle: None, door: None, groups, effect: None };
+        assert!(rig.has_script_groups(), "the reference is rigged for PlayGroup");
+    }
+
+    /// #7223: a model whose particle-only sequence is just its Idle (or SpecialIdle) is
+    /// left as it was: no group, so it stays unrigged and its emitters run from load on
+    /// their own.
+    #[test]
+    fn a_particle_only_idle_alone_is_left_unrigged() {
+        let set = systems(&["PFire01"]);
+        for name in ["Idle", "SpecialIdle", "idle"] {
+            let seqs = [sequence(name, 0, 2.0, vec![psys_track("PFire01", "NiPSysEmitterCtlr")])];
+            assert!(particle_only_groups(&seqs, &set, |_: &Clip| false).is_empty(), "{name}");
+        }
+    }
+
+    /// #7223: with a scripted particle-only group beside it, a particle-only Idle comes
+    /// along and is what the rig plays from load, so its emitters keep running.
+    #[test]
+    fn a_particle_only_idle_beside_a_scripted_group_plays_from_load() {
+        let set = systems(&["PSmoke", "PDust"]);
+        let seqs = [
+            sequence("Idle", 0, 3.0, vec![psys_track("PSmoke", "NiPSysEmitterCtlr")]),
+            sequence("Forward", 2, 9.9, vec![psys_track("PDust", "NiPSysEmitterCtlr")]),
+        ];
+        let groups = particle_only_groups(&seqs, &set, |_: &Clip| false);
+        assert_eq!(groups.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["Idle", "Forward"]);
+        assert_eq!(particle_idle(&groups).map(|c| c.name), Some("Idle".to_string()));
+        // A SpecialIdle stands in for a missing Idle.
+        let seqs = [
+            sequence("SpecialIdle", 0, 3.0, vec![psys_track("PSmoke", "NiPSysEmitterCtlr")]),
+            sequence("Left", 2, 1.0, vec![psys_track("PDust", "NiPSysEmitterCtlr")]),
+        ];
+        assert_eq!(particle_idle(&particle_only_groups(&seqs, &set, |_: &Clip| false)).map(|c| c.name), Some("SpecialIdle".to_string()));
+    }
+
+    /// #7223: only tracks on a particle system of the file count, and only `NiPSys…`
+    /// controllers; a sequence the usual test already counts (it moves something) is
+    /// not taken twice.
+    #[test]
+    fn only_the_files_particle_tracks_make_a_particle_group() {
+        let set = systems(&["PCloudDoorDust"]);
+        let other_system = [sequence("Forward", 2, 1.0, vec![psys_track("NotInFile", "NiPSysEmitterCtlr")])];
+        assert!(particle_only_groups(&other_system, &set, |_: &Clip| false).is_empty(), "a system the file does not have");
+        let not_particles = [sequence("Forward", 2, 1.0, vec![psys_track("PCloudDoorDust", "NiFloatExtraDataController")])];
+        assert!(particle_only_groups(&not_particles, &set, |_: &Clip| false).is_empty(), "not a particle controller");
+        let unnamed = [sequence("", 2, 1.0, vec![psys_track("PCloudDoorDust", "NiPSysEmitterCtlr")])];
+        assert!(particle_only_groups(&unnamed, &set, |_: &Clip| false).is_empty(), "no name, nothing a script can ask for");
+        let moving = [sequence("Forward", 2, 1.0, vec![psys_track("PCloudDoorDust", "NiPSysEmitterCtlr")])];
+        assert!(particle_only_groups(&moving, &set, |c: &Clip| c.name == "Forward").is_empty(), "already a group");
+    }
+
+    /// A key made ahead is the key `models_ready` makes for the same path and list, the
+    /// path written in any case or separator.
+    #[test]
+    fn a_key_made_ahead_is_the_key_asked_for() {
+        let swap = AltTexture { shape: "Door01".into(), index: 2, texture_set: 0x1234, textures: [Some(r"a\b.dds".into()), None, None, None, None, None] };
+        for (path, swaps) in [(r"Meshes/Clutter//Box.NIF", Vec::new()), (r"meshes\clutter\box.nif", vec![swap.clone()]), (r"\Meshes\Clutter\Box.nif", vec![swap])] {
+            let made = ReadyKey::new(path, swaps.clone());
+            let normal = fnv_vfs::normalize(path);
+            assert_eq!(made.key, model_key(&normal, false, false, &swaps), "{path}");
+            assert_eq!((made.path.as_str(), made.swaps.as_slice()), (normal.as_str(), swaps.as_slice()), "{path}");
+            assert_eq!(made, ReadyKey::new(path, swaps), "made again, the same");
+        }
+    }
+
+    fn quad(z: f32, flip: bool) -> Mesh {
+        let mut m = Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default());
+        let p = vec![[0.0, 0.0, z], [40.0, 0.0, z], [40.0, 190.0, z], [0.0, 190.0, z]];
+        m.insert_attribute(Mesh::ATTRIBUTE_POSITION, p);
+        // Flipped: each triangle wound the other way (its corners in another order).
+        let indices = if flip { vec![2, 1, 0, 3, 2, 0] } else { vec![0, 1, 2, 0, 2, 3] };
+        m.insert_indices(bevy::mesh::Indices::U16(indices));
+        m
+    }
+
+    /// #5798: a shape lying on an earlier one is found whether its triangles are the same,
+    /// wound the other way or cut differently; a parallel plane 0.4 units off, or a panel
+    /// that only meets the earlier one along an edge, is not; the shape's transform
+    /// places it.
+    #[test]
+    fn a_shape_lying_on_an_earlier_one_is_found() {
+        let mut earlier = CoplanarTriangles::default();
+        earlier.extend(plane_triangles(&quad(21.6, false), Affine3A::IDENTITY));
+        let on = |m: &Mesh, t: Affine3A| plane_triangles(m, t).iter().filter(|tri| earlier.overlaps(tri)).count();
+        assert_eq!(on(&quad(21.6, false), Affine3A::IDENTITY), 2, "the same panel");
+        assert_eq!(on(&quad(21.6, true), Affine3A::IDENTITY), 2, "wound the other way");
+        let mut strip = Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default());
+        strip.insert_attribute(Mesh::ATTRIBUTE_POSITION, vec![[10.0, 20.0, 21.6], [30.0, 20.0, 21.6], [30.0, 60.0, 21.6]]);
+        strip.insert_indices(bevy::mesh::Indices::U16(vec![0, 1, 2]));
+        assert_eq!(on(&strip, Affine3A::IDENTITY), 1, "a strip cut differently, inside the panel");
+        assert_eq!(on(&quad(22.0, false), Affine3A::IDENTITY), 0, "a parallel plane 0.4 units off");
+        assert_eq!(on(&quad(21.6, false), Affine3A::from_translation(Vec3::new(40.0, 0.0, 0.0))), 0, "beside it, meeting along an edge");
+        assert_eq!(on(&quad(0.0, false), Affine3A::from_translation(Vec3::new(0.0, 0.0, 21.6))), 2, "placed by its transform");
+        // A triangle over many cells is kept by plane alone, and still found both ways.
+        let big = Affine3A::from_scale(Vec3::new(50.0, 50.0, 1.0));
+        assert_eq!(on(&quad(21.6, false), big), 2, "a large panel over the small one (both its halves cover it)");
+        let mut large_first = CoplanarTriangles::default();
+        large_first.extend(plane_triangles(&quad(21.6, false), big));
+        assert!(!large_first.large.is_empty());
+        assert_eq!(plane_triangles(&quad(21.6, false), Affine3A::IDENTITY).iter().filter(|tri| large_first.overlaps(tri)).count(), 2, "a small panel on a large one");
+    }
+
+    /// Only opaque and alpha-tested shapes take the bias (a blended one would move in the
+    /// draw order too).
+    #[test]
+    fn a_repeating_shape_is_drawn_over_unless_it_blends() {
+        let mut tested = NifMaterial::default();
+        tested.base.alpha_mode = AlphaMode::Mask(120.0 / 255.0);
+        assert!(draw_over_earlier(&mut tested));
+        assert_eq!(tested.base.depth_bias, COINCIDENT_BIAS);
+        let mut blended = NifMaterial::default();
+        blended.base.alpha_mode = AlphaMode::Blend;
+        assert!(!draw_over_earlier(&mut blended));
+        assert_eq!(blended.base.depth_bias, 0.0);
+    }
+
+    #[test]
+    fn a_clamped_light_pulse_returns_to_zero() {
+        use fnv_nif::anim::{Key, KeyKind, Keys};
+        let keys = [(0.0, 0.0), (0.5, 1.0), (1.0, 0.0)].map(|(time, value)| Key {
+            time, value: [value], forward: [0.0], backward: [0.0], tbc: [0.0; 3],
+        });
+        let dimmer = ModelLightDimmer::from_track(
+            Channel::Keys(Keys { kind: KeyKind::Linear, keys: keys.into() }),
+            OwnCycle { start: 0.0, stop: 1.0, frequency: 1.0, phase: 0.0, cycle_type: 2 },
+            0.0,
+            None,
+        ).unwrap();
+        assert_eq!(dimmer.at(0.0), 0.0);
+        assert_eq!(dimmer.at(0.25), 0.5);
+        assert_eq!(dimmer.at(0.5), 1.0);
+        assert_eq!(dimmer.at(1.5), 0.0);
+    }
 
     #[test]
     fn shapes_sharing_a_driven_material_get_its_tracks() {
@@ -2087,6 +3065,8 @@ mod tests {
             segments: Vec::new(),
             external_emittance: false,
             look: crate::material_anim::Look::stored([0.0; 3], 1.0, 1.0),
+            missing_diffuse: None,
+            block: 0,
         };
         let mut cache = ModelCache::default();
         cache.map.insert("a.nif".into(), Some(Arc::new(PreparedModel { shapes: vec![shape.clone()], ..default() })));
@@ -2107,6 +3087,82 @@ mod tests {
         assert_eq!(cache.held(), 1);
         assert_eq!(cache.release(&mut sweeps, &mut hints, &materials, 700.0 + crate::release::KEEP_UNUSED_SECS, Default::default()), 1);
         assert_eq!((cache.held(), cache.len()), (0, 1));
+    }
+
+    fn shape_of(mesh: &Handle<Mesh>, material: Handle<NifMaterial>, block: u32) -> PreparedShape {
+        PreparedShape {
+            mesh: mesh.clone(),
+            material,
+            transform: Affine3A::IDENTITY,
+            name: None,
+            ancestors: Vec::new(),
+            node: None,
+            own: Affine3A::IDENTITY,
+            cpu: None,
+            segments: Vec::new(),
+            external_emittance: false,
+            look: crate::material_anim::Look::stored([0.0; 3], 1.0, 1.0),
+            missing_diffuse: None,
+            block,
+        }
+    }
+
+    /// Two variants of a file that share a mesh (`SharedGeometry`): each counts the other's
+    /// copy as the cache's own, so both stay while anything draws the mesh and both go once
+    /// nothing does (counted per entry, each would hold the other forever). What they offer
+    /// a new variant goes with them.
+    #[test]
+    fn variants_sharing_a_mesh_go_together_once_nothing_draws_it() {
+        let mut meshes = Assets::<Mesh>::default();
+        let mut materials = Assets::<NifMaterial>::default();
+        let mesh = meshes.add(Mesh::from(Cuboid::default()));
+        let own = meshes.add(Mesh::from(Cuboid::default()));
+        let key: GeometryKey = (3, 7);
+        let mut cache = ModelCache::default();
+        for k in [r"meshes\a.nif", r"meshes\a.nif|swap0000000000000001"] {
+            let material = materials.add(crate::nif_material::nif_material(StandardMaterial::default()));
+            let model = PreparedModel { shapes: vec![shape_of(&mesh, material, 3)], ..default() };
+            cache.put(k.into(), Some(Arc::new(model)), vec![(key, mesh.id())]);
+        }
+        // Another file's entry is not offered.
+        let material = materials.add(crate::nif_material::nif_material(StandardMaterial::default()));
+        cache.put(r"meshes\b.nif".into(), Some(Arc::new(PreparedModel { shapes: vec![shape_of(&own, material, 3)], ..default() })), vec![((3, 8), own.id())]);
+        let offered = cache.shared_geometry(r"meshes\a.nif").offered;
+        assert_eq!(offered.iter().map(|(k, h)| (*k, h.id())).collect::<Vec<_>>(), vec![(key, mesh.id())]);
+        drop(offered);
+        assert!(cache.shared_geometry(r"meshes\c.nif").offered.is_empty());
+        let spawned = mesh.clone();
+        drop((mesh, own));
+        let (mut sweeps, mut hints) = (crate::release::ModelSweeps::default(), crate::release::ImageHints::default());
+        // Drawn: both kept however long; b.nif, drawn by nothing, goes after its grace time.
+        assert_eq!(cache.release(&mut sweeps, &mut hints, &materials, 0.0, Default::default()), 0);
+        assert_eq!(cache.release(&mut sweeps, &mut hints, &materials, crate::release::KEEP_UNUSED_SECS, Default::default()), 1);
+        assert_eq!(cache.held(), 2, "the variants sharing a drawn mesh stay");
+        drop(spawned);
+        let t = 2.0 * crate::release::KEEP_UNUSED_SECS;
+        assert_eq!(cache.release(&mut sweeps, &mut hints, &materials, t, Default::default()), 0);
+        assert_eq!(cache.release(&mut sweeps, &mut hints, &materials, t + crate::release::KEEP_UNUSED_SECS, Default::default()), 2, "nothing draws it: both go");
+        assert!(cache.geometry.is_empty() && cache.shared_geometry(r"meshes\a.nif").offered.is_empty());
+    }
+
+    /// A mesh's geometry key follows its block and its arrays: the same arrays give the same
+    /// key, tangents added (a texture swap that brings a normal map) or another index order
+    /// another; a mesh with skinned bounds (the rig's skinned copy) has none.
+    #[test]
+    fn a_meshs_geometry_key_follows_its_arrays() {
+        let a = quad(0.0, false);
+        let key = geometry_key(4, &a).expect("a key");
+        assert_eq!(geometry_key(4, &a.clone()), Some(key));
+        assert_eq!(geometry_key(4, &quad(0.0, false)), Some(key), "made again, the same");
+        assert_ne!(geometry_key(5, &a), Some(key));
+        assert_ne!(geometry_key(4, &quad(0.0, true)), Some(key));
+        assert_ne!(geometry_key(4, &quad(1.0, false)), Some(key));
+        let mut tangents = a.clone();
+        tangents.insert_attribute(Mesh::ATTRIBUTE_TANGENT, vec![[1.0, 0.0, 0.0, 1.0]; 4]);
+        assert_ne!(geometry_key(4, &tangents), Some(key));
+        let mut usage = a.clone();
+        usage.asset_usage = RenderAssetUsages::RENDER_WORLD;
+        assert_ne!(geometry_key(4, &usage), Some(key));
     }
 
     fn object(block: usize, name: &str, parent: Option<usize>, is_node: bool, children: &[usize], x: f32) -> SceneObject {
@@ -2158,6 +3214,46 @@ mod bc5_model_tests {
     use bevy::render::render_resource::TextureFormat;
 
     #[test]
+    fn overlay_pins_new_and_previously_streamed_textures() {
+        use crate::texture::{self, TextureUsage, bc5_tests::dds};
+        let _streaming = texture::streaming_for_test(true);
+        let owned = OwnedData::new();
+        let bytes = dds(b"DXT5", 64, 64, 7, &[255; 5488]);
+        std::fs::write(owned.root().join("textures/old.dds"), bytes).unwrap();
+        let path = r"textures\old.dds";
+        for keep_cpu in [false, true] {
+            let world = Asked { keep_cpu, ..default() };
+            let overlay = Asked { overlay: true, ..world };
+            assert_ne!(world.cache_key("a.nif"), overlay.cache_key("a.nif"));
+            for shared in [false, true] {
+                let mut cache = TextureCache::default();
+                let mut images = Assets::default();
+                let load = |cache: &mut TextureCache, images: &mut Assets<Image>, asked: Asked<'_>| {
+                    let _scope = asked.texture_scope();
+                    cache.get(path, true, &owned.data, images, None).unwrap()
+                };
+                if shared {
+                    load(&mut cache, &mut images, world);
+                    let r = cache.residency(path, TextureUsage::Color).unwrap();
+                    assert!(r.streamed);
+                    assert_eq!(r.top_level, r.floor + 2);
+                }
+                let handle = load(&mut cache, &mut images, overlay);
+                let census = cache.stream_census(&images);
+                let r = cache.residency(path, TextureUsage::Color).unwrap();
+                assert!(!r.streamed);
+                assert_eq!(census.restore.len(), usize::from(shared));
+                if shared {
+                    assert_eq!(census.restore[0].id, handle.id());
+                    assert_eq!(census.restore[0].floor, r.floor);
+                } else {
+                    assert_eq!(r.top_level, r.floor);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn deferred_and_store_model_sinks_select_the_same_normal_role() {
         let owned = OwnedData::new();
         let mut cache = TextureCache::default();
@@ -2195,7 +3291,7 @@ mod bc5_model_tests {
         assert_eq!(main_material.base.normal_map_texture.as_ref(), Some(&worker_normal));
         assert_eq!(main_material.base.base_color_texture, worker_material.base.base_color_texture);
         let snapshot = cache.snapshot(&images);
-        assert!(snapshot[&("textures\\signed.dds".into(), TextureUsage::Normal)].2);
+        assert!(snapshot.get(&("textures\\signed.dds".into(), TextureUsage::Normal)).unwrap().2);
         deferred.cached = Arc::new(snapshot);
         deferred.workers = Arc::new(WorkerTextures::default());
         assert_eq!(deferred.normal("signed.dds"), Some((worker_normal, true)));
@@ -2272,17 +3368,18 @@ mod bc5_model_tests {
         let off_grid = deferred.resolve("walls/oddbc4.dds");
         let expected = deferred.pbr_set(&aligned).expect("aligned unsigned BC4 is valid on the CPU path");
         assert!(deferred.pbr_set(&off_grid).is_none(), "off-grid unsigned BC4 is refused");
-        assert_eq!(cache.take_workers(&mut images, 1.0), 2);
+        // The loose off-grid file is refused by its header before it is decoded (#5132), so
+        // only the aligned one reaches a worker.
+        assert_eq!(cache.take_workers(&mut images, 1.0), 1);
 
         let snapshot = cache.snapshot(&images);
-        for path in [r"textures\pbr\walls\stone_p.dds", r"textures\pbr\walls\oddbc4_p.dds"] {
-            let (_, format, _) = &snapshot[&(path.to_string(), TextureUsage::Linear)];
-            assert_eq!(*format, TextureFormat::R8Unorm, "both files take the CPU fallback");
-        }
+        let (_, format, _) = snapshot.get(&(r"textures\pbr\walls\stone_p.dds".to_string(), TextureUsage::Linear)).unwrap();
+        assert_eq!(format, TextureFormat::R8Unorm, "the aligned file takes the CPU fallback");
+        assert!(!snapshot.contains_key(&(r"textures\pbr\walls\oddbc4_p.dds".to_string(), TextureUsage::Linear)), "the refused file was never decoded");
         deferred.cached = Arc::new(snapshot);
 
         // Retire the published worker entries, leaving only the snapshot and the shared
-        // source metadata. The decoded format alone cannot distinguish the two files.
+        // source metadata: the aligned set comes back from the snapshot, the refused one stays refused.
         cache.release(&mut Unused::default(), &ImageHints::default(), 32.0, KeepLimits::default());
         assert_eq!(deferred.workers.entries_len(), 0);
         assert_eq!(deferred.pbr_set(&aligned), Some(expected));

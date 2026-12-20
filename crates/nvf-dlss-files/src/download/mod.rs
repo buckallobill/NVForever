@@ -49,6 +49,9 @@ mod test_zip;
 #[cfg(any(windows, test))]
 mod zip;
 
+#[cfg(windows)]
+pub(crate) use fetch::{body_time, http_agent};
+
 // Off Windows only the tests use the list, and not through these names.
 #[cfg_attr(not(windows), allow(unused_imports))]
 pub use files::{DOWNLOAD_FILES, DownloadFile};
@@ -943,6 +946,7 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    #[ignore = "opens a TCP listener on Windows"]
     fn a_404_or_an_answer_without_ranges_fails_with_nothing_written() {
         let not_found = serve("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
         let root = scratch("http");

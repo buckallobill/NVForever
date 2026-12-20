@@ -24,6 +24,13 @@ const JOE: u32 = 0x400;
 const JOE_REF: u32 = 0x500;
 const GHOUL_NPC: u32 = 0x401;
 const GHOUL_REF: u32 = 0x501;
+const JANE: u32 = 0x402;
+const DOG: u32 = 0x403;
+const LVLN_MALE: u32 = 0x410;
+const LVLN_FEMALE: u32 = 0x411;
+const LVL_MALE_REF: u32 = 0x510;
+const LVL_FEMALE_REF: u32 = 0x511;
+const DOG_REF: u32 = 0x512;
 const KNIFE: u32 = 0x600;
 const SWORD: u32 = 0x601;
 const BLADES: u32 = 0x610;
@@ -74,14 +81,27 @@ fn aidt_confidence(confidence: u8) -> fnv_esm::raw::Subrecord {
     sub(b"AIDT", d)
 }
 
-fn npc(fid: u32, edid: &str, race: u32, extra: Vec<fnv_esm::raw::Subrecord>) -> Vec<u8> {
-    let mut subs = vec![sub(b"EDID", z(edid)), acbs(false), sub(b"RNAM", race.to_le_bytes().to_vec()), sub(b"DATA", [100i32.to_le_bytes().to_vec(), vec![5; 7]].concat())];
+fn npc_sex(fid: u32, edid: &str, race: u32, female: bool, extra: Vec<fnv_esm::raw::Subrecord>) -> Vec<u8> {
+    let mut subs = vec![sub(b"EDID", z(edid)), acbs(female), sub(b"RNAM", race.to_le_bytes().to_vec()), sub(b"DATA", [100i32.to_le_bytes().to_vec(), vec![5; 7]].concat())];
     subs.extend(extra);
     record(b"NPC_", 0, fid, &subs)
 }
 
+fn npc(fid: u32, edid: &str, race: u32, extra: Vec<fnv_esm::raw::Subrecord>) -> Vec<u8> {
+    npc_sex(fid, edid, race, false, extra)
+}
+
 fn placed(fid: u32, base: u32) -> Vec<u8> {
     record(b"ACHR", 0, fid, &[sub(b"NAME", base.to_le_bytes().to_vec()), sub(b"DATA", vec![0; 24])])
+}
+
+fn placed_named(sig: &[u8; 4], fid: u32, edid: &str, base: u32) -> Vec<u8> {
+    record(sig, 0x0400, fid, &[sub(b"EDID", z(edid)), sub(b"NAME", base.to_le_bytes().to_vec()), sub(b"DATA", vec![0; 24])])
+}
+
+fn lvln(fid: u32, edid: &str, entry: u32) -> Vec<u8> {
+    let lvlo = [1i16.to_le_bytes().to_vec(), vec![0; 2], entry.to_le_bytes().to_vec(), 1i16.to_le_bytes().to_vec(), vec![0; 2]].concat();
+    record(b"LVLN", 0, fid, &[sub(b"EDID", z(edid)), sub(b"LVLD", vec![0]), sub(b"LVLF", vec![0]), sub(b"LVLO", lvlo)])
 }
 
 fn misc(fid: u32, edid: &str) -> Vec<u8> {
@@ -123,10 +143,20 @@ fn plugin_bytes() -> Vec<u8> {
         // that fights in `a_child_in_a_fight_only_flees`.
         npc(JOE, "Joe", HUMAN, vec![sub(b"CNTO", [BLADES.to_le_bytes(), 1i32.to_le_bytes()].concat()), aidt_confidence(2)]),
         npc(GHOUL_NPC, "Gus", GHOUL, vec![]),
+        npc_sex(JANE, "Jane", HUMAN, true, vec![]),
     ]
     .concat();
+    let crea = record(b"CREA", 0, DOG, &[sub(b"EDID", z("Dog")), acbs(false)]);
+    let lvlns = [lvln(LVLN_MALE, "LeveledMaleList", JOE), lvln(LVLN_FEMALE, "LeveledFemaleList", JANE)].concat();
     let cell = record(b"CELL", 0, CELL, &[sub(b"EDID", z("TestCell"))]);
-    let refs = [placed(JOE_REF, JOE), placed(GHOUL_REF, GHOUL_NPC)].concat();
+    let refs = [
+        placed(JOE_REF, JOE),
+        placed(GHOUL_REF, GHOUL_NPC),
+        placed_named(b"ACHR", LVL_MALE_REF, "LeveledMaleRef", LVLN_MALE),
+        placed_named(b"ACHR", LVL_FEMALE_REF, "LeveledFemaleRef", LVLN_FEMALE),
+        placed_named(b"ACRE", DOG_REF, "DogRef", DOG),
+    ]
+    .concat();
     let children = group(CELL.to_le_bytes(), 6, &group(CELL.to_le_bytes(), 9, &refs));
     [
         tes4(),
@@ -135,6 +165,8 @@ fn plugin_bytes() -> Vec<u8> {
         top(b"ARMO", &[armo(POWER_ARMOR, "T45", 0x20 | 0x80), armo(LEATHER, "Leather", 0x08)].concat()),
         top(b"LVLI", &lvli),
         top(b"NPC_", &npcs),
+        top(b"CREA", &crea),
+        top(b"LVLN", &lvlns),
         top(b"CELL", &group(0i32.to_le_bytes(), 2, &group(0i32.to_le_bytes(), 3, &[cell, children].concat()))),
     ]
     .concat()
@@ -246,6 +278,9 @@ fn a_child_in_a_fight_only_flees() {
     assert!(g.wants_weapon_out(joe), "an adult fighting draws its weapon");
     call(&mut g, Some(joe), AGE_RACE, &[num(-1.0)]);
     assert!(is_race(&mut g, joe, HUMAN_CHILD));
+    // Hostile with no script's order behind it (a hit, a crime): a StartCombat order
+    // makes a child fight (#6084, the next test).
+    g.awareness.forced.remove(&(joe, P));
     assert!(g.never_fights(joe));
     assert!(g.awareness.state(joe).in_combat(), "a child still turns hostile");
     assert!(g.flee_check(joe, 0.0).flees, "a child flees, unhurt");
@@ -256,6 +291,73 @@ fn a_child_in_a_fight_only_flees() {
     g.boost_confidence(joe);
     assert!(g.flee_check(joe, 0.0).flees, "boosted to foolhardy, a child still flees");
     assert!(!g.never_fights(P), "the player is never held to the rule");
+}
+
+/// A cornered child (#7053, #2438): with its foe in sight near it and no way out, it is
+/// sent to flee on once, not on every update (each new flight made `fnv_ai` search for a
+/// way out again and log Cornered); it stays at its spot until the flee wait has passed,
+/// then flees on again, and it never turns to fight.
+#[test]
+fn a_cornered_child_flees_on_once_per_wait_not_every_update() {
+    let f = fixture();
+    let mut g = game(&f);
+    let joe = FormId(JOE_REF);
+    call(&mut g, Some(joe), AGE_RACE, &[num(-1.0)]);
+    assert!(g.never_fights(joe));
+    g.start_flight(joe, P, [0.0; 3]);
+    let mut fled_on = 0;
+    for _ in 0..8 {
+        g.time += 0.5;
+        // A new flight (not arrived) runs `flee_from`: no way, it stands there, cornered.
+        let now = g.time;
+        if let Some(fl) = g.awareness.tactics.flights.get_mut(&joe).filter(|fl| fl.arrived.is_none()) {
+            fl.arrived = Some(now);
+        }
+        // The engine's combat AI at its spot, its foe seen within the boost radius.
+        if g.cornered_anew(joe, true, true, false) {
+            g.boost_confidence(joe);
+            assert!(g.flee_check(joe, 0.0).flees, "a child never fights");
+            g.start_flight(joe, P, [0.0; 3]);
+            fled_on += 1;
+        }
+    }
+    assert_eq!(fled_on, 1, "sent on once, not every update");
+    assert!(g.awareness.tactics.flights[&joe].arrived.is_some(), "it waits at its spot: no new search for a way out");
+    // After the flee wait it tries again (a way may have opened), and still only flees.
+    let wait = g.group_settings().flee_wait;
+    g.time += wait;
+    assert!(g.cornered_anew(joe, true, true, false));
+    g.boost_confidence(joe);
+    assert!(g.flee_check(joe, 0.0).flees);
+}
+
+/// A child fights the target a script's StartCombat gave it (#6084, Fallout 3's
+/// birthday party: Butch and the young player): no flee, its weapon (fists) out, until
+/// StopCombat. Hostile without such an order it only flees (#2438).
+#[test]
+fn a_child_fights_the_target_startcombat_gave_it() {
+    let f = fixture();
+    let mut g = game(&f);
+    let joe = FormId(JOE_REF);
+    call(&mut g, Some(joe), AGE_RACE, &[num(-1.0)]);
+    assert!(is_race(&mut g, joe, HUMAN_CHILD));
+    assert!(g.never_fights(joe), "a child at peace is held to the rule");
+    g.start_combat(joe, P);
+    assert!(g.awareness.state(joe).in_combat());
+    assert!(!g.never_fights(joe), "a child a script set on the player fights it");
+    assert!(!g.flee_check(joe, 0.0).flees, "it does not flee from nobody");
+    assert!(g.wants_weapon_out(joe), "it draws its weapon");
+    // The same fight with no order behind it (a hit, a crime): the child only flees.
+    g.awareness.forced.remove(&(joe, P));
+    assert!(g.awareness.state(joe).in_combat(), "still hostile");
+    assert!(g.never_fights(joe));
+    assert!(g.flee_check(joe, 0.0).flees, "without the order a child flees");
+    assert!(!g.wants_weapon_out(joe));
+    // StopCombat ends an order: the child is held to the rule again.
+    g.start_combat(joe, P);
+    assert!(!g.never_fights(joe));
+    g.stop_combat(joe);
+    assert!(g.never_fights(joe), "after StopCombat");
 }
 
 /// SexChange on an NPC: a given sex, or the other one; GetIsSex reads it; reset counts
@@ -297,7 +399,7 @@ fn set_level_keeps_an_actors_inventory() {
     call(&mut g, Some(joe), SET_LEVEL, &[num(12.0), num(0.0)]);
     assert_eq!(call(&mut g, Some(joe), GET_LEVEL, &[]), 12.0);
     assert_eq!((count(&mut g, KNIFE), count(&mut g, SWORD)), (1.0, 0.0));
-    // With the level-to-player flag: player level 1 + 2, raised to the minimum 5.
+    // With the level-to-player flag: round(1 * 2 / 1000) = 0, raised to the minimum 5.
     call(&mut g, Some(joe), SET_LEVEL, &[num(2.0), num(1.0), num(5.0), num(20.0)]);
     assert_eq!(call(&mut g, Some(joe), GET_LEVEL, &[]), 5.0);
     // The player: the level, nothing rolled.
@@ -372,4 +474,36 @@ fn base_copy_facegen_from_gives_a_base_another_npcs_look() {
     assert!(is_race(&mut g, joe, GHOUL));
     assert_eq!(g.face_from_base.get(&FormId(JOE)), Some(&FormId(GHOUL_NPC)));
     assert!(is_race(&mut g, FormId(GHOUL_REF), GHOUL), "the source keeps its own look");
+}
+
+#[test]
+fn format_pronouns_resolve_male_female_neuter_and_null_forms() {
+    let f = fixture();
+    let mut g = game(&f);
+    let run = |g: &mut Game, body: &str| g.run_query(&format!("Begin Function {{ }}\n{body}\nEnd\n"), Default::default()).unwrap();
+    // Cover unplaced male & female NPC_ base forms (Joe, Jane), placed player after SexChange,
+    // placed LVLN male & female leveled NPCs, placed CREA (DogRef), neuter item (Knife), and null 0.
+    call(&mut g, Some(P), SEX_CHANGE, &[]);
+    let out = run(
+        &mut g,
+        r#"ref rNull
+let rNull := 0
+string_var s
+let s := sv_Construct "m=[%ps/%po/%pp]|fBase=[%ps/%po/%pp]|fPl=[%ps/%po/%pp]|n=[%ps/%po/%pp]|z=[%ps/%po/%pp]" Joe Joe Joe Jane Jane Jane player player player Knife Knife Knife rNull rNull rNull
+SetFunctionValue s"#,
+    );
+    assert_eq!(
+        out,
+        fnv_script::vm::XVal::Str("m=[he/him/his]|fBase=[she/her/her]|fPl=[she/her/her]|n=[it/it/its]|z=[//]".into()),
+    );
+    let leveled = run(
+        &mut g,
+        r#"string_var s
+let s := sv_Construct "lm=[%ps/%po/%pp]|lf=[%ps/%po/%pp]|c=[%ps/%po/%pp]" LeveledMaleRef LeveledMaleRef LeveledMaleRef LeveledFemaleRef LeveledFemaleRef LeveledFemaleRef DogRef DogRef DogRef
+SetFunctionValue s"#,
+    );
+    assert_eq!(
+        leveled,
+        fnv_script::vm::XVal::Str("lm=[he/him/his]|lf=[she/her/her]|c=[it/it/its]".into()),
+    );
 }

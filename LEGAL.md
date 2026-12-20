@@ -50,6 +50,13 @@ This repository and its releases contain no content from the game:
 - no meshes, textures or animations (`.nif`, `.dds`, `.kf`, FaceGen `.egm`/`.egt`/`.tri`);
 - no audio, voice or lip-sync files (`.ogg`, `.wav`, `.mp3`, `.lip`);
 - no saves, no executables, no screenshots or frames rendered from game data.
+- no copied game text or values: no script source, dialogue, message, book or
+  quest-objective text and no record field values. Code, tests and notes name a record by
+  its FormID or EditorID and describe what it does in our own words (#6538).
+
+The engine also adds no game content of its own. What NVForever adds that the game does
+not have (a perk, an item, a minigame) is shipped as a code mod that registers it, not
+hard-coded in the engine (#6538).
 
 `.gitignore` blocks these file types so they cannot be committed by accident.
 
@@ -65,18 +72,27 @@ explain a format or cite an observation. Quotations from documentation are kept 
 cite their source; descriptions of scripting functions are written in our own words.
 
 The engine itself shows a handful of short on-screen phrases that are not in the data
-files and so cannot be read from your copy, such as a terminal's prompts. These are kept
-to plain functional words and are tagged where they are defined (for the terminals,
-[docs/spec-notes/hacking.md](docs/spec-notes/hacking.md) §8). Where the original's
-wording names a brand from the game's fiction, NVForever uses its own wording instead,
-and built-in labels the data files lack are written by the project, not transcribed
-from the original. A built-in label may be a name or term that the data files' own shown
-text already uses, such as "S.P.E.C.I.A.L.", which FalloutNV.esm writes in perk
-descriptions and messages; it is spelled as the data spells it and the record is cited
-where the label is defined. It is then taken from the player's own files, not from the
-original's screen or executable. Abbreviations or phrases found only on the original's
-screen are not covered and still get the project's own words. The
-game's own dialogue, quest text, messages, names, notes and menu layouts are read at run
+files and so cannot be read from your copy, such as a terminal's prompts or the sneak
+words. These are kept to short functional words and are tagged where they are defined
+(for the terminals, [docs/spec-notes/hacking.md](docs/spec-notes/hacking.md) §8). Where
+the load order defines the text as a game setting, that setting wins. Otherwise a label
+may be:
+
+- a name or term that the data files' own shown text already uses, such as
+  "S.P.E.C.I.A.L.", which FalloutNV.esm writes in perk descriptions and messages; it is
+  spelled as the data spells it and the record is cited where the label is defined;
+- a word or short phrase seen on the original's screen in the running game, tagged
+  `[observed: …]` with where it was seen (a screenshot or capture of the running original,
+  kept privately) and checked in game (maintainer's decision, 2026-12-03, #5560);
+- otherwise the project's own wording.
+
+Where the original's wording names a brand from the game's fiction, NVForever uses its own
+wording instead.
+
+What is never used is text read out of the program itself: string tables or text pulled
+from `FalloutNV.exe` or any other game binary with a strings tool, hex editor,
+disassembler, debugger or memory dump, and bulk dumps of the built-in game-setting
+values. The game's own dialogue, quest text, messages, names, notes and menu layouts are read at run
 time from your game's files and are not in this repository.
 
 ## How we learnt the game's behaviour and recreated it
@@ -97,7 +113,10 @@ NVForever follows a clean-room process, in the spirit of OpenMW.
    `schemas/script/functions.json` (names, numbers and types only, cited as `xedit_index`
    or `xedit_param_types`), which the compiler's parameter table reads. That is the
    definitions used as documentation, in data, not their code (owner decision 2026-11-18,
-   #3006).
+   #3006). Mod Organizer 2's source code (GPL-3.0, the same licence as NVForever) may also
+   be read as documentation for how MO2 lays out its instance and profile files; no code
+   from it is copied, and any claim taken from it cites the MO2 file or function
+   (maintainer decision 2026-12-10, #7251).
 2. *The data files of a lawfully purchased copy.* We read the game's own archives and
    plugins and record what is in them: counts, layouts that decode with nothing left
    over, files that can be rewritten byte for byte.
@@ -140,6 +159,27 @@ follows these rules and that you have the right to submit it, and each commit is
 off under the [Developer Certificate of Origin](https://developercertificate.org/)
 ([CONTRIBUTING.md](CONTRIBUTING.md#licence)).
 
+## Mods we reimplement, with permission
+
+NVForever plays three minigames from other authors' mods, all by
+[Luke2172](https://www.nexusmods.com/newvegas/users/523258) ([Ko-fi](https://ko-fi.com/luke2172)):
+
+| Mod | Version | Nexus Mods page |
+|---|---|---|
+| Pool Tables Of The Mojave | 4 | <https://www.nexusmods.com/newvegas/mods/100097> |
+| Dart Boards Of The Mojave | 3 | <https://www.nexusmods.com/newvegas/mods/100118> |
+| Five Finger Fillet | 2 | <https://www.nexusmods.com/newvegas/mods/100243> |
+
+**Permission.** Each mod's Nexus description says "Everything in this mod is free to use"
+(read 2026-11-24). Luke2172 also wrote to the contributor on 2026-11-24: "Please use my
+resources however you want just give credit as appropriate."
+
+**How.** Our code for each game is a clean-room reimplementation written from the mod's
+public files (its scripts, menus, plugin and meshes), described first in plain language in
+`docs/spec-notes/pool.md`, `darts.md` and `fillet.md`. No script text is copied, and no file
+of the mods is shipped: the player installs the mods from Nexus Mods, and the game plays
+with their records, models and sounds. The credit is in those notes.
+
 ## Licence
 
 NVForever is free software, licensed under the **GNU General Public License, version 3 or
@@ -174,6 +214,13 @@ and accept it in the game or the launcher before choosing to download NVIDIA's f
 release (Download DLSS…, [docs/dlss.md](docs/dlss.md)). NVForever ships no NVIDIA binary:
 the files come from NVIDIA's release on the player's request, and nothing of them is hosted,
 mirrored or bundled by the project.
+
+The Windows launcher offers two AMD FidelityFX SDK 2.4.0 Vulkan upscaling DLLs on the
+player's explicit acceptance ([owner decision 2026-12-01, #5046](https://github.com/LootJunkieAzza/NVForever/pull/5046)). AMD lists both signed files under the MIT
+exception in its [v2.4.0 licence](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/blob/v2.4.0/docs/license.md).
+The launcher shows AMD's applicable text verbatim from
+`crates/nvf-dlss-files/src/ffx/amd-fidelityfx.license.txt`. The files come from AMD's
+own release repository on the player's request. NVForever ships no AMD DLLs.
 
 The capture plugin `nvf_capture` is a separate program that runs inside the original
 game. It is under the same licence with an additional permission under GPLv3 section 7

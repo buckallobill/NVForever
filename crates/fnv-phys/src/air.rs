@@ -87,10 +87,50 @@ pub fn air_step(v: [f32; 2], key: [f32; 2], full: bool, dt: f32) -> [f32; 2] {
     [v[0] + g * (t[0] - v[0]), v[1] + g * (t[1] - v[1])]
 }
 
+/// [`air_step`] with a layered air-control scale (`1.0` matches [`air_step`] verbatim;
+/// `0.0` preserves current velocity `v`; values `> 1.0` increase mid-air steering gain
+/// and late-press air speed towards the key velocity) [design: Code Mods 0.2 Phase 2B].
+pub fn air_step_scaled(v: [f32; 2], key: [f32; 2], full: bool, dt: f32, scale: f32) -> [f32; 2] {
+    if !scale.is_finite() || (scale - 1.0).abs() <= 1e-6 {
+        return air_step(v, key, full, dt);
+    }
+    let scale = scale.max(0.0);
+    if scale <= 1e-6 {
+        return v;
+    }
+    if is_zero(key) {
+        let gain = (AIR_GAIN * scale).min(1.0);
+        let s = 1.0 - per_step(gain, dt);
+        return [v[0] * s, v[1] * s];
+    }
+    let l = len(key);
+    let t = if full || l == 0.0 {
+        key
+    } else {
+        let cap = (AIR_CONTROL_SPEED * scale).min(l);
+        let s = cap / l;
+        [key[0] * s, key[1] * s]
+    };
+    let gain = (AIR_GAIN * scale).min(1.0);
+    let g = per_step(gain, dt);
+    [v[0] + g * (t[0] - v[0]), v[1] + g * (t[1] - v[1])]
+}
+
 /// Horizontal velocity in the air with no movement key: decays towards zero.
 pub fn release(v: [f32; 2], dt: f32) -> [f32; 2] {
     let s = 1.0 - per_step(AIR_GAIN, dt);
     [v[0] * s, v[1] * s]
+}
+
+/// The landing profile's entry ([`LANDING_SPEEDS`], one per 1/60 s) for a step that
+/// starts `since` seconds after the landing step: the entry whose 1/60 s holds the step's
+/// start, so each entry lasts 1/60 s at any physics rate (two steps of 1/120 s, …). At 60
+/// steps a second it is the step count, as before. (Rounded to the nearest entry, as it
+/// was until #7152, steps of 1/120 s took each entry half a step early, and the
+/// slow-down after a landing, the profile's first two entries, lasted 25 ms instead of
+/// 33.) The thousandth absorbs the error of seconds summed from steps.
+pub fn landing_index(since: f32) -> usize {
+    (since * 60.0 + 1e-3).floor().max(0.0) as usize
 }
 
 /// Velocity on the ground `step` steps of 1/60 s after the landing step, for the keys'
@@ -129,6 +169,34 @@ mod tests {
         // Two steps of 1/120 s close as much as one of 1/60 s.
         let a = air_step(air_step([0.0, 0.0], [0.0, 100.0], true, dt / 2.0), [0.0, 100.0], true, dt / 2.0);
         assert!((a[1] - 30.0).abs() < 1e-3);
+    }
+
+    /// #7152: each profile entry lasts 1/60 s at every physics rate, so the distance run
+    /// after a landing is the same; at 60 Hz the entry is the step count.
+    #[test]
+    fn the_landing_profile_takes_the_same_time_at_every_rate() {
+        let dist = |hz: f32| {
+            let dt = 1.0 / hz;
+            let (mut t, mut d, mut steps) = (0.0f32, 0.0f32, 0);
+            while landing_index(t) < LANDING_SPEEDS.len() {
+                d += LANDING_SPEEDS[landing_index(t)] * dt;
+                t += dt;
+                steps += 1;
+            }
+            (d, steps)
+        };
+        let (at60, steps60) = dist(60.0);
+        assert_eq!(steps60, LANDING_SPEEDS.len());
+        let want: f32 = LANDING_SPEEDS.iter().sum::<f32>() / 60.0;
+        assert!((at60 - want).abs() < 1e-2, "{at60} {want}");
+        for hz in [120.0, 144.0, 152.0, 160.0] {
+            let (d, _) = dist(hz);
+            // Within one step's run at the fastest entry of the total.
+            assert!((d - want).abs() < 400.0 / hz, "{hz} Hz: {d} against {want}");
+        }
+        // Two steps of 1/120 s per entry.
+        let idx: Vec<usize> = (0..6).map(|j| landing_index(j as f32 / 120.0)).collect();
+        assert_eq!(idx, [0, 0, 1, 1, 2, 2]);
     }
 
     #[test]

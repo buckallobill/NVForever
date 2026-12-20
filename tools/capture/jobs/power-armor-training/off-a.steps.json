@@ -1,0 +1,208 @@
+{
+  "format": "fnv.capture.steps/1",
+  "name": "t108_pa",
+  "title": "Power Armor Training off / on / off saves",
+  "start": "Fresh original Fallout: New Vegas via COC GSProspectorSaloonInterior, isolated save directory",
+  "steps": [
+    {
+      "console": "CloseAllMenus"
+    },
+    {
+      "console": "SetInCharGen 0"
+    },
+    {
+      "console": "EnablePlayerControls 1 1 1 1 1 1 1"
+    },
+    {
+      "frames": 30
+    },
+    {
+      "frames": 5
+    },
+    {
+      "query": "int iMenu\nBegin Function {}\nlet iMenu := GetActiveMenuMode\nif iMenu == 1001\n  CloseActiveMenu\n  con_CloseAllMenus\n  ClickMenuButton \"MessageMenu#1\"\nelseif iMenu != 0\n  CloseActiveMenu\nendif\nSetFunctionValue iMenu\nEnd",
+      "field": "menu_before_01",
+      "label": "menu_before_01"
+    },
+    {
+      "frames": 5
+    },
+    {
+      "query": "int iMenu\nBegin Function {}\nlet iMenu := GetActiveMenuMode\nif iMenu == 1001\n  CloseActiveMenu\n  con_CloseAllMenus\n  ClickMenuButton \"MessageMenu#1\"\nelseif iMenu != 0\n  CloseActiveMenu\nendif\nSetFunctionValue iMenu\nEnd",
+      "field": "menu_before_02",
+      "label": "menu_before_02"
+    },
+    {
+      "frames": 5
+    },
+    {
+      "query": "int iMenu\nBegin Function {}\nlet iMenu := GetActiveMenuMode\nif iMenu == 1001\n  CloseActiveMenu\n  con_CloseAllMenus\n  ClickMenuButton \"MessageMenu#1\"\nelseif iMenu != 0\n  CloseActiveMenu\nendif\nSetFunctionValue iMenu\nEnd",
+      "field": "menu_before_03",
+      "label": "menu_before_03"
+    },
+    {
+      "frames": 5
+    },
+    {
+      "query": "int iMenu\nBegin Function {}\nlet iMenu := GetActiveMenuMode\nif iMenu == 1001\n  CloseActiveMenu\n  con_CloseAllMenus\n  ClickMenuButton \"MessageMenu#1\"\nelseif iMenu != 0\n  CloseActiveMenu\nendif\nSetFunctionValue iMenu\nEnd",
+      "field": "menu_before_04",
+      "label": "menu_before_04"
+    },
+    {
+      "frames": 5
+    },
+    {
+      "query": "int iMenu\nBegin Function {}\nlet iMenu := GetActiveMenuMode\nif iMenu == 1001\n  CloseActiveMenu\n  con_CloseAllMenus\n  ClickMenuButton \"MessageMenu#1\"\nelseif iMenu != 0\n  CloseActiveMenu\nendif\nSetFunctionValue iMenu\nEnd",
+      "field": "menu_before_05",
+      "label": "menu_before_05"
+    },
+    {
+      "frames": 5
+    },
+    {
+      "query": "int iMenu\nBegin Function {}\nlet iMenu := GetActiveMenuMode\nif iMenu == 1001\n  CloseActiveMenu\n  con_CloseAllMenus\n  ClickMenuButton \"MessageMenu#1\"\nelseif iMenu != 0\n  CloseActiveMenu\nendif\nSetFunctionValue iMenu\nEnd",
+      "field": "menu_before_06",
+      "label": "menu_before_06"
+    },
+    {
+      "frames": 5
+    },
+    {
+      "query": "int iMenu\nBegin Function {}\nlet iMenu := GetActiveMenuMode\nif iMenu == 1001\n  CloseActiveMenu\n  con_CloseAllMenus\n  ClickMenuButton \"MessageMenu#1\"\nelseif iMenu != 0\n  CloseActiveMenu\nendif\nSetFunctionValue iMenu\nEnd",
+      "field": "menu_before_07",
+      "label": "menu_before_07"
+    },
+    {
+      "frames": 5
+    },
+    {
+      "query": "int iMenu\nBegin Function {}\nlet iMenu := GetActiveMenuMode\nif iMenu == 1001\n  CloseActiveMenu\n  con_CloseAllMenus\n  ClickMenuButton \"MessageMenu#1\"\nelseif iMenu != 0\n  CloseActiveMenu\nendif\nSetFunctionValue iMenu\nEnd",
+      "field": "menu_before_08",
+      "label": "menu_before_08"
+    },
+    {
+      "frames": 5
+    },
+    {
+      "query": "int iMenu\nBegin Function {}\nlet iMenu := GetActiveMenuMode\nif iMenu == 1001\n  CloseActiveMenu\n  con_CloseAllMenus\n  ClickMenuButton \"MessageMenu#1\"\nelseif iMenu != 0\n  CloseActiveMenu\nendif\nSetFunctionValue iMenu\nEnd",
+      "field": "menu_before_09",
+      "label": "menu_before_09"
+    },
+    {
+      "frames": 5
+    },
+    {
+      "query": "int iMenu\nBegin Function {}\nlet iMenu := GetActiveMenuMode\nif iMenu == 1001\n  CloseActiveMenu\n  con_CloseAllMenus\n  ClickMenuButton \"MessageMenu#1\"\nelseif iMenu != 0\n  CloseActiveMenu\nendif\nSetFunctionValue iMenu\nEnd",
+      "field": "menu_before_10",
+      "label": "menu_before_10"
+    },
+    {
+      "frames": 5
+    },
+    {
+      "query": "int iMenu\nBegin Function {}\nlet iMenu := GetActiveMenuMode\nif iMenu == 1001\n  CloseActiveMenu\n  con_CloseAllMenus\n  ClickMenuButton \"MessageMenu#1\"\nelseif iMenu != 0\n  CloseActiveMenu\nendif\nSetFunctionValue iMenu\nEnd",
+      "field": "menu_before_11",
+      "label": "menu_before_11"
+    },
+    {
+      "frames": 5
+    },
+    {
+      "query": "int iMenu\nBegin Function {}\nlet iMenu := GetActiveMenuMode\nif iMenu == 1001\n  CloseActiveMenu\n  con_CloseAllMenus\n  ClickMenuButton \"MessageMenu#1\"\nelseif iMenu != 0\n  CloseActiveMenu\nendif\nSetFunctionValue iMenu\nEnd",
+      "field": "menu_before_12",
+      "label": "menu_before_12"
+    },
+    {
+      "frames": 5
+    },
+    {
+      "query": "int iMenu\nBegin Function {}\nlet iMenu := GetActiveMenuMode\nif iMenu == 1001\n  CloseActiveMenu\n  con_CloseAllMenus\n  ClickMenuButton \"MessageMenu#1\"\nelseif iMenu != 0\n  CloseActiveMenu\nendif\nSetFunctionValue iMenu\nEnd",
+      "field": "menu_before_13",
+      "label": "menu_before_13"
+    },
+    {
+      "frames": 5
+    },
+    {
+      "query": "int iMenu\nBegin Function {}\nlet iMenu := GetActiveMenuMode\nif iMenu == 1001\n  CloseActiveMenu\n  con_CloseAllMenus\n  ClickMenuButton \"MessageMenu#1\"\nelseif iMenu != 0\n  CloseActiveMenu\nendif\nSetFunctionValue iMenu\nEnd",
+      "field": "menu_before_14",
+      "label": "menu_before_14"
+    },
+    {
+      "frames": 5
+    },
+    {
+      "query": "int iMenu\nBegin Function {}\nlet iMenu := GetActiveMenuMode\nif iMenu == 1001\n  CloseActiveMenu\n  con_CloseAllMenus\n  ClickMenuButton \"MessageMenu#1\"\nelseif iMenu != 0\n  CloseActiveMenu\nendif\nSetFunctionValue iMenu\nEnd",
+      "field": "menu_before_15",
+      "label": "menu_before_15"
+    },
+    {
+      "frames": 5
+    },
+    {
+      "query": "int iMenu\nBegin Function {}\nlet iMenu := GetActiveMenuMode\nif iMenu == 1001\n  CloseActiveMenu\n  con_CloseAllMenus\n  ClickMenuButton \"MessageMenu#1\"\nelseif iMenu != 0\n  CloseActiveMenu\nendif\nSetFunctionValue iMenu\nEnd",
+      "field": "menu_before_16",
+      "label": "menu_before_16"
+    },
+    {
+      "frames": 5
+    },
+    {
+      "query": "int iMenu\nBegin Function {}\nlet iMenu := GetActiveMenuMode\nif iMenu == 1001\n  CloseActiveMenu\n  con_CloseAllMenus\n  ClickMenuButton \"MessageMenu#1\"\nelseif iMenu != 0\n  CloseActiveMenu\nendif\nSetFunctionValue iMenu\nEnd",
+      "field": "menu_before_17",
+      "label": "menu_before_17"
+    },
+    {
+      "frames": 5
+    },
+    {
+      "query": "int iMenu\nBegin Function {}\nlet iMenu := GetActiveMenuMode\nif iMenu == 1001\n  CloseActiveMenu\n  con_CloseAllMenus\n  ClickMenuButton \"MessageMenu#1\"\nelseif iMenu != 0\n  CloseActiveMenu\nendif\nSetFunctionValue iMenu\nEnd",
+      "field": "menu_before_18",
+      "label": "menu_before_18"
+    },
+    {
+      "query": "Begin Function {}\nSetFunctionValue (GetActiveMenuMode)\nEnd",
+      "label": "menu_mode",
+      "field": "menu_mode"
+    },
+    {
+      "query": "Begin Function {}\n  SetPCCanUsePowerArmor 0\n  int iTraining = GetPCCanUsePowerArmor\n  PrintToConsole \"T108_PA|off_a|can_use=%g\" iTraining\n  string_var sOut = sv_Construct \"T108_PA|off_a|can_use=%g\" iTraining\n  SetFunctionValue sOut\nEnd",
+      "field": "power_armor_off_a",
+      "label": "power_armor_off_a"
+    },
+    {
+      "query": "Begin Function {}\ncon_Save fosprobe_pa_off_a\nSetFunctionValue 1\nEnd",
+      "label": "con_Save fosprobe_pa_off_a",
+      "field": "con_Save fosprobe_pa_off_a"
+    },
+    {
+      "frames": 60
+    },
+    {
+      "query": "Begin Function {}\n  SetPCCanUsePowerArmor 1\n  int iTraining = GetPCCanUsePowerArmor\n  PrintToConsole \"T108_PA|on|can_use=%g\" iTraining\n  string_var sOut = sv_Construct \"T108_PA|on|can_use=%g\" iTraining\n  SetFunctionValue sOut\nEnd",
+      "field": "power_armor_on",
+      "label": "power_armor_on"
+    },
+    {
+      "query": "Begin Function {}\ncon_Save fosprobe_pa_on\nSetFunctionValue 1\nEnd",
+      "label": "con_Save fosprobe_pa_on",
+      "field": "con_Save fosprobe_pa_on"
+    },
+    {
+      "frames": 60
+    },
+    {
+      "query": "Begin Function {}\n  SetPCCanUsePowerArmor 0\n  int iTraining = GetPCCanUsePowerArmor\n  PrintToConsole \"T108_PA|off_b|can_use=%g\" iTraining\n  string_var sOut = sv_Construct \"T108_PA|off_b|can_use=%g\" iTraining\n  SetFunctionValue sOut\nEnd",
+      "field": "power_armor_off_b",
+      "label": "power_armor_off_b"
+    },
+    {
+      "query": "Begin Function {}\ncon_Save fosprobe_pa_off_b\nSetFunctionValue 1\nEnd",
+      "label": "con_Save fosprobe_pa_off_b",
+      "field": "con_Save fosprobe_pa_off_b"
+    },
+    {
+      "frames": 60
+    }
+  ]
+}

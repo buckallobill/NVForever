@@ -1,0 +1,10 @@
+id = "bounty"
+name = "Bounty"
+version = "0.1.0"
+api = "0.1"
+component = "mod.wasm"
+authors = ["NVForever contributors"]
+license = "MIT OR Apache-2.0"
+description = "Scales damage and awards a cap on qualifying player hits."
+permissions = ["config", "events", "hooks", "game.read", "game.write"]
+function-prefix = "Bounty_"

@@ -25,6 +25,22 @@ pub struct NavRecords {
     pub errors: Vec<(u32, String)>,
 }
 
+/// Resolve the cell owning a NAVM's innermost cell subgroup.
+pub fn navm_containing_cell(lo: &LoadOrder, plugin: usize, stack: &[&GroupHeader]) -> Option<u32> {
+    stack
+        .iter()
+        .rev()
+        .find(|group| {
+            matches!(
+                group.group_type,
+                group_type::CELL_PERSISTENT_CHILDREN
+                    | group_type::CELL_TEMPORARY_CHILDREN
+                    | group_type::CELL_VISIBLE_DISTANT_CHILDREN
+            )
+        })
+        .and_then(|group| lo.to_global(plugin, group.label_u32()))
+}
+
 impl NavRecords {
     /// Read every NAVM and NAVI record of the load order (in parallel; deterministic).
     pub fn read(lo: &LoadOrder) -> NavRecords {
@@ -34,18 +50,7 @@ impl NavRecords {
         for (pi, p) in lo.plugins.iter().enumerate() {
             visit_records(&p.nodes[1..], &mut |r, stack: &[&GroupHeader]| match &r.header.sig {
                 b"NAVM" => {
-                    let cell = stack
-                        .iter()
-                        .rev()
-                        .find(|g| {
-                            matches!(
-                                g.group_type,
-                                group_type::CELL_PERSISTENT_CHILDREN
-                                    | group_type::CELL_TEMPORARY_CHILDREN
-                                    | group_type::CELL_VISIBLE_DISTANT_CHILDREN
-                            )
-                        })
-                        .and_then(|g| lo.to_global(pi, g.label_u32()));
+                    let cell = navm_containing_cell(lo, pi, stack);
                     found.push((pi, r, cell));
                 }
                 b"NAVI" => navi.push((pi, r)),

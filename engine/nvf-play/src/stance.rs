@@ -57,6 +57,10 @@ pub struct StanceMotion {
 /// binding cannot be rebound or cleared (`crate::bindings::rebind`). Without
 /// [`MovementInertia`] nothing is greyed.
 pub fn binding_greyed(world: &World, c: Control) -> Option<&'static str> {
+    // The vanity camera's key, with its switch off (`crate::vanity`).
+    if c == Control::VanityCamera {
+        return crate::vanity::key_greyed(world);
+    }
     let m = world.get_resource::<MovementInertia>()?;
     let (own, why) = match c {
         Control::Sprint => (m.sprint, SPRINT_OFF),

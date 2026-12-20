@@ -71,6 +71,50 @@ impact object (none), 5 enchantment (none), **6 image-space modifier 019CED**
 [observed: expltraitform.*]. The page gives the range as 0–4 but lists 5 and 6, and 6
 returns a form [documented: GetExplosionTraitForm; observed]. NVForever accepts 0–6.
 
+Session overrides (`SetExplosionTraitForm`, `SetExplosionFlag`, `SetExplosionTraitNumeric`,
+`SetExplosionSound`) are kept in `Game::field_overrides` and exposed through the typed
+session reader `Game::explosion_traits` and `Game::explosion_flag` [design]:
+- `SetExplosionTraitForm` and `SetExplosionFlag` require an `EXPL` form (or a
+  `TempCloneForm` clone of one) so unrelated records are not mutated; `SetExplosionFlag`
+  accepts flag IDs `1..32` (matching `GetExplosionFlag`, leaving bit 0 `Radius in BS
+  Units`, `-1`, and `32` rejected/0) and numeric traits `0..=7` round-trip on cloned `EXPL` records isolated from originals while trait `8` and non-`EXPL` forms return `0` [observed: 2026-11-25, `GSDocMitchellHouse` (`0x00103DF9`), Fallout: New Vegas 1.4.0.525 + xNVSE 6.4.9 + JIP LN NVSE 57.30 (5730), 10 official base masters, read-only `PrintToConsole` probe `w6d12_25_explosion_flags_bit0_to_32_and_numeric_traits_all` (`tools/capture/nvse/catalogs/wave6d12_magic_effects_explosions_proj.json`): `fl(0=0->0,1=0->1,2=0,3=1,4=0,5=0,6=1,7=0->1,m1=0,b32=0)|kd(0,1,1,1,1)|num(250,100->0,192,768,0,0,0,t7=0->9->44,t8=0,o1=100,ca=0)`; no DLL or source consulted].
+- Omitting the 3rd argument (`SetExplosionTraitForm expl slot`) clears any slot `0..=6`
+  (including slot `4`) to `0`, whereas passing an explicit null ref (`0`) is a no-op
+  across all slots, reconciling `gaps7` (omitted 3rd arg clears slot `4`) and `w4d_27`
+  (explicit `rNull = 0` leaves slot `4` unchanged) [observed: `gaps7` (`4` clear/set);
+  Fallout: New Vegas 1.4.0.525 + xNVSE 6.4.9 + JIP LN 57.30, 2026-11-24,
+  `GSDocMitchellHouse` (`0x00103DF9`), 10 official base masters, isolated clean-room
+  staging copy (read-only `PrintToConsole` probe; zero writes to game install or Saves),
+  `w4h_02_explosion_slot4_reconcile` (`tools/capture/nvse/catalogs/wave4h_reconcile.json`,
+  #3803): `PROBE|w4h_02_explosion_slot4_reconcile|esmPop4=0/223|s4(0=00000000,set=0000003B,null=0000003B,lit0(0)=0000003B,omit(1)=00000000)|s0(0=00014BFF,null=00014BFF,omit=00000000)|s5(0=001758E2,null=001758E2,omit=00000000)|s6(0=00019CED,null=00019CED,omit=00000000)`;
+  zero DLL, PDB, or third-party source consulted]. Slots `1`, `2`, and `3` confirm valid-set, explicit-null no-op, wrong-type-clears, and omitted-clears, while slots `5` and `6` confirm valid-set and wrong-type-clears (their explicit-null no-op and omitted-clears were already observed in `w4h_02`) [observed: 2026-11-25, `GSDocMitchellHouse` (`0x00103DF9`), Fallout: New Vegas 1.4.0.525 + xNVSE 6.4.9 + JIP LN NVSE 57.30 (5730), 10 official base masters, read-only `PrintToConsole` probe `w6d12_26_explosion_trait_form_slots_1_2_3_5_6_matrix` (`tools/capture/nvse/catalogs/wave6d12_magic_effects_explosions_proj.json`): `s1(0000012C,0000012C,00000000,00000000)|s2(0000012C,0000012C,00000000,00000000)|s3(00019083,00019083,00000000,00000000)|s5(0003A36B,00000000)|s6(00000164,00000000)`; no DLL or source consulted]. For non-null replacement forms,
+  typed slots (`0` `LIGH`, `1`/`2` `SOUN`, `3` `IPDS`, `5` `ENCH`, `6` `IMAD`, following
+  `TempCloneForm` originals) clear to `0` on a wrong-type form [observed: Fallout: New
+  Vegas 1.4.0.525 + xNVSE 6.4.9 + JIP LN 57.30, 2026-11-23, `GSDocMitchellHouse`
+  (`0x00103DF9`), 10 official base masters, `jip_24_expl_trait_form_type_check`
+  (`tools/capture/nvse/catalogs/wave4a_extenders.json`):
+  `PROBE|jip_24_expl_trait_form_type_check|s0:00014BFF->00000000(eq0=1,eqSt=0)|s4:00000000->00015169(eqSt=1)`;
+  no DLL or source consulted; hypothesis: slots `1`, `2`, `3`, `5`, `6` follow the same
+  clear-on-mismatch rule], while slot `4` (`INAM`) accepts any non-null form without type
+  checking (including `STAT`, `MISC`, `ALCH`, and non-placeable `FACT`) [observed:
+  Fallout: New Vegas 1.4.0.525 + xNVSE 6.4.9 + JIP LN 57.30, 2026-11-24,
+  `GSDocMitchellHouse` (`0x00103DF9`), 10 official base masters,
+  `w4d_27_expl_inam_placeable` (`tools/capture/nvse/catalogs/wave4d_extenders.json`,
+  #3679): `PROBE|w4d_27_expl_inam_placeable|f0=00000000|stat=0000003B|misc=0000000F|alch=00015169|fac=0001B2A4|clr=0001B2A4`;
+  no DLL or source consulted].
+- `TempCloneForm` snapshots all effective `EXPL` fields (`DATA` numeric/form/flag slots,
+  `INAM`, `EITM`, `MNAM`, `MODL`) onto the new clone (`Game::snapshot_explosion_traits`),
+  so pre-clone edits carry over while post-clone edits on the original or parent clone
+  stay isolated from existing clones [design].
+- Core `fnv-game` consumers wired to `Game::explosion_traits`: `Game::apply_explosion_effect`
+  (live `EITM`), `Game::explosive_from_explosion` (`pickpocket::explosive_harms` /
+  `plant_explosive` live damage and `EITM`), `Game::add_explosion_radiation_zone` (live
+  radiation level/dissipation/radius and blast radius), `Game::explosion_hit_damage`
+  (`ShowOff:OnExplosionHit`), and `Game::explosion_placed` (live `DATA/radius` override
+  and `TempCloneForm` base support) [design]. Engine rendering, audio, knockdown, LOS,
+  and image-space consumers remain follow-ups, and original-game capture parity for
+  wrong-type form rejection and clone-of-clone isolation remain unqualified.
+
 ## 3. Ammo (AMMO)
 
 `GetAmmoTraitNumeric ammo n` [documented: GetAmmoTraitNumeric]:
@@ -84,7 +128,12 @@ returns a form [documented: GetExplosionTraitForm; observed]. NVForever accepts 
 
 The page gives the range 0–2 but lists 3, and 3 works [observed: ammotrait.*].
 GetAmmoProjectile → DAT2 projectile: Ammo12GaSlug → 12GaSlugProjectile; Ammo10mm →
-none [observed: ammoproj.*].
+none [observed: ammoproj.*]. Session `AMMO` traits, `DATA/flags` (bit 0 Ignores Normal
+Weapon Resistance, bit 1 Non-Playable synced with `SetIsPlayable` / `LNSetIsPlayable`),
+`SetAmmoConsumedPercent` (validating `AMMO` and finite f32 range), `SetAmmoName`,
+`SetWeight`, and `AMEF` overrides are exposed through `Game::ammo_traits`,
+`Game::ammo_flag`, and `Game::ammo_effect_traits` with `TempCloneForm` snapshot isolation
+(`jip-records-7.md` §1) [design].
 
 ## 4. Weapons (WEAP)
 
@@ -119,6 +168,8 @@ a byte search of FalloutNV.esm for `.rdt`, 16 records].
 
 All of the above are pure record lookups on fnv-esm's decoded records (with overrides
 from later plugins). Flag getters test bit n of the flags field. A trait number outside
-the table gives 0 [hypothesis: not probed]. The setters (SetProjectileTraitNumeric,
+the table gives 0 [observed: Fallout: New Vegas 1.4.0.525 + xNVSE 6.4.9 + JIP LN 57.30
+with the 10 official base masters, clean-room script probe jip_25_expl_trait_out_of_range
+(GetExplosionTraitNumeric): 0,0; no DLL or source consulted]. The setters (SetProjectileTraitNumeric,
 SetExplosionTraitNumeric …) change the loaded form for the session, as the base game's
 form setters do.

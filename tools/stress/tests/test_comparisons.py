@@ -209,6 +209,12 @@ class CaptureTest(unittest.TestCase):
             r[-1]["seq"] += 1
         self.assertEqual(self.consume(diagnostic)["outcome"], "valid")
 
+    def test_code_mod_frame_accepts_full_timing_map_with_a_bounded_base_record(self):
+        timings = {f"hello-{i:034}": (1 << 64) - 1 for i in range(256)}
+        self.assertEqual(self.consume(lambda r: r[3].update(codemod_ns=timings))["outcome"], "valid")
+        self.assertEqual(self.consume(lambda r: r[3].update(codemod_ns={"hello": -1}))["outcome"], "invalid")
+        self.assertEqual(self.consume(lambda r: r[3].update(codemod_ns={"hello": 1}, extra="x" * 8192))["outcome"], "invalid")
+
     def test_bounds_header_reasons_and_unexpected_nonfinite_fields(self):
         for change in (lambda r: r[0].update(width_px=True), lambda r: r[0].update(build_features=["x", "x"]),
                        lambda r: r[0].update(adapter="x" * 1025), lambda r: r[3].update(extra=float("nan")),
@@ -511,6 +517,25 @@ class IntegrationTest(unittest.TestCase):
             args.exe_candidate = args.exe_base
             with self.assertRaises(SystemExit), mock.patch.object(cli, "context", side_effect=AssertionError("must not create output")):
                 cli.main(["compare", "battle", "--exe-base", str(args.exe_base), "--exe-candidate", str(args.exe_base)])
+
+    def test_soak_whose_events_leave_no_window_is_refused_before_launch(self):
+        def parse(*extra):
+            return cli.parser().parse_args(["compare", "soak", "--exe-base", "a", "--exe-candidate", "b", *extra])
+        why = cli.soak_window_refusal(parse())
+        self.assertIn("an event every 20 s leaves no uninterrupted 10 s settle and 30 s measurement window", why)
+        self.assertIsNone(cli.soak_window_refusal(parse("--event-every", "60")))
+        self.assertIsNone(cli.soak_window_refusal(parse("--settle-seconds", "4", "--measure-seconds", "10")))
+        self.assertIsNotNone(cli.soak_window_refusal(parse("--event-every", "40")))
+        tour = cli.parser().parse_args(["compare", "tour", "--exe-base", "a", "--exe-candidate", "b"])
+        self.assertIsNone(cli.soak_window_refusal(tour))
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            base, candidate = root / "a.exe", root / "b.exe"
+            base.write_text("x")
+            candidate.write_text("y")
+            with self.assertRaises(SystemExit) as refused, mock.patch.object(cli, "context", side_effect=AssertionError("must not create output")):
+                cli.main(["compare", "soak", "--exe-base", str(base), "--exe-candidate", str(candidate)])
+            self.assertIn("compare soak:", str(refused.exception))
 
     def test_registered_future_scene_uses_generic_parser_and_dispatch(self):
         configured = {"configure": lambda p: p.add_argument("--aid", action="append", default=[]),

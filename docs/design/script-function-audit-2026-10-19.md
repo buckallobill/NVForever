@@ -52,6 +52,8 @@ observer session 2026-10-19), §4 what is left and why.
 | SetWeaponHealthPerc | no cap | at most 99.83 % | wiki SetWeaponHealthPerc |
 | IsWeaponOut | 1 for a weaponless creature in combat | 0 | wiki IsWeaponOut notes |
 | SetFactionRank / AddToFaction | rank −2 read back −2 | below −1 reads −1 [hypothesis] | wiki example: −1 removes |
+| SetFactionRank (base form) | wrote only to the calling reference, leaving sibling and newly spawned references unchanged | `crates/fnv-game/src/functions/actor.rs::set_faction_rank` also persists `FACT` rank updates to `FormChanges::base_faction_ranks` (clearing any stale session `SetBaseFactionRank` entry) and invalidates kept faction/relation caches so newly spawned actors inherit the rank across saves [documented], existing sibling references also pick up the base override [hypothesis], and unique non-player actors are included while keeping `PlayerRef` per-reference via `extra` precedence [design] (`rank.max(-1)` on the base override [design], preserving per-reference `extra` precedence, direct actor-base calls without `extra` pollution, and `AddToFaction` as reference-only) | `schemas/script/notes.json` `SetFactionRank` / `AddToFaction` |
+| AddSpell (base form) | wrote only to the calling reference, leaving sibling and newly spawned references unchanged | `crates/fnv-game/src/functions/magic.rs::add_spell` also persists non-player actor spells to `FormChanges::base_spells` (following `template_spells`, inherited by newly spawned references [documented: `schemas/script/notes.json` `AddSpell`] and synced into already-existing sibling references via `Game::sync_base_spells` from `sync_actor_effects` [hypothesis], and surfaced by base spell-list queries), including unique non-player actors alongside non-unique actors while keeping `PlayerRef` per-reference, direct actor-base calls free of `extra` pollution, and per-reference `RemoveSpell` exclusions (`RefExtra::removed_spells`) intact [design] | `schemas/script/notes.json` `AddSpell` |
 | SetInCharGen | stored, never read | no level-up while set; the earned levels come after | wiki SetInCharGen |
 | SetQuestDelay | 0 fell back to the quest's DATA delay | 5 s | wiki: "Setting delay to 0 tells the quest to process at the INI setting default (5 seconds)" |
 | EnableFastTravel | a cell change gave waiting back too; `0 0 1` then `0 0 0` overwrote the keep | only travel comes back; a kept ban ignores a later ban without keep (the general rule [hypothesis]) | wiki EnableFastTravel examples |
@@ -61,8 +63,11 @@ observer session 2026-10-19), §4 what is left and why.
 | SetUnconscious | on a dead actor only set the flag | brings it back first, no get-up animation | wiki SetUnconscious notes |
 | SetCriticalStage | stored only | GooEnd and DisintegrateEnd hide the reference and take its hit volume and ragdoll out (it stays enabled [hypothesis]); GooStart/DisintegrateStart ragdoll effects and static collision of culled non-actors not built | wiki SetCriticalStage |
 | GetAngle X on the player | always 0 | the view pitch, −89 looking up, 89 at the feet; things placed at or moved onto the player stay upright [hypothesis] | wiki GetAngle |
+| SetAngle / SetAngleEx / Rotate on the player (Z heading) | stored on `PLAYER_REF` only, never read back into the live view | Z axis (heading) mirrored and applied to `Player::heading` around `PlaySet::Scripts` via `sync_player_heading_to_sim` and `apply_script_player_heading` in `engine/nvf-play/src/script.rs` (`rem_euclid(TAU)` normalization, non-finite skip, and dropping writes under `ViewDriven(true)` are [design]); X axis (pitch) left untouched pending `docs/handoff/observer-checks.md` check #124 | wiki SetAngle; `docs/handoff/observer-checks.md` #124 |
 | SetSecuritronExpression | lost on load | kept in saves (`GameSnapshot::securitron_faces`, old saves load) | wiki: "persists across saves and game restarts" |
 | MoveToMarkerWithFade | a plain MoveTo (273 shipped calls) | fades out, waits `FADE_OUT_HOLD` [hypothesis, capture asked], moves, fades in; the player and disabled references move at once [hypothesis]; pending moves are saved | wiki MoveToMarkerWithFade |
+| RemoveScriptPackage ending a ForceFlee | dropped only the script package; the flight went on (`IsFleeing` 1, procedure 16 `FLEE`) | also ends a flight a function started (`Flight::forced`, set by `ForceFlee`), with or without an earlier AddScriptPackage, and the actor chooses its package again; the combat AI's own morale flights stay [design]; see `crates/fnv-game/src/functions/actor.rs::remove_script_package` | `schemas/script/notes.json` RemoveScriptPackage: "it cancels one a function started" [documented] |
+| GetCombatTarget on the player | always returned 0 because `PLAYER_REF` has no NPC `Awareness` entry | `crates/fnv-game/src/awareness.rs::combat_target_of` resolves `PLAYER_REF` from ITR's `ForceCombatTarget`, else the living aimed-at actor within `fAutoAimMaxDistance` (`current_pc_target`), else the last living actor struck by the player within `PLAYER_HIT_TARGET_SECONDS` (5 s) without firing `pctargetchange` (`CTDA` `RunOn::CombatTarget` follows automatically; `IsCombatTarget` mirrors `combat_target_of` [hypothesis: unverified in the original whether `player.IsCombatTarget` mirrors `player.GetCombatTarget`'s aimed/hit target]; `IsInCombatWith` on `PLAYER_REF` stays gated on actual combat) [hypothesis: 5 s hit-target decay window matching `hud_target::HIT_SECONDS`; design: dead/absent-space filtering and clearing hit fallback only when reticle locks onto a different valid living actor] | `schemas/script/notes.json` `GetCombatTarget` [documented] |
 
 ## 3. Waiting for game captures
 
@@ -85,9 +90,9 @@ stays as it is until the answer comes back.
 
 ## 4. Left, with the reason
 
-- **Low, not done here**: player SetAngle read back into the view, RemoveScriptPackage
-  ending a ForceFlee, AddSpell and SetFactionRank on the base of non-unique actors,
-  SetItemValue and SetMinimalUse (stored, never read), GetCombatTarget on the player,
+- **Low, not done here**: player SetAngle X (pitch) read back into the view (pending
+  observer check #124),
+  SetItemValue and SetMinimalUse (stored, never read),
   GetLineOfSight from the player to objects, PlayBink `muteAudio 0`, StartConversation's
   walk to the target, PlayMagicShaderVisuals' perspective, ShowMessage's per-FormID text,
   console ToggleDetection/ToggleGodMode (VATS AP)/ToggleActorsAI on one reference,

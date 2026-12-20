@@ -22,9 +22,12 @@ use std::collections::HashMap;
 /// This file's session state (not saved).
 #[derive(Debug, Default)]
 pub struct Jip4State {
-    /// SetQuestFlag's changes to the record flags of a quest (IDs 2–5 and 7), as the
+    /// SetQuestFlag's changes to the record flags of a quest (IDs 2–4 and 7), as the
     /// whole flag byte.
     pub quest_flags: HashMap<FormId, u8>,
+    /// Explicit `SetQuestFlag q 5 on` session overrides so clearing flag 5 (`0`) overrides
+    /// the Pip-Boy-shown fallback [observed: `w6d2_26_quest_flag_5_clear_and_all_bits`].
+    pub quest_flag5: HashMap<FormId, bool>,
     /// Invalidates placed-light and light-backed emittance consumers. Values remain
     /// in canonical field_overrides (light-session-consumers.md).
     pub light_revision: u64,
@@ -320,12 +323,24 @@ fn climate_trait(g: &Game, c: FormId, t: i64) -> f64 {
 
 fn set_climate_trait(g: &mut Game, c: FormId, t: i64, v: f64) {
     const SUN: [&str; 4] = ["sunrise_begin", "sunrise_end", "sunset_begin", "sunset_end"];
+    if g.data.sig(g.unclone(c)) != Some(*b"CLMT") || !v.is_finite() {
+        return;
+    }
     match t {
-        0..=3 => set(g, c, "TNAM", SUN[t as usize], XVal::Num((v / 10.0).trunc().clamp(0.0, 255.0))),
+        0..=3 => {
+            let units = ((v.trunc() as i64 as u32) / 10).min(143);
+            set(g, c, "TNAM", SUN[t as usize], XVal::Num(f64::from(units)));
+        }
         4 => set(g, c, "TNAM", "volatility", XVal::Num(v.trunc().clamp(0.0, 255.0))),
         5 | 6 => {
             let now = get_num(g, c, "TNAM", "moons_phase_length") as u64;
-            let new = if t == 5 { (now & 0x3F) | (((v as u64) & 3) << 6) } else { (now & 0xC0) | ((v as u64) & 0x3F) };
+            let new = if t == 5 {
+                let moons = (v.trunc() as i64).clamp(0, 3) as u64;
+                (now & 0x3F) | (moons << 6)
+            } else {
+                let phase = (v.trunc() as i64).clamp(0, 63) as u64;
+                (now & 0xC0) | phase
+            };
             set(g, c, "TNAM", "moons_phase_length", XVal::Num(new as f64));
         }
         _ => {}
@@ -360,8 +375,12 @@ impl Game<'_> {
     /// GetQuestFlag's IDs 0–7 [documented: GetQuestFlag]: 0 running, 1 completed and 6
     /// failed are the quest's state; 2 and 3 are the record's DATA bits of the same
     /// number; 4 (set running on reset) is DATA bit 0, "Start Game Enabled" [documented:
-    /// the page's note, Start Game Enabled is flags 0 and 4]; 5 (shown in the Pip-Boy) a
-    /// named quest that runs or ran [hypothesis]; 7 unknown, kept as set.
+    /// the page's note, Start Game Enabled is flags 0 and 4]; 5 (shown in the Pip-Boy)
+    /// reads an explicit `SetQuestFlag q 5 0/1` override first, otherwise bit `0x20` or
+    /// a named quest that has completed or displayed/completed an objective [observed:
+    /// `w6d2_26_quest_flag_5_clear_and_all_bits`, running named `VCG01` starts `0`,
+    /// `SetQuestFlag 5 1` -> `1`, `SetQuestFlag 5 0` -> `0`; hypothesis: objective/
+    /// completion fallback]; 7 unknown, kept as set.
     fn jip4_quest_flag(&self, q: FormId, id: i64) -> bool {
         let s = self.quests.get(&q);
         let bits = self.jip4_quest_bits(q);
@@ -371,8 +390,14 @@ impl Game<'_> {
             6 => s.is_some_and(|s| s.failed),
             2 | 3 => bits & (1 << id) != 0,
             4 => bits & 1 != 0,
-            5 if self.gaps.jip4.quest_flags.get(&q).is_some_and(|b| b & 0x20 != 0) => true,
-            5 => self.data.quests.get(&q).is_some_and(|d| d.name.as_deref().is_some_and(|n| !n.is_empty())) && s.is_some_and(|s| s.running || s.completed),
+            5 => {
+                if let Some(&on) = self.gaps.jip4.quest_flag5.get(&q) {
+                    return on;
+                }
+                bits & 0x20 != 0
+                    || (self.data.quests.get(&q).is_some_and(|d| d.name.as_deref().is_some_and(|n| !n.is_empty()))
+                        && s.is_some_and(|s| s.completed || s.objectives.values().any(|o| o.displayed || o.completed)))
+            }
             7 => bits & 0x80 != 0,
             _ => false,
         }
@@ -383,7 +408,13 @@ impl Game<'_> {
             0 => self.quest(q).running = on,
             1 => self.quest(q).completed = on,
             6 => self.quest(q).failed = on,
-            2..=5 | 7 => {
+            5 => {
+                self.gaps.jip4.quest_flag5.insert(q, on);
+                let now = self.jip4_quest_bits(q);
+                let new = if on { now | 0x20 } else { now & !0x20 };
+                self.gaps.jip4.quest_flags.insert(q, new);
+            }
+            2..=4 | 7 => {
                 let bit = if id == 4 { 1u8 } else { 1u8 << id };
                 let now = self.jip4_quest_bits(q);
                 let new = if on { now | bit } else { now & !bit };
@@ -396,31 +427,43 @@ impl Game<'_> {
     /// GetPCDetectionState [documented: its page, 0 hidden, 1 caution, 2 detected, 3
     /// danger]: the highest band any actor has the player in (`detection::Detections`);
     /// detected by an actor fighting the player is danger [hypothesis: the split of 2 and
-    /// 3]; no measure reads 0.
+    /// 3], whichever detector scores highest: a friend surer of the player than the enemy
+    /// does not hide the fight (#7052); no measure reads 0.
     fn jip4_pc_detection(&self) -> f64 {
         use crate::detection::Band;
+        let fights_player = |who: FormId| self.combat_target_of(who) == Some(FormId::PLAYER_REF);
         match self.detection.highest(FormId::PLAYER_REF) {
             None => 0.0,
             Some((_, d)) if d.band == Band::Hidden => 0.0,
             Some((_, d)) if d.band == Band::Noticed => 1.0,
-            Some((who, _)) if self.combat_target_of(who) == Some(FormId::PLAYER_REF) => 3.0,
+            Some(_) if !self.detection.detected_by(FormId::PLAYER_REF, fights_player).is_empty() => 3.0,
             Some(_) => 2.0,
         }
     }
 
-    /// An effect from a poison on the actor: an active effect whose source is an
-    /// ingestible all of whose effects are hostile and detrimental (GetIsPoison's rule,
-    /// `nvse_gaps`) [documented: GetIsPoisoned, "under the influence of a poison-type
-    /// effect"; hypothesis: the rule].
+    /// Whether the actor has an active poison or hostile+detrimental timed SPEL magic effect
+    /// (covering poison SPELs, ALCH poisons, and hostile+detrimental SPEL effects such as
+    /// SpellFlamerEffect while excluding beneficial or mixed non-poison ALCH ingestibles)
+    /// [documented: GetIsPoisoned; observed:
+    /// w6d12_38_getispoisoned_all_sources_and_antivenom_clear; design: ignoring inactive
+    /// (`!e.inactive`) and permanent (`!e.permanent`) effects and scoping the non-`is_poison`
+    /// Hostile+Detrimental branch to `SPEL` sources].
     fn jip4_poisoned(&self, a: FormId) -> bool {
-        self.effects.iter().filter(|e| e.target == a).any(|e| {
-            self.data.sig(e.source) == Some(*b"ALCH") && {
-                let list = self.data.effect_items.get(&e.source).map(Vec::as_slice).unwrap_or_default();
-                !list.is_empty() && list.iter().all(|x| self.data.magic_effects.get(&x.effect).is_some_and(|m| m.flags & 0x5 == 0x5))
-            }
+        use crate::data::MagicEffectDef;
+        self.effects.iter().filter(|e| e.target == a && !e.inactive).any(|e| {
+            self.is_poison(e.source)
+                || (!e.permanent
+                    && self.data.sig(self.unclone(e.source)) == Some(*b"SPEL")
+                    && self
+                        .magic_effect_def(e.effect)
+                        .is_some_and(|m| m.has(MagicEffectDef::HOSTILE) && m.has(MagicEffectDef::DETRIMENTAL)))
         })
     }
 }
+
+#[cfg(test)]
+#[path = "w6d12_getispoisoned_tests.rs"]
+mod w6d12_getispoisoned_tests;
 
 /// The functions of this file; `None` for any other name.
 pub(crate) fn call(g: &mut Game, name: &str, subject: Option<FormId>, args: &[XVal]) -> Option<Result<XVal, String>> {
@@ -443,14 +486,16 @@ pub(crate) fn call(g: &mut Game, name: &str, subject: Option<FormId>, args: &[XV
             if let Some((s, p)) = class_trait(k) {
                 set(g, f0, s, &p, XVal::Num(v));
             }
-            XVal::Num(v)
+            zero
         }
         // Combat styles [documented: Get/SetCombatStyleFlag, the flag IDs are CSTD flags'
         // bits as the schema names them; Get/SetCombatStyleTraitNumeric].
-        "getcombatstyleflag" => yes((0..32).contains(&k) && combat_style_flags(g, f0) & (1u64 << k) != 0),
+        // CSTD flags are strictly 16-bit (bits 0..=15; bits >= 16 ignored/read 0)
+        // [observed: w6d6_37_combat_style_flags_and_bounds, w6d6p2_37b_csty_flag_bit16_cutoff].
+        "getcombatstyleflag" => yes((0..16).contains(&k) && combat_style_flags(g, f0) & (1u64 << k) != 0),
         "setcombatstyleflag" => {
             let on = num(args, 2, 0.0) != 0.0;
-            if (0..32).contains(&k) && g.edit_combat_style(f0, |style| write_combat_style_flag(style, k, on)) {
+            if (0..16).contains(&k) && g.edit_combat_style(f0, |style| write_combat_style_flag(style, k, on)) {
                 let now = combat_style_flags(g, f0);
                 let new = if on { now | (1u64 << k) } else { now & !(1u64 << k) };
                 set(g, f0, "CSTD", "flags", XVal::Num(new as f64));
@@ -479,12 +524,25 @@ pub(crate) fn call(g: &mut Game, name: &str, subject: Option<FormId>, args: &[XV
             zero
         }
         "getlighttraitnumeric" => XVal::Num(light_trait(k).map_or(0.0, |(s, p)| get_num(g, f0, s, p))),
+        // Channel 1 (`r`) wraps modulo 256, channel 0 (`rad`) preserves signed radius, and
+        // non-`LIGH` forms are ignored [observed: `w6d2_22_light_grass_txst_traits_and_flags`];
+        // channels 2..=3 (`g`/`b`) mod-256 wrap and `.trunc()` are [hypothesis], and
+        // `raw.is_finite()` is [design].
         "setlighttraitnumeric" => {
-            if let Some((s, p)) = light_trait(k) {
-                let value = num(args, 2, 0.0);
-                let changed = get_num(g, f0, s, p) != value;
-                set(g, f0, s, p, XVal::Num(value));
-                if changed { g.gaps.jip4.light_revision = g.gaps.jip4.light_revision.wrapping_add(1); }
+            if g.data.sig(g.unclone(f0)) == Some(*b"LIGH") {
+                if let Some((s, p)) = light_trait(k) {
+                    let raw = num(args, 2, 0.0);
+                    if raw.is_finite() {
+                        let value = match k {
+                            0 => raw.trunc(),
+                            1..=3 => (raw.trunc() as i64).rem_euclid(256) as f64,
+                            _ => raw,
+                        };
+                        let changed = get_num(g, f0, s, p) != value;
+                        set(g, f0, s, p, XVal::Num(value));
+                        if changed { g.gaps.jip4.light_revision = g.gaps.jip4.light_revision.wrapping_add(1); }
+                    }
+                }
             }
             zero
         }
@@ -522,10 +580,21 @@ pub(crate) fn call(g: &mut Game, name: &str, subject: Option<FormId>, args: &[XV
             g.jip4_set_quest_flag(f0, k, num(args, 2, 0.0) != 0.0);
             zero
         }
-        // Factions: the reputation (WMI1) [documented: Get/SetFactionReputationType].
+        // Factions: the reputation (WMI1) [documented: Get/SetFactionReputationType;
+        // observed: `w6d2p5_01_faction_reputation_validate` — non-REPU and explicit 0 are no-ops,
+        // omitted arg clears WMI1 to 0; design/hypothesis: FACT-target validation and
+        // TempCloneForm unclone() resolution].
         "getfactionreputationtype" => XVal::Ref(get_form(g, f0, "WMI1", "")),
         "setfactionreputationtype" => {
-            set(g, f0, "WMI1", "", XVal::Ref(form(args, 1).map_or(0, |r| r.0)));
+            if g.data.sig(g.unclone(f0)) == Some(*b"FACT") {
+                let next = match args.get(1) {
+                    None => Some(0),
+                    Some(_) => form(args, 1).filter(|&r| g.data.sig(g.unclone(r)) == Some(*b"REPU")).map(|r| r.0),
+                };
+                if let Some(id) = next {
+                    set(g, f0, "WMI1", "", XVal::Ref(id));
+                }
+            }
             zero
         }
         // Cells: climate (XCCM), lighting template (LTMP), water noise texture (XNAM)
@@ -534,9 +603,27 @@ pub(crate) fn call(g: &mut Game, name: &str, subject: Option<FormId>, args: &[XV
         "getcellclimate" => XVal::Ref(get_form(g, f0, "XCCM", "")),
         "getcelllightingtemplate" => XVal::Ref(get_form(g, f0, "LTMP", "")),
         "getcellnoisetexture" => XVal::Str(get_str(g, f0, "XNAM", "")),
+        // Omitted arg clears to 0; explicit null 0 and wrong-type replacement forms are no-ops
+        // [observed: w6d2_15, w6d2p2_50]; arg-0 CELL target check is [documented] / [hypothesis].
         "setcellclimate" | "setcelllightingtemplate" => {
-            let sub = if name == "setcellclimate" { "XCCM" } else { "LTMP" };
-            set(g, f0, sub, "", XVal::Ref(form(args, 1).map_or(0, |r| r.0)));
+            if g.data.sig(g.unclone(f0)) == Some(*b"CELL") {
+                let (sub, want) = if name == "setcellclimate" { ("XCCM", *b"CLMT") } else { ("LTMP", *b"LGTM") };
+                let next = match args.get(1) {
+                    None => Some(XVal::Ref(0)),
+                    Some(_) => form(args, 1).filter(|&r| g.data.sig(g.unclone(r)) == Some(want)).map(|r| XVal::Ref(r.0)),
+                };
+                if let Some(next) = next {
+                    let prev = if name == "setcelllightingtemplate" {
+                        g.field_overrides.get(&(f0, "LTMP/".into())).cloned()
+                    } else {
+                        None
+                    };
+                    set(g, f0, sub, "", next.clone());
+                    if name == "setcelllightingtemplate" && prev != Some(next) {
+                        g.bump_lighting_revision();
+                    }
+                }
+            }
             zero
         }
         "setcellnoisetexture" => {
@@ -547,25 +634,31 @@ pub(crate) fn call(g: &mut Game, name: &str, subject: Option<FormId>, args: &[XV
         // GetWaterSound, GetWaterNoiseTexture and their setters].
         "getwatersound" => XVal::Ref(get_form(g, f0, "SNAM", "")),
         "getwaternoisetexture" => XVal::Str(get_str(g, f0, "NNAM", "")),
+        // Omitted arg clears to 0; explicit null 0 and non-SOUN replacement forms are no-ops
+        // [observed: w6d2_14, w6d2p2_50]; arg-0 WATR target check is [documented] / [hypothesis].
         "setwatersound" => {
-            set(g, f0, "SNAM", "", XVal::Ref(form(args, 1).map_or(0, |r| r.0)));
+            if g.data.sig(g.unclone(f0)) == Some(*b"WATR") {
+                let next = match args.get(1) {
+                    None => Some(XVal::Ref(0)),
+                    Some(_) => form(args, 1).filter(|&r| g.data.sig(g.unclone(r)) == Some(*b"SOUN")).map(|r| XVal::Ref(r.0)),
+                };
+                if let Some(next) = next {
+                    set(g, f0, "SNAM", "", next);
+                }
+            }
             zero
         }
         "setwaternoisetexture" => {
             set(g, f0, "NNAM", "", XVal::Str(text(args, 1)));
             zero
         }
-        // Sounds: the IDs are SNDD flags' bits (SNDX in older records) [documented:
-        // GetSoundFlag; the schema's SOUN].
-        "getsoundflag" => {
-            let sub = if json(g, f0, "SNDD", "").is_some() { "SNDD" } else { "SNDX" };
-            yes(get_bit(g, f0, sub, "flags", k))
-        }
         // [documented: GetGameDifficulty, SetGameDifficulty: 0 very easy … 4 very hard].
         "getgamedifficulty" => XVal::Num(g.difficulty.code() as f64),
         "setgamedifficulty" => {
             if let Some(d) = crate::difficulty::Difficulty::from_code(num(args, 0, -1.0) as i64) {
-                g.difficulty = d;
+                // Kept as the player's choice too (`crate::difficulty` module notes), so the
+                // engine does not put its own level back.
+                g.script_set_difficulty(d);
             }
             zero
         }
@@ -606,7 +699,7 @@ pub(crate) fn call(g: &mut Game, name: &str, subject: Option<FormId>, args: &[XV
         // below 0 for a moment before the script runs [documented: GetDelayElapsed;
         // observed: jip4 probe set, VDeadSea read 15.6 ms less each frame, VCG01 once < 0].
         "getdelayelapsed" => {
-            let delay = g.quests.get(&f0).and_then(|s| s.delay).or_else(|| g.data.quests.get(&f0).map(|d| d.script_delay())).unwrap_or(0.0);
+            let delay = crate::quest::effective_delay(g.quests.get(&f0).and_then(|s| s.delay), g.data.quests.get(&f0));
             let since = g.quests.get(&f0).map_or(0.0, |s| s.since_run);
             XVal::Num(delay - since)
         }
@@ -626,12 +719,18 @@ pub(crate) fn call(g: &mut Game, name: &str, subject: Option<FormId>, args: &[XV
             }
             zero
         }
-        // The cell, place and angles (degrees) the reference has in the plugins; 0 for a
-        // reference made in the game [documented: GetEditorPosition; hypothesis: the
-        // angles in degrees, as GetAngle].
+        // The cell, place and angles (degrees) the reference has in the plugins; returns 0
+        // and preserves all six output variables unchanged for a reference with no editor
+        // placement such as the player or a runtime-created reference [documented:
+        // GetEditorPosition; observed: Fallout: New Vegas 1.4.0.525 + xNVSE 6.4.9 + JIP LN
+        // 57.30, 2026-11-24, `w6_t1_03_pos_ex_and_editor_pos`
+        // (`tools/capture/nvse/catalogs/wave6_t1_editor_pos.json`, `jip-traits-4.md` §10):
+        // `edDoc=00103DF9(dpos=0.00,0.00,0.00|rot=0.000,0.000,22.918|start=0.000,0.000,22.918)|edPc=00000000(111.0,222.0,333.0,444.0,555.0,666.0)`].
         "geteditorposition" => {
-            let p = subject.and_then(|r| g.world.placed.get(r)).map(|p| (p.cell, p.pos, p.rot));
-            let (cell, pos, rot) = p.unwrap_or((None, [0.0; 3], [0.0; 3]));
+            let Some(p) = subject.and_then(|r| g.world.placed.get(r)) else {
+                return Some(Ok(XVal::Ref(0)));
+            };
+            let (cell, pos, rot) = (p.cell, p.pos, p.rot);
             let d = |a: f32| f64::from(a.to_degrees());
             let outs = [f64::from(pos[0]), f64::from(pos[1]), f64::from(pos[2]), d(rot[0]), d(rot[1]), d(rot[2])];
             let ret = XVal::Ref(cell.map_or(0, |c| c.0));

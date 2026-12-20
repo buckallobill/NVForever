@@ -103,6 +103,20 @@ pub trait RenderAsset: Send + Sync + 'static + Sized {
     ) -> Result<Self::SourceAsset, AssetExtractionError> {
         Err(AssetExtractionError::NoExtractionImplementation)
     }
+
+    /// NVForever texture view swap: whether a changed asset keeps its previous
+    /// prepared form in [`RenderAssets`] until the new one is prepared.
+    ///
+    /// By default (upstream's behaviour) [`prepare_assets`] removes the previous
+    /// form as soon as a new version is extracted, so while the per-frame byte
+    /// budget or a retry defers the new one, the asset has no prepared form and
+    /// whatever uses it waits. With `true` the previous form stays, is passed to
+    /// [`RenderAsset::prepare_asset`] when the new one is prepared (that frame or
+    /// a later one), and is replaced by it then.
+    #[inline]
+    fn keep_previous_while_deferred() -> bool {
+        false
+    }
 }
 
 /// This plugin extracts the changed assets from the "app world" into the "render world"
@@ -388,6 +402,18 @@ impl<A: RenderAsset> Default for PrepareNextFrameAssets<A> {
     }
 }
 
+impl<A: RenderAsset> PrepareNextFrameAssets<A> {
+    /// NVForever loading drain (#8433): number of extracted assets deferred to future render frames.
+    pub fn len(&self) -> usize {
+        self.assets.len()
+    }
+
+    /// NVForever loading drain (#8433): whether no extracted assets are deferred to future frames.
+    pub fn is_empty(&self) -> bool {
+        self.assets.is_empty()
+    }
+}
+
 /// This system prepares all assets of the corresponding [`RenderAsset::SourceAsset`] type
 /// which where extracted this frame for the GPU.
 pub fn prepare_assets<A: RenderAsset>(
@@ -445,11 +471,19 @@ pub fn prepare_assets<A: RenderAsset>(
         A::unload_asset(removed, &mut param);
     }
 
+    // NVForever texture view swap: an asset type that keeps its previous form
+    // while the new one is deferred leaves it in `render_assets` here; the queued
+    // path above then finds it with `get` and `insert` replaces it.
+    let keep_previous = A::keep_previous_while_deferred();
     for (id, extracted_asset) in extracted_assets.extracted.drain(..) {
         // we remove previous here to ensure that if we are updating the asset then
         // any users will not see the old asset after a new asset is extracted,
         // even if the new asset is not yet ready or we are out of bytes to write.
-        let previous_asset = render_assets.remove(id);
+        let removed_previous = if keep_previous {
+            None
+        } else {
+            render_assets.remove(id)
+        };
 
         let write_bytes = if let Some(size) = A::byte_len(&extracted_asset) {
             if bpf.exhausted() {
@@ -461,7 +495,12 @@ pub fn prepare_assets<A: RenderAsset>(
             0
         };
 
-        match A::prepare_asset(extracted_asset, id, &mut param, previous_asset.as_ref()) {
+        let previous_asset = if keep_previous {
+            render_assets.get(id)
+        } else {
+            removed_previous.as_ref()
+        };
+        match A::prepare_asset(extracted_asset, id, &mut param, previous_asset) {
             Ok(prepared_asset) => {
                 render_assets.insert(id, prepared_asset);
                 bpf.write_bytes(write_bytes);

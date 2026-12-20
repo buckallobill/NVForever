@@ -18,6 +18,21 @@ the console's key keep working with a controller chosen, so a player is never lo
 out. Any connected controller counts (Bevy's gilrs backend, on by default); its arrival
 and departure are logged (`controller: … connected`).
 
+### 1a. Controller mappings (#4858)
+
+[design, #4858] Vendored `gilrs` (`engine/vendor/gilrs/src/mapping/mod.rs`) resolves SDL
+controller mappings from its bundled `SDL_GameControllerDB/gamecontrollerdb.txt` using a
+3-tier GUID lookup: exact 16-byte UUID first, then CRC-masked (`bytes[2..4]` zeroed for
+SDL 2.26+ CRC16-tagged entries), then firmware-version-masked `(bus, vid, pid)`
+(`bytes[12..14]` zeroed, preferring wildcard version `0` else nearest firmware revision)
+for standard hardware VID/PID GUIDs (non-zero VID/PID, zero reserved and driver-signature
+bytes). Players can override or add mappings without rebuilding by placing a
+`gamecontrollerdb.txt` file in NVForever's home directory (`NVFOREVER_HOME`, beside
+`NVForever.ini`), or via the standard `SDL_GAMECONTROLLERCONFIG_FILE` and
+`SDL_GAMECONTROLLERCONFIG` environment variables (precedence: bundled DB < home
+`gamecontrollerdb.txt` < `SDL_GAMECONTROLLERCONFIG_FILE` < `SDL_GAMECONTROLLERCONFIG`;
+user overrides win across all 3 tiers).
+
 [design, #2200] **Automatic Input Switching**, immediately after Input Device on the
 Controls tab, defaults to ON (`bindings::AUTOMATIC_INPUT_SWITCHING`). It is saved as
 `Automatic Input Switching=1` in `[Controls]`; `0` keeps device selection manual. Old
@@ -215,13 +230,106 @@ read as milliradians a second at full push [hypothesis], pushed a little turning
 (the push squared) [design]. The left stick moves the way it is pushed; under 0.6 of a
 full push the player walks while Always Run is on [design]. A stick pushed past half way
 counts as its direction's button (for Auto Move's stop and getting up from a seat).
-`Invert Y` serves both mouse and stick.
+`Invert Y` serves both mouse and stick. Under a share of a full push the game's actions take
+a stick as centred (`pad::action_dead_zone`): 0.24 for the left stick [observed: the
+original's `GetDeadZoneLS` default, docs/spec-notes/ext-input.md §3; owner decision
+2026-12-07, #6536], 0.12 for the right [design: the owner asked for the left only; the
+original's `GetDeadZoneRS` is 0.27]. The Tweaks tab's Controller Dead Zones, when on, and
+Android's Controller stick dead zone row (one value for both) take their place.
 
 The buttons are kept in `[Controller]` by the controls' INI names (`Activate=A`,
 `Forward=Left Stick Up`, `Hotkey5=None`) with `Look Speed Horizontal` and `Look Speed
 Vertical`; the Controls tab rebinds them (the next controller button pressed, a swap with
 the control that had it, Start cancels, Delete clears, Defaults puts back the game's).
 Start cannot be bound.
+
+## 2a. Binding kinds: hold, double tap, combo; the split holds
+
+[design: three binding kinds beyond the plain press (combo, double tap, hold); the
+built-in holds, such as holding the Pip-Boy button for the light, split into controls of
+their own so they can be bound elsewhere, for the controller only; every duplicate or
+overlapping binding warned of; every default left as it was]. Code: `engine/nvf-play/src/pad/binding.rs` (the kinds, their INI text),
+`pad/resolver.rs` (working them out each frame), `pad/capture.rs` (the Controls tab taking
+one by the gesture made), `bindings.rs` (`SPLITS`, `overlaps`).
+
+**The kinds.** A control's controller binding is one of:
+
+| Kind | INI text | Acts |
+|---|---|---|
+| Press | `A` | as before: while the button is down |
+| Hold | `Hold X` | once X has been held the Hold time, until let go |
+| Double tap | `Double Y` (`Double-tap Y` is read too) | on the second press inside the Double-tap window, while that press is held |
+| Combo | `LB + A` | when LB and A go down within the Combo window, in either order, or A while LB has been held longer; while A is held |
+| Built in | `With Menu Mode` | a split hold still in its original control (below) |
+
+Stick directions are presses only. Start is refused as a part of any kind. The Hold time
+(0.25-0.8 s, 0.4 by default), Double-tap window (0.2-0.5 s, 0.3 by default) and Combo
+window (50-200 ms, 100 by default) are rows under Controls › Input with a controller, kept
+as `Hold Time`, `Double Tap Window` and `Combo Window` in `[Controller]`.
+
+**Working them out.** A press on a button nothing else uses reads the raw button, with no
+delay. A press sharing its button with a hold or a double tap acts for one frame when the
+button is let go (or when the window ends with no second press); a combo uses up its
+button's press, so LB + A does not also Activate.
+
+**The combo window** [observed: buckallobill, in game: with VATS on LB + RB and Sneak on
+LB, Sneak was taken unless both buttons went down in the same frame; a combo pressed a few
+milliseconds apart should still act as the combo and leave the single bindings alone]. A
+press of any button that is part of a combo (its modifier or its button) waits the Combo
+window before its own binding acts:
+- the partner going down inside the window, in either order, fires the combo, and both
+  presses are used up until let go: neither button's own binding acts (no Sneak);
+- held past the window, the press acts as if it began then (a Hold still counts from the
+  press; a modifier's held control, `resolver::held_nature`: movement, Use, Block, Run,
+  Sprint, Grab, Activate, Ready Item, Toggle POV, the hotkeys, Jump, Rest, Crouch/Sneak,
+  goes down and stays live, and a combo button pressed later still fires the combo beside
+  it, as LT + A while aiming);
+- let go inside the window with no combo, its own binding acts late, for one frame (a tap
+  of LB still toggles Sneak).
+Buttons in no combo read raw, with no wait. The resolver's state is cleared when play stops
+(a menu) and when the device changes.
+
+**The split holds.** Five holds that were built into another control's button are controls
+of their own with a controller: Toggle Light (holding Menu Mode, 1.0 s), Holster Weapon
+(holding Ready Item, 0.5 s), Grab (Hold) (`Activate Grab` in the INI; holding Activate,
+0.4 s), Orbit Camera (holding Toggle POV) and Weapon Wheel (holding a hotkey, 0.25 s). Each
+is `With …` until the player binds it; then its original control's hold is off with the
+controller (Menu Mode opens the Pip-Boy when let go however long it was held; Ready Item
+only reloads; Activate activates at once; Toggle POV switches the view as it is pressed; no
+hotkey's hold opens the wheel, the Weapon Wheel binding opens it at once and a slice picked
+by the stick or a hotkey is used when it is let go). The keyboard keeps every built-in
+hold; Orbit Camera, Weapon Wheel and Grab (Hold) have no key row. With a controller, Toggle
+Light stands under Actions after Menu Mode and Holster Weapon under Combat after Ready Item
+(`controls:padbind:` in the layout table) [design: a split control is found where its
+original is].
+
+**Zooming the third-person camera on the stick (#8014).** Holding Toggle POV (LB) with the
+right stick: the hold's first push past a quarter of the stick decides what the stick does
+until it is let go. Mostly forward or back, it zooms the third-person camera as the mouse
+wheel does (`control::zoom`, at most 8 wheel lines a second at full push): forward closer,
+and from the nearest distance on to first person; back from first person to the nearest
+third-person distance, then farther out up to the usual maximum. Mostly to the side, it
+circles the camera as before. While it zooms the stick turns neither the camera nor the
+player, and letting go switches nothing; a tap with the stick at rest still switches the
+view. Not with Orbit Camera on a binding of its own (Toggle POV then switches the view as it
+is pressed), and not where the wheel's zoom is held back (a script's ToggleVanityWheel, the
+Pip-Boy glance, quick loot, V.A.T.S. holding the view). Keyboard and mouse are unchanged.
+[design: #8014, after the later games' hold-the-view-button zoom; `control::stick_zoom`]. The
+original has no zoom on a controller, as #8014 reports it [hypothesis: not checked here].
+
+**Old INIs.** A bare button name reads as a press. An INI written before the kinds
+(no `Binding Kinds=1` line in `[Controller]`) wrote `None` for Toggle Light and Holster
+Weapon, which then had no controller button: that `None` reads as `With …`, so their holds
+keep working.
+
+**Overlaps** are warned of and never refused (`bindings::overlaps`): in the row's note
+("Warning: …") and in the log (`controls: warning: …`), after a rebind and at the start.
+The same binding on two controls is still swapped unless the Duplicate Binds tweak is on.
+
+**Capture.** With a row waiting, a button pressed and let go is a press (taken once the
+Double-tap window has passed), held past the Hold time a hold (the row shows "Hold X" from
+then), pressed twice a double tap, and held while another is pressed a combo, the first its
+modifier; each is taken once every button is up. A stick direction is taken at once.
 
 ## 3. Menus and prompts
 
@@ -230,9 +338,16 @@ Start cannot be bound.
   controller stands in for them (`pad::menu_keys`), pressing a key only as its button
   goes down. On the pause menu LB and RB go from heading to heading of the settings
   page, LT and RT are F1 and Tab (the tab before and after), Y is F6 (the keys onto the
-  rail and back; there the D-pad passes over Search, which is typed and says "Keyboard
-  search", and the controller works the results a keyboard found) and X Delete [design:
-  #1953; settings-page.md §4, §6].
+  rail and back; there D-pad Up from the rail's first line puts the keys in the search's
+  box over the rows, which a keyboard or an on-screen keyboard types in, and the
+  controller works the results; D-pad Down, A or B leave the box) and X Delete [design:
+  #1953, #6625; settings-page.md §4, §6].
+- B on the pause menu goes back a step at a time: on the settings page from the rows (a
+  tab's, a Tweaks group's, the Changed list's) to the rail on the tab's line, from the
+  rail to the column, from the column to the game. The keyboard's Esc leaves the page at
+  once, as before. B also closes the Report a Bug form, which reads typed keys otherwise
+  [design; observed: buckallobill, in game: B left Settings from a sub menu instead of
+  stepping back; smoke `pause-menu-pad-back`].
 - Each menu's own buttons follow the original's menu files (`_xbox_button` of the button
   tiles [documented: the vanilla menu files]) and press the key NVForever's menu gives
   that control (`pad::menu_buttons`, keyed by the open menu's MenuMode code); a menu's
@@ -240,7 +355,7 @@ Start cannot be bound.
 
   | Menu | Buttons |
   |------|---------|
-  | Container | X Take All; LT / RT pick the player's list / the container's, "LT)" and "RT)" drawn under them; D-pad left / right the picked list's category [observed: the original, #1827; documented: `CM_Items_TitleButton`, `CM_Container_TitleButton`]; while "How many?" is up its own buttons rest: the D-pad steps the amount, LT / RT by ten [design, #1827] |
+  | Container | X Take All; LT / RT pick the player's list / the container's, "LT)" and "RT)" drawn under them (LT in the file's square at the left end of the player's half, RT at the right end of the container's, their letters in the room between the list and the footer line, clear of the line [design, #8948]); D-pad left / right the picked list's category [observed: the original, #1827; documented: `CM_Items_TitleButton`, `CM_Container_TitleButton`]; while "How many?" is up its own buttons rest: the D-pad steps the amount, LT / RT by ten [design, #1827] |
   | Barter | X Accept; LT / RT and the D-pad as the container menu's [documented: `BM_Items_TitleButton`, `BM_Container_TitleButton`; the D-pad: hypothesis, #1827] |
   | Pip-Boy (every page) | LT / RT the previous / next page (STATS, ITEMS, DATA, round again); D-pad left / right the tabs [design: owner 2026-11-02] |
   | Pip-Boy ITEMS | X Drop (`pipboy::items`, not while "How many?" is up), Y Repair, LB Mod; RB Hotkey [design, #2312] |
@@ -250,7 +365,8 @@ Start cannot be bound.
   | Repair services | X Repair All |
   | Level up, traits | Y Reset, X Continue, B Back |
   | Tag skills | Y Reset, X Done |
-  | Vigor Tester, SPECIAL page (1048), traits | the left stick is the D-pad: left / right lower / raise the attribute (the Vigor Tester's review row, the SPECIAL page's row), up / down the rows; a step a push past half way (`pad::STICK_PRESS`), no repeat while held (`pad::menu_stick`) [documented: `love_tester_menu.xml`, `specialbookmenu.xml` give `increase_value` / `decrease_value` the left stick's picture, `trait_select_menu.xml` its Navigate hint; hypothesis: the stick works their `xleft` / `xright`; design: the trait menu, whose file names no stick, #2313] |
+  | Vigor Tester, SPECIAL page (1048), traits | the left stick is the D-pad: left / right lower / raise the attribute (the Vigor Tester's review row, the SPECIAL page's row), up / down the rows; a step a push past half way (`pad::STICK_PRESS`), held up / down repeats as a held arrow key, left / right does not (`pad::menu_stick`, `key_repeat`) [documented: `love_tester_menu.xml`, `specialbookmenu.xml` give `increase_value` / `decrease_value` the left stick's picture, `trait_select_menu.xml` its Navigate hint; hypothesis: the stick works their `xleft` / `xright`; design: the trait menu, whose file names no stick, #2313] |
+  | List menus [design, #6521] | the left stick is the D-pad too, pressing what the D-pad presses there (the container's and barter menu's left / right their category): the Pip-Boy's STATS, ITEMS and DATA pages but the Local and World Maps (where it moves the highlight box), barter, container, crafting, repair, repair services, item mod, level up, sleep/wait, message, a conversation's topics, the pause menu, the "How many?" box; not the tutorial, the lockpick, VATS or the companion wheel, which read the stick themselves (`pad::menu_stick`). A step a push past half way; held up / down repeats as a held arrow key, left / right does not (`key_repeat`) |
   | Lockpicking | X Force Lock |
   | Blackjack | A Hit, Y Double/Deal, RT Split/Raise, LT Switch/Lower, X Surrender/Max Bet, B Stay/Exit |
   | Roulette | A Place, Y Remove, X Finish, LT Lower, RT Raise, B Exit |
@@ -290,9 +406,9 @@ Start cannot be bound.
   existing glyph renderer. The tile page shows its optional `IM_HotkeyButton` with the
   same pad hint and keeps the file's label. Held-digit/click/Enter assignment with the
   keyboard is unchanged. Smokes: `pipboy-hotkey-assign-pad`, `tiles-items-hotkey-pad`.
-- On the Pip-Boy DATA page's maps the right stick moves the cursor (the highlight box),
-  pushed past an edge it pans the map, and the left stick's up and down zooms in and out
-  smoothly while held [observed: the original; the speeds are design], built in
+- On the Pip-Boy DATA page's maps the left stick moves the cursor (the highlight box),
+  pushed past an edge it pans the map, and the right stick's up and down zooms in and out
+  smoothly while held [observed: a player's report of the original, #6675; the opposite was built first, from a claim with no source recorded, and no capture of the original with a controller settles it yet]; the speeds are design. Built in
   `pipboy/data.rs` (`stick_cursor`, `scroll_map`, `stick_zoom`). On the World Map, A (the
   confirm button) on a highlighted marker asks to fast travel there, as a click does
   [observed: the original], also in `pipboy/data.rs`.

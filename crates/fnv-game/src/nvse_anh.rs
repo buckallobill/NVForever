@@ -1,7 +1,8 @@
 //! The Anh NVSE plugin's functions on the game: armor rating, quest completion and
 //! encounter zones [documented: each page in the wiki export; docs/spec-notes/ext-anh.md].
-//! Anh is not installed in the probe game, so nothing here is observed. Changes last for
-//! the session.
+//! Zone level/min-level/owner round-trips are `[observed]` on 2026-11-23 in
+//! `GSDocMitchellHouse` (`0x00103DF9`) with Fallout: New Vegas 1.4.0.525, xNVSE 6.4.9,
+//! AnhNVSE 131, and the 10 official base masters. Changes last for the session.
 
 use crate::game::{Game, RunCtx};
 use fnv_script::vm::XVal;
@@ -28,29 +29,29 @@ impl Game<'_> {
     /// (`World::zone_respawns_override`) and session `SetZoneMinLevel`,
     /// `SetZoneOwner`, and `SetZoneFlag` (`nvse_lutana`) changes.
     pub(crate) fn zone(&self, z: FormId) -> Option<fnv_sim::forms::ZoneDef> {
-        let mut d = *self.world.forms.zones.get(&z)?;
+        let mut d = self.world.effective_zone_def(z)?;
         if let Some(respawns) = self.world.zone_respawns_override(z) {
             d.never_resets = !respawns;
         }
         if let Some(c) = self.other.zone_changes.get(&z) {
-            d.min_level = c.min_level.unwrap_or(d.min_level);
             if let Some(o) = c.owner {
                 d.owner = (o.0 != 0).then_some(o);
             }
             d.never_resets = c.never_resets.unwrap_or(d.never_resets);
-            d.match_pc_below_min = c.match_pc_below_min.unwrap_or(d.match_pc_below_min);
         }
         Some(d)
     }
 }
 
-/// SetZoneMinLevel's, SetZoneOwner's and SetZoneFlag's (`nvse_lutana`) changes to a zone.
+/// SetZoneOwner's and session SetZoneFlag (`nvse_lutana`) changes to a zone
+/// (`min_level` and `match_pc_below_min` live on `fnv_sim::World` / `WorldSession`).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ZoneChange {
-    pub min_level: Option<i8>,
     pub owner: Option<FormId>,
     pub never_resets: Option<bool>,
-    pub match_pc_below_min: Option<bool>,
+    /// Mask of overridden ECZN DATA flag bits outside bits 0..=1 (`extra_flag_bits` holds values).
+    pub extra_flag_mask: u8,
+    pub extra_flag_bits: u8,
 }
 
 /// The functions of this file; `None` for any other name.
@@ -68,24 +69,33 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
             let s = form(args, 0).and_then(|q| g.quests.get(&q));
             XVal::Num(f64::from(u8::from(s.is_some_and(|s| s.completed && !s.failed))))
         }
-        // [documented: GetZoneLevel, "the current level"]: the level the zone took when
-        // its first cell loaded; 0 before then [hypothesis].
-        "getzonelevel" => XVal::Num(form(args, 0).and_then(|z| g.world.zone_level(z)).map_or(0.0, f64::from)),
+        // [documented: GetZoneLevel, "the current level"; observed: 2026-11-23,
+        // GSDocMitchellHouse (0x00103DF9), Fallout: New Vegas 1.4.0.525 + xNVSE 6.4.9 +
+        // AnhNVSE 131 with the 10 official base masters, probe
+        // `anh_07_zone_level_min_owner`: 0 on unentered Vault11Zone (000E9081)].
+        "getzonelevel" => XVal::Num(form(args, 0).and_then(|z| g.zone_level(z)).map_or(0.0, f64::from)),
         // [documented: GetZoneMinLevel; GetZoneMatchLevel, "Match PC Below Minimum Level";
         // GetZoneOwner].
         "getzoneminlevel" => XVal::Num(form(args, 0).and_then(|z| g.zone(z)).map_or(0.0, |d| f64::from(d.min_level))),
         "getzonematchlevel" => XVal::Num(form(args, 0).and_then(|z| g.zone(z)).map_or(0.0, |d| f64::from(u8::from(d.match_pc_below_min)))),
         "getzoneowner" => XVal::Ref(form(args, 0).and_then(|z| g.zone(z)).and_then(|d| d.owner).map_or(0, |o| o.0)),
-        // `zone level` and `zone owner` [documented: SetZoneMinLevel; SetZoneOwner]; for
-        // the session, read by the getters [hypothesis: a zone already entered keeps its
-        // level].
+        // `zone level` and `zone owner` [documented: SetZoneMinLevel; SetZoneOwner;
+        // observed: 2026-11-23 & 2026-11-24, `GSDocMitchellHouse` (`0x00103DF9`),
+        // Fallout: New Vegas 1.4.0.525 + xNVSE 6.4.9 + AnhNVSE 131 with the 10 official
+        // base masters, probes `anh_07_zone_level_min_owner` (0,6,12),
+        // `anh_11_zone_owner_readback` (Vault11Zone 000E9081: 00000000 -> 000A46E7 ->
+        // 00104C6E -> 00104C6E; null owner argument leaves the existing owner unchanged),
+        // and `w4d_29_anh_scancode_table_and_zone` (`tools/capture/nvse/catalogs/wave4d_extenders.json`,
+        // #3802: `zone(0->0,docZ=00000000)`:
+        // `GetZoneLevel` on unentered `0xE9081` stays 0 after `SetZoneMinLevel 15`); no
+        // DLL or source consulted]; session-only lifetime and keeping an already-entered
+        // zone's level remain [hypothesis].
         "setzoneminlevel" | "setzoneowner" => {
             if let Some(z) = form(args, 0).filter(|z| g.world.forms.zones.contains_key(z)) {
-                let c = g.other.zone_changes.entry(z).or_default();
                 if name == "setzoneminlevel" {
-                    c.min_level = Some(num(args, 1).clamp(f64::from(i8::MIN), f64::from(i8::MAX)) as i8);
-                } else {
-                    c.owner = Some(form(args, 1).unwrap_or(FormId(0)));
+                    g.world.set_zone_min_level(z, num(args, 1).clamp(f64::from(i8::MIN), f64::from(i8::MAX)) as i8);
+                } else if let Some(owner) = form(args, 1) {
+                    g.other.zone_changes.entry(z).or_default().owner = Some(owner);
                 }
             }
             zero

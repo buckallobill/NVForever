@@ -1,0 +1,15 @@
+[package]
+name = "cape"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+glam = "=0.30.10"
+wit-bindgen = "=0.64.0"
+
+[workspace]

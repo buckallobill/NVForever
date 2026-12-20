@@ -1,8 +1,8 @@
 //! World borders: the regions with the Border Region flag (REGN header bit 6
 //! [documented: GECK wiki form flags table, "Border Region" at 64]) mark where the player
 //! may go in their worldspace; a player who steps out of all of them is stopped and
-//! told `sPlayerLeavingBorderRegion` [observed: FalloutNV.esm GMST, "You cannot proceed
-//! in that direction. Please turn back."]. That the flagged region is the area kept
+//! told `sPlayerLeavingBorderRegion` [observed: FalloutNV.esm GMST, a sentence telling
+//! the player to turn back]. That the flagged region is the area kept
 //! inside, not the area kept out of, is [hypothesis: the setting's name, "leaving"].
 //!
 //! The masters flag two regions only, neither in a worldspace the game plays

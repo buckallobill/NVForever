@@ -26,6 +26,10 @@ NVForever can be installed anywhere outside the game folder.
 - Started from a console, NVForever prints which game folder and plugin list it used:
   `setup: Mod Organizer 2 start: game folder from its instance (...)` and `... plugins
   from its profile (...)`.
+- **The launcher's own mods are not used.** The folders in the launcher's `mods` folder
+  (its Mods page) are left out of a start from MO2, ticked or not, so only MO2's mods are
+  there, in MO2's priority. The start says so: `setup: launcher mods folder: not used
+  (Mod Organizer 2 start: its mods are in Data)` [design, #6738].
 - MO2 started with `-i <instance>` is not followed: NVForever finds the instance as MO2
   does by default (a portable install's own, else MO2's current global instance).
 

@@ -387,3 +387,236 @@ fn classification_bridge_uses_the_same_report_before_clock_cadence() {
     a.update();
     assert_eq!(classes(&mut a.world_mut().non_send_mut::<Session>().0), [0.0, 0.75, 0.0]);
 }
+
+#[test]
+fn weather_region_skips_place_outdoors_for_interior_without_xcll_lighting() {
+    use bevy::ecs::system::RunSystemOnce;
+
+    const LISTED: u32 = 0x910;
+    const REGION_W: u32 = 0x911;
+    let f = fixture();
+    let mut s = sky();
+    s.days_passed = 25.0;
+    s.clock_seen = true;
+    s.weather = Weather { form_id: LISTED, edid: Some("Clear".into()), ..Default::default() };
+    s.pick = LISTED;
+    s.choices = vec![Choice { weather: s.weather.clone(), chance: 100, global: None }];
+    let region = RegionWeather {
+        form_id: 0x33,
+        edid: Some("TestRegion".into()),
+        world: Some(11),
+        areas: vec![vec![[100.0, 100.0], [200.0, 100.0], [200.0, 200.0], [100.0, 200.0]]],
+        flags: fnv_world::sky::REGION_WEATHER_OVERRIDE,
+        ..Default::default()
+    };
+    s.regions = vec![RegionList {
+        region: region.clone(),
+        choices: vec![Choice {
+            weather: Weather { form_id: REGION_W, edid: Some("Dust".into()), ..Default::default() },
+            chance: 100,
+            global: None,
+        }],
+    }];
+    let regions: &'static [RegionWeather] = Box::leak(vec![region].into_boxed_slice());
+    s.place_outdoors(regions, 11, 4200.0, 150.0);
+    assert_eq!(s.weather.form_id, LISTED);
+    // Simulate entering an interior cell that has NO XCLL/template lighting:
+    // Streamer::interior is Some(cell), while SkyState::interior is None.
+    s.set_interior(None);
+    assert!(s.interior.is_none());
+    assert!(s.region_cell.is_none());
+
+    let world = crate::world::WorldData {
+        lo: f.lo,
+        schema: f.schema,
+        index: Box::leak(Box::new(fnv_world::WorldIndex::build(f.lo, f.schema))),
+        world: 11,
+        persistent_by_grid: HashMap::new(),
+        imposters: Box::leak(Box::new(fnv_world::imposter::ImposterRegions::build(f.lo, f.schema))),
+        weather_regions: regions,
+        dropped_plugins: Vec::new(),
+    };
+    let mut a = App::new();
+    a.insert_resource(world)
+        .insert_resource(s)
+        .insert_resource(cartographer_live_tests::test_streamer(Some(0x0009_0001)));
+    // Put camera at (150, 150) — inside TestRegion's exterior polygon!
+    let pos = crate::world::game_to_bevy().transform_point(Vec3::new(150.0, 150.0, 0.0));
+    a.world_mut().spawn((Transform::from_translation(pos), FlyCam { yaw: 0.0, pitch: 0.0, speed: 0.0 }));
+    a.world_mut().run_system_once(weather_region).unwrap();
+
+    let after = a.world().resource::<SkyState>();
+    assert!(after.region_cell.is_none(), "interior without XCLL must not sample exterior regions");
+    assert_eq!(after.weather.form_id, LISTED, "weather must stay untouched indoors");
+}
+
+#[test]
+fn report_script_weather_syncs_outgoing_with_sky_prev_across_three_way_fade() {
+    const WEATHER_A: u32 = 0x920;
+    const WEATHER_B: u32 = 0x921;
+    const WEATHER_C: u32 = 0x922;
+    let f = fixture();
+    let mut g = game(&f);
+    let mut s = sky();
+    s.weather = Weather { form_id: WEATHER_A, ..Default::default() };
+    report(&mut g, &s);
+    assert_eq!(g.weather.outgoing, None);
+
+    // A -> B fade, advance to 25% (< 0.5).
+    s.script_weather(Weather { form_id: WEATHER_B, trans_delta: Some(255), ..Default::default() }, [None; 6], false, true);
+    s.advance_fade(0.0625);
+    assert!((s.fade - 0.25).abs() < 1e-5);
+    report(&mut g, &s);
+    assert_eq!(g.weather.outgoing, Some(FormId(WEATHER_A)));
+
+    // Switch to C while fade < 0.5: SkyState::fade_to keeps A as prev, so GetOutgoingWeather
+    // must report A rather than B.
+    s.script_weather(Weather { form_id: WEATHER_C, trans_delta: Some(255), ..Default::default() }, [None; 6], false, true);
+    assert_eq!(s.prev.as_ref().map(|w| w.form_id), Some(WEATHER_A));
+    report(&mut g, &s);
+    assert_eq!(g.weather.shown, Some(FormId(WEATHER_C)));
+    assert_eq!(g.weather.outgoing, Some(FormId(WEATHER_A)));
+    assert_eq!(query(&mut g, "SetFunctionValue (GetOutgoingWeather)"), XVal::Ref(WEATHER_A));
+
+    // Once C settles, last outgoing (A) remains available.
+    s.advance_fade(1.0);
+    assert!(s.prev.is_none());
+    report(&mut g, &s);
+    assert_eq!(query(&mut g, "SetFunctionValue (GetOutgoingWeather)"), XVal::Ref(WEATHER_A));
+}
+
+#[test]
+fn exact_24h_forward_clock_jump_advances_fade_and_rolls_climate() {
+    const LISTED: u32 = 0x910;
+    const REGION_W: u32 = 0x911;
+    let mut s = sky();
+    s.days_passed = 25.0;
+    s.clock_seen = true;
+    s.climate.volatility = 255;
+    s.weather = Weather { form_id: LISTED, edid: Some("Clear".into()), ..Default::default() };
+    s.pick = LISTED;
+    s.choices = vec![Choice { weather: s.weather.clone(), chance: 100, global: None }];
+    let region = RegionWeather {
+        form_id: 0x33,
+        edid: Some("TestRegion".into()),
+        world: Some(11),
+        areas: vec![vec![[100.0, 100.0], [200.0, 100.0], [200.0, 200.0], [100.0, 200.0]]],
+        flags: fnv_world::sky::REGION_WEATHER_OVERRIDE,
+        ..Default::default()
+    };
+    s.regions = vec![RegionList {
+        region: region.clone(),
+        choices: vec![Choice {
+            weather: Weather { form_id: REGION_W, edid: Some("Dust".into()), ..Default::default() },
+            chance: 100,
+            global: None,
+        }],
+    }];
+    let regions = vec![region];
+    s.place_outdoors(&regions, 11, 4200.0, 150.0);
+    s.place_outdoors(&regions, 11, 150.0, 150.0);
+    s.follow_game_clock(12.0625, 25.0);
+    assert!((s.fade - 0.25).abs() < 1e-5);
+    let rolls_before = s.rolls;
+
+    // Exact 24h forward wait: identical GameHour (12.0625), GameDaysPassed 25 -> 26.
+    s.follow_game_clock(12.0625, 26.0);
+    assert_eq!(s.days_passed, 26.0);
+    assert_eq!(s.fade, 1.0, "24h whole-day wait must finish active fade");
+    assert!(s.prev.is_none());
+    assert!(s.rolls > rolls_before, "24h whole-day wait must run climate volatility rolls");
+}
+
+#[test]
+fn same_day_12h_jump_preserves_main_jump_behaviour_without_advancing_held_fade() {
+    let mut s = transition();
+    s.days_passed = 25.0;
+    s.hour = 2.0;
+    s.clock_seen = true;
+    s.follow_game_clock(2.0625, 25.0);
+    assert!((s.fade - 0.25).abs() < 1e-5);
+    assert!(s.script.is_some_and(|sw| sw.hold));
+
+    // +12h jump on the same day keeps main's jump branch (does not advance a held fade).
+    s.follow_game_clock(14.0625, 25.0);
+    assert_eq!(s.days_passed, 25.0);
+    assert!((s.hour - 14.0625).abs() < 1e-5);
+    assert!((s.fade - 0.25).abs() < 1e-5, "single-day 12h jump must leave main's jump rule unchanged");
+    assert!(s.prev.is_some());
+}
+
+/// A new game's calendar an hour before its start hour: GameDaysPassed's whole part turns at
+/// noon, the date at midnight (#7924).
+const BEFORE_NOON: fnv_sim::clock::Calendar =
+    fnv_sim::clock::Calendar { year: 2281.0, month: 9.0, day: 18.0, hour: 11.0, days_passed: 5.0 - 1.0 / 24.0 };
+
+/// The sky as `sky_follows_game` leaves it on a frame it follows the calendar `c` (#7924).
+fn follow_played(s: &mut SkyState, c: &fnv_sim::clock::Calendar) {
+    s.note_calendar(c, 1);
+    s.follow_game_clock(c.hour, c.days_passed);
+}
+
+/// #7924: walked through a game day in steps of 0.01 game hours, through GameDaysPassed's
+/// turn at noon and the date's at midnight, the climate's hour index moves by one an hour, a
+/// volatility of 255 rolls once a whole hour (never 24 at once), and the code mods' weather
+/// tick moves by at most a minute a step.
+#[test]
+fn climate_hour_and_weather_tick_step_once_an_hour_through_noon_and_midnight() {
+    use fnv_sim::clock::FineClock;
+    let mut s = sky();
+    s.climate.volatility = 255;
+    s.weather = Weather { form_id: 0x910, edid: Some("Clear".into()), ..Default::default() };
+    s.pick = 0x910;
+    s.choices = vec![Choice { weather: s.weather.clone(), chance: 100, global: None }];
+    let mut c = BEFORE_NOON;
+    (s.days_passed, s.hour) = (c.days_passed.floor(), c.hour);
+    follow_played(&mut s, &c);
+    s.place(Some(None), true);
+    let (mut fine, mut turns) = (FineClock::default(), (0, 0));
+    let (start_idx, start_rolls) = (s.hour_index.unwrap().1, s.rolls);
+    let mut tick = crate::codemod_anim::weather_clock_quantum(s.clock_hours());
+    for _ in 0..2600 {
+        let (idx, rolls) = (s.hour_index.unwrap().1, s.rolls);
+        let next = fine.advance(c, 0.01);
+        follow_played(&mut s, &next);
+        turns.0 += usize::from(next.days_passed.floor() != c.days_passed.floor());
+        turns.1 += usize::from(next.day != c.day);
+        let step = s.hour_index.unwrap().1 - idx;
+        assert!((0..=1).contains(&step), "the hour index stepped {step} at {} h on day {}", next.hour, next.day);
+        assert_eq!(s.rolls - rolls, step as u64, "one roll a whole hour, at {} h on day {}", next.hour, next.day);
+        let t = crate::codemod_anim::weather_clock_quantum(s.clock_hours());
+        assert!(t - tick <= 1, "the weather tick stepped {} at {} h on day {}", t - tick, next.hour, next.day);
+        tick = t;
+        c = next;
+    }
+    assert_eq!(turns, (2, 1), "the walk crosses GameDaysPassed's turn twice (two noons) and a midnight");
+    assert_eq!(s.hour_index.unwrap().1 - start_idx, 26, "26 hours, one index each");
+    assert_eq!(s.rolls - start_rolls, 26);
+}
+
+/// #7924: a weather fade under way when GameDaysPassed's whole part turns (noon in a new game)
+/// goes on as time passes, not finished at once as a whole-day wait would; a real 24-hour wait
+/// at that moment still finishes it (#5483).
+#[test]
+fn fade_runs_on_through_the_day_number_turn_and_a_whole_day_wait_still_finishes_it() {
+    use fnv_sim::clock::FineClock;
+    let mut fine = FineClock::default();
+    let mut c = fine.advance(BEFORE_NOON, 0.95);
+    let mut s = transition();
+    (s.days_passed, s.hour) = (c.days_passed.floor(), c.hour);
+    follow_played(&mut s, &c);
+    let mut fade = s.fade;
+    for _ in 0..10 {
+        let next = fine.advance(c, 0.01);
+        follow_played(&mut s, &next);
+        assert!(s.fade < 1.0 && (s.fade - fade - 0.04).abs() < 1e-3, "fade {fade} -> {} at {} h, GameDaysPassed {}", s.fade, next.hour, next.days_passed);
+        fade = s.fade;
+        c = next;
+    }
+    assert_eq!(s.days_passed, 5.0, "the walk crossed the turn");
+    // A wait of exactly 24 hours: the same GameHour, GameDaysPassed one on.
+    let waited = fnv_sim::clock::Calendar { day: c.day + 1.0, days_passed: c.days_passed + 1.0, ..c };
+    follow_played(&mut s, &waited);
+    assert_eq!(s.fade, 1.0, "a whole-day wait finishes the fade");
+    assert_eq!(s.days_passed, 6.0);
+}

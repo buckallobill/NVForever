@@ -1,0 +1,5 @@
+# NVForever's home for the benchmark-overlay smoke scenario: only the made-up NVForever.ini
+# is the fixture; a run writes its reports, screenshots, logs and cache beside it.
+/*
+!/.gitignore
+!/NVForever.ini

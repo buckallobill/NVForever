@@ -21,8 +21,8 @@ game yet (§5).
 - Only the folder's own files run unless registered: of the 203, 202 lie directly in the
   folder and one in a subfolder [observed], and a subfolder's file needs RegisterSRScript
   (§3) [documented: "must include at least one subfolder"].
-- The order of the files at one moment is not documented: NVForever runs them in the
-  order of their names, any case [hypothesis].
+- NVForever runs the folder's files in lifecycle prefix buckets (§2), with
+  case-insensitive filename order within each bucket [design].
 - Text is UTF-8 when it is, else 8-bit text in the run's code page, as CompileScript reads
   its files.
 - The folder is read in NVForever's own layer first, then in Data (an MO2 run sees the
@@ -38,7 +38,7 @@ The first three letters of the file name say when it runs [documented: RegisterS
 | `gr_` | 126 | game restart: once a run, before any save is in place | [documented: RegisterSRScript, "Game Restart ('gr_' prefix)"; InitExtraMiscStat, a plugin uses a MenuMode 4 block (the main menu) where an SR file uses gr_] |
 | `ln_` | 64 | a save loaded, and a new game | [hypothesis: the name; the files guard work they must do once a session with an aux variable flag, as code that runs at every load would] |
 | `gl_` | 7 | a save loaded | [hypothesis: the name; RegisterSRScript's example registers `gl_Option2.txt`] |
-| `gx_` | 4 | not run (§4) | [hypothesis: game exit; MCM Extender's file says "Saved cached INIs on game exit"] |
+| `gx_` | 4 | game exit: once on `AppExit` before teardown | [hypothesis: game exit; MCM Extender's file says "Saved cached INIs on game exit"; observed: 4 files in the 2026-11-03 list; no extender DLL/source read] |
 | `gn_` | 1 | a new game | [hypothesis: the name] |
 
 A file with another prefix (or none) never runs [hypothesis].
@@ -46,8 +46,8 @@ A file with another prefix (or none) never runs [hypothesis].
 **Moments in NVForever.** A load while playing starts a new run of the engine, so the
 game restart comes again after every load, as GetGameRestarted does
 (docs/design/save-load.md). With a save: the save is restored, then the `gr_` files run,
-then the LoadGame and PostLoadGame events, then the `gl_` and `ln_` files. Without one:
-the `gr_` files, then the `gn_` and `ln_` files. Both come after the menus' tile tree is
+then the LoadGame and PostLoadGame events, then the `ln_` files before the `gl_` files. Without one:
+the `gr_` files, then the `ln_` files before the `gn_` files. Both come after the menus' tile tree is
 built, so a file can set UI traits [decision]. Without a save the `gn_` and `ln_` files
 wait for the first frame the scripts run, when the new game begins: the world behind the
 main menu is a new game held, and Continue or Load there starts another run, so running
@@ -55,7 +55,27 @@ them behind the menu ran them for a game that never began (#1548) [decision; in 
 original no game exists behind its main menu, hypothesis]. The restart's files run after the restore
 because a restore takes the game's state, lambdas included, from the save: run before it,
 what a gr_ file made (handlers with lambdas) would be lost [decision; in the original the
-main menu comes before the load, hypothesis].
+main menu comes before the load, hypothesis]. On exit (`AppExit` in Bevy's `Last` schedule,
+ordered after `bevy::window::ExitSystems` so window-close exits are covered alongside
+Quit, `qqq`, keybind exit, and timed exits, and before `write_final` / process teardown),
+the engine calls `Game::run_exit_scripts` (`Moment::Exit`) once in the played world so
+`gx_` files (including any registered via `RegisterSRScript`) can flush cached INI or
+JSON writes synchronously to disk [design]. Repeated exit calls on the same `Game` are a
+no-op, and runs with no `gx_` files skip execution with zero overhead [design]. Because
+NVForever starts a fresh process on save load or return to the main menu (`handoff.rs`)
+and ends the old process with `AppExit`, `gx_` also runs as the handed-off process exits
+so in-memory cached writes are not lost [design; in the original game a load stays in the
+same process, hypothesis].
+
+[design, #3705] Folder scripts run in `gr_ -> ln_ -> gn_` order for a
+new game and `gr_ -> ln_ -> gl_` order when loading a save. The shared
+`ln_` bucket runs before the event-specific `gn_` or `gl_` bucket so
+the same initialization order applies to both paths. Within each bucket,
+files run in case-insensitive alphabetical order. Registered files follow
+the folder files in registration order. This implements the lifecycle
+ordering requested in [#3705](https://github.com/LootJunkieAzza/NVForever/issues/3705).
+A committed runtime probe on main has yet to establish the original
+game's order.
 
 ## 3. RegisterSRScript `filePath` (JIP 57.15)
 
@@ -68,9 +88,6 @@ main menu comes before the load, hypothesis].
 
 ## 4. What is not built
 
-- **`gx_` files** (game exit): the engine has no moment where scripts still run as the
-  game quits or returns to the main menu. Four files use it (MCM Extender saves its cached
-  INI files there).
 - **Mod index.** A Script Runner file has no plugin, so functions that act on the calling
   script's plugin find none [documented: PWriteFileAlt, "script runners have no relative
   mod index"]; NVForever names the unit `ScriptRunner\<file>`, which no plugin matches.
@@ -80,9 +97,10 @@ main menu comes before the load, hypothesis].
 
 ## 5. To check in the original game
 
-The prefixes other than `gr_`, the order of the files, whether `gr_` runs once per
-session or again after a load from the pause menu, and where `gl_`/`ln_` run relative to
-the LoadGame events (docs/handoff/observer-checks.md).
+The prefixes other than `gr_` (including whether `gx_` runs on exit to main menu or only
+process quit), the order of the files, whether `gr_` runs once per session or again after
+a load from the pause menu, and where `gl_`/`ln_` run relative to the LoadGame events
+(docs/handoff/observer-checks.md).
 
 ## 6. The files that do not compile yet
 
@@ -147,3 +165,14 @@ the variable [documented: Inline variable declaration; observed: ext-syntax.md �
 compiled inline `int` declarations with `let`]; a block lambda's body declares its own
 variables before it compiles; and a parameter typed `arg(up to 15)` (DispatchEventAlt, the
 Call… family) takes that many arguments [documented: the pages' parameter types].
+
+## User-defined function files in the report (2026-12-01)
+
+`fnvtool ext script-runner --udf` also compiles each file (any extension) under
+`Data\NVSE\user_defined_functions\` (any depth) the way `CompileScript` would be given it
+(`fnv_game::script_runner::Game::compile_udf_files`) [design: a mod's logic often lives in
+these files and the runner-files-only report missed them]. The report's `udf` section lists
+each file with whether it compiled, the first error, and the functions the load order has no
+entry for ("unknown function" warnings from expression-level calls; an unknown function used as
+a classic statement is a hard error and shows as a failure). Every extension is read
+(`CompileScript` takes `.gek` files too [observed: compilescript-relative-paths.md, mcm.md]); files kept under `NVSE\CompileScript\` are not scanned.

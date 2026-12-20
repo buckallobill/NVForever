@@ -417,6 +417,15 @@ class TourTest(unittest.TestCase):
             "at": "WastelandNV cell -17,1 Goodsprings, position 1, 2, 3",
         })
 
+    def test_mesh_allocator_fields_read(self):
+        # #3057: the mesh allocator's work over the window.
+        line = self.sample(5, 10000).replace("projectiles 0", "projectiles 0, window 2004 ms, mesh alloc 12.5 ms, "
+                                             "mesh alloc worst 8.25 ms, meshes written 340, meshes freed 210, "
+                                             "slabs made 3, slab mb 24.0, slab mb copied 16.0")
+        s = tour.parse_sample(line)
+        self.assertEqual((s["mesh alloc"], s["mesh alloc worst"], s["meshes written"], s["meshes freed"]), (12.5, 8.25, 340, 210))
+        self.assertEqual((s["slabs made"], s["slab mb"], s["slab mb copied"]), (3, 24.0, 16.0))
+
     def test_a_window_across_a_phase_change_is_flagged(self):
         """Issue #1415: a window a loading screen came down in says so; the old line (no
         window fields) still reads."""
@@ -808,6 +817,7 @@ class LaunchTest(unittest.TestCase):
                 logs.mkdir(parents=True, exist_ok=True)
                 (logs / "crash-20261018-100000-1.txt").write_text({REPORT!r})
                 assert os.environ["NVF_PLAY_TEST_STRESS"] == "1"
+                assert os.environ["NVF_PLAY_TEST_MUTE"] == "1"
                 sys.exit(101)
                 """)
             ctx = lib.Ctx(d, exe, "Data", Path("fnvtool"), d)
@@ -872,6 +882,18 @@ class ProcSamplesTest(unittest.TestCase):
         self.assertGreaterEqual(rss, private, "private pages are part of the resident set")
         self.assertIsNotNone(lib.process_busy_secs(os.getpid()))
         self.assertIsNotNone(lib.system_busy_secs())
+
+
+class LockedReportTest(unittest.TestCase):
+    """#3277: a launch with the Windows session locked says so in its report."""
+
+    def test_only_a_locked_check_warns(self):
+        from stress import lib
+        self.assertEqual(lib.locked_report(None), [])
+        self.assertEqual(lib.locked_report((12, 0)), [])
+        out = " ".join(lib.locked_report((12, 3)))
+        self.assertIn("Locked in 3 of 12 checks", out)
+        self.assertIn("LogonUI.exe", out)
 
 
 if __name__ == "__main__":

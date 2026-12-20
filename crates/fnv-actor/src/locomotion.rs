@@ -164,6 +164,33 @@ impl LocomotionSet {
     }
 }
 
+/// The stances whose idle stands in for a missing unarmed idle (`mtidle.kf`), in the
+/// order they are tried by [`idle_fallbacks`]: the fists' (alert) idle, the crouched
+/// idle, then the swimming idles [observed: `h2hidle.kf` in the cazador's folder,
+/// `sneakmtidle.kf` beside the people's idle, `swimmtidle.kf` and the mirelurk king's
+/// `swimidle.kf`, docs/spec-notes/actors.md §8; design: the order, a standing pose
+/// before a floating one]. #2980.
+pub const IDLE_FALLBACK_STANCES: [&str; 4] = ["h2h", "sneakmt", "swimmt", "swim"];
+
+/// Where a stand-in idle is looked for when a skeleton's folder gives the unarmed stance
+/// no idle (none found by [`LocomotionSet::find`], or one that does not load): each
+/// stance of [`IDLE_FALLBACK_STANCES`] in order, each in the places
+/// [`clip_candidates`] looks. A creature whose set has no idle got no clips at all and
+/// stood in its bind pose, the T-pose, until an attack or aim clip covered it [design;
+/// hypothesis: that this is what #2980 reports for the lakelurk,
+/// observer check 2980-lakelurk-idle-on-the-shore].
+pub fn idle_fallbacks(folder: &str, body: Body) -> Vec<String> {
+    let mut v: Vec<String> = Vec::new();
+    for prefix in IDLE_FALLBACK_STANCES {
+        for p in clip_candidates(folder, body, prefix, Move::Idle) {
+            if !v.contains(&p) {
+                v.push(p);
+            }
+        }
+    }
+    v
+}
+
 /// The movement clips of a weapon stance (prefix `1hp`, `2hr`, …; `sneak2hh` crouched)
 /// in a skeleton's folder: the walks, runs and turns found by [`LocomotionSet::find`],
 /// without an idle. They take the place of the unarmed `mt` moves while the weapon is
@@ -429,16 +456,23 @@ pub struct Choice {
 /// Choose a move from the velocity in the actor's axes (units/s) and the turn rate
 /// (radians/s, positive = left), among the moves `info` knows (actors.md §8.3).
 pub fn choose(info: impl Fn(Move) -> Option<ClipInfo>, v: [f32; 2], turn: f32) -> Choice {
-    let speed = v[0].hypot(v[1]);
+    choose_with_speed(info, v, v[0].hypot(v[1]), turn).0
+}
+
+/// Choose using the caller's `v[0].hypot(v[1])` and return the moving branch's direction
+/// so gait hysteresis can reuse it.
+pub fn choose_with_speed(
+    info: impl Fn(Move) -> Option<ClipInfo>, v: [f32; 2], speed: f32, turn: f32,
+) -> (Choice, Option<Dir>) {
     let stand = Choice { mv: Move::Idle, rate: 1.0 };
     if speed < STAND_SPEED {
         if turn.abs() > TURN_RATE {
             let mv = if turn > 0.0 { Move::TurnLeft } else { Move::TurnRight };
             if info(mv).is_some() {
-                return Choice { mv, rate: 1.0 };
+                return (Choice { mv, rate: 1.0 }, None);
             }
         }
-        return stand;
+        return (stand, None);
     }
     let dir = direction(v);
     let (walk, run) = (info(Move::moving(dir, false)), info(Move::moving(dir, true)));
@@ -448,9 +482,9 @@ pub fn choose(info: impl Fn(Move) -> Option<ClipInfo>, v: [f32; 2], turn: f32) -
         _ => false,
     };
     let mv = Move::moving(dir, fast);
-    let Some(c) = info(mv) else { return stand };
+    let Some(c) = info(mv) else { return (stand, Some(dir)) };
     let rate = if c.speed > 0.0 { (speed / c.speed).clamp(RATE_MIN, RATE_MAX) } else { 1.0 };
-    Choice { mv, rate }
+    (Choice { mv, rate }, Some(dir))
 }
 
 /// One clip in a [`Blend`]: its move, phase (0–1 of its cycle) and playback rate.
@@ -470,8 +504,11 @@ pub struct Blend {
     pub fade: f32,
     pub fade_time: f32,
     /// A walk or run asked for while a standing clip plays starts at once instead of
-    /// waiting for a running fade ([`Blend::step`]): creatures only (issue #1073); people
-    /// keep the eased fade [design].
+    /// waiting for a running fade ([`Blend::step`]). Creatures since issue #1073, and
+    /// people since #3670: a sandboxing NCR trooper at Primm waited out a fade into his
+    /// idle while walking off, sliding at 53 units/s on the idle (and four more people in
+    /// the same 90 s) [observed in NVForever; design: every actor `Locomotion::new`
+    /// makes sets off at once].
     pub set_off_at_once: bool,
 }
 
@@ -588,6 +625,24 @@ mod tests {
         assert_eq!(hurt_move_in("h2hforward", Some("Forward"), "h2h"), Some(Move::Forward));
         assert_eq!(hurt_move_in("mtforward_hurt", Some("Forward_Hurt"), "h2h"), None);
         assert_eq!(hurt_move_in("forward", Some("Forward"), "h2h"), None);
+    }
+
+    #[test]
+    fn a_missing_idle_is_looked_for_in_the_other_stances_standing_first() {
+        let folder = "meshes\\creatures\\mirelurkking";
+        let v = idle_fallbacks(folder, Body::Male);
+        let at = |p: &str| v.iter().position(|c| c == p).unwrap_or_else(|| panic!("{p} not in {v:?}"));
+        // Every stance, in each place `clip_candidates` looks.
+        assert_eq!(at(r"meshes\creatures\mirelurkking\locomotion\male\h2hidle.kf"), 0);
+        assert!(at(r"meshes\creatures\mirelurkking\h2hidle.kf") < at(r"meshes\creatures\mirelurkking\sneakmtidle.kf"));
+        assert!(at(r"meshes\creatures\mirelurkking\sneakmtidle.kf") < at(r"meshes\creatures\mirelurkking\swimmtidle.kf"));
+        assert!(at(r"meshes\creatures\mirelurkking\swimmtidle.kf") < at(r"meshes\creatures\mirelurkking\swimidle.kf"));
+        // Never the unarmed idle itself, nothing twice.
+        assert!(v.iter().all(|p| !p.ends_with("\\mtidle.kf")));
+        let mut sorted = v.clone();
+        sorted.sort();
+        sorted.dedup();
+        assert_eq!(sorted.len(), v.len());
     }
 
     fn keys<const N: usize>(pts: &[(f32, [f32; N])]) -> Keys<N> {
@@ -870,6 +925,48 @@ mod tests {
     }
 
     #[test]
+    fn precomputed_choice_keeps_direction_rate_bits_and_lookup_order() {
+        use std::cell::RefCell;
+
+        let v_cases = [
+            [0.0, -0.0], [-0.0, 0.0], [0.0, STAND_SPEED.next_down()], [0.0, STAND_SPEED],
+            [1.0, 1.0], [60.0, 60.0], [60.01, 60.0], [-60.01, 60.0],
+            [60.0, -60.0], [60.01, -60.0], [-60.0, -60.0], [-60.01, -60.0],
+            [f32::INFINITY, 0.0], [f32::NAN, 0.0],
+        ];
+        for v in v_cases {
+            for turn in [0.0, TURN_RATE, TURN_RATE.next_up(), -TURN_RATE.next_up(), f32::NAN] {
+                for missing in [false, true] {
+                    let speed = v[0].hypot(v[1]);
+                    let calls = RefCell::new(Vec::new());
+                    let lookup = |mv| {
+                        calls.borrow_mut().push(mv);
+                        if missing { None } else { info(mv) }
+                    };
+                    let (choice, dir) = choose_with_speed(lookup, v, speed, turn);
+                    let first = calls.take();
+                    let wrapped = choose(lookup, v, turn);
+                    assert_eq!(choice.mv, wrapped.mv);
+                    assert_eq!(choice.rate.to_bits(), wrapped.rate.to_bits());
+                    assert_eq!(first, calls.take());
+                    if speed < STAND_SPEED {
+                        assert_eq!(dir, None);
+                        let expected = (turn.abs() > TURN_RATE)
+                            .then_some(if turn > 0.0 { Move::TurnLeft } else { Move::TurnRight });
+                        assert!(first.into_iter().eq(expected));
+                    } else {
+                        let dir = dir.unwrap();
+                        assert_eq!(dir, direction(v));
+                        let (walk, run) = (Move::moving(dir, false), Move::moving(dir, true));
+                        assert_eq!(&first[..2], &[walk, run]);
+                        assert_eq!(first[2], if missing || speed.is_nan() || choice.mv == walk { walk } else { run });
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn cross_fade_weights() {
         let mut b = Blend::new(Move::Idle, 0.25);
         assert_eq!(b.weight(), 1.0);
@@ -935,7 +1032,7 @@ mod tests {
             b.step(Choice { mv: Move::FastForward, rate: 0.6 }, 0.016, info);
             if let Some(p) = b.prev {
                 let gap = wrap01(p.phase - 0.3 - (b.cur.phase - 0.2));
-                assert!(gap < 1e-4 || gap > 1.0 - 1e-4, "{gap}");
+                assert!(!gap.is_nan() && !(1e-4..=1.0 - 1e-4).contains(&gap), "{gap}");
             }
         }
         // A walk at rate 1 covers its cycle in its length.

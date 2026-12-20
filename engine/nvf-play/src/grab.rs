@@ -4,7 +4,8 @@
 //! - What can be held ([`Candidate`], found every frame by [`grab`]): under the
 //!   crosshair, within the activation reach (`activate::pick::REACH`), a reference whose
 //!   collision is one dynamic body (loose clutter placed in the world, an item dropped)
-//!   or the ragdoll of a corpse.
+//!   or the ragdoll of a corpse. A body on the non-collidable layer is not one: the ray
+//!   passes through it (the pickable plants, #3389).
 //! - The Grab control (Z, the game's own binding; the right stick's press on a pad)
 //!   held picks it up and keeps it while held [hypothesis: the settings are the
 //!   "ZKey" ones, `fZKey*`, grab.md §2]. Activate (E) held for [`ACTIVATE_HOLD`] on it
@@ -16,8 +17,13 @@
 //!   the same distance from the eye ([`hold_distance`]), and physics moves it there
 //!   (`fnv_phys::grab`). Use (attack) throws it along the view ([`throw_speed`]) and does
 //!   not fire. It is let go when the key comes up, when it catches on something more
-//!   than [`MAX_GAP`] from where it is wanted, when play stops (a menu) or the body is
-//!   gone (its cell unloaded).
+//!   than [`MAX_GAP`] from where it is wanted, when play stops (a menu), when the input
+//!   holds are cancelled (a device lost or rebound: its key-up may never come,
+//!   `bindings::cancel_input_holds`) or the body is gone (its cell unloaded). A grip the
+//!   physics world keeps that this state does not know of is let go at once (#6943).
+//! - The player's own shots, the crosshair's pick and the aimed-at name pass the held
+//!   body (`PhysWorld::held_key`): held in front of the eye it would stop them all
+//!   (#6943: a mole rat carcass left at the view that the shots stopped on).
 //! - Weight: a body heavier than `fGrabMaxWeightWalking` is not picked up, and while one
 //!   heavier than `fGrabMaxWeightRunning` is held the player walks [hypothesis: the
 //!   meaning of the two settings, read from their names; neither is in the shipped
@@ -84,6 +90,8 @@ pub struct Candidate {
 pub enum By {
     GrabKey,
     Activate,
+    /// Grab (Hold)'s own controller binding (the split holds, `crate::bindings::SPLITS`).
+    ActivateGrab,
     /// The test aid.
     Aid,
 }
@@ -139,6 +147,8 @@ pub struct GrabState {
     weights: Option<(f32, f32)>,
     aid: Vec<AidGrab>,
     aid_now: Option<AidGrab>,
+    /// Let go of what is held at the next frame ([`GrabState::let_go`]).
+    let_go: bool,
 }
 
 impl GrabState {
@@ -151,6 +161,15 @@ impl GrabState {
             return None;
         }
         self.tap.take().and_then(|t| t.target)
+    }
+
+    /// End the grab and any press waiting to become one: what is held is let go at the
+    /// next frame. For input whose key-up may never come (`bindings::cancel_input_holds`).
+    pub fn let_go(&mut self) {
+        self.tap = None;
+        if self.held.is_some() {
+            self.let_go = true;
+        }
     }
 
     /// Whether a press of Activate on `form_id` is to wait for a tap or a hold.
@@ -198,9 +217,10 @@ pub struct GrabPlugin;
 
 impl Plugin for GrabPlugin {
     fn build(&self, app: &mut App) {
+        crate::player::MoveStep::GrabHold.configure(app);
         let aid = std::env::var("NVF_PLAY_TEST_GRAB").map(|v| parse_aid(&v)).unwrap_or_default();
         app.insert_resource(GrabState { aid, ..default() })
-            .add_systems(Update, holding_controls.after(PlaySet::Input).before(PlaySet::Physics))
+            .add_systems(Update, holding_controls.in_set(crate::player::MoveStep::GrabHold))
             .add_systems(Update, grab.in_set(PlaySet::Activation).after(crate::quick_loot::follow).before(crate::activate::activate));
     }
 }
@@ -235,6 +255,10 @@ fn weights(sim: &SimState) -> (f32, f32) {
 fn find_candidate(phys: &mut PhysState, sim: &SimState, eye: [f32; 3], dir: [f32; 3]) -> Result<Candidate, String> {
     let mut filter = phys.player.as_ref().map_or_else(Filter::default, |c| Filter::excluding(c.key()));
     filter.exclude_layers.insert(layers::TRIGGER);
+    // A body on the non-collidable layer touches nothing, so there is nothing to hold: the
+    // pickable plants' (White Horse Nettle, Broc Flower: one dynamic box of 45 kg on layer
+    // 15) stay rooted (#3389) [hypothesis: the players' report; observer check 278].
+    filter.exclude_layers.insert(layers::NON_COLLIDABLE);
     let hit = phys.ray(eye, dir, REACH, filter).ok_or("nothing within reach")?;
     let on = match hit.owner {
         Owner::Ref { form_id, .. } => GripOn::Ref(form_id),
@@ -246,6 +270,9 @@ fn find_candidate(phys: &mut PhysState, sim: &SimState, eye: [f32; 3], dir: [f32
     if !sim.present(id) {
         return Err(format!("{id:08X}, not in the world"));
     }
+    if phys.world.is_ref_mod_grabbed(id) {
+        return Err(format!("{id:08X}, held by a code mod"));
+    }
     if phys.world.grip_mass(on, hit.point).is_none() {
         return Err(format!("{id:08X} at {:.0}, no loose body", hit.distance));
     }
@@ -255,7 +282,7 @@ fn find_candidate(phys: &mut PhysState, sim: &SimState, eye: [f32; 3], dir: [f32
 /// A reference's name for the log.
 fn name_of(sim: &SimState, script: Option<&crate::script::ScriptState>, form_id: u32) -> String {
     let game = script.and_then(|s| s.rt.as_ref()).map(|rt| &rt.game);
-    format!("{} ({form_id:08X})", sim.ref_name(game, form_id).unwrap_or("unnamed"))
+    format!("{} ({form_id:08X})", sim.ref_name(game, form_id).as_deref().unwrap_or("unnamed"))
 }
 
 fn dist(a: [f32; 3], b: [f32; 3]) -> f32 {
@@ -296,8 +323,25 @@ fn grab(
     mut script: Option<ResMut<crate::script::ScriptState>>,
     (control, target, seat, vats): Around,
 ) {
-    let Some(mut phys) = phys else { return };
     let g = &mut *grab;
+    let Some(mut phys) = phys else {
+        if let Some(h) = g.held.take() {
+            info!("grab: dropped {} after {:.1} s (physics gone)", h.name, h.seconds);
+            tell_scripts(script.as_deref_mut(), &mut sim, None);
+        }
+        g.candidate = None;
+        g.tap = None;
+        g.let_go = false;
+        return;
+    };
+    // A grip nobody here holds (the state reset, or set by something else) would keep a
+    // body flying at the last target: let it go (#6943).
+    if g.held.is_none() {
+        if let Some(gr) = phys.world.release_grip(None) {
+            warn!("grab: let go of {:?}, held by the physics with no grab of the player's", gr.on);
+        }
+        g.let_go = false;
+    }
     let dt = time.delta_secs();
     let playing = *state.get() == PlayState::Playing && seat.is_none_or(|s| s.hold.is_none()) && !vats.is_some_and(|v| v.holds_input());
     if g.weights.is_none() {
@@ -368,7 +412,8 @@ fn grab(
     // other presses are handed here by `activate::activate`), and the aid's press.
     let activate_down = input.pressed(Control::Activate) || g.aid_now.is_some_and(|a| a.activate);
     if let (Some(c), true) = (g.candidate, playing) {
-        let pressed_e = (input.just_pressed(Control::Activate) && !crate::quick_loot::holds_input() && target.0.as_ref().is_none_or(|t| t.form_id != c.on.form_id())) || aid_press == Some(true);
+        let grab_split = input.bindings.split_moved(Control::ActivateGrab);
+        let pressed_e = (!grab_split && input.just_pressed(Control::Activate) && !crate::quick_loot::holds_input() && target.0.as_ref().is_none_or(|t| t.form_id != c.on.form_id())) || aid_press == Some(true);
         if pressed_e && g.tap.is_none() {
             let t = target.0.clone().filter(|t| t.form_id == c.on.form_id() && aid_press != Some(true));
             g.tap = Some(Tap { target: t, candidate: c, held: 0.0 });
@@ -390,6 +435,14 @@ fn grab(
             g.tap = None;
         }
     }
+    // Grab (Hold) moved off Activate to a controller binding of its own: that binding
+    // picks up while held, as Activate's hold did.
+    if g.held.is_none() && start.is_none() && playing && input.bindings.split_moved(Control::ActivateGrab) && input.just_pressed(Control::ActivateGrab) && !crate::quick_loot::holds_input() {
+        match g.candidate {
+            Some(c) => start = Some((c, By::ActivateGrab)),
+            None => info!("grab: nothing under the crosshair to pick up ({})", found.as_ref().err().map_or("", |e| e.as_str())),
+        }
+    }
     if g.held.is_none() && playing && (input.just_pressed(Control::Grab) || aid_press == Some(false)) {
         match g.candidate {
             Some(c) => start = Some((c, if aid_press.is_some() { By::Aid } else { By::GrabKey })),
@@ -399,12 +452,23 @@ fn grab(
     if let Some((c, by)) = start {
         let id = c.on.form_id();
         let name = name_of(&sim, script.as_deref(), id);
-        // The player's tweak: grabbing someone else's thing is stealing it [design: docs/design/tweaks.md].
+        // The player's tweak: grabbing someone else's thing is stealing it (when its stack value meets fMinValue) [design: docs/design/tweaks.md].
         if let (GripOn::Ref(_), Some(rt)) = (c.on, script.as_deref_mut().and_then(|s| s.rt.as_mut())) {
             if rt.game.tweaks.grabbing_is_theft && crate::activate::owned_by_other(Some(&rt.game), &sim, id, &crate::activate::outcome::Action::Take { count: 1 }) {
                 if let Some(base) = sim.base_of(id) {
-                    let seen = crate::script::with_world(rt, &mut sim, |rt| rt.game.player_stole(Some(FormId(id)), None, base, 1));
-                    info!("grab: {name} is someone else's: stolen (tweak){}", if seen { ", seen" } else { "" });
+                    let count = sim
+                        .world
+                        .peek(FormId(id))
+                        .map(|s| s.count)
+                        .or_else(|| sim.refs.get(FormId(id)).and_then(|r| r.count))
+                        .unwrap_or(1)
+                        .max(1) as u32;
+                    let stolen = crate::script::with_world(rt, &mut sim, |rt| {
+                        rt.game.grab_triggers_theft(base, count).then(|| rt.game.player_stole(Some(FormId(id)), None, base, count as i32))
+                    });
+                    if let Some(seen) = stolen {
+                        info!("grab: {name} is someone else's: stolen (tweak){}", if seen { ", seen" } else { "" });
+                    }
                 }
             }
         }
@@ -443,12 +507,15 @@ fn grab(
     let key_down = match h.by {
         By::GrabKey => input.pressed(Control::Grab),
         By::Activate => input.pressed(Control::Activate),
+        By::ActivateGrab => input.pressed(Control::ActivateGrab),
         By::Aid => !aid_release,
     };
     let throw = (h.by != By::Aid && input.just_pressed(Control::Use)) || aid_throw;
     let gap = point.map(|p| dist(p, want));
-    let why = if point.is_none() || phys.world.holding().is_none() {
+    let why = if point.is_none() || phys.world.holding().is_none_or(|gr| gr.on != h.on) || !sim.present(h.on.form_id()) {
         Some("it is gone")
+    } else if std::mem::take(&mut g.let_go) {
+        Some("the input holds were cancelled")
     } else if !playing {
         Some("play stopped")
     } else if throw {
@@ -550,11 +617,259 @@ mod tests {
         g.tap = Some(Tap { target: None, candidate: c, held: 0.1 });
         assert_eq!(g.released_tap(false), None);
         assert!(g.tap.is_some());
-        let t = Targeted { form_id: 7, name: "Skull".into(), action: crate::activate::outcome::Action::Name, distance: 60.0, source: crate::activate::pick::Source::Bounds, crime: false, empty: false };
+        let t = Targeted { form_id: 7, name: "Skull".into(), action: crate::activate::outcome::Action::Name, distance: 60.0, source: crate::activate::pick::Source::Bounds, crime: false, empty: false, through: None };
         g.tap = Some(Tap { target: Some(t.clone()), candidate: c, held: 0.1 });
         assert_eq!(g.released_tap(true), None);
         assert!(g.tap.is_some());
         assert_eq!(g.released_tap(false), Some(t));
         assert!(g.tap.is_none());
+    }
+
+    #[test]
+    fn grab_system_dispatches_symmetric_on_player_grab_and_release_across_all_drop_paths() {
+        use crate::bindings::Bindings;
+        use crate::script::ScriptState;
+        use fnv_collide::{CollisionObject, Iso, Motion, Shape};
+        use fnv_phys::RefPose;
+        use fnv_script::vm::XVal;
+        use fnv_sim::forms::{BaseData, BaseForm, Item, ItemKind};
+        use fnv_sim::{FormStore, RefTable, SimConfig, World};
+
+        const BASE_ID: u32 = 0x100;
+        const CELL_ID: u32 = 0x200;
+        const OBJ_ID: u32 = 0x301;
+
+        let mut forms = FormStore::default();
+        forms.bases.insert(
+            FormId(BASE_ID),
+            BaseForm {
+                id: FormId(BASE_ID),
+                sig: *b"MISC",
+                edid: Some("TestSkull".into()),
+                name: Some("Test Skull".into()),
+                script: None,
+                prompt: None,
+                voice_filter: false,
+                data: BaseData::Item(Item {
+                    kind: ItemKind::Misc,
+                    value: Some(1),
+                    money: None,
+                    auto_worth: None,
+                    weight: Some(5.0),
+                    slots: None,
+                    projectile: None,
+                    health: None,
+                    non_playable: false,
+                    cant_drop: false,
+                    armor_class: Default::default(),
+                    power_armor: false,
+                    armor_dr: None,
+                    armor_dt: None,
+                    weapon_damage: None,
+                    weight_mods: [0.0; 3],
+                    drawable: false,
+                    not_for_npcs: false,
+                    thrown: false,
+                    quest_item: false,
+                    icon: None,
+                    placed_count: None,
+                    teaches: None,
+                    cant_be_taken: false,
+                    modulates_voice: false,
+                    weapon_traits: None,
+                }),
+            },
+        );
+        let mut refs = RefTable::default();
+        refs.refs.insert(FormId(OBJ_ID), crate::activate::tests::placed(OBJ_ID, BASE_ID, CELL_ID));
+        let forms: &'static FormStore = Box::leak(Box::new(forms));
+        let refs: &'static RefTable = Box::leak(Box::new(refs));
+        let sim = SimState { forms, refs, world: World::new(forms, refs, SimConfig::default()) };
+
+        let dynamic_box = CollisionObject {
+            node: None,
+            node_block: 0,
+            node_transform: Iso::IDENTITY,
+            body_transform: Iso::IDENTITY,
+            motion: Motion::Dynamic,
+            layer: layers::CLUTTER,
+            mass: 5.0,
+            friction: 0.5,
+            restitution: 0.0,
+            shape: Shape::Box { half_extents: [10.0; 3] }.into(),
+            shell: 0.0,
+            material: None,
+            wind: false,
+        };
+        let add_body = |phys: &mut PhysState| {
+            phys.world.add_ref(
+                &RefPose {
+                    form_id: OBJ_ID,
+                    position: [0.0, 80.0, 120.0],
+                    rotation: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+                    scale: 1.0,
+                },
+                std::slice::from_ref(&dynamic_box),
+            );
+        };
+        let mut phys = PhysState::default();
+        add_body(&mut phys);
+
+        let mut script = ScriptState::over_no_plugins();
+        {
+            let game = &mut script.rt.as_mut().unwrap().game;
+            let files = fnv_ui::MemSource::default().with(
+                "grab.xml",
+                r#"<menu name="HUDMainMenu"><rect name="Grab"><_grabs>0</_grabs><_rels>0</_rels><_hidden>0</_hidden><_grabRef>0</_grabRef><_relRef>0</_relRef></rect></menu>"#,
+            );
+            game.ui_tree.load_menu(&files, "grab.xml").unwrap();
+            game.ui_tree.update();
+            let setup = "Begin Function {}\n\
+                SetEventHandler \"OnPlayerGrab\" (Begin Function {ref r}\n\
+                  SetUIFloat \"HUDMainMenu/Grab/_grabs\" ((GetUIFloat \"HUDMainMenu/Grab/_grabs\") + 1)\n\
+                  SetUIFloat \"HUDMainMenu/Grab/_hidden\" 1\n\
+                  if r == 0x301 && GetPlayerGrabbedRef == r\n\
+                    SetUIFloat \"HUDMainMenu/Grab/_grabRef\" ((GetUIFloat \"HUDMainMenu/Grab/_grabRef\") + 1)\n\
+                  endif\n\
+                End)\n\
+                SetEventHandler \"OnPlayerRelease\" (Begin Function {ref r}\n\
+                  SetUIFloat \"HUDMainMenu/Grab/_rels\" ((GetUIFloat \"HUDMainMenu/Grab/_rels\") + 1)\n\
+                  SetUIFloat \"HUDMainMenu/Grab/_hidden\" 0\n\
+                  if r == 0x301 && GetPlayerGrabbedRef == 0\n\
+                    SetUIFloat \"HUDMainMenu/Grab/_relRef\" ((GetUIFloat \"HUDMainMenu/Grab/_relRef\") + 1)\n\
+                  endif\n\
+                End)\n\
+                End\n";
+            game.run_query(setup, Default::default()).unwrap();
+        }
+
+        let mut app = App::new();
+        app.insert_resource(State::new(PlayState::Playing))
+            .insert_resource(sim)
+            .insert_resource(phys)
+            .insert_resource(script)
+            .insert_resource(GrabState::default())
+            .insert_resource(Player { heading: 0.0, pitch: 0.0, eye_height: 120.0, feet: [0.0; 3], body_eye: None, body_view: None, placed: None })
+            .init_resource::<PlayerControl>()
+            .init_resource::<Target>()
+            .init_resource::<Bindings>()
+            .init_resource::<ButtonInput<KeyCode>>()
+            .init_resource::<ButtonInput<MouseButton>>()
+            .init_resource::<Time>()
+            .add_systems(Update, grab);
+
+        let stat = |app: &App, name: &str| {
+            app.world()
+                .resource::<ScriptState>()
+                .rt
+                .as_ref()
+                .unwrap()
+                .game
+                .ui_tree
+                .get_float(&format!("HUDMainMenu/Grab/{name}"))
+                .unwrap()
+        };
+        let step = |app: &mut App| {
+            app.world_mut().resource_mut::<Time>().advance_by(std::time::Duration::from_millis(16));
+            app.update();
+        };
+
+        // 1. Hold Z to grab -> OnPlayerGrab fires once; holding across another frame does not double-fire.
+        app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::KeyZ);
+        step(&mut app);
+        assert!(app.world().resource::<GrabState>().held.is_some());
+        assert_eq!((stat(&app, "_grabs"), stat(&app, "_rels"), stat(&app, "_hidden"), stat(&app, "_grabRef")), (1.0, 0.0, 1.0, 1.0));
+        app.world_mut().resource_mut::<ButtonInput<KeyCode>>().clear_just_pressed(KeyCode::KeyZ);
+        step(&mut app);
+        assert_eq!((stat(&app, "_grabs"), stat(&app, "_rels")), (1.0, 0.0));
+
+        // 2. Manual release of Z -> OnPlayerRelease fires once; idle frame does not double-fire.
+        app.world_mut().resource_mut::<ButtonInput<KeyCode>>().release(KeyCode::KeyZ);
+        step(&mut app);
+        assert!(app.world().resource::<GrabState>().held.is_none());
+        assert_eq!((stat(&app, "_grabs"), stat(&app, "_rels"), stat(&app, "_hidden"), stat(&app, "_relRef")), (1.0, 1.0, 0.0, 1.0));
+        app.world_mut().resource_mut::<ButtonInput<KeyCode>>().clear();
+        step(&mut app);
+        assert_eq!((stat(&app, "_grabs"), stat(&app, "_rels")), (1.0, 1.0));
+
+        // 3. Menu / PlayState exit release ("play stopped").
+        app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::KeyZ);
+        step(&mut app);
+        assert_eq!((stat(&app, "_grabs"), stat(&app, "_rels")), (2.0, 1.0));
+        app.world_mut().resource_mut::<ButtonInput<KeyCode>>().clear_just_pressed(KeyCode::KeyZ);
+        app.insert_resource(State::new(PlayState::Menu));
+        step(&mut app);
+        assert!(app.world().resource::<GrabState>().held.is_none());
+        assert_eq!((stat(&app, "_grabs"), stat(&app, "_rels"), stat(&app, "_hidden")), (2.0, 2.0, 0.0));
+        app.insert_resource(State::new(PlayState::Playing));
+        app.world_mut().resource_mut::<ButtonInput<KeyCode>>().reset_all();
+
+        // 4. Throw via Use (Left Mouse Button) -> OnPlayerRelease fires once ("thrown").
+        app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::KeyZ);
+        step(&mut app);
+        assert_eq!((stat(&app, "_grabs"), stat(&app, "_rels")), (3.0, 2.0));
+        app.world_mut().resource_mut::<ButtonInput<KeyCode>>().clear_just_pressed(KeyCode::KeyZ);
+        app.world_mut().resource_mut::<ButtonInput<MouseButton>>().press(MouseButton::Left);
+        step(&mut app);
+        assert!(app.world().resource::<GrabState>().held.is_none());
+        assert_eq!((stat(&app, "_grabs"), stat(&app, "_rels")), (3.0, 3.0));
+        app.world_mut().resource_mut::<ButtonInput<KeyCode>>().reset_all();
+        app.world_mut().resource_mut::<ButtonInput<MouseButton>>().reset_all();
+
+        // 5. Simulation removal (picked up / disabled while held) -> OnPlayerRelease fires once ("it is gone").
+        app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::KeyZ);
+        step(&mut app);
+        assert_eq!((stat(&app, "_grabs"), stat(&app, "_rels")), (4.0, 3.0));
+        app.world_mut().resource_mut::<ButtonInput<KeyCode>>().clear_just_pressed(KeyCode::KeyZ);
+        app.world_mut().resource_mut::<SimState>().world.set_enabled(FormId(OBJ_ID), false).unwrap();
+        step(&mut app);
+        assert!(app.world().resource::<GrabState>().held.is_none());
+        assert_eq!((stat(&app, "_grabs"), stat(&app, "_rels")), (4.0, 4.0));
+        app.world_mut().resource_mut::<SimState>().world.set_enabled(FormId(OBJ_ID), true).unwrap();
+        app.world_mut().resource_mut::<ButtonInput<KeyCode>>().reset_all();
+
+        // 6. The input holds cancelled while held (a device lost: Z's key-up may never come)
+        //    -> let go with Z still down, OnPlayerRelease fires once (#6943).
+        app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::KeyZ);
+        step(&mut app);
+        assert!(app.world().resource::<GrabState>().held.is_some());
+        assert_eq!(app.world().resource::<PhysState>().world.held_key(), Some(fnv_phys::Key::Ref(OBJ_ID)));
+        app.world_mut().resource_mut::<ButtonInput<KeyCode>>().clear_just_pressed(KeyCode::KeyZ);
+        crate::bindings::cancel_input_holds(app.world_mut());
+        step(&mut app);
+        assert!(app.world().resource::<GrabState>().held.is_none());
+        assert_eq!(app.world().resource::<PhysState>().world.held_key(), None);
+        assert_eq!((stat(&app, "_grabs"), stat(&app, "_rels")), (5.0, 5.0));
+        step(&mut app);
+        assert!(app.world().resource::<GrabState>().held.is_none(), "Z still down picks nothing up again");
+        app.world_mut().resource_mut::<ButtonInput<KeyCode>>().reset_all();
+
+        // 7. A grip the physics keeps that the grab does not know of is let go (#6943).
+        let held = app.world_mut().resource_mut::<PhysState>().world.grab(GripOn::Ref(OBJ_ID), [0.0, 80.0, 120.0], HoldParams::default());
+        assert!(held.is_some());
+        step(&mut app);
+        assert_eq!(app.world().resource::<PhysState>().world.held_key(), None);
+        assert_eq!((stat(&app, "_grabs"), stat(&app, "_rels")), (5.0, 5.0));
+
+        // 8. Physics resource teardown while held -> OnPlayerRelease fires once ("physics gone").
+        app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::KeyZ);
+        step(&mut app);
+        assert_eq!((stat(&app, "_grabs"), stat(&app, "_rels")), (6.0, 5.0));
+        app.world_mut().remove_resource::<PhysState>();
+        step(&mut app);
+        assert!(app.world().resource::<GrabState>().held.is_none());
+        assert_eq!((stat(&app, "_grabs"), stat(&app, "_rels"), stat(&app, "_relRef")), (6.0, 6.0, 6.0));
+
+        // Confirm GetPlayerGrabbedRef reads 0 after all releases.
+        let grabbed = app
+            .world_mut()
+            .resource_mut::<ScriptState>()
+            .rt
+            .as_mut()
+            .unwrap()
+            .game
+            .run_query("Begin Function {}\nSetFunctionValue (GetPlayerGrabbedRef)\nEnd\n", Default::default())
+            .unwrap();
+        assert_eq!(grabbed, XVal::Ref(0));
     }
 }

@@ -1,0 +1,6 @@
+# NVForever's home for the coop-lobby-settings-page smoke scenario: only the made-up
+# NVForever.ini (old [Settings] lines of rows that moved to the Lobby settings page) is the
+# fixture; a run writes coop-lobby.ini, its logs and cache beside it, none of it kept.
+/*
+!/.gitignore
+!/NVForever.ini

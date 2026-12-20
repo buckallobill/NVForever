@@ -77,11 +77,34 @@ of an array; `#` of an empty string.
 - **Forms**: an unset ref (0) is false, a set one true; `if r` is the documented test
   [documented: Ref Variable].
 - **Strings, arrays, user-function results** must be tested with `if eval`, not plain
-  `if`, which misreads them [documented: Eval]. An array is true when initialised
-  (non-zero ID), with plain `if` as well [documented: Array Variable]; an empty but
-  initialised array is then true too [hypothesis]. What `if eval sVar` gives: open. The `&&`/`||` rule above shows each kind
-  does reduce to 1 or 0 [documented: NVSE Expressions]; the rule for that reduction is
-  open.
+  `if`, which misreads them [documented: Eval]. Under `if eval`, standalone `eval`, `!`,
+  and `&&`, both an initialised empty array (`ar_Construct "array"`) and an initialised
+  empty `string_var` (`""`) evaluate truthy (`1`), while `ar_Null` and a `sv_Destruct`-ed
+  `string_var` evaluate `0`, and `eval s` returns `1` before / `0` after `sv_Destruct`
+  (`eval sEmp == 1`, `eval (!sEmp) == 0`, `eval (sEmp && 5) == 1`, `eval a1 == 1`,
+  `eval a2 == 1`, `eval ar_Null == 0`, `eval (!a1) == 0`, `eval (!aNull) == 1`)
+  [documented: Array Variable; observed: 2026-11-23, `GSDocMitchellHouse` (`0x00103DF9`),
+  Fallout: New Vegas 1.4.0.525 + xNVSE 6.4.9 with the 10 official base masters,
+  clean-room script probes `core_05_eval_empty_array_and_string_truth` (`1,0,1,1`) and
+  `core_24_eval_string_var` / `#3679` `core_24_string_var_destruct_zero`
+  (`eval=1->0,len=5->-1`, `sEmp`: `b3=1,not=0,and5=1`, `a1=1,a2=1,null=0`; no DLL or
+  source consulted)]. By contrast, a bare empty string literal (`if eval ""` and standalone
+  `eval ""`) evaluates `0` (false) and a bare non-empty string literal (`if eval "abc"` and
+  standalone `eval "abc"`) evaluates `1` (true), whereas any allocated `string_var` (both
+  `s0 = ""` and `let sc0 := sv_Construct "%z" s0`) evaluates `1` under both `if eval` and
+  standalone `eval` because its string ID is non-zero [observed: Fallout: New Vegas
+  1.4.0.525 + xNVSE 6.4.9, 2026-11-24, `GSDocMitchellHouse` (`0x00103DF9`), 10 official
+  base masters, isolated clean-room staging copy (read-only `PrintToConsole` probe; zero
+  writes to game install or Saves), `w4d_03_eval_empty_str_lit`
+  (`tools/capture/nvse/catalogs/wave4d_extenders.json`, #3802 / PR #3803):
+  `PROBE|w4d_03_eval_empty_str_lit|lit0(cmp=1,val=0)|lit1(cmp=1,val=1)|con0Inline(cmp=0,val=-9)|c0=1,c1=1|v0=1,v1=1|saLit0(1:0)|saLit1(1:1)|saV0(1:1)`;
+  zero DLL, PDB, or third-party source consulted]. NVForever extends this truthiness rule to `while`, `||`,
+  uninitialised `string_var`, and non-var string temporaries [hypothesis]. For numeric inputs,
+  `core_24_eval_string_var` observed standalone `eval 5 == 1`, `eval -3 == 1`,
+  `eval 0 == 0` in xNVSE 6.4.9, while NVForever passes numeric and ref results of
+  `(eval <expr>)` through unchanged [design: preserves `#2275`
+  `AuxVarSetFlt "*x" (eval GetINIFloat_Cached ...) 5`]. The `&&`/`||` rule above shows
+  each kind reduces to 1 or 0 [documented: NVSE Expressions].
 - **A failed expression** inside `if eval` reports an extender error instead of silently
   failing [documented: Eval]; TestExpr turns failure into 0 without a message
   [documented: TestExpr].
@@ -141,3 +164,28 @@ What a string_var holds under vanilla `set`; an unset string_var read as text; i
 string↔number conversion; `$` of floats and arrays; truth of a string or array under
 `eval`; case of string `==`; mixed-kind comparisons; the result of a line that raised an
 error.
+
+### Wave 6D-5 observation: `TestExpr` on string expressions
+
+- [observed: 2026-11-25, `GSDocMitchellHouse` (`0x00103DF9`), fresh New Game, Fallout: New Vegas 1.4.0.525 (`040020D0`) + xNVSE 6.4.9 with the 10 official base masters, isolated clean-room staging copy, strictly read-only `PrintToConsole` probe `w6d5_11_testexpr_strings_arrays_sideeffects` (`tools/capture/nvse/catalogs/wave6d5_testexpr_strings.json`); zero DLL, PDB, or third-party source consulted] `TestExpr` returns `1` for valid string literals (`"abc"`, `""`), initialized/empty/uninitialized `string_var`s, string-valued map lookups (`aMap["strKey"]`), side-effect string assignments (`svAssign = "after"`), arrays, and past-end list appends (`aList[5] = 99`), and returns `0` for missing map keys (`aMap["missing"]`), division by zero (`10 / 0`), and out-of-bounds list reads (`aList[99]`): `PROBE|w6d5_11_testexpr_strings_arrays_sideeffects|str(lit=1,litE=1,sv=1,svE=1,svU=1)|map(s=1,n=1,m=0)|asgn(1:[after])|arr=1|err(div0=0,oob=0,past=1,sz=3)`.
+
+### Wave 6D-5 observation: `$` and `ToString` float formatting
+
+- [observed: 2026-11-25, `GSDocMitchellHouse` (`0x00103DF9`), fresh New Game, Fallout: New Vegas 1.4.0.525 (`040020D0`) + xNVSE 6.4.9 with the 10 official base masters, isolated clean-room staging copy, strictly read-only `PrintToConsole` probe `w6d5p4_tostring_dollar_float_g` (`tools/capture/nvse/catalogs/wave6d5_number_text_g.json`); zero DLL, PDB, or third-party source consulted] Both unary `$` and `ToString` format numbers with C `%g` (`42` -> `"42"`, `-0.0` -> `"-0"`, `3.14159265` -> `"3.14159"`, `0.0000001` -> `"1e-07"`, `1234567.89` -> `"1.23457e+06"`): `PROBE|w6d5p4_tostring_dollar_float_g|42=[42/42]|nz=[-0/-0]|pi=[3.14159/3.14159]|tiny=[1e-07/1e-07]|big=[1.23457e+06/1.23457e+06]`.
+
+### Wave 6D-5 observation: `ToNumber` `reportError` and `#`
+
+- [observed: 2026-11-25, `GSDocMitchellHouse` (`0x00103DF9`), fresh New Game, Fallout: New Vegas 1.4.0.525 (`040020D0`) + xNVSE 6.4.9 with the 10 official base masters, isolated clean-room staging copy, strictly read-only `PrintToConsole` probe `w6d5_06_tonumber_hash_report_error` (`tools/capture/nvse/catalogs/wave6d5_tonumber_report_error.json`); zero DLL, PDB, or third-party source consulted] `#` and `ToNumber` return `0` for `""`, `"   "`, `"abc"`, `"0x"`, and `"zz"` (hex), `-12.5` for `"  -12.5abc"`, and `31` for `"0x1F"`, `"0X1f"`, and hex `"1F"`; passing `reportError = 1` raises a catchable extender error on unreadable or empty strings (`TestExpr` returns `0` for `"abc"` and `""`, `1` for `"12.5"`, and `1` for `"abc"` when `reportError = 0`): `PROBE|w6d5_06_tonumber_hash_report_error|h(emp=0,spc=0,bad=0,mix=-12.5,hx1=31,hx2=31,hx0=0)|hex(1F=31,0x1F=31,zz=0)|repErr(bad0=1,bad1=0,ok1=1,emp1=0)`.
+- [hypothesis] `ToNumber s 1 1` (`hex=1, reportError=1`) raises the same catchable error when no leading hex digits are present, and partial-prefix strings (such as `"12abc"`) succeed under `reportError=1` because a leading numeric prefix was consumed.
+- [design] `parse_text_number` rejects non-finite `f64` parses (`!v.is_finite()`, e.g., `"NaN"`/`"inf"`) as unreadable rather than returning non-finite values.
+
+### Wave 6D-5 observation: `TypeOf` on uninitialized `array_var` and `Ar_Null`
+
+- [observed: 2026-11-25, `GSDocMitchellHouse` (`0x00103DF9`), fresh New Game, Fallout: New Vegas 1.4.0.525 (`040020D0`) + xNVSE 6.4.9 with the 10 official base masters, isolated clean-room staging copy, strictly read-only `PrintToConsole` probe `w6d5p4_typeof_bad_array` (`tools/capture/nvse/catalogs/wave6d5_typeof_bad_array.json`); zero DLL, PDB, or third-party source consulted] Both an uninitialized `array_var` and `Ar_Null` return `"<Bad Array>"` from `TypeOf`, while valid arrays return `"Array"`, `"Map"`, or `"StringMap"`, and a missing map key returns `"NULL"`: `PROBE|w6d5p4_typeof_bad_array|aU=<Bad Array>|aN=<Bad Array>|aL=Array|aM=Map|aS=StringMap|miss=NULL`.
+- [hypothesis] Returning `XVal::Array(0)` from `Ar_Null` also routes `ToString Ar_Null` (`"NULL"`) and `$Ar_Null` through the `XVal::Array(0)` path rather than `XVal::Num(0.0)`; neither expression was directly probed in `w6d5p4_typeof_bad_array`.
+- [design] In the interactive developer console (`crates/fnv-game/src/functions/console.rs`), `expression_result` renders `XVal::Array(0)` (including `let a := ar_Null`) as `"(no array)"`.
+
+### Wave 6D-5 observations: string comparisons, mixed-type refusals, and `eval` truthiness
+
+- [observed: 2026-11-25, `GSDocMitchellHouse` (`0x00103DF9`), fresh New Game, Fallout: New Vegas 1.4.0.525 (`040020D0`) + xNVSE 6.4.9 with the 10 official base masters, isolated clean-room staging copy, strictly read-only `PrintToConsole` probe in `tools/capture/nvse/catalogs/wave6d5_promote_observed.json`; zero DLL, PDB, or third-party source consulted (JIP LN NVSE 57.30), `w6d5p2_14_string_cmp_and_mixed_fixed`] String `==`, `!=`, `<`, and `>` are case-insensitive (`eq=1,ne=0,lt=1,gt=1`); `"5"+1`, `1+"5"`, `"5"==5`, `aList==0`, and `aNull==0` are rejected at compile time; `rDocRef == 1068047` and `Player == 20` evaluate to `0`: `PROBE|w6d5p2_14_string_cmp_and_mixed_fixed|str(eq=1,ne=0,lt=1,gt=1)|cmp(sn=0,ns=0,eqSN=0)|ref(rn=1:10,pl=1:10)|arr(an=0:-9,zn=0:-9)`.
+- [observed: 2026-11-25, `GSDocMitchellHouse` (`0x00103DF9`), fresh New Game, Fallout: New Vegas 1.4.0.525 (`040020D0`) + xNVSE 6.4.9 with the 10 official base masters, isolated clean-room staging copy, strictly read-only `PrintToConsole` probe in `tools/capture/nvse/catalogs/wave6d5_promote_observed.json`; zero DLL, PDB, or third-party source consulted (JIP LN NVSE 57.30), `w6d5p3_12_eval_truthy_clean`] Parenthesized `if eval (svEmp)` (`1`), `while svEmp` (`1`), `svEmp && 7` (`7`), `eval (svEmp || 0)` (`1`), and `eval (0 || svEmp)` (`1`) all treat an allocated empty `string_var` as truthy while uninitialized `svUninit` is `0`; standalone `eval 5`/`-3`/`rDocRef` return `1` in xNVSE 6.4.9 (NVForever retains numeric/ref passthrough as `[design]` for `#2275`): `PROBE|w6d5p3_12_eval_truthy_clean|pIf=1,uIf=0,wCnt=1|logic(andL=7,orL=1,orR=1)|elem(0=0,1=0)|sa(5=1,m3=1,ref=1)`.

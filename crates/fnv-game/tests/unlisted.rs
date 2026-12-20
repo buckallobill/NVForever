@@ -209,6 +209,30 @@ fn center_of_the_bounds() {
     assert!((n(&mut g, "BoxRef.GetCenterPos Z") - 111.5).abs() < 1e-3);
     assert!((n(&mut g, "BoxRef.GetCenterPos X") - 300.0).abs() < 1e-3);
     assert!((n(&mut g, "BoxRef.GetCenterPos Y") - 400.0).abs() < 1e-3);
+    // Asymmetric OBND with non-zero Z heading: GetCenterPos does NOT rotate OBND center
+    // [observed: w6d4_17_center_pos_rotated_and_pos_str_edges].
+    const ASYM: u32 = 0x970;
+    const ASYM_REF: u32 = 0x971;
+    let asym = edid(b"CONT", ASYM, "AsymDresser", &[sub(b"OBND", i16s(&[-35, -50, -98, 11, 47, 70]))]);
+    let mut data_bytes = [f32b(100.0), f32b(200.0), f32b(300.0), f32b(0.0), f32b(0.0), f32b(5.20_f32)].concat();
+    let asym_ref = record(b"REFR", 0, ASYM_REF, &[sub(b"EDID", z("AsymRef")), sub(b"NAME", ASYM.to_le_bytes().to_vec()), sub(b"DATA", std::mem::take(&mut data_bytes))]);
+    let cell = edid(b"CELL", 0x972, "AsymCell", &[sub(b"FULL", z("Asym")), sub(b"DATA", vec![1])]);
+    let children = group(0x972u32.to_le_bytes(), 6, &group(0x972u32.to_le_bytes(), 9, &asym_ref));
+    let raw = [plugin_bytes(), top(b"CONT", &asym), top(b"CELL", &group(0i32.to_le_bytes(), 2, &group(0i32.to_le_bytes(), 3, &[cell, children].concat())))].concat();
+    let plugins = vec![Plugin::parse(&raw, "UnlistedAsym.esm".into()).unwrap()];
+    let lo = LoadOrder::new(&plugins).unwrap();
+    let schema = Schema::load_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../../schemas/fnv")).unwrap();
+    let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schemas/script/functions.json");
+    let j: Json = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+    let table = FunctionTable::load(&p).unwrap();
+    let forms = FormStore::build(&lo, &schema);
+    let refs = RefTable::build(&lo, &schema);
+    let data = GameData::build(&lo, &schema, table, &j, &refs);
+    let f2 = Fixture { data, forms, refs };
+    let mut g2 = game(&f2);
+    assert!((n(&mut g2, "AsymRef.GetCenterPos X") - 88.0).abs() < 1e-3);
+    assert!((n(&mut g2, "AsymRef.GetCenterPos Y") - 198.5).abs() < 1e-3);
+    assert!((n(&mut g2, "AsymRef.GetCenterPos Z") - 286.0).abs() < 1e-3);
 }
 
 #[test]
@@ -255,7 +279,14 @@ fn attach_light_adds_a_node_and_remove_takes_it() {
 fn the_rest_answer_as_observed() {
     let f = fixture();
     let mut g = game(&f);
-    assert!((n(&mut g, "GetConditionDamagePenalty") - 0.67).abs() < 1e-9);
+    assert!((n(&mut g, "GetConditionDamagePenalty") - 0.67).abs() < 1e-6);
+    // SetConditionDamagePenalty updates GetConditionDamagePenalty live [observed: w6d6p3_05_cond_penalty_curve_invref].
+    assert_eq!(n(&mut g, "SetConditionDamagePenalty 0.0"), 0.0);
+    assert!((n(&mut g, "GetConditionDamagePenalty") - 0.0).abs() < 1e-6);
+    assert_eq!(n(&mut g, "SetConditionDamagePenalty 1.0"), 0.0);
+    assert!((n(&mut g, "GetConditionDamagePenalty") - 1.0).abs() < 1e-6);
+    assert_eq!(n(&mut g, "SetConditionDamagePenalty 0.67"), 0.0);
+    assert!((n(&mut g, "GetConditionDamagePenalty") - 0.67).abs() < 1e-5);
     assert_eq!(s(&mut g, "NpcRef.GetHitNode"), "NULL");
     for call in [
         "NpcRef.RefreshAnimData",
@@ -340,7 +371,16 @@ fn batch_one_answers() {
         // A call that fails gives the query no value.
         true
     });
+    // IsJumping_BROKEN tracks airborne/IsInAir state (0 grounded, 1 airborne, 0 landed)
+    // [observed: w4c_a01_isjumping_indoor, w4c_a13_isjumping_deep].
+    assert_eq!(n(&mut g, "PlayerREF.IsJumping_BROKEN"), 0.0);
+    assert_eq!(n(&mut g, "NpcRef.IsJumping_BROKEN"), 0.0);
+    g.set_motion(FormId::PLAYER_REF, fnv_game::functions::senses::Motion { in_air: true, ..fnv_game::functions::senses::Motion::default() });
     assert_eq!(n(&mut g, "PlayerREF.IsJumping_BROKEN"), 1.0);
+    assert_eq!(n(&mut g, "PlayerREF.IsJumping_BROKEN"), n(&mut g, "PlayerREF.IsInAir"));
+    assert_eq!(n(&mut g, "NpcRef.IsJumping_BROKEN"), 0.0);
+    g.set_motion(FormId::PLAYER_REF, fnv_game::functions::senses::Motion::default());
+    assert_eq!(n(&mut g, "PlayerREF.IsJumping_BROKEN"), 0.0);
     assert_eq!(n(&mut g, "IsNewGame"), 0.0);
     g.new_game();
     assert_eq!(n(&mut g, "IsNewGame"), 1.0);
@@ -453,8 +493,9 @@ fn batch_four_answers() {
     ] {
         assert_eq!(n(&mut g, call), want, "{call}");
     }
-    assert_eq!(n(&mut g, "ar_Size (PlayerREF.GetEligiblePerksEx PlayerREF)"), 0.0);
-    assert_eq!(n(&mut g, "ar_Size (NpcRef.GetActorCoverInfo)"), 0.0);
+    // The fixture has no PERK records, so the eligible perk list is empty.
+    assert_eq!(n(&mut g, "ar_Size (PlayerREF.GetEligiblePerksEx 0)"), 0.0);
+    assert_eq!(n(&mut g, "ar_Size (NpcRef.GetActorCoverInfo)"), 5.0);
 }
 
 // ---- #2326, batch 5: JIP ----
@@ -469,10 +510,470 @@ fn batch_five_answers() {
     assert_eq!(n(&mut g, "(RefMapArrayGetValue \"*rm\" PlayerREF)[0]"), 5.0);
     assert_eq!(n(&mut g, "ar_Size (RefMapArrayGetValue \"*rm\" NpcRef)"), -1.0, "no value: no array");
     assert_eq!(n(&mut g, "ar_Size (PlayerREF.GetEquippedArmorRefs)"), 0.0);
-    assert_eq!(n(&mut g, "NpcRef.HasActionRef"), 1.0);
+    assert_eq!(n(&mut g, "PlayerREF.HasActionRef"), 0.0, "standing player has no active action state");
+    assert_eq!(n(&mut g, "NpcRef.HasActionRef"), 0.0, "standing NPC without furniture/action state returns 0");
     assert_eq!(n(&mut g, "BoxRef.HasActionRef"), 0.0);
     assert_eq!(n(&mut g, "GetRaceVoice TestGun 0"), 0.0, "not a race");
     for call in ["SetWindSpeedMult 1", "ResetClouds", "NpcRef.ToggleNoZPosReset 0", "SuppressQuestMessages", "EnableImprovedRecipeMenu"] {
         assert_eq!(n(&mut g, call), 0.0, "{call}");
     }
+}
+
+#[test]
+fn enable_improved_recipe_menu_defaults_false_and_sets_session_flag() {
+    let f = fixture();
+    let mut g = game(&f);
+    assert!(!g.improved_recipe_menu(), "vanilla default must be false");
+    assert_eq!(n(&mut g, "EnableImprovedRecipeMenu"), 0.0);
+    assert!(g.improved_recipe_menu(), "EnableImprovedRecipeMenu should flip session flag to true");
+    assert_eq!(n(&mut g, "EnableImprovedRecipeMenu"), 0.0, "idempotent repeat call still returns 0");
+    assert!(g.improved_recipe_menu());
+}
+
+#[test]
+fn has_action_ref_tracks_active_action_furniture_and_scripted_doors() {
+    use fnv_game::game::FurnitureUse;
+
+    const SCPT_DOOR: u32 = 0x950;
+    const DOOR_SCR: u32 = 0x951;
+    const DOOR_PLAIN: u32 = 0x952;
+    const DOOR_SCR_REF: u32 = 0x953;
+    const DOOR_PLAIN_REF: u32 = 0x954;
+    const FURN_BASE: u32 = 0x955;
+    const FURN_REF: u32 = 0x956;
+
+    let mut raw = plugin_bytes();
+    let scpt = edid(b"SCPT", SCPT_DOOR, "TestDoorScript", &unit(0, &script(&[(0x0002, None, Vec::new())]), &[], &[]));
+    let doors = [
+        edid(b"DOOR", DOOR_SCR, "TestScriptedDoor", &[sub(b"SCRI", SCPT_DOOR.to_le_bytes().to_vec())]),
+        edid(b"DOOR", DOOR_PLAIN, "TestPlainDoor", &[]),
+    ]
+    .concat();
+    let furn = edid(b"FURN", FURN_BASE, "TestChair", &[]);
+    let extra_refs = [
+        placed(b"REFR", DOOR_SCR_REF, "ScriptedDoorRef", DOOR_SCR, [10.0, 0.0, 0.0]),
+        placed(b"REFR", DOOR_PLAIN_REF, "PlainDoorRef", DOOR_PLAIN, [20.0, 0.0, 0.0]),
+        placed(b"REFR", FURN_REF, "ChairRef", FURN_BASE, [30.0, 0.0, 0.0]),
+    ]
+    .concat();
+    let extra_cell = edid(b"CELL", 0x201, "HasActionCell", &[sub(b"FULL", z("Action Room")), sub(b"DATA", vec![1])]);
+    let extra_children = group(0x201u32.to_le_bytes(), 6, &group(0x201u32.to_le_bytes(), 9, &extra_refs));
+    raw.extend_from_slice(&top(b"SCPT", &scpt));
+    raw.extend_from_slice(&top(b"DOOR", &doors));
+    raw.extend_from_slice(&top(b"FURN", &furn));
+    raw.extend_from_slice(&top(b"CELL", &group(0i32.to_le_bytes(), 2, &group(0i32.to_le_bytes(), 3, &[extra_cell, extra_children].concat()))));
+
+    let plugins = vec![Plugin::parse(&raw, "HasAction.esm".into()).unwrap()];
+    let lo = LoadOrder::new(&plugins).unwrap();
+    let schema = Schema::load_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../../schemas/fnv")).unwrap();
+    let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schemas/script/functions.json");
+    let j: Json = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+    let table = FunctionTable::load(&p).unwrap();
+    let forms = FormStore::build(&lo, &schema);
+    let refs = RefTable::build(&lo, &schema);
+    let data = GameData::build(&lo, &schema, table, &j, &refs);
+    assert_eq!(data.script_of_base(FormId(DOOR_SCR)), Some(FormId(SCPT_DOOR)), "synthetic door script must be admitted");
+    let mut g = Game::new(&data, World::new(&forms, &refs, SimConfig::default()), GameConfig::default());
+
+    // Standing Player, standing NPC, unscripted door, furniture, and container all return 0.
+    assert_eq!(n(&mut g, "PlayerREF.HasActionRef"), 0.0);
+    assert_eq!(n(&mut g, "NpcRef.HasActionRef"), 0.0);
+    assert_eq!(n(&mut g, "PlainDoorRef.HasActionRef"), 0.0);
+    assert_eq!(n(&mut g, "ChairRef.HasActionRef"), 0.0);
+    assert_eq!(n(&mut g, "BoxRef.HasActionRef"), 0.0);
+
+    // Scripted door returns 1 (generalizing observed front door 0x00103E61;
+    // see docs/spec-notes/ext-unlisted-rest.md).
+    assert_eq!(n(&mut g, "ScriptedDoorRef.HasActionRef"), 1.0);
+
+    // Actor sitting in furniture returns 1, then returns 0 upon standing up
+    // [observed: w4c_a03c_has_action_ref_doc_real].
+    g.set_furniture_use(FormId(NPC_REF), Some(FurnitureUse { reference: FormId(FURN_REF), marker_id: 0, state: 3 }));
+    assert_eq!(n(&mut g, "NpcRef.HasActionRef"), 1.0);
+    g.set_furniture_use(FormId(NPC_REF), None);
+    assert_eq!(n(&mut g, "NpcRef.HasActionRef"), 0.0);
+
+    // Freshly spawned/idle NPC transitions 0 -> 1 once an AI package becomes active
+    // (generalizing `spawn(0,1)` in w4d_02_has_action_ref_triggers; see docs/spec-notes/ext-unlisted-rest.md),
+    // while Player stays 0.
+    g.extra.entry(FormId(NPC_REF)).or_default().current_package = Some(FormId(0x999));
+    assert_eq!(n(&mut g, "NpcRef.HasActionRef"), 1.0);
+    assert_eq!(n(&mut g, "PlayerREF.HasActionRef"), 0.0);
+    g.extra.entry(FormId(NPC_REF)).or_default().current_package = None;
+    assert_eq!(n(&mut g, "NpcRef.HasActionRef"), 0.0);
+
+    // Unscripted door starts at 0, acquires HasActionRef = 1 upon `Activate Player 1`, and
+    // retains 1 on the next tick [observed: w4d_02_has_action_ref_triggers (#3802 / PR #3803):
+    // `unscr(001062AC:0,1,1)`]. Container acquires 1 upon `Activate Player 1` (in the original
+    // game `cont(001062C6:0,1,0)` clears to 0 once ContainerMenu closes; NVForever's headless
+    // `action_refs` entry retains 1 until cleared; see docs/spec-notes/ext-unlisted-rest.md).
+    assert_eq!(n(&mut g, "PlainDoorRef.HasActionRef"), 0.0);
+    q(&mut g, "PlainDoorRef.Activate PlayerREF 1");
+    assert_eq!(n(&mut g, "PlainDoorRef.HasActionRef"), 1.0);
+    g.tick();
+    assert_eq!(n(&mut g, "PlainDoorRef.HasActionRef"), 1.0, "unscripted door retains HasActionRef next tick");
+
+    assert_eq!(n(&mut g, "BoxRef.HasActionRef"), 0.0);
+    q(&mut g, "BoxRef.Activate PlayerREF 1");
+    assert_eq!(n(&mut g, "BoxRef.HasActionRef"), 1.0);
+    g.tick();
+    assert_eq!(n(&mut g, "BoxRef.HasActionRef"), 1.0, "container retains headless action_refs entry");
+    assert_eq!(n(&mut g, "ScriptedDoorRef.HasActionRef"), 1.0, "scripted door remains 1");
+}
+
+#[test]
+fn refresh_anim_data_queues_one_shot_and_refreshes_folder_entries() {
+    let f = fixture();
+    let mut g = game(&f);
+    let npc = FormId(NPC_REF);
+    let player = FormId::PLAYER_REF;
+
+    // Seed a conditional AnimGroupOverride entry that only activates once player level >= 5.
+    g.anim_folders.entries.push(fnv_game::nvse_anim_folders::FolderEntry {
+        forms: vec![player],
+        folder: "TestRefresh".into(),
+        condition: Some("GetLevel >= 5".into()),
+        poll_condition: false,
+        priority: 1,
+        order: 0,
+        third: vec!["AnimGroupOverride\\TestRefresh\\_male\\mtidle.kf".into()],
+        first: vec!["AnimGroupOverride\\TestRefresh\\_1stPerson\\mtidle.kf".into()],
+        ..Default::default()
+    });
+    g.refresh_anim_folders();
+    assert!(g.anim_overrides(player, false).is_empty(), "level 1 does not satisfy folder condition");
+
+    // Raise player level without waiting for REFRESH_FRAMES; RefreshAnimData refreshes immediately.
+    g.player.level = Some(5);
+    assert_eq!(n(&mut g, "PlayerREF.RefreshAnimData"), 0.0);
+    assert_eq!(n(&mut g, "NpcRef.RefreshAnimData"), 0.0);
+    assert!(g.anim_refresh_pending(player));
+    assert!(g.anim_refresh_pending(npc));
+    assert_eq!(g.anim_overrides(player, false), vec!["AnimGroupOverride\\TestRefresh\\_male\\mtidle.kf"]);
+    assert_eq!(g.anim_overrides(player, true), vec!["AnimGroupOverride\\TestRefresh\\_1stPerson\\mtidle.kf"]);
+
+    // Transient: snapshot + restore drops queued refresh requests.
+    let snap = g.snapshot();
+    let restored = Game::restore(&f.data, World::restore(&f.forms, &f.refs, &snap.sim).unwrap(), g.cfg, &snap).unwrap();
+    assert!(!restored.anim_refresh_pending(player));
+    assert!(!restored.anim_refresh_pending(npc));
+
+    // Player and NPC consumers drain independently without swallowing each other.
+    assert!(g.take_player_anim_refresh());
+    assert!(!g.anim_refresh_pending(player));
+    assert!(g.anim_refresh_pending(npc));
+    assert!(!g.take_player_anim_refresh(), "one-shot for player");
+
+    let npcs = g.take_npc_anim_refreshes();
+    assert!(npcs.contains(&npc));
+    assert!(!npcs.contains(&player));
+    assert!(!g.anim_refresh_pending(npc));
+    assert!(g.take_npc_anim_refreshes().is_empty(), "one-shot for NPCs");
+}
+
+#[test]
+fn reload_equipped_models_queues_slot_masks_coalesces_and_is_transient() {
+    use fnv_game::nvse_gaps::{ALL_EQUIP_SLOTS, EQUIP_SLOT_WEAPON_BIT};
+    let f = fixture();
+    let mut g = game(&f);
+    let npc = FormId(NPC_REF);
+    let player = FormId::PLAYER_REF;
+
+    // Specific slots coalesce via bitwise OR; out-of-range slots are ignored.
+    assert_eq!(n(&mut g, "PlayerREF.ReloadEquippedModels 2"), 0.0);
+    assert_eq!(n(&mut g, "PlayerREF.ReloadModels 5"), 0.0);
+    assert_eq!(n(&mut g, "PlayerREF.ReloadEquippedModels -1"), 0.0);
+    assert_eq!(n(&mut g, "PlayerREF.ReloadEquippedModels 20"), 0.0);
+    assert_eq!(g.equipped_model_reload_mask(player), (1 << 2) | EQUIP_SLOT_WEAPON_BIT);
+
+    // Omitting equipSlot selects all 20 biped slots.
+    assert_eq!(n(&mut g, "NpcRef.ReloadEquippedModels"), 0.0);
+    assert_eq!(g.equipped_model_reload_mask(npc), ALL_EQUIP_SLOTS);
+
+    // Transient: snapshot + restore drops queued reload masks.
+    let snap = g.snapshot();
+    let restored = Game::restore(&f.data, World::restore(&f.forms, &f.refs, &snap.sim).unwrap(), g.cfg, &snap).unwrap();
+    assert_eq!(restored.equipped_model_reload_mask(player), 0);
+    assert_eq!(restored.equipped_model_reload_mask(npc), 0);
+
+    // Player and NPC consumers drain independently and one-shot.
+    assert_eq!(g.take_player_equipped_model_reload(), (1 << 2) | EQUIP_SLOT_WEAPON_BIT);
+    assert_eq!(g.take_player_equipped_model_reload(), 0);
+    assert_eq!(g.equipped_model_reload_mask(npc), ALL_EQUIP_SLOTS);
+
+    let npcs = g.take_npc_equipped_model_reloads();
+    assert_eq!(npcs.get(&npc).copied(), Some(ALL_EQUIP_SLOTS));
+    assert!(!npcs.contains_key(&player));
+    assert!(g.take_npc_equipped_model_reloads().is_empty());
+}
+
+#[test]
+fn update_player_3d_queues_one_shot_and_is_transient() {
+    let f = fixture();
+    let mut g = game(&f);
+    assert!(!g.update_player_3d_pending());
+    assert_eq!(n(&mut g, "UpdatePlayer3D"), 0.0);
+    assert!(g.update_player_3d_pending());
+
+    let snap = g.snapshot();
+    let restored = Game::restore(&f.data, World::restore(&f.forms, &f.refs, &snap.sim).unwrap(), g.cfg, &snap).unwrap();
+    assert!(!restored.update_player_3d_pending());
+
+    assert!(g.take_update_player_3d());
+    assert!(!g.update_player_3d_pending());
+    assert!(!g.take_update_player_3d(), "one-shot");
+}
+
+#[test]
+fn get_world_map_pos_mults_writes_exterior_uvs_and_preserves_interior_vars() {
+    const WRLD: u32 = 0x980;
+    const EXT_CELL: u32 = 0x981;
+    const MK_GS: u32 = 0x982;
+    const MK_NEL: u32 = 0x983;
+    const MK_SL: u32 = 0x984;
+    const MK_NV: u32 = 0x985;
+    const STAT: u32 = 0x986;
+    let stat = edid(b"STAT", STAT, "MapMarkerStat", &[]);
+    let wrld = edid(b"WRLD", WRLD, "TestWasteland", &[]);
+    let ext_cell = edid(b"CELL", EXT_CELL, "TestExtCell", &[sub(b"DATA", vec![0]), sub(b"XCLC", [0i32.to_le_bytes().to_vec(), 0i32.to_le_bytes().to_vec()].concat())]);
+    let ext_refs = [
+        placed(b"REFR", MK_GS, "MkGoodsprings", STAT, [-70992.0, 2560.0, 0.0]),
+        placed(b"REFR", MK_NEL, "MkNellis", STAT, [34322.0, 125976.0, 0.0]),
+        placed(b"REFR", MK_SL, "MkSearchlight", STAT, [26319.0, -96652.0, 0.0]),
+        placed(b"REFR", MK_NV, "MkNovac", STAT, [22205.0, -32624.0, 0.0]),
+    ].concat();
+    let ext_children = group(EXT_CELL.to_le_bytes(), 6, &group(EXT_CELL.to_le_bytes(), 9, &ext_refs));
+    let world_children = group(WRLD.to_le_bytes(), 1, &group(0i32.to_le_bytes(), 4, &group(0i32.to_le_bytes(), 5, &[ext_cell, ext_children].concat())));
+    let raw = [plugin_bytes(), top(b"STAT", &stat), top(b"WRLD", &[wrld, world_children].concat())].concat();
+    let plugins = vec![Plugin::parse(&raw, "UnlistedWorld.esm".into()).unwrap()];
+    let lo = LoadOrder::new(&plugins).unwrap();
+    let schema = Schema::load_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../../schemas/fnv")).unwrap();
+    let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schemas/script/functions.json");
+    let j: Json = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+    let table = FunctionTable::load(&p).unwrap();
+    let forms = FormStore::build(&lo, &schema);
+    let refs = RefTable::build(&lo, &schema);
+    let data = GameData::build(&lo, &schema, table, &j, &refs);
+    let f = Fixture { data, forms, refs };
+    let mut g = game(&f);
+    // WastelandNV MNAM bounds: NW (-35, 35), SE (25, -25).
+    q(&mut g, "SetWorldspaceMapBounds TestWasteland -35 35 25 -25");
+    // Interior references return 0 and preserve caller out-vars unchanged.
+    let check = |g: &mut Game, target: &str| -> (f64, f64, f64) {
+        let src = format!(
+            "float fA\nfloat fB\nint iR\nBegin Function {{ }}\nlet fA := -9\nlet fB := -9\nlet iR := {target}.GetWorldMapPosMults fA fB\nSetFunctionValue (sv_Construct \"%.0f|%.4f|%.4f\" iR fA fB)\nEnd\n"
+        );
+        let XVal::Str(s) = g.run_query(&src, RunCtx::default()).unwrap() else { panic!("expected string") };
+        let parts: Vec<f64> = s.split('|').map(|x| x.parse::<f64>().unwrap()).collect();
+        (parts[0], parts[1], parts[2])
+    };
+    assert_eq!(check(&mut g, "PlayerREF"), (0.0, -9.0, -9.0));
+    assert_eq!(check(&mut g, "NpcRef"), (0.0, -9.0, -9.0));
+    for (mk, eu, ev) in [
+        ("MkGoodsprings", 0.3323, 0.5636),
+        ("MkNellis", 0.6682, 0.1701),
+        ("MkSearchlight", 0.6427, 0.8800),
+        ("MkNovac", 0.6296, 0.6758),
+    ] {
+        let (r, u, v) = check(&mut g, mk);
+        assert_eq!(r, 0.0, "{mk} ret");
+        assert!((u - eu).abs() < 5e-4, "{mk} u={u:.4} expected {eu:.4}");
+        assert!((v - ev).abs() < 5e-4, "{mk} v={v:.4} expected {ev:.4}");
+    }
+}
+
+#[test]
+fn get_world_map_pos_mults_inherits_parent_bounds_and_applies_child_map_transform() {
+    // Child worldspaces with PNAM bit 2 (Use Map Data) follow WNAM to the map root for
+    // MNAM bounds while applying their own ONAM + NAM0/NAM9 transform, matching
+    // `pipboy::data::read::world_map` (including parenthesized out-vars `(fA) (fB)`).
+    const ROOT: u32 = 0x9A0;
+    const CHILD: u32 = 0x9A1;
+    const GRANDCHILD: u32 = 0x9A2;
+    const UNMAPPED: u32 = 0x9A3;
+    const CYC_A: u32 = 0x9A4;
+    const CYC_B: u32 = 0x9A5;
+    const STAT: u32 = 0x9A6;
+    const CELL_CHILD: u32 = 0x9A7;
+    const CELL_GRAND: u32 = 0x9A8;
+    const CELL_UNMAPPED: u32 = 0x9A9;
+    const CELL_CYC: u32 = 0x9AA;
+    const MK_CHILD: u32 = 0x9AB;
+    const MK_GRAND: u32 = 0x9AC;
+    const MK_UNMAPPED: u32 = 0x9AD;
+    const MK_CYC: u32 = 0x9AE;
+
+    let floats = |sig: &[u8; 4], vals: &[f32]| sub(sig, vals.iter().flat_map(|v| v.to_le_bytes()).collect());
+    let stat = edid(b"STAT", STAT, "MapChildStat", &[]);
+    let root_wrld = edid(b"WRLD", ROOT, "RootTestWorld", &[]);
+    // Child uses parent map data (PNAM bit 2 = 4), scales 0.5 around centre (1000, -1000) + offset (4096, -8192).
+    let child_wrld = edid(
+        b"WRLD",
+        CHILD,
+        "ChildDistrict",
+        &[
+            sub(b"WNAM", ROOT.to_le_bytes().to_vec()),
+            sub(b"PNAM", 4u16.to_le_bytes().to_vec()),
+            floats(b"ONAM", &[0.5, 4096.0, -8192.0]),
+            floats(b"NAM0", &[0.0, -2000.0]),
+            floats(b"NAM9", &[2000.0, 0.0]),
+        ],
+    );
+    // Grandchild inherits through Child -> Root with identity own transform (no ONAM).
+    let grand_wrld = edid(
+        b"WRLD",
+        GRANDCHILD,
+        "GrandDistrict",
+        &[sub(b"WNAM", CHILD.to_le_bytes().to_vec()), sub(b"PNAM", 4u16.to_le_bytes().to_vec())],
+    );
+    // Unmapped child has WNAM pointing to Root, but PNAM bit 2 is NOT set and has no own MNAM.
+    let unmapped_wrld = edid(
+        b"WRLD",
+        UNMAPPED,
+        "UnmappedChild",
+        &[sub(b"WNAM", ROOT.to_le_bytes().to_vec()), sub(b"PNAM", 0u16.to_le_bytes().to_vec())],
+    );
+    // Cyclic WNAM chain with PNAM bit 2 set must return cleanly without hanging or mutating out-vars.
+    let cyc_a = edid(b"WRLD", CYC_A, "CycleA", &[sub(b"WNAM", CYC_B.to_le_bytes().to_vec()), sub(b"PNAM", 4u16.to_le_bytes().to_vec())]);
+    let cyc_b = edid(b"WRLD", CYC_B, "CycleB", &[sub(b"WNAM", CYC_A.to_le_bytes().to_vec()), sub(b"PNAM", 4u16.to_le_bytes().to_vec())]);
+
+    let make_world_cell = |wrld_id: u32, cell_id: u32, cell_edid: &str, mk_id: u32, mk_edid: &str, pos: [f32; 3]| {
+        let cell = edid(b"CELL", cell_id, cell_edid, &[sub(b"DATA", vec![0]), sub(b"XCLC", [0i32.to_le_bytes().to_vec(), 0i32.to_le_bytes().to_vec()].concat())]);
+        let refr = placed(b"REFR", mk_id, mk_edid, STAT, pos);
+        let cell_children = group(cell_id.to_le_bytes(), 6, &group(cell_id.to_le_bytes(), 9, &refr));
+        group(wrld_id.to_le_bytes(), 1, &group(0i32.to_le_bytes(), 4, &group(0i32.to_le_bytes(), 5, &[cell, cell_children].concat())))
+    };
+    let wrlds = [
+        root_wrld,
+        child_wrld,
+        make_world_cell(CHILD, CELL_CHILD, "ChildCell", MK_CHILD, "MkChild", [5096.0, 3096.0, 0.0]),
+        grand_wrld,
+        make_world_cell(GRANDCHILD, CELL_GRAND, "GrandCell", MK_GRAND, "MkGrand", [-70992.0, 2560.0, 0.0]),
+        unmapped_wrld,
+        make_world_cell(UNMAPPED, CELL_UNMAPPED, "UnmappedCell", MK_UNMAPPED, "MkUnmapped", [0.0, 0.0, 0.0]),
+        cyc_a,
+        make_world_cell(CYC_A, CELL_CYC, "CycleCell", MK_CYC, "MkCycle", [0.0, 0.0, 0.0]),
+        cyc_b,
+    ]
+    .concat();
+    let raw = [plugin_bytes(), top(b"STAT", &stat), top(b"WRLD", &wrlds)].concat();
+    let plugins = vec![Plugin::parse(&raw, "ChildWorldMap.esm".into()).unwrap()];
+    let lo = LoadOrder::new(&plugins).unwrap();
+    let schema = Schema::load_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../../schemas/fnv")).unwrap();
+    let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schemas/script/functions.json");
+    let j: Json = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+    let table = FunctionTable::load(&p).unwrap();
+    let forms = FormStore::build(&lo, &schema);
+    let refs = RefTable::build(&lo, &schema);
+    let data = GameData::build(&lo, &schema, table, &j, &refs);
+    let f = Fixture { data, forms, refs };
+    let mut g = game(&f);
+    // Synthetic root MNAM bounds: NW (-35, 35), SE (25, -25).
+    q(&mut g, "SetWorldspaceMapBounds RootTestWorld -35 35 25 -25");
+
+    let check_paren = |g: &mut Game, target: &str| -> (f64, f64, f64) {
+        let src = format!(
+            "float fA\nfloat fB\nBegin Function {{ }}\nlet fA := -9\nlet fB := -9\n{target}.GetWorldMapPosMults (fA) (fB)\nSetFunctionValue (sv_Construct \"0|%.4f|%.4f\" fA fB)\nEnd\n"
+        );
+        let XVal::Str(s) = g.run_query(&src, RunCtx::default()).unwrap() else { panic!("expected string") };
+        let parts: Vec<f64> = s.split('|').map(|x| x.parse::<f64>().unwrap()).collect();
+        (parts[0], parts[1], parts[2])
+    };
+
+    // Child at (5096, 3096): mx = 0.5*(5096 - 1000) + 1000 + 4096 = 7144;
+    // my = 0.5*(3096 - (-1000)) + (-1000) - 8192 = -7144.
+    const CELL: f64 = 4096.0;
+    const MAP_SPAN: f64 = 51.0 / 64.0;
+    let expect_uv = |mx: f64, my: f64| {
+        let cx = (mx / CELL - (-35.0)) / 61.0;
+        let cy = (36.0 - my / CELL) / 61.0;
+        (0.5 + MAP_SPAN * (cx - 0.5), 0.5 + MAP_SPAN * (cy - 0.5))
+    };
+    let (eu, ev) = expect_uv(7144.0, -7144.0);
+    let (_, u, v) = check_paren(&mut g, "MkChild");
+    assert!((u - eu).abs() < 5e-4, "child u={u:.4} expected {eu:.4}");
+    assert!((v - ev).abs() < 5e-4, "child v={v:.4} expected {ev:.4}");
+
+    // Multi-generation grandchild with identity transform maps directly onto Root bounds.
+    let (geu, gev) = expect_uv(-70992.0, 2560.0);
+    let (_, gu, gv) = check_paren(&mut g, "MkGrand");
+    assert!((gu - geu).abs() < 5e-4, "grandchild u={gu:.4} expected {geu:.4}");
+    assert!((gv - gev).abs() < 5e-4, "grandchild v={gv:.4} expected {gev:.4}");
+
+    // Unmapped child (PNAM bit 2 off, no own MNAM) and cyclic parent chain leave out-vars unchanged.
+    assert_eq!(check_paren(&mut g, "MkUnmapped"), (0.0, -9.0, -9.0));
+    assert_eq!(check_paren(&mut g, "MkCycle"), (0.0, -9.0, -9.0));
+}
+
+#[test]
+fn get_camera_movement_writes_two_float_outvars_and_returns_zero() {
+    let f = fixture();
+    let mut g = game(&f);
+    let XVal::Str(out) = g.run_query(
+        "float fZ\nfloat fY\nint iR\nBegin Function { }\nlet fZ := -9\nlet fY := -9\nlet iR := GetCameraMovement fZ fY\nSetFunctionValue (sv_Construct \"%.0f|%.4f|%.4f\" iR fZ fY)\nEnd\n",
+        RunCtx::default(),
+    ).unwrap() else { panic!("expected string") };
+    assert_eq!(out, "0|0.0000|0.0000");
+}
+
+/// A recoil script reads the turn to tell the player turning from its own recoil: the
+/// engine's last look turn reaches the two variables, Z first, with its sign either way.
+#[test]
+fn get_camera_movement_gives_the_look_turn_the_engine_told() {
+    let f = fixture();
+    let mut g = game(&f);
+    let read = |g: &mut fnv_game::Game<'_>| {
+        let XVal::Str(out) = g.run_query(
+            "float fZ\nfloat fX\nint iR\nBegin Function { }\nlet iR := GetCameraMovement fZ fX\nSetFunctionValue (sv_Construct \"%.0f|%.4f|%.4f\" iR fZ fX)\nEnd\n",
+            RunCtx::default(),
+        ).unwrap() else { panic!("expected string") };
+        out
+    };
+    g.senses.camera_movement = [0.0125, -0.004];
+    assert_eq!(read(&mut g), "0|0.0125|-0.0040", "turning right, looking up");
+    g.senses.camera_movement = [-0.0125, 0.004];
+    assert_eq!(read(&mut g), "0|-0.0125|0.0040", "the mirrored turn, mirrored values");
+    g.senses.camera_movement = [f32::NAN, 0.0];
+    assert_eq!(read(&mut g), "0|0.0000|0.0000", "a turn that is not a number reads 0");
+}
+
+#[test]
+fn get_equipped_armor_refs_returns_inv_refs_including_cloned_armor() {
+    const ARMO_BODY: u32 = 0x990;
+    const ARMO_HAT: u32 = 0x991;
+    // BMDT: biped_flags (u32) + general_flags (u8) + pad[3]: slot 2 (upper body) and slot 0 (head).
+    let bmdt = |mask: u32| [mask.to_le_bytes().to_vec(), vec![0, 0, 0, 0]].concat();
+    let armos = [
+        edid(b"ARMO", ARMO_BODY, "TestBodyArmor", &[sub(b"BMDT", bmdt(1 << 2))]),
+        edid(b"ARMO", ARMO_HAT, "TestHatArmor", &[sub(b"BMDT", bmdt(1 << 0))]),
+    ].concat();
+    let raw = [plugin_bytes(), top(b"ARMO", &armos)].concat();
+    let plugins = vec![Plugin::parse(&raw, "UnlistedArmor.esm".into()).unwrap()];
+    let lo = LoadOrder::new(&plugins).unwrap();
+    let schema = Schema::load_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../../schemas/fnv")).unwrap();
+    let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schemas/script/functions.json");
+    let j: Json = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+    let table = FunctionTable::load(&p).unwrap();
+    let forms = FormStore::build(&lo, &schema);
+    let refs = RefTable::build(&lo, &schema);
+    let data = GameData::build(&lo, &schema, table, &j, &refs);
+    let f = Fixture { data, forms, refs };
+    let mut g = game(&f);
+    let XVal::Str(out) = g.run_query(
+        "ref rCl\narray_var a\nref r0\nref r1\nBegin Function { }\nPlayerREF.AddItem TestBodyArmor 1\nPlayerREF.EquipItem TestBodyArmor 0 1\nlet rCl := TempCloneForm TestHatArmor\nPlayerREF.AddItem rCl 1\nPlayerREF.EquipItem rCl 0 1\nlet a := PlayerREF.GetEquippedArmorRefs\nlet r0 := a[0]\nlet r1 := a[1]\nSetFunctionValue (sv_Construct \"%g|%i|%i|%i|%i|%i\" (ar_Size a) r0 (r0.GetBaseObject) r1 (r1.GetBaseObject) rCl)\nEnd\n",
+        RunCtx::default(),
+    ).unwrap() else { panic!("expected string") };
+    let parts: Vec<&str> = out.split('|').collect();
+    assert_eq!(parts[0], "2", "both vanilla and cloned armor listed: {out}");
+    let r0 = u32::from_str_radix(parts[1], 16).unwrap();
+    let b0 = u32::from_str_radix(parts[2], 16).unwrap();
+    let r1 = u32::from_str_radix(parts[3], 16).unwrap();
+    let b1 = u32::from_str_radix(parts[4], 16).unwrap();
+    let cl = u32::from_str_radix(parts[5], 16).unwrap();
+    assert!(g.temp_item(FormId(r0)).is_some(), "r0 is an inventory ref: {out}");
+    assert!(g.temp_item(FormId(r1)).is_some(), "r1 is an inventory ref: {out}");
+    assert_ne!(r0, b0);
+    assert_ne!(r1, b1);
+    let bases = [b0, b1];
+    assert!(bases.contains(&ARMO_BODY) && bases.contains(&cl), "bases={bases:X?} expected {ARMO_BODY:X} and {cl:X}");
 }

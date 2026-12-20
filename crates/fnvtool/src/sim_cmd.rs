@@ -76,6 +76,14 @@ pub fn run(cmd: SimCmd) -> anyhow::Result<Value> {
             let refs = RefTable::build(&lo, &schema);
             Ok(door_models(&lo, &schema, &forms, &refs, &vfs, &nif))
         }
+        SimCmd::SeamlessDoors { lo: lo_args, schema: schema_dir } => {
+            let plugins = open_load_order(&lo_args)?;
+            let lo = LoadOrder::new(&plugins)?;
+            let schema = Schema::load_dir(&schema_dir)?;
+            let forms = FormStore::build(&lo, &schema);
+            let refs = RefTable::build(&lo, &schema);
+            Ok(seamless_doors(&lo, &schema, &forms, &refs))
+        }
         SimCmd::ActivatorModels { lo: lo_args, schema: schema_dir, nif_schema } => {
             let plugins = open_load_order(&lo_args)?;
             let lo = LoadOrder::new(&plugins)?;
@@ -250,6 +258,43 @@ fn door_models(lo: &LoadOrder, schema: &Schema, forms: &FormStore, refs: &RefTab
     })
 }
 
+/// Every load door with its link and how it goes through with the Seamless doors row on
+/// (docs/design/seamless-doors.md, #5771): `ahead` when its far side can be loaded ahead (an
+/// interior on one side of the door and a partner that leads back), `black` otherwise (a
+/// worldspace gate, a teleport within a worldspace, a partner leading elsewhere: the travel
+/// goes on behind black). Observational: the counts behind the design note.
+fn seamless_doors(lo: &LoadOrder, schema: &Schema, forms: &FormStore, refs: &RefTable) -> Value {
+    use fnv_world::doorway::door_frame;
+    let mut by_link: BTreeMap<String, u64> = BTreeMap::new();
+    let mut by_way: BTreeMap<String, u64> = BTreeMap::new();
+    let mut rows = Vec::new();
+    for p in refs.refs.values().filter(|p| p.teleport.is_some() && forms.sig(p.base) == Some(*b"DOOR")) {
+        let Some(link) = refs.door_link(p.id) else {
+            bump(&mut by_link, "unresolved");
+            continue;
+        };
+        bump(&mut by_link, format!("{:?}", link.kind));
+        let way = if link.kind.has_interior() && link.mutual { "ahead" } else { "black" };
+        bump(&mut by_way, way);
+        // The opening staging weighs the eye against: the bounds facing the arrival marker
+        // (the partner's XTEL); none for a door that is not upright or has no bounds.
+        let record = fnv_world::placed::door_record(lo, schema, p.base.0);
+        let marker = p.teleport.and_then(|tp| refs.get(tp.door)).and_then(|q| q.teleport).filter(|t| t.door == p.id).map(|t| t.pos);
+        let frame = record.as_ref().and_then(|d| d.bounds).and_then(|b| door_frame(p.pos, p.rot, p.scale.unwrap_or(1.0), b, marker.unwrap_or(p.pos)));
+        rows.push(json!({
+            "door": p.id.to_string(), "edid": p.edid, "model": record.and_then(|d| d.model),
+            "link": format!("{:?}", link.kind), "mutual": link.mutual, "partner": link.to_door.to_string(), "way": way,
+            "frame": frame.map(|f| json!({"width": 2.0 * f.half_width, "height": f.height, "marker": marker.map(|m| f.local(m))})),
+        }));
+    }
+    json!({
+        "schema": "fnv.sim.seamless_doors/1",
+        "by_link": by_link,
+        "by_way": by_way,
+        "doors": rows,
+    })
+}
+
 /// Teleport doors by where they lead. The destination cell is the one `World::activate`
 /// puts the actor in (the exterior cell containing the destination, in a worldspace);
 /// a cell's worldspace is `RefTable::world_of`.
@@ -311,7 +356,7 @@ fn bump(m: &mut BTreeMap<String, u64>, k: impl Into<String>) {
 
 /// Classification of a FormID that a carried-item entry names.
 fn target_class(forms: &FormStore, id: FormId) -> String {
-    match forms.get(id).map(|b| &b.data) {
+    match forms.get(id).as_deref().map(|b| &b.data) {
         Some(BaseData::Item(_)) => "item".into(),
         Some(BaseData::LeveledItem(_)) => "leveled_item".into(),
         _ => match forms.sig(id) {
@@ -414,7 +459,7 @@ fn forms_report(lo: &LoadOrder, forms: &FormStore, refs: &RefTable) -> Value {
                 &mut lock_keys,
                 match l.key {
                     None => "none".into(),
-                    Some(k) => match forms.get(k).map(|b| &b.data) {
+                    Some(k) => match forms.get(k).as_deref().map(|b| &b.data) {
                         Some(BaseData::Item(i)) if i.kind == ItemKind::Key => "KEYM".to_string(),
                         _ => format!("other:{}", forms.sig(k).map(|s| sig_str(&s)).unwrap_or_else(|| "missing".into())),
                     },
@@ -451,10 +496,10 @@ fn forms_report(lo: &LoadOrder, forms: &FormStore, refs: &RefTable) -> Value {
             }
         }
         if &r.sig == b"PGRE" {
-            let class = match forms.get(r.base).map(|b| &b.data) {
+            let class = match forms.get(r.base).as_deref().map(|b| &b.data) {
                 Some(BaseData::Projectile { item: Some(i), .. }) => format!("disarms to {i}"),
                 Some(BaseData::Projectile { item: None, can_be_disabled: false }) => "cannot be disabled".to_string(),
-                Some(BaseData::Projectile { item: None, .. }) => "no single weapon".to_string(),
+                Some(BaseData::Projectile { item: None, .. }) => "no weapon".to_string(),
                 _ => "base not a projectile".to_string(),
             };
             bump(&mut pgre, class);

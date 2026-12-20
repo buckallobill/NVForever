@@ -4,7 +4,7 @@
 //! `check` validates a pack folder on disk and `selftest` runs the same checks on files
 //! built in memory (`pbr_check`).
 
-use crate::pbr_check;
+use crate::{pbr_check, pbr_survey};
 use anyhow::Context;
 use clap::Subcommand;
 use fnv_pbr::{member_path, PbrIndex, PBR_DIR};
@@ -33,6 +33,30 @@ pub enum PbrCmd {
     /// broken file per finding it must raise) and print fnv.pbr.check/1, then a last line
     /// `pbr selftest: PASS (...)`; exits 1 when a finding was missed or another raised.
     Selftest,
+    /// What NVForever does with a texture pack's files, by the engine's own rules: replacers
+    /// and whether they load, the game height maps of the pack's NIFs (drawn or flat, and
+    /// why), ground packs' alpha heights, authored sets (`check` summarised) and files nothing
+    /// reads. A text report on stdout; `--json` writes fnv.pbr.survey/1 to a file. Read-only.
+    Survey {
+        /// Pack folders: loose `textures\` and `meshes\` and `.bsa` archives at their top;
+        /// later folders over earlier ones.
+        #[arg(required = true)]
+        folders: Vec<PathBuf>,
+        /// The game's Data folder: replacers are told from new paths by the game's files,
+        /// and game files a rule reads (a height map, a diffuse) are found there.
+        #[arg(long)]
+        data: Option<PathBuf>,
+        /// Write the fnv.pbr.survey/1 document to this file.
+        #[arg(long)]
+        json: Option<PathBuf>,
+        /// The NIF schema folder.
+        #[arg(long, default_value = "schemas/nif")]
+        nif_schema: PathBuf,
+        /// The ESM schema folder: with `--data`, the LTEX records of the game's masters and
+        /// the pack's plugins tell which textures are landscape layers.
+        #[arg(long, default_value = "schemas/fnv")]
+        esm_schema: PathBuf,
+    },
 }
 
 /// The VFS as the engine mounts it: `--data` with the plugins' archives, and either
@@ -86,12 +110,35 @@ pub fn run(cmd: PbrCmd) -> anyhow::Result<Outcome> {
             let failure = (!t.pass()).then(|| "the self-test's findings or formats differ from those expected".to_string());
             Ok(Outcome { json: t.json(), lines: vec![t.line()], failure })
         }
+        PbrCmd::Survey { .. } => anyhow::bail!("`pbr survey` prints text, not a document (see `main`)"),
     }
+}
+
+/// `pbr survey`: the text report on stdout, the document to `--json`.
+fn survey(folders: &[PathBuf], data: Option<&Path>, json: Option<&Path>, nif_schema: &Path, esm_schema: &Path) -> anyhow::Result<()> {
+    let schema = fnv_nif::Schema::load_dir(nif_schema).with_context(|| format!("{}: the NIF schema folder (--nif-schema)", nif_schema.display()))?;
+    let mounts = pbr_survey::mount(folders, data, Some(esm_schema))?;
+    let s = pbr_survey::survey(&mounts, &schema);
+    print!("{}", s.text());
+    if let Some(path) = json {
+        std::fs::write(path, format!("{}\n", s.json())).with_context(|| path.display().to_string())?;
+        println!("\nwrote {}", path.display());
+    }
+    Ok(())
 }
 
 /// `fnvtool pbr ...` from `main`: the document on stdout, then the extra lines; exit 1 on
 /// an error or a failing outcome (the document is still printed).
 pub fn main(cmd: PbrCmd) -> std::process::ExitCode {
+    if let PbrCmd::Survey { folders, data, json, nif_schema, esm_schema } = &cmd {
+        return match survey(folders, data.as_deref(), json.as_deref(), nif_schema, esm_schema) {
+            Ok(()) => std::process::ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("error: {e:#}");
+                std::process::ExitCode::from(1)
+            }
+        };
+    }
     match run(cmd) {
         Ok(o) => {
             crate::emit(&o.json);

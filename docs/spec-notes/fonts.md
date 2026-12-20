@@ -30,14 +30,14 @@ Every one of the nine files is 14 632 bytes [observed]. Numbers are little-endia
 | 12 to 295 | the texture's name, ended by a zero byte, the rest zero: the texture file's name without folder and extension (`Monofonto_Large_0_Lod_A` for `textures\fonts\monofonto_large_0_lod_a.dds`) | [observed] |
 | 296 to the end | 256 glyphs of 56 bytes, one per character code | [observed: 256 x 56 is what is left] |
 
-The parser refuses a file of another size, or one whose second number is not 1: where a
-second texture's name would stand is not known.
+A file whose second number is more than 1 is read as §2.4 says; the parser refuses a size
+that fits neither of its layouts.
 
 A glyph is 14 floats [observed]:
 
 | Number | What | Tag |
 |---|---|---|
-| 0 | zero in every glyph of all nine fonts | unknown |
+| 0 | zero in every glyph of all nine fonts. Read as the texture the picture is on (§2.4) | [hypothesis] |
 | 1 to 8 | four corners of the glyph's picture on the texture, each a pair from 0 to 1 across and down: top left, top right, bottom left, bottom right | [observed: cutting these rectangles out of the texture gives the letters] |
 | 9, 10 | the picture's width and height; equal to the rectangle's size in texels | [observed] |
 | 11 | room before the picture. Zero in eight fonts; 0 to 3 in `fixedsys_comp_uniform_width` | [hypothesis, not checked on a picture] |
@@ -59,16 +59,18 @@ Russian install showed is in "Seen in a Russian install" below.
   (Windows-1251 for Russian, Windows-1250 for Polish and Czech). So a Cyrillic letter
   is drawn with the glyph at its 1251 code [hypothesis: no localized `.fnt`, texture
   or plugin looked at].
-- **What NVForever does.** All the game's 8-bit text (plugin strings, script strings,
+- **What NVForever does.** The game's encoded text (plugin strings, script strings,
   archive and model names, settings, menu files that are not UTF-8, credits, the
   terminal word list) is read in one code page per run, and a character is set with the
-  glyph at its code in that code page (`fnv_util::text`, `fnv_font::code_of`). Typed
-  text (console, character name) takes only the characters that code page has. Archive
+  glyph at its single-byte code (`fnv_util::text`, `fnv_font::code_of`). Typed
+  text (console, character name, settings search) takes only characters with a
+  single-byte glyph code. With 936 those slots cover ASCII. UTF-8 uses the existing
+  Windows-1252 bitmap slots for the original fonts [design]. Archive
   and model names use the same code page as the plugins, so a path in a plugin still
   finds its file [hypothesis: that a localized install's file names use the plugins'
-  code page; every vanilla English name is ASCII, the same in all three code pages].
+  code page; every vanilla English name is ASCII, the same in all supported code pages].
 - **How it is chosen.** `NVF_CODE_PAGE`, else `[Text] CodePage=` in NVForever's own
-  `NVForever.ini` (1252, 1251 or 1250), else read from the plugins' text, else
+  `NVForever.ini` (1252, 1251, 1250, 936 or UTF-8), else read from the plugins' text, else
   Windows-1252 (the English install's, the release this engine targets) [hypothesis].
   No setting of the install names it: a Russian install's `Fallout_default.ini` says
   `sLanguage=ENGLISH` [observed: the owner's Russian install, 2026-11-08]. So the text
@@ -77,18 +79,80 @@ Russian install showed is in "Seen in a Russian install" below.
   is Cyrillic in Windows-1251, where those bytes are the Cyrillic letters [documented:
   WHATWG windows-1251 index], and Western European text has only its few accented
   letters there; 1251 is chosen when such plugins hold more of those bytes than the
-  others [design; hypothesis: one Russian install looked at]. Windows-1250 is not told
-  apart from 1252 this way and is still set by hand. The start's log says when the
+  others [design; hypothesis: one Russian install looked at]. The UTF-8 check below
+  runs first, followed by the simplified Chinese check when its plugins hold most
+  of the sampled non-ASCII text [design]. Windows-1250 (#8450) is chosen after these
+  when plugins holding most of the sampled non-ASCII bytes are Polish by their marks: a
+  byte right after a letter that 1250 reads as a letter and 1252 as a symbol (ł ą ż Ł Ą Ż
+  are ³ ¹ ¿ £ ¥ ¯ there) or as æ Ÿ Æ (ć ź Ć), at least a quarter of the plugin's
+  non-ASCII bytes and 30 or more [documented: WHATWG windows-1250/1252 indexes; design;
+  hypothesis: the strings of one Polish player report, no Polish plugin looked at].
+  Czech and Hungarian text has too few such bytes; their page comes from Steam's
+  language (`fnv_util::words::for_steam_language`) or the setting. The start's log says when the
   plugins chose it. The game's language plugins (`<master>_lang.esp`) are turned on in
   NVForever's plugin list when it first lists them (`fnv_install::plugins`).
   NVForever's own words (`lang/`) follow: a run whose code page is Windows-1251 starts
   in Russian when `lang/ru.toml` is there and NVForever.ini keeps no `language=`
   (`fnv_util::words::follow_code_page`, #1948) [design; hypothesis: 1251 means
-  Russian, the one Cyrillic release; 1250 and 1252 name no language].
-- **Every code page here maps all 256 bytes** to a character (the WHATWG tables in
+  Russian, the one Cyrillic release; 1250, 1252 and 936 name no language].
+- **Each Windows-125x code page maps all 256 bytes** to a character (the WHATWG tables in
   `encoding_rs`; an undefined slot becomes the C1 control of the same value), so text read
   and written again keeps its bytes [documented: WHATWG Encoding Standard, the
   windows-1250/1251/1252 indexes].
+
+**Simplified Chinese.** Microsoft assigns 936 to its simplified Chinese code page and
+54936 to GB18030 [documented: [Microsoft code page identifiers](https://learn.microsoft.com/en-us/windows/win32/intl/code-page-identifiers)].
+Some Simplified Chinese translation plugins use GBK for their text [hypothesis].
+NVForever accepts `936`, `gbk` and `gb18030` for one setting. It uses the GB18030
+codec for ASCII, GBK double-byte characters and GB18030 four-byte characters. Invalid
+sequences decode with a replacement character [design].
+The GBK and GB18030 decoders share the same rules
+[documented: [WHATWG Encoding Standard §10](https://encoding.spec.whatwg.org/#legacy-multi-byte-chinese-(simplified)-encodings)].
+
+For automatic selection, a plugin needs at least 50 valid double-byte pairs and at
+least 90% of its non-ASCII sample bytes must be in fields that decode without errors.
+At least half of its decoded double-byte characters must be Han, and at least one in
+five pairs must contain a byte that Windows-1251 uses for a Cyrillic letter outside
+the Russian alphabet. Ordinary Russian text can otherwise be valid GBK and even
+decode to Han. Those bytes are identified using the
+[WHATWG Windows-1251 index](https://encoding.spec.whatwg.org/index-windows-1251.txt)
+[documented]. These thresholds are an engine heuristic [design; hypothesis: checked
+with authored Chinese and Russian samples]. Set `CodePage=936` if the sample is
+short, ambiguous, or mostly four-byte characters. Also set it for plugins with GBK
+or GB18030 master filenames containing non-ASCII characters. The loader reads master
+names from plugin headers before it can guess the code page [design].
+
+**UTF-8.** Microsoft assigns 65001 to UTF-8 [documented: [code-page
+identifiers](https://learn.microsoft.com/en-us/windows/win32/intl/code-page-identifiers)].
+[design] Select UTF-8 explicitly with `65001` or `utf-8`, or let the existing
+plugin sampler choose it when no environment/INI override is set. UTF-8 is checked
+before the legacy guesses. A plugin needs at least 50 three/four-byte Unicode
+characters spread over at least three complete `FULL`/`NAM1` fields. At least 90%
+of its sampled non-ASCII bytes must belong to fields that are strictly valid UTF-8.
+Valid non-ASCII bytes of those qualifying plugins must outweigh all remaining
+sampled non-ASCII bytes in the load order; a tie does not select UTF-8.
+
+[design] ASCII alone is not evidence, and two-byte-only text is left to the legacy
+checks: GBK text can also be valid two-byte UTF-8. The sampler keeps its existing
+64 KiB per-plugin budget and skips a partial final field for UTF-8 evidence, rather
+than interpreting a cut through a code point as malformed text. It does not join
+fields or treat invalid sequences as detection evidence. These thresholds are an
+engine heuristic checked with authored samples, not a guarantee for every encoding
+mixture. Short, ambiguous, mostly compressed, or two-byte-only UTF-8 text still
+needs an explicit override. Use one also for non-ASCII master filenames, which
+are decoded before sampling the plugins.
+
+[design] After UTF-8 is selected, the game text reader decodes the
+valid UTF-8 portions of a string as Unicode and any invalid bytes as Windows-1252.
+This lets legacy text in the same load order display without a second setting.
+A legacy byte sequence that is also valid UTF-8 is ambiguous and reads as UTF-8.
+Strict decoding rejects malformed UTF-8. New text writes as UTF-8, record sizes
+and length prefixes count bytes, and unmodified raw plugin bytes stay intact.
+This is a decoding policy after selection, not per-plugin encoding
+detection. Re-encoding a legacy field in this mode changes its bytes to UTF-8;
+it does not guarantee a byte-for-byte round trip for legacy text [design].
+UTF-8 selects no UI language automatically and does not enable a CJK font in
+this change. Font rendering is a separate concern [design].
 
 **Seen in a Russian install** [observed: the owner's Russian install, 2026-11-08, read
 with `fnvtool` and looked at as pictures; one install, not a Steam download]:
@@ -147,13 +211,81 @@ green and blue and byte 3 against alpha. So in an English install the two are th
 picture, the `.tex` with 8 bits a channel. The files are 1 048 584 bytes, 8 more than
 512 x 512 x 4.
 
-**What NVForever draws** [design, #1439]: a font's `.tex` when its `.dds` is there too,
-else the `.dds` (`interface::font_tex`). This draws a Russian install's letters (§2.1),
-and an English install's fonts change only in getting 8 bits of alpha instead of 4.
-Which file the original reads is not known [hypothesis: the `.tex`, since a localized
-release changed only it]. A font with a `.tex` alone (font 9) is left undrawn, as §3.1
-says the original does. A `.tex` that does not parse (wrong size for its header) is
-skipped with a warning, and the `.dds` is drawn.
+**What NVForever draws** [design, #1439]: a font's `.tex` first (with or without a
+sibling `.dds`), else the `.dds` (`interface::font_tex`). This draws a Russian
+install's letters (§2.1), lets modded `.fnt` + `.tex` fonts without a `.dds` load, and
+an English install's fonts change only in getting 8 bits of alpha instead of 4. Which
+file the original reads is not known [hypothesis: the `.tex`, since a localized release
+changed only it and modded font packs ship `.tex` alone]. Font 9 (`NVFont_Test`,
+`FONT_FILES[8]`) is kept unloaded as the stand-in inside the shared `interface::face`
+loader (covering `tiles::draw::FontKit`, `credits::start`, `loading_look::fit_tip`, and
+all other face callers), matching the original game's unloaded font 9 (§3.1;
+`nvse_sup6::LOADED_FONTS = 8`, `GetFontFile 9` returning `""`). A `.tex` that does not
+parse (wrong size for its header) is skipped with a warning, and the `.dds` is drawn when
+present.
+
+### 2.3 Missing CJK characters
+
+[documented] Swash reads OpenType fonts and collections and renders outline glyphs
+as masks ([Swash scaling documentation](https://docs.rs/swash/0.2.10/swash/scale/)).
+[documented] Microsoft lists Microsoft YaHei (`msyh.ttc`), SimHei (`simhei.ttf`) and
+SimSun (`simsun.ttc`) among its [Windows fonts](https://learn.microsoft.com/en-us/typography/fonts/windows_11_font_list).
+Apple lists PingFang and Hiragino in its [macOS font list](https://support.apple.com/en-us/127491).
+
+[design] NVForever enables CJK fallback and wrapping when the game's text uses
+code page 936 or UTF-8, the current interface language is `ko` or `zh`, or `[Interface] CjkFontPath`
+in `NVForever.ini` names a font. Otherwise the interface uses its original fonts
+and wrapping. The Original menu font can use this fallback when the language name
+contains CJK characters. Sharp remains the fallback for names with letters outside
+both the raster code page and the active CJK fallback.
+
+`CjkFontPath` can name a TrueType or OpenType font or collection. A relative path
+is resolved next to the INI. When fallback is enabled without that setting,
+NVForever tries the Windows fonts above (and Malgun Gothic) on Windows, Noto Sans
+CJK or WenQuanYi on Linux, and PingFang or Hiragino on macOS. The first missing CJK character queues a read and
+parse on the engine's read pool. Layout and drawing use `?` while waiting and
+when no font provides the character. When the font is ready, visible text is measured
+and redrawn. The same cached glyph supplies the advance and image on the primary
+face's baseline, preserving line spacing.
+
+[design] The same outline fallback can supply U+2605 BLACK STAR and U+2606 WHITE
+STAR when the original font has no slot for these item-name symbols.
+
+### 2.4 Fonts of more than one texture (#8612)
+
+[observed: one player's log, 0.10.0 log audit, the Polish install of #8450] An install's
+`glow_monofonto_medium.fnt` gives 2 as its second number (bytes 4 to 7). Its numbers and
+textures were not seen: what follows is read from the nine one-texture files alone, and
+observer check 8612-two-texture-font asks for the real file.
+
+- **Where the further names stand** [hypothesis, two readings]. In the one-texture
+  files, the integer at bytes 8 to 11 (1) and the name's 284 bytes are 288 bytes. Either
+  every texture is such a pair (*records*: name n at 12 + 288 n, the glyphs at 8 + 288 x
+  the count), or the integer is there once and the names follow one another (*names*:
+  name n at 12 + 284 n, the glyphs at 12 + 284 x the count). With 256 glyphs of 56 bytes
+  after them, the two give file sizes that differ for every count from 2 to 16 (14 920
+  and 14 916 bytes for two textures), so NVForever takes the one the file's size fits and
+  refuses a size that fits neither, naming both [design]. Counts above 16 are refused
+  [design: a bound, no file seen has more than 2].
+- **Which texture a glyph is on** [hypothesis]: its number 0, zero in every glyph of the
+  nine one-texture files, as the texture's place in the list. Whether a file writes it
+  as a float or an integer is not known; a whole float below the count is read first,
+  then an integer below the count [design]. A glyph with a picture and any other value
+  makes the file refused (its code and value in the log); a glyph without one is put on
+  the first texture. If the real file keeps the number 0 at zero, every glyph reads as on
+  the first texture and the further textures are read but unused. A one-texture file's
+  number 0 is not read at all: every glyph is on its one texture, whatever the number
+  holds, so a modded or tool-made file with another value there is drawn as before [design].
+- **The `_0_lod_a` names** [hypothesis]: the `0` may be the texture's place, so a second
+  texture would be `<name>_1_lod_a`. NVForever does not rely on it: each texture is looked
+  up by the name the file gives it.
+- **How NVForever draws one** [design, `fnv_font::Paged`, `nvf_play::interface::
+  font_picture`]: each texture is read as a one-texture font's is (its `.tex` first,
+  else its `.dds`'s largest level, §2.2), the pictures are stacked top to bottom in one,
+  each at the left, and every glyph's corners are moved onto its own texture's place in
+  the stack. The text drawers keep one picture a font. When a texture cannot be read the
+  font is drawn with the stand-in, and the log names the texture. A one-texture font is
+  read and drawn as before.
 
 ## 3. Setting text
 
@@ -166,6 +298,14 @@ skipped with a warning, and the `.dds` is drawn.
   a line exactly as wide as the wrap width is not broken [observed: the same line].
   The space at the break is not set [design]. What the game does with a word wider
   than the wrap width is not known; NVForever leaves it whole on its own line.
+- [design] With CJK fallback enabled (§2.3), NVForever also wraps at character
+  boundaries in unspaced CJK text. It keeps opening punctuation with the following
+  character and closing punctuation with the preceding character. Spaces and line breaks retain
+  their existing behavior. Conjoining Hangul jamo stay together when wrapping.
+  [Unicode Standard Annex #14, LB26](https://www.unicode.org/reports/tr14/#LB26) [documented]
+- [design] Adjacent Hangul and digits or brackets get a small extra gap in the shared
+  layout. It is included in measurement and wrapping and disappears at a line break.
+  An authored space already separates the pair.
 - How far apart the lines are, and where a text's first line stands under its top, is
   with the menu that was measured (`message-menu.md` §3). The interface files' text
   tiles: menu-xml.md §3.1.2, hud.md §14.10 (a line per font, #979).
@@ -234,9 +374,9 @@ texture, texture middles decoded from each font's `.dds`)]
   size].
 - [observed: the archives] Font 9 (`NVFont_Test`) has its `.fnt` and a `.tex` but no
   `.dds`; in the original its tiles get no `width` or `height` and draw nothing.
-  NVForever draws a font-9 text in Bevy's stand-in font (`interface::face` finds no
-  texture), on font 7's line, and a font-9 tile among the texts whose widths the tile
-  HUD writes stops those writes (`FontKit::game_fonts`) [design: not yet the original's
+  NVForever draws a font-9 text in Bevy's stand-in font (`interface::face` keeps font 9
+  unloaded), on font 7's line, and a font-9 tile among the texts whose widths the tile HUD
+  writes stops those writes (`FontKit::game_fonts`) [design: not yet the original's
   nothing].
 - Not determined: an empty string's measure. The message box's empty title read 14 x 38
   in font 6, one space wide and one line high; NVForever's `measure` gives 0 wide and
@@ -292,3 +432,94 @@ texture, texture middles decoded from each font's `.dds`)]
 5 `Fixedsys_Comp_uniform_width`, 6 `Glow_Monofonto_VL_dialogs`,
 7 `Baked-in_Monofonto_Large`, 8 `Glow_Futura_Caps_Large`, 9 `NVFont_Test`.
 NVForever uses these defaults; it does not read the player's own INI for them yet.
+
+### 4.1 Extended font slots (`xfonts`) and out-of-range XML font IDs
+
+- **Extender format and public documentation** [documented: **JIP LN NVSE Plugin**
+  by jazzisparis (`https://www.nexusmods.com/newvegas/mods/58277`, introduced in version
+  `50.80`, current `57.30`), official Nexus Mods article *"Installing extra UI fonts
+  using JIP LN NVSE"* (under Nexus mod `#58277`) and GECK Wiki `SetFontFile`
+  (`https://geckwiki.com/index.php?title=SetFontFile`, already cited in
+  `docs/spec-notes/jip-ui-9.md`); no third-party DLL or source code was consulted]:
+  - Verbatim excerpts from JIP LN NVSE's *"Installing extra UI fonts using JIP LN
+    NVSE"* article:
+    - *"A new feature was added in update 50.80, expanding the total number of font-types
+      that can be used in the game's UI, adding 22 extra font-type slots to the existing
+      8 (as defined in Fallout.ini)."*
+    - *"Method 1 (recommended): Adding a plain text file (`MyModName.txt`) to
+      `\data\NVSE\plugins\xfonts`. The fonts are to be listed in the file and formatted
+      as follows: `<Font Number>=<Path to FNT file>`"*
+    - *"The font number may range from 10 to 31. The file path should be relative to the
+      data folder. Multiple fonts may be listed in a single file. When building the XML
+      file, these font numbers can be used in the `<font></font>` property."*
+  - Later JIP LN versions document `SetFontFile` extra slots up to `89` (`10..=89`,
+    `docs/spec-notes/jip-ui-9.md`). Neither the `50.80` article (`10..=31`) nor
+    `SetFontFile` (`10..=89`) documents slots `90..=255`; accepting `10..=255` below is
+    strictly NVForever's own `[design]` choice, not a documented plugin rule.
+- **Observed mod assets** [observed: **MAPMO - Main and Pause Menus Overhaul** by Nehred
+  (`https://www.nexusmods.com/newvegas/mods/74365`, Nexus version `6.4` / preset
+  `MAPMOVER=611`) public `Data\NVSE\Plugins\xfonts\MAPMO.txt`,
+  `textures\fonts\mapmo_hud_caps_font{,2}.{fnt,Tex}`, and
+  `menus\prefabs\mapmo\{globals,caps_counter}.xml`; **lStewieAl's Tweaks and Engine
+  Fixes** (`https://www.nexusmods.com/newvegas/mods/66347`, version `9.70`) public
+  `menus\stew_menu.xml`; **Just Assorted Mods**
+  (`https://www.nexusmods.com/newvegas/mods/66666`) and **Vanilla UI Plus** (ModDB
+  `vanilla-ui-plus`, also referenced in `docs/spec-notes/mcm.md`) public HUD XML files;
+  no third-party DLL or source code was consulted]:
+  - `Data\NVSE\Plugins\xfonts\MAPMO.txt` (verbatim contents):
+    `21=textures\fonts\mapmo_hud_caps_font.fnt` and
+    `22=textures\fonts\mapmo_hud_caps_font2.fnt`. Both `.fnt` files are standard
+    14 632-byte `.fnt` files (`line_h = 76.7`, `ntex = 1`) paired with RGBA8 `.Tex`
+    atlases without sibling `.dds` files (§2.2).
+  - Mod XML files also author `<font>0</font>` (for example MAPMO's initial
+    `<font><copy src="globals()" trait="_MAPMOHUDCapsFont"/></font>` before scripts
+    assign slot `21` or `22`, and JAM/VUI+ text tiles) and extended IDs such as
+    `<font>42</font>` (`menus\stew_menu.xml`) even when no `xfonts` file registers
+    that slot.
+- **Discovery and slot table** [design — NVForever's own choices beyond what the cited
+  JIP LN docs specify]: `interface::load_xfonts` scans `nvse\plugins\xfonts\*.txt`
+  through the VFS in case-insensitive sorted path order so loose `Data`, MO2 layered
+  profiles, and archives behave identically. `interface::parse_xfonts` ignores blank lines
+  and `;`, `#`, `//` comments, accepts extended `u8` slots `10..=255` (NVForever's own
+  `[design]` bound covering all publicly documented `10..=31` / `10..=89` slots without
+  overriding vanilla INI slots `1..=9` or the unloaded vanilla font `9` rule), and
+  normalizes paths to lowercase backslashes (trimming quotes and any leading `\` or
+  `data\`). Discovery is active automatically whenever a mod ships
+  `NVSE\Plugins\xfonts\*.txt` (not behind an opt-in switch); when no `xfonts\*.txt`
+  files are present, the map is empty and unmodded vanilla font loading is unchanged.
+- **XML font ID resolution and fallback** [design; hypothesis: exact original-game
+  fallback when an extended font ID is unregistered or `0` is not directly captured]:
+  `tiles::draw::resolve_font_number` keeps vanilla `1..=9` as written (preserving
+  unloaded font `9` as the stand-in), selects `10..=255` when registered in the loaded
+  `xfonts` map, and maps `0`, negative/non-finite values, and unregistered extended IDs
+  (such as `<font>42</font>` when no `xfonts` entry registers `42`) to font `1` without
+  panicking or routing to unloaded font `9`. Both tile rendering/measurement (`FontKit`,
+  `pieces_with_fonts`, `whole_pieces`) and `GetStringUIDimensions`
+  (`MenuFiles::install_measure` -> `string_measure_with_fonts`) share this resolver.
+- **Baseline and line pitch for extended slots** [design]: `tiles::draw::text_base_for`
+  retains `text_base(1..=9)` unchanged for vanilla fonts and computes an ascent-based
+  baseline (`max(max_ascent_0x20_0x7e, font.size * 0.75)`, matching `interface::line_base`)
+  for slots `>= 10` so taller extended fonts (such as MAPMO's 76.7-unit fonts) do not
+  clip above their tile top. `line_pitch` uses `font.size` for slots `>= 10`.
+
+### 4.2 Caps-only bitmap fonts (`Glow_Futura_Caps_Large`, font 8)
+
+- [observed: `quest-messages.md §4` for font 8 having no small letters; direct
+  inspection of vanilla `Textures\Fonts\Glow_Futura_Caps_Large.fnt`] Font `8`
+  (`Glow_Futura_Caps_Large.fnt`) populates ASCII uppercase `A..=Z` (`65..=90`) and
+  upper-range uppercase slots above `0xC0`, while leaving ASCII lowercase `a..=z`
+  (`97..=122`) at `0 x 0` picture dimensions (`after = 2.0`).
+- [observed: MAPMO - Main and Pause Menus Overhaul (Nexus `#74365`, preset `MAPMOVER=621`),
+  `Main And Pause Menus Overhaul.ini` (`bFontDialogMenuNPCName=1`), and
+  `MAPMOCallbackMenuModeSCRIPT`] Mod setups can switch mixed-case tile `<string>` values
+  (such as `DialogMenu`'s `DM_SpeakerNameLabel`) to `<font>8</font>`; reading unpopulated
+  `a..=z` slots draws only the uppercase initials.
+- [design: `fnv_font::Font::caps_only` / `resolve_display_char`; hypothesis: whether the
+  original bitmap font renderer folds mixed-case strings globally on every caps-only `.fnt`
+  has not been captured directly] Globally across all bitmap `Font` instances whose
+  `A..=Z` glyphs have pictures and none of `a..=z` are drawn (including unmodded vanilla
+  UI if lowercase text reaches such a font), `glyph_of`, `width`, and `lines` fold
+  unpopulated lowercase characters to their uppercase glyph only when that uppercase
+  character maps to a drawn slot in the active code page (`Placed.code` /
+  `bitmap_glyph`), while leaving raw `Font::glyphs` untouched so
+  `nvf_play::interface::x_height` continues to detect caps-only fonts from `0x61..=0x7A`.

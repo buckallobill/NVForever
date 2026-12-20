@@ -55,6 +55,11 @@ A layout without alpha reads as opaque; luminance is copied to all three colours
 (A8) is not read: Direct3D samples it with black colour, so what it would look like
 in the game is not known.
 
+A FourCC file may also set `DDPF_ALPHAPIXELS` (flags 0x5): it reads as the 0x4 row of
+its FourCC, the bit adds nothing [observed: Honest Hearts' tree textures, e.g.
+`textures\nvdlc02\landscape\trees\nvdlc02treebark.dds`, `DXT5`/`DXT1` with flags 0x5,
+which the original draws textured; refused, they drew white (#4488)].
+
 ## 3. Sizes [observed: exact for all 26,907 files]
 
 - Width and height are powers of two in every file, 4096 at most [observed]. A texture
@@ -66,9 +71,31 @@ in the game is not known.
 - Each level halves width and height (rounding down, minimum 1).
 - Block formats store 4×4 texel blocks: 8 bytes per block for DXT1, 16 for DXT3/DXT5;
   blocks per level = max(1, ceil(w/4)) × max(1, ceil(h/4)) [documented: MS DDS].
-  Uncompressed levels take w × h × (bit count / 8) bytes.
+  Uncompressed levels take w × h × (bit count / 8) bytes: each row is
+  `(width × bits-per-pixel + 7) / 8` bytes, packed, not padded to four bytes, and the
+  header's pitch field is not used, as writers fill it "unreliably or inconsistently"
+  [documented: MS "Programming Guide for DDS", DDS File Layout, the pitch of "other
+  formats"]. So a 24-bit R8G8B8 row of an odd width (a 5-texel row is 15 bytes, the 2×1 and
+  1×1 levels of any chain 6 and 3) is read as stored; the engine takes R8G8B8 in every
+  flat role (colour, linear data, normal map, an authored set's `_n`), as opaque RGBA8
+  (tests: fnv-dds `r8g8b8_rows_are_tight_on_every_level_whatever_the_width`, nvf-assets
+  `uncompressed_24_bit_files_load_in_every_role_at_any_size`). A writer that padded the
+  rows (only levels whose row is not already a multiple of four bytes differ) would hold
+  more bytes than the layout needs; they are taken as trailing data (below) and the rows
+  of such levels read skewed [hypothesis: no such file seen].
+- DXT3/DXT5 place eight alpha bytes before eight RGB bytes. Their RGB palette always
+  has four entries; DXT1 needs descending packed RGB565 endpoints for that palette
+  [documented: Microsoft Direct3D 9, "Opaque and 1-Bit Alpha Textures" and "Textures
+  with Alpha Channels"]. Swapping the endpoints swaps indices 0 with 1 and 2 with 3.
+  With equal endpoints all source RGB entries can be represented by DXT1 entry 0.
 - Cube maps (capabilities-2 value 0xFE00: cube map with all six faces [documented: MS
   DDS]) store six faces one after another, each a full mip chain. Six files are cube maps.
+- A volume texture is marked by capabilities-2 bit 0x200000 (`DDSCAPS2_VOLUME` [documented:
+  MS "DDS_HEADER", dwCaps2]). `Dds::parse` refuses a legacy file with that bit and a
+  depth over 1 as `Unsupported`, as it refuses a DX10 volume (§6.3): it does not size the
+  slices, and cutting them as one 2D chain would give the lower levels another slice's data
+  [design: #5132]. One slice (depth 0 or 1) has the 2D layout and is read as a 2D texture.
+  The depth field alone does not make a volume.
 - The bytes after the 128-byte header equal the sum above exactly; no file has trailing
   data.
 - Mods' files are not all exact [observed: Classic Fallout Weapons, 78 of its 468
@@ -100,7 +127,7 @@ explicitly, so rendering does not rely on the naming convention.
 ```
 
 `mip_count` is the stored value; `levels` the number used (§3). `format` is a name from
-§2 (a row matches on the whole pixel-format flags value), or, for anything else,
+§2 (a row matches on the whole pixel-format flags value; 0x5 reads as 0x4, §2.1), or, for anything else,
 `unknown(flags=0x%x,fourcc=<4 ASCII chars, or 0x + 8 hex digits>,bits=%d,masks=0x%08x/0x%08x/0x%08x/0x%08x)`
 with `expected_size` `null`. For a file with a DX10 header (§6), `format` is the DXGI
 name of its code (`BC7_UNORM_SRGB`), or `unknown(dxgi=N)` for a code not read, and
@@ -170,11 +197,26 @@ way.
 | 77, 78 | BC3_UNORM, _SRGB | DXT5 |
 | 80, 81 | BC4_UNORM, BC4_SNORM | BC4: one channel, 8-byte blocks (legacy `BC4U` or `ATI1`, `BC4S`) |
 | 83, 84 | BC5_UNORM, BC5_SNORM | BC5 (dds-bc5.md; legacy `ATI2`, `BC5S`) |
+| 85 | B5G6R5_UNORM | R5G6B5 (§2.1) |
+| 86 | B5G5R5A1_UNORM | A1R5G5B5 (§2.1) |
 | 87, 91 | B8G8R8A8_UNORM, _SRGB | A8R8G8B8 (§2): bytes B, G, R, A |
+| 88, 93 | B8G8R8X8_UNORM, _SRGB | X8R8G8B8 (§2.1): bytes B, G, R, unused (opaque) |
 | 98, 99 | BC7_UNORM, _SRGB | BC7: four channels, 16-byte blocks |
+| 115 | B4G4R4A4_UNORM | A4R4G4B4 (§2) |
 
 The byte orders of 28 and 87 are those of the legacy masks Microsoft gives for the
 same formats [documented: MS "Programming Guide for DDS", common formats table].
+85, 86, 88 and 115 are the Direct3D 10 forms of the legacy R5G6B5, A1R5G5B5, X8R8G8B8
+and A4R4G4B4 [documented: MS "Legacy Formats: Map Direct3D 9 Formats to Direct3D 10";
+the codes from MS "DXGI_FORMAT enumeration"; both pages read on 2026-12-11], so they are
+read through the same conversion; 93 is 88's `_SRGB` code (a hint only, §6.3). The
+16-bit ones keep blue in the low bits, the first named component being in the least
+significant bits of a format whose components are not whole bytes [documented: MS
+"DXGI_FORMAT enumeration", Remarks, "Byte Order (LSB/MSB)", read on 2026-12-11]. None of
+these codes was among the mod list files counted below [design]: a writer that puts a DX10
+header on one of these layouts names it by these codes, the same pixels under a legacy
+header already load, and the conversion is the legacy one, so refusing them only drew such
+files as missing.
 BC4 and BC5 also come with legacy headers: Microsoft's guide lists the FourCCs `BC4U`
 and `BC4S` for BC4_UNORM and BC4_SNORM, and `ATI2` and `BC5S` for BC5_UNORM and
 BC5_SNORM; all four are read, with data at byte 128 and no sRGB hint or alpha mode.
@@ -201,9 +243,9 @@ BC6H (DXGI 95 `BC6H_UF16`, 96 `BC6H_SF16`; high dynamic range colour in 16-byte
 blocks) is not read and stays refused as `unknown(dxgi=N)` [design, #3151]: it has no
 legacy FourCC in Microsoft's table, so it needs a DX10 header; the engine has no CPU
 decoder for it and no use that takes values above 1 from a texture file (the sky and
-the lights are computed, not sampled from HDR images). [hypothesis: the codes 95 and 96
-are from memory of `dxgiformat.h`; Microsoft's BC6H page names the two formats without
-their numbers.] A mod texture in BC6H is drawn as missing and listed in the log.
+the lights are computed, not sampled from HDR images). [documented: MS "DXGI_FORMAT
+enumeration": `DXGI_FORMAT_BC6H_UF16 = 95`, `DXGI_FORMAT_BC6H_SF16 = 96`, in the
+page's syntax block, read on 2026-12-11; earlier written from memory.] A mod texture in BC6H is drawn as missing and listed in the log.
 
 ### 6.3 What NVForever does with it [design: #2981]
 
@@ -227,3 +269,18 @@ their numbers.] A mod texture in BC6H is drawn as missing and listed in the log.
   for BC4 and BC7, and the generated terrain LOD bake reads no BC4 or BC7 texture.
 - Like legacy files, `Dds::parse` takes up to 32 levels and leaves bytes after the
   counted ones alone (§3); the GPU upload refuses more levels than the size allows.
+
+## Device without BC sampling
+
+[documented: wgpu 30 `Features::TEXTURE_COMPRESSION_BC`,
+https://docs.rs/wgpu/30.0.0/wgpu/struct.Features.html]
+BC1/BC2/BC3 GPU textures require the renderer's BC compression feature.
+
+[design, Android #2436] The shared texture loader uses the existing fnv-dds DXT1/3/5
+block decoder when BC sampling is unavailable, as it already does for non-block-aligned
+source dimensions (#2164). Decode each validated mip into RGBA8 at that mip's dimensions;
+retain the caller's sRGB diffuse or linear data intent and normal sampler. A BC-capable
+renderer keeps aligned compressed bytes and formats. This changes no DDS format facts,
+worker-cache coordination or source game files. Cubemaps and unsupported/truncated DDS
+remain errors. Authored colour/alpha/mip/capability controls are source-only until run;
+GPU output and the reported exterior symptom are not established by this policy.

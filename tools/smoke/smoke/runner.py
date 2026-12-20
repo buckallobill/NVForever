@@ -3,7 +3,9 @@ from __future__ import annotations
 
 import glob
 import json
+import mmap
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -15,8 +17,9 @@ from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from .expect import Outcome, check_forbid, check_one, check_order, clean
+from .expect import Outcome, check_forbid, check_one, check_order, clean, reason_on
 from .front import Front
+from . import player
 from .plan import Launch, fmt
 from .scenarios import GAME, Scenario
 from .stacks import dump as dump_stacks
@@ -27,6 +30,11 @@ AID_PREFIXES = ("NVF_PLAY_TEST_", "NVF_PLAY_DEBUG_", "NVF_PLAY_AIDS_")
 # before the world can take them (engine/nvf-play/src/pause.rs WorldAidClock). Set for
 # every `--play` launch; a scenario can set it to "0" for the old clock.
 FROM_SCRIPTS = "NVF_PLAY_AIDS_FROM_SCRIPTS"
+# Every game launch plays silence (the owner, 2026-12-05: the tests start with the game
+# muted): the game gives its output device zeros while every sound still plays, ends, is
+# logged and is measured as heard (engine/nvf-play/src/audio_out.rs). `run --audible`
+# (Env.audible) leaves it out; a scenario can set it to "0" to be heard.
+MUTE = "NVF_PLAY_TEST_MUTE"
 OWNER = "smoke-owner.txt"
 
 
@@ -482,6 +490,7 @@ class Verdict:
     failures: list[Outcome] = field(default_factory=list)
     xpass: list[str] = field(default_factory=list)  # known-failing marks that now pass
     manual: str = ""
+    xpass_note: str = ""  # said beside each pass to drop (the scenario's `xpass_note`)
     reason: str = ""  # for SKIP / launch errors
 
 
@@ -491,8 +500,11 @@ def judge(s: Scenario, lines: list[str], exit_code: int | None, launch_error: st
     if launch_error:
         outs.append(Outcome(False, None, "launch", launch_error))
     elif exit_code != s.exit:
-        outs.append(Outcome(False, None, "exit", f"exit code {exit_code}, want {s.exit}",
+        known = reason_on(s.exit_known_failing, platform) if exit_code == s.known_exit else None
+        outs.append(Outcome(False, known, "exit", f"exit code {exit_code}, want {s.exit}",
                             context=[ln for ln in lines if "error" in ln.lower() or "panicked" in ln][-3:]))
+    elif reason_on(s.exit_known_failing, platform):
+        outs.append(Outcome(True, reason_on(s.exit_known_failing, platform), "ok", f"exit code {s.exit}"))
     outs += [check_one(e, lines, platform) for e in s.expect]
     for seq in s.order:
         outs += check_order(seq, lines, platform)
@@ -501,7 +513,7 @@ def judge(s: Scenario, lines: list[str], exit_code: int | None, launch_error: st
     known = [o for o in outs if not o.ok and o.known]
     xpass = [o.label for o in outs if o.ok and o.known]
     status = "FAIL" if hard else ("KNOWN" if known else "PASS")
-    return Verdict(s.name, status, hard + known, xpass, s.manual)
+    return Verdict(s.name, status, hard + known, xpass, s.manual, xpass_note=s.xpass_note)
 
 
 def read_lines(path: Path) -> list[str]:
@@ -520,6 +532,32 @@ class Env:
     fnvtool: Path | None
     say: object = print
     masters: list[str] = field(default_factory=list)
+    # `run --audible`: the games are heard (no MUTE).
+    audible: bool = False
+    # The homes this run prepared (`fresh_home`): the fixture's path under the fixtures ->
+    # its copy, and `out:<relative home>` -> the output folder's home it emptied; each is
+    # shared by every launch of the run that uses it.
+    homes: dict = field(default_factory=dict, repr=False, compare=False)
+
+
+LOCKED_NOTE = ("the Windows session was locked (LogonUI.exe running): frames wait 300-500 ms to be shown "
+               "then, so frame times and timed expectations do not measure the engine (#3277)")
+
+
+def session_locked() -> bool | None:
+    """Whether the Windows session is locked: LogonUI.exe, the lock screen, is running
+    [observed #3277: frames wait 300 to 500 ms in `window::prepare_windows` while it runs,
+    also with display-sync off]. `None`: not Windows, or the process list could not be read."""
+    if os.name != "nt":
+        return None
+    try:
+        r = subprocess.run(["tasklist", "/FI", "IMAGENAME eq LogonUI.exe", "/FO", "CSV", "/NH"],
+                           capture_output=True, text=True, timeout=10, errors="replace")
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if r.returncode != 0:
+        return None
+    return "logonui.exe" in r.stdout.lower()
 
 
 def aid_free_environ(extra: dict[str, str]) -> dict[str, str]:
@@ -528,11 +566,14 @@ def aid_free_environ(extra: dict[str, str]) -> dict[str, str]:
     return env
 
 
-def game_env(launch: Launch) -> dict[str, str]:
-    """The test aids a game launch runs with: its own, and FROM_SCRIPTS on for `--play`."""
+def game_env(launch: Launch, audible: bool = False) -> dict[str, str]:
+    """The test aids a game launch runs with: its own, FROM_SCRIPTS on for `--play`, and
+    MUTE on unless the run is `audible`."""
     env = dict(launch.env)
     if "--play" in launch.args:
         env.setdefault(FROM_SCRIPTS, "1")
+    if not audible:
+        env.setdefault(MUTE, "1")
     return env
 
 
@@ -543,7 +584,7 @@ def launch_timeout(launch: Launch) -> float:
 
 def expand(arg: str, ctx: dict[str, str], masters: list[str] = ()) -> list[str] | None:
     """Placeholders in tool arguments: {data}, {repo}, {env:NAME}, and `{masters}` (the
-    scenario file's list of masters, one argument each); a result with `*` is a glob
+    list of masters in tools/smoke/suite.toml, one argument each); a result with `*` is a glob
     (one argument per file). None when an env placeholder is unset."""
     if arg == "{masters}":
         return list(masters)
@@ -576,6 +617,58 @@ def expand_game_value(value: str) -> str | None:
         parts.extend((value[:i], replacement))
         value = value[j + 1:]
     return "".join(parts) + value
+
+
+FIXTURES = Path("tools") / "smoke" / "fixtures"
+
+
+_HOMES_LOCK = threading.Lock()
+
+
+def fresh_home(home: str, env: Env) -> str:
+    """A game launch's NVFOREVER_HOME: a home kept in the repository's fixtures
+    (`{repo}/tools/smoke/fixtures/<home>`) is copied to `out/homes/<home>` once per run,
+    before the first launch that uses it, and every launch of the run with that home runs in
+    the one copy (#7260). So a run never writes into the checked-in fixture, every run starts
+    from the fixture as committed, and a launch still reads what an earlier launch of the run
+    wrote there (pickpocket-save-write's save, which pickpocket-save-load loads: the runner
+    keeps launches sharing a home in order, `cli.chains`).
+
+    A relative home (`gore-shake-on-home`) is a folder of the output folder, the games'
+    working directory: it is emptied once per run, before the first launch that uses it, so a
+    run never starts from the settings or saves the last run left there (#7338); later
+    launches of the run with that home still read what earlier ones wrote. The value handed
+    to the game stays as the scenario wrote it. Any other home (an absolute path, such as one
+    named by `{env:…}`) is used as it is, and so is an empty one here; `run_launch` gives a
+    launch without a home (or with an empty one) a home of its own instead
+    (`player.launch_home`, #7903)."""
+    src = Path(home)
+    if home and not src.is_absolute() and ".." not in src.parts:
+        with _HOMES_LOCK:
+            key = f"out:{src.as_posix()}"
+            if key not in env.homes:
+                dst = env.out / src
+                if dst.is_dir() and dst.resolve() != env.out.resolve():
+                    shutil.rmtree(dst)
+                elif dst.is_file():
+                    dst.unlink()
+                env.homes[key] = dst
+        return home
+    fixtures = (env.repo / FIXTURES).resolve()
+    try:
+        rel = src.resolve().relative_to(fixtures)
+    except ValueError:
+        return home
+    if not src.is_dir() or not rel.parts:
+        return home
+    with _HOMES_LOCK:
+        dst = env.homes.get(str(rel))
+        if dst is None:
+            dst = env.out / "homes" / rel
+            shutil.rmtree(dst, ignore_errors=True)
+            shutil.copytree(src, dst)
+            env.homes[str(rel)] = dst
+    return str(dst)
 
 
 def launch_serve(launch: Launch) -> dict:
@@ -622,19 +715,41 @@ def serving(serve: dict):
         thread.join(timeout=5)
 
 
+# The modes that end by themselves and refuse `--run-seconds`: a benchmark and the settings
+# sweep's driver (docs/design/benchmark-mode.md).
+SELF_ENDING_MODES = ("--benchmark", "--benchmark-sweep")
+
+
+def ends_by_itself(args: list[str]) -> bool:
+    """Whether a launch's arguments choose a mode that ends by itself (no `--run-seconds`)."""
+    return any(a == m or a.startswith(m + "=") for a in args for m in SELF_ENDING_MODES)
+
+
 def run_launch(launch: Launch, env: Env, locks: Locks | None) -> tuple[int | None, str, float]:
     """Run one launch; its log goes to out/<name>.log. (exit code, error, seconds)."""
     log = env.out / f"{launch.name}.log"
     started = time.monotonic()
     if launch.kind == GAME:
         aids = {}
-        for key, value in game_env(launch).items():
+        for key, value in game_env(launch, env.audible).items():
             expanded = expand_game_value(value)
             if expanded is None:
                 return None, f"{key}: needs {value}", 0.0
             aids[key] = expanded.replace("{repo}", str(env.repo))
+        # A home of its own, as a player's start has one (smoke/player.py, #7903): the
+        # scenario's, else one made for this launch with the fresh install's INI.
+        own = None
+        if player.needs_home(aids):
+            own = player.launch_home(launch.name, env.out, env.data, env.say)
+            aids[player.HOME_ENV] = str(own)
+        else:
+            aids[player.HOME_ENV] = fresh_home(aids[player.HOME_ENV], env)
         with serving(launch_serve(launch)) as served:
-            cmd = [str(env.exe), "--data", str(env.data), *launch.args, "--run-seconds", fmt(launch.run_seconds)]
+            # `{repo}` in an argument: the repository (a fixture's path).
+            args = [a.replace("{repo}", str(env.repo)) for a in launch.args]
+            cmd = [str(env.exe), "--data", str(env.data), *args]
+            if not ends_by_itself(args):
+                cmd.extend(["--run-seconds", fmt(launch.run_seconds)])
             # Environment values stay scalar: filenames, XML and script source are not
             # tool arguments, so they must not be split or globbed by expand().
             if served:
@@ -645,6 +760,7 @@ def run_launch(launch: Launch, env: Env, locks: Locks | None) -> tuple[int | Non
             (env.out / f"{launch.name}.front.txt").unlink(missing_ok=True)
             held = locks.acquire() if locks else None  # a smoke slot, or None for the old locks
             started = time.monotonic()  # the launch's own time, without waiting for the locks
+            locked = session_locked()
             try:
                 with open(log, "w", encoding="utf-8", errors="replace") as f:
                     p = subprocess.Popen(cmd, stdout=f, stderr=subprocess.STDOUT, cwd=env.out,
@@ -675,6 +791,11 @@ def run_launch(launch: Launch, env: Env, locks: Locks | None) -> tuple[int | Non
             finally:
                 if locks:
                     locks.release(held)
+                if own:
+                    player.after_launch(own)
+            locked = bool(locked) or bool(session_locked())
+            if locked:
+                env.say(f"warning: {launch.name}: {LOCKED_NOTE}")
     else:
         s = launch.scenarios[0]
         ctx = {"data": str(env.data), "repo": str(env.repo)}
@@ -697,17 +818,57 @@ def run_launch(launch: Launch, env: Env, locks: Locks | None) -> tuple[int | Non
                 except subprocess.TimeoutExpired:
                     code, err = None, "timed out"
                     break
+                except OSError as e:
+                    # No fnvtool built (or not runnable): this launch fails with the reason, and
+                    # the run goes on to the rest and its summary (#4740).
+                    code, err = None, f"cannot start fnvtool at {env.fnvtool}: {e}"
+                    break
                 if r.returncode != 0:
                     code = r.returncode
                     break
         (env.out / f"{launch.name}.cmd.txt").write_text("\n".join(cmds) + "\n")
     secs = time.monotonic() - started
-    (env.out / f"{launch.name}.exit").write_text(json.dumps({"exit": code, "error": err, "seconds": round(secs, 1)}))
+    meta = {"exit": code, "error": err, "seconds": round(secs, 1)}
+    if launch.kind == GAME and locked:
+        meta["session_locked"] = True
+    (env.out / f"{launch.name}.exit").write_text(json.dumps(meta))
     return code, err, secs
 
 
 def missing_requirements(s: Scenario) -> list[str]:
-    return [r for r in s.requires if not os.environ.get(r)]
+    """The `requires` entries not met: a variable that is unset or empty, or a `!variable`
+    that is set."""
+    return [r for r in s.requires if bool(os.environ.get(r.removeprefix("!"))) == r.startswith("!")]
+
+
+def missing_data_files(s: Scenario, data: str | Path | None) -> list[str]:
+    """The `data_files` the Data folder does not hold: a mod's plugin the scenario loads
+    that the repository cannot ship. A name may be a path under Data with `/` between its
+    folders (a mod's loose files: `NVSE/user_defined_functions/…`). Names are compared
+    without case, as Windows finds them. With no Data folder given none are missing
+    (nothing is launched then)."""
+    if not s.data_files or not data:
+        return []
+    listed: dict[Path, dict[str, str]] = {}
+
+    def names(folder: Path) -> dict[str, str]:
+        if folder not in listed:
+            try:
+                listed[folder] = {n.lower(): n for n in os.listdir(folder)}
+            except OSError:
+                listed[folder] = {}
+        return listed[folder]
+
+    def held(f: str) -> bool:
+        folder = Path(data)
+        for part in [p for p in f.replace("\\", "/").split("/") if p]:
+            match = names(folder).get(part.lower())
+            if match is None:
+                return False
+            folder = folder / match
+        return True
+
+    return [f for f in s.data_files if not held(f)]
 
 
 def platform_name() -> str:
@@ -740,26 +901,118 @@ def report(v: Verdict, launch: Launch, secs: float | None, log: Path, say=print,
             for c in o.context[:context]:
                 say(f"        > {c}")
     for x in v.xpass:
-        say(f"      now passes, drop its known_failing: {x!r}")
+        say(f"      now passes, drop its known_failing: {x!r}" + (f" ({v.xpass_note})" if v.xpass_note else ""))
     if v.manual and v.status != "PASS":
         say(f"      by hand: {v.manual}")
 
 
-def exe_is_stale(exe: Path, repo: Path, files: list[str]) -> list[str]:
-    """Changed engine/crate sources newer than the exe."""
+COMMIT_MARK = b"NVF-BUILD-COMMIT="  # nvf_build::STAMP_MARK, before the commit in the exe
+
+
+def exe_commit(exe: Path) -> str | None:
+    """The commit `exe` was built from, as its stamp says (`nvf_build::stamp_of`, which the
+    `nvforever` bin holds and engine/nvforever/build.rs fills): the hex after
+    COMMIT_MARK. None when it has no stamp (built before #7894) or says `unknown`."""
+    try:
+        with open(exe, "rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as m:
+            at = m.find(COMMIT_MARK)
+            while at >= 0:
+                start = at + len(COMMIT_MARK)
+                found = re.match(rb"[0-9a-fA-F]{7,64}(?![0-9A-Za-z])", m[start:start + 65])
+                if found:
+                    return found.group().decode().lower()
+                at = m.find(COMMIT_MARK, start)
+    except (OSError, ValueError):  # missing, unreadable or empty
+        pass
+    return None
+
+
+def build_input(f: str) -> bool:
+    """Whether a repository file goes into the nvforever build (a change to it calls for a rebuild)."""
+    return (f.startswith(("engine/", "crates/")) and f.endswith((".rs", ".wgsl", ".wesl", ".toml", ".lock"))) \
+        or f in ("Cargo.toml", "Cargo.lock") or f.startswith(".cargo/")
+
+
+def git(repo: Path, *args: str) -> str | None:
+    try:
+        r = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, timeout=60)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return r.stdout.decode("utf-8", "replace") if r.returncode == 0 else None
+
+
+def uncommitted(repo: Path) -> list[str] | None:
+    """The checkout's files that differ from HEAD or are new (not ignored); None without git."""
+    out = git(repo, "status", "--porcelain=v1", "-z", "--untracked-files=all")
+    if out is None:
+        return None
+    files, parts, i = [], out.split("\0"), 0
+    while i < len(parts):
+        entry = parts[i]
+        i += 1
+        if len(entry) < 4:
+            continue
+        files.append(entry[3:])
+        if entry[0] in "RC":  # a rename's or copy's old path follows
+            i += 1
+    return files
+
+
+@dataclass
+class Freshness:
+    """Whether the exe was built from this checkout as it is now (`exe_freshness`)."""
+    commit: str | None  # the exe's (`exe_commit`)
+    head: str | None  # the checkout's
+    dirty: list[str]  # uncommitted build inputs (`build_input`)
+    problems: list[str]
+
+    def label(self) -> str:
+        """The exe's build as the summary line names it."""
+        if not self.commit:
+            return "an unrecorded commit"
+        return self.commit[:10] + (" with uncommitted changes" if self.dirty and self.commit == self.head else "")
+
+
+def exe_freshness(exe: Path, repo: Path) -> Freshness:
+    """Whether `exe` is a build of `repo`'s checkout as it is now (#7894): its stamp names
+    HEAD, and every uncommitted source that goes into the build is older than the exe.
+
+    Uncommitted changes are judged by time, since the stamp holds the commit only (the
+    build script does not run on every build, engine/nvforever/build.rs): a changed or new
+    source newer than the exe is one the build has not seen. A build that saw changes since
+    thrown away (`git checkout -- f`, `git stash`) is not caught: the file is no longer
+    uncommitted."""
+    commit = exe_commit(exe)
+    head = (git(repo, "rev-parse", "HEAD") or "").strip().lower() or None
+    problems = []
+    if not commit:
+        problems.append(f"{exe.name} records no commit (built before #7894, or without git)")
+    if not head:
+        problems.append(f"no git commit at {repo} to compare it with")
+    elif commit and commit != head:
+        behind = git(repo, "rev-list", "--count", f"{commit}..HEAD")
+        if behind is None:
+            how = "a commit this checkout does not have: another checkout's build?"
+        elif git(repo, "merge-base", "--is-ancestor", commit, "HEAD") is not None:
+            how = f"{behind.strip()} commits behind"
+        else:
+            how = "not an ancestor of HEAD"
+        problems.append(f"{exe.name} was built from {commit[:10]}, the checkout is at {head[:10]} ({how})")
+    dirty = [f for f in (uncommitted(repo) or []) if build_input(f)]
     try:
         t = exe.stat().st_mtime
     except OSError:
-        return []
-    out = []
-    for f in files:
-        if f.startswith(("engine/", "crates/")) and f.endswith((".rs", ".wgsl", ".wesl", ".toml")):
-            try:
-                if (repo / f).stat().st_mtime > t:
-                    out.append(f)
-            except OSError:
-                pass
-    return out
+        t = None
+    newer = []
+    for f in dirty:
+        try:
+            if t is None or (repo / f).stat().st_mtime > t:
+                newer.append(f)
+        except OSError:  # deleted: when is not known
+            pass
+    if newer:
+        problems.append(f"{len(newer)} uncommitted sources are newer than {exe.name} (e.g. {newer[0]})")
+    return Freshness(commit, head, dirty, problems)
 
 
 def python() -> str:

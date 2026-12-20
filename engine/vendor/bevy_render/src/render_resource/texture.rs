@@ -1,4 +1,5 @@
-use crate::renderer::{wgpu_wrapper, RenderDevice, RenderQueue};
+use crate::renderer::{RenderDevice, RenderQueue, wgpu_wrapper};
+use alloc::sync::{Arc, Weak};
 use bevy_derive::{Deref, DerefMut};
 use bevy_ecs::{
     resource::Resource,
@@ -149,10 +150,35 @@ wgpu_wrapper! {
 #[derive(Clone, Debug)]
 pub struct Sampler {
     id: SamplerId,
-    value: WgpuSampler,
+    value: Arc<WgpuSampler>,
+}
+
+/// A sampler cache entry that does not keep the GPU sampler alive.
+pub(crate) struct WeakSampler {
+    id: SamplerId,
+    value: Weak<WgpuSampler>,
+}
+
+impl WeakSampler {
+    pub(crate) fn upgrade(&self) -> Option<Sampler> {
+        self.value
+            .upgrade()
+            .map(|value| Sampler { id: self.id, value })
+    }
+
+    pub(crate) fn is_live(&self) -> bool {
+        self.value.strong_count() != 0
+    }
 }
 
 impl Sampler {
+    pub(crate) fn downgrade(&self) -> WeakSampler {
+        WeakSampler {
+            id: self.id,
+            value: Arc::downgrade(&self.value),
+        }
+    }
+
     /// Returns the [`SamplerId`].
     #[inline]
     pub fn id(&self) -> SamplerId {
@@ -164,7 +190,7 @@ impl From<wgpu::Sampler> for Sampler {
     fn from(value: wgpu::Sampler) -> Self {
         Sampler {
             id: SamplerId::new(),
-            value: WgpuSampler::new(value),
+            value: Arc::new(WgpuSampler::new(value)),
         }
     }
 }

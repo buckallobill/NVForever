@@ -1,0 +1,6 @@
+# Deliberately incomplete (benchmark-scene-folder smoke scenario): a scene without its
+# world, cell, clock, weather and keys, which the folder skips with one warning.
+schema_version = 1
+
+[[scenes]]
+id = "smoke-broken"

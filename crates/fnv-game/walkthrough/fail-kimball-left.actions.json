@@ -3,6 +3,18 @@
   "title": "Headless fail path: the player leaves Hoover Dam during Kimball's visit; You'll Know It When It Happens (VMQ03a) fails at 120",
   "given": [
     {
+      "kind": "ref",
+      "ref": "NellisMainGateREF",
+      "locked": false
+    },
+    {
+      "kind": "quest",
+      "quest": "VFreeformNellis",
+      "vars": {
+        "iNellisFrontGateStart": 2
+      }
+    },
+    {
       "kind": "quest",
       "quest": "VMQ01",
       "running": false,
@@ -143,7 +155,7 @@
     },
     {
       "op": "say_info",
-      "info": "0x0011CB62",
+      "info": "0x0011CB59",
       "speaker": "VAmbassadorCrockerREF"
     },
     {
@@ -257,6 +269,38 @@
         "objective.10.displayed"
       ],
       "label": "milestone: VMS29 10"
+    },
+    {
+      "op": "note",
+      "text": "Pacer keeps the King's door (KingsSchoolFrontStageDoorREF, locked, its key carried by Pacer only): his lines 'Here's 50 caps.' (INFO 0x00111471), 'Is 500 caps enough?' (0x0011147C) and the Speech 60 one (0x0011D8B3) unlock and open it [observed: their end scripts]. The player pays the 50 (copied from gi-blues.actions.json)."
+    },
+    {
+      "op": "add_item",
+      "to": "player",
+      "item": "Caps001",
+      "count": 50
+    },
+    {
+      "op": "move_player",
+      "to": "VFSPacerREF"
+    },
+    {
+      "op": "talk",
+      "actor": "VFSPacerREF",
+      "label": "pacer greeting"
+    },
+    {
+      "op": "choose",
+      "topic": "VFreeformFreesideFSPacerTopic001",
+      "label": "pacer: to see the King"
+    },
+    {
+      "op": "choose",
+      "topic": "VFreeformFreesideFSPacerTopic015",
+      "label": "pacer: 50 caps"
+    },
+    {
+      "op": "wait_talk"
     },
     {
       "op": "say_info",
@@ -492,7 +536,7 @@
     },
     {
       "op": "note",
-      "text": "Mr. House (40): the player walks into his chamber (the move loads it: his OnLoad sets HouseState 1), opens his pod at the control terminal, waits out the pod's 15 s timer (L38TimerQuest sets open), and unplugs him."
+      "text": "Mr. House (40): the player walks into his chamber (the move loads it: his OnLoad sets HouseState 1), opens his pod at the control terminal, waits out the pod's 15 s timer (L38TimerQuest sets open), and unplugs him. (L38TimerQuest's 15 s, counted at the quest delay of 5 s, opens the pod about 20 s after it was unsealed: the wait is 21 s, #4851)"
     },
     {
       "op": "move_player",
@@ -525,7 +569,7 @@
     },
     {
       "op": "advance_seconds",
-      "seconds": 16
+      "seconds": 21
     },
     {
       "op": "terminal",

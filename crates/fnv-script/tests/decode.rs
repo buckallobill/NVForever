@@ -5,7 +5,7 @@ use fnv_script::decompile::{number, word, Decompiler, NoNames};
 use fnv_script::ir::*;
 use fnv_script::table::{FunctionTable, ParamEnc, TrailerEnc};
 use fnv_script::unit::{Header, RefSlot, ScriptKind, ScriptUnit, UnitOwner, VarDecl, VarType};
-use fnv_script::{decode, Decoded};
+use fnv_script::{decode, decode_unit, Decoded};
 
 fn table() -> FunctionTable {
     let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schemas/script/functions.json");
@@ -112,6 +112,62 @@ fn run(t: &FunctionTable, bytes: &[u8]) -> Decoded {
 
 fn text(t: &FunctionTable, u: &ScriptUnit, d: &Decoded) -> Vec<String> {
     Decompiler { unit: u, table: t, names: &NoNames }.lines(&d.program)
+}
+
+#[test]
+fn catalogue_layouts_preserve_the_observed_megaton_call_shapes() {
+    let t = table();
+    let cases = [
+        (0x2201, "FileExists", vec![string("test.ini"), n(0)], vec![Arg::String("test.ini".into()), Arg::Int(0)]),
+        (
+            0x2694,
+            "AuxiliaryVariableSetFloat",
+            vec![string("Counter"), zf(2.5)],
+            vec![Arg::String("Counter".into()), Arg::Float(2.5)],
+        ),
+        (0x3128, "EditorIDToFormID", vec![string("TestLight")], vec![Arg::String("TestLight".into())]),
+        (
+            0x227A,
+            "GetINIFloat",
+            vec![string("Test:Value"), string("test.ini")],
+            vec![Arg::String("Test:Value".into()), Arg::String("test.ini".into())],
+        ),
+        (0x14AC, "GetGameLoaded", vec![], vec![]),
+        (0x152D, "Update3D", vec![], vec![]),
+        (0x22EA, "GetCellImageSpace", vec![tag(b'r', 1)], vec![Arg::Ref(RefIndex(1))]),
+        (
+            0x2643,
+            "SetLightTraitNumeric",
+            vec![tag(b'r', 1), n(2), zf(3.5)],
+            vec![Arg::Ref(RefIndex(1)), Arg::Int(2), Arg::Float(3.5)],
+        ),
+        (0x2645, "SetLightFlag", vec![tag(b'r', 1), n(2), n(1)], vec![Arg::Ref(RefIndex(1)), Arg::Int(2), Arg::Int(1)]),
+        (
+            0x2758,
+            "MoveToCell",
+            vec![tag(b'r', 1), zf(2.5), zf(3.5), zf(4.5)],
+            vec![Arg::Ref(RefIndex(1)), Arg::Float(2.5), Arg::Float(3.5), Arg::Float(4.5)],
+        ),
+    ];
+
+    for (opcode, name, encoded, expected) in cases {
+        let body = if encoded.is_empty() { Vec::new() } else { params(encoded.len() as u16, &encoded.concat()) };
+        let decoded = run(&t, &st(opcode, &body));
+        assert_eq!(t.ext_name(opcode), Some(name));
+        assert!(decoded.report.issues.is_empty(), "{name}: {:?}", decoded.report.issues);
+        let [Stmt::Call { call }] = decoded.program.top.as_slice() else { panic!("expected one {name} call") };
+        assert_eq!(call.args, expected, "{name}");
+    }
+
+    // PrintToConsole is the eleventh observed Megaton call, but its variadic
+    // formatting param is kind `unknown` in the catalogue, so it now stays raw
+    // like the other unplaceable kinds rather than risk a guessed layout.
+    let encoded = [string("Value %g"), n(3)].concat();
+    let decoded = run(&t, &st(0x14A0, &params(2, &encoded)));
+    assert_eq!(t.ext_name(0x14A0), Some("PrintToConsole"));
+    assert_eq!(decoded.report.raw_args, 1);
+    let [Stmt::Call { call }] = decoded.program.top.as_slice() else { panic!("expected one PrintToConsole call") };
+    assert!(matches!(call.args.as_slice(), [Arg::Raw(_)]));
 }
 
 #[test]
@@ -431,4 +487,111 @@ fn ambiguous_parameters_never_backtrack_exponentially() {
     let args = d.program.blocks[0].params.as_ref().expect("event parameters");
     assert_eq!(args.len(), 40);
     assert!(args.iter().all(|a| matches!(a, Arg::Var(VarRef { on: Some(_), .. }))));
+}
+
+#[test]
+fn shipped_begin_function_decodes_parameters_and_preserves_malformed_raw() {
+    let t = table();
+
+    // 0 parameters, 0 trailing locals: [0x01, 0x00, 0x00].
+    let d0 = run(&t, &block(0x000D, &[1, 0, 0], &[]));
+    assert_eq!(d0.report.raw_total(), 0, "{:?}", d0.report.issues);
+    assert!(d0.report.issues.is_empty(), "{:?}", d0.report.issues);
+    assert_eq!(d0.program.blocks[0].event, FUNCTION_BLOCK);
+    assert_eq!(d0.program.blocks[0].params.as_deref(), Some(&[][..]));
+    let u0 = unit(&[], vec![], Vec::new());
+    assert_eq!(text(&t, &u0, &d0), ["begin function", "end"]);
+
+    // 2 int parameters (`{iOpt, iHover}`): [0x01, 0x02, 1,0,1, 2,0,1, 0x00].
+    let d2 = run(&t, &block(0x000D, &[1, 2, 1, 0, 1, 2, 0, 1, 0], &[]));
+    assert_eq!(d2.report.raw_total(), 0, "{:?}", d2.report.issues);
+    assert_eq!(d2.program.blocks[0].event, FUNCTION_BLOCK);
+    assert_eq!(
+        d2.program.blocks[0].params.as_deref(),
+        Some(
+            &[
+                Arg::Var(VarRef { on: None, var: VarSlot::Local { index: 1, letter: VarLetter::Short } }),
+                Arg::Var(VarRef { on: None, var: VarSlot::Local { index: 2, letter: VarLetter::Short } }),
+            ][..]
+        )
+    );
+    let u2 = unit(&[(1, "iOpt", VarType::Int), (2, "iHover", VarType::Int)], vec![], Vec::new());
+    assert_eq!(text(&t, &u2, &d2), ["begin function iopt ihover", "end"]);
+
+    // All 5 observed parameter type bytes (0..=4) plus 2 trailing local-variable indices.
+    let all_types = [
+        1, 5,
+        1, 0, 0, // float
+        2, 0, 1, // int
+        3, 0, 2, // string_var
+        4, 0, 3, // array_var
+        5, 0, 4, // ref
+        2,       // trailing local count
+        6, 0, 7, 0,
+    ];
+    let d5 = run(&t, &block(0x000D, &all_types, &[]));
+    assert_eq!(d5.report.raw_total(), 0, "{:?}", d5.report.issues);
+    assert_eq!(d5.program.blocks[0].event, FUNCTION_BLOCK);
+    assert_eq!(
+        d5.program.blocks[0].params.as_deref(),
+        Some(
+            &[
+                Arg::Var(VarRef { on: None, var: VarSlot::Local { index: 1, letter: VarLetter::Float } }),
+                Arg::Var(VarRef { on: None, var: VarSlot::Local { index: 2, letter: VarLetter::Short } }),
+                Arg::Var(VarRef { on: None, var: VarSlot::Local { index: 3, letter: VarLetter::Float } }),
+                Arg::Var(VarRef { on: None, var: VarSlot::Local { index: 4, letter: VarLetter::Float } }),
+                Arg::Var(VarRef { on: None, var: VarSlot::Local { index: 5, letter: VarLetter::Float } }),
+            ][..]
+        )
+    );
+
+    // Malformed payloads and invalid parameter indices keep raw_params with the complete
+    // payload preserved in Arg::Raw and event == 0x000D (never admitted as FUNCTION_BLOCK).
+    for bad in [
+        &[][..],                               // empty payload
+        &[0, 0],                               // vanilla 0-param header is not valid for 0x000D
+        &[2, 0, 0],                            // wrong leading version byte
+        &[1, 1, 0, 0, 1, 0],                   // zero parameter index
+        &[1, 2, 1, 0, 1, 1, 0, 1, 0],          // duplicate parameter index
+        &[1, 0, 1, 0, 0],                      // zero trailing local index
+        &[1, 0, 2, 1, 0, 1, 0],                // duplicate trailing local index
+        &[1, 1, 1, 0, 1, 1, 1, 0],             // overlap between param and trailing local index
+        &[1, 1, 1, 0, 5, 0],                   // unknown var_type byte
+        &[1, 0, 1, 0],                         // truncated trailing local entry
+        &[1, 0, 0, 0xEE],                      // trailing garbage byte
+    ] {
+        let db = run(&t, &block(0x000D, bad, &[]));
+        assert_eq!(db.report.raw_args, 1, "{bad:?}");
+        assert_eq!(db.report.issues.len(), 1, "{bad:?}: {:?}", db.report.issues);
+        assert_eq!(db.report.issues[0].kind, "raw_params", "{bad:?}");
+        assert_eq!(db.program.blocks[0].event, 0x000D, "{bad:?}");
+        assert_eq!(db.program.blocks[0].params.as_deref(), Some([Arg::Raw(bad.to_vec())].as_slice()), "{bad:?}");
+    }
+
+    // Unit-aware decoding validates parameter and trailing local indices against SLSD.
+    let valid_bytes = block(0x000D, &[1, 2, 1, 0, 1, 2, 0, 1, 1, 3, 0], &[]);
+    let declared_ok = unit(
+        &[(1, "pA", VarType::Int), (2, "pB", VarType::Int), (3, "locC", VarType::Int)],
+        vec![],
+        valid_bytes.clone(),
+    );
+    let du_ok = decode_unit(&declared_ok, &t);
+    assert_eq!(du_ok.report.raw_total(), 0, "{:?}", du_ok.report.issues);
+    assert_eq!(du_ok.program.blocks[0].event, FUNCTION_BLOCK);
+
+    let undeclared_param = unit(&[(1, "pA", VarType::Int), (3, "locC", VarType::Int)], vec![], valid_bytes);
+    let du_bad_param = decode_unit(&undeclared_param, &t);
+    assert_eq!(du_bad_param.report.raw_args, 1, "{:?}", du_bad_param.report.issues);
+    assert_eq!(du_bad_param.report.issues[0].kind, "raw_params");
+    assert_eq!(du_bad_param.program.blocks[0].event, 0x000D);
+    assert!(matches!(du_bad_param.program.blocks[0].params.as_deref(), Some([Arg::Raw(_)])));
+
+    let undeclared_extra = unit(
+        &[(1, "pA", VarType::Int), (2, "pB", VarType::Int)],
+        vec![],
+        block(0x000D, &[1, 2, 1, 0, 1, 2, 0, 1, 1, 3, 0], &[]),
+    );
+    let du_bad_extra = decode_unit(&undeclared_extra, &t);
+    assert_eq!(du_bad_extra.report.raw_args, 1, "{:?}", du_bad_extra.report.issues);
+    assert_eq!(du_bad_extra.program.blocks[0].event, 0x000D);
 }

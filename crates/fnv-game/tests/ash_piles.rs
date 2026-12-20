@@ -156,6 +156,27 @@ fn attach_ash_pile_places_one_linked_pile() {
     assert_eq!(g.extra[&RAIDER_REF].ash_pile, None);
 }
 
+/// #6104: the goo a death plays until stopped stops when the actor is brought back; a
+/// shader on someone else plays on, and one played on the living actor after it stays.
+#[test]
+fn resurrect_stops_the_death_shaders_played_on_the_body() {
+    let f = fixture();
+    let mut g = game(&f);
+    let (goo1, goo2, other) = (FormId(0x0009BA49), FormId(0x0009BA4A), FormId(0x0009BA4B));
+    assert!(g.kill(RAIDER_REF, Some(P)));
+    assert!(g.script_looks.play(RAIDER_REF, goo1, None, |_| None));
+    assert!(g.script_looks.play(RAIDER_REF, goo2, None, |_| None));
+    assert!(g.script_looks.play(P, other, None, |_| None));
+    g.resurrect(RAIDER_REF, false);
+    let on = |g: &Game, r: FormId| g.script_looks.shaders.iter().filter(|p| p.on == r).map(|p| p.shader).collect::<Vec<_>>();
+    assert!(on(&g, RAIDER_REF).is_empty());
+    assert_eq!(on(&g, P), [other]);
+    // Alive: ResurrectActor on a living actor only heals; a shader played meanwhile stays.
+    assert!(g.script_looks.play(RAIDER_REF, goo1, None, |_| None));
+    g.resurrect(RAIDER_REF, false);
+    assert_eq!(on(&g, RAIDER_REF), [goo1]);
+}
+
 /// #1615: every activation of a pile opens the inventory of the body it came from, the
 /// player's own (once, by the shared default action) and a script's; a pile taken away by
 /// ResurrectActor opens nothing.

@@ -1,0 +1,47 @@
+[package]
+name = "fnv-codemod"
+description = "Headless NVForever WebAssembly code-mod host"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+naga = { version = "30.0.1", default-features = false, features = ["wgsl-in", "wgsl-out"] }
+anyhow = "1"
+async-trait = "0.1"
+bytes = "1"
+fnv-game = { path = "../fnv-game" }
+fnv-save = { path = "../fnv-save" }
+fnv-script = { path = "../fnv-script" }
+fnv-sim = { path = "../fnv-sim" }
+fnv-install = { path = "../fnv-install" }
+fnv-vfs = { path = "../fnv-vfs", features = ["contained-fs"] }
+getrandom = "0.4"
+hex = "0.4"
+hmac = "0.12"
+rand = "0.10"
+rand_chacha = { version = "0.9", features = ["serde"] }
+rand_core = "0.9"
+semver = { version = "1", features = ["serde"] }
+serde.workspace = true
+postcard = { version = "1.2", default-features = false, features = ["alloc"] }
+sha2 = "0.10"
+toml = { version = "1", default-features = false, features = ["parse", "serde"] }
+tokio = { version = "1", features = ["io-util"] }
+tracing = "0.1"
+wasmtime.workspace = true
+wasmtime-wasi.workspace = true
+
+[features]
+# Test aids for downstream crates' tests (nvf-play's `test-support` turns it on): no effect on
+# a build without it.
+test-support = []
+
+[dev-dependencies]
+fnv-esm = { path = "../fnv-esm" }
+proptest = "1"
+tempfile = "3"
+tracing-subscriber = "0.3"
+serde_json.workspace = true
+wat = "=1.263.0"

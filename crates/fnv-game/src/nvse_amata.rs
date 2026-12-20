@@ -113,16 +113,10 @@ pub(crate) fn call(g: &mut Game, name: &str, subject: Option<FormId>, args: &[XV
                     }
                 }
                 Some(EffectSlot::Added { back, at }) => {
-                    let Some(e) = g.added_effect_mut(f, back, at) else { return Some(Ok(XVal::Num(0.0))) };
-                    let field = match t {
-                        0 => &mut e.magnitude,
-                        1 => &mut e.area,
-                        _ => &mut e.duration,
-                    };
                     if get {
-                        XVal::Num(f64::from(*field))
+                        XVal::Num(g.added_effect_trait(f, back, at, t).unwrap_or(0.0))
                     } else {
-                        *field = v.max(0.0) as u32;
+                        g.set_added_effect_trait(f, back, at, t, v);
                         XVal::Num(0.0)
                     }
                 }
@@ -132,7 +126,7 @@ pub(crate) fn call(g: &mut Game, name: &str, subject: Option<FormId>, args: &[XV
         // [documented: GetValueAlt] the base value, ingestibles included (ENIT value).
         "getvaluealt" => {
             let f = form(args, 0).or(subject).map(|f| base(g, f)).unwrap_or(FormId(0));
-            let sub = if g.data.sig(f) == Some(*b"ALCH") { "ENIT" } else { "DATA" };
+            let sub = if g.data.sig(g.unclone(f)) == Some(*b"ALCH") { "ENIT" } else { "DATA" };
             match crate::nvse::record_value(g, f, sub, "value") {
                 Some(XVal::Num(x)) => XVal::Num(x),
                 _ => XVal::Num(0.0),
@@ -193,15 +187,19 @@ pub(crate) fn call(g: &mut Game, name: &str, subject: Option<FormId>, args: &[XV
                 .unwrap_or_default();
             let mut refs = Vec::new();
             for (it, eq) in items {
-                let sig = g.data.sig(it);
+                let sig = g.data.sig(g.unclone(it));
                 let ty_ok = code == 0 || sig.and_then(|s| fnv_script::vm::form_type_code(&s)).is_some_and(|t| i64::from(t) == code);
-                let np = g.world.forms.item(it).is_some_and(|i| i.non_playable);
+                let np = g.is_item_non_playable(it);
                 if ty_ok && !(no_np && np) && !(no_q && g.world.is_quest_item(it)) && !(no_eq && eq) {
                     refs.push(XVal::Ref(g.temp_ref(c, it).0));
                 }
             }
-            let entries = refs.into_iter().enumerate().map(|(i, v)| (XKey::Num(i as f64), v)).collect();
-            XVal::Array(g.ext.new_array(ArrayKind::List, entries))
+            if refs.is_empty() {
+                XVal::Array(0)
+            } else {
+                let entries = refs.into_iter().enumerate().map(|(i, v)| (XKey::Num(i as f64), v)).collect();
+                XVal::Array(g.ext.new_array(ArrayKind::List, entries))
+            }
         }
         // [documented: GetItemRefCurrentHealth] `[0 health | 1 fraction | 2 base]`.
         "getitemrefcurrenthealth" => {
@@ -225,9 +223,12 @@ pub(crate) fn call(g: &mut Game, name: &str, subject: Option<FormId>, args: &[XV
         }
         // [documented: GetMerchantContainer] the actor's merchant container reference.
         "getmerchantcontainer" => XVal::Ref(subject.and_then(|a| g.merchant_container(a)).map_or(0, |c| c.0)),
-        // [documented: IsFleeing] fleeing from combat [hypothesis: the combat AI's flight;
-        // flee packages not counted].
-        "isfleeing" => yes(subject.is_some_and(|a| g.awareness.tactics.flights.contains_key(&a))),
+        // [documented: GECK wiki IsFleeing, "either fleeing from combat, or is running a
+        // Flee-type AI package"]: the combat AI's flight, or a Flee Not Combat package
+        // running from a threat [observed: issue #7392's capture, VMS49StaceyREF fleeing
+        // VMS49MaxREF read 1 on 160 of 160 samples]; one with no threat about reads 0
+        // [hypothesis: its package then reads DONE, not FLEE, packages.md §4].
+        "isfleeing" => yes(subject.is_some_and(|a| g.awareness.tactics.flights.contains_key(&a) || g.flees_by_package(a))),
         _ => return None,
     };
     Some(Ok(v))
@@ -237,12 +238,18 @@ impl Game<'_> {
     /// MessageBoxExAlt's callback, once its box has a button: the UDF runs with the
     /// button's index and the box closes [documented: MessageBoxExAlt].
     pub(crate) fn run_box_callback(&mut self) {
-        let Some(b) = self.message_box.as_ref().filter(|_| self.box_callback.is_some()).and_then(|m| m.pressed) else { return };
-        let Some(func) = self.box_callback.take() else { return };
-        self.message_box = None;
-        let ctx = crate::game::RunCtx::default();
-        if let Err(error) = self.run_function(&func, None, vec![XVal::Num(f64::from(b))], None, ctx) {
-            self.emit(crate::trace::EventKind::ScriptError { unit: "MessageBoxExAlt callback".into(), error });
+        let mut ready = std::mem::take(&mut self.answered_box_callbacks);
+        if let Some(button) = self.message_box.as_ref().and_then(|m| m.pressed) {
+            if let Some(func) = self.box_callback.take() {
+                self.message_box = None;
+                ready.push((func, button));
+            }
+        }
+        for (func, button) in ready {
+            let ctx = crate::game::RunCtx::default();
+            if let Err(error) = self.run_function(&func, None, vec![XVal::Num(f64::from(button))], None, ctx) {
+                self.emit(crate::trace::EventKind::ScriptError { unit: "MessageBoxExAlt callback".into(), error });
+            }
         }
     }
 }

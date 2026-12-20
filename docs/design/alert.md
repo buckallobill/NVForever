@@ -59,6 +59,23 @@ Tags as in the spec notes: [documented: source], [observed], [hypothesis], and
   a waiting state, preserving the return to the actor's package after Normal.
 - Both timers count a target as detected while a member of the actor's combat group in
   Combat still detects it (#972, docs/spec-notes/combat-groups.md §3) [hypothesis].
+- **A target no longer measured** counts as hidden [design, #3390: `Game::lose_unmeasured`].
+  Only a measurement moves a target's band, and only pairs of the loaded area within
+  detection reach are measured (detection.md §2), so an enemy left in a cell that has
+  unloaded, or out of reach, kept the player as a detected target and stayed in Combat for
+  good ([DANGER] on the HUD, companions sent after it). When its pair has left the
+  detection table (not measured for 1 s of game time; a round measures every pair within
+  reach, so none misses a round by waiting its turn) the target is hidden: Lost and
+  Normal follow on the timers below.
+  Out of the loaded area the AI carries out no search (`fnv_ai` process.rs), so a Lost
+  actor there gives a target up once hidden for `forget_target`, as outside a search. Kept as
+  they are: a target a script's StartCombat set and no round has measured since
+  (`Awareness::scripted`, saved as `scripted_combat`; in a save from before it, a forced
+  pair's target still holding the value StartCombat gave it counts), actors with their AI off, the player as a
+  target under `tdetect`, and every fight where nothing is measured (headless runs). What
+  the original does with a fighter whose cell unloads: observer check 281.
+- A measured StartCombat order survives out-of-range search and temporary knockout
+  while both actors are loaded [design, #4990; docs/spec-notes/actor-behaviour.md].
 - An event heard while searching puts its owner on the target list, undetected
   [documented].
 - Back in Normal the lists are cleared.
@@ -69,7 +86,9 @@ settings (seconds of `Game::time`):
 | Timer | Game setting | Fallback |
 |---|---|---|
 | `lost` | `fCombatDetectionLostTime` | 15 s |
-| `forget_target` (outside an active Lost search) | `fCombatTargetLostRemoveTime` | 30 s |
+| `forget_target` (outside an active Lost search; a Lost actor out of the loaded area has none) | `fCombatTargetLostRemoveTime` | 30 s |
+| `search_hidden_remove` (never-detected Alert quick-drop duration) | `fCombatSearchTargetHiddenRemoveTime` | 10 s |
+| `search_hidden_max` (initial Alert window during which the quick-drop applies) | `fCombatSearchTargetHiddenMaxTime` | 20 s |
 
 `fDetectionEventExpireTime` (10 in the #2010 capture [observed]) is not read: by its name it is how
 long an event itself can be heard [hypothesis: the setting's name], and our events are
@@ -79,14 +98,27 @@ camp's first shares, and the party searched without him [observed: smoke
 `group-search`, NVForever on the #2010 branch, 2026-11-13]; heard-event alarms keep the
 `alarm` length [design, #2010].
 
-[observed: issue #2010 capture; npc-behaviour-compare.md sections 15.6, 16.1] These names
-exist in the running original; the later captures identify the first two as built-in
-values, not FalloutNV.esm overrides. The setting-to-timer mapping above is our design,
-not a claim of matching the original's timing. Noticed, hurt, ally and heard-event alarms
-retain our existing 20 s expiry [design: `Awareness::alarm`]. The never-detected 10-in-20 s
-exception documented by Combat Search is separate from Lost searches; this change
-adds no new never-detected policy [documented: GECK wiki Combat Search; design, #2010].
-The state is not saved; the engine measures again after loading [design: `Awarenesses`].
+[observed: issue #2010 capture; npc-behaviour-compare.md sections 15.6, 16.1] All four
+settings exist as built-in values in the running original (`15 / 30 / 10 / 20`, not
+FalloutNV.esm overrides). `Timers::read` reads them from the load order and keeps them
+(`Awarenesses::timers`) until a game setting changes at run time (SetNumericGameSetting,
+`setgs`): the next read takes the new values (`World::settings_generation`) [design, #7365;
+observed: the original follows a run-time change of fCombatDetectionLostTime,
+npc-behaviour-compare.md §15.6]. The combat-group settings (`Tactics::settings`), the
+provocation settings and the engine's detection settings are kept the same way. The `lost` / `forget_target` mapping is our design, not a
+claim of matching the original's Lost timing. Noticed, hurt, ally and heard-event alarms
+otherwise retain our existing 20 s expiry [design: `Awareness::alarm`]. For a never-detected
+target noticed directly (`Band::Noticed` via `Awareness::observe`) in Alert, if it becomes
+unnoticed (`Band::Hidden`, or unmeasured `[design]`) and stays unnoticed for
+`search_hidden_remove` (`fCombatSearchTargetHiddenRemoveTime`, default 10 s) completing
+within `search_hidden_max` (`fCombatSearchTargetHiddenMaxTime`, default 20 s) of Alert
+starting (`Awareness::since`), that `Cause::Noticed` alarm is dropped early; re-noticing
+resets its hidden clock, and post-Combat `Lost` searches as well as heard-event, hurt,
+ally, and unmeasured bystander danger-assist alarms stay unaffected [documented: GECK wiki
+Combat Search; observed: #5581, `alert_quick_drop_10` (10.36 s) vs `alert_quick_drop_3`
+(4.20 s)].
+Saves keep the actors in a fight, with their lists, and StartCombat's pairs (#971); the
+engine measures again after loading [design: `Awarenesses`].
 
 [design, #2010] `LOST_SEARCH_STALL_SECONDS` is 300 s without a completed share. A
 LostTarget alarm uses that safety deadline, renewed by each completed share, instead
@@ -112,15 +144,17 @@ it; 192 of FalloutNV.esm's 4,163 packages set it, observed 2026-10-11].
 `Game::would_attack(actor, other)`: "Enemy actors are attacked on sight by Aggressive and
 Very Aggressive actors", "Neutrals will be attacked by Very Aggressive actors", allies and
 friends are not [documented: GECK wiki GetFactionCombatReaction], the factions combined as
-`GetFactionRelation` does (docs/spec-notes/factions.md §4); Frenzied attacks anyone
-[hypothesis] (in the original a settler set to Aggression 3 attacked its own faction at
-once [observed: npc-behaviour-compare.md §16.7]). Neither may be dead, disabled, unconscious or restrained; the player's
-teammates do not attack the player. Two actors with a faction in common, or placed from
-the same base form, never attack each other [engineering choice: without it the Very
-Aggressive creatures of one kind, neutral to each other, would fight]; since 2026-10-12
-not when either's factions name the other's an enemy, and a shared faction that names no
-reactions (GeneralIdleFaction) only counts when one of them has no faction that does
-(`Game::kin`, combat-ai.md §12.4).
+`GetFactionRelation` does (docs/spec-notes/factions.md §4); Frenzied (`Aggression >= 3`)
+attacks anyone else, including members of its own faction, loses Friend/Ally relations
+(`hostility` and `reaction_to`), and never forms combat groups or sends/takes ally alarms
+[observed: npc-behaviour-compare.md §16.7; documented: GECK wiki AI Data Tab]. Neither
+may be dead, disabled, unconscious or restrained; the player's teammates still do not
+attack the player (or other teammates) even if Frenzied [design]. Two non-Frenzied actors
+with a faction in common, or placed from the same base form, never attack each other
+[engineering choice: without it the Very Aggressive creatures of one kind, neutral to each
+other, would fight]; since 2026-10-12 not when either's factions name the other's an
+enemy, and a shared faction that names no reactions (GeneralIdleFaction) only counts when
+one of them has no faction that does (`Game::kin`, combat-ai.md §12.4).
 
 Only hostiles count: a non-hostile actor noticing the player stays Normal. Being hit by
 the player (assault, friendly fire) and an ally's fight (Assistance) make an actor
@@ -136,7 +170,14 @@ docs/spec-notes/crime-karma.md); the player's reputation does not.
   owner's Pair (its sneak when it sneaks), the distance to the event, the line of sight
   to it (for the sound's falloff), no visual term [hypothesis: an event is heard]. Above
   −20 an actor that would attack the owner and is not in Combat is alarmed at the
-  event's place [documented].
+  event's place [documented]. Actors with their AI off (SetActorsAI 0, `tai`) hear none
+  (`Game::hear_event` and the engine's hearer loop) [documented: GECK wiki SetActorsAI].
+  The owner's sneak is its own: the player's sneak state, an NPC's `Game::sneaks`
+  (`Game::event_owner_sneaks`, #7363) [design]. The search about an event detected −20..0
+  goes midway between the actor and it, about one above 0 to the event
+  (`fnv_ai` alert.rs `search_centre`); while an event alarm above 0 is active, a −20..0
+  event of any owner or kind is ignored (`Awareness::alarm`) [documented: GECK wiki Combat
+  Search].
 - Raised by: CreateDetectionEvent (at the calling reference); every impact, at its IPCT's
   sound level, else the firing weapon's (100 / 50 / 10); every projectile in flight, once
   a measurement where it is, at its PROJ's level; every explosion with a known cause, at
@@ -182,6 +223,17 @@ docs/spec-notes/crime-karma.md); the player's reputation does not.
   [design: `fnv_ai::alert`] It walks, looks for 4 s, and counts three points as its share
   of one search. A walk that has not arrived after 30 s ends where it is; an unreachable
   point becomes a look in place. Lost party members wait until all have finished (section 2).
+  [design, #3031] If every point of a complete `State::Alert` search had no navmesh path
+  from the actor (e.g. a hostile behind a locked door or on another floor noticed through
+  walls), the actor abandons that unreachable alarm (`Game::abandon_unreachable_alert`) and
+  suppresses re-raising `Cause::Noticed` for that target for `Timers::alarm` seconds so it
+  can return to `Normal` and carry out its package; actually detecting the target
+  (`Band::Detected`) clears the suppression immediately and enters `Combat`. A `State::Lost`
+  actor in `Search::Waiting` stays waiting for its party on the same alarm owner, while a
+  `State::Alert` actor whose reachable `Cause::Noticed` alarm is still actively refreshed
+  starts a fresh search after finishing one. Moving an actor to another space
+  (`Ai::relocate` / `MoveTo`) clears stale alarms from the previous space
+  (`Game::clear_stale_space_alarms`).
 - **Combat**: it closes in to where it can attack and faces its target; the attacks are
   the combat AI's (docs/design/combat-ai.md). Cover and fleeing were built later (combat-ai.md §12.2, §12.6). A target
   it no longer detects (behind a rise, say) it keeps closing in on, whatever the
@@ -355,7 +407,7 @@ actor on a Guard package engages a near player and stands for a far one).
 |---|---|---|
 | IsInCombat | 1 in Alert, Combat and Lost; for the player, 1 while an actor in a combat state has the player on its target or alert list | [documented: Category:Detection; GECK wiki IsInCombat, "will return 1 if enemies are actively searching for the player"] |
 | GetCombatTarget | in Combat and Lost: ITR's ForceCombatTarget, else the detected target with the highest value; while it detects none, the target it fought last, kept while that lives and is on its target or alert list (let go on death, `forget`, StopCombat, a new target, Normal); else none. Conditions run on Combat Target and the extender queries that ask for it read the same (`Game::combat_target_of`) | which of several: [engineering choice]; kept while unseen: [observed: npc-behaviour-compare.md §11, the original kept the player as combat target with GetDetected player 0]; when it lets go: [design, #2121], how long the original keeps it: #2010 |
-| GetCurrentAIProcedure / GetCurrentAIPackage | Combat and Lost read COMBAT 13 / 5 (our Lost searches underneath); Alert reads SEARCH 36 / SEARCH_FOR_ATTACKER 29 | Combat and Lost: [observed: npc-behaviour-compare.md §11, SEARCH and SEARCH_FOR_ATTACKER never appeared, an unseen target kept procedure COMBAT]; Alert: left as it was, no capture shows an Alert alone [design, #2121] |
+| GetCurrentAIProcedure / GetCurrentAIPackage | Combat, Lost and Alert read COMBAT 13 / 5 (our Lost searches underneath) | Combat and Lost: [observed: npc-behaviour-compare.md §11, SEARCH and SEARCH_FOR_ATTACKER never appeared, an unseen target kept procedure COMBAT]; Alert: [observed: #7391's capture, a never-detected LvlFiendGun read 5 / 13 throughout, npc-behaviour-compare.md §11] |
 | CreateDetectionEvent | queues an event at the calling reference (§4) | [documented] |
 | SetAlert / GetIsAlerted | SetAlert's flag is kept on the reference (savebaked); GetIsAlerted is 1 with it or ITR's SetAlertNS, nothing else: not for a combat state (`Game::is_alerted`) | [documented: "purely an animation state"]; not in combat: [observed: GetIsAlerted 0 in every sample, 14,312 of them in combat, npc-behaviour-compare.md §11; owner-decision-captures.md od_15] |
 

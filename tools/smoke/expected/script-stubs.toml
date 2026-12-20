@@ -1,5 +1,5 @@
 # The totals `fnvtool script stubs <Data> <the ten masters> --schema schemas/fnv` must
-# print (its "summary"): the smoke scenario script-stubs (tools/smoke/scenarios.toml)
+# print (its "summary"): the smoke scenario script-stubs (tools/smoke/scenarios/)
 # expects each value below, by its JSON path, to equal the run's.
 #
 # A branch that implements a stub (or moves one between statuses) changes the numbers
@@ -13,13 +13,17 @@
 stubs = 0
 stub_calls = 0
 stub_condition_uses = 0
-unhandled_used = 1
+unhandled_used = 0
+# Called opcodes the function table has no name for (#1408): 0x127C, once, in
+# OldWorldBlues.esm NVDLC03StealthSuitISFXSCRIPT, whose bytes no name in its source
+# matches (functions.json unresolved_opcodes).
+unnamed_called = 1
 
 [summary.by_status]  # every status, 0 when no stub has it
 assigned = 0
 implementable = 0
 needs_system = 0
-no_op = 4
+no_op = 5
 
 # History (moved from scenarios.toml, 2026-10-19; the newest last):
 # Karma and crime (claude/karma-crime) implemented six
@@ -108,3 +112,5 @@ no_op = 4
 # GetForceHitReaction (2) and IsWaterObject (1) (script-stubs.md §3.20): 5 -> 1 stubs (trapUpdate),
 # 11 -> 1 calls, 10 -> 0 condition uses [observed: fnvtool script stubs before the branch, 2026-10-25].
 # claude/swinging-traps implemented trapUpdate (1 call, traps.md §4): 1 -> 0 stubs, 1 -> 0 calls.
+# #3615 registered GetIsObjectType (1 condition use, the last unregistered function the masters
+# use) and seven more base-game functions; GetVampire is a no-op: unhandled_used 1 -> 0, no_op 4 -> 5.

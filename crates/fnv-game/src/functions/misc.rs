@@ -4,7 +4,7 @@ use super::{none, yes, Args, Ctx};
 use crate::game::{menus, Game, LineLook, MessageBox};
 use crate::trace::EventKind;
 use fnv_script::vm::{ArgValue, Value};
-use fnv_sim::clock;
+use fnv_sim::{clock, FormId};
 use rand_core::RngCore;
 
 /// `ShowMessage msg [vars…] [duration]`: traced with the message text, its format
@@ -13,6 +13,11 @@ use rand_core::RngCore;
 /// that showed it), and a message box without buttons waits for its OK, button 0
 /// (#2925). Duration does nothing [documented: GECK wiki ShowMessage notes].
 pub fn show_message(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
+    // Muted while co-op replays claimed stages: given live already, or a scene for a
+    // player who wasn't there (`crate::coop_joint`) [design].
+    if g.coop_replaying {
+        return none();
+    }
     let m = a.form(0)?;
     let def = g.data.messages.get(&m).ok_or_else(|| format!("{} is not a message", g.data.name(m)))?;
     // SetMessageFlags' Message Box bit (`nvse_jip6`).
@@ -23,6 +28,12 @@ pub fn show_message(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> 
     if g.message_disabled(m) {
         return none();
     }
+    // A co-op guest is in the host's game: the DLCs' "has been loaded" start messages
+    // its own start quests show are not for it [design]. Its
+    // own save keeps none of this session's quest stages, so it sees them in its own game.
+    if g.coop_guest && g.data.edid_of.get(&m).is_some_and(|e| dlc_start_message(e)) {
+        return none();
+    }
     // Too few variables for the text: the message does not show [documented: GECK wiki
     // ShowMessage notes]. Button texts take no variables [documented: same notes].
     let vars = message_vars(a);
@@ -31,6 +42,17 @@ pub fn show_message(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> 
         None => None,
     };
     let hidden = g.hidden_buttons(m, ctx.self_ref);
+    // Run on another player's behalf (a perk trigger it walked into): a corner message
+    // without buttons or format arguments is that player's alone, shown on its screen
+    // (`crate::coop`, the trigger notes). Message boxes, messages with buttons, and
+    // messages with format arguments are out of scope and dropped instead of leaking onto
+    // the host's screen.
+    if let Some(p) = g.coop_acting.filter(|p| g.is_coop_actor(*p)) {
+        if buttons.is_empty() && !is_box && vars.is_empty() {
+            g.coop_notices.push(crate::coop::CoopNotice::Shown { to: p, message: m });
+        }
+        return none();
+    }
     // A box without buttons shows a default OK button [documented: GECK wiki ShowMessage
     // notes], which answers button 0 (#2925) [hypothesis: the default button counts as
     // index 0, as GetButtonPressed numbers the buttons from zero; inferred from SCPT
@@ -66,6 +88,29 @@ pub fn show_message(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> 
     none()
 }
 
+/// The DLC start quests' messages: Dead Money's (NVDLC01LoadedMsg, NVDLC01DownloadMessage),
+/// and NVDLC02-05's LoadMessage01/02 (Honest Hearts, Old World Blues, Lonesome Road, Gun
+/// Runners' Arsenal) [observed: `fnvtool esm inventory` of the five DLC masters].
+pub fn dlc_start_message(edid: &str) -> bool {
+    let e = edid.to_ascii_lowercase();
+    e == "nvdlc01loadedmsg" || e == "nvdlc01downloadmessage" || (e.starts_with("nvdlc0") && !e.contains("reload") && (e.ends_with("loadmessage01") || e.ends_with("loadmessage02")))
+}
+
+#[cfg(test)]
+mod dlc_start_tests {
+    use super::dlc_start_message;
+
+    #[test]
+    fn the_dlc_load_messages_are_known_and_others_are_not() {
+        for e in ["NVDLC01LoadedMsg", "NVDLC01DownloadMessage", "NVDLC02LoadMessage01", "NVDLC02LoadMessage02", "NVDLC03LoadMessage01", "NVDLC04LoadMessage02", "NVDLC05LoadMessage01"] {
+            assert!(dlc_start_message(e), "{e}");
+        }
+        for e in ["NVDLC04ReloadMessage", "NVDLC01ToxicCloudStartMsg", "NVDLC01Gala02ElevatorStartMsg", "VMS21LoadMessage01"] {
+            assert!(!dlc_start_message(e), "{e}");
+        }
+    }
+}
+
 /// The numbers for a message's format specifiers: the arguments after the message. A
 /// compiled script passes them as one list (its `format_vars` trailer, `ArgValue::Vars`)
 /// followed by the duration (`Int32`), which is not a variable; source run as text passes
@@ -91,13 +136,7 @@ fn message_vars(a: &Args) -> Vec<f64> {
 /// Mitchell's chemistry set) take every box's button while the button was global].
 pub fn get_button_pressed(g: &mut Game, ctx: &Ctx, _a: &Args) -> Result<Value, String> {
     let me = MessageBox::owner_of(ctx.inst, &ctx.unit);
-    if let Some(m) = g.message_box.as_ref() {
-        if let (Some(b), true) = (m.pressed, m.owner.as_ref().is_none_or(|o| *o == me)) {
-            g.message_box = None;
-            return Ok(Value::Num(b as f64));
-        }
-    }
-    Ok(Value::Num(-1.0))
+    Ok(Value::Num(g.take_box_button(&me).map_or(-1.0, f64::from)))
 }
 
 /// Writes to the warnings log only.
@@ -245,20 +284,30 @@ pub fn menu_mode(g: &mut Game, _ctx: &Ctx, a: &Args) -> Result<Value, String> {
 /// `speaker.SayTo target topic [forceSubtitleFlag] [noTargetLookFlag]`: the speaker
 /// says the topic's first line it can say to the target (`Game::say`,
 /// docs/spec-notes/scripts.md §7.7). The two turn to each other while it is said
-/// (`Game::facings`). With `noTargetLookFlag` 1 nobody turns, body or head
-/// (`LineLook::Nobody`): the target is not made to look at the speaker [documented: GECK
-/// wiki SayTo, owner export: "Joe is not forced to look at the speaker"] and the speaker
-/// does not turn to the target either [hypothesis, observer check 218, #2796: the name
-/// reads as "no look at the target", and 22 shipped calls pass it with the player as
-/// target, where the wiki's reading alone would do nothing; Curtis's radio call in the
-/// McCarran tower needs him to keep his back to the player]. The subtitle flag shows the
-/// subtitle even out of hearing, as Say's ForceSubtitles.
+/// (`Game::facings`). With `noTargetLookFlag` 1 the target is not made to look at the
+/// speaker [documented: GECK wiki SayTo, owner export: "Joe is not forced to look at the
+/// speaker"], and the speaker still turns to the target (`LineLook::Speaker`) [observed:
+/// observer check 218, base game 2026-11-25: a standing Ringo turned his body to the
+/// player in about 0.8 s with flag 1 as with flag 0, 3 of 3 and 2 of 2 runs; walking on
+/// his package he turned with neither; #3989]. Curtis keeping his back to the player for
+/// his radio call in the McCarran tower (#2796) is then his package's or idle's, not the
+/// flag's (still open in the check). The subtitle flag shows the subtitle even out of
+/// hearing, as Say's ForceSubtitles.
+/// Contested rule, docs/handoff/contested-rules.md (#7902): change it only with newer evidence there.
+/// contested-rule: say-to-no-target-look [observed: o31_218_sayto_flag, o31_218b_sayto_flag] [documented: GECK wiki SayTo, the target not made to look]
 pub fn say_to(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
     let speaker = ctx.subject()?;
     let (target, topic) = (a.form(0)?, a.form(1)?);
+    // While co-op replays claimed stages nothing is said (a scene for a player who wasn't
+    // there), but the line the speaker would say still has its effect: its result
+    // scripts run at once (`Game::coop_replay_say_to`, `crate::coop_joint`) [design].
+    if g.coop_replaying {
+        g.coop_replay_say_to(speaker, target, topic);
+        return none();
+    }
     if g.say_by_script(speaker, Some(target), topic, true).is_some() {
         if a.num_or(3, 0.0) != 0.0 {
-            g.set_line_look(speaker, LineLook::Nobody);
+            g.set_line_look(speaker, LineLook::Speaker);
         }
         // forceSubtitleFlag as Say's ForceSubtitles (207 shipped calls pass 1).
         g.set_line_flags(speaker, a.num_or(2, 0.0) != 0.0, false);
@@ -289,7 +338,10 @@ pub fn say(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
 /// conversation with the named topic, GREETING without one [documented: GECK wiki
 /// StartConversation, owner export: a "force greet"; nothing happens when either actor
 /// is disabled]. The speaker first walks up to the player when it is not near and the AI
-/// runs (`Game::walk_up_greet`); without the AI the conversation starts at once. A call while a
+/// runs (`Game::walk_up_greet`), from any distance [observed: a settler walked 6,274
+/// units across two cells and talked, issue #4919]; an `EvaluatePackage` on it before it
+/// arrives drops the walk-up (`functions::actor::evaluate_package`). Without the AI the
+/// conversation starts at once. A call while a
 /// conversation is running (except from the end script of the line that closes it:
 /// `Game::hold_force_greet`), or when the speaker has no line to say, does nothing
 /// [hypothesis]. With another actor as the target the two talk to each other and the
@@ -303,6 +355,10 @@ pub fn say(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
 /// head-track and allow-movement in a conversation with the player (the player's
 /// conversation holds the world anyway).
 pub fn start_conversation(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
+    // Muted while co-op replays claimed stages (`crate::coop_joint`) [design].
+    if g.coop_replaying {
+        return none();
+    }
     let speaker = ctx.subject()?;
     let target = a.form(0)?;
     if target != fnv_sim::FormId::PLAYER_REF {
@@ -328,8 +384,14 @@ pub fn start_conversation(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, St
     // also for a Goodbye greeting (`Game::force_greet`). Called from the end script of
     // the line that closes the running conversation, it starts once that has closed
     // (`Game::hold_force_greet`).
-    if !g.hold_force_greet(speaker, a.opt_form(1)) && !g.walk_up_greet(speaker, a.opt_form(1)) {
-        let _ = g.force_greet(speaker, a.opt_form(1));
+    if g.hold_force_greet(speaker, a.opt_form(1)) {
+        tracing::info!("dialogue: StartConversation from {} is held until the running conversation closes", g.data.name(speaker));
+    } else if g.walk_up_greet(speaker, a.opt_form(1)) {
+        tracing::info!("dialogue: StartConversation from {} waits for it to walk up to the player", g.data.name(speaker));
+    } else if let Err(why) = g.force_greet(speaker, a.opt_form(1)) {
+        // Not an error of the script, but the reason is told: a refused conversation that
+        // a story step waits for was silent until 2026-12-03 (Hoover Dam's panel).
+        tracing::info!("dialogue: StartConversation from {} refused: {why}", g.data.name(speaker));
     }
     none()
 }
@@ -340,6 +402,25 @@ pub fn start_conversation(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, St
 /// player without a conversation (`Game::start_dialogue`), does].
 pub fn get_talked_to_pc(g: &mut Game, ctx: &Ctx, _a: &Args) -> Result<Value, String> {
     let who = ctx.subject()?;
+    Ok(Value::bool(g.extra.get(&who).is_some_and(|e| e.talked_to_pc)))
+}
+
+fn is_actor_ref(g: &Game, who: FormId) -> bool {
+    who == FormId::PLAYER_REF
+        || super::base_of(g, who)
+            .and_then(|base| g.data.sig(g.unclone(base)))
+            .is_some_and(|sig| matches!(&sig, b"NPC_" | b"CREA" | b"LVLN" | b"LVLC"))
+}
+
+/// 1 once the actor given as `param 0` has been in a conversation with the player
+/// [documented: GECK wiki GetTalkedToPCParam
+/// (`https://geckwiki.com/index.php?title=GetTalkedToPCParam`), "Same as GetTalkedToPC
+/// but takes the NPC as an argument instead of a calling reference"].
+/// [hypothesis] Returns 0 for null, missing, non-actor, or base forms. `SayTo` does not count.
+pub fn get_talked_to_pc_param(g: &mut Game, _ctx: &Ctx, a: &Args) -> Result<Value, String> {
+    let Some(who) = a.opt_form(0).filter(|&who| is_actor_ref(g, who)) else {
+        return Ok(Value::bool(false));
+    };
     Ok(Value::bool(g.extra.get(&who).is_some_and(|e| e.talked_to_pc)))
 }
 
@@ -418,7 +499,7 @@ pub fn show_trait_menu(g: &mut Game, _ctx: &Ctx, _a: &Args) -> Result<Value, Str
 pub fn show_barter_menu(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
     let merchant = ctx.subject()?;
     let discount = a.num_or(0, 0.0).clamp(-100.0, 100.0) as i32;
-    g.barter_requests.push(crate::game::BarterRequest { merchant, discount });
+    g.barter_requests.push(crate::game::BarterRequest { merchant, discount, opened_in_game: true });
     open(g, menus::BARTER)
 }
 
@@ -433,6 +514,16 @@ pub fn show_recipe_menu(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, Stri
     }
     let station = ctx.subject().ok();
     g.recipe_requests.push(crate::crafting::RecipeRequest { station, category });
+    // Sync the recipe menu category before `open_menu` fires `OnMenuOpen 1077` so
+    // handlers calling `GetRecipeMenuCategory` see the opening category immediately,
+    // preserving any existing selection when re-opening the same category [design].
+    let selection = g
+        .other
+        .jip12
+        .recipe_menu
+        .and_then(|(cat, sel)| (cat == Some(category)).then_some(sel))
+        .flatten();
+    g.set_recipe_menu(Some((Some(category), selection)));
     open(g, crate::crafting::RECIPE_MENU)
 }
 
@@ -454,7 +545,7 @@ pub fn show_repair_menu(g: &mut Game, ctx: &Ctx, _a: &Args) -> Result<Value, Str
 /// The No Casino Bet Limit tweak's limit: more than any purse holds [design: docs/design/tweaks.md].
 pub const NO_BET_LIMIT: u32 = 1_000_000;
 
-pub fn show_blackjack_menu(g: &mut Game, _ctx: &Ctx, a: &Args) -> Result<Value, String> {
+pub fn show_blackjack_menu(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
     let casino = a.form(0)?;
     if !g.data.casinos.contains_key(&casino) {
         return Err(format!("{casino} is not a casino"));
@@ -464,7 +555,7 @@ pub fn show_blackjack_menu(g: &mut Game, _ctx: &Ctx, a: &Args) -> Result<Value, 
     // The player's tweak lifts the table's limit [design: docs/design/tweaks.md].
     let max_bet = if g.tweaks.no_max_casino_bet { NO_BET_LIMIT } else { max_bet };
     let max_winnings = a.num_or(3, 0.0).max(0.0) as u32;
-    g.blackjack_requests.push(crate::blackjack::BlackjackRequest { casino, min_bet, max_bet, max_winnings });
+    g.blackjack_requests.push(crate::blackjack::BlackjackRequest { casino, min_bet, max_bet, max_winnings, table: ctx.self_ref });
     none()
 }
 
@@ -473,7 +564,7 @@ pub fn show_blackjack_menu(g: &mut Game, _ctx: &Ctx, a: &Args) -> Result<Value, 
 /// opens it) [documented: GECK wiki ShowRouletteMenuParams; docs/spec-notes/roulette.md
 /// §1]. Left out, the bets run from 1 to 200 (every table's script passes those
 /// [observed]); a max winnings of 0 is the casino's own [hypothesis].
-pub fn show_roulette_menu(g: &mut Game, _ctx: &Ctx, a: &Args) -> Result<Value, String> {
+pub fn show_roulette_menu(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
     let casino = a.form(0)?;
     if !g.data.casinos.contains_key(&casino) {
         return Err(format!("{casino} is not a casino"));
@@ -482,7 +573,7 @@ pub fn show_roulette_menu(g: &mut Game, _ctx: &Ctx, a: &Args) -> Result<Value, S
     let max_bet = (a.num_or(2, 200.0).max(0.0) as u32).max(min_bet);
     let max_bet = if g.tweaks.no_max_casino_bet { NO_BET_LIMIT } else { max_bet };
     let max_winnings = a.num_or(3, 0.0).max(0.0) as u32;
-    g.roulette_requests.push(crate::roulette::RouletteRequest { casino, min_bet, max_bet, max_winnings });
+    g.roulette_requests.push(crate::roulette::RouletteRequest { casino, min_bet, max_bet, max_winnings, table: ctx.self_ref });
     none()
 }
 
@@ -491,7 +582,7 @@ pub fn show_roulette_menu(g: &mut Game, _ctx: &Ctx, a: &Args) -> Result<Value, S
 /// the casino's chips and is not banned there) [documented: GECK wiki
 /// ShowSlotMachineMenuParams; docs/spec-notes/slots.md §1]. Left out, the bets are 1 to 75
 /// [hypothesis: The Tops' machines'].
-pub fn show_slot_machine_menu(g: &mut Game, _ctx: &Ctx, a: &Args) -> Result<Value, String> {
+pub fn show_slot_machine_menu(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
     let casino = a.form(0)?;
     if !g.data.casinos.contains_key(&casino) {
         return Err(format!("{casino} is not a casino"));
@@ -500,7 +591,7 @@ pub fn show_slot_machine_menu(g: &mut Game, _ctx: &Ctx, a: &Args) -> Result<Valu
     let max_bet = (a.num_or(2, 75.0).max(0.0) as u32).max(min_bet);
     let max_bet = if g.tweaks.no_max_casino_bet { NO_BET_LIMIT } else { max_bet };
     let max_winnings = a.num_or(3, 0.0).max(0.0) as u32;
-    g.slots_requests.push(crate::slots::SlotsRequest { casino, min_bet, max_bet, max_winnings });
+    g.slots_requests.push(crate::slots::SlotsRequest { casino, min_bet, max_bet, max_winnings, machine: ctx.self_ref });
     none()
 }
 
@@ -560,13 +651,16 @@ pub fn apply_image_space_modifier(g: &mut Game, _ctx: &Ctx, a: &Args) -> Result<
         return Err(format!("{m} is not an image space modifier"));
     }
     g.apply_image_modifier(m);
+    g.script_image_modifiers.insert(m);
     none()
 }
 
 /// `RemoveImageSpaceModifier modifier`: the modifier leaves the screen [documented: GECK
 /// wiki RemoveImageSpaceModifier, owner export]; nothing happens when it is not on it.
 pub fn remove_image_space_modifier(g: &mut Game, _ctx: &Ctx, a: &Args) -> Result<Value, String> {
-    g.remove_image_modifier(a.form(0)?);
+    let m = a.form(0)?;
+    g.remove_image_modifier(m);
+    g.script_image_modifiers.remove(&m);
     none()
 }
 
@@ -703,12 +797,29 @@ pub struct TextureSwaps {
 }
 
 impl TextureSwaps {
-    /// Draw `texture` on `on`'s shape `shape` (the last call per shape kept).
+    /// Draw `texture` on `on`'s shape `shape` (the last call per shape kept). A call that
+    /// repeats the swap in place changes nothing, so `generation` stays: scripts that swap
+    /// every frame (an ability's ScriptEffectUpdate, Securitrons On Alert's faces) do not
+    /// make the engine redo its swaps each frame.
     pub(crate) fn swap(&mut self, on: fnv_sim::FormId, shape: String, texture: String) {
         let swaps = self.by_ref.entry(on).or_default();
+        if swaps.iter().any(|(s, t)| *s == shape && *t == texture) {
+            return;
+        }
         swaps.retain(|(s, _)| *s != shape);
         swaps.push((shape, texture));
         self.generation += 1;
+    }
+
+    /// A co-op guest: draw the host's swap of `on`'s `shape` (names as
+    /// [`texture_swap_names`] gives them) when this game does not have it yet. Whether it
+    /// was new.
+    pub fn follow_host(&mut self, on: fnv_sim::FormId, shape: String, texture: String) -> bool {
+        if self.by_ref.get(&on).is_some_and(|l| l.iter().any(|(s, t)| *s == shape && *t == texture)) {
+            return false;
+        }
+        self.swap(on, shape, texture);
+        true
     }
 
     /// Show `texture` (a path as [`texture_swap_names`] gives it) on the Securitron
@@ -801,6 +912,9 @@ pub struct ScriptLooks {
     /// (`refs::disable`); saved (`GameSnapshot::fading_out`), so a save during the hold
     /// still disables.
     pub fading_out: std::collections::BTreeMap<fnv_sim::FormId, f64>,
+    /// Neutral hologram colours held back under a threat colour ([`ScriptLooks::play`]):
+    /// each comes back when the threat colour above it ends by its time (#3017).
+    pub hologram_fallbacks: Vec<HologramFallback>,
     /// References whose fade-out hold ended and that are now disabled, for the engine to
     /// take (their collision and enable children follow).
     pub disabled_after_fade: Vec<fnv_sim::FormId>,
@@ -826,24 +940,143 @@ pub struct FadeMove {
 impl ScriptLooks {
     /// The engine has ended a play (its time is up).
     pub fn end(&mut self, serial: u64) {
-        self.shaders.retain(|p| p.serial != serial);
+        let ended = self.shaders.iter().position(|p| p.serial == serial).map(|i| self.shaders.remove(i));
+        // A threat colour whose time is up gives the neutral colour held under it back
+        // (a play already stopped by a script is no longer listed: nothing comes back).
+        if let Some(p) = ended {
+            if let Some(i) = self.hologram_fallbacks.iter().position(|f| f.on == p.on && f.under == p.shader) {
+                let f = self.hologram_fallbacks.remove(i);
+                self.next_serial += 1;
+                self.shaders.push(ShaderPlay { on: f.on, shader: f.neutral, duration: None, serial: self.next_serial });
+            }
+        }
         self.generation += 1;
     }
+
+    /// A script's `StopMagicShaderVisuals` of `shader` on `on`: also a neutral colour held
+    /// back under a threat colour is let go.
+    pub fn stop(&mut self, on: fnv_sim::FormId, shader: fnv_sim::FormId) {
+        self.shaders.retain(|p| !(p.on == on && p.shader == shader));
+        self.hologram_fallbacks.retain(|f| !(f.on == on && f.neutral == shader));
+        self.generation += 1;
+    }
+
+    /// Every shader scripts play on `on` stops, the neutral colours held back under a
+    /// threat colour too: a dead actor brought back by ResurrectActor (#6104). Whether any
+    /// was playing.
+    pub fn stop_all(&mut self, on: fnv_sim::FormId) -> bool {
+        let before = self.shaders.len() + self.hologram_fallbacks.len();
+        self.shaders.retain(|p| p.on != on);
+        self.hologram_fallbacks.retain(|f| f.on != on);
+        let stopped = self.shaders.len() + self.hologram_fallbacks.len() != before;
+        if stopped {
+            self.generation += 1;
+        }
+        stopped
+    }
+
+    /// Hold `neutral` back on `on` under the threat colour `under` (one per set).
+    fn hold_back(&mut self, on: fnv_sim::FormId, set: u8, neutral: fnv_sim::FormId, under: fnv_sim::FormId) {
+        self.hologram_fallbacks.retain(|f| !(f.on == on && f.set == set));
+        self.hologram_fallbacks.push(HologramFallback { on, set, neutral, under });
+    }
+
+    /// A script's `PlayMagicShaderVisuals` of `shader` on `on`: repeated non-hologram
+    /// plays stack distinct instances in start order [observed:
+    /// `w6d12_13_play_stop_magic_shader_has_and_playing_list`]. A hologram colour
+    /// (`colour`, [`hologram_colour`]) deduplicates and follows the
+    /// colour rule [hypothesis: #3017, effect-shaders.md §9]:
+    /// - a threat colour ends the other colours of its set playing on the reference; a
+    ///   neutral colour it ends is held back under it, and comes back when the threat
+    ///   colour ends by its time ([`ScriptLooks::end`]), unless a script stops it first;
+    /// - the neutral colour is not played while another colour of its set plays there
+    ///   (a code holder reaches it only after stopping the threat colour, so a neutral
+    ///   play over a threat colour is the hologram ability's replay); it is held back
+    ///   under that colour instead.
+    ///
+    /// Whether it was played.
+    pub fn play(&mut self, on: fnv_sim::FormId, shader: fnv_sim::FormId, duration: Option<f64>, colour: impl Fn(fnv_sim::FormId) -> Option<HologramColour>) -> bool {
+        if let Some(c) = colour(shader) {
+            let same_set = |p: &ShaderPlay| p.on == on && p.shader != shader && colour(p.shader).is_some_and(|o| o.set == c.set);
+            if c.neutral {
+                if let Some(threat) = self.shaders.iter().find(|p| same_set(p)).map(|p| p.shader) {
+                    self.hold_back(on, c.set, shader, threat);
+                    return false;
+                }
+                self.hologram_fallbacks.retain(|f| !(f.on == on && f.set == c.set));
+            } else {
+                let neutral = self.shaders.iter().find(|p| same_set(p) && colour(p.shader).is_some_and(|o| o.neutral)).map(|p| p.shader);
+                let held = self.hologram_fallbacks.iter().find(|f| f.on == on && f.set == c.set).map(|f| f.neutral);
+                if let Some(n) = neutral.or(held) {
+                    self.hold_back(on, c.set, n, shader);
+                }
+            }
+            self.shaders.retain(|p| !same_set(p));
+            self.shaders.retain(|p| !(p.on == on && p.shader == shader));
+        }
+        self.next_serial += 1;
+        self.shaders.push(ShaderPlay { on, shader, duration, serial: self.next_serial });
+        self.generation += 1;
+        true
+    }
+}
+
+#[cfg(test)]
+#[path = "w6d12_shader_stacking_tests.rs"]
+mod w6d12_shader_stacking_tests;
+
+/// A neutral hologram colour held back on a reference under a threat colour.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HologramFallback {
+    pub on: fnv_sim::FormId,
+    pub set: u8,
+    pub neutral: fnv_sim::FormId,
+    /// The threat colour it waits under.
+    pub under: fnv_sim::FormId,
+}
+
+/// A hologram colour: which set (index in [`HOLOGRAM_COLOURS`]) and whether it is the
+/// set's neutral colour.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HologramColour {
+    pub set: u8,
+    pub neutral: bool,
+}
+
+/// The hologram colours, by the plugin that defines them and their FormIDs in it: Dead
+/// Money's `NVDLC01HologramNeutral`, `…Attention`, `…Aggressive` and Old World Blues'
+/// `NVDLC03HologramNeutral`, `…Attention`, `…Aggressive` [observed: the maintainer's
+/// decode in #3017 and the main session's EFSH listing of 2026-11-21]. Named by identity
+/// rather than by their flags so a mod's membrane with the same flags is left alone, and
+/// both a script's queries (HasEffectShader) and the drawing see the same plays [design].
+pub const HOLOGRAM_COLOURS: [(&str, [u32; 3]); 2] = [
+    ("DeadMoney.esm", [0x001118, 0x00307D, 0x00307C]),
+    ("OldWorldBlues.esm", [0x012080, 0x012081, 0x012082]),
+];
+
+/// The hologram colour `shader` is, if it is one: its set from [`HOLOGRAM_COLOURS`] (the
+/// plugin its load-order index names and its FormID in that plugin), neutral when its
+/// editor ID ends in "Neutral" [observed: the six records' editor IDs].
+pub fn hologram_colour(load_order: &[String], edid: Option<&str>, shader: fnv_sim::FormId) -> Option<HologramColour> {
+    let plugin = load_order.get((shader.0 >> 24) as usize)?;
+    let local = shader.0 & 0x00FF_FFFF;
+    let set = HOLOGRAM_COLOURS.iter().position(|(p, ids)| p.eq_ignore_ascii_case(plugin) && ids.contains(&local))?;
+    let neutral = edid.is_some_and(|e| e.to_ascii_lowercase().ends_with("neutral"));
+    Some(HologramColour { set: set as u8, neutral })
 }
 
 /// `ref.PlayMagicShaderVisuals shader [duration]`: play an effect shader on the calling
 /// reference (the player without one) for the duration, or until stopped [documented:
-/// GECK wiki PlayMagicShaderVisuals]. The same shader played again on the same reference
-/// starts over [hypothesis].
+/// GECK wiki PlayMagicShaderVisuals]. Repeated non-hologram plays on the same reference
+/// stack distinct instances [observed:
+/// `w6d12_13_play_stop_magic_shader_has_and_playing_list`]; hologram colours deduplicate
+/// and follow [`ScriptLooks::play`]'s rule [design].
 pub fn play_magic_shader_visuals(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
     let on = ctx.subject_or_player();
     let shader = a.form(0)?;
     let duration = a.num(1).ok().filter(|d| *d > 0.0);
-    let looks = &mut g.script_looks;
-    looks.shaders.retain(|p| !(p.on == on && p.shader == shader));
-    looks.next_serial += 1;
-    looks.shaders.push(ShaderPlay { on, shader, duration, serial: looks.next_serial });
-    looks.generation += 1;
+    let data = g.data;
+    g.script_looks.play(on, shader, duration, |s| hologram_colour(&data.load_order, data.edid_of.get(&s).map(String::as_str), s));
     none()
 }
 
@@ -852,9 +1085,7 @@ pub fn play_magic_shader_visuals(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Va
 pub fn stop_magic_shader_visuals(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
     let on = ctx.subject_or_player();
     let shader = a.form(0)?;
-    let looks = &mut g.script_looks;
-    looks.shaders.retain(|p| !(p.on == on && p.shader == shader));
-    looks.generation += 1;
+    g.script_looks.stop(on, shader);
     none()
 }
 
@@ -879,6 +1110,9 @@ pub fn set_actor_alpha(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, Strin
 pub fn reset_3d_state(g: &mut Game, ctx: &Ctx, _: &Args) -> Result<Value, String> {
     let on = ctx.subject()?;
     g.anims.reset(on);
+    if let Some(out) = g.coop_effects.as_mut().filter(|o| o.len() < crate::sound::MAX_PENDING) {
+        out.push(crate::sound::CoopEffect::AnimReset(on));
+    }
     none()
 }
 
@@ -995,8 +1229,189 @@ fn general_form(v: f64, precision: usize, upper: bool) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{format_message, message_vars, Args, MAX_MESSAGE_FIELD};
+    use super::{format_message, hologram_colour, message_vars, Args, HologramColour, ScriptLooks, TextureSwaps, MAX_MESSAGE_FIELD};
     use fnv_script::vm::{ArgValue, Value};
+    use fnv_sim::FormId;
+
+    /// A SwapTexture repeated every frame (Securitrons On Alert's face abilities) keeps
+    /// `generation`, so the engine does not redo its swaps; a new texture or shape counts.
+    #[test]
+    fn a_repeated_texture_swap_is_not_a_new_one() {
+        let mut swaps = TextureSwaps::default();
+        let on = FormId(0x0010_73E8);
+        swaps.swap(on, "screen01:0".into(), r"textures\creatures\securitron\victor_neutral.dds".into());
+        assert_eq!(swaps.generation, 1);
+        swaps.swap(on, "screen01:0".into(), r"textures\creatures\securitron\victor_neutral.dds".into());
+        assert_eq!(swaps.generation, 1, "the same swap again");
+        swaps.swap(on, "victora".into(), r"textures\creatures\securitron\victor_neutral_talking.dds".into());
+        assert_eq!(swaps.generation, 2, "another shape");
+        swaps.swap(on, "screen01:0".into(), r"textures\creatures\securitron\victor_angry.dds".into());
+        assert_eq!(swaps.generation, 3, "another texture");
+        assert_eq!(swaps.by_ref[&on].len(), 2, "one swap per shape");
+    }
+
+    /// #3017: Dead Money loaded second (index 01): its three hologram colours, and the
+    /// shaders the scripts play on one hologram.
+    const NEUTRAL: FormId = FormId(0x0100_1118);
+    const ATTENTION: FormId = FormId(0x0100_307D);
+    const AGGRESSIVE: FormId = FormId(0x0100_307C);
+    const FIRE: FormId = FormId(0x0005_F9B6);
+    const HOLO: FormId = FormId(0x0100_9000);
+
+    fn colour(s: FormId) -> Option<HologramColour> {
+        let order = ["FalloutNV.esm".to_string(), "DeadMoney.esm".into()];
+        let edid = match s {
+            NEUTRAL => Some("NVDLC01HologramNeutral"),
+            ATTENTION => Some("NVDLC01HologramAttention"),
+            AGGRESSIVE => Some("NVDLC01HologramAggressive"),
+            _ => None,
+        };
+        hologram_colour(&order, edid, s)
+    }
+
+    fn playing(l: &ScriptLooks) -> Vec<FormId> {
+        l.shaders.iter().filter(|p| p.on == HOLO).map(|p| p.shader).collect()
+    }
+
+    fn stop(l: &mut ScriptLooks, shader: FormId) {
+        l.stop(HOLO, shader);
+    }
+
+    fn serial_of(l: &ScriptLooks, shader: FormId) -> u64 {
+        l.shaders.iter().find(|p| p.on == HOLO && p.shader == shader).unwrap().serial
+    }
+
+    #[test]
+    fn hologram_colours_by_plugin_and_id() {
+        assert_eq!(colour(NEUTRAL), Some(HologramColour { set: 0, neutral: true }));
+        assert_eq!(colour(AGGRESSIVE), Some(HologramColour { set: 0, neutral: false }));
+        assert_eq!(colour(FIRE), None);
+        // The same FormID in another plugin is not one.
+        let order = ["FalloutNV.esm".to_string(), "SomeMod.esp".into()];
+        assert_eq!(hologram_colour(&order, Some("NVDLC01HologramNeutral"), NEUTRAL), None);
+        let owb = ["FalloutNV.esm".to_string(), "DeadMoney.esm".into(), "OldWorldBlues.esm".into()];
+        assert_eq!(hologram_colour(&owb, Some("NVDLC03HologramNeutral"), FormId(0x0201_2080)), Some(HologramColour { set: 1, neutral: true }));
+    }
+
+    /// #3017, the hologram ability after a load in combat: Neutral, Neutral and Aggressive in
+    /// one update leave Aggressive; a fire on the same hologram stays.
+    #[test]
+    fn the_abilitys_neutral_neutral_aggressive_leaves_aggressive() {
+        let mut l = ScriptLooks::default();
+        assert!(l.play(HOLO, NEUTRAL, None, colour));
+        assert!(l.play(HOLO, FIRE, None, colour));
+        assert!(l.play(HOLO, NEUTRAL, None, colour));
+        assert!(l.play(HOLO, AGGRESSIVE, None, colour));
+        assert_eq!(playing(&l), vec![FIRE, AGGRESSIVE]);
+    }
+
+    /// #3017: after a load the code holder restores Attention; the ability's Neutral replay
+    /// out of combat must not turn the alerted hologram blue.
+    #[test]
+    fn a_neutral_play_leaves_an_active_threat_colour() {
+        let mut l = ScriptLooks::default();
+        assert!(l.play(HOLO, ATTENTION, None, colour));
+        let generation = l.generation;
+        assert!(!l.play(HOLO, NEUTRAL, None, colour));
+        assert_eq!(playing(&l), vec![ATTENTION]);
+        assert_eq!(l.generation, generation, "nothing changed");
+        // The ability's start before the code holder's OnLoad: Attention takes over.
+        let mut l = ScriptLooks::default();
+        l.play(HOLO, NEUTRAL, None, colour);
+        l.play(HOLO, ATTENTION, None, colour);
+        assert_eq!(playing(&l), vec![ATTENTION]);
+    }
+
+    /// #3017: a timed threat colour over the always-on blue: the blue (and its replay
+    /// during the timer) is held back and comes back when the threat colour's time is up.
+    #[test]
+    fn neutral_comes_back_when_a_timed_threat_colour_expires() {
+        let mut l = ScriptLooks::default();
+        l.play(HOLO, NEUTRAL, None, colour);
+        l.play(HOLO, AGGRESSIVE, Some(5.0), colour);
+        assert_eq!(playing(&l), vec![AGGRESSIVE]);
+        assert!(!l.play(HOLO, NEUTRAL, None, colour), "the replay during the timer is held back");
+        let red = serial_of(&l, AGGRESSIVE);
+        l.end(red);
+        assert_eq!(playing(&l), vec![NEUTRAL], "blue again when red's time is up");
+        assert!(l.hologram_fallbacks.is_empty());
+        // Attention then Aggressive over it, the second timed: blue still waits under it.
+        l.play(HOLO, ATTENTION, None, colour);
+        l.play(HOLO, AGGRESSIVE, Some(3.0), colour);
+        let red = serial_of(&l, AGGRESSIVE);
+        l.end(red);
+        assert_eq!(playing(&l), vec![NEUTRAL]);
+    }
+
+    /// #3017: stopped by a script, the blue does not come back; a threat colour stopped by a
+    /// script (the code holder's step) brings nothing back by itself.
+    #[test]
+    fn a_stopped_neutral_or_threat_brings_nothing_back() {
+        let mut l = ScriptLooks::default();
+        l.play(HOLO, NEUTRAL, None, colour);
+        l.play(HOLO, AGGRESSIVE, Some(5.0), colour);
+        stop(&mut l, NEUTRAL);
+        let red = serial_of(&l, AGGRESSIVE);
+        l.end(red);
+        assert!(playing(&l).is_empty(), "stopped blue stays stopped");
+        let mut l = ScriptLooks::default();
+        l.play(HOLO, NEUTRAL, None, colour);
+        l.play(HOLO, ATTENTION, None, colour);
+        let yellow = serial_of(&l, ATTENTION);
+        stop(&mut l, ATTENTION);
+        l.end(yellow);
+        assert!(playing(&l).is_empty(), "the engine's end of a stopped play changes nothing");
+    }
+
+    /// #3017: Old World Blues' hologram colours follow the same rule in their own set.
+    #[test]
+    fn old_world_blues_colours_follow_the_rule() {
+        let order = ["FalloutNV.esm".to_string(), "DeadMoney.esm".into(), "OldWorldBlues.esm".into()];
+        let (n, a) = (FormId(0x0201_2080), FormId(0x0201_2082));
+        let owb = |s: FormId| {
+            let edid = match s.0 {
+                0x0201_2080 => Some("NVDLC03HologramNeutral"),
+                0x0201_2082 => Some("NVDLC03HologramAggressive"),
+                0x0100_1118 => Some("NVDLC01HologramNeutral"),
+                _ => None,
+            };
+            hologram_colour(&order, edid, s)
+        };
+        let mut l = ScriptLooks::default();
+        l.play(HOLO, n, None, owb);
+        l.play(HOLO, a, Some(2.0), owb);
+        assert!(!l.play(HOLO, n, None, owb));
+        // A Dead Money colour is another set: it neither ends nor waits under them.
+        assert!(l.play(HOLO, NEUTRAL, None, owb));
+        assert_eq!(playing(&l), vec![a, NEUTRAL]);
+        let red = serial_of(&l, a);
+        l.end(red);
+        assert_eq!(playing(&l), vec![NEUTRAL, n]);
+    }
+
+    /// #3017: a code holder's step down, Stop Attention then Play Neutral, shows Neutral; its
+    /// step up, Stop Neutral then Play Attention, shows Attention.
+    #[test]
+    fn a_code_holders_steps_change_the_colour() {
+        let mut l = ScriptLooks::default();
+        l.play(HOLO, NEUTRAL, None, colour);
+        stop(&mut l, NEUTRAL);
+        l.play(HOLO, ATTENTION, None, colour);
+        assert_eq!(playing(&l), vec![ATTENTION]);
+        stop(&mut l, ATTENTION);
+        l.play(HOLO, AGGRESSIVE, None, colour);
+        assert_eq!(playing(&l), vec![AGGRESSIVE]);
+        stop(&mut l, AGGRESSIVE);
+        l.play(HOLO, ATTENTION, None, colour);
+        stop(&mut l, ATTENTION);
+        assert!(l.play(HOLO, NEUTRAL, None, colour));
+        assert_eq!(playing(&l), vec![NEUTRAL]);
+        // Another hologram's colours are its own.
+        let other = FormId(0x0100_9001);
+        l.play(other, AGGRESSIVE, None, colour);
+        assert_eq!(playing(&l), vec![NEUTRAL]);
+        assert_eq!(l.shaders.len(), 2);
+    }
 
     #[test]
     fn huge_widths_and_precisions_are_cut() {

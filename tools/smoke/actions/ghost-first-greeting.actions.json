@@ -1,0 +1,9 @@
+{
+  "format": "fnv.dialogue.actions/1",
+  "title": "Ranger Ghost's first greeting at the Mojave Outpost from the new-game state: 0x0015E605 says \"You a Courier?\" as its second response, and its follow-up 0x0015E608, which repeats it, starts silently and offers her choices (#5120)",
+  "new_game": true,
+  "actions": [
+    {"op": "talk", "actor": "vMORangerGhostREF"},
+    {"op": "wait_talk"}
+  ]
+}

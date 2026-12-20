@@ -283,8 +283,9 @@ fn finish(mut probe: ResMut<Probe>, mut script: Option<ResMut<ScriptState>>, mut
 fn cancel(mut probe: ResMut<Probe>, mut script: Option<ResMut<ScriptState>>, mut sim: ResMut<SimState>) {
     if probe.backup.is_some() { probe.fail("active diagnostic interrupted by state teardown"); cleanup(&mut probe, script.as_deref_mut(), &mut sim); }
 }
-fn teardown(mut probe: ResMut<Probe>, mut travel: MessageReader<crate::Travel>, mut script: Option<ResMut<ScriptState>>, mut sim: ResMut<SimState>) {
-    if travel.read().next().is_some() && probe.backup.is_some() { probe.fail("active diagnostic interrupted by travel"); cleanup(&mut probe, script.as_deref_mut(), &mut sim); }
+fn teardown(mut probe: ResMut<Probe>, (mut travel, mut swaps): (MessageReader<crate::Travel>, MessageReader<crate::seamless::PlaceSwap>), mut script: Option<ResMut<ScriptState>>, mut sim: ResMut<SimState>) {
+    let moved = travel.read().count() + swaps.read().count() > 0;
+    if moved && probe.backup.is_some() { probe.fail("active diagnostic interrupted by travel"); cleanup(&mut probe, script.as_deref_mut(), &mut sim); }
 }
 
 #[cfg(test)]

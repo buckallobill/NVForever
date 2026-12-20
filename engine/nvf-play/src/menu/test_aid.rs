@@ -6,7 +6,7 @@
 //! `NVF_PLAY_TEST_DELAY` seconds (default 6), one step per second, it opens the
 //! container and logs both columns, takes all (which closes the menu, as in the game),
 //! logs, opens the container again, stores one unit of the player's selected (first) row
-//! back, logs, closes, opens the inventory, equips (or unequips)
+//! back (`NVF_PLAY_TEST_MENU_CLICK=1`: with a click on the row, as the mouse does), logs, closes, opens the inventory, equips (or unequips)
 //! the first weapon or armour, logs, drops one unit of it, logs, and closes. With
 //! `NVF_PLAY_TEST_SHOT=<path.png>` it saves screenshots of the container menu (`<path>`)
 //! and of the inventory (`<path stem>-inventory.png`).
@@ -32,6 +32,8 @@
 //! steps wait for the next barter menu a script opens (a dialogue choice's
 //! `ShowBarterMenu`, e.g. with `NVF_PLAY_TEST_TALK`). `NVF_PLAY_TEST_BARTER_DELAY`, when
 //! set, is the barter check's delay instead, so it can run beside the container check.
+//! `NVF_PLAY_TEST_BARTER_BUY=<item FormID, hex>` puts up the merchant's row of that item
+//! instead of its first (a merchant's owned loose item, #5913).
 
 use super::model::{Command, MenuModel, Mode, Side};
 use super::{ActiveMenu, MenuInput, OpenBarter, OpenInventory, OpenNearestContainer};
@@ -54,6 +56,9 @@ pub(super) struct Script {
     retries: u32,
     /// The container the menu showed, to open again after Take All closed it.
     opened: Option<FormId>,
+    /// `NVF_PLAY_TEST_MENU_CLICK=1`: the row is stored back with a click on it (`Select`
+    /// on the selected row, as the mouse does) instead of the activate key (#6940).
+    click: bool,
 }
 
 /// The barter check (`NVF_PLAY_TEST_BARTER`).
@@ -66,6 +71,8 @@ pub(super) struct BarterScript {
     delay: f32,
     step: usize,
     next_at: Option<f32>,
+    /// The merchant's row to buy (`NVF_PLAY_TEST_BARTER_BUY`); `None`: its first.
+    buy: Option<FormId>,
 }
 
 fn setup_barter(app: &mut App) {
@@ -82,7 +89,14 @@ fn setup_barter(app: &mut App) {
     // Its own delay, so that it can run beside the container check.
     let delay = ["NVF_PLAY_TEST_BARTER_DELAY", "NVF_PLAY_TEST_DELAY"].iter().find_map(|k| std::env::var(k).ok().and_then(|d| d.parse().ok())).unwrap_or(6.0);
     let shot = std::env::var_os("NVF_PLAY_TEST_SHOT").map(PathBuf::from);
-    app.insert_resource(BarterScript { merchant, discount, shot, delay, step: 0, next_at: None });
+    let buy = std::env::var("NVF_PLAY_TEST_BARTER_BUY").ok().and_then(|b| match b.trim().parse::<FormId>() {
+        Ok(f) => Some(f),
+        Err(_) => {
+            warn!("NVF_PLAY_TEST_BARTER_BUY: expected an item FormID, got {b:?}");
+            None
+        }
+    });
+    app.insert_resource(BarterScript { merchant, discount, shot, delay, step: 0, next_at: None, buy });
 }
 
 fn shot_named(p: &std::path::Path, suffix: &str) -> PathBuf {
@@ -119,7 +133,7 @@ pub(super) fn run_barter(
         0 => match s.merchant {
             Some(merchant) => {
                 info!("test aid: barter with {merchant} (discount {})", s.discount);
-                open.write(OpenBarter { merchant: merchant.0, discount: s.discount });
+                open.write(OpenBarter { merchant: merchant.0, discount: s.discount, opened_in_game: false });
             }
             None if m.is_some_and(|m| matches!(m.mode, Mode::Barter(_))) => {
                 info!("test aid: a script opened the barter menu");
@@ -145,8 +159,9 @@ pub(super) fn run_barter(
         }
         3 => {
             log_trade("player's first row put up", m);
-            // The merchant's own first row (the row put up is listed above it).
-            let own = m.and_then(|m| m.list(Side::Container).rows.iter().position(|r| !r.bartered)).unwrap_or(0);
+            // The merchant's own first row (the row put up is listed above it), or its row of
+            // the item asked for.
+            let own = m.and_then(|m| m.list(Side::Container).rows.iter().position(|r| !r.bartered && s.buy.is_none_or(|b| r.item == b))).unwrap_or(0);
             send(Command::Hover(Side::Container, own));
             send(Command::One);
             send(Command::Amount(1));
@@ -189,7 +204,8 @@ pub(super) fn setup(app: &mut App) {
     };
     let delay = std::env::var("NVF_PLAY_TEST_DELAY").ok().and_then(|d| d.parse().ok()).unwrap_or(6.0);
     let shot = std::env::var_os("NVF_PLAY_TEST_SHOT").map(PathBuf::from);
-    app.insert_resource(Script { container, shot, delay, step: 0, next_at: None, retries: 0, opened: None });
+    let click = std::env::var("NVF_PLAY_TEST_MENU_CLICK").is_ok_and(|v| v.trim() == "1");
+    app.insert_resource(Script { container, shot, delay, step: 0, next_at: None, retries: 0, opened: None, click });
 }
 
 /// One scheduled drop (`NVF_PLAY_TEST_DROP`).
@@ -302,7 +318,7 @@ pub(super) fn run_drops(
                         // the item's tab and look again.
                         None if stage == 1 && pip.is_some() => {
                             let kind = sim.forms.sig(job.item).and_then(|s| ItemKind::from_sig(&s));
-                            if let (Some(mut p), Some(tab)) = (pip, crate::pipboy::items::TABS.iter().position(|c| c.holds_item(kind, sim.forms.item(job.item)))) {
+                            if let (Some(mut p), Some(tab)) = (pip, crate::pipboy::items::TABS.iter().position(|c| c.holds_item(kind, sim.forms.item(job.item).as_deref()))) {
                                 p.tabs[crate::pipboy::Page::Items.index()] = tab;
                             }
                             d.current = Some((job, 3, now + 0.3));
@@ -445,7 +461,11 @@ pub(super) fn run(
         }
         4 => {
             send(Command::Focus(Side::Player));
-            send(Command::One);
+            // A click on the selected row acts on it as the key does (`MenuModel::apply`).
+            match m.filter(|_| s.click) {
+                Some(m) => send(Command::Select(Side::Player, m.selected[Side::Player as usize])),
+                None => send(Command::One),
+            }
             send(Command::Amount(1));
             send(Command::AmountOk);
         }

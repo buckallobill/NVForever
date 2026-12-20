@@ -6,11 +6,12 @@
 //! GetEffectFlag, GetCellFlag, GetCellWaterForm, GetWaterFormEffect, GetWeaponItemMod…).
 
 use crate::game::{Game, RunCtx};
-use crate::nvse::{field_number, F32, U8};
+use crate::nvse::{field_number, F32};
 use fnv_script::vm::XVal;
 use fnv_sim::FormId;
 use serde_json::Value as Json;
 use std::collections::HashMap;
+
 
 /// What this batch keeps for the session (nothing is saved [hypothesis]; the
 /// SetExcludedCombatActions page says its effect "is reset upon loading a game"
@@ -139,6 +140,10 @@ const WATER_TRAITS: [&str; 49] = [
 /// documented: SetEmbeddedWeaponAV's example, BrainCondition].
 const PERCEPTION_CONDITION: u16 = 25;
 
+#[cfg(test)]
+#[path = "w6d12_addiction_effect_tests.rs"]
+mod w6d12_addiction_effect_tests;
+
 impl Game<'_> {
     /// A base actor's actor effects (SPLO), the record's last first [observed: jip8,
     /// the Super Mutant's two in reverse record order], AddBaseEffectListEffect's and
@@ -149,12 +154,165 @@ impl Game<'_> {
         }
         let mut v: Vec<FormId> = self.data.record_all(base, "SPLO").into_iter().filter_map(|v| json_form(Some(v))).collect();
         v.reverse();
+        let src = self.data.base_template_source(base, |d| d.template_spells);
+        for s in self.added_base_spells(Some(base), Some(src)) {
+            if !v.contains(&s) {
+                v.push(s);
+            }
+        }
         v
     }
 
-    /// A base effect's flags (MGEF DATA), SetBaseEffectFlag's change first.
+    /// A base effect's flags (MGEF DATA), SetBaseEffectFlag's change first; follows
+    /// `TempCloneForm` clones while keeping post-clone edits on the original isolated.
     pub fn base_effect_flags(&self, mgef: FormId) -> u32 {
-        self.other.jip8.base_effect_flags.get(&mgef).copied().unwrap_or_else(|| self.data.magic_effects.get(&mgef).map_or(0, |m| m.flags))
+        if let Some(&f) = self.other.jip8.base_effect_flags.get(&mgef) {
+            return f;
+        }
+        let base = self.unclone(mgef);
+        self.data.magic_effects.get(&base).map_or(0, |m| m.flags)
+    }
+
+    /// A script-type base effect's associated script (MGEF DATA), SetBaseEffectScript's
+    /// change first; `None` for non-script base effects or non-MGEF forms.
+    pub fn base_effect_script(&self, mgef: FormId) -> Option<FormId> {
+        let base = self.unclone(mgef);
+        let def = self.data.magic_effects.get(&base)?;
+        if def.archetype != crate::data::ARCHETYPE_SCRIPT {
+            return None;
+        }
+        if let Some(&s) = self.other.jip8.base_effect_scripts.get(&mgef) {
+            return Some(s);
+        }
+        def.script
+    }
+
+    /// Canonical session view of a base effect (MGEF), overlaying live
+    /// `SetBaseEffectFlag` and `SetBaseEffectScript` changes and `TempCloneForm` clones.
+    pub fn magic_effect_def(&self, mgef: FormId) -> Option<crate::data::MagicEffectDef> {
+        let base = self.unclone(mgef);
+        let mut def = self.data.magic_effects.get(&base)?.clone();
+        def.flags = self.base_effect_flags(mgef);
+        def.script = self.base_effect_script(mgef);
+        Some(def)
+    }
+
+    /// Canonical session view of an ingestible (ALCH), overlaying live `ENIT` flags
+    /// (`SetIngestibleFlag`, `SetEffectFlag`), `addiction_chance` (`SetAddictionChance`),
+    /// `withdrawal_effect` (`SetAddictionEffect`), `sound_consume`
+    /// (`SetIngestibleConsumeSound`), `value`, and `ETYP` (`SetEquipType`) changes.
+    pub fn ingestible_def(&self, item: FormId) -> Option<crate::data::IngestibleDef> {
+        let base = self.unclone(item);
+        if self.data.sig(base) != Some(*b"ALCH") {
+            return None;
+        }
+        let mut def = self.data.ingestibles.get(&base).cloned().unwrap_or_else(|| crate::data::IngestibleDef {
+            equip_type: self.data.record_field(base, "ETYP", "").and_then(Json::as_i64).unwrap_or(-1),
+            ..crate::data::IngestibleDef::default()
+        });
+        if let Some(XVal::Num(f)) = self.field_overrides.get(&(item, "ENIT/flags".into())) {
+            def.flags = *f as u8;
+        }
+        if let Some(XVal::Num(c)) = self.field_overrides.get(&(item, "ENIT/addiction_chance".into())) {
+            def.addiction_chance = *c as f32;
+        }
+        if let Some(v) = self.field_overrides.get(&(item, "ENIT/withdrawal_effect".into())) {
+            def.withdrawal = as_ref(Some(v.clone()));
+        }
+        if let Some(v) = self.field_overrides.get(&(item, "ENIT/sound_consume".into())) {
+            def.consume_sound = as_ref(Some(v.clone()));
+        }
+        if let Some(XVal::Num(e)) = self.field_overrides.get(&(item, "ETYP/".into())) {
+            def.equip_type = *e as i64;
+        }
+        if let Some(XVal::Num(v)) = self.field_overrides.get(&(item, "ENIT/value".into())) {
+            def.value = *v as i32;
+        }
+        Some(def)
+    }
+
+    /// An actor effect's SPIT type (0 Actor Effect .. 10 Addiction), following
+    /// `TempCloneForm` clones.
+    pub fn spell_type(&self, spell: FormId) -> Option<i64> {
+        let base = self.unclone(spell);
+        self.data.spell_types.get(&base).copied()
+    }
+
+    /// An actor effect's SPIT flags byte, `SetEffectFlag`'s change first; follows
+    /// `TempCloneForm` clones while keeping post-clone edits on the original isolated.
+    pub fn spell_flags(&self, spell: FormId) -> u8 {
+        let base = self.unclone(spell);
+        if self.data.sig(base) != Some(*b"SPEL") {
+            return 0;
+        }
+        if let Some(XVal::Num(f)) = self.field_overrides.get(&(spell, "SPIT/flags".into())) {
+            return *f as u8;
+        }
+        self.data.spell_flags.get(&base).copied().unwrap_or(0)
+    }
+
+    /// Whether a magic item's area effects ignore line of sight: true for non-spells or
+    /// spells with live SPIT bit 4 ("Area Effect Ignores LOS").
+    pub fn spell_ignores_los(&self, item: FormId) -> bool {
+        self.spell_type(item).is_none() || self.spell_flags(item) & crate::area_effects::SPELL_AREA_IGNORES_LOS != 0
+    }
+
+    /// The effect flags byte of a SPEL (SPIT), ALCH (ENIT) or ENCH (ENIT), live session
+    /// changes first (`SetEffectFlag`, `SetIngestibleFlag`).
+    pub fn effect_flags(&self, form: FormId) -> u8 {
+        let base = self.unclone(form);
+        match self.data.sig(base).as_ref() {
+            Some(b"SPEL") => self.spell_flags(form),
+            Some(b"ALCH") => self.ingestible_def(form).map_or(0, |d| d.flags),
+            Some(b"ENCH") => match self.field_overrides.get(&(form, "ENIT/flags".into())) {
+                Some(XVal::Num(f)) => *f as u8,
+                _ => self.data.record_field(base, "ENIT", "flags").and_then(Json::as_f64).unwrap_or(0.0) as u8,
+            },
+            _ => 0,
+        }
+    }
+
+    /// Snapshot live SPEL, ALCH, MGEF and ENCH traits onto a `TempCloneForm` clone so
+    /// pre-clone edits carry over while post-clone edits on the source remain isolated.
+    pub(crate) fn snapshot_magic_traits(&mut self, source: FormId, clone: FormId) {
+        let base = self.unclone(source);
+        match self.data.sig(base).as_ref() {
+            Some(b"SPEL") => {
+                let flags = self.spell_flags(source);
+                self.field_overrides.insert((clone, "SPIT/flags".into()), XVal::Num(f64::from(flags)));
+            }
+            Some(b"ALCH") => {
+                let def = self.ingestible_def(source).unwrap_or_default();
+                self.field_overrides.insert((clone, "ENIT/flags".into()), XVal::Num(f64::from(def.flags)));
+                self.field_overrides.insert((clone, "ENIT/addiction_chance".into()), XVal::Num(crate::nvse::record_float(f64::from(def.addiction_chance))));
+                self.field_overrides.insert((clone, "ENIT/withdrawal_effect".into()), XVal::Ref(def.withdrawal.map_or(0, |f| f.0)));
+                self.field_overrides.insert((clone, "ENIT/sound_consume".into()), XVal::Ref(def.consume_sound.map_or(0, |f| f.0)));
+                self.field_overrides.insert((clone, "ENIT/value".into()), XVal::Num(f64::from(def.value)));
+                if def.equip_type >= 0 {
+                    self.field_overrides.insert((clone, "ETYP/".into()), XVal::Num(def.equip_type as f64));
+                }
+                let weight = self
+                    .field_overrides
+                    .get(&(source, "DATA/".into()))
+                    .cloned()
+                    .or_else(|| self.data.record_field(base, "DATA", "").and_then(Json::as_f64).map(|x| XVal::Num(crate::nvse::record_float(x))));
+                if let Some(w) = weight {
+                    self.field_overrides.insert((clone, "DATA/".into()), w);
+                }
+            }
+            Some(b"MGEF") => {
+                let flags = self.base_effect_flags(source);
+                self.other.jip8.base_effect_flags.insert(clone, flags);
+                if let Some(script) = self.base_effect_script(source) {
+                    self.other.jip8.base_effect_scripts.insert(clone, script);
+                }
+            }
+            Some(b"ENCH") => {
+                let flags = self.effect_flags(source);
+                self.field_overrides.insert((clone, "ENIT/flags".into()), XVal::Num(f64::from(flags)));
+            }
+            _ => {}
+        }
     }
 
     /// A water's actor effect (XNAM), SetWaterFormEffect's change first.
@@ -225,7 +383,7 @@ impl Game<'_> {
 /// The functions of this file; `None` for any other name.
 pub(crate) fn call(g: &mut Game, _ctx: &RunCtx, name: &str, subject: Option<FormId>, args: &[XVal]) -> Option<Result<XVal, String>> {
     let base = |g: &Game, f: FormId| crate::functions::base_of(g, f).unwrap_or(f);
-    let of_sig = |g: &Game, f: Option<FormId>, sig: &[u8; 4]| f.filter(|&f| g.data.sig(f) == Some(*sig));
+    let of_sig = |g: &Game, f: Option<FormId>, sig: &[u8; 4]| f.filter(|&f| g.data.sig(g.unclone(f)) == Some(*sig));
     let is_actor = |g: &Game, f: FormId| matches!(g.data.sig(f).as_ref(), Some(b"NPC_" | b"CREA"));
     // `[baseActor]` at `k`, else the calling reference's base [documented: the pages'
     // `ref.F` and `F … baseForm` forms].
@@ -273,7 +431,7 @@ pub(crate) fn call(g: &mut Game, _ctx: &RunCtx, name: &str, subject: Option<Form
         "getbasefactionrank" => {
             let (Some(f), Some(a)) = (form(args, 0), actor_at(g, 1)) else { return Some(Ok(XVal::Num(-1.0))) };
             let src = g.data.base_template_source(a, |d| d.template_factions);
-            // SetBaseFactionRank's first (`crate::nvse_jip11`).
+            // SetBaseFactionRank (session) / SetFactionRank (saved) overrides first.
             if let Some(r) = g.base_rank_override(src, f) {
                 return Some(Ok(XVal::Num(f64::from(r))));
             }
@@ -298,14 +456,20 @@ pub(crate) fn call(g: &mut Game, _ctx: &RunCtx, name: &str, subject: Option<Form
         "addbaseeffectlisteffect" | "removebaseeffectlisteffect" => {
             let (Some(e), Some(a)) = (of_sig(g, form(args, 0), b"SPEL"), actor_at(g, 1)) else { return Some(Ok(zero)) };
             let mut list = g.actor_effects(a);
+            let mut xlist = g.generic_list(6, a).unwrap_or_default();
             if name == "addbaseeffectlisteffect" {
                 if !list.contains(&e) {
                     list.insert(0, e);
                 }
+                if !xlist.contains(&e) {
+                    xlist.insert(0, e);
+                }
             } else {
                 list.retain(|&x| x != e);
+                xlist.retain(|&x| x != e);
             }
             g.other.jip8.actor_effects.insert(a, list);
+            g.other.generic.insert((6, a), xlist);
             zero
         }
         // `creature bpd`: CREA PNAM [documented: SetBodyPartData; the field: xEdit CREA].
@@ -351,31 +515,34 @@ pub(crate) fn call(g: &mut Game, _ctx: &RunCtx, name: &str, subject: Option<Form
         // ---- ingestibles and base effects
         // ALCH ENIT: the addiction chance and the addiction (withdrawal) effect
         // [documented: the pages; the fields: xEdit ALCH].
-        "getaddictionchance" => XVal::Num(of_sig(g, form(args, 0), b"ALCH").map_or(0.0, |a| g.num_field8(a, "ENIT", "addiction_chance"))),
+        "getaddictionchance" => XVal::Num(form(args, 0).and_then(|a| g.ingestible_def(a)).map_or(0.0, |d| crate::nvse::record_float(f64::from(d.addiction_chance)))),
         "setaddictionchance" => {
             // Kept as given, 50, 1.5 and -0.5 too [observed: jip8]; an f32 field.
-            if let (Some(a), Some(c)) = (of_sig(g, form(args, 0), b"ALCH"), field_number(num(args, 1, f64::NAN), F32.0, F32.1)) {
+            let alch = form(args, 0).filter(|&a| g.data.sig(g.unclone(a)) == Some(*b"ALCH"));
+            if let (Some(a), Some(c)) = (alch, field_number(num(args, 1, f64::NAN), F32.0, F32.1)) {
                 g.set_field8(a, "ENIT", "addiction_chance", XVal::Num(c));
             }
             zero
         }
-        "getaddictioneffect" => XVal::Ref(of_sig(g, form(args, 0), b"ALCH").and_then(|a| as_ref(crate::nvse::record_value(g, a, "ENIT", "withdrawal_effect"))).map_or(0, |f| f.0)),
+        "getaddictioneffect" => XVal::Ref(form(args, 0).and_then(|a| g.ingestible_def(a)).and_then(|d| d.withdrawal).map_or(0, |f| f.0)),
         "setaddictioneffect" => {
-            // An actor effect; none is ignored [documented: "actorEffect"; observed: jip8,
-            // none leaves Cateye's effect].
-            if let (Some(a), Some(e)) = (of_sig(g, form(args, 0), b"ALCH"), of_sig(g, form(args, 1), b"SPEL")) {
-                g.set_field8(a, "ENIT", "withdrawal_effect", XVal::Ref(e.0));
+            // Explicit null (`0`) / omitted leaves the effect unchanged [observed: jip8],
+            // while a non-null non-SPEL form clears ENIT/withdrawal_effect to 0 [observed:
+            // w6d12_07_addiction_chance_effect_and_consume_sound_edges].
+            if let (Some(a), Some(e)) = (
+                form(args, 0).filter(|&a| g.data.sig(g.unclone(a)) == Some(*b"ALCH")),
+                form(args, 1),
+            ) {
+                let next = if g.data.sig(g.unclone(e)) == Some(*b"SPEL") { e.0 } else { 0 };
+                g.set_field8(a, "ENIT", "withdrawal_effect", XVal::Ref(next));
             }
             zero
         }
         // A script-type (archetype 1) base effect's script [documented: the pages].
-        "getbaseeffectscript" => {
-            let m = form(args, 0).and_then(|f| g.data.magic_effects.get(&f).map(|m| (f, m)));
-            XVal::Ref(m.filter(|(_, m)| m.archetype == 1).and_then(|(f, m)| g.other.jip8.base_effect_scripts.get(&f).copied().or(m.script)).map_or(0, |s| s.0))
-        }
+        "getbaseeffectscript" => XVal::Ref(form(args, 0).and_then(|f| g.base_effect_script(f)).map_or(0, |s| s.0)),
         "setbaseeffectscript" => {
-            let m = form(args, 0).filter(|f| g.data.magic_effects.get(f).is_some_and(|m| m.archetype == 1));
-            if let (Some(m), Some(s)) = (m, of_sig(g, form(args, 1), b"SCPT")) {
+            let m = form(args, 0).filter(|&f| g.data.magic_effects.get(&g.unclone(f)).is_some_and(|m| m.archetype == crate::data::ARCHETYPE_SCRIPT));
+            if let (Some(m), Some(s)) = (m, form(args, 1).filter(|&s| g.data.sig(g.unclone(s)) == Some(*b"SCPT"))) {
                 g.other.jip8.base_effect_scripts.insert(m, s);
             }
             zero
@@ -384,7 +551,7 @@ pub(crate) fn call(g: &mut Game, _ctx: &RunCtx, name: &str, subject: Option<Form
         // [documented: the table; observed: jip8, flag 11 is set].
         "setbaseeffectflag" => {
             let k = num(args, 1, -1.0);
-            let m = form(args, 0).filter(|f| g.data.magic_effects.contains_key(f));
+            let m = form(args, 0).filter(|&f| g.data.magic_effects.contains_key(&g.unclone(f)));
             if let Some(m) = m.filter(|_| k.fract() == 0.0 && (0.0..32.0).contains(&k)) {
                 let flags = g.base_effect_flags(m);
                 let bit = 1u32 << (k as u32);
@@ -399,13 +566,13 @@ pub(crate) fn call(g: &mut Game, _ctx: &RunCtx, name: &str, subject: Option<Form
         "seteffectflag" => {
             let k = num(args, 1, -1.0);
             let Some(f) = form(args, 0) else { return Some(Ok(zero)) };
-            let sub = match g.data.sig(f).as_ref() {
+            let sub = match g.data.sig(g.unclone(f)).as_ref() {
                 Some(b"SPEL") => "SPIT",
                 Some(b"ENCH" | b"ALCH") => "ENIT",
                 _ => return Some(Ok(zero)),
             };
             if (0.0..8.0).contains(&k) && k.fract() == 0.0 {
-                let flags = g.num_field8(f, sub, "flags") as u64;
+                let flags = u64::from(g.effect_flags(f));
                 let bit = 1u64 << (k as u32);
                 let new = if num(args, 2, 0.0) != 0.0 { flags | bit } else { flags & !bit };
                 g.set_field8(f, sub, "flags", XVal::Num(new as f64));
@@ -421,12 +588,17 @@ pub(crate) fn call(g: &mut Game, _ctx: &RunCtx, name: &str, subject: Option<Form
             }
             zero
         }
-        // `weapon slot [mod]`: WMI1-3; left out, none [documented: the page's examples];
-        // only a weapon mod (IMOD) [hypothesis].
+        // `weapon slot [mod]`: WMI1-3; left out, null, or a non-IMOD form clears the slot
+        // to 0 [documented: the page's examples; observed: Fallout: New Vegas 1.4.0.525 +
+        // xNVSE 6.4.9 + JIP LN 57.30, 2026-11-23, GSDocMitchellHouse (0x00103DF9),
+        // 10 official base masters, `jip_20_weapon_item_mod_non_imod`
+        // (`tools/capture/nvse/catalogs/wave4a_extenders.json`):
+        // `PROBE|jip_20_weapon_item_mod_non_imod|m0=0010C858,m1=00000000,eq0=1,eqSt=0,eqM0=0`;
+        // no DLL or source consulted].
         "setweaponitemmod" => {
             let slot = num(args, 1, 0.0);
-            let m = form(args, 2);
-            if let Some(w) = of_sig(g, form(args, 0), b"WEAP").filter(|_| (1.0..=3.0).contains(&slot) && m.is_none_or(|m| g.data.sig(m) == Some(*b"IMOD"))) {
+            if let Some(w) = of_sig(g, form(args, 0), b"WEAP").filter(|_| (1.0..=3.0).contains(&slot)) {
+                let m = form(args, 2).filter(|&m| g.data.sig(g.unclone(m)) == Some(*b"IMOD"));
                 g.set_field8(w, &format!("WMI{}", slot as u8), "", XVal::Ref(m.map_or(0, |m| m.0)));
             }
             zero
@@ -455,11 +627,13 @@ pub(crate) fn call(g: &mut Game, _ctx: &RunCtx, name: &str, subject: Option<Form
             }
             zero
         }
-        // `weapon setMax delay`: DNAM's semi-automatic fire delay min or max.
+        // `weapon setMax delay`: DNAM's semi-automatic fire delay min or max; stores raw
+        // finite floats including negative values without clamping [observed: Fallout: New
+        // Vegas 1.4.0.525 + xNVSE 6.4.9 + JIP LN 57.30, probe jip_22_weapon_semiauto_delay_neg:
+        // 0.000 -> -0.500].
         "setweaponsemiautofiredelay" => {
             let path = if num(args, 1, 0.0) != 0.0 { "semi_automatic_fire_delay_max" } else { "semi_automatic_fire_delay_min" };
-            // Not below 0 [hypothesis: a delay].
-            if let (Some(w), Some(v)) = (of_sig(g, form(args, 0), b"WEAP"), field_number(num(args, 2, f64::NAN), 0.0, F32.1)) {
+            if let (Some(w), Some(v)) = (of_sig(g, form(args, 0), b"WEAP"), field_number(num(args, 2, f64::NAN), F32.0, F32.1)) {
                 g.set_field8(w, "DNAM", path, XVal::Num(v));
             }
             zero
@@ -488,7 +662,18 @@ pub(crate) fn call(g: &mut Game, _ctx: &RunCtx, name: &str, subject: Option<Form
         "weaponhasmodtype" => {
             let t = num(args, 1, 0.0);
             let w = of_sig(g, form(args, 0).map(|f| base(g, f)), b"WEAP");
-            XVal::Num(w.filter(|_| t >= 1.0).and_then(|w| (1..=3u8).find(|k| g.num_field8(w, "DNAM", &format!("effect_mod{k}")) == t.trunc())).map_or(0.0, f64::from))
+            // A slot only counts when its WMI{k} form is populated
+            // [observed: w6d6_27_weapon_has_mod_type_and_item_mod_getters].
+            XVal::Num(
+                w.filter(|_| t >= 1.0)
+                    .and_then(|w| {
+                        (1..=3u8).find(|k| {
+                            as_ref(crate::nvse::record_value(g, w, &format!("WMI{k}"), "")).is_some_and(|m| m.0 != 0)
+                                && g.num_field8(w, "DNAM", &format!("effect_mod{k}")) == t.trunc()
+                        })
+                    })
+                    .map_or(0.0, f64::from),
+            )
         }
         // `ref.F type`: one of the attached mods (the equipped weapon's mod bits 1, 2, 4)
         // has the type [documented].
@@ -527,15 +712,26 @@ pub(crate) fn call(g: &mut Game, _ctx: &RunCtx, name: &str, subject: Option<Form
             XVal::Num(of_sig(g, form(args, 0), b"IDLE").map_or(0.0, |i| g.num_field8(i, "DATA", path)))
         }
         "setidlelooptimes" => {
-            // Each clamped to a u8, the max raised to the min [observed: jip8, 300 2 reads
-            // 255 255].
-            if let Some(i) = of_sig(g, form(args, 0), b"IDLE") {
-                if let Some(v) = field_number(num(args, 1, f64::NAN), U8.0, U8.1) {
-                    g.set_field8(i, "DATA", "loop_min", XVal::Num(v.trunc()));
+            // Negative values wrap modulo 256 as u8 (-1 -> 255), values >= 255 clamp to
+            // 255, and max is raised to min [observed: jip8, 300 2 -> 255 255; observed:
+            // w6d13_37_idle_loop_times_and_anim_path_edges, inv(5,5)|hi(255,255)|neg(255,255)].
+            let to_u8 = |v: f64| -> Option<f64> {
+                if !v.is_finite() {
+                    return None;
                 }
-                if let Some(v) = field_number(num(args, 2, f64::NAN), U8.0, U8.1) {
+                if v < 0.0 {
+                    Some(f64::from((v.trunc() as i64) as u8))
+                } else {
+                    Some(v.min(255.0).trunc())
+                }
+            };
+            if let Some(i) = of_sig(g, form(args, 0), b"IDLE") {
+                if let Some(v) = to_u8(num(args, 1, f64::NAN)) {
+                    g.set_field8(i, "DATA", "loop_min", XVal::Num(v));
+                }
+                if let Some(v) = to_u8(num(args, 2, f64::NAN)) {
                     let min = g.num_field8(i, "DATA", "loop_min");
-                    g.set_field8(i, "DATA", "loop_max", XVal::Num(v.trunc().max(min)));
+                    g.set_field8(i, "DATA", "loop_max", XVal::Num(v.max(min)));
                 }
             }
             zero
@@ -567,21 +763,45 @@ pub(crate) fn call(g: &mut Game, _ctx: &RunCtx, name: &str, subject: Option<Form
             let (sub, b) = if k < 8.0 { ("DATA", k as u32) } else { ("LNAM", k as u32 - 8) };
             let flags = g.num_field8(c, sub, "") as u64;
             let new = if num(args, 2, 0.0) != 0.0 { flags | 1 << b } else { flags & !(1 << b) };
-            g.set_field8(c, sub, "", XVal::Num(new as f64));
-            zero
-        }
-        // `cell water`: XCWT [documented: the page; the field: xEdit CELL].
-        "setcellwaterform" => {
-            if let (Some(c), Some(w)) = (of_sig(g, form(args, 0), b"CELL"), of_sig(g, form(args, 1), b"WATR")) {
-                g.set_field8(c, "XCWT", "", XVal::Ref(w.0));
+            let prev = if k >= 8.0 { g.field_overrides.get(&(c, "LNAM/".into())).cloned() } else { None };
+            let next = XVal::Num(new as f64);
+            g.set_field8(c, sub, "", next);
+            if k >= 8.0 && !matches!(prev, Some(XVal::Num(p)) if p.to_bits() == (new as f64).to_bits()) {
+                g.bump_lighting_revision();
             }
             zero
         }
-        // `water effect`: XNAM, an actor effect [documented: the page].
+        // `cell [water]`: XCWT [documented: the page; the field: xEdit CELL]. Omitted arg
+        // clears to 0; explicit null 0 and non-WATR replacement forms are no-ops
+        // [observed: w6d2_14, w6d2p2_50]; arg-0 CELL target check is [documented] / [hypothesis].
+        "setcellwaterform" => {
+            if let Some(c) = of_sig(g, form(args, 0), b"CELL") {
+                match args.get(1) {
+                    None => g.set_field8(c, "XCWT", "", XVal::Ref(0)),
+                    Some(_) => {
+                        if let Some(w) = of_sig(g, form(args, 1), b"WATR") {
+                            g.set_field8(c, "XCWT", "", XVal::Ref(w.0));
+                        }
+                    }
+                }
+            }
+            zero
+        }
+        // `water [effect]`: XNAM, an actor effect [documented: the page]. Omitted arg
+        // clears to None and explicit null 0 is a no-op [observed: w6d2_14, w6d2p2_50];
+        // arg-0 WATR target check and non-SPEL replacement rejection are [documented] / [hypothesis].
         "setwaterformeffect" => {
-            let e = form(args, 1);
-            if let Some(w) = of_sig(g, form(args, 0), b"WATR").filter(|_| e.is_none_or(|e| g.data.sig(e) == Some(*b"SPEL"))) {
-                g.other.jip8.water_effects.insert(w, e);
+            if let Some(w) = of_sig(g, form(args, 0), b"WATR") {
+                match args.get(1) {
+                    None => {
+                        g.other.jip8.water_effects.insert(w, None);
+                    }
+                    Some(_) => {
+                        if let Some(e) = form(args, 1).filter(|&e| g.data.sig(g.unclone(e)) == Some(*b"SPEL")) {
+                            g.other.jip8.water_effects.insert(w, Some(e));
+                        }
+                    }
+                }
             }
             zero
         }
@@ -607,7 +827,61 @@ pub(crate) fn call(g: &mut Game, _ctx: &RunCtx, name: &str, subject: Option<Form
                 },
             })
         }
+        // `water trait value`: writes ANAM (0 opacity, u8 0..=255), FNAM (1 flags, u8
+        // 0..=255), or DNAM traits 2..=50 (colours 12..=14 as RRRGGGBBB, floats for all
+        // other non-unused slots; unused 9 and 15 and out-of-range inputs are no-ops)
+        // [documented: GECK wiki SetWaterTrait; observed: Fallout: New Vegas 1.4.0.525
+        // (040020D0) + xNVSE 6.4.9 + JIP LN NVSE 57.30 (5730), 2026-11-25,
+        // `w6d10_25_set_water_trait_live_roundtrip_and_bounds`:
+        // `t0(50->77:77,300:77,-5:77)|t1(2->3)|t6(50.0->25.5)|t12(33->100150200)|t50(0.25->0.75)|oob=0,bad=0`].
+        "setwatertrait" => {
+            let Some(w) = of_sig(g, form(args, 0), b"WATR") else { return Some(Ok(zero)) };
+            let t = num(args, 1, -1.0);
+            let raw = num(args, 2, f64::NAN);
+            if t.fract() != 0.0 || !(0.0..=50.0).contains(&t) || !raw.is_finite() {
+                return Some(Ok(zero));
+            }
+            match t as usize {
+                0 => {
+                    if (0.0..=255.0).contains(&raw) {
+                        g.set_field8(w, "ANAM", "", XVal::Num(raw.trunc()));
+                    }
+                }
+                1 => {
+                    if (0.0..=255.0).contains(&raw) {
+                        g.set_field8(w, "FNAM", "", XVal::Num(raw.trunc()));
+                    }
+                }
+                t => match WATER_TRAITS[t - 2] {
+                    "" => {}
+                    p if p.ends_with("_color") => {
+                        if (0.0..=255_255_255.0).contains(&raw) {
+                            let v = raw as i64;
+                            let packed = v / 1_000_000 + (v / 1000 % 1000) * 256 + (v % 1000) * 65536;
+                            let (r, gg, b) = ((packed & 255) as f64, ((packed >> 8) & 255) as f64, ((packed >> 16) & 255) as f64);
+                            g.set_field8(w, "DNAM", &format!("{p}.red"), XVal::Num(r));
+                            g.set_field8(w, "DNAM", &format!("{p}.green"), XVal::Num(gg));
+                            g.set_field8(w, "DNAM", &format!("{p}.blue"), XVal::Num(b));
+                        }
+                    }
+                    p => {
+                        if let Some(val) = field_number(raw, F32.0, F32.1) {
+                            g.set_field8(w, "DNAM", p, XVal::Num(val));
+                        }
+                    }
+                },
+            }
+            zero
+        }
         _ => return None,
     };
     Some(Ok(v))
 }
+
+#[cfg(test)]
+#[path = "w6d10_setwatertrait_tests.rs"]
+mod w6d10_setwatertrait_tests;
+
+#[cfg(test)]
+#[path = "w6d12_splo_sync_tests.rs"]
+mod w6d12_splo_sync_tests;

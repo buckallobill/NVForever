@@ -171,6 +171,13 @@ pub struct Attacker {
     /// actor-values.md §4); 0 for everyone else. Not part of any report.
     #[serde(skip)]
     pub nerve: f32,
+    /// A creature's own blow (its CREA DATA Damage as the weapon's damage): an unarmed
+    /// blow without the UnarmedDamage actor value, neither its base from the Unarmed
+    /// skill nor its modifiers [observed: issue #7420's capture of 2026-12-11, a coyote's
+    /// 15 with UnarmedDamage 0 and 50 alike; docs/spec-notes/combat-rules.md §10.2].
+    /// Not part of any report.
+    #[serde(skip)]
+    pub creature: bool,
 }
 
 impl Default for Attacker {
@@ -187,6 +194,7 @@ impl Default for Attacker {
             sneaking: false,
             in_vats: false,
             nerve: 0.0,
+            creature: false,
         }
     }
 }
@@ -202,7 +210,7 @@ pub struct Target {
     /// Not aware of the attacker (for the headshot critical, [design]).
     pub unaware: bool,
     /// Its value, in percent, of the resistance the weapon's damage type names (WEAP DNAM
-    /// Resist, [`resistance_of`]); used in place of DR when the weapon has one
+    /// Resist, [`resistance_of`]); cuts the hit as well as DR when the weapon has one
     /// (docs/spec-notes/weapon-data-fields.md §3). Not part of any report.
     #[serde(skip)]
     pub resist: f32,
@@ -214,8 +222,10 @@ pub struct Target {
 
 /// The resistance a weapon's damage type names, when it is one other than DR: "Energy
 /// Resistance", "Fire Resistance", "EMP Resistance" … (the actor value's name); `None`
-/// for None and Damage Resistance, which keep the DR rule
-/// (docs/spec-notes/weapon-data-fields.md §3) [hypothesis].
+/// for None and Damage Resistance. DR cuts such a weapon's hits like any other's
+/// [observed 2026-11-21: laser and plasma rifles, docs/spec-notes/damage-armour.md §4];
+/// that the named resistance cuts them too is a [hypothesis]
+/// (docs/spec-notes/weapon-data-fields.md §3).
 pub fn resistance_of(w: &WeaponStats) -> Option<&str> {
     w.resist.as_deref().filter(|r| !matches!(*r, "None" | "Damage Resistance" | "DamageResist"))
 }
@@ -255,19 +265,24 @@ pub struct Damage {
     pub kind: AttackKind,
     /// After skill, condition, the weapon multiplier and the per-projectile split.
     pub base: f32,
-    /// After ammo damage effects and the "Calculate Weapon Damage" perks.
+    /// After the "Calculate Weapon Damage" perks and the ammo damage effects, without
+    /// the critical bonus.
     pub modified: f32,
     pub sneak_mult: f32,
     pub part_mult: f32,
     pub crit_chance: f32,
     pub critical: bool,
     pub crit_bonus: f32,
-    /// Before armour.
+    /// Before armour: with the critical bonus and the ammo damage effects, without the
+    /// body part's multiplier (that comes after armour).
     pub raw: f32,
     pub dt: f32,
     pub dr: f32,
     /// Health damage dealt.
     pub dealt: f32,
+    /// Whether post-DT/DR damage exceeded the 20% armour floor (JIP `GetArmourPenetrated`)
+    /// [observed: w6d6_02_pure_dr_85_floor_and_armour_penetrated, w6d6p2_02_ap_floor_threshold].
+    pub armour_penetrated: bool,
     /// A hit worth nothing before perks counts as a miss: no critical, no hit effects
     /// [documented: Weapon Damage Formula notes].
     pub miss: bool,
@@ -283,8 +298,16 @@ impl Damage {
     /// and GetHitHealthDamage, docs/handoff/observer-jip-audit-2026-10-25.md §3.6, guns;
     /// melee: two machete hits did not fit]. A Limb Dmg Mult of 0 deals none.
     pub fn limb_damage(&self, limb_dmg_mult: f32) -> f32 {
-        let unscaled = if self.part_mult > 0.0 { self.dealt / self.part_mult } else { self.dealt };
-        (unscaled * limb_dmg_mult.max(0.0)).max(0.0)
+        (self.through_armour() * limb_dmg_mult.max(0.0)).max(0.0)
+    }
+
+    /// The health damage dealt without the body part's damage multiplier: the hit's
+    /// damage after DT and DR (and the armour floor). The armour's wear is taken from it
+    /// (`condition::armor_wear`): a head hit wore the helmet as much as a body hit wore
+    /// the body armour, although it dealt twice the Health damage [observed: batch o41,
+    /// #7739, campaign o41_armor_wear].
+    pub fn through_armour(&self) -> f32 {
+        if self.part_mult > 0.0 { self.dealt / self.part_mult } else { self.dealt }
     }
 }
 
@@ -308,8 +331,9 @@ pub fn skill_bonus(r: &Rules, skill: f32) -> f32 {
 pub use fnv_sim::inventory::{condition_mult, CONDITION_DAMAGE_PENALTY, CONDITION_DAMAGE_THRESHOLD};
 
 /// The MeleeDamage actor value's base: Strength × mult + offset [documented].
+/// Rounded down [observed: o43a, 2026-12-13, #4363: Strength 3 reads 1, Strength 10 reads 5].
 pub fn melee_damage_av(r: &Rules, strength: f32) -> f32 {
-    r.melee_damage_strength_mult * (r.melee_damage_strength_offset + strength)
+    (r.melee_damage_strength_mult * (r.melee_damage_strength_offset + strength)).floor()
 }
 
 /// The UnarmedDamage actor value's base [documented].
@@ -341,13 +365,14 @@ pub fn hit(
     let w = h.weapon;
     let kind = AttackKind::of(w);
     let n = h.projectiles.max(1) as f32;
-    let weapon_base = w.base_damage as f32 * r.damage_weapon_mult;
+    let weapon_base = w.base_damage as f32 * w.split_beam_mult.unwrap_or(1.0) * r.damage_weapon_mult;
     let cond = 1.0 - (r.condition_damage_threshold - h.condition.clamp(0.0, 1.0)).max(0.0) * r.condition_damage_penalty;
     // Crippled-arm penalty for melee and unarmed [documented].
     let arm = weapon_base * (r.damage_arm_condition_base - 1.0 + r.damage_arm_condition_mult * a.arm_condition.clamp(0.0, 1.0)) / 2.0;
     let base = match kind {
         AttackKind::Gun => weapon_base * cond * skill_bonus(r, a.skill) / n,
         AttackKind::Melee => weapon_base * cond * skill_bonus(r, a.skill) + melee_damage_av(r, a.strength) + a.melee_damage_bonus + arm,
+        AttackKind::Unarmed if a.creature => weapon_base * cond + arm,
         AttackKind::Unarmed => weapon_base * cond + unarmed_damage_av(r, a.unarmed_skill) + a.unarmed_damage_bonus + arm,
     };
     let base = (base * h.power.max(0.0)).max(0.0);
@@ -355,22 +380,26 @@ pub fn hit(
     // Companion Nerve: "+5% to their damage" per point of the player's Charisma
     // [documented: Fallout Wiki, Charisma (Fallout: New Vegas)]; after the perks
     // [hypothesis: where it applies].
-    let modified = (attacker_perks.weapon_damage(apply_effects(base, h.ammo_effects, "Damage Mod")) * (1.0 + a.nerve.max(0.0))).max(0.0);
+    let plain = (attacker_perks.weapon_damage(base) * (1.0 + a.nerve.max(0.0))).max(0.0);
+    let modified = apply_effects(plain, h.ammo_effects, "Damage Mod").max(0.0);
     let sneak_mult = match (a.sneaking, kind) {
         (false, _) => 1.0,
         (true, AttackKind::Gun) => r.sneak_mult_gun,
         (true, _) => r.sneak_mult_melee,
     };
-    // Body-part multiplier after the documented steps [design].
     let part_mult = h.part.damage_mult;
     let crit_chance = crit_chance(r, w, a, attacker_perks, target_perks);
     let critical = !miss
         && w.crit_mult > 0.0
         && (a.sneaking || (t.headshot_unaware_crit && h.part.head && target.unaware) || crit_roll * 100.0 < crit_chance);
-    // Critical damage is added before armour [documented]; shared among projectiles
-    // like the base damage [design].
-    let crit_bonus = if critical { attacker_perks.crit_damage(w.crit_damage as f32) * r.crit_damage_scale / n } else { 0.0 };
-    let raw = modified * sneak_mult * part_mult + crit_bonus;
+    // Critical damage is added before armour [documented], whole for each projectile:
+    // a Hunting Shotgun pellet's critical added the weapon's 10, not a seventh of it
+    // [observed 2026-11-21, docs/spec-notes/damage-armour.md §3].
+    let crit_bonus = if critical { attacker_perks.crit_damage(w.crit_damage as f32) * r.crit_damage_scale } else { 0.0 };
+    // The ammunition's Damage Mod scales the hit with its critical bonus in it: a
+    // Hunting Rifle critical dealt (39 + 52) x 1.75 with Hollow Point [observed, §3].
+    let before_ammo = plain * sneak_mult + crit_bonus;
+    let raw = apply_effects(before_ammo, h.ammo_effects, "Damage Mod").max(0.0);
 
     let ignores_armour = w.flags.iter().any(|f| f == "Ignores Normal Weapon Resistance");
     // Companion Nerve: "+5% to their … armor" per point of the player's Charisma
@@ -384,19 +413,28 @@ pub fn hit(
         // [hypothesis: in this order].
         (target_perks.dt_defender(apply_effects(target.dt * armour, h.ammo_effects, "DT Mod")) - attacker_perks.dt_attacker(0.0)).max(0.0)
     };
-    // A damage type other than DR: the target's value of that resistance instead of DR,
-    // under the same cap (docs/spec-notes/weapon-data-fields.md §3) [hypothesis].
-    let dr = if ignores_armour {
-        0.0
-    } else if resistance_of(w).is_some() {
-        target.resist.clamp(0.0, r.max_armor_rating)
-    } else {
-        apply_effects(target.dr * armour, h.ammo_effects, "DR Mod").clamp(0.0, r.max_armor_rating)
-    };
-    // DT subtracts, but never more than (1 − floor) of the hit [design]; DR scales the rest.
-    let after_dt = (raw - dt).max(raw * t.dt_floor);
-    let dealt = if target.child || miss { 0.0 } else { after_dt * (1.0 - dr / 100.0) };
-    Damage { kind, base, modified, sneak_mult, part_mult, crit_chance, critical, crit_bonus, raw, dt, dr, dealt, miss }
+    // DR cuts every weapon's hit, a laser's and a plasma rifle's too [observed, §4].
+    let dr = if ignores_armour { 0.0 } else { apply_effects(target.dr * armour, h.ammo_effects, "DR Mod").clamp(0.0, r.max_armor_rating) };
+    // A named damage-type resistance other than DR (EMP, Fire, Poison, Energy, Electric):
+    // scales post-armour damage up to full immunity (100%), bypassing fMaxArmorRating (85%)
+    // and the normal DT/DR 20% floor, and is not bypassed by "Ignores Normal Weapon
+    // Resistance" [observed 2026-12-07: tools/capture/nvse/catalogs/wave6d14_named_resist_cap.json,
+    // w6d14_named_resist_cap & w6d14_energy_resist_cap; docs/spec-notes/weapon-data-fields.md §3].
+    let resist = if resistance_of(w).is_none() { 0.0 } else { target.resist.clamp(0.0, 100.0) };
+    // DT subtracts, DR scales what is left; normal armour (DT + DR) never deals less than
+    // the floor's share of its damage before the ammunition's Damage Mod, and DR does not
+    // cut the floor [observed 2026-11-21, docs/spec-notes/damage-armour.md §1-2; observed:
+    // w6d6_02_pure_dr_85_floor_and_armour_penetrated]. Named resistance applies after the
+    // armour floor so >= 100% resistance deals 0 damage and `armour_penetrated` is false
+    // (`ap100=0` at DT=0, DR=0, Resist=100 in unpatched FNV with `bIgnoreDTDRFix=0`)
+    // [observed 2026-12-07: w6d14_named_resist_cap, w6d14_energy_resist_cap]. The body
+    // part's multiplier comes last.
+    let through_armour = (raw - dt) * (1.0 - dr / 100.0);
+    let floor = before_ammo * t.dt_floor;
+    let armour_penetrated = !target.child && !miss && resist < 100.0 && through_armour > floor;
+    let after_resist = through_armour.max(floor) * (1.0 - resist / 100.0);
+    let dealt = if target.child || miss { 0.0 } else { after_resist * part_mult };
+    Damage { kind, base, modified, sneak_mult, part_mult, crit_chance, critical, crit_bonus, raw, dt, dr, dealt, armour_penetrated, miss }
 }
 
 /// Melee reach in game units: `fCombatDistance` × the actor's scale × the weapon's Reach

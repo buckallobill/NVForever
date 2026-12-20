@@ -298,20 +298,34 @@ fn weapon_and_armor_alt_textures() {
     assert_eq!(n(&mut g, "SetWeaponAltTexture TestWeapon 7 TestTextures1"), 1.0);
     assert_eq!(forms(&mut g, "GetWeaponAltTextures TestWeapon"), vec![TXST2, TXST2, TXST1]);
     assert_eq!(map_at(&mut g, "GetAltTexturesEx TestWeapon", 7), TXST1);
-    // Not a texture set: nothing [hypothesis].
+    // Not a texture set: nothing (see docs/spec-notes/ext-jg5.md).
     assert_eq!(n(&mut g, "SetWeaponAltTexture TestWeapon 1 TestThing"), 0.0);
     assert_eq!(forms(&mut g, "GetWeaponAltTextures TestWeapon"), vec![TXST2, TXST2, TXST1]);
-    // [documented: ClearWeaponAltTexture, -1 for all].
+    // [documented: ClearWeaponAltTexture, -1 for all; observed: w4c_b6_06_clear_weap_alt_tex].
     assert_eq!(n(&mut g, "ClearWeaponAltTexture TestWeapon 3"), 1.0);
     assert_eq!(n(&mut g, "ClearWeaponAltTexture TestWeapon 3"), 0.0);
     assert_eq!(forms(&mut g, "GetWeaponAltTextures TestWeapon"), vec![TXST2, TXST1]);
     assert_eq!(n(&mut g, "ClearWeaponAltTexture TestWeapon -1"), 1.0);
     assert_eq!(forms(&mut g, "GetWeaponAltTextures TestWeapon"), Vec::<u32>::new());
+    // -1 still returns 1 even when no alt textures are present, while a specific empty index returns 0.
+    assert_eq!(n(&mut g, "ClearWeaponAltTexture TestWeaponPlain 5"), 0.0);
+    assert_eq!(n(&mut g, "ClearWeaponAltTexture TestWeaponPlain -1"), 1.0);
     // [documented: SetArmorAltTexture]: the female world model gains one.
     assert_eq!(n(&mut g, "SetArmorAltTexture TestArmor 4 5 TestTextures1"), 1.0);
     assert_eq!(forms(&mut g, "GetArmorAltTextures TestArmor 4"), vec![TXST1]);
     assert_eq!(forms(&mut g, "GetArmorAltTextures TestArmor 1"), vec![TXST1], "the other models unchanged");
     assert_eq!(n(&mut g, "SetArmorAltTexture TestArmor 9 5 TestTextures1"), 0.0);
+    // TempCloneForm ARMO and WEAP resolve via unclone [observed: w6d3_26];
+    // source-record alt-texture clone isolation is [hypothesis] / [design].
+    assert_eq!(
+        q(
+            &mut g,
+            "ref rA\nref rW\n             let rA := TempCloneForm TestArmor\n             let rW := TempCloneForm TestWeapon\n             int iA\nint iW\n             let iA := SetArmorAltTexture rA 1 5 TestTextures2\n             let iW := SetWeaponAltTexture rW 2 TestTextures1\n             array_var aA\narray_var aW\n             let aA := GetArmorAltTextures rA 1\n             let aW := GetWeaponAltTextures rW\n             SetFunctionValue (iA * 1000 + (ar_Size aA) * 100 + iW * 10 + (ar_Size aW))"
+        ),
+        XVal::Num(1211.0),
+    );
+    assert_eq!(forms(&mut g, "GetArmorAltTextures TestArmor 1"), vec![TXST1], "source armor isolated from clone");
+    assert_eq!(forms(&mut g, "GetWeaponAltTextures TestWeapon"), Vec::<u32>::new(), "source weapon isolated from clone");
 }
 
 #[test]
@@ -329,12 +343,32 @@ fn armor_facegen_flags_and_icons() {
     assert_eq!(n(&mut g, "GetFacegenModelFlag TestArmor 1 0"), 0.0);
     assert_eq!(n(&mut g, "GetFacegenModelFlag TestArmor 3 0"), 1.0);
     assert_eq!(n(&mut g, "GetFacegenModelFlag TestArmor 0 1"), 1.0, "the female flags unchanged");
-    // [documented: SetBipedIconPathAlt `path female form`, read by GetBipedIconPath].
+    // TempCloneForm ARMO FaceGen flag read/write isolation [observed: w6d3_26].
+    assert_eq!(
+        q(
+            &mut g,
+            "ref rA\n             let rA := TempCloneForm TestArmor\n             int iPre\nlet iPre := GetFacegenModelFlag rA 0 1\n             SetFacegenModelFlag rA 0 1 0\n             int iPost\nlet iPost := GetFacegenModelFlag rA 0 1\n             SetFunctionValue (iPre * 10 + iPost)"
+        ),
+        XVal::Num(10.0),
+    );
+    assert_eq!(n(&mut g, "GetFacegenModelFlag TestArmor 0 1"), 1.0);
+    // [documented: SetBipedIconPathAlt `path female form`, read by GetBipedIconPath;
+    // observed: w6d3p2_25 returns 1 on ARMO/clone and does not mutate non-ARMO;
+    // hypothesis: non-ARMO return 0 and source-record clone isolation].
     assert_eq!(s(&mut g, "GetBipedIconPath 1 TestArmor"), "icons\\f.dds");
-    q(&mut g, "SetBipedIconPathAlt \"icons\\new_f.dds\" 1 TestArmor");
-    q(&mut g, "SetBipedIconPathAlt \"icons\\new_m.dds\" 0 TestArmor");
+    assert_eq!(n(&mut g, "SetBipedIconPathAlt \"icons\\new_f.dds\" 1 TestArmor"), 1.0);
+    assert_eq!(n(&mut g, "SetBipedIconPathAlt \"icons\\new_m.dds\" 0 TestArmor"), 1.0);
     assert_eq!(s(&mut g, "GetBipedIconPath 1 TestArmor"), "icons\\new_f.dds");
     assert_eq!(s(&mut g, "GetBipedIconPath 0 TestArmor"), "icons\\new_m.dds");
+    assert_eq!(n(&mut g, "SetBipedIconPathAlt \"icons\\bad.dds\" 0 TestDrink"), 0.0);
+    assert_eq!(s(&mut g, "GetBipedIconPath 0 TestDrink"), "");
+    assert_eq!(
+        q(
+            &mut g,
+            "ref rCl\n             let rCl := TempCloneForm TestArmor\n             int iRet\n             let iRet := SetBipedIconPathAlt \"icons\\cl_m.dds\" 0 rCl\n             string_var sCl\n             let sCl := GetBipedIconPath 0 rCl\n             string_var sOrig\n             let sOrig := GetBipedIconPath 0 TestArmor\n             SetFunctionValue (sv_Construct \"%g|%z|%z\" iRet sCl sOrig)"
+        ),
+        XVal::Str("1|icons\\cl_m.dds|icons\\new_m.dds".into()),
+    );
 }
 
 #[test]
@@ -474,9 +508,9 @@ fn sounds_equip_types_and_lookups() {
     // [documented: GetFormRecipesAlt, the recipes that output the item].
     assert_eq!(forms(&mut g, "GetFormRecipesAlt TestOutput"), vec![RCPE1, RCPE2]);
     assert_eq!(forms(&mut g, "GetFormRecipesAlt TestInput"), vec![RCPE1]);
-    // [documented: GetWeaponsForMod].
+    // [documented: GetWeaponsForMod; observed: w4c_b3_02_region_loc_weapmod, non-IMOD returns ar_Null].
     assert_eq!(forms(&mut g, "GetWeaponsForMod TestWeaponMod"), vec![WEAP, WEAP2]);
-    assert_eq!(forms(&mut g, "GetWeaponsForMod TestThing"), Vec::<u32>::new());
+    assert_eq!(n(&mut g, "ar_Size (GetWeaponsForMod TestThing)"), -1.0, "non-IMOD returns ar_Null");
     // [documented: GetActorEffectType: 5 poison, -1 for anything else].
     assert_eq!(n(&mut g, "GetActorEffectType TestPoison"), 5.0);
     assert_eq!(n(&mut g, "GetActorEffectType TestThing"), -1.0);
@@ -506,4 +540,9 @@ fn rgb_color_packs_channels() {
     assert_eq!(n(&mut g, "GetRGBColor 1 0 0"), 65536.0);
     assert_eq!(n(&mut g, "GetRGBColor 0 0 1"), 1.0);
     assert_eq!(n(&mut g, "GetRGBColor 255 255 255"), 16777215.0);
+    // Any channel outside 0..=255 returns 0 [observed: Wave 4 jg_16_rgb_color_out_of_range,
+    // JohnnyGuitarNVSE 528].
+    assert_eq!(n(&mut g, "GetRGBColor 256 0 0"), 0.0);
+    assert_eq!(n(&mut g, "GetRGBColor 0 256 0"), 0.0);
+    assert_eq!(n(&mut g, "GetRGBColor -1 0 0"), 0.0);
 }

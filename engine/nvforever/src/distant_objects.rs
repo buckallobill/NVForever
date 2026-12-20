@@ -58,7 +58,19 @@
 //!   is copied from the index), the scan for cells to judge again and the cells planned
 //!   and spawned are each stopped at the deadline between items; a single item is never
 //!   split, so a frame can pass the budget by one cell's plan (its entries judged) or one
-//!   reference's spawn (all the shapes of its model). Taking finished lists in is bounded
+//!   reference's spawn (all the shapes of its model). Starting lists, planning and
+//!   spawning each take at least one item a frame, even past the deadline: the deadline
+//!   counts from the system's start, and on a slow processor the frame's earlier work (the
+//!   cells' fades with a few hundred cells drawn) can use the whole budget, and a check
+//!   before the first item then started no list and spawned nothing, frame after frame
+//!   [observed: 2026-12-04, a benchmark settings sweep on a Ryzen 7 5700X virtual machine,
+//!   three runs alike: from 8 cells at rest to 12, three cells more in 60 s, no new model
+//!   prepared, about 1.2 ms of this module's time a frame; after the change the step came
+//!   to rest in three runs alike]. This is play's behaviour as much as the sweep's: on a
+//!   slow machine a frame can now pass the budget by one list started, one cell planned and
+//!   one reference spawned, where before it did none and the cells beyond the first reach
+//!   never came (docs/design/graphics-enhanced.md §3.21) [hypothesis: the same starvation
+//!   in play at 12 cells on a slow processor; not measured in play]. Taking finished lists in is bounded
 //!   by [`MAX_LISTING`]; the override check is one pass over the overrides. A settled frame
 //!   (nothing under way, every wanted cell at rest and judged for now, the inputs the
 //!   same: centre, radii, the loaded cells' and the ring's counts and fades, the blocks'
@@ -116,7 +128,7 @@ use bevy::prelude::*;
 use bevy::tasks::{futures::check_ready, Task};
 use fnv_esm::{LoadOrder, Schema as EsmSchema};
 use fnv_world::alt_textures::AltTexture;
-use fnv_world::placed::{base_object, placement, placement_visible_when_distant, BaseObject, Placement};
+use fnv_world::placed::{base_object, placement_visible_when_distant, BaseObject, Placement};
 use fnv_world::CELL_SIZE;
 use nvf_assets::model::ModelCtx;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -265,15 +277,21 @@ pub fn nearest(inner: i32) -> f32 {
 /// `None` when the scenery filter leaves it out.
 type ListedBase = Option<(Arc<BaseObject>, String, Option<String>)>;
 
+/// Whether [`list_cell`] looks at reference `p` at all: not deleted, and drawn with its
+/// cell by the renderer's rule ([`world::drawn_with_cell`]: no imposter, no primitive).
+fn listed_ref(p: &Placement) -> bool {
+    !p.deleted() && world::drawn_with_cell(p)
+}
+
 /// Read cell list: the STAT and SCOL references of `refs` that pass the scenery filter
 /// (module notes), each with what [`choose`] needs. Runs on a worker thread.
-pub fn list_cell(lo: &LoadOrder, schema: &EsmSchema, refs: &[u32], hide: &[String], inner: i32, exists: impl Fn(&str) -> bool) -> CellList {
+pub fn list_cell(lo: &LoadOrder, schema: &EsmSchema, index: &fnv_world::WorldIndex, refs: &[u32], hide: &[String], inner: i32, exists: impl Fn(&str) -> bool) -> CellList {
     let mut out = CellList { inner, ..default() };
     let mut bases: HashMap<u32, ListedBase> = HashMap::new();
     let small = SIZE_RATIO * HYSTERESIS * nearest(inner);
     for &r in refs {
-        let Some(p) = placement(lo, schema, r) else { continue };
-        if p.deleted() || p.imposter || !p.draws_base_model() {
+        let Some(p) = index.placement(lo, schema, r) else { continue };
+        if !listed_ref(&p) {
             continue;
         }
         let Some(b) = p.base else { continue };
@@ -668,10 +686,16 @@ impl CellState {
     fn full_tris(&self) -> u64 {
         self.full_of.values().sum()
     }
+}
 
-    /// A full model of it was refused for the budget ([`Choice::Budget`]).
-    fn refused(&self) -> bool {
-        self.refused_min.is_some()
+impl DistantState {
+    /// Whether reference `form_id` in cell `grid` is currently drawn as a full model by
+    /// distant objects (`Choice::Full` and visible past half fade), so distant lights do not
+    /// stack a synthetic glow on top of the real glowing model.
+    pub(crate) fn is_full_drawn(&self, grid: Grid, form_id: u32) -> bool {
+        self.cells
+            .get(&grid)
+            .is_some_and(|c| c.level > 0.5 && c.plan.get(&form_id) == Some(&Choice::Full))
     }
 }
 
@@ -795,6 +819,8 @@ pub struct DistantState {
     /// returns at once ([`stream`]); `fade_dirty`: the ranges may need giving again.
     quiet: bool,
     settled: Settle,
+    /// Why the last full pass was not `quiet` ([`DistantState::busy_reason`]).
+    why_busy: &'static str,
     fade_dirty: bool,
     /// Some cell's range depends on the eye's distance (fading or covered), and the eye at
     /// [`fade_distant`]'s last pass: while one does, a moved eye is a reason for a pass.
@@ -812,6 +838,27 @@ pub struct DistantState {
 impl DistantState {
     fn idle(&self) -> bool {
         self.reach == 0 && self.cells.is_empty() && self.spawning.is_empty() && self.dying.is_empty() && self.listing.is_empty() && self.listed.is_empty()
+    }
+
+    /// Nothing of the distant objects is loading, fading or unloading: off with every cell
+    /// gone (faded out and despawned, the lists dropped), or on with every wanted cell drawn
+    /// at rest and nothing under way (`quiet`, the state in which [`stream`] returns at
+    /// once). The benchmark's settings sweep waits for it before it measures (#5229). The
+    /// frame a change of the row reaches [`stream`] is the first that can say otherwise, so a
+    /// reader waits a frame or two after a change before trusting it.
+    pub fn at_rest(&self) -> bool {
+        self.idle() || (self.reach > 0 && self.quiet)
+    }
+
+    /// What keeps the distant objects from [`Self::at_rest`], in a few words; `None` at rest.
+    pub fn busy_reason(&self) -> Option<&'static str> {
+        if self.at_rest() {
+            None
+        } else if self.reach == 0 {
+            Some("fading out or despawning")
+        } else {
+            Some(if self.why_busy.is_empty() { "starting" } else { self.why_busy })
+        }
     }
 
     /// Drop every cell, spawn and reading: `at_once` (a travel, another worldspace: behind
@@ -958,9 +1005,32 @@ fn drawn_set(list: &CellList, plan: &[(usize, Choice)]) -> BTreeMap<u32, Choice>
     plan.iter().filter(|(_, ch)| ch.drawn()).map(|&(i, ch)| (list.entries[i].p.form_id, ch)).collect()
 }
 
-/// [`drawn_set`] of what a drawn cell did draw.
-fn drawn_of(plan: &HashMap<u32, Choice>) -> BTreeMap<u32, Choice> {
-    plan.iter().filter(|(_, ch)| ch.drawn()).map(|(r, ch)| (*r, *ch)).collect()
+/// [`drawn_set`] of what a drawn cell was planned to draw: a model refused for the budget
+/// (`Choice::Budget`) counts as `Choice::Full` so a cell is not rebuilt just because a
+/// model was refused when there is still no room for it.
+fn planned_of(plan: &HashMap<u32, Choice>) -> BTreeMap<u32, Choice> {
+    plan.iter()
+        .filter_map(|(&r, &ch)| match ch {
+            Choice::Lod => Some((r, Choice::Lod)),
+            Choice::Full | Choice::Budget => Some((r, Choice::Full)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Whether a queued rebuild of a drawn cell is unneeded: the new plan asks for the same
+/// models as the cell's previous plan (counting `Choice::Budget` as `Choice::Full`), and
+/// no model refused for the budget fits in `room` triangles now.
+pub fn rebuild_unneeded(planned_now: &BTreeMap<u32, Choice>, prev_plan: &HashMap<u32, Choice>, refused_min: Option<u64>, room: u64) -> bool {
+    *planned_now == planned_of(prev_plan) && !refused_min.is_some_and(|m| m <= room)
+}
+
+/// Whether a cell's rebuild waits for the predecessor credit held by another cell: only
+/// when the cell already carries full-model triangles (`prev_tris > 0`) and its new plan
+/// asks for at least one full model (`has_full`), so rebuilding without credit could
+/// refuse its own already-drawn full models near the budget cap.
+pub fn rebuild_waits_for_credit(c: Grid, credit: Option<Grid>, prev_tris: u64, has_full: bool) -> bool {
+    prev_tris > 0 && has_full && credit.is_some_and(|held| held != c)
 }
 
 /// The model (path, alternate textures) a planned reference draws.
@@ -1148,14 +1218,19 @@ pub fn stream(
     let ctx = SpawnCtx { world: &world, streamer: &streamer, simulated: sim.is_some() };
     let mut under_way: Vec<Grid> = st.spawning.keys().copied().collect();
     under_way.sort_by_key(|&c| order_key(c, centre));
+    // Planning and spawning take at least one item a frame, past the deadline too (module
+    // notes): `progressed` once one has.
+    let mut progressed = false;
     for c in under_way {
-        if Instant::now() >= deadline {
+        if progressed && Instant::now() >= deadline {
             break;
         }
+        progressed = true;
         let Some(mut sp) = st.spawning.remove(&c) else { continue };
         spawn_refs(&mut commands, &ctx, st, &mut sp, &mut budget, deadline, &mut models, &mut emittance);
         if sp.done() {
             finish(&mut commands, st, c, sp, fading, crossfade_ok(c, centre, reach));
+            st.release_credit();
             budget = st.budget();
         } else {
             st.spawning.insert(c, sp);
@@ -1172,10 +1247,11 @@ pub fn stream(
     let mut waiting = 0usize;
     let mut stopped = false;
     for (c, replaces) in todo {
-        if Instant::now() >= deadline || waiting >= PREFETCH_CELLS {
+        if (progressed && Instant::now() >= deadline) || waiting >= PREFETCH_CELLS {
             stopped = true;
             break;
         }
+        progressed = true;
         // Nearest first: a cell waits for its list.
         let Some(list) = st.listed.get(&c).cloned() else {
             if replaces {
@@ -1192,14 +1268,25 @@ pub fn stream(
         let plan = plan_cell(&list, c, judged, &st.ratios, segment, before, &skip);
         if replaces {
             st.rebuild.remove(&c);
-            // The same drawn set, and no model refused for the budget that could go in now.
-            let same = st.cells.get(&c).is_some_and(|s| drawn_set(&list, &plan) == drawn_of(&s.plan) && !s.refused());
+            // The same planned set, and no model refused for the budget that fits in the
+            // remaining room now (read from the live budget, after earlier cells spawned).
+            let room = FULL_TRIANGLE_BUDGET.saturating_sub(budget.total());
+            let same = st.cells.get(&c).is_some_and(|s| rebuild_unneeded(&drawn_set(&list, &plan), &s.plan, s.refused_min, room));
             if same {
                 if let Some(s) = st.cells.get_mut(&c) {
                     s.stamp = now;
                     s.segment = segment;
                     s.dirty = false;
                 }
+                continue;
+            }
+            // Wait for the predecessor credit if another cell holds it: rebuilding a
+            // cell that carries full models without credit could drop its own models near
+            // the budget cap.
+            let prev_tris = st.cells.get(&c).map_or(0, CellState::full_tris);
+            let has_full = plan.iter().any(|&(_, ch)| ch == Choice::Full);
+            if rebuild_waits_for_credit(c, st.credit, prev_tris, has_full) {
+                st.rebuild.insert(c);
                 continue;
             }
         }
@@ -1219,6 +1306,7 @@ pub fn stream(
         spawn_refs(&mut commands, &ctx, st, &mut sp, &mut budget, deadline, &mut models, &mut emittance);
         if sp.done() {
             finish(&mut commands, st, c, sp, fading, crossfade_ok(c, centre, reach));
+            st.release_credit();
             budget = st.budget();
         } else {
             st.spawning.insert(c, sp);
@@ -1233,6 +1321,9 @@ pub fn stream(
     // now, so the next frames with the same inputs need do nothing.
     let busy = stopped || settle.ring_moving || settle.loaded_fading || waiting > 0;
     st.quiet = layer_quiet(st, busy, &want, now, &blocks);
+    if !st.quiet {
+        st.why_busy = busy_reason(st, (stopped, settle.ring_moving, settle.loaded_fading, waiting), &want, now, &blocks);
+    }
     st.want = want;
     st.stats.ms += started.elapsed().as_secs_f64() * 1000.0;
 }
@@ -1380,6 +1471,34 @@ fn layer_quiet(st: &DistantState, busy: bool, want: &[Grid], now: Stamp, blocks:
         && st.cells.iter().all(|(c, s)| cell_settled(s, now, blocks.segment(*c)))
 }
 
+/// The first part of [`layer_quiet`] that does not hold, in a few words; `busy` is the
+/// frame's own (stopped at the budget or the prefetch, a cover fading, cells waiting for
+/// models).
+fn busy_reason(st: &DistantState, (stopped, ring_moving, loaded_fading, waiting): (bool, bool, bool, usize), want: &[Grid], now: Stamp, blocks: &BlockContents) -> &'static str {
+    let scan_key = ScanKey { blocks: blocks.rev(), now, reach: st.reach, cells: st.cells_rev };
+    if ring_moving || loaded_fading {
+        "a loaded or ring cell fading"
+    } else if waiting > 0 {
+        "cells waiting for their models"
+    } else if !st.listing.is_empty() || want.iter().any(|c| !st.listed.contains_key(c)) {
+        "cells being listed"
+    } else if stopped {
+        "planning stopped at the frame's budget"
+    } else if !st.spawning.is_empty() || !st.rebuild.is_empty() {
+        "cells being spawned or rebuilt"
+    } else if st.fitting.is_some() || st.fit_wanted || st.lists_changed {
+        "the triangle budget being fitted"
+    } else if !st.dying.is_empty() {
+        "cells being despawned"
+    } else if !want.iter().all(|c| st.cells.contains_key(c)) {
+        "wanted cells not drawn yet"
+    } else if !scan_complete(st, scan_key) {
+        "the re-judge scan under way"
+    } else {
+        "cells fading or judged for another centre"
+    }
+}
+
 /// Start listing the wanted cells not listed (nearest first, [`MAX_LISTING`] at a time,
 /// only when `start`); take in the lists done; forget those far beyond the reach or read
 /// for a larger inner radius than now.
@@ -1389,6 +1508,7 @@ fn list_cells(world: &WorldData, st: &mut DistantState, want: &[Grid], centre: G
     st.listing.retain(|c, _| steps(*c, centre) <= keep);
     st.listed.retain(|c, l| steps(*c, centre) <= keep && l.inner <= inner);
     let mut done = Vec::new();
+    let mut begun = 0usize;
     st.listing.retain(|c, task| match check_ready(task) {
         Some(l) => {
             done.push((*c, l));
@@ -1407,20 +1527,22 @@ fn list_cells(world: &WorldData, st: &mut DistantState, want: &[Grid], centre: G
         return;
     }
     for &c in want {
-        if st.listing.len() >= MAX_LISTING || Instant::now() >= deadline {
+        // At least one a frame, past the deadline too (module notes).
+        if st.listing.len() >= MAX_LISTING || (begun > 0 && Instant::now() >= deadline) {
             break;
         }
         if st.listing.contains_key(&c) || st.listed.contains_key(&c) {
             continue;
         }
+        begun += 1;
         let mut refs: Vec<u32> = world.grid_cell(c).map(|cell| cell.refs.clone()).unwrap_or_default();
         refs.extend(world.persistent_by_grid.get(&c).into_iter().flatten());
         if refs.is_empty() {
             st.listed.insert(c, Arc::new(CellList { inner, ..default() }));
             continue;
         }
-        let (lo, schema, hide, vfs) = (world.lo, world.schema, hide.to_vec(), vfs.clone());
-        let task = nvf_assets::read_pool::read_pool().spawn(async move { list_cell(lo, schema, &refs, &hide, inner, |p| vfs.exists(p)) });
+        let (lo, schema, index, hide, vfs) = (world.lo, world.schema, world.index, hide.to_vec(), vfs.clone());
+        let task = nvf_assets::read_pool::read_pool().spawn(async move { list_cell(lo, schema, index, &refs, &hide, inner, |p| vfs.exists(p)) });
         st.listing.insert(c, task);
     }
 }
@@ -1655,20 +1777,25 @@ struct SpawnCtx<'a> {
     simulated: bool,
 }
 
-/// Spawn a distant cell's references until all are in or the deadline has passed; those
-/// whose model was released since go to `later`, tried again once the rest are in. Never
-/// prepares a model on this thread.
+/// Spawn a distant cell's references until all are in or the deadline has passed (at least
+/// one, past the deadline too: module notes); those whose model was released since go to
+/// `later`, tried again once the rest are in. Never prepares a model on this thread.
 #[allow(clippy::too_many_arguments)]
 fn spawn_refs(commands: &mut Commands, ctx: &SpawnCtx, st: &mut DistantState, sp: &mut CellSpawn, budget: &mut Budget, deadline: Instant, models: &mut ModelCtx, emittance: &mut EmittanceState) {
     // A rebuilt cell's predecessor goes once it rests ([`admits`]): one replacement at a
-    // time counts without its predecessor's share.
-    let predecessor = if sp.replaces && st.credit.is_none_or(|c| c == sp.grid) {
+    // time counts without its predecessor's share, claimed only when the cell both has
+    // predecessor full-model triangles and plans or carries at least one full model.
+    let prev_tris = if sp.replaces { st.cells.get(&sp.grid).map_or(0, CellState::full_tris) } else { 0 };
+    let needs_credit = prev_tris > 0 && (!sp.full_of.is_empty() || sp.plan[sp.next..].iter().chain(&sp.later).any(|&(_, ch)| ch == Choice::Full));
+    let predecessor = if needs_credit && st.credit.is_none_or(|c| c == sp.grid) {
         st.credit = Some(sp.grid);
-        st.cells.get(&sp.grid).map_or(0, CellState::full_tris)
+        prev_tris
     } else {
         0
     };
-    while sp.next < sp.plan.len() && Instant::now() < deadline {
+    let mut first = true;
+    while sp.next < sp.plan.len() && (first || Instant::now() < deadline) {
+        first = false;
         let (i, ch) = sp.plan[sp.next];
         sp.next += 1;
         if !spawn_one(commands, ctx, st, sp, (budget, predecessor), i, ch, models, emittance) {
@@ -1935,6 +2062,25 @@ mod tests {
 
     fn no_skip(_: &Entry) -> bool {
         false
+    }
+
+    /// `list_cell` takes the renderer's rule (`world::drawn_with_cell`: no imposter, no
+    /// primitive) and adds only that a deleted reference is not listed. Synthetic
+    /// references; no game data.
+    #[test]
+    fn list_cell_takes_drawn_with_cell() {
+        for imposter in [false, true] {
+            for primitive in [false, true] {
+                for deleted in [false, true] {
+                    let mut p = crate::world::tests::flagged_placement(imposter, primitive);
+                    if deleted {
+                        p.flags |= fnv_world::placed::ref_flags::DELETED;
+                    }
+                    assert_eq!(listed_ref(&p), !deleted && world::drawn_with_cell(&p), "imposter {imposter}, primitive {primitive}, deleted {deleted}");
+                    assert_eq!(listed_ref(&p), !deleted && !imposter && !primitive);
+                }
+            }
+        }
     }
 
     /// Every branch of the rule: a flagged reference is left to a block that holds it or
@@ -2239,6 +2385,63 @@ mod tests {
         assert_eq!(st.credit, Some((9, 0)), "its replacement spawns");
     }
 
+    /// A model refused for the budget counts as the full model it was planned as, so a
+    /// cell is not rebuilt while the remaining room is still too small for it (even if
+    /// capacity was briefly open earlier in the frame); once room meets `refused_min` or
+    /// another reference's plan changes, the rebuild proceeds.
+    #[test]
+    fn rebuild_skips_when_plan_matches_and_refused_still_cannot_fit() {
+        let prev: HashMap<u32, Choice> = [(1, Choice::Lod), (2, Choice::Full), (3, Choice::Budget), (4, Choice::Small)].into();
+        let same: BTreeMap<u32, Choice> = [(1, Choice::Lod), (2, Choice::Full), (3, Choice::Full)].into();
+        assert!(rebuild_unneeded(&same, &prev, Some(50_000), 0), "no room: refused model does not force a rebuild");
+        assert!(rebuild_unneeded(&same, &prev, Some(50_000), 49_999), "room consumed earlier in frame: still unneeded");
+        assert!(!rebuild_unneeded(&same, &prev, Some(50_000), 50_000), "room meets smallest refused model: rebuild");
+        assert!(rebuild_unneeded(&same, &prev, None, 100_000), "nothing refused and same plan: unneeded");
+        // Plan actually changed (ref 3 dropped to Small, or ref 4 became Full): must rebuild.
+        let dropped: BTreeMap<u32, Choice> = [(1, Choice::Lod), (2, Choice::Full)].into();
+        assert!(!rebuild_unneeded(&dropped, &prev, Some(50_000), 0), "refused model no longer planned: rebuild to clear it");
+        let added: BTreeMap<u32, Choice> = [(1, Choice::Lod), (2, Choice::Full), (3, Choice::Full), (4, Choice::Full)].into();
+        assert!(!rebuild_unneeded(&added, &prev, Some(50_000), 0), "new full model planned: rebuild");
+    }
+
+    /// Only one rebuilding cell holds the predecessor credit at a time: another cell that
+    /// carries full-model triangles and plans full models waits for the credit instead of
+    /// rebuilding without it and dropping its own already-drawn models near the budget cap.
+    #[test]
+    fn second_rebuild_waits_for_predecessor_credit() {
+        let a = (8, 0);
+        let b = (9, 0);
+        assert!(rebuild_waits_for_credit(b, Some(a), 80_000, true), "another cell holds credit: defer rebuild");
+        assert!(!rebuild_waits_for_credit(b, None, 80_000, true), "credit free: rebuild proceeds");
+        assert!(!rebuild_waits_for_credit(b, Some(b), 80_000, true), "same cell holds credit: proceed");
+        assert!(!rebuild_waits_for_credit(b, Some(a), 0, true), "no predecessor full tris to protect: no need to wait");
+        assert!(!rebuild_waits_for_credit(b, Some(a), 80_000, false), "new plan has no full models: no need to wait");
+        // Near the cap, rebuilding `b` without its own predecessor credit would refuse its
+        // existing 80k-tri model, whereas waiting until it owns the credit admits it.
+        let near_cap = Budget { retained: FULL_TRIANGLE_BUDGET - 10_000, reserved: 0, fading: 0 };
+        assert!(!admits(near_cap, 0, 80_000, FULL_TRIANGLE_BUDGET), "without credit: existing model would be dropped");
+        assert!(admits(near_cap, 80_000, 80_000, FULL_TRIANGLE_BUDGET), "with credit: existing model is preserved");
+    }
+
+    /// `DistantState::is_full_drawn` reports true only for `Choice::Full` references whose
+    /// distant cell has faded past 0.5, so distant lights suppress synthetic glows only once
+    /// the real full model is visibly drawn.
+    #[test]
+    fn is_full_drawn_requires_choice_full_and_level_above_half() {
+        let mut st = DistantState::default();
+        let mut s = drawn_cell(0, None);
+        s.plan.insert(10, Choice::Full);
+        s.plan.insert(11, Choice::Lod);
+        s.level = 0.4;
+        st.cells.insert((4, 0), s);
+        assert!(!st.is_full_drawn((4, 0), 10), "under 0.5 fade level");
+        st.cells.get_mut(&(4, 0)).unwrap().level = 0.75;
+        assert!(st.is_full_drawn((4, 0), 10), "Choice::Full past 0.5");
+        assert!(!st.is_full_drawn((4, 0), 11), "Choice::Lod is not full-drawn");
+        assert!(!st.is_full_drawn((4, 0), 99), "missing ref");
+        assert!(!st.is_full_drawn((5, 0), 10), "missing cell");
+    }
+
     /// The re-judge scan goes on where it stopped, in a stable order, so every cell is
     /// reached however short the frames; a fit for another centre or reach is not taken.
     #[test]
@@ -2412,6 +2615,7 @@ mod tests {
             centre: None,
             waiting: default(),
             model_overrides: default(),
+            coop_areas: Vec::new(),
             travels: 0,
         }
     }

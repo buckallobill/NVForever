@@ -38,6 +38,14 @@ lock data (XLOC). 342 DNAM are 4 bytes, 2 are 3 (no unused byte).
 NOTE: TNAM is the text of a text note (DATA 1) or a topic of a voice note [documented:
 xEdit union]; kept as bytes in the schema and read by type in `GameData::notes`.
 
+[observed: Hard Luck Blues, #5321] A `fnvtool esm decode` record read of
+`FalloutNV.esm` from Fallout: New Vegas 1.4.0.525 Steam Ultimate Edition shows
+REFR `0x0013E318` with `NAME` pointing to TERM `0x0015A35B`
+(`V34MasterOverrideTerminal`). The terminal's `DNAM` has difficulty Requires Key
+and its `PNAM` points to NOTE `0x0013A727` (`V34OverseerPassword`).
+[design] Both walkthrough routes use `player.AddNote V34OverseerPassword` to stand
+in for collecting that note before the override sequence.
+
 ## 2. The hacking screen
 
 [documented: hacking_menu.xml] Font 5 (`fixedsys_comp_uniform_width`, every character
@@ -249,6 +257,11 @@ words (§8) are NVForever's own and are shown in the chosen language (`lang/READ
   at 600, 20 under the header; a line 10 under it as long as the text is wide; the list 10
   under that, 700 wide, 12 rows, each "> " and the item's text; at the bottom 30 above the
   edge a ">" prompt and, 34 right of it, the last result text.
+- Blank lines in the welcome text (`DESC`) and in a note body each take one row of line
+  height (`LINE`, 25 units) rather than two (#3478) [hypothesis: screenshots of a
+  translated terminal in #3478 show roughly half NVForever's previous double-counted gap
+  between the welcome text and the separator; an original-game observer check of blank
+  welcome lines and first-page note row count is still open].
 - Items listed: those whose conditions hold, run on the terminal reference with the
   player as target [hypothesis: 244 of the conditions run on the subject, 115 on the
   linked reference, which only makes sense from the terminal]. The list is read again
@@ -261,12 +274,21 @@ words (§8) are NVForever's own and are shown in the chosen language (`lang/READ
   from a sub menu to its parent, else out [hypothesis].
 - Scripts see menu 1055 while hacking and 1057 in the menu [documented: GECK wiki
   GetMenuTargetRef]. The world stands still.
+- A successful hack gives the XP of the terminal's difficulty class
+  (`iXPRewardHackComputer<class>`, the class by `iXPLevelHackComputer<class>`;
+  `terminal::xp`, awarded in `terminal::hacked`; experience.md §2). A lockout gives none.
 - Not built: a terminal whose script has an OnActivate block (20 terminals have a
   script) runs the block instead of opening; ShowHackingMiniGame; Lock / Unlock and
   GetLocked / GetLockLevel on terminals (they use the reference's lock data, which
-  terminals do not have); the hacking XP (`iXPRewardHackComputer*` are in the plugins);
-  the typing-out of text and its sounds; image notes; the Alternate Colors and Hide Welcome
-  flags; saving which terminals were hacked.
+  terminals do not have); the typing-out's sounds (the typing itself, §7); the Alternate Colors flag; saving which
+  terminals were hacked.
+- An image note (NOTE DATA 2 "Image") chosen from the menu shows its picture (XNAM, under
+  `textures\`) on the screen instead of its name, as large as fits under the welcome text,
+  centred, in the screen's colour; with the terminal's "Hide Welcome Text when displaying
+  Image" flag the welcome text and its separator are left off and the picture stands under
+  the header [documented: the flag's name, xEdit TERM DNAM; design: size, place, tint;
+  observer check `docs/handoff/observer-checks/6147-terminal-image-note.md`]. A picture
+  that cannot be read leaves the note's name, as before (#6147).
 
 ## 7. Drawing and keys
 
@@ -344,7 +366,29 @@ after each adjustment:
   Down choose a menu item, Enter or E takes it; Tab or Backspace go back; Esc leaves. The
   pointer lights what it is on and a click enters it. The first key or the pointer shows
   the cursor.
+- A note longer than the screen (#3409) [hypothesis: the player's memory of the original,
+  observer check 255]: Up / Down scroll it a line, no further than its last lines; Enter,
+  E or a click anywhere on the screen turns to the next page (the line after the last one
+  shown; the last page shows the note's last lines), and on the last page does nothing.
+  Tab goes back to the list.
+- The way back from a note (#8728) [design; observer check 8728-terminal-note-back]: an
+  open note names it at the right of the bottom line, after the result text: the key or
+  button that goes back a page, in brackets, and "Back" ("[Tab] Back"; "[Backspace] Back"
+  while the Tab Closes Terminals tweak is on, since Tab then closes the terminal; "[B]
+  Back" with a controller, which B goes back a page, #8304). The words are our own; the
+  original's prompt, if it has one, is not captured. Esc and the power button still leave
+  the whole terminal.
 - Times [design]: 2 s of the wait message before the menu; 1.5 s before the lockout screen.
+- Typing out (#3327) [hypothesis: the original types a page's text out as it comes up
+  (the player's report and video); its rate and order are not measured, observer check
+  254]: each page's lines type out one after another in the order the page draws them,
+  each line left to right, at 600 characters a second (`screen::TYPE_RATE`, [design]: about
+  a second for a menu page, two for the hacking screen). A line is drawn whole within a clip
+  that widens; the chosen row's box comes with its text. A page is the hacking screen, the
+  lockout screen, or a menu, sub menu or note: moving the selection, scrolling a note or
+  entering a word goes on typing where it was, and does not start again. The blocks of
+  attempts, the separator and the cursor are drawn at once. No key skips it. Its sounds
+  (`UIHackingCharSingle` / `…Multiple`, below) are not played.
 
 ## 8. Words not in the plugins
 
@@ -412,7 +456,9 @@ asked for at most once every 70 ms of real time (`nvf_play::terminal::HOVER_SOUN
 sound, and it is not played late. The rule holds the requests, not the device: a request
 whose file is still being read waits for it, so two asked 70 ms apart can start together
 (`nvf_play::sfx`). Leaving the dump does not start the wait again; a new
-hacking game starts without it. Keys (one move a press) and the menu's rows always sound.
+hacking game starts without it. Keys (one move a press) and the menu's rows are not held
+here; every menu's hover sound, these included, is held to the same 70 ms by `nvf_play::ui_sounds`
+(audio.md §12.2, #8383) [design], so only keys pressed faster than that lose a sound.
 Without it a sweep started a copy every frame the pointer reached another character, a
 run of pops at the frame rate. Check: `NVF_PLAY_TEST_TERMINAL=…,point:<index>,…` and the
 exit line "terminal hover: P changed points, F focus sounds, S suppressed" (smoke
@@ -449,3 +495,7 @@ removed word.
 `dud_when_full` when attempts already meet or exceed `ATTEMPTS`, and single-line log
 clipping for compact guesses longer than 12 characters have not been observed in the
 original plugin.
+
+## Wave 6D-9 terminal `Lock` / `GetLocked` / `GetLockLevel` parity
+
+- **`Lock` on terminals** [observed: 2026-11-25, Fallout: New Vegas 1.4.0.525 (040020D0) + xNVSE 6.4.9 + JIP LN NVSE 57.30 (5730), 10 official base masters, GSDocMitchellHouse (0x00103DF9), isolated clean-room staging (read-only PrintToConsole; zero writes to game install or Saves), committed catalog `tools/capture/nvse/catalogs/wave6d9_dialogue_quests_containers_barter.json`, `w6d9_25_terminal_lock_unlock_level_password_and_lockedout`: `PROBE|w6d9_25_terminal_lock_unlock_level_password_and_lockedout|tl=1|0(1,1)|50(2,5)|u(0,-1)|z(1,0)|lo(1=3:l2,2=3,0=3)|pw=1` and `w6d9p3_25_terminal_lock_levels`: `PROBE|w6d9p3_25_terminal_lock_levels|l1(1,1)|l4(1,4)|l5(2,5)|l50(2,5)|l0(1,0)`; no DLL, PDB, or third-party source consulted]: `Lock 0`..`Lock 4` set `GetLocked == 1` with `GetLockLevel == 0..4` (`Lock 0` sets Very Easy `0` rather than keeping the prior level), whereas `Lock 5` and `Lock 50` clamp to `5` (Requires Key) and report `GetLocked == 2`; `Unlock` clears `GetLocked == 0` and `GetLockLevel == -1`.

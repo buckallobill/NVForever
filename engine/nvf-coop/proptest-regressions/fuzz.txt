@@ -1,0 +1,11 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 4b59fd3d6d4b9f4bd98550223428d8e818259da05dcc69407dfcb26036fc0af8 # shrinks to raw = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 0, 0]
+cc d920d9431865ebbb5b0e1576ecf7864e0266a172d3bcc987f8fce0b47a7493a6 # shrinks to items = [[238], [0]], link = []
+cc 0728fc03d43f0351ef442142fd7877b1218bb4a6fef4a52703777b9d6b88c51e # shrinks to body = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0], at = Index(0), x = 1
+cc 531b5905db66bd1ee2bfd9608fc3f0b30b8a5427c97d3ad8776ded2b2fa086b1 # shrinks to body = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 129, 127]
+cc 11ecf5093eb4da24d1fa65e29c6f5f7ffad5ec3dc5d88916ca83c33fef6a496d # shrinks to body = [0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], at = Index(0), x = 1

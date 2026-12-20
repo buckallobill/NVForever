@@ -320,12 +320,64 @@ impl ScreenFx {
         }
         self.baked = true;
         self.beam = beam_image().map(|i| images.add(i));
-        let Some(band) = data.and_then(|d| d.read(SCANLINES)).and_then(|b| scanline_column(&b)).filter(|b| !b.is_empty()) else { return };
-        let column = baked_column(&band_at_depth(&band, SCANLINE_DEPTH), CANVAS.y as usize, SCANLINE_PITCH);
-        let (rgba, kept) = scanline_pixels(&column);
-        let Some(image) = column_image(rgba, SCANLINES) else { return };
+        let Some((image, kept)) = scanline_image(data) else { return };
         self.scanlines = Some(images.add(image));
         self.kept = kept;
+    }
+}
+
+/// The same decoded column used by the device, before any owner adds its image.
+fn scanline_image(data: Option<&GameData>) -> Option<(Image, f32)> {
+    let band = data.and_then(|d| d.read(SCANLINES)).and_then(|b| scanline_column(&b))
+        .filter(|b| !b.is_empty())?;
+    let column = baked_column(&band_at_depth(&band, SCANLINE_DEPTH), CANVAS.y as usize, SCANLINE_PITCH);
+    let (rgba, kept) = scanline_pixels(&column);
+    Some((column_image(rgba, SCANLINES)?, kept))
+}
+
+/// Independent dialogue art from the actual Pip-Boy picture/scanline pipeline.
+/// These handles are newly loaded here, never the gameplay ScreenFx resources.
+pub struct DialogueScreenArt {
+    background: Handle<Image>,
+    rect: Option<Rect>,
+    scanlines: Option<Handle<Image>>,
+    kept: f32,
+}
+
+impl DialogueScreenArt {
+    pub fn load(data: &GameData, images: &mut Assets<Image>, bc: bool) -> Option<Self> {
+        let mut pictures = crate::interface::Pictures::load(Some(data));
+        let (background, rect) = pictures.picture(BACKGROUND, Some(data), images, bc)?;
+        let (scanlines, kept) = scanline_image(Some(data))
+            .map_or((None, 1.0), |(image, kept)| (Some(images.add(image)), kept));
+        Some(Self { background, rect, scanlines, kept })
+    }
+
+    /// Parent supplies the actual dialogue content camera. Art never claims input.
+    pub fn spawn(&self, parent: &mut ChildSpawnerCommands, canvas: Rect) {
+        let node = || Node {
+            position_type: PositionType::Absolute,
+            left: Val::Px(canvas.min.x), top: Val::Px(canvas.min.y),
+            width: Val::Px(canvas.width()), height: Val::Px(canvas.height()),
+            ..default()
+        };
+        parent.spawn((ScreenFxNode, node(), ImageNode { rect: self.rect,
+            color: picture_tint(pipboy_rgb(), self.kept), image_mode: NodeImageMode::Stretch,
+            ..ImageNode::new(self.background.clone()) }, ZIndex(-1),
+            bevy::picking::Pickable::IGNORE, bevy::ui::FocusPolicy::Pass,
+            Name::new("Dialogue Pip-Boy actual background")));
+        if let Some(image) = &self.scanlines {
+            parent.spawn((ScreenFxNode, node(), ImageNode { image_mode: NodeImageMode::Stretch,
+                ..ImageNode::new(image.clone()) }, ZIndex(10),
+                bevy::picking::Pickable::IGNORE, bevy::ui::FocusPolicy::Pass,
+                Name::new("Dialogue Pip-Boy actual scanlines")));
+        }
+    }
+
+    /// Call after retiring this owner's nodes. Neither image came from a shared cache.
+    pub fn remove_images(self, images: &mut Assets<Image>) {
+        images.remove(self.background.id());
+        if let Some(image) = self.scanlines { images.remove(image.id()); }
     }
 }
 
@@ -483,7 +535,7 @@ pub fn draw(
 pub fn sweep(time: Res<Time<Real>>, paused: Res<crate::pause::Paused>, pip: Res<PipBoy>, mut fx: ResMut<ScreenFx>, mut frame: Local<u32>, mut beams: Query<(&mut Node, &mut Visibility, &mut ImageNode), With<ScreenFxBeam>>) {
     // Laid out in the Pip-Boy's screen texture, at its size whatever the UI scale (#1631).
     let _canvas = crate::interface::original_units();
-    if paused.0 {
+    if paused.0 || beams.is_empty() {
         return;
     }
     *frame = frame.wrapping_add(1);
@@ -491,15 +543,23 @@ pub fn sweep(time: Res<Time<Real>>, paused: Res<crate::pause::Paused>, pip: Res<
     for (mut node, mut visibility, mut image) in &mut beams {
         match beam_top(phase) {
             Some(top) => {
-                node.top = crate::interface::u(top);
-                image.rect = Some(beam_window(*frame));
-                *visibility = Visibility::Inherited;
+                let next_top = crate::interface::u(top);
+                if node.top != next_top {
+                    node.top = next_top;
+                }
+                let next_rect = Some(beam_window(*frame));
+                if image.rect != next_rect {
+                    image.rect = next_rect;
+                }
+                visibility.set_if_neq(Visibility::Inherited);
                 if !fx.swept && pip.warming.is_none() {
                     fx.swept = true;
                     info!("pipboy: the beam sweeps the screen ({BEAM_TRAVEL} s, every {BEAM_PERIOD} s)");
                 }
             }
-            None => *visibility = Visibility::Hidden,
+            None => {
+                visibility.set_if_neq(Visibility::Hidden);
+            }
         }
     }
 }
@@ -754,5 +814,46 @@ mod tests {
         app.update();
         assert!(layers(&mut app).is_empty());
         assert!(!app.world().resource::<ScreenFx>().announced);
+    }
+
+    #[test]
+    fn idle_sweep_between_passes_does_not_dirty_visibility_or_node() {
+        let mut app = app(Frame::Device);
+        app.init_resource::<Time<Real>>().init_resource::<crate::pause::Paused>();
+        app.add_systems(Update, sweep);
+        // First update spawns the beam via `draw` (initially `Visibility::Hidden`); commands apply at end of frame.
+        app.update();
+        // Advance time past the sweep travel window into the idle gap between sweeps.
+        app.world_mut().resource_mut::<Time<Real>>().advance_by(std::time::Duration::from_secs_f32(BEAM_TRAVEL + 0.5));
+        app.update();
+        // Record change ticks after entering the idle gap.
+        let (idle_node_tick, idle_vis_tick) = {
+            let world = app.world_mut();
+            let mut q = world.query_filtered::<(Ref<Node>, Ref<Visibility>), With<ScreenFxBeam>>();
+            let (node, vis) = q.single(world).expect("beam exists");
+            assert_eq!(*vis, Visibility::Hidden);
+            (node.last_changed(), vis.last_changed())
+        };
+        // A second update still in the idle gap must not advance Node or Visibility change ticks.
+        app.world_mut().resource_mut::<Time<Real>>().advance_by(std::time::Duration::from_secs_f32(0.1));
+        app.update();
+        {
+            let world = app.world_mut();
+            let mut q = world.query_filtered::<(Ref<Node>, Ref<Visibility>), With<ScreenFxBeam>>();
+            let (node, vis) = q.single(world).expect("beam exists");
+            assert_eq!(*vis, Visibility::Hidden);
+            assert_eq!(node.last_changed(), idle_node_tick, "Node should not be dirtied between sweeps");
+            assert_eq!(vis.last_changed(), idle_vis_tick, "Visibility should not be dirtied between sweeps");
+        }
+        // Advancing into the next sweep window must turn the beam back on and update its position.
+        let to_next_sweep = BEAM_PERIOD - (BEAM_TRAVEL + 0.6) + 0.1;
+        app.world_mut().resource_mut::<Time<Real>>().advance_by(std::time::Duration::from_secs_f32(to_next_sweep));
+        app.update();
+        let world = app.world_mut();
+        let mut q = world.query_filtered::<(Ref<Node>, Ref<Visibility>), With<ScreenFxBeam>>();
+        let (node, vis) = q.single(world).expect("beam exists");
+        assert_eq!(*vis, Visibility::Inherited);
+        assert_ne!(vis.last_changed(), idle_vis_tick, "Visibility should change when a new sweep begins");
+        assert_ne!(node.last_changed(), idle_node_tick, "Node should update when the beam moves");
     }
 }

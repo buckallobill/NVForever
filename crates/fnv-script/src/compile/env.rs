@@ -19,7 +19,26 @@ struct Def {
     script: Option<u32>,
     /// `NAME` of a placed reference (global).
     base: Option<u32>,
+    /// `TPLT` of an actor base (`NPC_`/`CREA`, global).
+    template: Option<u32>,
+    /// `ACBS` `template_flags` bit 9 (`Use Script`) on `NPC_`/`CREA` [documented:
+    /// `schemas/fnv/gameplay.json`, xEdit `wbTemplateFlags`; GECK wiki Template Data].
+    template_script: bool,
 }
+
+/// Template chain limit, matching `fnv_game::templates::MAX_DEPTH`.
+const MAX_TEMPLATE_DEPTH: usize = 16;
+
+/// `ACBS` `template_flags` offset (bytes 22..24) and bit 9 (`Script` / `Use Script`)
+/// [documented: `schemas/fnv/gameplay.json` NPC_/CREA ACBS].
+const ACBS_TEMPLATE_FLAGS_OFFSET: usize = 22;
+const ACBS_TEMPLATE_SCRIPT_BIT: u16 = 1 << 9;
+
+/// Upper bound (exclusive) of the engine-reserved FormID range (`0x0000_0000..0x0000_07FF`,
+/// below `fnv_esm::edit::FIRST_OBJECT_ID`). Forms in this range belong to the base game
+/// (`plugin 0`) and remain visible when compiling masterless plugins that omit `FalloutNV.esm`
+/// from `TES4` `MAST` (for example, engine-reserved globals such as `GameHour` `0x0000_0038`).
+const ENGINE_FORM_LIMIT: u32 = 0x0000_0800;
 
 pub struct LoadOrderIndex<'a> {
     lo: &'a LoadOrder<'a>,
@@ -33,6 +52,12 @@ pub struct LoadOrderIndex<'a> {
 
 fn formid(data: &[u8]) -> Option<u32> {
     Some(u32::from_le_bytes(data.get(..4)?.try_into().ok()?))
+}
+
+fn acbs_template_script(data: &[u8]) -> bool {
+    data.get(ACBS_TEMPLATE_FLAGS_OFFSET..ACBS_TEMPLATE_FLAGS_OFFSET + 2)
+        .and_then(|b| <[u8; 2]>::try_from(b).ok())
+        .is_some_and(|b| u16::from_le_bytes(b) & ACBS_TEMPLATE_SCRIPT_BIT != 0)
 }
 
 impl<'a> LoadOrderIndex<'a> {
@@ -55,13 +80,16 @@ impl<'a> LoadOrderIndex<'a> {
                     .par_iter()
                     .filter_map(|r| {
                         let form = lo.to_global(pi, r.header.form_id)?;
-                        let mut d = Def { plugin: pi, sig: r.header.sig, edid: None, script: None, base: None };
+                        let actor = matches!(&r.header.sig, b"NPC_" | b"CREA");
+                        let mut d = Def { plugin: pi, sig: r.header.sig, edid: None, script: None, base: None, template: None, template_script: false };
                         r.visit_subrecords(|sig, data| match sig {
                             b"EDID" if d.edid.is_none() => d.edid = Some(fnv_util::text::decode_z(data)),
                             b"SCRI" if d.script.is_none() => d.script = formid(data).and_then(|l| lo.to_global(pi, l)),
                             b"NAME" if d.base.is_none() && matches!(&r.header.sig, b"REFR" | b"ACHR" | b"ACRE") => {
                                 d.base = formid(data).and_then(|l| lo.to_global(pi, l))
                             }
+                            b"TPLT" if actor && d.template.is_none() => d.template = formid(data).and_then(|l| lo.to_global(pi, l)),
+                            b"ACBS" if actor => d.template_script = acbs_template_script(data),
                             _ => {}
                         })
                         .ok()?;
@@ -103,7 +131,7 @@ impl<'a> LoadOrderIndex<'a> {
     }
 
     fn def(&self, form: u32, viewer: usize) -> Option<&Def> {
-        self.defs.get(&form)?.iter().rev().find(|d| self.visible[viewer][d.plugin])
+        self.defs.get(&form)?.iter().rev().find(|d| self.visible[viewer][d.plugin] || (form < ENGINE_FORM_LIMIT && d.plugin == 0))
     }
 
     /// Every record the winning plugin holds under `form`, last first. A plugin can hold
@@ -116,14 +144,58 @@ impl<'a> LoadOrderIndex<'a> {
         let last = self.def(form, viewer).map(|d| d.plugin);
         self.defs.get(&form).into_iter().flat_map(|v| v.iter().rev()).filter(move |d| Some(d.plugin) == last)
     }
+
+    /// The script an actor base (`NPC_`/`CREA`) runs as `viewer` sees it: follow `TPLT`
+    /// while `ACBS` template flag `Use Script` (bit 9) is set, stopping on a missing
+    /// template or non-actor (such as a leveled list), and falling back to `base` on a
+    /// cycle, matching `fnv_game::GameData::base_template_source`.
+    fn actor_script(&self, base: u32, viewer: usize) -> Option<u32> {
+        let mut id = base;
+        for _ in 0..MAX_TEMPLATE_DEPTH {
+            let d = self.def(id, viewer)?;
+            if !matches!(&d.sig, b"NPC_" | b"CREA") {
+                return self.def(base, viewer)?.script;
+            }
+            match d.template.filter(|_| d.template_script) {
+                Some(t) if self.def(t, viewer).is_some_and(|td| matches!(&td.sig, b"NPC_" | b"CREA")) => id = t,
+                _ => return d.script,
+            }
+        }
+        self.def(base, viewer)?.script
+    }
+
+    /// The script a base form runs as `viewer` sees it (following `TPLT` `Use Script` on
+    /// `NPC_`/`CREA`).
+    fn base_script(&self, base: u32, viewer: usize) -> Option<u32> {
+        let d = self.def(base, viewer)?;
+        if matches!(&d.sig, b"NPC_" | b"CREA") {
+            self.actor_script(base, viewer)
+        } else {
+            d.script
+        }
+    }
 }
 
 /// Forms of the game itself that scripts name and no plugin defines: Editor ID, FormID
 /// (below 0x800, the game's own range), record type. Only what was read:
-/// `MapMarker` is 0x00000010 [observed: CASM with MCM 1.8's compiled script lists form
-/// 0x00000010 where its source says `rRef.gbo == MapMarker`; the base game's map marker
-/// references have that base, refs.md]; a static [hypothesis: nothing here reads the type].
-const BUILT_IN: [(&str, u32, [u8; 4]); 1] = [("MapMarker", 0x0000_0010, *b"STAT")];
+/// - `MapMarker` is `0x00000010` [observed: CASM with MCM 1.8's compiled script lists form
+///   `0x00000010` where its source says `rRef.gbo == MapMarker`; the base game's map marker
+///   references have that base, refs.md]; a static [hypothesis: nothing here reads the type].
+/// - `BobbyPin` is `0x0000000A` (`MISC`; `FalloutNV.esm` defines FormID `0x0000000A` with
+///   `EDID = "Lockpick"` and `FULL = "Bobby Pin"` [observed: fnvtool esm decode,
+///   FalloutNV.esm MISC 0x0000000A]). [observed: fnvtool esm decode, The Weapon Mod Menu.esp
+///   v1.2 (Nexus mod 44515) QUST WMM (0x00000ADE) stage 99]: the stage source references
+///   `BobbyPin` and its compiled `SCRO` table holds `0x0000000A` alongside `0x00000014`
+///   (`Player`) and `0x00000ADE` (`WMM`). A plugin-side rename is ruled out: [observed:
+///   fnvtool esm header and fnvtool esm inventory on The Weapon Mod Menu.esp v1.2] report
+///   `masters: []`, `overridden_forms: 0`, and no record with EDID `BobbyPin` (and
+///   `FalloutNV.esm` defines `0x0000000A` as `Lockpick`, not `BobbyPin`), matching the
+///   MCM Extender 1.6.3 (Nexus mod 93642) `NVSE/user_defined_functions/MCMExtender/OnRestart.gek`
+///   reference to `BobbyPin` with no plugin defining `BobbyPin`.
+const BUILT_IN: [(&str, u32, [u8; 4]); 2] = [
+    ("MapMarker", 0x0000_0010, *b"STAT"),
+    ("BobbyPin", 0x0000_000A, *b"MISC"),
+];
 
 fn built_in(editor_id: &str) -> Option<FormInfo> {
     BUILT_IN.iter().find(|b| b.0.eq_ignore_ascii_case(editor_id)).map(|b| FormInfo { form: b.1, sig: b.2 })
@@ -164,11 +236,20 @@ impl Env for PluginEnv<'_> {
 
     fn local_form(&self, local: u32) -> Option<u32> {
         let g = self.ix.lo.to_global(self.plugin, local)?;
-        self.ix.def(g, self.plugin).map(|_| g)
+        if self.ix.def(g, self.plugin).is_some() {
+            return Some(g);
+        }
+        (local < ENGINE_FORM_LIMIT && self.ix.def(local, self.plugin).is_some()).then_some(local)
     }
 
     fn script_vars(&self, form: u32) -> Option<Vec<VarDecl>> {
-        let script = self.ix.defs_here(form, self.plugin).find_map(|d| d.script.or_else(|| self.ix.def(d.base?, self.plugin)?.script))?;
+        let script = self.ix.defs_here(form, self.plugin).find_map(|d| {
+            if matches!(&d.sig, b"NPC_" | b"CREA") {
+                self.ix.actor_script(form, self.plugin)
+            } else {
+                d.script.or_else(|| self.ix.base_script(d.base?, self.plugin))
+            }
+        })?;
         let vis = &self.ix.visible[self.plugin];
         // The version the viewer sees; when only a later plugin's is at hand (a game reads
         // the winning records only), that one.

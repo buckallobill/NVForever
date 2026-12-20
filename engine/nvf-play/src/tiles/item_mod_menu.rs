@@ -109,9 +109,12 @@ pub const HAND_BUILT_KEYS: [&str; 13] = ["W", "S", "E", "A", "D", "xup", "xdown"
 /// What a row stands for: the weapon (`None`), or the mod in a slot.
 pub type RowKey = (FormId, Option<u8>);
 
-/// [design] A short or restructured file keeps the whole hand-built menu.
+/// [design] A short or restructured file missing core tiles keeps the whole hand-built menu.
+/// Decorative headline lines, list brackets, and legacy comparison cards are optional so UI
+/// overhauls that replace them (e.g. an alternate headline line or injected comparison panels)
+/// still draw from tiles.
 pub fn built(ui: &Ui) -> Tiled {
-    let mut paths: Vec<String> = [ITEM_MOD_MENU, BACKGROUND, MAIN, TITLE, LINE, NAME, LIST, LEFT_BRACKET, RIGHT_BRACKET, ICON, DESC, COMPARE, MOD, CANCEL].into_iter().map(str::to_owned).collect();
+    let mut paths: Vec<String> = [ITEM_MOD_MENU, BACKGROUND, MAIN, TITLE, NAME, LIST, ICON, DESC, MOD, CANCEL].into_iter().map(str::to_owned).collect();
     for button in [MOD, CANCEL] {
         paths.extend(["button_text", "PCShortcutLabel"].map(|t| format!("{button}/{t}")));
     }
@@ -119,7 +122,6 @@ pub fn built(ui: &Ui) -> Tiled {
     for piece in [list::MARKER, list::UP, list::DOWN, list::PAGE_UP, list::PAGE_DOWN] {
         paths.push(format!("{LIST}/{}/{piece}", list::SCROLLBAR));
     }
-    paths.extend(cards().paths());
     for path in &paths {
         if ui.find_tile(path).is_none() {
             return Tiled::No(format!("{path} missing"));
@@ -156,6 +158,8 @@ pub struct RowShown {
     pub text: String,
     /// The weapon worn, or the mod on it: the row's square.
     pub worn: bool,
+    /// Resolved ySI tag/icon/template for this row when ySI is active (`None` otherwise).
+    pub ysi: Option<fnv_game::ui_ysi::YsiItemDisplay>,
 }
 
 /// One whole state of the page: a frame with the same writes nothing but sizes and scroll. A
@@ -179,20 +183,23 @@ pub struct Shown {
     /// A mod's row is chosen: the Mod button acts.
     pub chosen: bool,
     pub cancel_hint: String,
+    /// Whether `apply_row_icon` should instantiate `ySIImage` row tiles (`yUI.ini`
+    /// `[Sorting and Icons] bAddInventoryIcons`, gated by `bSortingIcons`).
+    pub ysi_icons: bool,
 }
 
 impl Shown {
     /// `cmp`: the model's figures for the chosen row, `desc` the chosen mod's description.
     pub fn of(s: &Session, cmp: Option<&Compare>, desc: Option<&str>, pointer_pick: bool, navigated: u32, w: &Words) -> Self {
         let o = &s.offer;
-        let mut rows = vec![RowShown { key: (o.item, None), text: o.name.clone(), worn: o.extra.equipped }];
+        let mut rows = vec![RowShown { key: (o.item, None), text: o.name.clone(), worn: o.extra.equipped, ysi: None }];
         rows.extend(o.choices.iter().map(|ch| {
             let name = model::row_name(ch);
             let text = match ch.effect.as_deref() {
                 Some(e) => format!("{name}\n{e}"),
                 None => name,
             };
-            RowShown { key: (ch.item, Some(ch.slot)), text, worn: ch.attached }
+            RowShown { key: (ch.item, Some(ch.slot)), text, worn: ch.attached, ysi: None }
         }));
         let chosen = model::chosen(s);
         let cards = cmp.map(|c| {
@@ -219,6 +226,7 @@ impl Shown {
             cards,
             chosen: chosen.is_some(),
             cancel_hint: w.cancel_hint.clone(),
+            ysi_icons: false,
         }
     }
 }
@@ -369,6 +377,11 @@ fn write(ui: &mut Ui, s: &Shown, w: &mut Written) {
                 ui.set_trait(t, "filename", Value::Str(MARK_PICTURE.into()));
             }
         }
+        if s.ysi_icons {
+            fnv_game::ui_ysi::apply_row_icon(ui, &fnv_ui::MemSource::default(), row.tile, shown.ysi.as_ref());
+        } else {
+            fnv_game::ui_ysi::remove_row_icon(ui, row.tile);
+        }
     }
     set(ui, LIST, "_num_filtered", Value::Num(0.0));
     set(ui, LIST, "_enabled", on(true));
@@ -508,8 +521,12 @@ pub(crate) fn page(ui: &mut Ui, s: Shown, device: bool, late: bool, tiles: &mut 
             ui.update();
         }
         repair_cards::fit_meters_of(ui, &cards());
-        if let (Some(title), Some(line)) = (ui.find_tile(TITLE), ui.find_tile(LINE)) {
-            write_frame_of(ui, title, line, device, &mut w.flat);
+        if let Some(title) = ui.find_tile(TITLE) {
+            if let Some(line) = ui.find_tile(LINE) {
+                write_frame_of(ui, title, line, device, &mut w.flat);
+            } else {
+                ui.set_trait(title, "visible", on(device));
+            }
         }
         write_headline_line(ui);
         if let Some(list_tile) = ui.find_tile(LIST) {
@@ -592,7 +609,14 @@ fn pass(p: &mut ModPage<'_, '_>, late: bool) -> Option<Result<TileId, String>> {
     }
     p.tiles.waiting = false;
     p.tiles.follow_model(session.selected, late);
-    let shown = Shown::of(session, cmp.as_ref(), desc.as_deref(), p.tiles.pointer_pick, p.tiles.navigated, &Words::read(game));
+    let mut shown = Shown::of(session, cmp.as_ref(), desc.as_deref(), p.tiles.pointer_pick, p.tiles.navigated, &Words::read(game));
+    let add_icons = game.ysi_add_inventory_icons();
+    shown.ysi_icons = add_icons;
+    if add_icons {
+        for r in &mut shown.rows {
+            r.ysi = game.ysi_item_display(r.key.0);
+        }
+    }
     Some(page(&mut game.ui_tree, shown, device, late, &mut p.tiles, &mut p.fonts))
 }
 
@@ -948,7 +972,7 @@ mod tests {
     #[test]
     fn a_complete_file_builds_and_a_cut_down_one_falls_back_whole() {
         assert_eq!(built(&fixture(|s| s)), Tiled::Yes);
-        for missing in ["WMM_Background", "IMM_Headline_h2", "IMM_ItemName", "IMM_LeftBracket", "IMM_ModDesc", "IMM_ModItemHealthMeter", "IM_ModItemStat", "CI_ValueText", "PCShortcutLabel", "scrollbar_vert_marker", "IMM_ItemModListTemplateRect", "IMM_Template_ItemMarker"] {
+        for missing in ["WMM_Background", "IMM_ItemName", "IMM_ModDesc", "PCShortcutLabel", "scrollbar_vert_marker", "IMM_ItemModListTemplateRect", "IMM_Template_ItemMarker"] {
             let ui = fixture(|s| s.replace(missing, "Absent"));
             assert!(!built(&ui).yes(), "{missing}");
         }
@@ -956,6 +980,33 @@ mod tests {
         let mut ui = fixture(|s| s.replace("IMM_ModDesc", "Absent"));
         let reason = run(&mut ui, shown(0), &mut ItemModTiles::default()).unwrap_err();
         assert_eq!(reason, format!("{DESC} missing"), "the reason names the path");
+    }
+
+    #[test]
+    fn restructured_item_mod_menu_builds_without_optional_decorations_and_compare_cards() {
+        let mut ui = fixture(|s| {
+            s.replace("IMM_Headline_h2", "AbsentHeadlineLine")
+                .replace("IMM_LeftBracket", "AbsentLeftBracket")
+                .replace("IMM_RightBracket", "AbsentRightBracket")
+                .replace("IMM_CompareRect", "AbsentCompareRect")
+                .replace("IMM_ArrowIcon", "AbsentArrow")
+                .replace("IMM_ModItemHealthMeter", "AbsentMeter")
+        });
+        assert_eq!(built(&ui), Tiled::Yes);
+        let mut tiles = ItemModTiles::default();
+        assert!(page(&mut ui, shown(1), false, true, &mut tiles, &mut TestFonts).is_ok());
+        assert_eq!(number(&ui, TITLE, "visible"), 0.0, "screen mode hides title even without IMM_Headline_h2");
+        assert!(page(&mut ui, shown(1), true, true, &mut tiles, &mut TestFonts).is_ok());
+        assert_eq!(number(&ui, TITLE, "visible"), 1.0, "device mode restores title without IMM_Headline_h2");
+
+        // Vanilla fixture with IMM_Headline_h2 present preserves hiding/restoring title and line x.
+        let mut vanilla = fixture(|s| s);
+        let mut vanilla_tiles = ItemModTiles::default();
+        assert!(page(&mut vanilla, shown(1), false, true, &mut vanilla_tiles, &mut TestFonts).is_ok());
+        assert_eq!(number(&vanilla, TITLE, "visible"), 0.0);
+        assert!(page(&mut vanilla, shown(1), true, true, &mut vanilla_tiles, &mut TestFonts).is_ok());
+        assert_ne!(vanilla.get_float(&format!("{TITLE}/visible")), Some(0.0));
+        assert_eq!(number(&vanilla, LINE, "x"), 150.0);
     }
 
     #[test]

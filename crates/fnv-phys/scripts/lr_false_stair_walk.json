@@ -1,0 +1,10 @@
+{
+  "schema": "fnv.phys.walk-script/1",
+  "description": "Synthetic input, not a capture (#6041): on the treads of Lonesome Road's false stair NVDLC04FallenBuildStairColl 0x0400CA76 (NVDLC04Road02World), about 0.3 of the way up; settle, then walk up it at 115.5 units/s for 6 s.",
+  "start": [8146.0, 7868.0, 18803.0],
+  "hz": 60,
+  "segments": [
+    {"steps": 30},
+    {"steps": 360, "velocity": [32.01, -110.98]}
+  ]
+}

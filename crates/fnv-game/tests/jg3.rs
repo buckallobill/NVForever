@@ -26,6 +26,8 @@ const NOTE: u32 = 0x909;
 const NOTE2: u32 = 0x90A;
 const QUST: u32 = 0x90B;
 const QUST_NO_DELAY: u32 = 0x90C;
+const CSNO_COMPS: u32 = 0x90D;
+const QUST_COMPS: u32 = 0x90E;
 const CELL: u32 = 0x200;
 
 fn f32b(v: f32) -> Vec<u8> {
@@ -39,14 +41,35 @@ fn edid(sig: &[u8; 4], fid: u32, name: &str, rest: &[fnv_esm::raw::Subrecord]) -
 /// EFSH DATA: 308 bytes [documented: schemas/fnv/effects.json EFSH DATA, from xEdit]:
 /// flags 9 (No Membrane Shader, No Particle Shader), membrane source blend 5, fill alpha
 /// fade in 0.25 s, edge fall off 1.5, particle lifetime 3, scale key 2 time 0.75, fill
-/// colour (1, 2, 3), colour key 1 (4, 5, 6).
+/// colour (1, 2, 3), colour key 1 (4, 5, 6), colour key 2 (7, 8, 9), colour key 3
+/// (10, 11, 12), colour key 1-3 alphas (1.0, 0.75, 0.5), colour key 1-3 times
+/// (0.125, 0.375, 0.875), initial speed along normal range 12.5, initial rotation 45.0
+/// +/- 15.0, and rotation speed 22.5 +/- 5.25.
 fn efsh_data() -> Vec<u8> {
     let mut d = vec![0u8; 308];
     d[0] = 9;
     d[4..8].copy_from_slice(&5u32.to_le_bytes());
     d[16..19].copy_from_slice(&[1, 2, 3]);
     d[188..191].copy_from_slice(&[4, 5, 6]);
-    for (at, v) in [(20, 0.25f32), (52, 1.5), (132, 3.0), (184, 0.75)] {
+    d[192..195].copy_from_slice(&[7, 8, 9]);
+    d[196..199].copy_from_slice(&[10, 11, 12]);
+    for (at, v) in [
+        (20, 0.25f32),
+        (52, 1.5),
+        (132, 3.0),
+        (184, 0.75),
+        (200, 1.0),
+        (204, 0.75),
+        (208, 0.5),
+        (212, 0.125),
+        (216, 0.375),
+        (220, 0.875),
+        (224, 12.5),
+        (228, 45.0),
+        (232, 15.0),
+        (236, 22.5),
+        (240, 5.25),
+    ] {
         d[at..at + 4].copy_from_slice(&v.to_le_bytes());
     }
     d
@@ -56,6 +79,13 @@ fn efsh_data() -> Vec<u8> {
 /// reel stops, decks, max winnings 1000, the chip, the quest, the flags.
 fn csno_data() -> Vec<u8> {
     [f32b(0.5), f32b(1.5), u32s(&[1; 7]), u32s(&[4, 1000, CHIP, 0, 0])].concat()
+}
+
+/// A second casino whose DATA names its winnings quest (`casino_winnings_quest`), as the
+/// Strip's five do [observed: FalloutNV.esm, e.g. UltraLuxeCasinoData 0x00144C40 names
+/// VCasinoCompsUltraLuxe 0x00160301].
+fn csno_comps_data() -> Vec<u8> {
+    [f32b(0.5), f32b(1.5), u32s(&[1; 7]), u32s(&[4, 1000, CHIP, QUST_COMPS, 0])].concat()
 }
 
 fn plugin_bytes() -> Vec<u8> {
@@ -77,7 +107,11 @@ fn plugin_bytes() -> Vec<u8> {
         ],
     );
     let chip = [edid(b"CHIP", CHIP, "TestChip", &[]), edid(b"CHIP", CHIP2, "TestChip2", &[])].concat();
-    let csno = edid(b"CSNO", CSNO, "TestCasino", &[sub(b"FULL", z("Test Casino")), sub(b"DATA", csno_data())]);
+    let csno = [
+        edid(b"CSNO", CSNO, "TestCasino", &[sub(b"FULL", z("Test Casino")), sub(b"DATA", csno_data())]),
+        edid(b"CSNO", CSNO_COMPS, "TestCompsCasino", &[sub(b"FULL", z("Test Comps Casino")), sub(b"DATA", csno_comps_data())]),
+    ]
+    .concat();
     let note = [edid(b"NOTE", NOTE, "TestNote", &[]), edid(b"NOTE", NOTE2, "TestNote2", &[])].concat();
     let term = [
         edid(
@@ -100,7 +134,13 @@ fn plugin_bytes() -> Vec<u8> {
     ]
     .concat();
     // Quest delay 0.5 s; the other has none (5 s).
-    let qust = [edid(b"QUST", QUST, "TestQuest", &[sub(b"DATA", [vec![0, 50, 0, 0], f32b(0.5)].concat())]), edid(b"QUST", QUST_NO_DELAY, "TestQuestNoDelay", &[sub(b"DATA", vec![0, 50, 0, 0])])].concat();
+    let qust = [
+        edid(b"QUST", QUST, "TestQuest", &[sub(b"DATA", [vec![0, 50, 0, 0], f32b(0.5)].concat())]),
+        edid(b"QUST", QUST_NO_DELAY, "TestQuestNoDelay", &[sub(b"DATA", vec![0, 50, 0, 0])]),
+        // Not Start Game Enabled, as the Atomic Wrangler's and Vikki & Vance's are.
+        edid(b"QUST", QUST_COMPS, "TestWinningsQuest", &[sub(b"DATA", vec![0, 60, 0, 0])]),
+    ]
+    .concat();
     let cell = record(b"CELL", 0, CELL, &[sub(b"EDID", z("TestCell"))]);
     [
         tes4(),
@@ -170,12 +210,33 @@ fn effect_shader_traits_and_textures() {
     for (t, want) in [(0, 9.0), (1, 5.0), (5, 0.25), (13, 1.5), (33, 3.0), (46, 0.75), (2, 0.0)] {
         assert_eq!(n(&mut g, &format!("GetEffectShaderTraitNumeric TestShader {t}")), want, "trait {t}");
     }
-    // The colours as one number (red × 65536 + green × 256 + blue); 47 is colour key 1;
-    // past it 0 [observed: jg3].
+    // The colours as one number (red × 65536 + green × 256 + blue); 47-49 are colour
+    // keys 1-3 and 50-52 are colour keys 1-3 alpha [observed: jg3; Wave 4
+    // jg_03_efsh_trait_beyond_47 and w4d_30_jg_efsh_47_to_52]. Traits 53-60 continue
+    // through the remaining sequential numeric EFSH DATA fields (see docs/spec-notes/ext-jg3.md); < 0 and
+    // > 60 return 0 [design].
     assert_eq!(n(&mut g, "GetEffectShaderTraitNumeric TestShader 4"), 66051.0);
     assert_eq!(n(&mut g, "GetEffectShaderTraitNumeric TestShader 14"), 0.0);
     assert_eq!(n(&mut g, "GetEffectShaderTraitNumeric TestShader 47"), 263430.0);
+    assert_eq!(n(&mut g, "GetEffectShaderTraitNumeric TestShader 48"), 460809.0);
+    assert_eq!(n(&mut g, "GetEffectShaderTraitNumeric TestShader 49"), 658188.0);
+    assert_eq!(n(&mut g, "GetEffectShaderTraitNumeric TestShader 50"), 1.0);
+    for (t, want) in [
+        (51, 0.75),
+        (52, 0.5),
+        (53, 0.125),
+        (54, 0.375),
+        (55, 0.875),
+        (56, 12.5),
+        (57, 45.0),
+        (58, 15.0),
+        (59, 22.5),
+        (60, 5.25),
+    ] {
+        assert_eq!(n(&mut g, &format!("GetEffectShaderTraitNumeric TestShader {t}")), want, "trait {t}");
+    }
     assert_eq!(n(&mut g, "GetEffectShaderTraitNumeric TestShader -1"), 0.0);
+    assert_eq!(n(&mut g, "GetEffectShaderTraitNumeric TestShader 61"), 0.0);
     // The setter returns 1 and takes every trait the getter reads, past 42 too.
     assert_eq!(n(&mut g, "SetEffectShaderTraitNumeric TestShader 13 2.5"), 1.0);
     assert_eq!(n(&mut g, "GetEffectShaderTraitNumeric TestShader 13"), 2.5);
@@ -183,7 +244,35 @@ fn effect_shader_traits_and_textures() {
     assert_eq!(n(&mut g, "GetEffectShaderTraitNumeric TestShader 46"), 9.0);
     assert_eq!(n(&mut g, "SetEffectShaderTraitNumeric TestShader 4 255"), 1.0);
     assert_eq!(n(&mut g, "GetEffectShaderTraitNumeric TestShader 4"), 255.0);
-    assert_eq!(n(&mut g, "SetEffectShaderTraitNumeric TestShader 48 1"), 0.0);
+    // Trait 4 wraps modulo 24 bits (16777216 -> 0, -5 -> 16777211) [observed: w6d3p3_28];
+    // sibling colour traits 14, 47, 48, 49 [hypothesis].
+    assert_eq!(n(&mut g, "SetEffectShaderTraitNumeric TestShader 4 16777216"), 1.0);
+    assert_eq!(n(&mut g, "GetEffectShaderTraitNumeric TestShader 4"), 0.0);
+    assert_eq!(n(&mut g, "SetEffectShaderTraitNumeric TestShader 4 -5"), 1.0);
+    assert_eq!(n(&mut g, "GetEffectShaderTraitNumeric TestShader 4"), 16_777_211.0);
+    assert_eq!(n(&mut g, "SetEffectShaderTraitNumeric TestShader 48 65536"), 1.0);
+    assert_eq!(n(&mut g, "GetEffectShaderTraitNumeric TestShader 48"), 65536.0);
+    assert_eq!(n(&mut g, "SetEffectShaderTraitNumeric TestShader 49 1122334"), 1.0);
+    assert_eq!(n(&mut g, "GetEffectShaderTraitNumeric TestShader 49"), 1122334.0);
+    assert_eq!(n(&mut g, "SetEffectShaderTraitNumeric TestShader 50 0.5"), 1.0);
+    assert_eq!(n(&mut g, "GetEffectShaderTraitNumeric TestShader 50"), 0.5);
+    for (t, new_val) in [
+        (51, 0.5),
+        (52, 0.25),
+        (53, 0.25),
+        (54, 0.5),
+        (55, 0.75),
+        (56, 25.0),
+        (57, 90.0),
+        (58, 30.0),
+        (59, 11.25),
+        (60, 2.5),
+    ] {
+        assert_eq!(n(&mut g, &format!("SetEffectShaderTraitNumeric TestShader {t} {new_val}")), 1.0, "set trait {t}");
+        assert_eq!(n(&mut g, &format!("GetEffectShaderTraitNumeric TestShader {t}")), new_val, "round-trip trait {t}");
+    }
+    assert_eq!(n(&mut g, "SetEffectShaderTraitNumeric TestShader -1 1"), 0.0);
+    assert_eq!(n(&mut g, "SetEffectShaderTraitNumeric TestShader 61 1"), 0.0);
     assert_eq!(n(&mut g, "SetEffectShaderTraitNumeric TestShader 1 7.9"), 1.0);
     assert_eq!(n(&mut g, "GetEffectShaderTraitNumeric TestShader 1"), 7.0, "an enum keeps a whole number");
     // Textures: 0 fill (ICON), 1 particle (ICO2, none here), 2 holes (NAM7).
@@ -248,35 +337,72 @@ fn casino_chip_and_winnings() {
 }
 
 #[test]
-fn casino_level_source_reaches_the_table_ban_and_saved_standing_without_changing_earnings() {
+fn casino_level_source_noop_on_untouched_and_writes_quarter_earnings_on_tracked_casino() {
     use fnv_game::casino::{opening, Closed};
-    let f = fixture(); let mut g = game(&f);
+    let f = fixture();
+    let mut g = game(&f);
     g.player.casino_levels.insert(FormId(0xABC), 2);
-    for level in 0..=4 {
+
+    // Untouched casino: SetCasinoWinningsLevel 1..=4 is a no-op (leaves earnings and level
+    // absent/0, matching the 2026-11-22 live probe on Atomic Wrangler, #3474).
+    for level in 1..=4 {
         q(&mut g, &format!("SetCasinoWinningsLevel TestCasino {level}"));
-        assert_eq!(n(&mut g, "GetCasinoWinningsLevel TestCasino"), f64::from(level));
-        assert_eq!(opening(&g, FormId(CSNO), 10, 1000), if level == 4 { Err(Closed::Banned) } else { Ok(()) });
+        assert_eq!(n(&mut g, "GetCasinoWinningsLevel TestCasino"), 0.0);
+        assert_eq!(n(&mut g, "GetCasinoWinnings TestCasino"), 0.0);
         assert_eq!(g.player.casino_earnings.get(&FormId(CSNO)), None);
+        assert_eq!(g.player.casino_levels.get(&FormId(CSNO)), None);
+        assert_eq!(opening(&g, FormId(CSNO), 10, 1000), Ok(()));
         assert_eq!(g.player.casino_levels[&FormId(0xABC)], 2);
     }
+
+    // Tracked casino (max_winnings = 1000): SetCasinoWinningsLevel writes net earnings
+    // `level * max_winnings / 4` and updates saved standing (#3474).
+    q(&mut g, "SetCasinoWinnings TestCasino 1000");
+    assert_eq!(n(&mut g, "GetCasinoWinnings TestCasino"), 1000.0);
+    assert_eq!(n(&mut g, "GetCasinoWinningsLevel TestCasino"), 4.0);
+    for (level, want_earnings) in [(2, 500i64), (4, 1000), (1, 250), (3, 750), (0, 0), (4, 1000)] {
+        q(&mut g, &format!("SetCasinoWinningsLevel TestCasino {level}"));
+        assert_eq!(n(&mut g, "GetCasinoWinningsLevel TestCasino"), f64::from(level));
+        assert_eq!(n(&mut g, "GetCasinoWinnings TestCasino"), want_earnings as f64);
+        assert_eq!(g.player.casino_earnings[&FormId(CSNO)], want_earnings);
+        assert_eq!(g.player.casino_levels[&FormId(CSNO)], level);
+        assert_eq!(opening(&g, FormId(CSNO), 10, 1000), if level == 4 { Err(Closed::Banned) } else { Ok(()) });
+        assert_eq!(g.player.casino_levels[&FormId(0xABC)], 2);
+    }
+
     let saved = g.checked_snapshot().unwrap();
     let world = World::restore(&f.forms, &f.refs, &saved.sim).unwrap();
     let mut back = Game::restore(&f.data, world, g.cfg, &saved).unwrap();
     assert_eq!(n(&mut back, "GetCasinoWinningsLevel TestCasino"), 4.0);
+    assert_eq!(n(&mut back, "GetCasinoWinnings TestCasino"), 1000.0);
+    assert_eq!(opening(&back, FormId(CSNO), 10, 1000), Err(Closed::Banned));
+
+    // Under bNoCasinoBans, SetCasinoWinningsLevel 4 still writes max earnings (1000) and raw
+    // level 4 while GetCasinoWinningsLevel reports 3 and table opening remains allowed.
+    back.tweaks.no_casino_bans = true;
+    q(&mut back, "SetCasinoWinningsLevel TestCasino 2");
+    assert_eq!(n(&mut back, "GetCasinoWinnings TestCasino"), 500.0);
+    assert_eq!(n(&mut back, "GetCasinoWinningsLevel TestCasino"), 2.0);
+    q(&mut back, "SetCasinoWinningsLevel TestCasino 4");
+    assert_eq!(n(&mut back, "GetCasinoWinnings TestCasino"), 1000.0);
+    assert_eq!(back.player.casino_levels[&FormId(CSNO)], 4);
+    assert_eq!(n(&mut back, "GetCasinoWinningsLevel TestCasino"), 3.0);
+    assert_eq!(opening(&back, FormId(CSNO), 10, 1000), Ok(()));
+
+    // With bNoCasinoBans off, lowering the level lowers net earnings too and lifts the ban.
+    back.tweaks.no_casino_bans = false;
     assert_eq!(opening(&back, FormId(CSNO), 10, 1000), Err(Closed::Banned));
     q(&mut back, "SetCasinoWinningsLevel TestCasino 1");
-    assert_eq!(opening(&back, FormId(CSNO), 10, 1000), Ok(()));
-    fnv_game::casino::add_earnings(&mut back, FormId(CSNO), 1000, 1000);
-    q(&mut back, "SetCasinoWinningsLevel TestCasino 0");
-    assert_eq!(back.player.casino_earnings[&FormId(CSNO)], 1000);
-    assert_eq!(opening(&back, FormId(CSNO), 10, 1000), Err(Closed::Banned), "earnings ban remains");
-    back.tweaks.no_casino_bans = true;
+    assert_eq!(back.player.casino_earnings[&FormId(CSNO)], 250);
+    assert_eq!(back.player.casino_levels[&FormId(CSNO)], 1);
     assert_eq!(opening(&back, FormId(CSNO), 10, 1000), Ok(()));
 }
 
 #[test]
 fn casino_level_source_rejects_invalid_forms_and_levels_without_mutating_standing() {
-    let f = fixture(); let mut g = game(&f);
+    let f = fixture();
+    let mut g = game(&f);
+    q(&mut g, "SetCasinoWinnings TestCasino 500");
     q(&mut g, "SetCasinoWinningsLevel TestCasino 2");
     for args in ["TestNote 4", "0 4", "TestCasino -1", "TestCasino 5", "TestCasino 1.5", "TestCasino (Pow10 400)", "TestCasino"] {
         let before = g.checked_snapshot().unwrap();
@@ -325,12 +451,15 @@ fn no_casino_bans_source_and_actual_dialogue_condition_follow_the_table_opening_
 fn no_casino_bans_preserves_reward_stages_and_existing_missing_entry_behavior() {
     let f = fixture();
     let mut g = game(&f);
+    // Seed TestCasino so it is tracked before stepping through reward stages 0..=3 (#3474).
+    q(&mut g, "SetCasinoWinnings TestCasino 0");
     for enabled in [false, true] {
         g.tweaks.no_casino_bans = enabled;
         for stage in 0..=3 {
             q(&mut g, &format!("SetCasinoWinningsLevel TestCasino {stage}"));
             assert_eq!(n(&mut g, "GetCasinoWinningsLevel TestCasino"), f64::from(stage));
             assert_eq!(n(&mut g, "GetCasinoWinningStage TestCasino"), f64::from(stage));
+            assert_eq!(n(&mut g, "GetCasinoWinnings TestCasino"), f64::from(stage * 250));
             assert_eq!(g.player.casino_levels[&FormId(CSNO)], stage);
         }
         let before = g.player.casino_levels.clone();
@@ -349,7 +478,7 @@ fn no_casino_bans_changes_real_source_reward_and_ban_branch_outputs_without_vers
         q(&mut g, "if (GetCasinoWinningsLevel TestCasino) == 4\nPlayerREF.AddItem TestChip 1\nelseif (GetCasinoWinningsLevel TestCasino) == 3\nPlayerREF.AddItem TestChip2 1\nendif");
         assert_eq!(g.world.item_count(FormId::PLAYER_REF, FormId(CHIP)).unwrap(), if enabled { 0 } else { 1 });
         assert_eq!(g.world.item_count(FormId::PLAYER_REF, FormId(CHIP2)).unwrap(), if enabled { 1 } else { 0 });
-        assert_eq!(n(&mut g, "GetPluginVersion \"lStewieAl's Tweaks\""), 941.0);
+        assert_eq!(n(&mut g, "GetPluginVersion \"lStewieAl's Tweaks\""), 975.0);
         assert_eq!(g.player.casino_earnings[&FormId(CSNO)], 1000);
     }
 }
@@ -371,6 +500,49 @@ fn no_casino_bans_restore_keeps_raw_standing_and_reapplies_only_the_existing_opt
     back.tweaks.no_casino_bans = false;
     assert_eq!(n(&mut back, "GetCasinoWinningsLevel TestCasino"), 4.0);
     assert_eq!(back.player.casino_earnings[&FormId(CSNO)], 1000);
+}
+
+/// #7219: the casino's winnings quest (CSNO DATA) is started once the winnings level is 1
+/// or more, and again after a comp line's StopQuest when the level rises (blackjack.md §4
+/// "The winnings quest"); a casino without one, or a level of 0, starts nothing.
+#[test]
+fn winnings_quest_starts_at_each_level_after_a_comp_stops_it() {
+    let f = fixture();
+    let mut g = game(&f);
+    let running = |g: &Game| g.quest_state(FormId(QUST_COMPS)).running;
+    assert!(!running(&g));
+    assert_eq!(f.data.casinos[&FormId(CSNO_COMPS)].quest, Some(FormId(QUST_COMPS)));
+
+    // A losing round and a win still under level 1 start nothing.
+    fnv_game::casino::add_earnings(&mut g, FormId(CSNO_COMPS), -100, 1000);
+    fnv_game::casino::add_earnings(&mut g, FormId(CSNO_COMPS), 300, 1000);
+    assert!(!running(&g), "level 0: the quest waits");
+
+    // Level 1 (a quarter of 1000): the quest starts.
+    fnv_game::casino::add_earnings(&mut g, FormId(CSNO_COMPS), 100, 1000);
+    assert_eq!(g.player.casino_levels[&FormId(CSNO_COMPS)], 1);
+    assert!(running(&g), "level 1: the winnings quest starts");
+
+    // The Small Fry line's end script stops it (VCasinoCompsUltraLuxe's lines do).
+    q(&mut g, "StopQuest TestWinningsQuest");
+    assert!(!running(&g));
+    // Level 2: started again, so the Big Winner comp can come.
+    fnv_game::casino::add_earnings(&mut g, FormId(CSNO_COMPS), 300, 1000);
+    assert_eq!(g.player.casino_levels[&FormId(CSNO_COMPS)], 2);
+    assert!(running(&g), "level 2: started again after the comp line stopped it");
+
+    // The script setters do the same: SetCasinoWinnings (JG), SetCasinoWinningsLevel, SetCasinoBan (ITR).
+    for set in ["SetCasinoWinnings TestCompsCasino 800", "SetCasinoWinningsLevel TestCompsCasino 3", "SetCasinoBan TestCompsCasino 1"] {
+        q(&mut g, "StopQuest TestWinningsQuest");
+        q(&mut g, set);
+        assert!(running(&g), "{set}");
+    }
+
+    // The other casino names no quest: its rounds start none.
+    let others = |g: &Game| [QUST, QUST_NO_DELAY].map(|id| g.quest_state(FormId(id)).running);
+    let before = others(&g);
+    fnv_game::casino::add_earnings(&mut g, FormId(CSNO), 900, 1000);
+    assert_eq!(others(&g), before);
 }
 
 #[test]
@@ -436,7 +608,7 @@ fn casino_menu_close_events_fire_on_documented_menu_codes_1080_1081_1082() {
     g.open_menu(fnv_game::caravan::MENU_CODE);
     assert_eq!(g.close_menu(), Some(fnv_game::caravan::MENU_CODE));
     assert_eq!(g.world.item_count(FormId::PLAYER_REF, FormId(CHIP)).unwrap(), 1080 + 1081 + 1082);
-    assert_eq!(n(&mut g, "GetPluginVersion \"lStewieAl's Tweaks\""), 941.0);
+    assert_eq!(n(&mut g, "GetPluginVersion \"lStewieAl's Tweaks\""), 975.0);
 }
 
 #[test]

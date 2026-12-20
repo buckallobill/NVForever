@@ -28,6 +28,25 @@ fn sequence(alias: FormId) -> Option<u32> {
 }
 
 impl GameSnapshot {
+    /// Put back the retired scene records a load with another load order took out before
+    /// its FormID walk (#7411): `bases` with each `original` already in the current load
+    /// order, and the tombstones (deleted reference -> alias) that name them. Aliases are
+    /// runtime identities, not plugin records, so they come back unchanged. When none is
+    /// left (every original's plugin is gone) the snapshot takes the format without
+    /// retired provenance, as a save made without them would have.
+    pub fn put_back_retired_scenes(&mut self, bases: BTreeMap<FormId, RetiredSceneBase>, tombstones: BTreeMap<FormId, FormId>) {
+        self.sim.deleted_created.extend(tombstones);
+        self.retired_scene_bases = bases;
+        if self.retired_scene_bases.is_empty() {
+            self.clone_sequence_floor = None;
+            match self.format.as_str() {
+                FORMAT => self.format = crate::game::SNAPSHOT_FORMAT.into(),
+                FORMAT_WITH_LAMBDAS => self.format = crate::game::LAMBDA_SNAPSHOT_FORMAT.into(),
+                _ => {}
+            }
+        }
+    }
+
     pub(crate) fn check_retired_scene_bases(&self) -> Result<(), String> {
         let versioned = matches!(self.format.as_str(), FORMAT | FORMAT_WITH_LAMBDAS);
         if self.retired_scene_bases.is_empty() {
@@ -51,11 +70,14 @@ impl GameSnapshot {
                 || descriptor.original.0 == 0 || descriptor.original == alias
                 || self.retired_scene_bases.contains_key(&descriptor.original)
                 || self.sim.refs.contains_key(&alias) || self.sim.deleted_created.contains_key(&alias)
-                || !matches!(&descriptor.kind, b"STAT" | b"MSTT" | b"PROJ")
+                || !fnv_sim::world::TemporarySceneBase::supports_kind(descriptor.kind)
                 || self.sim.refs.values().any(|state| state.base == alias)
                 || self.sim.deleted_created.iter().any(|(id, base)| *base == alias && (!id.is_dynamic() || self.sim.refs.contains_key(id) || id.0 >= self.sim.next_dynamic))
             {
                 return Err("inconsistent retired scene provenance or live reference".into());
+            }
+            if self.sim.refs.values().any(|state| state.inventory.as_ref().is_some_and(|inv| inv.count(alias) > 0)) {
+                return Err(format!("saving an inventory item of temporary cloned base {alias} is not supported yet"));
             }
         }
         Ok(())
@@ -63,6 +85,52 @@ impl GameSnapshot {
 }
 
 impl Game<'_> {
+    /// Omit placed references of temporary scene clones (STAT, MSTT, PROJ, MISC:
+    /// every kind with an admitted scene descriptor) and carried temporary MISC
+    /// items from the save copy, retaining their retired reference IDs as
+    /// tombstones. The live inventories and placements are untouched (#6808).
+    pub(crate) fn omit_temporary_scene_refs(&self, sim: &mut fnv_sim::world::Snapshot) -> BTreeSet<FormId> {
+        let misc: BTreeSet<_> = self.clones.iter()
+            .filter_map(|(&alias, &original)| (self.data.sig(original) == Some(*b"MISC")).then_some(alias))
+            .collect();
+        let mut omitted = BTreeSet::new();
+        if self.clones.is_empty() {
+            return omitted;
+        }
+        let deleted = &mut sim.deleted_created;
+        sim.refs.retain(|&id, state| {
+            if id.is_dynamic() && self.clones.contains_key(&state.base) && self.world.temporary_scene_base(state.base).is_some() {
+                omitted.insert(id);
+                deleted.insert(id, state.base);
+                return false;
+            }
+            if let Some(inv) = state.inventory.as_mut() {
+                let stacks: Vec<_> = inv.iter()
+                    .filter_map(|(item, _)| misc.contains(&item).then_some(item))
+                    .collect();
+                for alias in stacks {
+                    inv.remove(alias, i32::MAX);
+                }
+            }
+            true
+        });
+        omitted
+    }
+
+    /// Say in the log which live temporary scene references a save leaves out.
+    pub(crate) fn log_temporary_scene_omission(&self, snapshot: &GameSnapshot) {
+        let omitted: Vec<_> = snapshot.sim.deleted_created.iter()
+            .filter(|(id, base)| self.world.temporary_scene_base(**base).is_some() && self.world.peek(**id).is_some_and(|s| !s.deleted()))
+            .collect();
+        if let Some((reference, base)) = omitted.first() {
+            let original = self.unclone(**base);
+            tracing::warn!(
+                "save: left out {} placed reference(s) of temporary cloned bases (first {reference}, base {base}, clone of {original}); temporary clones are not saved, so these references are gone after loading",
+                omitted.len()
+            );
+        }
+    }
+
     pub(crate) fn retired_scene_snapshot(&self, sim: &fnv_sim::world::Snapshot) -> BTreeMap<FormId, RetiredSceneBase> {
         let bases: BTreeSet<_> = sim.deleted_created.values().copied().collect();
         let mut saved: BTreeMap<_, _> = self.retired_scene_bases.iter()

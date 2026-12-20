@@ -70,8 +70,8 @@ names]. Locations Discovered also counts the map markers found (`found_markers`)
 | Health From Food, Water Consumed | a food item (ENIT Food): the health it restores; one water when it lowers dehydration [hypothesis] | same |
 | Times Addicted | an addiction roll that addicts | `Game::ingest` |
 | Mines Disarmed | the player disarms a placed mine | `Game::default_activation` |
-| Speech Successes | a Fallout 3 style speech challenge line is said (the roll is not modelled, dialogue.md §3.3), or the player picks the pass line of a New Vegas Speech check (KNAM, its condition `GetActorValue Speech >= N` met) [hypothesis: by the name; observer-checks.md item 70] | `Game::choose` |
-| Speech Failures | the player picks the fail line of a New Vegas Speech check (`< N`) [hypothesis, same]. Checks of other skills and perks count neither [hypothesis, same] | `Game::choose` |
+| Speech Successes | a Fallout 3 style speech challenge roll passes (dialogue.md §3.3, #3406), or the player picks the pass line of a New Vegas Speech check (KNAM, its condition `GetActorValue Speech >= N` met) [hypothesis: by the name; observer-checks.md item 70] | `Game::choose` |
+| Speech Failures | a Fallout 3 style speech challenge roll fails (dialogue.md §3.3, #3406), or the player picks the fail line of a New Vegas Speech check (`< N`) [hypothesis, same]. Checks of other skills and perks count neither [hypothesis, same] | `Game::choose` |
 | Challenges Completed | a challenge completes (each time for a recurring one) [hypothesis] | `functions::ui` |
 | Books Read | the player reads a skill book (one per book; books that teach nothing do not count) [hypothesis] ([skill-books](skill-books.md) §5) | `Game::read_book` |
 | Have Limbs Crippled | a hit cripples one of the player's limbs | `Game::hit` |
@@ -117,10 +117,24 @@ The General list shows the 43 names in code order with their counters
   build it at that scale too). Below 0.001 the reference has no collision and is drawn at
   0.001 (`SetScale 0`) [design]. An actor's collision is its walker's capsule, unchanged.
 - Does the original's SetScale also scale an actor's speed or reach? Not known; not done.
+- **`ModScale delta`** (catalogue-unnumbered vanilla function wired as a named source
+  call via `functions::objects::handles_source` / `call_source` in `Host::ext_call` and
+  in `functions::console::registry` via `table.unnumbered`, mirroring `SetDefaultOpen`):
+  adds `delta` to the calling reference's current scale and clamps the result to
+  `[0.5, 2.0]`, updating `RefState::scale`, `Game::turned`, and emitting
+  `EventKind::Scaled` (non-finite deltas are ignored as a no-op [design]); `SetScale`
+  accepts unclamped positive scales (`0.05`, `15.0`) and applies on a subsequent frame
+  while `ModScale` reads back immediately [documented: GECK wiki ModScale; observed:
+  Fallout: New Vegas 1.4.0.525 (040020D0) + xNVSE 6.4.9 + JIP LN NVSE 57.30 (5730),
+  2026-11-25, `GSDocMitchellHouse` (`0x00103DF9`), 10 official base masters, read-only
+  console probe `w6d10_06_scale_get_set_modscale_xscl_and_clamps`
+  (`tools/capture/nvse/catalogs/wave6d10_world_weather_water_map.json`):
+  `PROBE|w6d10_06_scale_get_set_modscale_xscl_and_clamps|xscl(2.00,0.50,1.00)|same15=1.00|d0=1.00|mod(st=2,1.50,1.25,0.50,2.00)|post(1.5=1.50,0.05=0.05,hi=15.00)`;
+  zero DLL, PDB, or third-party source consulted].
 
 ## 6. Checks
 
 - `cargo test -p fnv-game --release`: `misc_stats` unit tests (codes, ingestible kinds) and
   `functions.rs` `misc_stats_count_and_set_scale_is_kept_on_the_reference`;
   `nvforever` `actor_scale` unit test.
-- Smoke: `misc-stats-scale` (`tools/smoke/scenarios.toml`).
+- Smoke: `misc-stats-scale` (`tools/smoke/scenarios/`).

@@ -37,10 +37,12 @@
 //!   iHeavyArmorStealthPenalty for medium or heavy armour in the torso slot.
 //!
 //! Thresholds [documented: same page]: above 0 the target is detected; above
-//! fSneakNoticedMin (−20) it is noticed (the alert threshold); else it is hidden.
+//! fSneakNoticedMin (−20) it is noticed (the alert threshold); else it is hidden. The
+//! detected threshold is the game setting fSneakSeenMin where the load order or a run-time
+//! change has it, else 0 [hypothesis: the setting's name; issue #7365].
 //!
 //! The model is split so it can be tested without a world: [`Settings`] (the game
-//! settings, read once), [`Pair`] (what the two actors' records and actor values say,
+//! settings, read once and again after a run-time change, `fnv_sim::World::settings_generation`), [`Pair`] (what the two actors' records and actor values say,
 //! [`Game::detection_pair`]) and [`Situation`] (what the world shows this moment: distance,
 //! sight, light, movement; the engine's to measure). [`Detections`] holds the latest
 //! value of each pair for the script functions.
@@ -97,6 +99,11 @@ pub struct Settings {
     pub heavy_armor_penalty: f64,
     /// The alert threshold, fSneakNoticedMin.
     pub noticed_min: f64,
+    /// The detected threshold, fSneakSeenMin [hypothesis: the setting's name, #7365].
+    pub seen_min: f64,
+    /// Half the field of view, degrees: half of fDetectionViewCone
+    /// ([`crate::sight::in_view`]) [hypothesis: the setting's name, #7365].
+    pub view_cone_half: f64,
     /// The firing sound levels, iSoundLevelLoud, Normal and Silent.
     pub sound_loud: f64,
     pub sound_normal: f64,
@@ -134,6 +141,8 @@ impl Default for Settings {
             medium_armor_penalty: 10.0,
             heavy_armor_penalty: 20.0,
             noticed_min: -20.0,
+            seen_min: 0.0,
+            view_cone_half: crate::sight::HALF_FIELD_OF_VIEW as f64,
             sound_loud: 100.0,
             sound_normal: 50.0,
             sound_silent: 10.0,
@@ -177,6 +186,8 @@ impl Settings {
             medium_armor_penalty: s("iMediumArmorStealthPenalty", d.medium_armor_penalty),
             heavy_armor_penalty: s("iHeavyArmorStealthPenalty", d.heavy_armor_penalty),
             noticed_min: s("fSneakNoticedMin", d.noticed_min),
+            seen_min: s("fSneakSeenMin", d.seen_min),
+            view_cone_half: s("fDetectionViewCone", 2.0 * d.view_cone_half) / 2.0,
             sound_loud: s("iSoundLevelLoud", d.sound_loud),
             sound_normal: s("iSoundLevelNormal", d.sound_normal),
             sound_silent: s("iSoundLevelSilent", d.sound_silent),
@@ -216,7 +227,7 @@ impl Settings {
 
     /// The band a detection value falls in.
     pub fn band(&self, value: f64) -> Band {
-        if value > 0.0 {
+        if value > self.seen_min {
             Band::Detected
         } else if value > self.noticed_min {
             Band::Noticed
@@ -268,12 +279,16 @@ impl Settings {
             + if s.detector_asleep { self.sleep_bonus } else { 0.0 }
             + if s.in_combat_with_someone_else { self.combat_mod } else { 0.0 };
         let detector_skill = a * perception_skill * state;
-        // The target's Sneak counts only against an actor that sees it, or hears it: an
-        // unseen, silent target reads the same sneaking or standing, by distance alone
-        // [observed: jip_detection, observer-jip-audit-2026-10-25.md §3.2: -12 to -14
-        // within 500, -32 to -33 at 3,000-4,000, standing or sneaking; #969]. Kept when
-        // there is sound [hypothesis: no unseen, noisy case was captured].
-        let target_skill = if s.sneaking && (seen || sound > 0.0) {
+        // The target's Sneak counts whenever it sneaks, seen or not, heard or not
+        // [documented: GECK wiki Category:Detection, TargetSkill = sneaking · (...)]: behind
+        // an interior wall standing -27, sneaking at Sneak 15 -62 and at Sneak 100 -97;
+        // outside the field of view standing -14, sneaking at Sneak 50 -67 [observed: probes
+        // w7_s1_03_fov_cone_and_wall_los and w7_s2_02_sound_levels_and_unseen_sneak,
+        // 1.4.0.525; #7031]. This revises #969, which read unseen, silent targets the same
+        // sneaking or standing [observed then: jip_detection,
+        // observer-jip-audit-2026-10-25.md §3.2; docs/design/detection.md §2 keeps it as
+        // history].
+        let target_skill = if s.sneaking {
             let penalty = match p.target_armor_class {
                 ArmorClass::Heavy => self.heavy_armor_penalty,
                 ArmorClass::Medium => self.medium_armor_penalty,
@@ -288,7 +303,7 @@ impl Settings {
         };
 
         let value = self.base_value + sound + visual + self.skill_mult * (detector_skill - target_skill);
-        Detection { value, band: self.band(value), attenuation: a, sound, visual, detector_skill, target_skill, seen: s.camera_sight.unwrap_or(seen), clear: s.line_of_sight }
+        Detection { value, band: self.band(value), attenuation: a, sound, visual, detector_skill, target_skill, seen: s.camera_sight.unwrap_or(seen), clear: s.line_of_sight, ambush_sighting: None }
     }
 }
 
@@ -482,6 +497,33 @@ pub struct Detection {
     /// whichever way the detector faces: `Situation::line_of_sight`. A force greet needs
     /// it ([`Game::greet_sight`]).
     pub clear: bool,
+    /// Where the target and trigger were when a waiting ambusher detected the target.
+    pub ambush_sighting: Option<AmbushSighting>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AmbushSighting {
+    pub(crate) package: FormId,
+    pub(crate) cell: FormId,
+    pub(crate) at: [f32; 3],
+    pub(crate) anchor: Option<AmbushAnchor>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct AmbushAnchor {
+    pub reference: FormId,
+    pub cell: FormId,
+    pub pos: [f32; 3],
+    /// Rotation matters for a placed trigger volume.
+    pub rot: Option<[f32; 3]>,
+}
+
+impl Detection {
+    /// Not detected: the value held at the top of the Hidden band, sight as measured.
+    fn hide(&mut self, settings: &Settings) {
+        self.value = self.value.min(settings.noticed_min);
+        self.band = Band::Hidden;
+    }
 }
 
 /// Seconds of game time an actor the player woke stays up ([`Game::wake`]) [our choice].
@@ -531,9 +573,14 @@ impl Detections {
             .map(|((d, _), (det, _))| (*d, *det))
     }
 
-    /// Forget every pair one of whose actors is `r` (it unloaded, died or was disabled).
+    /// Forget every pair involving `r` after unload or disable.
     pub fn forget(&mut self, r: FormId) {
         self.pairs.retain(|(d, t), _| *d != r && *t != r);
+    }
+
+    /// Forget detections made by `r`, preserving other actors' detections of it.
+    pub fn forget_detector(&mut self, r: FormId) {
+        self.pairs.retain(|(d, _), _| *d != r);
     }
 
     /// Forget pairs not measured since `time`.
@@ -553,8 +600,34 @@ impl Game<'_> {
         self.detection.detected_by(FormId::PLAYER_REF, |d| !self.with_player(d) && !self.is_dead(d))
     }
 
+    /// Living, present actors currently in `Band::Detected` against actor `target`,
+    /// excluding self-pairs, sorted by FormID (`GetDetectingActors`). Non-actor targets
+    /// return an empty list.
+    pub fn detecting_actors(&self, target: FormId) -> Vec<FormId> {
+        let is_actor = target == FormId::PLAYER_REF
+            || crate::functions::base_of(self, target).is_some_and(|b| crate::ai::is_actor_base(self.world.forms, b));
+        if !is_actor {
+            return Vec::new();
+        }
+        let mut out: Vec<FormId> = self
+            .detection
+            .pairs
+            .iter()
+            .filter_map(|(&(detector, seen), (det, _))| {
+                (seen == target
+                    && detector != target
+                    && det.band == Band::Detected
+                    && !self.is_dead(detector)
+                    && (detector == FormId::PLAYER_REF || self.present(detector)))
+                    .then_some(detector)
+            })
+            .collect();
+        out.sort_unstable();
+        out
+    }
+
     pub fn player_detected_for_sneak(&self) -> bool {
-        self.detection.highest_among(FormId::PLAYER_REF, |d| !self.with_player(d)).is_some_and(|(_, d)| d.band == Band::Detected)
+        self.detection.highest_among(FormId::PLAYER_REF, |d| !self.with_player(d) && !self.is_dead(d)).is_some_and(|(_, d)| d.band == Band::Detected)
     }
 
     /// Whether `actor` may force-greet `target` as far as sight goes: nothing solid
@@ -629,6 +702,12 @@ impl Game<'_> {
         // read against the clock of the game's world (the engine's round runs on the
         // played world, `with_world`).
         self.expire_crimes();
+        // GetActorLightAmount serves what this round measures: an actor no pair measures
+        // now (out of reach, or left behind in another cell) reads 0 as one never
+        // measured, not its last value. The player's is told every round before this
+        // (`Game::set_player_light`) and stays [design: as the sibling IsMoving and
+        // IsSneaking forget the actors no longer measured, #7045].
+        self.other.jip11.light.retain(|r, _| *r == FormId::PLAYER_REF);
         self.detection_round = Some(Round { hostile: Some(HashMap::new()), ..Default::default() });
     }
 
@@ -668,12 +747,14 @@ impl Game<'_> {
 
     /// The weight and class of the armour an actor wears in the torso slot.
     pub fn body_armor(&mut self, actor: FormId) -> Option<(f64, ArmorClass)> {
-        let forms = self.world.forms;
-        let inv = self.world.get(actor).ok()?.inventory.as_ref()?;
-        inv.equipped().into_iter().find_map(|i| {
-            let it = forms.item(i)?;
-            (it.kind == ItemKind::Armor && it.slots.is_some_and(|s| s & UPPER_BODY != 0))
-                .then(|| (it.weight.unwrap_or(0.0) as f64, it.armor_class))
+        let equipped = self.world.get(actor).ok()?.inventory.as_ref()?.equipped();
+        equipped.into_iter().find_map(|i| {
+            let it = self.world.resolve_item(i)?;
+            (it.kind == ItemKind::Armor && self.world.effective_slots(i).is_some_and(|s| s & UPPER_BODY != 0)).then(|| {
+                let weight = self.world.effective_weight(i).unwrap_or(0.0) as f64;
+                let class = self.world.effective_armor_class(i).unwrap_or(it.armor_class);
+                (weight, class)
+            })
         })
     }
 
@@ -704,7 +785,14 @@ impl Game<'_> {
     /// functions at the current game time. An enemy of a ghost does not detect it
     /// ([`Game::ghost_hidden_from`]): the value is held at the top of the Hidden band
     /// [engineering choice: the note says only that it is not detected], sight
-    /// (GetLineOfSight) as measured.
+    /// (GetLineOfSight) as measured. So is an unconscious detector's (SetUnconscious),
+    /// which detects no one: "Actors that are unconscious will not use AI behavior"
+    /// [documented: GECK wiki SetUnconscious; hypothesis: detecting is part of it;
+    /// observer check 3479-robotics-expert-deactivate]. Old World Blues' X-13 test needs
+    /// it: its script watches GetDetected on the robots the player has shut down too
+    /// [observed: SCTX of OldWorldBlues.esm SCPT 0x01006DA6] (#3479). A knocked-out NPC
+    /// (any cause, until it is up) is held so too [design, #7361: `Game::knock` hides
+    /// what it detected; docs/spec-notes/unconscious.md §3].
     pub fn detect(&mut self, settings: &Settings, detector: FormId, target: FormId, s: &Situation) -> (Detection, Option<Band>) {
         let p = self.detection_pair(detector, target);
         let mut d = settings.evaluate(&p, s);
@@ -713,14 +801,24 @@ impl Game<'_> {
         self.other.jip11.light.insert(target, s.light);
         if self.other.jip11.forced_detection.contains_key(&target) {
             d.value = self.forced_detection(target, d.value);
-            d.band = if d.value > 0.0 { Band::Detected } else if d.value > settings.noticed_min { Band::Noticed } else { Band::Hidden };
+            d.band = settings.band(d.value);
         }
-        if self.ghost_hidden_from(detector, target) {
-            d.value = d.value.min(settings.noticed_min);
-            d.band = Band::Hidden;
+        let out_cold = self.extra.get(&detector).is_some_and(|e| e.unconscious || (detector != FormId::PLAYER_REF && e.knocked_out.is_some()));
+        if out_cold || self.ghost_hidden_from(detector, target) {
+            d.hide(settings);
         }
         let before = self.detection.record(detector, target, d, self.time);
         (d, before)
+    }
+
+    /// `actor` was set unconscious: what it last detected reads Hidden at once, as its
+    /// measurements do from then on ([`Game::detect`]). Awake again, its next measurement
+    /// decides.
+    pub fn forget_detected_by(&mut self, actor: FormId) {
+        let settings = Settings::read(self);
+        for (_, (d, _)) in self.detection.pairs.iter_mut().filter(|((by, _), _)| *by == actor) {
+            d.hide(&settings);
+        }
     }
 }
 
@@ -734,7 +832,7 @@ impl Game<'_> {
 pub fn get_detected(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
     let detector = ctx.subject()?;
     let target = a.form(0)?;
-    let d = g.detection.get(detector, target).is_some_and(|d| d.band == Band::Detected);
+    let d = !g.is_dead(detector) && g.detection.get(detector, target).is_some_and(|d| d.band == Band::Detected);
     Ok(Value::Num(if d { 1.0 } else { 0.0 }))
 }
 
@@ -746,6 +844,9 @@ pub fn get_detected(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> 
 pub fn get_detection_level(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
     let detector = ctx.subject()?;
     let target = a.form(0)?;
+    if g.is_dead(detector) {
+        return Ok(Value::Num(0.0));
+    }
     let level = match g.detection.get(detector, target).map(|d| d.band) {
         None => 0.0,
         Some(Band::Hidden) => 1.0,
@@ -817,24 +918,37 @@ mod tests {
         assert_eq!(sneaking.band, Band::Hidden);
     }
 
-    /// An unseen, silent target reads the same sneaking or standing: its Sneak counts only
-    /// against an actor that sees or hears it (#969; observer-jip-audit-2026-10-25.md §3.2).
+    /// The target's Sneak counts whenever it sneaks, unseen and silent too (#7031,
+    /// revising #969): behind the detector's back or a wall, a still player at Sneak 100
+    /// stays hidden where Sneak 15 is noticed; standing, the value is unchanged.
     #[test]
-    fn an_unseen_silent_target_reads_the_same_sneaking_or_standing() {
+    fn an_unseen_silent_sneaking_target_counts_its_sneak() {
         let s = Settings::default();
-        let p = Pair { target_sneak: 15.0, ..Pair::default() };
-        for distance in [500.0, 3000.0, 5000.0] {
-            let unseen = Situation { distance, in_view: false, ..outdoors(50.0) };
-            let standing = s.evaluate(&p, &unseen);
-            let sneaking = s.evaluate(&p, &Situation { sneaking: true, ..unseen });
-            assert!(near(standing.value, sneaking.value), "{distance}: {} vs {}", standing.value, sneaking.value);
-            assert_eq!(sneaking.target_skill, 0.0);
+        // Level 10 both: no level bonus and no start bonus, the Sneak skill alone.
+        let pair = |sneak: f64| Pair { target_sneak: sneak, target_level: 10.0, detector_level: 10.0, ..Pair::default() };
+        let behind = Situation { distance: 100.0, in_view: false, ..outdoors(50.0) };
+        let wall = Situation { line_of_sight: false, in_view: true, ..behind };
+        for unseen in [behind, wall] {
+            // a = (4900/5000)² = 0.9604; detector skill 0.9604 · 50 = 48.02.
+            let standing = s.evaluate(&pair(100.0), &unseen);
+            assert_eq!(standing.target_skill, 0.0);
+            assert!(near(standing.value, -35.0 + 0.5 * 48.02));
+            assert_eq!(standing.band, Band::Noticed);
+            let low = s.evaluate(&pair(15.0), &Situation { sneaking: true, ..unseen });
+            assert!(near(low.target_skill, 15.0));
+            assert!(near(low.value, -35.0 + 0.5 * (48.02 - 15.0)));
+            assert_eq!(low.band, Band::Noticed, "Sneak 15 is noticed");
+            let high = s.evaluate(&pair(100.0), &Situation { sneaking: true, ..unseen });
+            assert!(near(high.target_skill, 100.0));
+            assert!(near(high.value, -35.0 + 0.5 * (48.02 - 100.0)));
+            assert_eq!(high.band, Band::Hidden, "Sneak 100 stays unnoticed");
         }
-        // Seen, sneaking still lowers it; heard while unseen too [hypothesis].
+        // Seen and heard, sneaking lowers it as before.
+        let p = pair(15.0);
         let seen = outdoors(50.0);
         assert!(s.evaluate(&p, &Situation { sneaking: true, ..seen }).value < s.evaluate(&p, &seen).value);
         let heard = Situation { in_view: false, moving: true, ..outdoors(50.0) };
-        assert!(s.evaluate(&p, &Situation { sneaking: true, ..heard }).target_skill > 0.0);
+        assert!(near(s.evaluate(&p, &Situation { sneaking: true, ..heard }).target_skill, 15.0));
     }
 
     #[test]
@@ -872,8 +986,8 @@ mod tests {
         assert!(heard.sound > 0.0 && heard.target_skill > 0.0);
         let covered = s.evaluate(&p, &Situation { sound_cover: 40.0, ..walk });
         assert_eq!(covered.sound, 0.0, "a walk under a 40 cover is not heard");
-        assert_eq!(covered.target_skill, 0.0, "unseen and unheard: as a silent target");
-        assert!(near(covered.value, heard.value - heard.sound - s.skill_mult * (0.0 - heard.target_skill)));
+        assert!(near(covered.target_skill, heard.target_skill), "unseen and unheard, the Sneak skill still counts (#7031)");
+        assert!(near(covered.value, heard.value - heard.sound));
         let run = s.evaluate(&p, &Situation { running: true, sound_cover: 40.0, ..walk });
         assert!(near(run.sound, 0.81 * 1.6 * 33.0), "a run over the cover is heard whole");
         // Equal is not under; a shot over the cover is heard with the footsteps.
@@ -901,16 +1015,14 @@ mod tests {
     fn a_shot_is_heard_through_walls_nearby() {
         let s = Settings::default();
         let p = Pair::default();
-        // Sneaking at Sneak 0 behind a wall indoors, unseen and silent: −35 + 0.5 · 0.7744
-        // · 50, the Sneak skill left out (#969): noticed, as the original's unseen targets
-        // within 500 units (−12 to −14, observer-jip-audit-2026-10-25.md §3.2).
+        // Sneaking at Sneak 0, level 1, behind a wall indoors, unseen and silent: −35 + 0.5 ·
+        // (0.7744 · 50 − 40), the start bonus counted (#7031): hidden.
         let quiet = Situation { distance: 300.0, sneaking: true, ..Default::default() };
         let q = s.evaluate(&p, &quiet);
-        assert!(near(q.value, -35.0 + 0.5 * 0.7744 * 50.0));
-        assert_eq!(q.band, Band::Noticed);
+        assert!(near(q.value, -35.0 + 0.5 * (0.7744 * 50.0 - 40.0)));
+        assert_eq!(q.band, Band::Hidden);
         let shot = Situation { action_sound: s.firing_sound("Loud"), ..quiet };
-        // a = (2200/2500)² = 0.7744; sound 0.7744 · 0.1 · 1.6 · 200 ≈ 24.8; heard, the
-        // Sneak skill counts again [hypothesis].
+        // a = (2200/2500)² = 0.7744; sound 0.7744 · 0.1 · 1.6 · 200 ≈ 24.8: heard.
         let d = s.evaluate(&p, &shot);
         assert!(near(d.sound, 0.7744 * 0.1 * 1.6 * 200.0));
         assert!(near(d.value, -35.0 + d.sound + 0.5 * (0.7744 * 50.0 - 40.0)));

@@ -8,14 +8,22 @@
 //! - **Field of view.** Worked out from the distance to the face and an assumed head
 //!   ([`framed_vfov`]); never wider than the view the player has, never narrower than
 //!   [`MIN_VFOV`]. It follows the speaker's distance slowly ([`FOLLOW_SECONDS`]), not the
-//!   mouse [design: `DialogueZoom::step`].
+//!   mouse [design: `DialogueZoom::step`]. A distance first taken from the hit volume (the
+//!   conversation's first frame, before the renderer has drawn the head) is replaced at
+//!   once by the drawn head's when that comes ([`DialogueZoom::follow_distance`]).
 //! - **Creatures and robots.** They are framed by how tall they are drawn, not by a human's
 //!   head ([`creature_framing`]): the view grows with it, and the point lands lower so most
 //!   of it shows, as with the original's Marcus, Victor and Mr. House [observed, 2026-11-06].
-//!   Human-style actors (ACHR) keep the numbers above whatever their hit volume
+//!   The framing is worked out when the zoom starts and held for the conversation: the
+//!   hit volume follows the drawn shape, which a hovering Mr. Handy's animation moves every
+//!   frame (123 and 128 units tall at the start of two greetings, about [`HUMAN_HEIGHT`],
+//!   where the view starts to grow), and the view swung from 19.1° to 28.7° with it at a
+//!   steady 139 units [observed: `dialogue-zoom-handy`, #6093]. Human-style actors (ACHR) keep the numbers above whatever their hit volume
 //!   says: a hat or a seat changes that, and not their framing.
 //! - **Framing.** The opening turn (`crate::dialogue_look`) aims [`face_drop`] under the
-//!   face, so the face lands at [`FACE_FROM_TOP`], and the zoom locks the view: it follows
+//!   face, so the face lands at [`FACE_FROM_TOP`], worked out each frame for the field of
+//!   view the camera shows then, so the face keeps its place while the view narrows
+//!   ([`DialogueZoom::face_drop`]), and the zoom locks the view: it follows
 //!   the face for the whole conversation and the mouse moves only the cursor [owner
 //!   decision 2026-11-13, #2254: "want it split so free look camera does not zoom and when
 //!   zoom lock the camera"; `crate::dialogue_look::view_locked`, `Ease::follow`].
@@ -35,8 +43,9 @@
 //!   is still what scripts and saves see.
 //! - **No zoom**: through a talking activator (not in this version), a dead speaker, one
 //!   that is not drawn, the free camera, the character creator, a kill camera; the Vigor
-//!   Tester has the field of view for itself and gets it at once. A conversation that ends
-//!   or stops being zoomable eases out.
+//!   Tester, a cinematic camera and classic VATS playback get the unzoomed field of view
+//!   at once. A conversation that ends or stops being zoomable, or a classic VATS screen
+//!   cancelled back to play, eases out.
 //! - **Pausing**: the eases run on the virtual clock, so the Esc pause menu holds them.
 //!   With `--menu-pause original` the picture stands still, so they complete at once.
 //!
@@ -46,11 +55,16 @@
 //!   may stand still, with the same ownership of the field of view. A conversation ends
 //!   VATS, so the two never want the camera together.
 //!
+//! - **The free camera** (`crate::dialogue_orbit`, an option off by default, #6623) gives
+//!   back the narrowing as it pulls back from the speaker ([`DialogueZoom::set_widen`]).
+//!
 //! The depth of field that goes with it is nvforever's `imagespace.rs` ([`DialogueZoom::blend`],
 //! [`DialogueZoom::face`]).
 //!
 //! Log, starting `dialogue zoom:`: one line as each ease ends, with the distance and the
-//! angle reached; one line per conversation that gets no zoom, and why.
+//! angle reached; one line per conversation that gets no zoom, and why; on the way out,
+//! the range of the view and of the point's distance while fully in, and how often the
+//! view went back and forth (`held while in`, [`SWING`]).
 
 use crate::combat::is_dead;
 use crate::control::PlayerControl;
@@ -178,7 +192,8 @@ pub fn framed_vfov(distance: f32, view_height: f32) -> f32 {
 }
 
 /// How far under the point the view looks (radians) for it to sit at `from_top` in a view
-/// `vfov` tall.
+/// `vfov` tall. While the zoom eases in, `vfov` is the field of view the camera shows that
+/// frame ([`DialogueZoom::face_drop`]), so the point holds its place as the view narrows.
 pub fn face_drop(vfov: f32, from_top: f32) -> f32 {
     (2.0 * (0.5 - from_top) * (vfov * 0.5).tan()).atan()
 }
@@ -209,6 +224,13 @@ pub struct DialogueZoom {
     applied: Option<f32>,
     /// The distance to the face, followed slowly ([`FOLLOW_SECONDS`]).
     distance: f32,
+    /// `distance` was taken from the hit volume ([`FaceFrom::Volume`]) and the drawn head
+    /// has not come since: when it comes the distance is taken from it at once.
+    distance_from_volume: bool,
+    /// The field of view the camera shows this frame, while a zoom is wanted (set by
+    /// [`track`] after the step, as [`Self::apply`] will write it): what the aim's drop
+    /// under the face goes by.
+    live: Option<f32>,
     /// The face, game space (held while easing out).
     face: Option<[f32; 3]>,
     /// The line for the end of the ease in has been said.
@@ -217,6 +239,62 @@ pub struct DialogueZoom {
     told_none: Option<FormId>,
     /// The zoom is (or was last) a VATS target's: eased in real time.
     vats: bool,
+    /// While fully in: the narrowest and widest field of view wanted and the nearest and
+    /// farthest the point was, for the log line of the ease out (#6093).
+    held: Option<Held>,
+    /// The speaker's framing and drawn height, worked out when its zoom started and held
+    /// while it is wanted (#6093).
+    framed: Option<(FormId, Framing, Option<f32>)>,
+    /// The share of the narrowing given back while the conversation's free camera pulls
+    /// back from the speaker (`crate::dialogue_orbit`, #6623): 0 the close-up's field of
+    /// view, 1 the one underneath.
+    widen: f32,
+}
+
+/// A turn of the field of view counts as a swing once it has gone back this far from
+/// where it last turned, radians (0.5°) [design: a speaker walking up or a head's sway
+/// moves the view one way, or less than this; #6093's robot swung 9.6° back and forth].
+pub const SWING: f32 = 0.5 * std::f32::consts::PI / 180.0;
+
+/// What a zoom held while fully in ([`DialogueZoom::held`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Held {
+    pub fov: (f32, f32),
+    pub distance: (f32, f32),
+    /// Turns of the field of view of [`SWING`] or more.
+    pub swings: u32,
+    /// Which way the view last went (1 wider, -1 narrower, 0 not yet) and how far it went.
+    way: i8,
+    extreme: f32,
+}
+
+impl Held {
+    pub(crate) fn add(this: Option<Held>, fov: f32, distance: f32) -> Held {
+        let Some(mut h) = this else {
+            return Held { fov: (fov, fov), distance: (distance, distance), swings: 0, way: 0, extreme: fov };
+        };
+        h.fov = (h.fov.0.min(fov), h.fov.1.max(fov));
+        h.distance = (h.distance.0.min(distance), h.distance.1.max(distance));
+        // A zigzag count: the extreme follows the view while it goes on one way; going back
+        // past SWING from it is a turn.
+        let way = match h.way {
+            1 if fov >= h.extreme => None,
+            -1 if fov <= h.extreme => None,
+            1 if fov < h.extreme - SWING => Some(-1),
+            -1 if fov > h.extreme + SWING => Some(1),
+            0 if fov > h.extreme + SWING => Some(1),
+            0 if fov < h.extreme - SWING => Some(-1),
+            _ => return h,
+        };
+        match way {
+            None => h.extreme = fov,
+            Some(w) => {
+                h.swings += u32::from(h.way != 0);
+                (h.way, h.extreme) = (w, fov);
+            }
+        }
+        h
+    }
 }
 
 impl DialogueZoom {
@@ -247,9 +325,52 @@ impl DialogueZoom {
         self.face.filter(|_| self.weight > 0.0)
     }
 
-    /// How far under the face the opening turn should aim (0 without a zoom).
+    /// How far under the face the view should aim (0 without a zoom): for the field of view
+    /// the camera shows this frame, not the one the zoom is easing to, so the face stays at
+    /// its place in the view while the view narrows (the aim's ease, 0.4 s, is shorter than
+    /// the zoom's, [`IN_SECONDS`]) [design]. Before `track` has said that, the wanted one.
     pub fn face_drop(&self) -> f32 {
-        self.want.map_or(0.0, |v| face_drop(v, self.from_top))
+        self.want.map_or(0.0, |v| face_drop(self.live.unwrap_or(v), self.from_top))
+    }
+
+    /// The field of view over `base` (what is under the zoom) at the zoom's place in its
+    /// ease: what [`Self::apply`] writes. A very near speaker does not widen the view.
+    fn fov_over(&self, base: f32) -> f32 {
+        let target = self.target.unwrap_or(base).min(base);
+        base + (target - base) * self.blend() * (1.0 - self.widen)
+    }
+
+    /// Give back `widen` (0 to 1) of the narrowing: the conversation's free camera pulled
+    /// back from the speaker (`crate::dialogue_orbit`). The ease and the ownership of the
+    /// field of view are as before; only the value written changes.
+    pub fn set_widen(&mut self, widen: f32) {
+        let widen = widen.clamp(0.0, 1.0);
+        if self.widen != widen {
+            self.widen = widen;
+        }
+    }
+
+    /// Note the field of view the camera will show this frame over `base`, after the step.
+    fn note_live(&mut self, base: f32) {
+        self.live = self.want.map(|_| self.fov_over(base));
+    }
+
+    /// The distance to the face this frame, the face `d` away found from `from`, before
+    /// the step: taken as it is at the start of a zoom (and at once with a frozen
+    /// picture), and when the drawn head comes after a start on the hit volume (the
+    /// conversation's first frame, before the renderer has drawn the head: a seated or
+    /// hatted speaker's volume is far off its face) [design]; otherwise followed over
+    /// [`FOLLOW_SECONDS`].
+    fn follow_distance(&mut self, d: f32, from: FaceFrom, dt: f32, instant: bool) -> f32 {
+        let start = self.want.is_none() || instant;
+        let head_came = from == FaceFrom::Head && self.distance_from_volume;
+        self.distance = if start || head_came { d } else { self.distance + (d - self.distance) * (1.0 - (-dt.max(0.0) / FOLLOW_SECONDS).exp()) };
+        if start {
+            self.distance_from_volume = from == FaceFrom::Volume;
+        } else if from == FaceFrom::Head {
+            self.distance_from_volume = false;
+        }
+        self.distance
     }
 
     /// Whether a zoom is wanted this frame.
@@ -275,6 +396,12 @@ impl DialogueZoom {
         Applied { write, back: None }
     }
 
+    /// [`Self::step`], for other modules' tests.
+    #[cfg(test)]
+    pub(crate) fn test_step(&mut self, want: Option<f32>, dt: f32) {
+        self.step(want, dt, false);
+    }
+
     /// Advance the ease by `dt` towards `want` (none: out). `instant` completes it at once.
     fn step(&mut self, want: Option<f32>, dt: f32, instant: bool) {
         self.want = want;
@@ -296,14 +423,11 @@ impl DialogueZoom {
             self.base = Some(seen);
         }
         let base = self.base.unwrap_or(seen);
-        let s = self.blend();
-        if s <= 0.0 {
+        if self.blend() <= 0.0 {
             let was = self.applied.take().is_some();
             return Applied { write: (was && base != seen).then_some(base), back: was.then_some(base) };
         }
-        // A very near speaker does not widen the view.
-        let target = self.target.unwrap_or(base).min(base);
-        let fov = base + (target - base) * s;
+        let fov = self.fov_over(base);
         self.applied = Some(fov);
         Applied { write: (fov != seen).then_some(fov), back: None }
     }
@@ -325,7 +449,7 @@ fn distance(a: [f32; 3], b: [f32; 3]) -> f32 {
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn track(
     (time, real): (Res<Time>, Res<Time<Real>>),
-    (settings, vats): (Res<ZoomSettings>, Option<Res<crate::vats_mode::VatsMode>>),
+    (settings, vats, kill_cam): (Res<ZoomSettings>, Option<Res<crate::vats_mode::VatsMode>>, Option<Res<crate::kill_cam::KillCam>>),
     (mode, paused): (Res<MenuPause>, Res<Paused>),
     script: Option<Res<ScriptState>>,
     face: Res<SpeakerFace>,
@@ -342,7 +466,8 @@ pub(crate) fn track(
     }
     let Some(mut player) = player else { return };
     let Ok(Projection::Perspective(p)) = cams.single() else { return };
-    let base = zoom.underlying(p.fov);
+    let base = kill_cam.as_deref().map_or(p.fov, |k| k.underlying(p.fov));
+    let base = zoom.underlying(base);
     let game = script.as_ref().and_then(|s| s.rt.as_ref()).map(|rt| &rt.game);
     let conv = game.and_then(|g| g.dialogue.as_ref());
     // The Vigor Tester has the field of view for itself (`crate::chargen::vigor`).
@@ -359,8 +484,8 @@ pub(crate) fn track(
         },
     };
     // The classic VATS style's selected target, framed whole (the module notes).
-    let vats_target = vats.as_deref().and_then(|v| v.selected()).filter(|_| conv.is_none() && !taken);
-    let found = match vats_target.and_then(|a| phys.world.actor_aim_point(a).map(|p| (FormId(a), (p, FaceFrom::Volume)))) {
+    let vats_target = vats.as_deref().and_then(|v| v.classic_target_point(&phys)).filter(|_| conv.is_none() && !taken);
+    let found = match vats_target.map(|(id, p)| (id, (p, FaceFrom::Volume))) {
         Some(t) => Ok(t),
         None => found,
     };
@@ -373,30 +498,45 @@ pub(crate) fn track(
             info!("dialogue zoom: no zoom in the conversation with {}: {why}", g.data.name(c.actor));
         }
     }
-    let instant = vigor || (*mode == MenuPause::Original && vats_target.is_none());
+    let classic_firing = vats.as_deref().is_some_and(crate::vats_mode::VatsMode::classic_firing);
+    let instant = vigor || control.cinematic || classic_firing || (*mode == MenuPause::Original && vats_target.is_none());
     // A VATS target's ease is in real time and at its own pace: the world's clock may
     // stand still. The ease out after it is real time too, until it is over.
     let vats_ease = vats_target.is_some() || (zoom.vats && conv.is_none());
-    zoom.vats = vats_ease && (vats_target.is_some() || zoom.weight > 0.0);
     let dt = if vats_ease { real.delta_secs().min(0.25) * if vats_target.is_some() { IN_SECONDS / VATS_IN_SECONDS } else { OUT_SECONDS / VATS_OUT_SECONDS } } else { time.delta_secs() };
     let mut said = None;
+    let mut seen = None;
     let want = found.ok().map(|(actor, (point, from))| {
         let d = distance(player.eye(), point);
+        seen = Some(d);
         // From the start of a zoom the distance is taken as it is, then followed.
-        zoom.distance = if zoom.want.is_none() || instant { d } else { zoom.distance + (d - zoom.distance) * (1.0 - (-dt.max(0.0) / FOLLOW_SECONDS).exp()) };
+        let followed = zoom.follow_distance(d, from, dt, instant);
         zoom.face = Some(point);
         // Human-style actors keep their numbers (the module notes); a reference the placed
         // list does not know was made by a script: as a human without a hit volume.
-        let creature = sim.refs.get(actor).is_some_and(|p| &p.sig == b"ACRE");
-        let drawn = phys.world.actor_volume(actor.0).filter(|_| creature || vats_target.is_some());
-        let framing = match (vats_target, drawn) {
-            (Some(_), v) => vats_framing(v.map_or(HUMAN_HEIGHT, |v| v.height)),
-            (None, v) => v.map_or(HUMAN_FRAMING, |v| creature_framing(v.height, v.feet[2] + v.height - point[2])),
+        // A creature's framing is worked out once, when its zoom starts, and held (#6093):
+        // its hit volume is its drawn shape, which a hovering robot's animation moves every
+        // frame, and the view would breathe with it.
+        let (framing, tall) = match zoom.framed.filter(|f| f.0 == actor) {
+            Some((_, framing, tall)) => (framing, tall),
+            None => {
+                let creature = sim.refs.get(actor).is_some_and(|p| &p.sig == b"ACRE");
+                let drawn = phys.world.actor_volume(actor.0).filter(|_| creature || vats_target.is_some());
+                let framing = match (vats_target, drawn) {
+                    (Some(_), v) => vats_framing(v.map_or(HUMAN_HEIGHT, |v| v.height)),
+                    (None, v) => v.map_or(HUMAN_FRAMING, |v| creature_framing(v.height, v.feet[2] + v.height - point[2])),
+                };
+                zoom.framed = Some((actor, framing, drawn.map(|v| v.height)));
+                (framing, drawn.map(|v| v.height))
+            }
         };
         zoom.from_top = framing.from_top;
-        said = Some((actor, from, framing, drawn.map(|v| v.height)));
-        framed_vfov(zoom.distance, framing.view_height).min(base)
+        said = Some((actor, from, framing, tall));
+        framed_vfov(followed, framing.view_height).min(base)
     });
+    if want.is_none() {
+        zoom.framed = None;
+    }
     // The detached camera looks off the player's heading: the close-up looks along it, as
     // `crate::control::detach_camera` does when it stops (it runs only while playing). Here,
     // before the opening turn, so the turn starts from the view the player sees.
@@ -407,6 +547,11 @@ pub(crate) fn track(
         (o.yaw, o.pitch) = (0.0, 0.0);
     }
     zoom.step(want, dt, instant);
+    zoom.vats = vats_ease && (vats_target.is_some() || zoom.weight > 0.0);
+    zoom.note_live(base);
+    if let (Some(fov), Some(d), true) = (want, seen, zoom.weight >= 1.0) {
+        zoom.held = Some(Held::add(zoom.held, fov, d));
+    }
     if let (Some(fov), Some((actor, from, framing, tall)), Some(g), true, false) = (want, said, game, zoom.weight >= 1.0, zoom.told_in) {
         zoom.told_in = true;
         let source = match from {
@@ -436,13 +581,20 @@ pub(crate) fn track(
 
 /// Put the zoom on the camera. After `crate::aim_zoom::zoom`, the other writer of a frame,
 /// which goes by [`DialogueZoom::underlying`]; a write of its own here is read as the base.
-pub(crate) fn apply(script: Option<Res<ScriptState>>, mut zoom: ResMut<DialogueZoom>, mut cams: Query<&mut Projection, With<PlayerCamera>>) {
+pub(crate) fn apply(
+    script: Option<Res<ScriptState>>,
+    kill_cam: Option<Res<crate::kill_cam::KillCam>>,
+    mut zoom: ResMut<DialogueZoom>,
+    mut cams: Query<&mut Projection, With<PlayerCamera>>,
+) {
     let Ok(mut proj) = cams.single_mut() else { return };
     // Read first: a write every frame would mark the projection changed.
     let Projection::Perspective(p) = &*proj else { return };
+    // What a VATS camera shot laid over the projection is not our base.
+    let seen = kill_cam.as_deref().map_or(p.fov, |k| k.underlying(p.fov));
     // The Vigor Tester may have written its own this frame, before [`track`] saw it open.
     let vigor = script.as_ref().and_then(|s| s.rt.as_ref()).is_some_and(|rt| rt.game.menu == Some(menus::LOVE_TESTER));
-    let done = if vigor { zoom.let_go(p.fov) } else { zoom.apply(p.fov) };
+    let done = if vigor { zoom.let_go(seen) } else { zoom.apply(seen) };
     if let Some(fov) = done.write {
         if let Projection::Perspective(p) = &mut *proj {
             p.fov = fov;
@@ -451,12 +603,39 @@ pub(crate) fn apply(script: Option<Res<ScriptState>>, mut zoom: ResMut<DialogueZ
     if let Some(back) = done.back {
         zoom.told_in = false;
         info!("dialogue zoom: out from {:.0} units: the view is back at vertical {:.1}°, over {OUT_SECONDS:.2} s", zoom.distance, back.to_degrees());
+        if let Some(h) = zoom.held.take() {
+            info!(
+                "dialogue zoom: held while in: vertical {:.2}° to {:.2}° (a spread of {:.2}°), {} swings of {:.1}° or more; the point {:.0} to {:.0} units away",
+                h.fov.0.to_degrees(),
+                h.fov.1.to_degrees(),
+                (h.fov.1 - h.fov.0).to_degrees(),
+                h.swings,
+                SWING.to_degrees(),
+                h.distance.0,
+                h.distance.1
+            );
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #6093: one way, however far, is no swing; back and forth by more than SWING is.
+    #[test]
+    fn a_view_that_settles_does_not_swing_and_one_that_pulses_does() {
+        let deg = |d: f32| d.to_radians();
+        let run = |v: &[f32]| v.iter().fold(None, |h, &f| Some(Held::add(h, deg(f), 100.0))).unwrap();
+        // Settling as the speaker walks up: narrower and narrower.
+        assert_eq!(run(&[21.0, 20.5, 20.0, 19.5, 19.2, 19.1, 19.1]).swings, 0);
+        // A head's sway under the threshold.
+        assert_eq!(run(&[20.0, 20.2, 19.9, 20.1, 19.95, 20.0]).swings, 0);
+        // The robot: 19° to 28° and back, twice.
+        let h = run(&[19.1, 24.0, 28.7, 22.0, 19.2, 25.0, 28.0, 20.0]);
+        assert_eq!(h.swings, 3);
+        assert!((h.fov.1 - h.fov.0 - deg(9.6)).abs() < 0.01);
+    }
 
     /// The share of the view's height a head at `distance` fills in a view `vfov` tall.
     fn share(distance: f32, vfov: f32) -> f32 {
@@ -472,6 +651,29 @@ mod tests {
             *fov = w;
         }
         a
+    }
+
+    /// #6623: the free camera pulling back gives the narrowing back, and the camera's own
+    /// value is still recognised as this module's (no new base).
+    #[test]
+    fn the_free_camera_widens_the_close_up_back_to_the_base() {
+        let mut z = DialogueZoom::default();
+        let mut fov = BASE;
+        z.step(Some(0.2), IN_SECONDS, false);
+        frame(&mut z, &mut fov);
+        assert!((fov - 0.2).abs() < 1e-5, "{fov}");
+        z.set_widen(0.5);
+        frame(&mut z, &mut fov);
+        assert!((fov - (0.2 + (BASE - 0.2) * 0.5)).abs() < 1e-5, "{fov}");
+        z.set_widen(1.0);
+        frame(&mut z, &mut fov);
+        assert!((fov - BASE).abs() < 1e-5, "{fov}");
+        assert_eq!(z.underlying(fov), BASE);
+        // Back onto the close-up.
+        z.set_widen(0.0);
+        frame(&mut z, &mut fov);
+        assert!((fov - 0.2).abs() < 1e-5, "{fov}");
+        assert_eq!(z.underlying(fov), BASE, "the base is kept throughout");
     }
 
     #[test]
@@ -567,6 +769,78 @@ mod tests {
         assert_eq!(DialogueZoom::default().face_drop(), 0.0);
     }
 
+    /// Where a point the view aims `drop` under lands in a view `vfov` tall, from the top.
+    fn landed(drop: f32, vfov: f32) -> f32 {
+        0.5 - 0.5 * drop.tan() / (vfov * 0.5).tan()
+    }
+
+    #[test]
+    fn the_face_holds_its_place_while_the_view_narrows() {
+        // A speaker 120 units off: framed in about 24°, eased in from 59.8° over 0.8 s,
+        // frame by frame as `track` and `apply` run.
+        let want = framed_vfov(120.0, HUMAN_VIEW_HEIGHT);
+        let mut z = DialogueZoom { from_top: FACE_FROM_TOP, ..Default::default() };
+        let mut fov = BASE;
+        let mut worst_before = 0.0f32;
+        for _ in 0..60 {
+            z.step(Some(want), 1.0 / 60.0, false);
+            z.note_live(z.underlying(fov));
+            let drop = z.face_drop();
+            // The field of view the camera shows this frame is the one the drop was for.
+            frame(&mut z, &mut fov);
+            let y = landed(drop, fov);
+            assert!((y - FACE_FROM_TOP).abs() < 1e-4, "{y} at {}°", fov.to_degrees());
+            // The drop for the end of the ease alone put the face elsewhere meanwhile.
+            worst_before = worst_before.max((landed(face_drop(want, FACE_FROM_TOP), fov) - FACE_FROM_TOP).abs());
+        }
+        assert!((fov - want).abs() < 1e-5, "the ease is over");
+        assert!(worst_before > 0.05, "the drop for the wanted view alone slid the face by {worst_before}");
+        // With a frozen picture the view is the wanted one at once.
+        let mut z = DialogueZoom { from_top: FACE_FROM_TOP, ..Default::default() };
+        z.step(Some(want), 0.0, true);
+        z.note_live(BASE);
+        assert!((z.face_drop() - face_drop(want, FACE_FROM_TOP)).abs() < 1e-6);
+        // Easing out (nothing wanted) the view aims at the face itself.
+        z.step(None, 0.1, false);
+        z.note_live(BASE);
+        assert_eq!(z.face_drop(), 0.0);
+    }
+
+    #[test]
+    fn the_drawn_head_replaces_a_distance_from_the_volume_at_once() {
+        let dt = 1.0 / 60.0;
+        // The conversation's first frame has no drawn head yet: the hit volume's point,
+        // 300 units off (a seated speaker's volume stands far above the face).
+        let mut z = DialogueZoom::default();
+        assert_eq!(z.follow_distance(300.0, FaceFrom::Volume, dt, false), 300.0);
+        z.step(Some(0.3), dt, false);
+        // The head comes on the second: taken as it is, not followed over 0.5 s.
+        assert_eq!(z.follow_distance(200.0, FaceFrom::Head, dt, false), 200.0);
+        z.step(Some(0.3), dt, false);
+        // From then on the head's distance is followed slowly (a speaker walking up).
+        let d = z.follow_distance(150.0, FaceFrom::Head, dt, false);
+        assert!(d > 190.0 && d < 200.0, "{d}");
+        z.step(Some(0.3), dt, false);
+        // A head lost for a frame and found again is not a new start: still followed.
+        let lost = z.follow_distance(400.0, FaceFrom::Volume, dt, false);
+        assert!(lost > d && lost < d + 10.0, "{lost}");
+        z.step(Some(0.3), dt, false);
+        let found = z.follow_distance(150.0, FaceFrom::Head, dt, false);
+        assert!(found < lost && found > lost - 5.0, "{found}");
+        // A zoom on the volume alone (a VATS target, a creature with no head bone) follows
+        // its distance as before.
+        let mut z = DialogueZoom::default();
+        z.follow_distance(300.0, FaceFrom::Volume, dt, false);
+        z.step(Some(0.3), dt, false);
+        let d = z.follow_distance(200.0, FaceFrom::Volume, dt, false);
+        assert!(d > 290.0 && d < 300.0, "{d}");
+        // A zoom that starts on the head never jumps.
+        let mut z = DialogueZoom::default();
+        z.follow_distance(200.0, FaceFrom::Head, dt, false);
+        z.step(Some(0.3), dt, false);
+        assert!(z.follow_distance(100.0, FaceFrom::Head, dt, false) > 190.0);
+    }
+
     #[test]
     fn the_ease_takes_its_times_and_gives_the_view_back_exactly() {
         let mut z = DialogueZoom::default();
@@ -614,6 +888,71 @@ mod tests {
         z.step(Some(0.5), 0.0, false);
         frame(&mut z, &mut fov);
         assert_eq!(fov, held);
+    }
+
+    /// Where `point` shows in a view from `eye` along `view` (compass heading, pitch) that is
+    /// `vfov` tall: across, as the tangent off the centre line (0: centred), and from the top.
+    fn on_screen(eye: [f32; 3], point: [f32; 3], view: (f32, f32), vfov: f32) -> (f32, f32) {
+        let (h, p) = view;
+        let d = [point[0] - eye[0], point[1] - eye[1], point[2] - eye[2]];
+        let dot = |a: [f32; 3]| d[0] * a[0] + d[1] * a[1] + d[2] * a[2];
+        let ahead = dot([h.sin() * p.cos(), h.cos() * p.cos(), p.sin()]);
+        let right = dot([h.cos(), -h.sin(), 0.0]);
+        let up = dot([-h.sin() * p.sin(), -h.cos() * p.sin(), p.cos()]);
+        (right / ahead, 0.5 - 0.5 * (up / ahead) / (vfov * 0.5).tan())
+    }
+
+    #[test]
+    fn a_frozen_picture_lands_the_face_at_its_place_whichever_way_the_speaker_faces() {
+        use crate::dialogue_look::{aim, Ease, Step, FACE_SHARE_OF_HEIGHT, OPEN_SECONDS, SNAP_FRAMES};
+        // #6134: with `--menu-pause original` the turn and the zoom are done at once, frame
+        // by frame as `track`, `face_speaker` and `apply` run, with no time passing. The
+        // speaker stands side-on or with its back to the player: in a frozen picture its
+        // body does not turn (#5481) and its head turns at most 60°, so the point the
+        // renderer publishes (in front of the head bone and above it, nvforever
+        // `dialogue_look::face_point`) lies beside or behind the head as the player sees it.
+        let head = [60.0f32, 110.0, 122.0];
+        let feet = [60.0, 110.0, 0.0];
+        // The player's eye stands a little in front of its feet, along the view the body
+        // was posed for: the frame before (`Player::eye`, the body's eye).
+        let eye_for = |view: (f32, f32)| [8.0 * view.0.sin(), 8.0 * view.0.cos(), 120.0];
+        let to_player = (-head[0]).atan2(-head[1]);
+        for facing in [90.0f32, -90.0, 120.0, -150.0, 180.0] {
+            let a = to_player + facing.to_radians();
+            let face = [head[0] + 5.0 * a.sin(), head[1] + 5.0 * a.cos(), head[2] + 6.0];
+            let mut z = DialogueZoom::default();
+            let mut fov = BASE;
+            // Looking away from the speaker when the conversation starts.
+            let mut view = (200f32.to_radians(), -0.2);
+            let mut ease = Ease::new(view, OPEN_SECONDS);
+            for n in 0..8u8 {
+                // The conversation's first frame has no drawn head yet: the hit volume's point.
+                let (point, from) = if n == 0 { ([feet[0], feet[1], 128.0 * FACE_SHARE_OF_HEIGHT], FaceFrom::Volume) } else { (face, FaceFrom::Head) };
+                let eye = eye_for(view);
+                // `track`:
+                let followed = z.follow_distance(distance(eye, point), from, 0.0, true);
+                z.from_top = FACE_FROM_TOP;
+                let want = framed_vfov(followed, HUMAN_VIEW_HEIGHT).min(BASE);
+                z.step(Some(want), 0.0, true);
+                z.note_live(z.underlying(fov));
+                // `face_speaker`:
+                let target = aim(eye, point);
+                match ease.follow(view, (target.0, target.1 - z.face_drop()), 0.0, true, true) {
+                    Step::Turn(v) => view = v,
+                    s => panic!("the locked view keeps on the face, not {s:?}"),
+                }
+                // `apply`:
+                frame(&mut z, &mut fov);
+                assert!((fov - want).abs() < 1e-6, "zoomed at once: {fov} for {want}");
+                // The eye moves as the body turns with the view: the re-snaps of the
+                // following frames take it in (`SNAP_FRAMES`, and every frame after).
+                if n > SNAP_FRAMES {
+                    let (across, from_top) = on_screen(eye_for(view), point, view, fov);
+                    assert!(across.abs() < 1e-4, "facing {facing}°, frame {n}: {across} off centre");
+                    assert!((from_top - FACE_FROM_TOP).abs() < 1e-4, "facing {facing}°, frame {n}: {from_top} from the top");
+                }
+            }
+        }
     }
 
     #[test]
@@ -717,5 +1056,71 @@ mod tests {
         z.step(None, 0.0, true);
         let a = frame(&mut z, &mut fov);
         assert_eq!((fov, a.write), (vigor, None));
+    }
+
+    #[test]
+    fn classic_vats_playback_and_cinematic_snap_zoom_out_while_cancel_eases() {
+        use crate::vats_mode::{Phase, VatsMode};
+        const TARGET: u32 = 0x1234;
+        let setup = || {
+            let mut phys = PhysState::default();
+            phys.world.set_actor_volume(TARGET, fnv_phys::HitVolume { feet: [400.0, 0.0, 0.0], radius: 15.0, height: 128.0, dead: false });
+            let mut app = App::new();
+            app.add_plugins(MinimalPlugins)
+                .insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(std::time::Duration::from_millis(50)))
+                .init_resource::<ZoomSettings>()
+                .insert_resource(MenuPause::Living)
+                .insert_resource(Paused(false))
+                .init_resource::<SpeakerFace>()
+                .insert_resource(phys)
+                .insert_resource(SimState::over_placed([]))
+                .insert_resource(Player { heading: 0.0, pitch: 0.0, eye_height: 112.0, feet: [0.0; 3], body_eye: None, body_view: None, placed: None })
+                .init_resource::<PlayerControl>()
+                .init_resource::<DialogueZoom>()
+                .insert_resource(VatsMode::for_test_classic(Phase::Marking, Some(TARGET)))
+                .add_systems(Update, (track, apply).chain());
+            let cam = app.world_mut().spawn((PlayerCamera, Projection::Perspective(PerspectiveProjection { fov: BASE, ..default() }))).id();
+            // Ease all the way in onto the VATS target (VATS_IN_SECONDS = 0.5 s).
+            for _ in 0..14 {
+                app.update();
+            }
+            let Projection::Perspective(p) = app.world().get::<Projection>(cam).unwrap() else { panic!() };
+            assert_eq!(app.world().resource::<DialogueZoom>().weight, 1.0);
+            assert!(p.fov < BASE, "zoomed in on target: {}", p.fov);
+            (app, cam)
+        };
+        let cam_fov = |app: &App, cam: Entity| {
+            let Projection::Perspective(p) = app.world().get::<Projection>(cam).unwrap() else { panic!() };
+            p.fov
+        };
+
+        // Accepting enters Classic VATS playback: snaps back to base FOV on frame 1 even
+        // before kill_cam sets control.cinematic = true.
+        let (mut app, cam) = setup();
+        app.world_mut().resource_mut::<VatsMode>().phase = Phase::Firing;
+        app.update();
+        assert_eq!(app.world().resource::<DialogueZoom>().weight, 0.0);
+        assert_eq!(cam_fov(&app, cam), BASE);
+
+        // A cinematic camera taking over also restores base FOV immediately on frame 1.
+        let (mut app, cam) = setup();
+        app.world_mut().resource_mut::<PlayerControl>().cinematic = true;
+        app.update();
+        assert_eq!(app.world().resource::<DialogueZoom>().weight, 0.0);
+        assert_eq!(cam_fov(&app, cam), BASE);
+
+        // Cancelling Classic VATS back to normal gameplay still eases out smoothly over
+        // VATS_OUT_SECONDS instead of snapping.
+        let (mut app, cam) = setup();
+        app.world_mut().resource_mut::<VatsMode>().phase = Phase::Off;
+        app.update();
+        let w = app.world().resource::<DialogueZoom>().weight;
+        assert!(w > 0.0 && w < 1.0, "still easing out after 50 ms: weight={w}");
+        assert!(cam_fov(&app, cam) < BASE);
+        for _ in 0..12 {
+            app.update();
+        }
+        assert_eq!(app.world().resource::<DialogueZoom>().weight, 0.0);
+        assert_eq!(cam_fov(&app, cam), BASE);
     }
 }

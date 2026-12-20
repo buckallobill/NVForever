@@ -206,6 +206,7 @@ pub(super) struct Frame {
     pub duration_ns: Option<u64>,
     pub phase: Phase,
     pub markers: Vec<Marker>,
+    pub codemod_ns: BTreeMap<String, u64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -443,7 +444,20 @@ impl Record {
         };
         value["seq"] = json!(self.seq);
         value["t_ns"] = json!(self.t_ns);
-        encode(&value, true)
+        let line = encode(&value, true)?;
+        let Payload::Frame(frame) = &self.payload else { return Ok(line) };
+        if frame.codemod_ns.is_empty() {
+            return Ok(line);
+        }
+        value["codemod_ns"] = json!(frame.codemod_ns);
+        // 256 IDs of up to 40 ASCII bytes with one u64 each add less than
+        // 16 KiB to the checked base record, even at their maximum size.
+        let mut extended = serde_json::to_vec(&value)?;
+        if extended.len() >= 24 * 1024 {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "code-mod frame exceeds its byte limit"));
+        }
+        extended.push(b'\n');
+        Ok(extended)
     }
 }
 
@@ -455,3 +469,6 @@ pub(super) fn encode(value: &Value, payload: bool) -> io::Result<Vec<u8>> {
     bytes.push(b'\n');
     Ok(bytes)
 }
+
+#[cfg(test)]
+mod codemod_tests;

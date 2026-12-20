@@ -25,6 +25,7 @@ pub mod forms;
 pub mod furniture_facts;
 pub mod inventory;
 pub mod leveled;
+pub mod race_merge;
 pub mod refs;
 pub mod sample;
 pub mod settings;

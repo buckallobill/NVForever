@@ -13,6 +13,7 @@ use fnv_script::vm::XVal;
 use fnv_sim::FormId;
 use std::collections::HashMap;
 
+
 /// The first form ID of the sounds made for files [engineering choice: high in the 0xFF
 /// range, past any form a session creates].
 pub const PATH_SOUND_BASE: u32 = 0xFFF0_0000;
@@ -198,7 +199,7 @@ impl Game<'_> {
             self.other.jg9.fades_out.push((sound, fade as f32));
         }
         let frame = self.frame;
-        self.gaps.sounds.stop(sound, frame);
+        self.gaps.sounds.stop_stoppable(sound, frame);
     }
 
     /// The sounds made for files that `keep` keeps, stopped (fading over `fade`); whether
@@ -229,20 +230,28 @@ impl Game<'_> {
 pub(crate) fn call(g: &mut Game, name: &str, subject: Option<FormId>, args: &[XVal]) -> Option<Result<XVal, String>> {
     let v = match name {
         // PlaySoundFile path [forcePlay] [shouldLoop] [playInMainMenu] [documented].
-        // forcePlay is read as playing in menu mode too, as playInMainMenu [hypothesis].
+        // forcePlay is read as playing in menu mode too, as playInMainMenu (see docs/spec-notes/ext-jg9.md §1).
+        // Returns 1 even for a nonexistent path [observed: Fallout: New Vegas 1.4.0.525 +
+        // xNVSE 6.4.9 + JohnnyGuitarNVSE 528 + JIP LN 57.30, 2026-11-23, `GSDocMitchellHouse`,
+        // `b3_jg9_01_sound_runspeed_compass_pipboy` (`wave4b_extenders.json`, #3679):
+        // `PROBE|b3_jg9_01_sound_runspeed_compass_pipboy|ps=1,ss=0,rsP=338.8,rsD=338.8,hostDir=-1,pb=0`].
+        // Paths escaping Data\ play nothing and still return 1 [design].
         "playsoundfile" => {
-            let Some(p) = text(args, 0).as_deref().and_then(data_path).filter(|p| crate::mod_files::exists(p)) else { return Some(Ok(yes(false))) };
+            let Some(p) = text(args, 0).as_deref().and_then(data_path).filter(|p| crate::mod_files::exists(p)) else { return Some(Ok(yes(true))) };
             let looping = num(args, 2, 0.0) != 0.0;
             let system = num(args, 1, 0.0) != 0.0 || num(args, 3, 0.0) != 0.0;
-            let Some(id) = g.path_sound(&p, None, looping, true) else { return Some(Ok(yes(false))) };
+            let Some(id) = g.path_sound(&p, None, looping, true) else { return Some(Ok(yes(true))) };
             g.play_faded(id, None, system, 0.0);
             yes(true)
         }
-        // StopSoundFile: what PlaySoundFile plays [documented].
-        "stopsoundfile" => yes(g.stop_paths(0.0, |p| p.file)),
+        // StopSoundFile: stops what PlaySoundFile plays and returns 1 even when idle
+        // [documented; observed: w6d3_39_jg9_sound_paths_fade_and_3d: st=1/1].
+        "stopsoundfile" => {
+            g.stop_paths(0.0, |p| p.file);
+            yes(true)
+        }
         // PlaySoundFromPath path [fadeTime] [isVoice] [systemSound] [shouldLoop]
-        // [documented]. isVoice plays it as any script sound [hypothesis: the voice
-        // channel's volume is not applied].
+        // [documented]. isVoice plays it as any script sound (see docs/spec-notes/ext-jg9.md §1).
         // 1 for any path, a missing file too [observed: the original, 2026-11-10].
         "playsoundfrompath" => {
             let Some(p) = text(args, 0).as_deref().and_then(data_path).filter(|p| crate::mod_files::exists(p)) else { return Some(Ok(yes(true))) };
@@ -251,10 +260,11 @@ pub(crate) fn call(g: &mut Game, name: &str, subject: Option<FormId>, args: &[XV
             g.play_faded(id, None, num(args, 3, 0.0) != 0.0, num(args, 1, 0.0));
             yes(true)
         }
-        // ref.PlaySound3DFromPath path [fadeTime] [isVoice] [shouldLoop] [documented]; 1
-        // as PlaySoundFromPath [hypothesis].
+        // ref.PlaySound3DFromPath path [fadeTime] [isVoice] [shouldLoop] [documented];
+        // returns 1 even on bare calls without a calling reference [observed: w6d3_39: bare=1];
+        // playing nothing on bare calls while still returning 1 is [hypothesis].
         "playsound3dfrompath" => {
-            let Some(at) = subject else { return Some(Ok(yes(false))) };
+            let Some(at) = subject else { return Some(Ok(yes(true))) };
             let Some(p) = text(args, 0).as_deref().and_then(data_path).filter(|p| crate::mod_files::exists(p)) else { return Some(Ok(yes(true))) };
             let looping = num(args, 3, 0.0) != 0.0;
             let Some(id) = g.path_sound(&p, Some(at), looping, false) else { return Some(Ok(yes(true))) };
@@ -262,15 +272,17 @@ pub(crate) fn call(g: &mut Game, name: &str, subject: Option<FormId>, args: &[XV
             yes(true)
         }
         // StopSoundFromPath path [fadeTime]: "all instances" of the file [documented].
-        // 0, with the file just played [observed: the original, 2026-11-10; hypothesis:
-        // it returns nothing]; the 3D one alike [hypothesis].
+        // 0, with the file just played [observed: the original, 2026-11-10; w6d3_39: path=1/0;
+        // hypothesis: it returns nothing].
         "stopsoundfrompath" => {
             if let Some(p) = text(args, 0).as_deref().and_then(data_path) {
                 g.stop_paths(num(args, 1, 0.0), |s| s.path == p);
             }
             yes(false)
         }
-        // ref.StopSound3DFromPath path [fadeTime]: those from that source [documented].
+        // ref.StopSound3DFromPath path [fadeTime]: those from that source [documented];
+        // returns 0 on directory prefix `"Data\sound\fx\ui\"` [observed: w6d3_39: sPfx=0];
+        // returning 0 on other paths is [hypothesis].
         "stopsound3dfrompath" => {
             if let (Some(at), Some(p)) = (subject, text(args, 0).as_deref().and_then(data_path)) {
                 g.stop_paths(num(args, 1, 0.0), |s| s.path == p && s.at == Some(at));
@@ -278,18 +290,19 @@ pub(crate) fn call(g: &mut Game, name: &str, subject: Option<FormId>, args: &[XV
             yes(false)
         }
         // ref.PlaySoundFade sound fadeTime: at the calling reference, the player without
-        // one [documented].
+        // one [documented]; rejects non-SOUN forms returning 0 [observed: w6d3_39: fade=1/0];
+        // resolving TempCloneForm sound records via `g.unclone(s)` is [design].
         "playsoundfade" => {
-            let Some(sound) = form(args, 0) else { return Some(Ok(yes(false))) };
+            let Some(sound) = form(args, 0).filter(|&s| g.data.sig(g.unclone(s)) == Some(*b"SOUN")) else { return Some(Ok(yes(false))) };
             let at = subject.unwrap_or(FormId::PLAYER_REF);
             g.play_faded(sound, Some(at), false, num(args, 1, 0.0));
             yes(true)
         }
         // StopSoundLooping sound: "gradually" by its Loop End point [documented]. The
-        // engine plays no loop points: what a script plays of it stops [hypothesis].
+        // engine plays no loop points: what a script plays of it stops (see docs/spec-notes/ext-jg9.md §1).
         "stopsoundlooping" => {
             let Some(sound) = form(args, 0) else { return Some(Ok(yes(false))) };
-            let was = g.gaps.sounds.is_playing(sound, g.frame);
+            let was = g.gaps.sounds.is_stoppable_playing(sound, g.frame);
             g.stop_faded(sound, 0.0);
             yes(was)
         }
@@ -347,8 +360,9 @@ pub(crate) fn call(g: &mut Game, name: &str, subject: Option<FormId>, args: &[XV
         // as the engine's music picked it.
         "audiomarkergetcurrent" | "amkgetcur" => XVal::Ref(g.other.jg9.current_marker.map_or(0, |r| r.0)),
         // ref.AudioMarkerGetProperty (AMKGetProp) n: 0 radius, 1 layer 2 trigger %, 2
-        // layer 3 trigger % [documented]; the triggers as stored, fractions [hypothesis:
-        // the page does not say percent or fraction].
+        // layer 3 trigger % [documented]; layer 2/3 triggers read back as stored fractions
+        // (0.33, 0.67) [observed: w6d3p2_38: p=2500.0,0.33,0.67,1.0]; OOB returns 0 here
+        // while original read 1.0 for property 3 [design: follow-up].
         "audiomarkergetproperty" | "amkgetprop" => {
             let m = subject.and_then(|r| g.marker_values(r));
             XVal::Num(match (m, int_arg(args, 0)) {
@@ -359,16 +373,19 @@ pub(crate) fn call(g: &mut Game, name: &str, subject: Option<FormId>, args: &[XV
             })
         }
         // ref.AudioMarkerSetController (AMKSetCtrl) controller [documented]: an ALOC, for
-        // the session; the engine's music picks from it.
+        // the session; the engine's music picks from it. Returns 0 even on success while
+        // applying the edit [observed: w6d3p2_38: sc=0(eq=1)].
         "audiomarkersetcontroller" | "amksetctrl" => {
             let (Some(r), Some(c)) = (subject, form(args, 0)) else { return Some(Ok(yes(false))) };
             let Some(mut m) = g.marker_values(r) else { return Some(Ok(yes(false))) };
             m.controller = Some(c);
             g.other.jg9.marker_edits.insert(r, m);
             g.other.jg9.markers_changed = true;
-            yes(true)
+            yes(false)
         }
-        // ref.AudioMarkerSetProperty (AMKSetProp) n value [documented].
+        // ref.AudioMarkerSetProperty (AMKSetProp) n value [documented]; returns 0 on
+        // property 0 and OOB property 3 while applying property 0 [observed: w6d3p2_38:
+        // sp=0->1234.5,oob=0]; returning 0 for properties 1 and 2 [hypothesis].
         "audiomarkersetproperty" | "amksetprop" => {
             let Some(r) = subject else { return Some(Ok(yes(false))) };
             let Some(mut m) = g.marker_values(r) else { return Some(Ok(yes(false))) };
@@ -381,7 +398,7 @@ pub(crate) fn call(g: &mut Game, name: &str, subject: Option<FormId>, args: &[XV
             }
             g.other.jg9.marker_edits.insert(r, m);
             g.other.jg9.markers_changed = true;
-            yes(true)
+            yes(false)
         }
         // actor.Jump: the actor jumps [documented], the engine's jump: the player's
         // Jump key, a person's ledge hop (taken standing on the ground).
@@ -392,10 +409,14 @@ pub(crate) fn call(g: &mut Game, name: &str, subject: Option<FormId>, args: &[XV
             }
             XVal::Num(0.0)
         }
-        // SetAutoMove 0/1: the player's Auto Move [documented].
+        // SetAutoMove 0/1: the player's Auto Move [documented]; GetAutoMove observes it
+        // immediately in the same frame [observed:
+        // w6d13_30_movement_flags_moving_turning_air_swim_automove_fall, am(0,r=1,1,0)].
         "setautomove" => {
             let Some(on) = int_arg(args, 0) else { return Some(Ok(yes(false))) };
-            g.other.jg9.auto_move = Some(on != 0);
+            let active = on != 0;
+            g.other.jg9.auto_move = Some(active);
+            g.jip2.told.auto_move = active;
             yes(true)
         }
         // SetPlayerMovementFlags flags: the player moves as the flags say in the next
@@ -404,23 +425,29 @@ pub(crate) fn call(g: &mut Game, name: &str, subject: Option<FormId>, args: &[XV
         // the movement keys would; the turn, swim, fly, fall and slide flags are the
         // engine's own].
         "setplayermovementflags" => {
+            // `SetPlayerMovementFlags 0` returns 1 [observed: w6d3_40_jg9_engine_values_and_moves:
+            // mv=1/1,1,1]; returning 1 for non-zero flags and 0 for negative or missing arguments
+            // is [hypothesis].
             let Some(f) = int_arg(args, 0).filter(|f| *f >= 0) else { return Some(Ok(XVal::Num(0.0))) };
             g.other.jg9.move_flags = Some(f as u32);
-            XVal::Num(0.0)
+            XVal::Num(1.0)
         }
-        // ref.SetVelEx x y z: the three axes of SetVel at once [documented], units/s.
+        // ref.SetVelEx x y z: the three axes of SetVel at once [documented], units/s;
+        // `rDoc.SetVelEx 0 0 0` returns 1 [observed: w6d3_40_jg9_engine_values_and_moves:
+        // mv=1/1,1,1]; returning 1 for non-zero velocities and 0 on bare calls without a
+        // calling reference is [hypothesis].
         "setvelex" => {
             let Some(r) = subject else { return Some(Ok(XVal::Num(0.0))) };
             let v = [num(args, 0, 0.0) as f32, num(args, 1, 0.0) as f32, num(args, 2, 0.0) as f32];
             if v.iter().all(|x| x.is_finite()) && g.other.jg9.velocities.len() < 256 {
                 g.other.jg9.velocities.push((r, v));
             }
-            XVal::Num(0.0)
+            XVal::Num(1.0)
         }
         // ref.GetLinearVelocity node xOut yOut zOut: "in units of 0.1 Meter/sec, or 7
         // game Units/sec" [documented]: the reference's velocity as GetActorVelocity
         // follows it (`crate::nvse_jip2`), over 7; the node's own body is not told apart
-        // [hypothesis: the whole reference moves with it].
+        // (see docs/spec-notes/ext-jg9.md §5).
         "getlinearvelocity" => {
             let a = subject.unwrap_or(FormId::PLAYER_REF);
             let here = g.ref_pos_rot(a).map(|p| p.0).unwrap_or([0.0; 3]);
@@ -429,7 +456,7 @@ pub(crate) fn call(g: &mut Game, name: &str, subject: Option<FormId>, args: &[XV
         }
         // actor.GetRunSpeed: its run speed [documented], units per second, as the
         // engine's pace gives it (people's and creatures' paces; the player's run with
-        // its Speed Mult and perks); 0 for one not drawn [hypothesis].
+        // its Speed Mult and perks); 0 for one not drawn (see docs/spec-notes/ext-jg9.md §5).
         "getrunspeed" => XVal::Num(f64::from(g.other.jg9.run_speeds.get(&subject.unwrap_or(FormId::PLAYER_REF)).copied().unwrap_or(0.0))),
         // GetPlayerKarmaTitle 0/1: the title (by level and karma) or the tier
         // [documented], as the Pip-Boy's stats show them (`crate::karma_titles`).
@@ -457,22 +484,28 @@ pub(crate) fn call(g: &mut Game, name: &str, subject: Option<FormId>, args: &[XV
             XVal::Num(g.other.jg9.compass_hostile[k].map_or(-1.0, f64::from))
         }
         // GetCurrentSkyColor type rOut gOut bOut: the sky's colour of that type now
-        // [documented: 0 sky upper … 9 clouds upper], 0-255; 0 without a sky (an
-        // interior) [hypothesis].
+        // [documented: 0 sky upper … 9 clouds upper], as normalized 0.0..=1.0 floats (in
+        // interiors too); out-of-range types (or no sky state) return 0 and leave the
+        // output variables unchanged [observed: Fallout: New Vegas 1.4.0.525 + xNVSE 6.4.9
+        // + JohnnyGuitarNVSE 528, 2026-11-24, `w6_t1_09_jg_sky_color_interior` and
+        // `w6_t1_15b_raycast_ref_mat_reticle_sky`
+        // (`tools/capture/nvse/catalogs/wave6_t1_jg_sky_color.json`, `ext-jg9.md` §6)].
         "getcurrentskycolor" => {
             let c = int_arg(args, 0).filter(|t| (0..10).contains(t)).zip(g.other.jg9.sky_colors).map(|(t, c)| c[t as usize]);
             match c {
-                Some(c) => outputs(g, 1.0, &c.map(|x| f64::from(x).round())),
-                None => outputs(g, 0.0, &[0.0; 3]),
+                Some(c) => outputs(g, 1.0, &c.map(|x| f64::from(x) / 255.0)),
+                None => outputs(g, 0.0, &[]),
             }
         }
-        // ref.GetPlayerCamFOV 0/1/2: the world FOV, the first person's, or the one the
-        // camera uses now [documented], as GetCameraFOV reads them.
+        // ref.GetPlayerCamFOV 0/1/2: 0 world FOV, 1 first-person FOV, 2 active camera FOV
+        // [documented]; 1P `Player.GetPlayerCamFOV 3` returns 55.0 [observed:
+        // w6d3_40_jg9_engine_values_and_moves: o3=55.0]; generalizing to active camera FOV in
+        // 3P and for all other OOB, negative, or omitted arguments is [hypothesis].
         "getplayercamfov" => {
             let which = match int_arg(args, 0) {
+                Some(0) => 0.0,
                 Some(1) => 1.0,
-                Some(2) => f64::from(u8::from(!g.other.jg9.third_person)),
-                _ => 0.0,
+                _ => f64::from(u8::from(!g.other.jg9.third_person)),
             };
             match crate::nvse_small::call(g, &crate::game::RunCtx::default(), "getcamerafov", None, &[XVal::Num(which)]) {
                 Some(Ok(v)) => v,

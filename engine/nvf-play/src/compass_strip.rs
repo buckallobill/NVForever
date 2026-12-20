@@ -24,7 +24,7 @@
 
 use crate::hud::{strip_left, STRIP, STRIP_FADE};
 use crate::interface::{u, Pictures};
-use crate::repeat::{piece_texels, repeat_rgba, Repeats, MAX_TEXELS};
+use crate::repeat::{piece_texels, Repeats, MAX_TEXELS};
 use bevy::asset::RenderAssetUsages;
 use bevy::image::ImageSampler;
 use bevy::prelude::*;
@@ -67,13 +67,12 @@ impl StripTexels {
 
     /// The strip picture `name` as a HUD drew it: `rect` is its part of the texture
     /// (`interface::Picture`'s, `None` for the whole), `atlas` the index its `texatlas`
-    /// named (`interface::Pictures::texture_path`); the texture decoded through `repeats`.
+    /// named (`interface::Pictures::texture_path`); the texture (or only `rect` when the
+    /// source atlas exceeds [`MAX_TEXELS`]) decoded through `repeats`.
     pub fn read(pictures: &mut Pictures, name: &str, atlas: Option<&str>, rect: Option<Rect>, repeats: &mut Repeats, data: &GameData) -> Option<StripTexels> {
         let path = pictures.texture_path(name, atlas, rect.is_some(), data);
-        let (rgba, width) = repeats.texels(&path, data)?;
-        let height = rgba.len().checked_div(width * 4)? as u32;
-        let [x, y, w, h] = rect.map_or([0, 0, width as u32, height], piece_texels).map(|v| v as usize);
-        StripTexels::new(repeat_rgba(rgba, width, [x, y, w, h], (w, h))?, w)
+        let (rgba, width) = repeats.piece(&path, rect.map(piece_texels), data)?;
+        StripTexels::new(rgba, width)
     }
 
     /// Texels to a unit across: the strip's width over its 1024 units.
@@ -82,20 +81,73 @@ impl StripTexels {
     }
 }
 
+/// Precomputed per-column fade multipliers and edge spans where `fade < 1.0`.
+struct FadeLut {
+    /// Exact float alpha per column (for matching `bake`'s rounding).
+    alpha: Vec<f32>,
+    /// Columns in `0..left_end` have `alpha < 1.0`.
+    left_end: usize,
+    /// Columns in `right_start..columns` have `alpha < 1.0`.
+    right_start: usize,
+}
+
+impl FadeLut {
+    fn new(per: f32, columns: usize) -> Self {
+        let alpha: Vec<f32> = (0..columns).map(|x| fade((x as f32 + 0.5) / per)).collect();
+        let left_end = alpha.iter().position(|&a| a >= 1.0).unwrap_or(columns);
+        let right_start = alpha.iter().rposition(|&a| a >= 1.0).map_or(left_end, |i| (i + 1).max(left_end));
+        Self { alpha, left_end, right_start }
+    }
+
+    /// No column faded: the vector strip's (`crate::hud`'s `sharp_strip`) [design:
+    /// "disable the fade at the end of the compass"].
+    fn none(columns: usize) -> Self {
+        Self { alpha: vec![1.0; columns], left_end: 0, right_start: columns }
+    }
+}
+
+/// Write the window's `columns` texels of `strip` from `offset` into `out` (reusing its
+/// allocation), using contiguous `copy_from_slice` per row and applying alpha fade only
+/// along the faded left/right edges [design].
+fn bake_into(strip: &StripTexels, offset: usize, columns: usize, lut: &FadeLut, out: &mut Vec<u8>) {
+    let w = strip.width;
+    let start = offset % w;
+    let len = columns * strip.height * 4;
+    out.resize(len, 0);
+    for y in 0..strip.height {
+        let src_row = &strip.rgba[y * w * 4..(y + 1) * w * 4];
+        let dst_row = &mut out[y * columns * 4..(y + 1) * columns * 4];
+        let mut dst_col = 0;
+        let mut src_col = start;
+        while dst_col < columns {
+            let take = (columns - dst_col).min(w - src_col);
+            let sb = src_col * 4;
+            let db = dst_col * 4;
+            let bytes = take * 4;
+            dst_row[db..db + bytes].copy_from_slice(&src_row[sb..sb + bytes]);
+            dst_col += take;
+            src_col += take;
+            if src_col == w {
+                src_col = 0;
+            }
+        }
+        for (x, &alpha) in lut.alpha[..lut.left_end].iter().enumerate() {
+            let di = x * 4 + 3;
+            dst_row[di] = (f32::from(dst_row[di]) * alpha).round() as u8;
+        }
+        for (x, &alpha) in lut.alpha[lut.right_start..columns].iter().enumerate() {
+            let di = (lut.right_start + x) * 4 + 3;
+            dst_row[di] = (f32::from(dst_row[di]) * alpha).round() as u8;
+        }
+    }
+}
+
 /// The window's `columns` texels of `strip` from its texel `offset`, wrapping at the
 /// strip's end, each column's alpha times the fade at its middle.
 pub fn bake(strip: &StripTexels, offset: usize, columns: usize) -> Vec<u8> {
-    let per = strip.per_unit();
-    let alpha: Vec<f32> = (0..columns).map(|x| fade((x as f32 + 0.5) / per)).collect();
+    let lut = FadeLut::new(strip.per_unit(), columns);
     let mut out = Vec::with_capacity(columns * strip.height * 4);
-    for y in 0..strip.height {
-        let row = y * strip.width;
-        for (x, a) in alpha.iter().enumerate() {
-            let i = (row + (offset + x) % strip.width) * 4;
-            let t = &strip.rgba[i..i + 4];
-            out.extend_from_slice(&[t[0], t[1], t[2], (f32::from(t[3]) * a).round() as u8]);
-        }
-    }
+    bake_into(strip, offset, columns, &lut, &mut out);
     out
 }
 
@@ -104,6 +156,7 @@ pub struct StripWindow {
     strip: StripTexels,
     columns: usize,
     offset: usize,
+    lut: FadeLut,
     image: Handle<Image>,
     /// A SetUIAlphaMap mask over the window, its alpha times each baked texel's
     /// (`tiles::texmod::strip`, #1833).
@@ -121,12 +174,22 @@ impl StripWindow {
         }
         let columns = columns as usize;
         let offset = texel_offset(heading, strip.width);
+        let lut = FadeLut::new(strip.per_unit(), columns);
         let size = Extent3d { width: columns as u32, height: strip.height as u32, depth_or_array_layers: 1 };
+        let mut data = Vec::with_capacity(columns * strip.height * 4);
+        bake_into(&strip, offset, columns, &lut, &mut data);
         // Kept in the main world too, as it is re-baked in place.
-        let mut image = Image::new(size, TextureDimension::D2, bake(&strip, offset, columns), TextureFormat::Rgba8UnormSrgb, RenderAssetUsages::default());
+        let mut image = Image::new(size, TextureDimension::D2, data, TextureFormat::Rgba8UnormSrgb, RenderAssetUsages::default());
         // Linear across the stretched texels, as `crate::repeat`'s [design].
         image.sampler = ImageSampler::linear();
-        Some(StripWindow { strip, columns, offset, image: images.add(image), mask: None })
+        Some(StripWindow { strip, columns, offset, lut, image: images.add(image), mask: None })
+    }
+
+    /// The window without its ends' fade ([`FadeLut::none`]), baked again in place.
+    pub fn unfaded(mut self, images: &mut Assets<Image>) -> StripWindow {
+        self.lut = FadeLut::none(self.columns);
+        self.rebake_image(images);
+        self
     }
 
     /// The window under `mask` (none: as it is), stretched over its texels and kept for
@@ -134,10 +197,7 @@ impl StripWindow {
     pub fn masked(mut self, mask: Option<std::sync::Arc<crate::tiles::texmod::Texels>>, images: &mut Assets<Image>) -> StripWindow {
         if mask.is_some() {
             self.mask = mask;
-            let texels = self.texels_at(self.offset);
-            if let Some(mut image) = images.get_mut(&self.image) {
-                image.data = Some(texels);
-            }
+            self.rebake_image(images);
         }
         self
     }
@@ -150,20 +210,20 @@ impl StripWindow {
             return false;
         }
         self.strip = strip;
-        let texels = self.texels_at(self.offset);
-        if let Some(mut image) = images.get_mut(&self.image) {
-            image.data = Some(texels);
-        }
+        self.rebake_image(images);
         true
     }
 
-    /// The window's texels from the strip's texel `offset`, under the mask when it has one.
-    fn texels_at(&self, offset: usize) -> Vec<u8> {
-        let mut texels = bake(&self.strip, offset, self.columns);
-        if let Some(m) = &self.mask {
-            crate::tiles::texmod::masked(&mut texels, self.columns, &m.rgba, m.width);
+    /// Re-bake `self.image`'s pixel buffer in place at `self.offset`, reusing its `Vec<u8>`
+    /// allocation so heading turns never allocate on the main thread [design].
+    fn rebake_image(&self, images: &mut Assets<Image>) {
+        if let Some(mut image) = images.get_mut(&self.image) {
+            let buf = image.data.get_or_insert_with(|| Vec::with_capacity(self.columns * self.strip.height * 4));
+            bake_into(&self.strip, self.offset, self.columns, &self.lut, buf);
+            if let Some(m) = &self.mask {
+                crate::tiles::texmod::masked(buf, self.columns, &m.rgba, m.width);
+            }
         }
-        texels
     }
 
     pub fn image(&self) -> Handle<Image> {
@@ -189,10 +249,7 @@ impl StripWindow {
             return false;
         }
         self.offset = offset;
-        let texels = self.texels_at(offset);
-        if let Some(mut image) = images.get_mut(&self.image) {
-            image.data = Some(texels);
-        }
+        self.rebake_image(images);
         true
     }
 }
@@ -252,6 +309,14 @@ mod tests {
         assert_eq!((fade(0.0), fade(273.0), fade(307.0), fade(341.0), fade(400.0)), (1.0, 1.0, 0.5, 0.0, 0.0));
         // The second row is faded the same.
         assert_eq!(column(&baked, COMPASS.x as usize + 307).1, alpha(307));
+    }
+
+    #[test]
+    fn an_unfaded_window_is_whole_to_its_end() {
+        let mut images = Assets::<Image>::default();
+        let window = StripWindow::new(strip(), COMPASS.x, 0.0, &mut images).unwrap().unfaded(&mut images);
+        let data = images.get(&window.image()).and_then(|i| i.data.clone()).unwrap();
+        assert!((0..COMPASS.x as usize).all(|x| column(&data, x).1 == 255));
     }
 
     #[test]
@@ -332,5 +397,50 @@ mod tests {
         // No mask: the window as it was.
         let plain = StripWindow::new(strip(), COMPASS.x, 0.0, &mut images).unwrap().masked(None, &mut images);
         assert_eq!(images.get(&plain.image()).and_then(|i| i.data.clone()).unwrap(), bake(&strip(), 870, 345));
+    }
+
+    #[test]
+    fn strip_reads_from_a_4k_atlas_without_decoding_the_whole_sheet() {
+        use std::sync::Arc;
+        // 4096 x 4096 DXT5 atlas (16M texels > MAX_TEXELS), with a 1024 x 4 strip placed at
+        // (0, 2048) whose first 4x4 block is opaque white and second is opaque black.
+        let (w, h) = (4096u32, 4096u32);
+        let mut dds = vec![0u8; 128 + (w as usize / 4) * (h as usize / 4) * 16];
+        dds[..4].copy_from_slice(b"DDS ");
+        dds[4..8].copy_from_slice(&124u32.to_le_bytes());
+        dds[12..16].copy_from_slice(&h.to_le_bytes());
+        dds[16..20].copy_from_slice(&w.to_le_bytes());
+        dds[76..80].copy_from_slice(&32u32.to_le_bytes());
+        dds[80..84].copy_from_slice(&4u32.to_le_bytes());
+        dds[84..88].copy_from_slice(b"DXT5");
+        let bw = (w / 4) as usize;
+        // Block (0, 512) -> pixel (0..4, 2048..2052): solid white alpha 255.
+        let off = 128 + (512 * bw) * 16;
+        dds[off] = 255;
+        dds[off + 1] = 255;
+        dds[off + 8..off + 10].copy_from_slice(&0xFFFFu16.to_le_bytes());
+        // Block (1, 512) -> pixel (4..8, 2048..2052): solid black alpha 255.
+        let off1 = off + 16;
+        dds[off1] = 255;
+        dds[off1 + 1] = 255;
+
+        let dir = std::env::temp_dir().join(format!("nvf-compass-4k-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("textures\\interface")).unwrap();
+        std::fs::write(dir.join("textures\\interface\\interfaceshared0.dds"), &dds).unwrap();
+        let data = nvf_assets::GameData::new(Arc::new(fnv_vfs::Vfs::open(&dir, &[]).unwrap()), Arc::new(fnv_nif::Schema::default()));
+        let mut atlas = std::collections::HashMap::new();
+        atlas.insert(
+            "glow_hud_comp_direction_strip.dds".into(),
+            crate::interface::AtlasPiece { atlas: "interfaceshared0.dds".into(), rect: [0.0, 0.5, 0.25, 4.0 / 4096.0] },
+        );
+        let mut pictures = Pictures::with_atlas(atlas);
+        let mut repeats = Repeats::default();
+        let rect = Rect::new(0.0, 2048.0, 1024.0, 2052.0);
+        let strip = StripTexels::read(&mut pictures, r"Interface\HUD\glow_hud_comp_direction_strip.dds", None, Some(rect), &mut repeats, &data).unwrap();
+        assert_eq!((strip.width, strip.height), (1024, 4));
+        assert_eq!(&strip.rgba[0..4], &[255, 255, 255, 255]);
+        assert_eq!(&strip.rgba[16..20], &[0, 0, 0, 255]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

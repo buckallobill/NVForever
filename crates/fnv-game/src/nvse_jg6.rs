@@ -25,6 +25,9 @@ pub struct Jg6State {
     /// Every live mine not going off, the player's included (the engine's mines,
     /// `nvf-play` mines.rs); GetMineArmed's set leaves the player's out.
     pub armed_mines_all: HashSet<FormId>,
+    /// Last exterior worldspace the player entered, retained indoors so `GetMoonPhase`
+    /// keeps using that worldspace's active climate (`Game::player_entered`).
+    pub last_exterior_world: Option<FormId>,
 }
 
 fn form(args: &[XVal], k: usize) -> Option<FormId> {
@@ -105,8 +108,17 @@ pub fn activation_prompt(g: &Game, r: FormId) -> Option<String> {
 /// The temporary effects GetTempEffects lists for `a`, in its order (indices into
 /// `g.effects`).
 fn temp_effects(g: &Game, a: FormId) -> Vec<usize> {
-    g.effects.iter().enumerate().filter(|(_, e)| e.target == a && !e.permanent && e.duration > 0.0).map(|(i, _)| i).collect()
+    g.effects
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| e.target == a && !e.permanent && !e.inactive && e.duration > 0.0 && e.effect != crate::aid::USAGE_MONITOR)
+        .map(|(i, _)| i)
+        .collect()
 }
+
+#[cfg(test)]
+#[path = "w6d12_mod_temp_time_tests.rs"]
+mod w6d12_mod_temp_time_tests;
 
 /// The JohnnyGuitar batch-6 functions; `None` for any other name.
 pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormId>, args: &[XVal]) -> Option<Result<XVal, String>> {
@@ -187,8 +199,11 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
         // ---- actors ----
         // 0 alive, 1 dying, 2 dead, 3 unconscious, 5 restrained, 6 unconscious essential
         // [documented: GetLifeState]. An essential actor knocked down at no health reads
-        // 6, any other knock-down or SetUnconscious 3 [hypothesis]; NVForever's actors die
-        // at once, so 1 is never read [hypothesis: no dying timer, fDyingTimer unread].
+        // 6, any other knock-down or SetUnconscious 3 [hypothesis]. A dead actor reads 2
+        // while its OnDeath still waits for fDyingTimer (`Game::is_dying`, #7372): the
+        // original read 2 six harness ticks of 10 frames after a Kill, inside the 2 s
+        // before OnDeath [observed: unconscious.md, w6d7_40_set_unconscious_dead_and_get_
+        // life_state_all]; what reads 1 was not seen [hypothesis].
         "getlifestate" => {
             let Some(a) = subject else { return Some(Ok(zero)) };
             let e = g.extra.get(&a);
@@ -248,6 +263,10 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
             match (k >= 0.0 && k.fract() == 0.0).then(|| list.get(k as usize)).flatten() {
                 Some(&i) => {
                     g.effects[i].elapsed -= num(args, 1, 0.0);
+                    if g.effects[i].elapsed >= g.effects[i].duration {
+                        let id = g.effects[i].id;
+                        g.dispel(a, None, |e| e.id == id);
+                    }
                     XVal::Num(1.0)
                 }
                 None => zero,
@@ -282,13 +301,21 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
         // IsCellVisited; hypothesis: every cell loaded around the player counts, kept in
         // `FormChanges::visited_cells`].
         "iscellvisited" => yes(form(args, 0).is_some_and(|c| g.forms.visited_cells.contains(&c))),
-        // `cell`: -1 not visited or the player is in it, 1 expired (ResetInterior, or left
-        // for iHoursToRespawnCell game hours and not in a zone that never resets), 0
-        // otherwise [documented: IsCellExpired; the timing: `crate::respawn`].
-        "iscellexpired" => match form(args, 0).and_then(|c| g.cell_expired(c)) {
-            None => XVal::Num(-1.0),
-            Some(e) => yes(e),
-        },
+        // `cell`: 0 for null or non-CELL forms; for a CELL, -1 not visited or the player
+        // is in it, 1 expired (ResetInterior, or left for iHoursToRespawnCell game hours
+        // and not in a zone that never resets), 0 otherwise [documented: IsCellExpired;
+        // observed: Fallout: New Vegas 1.4.0.525 (040020D0) + xNVSE 6.4.9 + JIP LN NVSE
+        // 57.30 (5730) + JohnnyGuitarNVSE 528 + SUP NVSE Plugin 855, 2026-11-25,
+        // `w6d10_44_near_cells_near_markers_and_cell_visited_expired`: `exp(-1,-1,0,0)`].
+        "iscellexpired" => {
+            let Some(c) = form(args, 0).filter(|&c| g.data.sig(c) == Some(*b"CELL") || g.data.cells.contains_key(&c)) else {
+                return Some(Ok(zero));
+            };
+            match g.cell_expired(c) {
+                None => XVal::Num(-1.0),
+                Some(e) => yes(e),
+            }
+        }
         // `template [cell]`: the cell SetLightingTemplateCell gave the lighting template,
         // 0 before [documented: Get/SetLightingTemplateCell; hypothesis: a lighting
         // template record names no cell (LGTM holds DATA and DALC only), so the link is
@@ -311,14 +338,22 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
         }
         // 0 full … 4 new … 7 waxing gibbous [documented: GetMoonPhase]: the days passed
         // over the climate's phase length (TNAM, low six bits), as the sky draws it
-        // (`fnv_world::sky::moon_phase`); the climate of the player's worldspace, none
-        // indoors (phase 0) [hypothesis].
+        // (`fnv_world::sky::moon_phase`); indoors in `GSDocMitchellHouse` (`0x00103DF9`),
+        // `GetMoonPhase` returns `1` alongside `GameDaysPassed = 5.5011` and
+        // `GetCurrentClimate = 0000015F` (`DefaultClimate`, phase length 3 ->
+        // `floor(5.5011 / 3.0) % 8 = 1`) [observed: 2026-11-24, `GSDocMitchellHouse`
+        // (`0x00103DF9`), Fallout: New Vegas 1.4.0.525 + xNVSE 6.4.9 + JohnnyGuitarNVSE 528
+        // with the 10 official base masters, read-only `PrintToConsole` probes
+        // `w4c_b3_03_jg6_actor_world_misc` (`tools/capture/nvse/catalogs/wave4c_extenders.json`,
+        // #3678 / PR #3679): `furnP=00000000,furnD=001059B0,hdP=0,moon=1,ta=00000000,tresp=0`,
+        // and `w4h_07_moon_phase_days_climate` (`tools/capture/nvse/catalogs/wave4h_reconcile.json`,
+        // #3803): `PROBE|w4h_07_moon_phase_days_climate|moon=1|days=5.5011|clim=0000015F|date=2281-9-18|hour=12.026`;
+        // no DLL or source consulted]. NVForever resolves via `moon_climate` (current exterior
+        // climate, else `ForceClimate`, `SetCurrentClimate`, last exterior worldspace
+        // climate, or `DefaultClimate` `0x0000015F` / `NVDefaultClimate`; phase 0 when no
+        // climate is loaded) [design].
         "getmoonphase" => {
-            let w = g.cell_of(FormId::PLAYER_REF).and_then(|c| g.world.placed.world_of(c));
-            let climate = match w.and_then(|w| crate::nvse::record_value(g, w, "CNAM", "")) {
-                Some(XVal::Ref(c)) if c != 0 => Some(FormId(c)),
-                _ => None,
-            };
+            let climate = moon_climate(g).map(|c| g.unclone(c));
             let len = match climate.and_then(|c| crate::nvse::record_value(g, c, "TNAM", "moons_phase_length")) {
                 Some(XVal::Num(x)) => (x as u64 & 0x3F) as u8,
                 _ => 0,
@@ -394,7 +429,8 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
         // The effect shaders scripts play on the reference [documented:
         // GetPlayingEffectShaders], in the order they started.
         "getplayingeffectshaders" => {
-            let Some(r) = subject else { return Some(Ok(zero)) };
+            // Bare call without subject returns an empty array (ar_Size == 0) [observed: w6d3p2_35].
+            let Some(r) = subject else { return Some(Ok(list(g, Vec::new()))) };
             let out = g.script_looks.shaders.iter().filter(|p| p.on == r).map(|p| XVal::Ref(p.shader.0)).collect();
             list(g, out)
         }
@@ -503,3 +539,25 @@ fn run_each(g: &mut Game, ctx: &RunCtx, func: &XVal, refs: Vec<FormId>) -> Resul
 fn numbers(g: &Game, id: u32) -> Vec<i64> {
     g.ext.array(id).map(|a| a.entries.iter().filter_map(|(_, v)| if let XVal::Num(x) = v { Some(*x as i64) } else { None }).collect()).unwrap_or_default()
 }
+
+/// Active climate for `GetMoonPhase` indoors and outdoors: current exterior climate, else
+/// `ForceClimate`, `SetCurrentClimate`, the last entered exterior worldspace's effective
+/// climate, or `DefaultClimate` (`0x0000015F` / EDID `"DefaultClimate"`) /
+/// `"NVDefaultClimate"` when loaded [design; observed indoors:
+/// `w4c_b3_03_jg6_actor_world_misc`].
+fn moon_climate(g: &Game) -> Option<FormId> {
+    g.current_climate()
+        .or(g.other.jip12.forced_climate)
+        .or_else(|| g.other.jip12.set_climate.map(|(c, _)| c))
+        .or_else(|| g.other.jg6.last_exterior_world.and_then(|w| g.worldspace_climate(w)))
+        .or_else(|| {
+            [Some(FormId(0x0000_015F)), g.data.by_edid("DefaultClimate"), g.data.by_edid("NVDefaultClimate")]
+                .into_iter()
+                .flatten()
+                .find(|&c| g.data.sig(g.unclone(c)) == Some(*b"CLMT"))
+        })
+}
+
+#[cfg(test)]
+#[path = "w6d10_iscellexpired_tests.rs"]
+mod w6d10_iscellexpired_tests;

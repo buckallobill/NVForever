@@ -23,6 +23,13 @@
 //!   damage, killer, factions, packages: `RefExtra` dropped). The wiki's "with 0 HP" is not
 //!   copied: it comes back with its full health [design: an actor alive at 0 health has no
 //!   meaning here; the owner checks].
+//!   What its death left goes as with ResurrectActor (`crate::resurrect`, #7044): its
+//!   ash or goo pile is removed and the effect shaders scripts played on its body stop
+//!   [hypothesis: as ResurrectActor's, #6104]. What the dead instance left outside
+//!   `RefExtra` goes too [design, #7044]: its active effects (no finish block runs),
+//!   its combat and awareness state, the yield it forgave, the detections it is in, and
+//!   the script orders it was carrying out (UseWeapon, a walk-up greeting, Look). Crimes
+//!   against the player, quest and script variables and ownership stay.
 //! - The cell's scripted references run their OnReset blocks (`Game::cell_reset_blocks`).
 //! - Respawning containers in the cell go back to their authored contents
 //!   (`fnv_sim::World::attach_cell`, docs/spec-notes/simulation.md §3).
@@ -61,7 +68,9 @@ impl Game<'_> {
     /// Whether the actor reference `r` respawns: its base has the flag Respawn, or its
     /// template does with the template flag "Base Data" (module notes).
     pub fn respawns(&self, r: FormId) -> bool {
-        base_of(self, r).and_then(|b| self.template_source(b, r, |d| d.template_base)).is_some_and(|(_, d)| d.respawn)
+        base_of(self, r)
+            .and_then(|b| self.template_source(b, r, |d| d.template_base))
+            .is_some_and(|(id, d)| self.acbs_flag(id, d, crate::actor_values::acbs::RESPAWN, |d| d.respawn))
     }
 
     /// Whether `cell`'s encounter zone currently has "Never Resets", accounting for
@@ -149,6 +158,39 @@ impl Game<'_> {
 
     /// The reference `r` starts again as authored, alive (module notes).
     fn recreate(&mut self, r: FormId) {
+        // The script it runs now (its pick's, a SetScript change included), before the
+        // pick is made again.
+        let before = self.ref_script(r);
+        // What its death left goes as ResurrectActor's does (#6104, #7044): its ash or goo
+        // pile (linked from the extra data dropped below, so first), and the shaders
+        // scripts played on its body. A body its critical stage culled is listed for the
+        // engine to draw again: the residents draw theirs anew, any other keeps its
+        // hidden visuals until told.
+        if self.culled(r) {
+            self.script_looks.critical_changed.push(r);
+        }
+        self.remove_ash_pile(r);
+        if self.script_looks.stop_all(r) {
+            tracing::info!("cell reset: {r}: the effect shaders scripts played on its body stop");
+        }
+        // The dead instance's run-time state kept outside its extra data goes with it as
+        // well (#7044) [design: as `RefExtra`, module notes]. Its active effects end with
+        // no finish block run on the body (what outlived its death: "No Death Dispel"
+        // effects, spells a script added; its record's abilities are given anew); its
+        // fight, the fights scripts ordered and the yield it forgave (crimes against the
+        // player stay, as at an essential's knockout); the detections it is in; and the
+        // script orders it was carrying out (UseWeapon, a StartConversation walk-up, Look).
+        let effects: Vec<u32> = self.effects.iter().filter(|e| e.target == r).map(|e| e.id).collect();
+        for id in effects {
+            self.finish_effect(id, false);
+        }
+        self.clear_essential_knockout_combat(r);
+        self.fighting.remove(&r);
+        self.provocations.forgiven.remove(&r);
+        self.detection.forget(r);
+        self.drop_weapon_use(r);
+        self.walk_up_greets.remove(&r);
+        self.senses.looks.remove(&r);
         self.extra.remove(&r);
         if let Some(p) = self.world.placed.get(r) {
             let (cell, pos, rot) = (p.cell, p.pos, p.rot);
@@ -159,6 +201,18 @@ impl Game<'_> {
         // Made anew: at its level now, its leveled pick and carried items with it.
         self.refix_level(r);
         let _ = self.world.reset_inventory(r);
+        self.maybe_apply_npc_weapon_mods(r);
+        // A new pick may run another script (template flag "Script"): when the script it
+        // runs changes, its instance starts fresh; a ScriptWait ends unless it is the
+        // script it runs now [design, #3228].
+        let key = crate::game::InstKey::Ref { reference: r };
+        let after = self.ref_script(r);
+        if before != after {
+            self.instances.remove(&key);
+        }
+        if self.jip.waits.get(&key).is_some_and(|w| Some(w.script) != after) {
+            self.jip.waits.remove(&key);
+        }
         // The layer that moves actors starts it again from its authored place.
         self.teleported.insert(r);
     }
@@ -170,7 +224,11 @@ impl Game<'_> {
     /// those that respawned, after the reset and before their OnLoad [hypothesis: the
     /// order; the wiki ties the blocks to the cell's reset, not to respawning].
     pub(crate) fn cell_reset_blocks(&mut self, cell: FormId) {
-        let refs = self.data.scripted_by_cell.get(&cell).cloned().unwrap_or_default();
+        let mut refs = self.data.scripted_by_cell.get(&cell).cloned().unwrap_or_default();
+        // Actors scripted only through their template too (#3228).
+        refs.extend(self.template_scripted_in(cell));
+        refs.sort();
+        refs.dedup();
         for r in refs {
             if self.present(r) {
                 self.ref_event(r, crate::game::event::ON_RESET, Some(fnv_script::vm::Value::Ref(r.0)), None);

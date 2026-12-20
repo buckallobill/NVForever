@@ -1,0 +1,4 @@
+# NVForever's home for the benchmark-stored-settings-none smoke scenario: no NVForever.ini on
+# purpose (a fresh install); a run writes its reports, logs and cache beside it.
+/*
+!/.gitignore

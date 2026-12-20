@@ -2,9 +2,9 @@
 
 Status: built on branch `vats` (2026-11-09 to 2026-11-11), played through by the fork
 owner; §9b lists what is planned. The other style, "Dead Eye"
-(docs/design/vats-mode.md), shares what §6 and §13 name and is the default; this one
-is one row away on the settings page ("V.A.T.S. style") until the owner has ruled on
-which V starts (docs/owner-review.md item 31a; the owner's review of #2102).
+(docs/design/vats-mode.md), shares what §6 and §13 name and is one row away on the
+settings page ("V.A.T.S. style"). This one is what V starts: the owner ruled on
+2026-11-24 (owner-review item 31a) that Classic is the default.
 
 Tags as everywhere: [documented] cites a public page, [observed] the game's data files,
 [hypothesis] an inference, [design] NVForever's own choice. Combat is not a parity
@@ -22,9 +22,8 @@ Sources read 2026-11-09 (public pages only; no executable was read):
 ## 1. The owner's decisions (fork owner, 2026-11-09)
 
 - The original's flow replaces Dead Eye as what V starts; Dead Eye stays as a style the
-  settings page offers. (On the fork. Upstream Dead Eye stays the default and Classic
-  is the style the page offers, until item 31a is answered: the owner's review of
-  #2102, 2026-11-11.)
+  settings page offers. Upstream too since the owner's ruling of 2026-11-24 (item 31a);
+  until then Dead Eye was the default there.
 - A slider sets how far the world slows while targets are chosen: 50 % to 100 %, 100 %
   a full stop and the default, as the original.
 - The slider acts on choosing targets only. The attacks then play as before.
@@ -59,7 +58,10 @@ keeps the physics' pace (§8.3); the zoom's times (§5).
 
 ## 3. Targets
 
-Every living actor with a hit volume that is
+Every living actor with a hit volume, plus (for non-melee weapons) placed `VATS Targetable`
+destructibles (`Game::vats_targetable`), live armed mines (`Mines::live_entries`), live
+thrown grenades (`Combat::live_grenades`), and projectiles allowed by the
+`vats_target_projectiles` tweak (`Combat::vats_projectiles`) [design: #6911], that is
 
 - within the weapon's reach and `fVATSMaxEngageDistance` (5000) [documented:
   fallout.wiki "Fallout 3 V.A.T.S.", settings table]. A melee or unarmed weapon's reach
@@ -72,11 +74,23 @@ Every living actor with a hit volume that is
   (`fnv_combat::damage::vats_melee_reach`, issue #2656). Until then it was Dead Eye's flat
   350 (`MELEE_MARK_REACH`), which Dead Eye keeps [design: the maintainer's choice for that
   style];
-- within `CLASSIC_FRONT` (55 degrees) of the line the player looked along on entering
-  [design: about what the view shows];
-- in sight from the eye: its aim point or the middle of any of its body part capsules,
-  the weapon in its hand among them (the world in the way hides a point, another actor
-  does not) [design: in a fight the enemies stand behind cover, and one whose chest is
+- inside the entering camera frustum (`EntryFrustum`, captured from `PlayerCamera` on
+  entering so re-scans while zoomed onto one target do not drop other targets) and in
+  front of `player.eye()` (so a third-person camera behind the player cannot select
+  targets behind the player), ordered left to right by screen NDC X and preferring the
+  target nearest screen center in aspect-corrected screen space
+  (`(ndc.x * aspect).hypot(ndc.y)`); when no camera viewport is present (headless tests),
+  falling back to `CLASSIC_FRONT` (55 degrees) of the line the player looked along on
+  entering [design: #6911]. "In front" and that line are the view's: with the detached
+  camera (Gameplay › Camera, #6510) the camera's line through the crosshair, since the
+  body may face away from what the screen shows; otherwise the player's own look. The
+  holstered entry's check for a target uses the same line; the view given back on leaving
+  stays the player's own heading and pitch [design: #7889];
+- in sight from the eye: for an actor, its aim point or the middle of any of its body part
+  capsules, the weapon in its hand among them (the world in the way hides a point, another
+  actor does not); for a destructible or mine, unobstructed line of sight to its collision
+  middle (`object_in_sight`); for a projectile, unobstructed line of sight to its live
+  position [design: in a fight the enemies stand behind cover, and one whose chest is
   hidden while its head and gun show is a target; a tester's report of 2026-11-10, V
   did nothing in a fight, which was not reproduced];
 - not barred as for a Dead Eye mark: dead, cloaked without Enhanced Sensors, No VATS
@@ -87,9 +101,13 @@ Every living actor with a hit volume that is
 
 Hostile or not [documented: any actor can be targeted]. They are ordered left to right
 across the entering view; the one nearest the crosshair is selected first [documented
-for the first; design for the order]. With none, V is refused (`UIVATSEnterFail`), and
-the log says how many actors each rule passed over (`vats_classic::Missed`), so a
-report can be read from the run's log.
+for the first; design for the order]. With none, V is refused (`UIVATSEnterFail`) without
+drawing a holstered weapon or spending entry-AP tweaks, and the log says how many actors
+each rule passed over (`vats_classic::Missed`), so a report can be read from the run's
+log. Classic VATS also permits 0-AP inspection entry (still enforcing loaded rounds,
+weapon readiness, and any non-zero `vats_entry_ap` tweak) so players can inspect targets
+and limb conditions before queueing, while queueing enforces AP per attack (including a
+cheaper melee special attack) [design: #6908, #6911].
 
 The list is made again every 0.25 real seconds. A queued attack whose target is no
 longer in the list is dropped (its AP was only reserved). When the selected target is
@@ -99,19 +117,30 @@ ends.
 ## 4. Choosing and queueing
 
 - Slide Left / Slide Right: the target before or after, round the ends.
-- Forward / Back: the part before or after on the selected target.
+- Forward / Back or Mouse Wheel Up / Down: the part before or after on the selected target
+  (keyboard/mouse; third-person camera zoom yields the wheel while Classic holds the view)
+  [design: #6911].
 - Attack (Use): queue an attack on the selected part. Each reserves the weapon's AP and
   rounds exactly as a Dead Eye mark (`MarkQueue`).
 - Block: take the last queued attack back; with none queued, leave.
 - Activate: play the queue. V: leave.
 - Ready / Reload: queue the weapon's special attack on the selected part (§9).
-- Any other action leaves, as Dead Eye (§11.8 there).
+- Any other action leaves while choosing targets, as Dead Eye (§11.8 there). Once
+  playback starts (`Phase::Firing`), non-menu action keys do not cancel playback, while
+  Menu Mode, Wait, and Quick Load pass through so opening the Pip-Boy, pause/Wait menu,
+  or loading a save still ends the mode via `!playing` (Quick Save ends playback unless a
+  kill camera is playing) [design: #6908].
 
 [documented: the game's menu file gives E for Accept, the right mouse button for Return
 and R for the special attack (spec-notes/vats-menu.md §3); design: the controls those
 keys are by default, and the target and part keys, which the file does not name.]
 
-A new target starts on the part with the best chance [design]. Each part's label shows
+A new target builds its preview immediately on entry and target switch and starts on the
+visible part with the best chance (or the head under `vats_auto_head` when the head is
+visible, otherwise falling back to the best visible part) [design: #6908, #6911]. A part
+behind solid world cover remains shown on the Classic target screen at `0%` (and stays
+`0%` if queued, unless `vats_throw_visibility` scales it via `part_seen`) [design: #6911].
+Each part's label shows
 its name and chance, the selected one bracketed, with "xN" when N attacks are queued on
 it; with Concentrated Fire the label shows the chance the next attack on it would have.
 Under each label a bar shows the part's condition (its condition actor value of 100; a
@@ -133,10 +162,12 @@ The field of view narrows to frame the selected target whole, at
 number]. It is the conversation zoom's machinery (`dialogue_zoom::track`): the same
 ownership of the field of view, the same depth of field, the third-person camera
 travelling to the eye. Its ease runs in real time, since the world's clock may stand
-still: 0.5 s in (`VATS_IN_SECONDS`) and 0.5 s out (`VATS_OUT_SECONDS`) when the attacks
-start to play or the mode ends [design: the fork owner 2026-11-10, first "slow down the
-VATS zoom in/out animation by 50%", from 0.25 and 0.3 s, then "the same length 0.5sec";
-the view's turn was halved with it, `TURN_RATE` 7].
+still: 0.5 s in (`VATS_IN_SECONDS`) and 0.5 s out (`VATS_OUT_SECONDS`) when the mode
+ends without firing [design: the fork owner 2026-11-10, first "slow down the VATS zoom
+in/out animation by 50%", from 0.25 and 0.3 s, then "the same length 0.5sec"; the view's
+turn was halved with it, `TURN_RATE` 7]. When the attacks start to play or a cinematic
+camera takes the view, the field of view snaps back to the base view at once instead of
+carrying targeting zoom into the cut-away shoot camera [design: #6906].
 
 ## 6. What it shares with Dead Eye
 
@@ -158,39 +189,67 @@ Each queued attack plays the game's own camera shots (CAMS), chosen by its camer
 (CPTH) exactly as a kill camera's are (`Game::pick_camera_path`, vats-mode.md §19): the
 conditions run on the player with GetVATSValue answering about that attack.
 
+- **Pre-rolled attack outcomes & single-path `Shoot -> Fly -> Hit` sequences** [design:
+  #6909]: before each mark's `Shoot` camera is requested, Classic VATS pre-rolls the
+  mark's hit roll, critical hit roll, and dismemberment roll once (`vats_mode::preroll_mark`
+  -> `combat::vats_outcome_estimate`), estimating damage (scaled by burst shot count or
+  melee special multiplier) against live target health and limb condition to compute
+  `VatsOutcome { critical, fatal, cripple, dismember, explode, stranger }`. `shoot()`,
+  `melee_step()`, `combat::fire`, `combat::melee`, and `dismember::resolve` consume those
+  exact pre-rolled hit, critical, and dismemberment rolls without re-rolling. The `CPTH` path chosen at `Shoot` is remembered
+  (`KillCam::last_attack_path`) and reused across `Fly` and `Hit` so all stages of one
+  attack play from a single coherent path.
 - As the attack leaves: the path's shots whose Camera Action is Shoot [documented:
   GECK wiki CameraShot, "Camera Action": when the command starts]. The attack is let
   go 0.25 s into its camera (`SHOOT_LEAD`) and is seen in it: the camera stays until
-  the attack is out whole (a burst's rounds, a throw's wind-up) and 0.45 s more
-  [observed: the fork owner's playtest 2026-11-10; let go only after its camera, the
-  camera showed the player standing]. A path with no Shoot shot gets NVForever's own
-  clocks (`kill_cam::own_shot`), so an attack is always shown.
-- After it: the shots whose action is Hit, held 2 s longer (`CLASSIC_HOLD`). A burst's
-  later rounds go on meanwhile; the next attack waits. The last attack asks for none:
-  if it kills, the kill camera plays (its setting applies), so one hit is never shown
-  twice.
-- A shot plays for its Min Time, else its Max Time, within 0.5 s and 1.2 s (Shoot) or
-  1.8 s (Hit) [design: the original cuts on the attack's own events; these bounds keep a
-  queue moving]. The world's clock runs at the shot's Global time multiplier; the
-  player, its weapon's cycle and the queue go at the shot's Player time multiplier
-  times that, held to 1.1 of real time [documented: GECK wiki CameraShot, "Player
-  Multiplier: how fast the player moves in comparison to the modified global time"].
-- **Where an attack's camera stands**: one of three angles, not the shot's model: both
-  in the frame (behind the attacker's shoulder), the target alone, first person
-  (`kill_cam::Angle`). Each stay starts on the next angle; within a stay the angle
-  changes only after 6 s of camera, at an attack's start, and holds the view between
-  two attacks' cameras [design: the fork owner 2026-11-10, four angles "not too fast";
-  the fourth, the player alone, was removed the same day so that a kill is always in
-  the frame]. The camera stands on the side of the line between the two that has more
-  room, in front of walls; its rays do not take actors for walls. An attack's shot's
-  image space modifier is not played (it would start again with every attack).
-- The outcome is not known before the attack lands, so the paths are asked with a hit
-  that neither kills nor cripples [design]. The Hit stage knows the roll.
-- Fly shots are not played. Melee queues play without attack cameras.
+  the attack is out whole (a burst's rounds, a throw's wind-up, or a melee approach and
+  swing) and 0.45 s more [observed: the fork owner's playtest 2026-11-10; let go only
+  after its camera, the camera showed the player standing]. A path with no Shoot shot
+  gets NVForever's own clocks (`kill_cam::own_shot`), so an attack is always shown.
+- In flight (`CamStage::Fly`) [design: #6909]: when the chosen path has `ShotAction::Fly`
+  shots and the attack spawned a projectile still in flight (`Combat::projectile_pose`,
+  including thrown grenades/weapons once released via `VatsMode::throw_left`), the path's
+  `Fly` shots play while tracking `ShotActor::Projectile`. A `Fly` shot ends cleanly once
+  the projectile impacts (after at least `min_time.min(0.25)` s real) or `max_time`
+  expires, transitioning smoothly into `Hit` or `Kind::Kill`.
+- After it: the shots whose action is Hit on that same path, held 2 s longer
+  (`CLASSIC_HOLD`) [design: the fork owner 2026-11-10]. A burst's later rounds go on
+  meanwhile; the next attack waits. The last attack asks for no `Hit` stage: if it kills,
+  the kill camera plays (its setting applies), so one hit is never shown twice.
+- **Melee and Mysterious Stranger** [design: #6909]: melee queues (`Run::Melee`) use the
+  same attack camera pipeline (`MeleeWeaponAttack` paths), holding approach/swing for
+  `SHOOT_LEAD` and keeping `Shoot` active until the swing completes (`VatsMode::attack_out`).
+  The approach is the teleport beside each mark of `docs/design/vats-mode.md` §16.2 in
+  both styles [design: the owner's decision of 2026-10-20, confirmed for both styles on
+  2026-12-09, #6990]. When the Mysterious Stranger arrives in Classic VATS, a Stranger camera request sets
+  `VatsOutcome::stranger = true` so `GetVATSValue(16)` matches `MysteriousStrangerCameras`.
+- A shot plays for its Min Time (bounded above by Max Time when both are set), else its
+  Max Time, within 0.5 s and 1.2 s (Shoot) or 1.8 s (Hit), while `Fly` shots use
+  `shot_length` and cut on projectile impact [design: the original cuts on
+  the attack's own events; these bounds keep a queue moving]. The world's clock runs at
+  the shot's Global time multiplier; the player, its weapon's cycle and the queue go at
+  the shot's Player time multiplier times that, held to 1.1 of real time, and the target
+  actor's locomotion, stance, combat pose, death, and idle clip advances in
+  `locomotion::drive` and `idles::drive` scale by the shot's Target time multiplier
+  (`KillCam::target_scale`) while physics stepping and hit-reaction elapsed timers stay on
+  the world clock [documented: GECK wiki CameraShot, "Player Multiplier: how fast the
+  player moves in comparison to the modified global time"; design: #6909].
+- **Where an attack's camera stands** [design: #6909]: when the chosen path provides a
+  `CAMS` shot with a loadable NIF model (and without `FIRST_PERSON_CAMERA`), the attack
+  plays that `CAMS` NIF model (`CameraModel::sample`, applying the child `NiCamera`
+  transform and 4:3 Hor+ `fov_x` with clean FOV restoration once the shot and any linger
+  end, vats-mode.md §19.4). `FIRST_PERSON_CAMERA` shots stay in first person. Only when a
+  path has no Shoot shot (`own_shot`) or a shot's model fails to load does the camera fall
+  back to one of three angles (`kill_cam::Angle`: both in the frame behind the attacker's
+  shoulder, the target alone, or first person), cycling after 6 s of fallback camera on
+  the side with more room. Between two attacks' cameras the last view (either the placed
+  `CAMS` transform/FOV or the fallback angle) lingers briefly (`ANGLE_LINGER`) so
+  first-person arms do not flash between shots. An attack's shot's image space modifier is
+  not played (it would start again with every attack).
 
 The kill camera keeps the masters' shots and their models (vats-mode.md §19); the held
-controls and the hidden HUD are its own (`kill_cam.rs`). Its last shot is held 3 s
-longer in all [design: the fork owner 2026-11-10].
+controls and the hidden HUD are its own (`kill_cam.rs`). Its last shot is held 3 s longer
+in all (`CLASSIC_HOLD` + `KILL_HOLD`) [design: the fork owner 2026-11-10].
 
 ### 8.1 A target that dies
 
@@ -199,7 +258,9 @@ and a burst under way on it is cut short; attacks queued on other targets play o
 none left to play the mode ends 2 real seconds later (`AFTER_KILL`), the cameras going
 on meanwhile [design: the fork owner 2026-11-10, "when the target dies, vats should
 automatically end ... currently the player character keeps shooting the dead body"].
-Dead Eye does the same. A kill by the last queued attack is the kill camera's.
+Dead Eye does the same. Any started attack that kills its target can trigger the kill
+camera (including an early mark whose remaining queued attacks are dropped), and VATS
+mode stays active until a VATS kill camera finishes before ending immediately.
 
 ### 8.2 Explosives
 
@@ -276,9 +337,7 @@ publisher's term, and stays in these notes, the code's names and the test aid's
 `dead-eye` only. What it shares with the classic style, and so does differently from
 before this branch: marks on a target that has died are dropped and the mode ends 2 s
 later (§8.1), hiding the corner HUD from the first shot, the parts' labels from the
-menu file, explosives holding the mode's end (§8.2), the kill
-camera's last shot held 3 s longer and the playing shot's Player time multiplier on
-the player's own attack (§8).
+menu file, explosives holding the mode's end (§8.2), the kill camera's last shot held 3 s longer (`CLASSIC_HOLD` + `KILL_HOLD`) and the playing shot's Player and Target time multipliers (§8).
 
 ## 9a. Frame time (2026-11-10)
 
@@ -291,11 +350,8 @@ crowded scene, the top graphics settings, a slowdown under 100 %.
 
 ## 9b. Planned
 
-- Mines as targets. The unarmed special moves.
+- The unarmed special moves.
 - The menu file's Accept and Return buttons as click targets (§11).
-- A camera that follows the projectile (the paths' Fly shots).
-- A hidden part's chance: a part behind cover shows its usual chance, and a shot at it
-  hits the cover.
 - While a part is lit the systems that find the view with `Query::single` rest (§12);
   at less than a full stop no cell loads until the mode is left.
 
@@ -414,3 +470,13 @@ notes are the full account).
   AP display, AP cost, the wider playback HUD and target-change timing remain open
   in observer check 215; no changes are made for those comparisons. Body-part keys
   (issue item 10) remain open as well.
+
+## 14. Optional direct touch selection [design]
+
+The independently saved Off/Tap/Hold presentation is specified in
+[Android VATS touch](android-vats-touch.md). It uses actual posed-body ray hits and
+the existing AP/legality queue consumer, without changing the physical/controller
+rules above. Selecting queues; only a separate touch Fire confirmation starts the
+existing execution path. The separate look-space double tap only enters VATS.
+The source and authored App controls await compiler/runtime/phone qualification;
+this addition does not alter the currently served APK.

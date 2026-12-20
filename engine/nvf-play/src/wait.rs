@@ -56,7 +56,7 @@
 pub mod model;
 
 use crate::bindings::{Control, ControlInput};
-use crate::control::{group, ControlLocks, LockStats};
+use crate::control::{group, LockStats};
 use crate::furniture::PlayerSeat;
 use crate::menu::ActiveMenu;
 use crate::pause::{AidTime, Paused};
@@ -74,6 +74,16 @@ use model::{Command, Model, Refusal, RefusalWords, Words, JUMP, MAX_HOURS};
 /// Real seconds between two hours passing [engineering choice: the original's pace is
 /// not captured; a full day takes twelve seconds].
 pub const HOUR_SECONDS: f32 = 0.5;
+
+/// Real seconds between two hours passing under Faster Sleep and Wait (`bFasterSleepWait`)
+/// [design: 24 hours pass in 3.6 seconds instead of 12 seconds].
+pub const FASTER_HOUR_SECONDS: f32 = 0.15;
+
+/// Active seconds per hour for the Sleep / Wait countdown (`HOUR_SECONDS` when disabled,
+/// `FASTER_HOUR_SECONDS` when `bFasterSleepWait` is enabled) [design].
+pub const fn hour_seconds(faster: bool) -> f32 {
+    if faster { FASTER_HOUR_SECONDS } else { HOUR_SECONDS }
+}
 
 /// Seconds the screen takes to go black when a sleep is accepted, and to come back
 /// after it [design].
@@ -111,14 +121,6 @@ pub struct OpenWait {
     /// These hours start passing at once (`SetPCSleepHours`).
     pub hours: Option<u32>,
 }
-
-/// Outdoors and indoors, how near a hostile actor refuses a wait or a sleep, game units.
-/// The original reads the game settings `fHostileActorExteriorDistance` and
-/// `fHostileActorInteriorDistance` [documented: GECK wiki IsHostilesNearby]; neither has
-/// a record in FalloutNV.esm and no source read gives their values, so these two numbers
-/// are NVForever's [engineering choice] until someone reads them off the original
-/// (`GetGS` in its console). A plugin that sets the settings is followed.
-pub const HOSTILE_DISTANCE: [f32; 2] = [2048.0, 1024.0];
 
 /// An accepted hour has passed: the calendar is one hour on (whoever moves the world's
 /// people moves them on, `nvforever`'s residents).
@@ -242,8 +244,8 @@ impl Plugin for WaitPlugin {
             .add_systems(PreUpdate, aid_pointer.after(bevy::input::InputSystems).before(bevy::ui::UiSystems::Focus))
             // Before the scripts, as the running clock is (`crate::sim`): a frame's
             // scripts all see the hour that passed in it.
-            .add_systems(Update, pass_hours.run_if(in_state(PlayState::Menu)).before(PlaySet::Scripts))
-            .add_systems(Update, pass_behind_screen.run_if(in_state(PlayState::Loading)).run_if(|m: Res<WaitMenu>| m.is_open()))
+            .add_systems(Update, pass_hours.run_if(in_state(PlayState::Menu)).after(PlaySet::Activation).before(PlaySet::Scripts))
+            .add_systems(Update, pass_behind_screen.after(crate::PlaySet::Activation).before(crate::PlaySet::Scripts).run_if(in_state(PlayState::Loading)).run_if(|m: Res<WaitMenu>| m.is_open()))
             .add_systems(
                 Update,
                 (
@@ -383,29 +385,13 @@ fn refusal(
     crate::script::with_world(rt, sim, |rt| {
         let g = &mut rt.game;
         if let Some(feet) = feet {
-            let near = |p: &[f32; 3]| (0..3).map(|k| (p[k] - feet[k]).powi(2)).sum::<f32>() <= distance * distance;
-            let close: Vec<FormId> = actors.iter().filter(|(_, p)| near(p)).map(|(id, _)| FormId(*id)).collect();
+            let close: Vec<FormId> = actors_within(actors, feet, distance).into_iter().map(FormId).collect();
             let hostile = close.iter().copied().find(|&a| fnv_game::rest::hostile_to_player(g, a));
             info!("wait menu: {} living actors drawn, {} within {distance:.0} units, {}", actors.len(), close.len(), if hostile.is_some() { "one of them hostile" } else { "none hostile" });
             if let Some(a) = hostile {
                 let place = if indoors { "indoors" } else { "outdoors" };
                 return Some((Refusal::HostilesNear, format!("{} is hostile and within {distance:.0} units ({place})", g.data.name(a))));
             }
-        }
-        // In combat: a drawn actor in a combat state has the player on its target or
-        // alert list, as IsInCombat on the player reads it (`fnv_game::awareness`) [owner
-        // request 2026-10-17; the texts' names are documented, wait-menu.md §9]. After the
-        // hostiles near, whose line is the original's own [hypothesis: in a fight the
-        // enemy is near]; this catches a hunter farther away, or one the player provoked
-        // that would not attack on its own. Only the drawn ones count: an actor left
-        // behind in an unloaded cell keeps its combat state, and the player who went away
-        // is no longer fought [hypothesis].
-        let player = FormId::PLAYER_REF;
-        let hunter = actors.iter().map(|(id, _)| FormId(*id)).find(|&a| {
-            g.awareness.get(a).is_some_and(|w| w.state.in_combat() && (w.targets.contains_key(&player) || w.alarms.iter().any(|x| x.owner == player)))
-        });
-        if let Some(a) = hunter {
-            return Some((Refusal::InCombat, format!("{} is in a combat state and hunts the player", g.data.name(a))));
         }
         // A cell flagged "Can't wait" (CELL header bit 19, docs/spec-notes/cells-refs.md §1)
         // [hypothesis: the line is the one a script's ban gives, "You cannot wait here"].
@@ -421,6 +407,15 @@ fn refusal(
         let owner = bed.filter(|_| sleep && !g.tweaks.sleep_in_owned_beds).and_then(|b| fnv_game::rest::bed_owned_by_another(g, FormId(b)))?;
         Some((Refusal::OwnedBed, format!("the bed belongs to {}", g.data.name(owner))))
     })
+}
+
+/// The living actors (`crate::hitvol::HitVolumes::living`) within `distance` of the
+/// player's `feet`: the ones the Wait menu and fast travel ask about (§9 rule 5;
+/// fast-travel.md rule 5), `distance` being `fnv_game::rest::hostile_distance`'s. The
+/// distance itself is compared, not its square, so a negative setting matches no one, as
+/// in `IsHostilesNearby` and the fast-travel check (`d <= distance`).
+pub(crate) fn actors_within(actors: &[(u32, [f32; 3])], feet: [f32; 3], distance: f32) -> Vec<u32> {
+    actors.iter().filter(|(_, p)| (0..3).map(|k| (p[k] - feet[k]).powi(2)).sum::<f32>().sqrt() <= distance).map(|(id, _)| *id).collect()
 }
 
 /// Whether the player takes radiation damage now: rads from the world (radiation
@@ -535,7 +530,7 @@ fn open(
     (words, refusals): (Res<Words>, Res<RefusalWords>),
     mut stats: ResMut<WaitStats>,
     mut script: Option<ResMut<ScriptState>>,
-    locks: Option<Res<ControlLocks>>,
+    (locks, crossing, idle_hold): crate::seamless::fade::LockSources,
     lock_stats: Option<ResMut<LockStats>>,
     (phys, location, actors, mut corner): (Res<crate::phys::PhysState>, Res<crate::Location>, Res<crate::hitvol::HitVolumes>, Option<ResMut<crate::corner_messages::CornerMessages>>),
 ) {
@@ -543,9 +538,11 @@ fn open(
     let Some(asked) = requests.read().last().copied() else { return };
     let by_script = asked.sleep.is_some();
     if !by_script && locks.is_some_and(|l| l.pipboy) {
-        info!("wait menu: stays shut, a script has disabled the player's controls (Pip-Boy)");
+        // The crossing's own hold (`seamless::fade::HELD`) is not a script's lock (#5771).
+        let by = crate::seamless::fade::lock_holder(crossing.as_deref(), idle_hold.as_deref(), group::PIPBOY);
+        info!("wait menu: stays shut, {} (Pip-Boy)", by.why());
         stats.refused += 1;
-        if let Some(mut s) = lock_stats {
+        if let (Some(mut s), crate::seamless::fade::LockHolder::Script) = (lock_stats, by) {
             s.held[group::PIPBOY] += 1;
         }
         return;
@@ -561,11 +558,9 @@ fn open(
     if !asked.unchecked {
         let player = phys.player.as_ref();
         let indoors = location.interior.is_some();
-        let distance = ["fHostileActorExteriorDistance", "fHostileActorInteriorDistance"].map(|name| match sim.forms.settings.get(&name.to_ascii_lowercase()) {
-            Some(fnv_sim::settings::Setting::Float(v)) => Some(*v),
-            _ => None,
-        })[usize::from(indoors)]
-        .unwrap_or(HOSTILE_DISTANCE[usize::from(indoors)]);
+        // fHostileActorExteriorDistance / InteriorDistance: 3000 / 2000 unless a plugin
+        // or a script set them (`fnv_game::rest::hostile_distance`, #8957).
+        let distance = fnv_game::rest::hostile_distance(&sim.world, indoors);
         let rt = script.as_mut().and_then(|s| s.rt.as_mut());
         // Furniture holds the player off the ground's rules (a bed, a chair).
         let airborne = seat.on.is_none() && player.is_some_and(|c| !c.grounded && !c.swimming);
@@ -575,7 +570,8 @@ fn open(
             info!("wait menu: refused ({}): {detail}; on screen: {line:?}", if sleep { "sleep" } else { "wait" });
             // A top-left corner message (owner, list 5 item 44).
             if let Some(c) = corner.as_deref_mut() {
-                c.push(line.into());
+                let source = RefusalWords::setting(why, sleep).and_then(crate::script_events::Note::setting_source);
+                c.push(crate::script_events::Note { text: line.into(), source, ..Default::default() });
             }
             stats.turned_down[why as usize] += 1;
             return;
@@ -618,12 +614,19 @@ fn open(
     next.set(PlayState::Menu);
 }
 
-fn keys(keys: crate::pad::ActionButtons<KeyCode>, input: ControlInput, menu: Res<WaitMenu>, mut out: MessageWriter<WaitInput>) {
+fn keys(
+    keys: crate::pad::ActionButtons<KeyCode>,
+    input: ControlInput,
+    menu: Res<WaitMenu>,
+    tweaks: Option<Res<crate::tweaks::TweakSettings>>,
+    mut out: MessageWriter<WaitInput>,
+) {
     let keys = keys.snapshot();
     use KeyCode::*;
     if !menu.is_open() {
         return;
     }
+    let wasd = tweaks.as_ref().is_some_and(|t| t.game.wasd_as_arrow_keys);
     let mut send = |c| {
         out.write(WaitInput(c));
     };
@@ -631,7 +634,8 @@ fn keys(keys: crate::pad::ActionButtons<KeyCode>, input: ControlInput, menu: Res
         send(Command::Cancel);
         return;
     }
-    if keys.any_just_pressed([KeyE, Enter, NumpadEnter]) {
+    let accept: &[KeyCode] = if wasd { &[KeyE, Enter, NumpadEnter, Space] } else { &[KeyE, Enter, NumpadEnter] };
+    if keys.any_just_pressed(accept.iter().copied()) {
         send(Command::Accept);
     }
     if keys.any_just_pressed([ArrowLeft, KeyA]) {
@@ -735,9 +739,11 @@ fn pass_hours(
     mut next: ResMut<NextState<PlayState>>,
     mut passed: MessageWriter<HourPassed>,
     mut script: Option<ResMut<ScriptState>>,
+    tweaks: Option<Res<crate::tweaks::TweakSettings>>,
 ) {
     let Some(m) = menu.0.as_mut() else { return };
-    if m.passing.is_none() || !m.tick(time.delta_secs_f64() as f32, HOUR_SECONDS) {
+    let pace = hour_seconds(tweaks.as_ref().is_some_and(|t| t.game.faster_sleep_wait));
+    if m.passing.is_none() || !m.tick(time.delta_secs_f64() as f32, pace) {
         return;
     }
     let p = m.passing.expect("an hour passed");
@@ -926,6 +932,19 @@ struct WaitButton(Command);
 /// by the screenshot's own brightness [observed: the HP bar of the owner's screenshots is
 /// (255, 182, 66)].
 const AMBER: Color = Color::srgb(crate::interface::AMBER[0], crate::interface::AMBER[1], crate::interface::AMBER[2]);
+
+/// The menu's colour: with the Menu Font row at Sharp the one the settings give the HUD
+/// (`crate::interface::amber`), as the other menus draw in [observed: a playtest shot of
+/// 2026-11-27, the HUD white and this menu amber]; the game's font keeps upstream's
+/// [`AMBER`].
+fn colour(sharp: bool) -> Color {
+    if sharp { hud() } else { AMBER }
+}
+
+/// The HUD's colour as the settings give it (Sharp, [`colour`]).
+fn hud() -> Color {
+    crate::interface::amber(255.0)
+}
 /// The fonts by the number the menu file gives them [documented: Fallout_default.ini].
 const TITLE_FONT: usize = 1;
 const HOURS_FONT: usize = 6;
@@ -958,6 +977,17 @@ const MARKER_GAP: f32 = 17.0;
 
 /// A button's width: room for its label, which ends at its right [design].
 const BUTTON_WIDTH: f32 = 200.0;
+/// How far in from the box's right edge the buttons' labels end with Sharp: the 10 of the
+/// interface's 960 units the other menus' buttons keep from their frame (the recipe menu's
+/// Accept and Exit, `crate::crafting`), in this menu's 720 [design: "button
+/// prompts are not aligned correctly"; they stood 5 outside the box]. The game's font keeps
+/// upstream's 5 outside ([`button_right`]).
+const BUTTON_RIGHT: f32 = 10.0 * 720.0 / 960.0;
+
+/// The buttons' right ends from the box's right edge, in the screenshot's pixels.
+fn button_right(sharp: bool) -> f32 {
+    if sharp { BUTTON_RIGHT } else { -5.0 }
+}
 
 /// A length of the screenshot (720 pixels high) as a part of the view's height, at the UI
 /// scale (`crate::interface::unit_scale`, #1631; at 100% `px / 7.2` exactly).
@@ -966,12 +996,12 @@ fn u(px: f32) -> Val {
 }
 
 fn shade(part: f32) -> Color {
-    AMBER.with_alpha(part)
+    colour(crate::vector_menu::on()).with_alpha(part)
 }
 
 /// The menu's fonts, read when it is first drawn.
 #[derive(Resource)]
-struct WaitFaces(Vec<(usize, crate::interface::Face)>);
+struct WaitFaces(Vec<(usize, crate::interface::Face)>, u32);
 
 impl WaitFaces {
     fn get(&self, n: usize) -> Option<&crate::interface::Face> {
@@ -1005,7 +1035,41 @@ fn line(y: f32) -> Node {
     Node { justify_content: JustifyContent::Center, align_items: AlignItems::Center, ..at(0.0, y - 15.0, BOX.x, 30.0) }
 }
 
-fn spawn_menu(commands: &mut Commands) {
+/// The screenshot's pixels (720 to the view's height) in interface units (960), the kit's
+/// (`crate::vector_menu`).
+const IU: f32 = 960.0 / 720.0;
+
+/// The box's frame with Sharp on, in interface units: the top and bottom lines across the
+/// box and the corners' short sides (the fading ones, 30 pixels, the kit's
+/// [`crate::vector_menu::STUB`]) ending square, joined in the corners [design:
+/// "make sure all corner lines connect", "make the lines end sharply"].
+fn sharp_frame() -> crate::vector_menu::Drawing {
+    let (w, h) = (BOX.x * IU, BOX.y * IU);
+    crate::vector_menu::Drawing::new(w, h).bracket_down(0.0, w, 0.0).bracket_up(0.0, w, h)
+}
+
+/// The slider with Sharp on, in interface units over the box: its line (the kit's
+/// [`crate::vector_menu::LINE`] thick, its top where the drawn one's is), the hour marks
+/// and the two end marks, standing on the line as the drawn ones do.
+fn sharp_slider() -> crate::vector_menu::Drawing {
+    let k = |v: f32| v * IU;
+    let mut d = crate::vector_menu::Drawing::new(k(BOX.x), k(BOX.y)).hline(k(65.0), k(65.0 + 516.0), k(LINE_Y));
+    for i in 1..=MAX_HOURS {
+        let x = MARK_X0 + MARK_STEP * i as f32 - 1.0;
+        d = d.block(k(x), k(LINE_Y - 6.0), k(x + 2.0), k(LINE_Y));
+    }
+    let last = MARK_X0 + MARK_STEP * (MAX_HOURS + 1) as f32;
+    for (x, foot) in [(MARK_X0, -7.0), (last, 2.5)] {
+        d = d.block(k(x - 1.25), k(LINE_Y - 12.0), k(x + 1.25), k(LINE_Y));
+        d = d.block(k(x + foot - 1.25), k(LINE_Y - 4.0), k(x + foot + 5.75), k(LINE_Y));
+    }
+    d
+}
+
+fn spawn_menu(commands: &mut Commands, images: &mut Assets<Image>) {
+    // Sharp: the lines and marks in vector with the letters' dark glow over the boxes'
+    // backing (`crate::vector_menu`); Original: the plain fills below.
+    let sharp = crate::vector_menu::on();
     let screen = Node {
         position_type: PositionType::Absolute,
         width: Val::Percent(100.0),
@@ -1015,47 +1079,63 @@ fn spawn_menu(commands: &mut Commands) {
         ..default()
     };
     commands.spawn((WaitRoot, screen, GlobalZIndex(105))).with_children(|root| {
-        root.spawn((Node { width: u(BOX.x), height: u(BOX.y), ..default() }, BackgroundColor(SHADE))).with_children(|b| {
-            // The outline: a line along the top and the bottom, and at each corner a
-            // short side that fades out.
-            for y in [0.0, BOX.y - 1.5] {
-                b.spawn((at(0.0, y, BOX.x, 1.5), BackgroundColor(AMBER)));
-            }
-            for x in [0.0, BOX.x - 1.5] {
-                for (i, part) in [0.85, 0.55, 0.25].into_iter().enumerate() {
-                    let step = 10.0 * i as f32;
-                    b.spawn((at(x, step, 1.5, 10.0), BackgroundColor(shade(part))));
-                    b.spawn((at(x, BOX.y - 10.0 - step, 1.5, 10.0), BackgroundColor(shade(part))));
+        let fill = if sharp { Color::NONE } else { SHADE };
+        root.spawn((Node { width: u(BOX.x), height: u(BOX.y), ..default() }, BackgroundColor(fill))).with_children(|b| {
+            if sharp {
+                crate::vector_menu::spawn(b, &sharp_frame().fill(0.0, 0.0, BOX.x * IU, BOX.y * IU), 0.0, 0.0, hud(), images);
+                crate::vector_menu::spawn(b, &sharp_slider(), 0.0, 0.0, hud(), images);
+            } else {
+                // The outline: a line along the top and the bottom, and at each corner a
+                // short side that fades out.
+                for y in [0.0, BOX.y - 1.5] {
+                    b.spawn((at(0.0, y, BOX.x, 1.5), BackgroundColor(AMBER)));
+                }
+                for x in [0.0, BOX.x - 1.5] {
+                    for (i, part) in [0.85, 0.55, 0.25].into_iter().enumerate() {
+                        let step = 10.0 * i as f32;
+                        b.spawn((at(x, step, 1.5, 10.0), BackgroundColor(shade(part))));
+                        b.spawn((at(x, BOX.y - 10.0 - step, 1.5, 10.0), BackgroundColor(shade(part))));
+                    }
+                }
+                // The slider: the line, the hour marks on it and the two end marks.
+                b.spawn((at(65.0, LINE_Y, 516.0, 3.0), BackgroundColor(AMBER)));
+                for k in 1..=MAX_HOURS {
+                    b.spawn((at(MARK_X0 + MARK_STEP * k as f32 - 1.0, LINE_Y - 6.0, 2.0, 6.0), BackgroundColor(AMBER)));
+                }
+                let last = MARK_X0 + MARK_STEP * (MAX_HOURS + 1) as f32;
+                for (x, foot) in [(MARK_X0, -7.0), (last, 2.5)] {
+                    b.spawn((at(x - 1.25, LINE_Y - 12.0, 2.5, 12.0), BackgroundColor(AMBER)));
+                    b.spawn((at(x + foot - 1.25, LINE_Y - 4.0, 7.0, 4.0), BackgroundColor(AMBER)));
                 }
             }
             b.spawn((TitleText, Glyphs::new(TITLE_FONT, false), line(61.0)));
-            // The slider: the line, the hour marks on it and the two end marks.
-            b.spawn((at(65.0, LINE_Y, 516.0, 3.0), BackgroundColor(AMBER)));
-            for k in 1..=MAX_HOURS {
-                b.spawn((at(MARK_X0 + MARK_STEP * k as f32 - 1.0, LINE_Y - 6.0, 2.0, 6.0), BackgroundColor(AMBER)));
+            // The marker: the lower half of a square standing on its corner (Sharp: the
+            // same triangle in vector, its glow not clipped).
+            let marker = at(0.0, LINE_Y - MARKER_GAP - MARKER.y, MARKER.x, MARKER.y);
+            if sharp {
+                let d = crate::vector_menu::Drawing::new(MARKER.x * IU, MARKER.y * IU).arrow(0.0, 0.0, MARKER.x * IU, MARKER.y * IU, crate::vector_menu::Dir::Down);
+                b.spawn((Marker, marker)).with_children(|m| {
+                    crate::vector_menu::spawn(m, &d, 0.0, 0.0, hud(), images);
+                });
+            } else {
+                let side = MARKER.x / std::f32::consts::SQRT_2;
+                b.spawn((Marker, Node { overflow: Overflow::clip(), ..marker })).with_children(|m| {
+                    m.spawn((
+                        at((MARKER.x - side) / 2.0, -side / 2.0, side, side),
+                        BackgroundColor(AMBER),
+                        UiTransform::from_rotation(Rot2::degrees(45.0)),
+                    ));
+                });
             }
-            let last = MARK_X0 + MARK_STEP * (MAX_HOURS + 1) as f32;
-            for (x, foot) in [(MARK_X0, -7.0), (last, 2.5)] {
-                b.spawn((at(x - 1.25, LINE_Y - 12.0, 2.5, 12.0), BackgroundColor(AMBER)));
-                b.spawn((at(x + foot - 1.25, LINE_Y - 4.0, 7.0, 4.0), BackgroundColor(AMBER)));
-            }
-            // The marker: the lower half of a square standing on its corner.
-            let side = MARKER.x / std::f32::consts::SQRT_2;
-            b.spawn((Marker, Node { overflow: Overflow::clip(), ..at(0.0, LINE_Y - MARKER_GAP - MARKER.y, MARKER.x, MARKER.y) })).with_children(|m| {
-                m.spawn((
-                    at((MARKER.x - side) / 2.0, -side / 2.0, side, side),
-                    BackgroundColor(AMBER),
-                    UiTransform::from_rotation(Rot2::degrees(45.0)),
-                ));
-            });
             // What takes the mouse: the slider's length, from above the marker to under
             // the line.
             b.spawn((SliderTrack, Button, RelativeCursorPosition::default(), at(MARK_X0, LINE_Y - 34.0, MARK_STEP * (MAX_HOURS + 1) as f32, 46.0)));
             b.spawn((HoursText, Glyphs::new(HOURS_FONT, false), line(168.0)));
             b.spawn((DateText, Glyphs::new(TIME_FONT, false), line(243.0)));
-            // The two buttons, their right ends a little outside the box's.
+            // The two buttons, their right ends a little outside the box's (Sharp: inside it
+            // as the other menus' are, [`button_right`]).
             for (y, cmd) in [(205.0, Command::Accept), (243.0, Command::Cancel)] {
-                let node = Node { position_type: PositionType::Absolute, right: u(-5.0), top: u(y - 15.0), width: u(BUTTON_WIDTH), height: u(30.0), ..default() };
+                let node = Node { position_type: PositionType::Absolute, right: u(button_right(sharp)), top: u(y - 15.0), width: u(BUTTON_WIDTH), height: u(30.0), ..default() };
                 b.spawn((Button, WaitButton(cmd), node, Glyphs { color: shade(NORMAL), ..Glyphs::new(BUTTON_FONT, true) }));
             }
         });
@@ -1079,6 +1159,7 @@ fn draw(
     )>,
     mut marker: Query<&mut Node, With<Marker>>,
     (tiles, script): (Option<Res<crate::tiles::vanilla::TileMenus>>, Option<Res<ScriptState>>),
+    (mut images, mut drawn_for): (ResMut<Assets<Image>>, Local<Option<crate::vector_menu::DrawnFor>>),
 ) {
     let Some(m) = menu.0.as_ref() else { return };
     // T15b: with `[UI] TileMenus=SleepWaitMenu` the menu is drawn from its file
@@ -1090,8 +1171,19 @@ fn draw(
         }
         return;
     }
+    // Drawn again at another view size or Menu Font (`crate::vector_menu::DrawnFor`): the
+    // box is drawn in the font's look.
+    let key = crate::vector_menu::drawn_for();
+    if !roots.is_empty() && *drawn_for != Some(key) {
+        for e in &roots {
+            commands.entity(e).despawn();
+        }
+        *drawn_for = None;
+        return;
+    }
     if roots.is_empty() {
-        spawn_menu(&mut commands);
+        spawn_menu(&mut commands, &mut images);
+        *drawn_for = Some(key);
         // Filled in from the next frame on, when the texts exist.
         return;
     }
@@ -1148,7 +1240,14 @@ fn set_glyphs(
     if texts.is_empty() {
         return;
     }
-    let Some(faces) = faces else {
+    // Made again when the letters change (`crate::vector_font::screen_face`), the texts with them.
+    let stale = faces.as_ref().is_some_and(|f| f.1 != crate::vector_font::letters());
+    if stale {
+        for (_, mut g, _) in &mut texts {
+            g.drawn = None;
+        }
+    }
+    let Some(faces) = faces.filter(|_| !stale) else {
         let bc = crate::interface::bc_supported(formats.as_deref());
         let mut loaded: Vec<(usize, crate::interface::Face)> = Vec::new();
         for n in [TITLE_FONT, HOURS_FONT, TIME_FONT, BUTTON_FONT] {
@@ -1156,9 +1255,9 @@ fn set_glyphs(
                 continue;
             }
             let path = crate::pipboy::frame::FONTS[n - 1];
-            loaded.push((n, crate::interface::face(path, crate::interface::plain_font(32.0, 15.0), data.as_deref(), &mut images, bc)));
+            loaded.push((n, crate::interface::screen_face(path, crate::interface::plain_font(32.0, 15.0), data.as_deref(), &mut images, bc)));
         }
-        commands.insert_resource(WaitFaces(loaded));
+        commands.insert_resource(WaitFaces(loaded, crate::vector_font::letters()));
         return;
     };
     for (e, mut g, node) in &mut texts {
@@ -1177,9 +1276,18 @@ fn set_glyphs(
         let mut entity = commands.entity(e);
         entity.despawn_related::<Children>();
         let width = crate::pad::hint_width(face, &g.text, &glyphs);
-        let x = if g.right { w - width } else { (w - width) / 2.0 };
-        // The glyphs stand on a line a little below the middle [design].
-        let base = h / 2.0 + face.font.size * 0.3;
+        let (x, base) = if crate::vector_menu::on() {
+            // Sharp: a centred line by its letters' ink, not its advances
+            // (`crate::chargen::draw::ink_centre_x`), and the capitals' ink in the line's
+            // middle (`crate::chargen::draw::cap_base`), not the game font's glow nor its
+            // size [design]; the date and Cancel, in one font on one line, share a baseline.
+            let x = if g.right { w - width } else { crate::chargen::draw::ink_centre_x(face, &crate::chargen::draw::first_line(&face.font, &g.text), w / 2.0, 1.0) };
+            (x, crate::chargen::draw::cap_base(face, h / 2.0, 1.0))
+        } else {
+            let x = if g.right { w - width } else { (w - width) / 2.0 };
+            // The glyphs stand on a line a little below the middle [design].
+            (x, h / 2.0 + face.font.size * 0.3)
+        };
         entity.with_children(|p| { crate::pad::set_hint(p, face, &g.text, x, base, now.1, &glyphs); });
         g.drawn = Some(now);
     }
@@ -1188,6 +1296,117 @@ fn set_glyphs(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn distant_hostile_in_combat_does_not_block_wait_or_sleep() {
+        use fnv_game::awareness::{Alarm, Cause, State as AwarenessState};
+
+        let (mut script, sim) = crate::menu::classic_dialogue_tests::classic_merchant_world();
+        let player = FormId::PLAYER_REF;
+        let fighter = FormId(0x301);
+        let searcher = FormId(0x302);
+        let game = &mut script.rt.as_mut().unwrap().game;
+        game.start_combat(fighter, player);
+        let alert = game.awareness.actors.entry(searcher).or_default();
+        alert.state = AwarenessState::Alert;
+        alert.alarms.push(Alarm {
+            owner: player,
+            at: [4000.0, 0.0, 0.0],
+            size: 0.0,
+            cause: Cause::Ally,
+            raised: 0.0,
+            refreshed: 0.0,
+            expires: 30.0,
+            quick_drop: false,
+            hidden_since: None,
+        });
+
+        let mut phys = crate::phys::PhysState::default();
+        let mut character = phys.world.add_character(player.0, Default::default(), [0.0; 3]);
+        character.grounded = true;
+        phys.player = Some(character);
+
+        let mut app = App::new();
+        app.insert_resource(bevy::prelude::State::new(PlayState::Playing))
+            .init_resource::<NextState<PlayState>>()
+            .init_resource::<WaitMenu>()
+            .init_resource::<WaitStats>()
+            .init_resource::<ActiveMenu>()
+            .init_resource::<Paused>()
+            .init_resource::<PlayerSeat>()
+            .insert_resource(sim)
+            .insert_resource(phys)
+            .insert_resource(script)
+            .insert_resource(Words::default())
+            .insert_resource(RefusalWords::default())
+            .insert_resource(crate::Location { world: 1, interior: None })
+            .insert_resource(crate::hitvol::HitVolumes {
+                living: vec![(fighter.0, [500.0, 0.0, 0.0]), (searcher.0, [4000.0, 0.0, 0.0])],
+                ..Default::default()
+            })
+            .add_message::<OpenWait>()
+            .add_systems(Update, open);
+
+        // Rule 5: a hostile actor inside the exterior radius blocks Wait.
+        app.world_mut().write_message(OpenWait::default());
+        app.update();
+        assert_eq!(app.world().resource::<WaitStats>().turned_down[Refusal::HostilesNear as usize], 1);
+        assert!(!app.world().resource::<WaitMenu>().is_open());
+
+        // Move the hostile fighter outside the nearby-hostile radius while still in Combat:
+        // neither Wait nor Sleep is blocked by combat status at a distance.
+        app.world_mut().resource_mut::<crate::hitvol::HitVolumes>().living[0].1 = [4000.0, 0.0, 0.0];
+        assert_eq!(
+            app.world().resource::<ScriptState>().rt.as_ref().unwrap().game.awareness.state(fighter),
+            AwarenessState::Combat,
+        );
+        app.world_mut().write_message(OpenWait::default());
+        app.update();
+        assert!(app.world().resource::<WaitMenu>().is_open(), "Wait must open when Combat hostile is beyond hostile radius");
+
+        // Close Wait and verify Sleep also opens with the distant Combat hostile.
+        app.world_mut().resource_mut::<WaitMenu>().0 = None;
+        app.world_mut().resource_mut::<ActiveMenu>().0 = None;
+        app.world_mut().resource_mut::<ScriptState>().rt.as_mut().unwrap().game.menu = None;
+        app.world_mut().write_message(OpenWait { sleep: Some(true), ..Default::default() });
+        app.update();
+        assert!(app.world().resource::<WaitMenu>().is_open(), "Sleep must open when Combat hostile is beyond hostile radius");
+        assert_eq!(app.world().resource::<WaitStats>().turned_down[Refusal::HostilesNear as usize], 1);
+    }
+
+    /// #8957: a hostile within fHostileActorExteriorDistance (3000) outdoors or
+    /// fHostileActorInteriorDistance (2000) indoors refuses Wait; one beyond does not; a
+    /// value set for the setting this run is followed.
+    #[test]
+    fn the_hostile_distances_are_3000_outdoors_and_2000_indoors() {
+        let player = FormId::PLAYER_REF;
+        let fighter = FormId(0x301);
+        let verdict = |indoors: bool, at: f32, set: Option<f32>| {
+            let (mut script, mut sim) = crate::menu::classic_dialogue_tests::classic_merchant_world();
+            script.rt.as_mut().unwrap().game.start_combat(fighter, player);
+            if let Some(v) = set {
+                let name = if indoors { "fHostileActorInteriorDistance" } else { "fHostileActorExteriorDistance" };
+                sim.world.change_setting(name, fnv_sim::settings::Setting::Float(v)).unwrap();
+            }
+            let distance = fnv_game::rest::hostile_distance(&sim.world, indoors);
+            let actors = [(fighter.0, [at, 0.0, 0.0])];
+            let no = refusal(false, None, script.rt.as_mut(), &mut sim, false, false, Some([0.0; 3]), indoors, &actors, distance, false);
+            (distance, no.map(|(why, _)| why))
+        };
+        assert_eq!(verdict(false, 2500.0, None), (3000.0, Some(Refusal::HostilesNear)));
+        assert_eq!(verdict(false, 3100.0, None), (3000.0, None));
+        assert_eq!(verdict(true, 1500.0, None), (2000.0, Some(Refusal::HostilesNear)));
+        assert_eq!(verdict(true, 2100.0, None), (2000.0, None));
+        // A plugin's or a script's value wins over the default.
+        assert_eq!(verdict(false, 2500.0, Some(2048.0)), (2048.0, None));
+        assert_eq!(verdict(true, 2100.0, Some(4000.0)), (4000.0, Some(Refusal::HostilesNear)));
+        // Fast travel asks about the same actors (`actors_within`, travel.rs).
+        let living = [(1, [2500.0, 0.0, 0.0]), (2, [0.0, 3100.0, 0.0]), (3, [1500.0, 0.0, 0.0]), (4, [0.0, 0.0, 2100.0])];
+        assert_eq!(actors_within(&living, [0.0; 3], 3000.0), vec![1, 3, 4]);
+        assert_eq!(actors_within(&living, [0.0; 3], 2000.0), vec![3]);
+        // A negative setting matches no one, not the actors within its absolute value.
+        assert!(actors_within(&living, [0.0; 3], -3000.0).is_empty());
+    }
 
     #[test]
     fn the_aid_parses() {
@@ -1245,9 +1464,103 @@ mod tests {
     }
 
     #[test]
+    fn the_sharp_menu_takes_the_hud_colour_and_its_buttons_stay_in_the_box() {
+        let _colours = crate::interface::colours_at([255, 255, 255], [26, 255, 128]);
+        assert_eq!(colour(true), Color::srgb(1.0, 1.0, 1.0));
+        // The game's font keeps upstream's amber and buttons whatever the HUD's colour.
+        assert_eq!(colour(false), AMBER);
+        assert_eq!(button_right(false), -5.0);
+        // The labels end inside the box's right edge, as far in as the other menus'.
+        assert_eq!(button_right(true), BUTTON_RIGHT);
+        assert!((BUTTON_RIGHT * 960.0 / 720.0 - 10.0).abs() < 1e-4);
+        const { assert!(BUTTON_RIGHT > 0.0 && BUTTON_WIDTH + BUTTON_RIGHT < BOX.x) };
+    }
+
+    #[test]
     fn the_marks_fit_the_line() {
         // The end marks stand inside the line's ends.
         let last = MARK_X0 + MARK_STEP * (MAX_HOURS + 1) as f32;
         assert!(MARK_X0 > 65.0 && last < 65.0 + 516.0);
+    }
+
+    /// A drawing's parts as rectangles.
+    fn rects(d: &crate::vector_menu::Drawing) -> Vec<Rect> {
+        d.parts.iter().map(|p| match &p.form {
+            crate::vector_hud::Form::Rect(r) => *r,
+            _ => panic!("a line is a rectangle"),
+        }).collect()
+    }
+
+    #[test]
+    fn the_sharp_frames_corners_join_and_its_marks_stand_on_the_line() {
+        use crate::vector_menu::{LINE, STUB};
+        let (w, h) = (BOX.x * IU, BOX.y * IU);
+        let f = rects(&sharp_frame());
+        assert_eq!(f.len(), 6);
+        // Top: the line across and a side down from each end, from the box's corners.
+        assert_eq!(f[0], Rect::new(0.0, 0.0, w, LINE));
+        assert_eq!(f[1], Rect::new(0.0, 0.0, LINE, STUB));
+        assert_eq!(f[2], Rect::new(w - LINE, 0.0, w, STUB));
+        // Bottom: the same, up from the box's foot.
+        assert_eq!(f[3], Rect::new(0.0, h - LINE, w, h));
+        assert_eq!(f[4], Rect::new(0.0, h - STUB, LINE, h));
+        assert_eq!(f[5], Rect::new(w - LINE, h - STUB, w, h));
+        // The fading sides were 30 of the screenshot's pixels, the kit's stub.
+        assert!((30.0 * IU - STUB).abs() < 1e-4);
+        // The slider: every mark's foot on the line's top, inside its ends.
+        let s = rects(&sharp_slider());
+        let line = s[0];
+        assert!((line.height() - LINE).abs() < 1e-4);
+        for m in &s[1..] {
+            assert!((m.max.y - line.min.y).abs() < 1e-4 && m.min.x >= line.min.x && m.max.x <= line.max.x, "{m:?}");
+        }
+        assert_eq!(s.len(), 1 + MAX_HOURS as usize + 4);
+    }
+
+    #[test]
+    fn wasd_as_arrow_keys_allows_space_to_accept_sleep_wait_only_when_enabled() {
+        let run_space = |wasd: bool| -> Vec<Command> {
+            let mut app = App::new();
+            let mut tweaks = crate::tweaks::TweakSettings::default();
+            tweaks.game.wasd_as_arrow_keys = wasd;
+            let mut kb = ButtonInput::<KeyCode>::default();
+            kb.press(KeyCode::Space);
+            app.insert_resource(kb)
+                .init_resource::<ButtonInput<MouseButton>>()
+                .init_resource::<crate::bindings::Bindings>()
+                .insert_resource(WaitMenu(Some(Model::open(false))))
+                .insert_resource(tweaks)
+                .add_message::<WaitInput>()
+                .add_systems(Update, keys);
+            app.update();
+            app.world_mut()
+                .resource_mut::<bevy::ecs::message::Messages<WaitInput>>()
+                .drain()
+                .map(|e| e.0)
+                .collect()
+        };
+
+        assert!(run_space(false).is_empty(), "vanilla Sleep/Wait ignores Space");
+        assert_eq!(run_space(true), vec![Command::Accept], "bUseWASDAsArrowKeys accepts with Space");
+    }
+
+    #[test]
+    fn faster_sleep_wait_shortens_hour_countdown_only_when_enabled() {
+        assert_eq!(hour_seconds(false), HOUR_SECONDS);
+        assert_eq!(hour_seconds(true), FASTER_HOUR_SECONDS);
+        const { assert!(FASTER_HOUR_SECONDS > 0.0 && FASTER_HOUR_SECONDS < HOUR_SECONDS); }
+
+        let mut vanilla = Model::open(false);
+        vanilla.apply(Command::Hours(3));
+        vanilla.apply(Command::Accept);
+        assert!(!vanilla.tick(FASTER_HOUR_SECONDS, hour_seconds(false)), "vanilla pace has not reached 0.5 s yet");
+        assert!(vanilla.tick(HOUR_SECONDS - FASTER_HOUR_SECONDS + 0.01, hour_seconds(false)));
+        assert_eq!(vanilla.marker(), 2);
+
+        let mut faster = Model::open(true);
+        faster.apply(Command::Hours(3));
+        faster.apply(Command::Accept);
+        assert!(faster.tick(FASTER_HOUR_SECONDS, hour_seconds(true)), "faster pace passes an hour at FASTER_HOUR_SECONDS");
+        assert_eq!(faster.marker(), 2);
     }
 }

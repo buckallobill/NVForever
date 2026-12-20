@@ -20,6 +20,11 @@ pub struct CameraRequests {
     /// The last SetCameraFOV's values, kept after the engine took them (Anh's
     /// GetCameraFOV); `None` for the default.
     pub fov_set: (Option<f32>, Option<f32>),
+    /// Runtime INI FOV overrides written via `SetNumericINISetting` for
+    /// `fDefaultWorldFOV:Display` (world, `.0`) and `fDefault1stPersonFOV:Display`
+    /// (first person, `.1`) [hypothesis: `SetNumericINISetting` on these keys updates
+    /// live camera FOV immediately], clamped to [`INI_FOV_MIN`]..=[`INI_FOV_MAX`] [design].
+    pub ini_fov: (Option<f32>, Option<f32>),
     /// The world's and the first-person field of view the player set on the engine's
     /// settings page (Field of view, Viewmodel field of view; `--fov`, `--viewmodel-fov`),
     /// in degrees, as the engine tells them at start and after each change; GetCameraFOV
@@ -39,14 +44,25 @@ pub struct CameraRequests {
     /// GetCameraTranslation, WorldToScreen, `crate::nvse_jg_nif`);
     /// `None` while no engine tells it.
     pub view: Option<CameraView>,
-    /// JohnnyGuitar's SetCameraTranslate: the third-person camera's place relative to
-    /// the player, in the player's frame (x right, y ahead, z up), while set.
+    /// JohnnyGuitar's SetCameraTranslate: the third-person camera's place in the
+    /// world (game space), while set [hypothesis: ext-jg-nif-camera.md §2].
     pub translate_override: Option<[f32; 3]>,
     /// JohnnyGuitar's SetCameraRotate: the third-person camera's angles in degrees about
     /// X (pitch, down positive), Y (roll) and Z (heading), each while set; and the
     /// reference it keeps looking at.
     pub rotate_override: [Option<f32>; 3],
     pub rotate_track: Option<fnv_sim::FormId>,
+    /// The rotation `SetCameraRotate 1 -1 x` captured (X down positive, Y, Z heading, in
+    /// degrees): while it stands, the axis angles are added to it and an axis with no
+    /// override holds it, instead of the player's own look
+    /// [hypothesis: Pool Tables Of The Mojave's Camera.txt (Darts and Five Finger Fillet make the same calls), "Mode -1 captured the
+    /// rendered parent rotation. Zero Z rotation holds it."].
+    pub rotate_base: Option<[f32; 3]>,
+    /// The rotation the engine gave the camera this frame before any script override
+    /// touched it (X down positive, Y, Z heading, degrees); `None` while no engine tells it.
+    /// A capture (`SetCameraRotate 1 -1`) takes this, never the drawn view, which already
+    /// carries the script's own axis angles from earlier frames.
+    pub natural_rotation: Option<[f32; 3]>,
 }
 
 /// The player's camera this frame: its place in game units, its heading (radians,
@@ -117,11 +133,53 @@ pub fn fov_value(v: Option<f64>) -> Option<f32> {
     Some(v.min(160.0) as f32)
 }
 
+/// Safe finite clamp bounds (degrees) for runtime `fDefaultWorldFOV:Display` and
+/// `fDefault1stPersonFOV:Display` INI overrides [design].
+pub const INI_FOV_MIN: f32 = 20.0;
+pub const INI_FOV_MAX: f32 = 150.0;
+
+/// Clamp a runtime INI FOV override in degrees; rejects non-finite and non-positive
+/// values so invalid writes fall back to the vanilla/user default [design].
+pub fn clamp_ini_fov(value: f64) -> Option<f32> {
+    if !value.is_finite() || value <= 0.0 {
+        return None;
+    }
+    Some((value as f32).clamp(INI_FOV_MIN, INI_FOV_MAX))
+}
+
+/// Apply a runtime `SetNumericINISetting` write for `fDefaultWorldFOV:Display` or
+/// `fDefault1stPersonFOV:Display` onto `g.ui.camera` so the live camera projection and
+/// first-person viewmodel FOV update immediately [hypothesis: `SetNumericINISetting` on
+/// these keys updates live camera FOV immediately; 20–150 clamp is [design]]. Returns
+/// `true` if `key_lower` is one of the two recognized camera FOV INI keys.
+pub fn apply_ini_fov(g: &mut Game, key_lower: &str, value: f64) -> bool {
+    let is_first = match key_lower {
+        "fdefaultworldfov:display" => false,
+        "fdefault1stpersonfov:display" => true,
+        _ => return false,
+    };
+    if let Some(deg) = clamp_ini_fov(value) {
+        if is_first {
+            g.ui.camera.ini_fov.1 = Some(deg);
+            g.ui.camera.fov_set.1 = None;
+            let world = g.ui.camera.fov_set.0.or(g.ui.camera.ini_fov.0);
+            g.ui.camera.fov = Some((world, Some(deg)));
+        } else {
+            g.ui.camera.ini_fov.0 = Some(deg);
+            g.ui.camera.fov_set.0 = None;
+            let first = g.ui.camera.fov_set.1.or(g.ui.camera.ini_fov.1);
+            g.ui.camera.fov = Some((Some(deg), first));
+        }
+    }
+    true
+}
+
 /// `SetCameraFOV [world] [first person]` (`fov`): the fields of view, in degrees.
 pub fn set_camera_fov(g: &mut Game, _ctx: &Ctx, a: &Args) -> Result<Value, String> {
     let arg = |i: usize| a.get(i).and_then(|v| v.value()).map(|v| v.num());
-    g.ui.camera.fov = Some((fov_value(arg(0)), fov_value(arg(1))));
-    g.ui.camera.fov_set = (fov_value(arg(0)), fov_value(arg(1)));
+    let (w, f) = (fov_value(arg(0)), fov_value(arg(1)));
+    g.ui.camera.fov_set = (w, f);
+    g.ui.camera.fov = Some((w.or(g.ui.camera.ini_fov.0), f.or(g.ui.camera.ini_fov.1)));
     none()
 }
 
@@ -135,7 +193,7 @@ pub fn toggle_menus(g: &mut Game, _ctx: &Ctx, _a: &Args) -> Result<Value, String
 
 #[cfg(test)]
 mod tests {
-    use super::fov_value;
+    use super::{clamp_ini_fov, fov_value, INI_FOV_MAX, INI_FOV_MIN};
 
     #[test]
     fn fov_values_follow_the_catalogue() {
@@ -144,5 +202,51 @@ mod tests {
         assert_eq!(fov_value(Some(90.0)), Some(90.0));
         assert_eq!(fov_value(Some(200.0)), Some(160.0));
         assert_eq!(fov_value(Some(-4.0)), Some(0.25));
+    }
+
+    #[test]
+    fn clamp_ini_fov_rejects_invalid_and_clamps_range() {
+        assert_eq!(clamp_ini_fov(f64::NAN), None);
+        assert_eq!(clamp_ini_fov(f64::INFINITY), None);
+        assert_eq!(clamp_ini_fov(f64::NEG_INFINITY), None);
+        assert_eq!(clamp_ini_fov(0.0), None);
+        assert_eq!(clamp_ini_fov(-10.0), None);
+        assert_eq!(clamp_ini_fov(5.0), Some(INI_FOV_MIN));
+        assert_eq!(clamp_ini_fov(90.0), Some(90.0));
+        assert_eq!(clamp_ini_fov(60.0), Some(60.0));
+        assert_eq!(clamp_ini_fov(240.0), Some(INI_FOV_MAX));
+    }
+
+    #[test]
+    fn set_camera_fov_zero_falls_back_to_active_ini_fov() {
+        use crate::data::GameData;
+        use crate::game::{Game, GameConfig};
+        use fnv_esm::{LoadOrder, Schema};
+        use fnv_script::{FunctionTable, vm::{ArgValue, Value}};
+        use fnv_sim::{FormStore, RefTable, SimConfig, World};
+
+        let lo = LoadOrder::new(&[]).unwrap();
+        let schema = Schema::default();
+        let forms = FormStore::build(&lo, &schema);
+        let refs = RefTable::build(&lo, &schema);
+        let data = GameData::build(&lo, &schema, FunctionTable::default(), &serde_json::json!({}), &refs);
+        let mut g = Game::new(&data, World::new(&forms, &refs, SimConfig::default()), GameConfig::default());
+        assert!(super::apply_ini_fov(&mut g, "fdefaultworldfov:display", 90.0));
+        assert!(super::apply_ini_fov(&mut g, "fdefault1stpersonfov:display", 65.0));
+        // SetCameraFOV 0 clears fov_set, but live fov request must fall back to active ini_fov.
+        let args = [ArgValue::Value(Value::Num(0.0))];
+        let ctx = super::Ctx {
+            unit: std::sync::Arc::from("test"),
+            opcode: 0,
+            on: None,
+            self_ref: None,
+            action_ref: None,
+            quest: None,
+            inst: None,
+            in_condition: false,
+        };
+        super::set_camera_fov(&mut g, &ctx, &super::Args(&args)).unwrap();
+        assert_eq!(g.ui.camera.fov_set, (None, None));
+        assert_eq!(g.ui.camera.fov, Some((Some(90.0), Some(65.0))));
     }
 }

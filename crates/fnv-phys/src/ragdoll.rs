@@ -9,7 +9,8 @@
 //!   hit volume.
 //! - **Joints.** The stored constraints with their limits ([`joint`]): a ragdoll
 //!   constraint is a ball joint limited about its twist axis, with two more joints for its
-//!   cone and its plane cones ([`cone_joints`]); a hinge is a revolute joint [design].
+//!   cone and its plane cones ([`cone_joints`]); a hinge is a revolute joint [design]. An
+//!   actor's joints hold their stored friction ([`joint_friction`]), an object's are damped.
 //! - **Contacts** [design]: with the world (terrain, references, other ragdolls); not
 //!   between two small ragdolls ([`SMALL_RAGDOLL_SPAN`]: a heap of small corpses would
 //!   cost the solver for nothing the eye sees; hypothesis that the original allows it); not
@@ -36,14 +37,40 @@ use rapier3d::prelude::*;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
+mod motors;
+pub use motors::{axis_angles, BodyMode, MotorTarget, RigTouch};
+
 /// Largest friction given to a ragdoll collider [design: some stored values (10 on the
 /// human pelvis) would glue a body to a slope].
 pub const MAX_FRICTION: f32 = 1.0;
 
-/// How fast a joint's relative turning dies out, per second [design: stands in for the
-/// constraints' stored `max_friction`, whose unit is unknown; without it limbs swing
-/// like chains].
+/// How fast a joint's relative turning dies out, per second, on a joint that has no
+/// stored friction ([`joint_friction`] is 0: an object's joints, a constraint without
+/// `max_friction`) [design: without it limbs swing like chains].
 pub const JOINT_DAMPING: f32 = 6.0;
+
+/// The stiffness of the motor that holds a joint's friction ([`joint_friction`]): high
+/// enough that the joint does not turn at all while the torque on it stays under its
+/// friction (acceleration-based damping per second; at 60 steps a second the motor lets
+/// through under 1 % of a turn it can hold) [design].
+pub const JOINT_FRICTION_STIFFNESS: f32 = 1.0e4;
+
+/// The friction torque (N·m, rapier's units: kg and metres) of a stored constraint whose
+/// `max_friction` is `max_friction`, on a ragdoll whose Havok unit is `havok_metres`
+/// metres (0.1 m times the actor's scale): the stored value read as a torque in kg·(Havok
+/// unit)²/s² [hypothesis: nif.xml gives no unit; with this reading the human skeleton's
+/// 100 is 1 N·m, about a third of the torque gravity puts on the head (3 kg) held out level
+/// on its neck (0.1 m), so limbs still
+/// flop under gravity and a blow while the creep a contact or the ground drives is held:
+/// ragdoll.md §4, #2083]. 0 for a missing, negative or non-finite value.
+pub fn joint_friction(max_friction: f32, havok_metres: f32) -> f32 {
+    let t = max_friction * havok_metres * havok_metres;
+    if t.is_finite() && t > 0.0 {
+        t
+    } else {
+        0.0
+    }
+}
 
 /// The damping (per second, on each body's linear and angular velocity, on top of its
 /// own) a settling ragdoll has at the end of its settle ([`PhysWorld::settle_ragdoll`])
@@ -197,6 +224,9 @@ pub(crate) struct RagdollBodies {
     /// not an actor's: its colliders report the reference ([`Owner::Ref`]) and its
     /// keyframed and static bodies are fixed.
     object: bool,
+    /// A living actor's rig for a code mod ([`PhysWorld::add_living_ragdoll`]), not a
+    /// corpse's: the actor keeps its hit volume.
+    pub(crate) living: bool,
 }
 
 /// Contact filtering for ragdoll colliders (see the module notes).
@@ -290,6 +320,32 @@ fn damping(v: f32) -> f32 {
     }
 }
 
+/// The widest gap between the two pivots of a joint not in `cut`, game units, with the
+/// ragdoll's bones in the poses `nodes` (game space, in body order; a missing one skips its
+/// joints) at actor scale `scale`, and the joint's index: a whole pose holds every joint's
+/// pivots within a few units, a torn one (#6140) has them hundreds or thousands apart.
+/// `None` without a joint to measure.
+pub fn widest_joint_gap(data: &Ragdoll, scale: f32, cut: &[usize], nodes: &[Option<Iso>]) -> Option<(usize, f32)> {
+    let f = scale.max(1e-3);
+    let body = |i: usize| {
+        let node = nodes.get(i).copied().flatten()?;
+        let mut local = data.bodies.get(i)?.object.body_transform;
+        local.translation = local.translation.map(|v| v * f);
+        Some(node.compose(&local))
+    };
+    data.joints
+        .iter()
+        .enumerate()
+        .filter(|(ji, _)| !cut.contains(ji))
+        .filter_map(|(ji, j)| {
+            let (a, b) = (body(j.a)?, body(j.b)?);
+            let (p, q) = (a.apply(j.pivot_a.map(|v| v * f)), b.apply(j.pivot_b.map(|v| v * f)));
+            let gap = (0..3).map(|i| (p[i] - q[i]).powi(2)).sum::<f32>().sqrt();
+            gap.is_finite().then_some((ji, gap))
+        })
+        .max_by(|x, y| x.1.total_cmp(&y.1))
+}
+
 /// Whether a stored constraint's pivots (and a spring's length) are finite once scaled
 /// by `s`: a NaN pivot in a joint would poison every body of the ragdoll.
 pub fn joint_is_finite(j: &RagdollJoint, s: f32) -> bool {
@@ -302,7 +358,10 @@ pub fn joint_is_finite(j: &RagdollJoint, s: f32) -> bool {
 
 /// The rapier joint for a stored constraint: body 1 is the constraint's `b` (the body
 /// attached to), body 2 its `a`. `s` scales the pivots (actor scale × metres per unit).
-pub fn joint(j: &RagdollJoint, s: f32) -> GenericJoint {
+/// `friction`: hold each free angular axis with the constraint's friction
+/// ([`joint_friction`], an actor's ragdoll) instead of damping it ([`JOINT_DAMPING`], a
+/// placed object's: a swinging trap keeps swinging).
+pub fn joint(j: &RagdollJoint, s: f32, friction: bool) -> GenericJoint {
     let (pa, pb) = (vec3(j.pivot_a) * s, vec3(j.pivot_b) * s);
     let ball = || GenericJointBuilder::new(JointAxesMask::LOCKED_SPHERICAL_AXES).local_anchor1(pb).local_anchor2(pa).build();
     let mut out = match j.kind {
@@ -339,9 +398,21 @@ pub fn joint(j: &RagdollJoint, s: f32) -> GenericJoint {
     };
     // Joined bodies overlap by construction.
     out.set_contacts_enabled(false);
+    // A Havok unit is 7 game units (ragdoll.md §2); `s` is metres per game unit here.
+    let torque = if friction { joint_friction(j.max_friction, 7.0 * s) } else { 0.0 };
     for (axis, mask) in [(JointAxis::AngX, JointAxesMask::ANG_X), (JointAxis::AngY, JointAxesMask::ANG_Y), (JointAxis::AngZ, JointAxesMask::ANG_Z)] {
         if !out.locked_axes.contains(mask) && !matches!(j.kind, JointKind::Spring { .. }) {
-            out.set_motor_velocity(axis, 0.0, JOINT_DAMPING);
+            if torque > 0.0 {
+                // Friction: a stiff motor towards no relative turn whose force is capped at
+                // the friction torque, so it holds a joint pushed less than that and slows
+                // one pushed harder by just that much (#2083). Viscous damping alone let a
+                // light end body (the head, a hand) creep on for seconds under a small
+                // steady push: a near-round head rolling on the ground about its own axis.
+                out.set_motor_velocity(axis, 0.0, JOINT_FRICTION_STIFFNESS);
+                out.set_motor_max_force(axis, torque);
+            } else {
+                out.set_motor_velocity(axis, 0.0, JOINT_DAMPING);
+            }
         }
     }
     out
@@ -390,10 +461,28 @@ pub fn cone_joints(j: &RagdollJoint, s: f32) -> Vec<GenericJoint> {
 
 impl PhysWorld {
     /// Add (or replace) the ragdoll of actor `s.form_id`: a dynamic body per ragdoll body
-    /// at its bone's pose, joined by the ragdoll's constraints.
+    /// at its bone's pose, joined by the ragdoll's constraints. The joints dismemberment
+    /// cut stay cut: those of the ragdoll it replaces, or of one set aside
+    /// ([`PhysWorld::set_ragdoll_aside`]).
     pub fn add_ragdoll(&mut self, s: &RagdollStart) -> RagdollReport {
         let nodes: Vec<Option<Iso>> = (0..s.ragdoll.bodies.len()).map(|i| s.nodes.get(i).copied()).collect();
-        self.build_ragdoll(s.form_id, s.ragdoll.clone(), s.scale, s.parts.to_vec(), Vec::new(), &nodes, s.velocity, s.asleep, false)
+        let cut = self.kept_cuts.remove(&s.form_id).or_else(|| self.ragdolls.get(&s.form_id).map(|r| r.cut.clone())).unwrap_or_default();
+        let cut = cut.into_iter().filter(|&j| j < s.ragdoll.joints.len()).collect();
+        self.build_ragdoll(s.form_id, s.ragdoll.clone(), s.scale, s.parts.to_vec(), cut, &nodes, s.velocity, s.asleep, false)
+    }
+
+    /// Take actor `form_id`'s ragdoll out of the world to build it again later (its ground
+    /// unloaded, or it is lifted out of the terrain): as [`PhysWorld::remove_ragdoll`], but
+    /// the joints dismemberment cut stay cut in the next [`PhysWorld::add_ragdoll`] (#6140:
+    /// built again whole, a radscorpion whose limbs lay apart from it was yanked together
+    /// and flung before dismemberment cut them again). Returns false without a ragdoll.
+    pub fn set_ragdoll_aside(&mut self, form_id: u32) -> bool {
+        let cut = self.ragdolls.get(&form_id).map(|r| r.cut.clone()).unwrap_or_default();
+        let removed = self.remove_ragdoll(form_id);
+        if removed && !cut.is_empty() {
+            self.kept_cuts.insert(form_id, cut);
+        }
+        removed
     }
 
     /// Add the jointed bodies of placed object `s.form_id` (a swinging trap,
@@ -418,7 +507,7 @@ impl PhysWorld {
         let start_velocity = Some(vec3(velocity) * k).filter(|v| v.is_finite()).unwrap_or_default();
         let n = data.bodies.len();
         let joints = vec![Vec::new(); data.joints.len()];
-        let mut rag = RagdollBodies { bodies: vec![None; n], local: Vec::with_capacity(n), collide: vec![0; n], at_rest, data: data.clone(), scale, parts, joints, cut, small: false, object, settle: None };
+        let mut rag = RagdollBodies { bodies: vec![None; n], local: Vec::with_capacity(n), collide: vec![0; n], at_rest, data: data.clone(), scale, parts, joints, cut, small: false, object, settle: None, living: false };
         // The bodies' shapes in the bind pose, for the self-collision pairs.
         let mut rest: Vec<Vec<(Pose, SharedShape)>> = Vec::with_capacity(n);
         for (i, b) in data.bodies.iter().enumerate() {
@@ -493,9 +582,9 @@ impl PhysWorld {
             let starts_outside = object && matches!((nodes.get(j.a), nodes.get(j.b)), (Some(Some(na)), Some(Some(nb))) if !j.within(&j.angles(na, nb), START_SLACK));
             let built = if starts_outside {
                 report.freed.push(ji);
-                joint(&RagdollJoint { kind: JointKind::Ball, ..j.clone() }, f * k)
+                joint(&RagdollJoint { kind: JointKind::Ball, ..j.clone() }, f * k, !object)
             } else {
-                joint(j, f * k)
+                joint(j, f * k, !object)
             };
             rag.joints[ji].push(self.w.insert_impulse_joint(*b, *a, built));
             if !starts_outside {
@@ -607,9 +696,10 @@ impl PhysWorld {
         newly
     }
 
-    /// The stored joints of the actor's ragdoll that dismemberment cut.
+    /// The stored joints of the actor's ragdoll that dismemberment cut: of its ragdoll in
+    /// the world, or of one set aside ([`PhysWorld::set_ragdoll_aside`]).
     pub fn ragdoll_cut(&self, form_id: u32) -> Vec<usize> {
-        self.ragdolls.get(&form_id).map_or_else(Vec::new, |r| r.cut.clone())
+        self.ragdolls.get(&form_id).map(|r| r.cut.clone()).or_else(|| self.kept_cuts.get(&form_id).cloned()).unwrap_or_default()
     }
 
     /// Hold a ragdoll where it lies: fixed bodies take the place of its jointed ones, so
@@ -681,6 +771,7 @@ impl PhysWorld {
 
     /// Remove an actor's ragdoll.
     pub fn remove_ragdoll(&mut self, form_id: u32) -> bool {
+        self.kept_cuts.remove(&form_id);
         let Some(r) = self.ragdolls.remove(&form_id) else {
             // Bodies of a build that stopped part way (a panic its caller caught) are
             // known only by `ragdoll_of`.
@@ -786,6 +877,12 @@ impl PhysWorld {
 
     pub fn has_ragdoll(&self, form_id: u32) -> bool {
         self.ragdolls.contains_key(&form_id)
+    }
+
+    /// Whether the actor's ragdoll is a living actor's rig for a code mod
+    /// ([`PhysWorld::add_living_ragdoll`]) rather than a corpse's.
+    pub fn has_living_ragdoll(&self, form_id: u32) -> bool {
+        self.ragdolls.get(&form_id).is_some_and(|r| r.living)
     }
 
     /// The actors that have a ragdoll, by FormID.
@@ -953,6 +1050,26 @@ impl PhysWorld {
         true
     }
 
+    /// Slow every body of actor `form_id`'s ragdoll moving faster than `max` game units a
+    /// second down to `max`, and its spin to `max_spin` radians a second. Returns how many
+    /// bodies were slowed (0 without a ragdoll, or one held at rest).
+    pub fn cap_ragdoll_speed(&mut self, form_id: u32, max: f32, max_spin: f32) -> usize {
+        let Some(r) = self.ragdolls.get(&form_id).filter(|r| !r.at_rest) else { return 0 };
+        let max = max * self.k;
+        let mut slowed = 0;
+        for &h in r.bodies.iter().flatten() {
+            let Some(body) = self.w.bodies.get_mut(h) else { continue };
+            let (v, w) = (body.linvel(), body.angvel());
+            // A body slowed before is at the limit, give or take a rounding.
+            if v.length() > max * 1.0001 || w.length() > max_spin * 1.0001 {
+                body.set_linvel(v.clamp_length_max(max), true);
+                body.set_angvel(w.clamp_length_max(max_spin), true);
+                slowed += 1;
+            }
+        }
+        slowed
+    }
+
     /// Step with the ragdolls' contact filter.
     pub(crate) fn step_world(&mut self) {
         if self.ragdolls.is_empty() && self.gore.is_empty() {
@@ -963,13 +1080,74 @@ impl PhysWorld {
         }
     }
 
-    /// Update the collision pairs with the ragdolls' contact filter.
+    /// Update user changes, islands, broad phase and narrow phase without advancing time,
+    /// using the ragdolls' contact filter.
+    ///
+    /// A zero-length `PhysicsPipeline::step` registers newly inserted bodies and user
+    /// changes with `islands` before narrow-phase contact transitions run — unlike
+    /// `CollisionPipeline::step`, which omits island registration and both trips rapier
+    /// 0.36.1's `active_island_id != u32::MAX` assertion (`island_manager/manager.rs:141`)
+    /// when new bodies overlap after prior stepping and leaves touching pairs unlinked in
+    /// the persistent islands.
+    ///
+    /// Because rapier 0.36.1's `dt <= 0.0` early return skips joining a deferred BVH
+    /// optimization pass (`BroadPhaseBvh::take_deferred_optimize` temporarily replaces the
+    /// tree with an empty `Bvh`), run one no-op zero-dt pass whenever that happened so
+    /// queries see the completed tree immediately.
     pub(crate) fn detect(&mut self) {
-        if self.ragdolls.is_empty() && self.gore.is_empty() {
-            self.w.detect_collisions(&(), &());
-        } else {
-            let hooks = RagdollHooks { ragdolls: &self.ragdolls, of_body: &self.ragdoll_of, passes: &self.passes_ragdoll };
-            self.w.detect_collisions(&hooks, &());
+        let saved_dt = self.w.integration_parameters.dt;
+        self.w.integration_parameters.dt = 0.0;
+        self.step_world();
+        if self.w.query_pipeline_with_filter(QueryFilter::default()).bvh.is_empty() && !self.w.colliders.is_empty() {
+            // `step_world()` clears `self.w.quarantine()` at the start of `step_inner`,
+            // so flush any quarantine produced by the first zero-dt pass before running
+            // the second pass that joins the deferred BVH optimization tree.
+            if !self.w.quarantine().is_empty() {
+                self.handle_quarantine();
+            }
+            self.step_world();
         }
+        self.w.integration_parameters.dt = saved_dt;
+    }
+}
+
+#[cfg(test)]
+mod query_refresh_lifecycle_tests {
+    use super::*;
+    use fnv_collide::{CollisionObject, Motion, Shape};
+
+    fn one_body() -> (PhysWorld, RigidBodyHandle) {
+        let mut world=PhysWorld::new(crate::PhysParams {gravity:0.,..Default::default()});
+        let pose=crate::RefPose {form_id:99,position:[0.,0.,100.],rotation:[1.,0.,0.,0.,1.,0.,0.,0.,1.],scale:1.};
+        let shape=CollisionObject {node:None,node_block:0,node_transform:Iso::IDENTITY,body_transform:Iso::IDENTITY,motion:Motion::Dynamic,
+            layer:1,mass:10.,friction:0.5,restitution:0.,shape:Shape::Box {half_extents:[10.;3]}.into(),shell:0.,material:None,wind:false};
+        world.add_ref(&pose,&[shape]);world.step();
+        let handle=world.refs[&99][0];(world,handle)
+    }
+
+    #[test]
+    fn zero_dt_refresh_keeps_persistent_dt_pose_velocity_and_pending_user_force() {
+        let (mut world,handle)=one_body();
+        world.w.bodies[handle].add_force(rapier3d::math::Vector::new(3.,4.,5.),true);
+        let force=world.w.bodies[handle].user_force();let torque=world.w.bodies[handle].user_torque();
+        let body=world.ref_bodies(99)[0];let steps=world.steps();
+        let dt=world.w.integration_parameters.dt.to_bits();let configured=world.params.dt.to_bits();
+        for _ in 0..3 {
+            world.mark_dirty_bodies();world.update_queries();
+            assert_eq!(world.w.integration_parameters.dt.to_bits(),dt);assert_eq!(world.params.dt.to_bits(),configured);
+            assert_eq!(world.steps(),steps);assert_eq!(world.ref_bodies(99)[0],body);
+            assert_eq!(world.w.bodies[handle].user_force(),force);assert_eq!(world.w.bodies[handle].user_torque(),torque);
+        }
+        world.step();assert!(world.ref_bodies(99)[0].linvel[0]>body.linvel[0]);
+    }
+
+    #[test]
+    fn actual_disabled_then_reenabled_body_is_registered_without_time_advancement() {
+        let (mut world,handle)=one_body();let body=world.ref_bodies(99)[0];let steps=world.steps();
+        world.w.bodies[handle].set_enabled(false);world.mark_dirty_bodies();world.update_queries();
+        assert!(!world.w.bodies[handle].is_enabled());assert_eq!(world.steps(),steps);
+        world.w.bodies[handle].set_enabled(true);world.mark_dirty_bodies();world.update_queries();
+        assert!(world.w.bodies[handle].is_enabled());assert_eq!(world.steps(),steps);
+        assert_eq!(world.ref_bodies(99)[0],body);assert_eq!(world.stats().bodies_awake,1);
     }
 }

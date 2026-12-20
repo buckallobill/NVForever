@@ -260,3 +260,291 @@ fn serialized_extender_variable_kinds_survive_the_unit_reader() {
     assert_eq!(variables.iter().map(|v| v.index).collect::<Vec<_>>(), [1, 2, 3, 4]);
     assert_eq!(variables.iter().map(|v| v.name.as_str()).collect::<Vec<_>>(), ["textSlot", "arraySlot", "refSlot", "unknownSlot"]);
 }
+
+/// An `ACHR` whose base `NPC_` inherits its script via `TPLT` + `ACBS` `Use Script`
+/// (bit 9 = 0x0200) resolves `Ref.Var` for both compilation (`LoadOrderIndex` /
+/// `PluginEnv::script_vars`) and decompilation (`ScriptIndex::script_of`).
+#[test]
+fn templated_actor_ref_resolves_remote_variables_through_use_script() {
+    use fnv_script::compile::{compile, env::LoadOrderIndex};
+
+    const TPL_SCRIPT: u32 = 0x910;
+    const CHILD_SCRIPT: u32 = 0x911;
+    const TPL_NPC: u32 = 0x920;
+    const MID_NPC: u32 = 0x921;
+    const CHILD_NPC: u32 = 0x922;
+    const NO_FLAG_NPC: u32 = 0x923;
+    const TPL_REF: u32 = 0x930;
+    const NO_FLAG_REF: u32 = 0x931;
+
+    let acbs = |template_flags: u16| -> Vec<u8> {
+        let mut b = vec![0u8; 24];
+        b[22..24].copy_from_slice(&template_flags.to_le_bytes());
+        b
+    };
+    let scpt = |fid, name: &str, vars: &[(u32, &str, u8)]| {
+        let mut s = vec![sub(b"EDID", z(name))];
+        s.extend(unit(0, &[0x1D, 0, 0, 0], &format!("scn {name}"), vars, &[]));
+        record(b"SCPT", fid, &s)
+    };
+    let scripts = [
+        scpt(TPL_SCRIPT, "TplActorScript", &[(1, "TemplateFlag", 1)]),
+        scpt(CHILD_SCRIPT, "ChildActorScript", &[(2, "OwnFlag", 1)]),
+    ]
+    .concat();
+    let npcs = [
+        record(b"NPC_", TPL_NPC, &[sub(b"EDID", z("TplNpc")), sub(b"ACBS", acbs(0)), sub(b"SCRI", TPL_SCRIPT.to_le_bytes().to_vec())]),
+        record(b"NPC_", MID_NPC, &[sub(b"EDID", z("MidNpc")), sub(b"ACBS", acbs(1 << 9)), sub(b"TPLT", TPL_NPC.to_le_bytes().to_vec())]),
+        // Child carries its own SCRI, but Use Script (bit 9) delegates to MidNpc -> TplNpc.
+        record(
+            b"NPC_",
+            CHILD_NPC,
+            &[
+                sub(b"EDID", z("ChildNpc")),
+                sub(b"ACBS", acbs(1 << 9)),
+                sub(b"SCRI", CHILD_SCRIPT.to_le_bytes().to_vec()),
+                sub(b"TPLT", MID_NPC.to_le_bytes().to_vec()),
+            ],
+        ),
+        // Same TPLT without Use Script keeps ChildActorScript.
+        record(
+            b"NPC_",
+            NO_FLAG_NPC,
+            &[
+                sub(b"EDID", z("NoFlagNpc")),
+                sub(b"ACBS", acbs(0)),
+                sub(b"SCRI", CHILD_SCRIPT.to_le_bytes().to_vec()),
+                sub(b"TPLT", TPL_NPC.to_le_bytes().to_vec()),
+            ],
+        ),
+    ]
+    .concat();
+    let refs = [
+        record(b"ACHR", TPL_REF, &[sub(b"EDID", z("TemplatedActorRef")), sub(b"NAME", CHILD_NPC.to_le_bytes().to_vec())]),
+        record(b"ACHR", NO_FLAG_REF, &[sub(b"EDID", z("DirectActorRef")), sub(b"NAME", NO_FLAG_NPC.to_le_bytes().to_vec())]),
+    ]
+    .concat();
+    let bytes = [tes4(&[]), top(b"SCPT", &scripts), top(b"NPC_", &npcs), top(b"ACHR", &refs)].concat();
+    let plugins = vec![Plugin::parse(&bytes, "Tpl.esm".into()).unwrap()];
+    let lo = LoadOrder::new(&plugins).unwrap();
+    let schema = schema();
+    let (units, issues) = read_load_order(&lo, &schema);
+    assert!(issues.is_empty(), "{issues:?}");
+
+    let ix = LoadOrderIndex::build(&lo, &units);
+    let src = "scn Test\nbegin GameMode\nif TemplatedActorRef.TemplateFlag == 1\nset TemplatedActorRef.TemplateFlag to 2\nlet TemplatedActorRef.TemplateFlag := 3\nendif\nif DirectActorRef.OwnFlag == 0\nset DirectActorRef.OwnFlag to 1\nendif\nend\n";
+    let c = compile(src, &table(), &ix.env(0), None);
+    assert_eq!(c.errors().count(), 0, "{:?}", c.diags);
+    assert_eq!(c.refs, [RefSlot::Form(TPL_REF), RefSlot::Form(NO_FLAG_REF)]);
+
+    // Negative: OwnFlag is shadowed by Use Script on TemplatedActorRef, and missing names fail.
+    let bad = compile("scn Bad\nbegin GameMode\nset TemplatedActorRef.OwnFlag to 1\nend\n", &table(), &ix.env(0), None);
+    assert_eq!(bad.errors().next().map(|e| e.kind), Some("unresolved_remote_variable"));
+
+    // ScriptIndex (decompiler) resolves the same template script.
+    let mut dummy = units[0].clone();
+    dummy.refs = vec![RefSlot::Form(TPL_REF), RefSlot::Form(NO_FLAG_REF)];
+    let idx = ScriptIndex::build(&lo, &schema, &[units[0].clone(), units[1].clone(), dummy]);
+    assert_eq!(idx.script_of(TPL_REF, Viewer::LoadOrder), Some(TPL_SCRIPT));
+    assert_eq!(idx.script_of(NO_FLAG_REF, Viewer::LoadOrder), Some(CHILD_SCRIPT));
+    assert_eq!(idx.remote_var(TPL_REF, 1, Viewer::LoadOrder).map(|v| v.name.as_str()), Some("TemplateFlag"));
+}
+
+/// A masterless plugin (zero `MAST` entries) still resolves engine-reserved base-game
+/// forms below `0x800` (such as `GLOB` `GameHour` `0x0000_0038`) instead of miscompiling
+/// them as unknown extender function calls (`gamehour()`), while keeping real function
+/// calls working and non-engine (`>= 0x800`) forms isolated.
+#[test]
+fn masterless_plugin_resolves_engine_globals_without_unknown_function_call() {
+    use fnv_script::compile::{compile, env::LoadOrderIndex, Env, Seed};
+    use fnv_script::ir::{RefIndex, VarRef, VarSlot};
+    use fnv_script::vm::{ArgValue, Host, RunOpts, Value, Vm};
+    use std::collections::HashMap;
+
+    const GAME_HOUR: u32 = 0x0000_0038;
+    const BASE_MOD_GLOB: u32 = 0x0000_0900;
+    const OWN_GLOB: u32 = 0x0000_0810;
+
+    let base_globs = [
+        record(b"GLOB", GAME_HOUR, &[sub(b"EDID", z("GameHour")), sub(b"FNAM", b"f".to_vec()), sub(b"FLTV", 14.5f32.to_le_bytes().to_vec())]),
+        record(b"GLOB", BASE_MOD_GLOB, &[sub(b"EDID", z("BaseNonEngineGlob")), sub(b"FNAM", b"f".to_vec()), sub(b"FLTV", 7.0f32.to_le_bytes().to_vec())]),
+    ]
+    .concat();
+    let base_bytes = [tes4(&[]), top(b"GLOB", &base_globs)].concat();
+
+    // Masterless plugin (`tes4(&[])`): omits Base.esm from MAST.
+    let mod_globs = record(b"GLOB", OWN_GLOB, &[sub(b"EDID", z("ModOwnGlob")), sub(b"FNAM", b"f".to_vec()), sub(b"FLTV", 2.0f32.to_le_bytes().to_vec())]);
+    let mod_bytes = [tes4(&[]), top(b"GLOB", &mod_globs)].concat();
+
+    // Control plugin declaring Base.esm in TES4 MAST.
+    let with_master_bytes = tes4(&["Base.esm"]);
+
+    let plugins = vec![
+        Plugin::parse(&base_bytes, "Base.esm".into()).unwrap(),
+        Plugin::parse(&mod_bytes, "Masterless.esm".into()).unwrap(),
+        Plugin::parse(&with_master_bytes, "WithMaster.esp".into()).unwrap(),
+    ];
+    let lo = LoadOrder::new(&plugins).unwrap();
+    let (units, issues) = read_load_order(&lo, &schema());
+    assert!(issues.is_empty(), "{issues:?}");
+
+    let ix = LoadOrderIndex::build(&lo, &units);
+    let t = table();
+    let src = "\
+scn MasterlessTest
+float fOut
+float fFromLet
+float fCall
+begin GameMode
+    float fHour = GameHour
+    let fFromLet := GameHour + ModOwnGlob
+    let fOut := fHour
+    let fCall := GetCurrentTime
+end
+";
+    let seed = Seed { variables: &[], refs: &[], unknown_calls: true };
+    let c = compile(src, &t, &ix.env(1), Some(seed));
+    assert_eq!(c.errors().count(), 0, "{:?}", c.diags);
+    assert!(
+        c.diags.iter().all(|d| d.kind != "unknown_function"),
+        "GameHour must not compile as an unknown function: {:?}",
+        c.diags
+    );
+    assert!(c.refs.contains(&RefSlot::Form(GAME_HOUR)), "expected GameHour (0x38) in refs: {:?}", c.refs);
+    assert!(c.refs.contains(&RefSlot::Form(0x0100_0000 | OWN_GLOB)), "expected ModOwnGlob in refs: {:?}", c.refs);
+
+    let d = decode(&c.bytes, &t);
+    assert_eq!(d.report.raw_total(), 0);
+
+    // Execute the compiled program and confirm GameHour, ModOwnGlob, and GetCurrentTime all run cleanly.
+    struct TestHost {
+        refs: Vec<RefSlot>,
+        locals: HashMap<u16, f64>,
+        globals: HashMap<u32, f64>,
+        calls: Vec<u16>,
+    }
+    impl Host for TestHost {
+        fn get_var(&mut self, var: &VarRef) -> Result<Value, String> {
+            match var.var {
+                VarSlot::Local { index, .. } => Ok(Value::Num(*self.locals.get(&index).unwrap_or(&0.0))),
+                VarSlot::Global { global: RefIndex(idx) } => {
+                    let RefSlot::Form(fid) = self.refs[(idx - 1) as usize] else {
+                        return Err(format!("non-form global ref {idx}"));
+                    };
+                    self.globals.get(&fid).copied().map(Value::Num).ok_or_else(|| format!("missing global 0x{fid:08X}"))
+                }
+            }
+        }
+        fn set_var(&mut self, var: &VarRef, value: Value) -> Result<(), String> {
+            match var.var {
+                VarSlot::Local { index, .. } => {
+                    self.locals.insert(index, value.num());
+                    Ok(())
+                }
+                VarSlot::Global { .. } => Err("unexpected global write".into()),
+            }
+        }
+        fn ref_value(&mut self, r: RefIndex) -> Result<Value, String> {
+            match self.refs.get(r.0 as usize - 1) {
+                Some(RefSlot::Form(fid)) => Ok(Value::Ref(*fid)),
+                _ => Err(format!("missing ref {}", r.0)),
+            }
+        }
+        fn call(&mut self, opcode: u16, _on: Option<Value>, _args: &[ArgValue]) -> Result<Value, String> {
+            self.calls.push(opcode);
+            Ok(Value::Num(14.5))
+        }
+    }
+
+    let mut host = TestHost {
+        refs: c.refs.clone(),
+        locals: HashMap::new(),
+        globals: HashMap::from([(GAME_HOUR, 14.5), (0x0100_0000 | OWN_GLOB, 2.0)]),
+        calls: Vec::new(),
+    };
+    let exit = Vm::new(&t, &mut host, RunOpts { strict: true, max_steps: 1000 }).run(&d.program.blocks[0].body).expect("GameMode runs cleanly");
+    assert_eq!(exit, fnv_script::vm::Exit::Finished);
+
+    let idx_of = |name: &str| c.variables.iter().find(|v| v.name.eq_ignore_ascii_case(name)).unwrap().index as u16;
+    assert_eq!(host.locals.get(&idx_of("fOut")), Some(&14.5));
+    assert_eq!(host.locals.get(&idx_of("fFromLet")), Some(&16.5));
+    assert_eq!(host.locals.get(&idx_of("fCall")), Some(&14.5));
+    assert_eq!(host.calls.len(), 1, "real function call GetCurrentTime must still run once");
+
+    // Non-engine (>= 0x800) forms from an unlisted base master remain invisible to masterless plugins.
+    let non_engine = compile("scn NonEngine\nfloat fX\nbegin GameMode\nlet fX := BaseNonEngineGlob\nend\n", &t, &ix.env(1), None);
+    assert!(
+        non_engine.errors().any(|d| d.kind == "unresolved_name" && d.detail.eq_ignore_ascii_case("BaseNonEngineGlob")),
+        "expected unresolved_name for BaseNonEngineGlob, got: {:?}",
+        non_engine.diags
+    );
+    assert!(
+        !non_engine.errors().any(|d| d.detail.to_ascii_lowercase().contains("fx")),
+        "declared local fX must not produce an error: {:?}",
+        non_engine.diags
+    );
+
+    // Direct PluginEnv::local_form checks on the masterless plugin.
+    let env1 = ix.env(1);
+    assert_eq!(env1.local_form(GAME_HOUR), Some(GAME_HOUR));
+    assert_eq!(env1.local_form(BASE_MOD_GLOB), None);
+    assert_eq!(env1.local_form(OWN_GLOB), Some(0x0100_0000 | OWN_GLOB));
+
+    // Control: plugin 2 declares Base.esm in TES4 MAST and resolves BASE_MOD_GLOB via both form and local_form.
+    let env2 = ix.env(2);
+    assert_eq!(env2.form("BaseNonEngineGlob").map(|info| info.form), Some(BASE_MOD_GLOB));
+    assert_eq!(env2.local_form(BASE_MOD_GLOB), Some(BASE_MOD_GLOB));
+}
+
+#[test]
+fn masterless_quest_stage_resolves_builtin_bobbypin_alias() {
+    use fnv_script::compile::{compile, env::LoadOrderIndex};
+
+    let base_misc = record(b"MISC", 0x0000_000A, &[sub(b"EDID", z("Lockpick"))]);
+    let base_bytes = [tes4(&[]), top(b"MISC", &base_misc)].concat();
+    let masterless_bytes = [
+        tes4(&[]),
+        top(b"QUST", &record(b"QUST", 0x0000_0ADE, &[sub(b"EDID", z("TestQuest"))])),
+    ]
+    .concat();
+    let plugins = vec![
+        Plugin::parse(&base_bytes, "Base.esm".into()).unwrap(),
+        Plugin::parse(&masterless_bytes, "Masterless.esp".into()).unwrap(),
+    ];
+    let lo = LoadOrder::new(&plugins).unwrap();
+    let (units, _) = read_load_order(&lo, &schema());
+    let ix = LoadOrderIndex::build(&lo, &units);
+    let t = table();
+
+    // Quest-stage result script in a masterless plugin naming built-in alias BobbyPin.
+    let c = compile("Player.AddItem BobbyPin 1 1\nPlayer.RemoveItem bobbypin 1 1\n", &t, &ix.env(1), None);
+    assert_eq!(c.errors().count(), 0, "{:?}", c.diags);
+    assert!(c.refs.contains(&RefSlot::Form(0x0000_0014)), "Player resolved: {:?}", c.refs);
+    assert!(c.refs.contains(&RefSlot::Form(0x0000_000A)), "BobbyPin resolved to 0x0000000A: {:?}", c.refs);
+}
+
+#[test]
+fn plugin_defined_bobbypin_overrides_builtin_alias() {
+    use fnv_script::compile::{compile, env::LoadOrderIndex};
+
+    let custom_id = 0x0000_0F01;
+    let base_misc = record(b"MISC", 0x0000_000A, &[sub(b"EDID", z("Lockpick"))]);
+    let custom_misc = record(b"MISC", custom_id, &[sub(b"EDID", z("BobbyPin"))]);
+    let base_bytes = [tes4(&[]), top(b"MISC", &base_misc)].concat();
+    let plugin_bytes = [tes4(&[]), top(b"MISC", &custom_misc)].concat();
+    let plugins = vec![
+        Plugin::parse(&base_bytes, "Base.esm".into()).unwrap(),
+        Plugin::parse(&plugin_bytes, "CustomBobbyPin.esp".into()).unwrap(),
+    ];
+    let lo = LoadOrder::new(&plugins).unwrap();
+    let (units, _) = read_load_order(&lo, &schema());
+    let ix = LoadOrderIndex::build(&lo, &units);
+    let t = table();
+
+    // Plugin-defined BobbyPin takes precedence over the built-in 0x0000000A fallback.
+    let c = compile("Player.AddItem BobbyPin 1 1\n", &t, &ix.env(1), None);
+    assert_eq!(c.errors().count(), 0, "{:?}", c.diags);
+    let expected = 0x0100_0000 | custom_id;
+    assert!(c.refs.contains(&RefSlot::Form(expected)), "plugin BobbyPin resolved to {expected:#010X}: {:?}", c.refs);
+    assert!(!c.refs.contains(&RefSlot::Form(0x0000_000A)), "built-in alias must not shadow plugin def: {:?}", c.refs);
+}

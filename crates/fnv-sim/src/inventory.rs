@@ -45,6 +45,12 @@ pub struct Extra {
     /// [design, #1640]. Absent from saves when false, so older saves read as before.
     #[serde(skip_serializing_if = "std::ops::Not::not", default)]
     pub live: bool,
+    /// Saved loaded-magazine round count for an unequipped weapon item (restored once on
+    /// equip by `nvf-play` combat `equip_sync_step` when no active `load_magazine` takes
+    /// precedence, then cleared so vanilla unequip/re-equip behavior is unchanged) [design].
+    /// Absent from saves when `None`.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub magazine: Option<u32>,
 }
 
 fn is_zero(m: &u8) -> bool {
@@ -66,6 +72,14 @@ pub const CONDITION_DAMAGE_PENALTY: f32 = 0.67;
 pub fn condition_mult(condition: f32) -> f32 {
     1.0 - (CONDITION_DAMAGE_THRESHOLD - condition.clamp(0.0, 1.0)).max(0.0) * CONDITION_DAMAGE_PENALTY
 }
+
+/// The share of the documented fall below half condition the original gives at the
+/// default penalty: a worn Leather Armor, Reinforced (DT 10, health 250) gave DT 8 at 62
+/// health and 6 at 1, where the documented `1 − (0.5 − condition) × 1.0`
+/// (`fnv_combat::condition::armor_mult`) gives 7.5 and 5.0 [observed: #7272, capture `o299_hover`, the Pip-Boy card and the heading after a
+/// re-equip]. 0.8 fits both, 60 % of the DT at zero condition [hypothesis: that the
+/// factor multiplies the penalty, so a script's or the tweak's penalty scales it too].
+pub const ARMOR_CONDITION_SLOPE: f32 = 0.8;
 
 impl Extra {
     pub fn is_plain(&self) -> bool {
@@ -168,6 +182,10 @@ impl Stack {
 #[serde(into = "BTreeMap<FormId, StackRepr>", from = "BTreeMap<FormId, StackRepr>")]
 pub struct Inventory {
     items: BTreeMap<FormId, Stack>,
+    /// Sorted list of equipped item base FormIDs (one entry per equipped group, in FormID
+    /// order), kept in sync on mutations so `equipped_iter()` / `equipped()` /
+    /// `is_equipped()` run in O(equipped) instead of scanning every stack in `items` [design].
+    equipped_forms: Vec<FormId>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -292,6 +310,25 @@ impl WeightRules {
             self.unit(w, kind)
         }
     }
+
+    /// Whether an item of `kind` weighs anything at all to the carrier, `hardcore` saying
+    /// whether Hardcore mode is on: ammunition weighs nothing outside it, or as the
+    /// player's Hardcore Tweaks say ([`WeightRules::ammo_weight`]) [observed in game: see
+    /// [`Inventory::totals`]].
+    pub fn counts_weight(&self, kind: ItemKind, hardcore: bool) -> bool {
+        kind != ItemKind::Ammo || self.ammo_weight.unwrap_or(hardcore)
+    }
+
+    /// The weight one unit of authored weight `w` (its mods applied) adds to the carrier's
+    /// total: [`WeightRules::counts_weight`], then [`WeightRules::effective_unit`]. The rule
+    /// [`Inventory::totals_with`] counts by, and the one item figures show (#7396).
+    pub fn counted_unit(&self, w: f32, kind: ItemKind, worn: bool, power_armor: bool, hardcore: bool) -> f32 {
+        if self.counts_weight(kind, hardcore) {
+            self.effective_unit(w, kind, worn, power_armor)
+        } else {
+            0.0
+        }
+    }
 }
 
 /// Total weight and value, with the items whose weight or value is not known yet.
@@ -308,6 +345,30 @@ impl Inventory {
         Inventory::default()
     }
 
+    /// Synchronize `self.equipped_forms` for a single `item` after a mutation that may
+    /// have added, removed, merged, or toggled equipped groups on `item` [design].
+    fn sync_equipped(&mut self, item: FormId) {
+        let want = self
+            .items
+            .get(&item)
+            .map_or(0, |s| s.groups.iter().filter(|g| g.0.equipped).count());
+        let start = self.equipped_forms.partition_point(|&f| f < item);
+        let mut end = start;
+        while end < self.equipped_forms.len() && self.equipped_forms[end] == item {
+            end += 1;
+        }
+        let have = end - start;
+        if have == want {
+            return;
+        }
+        if want > have {
+            let add = want - have;
+            self.equipped_forms.splice(end..end, std::iter::repeat_n(item, add));
+        } else {
+            self.equipped_forms.drain((start + want)..end);
+        }
+    }
+
     /// Add `n` (> 0) of `item` without extra data; returns the new total.
     pub fn add(&mut self, item: FormId, n: i32) -> i32 {
         self.add_extra(item, n, Extra::default())
@@ -318,7 +379,11 @@ impl Inventory {
         debug_assert!(n > 0);
         let s = self.items.entry(item).or_default();
         s.add(extra, n);
-        s.total()
+        let total = s.total();
+        if extra.equipped {
+            self.sync_equipped(item);
+        }
+        total
     }
 
     /// Remove up to `n` of `item`; returns the groups removed.
@@ -334,12 +399,32 @@ impl Inventory {
         if s.groups.is_empty() {
             self.items.remove(&item);
         }
+        if out.iter().any(|g| g.0.equipped) {
+            self.sync_equipped(item);
+        }
         out
     }
 
     /// Remove up to `n` of `item`; returns how many were removed.
     pub fn remove(&mut self, item: FormId, n: i32) -> i32 {
         self.take(item, n).iter().map(|g| g.1).sum()
+    }
+
+    /// Whether a removal of these units would include the equipped group.
+    pub fn take_would_unequip(&self, item: FormId, n: i32, pick: Pick) -> bool {
+        let Some(stack) = self.items.get(&item).filter(|_| self.is_equipped(item)) else { return false };
+        let mut remaining = n;
+        let mut equipped = false;
+        for &(extra, count) in &stack.groups {
+            if extra.picked(pick) {
+                if extra.equipped {
+                    equipped = true;
+                } else {
+                    remaining = remaining.saturating_sub(count);
+                }
+            }
+        }
+        equipped && remaining > 0
     }
 
     /// Every unit of `item` carried, live ones ([`Extra::live`]) included.
@@ -383,6 +468,9 @@ impl Inventory {
         s.groups[i].1 -= 1;
         s.groups.retain(|g| g.1 > 0);
         s.add(Extra { live: true, equipped: false, ..e }, 1);
+        if e.equipped {
+            self.sync_equipped(item);
+        }
         true
     }
 
@@ -404,10 +492,14 @@ impl Inventory {
     pub fn take_live(&mut self, item: FormId) -> bool {
         let Some(s) = self.items.get_mut(&item) else { return false };
         let Some(g) = s.groups.iter_mut().find(|g| g.0.live) else { return false };
+        let was_equipped = g.0.equipped;
         g.1 -= 1;
         s.groups.retain(|g| g.1 > 0);
         if s.groups.is_empty() {
             self.items.remove(&item);
+        }
+        if was_equipped {
+            self.sync_equipped(item);
         }
         true
     }
@@ -425,6 +517,9 @@ impl Inventory {
             g.1 -= 1;
             s.groups.retain(|g| g.1 > 0);
             s.add(Extra { live: false, ..e }, 1);
+            if e.equipped {
+                self.sync_equipped(item);
+            }
         }
         self.live_count(item)
     }
@@ -447,12 +542,24 @@ impl Inventory {
         self.items.iter().flat_map(|(&k, s)| s.groups.iter().map(move |&(e, n)| (k, e, n)))
     }
 
-    pub fn equipped(&self) -> Vec<FormId> {
-        self.groups().filter(|g| g.1.equipped).map(|g| g.0).collect()
+    /// Zero-allocation iterator over equipped item base FormIDs (in FormID then group order).
+    #[inline]
+    pub fn equipped_iter(&self) -> impl Iterator<Item = FormId> + '_ {
+        self.equipped_forms.iter().copied()
     }
 
+    #[inline]
+    pub fn equipped(&self) -> Vec<FormId> {
+        self.equipped_forms.clone()
+    }
+
+    #[inline]
     pub fn is_equipped(&self, item: FormId) -> bool {
-        self.items.get(&item).is_some_and(|s| s.groups.iter().any(|g| g.0.equipped))
+        if self.equipped_forms.len() <= 16 {
+            self.equipped_forms.contains(&item)
+        } else {
+            self.equipped_forms.binary_search(&item).is_ok()
+        }
     }
 
     /// The unequipped unit [`Inventory::set_equipped_at`] takes among those `pick` names:
@@ -512,6 +619,7 @@ impl Inventory {
         s.groups[i].1 -= 1;
         s.groups.retain(|g| g.1 > 0);
         s.add(Extra { equipped: true, ..e }, 1);
+        self.sync_equipped(item);
         true
     }
 
@@ -527,6 +635,7 @@ impl Inventory {
         for (e, n) in eq {
             s.add(Extra { equipped: true, ..f(e) }, n);
         }
+        self.sync_equipped(item);
         true
     }
 
@@ -539,6 +648,9 @@ impl Inventory {
         g.1 -= 1;
         s.groups.retain(|g| g.1 > 0);
         s.add(Extra { condition: (condition < 1.0).then_some(condition.max(0.0)), ..from }, 1);
+        if from.equipped {
+            self.sync_equipped(item);
+        }
         true
     }
 
@@ -551,12 +663,20 @@ impl Inventory {
         g.1 -= 1;
         s.groups.retain(|g| g.1 > 0);
         s.add(Extra { mods, ..from }, 1);
+        if from.equipped {
+            self.sync_equipped(item);
+        }
         true
     }
 
     /// The mod flags of the equipped unit of `item` (0 when none is equipped).
     pub fn equipped_mods(&self, item: FormId) -> u8 {
         self.items.get(&item).and_then(|s| s.groups.iter().find(|g| g.0.equipped)).map_or(0, |g| g.0.mods)
+    }
+
+    /// The saved loaded-magazine round count on the equipped unit of `item`, if any.
+    pub fn equipped_magazine(&self, item: FormId) -> Option<u32> {
+        self.items.get(&item).and_then(|s| s.groups.iter().find(|g| g.0.equipped)).and_then(|g| g.0.magazine)
     }
 
     /// Unequip every equipped unit of `item`. Returns false when none was equipped.
@@ -570,6 +690,7 @@ impl Inventory {
         for (e, n) in eq {
             s.add(e.unequipped(), n);
         }
+        self.sync_equipped(item);
         true
     }
 
@@ -581,6 +702,9 @@ impl Inventory {
         s.groups.retain(|g| !g.0.equipped);
         if s.groups.is_empty() {
             self.items.remove(&item);
+        }
+        if !out.is_empty() {
+            self.sync_equipped(item);
         }
         out
     }
@@ -596,23 +720,38 @@ impl Inventory {
 
     /// [`Inventory::totals`] with a carrier's [`WeightRules`].
     pub fn totals_with(&self, forms: &FormStore, hardcore: bool, rules: &WeightRules) -> Totals {
-        let hardcore = rules.ammo_weight.unwrap_or(hardcore);
+        self.totals_with_overrides(forms, hardcore, rules, |id| forms.item(id).map(|i| { let pa = i.power_armor; (i, None, pa) }))
+    }
+
+    /// [`Inventory::totals_with`] using a caller-supplied item resolver for runtime
+    /// `TempCloneForm` items and live `weight`/`power_armor` overrides.
+    pub fn totals_with_overrides<I, F>(&self, _forms: &FormStore, hardcore: bool, rules: &WeightRules, lookup: F) -> Totals
+    where
+        I: std::ops::Deref<Target = crate::forms::Item>,
+        F: Fn(FormId) -> Option<(I, Option<f32>, bool)>,
+    {
         let mut t = Totals::default();
         for (id, s) in &self.items {
             let (id, n) = (*id, s.total());
-            match forms.item(id) {
-                Some(i) => {
-                    match i.weight {
-                        _ if i.kind == ItemKind::Ammo && !hardcore => {}
+            match lookup(id) {
+                Some((i, weight_ov, power_armor)) => {
+                    let eff_weight = weight_ov.or(i.weight);
+                    match eff_weight {
+                        _ if !rules.counts_weight(i.kind, hardcore) => {}
                         // The records have no weight field; in game they weigh nothing,
                         // like caps [observed by the owner, inventory screen, 2026-10-08].
                         None if matches!(
                             i.kind,
                             ItemKind::Note | ItemKind::CasinoChip | ItemKind::CaravanMoney | ItemKind::CaravanCard
                         ) => {}
-                        Some(_) => {
+                        Some(base_w) => {
+                            let mod_delta = |mods: u8| {
+                                let orig = i.weight.unwrap_or(base_w);
+                                orig - i.weight_with_mods(mods).unwrap_or(orig)
+                            };
                             for &(e, c) in &s.groups {
-                                t.weight += rules.effective_unit(i.weight_with_mods(e.mods).unwrap_or(0.0), i.kind, e.equipped, i.power_armor) as f64 * c as f64;
+                                let unit = (base_w - mod_delta(e.mods)).max(0.0);
+                                t.weight += rules.counted_unit(unit, i.kind, e.equipped, power_armor, hardcore) as f64 * c as f64;
                             }
                         }
                         None => t.unknown_weight.push(id),
@@ -740,6 +879,18 @@ mod tests {
         let back: Inventory = serde_json::from_str(&json).unwrap();
         assert_eq!(back, inv);
         assert!(!serde_json::to_string(&Extra::default()).unwrap().contains("mods"));
+        assert!(!serde_json::to_string(&Extra::default()).unwrap().contains("magazine"));
+
+        // Per-item saved magazine round count round-trips and is read via equipped_magazine.
+        let mut minv = Inventory::new();
+        minv.add_extra(id, 1, Extra { magazine: Some(7), ..Extra::default() });
+        assert_eq!(minv.equipped_magazine(id), None);
+        assert!(minv.set_equipped(id));
+        assert_eq!(minv.equipped_magazine(id), Some(7));
+        let mjson = serde_json::to_string(&minv).unwrap();
+        assert!(mjson.contains("\"magazine\":7"), "{mjson}");
+        let mback: Inventory = serde_json::from_str(&mjson).unwrap();
+        assert_eq!(mback, minv);
     }
 
     #[test]
@@ -770,6 +921,7 @@ mod tests {
             kind: ItemKind::Weapon,
             value: Some(10),
             money: None,
+            auto_worth: None,
             weight: Some(6.0),
             slots: None,
             projectile: None,
@@ -944,6 +1096,70 @@ mod tests {
         assert!(fresh.has_live() && !Inventory::new().has_live());
         assert_eq!((fresh.count(id), fresh.live_count(id)), (3, 2));
         assert_eq!(fresh.count_at(id, Pick::ANY), 1);
+    }
+
+    #[test]
+    fn equipped_forms_cache_matches_groups_across_all_mutations_and_binary_search_threshold() {
+        let check = |inv: &Inventory| {
+            let expected: Vec<FormId> = inv.groups().filter(|g| g.1.equipped).map(|g| g.0).collect();
+            assert_eq!(inv.equipped(), expected);
+            assert_eq!(inv.equipped_iter().collect::<Vec<_>>(), expected);
+            for raw in 1u32..=24 {
+                let id = FormId(raw);
+                assert_eq!(inv.is_equipped(id), expected.contains(&id), "item {id}");
+            }
+        };
+
+        let mut inv = Inventory::new();
+        // >16 equipped items exercises the binary_search branch in `is_equipped`.
+        for raw in (1u32..=20).rev() {
+            inv.add_extra(FormId(raw), 1, Extra { equipped: true, ..Extra::default() });
+            check(&inv);
+        }
+        // Multiple equipped groups on the same FormId (different conditions), then merged via map_equipped.
+        let multi = FormId(5);
+        let worn_damaged = Extra { equipped: true, condition: Some(0.5), ..Extra::default() };
+        inv.add_extra(multi, 1, worn_damaged);
+        check(&inv);
+        assert!(inv.set_condition_one(multi, worn_damaged, 0.75));
+        check(&inv);
+        let worn_75 = Extra { equipped: true, condition: Some(0.75), ..Extra::default() };
+        assert!(inv.set_mods_one(multi, worn_75, 0b01));
+        check(&inv);
+        assert!(inv.map_equipped(multi, |_| Extra::default()));
+        check(&inv);
+        // mark_live strips equipped when only equipped units remain.
+        let live_id = FormId(2);
+        assert!(inv.mark_live(live_id));
+        check(&inv);
+        // clear_equipped, take_equipped, take_at, and serde round-trip.
+        assert!(inv.clear_equipped(FormId(3)));
+        check(&inv);
+        assert!(!inv.take_equipped(FormId(4)).is_empty());
+        check(&inv);
+        assert!(!inv.take(FormId(6), 1).is_empty());
+        check(&inv);
+        let round: Inventory = serde_json::from_value(serde_json::to_value(&inv).unwrap()).unwrap();
+        assert_eq!(round, inv);
+        check(&round);
+    }
+
+    #[test]
+    fn set_live_count_decrease_merges_equipped_groups_without_stale_cache_duplicates() {
+        let id = FormId(0x30);
+        let mut inv = Inventory::new();
+        inv.add_extra(id, 1, Extra { equipped: true, live: false, ..Extra::default() });
+        inv.add_extra(id, 1, Extra { equipped: true, live: true, ..Extra::default() });
+        assert_eq!(inv.equipped(), vec![id, id]);
+
+        assert_eq!(inv.set_live_count(id, 0), 0);
+        let expected: Vec<FormId> = inv.groups().filter(|g| g.1.equipped).map(|g| g.0).collect();
+        assert_eq!(expected, vec![id]);
+        assert_eq!(inv.equipped(), expected);
+        assert_eq!(inv.equipped_iter().collect::<Vec<_>>(), expected);
+        assert!(inv.is_equipped(id));
+        let round: Inventory = serde_json::from_value(serde_json::to_value(&inv).unwrap()).unwrap();
+        assert_eq!(round, inv);
     }
 
     proptest! {

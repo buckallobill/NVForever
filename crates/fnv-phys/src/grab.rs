@@ -38,6 +38,16 @@ impl GripOn {
             GripOn::Ref(id) | GripOn::Ragdoll(id) => id,
         }
     }
+
+    /// The query key of what it names: a reference's colliders, or the actor's (a
+    /// ragdoll's bodies are the actor's, [`crate::Owner::Actor`]), for a [`crate::Filter`]
+    /// that passes the held body (#6943).
+    pub fn key(self) -> crate::Key {
+        match self {
+            GripOn::Ref(id) => crate::Key::Ref(id),
+            GripOn::Ragdoll(id) => crate::Key::Actor(id),
+        }
+    }
 }
 
 /// How a held body follows its target. Every value is [hypothesis] (grab.md §3).
@@ -155,6 +165,12 @@ impl PhysWorld {
         let g = self.grip.as_ref()?;
         self.grip_handle(g.on, g.body)?;
         Some(g)
+    }
+
+    /// The query key of what is held while a grip is set, whether or not its body is
+    /// still there: the player's own shots and crosshair pass it (#6943).
+    pub fn held_key(&self) -> Option<crate::Key> {
+        self.grip.as_ref().map(|g| g.on.key())
     }
 
     /// The held body's grip point now (game units).

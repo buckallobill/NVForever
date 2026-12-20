@@ -79,6 +79,22 @@ fn pack(p: &Pack) -> Vec<u8> {
     record(b"PACK", p.id, &subs)
 }
 
+/// A Follow package aimed at the actor's linked reference, any time, no conditions, as
+/// DefaultFollowLinkedClose (issue #6030). PTDT: type 3 (linked reference), target,
+/// distance 128, acquire skill.
+fn follow_linked(fid: u32, edid: &str) -> Vec<u8> {
+    record(
+        b"PACK",
+        fid,
+        &[
+            sub(b"EDID", z(edid)),
+            sub(b"PKDT", [&0u32.to_le_bytes()[..], &[FOLLOW, 0], &[0; 6]].concat()),
+            sub(b"PSDT", [&[0xFF, 0xFF, 0, 0xFF][..], &0u32.to_le_bytes()].concat()),
+            sub(b"PTDT", [3i32.to_le_bytes(), 0u32.to_le_bytes(), 128i32.to_le_bytes(), 0f32.to_le_bytes()].concat()),
+        ],
+    )
+}
+
 fn npc(fid: u32, edid: &str, packages: &[u32]) -> Vec<u8> {
     let mut subs = vec![sub(b"EDID", z(edid))];
     subs.extend(packages.iter().map(|p| sub(b"PKID", p.to_le_bytes().to_vec())));
@@ -114,6 +130,10 @@ const P_FIND_2H: u32 = 0x82C;
 const P_PATROL_3H: u32 = 0x82D;
 const P_SCRIPT_3H: u32 = 0x82E;
 const P_MUST_SANDBOX: u32 = 0x82F;
+const P_PATROL_COND: u32 = 0x830;
+const P_GUARD_REACH: u32 = 0x831;
+const P_GUARD_MUST: u32 = 0x832;
+const P_FOLLOW_LINKED: u32 = 0x833;
 // Actor bases and references.
 const NPC_A: u32 = 0x840;
 const NPC_B: u32 = 0x841;
@@ -123,6 +143,13 @@ const NPC_E: u32 = 0x844;
 const NPC_F: u32 = 0x845;
 const NPC_G: u32 = 0x846;
 const NPC_H: u32 = 0x847;
+const NPC_I: u32 = 0x848;
+const NPC_J: u32 = 0x849;
+const NPC_K: u32 = 0x84A;
+const NPC_L: u32 = 0x84B;
+/// Flagged No Low Level Processing (`ACBS` bit 9).
+const NPC_NLLP: u32 = 0x84C;
+const NPC_M: u32 = 0x84D;
 const STAT: u32 = 0x850;
 const CELL: u32 = 0x860;
 const CELL_FAR: u32 = 0x861;
@@ -137,11 +164,20 @@ const REF_F: u32 = 0x877;
 const REF_G: u32 = 0x878;
 const REF_FAR: u32 = 0x879;
 const REF_H: u32 = 0x87A;
+const REF_I: u32 = 0x87B;
+const REF_J: u32 = 0x87C;
+const REF_K: u32 = 0x87D;
+const REF_L: u32 = 0x87E;
+const REF_NLLP_HERE: u32 = 0x87F;
+const REF_NLLP_FAR: u32 = 0x880;
+const REF_M: u32 = 0x881;
 
+const FOLLOW: u8 = 1;
 const TRAVEL: u8 = 6;
 const SLEEP: u8 = 4;
 const SANDBOX: u8 = 12;
 const PATROL: u8 = 13;
+const GUARD: u8 = 14;
 const NEAR_EDITOR: (i32, u32) = (3, 0);
 const NEAR_LINKED: (i32, u32) = (6, 0);
 
@@ -174,6 +210,10 @@ fn plugin_bytes() -> Vec<u8> {
         p(P_PATROL_3H, "SandboxOnceADay3h", flags::ONCE_PER_DAY, SANDBOX, NEAR_EDITOR, -1, 3, -1, None),
         p(P_SCRIPT_3H, "MustTravel3h", flags::MUST_COMPLETE, TRAVEL, NEAR_EDITOR, -1, 3, -1, None),
         p(P_MUST_SANDBOX, "MustSandbox", flags::MUST_COMPLETE, SANDBOX, NEAR_EDITOR, -1, 0, -1, None),
+        p(P_PATROL_COND, "ConditionalLinkedPatrol", 0, PATROL, NEAR_LINKED, -1, 0, -1, Some(G_SWITCH)),
+        p(P_GUARD_REACH, "GuardMustReach", flags::MUST_REACH_LOCATION, GUARD, NEAR_EDITOR, -1, 0, -1, Some(G_SWITCH)),
+        p(P_GUARD_MUST, "GuardMustCompleteAndReach", flags::MUST_COMPLETE | flags::MUST_REACH_LOCATION, GUARD, NEAR_EDITOR, -1, 0, -1, Some(G_SWITCH)),
+        follow_linked(P_FOLLOW_LINKED, "FollowLinkedClose"),
     ]
     .concat();
     let npcs = [
@@ -186,6 +226,21 @@ fn plugin_bytes() -> Vec<u8> {
         npc(NPC_F, "F", &[P_SHOP, P_DEFAULT]),
         npc(NPC_G, "G", &[P_SUNDAY, P_WEEKEND, P_DEFAULT]),
         npc(NPC_H, "H", &[P_FIND_2H, P_PATROL_3H, P_DEFAULT]),
+        npc(NPC_I, "I", &[P_NIGHT_COND]),
+        npc(NPC_J, "J", &[P_PATROL_COND]),
+        npc(NPC_K, "K", &[P_GUARD_REACH, P_DEFAULT]),
+        npc(NPC_L, "L", &[P_GUARD_MUST, P_DEFAULT]),
+        record(
+            b"NPC_",
+            NPC_NLLP,
+            &[
+                sub(b"EDID", z("NoLowLevel")),
+                sub(b"ACBS", [0x200u32.to_le_bytes().to_vec(), vec![0; 20]].concat()),
+                sub(b"PKID", P_MORNING.to_le_bytes().to_vec()),
+                sub(b"PKID", P_DEFAULT.to_le_bytes().to_vec()),
+            ],
+        ),
+        npc(NPC_M, "M", &[P_FOLLOW_LINKED, P_PATROL, P_DEFAULT]),
     ]
     .concat();
     let stat = record(b"STAT", STAT, &[sub(b"EDID", z("Marker"))]);
@@ -200,13 +255,19 @@ fn plugin_bytes() -> Vec<u8> {
         placed(b"ACHR", REF_F, "FRef", NPC_F, None),
         placed(b"ACHR", REF_G, "GRef", NPC_G, None),
         placed(b"ACHR", REF_H, "HRef", NPC_H, None),
+        placed(b"ACHR", REF_I, "IRef", NPC_I, None),
+        placed(b"ACHR", REF_J, "JRef", NPC_J, None),
+        placed(b"ACHR", REF_K, "KRef", NPC_K, None),
+        placed(b"ACHR", REF_L, "LRef", NPC_L, None),
+        placed(b"ACHR", REF_NLLP_HERE, "NoLowLevelHereRef", NPC_NLLP, None),
+        placed(b"ACHR", REF_M, "MRef", NPC_M, None),
     ]
     .concat();
     let cell = |id: u32, edid: &str, refs: &[u8]| {
         let rec = record(b"CELL", id, &[sub(b"EDID", z(edid))]);
         [rec, group(id.to_le_bytes(), 6, &group(id.to_le_bytes(), 9, refs))].concat()
     };
-    let cells = [cell(CELL, "TestCell", &refs), cell(CELL_FAR, "FarCell", &placed(b"ACHR", REF_FAR, "FarRef", NPC_A, None))].concat();
+    let cells = [cell(CELL, "TestCell", &refs), cell(CELL_FAR, "FarCell", &[placed(b"ACHR", REF_FAR, "FarRef", NPC_A, None), placed(b"ACHR", REF_NLLP_FAR, "NoLowLevelFarRef", NPC_NLLP, None)].concat())].concat();
     [
         tes4(),
         top(b"GLOB", &globs),
@@ -294,6 +355,20 @@ fn a_package_at_the_linked_reference_needs_one() {
 }
 
 #[test]
+fn a_follow_aimed_at_a_missing_linked_reference_is_still_chosen() {
+    // The Primm trooper's list (#6030): DefaultFollowLinkedClose, DefaultPatrolWeaponDrawn
+    // (located near the linked reference), DefaultSandboxEditorLocation512; no XLKR. The
+    // original ran the Follow; the Patrol alone would still be skipped.
+    let f = fixture();
+    assert!(f.data.issues.is_empty(), "{:?}", f.data.issues.to_json());
+    let mut g = game(&f, None);
+    let m = id(REF_M);
+    assert_eq!(g.check_package(m, id(P_FOLLOW_LINKED)), PackageCheck::Valid);
+    assert_eq!(g.check_package(m, id(P_PATROL)), PackageCheck::NoLinkedRef);
+    assert_eq!(g.evaluate_package(m), Some(id(P_FOLLOW_LINKED)));
+}
+
+#[test]
 fn with_no_valid_package_the_actor_keeps_the_one_it_runs() {
     let f = fixture();
     let mut g = game(&f, None);
@@ -312,6 +387,58 @@ fn with_no_valid_package_the_actor_keeps_the_one_it_runs() {
     set(&mut g2, G_HOUR, 23.0);
     assert_eq!(g2.evaluate_package(c), None);
     assert_eq!(g2.current_package(c), None);
+}
+
+#[test]
+fn an_out_of_schedule_package_is_not_kept_after_a_script_moved_the_actor() {
+    // #3041: a night stalker on its 23:00 raid, moved to its holding interior by the
+    // quest's day branch while the raid's condition (StalkersOn) still passes.
+    let f = fixture();
+    let actor = id(REF_I);
+    let night = id(P_NIGHT_COND);
+    let mut g = game(&f, None);
+    set(&mut g, G_SWITCH, 1.0);
+    set(&mut g, G_HOUR, 23.0);
+    assert_eq!(g.evaluate_package(actor), Some(night));
+    // The morning: out of its hours, its condition still passing, the actor keeps it.
+    set(&mut g, G_HOUR, 9.0);
+    assert_eq!(g.check_package(actor, night), PackageCheck::OutOfSchedule);
+    assert_eq!(g.evaluate_package(actor), Some(night));
+    // Moved by a script: the next choice lets it go.
+    g.extra.get_mut(&actor).unwrap().package_relocated = true;
+    assert_eq!(g.evaluate_package(actor), None);
+    assert_eq!(g.current_package(actor), None);
+    // In its hours again it is chosen as before.
+    set(&mut g, G_HOUR, 23.0);
+    assert_eq!(g.evaluate_package(actor), Some(night));
+}
+
+#[test]
+fn a_current_package_with_a_target_problem_is_kept_while_its_conditions_pass() {
+    let f = fixture();
+    let actor = id(REF_J);
+    let package = id(P_PATROL_COND);
+    for check in [PackageCheck::NoLinkedRef, PackageCheck::Unreachable] {
+        let mut g = game(&f, None);
+        set(&mut g, G_SWITCH, 1.0);
+        g.jip2.links.insert(actor, id(MARKER));
+        assert_eq!(g.evaluate_package(actor), Some(package));
+
+        if check == PackageCheck::NoLinkedRef {
+            g.jip2.links.remove(&actor);
+        } else {
+            // Seed the cooldown with a current package to exercise the keep rule.
+            // block_package clears the current package before reevaluation.
+            g.extra.get_mut(&actor).unwrap().package_blocked.insert(package, 6.0);
+        }
+        assert_eq!(g.check_package(actor, package), check);
+        assert_eq!(g.evaluate_package(actor), Some(package), "{check:?}");
+
+        set(&mut g, G_SWITCH, 0.0);
+        assert_eq!(g.check_package(actor, package), check);
+        assert_eq!(g.evaluate_package(actor), None, "{check:?}");
+        assert_eq!(g.current_package(actor), None);
+    }
 }
 
 #[test]
@@ -407,6 +534,31 @@ fn continue_if_pc_near_keeps_the_package_while_the_player_is_in_the_cell() {
     g.world.get(FormId::PLAYER_REF).unwrap().cell = Some(FormId(CELL_FAR));
     assert_eq!(g.package_held(shop), None);
     assert_eq!(g.update_package(shop), Some(id(P_DEFAULT)));
+}
+
+/// IsContinuingPackagePCNear reads 1 only while the actor wants another package and
+/// Continue If PC Near holds it with the player in its cell: not while its package is
+/// still the one it would choose, and not once the player has left (#7376).
+#[test]
+fn is_continuing_package_pc_near_reads_the_held_wish() {
+    assert!(fnv_game::functions::lookup(0x1096).is_some(), "IsContinuingPackagePCNear (0x1096, condition 150) is registered");
+    let f = fixture();
+    let mut g = game(&f, None);
+    let shop = id(REF_F);
+    assert_eq!(g.update_package(shop), Some(id(P_SHOP)));
+    // In its hours, with the player in the shop: held, but nothing else is wanted.
+    assert_eq!(g.package_held(shop), Some("continue if PC near"));
+    assert_eq!(g.update_package(shop), Some(id(P_SHOP)));
+    assert!(!g.continuing_package_pc_near(shop));
+    // Closing time: the choice wants the default package and the player holds the shop open.
+    set(&mut g, G_HOUR, 21.0);
+    assert_eq!(g.update_package(shop), Some(id(P_SHOP)));
+    assert!(g.continuing_package_pc_near(shop));
+    // The player leaves the cell: no longer held, at once.
+    g.world.get(FormId::PLAYER_REF).unwrap().cell = Some(FormId(CELL_FAR));
+    assert!(!g.continuing_package_pc_near(shop));
+    assert_eq!(g.update_package(shop), Some(id(P_DEFAULT)));
+    assert!(!g.extra[&shop].continuing_pc_near);
 }
 
 #[test]
@@ -551,9 +703,10 @@ fn reset_ai_drops_the_script_package_and_the_codes_follow_the_package() {
     assert_eq!(call(&mut g, procedure, &[]), 13.0);
 }
 
-/// A script package stays chosen until its goal is met; the next choice after that
-/// removes it and goes back to the list (owner-decision-captures.md §7, od_06: Ringo's
-/// DefaultStayAtEditorLocation read DONE, then his list package with no ResetAI).
+/// A script package stays chosen until its goal is met; the first choice once it has
+/// read DONE for `FINISHED_SCRIPT_PACKAGE_HOLD` removes it and goes back to the list
+/// (owner-decision-captures.md §7, od_06: Ringo's DefaultStayAtEditorLocation read DONE,
+/// then his list package with no ResetAI).
 #[test]
 fn a_script_package_whose_goal_was_met_is_removed_at_the_next_choice() {
     use fnv_game::functions::Ctx;
@@ -571,10 +724,50 @@ fn a_script_package_whose_goal_was_met_is_removed_at_the_next_choice() {
     assert_eq!(g.evaluate_package(a), Some(id(P_MORNING)));
     g.package_goal_met(a);
     assert_eq!((call(&mut g, package, &[]), call(&mut g, procedure, &[])), (14.0, 17.0));
-    // The next choice: back to the noon sandbox of the list.
+    // The next choice once the hold is over: back to the noon sandbox of the list.
+    g.time += fnv_game::ai::FINISHED_SCRIPT_PACKAGE_HOLD + 0.1;
     g.evaluate_package(a);
     assert!(g.extra[&a].script_package.is_none());
     assert_eq!((call(&mut g, package, &[]), call(&mut g, procedure, &[])), (36.0, 45.0));
+}
+
+/// A finished script package stays current, reading DONE, for 14.4 s: choices
+/// in that time keep it (issue #5175: Jeannie May left Boone's sniper target a couple
+/// of seconds after reaching it, before his script's 10 s check could see her there).
+/// ResetAI still takes it off at once.
+#[test]
+fn a_finished_script_package_stays_current_for_its_hold() {
+    use fnv_game::ai::FINISHED_SCRIPT_PACKAGE_HOLD;
+    use fnv_game::functions::Ctx;
+    use fnv_script::vm::{ArgValue, Value};
+    let f = fixture();
+    let mut g = game(&f, Some(10.0));
+    let a = id(REF_A);
+    let call = |g: &mut Game, op: u16, args: &[ArgValue]| -> f64 {
+        let ctx = Ctx { unit: "test".into(), opcode: op, on: Some(a), self_ref: None, action_ref: None, quest: None, inst: None, in_condition: false };
+        g.call_function(&ctx, args).num()
+    };
+    // 0.12 game hours at TimeScale 30.
+    assert!((FINISHED_SCRIPT_PACKAGE_HOLD - 0.12 * 3600.0 / 30.0).abs() < 1e-9);
+    call(&mut g, 0x1097, &[ArgValue::Value(Value::Ref(P_MORNING))]);
+    assert_eq!(g.evaluate_package(a), Some(id(P_MORNING)));
+    let start = g.time;
+    g.package_goal_met(a);
+    // Boone's 10 s count, and just before the hold ends: still the finished package.
+    for after in [0.0, 10.0, 14.3] {
+        g.time = start + after;
+        assert_eq!(g.evaluate_package(a), Some(id(P_MORNING)), "{after} s after the goal");
+        assert_eq!(g.extra[&a].script_package, Some(id(P_MORNING)));
+    }
+    g.time = start + 14.5;
+    assert_eq!(g.evaluate_package(a), Some(id(P_DEFAULT)));
+    assert!(g.extra[&a].script_package.is_none());
+    // ResetAI does not wait for the hold.
+    call(&mut g, 0x1097, &[ArgValue::Value(Value::Ref(P_MORNING))]);
+    assert_eq!(g.evaluate_package(a), Some(id(P_MORNING)));
+    g.package_goal_met(a);
+    call(&mut g, 0x11FA, &[]);
+    assert!(g.extra[&a].script_package.is_none());
 }
 
 /// The same script package added again after its goal was met, before any choice dropped
@@ -611,6 +804,35 @@ fn a_script_package_added_again_after_its_goal_begins_afresh() {
             assert_eq!(g.evaluate_package(a), Some(id(P_MORNING)));
         }
     }
+}
+
+/// A finished script package added again begins afresh as a newly given one does: its
+/// schedule duration counts again from the call. Added again while it still runs, its
+/// duration is left alone (#7046, #2424).
+#[test]
+fn a_script_package_added_again_after_its_goal_restarts_its_duration() {
+    use fnv_game::functions::Ctx;
+    use fnv_script::vm::{ArgValue, Value};
+    let f = fixture();
+    let mut g = game(&f, Some(10.0));
+    let a = id(REF_A);
+    let add = |g: &mut Game| {
+        let ctx = Ctx { unit: "test".into(), opcode: 0x1097, on: Some(a), self_ref: None, action_ref: None, quest: None, inst: None, in_condition: false };
+        g.call_function(&ctx, &[ArgValue::Value(Value::Ref(P_SCRIPT_3H))]);
+    };
+    add(&mut g);
+    // Still running: the duration counts from the first call.
+    set(&mut g, G_DAYS_PASSED, 5.02);
+    add(&mut g);
+    let until = g.extra[&a].package_ends;
+    assert!(until.is_some_and(|(p, t)| p == id(P_SCRIPT_3H) && (t - (5.0 + 3.0 / 24.0)).abs() < 1e-4), "{until:?}");
+    // Done, then added again an hour on: it starts over.
+    set(&mut g, G_DAYS_PASSED, 5.04);
+    g.package_goal_met(a);
+    add(&mut g);
+    assert!(!g.extra[&a].package_goal_met);
+    let until = g.extra[&a].package_ends;
+    assert!(until.is_some_and(|(p, t)| p == id(P_SCRIPT_3H) && (t - (5.04 + 3.0 / 24.0)).abs() < 1e-4), "{until:?}");
 }
 
 /// A package type with no done state (Sandbox, Sleep, Eat, Guard, Wander, Follow,
@@ -848,4 +1070,581 @@ fn the_runners_package_done_marks_the_current_packages_goal_met() {
     assert_eq!(by("travelling"), 0.0);
     assert_eq!(by("another package done"), 0.0);
     assert_eq!(by("arrived"), 17.0);
+}
+
+fn scda_unit(kind: u16, scda: &[u8], refs: &[u32]) -> Vec<Subrecord> {
+    let mut schr = vec![0u8; 4];
+    schr.extend((refs.len() as u32).to_le_bytes());
+    schr.extend((scda.len() as u32).to_le_bytes());
+    schr.extend(0u32.to_le_bytes());
+    schr.extend(kind.to_le_bytes());
+    schr.extend(1u16.to_le_bytes());
+    let mut out = vec![sub(b"SCHR", schr)];
+    if !scda.is_empty() {
+        out.push(sub(b"SCDA", scda.to_vec()));
+    }
+    for r in refs {
+        out.push(sub(b"SCRO", r.to_le_bytes().to_vec()));
+    }
+    out
+}
+
+fn bc_st(op: u16, body: &[u8]) -> Vec<u8> {
+    [op.to_le_bytes().to_vec(), (body.len() as u16).to_le_bytes().to_vec(), body.to_vec()].concat()
+}
+
+fn bc_set_global(ref_idx: u16, expr_ascii: &[u8]) -> Vec<u8> {
+    let mut target = vec![b'G'];
+    target.extend(ref_idx.to_le_bytes());
+    let mut body = target;
+    body.extend((expr_ascii.len() as u16).to_le_bytes());
+    body.extend(expr_ascii);
+    bc_st(0x15, &body)
+}
+
+fn bc_inc_global(ref_idx: u16) -> Vec<u8> {
+    // Compiled FNV expressions are space-prefixed postfix (RPN): ` G<idx> 1 +`.
+    let mut expr = vec![b' ', b'G'];
+    expr.extend(ref_idx.to_le_bytes());
+    expr.extend(b" 1 +");
+    bc_set_global(ref_idx, &expr)
+}
+
+fn bc_evp() -> Vec<u8> {
+    // EvaluatePackage (0x105E), 0 arguments.
+    bc_st(0x105E, &0u16.to_le_bytes())
+}
+
+fn pack_with_scripts(
+    p: &Pack,
+    begin: Option<(&[u8], &[u32])>,
+    change: Option<(&[u8], &[u32])>,
+) -> Vec<u8> {
+    let mut subs = vec![
+        sub(b"EDID", z(p.edid)),
+        sub(b"PKDT", [&p.flags.to_le_bytes()[..], &[p.ty, 0], &[0; 6]].concat()),
+        sub(b"PLDT", [p.location.0.to_le_bytes(), p.location.1.to_le_bytes(), 0i32.to_le_bytes()].concat()),
+        sub(b"PSDT", [&[0xFF, p.dow as u8, 0, p.hour as u8][..], &p.duration.to_le_bytes()].concat()),
+    ];
+    if let Some(g) = p.global {
+        let mut d = vec![0u8, 0, 0, 0];
+        d.extend(1.0f32.to_le_bytes());
+        d.extend(GET_GLOBAL_VALUE.to_le_bytes());
+        d.extend([0, 0]);
+        d.extend(g.to_le_bytes());
+        d.extend([0u8; 12]);
+        subs.push(sub(b"CTDA", d));
+    }
+    if let Some((scda, refs)) = begin {
+        subs.push(sub(b"POBA", vec![]));
+        subs.extend(scda_unit(0, scda, refs));
+    }
+    if let Some((scda, refs)) = change {
+        subs.push(sub(b"POCA", vec![]));
+        subs.extend(scda_unit(0, scda, refs));
+    }
+    record(b"PACK", p.id, &subs)
+}
+
+fn reentrancy_fixture(bytes: &[u8]) -> Fixture {
+    let plugins = vec![Plugin::parse(bytes, "Reentrancy.esm".into()).unwrap()];
+    let lo = LoadOrder::new(&plugins).unwrap();
+    let schema = Schema::load_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../../schemas/fnv")).unwrap();
+    let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schemas/script/functions.json");
+    let j: Json = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+    let forms = FormStore::build(&lo, &schema);
+    let refs = RefTable::build(&lo, &schema);
+    let data = GameData::build(&lo, &schema, FunctionTable::load(&p).unwrap(), &j, &refs);
+    Fixture { data, forms, refs }
+}
+
+fn run_reentrancy_plugin(
+    packs: Vec<Vec<u8>>,
+    npc_script: Option<(u32, Vec<u8>)>,
+    npc_packages: &[u32],
+    globals: &[(u32, &str, f32)],
+) -> (Fixture, u32) {
+    const NPC_ID: u32 = 0x940;
+    const REF_ID: u32 = 0x950;
+    const CELL_ID: u32 = 0x960;
+    let mut scpt_records = Vec::new();
+    let mut npc_subs = vec![sub(b"EDID", z("ReentrancyNpc"))];
+    if let Some((sid, scda)) = npc_script {
+        scpt_records.extend(record(b"SCPT", sid, &{
+            let mut s = vec![sub(b"EDID", z("ReentrancyNpcScript"))];
+            let g_refs: Vec<u32> = globals.iter().map(|(id, _, _)| *id).collect();
+            s.extend(scda_unit(0, &scda, &g_refs));
+            s
+        }));
+        npc_subs.push(sub(b"SCRI", sid.to_le_bytes().to_vec()));
+    }
+    npc_subs.extend(npc_packages.iter().map(|p| sub(b"PKID", p.to_le_bytes().to_vec())));
+    let mut bytes = tes4();
+    bytes.extend(top(b"GLOB", &globals.iter().flat_map(|(id, ed, v)| glob(*id, ed, *v)).collect::<Vec<_>>()));
+    if !scpt_records.is_empty() {
+        bytes.extend(top(b"SCPT", &scpt_records));
+    }
+    bytes.extend(top(b"PACK", &packs.concat()));
+    bytes.extend(top(b"NPC_", &record(b"NPC_", NPC_ID, &npc_subs)));
+    let cell = record(b"CELL", CELL_ID, &[sub(b"EDID", z("TestCell"))]);
+    let achr = placed(b"ACHR", REF_ID, "ReentrancyRef", NPC_ID, None);
+    let cell_body = [cell, group(CELL_ID.to_le_bytes(), 6, &group(CELL_ID.to_le_bytes(), 9, &achr))].concat();
+    bytes.extend(top(b"CELL", &group(0i32.to_le_bytes(), 2, &group(0i32.to_le_bytes(), 3, &cell_body))));
+    (reentrancy_fixture(&bytes), REF_ID)
+}
+
+/// Regression: when a package's Change result script calls EvaluatePackage (`evp`),
+/// `set_package` must keep `current_package` at the newly chosen package so the inner
+/// `set_package` does not re-enter the outgoing package's Change script recursively
+/// until `MAX_DEPTH` (`nesting deeper than 256`).
+#[test]
+fn package_change_script_calling_evaluate_package_does_not_recurse() {
+    const G_FIRST: u32 = 0x901;
+    const G_CHANGE: u32 = 0x902;
+    const G_BEGIN: u32 = 0x903;
+    const P_FIRST: u32 = 0x910;
+    const P_SECOND: u32 = 0x911;
+
+    let change_scda = [bc_inc_global(1), bc_evp()].concat();
+    let begin_scda = bc_inc_global(1);
+    let p_first = Pack { id: P_FIRST, edid: "FirstPack", flags: 0, ty: 0, location: (0, 0), hour: -1, duration: 0, dow: -1, global: Some(G_FIRST) };
+    let p_second = Pack { id: P_SECOND, edid: "SecondPack", flags: 0, ty: 0, location: (0, 0), hour: -1, duration: 0, dow: -1, global: None };
+
+    let (f, ref_id) = run_reentrancy_plugin(
+        vec![
+            pack_with_scripts(&p_first, None, Some((&change_scda, &[G_CHANGE]))),
+            pack_with_scripts(&p_second, Some((&begin_scda, &[G_BEGIN])), None),
+        ],
+        None,
+        &[P_FIRST, P_SECOND],
+        &[(G_FIRST, "GFirst", 1.0), (G_CHANGE, "GChange", 0.0), (G_BEGIN, "GBegin", 0.0)],
+    );
+    let world = World::new(&f.forms, &f.refs, SimConfig::default());
+    let mut g = Game::new(&f.data, world, GameConfig { strict: true, package_interval: Some(10.0), ..Default::default() });
+    let actor = FormId(ref_id);
+
+    assert_eq!(g.evaluate_package(actor), Some(FormId(P_FIRST)));
+    set(&mut g, G_FIRST, 0.0);
+    assert_eq!(g.evaluate_package(actor), Some(FormId(P_SECOND)));
+
+    let errors: Vec<_> = g.events.iter().filter(|e| matches!(e.kind, EventKind::ScriptError { .. })).collect();
+    assert!(errors.is_empty(), "unexpected script errors: {errors:?}");
+    assert_eq!(g.world.global(FormId(G_CHANGE)), Ok(1.0), "outgoing Change script runs once");
+    assert_eq!(g.world.global(FormId(G_BEGIN)), Ok(1.0), "incoming Begin script runs once");
+    assert_eq!(g.extra[&actor].current_package, Some(FormId(P_SECOND)));
+}
+
+/// Regression: an actor script's `OnPackageChange` block calling `EvaluatePackage`
+/// must also not re-enter the outgoing package's change event.
+#[test]
+fn on_package_change_block_calling_evaluate_package_does_not_recurse() {
+    const G_FIRST: u32 = 0x901;
+    const G_CHANGE: u32 = 0x902;
+    const P_FIRST: u32 = 0x910;
+    const P_SECOND: u32 = 0x911;
+    const NPC_SCRIPT: u32 = 0x920;
+
+    let body = [bc_inc_global(2), bc_evp()].concat();
+    let end = bc_st(0x11, &[]);
+    let mut block_hdr = fnv_game::game::event::ON_PACKAGE_CHANGE.to_le_bytes().to_vec();
+    block_hdr.extend(((body.len() + end.len()) as u32).to_le_bytes());
+    let mut scda = bc_st(0x1D, &[]);
+    scda.extend(bc_st(0x10, &block_hdr));
+    scda.extend(body);
+    scda.extend(end);
+
+    let p_first = Pack { id: P_FIRST, edid: "FirstPack", flags: 0, ty: 0, location: (0, 0), hour: -1, duration: 0, dow: -1, global: Some(G_FIRST) };
+    let p_second = Pack { id: P_SECOND, edid: "SecondPack", flags: 0, ty: 0, location: (0, 0), hour: -1, duration: 0, dow: -1, global: None };
+
+    let (f, ref_id) = run_reentrancy_plugin(
+        vec![pack(&p_first), pack(&p_second)],
+        Some((NPC_SCRIPT, scda)),
+        &[P_FIRST, P_SECOND],
+        &[(G_FIRST, "GFirst", 1.0), (G_CHANGE, "GChange", 0.0)],
+    );
+    let world = World::new(&f.forms, &f.refs, SimConfig::default());
+    let mut g = Game::new(&f.data, world, GameConfig { strict: true, package_interval: Some(10.0), ..Default::default() });
+    let actor = FormId(ref_id);
+
+    assert_eq!(g.evaluate_package(actor), Some(FormId(P_FIRST)));
+    set(&mut g, G_FIRST, 0.0);
+    assert_eq!(g.evaluate_package(actor), Some(FormId(P_SECOND)));
+
+    let errors: Vec<_> = g.events.iter().filter(|e| matches!(e.kind, EventKind::ScriptError { .. })).collect();
+    assert!(errors.is_empty(), "unexpected script errors: {errors:?}");
+    assert_eq!(g.world.global(FormId(G_CHANGE)), Ok(1.0), "OnPackageChange runs once");
+    assert_eq!(g.extra[&actor].current_package, Some(FormId(P_SECOND)));
+}
+
+/// When an outgoing package's Change script flips conditions and calls `EvaluatePackage`
+/// to select a third package `P_THIRD`, the superseded `P_SECOND`'s Begin script must not
+/// run afterwards and `current_package` stays at `P_THIRD`.
+#[test]
+fn package_change_script_switching_to_third_package_skips_superseded_begin() {
+    const G_FIRST: u32 = 0x901;
+    const G_THIRD: u32 = 0x902;
+    const G_CHANGE: u32 = 0x903;
+    const G_SECOND_BEGIN: u32 = 0x904;
+    const G_THIRD_BEGIN: u32 = 0x905;
+    const P_THIRD: u32 = 0x910;
+    const P_FIRST: u32 = 0x911;
+    const P_SECOND: u32 = 0x912;
+
+    // P_FIRST Change script: G_THIRD = 1; G_CHANGE = G_CHANGE + 1; EvaluatePackage
+    let change_scda = [bc_set_global(1, b" 1"), bc_inc_global(2), bc_evp()].concat();
+    let second_begin = bc_inc_global(1);
+    let third_begin = bc_inc_global(1);
+
+    let p_third = Pack { id: P_THIRD, edid: "ThirdPack", flags: 0, ty: 0, location: (0, 0), hour: -1, duration: 0, dow: -1, global: Some(G_THIRD) };
+    let p_first = Pack { id: P_FIRST, edid: "FirstPack", flags: 0, ty: 0, location: (0, 0), hour: -1, duration: 0, dow: -1, global: Some(G_FIRST) };
+    let p_second = Pack { id: P_SECOND, edid: "SecondPack", flags: 0, ty: 0, location: (0, 0), hour: -1, duration: 0, dow: -1, global: None };
+
+    let (f, ref_id) = run_reentrancy_plugin(
+        vec![
+            pack_with_scripts(&p_third, Some((&third_begin, &[G_THIRD_BEGIN])), None),
+            pack_with_scripts(&p_first, None, Some((&change_scda, &[G_THIRD, G_CHANGE]))),
+            pack_with_scripts(&p_second, Some((&second_begin, &[G_SECOND_BEGIN])), None),
+        ],
+        None,
+        &[P_THIRD, P_FIRST, P_SECOND],
+        &[
+            (G_FIRST, "GFirst", 1.0),
+            (G_THIRD, "GThird", 0.0),
+            (G_CHANGE, "GChange", 0.0),
+            (G_SECOND_BEGIN, "GSecondBegin", 0.0),
+            (G_THIRD_BEGIN, "GThirdBegin", 0.0),
+        ],
+    );
+    let world = World::new(&f.forms, &f.refs, SimConfig::default());
+    let mut g = Game::new(&f.data, world, GameConfig { strict: true, package_interval: Some(10.0), ..Default::default() });
+    let actor = FormId(ref_id);
+
+    assert_eq!(g.evaluate_package(actor), Some(FormId(P_FIRST)));
+    set(&mut g, G_FIRST, 0.0);
+    // Outer evaluate_package chose P_SECOND, whose transition ran P_FIRST's Change script,
+    // which flipped G_THIRD and evaluated into P_THIRD.
+    assert_eq!(g.evaluate_package(actor), Some(FormId(P_THIRD)));
+
+    let errors: Vec<_> = g.events.iter().filter(|e| matches!(e.kind, EventKind::ScriptError { .. })).collect();
+    assert!(errors.is_empty(), "unexpected script errors: {errors:?}");
+    assert_eq!(g.world.global(FormId(G_CHANGE)), Ok(1.0), "P_FIRST Change runs once");
+    assert_eq!(g.world.global(FormId(G_THIRD_BEGIN)), Ok(1.0), "P_THIRD Begin runs once");
+    assert_eq!(g.world.global(FormId(G_SECOND_BEGIN)), Ok(0.0), "superseded P_SECOND Begin does not run");
+    assert_eq!(g.extra[&actor].current_package, Some(FormId(P_THIRD)));
+}
+
+/// A timed list package that ends with nothing else valid (Once Per Day keeps it from
+/// being chosen again) goes on as one the actor never left: no change script, no begin
+/// script, no change traced. Chosen again (no Once Per Day), it starts afresh: its begin
+/// script runs and its schedule duration counts again (#7046).
+#[test]
+fn a_timed_package_kept_for_want_of_another_does_not_change_but_one_chosen_again_restarts() {
+    const G_CHANGE: u32 = 0x902;
+    const G_BEGIN: u32 = 0x903;
+    const G_DAYS: u32 = 0x925;
+    const P_TIMED: u32 = 0x910;
+
+    let change_scda = bc_inc_global(1);
+    let begin_scda = bc_inc_global(1);
+    for once_per_day in [true, false] {
+        let pack_flags = if once_per_day { flags::ONCE_PER_DAY } else { 0 };
+        let p_timed = Pack { id: P_TIMED, edid: "TimedFind1h", flags: pack_flags, ty: 0, location: (0, 0), hour: -1, duration: 1, dow: -1, global: None };
+        let (f, ref_id) = run_reentrancy_plugin(
+            vec![pack_with_scripts(&p_timed, Some((&begin_scda, &[G_BEGIN])), Some((&change_scda, &[G_CHANGE])))],
+            None,
+            &[P_TIMED],
+            &[
+                (G_CHANGE, "GChange", 0.0),
+                (G_BEGIN, "GBegin", 0.0),
+                (0x921, "GameYear", 2281.0),
+                (0x922, "GameMonth", 9.0),
+                (0x923, "GameDay", 19.0),
+                (0x924, "GameHour", 12.0),
+                (G_DAYS, "GameDaysPassed", 5.0),
+                (0x926, "TimeScale", 30.0),
+            ],
+        );
+        let world = World::new(&f.forms, &f.refs, SimConfig::default());
+        let mut g = Game::new(&f.data, world, GameConfig { strict: true, package_interval: Some(10.0), ..Default::default() });
+        let actor = FormId(ref_id);
+
+        assert_eq!(g.evaluate_package(actor), Some(FormId(P_TIMED)));
+        assert_eq!(g.world.global(FormId(G_BEGIN)), Ok(1.0));
+        // Done, and past its hour: it ends.
+        g.package_goal_met(actor);
+        set(&mut g, G_DAYS, 5.05);
+        let from = g.events.len();
+        g.end_timed_packages();
+
+        let errors: Vec<_> = g.events.iter().filter(|e| matches!(e.kind, EventKind::ScriptError { .. })).collect();
+        assert!(errors.is_empty(), "unexpected script errors: {errors:?}");
+        assert_eq!(g.extra[&actor].current_package, Some(FormId(P_TIMED)), "once per day: {once_per_day}");
+        if once_per_day {
+            assert_eq!(g.world.global(FormId(G_CHANGE)), Ok(0.0), "kept: no change script");
+            assert_eq!(g.world.global(FormId(G_BEGIN)), Ok(1.0), "kept: no begin script");
+            assert!(!g.events[from..].iter().any(|e| matches!(e.kind, EventKind::PackageChosen { .. })), "kept: no change traced");
+            assert!(!g.extra[&actor].package_goal_met, "kept: it goes on");
+        } else {
+            assert_eq!(g.world.global(FormId(G_BEGIN)), Ok(2.0), "chosen again: begins afresh");
+            let until = g.extra[&actor].package_ends;
+            assert!(until.is_some_and(|(p, t)| p == FormId(P_TIMED) && (t - (5.05 + 1.0 / 24.0)).abs() < 1e-4), "{until:?}");
+        }
+    }
+}
+
+const G_RESTART_BEGIN: u32 = 0x903;
+const P_RESTART_LIST: u32 = 0x910;
+const P_RESTART_SCRIPT: u32 = 0x911;
+
+/// Two Find packages whose begin scripts count in `G_RESTART_BEGIN`; the actor's list is
+/// `list`.
+fn restart_plugin(list: &[u32]) -> (Fixture, u32) {
+    let begin_scda = bc_inc_global(1);
+    let p_list = Pack { id: P_RESTART_LIST, edid: "RestartList", flags: 0, ty: 0, location: (0, 0), hour: -1, duration: 0, dow: -1, global: None };
+    let p_script = Pack { id: P_RESTART_SCRIPT, edid: "RestartScript", flags: 0, ty: 0, location: (0, 0), hour: -1, duration: 0, dow: -1, global: None };
+    run_reentrancy_plugin(
+        vec![
+            pack_with_scripts(&p_list, Some((&begin_scda, &[G_RESTART_BEGIN])), None),
+            pack_with_scripts(&p_script, Some((&begin_scda, &[G_RESTART_BEGIN])), None),
+        ],
+        None,
+        list,
+        &[(G_RESTART_BEGIN, "GBegin", 0.0)],
+    )
+}
+
+fn reset_ai_on(g: &mut Game, actor: FormId) {
+    use fnv_game::functions::Ctx;
+    let ctx = Ctx { unit: "test".into(), opcode: 0x11FA, on: Some(actor), self_ref: None, action_ref: None, quest: None, inst: None, in_condition: false };
+    g.call_function(&ctx, &[]);
+}
+
+/// ResetAI that chooses a finished package again restarts it as a finished script package
+/// added again does: its begin script runs again. A package still running when ResetAI
+/// chooses it again is only taken up afresh by the AI: no second begin script (#7046).
+#[test]
+fn reset_ai_restarts_a_finished_package_chosen_again_but_not_a_running_one() {
+    let (f, ref_id) = restart_plugin(&[P_RESTART_LIST]);
+    let world = World::new(&f.forms, &f.refs, SimConfig::default());
+    let mut g = Game::new(&f.data, world, GameConfig { strict: true, package_interval: Some(10.0), ..Default::default() });
+    let actor = FormId(ref_id);
+
+    assert_eq!(g.evaluate_package(actor), Some(FormId(P_RESTART_LIST)));
+    assert_eq!(g.world.global(FormId(G_RESTART_BEGIN)), Ok(1.0));
+    // Still running: chosen again, taken up afresh by the AI only.
+    reset_ai_on(&mut g, actor);
+    assert_eq!(g.extra[&actor].current_package, Some(FormId(P_RESTART_LIST)));
+    assert_eq!(g.world.global(FormId(G_RESTART_BEGIN)), Ok(1.0), "running: no second begin script");
+    assert!(g.take_ai_reset(actor));
+    // Finished: chosen again after ResetAI, it begins afresh.
+    g.package_goal_met(actor);
+    reset_ai_on(&mut g, actor);
+    assert_eq!(g.extra[&actor].current_package, Some(FormId(P_RESTART_LIST)));
+    assert!(!g.extra[&actor].package_goal_met);
+    assert_eq!(g.world.global(FormId(G_RESTART_BEGIN)), Ok(2.0), "finished: begins afresh");
+
+    let errors: Vec<_> = g.events.iter().filter(|e| matches!(e.kind, EventKind::ScriptError { .. })).collect();
+    assert!(errors.is_empty(), "unexpected script errors: {errors:?}");
+}
+
+/// Co-op: a finished script package added again while a conversation holds its speaker
+/// begins afresh once the conversation closes, as it does at once outside one (#7046).
+#[test]
+fn a_finished_script_package_added_again_in_a_co_op_conversation_restarts_once_it_closes() {
+    use fnv_game::functions::Ctx;
+    use fnv_script::vm::{ArgValue, Value};
+    let (f, ref_id) = restart_plugin(&[]);
+    let world = World::new(&f.forms, &f.refs, SimConfig::default());
+    let mut g = Game::new(&f.data, world, GameConfig { strict: true, package_interval: Some(10.0), ..Default::default() });
+    let actor = FormId(ref_id);
+    let add = |g: &mut Game| {
+        let ctx = Ctx { unit: "test".into(), opcode: 0x1097, on: Some(actor), self_ref: None, action_ref: None, quest: None, inst: None, in_condition: false };
+        g.call_function(&ctx, &[ArgValue::Value(Value::Ref(P_RESTART_SCRIPT))]);
+    };
+
+    add(&mut g);
+    assert_eq!(g.world.global(FormId(G_RESTART_BEGIN)), Ok(1.0));
+    g.package_goal_met(actor);
+    g.coop_game = true;
+    g.coop_talking.insert(actor);
+    add(&mut g);
+    assert_eq!(g.world.global(FormId(G_RESTART_BEGIN)), Ok(1.0), "held while the conversation runs");
+    g.coop_talking.clear();
+    g.frames(2);
+    assert_eq!(g.extra[&actor].current_package, Some(FormId(P_RESTART_SCRIPT)));
+    assert!(!g.extra[&actor].package_goal_met);
+    assert_eq!(g.world.global(FormId(G_RESTART_BEGIN)), Ok(2.0), "begun afresh once it closed");
+}
+
+/// An errand the AI finished as invalid (its end script ran) and chosen again begins afresh,
+/// its begin script too; with ResetAI between, it begins afresh once, not twice (#7046).
+#[test]
+fn an_invalidated_errand_chosen_again_begins_afresh_once() {
+    let (f, ref_id) = restart_plugin(&[P_RESTART_LIST]);
+    let world = World::new(&f.forms, &f.refs, SimConfig::default());
+    let mut g = Game::new(&f.data, world, GameConfig { strict: true, package_interval: Some(10.0), ..Default::default() });
+    let actor = FormId(ref_id);
+    let package = FormId(P_RESTART_LIST);
+
+    assert_eq!(g.evaluate_package(actor), Some(package));
+    g.finish_invalidated_package(actor, package);
+    assert!(g.extra[&actor].package_goal_met);
+    assert_eq!(g.evaluate_package(actor), Some(package));
+    assert!(!g.extra[&actor].package_goal_met);
+    assert!(g.take_ai_reset(actor));
+    assert_eq!(g.world.global(FormId(G_RESTART_BEGIN)), Ok(2.0), "chosen again: begins afresh");
+    g.finish_invalidated_package(actor, package);
+    reset_ai_on(&mut g, actor);
+    assert_eq!(g.extra[&actor].current_package, Some(package));
+    assert_eq!(g.world.global(FormId(G_RESTART_BEGIN)), Ok(3.0), "after ResetAI: once, not twice");
+}
+
+/// Issue #3041: a package that is BOTH outside its schedule and failing its own
+/// conditions must not be kept when no other package in the list applies (`check_package`
+/// returns `OutOfSchedule` before testing conditions, so `select_package` tests the
+/// package's own conditions directly). While its conditions still pass outside its
+/// schedule it is still kept.
+#[test]
+fn an_out_of_schedule_package_whose_conditions_fail_is_not_kept() {
+    let f = fixture();
+    let mut g = game(&f, None);
+    let actor = id(REF_I);
+    set(&mut g, G_HOUR, 23.0);
+    set(&mut g, G_SWITCH, 1.0);
+    assert_eq!(g.evaluate_package(actor), Some(id(P_NIGHT_COND)));
+    // Out of schedule (08:00), conditions still passing: kept.
+    set(&mut g, G_HOUR, 8.0);
+    assert_eq!(g.check_package(actor, id(P_NIGHT_COND)), PackageCheck::OutOfSchedule);
+    assert_eq!(g.evaluate_package(actor), Some(id(P_NIGHT_COND)));
+    // Out of schedule (08:00) AND conditions now failing: dropped, not kept.
+    set(&mut g, G_SWITCH, 0.0);
+    assert_eq!(g.check_package(actor, id(P_NIGHT_COND)), PackageCheck::OutOfSchedule);
+    assert_eq!(g.evaluate_package(actor), None);
+    assert_eq!(g.extra[&actor].current_package, None);
+}
+
+/// Issue #3041: a script relocating an actor (`MoveTo` / `MoveToMarkerWithFade`) releases
+/// the Must Complete / Must Reach Location hold on its pre-relocation package so the next
+/// periodic choice can drop it once its conditions fail, while keeping it unchanged if it
+/// is still valid at the new spot.
+#[test]
+fn script_relocation_releases_must_complete_hold_without_dropping_a_still_valid_package() {
+    let f = fixture();
+    let mut g = game(&f, None);
+    let e = id(REF_E);
+    set(&mut g, G_SWITCH, 1.0);
+    assert_eq!(g.update_package(e), Some(id(P_MUST)));
+    assert_eq!(g.package_held(e), Some("must complete"));
+    // Script moves the actor while the package is still valid: hold is cleared, but the
+    // choice re-picks the same package unchanged.
+    fnv_game::functions::console::call_words(&mut g, Some(e), "moveto", &[format!("{MARKER:08X}")], "test").unwrap();
+    assert_eq!(g.package_held(e), None);
+    assert_eq!(g.update_package(e), Some(id(P_MUST)));
+    // Once its conditions also fail, the next periodic choice drops it to the fallback.
+    set(&mut g, G_SWITCH, 0.0);
+    assert_eq!(g.update_package(e), Some(id(P_DEFAULT)));
+}
+
+/// Must Reach Location on a type with no done state (Guard here) ends at arrival, though
+/// the goal is never met: TrudyRef's gunfight Guard package (Must Reach Location) held her
+/// at her post after VMS16 stage 100 cleared its condition variable (issue #6045). Must
+/// Complete on the same type still holds (#2012).
+#[test]
+fn must_reach_location_on_a_type_with_no_done_state_ends_at_arrival() {
+    let f = fixture();
+    let mut g = game(&f, None);
+    let k = id(REF_K);
+    set(&mut g, G_SWITCH, 1.0);
+    assert_eq!(g.update_package(k), Some(id(P_GUARD_REACH)));
+    // On the way: its condition fails, but it is held until the actor gets there.
+    set(&mut g, G_SWITCH, 0.0);
+    assert_eq!(g.package_held(k), Some("must reach location"));
+    assert_eq!(g.update_package(k), Some(id(P_GUARD_REACH)));
+    // There: no goal met, no end, but no longer held; the next choice moves on.
+    g.package_goal_met(k);
+    assert!(!g.extra[&k].package_goal_met);
+    assert_eq!(g.package_held(k), None);
+    assert_eq!(g.update_package(k), Some(id(P_DEFAULT)));
+    // Chosen again: held again until it is reached again.
+    set(&mut g, G_SWITCH, 1.0);
+    assert_eq!(g.update_package(k), Some(id(P_GUARD_REACH)));
+    set(&mut g, G_SWITCH, 0.0);
+    assert_eq!(g.package_held(k), Some("must reach location"));
+
+    // Must Complete and Must Reach Location on a Guard package: arriving changes nothing.
+    let l = id(REF_L);
+    set(&mut g, G_SWITCH, 1.0);
+    assert_eq!(g.update_package(l), Some(id(P_GUARD_MUST)));
+    set(&mut g, G_SWITCH, 0.0);
+    g.package_goal_met(l);
+    assert_eq!(g.package_held(l), Some("must complete"));
+    assert_eq!(g.update_package(l), Some(id(P_GUARD_MUST)));
+}
+
+/// A Dialogue package whose conversation is over (`Game::let_go_talked_package`, #6807)
+/// is not chosen again while its conditions pass; once they fail the mark goes, and the
+/// package may be chosen afresh when they pass again.
+#[test]
+fn a_talked_package_is_left_out_until_its_conditions_fail() {
+    let f = fixture();
+    let actor = id(REF_J);
+    let package = id(P_PATROL_COND);
+    let mut g = game(&f, None);
+    set(&mut g, G_SWITCH, 1.0);
+    g.jip2.links.insert(actor, id(MARKER));
+    assert_eq!(g.check_package(actor, package), PackageCheck::Valid);
+    g.extra.entry(actor).or_default().talked_package = Some(package);
+    assert_eq!(g.check_package(actor, package), PackageCheck::Talked);
+    set(&mut g, G_SWITCH, 0.0);
+    assert_eq!(g.check_package(actor, package), PackageCheck::ConditionsFail);
+    assert_eq!(g.extra[&actor].talked_package, None);
+    set(&mut g, G_SWITCH, 1.0);
+    assert_eq!(g.check_package(actor, package), PackageCheck::Valid);
+}
+
+/// An unloaded actor flagged No Low Level Processing (`ACBS` bit 9) neither chooses a
+/// package when asked nor in the periodic choice; an unflagged one does, and so does a
+/// flagged one in a loaded cell (#7417; docs/spec-notes/packages.md §3, "No Low Level
+/// Processing and package choice").
+#[test]
+fn an_unloaded_actor_with_no_low_level_processing_runs_no_package() {
+    use fnv_game::functions::Ctx;
+    use fnv_script::vm::{ArgValue, Value};
+    let f = fixture();
+    assert!(f.data.issues.is_empty(), "{:?}", f.data.issues.to_json());
+    let mut g = game(&f, Some(10.0));
+    let (here, far, plain_far) = (id(REF_NLLP_HERE), id(REF_NLLP_FAR), id(REF_FAR));
+    assert!(g.no_low_level_processing(here) && g.no_low_level_processing(far));
+    assert!(!g.no_low_level_processing(plain_far));
+    assert!(g.unloaded_without_low_level(far));
+    assert!(!g.unloaded_without_low_level(here) && !g.unloaded_without_low_level(plain_far));
+    // Asked from a script, the flagged far actor reads 0 for its schedule and its
+    // default package and for GetCurrentAIPackage, and chooses none.
+    set(&mut g, G_HOUR, 9.0);
+    let call = |g: &mut Game, on: FormId, op: u16, args: &[ArgValue]| -> f64 {
+        let ctx = Ctx { unit: "test".into(), opcode: op, on: Some(on), self_ref: None, action_ref: None, quest: None, inst: None, in_condition: false };
+        g.call_function(&ctx, args).num()
+    };
+    let (is_current, ai_package) = (0x10A1, 0x106E);
+    let pk = |p: u32| [ArgValue::Value(Value::Ref(p))];
+    assert_eq!(call(&mut g, far, is_current, &pk(P_MORNING)), 0.0);
+    assert_eq!(call(&mut g, far, is_current, &pk(P_DEFAULT)), 0.0);
+    assert_eq!(call(&mut g, far, ai_package, &[]), 0.0);
+    assert!(g.extra.get(&far).is_none_or(|e| e.current_package.is_none()));
+    // The unflagged far actor chooses when asked, as before.
+    assert_eq!(call(&mut g, plain_far, is_current, &pk(P_MORNING)), 1.0);
+    // The periodic choice: the flagged actor in the loaded cell chooses, the far
+    // flagged one does not; the unflagged far actor goes on choosing.
+    g.frames(60 * 11);
+    assert_eq!(g.extra.get(&here).and_then(|e| e.current_package), Some(id(P_MORNING)));
+    assert!(g.extra.get(&far).is_none_or(|e| e.current_package.is_none()));
+    assert_eq!(g.extra[&plain_far].current_package, Some(id(P_MORNING)));
+    // A flagged far actor given a package (EvaluatePackage) is still left out of the
+    // periodic choice while unloaded: its schedule moves on without it.
+    assert_eq!(g.evaluate_package(far), Some(id(P_MORNING)));
+    set(&mut g, G_HOUR, 13.0);
+    g.frames(60 * 11);
+    assert_eq!(g.extra[&far].current_package, Some(id(P_MORNING)));
+    assert_eq!(g.extra[&plain_far].current_package, Some(id(P_DEFAULT)));
+    assert_eq!(g.extra[&here].current_package, Some(id(P_DEFAULT)));
 }

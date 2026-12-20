@@ -21,7 +21,9 @@
 //!   ([`crate::sky::BODY_LAYER`]) and [`STUDIO_LAYER`]: a closed backdrop round the
 //!   player, a floor and a paler pool under the feet, plain unlit colours of the
 //!   interface's dark tones, fog left out. The player is not moved; the camera's layers are
-//!   put back when the creator closes.
+//!   put back when the creator closes, on the current seamless doors place's slot
+//!   (`place_layers::follow` re-slots them in the same frame, so a slot change while the
+//!   studio stood is not undone) [design, #5771].
 //!
 //! Log lines start `creator view:`.
 
@@ -59,7 +61,8 @@ enum StudioPart {
     Pool,
 }
 
-/// While the studio stands: the camera's layers from before it, put back after.
+/// While the studio stands: the camera's layers from before it, put back after (and
+/// re-slotted by `place_layers::follow`).
 #[derive(Resource, Default)]
 struct Studio(Option<RenderLayers>);
 
@@ -88,7 +91,10 @@ struct LightScale(f32);
 
 impl Plugin for CreatorViewPlugin {
     fn build(&self, app: &mut App) {
-        app.insert_resource(LightScale(self.light_scale)).init_resource::<Hidden>().init_resource::<Studio>().add_systems(PostUpdate, (lights, clear_view, studio).before(TransformSystems::Propagate));
+        app.insert_resource(LightScale(self.light_scale))
+            .init_resource::<Hidden>()
+            .init_resource::<Studio>()
+            .add_systems(PostUpdate, (lights, clear_view, studio.before(crate::place_layers::follow)).before(TransformSystems::Propagate));
     }
 }
 

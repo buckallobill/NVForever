@@ -1,5 +1,12 @@
 # Spec note: the companion wheel and the companion behaviour it sets
 
+**The words** (`fnv_game::companion_wheel::Command::label`): the original's where its
+screen was seen showing them [observed: docs/spec-notes/screen-strings-observed.md, #5566]: Be Aggressive, Use Stimpak, Wait
+Here, Talk To, Back Up, Keep Distance, Open Inventory and Use Melee; the lines under the
+wheel "HP <now>/<full>" and "Stimpak <n>" for Use Stimpak, "Wg <carried>/<capacity>" for
+Open Inventory. The other states (Be Passive, Follow, Stay Close, Use Ranged) are
+NVForever's words by analogy until seen [design].
+
 Tags as in `nif.md`: `[documented]` cites a page or file, `[observed]` says what was looked
 at, `[hypothesis]` is a reading nothing has confirmed yet, `[design]` is NVForever's own
 choice. Code: `crates/fnv-game/src/companion_wheel.rs` (rules), `engine/nvf-play/src/companion_wheel.rs`
@@ -20,7 +27,9 @@ tests. Smoke scenario `companion-wheel-boone`. Follows `docs/design/followers.md
   scripts [observed: `fnvtool dialogue lines --quest VNPCFollowers --text` with
   `fnvtool script decompile`]; the combat styles FollowersCombatStyleRanged (0x000C80B6)
   and FollowersCombatStyleMelee (0x00033DE3) [observed: `fnvtool esm decode`]; the setting
-  sCWheelUseStimPack, "Use StimPak" [observed].
+  sCWheelUseStimPack, "Use StimPak" [observed]. The wheel does not read this setting, on
+  purpose and against #5560's rule that a load order's setting wins: the original's screen
+  shows "Use Stimpak" [observed: docs/spec-notes/screen-strings-observed.md, #5566].
 - GECK wiki (the owner's export `C:\fnv-private\geckwiki`): SetPlayerTeammate, "Enables
   the Companion Wheel (New Vegas)" and "The teammate will imitate the player's sneak
   state"; the Combat dialogue page, "Regenerating: Said by actor given a stimpak at the
@@ -73,6 +82,8 @@ tests. Smoke scenario `companion-wheel-boone`. Follows `docs/design/followers.md
 
 ## 4. What each command does
 
+- **Teammate death & player guard (`SetPlayerTeammate`, `GetPlayerTeammateCount`, `GetTeammates`)** [observed: 2026-11-25, Fallout: New Vegas 1.4.0.525 (040020D0) + xNVSE 6.4.9 + JIP LN NVSE 57.30 (5730) + JohnnyGuitarNVSE 528 + ShowOffNVSE 184, 10 official base masters, GSDocMitchellHouse (0x00103DF9), isolated clean-room staging (read-only PrintToConsole; zero writes to game install or Saves), committed catalog `tools/capture/nvse/catalogs/wave6d8_ai_crime_followers_pickpocket.json`, `w6d8_13_teammate_count_vs_getteammates_on_death`: `PROBE|w6d8_13_teammate_count_vs_getteammates_on_death|c0=0 a0=-1 c2=2 a2=2 tkP=0 deadA=1 tmA=0 c1=1 a1=1 cFin=0 plrTm=0 cPlr=0`; no DLL, PDB, or third-party source consulted]: killing a killable teammate clears its teammate flag (`tmA=0`), drops both `GetPlayerTeammateCount` and `GetTeammates` from `2` to `1`, and `Player.SetPlayerTeammate 1` is ignored (`plrTm=0 cPlr=0`).
+
 Every companion's command lines are lines of VNPCFollowers' topics, and their result
 scripts do the work [observed, FalloutNV.esm]:
 
@@ -110,8 +121,9 @@ scripts do the work [observed, FalloutNV.esm]:
     Melee Only (nvforever `npc_combat::arm_of`). The style also picks the weapon held
     [documented: GECK wiki Combat Style, "If Melee Only is selected, the combatant will
     always use melee/hand-to-hand as their primary weapon", and Ranged Only likewise]:
-    while it fights, an NPC (a companion or any other) holding a weapon its style rules
-    out takes up the carried weapon its style allows with the highest damage (a gun's
+    while it fights, an NPC (a companion or any other), or a creature that takes up
+    people's weapons (`Game::rearms`: a super mutant, such as Lily; #7379), holding a
+    weapon its style rules out takes up the carried weapon its style allows with the highest damage (a gun's
     explosion counted, actors.md §9.3), the first carried on ties [hypothesis: which one is not documented; the outfitting's own
     rule]; with none allowed it keeps what it holds (a Melee Only actor with only guns
     fights with its fists). Melee is Hand to Hand, Melee (1 Hand) and Melee (2 Hand);
@@ -162,6 +174,11 @@ scripts do the work [observed, FalloutNV.esm]:
   Left/Right (A/D) step round the usable buttons; a click, Enter or Space uses one; E, Esc
   or Exit closes [documented: E is the cancel button; design: the rest]. The screenshot's
   small arrow from the hub towards the picked slice is not drawn.
+- With a controller the left stick points at a slice: pushed at least half way, it picks
+  the slice in its direction, as the pointer at that angle would, and the pick stays when
+  it is let go; A uses it, B closes, the D-pad's left and right step round (the shared menu
+  keys, Enter, Esc and the arrows) [design, #7350; how the original takes the stick is not
+  checked] (`companion_wheel::aimed`).
 
 ## 6. Companions sneaking with the player
 
@@ -178,7 +195,14 @@ scripts do the work [observed, FalloutNV.esm]:
 
 ## 7. Not built
 
-- The Xbox controller callouts and the controller's stick on the wheel; the menu's
+- The Xbox controller callouts on the wheel; the menu's
   sounds; the blur behind it; the arrow from the hub.
 - Hardcore's essential teammates, the companions' perks' effects, the Pip-Boy map
   marker for teammates.
+
+## Wave 6D-8 Live Observations (2026-11-25)
+
+- **`GetFollowers` requires Follow package, not teammate flag alone** [observed 2026-11-25, Fallout: New Vegas 1.4.0.525 (`040020D0`) + `xNVSE 6.4.9` + `JIP LN NVSE 57.30 (5730)`, 10 official base masters, `GSDocMitchellHouse` (`0x00103DF9`), isolated clean-room staging (read-only `PrintToConsole`; zero writes to game install or Saves), catalog `tools/capture/nvse/catalogs/wave6d8_ai_crime_followers_pickpocket.json`; no DLL, PDB, or third-party source consulted, probe `w6d8p2_14_getfollowers_after_ticks`: `PROBE|w6d8p2_14_getfollowers_after_ticks|fTm=-1 fFol=1 fBoth=1`]: a teammate without a Follow package is excluded (`fTm=-1`), whereas an NPC following the player (with or without teammate flag) appears in `GetFollowers` (`fFol=1 fBoth=1`).
+- **Companion wheel disable & teammate ammo defaults** [observed 2026-11-25, Fallout: New Vegas 1.4.0.525 (`040020D0`) + `xNVSE 6.4.9` + `JIP LN NVSE 57.30 (5730)`, 10 official base masters, `GSDocMitchellHouse` (`0x00103DF9`), isolated clean-room staging (read-only `PrintToConsole`; zero writes to game install or Saves), catalog `tools/capture/nvse/catalogs/wave6d8_ai_crime_followers_pickpocket.json`; no DLL, PDB, or third-party source consulted, probe `w6d8_16_companion_wheel_disabled_and_ammo_edges`: `PROBE|w6d8_16_companion_wheel_disabled_and_ammo_edges|w0=0 w1=1 w2=1 w3=0 am0=1 amT=1 st0=0 am1=0 st2=0 am2=1 plrW=0 plrAm=1`]: `GetWheelDisabled` defaults to `0`, `SetWheelDisabled` toggles `1`/`0`, `GetTeammateUsingAmmo` defaults to `1` for both NPCs and player (`am0=1 amT=1 plrAm=1`), and `SetTeammateUsingAmmo 0`/`1` updates the flag (`am1=0 am2=1`).
+- **Companion sneak mirroring requires both teammate + Follow** [observed 2026-11-25, Fallout: New Vegas 1.4.0.525 (`040020D0`) + `xNVSE 6.4.9` + `JIP LN NVSE 57.30 (5730)`, 10 official base masters, `GSDocMitchellHouse` (`0x00103DF9`), isolated clean-room staging (read-only `PrintToConsole`; zero writes to game install or Saves), catalog `tools/capture/nvse/catalogs/wave6d8_ai_crime_followers_pickpocket.json`; no DLL, PDB, or third-party source consulted, probe `w6d8_17_companion_sneak_mirroring_follow_vs_sandbox`: `PROBE|w6d8_17_companion_sneak_mirroring_follow_vs_sandbox|ps1=1 tmFol=1 tmSbx=0 nonTmFol=0 ps2=0 tmFol2=0`]: only a teammate running a Follow package mirrors player sneak (`tmFol=1 -> tmFol2=0`); a sandboxed teammate (`tmSbx=0`) and a non-teammate follower (`nonTmFol=0`) do not.
+- **`SetIgnoreFriendlyHits` / `GetIgnoreFriendlyHits` & `GetFriendHit`** [observed 2026-11-25, Fallout: New Vegas 1.4.0.525 (`040020D0`) + `xNVSE 6.4.9` + `JIP LN NVSE 57.30 (5730)`, 10 official base masters, `GSDocMitchellHouse` (`0x00103DF9`), isolated clean-room staging (read-only `PrintToConsole`; zero writes to game install or Saves), catalog `tools/capture/nvse/catalogs/wave6d8_ai_crime_followers_pickpocket.json`; no DLL, PDB, or third-party source consulted, probe `w6d8_18_ignore_friendly_hits_and_get_friend_hit`: `PROBE|w6d8_18_ignore_friendly_hits_and_get_friend_hit|ig0=0 fh0=0 igTm=0 ig1=1 ig2=1 ig3=0`]: both default to `0` (`ig0=0 fh0=0`), `SetPlayerTeammate 1` does not auto-enable `IgnoreFriendlyHits` (`igTm=0`), and `SetIgnoreFriendlyHits 1`/`0` toggles cleanly (`ig1=1 ig2=1 ig3=0`).

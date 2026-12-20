@@ -9,7 +9,8 @@ is not is §6.
 Charter points that shape it: NVForever never writes into the game folder or
 `Documents\My Games\FalloutNV` (install-layout.md), so saves go to
 `Documents\My Games\NVForever\saves\` (the `saves\` folder that layout already reserves). We
-do not read or write `.fos` files; our format is our own.
+read original saves only through the explicit import actions in §6.2. The regular loader
+uses NVForever’s own format.
 
 ## 1. The principle: save the difference from the plugins
 
@@ -102,6 +103,7 @@ original lacks it); **Save?**: *yes* (must be saved), *have* (already in the sna
 | Request queues, animations, detection values, detection events, Wait/Sleep in progress | marked "Not saved" in `Game` | none | drop |
 | Detection states: each actor's state (Normal/Alert/Combat/Lost), alert and target lists, the target fought; StartCombat's forced pairs | `awareness` (`awareness.actors`, `awareness.forced`) | not found | **saved since 2026-11-01** (#971): a fight goes on after a load, and IsInCombat on the player reads the same before the first detection round; the next round measures again as before. Combat groups' tactics, barks and the engine's engage/aim/crouch hints are rebuilt |
 | Who has had OnStartCombat and not yet OnCombatEnd | `fighting` | not found | **saved** (#1578): a load runs no OnStartCombat for a fight the save holds [documented: spec-notes/ext-save.md §4], a start still due at the save runs once, and the fight's OnCombatEnd runs when it ends. A created reference dropped on a load (§4.1) leaves it with its detection state. Saves from before this field did not record it, and that history cannot be recovered: their actors in Combat or Lost count as started, Alert does not, so a start still due in such a save does not run [design: `Game::restore`] |
+| StartCombat targets not measured since (#3390) | `scripted_combat` | not found | **saved** whenever there are forced pairs, empty too. A save with forced pairs and without it is older: there a target still holding the value StartCombat gave it counts as not measured [design: `Game::restore_scripted_combat`] |
 | Config | `cfg: GameConfig` | none | rebuild from settings (seed: see §5) |
 
 ### 3.3 AI (fnv-ai, used by `engine/nvforever`)
@@ -126,13 +128,13 @@ original lacks it); **Save?**: *yes* (must be saved), *have* (already in the sna
 | Rounds in the clip | `Combat.cycle.magazine` | player record [hypothesis] | **yes: add** |
 | Flashlight (Pip-Boy light) | `Flashlight.on` | not found | **yes: add** |
 | Active quest in the Pip-Boy | `pipboy/data.rs` `DataState.active_quest` | global type 1 quest ref [hypothesis] | **yes: add** |
-| Sitting / lying | `PlayerSeat`; NPCs' seats in `Furnishings`/`OnFurniture` (engine/nvforever/src/furniture.rs); the use scripts read in `RefExtra::furniture` | not found | rebuild: a load stands the player and every NPC up (furniture stays free): `Game::restore` clears each actor's saved furniture use (`Game::stand_everyone_up`), so GetSitting and its kin read 0 until the engine seats the body again and reports it (`furniture: … goes to` / `is on`) [design, #1573 for the player, #2797 for NPCs]. Whether the original puts a seated NPC straight back on its seat is observer check 220 |
+| Sitting / lying | `PlayerSeat`; NPCs' seats in `Furnishings`/`OnFurniture` (engine/nvforever/src/furniture.rs); the use scripts read in `RefExtra::furniture` | not found | rebuild: a load stands the player and every NPC up (furniture stays free): `Game::restore` clears each actor's saved furniture use (`Game::stand_everyone_up`), so GetSitting and its kin read 0 until the engine seats the body again and reports it (`furniture: … goes to` / `is on`) [design, #1573 for the player, #2797 for NPCs]. The original keeps the seat: Easy Pete saved seated reads GetSitting 3 at his saved spot from the first sample after the load [observed 2026-11-25, observer check 220]; ours differs |
 | Current sky weather and fade | `SkyState` (engine/nvforever) | global type 8: two weather refs (§5.1) | **yes: add** the current and previous weather; the fade restarts |
 | Corpse poses | `Ragdolls.rest` | REFR/ACHR moved data [hypothesis] | optional: the corpse's `RefState.pos` is enough at first |
 | Music, radio playback position | `Music`, `Radio` | global type 10 [hypothesis] | drop: start a new track |
 | Menus, messages, dialogue screen, hacking/lockpick sessions, Wait menu, physics world, drawn items | Bevy resources | none | drop (see §5 on saving inside menus) |
 | Settings, key bindings, volumes | `Settings`, `Bindings` etc. | the INI files, not the save | **not in the save**: a separate preferences file (`NVForever.ini` in the home folder) |
-| Hotkeys | not built | not found | later, when hotkeys exist |
+| Hotkeys | `Hotkeys` (engine/nvf-play/src/hotkeys.rs) | not found | **yes**: saved under `hotkeys` in the engine's part of the save (`hotkeys::SAVE_HOOK`) |
 
 ## 4. Format (recommendation)
 
@@ -145,6 +147,11 @@ header  u32 length + JSON      SaveHeader (below), readable without the body
 shot    u32 length + PNG/WebP  thumbnail for the load menu (optional, may be 0)
 body    u32 length + zstd(JSON or postcard) of SaveBody
 ```
+
+[design] The save container is limited to 1 GiB, with a 4 MiB header and a
+16 MiB thumbnail limit. Both save-list and full-load reads check container and
+section sizes before reading their contents. The header can list up to 256 code
+mods, with up to 1,024 UTF-8 bytes apiece for IDs and versions.
 
 - `SaveHeader` (serde): save format version, NVForever version and git hash, real time
   saved, play time, game date and hour, player name, level, karma title, location name,
@@ -282,7 +289,26 @@ and Lonesome Road dropped, 36 more by the game layer; the base game's changes ba
 5. **Physics**: objects load at rest where they were.
 6. **Another load order**: forms are remapped by name, those of missing plugins dropped
    with a notice; built 2026-10-21 (§4.1).
-7. **Importing a `.fos`**: not planned.
+7. **Importing a `.fos`**: the Load Game page can import a copy (§6.2). Only the offline
+   `fnvtool` commands read the optional sibling `.nvse` co-save.
+   The `fnvtool save convert <input.fos> --out <output.nvfsave>` (and
+   `fnvtool save inspect-fos <input.fos>`) utility converts the decoded `.fos` subset
+   (`crates/fnv-save/src/fos.rs`, `crates/fnv-game/src/fos_convert.rs`) — and, when a
+   sibling `<input>.nvse` co-save is present, decodes its observed chunks
+   (`crates/fnv-save/src/nvse.rs`, `docs/spec-notes/nvse-cosaves.md`, #4747) — into a
+   standard `NVFSAVE\0` v1 save and emits a structured JSON report separating `converted`,
+   `hypothesis_fields` (every `[hypothesis]` `.fos` field written, per
+   `docs/spec-notes/save-files.md` §6.6), and `skipped` (unsupported created `0xFF` kinds,
+   unpersisted item hotkeys `0x4A`, perks/active effects, unmapped `.fos` changed-form/global
+   layouts, and unknown or unpersisted `.nvse` chunks).
+
+   The load order is the plugin arguments after the Data folder. A mod manager's plain
+   `plugins.txt` (one name per line, no `*`) can be passed directly on Linux —
+   `fnvtool save convert save.fos --out save.nvfsave ~/Games/<Manager>/profiles/<profile>/plugins.txt`
+   — and is read as the load order: blank lines and `#`/`;` comments are skipped, a
+   leading `*` is accepted, names are taken relative to the Data folder. An argument
+   that is neither a plugin (`.esm`/`.esp`/`.esl`) nor a `.txt` list is refused by
+   name rather than read as a plugin (#8446).
 8. **Thumbnail**: 512×288 from the main camera; built (§6), shown on the pause menu's load
    page.
 
@@ -351,10 +377,15 @@ and Lonesome Road dropped, 36 more by the game layer; the base game's changes ba
   #1357: the two runs no longer overlap for the whole load]: the old run puts a loading
   screen up (its picture one for the save's place) and holds the game, then starts the
   new run with `--handoff <file>` and its window's place and size (`--window-at`,
-  `--size`, `--window-maximized`), and updates only 20 times a second while it waits. The
-  new run opens its window hidden; as soon as its own loading screen (or the main menu)
-  is up and drawn for 0.25 s, it shows its window over the old one, takes the focus and
-  writes the file, and loads behind its screen alone. The old run sees the file, takes it
+  `--size`, `--window-maximized`), and its mode and the area it covers on the desktop in
+  physical pixels (`--handoff-window`: the window's outer rectangle, in full screen its
+  display's, never divided by the display's scale; #8040), and updates only 20 times a
+  second while it waits. The new run puts the old window's picture over that area (the
+  cover, `handoff/cover.rs`) and opens its window hidden on the same display; as soon as
+  its own loading screen (or the main menu) is up and drawn for 0.25 s and its window is
+  in the old one's mode and place (at most 2 s more; the log line says which), it shows
+  its window over the old one, takes the focus and writes the file, and loads behind its
+  screen alone. The old run sees the file, takes it
   away, writes its exit logs and ends the process at once (not taking its world apart,
   which held its memory about 2 s more). The new run makes its game and puts the save
   back only once the file is gone (or 2 s after writing it, for an old run that died):
@@ -371,7 +402,9 @@ and Lonesome Road dropped, 36 more by the game layer; the base game's changes ba
   new run's whole command line. The new run gets none of the old run's test aids
   (`NVF_PLAY_TEST_*`) except `NVF_PLAY_TEST_HANDOFF_EXIT=1` (end once it has taken over
   and its world or main menu is in; smoke `load-handoff`; the smoke runner waits for the
-  processes a launch starts).
+  processes a launch starts) and `NVF_PLAY_TEST_HANDOFF_HOLD=<s>` (once the old run has ended,
+  its main thread stops that long, as on a slow machine; smoke
+  `split-screen-p2-stays-through-load`).
 - **A save that cannot be loaded** [owner 2026-11-01] (made with plugins that cannot be
   loaded now, damaged, of another format; nvforever `start_from_save`): the run opens the
   main menu instead, and once its window is up a message box says the save could not be
@@ -395,18 +428,24 @@ and Lonesome Road dropped, 36 more by the game layer; the base game's changes ba
   not done.
 - **Console**: `save <name>`, `load [name]` (the quicksave without a name), `saves` (the
   list: name, level, place, game date, kind).
-- **Thumbnail** (`save.rs`): the snapshot is taken at the end of the frame as before; that
-  frame is drawn without the UI (the root UI nodes are hidden for it, shown again the next
-  frame, so a menu blinks for one frame) and captured from the window. When the picture
+- **Thumbnail** (`save.rs`): the snapshot is taken at the end of the frame as before; the
+  render world blits the main 3D view's post-processed texture into a temporary RGBA8 sRGB
+  capture texture in `Core3d` after `Core3dSystems::PostProcess` and before `ui_pass` and
+  reads it back asynchronously after `RenderGraphSystems::Submit`, so the thumbnail has no
+  HUD or menus and no UI node is hidden or blinks on screen (#3808). When the picture
   arrives, a writer thread takes its middle 16:9, scales it to 512×288 by area averaging,
   encodes an RGB PNG (`png` crate, the version Bevy already builds) and writes the file.
   Measured in the smoke run: the frame spends about 1 ms on the snapshot; the file is on
   disk about 65 ms later; a thumbnail is 35–300 KB. No picture within 30 frames: the save
   is written without one. A load (the restart) and quitting wait for saves in flight.
-- **Pause menu** (`pause.rs`): *Save game* (N) saves to a new slot `Save <n>` and says when
-  it is written; *Load game* (L) lists the saves newest first (name, kind, game date per
-  row; the chosen save's thumbnail, player and level, place, game date, play time and when
-  it was saved), Up/Down, the wheel or the pointer choose, Enter or a click load through
+- **Pause menu** (`pause.rs`): *Save* (N) opens the save page listing *New Save* (next
+  numbered slot `Save <n>`) followed by existing manual saves newest first; choosing *New
+  Save* writes a new slot, while choosing an existing manual save asks to confirm
+  overwriting it (defaulting to No; Cancel leaves the existing file untouched, Yes
+  overwrites through `SaveRequest` with the existing atomic writer safeguards) [design:
+  #3758]. *Load* (L) lists all saves newest first (name, kind, game date per row; the
+  chosen save's thumbnail, player and level, place, game date, play time and when it was
+  saved), Up/Down, the wheel or the pointer choose, Enter or a click load through
   `LoadRequest`. Only the chosen save's thumbnail is read. Our own layout; nothing of the
   original's menus is copied.
 - **Smoke**: `save-write` also checks that its saves carry a 512×288 thumbnail, saves from
@@ -447,3 +486,50 @@ shown with a controller); the key, the question and its place are NVForever's]. 
 Not built: renaming saves from the menu, in-place loading
 without a new run (by design, see above), AI agent progress, corpse poses beyond their position, the sitting or
 lying pose (the player and every NPC stand up, #1573, #2797), playback positions of music and radio.
+
+### 6.1.1 Repairs on load (2026-12-05)
+
+A save an earlier NVForever left in a state the original's rules cannot reach, where the
+game's own scripts would then keep the player stuck, is put right once as it loads
+(`crates/fnv-game/src/save_repairs.rs`, run by `restore_save` after the game state is
+back; each repair writes a `save repair:` line in the run log and its changed references
+are drawn again). A save the original could have made is never touched [design].
+
+- **The Lucky 38's outer door** (#6059). Before v0.7.0 the door did not block (#1541), so
+  a player could go in past Victor without his lines opening `Lucky38EntranceDoorActor`
+  and setting `VDialogueLucky38Entrance.L38EntranceOpen`; once House is neutralized his
+  scripts disable him without opening it, and nothing else does [observed: FalloutNV.esm
+  scripts, `fnvtool script decompile`]. A save with `VStoryEventVisitsLucky38` ≥ 1 and
+  the variable not 1 gets both set, as Victor's lines set them. Smoke
+  `lucky38-door-repair-write` / `-load`.
+
+### 6.2 Import original game saves
+
+[design, #4974] Load Game is available from the main and pause menus, including an empty
+save list. Import original game save opens a separate list. It checks the Documents known
+folder and Windows profile/OneDrive Documents fallbacks, and on Linux and macOS it checks
+conventional Steam/Proton, Wine, Lutris and Heroic prefixes and CrossOver's bottles
+(`~/Library/Application Support/CrossOver/Bottles/*`). Only the metadata and headers
+of readable `.fos` files are used here. Entries are ordered by file modification time
+with the newest first. On Windows and macOS with a native window, Browse for save file
+opens the native picker on either page, including for mod-manager profiles and backups
+(Mod Organizer 2's profile-local saves are not scanned: its folder can be anywhere).
+Cancelling returns to the same page. On macOS the picker is AppKit's open panel as a
+sheet on the game's window (rfd begins it on the main thread from the import worker), so it
+opens in the game's full-screen Space and the game keeps drawing; an application-modal
+panel opened on the desktop's Space instead and left the player there. Browse shows an unavailable notice on other platforms
+and in headless sessions. The standard-location scan still works on Linux and macOS.
+
+On Load Game, the import status wraps within the selected save's thumbnail area.
+Selecting a different save or opening the delete confirmation clears the status and
+restores the thumbnail.
+
+[design, #4974] Choosing a source file runs the existing converter with the currently
+loaded plugins. The original file and its directory are read-only. The converted manual
+save is published in the configured NVForever saves directory, with a numbered suffix on
+collision. Destinations inside the source directory or original game folders are refused.
+Successful conversion selects the new save in the refreshed Load Game list without
+loading it. A localized status reports failures and summarizes conversion limitations
+such as skipped data, missing plugins and ignored co-saves. Detailed diagnostics go to
+the local log. The converter's supported fields and assumptions are shared with
+`fnvtool save convert` (§5 item 7).

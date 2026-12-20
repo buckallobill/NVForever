@@ -349,6 +349,7 @@ impl Plugin for ScreenSplatterPlugin {
 fn read_pictures(data: &GameData, images: &mut Assets<Image>) -> Result<Pictures, String> {
     let decode = |path: &str| -> Result<(usize, Vec<u8>), String> {
         let bytes = data.read(path).ok_or_else(|| format!("{path}: not in the game's files"))?;
+        let bytes = fnv_dds::normalize_dds(&bytes).map_err(|e| format!("{path}: {e}"))?;
         let dds = fnv_dds::Dds::parse(&bytes).map_err(|e| format!("{path}: {e}"))?;
         let (w, h) = (dds.header.width, dds.header.height);
         if w == 0 || w != h || !(w as usize).is_multiple_of(ATLAS_SIDE) {

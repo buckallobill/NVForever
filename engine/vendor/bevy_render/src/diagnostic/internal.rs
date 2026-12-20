@@ -21,8 +21,15 @@ use crate::renderer::{wgpu_wrapper, RenderAdapterInfo, RenderDevice, RenderQueue
 use super::RecordDiagnostics;
 
 // buffer offset must be divisible by 256, so this constant must be divisible by 32 (=256/8)
-const MAX_TIMESTAMP_QUERIES: u32 = 256;
+const MAX_TIMESTAMP_QUERIES: u32 = 1024;
 const MAX_PIPELINE_STATISTICS: u32 = 128;
+
+fn pipeline_statistics_wanted() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("NVF_PLAY_TEST_PROFILE_STATS").is_ok_and(|v| v.trim() == "1")
+    })
+}
 
 const TIMESTAMP_SIZE: u64 = 8;
 const PIPELINE_STATISTICS_SIZE: u64 = 40;
@@ -187,23 +194,47 @@ impl RecordDiagnostics for DiagnosticsRecorder {
 
     fn begin_time_span<E: WriteTimestamp>(&self, encoder: &mut E, span_name: Cow<'static, str>) {
         self.current_frame_lock()
-            .begin_time_span(encoder, span_name);
+            .begin_time_span_id(encoder, span_name);
     }
 
     fn end_time_span<E: WriteTimestamp>(&self, encoder: &mut E) {
-        self.current_frame_lock().end_time_span(encoder);
+        self.current_frame_lock().end_time_span_id(encoder, 0);
+    }
+
+    fn begin_time_span_id<E: WriteTimestamp>(
+        &self,
+        encoder: &mut E,
+        span_name: Cow<'static, str>,
+    ) -> u64 {
+        self.current_frame_lock()
+            .begin_time_span_id(encoder, span_name)
+    }
+
+    fn end_time_span_id<E: WriteTimestamp>(&self, encoder: &mut E, id: u64) {
+        self.current_frame_lock().end_time_span_id(encoder, id);
     }
 
     fn begin_pass_span<P: Pass>(&self, pass: &mut P, span_name: Cow<'static, str>) {
-        self.current_frame_lock().begin_pass(pass, span_name);
+        self.current_frame_lock()
+            .begin_pass_id(pass, span_name);
     }
 
     fn end_pass_span<P: Pass>(&self, pass: &mut P) {
-        self.current_frame_lock().end_pass(pass);
+        self.current_frame_lock().end_pass_id(pass, 0);
+    }
+
+    fn begin_pass_span_id<P: Pass>(&self, pass: &mut P, span_name: Cow<'static, str>) -> u64 {
+        self.current_frame_lock().begin_pass_id(pass, span_name)
+    }
+
+    fn end_pass_span_id<P: Pass>(&self, pass: &mut P, id: u64) {
+        self.current_frame_lock().end_pass_id(pass, id);
     }
 }
 
 struct SpanRecord {
+    id: u64,
+    is_encoder_span: bool,
     thread_id: ThreadId,
     path_range: Range<usize>,
     pass_kind: Option<PassKind>,
@@ -227,6 +258,7 @@ struct FrameData {
     resolve_buffer: Option<Buffer>,
     read_buffer: Option<Buffer>,
     path_components: Vec<Cow<'static, str>>,
+    next_span_id: u64,
     open_spans: Vec<SpanRecord>,
     closed_spans: Vec<SpanRecord>,
     value_buffers: Vec<(Buffer, Cow<'static, str>, bool)>,
@@ -261,7 +293,8 @@ impl FrameData {
         let pipeline_statistics_buffer_offset = buffer_size;
 
         let pipeline_statistics_query_set =
-            if features.contains(Features::PIPELINE_STATISTICS_QUERY) {
+            if pipeline_statistics_wanted() && features.contains(Features::PIPELINE_STATISTICS_QUERY)
+            {
                 buffer_size += u64::from(MAX_PIPELINE_STATISTICS) * PIPELINE_STATISTICS_SIZE;
                 Some(wgpu_device.create_query_set(&QuerySetDescriptor {
                     label: Some("pipeline_statistics_query_set"),
@@ -305,6 +338,7 @@ impl FrameData {
             resolve_buffer,
             read_buffer,
             path_components: Vec::new(),
+            next_span_id: 1,
             open_spans: Vec::new(),
             closed_spans: Vec::new(),
             value_buffers: Vec::new(),
@@ -321,6 +355,7 @@ impl FrameData {
         self.num_timestamps = 0;
         self.num_pipeline_statistics = 0;
         self.path_components.clear();
+        self.next_span_id = 1;
         self.open_spans.clear();
         self.closed_spans.clear();
     }
@@ -369,10 +404,22 @@ impl FrameData {
         &mut self,
         pass_kind: Option<PassKind>,
         name: Cow<'static, str>,
-    ) -> &mut SpanRecord {
+    ) -> (u64, &mut SpanRecord) {
         let thread_id = thread::current().id();
+        let is_encoder_span = name.starts_with("enc:");
+        let id = self.next_span_id;
+        self.next_span_id = self.next_span_id.wrapping_add(1).max(1);
 
-        let parent = self.open_spans.iter().rfind(|v| v.thread_id == thread_id);
+        // Encoder spans (`enc:*`) are always top-level and never become parents of pass spans
+        // so `nvf_split_encoder()` can open/close encoder spans independently without corrupting
+        // nested pass span paths or popping an inner span.
+        let parent = if is_encoder_span {
+            None
+        } else {
+            self.open_spans
+                .iter()
+                .rfind(|v| v.thread_id == thread_id && !v.is_encoder_span)
+        };
 
         let path_range = match &parent {
             Some(parent) if parent.path_range.end == self.path_components.len() => {
@@ -389,6 +436,8 @@ impl FrameData {
         self.path_components.push(name);
 
         self.open_spans.push(SpanRecord {
+            id,
+            is_encoder_span,
             thread_id,
             path_range,
             pass_kind,
@@ -399,21 +448,24 @@ impl FrameData {
             pipeline_statistics_index: None,
         });
 
-        self.open_spans.last_mut().unwrap()
+        (id, self.open_spans.last_mut().unwrap())
     }
 
-    fn close_span(&mut self) -> &mut SpanRecord {
-        let thread_id = thread::current().id();
+    fn close_span_by_id(&mut self, id: u64) -> Option<&mut SpanRecord> {
+        let index = if id != 0 {
+            self.open_spans.iter().rposition(|v| v.id == id)
+        } else {
+            let thread_id = thread::current().id();
+            self.open_spans
+                .iter()
+                .rposition(|v| v.thread_id == thread_id && !v.is_encoder_span)
+                .or_else(|| self.open_spans.iter().rposition(|v| v.thread_id == thread_id))
+        }?;
 
-        let iter = self.open_spans.iter();
-        let (index, _) = iter
-            .enumerate()
-            .rfind(|(_, v)| v.thread_id == thread_id)
-            .unwrap();
-
-        let span = self.open_spans.swap_remove(index);
+        // Preserve stack order (never `swap_remove`, which reorders open spans across threads).
+        let span = self.open_spans.remove(index);
         self.closed_spans.push(span);
-        self.closed_spans.last_mut().unwrap()
+        self.closed_spans.last_mut()
     }
 
     fn record_value(
@@ -443,46 +495,54 @@ impl FrameData {
         self.value_buffers.push((dest_buffer, name, is_f32));
     }
 
-    fn begin_time_span(&mut self, encoder: &mut impl WriteTimestamp, name: Cow<'static, str>) {
+    fn begin_time_span_id(
+        &mut self,
+        encoder: &mut impl WriteTimestamp,
+        name: Cow<'static, str>,
+    ) -> u64 {
         let begin_instant = Instant::now();
         let begin_timestamp_index = self.write_timestamp(encoder, false);
 
-        let span = self.open_span(None, name);
+        let (id, span) = self.open_span(None, name);
         span.begin_instant = Some(begin_instant);
         span.begin_timestamp_index = begin_timestamp_index;
+        id
     }
 
-    fn end_time_span(&mut self, encoder: &mut impl WriteTimestamp) {
+    fn end_time_span_id(&mut self, encoder: &mut impl WriteTimestamp, id: u64) {
         let end_timestamp_index = self.write_timestamp(encoder, false);
 
-        let span = self.close_span();
-        span.end_timestamp_index = end_timestamp_index;
-        span.end_instant = Some(Instant::now());
+        if let Some(span) = self.close_span_by_id(id) {
+            span.end_timestamp_index = end_timestamp_index;
+            span.end_instant = Some(Instant::now());
+        }
     }
 
-    fn begin_pass<P: Pass>(&mut self, pass: &mut P, name: Cow<'static, str>) {
+    fn begin_pass_id<P: Pass>(&mut self, pass: &mut P, name: Cow<'static, str>) -> u64 {
         let begin_instant = Instant::now();
 
         let begin_timestamp_index = self.write_timestamp(pass, true);
         let pipeline_statistics_index = self.write_pipeline_statistics(pass);
 
-        let span = self.open_span(Some(P::KIND), name);
+        let (id, span) = self.open_span(Some(P::KIND), name);
         span.begin_instant = Some(begin_instant);
         span.begin_timestamp_index = begin_timestamp_index;
         span.pipeline_statistics_index = pipeline_statistics_index;
+        id
     }
 
-    fn end_pass(&mut self, pass: &mut impl Pass) {
+    fn end_pass_id(&mut self, pass: &mut impl Pass, id: u64) {
         let end_timestamp_index = self.write_timestamp(pass, true);
 
-        let span = self.close_span();
-        span.end_timestamp_index = end_timestamp_index;
+        if let Some(span) = self.close_span_by_id(id) {
+            span.end_timestamp_index = end_timestamp_index;
 
-        if span.pipeline_statistics_index.is_some() {
-            pass.end_pipeline_statistics_query();
+            if span.pipeline_statistics_index.is_some() {
+                pass.end_pipeline_statistics_query();
+            }
+
+            span.end_instant = Some(Instant::now());
         }
-
-        span.end_instant = Some(Instant::now());
     }
 
     fn resolve(&mut self, encoder: &mut CommandEncoder) {
@@ -586,7 +646,10 @@ impl FrameData {
             return true;
         };
 
-        let data = read_buffer.slice(..).get_mapped_range().unwrap();
+        let Ok(data) = read_buffer.slice(..).get_mapped_range() else {
+            self.is_mapped.store(false, Ordering::Release);
+            return true;
+        };
 
         let timestamps = data[..(self.num_timestamps * 8) as usize]
             .as_chunks()
@@ -604,15 +667,37 @@ impl FrameData {
             .map(|&v| u64::from_le_bytes(v))
             .collect::<Vec<u64>>();
 
-        let mut diagnostics = Vec::new();
+        let mut diagnostics: Vec<RenderDiagnostic> = Vec::new();
+        // Sum same-path measurements within a single frame (e.g., Main + ReflectionCamera
+        // sharing `main_opaque_pass_3d`, or split `enc:*` encoders) so downstream consumers
+        // (`perf_overlay`, `--profile-spans`) see the true per-frame total rather than an
+        // average across views [design].
+        let mut sum_index: std::collections::HashMap<DiagnosticPath, usize> =
+            std::collections::HashMap::new();
+        let mut push_sum = |path: DiagnosticPath, suffix: &'static str, value: f64| {
+            if !value.is_finite() {
+                return;
+            }
+            if let Some(&idx) = sum_index.get(&path) {
+                diagnostics[idx].value += value;
+            } else {
+                let idx = diagnostics.len();
+                sum_index.insert(path.clone(), idx);
+                diagnostics.push(RenderDiagnostic {
+                    path,
+                    suffix,
+                    value,
+                });
+            }
+        };
 
         for span in &self.closed_spans {
             if let (Some(begin), Some(end)) = (span.begin_instant, span.end_instant) {
-                diagnostics.push(RenderDiagnostic {
-                    path: self.diagnostic_path(&span.path_range, "elapsed_cpu"),
-                    suffix: "ms",
-                    value: (end - begin).as_secs_f64() * 1000.0,
-                });
+                push_sum(
+                    self.diagnostic_path(&span.path_range, "elapsed_cpu"),
+                    "ms",
+                    (end - begin).as_secs_f64() * 1000.0,
+                );
             }
 
             if let (Some(begin), Some(end)) = (span.begin_timestamp_index, span.end_timestamp_index)
@@ -636,50 +721,68 @@ impl FrameData {
                     }
                 }
 
-                diagnostics.push(RenderDiagnostic {
-                    path: self.diagnostic_path(&span.path_range, "elapsed_gpu"),
-                    suffix: "ms",
-                    value,
-                });
+                if value >= 0.0 {
+                    push_sum(
+                        self.diagnostic_path(&span.path_range, "elapsed_gpu"),
+                        "ms",
+                        value,
+                    );
+                }
             }
 
             if let Some(index) = span.pipeline_statistics_index {
                 let index = (index as usize) * 5;
 
                 if span.pass_kind == Some(PassKind::Render) {
-                    diagnostics.push(RenderDiagnostic {
-                        path: self.diagnostic_path(&span.path_range, "vertex_shader_invocations"),
-                        suffix: "",
-                        value: pipeline_statistics[index] as f64,
-                    });
+                    push_sum(
+                        self.diagnostic_path(&span.path_range, "vertex_shader_invocations"),
+                        "",
+                        pipeline_statistics[index] as f64,
+                    );
 
-                    diagnostics.push(RenderDiagnostic {
-                        path: self.diagnostic_path(&span.path_range, "clipper_invocations"),
-                        suffix: "",
-                        value: pipeline_statistics[index + 1] as f64,
-                    });
+                    push_sum(
+                        self.diagnostic_path(&span.path_range, "clipper_invocations"),
+                        "",
+                        pipeline_statistics[index + 1] as f64,
+                    );
 
-                    diagnostics.push(RenderDiagnostic {
-                        path: self.diagnostic_path(&span.path_range, "clipper_primitives_out"),
-                        suffix: "",
-                        value: pipeline_statistics[index + 2] as f64,
-                    });
+                    push_sum(
+                        self.diagnostic_path(&span.path_range, "clipper_primitives_out"),
+                        "",
+                        pipeline_statistics[index + 2] as f64,
+                    );
 
-                    diagnostics.push(RenderDiagnostic {
-                        path: self.diagnostic_path(&span.path_range, "fragment_shader_invocations"),
-                        suffix: "",
-                        value: pipeline_statistics[index + 3] as f64,
-                    });
+                    push_sum(
+                        self.diagnostic_path(&span.path_range, "fragment_shader_invocations"),
+                        "",
+                        pipeline_statistics[index + 3] as f64,
+                    );
                 }
 
                 if span.pass_kind == Some(PassKind::Compute) {
-                    diagnostics.push(RenderDiagnostic {
-                        path: self.diagnostic_path(&span.path_range, "compute_shader_invocations"),
-                        suffix: "",
-                        value: pipeline_statistics[index + 4] as f64,
-                    });
+                    push_sum(
+                        self.diagnostic_path(&span.path_range, "compute_shader_invocations"),
+                        "",
+                        pipeline_statistics[index + 4] as f64,
+                    );
                 }
             }
+        }
+
+        // Frame-wide GPU wall span (earliest to latest valid GPU timestamp in this frame).
+        let (mut min_ts, mut max_ts) = (u64::MAX, 0u64);
+        for &ts in &timestamps {
+            if ts > 0 {
+                min_ts = min_ts.min(ts);
+                max_ts = max_ts.max(ts);
+            }
+        }
+        if min_ts < max_ts {
+            diagnostics.push(RenderDiagnostic {
+                path: DiagnosticPath::from_components(["render", "zz:frame_gpu_wall", "elapsed_gpu"]),
+                suffix: "ms",
+                value: (max_ts - min_ts) as f64 * (timestamp_period_ns as f64) / 1e6,
+            });
         }
 
         for (buffer, diagnostic_path, is_f32) in self.value_buffers.drain(..) {

@@ -154,6 +154,7 @@ const TRIGGER: u32 = 0x905;
 const MARKER: u32 = 0x906;
 const WEAPON: u32 = 0x907;
 const WEAPON_SCRIPT: u32 = 0x908;
+const QUEST_MANUAL: u32 = 0x909;
 const PACK_GATED: u32 = 0x910;
 const PACK_IDLE: u32 = 0x911;
 const PACK_SCRIPTED: u32 = 0x912;
@@ -335,6 +336,13 @@ fn plugin_bytes() -> Vec<u8> {
     q.push(qsta(ACT_REF, 0));
     q.push(ctda(0, 0.0, GET_DISABLED_INDEX, 0, 0));
     let qust = record(b"QUST", 0, QUEST, &q);
+    // A second quest without Start Game Enabled (flags = 0), like VMQ03aTimer (o41).
+    let qust_manual = record(
+        b"QUST",
+        0,
+        QUEST_MANUAL,
+        &[sub(b"EDID", z("QManual")), sub(b"DATA", [vec![0u8, 0, 0, 0], 0.5f32.to_le_bytes().to_vec()].concat())],
+    );
     let acti = record(b"ACTI", 0, ACTIVATOR, &[sub(b"EDID", z("TestActivator")), sub(b"SCRI", ACT_SCRIPT.to_le_bytes().to_vec())]);
     let trig = record(b"ACTI", 0, TRIGGER, &[sub(b"EDID", z("TestTrigger")), sub(b"SCRI", TRIG_SCRIPT.to_le_bytes().to_vec())]);
     let trig_ref = record(
@@ -458,7 +466,7 @@ fn plugin_bytes() -> Vec<u8> {
         top(b"NPC_", &[npc, npc_auto].concat()),
         top(b"WEAP", &record(b"WEAP", 0, WEAPON, &[sub(b"EDID", z("TestWeapon")), sub(b"SCRI", WEAPON_SCRIPT.to_le_bytes().to_vec()), sub(b"DATA", vec![0; 15])])),
         top(b"PACK", &pack),
-        top(b"QUST", &qust),
+        top(b"QUST", &[qust, qust_manual].concat()),
         top(b"DIAL", &dial),
         top(b"CELL", &group(0i32.to_le_bytes(), 2, &group(0i32.to_le_bytes(), 3, &[cell, children, other_cell, other_children].concat()))),
     ]
@@ -584,6 +592,61 @@ fn the_quest_timer_runs_at_the_quest_delay_and_sets_the_complete_stage() {
     let before = g.var(InstKey::Quest { quest: q() }, 1);
     g.frames(120);
     assert_eq!(g.var(InstKey::Quest { quest: q() }, 1), before);
+}
+
+/// #3465 (VMS49's helper quest): a quest that ran, stopped and is started again with a
+/// timer set runs the timer its full time: the first run's GetSecondsPassed is not the
+/// time the quest stood stopped.
+#[test]
+fn a_quest_started_again_runs_its_timer_from_the_start() {
+    let f = fixture();
+    let mut g = game(&f);
+    g.new_game();
+    g.set_stage(q(), 10);
+    g.frames(120);
+    assert!(g.quest_state(q()).stages_done.contains(&20), "the first timer ran out");
+    g.stop_quest(q());
+    // Ten seconds stopped.
+    g.frames(600);
+    // A timer of 1 s set, then the quest started (as the trigger script does).
+    let key = InstKey::Quest { quest: q() };
+    g.store(key, Some(FormId(QUEST_SCRIPT)), 1, Value::Num(1.0), "test", true);
+    g.store(key, Some(FormId(QUEST_SCRIPT)), 2, Value::Num(1.0), "test", true);
+    g.start_quest(q());
+    // Half a second on: the timer has not run out.
+    g.frames(30);
+    assert_eq!(g.var(key, 2), Value::Num(1.0), "still running: fTimer {:?}", g.var(key, 1));
+    let Value::Num(left) = g.var(key, 1) else { panic!() };
+    assert!(left > 0.3 && left <= 1.0, "{left}");
+    // And it runs out about a second later.
+    g.frames(90);
+    assert_eq!(g.var(key, 2), Value::Num(0.0), "ran out: fTimer {:?}", g.var(key, 1));
+}
+
+/// #4851 (Lucky 38's pod timer): the first run after a start counts the time since the
+/// start, as VMS40Timer's first drop did (layer5-captures.md §5.4), so a timer started
+/// again runs out at its time plus at most one quest delay, not one run later.
+#[test]
+fn a_quest_started_again_counts_its_first_run_from_the_start() {
+    let f = fixture();
+    let mut g = game(&f);
+    g.new_game();
+    g.set_stage(q(), 10);
+    g.frames(120);
+    g.stop_quest(q());
+    g.frames(600);
+    let key = InstKey::Quest { quest: q() };
+    g.store(key, Some(FormId(QUEST_SCRIPT)), 1, Value::Num(1.0), "test", true);
+    g.store(key, Some(FormId(QUEST_SCRIPT)), 2, Value::Num(1.0), "test", true);
+    g.start_quest(q());
+    // Just past the first run (the quest delay is 0.5 s): it took off the half second
+    // since the start.
+    g.frames(32);
+    let Value::Num(left) = g.var(key, 1) else { panic!() };
+    assert!((0.4..=0.6).contains(&left), "first run after the start: fTimer {left}");
+    // Out by 1.0 s and one delay more (0.5 s), not a run later.
+    g.frames(64);
+    assert_eq!(g.var(key, 2), Value::Num(0.0), "ran out: fTimer {:?}", g.var(key, 1));
 }
 
 #[test]
@@ -782,23 +845,42 @@ fn reset_quest_keeps_the_set_quest_delay() {
     assert!(s.stages_done.is_empty());
 }
 
-/// ResetQuest from another script stops the quest (o41, issue #1232); from the quest's
-/// own script it keeps running (the Emergency Radio's self-reset, not observed).
+/// External ResetQuest leaves Start Game Enabled quests running, a stopped one too, and
+/// stops the manual-start control (observed, scripts.md §5, #3916). Self-reset keeping an
+/// already running quest alive, and a self-reset of a stopped one, remain hypotheses.
+/// Contested rule, docs/handoff/contested-rules.md (#7902): change it only with newer evidence there.
+/// contested-rule: reset-quest-external [observed: o41, w6d9_02_quest_reset_stages_objs_delay_and_vars, w6d_reset_quest_sge_external, o36e_reset_stopped_3916] [hypothesis: a self-reset; a mod's Start Game Enabled quest (MCM)]
 #[test]
-fn reset_quest_stops_the_quest_unless_its_own_script() {
+fn reset_quest_runs_start_enabled_quests_and_keeps_a_self_reset_running() {
     const RESET_QUEST: u16 = 0x11DB;
     let f = fixture();
     let mut g = game(&f);
     g.new_game();
-    let reset = |g: &mut Game, from: Option<FormId>| {
+    let reset = |g: &mut Game, target: u32, from: Option<FormId>| {
         let ctx = Ctx { unit: "test".into(), opcode: RESET_QUEST, on: None, self_ref: None, action_ref: None, quest: from, inst: None, in_condition: false };
-        g.call_function(&ctx, &[ArgValue::Value(Value::Ref(QUEST))]);
+        g.call_function(&ctx, &[ArgValue::Value(Value::Ref(target))]);
     };
+    let manual = FormId(QUEST_MANUAL);
+    assert!(!f.data.quests[&manual].start_enabled());
+    g.quest(manual).running = true;
+    reset(&mut g, QUEST_MANUAL, Some(manual));
+    assert!(g.quest(manual).running, "a self-reset keeps a non-start-enabled quest running");
+    reset(&mut g, QUEST_MANUAL, None);
+    assert!(!g.quest(manual).running, "a reset from another script stops a non-start-enabled quest");
+
+    assert!(f.data.quests[&q()].start_enabled());
     g.quest(q()).running = true;
-    reset(&mut g, Some(q()));
-    assert!(g.quest(q()).running, "a self-reset keeps the quest running");
-    reset(&mut g, None);
-    assert!(!g.quest(q()).running, "a reset from another script stops it");
+    reset(&mut g, QUEST, Some(q()));
+    assert!(g.quest(q()).running, "a self-reset keeps a start-enabled quest running");
+    reset(&mut g, QUEST, None);
+    assert!(g.quest(q()).running, "a reset from another script keeps a start-enabled quest running");
+
+    g.quest(q()).running = false;
+    reset(&mut g, QUEST, None);
+    assert!(g.quest(q()).running, "a reset from another script restarts a stopped start-enabled quest (#3916)");
+    g.quest(q()).running = false;
+    reset(&mut g, QUEST, Some(q()));
+    assert!(g.quest(q()).running, "a self-reset runs a start-enabled quest as well [hypothesis]");
 }
 
 #[test]
@@ -905,6 +987,86 @@ fn coop_players_round_trip_apart_from_the_player() {
     twice.coop.push(twice.coop[0].clone());
     let world = World::restore(&f.forms, &f.refs, &twice.sim).unwrap();
     assert!(Game::restore(&f.data, world, g.cfg, &twice).is_err());
+}
+
+/// Network co-op's parts of a save (docs/design/coop-save.md §5) are optional: a solo game
+/// writes none of them, a load gives it none, and set they come back as they went (a
+/// character's ID and claim ledger, the host's presence record).
+#[test]
+fn network_co_ops_save_fields_are_absent_solo_and_round_trip_when_set() {
+    use fnv_game::coop_joint::ClaimedStage;
+    let f = fixture();
+    let mut g = game(&f);
+    g.new_game();
+    g.world.get(FormId::PLAYER_REF).unwrap();
+    let fields = ["\"character_id\"", "\"claims\"", "\"coop_presence\"", "\"coop_places\""];
+    let solo = g.snapshot();
+    let text = serde_json::to_string(&solo).unwrap();
+    assert!(fields.iter().all(|f| !text.contains(f)), "a solo save");
+    let world = World::restore(&f.forms, &f.refs, &solo.sim).unwrap();
+    let h = Game::restore(&f.data, world, g.cfg, &solo).unwrap();
+    let again = serde_json::to_string(&h.snapshot()).unwrap();
+    assert!(fields.iter().all(|f| !again.contains(f)), "a solo save after a load");
+    // Set: a guest's character, and what a host keeps.
+    let id = g.ensure_character_id();
+    assert_ne!(id, 0);
+    g.player.claims.stages.entry(FormId(QUEST)).or_default().push(ClaimedStage { stage: 10, line: None });
+    g.player.claims.markers.insert(FormId(0x0000_1234));
+    g.coop_presence.stages.entry(FormId(QUEST)).or_default().entry(10).or_default().insert(id);
+    let place = fnv_game::coop_joint::SavedPlace { interior: true, cell: 0x0010_4C2B, feet: [10.5, -20.0, 30.0], yaw: 1.5 };
+    assert!(g.coop_places.remember(id, place));
+    let s = g.snapshot();
+    let text = serde_json::to_string(&s).unwrap();
+    assert!(fields.iter().all(|f| text.contains(f)));
+    let back: fnv_game::game::GameSnapshot = serde_json::from_str(&text).unwrap();
+    assert_eq!(back, s);
+    let world = World::restore(&f.forms, &f.refs, &back.sim).unwrap();
+    let h = Game::restore(&f.data, world, g.cfg, &back).unwrap();
+    assert_eq!(h.player.character_id, id);
+    assert_eq!(h.player.claims, g.player.claims);
+    assert!(h.coop_presence.was_there(FormId(QUEST), 10, id));
+    assert_eq!(h.coop_places.get(id), Some(place), "the host's save keeps where the character was");
+}
+
+/// A co-op guest's save: its own game as it was when it joined, with the
+/// character as it is in the host's world; the place, quests and time stay its own.
+#[test]
+fn a_guests_save_keeps_its_own_place_and_world_with_the_character_now() {
+    let f = fixture();
+    let mut g = game(&f);
+    g.new_game();
+    g.world.get(FormId::PLAYER_REF).unwrap();
+    let solo = g.snapshot();
+    let p = FormId::PLAYER_REF;
+    let at_home = solo.sim.refs[&p].clone();
+    // In the host's world: elsewhere, a quest stage the host's story set, and progress.
+    g.set_stage(FormId(QUEST), 10);
+    let mut now = g.snapshot();
+    let actor = now.sim.refs.get_mut(&p).unwrap();
+    actor.pos = [5000.0, -3000.0, 120.0];
+    actor.rot = [0.0, 0.0, 1.5];
+    actor.inventory.get_or_insert_with(fnv_sim::Inventory::new).add(FormId(0x4242), 3);
+    now.player.xp = 750.0;
+    now.player.level = Some(4);
+    now.player.perks.insert(FormId(0xABC), 1);
+    now.extra.entry(p).or_default().av_damage.insert(16, 25.0);
+    now.time = solo.time + 600.0;
+    let merged = solo.clone().with_character_of(&now);
+    let me = &merged.sim.refs[&p];
+    assert_eq!((me.cell, me.pos, me.rot), (at_home.cell, at_home.pos, at_home.rot));
+    assert_eq!(me.inventory.as_ref().unwrap().count(FormId(0x4242)), 3);
+    assert_eq!(merged.player.xp, 750.0);
+    assert_eq!(merged.player.level, Some(4));
+    assert!(merged.player.perks.contains_key(&FormId(0xABC)));
+    assert_eq!(merged.extra[&p].av_damage.get(&16), Some(&25.0));
+    assert_eq!(merged.time, now.time);
+    assert_eq!(merged.quests, solo.quests);
+    assert_ne!(merged.quests, now.quests);
+    // It loads.
+    let world = World::restore(&f.forms, &f.refs, &merged.sim).unwrap();
+    let h = Game::restore(&f.data, world, g.cfg, &merged).unwrap();
+    assert_eq!(h.world.peek(p).unwrap().pos, at_home.pos);
+    assert_eq!(h.player.xp, 750.0);
 }
 
 /// A change that spoils a snapshot.
@@ -1117,6 +1279,53 @@ fn menus_and_loading_screens_stop_game_time_for_scripts() {
     assert!(!g.quest_state(q()).stages_done.contains(&20));
     g.frames(60);
     assert!(g.quest_state(q()).stages_done.contains(&20));
+}
+
+/// #5766: a quest that counts seconds of play across its GameMode runs goes on through a
+/// wait (the Strip's street-light show was stopped part-way and left its beams on by
+/// day). Each waited hour runs the running quests' GameMode once, GetSecondsPassed being
+/// the hour's seconds of play; object scripts and the game clock stay as in any menu.
+#[test]
+fn a_waited_hour_runs_the_quests_game_mode_with_the_hours_seconds() {
+    let f = fixture();
+    let mut g = game(&f);
+    g.new_game();
+    load_only(&mut g, CELL);
+    // The quest timer of the_quest_timer_runs_at_the_quest_delay_and_sets_the_complete_stage,
+    // counting: its script has run, and 1 s is far from over.
+    g.set_stage(q(), 10);
+    g.frames(30);
+    let quest = InstKey::Quest { quest: q() };
+    let act = InstKey::Ref { reference: FormId(ACT_REF) };
+    assert!(!g.quest_state(q()).stages_done.contains(&20));
+    assert_eq!(g.var(quest, 2), Value::Num(1.0));
+    let Value::Num(timer) = g.var(quest, 1) else { panic!("fTimer is a number") };
+    let frames = g.var(act, 3);
+    assert_ne!(frames, Value::Num(0.0), "the activator's GameMode runs in play");
+    let t0 = g.time;
+    g.menu = Some(1012);
+    // The menu is open, but no hours are passing: nothing runs.
+    g.run_quests_for_waited_hour(120.0);
+    assert_eq!(g.var(quest, 1), Value::Num(timer));
+    // An hour passes (TimeScale 30: 120 s of play).
+    g.begin_rest(false, 2);
+    g.run_quests_for_waited_hour(120.0);
+    let Value::Num(after) = g.var(quest, 1) else { panic!("fTimer is a number") };
+    assert!((after - (timer - 120.0)).abs() < 1e-6, "GetSecondsPassed was the hour's seconds: {timer} → {after}");
+    let s = g.quest_state(q());
+    assert!(s.stages_done.contains(&20), "the timer ran out during the wait");
+    assert_eq!(g.var(quest, 2), Value::Num(0.0));
+    // Only quests ran, and the game clock stood still.
+    assert_eq!(g.var(act, 3), frames);
+    assert_eq!(g.time, t0);
+    // Back in play, the next run counts one frame, not the hour again.
+    g.rest.end();
+    g.menu = None;
+    g.store(quest, Some(FormId(QUEST_SCRIPT)), 1, Value::Num(1.0), "test", true);
+    g.store(quest, Some(FormId(QUEST_SCRIPT)), 2, Value::Num(1.0), "test", true);
+    g.frames(40);
+    let Value::Num(left) = g.var(quest, 1) else { panic!("fTimer is a number") };
+    assert!(left > 0.0 && left < 1.0, "fTimer counts play time after the wait: {left}");
 }
 
 #[test]
@@ -1700,6 +1909,24 @@ fn the_runner_saves_and_loads_in_place() {
 }
 
 #[test]
+fn a_given_reference_starts_locked_or_unlocked() {
+    let f = fixture();
+    let run = |locked: bool| {
+        let input: fnv_game::runner::Input = serde_json::from_value(json!({
+            "format": "fnv.script.actions/1",
+            "given": [{"kind": "ref", "ref": "TestActivatorREF", "locked": locked}],
+            "actions": [{"op": "get_ref", "ref": "TestActivatorREF", "fields": ["locked"], "label": "given"}]
+        }))
+        .unwrap();
+        let out = fnv_game::runner::run(&f.data, &f.forms, &f.refs, &input).unwrap();
+        assert_eq!(out["given_errors"], json!([]));
+        out["observations"].as_array().unwrap().iter().find(|o| o["label"] == "given").unwrap()["locked"].clone()
+    };
+    assert_eq!(run(true), json!(true));
+    assert_eq!(run(false), json!(false));
+}
+
+#[test]
 fn the_runner_reads_and_writes_reference_variables_and_activates_with_the_flag() {
     let f = fixture();
     let input: fnv_game::runner::Input = serde_json::from_value(json!({
@@ -2042,6 +2269,43 @@ fn a_scripts_say_of_the_topic_being_said_leaves_the_line_playing() {
 }
 
 #[test]
+fn a_scripts_say_on_a_dead_or_disabled_speaker_is_refused_before_any_line_starts() {
+    // #7075: a line the next frame would cut (its speaker disabled, or dead and the topic
+    // not Death) is never started: no Say Once spent, no LineStarted, no begin script. A
+    // refused SayTo still ends with its SayToDone, as one that found no line.
+    let mut f = fixture();
+    // INFO_A's result script (TestGlobal to 3) as its begin script too.
+    let info = f.data.infos.get_mut(&FormId(INFO_A)).unwrap();
+    info.begin = info.end;
+    let speaker = FormId(NPC_REF);
+    let done = |g: &Game| g.var(InstKey::Ref { reference: speaker }, 1).num();
+    let started = |g: &Game| g.events.iter().filter(|e| matches!(e.kind, EventKind::LineStarted { .. })).count();
+    for dead in [false, true] {
+        let mut g = game(&f);
+        g.new_game();
+        if dead {
+            g.extra.entry(speaker).or_default().dead = true;
+        } else {
+            g.world.set_enabled(speaker, false).unwrap();
+        }
+        assert_eq!(g.say_by_script(speaker, Some(FormId::PLAYER_REF), FormId(TOPIC), true), None, "dead {dead}");
+        assert_eq!(g.say_by_script(speaker, None, FormId(TOPIC), false), None, "dead {dead}");
+        assert!(g.speech.is_empty(), "dead {dead}");
+        assert_eq!(started(&g), 0, "dead {dead}");
+        assert_eq!(g.world.global(FormId(GLOBAL)).unwrap(), 5.0, "no begin script ran (dead {dead})");
+        g.frames(1);
+        assert_eq!(done(&g), 1.0, "the refused SayTo's SayToDone runs, the Say's does not (dead {dead})");
+        // Alive and enabled again: the Say Once line was not spent.
+        if dead {
+            g.extra.entry(speaker).or_default().dead = false;
+        } else {
+            g.world.set_enabled(speaker, true).unwrap();
+        }
+        assert_eq!(g.say_by_script(speaker, None, FormId(TOPIC), false), Some(FormId(INFO_A)), "dead {dead}");
+    }
+}
+
+#[test]
 fn an_actor_whose_traits_come_from_a_leveled_list_speaks_with_the_picked_entrys_voice() {
     // Issue #1051: generic actors take race, sex and voice type from a leveled list of
     // male and female entries (template flag "Traits"). The voice is the entry's, the
@@ -2327,7 +2591,7 @@ fn combat_hits_damage_health_kill_and_reward() {
     // An auto-calculated one: Base Health 10 + (Endurance 5 − 1) × 5 + (level 5 − 1) × 5,
     // the original's NCR troopers' 50 (npc-behaviour-compare.md §9).
     assert_eq!(g.max_health(FormId(NPC_AUTO_REF)), 50.0);
-    let by_player = HitInfo { attacker: Some(FormId::PLAYER_REF), weapon: None, location: 1, critical: true, limb: None };
+    let by_player = HitInfo { attacker: Some(FormId::PLAYER_REF), location: 1, critical: true, ..HitInfo::default() };
     let r = g.hit(npc, 30.0, by_player);
     assert_eq!((r.dealt, r.health, r.died), (30.0, 25.0, false));
     assert_eq!(g.extra[&npc].last_hit.map(|h| (h.location, h.critical)), Some((1, true)));
@@ -2354,6 +2618,80 @@ fn combat_hits_damage_health_kill_and_reward() {
     assert!(r.died && r.xp == 0.0);
 }
 
+/// xNVSE's OnHit and OnHitWith events run before the hit's damage, the target's OnHit and
+/// OnHitWith blocks after it (#7373) [documented: SetEventHandler's event table,
+/// ext-events.md §2; observed: npc-behaviour-compare.md §16.3].
+#[test]
+fn extender_hit_events_see_health_before_the_damage() {
+    use fnv_game::combat::HitInfo;
+    let f = fixture();
+    let mut g = game(&f);
+    g.new_game();
+    let npc = FormId(NPC_REF);
+    // The NPC counts its hits in the activator's script: OnHit player +10, OnHitWith +1.
+    g.other.scripts.insert(FormId(NPC), Some(FormId(ACT_SCRIPT)));
+    g.run_query(
+        "Begin Function { }
+         SetEventHandler \"OnHit\" (Begin Function {ref rT, ref rBy}
+           let TestGlobal := TestGlobal + rT.GetAV Health
+         End)
+         SetEventHandler \"OnHitWith\" (Begin Function {ref rT, ref rWith}
+           let TestGlobal := TestGlobal + 1000 * rT.GetAV Health
+         End)
+         End",
+        Default::default(),
+    )
+    .unwrap();
+    g.world.set_global(FormId(GLOBAL), 0.0).unwrap();
+    let r = g.hit(npc, 30.0, HitInfo { attacker: Some(FormId::PLAYER_REF), weapon: Some(FormId(MESSAGE)), location: 1, ..HitInfo::default() });
+    assert_eq!((r.dealt, r.health), (30.0, 25.0));
+    // Both handlers read the 55 Health before the hit, not the 25 after it.
+    assert_eq!(g.world.global(FormId(GLOBAL)).unwrap(), 55.0 + 55_000.0);
+    // The blocks still ran, once each.
+    assert_eq!(g.var(InstKey::Ref { reference: npc }, 2).num(), 11.0);
+}
+
+/// A hit on a corpse runs its OnHit and OnHitWith blocks and events and is its last hit,
+/// with no damage, no second death and the killing hit kept (#7374) [documented: GECK
+/// wiki OnHit, "Still runs on dead actors"].
+#[test]
+fn a_hit_on_a_corpse_runs_its_hit_blocks() {
+    use fnv_game::combat::HitInfo;
+    const HIT_LOCATION: u16 = 0x1187;
+    const KILLING_BLOW_LIMB: u16 = 0x11F0;
+    let f = fixture();
+    let mut g = game(&f);
+    g.new_game();
+    let npc = FormId(NPC_REF);
+    g.other.scripts.insert(FormId(NPC), Some(FormId(ACT_SCRIPT)));
+    let hits = |g: &Game| g.var(InstKey::Ref { reference: npc }, 2).num();
+    let call = |g: &mut Game, op: u16| {
+        let ctx = Ctx { unit: "test".into(), opcode: op, on: Some(npc), self_ref: None, action_ref: None, quest: None, inst: None, in_condition: false };
+        g.call_function(&ctx, &[]).num()
+    };
+    let by_player = HitInfo { attacker: Some(FormId::PLAYER_REF), weapon: Some(FormId(MESSAGE)), location: 1, ..HitInfo::default() };
+    let r = g.hit(npc, 500.0, by_player);
+    assert!(r.died && g.is_dead(npc));
+    assert_eq!(hits(&g), 11.0, "the killing hit ran OnHit and OnHitWith");
+    let xp = g.player.xp;
+    g.run_query("Begin Function { }\nSetEventHandler \"OnHit\" (Begin Function {ref rT, ref rBy}\nlet TestGlobal := TestGlobal + 1\nEnd)\nEnd", Default::default()).unwrap();
+    g.world.set_global(FormId(GLOBAL), 0.0).unwrap();
+    let r = g.hit(npc, 10.0, HitInfo { location: 7, ..by_player });
+    // Nothing dealt, still a corpse, as before (nvf-play skips its live hit effects on it).
+    assert!(r.corpse && r.immune && !r.died && r.dealt == 0.0 && r.overkill == 10.0, "{r:?}");
+    assert_eq!(hits(&g), 22.0, "the corpse ran OnHit and OnHitWith again");
+    assert_eq!(g.world.global(FormId(GLOBAL)).unwrap(), 1.0, "the OnHit event handler ran");
+    assert_eq!(call(&mut g, HIT_LOCATION), 7.0, "the corpse's last hit");
+    assert_eq!(call(&mut g, KILLING_BLOW_LIMB), 1.0, "the killing hit is kept");
+    assert_eq!(g.extra[&npc].killer, Some(FormId::PLAYER_REF), "no second death");
+    assert_eq!(g.player.xp, xp, "no second kill credit");
+    // A disabled corpse runs nothing.
+    g.run_source("TestNpcREF.Disable", Default::default()).unwrap();
+    let r = g.hit(npc, 10.0, by_player);
+    assert!(r.corpse);
+    assert_eq!(hits(&g), 22.0);
+}
+
 /// A hired companion's kill earns the player the same XP as the player's own (owner,
 /// 2026-10-27); anyone else's earns none.
 #[test]
@@ -2361,7 +2699,7 @@ fn a_hired_companions_kill_earns_the_player_xp() {
     use fnv_game::combat::HitInfo;
     let f = fixture();
     let (npc, mate) = (FormId(NPC_REF), FormId(NPC_AUTO_REF));
-    let by_mate = HitInfo { attacker: Some(mate), weapon: None, location: 1, critical: false, limb: None };
+    let by_mate = HitInfo { attacker: Some(mate), location: 1, ..HitInfo::default() };
     // Not hired: no XP.
     let mut g = game(&f);
     g.new_game();
@@ -2399,7 +2737,7 @@ fn only_the_hit_that_killed_is_the_killing_blow() {
         let ctx = Ctx { unit: "test".into(), opcode: op, on: Some(npc), self_ref: None, action_ref: None, quest: None, inst: None, in_condition: false };
         g.call_function(&ctx, args).num()
     };
-    let wound = HitInfo { attacker: Some(FormId::PLAYER_REF), weapon: None, location: 3, critical: true, limb: None };
+    let wound = HitInfo { attacker: Some(FormId::PLAYER_REF), location: 3, critical: true, ..HitInfo::default() };
 
     // A wound, then a KillActor with no cause: no hit killed.
     let mut g = game(&f);
@@ -2445,7 +2783,8 @@ fn only_the_hit_that_killed_is_the_killing_blow() {
     let mut o = Game::restore(&f.data, world, g.cfg, &old).unwrap();
     assert!(o.is_dead(npc));
     assert_eq!((call(&mut o, KILLING_BLOW_LIMB, &[]), call(&mut o, CAUSE, &[])), (-1.0, -1.0));
-    assert_eq!(call(&mut o, HIT_LOCATION, &[]), 1.0);
+    // The last hit is the one on the corpse (#7374: a corpse's hit is remembered).
+    assert_eq!(call(&mut o, HIT_LOCATION, &[]), 7.0);
 
     // Back from the dead the record is gone: a later death without a hit reads none.
     g.resurrect(npc, false);
@@ -2469,7 +2808,7 @@ fn a_players_death_earns_no_kill_credit() {
     let mut f = fixture();
     let def = ChallengeDef { form: chal, kind: kind::KILL_CATEGORY, threshold: 100, flags: 0, interval: 0, value1: 0, value2: 0, value3: 0, form1: None, form2: None, name: None, description: None };
     f.data.challenge_defs.insert(chal, def);
-    let by_player = HitInfo { attacker: Some(p), weapon: None, location: 0, critical: false, limb: None };
+    let by_player = HitInfo { attacker: Some(p), location: 0, ..HitInfo::default() };
     let credit = |g: &Game| (g.player.xp, g.misc_stat(PEOPLE_KILLED), g.misc_stat(TOTAL_THINGS_KILLED), g.player.challenges.get(&chal).map_or(0, |c| c.progress));
     let start = || {
         let mut g = game(&f);
@@ -2527,7 +2866,7 @@ fn dismembered_parts_are_kept_and_read_by_scripts() {
     };
     let nums = |v: &[f64]| v.iter().map(|&v| ArgValue::Value(Value::Num(v))).collect::<Vec<_>>();
     assert_eq!(call(&mut g, KILLING_BLOW_LIMB, &[]), -1.0);
-    let head = HitInfo { attacker: Some(FormId::PLAYER_REF), weapon: None, location: 1, critical: false, limb: None };
+    let head = HitInfo { attacker: Some(FormId::PLAYER_REF), location: 1, ..HitInfo::default() };
     assert!(g.hit(npc, 500.0, head).died);
     assert_eq!(call(&mut g, KILLING_BLOW_LIMB, &[]), 1.0);
     // A hit on the corpse is not the killing blow.
@@ -2543,6 +2882,7 @@ fn dismembered_parts_are_kept_and_read_by_scripts() {
     assert_eq!(call(&mut g, IS_LIMB_GONE, &nums(&[1.0])), 1.0);
     assert_eq!(call(&mut g, IS_LIMB_GONE, &nums(&[3.0])), 0.0);
     assert_eq!(call(&mut g, IS_LIMB_GONE, &nums(&[0.0, 10.0])), 1.0);
+    assert_eq!(call(&mut g, IS_LIMB_GONE, &nums(&[10.0, 0.0])), 0.0, "reversed range returns 0 [observed: w6d6_41]");
     assert_eq!(g.limbs_gone(npc), vec![(1, true), (13, false)]);
     // KillActor's limb on a dead actor asks the engine, which knows its body parts.
     g.combat_requests.clear();
@@ -2567,7 +2907,7 @@ fn a_hit_on_an_object_runs_its_hit_blocks() {
     g.new_game();
     let target = FormId(ACT_REF);
     let hits = |g: &Game| g.var(InstKey::Ref { reference: target }, 2).num();
-    let by_player = HitInfo { attacker: Some(FormId::PLAYER_REF), weapon: None, location: -1, critical: false, limb: None };
+    let by_player = HitInfo { attacker: Some(FormId::PLAYER_REF), location: -1, ..HitInfo::default() };
     // Without a weapon: `OnHit player` only.
     assert!(g.hit_object(target, by_player));
     assert_eq!(hits(&g), 10.0);
@@ -2666,9 +3006,9 @@ fn weapon_out_and_weapon_animation_type() {
     // Nothing equipped: Hand to Hand.
     assert_eq!(ask(&mut g, GET_WEAPON_ANIM_TYPE), 1.0);
     // The record's 14 types (0 Hand to Hand … 13 Thrown) as the function numbers them:
-    // both pistols 4, the ballistic and energy rifles 5, Thrown the catch-all.
+    // both pistols 4, the ballistic and energy rifles 5, Thrown shares 9 with Grenade.
     let codes: Vec<i64> = (0..=13).map(weapon_anim_code).collect();
-    assert_eq!(codes, [1, 2, 3, 4, 4, 5, 6, 5, 7, 8, 9, 10, 11, 0]);
+    assert_eq!(codes, [1, 2, 3, 4, 4, 5, 6, 5, 7, 8, 9, 10, 11, 9]);
     assert_eq!(weapon_anim_code(99), 0);
 }
 
@@ -2680,7 +3020,7 @@ fn player_limb_losses_fit_the_10mm_capture_at_200_maximum_health() {
     let f = fixture();
     let p = FormId::PLAYER_REF;
     // [observed: o17_air limbs_10mm, check 3] The losses below; maximum Health 200
-    // remains [hypothesis], since that run did not record its base Health.
+    // remains open (see docs/spec-notes/combat-rules.md), since that run did not record its base Health.
     for (condition, share, health_damage, limb_damage, loss) in [
         (LEFT_ARM, 25.0, 16.06, 16.06, 16.06),
         (RIGHT_ARM, 25.0, 16.06, 16.06, 16.06),
@@ -2713,7 +3053,7 @@ fn limb_hits_lower_conditions_and_cripple() {
     let npc = FormId(NPC_REF);
     // Maximum health 55; a leg at 25 %: a pool of 13.75. Left Mobility Condition is code 29.
     let leg = LimbHit { condition: 29, health_percent: 25.0, damage: 0.0, points: false };
-    let hit = |damage: f64| HitInfo { attacker: Some(FormId::PLAYER_REF), weapon: None, location: 7, critical: false, limb: Some(LimbHit { damage, ..leg }) };
+    let hit = |damage: f64| HitInfo { attacker: Some(FormId::PLAYER_REF), location: 7, limb: Some(LimbHit { damage, ..leg }), ..HitInfo::default() };
     let r = g.hit(npc, 5.0, hit(2.75));
     assert_eq!((r.limb, r.crippled), (Some((29, 80.0)), false));
     assert!(!g.is_crippled(npc, 29));
@@ -2733,7 +3073,7 @@ fn limb_hits_lower_conditions_and_cripple() {
 /// torso's and the legs' condition points lost) the torso loses 1/30 of the Health
 /// damage and the legs 0.24 together, the head, arms and brain nothing [observed];
 /// nothing on a dead actor. The points come straight off the condition, whatever the
-/// actor's maximum Health [hypothesis: measured only at 5000 Health, on an NPC].
+/// actor's maximum Health (see docs/spec-notes/combat-rules.md; measured at 5000 Health, on an NPC).
 #[test]
 fn blasts_take_the_measured_limb_shares() {
     use fnv_game::combat::{blast_limb_shares, HEAD, LEFT_ARM, LEFT_MOBILITY, RIGHT_ARM, RIGHT_MOBILITY, TORSO};
@@ -2755,7 +3095,7 @@ fn blasts_take_the_measured_limb_shares() {
             assert_eq!(lost(c), 0.0, "{c} for {health}");
             assert!(!g.is_crippled(npc, c));
         }
-        // The left leg takes two thirds of the legs' share [hypothesis].
+        // The left leg takes two thirds of the legs' share (see docs/spec-notes/combat-rules.md).
         assert!((lost(LEFT_MOBILITY) - 2.0 * lost(RIGHT_MOBILITY)).abs() < 1e-9);
     }
     // A blast big enough cripples the left leg first; never an arm or the head.
@@ -2781,7 +3121,7 @@ fn limb_damage_in_points() {
     let f = fixture();
     let mut g = game(&f);
     g.new_game();
-    let leg = |damage: f64| HitInfo { attacker: None, weapon: None, location: -1, critical: false, limb: Some(LimbHit { condition: RIGHT_MOBILITY, health_percent: 0.0, damage, points: true }) };
+    let leg = |damage: f64| HitInfo { location: -1, limb: Some(LimbHit { condition: RIGHT_MOBILITY, health_percent: 0.0, damage, points: true }), ..HitInfo::default() };
     for target in [FormId(NPC_REF), FormId::PLAYER_REF] {
         let r = g.hit(target, 49.88, leg(24.94));
         assert_eq!(r.limb.map(|(c, v)| (c, (v * 100.0).round() / 100.0)), Some((RIGHT_MOBILITY, 75.06)));
@@ -2804,7 +3144,7 @@ fn crippled_limbs_slow_and_heal() {
     // fCombatPlayerLimbDamageMult's default: half for the player, all for others.
     assert_eq!(g.limb_damage(FormId::PLAYER_REF, 10.0), 5.0);
     assert_eq!(g.limb_damage(npc, 10.0), 10.0);
-    let hit = |condition: u16| HitInfo { attacker: Some(FormId::PLAYER_REF), weapon: None, location: 7, critical: false, limb: Some(LimbHit { condition, health_percent: 25.0, damage: 1000.0, points: false }) };
+    let hit = |condition: u16| HitInfo { attacker: Some(FormId::PLAYER_REF), location: 7, limb: Some(LimbHit { condition, health_percent: 25.0, damage: 1000.0, points: false }), ..HitInfo::default() };
     assert_eq!(g.leg_speed_mult(npc), 1.0);
     assert!(g.hit(npc, 1.0, hit(LEFT_MOBILITY)).crippled);
     assert_eq!(g.leg_speed_mult(npc), 0.85);
@@ -2940,6 +3280,82 @@ fn a_level_is_earned_by_experience_and_waits_for_no_one_hunting_the_player() {
     assert_eq!(experience::level_up(&mut g), 2);
     assert!(g.menu_open(fnv_game::game::menus::LEVEL_UP));
     assert!(!experience::level_up_due(&g));
+}
+
+/// #3139: who counts as searching for the player (the sneak word's [CAUTION], the level-up
+/// gate) and as fighting it ([DANGER]): not a disabled actor, nor one with its AI off, nor
+/// one searching for a player it would not attack; a fight is still a fight.
+#[test]
+fn only_a_hostile_present_actor_with_its_ai_on_searches_for_the_player() {
+    use fnv_game::awareness::{Awareness, Cause, State, Target, Timers};
+    use fnv_game::detection::Band;
+    use fnv_game::experience;
+    let f = fixture();
+    let mut g = game(&f);
+    g.new_game();
+    let (npc, player) = (FormId(NPC_REF), FormId::PLAYER_REF);
+    let target = Target { band: Band::Noticed, value: -10.0, at: [0.0; 3], detected: Some(0.0), hidden_since: None };
+    let mut searching = Awareness { state: State::Alert, ..Default::default() };
+    searching.targets.insert(player, target);
+    g.awareness.actors.insert(npc, searching.clone());
+    assert!(g.searches_for_player(npc) && g.hunts_player(npc));
+    assert_eq!(experience::hunters(&g), 1);
+
+    // Disabled: out of the game, it searches for nobody.
+    g.world.set_enabled(npc, false).unwrap();
+    assert!(!g.searches_for_player(npc) && !g.hunts_player(npc));
+    assert_eq!(experience::hunters(&g), 0);
+    g.world.set_enabled(npc, true).unwrap();
+    assert!(g.searches_for_player(npc));
+
+    // Its AI off (SetActorsAI 0), or every actor's (`tai`).
+    g.extra.entry(npc).or_default().ai_off = true;
+    assert!(!g.searches_for_player(npc));
+    assert_eq!(experience::hunters(&g), 0);
+    g.extra.entry(npc).or_default().ai_off = false;
+    g.toggles.actors_ai_off = true;
+    assert!(!g.searches_for_player(npc));
+    g.toggles.actors_ai_off = false;
+    assert!(g.searches_for_player(npc));
+
+    // One that would not attack the player at its last settle: no [CAUTION], no gate.
+    g.awareness.calm_to_player.insert(npc);
+    assert!(!g.searches_for_player(npc) && !g.hunts_player(npc));
+    assert_eq!(experience::hunters(&g), 0);
+    // In Combat with the player it still fights it ([DANGER]) and holds the gate.
+    let mut fighting = Awareness { state: State::Combat, ..searching.clone() };
+    fighting.targets.insert(player, Target { band: Band::Detected, value: 10.0, ..target });
+    g.awareness.actors.insert(npc, fighting);
+    assert!(g.fights_player(npc) && g.hunts_player(npc));
+    assert!(!g.searches_for_player(npc));
+    g.world.set_enabled(npc, false).unwrap();
+    assert!(!g.fights_player(npc) && !g.hunts_player(npc), "a disabled actor fights nobody");
+    g.world.set_enabled(npc, true).unwrap();
+    g.awareness.calm_to_player.clear();
+
+    // The settle works the set out: calm exactly when it would not attack the player; a
+    // StartCombat order is hostility.
+    // (An alarm about the player keeps it Alert through the settle.)
+    let mut alarmed = searching.clone();
+    alarmed.alarm(player, [0.0; 3], 10.0, Cause::LostTarget, g.time, &Timers::default());
+    g.awareness.actors.insert(npc, alarmed.clone());
+    assert!(!g.would_attack(npc, player), "the fixture's NPC is no enemy of the player");
+    g.settle_awareness();
+    assert_eq!(g.awareness.get(npc).map(|a| a.state), Some(State::Alert));
+    assert!(g.awareness.calm_to_player.contains(&npc));
+    assert!(!g.searches_for_player(npc) && !g.hunts_player(npc));
+    assert_eq!(experience::hunters(&g), 0);
+    g.awareness.forced.insert((npc, player));
+    assert!(g.would_attack(npc, player), "an order to fight the player is hostility");
+    g.settle_awareness();
+    assert!(!g.awareness.calm_to_player.contains(&npc));
+    assert_eq!(g.searches_for_player(npc), g.awareness.get(npc).is_some_and(|a| a.state.searching()));
+    // Gone from the table: gone from the set.
+    g.awareness.actors.clear();
+    g.awareness.forced.clear();
+    g.awareness.calm_to_player.insert(npc);
+    g.settle_awareness();
+    assert!(g.awareness.calm_to_player.is_empty());
 }
 
 /// `Begin MenuMode 1` runs for any of the Pip-Boy's menus; `Begin MenuMode 1007` under a
@@ -3188,7 +3604,7 @@ fn udf_fixture() -> Fixture {
             "scn TestMap\narray_var m\nBegin Function {m}\n  let TestGlobal := Sv_Length (m[\"eventName\"]) * 10 + Sv_Length (m[\"eventSender\"])\nEnd\n".to_string(),
         ),
         // A call on an empty reference behind a classic `&&` (EDEScript's shape, #1112).
-        (0x0000_0905u32, "TestEmpty", "scn TestEmpty\nref r\nint n\nBegin Function {n}\n  if n == 1 && r.GetDisabled == 0\n  endif\nEnd\n".to_string()),
+        (0x0000_0905u32, "TestEmpty", "scn TestEmpty\nref r\nint n\nBegin Function {n}\n  if n == 1 && r.GetPos X == 0\n  endif\nEnd\n".to_string()),
         // Functions that return a lambda (#1088): two in one unit, one in another.
         (0x0000_0906u32, "TestMaker", "scn TestMaker\nint k\nint w\nBegin Function {w}\n  if w\n    SetFunctionValue ({k} => k + 100)\n  else\n    SetFunctionValue ({k} => k * 2)\n  endif\nEnd\n".to_string()),
         (0x0000_0907u32, "TestMaker2", "scn TestMaker2\nint k\nBegin Function {}\n  SetFunctionValue ({k} => k - 1)\nEnd\n".to_string()),
@@ -3309,6 +3725,127 @@ endif"), 8.0);
     // Behind a classic `&&` (EDEScript's shape), the line after it runs too.
     assert_eq!(global_after(&f, "let TestGlobal := Call TestEmpty 1
 let TestGlobal := 9"), 9.0);
+}
+
+#[test]
+fn con_setgamesetting_resolves_gmst_form_ref_edid() {
+    let gmst = record(
+        b"GMST",
+        0,
+        0x0003_3BC2,
+        &[sub(b"EDID", z("fSneakBaseValue")), sub(b"DATA", (-25.0f32).to_le_bytes().to_vec())],
+    );
+    let plugin = [tes4(), top(b"GMST", &gmst)].concat();
+    let plugins = vec![Plugin::parse(&plugin, "Gmst.esm".into()).unwrap()];
+    let lo = LoadOrder::new(&plugins).unwrap();
+    let schema = schema();
+    let (table, j) = catalogue();
+    let forms = FormStore::build(&lo, &schema);
+    let refs = RefTable::build(&lo, &schema);
+    let data = GameData::build(&lo, &schema, table, &j, &refs);
+    let f = Fixture { data, forms, refs };
+    let mut g = game(&f);
+    g.cfg.strict = false;
+    g.run_source("con_SetGameSetting fSneakBaseValue -10", Default::default()).expect("compiles");
+    assert_eq!(g.world.setting_f32("fSneakBaseValue"), Some(-10.0));
+    let errs: Vec<_> = g.events.iter().filter(|e| matches!(e.kind, EventKind::ScriptError { .. })).collect();
+    assert!(errs.is_empty(), "expected zero script errors, got: {errs:?}");
+}
+
+#[test]
+fn get_actor_aggro_radius_violated_reports_violation_state() {
+    let f = udf_fixture();
+    let mut g = game(&f);
+    let actor = FormId::PLAYER_REF;
+    let make_ctx = |on: Option<FormId>| fnv_game::functions::Ctx {
+        unit: std::sync::Arc::from("test"),
+        opcode: 0x1076,
+        on,
+        self_ref: None,
+        action_ref: None,
+        quest: None,
+        inst: None,
+        in_condition: false,
+    };
+    let args = fnv_game::functions::Args(&[]);
+
+    // Registered in both fnv-game's dispatch table and fnv-script's FunctionTable catalogue.
+    assert!(fnv_game::functions::lookup(0x1076).is_some(), "GetActorAggroRadiusViolated (0x1076) must be registered");
+    assert_eq!(f.data.table.get(0x1076).map(|r| r.name.as_str()), Some("GetActorAggroRadiusViolated"));
+    assert_eq!(f.data.table.by_name("GetActorAggroRadiusViolated"), Some(0x1076));
+
+    // Clean state, missing subject, and null FormId(0) all return 0.
+    assert_eq!(fnv_game::aggro::get_actor_aggro_radius_violated(&mut g, &make_ctx(Some(actor)), &args).unwrap(), Value::ZERO);
+    assert_eq!(fnv_game::aggro::get_actor_aggro_radius_violated(&mut g, &make_ctx(None), &args).unwrap(), Value::ZERO);
+    assert_eq!(fnv_game::aggro::get_actor_aggro_radius_violated(&mut g, &make_ctx(Some(FormId(0))), &args).unwrap(), Value::ZERO);
+    assert_eq!(g.run_query("Begin Function {}\nSetFunctionValue (Player.GetActorAggroRadiusViolated)\nEnd\n", Default::default()).unwrap(), fnv_script::vm::XVal::Num(0.0));
+
+    // Active aggro_inside reports 1 (both direct handler and compiled script).
+    g.provocations.aggro_inside.insert(actor);
+    assert_eq!(fnv_game::aggro::get_actor_aggro_radius_violated(&mut g, &make_ctx(Some(actor)), &args).unwrap(), Value::Num(1.0));
+    assert_eq!(g.run_query("Begin Function {}\nSetFunctionValue (Player.GetActorAggroRadiusViolated)\nEnd\n", Default::default()).unwrap(), fnv_script::vm::XVal::Num(1.0));
+
+    // Active aggro_warnings alone also reports 1, while null/missing subjects still return 0.
+    g.provocations.aggro_inside.remove(&actor);
+    g.provocations.aggro_warnings.insert(actor, (1, 0.0));
+    assert_eq!(fnv_game::aggro::get_actor_aggro_radius_violated(&mut g, &make_ctx(Some(actor)), &args).unwrap(), Value::Num(1.0));
+    assert_eq!(g.run_query("Begin Function {}\nSetFunctionValue (Player.GetActorAggroRadiusViolated)\nEnd\n", Default::default()).unwrap(), fnv_script::vm::XVal::Num(1.0));
+    assert_eq!(fnv_game::aggro::get_actor_aggro_radius_violated(&mut g, &make_ctx(None), &args).unwrap(), Value::ZERO);
+    assert_eq!(fnv_game::aggro::get_actor_aggro_radius_violated(&mut g, &make_ctx(Some(FormId(0))), &args).unwrap(), Value::ZERO);
+}
+
+#[test]
+fn null_ref_queries_silently_return_zero_without_call_failed() {
+    const GLOB: u32 = 0x0000_0800;
+    const ACTI: u32 = 0x0000_0801;
+    const FLST: u32 = 0x0000_0802;
+    const CELL_: u32 = 0x0000_0803;
+    const REF: u32 = 0x0000_0804;
+    let glob = record(b"GLOB", 0, GLOB, &[sub(b"EDID", z("TestGlobal")), sub(b"FNAM", vec![b'f']), sub(b"FLTV", 0f32.to_le_bytes().to_vec())]);
+    let acti = record(b"ACTI", 0, ACTI, &[sub(b"EDID", z("TestListItemBase"))]);
+    let flst = record(b"FLST", 0, FLST, &[sub(b"EDID", z("TestItemList")), sub(b"LNAM", ACTI.to_le_bytes().to_vec())]);
+    let cell = record(b"CELL", 0, CELL_, &[sub(b"EDID", z("TestListCell"))]);
+    let refr = record(b"REFR", 0, REF, &[sub(b"EDID", z("TestListItemREF")), sub(b"NAME", ACTI.to_le_bytes().to_vec()), sub(b"DATA", vec![0; 24])]);
+    let children = group(CELL_.to_le_bytes(), 6, &group(CELL_.to_le_bytes(), 9, &refr));
+    let bytes = [
+        tes4(),
+        top(b"GLOB", &glob),
+        top(b"ACTI", &acti),
+        top(b"FLST", &flst),
+        top(b"CELL", &group(0i32.to_le_bytes(), 2, &group(0i32.to_le_bytes(), 3, &[cell, children].concat()))),
+    ]
+    .concat();
+    let plugins = vec![Plugin::parse(&bytes, "NullRefQueries.esm".into()).unwrap()];
+    let lo = LoadOrder::new(&plugins).unwrap();
+    let schema = schema();
+    let (table, j) = catalogue();
+    let forms = FormStore::build(&lo, &schema);
+    let refs = RefTable::build(&lo, &schema);
+    let data = GameData::build(&lo, &schema, table, &j, &refs);
+    let f = Fixture { data, forms, refs };
+
+    let mut g = game(&f);
+    g.cfg.strict = false;
+    let before = g.events.len();
+    g.run_source(
+        "ref rNull\n\
+         ref rNullList\n\
+         ref r\n\
+         ref rList\n\
+         let r := TestListItemREF\n\
+         let rList := TestItemList\n\
+         if rNull.GetDisabled == 0 && rNull.GetDead == 0 && rNull.GetLocked == 0 && rNull.GetDistance Player == 0 && rNull.IsInList rNullList == 0 && rNull.IsInList rList == 0 && Player.GetDistance rNull == 0 && Player.IsInList rNullList == 0 && r.IsInList rList == 1 && Player.IsInList rList == 0\n\
+           let TestGlobal := 42\n\
+         endif",
+        Default::default(),
+    )
+    .expect("compiles");
+    assert_eq!(g.world.global(f.data.by_edid("TestGlobal").unwrap()).unwrap(), 42.0);
+    let failed: Vec<_> = g.events[before..]
+        .iter()
+        .filter(|e| matches!(e.kind, EventKind::CallFailed { .. }))
+        .collect();
+    assert!(failed.is_empty(), "expected zero CallFailed on silent null-ref queries, got: {failed:?}");
 }
 
 #[test]
@@ -3458,6 +3995,385 @@ fn event_handlers_are_set_dispatched_filtered_and_removed() {
 }
 
 #[test]
+fn is_event_handler_first_and_last_match_execution_priority_order() {
+    use fnv_script::vm::XVal;
+    let f = udf_fixture();
+    let mut g = game(&f);
+    let q = |g: &mut fnv_game::Game, body: &str| {
+        g.run_query(&format!("Begin Function {{ }}\n{body}\nEnd\n"), Default::default()).unwrap()
+    };
+    q(
+        &mut g,
+        "SetEventHandler \"W6Ev\" TestSet \"priority\"::10
+         SetEventHandler \"W6Ev\" TestMap \"priority\"::5
+         SetEventHandler \"W6Ev\" TestAdd \"priority\"::5
+         SetEventHandler \"W6Ev\" TestSet \"priority\"::1",
+    );
+    // Highest priority (10) is first (1) and not last (0).
+    assert_eq!(q(&mut g, "SetFunctionValue (IsEventHandlerFirst \"W6Ev\" TestSet 10)"), XVal::Num(1.0));
+    assert_eq!(q(&mut g, "SetFunctionValue (IsEventHandlerLast \"W6Ev\" TestSet 10)"), XVal::Num(0.0));
+    // Tied middle priority (5) is neither first nor last.
+    assert_eq!(q(&mut g, "SetFunctionValue (IsEventHandlerFirst \"W6Ev\" TestMap 5)"), XVal::Num(0.0));
+    assert_eq!(q(&mut g, "SetFunctionValue (IsEventHandlerLast \"W6Ev\" TestMap 5)"), XVal::Num(0.0));
+    // Lowest priority (1) is not first (0) and is last (1).
+    assert_eq!(q(&mut g, "SetFunctionValue (IsEventHandlerFirst \"W6Ev\" TestSet 1)"), XVal::Num(0.0));
+    assert_eq!(q(&mut g, "SetFunctionValue (IsEventHandlerLast \"W6Ev\" TestSet 1)"), XVal::Num(1.0));
+    // Unregistered priority (99) is 0 for both.
+    assert_eq!(q(&mut g, "SetFunctionValue (IsEventHandlerFirst \"W6Ev\" TestSet 99)"), XVal::Num(0.0));
+    assert_eq!(q(&mut g, "SetFunctionValue (IsEventHandlerLast \"W6Ev\" TestSet 99)"), XVal::Num(0.0));
+}
+
+#[test]
+fn on_disable_and_on_enable_fire_pre_update_with_null_self() {
+    use fnv_script::vm::XVal;
+    let f = fixture();
+    let mut g = game(&f);
+    g.new_game();
+    let q = |g: &mut fnv_game::Game, body: &str| {
+        g.run_query(
+            &format!("int afterDis\nint afterEn\nBegin Function {{ }}\n{body}\nEnd\n"),
+            Default::default(),
+        )
+        .unwrap()
+    };
+    let res = q(
+        &mut g,
+        "set TestGlobal to 0
+         SetEventHandler \"OnDisable\" (Begin Function {ref r, int z}
+           if eval (GetSelfAlt == 0) && (r == TestActivatorREF) && (z == 0) && (r.GetDisabled == 0)
+             let TestGlobal := TestGlobal + 1
+           endif
+         End)
+         SetEventHandler \"OnEnable\" (Begin Function {ref r, int z}
+           if eval (GetSelfAlt == 0) && (r == TestActivatorREF) && (z == 0) && (r.GetDisabled == 1)
+             let TestGlobal := TestGlobal + 10
+           endif
+         End)
+         TestActivatorREF.Disable 0
+         let afterDis := TestActivatorREF.GetDisabled
+         TestActivatorREF.Enable 0
+         let afterEn := TestActivatorREF.GetDisabled
+         SetFunctionValue (afterDis * 10 + afterEn)",
+    );
+    assert!(
+        !g.events.iter().any(|e| matches!(e.kind, fnv_game::trace::EventKind::ScriptError { .. })),
+        "unexpected script error: {:?}",
+        g.events
+    );
+    assert_eq!(res, XVal::Num(10.0));
+    assert_eq!(g.world.global(FormId(GLOBAL)).unwrap(), 11.0);
+}
+
+#[test]
+fn on_disable_and_on_enable_reentrancy_does_not_recurse_or_duplicate_events() {
+    use fnv_game::trace::EventKind;
+    use fnv_script::vm::XVal;
+    let f = fixture();
+    let mut g = game(&f);
+    g.new_game();
+    let res = g
+        .run_query(
+            "int afterDis
+             int afterEn
+             Begin Function { }
+               set TestGlobal to 0
+               SetEventHandler \"OnDisable\" (Begin Function {ref r, int z}
+                 let TestGlobal := TestGlobal + 1
+                 r.Disable 0
+               End)
+               SetEventHandler \"OnEnable\" (Begin Function {ref r, int z}
+                 let TestGlobal := TestGlobal + 10
+                 r.Enable 0
+               End)
+               TestActivatorREF.Disable 0
+               let afterDis := TestActivatorREF.GetDisabled
+               TestActivatorREF.Enable 0
+               let afterEn := TestActivatorREF.GetDisabled
+               SetFunctionValue (afterDis * 10 + afterEn)
+             End",
+            Default::default(),
+        )
+        .unwrap();
+    assert!(
+        !g.events.iter().any(|e| matches!(e.kind, EventKind::ScriptError { .. })),
+        "unexpected script error on reentrant Disable/Enable: {:?}",
+        g.events
+    );
+    assert_eq!(res, XVal::Num(10.0));
+    assert_eq!(g.world.global(FormId(GLOBAL)).unwrap(), 11.0);
+    let dis_count = g.events.iter().filter(|e| matches!(e.kind, EventKind::RefDisabled { .. })).count();
+    let en_count = g.events.iter().filter(|e| matches!(e.kind, EventKind::RefEnabled { .. })).count();
+    assert_eq!(dis_count, 1, "expected exactly 1 RefDisabled event");
+    assert_eq!(en_count, 1, "expected exactly 1 RefEnabled event");
+}
+
+#[test]
+fn get_explosion_hit_damage_returns_minus_one_outside_handler() {
+    use fnv_script::vm::XVal;
+    let f = udf_fixture();
+    let mut g = game(&f);
+    let q = |g: &mut fnv_game::Game, body: &str| {
+        g.run_query(&format!("Begin Function {{ }}\n{body}\nEnd\n"), Default::default()).unwrap()
+    };
+    assert_eq!(q(&mut g, "SetFunctionValue (GetExplosionHitDamage)"), XVal::Num(-1.0));
+    // SetExplosionHitDamage outside a handler is a no-op and does not change the -1.0 sentinel.
+    q(&mut g, "SetExplosionHitDamage 42");
+    assert_eq!(q(&mut g, "SetFunctionValue (GetExplosionHitDamage)"), XVal::Num(-1.0));
+    // Inside a ShowOff:OnExplosionHit handler, GetExplosionHitDamage reads the live pre-armor
+    // damage (100.0) and SetExplosionHitDamage 30 returns 30.0; after exit it reverts to -1.0.
+    q(
+        &mut g,
+        "set TestGlobal to 0
+         SetEventHandler \"ShowOff:OnExplosionHit\" (Begin Function {ref target, ref source}
+           let TestGlobal := GetExplosionHitDamage
+           SetExplosionHitDamage 30
+         End)",
+    );
+    let out = g.explosion_hit(FormId::PLAYER_REF, 100.0);
+    assert_eq!(g.world.global(FormId(0x0000_0800)).unwrap(), 100.0);
+    assert_eq!(out, 30.0);
+    assert_eq!(q(&mut g, "SetFunctionValue (GetExplosionHitDamage)"), XVal::Num(-1.0));
+}
+
+#[test]
+fn on_actor_equip_and_unequip_aliases_self_and_pre_unequip() {
+    use fnv_script::vm::XVal;
+    let f = fixture();
+    let mut g = game(&f);
+    g.new_game();
+    let q = |g: &mut fnv_game::Game, body: &str| {
+        g.run_query(
+            &format!("ref cbEq\nref cbUn\nint g1\nint g2\nint r1\nint r2\nint ok\nBegin Function {{ }}\n{body}\nEnd\n"),
+            Default::default(),
+        )
+        .unwrap()
+    };
+    let res = q(
+        &mut g,
+        "set TestGlobal to 0
+         TestNpcREF.AddItem TestWeapon 1 1
+         let cbEq := (Begin Function {ref a, ref it}
+           let TestGlobal := TestGlobal + 1000
+           if eval (GetSelfAlt == 0)
+             let TestGlobal := TestGlobal + 1
+           endif
+           if eval (GetCurrentEventName == \"onactorequip\")
+             let TestGlobal := TestGlobal + 2
+           endif
+         End)
+         let cbUn := (Begin Function {ref a, ref it}
+           let TestGlobal := TestGlobal + 2000
+           if eval (GetSelfAlt == 0)
+             let TestGlobal := TestGlobal + 10
+           endif
+           if eval (a.GetEquipped it)
+             let TestGlobal := TestGlobal + 100
+           endif
+           if eval (GetCurrentEventName == \"onactorunequip\")
+             let TestGlobal := TestGlobal + 200
+           endif
+         End)
+         SetEventHandler \"OnActorEquip\" cbEq
+         SetEventHandler \"OnActorUnequip\" cbUn
+         let g1 := Ar_Size (GetEventHandlers \"OnEquip\")
+         let g2 := Ar_Size (GetEventHandlers \"OnUnequip\")
+         TestNpcREF.EquipItem TestWeapon 0 1
+         let ok := (TestNpcREF.GetEquipped TestWeapon)
+         TestNpcREF.UnequipItem TestWeapon 0 1
+         let r1 := RemoveEventHandler \"OnEquip\" cbEq
+         let r2 := RemoveEventHandler \"OnUnequip\" cbUn
+         SetFunctionValue (ok * 10000 + (g1 == 1) * 1000 + (g2 == 1) * 100 + (r1 == 1) * 10 + (r2 == 1))",
+    );
+    assert!(
+        !g.events.iter().any(|e| matches!(e.kind, fnv_game::trace::EventKind::ScriptError { .. })),
+        "unexpected script error: {:?}",
+        g.events
+    );
+    assert_eq!(res, XVal::Num(11111.0));
+    assert_eq!(g.world.global(FormId(GLOBAL)).unwrap(), 3313.0);
+}
+
+#[test]
+fn remove_event_handler_respects_priority_and_zero_wildcard() {
+    use fnv_script::vm::XVal;
+    let f = udf_fixture();
+    let mut g = game(&f);
+    let q = |g: &mut fnv_game::Game, body: &str| {
+        g.run_query(&format!("Begin Function {{ }}\n{body}\nEnd\n"), Default::default()).unwrap()
+    };
+    q(
+        &mut g,
+        "SetEventHandler \"W6Rem\" TestSet \"priority\"::10
+         SetEventHandler \"W6Rem\" TestSet \"priority\"::5
+         SetEventHandler \"W6Rem\" TestSet \"priority\"::1",
+    );
+    // Removing priority 5 removes only priority 5; repeat returns 0.
+    assert_eq!(q(&mut g, "SetFunctionValue (RemoveEventHandler \"W6Rem\" TestSet \"priority\"::5)"), XVal::Num(1.0));
+    assert_eq!(q(&mut g, "SetFunctionValue (RemoveEventHandler \"W6Rem\" TestSet \"priority\"::5)"), XVal::Num(0.0));
+    assert_eq!(q(&mut g, "array_var a\nlet a := GetEventHandlers \"W6Rem\"\nSetFunctionValue ((Ar_HasKey a 10) * 100 + (Ar_HasKey a 5) * 10 + (Ar_HasKey a 1))"), XVal::Num(101.0));
+    // Priority 10 and 1 remain (2 priority buckets); priority 0 removes both.
+    assert_eq!(q(&mut g, "SetFunctionValue (Ar_Size (GetEventHandlers \"W6Rem\"))"), XVal::Num(2.0));
+    assert_eq!(q(&mut g, "SetFunctionValue (RemoveEventHandler \"W6Rem\" TestSet \"priority\"::0)"), XVal::Num(1.0));
+    assert_eq!(q(&mut g, "DispatchEventAlt \"W6Rem\" 77\nSetFunctionValue TestGlobal"), XVal::Num(0.0));
+    assert_eq!(q(&mut g, "SetFunctionValue (RemoveEventHandler \"W6Rem\" TestSet)"), XVal::Num(0.0));
+}
+
+#[test]
+fn jip_quest_stage_handler_exact_stage_zero_and_duplicate_return() {
+    use fnv_script::vm::XVal;
+    let f = fixture();
+    let mut g = game(&f);
+    g.new_game();
+    let q = |g: &mut fnv_game::Game, body: &str| {
+        g.run_query(
+            &format!("ref cb10\nref cb0\nint r1\nint r2\nint r3\nint r4\nBegin Function {{ }}\n{body}\nEnd\n"),
+            Default::default(),
+        )
+        .unwrap()
+    };
+    let res = q(
+        &mut g,
+        "set TestGlobal to 0
+         let cb10 := (Begin Function {ref qst, int stg}
+           if eval (GetSelfAlt == 0) && (qst == Q) && (stg == 10) && (GetStage Q == 10)
+             let TestGlobal := TestGlobal + 1
+           endif
+         End)
+         let cb0 := (Begin Function {ref qst, int stg}
+           let TestGlobal := TestGlobal + 100
+         End)
+         let r1 := SetOnQuestStageEventHandler cb10 1 Q 10
+         let r2 := SetOnQuestStageEventHandler cb10 1 Q 10
+         SetOnQuestStageEventHandler cb0 1 Q 0
+         SetStage Q 10
+         let r3 := SetOnQuestStageEventHandler cb10 0 Q 10
+         let r4 := SetOnQuestStageEventHandler cb10 0 Q 10
+         SetFunctionValue (r1 * 1000 + r2 * 100 + r3 * 10 + r4)",
+    );
+    assert!(
+        !g.events.iter().any(|e| matches!(e.kind, fnv_game::trace::EventKind::ScriptError { .. })),
+        "unexpected script error: {:?}",
+        g.events
+    );
+    // ret=1,0,1,0 (add=1, dup=0, rem=1, miss=0)
+    assert_eq!(res, XVal::Num(1010.0));
+    // cb10 fired once with GetSelfAlt==0 & POST-update GetStage==10 (+1); cb0 (stage 0) did NOT fire on stage 10.
+    assert_eq!(g.world.global(FormId(GLOBAL)).unwrap(), 1.0);
+}
+
+#[test]
+fn dispatch_event_returns_one_and_overwrites_info_map_keys() {
+    use fnv_script::vm::XVal;
+    let f = udf_fixture();
+    let mut g = game(&f);
+    let q = |g: &mut fnv_game::Game, body: &str| {
+        g.run_query(
+            &format!("array_var m\nint r1\nint r2\nint ok\nBegin Function {{ }}\n{body}\nEnd\n"),
+            Default::default(),
+        )
+        .unwrap()
+    };
+    let res = q(
+        &mut g,
+        "SetEventHandler \"W6DEv\" (Begin Function {array_var a}
+           let a[\"mut\"] := 1
+         End)
+         let r1 := DispatchEvent \"W6DEv\"
+         let m := Ar_Construct \"stringmap\"
+         let m[\"eventName\"] := \"Wrong\"
+         let m[\"eventSender\"] := \"OldSnd\"
+         let r2 := DispatchEvent \"W6DEv\" m \"NewSnd\"
+         let ok := r1 * 1000 + r2 * 100
+         if eval (m[\"mut\"] == 1)
+           let ok := ok + 10
+         endif
+         if eval (m[\"eventName\"] == \"W6DEv\") && (m[\"eventSender\"] == \"NewSnd\")
+           let ok := ok + 1
+         endif
+         SetFunctionValue ok",
+    );
+    assert_eq!(res, XVal::Num(1111.0));
+    // Case-variant caller keys ("EventName", "eventsender") must overwrite in place rather than
+    // pushing duplicate entries into the stringmap.
+    let res_case = q(
+        &mut g,
+        "let m := Ar_Construct \"stringmap\"
+         let m[\"EventName\"] := \"Wrong\"
+         let m[\"eventsender\"] := \"OldSnd\"
+         let r1 := DispatchEvent \"W6DEv\" m \"CaseSnd\"
+         let ok := r1 * 1000
+         if eval (Ar_Size m == 3)
+           let ok := ok + 100
+         endif
+         if eval (m[\"eventName\"] == \"W6DEv\") && (m[\"eventSender\"] == \"CaseSnd\")
+           let ok := ok + 10
+         endif
+         if eval (m[\"EventName\"] == \"W6DEv\") && (m[\"eventsender\"] == \"CaseSnd\")
+           let ok := ok + 1
+         endif
+         SetFunctionValue ok",
+    );
+    assert_eq!(res_case, XVal::Num(1111.0));
+}
+
+#[test]
+fn set_event_handler_and_alt_deduplicate_identical_registrations() {
+    use fnv_script::vm::XVal;
+    let f = udf_fixture();
+    let mut g = game(&f);
+    let q = |g: &mut fnv_game::Game, body: &str| {
+        g.run_query(&format!("ref cb\nint r1\nint r2\nint r3\nBegin Function {{ }}\n{body}\nEnd\n"), Default::default()).unwrap()
+    };
+    // SetEventHandler: duplicate returns 0 and dispatches once.
+    assert_eq!(
+        q(
+            &mut g,
+            "let cb := (Begin Function {int x}
+               let TestGlobal := TestGlobal + x
+             End)
+             let r1 := SetEventHandler \"W6Dup\" cb
+             let r2 := SetEventHandler \"W6Dup\" cb
+             DispatchEventAlt \"W6Dup\" 1
+             SetFunctionValue (r1 * 10 + r2)",
+        ),
+        XVal::Num(10.0)
+    );
+    assert_eq!(g.world.global(FormId(0x0000_0800)).unwrap(), 1.0);
+    // SetEventHandlerAlt: duplicate with identical filter returns 0 and dispatches once;
+    // distinct priority is accepted.
+    assert_eq!(
+        q(
+            &mut g,
+            "let cb := (Begin Function {int x}
+               let TestGlobal := TestGlobal + x
+             End)
+             let r1 := SetEventHandlerAlt \"W6DupAlt\" cb 1::5
+             let r2 := SetEventHandlerAlt \"W6DupAlt\" cb 1::5
+             DispatchEventAlt \"W6DupAlt\" 5
+             let r3 := SetEventHandlerAlt \"W6DupAlt\" cb 1::5 \"priority\"::2
+             SetFunctionValue (r1 * 100 + r2 * 10 + r3)",
+        ),
+        XVal::Num(101.0)
+    );
+    assert_eq!(g.world.global(FormId(0x0000_0800)).unwrap(), 6.0);
+    // Multiset filter equality: repeated filter pairs (1::5, 1::5) must not match distinct
+    // pairs of equal length (1::5, 2::6), while reordered identical pairs (2::6, 1::5) deduplicate.
+    assert_eq!(
+        q(
+            &mut g,
+            "let cb := (Begin Function {int x, int y}
+               let TestGlobal := TestGlobal + x + y
+             End)
+             let r1 := SetEventHandlerAlt \"W6DupMulti\" cb 1::5 1::5
+             let r2 := SetEventHandlerAlt \"W6DupMulti\" cb 1::5 2::6
+             let r3 := SetEventHandlerAlt \"W6DupMulti\" cb 2::6 1::5
+             SetFunctionValue (r1 * 100 + r2 * 10 + r3)",
+        ),
+        XVal::Num(110.0)
+    );
+}
+
+#[test]
 fn get_game_loaded_and_restarted_are_true_once_per_script() {
     // [documented: GetGameLoaded; GetGameRestarted] once per script after a load / per
     // session; a session's SetEventHandler registrations carry over a load.
@@ -3580,6 +4496,141 @@ End
 }
 
 #[test]
+fn refresh_items_list_sets_one_shot_transient_request() {
+    use fnv_script::vm::XVal;
+    let f = udf_fixture();
+    let mut g = game(&f);
+    let q = |g: &mut fnv_game::Game, body: &str| {
+        g.run_query(&format!("Begin Function {{ }}\n{body}\nEnd\n"), Default::default())
+    };
+    assert!(!g.refresh_items_list_pending());
+    assert!(!g.take_refresh_items_list());
+
+    // Calling RefreshItemsList returns 0 and latches a pending request; repeated calls coalesce.
+    assert_eq!(q(&mut g, "SetFunctionValue (RefreshItemsList)"), Ok(XVal::Num(0.0)));
+    assert!(g.refresh_items_list_pending());
+    assert_eq!(q(&mut g, "RefreshItemsList"), Ok(XVal::Num(0.0)));
+    assert!(g.refresh_items_list_pending());
+
+    // The request is transient (not carried across snapshot/restore).
+    let snap = g.snapshot();
+    let restored = Game::restore(&f.data, World::restore(&f.forms, &f.refs, &snap.sim).unwrap(), g.cfg, &snap).unwrap();
+    assert!(!restored.refresh_items_list_pending());
+
+    // Engine consumption is one-shot.
+    assert!(g.take_refresh_items_list());
+    assert!(!g.refresh_items_list_pending());
+    assert!(!g.take_refresh_items_list());
+}
+
+#[test]
+fn set_delay_elapsed_returns_zero_and_updates_remaining_delay() {
+    // [observed 2026-11-24: w6t2_31_xnvse_items_ammo_rounds_and_ingrid -> del=0.00]
+    use fnv_script::vm::XVal;
+    let q_data = [vec![1u8, 0, 0, 0], 5.0f32.to_le_bytes().to_vec()].concat();
+    let quest = record(b"QUST", 0, 0x0000_0820, &[sub(b"EDID", z("TestDelayQuest")), sub(b"DATA", q_data)]);
+    let bytes = [tes4(), top(b"QUST", &quest)].concat();
+    let plugins = vec![Plugin::parse(&bytes, "DelayQuest.esm".into()).unwrap()];
+    let lo = LoadOrder::new(&plugins).unwrap();
+    let schema = schema();
+    let (table, j) = catalogue();
+    let forms = FormStore::build(&lo, &schema);
+    let refs = RefTable::build(&lo, &schema);
+    let data = GameData::build(&lo, &schema, table, &j, &refs);
+    let f = Fixture { data, forms, refs };
+    let mut g = game(&f);
+    let q = |g: &mut fnv_game::Game, body: &str| {
+        g.run_query(&format!("Begin Function {{ }}\n{body}\nEnd\n"), Default::default()).unwrap()
+    };
+
+    // SetDelayElapsed returns 0.0 (not secs) and adjusts remaining delay.
+    assert_eq!(q(&mut g, "SetFunctionValue (SetDelayElapsed TestDelayQuest 2.5)"), XVal::Num(0.0), "SetDelayElapsed returns 0.0");
+    assert_eq!(q(&mut g, "SetFunctionValue (GetDelayElapsed TestDelayQuest)"), XVal::Num(2.5), "remaining delay updated to 2.5s");
+    assert_eq!(q(&mut g, "SetFunctionValue (SetDelayElapsed TestDelayQuest 0)"), XVal::Num(0.0), "SetDelayElapsed 0 returns 0.0");
+    assert_eq!(q(&mut g, "SetFunctionValue (GetDelayElapsed TestDelayQuest)"), XVal::Num(0.0), "remaining delay updated to 0.0s");
+    // Missing/null form returns 0.0 safely.
+    assert_eq!(q(&mut g, "SetFunctionValue (SetDelayElapsed 0 2.5)"), XVal::Num(0.0), "null quest returns 0.0");
+}
+
+#[test]
+fn get_debug_mode_state_reports_combat_ai_default_and_toggles() {
+    // [observed 2026-11-24: w6t2_24_jip_fall_time_and_is_in_air_edges -> dbg(0,1,1,0,0,0,tgm=1)]
+    use fnv_script::vm::XVal;
+    let f = udf_fixture();
+    let mut g = game(&f);
+    let q = |g: &mut fnv_game::Game, body: &str| {
+        g.run_query(&format!("Begin Function {{ }}\n{body}\nEnd\n"), Default::default()).unwrap()
+    };
+    assert_eq!(q(&mut g, "SetFunctionValue (GetDebugModeState 0)"), XVal::Num(0.0), "god mode off by default");
+    assert_eq!(q(&mut g, "SetFunctionValue (GetDebugModeState 1)"), XVal::Num(1.0), "AI enabled by default");
+    assert_eq!(q(&mut g, "SetFunctionValue (GetDebugModeState 2)"), XVal::Num(1.0), "Combat AI enabled by default");
+    assert_eq!(q(&mut g, "SetFunctionValue (GetDebugModeState 3)"), XVal::Num(0.0), "collision debug off by default");
+    assert_eq!(q(&mut g, "SetFunctionValue (GetDebugModeState 4)"), XVal::Num(0.0), "borders off by default");
+    assert_eq!(q(&mut g, "SetFunctionValue (GetDebugModeState 5)"), XVal::Num(0.0), "out-of-range mode reads 0");
+
+    g.toggles.god_mode = true;
+    assert_eq!(q(&mut g, "SetFunctionValue (GetDebugModeState 0)"), XVal::Num(1.0), "tgm sets mode 0 to 1");
+    g.toggles.god_mode = false;
+    assert_eq!(q(&mut g, "SetFunctionValue (GetDebugModeState 0)"), XVal::Num(0.0));
+
+    g.toggles.actors_ai_off = true;
+    assert_eq!(q(&mut g, "SetFunctionValue (GetDebugModeState 1)"), XVal::Num(0.0), "tai sets mode 1 to 0");
+    assert_eq!(q(&mut g, "SetFunctionValue (GetDebugModeState 2)"), XVal::Num(1.0), "mode 2 stays 1 independently");
+}
+
+#[test]
+fn get_event_handlers_showoff_known_and_filter_keys() {
+    // [observed 2026-11-24: w6t2_16_xnvse_get_event_handlers_filter_keys ->
+    // empty(cross=-1,soAdd=0)|std(first,second)|alt(0,1)]
+    use fnv_script::vm::XVal;
+    let f = udf_fixture();
+    let mut g = game(&f);
+    let q = |g: &mut fnv_game::Game, body: &str| {
+        g.run_query(&format!("Begin Function {{ }}\n{body}\nEnd\n"), Default::default()).unwrap()
+    };
+
+    // Known ShowOff:* events return an empty Map (size 0), while OnCrosshairOn and unknown
+    // event names return ar_Null (size -1).
+    assert_eq!(q(&mut g, "SetFunctionValue (ar_Size (GetEventHandlers \"ShowOff:OnAdd\"))"), XVal::Num(0.0), "ShowOff:OnAdd empty Map");
+    assert_eq!(q(&mut g, "SetFunctionValue (ar_Size (GetEventHandlers \"ShowOff:OnFireWeapon\"))"), XVal::Num(0.0), "ShowOff:OnFireWeapon empty Map");
+    assert_eq!(q(&mut g, "SetFunctionValue (ar_Size (GetEventHandlers \"OnCrosshairOn\"))"), XVal::Num(-1.0), "OnCrosshairOn returns ar_Null when unregistered");
+    assert_eq!(q(&mut g, "SetFunctionValue (ar_Size (GetEventHandlers \"UnknownUserEvent\"))"), XVal::Num(-1.0), "unknown event returns ar_Null");
+    assert_eq!(q(&mut g, "SetFunctionValue (ar_Size (GetEventHandlers \"\"))"), XVal::Num(0.0), "unfiltered GetEventHandlers remains empty");
+
+    // Standard SetEventHandler stores filter StringMap keys as "first"/"second".
+    assert_eq!(
+        q(
+            &mut g,
+            "SetEventHandler \"OnActivate\" TestAdd \"first\"::PlayerREF \"second\"::TestGlobal\n\
+             array_var aAct = GetEventHandlers \"OnActivate\" TestAdd 1\n\
+             array_var aF = aAct[0][1]\n\
+             array_var aK = ar_Keys aF\n\
+             string_var sOut = sv_Construct \"%z,%z\" (aK[0]) (aK[1])\n\
+             RemoveEventHandler \"OnActivate\" TestAdd\n\
+             SetFunctionValue sOut",
+        ),
+        XVal::Str("first,second".into()),
+        "SetEventHandler filter keys are first,second"
+    );
+
+    // SetEventHandlerAlt stores filter StringMap keys as numeric index strings "0"/"1".
+    assert_eq!(
+        q(
+            &mut g,
+            "SetEventHandlerAlt \"OnActivate\" TestAdd 0::PlayerREF 1::TestGlobal\n\
+             array_var aAlt = GetEventHandlers \"OnActivate\" TestAdd 1\n\
+             array_var aF = aAlt[0][1]\n\
+             array_var aK = ar_Keys aF\n\
+             string_var sOut = sv_Construct \"%z,%z\" (aK[0]) (aK[1])\n\
+             RemoveEventHandler \"OnActivate\" TestAdd\n\
+             SetFunctionValue sOut",
+        ),
+        XVal::Str("0,1".into()),
+        "SetEventHandlerAlt filter keys are 0,1"
+    );
+}
+
+#[test]
 fn queries_run_function_scripts_and_keep_what_they_change() {
     // The runner's `query` action (Game::run_query): JIP's auxiliary variables set by one
     // query are read by the next, and the saved ones are in the snapshot.
@@ -3630,10 +4681,12 @@ fn player_value_changes_cripples_and_ragdolls_reach_their_handlers() {
     assert_eq!(g.run_query(reg, ctx()), Ok(XVal::Num(0.0)));
     let size = |g: &mut Game, s: &str| g.run_query(&format!("Begin Function {{ }}\nSetFunctionValue (PlayerREF.AuxVarSize \"{s}\")\nEnd\n"), ctx()).unwrap();
     let read = |g: &mut Game, s: &str, i: u32| g.run_query(&format!("Begin Function {{ }}\nSetFunctionValue (PlayerREF.AuxVarGetFlt \"{s}\" {i})\nEnd\n"), ctx()).unwrap();
-    // A hit is no script function, and the handler still hears of it, once, rounded.
+    // A hit is no script function, and the handler still hears of it, once, truncated
+    // (100.0 -> 94.6 truncates to 100.0 -> 94.0, delta -6.0; observed 2026-11-24:
+    // w6t2p2_10_jg_on_av_change_timed / w6t2p3_10_av_m1_exact).
     g.hit(FormId::PLAYER_REF, 5.4, fnv_game::combat::HitInfo { location: -1, ..Default::default() });
     assert_eq!(size(&mut g, "*av"), XVal::Num(1.0));
-    assert_eq!((read(&mut g, "*av", 0), read(&mut g, "*avd", 0)), (XVal::Num(16.0), XVal::Num(-5.0)));
+    assert_eq!((read(&mut g, "*av", 0), read(&mut g, "*avd", 0)), (XVal::Num(16.0), XVal::Num(-6.0)));
     // DamageAV takes the left arm to 0: crippled, limb 2; the change is told once more.
     g.run_query("Begin Function { }\nPlayerREF.DamageAV LeftAttackCondition 200\nEnd\n", ctx()).unwrap();
     assert_eq!((size(&mut g, "*limb"), read(&mut g, "*limb", 0)), (XVal::Num(1.0), XVal::Num(2.0)));
@@ -3657,7 +4710,7 @@ fn message_ex_box_ex_and_debug_print() {
         _ => None,
     }).collect();
     assert_eq!(shown, vec![(Some("n 3".into()), vec![]), (Some("Pick".into()), vec!["Ok".into(), "Cancel".into()])]);
-    assert_eq!(g.message_box.as_ref().map(|m| m.buttons), Some(2));
+    assert_eq!(g.front_box_state().map(|m| m.buttons), Some(2));
     let printed: Vec<&str> = g.events.iter().filter_map(|e| match &e.kind {
         EventKind::ScriptPrint { text, .. } => Some(text.as_str()),
         _ => None,
@@ -3786,7 +4839,7 @@ fn activator_reads_button(g: &mut Game) -> Value {
 
 /// #2925: the Broken Mr. Handy in Black Mountain waits for button 0 after a box with no
 /// buttons. The player's OK on such a box gives the script that showed it 0, once, then
-/// −1 [hypothesis: inferred from SCPT 0x000E9483]; before, the box had no `message_box`
+/// −1 (inferred from SCPT 0x000E9483; see docs/spec-notes/scripts.md); before, the box had no `message_box`
 /// and GetButtonPressed read −1 for good.
 #[test]
 fn ok_on_a_message_box_without_buttons_gives_its_script_button_0_once() {
@@ -3965,6 +5018,33 @@ fn player_control_locks_are_kept_per_plugin() {
     assert_eq!(q(&mut g, "SetFunctionValue (GetPlayerControlsDisabled)"), XVal::Num(1.0), "the vanilla getter sees them");
     q(&mut g, "EnablePlayerControlsAlt");
     assert_eq!(g.controls_locked(), [true, false, false, false, false, false, false], "the other plugin's lock stays");
+}
+
+/// Only a story script's locks hold a co-op host's guests [design: only story
+/// scenes; coop-replication.md §7.1]: a quest's lock is a story lock, an object
+/// script's on something the player uses is not, and EnablePlayerControls clears both.
+#[test]
+fn only_a_story_scripts_lock_is_a_story_lock() {
+    let f = udf_fixture();
+    let mut g = game(&f);
+    let q = |g: &mut fnv_game::Game, body: &str, ctx: fnv_game::game::RunCtx| {
+        g.run_query(&format!("Begin Function {{ }}\n{body}\nEnd\n"), ctx).unwrap();
+    };
+    let own = fnv_game::game::RunCtx { self_ref: Some(FormId::PLAYER_REF), ..Default::default() };
+    q(&mut g, "DisablePlayerControls 1 0 0 0", own);
+    assert!(g.controls_locked()[0], "the host is held");
+    assert_eq!(g.story_locks(), [false; 7], "an object script's lock is the host's own");
+    let story = fnv_game::game::RunCtx { quest: Some(FormId(0x901)), ..Default::default() };
+    q(&mut g, "DisablePlayerControls 0 1 0 0", story);
+    assert_eq!(g.story_locks(), [false, true, false, false, false, false, false], "a quest's lock goes to the guests");
+    q(&mut g, "EnablePlayerControls", fnv_game::game::RunCtx::default());
+    assert_eq!(g.story_locks(), [false; 7]);
+    assert_eq!(g.controls_locked(), [false; 7]);
+    // An NVForever mini-game's own lock (the drinking contest's) holds this game only.
+    g.other.alt_locks.insert(format!("{}drink_contest", fnv_game::nvse_other::ENGINE_GAME_LOCK_PREFIX), [true; 7]);
+    assert_eq!(g.controls_locked(), [true; 7], "the player at the table is held");
+    assert_eq!(g.story_locks(), [false; 7], "a mini-game's lock is no scene for the guests");
+    assert_eq!(g.scene_locks(), [false; 7], "nor a scene that hides the other players here");
 }
 
 /// The runner's `created:<base>` names the newest reference made at run time from a
@@ -4163,6 +5243,41 @@ fn main_loop_callbacks_of_function_scripts_outlive_a_load_unless_flag_8() {
     }
 }
 
+/// #5900: the pause menu's Mods page stands in for the original's start menu, a menu, so
+/// its frames (`Game::page_tick`) run JIP's main-loop callbacks of menu mode (flag 2) and
+/// the extender's delayed calls that run in menus, and not those of game mode only
+/// [documented: SetGameMainLoopCallback, 1 game mode, 2 menu mode; CallAfterFrames
+/// runWhen 1 "always"]. MCM Extender drives its JSON menus from such a callback
+/// (`SGMLC … 1 1 10`, its OnPauseMenuOpen.gek); none ran and its pages stayed empty.
+#[test]
+fn a_page_tick_runs_menu_mode_main_loop_callbacks_and_delayed_calls() {
+    use fnv_game::game::menus;
+    let f = udf_fixture();
+    let glob = |g: &Game| g.world.global(FormId(0x0000_0800)).unwrap();
+    let start = |source: &str| {
+        let mut g = game(&f);
+        g.run_source("set TestGlobal to 5", Default::default()).unwrap();
+        g.run_source(source, Default::default()).unwrap();
+        g
+    };
+    // TestSet sets TestGlobal to its parameter, 0 when called with none.
+    let mut g = start("SetGameMainLoopCallback TestSet 1 1 2");
+    g.tick();
+    assert_eq!(glob(&g), 5.0, "a menu-mode callback does not run in play");
+    g.page_tick(menus::START);
+    assert_eq!(glob(&g), 0.0, "it runs on the page");
+
+    let mut g = start("SetGameMainLoopCallback TestSet 1 1 1");
+    g.page_tick(menus::START);
+    assert_eq!(glob(&g), 5.0, "a game-mode callback does not run on the page");
+    g.tick();
+    assert_eq!(glob(&g), 0.0, "it runs in play");
+
+    let mut g = start("CallAfterFrames 1 TestSet 1");
+    g.page_tick(menus::START);
+    assert_eq!(glob(&g), 0.0, "a delayed call that runs always has its frame on the page");
+}
+
 #[test]
 fn console_functions_run_their_commands() {
     // #913 [documented: the Con_ pages, "Runs the console command … via a script"].
@@ -4193,6 +5308,55 @@ fn console_functions_run_their_commands() {
     assert_eq!(g.console_out, ["fDefaultFOV:Display = 80"]);
     q(&mut g, "con_RefreshINI\ncon_SaveINI").unwrap();
     assert_eq!(num(&mut g), Ok(XVal::Num(75.0)), "the files' value again");
+}
+
+/// #9048: the console's own GetINISetting / SetINISetting use the INI store the
+/// extender's `con_` functions use: Get, Set, then Get again shows the new value.
+#[test]
+fn console_ini_setting_commands_use_the_ini_store() {
+    use fnv_game::functions::console::{lookup, ConsoleCtx};
+    let mut f = udf_fixture();
+    f.data.ini_texts = vec!["[Display]\niSize W=1280\n".into()];
+    let mut g = game(&f);
+    let ctx = ConsoleCtx::default();
+    let words = |ws: &[&str]| ws.iter().map(|w| w.to_string()).collect::<Vec<_>>();
+    let get = lookup("GetINISetting").expect("GetINISetting registered");
+    let set = lookup("SetINISetting").expect("SetINISetting registered");
+    assert_eq!(get(&mut g, &ctx, &words(&["\"iSize W:Display\""])), Ok(vec!["iSize W:Display = 1280".to_string()]));
+    assert_eq!(set(&mut g, &ctx, &words(&["\"iSize W:Display\"", "1920"])), Ok(Vec::new()));
+    assert_eq!(get(&mut g, &ctx, &words(&["\"iSize W:Display\""])), Ok(vec!["iSize W:Display = 1920".to_string()]));
+    // The same store the extender's line reads.
+    g.run_query("Begin Function { }\nSetConsoleEcho 1\ncon_GetINISetting \"iSize W:Display\"\nEnd\n", fnv_game::game::RunCtx::default()).unwrap();
+    assert_eq!(g.console_out, ["iSize W:Display = 1920"]);
+    assert_eq!(get(&mut g, &ctx, &words(&["\"fNoSuch:Display\""])), Ok(vec!["No INI setting fNoSuch:Display".to_string()]));
+    assert!(set(&mut g, &ctx, &words(&["\"iSize W:Display\""])).is_err(), "a value is needed");
+}
+
+/// #6144: a script that shows a menu and closes every menu in the same frame (the Pip-Boy
+/// 2500 mod's `ShowRepairMenu`, `EquipItem`, `con_CloseAllMenus`) leaves no menu for the
+/// engine to draw.
+#[test]
+fn a_menu_shown_and_closed_in_the_same_script_is_never_drawn() {
+    use fnv_game::functions::console::ConsoleRequest;
+    let f = fixture();
+    let mut g = game(&f);
+    let run = |g: &mut fnv_game::Game, body: &str| g.run_query(&format!("Begin Function {{ }}
+{body}
+End
+"), Default::default());
+    run(&mut g, "player.ShowRepairMenu
+con_CloseAllMenus").unwrap();
+    assert!(g.repair_requests.is_empty(), "no repair menu left to draw");
+    assert_eq!(g.menu, None, "MenuMode 0");
+    assert_eq!(g.console_requests, [ConsoleRequest::CloseMenus]);
+    // Shown alone, the request waits for the engine as before.
+    run(&mut g, "player.ShowRepairMenu").unwrap();
+    assert_eq!(g.repair_requests.len(), 1);
+    assert_eq!(g.menu, Some(fnv_game::repair::REPAIR_SERVICES_MENU));
+    // JIP's CloseActiveMenu closes it the same way.
+    run(&mut g, "CloseActiveMenu").unwrap();
+    assert!(g.repair_requests.is_empty());
+    assert_eq!(g.menu, None);
 }
 
 #[test]
@@ -4395,7 +5559,10 @@ fn generic_form_lists_and_animation_lists_change_for_the_session() {
     let q = |g: &mut fnv_game::Game, body: &str| g.run_query(&format!("Begin Function {{ }}\n{body}\nEnd\n"), ctx()).unwrap();
     let glob = XVal::Ref(0x0000_0901);
     let player = XVal::Ref(FormId::PLAYER_REF.0);
-    q(&mut g, "GenericAddForm 7, PlayerREF, TestAdd, -2\nGenericAddForm 7, PlayerREF, PlayerREF, 0");
+    // On an empty list, -2 appends and returns 0 [observed: w4d_04_generic_form_neg_idx,
+    // #3802 / PR #3803]; a subsequent index 0 inserts at front and shifts it to index 1.
+    assert_eq!(q(&mut g, "SetFunctionValue (GenericAddForm 7, PlayerREF, TestAdd, -2)"), XVal::Num(0.0), "empty list -2 appends returning 0");
+    assert_eq!(q(&mut g, "SetFunctionValue (GenericAddForm 7, PlayerREF, PlayerREF, 0)"), XVal::Num(0.0));
     assert_eq!(q(&mut g, "SetFunctionValue (GenericGetForm 7, PlayerREF, 0)"), player, "index 0 put first");
     assert_eq!(q(&mut g, "SetFunctionValue (GenericGetForm 7, PlayerREF, 1)"), glob);
     assert_eq!(q(&mut g, "SetFunctionValue (GenericGetForm 7, PlayerREF, 2)"), XVal::Ref(0), "outside the list");
@@ -4403,6 +5570,19 @@ fn generic_form_lists_and_animation_lists_change_for_the_session() {
     assert_eq!(q(&mut g, "SetFunctionValue (GenericDeleteForm 7, PlayerREF, 1)"), glob);
     assert_eq!(q(&mut g, "SetFunctionValue (ar_Size (GetBaseSpellListLevSpells PlayerREF))"), XVal::Num(1.0), "the getter sees it");
     assert_eq!(q(&mut g, "SetFunctionValue (GenericGetForm 99, PlayerREF, 0)"), XVal::Ref(0), "no such list");
+    // Valid target past-end index 999 returns -1 without appending [observed: 2026-11-23,
+    // GSDocMitchellHouse (0x00103DF9), `core_13_generic_add_form_split`].
+    assert_eq!(q(&mut g, "SetFunctionValue (GenericAddForm 7, PlayerREF, TestAdd, 999)"), XVal::Num(-1.0), "valid target past-end index returns -1");
+    assert_eq!(q(&mut g, "SetFunctionValue (ar_Size (GetBaseSpellListLevSpells PlayerREF))"), XVal::Num(1.0), "past-end index does not append");
+    // Mismatched target record types and unknown list codes return -1 for Add and 0 for
+    // Get/Delete/Replace [observed: `core_13_generic_add_form_split`].
+    assert_eq!(q(&mut g, "SetFunctionValue (GenericAddForm 1, PlayerREF, TestAdd, 0)"), XVal::Num(-1.0), "mismatched target at index 0 returns -1");
+    assert_eq!(q(&mut g, "SetFunctionValue (GenericAddForm 1, PlayerREF, TestAdd, -2)"), XVal::Num(-1.0), "mismatched target at index -2 returns -1");
+    assert_eq!(q(&mut g, "SetFunctionValue (GenericAddForm 1, PlayerREF, TestAdd, 999)"), XVal::Num(-1.0), "mismatched target at index 999 returns -1");
+    assert_eq!(q(&mut g, "SetFunctionValue (GenericGetForm 1, PlayerREF, 0)"), XVal::Ref(0), "mismatched Get returns 0");
+    assert_eq!(q(&mut g, "SetFunctionValue (GenericDeleteForm 1, PlayerREF, 0)"), XVal::Ref(0), "mismatched Delete returns 0");
+    assert_eq!(q(&mut g, "SetFunctionValue (GenericReplaceForm 1, PlayerREF, TestAdd, 0)"), XVal::Ref(0), "mismatched Replace returns 0");
+    assert_eq!(q(&mut g, "SetFunctionValue (GenericAddForm 99, PlayerREF, TestAdd, 0)"), XVal::Num(-1.0), "unknown list code returns -1");
 
     q(&mut g, "AddAnimation \"a.kf\" PlayerREF\nAddAnimation \"B.kf\" PlayerREF\nAddAnimation \"A.KF\" PlayerREF");
     let nth = |g: &mut fnv_game::Game, i: u32| g.run_query(&format!("Begin Function {{ }}\nSetFunctionValue (PlayerREF.GetNthAnimation {i})\nEnd\n"), ctx()).unwrap();
@@ -4413,6 +5593,149 @@ fn generic_form_lists_and_animation_lists_change_for_the_session() {
     assert_eq!(nth(&mut g, 0), XVal::Str(String::new()));
 }
 
+// Contested rule, docs/handoff/contested-rules.md (#7902): change it only with newer evidence there.
+// contested-rule: generic-add-form-index [observed: core_13_generic_add_form_split, w4d_04_generic_form_neg_idx, w6t2p3_25_generic_form_real_flst] [hypothesis: which entry a negative GenericDeleteForm takes out]
+#[test]
+fn generic_form_lists_validate_target_type_and_past_end_index() {
+    // [observed: 2026-11-23, GSDocMitchellHouse (0x00103DF9), Fallout: New Vegas
+    // 1.4.0.525, xNVSE 6.4.9 with the 10 official base masters, clean-room script probe
+    // `core_13_generic_add_form_split`]:
+    // (a) Valid targets (RACE 0/1, NPC_ 5, FLST 13) accept index 0 (returns 0) and -2
+    //     (appends, returns n0 - 1), and reject past-end index 999 with -1 without mutating.
+    // (b) Mismatched target record types (NPC_+1, RACE+5, FLST+1) reject GenericAddForm
+    //     with -1 even at valid index 0/-2, and return 00000000 for Get/Delete/Replace.
+    use fnv_script::vm::XVal;
+    let race = record(b"RACE", 0, 0x0000_0810, &[sub(b"EDID", z("TestRace")), sub(b"HNAM", 0x0000_0811u32.to_le_bytes().to_vec()), sub(b"ENAM", 0x0000_0812u32.to_le_bytes().to_vec())]);
+    let hair = record(b"HAIR", 0, 0x0000_0811, &[sub(b"EDID", z("TestHair"))]);
+    let eyes = record(b"EYES", 0, 0x0000_0812, &[sub(b"EDID", z("TestEye"))]);
+    let pkg = record(b"PACK", 0, 0x0000_0813, &[sub(b"EDID", z("TestPkg"))]);
+    let npc = record(b"NPC_", 0, 0x0000_0814, &[sub(b"EDID", z("TestNpc")), sub(b"PKID", 0x0000_0813u32.to_le_bytes().to_vec())]);
+    let flst = record(b"FLST", 0, 0x0000_0815, &[sub(b"EDID", z("TestFlst")), sub(b"LNAM", 0x0000_0813u32.to_le_bytes().to_vec())]);
+    let flst_empty = record(b"FLST", 0, 0x0000_0816, &[sub(b"EDID", z("TestEmptyFlst"))]);
+    let flst_multi = record(
+        b"FLST",
+        0,
+        0x0000_0817,
+        &[
+            sub(b"EDID", z("TestMultiFlst")),
+            sub(b"LNAM", 0x0000_0811u32.to_le_bytes().to_vec()),
+            sub(b"LNAM", 0x0000_0812u32.to_le_bytes().to_vec()),
+            sub(b"LNAM", 0x0000_0813u32.to_le_bytes().to_vec()),
+        ],
+    );
+    let bytes = [
+        tes4(),
+        top(b"HAIR", &hair),
+        top(b"EYES", &eyes),
+        top(b"RACE", &race),
+        top(b"PACK", &pkg),
+        top(b"NPC_", &npc),
+        top(b"FLST", &[flst, flst_empty, flst_multi].concat()),
+    ]
+    .concat();
+    let plugins = vec![Plugin::parse(&bytes, "GenericLists.esm".into()).unwrap()];
+    let lo = LoadOrder::new(&plugins).unwrap();
+    let schema = schema();
+    let (table, j) = catalogue();
+    let forms = FormStore::build(&lo, &schema);
+    let refs = RefTable::build(&lo, &schema);
+    let data = GameData::build(&lo, &schema, table, &j, &refs);
+    let f = Fixture { data, forms, refs };
+    let mut g = game(&f);
+    let ctx = fnv_game::game::RunCtx::default;
+    let q = |g: &mut fnv_game::Game, body: &str| g.run_query(&format!("Begin Function {{ }}\n{body}\nEnd\n"), ctx()).unwrap();
+
+    // (a) Valid targets: RACE code 0 (Hair), RACE code 1 (Eyes), NPC_ code 5 (Packages), FLST code 13 (FormList).
+    for (code, target, item) in [(0, "TestRace", "TestHair"), (1, "TestRace", "TestEye"), (5, "TestNpc", "TestPkg"), (13, "TestFlst", "TestPkg")] {
+        assert_eq!(q(&mut g, &format!("SetFunctionValue (GenericAddForm {code}, {target}, {item}, 999)")), XVal::Num(-1.0), "code {code} on {target} rejects 999");
+        assert_eq!(q(&mut g, &format!("SetFunctionValue (GenericGetForm {code}, {target}, 1)")), XVal::Ref(0), "code {code} on {target} did not append on 999");
+        assert_eq!(q(&mut g, &format!("SetFunctionValue (GenericAddForm {code}, {target}, {item}, 0)")), XVal::Num(0.0), "code {code} on {target} inserts at 0");
+        assert_eq!(q(&mut g, &format!("SetFunctionValue (GenericAddForm {code}, {target}, {item}, -2)")), XVal::Num(1.0), "code {code} on {target} appends with -2 returning n0 - 1");
+        assert_eq!(q(&mut g, &format!("SetFunctionValue (GenericAddForm {code}, {target}, {item}, 999)")), XVal::Num(-1.0), "code {code} on {target} still rejects 999 at len 3");
+        assert_eq!(q(&mut g, &format!("SetFunctionValue (GenericGetForm {code}, {target}, 3)")), XVal::Ref(0), "code {code} on {target} len stayed 3");
+    }
+
+    // (b) Mismatched target record types: NPC_ + code 1, RACE + code 5, FLST + code 1.
+    for (code, target, item) in [(1, "TestNpc", "TestEye"), (5, "TestRace", "TestPkg"), (1, "TestFlst", "TestEye")] {
+        assert_eq!(q(&mut g, &format!("SetFunctionValue (GenericAddForm {code}, {target}, {item}, 0)")), XVal::Num(-1.0), "mismatched {target} + code {code} Add(0)");
+        assert_eq!(q(&mut g, &format!("SetFunctionValue (GenericAddForm {code}, {target}, {item}, -2)")), XVal::Num(-1.0), "mismatched {target} + code {code} Add(-2)");
+        assert_eq!(q(&mut g, &format!("SetFunctionValue (GenericAddForm {code}, {target}, {item}, 999)")), XVal::Num(-1.0), "mismatched {target} + code {code} Add(999)");
+        assert_eq!(q(&mut g, &format!("SetFunctionValue (GenericGetForm {code}, {target}, 0)")), XVal::Ref(0), "mismatched {target} + code {code} Get");
+        assert_eq!(q(&mut g, &format!("SetFunctionValue (GenericDeleteForm {code}, {target}, 0)")), XVal::Ref(0), "mismatched {target} + code {code} Delete");
+        assert_eq!(q(&mut g, &format!("SetFunctionValue (GenericReplaceForm {code}, {target}, {item}, 0)")), XVal::Ref(0), "mismatched {target} + code {code} Replace");
+    }
+
+    // (c) Negative indices on empty and non-empty FLST [observed: w4d_04_generic_form_neg_idx,
+    // #3802 / PR #3803: `emp(n0=0,d=0/0/0/0:0,r=0:0/0:1/0/0:1,a=-1/0:1/-1/-1/-1:1)`]:
+    // Empty FLST (n0=0): Delete(-1/-2/-3/oob) all return 0 leaving n=0;
+    // Replace(-1/-3/oob) return 0 leaving n=0, while Replace(-2) returns 0 AND appends (n: 0->1);
+    // Add(-1/-3/-10/oob) return -1 leaving n=0, while Add(-2) returns 0 AND appends (n: 0->1).
+    for idx in [-1, -2, -3, 99] {
+        assert_eq!(q(&mut g, &format!("SetFunctionValue (GenericDeleteForm 13, TestEmptyFlst, {idx})")), XVal::Ref(0), "empty FLST Delete({idx})");
+        assert_eq!(q(&mut g, "SetFunctionValue (ListGetCount TestEmptyFlst)"), XVal::Num(0.0), "empty FLST count stayed 0 after Delete({idx})");
+    }
+    for idx in [-1, -3, 99] {
+        assert_eq!(q(&mut g, &format!("SetFunctionValue (GenericReplaceForm 13, TestEmptyFlst, TestPkg, {idx})")), XVal::Ref(0), "empty FLST Replace({idx})");
+        assert_eq!(q(&mut g, "SetFunctionValue (ListGetCount TestEmptyFlst)"), XVal::Num(0.0), "empty FLST count stayed 0 after Replace({idx})");
+    }
+    assert_eq!(q(&mut g, "SetFunctionValue (GenericReplaceForm 13, TestEmptyFlst, TestPkg, -2)"), XVal::Ref(0), "empty FLST Replace(-2) returns 0");
+    assert_eq!(q(&mut g, "SetFunctionValue (ListGetCount TestEmptyFlst)"), XVal::Num(1.0), "empty FLST Replace(-2) appends (n: 0->1)");
+    assert_eq!(q(&mut g, "SetFunctionValue (GenericGetForm 13, TestEmptyFlst, 0)"), XVal::Ref(0x0000_0813));
+    assert_eq!(q(&mut g, "SetFunctionValue (GenericDeleteForm 13, TestEmptyFlst, 0)"), XVal::Ref(0x0000_0813));
+    assert_eq!(q(&mut g, "SetFunctionValue (ListGetCount TestEmptyFlst)"), XVal::Num(0.0));
+    for idx in [-1, -3, -10, 5] {
+        assert_eq!(q(&mut g, &format!("SetFunctionValue (GenericAddForm 13, TestEmptyFlst, TestPkg, {idx})")), XVal::Num(-1.0), "empty FLST Add({idx})");
+        assert_eq!(q(&mut g, "SetFunctionValue (ListGetCount TestEmptyFlst)"), XVal::Num(0.0), "empty FLST count stayed 0 after Add({idx})");
+    }
+    assert_eq!(q(&mut g, "SetFunctionValue (GenericAddForm 13, TestEmptyFlst, TestPkg, -2)"), XVal::Num(0.0), "empty FLST Add(-2) returns 0");
+    assert_eq!(q(&mut g, "SetFunctionValue (ListGetCount TestEmptyFlst)"), XVal::Num(1.0), "empty FLST Add(-2) appends (n: 0->1)");
+    assert_eq!(q(&mut g, "SetFunctionValue (GenericGetForm 13, TestEmptyFlst, 0)"), XVal::Ref(0x0000_0813));
+    // Exact boundary `i == n` when `n > 0` returns -1 without appending, whereas `i == 0`
+    // succeeds on an empty list (`n == 0`) [observed: w6t2p3_25_generic_form_real_flst].
+    assert_eq!(q(&mut g, "SetFunctionValue (GenericDeleteForm 13, TestEmptyFlst, 0)"), XVal::Ref(0x0000_0813));
+    assert_eq!(q(&mut g, "SetFunctionValue (ListGetCount TestEmptyFlst)"), XVal::Num(0.0));
+    assert_eq!(q(&mut g, "SetFunctionValue (GenericAddForm 13, TestEmptyFlst, TestHair, 0)"), XVal::Num(0.0), "empty FLST Add(0) inserts at 0");
+    assert_eq!(q(&mut g, "SetFunctionValue (ListGetCount TestEmptyFlst)"), XVal::Num(1.0));
+    assert_eq!(q(&mut g, "SetFunctionValue (GenericAddForm 13, TestEmptyFlst, TestEye, 1)"), XVal::Num(-1.0), "non-empty FLST (n=1) Add(1 == n) returns -1");
+    assert_eq!(q(&mut g, "SetFunctionValue (GenericAddForm 13, TestEmptyFlst, TestPkg, 2)"), XVal::Num(-1.0), "non-empty FLST (n=1) Add(2 > n) returns -1");
+    assert_eq!(q(&mut g, "SetFunctionValue (ListGetCount TestEmptyFlst)"), XVal::Num(1.0), "Add(n) did not append");
+    assert_eq!(q(&mut g, "SetFunctionValue (GenericDeleteForm 13, TestEmptyFlst, -1)"), XVal::Ref(0x0000_0811), "Delete(-1) removes sole entry");
+    assert_eq!(q(&mut g, "SetFunctionValue (GenericDeleteForm 13, TestEmptyFlst, -2)"), XVal::Ref(0), "Delete(-2) on now-empty list returns 0");
+    assert_eq!(q(&mut g, "SetFunctionValue (ListGetCount TestEmptyFlst)"), XVal::Num(0.0));
+
+    // Non-empty FLST (TestMultiFlst = [TestHair 0x811, TestEye 0x812, TestPkg 0x813], n0=3):
+    // Add: `i == n` (3) returns -1 without mutating; `0..n` inserts in-range; ONLY -2 appends (ret = n0 - 1 = 2, n = 4); -1/-3/-10/n+5 return -1.
+    assert_eq!(q(&mut g, "SetFunctionValue (GenericAddForm 13, TestMultiFlst, TestRace, 3)"), XVal::Num(-1.0), "non-empty FLST (n=3) Add(3 == n) returns -1");
+    assert_eq!(q(&mut g, "SetFunctionValue (ListGetCount TestMultiFlst)"), XVal::Num(3.0));
+    assert_eq!(q(&mut g, "SetFunctionValue (GenericAddForm 13, TestMultiFlst, TestRace, -1)"), XVal::Num(-1.0));
+    assert_eq!(q(&mut g, "SetFunctionValue (ListGetCount TestMultiFlst)"), XVal::Num(3.0));
+    assert_eq!(q(&mut g, "SetFunctionValue (GenericAddForm 13, TestMultiFlst, TestRace, -2)"), XVal::Num(2.0));
+    assert_eq!(q(&mut g, "SetFunctionValue (ListGetCount TestMultiFlst)"), XVal::Num(4.0));
+    for idx in [-3, -10, 9] {
+        assert_eq!(q(&mut g, &format!("SetFunctionValue (GenericAddForm 13, TestMultiFlst, TestRace, {idx})")), XVal::Num(-1.0), "non-empty FLST Add({idx})");
+        assert_eq!(q(&mut g, "SetFunctionValue (ListGetCount TestMultiFlst)"), XVal::Num(4.0));
+    }
+    // Replace: ONLY -2 replaces last entry (TestRace 0x810 -> TestNpc 0x814, returning 0x810);
+    // -1/-3/999 return 0 without mutating.
+    assert_eq!(q(&mut g, "SetFunctionValue (GenericReplaceForm 13, TestMultiFlst, TestNpc, -1)"), XVal::Ref(0));
+    assert_eq!(q(&mut g, "SetFunctionValue (GenericReplaceForm 13, TestMultiFlst, TestNpc, -2)"), XVal::Ref(0x0000_0810));
+    assert_eq!(q(&mut g, "SetFunctionValue (GenericGetForm 13, TestMultiFlst, 3)"), XVal::Ref(0x0000_0814));
+    assert_eq!(q(&mut g, "SetFunctionValue (GenericReplaceForm 13, TestMultiFlst, TestNpc, -3)"), XVal::Ref(0));
+    assert_eq!(q(&mut g, "SetFunctionValue (GenericReplaceForm 13, TestMultiFlst, TestNpc, 999)"), XVal::Ref(0));
+    // Delete: -1, -2, -3 each remove an entry on a non-empty list (returning non-zero and
+    // decrementing count 4->3->2->1; [observed: w4d_04_generic_form_neg_idx]); removing
+    // index 0 (head of the list: 0x811, 0x812, 0x813; see docs/spec-notes/ext-console-generic.md §3 and crates/fnv-game/src/nvse_lists.rs). OOB 999 returns 0.
+    assert_eq!(q(&mut g, "SetFunctionValue (GenericDeleteForm 13, TestMultiFlst, -1)"), XVal::Ref(0x0000_0811));
+    assert_eq!(q(&mut g, "SetFunctionValue (ListGetCount TestMultiFlst)"), XVal::Num(3.0));
+    assert_eq!(q(&mut g, "SetFunctionValue (GenericDeleteForm 13, TestMultiFlst, -2)"), XVal::Ref(0x0000_0812));
+    assert_eq!(q(&mut g, "SetFunctionValue (ListGetCount TestMultiFlst)"), XVal::Num(2.0));
+    assert_eq!(q(&mut g, "SetFunctionValue (GenericDeleteForm 13, TestMultiFlst, -3)"), XVal::Ref(0x0000_0813));
+    assert_eq!(q(&mut g, "SetFunctionValue (ListGetCount TestMultiFlst)"), XVal::Num(1.0));
+    assert_eq!(q(&mut g, "SetFunctionValue (GenericGetForm 13, TestMultiFlst, 0)"), XVal::Ref(0x0000_0814));
+    assert_eq!(q(&mut g, "SetFunctionValue (GenericDeleteForm 13, TestMultiFlst, 999)"), XVal::Ref(0));
+    assert_eq!(q(&mut g, "SetFunctionValue (ListGetCount TestMultiFlst)"), XVal::Num(1.0));
+}
+
 #[test]
 fn compile_script_reads_a_udf_file_and_print_var_names_variables() {
     // [documented: CompileScript, a text file under data/nvse/user_defined_functions, used
@@ -4421,15 +5744,17 @@ fn compile_script_reads_a_udf_file_and_print_var_names_variables() {
     let reader: fnv_game::mod_files::Reader = std::sync::Arc::new(|p: &str| {
         (p.eq_ignore_ascii_case("nvse\\user_defined_functions\\sub\\add.txt")).then(|| b"begin Function { int iA, int iB }\nSetFunctionValue iA + iB\nend\n".to_vec())
     });
-    fnv_game::mod_files::set_roots(fnv_game::mod_files::Roots { read: Vec::new(), config: None, write: None, lookup: None, reader: Some(reader), archives: Vec::new() });
+    fnv_game::mod_files::set_roots(fnv_game::mod_files::Roots { hosted_from: None, read: Vec::new(), config: None, write: None, lookup: None, reader: Some(reader), archives: Vec::new(), list: None });
     let f = udf_fixture();
     let mut g = game(&f);
     let ctx = fnv_game::game::RunCtx::default;
     let q = |g: &mut fnv_game::Game, body: &str| g.run_query(&format!("ref rF\nref rG\nfloat fRes\narray_var aA\nBegin Function {{ }}\n{body}\nEnd\n"), ctx());
     assert_eq!(q(&mut g, "let rF := CompileScript \"Sub/Add.txt\"\nSetFunctionValue (Call rF 2 3)"), Ok(XVal::Num(5.0)));
+    // A compiled script is a valid form while it lasts (#4491).
+    assert_eq!(q(&mut g, "let rF := CompileScript \"Sub/Add.txt\"\nSetFunctionValue (IsFormValid rF)"), Ok(XVal::Num(1.0)));
     assert_eq!(q(&mut g, "let rF := CompileScript \"sub\\add.txt\"\nlet rG := GetUDFFromFile \"Sub/Add.txt\"\nSetFunctionValue (rF == rG)"), Ok(XVal::Num(1.0)), "cached by path");
     assert_eq!(q(&mut g, "SetFunctionValue (CompileScript \"Sub/None.txt\")"), Ok(XVal::Ref(0)), "no file");
-    fnv_game::mod_files::set_roots(fnv_game::mod_files::Roots { read: Vec::new(), config: None, write: None, lookup: None, reader: None, archives: Vec::new() });
+    fnv_game::mod_files::set_roots(fnv_game::mod_files::Roots { hosted_from: None, read: Vec::new(), config: None, write: None, lookup: None, reader: None, archives: Vec::new(), list: None });
 
     g.console_out.clear();
     q(&mut g, "let fRes := 2.5\nlet aA := ar_List 2, 4\nPrintVar fRes, aA").unwrap();
@@ -4512,7 +5837,7 @@ SetFunctionValue (Ar_DeepEquals aC aA)")), Ok(XVal::Num(0.0)));
 /// lists; the statements (`let`, `while`, …) are syntax and skipped. A name the compiler
 /// does not know at all is listed apart, with what the compiler said.
 #[test]
-#[ignore]
+#[ignore = "census report, run by hand: writes target/tmp/extender-census.txt"]
 fn extender_census() {
     const STATEMENTS: [&str; 8] = ["let", "while", "loop", "foreach", "break", "continue", "eval", "search"];
     let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
@@ -4636,7 +5961,7 @@ fn jip_batch_four_reads_and_sets_record_traits() {
     assert_eq!(n(&mut g, "GetClassFlag TestClass 1"), num(0.0));
     assert_eq!(n(&mut g, "GetClassFlag TestClass 4"), num(1.0), "service bit 2, alcohol");
     assert_eq!(n(&mut g, "GetClassFlag TestClass 19"), num(1.0), "service bit 17, repair");
-    assert_eq!(n(&mut g, "SetClassTraitNumeric TestClass 2 34"), num(34.0));
+    assert_eq!(n(&mut g, "SetClassTraitNumeric TestClass 2 34"), num(0.0));
     assert_eq!(n(&mut g, "GetClassTraitNumeric TestClass 2"), num(34.0));
     q(&mut g, "SetClassFlag TestClass 19 0\nSetClassFlag TestClass 1 1");
     assert_eq!((n(&mut g, "GetClassFlag TestClass 19"), n(&mut g, "GetClassFlag TestClass 1"), n(&mut g, "GetClassFlag TestClass 4")), (num(0.0), num(1.0), num(1.0)));
@@ -4668,6 +5993,27 @@ fn jip_batch_four_reads_and_sets_record_traits() {
     assert_eq!(n(&mut g, "GetTextureSetTexture TestTextures 1"), XVal::Str(String::new()), "no TX01");
     q(&mut g, "SetTextureSetTexture TestTextures 1 \"n.dds\"");
     assert_eq!(n(&mut g, "GetTextureSetTexture TestTextures 1"), XVal::Str("n.dds".into()));
+}
+
+/// A global's name in quotes given to GetGlobalValue is the global, as the bare name is
+/// [hypothesis: PSRO's ToD onADS.gek `if GetGlobalValue "GameHour" >= 6` and Lumen's
+/// LumenPoll.gek `fHour = GetGlobalValue "GameHour"` rely on it]; a comparison after it
+/// applies to the value. A string that names no global stays a string (refused).
+#[test]
+fn get_global_value_takes_a_global_name_in_quotes() {
+    use fnv_script::vm::XVal;
+    let f = jip4_fixture();
+    let mut g = game(&f);
+    let ctx = fnv_game::game::RunCtx::default;
+    let q = |g: &mut fnv_game::Game, body: &str| g.run_query(&format!("Begin Function {{ }}\n{body}\nEnd\n"), ctx());
+    q(&mut g, "let TestRefGlobal := 7").unwrap();
+    assert_eq!(q(&mut g, "SetFunctionValue (GetGlobalValue TestRefGlobal)").unwrap(), XVal::Num(7.0));
+    assert_eq!(q(&mut g, "SetFunctionValue (GetGlobalValue \"TestRefGlobal\")").unwrap(), XVal::Num(7.0));
+    assert_eq!(q(&mut g, "float f\nlet f := GetGlobalValue \"testrefglobal\"\nSetFunctionValue f").unwrap(), XVal::Num(7.0), "any case");
+    assert_eq!(q(&mut g, "if GetGlobalValue \"TestRefGlobal\" >= 6\nSetFunctionValue 1\nelse\nSetFunctionValue 2\nendif").unwrap(), XVal::Num(1.0));
+    // Not a global: still refused (an error in a strict run, else the `let` skipped).
+    let other = q(&mut g, "float f\nlet f := -1\nlet f := GetGlobalValue \"TestClass\"\nSetFunctionValue f");
+    assert!(other.as_ref().ok().is_none_or(|v| *v == XVal::Num(-1.0)), "{other:?}");
 }
 
 #[test]
@@ -4918,6 +6264,32 @@ fn console_plm_clm_s1st_setvel_and_the_small_ones() {
     assert_eq!(g.ui.splatter.clears, 1);
     run(&mut g, "TestRaceSexTerimnal", &none, &[]).unwrap();
     assert_eq!(g.race_menu, fnv_game::game::RaceMenu::Creator);
+}
+
+/// A co-op guest takes a quest's reward the host completed: the XP as
+/// RewardXP gives it. On a host, caps that reach the player count towards the reward of
+/// a quest completed around then (`coop_rewards`). (The fixture has no caps form, so the
+/// caps go in as the event AddItem emits.)
+#[test]
+fn a_guest_takes_the_hosts_quest_reward() {
+    let f = fixture();
+    let mut g = game(&f);
+    g.new_game();
+    let caps = fnv_game::coop_rewards::CAPS;
+    let xp0 = g.player.xp;
+    assert_eq!(g.take_coop_reward(250.0, 0).unwrap(), 250.0);
+    assert_eq!(g.player.xp, xp0 + 250.0);
+    let paid = |g: &mut Game| g.emit(fnv_game::trace::EventKind::ItemAdded { to: FormId::PLAYER_REF, item: caps, count: 40, silent: false });
+    // Off (a guest, a game alone): nothing kept.
+    paid(&mut g);
+    assert!(g.coop_rewards.due(u64::MAX).is_empty());
+    // A host: the caps a script gives count.
+    g.coop_rewards.on = true;
+    paid(&mut g);
+    let frame = g.frame;
+    g.coop_rewards.completed(frame, FormId(QUEST));
+    let due = g.coop_rewards.due(frame + fnv_game::coop_rewards::AFTER);
+    assert_eq!(due, [fnv_game::coop_rewards::QuestReward { quest: FormId(QUEST), xp: 0.0, caps: 40 }]);
 }
 
 // ---- TTW's extender functions (issue #1408, crate::nvse_ttw) -------------------------
@@ -5215,7 +6587,7 @@ fn built_in_plugins_report_installed() {
     let f = udf_fixture();
     let mut g = game(&f);
     let q = |g: &mut fnv_game::Game, body: &str| g.run_query(&format!("Begin Function {{ }}\nSetFunctionValue ({body})\nEnd\n"), Default::default());
-    for name in ["JIP NVSE Plugin", "JohnnyGuitarNVSE", "ShowOffNVSE Plugin", "SUP NVSE Plugin", "JIP PP LN", "CUI", "AnhNVSE", "Extensions for NVSE", "UI Organizer Plugin", "hNVSE", "sup nvse plugin"] {
+    for name in ["JIP NVSE Plugin", "JohnnyGuitarNVSE", "ShowOffNVSE Plugin", "SUP NVSE Plugin", "JIP PP LN", "CUI", "AnhNVSE", "Extensions for NVSE", "UI Organizer Plugin", "hNVSE", "Improved Console", "sup nvse plugin"] {
         assert_eq!(q(&mut g, &format!("IsPluginInstalled \"{name}\"")), Ok(XVal::Num(1.0)), "{name}");
         let Ok(XVal::Num(v)) = q(&mut g, &format!("GetPluginVersion \"{name}\"")) else { panic!("{name}") };
         assert!(v > 0.0, "{name}: {v}");
@@ -5223,6 +6595,10 @@ fn built_in_plugins_report_installed() {
     // A version a mod asks for "at least" is met where none was read in the original.
     assert_eq!(q(&mut g, "GetPluginVersion \"SUP NVSE Plugin\" >= 250"), Ok(XVal::Num(1.0)));
     assert_eq!(q(&mut g, "GetPluginVersion \"CUI\""), Ok(XVal::Num(120.0)));
+    assert_eq!(q(&mut g, "GetPluginVersion \"Improved Console\""), Ok(XVal::Num(3.0)));
+    // No script functions; the engine does their work itself (#4491).
+    assert_eq!(q(&mut g, "GetPluginVersion \"Engine Optimizations\""), Ok(XVal::Num(100.0)));
+    assert_eq!(q(&mut g, "GetPluginVersion \"HighResLocalMaps\""), Ok(XVal::Num(12.0)));
     for name in ["yUI", "NVTF", "No Such Plugin"] {
         assert_eq!(q(&mut g, &format!("IsPluginInstalled \"{name}\"")), Ok(XVal::Num(0.0)), "{name}");
         assert_eq!(q(&mut g, &format!("GetPluginVersion \"{name}\"")), Ok(XVal::Num(-1.0)), "{name}");
@@ -5268,3 +6644,42 @@ set TestGlobal to TestNpcREF.GetItemCount r * 10 + TestNpcREF.GetItemCount TestW
 
 #[path = "common/jip_callback_clock.rs"]
 mod jip_callback_clock_tests;
+
+/// The Energy level a sandbox reads (`Game::energy_level`, #7378): GetAV Energy's value,
+/// from the AI data of the definition supplying it ("Use AI Data" templates followed), a
+/// spawned actor's base too, with SetAV's base and ModAV's modifier; `None` when neither
+/// the records nor a script gives one.
+#[test]
+fn energy_level_follows_ai_data_templates_spawns_and_scripts() {
+    use fnv_game::actor_values::ENERGY;
+    let me = FormId(NPC_REF);
+    let with = |own: Option<u8>, template: Option<u8>, ai: bool| {
+        let mut f = fixture();
+        f.data.actors.get_mut(&FormId(NPC_AUTO)).unwrap().energy = template;
+        let npc = f.data.actors.get_mut(&FormId(NPC)).unwrap();
+        npc.energy = own;
+        npc.template = Some(FormId(NPC_AUTO));
+        npc.template_ai = ai;
+        f
+    };
+    let f = with(None, None, false);
+    assert_eq!(game(&f).energy_level(me), None, "nothing gives one");
+    let f = with(Some(30), Some(80), false);
+    assert_eq!(game(&f).energy_level(me), Some(30.0), "its own AI data");
+    let f = with(Some(30), Some(80), true);
+    let mut g = game(&f);
+    assert_eq!(g.energy_level(me), Some(80.0), "Use AI Data: the template's");
+    // A spawned actor (PlaceAtMe) has no placed reference: its base answers.
+    let spawned = g.world.place(FormId(NPC), None, [0.0; 3], [0.0; 3], 1).unwrap();
+    assert_eq!(g.energy_level(spawned), Some(80.0), "a spawned actor's");
+    // SetAV's base, then ModAV's modifier on top.
+    g.extra.entry(me).or_default().actor_values.insert(ENERGY, 10.0);
+    assert_eq!(g.energy_level(me), Some(10.0), "SetAV Energy");
+    g.extra.entry(me).or_default().av_permanent.insert(ENERGY, 5.0);
+    assert_eq!(g.energy_level(me), Some(15.0), "ModAV Energy");
+    // A script alone gives one where the records do not.
+    let f = with(None, None, false);
+    let mut g = game(&f);
+    g.extra.entry(me).or_default().actor_values.insert(ENERGY, 70.0);
+    assert_eq!(g.energy_level(me), Some(70.0));
+}

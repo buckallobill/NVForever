@@ -168,7 +168,7 @@ fn composed_production_blend_module_validates_with_key_on_and_off() {
             }
             // Round 9 reuses origin.z; round 6's enabled width and ordinary layouts stay fixed.
             // #2551 added the ordinary `terrain` row (144 bytes); the blend's three rows follow.
-            assert_eq!(surface_sizes, vec![if blend { 192 } else { 160 }], "the ordinary type alone has #2462's env row after the 144 bytes");
+            assert_eq!(surface_sizes, vec![if blend { 192 } else { 176 }], "the ordinary type alone has #2462's env row and #2841's env_how row after the 144 bytes");
             // The blend type reuses the ordinary table and slots (nif_surface_blend.rs notes);
             // round 10a's bindless blend row is longer by the palette's 400 entries.
             if bindless { assert_eq!(index_sizes, vec![if blend { 16 + 4 * nvf_assets::nif_surface_blend::PALETTE_ENTRIES as u32 } else { 28 }], "the ordinary row: four entries, then the window environment map's three (#2462)"); }
@@ -216,8 +216,17 @@ fn composed_production_blend_module_validates_with_key_on_and_off() {
         assert!(pos < at("alpha_discard(pbr_input.material.flags"), "{statement}: before alpha_discard");
         assert!(pos < at("{"), "{statement}: before the first block (no branch)");
     }
-    assert_eq!(material.matches("dpdx(in.world_position.xyz)").count(), 1, "the world-position derivatives are taken once");
-    assert_eq!(material.matches("dpdy(in.world_position.xyz)").count(), 1, "the world-position derivatives are taken once");
+    // The skin, eye and hair variants (part 6 of #3828's split, their own shader defs, never
+    // with the blend) take their own derivatives; every other variant takes them once.
+    let shared = |needle: &str| {
+        material
+            .lines()
+            .filter(|l| l.contains(needle))
+            .filter(|l| !["NVF_SKIN_SSS", "NVF_EYE", "NVF_HAIR", "NVF_OUTFIT"].iter().any(|d| l.trim_start().starts_with("@if(") && l.split(')').next().is_some_and(|gate| gate.contains(d))))
+            .count()
+    };
+    assert_eq!(shared("dpdx(in.world_position.xyz)"), 1, "the world-position derivatives are taken once");
+    assert_eq!(shared("dpdy(in.world_position.xyz)"), 1, "the world-position derivatives are taken once");
     assert!(at("mesh_terrain_face_up(terrain_wdx, terrain_wdy, pbr_input.world_normal)") > at("let terrain_inputs = MeshTerrainInputs("), "the face's steepness is one of the lookup's inputs");
     let inputs = at("let terrain_inputs = MeshTerrainInputs(distance(view.world_position, in.world_position.xyz), terrain_dx, terrain_dy, view.mip_bias,");
     assert!(inputs < at("let terrain = mesh_terrain_lookup("));
@@ -325,10 +334,10 @@ fn shader_detail_transcribes_the_mesh_triangles_and_the_record_layout() {
         "m.normal += t.weights[i] * vec3(detail_snorm(w1 >> 16u), detail_snorm(w2), detail_snorm(w2 >> 16u));",
         "m.tangent += t.weights[i] * vec3(detail_snorm(w3), detail_snorm(w3 >> 16u), detail_snorm(w4));",
         "let h = 9u + k;",
-        // Ordered opacities: saturate(opacity) x the diffuse alpha, folded overlays tinted by
+        // Ordered opacities (the diffuse's alpha has no part, #3789), folded overlays tinted by
         // the base material's colour, overflow ones by white.
         "let o = saturate(detail_opacity(instance_index, t, k));",
-        "let share = o * texel.a;",
+        "let share = o;",
         "colour = mix(colour, texel.rgb * a.tint * select(vec3(1.0), base_rgb, k < folded), share);",
         "normal = mix(normal, layer_n, share);",
         "return TerrainDetail(colour, normalize(normal));",
@@ -440,10 +449,12 @@ fn shader_ground_lookup_reads_the_surface_squares() {
     assert!(lookup.contains("terrain_triangle(entry, quadrant, square, f, triangle)"));
     let square = bindings.split("fn terrain_square(").nth(1).unwrap().split("\n}\n").next().unwrap();
     for line in [
-        "let square = min(vec2<i32>(floor(local)), vec2(grid - 1));",
+        "let square = clamp(vec2<i32>(floor(local)), vec2(0), vec2(grid - 1));",
         "let f = local - vec2<f32>(square);",
         "return TerrainSquare(square, f, select(0, 1, f.y > f.x));",
     ] { assert!(square.contains(line), "{line}"); }
+    let material = include_str!("../../nvf-assets/src/nif_material.wesl");
+    assert!(material.contains("pbr_input.diffuse_occlusion = mix(pbr_input.diffuse_occlusion, vec3(1.0), w);"), "full terrain shading blends baked mesh occlusion toward the landscape");
     for line in [
         "@if(MESH_TERRAIN_BLEND) const HEIGHT_GRID: i32 = GRID * SUB;",
         "@if(MESH_TERRAIN_BLEND) const HEIGHT_SPACING: f32 = SPACING / f32(SUB);",
@@ -461,7 +472,7 @@ fn shader_ground_lookup_reads_the_surface_squares() {
     }
 }
 
-fn nif_defs(bindless: bool, blend: bool, prepass: bool, soft_edges: bool, layout: nvf_assets::nif_surface_blend::HeightLayout) -> Vec<ShaderDefVal> {
+pub(crate) fn nif_defs(bindless: bool, blend: bool, prepass: bool, soft_edges: bool, layout: nvf_assets::nif_surface_blend::HeightLayout) -> Vec<ShaderDefVal> {
     let mut defs = vec![
         ShaderDefVal::Bool("BINDLESS".into(), bindless),
         ShaderDefVal::Bool("NIF_SURFACE_BLEND".into(), blend),
@@ -512,6 +523,12 @@ fn complete_nif_forward_and_prepass_compose_with_both_interfaces() {
             }
         }
     }}}
+    // Compose the blend forward pass with PBR reflections and an environment map active so
+    // the pre-blend reflect_occ capture and diffuse_occlusion mix are validated by naga.
+    let mut reflect_defs = nif_defs(true, true, false, false, HeightLayout::STORED);
+    reflect_defs.push("NVF_PBR_REFLECT".into());
+    reflect_defs.push("ENVIRONMENT_MAP".into());
+    compose(&modules, "embedded://nvf_assets/nif_material.wesl", &reflect_defs);
 }
 
 /// `nif_material.wesl` without the authored materials' debug code (#2981, nvf-assets
@@ -547,7 +564,7 @@ fn without_pbr_debug(source: &str) -> String {
 /// at brace depth 0 (attribute lines included) to the line that brings the depth back to 0
 /// ending in `}` or `;`; blank lines at depth 0 separate nothing and are dropped, blank lines
 /// inside a body stay in it. The composed WGSL has no comments or strings.
-fn declarations(source: &str) -> Vec<String> {
+pub(crate) fn declarations(source: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut current: Vec<&str> = Vec::new();
     let mut depth = 0i32;
@@ -570,7 +587,7 @@ fn declarations(source: &str) -> Vec<String> {
 }
 
 /// The first of two sorted declaration lists' differences, as a message (`None`: equal).
-fn declaration_difference(ours: &[String], theirs: &[String]) -> Option<String> {
+pub(crate) fn declaration_difference(ours: &[String], theirs: &[String]) -> Option<String> {
     let i = (0..ours.len().max(theirs.len())).find(|&i| ours.get(i) != theirs.get(i))?;
     let (a, b) = (ours.get(i).map_or("", String::as_str), theirs.get(i).map_or("", String::as_str));
     let at = first_difference(a, b).unwrap_or(0);
@@ -653,7 +670,7 @@ fn nif_forward_composes_with_the_authored_debug_defs_and_is_unchanged_without_th
                     assert!(declaration_difference(&declarations(&compose(&modules, entry, &defs)), &off).is_some(), "{key} {set:?}: the defs change no declaration");
                 }
                 // The march needs coordinates and tangents, independently of a normal map.
-                assert_eq!(composed.contains("1.0 - height"), uvs, "{key}: the march inverts the stored height");
+                assert_eq!(composed.contains("1.0 - clamp(height, 0.0, 1.0)"), uvs, "{key}: the march inverts the stored height, held to 0..1");
                 if !bindless {
                     assert_eq!(texture_bindings(&composed).contains(&(3, 11)), uvs, "{key}: the march reads the depth map");
                 }
@@ -696,30 +713,11 @@ fn declarations_are_split_whole_and_compared_in_any_order() {
 fn terrain_surface_bake_composes_for_the_folded_base() {
     // [design] terrain.wesl with the ordinary and folded-bake variants (terrain.rs
     // TerrainLayersKey), through the same CPU ShaderCache and naga validation.
-    let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-    let mut modules = vendored_modules();
-    for name in ["terrain", "terrain_surface", "terrain_weights"] {
-        modules.push((format!("embedded://nvforever/{name}.wesl"), std::fs::read_to_string(manifest.join("src").join(format!("{name}.wesl"))).unwrap()));
-    }
     // #2550/#2551: the bake copy of a folded base keeps the near draw's height blending and
     // anti-tiling (terrain.rs `TerrainLayersKey`), so terrain.wesl composes with them too.
-    let root = manifest.join("../nvf-assets/src");
-    sources(&root, "nvf_assets", &root, &mut modules);
+    let modules = terrain_modules();
     for bindless in [false, true] { for bake in [false, true] { for (height, anti) in [(false, false), (true, false), (false, true), (true, true)] {
-        let defs = vec![
-            ShaderDefVal::Bool("BINDLESS".into(), bindless),
-            ShaderDefVal::Bool("SURFACE_BAKE".into(), bake),
-            ShaderDefVal::Bool("TERRAIN_HEIGHT_BLEND".into(), height),
-            ShaderDefVal::Bool("TERRAIN_ANTI_TILING".into(), anti),
-            "VERTEX_POSITIONS".into(), "VERTEX_NORMALS".into(), "VERTEX_UVS_A".into(), "VERTEX_UVS_B".into(),
-            "VERTEX_TANGENTS".into(), "VERTEX_COLORS".into(), "VERTEX_OUTPUT_INSTANCE_INDEX".into(),
-            "AVAILABLE_STORAGE_BUFFER_BINDINGS__GE_3".into(), "AVAILABLE_STORAGE_BUFFER_BINDINGS__GE_6".into(),
-            ShaderDefVal::UInt("MATERIAL_BIND_GROUP".into(), 3),
-            ShaderDefVal::UInt("MAX_DIRECTIONAL_LIGHTS".into(), 10),
-            ShaderDefVal::UInt("MAX_CASCADES_PER_LIGHT".into(), 4),
-            ShaderDefVal::UInt("MAX_RECT_LIGHTS".into(), 1),
-        ];
-        compose(&modules, "embedded://nvforever/terrain.wesl", &defs);
+        compose(&modules, "embedded://nvforever/terrain.wesl", &terrain_defs(bindless, bake, height, anti, false));
     }}}
     assert!(!include_str!("terrain.wesl").contains("SURFACE_BAKE_LAYER"), "layer copies use the single-texture capture");
     // The bake's return comes after every composition path, so it stores what they compose.
@@ -728,6 +726,147 @@ fn terrain_surface_bake_composes_for_the_folded_base() {
     for path in ["@if(TERRAIN_HEIGHT_BLEND && !TERRAIN_ANTI_TILING) {", "@if(TERRAIN_ANTI_TILING) {\n            // One set of taps"] {
         assert!(terrain.find(path).expect(path) < bake, "{path}");
     }
+}
+
+/// The folded TerrainMaterial's main-pass defs (terrain.rs `TerrainLayersKey`) on the
+/// landscape's mesh layout.
+pub(crate) fn terrain_defs(bindless: bool, bake: bool, height: bool, anti: bool, parallax: bool) -> Vec<ShaderDefVal> {
+    vec![
+        ShaderDefVal::Bool("BINDLESS".into(), bindless),
+        ShaderDefVal::Bool("SURFACE_BAKE".into(), bake),
+        ShaderDefVal::Bool("TERRAIN_HEIGHT_BLEND".into(), height),
+        ShaderDefVal::Bool("TERRAIN_ANTI_TILING".into(), anti),
+        ShaderDefVal::Bool("TERRAIN_PARALLAX".into(), parallax),
+        "VERTEX_POSITIONS".into(), "VERTEX_NORMALS".into(), "VERTEX_UVS_A".into(), "VERTEX_UVS_B".into(),
+        "VERTEX_TANGENTS".into(), "VERTEX_COLORS".into(), "VERTEX_OUTPUT_INSTANCE_INDEX".into(),
+        "AVAILABLE_STORAGE_BUFFER_BINDINGS__GE_3".into(), "AVAILABLE_STORAGE_BUFFER_BINDINGS__GE_6".into(),
+        ShaderDefVal::UInt("MATERIAL_BIND_GROUP".into(), 3),
+        ShaderDefVal::UInt("MAX_DIRECTIONAL_LIGHTS".into(), 10),
+        ShaderDefVal::UInt("MAX_CASCADES_PER_LIGHT".into(), 4),
+        ShaderDefVal::UInt("MAX_RECT_LIGHTS".into(), 1),
+    ]
+}
+
+fn terrain_modules() -> Vec<(String, String)> {
+    let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut modules = vendored_modules();
+    for name in ["terrain", "terrain_surface", "terrain_weights"] {
+        modules.push((format!("embedded://nvforever/{name}.wesl"), std::fs::read_to_string(manifest.join("src").join(format!("{name}.wesl"))).unwrap()));
+    }
+    let root = manifest.join("../nvf-assets/src");
+    sources(&root, "nvf_assets", &root, &mut modules);
+    modules
+}
+
+#[test]
+fn terrain_parallax_composes_with_every_folded_variant_and_is_absent_without_its_def() {
+    // #3322: terrain.wesl with TERRAIN_PARALLAX beside height blending and anti-tiling, both
+    // bindings, through the same CPU ShaderCache and naga validation. Without the def (the
+    // switch off, or a material without a height map: terrain.rs `parallax_def`) the composed
+    // shader reads no height map and holds no march: the pipeline there always was.
+    let modules = terrain_modules();
+    let entry = "embedded://nvforever/terrain.wesl";
+    let heights: std::collections::BTreeSet<(u32, u32)> = (64..71).map(|b| (3, b)).collect();
+    for bindless in [false, true] { for (height, anti) in [(false, false), (true, false), (false, true), (true, true)] {
+        let off = compose(&modules, entry, &terrain_defs(bindless, false, height, anti, false));
+        let on = compose(&modules, entry, &terrain_defs(bindless, false, height, anti, true));
+        assert!(!off.contains("parallax_shift") && !off.contains("layer_height"), "bindless={bindless} height={height} anti={anti}: no march without the def");
+        assert!(on.contains("parallax_shift") && on.contains("layer_height"), "bindless={bindless} height={height} anti={anti}: the march with it");
+        // #7343: under anti-tiling the march is the one over the frozen taps, and only there.
+        assert_eq!(on.contains("parallax_shift_taps"), anti, "bindless={bindless} height={height} anti={anti}: the march over the taps with anti-tiling only");
+        assert!(!off.contains("parallax_shift_taps"));
+        assert!(declaration_difference(&declarations(&on), &declarations(&off)).is_some());
+        if !bindless {
+            // Without bindless every texture is its own binding: the height maps are read
+            // only with the def (the folded type is used only with bindless; this checks
+            // the reads, terrain.rs `TerrainMaterials::folds`).
+            let (t_off, t_on) = (texture_bindings(&off), texture_bindings(&on));
+            assert!(t_off.is_disjoint(&heights), "{t_off:?}: no height map without the def");
+            assert!(heights.is_subset(&t_on), "{t_on:?}: every layer's height map, and the base's, with it");
+        }
+        // A quadrant of its base alone (#3846): the base mesh has no second coordinate.
+        for (bake, parallax) in [(false, false), (false, true), (true, false)] {
+            let defs: Vec<ShaderDefVal> = terrain_defs(bindless, bake, height, anti, parallax).into_iter().filter(|d| *d != ShaderDefVal::from("VERTEX_UVS_B")).collect();
+            compose(&modules, entry, &defs);
+        }
+        // #6075: Physical lighting adds the parallax self-shadow wherever the def composes
+        // (with anti-tiling too since #7343, from the moved taps: terrain.rs
+        // `the_anti_tiled_march_is_the_plain_march_over_the_frozen_taps`), and display-value
+        // mode holds none of it, anti-tiled or not.
+        assert!(!on.contains("parallax_self_shadow"), "bindless={bindless} height={height} anti={anti}: no POM self-shadow in display-value mode");
+        let mut phys_defs = terrain_defs(bindless, false, height, anti, true);
+        phys_defs.push("NVF_PHYSICAL_PBR".into());
+        let phys_on = compose(&modules, entry, &phys_defs);
+        assert!(phys_on.contains("parallax_self_shadow"), "bindless={bindless} height={height} anti={anti}: POM self-shadow under Physical lighting");
+        // #7403: the contrast curve and its uniform read compose with the march under both
+        // lightings (the self-shadow takes its heights from the same reader), and are absent
+        // without the def.
+        for f in ["parallax_contrast_height", "parallax_contrast("] {
+            assert!(!off.contains(f), "bindless={bindless} height={height} anti={anti}: no {f} without the def");
+            assert!(on.contains(f) && phys_on.contains(f), "bindless={bindless} height={height} anti={anti}: {f} under Display and Physical lighting");
+        }
+    }}
+    // A bake copy never takes the def (terrain.rs `parallax_def`), but the variant composes.
+    compose(&modules, entry, &terrain_defs(true, true, false, false, true));
+}
+
+/// #7343 ("with anti-tiling off, exactly as before"; "with Terrain parallax off nothing
+/// changes"): terrain.wesl as it was before the march over the anti-tiling taps is rebuilt
+/// from today's file by taking that change's code back out (each piece found once: the march
+/// `parallax_shift_taps`, the anti-tiled path's march and re-reads, its taps' `var`, and the
+/// plain march's `!TERRAIN_ANTI_TILING` fence), and every variant without both
+/// TERRAIN_PARALLAX and TERRAIN_ANTI_TILING composes to the same declarations from either,
+/// each verbatim, bindless or not, with and without height blending, under Display and
+/// Physical lighting. With both defs they differ: today's marches over the taps.
+///
+/// What it does not prove, as `nif_forward_composes_with_the_authored_debug_defs_and_is_unchanged_without_them`
+/// says of its own reference: the rebuilt file is made from today's, so an unconditional edit
+/// would be in both; the change's other lines are comments (git history holds the old file).
+#[test]
+fn terrain_without_both_parallax_and_anti_tiling_composes_as_before_the_tap_march() {
+    let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let now = std::fs::read_to_string(manifest.join("src/terrain.wesl")).unwrap().replace("\r\n", "\n");
+    let cut = |text: &str, from: &str, to: &str| -> String {
+        assert_eq!(text.matches(from).count(), 1, "`{from}` once");
+        let start = text.find(from).unwrap();
+        let end = start + text[start..].find(to).unwrap_or_else(|| panic!("`{to}` after `{from}`"));
+        format!("{}{}", &text[..start], &text[end..])
+    };
+    let swap = |text: &str, from: &str, to: &str| -> String {
+        assert_eq!(text.matches(from).count(), 1, "`{from}` once");
+        text.replace(from, to)
+    };
+    let mut before = cut(&now, "// The march under anti-tiling (#7343): ", "// 5-step Tatarchuk");
+    before = cut(&before, "            // #7343: parallax over the frozen taps.", "            // Colour and normal with the same weights; a normal map read only where its");
+    before = swap(&before, "            @if(!TERRAIN_PARALLAX) let taps = terrain_taps(fp.uv);\n            @if(TERRAIN_PARALLAX) var taps = terrain_taps(fp.uv);\n", "            let taps = terrain_taps(fp.uv);\n");
+    before = swap(&before, "    @if(TERRAIN_PARALLAX && !TERRAIN_ANTI_TILING && VERTEX_UVS_A && VERTEX_TANGENTS) {\n", "    @if(TERRAIN_PARALLAX && VERTEX_UVS_A && VERTEX_TANGENTS) {\n");
+    for gone in ["parallax_shift_taps(", "anti_shift", "pom_shadow_taps = taps;", "var taps"] {
+        assert!(!before.contains(gone), "`{gone}` taken out");
+    }
+    let entry = "embedded://nvforever/terrain.wesl";
+    let with = |source: &str| -> Vec<(String, String)> {
+        let mut modules = terrain_modules();
+        modules.iter_mut().find(|(p, _)| p == entry).expect("terrain.wesl").1 = source.to_string();
+        modules
+    };
+    let (today, old) = (with(&now), with(&before));
+    for bindless in [false, true] { for height in [false, true] { for physical in [false, true] {
+        for (anti, parallax) in [(false, false), (false, true), (true, false), (true, true)] {
+            let mut defs = terrain_defs(bindless, false, height, anti, parallax);
+            if physical {
+                defs.push("NVF_PHYSICAL_PBR".into());
+            }
+            let key = format!("bindless={bindless} height={height} physical={physical} anti={anti} parallax={parallax}");
+            let (a, b) = (compose(&today, entry, &defs), compose(&old, entry, &defs));
+            let difference = declaration_difference(&declarations(&a), &declarations(&b));
+            if anti && parallax {
+                assert!(difference.is_some(), "{key}: both defs march over the taps now");
+                assert!(a.contains("parallax_shift_taps") && !b.contains("parallax_shift_taps"), "{key}");
+            } else if let Some(d) = difference {
+                panic!("{key}: not the shader before #7343; {d}");
+            }
+        }
+    }}}
 }
 
 fn capture_source(colours: bool, uvs: bool) -> String {
@@ -759,9 +898,10 @@ fn single_texture_capture_composes_for_base_and_layer_meshes() {
         assert_eq!(textures.len(), usize::from(uvs), "sampled where the mesh has coordinates");
     }}
     let capture = include_str!("terrain_capture.wesl");
-    // Base: alpha 1; layer: material x vertex x diffuse alpha. Missing texture: white.
+    // Base: alpha 1; layer: material x vertex alpha (the diffuse's has no part, #3789).
+    // Missing texture: white.
     assert!(capture.contains("out.color = vec4(colour.rgb, select(1.0, colour.a, surface_capture.uv_offset_flags.w > 0.5));"));
-    assert!(capture.contains("colour *= select(vec4(1.0), texel, surface_capture.uv_offset_flags.z > 0.5);"));
+    assert!(capture.contains("colour *= vec4(select(vec3(1.0), texel.rgb, surface_capture.uv_offset_flags.z > 0.5), 1.0);"));
     assert!(capture.find("colour *= in.color;").unwrap() < capture.find("out.color =").unwrap());
     // #2551: an anti-tiled source's copy reads its one texture at the taps, at the world
     // place over the repeat (as terrain_pbr.wesl `terrain_footprint`), with or without the
@@ -772,7 +912,7 @@ fn single_texture_capture_composes_for_base_and_layer_meshes() {
         assert!(source.contains("textureSampleGrad") && !source.contains("textureSample("), "the anti-tiled read only");
     }}
     assert!(capture.contains("let at_uv = mat2x2<f32>(surface_capture.uv_axes.xy, surface_capture.uv_axes.zw) * terrain_world_uv(in.world_position.xyz, surface_capture.anti_tiling.x) + surface_capture.uv_offset_flags.xy;"));
-    assert!(capture.contains("colour *= select(vec4(1.0), at_texel, surface_capture.uv_offset_flags.z > 0.5);"));
+    assert!(capture.contains("colour *= vec4(select(vec3(1.0), at_texel.rgb, surface_capture.uv_offset_flags.z > 0.5), 1.0);"));
 }
 
 /// [design] #2661 with #2550/#2551: the detail's weighted composition (nif_surface_bindings.wesl
@@ -801,8 +941,9 @@ fn shader_detail_composes_height_blending_and_anti_tiling_as_the_near_draw() {
         // terrain.wesl's walk and weights, line for line (terrain.rs `detail_mirror`).
         "if remaining == 0.0 {",
         "if o == 0.0 {",
-        "w[k + 1u] = s * remaining;",
-        "remaining *= 1.0 - s;",
+        "w[k + 1u] = o * remaining;",
+        "remaining *= 1.0 - o;",
+        "paint[k] = o;",
         "w = terrain_ordered_shares(paint, n);",
         "f = terrain_height_weights(w, height, depth);",
         "normal = select(plain, normalize(normal_sum), dot(normal_sum, normal_sum) > 1e-12);",
@@ -812,7 +953,7 @@ fn shader_detail_composes_height_blending_and_anti_tiling_as_the_near_draw() {
     ] {
         assert!(detail.contains(line), "{line}");
     }
-    for line in ["if remaining == 0.0 {", "if o == 0.0 {", "w[k + 1u] = a * remaining;", "remaining *= 1.0 - a;", "f = terrain_height_weights(w, height, anti_params.x);", "pbr_input.N = select(plain, normalize(normal_sum), dot(normal_sum, normal_sum) > 1e-12);"] {
+    for line in ["if remaining == 0.0 {", "if o == 0.0 {", "w[k + 1u] = o * remaining;", "remaining *= 1.0 - o;", "f = terrain_height_weights(w, height, anti_params.x);", "pbr_input.N = select(plain, normalize(normal_sum), dot(normal_sum, normal_sum) > 1e-12);"] {
         assert!(terrain.contains(line), "terrain.wesl still: {line}");
     }
     // The height reference is placed as terrain.wesl's `height_reference_at` places it.

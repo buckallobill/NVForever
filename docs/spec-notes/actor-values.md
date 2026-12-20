@@ -28,8 +28,20 @@ An actor value is a base value and three pools added to it [documented: ActorVal
 | Base | the record or a formula (§2 to §5); `SetActorValue` puts a number in its place | `GetBaseActorValue` |
 | Permanent modifier | `ModActorValue`; `ForceActorValue` moves it so the current value is the number asked for; skill books; for the player, abilities without conditions | `GetPermanentActorValue` = base + this |
 | Temporary modifier | active effects and worn enchantments ("Value Modifier" effects with Recover) | `GetActorValue` (aid-items.md §3) |
-| Damage | `DamageActorValue`, `RestoreActorValue` (never past zero); combat's health and limb damage; effects without Recover | `GetActorValue` = base + both modifiers − damage |
+| Damage | `DamageActorValue`, `RestoreActorValue` (never past zero); combat's health and limb damage; effects without Recover | `GetActorValue` = base + both modifiers − damage (or + damage for growing meters below) |
 
+- **Growing actor values** (`RadiationRads` 54, `Dehydration` 73, `Hunger` 74,
+  `SleepDeprivation` 75; issue #4375): `DamageActorValue`, `RestoreActorValue`, Hardcore
+  need ticks, ambient radiation ticks, aid deltas, and `.fos` AV3 growing meters all
+  route through the damage pool (`av_damage`, clamped at `>= 0`) rather than shifting the
+  base, and actor-value readers add `+ damage` so `GetBaseActorValue` remains `0` while
+  natural rads/needs accumulate [observed: vanilla `.fos` AV3 stores natural growing
+  rads/needs meters in the damage pool, save-files.md; hypothesis: unclamped
+  `GetAVDamage` sign and mixed `SetAV` + `DamageAV` interactions on growing meters].
+  `Game::restore` preserves `actor_values` base overrides untouched (for `SetActorValue`
+  and `.fos` AV2 imports), while `RestoreActorValue` and negative aid/need deltas drain
+  `av_damage` first and only reduce a non-zero `base` toward `0` once `av_damage` is
+  empty so older pre-fix saves still drain cleanly [design].
 - `DamageActorValue` on Health at 0 or less kills, or knocks out an essential actor
   [hypothesis: unconscious.md §2.2].
 - NVForever keeps the base override, the permanent modifier, the temporary modifier and
@@ -47,8 +59,9 @@ An actor value is a base value and three pools added to it [documented: ActorVal
   that way (`actor_values::capped`).
 - The formulas read the *current* value of the attribute or skill they use, so damage
   to Charisma lowers Barter while it lasts [hypothesis; the wiki does not say which
-  value feeds them]. Health's maximum is the exception: it reads permanent Endurance, as
-  it did before this note (combat-rules.md §9).
+  value feeds them]. Health's maximum is an exception: player and hand-set NPC Health
+  use permanent Endurance. Auto-calculated NPC Health uses the Stats supplier's
+  unmodified Endurance [observed: [NPC natural Health](npc-natural-health.md), #8400].
 - `SetActorValue` on a player skill sets the part beside the attributes' formula: the
   value and the base read the number given plus the formula's result. From the console
   and from a script alike; set twice it stays (no compounding); `SetAV 0` leaves the
@@ -152,10 +165,21 @@ Settings]. A tagged skill gains `fAVDTagSkillBonus` (15) [documented].
 
 - CREA DATA "Combat Skill" is the creature's Guns, Big Guns, Energy Weapons, Explosives
   and Melee Weapons [documented: Stats Tab - Creatures, "used for the matching skill"
-  of a creature with a weapon; not for its unarmed attack].
-- "Stealth Skill" is its Sneak [hypothesis from the field name; every creature of
-  FalloutNV.esm has 50, observed]. "Magic Skill" (50 everywhere) is not used.
-- The other skills come from the formula and the creature's attributes [hypothesis].
+  of a creature with a weapon], and its Unarmed as well: `CrRadroach` (Combat Skill 25,
+  Stealth Skill 0) reads Guns, Melee Weapons and Unarmed 25 [hypothesis: reported in #4365 from probes no catalog in the repository holds yet; as reported: Fallout: New Vegas `1.4.0.525` (`040020D0`) + `xNVSE 6.4.9` + `JIP LN NVSE 57.30 (5730)`, 2026-11-25, `GSDocMitchellHouse` (`0x00103DF9`), 10 official base masters, isolated clean-room staging copy, read-only `PrintToConsole` probes `w6d7_04_npc_and_creature_skills_offsets_and_ai_avs` and `w6d7p2_05b_healrate_all_end_and_melee_dmg_odd_str`; zero DLL, PDB, or third-party source consulted; reported in #4365]:
+
+  ```text
+  PROBE|w6d7_04_npc_and_creature_skills_offsets_and_ai_avs|npc(gun=31.0->31.0/31.0,bg=12.0,srv=12.0,ai=1/2/1)|cre(gun=25.0,mel=25.0,una=25.0->25.0/30.0,ai=0/1)
+  PROBE|w6d7p2_05b_healrate_all_end_and_melee_dmg_odd_str|hr(5..10=5.0,10.0,10.0,10.0,10.0,10.0)|md(1,3,5,6,7,9,10=2.00,3.00,4.00,4.00,5.00,5.00,5.00)|cre(e=3,l=1,g=25.0,u=25.0,snk=0.0,sci=0.0)
+  ```
+  The second line's `md(…)` part (2 to 5 for Strength 1 to 10) is not the base value
+  of §4 and is not explained here [hypothesis: a value with modifiers]. Asked again
+  (o43a, 2026-12-13), the original read 0 to 5, the rounded-down form of §4 [observed].
+- "Stealth Skill" is its Sneak [hypothesis from the field name and the radroach's
+  reported Sneak 0 above; every creature of FalloutNV.esm has 50, observed]. "Magic Skill" (50 everywhere) is not used.
+- The other skills are 0, not the formula: the radroach reads Science 0 [hypothesis:
+  the report above; the other non-combat skills alike]. Before #4365 they came from
+  the formula and the creature's attributes.
 
 ### 3.4 The player
 
@@ -171,9 +195,9 @@ Settings]. A tagged skill gains `fAVDTagSkillBonus` (15) [documented].
 | 12 | Action Points | `fAVDActionPointsBase` (65) + `fAVDActionPointsMult` (3) × Agility | names [documented: Settings]; values [observed: masters]; the form [hypothesis] |
 | 13 | Carry Weight | `fAVDCarryWeightsBase` (150) + `fAVDCarryWeightMult` (10) × Strength | [observed in game: 200 at Strength 5, 160 at Strength 1, simulation.md §3] |
 | 14 | Critical Chance | `fAVDCritLuckBase` (0) + `fAVDCritLuckMult` (1) × Luck | [documented: Critical Hit Chance Formula] |
-| 15 | Heal Rate | 0 | [hypothesis]; the masters hold `fAVDHealRateEndurance6Bonus` to `…10Bonus` (5, 5, 5, 10, 10) [observed], unread |
+| 15 | Heal Rate | `fAVDHealRateBase` (0) + `fAVDHealRateEndurance<6..10>Bonus` (0 for END 1–5; 5 for END 6–8; 10 for END 9–10) | values [observed: `FalloutNV.esm` holds `fAVDHealRateEndurance6Bonus` to `…10Bonus` (5, 5, 5, 10, 10)]; `fAVDHealRateBase` [documented: Complete_List_of_GameSettings]; the form [hypothesis] |
 | 16 | Health | the maximum health of combat-rules.md §9 | as there |
-| 17 | Melee Damage | `fAVDMeleeDamageStrengthMult` (0.5) × (`fAVDMeleeDamageStrengthOffset` (0) + Strength) | [documented: Weapon Damage Formula] |
+| 17 | Melee Damage | `fAVDMeleeDamageStrengthMult` (0.5) × (`fAVDMeleeDamageStrengthOffset` (0) + Strength), rounded down | the form [documented: Weapon Damage Formula]; the rounding [observed: o43a, 2026-12-13, #4363: on the player, Strength 1 to 10 read 0, 1, 1, 2, 2, 3, 3, 4, 4, 5 with GetAV and GetPermanentActorValue alike; Strength 6 damaged by 3 read 1, restored 3; settings 0.5 and 0] |
 | 56 | Unarmed Damage | `fAVDUnarmedDamageBase` (0.5) + `fAVDUnarmedDamageMult` (0.05) × Unarmed | [documented: Weapon Damage Formula] |
 | 19 | Poison Resistance | (Endurance − 1) × 5 | "derived from Endurance" [documented: Stats Tab - NPC]; the figures [documented: the Fallout Wiki's derived statistics table, END × 5 − 5; no setting in the masters] |
 | 20 | Rad Resistance | (Endurance − 1) × 2 | as Poison Resistance (the table: END × 2 − 2) |
@@ -203,6 +227,19 @@ gives one [documented], else the masters' value [observed].
   [documented: ActorValue].
 - Something that is no actor has no attributes (reading one is an error) and 0 for the
   rest, 100 for limb conditions.
+- **Damage Resistance from abilities** (18): an ability's Damage Resistance counts
+  twice, in the base value and again as the effect [observed 2026-11-21, issue #3219,
+  the AI observer]. A placed `CrSuperMutantNightkin` (its only source the ability
+  NightkinToughness, +15) read GetActorValue 30, GetBaseActorValue 15 and
+  GetPermanentActorValue 15 from its third game loop on, and its hits lost 30 %; nine
+  nightkin the world places read the same. `WestsideMeanSonofabitch` (PerkToughness,
+  +10) read 20 with a base of 10, `MQ08Fawkes` (MQ08FawkesDR, +50) 100 with a base of
+  50. Restraining it, turning its AI off, moving it or setting its Health changed
+  nothing. An ability's Damage Threshold counts once: the alpha deathclaw
+  (AlphaMotherDeathclawDT, +15) read 15 with a base of 0. NVForever: the base value of
+  Damage Resistance is what the actor's active abilities give, for everyone but the
+  player [hypothesis: the player, an actor with two such abilities and the other
+  resistances were not measured].
 
 ## 6. Who reads the values
 
@@ -270,3 +307,49 @@ between portable source behavior and unmeasured native behavior are recorded in
 [player source commands](player-source-commands.md). Portable controls passed for c4
 in hosted composite `23388a32d`; revision-specific results are recorded in PR #2772.
 No additional original-game observation is claimed.
+
+### `DamageActorValue` and `RestoreActorValue` sign handling (`w6d7_01`)
+- **Absolute magnitude on negative arguments** [observed 2026-11-25, Fallout: New Vegas 1.4.0.525 (`040020D0`) + `xNVSE 6.4.9` + `JIP LN NVSE 57.30 (5730)`, 10 official base masters, `GSDocMitchellHouse` (`0x00103DF9`), isolated clean-room staging, committed probe `w6d7_01_av_four_pools_set_mod_force_dmg_rest` in `tools/capture/nvse/catalogs/wave6d7_damage_restore_abs.json`]: on both `Strength` and `Health`, negative `DamageAV` still applies damage (`dmgNeg1(4.0)` from `5.0`, `hp dNeg10=-5.0` from `5.0`) and negative `RestoreAV` still restores damage (`restNeg2(6.0)` from `4.0`, `hp rNeg5=0.0` from `-5.0`) (`PROBE|w6d7_01_av_four_pools_set_mod_force_dmg_rest|init(6.0,6.0,6.0)|set6mod2(6.0,8.0,8.0)|dmg3(p=8.0,c=5.0)|dmgNeg1(4.0)|restNeg2(6.0)|rest5(8.0)|force4(6.0,4.0,4.0)|hp(d20=5.0,dNeg10=-5.0,rNeg5=0.0)`).
+
+### Wave 6D-6 armor DT condition scaling, helmet stacking, and Nerve [observed]
+
+- [observed: Fallout: New Vegas `1.4.0.525` (`040020D0`) + `xNVSE 6.4.9` + `JIP LN NVSE 57.30 (5730)` + `ShowOffNVSE Plugin 184` + `JohnnyGuitarNVSE 528`, 2026-11-25, `GSDocMitchellHouse` (`0x00103DF9`), 10 official base masters, isolated clean-room staging copy (strictly read-only `PrintToConsole` probes; zero DLL, PDB, or third-party source consulted; `tools/capture/nvse/catalogs/wave6d6_promote_observed.json`), `w6d6p2_10_armor_rating_condition_and_nerve`]: Combat Armor DT scales by condition (`20.00 -> 15.00` at 25%), helmet DT stacks (`+3 -> 23.00`), and Charisma (`1` vs `10`) does not alter `DamageThreshold` or `DamageResist` AVs directly:
+
+```text
+PROBE|w6d6p2_10_armor_rating_condition_and_nerve|cl(dt=20.0,ar=10)|100(ar=0.00,dr=0.00,dt=20.00)|+hlm(ar=0.00,dt=23.00)|25(ar=0.00,dr=0.00,dt=15.00)|nerve(c1=15.00/0.00,c10=15.00/0.00)
+```
+
+## Wave 6D-7 Live Observations (2026-11-25)
+- **Player skill `SetAV`, tag slots, and governing attributes** [observed 2026-11-25, Fallout: New Vegas 1.4.0.525 (`040020D0`) + `xNVSE 6.4.9`, 10 official base masters, `GSDocMitchellHouse` (`0x00103DF9`), isolated clean-room staging, catalog `tools/capture/nvse/catalogs/wave6d7_actors_avs_aid_slots_observed.json`, probe `w6d7_03_player_skill_setav_tag_and_governing_attrs`]: `SetAV Barter 30` keeps the derived attribute base (`bar(b0=15.0,t0=0,set30=45.0/45.0,tag=60.0,t1=1,t2=0)`), `SetPlayerTagSkill` ignores out-of-range slot `4` (`gun(t0=0,oob4=0,t2=1)`), and both `BigGuns` and `Survival` are governed by `Endurance` (`bg(15.0,e=19.0,a=15.0,l=16.0)|srv(15.0,e=19.0,a=15.0,l=16.0)`).
+- **Runtime `AddSpell` Ability DR vs authored SPLO DR** [observed 2026-11-25, Fallout: New Vegas 1.4.0.525 (`040020D0`) + `xNVSE 6.4.9` + `JIP LN NVSE 57.30 (5730)`, 10 official base masters, `GSDocMitchellHouse` (`0x00103DF9`), isolated clean-room staging, catalog `tools/capture/nvse/catalogs/wave6d7_actors_avs_aid_slots_observed.json`, probe `w6d7p2_06_ability_dr_settled`]: runtime `AddSpell NightkinToughness` (`+15` DR) on top of `PerkToughness` (`+10` DR) read `0.0/25.0/25.0` on the player and `0.0/0.0/25.0` on a spawned NPC (`pl(tgh=0.0/10.0,+nk=dt0.0,dr0.0/25.0/25.0)|npc(tgh=2.0/10.0,+nk=dt2.0,dr0.0/0.0/25.0)`), unlike authored-SPLO Nightkin double-counting recorded in `#3219`.
+- **Carry weight and Hardcore ammo weight** [observed 2026-11-25, Fallout: New Vegas 1.4.0.525 (`040020D0`) + `xNVSE 6.4.9` + `JIP LN NVSE 57.30 (5730)` + `ShowOffNVSE Plugin 184`, 10 official base masters, `GSDocMitchellHouse` (`0x00103DF9`), isolated clean-room staging, catalog `tools/capture/nvse/catalogs/wave6d7_actors_avs_aid_slots_observed.json`, probe `w6d7_08_carry_weight_temp_str_and_hardcore_ammo_weight`]: `CarryWeight` and `GetCalculatedMaxCarryWeight` follow damaged STR, Buffout temp STR, `ModAV CarryWeight 25`, `StrongBack`, and Hardcore ammo weight (`base(200.0/200.0/200.0,c=200.0)|dmgStr(180.0/180.0)|buf(220.0/220.0)|mod25(225.0/225.0)|sb(250.0/250.0)|iw(pre=37.50/37.50,nh=37.50/37.50,hc=45.05/45.05)`).
+- **`GetHealthPercentage` and `GetFatiguePercentage` edge cases** [observed 2026-11-25, Fallout: New Vegas 1.4.0.525 (`040020D0`) + `xNVSE 6.4.9` + `JIP LN NVSE 57.30 (5730)`, 10 official base masters, `GSDocMitchellHouse` (`0x00103DF9`), isolated clean-room staging, catalog `tools/capture/nvse/catalogs/wave6d7_actors_avs_aid_slots_observed.json`, probe `w6d7_09_health_and_fatigue_percentage_edges`]: `GetHealthPercentage` divides by raw base (`hp(base=1.000,mod100=2.000,dmg50=1.500,frc250=2.500,dead=2.500)`); `GetFatiguePercentage` returns negative when over-damaged and `1.000` when base Fatigue is `0` (`ft(base=1.000,overDmg=-0.300,zero=1.000,dead=1.000)`).
+- **`ResetHealth` scope** [observed 2026-11-25, Fallout: New Vegas 1.4.0.525 (`040020D0`) + `xNVSE 6.4.9` + `JIP LN NVSE 57.30 (5730)`, 10 official base masters, `GSDocMitchellHouse` (`0x00103DF9`), isolated clean-room staging, catalog `tools/capture/nvse/catalogs/wave6d7_actors_avs_aid_slots_observed.json`, probe `w6d7_39_resurrect_living_and_reset_health_scope`]: `ResetHealth` cures `Health`, limb conditions, and `BrainCondition` while leaving `Strength`/`Fatigue`/`ActionPoints` damaged (`rh(hp=100.0,per=100.0,brn=100.0,str=4.0,fat=160.0,ap=-20.0)`), and heals a dead actor while keeping `GetDead == 1` (`liveRes(r0=25.0/0,r1=25.0/0)|deadRh(dead=1,hp=25.0)`).
+
+### `GetArmorRating`: armour condition and the Damage Resistance actor value
+
+With one worn piece set to DR 10 (`SetArmorAR 1000`), `GetArmorRating` reads the same as
+`GetAV DamageResist`: 10.00 at full condition, 25.00 after `ModAV DamageResist 15`, and
+8.00 at 25 % condition [hypothesis: reported in #4331 from a probe no catalog in the repository holds yet; as reported: Fallout: New Vegas `1.4.0.525` (`040020D0`) + `xNVSE 6.4.9` + `JIP LN NVSE 57.30 (5730)`, 2026-11-25, `GSDocMitchellHouse` (`0x00103DF9`), 10 official base masters, isolated clean-room staging copy, read-only `PrintToConsole` probe `w6d6p3_10b_armor_rating_dr1000`; zero DLL, PDB, or third-party source consulted; reported in #4331]:
+
+```text
+PROBE|w6d6p3_10b_armor_rating_dr1000|getAR=1000.0|100(ar=10.00,dr=10.00)|+mod15(ar=25.00,dr=25.00)|25(ar=8.00,dr=8.00)
+```
+
+NVForever (`functions::fighting::get_armor_rating`): each worn piece's DR times its
+condition's share (`Game::armor_condition_mult`; 25 % gives 10 × (1 − 0.25 × 0.8) = 8.0
+at the original's armour condition slope [observed: #7272, docs/spec-notes/combat-rules.md
+§ item condition], which matches the reported 8.00 with no rounding; the documented
+formula without the 0.8 gave 7.5), plus the Damage Resistance actor value, rounded to the
+nearest whole number [hypothesis: kept from the earlier 7.5 → 8 reading; the reported
+case no longer needs it, and no case the probe printed tells rounding apart]. The combat AI's armour rating
+(`Game::armour_rating`) reads the same condition-scaled sum [design]. In the same session
+#4363's probe `w6d7_05_derived_stats_damaged_special_and_heal_rate` printed
+`md(3.0->d=1.0,m=4.0,t=4.0,rT=16.0)` (Melee Damage, §4): read either as Strength 3
+giving 1.0 or as Melee Damage 3.0 becoming 1.0 after Strength is damaged, the line's
+other parts using the same `before->after` form. Asked again (o43a, 2026-12-13), Strength
+3 reads 1 and Strength 6 damaged by 3 reads 1 too, both the rounded-down base of §4
+[observed]; `ModAV MeleeDamage 0.5` at Strength 3 left GetAV at 1, so the rounding may
+take in a script's change as well [observed: o43a; hypothesis: the whole value rounded
+down, not followed: ours adds the change to the rounded base]. Not yet followed: that
+`GetAV DamageResist` itself counts worn armour (the table in §4 still says the armour stays outside the actor value).

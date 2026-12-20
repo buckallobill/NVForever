@@ -87,6 +87,9 @@ pub struct ActorWorld {
     /// The race and sex scripts gave a reference (AgeRace, SexChange;
     /// `fnv_game::appearance`, told by `appearance.rs`): drawn in place of the record's.
     pub changes: Mutex<HashMap<u32, fnv_actor::Change>>,
+    /// A chosen look a reference is drawn with when none is passed: a co-op player's
+    /// (`coop.rs`, keyed by its puppet's reference).
+    pub looks: Mutex<HashMap<u32, fnv_actor::Look>>,
     /// The face morphs scripts gave a reference (MatchFaceGeometry; `fnv_game::
     /// appearance`, told by `appearance.rs`): applied to its face as it is drawn.
     pub faces: Mutex<HashMap<u32, Vec<FaceMorph>>>,
@@ -97,6 +100,11 @@ pub struct ActorWorld {
     /// (`fnv_game::Game::leveled_at`, told by `zones.rs`); absent: the display level 1
     /// (docs/spec-notes/encounter-zones.md §5).
     pub levels: Mutex<HashMap<u32, fnv_sim::zones::LevelAt>>,
+    /// The skeletons and model lists scripts gave creature bases (SetCRESkeletonModel,
+    /// ToggleCreatureModel; `fnv_game::Game::creature_model_changes`, told by
+    /// `appearance.rs`): a creature drawn from then on is drawn from them (actors.md
+    /// §10.7, #9134).
+    pub creature_models: Mutex<fnv_actor::CreatureModelChanges>,
 }
 
 /// A MatchFaceGeometry call as the resolver applies it ([`ActorWorld::faces`]): the
@@ -126,9 +134,14 @@ pub struct Anims {
 }
 
 impl ActorWorld {
+    #[allow(dead_code)]
     pub fn build(lo: &LoadOrder, schema: &Schema) -> ActorWorld {
+        Self::build_with_race_merge(lo, schema, fnv_actor::RaceHairEyeMerge::default())
+    }
+
+    pub fn build_with_race_merge(lo: &LoadOrder, schema: &Schema, race_merge: fnv_actor::RaceHairEyeMerge) -> ActorWorld {
         ActorWorld {
-            actors: ActorForms::build(lo, schema),
+            actors: ActorForms::build_with_race_merge(lo, schema, race_merge),
             forms: FormStore::build(lo, schema),
             facegen_enabled: true,
             facegen: Mutex::new(FaceGenCache::default()),
@@ -142,9 +155,11 @@ impl ActorWorld {
             anims: Anims::default(),
             rolls: Mutex::new(HashMap::new()),
             changes: Mutex::new(HashMap::new()),
+            looks: Mutex::new(HashMap::new()),
             faces: Mutex::new(HashMap::new()),
             face_bases: Mutex::new(HashMap::new()),
             levels: Mutex::new(HashMap::new()),
+            creature_models: Mutex::new(HashMap::new()),
         }
     }
 
@@ -179,16 +194,22 @@ impl ActorWorld {
     /// [`Self::resolve_wearing`] with a chosen look (the player's, from the character
     /// creator) in place of the record's.
     pub fn resolve_as(&self, base: u32, reference: u32, wearing: Option<&[FormId]>, look: Option<&fnv_actor::Look>) -> Result<Appearance, String> {
+        self.resolve_as_with_biped_models(base, reference, wearing, look, &Default::default())
+    }
+
+    pub(crate) fn resolve_as_with_biped_models(&self, base: u32, reference: u32, wearing: Option<&[FormId]>, look: Option<&fnv_actor::Look>, biped_models: &fnv_actor::resolve::BipedModels) -> Result<Appearance, String> {
         let change = self.change(reference);
+        let kept = if look.is_none() { self.looks.lock().ok().and_then(|l| l.get(&reference).cloned()) } else { None };
+        let look = look.or(kept.as_ref());
         let resolver = Resolver { actors: &self.actors, forms: &self.forms };
         let (seed, level) = (self.seed(reference), self.level(reference));
-        let mut app = resolver.resolve_changed_at(FormId(base), seed, wearing, look, change, level).map_err(|e| e.to_string())?;
+        let mut app = resolver.resolve_with_biped_models(FormId(base), seed, wearing, look, (change, level), biped_models).map_err(|e| e.to_string())?;
         // BaseCopyFaceGenFrom: the source NPC's look (race, sex, face, skin, hair, eyes,
         // head parts) wearing this actor's own clothes, as this actor [documented:
         // CopyFaceGenFrom; hypothesis: height and outfit stay the actor's own].
         let source = self.face_bases.lock().ok().and_then(|m| m.get(&base).copied());
         if let (Some(src), None) = (source, look) {
-            match resolver.resolve_changed_at(FormId(src), seed, Some(wearing.unwrap_or(&app.worn)), None, change, level) {
+            match resolver.resolve_with_biped_models(FormId(src), seed, Some(wearing.unwrap_or(&app.worn)), None, (change, level), biped_models) {
                 Ok(mut copy) => {
                     copy.npc = app.npc;
                     copy.edid = app.edid.take();
@@ -229,8 +250,18 @@ impl ActorWorld {
         face.fgga = fnv_game::appearance::blend_coefficients(&face.fgga, &source.1, f64::from(m.percent));
     }
 
+    /// The creature `reference` draws, with the skeleton and model list scripts gave its
+    /// Model/Animation source ([`Self::creature_models`]); its animation folder is the
+    /// skeleton's, so it follows too.
     pub fn resolve_creature(&self, base: u32, reference: u32) -> Result<CreatureAppearance, String> {
-        Resolver { actors: &self.actors, forms: &self.forms }.resolve_creature_at(FormId(base), self.seed(reference), self.level(reference)).map_err(|e| e.to_string())
+        let resolver = Resolver { actors: &self.actors, forms: &self.forms };
+        let (seed, level) = (self.seed(reference), self.level(reference));
+        let changes = self.creature_models.lock().ok().filter(|c| !c.is_empty());
+        match changes {
+            Some(c) => resolver.resolve_creature_changed(FormId(base), seed, level, &c),
+            None => resolver.resolve_creature_at(FormId(base), seed, level),
+        }
+        .map_err(|e| e.to_string())
     }
 }
 
@@ -328,6 +359,11 @@ impl Anims {
             }
         };
         self.stances.lock().expect("stances").entry(key).or_insert(s).clone()
+    }
+
+    /// Whether the stance `prefix` of `skeleton` is loaded (or known not to load).
+    pub fn stance_loaded(&self, skeleton: &str, prefix: &str) -> bool {
+        self.stances.lock().expect("stances").contains_key(&(fnv_vfs::normalize(skeleton), prefix.to_string()))
     }
 
     /// Whether the standing set of `skeleton` and `body` and the stance `prefix` (if any)
@@ -536,6 +572,15 @@ pub fn part_uses(a: &Appearance, world: &ActorWorld, ctx: &mut ActorCtx, stats: 
                 }
             }
         }
+        // The head's mesh is open at the eyes and the mouth, and the parts behind cast no
+        // shadow (`is_internal_head_part`): its inside closes the openings in the shadow
+        // maps (#5423). Before the tint, whose copy keeps it.
+        if p.role == "head:head" {
+            let mut cache = world.facegen.lock().expect("facegen cache");
+            for (i, _) in part.shapes.iter().enumerate().filter(|(_, s)| !s.cap) {
+                materials[i] = cache.shadow_closed(&mut ctx.models.materials, &materials[i]);
+            }
+        }
         let mut meshes = vec![None; part.shapes.len()];
         if let Some(shape) = &shape {
             let _span = info_span!("actor::facegen_morph").entered();
@@ -616,10 +661,12 @@ pub fn part_uses(a: &Appearance, world: &ActorWorld, ctx: &mut ActorCtx, stats: 
         }
         // The hair model holds a `NoHat` and a `Hat` shape (actors.md §2.4).
         let mut hidden_shapes = if p.role == "hair" { vec![if a.hat { "NoHat" } else { "Hat" }.to_string()] } else { Vec::new() };
-        // The Pip-Boy light's glow shows only with the light on, which is not built, and
-        // outfits hold a left sleeve for wearing a Pip-Boy and one for not (actors.md §1.2).
+        // The Pip-Boy light's glow shows only with the light on, which only the player has
+        // (the player's third-person rig draws it then: player_body.rs `keep_light_glow`,
+        // flashlight.rs), and outfits hold a left sleeve for wearing a Pip-Boy and one for
+        // not (actors.md §1.2).
         hidden_shapes.extend(part.shapes.iter().filter_map(|s| s.name.clone().filter(|n| fnv_actor::mesh::hidden_for_pipboy(n, pipboy))));
-        uses.push((pi, PartUse { meshes, part, materials, layers, hidden_shapes, by_ancestor: false }));
+        uses.push((pi, PartUse { meshes, part, materials, layers, hidden_shapes, by_ancestor: false, no_shadow: is_internal_head_part(&p.role) }));
     }
     uses
 }
@@ -683,6 +730,10 @@ pub fn spawn_body(
     // docs/spec-notes/actor-flags.md §5) [hypothesis].
     let rt = rt * Affine3A::from_scale(Vec3::splat((a.race_height * a.height) as f32));
     let spawned = info_span!("actor::spawn_entities").in_scope(|| spawn_actor(commands, parent, Transform::from_matrix(Mat4::from(rt)), &skel, &uses));
+    crate::codemod_visual::worn_model_extras(commands, &spawned, reference, &uses, |i| {
+        let part = &a.parts[part_index[i]];
+        world.actors.armors.contains_key(&part.form).then_some(part.form)
+    });
     let lips_span = info_span!("actor::lips_rig").entered();
     // The shapes a `.tri` can move when the actor speaks (lips.rs).
     if let Some(rig) = crate::lips::rig(&a, &part_index, &uses, &spawned, &ctx.models.data, a.shape_facegen(world.race_facegen).filter(|_| world.facegen_enabled)) {
@@ -762,6 +813,15 @@ pub fn spawn_body(
     Some(spawned.root)
 }
 
+/// The parts inside the head (mouth, both rows of teeth, tongue, eyes; the head part
+/// indices 2-7 of `fnv_actor::resolve::head_part_name`) sit just behind the lips and lids:
+/// their shadow would fall on the face itself, as bands under a lamp (#3868). They cast
+/// none, from lamps or the sun [design]. The head, ears, hair and other head parts (beards)
+/// still cast.
+pub fn is_internal_head_part(role: &str) -> bool {
+    matches!(role, "head:mouth" | "head:teeth_lower" | "head:teeth_upper" | "head:tongue" | "head:left_eye" | "head:right_eye")
+}
+
 /// [`spawn_creature_body`], returning whether anything was drawn.
 #[allow(clippy::too_many_arguments)]
 pub fn spawn_creature(
@@ -823,7 +883,7 @@ pub fn spawn_creature_body(
         }
         let materials = part.shapes.iter().map(|s| s.material.clone()).collect();
         let meshes = vec![None; part.shapes.len()];
-        uses.push(PartUse { meshes, part, materials, layers: Vec::new(), hidden_shapes: Vec::new(), by_ancestor: true });
+        uses.push(PartUse { meshes, part, materials, layers: Vec::new(), hidden_shapes: Vec::new(), by_ancestor: true, no_shadow: false });
     }
     // The creature's base scale (BNAM) on top of the reference's [hypothesis, §10.1].
     drop(parts_span);
@@ -880,8 +940,10 @@ pub fn spawn_creature_body(
             Some(set) => {
                 let mut lo = Locomotion::new(set.clone(), clip_phase(reference));
                 lo.idle_under = true;
-                // A creature sets off at once from a standing fade (actors.md §8.10).
+                // A creature sets off at once from a standing fade (actors.md §8.10), as
+                // every actor does (`Locomotion::new`, #3670).
                 lo.blend.set_off_at_once = true;
+                lo.set_off_across_sets = true;
                 lo.hurt = world.anims.clip_set_hurt(ctx, &c.skeleton, &skel, Body::Male, &set, false);
                 lo.swim = world.anims.swim_set(ctx, &c.skeleton, &skel, Body::Male, &set);
                 // Some creatures move otherwise when alert (`creature_pace.rs`), and limp
@@ -1019,11 +1081,23 @@ pub(crate) fn arm_weapon(
     let stance = world.anims.stance(ctx, skeleton, skel, prefix).filter(|s| !s.no_weapon_node);
     // With the weapon's alternate textures (texture-swaps.md §4).
     let swaps = weapon.map_or(&[][..], |id| world.actors.weapon_alt_textures(id, false, weapon_mods));
-    let (Some(stance), Some(part)) = (stance, ctx.part_swapped(&fnv_actor::resolve::mesh_path(model), swaps)) else {
+    let path = fnv_actor::resolve::mesh_path(model);
+    // A model that is one of the weapon's own addons, which the body already wears (the
+    // boxing gloves' left glove), is not drawn in the hand as well (#6595): the actor
+    // holds the weapon's stance with nothing under its `Weapon` node.
+    if fnv_actor::first_person::is_own_addon_model(&world.actors, w, model) {
+        let Some(stance) = stance else {
+            stats.weapon_missing += 1;
+            return None;
+        };
+        info!("actor weapons: {reference:08X} {path}: not drawn, its model is one of its own addons the body wears");
+        let skel_parent = skel.parents[stance.weapon_node].unwrap_or(0);
+        return Some(finish_hold(WeaponHold::new(stance, world.weapon_mode == WeaponMode::Drawn, skel_parent), world, reference, player, stats));
+    }
+    let (Some(stance), Some(part)) = (stance, ctx.part_swapped(&path, swaps)) else {
         stats.weapon_missing += 1;
         return None;
     };
-    let path = fnv_actor::resolve::mesh_path(model);
     // The bones its parts hang from, read with the part on its worker thread (#3057).
     let bones = part.upb.clone();
     let held: Vec<&nvf_assets::anim_play::Clip> = [fnv_actor::weapon::EquipClip::Aim, fnv_actor::weapon::EquipClip::Equip].iter().filter_map(|c| stance.clips.get(c)).map(|c| &*c.clip).collect();
@@ -1053,6 +1127,12 @@ pub(crate) fn arm_weapon(
         info!("actor weapons: {reference:08X} {path}: {} shape(s) under parts the aim or draw clip moves", shapes.posed.len());
     }
     hold.parts = shapes.posed;
+    Some(finish_hold(hold, world, reference, player, stats))
+}
+
+/// [`arm_weapon`]'s last steps for weapon hold `hold`: the test aids' clip times, the
+/// clip layers, the count.
+fn finish_hold(mut hold: WeaponHold, world: &ActorWorld, reference: u32, player: &mut nvf_assets::anim_play::BlendPlayer, stats: &mut ActorStats) -> WeaponHold {
     if let Some(period) = world.weapon_test {
         hold.test = Some((period, clip_phase(reference) * 2.0 * period));
     }
@@ -1070,7 +1150,7 @@ pub(crate) fn arm_weapon(
     }
     hold.layers(player);
     stats.armed += 1;
-    Some(hold)
+    hold
 }
 
 #[cfg(test)]
@@ -1093,5 +1173,15 @@ mod tests {
         let p: Vec<f32> = (0..64u32).map(|r| clip_phase(0x0010_4C0C + r)).collect();
         assert!(p.iter().all(|x| (0.0..1.0).contains(x)));
         assert!(p.iter().any(|&x| x < 0.25) && p.iter().any(|&x| x > 0.75));
+    }
+
+    #[test]
+    fn only_the_parts_inside_the_head_cast_no_shadow() {
+        for role in ["head:mouth", "head:teeth_lower", "head:teeth_upper", "head:tongue", "head:left_eye", "head:right_eye"] {
+            assert!(is_internal_head_part(role), "{role}");
+        }
+        for role in ["head:head", "head:ears", "hair", "head_part", "body:upper_body", "armor"] {
+            assert!(!is_internal_head_part(role), "{role}");
+        }
     }
 }

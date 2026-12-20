@@ -33,7 +33,8 @@ scenario `death-item-radroach`.
   chance none says.
 - The GECK wiki export has no page on the field itself; it names it only through the JIP
   functions GetDeathItem/SetDeathItem ("the Death Item form of a NPC/Creature form")
-  [documented: GECK wiki]. Those functions are not built.
+  [documented: GECK wiki]. Both are built (JIP; tested in `crates/fnv-game/tests/jip8.rs`
+  `actor_base_data`).
 
 ## 2. When it is added
 
@@ -80,8 +81,26 @@ scenario `death-item-radroach`.
   entry of the player's perks whose conditions pass, tab 1 being the victim (the usual
   entry point rules, perk-entry-points.md §1).
 
+## 3b. Co-op guests
+
+- A guest's game does not run the kill: the host says the actor died. The guest marks it
+  dead and adds the death item as a kill would (`Game::die_as_in_host_game`), so an
+  animal's body holds its parts and hides for the guest too [design: loot stays
+  per-player; each game rolls its own items from the same level]. The perk lists of a
+  kill (§3) are the killer's game's, so the guest adds none.
+
 ## 4. Not built
 
 - JIP GetDeathItem/SetDeathItem.
 - Whether the original rolls a placed corpse's death item at all, and when, is not
   checked in game.
+
+### Wave 6D-7 Live Observation (2026-11-25)
+- **`GetDeathItem`/`SetDeathItem`, immediate spawn on `Kill`, and reroll** [observed 2026-11-25, Fallout: New Vegas 1.4.0.525 (`040020D0`) + `xNVSE 6.4.9` + `JIP LN NVSE 57.30 (5730)`, 10 official base masters, `GSDocMitchellHouse` (`0x00103DF9`), isolated clean-room staging, catalog `tools/capture/nvse/catalogs/wave6d7_actors_avs_aid_slots_observed.json`, probe `w6d7_43_death_items_timing_template_and_reroll`]: direct and templated actors report their death item list, `SetDeathItem` updates it (`gd(r=1,m=1,mV=1,set=1)`), and death items spawn immediately upon `Kill` and reroll on a second `Kill` (`meat(alive=0,imm=1,t4=1,k2=1)`).
+
+
+### Code mod loot roll hook
+[design] Immediately before attempting each death item list,
+`LootRollInput { holder: u32, list: u32, base: f64 }` yields
+`LootRollOutput { rolls: f64 }`. A whole number from 0–16 controls how many
+times the original list is rolled, with 1 as the original behavior.

@@ -205,15 +205,22 @@ fn attach(
 
 /// Draw the stance of alerted creatures and of those warning the player, put it away when
 /// they are calm; log each change.
-fn alerted(script: Option<Res<ScriptState>>, mut q: Query<(&ActorRig, &mut CreatureStance, Option<&Name>), Without<Dying>>) {
+#[allow(clippy::type_complexity)]
+fn alerted(script: Option<Res<ScriptState>>, coop: Option<Res<crate::coop::Coop>>, mut q: Query<(&ActorRig, &mut CreatureStance, Option<&Name>, Has<crate::coop::Remote>), Without<Dying>>) {
     let Some(game) = script.as_deref().and_then(|s| s.rt.as_ref()).map(|rt| &rt.game) else { return };
-    for (rig, mut s, name) in &mut q {
+    for (rig, mut s, name, remote) in &mut q {
         let id = FormId(rig.reference);
         // As `detection.rs` names actors: the base's editor ID from the entity's name.
         let label = || format!("{} {:08X}", name.and_then(|n| n.as_str().split_whitespace().nth(2)).unwrap_or(""), rig.reference).trim().to_string();
         // Alerted or in a combat state (`Game::alert_stance`), not GetIsAlerted alone
         // (#2121): a fighting creature keeps its alerted stance.
-        let mode = if game.alert_stance(id) {
+        // The host's creature on a guest: drawn as the host has it, not by this game's
+        // own detection of it (it drew here on hearing the guest's shots, and stood still
+        // drawing, while the host's was already fighting).
+        let host = remote.then(|| coop.as_deref().and_then(|c| c.host_drawn(rig.reference))).flatten();
+        let mode = if let Some(drawn) = host {
+            if drawn { Mode::Alerted } else { Mode::Calm }
+        } else if game.alert_stance(id) {
             Mode::Alerted
         } else if game.draws_weapon(id) {
             Mode::Warning

@@ -32,6 +32,7 @@ fn app() -> App {
         .insert_resource(Player { heading: 0.0, pitch: 0.0, eye_height: 120.0, feet: [0.0; 3], body_eye: None, body_view: None, placed: None })
         .add_message::<crate::rumble::Landed>()
         .add_message::<crate::falls::Fell>()
+        .add_message::<jump_event::JumpStarted>()
         .configure_sets(Update, (PlaySet::Input, PlaySet::Physics, PlaySet::Activation, PlaySet::Scripts).chain())
         .add_systems(PreUpdate, crate::pad::update_stick_buttons)
         .add_plugins(crate::script_input::ScriptInputPlugin)

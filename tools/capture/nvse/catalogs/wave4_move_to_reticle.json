@@ -1,0 +1,93 @@
+{
+  "schema": "nvf.nvse.probe.catalog/1",
+  "catalog_id": "wave4_move_to_reticle",
+  "description": "Wave 4 read-only staging probe verifying MoveToReticle with omitted range (10,000 forward), explicit 0 (exact camera origin), explicit 0 with XYZ offset, and negative range (-100 backward raycast). official_masters lists the 10 canonical base masters required by harness.py; the 2026-12-08 isolated staging run loaded FalloutNV.esm only.",
+  "game_version": "Fallout: New Vegas 1.4.0.525 (040020D0)",
+  "xnvse_version": "6.4.9",
+  "official_masters": [
+    "FalloutNV.esm",
+    "DeadMoney.esm",
+    "HonestHearts.esm",
+    "OldWorldBlues.esm",
+    "LonesomeRoad.esm",
+    "GunRunnersArsenal.esm",
+    "CaravanPack.esm",
+    "ClassicPack.esm",
+    "MercenaryPack.esm",
+    "TribalPack.esm"
+  ],
+  "extender_versions": {
+    "JIP LN NVSE": "57.30 (5730)",
+    "JohnnyGuitarNVSE": "528"
+  },
+  "batches": [
+    {
+      "id": "w4_move_to_reticle",
+      "title": "Wave 4: MoveToReticle omitted, zero, offset, and negative range",
+      "extender": "JIP LN NVSE",
+      "required_plugins": [
+        "jip_nvse.dll"
+      ],
+      "probes": [
+        {
+          "id": "w4_p6852_move_to_reticle",
+          "bucket": "jip13_reticle_moves",
+          "extender": "JIP LN NVSE",
+          "required_plugins": [
+            "jip_nvse.dll"
+          ],
+          "optional_extender": false,
+          "requires_world": true,
+          "mutates_state": false,
+          "requires_fixture": null,
+          "requires_isolated_staging": true,
+          "spec_file": "docs/spec-notes/jip-physics-13.md",
+          "spec_line": 69,
+          "functions_tested": [
+            "MoveToReticle",
+            "PlaceAtMe",
+            "SetPos",
+            "GetPos",
+            "SetAngle",
+            "GetAngle"
+          ],
+          "claim": "In GSDocMitchellHouse aiming -X, MoveToReticle with omitted range raycasts forward (hitting far wall at 1431.555 units), MoveToReticle 0 places at exact camera origin (ret=1, dist=0), MoveToReticle 0 50 0 0 adds exact offset (+50,0,0), and MoveToReticle -100 raycasts backward (+X) up to 100 units (hitting wall behind camera at 68.777 units, ret=1).",
+          "expected": "omitted_ret=1 (wall ahead); zero_ret=1 (camera origin); zero_off50_ret=1 (+50 X); neg100_ret=1 (wall behind).",
+          "script_lines": [
+            "Player.SetAngle X 0",
+            "Player.SetAngle Z 0",
+            "float px = Player.GetPos X",
+            "float py = Player.GetPos Y",
+            "float pz = Player.GetPos Z",
+            "float ax = Player.GetAngle X",
+            "float az = Player.GetAngle Z",
+            "PrintToConsole \"PROBE|w4_p6852_move_to_reticle|player_pos=%f,%f,%f player_ang=%f,%f\" px py pz ax az",
+            "ref rCont0 = GetFormFromMod \"FalloutNV.esm\" \"00179B2C\"",
+            "ref rCan = Player.PlaceAtMe rCont0 1",
+            "rCan.SetPos X (px + 10)",
+            "rCan.SetPos Y (py + 10)",
+            "rCan.SetPos Z (pz + 120)",
+            "int ret = rCan.MoveToReticle",
+            "PrintToConsole \"PROBE|w4_p6852_move_to_reticle|omitted_ret=%g pos=%f,%f,%f\" ret (rCan.GetPos X) (rCan.GetPos Y) (rCan.GetPos Z)",
+            "rCan.SetPos X (px + 10)",
+            "rCan.SetPos Y (py + 10)",
+            "rCan.SetPos Z (pz + 120)",
+            "set ret to rCan.MoveToReticle 0",
+            "PrintToConsole \"PROBE|w4_p6852_move_to_reticle|zero_ret=%g pos=%f,%f,%f\" ret (rCan.GetPos X) (rCan.GetPos Y) (rCan.GetPos Z)",
+            "rCan.SetPos X (px + 10)",
+            "rCan.SetPos Y (py + 10)",
+            "rCan.SetPos Z (pz + 120)",
+            "set ret to rCan.MoveToReticle 0 50 0 0",
+            "PrintToConsole \"PROBE|w4_p6852_move_to_reticle|zero_off50_ret=%g pos=%f,%f,%f\" ret (rCan.GetPos X) (rCan.GetPos Y) (rCan.GetPos Z)",
+            "rCan.SetPos X (px + 10)",
+            "rCan.SetPos Y (py + 10)",
+            "rCan.SetPos Z (pz + 120)",
+            "set ret to rCan.MoveToReticle -100",
+            "PrintToConsole \"PROBE|w4_p6852_move_to_reticle|neg100_ret=%g pos=%f,%f,%f\" ret (rCan.GetPos X) (rCan.GetPos Y) (rCan.GetPos Z)",
+            "rCan.Disable"
+          ]
+        }
+      ]
+    }
+  ]
+}

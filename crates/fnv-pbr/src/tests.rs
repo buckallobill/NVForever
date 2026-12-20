@@ -210,7 +210,7 @@ fn first_person_falls_back_to_the_plain_set() {
 #[test]
 fn scalars_valid() {
     let f = parse_scalars(b"parallax_depth = 0.05\nroughness_scale = 0.8\nreflectance = 0\n");
-    assert_eq!(f.scalars, Scalars { parallax_depth: Some(0.05), roughness_scale: Some(0.8), reflectance: Some(0.0) });
+    assert_eq!(f.scalars, Scalars { parallax_depth: Some(0.05), roughness_scale: Some(0.8), reflectance: Some(0.0), metal_gain: None });
     assert!(f.warnings.is_empty(), "{:?}", f.warnings);
     // An empty file, and one with a byte order mark and a comment.
     let empty = parse_scalars(b"");
@@ -227,7 +227,7 @@ fn scalars_valid() {
 #[test]
 fn scalars_unknown_keys_and_wrong_types_warn() {
     let f = parse_scalars(b"normal_strength = 2.0\nReflectance = 0.3\nroughness_scale = \"rough\"\nreflectance = 0.4\n[extra]\nx = 1\n");
-    assert_eq!(f.scalars, Scalars { parallax_depth: None, roughness_scale: None, reflectance: Some(0.4) });
+    assert_eq!(f.scalars, Scalars { parallax_depth: None, roughness_scale: None, reflectance: Some(0.4), metal_gain: None });
     assert_eq!(
         f.warnings,
         [
@@ -245,7 +245,7 @@ fn scalars_unknown_keys_and_wrong_types_warn() {
 #[test]
 fn scalars_out_of_range_are_clamped() {
     let f = parse_scalars(b"parallax_depth = 1.5\nroughness_scale = -1\nreflectance = 1.2\n");
-    assert_eq!(f.scalars, Scalars { parallax_depth: Some(0.08), roughness_scale: Some(0.0), reflectance: Some(1.0) });
+    assert_eq!(f.scalars, Scalars { parallax_depth: Some(0.08), roughness_scale: Some(0.0), reflectance: Some(1.0), metal_gain: None });
     assert_eq!(
         f.warnings,
         ["`parallax_depth` = 1.5 is outside 0 to 0.08: clamped to 0.08", "`reflectance` = 1.2 is outside 0 to 1: clamped to 1", "`roughness_scale` = -1 is outside 0 to 2: clamped to 0",]
@@ -279,4 +279,207 @@ fn scalars_not_toml_are_ignored() {
     let f = parse_scalars(b"reflectance = 0.5\xff\n");
     assert!(f.unreadable);
     assert_eq!((f.scalars, f.warnings), (Scalars::default(), vec!["not UTF-8 text: ignored".to_string()]));
+}
+
+#[test]
+fn scalars_metal_gain_reads_clamps_and_defaults() {
+    let f = parse_scalars(b"metal_gain = 6\n");
+    assert_eq!((f.scalars.metal_gain, f.warnings.len()), (Some(6.0), 0));
+    // Set in the file: the file's; unset: 12.
+    assert_eq!(f.scalars.metal_gain_or_default(), 6.0);
+    assert_eq!(Scalars::default().metal_gain_or_default(), DEFAULT_METAL_GAIN);
+    assert_eq!(DEFAULT_METAL_GAIN, 12.0);
+    assert!(METAL_GAIN_RANGE.contains(&DEFAULT_METAL_GAIN));
+    // Out of range: clamped with a warning; the ends are inside.
+    let low = parse_scalars(b"metal_gain = 0.5\n");
+    assert_eq!(low.scalars.metal_gain, Some(1.0));
+    assert_eq!(low.warnings, ["`metal_gain` = 0.5 is outside 1 to 40: clamped to 1"]);
+    let high = parse_scalars(b"metal_gain = 100\n");
+    assert_eq!(high.scalars.metal_gain, Some(40.0));
+    assert_eq!(high.warnings, ["`metal_gain` = 100 is outside 1 to 40: clamped to 40"]);
+    let ends = parse_scalars(b"metal_gain = 1\n");
+    assert!(ends.warnings.is_empty() && ends.scalars.metal_gain == Some(1.0));
+    assert!(parse_scalars(b"metal_gain = 40.0\n").warnings.is_empty());
+    // Not a number: ignored with a warning, so the default applies.
+    let word = parse_scalars(b"metal_gain = \"steel\"\n");
+    assert_eq!(word.scalars.metal_gain, None);
+    assert_eq!(word.warnings, ["`metal_gain` is a string, not a number: ignored"]);
+}
+
+// The shared decisions (`height`, `shape`, `ground`, `orm_refusal`). Files built here, no
+// game data.
+
+use crate::ground::{ground_alpha, GroundAlpha, ALPHA_HEIGHT_RANGE};
+use crate::height::{height_alpha, height_gate, AlphaClass, HeightInputs, HeightSkip};
+use crate::shape::{game_height_slot, is_decal, nif_alpha, parallax_flag, refracts, stencil_double_sided, NifAlpha};
+
+fn opaque_inputs() -> HeightInputs {
+    HeightInputs { unlit: false, refract: false, holes: false, alpha: AlphaClass::Opaque, mask_switch: false, double_sided: false, decal: false, tangents: true }
+}
+
+#[test]
+fn the_height_gate_names_the_first_failing_test() {
+    let ok = opaque_inputs();
+    assert_eq!(height_gate(&ok), Ok(()));
+    for (i, why) in [
+        (HeightInputs { unlit: true, ..ok }, HeightSkip::Other),
+        (HeightInputs { refract: true, ..ok }, HeightSkip::Other),
+        (HeightInputs { holes: true, ..ok }, HeightSkip::Other),
+        (HeightInputs { alpha: AlphaClass::Tested, ..ok }, HeightSkip::AlphaTested),
+        (HeightInputs { alpha: AlphaClass::Blended, ..ok }, HeightSkip::Blended),
+        (HeightInputs { double_sided: true, ..ok }, HeightSkip::DoubleSided),
+        (HeightInputs { decal: true, ..ok }, HeightSkip::Decal),
+        (HeightInputs { tangents: false, ..ok }, HeightSkip::NoTangents),
+        // The order: refraction before the alpha, the alpha before double-sided and decal.
+        (HeightInputs { refract: true, alpha: AlphaClass::Blended, ..ok }, HeightSkip::Other),
+        (HeightInputs { alpha: AlphaClass::Blended, double_sided: true, decal: true, ..ok }, HeightSkip::Blended),
+        (HeightInputs { double_sided: true, decal: true, tangents: false, ..ok }, HeightSkip::DoubleSided),
+    ] {
+        assert_eq!(height_gate(&i), Err(why), "{i:?}");
+    }
+    // The alpha-tested switch lets cut-outs through, never blends.
+    assert_eq!(height_gate(&HeightInputs { alpha: AlphaClass::Tested, mask_switch: true, ..ok }), Ok(()));
+    assert_eq!(height_alpha(AlphaClass::Blended, true), Err(HeightSkip::Blended));
+    let names: std::collections::BTreeSet<&str> = HeightSkip::ALL.iter().map(|s| s.name()).collect();
+    assert_eq!(names.len(), HeightSkip::ALL.len(), "names are distinct");
+}
+
+#[test]
+fn nif_alpha_flags_map_to_modes() {
+    // 0x10ED: blend SRC_ALPHA / INV_SRC_ALPHA, no test; 0x12EC: test GREATER, no blend.
+    assert_eq!(nif_alpha(0x10ED, 0), NifAlpha::Blend);
+    assert_eq!(nif_alpha(0x12EC, 128), NifAlpha::Mask(128.5 / 255.0));
+    // GREATER_EQUAL (6) keeps the threshold.
+    assert_eq!(nif_alpha(0x200 | 6 << 10, 128), NifAlpha::Mask(128.0 / 255.0));
+    // Test function GREATER (4 in bits 10-12) moves the cut half a step up.
+    assert_eq!(nif_alpha(0x200 | 4 << 10, 127), NifAlpha::Mask(127.5 / 255.0));
+    // Blend and test: tested from the cut up, blended below.
+    assert_eq!(nif_alpha(0x12ED, 64), NifAlpha::Mask(64.5 / 255.0));
+    assert_eq!(nif_alpha(0x12ED, 63), NifAlpha::Blend);
+    // Destination ONE adds; a source of ZERO or DEST_COLOR multiplies.
+    assert_eq!(nif_alpha(1 | 6 << 1, 0), NifAlpha::Add);
+    assert_eq!(nif_alpha(1 | 1 << 1 | 2 << 5, 0), NifAlpha::Multiply);
+    assert_eq!(nif_alpha(1 | 4 << 1 | 2 << 5, 0), NifAlpha::Multiply);
+    assert_eq!(nif_alpha(0, 0), NifAlpha::Opaque);
+    assert_eq!(NifAlpha::Mask(0.5).class(), AlphaClass::Tested);
+    assert_eq!(NifAlpha::Add.class(), AlphaClass::Blended);
+}
+
+#[test]
+fn shader_flags_and_slot_three() {
+    assert!(parallax_flag(1 << 11) && !parallax_flag(1 << 28));
+    assert!(is_decal(1 << 26) && is_decal(1 << 27) && !is_decal(1 << 25));
+    assert!(refracts(1 << 15) && !refracts(1 << 16));
+    let slots: Vec<String> = ["d.dds", "d_n.dds", "", "d_p.dds"].iter().map(|s| s.to_string()).collect();
+    assert_eq!(game_height_slot(&slots, true, false), Some("d_p.dds"));
+    assert_eq!(game_height_slot(&slots, false, false), None);
+    assert_eq!(game_height_slot(&slots, true, true), None, "an unlit shape draws none");
+    assert_eq!(game_height_slot(&slots[..3], true, false), None);
+    assert!(stencil_double_sided(3) && !stencil_double_sided(2) && stencil_double_sided(7));
+}
+
+#[test]
+fn skin_eyes_and_hair_are_read_and_take_no_game_height_map() {
+    use crate::height::{game_height_part, ActorPart};
+    use crate::shape::{hair_flag, is_eye_shape, skin_shader};
+    // The readers: shader type 14, flag 18, flag 17 or an eye path in slot 0 or 4.
+    assert!(skin_shader(Some(14)) && !skin_shader(Some(1)) && !skin_shader(None));
+    assert!(hair_flag(1 << 18) && !hair_flag(1 << 17));
+    assert!(is_eye_shape(1 << 17, &[]));
+    assert!(is_eye_shape(0, &[r"Textures\Characters\Eyes\EyeBrown.dds".into()]));
+    let slots: Vec<String> = ["", "", "", "", r"textures\effects\eyecubemap.dds"].iter().map(|s| s.to_string()).collect();
+    assert!(is_eye_shape(0, &slots));
+    assert!(!is_eye_shape(1 << 7, &[r"textures\clutter\metal\tincan.dds".into()]));
+    // The rule (#5134): none of the three draws the game's height map, named in this order.
+    assert_eq!(game_height_part(false, false, false), Ok(()));
+    assert_eq!(game_height_part(true, false, false), Err(ActorPart::Skin));
+    assert_eq!(game_height_part(false, true, false), Err(ActorPart::Eye));
+    assert_eq!(game_height_part(false, false, true), Err(ActorPart::Hair));
+    assert_eq!(game_height_part(true, true, true), Err(ActorPart::Skin));
+    assert_eq!(game_height_part(false, true, true), Err(ActorPart::Eye));
+    // Their names are distinct from each other and from the gate's.
+    let names: std::collections::BTreeSet<&str> = ActorPart::ALL.iter().map(|p| p.name()).chain(HeightSkip::ALL.iter().map(|s| s.name())).collect();
+    assert_eq!(names.len(), ActorPart::ALL.len() + HeightSkip::ALL.len());
+}
+
+#[test]
+fn orm_refusal_takes_formats_with_three_colours() {
+    use fnv_dds::Format;
+    for f in [Format::Dxt1, Format::Dxt3, Format::Dxt5, Format::Bc7, Format::A8R8G8B8, Format::R5G6B5] {
+        assert_eq!(orm_refusal(f), None, "{f:?}");
+    }
+    for f in [Format::Bc4U, Format::Bc4S, Format::Bc5U, Format::Bc5S, Format::L8, Format::A8L8] {
+        assert!(orm_refusal(f).is_some(), "{f:?}");
+    }
+}
+
+/// A legacy DDS file of one level: FourCC `fourcc`, `w`×`h`, then `payload`.
+fn legacy_dds(fourcc: &[u8; 4], w: u32, h: u32, payload: &[u8]) -> Vec<u8> {
+    let mut b = vec![0u8; 128];
+    b[..4].copy_from_slice(b"DDS ");
+    for (at, v) in [(4usize, 124u32), (8, 0x1007), (12, h), (16, w), (28, 1), (76, 32), (80, 4), (108, 0x1000)] {
+        b[at..at + 4].copy_from_slice(&v.to_le_bytes());
+    }
+    b[84..88].copy_from_slice(fourcc);
+    b.extend_from_slice(payload);
+    b
+}
+
+/// A DXT5 block whose alpha endpoints are `a0` and `a1`, every texel on `a0` but the last on
+/// `a1` (index 1).
+fn dxt5_block(a0: u8, a1: u8) -> [u8; 16] {
+    let mut blk = [0u8; 16];
+    blk[0] = a0;
+    blk[1] = a1;
+    // Texel 15's 3-bit index sits in bits 45-47 of the 48-bit index field.
+    blk[7] = 0b0010_0000;
+    blk
+}
+
+#[test]
+fn ground_alpha_reads_a_varying_dxt5_alpha_only() {
+    let two = |a: u8, b: u8| legacy_dds(b"DXT5", 4, 4, &dxt5_block(a, b));
+    assert_eq!(ground_alpha(&two(200, 200 + ALPHA_HEIGHT_RANGE)), GroundAlpha::Height { level: 0, least: 200, most: 216 });
+    assert_eq!(ground_alpha(&two(200, 215)), GroundAlpha::Flat { least: 200, most: 215 });
+    assert_eq!(ground_alpha(&legacy_dds(b"DXT1", 4, 4, &[0; 8])), GroundAlpha::NoAlpha);
+    assert!(matches!(ground_alpha(&legacy_dds(b"DXT3", 4, 4, &[0; 16])), GroundAlpha::Refused(_)));
+    assert_eq!(ground_alpha(&legacy_dds(b"DXT3", 4, 4, &[0xFF; 16])), GroundAlpha::Opaque);
+    assert!(matches!(ground_alpha(&legacy_dds(b"DXT5", 6, 4, &[0; 32])), GroundAlpha::Refused(_)), "sides off the 4-texel grid");
+    assert_eq!(ground_alpha(b"not a dds"), GroundAlpha::Unreadable);
+}
+
+#[test]
+fn shape_alpha_rules() {
+    use crate::shape::{base_alpha, blend_cut, blend_is_opaque, glow_map, Thinning, LOD_BUILDING_CUT};
+    // The property wins; object LOD without one is tested; else the unlit branch, or opaque.
+    assert_eq!(base_alpha(Some((0x10ED, 0)), true, None), NifAlpha::Blend);
+    assert_eq!(base_alpha(None, true, Some(NifAlpha::Blend)), NifAlpha::Mask(LOD_BUILDING_CUT));
+    assert_eq!(base_alpha(None, false, Some(NifAlpha::Blend)), NifAlpha::Blend);
+    assert_eq!(base_alpha(None, false, None), NifAlpha::Opaque);
+    // Blend and test from the cut up, vertex alpha, some vertex below 1: the cut.
+    assert_eq!(blend_cut(Some((0x12ED, 128)), true, || true), Some(128.5 / 255.0));
+    assert_eq!(blend_cut(Some((0x12ED, 128)), true, || false), None);
+    assert_eq!(blend_cut(Some((0x12ED, 128)), false, || true), None);
+    assert_eq!(blend_cut(Some((0x12EC, 128)), true, || true), None, "not blended");
+    assert_eq!(blend_cut(Some((0x10ED, 0)), true, || true), None, "blended, not tested");
+    // SRC_ALPHA / INV_SRC_ALPHA, nothing thinning it, an opaque texture: opaque.
+    let clean = Thinning { material_alpha: 1.0, ..Thinning::default() };
+    assert!(blend_is_opaque(Some((0x10ED, 0)), true, &clean, || true));
+    assert!(!blend_is_opaque(Some((0x10ED, 0)), true, &clean, || false));
+    assert!(!blend_is_opaque(Some((0x10ED, 0)), false, &clean, || true));
+    assert!(!blend_is_opaque(Some((0x000D, 0)), true, &clean, || true), "additive");
+    for t in [
+        Thinning { cut: true, ..clean },
+        Thinning { vertex_alpha: true, ..clean },
+        Thinning { material_alpha: 0.5, ..clean },
+        Thinning { animated_alpha: true, ..clean },
+        Thinning { window_env: true, ..clean },
+        Thinning { hair: true, ..clean },
+    ] {
+        assert!(!blend_is_opaque(Some((0x10ED, 0)), true, &t, || true), "{t:?}");
+    }
+    let slots: Vec<String> = ["d.dds", "d_n.dds", "d_g.dds"].iter().map(|s| s.to_string()).collect();
+    assert_eq!(glow_map(0, &slots).as_deref(), Some("d_g.dds"));
+    assert_eq!(glow_map(1 << 10, &slots), None);
+    assert_eq!(glow_map(1 << 18, &slots), None);
 }

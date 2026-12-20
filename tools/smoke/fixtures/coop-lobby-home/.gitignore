@@ -1,0 +1,4 @@
+# NVForever's home for the coop-lobby-page smoke scenario: it starts empty (every setting at its
+# default) and a run writes its settings, logs, cache and identity key here, so none of it is kept.
+/*
+!/.gitignore

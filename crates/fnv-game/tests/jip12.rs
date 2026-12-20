@@ -30,12 +30,16 @@ const MARKER: u32 = 0x939;
 const REF_OUT: u32 = 0x93A;
 const REF_NORTH: u32 = 0x93B;
 const IMAD: u32 = 0x93C;
+const IMAD2: u32 = 0x943;
+const IMAD_HOLD_A: u32 = 0x944;
+const IMAD_HOLD_B: u32 = 0x945;
 const RCPE: u32 = 0x93D;
 const MISC: u32 = 0x93E;
 const NPC: u32 = 0x93F;
 const NPC_REF: u32 = 0x940;
 const GMST_F: u32 = 0x941;
 const GMST_S: u32 = 0x942;
+const RCCT: u32 = 0x948;
 
 fn f32b(v: f32) -> Vec<u8> {
     v.to_le_bytes().to_vec()
@@ -61,7 +65,16 @@ fn plugin_bytes() -> Vec<u8> {
     ]
     .concat();
     let misc = edid(b"MISC", MISC, "TestThing", &[]);
-    let imad = edid(b"IMAD", IMAD, "TestModifier", &[]);
+    let imad_dnam = [u32s(&[1]), f32b(10.0), vec![0; 236]].concat();
+    let imad_hold_dnam = [u32s(&[0]), f32b(1.0), vec![0; 236]].concat();
+    let imad = [
+        edid(b"IMAD", IMAD, "TestModifier", &[sub(b"DNAM", imad_dnam.clone())]),
+        edid(b"IMAD", IMAD2, "TestModifierTwo", &[sub(b"DNAM", imad_dnam)]),
+        edid(b"IMAD", IMAD_HOLD_A, "TestHoldModifierA", &[sub(b"DNAM", imad_hold_dnam.clone())]),
+        edid(b"IMAD", IMAD_HOLD_B, "TestHoldModifierB", &[sub(b"DNAM", imad_hold_dnam)]),
+    ]
+    .concat();
+    let rcct = edid(b"RCCT", RCCT, "TestRecipeCategory", &[sub(b"FULL", z("Campfire"))]);
     let rcpe = edid(b"RCPE", RCPE, "TestRecipe", &[sub(b"FULL", z("Test Recipe"))]);
     let wrld = edid(b"WRLD", WRLD, "TestWorld", &[sub(b"CNAM", u32s(&[CLMT]))]);
     let pcell = edid(b"CELL", PCELL, "", &[sub(b"DATA", vec![0])]);
@@ -79,6 +92,7 @@ fn plugin_bytes() -> Vec<u8> {
         top(b"MISC", &misc),
         top(b"IMAD", &imad),
         top(b"CLMT", &clmt),
+        top(b"RCCT", &rcct),
         top(b"RCPE", &rcpe),
         top(b"CELL", &group(0i32.to_le_bytes(), 2, &group(0i32.to_le_bytes(), 3, &[room, room_children].concat()))),
         top(b"WRLD", &[wrld, world_children].concat()),
@@ -153,7 +167,7 @@ fn the_sky() {
     assert_eq!((g.script_climate(), n(&mut g, "GetCurrentClimate")), (Some(FormId(CLMT2)), f64::from(CLMT2)));
     q(&mut g, "ForceClimate");
     assert_eq!(g.script_climate(), None);
-    assert_eq!(n(&mut g, "SetCurrentClimate TestClimateTwo"), f64::from(CLMT2));
+    assert_eq!(n(&mut g, "SetCurrentClimate TestClimateTwo"), 0.0);
     assert_eq!(g.script_climate(), Some(FormId(CLMT2)));
     // Not a climate: nothing.
     q(&mut g, "ForceClimate TestStatic");
@@ -257,15 +271,65 @@ fn cells_light_and_settings() {
     // Internal markers: the marker model's own, a script's.
     assert_eq!(n(&mut g, "SetInternalMarker TestMarker"), 1.0);
     assert_eq!(n(&mut g, "SetInternalMarker TestStatic"), 0.0);
-    assert_eq!(n(&mut g, "SetInternalMarker TestStatic 1"), 1.0);
+    assert_eq!(n(&mut g, "SetInternalMarker TestStatic 1"), 0.0, "2-arg setter returns 0 [observed: w6d2p4_53]");
+    assert_eq!(n(&mut g, "SetInternalMarker TestStatic"), 1.0);
     assert!(g.internal_marker(FormId(STAT)));
-    q(&mut g, "SetInternalMarker TestMarker 0");
+    assert_eq!(n(&mut g, "SetInternalMarker TestMarker 0"), 0.0);
     assert!(!g.internal_marker(FormId(MARKER)));
 
-    // Image space modifiers on.
+    // Image space modifiers on: ApplyImageSpaceModifier A, B, A -> GetActiveIMODs
+    // returns [A, B, A] end-to-end in application order without deduplication
+    // [observed: w4d_24_active_imods_order: `n=3,0=00054E13,1=001736A8,2=00054E13`].
     assert_eq!(ids(&mut g, "GetActiveIMODs"), "none");
-    g.apply_image_modifier(FormId(IMAD));
+    q(&mut g, "ApplyImageSpaceModifier TestModifier");
     assert_eq!(ids(&mut g, "GetActiveIMODs"), format!("{IMAD:08X}"));
+    q(&mut g, "ApplyImageSpaceModifier TestModifierTwo\nApplyImageSpaceModifier TestModifier");
+    assert_eq!(ids(&mut g, "GetActiveIMODs"), format!("{IMAD:08X} {IMAD2:08X} {IMAD:08X}"));
+}
+
+#[test]
+fn active_imods_preserves_non_animatable_stack_order_and_removal() {
+    let f = fixture();
+    let mut g = game(&f);
+    assert!(!f.data.image_modifiers[&FormId(IMAD_HOLD_A)].animatable);
+    assert!(!f.data.image_modifiers[&FormId(IMAD_HOLD_B)].animatable);
+    assert_eq!(ids(&mut g, "GetActiveIMODs"), "none");
+
+    // Non-animatable ApplyImageSpaceModifier A, B, A preserves exact application order
+    // and duplicates on the same tick [observed: w4d_24_active_imods_order:
+    // `n=3,0=00054E13,1=001736A8,2=00054E13`].
+    q(&mut g, "ApplyImageSpaceModifier TestHoldModifierA\nApplyImageSpaceModifier TestHoldModifierB\nApplyImageSpaceModifier TestHoldModifierA");
+    let expected = format!("{IMAD_HOLD_A:08X} {IMAD_HOLD_B:08X} {IMAD_HOLD_A:08X}");
+    assert_eq!(ids(&mut g, "GetActiveIMODs"), expected, "same-tick non-animatable [A, B, A]");
+
+    // Retained across ticks without expiring or collapsing (see docs/spec-notes/jip-world-12.md §2).
+    g.frames(10);
+    assert_eq!(ids(&mut g, "GetActiveIMODs"), expected, "next-tick non-animatable [A, B, A]");
+
+    // RemoveImageSpaceModifier A removes all matching A instances while leaving B active
+    // [observed: w1_3656_objectives_unholster_imod].
+    q(&mut g, "RemoveImageSpaceModifier TestHoldModifierA");
+    assert_eq!(n(&mut g, "IsImageSpaceActive TestHoldModifierA"), 0.0);
+    assert_eq!(n(&mut g, "IsImageSpaceActive TestHoldModifierB"), 1.0);
+    assert_eq!(ids(&mut g, "GetActiveIMODs"), format!("{IMAD_HOLD_B:08X}"));
+
+    // Removing the remaining B clears the list cleanly back to ar_Null.
+    q(&mut g, "RemoveImageSpaceModifier TestHoldModifierB");
+    assert_eq!(ids(&mut g, "GetActiveIMODs"), "none");
+
+    // At MAX_IMOD_STACK per form, re-applying evicts the oldest matching entry and
+    // appends the new one in exact application order without disturbing other forms.
+    for _ in 0..Game::MAX_IMOD_STACK {
+        q(&mut g, "ApplyImageSpaceModifier TestHoldModifierA");
+    }
+    q(&mut g, "ApplyImageSpaceModifier TestHoldModifierB\nApplyImageSpaceModifier TestHoldModifierA");
+    assert_eq!(g.image_modifiers.iter().filter(|m| m.modifier == FormId(IMAD_HOLD_A)).count(), Game::MAX_IMOD_STACK);
+    assert_eq!(g.image_modifiers.iter().filter(|m| m.modifier == FormId(IMAD_HOLD_B)).count(), 1);
+    let active_after_cap = ids(&mut g, "GetActiveIMODs");
+    let tokens: Vec<&str> = active_after_cap.split_whitespace().collect();
+    assert_eq!(tokens.len(), Game::MAX_IMOD_STACK + 1);
+    assert_eq!(tokens[Game::MAX_IMOD_STACK - 1], format!("{IMAD_HOLD_B:08X}"));
+    assert_eq!(tokens[Game::MAX_IMOD_STACK], format!("{IMAD_HOLD_A:08X}"));
 }
 
 #[test]
@@ -282,7 +346,10 @@ fn purged_references_go_with_their_cell() {
         v => panic!("{v:?}"),
     };
     assert_eq!(toggle(&mut g, ""), 0.0);
-    assert_eq!(toggle(&mut g, " 1"), 1.0);
+    assert_eq!(toggle(&mut g, " 1"), 0.0, "returns previous state [observed: w6d2_23]");
+    assert_eq!(toggle(&mut g, ""), 1.0);
+    assert_eq!(toggle(&mut g, " 0"), 1.0, "returns previous state");
+    assert_eq!(toggle(&mut g, " 1"), 0.0);
     // A placed reference is not purged [documented: dynamic references only].
     assert_eq!(n(&mut g, "TestRefOut.TogglePurgeOnUnload 1"), 0.0);
     assert!(!g.world.get(made).unwrap().deleted());
@@ -312,8 +379,12 @@ fn barter_and_item_menus() {
     g.set_barter_view(None);
     assert_eq!(g.barter_price_mults(), [None, None], "the trade's multipliers go with it");
 
-    // The item menus: before one was open, weapons for the inventory [observed].
+    // The item menus: before menus are opened, inventory (1002) defaults to 1 while
+    // container (1008) and barter (1053) return -1 [observed: jip12 filter.inventory;
+    // Wave 4 jip_40_barter_and_filter_defaults: 1, -1, -1].
     assert_eq!(n(&mut g, "GetMenuItemFilter 1002"), 1.0);
+    assert_eq!(n(&mut g, "GetMenuItemFilter 1008"), -1.0);
+    assert_eq!(n(&mut g, "GetMenuItemFilter 1053"), -1.0);
     let view = ItemMenuView { filter: [3, 0], lists: [MenuList { owner: Some(FormId::PLAYER_REF), rows: vec![(0, FormId(MISC), false), (2, FormId(STAT), true)] }, MenuList::default()] };
     g.set_item_menu_view(1008, Some(view));
     assert_eq!(n(&mut g, "GetMenuItemFilter 1008"), 3.0);
@@ -367,5 +438,77 @@ fn quantity_and_text_input_menus() {
     assert_eq!(g.menu, None);
     g.tick();
     assert_eq!(s(&mut g, "SetFunctionValue (PlayerREF.AuxVarGetStr \"*t\")"), "Typed");
+}
+
+#[test]
+fn recipe_menu_category_synced_before_on_menu_open_and_cleared_on_close() {
+    let f = fixture();
+    let mut g = game(&f);
+
+    // 1. OnMenuOpen 1077 reads GetRecipeMenuCategory and saves it to an AuxVar.
+    // 2. OnCrafting reads that AuxVar and calls `PlayerREF.ShowRecipeMenu rCategory`.
+    q(
+        &mut g,
+        r#"
+SetOnMenuOpenEventHandler (begin function {int id}
+    ref rCategory = GetRecipeMenuCategory
+    PlayerREF.AuxVarSetRef "*CraftingMenu" rCategory
+end) 1 1077
+SetOnCraftingEventHandler (begin function {ref k, int i}
+    ref rCategory = PlayerREF.AuxVarGetRef "*CraftingMenu"
+    PlayerREF.ShowRecipeMenu rCategory
+end) 1
+"#,
+    );
+
+    // Opening the recipe menu must populate GetRecipeMenuCategory BEFORE OnMenuOpen 1077 fires.
+    q(&mut g, "PlayerREF.ShowRecipeMenu TestRecipeCategory");
+    assert_eq!(g.menu, Some(fnv_game::crafting::RECIPE_MENU));
+    assert_eq!(
+        q(&mut g, r#"SetFunctionValue (PlayerREF.AuxVarGetRef "*CraftingMenu")"#),
+        XVal::Ref(RCCT),
+        "OnMenuOpen 1077 must see the opening category from GetRecipeMenuCategory"
+    );
+    assert_eq!(q(&mut g, "SetFunctionValue (GetRecipeMenuCategory)"), XVal::Ref(RCCT));
+
+    // Crafting fires OnCrafting, which calls `PlayerREF.ShowRecipeMenu rCategory` cleanly with 0 errors.
+    g.events.clear();
+    g.recipe_requests.clear();
+    g.item_crafted(FormId(MISC), 1);
+    assert!(
+        !g.events.iter().any(|e| matches!(&e.kind, fnv_game::trace::EventKind::ScriptError { .. })),
+        "OnCrafting ShowRecipeMenu must succeed without ScriptError: {:?}",
+        g.events
+    );
+    assert_eq!(g.recipe_requests.len(), 1);
+    assert_eq!(g.recipe_requests[0].category, FormId(RCCT));
+    assert_eq!(q(&mut g, "SetFunctionValue (GetRecipeMenuCategory)"), XVal::Ref(RCCT));
+
+    // Closing the recipe menu clears GetRecipeMenuCategory back to 0.
+    assert_eq!(g.close_menu(), Some(fnv_game::crafting::RECIPE_MENU));
+    assert_eq!(q(&mut g, "SetFunctionValue (GetRecipeMenuCategory)"), XVal::Ref(0));
+}
+
+#[test]
+fn move_to_cell_resolves_worldspace_coordinates_to_a_streamable_cell() {
+    let f = fixture();
+    let mut g = game(&f);
+    let reference = FormId(REF_OUT);
+
+    assert_eq!(n(&mut g, "TestRefOut.MoveToCell TestWorld -11000 17000 500"), 1.0);
+    let placed = g.world.peek(reference).unwrap();
+    assert_eq!(placed.cell, Some(FormId(EXT2)));
+    assert_eq!(placed.pos, [-11000.0, 17000.0, 500.0]);
+    assert_eq!(n(&mut g, "TestRefOut.GetInWorldspace TestWorld"), 1.0);
+
+    assert_eq!(n(&mut g, "TestRefOut.MoveToCell TestWorld 90000 90000 0"), 0.0);
+    let placed = g.world.peek(reference).unwrap();
+    assert_eq!(placed.cell, Some(FormId(EXT2)));
+    assert_eq!(placed.pos, [-11000.0, 17000.0, 500.0]);
+
+    assert_eq!(n(&mut g, "TestRefOut.MoveToCell TestExterior -11000 17000 10"), 1.0);
+    assert_eq!(g.world.peek(reference).unwrap().cell, Some(FormId(EXT2)));
+    assert_eq!(n(&mut g, "TestRefOut.MoveToCell TestRoom 1 2 3"), 1.0);
+    assert_eq!(g.world.peek(reference).unwrap().cell, Some(FormId(ROOM)));
 }
 

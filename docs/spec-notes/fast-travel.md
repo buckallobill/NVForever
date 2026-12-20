@@ -1,5 +1,14 @@
 # Spec note: fast travel from the Pip-Boy's world map
 
+**The words** (#2984, #7613): the question is the original's, "Do you want to travel to
+<place>?" over Yes and No [observed: screen-strings-observed.md, o40n_travel_out.041],
+unless a plugin sets `sTravelQuestion`. The refusal from a place that forbids travel is
+the original's, "You cannot fast travel from this location." [observed:
+screen-strings-observed.md, o40k_travel.050]; the original shows it as a HUD notice, where
+NVForever shows a box with OK. The other refusals are NVForever's own sentences [design]
+where no plugin sets their settings (`pipboy::data::travel`); `sNoFastTravelScriptBlock`
+is FalloutNV.esm's.
+
 Tags as in `nif.md`: `[documented]` cites a page or file, `[observed]` says what was
 looked at, `[hypothesis]` is a reading that nothing has confirmed yet. `[design]` marks
 what is NVForever's own. Implementation: `engine/nvf-play/src/pipboy/data/travel.rs`
@@ -61,34 +70,75 @@ are tried in, are NVForever's reading [hypothesis unless marked]:
    [documented: GECK wiki EnableFastTravel; `fnv_game` keeps the flags]. Text
    `sNoFastTravelScriptBlock`.
 2. **The place forbids it**: the worldspace's `DATA` flag "Can't Fast Travel" (bit 1) or
-   the cell's `DATA` flag "Can't Travel From Here" (bit 2) [documented: xEdit flag
-   names]. Text `sNoFastTravelCell`. In FalloutNV.esm the worldspace flag is set on
-   GamorrahWorld, TheFortWorld and Lucky38World; Dead Money sets it on its eight
-   Sierra Madre worldspaces; no cell of the base game or of the four story DLCs sets the
-   cell flag [observed]. The cell flag is read on the interior the player is in, the
-   worldspace flag outdoors [hypothesis].
-   - The EnableFastTravel page says the player cannot travel "inside an interior cell"
-     [documented]. NVForever lets the player travel from interiors that do not carry the
-     cell flag [hypothesis: the flag would be pointless if every interior forbade it,
-     and the original lets the player travel out of buildings; to be checked in game].
+   the cell. Text `sNoFastTravelCell`. In FalloutNV.esm the worldspace flag is set on
+   GamorrahWorld, TheFortWorld and Lucky38World; Dead Money sets it on its eight Sierra
+   Madre worldspaces [observed].
+   - **An interior forbids it**: after `EnableFastTravel 1` too, a player "inside an
+     interior cell" is "still … not permitted to fast travel" [documented: GECK wiki
+     EnableFastTravel]; the eligibility check includes "restrictions on interior
+     departures" [documented: GECK wiki GetPCCanFastTravelWithMessage]. A player reports
+     the same of the original (#3434).
+   - **CELL `DATA` bit 2** is named two ways. "Invert Fast Travel Behavior" [documented:
+     GECK wiki GetCellFlag and SetCellFlag, whose example sets it on the interior
+     Gomorrah00; fopdoc's Fallout 3 and New Vegas CELL pages; xEdit 4.1.5's FNV
+     definitions]; "Can't Travel From Here", "check to disable fast travel from this
+     cell" [documented: GECK wiki Common Data, the editor's checkbox; xEdit 4.1.6 and
+     `schemas/fnv/world.json`]. For Skyrim the same bit is *not* Can't Travel From Here,
+     interiors only [documented: UESP, Skyrim's CELL page; another game]. NVForever takes
+     it as the inversion: set, an interior allows travel and an exterior forbids it
+     [observed: Fallout: New Vegas 1.4.0.525 (040020D0) + xNVSE 6.4.9 + ShowOffNVSE
+     Plugin 184 + JIP LN NVSE 57.30 (5730), 2026-11-25, `GSDocMitchellHouse`
+     (`0x00103DF9`), 10 official base masters, read-only console probe
+     `w6d10_38_enable_fast_travel_keep_and_pccanfasttravel`
+     (`tools/capture/nvse/catalogs/wave6d10_world_weather_water_map.json`):
+     `PROBE|w6d10_38_enable_fast_travel_keep_and_pccanfasttravel|init(can=0,ovr=0,b2=0,b7=0)|eft(keep=1,aft0=1,en=0)|cell(b2=1,b2Ban=0,b7=0,b27=1)`;
+     zero DLL, PDB, or third-party source consulted — setting bit 2 enables interior fast
+     travel (`b2=1`), `EnableFastTravel 0` still blocks it (`b2Ban=0`), and bit 7 ("Behave
+     Like Exterior") neither enables interior fast travel alone (`b7=0`) nor re-inverts
+     bit 2 (`b27=1`); over-encumbrance refusal while bit 2=1 and `WRLD` bit 1 flags
+     likewise confirmed in `w6d10_39_fast_travel_encumbrance_and_worldspace_cant_ft`:
+     `PROBE|w6d10_39_fast_travel_encumbrance_and_worldspace_cant_ft|enc(ok=1,over=0,back=1)|ft=0|wrldFt(wnv=0->1,gom=1,fort=1,l38=1)`]. No record settles it: none of the ten masters'
+     CELL records, 516 of interiors and 44,076 of exteriors, sets it [observed: a
+     throw-away reader of every CELL `DATA`, 2026-11-23], so no interior of the game
+     allows travel by the data. Every map marker, and the reference each links to for the
+     arrival, is in a worldspace [observed: the same reader, the base game and the four
+     story DLCs].
+   - An interior that behaves like an exterior (bit 7, "a 'fake exterior', with no
+     landscape but sky and weather" [documented: GECK wiki Cell Lighting]) does **not**
+     count as an exterior here: it neither enables interior fast travel alone (`b7=0`)
+     nor re-inverts bit 2 (`b27=1`) [observed:
+     `w6d10_38_enable_fast_travel_keep_and_pccanfasttravel` above]; the only one is Dead
+     Money's test cell NVDLC01stealthTest [observed].
+   - A worldspace's flag forbids travel in all its cells, whatever the cell flag
+     [hypothesis]. Both are read as SetCellFlag and SetWorldspaceFlag left them [design].
+   - The rule is `fnv_game::fast_travel::place_forbids`, which the map and
+     GetPCCanFastTravel share. The player's tweak Fast Travel From Anywhere lifts it for
+     both, and for `Game::fast_travel` (docs/design/tweaks.md). The map's other travel
+     tweaks (No Fast Travel, in the Air, Near Enemies, Encumbered, No Travel on a Crippled
+     Leg, Costs a Nuka-Cola) change the map's answer only [not built for the scripts'
+     check].
 3. **In the air**: the player's collision body is not on the ground (falling,
    jumping). Text `sNoFastTravelInAir`.
 4. **In combat**: a hostile actor near has detected the player — the music's battle
    test (`crate::music`, `MusicCues::combat`) [hypothesis: the player's own combat state
    is not modelled apart from it]. Text `sNoFastTravelCombat`.
 5. **Enemies near**: a living hostile actor (`fnv_game::rest::hostile_to_player`)
-   within `fHostileActorExteriorDistance` / `fHostileActorInteriorDistance` — the Wait
-   menu's test and its distances (wait-menu.md §9) [hypothesis: the same settings serve
-   both]. Text `sNoFastTravelHostileActorsNear`.
+   within `fHostileActorExteriorDistance` / `fHostileActorInteriorDistance` (3000 / 2000
+   unless a plugin sets them, #8957) — the Wait menu's test and its distances
+   (wait-menu.md §9) [hypothesis: the same settings serve both]. Text `sNoFastTravelHostileActorsNear`.
 6. **Over-encumbered** [documented: GECK wiki EnableFastTravel, "if they are
    over-encumbered … they will still be not permitted to fast travel"]: the carried
    weight over the limit, outside god mode (as `crate::player::encumbered_walks`). Text
    `sNoFastTravelOverencumbered`. The perk entry "Has Fast Travel Always" (Long Haul)
-   lifts this [documented: GECK wiki perk entry points]; not built.
+   lifts this [documented: GECK wiki perk entry points]: the map lets an over-encumbered
+   player travel with it (`nvf_play::pipboy::data::travel`, "fast travel: over-encumbered,
+   but Has Fast Travel Always (Long Haul) lets the player travel").
 
-Not built: the alarm refusal (`sNoFastTravelAlarm`: no alarm state is modelled), the
-health refusal (`sFastTravelNoTravelHealthDamage`: what it checks is not known),
-Long Haul, and the scripted checks of the script extenders (GetPCCanFastTravel).
+The script extenders' GetPCCanFastTravel makes the same checks but the marker's
+(`Game::can_fast_travel`, `crates/fnv-game/src/nvse_showoff5.rs`).
+
+Not built: the alarm refusal (`sNoFastTravelAlarm`: no alarm state is modelled) and the
+health refusal (`sFastTravelNoTravelHealthDamage`: what it checks is not known).
 
 ## 3. The question box
 
@@ -119,7 +169,8 @@ linked to it]: a map marker's linked reference (`XLKR`) is where the player arri
 182 of the 189 named map markers in FalloutNV.esm have one [observed]; Goodsprings'
 marker 0x000CDF51 links 0x001658B7, an `XMarkerHeading` named
 `GoodspringsArrivalMarker` [observed]. Without one the player arrives at the marker
-itself [hypothesis]. The player is put on the ground by the arrival rule every travel
+itself [hypothesis]. A link a script set with JIP's SetLinkedReference counts first, as
+GetLinkedRef reads it [design: #7058]. The player is put on the ground by the arrival rule every travel
 uses (`crate::phys`, simulation.md §7), facing the destination's heading.
 
 **The loading.** The trip goes as every door's does: the Pip-Boy is put away and a
@@ -152,10 +203,10 @@ Pip-Boy test aid steps (`NVF_PLAY_TEST_PIPBOY`): `travel=<marker FormID>` does w
 click on that marker of the World Map does; `key=use` takes the chosen answer, `key=down`
 moves to No. The log says "fast travel: …" for the question, the refusal (with its
 reason) and the trip ("fast travel: to … at …, N.NN hours on the clock"). Smoke
-scenarios `fast-travel-*` in `tools/smoke/scenarios.toml`.
+scenarios `fast-travel-*` in `tools/smoke/scenarios/`.
 
 ## 6. Open
 
-The original's travel-time rule and its settings; whether the original refuses from
-interiors; the box's exact size and fonts (the screenshot is the only picture); the
+The original's travel-time rule and its settings; what CELL `DATA` bit 2 does (check
+285); the box's exact size and fonts (the screenshot is the only picture); the
 refusals' texts; random encounters on the way (none in New Vegas that we know of).

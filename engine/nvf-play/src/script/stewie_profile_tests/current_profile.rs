@@ -2,7 +2,7 @@
 use super::*;
 
 #[test]
-#[ignore = "process-local roots: run exact selector alone with dedicated NVF_STEWIE_PROFILE_HOME and --test-threads=1"]
+#[ignore = "entered only by stewie_profile_controls_run_each_in_a_fresh_process (process-wide mod-file roots)"]
 fn current_explicit_profile_source_values_match_actual_critical_rules_without_rewriting_ini() {
     let files = OwnedInputs::new();
     files.profile(1, 1.75);
@@ -64,6 +64,6 @@ fn current_explicit_profile_source_values_match_actual_critical_rules_without_re
             &mut rt,
             "SetFunctionValue (GetPluginVersion \"lStewieAl's Tweaks\")"
         ),
-        XVal::Num(941.0)
+        XVal::Num(975.0)
     );
 }

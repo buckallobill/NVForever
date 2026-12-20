@@ -104,6 +104,10 @@ pub struct Summary {
     pub commit: Option<String>,
     pub profile: &'static str,
     pub dirty: Option<bool>,
+    /// A nightly's build id (`20261210.1`; empty when built without one), which also adds
+    /// `channel: "nightly"`; none on a stable build, whose report is as before
+    /// (docs/design/nightly-channel.md §8).
+    pub nightly: Option<String>,
     /// Session start, ISO 8601 UTC, rounded to the minute.
     pub start_utc: String,
     pub duration_s: u64,
@@ -132,6 +136,10 @@ pub struct Summary {
     pub warnings: Vec<(String, u64, String)>,
     /// Unimplemented script functions called: (name, count).
     pub script_stubs: Vec<(String, u64)>,
+    /// What the scripts asked for and did not get (#7896): calls of functions not built,
+    /// by name, and the units that fell back to their bytes after a compile error
+    /// (`fnv_game::script_misses`, its JSON form); `None` before the scripts run.
+    pub script_misses: Option<Value>,
     /// Player-facing quests of the official plugins: (form ID within its plugin as 8 hex
     /// digits with a 00 top byte, plugin, editor ID, name). The same for every player of a
     /// build, so the server needs it once; the first thing cut when the summary is too large.
@@ -177,6 +185,12 @@ impl Summary {
         }
         if let Some(d) = self.dirty {
             b.insert("dirty".into(), json!(d));
+        }
+        if let Some(id) = &self.nightly {
+            b.insert("channel".into(), json!("nightly"));
+            if !id.is_empty() {
+                b.insert("build_id".into(), json!(id));
+            }
         }
         let mut sys = Map::new();
         let put = |m: &mut Map<String, Value>, k: &str, val: Option<Value>| {
@@ -256,6 +270,9 @@ impl Summary {
         warnings.truncate(MAX_WARNING_GROUPS);
         o.insert("warnings".into(), Value::Array(warnings.iter().map(|(g, n, e)| json!({ "group": g, "count": n, "example": e })).collect()));
         o.insert("script_stubs".into(), Value::Array(self.script_stubs.iter().map(|(n, c)| json!({ "name": n, "count": c })).collect()));
+        if let Some(m) = &self.script_misses {
+            o.insert("script_misses".into(), m.clone());
+        }
         o.insert("events".into(), Value::Array(self.events.iter().take(500).cloned().collect()));
         if !self.quest_catalog.is_empty() || !self.quests_completed.is_empty() {
             let catalog: Vec<Value> = self
@@ -363,6 +380,30 @@ mod tests {
         assert!(p["p50_ms"].as_f64().unwrap() > 12.0 && p["p50_ms"].as_f64().unwrap() < 16.7);
         assert_eq!(v["loads"]["door"]["count"], 3);
         assert_eq!(v["loads"]["door"]["p50_ms"], 900.0);
+    }
+
+    /// A stable report has no channel keys; a nightly's says which nightly
+    /// (docs/design/nightly-channel.md §8).
+    #[test]
+    fn a_nightly_report_names_its_channel_and_build() {
+        let stable = sample().to_json();
+        assert!(stable["build"].get("channel").is_none() && stable["build"].get("build_id").is_none());
+        let v = Summary { nightly: Some("20261210.1".into()), ..sample() }.to_json();
+        assert_eq!((v["build"]["version"].as_str(), v["build"]["channel"].as_str(), v["build"]["build_id"].as_str()), (Some("0.6.0"), Some("nightly"), Some("20261210.1")));
+        let v = Summary { nightly: Some(String::new()), ..sample() }.to_json();
+        assert_eq!((v["build"]["channel"].as_str(), v["build"].get("build_id")), (Some("nightly"), None));
+    }
+
+    /// The scripts' misses (#7896) go in as the game summarised them, and stay out before
+    /// the scripts run.
+    #[test]
+    fn the_script_misses_are_carried_when_known() {
+        assert!(sample().to_json().get("script_misses").is_none());
+        let m = fnv_game::script_misses::ScriptMisses::new([("FooBar".to_string(), 3)], [("arrays", 1)], ["Made.esp|script 1"]);
+        let v = Summary { script_misses: Some(m.to_json()), ..sample() }.to_json();
+        assert_eq!(v["script_misses"]["not_built_calls"], 4);
+        assert_eq!(v["script_misses"]["not_built"]["FooBar"], 3);
+        assert_eq!(v["script_misses"]["fell_back_units"], 1);
     }
 
     #[test]

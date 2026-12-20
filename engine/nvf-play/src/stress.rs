@@ -526,26 +526,88 @@ fn start_battle(
     let Some(mut script) = script else { return };
     let Some(rt) = script.rt.as_mut() else { return };
     battle.done = true;
+    let groups = battle.groups.clone();
+    // The aid places what resolves and says what does not, leveled actor lists included.
+    let _ = stage_battle(rt, &mut sim, &phys, &groups, Staging::AID);
+}
+
+/// How [`stage_battle`] names itself in the log and what it refuses.
+#[derive(Clone, Copy, Debug)]
+pub struct Staging {
+    /// The log lines' prefix (`stress battle`).
+    pub label: &'static str,
+    /// What a group is called in them (`group`, `side`).
+    pub group: &'static str,
+    /// Refuse the whole battle before anything is placed when a base does not resolve to an
+    /// NPC or creature, or leads to a leveled actor list ([`leveled_source`]); else such a
+    /// group is said and left out (the aid's way, which places leveled lists as PlaceAtMe
+    /// does).
+    pub strict: bool,
+}
+
+impl Staging {
+    /// The stress test aid's (`NVF_PLAY_TEST_BATTLE`): its log lines as `tools/stress` reads
+    /// them.
+    pub const AID: Staging = Staging { label: "stress battle", group: "group", strict: false };
+}
+
+/// One group as staged: its base and the references made, in order.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Staged {
+    pub base: FormId,
+    pub made: Vec<FormId>,
+}
+
+/// Put each group's fighters down in a block facing the other groups' centre on the ground
+/// of the worldspace being played (`Game::create_at`, as PlaceAtMe makes them), then set
+/// every fighter on the nearest fighter of another group (StartCombat). The stress battle
+/// aid's staging, shared with nvforever's benchmark battle scenes (#5421). Returns each
+/// group as staged (one entry a group, in order) and how many fighters were set on an
+/// enemy; with `how.strict`, an error naming the group before anything is placed.
+pub fn stage_battle(rt: &mut crate::script::Runtime, sim: &mut SimState, phys: &PhysState, groups: &[Group], how: Staging) -> Result<(Vec<Staged>, usize), String> {
     let refs = sim.refs;
     let world = phys.worldspace;
     let feet_z = phys.player.as_ref().map_or(0.0, |c| c.feet[2]);
-    let groups = battle.groups.clone();
     let centre = |skip: usize| {
         let others: Vec<[f32; 2]> = groups.iter().enumerate().filter(|(i, _)| *i != skip).map(|(_, g)| g.at).collect();
         let n = others.len().max(1) as f32;
         [others.iter().map(|p| p[0]).sum::<f32>() / n, others.iter().map(|p| p[1]).sum::<f32>() / n]
     };
-    let (sides, set) = with_world(rt, &mut sim, |rt| {
+    let label = how.label;
+    let word = how.group;
+    with_world(rt, sim, |rt| {
         let g = &mut rt.game;
-        let sides: Vec<Vec<FormId>> = groups
+        let bases: Vec<Result<FormId, String>> = groups
             .iter()
+            .map(|grp| {
+                let base = fnv_game::runner::resolve(g, &grp.base)?;
+                if how.strict {
+                    fighter_base(g.data, base, &grp.base)?;
+                }
+                Ok(base)
+            })
+            .collect();
+        if how.strict {
+            if let Some((i, Err(e))) = bases.iter().enumerate().find(|(_, b)| b.is_err()) {
+                return Err(format!("{word} {}: {e}", i + 1));
+            }
+            // Every fighter on loaded ground, not at the player's height where it is not.
+            for (i, grp) in groups.iter().enumerate() {
+                if let Some(p) = block(grp.at, centre(i), grp.count).into_iter().find(|p| phys.terrain_z(p[0], p[1]).is_none()) {
+                    return Err(format!("{word} {}: no loaded ground at ({:.0}, {:.0}); put the side within the cells loaded around the player's spot", i + 1, p[0], p[1]));
+                }
+            }
+        }
+        let sides: Vec<Staged> = groups
+            .iter()
+            .zip(&bases)
             .enumerate()
-            .map(|(i, grp)| {
-                let base = match fnv_game::runner::resolve(g, &grp.base) {
-                    Ok(b) => b,
+            .map(|(i, (grp, base))| {
+                let base = match base {
+                    Ok(b) => *b,
                     Err(e) => {
-                        warn!("stress battle: group {} {}: {e}", i + 1, grp.base);
-                        return Vec::new();
+                        warn!("{label}: {word} {} {}: {e}", i + 1, grp.base);
+                        return Staged { base: FormId(0), made: Vec::new() };
                     }
                 };
                 let towards = centre(i);
@@ -556,28 +618,28 @@ fn start_battle(
                         let z = phys.terrain_z(p[0], p[1]).map_or(feet_z, |z| z + 10.0);
                         let (cx, cy) = ((p[0] / CELL).floor() as i32, (p[1] / CELL).floor() as i32);
                         let cell = refs.world_grid.get(&FormId(world)).and_then(|w| w.get(&(cx, cy))).copied();
-                        g.create_at(base, cell, [p[0], p[1], z], [0.0, 0.0, heading]).map_err(|e| warn!("stress battle: group {} {}: {e}", i + 1, grp.base)).ok()
+                        g.create_at(base, cell, [p[0], p[1], z], [0.0, 0.0, heading]).map_err(|e| warn!("{label}: {word} {} {}: {e}", i + 1, grp.base)).ok()
                     })
                     .collect();
                 let ids = match (made.first(), made.last()) {
                     (Some(a), Some(b)) => format!(": {a}..{b}"),
                     _ => String::new(),
                 };
-                info!("stress battle: group {} {} ({}): {} of {} placed around ({:.0}, {:.0}){ids}", i + 1, grp.base, base, made.len(), grp.count, grp.at[0], grp.at[1]);
-                made
+                info!("{label}: {word} {} {} ({}): {} of {} placed around ({:.0}, {:.0}){ids}", i + 1, grp.base, base, made.len(), grp.count, grp.at[0], grp.at[1]);
+                Staged { base, made }
             })
             .collect();
         // Each fighter on the nearest fighter of another side.
         let pos = |r: FormId| g.world.peek(r).map(|s| s.pos);
         let mut pairs = Vec::new();
         for (i, side) in sides.iter().enumerate() {
-            for &a in side {
+            for &a in &side.made {
                 let Some(pa) = pos(a) else { continue };
                 let nearest = sides
                     .iter()
                     .enumerate()
                     .filter(|(j, _)| *j != i)
-                    .flat_map(|(_, s)| s.iter().copied())
+                    .flat_map(|(_, s)| s.made.iter().copied())
                     .filter_map(|b| pos(b).map(|pb| (b, (pb[0] - pa[0]).hypot(pb[1] - pa[1]))))
                     .min_by(|x, y| x.1.total_cmp(&y.1));
                 if let Some((b, _)) = nearest {
@@ -588,9 +650,86 @@ fn start_battle(
         for &(a, b) in &pairs {
             g.start_combat(a, b);
         }
-        (sides, pairs.len())
-    });
-    info!("stress battle: {} groups, {} fighters, {set} set on the nearest enemy", sides.len(), sides.iter().map(Vec::len).sum::<usize>());
+        let set = pairs.len();
+        info!("{label}: {} {word}s, {} fighters, {set} set on the nearest enemy", sides.len(), sides.iter().map(|s| s.made.len()).sum::<usize>());
+        Ok((sides, set))
+    })
+}
+
+/// A form as the actor records see it, for [`leveled_via`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ActorForm {
+    /// An NPC_ or CREA: its template (TPLT) and whether any ACBS template flag is set, so
+    /// some of its data comes from the template.
+    Actor { template: Option<FormId>, uses_template: bool },
+    /// A leveled actor list (LVLN, LVLC).
+    Leveled,
+    /// Anything else, or nothing.
+    Other,
+}
+
+/// The leveled actor list `base` takes its fighters (or part of their data) from: `base`
+/// itself, or the first list its template chain reaches while each actor on it uses its
+/// template [documented: GECK wiki GetActorTemplateFlag names the flags; templates.rs]. A
+/// fighter drawn from a list is picked per reference, so another run can stage other
+/// fighters; `None`: a fixed actor. Chains are cut after 16 steps (a cycle).
+pub fn leveled_via(base: FormId, form: impl Fn(FormId) -> ActorForm) -> Option<FormId> {
+    let mut id = base;
+    for _ in 0..16 {
+        match form(id) {
+            ActorForm::Leveled => return Some(id),
+            ActorForm::Actor { template: Some(t), uses_template: true } => id = t,
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// [`leveled_via`] over the game's records.
+pub fn leveled_source(data: &fnv_game::data::GameData, base: FormId) -> Option<FormId> {
+    leveled_via(base, |id| actor_form(data, id))
+}
+
+fn actor_form(data: &fnv_game::data::GameData, id: FormId) -> ActorForm {
+    if let Some(a) = data.actors.get(&id) {
+        let uses = a.template_factions
+            || a.template_packages
+            || a.template_ai
+            || a.template_traits
+            || a.template_model
+            || a.template_inventory
+            || a.template_script
+            || a.template_stats
+            || a.template_base
+            || a.template_spells;
+        ActorForm::Actor { template: a.template, uses_template: uses }
+    } else if data.leveled_actors.contains_key(&id) {
+        ActorForm::Leveled
+    } else {
+        ActorForm::Other
+    }
+}
+
+/// A strict staging's check of a base (`named` as the scene gives it): an NPC or creature
+/// that is no leveled actor list and takes nothing from one.
+fn fighter_base(data: &fnv_game::data::GameData, base: FormId, named: &str) -> Result<(), String> {
+    let edid = |id: FormId| data.edid_of.get(&id).cloned().unwrap_or_else(|| id.to_string());
+    match actor_form(data, base) {
+        ActorForm::Other => return Err(format!("{named} ({base}) is not an NPC or creature")),
+        ActorForm::Leveled => {
+            return Err(format!("{named} is the leveled actor list {}; give a fixed NPC or creature so every run stages the same fighters", edid(base)))
+        }
+        ActorForm::Actor { .. } => {}
+    }
+    match leveled_source(data, base) {
+        Some(list) => Err(format!("{named} takes its fighters from the leveled list {}; give a fixed NPC or creature so every run stages the same fighters", edid(list))),
+        None => Ok(()),
+    }
+}
+
+/// Put the player on the ground at `p` (the stress tour's landing): see [`land`].
+pub fn land_player(phys: &mut PhysState, player: &mut Player, p: [f32; 2]) -> Option<f32> {
+    land(phys, player, p)
 }
 
 #[cfg(test)]
@@ -649,5 +788,30 @@ mod tests {
         let ys: Vec<f32> = b[..4].iter().map(|p| p[1]).collect();
         assert!((ys[3] - ys[0] - 3.0 * BATTLE_SPACING).abs() < 1e-3, "{ys:?}");
         assert!((b[4][0] + BATTLE_SPACING).abs() < 1e-3);
+    }
+
+    /// #5421: a base is a fixed actor unless it is a leveled list or its template chain,
+    /// while the template is used, reaches one (made-up forms, no game data).
+    #[test]
+    fn leveled_actors_and_templates_that_lead_to_a_list_are_found() {
+        let (npc, list, templated, chain, own_data, cycle_a, cycle_b) = (FormId(1), FormId(2), FormId(3), FormId(4), FormId(5), FormId(6), FormId(7));
+        let form = |id: FormId| match id.0 {
+            1 => ActorForm::Actor { template: None, uses_template: false },
+            2 => ActorForm::Leveled,
+            3 => ActorForm::Actor { template: Some(list), uses_template: true },
+            4 => ActorForm::Actor { template: Some(templated), uses_template: true },
+            // A template given but no flag set: the actor's data is its own.
+            5 => ActorForm::Actor { template: Some(list), uses_template: false },
+            6 => ActorForm::Actor { template: Some(cycle_b), uses_template: true },
+            7 => ActorForm::Actor { template: Some(cycle_a), uses_template: true },
+            _ => ActorForm::Other,
+        };
+        assert_eq!(leveled_via(npc, form), None);
+        assert_eq!(leveled_via(list, form), Some(list));
+        assert_eq!(leveled_via(templated, form), Some(list));
+        assert_eq!(leveled_via(chain, form), Some(list));
+        assert_eq!(leveled_via(own_data, form), None);
+        assert_eq!(leveled_via(cycle_a, form), None, "a cycle ends");
+        assert_eq!(leveled_via(FormId(99), form), None);
     }
 }

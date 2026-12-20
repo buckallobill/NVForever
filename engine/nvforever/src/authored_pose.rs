@@ -32,6 +32,26 @@ use nvf_assets::actor::PreparedSkeleton;
 
 pub use fnv_world::xrgd::{parse, Bone};
 
+/// The root body of the skeleton the reading above was checked on (the human one). A
+/// stored pose on a skeleton with another root body is used as the corpse's starting pose
+/// only: it settles from there (`deaths.rs`, #3408). The Capital Wasteland's dead brahmin
+/// at Arefu (TTW, `DeadBrahmin` 0x0001D3CD on `creatures\brahmin`, root body `Bip01
+/// Spine0`) read so hung in the air upside down, and the Mojave's lay 51 units under the
+/// ground [observed 2026-11-25]: the thighs' and the tail's entries do not match their
+/// bind translations under their parent node (the thighs' turned 90° about x), as the
+/// human entries all do, so the reading does not hold for that skeleton [observed].
+pub const CHECKED_ROOT: &str = "Bip01 NonAccum";
+
+/// Whether a corpse's stored pose is held as it is, at rest: only a placed NPC (`ACHR`)
+/// whose skeleton's root body is [`CHECKED_ROOT`], the human skeleton the reading was
+/// checked on. Any other starts awake in it and settles (`deaths.rs`). A creature's
+/// skeleton may share the root body's name: Quarry Junction's dead deathclaws
+/// (`QJDeathclawDead` 0x000E744A and 0x000E744C, `Bip01 NonAccum`) read so were held
+/// with their trunk 77 units over their lowest bone, floating [observed 2026-12-04, #5765].
+pub fn held_as_stored(placed_sig: &[u8; 4], root_body: Option<&str>) -> bool {
+    placed_sig == b"ACHR" && root_body == Some(CHECKED_ROOT)
+}
+
 /// A reference-style rotation as a matrix (`v' = M v`).
 pub fn rotation(angles: [f32; 3]) -> Mat3 {
     Mat3::from_cols_array(&fnv_world::transform::ref_rotation(angles)).transpose()
@@ -93,6 +113,18 @@ mod tests {
     use bevy::math::Quat;
     use bevy::prelude::Transform;
     use std::collections::HashMap;
+
+    /// #5765: only a placed NPC on the checked root body is held in its stored pose; a
+    /// creature settles even when its skeleton's root body has the same name, and so
+    /// does an NPC on another skeleton (#3408).
+    #[test]
+    fn only_a_placed_npc_on_the_human_root_is_held_in_its_stored_pose() {
+        assert!(held_as_stored(b"ACHR", Some(CHECKED_ROOT)));
+        assert!(!held_as_stored(b"ACRE", Some(CHECKED_ROOT)));
+        assert!(!held_as_stored(b"ACHR", Some("Bip01 Spine0")));
+        assert!(!held_as_stored(b"ACRE", Some("Bip01 Spine0")));
+        assert!(!held_as_stored(b"ACHR", None));
+    }
 
     /// Root -> pelvis (body 0) -> hip (no body) -> thigh (body 1).
     fn skeleton() -> PreparedSkeleton {

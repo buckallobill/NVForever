@@ -60,7 +60,15 @@ impl Smoothing {
     /// [design, #2149: maintainer decision 2026-11-13; 4 × 4 the contributor's pick of
     /// 2026-11-15, for the maintainer to confirm].
     /// Making 4 × 4 near the default is the maintainer's call (#2676).
-    pub const DEFAULT: Smoothing = Smoothing::Sub4;
+    /// On Android, default to 2 × 2 (`subdiv = 2`) to cut terrain vertex memory 4× under
+    /// unified mobile RAM budgets [design, #7981].
+    pub const DEFAULT: Smoothing = if cfg!(target_os = "android") { Smoothing::Sub2 } else { Smoothing::Sub4 };
+
+    /// Platform default smoothing level (`Sub2` on Android, `Sub4` on Desktop) [design, #7981].
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub const fn default_for(is_android: bool) -> Smoothing {
+        if is_android { Smoothing::Sub2 } else { Smoothing::Sub4 }
+    }
 
     /// As the page shows it (NVForever's own words).
     pub fn name(self) -> &'static str {
@@ -107,10 +115,12 @@ impl Smoothing {
     }
 }
 
+const DEFAULT_CODE: u8 = if cfg!(target_os = "android") { 1 } else { 2 };
+
 /// What the settings page shows and the INI keeps (the next start's choice).
-static SETTING: AtomicU8 = AtomicU8::new(2);
+static SETTING: AtomicU8 = AtomicU8::new(DEFAULT_CODE);
 /// This run's choice, fixed once the INI is read ([`fix`]).
-static RUN: AtomicU8 = AtomicU8::new(2);
+static RUN: AtomicU8 = AtomicU8::new(DEFAULT_CODE);
 /// This run's recipe from the test aids, and whether the subdivision aid was taken ([`params`]).
 static PARAMS: OnceLock<(SmoothParams, bool)> = OnceLock::new();
 /// The near distance from its test aid ([`distance_rule`]).
@@ -127,7 +137,7 @@ pub const DETAIL_AID: &str = "NVF_PLAY_TEST_SMOOTH_DETAIL";
 pub const NEAR_AID: &str = "NVF_PLAY_TEST_SMOOTH_NEAR";
 
 /// The settings row's note, NVForever's own words [design].
-pub const NOTE: &str = "Smooths height steps while keeping bumps and ridges: 2 x 2 or 4 x 4 squares per landscape square, or 4 x 4 near you and 2 x 2 further. Drawing and collision share it. Applies at the next start.";
+pub const NOTE: &str = "Smooths height steps while keeping bumps and ridges: 2 x 2 or 4 x 4 per landscape square, or 4 x 4 near and 2 x 2 further. Applies at the next start.";
 
 /// 4 × 4 near: a quadrant is drawn 4 × 4 once the camera comes within this many units of it
 /// (its square, seen from above) [design, #2676: one quadrant's side, so the quadrant the
@@ -429,6 +439,8 @@ mod tests {
         assert_eq!(spec_of(on, d, false), SurfaceSpec::DEFAULT, "the older `on` keeps #2149's default");
         assert_eq!(spec_of(Smoothing::parse("0").unwrap(), d, false), SurfaceSpec::Stored);
         assert_eq!(spec_of(Smoothing::Sub2, d, false), SurfaceSpec::Smoothed(SmoothParams { subdiv: 2, ..d }));
+        assert_eq!(Smoothing::default_for(false), Smoothing::Sub4);
+        assert_eq!(Smoothing::default_for(true), Smoothing::Sub2);
         assert_eq!(spec_of(Smoothing::Sub4, d, false), SurfaceSpec::DEFAULT);
         assert_eq!(spec_of(Smoothing::Near, d, false), SurfaceSpec::DEFAULT, "4 x 4 near collides on the 4 x 4 surface");
         // The subdivision aid over the row's level; off stays off.

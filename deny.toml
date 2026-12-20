@@ -7,6 +7,17 @@
 allow = [
     "MIT",
     "Apache-2.0",
+    # Root inventory from cargo deny list -f json (including alternative licenses).
+    # ambient-authority, cap-{fs-ext,primitives,std}, fs-set-times, io-{extras,lifetimes}, winx.
+    # cranelift-{assembler-x64,assembler-x64-meta,bforest,bitset,codegen,codegen-meta,
+    # codegen-shared,control,entity,frontend,isle,native,srcgen}, linux-raw-sys,
+    # pulley-{interpreter,macros}, regalloc2, rustix, rustix-linux-procfs, target-lexicon,
+    # wasi, wasip2, wasm-{encoder,metadata}, wasmparser, wasmprinter, wasmtime,
+    # wasmtime-environ, wasmtime-internal-{component-macro,component-util,core,cranelift,
+    # fiber,jit-icache-coherence,unwinder,versioned-export-macros,wit-bindgen},
+    # wasmtime-wasi, wasmtime-wasi-io, wit-{bindgen,component,parser}.
+    # wasmtime-internal-jit-debug is lockfile-only with the selected features.
+    "Apache-2.0 WITH LLVM-exception",
     "BSD-3-Clause",
     # arrayref (via tiny-skia, Bevy's UI).
     "BSD-2-Clause",

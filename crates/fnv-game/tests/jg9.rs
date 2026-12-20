@@ -117,9 +117,22 @@ fn sounds_from_files_and_holotapes() {
     assert!(g.other.jg9.fades_out.iter().all(|f| f.1 == 1.5));
     assert_eq!(n(&mut g, r#"PlaySoundFile "Data\Sound\fx\test.wav" 0 1"#), 1.0);
     assert!(g.other.jg9.path_sounds[3].file);
-    // PlaySoundFade: a SOUN at the player, faded in.
+    // Nonexistent WAV path still returns 1 without adding a path sound
+    // [observed: b3_jg9_01_sound_runspeed_compass_pipboy]; escaping Data\ also plays
+    // nothing and returns 1 [design].
+    let before_paths = g.other.jg9.path_sounds.len();
+    assert_eq!(n(&mut g, r#"PlaySoundFile "sound\fx\nvseprobe_no_such.wav""#), 1.0);
+    assert_eq!(n(&mut g, r#"PlaySoundFile "Data\Sound\fx\nosuch.wav""#), 1.0);
+    assert_eq!(n(&mut g, r#"PlaySoundFile "..\escape.wav""#), 1.0);
+    assert_eq!(g.other.jg9.path_sounds.len(), before_paths);
+    // StopSoundFile returns 1 even when idle; bare PlaySound3DFromPath returns 1 (playing
+    // nothing [hypothesis]); PlaySoundFade rejects non-SOUN forms returning 0 [observed: w6d3_39].
+    assert_eq!(n(&mut g, "StopSoundFile"), 1.0);
+    assert_eq!(n(&mut g, "StopSoundFile"), 1.0);
+    assert_eq!(n(&mut g, r#"PlaySound3DFromPath "Data\Sound\fx\test.wav""#), 1.0);
     assert_eq!(n(&mut g, "player.PlaySoundFade TestSound 2"), 1.0);
     assert_eq!(g.sound_requests.last().map(|r| (r.sound, r.at)), Some((FormId(SOUN), Some(FormId::PLAYER_REF))));
+    assert_eq!(n(&mut g, "player.PlaySoundFade TestTerminal 2"), 0.0);
     // Holotapes: a form that is no note plays nothing; StopHolotape plays its sound.
     assert_eq!(n(&mut g, "PlayHolotape TestSound"), 0.0);
     assert_eq!(n(&mut g, "StopHolotape"), 1.0);
@@ -166,15 +179,22 @@ fn markers_moves_and_told_values() {
     assert_eq!(n(&mut g, "AudioMarkerGetCurrent"), f64::from(FormId::PLAYER_REF.0));
     assert_eq!(n(&mut g, "player.AudioMarkerGetProperty 0"), 1500.0);
     assert!((n(&mut g, "player.AMKGetProp 2") - 0.67).abs() < 1e-6);
-    assert_eq!(n(&mut g, "player.AudioMarkerSetProperty 0 900"), 1.0);
+    // AudioMarkerSetProperty (probed on prop 0 and OOB 3; props 1/2 [hypothesis]) and
+    // AudioMarkerSetController return 0 on success while applying the edit [observed: w6d3p2_38].
+    assert_eq!(n(&mut g, "player.AudioMarkerSetProperty 0 900"), 0.0);
     assert_eq!(n(&mut g, "player.AudioMarkerGetProperty 0"), 900.0);
+    assert_eq!(n(&mut g, "player.AudioMarkerSetController TestSound"), 0.0);
+    assert_eq!(n(&mut g, "player.AudioMarkerGetController"), f64::from(SOUN));
     assert!(g.other.jg9.markers_changed);
     assert_eq!(n(&mut g, "player.AudioMarkerSetProperty 3 1"), 0.0, "no property 3");
     // The moves, for the engine.
     let _ = q(&mut g, "player.Jump");
-    let _ = q(&mut g, "SetAutoMove 1");
-    let _ = q(&mut g, "SetPlayerMovementFlags 513");
-    let _ = q(&mut g, "player.SetVelEx 10 20 300");
+    assert_eq!(n(&mut g, "SetAutoMove 1"), 1.0);
+    // [observed: w6d3_40: SetPlayerMovementFlags 0 -> 1 and rDoc.SetVelEx 0 0 0 -> 1;
+    // hypothesis: non-zero args also return 1, negative/missing SetPlayerMovementFlags and
+    // bare SetVelEx return 0].
+    assert_eq!(n(&mut g, "SetPlayerMovementFlags 513"), 1.0);
+    assert_eq!(n(&mut g, "player.SetVelEx 10 20 300"), 1.0);
     let st = &g.other.jg9;
     assert_eq!(st.jumps, vec![FormId::PLAYER_REF]);
     assert_eq!(st.auto_move, Some(true));
@@ -186,20 +206,36 @@ fn markers_moves_and_told_values() {
     g.other.jg9.grenade_hold = 0.75;
     g.other.jg9.compass_hostile = [Some(2), None];
     let mut sky = [[0.0; 3]; 10];
-    sky[4] = [255.0, 227.0, 170.0];
+    sky[4] = [255.0, 204.0, 51.0];
     g.other.jg9.sky_colors = Some(sky);
     assert_eq!(n(&mut g, "player.GetRunSpeed"), 344.0);
     assert_eq!(n(&mut g, "player.GetCalculatedSpread"), 1.25);
     assert_eq!(n(&mut g, "GetGrenadeHoldTime"), 0.75);
     assert_eq!(n(&mut g, "GetNearestCompassHostileDirection"), 2.0);
     assert_eq!(n(&mut g, "GetNearestCompassHostileDirection 1"), -1.0, "none that is not invisible");
-    assert_eq!(q(&mut g, "int r\nint gr\nint b\nGetCurrentSkyColor 4 r gr b\nSetFunctionValue (r * 1000000 + gr * 1000 + b)"), XVal::Num(255_227_170.0));
+    // Normalized 0..1 float channels; out-of-range type returns 0 and leaves variables
+    // unchanged [observed: w6_t1_09_jg_sky_color_interior].
+    assert_eq!(
+        q(&mut g, "float r = 111\nfloat gr = 222\nfloat b = 333\nint ok = GetCurrentSkyColor 4 r gr b\nSetFunctionValue (sv_Construct \"%g %.1f %.1f %.1f\" ok r gr b)"),
+        XVal::Str("1 1.0 0.8 0.2".into())
+    );
+    assert_eq!(
+        q(&mut g, "float r = 111\nfloat gr = 222\nfloat b = 333\nint ok = GetCurrentSkyColor 10 r gr b\nSetFunctionValue (sv_Construct \"%g %.0f %.0f %.0f\" ok r gr b)"),
+        XVal::Str("0 111 222 333".into())
+    );
     g.other.jg9.sky_colors = None;
-    assert_eq!(n(&mut g, "GetCurrentSkyColor 4 0 0 0"), 0.0, "no sky indoors");
-    // FOV: the INI's defaults without a SetCameraFOV [hypothesis there: 75 and 55].
+    assert_eq!(
+        q(&mut g, "float r = 111\nfloat gr = 222\nfloat b = 333\nint ok = GetCurrentSkyColor 4 r gr b\nSetFunctionValue (sv_Construct \"%g %.0f %.0f %.0f\" ok r gr b)"),
+        XVal::Str("0 111 222 333".into()),
+        "headless with no sky preserves variables"
+    );
+    // FOV: the INI's defaults without a SetCameraFOV (75 and 55; see docs/spec-notes/ext-jg9.md).
     assert_eq!(n(&mut g, "player.GetPlayerCamFOV 0"), 75.0);
     assert_eq!(n(&mut g, "player.GetPlayerCamFOV 1"), 55.0);
     assert_eq!(n(&mut g, "player.GetPlayerCamFOV 2"), 55.0, "first person until the engine tells");
+    // 1P Player.GetPlayerCamFOV 3 returns 55.0 [observed: w6d3_40]; generalizing to active
+    // camera FOV in 3P and for all other OOB, negative, or omitted args is [hypothesis].
+    assert_eq!(n(&mut g, "player.GetPlayerCamFOV 3"), 55.0);
     g.other.jg9.third_person = true;
     assert_eq!(n(&mut g, "player.GetPlayerCamFOV 2"), 75.0);
     // The settings page's values once the engine tells them (at start, then after a
@@ -221,7 +257,56 @@ fn markers_moves_and_told_values() {
     assert_eq!(n(&mut g, "player.GetPlayerCamFOV 0"), 80.0, "back to the setting");
     assert_eq!(n(&mut g, "GetCameraFOV 1"), 45.0);
     g.ui.camera.settings_fov = (None, None);
-    // Karma: neutral at 0 between the globals; the level 1 neutral title.
+    // Karma: neutral at 0 between the globals; with no title setting in the fixture,
+    // the title is the alignment word.
     assert_eq!(s(&mut g, "GetPlayerKarmaTitle 1"), "Neutral");
-    assert_eq!(s(&mut g, "GetPlayerKarmaTitle 0"), "Drifter");
+    assert_eq!(s(&mut g, "GetPlayerKarmaTitle 0"), "Neutral");
+}
+
+#[test]
+fn ttw_ini_karma_titles_override_levels_1_through_50() {
+    let f = fixture();
+    let mut g = game(&f);
+
+    // Without TTW.ini: the plugins' settings, none in the fixture, so the alignment word.
+    g.player.level = Some(1);
+    assert_eq!(s(&mut g, "GetPlayerKarmaTitle 0"), "Neutral");
+    g.player.level = Some(45);
+    fnv_game::functions::set_actor_value_current(&mut g, FormId::PLAYER_REF, fnv_game::actor_values::KARMA, -500.0).unwrap();
+    assert_eq!(s(&mut g, "GetPlayerKarmaTitle 1"), "Evil");
+    assert_eq!(s(&mut g, "GetPlayerKarmaTitle 0"), "Evil");
+    g.player.level = Some(50);
+    fnv_game::functions::set_actor_value_current(&mut g, FormId::PLAYER_REF, fnv_game::actor_values::KARMA, 800.0).unwrap();
+    assert_eq!(s(&mut g, "GetPlayerKarmaTitle 1"), "Very Good");
+    assert_eq!(s(&mut g, "GetPlayerKarmaTitle 0"), "Very Good");
+
+    // Synthetic TTW.ini providing custom level 1..=50 karma titles.
+    let mut ini = String::from("[Karma Titles]\n");
+    for lvl in 1..=50 {
+        ini.push_str(&format!("sKarmicTitleGood{lvl}=TestGood{lvl}\n"));
+        ini.push_str(&format!("sKarmicTitleNeutral{lvl}=TestNeutral{lvl}\n"));
+        ini.push_str(&format!("sKarmicTitleEvil{lvl}=TestEvil{lvl}\n"));
+    }
+    assert!(g.mod_files.write_bytes("NVSE/Plugins/TTW.ini", ini.as_bytes()));
+
+    // Good & Very Good
+    g.player.level = Some(50);
+    assert_eq!(s(&mut g, "GetPlayerKarmaTitle 1"), "Very Good");
+    assert_eq!(s(&mut g, "GetPlayerKarmaTitle 0"), "TestGood50");
+    g.player.level = Some(1);
+    assert_eq!(s(&mut g, "GetPlayerKarmaTitle 0"), "TestGood1");
+
+    // Neutral
+    fnv_game::functions::set_actor_value_current(&mut g, FormId::PLAYER_REF, fnv_game::actor_values::KARMA, 0.0).unwrap();
+    g.player.level = Some(35);
+    assert_eq!(s(&mut g, "GetPlayerKarmaTitle 1"), "Neutral");
+    assert_eq!(s(&mut g, "GetPlayerKarmaTitle 0"), "TestNeutral35");
+
+    // Evil & Very Evil (and clamping above 50 to top defined tier 50)
+    fnv_game::functions::set_actor_value_current(&mut g, FormId::PLAYER_REF, fnv_game::actor_values::KARMA, -900.0).unwrap();
+    g.player.level = Some(31);
+    assert_eq!(s(&mut g, "GetPlayerKarmaTitle 1"), "Very Evil");
+    assert_eq!(s(&mut g, "GetPlayerKarmaTitle 0"), "TestEvil31");
+    g.player.level = Some(55);
+    assert_eq!(s(&mut g, "GetPlayerKarmaTitle 0"), "TestEvil50");
 }

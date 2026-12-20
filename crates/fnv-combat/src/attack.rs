@@ -60,6 +60,9 @@ pub struct ClipTiming {
     /// The attack clip has an internal loop (`Fire` and `Loop` keys): seconds from its
     /// start to the `Fire` key.
     pub spin_up: Option<f32>,
+    /// The time of that loop's `Loop` key, seconds: an automatic melee weapon held goes
+    /// round from `Fire` to it (`crate::melee`).
+    pub loop_end: Option<f32>,
     /// The attack clip's `a:` key: its time and the attack it names next (melee combos,
     /// [`crate::melee`]).
     pub next_attack: Option<(f32, crate::melee::NextAttack)>,

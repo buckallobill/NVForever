@@ -15,6 +15,8 @@ use fnv_script::FunctionTable;
 use fnv_sim::{FormId, FormStore, RefTable, SimConfig, World};
 use serde_json::Value as Json;
 
+mod stop_idle;
+
 fn sub(sig: &[u8; 4], data: Vec<u8>) -> Subrecord {
     Subrecord { sig: *sig, data, extended: false }
 }
@@ -295,7 +297,7 @@ const ADD_SCRIPT_PACKAGE: u16 = 0x1097;
 const REMOVE_SCRIPT_PACKAGE: u16 = 0x1098;
 
 fn asked(g: &mut Game) -> Vec<(u32, u32, IdleSource)> {
-    std::mem::take(&mut g.idle_requests).into_iter().map(|IdleRequest { actor, idle, source }| (actor.0, idle.0, source)).collect()
+    std::mem::take(&mut g.idle_requests).into_iter().map(|IdleRequest { actor, idle, source, .. }| (actor.0, idle.0, source)).collect()
 }
 
 #[test]
@@ -395,6 +397,8 @@ fn a_package_asks_for_its_begin_and_change_idles() {
     assert_eq!(asked(&mut g), [(player.0, IDLE_WAKE, IdleSource::PackageChange)]);
     assert_eq!(g.extra[&player].current_package, None);
     assert!(g.extra[&player].script_package.is_none());
+    // The engine is told the package is gone, so its idle stops (#6148).
+    assert_eq!(g.package_idle_stops, [(player, FormId(P_SECOND))]);
 }
 
 /// A package's begin topic is said after its result script and before its begin idle
@@ -651,6 +655,8 @@ fn temp_cloned_idles_admit_force_play_idle_and_preserve_clone_identity_and_paths
         XVal::Str("Owned\\Inject.kf".into()),
     );
     fnv_game::nvse::call(&mut g, &Default::default(), "playidleex", Some(actor), &[XVal::Ref(clone2.0)]).unwrap().unwrap();
+    // Same-frame IsIdlePlayingEx sees the just-requested idle before the animating layer drains idle_requests.
+    assert_eq!(fnv_game::nvse::call(&mut g, &Default::default(), "isidleplayingex", Some(actor), &[XVal::Ref(clone2.0)]).unwrap().unwrap(), XVal::Num(1.0));
     assert_eq!(asked(&mut g), [(ACTOR, clone2.0, IdleSource::Script)]);
 
     // Clearing the clone's animation path to an empty or non-.kf string causes ask_idle to refuse it.
@@ -692,4 +698,316 @@ fn temp_cloned_idles_admit_force_play_idle_and_preserve_clone_identity_and_paths
     let own_clone = FormId(own_clone_raw);
     assert!(g.idle_allowed(actor, own_clone));
     assert!(!g.idle_allowed(FormId::PLAYER_REF, own_clone));
+}
+
+#[test]
+fn tempclone_idle_snapshots_modl_path_and_shares_set_model_path() {
+    use fnv_script::vm::XVal;
+
+    let f = fixture();
+    let mut g = game(&f);
+    let orig = FormId(IDLE_SIT);
+
+    // SetModelPath and SetIdleAnimPath mutate the same underlying MODL path.
+    assert_eq!(
+        fnv_game::nvse::call(&mut g, &Default::default(), "getidleanimpath", None, &[XVal::Ref(orig.0)]).unwrap().unwrap(),
+        XVal::Str("Characters\\_Male\\IdleAnims\\Sit.kf".into()),
+    );
+    assert_eq!(
+        fnv_game::nvse::call(&mut g, &Default::default(), "getmodelpath", None, &[XVal::Ref(orig.0)]).unwrap().unwrap(),
+        XVal::Str("Characters\\_Male\\IdleAnims\\Sit.kf".into()),
+    );
+    fnv_game::nvse::call(&mut g, &Default::default(), "setmodelpath", None, &[XVal::Str("Owned\\PreIdle.kf".into()), XVal::Ref(orig.0)]).unwrap().unwrap();
+    assert_eq!(
+        fnv_game::nvse::call(&mut g, &Default::default(), "getidleanimpath", None, &[XVal::Ref(orig.0)]).unwrap().unwrap(),
+        XVal::Str("Owned\\PreIdle.kf".into()),
+    );
+
+    // Clone inherits pre-clone MODL edit at creation time.
+    let XVal::Ref(cl1_raw) = fnv_game::nvse::call(&mut g, &Default::default(), "tempcloneform", None, &[XVal::Ref(orig.0), XVal::Num(1.0)]).unwrap().unwrap() else {
+        panic!("expected IDLE clone FormId");
+    };
+    let cl1 = FormId(cl1_raw);
+    assert_eq!(g.idle_animation_path(cl1), Some("Owned\\PreIdle.kf"));
+    assert_eq!(
+        fnv_game::nvse::call(&mut g, &Default::default(), "getidleanimpath", None, &[XVal::Ref(cl1.0)]).unwrap().unwrap(),
+        XVal::Str("Owned\\PreIdle.kf".into()),
+    );
+    assert_eq!(
+        fnv_game::nvse::call(&mut g, &Default::default(), "getmodelpath", None, &[XVal::Ref(cl1.0)]).unwrap().unwrap(),
+        XVal::Str("Owned\\PreIdle.kf".into()),
+    );
+
+    // Post-clone SetIdleAnimPath edit on original does NOT bleed into existing clone.
+    fnv_game::nvse::call(&mut g, &Default::default(), "setidleanimpath", None, &[XVal::Ref(orig.0), XVal::Str("Owned\\PostOrig.kf".into())]).unwrap().unwrap();
+    assert_eq!(g.idle_animation_path(orig), Some("Owned\\PostOrig.kf"));
+    assert_eq!(g.idle_animation_path(cl1), Some("Owned\\PreIdle.kf"));
+    assert_eq!(
+        fnv_game::nvse::call(&mut g, &Default::default(), "getidleanimpath", None, &[XVal::Ref(cl1.0)]).unwrap().unwrap(),
+        XVal::Str("Owned\\PreIdle.kf".into()),
+    );
+    assert_eq!(
+        fnv_game::nvse::call(&mut g, &Default::default(), "getmodelpath", None, &[XVal::Ref(cl1.0)]).unwrap().unwrap(),
+        XVal::Str("Owned\\PreIdle.kf".into()),
+    );
+
+    // Clone-of-clone snapshots parent clone's path and stays isolated from later parent edits.
+    let XVal::Ref(cl2_raw) = fnv_game::nvse::call(&mut g, &Default::default(), "tempcloneform", None, &[XVal::Ref(cl1.0), XVal::Num(1.0)]).unwrap().unwrap() else {
+        panic!("expected second-generation IDLE clone FormId");
+    };
+    let cl2 = FormId(cl2_raw);
+    assert_eq!(g.idle_animation_path(cl2), Some("Owned\\PreIdle.kf"));
+    fnv_game::nvse::call(&mut g, &Default::default(), "setidleanimpath", None, &[XVal::Ref(cl1.0), XVal::Str("Owned\\PostCl1.kf".into())]).unwrap().unwrap();
+    assert_eq!(g.idle_animation_path(cl1), Some("Owned\\PostCl1.kf"));
+    assert_eq!(g.idle_animation_path(cl2), Some("Owned\\PreIdle.kf"));
+    assert_eq!(
+        fnv_game::nvse::call(&mut g, &Default::default(), "getmodelpath", None, &[XVal::Ref(cl2.0)]).unwrap().unwrap(),
+        XVal::Str("Owned\\PreIdle.kf".into()),
+    );
+
+    // Cloning an unedited IDLE stays on authored model even after the original is edited later.
+    let mut g2 = game(&f);
+    let XVal::Ref(cl_unedited_raw) = fnv_game::nvse::call(&mut g2, &Default::default(), "tempcloneform", None, &[XVal::Ref(orig.0), XVal::Num(1.0)]).unwrap().unwrap() else {
+        panic!("expected unedited IDLE clone FormId");
+    };
+    let cl_unedited = FormId(cl_unedited_raw);
+    fnv_game::nvse::call(&mut g2, &Default::default(), "setidleanimpath", None, &[XVal::Ref(orig.0), XVal::Str("Owned\\AfterUnedited.kf".into())]).unwrap().unwrap();
+    assert_eq!(g2.idle_animation_path(orig), Some("Owned\\AfterUnedited.kf"));
+    assert_eq!(g2.idle_animation_path(cl_unedited), Some("Characters\\_Male\\IdleAnims\\Sit.kf"));
+    assert_eq!(
+        fnv_game::nvse::call(&mut g2, &Default::default(), "getmodelpath", None, &[XVal::Ref(cl_unedited.0)]).unwrap().unwrap(),
+        XVal::Str("Characters\\_Male\\IdleAnims\\Sit.kf".into()),
+    );
+}
+
+#[test]
+fn force_play_and_stop_idle_respect_player_pov_argument() {
+    use fnv_game::idles::IdlePov;
+    use fnv_script::vm::XVal;
+
+    let f = fixture();
+    let mut g = game(&f);
+    let me = FormId::PLAYER_REF;
+    let idle = FormId(IDLE_SIT);
+
+    // ForcePlayIdle with omitted POV keeps None (vanilla auto-routing); 1 -> Third, 2 -> First.
+    fnv_game::nvse::call(&mut g, &Default::default(), "forceplayidle", Some(me), &[XVal::Ref(idle.0)]).unwrap().unwrap();
+    fnv_game::nvse::call(&mut g, &Default::default(), "forceplayidle", Some(me), &[XVal::Ref(idle.0), XVal::Num(1.0)]).unwrap().unwrap();
+    fnv_game::nvse::call(&mut g, &Default::default(), "forceplayidle", Some(me), &[XVal::Ref(idle.0), XVal::Num(2.0)]).unwrap().unwrap();
+    let povs: Vec<Option<IdlePov>> = std::mem::take(&mut g.idle_requests).into_iter().map(|r| r.pov).collect();
+    assert_eq!(povs, [None, Some(IdlePov::Third), Some(IdlePov::First)]);
+
+    // ForceStopIdle with explicit playerPOV 1/2 records POV-scoped stops without queuing a full stop.
+    fnv_game::nvse::call(&mut g, &Default::default(), "forcestopidle", Some(me), &[XVal::Num(2.0)]).unwrap().unwrap();
+    fnv_game::nvse::call(&mut g, &Default::default(), "forcestopidle", Some(me), &[XVal::Num(1.0)]).unwrap().unwrap();
+    assert_eq!(g.gaps.idle_stop_pov, vec![(me, IdlePov::First), (me, IdlePov::Third)]);
+    assert!(g.gaps.idle_stops.is_empty());
+
+    // ForceStopIdle without playerPOV (or StopIdle) queues a normal full stop.
+    fnv_game::nvse::call(&mut g, &Default::default(), "forcestopidle", Some(me), &[]).unwrap().unwrap();
+    assert_eq!(g.gaps.idle_stops, vec![me]);
+}
+
+#[test]
+fn is_idle_playing_ex_tracks_same_frame_replacement_stop_and_drain() {
+    use fnv_script::vm::XVal;
+
+    let f = fixture();
+    let mut g = game(&f);
+    let actor = FormId(ACTOR);
+    let other = FormId::PLAYER_REF;
+    let idle_a = FormId(IDLE_SIT);
+    let idle_b = FormId(IDLE_WAKE);
+
+    let is_ex = |g: &mut Game, who: FormId, idle: FormId| {
+        fnv_game::nvse::call(g, &Default::default(), "isidleplayingex", Some(who), &[XVal::Ref(idle.0)]).unwrap().unwrap()
+    };
+
+    // Same-frame PlayIdleEx is visible to IsIdlePlayingEx before drain, while vanilla
+    // idle_playing stays None until the animating layer drains the request.
+    fnv_game::nvse::call(&mut g, &Default::default(), "playidleex", Some(actor), &[XVal::Ref(idle_a.0)]).unwrap().unwrap();
+    assert_eq!(is_ex(&mut g, actor, idle_a), XVal::Num(1.0));
+    assert_eq!(g.idle_playing(actor), None);
+
+    // PlayIdleEx A -> PlayIdleEx B replaces A even if A was previously reported playing.
+    g.set_idle_playing(actor, Some(idle_a));
+    fnv_game::nvse::call(&mut g, &Default::default(), "playidleex", Some(actor), &[XVal::Ref(idle_b.0)]).unwrap().unwrap();
+    assert_eq!(is_ex(&mut g, actor, idle_a), XVal::Num(0.0));
+    assert_eq!(is_ex(&mut g, actor, idle_b), XVal::Num(1.0));
+
+    // Actor-wide StopIdle clears only the subject's pending requests.
+    g.set_idle_playing(actor, None);
+    g.clear_pending_idle_requests(actor);
+    fnv_game::nvse::call(&mut g, &Default::default(), "playidleex", Some(actor), &[XVal::Ref(idle_a.0)]).unwrap().unwrap();
+    fnv_game::nvse::call(&mut g, &Default::default(), "playidleex", Some(other), &[XVal::Ref(idle_b.0)]).unwrap().unwrap();
+    assert_eq!(is_ex(&mut g, actor, idle_a), XVal::Num(1.0));
+    assert_eq!(is_ex(&mut g, other, idle_b), XVal::Num(1.0));
+    fnv_game::nvse::call(&mut g, &Default::default(), "stopidle", Some(actor), &[]).unwrap().unwrap();
+    assert_eq!(is_ex(&mut g, actor, idle_a), XVal::Num(0.0));
+    assert_eq!(is_ex(&mut g, other, idle_b), XVal::Num(1.0));
+
+    // POV-scoped ForceStopIdle preserves pending requests; actor-wide ForceStopIdle clears them.
+    fnv_game::nvse::call(&mut g, &Default::default(), "forcestopidle", Some(other), &[XVal::Num(1.0)]).unwrap().unwrap();
+    assert_eq!(is_ex(&mut g, other, idle_b), XVal::Num(1.0));
+    fnv_game::nvse::call(&mut g, &Default::default(), "forcestopidle", Some(other), &[]).unwrap().unwrap();
+    assert_eq!(is_ex(&mut g, other, idle_b), XVal::Num(0.0));
+
+    // StopIdle -> PlayIdleEx B reports B as active.
+    fnv_game::nvse::call(&mut g, &Default::default(), "playidleex", Some(actor), &[XVal::Ref(idle_b.0)]).unwrap().unwrap();
+    assert_eq!(is_ex(&mut g, actor, idle_b), XVal::Num(1.0));
+
+    // RefreshIdle 1 clears the pending request too (while RefreshIdle 0 leaves it).
+    fnv_game::nvse::call(&mut g, &Default::default(), "refreshidle", Some(actor), &[XVal::Num(0.0)]).unwrap().unwrap();
+    assert_eq!(is_ex(&mut g, actor, idle_b), XVal::Num(1.0));
+    fnv_game::nvse::call(&mut g, &Default::default(), "refreshidle", Some(actor), &[XVal::Num(1.0)]).unwrap().unwrap();
+    assert_eq!(is_ex(&mut g, actor, idle_b), XVal::Num(0.0));
+
+    // Post-drain clearing falls back to animating-layer idle_playing.
+    fnv_game::nvse::call(&mut g, &Default::default(), "playidleex", Some(actor), &[XVal::Ref(idle_b.0)]).unwrap().unwrap();
+    assert_eq!(is_ex(&mut g, actor, idle_b), XVal::Num(1.0));
+    let _ = std::mem::take(&mut g.idle_requests);
+    assert_eq!(is_ex(&mut g, actor, idle_b), XVal::Num(0.0));
+    g.set_idle_playing(actor, Some(idle_b));
+    assert_eq!(is_ex(&mut g, actor, idle_b), XVal::Num(1.0));
+}
+
+#[test]
+fn is_idle_playing_ex_sees_waiting_script_idles_without_affecting_vanilla_idle_queries() {
+    use fnv_game::cond::{Cmp, Condition, Operand, RunOn};
+    use fnv_script::vm::XVal;
+
+    let f = fixture();
+    let mut g = game(&f);
+    let player = FormId::PLAYER_REF;
+    let idle_a = FormId(IDLE_SIT);
+    let idle_b = FormId(IDLE_WAKE);
+
+    let is_ex = |g: &mut Game, who: FormId, idle: FormId| {
+        fnv_game::nvse::call(g, &Default::default(), "isidleplayingex", Some(who), &[XVal::Ref(idle.0)]).unwrap().unwrap()
+    };
+    let is_player_idle = |g: &mut Game, idle: FormId| {
+        fnv_game::nvse::call(g, &Default::default(), "isplayeridleplaying", Some(player), &[XVal::Ref(idle.0)]).unwrap().unwrap()
+    };
+    let is_vanilla_idle = |g: &mut Game, who: FormId| {
+        // Condition index 0x0070 (opcode 0x1070) = IsIdlePlaying.
+        let cond = [Condition {
+            cmp: Cmp::Eq,
+            or: false,
+            run_on: RunOn::Subject,
+            function: 0x0070,
+            params: Vec::new(),
+            rhs: Operand::Value(1.0),
+        }];
+        g.conditions_pass(&cond, Some(who), None, "test IsIdlePlaying")
+    };
+    let is_last_idle = |g: &mut Game, who: FormId, idle: FormId| {
+        let cond = [Condition {
+            cmp: Cmp::Eq,
+            or: false,
+            run_on: RunOn::Subject,
+            function: fnv_game::idles::IS_LAST_IDLE_PLAYED,
+            params: vec![fnv_script::vm::ArgValue::Value(fnv_script::vm::Value::Ref(idle.0))],
+            rhs: Operand::Value(1.0),
+        }];
+        g.conditions_pass(&cond, Some(who), None, "test IsLastIdlePlayed")
+    };
+
+    // 1. While a script idle is waiting for its .kf load, IsIdlePlayingEx reports 1,
+    //    while vanilla IsIdlePlaying, IsLastIdlePlayed, and IsPlayerIdlePlaying stay 0.
+    g.set_waiting_script_idles([(player, idle_b)]);
+    assert_eq!(g.waiting_script_idle(player), Some(idle_b));
+    assert_eq!(is_ex(&mut g, player, idle_b), XVal::Num(1.0));
+    assert_eq!(is_ex(&mut g, player, idle_a), XVal::Num(0.0));
+    assert!(!is_vanilla_idle(&mut g, player));
+    assert!(!is_last_idle(&mut g, player, idle_b));
+    assert_eq!(is_player_idle(&mut g, idle_b), XVal::Num(0.0));
+
+    // 2. If a prior idle actually played and then ended, a later waiting script idle
+    //    must NOT overwrite last_idle.
+    g.set_idle_playing(player, Some(idle_a));
+    assert!(is_vanilla_idle(&mut g, player));
+    g.set_idle_playing(player, None);
+    assert!(!is_vanilla_idle(&mut g, player));
+    assert!(is_last_idle(&mut g, player, idle_a));
+    g.set_waiting_script_idles([(player, idle_b)]);
+    assert_eq!(is_ex(&mut g, player, idle_b), XVal::Num(1.0));
+    assert!(!is_vanilla_idle(&mut g, player));
+    assert!(is_last_idle(&mut g, player, idle_a));
+    assert!(!is_last_idle(&mut g, player, idle_b));
+    assert_eq!(is_player_idle(&mut g, idle_b), XVal::Num(0.0));
+
+    // 3. Same-frame StopIdle clears the waiting script idle immediately.
+    fnv_game::nvse::call(&mut g, &Default::default(), "stopidle", Some(player), &[]).unwrap().unwrap();
+    assert_eq!(g.waiting_script_idle(player), None);
+    assert_eq!(is_ex(&mut g, player, idle_b), XVal::Num(0.0));
+
+    // 4. Clearing the waiting snapshot (e.g. drive pass after load/expiry) clears it cleanly.
+    g.set_waiting_script_idles([(player, idle_b)]);
+    assert_eq!(is_ex(&mut g, player, idle_b), XVal::Num(1.0));
+    g.set_waiting_script_idles([]);
+    assert_eq!(g.waiting_script_idle(player), None);
+    assert_eq!(is_ex(&mut g, player, idle_b), XVal::Num(0.0));
+}
+
+/// "Must Return a File" (DATA byte 0 bit 0x80 clear: checked) [documented: GECK wiki Idle
+/// Animations; xEdit wbIdleAnam]: the idle the walk picks (its conditions pass, none of
+/// its children's do) that names no file is passed over for its next sibling while the
+/// flag is checked, and ends the walk with nothing while it is not. A leaf the caller
+/// holds back is no such pick (#7378).
+#[test]
+fn must_return_a_file_decides_an_empty_pick() {
+    use fnv_game::data::IdleDef;
+    const ROOT: u32 = 0x7800;
+    const FIRST: u32 = 0x7801; // a branch whose only child fails
+    const FIRST_KID: u32 = 0x7802;
+    const BRANCH: u32 = 0x7803; // the branch under test
+    const BRANCH_KID: u32 = 0x7804;
+    const LAST: u32 = 0x7805; // a leaf with a file that passes
+    const EARLY_ROOT: u32 = 0x7806; // a root before ROOT whose only child fails
+    const EARLY_KID: u32 = 0x7807;
+    let folder = "characters\\mrf";
+    let passes = |model: &str| IdleDef { model: Some(format!("Characters\\MRF\\{model}")), conditions: Some(Vec::new()), ..Default::default() };
+    let fails = |model: &str| IdleDef { conditions: None, ..passes(model) };
+    // `branch_stops`: BRANCH's flag unchecked; `kid`: BRANCH's child; `early_stops`:
+    // EARLY_ROOT's flag unchecked.
+    let build = |branch_stops: bool, kid: IdleDef, early_stops: bool| {
+        let mut f = fixture();
+        let mut put = |id: u32, parent: Option<u32>, d: IdleDef| {
+            f.data.idles.insert(FormId(id), IdleDef { parent: parent.map(FormId), ..d });
+            f.data.idle_children.entry(parent.map(FormId)).or_default().push(FormId(id));
+        };
+        put(EARLY_ROOT, None, IdleDef { no_file_stops: early_stops, ..passes("Early") });
+        put(EARLY_KID, Some(EARLY_ROOT), fails("Early\\Kid.kf"));
+        put(ROOT, None, passes("Root"));
+        put(FIRST, Some(ROOT), passes("First"));
+        put(FIRST_KID, Some(FIRST), fails("First\\Kid.kf"));
+        put(BRANCH, Some(ROOT), IdleDef { no_file_stops: branch_stops, ..passes("Branch") });
+        put(BRANCH_KID, Some(BRANCH), kid);
+        put(LAST, Some(ROOT), passes("Last.kf"));
+        f
+    };
+    let pick = |f: &Fixture, held_back: &dyn Fn(FormId) -> bool| game(f).pick_idle(FormId(ACTOR), folder, held_back);
+    let none = |_: FormId| false;
+
+    // Every flag checked: the empty picks (FIRST, BRANCH, EARLY_ROOT) are passed over.
+    let f = build(false, fails("Branch\\Kid.kf"), false);
+    assert_eq!(pick(&f, &none), Some(FormId(LAST)));
+    // BRANCH's flag unchecked: picked with no file, nothing is played and LAST is not tried.
+    let f = build(true, fails("Branch\\Kid.kf"), false);
+    assert_eq!(pick(&f, &none), None);
+    // A child that passes is the pick, flag or no flag.
+    let f = build(true, passes("Branch\\Kid.kf"), false);
+    assert_eq!(pick(&f, &none), Some(FormId(BRANCH_KID)));
+    // A passing child the caller holds back does not make BRANCH an empty pick.
+    assert_eq!(pick(&f, &|i| i == FormId(BRANCH_KID)), Some(FormId(LAST)));
+    // A fileless leaf that passes with its flag unchecked ends the walk; checked, it
+    // is passed over.
+    let f = build(false, IdleDef { no_file_stops: true, ..passes("Branch\\Kid") }, false);
+    assert_eq!(pick(&f, &none), None);
+    let f = build(false, passes("Branch\\Kid"), false);
+    assert_eq!(pick(&f, &none), Some(FormId(LAST)));
+    // A root is a node as the others: EARLY_ROOT unchecked and empty stops the walk
+    // before ROOT.
+    let f = build(false, fails("Branch\\Kid.kf"), true);
+    assert_eq!(pick(&f, &none), None);
 }

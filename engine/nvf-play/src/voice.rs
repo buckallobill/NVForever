@@ -44,16 +44,32 @@
 //!   and panned to the side it is on (`crate::sfx::pan_gains`), following the speaker and
 //!   the player while it plays (its gains eased, `crate::sfx::PAN_EASE`). A speaker in another cell (an interior other than the
 //!   player's, or inside while the player is outside) is not heard. While a line is not
-//!   heard it is silent and shows no subtitle (`crate::script_hud`; [`audible`]): both
-//!   follow the distance while the line lasts; the log says `voice: … out of hearing`
+//!   heard it is silent and shows no subtitle (`crate::script_hud`; [`audible`]); its
+//!   subtitle goes sooner, once the voice is fainter than [`SUBTITLE_MIN_GAIN`] (about
+//!   1,620 units, issue #5335): both follow the distance while the line lasts; the log says `voice: … out of hearing`
 //!   when a response starts out of hearing. The
 //!   conversation with the player stays at full volume and unpanned. Lip sync follows
 //!   [`VoiceState::spoken`] from `nvforever`'s `lips.rs` (docs/spec-notes/lipsync.md).
 //!
+//! - **The two subtitle switches** (issue #7519, a player's report "No subtitles
+//!   options??"): Talk subtitles ([`dialogue_subtitles`], on by default) and Overheard
+//!   subtitles ([`general_subtitles`], on by default too, until observer check
+//!   7519-subtitle-defaults is answered whole [design: owner decision 2026-12-13, #7527]), the settings page's
+//!   rows `dialogue-subtitles` and `general-subtitles`. The original keeps them as
+//!   `bDialogueSubtitles` and `bGeneralSubtitles` under [Interface], its shipped default
+//!   file with the first on and the second off
+//!   [observed: Fallout_default.ini in the Steam install, [Interface] bGeneralSubtitles=0 / bDialogueSubtitles=1, batch o41, #7739]. Off, the dialogue menu's response text
+//!   (`crate::dialogue::view_named`) or an overheard line's subtitle (`crate::script_hud`)
+//!   is not drawn; the voice plays as before and the log's `subtitle:` line still names it,
+//!   marked `(not drawn: … subtitles off)`. A line a script forces (Say's ForceSubtitles,
+//!   AlwaysShowActorSubtitles) is drawn with Overheard subtitles off [hypothesis: what the
+//!   flags' names say]. Kept for the process, as the difficulty is (`crate::difficulty`).
+//!
 //! - **Through a helmet or a speaker** ([`crate::voice_filter`]): a speaker wearing an
 //!   armour that "modulates voice" (power armour helmets) is heard through the voice
 //!   filter (`voice: playing … through the voice filter`). A talking activator's lines play
-//!   as their files: the intercoms' files are already processed (issue #992).
+//!   through its mild EQ instead, as the original's do (`… through the intercom EQ`; issues
+//!   #992, #4486).
 //!
 //! - **In the room** ([`crate::reverb::for_voice`]): a line heard where it is said goes,
 //!   after the voice filter, into the reverb of the place the listener is in, and its
@@ -77,7 +93,7 @@
 
 use crate::player::Player;
 use crate::script::ScriptState;
-use crate::sfx::{pan_gains, Pan, Panned, PcmSound, PlaySound};
+use crate::sfx::{heard_by, heard_distance, heard_pan, ActorSound, Pan, Panned, PcmSound, PlaySound, SecondListener};
 use crate::sim::SimState;
 use crate::{PlaySet, PlayWorld};
 use bevy::audio::Volume;
@@ -91,12 +107,15 @@ use fnv_voice::cry::{self, Cut};
 use fnv_voice::VoiceBank;
 use std::collections::HashMap;
 use std::sync::mpsc::{self, Receiver};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 /// How dialogue voice behaves; insert before the play plugins to change the defaults.
 #[derive(Resource, Clone, Copy, Debug)]
 pub struct VoiceSettings {
+    /// Set only by the pilot's silent-voice option. Keep audio off while it is active.
+    pub fast_silent: bool,
     /// Play the sounds (`--no-voice` turns it off; line lengths stay).
     pub play: bool,
     /// Linear volume, 1 = as recorded.
@@ -109,8 +128,50 @@ pub struct VoiceSettings {
 
 impl Default for VoiceSettings {
     fn default() -> Self {
-        VoiceSettings { play: true, volume: 1.0, lengths: std::env::var("NVF_PLAY_VOICE_LENGTHS").map_or(true, |v| v != "0"), reverb: true }
+        VoiceSettings { play: true, volume: 1.0, lengths: std::env::var("NVF_PLAY_VOICE_LENGTHS").map_or(true, |v| v != "0"), reverb: true, fast_silent: false }
     }
+}
+
+/// Talk subtitles: the dialogue menu shows the response being said (module notes).
+static DIALOGUE_SUBTITLES: AtomicBool = AtomicBool::new(DIALOGUE_SUBTITLES_DEFAULT);
+/// Overheard subtitles: lines said outside the player's conversation show at the bottom of
+/// the screen (module notes).
+static GENERAL_SUBTITLES: AtomicBool = AtomicBool::new(GENERAL_SUBTITLES_DEFAULT);
+/// Talk subtitles before the INI is read: on (module notes).
+pub const DIALOGUE_SUBTITLES_DEFAULT: bool = true;
+/// Overheard subtitles before the INI is read: on (module notes) [design: owner decision 2026-12-13, #7527].
+pub const GENERAL_SUBTITLES_DEFAULT: bool = true;
+
+/// Whether talk subtitles are on (the `dialogue-subtitles` row).
+pub fn dialogue_subtitles() -> bool {
+    DIALOGUE_SUBTITLES.load(Ordering::Relaxed)
+}
+
+/// Whether overheard subtitles are on (the `general-subtitles` row).
+pub fn general_subtitles() -> bool {
+    GENERAL_SUBTITLES.load(Ordering::Relaxed)
+}
+
+/// Turn talk subtitles on or off (the settings row, `--no-dialogue-subtitles`).
+pub fn set_dialogue_subtitles(on: bool) {
+    DIALOGUE_SUBTITLES.store(on, Ordering::Relaxed);
+}
+
+/// Turn overheard subtitles on or off (the settings row, `--no-general-subtitles`).
+pub fn set_general_subtitles(on: bool) {
+    GENERAL_SUBTITLES.store(on, Ordering::Relaxed);
+}
+
+/// Whether an overheard line the player hears has its subtitle drawn: with Overheard
+/// subtitles on, or when a script forces it (`forced`: Say's ForceSubtitles or
+/// AlwaysShowActorSubtitles) [hypothesis: the flags show it whatever the switch].
+pub fn overheard_drawn(general: bool, forced: bool) -> bool {
+    general || forced
+}
+
+/// The response text the dialogue menu shows: none with Talk subtitles off.
+pub fn talk_line(text: Option<String>, dialogue: bool) -> Option<String> {
+    text.filter(|_| dialogue)
 }
 
 /// Dialogue said by an actor is heard at full volume within this many units of the
@@ -158,6 +219,26 @@ pub fn in_reach(distance: f32, through: bool, reach: Option<f32>) -> bool {
     through || distance < reach.unwrap_or(DIALOG_MAX_DISTANCE)
 }
 
+/// The least gain at which an overheard line shows its subtitle: −20 dB, reached at about
+/// 1,620 units ([`voice_gain`]) [design, issue #5335: the owner read Tomas and Jacklyn's
+/// calls for help at almost twice the distance they could hear them; a line fainter than
+/// this is lost under the world's sounds, so its text would show a line nobody hears.
+/// The owner chose −20 dB, the issue's figure, over −12 dB on 2026-12-02 (#5339): a quiet
+/// line that can still be heard keeps its text. What the original does is observer
+/// check 205].
+pub const SUBTITLE_MIN_GAIN: f32 = 0.1;
+
+/// Whether a line heard `distance` units away shows its subtitle: loud enough to be
+/// heard ([`line_gain`] at least [`SUBTITLE_MIN_GAIN`]: any distance through a talking
+/// activator), or nearer than `reach`, the player's subtitle distance, when given (the
+/// tweak's own distance wins either way).
+pub fn subtitle_in_reach(distance: f32, through: bool, reach: Option<f32>) -> bool {
+    match reach {
+        Some(r) => through || distance < r,
+        None => line_gain(distance, through) >= SUBTITLE_MIN_GAIN,
+    }
+}
+
 /// Where the listener hears a speaker: the speaker's mouth (game space) and its distance
 /// from the player's eye; `None` when the speaker is not in the player's cell space (an
 /// interior other than the player's, or inside while the player is outside) or nowhere.
@@ -187,18 +268,18 @@ pub fn speaker_place(sim: &SimState, speaker: FormId) -> Option<(Option<FormId>,
 }
 
 /// Whether the player hears a line `speaker` says outside the conversation with the
-/// player (its subtitle is shown): in the player's cell space and nearer than
-/// [`DIALOG_MAX_DISTANCE`]. Without a player (no world yet) everything is heard.
+/// player well enough for its subtitle to show: in the player's cell space and loud
+/// enough ([`subtitle_in_reach`]). Without a player (no world yet) everything is heard.
 pub fn audible(sim: &SimState, player: Option<&Player>, speaker: FormId) -> bool {
     audible_line(sim, player, speaker, false, None)
 }
 
 /// [`audible`] for a line heard from `place`, said through a talking activator or not
-/// (`through`, [`in_reach`]), with the player's subtitle distance `reach` if set.
+/// (`through`, [`subtitle_in_reach`]), with the player's subtitle distance `reach` if set.
 pub fn audible_line(sim: &SimState, player: Option<&Player>, place: FormId, through: bool, reach: Option<f32>) -> bool {
     match player {
         None => true,
-        Some(p) => hearing(sim, p, place).is_some_and(|(_, d)| in_reach(d, through, reach)),
+        Some(p) => hearing(sim, p, place).is_some_and(|(_, d)| subtitle_in_reach(d, through, reach)),
     }
 }
 
@@ -286,8 +367,14 @@ pub struct VoiceState {
     playing: HashMap<FormId, Playing>,
     /// Sounds started so far.
     pub started: u64,
-    /// Responses that started without a file.
+    /// Responses that started without a file, leaving out the silent ones ([`silent_text`]:
+    /// no words to say, so no file is expected) and those no voice has a file of
+    /// ([`VoiceBank::recorded`]); the reports' `audio` anomaly reads this.
     pub missing: u64,
+    /// Responses that started with no file in any voice (never recorded, #6810).
+    pub unrecorded: u64,
+    /// The last of those responses (the reports' `audio` anomaly names it, #6810).
+    pub last_missing: Option<MissingLine>,
     /// Responses that started out of the player's hearing (no sound, no subtitle).
     pub unheard: u64,
     /// Responses played through the voice filter ([`crate::voice_filter`]).
@@ -298,6 +385,45 @@ pub struct VoiceState {
     pub one_cry: u64,
     /// Picks the cry (seeded from the clock on first use).
     rng: Option<SplitMix>,
+}
+
+/// A response said without its file: what the path was built from and the path tried
+/// (the reports' `audio` anomaly, #6810). FormIDs are load-order ones.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MissingLine {
+    /// The reference saying it.
+    pub speaker: FormId,
+    /// The base form whose voice it speaks with.
+    pub base: Option<FormId>,
+    pub info: FormId,
+    /// Editor IDs of the line's quest and topic.
+    pub quest: Option<String>,
+    pub topic: Option<String>,
+    /// The response number (the file name's last part).
+    pub response: Option<u8>,
+    /// The voice type's Editor ID (its folder).
+    pub voice_type: Option<String>,
+    /// The first path looked for (`.ogg`); `None` when no path could be built (no voice
+    /// type, or the line's quest or topic has no Editor ID).
+    pub tried: Option<String>,
+}
+
+impl MissingLine {
+    /// Response `k` (record order) of `info` said by `speaker` with voice type `voice_type`.
+    pub fn new(index: &fnv_voice::VoiceIndex, speaker: FormId, base: Option<FormId>, info: FormId, k: usize, voice_type: Option<u32>) -> MissingLine {
+        let line = index.lines.get(&info.0);
+        let edid = |f: Option<u32>| f.and_then(|f| index.edids.get(&f)).cloned();
+        MissingLine {
+            speaker,
+            base,
+            info,
+            quest: edid(line.and_then(|l| l.quest)),
+            topic: edid(line.and_then(|l| l.topic)),
+            response: line.and_then(|l| l.responses.get(k)).map(|r| r.number),
+            voice_type: voice_type.and_then(|v| index.voice_types.get(&v)).cloned(),
+            tried: voice_type.and_then(|v| index.paths(info.0, k, v).into_iter().next()),
+        }
+    }
 }
 
 /// Marks the audio entity of a line.
@@ -332,7 +458,7 @@ fn voice_base(g: &Game, sim: &SimState, speaker: FormId) -> Option<FormId> {
 }
 
 /// Which response (index in record order) of a SayTo or Say line is being said: the
-/// responses follow one another in response-number order (`InfoDef::response_order`),
+/// responses follow one another in stored order (`InfoDef::response_order`, #6461),
 /// each for its length. A line of a conversation between actors is its first response
 /// only (`Speech::conversation`).
 pub fn speech_response(g: &Game, sim: &SimState, s: &Speech) -> usize {
@@ -355,6 +481,10 @@ struct Said {
     place: FormId,
     /// Said through a talking activator: no distance attenuation ([`line_gain`]).
     through: bool,
+    /// Heard through a talking activator's intercom EQ (issue #4486): a line said through
+    /// one, or a conversation held through one (`fnv_game::dialogue::Conversation::through`,
+    /// whose lines are placed on the actor and keep their distance).
+    intercom: bool,
     info: FormId,
     /// Index in record order.
     response: usize,
@@ -369,13 +499,19 @@ struct Said {
 }
 
 /// Every response being said: the SayTo and Say lines, and the conversation's line.
+///
+/// A co-op guest's speaker saying a line of the host's (`Speech::remote`) is heard saying
+/// that one only: a line of the guest's own by the same speaker (a hello at this player)
+/// would take turns with it, each starting the sound over. No line is remote outside
+/// co-op.
 fn said_now(g: &Game, sim: &SimState) -> Vec<Said> {
+    let hosts: Vec<FormId> = g.speech.iter().filter(|s| s.remote).map(|s| s.speaker).collect();
     let mut out: Vec<Said> =
-        g.speech.iter().map(|s| Said { speaker: s.speaker, place: s.place(), through: s.through.is_some(), info: s.info, response: speech_response(g, sim, s), remaining: s.remaining, conversation: false, two_d: s.two_d }).collect();
+        g.speech.iter().filter(|s| s.remote || !hosts.contains(&s.speaker)).map(|s| Said { speaker: s.speaker, place: s.place(), through: s.through.is_some(), intercom: s.through.is_some(), info: s.info, response: speech_response(g, sim, s), remaining: s.remaining, conversation: false, two_d: s.two_d }).collect();
     if let Some((c, line)) = g.dialogue.as_ref().and_then(|c| Some((c, c.line.as_ref()?))) {
         let order = g.data.infos.get(&line.info).map(|d| d.response_order()).unwrap_or_default();
         if let Some(&r) = order.get(line.response) {
-            out.push(Said { speaker: c.actor, place: c.actor, through: false, info: line.info, response: r, remaining: line.remaining, conversation: true, two_d: false });
+            out.push(Said { speaker: c.actor, place: c.actor, through: false, intercom: c.through.is_some(), info: line.info, response: r, remaining: line.remaining, conversation: true, two_d: false });
         }
     }
     out
@@ -435,6 +571,13 @@ pub fn cut_to_one_cry(path: &str, seconds: f64, responses: usize, conversation: 
     !conversation && responses <= 1 && seconds > cry::LONG_SECONDS && cry::is_generic_death(path)
 }
 
+/// A response with no words in it: empty, or only dots and spaces (Generic's HELLO line
+/// 0x0017AF3D is `...` [observed: FalloutNV.esm]). Such a line has no voice file by design,
+/// so its having none is not counted as missing (#2758).
+pub fn silent_text(text: &str) -> bool {
+    text.chars().all(|c| c == '.' || c == '\u{2026}' || c.is_whitespace())
+}
+
 /// A sound whose line stopped this long before the sound's end is left to finish (the
 /// line's clock and the sound's are not the same clock); earlier, it is stopped.
 pub const TAIL_SECONDS: f64 = 0.25;
@@ -488,13 +631,14 @@ fn hook(state: Res<VoiceState>, settings: Res<VoiceSettings>, mut script: ResMut
 }
 
 /// The left and right gains of a line heard from where its speaker is now (0 out of
-/// hearing).
-fn placed_gains(sim: &SimState, player: Option<&Player>, speaker: FormId, through: bool) -> [f32; 2] {
+/// hearing), for the nearer listener (split screen's player 2 too:
+/// `crate::sfx::SecondListener`).
+fn placed_gains(sim: &SimState, player: Option<&Player>, second: Option<&SecondListener>, speaker: FormId, through: bool) -> [f32; 2] {
     let Some(p) = player else { return [1.0, 1.0] };
     match hearing(sim, p, speaker) {
-        Some((at, d)) => {
-            let g = line_gain(d, through);
-            let [l, r] = pan_gains(p.eye(), p.heading, at);
+        Some((at, _)) => {
+            let g = heard_by(p.eye(), second, at, |d| line_gain(d, through));
+            let [l, r] = heard_pan(p.eye(), p.heading, second, at);
             [l * g, r * g]
         }
         None => [0.0, 0.0],
@@ -513,12 +657,12 @@ fn play(
     paused: Res<crate::pause::Paused>,
     // Not a line fading out after it was stopped (audio_out).
     sinks: Query<&AudioSink, (With<VoiceSound>, Without<Retiring>)>,
-    mut effects: MessageWriter<PlaySound>,
+    (mut effects, mut by_actors): (MessageWriter<PlaySound>, MessageWriter<ActorSound>),
     (sfx, sfx_settings): (Option<Res<crate::sfx::Sfx>>, Option<Res<crate::sfx::SfxSettings>>),
     mut cut_sounds: Option<ResMut<Assets<Panned<PcmSound>>>>,
-    mut cover: Option<ResMut<crate::sound_cover::SoundCover>>,
+    (mut cover, second, mut occlusion, mut pipeline): (Option<ResMut<crate::sound_cover::SoundCover>>, Option<Res<SecondListener>>, Option<ResMut<crate::occlusion::Occlusion>>, Option<ResMut<crate::audio_decide::AudioPipeline>>),
 ) {
-    let player = player.as_deref();
+    let (player, second) = (player.as_deref(), second.as_deref());
     let st = &mut *state;
     let (Some(bank), Some(rt)) = (st.bank.clone(), script.rt.as_ref()) else { return };
     let g = &rt.game;
@@ -543,7 +687,14 @@ fn play(
     let cover_now = std::time::Instant::now();
     for (speaker, p) in st.playing.iter() {
         if let Some(pan) = &p.pan {
-            pan.set(placed_gains(&sim, player, p.place, p.through));
+            pan.set(placed_gains(&sim, player, second, p.place, p.through));
+            // Muffled by what stands between (crate::occlusion); not a line said through a
+            // talking activator, heard from its speaker.
+            if let (Some(o), Some(pl), false) = (occlusion.as_deref_mut(), player, p.through) {
+                if let (Some(entity), Some((at, _))) = (p.entity, hearing(&sim, pl, p.place)) {
+                    o.track(entity, pan, at);
+                }
+            }
             // Heard at the listener while it plays, by the voice's fall-off
             // (`crate::sound_cover`); a held line makes no sound.
             let heard = player.filter(|_| p.entity.is_some() && !p.held && now < p.ends_at && *speaker != FormId::PLAYER_REF).and_then(|pl| hearing(&sim, pl, p.place));
@@ -556,7 +707,10 @@ fn play(
     // moves on by the time held, and both go on together.
     for (speaker, p) in st.playing.iter_mut() {
         // The companion wheel's reply goes on behind it (`fnv_game::companion_wheel`).
-        let hold = if g.line_goes_on_in_menu(*speaker) { paused.0 } else { line_held(p.conversation, paused.0, g.in_menu(), g.menu.is_some()) };
+        // A co-op game where another player is in play: the scripts tick under this player's
+        // menu (`script.rs`), so the lines go on with them.
+        let pause = paused.0 && !g.world_runs_in_menu;
+        let hold = if g.line_goes_on_in_menu(*speaker) { pause } else { line_held(p.conversation, pause, g.time_held(), g.menu.is_some()) };
         if hold {
             p.ends_at += time.delta_secs_f64();
             p.held_secs += time.delta_secs_f64();
@@ -613,7 +767,8 @@ fn play(
         let file = own.or_else(|| fixed.and_then(|f| bank.file(s.info.0, k, f.0)));
         // A line outside the conversation is heard from where it is said, or not at all;
         // a 2D one (Say's is2D) as the conversation's.
-        let heard = if s.conversation || s.two_d { None } else { Some(player.and_then(|p| hearing(&sim, p, s.place))) };
+        // How far: from the nearer listener (`crate::sfx::heard_distance`).
+        let heard = if s.conversation || s.two_d { None } else { Some(player.and_then(|p| hearing(&sim, p, s.place).map(|(at, _)| (at, heard_distance(p.eye(), second, at))))) };
         let out_of_hearing = match heard {
             Some(Some((_, d))) if !in_reach(d, s.through, None) => Some(format!("{d:.0} units away")),
             Some(None) if player.is_some() => {
@@ -622,7 +777,7 @@ fn play(
             }
             _ => None,
         };
-        let pan = heard.map(|_| Pan::new(placed_gains(&sim, player, s.place, s.through)));
+        let pan = heard.map(|_| Pan::new(placed_gains(&sim, player, second, s.place, s.through)));
         // A response with a sound of its own plays it instead of the voice (creatures'
         // and robots' combat lines; docs/spec-notes/combat-dialogue.md §3).
         let own_sound = g.data.infos.get(&s.info).and_then(|d| d.responses.get(k)).and_then(|r| r.sound);
@@ -632,7 +787,16 @@ fn play(
                 _ => None,
             };
             if settings.play && out_of_hearing.is_none() {
-                effects.write(PlaySound { sound, at });
+                // Where it is said it goes by its distances, as another actor's sounds do
+                // (audio.md §15.6): 105 lines name a 2D song.
+                match at {
+                    Some(at) => {
+                        by_actors.write(ActorSound { sound, at });
+                    }
+                    None => {
+                        effects.write(PlaySound { sound, at: None });
+                    }
+                }
             }
             st.started += 1;
             st.unheard += u64::from(out_of_hearing.is_some());
@@ -672,17 +836,56 @@ fn play(
                 // Said through a helmet or a speaker: the voice filter (crate::voice_filter).
                 // The player's tweak leaves voices unfiltered [design: docs/design/tweaks.md].
                 let filtered = !g.tweaks.no_voice_filter && crate::voice_filter::speaker_filtered(&sim, s.speaker);
-                // Said at a place: into the listener's room, cut at the line's end.
-                let room = sfx.as_ref().and_then(|x| x.room_reverb);
+                // Said through an intercom: its mild EQ (crate::voice_filter, #4486).
+                let intercom = !filtered && s.intercom;
+                // Said at a place: into the listener's room, cut at the line's end (unified audio_decide::decide).
+                let room = sfx.as_ref().and_then(|x| x.room_reverb.clone());
+                let wet_scale = sfx.as_ref().map_or(1.0, |x| x.room_reverb_wet_scale);
                 let reverb_on = sfx_settings.as_ref().is_some_and(|x| x.reverb);
-                let reverb = crate::reverb::for_voice(room, reverb_on, settings.reverb, pan.is_some() && out_of_hearing.is_none());
-                let entity = match (settings.play, cry.as_ref(), cut_sounds.as_mut()) {
+                let sound_id = crate::audio_decide::next_sound_id();
+                let voice_pos = heard.flatten().map(|(at, _)| at);
+                let voice_dist_gain = heard.flatten().map_or(1.0, |(_, d)| line_gain(d, s.through));
+                let info = crate::audio_decide::SoundInfo {
+                    id: sound_id,
+                    form: Some(s.info),
+                    path: path.clone(),
+                    category: "voice".to_string(),
+                    source: Some(s.speaker),
+                    position: voice_pos,
+                    looping: false,
+                    reverb_control: 15,
+                    min_distance: 0.0,
+                    max_distance: 2000.0,
+                    distance_gain: voice_dist_gain,
+                };
+                let rules = pipeline.as_deref().map(|p| &p.category_rules);
+                let params = crate::audio_decide::decide(
+                    &info,
+                    &crate::audio_decide::DecideCtx {
+                        room_preset: room,
+                        room_wet_scale: wet_scale,
+                        reverb_enabled: reverb_on,
+                        voice_reverb_enabled: settings.reverb,
+                        occlusion_muffle: 0.0,
+                        is_voice: true,
+                        is_placed: pan.is_some() && out_of_hearing.is_none(),
+                        skip_reverb: false,
+                        initial_decision: None,
+                        category_rules: rules,
+                    },
+                );
+                let reverb = params.reverb.clone();
+                let needs_voice_ctrl = pipeline.as_deref().is_some_and(|p| p.audio_mods_active)
+                    || params.level_db != 0.0
+                    || params.muffle > 0.0
+                    || params.lowpass_hz.is_some();
+                let (entity, tracked_pan) = match (settings.play, cry.as_ref(), cut_sounds.as_mut()) {
                     // One cry: its samples, at the speaker's place (or whole at both ears).
                     (true, Some((pcm, ..)), Some(cut_sounds)) => {
                         let playback = PlaybackSettings::DESPAWN.with_volume(Volume::Linear(settings.volume.max(0.0)));
                         let pan = pan.clone().unwrap_or_else(|| Pan::new([1.0, 1.0]));
-                        let handle = cut_sounds.add(Panned { voice_filter: filtered, reverb, ..Panned::new(pcm.clone(), pan) });
-                        Some(commands.spawn((AudioPlayer::<Panned<PcmSound>>(handle), playback, VoiceSound, SoundCategory::Voice)).id())
+                        let handle = cut_sounds.add(Panned { voice_filter: filtered, intercom_eq: intercom, reverb: reverb.clone(), ..Panned::new(pcm.clone(), pan.clone()) });
+                        (Some(commands.spawn((AudioPlayer::<Panned<PcmSound>>(handle), playback, VoiceSound, SoundCategory::Voice, crate::audio_decide::SoundEntityId(sound_id))).id()), Some(pan))
                     }
                     _ => match (settings.play, sounds.as_mut(), bank.read(path).and_then(|b| crate::sfx::checked(path, b))) {
                         (true, Some(assets), Some(bytes)) => {
@@ -690,24 +893,32 @@ fn play(
                             let volume = Volume::Linear(settings.volume.max(0.0));
                             let playback = PlaybackSettings::DESPAWN.with_volume(volume);
                             // The conversation's line, filtered, at both ears whole.
-                            let pan = pan.clone().or_else(|| filtered.then(|| Pan::new([1.0, 1.0])));
+                            let pan = pan.clone().or_else(|| (filtered || intercom || needs_voice_ctrl).then(|| Pan::new([1.0, 1.0])));
                             match (&pan, panned.as_mut()) {
                                 (Some(pan), Some(panned)) => {
-                                    let handle = panned.add(Panned { voice_filter: filtered, reverb, ..Panned::new(source, pan.clone()) });
-                                    Some(commands.spawn((AudioPlayer::<Panned<AudioSource>>(handle), playback, VoiceSound, SoundCategory::Voice)).id())
+                                    let handle = panned.add(Panned { voice_filter: filtered, intercom_eq: intercom, reverb: reverb.clone(), ..Panned::new(source, pan.clone()) });
+                                    (Some(commands.spawn((AudioPlayer::<Panned<AudioSource>>(handle), playback, VoiceSound, SoundCategory::Voice, crate::audio_decide::SoundEntityId(sound_id))).id()), Some(pan.clone()))
                                 }
-                                _ => Some(commands.spawn((AudioPlayer::new(assets.add(source)), playback, VoiceSound, SoundCategory::Voice)).id()),
+                                _ => (Some(commands.spawn((AudioPlayer::new(assets.add(source)), playback, VoiceSound, SoundCategory::Voice, crate::audio_decide::SoundEntityId(sound_id))).id()), None),
                             }
                         }
-                        _ => None,
+                        _ => (None, None),
                     },
                 };
+                if let (Some(e), Some(pipe), Some(ctrl)) = (entity, pipeline.as_deref_mut(), tracked_pan) {
+                    pipe.register_started(e, info, ctrl, &params, true);
+                }
+                // Split screen's player 2 always hears its own conversation
+                // (`crate::audio_out::SplitSound`).
+                if let Some(e) = entity.filter(|_| s.conversation) {
+                    commands.entity(e).insert(crate::audio_out::OwnConversation);
+                }
                 st.started += 1;
                 st.filtered += u64::from(filtered && entity.is_some());
                 let reverb = reverb.filter(|_| entity.is_some());
                 st.reverbed += u64::from(reverb.is_some());
                 let place = match heard {
-                    Some(Some((_, d))) => format!(" at {d:.0} units, gain {:.2}", voice_gain(d)),
+                    Some(Some((_, d))) => format!(" at {d:.0} units, gain {:.2}", line_gain(d, s.through)),
                     _ => String::new(),
                 };
                 let silent = match (&out_of_hearing, entity) {
@@ -715,7 +926,13 @@ fn play(
                     (None, None) => " [silent: voice playback is off]".to_string(),
                     (None, Some(_)) => String::new(),
                 };
-                let filter = if filtered { " through the voice filter" } else { "" };
+                let filter = if filtered {
+                    " through the voice filter"
+                } else if intercom {
+                    " through the intercom EQ"
+                } else {
+                    ""
+                };
                 info!("voice: playing {path} ({seconds:.2} s) {who} line {} response {number}{place}{filter}{silent}", g.data.name(s.info));
                 if let Some(r) = reverb {
                     info!("voice: {who} line {} response {number} in the room's reverb: {} (send {:.2}, cut at its end)", g.data.name(s.info), r.preset.name, r.send);
@@ -723,15 +940,31 @@ fn play(
                 (entity, seconds)
             }
             None => {
-                st.missing += 1;
+                let text = g.data.infos.get(&s.info).and_then(|d| d.responses.get(k)).map_or("", |r| r.text.as_str());
                 if let Some(why) = &out_of_hearing {
                     info!("voice: {who} line {} response {number} is out of hearing ({why}): no subtitle", g.data.name(s.info));
                 }
-                let voice = own_voice.map(|v| v.0).or_else(|| base.and_then(|b| bank.index.voice_of(b.0))).and_then(|v| bank.index.voice_types.get(&v));
-                info!("voice: no file for {who} line {} response {number} (voice type {})", g.data.name(s.info), voice.map_or("none", |v| v.as_str()));
+                let vt = own_voice.map(|v| v.0).or_else(|| base.and_then(|b| bank.index.voice_of(b.0)));
+                let line = MissingLine::new(&bank.index, s.speaker, base, s.info, k, vt);
+                if !bank.recorded(s.info.0, k) {
+                    // No voice has a file of it: never recorded, nothing to find (#6810).
+                    st.unrecorded += 1;
+                    info!("voice: {who} line {} response {number} has no recording in any voice (said silent, for its text's length)", g.data.name(s.info));
+                } else {
+                    info!("voice: no file for {who} line {} response {number} (voice type {}; tried {})", g.data.name(s.info), line.voice_type.as_deref().unwrap_or("none"), line.tried.as_deref().unwrap_or("no path"));
+                    if !silent_text(text) {
+                        st.missing += 1;
+                        st.last_missing = Some(line);
+                    }
+                }
                 (None, fitted)
             }
         };
+        if let (Some(e), Some(pan), Some(Some((at, _))), Some(o), false) =
+            (entity, &pan, heard, occlusion.as_deref_mut(), s.through)
+        {
+            o.track(e, pan, at);
+        }
         st.unheard += u64::from(out_of_hearing.is_some());
         st.playing.insert(
             s.speaker,
@@ -765,7 +998,36 @@ impl Plugin for VoicePlugin {
                 note: "On: lines are spoken. Off: they are silent from the next line on, and still last as long as their sound.",
                 switches: "--no-voice",
                 get: |w| w.resource::<VoiceSettings>().play,
-                set: |w, on| w.resource_mut::<VoiceSettings>().play = on,
+                set: |w, on| {
+                    let mut settings = w.resource_mut::<VoiceSettings>();
+                    settings.play = on && !settings.fast_silent;
+                },
+                slider: None,
+            },
+        );
+        crate::settings::add_setting(
+            app,
+            crate::settings::Setting {
+                key: "dialogue-subtitles",
+                group: crate::pause::GROUP_MENUS,
+                label: "Talk subtitles",
+                note: "On: in a conversation the dialogue box shows what is said to you. Off: the line is only heard; your choices still show.",
+                switches: "--no-dialogue-subtitles",
+                get: |_| dialogue_subtitles(),
+                set: |_, on| set_dialogue_subtitles(on),
+                slider: None,
+            },
+        );
+        crate::settings::add_setting(
+            app,
+            crate::settings::Setting {
+                key: "general-subtitles",
+                group: crate::pause::GROUP_MENUS,
+                label: "Overheard subtitles",
+                note: "On: lines said near you outside your conversation show at the bottom of the screen. Off: they are only heard.",
+                switches: "--no-general-subtitles",
+                get: |_| general_subtitles(),
+                set: |_, on| set_general_subtitles(on),
                 slider: None,
             },
         );
@@ -776,8 +1038,8 @@ impl Plugin for VoicePlugin {
 fn report(mut exit: MessageReader<AppExit>, state: Res<VoiceState>) {
     if exit.read().next().is_some() {
         info!(
-            "voice summary: {} responses started with a file, {} without one, {} started out of the player's hearing (silent, no subtitle while out of it), {} through the voice filter, {} through the room's reverb, {} long generic death files cut to one cry",
-            state.started, state.missing, state.unheard, state.filtered, state.reverbed, state.one_cry
+            "voice summary: {} responses started with a file, {} without one, {} started out of the player's hearing (silent, no subtitle while out of it), {} through the voice filter, {} through the room's reverb, {} long generic death files cut to one cry, {} with no recording in any voice",
+            state.started, state.missing, state.unheard, state.filtered, state.reverbed, state.one_cry, state.unrecorded
         );
     }
 }
@@ -785,6 +1047,15 @@ fn report(mut exit: MessageReader<AppExit>, state: Res<VoiceState>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lines_with_no_words_are_silent() {
+        assert!(silent_text("..."));
+        assert!(silent_text(""));
+        assert!(silent_text(" \u{2026} "));
+        assert!(!silent_text("Hello."));
+        assert!(!silent_text("...Hello?"), "words after the dots are said");
+    }
 
     #[test]
     fn only_long_generic_death_lines_are_cut_to_one_cry() {
@@ -822,6 +1093,47 @@ mod tests {
         }
         assert!(in_reach(1999.0, false, None) && !in_reach(DIALOG_MAX_DISTANCE, false, None));
         assert!(!in_reach(600.0, false, Some(500.0)) && in_reach(400.0, false, Some(500.0)));
+    }
+
+    /// An overheard line's subtitle shows only while its voice can be heard (#5335): not
+    /// out to the 2,000 units where the voice falls silent, but while its gain is at least
+    /// [`SUBTITLE_MIN_GAIN`]; through a talking activator at any distance; the player's
+    /// subtitle distance, when set, wins.
+    #[test]
+    fn a_subtitle_shows_only_while_its_line_is_heard() {
+        assert!(subtitle_in_reach(0.0, false, None) && subtitle_in_reach(1596.0, false, None));
+        assert!(!subtitle_in_reach(1700.0, false, None) && !subtitle_in_reach(1900.0, false, None));
+        assert!(in_reach(1900.0, false, None), "the sound still plays, faintly");
+        // The edge is where the gain crosses the floor.
+        let edge = (1200..2000).find(|&d| voice_gain(d as f32) < SUBTITLE_MIN_GAIN).unwrap();
+        assert!((1600..1650).contains(&edge), "{edge}");
+        for d in [0.0, 1500.0, 5000.0] {
+            assert!(subtitle_in_reach(d, true, None), "{d}");
+        }
+        assert!(subtitle_in_reach(1900.0, false, Some(2500.0)) && !subtitle_in_reach(600.0, false, Some(500.0)));
+    }
+
+    /// The two subtitle switches (#7519): an overheard line's subtitle is drawn with
+    /// Overheard subtitles on or when a script forces it; the dialogue menu's response
+    /// text only with Talk subtitles on.
+    #[test]
+    fn each_kind_of_subtitle_follows_its_switch() {
+        assert!(overheard_drawn(true, false) && overheard_drawn(true, true));
+        assert!(!overheard_drawn(false, false), "off: an overheard line is only heard");
+        assert!(overheard_drawn(false, true), "a forced subtitle shows with the switch off");
+        assert_eq!(talk_line(Some("Hello.".into()), true).as_deref(), Some("Hello."));
+        assert_eq!(talk_line(Some("Hello.".into()), false), None);
+        assert_eq!(talk_line(None, true), None);
+    }
+
+    /// The defaults: talk subtitles and overheard subtitles both on (#7519; overheard on by
+    /// the owner's decision of 2026-12-13, #7527). The constants, not the process's
+    /// switches, which another test may have set.
+    #[test]
+    #[allow(clippy::assertions_on_constants)]
+    fn talk_and_overheard_subtitles_start_on() {
+        assert!(DIALOGUE_SUBTITLES_DEFAULT);
+        assert!(GENERAL_SUBTITLES_DEFAULT);
     }
 
     #[test]
@@ -883,5 +1195,341 @@ mod tests {
         assert_eq!(step(Some((line, 0, 3.0, (first, true))), line, 0, 3.0, (second, true)), Step::Start(0));
         assert_eq!(step(Some((line, 1, 1.0, (first, true))), line, 1, 1.0, (second, true)), Step::Start(1));
         assert_eq!(step(Some((line, 0, 3.0, (actor, false))), line, 0, 3.0, (actor, true)), Step::Start(0));
+    }
+
+    #[test]
+    fn a_missing_line_names_what_its_path_is_built_from() {
+        let mut ix = fnv_voice::VoiceIndex { plugins: vec!["FalloutNV.esm".into()], ..Default::default() };
+        ix.lines.insert(0x0006_789A, fnv_voice::Line { quest: Some(1), topic: Some(2), speaker: None, responses: vec![fnv_voice::Response { number: 3, ..Default::default() }] });
+        ix.edids.insert(1, "VMS16".into());
+        ix.edids.insert(2, "GREETING".into());
+        ix.voice_types.insert(7, "MaleAdult01Default".into());
+        let l = MissingLine::new(&ix, FormId(0x10), Some(FormId(0x20)), FormId(0x0006_789A), 0, Some(7));
+        assert_eq!((l.quest.as_deref(), l.topic.as_deref(), l.response), (Some("VMS16"), Some("GREETING"), Some(3)));
+        assert_eq!(l.voice_type.as_deref(), Some("MaleAdult01Default"));
+        assert_eq!(l.tried.as_deref(), Some(r"sound\voice\falloutnv.esm\maleadult01default\vms16_greeting_0006789a_3.ogg"));
+        // No voice type: nothing to try.
+        let l = MissingLine::new(&ix, FormId(0x10), None, FormId(0x0006_789A), 0, None);
+        assert_eq!((l.voice_type, l.tried), (None, None));
+    }
+
+    fn run_voice_play_distance_case(
+        distance: f32,
+        through: bool,
+        with_audio_mod: bool,
+    ) -> (f32, [f32; 2], f32, u64, u64) {
+        use crate::audio_decide::AudioPipeline;
+        use crate::codemod_audio_live::{AudioLiveBridge, CodemodAudioLivePlugin};
+        use crate::codemods::{m3b_tests, Session};
+        use crate::music::LayeredMusic;
+        use crate::radio::RadioSound;
+        use fnv_game::game::{LineLook, Speech};
+        use fnv_install::EngineHome;
+        use fnv_sim::forms::{ActorBase, BaseData, BaseForm};
+        use std::sync::Arc;
+
+        const CELL: FormId = FormId(0x100);
+        const SPEAKER_BASE: u32 = 0x300;
+        const SPEAKER_REF: u32 = 0x200;
+        const ACTIVATOR_BASE: u32 = 0x301;
+        const ACTIVATOR_REF: u32 = 0x201;
+        const TOPIC: FormId = FormId(0x400);
+        const QUEST: u32 = 0x401;
+        const VTYP: u32 = 0x402;
+        const INFO: u32 = 0x0001_0001;
+
+        let temp = tempfile::tempdir().unwrap();
+        let data_dir = temp.path().join("data");
+        let voice_dir = data_dir
+            .join("sound")
+            .join("voice")
+            .join("falloutnv.esm")
+            .join("maleadult01default");
+        std::fs::create_dir_all(&voice_dir).unwrap();
+
+        let pcm = vec![0u8; 4410];
+        let mut wav = Vec::with_capacity(44 + pcm.len());
+        wav.extend(b"RIFF");
+        wav.extend(((36 + pcm.len()) as u32).to_le_bytes());
+        wav.extend(b"WAVEfmt ");
+        wav.extend(16u32.to_le_bytes());
+        wav.extend(1u16.to_le_bytes());
+        wav.extend(1u16.to_le_bytes());
+        wav.extend(22050u32.to_le_bytes());
+        wav.extend(44100u32.to_le_bytes());
+        wav.extend(2u16.to_le_bytes());
+        wav.extend(16u16.to_le_bytes());
+        wav.extend(b"data");
+        wav.extend((pcm.len() as u32).to_le_bytes());
+        wav.extend(pcm);
+        std::fs::write(voice_dir.join("testq_testt_00010001_1.wav"), wav).unwrap();
+
+        let vfs = Arc::new(fnv_vfs::Vfs::open(&data_dir, &[]).unwrap());
+        let mut ix = fnv_voice::VoiceIndex {
+            plugins: vec!["FalloutNV.esm".into()],
+            ..Default::default()
+        };
+        ix.lines.insert(
+            INFO,
+            fnv_voice::Line {
+                quest: Some(QUEST),
+                topic: Some(TOPIC.0),
+                speaker: None,
+                responses: vec![fnv_voice::Response {
+                    number: 1,
+                    ..Default::default()
+                }],
+            },
+        );
+        ix.edids.insert(QUEST, "TestQ".into());
+        ix.edids.insert(TOPIC.0, "TestT".into());
+        ix.voice_types.insert(VTYP, "MaleAdult01Default".into());
+        ix.speakers.insert(SPEAKER_BASE, VTYP);
+        let bank = Arc::new(VoiceBank::new(ix, vfs));
+
+        let bases = vec![
+            BaseForm {
+                id: FormId(SPEAKER_BASE),
+                sig: *b"NPC_",
+                edid: Some("Speaker".into()),
+                name: None,
+                script: None,
+                prompt: None,
+                voice_filter: false,
+                data: BaseData::Actor(ActorBase {
+                    entries: Vec::new(),
+                    attributes: None,
+                }),
+            },
+            BaseForm {
+                id: FormId(ACTIVATOR_BASE),
+                sig: *b"TACT",
+                edid: Some("Intercom".into()),
+                name: None,
+                script: None,
+                prompt: None,
+                voice_filter: false,
+                data: BaseData::Activator,
+            },
+        ];
+        let mut player_ref = crate::sim::test_world::placed(FormId::PLAYER_REF.0, FormId::PLAYER_BASE.0);
+        player_ref.cell = Some(CELL);
+        player_ref.pos = [0.0, 0.0, 0.0];
+
+        let mut speaker_ref = crate::sim::test_world::placed(SPEAKER_REF, SPEAKER_BASE);
+        speaker_ref.cell = Some(CELL);
+        speaker_ref.pos = if through {
+            [0.0, 0.0, 0.0]
+        } else {
+            [0.0, distance, 0.0]
+        };
+
+        let mut activator_ref = crate::sim::test_world::placed(ACTIVATOR_REF, ACTIVATOR_BASE);
+        activator_ref.cell = Some(CELL);
+        activator_ref.pos = [0.0, distance, 0.0];
+
+        let mut sim = crate::sim::test_world::sim(bases, vec![player_ref, speaker_ref, activator_ref]);
+        sim.world.get(FormId::PLAYER_REF).unwrap();
+        sim.world.get(FormId(SPEAKER_REF)).unwrap();
+        sim.world.get(FormId(ACTIVATOR_REF)).unwrap();
+        let player = Player {
+            heading: 0.0,
+            pitch: 0.0,
+            eye_height: MOUTH_HEIGHT,
+            feet: [0.0, 0.0, 0.0],
+            body_eye: None,
+            body_view: None,
+            placed: None,
+        };
+
+        let mut script = ScriptState::over_no_plugins();
+        let bridge = AudioLiveBridge::new();
+        if with_audio_mod {
+            let home_dir = temp.path().join("home");
+            std::fs::create_dir_all(&home_dir).unwrap();
+            let home = EngineHome::new(&home_dir);
+            let mod_dir = home.root.join("codemods").join("voice-gain-probe");
+            std::fs::create_dir_all(&mod_dir).unwrap();
+            std::fs::write(
+                mod_dir.join("codemod.toml"),
+                r#"
+id = "voice-gain-probe"
+name = "Voice gain probe"
+version = "0.1.0"
+api = "0.3.1"
+runtime = "luau"
+scripts = ["main.luau"]
+authors = ["Test"]
+license = "MIT"
+description = "Voice metadata probe"
+permissions = ["audio.control"]
+function-prefix = "VoiceProbe_"
+"#,
+            )
+            .unwrap();
+            std::fs::write(
+                mod_dir.join("main.luau"),
+                r#"
+function on_init()
+    audio_live.register_sound_hook({ "voice" })
+end
+function on_sounds_start(items)
+    local out = {}
+    for i, item in ipairs(items) do
+        local d = item.built_in
+        d.level_db = item.info.distance_gain * -10.0
+        out[i] = d
+    end
+    return out
+end
+"#,
+            )
+            .unwrap();
+            let mut launch = m3b_tests::discover(&home);
+            launch
+                .set_enabled("voice-gain-probe", Some("audio.control"))
+                .unwrap();
+            launch.set_audio_live_bridge(bridge.clone());
+            let rt = script.rt.as_mut().unwrap();
+            rt.codemods = Session::start(Some(&launch), Default::default(), &mut rt.game);
+            // These tests check what the mod's hook does, not its time: every parallel test
+            // advances the one codemod engine's epoch, so a busy runner ran the hook past its
+            // wall-clock limit (`AUDIO_EPOCHS`) and the sound came out unchanged (#8394). The
+            // limit has its own tests in fnv-codemod.
+            if let Some(host) = rt.codemods.as_deref().and_then(|s| s.host.clone()) {
+                host.lock().unwrap().lift_audio_time_limit();
+            }
+        }
+
+        let speech = Speech {
+            speaker: FormId(SPEAKER_REF),
+            target: None,
+            topic: TOPIC,
+            info: FormId(INFO),
+            remaining: 1.0,
+            say_to: false,
+            greeting: false,
+            farewell: false,
+            conversation: None,
+            earlier_topics: Vec::new(),
+            hello: false,
+            look: LineLook::Both,
+            response: 0,
+            force_subtitles: false,
+            two_d: false,
+            end_ran: false,
+            remote: false,
+            leads_on: false,
+            through: through.then_some(FormId(ACTIVATOR_REF)),
+        };
+
+        let mut app = App::new();
+        app.add_plugins((
+            MinimalPlugins,
+            bevy::asset::AssetPlugin::default(),
+            VoicePlugin,
+            CodemodAudioLivePlugin,
+        ))
+        .insert_resource(script)
+        .insert_resource(bridge)
+        .insert_resource(sim)
+        .insert_resource(player)
+        .insert_resource(crate::pause::Paused(false))
+        .init_resource::<bevy::audio::GlobalVolume>()
+        .init_resource::<crate::audio_out::SoundSpeed>()
+        .init_resource::<crate::audio_out::SoundStops>()
+        .init_resource::<AudioPipeline>()
+        .init_resource::<Assets<AudioSource>>()
+        .init_resource::<Assets<PcmSound>>()
+        .init_resource::<Assets<Panned<LayeredMusic>>>()
+        .init_resource::<Assets<Panned<RadioSound>>>()
+        .add_message::<PlaySound>()
+        .add_message::<ActorSound>()
+        .insert_resource(VoiceState {
+            bank: Some(bank),
+            ..Default::default()
+        });
+
+        app.update();
+        app.world_mut()
+            .resource_mut::<ScriptState>()
+            .rt
+            .as_mut()
+            .unwrap()
+            .game
+            .speech
+            .push(speech);
+        app.update();
+
+        let snap = app.world().resource::<AudioPipeline>().snapshot_active_sounds();
+        assert_eq!(snap.len(), 1, "expected one started voice sound");
+        let reported_gain = snap[0].distance_gain;
+
+        let panned = app.world().resource::<Assets<Panned<AudioSource>>>();
+        let (_, asset) = panned.iter().next().expect("expected spawned panned voice asset");
+        let pan_gains = asset.pan.get();
+        let mod_db = asset.pan.gain_db_eased().0;
+
+        let vs = app.world().resource::<VoiceState>();
+        (reported_gain, pan_gains, mod_db, vs.started, vs.unheard)
+    }
+
+    #[test]
+    fn talking_activator_say_at_5000_units_reports_full_distance_gain_to_audio_mod() {
+        let (reported_gain, pan_gains, mod_db, started, unheard) =
+            run_voice_play_distance_case(5000.0, true, true);
+        assert_eq!(started, 1);
+        assert_eq!(unheard, 0);
+        assert_eq!(reported_gain, 1.0);
+        assert_eq!(mod_db, -10.0, "audio mod must receive distance_gain == 1.0");
+        assert!((pan_gains[0] - 1.0).abs() < 1e-5 && (pan_gains[1] - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn ordinary_3d_say_at_5000_units_still_attenuates_to_zero() {
+        let (reported_gain, pan_gains, mod_db, started, unheard) =
+            run_voice_play_distance_case(5000.0, false, true);
+        assert_eq!(started, 1);
+        assert_eq!(unheard, 1);
+        assert_eq!(reported_gain, 0.0);
+        assert_eq!(mod_db, 0.0, "audio mod must receive distance_gain == 0.0");
+        assert_eq!(pan_gains, [0.0, 0.0]);
+    }
+
+    #[test]
+    fn nearby_3d_say_controls_keep_expected_distance_gain() {
+        let (near_gain, near_pan, near_db, _, near_unheard) =
+            run_voice_play_distance_case(300.0, false, true);
+        assert_eq!(near_unheard, 0);
+        assert_eq!(near_gain, 1.0);
+        assert_eq!(near_db, -10.0);
+        assert!((near_pan[0] - 1.0).abs() < 1e-5 && (near_pan[1] - 1.0).abs() < 1e-5);
+
+        let expected_mid = voice_gain(1300.0);
+        let (mid_gain, mid_pan, mid_db, _, mid_unheard) =
+            run_voice_play_distance_case(1300.0, false, true);
+        assert_eq!(mid_unheard, 0);
+        assert!((mid_gain - expected_mid).abs() < 1e-6);
+        assert!((mid_db - expected_mid * -10.0).abs() < 1e-4);
+        assert!((mid_pan[0] - expected_mid).abs() < 1e-5 && (mid_pan[1] - expected_mid).abs() < 1e-5);
+    }
+
+    #[test]
+    fn default_playback_without_audio_mods_is_unchanged() {
+        let (through_gain, through_pan, through_db, through_started, through_unheard) =
+            run_voice_play_distance_case(5000.0, true, false);
+        assert_eq!(through_started, 1);
+        assert_eq!(through_unheard, 0);
+        assert_eq!(through_gain, 1.0);
+        assert_eq!(through_db, 0.0);
+        assert!((through_pan[0] - 1.0).abs() < 1e-5 && (through_pan[1] - 1.0).abs() < 1e-5);
+
+        let (plain_gain, plain_pan, plain_db, plain_started, plain_unheard) =
+            run_voice_play_distance_case(5000.0, false, false);
+        assert_eq!(plain_started, 1);
+        assert_eq!(plain_unheard, 1);
+        assert_eq!(plain_gain, 0.0);
+        assert_eq!(plain_db, 0.0);
+        assert_eq!(plain_pan, [0.0, 0.0]);
     }
 }

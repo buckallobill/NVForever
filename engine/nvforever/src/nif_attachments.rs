@@ -1,6 +1,6 @@
 //! Per-reference AttachModel producer. See docs/spec-notes/nif-attachments.md.
 use crate::nif_mirror::{
-    bound_entity, concrete_view, find, rig_names, root_of, NodeQuery, Rigs, Visuals,
+    bound_entity, concrete_view, find, rig_names, NodeQuery, Rigs, Visuals,
 };
 use bevy::camera::visibility::RenderLayers;
 use bevy::prelude::*;
@@ -21,6 +21,7 @@ pub(crate) const ANCESTOR_LIMIT: usize = 256;
 pub(crate) struct AttachedNode {
     pub source: ModelObject,
     pub material: Option<[f32; 9]>,
+    pub emitter_owner: Option<Entity>,
 }
 #[derive(Component)]
 pub(crate) struct Member(u64);
@@ -127,12 +128,14 @@ fn intact(
 
 // Compute teardown to a fixed point before publication: a second owned instance
 // attached below a retiring one must not survive as an orphan for one frame.
+#[allow(clippy::too_many_arguments)]
 fn retire_instances(
     state: &mut State,
     retiring: &mut Vec<Instance>,
     owned: &Owned,
     rigs: &Rigs,
     visuals: &Visuals,
+    visual_cache: Option<&crate::nif_mirror::VisualRootCache>,
     nodes: &NodeQuery,
     parents: &Query<&ChildOf>,
 ) {
@@ -141,7 +144,13 @@ fn retire_instances(
             .instances
             .iter()
             .filter_map(|(key, instance)| {
-                let alive = root_of(key.reference, key.view, rigs, visuals) == Some(instance.root)
+                let alive = crate::nif_mirror::root_of_cached(
+                    key.reference,
+                    key.view,
+                    rigs,
+                    visuals,
+                    visual_cache,
+                ) == Some(instance.root)
                     && nodes.get(instance.root).is_ok()
                     && nodes.get(instance.parent).is_ok()
                     && intact(instance.root, instance.parent, parents, &state.removed)
@@ -302,6 +311,7 @@ pub(crate) fn spawn_model(
         }
         entities
     };
+    let emitter_owner = model.particles.then(|| entities.first().copied()).flatten();
     for (object, &entity) in model.objects.iter().zip(&entities) {
         commands.entity(entity).insert((
             Name::new(format!("{}{suffix}", object.name.as_deref().unwrap_or(""))),
@@ -309,6 +319,7 @@ pub(crate) fn spawn_model(
             AttachedNode {
                 source: object.clone(),
                 material: object.material,
+                emitter_owner,
             },
             layer.clone(),
         ));
@@ -329,6 +340,7 @@ pub(crate) fn produce(
     models: Option<ModelCtx>,
     rigs: Rigs,
     visuals: Visuals,
+    visual_cache: Option<Res<crate::nif_mirror::VisualRootCache>>,
     nodes: NodeQuery,
     parents: Query<&ChildOf>,
     layers: Query<&RenderLayers>,
@@ -338,19 +350,47 @@ pub(crate) fn produce(
         .as_deref_mut()
         .and_then(|s| s.rt.as_mut())
         .map(|rt| &mut rt.game);
-    produce_game(
-        game, &mut state, commands, models, rigs, visuals, nodes, parents, layers, owned,
+    produce_game_with_cache(
+        game,
+        &mut state,
+        commands,
+        models,
+        rigs,
+        visuals,
+        visual_cache.as_deref(),
+        nodes,
+        parents,
+        layers,
+        owned,
     );
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn produce_game(
+    game: Option<&mut fnv_game::Game<'_>>,
+    state: &mut State,
+    commands: Commands,
+    models: Option<ModelCtx>,
+    rigs: Rigs,
+    visuals: Visuals,
+    nodes: NodeQuery,
+    parents: Query<&ChildOf>,
+    layers: Query<&RenderLayers>,
+    owned: Owned,
+) {
+    produce_game_with_cache(game, state, commands, models, rigs, visuals, None, nodes, parents, layers, owned);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn produce_game_with_cache(
     game: Option<&mut fnv_game::Game<'_>>,
     state: &mut State,
     mut commands: Commands,
     mut models: Option<ModelCtx>,
     rigs: Rigs,
     visuals: Visuals,
+    visual_cache: Option<&crate::nif_mirror::VisualRootCache>,
     nodes: NodeQuery,
     parents: Query<&ChildOf>,
     layers: Query<&RenderLayers>,
@@ -385,6 +425,7 @@ pub(crate) fn produce_game(
         &owned,
         &rigs,
         &visuals,
+        visual_cache,
         &nodes,
         &parents,
     );
@@ -415,8 +456,14 @@ pub(crate) fn produce_game(
             };
             let deferred = (change.mode == 1)
                 .then(|| {
-                    root_of(key.reference, key.view, &rigs, &visuals)
-                        .filter(|root| captured == Some(root.to_bits()))
+                    crate::nif_mirror::root_of_cached(
+                        key.reference,
+                        key.view,
+                        &rigs,
+                        &visuals,
+                        visual_cache,
+                    )
+                    .filter(|root| captured == Some(root.to_bits()))
                 })
                 .flatten();
             if change.mode == 1 {
@@ -446,6 +493,7 @@ pub(crate) fn produce_game(
             &owned,
             &rigs,
             &visuals,
+            visual_cache,
             &nodes,
             &parents,
         );
@@ -458,9 +506,14 @@ pub(crate) fn produce_game(
         if intent.stale || state.instances.contains_key(key) {
             continue;
         }
-        let Some(root) =
-            root_of(key.reference, key.view, &rigs, &visuals).filter(|e| nodes.get(*e).is_ok())
-        else {
+        let Some(root) = crate::nif_mirror::root_of_cached(
+            key.reference,
+            key.view,
+            &rigs,
+            &visuals,
+            visual_cache,
+        )
+        .filter(|e| nodes.get(*e).is_ok()) else {
             continue;
         };
         if intent.deferred == Some(root) {
@@ -547,18 +600,69 @@ pub(crate) fn produce_game(
             let Ok(up) = parents.get(at) else { break };
             at = up.parent();
         }
+        let mut player_third_layer = false;
+        let mut first_person_arms = false;
         if key.reference == fnv_sim::FormId::PLAYER_REF.0 {
-            layer = RenderLayers::layer(if key.view == ModelView::FirstPerson {
-                crate::sky::ARMS_LAYER
+            if key.view == ModelView::FirstPerson {
+                layer = RenderLayers::layer(crate::sky::ARMS_LAYER);
+                first_person_arms = true;
             } else {
-                crate::sky::BODY_LAYER
-            });
+                layer = rigs
+                    .1
+                    .as_deref()
+                    .map_or_else(|| RenderLayers::layer(crate::sky::BODY_LAYER), |p| p.third_person_layer());
+                player_third_layer = true;
+            }
         }
         let Some(id) = state.next.checked_add(1) else {
             continue;
         };
         state.next = id;
-        let entities = spawn_model(&mut commands, &model, parent, &path, &suffix, layer, id);
+        let entities = spawn_model(&mut commands, &model, parent, &path, &suffix, layer.clone(), id);
+        if first_person_arms {
+            // First-person viewmodel attachments squeeze depth in front of world geometry
+            // and receive shadows from the arms shade light, matching the arms and weapon
+            // (`player_body::arms_material`) [design].
+            if let Some(rig) = &model.rig {
+                for s in &rig.shapes {
+                    if let Some((idx, _)) = model.objects.iter().enumerate().find(|(_, o)| o.rig_node == Some(s.node)) {
+                        let mat = crate::player_body::arms_material(&mut models.materials, &s.material);
+                        commands.entity(entities[idx]).insert(MeshMaterial3d(mat));
+                    }
+                }
+            } else {
+                for (object, &entity) in model.objects.iter().zip(&entities) {
+                    if let Some(s) = object.shape.map(|s| &model.shapes[s]) {
+                        let mat = crate::player_body::arms_material(&mut models.materials, &s.material);
+                        commands.entity(entity).insert(MeshMaterial3d(mat));
+                    }
+                }
+            }
+        } else if player_third_layer {
+            for &entity in &entities {
+                commands.entity(entity).insert(crate::player_body::PlayerThirdLayer);
+            }
+        }
+        let is_overlay = fnv_game::nvse_jg_nif::is_camera_overlay_ref(fnv_sim::FormId(key.reference));
+        if is_overlay {
+            for (object, &entity) in model.objects.iter().zip(&entities) {
+                if object.shape.is_some() {
+                    commands.entity(entity).insert(bevy::light::NotShadowCaster);
+                }
+            }
+        }
+        if model.particles {
+            if let Some(&emitter_root) = entities.first() {
+                let emitter_layer = (layer != RenderLayers::default()).then(|| layer.clone());
+                let space_root = is_overlay.then_some(root);
+                commands.entity(emitter_root).insert(crate::particles::ModelEmitter::attached(
+                    path.clone(),
+                    key.reference,
+                    emitter_layer,
+                    space_root,
+                ));
+            }
+        }
         intent.produced = true;
         state.instances.insert(
             key.clone(),

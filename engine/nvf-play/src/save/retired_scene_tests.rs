@@ -74,7 +74,7 @@ fn deleted_scene_save_runs_callback_and_roundtrips_real_container_without_reviva
     assert_eq!(writes.waiting.len(), 1);
     let write = &writes.waiting[0];
     assert_eq!(write.path, file.0);
-    fnv_save::write(&file.0, &write.header, &[], &write.body, false).unwrap();
+    fnv_save::write(&file.0, &write.header, &[], &write.body.to_bytes(), false).unwrap();
     let (_, body, order) = read_for_load(&file.0, &write.header.plugins).unwrap();
     assert!(order.is_none());
     assert_eq!(body.game.format, "fnv.game.state/2-retired-scenes-lambda-handles");
@@ -94,12 +94,12 @@ fn deleted_scene_save_runs_callback_and_roundtrips_real_container_without_reviva
 }
 
 #[test]
-fn retired_scene_container_allows_appended_plugins_but_refuses_identity_remapping() {
+fn retired_scene_container_loads_appended_reordered_and_missing_plugin_lists() {
     let (mut world, file) = fixture();
     let (reference, alias) = retire(&mut world, true);
     save_now(&mut world, &SaveRequest { name: "retired".into(), kind: SaveKind::Manual }).unwrap();
     let writes = world.resource::<SaveWrites>(); let write = &writes.waiting[0];
-    fnv_save::write(&file.0, &write.header, &[], &write.body, false).unwrap();
+    fnv_save::write(&file.0, &write.header, &[], &write.body.to_bytes(), false).unwrap();
     let bytes = std::fs::read(&file.0).unwrap();
     let other = PluginEntry { name: "OwnedOther.esm".into(), size: 0 };
     let mut appended = write.header.plugins.clone(); appended.push(other.clone());
@@ -107,12 +107,29 @@ fn retired_scene_container_allows_appended_plugins_but_refuses_identity_remappin
     assert_eq!(body.game.format, "fnv.game.state/2-retired-scenes");
     assert!(body.game.lambdas.is_empty());
     assert_eq!(body.game.sim.deleted_created.get(&reference), Some(&alias));
+    let saved: SaveBody = serde_json::from_slice(&write.body.to_bytes()).unwrap();
+    let (&saved_alias, record) = saved.game.retired_scene_bases.iter().next().unwrap();
+    assert_eq!(saved_alias, alias);
+    assert_eq!(record.original, FormId(0xD10));
+    // A plugin inserted before the save's own (#7411): the original moves with its plugin;
+    // the alias, a runtime identity at FE, and its tombstone stay as they were.
     let mut moved = vec![other]; moved.extend(write.header.plugins.clone());
-    for current in [moved, Vec::new()] {
-        let error = read_for_load(&file.0, &current).unwrap_err();
-        assert!(error.contains("retired temporary scene identities"), "{error}");
-        assert_eq!(std::fs::read(&file.0).unwrap(), bytes);
-    }
+    let (_, body, order) = read_for_load(&file.0, &moved).unwrap();
+    assert!(order.is_some());
+    assert_eq!(body.game.format, "fnv.game.state/2-retired-scenes");
+    assert_eq!(body.game.retired_scene_bases.get(&alias).map(|r| r.original), Some(FormId(0x0100_0D10)));
+    assert_eq!(body.game.retired_scene_bases.get(&alias).map(|r| &r.model_override), Some(&record.model_override));
+    assert_eq!(body.game.sim.deleted_created.get(&reference), Some(&alias));
+    assert_eq!(body.game.clone_sequence_floor, saved.game.clone_sequence_floor);
+    // The original's plugin gone: its record and tombstone go with it, and the snapshot
+    // takes the format without retired provenance.
+    let (_, body, order) = read_for_load(&file.0, &[]).unwrap();
+    assert_eq!(order.unwrap().missing, write.header.plugins.iter().map(|p| p.name.clone()).collect::<Vec<_>>());
+    assert!(body.game.retired_scene_bases.is_empty());
+    assert!(!body.game.sim.deleted_created.contains_key(&reference));
+    assert_eq!(body.game.clone_sequence_floor, None);
+    assert_eq!(body.game.format, "fnv.game.state/1");
+    assert_eq!(std::fs::read(&file.0).unwrap(), bytes, "loading never writes the save");
 }
 
 #[test]
@@ -125,11 +142,11 @@ fn ordinary_deleted_reference_still_uses_real_plugin_remapping() {
     assert_eq!(query(&mut world, "SetFunctionValue (GetModLocalData \"owned.save.callback\")"), XVal::Num(1.0));
     let writes = world.resource::<SaveWrites>(); let write = &writes.waiting[0];
     assert_eq!(write.header.plugins.len(), 1);
-    let saved: SaveBody = serde_json::from_slice(&write.body).unwrap();
+    let saved: SaveBody = serde_json::from_slice(&write.body.to_bytes()).unwrap();
     assert_eq!(saved.game.format, "fnv.game.state/2-lambda-handles");
     assert_eq!(saved.game.lambdas.len(), 1, "the SaveGame callback contributes a lambda definition");
     assert_eq!(saved.game.lambdas[0].handle, Some(fnv_game::game::LAMBDA_BASE));
-    fnv_save::write(&file.0, &write.header, &[], &write.body, false).unwrap();
+    fnv_save::write(&file.0, &write.header, &[], &write.body.to_bytes(), false).unwrap();
     let mut current = vec![PluginEntry { name: "OwnedEarlier.esm".into(), size: 0 }];
     current.extend(write.header.plugins.clone());
     let (_, body, order) = read_for_load(&file.0, &current).unwrap();

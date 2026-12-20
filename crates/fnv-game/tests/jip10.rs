@@ -220,7 +220,12 @@ fn set_stage_alt_lowers_the_stage() {
     q(&mut g, "SetStage TestQuest 20");
     assert_eq!(n(&mut g, "GetStage TestQuest"), 20.0);
     q(&mut g, "SetStageAlt TestQuest 10");
-    assert_eq!((n(&mut g, "GetStage TestQuest"), n(&mut g, "GetStageDone TestQuest 10")), (10.0, 1.0));
+    // Wave 4 jip_29_setstagealt_clears_higher [observed]: lowering the stage sets
+    // GetStage to 10 while leaving higher completed stages done (GetStageDone 20 == 1).
+    assert_eq!(
+        (n(&mut g, "GetStage TestQuest"), n(&mut g, "GetStageDone TestQuest 10"), n(&mut g, "GetStageDone TestQuest 20")),
+        (10.0, 1.0, 1.0),
+    );
 }
 
 #[test]
@@ -303,6 +308,33 @@ fn scripts_and_event_blocks_switched_off() {
     assert_eq!(hits(&mut g), 4.0);
 }
 
+/// The check before each block run (`Game::script_blocked`, its forms kept in place rather
+/// than in a vector) still looks at the reference itself and at its base, and at nothing
+/// else: a block switched off on the reference does not run, one switched off on another
+/// form does, and switching it back on runs it again.
+#[test]
+fn event_blocks_switched_off_on_the_reference_or_elsewhere() {
+    let f = fixture();
+    let mut g = game(&f);
+    let loaded = n(&mut g, "GetVariable \"iHits\" ActiRef");
+    let hits = |g: &mut Game| n(g, "GetVariable \"iHits\" ActiRef") - loaded;
+    // Another form's switch leaves this reference's block alone (the set of switched-off
+    // events is not empty, so the per-form check runs).
+    q(&mut g, "SetScriptEventDisabled TestStatic \"OnHit\" 1");
+    g.ref_event(FormId(ACTI_REF), fnv_game::game::event::ON_HIT, None, None);
+    assert_eq!(hits(&mut g), 1.0, "another form's switch");
+    // The reference's own switch stops it.
+    q(&mut g, "SetScriptEventDisabled ActiRef \"OnHit\" 1");
+    g.ref_event(FormId(ACTI_REF), fnv_game::game::event::ON_HIT, None, None);
+    assert_eq!(hits(&mut g), 1.0, "switched off on the reference");
+    // FakeScriptEvent runs it all the same [documented].
+    q(&mut g, "ActiRef.FakeScriptEvent \"OnHit\"");
+    assert_eq!(hits(&mut g), 2.0, "faked anyway");
+    q(&mut g, "SetScriptEventDisabled ActiRef \"OnHit\" 0");
+    g.ref_event(FormId(ACTI_REF), fnv_game::game::event::ON_HIT, None, None);
+    assert_eq!(hits(&mut g), 3.0, "back on");
+}
+
 #[test]
 fn children_extra_data_and_markers() {
     let f = fixture();
@@ -347,4 +379,38 @@ fn text_files() {
     assert_eq!(s(&mut g, "SetFunctionValue (ReadStringFromFile \"nvf_jip10_test.txt\")"), "one\ntwo\nthree\n\nfour 5", "an append starts a line [observed]");
     assert_eq!(s(&mut g, "SetFunctionValue (ReadStringFromFile \"nvf_jip10_test.txt\" 2 2)"), "two\nthree", "no break after the last line [observed]");
     assert_eq!(s(&mut g, "SetFunctionValue (ReadStringFromFile \"nvf_jip10_no_such_file.txt\")"), "");
+}
+
+#[test]
+fn compound_bitwise_or_shift_with_cached_ini_runs_end_to_end() {
+    let f = fixture();
+    let mut g = game(&f);
+
+    // End-to-end compound bitwise-OR assignment with nested GetINIFloat_Cached/Clamp/Floor/shift.
+    assert_eq!(
+        q(&mut g, "int iINITemp\niINITemp = 1\niINITemp |= (Floor (Clamp (GetINIFloat_Cached \"Main:bVisible\" \"Widget.ini\" 1) 0 1)) << 1\nSetFunctionValue iINITemp"),
+        XVal::Num(3.0),
+    );
+}
+
+/// Variable writes through the game's host after the per-statement cost work (the declared
+/// type borrowed, the unit's key lent instead of copied): a quest's float keeps its
+/// fraction, a reference's short truncates and reads back for the next `set`, and a
+/// foreach over a string map in a function's temporary `array_var`/`string_var` locals
+/// visits its keys in case-insensitive order.
+#[test]
+fn variable_writes_and_string_map_foreach_through_the_game_host() {
+    let f = fixture();
+    let mut g = game(&f);
+    q(&mut g, "set TestQuest.fOwn to 2.5");
+    assert_eq!(n(&mut g, "TestQuest.fOwn"), 2.5);
+    q(&mut g, "set ActiRef.iHits to 7.9");
+    assert_eq!(n(&mut g, "GetVariable \"iHits\" ActiRef"), 7.0);
+    q(&mut g, "set ActiRef.iHits to ActiRef.iHits + 3");
+    assert_eq!(n(&mut g, "GetVariable \"iHits\" ActiRef"), 10.0);
+    let text = s(
+        &mut g,
+        "let aList := ar_Map \"b\"::2, \"A\"::1, \"c\"::3\nlet sOut := \"\"\nlet fX := 0\nforeach aEl <- aList\nlet sOut := sOut + aEl[\"key\"]\nlet fX := fX + aEl[\"value\"]\nloop\nlet sOut := sOut + (sv_Construct \"=%g\" fX)\nSetFunctionValue sOut",
+    );
+    assert_eq!(text, "Abc=6");
 }

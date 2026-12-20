@@ -32,6 +32,14 @@ queries that assignment.
 clearing an authored assignment must not fall back to that same assignment in
 barter, buying or repair. A later successful setter replaces the clear. The
 clear is saved with the actor's reference changes.
+[observed: Fallout: New Vegas 1.4.0.525 + xNVSE 6.4.9, 2026-11-24, `GSDocMitchellHouse`
+(`0x00103DF9`), 10 official base masters, isolated clean-room staging copy (read-only
+`PrintToConsole` probe; zero writes to game install or Saves),
+`w4d_41_vanilla_player_and_lists` (`tools/capture/nvse/catalogs/wave4d_extenders.json`, PR #3803 / #3802):
+`PROBE|w4d_41_vanilla_player_and_lists|xp(0->25)|modAttr(5->7)|lvli(n0=4,l0=5:0,l1=6:1,l65k=7:-1,l70k=8:4464)|pkg(doc=14,pl=0)|rmMerch=ok`;
+zero DLL, PDB, or third-party source consulted] Calling `RemoveMerchantContainer` on a placed
+actor (Doc Mitchell `0x00104C0F`) with no assigned merchant container completes cleanly as a
+safe no-op.
 [hypothesis] `RemoveMerchantContainer` returns 0, and a missing, empty or
 non-actor argument changes nothing; no cited source or capture establishes
 either.
@@ -52,3 +60,6 @@ also admits references carried by LVLN/LVLC after selecting their actual actor
 with the runtime template resolver. This changes receiver admission only: player
 perception and self-perception remain excluded, and querying does not remeasure
 or change the cache.
+
+### Wave 6D-7 Live Observations (2026-11-25)
+- **Grab, package target, and merchant container CRUD** [observed 2026-11-25, Fallout: New Vegas 1.4.0.525 (`040020D0`) + `xNVSE 6.4.9` + `JIP LN NVSE 57.30 (5730)`, 10 official base masters, `GSDocMitchellHouse` (`0x00103DF9`), isolated clean-room staging, catalog `tools/capture/nvse/catalogs/wave6d7_actors_avs_aid_slots_observed.json`, probes `w6d7_45_actor_query_context_grab_pkg_target_merchant` and `w6d7p3_45b_remove_merchant_container_ref`]: `GetPlayerGrabbedRef`, `GetPackageTarget`, vanilla `GetMerchantContainer`, and spawned NPC `SetMerchantContainer` / `GetMerchantContainer` (`grab=0|pkg(doc=0,pet=0,pl=0)|vanMc(doc=1,chet=1)|npcMc(0->1->1)`) plus `rNpc.RemoveMerchantContainer` (`npcMc(0->1->0)`).

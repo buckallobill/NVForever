@@ -1,4 +1,4 @@
-# Spec notes: display sync and variable refresh (G-Sync, FreeSync) on Windows
+# Spec notes: display sync and variable refresh (G-Sync, FreeSync) on Windows and Wayland
 
 Not a behaviour of the original game: how NVForever's frames meet the screen's refresh
 (#1082). Tags: **[documented]** cites a public vendor, Microsoft, Khronos or crate source,
@@ -21,12 +21,37 @@ choice. Code: `engine/nvforever/src/frame_pace.rs`, the settings row in
   138 at 144 Hz); no vendor document found here states a figure [hypothesis: the margin
   is enough for our sleep-then-spin limiter, whose error is under 1 ms]. A page frame-rate
   limit below it wins.
+- **Variable refresh with DLSS Frame Generation**: DLSS-G needs vsync off on Vulkan
+  [documented: "VSync with Frame Generation is only supported on D3D12",
+  `ProgrammingGuideDLSS_G.md` §22.5], so while it is asked for the window presents with
+  vsync off (`AutoNoVsync`) and the same cap, on frames shown, goes whole to Reflex's frame
+  limit (`frame_pace::wait_for_cap`) [design], which holds the frames shown, generated ones
+  included: 152 at 2x is 152 shown and 76 real [observed: 13158 us held 76 shown and 38 real,
+  a run on an RTX 5090 at 160 Hz, 2026-11-23].
+  Frames then reach the screen under its refresh rate, where a VRR screen refreshes on each
+  one; vsync is only what would hold a frame that came in faster than the screen's top rate.
+  The cap's margin is not enough: a frame now and then comes in under the refresh interval
+  and the screen tears near the bottom [observed 2026-11-23, 160 Hz G-SYNC, 2x, 152 shown /
+  76 real]. The game cannot hold it back: Streamline presents DLSS-G's frames through a
+  swapchain of its own with sync interval 0 whatever present mode the game asks for (Mailbox
+  was tried and made no difference) [observed: its log, "interpolation state changed from
+  disabled to enabled (... SyncInterval=0)", "platform: Vulkan (VSync with FG: not
+  supported)"]. The driver can: NVIDIA Control Panel's Vertical sync On for the game took
+  the tearing away with DLSS-G still generating [observed 2026-11-23, a run on an RTX 5090 at 160 Hz: state
+  eOk, 2 frames presented a frame]; NVIDIA's guide says the Control Panel's setting takes
+  precedence over the application's [documented: `ProgrammingGuideDLSS_G.md` §22.3]. That is
+  the setup the player pages give for a G-SYNC screen.
+  Vertical sync still dims DLSS-G ("Needs vsync off").
 - The refresh rate is the window's monitor's, from winit, which documents it as "the
   monitor refresh rate used by the system" and says to use the video mode's rate in
   exclusive full screen [documented: winit 0.30.13 `MonitorHandle::refresh_rate_millihertz`];
   in exclusive full screen NVForever takes the video mode it chose.
-- At the start the log names the present modes the window's surface supports and the one
-  vsync presents as (`frame pace: the surface (Vulkan) supports present modes [...]`).
+- At the start the log names the present modes the window's surface supports and the ones
+  vsync on and off present as (`frame pace: the surface (Vulkan) supports present modes
+  [...]; vsync presents as ..., vsync off as ...`). Vsync off takes immediate, else mailbox,
+  else FIFO (Bevy's `AutoNoVsync` fallbacks); FIFO is the one every Vulkan surface must
+  offer [documented: Vulkan spec, `VkPresentModeKHR`]. Each later change of the present mode
+  logs the mode asked, the one taken and the list (`window surface present mode: ...`).
 - Mailbox was measured as the default and dropped: far worse frame times than vsync on the
   owner's RTX 4070 (fps 18.2/12.4 against 40.3/28.4) [observed: #1082, 2026-10-30].
 
@@ -98,3 +123,46 @@ with "full screen only" too); on AMD, FreeSync is reported to support borderless
   the NVIDIA control panel's "G-SYNC Indicator"), and whether it feels smoother than
   Vertical sync in Primm. docs/owner-review.md.
 - The present modes this machine's surface offers, from the start-up log line (§1).
+- Whether stepping down from exclusive full screen to change the present mode (§5) avoids
+  the lost device of #7875 on the Radeon 610M (AMD driver 25.10.45.22).
+
+## 5. Changing Display sync in exclusive full screen (#7875)
+
+- [observed: #7875's crash log] Windows 11, Radeon 610M, AMD driver 25.10.45.22, Vulkan, in
+  exclusive full screen at 1280x1024: 90 ms after Display sync was set Off (`frame pace: vsync
+  off`), Vulkan returned `VK_ERROR_UNKNOWN` and wgpu reported the device lost. The only GPU
+  work that change starts is the swapchain's reconfigure for the new present mode.
+- [hypothesis] Reconfiguring the swapchain for a new present mode while the display is in
+  exclusive full screen is what that driver fails on; the same change in a window or in
+  borderless full screen is not.
+- [design] A present mode change asked while the window is in exclusive full screen is not
+  made in place: the window steps down to borderless full screen on the same display (the
+  path a handoff takes, `window_mode::ExclusiveStepDown`), the present mode changes once the
+  window has been out of exclusive full screen for 10 frames, and 10 frames later it goes back
+  to exclusive full screen, whose swapchain is then made at the video mode's size with the new
+  present mode (`frame_pace::present_step`). If the window does not leave exclusive full
+  screen within 600 frames (Windows refused to put the desktop's mode back), the present mode
+  stays as it was and the log says so. A change that comes with DLSS Frame Generation's
+  request is made in place, as before: DLSS-G's own sequence tears the swapchain down.
+- The cost: the screen goes through the desktop's mode and back, a second or so, each time
+  Display sync is changed in exclusive full screen.
+
+## 4. Borderless full screen after a Wayland handoff (#7097)
+
+- [documented] In [#7097](https://github.com/LootJunkieAzza/NVForever/issues/7097)
+  the new window reaches full size before it is shown. On GNOME Wayland the monitor
+  then alternates between 48 and 96 Hz until the player changes Display sync. The
+  report covers all three starting choices.
+- [documented] `engine/nvforever/src/handoff.rs` (`reveal`) releases the save after
+  showing the window and waiting for the old run's acknowledgement or timeout.
+  In `engine/vendor/bevy_render/src/view/window/mod.rs`, `extract_windows` compares
+  the size and present mode on each frame. Neither has to change at release.
+  `present_mode_changed` makes `create_surfaces` configure the surface again with
+  the current mode.
+- [hypothesis] A swapchain configured while the successor is still taking over can
+  leave variable refresh stuck. Configuring it again after release may restore
+  normal refresh timing. The report does not establish the cause in the compositor.
+- [design] Once at release, request that configuration on the primary borderless
+  full-screen window with a native Wayland handle on Linux. Keep the player's
+  present mode and frame cap throughout. Check by loading a save with each Display
+  sync choice and watching the monitor's refresh counter without touching the row.

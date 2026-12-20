@@ -5,14 +5,26 @@
 //! refs drawn <n>, meshes <n>, images <n>, materials <n>, models cached <n>, textures
 //! cached <n>, audio <n>, cells <n>,
 //! bodies <fixed>/<kinematic>/<dynamic>, bodies awake <n>, contact pairs <n>, manifolds <n>,
-//! solver contacts <n>, joints <n>, solver ms <a>/<r>/<d>/<i>/<c>/<s>, actors <n>,
+//! solver contacts <n>, joints <n>, solver ms <a>/<r>/<d>/<i>/<c>/<s>[, step cores
+//! <p>/<e>/<moved>, step ghz <g>], actors <n>,
 //! nan actors <n>, ragdolls <n>,
-//! projectiles <n>[, gpu allocated <MB>, gpu reserved <MB>, gpu blocks <n>], startup frames
-//! <n>, hidden frames <n>, phase changes <n>, window <ms> ms, at <place>`
+//! projectiles <n>[, gpu allocated <MB>, gpu reserved <MB>, gpu blocks <n>], mesh alloc
+//! <ms> ms, mesh alloc worst <ms> ms, meshes written <n>, meshes freed <n>, slabs made <n>,
+//! slab mb <MB>, slab mb copied <MB>, reads <n>, read mb <MB>, read ms <ms>, read queued ms
+//! <ms>[, ledger textures mb <MB>, ledger textures idle mb <MB>, ledger textures <n>, ledger
+//! bound released <n>, ledger bound released mb <MB>], startup frames <n>, hidden frames <n>,
+//! phase changes <n>, window <ms> ms, at <place>`
+//! (the mesh allocator's work over the window: vendored bevy_render `nvf_mesh_alloc`,
+//! #3057; the reads are the process's disk reads over the same window, `fnv_vfs::ReadStats`'s
+//! four counters, #2407; the `ledger` fields are the engine's own count of the texture
+//! cache's GPU bytes, `nvf_assets::release::GpuLedger`, where the release sweep runs)
 //! with what the engine holds now and where the camera is (the crash report's place text);
 //! `bodies awake` to `joints` are the physics solver's load now, and `solver ms` rapier's
 //! stage timers summed since the start (`fnv_phys::Stats::solver_us`: set-up, solve,
 //! collision detection, islands, CCD, the whole step; 0 outside the profile build) (#1798),
+//! `step cores` the steps begun on performance and efficiency cores and those moved to
+//! another processor mid-step, `step ghz` the cycles the stepping thread got per
+//! nanosecond of step (`fnv_phys::step_cores`; profile build on Windows only, #2082),
 //! and `stress gpu labels: <label> <MB> in <n>; …` (the GPU allocator's report, where the
 //! backend gives one: [`gpu_memory`]). At the exit, `stress frames: <n> frames, mean <m> ms,
 //! 1% low <l> ms (<fps> fps), worst <w> ms` over the run after its start-up ([`frame_stats`]),
@@ -141,6 +153,7 @@ struct Caches<'w> {
     swapped: Option<Res<'w, crate::texture_swap::Swapped>>,
     particles: Option<Res<'w, crate::particles::Particles>>,
     terrain: Option<Res<'w, crate::terrain::TerrainCache>>,
+    folded: Option<Res<'w, Assets<crate::terrain::TerrainMaterial>>>,
     grass: Option<Res<'w, crate::grass::GrassCache>>,
     trees: Option<Res<'w, crate::tree::TreeCache>>,
     water: Option<Res<'w, crate::water::WaterCache>>,
@@ -177,7 +190,7 @@ fn cache_census(real: Res<Time<Real>>, c: Caches, mut last: Local<f32>) {
         put("placed particle systems", Some(placed));
         put("shared particle systems", Some(shared));
     }
-    put("terrain materials", c.terrain.as_deref().map(|e| e.share(m)));
+    put("terrain materials", c.terrain.as_deref().zip(c.folded.as_deref()).map(|(e, f)| e.share(m, f)));
     let sounds = match (c.sfx.as_deref(), c.pcm.as_deref()) {
         (Some(s), Some(p)) => {
             let (n, idle, bytes) = s.file_share(p);
@@ -395,6 +408,10 @@ struct Samples {
     actor_frames: Vec<(f32, usize, f64)>,
     /// This window, and every seen frame's time (milliseconds).
     window: Window,
+    /// The mesh allocator's counts at the last sample (#3057).
+    mesh_from: bevy::render::mesh::allocator::NvfMeshAlloc,
+    /// The process's read totals at the last sample (#2407).
+    reads: fnv_vfs::ReadStats,
     all: Vec<f32>,
     /// After start-up, frames behind a loading screen and frames across a phase change
     /// (both left out of the frame times).
@@ -531,8 +548,14 @@ impl LoadedCounts<'_, '_> {
     }
 }
 
-/// The caches a sample counts, and the device whose allocator it reports.
-type Cached<'w> = (Option<Res<'w, nvf_assets::ModelCache>>, Option<Res<'w, nvf_assets::TextureCache>>, Option<Res<'w, bevy::render::renderer::RenderDevice>>);
+/// The caches a sample counts, the device whose allocator it reports and the engine's own
+/// count of the GPU bytes it holds.
+type Cached<'w> = (
+    Option<Res<'w, nvf_assets::ModelCache>>,
+    Option<Res<'w, nvf_assets::TextureCache>>,
+    Option<Res<'w, bevy::render::renderer::RenderDevice>>,
+    Option<Res<'w, nvf_assets::release::GpuLedger>>,
+);
 
 #[allow(clippy::too_many_arguments)]
 fn sample(
@@ -577,19 +600,40 @@ fn sample(
     let (mean, _, worst) = frame_stats(&window.frames);
     let frames = window.frames.len();
     let window = window.fields();
+    let mesh_now = bevy::render::mesh::allocator::nvf_mesh_alloc();
+    let m = mesh_now.since(&s.mesh_from);
+    s.mesh_from = mesh_now;
+    let mesh = format!(
+        ", mesh alloc {:.1} ms, mesh alloc worst {:.1} ms, meshes written {}, meshes freed {}, slabs made {}, slab mb {:.1}, slab mb copied {:.1}",
+        m.ms,
+        m.worst_ms,
+        m.written,
+        m.freed,
+        m.slabs_made,
+        m.slab_bytes as f64 / 1e6,
+        m.copied_bytes as f64 / 1e6
+    );
     let nan = actors.iter().filter(|r| r.nodes.first().and_then(|&e| globals.get(e).ok()).is_some_and(|g| !g.translation().is_finite())).count();
     let loaded = counts.read();
     let cells = loaded.cells;
     let (bodies, ragdolls) = phys.as_deref().map_or(("0/0/0".to_string(), 0), |p| {
         let st = p.world.stats();
         let solver = format!(", bodies awake {}, contact pairs {}, manifolds {}, solver contacts {}, joints {}, solver ms {:.0}/{:.0}/{:.0}/{:.0}/{:.0}/{:.0}", st.bodies_awake, st.contact_pairs, st.manifolds, st.solver_contacts, st.joints, st.solver_us[0] as f64 / 1000.0, st.solver_us[1] as f64 / 1000.0, st.solver_us[2] as f64 / 1000.0, st.solver_us[3] as f64 / 1000.0, st.solver_us[4] as f64 / 1000.0, st.solver_us[5] as f64 / 1000.0);
+        // Where the steps ran (profile build on Windows only, #2082): steps begun on
+        // performance / efficiency cores / moved mid-step, and the clock they ran at.
+        let c = st.step_cores;
+        let solver = if c.on_performance + c.on_efficiency > 0 { format!("{solver}, step cores {}/{}/{}, step ghz {:.2}", c.on_performance, c.on_efficiency, c.migrated, c.ghz()) } else { solver };
         (format!("{}/{}/{}{solver}", st.bodies_fixed, st.bodies_kinematic, st.bodies_dynamic), p.world.ragdolls().count())
     });
     let gpu = cached.2.as_deref().map_or(String::new(), gpu_memory);
+    let ledger = cached.3.as_deref().map_or(String::new(), ledger_fields);
     // The full-detail ring's draw-only meshes, only while it draws any (full_detail.rs).
     let ring = if loaded.ring_refs > 0 { format!(", ring meshes {}", loaded.ring_refs) } else { String::new() };
+    let read_now = fnv_vfs::read_stats();
+    let reads = read_fields(&s.reads, &read_now);
+    s.reads = read_now;
     info!(
-        "stress sample: t {:.1} s, frames {frames}, frame mean {mean:.2} ms, frame worst {worst:.2} ms, entities {}, refs drawn {}, meshes {}, images {}, materials {}, models cached {}, textures cached {}, audio {}, cells {cells}, bodies {bodies}, actors {}, nan actors {nan}, ragdolls {ragdolls}, projectiles {}{ring}{gpu}{window}, at {}",
+        "stress sample: t {:.1} s, frames {frames}, frame mean {mean:.2} ms, frame worst {worst:.2} ms, entities {}, refs drawn {}, meshes {}, images {}, materials {}, models cached {}, textures cached {}, audio {}, cells {cells}, bodies {bodies}, actors {}, nan actors {nan}, ragdolls {ragdolls}, projectiles {}{ring}{gpu}{mesh}{reads}{ledger}{window}, at {}",
         t,
         loaded.entities,
         loaded.refs,
@@ -603,6 +647,21 @@ fn sample(
         combat.as_deref().map_or(0, |c| c.in_flight()),
         s.last.as_ref().map_or("", |b| b.read.place.as_str()),
     );
+}
+
+/// The process's reads over the window as sample fields (`, reads <n>, read mb <MB>,
+/// read ms <ms>, read queued ms <ms>`): the difference from `from` (#2407) — files read,
+/// megabytes read, time in the reads and time waiting for another reader's turn, both in
+/// milliseconds.
+fn read_fields(from: &fnv_vfs::ReadStats, now: &fnv_vfs::ReadStats) -> String {
+    let d = now.since(from);
+    format!(
+        ", reads {}, read mb {:.1}, read ms {:.1}, read queued ms {:.1}",
+        d.files,
+        d.bytes as f64 / 1e6,
+        d.read_ns as f64 / 1e6,
+        d.queued_ns as f64 / 1e6
+    )
 }
 
 /// The GPU allocator's totals as sample fields (`, gpu allocated <MB>, gpu reserved <MB>,
@@ -628,6 +687,25 @@ fn gpu_memory(device: &bevy::render::renderer::RenderDevice) -> String {
         r.total_allocated_bytes as f64 / MB,
         r.total_reserved_bytes as f64 / MB,
         r.blocks.len()
+    )
+}
+
+/// The GPU ledger as sample fields (`, ledger textures mb <MB>, ledger textures idle mb
+/// <MB>, ledger textures <n>, ledger bound released <n>, ledger bound released mb <MB>`),
+/// before the place: the texture cache's bytes all told, those only the cache holds, its
+/// images, and the textures the byte bound let go since the start and their bytes
+/// (`nvf_assets::release::GpuLedger`, `TextureByteBound`). Unlike `gpu allocated` it falls
+/// when the cache lets textures go. Megabytes are decimal (1e6 bytes), like `read mb` and
+/// `slab mb`.
+fn ledger_fields(l: &nvf_assets::release::GpuLedger) -> String {
+    const MB: f64 = 1e6;
+    format!(
+        ", ledger textures mb {:.1}, ledger textures idle mb {:.1}, ledger textures {}, ledger bound released {}, ledger bound released mb {:.1}",
+        l.texture_bytes() as f64 / MB,
+        l.textures_idle as f64 / MB,
+        l.texture_count,
+        l.bound_released,
+        l.bound_released_bytes as f64 / MB
     )
 }
 
@@ -726,6 +804,16 @@ mod tests {
         }
         assert_eq!(steady.frames, vec![16.0, 300.0, 17.0]);
         assert_eq!(steady.fields(), ", startup frames 0, hidden frames 0, phase changes 0, window 333 ms");
+    }
+
+    #[test]
+    fn read_fields_are_the_delta_since_the_previous_sample() {
+        // The first sample: every total counts from zero.
+        let first = fnv_vfs::ReadStats { files: 3, bytes: 2_500_000, read_ns: 4_000_000, queued_ns: 500_000 };
+        assert_eq!(read_fields(&fnv_vfs::ReadStats::default(), &first), ", reads 3, read mb 2.5, read ms 4.0, read queued ms 0.5");
+        // The next: only what was read after the first.
+        let next = fnv_vfs::ReadStats { files: 8, bytes: 6_000_000, read_ns: 9_000_000, queued_ns: 2_500_000 };
+        assert_eq!(read_fields(&first, &next), ", reads 5, read mb 3.5, read ms 5.0, read queued ms 2.0");
     }
 
     /// A boundary `ms` milliseconds after `t0`: the start's cells in, nothing loaded or drawn.

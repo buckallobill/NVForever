@@ -197,10 +197,10 @@ fn nonblocking_finish_can_poll_while_writer_is_held() {
     let (mut gate, sink) = Gate::new();
     let mut capture = test_support::start(sink, header(false), MAX_FRAMES, MAX_BYTES, 1, 1).unwrap();
     gate.wait();
-    assert!(capture.frame_at(1, 0, 0, Phase::Startup));
+    assert!(capture.frame_at(1, 0, 0, Phase::Startup, Default::default()));
     capture.begin_finish_at(2, StopReason::NormalExit, None);
     assert!(capture.poll_finish().is_none());
-    assert!(!capture.frame_at(3, 1, 0, Phase::Gameplay));
+    assert!(!capture.frame_at(3, 1, 0, Phase::Gameplay, Default::default()));
     gate.open();
     let deadline = Instant::now() + Duration::from_secs(2);
     let result = loop {
@@ -297,9 +297,9 @@ fn thresholds_are_strict_integer_nanoseconds() {
 #[test]
 fn first_null_later_zero_phases_and_frame_count_wrap() {
     let (mut capture, memory) = capture(false);
-    assert!(capture.frame_at(1, u32::MAX, 999, Phase::Startup));
-    assert!(capture.frame_at(2, 0, 0, Phase::Loading));
-    assert!(capture.frame_at(3, 1, 10_000_000, Phase::Gameplay));
+    assert!(capture.frame_at(1, u32::MAX, 999, Phase::Startup, Default::default()));
+    assert!(capture.frame_at(2, 0, 0, Phase::Loading, Default::default()));
+    assert!(capture.frame_at(3, 1, 10_000_000, Phase::Gameplay, Default::default()));
     let report = finish(capture);
     let trailer = report.trailer.unwrap();
     assert!(trailer.complete());
@@ -364,9 +364,9 @@ fn queue_overflow_preserves_frame_capacity_and_seq_gaps_equal_drops() {
     }
     assert!(!capture.diagnostic_at(4_000, diagnostic(1.0)));
     for i in 0..FRAME_SLOTS {
-        assert!(capture.frame_at(4_001 + i as u64, i as u32, 1, Phase::Gameplay));
+        assert!(capture.frame_at(4_001 + i as u64, i as u32, 1, Phase::Gameplay, Default::default()));
     }
-    assert!(!capture.frame_at(6_000, 2_000, 1, Phase::Gameplay));
+    assert!(!capture.frame_at(6_000, 2_000, 1, Phase::Gameplay, Default::default()));
     gate.open();
     let trailer = finish(capture).trailer.unwrap();
     assert_eq!(
@@ -394,7 +394,7 @@ fn interleaved_queues_merge_by_seq() {
     let mut capture = test_support::start(sink, header(true), MAX_FRAMES, MAX_BYTES, 4, 4).unwrap();
     gate.wait();
     for i in 1..=4 {
-        assert!(capture.frame_at(i * 2, i as u32, 1, Phase::Gameplay));
+        assert!(capture.frame_at(i * 2, i as u32, 1, Phase::Gameplay, Default::default()));
         assert!(capture.diagnostic_at(i * 2 + 1, diagnostic(1.0)));
     }
     gate.open();
@@ -410,7 +410,7 @@ fn marker_overflow_order_and_unwritten_frame_markers() {
     for i in 0..10 {
         assert_eq!(capture.marker(Marker::new(MarkerKind::Event, &i.to_string(), i).unwrap()), i < 8);
     }
-    assert!(capture.frame_at(10, 0, 0, Phase::Gameplay));
+    assert!(capture.frame_at(10, 0, 0, Phase::Gameplay, Default::default()));
     let trailer = finish(capture).trailer.unwrap();
     assert_eq!(trailer.dropped_markers, 2);
     assert!(!trailer.complete());
@@ -425,7 +425,7 @@ fn marker_overflow_order_and_unwritten_frame_markers() {
     let mut capture = test_support::start(sink, header(false), MAX_FRAMES, MAX_BYTES, 0, 0).unwrap();
     gate.wait();
     capture.marker(Marker::new(MarkerKind::Waypoint, "0", 0).unwrap());
-    assert!(!capture.frame_at(1, 0, 0, Phase::Gameplay));
+    assert!(!capture.frame_at(1, 0, 0, Phase::Gameplay, Default::default()));
     gate.open();
     let trailer = finish(capture).trailer.unwrap();
     assert_eq!((trailer.dropped_frames, trailer.dropped_markers), (1, 1));
@@ -445,8 +445,8 @@ fn pending_markers_are_exporter_loss() {
 #[test]
 fn duration_limit_and_terminal_sentinel() {
     let (mut capture, memory) = capture(true);
-    assert!(capture.frame_at(1, 0, 0, Phase::Startup));
-    assert!(!capture.frame_at(60_000_000_000, 1, 0, Phase::Gameplay));
+    assert!(capture.frame_at(1, 0, 0, Phase::Startup, Default::default()));
+    assert!(!capture.frame_at(60_000_000_000, 1, 0, Phase::Gameplay, Default::default()));
     assert_eq!(capture.stop_reason(), Some(StopReason::DurationLimit));
     assert!(!capture.marker(Marker::new(MarkerKind::Event, "late", 60_000_000_000).unwrap()));
     let sentinel = Diagnostic::gpu_sentinel(DiagnosticReason::NoSampleObserved, 60_000_000_000, 1).unwrap();
@@ -466,10 +466,10 @@ fn frame_limit_includes_dropped_attempts() {
     let (mut gate, sink) = Gate::new();
     let mut capture = test_support::start(sink, header(false), 2, MAX_BYTES, 1, 0).unwrap();
     gate.wait();
-    assert!(capture.frame_at(1, 0, 0, Phase::Startup));
-    assert!(!capture.frame_at(2, 1, 1, Phase::Gameplay));
+    assert!(capture.frame_at(1, 0, 0, Phase::Startup, Default::default()));
+    assert!(!capture.frame_at(2, 1, 1, Phase::Gameplay, Default::default()));
     assert_eq!(capture.stop_reason(), Some(StopReason::FrameLimit));
-    assert!(!capture.frame_at(3, 2, 1, Phase::Gameplay));
+    assert!(!capture.frame_at(3, 2, 1, Phase::Gameplay, Default::default()));
     gate.open();
     let trailer = finish(capture).trailer.unwrap();
     assert_eq!((trailer.frames_attempted, trailer.frames_written, trailer.dropped_frames), (2, 1, 1));
@@ -480,7 +480,7 @@ fn lossless_frame_limit_is_complete() {
     let (mut gate, sink) = Gate::new();
     let mut capture = test_support::start(sink, header(false), 1, MAX_BYTES, 1, 0).unwrap();
     gate.wait();
-    assert!(capture.frame_at(1, 0, 0, Phase::Startup));
+    assert!(capture.frame_at(1, 0, 0, Phase::Startup, Default::default()));
     gate.open();
     let trailer = finish(capture).trailer.unwrap();
     assert_eq!(trailer.stop_reason, StopReason::FrameLimit);
@@ -496,6 +496,7 @@ fn byte_cut_is_lossless_and_ignores_later_attempts() {
         t_ns: 1,
         attempts: AttemptCounts::default(),
         payload: Payload::Frame(Frame {
+            codemod_ns: Default::default(),
             main_frame: 0,
             duration_ns: None,
             phase: Phase::Startup,
@@ -506,8 +507,8 @@ fn byte_cut_is_lossless_and_ignores_later_attempts() {
     let (mut gate, sink) = Gate::new();
     let mut capture = test_support::start(sink, h, MAX_FRAMES, limit, 2, 1).unwrap();
     gate.wait();
-    assert!(capture.frame_at(1, 0, 0, Phase::Startup));
-    assert!(capture.frame_at(2, 1, 1, Phase::Gameplay));
+    assert!(capture.frame_at(1, 0, 0, Phase::Startup, Default::default()));
+    assert!(capture.frame_at(2, 1, 1, Phase::Gameplay, Default::default()));
     assert!(capture.diagnostic_at(3, diagnostic(1.0)));
     assert!(!capture.diagnostic_at(4, Diagnostic::measurement(&"x".repeat(1_025), "ms", DiagnosticKind::GpuElapsed, 1.0, 4, 0)));
     for i in 0..10 {
@@ -555,6 +556,7 @@ fn byte_cut_retains_diagnostic_loss_and_marker_overflow_before_cut() {
         t_ns: 2,
         attempts: AttemptCounts::default(),
         payload: Payload::Frame(Frame {
+            codemod_ns: Default::default(),
             main_frame: 0,
             duration_ns: None,
             phase: Phase::Startup,
@@ -569,9 +571,9 @@ fn byte_cut_retains_diagnostic_loss_and_marker_overflow_before_cut() {
     for i in 0..10 {
         assert_eq!(capture.marker(Marker::new(MarkerKind::Event, &i.to_string(), 0).unwrap()), i < 8);
     }
-    assert!(capture.frame_at(2, 0, 0, Phase::Startup));
-    assert!(capture.frame_at(3, 1, 1, Phase::Gameplay));
-    assert!(!capture.frame_at(4, 2, 1, Phase::Gameplay));
+    assert!(capture.frame_at(2, 0, 0, Phase::Startup, Default::default()));
+    assert!(capture.frame_at(3, 1, 1, Phase::Gameplay, Default::default()));
+    assert!(!capture.frame_at(4, 2, 1, Phase::Gameplay, Default::default()));
     assert!(capture.diagnostic_at(5, diagnostic(1.0)));
     gate.open();
     let trailer = finish(capture).trailer.unwrap();
@@ -598,14 +600,14 @@ fn byte_cut_retains_frame_and_marker_loss_before_cut() {
     for i in 0..3 {
         capture.marker(Marker::new(MarkerKind::Event, &i.to_string(), 0).unwrap());
     }
-    assert!(!capture.frame_at(1, 0, 0, Phase::Startup));
+    assert!(!capture.frame_at(1, 0, 0, Phase::Startup, Default::default()));
     // These markers precede the retained diagnostic, but belong to the later frame.
     for i in 0..10 {
         capture.marker(Marker::new(MarkerKind::Event, &i.to_string(), 1).unwrap());
     }
     assert!(capture.diagnostic_at(2, diagnostic(1.0)));
     assert!(capture.diagnostic_at(3, diagnostic(1.0)));
-    assert!(!capture.frame_at(4, 1, 0, Phase::Gameplay));
+    assert!(!capture.frame_at(4, 1, 0, Phase::Gameplay, Default::default()));
     gate.open();
     let trailer = finish(capture).trailer.unwrap();
     assert_eq!(trailer.cut_seq, Some(2));
@@ -620,14 +622,14 @@ fn first_stop_wins_with_duration_then_frame_precedence() {
     let memory = Memory::default();
     let mut capture = test_support::start(memory, header(false), 0, MAX_BYTES, 1, 1).unwrap();
     // Both duration and frame checks would stop here; duration wins.
-    assert!(!capture.frame_at(60_000_000_000, 0, 0, Phase::Startup));
+    assert!(!capture.frame_at(60_000_000_000, 0, 0, Phase::Startup, Default::default()));
     assert_eq!(capture.stop_reason(), Some(StopReason::DurationLimit));
     capture.stop_at(StopReason::SettingsChanged, 61_000_000_000);
     assert_eq!(finish(capture).trailer.unwrap().stop_reason, StopReason::DurationLimit);
 
     let memory = Memory::default();
     let mut capture = test_support::start(memory, header(false), 1, MAX_BYTES, 1, 1).unwrap();
-    assert!(capture.frame_at(1, 0, 0, Phase::Startup));
+    assert!(capture.frame_at(1, 0, 0, Phase::Startup, Default::default()));
     capture.stop_at(StopReason::DurationLimit, 60_000_000_000);
     assert_eq!(finish(capture).trailer.unwrap().stop_reason, StopReason::FrameLimit);
 
@@ -740,6 +742,7 @@ fn largest_possible_frame_and_diagnostic_fit_payload_limit() {
             t_ns: u64::MAX,
             attempts: AttemptCounts::default(),
             payload: Payload::Frame(Frame {
+                codemod_ns: Default::default(),
                 main_frame: u32::MAX,
                 duration_ns,
                 phase: Phase::Gameplay,
@@ -786,6 +789,7 @@ fn writer_oversize_backstop_drops_without_stopping() {
             markers: 24,
         },
         payload: Payload::Frame(Frame {
+            codemod_ns: Default::default(),
             main_frame: 0,
             duration_ns: None,
             phase: Phase::Startup,
@@ -802,6 +806,7 @@ fn writer_oversize_backstop_drops_without_stopping() {
             markers: 24,
         },
         payload: Payload::Frame(Frame {
+            codemod_ns: Default::default(),
             main_frame: 1,
             duration_ns: Some(0),
             phase: Phase::Gameplay,
@@ -863,9 +868,9 @@ fn header_snapshot_values_and_all_display_sync_modes() {
 #[test]
 fn settings_changed_stops_before_next_payload() {
     let (mut capture, memory) = capture(false);
-    assert!(capture.frame_at(1, 0, 0, Phase::Gameplay));
+    assert!(capture.frame_at(1, 0, 0, Phase::Gameplay, Default::default()));
     capture.stop_at(StopReason::SettingsChanged, 2);
-    assert!(!capture.frame_at(3, 1, 1, Phase::Gameplay));
+    assert!(!capture.frame_at(3, 1, 1, Phase::Gameplay, Default::default()));
     let trailer = finish(capture).trailer.unwrap();
     assert_eq!((trailer.frames_attempted, trailer.frames_written), (1, 1));
     assert_eq!(trailer.stop_reason, StopReason::SettingsChanged);
@@ -906,7 +911,7 @@ fn exact_fields(value: &Value, expected: &[&str]) {
 fn json_lines_have_exact_schema_fields_and_types() {
     let (mut capture, memory) = capture(true);
     capture.marker(Marker::new(MarkerKind::PhaseEnter, "startup", 0).unwrap());
-    capture.frame_at(1, 0, 0, Phase::Startup);
+    capture.frame_at(1, 0, 0, Phase::Startup, Default::default());
     capture.diagnostic_at(2, diagnostic(1.25));
     finish(capture);
     let lines = memory.lines();
@@ -1028,6 +1033,7 @@ fn u64_values_stay_exact_and_huge_durations_have_finite_statistics() {
         t_ns: u64::MAX,
         attempts: AttemptCounts::default(),
         payload: Payload::Frame(Frame {
+            codemod_ns: Default::default(),
             main_frame: u32::MAX,
             duration_ns: Some(u64::MAX),
             phase: Phase::Gameplay,
@@ -1093,7 +1099,7 @@ fn file_capture_flushes_and_drop_finishes_normally() {
     let temp = TempDir::new();
     let path = temp.0.join("capture.jsonl");
     let mut capture = Capture::create(&path, header(false), Instant::now()).unwrap();
-    capture.frame_at(0, 0, 0, Phase::Startup);
+    capture.frame_at(0, 0, 0, Phase::Startup, Default::default());
     drop(capture);
     let bytes = fs::read(path).unwrap();
     let lines: Vec<Value> = bytes
@@ -1147,7 +1153,7 @@ fn writer_error_overrides_stop_and_partial_frames_are_not_samples() {
         flush_failure: false,
     };
     let mut capture = test_support::start(sink, h, 1, MAX_BYTES, 1, 0).unwrap();
-    assert!(capture.frame_at(1, 0, 0, Phase::Gameplay));
+    assert!(capture.frame_at(1, 0, 0, Phase::Gameplay, Default::default()));
     let Shutdown::Finished(report) = capture.finish_at(2, StopReason::NormalExit, None) else {
         panic!()
     };
@@ -1222,9 +1228,9 @@ fn shutdown_timeout_freezes_and_late_writer_leaves_no_trailer() {
     let (mut gate, sink) = Gate::new();
     let mut capture = test_support::start(sink, header(false), MAX_FRAMES, MAX_BYTES, 1, 1).unwrap();
     gate.wait();
-    assert!(capture.frame_at(1, 0, 0, Phase::Startup));
+    assert!(capture.frame_at(1, 0, 0, Phase::Startup, Default::default()));
     assert!(matches!(test_support::shutdown(&mut capture, Duration::from_millis(1)), Shutdown::TimedOut));
-    assert!(!capture.frame_at(2, 1, 0, Phase::Gameplay));
+    assert!(!capture.frame_at(2, 1, 0, Phase::Gameplay, Default::default()));
     gate.open();
     gate.done.recv_timeout(Duration::from_secs(2)).unwrap();
     let lines = gate.memory.lines();
@@ -1238,7 +1244,7 @@ fn held_trailer_agrees_with_report(hold_at: HoldAt, fail_final_flush: bool) {
     let (mut gate, mut sink) = Gate::at(hold_at);
     sink.fail_final_flush = fail_final_flush;
     let mut capture = test_support::start(sink, header(false), MAX_FRAMES, MAX_BYTES, 1, 1).unwrap();
-    assert!(capture.frame_at(1, 0, 0, Phase::Startup));
+    assert!(capture.frame_at(1, 0, 0, Phase::Startup, Default::default()));
     capture.begin_finish_at(2, StopReason::NormalExit, None);
     gate.wait();
     // Advance the poll clock beyond both graces while the claimed trailer/flush is
@@ -1305,10 +1311,48 @@ fn file_opener_runs_on_writer_without_waiting_on_producer() {
     )
     .unwrap();
     assert_ne!(entered.recv_timeout(Duration::from_secs(2)).unwrap(), producer);
-    assert!(capture.frame_at(1, 0, 0, Phase::Startup));
+    assert!(capture.frame_at(1, 0, 0, Phase::Startup, Default::default()));
     capture.begin_finish_at(2, StopReason::NormalExit, None);
     assert!(capture.poll_finish().is_none());
     release.send(()).unwrap();
     assert!(finish(capture).trailer.unwrap().complete());
     assert_eq!(memory.lines().len(), 3);
+}
+
+/// #8480: a process end that skips the teardown (the panic hook's and the lost device's
+/// `_exit`) still closes the capture with a trailer, the `Capture` itself left undropped.
+#[test]
+fn an_end_handle_writes_the_trailer_without_the_capture_being_dropped() {
+    let (mut capture, memory) = capture(false);
+    assert!(capture.frame_at(1, 0, 0, Phase::Startup, Default::default()));
+    assert!(capture.frame_at(2, 1, 0, Phase::Gameplay, Default::default()));
+    let end = capture.end_handle();
+    assert!(end.finish_within(Duration::from_secs(2)));
+    // Closed to producers: a frame after the end is not taken.
+    assert!(!capture.frame_at(3, 2, 0, Phase::Gameplay, Default::default()));
+    let lines = memory.lines();
+    let last = lines.last().unwrap();
+    assert_eq!(last["type"], "trailer");
+    assert_eq!(last["stop_reason"], "normal_exit");
+    assert_eq!(last["frames_written"], 2);
+    // A second end, and then the normal teardown, find it done.
+    assert!(end.finish_within(Duration::ZERO));
+    drop(capture);
+    assert_eq!(memory.lines().iter().filter(|line| line["type"] == "trailer").count(), 1);
+}
+
+/// #8480: the end waits a bounded time for a writer that is stuck, then gives up.
+#[test]
+fn an_end_handle_gives_up_on_a_stuck_writer_within_its_limit() {
+    let (mut gate, sink) = Gate::at(HoldAt::Trailer);
+    let capture = test_support::start(sink, header(false), MAX_FRAMES, MAX_BYTES, 1, 1).unwrap();
+    let end = capture.end_handle();
+    let began = Instant::now();
+    let ended = end.finish_within(Duration::from_millis(50));
+    assert!(began.elapsed() < Duration::from_secs(2), "bounded: {:?}", began.elapsed());
+    // Held at its trailer, the writer cannot have ended.
+    gate.wait();
+    assert!(!ended);
+    gate.open();
+    drop(capture);
 }

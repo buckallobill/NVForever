@@ -1,0 +1,43 @@
+schema_version = 1
+
+[[scenes]]
+id = "ttw-megaton-night"
+world = "MegatonWorld"
+cell = "-1,-6"
+hour = 22
+weather = "NVWastelandClear"
+day = 1
+warmup_secs = 8
+waypoints = [
+  { x = -2450, y = -23700, z = 14550, yaw = 188, pitch = -37, duration_secs = 0 },
+  { x = -1800, y = -25700, z = 14480, yaw = 218, pitch = -40, duration_secs = 6 },
+  { x = 350, y = -26400, z = 14600, yaw = 268, pitch = -32, duration_secs = 6 },
+]
+
+[[scenes]]
+id = "ttw-dc-ruins"
+world = "DCworld09"
+cell = "16,-10"
+hour = 20
+weather = "NVWastelandClear"
+day = 1
+warmup_secs = 8
+waypoints = [
+  { x = 68000, y = -39100, z = 14950, yaw = 91, pitch = -11, duration_secs = 0 },
+  { x = 75000, y = -38400, z = 14600, yaw = 99, pitch = -11, duration_secs = 6 },
+  { x = 79500, y = -38900, z = 14900, yaw = 101, pitch = -9, duration_secs = 6 },
+]
+
+[[scenes]]
+id = "ttw-capital-stream"
+world = "Wasteland"
+cell = "Springvale"
+hour = 14
+weather = "NVWastelandClear"
+day = 1
+warmup_secs = 8
+waypoints = [
+  { x = -6100, y = -14650, z = 14350, yaw = 156, pitch = -20, duration_secs = 0 },
+  { x = 1800, y = -23800, z = 15100, yaw = 87, pitch = -16, duration_secs = 8 },
+  { x = 17700, y = -19000, z = 14350, yaw = 101, pitch = -22, duration_secs = 8 },
+]

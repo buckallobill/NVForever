@@ -140,8 +140,29 @@ screen's height):
 - **The merchant's goods and caps** are its merchant container's (the XMRC of its
   reference) [observed: Chet's `VendorContainerChet` holds his stock and two vendor caps
   lists of 300; his own inventory holds a few items and pocket change]. The merchant's
-  own inventory is not offered [hypothesis]. Without a merchant container, the actor's
-  own inventory is used [design].
+  own inventory is not offered [hypothesis]. Its own **caps** count, though: the merchant
+  pays from its container's caps first, then its own, and caps it is paid go into its
+  container [hypothesis, #9033: the Sink CIU (Old World Blues, NPC_ 0x0100F061) carries
+  CNTO Caps001 × 10000 in its own inventory and its merchant container
+  `NVDLC03SinkVendorContainerREF` is a `Footlocker01Empty` with no CNTO, so it could never
+  pay; caravan already counts an actor's own caps and its container's (caravan.md §3).
+  Whether the original adds the two for every vendor: observer check 9033-merchant-own-caps]. Without a merchant container, the actor's
+  own inventory is used [design], less what the actor has equipped (the weapon in its
+  hands, the armour it wears; a stack with one unit equipped is left out whole)
+  [design, #6941: the Traveling Merchant `VES09Merchant01REF` near Boulder City has no
+  XMRC and no faction with a vendor container; what the original lists for him is not
+  observed].
+- **Owned items lying at a merchant's stand** are not in its barter list [design: the
+  stock is the merchant container's alone]. Open question (#3350, observer check 256):
+  Bitter Springs Infirmary Blues (VMS40) sends the player to Blake for two books
+  (`VBSPsychologyBook` 0x00134995, `VBSPediatricsBook` 0x00134996). They are not in his
+  merchant container or its leveled lists, and no script gives them out. Each is one
+  persistent reference owned by Blake (XOWN 0x000F1863) on his stand in WastelandNVmini
+  (`VBSPsychologyBookREF` 0x00178DB0 on the upper shelf, `VBSPediatricsBookREF`
+  0x00178DAF on the lower one) [observed: FalloutNV.esm]. In NVForever both are drawn
+  there and can be taken (a theft from Blake), which completes objectives 20 and 40
+  [observed: 2026-11-22, smoke blake-books]. Whether the original also offers them in
+  Blake's barter list is not known.
 - **What the merchant sells** is limited to its service categories (AIDT "Buys/Sells",
   or its class's): the other items of its stock are held back; it buys anything
   [documented: GECK wiki Class; the categories: vendor-services.md §2].
@@ -151,6 +172,11 @@ screen's height):
   caps it holds, and the figure shows that amount [observed 2026-11-06: section 9].
 - **Quest items** cannot be sold [documented: GECK wiki Category:Items]; they are not
   listed [hypothesis].
+- **Keys (`KEYM`)** are not listed on either side of the barter menu (#3432)
+  [hypothesis: issue #3432 reports that keys do not appear in barter in the original
+  engine; not yet captured with a parity probe. Excluded from both player and merchant
+  lists regardless of item value or Quest Item flag; keys remain listed in the Pip-Boy
+  inventory (`Keyring` folder) and in container/pickpocket menus].
 - **Restocking** on two days of the week [documented: "Merchant Restocking"] is the
   simulation's (`fnv-sim` merchant restock days), not the menu's.
 - **The menu's code** for `MenuMode` is 1053 [hypothesis: the GECK wiki's list as
@@ -194,16 +220,130 @@ screen's height):
 - The container menu's note shows for a container whose record has the Respawns flag
   [hypothesis: every such container]; a refused trade's words show in the same place
   [design].
+- [documented, #5920] The deployed Stewie Tweaks `nvse_stewie_tweaks.ini` under
+  `[Tweaks]` reads `; add a warning in the subtitles bar if the opened container is set to respawn`
+  and `bContainerRespawnsMessage = 1`. Under `[Container Respawn Warning]` it reads
+  `sWarningText = Storing items here seems unsafe.`. The deployed Stewie Tweaks readme
+  describes the same subtitle and lists `sWarningText` and `bHideOnNPCs`.
+  The deployed text does not identify its release version. Only the INI and readme
+  were consulted for this behavior, with no DLL or third-party implementation
+  source inspection. [Stewie Tweaks documentation](https://www.nexusmods.com/newvegas/mods/66347?tab=docs)
+- [design, #5920] At open, the ordinary ContainerMenu uses
+  `World::container_respawns` for the container base, so the session's
+  `SetContainerRespawns` override takes precedence over the authored flag.
+  For a respawning container, an off toggle suppresses the warning. An on toggle
+  uses the non-empty `sWarningText` or the existing note. The shared Stewie INI
+  parser trims the value and removes inline `;` comments outside double quotes.
+  Both `"Safe warning." ; comment` and `Safe warning. ; comment` yield
+  `Safe warning.`. A semicolon inside a quoted span stays in the text, including
+  after an unmatched opening quote (`"unclosed ; comment`). The warning removes
+  double quotes only when one matching pair encloses the whole value and the
+  interior contains no double quotes. A lone `"`, unmatched quotes and multiple
+  quoted spans such as `"foo" "bar"` stay literal. The unwrapped text is trimmed,
+  so `""` and `"   "` use the existing note. An absent or invalid toggle (such as
+  `maybe`) also uses the existing note. The mod-owned lookup merges the base INI
+  beneath modular INIs as in [Stewie modular INIs](stewie-modular-inis.md).
+  Tiled `CM_Subtitle/string` and the hand-built menu share the open-time result.
+  The actor-container `bHideOnNPCs` behavior and refreshes of the flag while a
+  container stays open are outside this behavior.
 - The world behind is darkened by a third [observed] with the background picture's soft
   edges; its blur is not built (the message box note has the same gap).
 - `ShowBarterMenu` (fnv-game) opens the menu for scripts (MenuMode 1053) and asks the
   engine to draw it. From a dialogue choice the menu opens over the conversation, which
   waits under it and goes on when it closes [hypothesis: the original returns to the
-  conversation].
+  conversation]. The wait covers the line's follow-up too: a line whose end result script
+  opens a menu (barter, repair, recipe, a container, any other the engine draws) says
+  nothing more, no voice and no lip sync, until the menu is closed, and then goes on with its
+  follow-up or its choices (`Game::finish_line`, `Game::resume_after_menu`) [design; observed in NVForever: in the
+  barter line INFO 0x000F0B23 of topic `VDialogueVegasEast1EFitzTopic000` (speaker
+  `GnGFitz`, NPC_ 0x000F0B31) the end script opens the barter menu, and its follow-up INFO
+  0x001000D9 was spoken in the same frame, in front of the menu; the order in the original
+  game is not documented, so the hold is our choice]. The GECK wiki pages could not be
+  fetched for this note (bot check), so it is not cited as [documented]. Read with
+  `fnvtool dialogue lines --schema schemas/fnv --speaker GnGFitz <Data folder>
+  FalloutNV.esm`. A Goodbye line whose end script opens a menu still ends the conversation
+  at once; only the menu stays up.
 
 Not built: the BarterExit lines merchants say when the menu closes (GECK wiki Service Tab),
 the blur, the mods tile, the "Calculate Buy Price" perk entry point, repair at merchants. The
 menus from their files: §8.
+
+### 5.1 The merchant's owned loose items (#3350)
+
+- A merchant's barter list also offers the items it owns that lie loose in the world,
+  not in any container [observed: observer check 256 and its follow-up, 2026-11-28].
+  - Blake (`NVBlakeREF` 0x000F1866, at the Crimson Caravan) listed the two medical books
+    of Bitter Springs Infirmary Blues: `VBSPsychologyBook` and `VBSPediatricsBook`.
+    These are persistent references owned by him, lying on the ground.
+  - He also listed his owned loose Purified Water (0x000151A3, one row of 8) and
+    Whiskey (0x00032C75, one row of 4). These references are not persistent.
+  - Neither his merchant container (`VendorContainerBlake` 0x000FD56D) nor his own
+    inventory held any of them, before the menu opened or while it was open.
+  - The loose references stayed enabled while the menu was open.
+- NVForever offers the item references in the merchant's cell that are owned by its
+  base or its reference, enabled and not taken (`menu::model::owned_loose`).
+  - All units of one item make one row, together with any stock row of the same item.
+  - A quest item is offered too: Blake's books are quest items.
+  - Buying takes the stock's units first, then the loose references. Each reference
+    goes into the player's inventory, owned by no one, so it is bought, not stolen,
+    and it leaves the world as a pick-up would. The item's OnAdd then runs as for any
+    item reaching the player.
+- [hypothesis] The reach is the merchant's cell, by the counts. 7 of the 8 waters and
+  all 4 whiskeys lie in Blake's cell; the eighth water lies somewhere else.
+- [hypothesis] Only ownership by the merchant counts. Ownership by its faction or by
+  the cell was not checked.
+- [observed: a scan of the ten masters, 2026-11-28] 76 such items lie by 11 merchants.
+  Blake has 23, the merchant reference 0x000E6822 has 21 and Genaro (Freeside) 18;
+  the other eight have one to four each.
+
+### 5.2 Containers an Allow Sell faction owns, or a script moved (#6167)
+
+- A FACT record's Allow Sell flag (DATA bit 0x200) means "vendors of the faction may
+  sell items the faction owns" [documented: GECK Category:Factions;
+  docs/spec-notes/actor-behaviour.md §3].
+- Gun Runners' Arsenal (GunRunnersArsenal.esm) stocks its vendors only through containers
+  of its own [observed: `fnvtool esm` and `script decompile`, #6167]:
+  - 22 CONT records (`NVDLC05VendorContainerGunrunners` 0x01000981 and others), one
+    persistent reference each. Some are owned by the vendor NPC (`…MickAndRalphREF`
+    by `VFSMick`). Some are owned by a new faction with Allow Sell and no merchant
+    container (`…GunRunnersREF` by `NVDLC05VendortronFaction` 0x0100095E).
+  - Its setup quest adds the Vendortron to that faction and moves each container beside
+    its vendor (MoveTo, SetPos). No vanilla merchant container or vendor leveled list is
+    changed, and the Vendortron's XMRC stays the vanilla chest.
+  - So for its goods to be sold at all, the original's barter must read such containers.
+- Mick's chest [observed: fnvtool on the owner's GunRunnersArsenal.esm, 2026-12-06]:
+  - The CONT `NVDLC05VendorContainerMickAndRalph` has no script; it has a model, five
+    items and the Respawns flag.
+  - Its reference `NVDLC05VendorContainerMickAndRalphREF` 0x010009ED is persistent, owned
+    by `VFSMick` and placed in the holding cell `NVDLC05VendorChestsCell` 0x010009E5,
+    with all 15 of the add-on's vendor containers.
+  - The quest script `NVDLC05MQ00SCRIPT` moves them out. With Mick alive, his chest goes
+    to `SecretSalesMarkerREF` in his shop. With Mick dead, it is given to
+    `NVDLC05VendortronFaction` and moved to the Vendortron.
+  - Mick's own stock is his merchant container 0x00113216, a different container, which
+    the add-on does not change.
+- NVForever adds to the merchant's column the goods of each container reference now in
+  the merchant's cell, enabled and not deleted, apart from its stock, that is
+  (`menu::model::owned_stock`, `fnv_game::Game::allow_sell_factions`):
+  - owned by one of the merchant's factions with Allow Sell (`factions_of`, AddToFaction
+    included) [documented: the flag, above]; or
+  - owned by the merchant (its base or its reference) and in a cell other than the one
+    the plugin places it in, that is, moved there by a script [hypothesis: this is how
+    the original reaches Mick's chest, which no Allow Sell faction owns while he lives].
+    The cell now is the reference's saved state and the placed cell is the plugin's, so
+    this holds after a save and load.
+  - Rows of the same units are one row, with the stock's.
+  - Buying takes the stock's units first, then these containers', then owned loose items.
+  - What the player sells goes into the stock, and the caps are the stock's.
+- A container the merchant owns personally that is still where the plugin placed it is
+  not sold from: taking from it stays a theft [hypothesis: maintainer decision
+  2026-12-06 on #6193, until question 3 of observer check 6167-allow-sell-containers
+  answers]. Blake's five stand boxes at the Crimson Caravan Company (owned by him, XOWN
+  0x000F1863) are such containers [observed: smoke run of #6193 before the narrowing,
+  `barter: 0x000F1866 also sells from 5 owned container(s)`]; he no longer sells them.
+- [hypothesis] The reach is the merchant's cell, as for owned loose items (§5.1).
+  Whether a vanilla shop's other owned containers count, and whether one in another cell
+  does, is observer check `docs/handoff/observer-checks/6167-allow-sell-containers.md`.
 
 ## 6. Looking at one
 
@@ -212,7 +352,9 @@ menus from their files: §8.
   `NVF_PLAY_TEST_SHOT=<path.png>` it saves `<stem>-barter.png` and
   `<stem>-barter-trade.png`. With `*` it waits for a script to open one.
   `NVF_PLAY_TEST_BARTER_DELAY` gives it a delay of its own (else `NVF_PLAY_TEST_DELAY`),
-  so that it can run beside the container check. Its sounds: audio.md §12.
+  so that it can run beside the container check. `NVF_PLAY_TEST_BARTER_BUY=<item>` buys
+  the merchant's row of that item instead of its first (an owned loose item, #5913).
+  Its sounds: audio.md §12.
 - The dialogue path, Chet in the Goodsprings General Store:
   `NVF_PLAY_TEST_TALK="10:GSChetRef=for sale|leave" NVF_PLAY_TEST_BARTER="*"
   NVF_PLAY_TEST_SCRIPT_MENUS=0.3 nvforever --data <Data> --cell GSGeneralStore --play
@@ -358,7 +500,39 @@ with JIP on a footlocker; interface units; parts a to g, with their shots in the
 - **The buttons**: Take All 116 x 47 at -116, 0 of `CM_ButtonRect`, Exit 68 x 47 at -68, 45,
   hints "A)" and "E)" [observed: launchtest shot, which reads "Take All A)", unlike §3's
   earlier reading "R)"]. `ClickMenuTile` on Take All takes all and closes, no prompt, no
-  message after. The weight label "Wg   52/200", three spaces.
+  message after. The weight label "Wg   52/200", three spaces. NVForever writes the
+  setting `sInventoryWeight`'s word there and in the heading ("Weight   52/200" without a
+  plugin's text), and `sInventoryCaps`'s for the caps [design, #4495].
+
+### Vanilla UI Plus equipped marker (#5931)
+
+- [documented] Vanilla UI Plus (New Vegas) 9.48 uses a rect wrapper for the equipped marker.
+  The local Vortex deployment manifest attributes the menu XML and square prefab to
+  `Vanilla_UI_Plus_New_Vegas_948.1`, matching the ModDB release archive name.
+  `Data/menus/globals.xml` also declares `<_VUI+> 948 </_VUI+>`. The excerpt below is from
+  `Data/menus/container_menu.xml`. Only deployment metadata and loose XML were consulted
+  for the marker. No DLL or third-party implementation source was inspected.
+  [Vanilla UI Plus (New Vegas) 9.48 on ModDB](https://www.moddb.com/mods/vanilla-ui-plus/downloads/vanilla-ui-plus-nv)
+
+  ~~~xml
+  <rect name="CM_list_template_ItemMarker">
+      <include src="VUI+\square.xml" />
+      <visible> 0 </visible> <!-- Set in code -->
+  </rect>
+  ~~~
+
+  `Data/menus/prefabs/VUI+/square.xml` defines `_SquarePadding` and starts the nested image with
+  `<image name="square">` and `<_filename_0> square_filled.dds </_filename_0>`.
+  `ListItemText/x` adds `<add src="sibling(CM_list_template_ItemMarker)" trait="_SquarePadding" />`.
+- [design] The tiled ContainerMenu requires the first direct live tile child named
+  `CM_list_template_ItemMarker` to be an `image` or `rect`, and the first direct live tile
+  child named `ListItemText` to be `text`. This matches the writer's case-insensitive lookup.
+  Non-tile elements such as nested templates are skipped. The existing
+  writer sets the marker's `visible` trait for equipped items and loaded ammo. A rect's
+  nested image follows that visibility and the row text uses the authored padding. BarterMenu
+  requires an `image` because it sets the marker's `filename` directly. This describes the
+  historical image-only rule; see [Tiled BarterMenu rect row markers](#tiled-bartermenu-rect-row-markers)
+  for the current `rect` and `image` admission rule.
 
 What the tile path does with these, and where it differs:
 
@@ -433,6 +607,34 @@ What the tile path does with these, and where it differs:
     condition's part, arrows x 140.5 or 114.33, y 15, 16 x 20) and are not yet compared by eye:
     `tiles-container`'s `card_*` shots hold them (a weapon, armour, an aid item).
 
+
+### Optional ContainerMenu filter arrows (#5938)
+
+[documented] The Nexus release page describes Barter Categories Icons 0.1.8 as
+“Replaces vanilla text barter and container categories with icons.”
+[Barter Categories Icons 0.1.8](https://www.nexusmods.com/newvegas/mods/87508)
+
+[documented] The deployed plain-text NVSE startup script `gr_BarterCategories.txt` reports
+version 0.1.8. Its menu-open handler calls `BarterCategories/UnloadDefaultComponents.txt`,
+the deployed plain-text NVSE script containing the following verbatim ContainerMenu calls
+in script order.
+
+~~~text
+UnloadUIComponent "ContainerMenu/NOGLOW_BRANCH/CM_ItemsRect/CM_Items_LeftFilterArrow"
+UnloadUIComponent "ContainerMenu/NOGLOW_BRANCH/CM_ItemsRect/CM_Items_RightFilterArrow"
+UnloadUIComponent "ContainerMenu/NOGLOW_BRANCH/CM_ContainerRect/CM_Container_LeftFilterArrow"
+UnloadUIComponent "ContainerMenu/NOGLOW_BRANCH/CM_ContainerRect/CM_Container_RightFilterArrow"
+~~~
+
+The handler then calls `BarterCategories/InjectCategories.txt` to inject a
+category icon strip under each pane. The implementation details come from the deployed
+loose scripts and XML. No DLL or third-party C++ implementation source was consulted.
+
+[design] Tiled ContainerMenu treats these four filter arrows as optional. An
+arrow present in the tree keeps its existing click, hover and wheel behavior.
+The normal required paths and row template still control fallback. This
+change applies to ContainerMenu, while BarterMenu retains its own required
+filter arrows.
 
 ## 9. The barter menu from its file (issue #1468)
 
@@ -593,7 +795,7 @@ and its reset on close, rendered flow alpha, physical/script key arbitration, pr
 and a real model sale appearing first on the merchant's side before acceptance.
 The fixtures use their own dimensions and expressions, never the game file's (#1512).
 
-[design: `tools/smoke/scenarios.toml`] New scenarios: `tiles-barter`,
+[design: `tools/smoke/scenarios/`] New scenarios: `tiles-barter`,
 `tiles-barter-quantity` (BarterMenu alone, including Cancel and blocked underlying
 clicks), and `barter-default-drawing`, through Chet's dialogue in GSGeneralStore
 using section 6's talk/barter aids and the currency/pistol recipe. They take 1280x720
@@ -611,3 +813,206 @@ or the engine's
 preserve the feedback without inventing a tile in the file. Blur uses the existing
 tile-menu blur path at radius 3
 [hypothesis for barter: the same shared presentation as the container].
+
+
+## Android alternate touch presentation
+
+[design: issue #2436, Android batch after qualified R9]
+An optional compact touch sheet presents the existing barter model, independently
+of whether its ordinary drawing selected native tiles or the hand-built fallback.
+This is an alternate mobile presentation, not native-file widget touch support.
+Both inventories have separate category/scroll controls and rows at least48 logical
+pixels high. A row tap only selects. Explicit One/All controls stage or take back
+units, the existing quantity prompt asks for large stacks, and only explicit Accept
+commits the existing trade. Cancel keeps the ordinary menu's Close semantics.
+
+[documented: menu/model.rs, menu.rs::apply_input, menu/barter.rs]
+The touch producer emits existing guarded MenuInput commands. Existing prices,
+merchant services, quest/live filtering, condition/mod identity, caps limit,
+quantity rules, script callbacks, sounds and item-transfer effects remain the
+authoritative consumers. No direct transfer, Use, invented discount or relaxed
+eligibility is introduced. Before an accepted touch action, the real inventory is
+checked again; changed rows or trade totals require a fresh selection/review.
+
+[design]
+The same logical rectangles paint and hit the sheet, clipped to the parent's
+current safe window and explicit full-window UI camera. A scrolling contact cannot
+stage an item or accept a trade. Sticky travel, one contact, guarded release and a
+same-batch commit barrier prevent row/category/quantity/Accept click-through.
+Quantity changes alone move no items. Small/invalid windows fail closed and retain
+the ordinary presentation rather than creating invisible targets.
+
+[design]
+KeyboardMouse remains the existing shared device identity for both finger and mouse.
+The parent observes actual physical mouse/navigation intent once: it hides/retires
+the sheet without altering hardware buttons, and the ordinary mouse/keyboard/pad
+consumers keep their behavior. A fresh touch restores the sheet while consuming
+that contact; the existing consumed controller-return touch restores presentation
+without an extra action or an extra restoration tap. The parent alone reads raw
+TouchInput, applies selector/platform/focus/modal admission and prioritizes barter
+over the underlying conversation. Original hand-built touch picking is filtered
+only for this sheet's owned/retired contacts, never for unrelated menus.
+
+[hypothesis: qualification plan]
+Authored App tests must run the actual MenuInput/apply_input consumer in both
+native-selected and fallback configurations, including both inventories, quantity,
+category, insufficient caps, changed row/trade, cancellation, source handoff and
+no duplicate actions. Source review, compilation, CPU execution and phone/readability
+acceptance are separate evidence; none is implied by this design note.
+
+[design]
+At the command boundary the adapter rechecks current safe insets, UI scale, window
+density/size/focus, full-window camera, device/platform admission, keyboard capture,
+free camera and fresh-menu state. A stale row, quantity session or quote is refused.
+Retired contact IDs are bounded at 32; exceeding that budget abandons proposals and
+captures until an actual neutral touch frame, without clearing hardware input.
+
+[design]
+Touch dispatch also checks the runtime's current top menu and active character
+creator. Barter and its own Quantity publication are admitted; an unrelated script
+modal opened after raw input retires the touch proposal. These checks apply only
+to this touch producer; ordinary keyboard/mouse/controller consumers are unchanged.
+
+[design]
+Accept and quantity controls use a one-shot internal command envelope. The existing
+MenuInput consumer resolves it immediately before its ordinary mutation, checking
+the exact current basket/quote or quantity row and confirmed amount. Earlier queued
+menu commands cannot change what a touch confirmation commits. One typed guard is
+retained; rejected, consumed or canceled tokens do not replay. Ordinary commands
+and their sounds, callbacks and effects retain the existing execution path.
+
+[design]
+The same consumer context check covers selection, staging, scrolling, category and
+Close, so a later modal cannot receive a touch intended for the underlying trade.
+Scroll resolves a fixed Focus/Scroll pair through the original effects body with no
+interleaving. An obsolete token cannot discard a newer live guard; only its matching
+token is consumed, including when an existing row guard drops that command.
+
+
+### Ordinary-menu touch and independent typography
+
+[design] The optional finger route keeps the existing native or hand-built
+buying/selling presentation. Its independent menu size changes the existing
+font metrics, wrapping and row measurement within the same viewport; the painter
+and hit geometry use the same current size. The default 100% retains the prior
+row law. Hand-built rows keep at least their original 51-unit height so markers
+remain inside adjacent rows; an XML row's larger explicit height is retained.
+A changed effective saved size cancels a held proposal, including A-to-B-to-A;
+setting an equivalent quantized value preserves it. Other ordinary prompts keep
+their existing size; the actual barter quantity prompt follows barter size.
+
+The touch adapter compares the actual painted size, interface-unit scale,
+window/camera, insets and live source before the original consumer acts. It does
+not zoom the entire canvas or synthesize a mouse click. Quantity-meter dragging
+uses the composed original Amount consumer and preserves these size/source
+guards, including acknowledged same-geometry repaint. R41 compiled these adapters
+and passed all thirteen ordinary barter/typography controls. Its nine quantity-meter
+cases failed; R42 subsequently passed all nine original cases. R43 passed all
+thirteen, including the adapted context observation distinguished below.
+
+
+## Ordinary touch quantity meter
+
+[design] The ordinary barter prompt's meter supports a held finger, as its
+existing mouse meter does. Start and movement propose only the amount under the
+current painted meter, clamped at its ends even when the owned finger leaves
+its footprint. A separate Confirm still stages the quantity; a separate trade
+Accept still moves inventory/caps. Lists keep their existing browse-only drag.
+
+[design] Every changed sample uses the existing one-shot MenuInput consumer and
+its exact quantity/row/trade/frame/source guards. Only an acknowledged original
+Amount application updates the held contact's expected quantity. Its own
+hand-built redraw may replace the meter entity once at the same geometry;
+unrelated replacements and native tile-ID changes do not inherit the owner.
+Foreign quantity edits and cancel/reopen in one command queue retire the old
+contact. Same-value samples coalesce without dirtying the view. Raw cancellation
+discards an unapplied sample and retains the last applied amount; it does not
+confirm or undo a previously applied meter edit. Secondary fingers cannot press
+Confirm for the owning finger. Hardware, modal, window and settings priority
+retain their existing cancellation/neutral/return behavior.
+
+[design] Continuous native samples are guarded Amount commands, without physical
+input synthesis or PointerState writes. A stationary native End retains its real
+native click pulse only when its endpoint still hits that same meter. A subslop
+End just outside it remains an amount clamp, never a click on a nearby button.
+
+[design] Authored Apps exercise actual hand-built Taffy/fill
+geometry and the existing native QuantityMenu writer/amount text, actual raw
+input and original apply_input, including density/nonunit Bevy UiScale and a
+large-stack short edge crossing. Native prompt XML is authored test data; it does
+not establish full game-file/class lifecycle, GPU pixels or physical-phone acceptance.
+
+[qualification] R41 source `a18b10ae`, actual checkout `54f8997b`, compiled and
+executed all nine meter cases, which failed. Eight native cases reached missing
+drawn-meter geometry in their shared fixture; the physical hand-built control
+applied amount 2, then failed the next drag expectation of 6. The corrected native
+fixture retains a drawn meter parent with its original writer/text identity and a
+full-size hit-testable child. All nine complete case bodies and their effect
+assertions remain. R42 source `e5b00f0b`, actual checkout `56793aa7`, executed
+these corrections and passed all nine original cases. This is a combined-source
+CPU result, without physical-phone or full original-menu acceptance.
+
+[design] Only a hand-built Barter meter participates in physical leaf retention.
+Its original Amount consumer must acknowledge the exact requested change before
+the painter can reuse the already-Pressed leaf across that amount-only redraw.
+The full painted prompt, row/trade/status, font size, window/camera, density,
+interface scale, insets, original Node style and first accepted geometry must
+still agree. Another command, prompt replacement or changed context retires that
+leaf; an equivalent saved size preserves it. The first accepted geometry is kept
+through the held chain rather than reconstructed after each redraw. This creates
+no new raw input reader, PointerState writer, quantity effect or input owner.
+
+[design] Ordinary meters retain their existing PointerState/RelativeCursorPosition
+admission without a retention component. Additional geometry is optional for that
+route and required only by known painted retention. Partial-window fresh clicks
+retain the original consumer without promising retained dragging. Container and
+Inventory meters keep their original route; changing only Barter size cannot
+retire their unchanged source. A separate Confirm and trade Accept still own the
+effects. One retained leaf and its paint snapshot are bounded; no FPS improvement
+or allocation reduction is claimed.
+
+[qualification] Four additional App cases cover competing commands, context and
+geometry retirement with fresh recovery, partial-viewport original clicks, and an
+unrelated Container control. The existing component-only Inventory switching and
+release case is unchanged. R42 executed all thirteen: twelve passed and the new
+context case failed an interactive-hit witness while observing deliberately
+translated, invalidated geometry. The reported right-edge hit was the actual
+neighboring amount-step arrow. The follow-up reads computed geometry for only
+that transient change observation; the four hit witnesses remain at actual meter
+samples and fresh recovery, with all thirteen context causes and later refusal,
+hardware, amount and effect assertions retained. This explicit fixture-observation
+adaptation was unexecuted at that checkpoint. R43 source `1c1b96bb`, actual
+checkout `a53b0978`, subsequently passed all thirteen cases. This is an actual CPU
+result for the combined source; production input and quantity effects are
+unchanged, and physical-phone acceptance remains open.
+
+## Wave 6D-9 `SetMerchantContainer` non-persistent handling
+
+- **`SetMerchantContainer` non-persistent refusal is non-aborting** [observed: 2026-11-25, Fallout: New Vegas 1.4.0.525 (040020D0) + xNVSE 6.4.9 + JIP LN NVSE 57.30 (5730), 10 official base masters, GSDocMitchellHouse (0x00103DF9), isolated clean-room staging (read-only PrintToConsole; zero writes to game install or Saves), committed catalog `tools/capture/nvse/catalogs/wave6d9_dialogue_quests_containers_barter.json`, `w6d9_35_merchant_container_get_set_persistent_vs_temp`: `PROBE|w6d9_35_merchant_container_get_set_persistent_vs_temp|chet=1,trudy=1,doc=1|npc(0=0,pers=1)|tmp(st=2,keepD=1,nowT=0)`; no DLL, PDB, or third-party source consulted]: passing a dynamically spawned non-persistent container completes the calling script (`st=2`) and leaves the prior persistent merchant container intact (`keepD=1, nowT=0`).
+
+### Synchronous item-menu filter updates on script clicks
+
+**[design, #6422]** When a script invokes `ClickMenuButton` or `ClickMenuTile` on an open `ContainerMenu` (1008) or `BarterMenu` (1053) category heading or filter arrow (`CM_ItemsTitle`, `CM_ContainerTitle`, `BM_ItemsTitle`, `BM_ContainerTitle`, or the corresponding `*FilterArrow` tiles), `fnv-game` synchronously advances that menu's JIP item filter state (honoring `bSynchronizeContainerCategories`), queues one pending model category delta, and records the already-applied script clicks so `tiles::input::follow_item_menu` does not double-advance when `ui_pointer` drains on the next frame. `MenuPlugin` forwards those pending deltas into `MenuInput` on the same frame and publishes `ItemMenuView` / `BarterView` after `apply_input`, so an immediate `GetMenuItemFilter` call in the same click handler and subsequent polls read the updated category filter without lag.
+
+### Code mod barter price hook
+[design] The crate-level barter quote uses `BarterPriceInput { vendor: u32,
+item: u32, buying: bool, base: f64 }`, returning
+`BarterPriceOutput { caps: f64 }` in the inclusive range 0–u32::MAX.
+
+### Tiled BarterMenu without filter arrows
+
+**[design]** Tiled `BarterMenu` admits a tree with any of its four filter arrows
+(`BM_Items_LeftFilterArrow`, `BM_Items_RightFilterArrow`, `BM_Container_LeftFilterArrow`,
+`BM_Container_RightFilterArrow`) absent or unloaded, matching `ContainerMenu`. Authored
+arrows retain their pointer click and category bindings; the titles, list and scroll
+controls, purses, item card, and Accept and Exit buttons remain required.
+
+### Tiled BarterMenu rect row markers
+
+**[design]** Tiled `BarterMenu` accepts an `image` or `rect` as the first direct live child
+named `BM_list_template_ItemMarker`, matching the writer's case-insensitive child lookup
+(non-tile elements such as nested templates are skipped). When the marker is a `rect`
+wrapper, only its `visible` trait is written (`*bartered || shown.equipped`), matching
+`ContainerMenu` (`#5931` / `#5943`) so nested images follow the wrapper's visibility and
+authored row padding stays intact. Stock `<image>` markers retain the existing `visible`
+and `filename` (`square.dds` / `square_filled.dds`) writes.

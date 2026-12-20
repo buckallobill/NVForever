@@ -4,6 +4,10 @@
 
 #[path = "compile/inline_surplus_operands.rs"]
 mod inline_surplus_operands;
+#[path = "compile/extender_params.rs"]
+mod extender_params;
+#[path = "compile/quoted_lines.rs"]
+mod quoted_lines;
 
 use fnv_script::compile::{compile, Compiled, Env, FormInfo, Seed, PLAYER};
 use fnv_script::unit::RefSlot;
@@ -70,6 +74,31 @@ fn build(src: &str) -> (Compiled, Program) {
 
 fn body(p: &Program) -> &[Stmt] {
     &p.blocks[0].body
+}
+
+#[test]
+fn utf8_script_string_keeps_its_byte_length() {
+    // Do not change the process-wide page for other tests running in parallel.
+    if std::env::var_os("NVF_SCRIPT_TEST_UTF8").is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "utf8_script_string_keeps_its_byte_length"])
+            .env("NVF_SCRIPT_TEST_UTF8", "1")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+        return;
+    }
+    fnv_util::text::set_code_page(fnv_util::text::CodePage::Utf8);
+    let label = "한글 Test 漢字";
+    let (compiled, program) = build(&format!(
+        "begin GameMode\nplayer.PlayIdle \"{label}\"\nplayer.Disable\nend"
+    ));
+    let [Stmt::Call { call }, Stmt::Call { .. }] = body(&program) else {
+        panic!("expected two calls");
+    };
+    assert_eq!(call.args, [Arg::String(label.into())]);
+    let encoded = [(label.len() as u16).to_le_bytes().as_slice(), label.as_bytes()].concat();
+    assert!(compiled.bytes.windows(encoded.len()).any(|bytes| bytes == encoded));
 }
 
 fn ops(e: &Expr) -> Vec<String> {
@@ -636,10 +665,13 @@ fn a_type_error_is_reported_and_the_script_goes_on() {
 
 #[test]
 fn tostring_and_tonumber() {
-    let h = run("string_var s\nfloat n\nbegin GameMode\nlet s := ToString 42\nlet n := (ToNumber \"12\") * 2\nend");
+    let h = run("string_var s\nfloat n\nstring_var sl\nstring_var sm\nbegin GameMode\nlet s := ToString 42\nlet n := (ToNumber \"12\") * 2\nlet sl := ToString (Ar_List 1, 2)\nlet sm := ToString (Ar_Map \"k\"::5)\nend");
     // ToNumber is NVSE-aware, so without the parentheses its argument would be "12" * 2.
     assert_eq!(h.text(1), "42");
     assert_eq!(h.0[&2], Value::Num(24.0));
+    // List arrays and stringmaps format as "NULL" [observed: b3_core_05_tostring_array_map].
+    assert_eq!(h.text(3), "NULL");
+    assert_eq!(h.text(4), "NULL");
 }
 
 // ---- arrays (task B3, the D2 functions) -------------------------------------------------
@@ -689,6 +721,73 @@ fn array_functions() {
 }
 
 #[test]
+fn ar_find_erase_unique_handle_uninitialized_and_null_arrays() {
+    let h = run(
+        "array_var uninit\n\
+         array_var nul\n\
+         array_var u1\n\
+         array_var u2\n\
+         array_var live\n\
+         array_var dedup\n\
+         float f1\n\
+         float f2\n\
+         float f3\n\
+         float e1\n\
+         float e2\n\
+         float e3\n\
+         float e4\n\
+         float s1\n\
+         float s2\n\
+         float s3\n\
+         begin GameMode\n\
+         let nul := Ar_Null\n\
+         let f1 := Ar_Find 1, uninit\n\
+         let f2 := Ar_Find \"x\", nul\n\
+         let f3 := Ar_Find 1, nul, 0:5\n\
+         let e1 := Ar_Erase uninit\n\
+         let e2 := Ar_Erase uninit, 0\n\
+         let e3 := Ar_Erase nul, 0:999\n\
+         let u1 := Ar_Unique uninit\n\
+         let u2 := Ar_Unique nul\n\
+         let s1 := Ar_Size u1\n\
+         let s2 := Ar_Size u2\n\
+         let live := Ar_List 10, 20, 10, 30\n\
+         let e4 := Ar_Erase live, (Ar_Find 999, live)\n\
+         let dedup := Ar_Unique live\n\
+         let s3 := Ar_Size dedup\n\
+         end",
+    );
+    assert_eq!(h.0[&7], Value::Num(fnv_script::vm::BAD_NUMERIC_INDEX));
+    assert_eq!(h.0[&8], Value::Num(fnv_script::vm::BAD_NUMERIC_INDEX));
+    assert_eq!(h.0[&9], Value::Num(fnv_script::vm::BAD_NUMERIC_INDEX));
+    assert_eq!(h.0[&10], Value::Num(0.0));
+    assert_eq!(h.0[&11], Value::Num(0.0));
+    assert_eq!(h.0[&12], Value::Num(0.0));
+    assert_eq!(h.0[&13], Value::Num(0.0), "Ar_Erase with Ar_BadNumericIndex erases 0");
+    assert_eq!(h.0[&14], Value::Num(-1.0), "Ar_Unique on uninit returns Ar_Null");
+    assert_eq!(h.0[&15], Value::Num(-1.0), "Ar_Unique on Ar_Null returns Ar_Null");
+    assert_eq!(h.0[&16], Value::Num(3.0), "Ar_Unique on [10, 20, 10, 30] keeps 3 unique items");
+}
+
+#[test]
+fn ar_find_erase_unique_reject_non_array_non_zero_values() {
+    let t = table();
+    for src in [
+        "float f\nbegin GameMode\nlet f := Ar_Find 1, \"not_an_array\"\nend",
+        "float f\nbegin GameMode\nlet f := Ar_Find 1, 42\nend",
+        "float f\nbegin GameMode\nlet f := Ar_Erase \"not_an_array\", 0\nend",
+        "float f\nbegin GameMode\nlet f := Ar_Erase 42, 0:5\nend",
+        "array_var a\nbegin GameMode\nlet a := Ar_Unique \"not_an_array\"\nend",
+        "array_var a\nbegin GameMode\nlet a := Ar_Unique 42\nend",
+    ] {
+        let (c, p) = build(src);
+        let mut h = host_for(&c);
+        let r = Vm::new(&t, &mut h, RunOpts { strict: true, ..RunOpts::default() }).run(&p.blocks[0].body);
+        assert!(matches!(r, Err(fnv_script::vm::VmError::Type(_))), "expected VmError::Type for {src}, got {r:?}");
+    }
+}
+
+#[test]
 fn temporary_arrays_are_freed() {
     let h = run("array_var a\nfloat n\nbegin GameMode\nlet n := Ar_Size (Ar_List 1, 2, 3)\nlet a := Ar_List (Ar_List 1), 2\nlet a := Ar_Null\nend");
     assert_eq!(h.0[&2], Value::Num(3.0));
@@ -734,10 +833,89 @@ fn big_numbers_in_g_are_scientific() {
 }
 
 #[test]
+fn eval_truthiness_for_arrays_and_strings() {
+    // [observed: 2026-11-23 & 2026-11-24, GSDocMitchellHouse (0x00103DF9), Fallout: New
+    // Vegas 1.4.0.525, xNVSE 6.4.9 with the 10 official base masters, probes
+    // `core_05_eval_empty_array_and_string_truth` (1,0,1,1),
+    // `core_24_eval_string_var` / `#3679` `core_24_string_var_destruct_zero`
+    // (eval s: 1->0 across sv_Destruct, eval sEmp=1, eval (!sEmp)=0,
+    // eval (sEmp && 5)=1, eval a1=1, eval a2=1, eval ar_Null=0, eval (!a1)=0,
+    // eval (!aNull)=1), and `w4d_03_eval_empty_str_lit` (#3802 / PR #3803:
+    // `PROBE|w4d_03_eval_empty_str_lit|lit0(cmp=1,val=0)|lit1(cmp=1,val=1)|con0Inline(cmp=0,val=-9)|c0=1,c1=1|v0=1,v1=1|saLit0(1:0)|saLit1(1:1)|saV0(1:1)`,
+    // covering both `if eval` and standalone `eval` on bare `""`, `"abc"`, and allocated
+    // empty `string_var`)]:
+    // initialized empty arrays and allocated string_vars (even empty) evaluate truthy (1);
+    // ar_Null, uninitialized or sv_Destruct-ed string_vars, and bare `""` literals
+    // evaluate 0. Standalone `(eval ...)` coerces arrays (including array ID >= 2)
+    // and strings to 1/0 while preserving numeric passthrough (`eval 5 == 5`, #2275
+    // [design]).
+    let h = run(
+        "array_var aEmp\narray_var aTwo\narray_var aNul\nstring_var sUninit\nstring_var sEmp\nstring_var sNon\n\
+         int bAE\nint bAN\nint bSU\nint bSE\nint bSN\nint bBefore\nint bAfter\nint bNotEmp\nint bNotUninit\nint bAnd\n\
+         int bArrTwo\nint bArrNull\nint bNum\nint bEvalEmp\nint bNotArr\nint bNotArrNull\nint bIfEmpAnd\n\
+         string_var sConEmp\nint bLitEmpty\nint bLitNon\nint bEvalLitEmpty\nint bEvalLitNon\nint bConEmp\n\
+         begin GameMode\n\
+         let aEmp := ar_Construct \"array\"\n\
+         let aTwo := ar_Construct \"array\"\n\
+         let aNul := ar_Null\n\
+         let sEmp := \"\"\n\
+         let sNon := \"x\"\n\
+         let sConEmp := sv_Construct \"%z\" sEmp\n\
+         if eval aEmp\n  let bAE := 1\nendif\n\
+         if eval aNul\n  let bAN := 1\nendif\n\
+         if eval sUninit\n  let bSU := 1\nendif\n\
+         if eval sEmp\n  let bSE := 1\nendif\n\
+         if eval sNon\n  let bSN := 1\nendif\n\
+         if eval \"\"\n  let bLitEmpty := 1\nendif\n\
+         if eval \"abc\"\n  let bLitNon := 1\nendif\n\
+         let bEvalLitEmpty := eval \"\"\n\
+         let bEvalLitNon := eval \"abc\"\n\
+         if eval sConEmp\n  let bConEmp := 1\nendif\n\
+         let bBefore := eval sNon\n\
+         sv_Destruct sNon\n\
+         let bAfter := eval sNon\n\
+         let bNotEmp := !sEmp\n\
+         let bNotUninit := !sUninit\n\
+         let bAnd := (sEmp && 5) + (sUninit && 5)\n\
+         let bArrTwo := eval aTwo\n\
+         let bArrNull := eval aNul\n\
+         let bNum := eval 5\n\
+         let bEvalEmp := eval sEmp\n\
+         let bNotArr := eval (!aTwo)\n\
+         let bNotArrNull := eval (!aNul)\n\
+         if eval (sEmp && 5)\n  let bIfEmpAnd := 1\nendif\n\
+         end",
+    );
+    let get = |k: u16| h.0.get(&k).copied().unwrap_or(Value::ZERO);
+    assert_eq!(get(7), Value::Num(1.0), "initialized empty array is truthy");
+    assert_eq!(get(8), Value::Num(0.0), "ar_Null is falsy");
+    assert_eq!(get(9), Value::Num(0.0), "uninitialized string_var is falsy");
+    assert_eq!(get(10), Value::Num(1.0), "initialized empty string_var is truthy");
+    assert_eq!(get(11), Value::Num(1.0), "non-empty string_var is truthy");
+    assert_eq!(get(12), Value::Num(1.0), "eval sNon before sv_Destruct is 1");
+    assert_eq!(get(13), Value::Num(0.0), "eval sNon after sv_Destruct is 0");
+    assert_eq!(get(14), Value::Num(0.0), "!sEmp is 0");
+    assert_eq!(get(15), Value::Num(1.0), "!sUninit is 1");
+    assert_eq!(get(16), Value::Num(5.0), "sEmp && 5 == 5, sUninit && 5 == 0");
+    assert_eq!(get(17), Value::Num(1.0), "eval aTwo (array ID >= 2) coerces to 1, not raw array ID");
+    assert_eq!(get(18), Value::Num(0.0), "eval ar_Null coerces to 0");
+    assert_eq!(get(19), Value::Num(5.0), "eval 5 preserves numeric passthrough (#2275)");
+    assert_eq!(get(20), Value::Num(1.0), "eval sEmp (empty alive string_var) is 1");
+    assert_eq!(get(21), Value::Num(0.0), "eval (!aTwo) is 0");
+    assert_eq!(get(22), Value::Num(1.0), "eval (!aNul) is 1");
+    assert_eq!(get(23), Value::Num(1.0), "if eval (sEmp && 5) is truthy");
+    assert_eq!(get(25), Value::Num(0.0), "if eval \"\" bare empty string literal is falsy (w4d_03)");
+    assert_eq!(get(26), Value::Num(1.0), "if eval \"abc\" bare non-empty string literal is truthy (w4d_03)");
+    assert_eq!(get(27), Value::Num(0.0), "eval \"\" bare empty string literal coerces to 0 (w4d_03)");
+    assert_eq!(get(28), Value::Num(1.0), "eval \"abc\" bare non-empty string literal coerces to 1 (w4d_03)");
+    assert_eq!(get(29), Value::Num(1.0), "if eval sConEmp (sv_Construct empty string_var) is truthy (w4d_03)");
+}
+
+#[test]
 fn format_signs_and_huge_fields() {
-    // %g writes -0 as 0 [hypothesis], %f keeps its sign [observed: "%.4f" of -0 reads
-    // "-0.0000" in the original, #1919], + never doubles a minus, and a huge precision or
-    // width is cut (#1145 review, #1134) [hypothesis: the C library's forms].
+    // %g and %f both preserve -0's minus sign [observed: w6d5_01_printf_negzero_flags_width,
+    // "%.4f" of -0 reads "-0.0000" (#1919), "%g" of -0 reads "-0"], + never doubles a minus,
+    // and a huge precision or width is cut (#1145 review, #1134) [hypothesis: C library forms].
     let h = run("string_var s
 string_var t
 string_var u
@@ -746,7 +924,7 @@ let s := Sv_Construct \"%g|%+.2f|%+g|%05.1f\", -0, -0, -2.5, -1.5
 let t := Sv_Construct \"%.4000000000f|%4000000000g\", 1, 2
 let u := Sv_Construct \"%.4f|%.4f|%+.1f\", -0, 0, 0
 end");
-    assert_eq!(h.text(1), "0|-0.00|-2.5|-01.5");
+    assert_eq!(h.text(1), "-0|-0.00|-2.5|-01.5");
     assert_eq!(h.text(3), "-0.0000|0.0000|+0.0");
     assert!(h.text(2).len() < 1200, "{}", h.text(2).len());
 }
@@ -900,7 +1078,7 @@ string_var c
 begin GameMode
 let d := IsDigit 55
 let u := ToUpper 97
-let a := CharToAscii \"Az\"
+let a := CharToAscii \"A\"
 let b := GetBit 5, 2
 let s := SetBit 0, 3
 let x := LogicalXor 6, 3
@@ -1054,7 +1232,7 @@ end",
 }
 
 /// Tale of Two Wastelands' start-up checks pass for the plugins built into the engine:
-/// Stewie's Tweaks at TTW's minimum 941 and its own ttw_nvse (ext-version.md §5).
+/// Stewie's Tweaks at 970 (above TTW's minimum 941, #3184) and its own ttw_nvse (ext-version.md §5).
 #[test]
 fn ttws_plugin_checks_find_the_plugins_built_in() {
     let h = run(
@@ -1067,9 +1245,84 @@ let t := IsPluginInstalled \"ttw_nvse\"
 let u := IsPluginInstalled \"Not A Plugin\"
 end",
     );
-    assert_eq!(h.0[&1], Value::Num(941.0));
+    assert_eq!(h.0[&1], Value::Num(975.0));
     assert_eq!(h.0[&2], Value::Num(1.0));
     assert_eq!(h.0[&3], Value::Num(0.0));
+}
+
+#[test]
+fn lutana_nvse_plugin_alias_reports_installed_case_insensitively() {
+    let h = run(
+        "float lo
+float hi
+float v_lo
+float v_mix
+float ln
+begin GameMode
+let lo := IsPluginInstalled \"lutana_nvse\"
+let hi := IsPluginInstalled \"LUTANA_NVSE\"
+let v_lo := GetPluginVersion \"lutana_nvse\"
+let v_mix := GetPluginVersion \"Lutana_NVSE\"
+let ln := GetLNVersion
+end",
+    );
+    assert_eq!(h.0[&1], Value::Num(1.0));
+    assert_eq!(h.0[&2], Value::Num(1.0));
+    assert_eq!(h.0[&3], Value::Num(19.0));
+    assert_eq!(h.0[&4], Value::Num(19.0));
+    assert_eq!(h.0[&5], Value::Num(57.3));
+}
+
+#[test]
+fn plugins_plus_reports_installed_and_unregistered_aliases_stay_absent() {
+    let h = run(
+        "float i_pl
+float i_pl_hi
+float v_pl
+float i_pp
+float i_vp
+float v_pp
+float v_vp
+begin GameMode
+let i_pl := IsPluginInstalled \"Plugins+\"
+let i_pl_hi := IsPluginInstalled \"PLUGINS+\"
+let v_pl := GetPluginVersion \"plugins+\"
+let i_pp := IsPluginInstalled \"ppNVSE\"
+let i_vp := IsPluginInstalled \"VanillaPluginsPlus\"
+let v_pp := GetPluginVersion \"ppNVSE\"
+let v_vp := GetPluginVersion \"VanillaPluginsPlus\"
+end",
+    );
+    assert_eq!(h.0[&1], Value::Num(1.0));
+    assert_eq!(h.0[&2], Value::Num(1.0));
+    assert_eq!(h.0[&3], Value::Num(9999.0));
+    assert_eq!(h.0[&4], Value::Num(0.0));
+    assert_eq!(h.0[&5], Value::Num(0.0));
+    assert_eq!(h.0[&6], Value::Num(-1.0));
+    assert_eq!(h.0[&7], Value::Num(-1.0));
+}
+
+#[test]
+fn itr_nvse_reports_installed_at_its_observed_version() {
+    // #9040: Trooper Uncut asks for ITR NVSE 2.1.5 or newer; ITR's functions and events
+    // are built, so it is reported as the original names it [observed, operator report:
+    // itr230, `itr-nvse` 20300].
+    let h = run(
+        "float i_itr
+float i_up
+float v_itr
+float new_enough
+begin GameMode
+let i_itr := IsPluginInstalled \"itr-nvse\"
+let i_up := IsPluginInstalled \"ITR-NVSE\"
+let v_itr := GetPluginVersion \"itr-nvse\"
+let new_enough := GetPluginVersion \"itr-nvse\" >= 20105
+end",
+    );
+    assert_eq!(h.0[&1], Value::Num(1.0));
+    assert_eq!(h.0[&2], Value::Num(1.0));
+    assert_eq!(h.0[&3], Value::Num(20300.0));
+    assert_eq!(h.0[&4], Value::Num(1.0));
 }
 
 #[test]
@@ -1139,6 +1392,143 @@ end",
     assert_eq!(h.0[&8], Value::Num(1.0));
     assert_eq!(h.text(9), "Pepeglare snig");
     assert_eq!(h.text(10), "005");
+}
+
+#[test]
+fn anh_wave4_degrees_scancode_and_guards() {
+    // [observed: 2026-11-23, GSDocMitchellHouse (0x00103DF9), Fallout: New Vegas
+    // 1.4.0.525 + xNVSE 6.4.9 + AnhNVSE 131 with the 10 official base masters, probes
+    // anh_01..anh_05, anh_09, anh_10]: GetAngleQuadrant and QFromAxisAngleAlt take
+    // degrees, ScancodeToChar returns uppercase letters and DirectInput key names, and
+    // Ar_Max/Ar_Min/Ar_RangeMath return safe 0 [design] on empty/string arrays.
+    let h = run(
+        "float q0
+float q45
+float q90
+float q135
+float q180
+float q225
+float q270
+float q315
+float qNeg45
+float qNegHalf
+float q0w
+float q0z
+float q90w
+float q90x
+float q90y
+float q90z
+float qSmallZ
+float eMax
+float eMin
+float eRng
+float sMax
+float lerpMid
+float lerpEx2
+float lerpExNeg
+string_var kEsc
+string_var kF1
+string_var kE
+string_var kA
+string_var kNone
+string_var kMouse
+string_var kSpace
+string_var kUp
+string_var k220
+string_var kZero
+string_var kNeg
+string_var k221
+string_var k255
+array_var aAxis
+array_var aQ
+array_var aEmpty
+array_var aStrs
+array_var aA
+array_var aB
+array_var aL
+begin GameMode
+let q0 := GetAngleQuadrant 0
+let q45 := GetAngleQuadrant 45
+let q90 := GetAngleQuadrant 90
+let q135 := GetAngleQuadrant 135
+let q180 := GetAngleQuadrant 180
+let q225 := GetAngleQuadrant 225
+let q270 := GetAngleQuadrant 270
+let q315 := GetAngleQuadrant 315
+let qNeg45 := GetAngleQuadrant -45
+let qNegHalf := GetAngleQuadrant -0.5
+let aAxis := ar_List 0, 0, 1
+let aQ := QFromAxisAngleAlt aAxis 0
+let q0w := aQ[0]
+let q0z := aQ[3]
+let aQ := QFromAxisAngleAlt aAxis 90
+let q90w := aQ[0]
+let q90x := aQ[1]
+let q90y := aQ[2]
+let q90z := aQ[3]
+let aQ := QFromAxisAngleAlt aAxis 1.570796
+let qSmallZ := aQ[3]
+let aEmpty := ar_Construct \"array\"
+let eMax := Ar_Max aEmpty
+let eMin := Ar_Min aEmpty
+let eRng := Ar_RangeMath aEmpty
+let aStrs := ar_List \"alpha\", \"beta\"
+let sMax := Ar_Max aStrs
+let aA := ar_List 0, 0, 0
+let aB := ar_List 10, 20, 30
+let aL := V3Lerp aA aB 0.5
+let lerpMid := aL[1]
+let aL := V3Lerp aA aB 2
+let lerpEx2 := aL[0]
+let aL := V3Lerp aA aB -1
+let lerpExNeg := aL[0]
+let kEsc := ScancodeToChar 1
+let kF1 := ScancodeToChar 59
+let kE := ScancodeToChar 18
+let kA := ScancodeToChar 30
+let kNone := ScancodeToChar 999
+let kMouse := ScancodeToChar 256
+let kSpace := ScancodeToChar 57
+let kUp := ScancodeToChar 200
+let k220 := ScancodeToChar 220
+let kZero := ScancodeToChar 0
+let kNeg := ScancodeToChar -1
+let k221 := ScancodeToChar 221
+let k255 := ScancodeToChar 255
+end",
+    );
+    assert_eq!(h.0[&1], Value::Num(1.0), "0 deg -> Q1");
+    assert_eq!(h.0[&2], Value::Num(1.0), "45 deg -> Q1");
+    assert_eq!(h.0[&3], Value::Num(2.0), "90 deg -> Q2");
+    assert_eq!(h.0[&4], Value::Num(2.0), "135 deg -> Q2");
+    assert_eq!(h.0[&5], Value::Num(3.0), "180 deg -> Q3");
+    assert_eq!(h.0[&6], Value::Num(3.0), "225 deg -> Q3");
+    assert_eq!(h.0[&7], Value::Num(4.0), "270 deg -> Q4");
+    assert_eq!(h.0[&8], Value::Num(4.0), "315 deg -> Q4");
+    assert_eq!(h.0[&9], Value::Num(4.0), "-45 deg -> Q4");
+    assert_eq!(h.0[&10], Value::Num(1.0), "-0.5 truncates to 0 -> Q1");
+    assert_eq!((h.0[&11], h.0[&12]), (Value::Num(1.0), Value::Num(0.0)), "0 deg -> [1,0,0,0]");
+    let half_sqrt2 = std::f64::consts::FRAC_1_SQRT_2;
+    assert!(matches!(h.0[&13], Value::Num(v) if (v - half_sqrt2).abs() < 1e-6), "90 deg w: {:?}", h.0[&13]);
+    assert!(matches!(h.0[&14], Value::Num(v) if v.abs() < 1e-6), "90 deg x: {:?}", h.0[&14]);
+    assert!(matches!(h.0[&15], Value::Num(v) if v.abs() < 1e-6), "90 deg y: {:?}", h.0[&15]);
+    assert!(matches!(h.0[&16], Value::Num(v) if (v - half_sqrt2).abs() < 1e-6), "90 deg z: {:?}", h.0[&16]);
+    assert!(matches!(h.0[&17], Value::Num(v) if (v - (std::f64::consts::FRAC_PI_2.to_radians() / 2.0).sin()).abs() < 1e-6), "1.570796 deg z: {:?}", h.0[&17]);
+    assert_eq!((h.0[&18], h.0[&19], h.0[&20], h.0[&21]), (Value::Num(0.0), Value::Num(0.0), Value::Num(0.0), Value::Num(0.0)));
+    assert_eq!((h.0[&22], h.0[&23], h.0[&24]), (Value::Num(10.0), Value::Num(20.0), Value::Num(-10.0)));
+    assert_eq!(h.text(25), "Escape");
+    assert_eq!(h.text(26), "F1");
+    assert_eq!(h.text(27), "E");
+    assert_eq!(h.text(28), "A");
+    assert_eq!(h.text(29), "\x1d");
+    assert_eq!(h.text(30), "Left Mouse Button");
+    assert_eq!(h.text(31), "Spacebar");
+    assert_eq!(h.text(32), "Up Arrow");
+    assert_eq!(h.text(33), "\x1d");
+    assert_eq!(h.text(34), "\x1d");
+    assert_eq!(h.text(35), "\x1d");
+    assert_eq!(h.text(36), "\x1d");
+    assert_eq!(h.text(37), "\x1d");
 }
 
 #[test]
@@ -1508,6 +1898,12 @@ fn a_mods_source_survives_an_enum_name_the_table_lacks() {
     // The code nothing has, not group 0 (Idle).
     assert!(c.bytes.windows(8).any(|w| w[..2] == 0x1128u16.to_le_bytes() && w[6..8] == u16::MAX.to_le_bytes()), "{:02X?}", c.bytes);
     assert_eq!(compile(src, &table(), &World, None).errors().map(|d| d.kind).collect::<Vec<_>>(), ["unknown_enum_name"]);
+
+    // A known group in mod source must retain its operand (scripts.md section 2.4).
+    let (play, _) = mod_source("begin GameMode\nplayer.PlayGroup DynamicIdle 1\nend");
+    assert_eq!(play.errors().count(), 0, "{:?}", play.diags);
+    assert!(warnings(&play, "unknown_enum_name").is_empty());
+    assert!(play.bytes.windows(8).any(|w| w[..2] == 0x1013u16.to_le_bytes() && w[6..8] == 1u16.to_le_bytes()));
 }
 
 /// How many arguments the call named `name` got, anywhere in the unit's first block.
@@ -1977,5 +2373,833 @@ fn a_declarations_value_declares_inline_in_a_lambda() {
         let src = format!("Begin Function {{ }}\n{body}\nEnd\n");
         let c = fnv_script::compile::compile_mod_runtime(&src, &table(), &World);
         assert_eq!(c.errors().count(), 0, "{body}: {:?}", c.errors().collect::<Vec<_>>());
+    }
+}
+
+/// `SetOnPlayGroupEventHandler` parameter index 3 resolves bare known `anim_group` keywords
+/// to `XExpr::Enum`, while leaving quoted strings (including names outside `encodings.json`),
+/// runtime `string_var`s, numeric codes, globals, dotted quest variables, and function calls
+/// as ordinary `ParamEnc::Value` expressions.
+#[test]
+fn set_on_play_group_event_handler_anim_group_arg_forms() {
+    let (_, p) = build(
+        "ref fnH\nstring_var sGrp\nbegin GameMode\n\
+         SetOnPlayGroupEventHandler fnH 1 PlayerREF Idle\n\
+         SetOnPlayGroupEventHandler fnH 1 PlayerREF Equip\n\
+         SetOnPlayGroupEventHandler fnH 1 PlayerREF \"Equip\"\n\
+         SetOnPlayGroupEventHandler fnH 1 PlayerREF \"TurnRight\"\n\
+         SetOnPlayGroupEventHandler fnH 1 PlayerREF sGrp\n\
+         SetOnPlayGroupEventHandler fnH 1 PlayerREF 0\n\
+         SetOnPlayGroupEventHandler fnH 1 PlayerREF 24\n\
+         SetOnPlayGroupEventHandler fnH 1 PlayerREF TestGlobal\n\
+         SetOnPlayGroupEventHandler fnH 1 PlayerREF TestQuest.bDone\n\
+         SetOnPlayGroupEventHandler fnH 1 PlayerREF GetAnimAction\n\
+         end\n",
+    );
+    let fourth_args: Vec<String> = body(&p)
+        .iter()
+        .map(|s| match s {
+            Stmt::Eval { expr } => match expr {
+                XExpr::Call { call } => x(&call.args[3]),
+                other => panic!("expected call, got {other:?}"),
+            },
+            other => panic!("expected eval stmt, got {other:?}"),
+        })
+        .collect();
+    assert_eq!(fourth_args[0], "#0", "bare keyword Idle");
+    assert_eq!(fourth_args[1], "#24", "bare keyword Equip");
+    assert_eq!(fourth_args[2], "\"Equip\"", "quoted string must stay XExpr::Str for runtime normalization");
+    assert_eq!(fourth_args[3], "\"TurnRight\"", "unknown quoted string must compile as XExpr::Str");
+    assert_eq!(fourth_args[4], "v2", "string_var stays a variable reference");
+    assert_eq!(fourth_args[5], "0", "numeric 0");
+    assert_eq!(fourth_args[6], "24", "numeric 24");
+    assert!(fourth_args[7].starts_with('g'), "global variable must stay global var, got {}", fourth_args[7]);
+    assert_eq!(fourth_args[8], "v1", "dotted quest variable must compile as variable, not unknown enum");
+    assert!(fourth_args[9].contains('('), "zero-arg function call must compile as call, got {}", fourth_args[9]);
+}
+
+/// Interactive console sessions compile lines against persistent local variables:
+/// 1-based indices and `ref`-ness carry across lines, no spurious `variable_added`
+/// warning is emitted, and re-declaring a `ref` as another type clears its `ref`-ness.
+#[test]
+fn compile_runtime_with_locals_preserves_slots_and_ref_vars() {
+    use std::collections::HashSet;
+    let t = table();
+    let (c1, refs1) = fnv_script::compile::compile_runtime_with_locals("ref r = player\nint n = 5", &t, &World, &[], &HashSet::new());
+    assert_eq!(c1.errors().count(), 0, "{:?}", c1.diags);
+    assert!(c1.diags.iter().all(|d| d.kind != "variable_added"), "{:?}", c1.diags);
+    assert!(refs1.contains("r"));
+    let r_idx = c1.variables.iter().find(|v| v.name == "r").unwrap().index;
+    let n_idx = c1.variables.iter().find(|v| v.name == "n").unwrap().index;
+
+    let (c2, refs2) = fnv_script::compile::compile_runtime_with_locals("eval (r.GetActorValue Health + n)", &t, &World, &c1.variables, &refs1);
+    assert_eq!(c2.errors().count(), 0, "{:?}", c2.diags);
+    assert_eq!(c2.variables.iter().find(|v| v.name == "r").unwrap().index, r_idx);
+    assert_eq!(c2.variables.iter().find(|v| v.name == "n").unwrap().index, n_idx);
+    assert!(refs2.contains("r"));
+
+    let (c3, refs3) = fnv_script::compile::compile_runtime_with_locals("float r = 1.5", &t, &World, &c2.variables, &refs2);
+    assert_eq!(c3.errors().count(), 0, "{:?}", c3.diags);
+    assert_eq!(c3.variables.iter().find(|v| v.name == "r").unwrap().index, r_idx);
+    assert!(!refs3.contains("r"), "re-declaring ref as float clears ref-ness");
+}
+
+/// Compound bitwise and modulo assignments work in `let`, bare Let-macro, inline
+/// declaration, quest-variable, array-element, and NVSEScript forms (including float
+/// truncation and nested calls shifted before bitwise-OR: `iINITemp |= (Floor (Clamp ...)) << 1`),
+/// while `^=` works in `let` only and `<<=`/`>>=` do not exist in xNVSE 6.4.9.
+#[test]
+fn compound_bitwise_assignments_let_and_macro_match_xnvse() {
+    let h = run(
+        "int a
+int b
+int c
+int d
+int e
+int f
+int g
+int iINITemp
+float fIn
+float fTrunc
+array_var ar
+begin GameMode
+a = 1
+a |= 4
+let a |= 8
+b = 15
+b &= 6
+let b &= 7
+c = 3
+let c ^= 4
+d = 3 << 2
+e = 20 >> 2
+f = 13
+f %= 5
+let f %= 2
+int h |= 5
+ar = ar_List 1, 2
+ar[0] |= 4
+ar[1] &= 3
+g = ar[0] + ar[1]
+fIn = 1.7
+iINITemp = 1
+iINITemp |= (Floor (GetMinOf (GetMaxOf fIn 0) 1)) << 1
+fTrunc = 5.9
+let fTrunc |= 2.8
+end",
+    );
+    assert_eq!(h.0[&1], Value::Num(13.0), "a: 1 | 4 | 8 = 13");
+    assert_eq!(h.0[&2], Value::Num(6.0), "b: 15 & 6 & 7 = 6");
+    assert_eq!(h.0[&3], Value::Num(81.0), "c: 3 ^ 4 = 81 [documented: NVSE ^ is power; observed]");
+    assert_eq!(h.0[&4], Value::Num(12.0), "d: binary 3 << 2 = 12 [observed]");
+    assert_eq!(h.0[&5], Value::Num(5.0), "e: binary 20 >> 2 = 5 [observed]");
+    assert_eq!(h.0[&6], Value::Num(1.0), "f: (13 % 5) % 2 = 1 [observed]");
+    assert_eq!(h.0[&7], Value::Num(7.0), "g: (1 | 4) + (2 & 3) = 7");
+    assert_eq!(h.0[&8], Value::Num(3.0), "iINITemp: 1 | (Floor (GetMinOf (GetMaxOf 1.7 0) 1) << 1) = 3");
+    assert_eq!(h.0[&10], Value::Num(7.0), "fTrunc: 5.9 |= 2.8 -> trunc(5.9) | trunc(2.8) = 7 [observed]");
+    assert_eq!(h.0[&12], Value::Num(5.0), "inline decl int h |= 5");
+
+    // Dotted quest variable and mod-runtime nested Clamp/Floor/GetINIFloat_Cached pattern.
+    let src = "int iINITemp\nbegin GameMode\n\
+        TestQuest.bDone |= 2\n\
+        TestQuest.bDone &= 3\n\
+        TestQuest.bDone %= 5\n\
+        let TestQuest.bDone ^= 2\n\
+        iINITemp |= (Floor (Clamp (GetINIFloat_Cached \"Main:bVisible\" \"Widget.ini\" 1) 0 1)) << 1\n\
+        end\n";
+    let c = fnv_script::compile::compile_mod_runtime(src, &table(), &World);
+    assert_eq!(c.errors().count(), 0, "{:?}", c.errors().collect::<Vec<_>>());
+    let (_, p) = build(src);
+    let b = body(&p);
+    assert!(matches!(&b[0], Stmt::Let { expr: XExpr::Assign { op: XAssign::BitOr, .. } }));
+    assert!(matches!(&b[1], Stmt::Let { expr: XExpr::Assign { op: XAssign::BitAnd, .. } }));
+    assert!(matches!(&b[2], Stmt::Let { expr: XExpr::Assign { op: XAssign::Mod, .. } }));
+    assert!(matches!(&b[3], Stmt::Let { expr: XExpr::Assign { op: XAssign::Pow, .. } }));
+    assert!(matches!(&b[4], Stmt::Let { expr: XExpr::Assign { op: XAssign::BitOr, .. } }));
+
+    // NVSEScript compound bitwise/modulo assignments translate and execute cleanly.
+    let nvse_src = "name BitwiseAssign;\nint a;\nint b;\nGameMode {\n  a = 1;\n  a |= 4;\n  b = 15;\n  b &= 6;\n  b %= 4;\n}\n";
+    let h2 = run(nvse_src);
+    assert_eq!(h2.0[&1], Value::Num(5.0), "NVSEScript: 1 | 4 = 5");
+    assert_eq!(h2.0[&2], Value::Num(2.0), "NVSEScript: (15 & 6) % 4 = 2");
+}
+
+/// Negative compiler checks matching xNVSE 6.4.9: `<<=` and `>>=` do not exist even under
+/// `let` (`Too many operators`, rejected at compile time here [design]), and bare
+/// Let-macro / bare inline typed declarations reject `^=` (requires `let`).
+#[test]
+fn unsupported_shift_assign_and_bare_pow_macro_are_rejected() {
+    for (label, src) in [
+        ("let <<=", "int x\nbegin GameMode\nlet x <<= 2\nend\n"),
+        ("let >>=", "int x\nbegin GameMode\nlet x >>= 2\nend\n"),
+        ("bare <<=", "int x\nbegin GameMode\nx <<= 2\nend\n"),
+        ("bare >>=", "int x\nbegin GameMode\nx >>= 2\nend\n"),
+        ("bare ^=", "int x\nbegin GameMode\nx ^= 4\nend\n"),
+        ("nvsescript <<=", "name BadShl;\nint x;\nGameMode {\n  x <<= 2;\n}\n"),
+        ("nvsescript >>=", "name BadShr;\nint x;\nGameMode {\n  x >>= 2;\n}\n"),
+    ] {
+        let c = fnv_script::compile::compile_mod_runtime(src, &table(), &World);
+        assert!(
+            c.errors().count() > 0,
+            "{label} must fail to compile (matching xNVSE 6.4.9), but compiled with no errors"
+        );
+    }
+    // Bare inline typed declaration (`int x ^= 4`) follows `MACRO_OPS` strictly: no
+    // initialized `XAssign::Pow` statement is emitted without `let`.
+    let lines = fnv_script::compile::lex::lines("int x ^= 4\n", &mut Vec::new());
+    let stmt = fnv_script::compile::parse::statement(&lines[0]).expect("parses as plain decl");
+    assert!(
+        matches!(stmt.kw, fnv_script::compile::parse::Kw::Decl { init: None, .. }),
+        "bare inline `int x ^= 4` must not parse with an initializer, got {:?}",
+        stmt.kw
+    );
+}
+
+/// `dATan2(y, x)` returns exact degrees in [-180, 180] across all four quadrants and axis
+/// edges, with `(0, 0) -> 0.0` [observed: 2026-11-23, GSDocMitchellHouse (0x00103DF9),
+/// Fallout: New Vegas 1.4.0.525 + xNVSE 6.4.9 (10 official base masters), #3678 / PR #3679
+/// probe `w1_3495_compound_assign_and_datan2`].
+#[test]
+fn datan2_covers_quadrants_and_axes() {
+    let h = run(
+        "float a0
+float a1
+float a2
+float a3
+float q1
+float q2
+float q3
+float q4
+float z
+float d30
+begin GameMode
+let a0 := dATan2 0, 1
+let a1 := dATan2 1, 0
+let a2 := dATan2 0, -1
+let a3 := dATan2 -1, 0
+let q1 := dATan2 1, 1
+let q2 := dATan2 1, -1
+let q3 := dATan2 -1, -1
+let q4 := dATan2 -1, 1
+let z := dATan2 0, 0
+let d30 := dATan2 1, 1.7320508
+end",
+    );
+    for (k, want, tol) in [
+        (1, 0.0, 1e-9),
+        (2, 90.0, 1e-9),
+        (3, 180.0, 1e-9),
+        (4, -90.0, 1e-9),
+        (5, 45.0, 1e-9),
+        (6, 135.0, 1e-9),
+        (7, -135.0, 1e-9),
+        (8, -45.0, 1e-9),
+        (9, 0.0, 1e-9),
+        (10, 30.0, 1e-5),
+    ] {
+        assert!(matches!(h.0[&k], Value::Num(v) if (v - want).abs() < tol), "var {k}: {:?} vs {want}", h.0[&k]);
+    }
+}
+
+#[test]
+fn aim_anim_group_names_have_documented_codes() {
+    // [documented: https://geckwiki.com/index.php?title=AnimGroups]: AimUp (18),
+    // AimDown (19), AimIS (20), AimISUp (21), AimISDown (22).
+    let t = table();
+    for (group, code) in [("AimUp", 18u16), ("AimDown", 19), ("AimIS", 20), ("AimISUp", 21), ("AimISDown", 22)] {
+        let play = compile(&format!("begin GameMode\nPlayGroup {group} 1\nend"), &t, &World, None);
+        assert_eq!(play.errors().count(), 0, "{group}: {:?}", play.diags);
+        assert!(play.bytes.windows(8).any(|w| w[..2] == 0x1013u16.to_le_bytes() && w[6..8] == code.to_le_bytes()), "{group}: {:02X?}", play.bytes);
+        let check = compile(&format!("begin GameMode\nif IsAnimPlaying {group}\nendif\nend"), &t, &World, None);
+        assert_eq!(check.errors().count(), 0, "{group}: {:?}", check.diags);
+        assert!(check.bytes.windows(8).any(|w| w[..2] == 0x1128u16.to_le_bytes() && w[6..8] == code.to_le_bytes()), "{group}: {:02X?}", check.bytes);
+        let (_, p) = build(&format!("ref fnH\nbegin GameMode\nSetOnPlayGroupEventHandler fnH 1 PlayerREF {group}\nend"));
+        let Stmt::Eval { expr: XExpr::Call { call } } = &body(&p)[0] else { panic!("{:?}", body(&p)[0]) };
+        assert_eq!(x(&call.args[3]), format!("#{code}"), "{group}");
+    }
+}
+
+#[test]
+fn plain_declaration_ignores_unseparated_trailing_words() {
+    // A plain declaration without `=` declares only its variable (and any comma-separated
+    // names); unseparated trailing words do not declare a function name as a local that
+    // shadows later calls.
+    let src = "SetEventHandlerAlt \"OwnedA\" (begin Function {}\n\
+               array_var aFirst ar_Construct \"array\"\n\
+               end)\n\
+               SetEventHandlerAlt \"OwnedB\" (begin Function {}\n\
+               array_var aSecond = ar_Construct array\n\
+               end)\n";
+    let c = fnv_script::compile::compile_mod_runtime(src, &table(), &World);
+    assert_eq!(c.errors().count(), 0, "{:?}", c.diags);
+    assert!(c.variables.iter().any(|v| v.name == "aFirst"), "{:?}", c.variables);
+    assert!(c.variables.iter().any(|v| v.name == "aSecond"), "{:?}", c.variables);
+    assert!(!c.variables.iter().any(|v| v.name.eq_ignore_ascii_case("ar_construct")), "{:?}", c.variables);
+    assert!(warnings(&c, "variable_named_like_a_function").is_empty(), "{:?}", c.diags);
+    // Comma-separated plain declarations still declare every named variable.
+    let (c, _) = build("short iA, iB, iC\nbegin GameMode\nset iA to 1\nset iB to 2\nset iC to 3\nend");
+    assert_eq!(c.variables.iter().map(|v| v.name.as_str()).collect::<Vec<_>>(), ["iA", "iB", "iC"]);
+}
+
+#[test]
+fn braced_argument_lists_pass_multiple_arguments() {
+    // Multiple space- or comma-separated arguments inside `{ ... }` (not followed by `=>`).
+    let (_, p) = mod_ok(
+        "ref fnH\nshort a\nshort b\nbegin Function {}\n\
+         SetFunctionValue (call fnH {a b})\n\
+         call fnH {a, b}\n\
+         call fnH {a + 1, b - 1}\n\
+         call fnH {a -1}\n\
+         call fnH {}\n\
+         end",
+    );
+    let b = body(&p);
+    assert_eq!(b.len(), 5, "{b:?}");
+    let Stmt::Eval { expr: XExpr::Call { call: sfv } } = &b[0] else { panic!("{:?}", b[0]) };
+    let XExpr::Call { call: nested } = &sfv.args[0] else { panic!("{:?}", sfv.args[0]) };
+    assert_eq!(nested.args.len(), 3, "fnH + 2 braced args: {:?}", nested.args);
+    let counts: Vec<usize> = b[1..].iter().map(|s| match s {
+        Stmt::Eval { expr: XExpr::Call { call } } => call.args.len(),
+        other => panic!("{other:?}"),
+    }).collect();
+    assert_eq!(counts, [3, 3, 3, 1]);
+    // Unclosed braced argument list still reports missing `}`.
+    let bad = compile("ref fnH\nshort a\nshort b\nbegin GameMode\ncall fnH {a b\nend", &table(), &World, None);
+    assert!(bad.errors().any(|d| d.kind == "syntax" && d.detail == "missing }"), "{:?}", bad.diags);
+    // Arrow lambda `{params} => expr` stays a lambda.
+    let (_, p) = build("short a\nshort b\nbegin GameMode\nCallWhen ({a, b} => a + b) ({} => 1)\nend");
+    let Stmt::Eval { expr: XExpr::Call { call } } = &body(&p)[0] else { panic!("{:?}", body(&p)[0]) };
+    assert!(matches!(call.args[0], XExpr::Lambda { .. }), "{:?}", call.args[0]);
+    // Unary `&` / `*` (leading, after comma without space, and space-separated) and nested
+    // arrow lambdas inside `{ ... }` keep compiling cleanly.
+    let (_, p) = mod_ok(
+        "ref fnH\nshort a\nshort x\narray_var b\nbegin GameMode\n\
+         call fnH {&a}\n\
+         call fnH {*b}\n\
+         call fnH {a,*b}\n\
+         call fnH {a *b}\n\
+         call fnH {a &b}\n\
+         call fnH {{x} => x + 1}\n\
+         call fnH {a, {x} => x + 1}\n\
+         end",
+    );
+    let b = body(&p);
+    assert_eq!(b.len(), 7, "{b:?}");
+    let arg_counts: Vec<usize> = b.iter().map(|s| match s {
+        Stmt::Eval { expr: XExpr::Call { call } } => call.args.len(),
+        other => panic!("{other:?}"),
+    }).collect();
+    assert_eq!(arg_counts, [2, 2, 3, 3, 3, 2, 3]);
+    let Stmt::Eval { expr: XExpr::Call { call: box_call } } = &b[0] else { panic!() };
+    assert!(matches!(box_call.args[1], XExpr::Unary { op: fnv_script::ir::XUnary::Box, .. }), "{:?}", box_call.args[1]);
+    let Stmt::Eval { expr: XExpr::Call { call: unbox_call } } = &b[1] else { panic!() };
+    assert!(matches!(unbox_call.args[1], XExpr::Unary { op: fnv_script::ir::XUnary::Unbox, .. }), "{:?}", unbox_call.args[1]);
+    let Stmt::Eval { expr: XExpr::Call { call: lam1 } } = &b[5] else { panic!() };
+    assert!(matches!(lam1.args[1], XExpr::Lambda { .. }), "{:?}", lam1.args[1]);
+    let Stmt::Eval { expr: XExpr::Call { call: lam2 } } = &b[6] else { panic!() };
+    assert!(matches!(lam2.args[2], XExpr::Lambda { .. }), "{:?}", lam2.args[2]);
+}
+
+#[test]
+fn inline_declarations_in_if_testexpr_and_typed_colon_equals() {
+    // `if TestExpr <type> <var> = <expr>` declares the local, strips its type word, and
+    // keeps the assignment inside `TestExpr` (no `assignment_to_a_value` warning).
+    let h = run(
+        "array_var aSrc\nint hit\nint miss\nint sized\nstring_var sOut\nfloat fInit\n\
+         begin GameMode\n\
+         let aSrc := ar_List 42, 99\n\
+         if TestExpr int iFirst = aSrc[0]\n\
+           let hit := iFirst\n\
+         endif\n\
+         if TestExpr int iMissing = aSrc[9]\n\
+           let miss := 1\n\
+         endif\n\
+         if (int iLen = ar_Size aSrc) == 2\n\
+           let sized := iLen\n\
+         endif\n\
+         eval 1 && let sOut := \"ok\"\n\
+         float fLocal := 3.5\n\
+         let fInit := fLocal\n\
+         end",
+    );
+    assert_eq!(h.0[&2], Value::Num(42.0), "hit");
+    assert_eq!(h.0.get(&3).copied().unwrap_or(Value::Num(0.0)), Value::Num(0.0), "miss");
+    assert_eq!(h.0[&4], Value::Num(2.0), "sized");
+    assert_eq!(h.text(5), "ok");
+    assert_eq!(h.0[&6], Value::Num(3.5), "fInit");
+    // Unparenthesized inline declaration inside a declaration initializer and known remote quest var.
+    let (c, _) = build(
+        "array_var aSrc\nbegin GameMode\n\
+         int ok = TestExpr int iElem = aSrc[0]\n\
+         Let TestQuest.bDone := ok\n\
+         end",
+    );
+    assert!(warnings(&c, "assignment_to_a_value").is_empty(), "{:?}", c.diags);
+    assert!(warnings(&c, "unknown_function").is_empty(), "{:?}", c.diags);
+    assert!(c.variables.iter().any(|v| v.name == "iElem"), "{:?}", c.variables);
+}
+
+#[test]
+fn computed_goto_variable_and_expression_targets() {
+    // Literal `GoTo n` and bare `GoTo` keep emitting `Stmt::GoTo`, while non-literal
+    // targets emit `Stmt::GoToExpr`.
+    let (_, p) = build(
+        "int dst\nbegin GameMode\nLabel 0\nGoTo\nGoTo 1\nGoTo dst\nLabel 1\nend",
+    );
+    let b = body(&p);
+    assert!(matches!(b[1], Stmt::GoTo { n: 0 }), "{:?}", b[1]);
+    assert!(matches!(b[2], Stmt::GoTo { n: 1 }), "{:?}", b[2]);
+    assert!(matches!(b[3], Stmt::GoToExpr { .. }), "{:?}", b[3]);
+
+    // Computed trampoline jump via a variable target (`goTo iStackPointer`) to visited labels.
+    let src = "int iStackPointer
+int iStack
+int iOut
+int iInit
+begin GameMode
+  if iInit == 0
+    label 10
+    if iInit
+      set iOut to iOut + 10
+      set iStackPointer to 20
+      goTo 1
+    endif
+    label 20
+    if iInit
+      set iOut to iOut + 20
+      set iStackPointer to 0
+      goTo 1
+    endif
+    set iInit to 1
+    set iStackPointer to 10
+  endif
+  label 1
+  if iStackPointer
+    set iStack to iStack + 1
+    goTo iStackPointer
+  endif
+  return
+end";
+    let h = run(src);
+    assert_eq!(h.0[&1], Value::Num(0.0), "iStackPointer");
+    assert_eq!(h.0[&2], Value::Num(2.0), "iStack");
+    assert_eq!(h.0[&3], Value::Num(30.0), "iOut");
+
+    // Arithmetic expression target `GoTo (idx + 1)` with float truncation (`9.9 + 1` -> 10)
+    // jumping back to a visited `Label 10`.
+    let expr_src = "float idx
+int hit
+begin GameMode
+  let idx := 9.9
+  Label 10
+  let hit += 1
+  if hit < 3
+    GoTo (idx + 1)
+  endif
+end";
+    let h = run(expr_src);
+    assert_eq!(h.0[&2], Value::Num(3.0));
+
+    // Unmatched computed target falls through cleanly without aborting
+    // [observed: 2026-12-08, xNVSE 6.4.9, `wave4_nested_if_label_goto.json`].
+    let miss_src = "int dst
+int after
+begin GameMode
+  let dst := -7
+  GoTo dst
+  let after := 1
+end";
+    let h = run(miss_src);
+    assert_eq!(h.0[&2], Value::Num(1.0));
+}
+
+#[test]
+fn runtime_visited_nested_if_label_goto_parity() {
+    // All 10 verbatim FU-2 probes from `tools/capture/nvse/catalogs/wave4_nested_if_label_goto.json`
+    // [observed: 2026-12-08, Fallout: New Vegas 1.4.0.525 + xNVSE 6.4.9].
+
+    // 1. gr_00_z_control_depth0 -> FU2|control_depth0|fwd=1009|bwd=3
+    let h = run(
+        "int fwd
+int bwd
+begin GameMode
+set fwd to 0
+set bwd to 0
+goto 5
+set fwd to 999
+label 5
+set fwd to fwd + 10
+
+label 6
+set bwd to bwd + 1
+if bwd < 3
+    goto 6
+endif
+end",
+    );
+    assert_eq!(h.0[&1], Value::Num(1009.0), "gr_00_z_control_depth0 fwd");
+    assert_eq!(h.0[&2], Value::Num(3.0), "gr_00_z_control_depth0 bwd");
+
+    // 2. gr_01_fu2_forward -> FU2|forward_into_false_if|x=999|after=1
+    let h = run(
+        "int x
+int after
+begin GameMode
+set x to 0
+set after to 0
+goto 10
+set x to x + 999
+if 0
+    label 10
+    set x to x + 100
+endif
+set after to 1
+end",
+    );
+    assert_eq!(h.0[&1], Value::Num(999.0), "gr_01_fu2_forward x");
+    assert_eq!(h.0[&2], Value::Num(1.0), "gr_01_fu2_forward after");
+
+    // 3. gr_02_fu2_backward -> FU2|backward_into_false_if|x=0|done=2|after=1
+    let h = run(
+        "int x
+int done
+int after
+begin GameMode
+set x to 0
+set done to 0
+set after to 0
+if 0
+    label 20
+    set x to x + 200
+    set done to 1
+endif
+if done == 0
+    set done to 2
+    goto 20
+endif
+set after to 1
+end",
+    );
+    assert_eq!(h.0[&1], Value::Num(0.0), "gr_02_fu2_backward x");
+    assert_eq!(h.0[&2], Value::Num(2.0), "gr_02_fu2_backward done");
+    assert_eq!(h.0[&3], Value::Num(1.0), "gr_02_fu2_backward after");
+
+    // 4. gr_03_fu2_nested -> FU2|nested_depth2_and_depth3|GUARD_EXIT|trace=9000|step=2|guard=11
+    let h = run(
+        "int target
+int step
+int trace
+int guard
+begin GameMode
+set step to 0
+set trace to 0
+set guard to 0
+
+label 1
+set guard to guard + 1
+if guard > 10
+    Return
+endif
+
+if 1
+    if step == 0
+        set step to 1
+        set target to 30
+        goto target
+    elseif step == 1
+        set step to 2
+        set target to 40
+        goto target
+    endif
+endif
+
+if step == 2
+    set trace to trace + 1000
+    goto 99
+endif
+
+if 0
+    if 0
+        label 30
+        set trace to trace + 30
+    endif
+    set trace to trace + 3
+endif
+if step == 1
+    goto 1
+endif
+
+if 0
+    if 0
+        if 0
+            label 40
+            set trace to trace + 400
+        endif
+        set trace to trace + 40
+    endif
+    set trace to trace + 4
+endif
+if step == 2
+    goto 1
+endif
+
+label 99
+end",
+    );
+    assert_eq!(h.0[&2], Value::Num(2.0), "gr_03_fu2_nested step");
+    assert_eq!(h.0[&3], Value::Num(9000.0), "gr_03_fu2_nested trace");
+    assert_eq!(h.0[&4], Value::Num(11.0), "gr_03_fu2_nested guard");
+
+    // 5. gr_04_fu2_if_else -> FU2|jump_into_if_skips_else|a=2|after=1
+    let h = run(
+        "int a
+int after
+begin GameMode
+set a to 0
+set after to 0
+goto 50
+if 0
+    label 50
+    set a to 1
+else
+    set a to 2
+endif
+set after to 1
+end",
+    );
+    assert_eq!(h.0[&1], Value::Num(2.0), "gr_04_fu2_if_else a");
+    assert_eq!(h.0[&2], Value::Num(1.0), "gr_04_fu2_if_else after");
+
+    // 6. gr_05_fu2_else -> FU2|jump_into_else_branch|b=1|after=1
+    let h = run(
+        "int b
+int after
+begin GameMode
+set b to 0
+set after to 0
+goto 60
+if 1
+    set b to 1
+else
+    label 60
+    set b to 2
+endif
+set after to 1
+end",
+    );
+    assert_eq!(h.0[&1], Value::Num(1.0), "gr_05_fu2_else b");
+    assert_eq!(h.0[&2], Value::Num(1.0), "gr_05_fu2_else after");
+
+    // 7. gr_06_fu2_elseif -> FU2|jump_into_elseif_branch|c=3|after=1
+    let h = run(
+        "int c
+int after
+begin GameMode
+set c to 0
+set after to 0
+goto 70
+if 0
+    set c to 1
+elseif 0
+    label 70
+    set c to 2
+else
+    set c to 3
+endif
+set after to 1
+end",
+    );
+    assert_eq!(h.0[&1], Value::Num(3.0), "gr_06_fu2_elseif c");
+    assert_eq!(h.0[&2], Value::Num(1.0), "gr_06_fu2_elseif after");
+
+    // 8. gr_07_fu2_undef -> FU2|goto_undefined_label|before_goto=1 / reached=1
+    let h = run(
+        "int t
+int reached
+begin GameMode
+set t to 999
+set reached to 0
+goto t
+set reached to 1
+end",
+    );
+    assert_eq!(h.0[&2], Value::Num(1.0), "gr_07_fu2_undef reached");
+
+    // 9. gr_08_executed_label_in_if -> FU2|executed_label_in_if_reenter|x=200|pass=1|after=1
+    let h = run(
+        "int pass
+int x
+int after
+begin GameMode
+set pass to 0
+set x to 0
+set after to 0
+if pass == 0
+    label 101
+    set x to x + 100
+else
+    set x to x + 999
+endif
+if pass == 0
+    set pass to 1
+    goto 101
+endif
+set after to 1
+end",
+    );
+    assert_eq!(h.0[&1], Value::Num(1.0), "gr_08_executed_label_in_if pass");
+    assert_eq!(h.0[&2], Value::Num(200.0), "gr_08_executed_label_in_if x");
+    assert_eq!(h.0[&3], Value::Num(1.0), "gr_08_executed_label_in_if after");
+
+    // 10. gr_09_executed_nested_var_goto -> FU2|executed_nested_var_goto|trace=710|pass=2|after=1
+    let h = run(
+        "int pass
+int target
+int trace
+int after
+begin GameMode
+set pass to 0
+set trace to 0
+set after to 0
+
+if pass == 0
+    if 1
+        label 201
+        set trace to trace + 20
+    endif
+    set trace to trace + 2
+endif
+
+if pass == 0
+    if 1
+        if 1
+            label 202
+            set trace to trace + 300
+        endif
+        set trace to trace + 30
+    endif
+    set trace to trace + 3
+endif
+
+if pass == 0
+    set pass to 1
+    set target to 201
+    goto target
+elseif pass == 1
+    set pass to 2
+    set target to 202
+    goto target
+endif
+
+set after to 1
+end",
+    );
+    assert_eq!(h.0[&1], Value::Num(2.0), "gr_09_executed_nested_var_goto pass");
+    assert_eq!(h.0[&3], Value::Num(710.0), "gr_09_executed_nested_var_goto trace");
+    assert_eq!(h.0[&4], Value::Num(1.0), "gr_09_executed_nested_var_goto after");
+}
+
+#[test]
+fn while_and_foreach_nested_if_goto_to_loop_local_label() {
+    // While: GoTo inside a nested `If` must jump back to a visited loop-local `Label`
+    // (both literal and computed GoTo), while an unvisited GoTo falls through cleanly.
+    let h = run(
+        "int outer
+int inner
+int dst
+int fell_through
+begin GameMode
+set outer to 0
+set inner to 0
+set dst to 1
+set fell_through to 0
+while outer < 2
+    set outer to outer + 1
+    int sub = 0
+    label 1
+    set sub to sub + 1
+    set inner to inner + 1
+    if sub == 1
+        goto 99
+        set fell_through to fell_through + 1
+        goto 1
+    elseif sub == 2
+        goto dst
+    endif
+loop
+end",
+    );
+    assert_eq!(h.0[&1], Value::Num(2.0), "while outer iterations");
+    assert_eq!(h.0[&2], Value::Num(6.0), "while inner: 3 sub-passes per outer iteration");
+    assert_eq!(h.0[&4], Value::Num(2.0), "unvisited goto 99 fell through cleanly");
+
+    // ForEach: GoTo inside a nested `If` must jump back to a visited loop-local `Label`.
+    let h = run(
+        "array_var a
+array_var e
+int sum
+int dst
+begin GameMode
+let a := Ar_List 10, 20
+set sum to 0
+set dst to 1
+foreach e <- a
+    int sub = 0
+    label 1
+    set sub to sub + 1
+    let sum += *e
+    if sub == 1
+        goto 1
+    elseif sub == 2
+        goto dst
+    endif
+loop
+end",
+    );
+    assert_eq!(h.0[&3], Value::Num(90.0), "foreach: (10 + 20) * 3 passes = 90");
+}
+
+#[test]
+fn multiline_open_paren_before_begin_function_lambda() {
+    let src = "scn TestMultilineLambda
+begin function {}
+\tref rPromptUDF = (
+\t\tbegin function { int iButton }
+\t\t\tif (iButton == 0)
+\t\t\t\treturn
+\t\t\tendif
+\t\tend)
+end
+";
+    let c = fnv_script::compile::compile_mod_runtime(src, &table(), &World);
+    assert_eq!(c.errors().count(), 0, "unexpected compile errors: {:?}", c.diags);
+}
+
+#[test]
+fn get_is_used_item_equip_type_resolves_equip_type_enum() {
+    let src = "scn TestEquipType
+begin GameMode
+\tif player.GetIsUsedItemEquipType UnarmedWeapons != 1
+\t\treturn
+\tendif
+end
+";
+    let c = fnv_script::compile::compile_mod_runtime(src, &table(), &World);
+    assert_eq!(c.errors().count(), 0, "unexpected compile errors: {:?}", c.diags);
+}
+
+#[test]
+fn idle_and_pipboy_anim_group_names_compile_with_expected_codes() {
+    // DynamicIdle: see scripts.md section 2.4. PipBoy groups [documented: xEdit wbDefinitionsCommon.pas wbAttackAnimationEnum].
+    let t = table();
+    for (group, code) in [("DynamicIdle", 1u16), ("Idle", 0), ("SpecialIdle", 2), ("PipBoy", 167u16), ("PipBoyChild", 178u16)] {
+        let play = compile(&format!("begin GameMode\nPlayGroup {group} 1\nend"), &t, &World, None);
+        assert_eq!(play.errors().count(), 0, "{group}: {:?}", play.diags);
+        assert!(warnings(&play, "unknown_enum_name").is_empty(), "{group}: {:?}", play.diags);
+        assert!(play.bytes.windows(8).any(|w| w[..2] == 0x1013u16.to_le_bytes() && w[6..8] == code.to_le_bytes()), "{group}: {:02X?}", play.bytes);
+        let check = compile(&format!("begin GameMode\nif IsAnimPlaying {group}\nendif\nend"), &t, &World, None);
+        assert_eq!(check.errors().count(), 0, "{group}: {:?}", check.diags);
+        assert!(warnings(&check, "unknown_enum_name").is_empty(), "{group}: {:?}", check.diags);
+        assert!(check.bytes.windows(8).any(|w| w[..2] == 0x1128u16.to_le_bytes() && w[6..8] == code.to_le_bytes()), "{group}: {:02X?}", check.bytes);
     }
 }

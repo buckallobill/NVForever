@@ -10,6 +10,8 @@
 //!   drawn over a conversation (`menu::ActiveMenu`), so a menu the engine has open counts
 //!   as shown ([`menu_shown`]).
 //! - Log, a warning, once per hold: `softlock: <kind> for <s> s: <what holds the player>`.
+//!   A `menu_never_opens` hold then closes the menu (`softlock: menu <code> closed: …`), so
+//!   the conversation goes on (issue #5713).
 //!   The player reports read it as a `softlock` anomaly (nvforever `reports/anomaly.rs`),
 //!   and it is a `softlock` line of the script trace.
 //! - Test aid `NVF_PLAY_TEST_SOFTLOCK_SECS=<seconds>`: the `controls_held` limit (30 s
@@ -49,6 +51,13 @@ pub struct SoftlockWatch {
     pub found: u32,
 }
 
+impl SoftlockWatch {
+    pub(crate) fn reset(&mut self) {
+        self.dog = Watchdog::new(self.dog.limits);
+        self.found = 0;
+    }
+}
+
 /// Whether the game's menu (`Game::menu`) has a screen the player can answer: any menu
 /// while playing, a script's own menu (a message box) or a menu the engine has open
 /// (`engine_open`: barter over a conversation) in a conversation.
@@ -75,6 +84,23 @@ fn watch(
     watch.found += 1;
     warn!("softlock: {} for {:.0} s: {}", f.kind.name(), f.seconds, f.text);
     script.trace_note(serde_json::json!({"kind": "softlock", "what": f.kind.name(), "seconds": f.seconds.round(), "text": f.text}));
+    // A menu no screen answers holds the conversation for good: closed, the conversation
+    // goes on (issue #5713: a mod's script left the Pip-Boy's 1002 open with nothing drawn
+    // and every conversation after it held its first line).
+    if let Some(code) = script.rt.as_mut().and_then(|rt| release(&mut rt.game, f.kind)) {
+        warn!("softlock: menu {code} closed: nothing on screen answers for it");
+    }
+}
+
+/// After a finding of `kind`: a `menu_never_opens` hold closes the menu that holds the
+/// conversation (its code returned); other holds are only reported.
+fn release(g: &mut fnv_game::game::Game, kind: fnv_game::softlock::Kind) -> Option<u16> {
+    if kind != fnv_game::softlock::Kind::MenuNeverOpens {
+        return None;
+    }
+    let code = g.menu?;
+    g.close_menu();
+    Some(code)
 }
 
 #[cfg(test)]
@@ -92,5 +118,18 @@ mod tests {
         assert!(menu_shown(PlayState::Dialogue, None, false));
         // A barter held past MENU_SECS is therefore no `menu_never_opens`: with the menu
         // shown, `fnv_game::softlock` finds no hold (its tests: a shown menu holds nothing).
+    }
+
+    #[test]
+    fn a_menu_never_opened_is_closed_and_other_holds_are_only_reported() {
+        // Issue #5713: the scripts' 1002 with no Pip-Boy held every conversation.
+        let mut state = ScriptState::over_no_plugins();
+        let g = &mut state.rt.as_mut().unwrap().game;
+        g.open_menu(fnv_game::game::menus::INVENTORY);
+        assert_eq!(release(g, fnv_game::softlock::Kind::ControlsHeld), None);
+        assert_eq!(g.menu, Some(fnv_game::game::menus::INVENTORY));
+        assert_eq!(release(g, fnv_game::softlock::Kind::MenuNeverOpens), Some(fnv_game::game::menus::INVENTORY));
+        assert_eq!(g.menu, None);
+        assert_eq!(release(g, fnv_game::softlock::Kind::MenuNeverOpens), None, "nothing left to close");
     }
 }

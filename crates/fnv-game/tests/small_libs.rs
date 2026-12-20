@@ -4,6 +4,8 @@
 //! scripts on a synthetic plugin and made-up files (no game data).
 
 mod common;
+#[path = "small_libs/stewie_get_value_whitespace.rs"]
+mod stewie_get_value_whitespace;
 
 use common::*;
 use fnv_esm::{LoadOrder, Plugin, Schema};
@@ -115,18 +117,47 @@ fn source_get_is_form_type_uses_the_reference_base_signature() {
     let mut g = game(&f);
     for (expression, expected) in [
         ("TestBoxRef.GetIsFormType \"ACTI\"", 1.0),
-        ("TestBoxRef.GetIsFormType \"acti\"", 1.0),
+        ("TestBoxRef.GetIsFormType \"acti\"", 0.0),
+        ("TestBoxRef.GetIsFormType \"Acti\"", 0.0),
+        ("TestBoxRef.GetIsFormType \"aCtI\"", 0.0),
         ("TestBoxRef.GetIsFormType \"REFR\"", 0.0),
         ("TestBoxRef.GetIsFormType \"MISC\"", 0.0),
-        ("TestGun.GetIsFormType \"WEAP\"", 1.0),
+        ("TestBoxRef.GetIsFormType \"ACT\"", 0.0),
+        ("TestBoxRef.GetIsFormType \"ACTIS\"", 0.0),
+        ("TestBoxRef.GetIsFormType \"\"", 0.0),
+        // Direct base forms return 0 and continue (w4g_01_getisformtype_case).
+        ("TestGun.GetIsFormType \"WEAP\"", 0.0),
+        ("TestGun.GetIsFormType \"weap\"", 0.0),
+        ("TestGun.GetIsFormType \"Weap\"", 0.0),
         ("TestGun.GetIsFormType \"Weapon\"", 0.0),
+        ("TestBox.GetIsFormType \"ACTI\"", 0.0),
         ("GetIsFormType \"ACTI\"", 0.0),
     ] {
         assert_eq!(g.run_query(&format!("Begin Function {{}}\nSetFunctionValue ({expression})\nEnd"), Default::default()).unwrap(), XVal::Num(expected), "{expression}");
     }
+    // Base-form call does not abort the script; subsequent statements still run.
+    assert_eq!(
+        g.run_query(
+            "int a\nBegin Function {}\nlet a := TestGun.GetIsFormType \"WEAP\"\nSetFunctionValue (a + 7)\nEnd",
+            Default::default(),
+        )
+        .unwrap(),
+        XVal::Num(7.0),
+    );
+    // Placed/spawned reference of the same weapon base matches strictly uppercase "WEAP".
+    assert_eq!(
+        g.run_query(
+            "ref w\nint u\nint l\nint m\nint d\nBegin Function {}\nlet w := player.PlaceAtMe TestGun 1\nlet u := w.GetIsFormType \"WEAP\"\nlet l := w.GetIsFormType \"weap\"\nlet m := w.GetIsFormType \"Weap\"\nlet d := w.GetIsFormType \"DOOR\"\nSetFunctionValue (u * 1000 + l * 100 + m * 10 + d)\nEnd",
+            Default::default(),
+        )
+        .unwrap(),
+        XVal::Num(1000.0),
+    );
+    // Temporary inventory reference preserves reference resolution and strict case-sensitivity.
     let XVal::Ref(temporary) = g.run_query("Begin Function {}\nplayer.AddItem TestGun 1\nSetFunctionValue (player.GetFirstRefForItem TestGun)\nEnd", Default::default()).unwrap() else { panic!("expected an inventory reference") };
     assert_ne!(temporary, 0);
     assert_eq!(fnv_game::nvse::call(&mut g, &Default::default(), "getisformtype", Some(FormId(temporary)), &[XVal::Str("WEAP".into())]), Some(Ok(XVal::Num(1.0))));
+    assert_eq!(fnv_game::nvse::call(&mut g, &Default::default(), "getisformtype", Some(FormId(temporary)), &[XVal::Str("weap".into())]), Some(Ok(XVal::Num(0.0))));
 }
 
 /// A data folder made for the run: the KF files the kNVSE functions look for, Stewie's
@@ -528,6 +559,7 @@ fn cacheui_anh_and_the_small_plugins() {
     assert_eq!(q(&mut g, "SetFunctionValue (StewieGetValue \"bJumpWhileAiming:Tweaks\")"), n(1.0));
     assert_eq!(q(&mut g, "SetFunctionValue (StewieGetValue \"sSoundName:Cookable Grenades\")"), s("WPNGrenadeBeep"));
     assert_eq!(q(&mut g, "SetFunctionValue (TTW_CRC32 \"Small.esm\")"), n(f64::from(0xCBF4_3926u32)));
+    assert_eq!(q(&mut g, "SetFunctionValue (TTW_CRC32 \"NonExistent_W6D4.esp\")"), n(-1.0));
     assert_eq!(q(&mut g, "array_var a\narray_var r\nlet a := TTW_GetPlugins\nlet r := a[0]\nSetFunctionValue r[0]"), s("Small.esm"));
     // The plugin's header version (1.34 here): TTW calls a plugin below 1.3 an
     // unconverted Fallout 3 mod.
@@ -548,6 +580,11 @@ fn cacheui_anh_and_the_small_plugins() {
     g.close_menu();
     q(&mut g, "SetWorldspaceMapBounds TestWorld -10 20 30 -40");
     assert_eq!(g.world_map_bounds(FormId(WORLD)), Some([-10, 20, 30, -40]));
+    // TTW_GetEquippedWeaponSkill takes 0 arguments and returns WEAP DNAM/skill (38 here),
+    // or safe 0 when unarmed [observed: w6d4p2_23_ttw_fixed; design: unarmed 0].
+    assert_eq!(q(&mut g, "SetFunctionValue (PlayerREF.TTW_GetEquippedWeaponSkill)"), n(0.0));
+    q(&mut g, "PlayerREF.AddItem TestGun 1\nPlayerREF.EquipItem TestGun 0 1");
+    assert_eq!(q(&mut g, "SetFunctionValue (PlayerREF.TTW_GetEquippedWeaponSkill)"), n(38.0));
 }
 
 #[test]
@@ -643,6 +680,22 @@ fn objective_links_are_nested_paths_while_alt_is_a_flat_marker_list() {
     assert_eq!(query(&mut g, "array_var paths\nBegin Function {}\nlet paths := GetCurrentQuestObjectiveTeleportLinks\nSetFunctionValue (Ar_Size paths[0])\nEnd"), n(3.0));
     assert_eq!(query(&mut g, "array_var paths\nBegin Function {}\nlet paths := GetCurrentQuestObjectiveTeleportLinks\nSetFunctionValue paths[0][2]\nEnd"), XVal::Ref(BOX_REF));
     assert_eq!(query(&mut g, "array_var markers\nBegin Function {}\nlet markers := GetCurrentQuestObjectiveTeleportLinksAlt\nSetFunctionValue markers[0]\nEnd"), XVal::Ref(0x900));
+    // The ways are kept between calls; each change they depend on is seen at once.
+    let found = |g: &mut Game| q(g, "SetFunctionValue (Ar_Size (GetCurrentQuestObjectiveTeleportLinks))");
+    assert_eq!(found(&mut g), n(1.0));
+    g.world.set_enabled(FormId(0x901), false).unwrap();
+    assert_eq!(found(&mut g), n(0.0), "a door that is not there is on no way");
+    g.world.set_enabled(FormId(0x901), true).unwrap();
+    assert_eq!(found(&mut g), n(1.0));
+    g.extra.entry(FormId(0x900)).or_default().destroyed = true;
+    assert_eq!(found(&mut g), n(0.0), "nor is a destroyed one");
+    g.extra.entry(FormId(0x900)).or_default().destroyed = false;
+    assert_eq!(found(&mut g), n(1.0));
+    g.world.lock(FormId(0x900), Some(50)).unwrap();
+    assert_eq!(found(&mut g), n(1.0), "a locked door is taken when there is no other way");
+    g.world.get(FormId::PLAYER_REF).unwrap().cell = Some(FormId(OUTSIDE));
+    assert_eq!(query(&mut g, "array_var markers\nBegin Function {}\nlet markers := GetCurrentQuestObjectiveTeleportLinksAlt\nSetFunctionValue markers[0]\nEnd"), XVal::Ref(BOX_REF), "the player is there now");
+    g.world.get(FormId::PLAYER_REF).unwrap().cell = Some(FormId(INSIDE));
     g.quests.get_mut(&FormId(QUEST)).unwrap().objectives.get_mut(&10).unwrap().completed = true;
     assert_eq!(q(&mut g, "SetFunctionValue (Ar_Size (GetCurrentQuestObjectiveTeleportLinks))"), n(0.0));
 }
@@ -761,7 +814,7 @@ fn stewie_inventory_queries_keep_unbound_fallback_and_follow_current_choices_aft
     let version = q(&mut g, "SetFunctionValue (GetPluginVersion \"lStewieAl's Tweaks\")");
     for name in ["StewVal", "StewieGetValue"] {
         for key in keys {
-            assert_eq!(q(&mut g, &format!("SetFunctionValue ({name} \" {key} \")")), n(0.0), "loaded explicit off for {name} {key}");
+            assert_eq!(q(&mut g, &format!("SetFunctionValue ({name} \"{key}\")")), n(0.0), "loaded explicit off for {name} {key}");
         }
         for (key, expected) in [("bUnmapped:Tweaks", n(7.0)), ("sUnmapped:Tweaks", s("retained")), ("bWeightlessItems:Tweaks", n(1.0)), ("bAmmoWeight:Other", n(9.0)), ("malformed", n(0.0))] {
             assert_eq!(q(&mut g, &format!("SetFunctionValue ({name} \"{key}\")")), expected, "unchanged fallback {name} {key}");
@@ -771,9 +824,23 @@ fn stewie_inventory_queries_keep_unbound_fallback_and_follow_current_choices_aft
     g.tweaks.hardcore_ammo_weight = true;
     g.tweaks.single_item_figures = true;
     let before = g.tweaks.clone();
-    assert_eq!(q(&mut g, "SetFunctionValue (StewVal \" bHARDCOREtweaks : tWEAKs \")"), n(1.0));
-    assert_eq!(q(&mut g, "SetFunctionValue (StewieGetValue \" bAMMOweight : hardcore tweaks \")"), n(1.0));
-    assert_eq!(q(&mut g, "SetFunctionValue (StewVal \" bindividialitemstats : tweaks \")"), n(1.0));
+    // Surrounding whitespace is NOT trimmed [observed: w4h_08_stewie_get_value_whitespace];
+    // ASCII case-insensitive matching stays (see docs/spec-notes/ext-small.md).
+    assert_eq!(q(&mut g, "SetFunctionValue (StewVal \"bHARDCOREtweaks:tWEAKs\")"), n(1.0));
+    assert_eq!(q(&mut g, "SetFunctionValue (StewieGetValue \"bAMMOweight:hardcore tweaks\")"), n(1.0));
+    assert_eq!(q(&mut g, "SetFunctionValue (StewVal \"bindividialitemstats:tweaks\")"), n(1.0));
+    for padded in [
+        " bHardcoreTweaks:Tweaks",
+        "bHardcoreTweaks:Tweaks ",
+        "bHardcoreTweaks : Tweaks",
+        " bHARDCOREtweaks : tWEAKs ",
+        " bAMMOweight : hardcore tweaks ",
+        " bUnmapped:Tweaks",
+        "bUnmapped:Tweaks ",
+        "bUnmapped : Tweaks",
+    ] {
+        assert_eq!(q(&mut g, &format!("SetFunctionValue (StewVal \"{padded}\")")), n(0.0), "whitespace not trimmed: {padded:?}");
+    }
     assert_eq!(g.tweaks, before, "queries do not mutate any settings");
     assert_eq!(q(&mut g, "SetFunctionValue (GetPluginVersion \"lStewieAl's Tweaks\")"), version);
     let saved = g.snapshot();
@@ -827,16 +894,18 @@ fn stewie_pipboy_queries_keep_unbound_fallback_and_follow_current_choices_after_
     };
     g.bind_stewie_stat_settings(&chosen);
     let version = q(&mut g, "SetFunctionValue (GetPluginVersion \"lStewieAl's Tweaks\")");
-    assert_eq!(version, n(941.0));
+    assert_eq!(version, n(975.0));
     for name in ["StewVal", "StewieGetValue"] {
-        assert_eq!(q(&mut g, &format!("SetFunctionValue ({name} \" bDisableStealthEffectInPipboy : Tweaks \")")), n(0.0));
-        assert_eq!(q(&mut g, &format!("SetFunctionValue ({name} \" bKeepPipboyLightOnCellChange : Tweaks \")")), n(1.0));
+        assert_eq!(q(&mut g, &format!("SetFunctionValue ({name} \"bDisableStealthEffectInPipboy:Tweaks\")")), n(0.0));
+        assert_eq!(q(&mut g, &format!("SetFunctionValue ({name} \"bKeepPipboyLightOnCellChange:Tweaks\")")), n(1.0));
+        assert_eq!(q(&mut g, &format!("SetFunctionValue ({name} \" bKeepPipboyLightOnCellChange : Tweaks \")")), n(0.0));
         assert_eq!(q(&mut g, &format!("SetFunctionValue ({name} \"bDisableStealthEffectInPipboy:Other\")")), n(7.0));
     }
     g.tweaks.no_stealth_shimmer_in_pipboy = true;
     let before = g.tweaks.clone();
-    assert_eq!(q(&mut g, "SetFunctionValue (StewVal \" bdisablestealtheffectinpipboy : tweaks \")"), n(1.0));
-    assert_eq!(q(&mut g, "SetFunctionValue (StewieGetValue \" bkeeppipboylightoncellchange : tweaks \")"), n(1.0));
+    assert_eq!(q(&mut g, "SetFunctionValue (StewVal \"bdisablestealtheffectinpipboy:tweaks\")"), n(1.0));
+    assert_eq!(q(&mut g, "SetFunctionValue (StewieGetValue \"bkeeppipboylightoncellchange:tweaks\")"), n(1.0));
+    assert_eq!(q(&mut g, "SetFunctionValue (StewVal \" bdisablestealtheffectinpipboy : tweaks \")"), n(0.0));
     assert_eq!(g.tweaks, before, "queries do not mutate settings");
     // Restore clears application authority until rebound.
     let saved = g.snapshot();
@@ -868,10 +937,11 @@ fn stewie_worn_armor_weightless_queries_follow_handoff_and_keep_item_mask_fallba
         ..Default::default()
     };
     g.bind_stewie_stat_settings(&chosen);
-    assert_eq!(q(&mut g, "SetFunctionValue (GetPluginVersion \"lStewieAl's Tweaks\")"), n(941.0));
+    assert_eq!(q(&mut g, "SetFunctionValue (GetPluginVersion \"lStewieAl's Tweaks\")"), n(975.0));
     for name in ["StewVal", "StewieGetValue"] {
-        assert_eq!(q(&mut g, &format!("SetFunctionValue ({name} \" bWeightlessWornArmor : Tweaks \")")), n(0.0));
-        assert_eq!(q(&mut g, &format!("SetFunctionValue ({name} \" bWeightlessWornPowerArmor : Tweaks \")")), n(1.0));
+        assert_eq!(q(&mut g, &format!("SetFunctionValue ({name} \"bWeightlessWornArmor:Tweaks\")")), n(0.0));
+        assert_eq!(q(&mut g, &format!("SetFunctionValue ({name} \"bWeightlessWornPowerArmor:Tweaks\")")), n(1.0));
+        assert_eq!(q(&mut g, &format!("SetFunctionValue ({name} \" bWeightlessWornPowerArmor : Tweaks \")")), n(0.0));
         assert_eq!(q(&mut g, &format!("SetFunctionValue ({name} \"bWeightlessItems:Tweaks\")")), n(1.0));
         assert_eq!(q(&mut g, &format!("SetFunctionValue ({name} \"bWeightlessWornArmor:Other\")")), n(5.0));
     }
@@ -879,8 +949,9 @@ fn stewie_worn_armor_weightless_queries_follow_handoff_and_keep_item_mask_fallba
     g.tweaks.weightless_worn_armor = true;
     g.tweaks.weightless_worn_power_armor = false;
     let before = g.tweaks.clone();
-    assert_eq!(q(&mut g, "SetFunctionValue (StewVal \" bweightlesswornarmor : tweaks \")"), n(1.0));
-    assert_eq!(q(&mut g, "SetFunctionValue (StewieGetValue \" bweightlesswornpowerarmor : tweaks \")"), n(0.0));
+    assert_eq!(q(&mut g, "SetFunctionValue (StewVal \"bweightlesswornarmor:tweaks\")"), n(1.0));
+    assert_eq!(q(&mut g, "SetFunctionValue (StewieGetValue \"bweightlesswornpowerarmor:tweaks\")"), n(0.0));
+    assert_eq!(q(&mut g, "SetFunctionValue (StewVal \" bweightlesswornarmor : tweaks \")"), n(0.0));
     assert_eq!(g.tweaks, before, "queries do not mutate settings");
 
     // Snapshot/restore clears application authority until rebound.
@@ -892,4 +963,850 @@ fn stewie_worn_armor_weightless_queries_follow_handoff_and_keep_item_mask_fallba
     restored.bind_stewie_stat_settings(&chosen);
     assert_eq!(q(&mut restored, "SetFunctionValue (StewVal \"bWeightlessWornArmor:Tweaks\")"), n(0.0));
     assert_eq!(q(&mut restored, "SetFunctionValue (StewieGetValue \"bWeightlessWornPowerArmor:Tweaks\")"), n(1.0));
+}
+
+#[test]
+fn stewie_965_970_queries_follow_handoff_and_retain_sync_category_child_choice() {
+    files();
+    let f = fixture();
+    let mut g = game(&f);
+    let ini = b"[Tweaks]\n\
+bSynchronizeContainerCategories=1\n\
+bBarterCheckActorBuySellFlags=1\n\
+bDontOpenDoorsAfterLockpick=1\n\
+bNoSkipDialog=1\n\
+bRestoreLockedDoorSound=0\n\
+[Synchronized Container Categories]\n\
+bPreventSwitchWhenEmptyingCategory=0\n\
+[Other]\n\
+bPreventSwitchWhenEmptyingCategory=9\n";
+    assert!(g.mod_files.write_bytes("NVSE/Plugins/nvse_stewie_tweaks.ini", ini));
+
+    // Unbound headless games retain the layered INI fallback.
+    assert_eq!(q(&mut g, "SetFunctionValue (StewVal \"bSynchronizeContainerCategories:Tweaks\")"), n(1.0));
+    assert_eq!(q(&mut g, "SetFunctionValue (StewieGetValue \"bPreventSwitchWhenEmptyingCategory:Synchronized Container Categories\")"), n(0.0));
+    assert_eq!(q(&mut g, "SetFunctionValue (StewVal \"bBarterCheckActorBuySellFlags:Tweaks\")"), n(1.0));
+    assert_eq!(q(&mut g, "SetFunctionValue (StewieGetValue \"bRestoreLockedDoorSound:Tweaks\")"), n(0.0));
+
+    // Default bound settings: parent switches off, child bPreventSwitchWhenEmptyingCategory retained true,
+    // bRestoreLockedDoorSound always true (NVForever already plays DRSLocked on refused locks).
+    let defaults = fnv_game::tweaks::Tweaks::default();
+    g.bind_stewie_stat_settings(&defaults);
+    assert_eq!(q(&mut g, "SetFunctionValue (GetPluginVersion \"lStewieAl's Tweaks\")"), n(975.0));
+    for name in ["StewVal", "StewieGetValue"] {
+        assert_eq!(q(&mut g, &format!("SetFunctionValue ({name} \"bSynchronizeContainerCategories:Tweaks\")")), n(0.0));
+        assert_eq!(q(&mut g, &format!("SetFunctionValue ({name} \"bPreventSwitchWhenEmptyingCategory:Synchronized Container Categories\")")), n(1.0));
+        assert_eq!(q(&mut g, &format!("SetFunctionValue ({name} \" bPreventSwitchWhenEmptyingCategory : Synchronized Container Categories \")")), n(0.0));
+        assert_eq!(q(&mut g, &format!("SetFunctionValue ({name} \"bBarterCheckActorBuySellFlags:Tweaks\")")), n(0.0));
+        assert_eq!(q(&mut g, &format!("SetFunctionValue ({name} \"bDontOpenDoorsAfterLockpick:Tweaks\")")), n(0.0));
+        assert_eq!(q(&mut g, &format!("SetFunctionValue ({name} \"bNoSkipDialog:Tweaks\")")), n(0.0));
+        assert_eq!(q(&mut g, &format!("SetFunctionValue ({name} \"bRestoreLockedDoorSound:Tweaks\")")), n(1.0));
+        assert_eq!(q(&mut g, &format!("SetFunctionValue ({name} \"bPreventSwitchWhenEmptyingCategory:Other\")")), n(9.0));
+    }
+
+    // Live mutations reflect immediately without mutating unrelated fields.
+    g.tweaks.sync_categories = true;
+    g.tweaks.prevent_switch_when_emptying_category = false;
+    g.tweaks.vendor_lists_both = true;
+    g.tweaks.no_door_after_pick = true;
+    g.tweaks.no_skip_dialogue = true;
+    let before = g.tweaks.clone();
+    assert_eq!(q(&mut g, "SetFunctionValue (StewVal \"bSynchronizeContainerCategories:Tweaks\")"), n(1.0));
+    assert_eq!(q(&mut g, "SetFunctionValue (StewieGetValue \"bPreventSwitchWhenEmptyingCategory:Synchronized Container Categories\")"), n(0.0));
+    assert_eq!(q(&mut g, "SetFunctionValue (StewVal \"bBarterCheckActorBuySellFlags:Tweaks\")"), n(1.0));
+    assert_eq!(q(&mut g, "SetFunctionValue (StewVal \"bDontOpenDoorsAfterLockpick:Tweaks\")"), n(1.0));
+    assert_eq!(q(&mut g, "SetFunctionValue (StewieGetValue \"bNoSkipDialog:Tweaks\")"), n(1.0));
+    assert_eq!(g.tweaks, before, "queries do not mutate settings");
+
+    // Snapshot/restore clears application authority until rebound.
+    let saved = g.snapshot();
+    let mut restored = Game::restore(&f.data, World::new(&f.forms, &f.refs, SimConfig::default()), GameConfig { strict: true, ..Default::default() }, &saved).unwrap();
+    assert!(restored.mod_files.write_bytes("NVSE/Plugins/nvse_stewie_tweaks.ini", ini));
+    assert_eq!(q(&mut restored, "SetFunctionValue (StewVal \"bRestoreLockedDoorSound:Tweaks\")"), n(0.0));
+    restored.bind_stewie_stat_settings(&defaults);
+    assert_eq!(q(&mut restored, "SetFunctionValue (StewVal \"bRestoreLockedDoorSound:Tweaks\")"), n(1.0));
+    assert_eq!(q(&mut restored, "SetFunctionValue (StewieGetValue \"bPreventSwitchWhenEmptyingCategory:Synchronized Container Categories\")"), n(1.0));
+}
+
+#[test]
+fn add_item_and_add_item_health_percent_request_refresh_only_while_item_menu_open() {
+    let f = fixture();
+    let mut g = game(&f);
+
+    // Closed menus: AddItem and AddItemHealthPercent leave refresh_items_list_pending false.
+    q(&mut g, "PlayerREF.AddItem TestAmmo 2");
+    assert!(!g.refresh_items_list_pending());
+    q(&mut g, "PlayerREF.AddItemHealthPercent TestAmmo 1 0.5");
+    assert!(!g.refresh_items_list_pending());
+
+    // Open Inventory, Container, or Barter menu: both functions request a one-shot refresh.
+    for code in [fnv_game::game::menus::INVENTORY, fnv_game::game::menus::CONTAINER, fnv_game::game::menus::BARTER] {
+        g.open_menu(code);
+        q(&mut g, "PlayerREF.AddItem TestAmmo 1");
+        assert!(g.take_refresh_items_list(), "AddItem refreshes open menu {code}");
+        assert!(!g.refresh_items_list_pending());
+
+        q(&mut g, "PlayerREF.AddItemHealthPercent TestAmmo 1 0.75");
+        assert!(g.take_refresh_items_list(), "AddItemHealthPercent refreshes open menu {code}");
+        assert!(!g.refresh_items_list_pending());
+        g.close_menu();
+    }
+}
+
+#[test]
+fn hnvse_merge_region_lists_unions_overridden_cell_regions_when_enabled() {
+    files();
+    fn tes4_with_masters(masters: &[&str]) -> Vec<u8> {
+        let hedr = [1.34f32.to_le_bytes(), 0i32.to_le_bytes(), 0x800u32.to_le_bytes()].concat();
+        let mut subs = vec![sub(b"HEDR", hedr)];
+        for m in masters {
+            subs.push(sub(b"MAST", z(m)));
+            subs.push(sub(b"DATA", 0u64.to_le_bytes().to_vec()));
+        }
+        record(b"TES4", 0, 0, &subs)
+    }
+    fn u32s(v: &[u32]) -> Vec<u8> {
+        v.iter().flat_map(|x| x.to_le_bytes()).collect()
+    }
+    fn map_regn(id: u32, edid: &str, map_name: &str) -> Vec<u8> {
+        // RDAT: type 4 (Map), flags 0, priority 50, pad.
+        let rdat = [4u32.to_le_bytes().as_slice(), &[0, 50, 0, 0]].concat();
+        record(b"REGN", 0, id, &[sub(b"EDID", z(edid)), sub(b"RDAT", rdat), sub(b"RDMP", z(map_name))])
+    }
+
+    const EXT_WORLD: u32 = 0x0000_0810;
+    const EXT_CELL: u32 = 0x0000_0820;
+    const INT_CELL: u32 = 0x0000_0821;
+    const REG_MASTER_MAP: u32 = 0x0000_0830;
+    const REG_MASTER_AUDIO: u32 = 0x0000_0831;
+    const REG_P1_LOCAL: u32 = 0x0100_0840; // global 0x0100_0840
+    const REG_P2_LOCAL: u32 = 0x0100_0850; // global 0x0200_0850 (1 master: Master.esm)
+    const PLAYER_X: [u8; 24] = [0; 24];
+
+    let player_ref = record(
+        b"ACHR",
+        0,
+        FormId::PLAYER_REF.0,
+        &[sub(b"NAME", FormId::PLAYER_BASE.0.to_le_bytes().to_vec()), sub(b"DATA", PLAYER_X.to_vec())],
+    );
+    let cell_p0 = record(
+        b"CELL",
+        0,
+        EXT_CELL,
+        &[sub(b"EDID", z("ExtCell")), sub(b"DATA", vec![0]), sub(b"XCLC", u32s(&[0, 0])), sub(b"XCLR", u32s(&[REG_MASTER_MAP, REG_MASTER_AUDIO]))],
+    );
+    let cell_int = record(
+        b"CELL",
+        0,
+        INT_CELL,
+        &[sub(b"EDID", z("IntCell")), sub(b"DATA", vec![1]), sub(b"XCLR", u32s(&[REG_MASTER_MAP]))],
+    );
+    let cell_children = group(EXT_CELL.to_le_bytes(), 6, &group(EXT_CELL.to_le_bytes(), 9, &player_ref));
+    let wrld_p0 = [
+        record(b"WRLD", 0, EXT_WORLD, &[sub(b"EDID", z("MergeWorld")), sub(b"FULL", z("Merge World"))]),
+        group(EXT_WORLD.to_le_bytes(), 1, &group(0i32.to_le_bytes(), 4, &group(0i32.to_le_bytes(), 5, &[cell_p0, cell_children].concat()))),
+    ]
+    .concat();
+    let p0 = [
+        tes4_with_masters(&[]),
+        top(b"REGN", &[map_regn(REG_MASTER_MAP, "RegMasterMap", "Master Valley"), record(b"REGN", 0, REG_MASTER_AUDIO, &[sub(b"EDID", z("RegMasterAudio"))])].concat()),
+        top(b"NPC_", &record(b"NPC_", 0, FormId::PLAYER_BASE.0, &[sub(b"EDID", z("Player"))])),
+        top(b"CELL", &group(0i32.to_le_bytes(), 2, &group(0i32.to_le_bytes(), 3, &cell_int))),
+        top(b"WRLD", &wrld_p0),
+    ]
+    .concat();
+
+    // Plugin 1 overrides EXT_CELL, adding its own region and duplicating REG_MASTER_AUDIO.
+    let cell_p1 = record(
+        b"CELL",
+        0,
+        EXT_CELL,
+        &[sub(b"EDID", z("ExtCell")), sub(b"DATA", vec![0]), sub(b"XCLC", u32s(&[0, 0])), sub(b"XCLR", u32s(&[REG_P1_LOCAL, REG_MASTER_AUDIO]))],
+    );
+    let p1 = [
+        tes4_with_masters(&["Master.esm"]),
+        top(b"REGN", &record(b"REGN", 0, REG_P1_LOCAL, &[sub(b"EDID", z("RegWeather"))])),
+        top(b"WRLD", &group(EXT_WORLD.to_le_bytes(), 1, &group(0i32.to_le_bytes(), 4, &group(0i32.to_le_bytes(), 5, &cell_p1)))),
+    ]
+    .concat();
+
+    // Plugin 2 overrides EXT_CELL with only its own non-map region (wiping master regions in vanilla).
+    let cell_p2 = record(
+        b"CELL",
+        0,
+        EXT_CELL,
+        &[sub(b"EDID", z("ExtCell")), sub(b"DATA", vec![0]), sub(b"XCLC", u32s(&[0, 0])), sub(b"XCLR", u32s(&[REG_P2_LOCAL]))],
+    );
+    let p2 = [
+        tes4_with_masters(&["Master.esm"]),
+        top(b"REGN", &record(b"REGN", 0, REG_P2_LOCAL, &[sub(b"EDID", z("RegLighting"))])),
+        top(b"WRLD", &group(EXT_WORLD.to_le_bytes(), 1, &group(0i32.to_le_bytes(), 4, &group(0i32.to_le_bytes(), 5, &cell_p2)))),
+    ]
+    .concat();
+
+    let plugins = vec![
+        Plugin::parse(&p0, "Master.esm".into()).unwrap(),
+        Plugin::parse(&p1, "Weather.esp".into()).unwrap(),
+        Plugin::parse(&p2, "Lighting.esp".into()).unwrap(),
+    ];
+    let lo = LoadOrder::new(&plugins).unwrap();
+    let schema = Schema::load_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../../schemas/fnv")).unwrap();
+    let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schemas/script/functions.json");
+    let j: Json = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+    let table = FunctionTable::load(&p).unwrap();
+    let forms = FormStore::build(&lo, &schema);
+    let refs = RefTable::build(&lo, &schema);
+    let mut data = GameData::build(&lo, &schema, table, &j, &refs);
+    // Absent hNVSE.ini: GameData::build must NOT walk overridden CELLs at startup.
+    assert!(!data.hnvse_merge_region_lists);
+    assert!(data.merged_cell_regions.is_empty());
+
+    // [General] bMergeRegionLists=1 and [Main] bMergeRegionLists=0 are both ignored / disabled
+    // (observed in hNVSE 120: only [Main] is read) and leave merged_cell_regions empty.
+    assert!(!data.load_hnvse_region_merge(&lo, &schema, Some(b"[General]\nbMergeRegionLists=1\n")));
+    assert!(!data.load_hnvse_region_merge(&lo, &schema, Some(b"[Main]\nbMergeRegionLists=0\n")));
+    assert!(!data.hnvse_merge_region_lists);
+    assert!(data.merged_cell_regions.is_empty());
+
+    let regions_of = |g: &mut Game, edid: &str| -> Vec<u32> {
+        let len = match q(g, &format!("array_var a\nlet a := GetCellRegions {edid}\nSetFunctionValue (ar_Size a)")) {
+            XVal::Num(n) => n as usize,
+            other => panic!("expected number, got {other:?}"),
+        };
+        (0..len)
+            .map(|i| match q(g, &format!("array_var a\nlet a := GetCellRegions {edid}\nSetFunctionValue a[{i}]")) {
+                XVal::Ref(r) => r,
+                other => panic!("expected ref at {i}, got {other:?}"),
+            })
+            .collect()
+    };
+
+    {
+        let mut g = Game::new(&data, World::new(&forms, &refs, SimConfig::default()), GameConfig { strict: true, ..GameConfig::default() });
+        g.new_game();
+
+        // Disabled at load: vanilla last-writer-wins (Lighting.esp only; no master map region).
+        let vanilla = regions_of(&mut g, "ExtCell");
+        assert_eq!(vanilla.len(), 1);
+        assert!(!vanilla.contains(&REG_MASTER_MAP));
+        assert_eq!(fnv_game::nvse_jg5::player_region_name(&g), None);
+        assert_eq!(q(&mut g, "SetFunctionValue (player.GetLocationName)"), XVal::Str("Merge World".into()));
+
+        // Writing hNVSE.ini from a script mid-session does NOT re-read the switch, so
+        // the script side and the world side always agree on the load-time setting.
+        assert!(g.mod_files.write_bytes("NVSE/Plugins/hNVSE.ini", b"[Main]\nbMergeRegionLists=1\n"));
+        assert_eq!(regions_of(&mut g, "ExtCell"), vanilla);
+        assert_eq!(fnv_game::nvse_jg5::player_region_name(&g), None);
+    }
+
+    // [Main] bMergeRegionLists=1 at load: computes merged_cell_regions in
+    // overriding-plugin-first deduplicated order (observed in hNVSE 120).
+    assert!(data.load_hnvse_region_merge(&lo, &schema, Some(b"[Main]\nbMergeRegionLists = 1\n")));
+    assert!(data.hnvse_merge_region_lists);
+    assert!(!data.merged_cell_regions.is_empty());
+
+    let mut g_merged = Game::new(&data, World::new(&forms, &refs, SimConfig::default()), GameConfig { strict: true, ..GameConfig::default() });
+    g_merged.new_game();
+    assert_eq!(
+        regions_of(&mut g_merged, "ExtCell"),
+        vec![0x0200_0850, 0x0100_0840, REG_MASTER_AUDIO, REG_MASTER_MAP]
+    );
+    assert_eq!(fnv_game::nvse_jg5::player_region_name(&g_merged).as_deref(), Some("Master Valley"));
+    assert_eq!(q(&mut g_merged, "SetFunctionValue (player.GetLocationName)"), XVal::Str("Master Valley".into()));
+    // Interior cells still return empty.
+    assert!(regions_of(&mut g_merged, "IntCell").is_empty());
+    // Writing bMergeRegionLists=0 from a script mid-session does NOT toggle the load-time switch.
+    assert!(g_merged.mod_files.write_bytes("NVSE/Plugins/hNVSE.ini", b"[Main]\nbMergeRegionLists=0\n"));
+    assert_eq!(
+        regions_of(&mut g_merged, "ExtCell"),
+        vec![0x0200_0850, 0x0100_0840, REG_MASTER_AUDIO, REG_MASTER_MAP]
+    );
+}
+
+#[test]
+fn knvse_transition_duration_view_weights_additive_and_non_finite_dest_frame() {
+    files();
+    let f = fixture();
+    let mut g = game(&f);
+    g.senses.first_person = false;
+
+    // CrossFadeAnims forwards explicit first-person view, ease time, priority and weight.
+    assert_eq!(q(&mut g, "SetFunctionValue (PlayerREF.ActivateAnim \"test\\a.kf\" 1 2 1 0.8 0.1)"), n(1.0));
+    assert_eq!(q(&mut g, "SetFunctionValue (PlayerREF.CrossFadeAnims \"test\\a.kf\" \"test\\b.kf\" 1 0.45 5 1 0.65)"), n(1.0));
+    let src = g.anim_paths.sequences.get(&(FormId::PLAYER_REF, true, "test\\a.kf".into())).unwrap();
+    assert!(src.stopped.is_some());
+    assert!((src.ease_out - 0.45).abs() < 1e-6);
+    let dst = g.anim_paths.sequences.get(&(FormId::PLAYER_REF, true, "test\\b.kf".into())).unwrap();
+    assert!(dst.stopped.is_none());
+    assert_eq!(dst.priority, 5);
+    assert!((dst.weight - 0.65).abs() < 1e-6);
+    assert_eq!(dst.ease_in, Some(0.45));
+    assert_eq!(q(&mut g, "SetFunctionValue (PlayerREF.GetAnimWeight \"test\\b.kf\")"), n(f64::from(0.65f32)));
+
+    // BlendToAnim forwards duration, priority, source weight and dest frame on the requested view.
+    assert_eq!(q(&mut g, "SetFunctionValue (PlayerREF.BlendToAnim \"test\\b.kf\" \"test\\c.kf\" 1 0.35 0.5 0.2 0.75 7)"), n(1.0));
+    let b = g.anim_paths.sequences.get(&(FormId::PLAYER_REF, true, "test\\b.kf".into())).unwrap();
+    assert!(b.stopped.is_none(), "positive source weight keeps source active");
+    assert!((b.weight - 0.2).abs() < 1e-6);
+    let c = g.anim_paths.sequences.get(&(FormId::PLAYER_REF, true, "test\\c.kf".into())).unwrap();
+    assert_eq!(c.priority, 7);
+    assert_eq!(c.ease_in, Some(0.35));
+    assert!((c.weight - 0.75).abs() < 1e-6);
+    assert!((g.script_sequence_time_for(FormId::PLAYER_REF, "test\\c.kf", true) - 0.5).abs() < 1e-6);
+
+    // BlendToAnimFromPose forwards view, duration, dest frame and priority.
+    assert_eq!(q(&mut g, "SetFunctionValue (PlayerREF.BlendToAnimFromPose \"test\\d.kf\" 1 0.25 0.4 9)"), n(1.0));
+    let d = g.anim_paths.sequences.get(&(FormId::PLAYER_REF, true, "test\\d.kf".into())).unwrap();
+    assert_eq!(d.priority, 9);
+    assert_eq!(d.ease_in, Some(0.25));
+    assert!((g.script_sequence_time_for(FormId::PLAYER_REF, "test\\d.kf", true) - 0.4).abs() < 1e-6);
+
+    // SetAnimAdditive keeps first- and third-person additive configs isolated per view.
+    assert_eq!(q(&mut g, "SetFunctionValue (PlayerREF.SetAnimAdditive \"test\\d.kf\" 1 \"test\\a.kf\" 0.2)"), n(1.0));
+    assert_eq!(q(&mut g, "SetFunctionValue (PlayerREF.SetAnimAdditive \"test\\d.kf\" 0 \"test\\b.kf\" 0.8)"), n(1.0));
+    assert_eq!(g.sequence_additive(FormId::PLAYER_REF, true, "test\\d.kf"), Some(("test\\a.kf", 0.2)));
+    assert_eq!(g.sequence_additive(FormId::PLAYER_REF, false, "test\\d.kf"), Some(("test\\b.kf", 0.8)));
+    assert_eq!(q(&mut g, "SetFunctionValue (PlayerREF.IsAnimAdditive \"test\\d.kf\")"), n(1.0));
+
+    // Non-finite destFrame in BlendToAnim / BlendToAnimFromPose is rejected without activating or poisoning clock_offset.
+    const INF: &str = "(Pow 10 400)";
+    const NEG_INF: &str = "(-1 * (Pow 10 400))";
+    const NAN: &str = "((Pow 10 400) - (Pow 10 400))";
+    for bad in [NAN, INF, NEG_INF] {
+        assert_eq!(
+            q(&mut g, &format!("SetFunctionValue (PlayerREF.BlendToAnim \"test\\d.kf\" \"test\\a.kf\" 0 0.2 {bad} 0 1 2)")),
+            n(0.0),
+            "BlendToAnim must reject non-finite destFrame {bad}"
+        );
+        assert!(!g.anim_paths.sequences.contains_key(&(FormId::PLAYER_REF, false, "test\\a.kf".into())));
+        assert_eq!(
+            q(&mut g, &format!("SetFunctionValue (PlayerREF.BlendToAnimFromPose \"test\\b.kf\" 0 0.2 {bad} 2)")),
+            n(0.0),
+            "BlendToAnimFromPose must reject non-finite destFrame {bad}"
+        );
+        assert!(!g.anim_paths.sequences.contains_key(&(FormId::PLAYER_REF, false, "test\\b.kf".into())));
+    }
+    assert!(g.script_sequence_time_for(FormId::PLAYER_REF, "test\\d.kf", true).is_finite());
+
+    // timeSync in CrossFadeAnims, BlendToAnim, and BlendToAnimFromPose:
+    // - aligns destination clock by normalized phase when both SequenceInfo spans are known;
+    // - copies sync clock directly when SequenceInfo spans are absent;
+    // - never refuses and still runs the transition when timeSync is not currently playing.
+    let mut g_sync = game(&f);
+    g_sync.senses.first_person = true;
+    g_sync.set_sequence_info(
+        "test\\a.kf",
+        fnv_game::nvse_knvse::SequenceInfo {
+            name: "a".into(),
+            accum_root: "Bip01".into(),
+            frequency: 1.0,
+            begin: 0.0,
+            end: 2.0,
+            cycle: 0,
+            text_keys: Vec::new(),
+        },
+    );
+    g_sync.set_sequence_info(
+        "test\\b.kf",
+        fnv_game::nvse_knvse::SequenceInfo {
+            name: "b".into(),
+            accum_root: "Bip01".into(),
+            frequency: 1.0,
+            begin: 0.0,
+            end: 4.0,
+            cycle: 0,
+            text_keys: Vec::new(),
+        },
+    );
+    assert_eq!(q(&mut g_sync, "SetFunctionValue (PlayerREF.ActivateAnim \"test\\a.kf\" 1 1 1 1 0.1)"), n(1.0));
+    q(&mut g_sync, "PlayerREF.SetAnimCurrentTime \"test\\a.kf\" 0.5");
+    g_sync.tick();
+    let a_time = g_sync.script_sequence_time_for(FormId::PLAYER_REF, "test\\a.kf", true);
+    assert!((a_time - (0.5 + g_sync.cfg.frame_seconds)).abs() < 1e-6);
+    // CrossFadeAnims with timeSync = source ("test\\a.kf", span 2.0) scales "test\\b.kf" (span 4.0) by normalized phase.
+    let expected_b = (a_time / 2.0).rem_euclid(1.0) * 4.0;
+    assert_eq!(
+        q(&mut g_sync, "SetFunctionValue (PlayerREF.CrossFadeAnims \"test\\a.kf\" \"test\\b.kf\" 1 0.2 3 1 0.9 \"test\\a.kf\")"),
+        n(1.0)
+    );
+    assert!((g_sync.script_sequence_time_for(FormId::PLAYER_REF, "test\\b.kf", true) - expected_b).abs() < 1e-6);
+
+    // BlendToAnim with playing timeSync without SequenceInfo on destination copies sync clock directly.
+    assert_eq!(
+        q(&mut g_sync, "SetFunctionValue (PlayerREF.BlendToAnim \"test\\b.kf\" \"test\\c.kf\" 1 0.25 0 0 0.8 4 \"test\\b.kf\")"),
+        n(1.0)
+    );
+    assert!((g_sync.script_sequence_time_for(FormId::PLAYER_REF, "test\\c.kf", true) - expected_b).abs() < 1e-6);
+
+    // BlendToAnimFromPose with a non-playing timeSync still succeeds (returns 1) and honors destFrame (0.35).
+    assert_eq!(
+        q(&mut g_sync, "SetFunctionValue (PlayerREF.BlendToAnimFromPose \"test\\d.kf\" 1 0.2 0.35 5 \"test\\a.kf\")"),
+        n(1.0)
+    );
+    assert!((g_sync.script_sequence_time_for(FormId::PLAYER_REF, "test\\d.kf", true) - 0.35).abs() < 1e-6);
+}
+
+#[test]
+fn knvse_legacy_anim_time_paths_loaded_matched_and_kept_on_existing_clock() {
+    use fnv_game::nvse_knvse::SequenceInfo;
+    files();
+    let f = fixture();
+    let mut g = game(&f);
+    g.cfg.frame_seconds = 0.25;
+    g.senses.first_person = true;
+    g.knvse_ini = fnv_game::knvse_ini::KnvseIni::parse(
+        b"[Anim Fixes]\nsLegacyAnimTimePaths = B42Inject, B42Interact, B42Loot\n",
+    );
+
+    let legacy_loop = "B42Inject\\loop.kf";
+    let legacy_clamp = "Characters\\_1stPerson\\B42Interact\\clamp.kf";
+    let modern = "test\\a.kf";
+    assert!(g.knvse_ini.uses_legacy_anim_time(legacy_loop));
+    assert!(g.knvse_ini.uses_legacy_anim_time(legacy_clamp));
+    assert!(!g.knvse_ini.uses_legacy_anim_time(modern));
+
+    g.set_sequence_info(
+        legacy_loop,
+        SequenceInfo { name: "Loop".into(), accum_root: String::new(), frequency: 2.0, begin: 0.0, end: 1.0, cycle: 0, text_keys: vec![] },
+    );
+    g.set_sequence_info(
+        legacy_clamp,
+        SequenceInfo { name: "Clamp".into(), accum_root: String::new(), frequency: 1.0, begin: 0.0, end: 0.5, cycle: 2, text_keys: vec![] },
+    );
+    g.set_sequence_info(
+        modern,
+        SequenceInfo { name: "Modern".into(), accum_root: String::new(), frequency: 2.0, begin: 0.0, end: 1.0, cycle: 0, text_keys: vec![] },
+    );
+
+    // Establish the actor's animation clock origin and seed all three sequences at time 0.
+    let key_loop = legacy_loop.to_ascii_lowercase();
+    let key_clamp = legacy_clamp.to_ascii_lowercase();
+    let key_modern = modern.to_ascii_lowercase();
+    let XVal::Num(now_clock) = q(&mut g, "SetFunctionValue (PlayerREF.GetAnimCurrentTime \"test\\a.kf\")") else {
+        panic!("expected numeric anim time");
+    };
+    g.knvse.offsets.insert((FormId::PLAYER_REF, key_loop), -now_clock);
+    g.knvse.offsets.insert((FormId::PLAYER_REF, key_clamp), -now_clock);
+    g.knvse.offsets.insert((FormId::PLAYER_REF, key_modern), -now_clock);
+    g.anim_paths.played.entry(FormId::PLAYER_REF).or_default().push(legacy_loop.into());
+    g.anim_paths.played.entry(FormId::PLAYER_REF).or_default().push(modern.into());
+
+    for _ in 0..3 {
+        g.tick();
+    }
+    // Listed and unlisted paths stay on the existing sequence clock (3 * 0.25 s = 0.75 s)
+    // until a committed original-game probe shows where kNVSE v37 diverges.
+    let t_loop = g.script_sequence_time_for(FormId::PLAYER_REF, legacy_loop, false);
+    let t_clamp = g.script_sequence_time_for(FormId::PLAYER_REF, legacy_clamp, false);
+    let t_modern = g.script_sequence_time_for(FormId::PLAYER_REF, modern, false);
+    assert!((t_loop - 0.75).abs() < 1e-6, "listed looping path stays on existing clock: got {t_loop}");
+    assert!((t_clamp - 0.75).abs() < 1e-6, "listed clamped path stays on existing clock: got {t_clamp}");
+    assert!((t_modern - 0.75).abs() < 1e-6, "unlisted path stays on existing clock: got {t_modern}");
+
+    // Pause/resume and GetAnimationAttributes keep existing clock contract on listed paths too.
+    g.knvse_ini = fnv_game::knvse_ini::KnvseIni::parse(b"[Anim Fixes]\nsLegacyAnimTimePaths = test\n");
+    assert!(g.knvse_ini.uses_legacy_anim_time(modern));
+    assert_eq!(q(&mut g, "SetFunctionValue (PlayerREF.ActivateAnim \"test\\a.kf\" 1 1 1 1 0)"), n(1.0));
+    g.tick(); // 0.25 s on existing clock
+    assert!((g.script_sequence_time_for(FormId::PLAYER_REF, modern, true) - 0.25).abs() < 1e-6);
+    assert_eq!(q(&mut g, "SetFunctionValue (PlayerREF.DeactivateAnim \"test\\a.kf\" 0)"), n(1.0));
+    g.tick(); // inactive while paused
+    assert_eq!(q(&mut g, "SetFunctionValue (PlayerREF.ActivateAnim \"test\\a.kf\" 1 1 0 1 0)"), n(1.0));
+    let resumed = g.script_sequence_time_for(FormId::PLAYER_REF, modern, true);
+    assert!((resumed - 0.25).abs() < 1e-6, "resuming listed sequence preserves existing clock 0.25: got {resumed}");
+
+    let XVal::Num(last_time) = q(&mut g, "array_var a\nlet a := PlayerREF.GetAnimationAttributes \"test\\a.kf\"\nSetFunctionValue (a[\"lastTime\"])") else {
+        panic!("expected lastTime");
+    };
+    let XVal::Num(last_scaled) = q(&mut g, "array_var a\nlet a := PlayerREF.GetAnimationAttributes \"test\\a.kf\"\nSetFunctionValue (a[\"lastScaledTime\"])") else {
+        panic!("expected lastScaledTime");
+    };
+    let XVal::Num(calc_time) = q(&mut g, "array_var a\nlet a := PlayerREF.GetAnimationAttributes \"test\\a.kf\"\nSetFunctionValue (a[\"calculatedTime\"])") else {
+        panic!("expected calculatedTime");
+    };
+    assert!((last_time - 0.25).abs() < 1e-6, "lastTime stays on existing clock 0.25: got {last_time}");
+    assert!((last_scaled - 0.5).abs() < 1e-6, "lastScaledTime scales once by frequency to 0.5: got {last_scaled}");
+    assert!((calc_time - 0.25).abs() < 1e-6, "calculatedTime stays on existing clock 0.25: got {calc_time}");
+
+    // Clearing sLegacyAnimTimePaths leaves matching off while keeping clock behavior unchanged.
+    g.knvse_ini.legacy_anim_time_paths.clear();
+    assert!(!g.knvse_ini.uses_legacy_anim_time(legacy_loop));
+    let t_loop_vanilla = g.script_sequence_time_for(FormId::PLAYER_REF, legacy_loop, false);
+    assert!((t_loop_vanilla - 1.25).abs() < 1e-6, "vanilla default keeps existing clock 1.25: got {t_loop_vanilla}");
+}
+
+#[test]
+fn knvse_play_animation_path_pre_tick_neg_flt_max_and_frequency_scaled_delta() {
+    files();
+    let f = fixture();
+    let mut g = game(&f);
+    g.cfg.frame_seconds = 0.055;
+    g.senses.first_person = true;
+    g.knvse_ini = fnv_game::knvse_ini::KnvseIni::parse(
+        b"[Anim Fixes]\nsLegacyAnimTimePaths = W4ELegacy,B42Inject\n",
+    );
+    let legacy = "test\\W4ELegacy\\test.kf";
+    let normal = "test\\W4ENormal\\test.kf";
+    assert!(g.knvse_ini.uses_legacy_anim_time(legacy));
+    assert!(!g.knvse_ini.uses_legacy_anim_time(normal));
+
+    // Advance a few frames so GetGlobalAnimTime is nonzero before PlayAnimationPath.
+    for _ in 0..8 {
+        g.tick();
+    }
+    assert_eq!(q(&mut g, "SetFunctionValue (PlayerREF.PlayAnimationPath \"test\\W4ELegacy\\test.kf\" 1)"), n(1.0));
+    assert_eq!(q(&mut g, "SetFunctionValue (PlayerREF.PlayAnimationPath \"test\\W4ENormal\\test.kf\" 1)"), n(1.0));
+
+    // Immediately after PlayAnimationPath before the first tick, GetAnimCurrentTime reads
+    // -FLT_MAX (t0L=-3.40282e+38) [observed: w4e_08_knvse_legacy_anim_time], while
+    // pre-first-tick offset and lastTime returning -f32::MAX follows
+    // nvse_knvse.rs and docs/spec-notes/ext-knvse.md §5.
+    let neg_flt_max = f64::from(-f32::MAX);
+    for path in [legacy, normal] {
+        let XVal::Num(t0) = q(&mut g, &format!("SetFunctionValue (PlayerREF.GetAnimCurrentTime \"{path}\")")) else {
+            panic!("expected GetAnimCurrentTime number");
+        };
+        let XVal::Num(off0) = q(&mut g, &format!("array_var a\nlet a := PlayerREF.GetAnimationAttributes \"{path}\"\nSetFunctionValue (a[\"offset\"])")) else {
+            panic!("expected offset");
+        };
+        let XVal::Num(last0) = q(&mut g, &format!("array_var a\nlet a := PlayerREF.GetAnimationAttributes \"{path}\"\nSetFunctionValue (a[\"lastTime\"])")) else {
+            panic!("expected lastTime");
+        };
+        assert_eq!(t0, neg_flt_max, "{path} pre-tick GetAnimCurrentTime must be -FLT_MAX");
+        assert_eq!(off0, neg_flt_max, "{path} pre-tick offset must be -FLT_MAX");
+        assert_eq!(last0, neg_flt_max, "{path} pre-tick lastTime must be -FLT_MAX");
+    }
+
+    // After ticking at frequency 1.0 (3 ticks -> 0.165 s), both legacy and normal paths match.
+    for _ in 0..3 {
+        g.tick();
+    }
+    let XVal::Num(g1) = q(&mut g, "SetFunctionValue (PlayerREF.GetGlobalAnimTime 1)") else { panic!("g1") };
+    let XVal::Num(t1_l) = q(&mut g, "SetFunctionValue (PlayerREF.GetAnimCurrentTime \"test\\W4ELegacy\\test.kf\")") else { panic!("t1_l") };
+    let XVal::Num(t1_n) = q(&mut g, "SetFunctionValue (PlayerREF.GetAnimCurrentTime \"test\\W4ENormal\\test.kf\")") else { panic!("t1_n") };
+    let XVal::Num(off1_l) = q(&mut g, "array_var a\nlet a := PlayerREF.GetAnimationAttributes \"test\\W4ELegacy\\test.kf\"\nSetFunctionValue (a[\"offset\"])") else { panic!("off1_l") };
+    let XVal::Num(last1_l) = q(&mut g, "array_var a\nlet a := PlayerREF.GetAnimationAttributes \"test\\W4ELegacy\\test.kf\"\nSetFunctionValue (a[\"lastTime\"])") else { panic!("last1_l") };
+    assert!((t1_l - 0.165).abs() < 1e-6, "got {t1_l}");
+    assert!((t1_n - t1_l).abs() < 1e-9);
+    assert!((last1_l - t1_l).abs() < 1e-6);
+
+    // After SetAnimSequenceFrequency 2.5 and 3 more ticks (dg = 0.165 s):
+    // GetAnimCurrentTime = t1 + dg * 2.5, offset stays fixed, lastTime = t1 + dg (unscaled)
+    // identically on BOTH listed (W4ELegacy) and unlisted (W4ENormal) paths [observed: w4e_08].
+    q(&mut g, "PlayerREF.SetAnimSequenceFrequency \"test\\W4ELegacy\\test.kf\" 2.5");
+    q(&mut g, "PlayerREF.SetAnimSequenceFrequency \"test\\W4ENormal\\test.kf\" 2.5");
+    for _ in 0..3 {
+        g.tick();
+    }
+    let XVal::Num(g2) = q(&mut g, "SetFunctionValue (PlayerREF.GetGlobalAnimTime 1)") else { panic!("g2") };
+    let dg = g2 - g1;
+    assert!((dg - 0.165).abs() < 1e-6);
+    for path in [legacy, normal] {
+        let XVal::Num(t2) = q(&mut g, &format!("SetFunctionValue (PlayerREF.GetAnimCurrentTime \"{path}\")")) else { panic!("t2") };
+        let XVal::Num(off2) = q(&mut g, &format!("array_var a\nlet a := PlayerREF.GetAnimationAttributes \"{path}\"\nSetFunctionValue (a[\"offset\"])")) else { panic!("off2") };
+        let XVal::Num(last2) = q(&mut g, &format!("array_var a\nlet a := PlayerREF.GetAnimationAttributes \"{path}\"\nSetFunctionValue (a[\"lastTime\"])")) else { panic!("last2") };
+        assert!((t2 - (t1_l + dg * 2.5)).abs() < 1e-6, "{path} GetAnimCurrentTime expected {}, got {t2}", t1_l + dg * 2.5);
+        assert!((off2 - off1_l).abs() < 1e-9, "{path} offset must remain fixed ({off1_l}), got {off2}");
+        assert!((last2 - (t1_l + dg)).abs() < 1e-6, "{path} lastTime must remain unscaled ({}), got {last2}", t1_l + dg);
+    }
+}
+
+#[test]
+fn project_nevada_pn_nvse_shims_cover_expl_proj_list_and_condition_penalty() {
+    const PN_EXPL: u32 = 0x0900;
+    const PN_EXPL_ALT: u32 = 0x0901;
+    const PN_PROJ: u32 = 0x0902;
+    const PN_LIST: u32 = 0x0903;
+    const PN_CELL: u32 = 0x0904;
+    const PN_EXPL_REF: u32 = 0x0905;
+
+    let expl_data = |force: f32, damage: f32| -> Vec<u8> {
+        let mut b = Vec::with_capacity(52);
+        b.extend(force.to_le_bytes());
+        b.extend(damage.to_le_bytes());
+        b.extend(256.0f32.to_le_bytes()); // radius
+        b.extend(0u32.to_le_bytes()); // light
+        b.extend(0u32.to_le_bytes()); // sound_1
+        b.extend(0u32.to_le_bytes()); // flags
+        b.extend(0.0f32.to_le_bytes()); // is_radius
+        b.extend(0u32.to_le_bytes()); // impact_dataset
+        b.extend(0u32.to_le_bytes()); // sound_2
+        b.extend(0.0f32.to_le_bytes()); // rad_level
+        b.extend(0.0f32.to_le_bytes()); // rad_time
+        b.extend(0.0f32.to_le_bytes()); // rad_radius
+        b.extend(0u32.to_le_bytes()); // sound_level
+        b
+    };
+    let proj_data = vec![0u8; 84];
+
+    let cell = record(b"CELL", 0, PN_CELL, &[sub(b"EDID", z("PnCell")), sub(b"DATA", vec![1])]);
+    let expl_ref = record(b"REFR", 0, PN_EXPL_REF, &[sub(b"EDID", z("PnExplRef")), sub(b"NAME", PN_EXPL.to_le_bytes().to_vec()), sub(b"DATA", vec![0; 24])]);
+    let children = group(PN_CELL.to_le_bytes(), 6, &group(PN_CELL.to_le_bytes(), 9, &expl_ref));
+
+    let bytes = [
+        tes4(),
+        top(
+            b"EXPL",
+            &[
+                record(b"EXPL", 0, PN_EXPL, &[sub(b"EDID", z("PnExpl")), sub(b"DATA", expl_data(120.0, 85.0))]),
+                record(b"EXPL", 0, PN_EXPL_ALT, &[sub(b"EDID", z("PnExplAlt")), sub(b"DATA", expl_data(50.0, 40.0))]),
+            ]
+            .concat(),
+        ),
+        top(b"PROJ", &record(b"PROJ", 0, PN_PROJ, &[sub(b"EDID", z("PnProj")), sub(b"DATA", proj_data)])),
+        top(
+            b"FLST",
+            &record(
+                b"FLST",
+                0,
+                PN_LIST,
+                &[
+                    sub(b"EDID", z("PnList")),
+                    sub(b"LNAM", PN_EXPL.to_le_bytes().to_vec()),
+                    sub(b"LNAM", PN_EXPL_ALT.to_le_bytes().to_vec()),
+                ],
+            ),
+        ),
+        top(b"NPC_", &record(b"NPC_", 0, FormId::PLAYER_BASE.0, &[sub(b"EDID", z("Player"))])),
+        top(b"CELL", &group(0i32.to_le_bytes(), 2, &group(0i32.to_le_bytes(), 3, &[cell, children].concat()))),
+    ]
+    .concat();
+
+    let plugins = vec![Plugin::parse(&bytes, "PnTest.esm".into()).unwrap()];
+    let lo = LoadOrder::new(&plugins).unwrap();
+    let schema = Schema::load_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../../schemas/fnv")).unwrap();
+    let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schemas/script/functions.json");
+    let j: Json = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+    let table = FunctionTable::load(&p).unwrap();
+    let forms = FormStore::build(&lo, &schema);
+    let refs = RefTable::build(&lo, &schema);
+    let data = GameData::build(&lo, &schema, table, &j, &refs);
+    let world = World::new(&forms, &refs, SimConfig::default());
+    let mut g = Game::new(&data, world, GameConfig { strict: true, ..GameConfig::default() });
+    g.player_entered(Some(FormId(PN_CELL)));
+
+    for (name, opcode) in [
+        ("PN_GetProjectileExplosion", 8485),
+        ("PN_GetExplosionDamage", 8486),
+        ("PN_GetExplosionForce", 8487),
+        ("PN_SetExplosionForce", 8489),
+        ("PN_ListClear", 8490),
+        ("PN_SetConditionDamagePenalty", 8492),
+    ] {
+        assert_eq!(q(&mut g, &format!(r#"SetFunctionValue (GetCommandOpcode "{name}")"#)), n(f64::from(opcode)));
+    }
+
+    // wpn_02: an explicit null JIP argument leaves the second override in place.
+    for (arg, expected) in [("", 0), ("PnExpl", PN_EXPL), ("PnExplAlt", PN_EXPL_ALT), ("0", PN_EXPL_ALT)] {
+        if !arg.is_empty() {
+            q(&mut g, &format!("SetProjectileExplosion PnProj {arg}"));
+        }
+        for cmd in ["PN_GetProjectileExplosion", "GetProjectileExplosion"] {
+            assert_eq!(q(&mut g, &format!("SetFunctionValue ({cmd} PnProj)")), XVal::Ref(expected));
+        }
+    }
+    for arg in ["PnExpl", "0"] {
+        assert_eq!(q(&mut g, &format!("SetFunctionValue (PN_GetProjectileExplosion {arg})")), XVal::Ref(0));
+    }
+
+    // wpn_03: explicit forms, shared EXPL traits, zero setter return and signed force.
+    assert_eq!(q(&mut g, "SetFunctionValue (PN_GetExplosionDamage PnExpl)"), n(85.0));
+    assert_eq!(q(&mut g, "SetFunctionValue (GetExplosionTraitNumeric PnExpl 1)"), n(85.0));
+    q(&mut g, "SetExplosionTraitNumeric PnExpl 1 123.5");
+    assert_eq!(q(&mut g, "SetFunctionValue (PN_GetExplosionDamage PnExpl)"), n(123.5));
+    assert_eq!(q(&mut g, "SetFunctionValue (PN_GetExplosionForce PnExpl)"), n(120.0));
+    for cmd in ["PN_GetExplosionDamage PnProj", "PN_GetExplosionForce PnProj", "PN_SetExplosionForce 99 PnProj"] {
+        assert_eq!(q(&mut g, &format!("SetFunctionValue ({cmd})")), n(0.0));
+    }
+    assert_eq!(q(&mut g, "SetFunctionValue (GetExplosionTraitNumeric PnExpl 0)"), n(120.0));
+    for force in [175.5, 0.0, -25.0] {
+        assert_eq!(q(&mut g, &format!("SetFunctionValue (PN_SetExplosionForce {force} PnExpl)")), n(0.0));
+        assert_eq!(q(&mut g, "SetFunctionValue (PN_GetExplosionForce PnExpl)"), n(force));
+        assert_eq!(q(&mut g, "SetFunctionValue (GetExplosionTraitNumeric PnExpl 0)"), n(force));
+        assert_eq!(g.explosion_traits(FormId(PN_EXPL)).unwrap().force, force as f32);
+        assert_eq!(q(&mut g, "SetFunctionValue (PN_GetExplosionForce PnExplAlt)"), n(50.0));
+    }
+    // A subject alone must never select the target.
+    q(&mut g, "PnExplRef.PN_SetExplosionForce 210");
+    assert_eq!(q(&mut g, "SetFunctionValue (PnExplRef.PN_GetExplosionForce)"), n(0.0));
+    assert_eq!(q(&mut g, "SetFunctionValue (PN_GetExplosionForce PnExpl)"), n(-25.0));
+
+    // wpn_04: null, authored, empty and repopulated. Non-FLST safety is [design].
+    for arg in ["0", "PnExpl", "PnProj"] {
+        assert_eq!(q(&mut g, &format!("SetFunctionValue (PN_ListClear {arg})")), n(0.0));
+    }
+    for count in [2.0, 0.0, 2.0] {
+        assert_eq!(q(&mut g, "SetFunctionValue (ListGetCount PnList)"), n(count));
+        assert_eq!(q(&mut g, "SetFunctionValue (PN_ListClear PnList)"), n(0.0));
+        assert_eq!(q(&mut g, "SetFunctionValue (ListGetCount PnList)"), n(0.0));
+        if count == 0.0 {
+            q(&mut g, "ListAddForm PnList PnExpl");
+            q(&mut g, "ListAddForm PnList PnExplAlt");
+        }
+    }
+
+    // wpn_05: reject both outliers from 0.20, accept both endpoints and restore.
+    let jip = q(&mut g, "SetFunctionValue (GetConditionDamagePenalty)");
+    assert_eq!(g.condition_damage_penalty(), 0.67);
+    for (input, expected) in [(0.2, 0.2), (-0.5, 0.2), (0.2, 0.2), (2.0, 0.2), (0.0, 0.0), (1.0, 1.0), (0.67, 0.67)] {
+        assert_eq!(q(&mut g, &format!("SetFunctionValue (PN_SetConditionDamagePenalty {input})")), n(0.0));
+        assert_eq!(g.condition_damage_penalty(), expected);
+        assert_eq!(q(&mut g, "SetFunctionValue (GetConditionDamagePenalty)"), jip);
+        assert!((g.weapon_condition_mult(0.25) - (1.0 - 0.5 * expected)).abs() < 1e-6);
+    }
+    q(&mut g, "SetConditionDamagePenalty 0.5");
+    assert_eq!(g.condition_damage_penalty(), 0.5);
+
+    // Session-scoped state resets cleanly on a fresh Game.
+    let world_reloaded = World::new(&forms, &refs, SimConfig::default());
+    let mut g_reloaded = Game::new(&data, world_reloaded, GameConfig { strict: true, ..GameConfig::default() });
+    g_reloaded.player_entered(Some(FormId(PN_CELL)));
+    assert_eq!(q(&mut g_reloaded, "SetFunctionValue (PN_GetProjectileExplosion PnProj)"), XVal::Ref(0));
+    assert_eq!(q(&mut g_reloaded, "SetFunctionValue (PN_GetExplosionForce PnExpl)"), n(120.0));
+    assert_eq!(q(&mut g_reloaded, "SetFunctionValue (ListGetCount PnList)"), n(2.0));
+    assert!((g_reloaded.condition_damage_penalty() - 0.67).abs() < 1e-6);
+}
+
+#[test]
+fn nvr_setting_shims_round_trip_without_claiming_nvr_installed() {
+    let f = fixture();
+    let mut g = game(&f);
+
+    // NewVegasReloaded must remain uninstalled, and unconfirmed native opcodes remain 0.
+    assert_eq!(q(&mut g, r#"SetFunctionValue (IsPluginInstalled "NewVegasReloaded")"#), n(0.0));
+    assert_eq!(q(&mut g, r#"SetFunctionValue (GetCommandOpcode "NVRGetSetting")"#), n(0.0));
+
+    // Unset numeric NVR settings default to 0.0.
+    assert_eq!(q(&mut g, r#"SetFunctionValue (NVRGetSetting "SecAlpha" "fParam")"#), n(0.0));
+
+    // NVRSetSetting / NVRGetSetting round-trip case-insensitively.
+    assert_eq!(q(&mut g, r#"SetFunctionValue (NVRSetSetting "SecAlpha" "fParam" 0.75)"#), n(1.0));
+    assert_eq!(q(&mut g, r#"SetFunctionValue (NVRGetSetting "secalpha" "FPARAM")"#), n(0.75));
+
+    // Non-finite floats on NVRSetSetting return 0 and preserve existing stored values.
+    for bad_val in [XVal::Num(f64::NAN), XVal::Num(f64::INFINITY), XVal::Num(f64::NEG_INFINITY)] {
+        assert_eq!(
+            fnv_game::nvse::call(
+                &mut g,
+                &Default::default(),
+                "nvrsetsetting",
+                None,
+                &[XVal::Str("SecAlpha".into()), XVal::Str("fParam".into()), bad_val],
+            ),
+            Some(Ok(n(0.0)))
+        );
+    }
+    assert_eq!(q(&mut g, r#"SetFunctionValue (NVRGetSetting "SecAlpha" "fParam")"#), n(0.75));
+
+    // NVRSetSettingS stores string settings without aborting scripts.
+    assert_eq!(q(&mut g, r#"SetFunctionValue (NVRSetSettingS "SecBeta" "sMode" "ModeA")"#), n(1.0));
+    assert_eq!(
+        g.small.nvr_string_settings.get(&("secbeta".to_string(), "smode".to_string())).map(String::as_str),
+        Some("ModeA")
+    );
+
+    // Empty section or key returns 0 cleanly without mutating state.
+    assert_eq!(q(&mut g, r#"SetFunctionValue (NVRSetSetting "" "fParam" 2.0)"#), n(0.0));
+    assert_eq!(q(&mut g, r#"SetFunctionValue (NVRSetSettingS "SecBeta" "" "Bad")"#), n(0.0));
+
+    // Session-scoped state resets cleanly on a fresh Game.
+    let mut g_reloaded = game(&f);
+    assert_eq!(q(&mut g_reloaded, r#"SetFunctionValue (NVRGetSetting "SecAlpha" "fParam")"#), n(0.0));
+    assert!(g_reloaded.small.nvr_string_settings.is_empty());
+}
+
+#[test]
+fn smooth_ironsights_value_shims_round_trip_and_reset_on_new_session() {
+    let f = fixture();
+    let mut g = game(&f);
+
+    // Unset indices default to 0.0 (vanilla unchanged) via both full name and alias.
+    assert_eq!(q(&mut g, "SetFunctionValue (GetSmoothIronsightsValue 0)"), n(0.0));
+    assert_eq!(q(&mut g, "SetFunctionValue (GSIV 0)"), n(0.0));
+    assert_eq!(q(&mut g, "SetFunctionValue (GSIV 3)"), n(0.0));
+
+    // SetSmoothIronsightsValue and SSIV round-trip independently per index.
+    assert_eq!(q(&mut g, "SetFunctionValue (SetSmoothIronsightsValue 0 1.25)"), n(1.0));
+    assert_eq!(q(&mut g, "SetFunctionValue (SSIV 1 0.5)"), n(1.0));
+    assert_eq!(q(&mut g, "SetFunctionValue (GetSmoothIronsightsValue 0)"), n(1.25));
+    assert_eq!(q(&mut g, "SetFunctionValue (GSIV 0)"), n(1.25));
+    assert_eq!(q(&mut g, "SetFunctionValue (GetSmoothIronsightsValue 1)"), n(0.5));
+
+    // Guard-and-zero / restore patterns work via GSIV/SSIV with both
+    // `if eval GSIV 0 > 0` and plain `if GSIV 0 > 0`.
+    assert_eq!(
+        q(
+            &mut g,
+            "float fPrev\n\
+             let fPrev := GSIV 0\n\
+             if eval GSIV 0 > 0\n\
+                 SetSmoothIronsightsValue 0 0\n\
+             endif\n\
+             SetFunctionValue fPrev"
+        ),
+        n(1.25)
+    );
+    assert_eq!(q(&mut g, "SetFunctionValue (GSIV 0)"), n(0.0));
+    assert_eq!(q(&mut g, "SetFunctionValue (SSIV 0 1.25)"), n(1.0));
+    assert_eq!(
+        q(
+            &mut g,
+            "float fHit\n\
+             if GSIV 0 > 0\n\
+                 let fHit := GSIV 0\n\
+                 SSIV 0 0\n\
+             endif\n\
+             SetFunctionValue fHit"
+        ),
+        n(1.25)
+    );
+    assert_eq!(q(&mut g, "SetFunctionValue (GSIV 0)"), n(0.0));
+    assert_eq!(q(&mut g, "SetFunctionValue (SSIV 0 1.25)"), n(1.0));
+    assert_eq!(q(&mut g, "SetFunctionValue (GSIV 0)"), n(1.25));
+
+    // Invalid indices (negative, out-of-range, non-finite, non-numeric, missing)
+    // neither mutate state nor alias index 0 (which currently holds 1.25).
+    let stored_before = g.small.smooth_ironsights_values.clone();
+    assert_eq!(q(&mut g, "SetFunctionValue (GetSmoothIronsightsValue -1)"), n(0.0));
+    assert_eq!(q(&mut g, "SetFunctionValue (GSIV -1)"), n(0.0));
+    assert_eq!(q(&mut g, "SetFunctionValue (SetSmoothIronsightsValue -1 9.0)"), n(0.0));
+    assert_eq!(q(&mut g, "SetFunctionValue (SSIV -1 9.0)"), n(0.0));
+    for bad_idx in [
+        XVal::Num(-1.0),
+        XVal::Num(1e20),
+        XVal::Num(f64::NAN),
+        XVal::Num(f64::INFINITY),
+        XVal::Num(f64::NEG_INFINITY),
+        XVal::Str("0".into()),
+    ] {
+        assert_eq!(
+            fnv_game::nvse::call(&mut g, &Default::default(), "getsmoothironsightsvalue", None, std::slice::from_ref(&bad_idx)),
+            Some(Ok(n(0.0)))
+        );
+        assert_eq!(
+            fnv_game::nvse::call(&mut g, &Default::default(), "setsmoothironsightsvalue", None, &[bad_idx, XVal::Num(9.0)]),
+            Some(Ok(n(0.0)))
+        );
+    }
+    assert_eq!(fnv_game::nvse::call(&mut g, &Default::default(), "getsmoothironsightsvalue", None, &[]), Some(Ok(n(0.0))));
+    assert_eq!(fnv_game::nvse::call(&mut g, &Default::default(), "setsmoothironsightsvalue", None, &[]), Some(Ok(n(0.0))));
+    assert_eq!(g.small.smooth_ironsights_values, stored_before);
+    assert_eq!(q(&mut g, "SetFunctionValue (GSIV 0)"), n(1.25));
+
+    // Missing, non-numeric, and non-finite values on SetSmoothIronsightsValue return 0
+    // and preserve the existing stored value at index 0.
+    assert_eq!(fnv_game::nvse::call(&mut g, &Default::default(), "setsmoothironsightsvalue", None, &[XVal::Num(0.0)]), Some(Ok(n(0.0))));
+    for bad_val in [XVal::Str("bad".into()), XVal::Num(f64::NAN), XVal::Num(f64::INFINITY), XVal::Num(f64::NEG_INFINITY)] {
+        assert_eq!(
+            fnv_game::nvse::call(&mut g, &Default::default(), "setsmoothironsightsvalue", None, &[XVal::Num(0.0), bad_val]),
+            Some(Ok(n(0.0)))
+        );
+    }
+    assert_eq!(g.small.smooth_ironsights_values, stored_before);
+    assert_eq!(q(&mut g, "SetFunctionValue (GSIV 0)"), n(1.25));
+
+    // Session-scoped state resets cleanly on a new Game session / cold load.
+    let mut g_reloaded = game(&f);
+    assert_eq!(q(&mut g_reloaded, "SetFunctionValue (GetSmoothIronsightsValue 0)"), n(0.0));
+    assert_eq!(q(&mut g_reloaded, "SetFunctionValue (GSIV 1)"), n(0.0));
 }

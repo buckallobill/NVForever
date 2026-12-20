@@ -1,4 +1,5 @@
 """Game environment delivery through the real runner and an owned Python child."""
+import dataclasses
 import json
 import os
 import sys
@@ -33,7 +34,7 @@ requires = {json.dumps(list(requires))}
 from pathlib import Path
 Path("started").write_text("owned child", encoding="utf-8")
 values = {key: os.environ.get(key) for key in
-          ("NVF_PLAY_TEST_CONSOLE", "NVFOREVER_HOME", "NVF_SMOKE_SCALAR")}
+          ("NVF_PLAY_TEST_CONSOLE", "NVFOREVER_HOME", "NVF_SMOKE_SCALAR", "NVF_PLAY_TEST_MUTE")}
 console = values["NVF_PLAY_TEST_CONSOLE"] or ""
 filename = re.search(r"<filename>(.*?)</filename>", console)
 if filename:
@@ -123,3 +124,16 @@ print(json.dumps(values))
             launch, env = self.launch(out, {"NVF_SMOKE_SCALAR": "{repo}/authored"})
             self.assertEqual(run_launch(launch, env, None)[:2], (0, ""))
             self.assertEqual(self.delivered(out)["NVF_SMOKE_SCALAR"], str(out) + "/authored")
+
+    def test_every_game_starts_muted_and_an_audible_run_is_not(self):
+        # A caller's own variable never decides it: the runner's switch does.
+        for audible, caller, want in ((False, None, "1"), (True, None, None), (True, "1", None), (False, "0", "1")):
+            with self.subTest(audible=audible, caller=caller), tempfile.TemporaryDirectory() as tmp:
+                out = Path(tmp)
+                launch, env = self.launch(out, {"NVF_SMOKE_SCALAR": "unrelated"})
+                with mock.patch.dict(os.environ):
+                    os.environ.pop("NVF_PLAY_TEST_MUTE", None)
+                    if caller is not None:
+                        os.environ["NVF_PLAY_TEST_MUTE"] = caller
+                    self.assertEqual(run_launch(launch, dataclasses.replace(env, audible=audible), None)[:2], (0, ""))
+                self.assertEqual(self.delivered(out)["NVF_PLAY_TEST_MUTE"], want)

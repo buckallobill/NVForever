@@ -18,6 +18,16 @@ pub enum Page {
     Perks,
 }
 
+/// How many lines a description reaches past its box, measured when a row was drawn, and
+/// the row it was measured for. A scroll asked on another row (chosen in the same update,
+/// not drawn yet) cannot use it: that row's text has not been measured (#7553, BUG-0075).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TextReach {
+    pub page: Page,
+    pub row: usize,
+    pub most: usize,
+}
+
 /// A clickable part besides the rows.
 #[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Part {
@@ -26,6 +36,11 @@ pub enum Part {
     Back,
     ScrollUp,
     ScrollDown,
+    /// The description's scroll arrows, and the description itself (the wheel over it
+    /// scrolls it).
+    TextUp,
+    TextDown,
+    Text,
     /// A skill row's "+" and "−".
     Plus(usize),
     Minus(usize),
@@ -50,6 +65,9 @@ pub struct LevelUp {
     pub page: Page,
     pub selected: usize,
     pub scroll: usize,
+    /// The description's first line shown: a text longer than its box scrolls [design]
+    /// (a long text, such as Lucky Number's, used to run out of the box over the counter).
+    pub text_scroll: usize,
     /// The part under the pointer (drawn lit).
     pub hover: Option<Part>,
     /// ShowPerkMenu's or ShowSkillMenu's title in place of the level's
@@ -81,6 +99,7 @@ pub struct View {
     pub rows: Vec<RowView>,
     pub selected: usize,
     pub scroll: usize,
+    pub text_scroll: usize,
     pub icon: Option<String>,
     pub info: String,
     pub counter: String,
@@ -95,7 +114,7 @@ pub struct View {
 
 impl LevelUp {
     pub fn new(level: i32, skills: SkillSheet, perk_due: bool) -> LevelUp {
-        LevelUp { level, skills, perk_due, preview_perks: false, perks: None, page: Page::Skills, selected: 0, scroll: 0, hover: None, title: None, perks_only: false }
+        LevelUp { level, skills, perk_due, preview_perks: false, perks: None, page: Page::Skills, selected: 0, scroll: 0, text_scroll: 0, hover: None, title: None, perks_only: false }
     }
 
     /// The menu for `level`, from the player as the game holds them.
@@ -122,6 +141,9 @@ impl LevelUp {
         if i >= self.rows() {
             return;
         }
+        if i != self.selected {
+            self.text_scroll = 0;
+        }
         self.selected = i;
         let v = self.visible();
         if i < self.scroll {
@@ -143,6 +165,23 @@ impl LevelUp {
     pub fn scroll_by(&mut self, by: i32) {
         let most = self.rows().saturating_sub(self.visible()) as i32;
         self.scroll = (self.scroll as i32 + by).clamp(0, most) as usize;
+    }
+
+    /// Scroll the description by `by` lines, `most` being how far its text reaches past
+    /// the box (as last drawn). A text not drawn yet (`None`, [`LevelUp::reach`]) is not
+    /// held to another row's reach: the line is kept, and the draw shows no further than
+    /// the text reaches (`draw::first_line`) [design, #7553].
+    pub fn scroll_text(&mut self, by: i32, most: Option<usize>) {
+        self.text_scroll = match most {
+            Some(most) => (self.text_scroll.min(most) as i32 + by).clamp(0, most as i32) as usize,
+            None => (self.text_scroll as i32 + by).max(0) as usize,
+        };
+    }
+
+    /// How far the chosen row's description reaches past its box, if `last` (the last
+    /// draw's measure) is of that row.
+    pub fn reach(&self, last: Option<TextReach>) -> Option<usize> {
+        last.filter(|r| r.page == self.page && r.row == self.selected).map(|r| r.most)
     }
 
     /// Reset: the page's choices back [documented: LUM_ResetButton; hypothesis: on the
@@ -167,6 +206,7 @@ impl LevelUp {
         self.page = Page::Perks;
         self.selected = 0;
         self.scroll = 0;
+        self.text_scroll = 0;
         self.hover = None;
     }
 
@@ -176,6 +216,7 @@ impl LevelUp {
         self.page = Page::Skills;
         self.selected = 0;
         self.scroll = 0;
+        self.text_scroll = 0;
         self.hover = None;
     }
 
@@ -236,6 +277,7 @@ impl LevelUp {
             rows,
             selected: self.selected,
             scroll: self.scroll,
+            text_scroll: self.text_scroll,
             icon,
             info,
             counter,
@@ -286,5 +328,27 @@ mod tests {
         assert_eq!((m.page, m.rows(), m.perks.is_none()), (Page::Skills, 3, true));
         m.step(10);
         assert_eq!((m.selected, m.scroll), (2, 0), "fifteen skill rows fit");
+    }
+
+    #[test]
+    fn a_long_description_scrolls_and_starts_over_on_another_row() {
+        let mut m = menu(true);
+        m.to_perks(PerkSheet::new((1..=20).map(FormId).collect()));
+        m.scroll_text(1, Some(2));
+        m.scroll_text(5, Some(2));
+        assert_eq!(m.text_scroll, 2, "no further than the text reaches");
+        m.scroll_text(-1, Some(2));
+        assert_eq!(m.text_scroll, 1);
+        m.select(1);
+        m.select(1);
+        assert_eq!(m.text_scroll, 0, "another perk's text starts at its top");
+        m.scroll_text(2, Some(2));
+        m.select(1);
+        assert_eq!(m.text_scroll, 2, "the pointer resting on the same row keeps the scroll");
+        m.scroll_text(-1, Some(0));
+        assert_eq!(m.text_scroll, 0, "a text that fits does not scroll");
+        m.scroll_text(3, Some(4));
+        m.back();
+        assert_eq!(m.text_scroll, 0);
     }
 }

@@ -265,7 +265,9 @@ them.
 
 - **Sleep** (built, `fnv_game::needs`): outside Hardcore, the first hour slept heals
   every crippled limb of the player [observed: HelpHealingLimbs; hypothesis: the first
-  hour]. In Hardcore sleep does not heal limbs. The owner's notes say an owned bed
+  hour]. It takes away the damage of every limb, the hurt but not crippled ones too
+  [hypothesis: the help names only crippled limbs; observer check
+  9002-sleep-mends-hurt-limbs]. In Hardcore sleep does not heal limbs. The owner's notes say an owned bed
   heals in Hardcore, but the game's help text says only Doctor's Bags and doctors do.
   NVForever follows the help text. Listed for the owner.
 - **A doctor** (already there, from the data): the doctors' limb service casts
@@ -274,14 +276,36 @@ them.
 - **Stimpak and Doctor's Bag** (aid-items.md §3): the normal Stimpak gives each limb a
   sixth of the amount it heals (a design number); Doctor's Bag and Hydra restore every
   limb.
-- **A Stimpak on one limb from the Pip-Boy** (built 2026-10-23, pipboy.md §5.1): that
-  limb gets the whole amount; the Doctor's Bag is used from the same page.
+- **A Stimpak or Doctor's Bag on one limb from the Pip-Boy** (built 2026-10-23, updated
+  for Hardcore Doctor's Bag limb targeting #3431, pipboy.md §5.1): outside Hardcore, a
+  Stimpak aimed at one limb gives that limb the whole amount and a Doctor's Bag restores
+  every limb; in Hardcore, selecting or clicking a limb applies a Doctor's Bag to that
+  limb alone (restoring it to full, aid-items.md §3), while using a Doctor's Bag with no
+  limb aimed restores all limbs part-way.
 - **Hardcore: Stimpaks do not heal limbs** (checked 2026-10-23): the Hardcore Stimpak's
   effect is a Value Modifier on Health alone, 5 a second for 6 s, no limbs [observed:
   `fnvtool actor aid --use Stimpak --hardcore`], as the help text says; the Pip-Boy's
   CND page refuses a Stimpak aimed at a limb in Hardcore.
 - Daturana, healing poultice and the weapon binding ritual: their own effects (aid
   items); not looked at here.
+
+## 6a. Ignore Crippled Limbs (actor value 72)
+
+- **What it does** [documented: GECK wiki Stats List, "If this is non-zero, movement
+  animations and speed are unaffected by having crippled legs, and gun spread is
+  unaffected by having crippled arms or a crippled head"; xEdit ActorValue, code 72
+  `IgnoreCrippledLimbs`]. No FalloutNV.esm or DLC perk raises it [hypothesis, issue
+  #7380]; mods, scripts and effects can (SetAV, ModAV, ForceAV).
+- **Built** (`fnv_game::Game::ignores_crippled_limbs`, issue #7380 gap 4): while it is
+  not 0, `Game::leg_speed_mult` is 1 (the player and every NPC), NPCs and the player do
+  not play their limping clips (`limping.rs`, `PlayerLimbs::limp_animation`), and the
+  crippled arms and head add nothing to the actor spread (the player's stance, NPC
+  shots, GetCalculatedActorSpread).
+- **Unchanged**: the limbs stay crippled. The condition values, IsLimbCrippled,
+  `Game::is_crippled`, the HUD's limb icons, sleep healing and the crippled-leg fast
+  travel rule read the limbs as they are. Whether it also cancels the melee damage
+  cut, the flinches, the arm sway or the creatures' no-leaps is not documented: those
+  are left as they were [hypothesis].
 
 ## 7. Not built, and why
 
@@ -292,3 +316,9 @@ them.
 - Thrown explosives that are hit going off: held explosives are not hit-tested.
 - Over-encumbered speed (the notes compare the legs with it): no carry weight rule
   slows the player yet.
+
+### `DamageActorValue` limb condition floor (`w6d7_07`)
+- **Zero floor on scripted limb damage** [observed 2026-11-25, Fallout: New Vegas 1.4.0.525 (`040020D0`) + `xNVSE 6.4.9` + `JIP LN NVSE 57.30 (5730)` + `JohnnyGuitarNVSE 528`, 10 official base masters, `GSDocMitchellHouse` (`0x00103DF9`), isolated clean-room staging, committed probe `w6d7_07_thresholded_av_and_negative_temp_floor` in `tools/capture/nvse/catalogs/wave6d7_limb_damage_floor.json`]: `DamageAV PerceptionCondition 150` leaves both `GetAV` and `GetThresholdedAV` at `0.0` rather than `-50.0` (`PROBE|w6d7_07_thresholded_av_and_negative_temp_floor|strDmg(-5.0/1.0)|strModNeg(-5.0/1.0)|strHi(13.0/10.0)|gunNeg(-19.0/0.0)|gunHi(151.0/100.0)|limb(0.0/0.0)`).
+
+### Wave 6D-7 Live Observation (2026-11-25)
+- **Player head cripple & `PlayerConcussed`** [observed 2026-11-25, Fallout: New Vegas 1.4.0.525 (`040020D0`) + `xNVSE 6.4.9` + `JIP LN NVSE 57.30 (5730)`, 10 official base masters, `GSDocMitchellHouse` (`0x00103DF9`), isolated clean-room staging, catalog `tools/capture/nvse/catalogs/wave6d7_actors_avs_aid_slots_observed.json`, probe `w6d7_20_head_cripple_effect_and_player_concussed`]: crippling the player's head activates `PlayerConcussed` and drops `Perception` while `HeadCrippleEffect` stays absent on the player (`conc(0->0->0)|head(0->0->0)|pconc(0->1->1)|per(5.0->1.0->1.0)`).

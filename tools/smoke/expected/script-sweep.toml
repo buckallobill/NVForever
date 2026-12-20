@@ -1,5 +1,5 @@
 # The totals `fnvtool script sweep <Data> <the ten masters> --schema schemas/fnv` must
-# print (its "summary"): the smoke scenario script-sweep (tools/smoke/scenarios.toml)
+# print (its "summary"): the smoke scenario script-sweep (tools/smoke/scenarios/)
 # expects each value below, by its JSON path, to equal the run's
 # (docs/handoff/mq-walkthrough-2026-10-27.md §7).
 #
@@ -16,11 +16,17 @@ run = 8639
 # 3 of them since #1127: the axis-2 SetReputation lines (INFO 0x00119094, 0x00131F74,
 # 0x001543A9) fail and stop the script, as in the original (o5_00/o5_01).
 # 117 before #1113: `RemoveItem <item> 0` removes nothing and goes on (observer check 44).
-with_problems = 104
+# 104 before #5035: an EquipItem of an item not carried goes on (observed
+# w6d7p2_28/w6d7p2_29), so INFO 0x00157ECF and three others no longer stop (#5716).
+# 100 before main reached 82 by 2026-12-09 (1564a813c's base; the same with and
+# without #6987's change, so not that branch's doing).
+with_problems = 82
 
 [summary.scripts.package]
 run = 558
-with_problems = 95
+# 95 before #5035 (the not-carried EquipItem goes on): PACK 0x000CB118, 0x000CB135,
+# 0x000CB136, 0x000CB144 (#5716).
+with_problems = 91
 
 [summary.scripts.stage]
 run = 1040
@@ -38,8 +44,11 @@ with_problems = 50
 # their first such call meet their next ones (Activate +11, IsAnimPlaying 11 new,
 # SetUnconscious +9); no more scripts have problems.
 # +1 cause, +7 scripts since #1299 (AddReputation with axis 2 or 3).
-causes = 55
-scripts = 390
+# 55 causes, 390 scripts before #5035: "EquipItem: # has no unequipped #" (8 scripts) is
+# gone, a not-carried item's EquipItem going on (#5716).
+# 54 causes, 382 scripts before main reached 53 and 361 by 2026-12-09 (as above).
+causes = 53
+scripts = 361
 
 [summary.problems.script_error]
 causes = 1

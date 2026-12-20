@@ -42,6 +42,11 @@ const WEAP_CALC: u32 = 0xA19;
 const CONT: u32 = 0xA1A;
 const NPC_REF: u32 = 0xA1B;
 const BOX_REF: u32 = 0xA1C;
+const WRLD: u32 = 0xA1D;
+const CLMT: u32 = 0xA1E;
+const CLMT2: u32 = 0xA1F;
+const SOUN: u32 = 0xA20;
+const SOUN2: u32 = 0xA21;
 
 fn f32b(v: f32) -> Vec<u8> {
     v.to_le_bytes().to_vec()
@@ -144,19 +149,33 @@ fn plugin_bytes() -> Vec<u8> {
         edid(b"BPTD", BPTD2, "TestBodyParts2", &[sub(b"BPTN", z("Torso")), sub(b"BPNN", z("Bip01")), bpnd(0)]),
     ]
     .concat();
-    // Interior (bit 0) and has water (bit 1); LNAM ambient colour (bit 0); a water.
-    let cell = record(b"CELL", 0, CELL, &[sub(b"EDID", z("TestCell")), sub(b"DATA", vec![0x03]), sub(b"LNAM", u32s(&[1])), sub(b"XCWT", u32s(&[WATR]))]);
+    // Interior (bit 0) and has water (bit 1); LNAM ambient colour (bit 0); a water and climate.
+    let cell = record(
+        b"CELL",
+        0,
+        CELL,
+        &[sub(b"EDID", z("TestCell")), sub(b"DATA", vec![0x03]), sub(b"LNAM", u32s(&[1])), sub(b"XCWT", u32s(&[WATR])), sub(b"XCCM", u32s(&[CLMT]))],
+    );
     let placed_refs = [
         record(b"ACHR", 0, NPC_REF, &[sub(b"EDID", z("TestNpcRef")), sub(b"NAME", u32s(&[NPC])), sub(b"DATA", vec![0; 24])]),
         record(b"REFR", 0, BOX_REF, &[sub(b"EDID", z("TestBoxRef")), sub(b"NAME", u32s(&[CONT])), sub(b"DATA", vec![0; 24])]),
     ]
     .concat();
     let cell_children = group(CELL.to_le_bytes(), 6, &group(CELL.to_le_bytes(), 8, &placed_refs));
+    let clmt = [edid(b"CLMT", CLMT, "TestClimate", &[]), edid(b"CLMT", CLMT2, "TestClimate2", &[])].concat();
+    let soun = [edid(b"SOUN", SOUN, "TestSound", &[]), edid(b"SOUN", SOUN2, "TestSound2", &[])].concat();
     let watr = [
-        edid(b"WATR", WATR, "TestWater", &[sub(b"ANAM", vec![75]), sub(b"FNAM", vec![2]), sub(b"XNAM", u32s(&[SPEL])), sub(b"DATA", vec![0, 0]), sub(b"DNAM", watr_dnam())]),
+        edid(
+            b"WATR",
+            WATR,
+            "TestWater",
+            &[sub(b"ANAM", vec![75]), sub(b"FNAM", vec![2]), sub(b"XNAM", u32s(&[SPEL])), sub(b"SNAM", u32s(&[SOUN])), sub(b"DATA", vec![0, 0]), sub(b"DNAM", watr_dnam())],
+        ),
         edid(b"WATR", WATR2, "TestWater2", &[sub(b"DATA", vec![0, 0])]),
     ]
     .concat();
+    // Worldspace with DATA flags bit 0 (Small World) and bit 1 (Can't Fast Travel) set (#3757).
+    let wrld = edid(b"WRLD", WRLD, "TestWorld", &[sub(b"DATA", vec![0x03])]);
     [
         tes4(),
         top(b"NPC_", &npcs),
@@ -174,7 +193,10 @@ fn plugin_bytes() -> Vec<u8> {
         top(b"IMOD", &imod),
         top(b"IDLE", &idle),
         top(b"BPTD", &bptd),
+        top(b"CLMT", &clmt),
+        top(b"SOUN", &soun),
         top(b"CELL", &group(0i32.to_le_bytes(), 2, &group(0i32.to_le_bytes(), 3, &[cell, cell_children].concat()))),
+        top(b"WRLD", &wrld),
         top(b"WATR", &watr),
     ]
     .concat()
@@ -345,7 +367,12 @@ fn weapons() {
     assert_eq!(n(&mut g, "GetWeaponDetectionSoundLevel TestGun"), 2.0);
     q(&mut g, "SetWeaponDetectionSoundLevel TestGun 9");
     assert_eq!(n(&mut g, "GetWeaponDetectionSoundLevel TestGun"), 2.0);
-    // Mods, read by GetWeaponItemMod and the rest; left out, none [documented].
+    // Mods, read by GetWeaponItemMod and the rest; left out or non-IMOD clears to 0
+    // [documented; observed: jip_20_weapon_item_mod_non_imod].
+    q(&mut g, "SetWeaponItemMod TestGun 2 TestMod");
+    assert_eq!(n(&mut g, "GetWeaponItemMod 2 TestGun"), f64::from(IMOD));
+    q(&mut g, "SetWeaponItemMod TestGun 2 TestGun");
+    assert_eq!(n(&mut g, "GetWeaponItemMod 2 TestGun"), 0.0, "non-IMOD clears slot to 0");
     q(&mut g, "SetWeaponItemMod TestGun 2 TestMod");
     assert_eq!(n(&mut g, "GetWeaponItemMod 2 TestGun"), f64::from(IMOD));
     q(&mut g, "SetWeaponItemMod TestGun 2");
@@ -358,17 +385,49 @@ fn weapons() {
     assert_eq!(n(&mut g, "GetWeaponItemModEffect 3 TestGun"), 11.0);
     q(&mut g, "SetWeaponItemModEffect TestGun 1 15");
     assert_eq!(n(&mut g, "GetWeaponItemModEffect 1 TestGun"), 15.0);
-    // The slot with the type [documented: WeaponHasModType].
+    // WeaponHasModType requires WMI{k} to be populated [observed: w6d6_27].
+    assert_eq!(n(&mut g, "WeaponHasModType TestGun 11"), 0.0, "effect without WMI3 returns 0");
+    q(&mut g, "SetWeaponItemMod TestGun 3 TestMod");
     assert_eq!(n(&mut g, "WeaponHasModType TestGun 11"), 3.0);
     assert_eq!(n(&mut g, "WeaponHasModType TestGun 3"), 0.0);
+    // TempCloneForm WEAPs work with SetWeaponItemMod* and WeaponHasModType [observed: w6d6_27, w6d6_28].
+    let clone_slot = match q(
+        &mut g,
+        "ref rCl\nlet rCl := TempCloneForm TestGun\nSetWeaponItemMod rCl 2 TestMod\nSetWeaponItemModEffect rCl 2 1\nSetWeaponItemModValue rCl 2 25\nSetFunctionValue (WeaponHasModType rCl 1)",
+    ) {
+        XVal::Num(v) => v,
+        other => panic!("expected Num, got {other:?}"),
+    };
+    assert_eq!(clone_slot, 2.0);
     // On hit, semi-auto delays, models, reload animation; read by the VM's getters.
     q(&mut g, "SetWeaponOnHitSetting TestGun 2");
     assert_eq!(n(&mut g, "GetWeaponOnHitSetting TestGun"), 2.0);
     q(&mut g, "SetWeaponSemiAutoFireDelay TestGun 1 0.5");
     q(&mut g, "SetWeaponSemiAutoFireDelay TestGun 0 0.25");
     assert_eq!((n(&mut g, "GetWeaponSemiAutoFireDelay TestGun 1"), n(&mut g, "GetWeaponSemiAutoFireDelay TestGun 0")), (0.5, 0.25));
+    // Raw negative delays store verbatim without clamping [observed: Wave 4
+    // jip_22_weapon_semiauto_delay_neg].
+    q(&mut g, "SetWeaponSemiAutoFireDelay TestGun 0 -0.5");
+    assert_eq!(n(&mut g, "GetWeaponSemiAutoFireDelay TestGun 0"), -0.5);
+    q(&mut g, "SetWeaponSemiAutoFireDelay TestGun 0 0.25");
     q(&mut g, "SetWeaponModel TestGun 3 \"weapons\\gun13.nif\"");
     assert_eq!((s(&mut g, "GetWeaponModel TestGun 3"), s(&mut g, "GetWeaponModel TestGun 0")), ("weapons\\gun13.nif".to_string(), "weapons\\gun.nif".to_string()));
+    // The renderer is told (weapon-mods.md §8); no first-person model clears the form, as
+    // WAP's script files call it.
+    let stamp = g.weapon_model_stamp();
+    q(&mut g, "SetWeapon1stPersonModel TestGun 0");
+    assert_ne!(g.weapon_model_stamp(), stamp);
+    let changes = g.weapon_model_changes();
+    let c = &changes[&FormId(WEAP)];
+    assert_eq!((c.world[3].clone(), c.world[0].clone(), c.first_person[0].clone(), c.first_person[3].clone()), (Some(Some("weapons\\gun13.nif".to_string())), None, Some((None, None)), None));
+    assert_eq!(n(&mut g, "GetWeapon1stPersonModel TestGun 0"), 0.0);
+    // A model argument that is no form (an empty reference) changes nothing; no model
+    // argument clears.
+    let set = |g: &mut Game, args: &[XVal]| fnv_game::nvse::call(g, &RunCtx::default(), "setweapon1stpersonmodel", None, args).unwrap().unwrap();
+    set(&mut g, &[XVal::Ref(WEAP), XVal::Num(4.0), XVal::Ref(0)]);
+    set(&mut g, &[XVal::Ref(WEAP), XVal::Num(5.0)]);
+    let changes = g.weapon_model_changes();
+    assert_eq!((changes[&FormId(WEAP)].first_person[4].clone(), changes[&FormId(WEAP)].first_person[5].clone()), (None, Some((None, None))));
     q(&mut g, "SetWeaponModReloadAnim TestGun 8");
     assert_eq!(n(&mut g, "GetWeaponModReloadAnim TestGun"), 8.0);
     // Embedded weapon: the condition actor values 0-6, and the node.
@@ -408,20 +467,61 @@ fn cells_and_water() {
     let f = fixture();
     let mut g = game(&f);
     // DATA 0-7, LNAM 8-16, read by GetCellFlag [documented: the tables].
-    assert_eq!((n(&mut g, "GetCellFlag TestCell 1"), n(&mut g, "GetCellFlag TestCell 8"), n(&mut g, "GetCellFlag TestCell 9")), (1.0, 1.0, 0.0));
+    assert_eq!((n(&mut g, "GetCellFlag TestCell 0"), n(&mut g, "GetCellFlag TestCell 1"), n(&mut g, "GetCellFlag TestCell 8"), n(&mut g, "GetCellFlag TestCell 9")), (1.0, 1.0, 1.0, 0.0));
+    assert_eq!((n(&mut g, "GetCellFlag TestCell -1"), n(&mut g, "GetCellFlag TestCell 17")), (0.0, 0.0));
     q(&mut g, "SetCellFlag TestCell 1 0");
     q(&mut g, "SetCellFlag TestCell 5 1");
     q(&mut g, "SetCellFlag TestCell 16 1");
     q(&mut g, "SetCellFlag TestCell 4 1");
     assert_eq!(n(&mut g, "GetCellFlag TestCell 4"), 1.0);
     assert_eq!((n(&mut g, "GetCellFlag TestCell 1"), n(&mut g, "GetCellFlag TestCell 5"), n(&mut g, "GetCellFlag TestCell 16")), (0.0, 1.0, 1.0));
+    // Non-CELL records (WRLD with DATA bits 0-1 set, FLST with LNAM, null form) must not leak
+    // their own DATA/LNAM bits through GetCellFlag, while GetWorldspaceFlag still reads WRLD (#3757).
+    assert_eq!((n(&mut g, "GetWorldspaceFlag TestWorld 0"), n(&mut g, "GetWorldspaceFlag TestWorld 1")), (1.0, 1.0));
+    assert_eq!((n(&mut g, "GetCellFlag TestWorld 0"), n(&mut g, "GetCellFlag TestWorld 1")), (0.0, 0.0));
+    q(&mut g, "SetWorldspaceFlag TestWorld 5 1");
+    assert_eq!(n(&mut g, "GetWorldspaceFlag TestWorld 5"), 1.0);
+    assert_eq!(n(&mut g, "GetCellFlag TestWorld 5"), 0.0);
+    // SetCellFlag also ignores a WRLD and must not mutate its flags.
+    q(&mut g, "SetCellFlag TestWorld 0 0");
+    assert_eq!(n(&mut g, "GetWorldspaceFlag TestWorld 0"), 1.0);
+    assert_eq!(n(&mut g, "GetCellFlag TestFactionList 8"), 0.0);
+    assert_eq!(n(&mut g, "GetCellFlag 0 0"), 0.0);
     // Water form and effect, read by GetCellWaterForm and GetWaterFormEffect.
+    // Wrong-type forms and explicit null 0 are no-ops; omitted arg clears [observed: w6d2_14, w6d2p2_50].
     assert_eq!(n(&mut g, "GetCellWaterForm TestCell"), f64::from(WATR));
     q(&mut g, "SetCellWaterForm TestCell TestWater2");
     assert_eq!(n(&mut g, "GetCellWaterForm TestCell"), f64::from(WATR2));
+    q(&mut g, "SetCellWaterForm TestCell TestChem\nSetCellWaterForm TestCell 0");
+    assert_eq!(n(&mut g, "GetCellWaterForm TestCell"), f64::from(WATR2));
+    q(&mut g, "SetCellWaterForm TestCell");
+    assert_eq!(n(&mut g, "GetCellWaterForm TestCell"), 0.0);
     assert_eq!(n(&mut g, "GetWaterFormEffect TestWater"), f64::from(SPEL));
     q(&mut g, "SetWaterFormEffect TestWater TestAbility2");
     assert_eq!(n(&mut g, "GetWaterFormEffect TestWater"), f64::from(SPEL2));
+    q(&mut g, "SetWaterFormEffect TestWater TestChem\nSetWaterFormEffect TestWater 0");
+    assert_eq!(n(&mut g, "GetWaterFormEffect TestWater"), f64::from(SPEL2));
+    q(&mut g, "SetWaterFormEffect TestWater");
+    assert_eq!(n(&mut g, "GetWaterFormEffect TestWater"), 0.0);
+    // Cell climate (SetCellClimate) and water sound (SetWaterSound): valid set, wrong-type
+    // replacement no-op, explicit null 0 no-op, omitted arg clear, and wrong target no-op
+    // [observed: w6d2_14, w6d2_15, w6d2p2_50].
+    assert_eq!(n(&mut g, "GetCellClimate TestCell"), f64::from(CLMT));
+    q(&mut g, "SetCellClimate TestCell TestClimate2");
+    assert_eq!(n(&mut g, "GetCellClimate TestCell"), f64::from(CLMT2));
+    q(&mut g, "SetCellClimate TestCell TestChem\nSetCellClimate TestCell 0\nSetCellClimate TestWater TestClimate");
+    assert_eq!(n(&mut g, "GetCellClimate TestCell"), f64::from(CLMT2));
+    assert_eq!(n(&mut g, "GetCellClimate TestWater"), 0.0);
+    q(&mut g, "SetCellClimate TestCell");
+    assert_eq!(n(&mut g, "GetCellClimate TestCell"), 0.0);
+    assert_eq!(n(&mut g, "GetWaterSound TestWater"), f64::from(SOUN));
+    q(&mut g, "SetWaterSound TestWater TestSound2");
+    assert_eq!(n(&mut g, "GetWaterSound TestWater"), f64::from(SOUN2));
+    q(&mut g, "SetWaterSound TestWater TestChem\nSetWaterSound TestWater 0\nSetWaterSound TestCell TestSound");
+    assert_eq!(n(&mut g, "GetWaterSound TestWater"), f64::from(SOUN2));
+    assert_eq!(n(&mut g, "GetWaterSound TestCell"), 0.0);
+    q(&mut g, "SetWaterSound TestWater");
+    assert_eq!(n(&mut g, "GetWaterSound TestWater"), 0.0);
     // Water traits [documented: the table].
     assert_eq!((n(&mut g, "GetWaterTrait TestWater 0"), n(&mut g, "GetWaterTrait TestWater 1")), (75.0, 2.0));
     assert_eq!((n(&mut g, "GetWaterTrait TestWater 6"), n(&mut g, "GetWaterTrait TestWater 41"), n(&mut g, "GetWaterTrait TestWater 50")), (6.0, 41.0, 50.0));
@@ -434,8 +534,8 @@ fn calculated_weapon_damage_and_dps_resolve_inv_and_world_refs() {
     let f = fixture();
     let mut g = game(&f);
 
-    // Keep Stewie plugin gate pinned at 941 while building 945->960 consumers.
-    assert_eq!(n(&mut g, "GetPluginVersion \"lStewieAl's Tweaks\""), 941.0);
+    // Stewie plugin gate promoted to 970 (#3184); higher versions (#3193) remain held.
+    assert_eq!(n(&mut g, "GetPluginVersion \"lStewieAl's Tweaks\""), 975.0);
 
     // Player: Guns 50 (factor 0.75), CritChance 10 (0.10 * 30 * 2.0 = 6.0 crit contrib).
     // NPC: Guns 100 (factor 1.0), CritChance 0.
@@ -537,3 +637,35 @@ fn calculated_weapon_damage_and_dps_resolve_inv_and_world_refs() {
     }
 }
 
+/// Script-set models are the session's: a load starts from the records again (`Game::restore`
+/// builds a new game), and the Script Runner's `gr_` files set them again after it
+/// (ext-script-runner.md; weapon-mods.md §8).
+#[test]
+fn a_load_drops_the_models_scripts_set() {
+    let f = fixture();
+    let mut g = game(&f);
+    let empty = g.weapon_model_stamp();
+    q(&mut g, r#"SetWeaponModel TestGun 0 "weapons\other.nif"
+SetWeapon1stPersonModel TestGun 0"#);
+    assert_eq!(g.weapon_model_changes().len(), 1);
+    let snapshot = g.snapshot();
+    let back = Game::restore(&f.data, World::new(&f.forms, &f.refs, SimConfig::default()), GameConfig { strict: true, ..GameConfig::default() }, &snapshot).unwrap();
+    assert!(back.weapon_model_changes().is_empty());
+    assert_eq!(back.weapon_model_stamp(), empty);
+}
+
+#[test]
+fn set_equipped_weapon_mod_flags_ignores_out_of_range_values() {
+    let f = fixture();
+    let mut g = game(&f);
+    q(&mut g, "PlayerREF.AddItem TestGun 1 1\nPlayerREF.EquipItem TestGun 0 1");
+    q(&mut g, "PlayerREF.SetEquippedWeaponModFlags 5");
+    assert_eq!(n(&mut g, "PlayerREF.GetEquippedWeaponModFlags"), 5.0);
+    // Out-of-range values (15, -1) leave existing flags untouched [observed: w6d6p2_29_set_mod_flags_edges].
+    q(&mut g, "PlayerREF.SetEquippedWeaponModFlags 15");
+    assert_eq!(n(&mut g, "PlayerREF.GetEquippedWeaponModFlags"), 5.0);
+    q(&mut g, "PlayerREF.SetEquippedWeaponModFlags -1");
+    assert_eq!(n(&mut g, "PlayerREF.GetEquippedWeaponModFlags"), 5.0);
+    q(&mut g, "PlayerREF.SetEquippedWeaponModFlags 7");
+    assert_eq!(n(&mut g, "PlayerREF.GetEquippedWeaponModFlags"), 7.0);
+}

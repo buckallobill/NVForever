@@ -33,6 +33,55 @@ fn num(v: Option<XVal>) -> XVal {
     }
 }
 
+/// A reference's part in a conversation, as GetDialogueTarget, GetDialogueSubject and
+/// GetDialogueSpeaker read it (#7074).
+#[derive(Clone, Copy)]
+struct Roles {
+    target: FormId,
+    subject: FormId,
+    speaker: FormId,
+}
+
+/// `who`'s conversation: the player's (the player, its actor, or the talking activator
+/// that actor speaks through), else a conversation between actors (the line being said,
+/// its speaker, listener or activator); `None` outside both. A SayTo or Say line is no
+/// conversation [observed: w6d9_13, all three none during a SayTo, dialogue.md].
+///
+/// - Target: the other side; the player's partner is the actor, not the activator it
+///   speaks through [hypothesis].
+/// - Subject: the player's partner when it force-greeted the player
+///   (`Game::force_greeter`), else the player; between actors, the speaker of the line
+///   being said [hypothesis: who started a conversation between actors is not kept past
+///   its first line, whose speaker it is].
+/// - Speaker: the player's partner throughout, also while the player chooses (the player
+///   says no line of its own); between actors, the line's speaker [hypothesis: the values
+///   while the player chooses are not captured].
+fn dialogue_roles(g: &Game, who: FormId) -> Option<Roles> {
+    if let Some(c) = g.dialogue.as_ref() {
+        let partner = who == c.actor || c.through == Some(who);
+        if partner || who == FormId::PLAYER_REF {
+            let target = if partner { FormId::PLAYER_REF } else { c.actor };
+            let subject = if g.force_greeter == Some(c.actor) { c.actor } else { FormId::PLAYER_REF };
+            return Some(Roles { target, subject, speaker: c.actor });
+        }
+    }
+    let s = g.speech.iter().find(|s| s.conversation.is_some() && (s.speaker == who || s.through == Some(who) || s.target == Some(who)))?;
+    let listener = s.target?;
+    let target = if listener == who { s.speaker } else { listener };
+    Some(Roles { target, subject: s.speaker, speaker: s.speaker })
+}
+
+/// The target of the Dialogue package `actor` runs, if it runs one (GetDialogueTarget
+/// outside a conversation, #7074). The player runs none.
+fn dialogue_package_target(g: &mut Game, actor: FormId) -> Option<FormId> {
+    if actor == FormId::PLAYER_REF {
+        return None;
+    }
+    g.def_following(actor, |_| false)?;
+    let package = g.current_package(actor)?;
+    g.package_def(&package).filter(|d| d.ty == crate::package::PackageType::Dialogue).and_then(|d| g.package_target(actor, d))
+}
+
 /// The functions of this file; `None` for any other name.
 pub(crate) fn call(g: &mut Game, name: &str, subject: Option<FormId>, args: &[XVal]) -> Option<Result<XVal, String>> {
     let base = |g: &Game, f: FormId| crate::functions::base_of(g, f).unwrap_or(f);
@@ -42,7 +91,9 @@ pub(crate) fn call(g: &mut Game, name: &str, subject: Option<FormId>, args: &[XV
     let v = match name {
         // `GetWeaponItemMod slot [weapon]` (1–3): WMI1–3; the effect and values: DNAM
         // effect_modN, value_a_modN, value_b_modN [documented: their pages; the fields are
-        // the schema's].
+        // the schema's; observed 2026-11-24: `w6t2_32_showoff_matrix_edges_and_get_weapon_mod_flags`
+        // (`tools/capture/nvse/catalogs/wave6_t2_observed_matches.json`):
+        // `imod(4.00,0.40)` for `Weap10mmPistol` (`0x434F`) slots 1 and 2].
         "getweaponitemmod" | "getweaponitemmodeffect" | "getweaponitemmodvalue1" | "getweaponitemmodvalue2" => {
             let slot = int(args, 0, 0);
             if !(1..=3).contains(&slot) {
@@ -90,17 +141,10 @@ pub(crate) fn call(g: &mut Game, name: &str, subject: Option<FormId>, args: &[XV
         }
         "getracehairs" | "getraceeyes" => {
             let r = form(args, 0).unwrap_or(FormId(0));
-            let (sub, code) = if name == "getracehairs" { ("HNAM", 0) } else { ("ENAM", 1) };
-            // GenericAddForm's and the others' changes first (`crate::nvse_lists`).
-            let ids: Vec<XVal> = match g.other.generic.get(&(code, r)) {
-                Some(l) => l.iter().map(|f| XVal::Ref(f.0)).collect(),
-                None => g
-                    .data
-                    .record_field(r, sub, "")
-                    .and_then(|v| v.as_array())
-                    .map(|a| a.iter().filter_map(|x| x.as_str()).filter_map(|s| u32::from_str_radix(s.trim_start_matches("0x"), 16).ok()).map(XVal::Ref).collect())
-                    .unwrap_or_default(),
-            };
+            let code = if name == "getracehairs" { 0 } else { 1 };
+            // GenericAddForm's and the others' changes first, then merged/shared or
+            // winning RACE HNAM/ENAM (`Game::generic_list`).
+            let ids: Vec<XVal> = g.generic_list(code, r).unwrap_or_default().into_iter().map(|f| XVal::Ref(f.0)).collect();
             list(g, ids)
         }
         // [documented: GetPerkRank; GetAltPerkRank] the player's rank of a perk, 0 without
@@ -120,18 +164,13 @@ pub(crate) fn call(g: &mut Game, name: &str, subject: Option<FormId>, args: &[XV
         }
         "getnextrefforitem" => XVal::Ref(0),
         // [documented: IsOwned; HasOwnership] whether an actor owns a reference: the
-        // reference's owner (XOWN) or its cell's, the NPC itself or a faction it is in
-        // (at the rank XRNK asks).
+        // reference's live owner (SetOwnership/ClearOwnership/SetOwnershipTemp/XOWN) or
+        // its cell's, the NPC itself or a faction it is in (at the live required rank
+        // SetOwningFactionRequiredRank/XRNK asks).
         "isowned" | "hasownership" => {
             let (r, actor) = if name == "isowned" { (subject, form(args, 0)) } else { (form(args, 0), subject) };
             let (Some(r), Some(actor)) = (r, actor) else { return Some(Ok(XVal::Num(0.0))) };
-            let owner = g.world.placed.get(r).and_then(|p| p.owner).or_else(|| g.cell_of(r).and_then(|c| g.cell_ownership(c)).map(|o| o.owner));
-            let owns = owner.is_some_and(|o| {
-                o == base(g, actor) || {
-                    let need = g.data.owner_ranks.get(&r).copied().unwrap_or(0);
-                    crate::functions::actor::faction_rank(g, actor, o) >= need
-                }
-            });
+            let owns = g.ownership(r).is_some_and(|o| g.counts_as_owner(actor, &o));
             XVal::Num(f64::from(u8::from(owns)))
         }
         // [documented: GetPressedKeys; GetDisabledKeys] scancodes as arrays.
@@ -145,15 +184,13 @@ pub(crate) fn call(g: &mut Game, name: &str, subject: Option<FormId>, args: &[XV
             let items = codes.into_iter().map(|c| XVal::Num(f64::from(c))).collect();
             list(g, items)
         }
-        // [documented: IsControl] 1 when a game control uses the key, 2 for a custom
-        // control (SetIsControl).
+        // [documented: IsControl; observed: w6d13_20_iscontrol_setiscontrol_custom_vs_bound_precedence,
+        // bnd(1,set=0->3,clr=0->1)] bitmask: 1 game-bound, 2 custom control (SetIsControl), 3 both.
         "iscontrol" => {
-            let code = u16::try_from(int(args, 0, -1)).ok();
-            XVal::Num(match code {
-                Some(c) if g.input.is_bound(c) => 1.0,
-                Some(c) if g.other.custom_controls.contains(&c) => 2.0,
-                _ => 0.0,
-            })
+            let bits = u16::try_from(int(args, 0, -1)).ok().map_or(0u8, |c| {
+                u8::from(g.input.is_bound(c)) | (u8::from(g.other.custom_controls.contains(&c)) << 1)
+            });
+            XVal::Num(f64::from(bits))
         }
         // [documented: GetBasePackages; observed: tmpl2 (#1057)] GetNthPackage's list as an
         // array.
@@ -171,11 +208,10 @@ pub(crate) fn call(g: &mut Game, name: &str, subject: Option<FormId>, args: &[XV
         // creatures read their template's list, one with none of its own].
         "getbasespelllistspells" => {
             let b = item(g, 0);
-            let src = g.data.actors.get(&g.data.base_template_source(b, |d| d.template_spells));
             // GenericAddForm's and the others' changes first (`crate::nvse_lists`).
             let items = match g.other.generic.get(&(6, b)) {
                 Some(l) => l.iter().map(|s| XVal::Ref(s.0)).collect(),
-                None => src.map(|d| d.spells.iter().map(|s| XVal::Ref(s.0)).collect()).unwrap_or_default(),
+                None => g.base_spell_list(b).into_iter().map(|s| XVal::Ref(s.0)).collect(),
             };
             list(g, items)
         }
@@ -187,10 +223,7 @@ pub(crate) fn call(g: &mut Game, name: &str, subject: Option<FormId>, args: &[XV
             num(field(g, item(g, 0), "BMDT", path))
         }
         // [documented: GetObjectEffect] the item's object effect (EITM).
-        "getobjecteffect" => match field(g, item(g, 0), "EITM", "") {
-            Some(XVal::Ref(r)) => XVal::Ref(r),
-            _ => XVal::Ref(0),
-        },
+        "getobjecteffect" => XVal::Ref(g.object_effect(item(g, 0)).map_or(0, |e| e.0)),
         // [documented: GetNameOfClass] the actor's class's name.
         "getnameofclass" => {
             let class = form(args, 0).or(subject).and_then(|f| g.traits_class(f));
@@ -198,11 +231,25 @@ pub(crate) fn call(g: &mut Game, name: &str, subject: Option<FormId>, args: &[XV
         }
         // [documented: IsPlayerSwimming].
         "isplayerswimming" => XVal::Num(f64::from(u8::from(g.motion(FormId::PLAYER_REF).swimming))),
-        // [documented: GetDialogueTarget; GetDialogueSubject; GetDialogueSpeaker; observed:
-        // nvse-third, all none without a conversation] the player's conversation: the actor
-        // in it [hypothesis: the player's partner stands for target, subject and speaker
-        // alike during one].
-        "getdialoguetarget" | "getdialoguesubject" | "getdialoguespeaker" => XVal::Ref(g.dialogue.as_ref().map_or(0, |c| c.actor.0)),
+        // [documented: GetDialogueTarget, the one the calling reference speaks to, also its
+        // Dialogue package's target; GetDialogueSubject, who started the calling
+        // reference's conversation; GetDialogueSpeaker, who speaks in it; the Actor argument
+        // of the last two is unused; observed: nvse-third, all none on the player without a
+        // conversation] read from the calling reference's own conversation
+        // ([`dialogue_roles`]), none outside one; GetDialogueTarget then falls back to its
+        // running Dialogue package's target, which may be furniture or a marker [hypothesis:
+        // the AI observer's reader expects it, tools/capture/observe_map.py \conversations\; no
+        // recorded sample is cited] (#7074).
+        "getdialoguetarget" | "getdialoguesubject" | "getdialoguespeaker" => {
+            let caller = subject.filter(|r| r.0 != 0);
+            let roles = caller.and_then(|r| dialogue_roles(g, r));
+            let found = match name {
+                "getdialoguetarget" => roles.map(|r| r.target).or_else(|| caller.and_then(|r| dialogue_package_target(g, r))),
+                "getdialoguesubject" => roles.map(|r| r.subject),
+                _ => roles.map(|r| r.speaker),
+            };
+            XVal::Ref(found.map_or(0, |r| r.0))
+        }
         _ => return None,
     };
     Some(Ok(v))

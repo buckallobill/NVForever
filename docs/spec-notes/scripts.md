@@ -178,12 +178,17 @@ the unknown opcode 0x127C) decodes with values only [observed]. The functions an
   [observed].
 - **enum, animation group**: PlayGroup 864, IsAnimPlaying 114 (codes 0 Idle, 2
   SpecialIdle, 3 Forward, 4 Backward, 5 Left, 6 Right, 7–10 Fast*, 15 TurnLeft, 17 Aim,
-  24 Equip, 25 Unequip [observed]; 227 JumpStart, 228 JumpLoop [observed: a mod's compiled
+  24 Equip, 25 Unequip [observed]; 1 DynamicIdle [hypothesis: B42 Melee Bash 0.6b
+  (Nexus Mods 68055), B42Bash.esp, B42BashAnimS, comparing the PlayGroup name in
+  plugin source with the operand decoded by fnvtool script decompile, no extender
+  DLL or source consulted]; 227 JumpStart, 228 JumpLoop [observed: a mod's compiled
   script, JustAssortedMods.esp 4.6 `JVSAnimEffectScript`, whose two IsAnimPlaying calls
   carry these codes in source order; no shipped unit names them]; 44 Attack4, 47
   Attack4IS, 50 Attack5, 62 Attack7, 201 JamB, 223 Stagger [observed: the PlayGroup calls
   of Project Nevada 2.5's and Unofficial Patch NVSE Plus 1.7.3's compiled scripts beside
-  their source, each name with one code in every unit that has it]).
+  their source, each name with one code in every unit that has it]; 167 PipBoy, 178
+  PipBoyChild [documented: xEdit wbDefinitionsCommon.pas wbAttackAnimationEnum], matching
+  `schemas/fnv/gameplay.json`'s `AttackAnimation`).
 - **enum, form type**: GetIsObjectType's parameter, stored as an animation group is
   (xEdit's `ptFormType`). 27 Container [observed: Project Nevada - Core.esm 2.5,
   `obj.GetIsObjectType Container` compiled to `B1 11 04 00 01 00 1B 00`; no shipped unit
@@ -281,7 +286,9 @@ unknown opcode and value parameters.
 `unmatched_elseif`, `unmatched_endif`, `unknown_opcode`, `raw_params`, `raw_token`,
 `raw_statement`, `misplaced_scriptname`, `begin_inside_block`, `if_open_at_begin`,
 `if_open_at_end`, `end_without_begin`, `statements_outside_blocks`, `unterminated_block`,
-`unterminated_if`. `check::check` adds `ref_count_mismatch`, `compiled_size_mismatch`,
+`unterminated_if`, `nested_too_deep` (a block opened inside `fnv_script::MAX_NESTING` = 128
+open ones: kept as one Raw statement and what it holds left out, so the tree stays shallow
+enough to walk [decision: #7909]). `check::check` adds `ref_count_mismatch`, `compiled_size_mismatch`,
 `duplicate_variable_index`, `undeclared_variable`, `variable_letter_mismatch`,
 `ref_index_out_of_range`, `scrv_undeclared_variable`; `fnvtool script decode` adds
 `remote_variable_unresolved`, `remote_variable_on_local_ref`,
@@ -504,9 +511,33 @@ function does. Tests run the VM in strict mode; the game runs it in lenient mode
   and neither arm's did, while `if GetStage <quest> == 0` ran its arm. So those lines' own
   SetStage / SetObjectiveDisplayed never run in the original either. That the in-game
   compiler makes the same bytes as the GECK for this text is a [hypothesis].
+  Mods ship more of the same, and the VM stopping there is that rule, not a decoding fault
+  [observed 2026-12-12: a 244-plugin Nuclear Sunset list logged two units at it]. Both
+  are in Nuclear Sunset's master patches (Nexus `#87798`, version d2025.9.19), as overrides
+  of other mods' scripts. The bytes were read with `fnvtool script decode --unit`: NS.esp
+  and its masters (158 plugins) in load order, each unit's key taken from `fnvtool script
+  units`.
+  - `aaDCNPCsQuestSCRIPT`, a quest script, NS.esm's override of D.C NPCs.esm's
+    `00007E28`: an `if` tests GetStage (one parameter) twice, each time given a surplus
+    number, joined by `||`. Its bytes are call, number, call, number, `||`, leaving three
+    values.
+  - `SOACommonSCRIPT`, an effect script, NS.esp's override of Securitrons On Alert.esm's
+    `000142CF`: an `if` gives IsInList (one parameter) a surplus argument after a comma,
+    leaving two values. Here the editor wrote the comma itself into the expression as a
+    token of its own (` ,`), between the call and the surplus operand [observed: the
+    decode shows one raw token after the call whose bytes start with space, comma,
+    space; not a form of the §2.3 table]. The decoder keeps it as a `raw_token` (§2.7;
+    the VM reads such an expression as 0 and the script goes on), so that unit runs from
+    its source (script-compiler.md §7), whose compile drops the comma and stops at the
+    `if` as with the first. What the original does with a ` ,` token is not observed;
+    that it is passed over, so the expression stops with two values left, is a
+    [hypothesis].
 - Comparisons give 1 or 0; `&&` and `||` test for non-zero; arithmetic is in double
-  precision; `/` by 0 gives 0; `%` is the remainder of both operands truncated to
-  integers, 0 for a zero divisor [hypothesis, all of this line].
+  precision [hypothesis]; vanilla `/` by 0 and `%` by 0 return the left-hand dividend
+  (`10 / 0 -> 10.0`, `10 % 0 -> 10.0`) and `%` truncates operands to integers
+  [observed: `w6d5_17_operators_div0_pow_mod_hex_bin_comments` in `ext-syntax.md`];
+  returning `x.trunc()` for fractional dividends or `0 < |y| < 1` divisors where
+  `y.trunc() == 0` is [hypothesis]/[design].
 - **`&&` and `||` do not short-circuit**: both operands are evaluated, calls included
   [observed: o5_01, 2026-10-31, issue #1112: `if 0 && player.ModAV Variable09 10`,
   `if 1 || …`, `if 0 == 1 && … == 0` and five more forms all ran the ModAV;
@@ -557,8 +588,15 @@ function does. Tests run the VM in strict mode; the game runs it in lenient mode
   `Raw` pieces: strict runs fail; lenient runs skip the call (value 0) and trace
   `skipped`.
 - **Step budget**: each statement and call counts; a run stops after
-  `RunOpts::max_steps` (100,000) with a `script_error`. Scripts have no loops, so only a
-  runaway chain through the host (a stage result setting stages) can reach it. Nested
+  `RunOpts::max_steps` (100,000) with a `script_error`. Classic scripts have no loops, so
+  only a runaway chain through the host (a stage result setting stages) can reach it; the
+  extender's `while` and `foreach` can. Once-per-start setup gets the Script Runner's
+  budget (5,000,000): the files of `nvse\plugins\scripts`, and a run in which
+  GetGameRestarted or GetGameLoaded answered true, from that answer to the end of the
+  run, its nested runs included. Such setup loops over every loaded form (Vanilla SWEEP's
+  startup quest over each NPC, creature and container, about 150,000 statements on a
+  244-plugin load order) and is finite [design; the original has no budget at all,
+  hypothesis]. Nested
   runs (SetStage inside a script, Activate with the block flag) are limited to 256 levels
   [documented: GECK wiki SetStage, at least 250 recursive SetStage calls work].
 
@@ -597,6 +635,24 @@ in the 5C captures (layer5-captures.md §5) unless tagged:
   Fail flag is applied after its script [hypothesis on the order].
 - **Complete and Fail Quest flags both set completed** (GetQuestCompleted 1) and do not
   stop the quest; only a script's StopQuest does (VMS22, VMS16 stage 110).
+- **A Fail Quest stage on a quest already completed leaves it completed** [observed: a
+  player's account of the original, #8576, Honest Hearts: Bighorners of the Eastern
+  Virgin, turned in, stays completed when Crush the White Legs begins; hypothesis: that
+  the fail flag is the step the original leaves out]. The data [observed: `fnvtool
+  script decompile`, `fnvtool esm decode`]: NVDLC02MQ04's stage 10 (and NVDLC02MQ05's,
+  NVDLC02MQ06's) sets stage 255 of each side quest that the game still reports as
+  running; NVDLC02MS02's stage 100 has the Complete Quest flag and no StopQuest, a
+  completed quest that was not stopped reads GetQuestRunning 1 (VMS22 above), and its
+  stage 255 has the Fail Quest flag, so the fail stage is reached on the turned-in
+  quest. Of the 42 quests of the six masters that some script fails behind such a
+  GetQuestRunning guard, 9 have a complete stage whose own script has no StopQuest:
+  NVDLC02MS02 and the eight House quests (VMQHouse1 to VMQHouse8, failed at 66, 110 or
+  200 when the player turns on Mr. House). `Game::set_stage`: the stage is marked done
+  and its script runs (MS02's 255 stops the quest), but a quest that was completed and
+  not failed when the call came is not made failed and no failure is told. What the
+  original records (the Pip-Boy's status of such a quest, GetQuestCompleted being 1
+  either way) is observer check
+  [8576-fail-stage-after-complete](../handoff/observer-checks/8576-fail-stage-after-complete.md).
 - **SetObjectiveDisplayed 1 on a hidden objective clears its completed flag;
   SetObjectiveCompleted does not display** (VMS16 objectives 5 and 10). On an objective
   already displayed it **keeps** the flag [observed: o5_00, 2026-10-31, VMS19 65 and
@@ -619,15 +675,56 @@ in the 5C captures (layer5-captures.md §5) unless tagged:
   field used whenever it is non-zero, and the observed rule is kept
   (docs/spec-notes/quests-dialogue.md §5). A stopped quest's script does not run.
   The first run after StartQuest is not modelled (it was irregular in game; the
-  scenarios skip it): the counter starts at 0 on StartQuest.
+  scenarios skip it): the counter starts at 0 on StartQuest. [observed: VMS40Timer's first
+  run came about 3.9 s after it; NVDLC03MQ01 (delay 0) first ran 98-99 game loops, about
+  1.65 s, after a console StartQuest, in 4 launches of 4, and not at all when set to 100
+  on the next loop, observer check 43, 2026-11-26, #1113.]
 - **ResetQuest keeps a SetQuestDelay override** and zeroes the variables [observed: o41,
   VMQ03aTimer, layer5-captures.md §5.7]; `reset_quest` keeps it (issue #1109).
-- **ResetQuest from another script stops the quest** [observed: o41, called from a job
-  script: GetQuestRunning 0 after it and no GameMode run until StartQuest,
-  layer5-captures.md §5.7]; `reset_quest` stops it (issue #1232). A reset from the
-  quest's own script or stage result leaves it running [hypothesis, not observed: the
-  Emergency Radio, VEFR01NCRGood2EmergencyRadio, resets itself in its MenuMode and goes
-  on to set up the supply drop; observer check 66].
+- **ResetQuest from another script stops a non-start-enabled quest** [observed: o41,
+  VMQ03aTimer called from a job script: GetQuestRunning 0 after it and no GameMode run
+  until StartQuest, layer5-captures.md §5.7]; `reset_quest` stops it (issue #1232).
+  Separately, mcm976 [observed: menu-xml.md §10.1] recorded a running `MCMList` stopping
+  after external reset and already-stopped `MCMList` and `MCMModList` staying stopped.
+  Those observations do not establish the Start Game Enabled flags of either record.
+- **External ResetQuest on a running Start Game Enabled quest** [observed: 2026-11-30,
+  Fallout: New Vegas 1.4.0.525, xNVSE 6.4.9, JIP LN NVSE 57.30, NVForeverCapture 12,
+  staged profile with all ten official masters]. Start a fresh character with
+  `coc GSProspectorSaloonInterior` and run
+  [`w6d_reset_quest_sge_external`](../../tools/capture/jobs/w6d_reset_quest_sge_external.steps.json).
+  The job returns the sampled states through the capture plugin's query readback.
+  The external job sampled `GetQuestRunning`, started the stopped control, sampled again,
+  called `ResetQuest`, and read back immediately and after two frames. `VDeadSea`
+  (`00125E7E`) and `VFreeformGoodsprings` (`00104C66`) stayed running.
+  The non-Start-Game-Enabled control `VMQ03aTimer` (`001446AF`) stopped.
+
+  ```text
+  PROBE|w6d_reset_quest_sge_external|vdeadsea=1,1,1,1|vffgs=1,1,1,1|ctrl_vmq03a=0,1,0,0
+  ```
+
+  Applying the observed result to other Start Game Enabled quests, including the
+  installed MCM quest in #3916, remains [hypothesis]. A stopped Start Game Enabled quest
+  runs again after an external reset, in NVForever (`functions::quest::reset_quest`) as in
+  the original
+  [observed: capture o36e_reset_stopped_3916, 2026-12-06, from `coc
+  GSProspectorSaloonInterior`]: `StopQuest` on `VDeadSea` and `VFreeformGoodsprings`
+  read 0 at once, 2 and 62 loops later; an external `ResetQuest` on each then read 1
+  immediately, and 2, 62 and 362 loops later.
+
+  ```text
+  PROBE|r1_stopped_f62|vdeadsea=0 vffgs=0
+  PROBE|r2_reset_imm|vdeadsea=1 vffgs=1
+  PROBE|r3_after_f362|vdeadsea=1 vffgs=1
+  ```
+
+  The MCM case stays open in the
+  [external reset observer check](../handoff/observer-checks/3916-external-reset-quest.md).
+  MCM Extender's
+  `OnPauseMenuClose.gek` resets the Start Game Enabled quest `MCM` (`docs/spec-notes/mcm.md`
+  §2.5) without a following `StartQuest`. A reset from the quest's own script or stage
+  result leaves it running [hypothesis, not observed: the Emergency Radio,
+  VEFR01NCRGood2EmergencyRadio, resets itself in its MenuMode and goes on to set up the
+  supply drop; observer check 66].
 - **GetSecondsPassed** returns the game time between the start of the instance's
   previous per-frame run (GameMode, ScriptEffectUpdate) and the start of this one, read
   from a clock with 1/64 s resolution [observed: every drop is a multiple of 0.015625 s;
@@ -674,7 +771,9 @@ in the 5C captures (layer5-captures.md §5) unless tagged:
   and `ptVATSValueParam` are integers; actor values, sex, axis, misc stats, menu modes and
   the other enumerations are codes [documented: xEdit types; the reading is ours].
 - Run on: Subject, Target, Reference (the stored reference), Combat Target (none until
-  Layer 6), Linked Reference (the subject's `XLKR`) [documented: xEdit].
+  Layer 6), Linked Reference (the subject's `XLKR`) [documented: xEdit]; a link
+  SetLinkedReference set comes first (`Game::linked_ref`) [hypothesis: as GetLinkedRef,
+  which jip-n7 observed reading that link; conditions were not probed] (#7058).
 - Chaining: a condition with the OR flag joins the next; the OR groups are joined with
   AND, so **OR binds tighter than AND** [observed: GoodspringsFleePackage's `A OR B, C`
   and SunnySmilesStayAtCurrentLocation's `D, Q, S45 OR S40 OR S20` chose as `(A OR B)
@@ -698,7 +797,14 @@ in the 5C captures (layer5-captures.md §5) unless tagged:
 
 ### 7.1 Script instances
 
-One instance per scripted reference (its base form's `SCRI`), per running quest's script,
+One instance per scripted reference (its base form's `SCRI`; for an actor whose base has
+the template flag "Script", its template's, through a leveled list the reference's pick
+[documented: GECK wiki Template Data, "Use Script: Uses the Script of the ActorBase"]. An
+actor scripted only through its template gets the lifecycle blocks OnLoad and OnReset
+through the lifecycle index [design, #3228]. Existing per-frame and directed events
+continue to read the script through `Game::ref_script`. The current pick decides which
+script runs, and a reset whose new pick runs another script starts a fresh instance,
+`GameData::script_through_template`, dead-on-spawn.md §4.1, #3228), per running quest's script,
 and per scripted item in an inventory (holder, item). Instances are created on first use
 (an event that runs the script, or a variable access): an instance never touched has all
 variables 0, so this is the same state as creating it when the reference is materialised.
@@ -748,7 +854,7 @@ state and one call per frame:
   wiki ShowMessage notes] and has a `message_box` too (`buttons: 0`): its OK is button 0,
   read once by the script that showed it [hypothesis: inferred from SCPT 0x000E9483,
   Black Mountain's Broken Mr. Handy, which waits for button 0 after such a box, #2925;
-  observer check 240]. It does not replace a box with buttons still waiting for the
+  observed 2026-11-25, observer check 240: OK on BMRhondaFixMsg repairs it]. It does not replace a box with buttons still waiting for the
   player [design, #2925]. A corner message (no Message Box flag) has none: −1.
 - Round 4 (§7.7): scripts now open menus themselves (`Game::open_menu`: a message box
   is 1001, the name, race, tag-skill, trait and S.P.E.C.I.A.L. menus have their codes),
@@ -816,7 +922,11 @@ test checks the name against `functions.json`). Dispatch is by opcode only.
   Get/SetScale, GetLockLevel, GetInCellParam, GetContainer, SetMinimalUse,
   Set/IsInCriticalStage, Set/GetBroadcastState, SetTalkingActivatorActor); inventories
   (RemoveAllTypedItems, AddItemHealthPercent, Mod/SetWeaponHealthPerc, IsWeaponInList,
-  IsWeaponSkillType, ResetInventory, GetContainerInventoryCount, SetItemValue,
+  IsWeaponSkillType, ResetInventory, GetContainerInventoryCount (counts distinct
+  non-zero item entries like `GetNumItems`, not summed stack quantities
+  [observed: 2026-11-25, Fallout: New Vegas 1.4.0.525 (040020D0) + xNVSE 6.4.9 + JIP LN NVSE 57.30 (5730), 10 official base masters, GSDocMitchellHouse (0x00103DF9), isolated clean-room staging (read-only PrintToConsole; zero writes to game install or Saves), committed catalog `tools/capture/nvse/catalogs/wave6d9_dialogue_quests_containers_barter.json`, `w6d9_32_container_invcount_numitems_invobj_and_allitems`:
+  `PROBE|w6d9_32_container_invcount_numitems_invobj_and_allitems|0(cic=0,num=0)|1(cic=3,num=3)|ord(0000000F,00015169,0000434F,o3=0,neg=0)|arr(all=3,w40=1,a47=1,refs=3)`;
+  no DLL, PDB, or third-party source consulted]), SetItemValue,
   SetQuestObject); magic (AddSpell, RemoveSpell, CastImmediateOnSelf, Dispel,
   DispelAllSpells, IsSpellTarget, HasMagicEffect, ScriptEffectElapsedSeconds); actors
   and factions (IsChild, GetIsCreatureType, SetEssential, SetActorRefEssential,
@@ -837,7 +947,13 @@ test checks the name against `functions.json`). Dispatch is by opcode only.
 - **Added with dialogue (3, 2026-10-10, docs/spec-notes/dialogue.md §6)**:
   StartConversation (with the player as target: the conversation starts at once),
   GetTalkedToPC, GetDialogueEmotion. All three were stubs before; they are still named
-  in the stub list below as it stood after round 4.
+  in the stub list below as it stood after round 4. A StartConversation whose speaker
+  must first walk up to the player (the walk-up it still owes, `Game::walk_up_greets`)
+  is dropped for good when the speaker is disabled, dies or is deleted before it gets
+  there: an Enable soon after does not bring it back, and the conversation starts only
+  if a script calls StartConversation again (`functions::refs::drop_orders`, with the
+  script's weapon use and Look) [design, #7043; what the original does with an owed
+  walk-up across a Disable and Enable is not observed].
 - **Furniture (2026-10-10)**: GetSitting, GetSleeping, GetFurnitureMarkerID,
   IsCurrentFurnitureRef and IsCurrentFurnitureObj answer from the use set on the actor
   (`Game::set_furniture_use`, docs/spec-notes/furniture.md §2–3); 0 for an actor on no
@@ -928,9 +1044,13 @@ faction of the actor. GetPCSleepHours reads the hours of a sleep in progress, 0 
 awake or waiting. SetLastExtDoorActivated sets the door GetPCLastExteriorDoor reads.
 SetPCYoung, SetPCToddler, SetNoActivationSound / ClearNoActivationSound and
 SetLocationSpecificLoadScreensOnly are kept in `PlayerState` (`young`, `toddler`,
-`no_activation_sound`, `location_load_screens_only`), but nothing draws, animates or
-plays by them yet: the child's default hair, the toddler's walk, the refused-activation
-sound and the load screen choice are not built.
+`no_activation_sound`, `location_load_screens_only`). `SetPCYoung` forces the
+race's default hair and suppresses face attachments in the actor resolver and
+rebuilds the player body (`appearance.rs`, `fnv_actor::resolve`); `SetPCToddler`
+switches player locomotion clips to the toddler walk set, forces walking pace
+(blocking sprint), and follows the toddler walk clip's root speed when loaded
+(`pc-toddler-young.md`). The refused-activation sound and the load screen choice
+are not built yet.
 
 The rest of the audit's §1 (2026-11-03, same module, opcodes the same way; Wait 0x10B7
 and IsWaiting 0x106F come with StopWaiting). Two opcodes have no catalogue name and
@@ -1056,7 +1176,7 @@ the ability ImplantRegenBoost, layer5-captures.md §9.3 b, `L5.quest.effect_star
 - ScriptEffectUpdate runs every frame of game time, with ScriptEffectElapsedSeconds = the
   time since the previous Update (an ability adding Elapsed / 10 health changed it in 59
   of 59 frame steps, at 0.1 HP per second of script time) [also documented: GECK wiki
-  ScriptEffectElapsedSeconds, non-zero only in the update block].
+  ScriptEffectElapsedSeconds, non-zero only in the update block]. Outside a script-effect block `ScriptEffectElapsedSeconds` returns `0.0000`, while `EquipItem` of `NukaCola` grants `+1` cap and `NVAntivenom` dispels `RadScorpion1Poison` synchronously inside the call (`nukaCapDelta=1`, `anti(p0=1,p1=0)`) [observed: 2026-11-25, `GSDocMitchellHouse` (`0x00103DF9`), Fallout: New Vegas 1.4.0.525 + xNVSE 6.4.9 + JIP LN NVSE 57.30 (5730), 10 official base masters, read-only `PrintToConsole` probe `w6d12_17_script_effect_elapsed_seconds_and_sync_start` (`tools/capture/nvse/catalogs/wave6d12_magic_effects_explosions_proj.json`): `sees=0.0000,gsp=0.0160|nukaCapDelta=1|anti(p0=1,p1=0)`; no DLL or source consulted].
 - ScriptEffectFinish comes when the duration has passed in script time (the time
   GetSecondsPassed counts): Cateye's 120 s ended 119.82–119.94 s of that time after the
   use (here 120.0 s; the game ends effects up to 0.2 s early, hypothesis on why in
@@ -1083,6 +1203,29 @@ docs/spec-notes/aid-items.md (2026-10-12; GetSpellUsageNum added). Shaders and t
 archetypes are Layer 6. In the intro walk-through the concussion spell (PlayerConcussed, cast by
 CastImmediateOnSelf) now starts its Concussion effect; its second effect's condition
 (PerceptionCondition ≤ 0) fails, so it does not start.
+
+[observed: `quest_self_cast_timing.steps.json`, Fallout: New Vegas 1.4.0.525, xNVSE 6.4.9, JIP LN 57.30;
+two runs on 2026-12-11 from a staged vanilla test save in Doc Mitchell's house
+with only FalloutNV.esm and the authored observer fixture active] In quest
+`GameMode`, the effect did not start on the line after the cast. It read
+marker 2 and had started by the next quest tick. The second block's readout
+stayed at its -1 sentinel. In two follow-up runs with the same staged save,
+the second block recorded zero starts and wrote marker 5. The effect started
+once and read marker 5, which the next quest tick also read. The follow-up uses
+the same capture job with [`quest_game_mode_boundary.gek`](../../tools/capture/jobs/v11/quest_game_mode_boundary.gek).
+In quest `MenuMode` with a message box open, the start count stayed at 0
+through 120 capture loops. After dismissal and return to gameplay the count
+was 1 and the effect read the marker 4 written after the cast.
+The capture job is
+[`quest_self_cast_timing.steps.json`](../../tools/capture/jobs/v11/quest_self_cast_timing.steps.json).
+See the [fixture build and replay instructions](../../tools/capture/jobs/v11/quest_self_cast_observer.md)
+and the [recorded results](https://github.com/jojokengly/NVForever/tree/432bda03eaf0c6fd5b683e8e87eda45eff7b0b88).
+
+[design, #5470] NVForever applies direct quest `GameMode` player self-casts
+after the quest finishes its `GameMode` pass. For direct quest `MenuMode` player self-casts made under a
+message box, queue the casts in call order and apply them on the first gameplay
+frame that can accept them. The queue belongs to the running game. Other
+call sites apply the cast during the call.
 
 **Objects.** PlaceAtMe creates references with fnv-sim's `World::place` at the caller's
 cell and position with its angles [documented: catalogue notes; the distance and
@@ -1125,7 +1268,8 @@ example]; 24 armor, 25 books, 29 ingredients, 30 lights, 31 misc, 41 ammo, 46 ke
 community; the masters pass 24, 26, 31, 40, 41, 47 together, observed].
 
 **Actors and factions.** IsChild reads the race's Child flag; GetIsCreatureType the
-CREA DATA type [documented]. Essential = the base flag (ACBS, or SetEssential) or the
+CREA DATA type [documented], of the actor's "Use Traits" source (`Game::creature_type`,
+which GetCreatureType, the kill challenges and re-arming read too; #7380). Essential = the base flag (ACBS, or SetEssential) or the
 reference flag (SetActorRefEssential), which cannot clear the base's [documented].
 KillActor records its killer for IsKiller. Faction reactions are FACT XNAM with
 SetEnemy/SetAlly overrides (flag 0 enemy / ally, 1 neutral / friend) [documented].
@@ -1184,10 +1328,16 @@ quests run in FormID order, 5 s (their quest delay 0) after the game starts: Cla
 Mercenary, Caravan, Tribal. In the game the next box came 0.45–1.4 s after a close
 [observed, §10.2]; here 1 frame (they were all due) — a difference.
 
+[design, #5265] NVForever's Pip-Boy is an exception to the queueing rule above.
+A scripted message can open over the current page and own its input while the page
+stays open. See [message-menu.md §4](message-menu.md#4-what-nvforever-does).
+
 **Dialogue lines** (`Game::say`, `Game::speech`). `speaker.SayTo target topic` and
 `speaker.Say topic` say the topic's first line the speaker can say. SayTo's
-`noTargetLookFlag` (4th parameter) is read for who turns to whom
-(docs/design/dialogue-play.md §9); `forceSubtitleFlag` is not (subtitles always show). Since 2026-10-10 the
+`noTargetLookFlag` (4th parameter) is read for who turns to whom (the original turns a
+standing speaker to the target with the flag 1 as with 0 [observed 2026-11-25, observer
+check 218]; ours turns nobody with 1, a difference)
+(docs/design/dialogue-play.md §9); `forceSubtitleFlag` shows the subtitle out of hearing and with Overheard subtitles off (#7519) [hypothesis: the flag's meaning; observer check 7519-subtitle-defaults]. Since 2026-10-10 the
 choice of the line is shared with conversations (`Game::select_line`,
 docs/spec-notes/dialogue.md §4: quest priority, then stored order, Random stacks picked
 at random, Say Once a Day), and a response is timed in one place
@@ -1228,7 +1378,10 @@ at random, Say Once a Day), and a response is timed in one place
   so a chain of SayTo of one topic from end scripts says a new line each time. A
   difference: o30 saw IsTalking stay on about 4.9 s after a line's file ended; here it
   ends with the line. A speaker that is disabled,
-  deleted or dead stops its line [hypothesis]. IsTalking is 1 while a line is said.
+  deleted or dead stops its line [hypothesis]; a script's Say or SayTo on such a speaker
+  (a Death line of a dead one aside) starts no line, spends no Say Once and runs no result
+  script, and a refused SayTo's SayToDone still runs (#7075) [hypothesis]. IsTalking is 1
+  while a line is said.
 - A Say or SayTo on a speaker already talking takes over at once, for the same topic or
   another: nothing is queued and the call is not ignored [observed: campaigns o30_say,
   o30b_say, 2026-11-14 (#1858 batch o30), the Strip Gatekeeper VFSSecuritronGreeterREF with
@@ -1410,8 +1563,8 @@ once per unit), `unhandled`, `call_failed`, `script_error`, `skipped`,
 `undeclared_variable`, and from round 4 `menu_opened`, `menu_closed`, `line_started`,
 `line_ended`, `no_line`, and from the dialogue work `dialogue_started`, `response_said`,
 `choices_offered`, `choice_made`, `topic_added`, `dialogue_ended`, and `assault_alarm`
-for SendAssaultAlarm with a faction: its victim and the members alive, absent and dead,
-#2926); `final` (frames,
+for SendAssaultAlarm with a faction: its victim, how many members turned (`turned`,
+#7055) and the members alive, absent and dead, #2926); `final` (frames,
 the running conversation `dialogue`, every touched quest with stages, objectives and
 named variables, the player state, reported references, unhandled and stubbed call
 counts).
@@ -1543,3 +1696,24 @@ and Trudy's lines in the VCG02 / VCG03 part are still `say_info` / `say_first` i
 - The game clock: `Game::tick` does not move GameHour (the engine and `fnv-sim` own the
   clock); `L5.quest.script_order` showed the game clock advances before object scripts
   run in a frame, which matters once the runner advances it.
+
+### Wave 6D-5 observation: ref/number assignment coercions
+
+- [observed: 2026-11-25, `GSDocMitchellHouse` (`0x00103DF9`), fresh New Game, Fallout: New Vegas 1.4.0.525 (`040020D0`) + xNVSE 6.4.9 with the 10 official base masters, isolated clean-room staging copy, strictly read-only `PrintToConsole` probe in `tools/capture/nvse/catalogs/wave6d5_promote_observed.json`; zero DLL, PDB, or third-party source consulted, `w6d5p2_15_ref_num_coercion_fixed`] Direct `let int := Player` and `let float := Player` fail compilation (`iPl=0,fPl=0`); `let rX := 20` and `set rX to 20` compile (`r20=1, setR=1`), with `rX == Player` evaluating `0`: `PROBE|w6d5p2_15_ref_num_coercion_fixed|cmp(iPl=0,fPl=0,r20=1:0,rFr=1,rNeg=1,setR=1:0)|int(pos=2,neg=-3,ovf=3e+09)`.
+
+## Wave 6D-9 Live Quest, Objective & Container Observations (2026-11-25)
+
+- **External `ResetQuest` clears stages/objectives/vars, stops quest, keeps `SetQuestDelay`** [observed 2026-11-25, Fallout: New Vegas 1.4.0.525 (`040020D0`) + `xNVSE 6.4.9` + `JohnnyGuitarNVSE 528`, 10 official base masters, `GSDocMitchellHouse` (`0x00103DF9`), isolated clean-room staging (read-only `PrintToConsole`; zero writes to game install or Saves), catalog `tools/capture/nvse/catalogs/wave6d9_dialogue_quests_containers_barter.json`; no DLL, PDB, or third-party source consulted, probe `w6d9_02_quest_reset_stages_objs_delay_and_vars`: `PROBE|w6d9_02_quest_reset_stages_objs_delay_and_vars|pre(st=10,dn=1,ob=1,d=2.50,v=7,rn=1)|post(st=0,dn=0,ob=0,d=2.50,v=0,rn=0)|d0=0.00`]: confirms external `ResetQuest` resets stage, `GetStageDone`, displayed objectives, quest variables, and running state while preserving `SetQuestDelay 2.50`.
+- **Stage ordering and QSDT Complete/Fail flags** [observed 2026-11-25, Fallout: New Vegas 1.4.0.525 (`040020D0`) + `xNVSE 6.4.9` + `JohnnyGuitarNVSE 528`, 10 official base masters, `GSDocMitchellHouse` (`0x00103DF9`), isolated clean-room staging (read-only `PrintToConsole`; zero writes to game install or Saves), catalog `tools/capture/nvse/catalogs/wave6d9_dialogue_quests_containers_barter.json`; no DLL, PDB, or third-party source consulted, probe `w6d9_03_quest_stage_order_complete_and_fail_flags`: `PROBE|w6d9_03_quest_stage_order_complete_and_fail_flags|ord(st=20,d10=1,d20=1)|s100(st=100,r=1,c=1,f=0)|s90(st=90,r=1,c=1,f=1)`]: confirms `SetStage 10` after `SetStage 20` keeps `GetStage == 20` with both `GetStageDone` bits set, and QSDT Complete (`100`) vs Fail (`90`) both leave `GetQuestRunning == 1` and `GetQuestCompleted == 1`.
+- **Objective record order, OOB indices & `CompleteAllObjectives`** [observed 2026-11-25, Fallout: New Vegas 1.4.0.525 (`040020D0`) + `xNVSE 6.4.9`, 10 official base masters, `GSDocMitchellHouse` (`0x00103DF9`), isolated clean-room staging (read-only `PrintToConsole`; zero writes to game install or Saves), catalog `tools/capture/nvse/catalogs/wave6d9_dialogue_quests_containers_barter.json`; no DLL, PDB, or third-party source consulted, probe `w6d9_04_objectives_display_complete_and_order`: `PROBE|w6d9_04_objectives_display_complete_and_order|vcg2(n=9,10,5,20,neg=0,oob=0)|o10(1:0->1:1)|all(o20=1:1,o30=0:1)`]: confirms `GetNthQuestObjective` iterates QOBJ record order (`10, 5, 20`) with `0` for negative/OOB indices, `SetObjectiveCompleted` keeps `GetObjectiveDisplayed == 1`, and `CompleteAllObjectives` marks undisplayed objectives completed (`o30=0:1`).
+- **`GetInventoryObject` insertion order & `GetAllItems` / `GetAllItemRefs` container queries** [observed 2026-11-25, Fallout: New Vegas 1.4.0.525 (`040020D0`) + `xNVSE 6.4.9` + `JIP LN NVSE 57.30 (5730)`, 10 official base masters, `GSDocMitchellHouse` (`0x00103DF9`), isolated clean-room staging (read-only `PrintToConsole`; zero writes to game install or Saves), catalog `tools/capture/nvse/catalogs/wave6d9_dialogue_quests_containers_barter.json`; no DLL, PDB, or third-party source consulted, probe `w6d9_32_container_invcount_numitems_invobj_and_allitems`: `PROBE|w6d9_32_container_invcount_numitems_invobj_and_allitems|0(cic=0,num=0)|1(cic=3,num=3)|ord(0000000F,00015169,0000434F,o3=0,neg=0)|arr(all=3,w40=1,a47=1,refs=3)`]: confirms `GetInventoryObject` returns items in insertion order (`0000000F, 00015169, 0000434F`) with `0` for OOB and negative indices (`o3=0, neg=0`), and confirms `GetAllItems` (`all=3, w40=1, a47=1`) and `GetAllItemRefs` (`refs=3`) counts.
+
+## Wave 6D-10 Live Clean-Room Time, Time Multiplier & FormList Baselines
+
+- **Calendar globals, `GetCurrentTime` & `GetDayOfWeek`:** verified start calendar (`2281/9/18, h=12.02, dp=5.50, ts=30.0`), `GetCurrentTime` tracks `GameHour` (`12.02 -> 15.50`), and `GetDayOfWeek` advances modulo 7 (`5, +1=6, +7=5`) [observed: Fallout: New Vegas 1.4.0.525 (040020D0) + xNVSE 6.4.9 + JIP LN NVSE 57.30 (5730), 2026-11-25, `GSDocMitchellHouse` (`0x00103DF9`), 10 official base masters, read-only console probe `w6d10_19_time_globals_current_time_weekday_and_days_passed` (`tools/capture/nvse/catalogs/wave6d10_world_weather_water_map.json`): `PROBE|w6d10_19_time_globals_current_time_weekday_and_days_passed|gl(2281/9/18,h=12.02,dp=5.50,ts=30.0)|ct=12.02->15.50|dow(5,+1=6,+7=5)|gdp(0=5.501,oct13=5.501,oct19=-0.499,y82=289.501,h15=5.646)`; zero DLL, PDB, or third-party source consulted].
+- **`GetGlobalTimeMultiplier` / `SetGlobalTimeMultiplier` & `RefreshCurrentClimate`:** `GetGlobalTimeMultiplier`/`SetGlobalTimeMultiplier` round-trip (`1.00, 0.50, 2.00`), and `RefreshCurrentClimate` returns `0` (`ref=0`) [observed: Fallout: New Vegas 1.4.0.525 (040020D0) + xNVSE 6.4.9 + JIP LN NVSE 57.30 (5730) + JohnnyGuitarNVSE 528, 2026-11-25, `GSDocMitchellHouse` (`0x00103DF9`), 10 official base masters, read-only console probe `w6d10_20_global_time_mult_session_time_and_moon_phase_edges` (`tools/capture/nvse/catalogs/wave6d10_world_weather_water_map.json`): `PROBE|w6d10_20_global_time_mult_session_time_and_moon_phase_edges|tm(1.00,0.50,2.00)|ref=0|mp(0=2,+3=2,+12=2,inv=2,trq=2)|sess(dt=0.547,gt=1)`; zero DLL, PDB, or third-party source consulted].
+- **`IsInList` / `ListGetFormIndex` / `ListAddForm` / `ListRemoveForm`:** `IsInList` matches a placed `Weap10mmPistol` (`00434F`) reference via its base form in `Repair10mmPistol` (`034232`, `in=1`), whereas `ListGetFormIndex` matches only exact stored forms (`idxB=0, idxR=-1`); calling `ListAddForm` with placed actor ref `DocMitchellREF` (`104C0F`) on `NVLegionBannedList` (`177EDE`) leaves `docIn=0`, `idxD=-1`, and `rem=-1` after `ListRemoveForm` (`doc=0`) [observed: Fallout: New Vegas 1.4.0.525 (040020D0) + xNVSE 6.4.9, 2026-11-25, `GSDocMitchellHouse` (`0x00103DF9`), 10 official base masters, read-only console probe `w6d10_43_isinlist_base_vs_placed_ref_and_listgetformindex` (`tools/capture/nvse/catalogs/wave6d10_world_weather_water_map.json`): `PROBE|w6d10_43_isinlist_base_vs_placed_ref_and_listgetformindex|rep(in=1,idxB=0,idxR=-1)|ban(in0=0,docIn=0,idxD=-1,rem=-1)|doc=0`; zero DLL, PDB, or third-party source consulted].
+
+## Masterless plugin visibility of engine-reserved base forms
+
+- [design] During script compilation in `fnv-script`, plugin 0 definitions with FormIDs below `0x0000_0800` (the engine-reserved range below `fnv_esm::edit::FIRST_OBJECT_ID`, including engine globals such as `GameHour` `0x0000_0038`) remain visible to masterless plugins (plugins with zero `TES4` `MAST` entries) through `LoadOrderIndex::def` and `PluginEnv::local_form`, while plugin 0 forms at or above `0x0000_0800` stay isolated unless declared as a master.

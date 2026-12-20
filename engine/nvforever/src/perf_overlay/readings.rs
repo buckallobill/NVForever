@@ -39,13 +39,15 @@ pub struct Rows {
     pub loaded: bool,
     /// The upscaler that draws and its sizes (#2242, off by default).
     pub upscale: bool,
+    /// The build's version and provenance, last ([`version_text`]; #5092, on by default).
+    pub version: bool,
     /// The frame rate row's last figure (the settings' choice row).
     pub low: Low,
 }
 
 impl Default for Rows {
     fn default() -> Rows {
-        Rows { fps: true, graph: false, split: false, cpu: true, gpu: true, vram: true, ram: true, loaded: false, upscale: false, low: Low::OnePercent }
+        Rows { fps: true, graph: false, split: false, cpu: true, gpu: true, vram: true, ram: true, loaded: false, upscale: false, version: true, low: Low::OnePercent }
     }
 }
 
@@ -255,6 +257,8 @@ pub struct Readings {
     pub gpu_game: bool,
     /// This process's GPU memory and its budget, MB (`MemoryBudget::vram_use_mb`).
     pub vram_mb: Option<(u64, u64)>,
+    /// Android heap capacity when the driver gives no usage or budget.
+    pub vram_capacity_mb: Option<u64>,
     /// The game's working set, MB.
     pub game_ram_mb: Option<u64>,
     /// The machine's RAM in use, a share (`MemoryBudget::ram_share`).
@@ -286,7 +290,12 @@ pub struct Upscale {
 /// readout's window (`super::split`).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Split {
+    /// The main thread's frame: the main schedule and what comes between two runs of it.
     pub main_ms: f32,
+    /// The part of `main_ms` between two runs of the main schedule: the pipelined-rendering
+    /// handoff, the extraction, the window events, and a frame limit's wait where the
+    /// anti-lag plugin moves it to the handoff.
+    pub extract_ms: f32,
     /// The render schedule's whole span, the wait for the window's next image included;
     /// none until the render world has run a frame for the window.
     pub render_ms: Option<f32>,
@@ -310,7 +319,18 @@ pub struct Row {
 
 /// The rows' labels, in the order they are shown (the graph row's is empty); the label
 /// column is as wide as the widest label shown.
-pub const LABELS: [&str; 9] = ["FPS", "", "SPLIT", "CPU", "GPU", "VRAM", "RAM", "LOADED", "UPSCALING"];
+pub const LABELS: [&str; 10] = ["FPS", "", "SPLIT", "CPU", "GPU", "VRAM", "RAM", "LOADED", "UPSCALING", VERSION_LABEL];
+
+/// The version row's label: the project's short name, so a screenshot says whose build it
+/// is [design: #5092].
+pub const VERSION_LABEL: &str = "NVF";
+
+/// The version row's value: `0.9.2 official release`, `0.9.2+nightly.20261210.1 official
+/// nightly`, `0.9.2 local build` (`nvf_build`'s version and provenance, the check the
+/// player reports and the benchmark results read) [design: #5092].
+pub fn version_text(build: &nvf_build::Build, provenance: &nvf_build::Provenance) -> String {
+    format!("{} {}", build.describe(), provenance.label())
+}
 
 /// The rows to show: those switched on, in [`LABELS`]' order, each left out when it has
 /// nothing to read except CPU/GPU, which explain unavailable readings [design, #2249].
@@ -319,16 +339,19 @@ pub const LABELS: [&str; 9] = ["FPS", "", "SPLIT", "CPU", "GPU", "VRAM", "RAM", 
 /// from the start (its line grows as frames come).
 pub fn rows(r: &Readings, on: &Rows) -> Vec<Row> {
     let fps = r.frame.as_ref().map_or_else(|| "--".to_string(), |f| fps_text(f, on.low));
+    let vram = r.vram_mb.map(|(used, budget)| vram_text(used, budget))
+        .or_else(|| r.vram_capacity_mb.map(|capacity| format!("-- / {} GB", gb(capacity))));
     let parts = [
         (on.fps, Some(fps), false),
         (on.graph, Some(String::new()), false),
         (on.split, r.split.as_ref().map(split_text), false),
         (on.cpu, Some(cpu_text(r.cpu, r.game_cores)), false),
         (on.gpu, Some(gpu_text(r.gpu, r.gpu_game)), false),
-        (on.vram, r.vram_mb.map(|(used, budget)| vram_text(used, budget)), r.vram_warn),
+        (on.vram, vram, r.vram_warn),
         (on.ram, ram_text(r.game_ram_mb, r.ram_share), r.ram_warn),
         (on.loaded, r.loaded.as_ref().map(loaded_text), false),
         (on.upscale, r.upscale.as_ref().map(upscale_text), false),
+        (on.version, Some(version_text(nvf_build::this(), nvf_build::provenance())), false),
     ];
     LABELS
         .iter()
@@ -361,10 +384,15 @@ pub fn fps_text(f: &FrameReading, low: Low) -> String {
     format!("{rate}  {:>4.1} ms  {name} {:>4.1}", f.mean_ms, f.last_figure(low))
 }
 
-/// `main  5.5  render  6.3 (wait  4.0)  GPU  2.4 ms`: each part when read, padded as
-/// [`fps_text`]; the render time includes the wait in brackets.
+/// `main  8.0 (extract  6.0)  render  6.3 (wait  4.0)  GPU  2.4 ms`: each part when
+/// read, padded as [`fps_text`]; the extract (when read) and the render time include
+/// their wait in brackets.
 pub fn split_text(s: &Split) -> String {
-    let mut out = format!("main {:>4.1}", s.main_ms);
+    let mut out = if s.extract_ms > 0.0 {
+        format!("main {:>4.1} (extract {:.1})", s.main_ms, s.extract_ms)
+    } else {
+        format!("main {:>4.1}", s.main_ms)
+    };
     if let Some(r) = s.render_ms {
         out += &format!("  render {r:>4.1}");
         if let Some(w) = s.wait_ms {
@@ -440,7 +468,12 @@ pub fn gpu_frame_ms<'a>(passes: impl IntoIterator<Item = (&'a str, f64, f64)>) -
     let mut total = None;
     for (path, ms, age) in passes {
         let Some(pass) = path.strip_prefix("render/").and_then(|p| p.strip_suffix("/elapsed_gpu")) else { continue };
-        if pass.contains('/') || !(0.0..=GPU_STALE_SECS).contains(&age) || !ms.is_finite() {
+        if pass.contains('/')
+            || pass.starts_with("enc:")
+            || pass.starts_with("zz:")
+            || !(0.0..=GPU_STALE_SECS).contains(&age)
+            || !ms.is_finite()
+        {
             continue;
         }
         *total.get_or_insert(0.0) += ms;
@@ -764,15 +797,17 @@ mod tests {
 
     #[test]
     fn the_split_row_shows_each_time_it_has() {
-        let all = Split { main_ms: 5.54, render_ms: Some(6.32), wait_ms: Some(4.04), gpu_ms: Some(2.38) };
+        let all = Split { main_ms: 5.54, extract_ms: 0.0, render_ms: Some(6.32), wait_ms: Some(4.04), gpu_ms: Some(2.38) };
         assert_eq!(split_text(&all), "main  5.5  render  6.3 (wait  4.0)  GPU  2.4 ms");
         let no_gpu = Split { gpu_ms: None, ..all };
         assert_eq!(split_text(&no_gpu), "main  5.5  render  6.3 (wait  4.0) ms");
         let no_wait = Split { wait_ms: None, ..all };
         assert_eq!(split_text(&no_wait), "main  5.5  render  6.3  GPU  2.4 ms");
-        let long_wait = Split { main_ms: 3.1, render_ms: Some(16.6), wait_ms: Some(12.24), gpu_ms: Some(2.0) };
+        let with_extract = Split { main_ms: 8.0, extract_ms: 6.04, ..all };
+        assert_eq!(split_text(&with_extract), "main  8.0 (extract 6.0)  render  6.3 (wait  4.0)  GPU  2.4 ms");
+        let long_wait = Split { main_ms: 3.1, extract_ms: 0.0, render_ms: Some(16.6), wait_ms: Some(12.24), gpu_ms: Some(2.0) };
         assert_eq!(split_text(&long_wait), "main  3.1  render 16.6 (wait 12.2)  GPU  2.0 ms", "with vsync the wait is most of render");
-        let slow = Split { main_ms: 31.0, render_ms: None, wait_ms: None, gpu_ms: Some(12.0) };
+        let slow = Split { main_ms: 31.0, extract_ms: 0.0, render_ms: None, wait_ms: None, gpu_ms: Some(12.0) };
         assert_eq!(split_text(&slow), "main 31.0  GPU 12.0 ms");
     }
 
@@ -783,6 +818,8 @@ mod tests {
             ("render/main_opaque_pass_3d/sub/elapsed_gpu", 1.0, 0.1),
             ("render/tonemapping/elapsed_gpu", 0.5, 0.0),
             ("render/tonemapping/elapsed_cpu", 9.0, 0.0),
+            ("render/enc:main_opaque_pass/elapsed_gpu", 9.0, 0.0),
+            ("render/zz:frame_gpu_wall/elapsed_gpu", 12.0, 0.0),
             ("render/old_pass/elapsed_gpu", 7.0, 5.0),
             ("else/elapsed_gpu", 2.0, 0.0),
         ];
@@ -824,6 +861,13 @@ mod tests {
     }
 
     #[test]
+    fn the_gpu_capacity_row_marks_usage_as_missing() {
+        let on = Rows { vram: true, ..Rows::default() };
+        let r = Readings { vram_capacity_mb: Some(4096), ..Readings::default() };
+        assert!(rows(&r, &on).iter().any(|row| row.value == "-- / 4.0 GB"));
+    }
+
+    #[test]
     fn rows_are_those_switched_on_with_something_to_read() {
         let on = Rows::default();
         // [design, #2249] A showing starts with waiting FPS and explicit unavailable usage.
@@ -833,7 +877,8 @@ mod tests {
             vec![
                 Row { label: "FPS", value: "--".into(), warn: false, graph: false },
                 Row { label: "CPU", value: "Not available".into(), warn: false, graph: false },
-                Row { label: "GPU", value: "Not available".into(), warn: false, graph: false }
+                Row { label: "GPU", value: "Not available".into(), warn: false, graph: false },
+                Row { label: "NVF", value: version_text(nvf_build::this(), nvf_build::provenance()), warn: false, graph: false }
             ]
         );
         let r = Readings {
@@ -843,28 +888,29 @@ mod tests {
             gpu: Some(71.0),
             gpu_game: false,
             vram_mb: Some((2150, 11_673)),
+            vram_capacity_mb: None,
             game_ram_mb: Some(4813),
             ram_share: Some(0.62),
             vram_warn: true,
             ram_warn: false,
-            split: Some(Split { main_ms: 9.8, render_ms: Some(4.1), wait_ms: Some(1.5), gpu_ms: None }),
+            split: Some(Split { main_ms: 9.8, extract_ms: 0.0, render_ms: Some(4.1), wait_ms: Some(1.5), gpu_ms: None }),
             loaded: Some(Loaded { cells: 9, refs: 2410, actors: 12, entities: 18_240, ring_refs: 0 }),
             upscale: Some(Upscale { effective: UpscalerChoice::Off, model: DlssModel::Default, drawn: None, window: Some(UVec2::new(1280, 720)) }),
         };
         let defaults = rows(&r, &on);
-        assert_eq!(defaults.iter().map(|r| r.label).collect::<Vec<_>>(), ["FPS", "CPU", "GPU", "VRAM", "RAM"]);
+        assert_eq!(defaults.iter().map(|r| r.label).collect::<Vec<_>>(), ["FPS", "CPU", "GPU", "VRAM", "RAM", "NVF"]);
         assert_eq!(defaults[0].value, " 60  16.7 ms  1% low 21.3");
         assert_eq!(defaults[2].value, " 71%");
         let game = rows(&Readings { gpu_game: true, ..r.clone() }, &on);
         assert_eq!(game[2].value, "game  71%");
         assert_eq!(gpu_text(None, true), "Not available");
         assert!(defaults[3].warn && !defaults[4].warn);
-        // Every row: the graph under the frame rate, the split under it, the counts, then the
-        // upscaling row last.
+        // Every row: the graph under the frame rate, the split under it, the counts, the
+        // upscaling row, then the version last.
         let every = Rows { graph: true, split: true, loaded: true, upscale: true, ..on };
         let all = rows(&r, &every);
         assert_eq!(all.iter().map(|r| r.label).collect::<Vec<_>>(), LABELS);
-        assert_eq!(all.iter().map(|r| r.graph).collect::<Vec<_>>(), [false, true, false, false, false, false, false, false, false]);
+        assert_eq!(all.iter().map(|r| r.graph).collect::<Vec<_>>(), [false, true, false, false, false, false, false, false, false, false]);
         assert_eq!(all[2].value, "main  9.8  render  4.1 (wait  1.5) ms");
         assert_eq!(all[7].value, " 9 cells   2410 refs   12 actors   18240 entities");
         assert_eq!(all[8].value, "Off  1280x720");
@@ -874,16 +920,37 @@ mod tests {
         // The slowest frame chosen.
         assert_eq!(rows(&r, &Rows { low: Low::Slowest, ..on })[0].value, " 60  16.7 ms  slowest 30.0");
         // Only the frame rate row: one line, as the counter was.
-        let none = Rows { fps: false, graph: false, split: false, cpu: false, gpu: false, vram: false, ram: false, loaded: false, upscale: false, low: Low::OnePercent };
+        let none = Rows { fps: false, graph: false, split: false, cpu: false, gpu: false, vram: false, ram: false, loaded: false, upscale: false, version: false, low: Low::OnePercent };
         let fps_only = Rows { fps: true, ..none };
         assert_eq!(rows(&r, &fps_only).len(), 1);
         // [design, #2249] Missing usage stays explicit; budget, split and counts await data.
         let bare = Readings { frame: r.frame, ..Readings::default() };
-        assert_eq!(rows(&bare, &every).iter().map(|r| r.label).collect::<Vec<_>>(), ["FPS", "", "CPU", "GPU"]);
+        assert_eq!(rows(&bare, &every).iter().map(|r| r.label).collect::<Vec<_>>(), ["FPS", "", "CPU", "GPU", "NVF"]);
         // The upscaling row before its first reading: left out like the counts.
         assert!(!rows(&bare, &every).iter().any(|r| r.label == "UPSCALING"));
         // Every row off: nothing to draw.
         assert!(rows(&r, &none).is_empty());
+    }
+
+    #[test]
+    fn the_version_row_says_the_version_and_who_made_the_build() {
+        let stable = nvf_build::Build::from_vars("0.9.2", None, None);
+        let nightly = nvf_build::Build::from_vars("0.9.2", Some("nightly"), Some("20261210.1"));
+        assert_eq!(version_text(&stable, &nvf_build::Provenance::Release), "0.9.2 official release");
+        assert_eq!(version_text(&stable, &nvf_build::Provenance::Local), "0.9.2 local build");
+        assert_eq!(version_text(&nightly, &nvf_build::Provenance::Nightly), "0.9.2+nightly.20261210.1 official nightly");
+        assert_eq!(version_text(&stable, &nvf_build::Provenance::Fork("someone/nvforever".into())), "0.9.2 fork build");
+        let profiler = nvf_build::Build::from_vars("0.9.2", Some("profiler"), Some("20261210.1"));
+        assert_eq!(version_text(&profiler, &nvf_build::Provenance::Profiler), "0.9.2+profiler.20261210.1 official profiler");
+        // On by default, last; its switch alone hides it.
+        assert!(Rows::default().version);
+        let shown = rows(&Readings::default(), &Rows::default());
+        assert_eq!(shown.last().map(|r| r.label), Some(VERSION_LABEL));
+        assert!(!rows(&Readings::default(), &Rows { version: false, ..Rows::default() }).iter().any(|r| r.label == VERSION_LABEL));
+        // A test build is a local one.
+        if option_env!("NVF_OFFICIAL_BUILD").is_none() {
+            assert!(shown.last().unwrap().value.ends_with(" local build"));
+        }
     }
 
     #[test]

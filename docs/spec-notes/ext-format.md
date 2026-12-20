@@ -74,9 +74,15 @@ decimals; String Formatting says it formats as an integer. How it rounds 2.5: op
 | `%{ … %}` | a value | if the value is 0, everything up to `%}` is left out, and the values of codes inside are skipped |
 
 Notes:
-- `%e` as "empty" and the base game's `%.3e` (scientific) share a letter: `%e` with a
-  precision is the number code, bare `%e` the empty string [hypothesis: the pages
-  describe both; which reading wins for a bare `%e` given a value: open].
+- `%e` as "empty" and the base game's `%.3e` (scientific) share a letter: bare `%e` and
+  `%E` emit the empty string (`"A%eB"` and `"A%EB"` both produce `"AB"`, length 2), while
+  precision forms `%.0e` and `%.2E` emit scientific notation (`"1e+03"`, `"5.00E-04"`)
+  [observed: Fallout: New Vegas 1.4.0.525 + xNVSE 6.4.9, 2026-11-24, `GSDocMitchellHouse`
+  (`0x00103DF9`), 10 official base masters, read-only `PrintToConsole` probe
+  `w4c_b2_10_format_bare_e` (`tools/capture/nvse/catalogs/wave4c_extenders.json`, #3679,
+  calling `sv_Construct` on `"A%eB"`, `"A%EB"`, `"%.0e" 1000`, `"%.2E" 0.0005`):
+  `PROBE|w4c_b2_10_format_bare_e|bare_e=[AB](len=2)|bare_E=[AB](len=2)|0e=[1e+03]|2E=[5.00E-04]`;
+  no DLL or source consulted].
 - `%x` output case: the example gives upper-case digits (`00FF`) [documented: String
   Formatting].
 - `%k` needs the scancode table (Template:DirectX Scancodes, not exported) to be checked
@@ -144,3 +150,24 @@ official .esm files, 2026-11-06, issue #1720]: `&PCName;` in topic names (DIAL F
 note texts (2 each); the key codes of the table above (`&sUActn…;`, `&-sUActn…;`,
 `&sKB…;`, `&sMouse…;`, `&sDeviceMouse;`, `&sXB…;`) only in message texts (MESG DESC).
 No INFO prompt or response carries one.
+
+### Wave 6D-5 observation: `-0.0` sign, flags, and `%g` thresholds
+
+- [observed: 2026-11-25, `GSDocMitchellHouse` (`0x00103DF9`), fresh New Game, Fallout: New Vegas 1.4.0.525 (`040020D0`) + xNVSE 6.4.9 with the 10 official base masters, isolated clean-room staging copy, strictly read-only `PrintToConsole` probe `w6d5_01_printf_negzero_flags_width` (`tools/capture/nvse/catalogs/wave6d5_printf_negzero.json`); zero DLL, PDB, or third-party source consulted] `-0.0` retains its leading `-` across `%f`, `%g`, `%G`, `%.2e`, and `%.2E` (`-0.00`, `-0`, `-0`, `-0.00e+00`, `-0.00E+00`), and width/sign/padding flags and `%g` thresholds match C `printf`: `PROBE|w6d5_01_printf_negzero_flags_width|nz(f=-0.00|g=-0|G=-0|e=-0.00e+00|E=-0.00E+00)|flags(p=[ +3.5]|s=[  3.5]|l=[3.5  ]|z=[003.5]|pg=[+42]|zg=[000042])|thresh(g0=[1e+02]|g1=[1e+02]|e4=[0.0001]|e5=[9.99e-05])`.
+
+### Wave 6D-5 observation: `%v` out-of-range fallback & `%k` scancodes
+
+- [observed: 2026-11-25, `GSDocMitchellHouse` (`0x00103DF9`), fresh New Game, Fallout: New Vegas 1.4.0.525 (`040020D0`) + xNVSE 6.4.9 with the 10 official base masters, isolated clean-room staging copy, strictly read-only `PrintToConsole` probe `w6d5p2_02b_format_v_k_edges` (`tools/capture/nvse/catalogs/wave6d5_format_v_unknown.json`); zero DLL, PDB, or third-party source consulted] `%v` formats valid actor-value codes using their enum spellings (`17=MeleeDamage`, `27=LeftAttackCondition`, `34=EnergyWeapons`, `36=Lockpick`, `49=Chameleon`) and formats negative or out-of-range codes (`-1`, `999`) as `"unknown"`; `%k` formats scancodes `257=Mouse2`, `258=Wheel`, `264=WheelUp`, `265=WheelDown`, `29=L-Ctrl`, `42=L-Shift`, `200=Up`: `PROBE|w6d5p2_02b_format_v_k_edges|v(17=[MeleeDamage]|27=[LeftAttackCondition]|34=[EnergyWeapons]|36=[Lockpick]|49=[Chameleon]|n1=[unknown]|999=[unknown])|k(257=[Mouse2]|258=[Wheel]|264=[WheelUp]|265=[WheelDown]|29=[L-Ctrl]|42=[L-Shift]|200=[Up])`.
+- [design] `%v` guards non-finite float inputs (`NaN`, `±Inf`) with `.is_finite()` before integer conversion so they format as `"unknown"` rather than saturating to `0` (`Aggression`).
+### Wave 6D-5 observation: `%c` ammo name components & faction rank titles
+
+- [observed: 2026-11-25, `GSDocMitchellHouse` (`0x00103DF9`), fresh New Game, Fallout: New Vegas 1.4.0.525 (`040020D0`) + xNVSE 6.4.9 + JIP LN NVSE 57.30 (`5730`) with the 10 official base masters, isolated clean-room staging copy, strictly read-only `PrintToConsole` probe `w6d5p4_format_c_component` (`tools/capture/nvse/catalogs/wave6d5_format_c_component.json`); zero DLL, PDB, or third-party source consulted] For `AMMO` (`0x00004241`), `%c` returns full name for `0`, `3`, and `-1` (`"10mm Round"`), short name for `1` (`"10mm"`), and abbreviation for `2` (`""`); for `FACT` (`0x00003130`), rank `0` returns `"Arefu Citizen"` and out-of-range rank `9` returns `""`; non-ammo/non-faction forms (`Stimpak`) return `""`: `PROBE|w6d5p4_format_c_component|a0=[10mm Round]|a1=[10mm]|a2=[]|a3=[10mm Round]|an=[10mm Round]|f0=[Arefu Citizen]|f9=[]|bad=[]`.
+
+### Wave 6D-5 observation: `%ps` / `%po` / `%pp` pronouns
+
+- [observed: 2026-11-25, `GSDocMitchellHouse` (`0x00103DF9`), fresh New Game, Fallout: New Vegas 1.4.0.525 (`040020D0`) + xNVSE 6.4.9 + JIP LN NVSE 57.30 (`5730`) with the 10 official base masters, isolated clean-room staging copy, strictly read-only `PrintToConsole` probe `w6d5p4_format_pronouns` (`tools/capture/nvse/catalogs/wave6d5_format_pronouns.json`); zero DLL, PDB, or third-party source consulted] `%ps`/`%po`/`%pp` format male NPCs as `he`/`him`/`his`, female NPCs as `she`/`her`/`her`, neuter non-NPC items (`Caps001`) as `it`/`it`/`its`, and null (`0`) as empty strings: `PROBE|w6d5p4_format_pronouns|m=[he/him/his]|f=[she/her/her]|n=[it/it/its]|z=[//]`.
+- [hypothesis] Placed `LVLN` leveled NPCs resolve through `traits_source` to their seeded `NPC_` for sex selection, `CREA`/`LVLC` creatures format as neuter `it`/`it`/`its`, cloned/templated `NPC_` base forms inherit their Traits template / `ACBS` female flag, and unknown non-zero FormIDs format as empty strings.
+
+### Wave 6D-5 observations: `%x`, `%a`, `%{ ... %}`, and argument mismatches
+
+- [observed: 2026-11-25, `GSDocMitchellHouse` (`0x00103DF9`), fresh New Game, Fallout: New Vegas 1.4.0.525 (`040020D0`) + xNVSE 6.4.9 with the 10 official base masters, isolated clean-room staging copy, strictly read-only `PrintToConsole` probe in `tools/capture/nvse/catalogs/wave6d5_promote_observed.json`; zero DLL, PDB, or third-party source consulted (JIP LN NVSE 57.30), `w6d5_03_format_x_a_cond_mismatch`] `%x`/`%x4`/`%x8`/`%x0` format `255` as `FF`/`00FF`/`000000FF`/`FF` and negative `-2` as 64-bit `FFFFFFFFFFFFFFFE`; `%a` 65 emits `A`; `%{ ... %}` handles true/false/nested/skipped blocks; unclosed `%{` with `0` or `1` still emits trailing text (`drop`/`keep`); extra values are ignored (`ex=[7]`); too-few args in `SetFormDescription` return `0` without applying: `PROBE|w6d5_03_format_x_a_cond_mismatch|x(x=[FF]|x4=[00FF]|x8=[000000FF]|x0=[FF]|neg=[FFFFFFFFFFFFFFFE]|neg8=[FFFFFFFFFFFFFFFE]|a65=[A])|cond(t=[yes]|f=[]|nf=[]|nt=[outin]|ns=[])|uncl(u0=[drop]|u1=[keep])|extra(ex=[7])|few(ok=1,v=[svBad])|descFew(ret=0,txt=[])`.

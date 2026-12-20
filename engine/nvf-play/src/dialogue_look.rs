@@ -24,6 +24,12 @@
 //!   allow the player to free look the rest of the time"]. With
 //!   [`LookSettings::recentre_on_choices`] on (`nvforever --dialogue-recentre`) the view
 //!   eases back onto the face over [`RECENTRE_SECONDS`] each time the choices appear.
+//! - **The close-up aims without the turning** [design, #6134]:
+//!   with [`LookSettings::enabled`] off (`--no-dialogue-look`) the actor does not turn
+//!   (the renderer reads the same setting) and, without the zoom, neither does the view;
+//!   while the zoom is wanted the view turns onto the face and follows it exactly as with
+//!   the setting on. Before, the zoom narrowed and locked the view wherever the player
+//!   happened to look, which could leave the speaker out of the picture.
 //! - **No roll.** Only the view's heading and pitch change here (`Player::heading`,
 //!   `Player::pitch`). The zoom is `crate::dialogue_zoom`'s (the field of view and, from
 //!   third person, the camera's place, dialogue-play.md §8.8); with it the turn aims a
@@ -76,7 +82,8 @@ pub const FACE_SHARE_OF_HEIGHT: f32 = 0.9;
 pub const FACE_ABOVE_REFERENCE: f32 = 112.0;
 
 /// Whether the two turn to each other in a conversation (`nvforever --no-dialogue-look`
-/// switches it off), and whether the view comes back onto the actor when the choices
+/// switches it off: the actor does not turn, and the view turns only for the close-up,
+/// [`view_locked`]), and whether the view comes back onto the actor when the choices
 /// appear (off unless `--dialogue-recentre`; owner decision 2026-10-10).
 #[derive(Resource, Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LookSettings {
@@ -92,11 +99,17 @@ impl Default for LookSettings {
 
 /// Whether the conversation's view is locked: whenever it is zoomed. The mouse and the
 /// right stick then move only the cursor, and the view follows the speaker's face (with
-/// the turning on) [owner decision 2026-11-13, #2254: "want it split so free look camera
+/// the turning on or off, since 2026-11-30) [owner decision 2026-11-13, #2254: "want it split so free look camera
 /// does not zoom and when zoom lock the camera"]. One rule for `crate::dialogue::sync_state`
 /// (the cursor), `crate::player::mouse_look`, the look test aid and [`face_speaker`].
 pub fn view_locked(zoom: &DialogueZoom) -> bool {
     zoom.wanted()
+}
+
+/// Whether the view turns to the conversation's actor at all: with the turning on, or
+/// while the close-up locks the view whatever the turning says (the module notes).
+pub fn view_turns(settings: &LookSettings, zoom: &DialogueZoom) -> bool {
+    settings.enabled || view_locked(zoom)
 }
 
 /// Where the face of the conversation's actor is drawn this frame (the reference, a
@@ -296,7 +309,7 @@ impl Plugin for DialogueLookPlugin {
                 key: "dialogue-look",
                 group: crate::pause::GROUP_MENUS,
                 label: "Turn to Each Other",
-                note: "On: at the start of a conversation the actor turns to the player and the view turns to the actor.",
+                note: "On: in a conversation the actor faces the player and the view turns to the actor. Off: no turning; the close-up still aims at the speaker.",
                 switches: "--no-dialogue-look",
                 get: |w| w.resource::<LookSettings>().enabled,
                 set: |w, on| w.resource_mut::<LookSettings>().enabled = on,
@@ -350,6 +363,7 @@ fn face_speaker(
     mut view: ResMut<ViewLook>,
     player: Option<ResMut<Player>>,
     zoom: Res<DialogueZoom>,
+    staged: Option<Res<crate::seamless::Staged>>,
 ) {
     let game = script.as_ref().and_then(|s| s.rt.as_ref()).map(|rt| &rt.game);
     let Some((game, conv)) = game.and_then(|g| g.dialogue.as_ref().map(|c| (g, c))) else {
@@ -363,7 +377,14 @@ fn face_speaker(
     };
     let Some(mut player) = player else { return };
     // The pause menu holds everything.
-    if !settings.enabled || paused.0 {
+    if paused.0 {
+        return;
+    }
+    // With the turning off the view still turns when the close-up takes the conversation:
+    // the zoom locks the view, which must then be on the speaker, not wherever the player
+    // happened to look (the module notes).
+    let locked = view_locked(&zoom);
+    if !view_turns(&settings, &zoom) {
         return;
     }
     // Through a talking activator the view turns to the activator, not to the actor
@@ -377,7 +398,10 @@ fn face_speaker(
     // The choices are on screen (not under a message box, which takes the keys first).
     let choosing = conv.line.is_none() && !conv.choices.is_empty() && !crate::dialogue::held(game);
     let volume = phys.world.actor_volume(actor.0).map(|v| (v.feet, v.height));
-    let reference = sim.world.peek(actor).map(|s| s.pos).or_else(|| sim.refs.get(actor).map(|p| p.pos));
+    // One standing in the place drawn ahead behind a seamless door has that place's position,
+    // not one of this place's: it is nowhere to be found here, and the view stays (#5771).
+    let elsewhere = staged.as_deref().is_some_and(|s| s.holds_actor(&sim.world, actor));
+    let reference = sim.world.peek(actor).map(|s| s.pos).or_else(|| sim.refs.get(actor).map(|p| p.pos)).filter(|_| !elsewhere);
     let found = match conv.through {
         Some(_) => reference.map(|p| (p, FaceFrom::Activator)),
         None => face_point(actor.0, face.0, volume, reference),
@@ -394,7 +418,6 @@ fn face_speaker(
     // With a zoom the face sits above the view's centre (`crate::dialogue_zoom`).
     let target = aim(player.eye(), point);
     let target = (target.0, target.1 - zoom.face_drop());
-    let locked = view_locked(&zoom);
     if !talk.opened {
         talk.opened = true;
         talk.ease = Some(Ease::new(now, OPEN_SECONDS));
@@ -613,6 +636,24 @@ mod tests {
         }
         app.update();
         assert_ne!(app.world().resource::<Player>().heading, 1.0, "subsequent real motion is accepted");
+    }
+
+    #[test]
+    fn the_close_up_aims_the_view_with_the_turning_off() {
+        let (on, off) = (LookSettings::default(), LookSettings { enabled: false, ..LookSettings::default() });
+        let (zoomed, unzoomed) = (DialogueZoom::for_test_conversation(), DialogueZoom::default());
+        // The turning on: the view turns, zoomed or not.
+        assert!(view_turns(&on, &zoomed) && view_turns(&on, &unzoomed));
+        // Off: the close-up still puts the view on the speaker; without it nothing turns.
+        assert!(view_turns(&off, &zoomed));
+        assert!(!view_turns(&off, &unzoomed));
+        // The setting's note says so, within the page's budget.
+        let mut app = App::new();
+        app.add_plugins(DialogueLookPlugin);
+        let settings = app.world().resource::<crate::settings::Settings>();
+        let note = settings.list()[settings.index("dialogue-look").unwrap()].note;
+        assert!(note.contains("close-up still aims at the speaker"), "{note}");
+        assert_eq!(crate::settings::note_over_budget(note), None);
     }
 
     #[test]

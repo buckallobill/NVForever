@@ -48,6 +48,13 @@ pub const LIMB_CONDITIONS: std::ops::RangeInclusive<u16> = 25..=31;
 /// one limb from the Pip-Boy (`Mods::limb`), that limb gets the whole amount.
 pub const PARTS_LIMB_SHARE: f64 = 1.0 / 6.0;
 
+/// Health a second that one point of a regeneration's magnitude gives back
+/// ([`regenerates`]: Rad Child's 2, 4, 6 and 8 at the stages of radiation sickness, Solar
+/// Powered's 1): the magnitude per real second, a little every frame [observed:
+/// obs284_rad_child_regen, obs284_stage250]. Applied where the effect ticks
+/// ([`Game::tick_change_at`]), so saves hold magnitudes.
+pub const REGENERATION_RATE: f64 = 1.0;
+
 /// The settings of potency and addiction, with the GECK wiki's defaults [documented:
 /// Ingestible Settings, Addiction Formula].
 pub const SETTINGS: [(&str, f64); 5] = [
@@ -65,7 +72,9 @@ pub enum ChangeKind {
     Modifier,
     /// No Recover, duration 0 (or an ability): restored or damaged once, at the start.
     Once,
-    /// No Recover, a duration: `amount` per second while it lasts.
+    /// No Recover, a duration: `amount` per second while it lasts. On a permanent effect
+    /// a regeneration ([`regenerates`]): `amount` × [`REGENERATION_RATE`] per second while
+    /// it is active.
     PerSecond,
 }
 
@@ -97,12 +106,18 @@ pub struct ValueChange {
 
 /// What a restore of `amount` to `code` with the limbs too ("parts") gives the limbs,
 /// besides `code` itself: a Limb Condition effect (`code` a limb, the Doctor's Bag) gives
-/// every other limb the same amount [hypothesis: "NVRestoreLimbs" names no actor value;
+/// every other limb the same amount when un-aimed [hypothesis: "NVRestoreLimbs" names no
+/// actor value; aid-items.md §3], or only the aimed limb at full condition (`amount.max(100.0)`)
+/// when aimed from the Pip-Boy's CND page [design: #3431, docs/spec-notes/crippled-limbs.md §1,
 /// aid-items.md §3]; a Value And Parts one (the Stimpak) gives each limb
 /// [`PARTS_LIMB_SHARE`] of it, or the limb it is aimed at the whole of it.
 pub fn parts_restore(code: u16, amount: f64, limb: Option<u16>) -> Vec<(u16, f64)> {
     if LIMB_CONDITIONS.contains(&code) {
-        return LIMB_CONDITIONS.filter(|&l| l != code).map(|l| (l, amount)).collect();
+        return match limb {
+            Some(l) if amount > 0.0 => vec![(l, amount.max(100.0))],
+            Some(_) => Vec::new(),
+            None => LIMB_CONDITIONS.filter(|&l| l != code).map(|l| (l, amount)).collect(),
+        };
     }
     match limb {
         Some(l) => vec![(l, amount)],
@@ -118,10 +133,30 @@ pub fn grows(code: u16) -> bool {
     matches!(code, RAD_LEVEL | DEHYDRATION | HUNGER | SLEEP_DEPRIVATION)
 }
 
+/// Whether a card writes a change of `code` with a minus: a detrimental effect lowers a
+/// value, but a value that grows ([`grows`]) moves the other way, so "Damage Rads" adds
+/// rads and "Restore Rads" takes them away [design: the card shows the way the value
+/// moves; player report R-8E5EREHW read "Rads -10" on a Nuka-Cola as rads taken away,
+/// #6599].
+pub fn written_minus(code: u16, detrimental: bool) -> bool {
+    detrimental != grows(code)
+}
+
 /// S.P.E.C.I.A.L. and skills: a negative temporary modifier does not take them below 0
 /// [documented: GECK wiki ActorValue].
 fn floored(code: u16) -> bool {
     (5..=11).contains(&code) || (32..=45).contains(&code)
+}
+
+/// Whether a base effect that restores `code` acts over and over while a permanent effect
+/// (an ability, a stage of radiation sickness) is active: a Value Modifier on Health with
+/// No Duration, without Recover, neither Hostile nor Detrimental [hypothesis; aid-items.md
+/// §3]. In the masters that is one base effect, `Regen`, whose users' own descriptions
+/// say health comes back over time [observed: FalloutNV.esm and the add-ons]. The plain "Restore Health"
+/// (no such flag) and the 10,000 damage of the fatal stages stay at once.
+pub fn regenerates(m: &MagicEffectDef, code: u16) -> bool {
+    const UNWANTED: u32 = MagicEffectDef::RECOVER | MagicEffectDef::HOSTILE | MagicEffectDef::DETRIMENTAL;
+    m.archetype == ARCHETYPE_VALUE_MODIFIER && code == crate::actor_values::HEALTH && m.has(MagicEffectDef::NO_DURATION) && !m.has(UNWANTED)
 }
 
 /// The value change of one effect item, or `None` when its base effect changes no actor
@@ -153,6 +188,8 @@ pub fn value_change(m: &MagicEffectDef, e: &EffectItem, potency: f64, permanent:
     let amount = sign * if harmful { magnitude } else { (magnitude * potency + 1e-9).floor() };
     let kind = if m.has(MagicEffectDef::RECOVER) && m.archetype != ARCHETYPE_LIMB_CONDITION {
         ChangeKind::Modifier
+    } else if permanent && regenerates(m, code) {
+        ChangeKind::PerSecond
     } else if e.duration == 0 || permanent {
         ChangeKind::Once
     } else {
@@ -191,8 +228,9 @@ pub fn addiction_chance(def: &IngestibleDef, usage: Option<f64>, threshold: f64)
     }
 }
 
-/// ETYP "Chems" [documented: xEdit EquipType; GECK wiki Equip Type].
+/// ETYP "Chems" and "Stimpak" [documented: xEdit EquipType; GECK wiki Equip Type].
 pub const EQUIP_CHEMS: i64 = 10;
+pub const EQUIP_STIMPAK: i64 = 11;
 
 /// What changes an ingestible's effects for one use (aid-items.md §4, §10).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -209,13 +247,14 @@ pub struct Mods {
     pub health: f64,
     /// Applied by a hit (a weapon's, a creature's or a blast's effect,
     /// [`Game::apply_hit_effect`]): the target's resistances cut the harmful magnitudes,
-    /// and the same item's active effect is refreshed rather than lengthened
-    /// (docs/spec-notes/hit-effects.md §2, §3).
+    /// and the same item's active effect is refreshed rather than lengthened, a Script
+    /// effect left to run out (docs/spec-notes/hit-effects.md §2, §3).
     pub hit: bool,
     /// A worn enchantment: the equipped item it comes from (`crate::abilities`).
     pub worn: Option<FormId>,
     /// Used on one limb (its condition code, 25-30) from the Pip-Boy's CND page: a Value
-    /// And Parts restore gives that limb the whole amount ([`PARTS_LIMB_SHARE`]).
+    /// And Parts restore (Stimpak) gives that limb the whole amount ([`PARTS_LIMB_SHARE`]),
+    /// and an instant Limb Condition restore (Doctor's Bag in Hardcore) heals that limb alone.
     pub limb: Option<u16>,
     /// Only this effect of the item (an area effect reaching an actor around the target,
     /// `crate::area_effects`).
@@ -256,7 +295,9 @@ impl Mods {
         if c.code == crate::actor_values::HEALTH && c.amount > 0.0 {
             c.amount *= self.health;
         }
-        if c.parts && !LIMB_CONDITIONS.contains(&c.code) {
+        // Value And Parts (Stimpak) and instant Limb Condition (Hardcore Doctor's Bag) accept
+        // a single targeted limb; duration Limb Condition (Hydra) restores all limbs over time.
+        if c.parts && (!LIMB_CONDITIONS.contains(&c.code) || c.kind == ChangeKind::Once) {
             c.limb = self.limb;
         }
         c
@@ -309,32 +350,44 @@ impl Game<'_> {
     /// order the effects name them: only the effects whose conditions pass now (the perk
     /// checks of skill magazines, Stimpaks and Blood Packs, Hardcore), with the potency
     /// [`Game::ingest`] would use; an effect over time counted whole (its amount a second
-    /// times its seconds); effects on the same value added up. Nothing changes.
+    /// times its seconds); effects on the same value added up. Each amount is signed the
+    /// way the value moves: a value that grows ([`grows`]: rads, Hardcore's needs) is
+    /// positive for a "Damage" effect, which raises it, and negative for a "Restore"
+    /// (#6599). The rads an item gives carry the perks' Modify Radiation Consumed, as
+    /// [`Game::ingest`] applies it. Nothing changes.
     /// For the item's EFFECTS figure (docs/spec-notes/aid-items.md §14) [hypothesis: the
     /// original's Stimpak shows "HP +40", 30 at a Medicine potency near 1.33, owner's
     /// screenshot; one line per value, owner's playtest list 7 item 5].
     pub fn aid_preview(&mut self, actor: FormId, item: FormId) -> Vec<(u16, f64)> {
         let data = self.data;
-        let Some(items) = data.effect_items.get(&item) else { return Vec::new() };
-        let def = data.ingestibles.get(&item).cloned().unwrap_or_default();
+        let base = self.unclone(item);
+        let Some(items) = data.effect_items.get(&base) else { return Vec::new() };
+        let def = self.ingestible_def(item).unwrap_or_default();
         let medicine = fa::actor_value_capped(self, actor, 37);
         let survival = fa::actor_value_capped(self, actor, 44);
         let potency = potency(def.flags, medicine, survival, |n| self.aid_setting(n));
-        let duration = if def.equip_type == EQUIP_CHEMS { self.entry_point(actor, crate::perks::MODIFY_POSITIVE_CHEM_DURATION, 1.0).0 } else { 1.0 };
+        let duration = if matches!(def.equip_type, EQUIP_CHEMS | EQUIP_STIMPAK) {
+            self.entry_point(actor, crate::perks::MODIFY_POSITIVE_CHEM_DURATION, 1.0).0
+        } else {
+            1.0
+        };
+        let rads = self.entry_point(actor, crate::perks::MODIFY_RADIATION_CONSUMED, 1.0).0;
         let health = self.entry_point(actor, crate::perks::MODIFY_RECOVERED_HEALTH, 1.0).0;
-        let mods = Mods { potency, duration, health, ..Mods::default() };
+        let mods = Mods { potency, duration, rads, health, ..Mods::default() };
         let mut out: Vec<(u16, f64)> = Vec::new();
         for (index, e) in items.iter().enumerate() {
-            let label = format!("{} effect {index} (preview)", data.name(item));
+            let label = format!("{} effect {index} (preview)", data.name(base));
             if !self.conditions_pass(&e.conditions, Some(actor), Some(actor), &label) {
                 continue;
             }
-            let m = data.magic_effects.get(&e.effect);
-            let Some(c) = m.and_then(|m| value_change(m, e, potency, false)).map(|c| mods.on_change(c)) else { continue };
+            let m = self.magic_effect_def(e.effect);
+            let Some(c) = m.as_ref().and_then(|m| value_change(m, e, potency, false)).map(|c| mods.on_change(c)) else { continue };
             let amount = match c.kind {
-                ChangeKind::PerSecond => c.amount * mods.seconds(m, e),
+                ChangeKind::PerSecond => c.amount * mods.seconds(m.as_ref(), e),
                 ChangeKind::Once | ChangeKind::Modifier => c.amount,
             };
+            // `Game::change_value` takes a growing value's amount the other way round.
+            let amount = if grows(c.code) { -amount } else { amount };
             match out.iter_mut().find(|(code, _)| *code == c.code) {
                 Some(line) => line.1 += amount,
                 None => out.push((c.code, amount)),
@@ -350,13 +403,14 @@ impl Game<'_> {
     /// its layout is not captured].
     pub fn aid_preview_names(&mut self, actor: FormId, item: FormId) -> Vec<FormId> {
         let data = self.data;
-        let Some(items) = data.effect_items.get(&item) else { return Vec::new() };
+        let base = self.unclone(item);
+        let Some(items) = data.effect_items.get(&base) else { return Vec::new() };
         let mut out: Vec<FormId> = Vec::new();
         for (index, e) in items.iter().enumerate() {
-            if out.contains(&e.effect) || !data.magic_effects.get(&e.effect).is_some_and(|m| m.shows_name()) {
+            if out.contains(&e.effect) || !self.magic_effect_def(e.effect).is_some_and(|m| m.shows_name()) {
                 continue;
             }
-            let label = format!("{} effect {index} (preview)", data.name(item));
+            let label = format!("{} effect {index} (preview)", data.name(base));
             if self.conditions_pass(&e.conditions, Some(actor), Some(actor), &label) {
                 out.push(e.effect);
             }
@@ -377,11 +431,7 @@ impl Game<'_> {
     pub fn ingest_on(&mut self, actor: FormId, item: FormId, limb: Option<u16>) -> Ingested {
         // [documented: SetOnUseAidItemEventHandler] this = the actor, the item.
         self.jip_event("useaiditem", Some(actor), vec![fnv_script::vm::XVal::Ref(item.0)]);
-        let mut def = self.data.ingestibles.get(&item).cloned().unwrap_or_default();
-        // LU's SetIngestibleFlag (`nvse_lu2`).
-        if let Some(f) = crate::nvse::record_value(self, item, "ENIT", "flags").and_then(|v| v.num().ok()) {
-            def.flags = f as u8;
-        }
+        let def = self.ingestible_def(item).unwrap_or_default();
         let medicine = fa::actor_value_capped(self, actor, 37);
         let survival = fa::actor_value_capped(self, actor, 44);
         let potency = potency(def.flags, medicine, survival, |n| self.aid_setting(n));
@@ -391,9 +441,19 @@ impl Game<'_> {
             perks.extend(by.iter().map(|a| (a.perk, point)));
             v
         };
-        // Chemist and the like lengthen chems only [hypothesis: the perk's "any chems you
-        // take"; the GECK wiki's entry point says "any ingestible"].
-        let duration = if def.equip_type == EQUIP_CHEMS { perk(self, crate::perks::MODIFY_POSITIVE_CHEM_DURATION, 1.0) } else { 1.0 };
+        // Chemist and the like lengthen positive durations on chems and stimpaks
+        // (including Hardcore Stimpak heal-over-time; non-Hardcore instant stimpaks have
+        // duration 0 and stay unchanged) [documented: GECK wiki Entry Point,
+        // "Modify Positive Chem Duration"; observed 2026-11-25: probe
+        // w6d7p2_14_chemist_durations_fixed in
+        // tools/capture/nvse/catalogs/wave6d7_chemist_stimpak.json confirms
+        // Chems (ETYP 10) and Hardcore Stimpak (ETYP 11) double while Food/Alcohol
+        // stay unchanged].
+        let duration = if matches!(def.equip_type, EQUIP_CHEMS | EQUIP_STIMPAK) {
+            perk(self, crate::perks::MODIFY_POSITIVE_CHEM_DURATION, 1.0)
+        } else {
+            1.0
+        };
         let rads = perk(self, crate::perks::MODIFY_RADIATION_CONSUMED, 1.0);
         let health = perk(self, crate::perks::MODIFY_RECOVERED_HEALTH, 1.0);
         let mods = Mods { potency, duration, rads, health, limb, ..Mods::default() };
@@ -406,9 +466,17 @@ impl Game<'_> {
                 self.count_stat(code, n);
             }
             self.challenge_used(item);
+            // An instant drink takes effect even in MenuMode, where the needs tick is
+            // held. Bring the dehydration stage along with that change without advancing
+            // the needs clock or ticking other effects (#5305).
+            if self.in_menu() && self.hardcore() && applied.iter().any(|a| !a.extended && a.change.is_some_and(|c| {
+                c.code == DEHYDRATION && c.kind == ChangeKind::Once && c.amount > 0.0
+            })) {
+                self.update_need_stage(DEHYDRATION);
+            }
         }
         let effects = applied.iter().filter(|a| !a.extended).map(|a| a.id).collect();
-        let has_monitor = self.data.effect_items.get(&item).is_some_and(|l| l.iter().any(|e| e.effect == USAGE_MONITOR));
+        let has_monitor = self.data.effect_items.get(&self.unclone(item)).is_some_and(|l| l.iter().any(|e| e.effect == USAGE_MONITOR));
         let usage = has_monitor.then(|| self.spell_usage(actor, item));
         let threshold = self.aid_setting("fAddictionUsageMonitorThreshold");
         let mut chance = addiction_chance(&def, usage, threshold);
@@ -465,7 +533,7 @@ impl Game<'_> {
     /// The addictions (spells of type Addiction) an actor has.
     pub fn addictions(&self, actor: FormId) -> Vec<FormId> {
         let Some(e) = self.extra.get(&actor) else { return Vec::new() };
-        e.spells.iter().copied().filter(|s| self.data.spell_types.get(s) == Some(&SPELL_ADDICTION)).collect()
+        e.spells.iter().copied().filter(|&s| self.spell_type(s) == Some(SPELL_ADDICTION)).collect()
     }
 
     /// Whether an addiction is sated: an effect (not the usage monitor) of an ingestible
@@ -476,7 +544,7 @@ impl Game<'_> {
         self.effects.iter().any(|e| {
             e.target == actor
                 && e.effect != USAGE_MONITOR
-                && self.data.ingestibles.get(&e.source).is_some_and(|d| d.withdrawal == Some(spell))
+                && self.ingestible_def(e.source).is_some_and(|d| d.withdrawal == Some(spell))
         })
     }
 
@@ -506,14 +574,18 @@ impl Game<'_> {
             // Health damage can kill (a burn, a poison; hit-effects.md §4).
             self.effect_health_damage(actor, -amount, caster);
         } else if grows(code) {
-            let now = fa::actor_value(self, actor, code).unwrap_or(0.0);
-            let to = (now - amount).max(0.0);
-            let _ = fa::shift_base(self, actor, code, to - now);
+            let _ = fa::shift_growing_or_base(self, actor, code, -amount);
         } else if amount >= 0.0 {
-            fa::restore(self, actor, code, amount);
-            if parts {
+            if parts && LIMB_CONDITIONS.contains(&code) && limb.is_some() {
                 for (l, a) in parts_restore(code, amount, limb) {
                     fa::restore(self, actor, l, a);
+                }
+            } else {
+                fa::restore(self, actor, code, amount);
+                if parts {
+                    for (l, a) in parts_restore(code, amount, limb) {
+                        fa::restore(self, actor, l, a);
+                    }
                 }
             }
         } else {
@@ -538,29 +610,38 @@ impl Game<'_> {
 
     /// Put a modifier in its pool; a negative one on S.P.E.C.I.A.L. or a skill is cut so
     /// the value stays at 0 or more [documented: GECK wiki ActorValue].
-    fn hold_modifier(&mut self, target: FormId, c: &mut ValueChange) {
+    pub(crate) fn hold_modifier(&mut self, target: FormId, c: &mut ValueChange, id: Option<u32>) {
         let mut amount = c.amount;
         if amount < 0.0 && floored(c.code) {
             let now = fa::actor_value(self, target, c.code).unwrap_or(0.0).max(0.0);
             amount = amount.max(-now);
         }
-        if c.permanent_pool {
-            let _ = fa::add_modifier(self, target, c.code, amount);
-        } else {
-            fa::add_temporary(self, target, c.code, amount);
-        }
         c.applied = amount;
+        fa::change_effect_modifier(self, target, *c, amount, |g| {
+            if let Some(id) = id {
+                g.set_change(id, *c);
+            }
+        });
     }
 
-    fn release_modifier(&mut self, target: FormId, c: &mut ValueChange) {
-        if c.applied != 0.0 {
-            if c.permanent_pool {
-                let _ = fa::add_modifier(self, target, c.code, -c.applied);
-            } else {
-                fa::add_temporary(self, target, c.code, -c.applied);
-            }
+    fn release_modifier(&mut self, id: u32, target: FormId, mut c: ValueChange) {
+        let applied = std::mem::take(&mut c.applied);
+        if applied == 0.0 {
+            self.set_change(id, c);
+        } else {
+            fa::change_effect_modifier(self, target, c, -applied, |g| {
+                g.set_change(id, c);
+                // #4345: only a timed, self-applied ingestible, not an ability, worn
+                // enchantment or suspended withdrawal (aid-items.md §3 [hypothesis]).
+                if c.code == crate::actor_values::HEALTH && applied > 0.0 && !c.permanent_pool
+                    && !g.is_dead(target) && g.knockout(target).is_none()
+                    && g.effects.iter().any(|e| e.id == id && !e.permanent && e.duration > 0.0
+                        && e.caster == Some(target) && g.data.sig(g.unclone(e.source)) == Some(*b"ALCH"))
+                {
+                    fa::keep_health_on_release(g, target, applied);
+                }
+            });
         }
-        c.applied = 0.0;
     }
 
     /// An effect started: its value change takes hold.
@@ -574,12 +655,13 @@ impl Game<'_> {
             ChangeKind::Modifier => {
                 // A player's ability without conditions changes the permanent pool
                 // [documented: GECK wiki ActorValue, the Life Giver example].
-                let unconditional = self.data.effect_items.get(&source).and_then(|l| l.get(index)).is_none_or(|e| e.conditions.is_empty());
-                let ability = permanent && self.data.spell_types.get(&source) == Some(&4);
+                let unconditional = self.data.effect_items.get(&self.unclone(source)).and_then(|l| l.get(index)).is_none_or(|e| e.conditions.is_empty());
+                let ability = permanent && self.spell_type(source) == Some(4);
                 c.permanent_pool = ability && target == FormId::PLAYER_REF && unconditional;
-                c.suspended = self.data.spell_types.get(&source) == Some(&SPELL_ADDICTION) && self.sated(target, source);
+                c.suspended = self.spell_type(source) == Some(SPELL_ADDICTION) && self.sated(target, source);
                 if !c.suspended {
-                    self.hold_modifier(target, &mut c);
+                    self.hold_modifier(target, &mut c, Some(id));
+                    return;
                 }
             }
             ChangeKind::Once => {
@@ -594,15 +676,17 @@ impl Game<'_> {
 
     /// An effect is about to end: a modifier leaves its pool.
     pub(crate) fn end_change(&mut self, id: u32) {
-        let Some((target, mut c)) = self.change_of(id) else { return };
+        let Some((target, c)) = self.change_of(id) else { return };
         if c.kind == ChangeKind::Modifier {
-            self.release_modifier(target, &mut c);
-            self.set_change(id, c);
+            self.release_modifier(id, target, c);
         }
     }
 
     /// One frame of an effect that changes a value by the second: the share of the
-    /// seconds from `before` to its elapsed time that lie inside its duration.
+    /// seconds from `before` to its elapsed time that lie inside its duration. A permanent
+    /// one (a regeneration, [`regenerates`]) has no duration: all the seconds count, at
+    /// [`REGENERATION_RATE`], on a living actor that is hurt [hypothesis: the dead do not
+    /// regenerate].
     /// `hint` is the effect's position, if known (checked by id): one lookup serves the
     /// whole tick (#1389); the change is written back by id again, as changing the value
     /// can run scripts that move the effect.
@@ -613,15 +697,30 @@ impl Game<'_> {
         if c.kind != ChangeKind::PerSecond {
             return;
         }
-        let seconds = e.elapsed.min(e.duration) - before.min(e.duration);
+        let (target, caster, permanent) = (e.target, e.caster, e.permanent);
+        let seconds = if permanent { (e.elapsed - before) * REGENERATION_RATE } else { e.elapsed.min(e.duration) - before.min(e.duration) };
         if seconds <= 0.0 {
             return;
         }
-        let (target, caster) = (e.target, e.caster);
+        if permanent && (self.is_dead(target) || fa::damage(self, target, c.code) <= 0.0) {
+            return;
+        }
         let amount = c.amount * seconds;
         self.change_value(target, c.code, amount, c.parts, c.limb, caster);
         c.applied += amount;
         self.set_change_at(id, Some(i), c);
+    }
+
+    /// After a load: a regeneration saved as one restoration at the start (before #3471)
+    /// goes on by the second, rather than waiting for its stage to be entered again.
+    pub(crate) fn renew_regenerations(&mut self) {
+        for i in 0..self.effects.len() {
+            let e = &self.effects[i];
+            let Some(c) = e.change.filter(|c| e.permanent && c.kind == ChangeKind::Once) else { continue };
+            if self.magic_effect_def(e.effect).is_some_and(|m| regenerates(&m, c.code)) {
+                self.effects[i].change = Some(ValueChange { kind: ChangeKind::PerSecond, applied: 0.0, ..c });
+            }
+        }
     }
 
     /// Addictions are held back while their chem is active, and come back when it ends.
@@ -632,7 +731,7 @@ impl Game<'_> {
             .effects
             .iter()
             .filter(|e| e.permanent && !e.inactive && e.change.is_some_and(|c| c.kind == ChangeKind::Modifier))
-            .filter(|e| self.data.spell_types.get(&e.source) == Some(&SPELL_ADDICTION))
+            .filter(|e| self.spell_type(e.source) == Some(SPELL_ADDICTION))
             .map(|e| (e.id, e.target, e.source))
             .collect();
         for (id, target, spell) in ids {
@@ -641,13 +740,12 @@ impl Game<'_> {
             if sated == c.suspended {
                 continue;
             }
-            if sated {
-                self.release_modifier(target, &mut c);
-            } else {
-                self.hold_modifier(target, &mut c);
-            }
             c.suspended = sated;
-            self.set_change(id, c);
+            if sated {
+                self.release_modifier(id, target, c);
+            } else {
+                self.hold_modifier(target, &mut c, Some(id));
+            }
         }
     }
 
@@ -658,8 +756,9 @@ impl Game<'_> {
     pub(crate) fn effect_archetype_start(&mut self, id: u32) {
         let Some(e) = self.effects.iter().find(|e| e.id == id) else { return };
         let (target, effect) = (e.target, e.effect);
-        let archetype = self.data.magic_effects.get(&effect).map(|m| m.archetype);
-        if let Some(a) = archetype.filter(|_| self.data.magic_effects.get(&effect).is_some_and(crate::magic_archetypes::acts_on_start)) {
+        let mgef = self.magic_effect_def(effect);
+        let archetype = mgef.as_ref().map(|m| m.archetype);
+        if let Some(a) = archetype.filter(|_| mgef.as_ref().is_some_and(crate::magic_archetypes::acts_on_start)) {
             self.archetype_start(id, a);
         }
         if archetype == Some(ARCHETYPE_CURE_ADDICTION) {
@@ -667,6 +766,7 @@ impl Game<'_> {
                 if let Some(x) = self.extra.get_mut(&target) {
                     x.spells.retain(|&s| s != spell);
                 }
+                self.note_removed_base_spell(target, spell);
                 self.dispel(target, None, |e| e.source == spell);
                 self.emit(EventKind::AddictionCured { actor: target, spell });
             }
@@ -715,6 +815,24 @@ mod tests {
         assert_eq!(value_change(&mgef(0, 0, Some(16)), &item(1, 0, Some(20)), 1.0, false).unwrap().code, 20);
     }
 
+    /// #3471: only a permanent "Regeneration" effect (Health, No Duration, no Recover,
+    /// harmless) goes by the second; the rest of a permanent effect's restorations and
+    /// damage stay at once, and so does the same base effect cast once.
+    #[test]
+    fn only_a_permanent_regeneration_goes_by_the_second() {
+        let n = MagicEffectDef::NO_DURATION;
+        let kind = |flags: u32, av: u16, permanent: bool| value_change(&mgef(0, flags, Some(av)), &item(6, 0, Some(av)), 1.0, permanent).unwrap().kind;
+        assert_eq!(kind(n, 16, true), ChangeKind::PerSecond);
+        assert_eq!(kind(n, 16, false), ChangeKind::Once);
+        // "Restore Health" (GhoulRadHeal), the fatal stages' damage, a drain, another value.
+        assert_eq!(kind(0, 16, true), ChangeKind::Once);
+        assert_eq!(kind(H | D, 16, true), ChangeKind::Once);
+        assert_eq!(kind(n | D, 16, true), ChangeKind::Once);
+        assert_eq!(kind(n | H, 16, true), ChangeKind::Once);
+        assert_eq!(kind(n, 15, true), ChangeKind::Once);
+        assert_eq!(kind(n | R, 16, true), ChangeKind::Modifier);
+    }
+
     #[test]
     fn a_stimpak_spreads_a_share_over_the_limbs_unless_aimed() {
         // On the whole body: each limb a share of the amount.
@@ -723,14 +841,20 @@ mod tests {
         assert!(spread.iter().all(|&(_, a)| (a - 39.0 * PARTS_LIMB_SHARE).abs() < 1e-9));
         // Aimed at the left arm (27): that limb alone, the whole amount.
         assert_eq!(parts_restore(16, 39.0, Some(27)), vec![(27, 39.0)]);
-        // Limb Condition (the Doctor's Bag): every other limb the whole amount, aimed or not.
-        let bag = parts_restore(25, 46.8, Some(27));
+        // Limb Condition (the Doctor's Bag): every other limb the whole amount when un-aimed;
+        // aimed at one limb, only that limb at full condition (#3431).
+        let bag = parts_restore(25, 46.0, None);
         assert_eq!(bag.len(), 6);
-        assert!(bag.iter().all(|&(l, a)| l != 25 && a == 46.8));
-        // The aim reaches only Value And Parts changes.
+        assert!(bag.iter().all(|&(l, a)| l != 25 && a == 46.0));
+        assert_eq!(parts_restore(25, 46.0, Some(27)), vec![(27, 100.0)]);
+        assert_eq!(parts_restore(25, 108.0, Some(27)), vec![(27, 108.0)]);
+        // Value And Parts (Stimpak) and instant Limb Condition (Doctor's Bag) take an aimed
+        // limb; duration Limb Condition (Hydra) restores all limbs over time.
         let m = Mods { limb: Some(27), ..Mods::default() };
         let stim = value_change(&mgef(34, 0, Some(16)), &item(30, 0, Some(16)), 1.0, false).unwrap();
         assert_eq!(m.on_change(stim).limb, Some(27));
+        let drbag = value_change(&mgef(35, 0, None), &item(36, 0, None), 1.3, false).unwrap();
+        assert_eq!(m.on_change(drbag).limb, Some(27));
         let hydra = value_change(&mgef(35, 0, None), &item(10, 60, None), 1.0, false).unwrap();
         assert_eq!(m.on_change(hydra).limb, None);
     }

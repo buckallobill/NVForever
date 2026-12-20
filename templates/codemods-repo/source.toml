@@ -1,0 +1,4 @@
+# Optional display metadata, with owner/repo defaults when a key is omitted.
+# source_id = "my-community"
+# name = "My Community's Code Mods"
+# homepage = "https://example.org/codemods"

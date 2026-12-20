@@ -2,7 +2,8 @@
 //! code sees (an access violation in a driver or in the game, a fault while shutting down)
 //! leaves `<home>\logs\crash-<UTC time>-<pid>.dmp`, a small Windows minidump (thread stacks
 //! and the module list, no heap: `MiniDumpNormal`, usually well under 1 MB), beside the run
-//! log, which gets a line naming it. Written whether or not the player sends reports (it
+//! log, which gets a line naming it and the module the code was in, with the offset (a crash
+//! inside a known overlay, such as RTSS's hook, gets a second line saying so: #4958). Written whether or not the player sends reports (it
 //! helps players who send files by hand); sent only with reports on (reports/upload.rs).
 //!
 //! An unhandled-exception filter (`SetUnhandledExceptionFilter`): it runs only for an
@@ -25,6 +26,12 @@ use std::sync::OnceLock;
 
 /// Where this run's dump goes, decided at the start (nothing is worked out mid-crash).
 static DUMP_PATH: OnceLock<PathBuf> = OnceLock::new();
+
+/// Where this run's dump goes (set by [`install`]); a stall's dump goes there too
+/// (stall_watch.rs).
+pub fn dump_path() -> Option<PathBuf> {
+    DUMP_PATH.get().cloned()
+}
 
 /// Dumps kept in the logs folder, the newest ones [our choice: they are larger than reports].
 pub const KEEP_DUMPS: usize = 5;
@@ -58,6 +65,9 @@ mod win {
     use windows_sys::Win32::System::Diagnostics::Debug::{
         MiniDumpNormal, MiniDumpWriteDump, SetUnhandledExceptionFilter, EXCEPTION_POINTERS, MINIDUMP_EXCEPTION_INFORMATION,
     };
+    use windows_sys::Win32::System::LibraryLoader::{
+        GetModuleFileNameW, GetModuleHandleExW, GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+    };
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetCurrentProcessId, GetCurrentThreadId};
 
     /// Let the exception go on to Windows' own handling (the process ends).
@@ -73,11 +83,11 @@ mod win {
     unsafe extern "system" fn filter(info: *const EXCEPTION_POINTERS) -> i32 {
         let Some(path) = DUMP_PATH.get() else { return EXCEPTION_CONTINUE_SEARCH };
         // SAFETY: Windows passes a valid EXCEPTION_POINTERS; both pointers are checked.
-        let code: u32 = if info.is_null() || unsafe { (*info).ExceptionRecord.is_null() } {
-            0
+        let (code, address): (u32, usize) = if info.is_null() || unsafe { (*info).ExceptionRecord.is_null() } {
+            (0, 0)
         } else {
-            let c = unsafe { (*(*info).ExceptionRecord).ExceptionCode };
-            c as u32
+            let r = unsafe { &*(*info).ExceptionRecord };
+            (r.ExceptionCode as u32, r.ExceptionAddress as usize)
         };
         // A stack overflow: no stack left to write a file with (module notes).
         if code == EXCEPTION_STACK_OVERFLOW {
@@ -90,7 +100,114 @@ mod win {
                 MiniDumpWriteDump(GetCurrentProcess(), GetCurrentProcessId(), file.as_raw_handle(), MiniDumpNormal, &ex, std::ptr::null(), std::ptr::null()) != 0
             }
         });
-        crate::crash::native_crash_line(code, written.then_some(path.as_path()));
+        let mut name = [0u16; 260];
+        let module = module_at(address, &mut name);
+        let module_name = module.map(|(_, len)| String::from_utf16_lossy(&name[..len]));
+        // The file name only: a module's folder can be the player's (crash.rs, Privacy).
+        let at = module.zip(module_name.as_deref()).map(|((base, _), m)| crate::crash::FaultAt {
+            address,
+            module: m.rsplit(['\\', '/']).next().unwrap_or(m),
+            offset: address.wrapping_sub(base),
+        });
+        // The crashing thread's frames, from the fault outwards (#6058).
+        let (ours, modules) = frames(info);
+        let thread = crate::crash::ThreadFrames { ours, modules: &modules };
+        crate::crash::native_crash_line(code, written.then_some(path.as_path()), at.as_ref(), Some(&thread));
         EXCEPTION_CONTINUE_SEARCH
+    }
+
+    /// Frames unwound at most [design: a deep stack names its modules well before this].
+    const MAX_FRAMES: usize = 64;
+
+    /// The crashing thread's stack, unwound from the exception's context with the modules'
+    /// own unwind tables (`RtlLookupFunctionEntry`, `RtlVirtualUnwind`; a function without
+    /// an entry is a leaf, whose return address is at the stack pointer) [documented:
+    /// Microsoft's x64 exception handling: "Unwind procedure"]: whether a frame was in this
+    /// program, and the file names of the modules met, each once. The return addresses are
+    /// read with `ReadProcessMemory`, so a broken stack ends the walk instead of faulting
+    /// again; code outside every module (made at run time) is skipped. x86_64 only.
+    #[cfg(target_arch = "x86_64")]
+    fn frames(info: *const EXCEPTION_POINTERS) -> (bool, Vec<String>) {
+        use windows_sys::Win32::System::Diagnostics::Debug::{ReadProcessMemory, RtlLookupFunctionEntry, RtlVirtualUnwind, CONTEXT, UNW_FLAG_NHANDLER};
+        // SAFETY: Windows passes a valid EXCEPTION_POINTERS; the pointers are checked.
+        if info.is_null() || unsafe { (*info).ContextRecord.is_null() } {
+            return (false, Vec::new());
+        }
+        let mut ctx: CONTEXT = unsafe { *(*info).ContextRecord };
+        let mut name = [0u16; 260];
+        let own = own_base();
+        let (mut ours, mut modules) = (false, Vec::<String>::new());
+        for _ in 0..MAX_FRAMES {
+            let pc = ctx.Rip;
+            if pc == 0 {
+                break;
+            }
+            if let Some((base, len)) = module_at(pc as usize, &mut name) {
+                ours |= Some(base) == own;
+                let path = String::from_utf16_lossy(&name[..len]);
+                let file = path.rsplit(['\\', '/']).next().unwrap_or(&path).to_string();
+                if !modules.iter().any(|m| m.eq_ignore_ascii_case(&file)) {
+                    modules.push(file);
+                }
+            }
+            let mut image_base = 0u64;
+            // SAFETY: a lookup in the loaded modules' tables; `image_base` is written.
+            let entry = unsafe { RtlLookupFunctionEntry(pc, &mut image_base, std::ptr::null_mut()) };
+            let sp = ctx.Rsp;
+            if entry.is_null() {
+                // A leaf: the return address is at the stack pointer.
+                let mut ret = 0u64;
+                let mut read = 0usize;
+                // SAFETY: reads 8 bytes of this process into `ret`; fails cleanly if unmapped.
+                let ok = unsafe { ReadProcessMemory(GetCurrentProcess(), sp as *const _, (&mut ret as *mut u64).cast(), 8, &mut read) } != 0;
+                if !ok || read != 8 {
+                    break;
+                }
+                ctx.Rip = ret;
+                ctx.Rsp = sp + 8;
+            } else {
+                let mut handler = std::ptr::null_mut();
+                let mut frame = 0u64;
+                // SAFETY: `entry` came from the lookup for `pc` in `image_base`; `ctx` is ours.
+                unsafe { RtlVirtualUnwind(UNW_FLAG_NHANDLER, image_base, pc, entry, &mut ctx, &mut handler, &mut frame, std::ptr::null_mut()) };
+            }
+            // No progress: a broken stack.
+            if ctx.Rsp <= sp {
+                break;
+            }
+        }
+        (ours, modules)
+    }
+
+    #[cfg(not(target_arch = "x86_64"))]
+    fn frames(_info: *const EXCEPTION_POINTERS) -> (bool, Vec<String>) {
+        (false, Vec::new())
+    }
+
+    /// This program's own module base.
+    fn own_base() -> Option<usize> {
+        use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+        // SAFETY: a null name asks for the program's own module; no reference is taken.
+        let h = unsafe { GetModuleHandleW(std::ptr::null()) };
+        (!h.is_null()).then_some(h as usize)
+    }
+
+    /// The module whose code holds `address`: its base and its path's length in `name`
+    /// (#4958). A loader lookup that takes no reference and no lock of ours; None for code
+    /// outside every module (made at run time) or an address of 0.
+    fn module_at(address: usize, name: &mut [u16; 260]) -> Option<(usize, usize)> {
+        if address == 0 {
+            return None;
+        }
+        let mut module = std::ptr::null_mut();
+        let flags = GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT;
+        // SAFETY: with FROM_ADDRESS the "name" is an address the call only compares against
+        // the loaded modules' ranges; `module` is written on success.
+        if unsafe { GetModuleHandleExW(flags, address as *const u16, &mut module) } == 0 {
+            return None;
+        }
+        // SAFETY: `name` holds 260 UTF-16 units, the size passed.
+        let len = unsafe { GetModuleFileNameW(module, name.as_mut_ptr(), name.len() as u32) } as usize;
+        (len > 0).then_some((module as usize, len.min(name.len())))
     }
 }

@@ -6,19 +6,18 @@ resolution from this frame and its history. It is the temporal follow-up that #1
 (FSR 1, spatial) leaves out of scope: it brings the per-object motion vectors that issue
 names as missing. The upscaler is the MIT-licensed wgpu-ffx port of the FidelityFX SDK 1.1.4
 shaders, as SPIR-V, vendored with its shader sources and compile tool
-(engine/vendor/README.md). No AMD DLL is used or shipped; a player's own FidelityFX API library
-is called when one is in the game's folder ("The FidelityFX API path"). Frame generation,
+(engine/vendor/README.md). NVForever ships no AMD DLL. A player can supply a library in the
+game's folder or download AMD's Vulkan pair in the launcher ("The FidelityFX API path"). Frame generation,
 built on top of it, is
 [frame-generation](frame-generation.md). What FSR
-needs and what the engine gives it: [spec notes](../spec-notes/fsr-upscaling.md). NVIDIA DLSS
-is the other upscaler of the same settings row, on the same common preparation:
-[dlss-upscaling](dlss-upscaling.md).
+needs and what the engine gives it: [spec notes](../spec-notes/fsr-upscaling.md). [NVIDIA DLSS](dlss-upscaling.md) and [SGSR 2](sgsr2-upscaling.md) use the same
+settings row and view preparation.
 
 ## Using it
 
-**Settings > Graphics > Picture > Upscaler** offers Off (the default), FSR 3.1 and DLSS
+**Settings > Display > Upscaling and Anti-Aliasing > Upscaler** offers Off (the default), SGSR 2, FSR 3.1 and DLSS
 ([dlss-upscaling](dlss-upscaling.md)); **Upscaling mode** below it, Native AA, Quality,
-Balanced, Performance and Ultra Performance, for either (dimmed while Upscaler is Off). They
+Balanced, Performance and Ultra Performance (hidden while Upscaler is Off). They
 are saved as `upscaler` and `upscaler-quality`; an older INI's single `fsr-upscaling` line,
 with the names FSR's choices were always saved by (`Off`, `Native AA`, `Quality`, …), still
 loads into both, and the test aids still take `fsr-upscaling=<choice>`. `--fsr <mode>`
@@ -33,9 +32,10 @@ FSR does its own anti-aliasing, so while it is on, the anti-aliasing row is dimm
 FXAA, SMAA or TAA) comes back when Upscaler is Off. The Sharpening switch drives FSR's own RCAS sharpening in place of the
 separate pass. The HUD and menus are drawn after FSR, at the window's resolution.
 
-FSR runs on wgpu's Vulkan backend only (SPIR-V passthrough). On another backend, or a GPU
-without the formats and limits it needs, the log says `FSR 3.1 unavailable: …` once, the
-frame is drawn natively, and the anti-aliasing row stays editable.
+FSR runs on wgpu's Vulkan backend (SPIR-V passthrough) and on Metal (macOS; "On Metal"
+below). On another backend, or a GPU without the formats and limits it needs, the log says
+`FSR 3.1 unavailable: …` once, the frame is drawn natively, and the anti-aliasing row stays
+editable.
 
 The performance overlay's Upscaling row (`fps-counter-upscaling`, off by default; #2242) shows
 the effective upscaler with the render and output size the render world drew the main camera
@@ -228,9 +228,47 @@ with the same pipelines and depth, so they count as opaque:
   The clouds' own drift is not in the motion vectors [hypothesis: slow enough for FSR's
   history clamping].
 
+Full-screen passes that change the picture between the main pass and FSR change the copy
+too, so the masks do not count them as translucent: the ambient occlusion before FSR ("Ambient
+occlusion" below), the underwater caustics before the upscaler, and the light in the air
+(`medium_air_compose.rs`, volumetric-medium.md; the same composite drawn from the copy into a
+render-size scratch target and copied back, since it reads the pixel it changes) [design].
+Before #5079 the light in the air changed the frame alone, and every hazy pixel had a presence of
+about 0.1 to 0.6 [hypothesis: from the masks' formula and the composite's change, not measured],
+which clamped FSR's history under the haze.
+
 Water, refraction and every other blended mesh stay reactive. The copy is display-size to
 share the depth attachment; only the render rectangle is read. The log gives each band's
 draw count (`FSR reactive reference: …`), which smoke `fsr-foliage` checks.
+
+### Particles
+
+Particle systems (`particles.rs`, `effect_particles.rs`) carry `fsr::FsrReactive`.
+`fsr::particle_layer` draws them again after the transparent phase, alone, over black. It uses
+the same pipelines and depth buffer and draws into a display-size layer.
+`fsr_reactive.wgsl` reads each particle's share of the pixel from that layer:
+
+- for a blended particle, the layer's alpha;
+- for an additive particle, which writes no alpha, the layer's colour against the finished
+  frame;
+- at most 0.9.
+
+The share is kept in the presences' green channel. The reactive mask takes the share where
+the particle is now and where the pixel's history comes from. This follows AMD's advice for
+particles [documented: AMD's FSR 3.1 guide, "Reactive mask"].
+
+Without this, the rule for still blended shapes (keep the history of a neon tube) also kept
+the history of fires. Their flames overlap and replace one another, so the presence barely
+changes, and each flame left a trail of copies of itself.
+[observed 2026-12-12: a tire campfire, FSR 3.1 Quality with frame generation on, 144 Hz]
+
+- The flames were drawn as rows of four or more copies.
+- With frame generation off, the rows mostly went away.
+- With FSR off, the flames were single.
+- Frame generation caps the real frames at about 71 fps, so a flame moves twice as far
+  between the frames FSR accumulates.
+
+The log gives the draw count once (`FSR reactive particles: …`).
 
 ## Blended cut-outs
 
@@ -264,6 +302,39 @@ lattices, broken-wall stones, signs and glass shards. Dirty or clear glass stays
 `nvposter01.nif` is 40% in between, the glasses 26% and the Robobrain dome 68%. At the corn,
 the reactive mean fell from 0.082 to 0.005, and the mean frame-to-frame change from 0.0040
 to 0.0008. Smoke `fsr-corn-cutouts` turns FSR on and off there and checks both switches.
+
+## Blended shapes drawn opaque (#3230)
+
+`nif_spawn::blend_is_opaque` draws a shape opaque when it asks to be blended (SRC_ALPHA /
+INV_SRC_ALPHA) but nothing can thin it: an opaque texture in every texel, material alpha 1,
+no vertex alpha, alpha animation, falloff, light, decal, refraction, hair or window
+environment map. With alpha 1 everywhere the blend gives the same pixels; the shape then
+also goes into the depth and motion prepasses. The placed T-45d Power Armor
+(`armor\powerarmor\powerarmorgo.nif`) was the reported case (#3347).
+
+[observed 2026-11-27, `cargo run --release -p nvf-assets --example blend_opaque_survey --
+<Data> schemas/nif <archives>`, which calls the rule's own code] Every model in the named
+archives:
+
+| Archives | Models | Shapes drawn blended | Drawn opaque by the rule | Alpha test off / on | Kept blended only by a window map |
+|---|---|---|---|---|---|
+| New Vegas base (`Fallout - Meshes`, `- Textures`, `- Textures2`, `- Misc`, `Update`) | 14,911 | 4,125 | 89 shapes in 82 models | 68 / 21 | 0 |
+| Tale of Two Wastelands (`Fallout3 - Meshes`, `- Textures`, TTW's `Main` and `Textures`, with New Vegas' textures) | 11,284 | 1,615 | 43 shapes in 38 models | 30 / 13 | 0 |
+
+In the base game, 45 of the 82 models are Anchorage-style metal corridors and pipes left
+in `dlcanch\` (`Fallout - Meshes.bsa`); the rest are the displacer and zap gloves, the
+throwing spear, the train station, the Sunsets Sarsaparilla glass and sign, McCarran's
+terminal, The Tops' neon wall, the drinking glass and pitcher, the NCR glasses, two thrones,
+the ootheca, three `go.nif` outfits and the power armour. In TTW, most are the `temp\` building blocks, a few weapons of the add-ons'
+folders and TTW's food tins. No shape anywhere was kept blended by the window exclusion
+alone.
+
+[observed 2026-11-27, TTW, interior 0x0A015157 at (624, 9900, −511), the placed armour
+0x0A01EF22 faced by `NVF_PLAY_TEST_FACE`, Enhanced look, 1920×1080] The armour on the table
+is solid with DLSS Performance (frame generation did not start: DLSS's needs
+hardware-accelerated GPU scheduling, off on this machine) and with FSR 3.1 Performance and
+FSR frame generation running. The room's haze is drawn over it as over the table. The
+report's faint outline was not seen.
 
 ## Mip bias, the Pip-Boy and the Strip
 
@@ -324,6 +395,9 @@ keeps the history at 15 frames a second and up (unit test
 worked out at FSR's render size between the depth prepass and the main pass, which draws at
 that size and reads it, so FSR accumulates it with the lit scene. What follows is the picture
 placement, now the fallback (`NVF_PLAY_DEBUG_AO=post`); `NVF_AO_BEFORE_FSR` applies to it only.
+Since #5170 `NVF_AO_BEFORE_FSR` is a developer aid: it is read only in builds with the aids
+(tests, debug builds, the `dev-aids` feature; `crate::dev_aids::var`,
+graphics-enhanced.md §3.23), and a release build always runs the occlusion before FSR.
 
 **Since 2026-11-08 it runs before FSR** (`ssao.rs` `ao_before_fsr`): at FSR's render size,
 from the depth prepass as drawn (before `expand_depth`), at half that size, and multiplied
@@ -334,8 +408,9 @@ scene and smoothed by FSR instead of being worked out again, unsmoothed, on ever
 the upscaled picture. Its largest radius on the screen is scaled to the render size, so it
 covers what it did at the display size. It darkens the HDR light before tonemapping, so
 bright surfaces lose less of their brightness than when it is multiplied into the
-tonemapped picture. `NVF_AO_BEFORE_FSR=0` brings back the way below, for comparisons;
-without FSR the pass is unchanged.
+tonemapped picture. `NVF_AO_BEFORE_FSR=0` brings back the way below, for comparisons (a
+developer aid since #5170, see above; there the occlusion reads the expanded depth at every
+step and its depth pyramid is not built); without FSR the pass is unchanged.
 
 Before: `ssao.wesl` ran after FSR on the expanded depth, where one render texel covers 1.5
 to 3 pixels. It took each normal from the neighbouring pixels, and there it found the same
@@ -484,12 +559,15 @@ returns OK without writing the output. AMD's own `amd_fidelityfx_vk.dll` (SDK 1.
 OptiScaler) [observed 2026-11-13: RTX 5090, 1280x720 and a resize to 4K, Quality]: a context
 at each size, every dispatch ok, alone and with Streamline loaded (DLSS's files in the folder,
 the device made through its interposer); see "Vulkan functions the library asks for" below
-for what it took. Not run: FSR SDK 2.x's library, a change of size or mode in play, the
+for what it took. The downloaded SDK 2.4.0 Vulkan pair ran FSR 3.1 Quality on a GTX 1060
+with stock game data [observed 2026-12-01, #5046]. See the
+[dispatch observation](../spec-notes/fsr-upscaling.md#optional-signed-vulkan-dlls).
+Not run: a change of size or mode in play, the
 Vulkan validation layer, DLSS and XeSS behind OptiScaler, an AMD or Intel GPU. What is said below about those is from the
 libraries' sources and headers.
 
-- **What is loaded.** The first of these that loads, by its bare name, the first time a view
-  uses FSR: `amd_fidelityfx_loader_vk.dll` (FSR SDK 2.x's loader, which finds its upscaler
+- **Manual DLLs.** The first time a view uses FSR, the engine first tries the bare name
+  `amd_fidelityfx_loader_vk.dll` (FSR SDK 2.x's loader, which finds its upscaler
   library `amd_fidelityfx_upscaler_vk.dll` itself: FSR 4 where the GPU runs it), then
   `amd_fidelityfx_vk.dll` (SDK 1.x: FSR 3.1). Only a file that is in the executable's
   folder is asked for, so a file of that name in System32 or on `PATH` is never loaded. The
@@ -503,12 +581,63 @@ libraries' sources and headers.
   and the trust is that of any DLL beside an executable. The bare name is what a tool that
   hooks the load compares [observed 2026-11-12: OptiScaler's source,
   `LibraryLoad_Hooks.cpp`, `DllNames.h`], and such a tool may answer the load with a library
-  of its own. NVForever ships no such file; without one the port runs as before.
-- **The setting.** Settings > Graphics > Picture > FSR library (`fsr-library`, under DLSS
+  of its own. When neither manual candidate loads, NVForever tries the verified pair described
+  below. If that is absent or fails to verify or load, the built-in port runs.
+- **Optional download** [design, #5016]. On Windows, the launcher's **Settings > Graphics >
+  Download AMD FSR SDK…** opens a confirmation showing AMD's MIT licence for the two Vulkan DLLs and the download
+  destination. Only **Accept and download** starts the worker. The launcher reports progress
+  and the result. `--no-default-network` disables the action and the launcher's startup news
+  requests. The downloader uses only two bounded HTTPS GETs to the pinned GitHub tag with
+  Windows TLS and redirects disabled. The filenames, exact sizes, SHA-256 pins and signer
+  are in [spec notes](../spec-notes/fsr-upscaling.md#optional-signed-vulkan-dlls).
+- **Verify, then install** [design]. Both files must have the exact size and SHA-256 and
+  pass Windows Authenticode verification with the certificate subject common name
+  `Advanced Micro Devices`. WinTrust uses the local trust cache and the primary signer's
+  certificate. The installer opens each ancestor from the volume root through the program
+  directory, refusing reparse points and holding the directory handles against renames.
+  It refuses reparse points at `ffx` and on the files and uses NVForever's write guard for the
+  original game directories.
+  One `NtCreateFile` call creates the same-volume `.ffx-download-<process id>-<sequence>`
+  directory relative to the held program directory and acquires its handle with rename and
+  delete sharing denied. A name collision advances the sequence. The staging directory becomes
+  `<program folder>\ffx\` in one non-overwriting rename on the verified directory handle
+  using `SetFileInformationByHandle(FileRenameInfo)`. NTFS requires the child handles to
+  close for that operation. The installer reopens the DLLs while still holding the directory
+  and checks their file IDs, sizes, hashes and signatures before reporting success. If
+  that check fails, rollback uses the same handle to move this attempt's directory out of
+  the installed name without overwriting anything when NTFS permits the rename. If an open
+  child blocks rollback, the installer reports both errors. Close the blocking handle and
+  remove any incomplete `ffx` folder before retrying. A valid existing pair needs no
+  download. An invalid existing destination is left in place. Staged writes and cleanup
+  check the directory identity and open each child relative to the held directory with
+  reparse traversal disabled. Cleanup deletes only file identities created by this run,
+  then removes the empty directory through its handle. An abrupt exit can leave a staging
+  folder.
+- **Downloaded fallback** [design]. The engine verifies both downloaded files again before
+  loading and holds the directory chain and the read-shared DLL handles for the lifetime of
+  the loaded library. Both the launcher and engine check for redirection before loading the
+  Windows signature helpers. The engine checks again before each downloaded DLL load.
+  The check refuses either form of `<exe>.local` redirection at the process path or the
+  executable's final path.
+  It passes the final path from the verified file handle and
+  compares the loaded module's final path and file ID against that handle. It refuses
+  unexpected entries in `ffx` and a DLL of either name already loaded in the
+  process. AMD's documented effect search prefers a resident module, then the executable
+  directory, then the loader's directory. NVForever preloads the verified upscaler by full
+  path before opening the verified loader by full path, so a loose effect in the executable
+  folder cannot supersede the pinned effect. Imports use the System32 search flag with the
+  safe-current-directory restriction. Win32 can honor application DLL redirection even
+  for a full path. The marker check and load are separate calls, and the module identity
+  check follows initialization. The player's executable directory is trusted against
+  concurrent writers [design]. The engine path only opens local files. Restart the game
+  after installing the files.
+- **The setting.** Settings > Display > Upscaling and Anti-Aliasing > FSR library (`fsr-library`, under DLSS
   model; dimmed, reading `FSR only`, while FSR is not the upscaler that draws, as DLSS model is
-  for DLSS): Built-in, or Game folder, shown with the library found (`Game folder (amd_fidelityfx_vk.dll)`, `(none
-  found)`, or the library's name and `failed`). Game folder is the default; with no library
-  there the port runs. Switching makes the view again with the other upscaler, and
+  for DLSS): Built-in, or Game folder, shown with the library found in short words
+  (`Game folder (SDK 2)`, `(SDK 1)`, `(downloaded)`, `(none found)`, or `(SDK 2 failed)` /
+  `(SDK 1 failed)`); the words keep the choice inside the row's value cell at 16:9 (#8615).
+  Game folder is the default; with no library
+  there the verified download or the built-in port runs. Switching makes the view again with the other upscaler, and
   switching back to Game folder tries a library that failed once more. `NVF_FFX_API=0`
   keeps the port whatever the folder and the setting say, and the row then reads
   `Built-in (NVF_FFX_API=0)`.
@@ -523,8 +652,7 @@ libraries' sources and headers.
   (`0x01000003`; the same three handles), and it is told the upscaler API version the game
   was built against (`ffxCreateContextDescUpscaleVersion`, here 4.1.2, the 2.4.0 header's).
   Those four headers are MIT (each carries the notice and is on the list of the SDK's
-  `docs/license.md`, whose default for everything unlisted is binary-only); nothing else of
-  SDK 2.x was read or used.
+  `docs/license.md`, whose default for everything unlisted is binary-only).
 - **The inputs** are the port's: the colour (the display-sized main texture, the render
   rectangle top-left), Bevy's motion vectors, both masks, the jitter, the motion scale, the
   frame time, the reset, reversed infinite depth. The depth goes as an `R32Float` colour
@@ -572,8 +700,9 @@ libraries' sources and headers.
 - **Frame generation** is unchanged: it works from the engine's depth and motion vectors and
   the upscaled frame, not from the upscaler's own textures
   ([frame-generation](frame-generation.md)).
-- **Licence.** No AMD file is in the build or the package; what a player puts in the folder
-  is theirs. LEGAL.md and [dependencies](dependencies.md) stand as they are.
+- **Licence.** The build and release carry no AMD binaries. The optional pair is obtained
+  directly from AMD after the player accepts the licence. Both DLLs are listed as MIT exceptions
+  in AMD's SDK 2.4.0 licence. See [dependencies](dependencies.md).
 - **Not covered.** The library's GPU memory in the memory budget; translations of the
   settings row; a smoke scenario (it needs a library to load). AMD's backend
   picks its shader variants from what the GPU supports, not from what the device enabled
@@ -584,9 +713,80 @@ libraries' sources and headers.
   (entry-point owners, every call, a read-back of the output) used while the path was built
   and removed before review; it is in this branch's history (`ffx_api_trace.rs`).
 
+## On Metal (macOS) and MetalFX
+
+**FSR 3.1 on Metal.** Metal reports `PASSTHROUGH_SHADERS` too (for MSL), so the port's
+SPIR-V passthrough is used on Vulkan only; elsewhere the same SPIR-V goes through naga's
+SPIR-V front end and MSL back end. Four things stood in the way [observed 2026-11-28, MacBook
+Pro M5 Pro, macOS 27.2, wgpu 30]:
+
+- SPD's mip images are `globallycoherent` (SPIR-V `Coherent`). naga rejected the decoration
+  on a storage image; it is now accepted and written as MSL 3.2's
+  `memory_coherence::memory_coherence_device` (vendor/naga `valid/interface.rs`,
+  `back/msl/writer.rs`). Dropping it would compile but leave SPD's cross-workgroup mip read
+  unsynchronised. MSL before 3.2 has no coherent texture, so naga refuses it there and FSR's
+  port is not offered on Metal below MSL 3.2 (macOS 15, the version wgpu-hal asks for from
+  then on): `fsr::FsrPortSupport`, logged once at start. MetalFX stays available there.
+- Metal has no read-write storage for two-channel formats, so the SPD mips and the luma and
+  shading-change pyramids are `Rgba16Float` off Vulkan, and the SPIR-V's `Rg16f` image
+  declarations are retagged to match (vendor/wgpu-ffx `pass.rs` `widen_rg16f_images`,
+  `resources.rs` `widen_spd_mips`).
+- The FP16 accumulate pass converts floats to 16-bit integers, which naga's MSL writer had no
+  helper for (it panicked); `naga_f2i16` / `naga_f2u16` are added beside the 32- and 64-bit
+  ones.
+- naga's runtime bounds checks cost the port about a third of its time on Metal (9.7 → 6.2
+  ms a frame at 3024×1898, Quality); the port's modules are created unchecked as on Vulkan
+  (`create_shader_module_trusted`; `NVF_FSR_UNCHECKED=0` keeps the checks for comparisons).
+
+It draws clean (0 wgpu validation errors) and matches native exposure, but on the M5 Pro its
+6.2 ms a frame is more than it saves at Quality: 4–30 % slower than native 4x MSAA with the
+Enhanced preset, −16 % to +12 % at Performance [observed 2026-11-28].
+
+**MetalFX** (`UpscalerChoice::MetalFx`, runs on macOS and iPadOS; `apple/metalfx.rs`). The Upscaler row's
+fifth and last choice (after SGSR 2, before Download DLSS…), Apple's `MTLFXTemporalScaler` in place of FSR's reconstruction. It shares FSR's
+preparation: `graphics::apply` puts `FsrUpscaling { metalfx: true }` on the camera
+(`UpscalerChoice::fsr_pipeline`), so the render size of the mode, the jitter, mip bias,
+history cuts and the corrected reverse-Z depth are FSR's, and `fsr.rs` makes
+`Upscaler::MetalFx` instead of the port. The scaler is made on the raw `MTLDevice`
+(`wgpu::Device::as_hal`) and encoded into a wgpu encoder's raw `MTLCommandBuffer`
+(`as_hal_mut`), spliced into the frame with `RenderContext::add_command_buffer`, as the
+FidelityFX API path does on Vulkan; Metal's hazard tracking orders it against wgpu's passes.
+Inputs: the colour copied into a render-sized `Rgba16Float`, the `Depth32Float` depth
+(`depthReversed`), Bevy's display-sized motion vectors as they are
+(`inputContentWidth/Height` = render size; the prepass texture has no `COPY_SRC`), FSR's
+jitter and motion scale, auto exposure on. FSR's own opaque capture, reactive reference,
+masks and history luma are skipped for it (1.1 ms a frame less GPU at 3024×1898, Balanced).
+MetalFX sharpens nothing, so Sharpening runs as the separate pass for it. It is listed
+on every platform, as DLSS and SGSR 2 are, and held out of reach with its reason where it cannot
+run (`settings::metalfx_unavailable`): off macOS, "MetalFX needs macOS and the Metal renderer",
+and a stored `MetalFX` (a Mac's INI) draws natively with `metalfx-unsupported`, as an
+unavailable DLSS does. On a Mac where it cannot run (another renderer, `WGPU_BACKEND=vulkan`:
+`metalfx-unsupported`; or its scaler could not be made: `metalfx-failed`, set by `fsr.rs` for
+the rest of the session) the upscaler status resolves it to FSR 3.1 at the same quality, so
+the log line, the camera and the performance overlay name FSR, which is what the render world
+then runs; the row keeps the stored choice (`upscaler::resolve`, `fsr::metalfx_unavailable`)
+[design].
+`NVF_METALFX=temporal|spatial|off` overrides the setting for tests; the spatial scaler is
+aliased (the view has no MSAA under an upscaler) and is not offered.
+
+Measured with the Enhanced preset at 3024×1898 [observed 2026-11-28, M5 Pro; Metal System
+Trace for the GPU times]: MetalFX's passes take 2.4 ms a frame; against native 4x MSAA it is
++42 % (Quality) to +69 % (Performance) on the Strip at night, +20 to +35 % walking through
+Goodsprings and +5 to +26 % over the long Mojave view; at a 60 fps cap the GPU draws 21 %
+(Quality) to 38 % (Performance) less power. At still poses Quality is the closest of the
+upscalers to native; screenshots mid-flight down the Strip with NPCs walking showed no
+ghosting on the NPCs, the Securitrons or the neon. Played by hand in daylight (Goodsprings,
+11:00, clear, Balanced) with a flamer, an incinerator, a rifle, frag grenades and dynamite:
+no ghosting or smearing on fire, smoke, explosions or muzzle flashes, still or in fast mouse
+turns [observed 2026-11-30]. So MetalFX is given no reactive mask yet
+(`reactiveMaskTextureEnabled` would take FSR's).
+Frame generation is not offered on Metal: FSR's needs format-less storage images naga cannot
+express and a Vulkan presenter; `MTLFXFrameInterpolator` would be the Metal route.
+
 ## Limits
 
-- **Backend and speed.** Vulkan only. AMD's FP16 variants only for the accumulate pass, and
+- **Backend and speed.** Vulkan and Metal ("On Metal (macOS) and MetalFX"). On Metal the
+  port is slower than the work it saves on Apple GPUs; MetalFX is the upscaler there. AMD's FP16 variants only for the accumulate pass, and
   only on GPUs with 16-bit shader floats and integers; frame generation's passes stay full
   precision. The gain depends on how busy the GPU is; a CPU-bound scene gains nothing, and a
   light one can cost more than it saves ("Performance").

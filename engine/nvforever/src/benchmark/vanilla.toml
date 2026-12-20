@@ -1,0 +1,125 @@
+schema_version = 1
+
+[[scenes]]
+id = "goodsprings-day"
+world = "WastelandNV"
+cell = "Goodsprings"
+hour = 12.0
+weather = "NVWastelandClear"
+day = 1.0
+warmup_secs = 8.0
+waypoints = [
+  { x = -72650, y = 2150, z = 9210, yaw = 92, pitch = -17, duration_secs = 0 },
+  { x = -69750, y = 2220, z = 8890, yaw = 46, pitch = -15, duration_secs = 6 },
+  { x = -68100, y = 2250, z = 9400, yaw = 78, pitch = -9, duration_secs = 5 },
+]
+
+[[scenes]]
+id = "strip-night"
+world = "TheStripWorldNew"
+cell = "StripGomorrah"
+hour = 22.0
+weather = "NVWastelandClear"
+day = 1.0
+warmup_secs = 8.0
+waypoints = [
+  { x = -1100, y = 5500, z = 2060, yaw = 328, pitch = 1, duration_secs = 0 },
+  { x = -520, y = 5350, z = 1880, yaw = 232, pitch = -12, duration_secs = 5 },
+  { x = 240, y = 4750, z = 1750, yaw = 69, pitch = 8, duration_secs = 6 },
+]
+
+[[scenes]]
+id = "mojave-stream"
+world = "WastelandNV"
+cell = "GunRunners"
+hour = 15.0
+weather = "NVWastelandClear"
+day = 1.0
+warmup_secs = 8.0
+waypoints = [
+  { x = -8900, y = 100200, z = 5000, yaw = 244, pitch = -11, duration_secs = 0 },
+  { x = -7900, y = 106000, z = 5350, yaw = 322, pitch = -17, duration_secs = 7 },
+  { x = -8570, y = 112900, z = 5860, yaw = 250, pitch = -13, duration_secs = 7 },
+]
+
+[[scenes]]
+id = "saloon-interior"
+world = "WastelandNV"
+cell = "GSProspectorSaloonInterior"
+hour = 20.0
+weather = "NVWastelandClear"
+day = 1.0
+warmup_secs = 8.0
+waypoints = [
+  { x = -115, y = -310, z = 3535, yaw = 352, pitch = -3, duration_secs = 0 },
+  { x = -115, y = -150, z = 3535, yaw = 320, pitch = -6, duration_secs = 5 },
+  { x = -115, y = 10, z = 3535, yaw = 193, pitch = -5, duration_secs = 5 },
+]
+
+[[scenes]]
+id = "hoover-vista"
+world = "WastelandNV"
+cell = "HooverDamExtMapCenter"
+hour = 13.0
+weather = "NVWastelandClear"
+day = 1.0
+warmup_secs = 8.0
+waypoints = [
+  { x = 73200, y = 25850, z = 5250, yaw = 70, pitch = -24, duration_secs = 0 },
+  { x = 75000, y = 26850, z = 5530, yaw = 42, pitch = -20, duration_secs = 6 },
+  { x = 76600, y = 27500, z = 5750, yaw = 355, pitch = -11, duration_secs = 6 },
+]
+
+# Stock suite version 2 (#5421) added the three scenes below. Adding, removing or changing
+# a stock scene takes a new version (path.rs `STOCK_SUITE_VERSION`).
+
+[[scenes]]
+id = "lake-mead-water"
+world = "WastelandNV"
+cell = "SLScavengerPlatform"
+hour = 10.0
+weather = "NVWastelandClear"
+day = 1.0
+warmup_secs = 8.0
+waypoints = [
+  { x = 58500, y = 41500, z = 3150, yaw = 15, pitch = -8, duration_secs = 0 },
+  { x = 61500, y = 49000, z = 3000, yaw = 25, pitch = -6, duration_secs = 7 },
+  { x = 65500, y = 56500, z = 3100, yaw = 60, pitch = -7, duration_secs = 7 },
+]
+
+[[scenes]]
+id = "tops-casino"
+world = "TheStripWorldNew"
+cell = "TOPSCasino"
+hour = 21.0
+weather = "NVWastelandClear"
+day = 1.0
+warmup_secs = 8.0
+waypoints = [
+  { x = 2500, y = -450, z = 8270, yaw = 0, pitch = -5, duration_secs = 0 },
+  { x = 2510, y = 1100, z = 8240, yaw = 10, pitch = -5, duration_secs = 5 },
+  { x = 2800, y = 2655, z = 8260, yaw = 60, pitch = -4, duration_secs = 5 },
+  { x = 4500, y = 2700, z = 8260, yaw = 90, pitch = -6, duration_secs = 6 },
+]
+
+# Last: a battle scene runs alone, in a play-mode process (mod.rs `batches`).
+[[scenes]]
+id = "battle-goodsprings"
+world = "WastelandNV"
+cell = "Goodsprings"
+hour = 12.0
+weather = "NVWastelandClear"
+day = 1.0
+warmup_secs = 12.0
+waypoints = [
+  { x = -69900, y = 2800, z = 9700, yaw = 35, pitch = -24, duration_secs = 0 },
+  { x = -68375, y = 2700, z = 9750, yaw = 0, pitch = -27, duration_secs = 10 },
+  { x = -66850, y = 2800, z = 9700, yaw = 323, pitch = -24, duration_secs = 10 },
+]
+
+[scenes.battle]
+player = { x = -68375, y = 2800 }
+sides = [
+  { base = "VNCRWastelandMaleTrooper", count = 25, x = -69375, y = 4800 },
+  { base = "VLegionaryWastelandRecruit", count = 25, x = -67375, y = 4800 },
+]

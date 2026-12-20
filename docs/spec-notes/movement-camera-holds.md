@@ -21,6 +21,29 @@ the existing player-body release path restores the free position and clears the
 seat hold. Thus a Movement replacement cannot release a still-visible cinematic
 early, and a looping Movement overlay cannot retain a finished cinematic's hold.
 
+## Script overlays without a movement lock (#5506)
+
+[observed: gl_B42Inject.txt, v0.15b, read 2026-12-05] Hit - B42 Inject plays an aid
+item's use animation on the player with `ForcePlayIdle` on a clone of an IDLE record
+whose path it sets with `SetIdleAnimPath`; its first-person clips carry `Camera1st`. It
+locks no movement (only its hardcore setting disables the Pip-Boy control), and it ends
+the idle itself when the player attacks or aims.
+
+[observed: player log 2026-12-05, Nuclear Sunset] Under the rule above such an idle
+held the player: "player view: driven by an idle's camera node; mouse look and movement
+ignored", then "idle over; the character stands at …" put the view back where it was.
+
+[observed: docs/spec-notes/idles.md, VCG01 stage 0] The opening's wake-up locks
+movement (`DisablePlayerControls 1 1 1 1 0 0 1`) before its idle.
+
+[design] A first-person camera idle takes the position and view hold only when movement
+is locked (`DisablePlayerControls`, a co-op host's lock or another script's lock,
+`Game::controls_locked`) at the frame the idle starts, besides the section and source
+rules above. A script overlay that leaves movement free animates the view through
+`Camera1st` while look and movement stay with the player, and nothing is put back after
+it. The opening keeps its hold. Whether the original holds the player during such an
+idle is not measured (observer check 131 asks the same for activation idles).
+
 ## Activation integration
 
 [observed: upstream source `805454db21c5a4388cb7ee3e1002747acefb56c8`,

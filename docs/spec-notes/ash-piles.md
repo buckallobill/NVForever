@@ -73,22 +73,42 @@ FalloutNV.esm, read with `fnvtool esm decode`]:
   targeted.
 - When the player killed the actor, the statistic Disintegrations counts one
   [hypothesis: by its name; misc-stats.md].
-- ResurrectActor on the actor removes its pile [hypothesis].
+- ResurrectActor on the actor removes its pile [hypothesis], and so does a cell reset
+  that brings a Respawn actor back (dead-on-spawn.md §4) [hypothesis: as ResurrectActor,
+  #7044]; the removed pile no longer names the actor as its source.
 - Where the body lies: the pile goes to the actor reference's position, which is where it
   stood when it died; the ragdoll's drift in the 0.5–1.4 s before is not followed
   [hypothesis: small].
 - Physics: both pile models carry one rigid body, motion system 4, mass 5, layer 19
   (Debris Small) [observed: `fnvtool nif decode` of `meshes\effects\ashpile01.nif` and
-  `goopile01.nif`], so the pile is a dynamic created reference (`dropped.rs`) that drops
-  onto the ground or floor and comes to rest. It is made inside its source's ragdoll, which
-  stays in the physics world until the critical stage culls it (0.5 s later for the
-  lasers, at once for plasma). The pile passes through that ragdoll (`fnv_phys`
-  `set_ref_passes_ragdoll`, `nvf_play::phys::piles_pass_their_corpses`), so the body
-  neither shoves it aside nor down through the floor (issue #2030) [design]. Whether
-  the original moves the pile at all is not captured.
-- A moving dynamic created reference logs its pose 1, 3 and 10 s after its collision is
-  added (`dropped 0x… N s after its collision was added`); `ash-pile-chet` and
-  `goo-pile-roach` check the pile is at rest and still in the world.
+  `goopile01.nif`]. Once made, an ash or goo pile is static: **no physics and no
+  collision**, whatever its model says; it lies where the body was and stays there. It
+  cannot be grabbed, kicked, pushed by explosions or walked into, and is still drawn,
+  targeted (by its bounds) and searched (owner decision 2026-12-04, #5909: a player had
+  grabbed and kicked one around) [design]. `nvf_play::dropped::is_static_pile` names the
+  piles by Editor ID (`DefaultAshPile*`, `DefaultGooPile*`); `PhysState::add_created`
+  gives them no body and logs `collision of dropped 0x… not added: an ash or goo pile
+  stays where it is made`.
+- On the ground (#7150): with no body nothing settles a static pile, and the actor's feet
+  stand on the ground's contact shell, touch a slope or a step at one point, or are in
+  the air after a stagger or a fall, so a pile made there stood off the ground [observed:
+  player report R-9MBF9HGG, piles lying level on the sloping edge of the Goodsprings
+  road]. When physics first sees a pile (`PhysState::pile_on_ground`) it looks straight
+  down from 24 units above its place to 512 below, past actors, ragdolls, loose bodies and
+  the layers a character passes through, and puts the pile's origin on the bare surface
+  found under its middle, tilted so its up axis is that surface's normal (at most 40°),
+  keeping its heading; the simulation takes the new pose, so the drawn pile and saves
+  follow. Nothing found there leaves it where it was made [design]. The pile models stand
+  on their origin [observed: `fnvtool nif scene`, `effects\goopile01.nif` and
+  `ashpile01.nif`, their geometry from about z 0 up]. Whether the original grounds or
+  tilts its piles is not captured. Before, the pile was a dynamic created reference that dropped
+  onto the ground, made inside its source's ragdoll and passing through it (#2030).
+  A pile with another base (JIP's AttachAshPileEx) is a created reference like any other
+  and passes through its source's ragdoll (`fnv_phys` `set_ref_passes_ragdoll`,
+  `nvf_play::phys::piles_pass_their_corpses`). Whether the original moves the pile at all
+  is not captured.
+- `ash-pile-chet` and `goo-pile-roach` check the pile gets no collision; `ash-pile-chet`
+  also that the grab key finds nothing on it to pick up.
 
 ## 4. Not built
 

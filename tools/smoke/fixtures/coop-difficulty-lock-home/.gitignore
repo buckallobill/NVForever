@@ -1,0 +1,5 @@
+# NVForever's home for the coop-difficulty-lock-single-player smoke scenario: it starts empty
+# (every setting at its default, so the game's level is Normal) and a run writes its settings,
+# logs and cache here, none of it kept.
+/*
+!/.gitignore

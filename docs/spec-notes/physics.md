@@ -109,9 +109,13 @@ mesh collision objects use the same numbering is [hypothesis] (collision.md §4)
 original's layer matrix (which layers collide with which) is unknown. Queries take
 `Filter::exclude_layers`; the character controller ignores, by default, the layers whose
 names describe volumes or picks rather than obstacles: Water, Trigger, Non Collidable,
-Portal, Acoustic Space, Actor Zone, Projectile Zone, Cloud/Gas Trap, Avoid Box, Camera
+Portal, Acoustic Space, Projectile Zone, Cloud/Gas Trap, Avoid Box, Camera
 Sphere, Door Detection, the pick layers, Spell Explosion, Debris Small and Shell Casing
 (`layers::character_ignores`) [hypothesis: chosen from the names; capture question §6].
+Actor Zone is the exception, decided by its documented description: it stops the
+character and nothing else (§4.1.1, #7227). Rays and objects that are not an actor's body
+(the camera, sight, shots, item drops) pass `layers::object_ignores`, the character's
+list plus Actor Zone.
 
 `fnvtool phys cell` skips deleted references, initially disabled ones and ones disabled
 through their enable parent (the renderer's rule, `engine/nvforever/src/world.rs`):
@@ -196,6 +200,49 @@ Wall and, since #2340, Transparent; melee swings take `layers::melee_ignores`, w
 Transparent: docs/spec-notes/combat-rules.md), and so do sight (`detection.rs`
 `see_through`) and blast cover lines, which already passed layer 27. Before the change, a 10mm round fired at the box 0x00176AD0 in Goodsprings
 stopped on it (smoke `shot-passes-collision-marker`).
+
+### 4.1.1 Actor Zone: stops actors, lets everything else through (issue #7227, 2026-12-14)
+
+"Actors cannot go through this, but everything else can" [documented: GECK wiki
+"Collision layer", ACTOR ZONE, as quoted in #7227; the wiki was not reachable from the
+session that made the change, so the quote is the issue's]. TTW's load order has 57
+references with XTRI Actor Zone (§4.1) [observed: `fnvtool esm fields`, 2026-11-12].
+
+Before #7227 NVForever did the reverse: `layers::character_ignores` let the character
+through Actor Zone colliders, and loose bodies met every placed collider whatever its
+layer, because `PhysWorld::insert_ref` set no contact groups on them. In Calvert
+Mansion's breaking floor (Point Lookout, `DLC04Mansion01`) the Actor Zone planes
+0x0100DD79 and 0x0100DD78 line the shaft the player falls down, and the five loose
+planks that the floor's trigger enables lie across them [observed: the placements in
+Fallout 3 GOTY's `PointLookout.esm`, read in #7227]; that the planks wedged on these
+planes and held the player is [hypothesis] (#7227 made no run).
+
+Now [documented, as above]:
+
+- **The character controller stops at Actor Zone** (`character_ignores` leaves it out).
+  So do the other places that stand for an actor's body: arrival after a teleport, safe
+  and created-actor spots, a knocked-back actor's way, `fnvtool`'s walks.
+- **Loose bodies pass it**: a fixed body on Actor Zone gets no contact pairs
+  (`PhysWorld::set_actor_only_contacts`, the groups of `actors::NO_CONTACTS`). The
+  controller still meets it: its moves are scene queries, which test no groups. A
+  script's layer change into or out of Actor Zone (`set_script_layer`) moves the contacts
+  with it. A dynamic body on Actor Zone keeps its contacts [design: without them it would
+  fall through the floor]. Ragdolls and vehicles are loose bodies here and pass it
+  [hypothesis: whether a dead actor's body counts as an actor for this layer is not
+  known].
+- **Rays that are not an actor's body pass it** (`layers::object_ignores`: the camera,
+  sight, shots, blows, drops and piles), as they did before.
+
+**Markers without XTRI and loose objects.** A CollisionMarker without XTRI is on the
+Invisible Wall layer (§4.1) and still stops loose bodies [hypothesis]. Whether the
+original's do is not known; in the mansion the plain marker 0x0100B79B and the box
+0x0100DD7F (no XTRI) also cross or touch the planks, so if the planks still wedge there
+this is the rule to question. Observer check 7227-loose-objects-on-collision-markers asks.
+
+Tests: `actor_zones_let_loose_bodies_through`, `actor_zones_stop_characters_but_not_rays`
+and the Actor Zone row of `character_passes_through_non_solid_layers`
+(`crates/fnv-phys/tests/synthetic.rs`); `actor_zones_stop_characters_and_nothing_else`
+(`fnv_phys::layers`).
 
 ### 4.2 Collision layer matrix (B11): design and predictions
 
@@ -617,6 +664,24 @@ So [design, #2753]:
 - Whether a shapeless `nvvoid` placeholder laid out dead should get a ragdoll at all is a
   question for the owner (owner-review.md).
 
+**Falling out of interiors (#6804).** Players' logs put the Bison Steve hotel
+(BisonSteve01/02), Silver Rush, the NCR prison and the REPCONN basement at the top of
+`dropped 0x… fell through the world` [observed: player reports, 0.8.1-0.9.2, issue #6804].
+A drop goes 50 units ahead of its holder and 30 over its feet (simulation.md §5) with no look at what
+is there. In an interior nothing lies under the far side of a wall: in BisonSteve01 a rifle
+dropped by the player facing a 40-unit wall from 25 units away was put inside the wall, pushed
+out on the far side and fell; one dropped from 5 units away was put beyond it and fell; both
+were put back where they were dropped and fell again on the next build of their collision
+[observed: smoke `interior-drop-against-wall`, 2026-12-09, before the fix]. So [design,
+#6804]: a drop records where it was dropped from (`RefState::dropped_from`: the holder's x, y
+at the item's height; cleared once physics moves the item), and before the item gets its
+collision a level ray from there to the item's box middle, ignoring actors, loose bodies and
+the layers a character passes through, looks for anything fixed up to the box's far side.
+One found pulls the item back along the way until its box clears it by 2 units, at most to
+the point it was dropped from (`collision of dropped 0x… pulled back N units towards where it
+was dropped from …`). This covers an NPC's death drop, a scripted drop and the player's hand
+drop (whose ring places may also lie behind the player).
+
 ### 4.3.1 Clutter at cell load: asleep, jointed objects held (`engine/nvf-play`, 2026-10-11)
 
 **The playtest.** Loading Chet's store (GSGeneralStore) threw the shelves' items about
@@ -661,14 +726,38 @@ display case, and a resting dropped item not woken by `SetPos` (§4.3, `pc_drop_
   they are struck (shots, explosions: `push_ref`, `push_dynamic`) or when a body they
   touch is removed (an item picked up from under them) [observed: fnv-phys tests
   `clutter_added_asleep_*`]. Dropped items (§4.3) are added awake, as before.
-- A placed reference with **two or more dynamic bodies keeps them keyframed** at its
+- A placed **item** (WEAP, ARMO, AMMO, MISC, ALCH, BOOK, KEYM, NOTE, IMOD, CHIP, CMNY,
+  CCRD) whose model is **two or more dynamic bodies** and nothing else (the teddy bear:
+  six on five limited hinges) is joined into **one rigid dynamic body**, as a dropped one
+  is (`one_dynamic_body`, #1604; `join_jointed_item`, tallied `jointed_item_joined`). It
+  moves as one piece in the pose its file draws [design: the hinges are not simulated]:
+  the grab key holds it, and shots and blasts move it (#3428). One posed from its XRGD
+  (the bear south of Goodsprings, 00172D8B, lying as its designer left it) is joined in
+  that pose.
+- A placed **moveable static of exactly two dynamic bodies** and nothing else is joined
+  the same way (tallied `jointed_pair_joined`, #9037) [design]: the bucket and its handle
+  (`clutter\junk\bucket01.nif`), the flat mop (`flatmop01.nif`), the globe on its stand
+  (`globe01.nif`) and the gory spine pieces (`gorycorpseparts.nif`, `…02`). Held, TTW's
+  Jury Street bucket (0x0A0CC329, `zJuryStreetGrocer`, stacked on a pot on a milk crate)
+  stayed in the air once the pot was gone and the trap's balls could not knock it over
+  (player report). Moveable statics of three or more (skeletons, gore) stay held below
+  [observed: `fnvtool collide objects` over `Fallout - Meshes.bsa` and
+  `Fallout3 - Meshes.bsa`, matched with every placed MSTT of FalloutNV.esm and of TTW's
+  interiors whose model is only dynamic bodies, 2026-12-20].
+- Any other placed reference with **two or more dynamic bodies keeps them keyframed** at its
   placement (`hold_jointed` in `phys/prepare.rs`; tallied `jointed_held`): solid where it
   is drawn, never moving [engineering choice until constraints are modelled for placed
-  references; then they would hang and swing as in the game]. Two kinds are let go
+  references; then they would hang and swing as in the game]. Three kinds are let go
   later, their bodies then an object ragdoll the drawing follows: a swinging trap once
-  the game has it live (traps.md §4), and a destroyed object's hulk, whose loose parts
+  the game has it live (traps.md §4), a destroyed object's hulk, whose loose parts
   (no constraints) fall once its collision is built from it (destruction-stages.md §4,
-  issue #1410).
+  issue #1410), and a moveable static (MSTT) of loose parts that a script enables at run
+  time, awake as soon as its collision is in (nvforever `wrecks.rs`, issue #7224:
+  Calvert Mansion's ceiling planks in Point Lookout, `dlc04fxceilingcrashplanks01.nif`,
+  nine bodies of mass 8 or 10 and no constraint, hung under the ceiling; in a video of
+  the original Fallout 3 they drop within about 2 seconds of the blast [observed, #7224]).
+  One present from the start stays held [design: whether the original lets it go
+  asleep is open].
 
 `fnvtool phys cell` keeps the shared rule (dynamic bodies awake, jointed parts dynamic):
 it simulates only its probes, and the parity lab's L4 scenarios are built on it.
@@ -730,18 +819,26 @@ playtest list 5 item 59]. The tumbleweeds roll with the weather's wind: [wind](w
   order the thread finishes in; its tests find the world bit-identical (state digest,
   loaded cells, stats) whether the loader finishes cells forwards or backwards, to loading
   every cell on the main thread, and between two runs [observed: tests in
-  `engine/nvf-play/src/phys/tests.rs`] (docs/design/layer4-play.md §6).
+  `engine/nvf-play/src/phys/tests.rs`] (docs/design/layer4-play.md §6). A panic while a
+  cell is prepared (#6655: one inside parry's BVH refit ended a 0.9.2 run, first on the
+  loader thread, then on the main thread preparing the same cell again [observed: crash
+  report]) skips that cell with a warning: it counts as loaded with nothing in it, on
+  either thread, and the loader thread keeps running. A panic building a smoothed
+  terrain mesh falls back to the LAND grid as stored, so the cell keeps its ground
+  [design; tests `a_panic_preparing_a_cell_skips_it_and_the_loader_lives_6655`,
+  `a_panic_building_smoothed_terrain_falls_back_to_the_stored_grid_6655`].
 - **Snapshots**: `PhysWorld::snapshot` copies the whole world (bodies, colliders, contact
   graph, islands, broad phase); stepping the copy and the original with the same inputs
-  stays bit-identical, a character included [observed: test
+  stays bit-identical, a character included [implementation evidence: test
   `snapshot_continues_identically`].
-- **rapier quirk**: bringing queries up to date between steps runs rapier's collision-only
+- **Query refresh backends**: [implementation history: registry collision-only route]
+  Bringing queries up to date between steps ran rapier's collision-only
   pipeline, which consumes the change flags of newly inserted bodies without registering
   them for simulation; a dynamic body added and then queried (or added while a character
-  moves, since `move_character` updates queries first) never moved [observed: test
-  `bodies_added_then_queried_still_simulate`, rapier 0.36.0]. `update_queries` flags such
+  moves, since `move_character` updates queries first) never moved [implementation evidence: test
+  `bodies_added_then_queried_still_simulate`, rapier 0.36.0]. That route flags such
   bodies changed again so the next step registers them. Re-check when upgrading rapier.
-  This rearm must also keep a kinematic body's queued next pose. `set_position`
+  For that registry route (#2638), the rearm must also keep a kinematic body's queued next pose. `set_position`
   replaces both its current and next pose; `character::apply_move` has already queued
   the next translation before the fixed step [documented: rapier3d 0.36.0,
   `dynamics/rigid_body.rs`, `set_position` and `set_next_kinematic_position`;
@@ -753,10 +850,10 @@ playtest list 5 item 59]. The tumbleweeds roll with the weather's wind: [wind](w
   followed by an unrelated insertion and query. The query must not advance time or
   erase the movement that the next step consumes. These are authored implementation
   controls, not measurements of the original game.
-  The same query loses the wake-up of a sleeping kinematic body that is teleported
+  The collision-only query also loses the wake-up of a sleeping kinematic body that is teleported
   (`place_character` on a character that was not moved for a few seconds): the body
   stayed where it was put while the character walked on, so rays and other characters
-  met it there [observed: test `a_placed_character_takes_its_body_along`]. Placed
+  met it there [implementation evidence: test `a_placed_character_takes_its_body_along`]. Placed
   bodies are woken again after the query, like struck ones (`PhysWorld::body_placed`).
   The same pipeline loses the wake-up of a sleeping body that was struck
   (`push_ref`, `push_dynamic`) since the last step: the body counts as awake, keeps its
@@ -775,6 +872,17 @@ playtest list 5 item 59]. The tumbleweeds roll with the weather's wind: [wind](w
   outside the awake set, or one in a sleeping set whose island has a body in the awake set,
   is woken with its island; a fixed body still listed in an island has its type told again
   for the next step. The exit log's "island repairs after query refreshes" line counts them.
+  [documented: current selected backend] This branch instead uses the vendored
+  Rapier 0.36.1 zero-dt physics-registration path, including its deferred-BVH join
+  and sleeping-bootstrap corrections. It does not rearm inserted bodies with
+  `set_position`. Each quarantine report is consumed before another pipeline call
+  clears it; at most one additional zero-time pass publishes remedy changes, while
+  unexpected pending marks remain dirty. See
+  [the query-refresh lifecycle note](query-refresh-island-lifecycle.md).
+  The three observable motion contracts remain unchanged. The registry rearm
+  correction remains valid for consumers of that route; it is not concatenated
+  with this distinct registration backend. Neither source description establishes
+  new runtime or original-game evidence.
 - **Drawing is not stepping**: frames come at their own rate, between the fixed steps;
   what physics moves is drawn between its last two steps (§5.2), which reads the world
   and never writes it. Everything the simulation sees (the poses written back to the
@@ -838,6 +946,33 @@ decides what the next query refresh costs.
   `PhysWorld::set_standalone_hit_volumes`, on by default. The startup log says which is
   in use (`actor hit volumes: standalone colliders` or `... attached to their bodies`).
   The `phys-refresh:` line ends with `hitvol_standalone=<0|1>`.
+- **What a query asks for decides what its refresh costs** (#4962, #5397). A `Filter`
+  that leaves every actor hit volume out (`no_actors`, or both `BIPED` and `DEAD_BIP`
+  excluded) is `Filter::skips_actor_volumes`; a query with it asks through
+  `PhysWorld::queries_no_hitvol`, which does not rebuild the broad and narrow phase for a
+  mark whose only cause is hit volumes. `PhysState::ray` and `ray_all` use it, so ground
+  probes and other actor-blind rays do not pay for actor poses written since the last
+  refresh. A filter that keeps actor volumes asks the full `queries()`, as before: the
+  may-hit test `queries_for_ray` also applies is a sweep of every actor's bounds per ray,
+  and sending all rays through it measured slower in `battle-25`.
+  `PhysState::add_npc` reads the drawn ground with the same vertical ray as before, but
+  before `add_character`: adding marks `DirtyBy::Bodies`, so the ray used to rebuild the
+  whole broad and narrow phase inside the add for a ground that leaves characters out.
+  [design: `engine/nvf-play/src/phys.rs`, `crates/fnv-phys/src/world.rs`; observed: test
+  `adding_an_actor_reads_the_drawn_ground_without_a_query_rebuild` counts the refreshes,
+  and the same ray after the add does rebuild the world.]
+- **Measured, and what it does not buy** [observed: profile builds, `battle-25`,
+  `battle-50`, `goodsprings-noon` and `strip-evening`, `tools/profile/campaign.py`, A B B A,
+  2026-12-04]: the change is timing-neutral on this machine. In both battles every refresh
+  also carried a transform or body mark, so `hitvol_only` was 0.000 a frame and no refresh
+  could be skipped (battle-50: 1.98 refreshes a frame, 2.0-2.5 ms in
+  `phys::refresh_detect`; battle-25: 1.20, most of it `by_player`). In `strip-evening` all
+  refreshes are hit-volume-only and `by_cast` (0.54-0.60 a frame), but they come from casts
+  that keep actor volumes (sight), not from the actor-blind ground probes, so the count
+  did not move (0.543/0.596 after against 0.589/0.595 before). In `goodsprings-noon` the
+  refresh is 0.16 ms a frame, with `dirty_transform` at 1.000 a frame from moved keyframed
+  collision. The real cost in battles is the number of full rebuilds the transform and body
+  marks demand (#5397's remaining part), not the rays.
 - **Measured** [observed: release builds, the same exe run with and without the switch,
   this project's towns route, settled frame means, attached then standalone, counterbalanced
   order, 2026-11-03]: 23.81 → 22.56 ms (−1.25), 23.69 → 20.95 ms (−2.74) and
@@ -863,8 +998,8 @@ decides what the next query refresh costs.
     that skips it. So the tie ordering is history-dependent, as it was before;
     identical histories still give identical answers. The standalone capsules change
     which arbitrary winner a given history picks.
-  - Differential tests in `crates/fnv-phys/tests/synthetic.rs` (`hitvol_diff_*`,
-    `hitvol_ties_*`) run the same script on both representations
+  - Differential tests in `crates/fnv-phys/tests/synthetic.rs` (`hitvol_diff_*`) run the
+    same script on both representations. As first written, before #1459
     [observed: `cargo test -p fnv-phys --test synthetic hitvol`, 2026-11-03]:
     - 16 tests: 8 scenarios run twice, once exact (`hitvol_diff_*`, every compared
       value to the bit) and once relaxed (`hitvol_ties_*`: distances, points of rays,
@@ -891,6 +1026,10 @@ decides what the next query refresh costs.
       2026-11-03].
     - Canonical tie-break (time of impact, then owner): not done; issue #1459. Done
       since, see the next item.
+    - Since #1459 all 8 exact tests pass and none is `#[ignore]`d. A passing exact test
+      implies the relaxed one (it only excuses differences the exact one already
+      rejects), so the relaxed runs, `tied` and its own test were removed (#7295): 8
+      tests, one per scenario, every compared value to the bit.
 - **Canonical tie-break** [design, #1459]. First-hit `ray` and `sweep` now return, of all
   candidates, the one with the smallest time of impact and, among exactly equal times
   (the same f32), the smallest by:
@@ -1136,6 +1275,26 @@ How many fixed steps a second play takes [design: the owner's approved plan,
   buoyancy (rates over `dt`), the drawn height's spring (exact over `dt`), the ragdolls'
   and wrecks' calm rules (seconds), the residents' stuck rule (frame seconds). The step
   counts left (`steps_blocked`, `held_steps`, the status line's) are report tallies.
+- **The landing table's entries last 1/60 s at every rate** (#7152, 2026-12-10)
+  [design]: a step takes the entry whose 1/60 s holds the step's start
+  (`air::landing_index`, floor of seconds × 60). The table was read at the nearest entry
+  (rounded), which at 120 Hz took each entry half a step early and cut the slow-down
+  after a landing (the first two entries, 81 units/s) from 33 ms to 25 ms; at 60 Hz the
+  entry is the step count either way, so nothing changes there.
+- **A jump and a start at 60 and 120 Hz** (#7152, a player report that jumps and starting
+  to move felt heavier at 120) [observed: `nvf-play` tests `player::rate_feel_tests`,
+  through the whole player step with Movement Inertia off and on, drawn at 120 and at 60
+  frames a second]: a standing and a running jump peak at 61.6 units and land after
+  0.85 s at both rates; the feet follow the same heights over time to within 0.01 units
+  and the same distance (with Movement Inertia off exactly, since the landing table fix
+  above, 2.6 units apart before it; on, within 1.3 units, its spring); a start from rest
+  reaches run speed alike. The character is off the ground from the
+  jump's first step at 60, 120, 144 and 160 Hz (not counted as walking off an edge, which
+  would land it early and smooth its drawn height as the ground's). The one difference
+  drawn is the interpolation's: the player is drawn between the last two steps, one step
+  behind, 16.7 ms at 60 and 8.3 ms at 120 [design: `PhysState::draw_alpha`]. Nothing in
+  the physics makes 120 heavier; what the player felt is not found [hypothesis: a
+  frame-paced part of the view or the clips].
 - **What changes with the rate** [observed: `fnvtool phys walk` with the
   `parity-lab/inputs/layer4/move_*.walk.json` scripts scaled to the same seconds at each
   rate, and `character_rules_hold_at_every_physics_rate` in
@@ -1329,8 +1488,8 @@ means someone at the game.
 | body radius | 22 | **[observed, §6.4.1]** from `mv_diag_fence_edge`: drops rested on the fence edge 22.6 off it (radius + 0.7 shell ≥ 22.6) and fell at 25.7; the game stops 21.45 from the fence face (`move_fence_stop`, face measured to 0.05), which would give 20.75: about 1.2 apart, not explained; the candidate now stops 22.7 from the face (keeping a static shell's 0.7 from walls, no longer the terrain's 3.5) |
 | bottom shape | cone: flat tip of radius 3.2, then rising 1.58 per unit to the radius | **[observed, §6.4.1]** fitted to 26 fence-edge drops from 50 and 200 units (RMS 2.9); the depth depends on the speed of the fall, which the model does not have |
 | capsule height | 128.9, with a top mirroring the bottom cone | **[observed, capture `pc_head`, 2026-10-09]** see "Capsule height" below; crouched: not captured |
-| step height | 24 | [hypothesis]; `move_porch_steps` exercises steps of Doc Mitchell's porch; the limit needs ledges of graded heights (design open, §6.3); steps with shallow tops are climbed by the controller's own step-up (§6.9) |
-| max slope | 45° | [hypothesis]; an unattended run up steep LAND squares is possible (design open, §6.3) |
+| step height | 24 (34 for a stair's riser during a stair climb, §6.9.6) | [hypothesis]; `move_porch_steps` exercises steps of Doc Mitchell's porch; the limit needs ledges of graded heights (design open, §6.3; observer check `5797-step-height-ledges`); steps with shallow tops are climbed by the controller's own step-up (§6.9) |
+| max slope | 47° (`PLAYER_MAX_SLOPE_DEG`; actors 56°, §6.9.2) | [hypothesis] inside an **[observed]** range: the player walked up banks of 45.1–45.4° and stood below 49.3° (§6.6, leaving the water); 47 is the middle. Was 45 until #6041 (§6.9.3) |
 | jump apex | 61.6 | **[observed]** apex 61.6 above the standing feet, §6.3 (`fJumpHeightMin` reads 64) |
 | air control | gain 0.30 per 1/60 s towards the keys' velocity (full when a key was held at take-off or pressed within 4 steps after it, else 14.7 units/s); release decays with the same gain | **[observed]** `mv_air`, `mv_air2` (§6.4.1); `fJumpMoveMult` reads 0.30 |
 | landing | fixed speed profiles for 29 steps after a touchdown above 100 units/s, forward and backward | **[observed]** `mv_air`, `mv_air2` (§6.4.1); the 100 threshold and sideways landings [hypothesis] |
@@ -1441,6 +1600,28 @@ Goodsprings' 3×3 that gives 839
 references with collision against `fnvtool phys cell`'s 849 [observed: `nvforever --play`
 debug log: 18 references not in the world, the 8 that `fnvtool` also counts as Initially
 Disabled and 10 that the simulation disables through their enable parents].
+
+While a cell is loaded the same rule is applied again to every reference a change names
+(`RefChanged` → `PhysState::sync_ref`): a script's Enable or Disable of a reference names
+it and every reference under it as an enable parent, at every level
+(`script_events::effects`), and each one's collision is removed or added by its state
+then: a child set opposite to its parent gets collision when the parent is disabled and
+loses it when the parent is enabled, a child of a child follows with it, and an Enable or
+Disable called on a reference that has an enable parent changes nothing [documented: GECK
+wiki Enable and Disable notes]. A save put back names the references it holds state for
+and their children the same way (#7225). That the original removes and restores collision
+with the parent at once is [hypothesis] (no capture measures it); it is what its scripts
+rely on: Point Lookout's Calvert Mansion is 52 references under one marker, 27 of them
+opposite, and the blast's script disables the marker and enables a second one that holds
+the 44 ruined pieces [observed: `fnvtool world refs` and `fnvtool script decompile` on the
+TTW load order, #8300]. Checked in NVForever [observed: 2026-12-19, main 9483c5b068]: in
+the Northern Passage, the marker 0x0017B882 disabled by the console, rays that ended on its
+rock 0x00157B16 and its collision box 0x00157B18 pass through, and end on them again once
+it is enabled (smoke `enable-parent-collision-live`; over a save and a load,
+`enable-parent-collision-save` and `-load`); at the mansion, with the blast's own script
+run on a new game, after a load of a save made before it, and on a load of a save made
+after it, rays onto the standing house (0x0A00092A) pass through afterwards and the ruined
+pieces and the shelter's hatch (an opposite child) are stood on.
 
 An exterior square holds the references its cell record lists, the worldspace's persistent
 references standing in it, and the references placed in another square whose bounds reach
@@ -1641,6 +1822,31 @@ formula (animation, equipment, encumbrance) is unknown. The male movement clips'
 close to the measured speeds: 85.3 walking, 353.9 running, 282.5 running backwards (a
 backward share of 0.798 against the measured 0.793) [observed: animation.md §9.2];
 whether the game derives its speeds from the clips is [hypothesis].
+
+With a weapon out (#4941) [observed: capture `mv_weapon_speeds`, 2026-11-29, the owner's
+install (GOTY through Steam, xNVSE 6.4.9), save `nvfdoc`, on the same flat ground; each
+stretch from 0.3 s after the keys go down, for 1 s; `IsWeaponOut`, `IsRunning` and `MenuMode`
+read in each; walking is the Run key held with Always Run on], units/s:
+
+| Out | walk forward | walk back | walk right | run forward |
+|---|---|---|---|---|
+| nothing (the 9mm Pistol holstered) | 85.0 | 67.3 | 61.2 | 340.1 |
+| 9mm Pistol | 76.8 | 83.1 | 62.3 | 309.1 |
+| Varmint Rifle | 72.4 | 74.9 | 61.2 | 278.3 |
+| fists raised | 79.5 | 88.6 | 64.5 | 308.5 |
+| fists blocking | 78.2 | | | |
+| 9mm Pistol, left leg crippled | 86.6 | | | 262.9 |
+| the third-person clips' root speed, `mt` / `1hp` (animation.md §9.2) | 85.3 / 81.2 | 67.5 / 87.3 | 85.7 / 82.9 (`1hpleft`) | 353.9 / 353.8 |
+
+Over sixths of a second within a stretch the speed swings by about ±5% (nothing out,
+walking: 82–88). The first run of the job stood still until the add-ons' intro message
+boxes were closed; the job now closes them. Readings [hypothesis]: a weapon out does not
+scale the unarmed speed by one factor. With the pistol or fists out, walking back is faster
+than walking forward, as their back clips' root speeds are (87.3 against 81.2 and 77.5), and
+a crippled leg walks faster than the pistol's own walk. Sideways is about 0.72 of forward
+with nothing out. So the speed may follow each weapon's clips. `nvf-play` moves at 86.8 and
+344 whatever is out (running at 0.9 of that with a two-handed weapon,
+`combat.rs` `run_pace`), and sideways at the forward speed.
 
 Movement scenarios designed from this (`L4.phys.walk.*`, inputs
 `parity-lab/inputs/layer4/move_*.walk.json`, job `mv_traces`, golden builder
@@ -2274,7 +2480,8 @@ swimmer meets the shore and how fast it walks up a 27° bank out of water.
   (water at an interior's XCLW) is **reverted**: interiors have no water in `fnv-phys`
   until placed water is modelled (its extent from the model, its height from the
   reference: [hypothesis], one interior). Exterior cell water is unaffected (four places
-  agree). The renderer still draws interior water planes at XCLW (Layer 3, unchanged).
+  agree). The renderer drew interior water planes at XCLW until #8305 (2026-12-20); it
+  no longer does (world.md §8 "Interior XCLW is not water").
 
 **Should `phys walk` apply the stroke cycle by default?** (decision 2026-10-08) No: a
 segment swims at its `swim_velocity` unless it names a `stroke`. The game's speed follows a
@@ -2475,6 +2682,35 @@ just above the surface. A human check in the game would settle the depth: walk i
 Mead at Boulder Beach (east from (56992, 37536)) and note where swimming starts. The bed
 falls about 12°, 44 below S at 256 units out, 140 at 768.
 
+**Actors standing on the bed** (2026-11-21, #2980). Actors give the controller no
+vertical input, so the rule above leaves an actor whose character is live on a bed deeper
+than `wade_depth` swimming from that character's first step, held at the bed with no
+buoyancy, and it played its swimming idle (`mirelurkking\swimidle.kf` for a lakelurk)
+whenever it stood still there. Only an actor on its way keeps a character: `residents.rs`
+takes it from an actor that stands idle, and from a fighter that holds its ground in
+range (`fnv_ai` alert, `Search::Holding`, activity There) unless an attack carries it;
+such an actor plays its standing set whatever the water. A swimmer stands still with a
+character only for moments (waiting at the end of its way for a target that moves). Whether this swimming idle is the T-pose reported for idle lakelurks
+in #2980 is therefore not shown [hypothesis]; the pose watch (test aid
+`NVF_PLAY_TEST_POSE_WATCH`) and the base layer warning (`actor base layer fault`) report
+what a lakelurk plays. The physics is unchanged (the player's and every swimmer's depths
+stay as above). The animation reads the swimming state otherwise: an actor whose
+character swims with its feet within 2 units of the support under them
+(`Character::ground_gap`, 0 against the bed, at least 9 for a swimmer floating at
+`float_depth` over a bed deep enough to swim on), standing still (slower than
+`STAND_SPEED`, no walk or run playing) and with its stop faded into the swimming idle,
+plays its standing clips; setting off, it walks on its standing walk until that has faded
+in and then changes to the swimming walk, so no clip still showing is cut off (and while
+such a change of set fades a creature's walk waits for the fade's end; other changes of
+set start it at once as before); moving, it swims
+on its swimming clips as before
+(`engine/nvforever/src/swimming.rs`, `rests_now`) [design]. "Swimming is when your feet do
+not touch solid ground" [documented: GECK wiki fSwimRadiationDamageMult]; how the original
+poses such an actor is observer check 269 [hypothesis]. Smoke `lakelurk-idle-pose` (idle,
+no character) and `lakelurk-rests-on-bed` (following the player in, with one; it depends
+on a lakelurk standing still while it keeps its character, so its checks are marked
+known failing until a run shows one).
+
 **Placed water** (2026-10-08) [observed: the masters and `Fallout - Meshes.bsa`, read-only].
 The reference in `NVDLC03SLH2OINT` is REFR 0x03014467, base PWAT 0x03014465
 (`NVDLC03CleanWater2048x2048`: OBND ±1024 × ±1024 × 0, MODL
@@ -2660,7 +2896,7 @@ Large-creature spacing is measured below (#2535). What the engine does is [desig
   took the same spot). The navmesh walker meets nobody, and it walks the last stretch
   to every place, every actor away from the player and any the controller gave up on.
   After each AI update, two living actors standing or walking closer than 18 units each
-  (36 between them) are moved apart, at most 80 units a second, along the navmesh (not
+  (36 between them; a wide creature its own width, below) are moved apart, at most 80 units a second, along the navmesh (not
   off it): half the way each, or all of it for the one that may move when the other is
   walked by the character controller or rooted. Actors on furniture are left out. One
   within 52 units of its path's end that touches another counts as arrived and stands
@@ -2709,6 +2945,21 @@ second. Upstream main showed no such dip in its runs.
 moving ones, and the change from walking to standing can let one creature
 pass briefly into the other. Both are left for the follow-up on the character
 controller's movement path.
+
+[design: `fnv_ai::apart`, `residents::think`, #2535, 2026-12-13] Keeping actors
+apart uses the same widths. A creature with a published BBX width
+(`PhysState::actor_block_radii`) is kept that width (at least 18) from the others,
+not 18: two such creatures the sum of their widths, a creature and a person its
+width plus 18. This holds where no block does: for a creature standing still
+(its character removed), and one walked on the navmesh (away from the player, the
+walker's last stretch, one the controller gave up on). Its reach for arriving
+beside another near its path's end grows by twice its extra width. Since #3341
+(2026-11-22) a fighting creature is walked by the character controller to the
+end of its walk, so a chasing pair meets the widened blocks; the 7–39 unit dips
+and 62–64 unit chase above were measured before both changes. Whether a chasing
+pair now holds about 113 units in the running game is not measured yet: observer
+check 2535-wide-creatures-moving-apart asks the original, and a NVForever run of
+the `radscorpions-spacing-cadence` spot with the player backing away answers ours.
 
 [observed: FalloutNV.esm and Fallout - Meshes.bsa, fnvtool esm decode / nif decode,
 main session 2026-11-15] The radscorpion skeleton's BBX centre is (0, 0, 30.21),
@@ -3017,6 +3268,103 @@ threshold or sits in its gap until a jump.
   beyond the lip carried the character over, so it guards the rule without having failed);
   smoke scenario `caravan-door-walk-out`.
 
+### 6.9.3 Lonesome Road's false stair: the player's slope limit (issue #6041, 2026-12-05)
+
+A player report (R-J3GHCM6Q, 0.9.1) had the player stuck on a slope on the way to the
+Advanced Riot Gear in The Divide, at (7997, 7957, 18635), cell 0x04002FD8 of
+`NVDLC04Road02World`; the player used `tcl` to get past.
+
+- **The slope** [observed: `fnvtool phys cell --ray`, `phys walk`]: the collision-only
+  ramp `NVDLC04FallenBuildStairColl` 0x0400CA76 (model
+  `nvdlc04fallenbuildstaircoll.nif`, node `NVDLC04_FalseStair-Collision`) laid over a
+  fallen building's stairs, rising from about (8058, 8173, 18389) to (8351, 7157, 19669).
+  Rays down along its climb find treads of **45.51°** (normal z 0.701), each about 20
+  units long, between risers of 68° and 5–7 units.
+- **Cause**: the player's slope limit was 45°, so every tread was a slope too steep to
+  climb and the risers gave the step-up (§6.9) no walkable top. Walking up from 0.2 and 0.3
+  of the way along it, the player stayed where it was (moved 9–21 units, ending 4–21
+  lower); with a limit of 46, 47, 48 or 49 it walked to the top (517 units in 6 s at walk
+  speed).
+- **Fix** [hypothesis inside an observed range]: the player's limit,
+  `fnv_phys::character::PLAYER_MAX_SLOPE_DEG` (the default of `CharacterParams`), is 47°.
+  The original's player walked up banks of 45.1–45.4° and stood below 49.3° and 58.3°
+  (§6.6, `lm_45`, `lm_49`, `lm_58`), so its limit lies between 45.4 and 49.3; 45 was below
+  that range and 47 is its middle. Actors keep 56° (§6.9.2).
+- **Checked**: test `character_respects_slope_limit` (25° and 45.5° climbed, 49.5° and 60°
+  not); smoke scenario `lr-false-stair-player-walk` walks up the stair with
+  `crates/fnv-phys/scripts/lr_false_stair_walk.json` and `..._run.json` (the player's own
+  parameters).
+
+### 6.9.4 Ranger Station Charlie's mobile home: the plank under the door header (issue #6053, 2026-12-09)
+
+In the mobile home `MobileHomeASNV` 0x000BB9A2 the plank `WoodPlanksGroup01` 0x000CD1B0 pokes
+into the doorway; its top end lies 19 units over the floor (6864 on 6845), right under the
+door's header, whose lower edge is about 6990 [observed: `fnvtool phys walk`, vertical rays].
+With the player's measured height (§ "Capsule height", 130 below a ceiling) the doorway is a
+few units too low once the plank lifts the player: NVForever's character gets out in 4 of 51
+walks [observed: `fnvtool phys walk`, 2026-12-05].
+
+**The original lets the player through** [observed: capture job `o37f_trailer_walk_6053`, save
+nvfstrip, `cow WastelandNV 1 -12`, the player set inside at z 6850 facing heading 135, forward
+held 3.5 s by `HoldControl 0`, GetPos every 3 loops; 2026-12-09]:
+
+- From the middle of the doorway, (4176, −49106) and (4188, −49121), the player got out every
+  time: running (the save's always-run), walking and sneaking (running). Along the walk the
+  feet stay at 6845.6 to about 50 units from the start, rise onto the plank to **6864–6870**
+  at 70–100 units (6865.1 at the highest sample walking, 6869.7 sneaking), then go down the
+  plank and the ground outside (6820 at 210 units). The rise is smooth, a few units a sample:
+  no stop and no dip under the header.
+- From 62 units to the side, (4146, −49164), the player stopped 56 units out at floor height
+  (6845.6) walking and running, and at 6861 sneaking, against the door frame, and stayed
+  there for the rest of the 3.5 s.
+- Walking in from outside (from (4296, −49226), heading 315) went up the plank (6863.9 at its
+  top) and down onto the floor inside.
+
+So the original's player passes under the header with the feet at 6865–6870, a head of
+about 130 units reaching 6995–7000, above the header's measured lower edge (about 6990).
+Either the header's collision lies higher than the vertical rays found, or the original's
+character leaves the head some give over a ledge it is stepping up [hypothesis; neither is
+measured]. NVForever should let a character through the middle of this doorway in every gait;
+the engine change is #6053.
+
+**Cause in NVForever** [observed: `fnvtool phys walk` with a debug trace of `plan_move`,
+2026-12-13]. Measured more finely with `fnvtool phys cell --ray`, the header is a sawtooth: its
+inner face slopes down outwards to a lip about 6994.7 high, about 63 out from (4176, −49106) along
+heading 135. Beyond the lip the outer eave starts again at 7045. The trailer's floor ends about 2
+further out, and the plank's upper end (6864 + its shell) starts about 3 beyond that.
+The original's feet rise slowly, from about 56 to 79 units out (6846 → 6864), so they are still
+about 6851 under the lip. Ours ride the cone bottom up the plank's end and reach 6863 at 66 units
+out, while the head's flat top is still under the lip.
+The cone then rests on the plank's edge (a contact 58° from level, not walkable), and the
+step-up that would carry it over had 0.9 units of headroom against its `MIN_STEP_UP` of 1.0.
+The character slid along the edge into the door jamb. A character 128 tall gets out, ours at 128.9
+does not. Walking in, the head met the lip from the plank's upper end before the feet were off it.
+
+**Now** (`fnv_phys::character`, `HEAD_GIVE` = 6) [hypothesis: the original's head gets through
+here, by what means is not measured]. A step-up the headroom held back is tried again with the
+head tucked by 6 units. So is a grounded move held back with the head against something above
+when walkable ground a step lower lies 19 ahead. The controller then moves the shorter shape until
+the whole height fits again, with the skin to spare above the head. The body's own collider keeps
+the whole height. A tucked step-up must rise (at least `MIN_STEP_RISE`). A lintel over level floor
+within the give still stops the character (test `a_lintel_over_level_floor_still_stops_the_head`).
+
+**Checked**. With `fnvtool phys walk` at the real doorway, 17 lanes 5 apart across the
+doorway's middle (−40…40 from (4176, −49106) across heading 135) were run at headings 120, 135 and
+150, at run pace (344) for 3.5 s:
+
+| | before | after |
+|---|---|---|
+| lanes out of 51 | 3 | 47 (the 4 left run into the door frame at 62-69 off the middle) |
+| the observer's two spots, running / walking / sneaking | 0 / 0 / 1 of 2 | 2 / 2 / 2 of 2 |
+| the spot 62 off-centre, all gaits | stopped | stopped (as in the original) |
+| in from (4296, −49226), heading 315, running / walking | 0 / 0 | 1 / 1 |
+
+The feet peak at 6863-6865 on the plank. Tests `character_walks_out_onto_a_plank_under_a_door_header`
+and `character_walks_in_off_a_plank_under_a_door_header` (a synthetic doorway laid out from these
+rays; both stall with the give off), smoke `trailer-plank-walk-out`, `trailer-plank-sneak-out`.
+Not matched: the original's slower rise onto the plank itself. Walking in, ours drifts about 20
+sideways where the original walks straight.
+
 ### 6.8.1 Dead actors' characters, small actors' characters (playtest list 7 items 14 and 35, 2026-10-23)
 
 - **Item 14** [observed: owner, "bodies glide along the floor ... like they are still
@@ -3051,6 +3399,169 @@ threshold or sits in its gap until a jump.
   never met the player (ragdoll.md). Smoke `mantis-nymph-step-on`. Not done: the player
   does not step *onto* a living small creature (its block stops the player at 32 units
   from a nymph; the nymph's own script kills it at 50, so in that cell this never shows).
+
+### 6.9.4 Pinned between boulders: freed to the nearest free spot (issue #6935, 2026-12-09)
+
+**Report** [observed: player report R-966B2865, 0.9.2]: north-west of Goodsprings (WastelandNV
+cell -13,1) the player could not walk or jump out of a hollow ringed by boulders and used
+the console; the report's snapshot puts the feet at (-50903, 7008, 8339).
+
+**Where** [observed: `fnvtool world refs`, `fnvtool phys walk`, 2026-12-09]: two placed
+`NVNRockCanyon12` boulders, 0x00122057 at (-50892, 7076, 8320) and 0x00122058 at (-50837,
+6942, 8373), both tilted 0.2-0.34 rad about x and y, leave a slot over the landscape
+between them. Their collision is one closed packed triangle mesh each (84 triangles, every
+welded edge shared by two). A character falling between them from their tops (placed at
+(-50950, 6960, 8440) and walked north-east, or placed at (-50870, 7071, 8409) and walked
+south) comes to rest on the landscape at (-50903, 7008, 8340), touching both. There every
+sweep in 8 directions at run speed, the step up and a jump moved it 0 units, 8.5 s on end;
+an upward cast of the shape meets rock at once, 45.9 units above the feet (in its lower
+half: a face leaning over its side within the controller's contact distance), and no
+step of 8 units in 16 directions makes headway. The arrival puts a character placed at
+(-50903, 7008) in the same spot (`--pos`), where the run's feet stayed at the end
+[observed: smoke run before the fix].
+
+**Original** [hypothesis]: no capture; the original's player is not known to be caught so
+there (no other report). Its controller's shape is not ours (§6, capsule height), so
+whether the same slot would hold it is open.
+
+**Rule** [design, `fnv_phys` `Character::free_when_pinned`, on for the player only]: a
+character on the ground, out of the water, asked to move or jump, whose step makes no
+headway (under 0.25 units) while its shape cannot rise 1 unit because what is above meets
+it in its lower half (a ceiling at the head never counts) is pinned; after 0.5 s pinned
+(`PINNED_SECS`), if a step of 8 units in none of 16 directions makes headway, it is put on
+the nearest spot where it stands and fits (`character_spot`, from the feet's level or 48
+above) and is not pinned again: rings 8 units apart out to 96, each tried first in the
+direction asked. Log line `physics: the player was pinned by the feet at (..) under an
+edge N units up; put at (..)`. In the slot it is put 8 units away on a boulder's edge and
+runs on in every direction [observed: `fnvtool phys walk` with `"free_when_pinned": true`].
+The parity-checked walks do not set it, so their rules are unchanged. Smoke
+`boulder-hollow-walk-out`; tests `a_player_pinned_in_a_slot_is_freed`,
+`a_player_against_a_wall_or_under_a_low_ceiling_is_left_where_it_is`.
+
+### 6.9.5 The Bison Steve Hotel's stuck spots (issue #7876, 2026-12-13)
+
+**Reports** [observed: player reports store, `player_stuck` anomalies, builds 0.9.1-0.9.2]: 13
+on 6 installs, all in `BisonSteve02`, the feet rounded to 50 units: (1050, −3150, 550) 5 times
+on 2 installs, (1600, −2750, 350) 3, (−750, −1550, 250) 3, (50, −3150, 250) 1, (1050, −1950, 650) 1.
+The anomaly fires when a movement key is held 5 s and the feet move under 10 units: it
+cannot tell a trap from a player pressing against a wall.
+
+**How it was checked** [observed: `fnvtool phys walk`, 2026-12-13]: around each spot, walks
+from a grid of starts 30 apart (±120) in 16 directions at run (344) and walk (86.8) pace,
+1.5 s each and started 60 above the floor (so some land on the way, as after a jump). From
+each end within 60 units of the spot, 8 tries to walk away for 1 s. An end is trapped if
+none moves 10 units. Then in game, at each spot, a 2 s run and a 2 s walk in 8 headings
+(test aids `GOTO`, `LOOK`, `MOVE`; the move aid's log line gives the feet).
+
+- **(1050, −3150, 550): a trap, fixed by #7815** (§6.9.4, the head give). The rubble pile
+  0x000D7145 has a dip under the fallen floor slab 0x000D7141 (`HtlRmFloorHolePlatform01`).
+  The slab's underside slopes down southwards, from about 709 at y −3114 to 687 at y −3140
+  (x 1071). The rubble chunk 0x000E4500, a block about 9 high (top 561.3, y −3111…−3091),
+  closes the dip to the north under the slab's lower edge. A character that lands in the
+  dip, for example running south off the chunk, stops at about (1071, −3130, 559). Before
+  #7815 every way out failed: north the step onto the chunk held the head under the slab;
+  west is the hallway wall; east and south the slab comes lower. Running out moved 6 units
+  and walking out 173 (fnvtool built before #7815). On main, the step-up with the head
+  tucked climbs the chunk: running north from the same spot goes 686 units, walking 173,
+  in game too, and the search finds no trapped end at either pace. Smoke
+  `bison-steve-rubble-dip-run-out`, `bison-steve-rubble-dip-walk-out`.
+- **(1600, −2750, 350): climbing a bookshelf.** `ShelvesWooden01` 0x000D72C5 and its top
+  0x000D72C4 collide board by board, with tops about 26 apart (266.6, 292.8, 318.8, 348.0,
+  374.8, 400, 430). Jumping repeatedly into the shelf from the south climbs the boards' front
+  edges to feet 322-382, and pressing on stays there. Walking away always works. Behind the
+  shelf, the slot to the wall `HtlRmCorInExSmR01` 0x000D7300 is 26-38 wide, too narrow for
+  the capsule (44). Whether the original's player climbs the shelf so is not known
+  [hypothesis].
+- **(1050, −1950, 650): climbing the fire hose box.** Jumping west into the hallway wall
+  perches the feet at 586-660, on a walkable sloped ledge along the wall (top 613, 27°) and
+  the fire hose box 0x000AFACB (top 680, a steep face at its south end). Walking away always
+  works.
+- **(−750, −1550, 250): a room corner.** In game, west and south-west move 1-3 units, into
+  the corner of `HtlRmCorIn01` 0x000D717E. Every other heading moves 49-378 units.
+- **(50, −3150, 250): a pit left by a jump.** `CollisionMarker` 0x000D7199 is a plane,
+  XPRM bounds (128, 1, 128) at (128, −3168, 384), across the corridor from x 0 to 256 and
+  z 256 to 512. In front of it the rubble 0x000D7127 (floor 258-264) lies in a basin
+  about 35 deep: to the north and east is the face of the fallen floor slab 0x000D70EB
+  (`HtlRmFloorHolePlatform02`), rising from 270 to 298 at 61° (steeper than the player's
+  47°, and higher than a 24 step); to the west is the hallway wall 0x000D711B's 48° foot;
+  to the south is the plane. Running south over the rubble with jumps lands the player in
+  it, at about (45, −3144, 263) (3 of 24 runs). From there every walk moves 15 units or
+  less, in game too. A jump north leaves it: from (42, −3135) it goes 594 units, and from
+  (45, −3144) the first jump lands at (42, −3135). Not changed: the slab is too steep to
+  walk by the slope rule, and the marker is in the data, so the original stops the player
+  at the plane too [hypothesis: §4.1, what a CollisionMarker plane does; whether the
+  original's player can land in the pit is not known].
+
+### 6.9.6 The neoclassical stairs' 32-unit top riser (issue #5797, 2026-12-14)
+
+Players reported (project Discord, The Pitt's Haven Entrance and Dukov's Place, TTW, v0.9.0)
+that the neoclassical "free stairs" stop the player on the twelfth tread; only a jump gets
+onto the landing.
+
+- **The stairs** [observed: issue #5797, `fnvtool nif decode` of the packed tri-strip
+  collision's up-facing triangles, Havok scale 7]: `neormpitfreestairs01.nif` (the same
+  in the Fallout 3 and New Vegas archives) and The Pitt's
+  `dlcpittneormpfreestairs01.nif` have treads at 24, 48, ... 288 and the landing at 320:
+  twelve risers of 24, then one of 32. Placed in FalloutNV.esm at
+  `HooverDamIntODeckStairs` (four, one of them 0x001321AC), in Fallout3.esm in the cells
+  `MuseumTech02NEW`, `MuseumTech01NEW`, `Tenpenny01`, `Tenpenny01Attack`,
+  `MuseumAmerican01`, `PFallsEulogysPad` and `DukovsPlace01`, and in ThePitt.esm at
+  `DLC01TowerEntrance` [observed: `fnvtool world refs
+  --interiors`, issue #5797]. The tread depth is not in the issue; the tests walk 16 to 32.
+- **Cause**: `step_height` is 24 [hypothesis]. rapier's autostep, `step_up_move`'s lift
+  and the crest rule all stop at 24, so the cone stood on the twelfth tread with its
+  side against the 32-unit riser. The original lets the player walk up these stairs
+  [hypothesis: the player reports; not measured in a capture]. Actors walk with the same
+  controller (`plan_move`, `npc_params`), so followers and NPCs stopped there too.
+- **What the controller did with ledges before** [observed: synthetic runs of
+  `CharacterParams::default()` at 60 Hz into a box ledge from level ground, 2026-12-14]:
+  how high a ledge the character gets onto already depends on its speed. The cone's face
+  perches on the edge and `step_up_move` climbs on from the perch. At 30 units/s it gets
+  onto none of 28 to 34. At 77 to 200 it gets onto 28 and 30 (at 115.5, 30 only past a
+  short landing), not 32. At 250 it gets onto 32, and at 344 onto everything up to 36.
+  This change leaves that as it is (the tests compare it); it is not measured in the
+  original.
+- **Fix** (`CharacterParams::stair_step_height`, `StairClimb`, `step_up_move`'s tall step)
+  [design]: a riser above `step_height` and up to `stair_step_height` (34
+  [hypothesis]: the 32 riser and a margin) is climbed only if all of the following hold:
+  - **A stair climb is under way.** A walkable footing at least 12 above the one
+    before (half a 24 riser), rising more than the slope limit allows over the distance
+    walked between them, counts as a step up. After one, a tall riser is climbed while
+    the character has walked less than 64 on the ground (past a tread's depth). Leaving
+    the ground, swimming, a jump or a placement ends the climb. A cone perched on a
+    tread's edge (treads shallower than the radius 22, run up fast) has that tread as its
+    footing, but only when it is no more than `step_height` above the last footing. The
+    cone's face rests on a 32-unit box's top edge from the ground too, and that edge
+    starts no climb.
+  - **The top is one to stand on.** It is a walkable top (no crest, no gap fallback)
+    within 34 of the tread the character stands on. It is found at the axis or just past
+    the radius ahead (the cone meets a riser this high with its full radius, so the
+    axis rests the radius short of the edge), and it reaches `step_width` (22) beyond
+    that at the same height within 2. A thin wall, a railing panel and a wall's narrow
+    top are not climbed.
+  - **It is measured from the tread.** The height counts from the tread the character
+    stands on, or the tread whose edge the cone rests on, not from perched feet.
+
+  `step_height` stays 24 and the crest rule (§6.9.2), the thin-wall limits (#2511) and
+  rapier's autostep are unchanged. Every ledge met from level ground, and one met past
+  the end of a climb, ends the walk exactly where it did before. Actors get the same
+  default (`npc_params` takes `CharacterParams::default()`). `fnvtool phys walk`
+  scripts can set `stair_step_height`; 24 turns the rule off.
+- **Checked** [observed: `crates/fnv-phys/tests/stair_risers.rs`]: the staircase built as
+  boxes and as one triangle mesh, treads 16, 20, 24 and 32 deep, at 115.5, 150 and
+  344 units/s at 60 Hz, 115.5 at 30 Hz and 344 at 144 Hz, from three starts, for the
+  player and an actor. All 120 walks reach the landing (24 of 120 with the rule off:
+  only some fast runs), with no landing from a fall. With the rule off the walk at
+  150 units/s stops on the twelfth tread. Ledges of 26 to 36 met from level ground, and
+  ledges of 28 to 34 met 300 past two steps, end where they did with the rule off, at
+  speeds from 30 to 344. A 40 riser at the top of a stair, a zero-thickness wall of 28 or
+  32 and a 10-thick wall of 32 on a tread stay walls. Walking down the stairs works. Not
+  run (no game data on the machine that made the change): `fnvtool phys walk` up the
+  placed stairs at Hoover Dam, smoke, the parity lab.
+- **Open**: the original's step height and whether it has a separate stair rule at all.
+  Observer check `5797-step-height-ledges` asks for ledges of 24, 28, 32 and 36 walked and
+  run into, from level ground and at the top of a stair. If the original climbs 32 from
+  level ground, `step_height` itself should rise and this rule can go.
 
 ### 6.10 Heavy bodies do not give way to characters (playtest list 7 item 37, 2026-10-23)
 
@@ -3214,6 +3725,62 @@ walked 145 → 88. Runs are unchanged (the road run's view 290 for the body's 36
 cost: walking, the body is drawn up to 22 units off the feet for a moment after those
 drops, and 9.1 over the top of a 30° slope (6.6).
 
+### 6.11.1 Actors and corpses under a road deck (issue #6651, 2026-12-14)
+
+At Grub n' Gulp Rest Stop (cell GrubnGulp 0x000DDEEA, WastelandNV (1, 14)) the navmesh
+(NAVM 0x0015FA02, triangle 280872) runs about 30 units under the top of the static road slab
+HighwayEndCap01 (0x000F0E5B): at (4860, 58950) the navmesh is at z 4201.5, the deck's
+collision at 4230.95 and the terrain at 4176.00 [observed: `fnvtool nav near`, `fnvtool phys
+cell --drop`, issue #6651]. The slab's collision is a zero-thickness triangle mesh whose deck
+triangles face up and down [observed: issue #6651]. Two things went wrong there
+[observed: `nvforever.exe`, issue #6651]:
+
+- An actor drawn standing without a character (no AI packages, so no character body) at the
+  navmesh's height had its feet looked at only downwards (`PhysState::standing_drawn_feet`,
+  REST_TOLERANCE §6.2): nothing rests within 5 units under them, so it was drawn at the
+  navmesh's height, 30 units inside the slab, its knees buckled by foot IK up to the deck.
+- Killed there, its ragdoll started straddling the deck. The start's lift (§4.3, #2753) and
+  the fell-through guard (`FELL_THROUGH`, 150 units) measure against the terrain only; the
+  pose is over the terrain, so neither moved it, and it wedged into the slab and did not
+  settle.
+
+How the original game resolves this is not known: whether it draws such an actor on the deck,
+at the navmesh's height or moves it, and where such a corpse comes to rest [hypothesis;
+observer check 6651-actor-under-a-road-deck]. So [design, #6651; `engine/nvf-play/src/phys/
+deck.rs`]:
+
+- **A deck** is a fixed (not dynamic), near-level (its normal within about 45° of the up or
+  the down axis, `DECK_MIN_COS` 0.7, either way up because of the mesh's mixed triangles)
+  collision other than the terrain and the actors, whose top lies over a point by at most
+  `DECK_REACH`, 40 units: the first collision a ray straight down meets, which must not
+  start inside a solid. 40 is over the 29.5 observed at Grub n' Gulp and under the height of
+  every character but the smallest, so a body standing at such feet would be inside it.
+- **Feet stand on nothing** when no collision (the terrain included) lies within
+  `DECK_FOOT_GAP`, 12 units, under them, from a ray that starts 1 unit over them and not
+  inside a solid. Navmesh and authored heights lie within a few units of the floor they were
+  made on (up to 8 off the smoothed landscape, #2149); 25 units of air lay under the navmesh
+  at Grub n' Gulp. A radroach under a table stands on the floor and is not put on the top.
+- **An actor drawn standing without a character** (not at furniture) whose feet do not rest on
+  the collision and stand on nothing under a deck is drawn on the deck's drawn surface (a
+  negative drawn sink); its feet, and with them the reference's position and every query, are
+  not changed. Feet resting on the collision, feet under a deck more than 40 units over them
+  (a bridge) and feet with footing keep the rules before.
+- **A ragdoll about to start** whose pose is not under the terrain (that lift comes first) and
+  whose lowest body has a deck over it, seen from over the pose's highest body (a pose wholly
+  under a table top sees none), and stands on nothing, is lifted whole until each body with a
+  deck over it is 5 units (`START_CLEARANCE`) over the deck: `ragdoll: actor … starts with bone
+  … under a deck over it: lifted N units onto …`. A saved pose is lifted only past 20 units
+  (`SANK_NOTE`), as under the terrain.
+- **The fell-through guard's recovery** lifts a corpse onto what stands on the terrain where it
+  last lay (the first collision a ray finds coming down from 100 units over the terrain,
+  `PhysState::surface_over`: a rock, a road deck) and `LIFT_ABOVE` over it, rather than onto
+  the bare terrain, which at Grub n' Gulp lies inside the slab. The guard's trigger stays the
+  terrain's: a corpse lying on the terrain under a bridge deck has fallen off it, not through.
+- Not changed: the static triangle meshes are still built without rapier's internal-edge fix
+  (`TriMeshFlags::FIX_INTERNAL_EDGES`, which the terrain uses); a body that straddles a
+  zero-thickness mesh after the start can still catch on it. A character (`PhysMover`) is
+  placed by `PhysWorld::character_spot` (#4826, #4849) and is not touched here.
+
 ### 6.12 Fall damage (playtest list 7 item 21, 2026-10-23; `engine/nvf-play/src/falls.rs`)
 
 - **Settings** [observed: FalloutNV.esm GMST]: `fJumpFallHeightMin` 600,
@@ -3375,7 +3942,9 @@ instead, scaled by the stroke cycle of its optional `stroke` (`"forward"`, `"bac
 `"side"`; `fnv_phys::swim`, §6.6) counted from the first swimming step with a non-zero
 `swim_velocity`; without `stroke` the speed is constant (§6.6 says why that stays the
 default). A segment's optional `place` ([x, y, z]) puts the feet there before its first
-step, keeping the swimming state, as the game's `SetPos` does. Output:
+step, keeping the swimming state, as the game's `SetPos` does. A top-level
+`"free_when_pinned": true` frees the character when pinned, as the game's player is
+(§6.9.4); the output then has `freed` (`step`, `from`, `to`, `overhang`). Output:
 the `phys cell` document's world fields (`cell` ... `refs`, with `params` and `character`
 as used), then
 
@@ -3510,4 +4079,16 @@ on by default), `engine/nvf-play/src/collision_view.rs` (drawing, Bevy gizmos).
   a collider came or went, or every 2 s; the rest are gathered after each physics step and
   drawn each frame. The log line `collision view: <n> segments within <r> units …` (at the first
   draw, then every 10 s) gives the counts per kind and the mean gather time.
-- Smoke: `collision-view` in `tools/smoke/scenarios.toml`.
+- Smoke: `collision-view` in `tools/smoke/scenarios/`.
+
+
+### Code mod fall damage hook
+[design] A crate-level landing damage calculation applies the actor's fall
+multiplier before `FallDamageInput { actor: u32, base: f64 }`, which returns
+`FallDamageOutput { damage: f64 }` in nonnegative health points.
+
+[design] Live landing damage invokes the hook after the fall rules and both the
+actor and power-armor multipliers, before the engine applies damage.
+`FallDamageInput` carries the landing actor's form ID and the resulting damage
+in health points. The output must be finite and within `0..=f32::MAX` health
+points.

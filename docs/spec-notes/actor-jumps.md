@@ -116,6 +116,13 @@ the controller climbs, 24) and at 69.6 (8 above a jump's apex). Something low an
 high (`obstacle_jumpable`) makes it jump. Other actors and the player do not count (it
 walks round them, `fnv_ai::apart`). Actors on the navmesh surface meet no obstacles.
 
+It does not jump when the jump would leave it standing on top of the obstacle off its way:
+a probe straight down a body's radius past the obstacle's face finds a surface more than
+a step above its feet, and the point of its path it walks to is not up there
+(`obstacle_lands_on_top`). A desk or a table in a room is walked round, not jumped onto
+(issue #5683: Boone, following the player, jumped Julie Farkas's desk and stood on it); a
+fence is still cleared and a high step its way climbs still jumped.
+
 ## 5. The body in the air [design on §2]
 
 - In the air (`actor_jumps.rs`): a walker flying over a ledge; a character off the ground

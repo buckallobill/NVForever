@@ -22,7 +22,7 @@
 //! ripple uploads: they do not go through the image asset.
 
 use crate::sky::SkyState;
-use crate::water::{DistantWater, WaterCache, WaterMaterial};
+use crate::water::{DistantWater, WaterCache, WaterMaterial, WaterRemaps};
 use crate::world::{bevy_to_game, Streamer, WorldData};
 use bevy::asset::RenderAssetUsages;
 use bevy::prelude::*;
@@ -56,6 +56,11 @@ const WAKE_ABOVE: f32 = 40.0;
 /// (300 units/s), and that a body crossing the surface applies once [tuned].
 const WAKE_PER_STEP: f32 = 0.03;
 const SPLASH: f32 = 1.0;
+
+/// Where the body is followed: the worldspace (FormID), the interior cell and
+/// [`Streamer::travels`] (door travels so far). Loading a save starts nvforever again
+/// (nvf_play `save.rs`), so it needs no key here.
+type Place = (u32, Option<u32>, u64);
 
 /// One damped wave simulation on the grid.
 struct Sim {
@@ -202,6 +207,8 @@ pub struct Ripples {
     rng: u64,
     /// The body's last position and its height relative to the water.
     last: Option<(Vec3, f32)>,
+    /// Where the body was last followed ([`Place`]).
+    place: Option<Place>,
     types: HashMap<u32, Option<Water>>,
     configured: Option<u32>,
     texture_dirty: bool,
@@ -220,6 +227,7 @@ impl Ripples {
             drops: 0.0,
             rng: 0x9E37_79B9_7F4A_7C15,
             last: None,
+            place: None,
             types: HashMap::new(),
             configured: None,
             texture_dirty: false,
@@ -244,6 +252,30 @@ impl Ripples {
         // Active waves retain the existing upload timing (the next fixed step).
         // If moving the grid removed the last wave, no step will dirty it again.
         self.texture_dirty |= was_active && self.rain.at_rest && self.wake.at_rest;
+    }
+
+    /// Start over in `place` when it is not the last one: a door travel, a fast travel,
+    /// `coc` or a worldspace switch moved the body without crossing the space between,
+    /// so its last position is not where it came from and the waves are another place's.
+    /// The body's last position goes (no splash from the jump) and both grids come to rest
+    /// (their zeros uploaded, when they held waves). Returns whether it started over.
+    fn arrive(&mut self, place: Place) -> bool {
+        if self.place == Some(place) {
+            return false;
+        }
+        self.place = Some(place);
+        self.last = None;
+        let was_active = !self.rain.at_rest || !self.wake.at_rest;
+        if was_active {
+            self.rain = Sim::new();
+            self.wake = Sim::new();
+            self.texture_dirty = true;
+        }
+        // Read the new place's water type's settings again.
+        self.configured = None;
+        self.acc = 0.0;
+        self.drops = 0.0;
+        true
     }
 
     fn step(&mut self) {
@@ -295,7 +327,8 @@ pub struct RipplesPlugin;
 
 impl Plugin for RipplesPlugin {
     fn build(&self, app: &mut App) {
-        app.add_systems(Startup, setup_ripples).add_systems(Update, update_ripples.after(crate::world::stream));
+        app.add_systems(Startup, setup_ripples)
+            .add_systems(Update, update_ripples.after(crate::world::stream).after(crate::water::distant_water).run_if(nvf_play::photo_mode::view_live));
         if let Some(render) = app.get_sub_app_mut(RenderApp) {
             render
                 .init_resource::<RippleUpload>()
@@ -358,7 +391,7 @@ fn extract_ripples(ripples: Extract<Option<Res<Ripples>>>, mut upload: ResMut<Ri
 /// image's first preparation (start-up) the write waits ([`RippleUpload::take_write`]).
 /// The unit tests cover what is written when and where the system runs; the GPU write
 /// itself needs a device, and is covered by the smoke scenarios with rain and water
-/// (tools/smoke/scenarios.toml, those that list ripples.rs) [design].
+/// (tools/smoke/scenarios/, those that list ripples.rs) [design].
 fn write_ripples(mut upload: ResMut<RippleUpload>, images: Res<RenderAssets<GpuImage>>, queue: Res<RenderQueue>) {
     let gpu = upload.image.and_then(|id| images.get(id));
     let Some(bytes) = upload.take_write(gpu.is_some()) else { return };
@@ -394,12 +427,18 @@ fn update_ripples(
     ripples: Option<ResMut<Ripples>>,
     cache: Res<WaterCache>,
     mut materials: ResMut<Assets<WaterMaterial>>,
+    remaps: Option<Res<WaterRemaps>>,
 ) {
     let (Ok(cam), Some(mut rp)) = (camera.single(), ripples) else { return };
+    // A travel or a worldspace switch: start over before following the camera there.
+    rp.arrive((world.world, streamer.interior, streamer.travels));
     let cam_game = bevy_to_game(cam.translation());
     // The moving body: the player's feet when playing, else the camera.
     let body = player.as_ref().map_or(cam_game, |p| Vec3::from_array(p.feet));
-    let surface = if streamer.interior.is_none() { dw.surface(&world, cell_of(body.x, body.y)) } else { None };
+    // The water the body's cell draws, No LOD Water cells included (`near_surface`), in
+    // the type RemapWaterType gives it, as the planes are drawn (`water_material`).
+    let surface = if streamer.interior.is_none() { dw.near_surface(&world, cell_of(body.x, body.y)) } else { None };
+    let surface = surface.map(|(h, wid)| (h, remaps.as_ref().map_or(wid, |r| r.resolve(wid))));
 
     // Follow the camera.
     let want = IVec2::new((cam_game.x / TEXEL).floor() as i32, (cam_game.y / TEXEL).floor() as i32) - IVec2::splat(N as i32 / 2);
@@ -417,7 +456,8 @@ fn update_ripples(
     }
 
     rp.acc = (rp.acc + time.delta_secs()).min(STEP * 4.0);
-    let raining = sky.interior.is_none() && sky.weather.rainy && params.is_some();
+    // From the fade's start, or under a stretched fade from its rain's share (#5492).
+    let raining = sky.interior.is_none() && sky.rain_on_water() && params.is_some();
     let mut stepped = false;
     while rp.acc >= STEP {
         rp.acc -= STEP;
@@ -434,8 +474,10 @@ fn update_ripples(
         rp.step();
     }
 
-    // A body at the surface: ripples while it moves, a splash when it crosses.
-    if let (Some((h, _)), Some((_, w))) = (surface, &params) {
+    // A body at the surface: ripples while it moves, a splash when it crosses. Not
+    // until the cells round a travel's arrival are in (`Streamer::settled`): the player
+    // may be put down there a frame or more after the travel is counted.
+    if let (true, Some((h, _)), Some((_, w))) = (streamer.settled, surface, &params) {
         let rel = body.z - h;
         if let Some((last, last_rel)) = rp.last {
             let dt = time.delta_secs().max(1e-4);
@@ -649,6 +691,38 @@ mod tests {
         rp.rain.impulse(128.0, 128.0, 2.0, 0.1);
         rp.step();
         assert!(rp.upload());
+    }
+
+    /// Review 2026-11-30: a fast travel from wading water to dry land (or into a pool)
+    /// kept the body's last position and its side of the old water, and splashed at full
+    /// strength on arrival. A new place forgets both and clears the old place's waves.
+    #[test]
+    fn a_new_place_forgets_the_last_position_and_the_waves() {
+        let mut rp = fixture();
+        assert!(rp.arrive((1, None, 0)), "the first place");
+        rp.last = Some((Vec3::new(10.0, 20.0, -30.0), -30.0));
+        rp.configured = Some(0x18);
+        assert!(!rp.arrive((1, None, 0)), "the same place");
+        assert!(rp.last.is_some());
+        assert_eq!(rp.configured, Some(0x18));
+        // A wave within the grid's reach of the arrival, and its heights uploaded.
+        rp.wake.impulse(128.0, 128.0, 6.0, 0.5);
+        rp.step();
+        assert!(rp.upload());
+        for place in [(1, None, 1), (1, Some(0x99), 1), (2, Some(0x99), 1), (2, None, 1)] {
+            rp.last = Some((Vec3::ZERO, -30.0));
+            rp.wake.impulse(128.0, 128.0, 6.0, 0.5);
+            assert!(rp.arrive(place), "{place:?}");
+            assert_eq!(rp.last, None, "{place:?}: no splash from the jump");
+            assert_eq!(rp.configured, None);
+            assert!(rp.rain.at_rest && rp.wake.at_rest);
+            // The old place's waves leave the texture.
+            assert!(rp.upload());
+            assert!(rp.bytes.iter().all(|&b| b == 0));
+        }
+        // Arriving with no waves uploads nothing.
+        assert!(rp.arrive((3, None, 2)));
+        assert!(!rp.upload());
     }
 
     #[test]

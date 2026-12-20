@@ -269,9 +269,10 @@ impl ParticleShader {
     /// the texture file", a last key before 1 returns to it "before dying"; hypothesis:
     /// linear blends]. The alpha is the nearest key's outside the keys and does not
     /// return to 1 [hypothesis: the wiki lists "Color" and "Color Alpha" apart and says
-    /// only the colour returns; `Smoke01`'s alphas 0, 0.5, 0 at 0, 0.07 and 0.9 fade its
-    /// puffs out, and an alpha back to 1 flashed each puff white at its full size before
-    /// it went (owner's playtest 2026-10-20)].
+    /// only the colour returns; `Smoke01`'s colour keys start and end with an alpha of 0
+    /// and rise only part-way between, so its puffs fade in and out, and an alpha back to
+    /// 1 flashed each puff white at its full size before it went (owner's playtest
+    /// 2026-10-20)].
     pub fn tint(&self, f: f32) -> [f32; 4] {
         let keys: Vec<ColorKey> = self.color_keys.iter().copied().filter(|k| (0.0..=1.0).contains(&k.time)).collect();
         let (Some(first), Some(last)) = (keys.first().copied(), keys.last().copied()) else { return [1.0; 4] };
@@ -486,176 +487,179 @@ pub fn effect_shader(lo: &LoadOrder, schema: &Schema, fid: u32) -> Option<Effect
 mod tests {
     use super::*;
 
-    /// A DATA payload with the hologram's membrane numbers (NVDLC01HologramNeutral,
-    /// effect-shaders.md §2), 96 bytes.
-    fn hologram() -> Vec<u8> {
+    /// A 96-byte DATA payload with membrane numbers of our own (a made-up glowing
+    /// membrane; effect-shaders.md §2 for the fields).
+    fn membrane() -> Vec<u8> {
         let mut d = vec![0u8; 96];
         let put_u = |d: &mut Vec<u8>, o: usize, v: u32| d[o..o + 4].copy_from_slice(&v.to_le_bytes());
         let put_f = |d: &mut Vec<u8>, o: usize, v: f32| d[o..o + 4].copy_from_slice(&v.to_le_bytes());
         d[0] = 0x18;
-        put_u(&mut d, 4, 5);
-        put_u(&mut d, 8, 1);
-        put_u(&mut d, 12, 3);
-        d[16..19].copy_from_slice(&[119, 218, 255]);
-        put_f(&mut d, 20, 0.2);
-        put_f(&mut d, 32, 0.9);
-        put_f(&mut d, 36, 0.1);
-        put_f(&mut d, 40, 20.0);
-        put_f(&mut d, 44, -0.5);
-        put_f(&mut d, 52, 0.95);
-        d[56..59].copy_from_slice(&[164, 206, 240]);
-        put_f(&mut d, 60, 0.2);
-        put_f(&mut d, 72, 0.8);
-        put_f(&mut d, 84, 1.0);
+        put_u(&mut d, 4, 6);
+        put_u(&mut d, 8, 2);
+        put_u(&mut d, 12, 4);
+        d[16..19].copy_from_slice(&[90, 200, 240]);
+        put_f(&mut d, 20, 0.3);
+        put_f(&mut d, 32, 0.7);
+        put_f(&mut d, 36, 0.15);
+        put_f(&mut d, 40, 12.0);
+        put_f(&mut d, 44, -0.25);
+        put_f(&mut d, 52, 0.6);
+        d[56..59].copy_from_slice(&[150, 190, 230]);
+        put_f(&mut d, 60, 0.25);
+        put_f(&mut d, 72, 0.65);
+        put_f(&mut d, 84, 0.85);
         put_f(&mut d, 88, 1.0);
-        put_u(&mut d, 92, 5);
+        put_u(&mut d, 92, 7);
         d
     }
 
     #[test]
     fn reads_the_membrane_fields() {
-        let s = from_data(1, "Holo".into(), &hologram(), Some("x.dds".into()), None, None).unwrap();
-        assert_eq!(s.fill_color, [119, 218, 255]);
-        assert_eq!(s.edge_color, [164, 206, 240]);
-        assert_eq!((s.source_blend, s.blend_op, s.z_test, s.dest_blend), (5, 1, 3, 5));
-        assert_eq!(s.fill.fade_in, 0.2);
-        assert_eq!(s.fill.full, 1.0);
-        assert_eq!(s.fill.persistent, 0.9);
-        assert_eq!(s.fill_speed, [-0.5, 0.0]);
-        assert_eq!(s.edge.persistent, 0.8);
+        let s = from_data(1, "Holo".into(), &membrane(), Some("x.dds".into()), None, None).unwrap();
+        assert_eq!(s.fill_color, [90, 200, 240]);
+        assert_eq!(s.edge_color, [150, 190, 230]);
+        assert_eq!((s.source_blend, s.blend_op, s.z_test, s.dest_blend), (6, 2, 4, 7));
+        assert_eq!(s.fill.fade_in, 0.3);
+        assert_eq!(s.fill.full, 0.85);
+        assert_eq!(s.fill.persistent, 0.7);
+        assert_eq!(s.fill_speed, [-0.25, 0.0]);
+        assert_eq!(s.edge.persistent, 0.65);
         assert!(s.has_membrane());
         assert_eq!(s.flags & EDGE_INVERSE, EDGE_INVERSE);
-        assert!(from_data(1, String::new(), &hologram()[..95], None, None, None).is_none());
+        assert!(from_data(1, String::new(), &membrane()[..95], None, None, None).is_none());
     }
 
-    /// A 308-byte DATA with the particle numbers of `Flames01` (0x0005F9B6, the
-    /// flamer's burning; effect-shaders.md §6).
-    fn flames() -> Vec<u8> {
+    /// A 308-byte DATA with particle numbers of our own (a made-up spark shower;
+    /// effect-shaders.md §6 for the fields).
+    fn sparks() -> Vec<u8> {
         let mut d = vec![0u8; 308];
         let put_u = |d: &mut Vec<u8>, o: usize, v: u32| d[o..o + 4].copy_from_slice(&v.to_le_bytes());
         let put_f = |d: &mut Vec<u8>, o: usize, v: f32| d[o..o + 4].copy_from_slice(&v.to_le_bytes());
-        for (o, v) in [(4, 5), (8, 1), (12, 3), (92, 2), (96, 5), (100, 1), (104, 4), (108, 2), (276, 4), (280, 2)] {
+        for (o, v) in [(4, 7), (8, 1), (12, 2), (92, 3), (96, 6), (100, 2), (104, 3), (108, 1), (276, 3), (280, 5)] {
             put_u(&mut d, o, v);
         }
-        d[56..59].copy_from_slice(&[215, 86, 0]);
+        d[56..59].copy_from_slice(&[200, 120, 40]);
         let fs = [
-            (52, 3.0),
-            (72, 1.0),
-            (84, 1.0),
-            (88, 1.0),
-            (112, 0.5),
-            (124, 30.0),
-            (128, 15.0),
-            (132, 0.35),
-            (136, 0.1),
-            (140, 50.0),
-            (144, -5.0),
-            (148, 10.0),
-            (152, 10.0),
-            (156, 195.0),
-            (168, 50.0),
-            (172, 30.0),
-            (176, 3.0),
-            (180, 0.05),
+            (52, 2.0),
+            (72, 0.75),
+            (84, 0.9),
+            (88, 0.6),
+            (112, 0.4),
+            (124, 40.0),
+            (128, 20.0),
+            (132, 0.6),
+            (136, 0.2),
+            (140, 40.0),
+            (144, -8.0),
+            (148, 5.0),
+            (152, -5.0),
+            (156, 120.0),
+            (164, 2.0),
+            (168, 30.0),
+            (172, 24.0),
+            (176, 6.0),
+            (180, 0.1),
             (184, 1.0),
             (200, 1.0),
             (204, 1.0),
             (208, 1.0),
-            (212, 0.2),
+            (212, 0.25),
             (216, 0.5),
-            (220, 0.9),
-            (224, 50.0),
-            (232, 180.0),
-            (236, 5.0),
-            (240, 5.0),
+            (220, 0.85),
+            (224, 25.0),
+            (232, 90.0),
+            (236, 4.0),
+            (240, 2.0),
         ];
         for (o, v) in fs {
             put_f(&mut d, o, v);
         }
-        d[188..191].copy_from_slice(&[255, 107, 64]);
-        d[192..195].copy_from_slice(&[255, 156, 23]);
-        d[196..199].copy_from_slice(&[244, 80, 0]);
+        d[188..191].copy_from_slice(&[240, 120, 60]);
+        d[192..195].copy_from_slice(&[250, 170, 40]);
+        d[196..199].copy_from_slice(&[230, 90, 10]);
         d
     }
 
     #[test]
     fn reads_the_particle_shader() {
-        let s = from_data(0x5F9B6, "Flames01".into(), &flames(), None, Some("Effects\\FXFlameSmallSub02.dds".into()), None).unwrap();
-        assert_eq!(s.edge_color, [215, 86, 0]);
+        let s = from_data(0x800, "TestSparks".into(), &sparks(), None, Some("Effects\\TestSparks.dds".into()), None).unwrap();
+        assert_eq!(s.edge_color, [200, 120, 40]);
         let p = s.particles.expect("particles");
-        assert_eq!((p.source_blend, p.dest_blend, p.z_test), (5, 2, 4));
-        assert_eq!((p.full_ratio, p.persistent_ratio, p.ramp_up), (30.0, 15.0, 0.5));
-        assert_eq!((p.lifetime, p.lifetime_range), (0.35, 0.1));
-        assert_eq!((p.speed_normal, p.speed_normal_range, p.accel_normal), (50.0, 50.0, -5.0));
-        assert_eq!(p.velocity, [10.0, 10.0, 195.0]);
-        assert_eq!(p.accel, [0.0, 0.0, 50.0]);
-        assert_eq!(p.scale_keys, [(30.0, 0.05), (3.0, 1.0)]);
-        assert_eq!(p.color_keys[1].color, [255, 156, 23]);
-        assert_eq!(p.color_keys[2].time, 0.9);
-        assert_eq!((p.rotation_range, p.spin, p.spin_range), (180.0, 5.0, 5.0));
-        assert_eq!(p.frames, [4, 2]);
-        // Ramps up over 0.5 s, then the persistent ratio while persisting.
-        assert!((p.birth_ratio(0.25, true) - 15.0).abs() < 1e-4);
-        assert_eq!(p.birth_ratio(3.0, true), 15.0);
+        assert_eq!((p.source_blend, p.dest_blend, p.z_test), (6, 1, 3));
+        assert_eq!((p.full_ratio, p.persistent_ratio, p.ramp_up), (40.0, 20.0, 0.4));
+        assert_eq!((p.lifetime, p.lifetime_range), (0.6, 0.2));
+        assert_eq!((p.speed_normal, p.speed_normal_range, p.accel_normal), (40.0, 25.0, -8.0));
+        assert_eq!(p.velocity, [5.0, -5.0, 120.0]);
+        assert_eq!(p.accel, [0.0, 2.0, 30.0]);
+        assert_eq!(p.scale_keys, [(24.0, 0.1), (6.0, 1.0)]);
+        assert_eq!(p.color_keys[1].color, [250, 170, 40]);
+        assert_eq!(p.color_keys[2].time, 0.85);
+        assert_eq!((p.rotation_range, p.spin, p.spin_range), (90.0, 4.0, 2.0));
+        assert_eq!(p.frames, [3, 5]);
+        // Ramps up over 0.4 s, then the persistent ratio while persisting.
+        assert!((p.birth_ratio(0.2, true) - 20.0).abs() < 1e-4);
+        assert_eq!(p.birth_ratio(3.0, true), 20.0);
         assert_eq!(p.birth_ratio(3.0, false), 0.0);
-        // Grows to 30 by 5 % of its life, shrinks to 3 at its end.
-        assert!((p.scale(0.025) - 15.0).abs() < 1e-3);
-        assert!((p.scale(0.525) - 16.5).abs() < 1e-3);
+        // Grows to 24 by 10 % of its life, shrinks to 6 at its end.
+        assert!((p.scale(0.05) - 12.0).abs() < 1e-3);
+        assert!((p.scale(0.55) - 15.0).abs() < 1e-3);
         // The texture's own colour at birth and death, the keys between.
         assert_eq!(p.tint(0.0), [1.0, 1.0, 1.0, 1.0]);
         let t = p.tint(0.5);
-        assert!((t[1] - 156.0 / 255.0).abs() < 1e-4 && t[3] == 1.0);
+        assert!((t[1] - 170.0 / 255.0).abs() < 1e-4 && t[3] == 1.0);
         assert_eq!(p.tint(1.0), [1.0, 1.0, 1.0, 1.0]);
-        // Smoke01's alphas 0, 0.5, 0: it fades in and out, never back to opaque.
+        // Smoke-like keys of our own, alphas 0, 0.6, 0: it fades in and out, never back
+        // to opaque.
         let mut smoke = p.clone();
-        smoke.color_keys = [(84, 0.0, 0.0), (79, 0.5, 0.07), (64, 0.0, 0.9)].map(|(c, alpha, time)| ColorKey { color: [c; 3], alpha, time });
+        smoke.color_keys = [(90, 0.0, 0.0), (70, 0.6, 0.1), (50, 0.0, 0.8)].map(|(c, alpha, time)| ColorKey { color: [c; 3], alpha, time });
         let t = smoke.tint(0.0);
-        assert!((t[0] - 84.0 / 255.0).abs() < 1e-6 && t[3] == 0.0);
-        assert!((smoke.tint(0.07)[3] - 0.5).abs() < 1e-6);
-        assert!((0.0..0.5).contains(&smoke.tint(0.5)[3]));
+        assert!((t[0] - 90.0 / 255.0).abs() < 1e-6 && t[3] == 0.0);
+        assert!((smoke.tint(0.1)[3] - 0.6).abs() < 1e-6);
+        assert!((0.0..0.6).contains(&smoke.tint(0.5)[3]));
         assert_eq!(smoke.tint(0.95)[3], 0.0);
         assert_eq!(smoke.tint(1.0), [1.0, 1.0, 1.0, 0.0]);
         // No texture, the flag, or a short DATA: no particles, or no frame counts.
-        assert!(from_data(1, String::new(), &flames(), None, None, None).unwrap().particles.is_none());
-        let mut flagged = flames();
+        assert!(from_data(1, String::new(), &sparks(), None, None, None).unwrap().particles.is_none());
+        let mut flagged = sparks();
         flagged[0] = NO_PARTICLES;
         assert!(from_data(1, String::new(), &flagged, None, Some("x.dds".into()), None).unwrap().particles.is_none());
-        let short = from_data(1, String::new(), &flames()[..244], None, Some("x.dds".into()), None).unwrap();
+        let short = from_data(1, String::new(), &sparks()[..244], None, Some("x.dds".into()), None).unwrap();
         assert_eq!(short.particles.unwrap().frames, [1, 1]);
     }
 
     #[test]
     fn reads_holes_and_add_on_models() {
-        // GooShader01's holes (0x0009BA49): 255 to 0 from 0.2 s to 1.75 s, edge 1 unit white.
-        let mut d = flames();
+        // Holes of our own: 200 to 0 from 0.5 s to 2.5 s, an edge 2 units wide, pale orange.
+        let mut d = sparks();
         let put_f = |d: &mut Vec<u8>, o: usize, v: f32| d[o..o + 4].copy_from_slice(&v.to_le_bytes());
-        for (o, v) in [(248, 0.2), (252, 1.75), (256, 255.0), (260, 0.0), (264, 1.0)] {
+        for (o, v) in [(248, 0.5), (252, 2.5), (256, 200.0), (260, 0.0), (264, 2.0)] {
             put_f(&mut d, o, v);
         }
-        d[268..271].copy_from_slice(&[255, 255, 255]);
-        // Flames01's add-on models: debrisFlameMesh, fade 0.75 / 2, scale 0.5 / 0.2 over 1 s.
-        d[244..248].copy_from_slice(&0x0005F9B7u32.to_le_bytes());
-        for (o, v) in [(284, 0.75), (288, 2.0), (292, 0.5), (296, 0.2), (300, 1.0), (304, 1.0)] {
+        d[268..271].copy_from_slice(&[255, 230, 200]);
+        // Add-on models of our own: a made-up DEBR, fade 0.5 / 1.5, scale 0.25 / 0.4 over
+        // 2 s in and 0.5 s out.
+        d[244..248].copy_from_slice(&0x0000_1234u32.to_le_bytes());
+        for (o, v) in [(284, 0.5), (288, 1.5), (292, 0.25), (296, 0.4), (300, 2.0), (304, 0.5)] {
             put_f(&mut d, o, v);
         }
-        let s = from_data(1, String::new(), &d, None, None, Some("Effects\\FXMagicDisolveAlpha01.dds".into())).unwrap();
+        let s = from_data(1, String::new(), &d, None, None, Some("Effects\\TestHoles.dds".into())).unwrap();
         let h = s.holes.expect("holes");
-        assert_eq!((h.start_time, h.end_time, h.start_value, h.end_value, h.edge_width, h.edge_color), (0.2, 1.75, 255.0, 0.0, 1.0, [255; 3]));
-        assert_eq!(h.value(0.0), 255.0);
-        assert!((h.value(0.975) - 127.5).abs() < 1e-3);
+        assert_eq!((h.start_time, h.end_time, h.start_value, h.end_value, h.edge_width, h.edge_color), (0.5, 2.5, 200.0, 0.0, 2.0, [255, 230, 200]));
+        assert_eq!(h.value(0.0), 200.0);
+        assert!((h.value(1.5) - 100.0).abs() < 1e-3);
         assert_eq!(h.value(5.0), 0.0);
         // Whole at 255, gone at 0, half the texture's range in between.
         assert!(Holes::keeps(255.0, 255.0) && !Holes::keeps(0.0, 0.0));
         assert!(Holes::keeps(127.5, 100.0) && !Holes::keeps(127.5, 200.0));
         let a = s.addons.expect("add-on models");
-        assert_eq!(a.debris, 0x5F9B7);
-        assert_eq!(a.look(0.0, None), (0.5, 0.0));
-        assert_eq!(a.look(1.0, None), (1.0, 1.0));
-        let (sc, al) = a.look(3.0, Some(1.0));
-        assert!((sc - 0.2).abs() < 1e-6 && (al - 0.5).abs() < 1e-6);
-        assert_eq!(a.linger(), 2.0);
+        assert_eq!(a.debris, 0x1234);
+        assert_eq!(a.look(0.0, None), (0.25, 0.0));
+        assert_eq!(a.look(2.0, None), (1.0, 1.0));
+        let (sc, al) = a.look(3.0, Some(0.25));
+        assert!((sc - 0.7).abs() < 1e-6 && (al - 5.0 / 6.0).abs() < 1e-6);
+        assert_eq!(a.linger(), 1.5);
         // No holes texture: no holes, whatever the numbers; no DEBR: no add-ons.
-        let plain = from_data(1, String::new(), &flames(), None, None, None).unwrap();
+        let plain = from_data(1, String::new(), &sparks(), None, None, None).unwrap();
         assert!(plain.holes.is_none() && plain.addons.is_none());
         // A 248-byte DATA (GlowingOneFXShader): add-ons with no timing, no holes fields.
         let short = from_data(1, String::new(), &d[..248], None, None, Some("x.dds".into())).unwrap();

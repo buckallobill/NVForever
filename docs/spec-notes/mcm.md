@@ -112,6 +112,15 @@ tree and functions), **fixed** (wrong before #2298, right now), **partly**, **op
 | Defaults button resets all the mod's options | MCM sets `_Default` 1; the mod's block answers | ok (by the files) |
 | Quest-stage result scripts for big menus (`SetStage` with repeated stages) | SetStage runs result scripts | ok |
 
+### First visit to Mods
+
+- [design] The Mods page supplies the trigger's native `clicked` input while
+  it waits for MCM to open. The XML computes `_clicked` from `clicked` and
+  the framework's `_UnClick` mask (menu-xml.md §10). UI getter calls can
+  recalculate that expression before the script reads it, so an override of
+  its result alone cannot reliably stand in for a press. Clear the native
+  input when MCM opens or the existing timeout expires.
+
 ### 2.5 Drawing
 
 | Guide / MCM item | NVForever | Status |
@@ -122,10 +131,12 @@ tree and functions), **fixed** (wrong before #2298, right now), **partly**, **op
 | Each option's title on its row | Vanilla UI Plus's OptionRect places the title by `<copy src="parent" trait="_y"/>`, a source without brackets; read as a tile named "parent" it gave 0, and every title of a page stood at the top of the screen, one over the other. A bracket-less `parent`, `grandparent`, `child`, `sibling`, `globals`, `screen`, `io` or `strings` is now that source when no tile bears the name (as `me` already was, #2270) [observed: Vanilla UI Plus writes them so 1,739 times for `parent` alone] | fixed |
 | Texts drawn with the load order's fonts | a font whose picture is not read is drawn with a stand-in that lost the spaces between words ("ExtraHUD", "Selectamodto…"); and a text's leading spaces (a suffix " seconds" drawn as "6seconds" [observed: Immersive HUD's page, Blue Moon run 2026-11-13]); both are kept now (`fnv_font::Line::text_spaced`) | fixed (the stand-in) |
 | MCM Extender's JSON menus in MCM's list | its handler for the start menu's opening (`SetOnMenuOpenEventHandler … 1013`, OnPauseMenuOpen.gek) adds a temporary clone of Caps001 per menu to MCMMods, from names its Script Runner file kept in private auxiliary variables; MCM marks each listed mod by adding it to the container MCMModsListed. Three faults kept them out: the Mods page sent no opening of 1013, the Script Runner file and CompileScript's functions each had their own private variables, and a container refused a clone [observed: Begin Again list 2026-11-13, 3 of 27 mods listed; MCM's script source; MCM Extender's files] | fixed: the page sends 1013's opening and closing (`Game::page_menu_event`), runtime scripts share their private names, a clone of an item goes into containers (`World::add_clone_item`) |
+| A JSON menu's options panel | the same handler starts `MCMExtender\MenuLoop.gek` with `SGMLC … 1 1 10` (flag 2: menu mode); while `_ActiveMod` is 255 (a clone's mod index) that loop reads the menu's JSON and answers MCM's `_Reset` by filling the options (MenuReset.gek), and its `_NewValue`, `_ShowList` and `_ShowScale` too. The Mods page's frames (`Game::page_tick`) ran no main-loop callback and no delayed call, so the loop never ran: the mod was listed and chosen, `_Reset` stayed 1 and the panel empty [observed: MCM Extender's files; the owner's VNV profile 2026-12-04, radical! and Into the Rough - NVSE; player report in #5767] | fixed (#5900): `page_tick` runs the menu-mode main-loop callbacks and the delayed calls that run in menus, before the blocks, as `Game::tick` does; test a_page_tick_runs_menu_mode_main_loop_callbacks_and_delayed_calls |
 | A mod's place in MCM's list after a load | a mod adds itself to MCMMods from its own MenuMode 1013 block (Just Assorted Mods: half a second of GetSecondsPassed, then ListAddForm); ListAddForm's changes are not saved [documented: ListAddForm], but the original keeps them in memory through a load and loads from its main menu, the start menu, whose MenuMode 1013 frames run before the save is read with the mod's timer at its start. NVForever ran its start-menu frames after the restore and dropped list edits in it: JAM's saved timer (fTimerStart 1) skipped registering, the list was empty, and MCM's install check, made once on its first MenuMode 1013 frame after a load, stopped at 'No MCM Mods' [observed: JAM's and MCM's script source, the owner's run 2026-11-17] | fixed (#2944): a run that begins in a save runs the start menu's frames before the save is read (`nvf_play::script::start_menu_frames`), list edits last through a load (`Game::take_session`), and the Mods page's click waits for MCMMods to have members, at most 180 frames (`tiles::mods::click_now`); smoke pause-mods-save-jam / pause-mods-load-jam |
 | MCM added to a game already under way | MCM's quest is start-game-enabled; a save from before MCM was in the load order has no entry for it. Game::restore took the save's quest table whole, so the quest never started: its GameMode and MenuMode blocks never ran and the Mods page stayed empty [observed: the owner's saves of 2026-11-11 to 13, GetQuestRunning MCM 0 after the load; hypothesis: the original starts a newly added plugin's start-game-enabled quests on a load] | fixed (#2944): a load starts each start-game-enabled quest the save has no entry for (`Game::restore`); test a_load_starts_the_start_game_quests_of_plugins_added_since_the_save, smoke pause-mods-added-save / pause-mods-added-load |
 | More than 23 mods in MCM's list | MCM's loop calls SetMCMModList for every mod in MCMMods, past Mod23 too; a row past 23 wrote mod names into SubMenu1 and on, drawn over the top of the list [observed: Begin Again's 27 mods, 2026-11-13; MCM's script source] | fixed: SetMCMModList changes rows 1 to 23 only [hypothesis] |
 | MCM Extender's names that are translation keys ("$modDisplayName") | its Script Runner file translates a name whose first character is `$` from `..\MCM\Translations\<mod>.ini` (GetINIString_Cached, a path from Data\Config); the `$` test runs, but the file's path was refused for its `..` part [observed: Begin Again list 2026-11-13, the real gr_MCMExtender.txt run in a test] | fixed on PR #2336 (an INI path's `.` and `..` worked out inside Data) |
+| Reopening the Pause menu's Mods page after closing it via Esc or Back (issue #3916) | leaving `Page::Mods` sent `OnMenuClose 1013` while `StartMenu` still held stale `_MCMExt+Init` and `MCM/_Menu` traits, and the XML `_UnClick` expression could clear the held click. The close handler's external reset of `MCM` is a proposed contributing cause [hypothesis] | #4403 fixed the menu lifecycle and held click [design]: unload `StartMenu` before its close event, reset `ModsPage`, and hold `_clicked` until `_Menu` reads 1. The 2026-11-30 original-game probe measured the external reset of `VDeadSea`, `VFreeformGoodsprings` and the `VMQ03aTimer` control (scripts.md §5). Installed MCM and the full second-visit repro on current main still need measurement |
 | The load order's fonts whose picture is a `.tex` with no `.dds` (Blue Moon's) | drawn with the stand-in (fonts.md §2.2 reads a `.tex` only beside a `.dds`) | open |
 
 ## 3. `_Has360Controller` and MCM's controller mode
@@ -171,3 +182,15 @@ at 6 s, the pointer aid (`NVF_PLAY_TEST_POINTER`, interface units) on MCM's line
   the row reads `_value 0` with its box cleared. The setting is kept in the mod's INI
   (SetModINI): the next run started from 0 and the click set 1. Smoke scenario
   `pause-mods-page-set-value` repeats this on the owner's plain MCM install.
+
+## 6. The blank Mods page's regression suite (issue #7901)
+
+The Mods page went blank nine times for nine reasons (#2298, #2944, #3283/#4722, #3916 twice,
+#5446, #5900, #6455, #6798). `engine/nvf-play/src/pause/mods_page_regressions.rs` has one
+test per reason, each asserting what the page shows (MCM's window open, the listed mods' rows,
+a mod's options on their rows, the pause column drawn). It needs no game data: the stand-in
+load order (an `MCM` quest, an MCM mod in Just Assorted Mods' way, an MCM Extender-style JSON
+loop) and the menu files (the original's start menu shape, MCM's window injected by a UIO
+list, a Vanilla UI Plus-style `_Has360Controller`) are written for the tests in the shapes
+this note describes [design]. The table at the top of that file maps each test to its report
+and the pull request that fixed it.

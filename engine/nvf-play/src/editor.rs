@@ -652,6 +652,9 @@ fn save_plugin(
     let tmp = dir.join(format!("{name}.tmp"));
     std::fs::write(&tmp, &w.bytes).map_err(|e| format!("{}: {e}", tmp.display()))?;
     std::fs::rename(&tmp, &path).map_err(|e| format!("{}: {e}", path.display()))?;
+    // The scripts' file questions keep what they read of the folders: a new plugin must
+    // show (FileExists, GetFilesInFolder; `fnv_game::mod_files::files_changed`).
+    fnv_game::mod_files::files_changed();
     // Read back: say so when the file does not parse.
     if let Err(e) = fnv_esm::Plugin::open(&path) {
         return Err(format!("{} was written but does not read back: {e}", path.display()));
@@ -668,7 +671,7 @@ fn save_plugin(
         lines.push("(MO2: into the overwrite folder)".into());
     }
     let on = match &target.mo2 {
-        Some(l) => l.turn_on(&name).map_err(|e| e.to_string()),
+        Some(l) => l.turn_on(&name, None).map_err(|e| e.to_string()),
         None => fnv_install::plugins::turn_on(&home, &name).map_err(|e| e.to_string()),
     };
     let list = target.list_name(&home);
@@ -769,7 +772,7 @@ fn press_on(id: u32, at: Vec2, ray: ([f32; 3], [f32; 3]), place: ([f32; 3], [f32
 fn set_pos(st: &mut ScriptState, id: u32, from: [f32; 3], to: [f32; 3]) {
     for (i, axis) in ["X", "Y", "Z"].iter().enumerate() {
         if (to[i] - from[i]).abs() > 1e-3 {
-            st.console.push(ConsoleCall { line: format!("SetPos {axis} {}", to[i]), selected: Some(id), active_quest: None });
+            st.console.push(ConsoleCall::programmatic(format!("SetPos {axis} {}", to[i]), Some(id)));
         }
     }
 }
@@ -796,6 +799,7 @@ fn pick(
     panel: Query<&PointerState, With<EditorRoot>>,
     sim: Res<SimState>,
     script: Option<ResMut<ScriptState>>,
+    place: crate::activate::PickPlace,
 ) {
     let (Ok(window), Ok((cam, cam_t))) = (windows.single(), camera.single()) else { return };
     let mut st = script.filter(|s| s.rt.is_some());
@@ -869,7 +873,7 @@ fn pick(
     }
     let Some(at) = at else { return };
     let Ok(ray) = cam.viewport_to_world(cam_t, at) else { return };
-    let picked = crate::console::pick_under(ray.origin, *ray.direction, REACH, phys.map(|p| p.into_inner()), &visuals, |_| true).picked;
+    let picked = crate::console::pick_under(ray.origin, *ray.direction, REACH, phys.map(|p| p.into_inner()), &visuals, |_| true, place.get(&sim)).picked;
     let Some(id) = picked else {
         info!("editor: nothing there to select");
         return;
@@ -977,7 +981,7 @@ fn nudge(
     }
     let Some(mut st) = script.filter(|s| s.rt.is_some()) else { return };
     let mut asked = ([0.0f32; 3], 0.0f32);
-    let call = |st: &mut ScriptState, id: u32, line: String| st.console.push(ConsoleCall { line, selected: Some(id), active_quest: None });
+    let call = |st: &mut ScriptState, id: u32, line: String| st.console.push(ConsoleCall::programmatic(line, Some(id)));
     for op in ops {
         match op {
             Op::Select(id) => {

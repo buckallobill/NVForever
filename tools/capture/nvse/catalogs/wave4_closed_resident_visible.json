@@ -1,0 +1,84 @@
+{
+  "schema": "nvf.nvse.probe.catalog/1",
+  "catalog_id": "wave4_closed_resident_visible",
+  "description": "Wave 4 isolated staging probe for SetUIFloat/SetUIFloatAlt on closed non-resident MessageMenu (root + children) vs closed always-loaded resident InventoryMenu omitted child visible. official_masters lists the 10 canonical base masters required by harness.py's schema validator; the 2026-12-08 isolated staging run itself loaded FalloutNV.esm only (no DLC masters enabled).",
+  "game_version": "Fallout: New Vegas 1.4.0.525 (040020D0)",
+  "xnvse_version": "6.4.9",
+  "official_masters": [
+    "FalloutNV.esm",
+    "DeadMoney.esm",
+    "HonestHearts.esm",
+    "OldWorldBlues.esm",
+    "LonesomeRoad.esm",
+    "GunRunnersArsenal.esm",
+    "CaravanPack.esm",
+    "ClassicPack.esm",
+    "MercenaryPack.esm",
+    "TribalPack.esm"
+  ],
+  "extender_versions": {
+    "JIP LN NVSE": "57.30 (5730)",
+    "JohnnyGuitarNVSE": "528"
+  },
+  "batches": [
+    {
+      "id": "w4_closed_resident_visible",
+      "title": "Wave 4: Closed resident menu omitted child visible",
+      "extender": "JIP LN NVSE",
+      "required_plugins": [
+        "jip_nvse.dll"
+      ],
+      "probes": [
+        {
+          "id": "w4_p6759_closed_resident_visible",
+          "bucket": "ui_closed_resident",
+          "extender": "JIP LN NVSE",
+          "required_plugins": [
+            "jip_nvse.dll"
+          ],
+          "optional_extender": false,
+          "requires_world": true,
+          "mutates_state": true,
+          "requires_fixture": null,
+          "requires_isolated_staging": true,
+          "spec_file": "docs/spec-notes/menu-xml.md",
+          "spec_line": 925,
+          "functions_tested": [
+            "GetUIFloat",
+            "SetUIFloat",
+            "SetUIFloatAlt"
+          ],
+          "claim": "Closed non-resident MessageMenu (root and children MM_MainRect, MM_Title) returns -999.0 across reads/writes, while closed resident InventoryMenu omitted child IM_MainRect/IM_HeadlineRect/visible reads 1.0 and writes 1.0 -> 0.0 -> 1.0.",
+          "expected": "MessageMenu root=(-999,-999,-999); MM_MainRect=(-999,-999,-999); MM_Title=(-999,-999,-999); InventoryMenu root=0; IM_HeadlineRect/visible=1->0->1.",
+          "script_lines": [
+            "float fMsg0 = GetUIFloat \"MessageMenu\\visible\"",
+            "SetUIFloat \"MessageMenu\\visible\" 1",
+            "float fMsg1 = GetUIFloat \"MessageMenu\\visible\"",
+            "SetUIFloatAlt \"MessageMenu\\visible\" 0",
+            "float fMsg2 = GetUIFloat \"MessageMenu\\visible\"",
+            "float fMm0 = GetUIFloat \"MessageMenu\\NOGLOW_BRANCH\\MM_MainRect\\visible\"",
+            "SetUIFloat \"MessageMenu\\NOGLOW_BRANCH\\MM_MainRect\\visible\" 0",
+            "float fMm1 = GetUIFloat \"MessageMenu\\NOGLOW_BRANCH\\MM_MainRect\\visible\"",
+            "SetUIFloatAlt \"MessageMenu\\NOGLOW_BRANCH\\MM_MainRect\\visible\" 1",
+            "float fMm2 = GetUIFloat \"MessageMenu\\NOGLOW_BRANCH\\MM_MainRect\\visible\"",
+            "float fMt0 = GetUIFloat \"MessageMenu\\NOGLOW_BRANCH\\MM_MainRect\\MM_Title\\visible\"",
+            "SetUIFloat \"MessageMenu\\NOGLOW_BRANCH\\MM_MainRect\\MM_Title\\visible\" 0",
+            "float fMt1 = GetUIFloat \"MessageMenu\\NOGLOW_BRANCH\\MM_MainRect\\MM_Title\\visible\"",
+            "SetUIFloatAlt \"MessageMenu\\NOGLOW_BRANCH\\MM_MainRect\\MM_Title\\visible\" 1",
+            "float fMt2 = GetUIFloat \"MessageMenu\\NOGLOW_BRANCH\\MM_MainRect\\MM_Title\\visible\"",
+            "string_var sOut1 = sv_Construct \"PROBE|w4_p6759_closed_resident_visible|msg=%g,%g,%g|mm=%g,%g,%g|mt=%g,%g,%g\" fMsg0 fMsg1 fMsg2 fMm0 fMm1 fMm2 fMt0 fMt1 fMt2",
+            "PrintToConsole \"%z\" sOut1",
+            "float fInvRoot = GetUIFloat \"InventoryMenu\\visible\"",
+            "float fHl0 = GetUIFloat \"InventoryMenu\\GLOW_BRANCH\\IM_MainRect\\IM_HeadlineRect\\visible\"",
+            "SetUIFloat \"InventoryMenu\\GLOW_BRANCH\\IM_MainRect\\IM_HeadlineRect\\visible\" 0",
+            "float fHl1 = GetUIFloat \"InventoryMenu\\GLOW_BRANCH\\IM_MainRect\\IM_HeadlineRect\\visible\"",
+            "SetUIFloatAlt \"InventoryMenu\\GLOW_BRANCH\\IM_MainRect\\IM_HeadlineRect\\visible\" 1",
+            "float fHl2 = GetUIFloat \"InventoryMenu\\GLOW_BRANCH\\IM_MainRect\\IM_HeadlineRect\\visible\"",
+            "string_var sOut2 = sv_Construct \"PROBE|w4_p6759_closed_resident_visible|inv=%g|hl=%g,%g,%g\" fInvRoot fHl0 fHl1 fHl2",
+            "PrintToConsole \"%z\" sOut2"
+          ]
+        }
+      ]
+    }
+  ]
+}

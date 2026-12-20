@@ -5,9 +5,25 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish = false
+autobins = false
+
+[lib]
+path = "src/main.rs"
+crate-type = ["rlib"]
+# The library's own unit tests (about 3,900) are left out of a plain `cargo test` in engine/
+# and run as a check of their own, `cargo test --release --locked -p nvforever --lib`, which
+# CI gives a parallel job (#6725): compiling this crate a second time with its tests was the
+# longest part of the engine job, beside `nvf-play`'s, and the two no longer share a runner.
+# An explicit `--lib`, and `--all-targets` (clippy), still select them.
+test = false
+
+[[bin]]
+name = "nvforever"
+path = "src/bin/nvforever.rs"
 
 [dependencies]
 bevy.workspace = true
+bevy_egui.workspace = true
 nvf-assets.workspace = true
 fnv-nif.workspace = true
 fnv-esm.workspace = true
@@ -18,31 +34,44 @@ fnv-install.workspace = true
 fnv-util.workspace = true
 # The DLSS download, its checks and the DLSS folder, shared with the launcher (#2765).
 nvf-dlss-files.workspace = true
-# Player reports (reports/upload.rs): HTTPS through the system's TLS (Windows: SChannel;
-# Linux: the system's OpenSSL, the same build nvf-dlss-files already brings there, #3144)
-# and the system's certificates, not rustls. `native-tls-no-default`, not `native-tls`:
-# the latter also bundles webpki's root certificates (webpki-root-certs,
-# CDLA-Permissive-2.0, outside deny.toml), which the reports never use (they ask for
-# RootCerts::PlatformVerifier, the system's roots) (#1998). ureq and native-tls
-# MIT/Apache-2.0, schannel MIT, openssl Apache-2.0, openssl-sys MIT.
-ureq = { version = "3", default-features = false, features = ["native-tls-no-default"] }
+# Which build this is: stable or nightly, and the nightly's id (docs/design/nightly-channel.md §3).
+nvf-build.workspace = true
 fnv-save.workspace = true
 texpresso.workspace = true
 fnv-spt.workspace = true
 fnv-font.workspace = true
 nvf-play.workspace = true
+# Split screen asks which controllers connected with no mapping (split.rs, #6303); the
+# vendored gilrs bevy_gilrs already builds (engine/vendor/README.md). Apache-2.0/MIT.
+gilrs = "0.11"
+# The bounce light volume the lighting reads, and its read on the CPU (rtgi_volume.rs, #3009).
+nvf-rtgi.workspace = true
+# The bounce light solved on the GPU with ray queries as a room is entered (rtgi_volume/entry.rs, #3009).
+nvf-rtgi-live.workspace = true
+nvf-coop.workspace = true
+# Online lobby codes as players type them (co-op's join screen, coop/connect.rs).
+nvf-signal = { path = "../../crates/nvf-signal" }
+# The matchmaking service run inside the game for offline tests (NVF_COOP_SIGNAL=local,
+# coop/test_service.rs): the stand-in with the Worker's rules on a loopback port.
+nvf-signal-server = { path = "../../crates/nvf-signal-server" }
 fnv-actor.workspace = true
 fnv-sim.workspace = true
 fnv-combat.workspace = true
 fnv-collide.workspace = true
 fnv-phys.workspace = true
+# The Caravan pot falls as rigid bodies (caravan_pot.rs): the same pinned rapier as fnv-phys.
+rapier3d = { version = "=0.36.1", features = ["enhanced-determinism"] }
 fnv-nav.workspace = true
 fnv-ai.workspace = true
 fnv-game.workspace = true
 fnv-script.workspace = true
 fnv-voice.workspace = true
 clap.workspace = true
+serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+same-file = "1"
+# Tonemapping presets' files (tone_presets.rs): the version the engine already builds through Bevy.
+toml = { version = "1", default-features = false, features = ["parse", "serde", "std"] }
 # Player reports (reports/, docs/design/player-reports.md): random install and session ids
 # (MIT/Apache-2.0, the version Bevy already uses), the summary's gzip (MIT/Apache-2.0,
 # already built through fnv-inflate) and the CPU and memory lines (MIT, the version
@@ -50,8 +79,10 @@ serde_json = "1"
 uuid = { version = "1", features = ["v4"] }
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 png = "0.18"
+# Owned SVG touch icons at actual physical UI dimensions; already locked, BSD-3-Clause.
+# No runtime XML parser or PNG encoder. See docs/design/android-svg-icons.md.
+tiny-skia = { version = "=0.11.4", default-features = false, features = ["std", "simd"] }
 rayon = "1"
-sysinfo = { version = "0.39", default-features = false, features = ["system"] }
 # Only for the window icon type (window_icon.rs); the version Bevy already uses.
 winit = { version = "0.30", default-features = false }
 # 16-bit floats for the FaceGen offset textures (facegen.rs); the version Bevy already uses.
@@ -69,6 +100,34 @@ ash = { version = "0.38", default-features = false }
 # frame-rate-audit.md §1. MIT/Apache-2.0; the Tracy C++ client in tracy-client-sys is BSD-3-Clause.
 tracy-client = { version = "0.19", optional = true, default-features = false, features = ["ondemand", "only-localhost"] }
 
+[target.'cfg(not(target_os = "android"))'.dependencies]
+# Opt-in allocator behind `crash::SaysWhenEmpty`, only with the feature `mimalloc` (#5244;
+# MIT; builds mimalloc's C library with `cc`). Default builds neither compile nor link it.
+mimalloc = { version = "0.1", default-features = false, optional = true }
+# Player reports (reports/upload.rs): HTTPS through the system's TLS (Windows: SChannel;
+# Linux: the system's OpenSSL, the same build nvf-dlss-files already brings there, #3144)
+# and the system's certificates, not rustls. `native-tls-no-default`, not `native-tls`:
+# the latter also bundles webpki's root certificates (webpki-root-certs,
+# CDLA-Permissive-2.0, outside deny.toml), which the reports never use (they ask for
+# RootCerts::PlatformVerifier, the system's roots) (#1998). ureq and native-tls
+# MIT/Apache-2.0, schannel MIT, openssl Apache-2.0, openssl-sys MIT. Android suppresses
+# player reports (NVF_REPORTS=0) and does not link system OpenSSL.
+ureq = { version = "3", default-features = false, features = ["native-tls-no-default"] }
+
+[target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies]
+# MetalFX upscaling on the Metal renderer, macOS and iPadOS (apple/metalfx.rs, NVF_METALFX), on
+# the objc2 versions wgpu-hal 30's Metal backend already uses. Target tables cannot use
+# build.rs's `apple_metal`, so this spells the same platforms out.
+objc2 = "0.6"
+objc2-metal = { version = "0.3", default-features = false, features = ["std", "MTLDevice", "MTLTexture", "MTLPixelFormat", "MTLResource", "MTLCommandBuffer"] }
+objc2-metal-fx = { version = "0.3", default-features = false, features = ["std", "MTLFXSpatialScaler", "MTLFXTemporalScaler"] }
+
+[target.'cfg(not(target_os = "ios"))'.dependencies]
+# Player reports' CPU and memory lines (reports/mod.rs). [observed] sysinfo 0.39's Apple CPU
+# reader uses macOS-only libc symbols, so iOS builds leave it out and the iOS summary omits
+# those fields (docs/design/player-reports.md).
+sysinfo = { version = "0.39", default-features = false, features = ["system"] }
+
 # The first-start dialogs that ask for the game's folder (setup.rs); MIT.
 [target.'cfg(windows)'.dependencies]
 # `common-controls-v6`: the Task Dialog, whose buttons can carry words of our own (the
@@ -80,11 +139,15 @@ rfd = { version = "0.15", default-features = false, features = ["common-controls
 # DLSS's library loading and signature check (dlss/: LibraryLoader, WinTrust,
 # Cryptography; the functions themselves are looked up at run time, not linked; FileSystem
 # for the share flag the checked file is opened with) and a FidelityFX API library loaded
-# from the game's folder (ffx_api.rs: LibraryLoader), and Download DLSS...'s "Open release
+# from the game's folder (ffx_api.rs: LibraryLoader), Download DLSS...'s "Open release
 # page" and "Open dlss folder" (dlss_download/: ShellExecuteW in UI_Shell, its show flag in
-# UI_WindowsAndMessaging, COM set up for it in System_Com); a version already in the build;
-# MIT/Apache-2.0.
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Threading", "Win32_System_SystemInformation", "Win32_System_Performance", "Win32_System_ProcessStatus", "Win32_System_Diagnostics_Debug", "Win32_System_Kernel", "Win32_System_LibraryLoader", "Win32_Security_WinTrust", "Win32_Security_Cryptography", "Win32_Storage_FileSystem", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_System_Com"] }
+# UI_WindowsAndMessaging, COM set up for it in System_Com), and keeping the display awake
+# during play (keep_awake.rs: SetThreadExecutionState in System_Power); a version already in
+# the build; MIT/Apache-2.0.
+# HDR output (src/hdr.rs): the screen's peak brightness from DXGI
+# (IDXGIOutput6::GetDesc1); a version already in the build; MIT/Apache-2.0.
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_Graphics_Gdi"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Graphics_Dwm", "Win32_Storage_Xps", "Win32_System_Threading", "Win32_System_SystemInformation", "Win32_System_Performance", "Win32_System_ProcessStatus", "Win32_System_Diagnostics_Debug", "Win32_System_Kernel", "Win32_System_LibraryLoader", "Win32_System_Power", "Win32_Security", "Win32_Security_WinTrust", "Win32_Security_Cryptography", "Win32_Storage_FileSystem", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_System_Com", "Win32_System_Console"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # [design, #2249] Optional NVML at runtime; reuse engine/Cargo.lock's libloading.
@@ -94,20 +157,55 @@ libloading = "0.8.9"
 # (MIT/Apache-2.0).
 libc = "0.2"
 
+[target.'cfg(target_os = "macos")'.dependencies]
+# The performance overlay's CPU/GPU/RAM readings on macOS (perf_overlay/usage.rs `macos`):
+# Mach host CPU ticks, getrusage and proc_pid_rusage (libc), and the GPU's IORegistry
+# PerformanceStatistics (IOKit through CoreFoundation). Both are already in the build
+# (MIT/Apache-2.0).
+libc = "0.2"
+core-foundation-sys = "0.8"
+
+[target.'cfg(target_os = "android")'.dependencies]
+bevy = { workspace = true, features = ["android-native-activity"] }
+jni = "0.21"
+# Reuse the libc version used on Linux for Android CPU clocks and RAM sizing.
+libc = "0.2"
+
 [build-dependencies]
 # The program icon in the Windows executable (build.rs); MIT.
 winresource = "0.1"
 
 [dev-dependencies]
+tempfile = "3"
+wat = "=1.263.0"
+# wgpu's no-op backend: a device without a GPU for the bind group layout and view key tests
+# (rtgi_volume/tests.rs). A feature of the wgpu already in the build.
+wgpu = { version = "30", default-features = false, features = ["noop"] }
 # [design, #2403] Exercise the real reports system with synthetic UI navigation states.
 # [design, #2652] Authored-plugin runtimes for the Use Weapon shooter tests.
-nvf-play = { workspace = true, features = ["test-support", "report-test-support"] }
+nvf-play = { workspace = true, features = ["test-support", "report-test-support", "test-fixtures", "dev-aids"] }
+# [design, review of #6124] A ready reflection cube and its attach step for the physical IBL
+# tests (physical_ibl.rs).
+nvf-assets = { workspace = true, features = ["test-support"] }
+# [#6725] The feature nvf-play's own tests turn on (its dev-dependencies), named here too so
+# that `cargo test -p nvforever --lib` resolves the same features as the whole workspace's
+# `cargo test` and reuses its build of the Bevy stack instead of building it again.
+bevy_winit = { version = "=0.20.1", features = ["cursor-test-support"] }
+
+[[example]]
+name = "dialogue_model_capture"
+path = "examples/dialogue_model_capture.rs"
+required-features = ["dialogue-model-capture"]
 
 [features]
+dialogue-model-capture = ["nvf-play/test-fixtures"]
 default = ["intro-video"]
 # The intro film before a new game (nvf-play's `intro-video`: a GPL-3.0-or-later decoder,
 # as NVForever is).
 intro-video = ["nvf-play/intro-video"]
+# The developer aids of src/dev_aids.rs (the debug variables and tune files of the volumetric clouds
+# and the light in the air, `--preview-weather`, nvf-play's `NVF_PLAY_TEST_SHOT_DIFF`), which tests and debug builds have anyway; not for release builds.
+dev-aids = ["nvf-play/dev-aids"]
 # Bevy's spans for the in-engine span profile (profile.rs, NVF_PLAY_TEST_PROFILE); not for
 # release builds.
 profile = ["bevy/trace", "fnv-phys/solver-timers"]
@@ -116,3 +214,9 @@ profile = ["bevy/trace", "fnv-phys/solver-timers"]
 tracy = ["profile", "bevy/trace_tracy", "dep:tracy-client"]
 # Tracy with every allocation tracked too (slower).
 tracy-memory = ["tracy", "bevy/trace_tracy_memory"]
+# mimalloc instead of the system allocator inside `crash::SaysWhenEmpty`, with its purge
+# delay set to 0 (#5244, #5286): faster in heavy scenes, about 1 GB more committed memory
+# (measured in NVForever, #5286). Off by default and in release builds (maintainer,
+# 2026-12-06); desktop only, an Android build ignores it. Its MIT notice joins the release
+# notices only when it is built in (tools/release/third_party_licenses.py).
+mimalloc = ["dep:mimalloc"]

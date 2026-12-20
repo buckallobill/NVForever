@@ -148,21 +148,32 @@ impl Driven {
     }
 }
 
-/// Write the `driven` members of `look` into `m`. With `unlit_glow`, an unlit shape's
+/// Write the `driven` members of `look` into `m`. With `unlit_glow` (the shape's stored
+/// glow multiplier, [`StoredLook`]), an unlit shape's
 /// emissive light is its colour: drawn colour = texture × emissive colour × multiplier
 /// [hypothesis, effects-animation-audit.md §2: the Securitron idle's screen glow keys
 /// average 0.032 × multiplier 30 ≈ 1 and its screen-change flash reaches 0.99 × 30,
 /// while an unlit shape here otherwise draws its texture as it is, so its emissive light
 /// would not show]. An additive or multiply-blended shape forms its light in display
 /// values, so the value is raised to the display gamma (nif_material
-/// `display_emissive`).
-pub fn pose_material(m: &mut NifMaterial, look: &Look, driven: Driven, unlit_glow: bool) {
+/// `display_emissive`). A shape whose model stores multiplier 0 has no glow to draw by:
+/// it keeps its texture as it is, whatever a track keys [hypothesis: the Securitron
+/// lip-sync screen meshes (`nvsecuritron*screen01.nif` as Nuclear Sunset packs them)
+/// store multiplier 0 on both face shapes, `Screen01:0` and the talking shape, and are
+/// made to show their faces in the original under the same `mtidle.kf` glow keys; drawn
+/// by the product they were black at rest]. The rule reads the stored multiplier, not
+/// the posed one, so a shape whose keyed multiplier falls to 0 goes dark as before
+/// instead of keeping its last lit colour.
+pub fn pose_material(m: &mut NifMaterial, look: &Look, driven: Driven, unlit_glow: Option<f32>) {
     let Look { colour, mult, alpha, .. } = *look;
     if driven.emissive {
         let value = |c: f32| if emissive_in_display(m.base.alpha_mode) { display_emissive(c * mult) } else { c * mult };
-        if unlit_glow && m.base.unlit && !matches!(m.base.alpha_mode, AlphaMode::Multiply) {
-            let a = m.base.base_color.alpha();
-            m.base.base_color = Color::LinearRgba(LinearRgba::new(value(colour[0]), value(colour[1]), value(colour[2]), a));
+        if let Some(stored_mult) = unlit_glow.filter(|_| m.base.unlit && !matches!(m.base.alpha_mode, AlphaMode::Multiply)) {
+            // Stored without a glow multiplier: the texture as it is (the base colour stays).
+            if stored_mult > 0.0 {
+                let a = m.base.base_color.alpha();
+                m.base.base_color = Color::LinearRgba(LinearRgba::new(value(colour[0]), value(colour[1]), value(colour[2]), a));
+            }
         } else {
             m.base.emissive = LinearRgba::rgb(value(colour[0]), value(colour[1]), value(colour[2]));
         }
@@ -176,6 +187,28 @@ pub fn pose_material(m: &mut NifMaterial, look: &Look, driven: Driven, unlit_glo
     if driven.refraction && m.extension.refract {
         m.extension.refraction = look.refraction;
     }
+}
+
+/// Pose an actor material and acquire its authored glow map on the first emissive sample.
+/// `stored_mult`: the shape's stored glow multiplier ([`StoredLook`], [`pose_material`]).
+pub fn pose_actor_material(
+    m: &mut NifMaterial,
+    look: &Look,
+    stored_mult: f32,
+    write: Driven,
+    driven: Driven,
+    load_glow: impl FnOnce(&str) -> Option<Handle<Image>>,
+) {
+    if driven.emissive && m.base.emissive_texture.is_none() {
+        m.base.emissive_texture = m.extension.actor_clip_glow_path.as_deref().and_then(load_glow);
+        m.extension.actor_clip_glow_image = m.base.emissive_texture.as_ref().map(Handle::id);
+    } else if write.emissive && !driven.emissive {
+        let owned = m.extension.actor_clip_glow_image.take();
+        if owned.is_some() && m.base.emissive_texture.as_ref().map(Handle::id) == owned {
+            m.base.emissive_texture = None;
+        }
+    }
+    pose_material(m, look, write, Some(stored_mult));
 }
 
 /// On the root of a rig whose clips drive materials.
@@ -249,14 +282,18 @@ impl RigMaterials {
             }
             // [design, #2557] Keep animating the bound private plain source. Another
             // owner's replacement (e.g. a fade) keeps ownership until it restores us.
-            let publish = source == &slot.handle;
+            // Only re-insert `MeshMaterial3d` when an override (e.g. stealth cloak)
+            // currently shadows `slot.handle`; re-inserting the already-bound handle on
+            // uncloaked meshes dirties `MeshMaterial3d` and triggers unnecessary render
+            // specialization every frame [design].
+            let publish = current.0 != slot.handle && source == &slot.handle;
             let Some(mut m) = drawing.materials.get_mut(&slot.handle) else { continue };
             let unlit = m.base.unlit && !matches!(m.base.alpha_mode, AlphaMode::Multiply);
             if unlit && slot.unlit_base.is_none() {
                 slot.unlit_base = Some(m.base.base_color.to_linear());
             }
             let faded = Driven { alpha: fade < 1.0 || slot.faded < 1.0, ..default() };
-            pose_material(&mut m, &Look { alpha: v.alpha * fade, ..v }, driven.or(faded), false);
+            pose_material(&mut m, &Look { alpha: v.alpha * fade, ..v }, driven.or(faded), None);
             if let Some(base) = slot.unlit_base.filter(|_| unlit && (unlit_dark || slot.unlit_dark)) {
                 let a = m.base.base_color.alpha();
                 m.base.base_color = if unlit_dark {
@@ -289,17 +326,39 @@ pub struct RigMaterialDrawing<'w, 's> {
     materials: ResMut<'w, Assets<NifMaterial>>,
 }
 
-/// Give each newly drawn rig's driven shapes their own copy of their material.
+/// On a mesh wearing a see-through copy of its material that is given back when it ends
+/// (a reference's fade, `nvf_play::fade`): the material given back, and the copy worn. A
+/// rig that binds its shape's material meanwhile copies `source`, not the copy, and puts
+/// its own copy here, so the fade goes on from it and gives it back (#3919: the Hidden
+/// Valley storm, enabled with a fade, copied the fade's copy and was given back the model's
+/// material, its scroll going on in a material nothing drew).
+#[derive(Component, Debug, Clone)]
+pub struct HeldCopy {
+    pub source: Handle<NifMaterial>,
+    pub copy: Handle<NifMaterial>,
+}
+
+/// Give each newly drawn rig's driven shapes their own copy of their material. A shape
+/// wearing a [`HeldCopy`] keeps it: the rig's own copy is made from its source and becomes
+/// that source.
 pub fn bind_rig_materials(
     mut rigs: Query<&mut RigMaterials, Added<RigMaterials>>,
+    mut held: Query<&mut HeldCopy>,
     mut drawing: RigMaterialDrawing,
 ) {
     for mut rig in &mut rigs {
         for slot in &mut rig.slots {
             let Ok((current, override_)) = drawing.shapes.get(slot.entity) else { continue };
-            let Some(copy) = drawing.materials.get(plain_material(&current.0, override_)).cloned() else { continue };
+            let mut held = held.get_mut(slot.entity).ok().filter(|h| h.copy == current.0);
+            let from = held.as_ref().map_or_else(|| plain_material(&current.0, override_).clone(), |h| h.source.clone());
+            let Some(copy) = drawing.materials.get(&from).cloned() else { continue };
             let own = drawing.materials.add(copy);
-            drawing.commands.entity(slot.entity).insert(MeshMaterial3d(own.clone()));
+            match held.as_mut() {
+                Some(h) => h.source = own.clone(),
+                None => {
+                    drawing.commands.entity(slot.entity).insert(MeshMaterial3d(own.clone()));
+                }
+            }
             slot.handle = own;
             slot.own = true;
         }
@@ -355,12 +414,41 @@ pub fn actor_material_values<'a>(player: &'a BlendPlayer, out: &mut Vec<(&'a str
             }
         }
     }
+    // A creature's idle under its other clips (`BlendPlayer::pose_only`, nvforever's
+    // `locomotion.rs`): its material tracks fill only what no playing layer drives, at
+    // any weight (its weight says whether bones need it) [hypothesis, observer check
+    // 169].
+    if let Some(under) = &player.pose_only {
+        let bc = &under.clip;
+        let time = cycle_time(bc.time_at(under.phase), bc.clip.start, bc.clip.stop, bc.clip.cycle_type);
+        let driven = out.len();
+        for tr in &bc.clip.materials {
+            if out[..driven].iter().any(|(s, t, ..)| *t == tr.target && s.eq_ignore_ascii_case(&tr.shape)) {
+                continue;
+            }
+            let Some(v) = tr.values.at(tr.cycle.map_or(time, |c| c.time(time - bc.clip.start))) else { continue };
+            out.push((tr.shape.as_str(), tr.target, v, 0.0));
+        }
+    }
+}
+
+/// Whether [`actor_material_values`] has anything to give: a playing layer or the idle
+/// under them with material tracks.
+pub fn drives_materials(player: &BlendPlayer) -> bool {
+    player.layers.iter().flatten().any(|l| l.weight > 0.0 && !l.clip.clip.materials.is_empty())
+        || player.pose_only.as_ref().is_some_and(|l| !l.clip.clip.materials.is_empty())
 }
 
 /// [`actor_material_values`] for the layers of an [`Animator`] (the player's rigs): a
-/// layer's strength is its weight times its fade.
+/// layer's strength is its weight times its fade; of two as strong, the higher block
+/// priority shows, and of two equal in both the later layer (#5822: in first person the
+/// aim and idle clips drive That Gun's `##Lights:0` green at full weight, and the reload
+/// `1hpreloadq.kf`, priority 65, turns it red; the first one found used to be kept, so
+/// the light stayed green).
 pub fn animator_material_values<'a>(animator: &'a Animator, out: &mut Vec<(&'a str, MaterialTarget, [f32; 3], f32)>) {
     out.clear();
+    // The priority of each entry of `out`, in its order.
+    let mut priorities: Vec<i32> = Vec::new();
     for layer in &animator.layers {
         let w = layer.weight * layer.ease;
         if w <= 0.0 || layer.clip.materials.is_empty() {
@@ -369,14 +457,24 @@ pub fn animator_material_values<'a>(animator: &'a Animator, out: &mut Vec<(&'a s
         let time = layer.sample_time(animator.phase);
         for tr in &layer.clip.materials {
             let Some(v) = tr.values.at(tr.cycle.map_or(time, |c| c.time(time - layer.clip.start))) else { continue };
-            match out.iter_mut().find(|(s, t, ..)| *t == tr.target && s.eq_ignore_ascii_case(&tr.shape)) {
-                Some(e) if e.3 >= w => {}
-                Some(e) => *e = (tr.shape.as_str(), tr.target, v, w),
-                None => out.push((tr.shape.as_str(), tr.target, v, w)),
+            match out.iter().position(|(s, t, ..)| *t == tr.target && s.eq_ignore_ascii_case(&tr.shape)) {
+                Some(k) if (out[k].3, priorities[k]) > (w, tr.priority) => {}
+                Some(k) => {
+                    out[k] = (tr.shape.as_str(), tr.target, v, w);
+                    priorities[k] = tr.priority;
+                }
+                None => {
+                    out.push((tr.shape.as_str(), tr.target, v, w));
+                    priorities.push(tr.priority);
+                }
             }
         }
     }
 }
+
+#[cfg(test)]
+#[path = "material_anim_publish_tests.rs"]
+mod material_anim_publish_tests;
 
 #[cfg(test)]
 mod tests {
@@ -389,6 +487,38 @@ mod tests {
 
     fn slot(name: &str) -> MaterialSlot {
         MaterialSlot::new(name.into(), Entity::PLACEHOLDER, Handle::default(), [0.86; 3], 1.0, 0.0)
+    }
+
+    /// #5822: of two layers at full weight driving one shape's glow, the one with the
+    /// higher block priority shows (That Gun's reload over the first-person aim), and of
+    /// two alike the later one.
+    #[test]
+    fn a_reload_track_of_higher_priority_beats_the_aim_at_full_weight() {
+        use crate::anim_blend::{Animator, Mode};
+        use crate::anim_play::{Clip, MaterialTrack};
+        let clip = |rgb: [f32; 3], priority: i32| {
+            let track = MaterialTrack { shape: "##Lights:0".into(), target: MaterialTarget::SelfIllum, values: Arc::new(ValueTrack::Point3(Channel::Static(Some(rgb)))), cycle: None, priority };
+            Arc::new(Clip::from_controllers(vec![track], Vec::new(), Vec::new()))
+        };
+        let (green, red) = ([0.07, 0.61, 0.0], [0.61, 0.07, 0.0]);
+        let glow = |layers: &[(Arc<Clip>, u32)]| {
+            let mut a = Animator::new(Arc::new(crate::actor::PreparedSkeleton::default()), Vec::new(), None);
+            a.begin();
+            for (c, tag) in layers {
+                a.want(c, *tag, 1.0, Mode::Loop, 0.0);
+            }
+            a.end();
+            let mut out = Vec::new();
+            animator_material_values(&a, &mut out);
+            assert_eq!(out.len(), 1);
+            out[0].2
+        };
+        // The aim first (priority 0), the reload after it and above it.
+        assert_eq!(glow(&[(clip(green, 0), 1), (clip(red, 65), 2)]), red);
+        // The reload first: its priority still wins over the aim's.
+        assert_eq!(glow(&[(clip(red, 65), 1), (clip(green, 0), 2)]), red);
+        // Alike: the later layer.
+        assert_eq!(glow(&[(clip(green, 0), 1), (clip(red, 0), 2)]), red);
     }
 
     #[test]
@@ -529,24 +659,62 @@ mod tests {
         let mut m = NifMaterial::default();
         m.base.unlit = true;
         let mut l = Look::stored([0.032; 3], 30.0, 1.0);
-        pose_material(&mut m, &l, Driven { emissive: true, ..default() }, true);
+        pose_material(&mut m, &l, Driven { emissive: true, ..default() }, Some(30.0));
         assert!((m.base.base_color.to_linear().red - 0.96).abs() < 1e-5);
         assert_eq!(m.base.emissive, LinearRgba::BLACK);
         // An additive shape forms it in display values: 0.96 raised to the display gamma.
         let mut added = NifMaterial::default();
         added.base.unlit = true;
         added.base.alpha_mode = AlphaMode::Add;
-        pose_material(&mut added, &l, Driven { emissive: true, ..default() }, true);
+        pose_material(&mut added, &l, Driven { emissive: true, ..default() }, Some(30.0));
         assert!((added.base.base_color.to_linear().red - 0.96f32.powf(2.2)).abs() < 1e-5);
         // Without the rule, and on a lit shape, it is emissive light.
         l.colour = [0.1; 3];
         let mut lit = NifMaterial::default();
-        pose_material(&mut lit, &l, Driven { emissive: true, ..default() }, true);
+        pose_material(&mut lit, &l, Driven { emissive: true, ..default() }, Some(30.0));
         assert!((lit.base.emissive.red - 3.0).abs() < 1e-5);
         // Members not driven stay.
         let before = lit.base.uv_transform;
-        pose_material(&mut lit, &l, Driven { alpha: true, ..default() }, true);
+        pose_material(&mut lit, &l, Driven { alpha: true, ..default() }, Some(30.0));
         assert_eq!(lit.base.uv_transform, before);
+    }
+
+    #[test]
+    fn an_unlit_shape_without_a_glow_multiplier_shows_its_texture() {
+        // A lip-sync Securitron screen: unlit, multiplier 0, the idle's glow keys on it.
+        // Drawn by the product it was black; it keeps its texture as it is.
+        let mut m = NifMaterial::default();
+        m.base.unlit = true;
+        let before = m.base.base_color.to_linear();
+        pose_material(&mut m, &Look::stored([0.032; 3], 0.0, 1.0), Driven { emissive: true, ..default() }, Some(0.0));
+        assert_eq!(m.base.base_color.to_linear(), before);
+        assert_eq!(m.base.emissive, LinearRgba::BLACK);
+        // Alpha still follows its track.
+        pose_material(&mut m, &Look::stored([0.032; 3], 0.0, 0.25), Driven { emissive: true, alpha: true, ..default() }, Some(0.0));
+        assert_eq!(m.base.base_color.alpha(), 0.25);
+        assert_eq!(m.base.base_color.to_linear().red, before.red);
+    }
+
+    #[test]
+    fn a_keyed_glow_multiplier_falling_to_zero_goes_dark() {
+        // Stored multiplier 30; a clip keys it 30 -> 0. The rule reads the stored value,
+        // so the shape follows the product down to black and does not keep its last lit
+        // colour (the actor path poses the same material in place every frame).
+        let mut m = NifMaterial::default();
+        m.base.unlit = true;
+        let mut l = Look::stored([0.032; 3], 30.0, 1.0);
+        let emissive = Driven { emissive: true, ..default() };
+        pose_actor_material(&mut m, &l, 30.0, emissive, emissive, |_| None);
+        assert!((m.base.base_color.to_linear().red - 0.96).abs() < 1e-5);
+        l.take(MaterialTarget::EmissiveMult, [0.0; 3]);
+        pose_actor_material(&mut m, &l, 30.0, emissive, emissive, |_| None);
+        let c = m.base.base_color.to_linear();
+        assert_eq!((c.red, c.green, c.blue), (0.0, 0.0, 0.0));
+        assert_eq!(c.alpha, 1.0);
+        // And back up again.
+        l.take(MaterialTarget::EmissiveMult, [30.0; 3]);
+        pose_actor_material(&mut m, &l, 30.0, emissive, emissive, |_| None);
+        assert!((m.base.base_color.to_linear().red - 0.96).abs() < 1e-5);
     }
 
     #[test]

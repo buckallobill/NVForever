@@ -24,6 +24,14 @@ impl Drop for Owned {
     }
 }
 
+/// #5135: an empty `NVFOREVER_HOME` is no home (as `fnv_install` reads it), so the fields
+/// refuse it rather than write into the working folder.
+#[test]
+fn the_fields_want_a_non_empty_home() {
+    assert!(field_home(None).is_err() && field_home(Some("".into())).is_err());
+    assert_eq!(field_home(Some("h".into())).unwrap(), PathBuf::from("h"));
+}
+
 #[test]
 fn the_fixture_reads_back_through_the_vfs_in_its_roles_and_sizes() {
     let owned = Owned::new();

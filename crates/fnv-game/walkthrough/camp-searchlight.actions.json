@@ -554,6 +554,14 @@
    "op": "wait_talk"
   },
   {
+   "op": "note",
+   "text": "Leave Edwards's house by its exterior door. Stay outdoors so Edwards can run his travel packages in WastelandNV."
+  },
+  {
+   "op": "player_activate",
+   "target": "0x0013FE87"
+  },
+  {
    "op": "advance_seconds",
    "seconds": 5
   },
@@ -569,12 +577,20 @@
   },
   {
    "op": "note",
-   "text": "Stand-in for Edwards's walk (his packages after the evaluate): he enters the camp-exit trigger (CampSearchlightEdwardsLeavingScript: 17, on to Echo), then Echo's sandbox trigger (ActivateEdwardsEchoSandbox: 30)."
+   "text": "Headless stand-in for Edwards crossing the camp-exit trigger (stage 17). In live play, stay outside the house until he crosses it."
   },
   {
    "op": "trigger_enter",
-   "trigger": "scripted:CampSearchlightEdwardsLeavingScript",
+   "trigger": "0x00146671",
    "actor": "EdwardsREF"
+  },
+  {
+   "op": "wait_quest",
+   "quest": "VMS43a",
+   "field": "done.17",
+   "value": true,
+   "max_frames": 10800,
+   "label": "Edwards clears the Searchlight exit"
   },
   {
    "op": "get_quest",
@@ -586,8 +602,22 @@
    "label": "milestone: VMS43a 17"
   },
   {
+   "op": "note",
+   "text": "Quest Pilot campaigns escort Edwards while GoToRSEcho runs, keeping him and the approach loaded. Headless, move to his Echo sandbox marker before standing in for his arrival trigger."
+  },
+  {
+   "op": "package",
+   "actor": "EdwardsREF",
+   "package": "GoToRSEcho",
+   "event": "end"
+  },
+  {
+   "op": "move_player",
+   "to": "EdwardsAtRSEcho"
+  },
+  {
    "op": "trigger_enter",
-   "trigger": "scripted:ActivateEdwardsEchoSandbox",
+   "trigger": "0x001630A8",
    "actor": "EdwardsREF"
   },
   {

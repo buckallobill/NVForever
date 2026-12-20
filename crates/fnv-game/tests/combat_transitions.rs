@@ -5,6 +5,12 @@
 
 use crate::common;
 
+#[path = "combat_transitions/start_combat.rs"]
+mod start_combat;
+
+#[path = "combat_transitions/unloaded_search.rs"]
+mod unloaded_search;
+
 use common::*;
 use fnv_esm::{LoadOrder, Plugin, Schema};
 use fnv_game::awareness::State;
@@ -25,6 +31,7 @@ const QUEST: u32 = 0x910;
 const RAIDER: u32 = 0x830;
 const WATCHMAN: u32 = 0x831;
 const CELL: u32 = 0x200;
+const SAFE_CELL: u32 = 0x201;
 const RAIDER_REF: u32 = 0x320;
 const WATCHMAN_REF: u32 = 0x321;
 
@@ -104,6 +111,7 @@ fn plugin_bytes() -> Vec<u8> {
         record(b"ACHR", 0, id, &[sub(b"NAME", u32b(base)), sub(b"DATA", data)])
     };
     let cell = record(b"CELL", 0, CELL, &[sub(b"EDID", z("FightCell"))]);
+    let safe = record(b"CELL", 0, SAFE_CELL, &[sub(b"EDID", z("SafeCell"))]);
     let children = group(CELL.to_le_bytes(), 6, &group(CELL.to_le_bytes(), 9, &[placed(RAIDER_REF, RAIDER, 0.0), placed(WATCHMAN_REF, WATCHMAN, 500.0)].concat()));
     [
         tes4(),
@@ -111,7 +119,7 @@ fn plugin_bytes() -> Vec<u8> {
         top(b"NPC_", &npcs),
         top(b"QUST", &quest),
         top(b"DIAL", &dial),
-        top(b"CELL", &group(0i32.to_le_bytes(), 2, &group(0i32.to_le_bytes(), 3, &[cell, children].concat()))),
+        top(b"CELL", &group(0i32.to_le_bytes(), 2, &group(0i32.to_le_bytes(), 3, &[cell, children, safe].concat()))),
     ]
     .concat()
 }
@@ -320,6 +328,27 @@ fn a_death_line_cut_after_one_cry_ends_early_and_brings_its_answer_forward() {
     assert_eq!(remaining(&g), Some((death, cut)));
     assert!((g.combat_lines.responses[0].at - (g.time + cut)).abs() < 1e-9, "the answer comes when the cry ends");
     assert_eq!(g.combat_lines.responses[1].at, g.time + 3.0, "an answer about someone else stays");
+}
+
+#[test]
+fn a_dead_actors_scripted_say_is_refused_but_for_the_death_topic() {
+    // #7075: an actor is dead when its OnDeath runs, so a Say there on itself goes through
+    // `Game::say_by_script` with the actor dead. A Death line goes on after its speaker
+    // died, and is said; any other topic's line would be cut the next frame, and is
+    // refused up front.
+    let f = fixture();
+    let mut g = game(&f);
+    let raider = FormId(RAIDER_REF);
+    assert!(g.kill(raider, Some(FormId::PLAYER_REF)));
+    g.speech.clear();
+    let topic = |edid: &str| FormId(TOPICS.iter().find(|t| t.1 == edid).expect("a test topic").0);
+    let from = g.events.len();
+    assert_eq!(g.say_by_script(raider, None, topic("Wake"), false), None);
+    assert!(!g.events[from..].iter().any(|e| matches!(e.kind, fnv_game::trace::EventKind::LineStarted { .. })), "no line starts");
+    let death = line_of(&f, "Death");
+    assert_eq!(g.say_by_script(raider, None, topic("Death"), false), Some(death));
+    g.tick();
+    assert!(g.speech.iter().any(|s| s.speaker == raider && s.info == death), "the Death line goes on");
 }
 
 #[test]
@@ -646,6 +675,101 @@ fn an_alarmer_that_heard_an_event_stays_in_its_partys_search_past_the_event_sett
 }
 
 #[test]
+fn an_actor_with_its_ai_off_hears_no_event() {
+    // #7363: SetActorsAI 0, "will not process packages, detection, Havok or animation"
+    // [documented: GECK wiki SetActorsAI]: a shot it would hear leaves it Normal.
+    use fnv_game::awareness::{DetectionEvent, EventType};
+    let f = fixture_with_gmsts(&[]);
+    let mut g = game(&f);
+    let (actor, player) = (FormId(RAIDER_REF), FormId::PLAYER_REF);
+    let shot = DetectionEvent { owner: player, at: [2000.0, 0.0, 0.0], level: 50.0, kind: EventType::Bullet };
+    let heard = Detection { value: -10.0, band: Band::Noticed, ..Detection::default() };
+    g.extra.entry(actor).or_default().ai_off = true;
+    assert!(!g.hear_event(actor, &shot, &heard));
+    g.settle_awareness();
+    assert_eq!(g.awareness.state(actor), State::Normal);
+    // AI back on: it hears it.
+    g.extra.entry(actor).or_default().ai_off = false;
+    assert!(g.hear_event(actor, &shot, &heard));
+    // ToggleActorsAI (`tai`) turns everyone's off.
+    g.toggles.actors_ai_off = true;
+    assert!(!g.hear_event(actor, &shot, &heard));
+}
+
+#[test]
+fn an_events_owner_sneaks_by_its_own_state() {
+    // #7363 [design]: a sneaking NPC's event is measured as sneaking, as the player's is;
+    // the player by its own sneak state (`Game::sneaks` does not answer for it).
+    let f = fixture_with_gmsts(&[]);
+    let mut g = game(&f);
+    let npc = FormId(RAIDER_REF);
+    assert!(g.event_owner_sneaks(FormId::PLAYER_REF, true));
+    assert!(!g.event_owner_sneaks(FormId::PLAYER_REF, false));
+    assert!(!g.event_owner_sneaks(npc, true), "the player's sneaking is not the NPC's");
+    g.extra.entry(npc).or_default().force_sneak = true;
+    assert!(g.event_owner_sneaks(npc, false));
+}
+
+#[test]
+fn alert_quick_drop_reads_gmsts_and_leaves_lost_searches_alone() {
+    use fnv_game::awareness::Timers;
+    let (actor, player) = (FormId(RAIDER_REF), FormId::PLAYER_REF);
+
+    // 1. Default built-in values (10 s remove within 20 s max).
+    let f_default = fixture();
+    let mut g_def = game(&f_default);
+    let t_def = Timers::read(&g_def);
+    assert_eq!((t_def.search_hidden_remove, t_def.search_hidden_max), (10.0, 20.0));
+    g_def.observe_threat(actor, player, &seen(Band::Noticed), [400.0, 0.0, 0.0]);
+    g_def.settle_awareness();
+    assert_eq!(g_def.awareness.state(actor), State::Alert);
+    g_def.time += 4.0;
+    g_def.observe_threat(actor, player, &seen(Band::Hidden), [400.0, 0.0, 0.0]);
+    g_def.settle_awareness();
+    g_def.time += 9.5;
+    g_def.settle_awareness();
+    assert_eq!(g_def.awareness.state(actor), State::Alert, "still Alert before 10 s");
+    g_def.time += 0.5;
+    g_def.settle_awareness();
+    assert_eq!(g_def.awareness.state(actor), State::Normal, "drops Alert at 10 s");
+
+    // 2. Overridden fCombatSearchTargetHiddenRemoveTime = 3.0 s (as alert_quick_drop_3).
+    let f_short = fixture_with_gmsts(&[
+        ("fCombatSearchTargetHiddenRemoveTime", 3f32.to_le_bytes().to_vec()),
+        ("fCombatSearchTargetHiddenMaxTime", 20f32.to_le_bytes().to_vec()),
+    ]);
+    let mut g = game(&f_short);
+    let t = Timers::read(&g);
+    assert_eq!((t.search_hidden_remove, t.search_hidden_max), (3.0, 20.0));
+    g.observe_threat(actor, player, &seen(Band::Noticed), [400.0, 0.0, 0.0]);
+    g.settle_awareness();
+    assert_eq!(g.awareness.state(actor), State::Alert);
+    g.time += 4.0;
+    g.observe_threat(actor, player, &seen(Band::Hidden), [400.0, 0.0, 0.0]);
+    g.settle_awareness();
+    g.time += 2.5;
+    g.settle_awareness();
+    assert_eq!(g.awareness.state(actor), State::Alert, "still Alert before 3 s");
+    g.time += 0.5;
+    g.settle_awareness();
+    assert_eq!(g.awareness.state(actor), State::Normal, "drops Alert at 3 s");
+
+    // 3. Previously detected target (Combat -> Lost) ignores search_hidden_remove = 3.0 s.
+    let mut g_lost = game(&f_short);
+    fight(&mut g_lost, actor, player);
+    for _ in 0..14 {
+        hidden_round(&mut g_lost, actor, player);
+        assert_eq!(g_lost.awareness.state(actor), State::Combat);
+    }
+    hidden_round(&mut g_lost, actor, player);
+    assert_eq!(g_lost.awareness.state(actor), State::Lost);
+    for _ in 0..5 {
+        hidden_round(&mut g_lost, actor, player);
+        assert_eq!(g_lost.awareness.state(actor), State::Lost, "Lost search does not quick-drop at 3 s");
+    }
+}
+
+#[test]
 fn scripts_read_a_plain_fight_through_hidden_and_lost_until_it_ends() {
     // #2121: in the original an actor fighting the player kept IsInCombat 1, the player
     // as its combat target and procedure COMBAT while GetDetected player read 0, and
@@ -766,17 +890,372 @@ fn a_kept_combat_target_gives_way_to_a_new_one_death_and_stop_combat_and_itr_com
 }
 
 #[test]
-fn an_alert_actor_that_never_fought_reads_search_and_no_target() {
-    // Alert alone is left as it was until a capture shows what it reads (#2121).
+fn an_alert_actor_that_never_fought_reads_combat_and_no_target() {
+    // A never-detected Alert reads COMBAT 5 / 13, as Combat and Lost do, never SEARCH 36 /
+    // SEARCH_FOR_ATTACKER 29 [observed: #7391's capture, a LvlFiendGun in Caution].
     let f = fixture();
     let mut g = game(&f);
     let raider = FormId(RAIDER_REF);
     g.observe_threat(raider, FormId::PLAYER_REF, &Detection { value: -10.0, band: Band::Noticed, ..Detection::default() }, [800.0, 0.0, 0.0]);
     g.settle_awareness();
     assert_eq!(g.awareness.state(raider), State::Alert);
-    assert_eq!(call(&mut g, GET_CURRENT_AI_PROCEDURE, raider, &[]), 36.0);
-    assert_eq!(call(&mut g, GET_CURRENT_AI_PACKAGE, raider, &[]), 29.0);
+    assert_eq!(call(&mut g, GET_CURRENT_AI_PROCEDURE, raider, &[]), 13.0);
+    assert_eq!(call(&mut g, GET_CURRENT_AI_PACKAGE, raider, &[]), 5.0);
     assert_eq!(target(&mut g, raider), 0.0);
     assert_eq!(call(&mut g, IS_IN_COMBAT, raider, &[]), 1.0);
     assert!(g.draws_weapon(raider) && g.alert_stance(raider), "it still draws its weapon");
+}
+
+/// GetPCDetectionState, as a script reads it.
+fn pc_detection_state(g: &mut Game) -> f64 {
+    match g.run_query("Begin Function { }\nSetFunctionValue (GetPCDetectionState)\nEnd\n", Default::default()).unwrap() {
+        fnv_script::vm::XVal::Num(x) => x,
+        other => panic!("GetPCDetectionState: {other:?}"),
+    }
+}
+
+#[test]
+fn get_pc_detection_state_reads_danger_when_a_friend_detects_the_player_more_surely_than_the_enemy() {
+    // #7052: the watchman (the player's faction, not fighting) is surer of the player than
+    // the raider fighting it; any detector fighting the player makes DANGER (3), not only
+    // the highest one.
+    let f = fixture();
+    let mut g = game(&f);
+    let (raider, watchman, player) = (FormId(RAIDER_REF), FormId(WATCHMAN_REF), FormId::PLAYER_REF);
+    let sure = Detection { value: 50.0, band: Band::Detected, ..Detection::default() };
+    g.detection.record(watchman, player, sure, g.time);
+    assert_eq!(pc_detection_state(&mut g), 2.0, "detected by a friend alone");
+    measured_fight(&mut g, raider, player);
+    g.detection.record(watchman, player, sure, g.time);
+    assert_eq!(g.combat_target_of(raider), Some(player));
+    assert_ne!(g.combat_target_of(watchman), Some(player));
+    assert_eq!(g.detection.highest(player).map(|(who, _)| who), Some(watchman), "the friend scores highest");
+    assert_eq!(pc_detection_state(&mut g), 3.0, "the raider fighting the player is danger");
+}
+
+// ---- targets the engine no longer measures (#3390) ---------------------------------------
+
+/// One engine round `dt` seconds on: `pairs` measured (detector, target, band), the other
+/// pairs dropped from the table in time, as `nvforever` detection.rs does; `drawn` are the
+/// actors of the loaded area.
+fn round(g: &mut Game, dt: f64, drawn: &[FormId], pairs: &[(FormId, FormId, Band)]) {
+    g.time += dt;
+    g.detection.measures_player = true;
+    for &(d, t, band) in pairs {
+        g.detection.record(d, t, seen(band), g.time);
+        g.observe_threat(d, t, &seen(band), [100.0, 0.0, 0.0]);
+    }
+    g.detection.forget_older_than(g.time - 1.0);
+    g.lose_unmeasured(&drawn.iter().copied().collect());
+    g.settle_awareness();
+}
+
+/// `actor` fights `target`, the pair measured in an engine round.
+fn measured_fight(g: &mut Game, actor: FormId, target: FormId) {
+    round(g, 0.0, &[actor], &[(actor, target, Band::Detected)]);
+    assert_eq!(g.awareness.state(actor), State::Combat, "{actor:?} fights {target:?}");
+    g.awareness.barks.clear();
+    g.awareness.changes.clear();
+    g.speech.clear();
+}
+
+/// Whether `actor` fights the player as the sneak word's [DANGER] reads it
+/// (`nvf_play::hud::sneak_now`).
+fn danger(g: &Game, actor: FormId) -> bool {
+    g.awareness.get(actor).is_some_and(|a| a.state == State::Combat && a.combat_target().is_some_and(|(t, _)| t == FormId::PLAYER_REF))
+}
+
+#[test]
+fn an_enemy_left_in_an_unloaded_cell_loses_the_player_and_goes_back_to_normal() {
+    // #3390: the raider's cell unloads (it is drawn no more, no pair of it is measured).
+    let f = fixture();
+    let mut g = game(&f);
+    let (raider, player) = (FormId(RAIDER_REF), FormId::PLAYER_REF);
+    measured_fight(&mut g, raider, player);
+    assert!(danger(&g, raider));
+    let mut topics = Vec::new();
+    let mut states = vec![State::Combat];
+    for s in 1..=40 {
+        round(&mut g, 1.0, &[], &[]);
+        assert!(s < 2 || !danger(&g, raider), "{s} s: no [DANGER]");
+        topics.extend(said(&mut g, raider));
+        g.speech.clear();
+        let state = g.awareness.state(raider);
+        if states.last() != Some(&state) {
+            states.push(state);
+        }
+        // fCombatDetectionLostTime (15) without detecting it, then given up once hidden for
+        // fCombatTargetLostRemoveTime (30): nobody carries its search out there.
+        let t = fnv_game::awareness::Timers::default();
+        assert_eq!(state == State::Combat, f64::from(s) < t.lost, "{s} s: {state:?}");
+        assert_eq!(state == State::Normal, f64::from(s) >= 2.0 + t.forget_target, "{s} s: {state:?}");
+    }
+    assert_eq!(states, vec![State::Combat, State::Lost, State::Normal]);
+    assert_eq!(topics, vec!["CombatToLost", "LostToNormal"]);
+    assert!(!g.awareness.hunted(player));
+    assert_eq!(target(&mut g, raider), 0.0);
+    // Met again, it fights again.
+    round(&mut g, 1.0, &[raider], &[(raider, player, Band::Detected)]);
+    assert!(danger(&g, raider));
+}
+
+#[test]
+fn an_enemy_out_of_reach_searches_as_for_any_lost_target() {
+    // #3390, the same cell: still drawn, only the pair is out of reach. Its Lost search is
+    // the AI's to carry out: it ends with the shares, not with the forget timer.
+    let f = fixture();
+    let mut g = game(&f);
+    let (raider, player) = (FormId(RAIDER_REF), FormId::PLAYER_REF);
+    two_searches(&mut g);
+    measured_fight(&mut g, raider, player);
+    for s in 1..=60 {
+        round(&mut g, 1.0, &[raider], &[]);
+        assert!(s < 2 || !danger(&g, raider), "{s} s: no [DANGER]");
+        assert_eq!(g.awareness.state(raider), if f64::from(s) < 15.0 { State::Combat } else { State::Lost }, "{s} s");
+    }
+    assert!(!g.searched_once(raider, player));
+    assert!(g.searched_once(raider, player));
+    round(&mut g, 1.0, &[raider], &[]);
+    assert_eq!(g.awareness.state(raider), State::Normal);
+}
+
+#[test]
+fn a_noticed_target_no_longer_measured_does_not_hold_the_search_open() {
+    // Last measured noticed, not detected: not hidden either, so it kept Lost from ending.
+    let f = fixture();
+    let mut g = game(&f);
+    let (raider, player) = (FormId(RAIDER_REF), FormId::PLAYER_REF);
+    measured_fight(&mut g, raider, player);
+    round(&mut g, 1.0, &[raider], &[(raider, player, Band::Noticed)]);
+    for _ in 0..40 {
+        round(&mut g, 1.0, &[], &[]);
+    }
+    assert_eq!(g.awareness.state(raider), State::Normal);
+}
+
+#[test]
+fn measured_fights_do_not_flicker() {
+    let f = fixture();
+    let mut g = game(&f);
+    let (raider, player) = (FormId(RAIDER_REF), FormId::PLAYER_REF);
+    measured_fight(&mut g, raider, player);
+    // Rounds come at 0.25 s; a slow one, or one that misses the pair, changes nothing.
+    for dt in [0.25, 0.25, 0.9, 0.25, 5.0] {
+        round(&mut g, dt, &[raider], &[(raider, player, Band::Detected)]);
+        assert!(danger(&g, raider), "{dt}");
+        round(&mut g, 0.25, &[raider], &[]);
+        assert!(danger(&g, raider), "a round without the pair after {dt}");
+    }
+    // A menu: the clock stands, however many rounds run.
+    for _ in 0..100 {
+        round(&mut g, 0.0, &[], &[]);
+    }
+    assert!(danger(&g, raider));
+    // A few seconds out of the rounds (a body not drawn yet): hidden, and at once detected
+    // again with no change of state.
+    for _ in 0..5 {
+        round(&mut g, 1.0, &[], &[]);
+    }
+    round(&mut g, 1.0, &[raider], &[(raider, player, Band::Detected)]);
+    assert!(danger(&g, raider));
+    assert!(g.awareness.changes.is_empty(), "{:?}", g.awareness.changes);
+}
+
+#[test]
+fn a_scripts_target_is_held_until_it_is_measured() {
+    // StartCombat on actors that are not loaded, or beyond reach of each other: the fight
+    // waits for them to be measured; once it has been, it can be lost like any other.
+    let f = fixture();
+    let mut g = game(&f);
+    let (raider, watchman) = (FormId(RAIDER_REF), FormId(WATCHMAN_REF));
+    g.start_combat(watchman, raider);
+    for _ in 0..400 {
+        round(&mut g, 1.0, &[], &[]);
+    }
+    assert_eq!(g.awareness.state(watchman), State::Combat);
+    assert_eq!(g.fighting_target_of(watchman), Some(raider));
+    // Through a save too.
+    let json = serde_json::to_string(&g.snapshot()).unwrap();
+    let back: fnv_game::game::GameSnapshot = serde_json::from_str(&json).unwrap();
+    let mut h = Game::restore(&f.data, World::restore(&f.forms, &f.refs, &back.sim).unwrap(), g.cfg, &back).unwrap();
+    for _ in 0..40 {
+        round(&mut h, 1.0, &[], &[]);
+    }
+    assert_eq!(h.fighting_target_of(watchman), Some(raider));
+    // Measured once, then left behind: NPC against NPC, both out of the loaded area.
+    round(&mut g, 1.0, &[raider, watchman], &[(watchman, raider, Band::Detected)]);
+    for _ in 0..40 {
+        round(&mut g, 1.0, &[], &[]);
+    }
+    assert_eq!(g.awareness.state(watchman), State::Normal);
+    // StartCombat again holds it again.
+    g.start_combat(watchman, raider);
+    for _ in 0..40 {
+        round(&mut g, 1.0, &[], &[]);
+    }
+    assert_eq!(g.fighting_target_of(watchman), Some(raider));
+}
+
+#[test]
+fn a_save_made_with_an_enemy_left_behind_recovers() {
+    let f = fixture();
+    let (raider, player) = (FormId(RAIDER_REF), FormId::PLAYER_REF);
+    // By its records, and set on the player by a script: measured, then left behind.
+    for scripted in [false, true] {
+        let mut g = game(&f);
+        if scripted {
+            g.start_combat(raider, player);
+        }
+        fight(&mut g, raider, player);
+        g.time += 1000.0;
+        let mut h = reloaded(&f, &g, true);
+        assert!(danger(&h, raider));
+        for _ in 0..40 {
+            round(&mut h, 1.0, &[], &[]);
+        }
+        assert_eq!(h.awareness.state(raider), State::Normal, "scripted: {scripted}");
+    }
+}
+
+/// `g` saved and loaded, the save as a build before #3390 wrote it when `old`.
+fn reloaded<'a>(f: &'a Fixture, g: &Game, old: bool) -> Game<'a> {
+    let mut json = serde_json::to_value(g.snapshot()).unwrap();
+    let field = json.as_object_mut().unwrap();
+    assert_eq!(field.contains_key("scripted_combat"), field.contains_key("forced_combat"));
+    if old {
+        field.remove("scripted_combat");
+    }
+    let back: fnv_game::game::GameSnapshot = serde_json::from_value(json).unwrap();
+    Game::restore(&f.data, World::restore(&f.forms, &f.refs, &back.sim).unwrap(), g.cfg, &back).unwrap()
+}
+
+#[test]
+fn an_old_save_keeps_a_scripts_fight_not_measured_yet() {
+    // Saved between StartCombat on two unloaded actors and their first measurement, by a
+    // build that did not write which targets were not measured yet.
+    let f = fixture();
+    let (raider, watchman) = (FormId(RAIDER_REF), FormId(WATCHMAN_REF));
+    let mut g = game(&f);
+    g.start_combat(watchman, raider);
+    g.start_combat(raider, watchman);
+    for _ in 0..40 {
+        round(&mut g, 1.0, &[], &[]);
+    }
+    let mut h = reloaded(&f, &g, true);
+    for _ in 0..40 {
+        round(&mut h, 1.0, &[], &[]);
+    }
+    assert_eq!(h.fighting_target_of(watchman), Some(raider));
+    assert_eq!(h.fighting_target_of(raider), Some(watchman));
+    // Once measured they can be lost, as in a game that was not loaded.
+    round(&mut h, 1.0, &[raider, watchman], &[(watchman, raider, Band::Detected)]);
+    for _ in 0..40 {
+        round(&mut h, 1.0, &[], &[]);
+    }
+    assert_eq!(h.awareness.state(watchman), State::Normal);
+    assert_eq!(h.awareness.state(raider), State::Combat, "its own target was not measured");
+}
+
+#[test]
+fn a_new_save_says_which_targets_were_not_measured() {
+    // A measured value that happens to be StartCombat's own: a new save's empty list says
+    // it was measured, so nothing is guessed from the value.
+    let f = fixture();
+    let (raider, watchman) = (FormId(RAIDER_REF), FormId(WATCHMAN_REF));
+    let mut g = game(&f);
+    g.start_combat(watchman, raider);
+    assert!(reloaded(&f, &g, false).awareness.get(watchman).unwrap().scripted.contains(&raider));
+    // The snapshot is its own JSON round trip, and restored without JSON says the same.
+    let snap = g.snapshot();
+    let back: fnv_game::game::GameSnapshot = serde_json::from_str(&serde_json::to_string(&snap).unwrap()).unwrap();
+    assert_eq!(back, snap);
+    let h = Game::restore(&f.data, World::restore(&f.forms, &f.refs, &snap.sim).unwrap(), g.cfg, &snap).unwrap();
+    assert_eq!(h.awareness.actors, g.awareness.actors, "scripted too");
+    let again = h.snapshot();
+    assert_eq!((again.awareness, again.scripted_combat), (snap.awareness, snap.scripted_combat), "and saved the same again");
+    g.observe_threat(watchman, raider, &Detection { value: 100.0, band: Band::Detected, ..Detection::default() }, [100.0, 0.0, 0.0]);
+    let mut h = reloaded(&f, &g, false);
+    assert!(h.awareness.get(watchman).unwrap().scripted.is_empty());
+    for _ in 0..40 {
+        round(&mut h, 1.0, &[], &[]);
+    }
+    assert_eq!(h.awareness.state(watchman), State::Normal);
+}
+
+#[test]
+fn what_measures_nothing_loses_nothing() {
+    let f = fixture();
+    let (raider, watchman, player) = (FormId(RAIDER_REF), FormId(WATCHMAN_REF), FormId::PLAYER_REF);
+    // No rounds at all (a headless run): the fight goes on.
+    let mut g = game(&f);
+    fight(&mut g, raider, player);
+    for _ in 0..400 {
+        g.time += 1.0;
+        g.settle_awareness();
+    }
+    assert!(danger(&g, raider));
+    // The player unseen (tdetect, the test aid): its pairs are not measured, others are.
+    let mut g = game(&f);
+    measured_fight(&mut g, raider, player);
+    measured_fight(&mut g, raider, watchman);
+    for _ in 0..40 {
+        g.time += 1.0;
+        g.detection.measures_player = false;
+        g.detection.forget_older_than(g.time - 1.0);
+        g.lose_unmeasured(&[raider].into_iter().collect());
+        g.settle_awareness();
+    }
+    let bands: Vec<_> = [player, watchman].iter().map(|t| g.awareness.get(raider).and_then(|a| a.targets.get(t)).map(|x| x.band)).collect();
+    assert_eq!(bands, vec![Some(Band::Detected), None], "the player kept, the watchman hidden and forgotten");
+    // AI off: it measures nothing and nothing of its changes.
+    let mut g = game(&f);
+    measured_fight(&mut g, raider, player);
+    g.extra.entry(raider).or_default().ai_off = true;
+    for _ in 0..40 {
+        round(&mut g, 1.0, &[raider], &[]);
+    }
+    assert!(danger(&g, raider));
+}
+
+#[test]
+fn abandon_unreachable_alert_suppresses_noticed_until_timeout_or_detection() {
+    // #3031: abandoning an unreachable Alert drops its alarm and suppresses Band::Noticed
+    // for Timers::alarm seconds, while Band::Detected still enters Combat immediately.
+    let f = fixture();
+    let mut g = game(&f);
+    let (raider, player) = (FormId(RAIDER_REF), FormId::PLAYER_REF);
+    let noticed = Detection { value: -10.0, band: Band::Noticed, ..Detection::default() };
+    let detected = Detection { value: 50.0, band: Band::Detected, ..Detection::default() };
+
+    g.observe_threat(raider, player, &noticed, [5000.0, 5000.0, 1000.0]);
+    g.settle_awareness();
+    assert_eq!(g.awareness.state(raider), State::Alert);
+
+    g.abandon_unreachable_alert(raider, player);
+    g.settle_awareness();
+    assert_eq!(g.awareness.state(raider), State::Normal);
+
+    // Within the cooldown, Band::Noticed does not re-enter Alert.
+    g.time += 5.0;
+    g.observe_threat(raider, player, &noticed, [5000.0, 5000.0, 1000.0]);
+    g.settle_awareness();
+    assert_eq!(g.awareness.state(raider), State::Normal);
+
+    // Real detection clears the suppression immediately and enters Combat.
+    g.observe_threat(raider, player, &detected, [100.0, 0.0, 0.0]);
+    g.settle_awareness();
+    assert_eq!(g.awareness.state(raider), State::Combat);
+
+    // After cooldown expires (without detection), Band::Noticed can alert again.
+    g.stop_combat(raider);
+    g.observe_threat(raider, player, &noticed, [5000.0, 5000.0, 1000.0]);
+    g.settle_awareness();
+    assert_eq!(g.awareness.state(raider), State::Alert);
+    g.abandon_unreachable_alert(raider, player);
+    g.settle_awareness();
+    assert_eq!(g.awareness.state(raider), State::Normal);
+    g.time += fnv_game::awareness::Timers::default().alarm + 1.0;
+    g.observe_threat(raider, player, &noticed, [5000.0, 5000.0, 1000.0]);
+    g.settle_awareness();
+    assert_eq!(g.awareness.state(raider), State::Alert);
 }

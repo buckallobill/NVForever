@@ -155,6 +155,8 @@ pub struct RowShown {
     /// 1280x720, `user0` read, each value `merged_condition`'s; the item's own row as if merged
     /// with itself].
     pub after: f32,
+    /// Resolved ySI tag/icon/template for this row when ySI is active (`None` otherwise).
+    pub ysi: Option<fnv_game::ui_ysi::YsiItemDisplay>,
 }
 
 /// One whole state of the page: a frame with the same writes nothing but sizes and scroll. A
@@ -176,6 +178,9 @@ pub struct Shown {
     /// The item's own row is hovered.
     pub choose: bool,
     pub cancel_hint: String,
+    /// Whether `apply_row_icon` should instantiate `ySIImage` row tiles (`yUI.ini`
+    /// `[Sorting and Icons] bAddInventoryIcons`, gated by `bSortingIcons`).
+    pub ysi_icons: bool,
 }
 
 impl Shown {
@@ -183,8 +188,8 @@ impl Shown {
     pub(crate) fn of(s: &Session, on_rows: bool, pointer_pick: bool, navigated: u32, stat_at: &dyn Fn(f32) -> Option<(&'static str, i32)>, w: &Words) -> Self {
         let o = &s.offer;
         let merged = |with: f32| merged_condition(&s.settings, o.condition, with, s.skill);
-        let mut rows = vec![RowShown { key: (o.item, o.extra, true), text: o.name.clone(), equipped: o.extra.equipped, condition: o.condition, after: merged(o.condition) }];
-        rows.extend(o.parts.iter().map(|q| RowShown { key: (q.item, q.extra, false), text: q.name.clone(), equipped: q.extra.equipped, condition: q.condition, after: s.after(q) }));
+        let mut rows = vec![RowShown { key: (o.item, o.extra, true), text: o.name.clone(), equipped: o.extra.equipped, condition: o.condition, after: merged(o.condition), ysi: None }];
+        rows.extend(o.parts.iter().map(|q| RowShown { key: (q.item, q.extra, false), text: q.name.clone(), equipped: q.extra.equipped, condition: q.condition, after: s.after(q), ysi: None }));
         let part = s.selected.checked_sub(1).and_then(|i| o.parts.get(i));
         let to = part.map(|q| s.after(q));
         let now = stat_at(o.condition);
@@ -215,6 +220,7 @@ impl Shown {
             figures,
             choose: on_item,
             cancel_hint: w.cancel_hint.clone(),
+            ysi_icons: false,
         }
     }
 }
@@ -237,6 +243,9 @@ const TARGETS: &[(&str, RepairTile)] = &[("RM_RepairButton", RepairTile::Repair)
 struct Written {
     menu: Option<TileId>,
     rows: Vec<RowTile<RowKey>>,
+    window: Option<list::RowWindow>,
+    row_offsets: Option<list::RowOffsets>,
+    virtualize: bool,
     view: ListView<RowKey>,
     shown: Option<Shown>,
     sizes: SizesWritten,
@@ -335,36 +344,58 @@ impl RepairTiles {
     /// `index` when the row the tree shows there is still the row shown there.
     pub fn row_at(&self, index: usize) -> Option<usize> {
         let tile_key = self.written.rows.get(index)?.key;
-        (self.written.shown.as_ref()?.rows.get(index)?.key == tile_key).then_some(index)
+        let absolute = self.written.window.as_ref().map_or(index, |window| window.range.start + index);
+        (self.written.shown.as_ref()?.rows.get(absolute)?.key == tile_key).then_some(absolute)
     }
+}
+
+fn write_rows(ui: &mut Ui, s: &Shown, w: &mut Written, force: bool) {
+    let window = ui.find_tile(LIST).filter(|_| w.virtualize).and_then(|tile| list::RowWindow::prepare(ui, tile, (TEMPLATE, w.row_offsets.as_ref()), s.rows.len(), &mut w.view,
+        list::RowLayout { selected: s.highlight, group: 0, pointer_pick: s.pointer_pick, navigated: s.navigated,
+            text_scale: 1.0, minimum_height: 0.0 },
+        s.highlight.and_then(|index| s.rows.get(index)).map(|row| row.key)));
+    let range = window.as_ref().map_or(0..s.rows.len(), |window| window.range.clone());
+    let same = w.window.as_ref().map(|before| &before.range) == window.as_ref().map(|after| &after.range);
+    if force || !same || w.rows.iter().any(|row| !ui.is_live(row.tile)) {
+        let shown_rows = &s.rows[range.clone()];
+        let wanted: Vec<Wanted<'_, RowKey>> = shown_rows.iter().map(|row| Wanted { key: &row.key, name: &row.text }).collect();
+        list::reconcile_at(ui, LIST, TEMPLATE, &mut w.rows, &wanted, range.start);
+        for (row, shown) in w.rows.iter().zip(shown_rows) {
+            // [documented: the file names these for code; observed: private job run07c_repair_menu,
+            // 1280x720, `user1` 0 with the skill over 100, its use the file's comment only].
+            let is_item = shown.key.2;
+            ui.set_trait(row.tile, "_IsRepairItem", on(is_item));
+            ui.set_trait(row.tile, "user0", Value::Num(f64::from(shown.after)));
+            ui.set_trait(row.tile, "user1", Value::Num(0.0));
+            if let Some(t) = list::child(ui, row.tile, ROW_TEXT) {
+                ui.set_trait(t, "string", Value::Str(shown.text.clone()));
+                // The file leaves it to code, and the fill's and the square's copy it [documented:
+                // the file]. A row the skill cannot use was not seen [hypothesis: none dims].
+                ui.set_trait(t, "alpha", Value::Num(255.0));
+            }
+            if let Some(t) = list::child(ui, row.tile, ROW_MARK) {
+                ui.set_trait(t, "visible", on(shown.equipped));
+                if ui.tile(t).get("filename").is_none_or(|v| v.text().is_empty()) {
+                    ui.set_trait(t, "filename", Value::Str(MARK_PICTURE.into()));
+                }
+            }
+            if s.ysi_icons {
+                fnv_game::ui_ysi::apply_row_icon(ui, &fnv_ui::MemSource::default(), row.tile, shown.ysi.as_ref());
+            } else {
+                fnv_game::ui_ysi::remove_row_icon(ui, row.tile);
+            }
+        }
+    }
+    if let Some(window) = &window {
+        window.place(ui, &w.rows);
+    }
+    w.window = window;
 }
 
 /// [design] File places and textures stay in the tree; what the file leaves to code is written.
 /// Nothing writes the headline's title or the buttons' words: those are the file's settings.
 fn write(ui: &mut Ui, s: &Shown, w: &mut Written) {
-    let names: Vec<String> = s.rows.iter().map(|r| r.text.clone()).collect();
-    let wanted: Vec<Wanted<'_, RowKey>> = s.rows.iter().zip(&names).map(|(r, name)| Wanted { key: &r.key, name }).collect();
-    list::reconcile(ui, LIST, TEMPLATE, &mut w.rows, &wanted);
-    for (row, shown) in w.rows.iter().zip(&s.rows) {
-        // [documented: the file names these for code; observed: private job run07c_repair_menu,
-        // 1280x720, `user1` 0 with the skill over 100, its use the file's comment only].
-        let is_item = shown.key.2;
-        ui.set_trait(row.tile, "_IsRepairItem", on(is_item));
-        ui.set_trait(row.tile, "user0", Value::Num(f64::from(shown.after)));
-        ui.set_trait(row.tile, "user1", Value::Num(0.0));
-        if let Some(t) = list::child(ui, row.tile, ROW_TEXT) {
-            ui.set_trait(t, "string", Value::Str(shown.text.clone()));
-            // The file leaves it to code, and the fill's and the square's copy it [documented:
-            // the file]. A row the skill cannot use was not seen [hypothesis: none dims].
-            ui.set_trait(t, "alpha", Value::Num(255.0));
-        }
-        if let Some(t) = list::child(ui, row.tile, ROW_MARK) {
-            ui.set_trait(t, "visible", on(shown.equipped));
-            if ui.tile(t).get("filename").is_none_or(|v| v.text().is_empty()) {
-                ui.set_trait(t, "filename", Value::Str(MARK_PICTURE.into()));
-            }
-        }
-    }
+    write_rows(ui, s, w, true);
     set(ui, LIST, "_num_filtered", Value::Num(0.0));
     set(ui, LIST, "_enabled", on(true));
     // The page's backing is the Pip-Boy's own (module notes).
@@ -428,14 +459,22 @@ pub(super) fn write_file_sizes(ui: &mut Ui, menu: TileId, pictures: &mut HashMap
 /// The brackets frame the item's row, whatever is hovered: `y` and `height` are code's, and the
 /// height is the row's less one [documented: the file; observed: private job run07c_repair_menu,
 /// 1280x720, 51 on a row of 52, y 0; hypothesis: they move with the scroll, no long list was seen].
-fn write_brackets(ui: &mut Ui, rows: &[RowTile<RowKey>], value: f64) {
-    write_brackets_of(ui, LIST, [LEFT_BRACKET, RIGHT_BRACKET], rows, value);
+fn write_brackets(ui: &mut Ui, w: &Written) {
+    if let Some(window) = &w.window {
+        write_bracket_height(ui, LIST, [LEFT_BRACKET, RIGHT_BRACKET], window.first_height(), w.view.value);
+    } else {
+        write_brackets_of(ui, LIST, [LEFT_BRACKET, RIGHT_BRACKET], &w.rows, w.view.value);
+    }
 }
 
 /// [`write_brackets`] for the list `list` and its brackets: on the first row, scrolled with it.
 pub(super) fn write_brackets_of<K>(ui: &mut Ui, list: &str, brackets: [&str; 2], rows: &[RowTile<K>], value: f64) {
     let Some(item) = rows.first() else { return };
     let height = ui.tile(item.tile).get("height").map_or(0.0, Value::num);
+    write_bracket_height(ui, list, brackets, height, value);
+}
+
+fn write_bracket_height(ui: &mut Ui, list: &str, brackets: [&str; 2], height: f64, value: f64) {
     let delta = ui.find_tile(list).and_then(|l| ui.tile(l).get("_scroll_delta")).map_or(0.0, Value::num);
     for bracket in brackets {
         set(ui, bracket, "y", Value::Num(-value * delta));
@@ -512,8 +551,28 @@ pub(crate) fn page(ui: &mut Ui, s: Shown, device: bool, late: bool, secs: f64, t
     if w.menu != Some(menu) {
         *w = Written { menu: Some(menu), ..Default::default() };
     }
+    let virtualize = fonts.virtualize_lists();
+    if w.virtualize != virtualize {
+        w.virtualize = virtualize;
+        w.row_offsets = None;
+        w.shown = None;
+        w.sizes.clear();
+        if w.window.take().is_some() {
+            for row in w.rows.drain(..) {
+                ui.unload_tile(row.tile);
+            }
+        }
+    }
     let changed = w.shown.as_ref() != Some(&s);
     if changed {
+        if w.shown.as_ref().is_none_or(|before| before.rows != s.rows) {
+            w.row_offsets = if virtualize && s.rows.len() >= list::MIN_VIRTUALIZED_ROWS {
+                let labels = s.rows.iter().map(|row| row.text.as_str()).collect::<Vec<_>>();
+                list::template_offsets(ui, LIST, TEMPLATE, ROW_TEXT, &labels, fonts)
+            } else {
+                None
+            };
+        }
         write(ui, &s, w);
         w.shown = Some(s);
         w.tell = true;
@@ -521,9 +580,18 @@ pub(crate) fn page(ui: &mut Ui, s: Shown, device: bool, late: bool, secs: f64, t
     if changed || late {
         let Some(s) = w.shown.take() else { return Err("nothing written".into()) };
         ui.update();
+        if w.row_offsets.as_ref().is_some_and(|rows| rows.stale(ui, fonts.text_metrics())) {
+            let labels = s.rows.iter().map(|row| row.text.as_str()).collect::<Vec<_>>();
+            w.row_offsets = list::template_offsets(ui, LIST, TEMPLATE, ROW_TEXT, &labels, fonts);
+        }
+        if virtualize {
+            write_rows(ui, &s, w, false);
+        }
+        ui.update();
         write_file_sizes(ui, menu, &mut w.pictures, fonts);
         ui.update();
-        write_meters(ui, &w.rows, &s.rows);
+        let start = w.window.as_ref().map_or(0, |window| window.range.start);
+        write_meters(ui, &w.rows, &s.rows[start..]);
         let texts = menus::texts(ui, menu);
         // Three rounds: a size leads to a place and a place to a wrap width [design: as
         // `super::stats_menu::page`].
@@ -538,10 +606,12 @@ pub(crate) fn page(ui: &mut Ui, s: Shown, device: bool, late: bool, secs: f64, t
             write_frame_of(ui, title, line, device, &mut w.flat);
         }
         if let Some(list_tile) = ui.find_tile(LIST) {
-            list::settle_list(ui, list_tile, &w.rows, ROW_TEXT, &mut w.view, s.highlight, 0, s.pointer_pick, s.navigated);
+            if w.window.is_none() {
+                list::settle_list(ui, list_tile, &w.rows, ROW_TEXT, &mut w.view, s.highlight, 0, s.pointer_pick, s.navigated);
+            }
             w.view.rewrite(ui, list_tile);
         }
-        write_brackets(ui, &w.rows, w.view.value);
+        write_brackets(ui, w);
         ui.update();
         super::item_menu::mark_menu(ui, REPAIR_MENU, &[LIST]);
         w.shown = Some(s);
@@ -617,7 +687,14 @@ fn pass(p: &mut RepairPage<'_>, late: bool) -> Option<Result<TileId, String>> {
     p.tiles.waiting = false;
     p.tiles.follow_model(session.selected);
     let stat_at = |c: f32| crate::pipboy::repair::stat(combat, &session.offer, c);
-    let shown = Shown::of(session, p.tiles.on_rows, p.tiles.pointer_pick, p.tiles.navigated, &stat_at, &Words::read(game));
+    let mut shown = Shown::of(session, p.tiles.on_rows, p.tiles.pointer_pick, p.tiles.navigated, &stat_at, &Words::read(game));
+    let add_icons = game.ysi_add_inventory_icons();
+    shown.ysi_icons = add_icons;
+    if add_icons {
+        for r in &mut shown.rows {
+            r.ysi = game.ysi_item_display(r.key.0);
+        }
+    }
     Some(page(&mut game.ui_tree, shown, device, late, secs, &mut p.tiles, &mut p.fonts))
 }
 
@@ -900,6 +977,26 @@ mod tests {
 
     fn shown(selected: usize, on_rows: bool) -> Shown {
         Shown::of(&session(selected), on_rows, false, 0, &stat, &words())
+    }
+
+    /// #6559: each row's bar is its own condition of the back's width, at every condition, and
+    /// one held outside 0 to 1 is held to the back.
+    #[test]
+    fn each_rows_bar_is_its_condition_of_the_back_at_any_condition() {
+        let conditions = [0.0, 0.1, 0.5, 0.75, 0.99, 1.3, -0.2];
+        let mut s = session(0);
+        s.offer.parts = conditions.iter().enumerate().map(|(i, &c)| Part { item: FormId(10 + i as u32), extra: at(c), name: format!("Part {i}"), condition: c, kit: false }).collect();
+        let (mut ui, mut tiles) = (fixture(|s| s), RepairTiles::default());
+        run(&mut ui, Shown::of(&s, false, false, 0, &stat, &words()), &mut tiles).unwrap();
+        let rows = &tiles.written.rows;
+        assert_eq!(rows.len(), conditions.len() + 1);
+        let width = |i: usize| ui.tile(list::child(&ui, rows[i].tile, ROW_METER).unwrap()).get("width").unwrap().num();
+        let back = |i: usize| ui.tile(list::child(&ui, rows[i].tile, ROW_METER_BACK).unwrap()).get("width").unwrap().num();
+        assert_eq!(width(0), 12.5, "the item at 0.25");
+        for (k, c) in conditions.into_iter().enumerate() {
+            assert_eq!(back(k + 1), 50.0, "the back keeps the file's width");
+            assert!((width(k + 1) - f64::from(c.clamp(0.0, 1.0)) * 50.0).abs() < 1e-4, "condition {c}: {}", width(k + 1));
+        }
     }
 
     #[test]

@@ -33,7 +33,12 @@ Expression]. It is used:
   `GetAV (s)` and `GetAV ($s)` read Strength, `SetAV ("Luck") 7` sets Luck, `GetPos
   ("Z")` is `GetPos Z`; an unknown name (`GetAV ("NoSuchAV")`) raises no error the
   script stops on, but a `let` assigns nothing; a bare `GetAV s` does not compile
-  [observed: #2276 job A, save nvfairport];
+  [observed: #2276 job A, save nvfairport]. A name the compiler takes for an actor value
+  is taken from a string too: the needs (`"Dehydration"`, `"Hunger"`,
+  `"SleepDeprivation"`, also with its space) and the script names that differ from the
+  display names (`"CritChance"`, `"IgnoreCrippledLimbs"`) [hypothesis: the run-time
+  lookup and the compiler share one list; Nuclear Sunset's NS.esp passes
+  `"Dehydration"` from a string variable];
 - **in a whole block whose type has a leading underscore** (the compiler override,
   deprecated): see §8.
 
@@ -52,9 +57,9 @@ observe)**; the compile cases settle it from the compiled order.
 | 0 | `:=` | 2 | Assign the right side to the variable or array element on the left. **Right-associative**; its value is the value assigned, so `a := b := c := 0` sets all three. A string is copied, an array is shared. |
 | 1 | `\|\|` | 2 | Logical or (§3). |
 | 2 | `&&` | 2 | Logical and (§3). |
-| 2 | `+=` `-=` `*=` `/=` `^=` | 2 | Arithmetic on the left variable or array element, then assign. `^=` raises to a power. |
-| 2 | `\|=` `&=` | 2 | Bitwise or (and) after demoting both sides to integers, then assign. |
-| 2 | `%=` | 2 | Remainder of integer division, then assign. |
+| 2 | `+=` `-=` `*=` `/=` `^=` | 2 | Arithmetic on the left variable or array element, then assign. `^=` raises to a power (`let x ^= y` confirmed: `3 ^= 4 = 81` [observed: 2026-11-23, `GSDocMitchellHouse` (`0x00103DF9`), Fallout: New Vegas 1.4.0.525 + xNVSE 6.4.9, 10 official base masters, `#3678` / PR `#3679` probe `w1_3495_compound_assign_and_datan2`: `int x = 3; let x ^= 4` -> `81`; no DLL or source consulted]). |
+| 2 | `\|=` `&=` | 2 | Bitwise or (and) after demoting both sides to integers, then assign (`5 \|= 2 = 7`, `7 &= 3 = 3`, float truncation `5.9 \|= 2.8 = 7` [observed: 2026-11-23, `GSDocMitchellHouse` (`0x00103DF9`), Fallout: New Vegas 1.4.0.525 + xNVSE 6.4.9, 10 official base masters, `#3678` / PR `#3679` probe `w1_3495_compound_assign_and_datan2`: `let x \|= 2`, `let x &= 3`, and `float f = 5.9; let f \|= 2.8` -> `7`; no DLL or source consulted]). |
+| 2 | `%=` | 2 | Remainder of integer division, then assign (`13 %= 5 = 3` [observed: 2026-11-23, `GSDocMitchellHouse` (`0x00103DF9`), Fallout: New Vegas 1.4.0.525 + xNVSE 6.4.9, 10 official base masters, `#3678` / PR `#3679` probe `w1_3495_compound_assign_and_datan2`: `int x = 13; let x %= 5` -> `3`; no DLL or source consulted]). |
 | 3 | `:` | 2 | Range (slice): a substring, or a copy of the array elements in the range; **the upper end is included**; negative string indexes count from the end. |
 | 3 | `::` | 2 | Key–value pair: a number or string key, a value of any type. |
 | 4 | `==` `!=` | 2 | Equality of comparable values. Arrays: by top-level contents since xNVSE 6.2.1 (by identity before); nested arrays by identity. |
@@ -70,6 +75,7 @@ observe)**; the compile cases settle it from the compiled order.
 | 12 | `#` | 1 | To number (ToNumber; ext-strings.md). |
 | 12 | `*` | 1 | Unbox: a string map's "value" element, otherwise the first element (ext-arrays.md). |
 | 12 | `&` | 1 | Box: a one-element array holding the value. |
+| 12 | `~` | 1 | Bitwise NOT [hypothesis: xNVSE unary prefix `~` bitwise NOT at precedence 12 with right-associativity (`~~x`) and integer operand demotion; design: VM evaluates via 64-bit signed `i64` truncating complement alongside `&`, `\|`, `<<`, `>>`, mapping non-finite `NaN`/`±Inf` operands to `0 -> ~0 = -1`]. |
 | 13 | `!` | 1 | Logical not. |
 | 14 | `( )` | — | Grouping. |
 | 15 | `[ ]` | 2 | Subscript: an array element by key, or a one-character string; the inside acts as if parenthesised. |
@@ -129,8 +135,22 @@ assigned with `let`, not `set` [documented: Let; SetFunctionValue; Ar List].
 **The let macro** (xNVSE 6.1.0): a line `x = 10`, `x += 10`, `x -= 5`, `x *= 5` with no
 keyword is a `let` [documented: Let Macro]. `x /= 5` is taken too [observed:
 JustAssortedMods.esp 4.6 ships `fAP /= GetNumericGameSetting …` in JBTOnFireWeaponUDF with
-compiled bytes, so the original's compiler takes it]. The remaining compound operators
-(`^=`, `%=`, `|=`, `&=`) as a macro: open (the page lists the first four).
+compiled bytes, so the original's compiler takes it]. Bare `|=`, `&=`, and `%=` (alongside
+`+=`, `-=`, `*=`, `/=`) also compile and execute without `let`, whereas bare `^=` fails to
+precompile (requires `let`), and `<<=`/`>>=` do not exist even under `let` (bare forms fail
+to precompile, while `let x <<= y` / `let x >>= y` log `Error: Too many operators.` and
+fall back to plain RHS assignment, whereas binary `<<` and `>>` work: `3 << 2 = 12`,
+`20 >> 2 = 5`) [observed: 2026-11-23, `GSDocMitchellHouse` (`0x00103DF9`), Fallout: New
+Vegas 1.4.0.525 + xNVSE 6.4.9, 10 official base masters, `#3678` / PR `#3679` probes
+`b3_syn_01_shift_compound_assign` (`let iA <<= 4; let iB >>= 2` -> `a=4, b=2`),
+`b3_syn_02_bare_compound_assign` (bare `iV += 5; iV -= 3; iV *= 2; iV /= 4` -> `6`), and
+`w1_3495_compound_assign_and_datan2` (individual `CompileScript` + `Call` scripts testing
+bare `+=`, `/=`, `|=`, `&=`, `%=` -> `8, 5, 7, 3, 3`; bare `^=`, `<<=`, `>>=` ->
+`COMPILE_FAIL`; `let <<=`/`>>=` -> `Error: Too many operators.` + RHS `2`; binary
+`3 << 2 = 12`, `20 >> 2 = 5`); no DLL or source consulted]. NVForever rejects both bare and
+`let` forms of `<<=`/`>>=` at compile time rather than emitting a fallback RHS assignment,
+and restricts bare inline typed declarations (`int x <op> ...`) to the same `MACRO_OPS` set
+[design].
 
 **eval / if eval** `if eval expr`, `elseif eval expr`: the condition is compiled as an
 extender expression and reduced to true or false. It is needed when the condition uses
@@ -217,13 +237,41 @@ Command & Control 2.60, `(rRef.GetFactionRank <faction> > 9)` beside an extender
 
 **break** leaves the innermost while or foreach at once; **continue** skips to the next
 test (while) or entry (foreach). Both are only allowed inside such a loop
-[documented: Break; Continue; While; ForEach]. Nested loops: break and continue act on
-the innermost [hypothesis: the pages say "the loop"; not stated for nesting].
+[documented: Break; Continue; While; ForEach]. Nested `while` loops: `break` and `continue`
+act strictly on the innermost loop [observed: Fallout: New Vegas 1.4.0.525 + xNVSE 6.4.9,
+2026-11-23/24, `GSDocMitchellHouse` (`0x00103DF9`), 10 official base masters, read-only
+`PrintToConsole` probes `core_06_nested_loop_break_continue`
+(`tools/capture/nvse/catalogs/wave4a_extenders.json`, #3679):
+`PROBE|core_06_nested_loop_break_continue|3,3` and `w4c_b2_07_nested_break_continue`
+(`tools/capture/nvse/catalogs/wave4c_extenders.json`, #3679, nested `while` loops testing
+inner `break` and inner `continue`): `PROBE|w4c_b2_07_nested_break_continue|brk=3,cont=6`;
+no DLL or source consulted].
 
 **Label / GoTo** (FOSE1): `Label n` marks a place, `GoTo n` jumps back to it; `n` is
 0–255 (256 labels; other values do not work); the label must come before the GoTo. The
-pages call it outdated next to while/foreach [documented: Label; Goto]. GoTo to a label
-in a different block, or forwards: open.
+pages call it outdated next to while/foreach [documented: Label; Goto]. Forward GoTo to an
+unvisited label falls through cleanly without jumping (observed below); GoTo to a label in
+a different block: open. FOSE/xNVSE `GoTo` also accepts computed variable
+and expression targets (`GoTo var` / `GoTo <expr>`) [hypothesis]; NVForever compiles
+non-literal `GoTo <expr>` targets separately from literal `GoTo n`, evaluates the target
+expression at run time as a number truncated to `i32` (ignoring non-finite or out-of-`i32`
+values), and resolves it with the same label lookup as literal `GoTo n` [design].
+
+- `[observed]` / `[design]` **VM resolution for runtime-visited labels, nested `If`
+  re-entry, `ScriptWait` resume, and loop escape:** Each block invocation records a
+  `Label n` location (including its enclosing `If`/`ElseIf`/`Else` descent path) only
+  when execution actually passes over `Label n`, overwriting any earlier occurrence of
+  the same label number so consecutive loops reusing the same label each jump to their
+  own latest `Label n` and nested UDF calls cannot clobber the caller's labels. On
+  `GoTo n` or `GoTo <expr>`, the VM jumps only if `Label n` has already been visited in
+  this invocation (re-entering nested `If`/`ElseIf`/`Else` branches even when enclosing
+  conditions are now false, skipping sibling `ElseIf`/`Else` branches, and exiting all
+  enclosing `EndIf` blocks cleanly); any `GoTo` to an unvisited or undefined label falls
+  through cleanly to the next statement without aborting the script [observed:
+  2026-12-08, `wave4_nested_if_label_goto.json`]. A `GoTo n` inside `While` or `ForEach`
+  jumps to a same-body visited label or escapes the loop to an outer visited label. On
+  `ScriptWait` resume, the VM seeds only labels linearly preceding the resume point
+  along its `If` chain [design].
 
 ## 7. Blocks
 
@@ -350,3 +398,41 @@ Under the compiler override, then, a call's argument takes the arithmetic after 
 (`Abs -3 + 1` is 2) but stops at a comparison (`Sin 90 > 0.5` is 1) [observed: both rows;
 the rule is a hypothesis drawn from two cases]. Whether `==`, as in the wiki's example,
 behaves like `>`: open.
+
+## 12. Extender `actor_value` parameter typing
+
+- **Unnumbered extender `actor_value` parameters** (`crates/fnv-script/src/compile/gen/x.rs`):
+  extender functions whose catalogue parameter has `kind: "actor_value"` — including
+  `GetThresholdedActorValue` / `GetThresholdAV` [documented:
+  https://geckwiki.com/index.php?title=GetThresholdedActorValue], `GetActorValueModifier`
+  (`GetAVMod`), `GetActorValueModifierAlt` (`GetAVModAlt`), `GetBaseActorValueAlt`
+  (`GetBaseAVAlt`), `ModBaseActorValue` (`ModBaseAV`), `SetEmbeddedWeaponAV`, `UnforceAV`,
+  `UnsetAV`, `GetActorValueDamage` (`GetAVDamage`), and `GetActorValueName` (`GetAVName`) —
+  resolve a bare known actor-value keyword (when not shadowed by a local variable, a `GLOB`
+  record, or a function name) to `ParamEnc::Enum("actor_value")` (`XExpr::Enum { code }`)
+  without emitting `unquoted_argument` [design]. Quoted strings, numeric codes, local
+  variables, globals, dotted quest variables, function calls, and unknown bare words retain
+  their existing `ParamEnc::Value` handling.
+
+### Wave 6D-5 & 6D-11 observations: bitwise function unsigned `u32` return values & `GetBit` modulo-32 wrap
+
+- [observed: 2026-11-25, `GSDocMitchellHouse` (`0x00103DF9`), fresh New Game, Fallout: New Vegas 1.4.0.525 (`040020D0`) + xNVSE 6.4.9 with the 10 official base masters, isolated clean-room staging copy, strictly read-only `PrintToConsole` probe `w6d5p2_10b_bitshift_exact` (`tools/capture/nvse/catalogs/wave6d5_bitshift_unsigned.json`); zero DLL, PDB, or third-party source consulted] `RightShift`, `LeftShift`, `LogicalNot`, and `SetBit` return unsigned 32-bit values (`RightShift -8 1 = 2147483644`, `LeftShift 1 31 = 2147483648`, `LogicalNot 0 = 4294967295`, `SetBit 0 31 1 = 2147483648`), and `GetBit 5` on indexes `32, 33, 34, -1` returns `1, 0, 1, 0`: `PROBE|w6d5p2_10b_bitshift_exact|rsF=2147483644|lsF=2147483648|lsOp=2147483648|not0=4294967295|sb31=2147483648|gb(32=1,33=0,34=1,neg=0)`.
+- [observed: 2026-11-25, `GSDocMitchellHouse` (`0x00103DF9`), Fallout: New Vegas 1.4.0.525 + xNVSE 6.4.9, 10 official base masters, read-only `PrintToConsole` probe `w6d11_45_bitwise_logical_ops_setbit_3arg_and_oob` (`tools/capture/nvse/catalogs/wave6d11_lists_arrays_strings_aux_math.json`): `log(a=6/255/2147483648,o=15/2147483648,x=9/0/4294967295)|not=0|sb(2=8,3c=13,3s=8,31=2147483648,32=5,m1=2147483653)|cb(31=2147483647,32=14,m1=15)|gb(31=1,m1=1,32=1)|sh(l0=5,lm1=0,r0=8,rs1=1073741824,rs31=1)`; no DLL or source consulted] `LogicalAnd`, `LogicalOr`, `LogicalXor`, `LogicalNot`, `SetBit` (2-arg and 3-arg clear/set), `ClearBit`, `GetBit`, `LeftShift`, and `RightShift` all operate on and return unsigned 32-bit values (`LogicalXor -1 0 = 4294967295`, `SetBit 0 31 = 2147483648`, `RightShift (LeftShift 1 31) 1 = 1073741824`, `LogicalNot -1 = 0`), and `GetBit` masks bit indexes modulo 32 (`GetBit -1 -1 = 1`, `GetBit -1 32 = 1`, `GetBit 5 -1 = 0`).
+
+### Wave 6D-5 observation: vanilla `/` & `%` by zero, `^`, `%`, hex/bin literals, and block comments
+
+- [observed: 2026-11-25, `GSDocMitchellHouse` (`0x00103DF9`), fresh New Game, Fallout: New Vegas 1.4.0.525 (`040020D0`) + xNVSE 6.4.9 with the 10 official base masters, isolated clean-room staging copy, strictly read-only `PrintToConsole` probe `w6d5_17_operators_div0_pow_mod_hex_bin_comments` (`tools/capture/nvse/catalogs/wave6d5_vanilla_div_mod_zero.json`); zero DLL, PDB, or third-party source consulted] Vanilla `set` division and modulo by `0` return the dividend (`10 / 0 == 10.0`, `10 % 0 == 10.0`), while extended expressions raise a catchable error (`TestExpr` returns `0`); `^` supports negative, zero, fractional, and negative exponents (`-8`, `1`, `2`, `0.25`); `%` truncates operands to integers (`7.5 % 2.5 == 1`, `-7 % 3 == -1`, `7 % -3 == 1`); `0x1f`, `0X1F`, `0b101010` (`42`), and multi-line/inline `/* ... */` comments (not inside quoted strings) work: `PROBE|w6d5_17_operators_div0_pow_mod_hex_bin_comments|v0(div=10.0,mod=10.0,teD=0,teM=0)|pow(n=-8,z=1,f=2,inv=0.25)|mod(f=1,nl=-1,nr=1)|lit(hx=31/31,bin=42)|cmt(1:[15:keep /* not a comment */ ok])`.
+- [hypothesis] / [design] In vanilla `Op::Mod`, returning `x.trunc()` (`p as f64`) when `y.trunc() == 0` (`q == 0`) covers fractional dividends and `0 < |y| < 1` divisors, which were not directly probed in `w6d5_17_operators_div0_pow_mod_hex_bin_comments`.
+
+### Wave 6D-5 observations: `IntToBin`, short-circuiting, `ForEach`/`Label`/`GoTo`, inline decls, compiler refusals, and nested `eval && let`
+
+- [observed: 2026-11-25, `GSDocMitchellHouse` (`0x00103DF9`), fresh New Game, Fallout: New Vegas 1.4.0.525 (`040020D0`) + xNVSE 6.4.9 with the 10 official base masters, isolated clean-room staging copy, strictly read-only `PrintToConsole` probe in `tools/capture/nvse/catalogs/wave6d5_promote_observed.json`; zero DLL, PDB, or third-party source consulted, `w6d5_10_inttobin_bitshift_funcs_vs_ops`] `IntToBin` uses `"0b"` when prefix=1 (`0b00000101`) and 32 bits for `-1` (`11111111111111111111111111111111`); `RightShift -8 1` is unsigned (`2.14748e+09`) while `-8 >> 1` is arithmetic (`-4`): `PROBE|w6d5_10_inttobin_bitshift_funcs_vs_ops|sh(rsF=2.14748e+09,rsOp=-4,lsF=2.14748e+09,lsOp=2.14748e+09,rs32=0,ls32=0,rsNeg=0)|bit(not0=4.29497e+09,gb=1/1/1,sb=8,cb=13)|bin(0=[101],8=[00000101],p=[0b00000101],n=[11111111111111111111111111111111])|hexN=[0xFFFFFFFF]`.
+- [observed: 2026-11-25, `GSDocMitchellHouse` (`0x00103DF9`), fresh New Game, Fallout: New Vegas 1.4.0.525 (`040020D0`) + xNVSE 6.4.9 with the 10 official base masters, isolated clean-room staging copy, strictly read-only `PrintToConsole` probe in `tools/capture/nvse/catalogs/wave6d5_promote_observed.json`; zero DLL, PDB, or third-party source consulted (JIP LN NVSE 57.30), `w6d5_16_short_circuit_let_while_testexpr`] `&&` and `||` short-circuit RHS side effects in `let`, `while`, `TestExpr`, and `if eval` (`hits(0,0,0,0,0)`), returning the deciding numeric operand (`1/2`, `-3/-5/0`): `PROBE|w6d5_16_short_circuit_let_while_testexpr|hits(0,0,0,0,0)|vals(or=1/2,and=-3/-5/0)|nonNum(rA=7,rO=0,sO=0,aO=0)`.
+- [observed: 2026-11-25, `GSDocMitchellHouse` (`0x00103DF9`), fresh New Game, Fallout: New Vegas 1.4.0.525 (`040020D0`) + xNVSE 6.4.9 with the 10 official base masters, isolated clean-room staging copy, strictly read-only `PrintToConsole` probe in `tools/capture/nvse/catalogs/wave6d5_promote_observed.json`; zero DLL, PDB, or third-party source consulted (JIP LN NVSE 57.30), `w6d5_20_foreach_edges_and_label_goto`] `ForEach` errors on `ar_Null` (`nullOk=0`), runs 0 times on empty array/string, preserves the FLST iterator variable after the loop (`flst=3:post=1`), and skips the shifted next element after `ar_Erase` (`mutSum=7:sz=3`); `Label`/`GoTo` supports backward jumps and `Label 255`/`256`, while forward `GoTo 2` before `Label 2` does not jump (`f=100`): `PROBE|w6d5_20_foreach_edges_and_label_goto|fe(nullOk=0,empA=0,empS=0,flst=3:post=1,mutSum=7:sz=3)|goto(1:[b=3,f=100,l255=2])|l256(1:2)`.
+- [observed: 2026-11-25, `GSDocMitchellHouse` (`0x00103DF9`), fresh New Game, Fallout: New Vegas 1.4.0.525 (`040020D0`) + xNVSE 6.4.9 with the 10 official base masters, isolated clean-room staging copy, strictly read-only `PrintToConsole` probe in `tools/capture/nvse/catalogs/wave6d5_promote_observed.json`; zero DLL, PDB, or third-party source consulted (JIP LN NVSE 57.30), `w6d5_34_inline_decl_scope_and_outvar_parens` & `w6d5p2_34b_ifcond_split`] Inline declarations are script-scoped past `endif`/`loop` (`if=42,w=15`), parenthesized out-var inline declarations (`Player.GetPosEx (float px) ...`) and nested inline declarations (`ar_Size (array_var aIn = ...)`) compile and run, and `if TestExpr (int iTe = 77)` / `if eval (int iEq = 5) == 5` compile (`77`, `5`) while bare `if (int iEq = 5) == 5` fails compile: `PROBE|w6d5_34_inline_decl_scope_and_outvar_parens|scope(1:[if=42,w=15])|out(1:1)|cond(0:[FAIL])|nest(1:33)`; `PROBE|w6d5p2_34b_ifcond_split|te(1:77)|eq(0:-9)|ev(1:5)`.
+- [observed: 2026-11-25, `GSDocMitchellHouse` (`0x00103DF9`), fresh New Game, Fallout: New Vegas 1.4.0.525 (`040020D0`) + xNVSE 6.4.9 with the 10 official base masters, isolated clean-room staging copy, strictly read-only `PrintToConsole` probe in `tools/capture/nvse/catalogs/wave6d5_promote_observed.json`; zero DLL, PDB, or third-party source consulted (JIP LN NVSE 57.30), `w6d5_35_runtime_compiler_refusals_boundaries`] `ar_Init 2.5 1` compiles (`size=2`), `sv_SubString` and plugin `SetBaseKarma` reject float literals (`37.5`, `37.0`) at compile time while accepting a float variable (`fvar=1`), untyped `GetPackageLocation` is rejected for form params (`gfs=0, ifv=0`), and bare hex `f`/`14` resolve to `0000000F`/`00000014`: `PROBE|w6d5_35_runtime_compiler_refusals_boundaries|nvse(init=1:2,sub=0:[FAIL])|plg(frac=0,dot0=0,fvar=1)|untyped(gfs=0,ifv=0:-9)|hex(1:[0000000F/00000014])`.
+- [observed: 2026-11-25, `GSDocMitchellHouse` (`0x00103DF9`), fresh New Game, Fallout: New Vegas 1.4.0.525 (`040020D0`) + xNVSE 6.4.9 with the 10 official base masters, isolated clean-room staging copy, strictly read-only `PrintToConsole` probe in `tools/capture/nvse/catalogs/wave6d5_promote_observed.json`; zero DLL, PDB, or third-party source consulted (JIP LN NVSE 57.30), `w6d5_40_eval_let_nested_and_unquoted_bare_word`] `eval 1 && let iA += 5` and `eval 0 && let iB += 5` short-circuit (`a=15,b=10`), `eval (iC = 9)` returns `1` with `c=9`, spaced `let iD : = 11` compiles (`11`), unquoted `(NoSuchWordXYZ)` evaluates to `"NoSuchWordXYZ"`, and bare AV keyword `Player.GetBaseAVAlt Strength` fails compile (`extAv=0`): `PROBE|w6d5_40_eval_let_nested_and_unquoted_bare_word|nestLet(a=15,b=10)|evAsgn(r=1,c=9)|spaced(1:11)|unq(1:[NoSuchWordXYZ])|extAv(0:[FAIL])`.
+
+### Wave 4 observation: dynamic runtime-visited `Label`/`GoTo` into nested `If` blocks
+
+- [observed: 2026-12-08, `GSDocMitchellHouse` (`0x00103DF9`), fresh New Game, Fallout: New Vegas 1.4.0.525 (`040020D0`) + xNVSE 6.4.9 + JIP LN 57.30 + JohnnyGuitar 528, pure-vanilla `FalloutNV.esm` + vanilla BSAs in an isolated clean-room staging copy (zero third-party mods), strictly read-only probes `gr_00_z_control_depth0`..`gr_09_executed_nested_var_goto` (`tools/capture/nvse/catalogs/wave4_nested_if_label_goto.json`); zero DLL, PDB, or third-party source consulted] `Label n` is dynamically registered at runtime only when execution passes over `Label n` (including inside nested `If`/`ElseIf`/`Else` blocks); any `GoTo` to an unvisited or undefined label (forward at depth 0, or forward/backward into an unentered `if 0`/`elseif 0`/`else`) falls through cleanly to the next statement without aborting the script; once a `Label n` inside a nested `If` (depth 1, 2, or 3) has been executed at runtime, literal or variable `GoTo` re-enters that branch even when the enclosing `If` condition is now false, skips sibling `Else`/`ElseIf` branches cleanly, and exits all enclosing `EndIf` blocks cleanly: `FU2|control_depth0|fwd=1009|bwd=3`; `FU2|forward_into_false_if|x=999|after=1`; `FU2|backward_into_false_if|x=0|done=2|after=1`; `FU2|nested_depth2_and_depth3|GUARD_EXIT|trace=9000|step=2|guard=11`; `FU2|jump_into_if_skips_else|a=2|after=1`; `FU2|jump_into_else_branch|b=1|after=1`; `FU2|jump_into_elseif_branch|c=3|after=1`; `FU2|goto_undefined_label|before_goto=1` / `FU2|goto_undefined_label|reached=1`; `FU2|executed_label_in_if_reenter|x=200|pass=1|after=1`; `FU2|executed_nested_var_goto|trace=710|pass=2|after=1`.

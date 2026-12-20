@@ -5,12 +5,13 @@
 //! (docs/spec-notes/aid-items.md); shaders and sounds are Layer 6.
 
 use super::{none, yes, Args, Ctx};
-use crate::game::{Game, InstKey};
+use crate::game::{Game, InstKey, event, menus};
 use fnv_script::vm::Value;
+use fnv_sim::FormId;
 
 fn magic_item(g: &Game, a: &Args) -> Result<fnv_sim::FormId, String> {
     let s = a.form(0)?;
-    if g.data.effect_items.contains_key(&s) {
+    if g.data.effect_items.contains_key(&g.unclone(s)) {
         Ok(s)
     } else {
         Err(format!("{} is not a spell, enchantment or ingestible", g.data.name(s)))
@@ -19,20 +20,55 @@ fn magic_item(g: &Game, a: &Args) -> Result<fnv_sim::FormId, String> {
 
 /// `actor.AddSpell spell`: the spell's effects apply at once and last until removed
 /// [documented: catalogue summary of AddSpell; hypothesis: every effect of an added
-/// spell lasts, as the shipped uses are abilities and addictions]. Adding a spell the
-/// actor already has does nothing [hypothesis].
+/// spell lasts, as the shipped uses are abilities and addictions]. On non-player actor
+/// bases the spell is also saved in `FormChanges::base_spells` so newly spawned
+/// references inherit it across saves [documented: `schemas/script/notes.json`
+/// `AddSpell`, "On non-unique actors the effect lands on the base object, so references
+/// spawned later from it also carry the effect."], which is the reference's own base and
+/// not the record its "Actor Effect List" template flag names (`Game::own_spells_base`);
+/// already-existing sibling references
+/// also receive it via `sync_base_spells` from `sync_actor_effects` [hypothesis], and
+/// unique non-player actors are included alongside non-unique actors while the player
+/// remains per-reference [design]. Adding a spell the actor already has does nothing
+/// [hypothesis].
+///
+/// Returns 1 when it gave the actor a SPEL it did not have, 0 when the actor already had
+/// it or the form is an enchantment or ingestible [observed: #4615,
+/// `w6d12_01_addspell_addspellns_removespell_returns_and_pools`, `add(1,0,is=1)`;
+/// docs/spec-notes/aid-items.md]. Called on a base form, 0 [hypothesis: not measured].
 pub fn add_spell(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
     let r = ctx.subject()?;
     let s = magic_item(g, a)?;
+    let spel = g.data.sig(g.unclone(s)) == Some(*b"SPEL");
+    let actor = super::base_of(g, r).is_some();
+    // Whether the actor had it before: its listed abilities are synced first, so an
+    // authored one counts as had [hypothesis].
+    let had = actor && {
+        g.sync_actor_effects(r);
+        g.extra.get(&r).is_some_and(|x| x.spells.contains(&s))
+    };
+    if spel {
+        if let Some(own) = g.own_spells_base(r) {
+            g.record_base_spell(own, s);
+        }
+    }
+    if !actor {
+        return none();
+    }
     g.sync_actor_effects(r);
     if let Some(x) = g.extra.get_mut(&r) {
         x.dispelled.retain(|&d| d != s);
+        x.removed_spells.retain(|&d| d != s);
+    }
+    if r == FormId::PLAYER_REF && g.story_counts(ctx) && !g.extra.get(&r).is_some_and(|x| x.spells.contains(&s)) {
+        g.coop_story.record_spell(s, true);
+        tracing::info!("co-op story: {} gave the player spell {}", ctx.unit, g.data.name(s));
     }
     g.add_spell(r, s);
     // An ability added to an actor out of the loaded area waits for it, and a listed one
     // a Dispel took off comes back (`crate::abilities`) [hypothesis].
     g.sync_actor_effects(r);
-    none()
+    Ok(Value::Num(if spel && !had { 1.0 } else { 0.0 }))
 }
 
 /// `actor.RemoveSpell spell`: the spell is removed with its active effects (their
@@ -46,16 +82,25 @@ pub fn add_spell(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
 /// player's Jet withdrawal [observed: o5_03, 2026-10-31, observer check 42; issue
 /// #1110]. The same in a quest script [hypothesis: the player is the default reference,
 /// script-language.md §1.2].
+///
+/// Returns 1 for a SPEL, also when the actor no longer has it (a second RemoveSpell
+/// reads 1 again) [observed: #4615, `w6d12_01_addspell_addspellns_removespell_returns_and_pools`,
+/// `rem(1,1,is=1)`; docs/spec-notes/aid-items.md]; 0 for another form [hypothesis].
 pub fn remove_spell(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
     let r = ctx.subject_or_player();
     let s = a.form(0)?;
     g.sync_actor_effects(r);
+    if r == FormId::PLAYER_REF && g.story_counts(ctx) && g.extra.get(&r).is_some_and(|x| x.spells.contains(&s)) {
+        g.coop_story.record_spell(s, false);
+        tracing::info!("co-op story: {} took spell {} from the player", ctx.unit, g.data.name(s));
+    }
     if let Some(e) = g.extra.get_mut(&r) {
         e.spells.retain(|&x| x != s);
         e.dispelled.retain(|&x| x != s);
     }
+    g.note_removed_base_spell(r, s);
     g.dispel(r, ctx.inst, |e| e.source == s && e.worn.is_none());
-    none()
+    Ok(Value::Num(if g.data.sig(g.unclone(s)) == Some(*b"SPEL") { 1.0 } else { 0.0 }))
 }
 
 /// `ref.CastImmediateOnSelf spell`: the spell's effects apply to the caller at once,
@@ -65,8 +110,21 @@ pub fn remove_spell(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> 
 pub fn cast_immediate_on_self(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
     let r = ctx.subject()?;
     let s = magic_item(g, a)?;
-    g.apply_magic_item(r, s, Some(r), false);
-    g.spread_area(r, s, Some(r), false);
+    if r == FormId::PLAYER_REF && matches!(ctx.inst, Some(InstKey::Quest { .. })) {
+        // tools/capture/jobs/v11/quest_self_cast_timing.steps.json
+        // and quest_game_mode_boundary.gek (docs/spec-notes/scripts.md §7.6).
+        if g.quest_self_cast_block == Some((g.depth, event::GAME_MODE)) {
+            g.quest_self_casts.push(s);
+            return none();
+        }
+        if g.quest_self_cast_block == Some((g.depth, event::MENU_MODE))
+            && g.open_menu_code() == Some(menus::MESSAGE)
+        {
+            g.message_menu_self_casts.push_back(s);
+            return none();
+        }
+    }
+    g.cast_on_self(r, s);
     none()
 }
 
@@ -83,19 +141,28 @@ pub fn dispel(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
     let ability = g.effects.iter().any(|e| e.target == r && e.source == s && g.is_ability_effect(e));
     let worn: Vec<_> = g.effects.iter().filter(|e| e.target == r && e.source == s).filter_map(|e| e.worn).collect();
     if ability || !worn.is_empty() {
+        let mut recorded_dispel = false;
         let x = g.extra.entry(r).or_default();
         if ability && !x.dispelled.contains(&s) {
             x.dispelled.push(s);
+            recorded_dispel = true;
         }
         for i in worn {
             if !x.worn_dispelled.contains(&i) {
                 x.worn_dispelled.push(i);
             }
         }
+        if recorded_dispel {
+            g.note_dispelled_ability(r);
+        }
     }
-    let data = g.data;
-    let is_ability = |e: &crate::game::ActiveEffect| e.worn.is_none() && data.spell_types.get(&e.source) == Some(&crate::abilities::SPELL_ABILITY);
-    g.dispel(r, ctx.inst, |e| e.source == s && (!e.permanent || e.worn.is_some() || is_ability(e)));
+    let drop_ids: Vec<u32> = g
+        .effects
+        .iter()
+        .filter(|e| e.target == r && e.source == s && (!e.permanent || e.worn.is_some() || g.is_ability_effect(e)))
+        .map(|e| e.id)
+        .collect();
+    g.dispel(r, ctx.inst, |e| drop_ids.contains(&e.id));
     none()
 }
 

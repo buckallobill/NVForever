@@ -58,7 +58,7 @@ original does there is not known]. The other rewards:
 | Hacked terminal | `iXPRewardHackComputer<class>` 20 to 60 [observed; documented: wiki]; the class is the first whose `iXPLevelHackComputer<class>` (0 to 4 by the wiki, not in the master) the terminal's difficulty code does not pass [documented: wiki] | `terminal::hacked`, on success only |
 | Disarmed mine | `iMineDisarmExperience` 5 [observed]; given "on a successful deactivation" of a projectile that Can be Disabled [documented: wiki Projectile] | `Game::default_activation`, the player's Disarmed outcome, and the engine's hand activation (`nvf_play::script`, which skipped it until playtest list 7 item 23); trap scripts give theirs by `RewardXP` (traps.md §3) |
 | Speech challenge | `iXPRewardSpeechChallenge<class>` by the line's DNAM (1 Very Easy … 5 Very Hard): only VeryEasy (5) is in any master, and the wiki lists none [observed]; a class without a setting gives nothing [design] | `Game::choose`, a line with the Speech Challenge flag |
-| Place found | `iXPRewardDiscoverMapMarker` 10 [observed; documented: wiki] | the engine's compass |
+| You have discovered | `iXPRewardDiscoverMapMarker` 10 [observed; documented: wiki] | the engine's compass |
 | Scripts | `RewardXP <n>` (quests, challenges, dialogue result scripts) | `functions::player::reward_xp` |
 
 The master also has `iXPRewardHackComputer` (20) without a class [observed]; nothing
@@ -92,14 +92,29 @@ applies, the perk owner's conditions are evaluated on the player, entries apply 
 priority order and multiply together (Swift Learner 3 with Skilled: × 1.17). The result
 drops its fraction after rounding to thousandths (the factors are 32-bit: 1.3 is
 1.2999999523, and 100 × 1.3 must be 130) [hypothesis for the fraction; design for the
-rounding]. A loss (`RewardXP` with a negative number) is not changed [hypothesis]. Logged
-`xp: +<n> XP from <source>[ (<before> before <perk EDIDs>)]`.
+rounding]. A loss (`RewardXP` with a negative number) goes through the same factors, so
+`RewardXP -n` then `RewardXP n` nets 0 (Skilled: -1000 takes 900 and 1000 gives 900;
+Swift Learner 1: 1100 each way); the experience goes below 0 and stays there (10 XP,
+-1000 twice: -1990), nothing clamps it at 0 or at the level's total, and no level is taken
+away (level 3 at -450 XP stays level 3) [observed: observer batch o37 on
+#6977]. The player's XP tweak scales a loss
+as it does a gain [design: the pair still nets 0]; the code mods' XP hook (below) sees
+gains only. Mods rely on the pair netting 0: Practice Makes Perfect measures the player's
+XP factor on every load with `RewardXP -1000` and gives it back (#6977). Logged
+`xp: <+n|-n> XP from <source>[ (<before> before <perk EDIDs>)]`.
 
 ## 3. Levels
 
 - **What a level needs** in all: (n − 1)((n − 2)/2 · `iXPBumpBase` + `iXPBase`)
   [documented: GECK wiki]; `iXPBumpBase` 150 [observed], `iXPBase` not in the master, 200
-  by the wiki. Level 2 needs 200, 3 550, 4 1,050, 30 66,700, 50 186,200.
+  by the wiki and in the running original, where `SetNumericGameSetting` changes it (a
+  built-in default, `fnv_sim::settings`) [observed: batch o37]. Level 2 needs 200, 3 550,
+  4 1,050, 30 66,700, 50 186,200.
+- **`player.SetLevel N`** sets the experience to level N's total from the settings as they
+  are then: 550 at 3, 2,500 at 6, 7,200 at 10, 200 going down to 2, and 6,500 at 6 with
+  `iXPBase` 1000. Max Health follows the level (5 a level, up and down); no level-up menu
+  opens [observed: observer batch o37 on #6977]
+  (`functions::actor::set_level`).
 - **The cap**: `iMaxCharacterLevel`, 30 in FalloutNV.esm [observed], plus 5 for each of
   the four story add-ons in the load order (Dead Money, Honest Hearts, Old World Blues,
   Lonesome Road): 50 with all four [owner]. None of the add-ons overrides the setting or
@@ -178,20 +193,29 @@ rounding]. A loss (`RewardXP` with a negative number) is not changed [hypothesis
   conversations).
 - **Sounds** [owner: a sound for each gain, one for a level up, a music-like one on the
   level-up screen; observed: the records and their files' lengths]: each gain
-  `UIPopUpExperienceUp` (`ui_popup_experienceup.wav`, 3.6 s); LEVEL UP (the bar filled)
-  `UILevelUpText` (`ui_leveluptext.wav`, 4.9 s); the level-up menu opening `MUSSuccess`
-  (`fx\mus\mus_success.wav`, the archives' `.ogg`; SOUN 0x00078594) [owner, 2026-10-24:
-  "when the xp bar is filled it should play the ui_leveluptext.wav", and mus_success on
-  the level-up screen; observed: the records]. With a second level earned at once, its
-  sound plays (and the 5 s wait starts) when the first menu closes [design]. The short
-  `UILevelUp` (`ui_levelup.wav`, 0.9 s) is not played.
-- [design: owner 2026-10-24; maintainer's choice T12b B/M4; needs an issue] Keep
-  `LEVEL_UP_DELAY = 5 s` after the sound, and the sound at the filled pointer (now about
-  4 s into the meter), independently of the later visual notice. [observed: private
-  job hud_xp_limbs2, x9_level_up_long] The original's menu opened at 9.35 s, about 2 s
-  after LEVEL UP appeared; the sound's moment was not read. Draft issue: decide whether
-  to replace the owner's sound-to-menu delay after capturing the original's sound.
-  [design] The retained menu rule can interrupt the end of the fitted notice fade.
+  `UIPopUpExperienceUp` (`ui_popup_experienceup.wav`, 3.6 s); LEVEL UP (with the LEVEL UP
+  word, `LEVEL_UP_START` = 7.2 s after the last gain, #8579) `UILevelUpText`
+  (`ui_leveluptext.wav`, 4.9 s);
+  the level-up menu opening `MUSSuccess` (`fx\mus\mus_success.wav`, the archives' `.ogg`;
+  SOUN 0x00078594) [owner, 2026-10-24: "when the xp bar is filled it should play the
+  ui_leveluptext.wav", and mus_success on the level-up screen; observed: the records].
+  With a second level earned at once (or when no bar is shown, e.g. loading a save already
+  due), its sound plays and the wait starts once the meter is idle (after the first menu
+  closes) [design]. When `No XP Meter in Combat` defers showing gains in combat, the
+  level-up sound waits for combat to end with the meter [design]. The short `UILevelUp`
+  (`ui_levelup.wav`, 0.9 s) is not played.
+- [observed: player report R-LYFN7XAV, "in original they were appearing togehter [sic]"; observed:
+  private job hud_xp_limbs2, x9_level_up_long; design: #8579] `UILevelUpText` starts on the
+  frame the LEVEL UP word comes up (7.2 s after the last gain), never while "+n XP" is
+  drawn; a later gain puts the meter, the word and the sound back together. The menu
+  waits `LEVEL_UP_DELAY = 9.35 - 7.2 = 2.15 s` after the sound, so it still opens at the
+  measured `9.35 s`, after the `LEVEL UP` fade (9.18 s); `ui_leveluptext.wav` (4.9 s) then
+  runs on under the menu's `MUSSuccess` [hypothesis: not compared with the original].
+  The original's sound moment is not captured: observer check 8579-level-up-sound-moment.
+  History: [owner, 2026-10-24: "when the xp bar is filled it should play the
+  ui_leveluptext.wav", while LEVEL UP replaced the amount during the meter] the sound at
+  the filled pointer (4.0 s), then (#3438) kept there with a 5.35 s wait once LEVEL UP
+  moved after the meter, which put the sound 3.2 s before the text (#8579).
 - Without the game's pictures the bracket and pointer are plain blocks.
 - Log: `xp: level cap <n> (<k> story add-ons)`; `xp meter: +<n> XP (<xp> in all): level
   <l>, <p> % to <l+1>[, next level earned]`; `xp meter: sound <SOUN>`; `xp meter: LEVEL UP
@@ -202,12 +226,13 @@ rounding]. A loss (`RewardXP` with a negative number) is not changed [hypothesis
 
 - Unit tests: the totals and the cap (`fnv_game::experience`), the meter's model (gains,
   adding up, LEVEL UP, the cap, resets, the pointer's bounds) (`nvf_play::xp_meter`).
-- Smoke test `xp-meter` (tools/smoke/scenarios.toml): `rewardxp 54` then `rewardxp 150`
+- Smoke test `xp-meter` (tools/smoke/scenarios/): `rewardxp 54` then `rewardxp 150`
   at the console in Doc Mitchell's house; the meter, LEVEL UP, the three sounds, and the
   level-up menu opening by itself at level 2; screenshots `xp_meter.png`,
   `xp_level_up.png`, `xp_levelup_menu.png`.
 - Synthetic tests (`crates/fnv-game/tests/experience.rs`): Swift Learner by rank, with
-  Skilled, the fraction, a loss; RewardXP through the perks; a hacked terminal's XP by
+  Skilled, the fraction, a loss; RewardXP through the perks, losses too (-n then n nets 0,
+  below 0, the level kept); SetLevel's XP up, down and with `iXPBase` changed; a hacked terminal's XP by
   class and none for a locked-out one; a disarmed mine's 5. In
   `crates/fnv-game/tests/dialogue.rs`: a skill line gives none, a Very Easy speech
   challenge 5, a Hard one nothing.
@@ -255,3 +280,10 @@ as they are until one of these comes:
 
 The same video, with an enemy still searching, would also show whether the level-up menu
 waits out [CAUTION] as the owner described (§3).
+
+
+### Code mod XP reward hook
+[design] After the experience perk and player multiplier, before rounding and
+crediting positive awards, `XpRewardInput { source: u32, base: f64 }` yields
+`XpRewardOutput { xp: f64 }` in nonnegative experience points. Source codes
+0–8 are kill, lock, terminal, mine, speech, discovery, script, repair and pickpocket.

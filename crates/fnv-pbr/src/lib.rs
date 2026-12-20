@@ -9,14 +9,23 @@
 //! - [`PbrIndex`] gathers the sets a load order supplies from its list of paths, answers
 //!   [`PbrIndex::lookup`] by resolved diffuse path (with the first-person fallback) and
 //!   counts what it found for a log line;
-//! - [`parse_scalars`] reads a set's optional `.toml` file of scalars.
+//! - [`parse_scalars`] reads a set's optional `.toml` file of scalars;
+//! - [`orm_refusal`] is the engine's rule for the `_orm` formats it draws.
+//!
+//! Beside the format, the decisions the engine (nvf-assets) and `fnvtool pbr survey` must
+//! make alike, as pure functions: [`height`] (whether a material may draw a height map),
+//! [`shape`] (what a NIF shape's flags say for that) and [`ground`] (heights from a
+//! landscape diffuse's alpha).
 //!
 //! [design] Everything about the layout is NVForever's own choice; it describes no
 //! behaviour of the original game.
 
+pub mod ground;
+pub mod height;
 mod scalars;
+pub mod shape;
 
-pub use scalars::{parse_scalars, ScalarFile, Scalars, DEFAULT_PARALLAX_DEPTH, DEFAULT_REFLECTANCE, DEFAULT_ROUGHNESS_SCALE, PARALLAX_DEPTH_RANGE, REFLECTANCE_RANGE, ROUGHNESS_SCALE_RANGE};
+pub use scalars::{parse_scalars, ScalarFile, Scalars, DEFAULT_METAL_GAIN, DEFAULT_PARALLAX_DEPTH, DEFAULT_REFLECTANCE, DEFAULT_ROUGHNESS_SCALE, METAL_GAIN_RANGE, PARALLAX_DEPTH_RANGE, REFLECTANCE_RANGE, ROUGHNESS_SCALE_RANGE};
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -28,6 +37,46 @@ const TEXTURES_DIR: &str = "textures\\";
 /// The file-name prefix of the first-person twin of a texture (nvf-assets `texture.rs`,
 /// `is_first_person_texture`).
 const FIRST_PERSON: &str = "1stperson";
+
+/// [design] The formats each member may use (docs/spec-notes/pbr-materials.md,
+/// "Compression and sizes" and "Channels and colour spaces"): `_orm` BC7, BC1 or BC3;
+/// `_n` BC5 (unsigned or signed), BC7, BC1 or BC3 (the last three as three-channel
+/// normals); `_p` BC4 unsigned, BC1 or BC3. The DX10 sRGB variants count as their format
+/// (the colour space follows the role). Signed BC4 is refused for `_p`: a height map holds
+/// 0 (low) to 1 (high). This is the publishing rule `fnvtool pbr check` applies. The engine
+/// (nvf-assets `authored.rs`) judges `_p` by the same list, but refuses an `_orm` only in
+/// a format whose channels it would misread, so it draws some `_orm` files the check
+/// refuses (DXT3, uncompressed colour) (#5132).
+pub fn allowed_formats(m: Member) -> &'static [fnv_dds::Format] {
+    use fnv_dds::Format;
+    match m {
+        Member::Orm => &[Format::Bc7, Format::Dxt1, Format::Dxt5],
+        Member::Normal => &[Format::Bc5U, Format::Bc5S, Format::Bc7, Format::Dxt1, Format::Dxt5],
+        Member::Height => &[Format::Bc4U, Format::Dxt1, Format::Dxt5],
+        Member::Scalars | Member::Albedo => &[],
+    }
+}
+
+/// Why the engine refuses an `_orm` in `format`, or `None`: it refuses only a format whose
+/// channels it would misread, one without three colour channels: a one-channel BC4 file
+/// reads as roughness 0 (a mirror), BC5 has no metallic (and signed values when signed), L8
+/// and A8L8 put one grey in every channel. Every format whose red, green and blue read right
+/// is taken: DXT1, DXT3, DXT5, BC7 and the uncompressed colour layouts (the engine's own
+/// generated packs, nvf-assets pbr_field.rs and pbr_field/reflect.rs, write their ORMs so,
+/// for exact values). `fnvtool pbr check` is stricter (BC7, BC1 or BC3:
+/// [`allowed_formats`], the publishing rule) [design, #5132; docs/spec-notes/pbr-materials.md
+/// "Compression and sizes"]. Asked by nvf-assets `authored.rs` and `fnvtool pbr survey`.
+pub fn orm_refusal(format: fnv_dds::Format) -> Option<String> {
+    use fnv_dds::Format;
+    let taken = matches!(format, Format::Dxt1 | Format::Dxt3 | Format::Dxt5 | Format::Bc7) || uncompressed_colour(format);
+    (!taken).then(|| format!("is in {}, which has no red, green and blue of its own for an ORM map (use BC7, BC1 or BC3)", format.name()))
+}
+
+/// An uncompressed layout holding red, green and blue apart (not the grey `L8`, `A8L8`).
+fn uncompressed_colour(f: fnv_dds::Format) -> bool {
+    use fnv_dds::Format::*;
+    matches!(f, A8R8G8B8 | R8G8B8 | A4R4G4B4 | X8R8G8B8 | A8B8G8R8 | X8B8G8R8 | R5G6B5 | A1R5G5B5 | X1R5G5B5)
+}
 
 /// One file of a set.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]

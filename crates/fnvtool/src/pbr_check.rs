@@ -13,7 +13,7 @@
 //! the facts about DDS headers are fnv-dds' [documented: Microsoft, "Programming Guide for
 //! DDS", "DDS_HEADER_DXT10"].
 
-use fnv_dds::{DdsHeader, Format};
+use fnv_dds::DdsHeader;
 use fnv_pbr::{classify, parse_scalars, Member, PbrIndex, SetState};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -102,21 +102,11 @@ pub fn head_len(path: &str) -> Option<usize> {
     }
 }
 
-/// [design] The formats each member may use (docs/spec-notes/pbr-materials.md,
-/// "Compression and sizes" and "Channels and colour spaces"): `_orm` BC7, BC1 or BC3;
-/// `_n` BC5 (unsigned or signed), BC7, BC1 or BC3 (the last three as three-channel
-/// normals); `_p` BC4 unsigned, BC1 or BC3. The DX10 sRGB variants count as their format
-/// (the colour space follows the role; [`check_file`] warns about them). Signed BC4 is
-/// refused for `_p`: a height map holds 0 (low) to 1 (high), and the engine refuses a signed
-/// one the same way (nvf-assets `authored.rs` `signed_format`, #2981 stage 4).
-pub fn allowed_formats(m: Member) -> &'static [Format] {
-    match m {
-        Member::Orm => &[Format::Bc7, Format::Dxt1, Format::Dxt5],
-        Member::Normal => &[Format::Bc5U, Format::Bc5S, Format::Bc7, Format::Dxt1, Format::Dxt5],
-        Member::Height => &[Format::Bc4U, Format::Dxt1, Format::Dxt5],
-        Member::Scalars | Member::Albedo => &[],
-    }
-}
+/// The formats each member may use: fnv-pbr's list ([`fnv_pbr::allowed_formats`]), the
+/// publishing rule. The engine is more lenient for `_orm`: it refuses only formats whose
+/// channels it would misread (nvf-assets `authored.rs` `orm_refusal`, #5132). The DX10
+/// sRGB variants count as their format ([`check_file`] warns about them).
+pub use fnv_pbr::allowed_formats;
 
 fn allowed_text(m: Member) -> &'static str {
     match m {
@@ -241,6 +231,9 @@ pub struct PackCheck {
     /// One per incomplete set.
     pub set_findings: Vec<Finding>,
     pub index: PbrIndex,
+    /// The stems whose scalar file gives a parallax depth of 0: the engine loads no `_p`
+    /// of theirs (nvf-assets `authored.rs`, `height_map`).
+    pub flat: BTreeSet<String>,
 }
 
 /// Judge a pack: `inputs` are (game path, head bytes, length) per file, as
@@ -249,7 +242,20 @@ pub fn check_pack<I>(inputs: I) -> PackCheck
 where
     I: IntoIterator<Item = (String, Vec<u8>, u64)>,
 {
-    let mut files: Vec<FileCheck> = inputs.into_iter().map(|(p, head, len)| check_file(&p, &head, len)).collect();
+    let mut flat = BTreeSet::new();
+    let mut files: Vec<FileCheck> = inputs
+        .into_iter()
+        .map(|(p, head, len)| {
+            // A scalar file is read whole ([`head_len`]); an unreadable one gives the
+            // defaults, as in the engine.
+            if let Some((stem, Member::Scalars)) = classify(&p) {
+                if parse_scalars(&head).scalars.parallax_depth_or_default() <= 0.0 {
+                    flat.insert(stem);
+                }
+            }
+            check_file(&p, &head, len)
+        })
+        .collect();
     files.sort_by_cached_key(|f| fnv_vfs::normalize(&f.path));
     let index = PbrIndex::build(files.iter().map(|f| f.path.as_str()));
     // The stem as the pack spells it, from its first file.
@@ -272,7 +278,7 @@ where
             }
         })
         .collect();
-    PackCheck { files, set_findings, index }
+    PackCheck { files, set_findings, index, flat }
 }
 
 impl PackCheck {
@@ -291,13 +297,29 @@ impl PackCheck {
         self.findings().iter().filter(|f| f.level == Level::Warning).count()
     }
 
-    /// GPU memory the pack would take: the payload bytes of every `_orm`, `_n` and `_p`
-    /// without an error, in a set that changes a material (authored or height only).
+    /// GPU memory the pack would take once it passes the check: the payload bytes of the
+    /// members without an error that the engine would load from such a pack (nvf-assets
+    /// `authored.rs`, `find` and `find_height`), in a set that changes a material (authored
+    /// or height only): every `_orm`; an `_n` only beside an `_orm` without an error (a
+    /// height-only set's `_n` is never loaded); a `_p` unless the set's scalar file gives a
+    /// depth of 0 (then it is never loaded). Files with an error, and the `_n` beside an
+    /// `_orm` with one, are left out, as the pack must be fixed first; a `_p` beside such an
+    /// `_orm` counts, as the landscape loads it whatever the `_orm` (#5132).
     pub fn gpu_bytes_estimate(&self) -> u64 {
+        let orm_ok: BTreeSet<String> = self.files.iter().filter(|f| f.member == Some(Member::Orm) && f.accepted()).filter_map(|f| classify(&f.path).map(|(stem, _)| stem)).collect();
         self.files
             .iter()
             .filter(|f| f.accepted())
-            .filter(|f| classify(&f.path).is_some_and(|(stem, _)| self.index.get(&stem).is_some_and(|s| s.state().is_active())))
+            .filter(|f| {
+                classify(&f.path).is_some_and(|(stem, m)| {
+                    self.index.get(&stem).is_some_and(|s| s.state().is_active())
+                        && match m {
+                            Member::Normal => orm_ok.contains(&stem),
+                            Member::Height => !self.flat.contains(&stem),
+                            _ => true,
+                        }
+                })
+            })
             .filter_map(|f| f.dds.as_ref().and_then(|d| d.payload_bytes))
             .sum()
     }
@@ -537,6 +559,28 @@ mod tests {
         assert!(check_file(p, &unsigned, unsigned.len() as u64).findings.is_empty());
         let signed_n = dx10_dds(84, 4, 4, 3, 0);
         assert!(check_file(r"textures\pbr\walls\brick_n.dds", &signed_n, signed_n.len() as u64).findings.is_empty(), "signed BC5 stays a normal map's format");
-        assert!(!allowed_formats(Member::Height).contains(&Format::Bc4S) && allowed_formats(Member::Normal).contains(&Format::Bc5S));
+        assert!(!allowed_formats(Member::Height).contains(&fnv_dds::Format::Bc4S) && allowed_formats(Member::Normal).contains(&fnv_dds::Format::Bc5S));
+    }
+
+    /// The estimate counts what the engine loads (#5132): a height-only set's `_n` is
+    /// never loaded, nor the `_n` of a set whose `_orm` has an error (its `_p` still is,
+    /// for the landscape), nor a `_p` at a depth of 0.
+    #[test]
+    fn the_gpu_estimate_counts_only_what_the_engine_loads() {
+        let estimate = |files: Vec<(&str, Vec<u8>)>| {
+            check_pack(files.into_iter().map(|(p, b)| {
+                let len = b.len() as u64;
+                (format!(r"textures\pbr\walls\{p}"), b, len)
+            }))
+            .gpu_bytes_estimate()
+        };
+        // Payloads: BC4 4x4 with 3 levels 24 bytes, BC5 and BC7 48.
+        let (bc4, bc5, bc7) = (dx10_dds(80, 4, 4, 3, 0), dx10_dds(83, 4, 4, 3, 0), dx10_dds(98, 4, 4, 3, 0));
+        assert_eq!(estimate(vec![("a_p.dds", bc4.clone()), ("a_n.dds", bc5.clone())]), 24, "height only: the `_p` alone");
+        // A BC5 `_orm` is an error: no `_orm`, no `_n`; the `_p` stays.
+        assert_eq!(estimate(vec![("b_orm.dds", bc5.clone()), ("b_n.dds", bc5.clone()), ("b_p.dds", bc4.clone())]), 24, "an errored `_orm`: its `_p` alone");
+        assert_eq!(estimate(vec![("c_orm.dds", bc7.clone()), ("c_p.dds", bc4.clone()), ("c.toml", b"parallax_depth = 0\n".to_vec())]), 48, "a depth of 0: no `_p`");
+        // The same sets whole: every member counts.
+        assert_eq!(estimate(vec![("d_orm.dds", bc7), ("d_n.dds", bc5), ("d_p.dds", bc4), ("d.toml", b"parallax_depth = 0.02\n".to_vec())]), 48 + 48 + 24);
     }
 }

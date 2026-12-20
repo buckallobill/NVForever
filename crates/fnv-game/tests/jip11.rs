@@ -81,6 +81,7 @@ fn plugin_bytes() -> Vec<u8> {
     let enchs = [ench(PUNCH, "TestPunch"), ench(KICK, "TestKick")].concat();
     let armos = [armo(HAT, "TestHat", HAT_SLOT, 10, 5.0), armo(HELMET, "TestHelmet", HAT_SLOT | HEAD, 20, 8.0), armo(GLOVES, "TestGloves", HAND, 2, 1.0)].concat();
     let flst = record(b"FLST", 0, ARMOR_LIST, &[sub(b"EDID", z("TestArmorList")), sub(b"LNAM", HELMET.to_le_bytes().to_vec()), sub(b"LNAM", HAT.to_le_bytes().to_vec())]);
+    let dehy = record(b"DEHY", 0, 0x950, &[sub(b"EDID", z("TestDehydrationStage")), sub(b"DATA", u32s(&[200, TWO_SPELL]))]);
     let cell = record(b"CELL", 0, CELL, &[sub(b"EDID", z("TestCell"))]);
     let refs = [placed(b"ACHR", MARK, "MarkRef", NPC, [100.0, 200.0, 0.0]), placed(b"REFR", HAT_REF, "HatRef", HAT, [0.0, 50.0, 0.0])].concat();
     let children = group(CELL.to_le_bytes(), 6, &group(CELL.to_le_bytes(), 9, &refs));
@@ -93,6 +94,7 @@ fn plugin_bytes() -> Vec<u8> {
         top(b"NPC_", &npcs),
         top(b"ARMO", &armos),
         top(b"FLST", &flst),
+        top(b"DEHY", &dehy),
         top(b"CELL", &group(0i32.to_le_bytes(), 2, &group(0i32.to_le_bytes(), 3, &[cell, children].concat()))),
     ]
     .concat()
@@ -197,6 +199,7 @@ fn equipped_items_and_armour() {
     let mut g = game(&f);
     q(&mut g, "player.AddItem TestHat 1\nplayer.EquipItem TestHat");
     assert_eq!(n(&mut g, "player.GetEquippedEx TestArmorList"), f64::from(HAT));
+    assert_eq!(n(&mut g, "player.TestEquippedSlots TestHat"), 1.0, "the currently equipped armor itself overlaps [observed: w6d2p3_52]");
     assert_eq!(n(&mut g, "player.TestEquippedSlots TestHelmet"), 1.0, "the hat slot is taken");
     assert_eq!(n(&mut g, "player.TestEquippedSlots TestGloves"), 0.0);
     assert_eq!((n(&mut g, "player.IsEquippedWeaponScoped"), n(&mut g, "player.IsEquippedWeaponSilenced")), (0.0, 0.0), "no weapon");
@@ -206,6 +209,13 @@ fn equipped_items_and_armour() {
     g.note_armour_hit(FormId(MARK), 10.0, 5.0);
     assert_eq!(n(&mut g, "MarkRef.GetArmourPenetrated"), 1.0);
     g.note_armour_hit(FormId(MARK), 4.0, 5.0);
+    assert_eq!(n(&mut g, "MarkRef.GetArmourPenetrated"), 0.0);
+    // Hits clamped to the 20% floor (DT=18 on raw=22, or pure DR>=81%) are not penetrated.
+    g.note_armour_hit(FormId(MARK), 22.0, 17.0);
+    assert_eq!(n(&mut g, "MarkRef.GetArmourPenetrated"), 1.0);
+    g.note_armour_hit(FormId(MARK), 22.0, 18.0);
+    assert_eq!(n(&mut g, "MarkRef.GetArmourPenetrated"), 0.0);
+    g.note_armour_penetrated(FormId(MARK), false);
     assert_eq!(n(&mut g, "MarkRef.GetArmourPenetrated"), 0.0);
 }
 
@@ -220,6 +230,17 @@ fn base_forms_factions_and_unarmed() {
     assert_eq!(n(&mut g, "SetActorUnarmedEffect TestKick TestNpc"), 1.0);
     assert_eq!(n(&mut g, "MarkRef.GetActorUnarmedEffect"), f64::from(KICK));
     assert_eq!(n(&mut g, "SetActorUnarmedEffect TestFaction TestNpc"), 0.0, "not an effect");
+    // Hardcore stage effect: non-SPEL and explicit null 0 are no-ops; omitted arg clears
+    // [observed: w6d2_30_actor_unarmed_and_hardcore_stage_effect].
+    assert_eq!(n(&mut g, "GetHardcoreStageEffect TestDehydrationStage"), f64::from(TWO_SPELL));
+    q(&mut g, "SetHardcoreStageEffect TestDehydrationStage TestHat");
+    assert_eq!(n(&mut g, "GetHardcoreStageEffect TestDehydrationStage"), f64::from(TWO_SPELL));
+    q(&mut g, "SetHardcoreStageEffect TestDehydrationStage 0");
+    assert_eq!(n(&mut g, "GetHardcoreStageEffect TestDehydrationStage"), f64::from(TWO_SPELL));
+    q(&mut g, "SetHardcoreStageEffect TestDehydrationStage");
+    assert_eq!(n(&mut g, "GetHardcoreStageEffect TestDehydrationStage"), 0.0);
+    q(&mut g, "SetHardcoreStageEffect TestDehydrationStage TwoSpell");
+    assert_eq!(n(&mut g, "GetHardcoreStageEffect TestDehydrationStage"), f64::from(TWO_SPELL));
 }
 
 #[test]
@@ -254,7 +275,7 @@ fn condition_penalties_honor_stewie_tweaks_and_script_overrides() {
     let f = fixture();
     let mut g = game(&f);
 
-    assert_eq!(n(&mut g, "GetPluginVersion \"lStewieAl's Tweaks\""), 941.0);
+    assert_eq!(n(&mut g, "GetPluginVersion \"lStewieAl's Tweaks\""), 975.0);
 
     // Equip a 20%-condition TestHat (DNAM DR 10, DT 5).
     let inv = g.world.inventory_mut(FormId::PLAYER_REF).unwrap();
@@ -269,13 +290,14 @@ fn condition_penalties_honor_stewie_tweaks_and_script_overrides() {
         }
     };
 
-    // Default penalty 1.0: share = 1 - (0.5 - 0.2) * 1.0 = 0.7 -> DR 7.0, DT 3.5.
-    assert!((inv_eff(&mut g, "GetArmorEffectiveDR") - 7.0).abs() < 1e-6);
-    assert!((inv_eff(&mut g, "GetArmorEffectiveDT") - 3.5).abs() < 1e-6);
-    assert!((n(&mut g, "player.GetActorTotalArmorDR") - 7.0).abs() < 1e-6);
-    assert!((n(&mut g, "player.GetActorTotalArmorDT") - 3.5).abs() < 1e-6);
+    // Default penalty 1.0: share = 1 - (0.5 - 0.2) * 1.0 * 0.8 = 0.76 -> DR 7.6, DT 3.8
+    // (the original's slope, #7272).
+    assert!((inv_eff(&mut g, "GetArmorEffectiveDR") - 7.6).abs() < 1e-6);
+    assert!((inv_eff(&mut g, "GetArmorEffectiveDT") - 3.8).abs() < 1e-6);
+    assert!((n(&mut g, "player.GetActorTotalArmorDR") - 7.6).abs() < 1e-6);
+    assert!((n(&mut g, "player.GetActorTotalArmorDT") - 3.8).abs() < 1e-6);
 
-    // Stewie's bCustomArmorConditionPenalty (0.0 -> no penalty, 2.0 -> doubled slope).
+    // Stewie's bCustomArmorConditionPenalty (0.0 -> no penalty, 2.0 -> doubled slope: 1 - 0.3 * 1.6 = 0.52).
     g.tweaks.armor_condition_penalty = 0.0;
     assert_eq!(n(&mut g, "SetArmorConditionPenalty"), 0.0);
     assert!((inv_eff(&mut g, "GetArmorEffectiveDR") - 10.0).abs() < 1e-6);
@@ -285,17 +307,17 @@ fn condition_penalties_honor_stewie_tweaks_and_script_overrides() {
 
     g.tweaks.armor_condition_penalty = 2.0;
     assert_eq!(n(&mut g, "SetArmorConditionPenalty"), 2.0);
-    assert!((inv_eff(&mut g, "GetArmorEffectiveDR") - 4.0).abs() < 1e-6);
-    assert!((inv_eff(&mut g, "GetArmorEffectiveDT") - 2.0).abs() < 1e-6);
-    assert!((n(&mut g, "player.GetActorTotalArmorDR") - 4.0).abs() < 1e-6);
-    assert!((n(&mut g, "player.GetActorTotalArmorDT") - 2.0).abs() < 1e-6);
+    assert!((inv_eff(&mut g, "GetArmorEffectiveDR") - 5.2).abs() < 1e-6);
+    assert!((inv_eff(&mut g, "GetArmorEffectiveDT") - 2.6).abs() < 1e-6);
+    assert!((n(&mut g, "player.GetActorTotalArmorDR") - 5.2).abs() < 1e-6);
+    assert!((n(&mut g, "player.GetActorTotalArmorDT") - 2.6).abs() < 1e-6);
 
     // Explicit script SetArmorConditionPenalty overrides the tweak default.
     assert_eq!(n(&mut g, "SetArmorConditionPenalty 0.5"), 2.0);
-    assert!((inv_eff(&mut g, "GetArmorEffectiveDR") - 8.5).abs() < 1e-6);
-    assert!((inv_eff(&mut g, "GetArmorEffectiveDT") - 4.25).abs() < 1e-6);
-    assert!((n(&mut g, "player.GetActorTotalArmorDR") - 8.5).abs() < 1e-6);
-    assert!((n(&mut g, "player.GetActorTotalArmorDT") - 4.25).abs() < 1e-6);
+    assert!((inv_eff(&mut g, "GetArmorEffectiveDR") - 8.8).abs() < 1e-6);
+    assert!((inv_eff(&mut g, "GetArmorEffectiveDT") - 4.4).abs() < 1e-6);
+    assert!((n(&mut g, "player.GetActorTotalArmorDR") - 8.8).abs() < 1e-6);
+    assert!((n(&mut g, "player.GetActorTotalArmorDT") - 4.4).abs() < 1e-6);
 
     // Extreme multiplier clamps effective DR/DT at 0.0 instead of going negative.
     q(&mut g, "SetArmorConditionPenalty 5.0");
@@ -316,4 +338,58 @@ fn condition_penalties_honor_stewie_tweaks_and_script_overrides() {
     g.tweaks.no_condition_damage_buffer = false;
     q(&mut g, "SetConditionDamagePenalty 3.0");
     assert_eq!(g.weapon_condition_mult(0.0), 0.0);
+}
+
+/// #7045: the player's light reads what the engine measured at the last round with no NPC
+/// measuring the player (none was, here), and the next round's value replaces it; an
+/// NPC no round measured still reads 0.
+#[test]
+fn player_light_amount_follows_each_round_without_watchers() {
+    let f = fixture();
+    let mut g = game(&f);
+    assert_eq!(n(&mut g, "player.GetActorLightAmount"), 0.0, "no round yet");
+    g.set_player_light(36.08);
+    assert!((n(&mut g, "player.GetActorLightAmount") - 36.08).abs() < 1e-9);
+    // Another place, the next round: the new value, not the old.
+    g.set_player_light(82.35);
+    assert!((n(&mut g, "player.GetActorLightAmount") - 82.35).abs() < 1e-9);
+    assert_eq!(n(&mut g, "MarkRef.GetActorLightAmount"), 0.0, "an NPC is recorded only by its pairs");
+}
+
+/// #7045 follow-up: an NPC's light is what the current round measured; at the next round
+/// that measures it in no pair (out of reach, another cell) it reads 0 again, not the last
+/// value, while the player's own light stays.
+#[test]
+fn npc_light_amount_is_forgotten_by_a_round_that_does_not_measure_it() {
+    use fnv_game::detection::{Settings, Situation};
+    let f = fixture();
+    let mut g = game(&f);
+    let seen = Situation { distance: 300.0, line_of_sight: true, in_view: true, light: 64.3, ..Default::default() };
+    g.set_player_light(82.35);
+    g.begin_detection_round();
+    g.detect(&Settings::default(), FormId::PLAYER_REF, FormId(MARK), &seen);
+    g.end_detection_round();
+    assert!((n(&mut g, "MarkRef.GetActorLightAmount") - 64.3).abs() < 1e-9, "measured this round");
+    // The next round: the player alone, MarkRef measured by no pair.
+    g.set_player_light(36.08);
+    g.begin_detection_round();
+    g.end_detection_round();
+    assert_eq!(n(&mut g, "MarkRef.GetActorLightAmount"), 0.0, "not measured this round");
+    assert!((n(&mut g, "player.GetActorLightAmount") - 36.08).abs() < 1e-9);
+}
+
+#[test]
+fn get_actor_velocity_alt_honors_get_local_flag() {
+    let f = fixture();
+    let mut g = game(&f);
+    // Player facing East (Z = 90 deg) moving at world velocity (100, 20, 5):
+    // world mode (0) -> (100, 20, 5), local mode (1) -> (-20 right, 100 forward, 5 up).
+    q(&mut g, "player.SetAngle Z 90");
+    g.tick();
+    let pos = g.ref_pos_rot(FormId::PLAYER_REF).unwrap().0;
+    g.jip2.velocity.insert(FormId::PLAYER_REF, (pos, [100.0, 20.0, 5.0]));
+    let script_w = "float vx\nfloat vy\nfloat vz\nint ok = player.GetActorVelocityAlt vx vy vz 0\nSetFunctionValue (sv_Construct \"%g %.1f %.1f %.1f\" ok vx vy vz)";
+    let script_l = "float vx\nfloat vy\nfloat vz\nint ok = player.GetActorVelocityAlt vx vy vz 1\nSetFunctionValue (sv_Construct \"%g %.1f %.1f %.1f\" ok vx vy vz)";
+    assert_eq!(q(&mut g, script_w), XVal::Str("1 100.0 20.0 5.0".into()));
+    assert_eq!(q(&mut g, script_l), XVal::Str("1 -20.0 100.0 5.0".into()));
 }

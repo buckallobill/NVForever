@@ -9,10 +9,16 @@ use fnv_sim::{FormId, FormStore, RefTable, SimConfig, World};
 
 pub const FIRST: FormId = FormId(0x701);
 pub const SECOND: FormId = FormId(0x702);
+pub const RIFLE: FormId = FormId(0x704);
+pub const RIFLE2: FormId = FormId(0x705);
 const CELL: u32 = 0x700;
 
 pub fn with_game(f: impl FnOnce(&mut Game<'_>)) {
     let base = record(b"ACTI", 0, 0x703, &[sub(b"EDID", z("OwnedModel")), sub(b"MODL", z("Owned/base.nif"))]);
+    let rifles = [
+        record(b"WEAP", 0, RIFLE.0, &[sub(b"EDID", z("OwnedRifle")), sub(b"MODL", z("Owned/rifle.nif"))]),
+        record(b"WEAP", 0, RIFLE2.0, &[sub(b"EDID", z("OwnedRifle2")), sub(b"MODL", z("Owned/rifle2.nif"))]),
+    ].concat();
     let actor = record(b"NPC_", 0, 7, &[sub(b"EDID", z("Player"))]);
     let placed = |id: FormId, name| record(b"REFR", 0, id.0, &[
         sub(b"EDID", z(name)), sub(b"NAME", 0x703u32.to_le_bytes().to_vec()), sub(b"DATA", vec![0; 24]),
@@ -20,7 +26,7 @@ pub fn with_game(f: impl FnOnce(&mut Game<'_>)) {
     let refs = [placed(FIRST, "OwnedRefA"), placed(SECOND, "OwnedRefB")].concat();
     let cell = [record(b"CELL", 0, CELL, &[sub(b"EDID", z("OwnedModelRoom")), sub(b"DATA", vec![1])]),
         group(CELL.to_le_bytes(), 6, &group(CELL.to_le_bytes(), 9, &refs))].concat();
-    let bytes = [tes4(), top(b"ACTI", &base), top(b"NPC_", &actor),
+    let bytes = [tes4(), top(b"ACTI", &base), top(b"WEAP", &rifles), top(b"NPC_", &actor),
         top(b"CELL", &group(0i32.to_le_bytes(), 2, &group(0i32.to_le_bytes(), 3, &cell)))].concat();
     let plugins = [Plugin::parse(&bytes, "OwnedModelQueries.esm".into()).unwrap()];
     let order = LoadOrder::new(&plugins).unwrap();

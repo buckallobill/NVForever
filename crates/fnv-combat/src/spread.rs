@@ -117,6 +117,14 @@ pub fn cone_deg(actor: f32, bloom: f32, w: &WeaponStats, ammo_effects: &[&AmmoEf
     half_angle(deviation_deg(actor + bloom, w.min_spread.max(0.0)) * m)
 }
 
+/// As [`cone_deg`] with the weapon's own spread left out: the cone the middle of a shot
+/// leaves in, the actor's aim alone. For a shot of several projectiles (a shotgun) the
+/// crosshair may show this in place of the pellets' cone [design: #6663].
+pub fn aim_cone_deg(actor: f32, bloom: f32, ammo_effects: &[&AmmoEffect]) -> f32 {
+    let m = apply_effects(1.0, ammo_effects, "Spread Mod").max(0.0);
+    half_angle(deviation_deg(actor + bloom, 0.0) * m)
+}
+
 /// A direction inside a cone of half-angle `cone_deg` around `forward` (unit), uniform over
 /// the cone's disc [design]. `u1`, `u2` are uniform in [0, 1).
 pub fn spread_dir(forward: [f32; 3], cone_deg: f32, u1: f32, u2: f32) -> [f32; 3] {

@@ -31,7 +31,7 @@ stops it with nothing written); the game uses DLSS from its next start.
 [design: `settings.rs`, `nvf-dlss-files` `download/files.rs`] While any of the eight upscaling and frame
 generation files is missing, the Upscaler row (pause menu, **Settings > Display**, Upscaling
 and Anti-Aliasing) offers
-**Download DLSS…** beside Off, FSR 3.1 and DLSS (Windows only, with the Vulkan renderer).
+**Download DLSS…** beside Off, FSR 3.1, DLSS and SGSR 2 (Windows only, with the Vulkan renderer).
 Choosing it changes nothing in the row; it opens a dialog:
 
 1. **NVIDIA's licence.** The dialog says what is fetched and shows NVIDIA's licence for
@@ -90,6 +90,20 @@ offered only when the loader reports missing files, so its dialog can explain th
 The files go into the `dlss` folder beside `nvforever.exe` (or the folder `NVF_DLSS_DIR`
 names), never into the game folder. The game downloads only when you choose Download DLSS…
 and accept: there are no automatic updates and no checks in the background.
+
+## Stable and Nightly share one dlss folder
+
+[design: #8793, `nvf-dlss-files` `resolve_folder`] The Nightly build is an install of its own
+in the stable install's `nightly` folder, with its own `nvforever.exe`, while both read the same
+`NVForever.ini`: DLSS chosen in one is chosen in the other. So the files are needed once. When
+the `dlss` folder beside `nvforever.exe` lacks one of the four upscaling files and the other
+build's install has all four in its `dlss` folder, the game uses that folder: the Nightly
+uses Stable's, and Stable uses the Nightly's. Nothing is copied. The checks below are the same
+for that folder, and a Download DLSS… that adds the frame generation files adds them there, for
+both builds. A folder of its own with all four files always wins, as does `NVF_DLSS_DIR`. A
+nightly unpacked by hand somewhere else has no stable install above it and uses only its own
+folder. **Remove Nightly** in the launcher moves the Nightly's `dlss` folder into the stable
+install first when the stable install has none, so the files stay.
 
 [design] Before creating anything, the download checks its destination and temporary folder
 with the install guard, including a destination set through `NVF_DLSS_DIR`. The guard refuses
@@ -162,8 +176,8 @@ it.
   in the `dlss` folder open so that no other program can change, rename or delete it: the files'
   contents cannot be swapped while the game runs. The `dlss` folder must be a real folder and
   each DLL in it a real file, not a link (a symbolic link or junction), or DLSS stays off. The
-  folder is your own, beside `nvforever.exe` and outside the game folder; the folders above it
-  are not checked.
+  folder is your own, beside `nvforever.exe` (or the other build's install's, above) and
+  outside the game folder; the folders above it are not checked.
 - **NVIDIA's Streamline** then checks the plugins it loads (`sl.common.dll`, `sl.dlss.dll`) for
   NVIDIA's signature and refuses unsigned ones. The game's log shows it, in lines such as
   "File 'sl.common.dll' is signed by NVIDIA and the signature was verified".
@@ -236,8 +250,7 @@ While DLSS is on:
 - the anti-aliasing row reads "Off (upscaling active)": DLSS does the anti-aliasing, and the
   saved anti-aliasing comes back when Upscaler is Off;
 - the Sharpening switch drives NVForever's ordinary sharpening pass;
-- FSR 3.1's frame generation is not available (its choice reads "Not with DLSS"); DLSS Frame
-  Generation is (below).
+- FSR 3.1 frame generation and DLSS Frame Generation (below) are both available.
 
 Whenever the files are in the `dlss` folder, NVIDIA's driver may update DLSS in the background,
 as it does for other games that use DLSS, whichever upscaler is chosen: NVForever loads NVIDIA's
@@ -261,8 +274,14 @@ It needs:
   Display > Graphics > Change default graphics settings), then a restart of Windows;
 - an upscaler: FSR 3.1 or DLSS, any mode (frame generation reads the upscaler's depth and
   motion);
-- **Display sync: Off**: on Vulkan, NVIDIA's frame generation does not run with vertical sync.
-  A G-Sync screen still shows the frames as they come;
+- **Display sync: Off or Variable refresh**: on Vulkan, NVIDIA's frame generation does not run
+  with vertical sync. With Variable refresh the game turns vsync off while it runs and keeps the
+  frames a few under the screen's refresh rate (through NVIDIA's Reflex), so a G-Sync screen
+  shows each frame as it comes; that is the choice for a G-Sync screen. A frame now and then
+  still comes in a little early and tears near the bottom of the screen; to stop that, set
+  **Vertical sync: On** for the game in the NVIDIA Control Panel (Manage 3D settings >
+  Program settings > `nvforever.exe`). The driver's vsync works with frame generation where
+  the game's own cannot;
 - the game's window in front: while another window is in front, no frames are generated.
 
 When it cannot run, the DLSS choice is greyed out with the reason: "The DLSS Frame Generation
@@ -273,8 +292,9 @@ not generated; menus and loading screens show real frames only. The performance 
 rate shows the frames shown and, in brackets, the real ones. The log's `DLSS-G:` lines say what
 happened.
 
-The **Frame rate limit** counts the frames shown: with frame generation on, real frames are held
-to the limit divided by the frames shown for each (144 at 2x: 72 real frames a second). In menus,
+The **Frame rate limit** counts the frames shown: with frame generation on, the whole limit goes
+to NVIDIA Reflex, which holds the frames shown, generated ones included, so real frames come at
+the limit divided by the frames shown for each (144 at 2x: 72 real frames a second). In menus,
 and whenever no frames are being generated (another window in front), real frames get the whole
 limit. A limit divided that far that fewer than 60 real frames a second are left (144 at 4x: 36)
 can feel choppy; the Generated frames row then says so. Fewer generated frames, or a limit nearer
@@ -289,6 +309,12 @@ saved stays saved, so it is tried again at every start: fix what the reason says
 game again. The log
 (`Documents\My Games\NVForever\logs`) has the details in its lines starting `DLSS:`.
 
+[design: #8793, `upscaler::missing_files_notice`] When DLSS is the chosen upscaler and its files
+are missing, the game also says so once at the start, in the corner messages when play begins:
+"DLSS is chosen, but its files are not in the dlss folder: the game draws at full size without
+it. Download DLSS… on the Upscaler row (Settings > Display) gets them; restart after." So a
+DLSS choice that draws at full size is never silent.
+
 | Reason shown | What it means |
 |---|---|
 | DLSS needs Windows | DLSS runs on Windows only. Elsewhere, FSR 3.1 is the upscaler. |
@@ -297,9 +323,58 @@ game again. The log
 | The dlss folder holds NVIDIA's updater (nvngx_update.exe): remove it, then restart | Delete `nvngx_update.exe` from the `dlss` folder. This is also shown when the folder could not be read. |
 | A file in the dlss folder is not from the tested NVIDIA release (Streamline 2.14.16) | A DLL in the `dlss` folder did not pass NVForever's checks. Every `sl.*.dll` (and `NvLowLatencyVk.dll`) must be exactly the file of Streamline 2.14.16's `bin\x64`, and `sl.interposer.dll` must also carry NVIDIA's signature; besides those, only NVIDIA's `nvngx_*.dll` files may be there, signed by NVIDIA Corporation. Another version, a changed file, an `nvngx_*.dll` without NVIDIA's signature, a DLL that is a link, or any other DLL is refused. The log names the file, and its SHA-256 or signer. Download release 2.14.16 again from NVIDIA's page, copy its files unchanged, and remove any other DLL from the folder. |
 | DLSS did not start (the log says why) | NVIDIA's Streamline would not load or start. The log's `DLSS:` lines say where it stopped. This is also shown when the `dlss` folder itself is a link (a symbolic link or junction) rather than a real folder, or a DLL in it could not be read. |
-| A graphics card the game may use cannot run DLSS | A graphics card Vulkan can see lacks what DLSS needs. This is typical on laptops whose built-in graphics also show up in Vulkan beside the NVIDIA card: the game checks every card Vulkan shows, since it could end up starting on any of them. DLSS stays off rather than risk a crash at start. The log names the card. |
+| A graphics card the game may use cannot run DLSS | A graphics card Vulkan can see lacks what DLSS needs. This is typical on laptops whose built-in graphics also show up in Vulkan beside the NVIDIA card: the game checks every card Vulkan shows, since it could end up starting on any of them. DLSS stays off rather than risk a crash at start. The log names the card. When the other card is another maker's (a CPU's graphics, an AMD card), the game looks again with only NVIDIA's Vulkan driver and runs with that; Windows' Vulkan loader does not allow that for a program started as administrator, see [Started as administrator](#started-as-administrator). |
 | Not on this GPU or driver (DLSS needs an NVIDIA RTX card) | DLSS does not run on this graphics card or driver. It needs an NVIDIA RTX card; updating the driver may help. |
 | DLSS stopped working this session; it is tried again at the next start | DLSS gave no picture for a while in this session. For the rest of the session a DLSS choice draws without upscaling; FSR 3.1 and Off can still be chosen and take effect at once. DLSS is tried again at the next start. |
+
+### Started as administrator
+
+[documented: Vulkan-Loader `docs/LoaderInterfaceArchitecture.md`, "Elevated Privilege
+Caveats"] Vulkan's loader reads its environment variables only through its secure lookup in a
+program that runs elevated, so NVForever's second look with only NVIDIA's driver
+(`VK_LOADER_DRIVERS_SELECT`) shows every card again, and DLSS stays greyed out on a PC with an
+NVIDIA card beside another maker's [observed 2026-12-04: Windows 11 with UAC off, loader
+1.4.363, RTX 5060 Ti beside a Radeon RX 9060 XT and Microsoft's Direct3D 12 mapping layers;
+`vulkaninfo --summary` with `VK_LOADER_DRIVERS_SELECT=*nv-vk64.json` still listed all five
+devices]. A program runs elevated when it is started with **Run as administrator**, from an
+administrator console, or always when User Account Control is turned off
+(`EnableLUA=0`). The log's `DLSS:` line about NVIDIA's driver alone then says the process
+runs elevated.
+
+Either start NVForever without elevation (on a PC with UAC off: turn UAC back on and restart
+Windows), or give the loader the same filter through a loader settings file, which it reads
+even when elevated [documented: Vulkan-Loader `loader/settings.c`, `settings_array` and
+`app_keys`; observed 2026-12-04 on the PC above: DLSS and DLSS Frame Generation then passed the
+device check]. As administrator:
+
+1. Find NVIDIA's driver manifest: `nv-vk64.json` in the
+   `C:\Windows\System32\DriverStore\FileRepository\nv_dispi.inf_amd64_…` folder of the
+   installed driver.
+2. Save this as `vk_loader_settings.json` (the file must have exactly that name) in a folder
+   of your own, for example `C:\ProgramData\NVForever-vk`, with the two paths changed to yours.
+   `app_keys` must be `nvforever.exe`'s full path exactly as it is started, letter case
+   included; other programs, and the AMD card's Vulkan for them, are not affected:
+
+   ```json
+   {
+     "file_format_version": "1.0.1",
+     "settings_array": [
+       {
+         "app_keys": ["D:\\NVForever\\nvforever.exe"],
+         "additional_drivers": [
+           { "path": "C:\\WINDOWS\\System32\\DriverStore\\FileRepository\\nv_dispi.inf_amd64_<id>\\nv-vk64.json" }
+         ],
+         "additional_drivers_use_exclusively": true
+       }
+     ]
+   }
+   ```
+
+3. Register it: `reg add "HKLM\SOFTWARE\Khronos\Vulkan\LoaderSettings" /v
+   "C:\ProgramData\NVForever-vk\vk_loader_settings.json" /t REG_DWORD /d 0 /f`.
+
+NVIDIA's driver folder changes name with each driver update; update the path then, or
+NVForever sees no graphics card at all. To undo it, delete the registry value and the file.
 
 ## NVIDIA's attribution
 
@@ -312,7 +387,8 @@ has no such approval and uses none of them, in the game or in its pages beyond n
 
 ## Removing it
 
-Set Upscaler to Off or to FSR 3.1, quit the game, then delete the `dlss` folder. If the folder
+Set Upscaler to Off or to FSR 3.1, quit the game, then delete the `dlss` folder (and the
+other build's, when both Stable and Nightly are installed: above). If the folder
 is deleted while DLSS is still chosen, the next start draws without upscaling and DLSS reads
 "DLSS files missing".
 

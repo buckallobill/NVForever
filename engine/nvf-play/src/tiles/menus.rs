@@ -571,12 +571,246 @@ pub fn meter_box(ui: &Ui) -> Option<super::layout::Rect> {
     super::layout::layout(ui, meter, &|_, _, _| (0.0, 0.0), true).into_iter().find(|i| i.tile == meter).map(|i| i.rect)
 }
 
+// ---- the prompt in the sharp design -----------------------------------------------------------
+
+/// How a piece of the prompt is drawn while the Menu Font row says Sharp ([`sharp_prompt`],
+/// drawn by `super::draw`).
+#[derive(Clone, Debug, PartialEq)]
+pub enum SharpPart {
+    /// A vector drawing (`crate::vector_menu`), its top left `at` units from the piece's box's:
+    /// an arrow, a button's box.
+    Drawing(crate::vector_menu::Drawing, bevy::prelude::Vec2),
+    /// The frame with its backing, on the piece's box's top left: the backing at least as dark
+    /// as the file's background picture was to be drawn (its alpha, 0 to 1), the Box
+    /// Background row's darkness where that is darker (`crate::vector_menu::shade_at_least`).
+    Backed(crate::vector_menu::Drawing, f32),
+    /// The meter's ground (`crate::vector_hud::meter_ground`).
+    Ground,
+    /// The meter's ticks over `full` units of the meter (`crate::vector_hud::meter_ticks`), cut
+    /// to the piece's box.
+    Ticks { full: f32 },
+}
+
+/// The prompt's box and its background, under which [`sharp_prompt`] finds its pieces by the
+/// files' names [documented: quantity_menu.xml and its prefabs top_bracket.xml,
+/// bottom_bracket.xml, meter.xml, text_box.xml and box.xml].
+const MAIN_RECT: &str = "QuantityMenu/NOGLOW_BRANCH/QM_MainRect";
+const BACKGROUND: &str = "QuantityMenu/NOGLOW_BRANCH/QM_Background";
+
+/// Whether `piece` draws the picture file `file` (its name's last part, in any case).
+fn shows(piece: &super::draw::Piece, file: &str) -> bool {
+    matches!(&piece.look, super::draw::Look::Picture { name, .. } if name.trim().rsplit(['\\', '/']).next().is_some_and(|n| n.eq_ignore_ascii_case(file)))
+}
+
+/// The prompt's frame in vector from its top bracket's top left: that bracket's line `w`
+/// across with a side `side` long down from each end, and the bottom bracket's line `below`
+/// lower with its sides up from its foot; the lines `crate::vector_menu::LINE` thick and
+/// square, as the hand-built prompt's frame while Sharp (`crate::menu::look`'s
+/// `quantity_frame`: the file's 690, 290 and 50 make the same drawing).
+pub fn prompt_frame(w: f32, below: f32, side: f32) -> crate::vector_menu::Drawing {
+    let foot = below + crate::vector_menu::LINE;
+    crate::vector_menu::Drawing::new(w, foot)
+        .hline(0.0, w, 0.0)
+        .vline(0.0, 0.0, side)
+        .vline_left(w, 0.0, side)
+        .hline_up(0.0, w, foot)
+        .vline(0.0, foot - side, foot)
+        .vline_left(w, foot - side, foot)
+}
+
+/// The prompt's pieces in the sharp design while the Menu Font row says Sharp [design:
+/// "transfer how many box still uses old box design in Sharp"], as the
+/// hand-built prompt draws them then (`crate::menu::look::spawn_quantity`), each from its
+/// tiles' places and sizes and in its piece's colour; what to draw for each piece kept is
+/// returned by its tile:
+/// - **The brackets** (a `solid.dds` line across and two fading sides each): one frame in the
+///   top line's place ([`prompt_frame`], the sides as long as the file's), its piece then the
+///   frame's box, with the boxes' backing over the frame alone, ending on its lines' pixels
+///   (`crate::vector_menu::Drawing::fill`), in place of the background picture
+///   (`QM_Background`, `solid_black.dds` over the whole box), as the hand-built prompt's. The
+///   backing is as dark as that picture was to be drawn ([`SharpPart::Backed`], its alpha,
+///   `background_alpha`'s 237 of 255 as written) where the Box Background row is lighter (70%
+///   by default), so the list behind the prompt does not show through its words [design: Menu
+///   Font Sharp, the item list read busy through the row's 70%]. The frame is drawn first,
+///   under everything; the other pieces are dropped.
+/// - **The meter** (`meter.xml`): its ground and its ticks ([`SharpPart::Ground`],
+///   [`SharpPart::Ticks`], over the ground's width).
+/// - **The arrows** (`main_arrow_left.dds`, `main_arrow_right.dds`): the menus' one triangle
+///   filling the arrow's box (`crate::vector_menu::ARROW`, the file's 17.5 x 35), its middle on
+///   the meter's middle, where the pictures' triangles stand (10.5 of their 32 rows down
+///   without a meter) [observed: the pictures, read with `fnvtool bsa extract`, 2026-11-30].
+/// - **The buttons' boxes** (`box.xml`'s four `solid.dds` lines, shown while the pointer is
+///   over the button): one frame in the top line's place, its piece then the box, as the
+///   crafting and dialogue menus' highlight boxes.
+///
+/// The controller buttons' pictures (`general_button_*.dds`) are kept: glyphs, not lines. A
+/// piece whose file draws another picture (a mod's), turned, or short of a part of its group
+/// keeps the game's picture.
+pub fn sharp_prompt(ui: &Ui, pieces: &mut Vec<super::draw::Piece>) -> HashMap<TileId, SharpPart> {
+    use super::draw::Piece;
+    use crate::vector_menu::{Dir, Drawing, LINE};
+    use bevy::prelude::Vec2;
+    let mut parts = HashMap::new();
+    let Some(main) = ui.find_tile(MAIN_RECT) else { return parts };
+    // The piece of the tile at `path` under the main box drawing `file`, unturned.
+    let at = |pieces: &[Piece], path: &str, file: &str| -> Option<usize> {
+        let tile = ui.find_child_path(main, path)?;
+        pieces.iter().position(|p| p.tile == tile && p.turn.is_none() && shows(p, file))
+    };
+    let bracket = |pieces: &[Piece], name: &str, fade: &str| -> Option<[usize; 3]> {
+        Some([at(pieces, &format!("{name}/MainLine"), "solid.dds")?, at(pieces, &format!("{name}/LeftVert"), fade)?, at(pieces, &format!("{name}/RightVert"), fade)?])
+    };
+    let mut dropped: Vec<TileId> = Vec::new();
+    let mut first = None;
+    if let (Some(top), Some(bottom)) = (bracket(pieces, "QM_TopBracket", "fade_to_bottom.dds"), bracket(pieces, "QM_BottomBracket", "fade_to_top.dds")) {
+        let line = pieces[top[0]].rect;
+        let (w, below, side) = (line.width as f32, (pieces[bottom[0]].rect.top - line.top) as f32, pieces[top[1]].rect.height as f32);
+        if w > 0.0 && below > 0.0 && side > 0.0 {
+            let background = ui.find_tile(BACKGROUND).and_then(|t| pieces.iter().position(|p| p.tile == t && shows(p, "solid_black.dds")));
+            let frame = prompt_frame(w, below, side);
+            let part = match background {
+                Some(b) => SharpPart::Backed(frame.fill(0.0, 0.0, w, below + LINE), pieces[b].colour[3]),
+                None => SharpPart::Drawing(frame, Vec2::ZERO),
+            };
+            pieces[top[0]].rect.height = f64::from(below + LINE);
+            parts.insert(pieces[top[0]].tile, part);
+            dropped.extend(top[1..].iter().chain(&bottom).chain(&background).map(|&i| pieces[i].tile));
+            first = Some(pieces[top[0]].tile);
+        }
+    }
+    let ground = at(pieces, "QM_AmountMeter/MeterBackground", "solid.dds");
+    if let Some(g) = ground {
+        parts.insert(pieces[g].tile, SharpPart::Ground);
+    }
+    if let Some(t) = at(pieces, "QM_AmountMeter/MeterImage", "hud_tick_mark.dds") {
+        let full = ground.map_or(pieces[t].rect.width, |g| pieces[g].rect.width.max(pieces[t].rect.width));
+        parts.insert(pieces[t].tile, SharpPart::Ticks { full: full as f32 });
+    }
+    let middle = ground.map(|g| pieces[g].rect.top + pieces[g].rect.height / 2.0);
+    for (path, file, dir) in [("QM_DecreaseArrow", "main_arrow_left.dds", Dir::Left), ("QM_IncreaseArrow", "main_arrow_right.dds", Dir::Right)] {
+        let Some(a) = at(pieces, path, file) else { continue };
+        let r = pieces[a].rect;
+        let (w, h) = (r.width as f32, r.height as f32);
+        let mid = middle.unwrap_or(r.top + r.height * 10.5 / 32.0);
+        parts.insert(pieces[a].tile, SharpPart::Drawing(Drawing::new(w, h).arrow(0.0, 0.0, w, h, dir), Vec2::new(0.0, (mid - r.top) as f32 - h / 2.0)));
+    }
+    for button in ["QM_OKButton", "QM_CancelButton"] {
+        let side = |pieces: &[Piece], s: &str| at(pieces, &format!("{button}/box/{s}"), "solid.dds");
+        let (Some(t), Some(l), Some(b), Some(r)) = (side(pieces, "top"), side(pieces, "left"), side(pieces, "bottom"), side(pieces, "right")) else { continue };
+        let (top, foot) = (pieces[t].rect, pieces[b].rect.top + pieces[b].rect.height);
+        let (w, h) = (top.width as f32, (foot - top.top) as f32);
+        if w <= 0.0 || h <= 0.0 {
+            continue;
+        }
+        pieces[t].rect.height = foot - top.top;
+        parts.insert(pieces[t].tile, SharpPart::Drawing(Drawing::new(w, h).frame(0.0, 0.0, w, h), Vec2::ZERO));
+        dropped.extend([l, b, r].map(|i| pieces[i].tile));
+    }
+    pieces.retain(|p| !dropped.contains(&p.tile));
+    if let Some(i) = first.and_then(|t| pieces.iter().position(|p| p.tile == t)) {
+        pieces[..=i].rotate_right(1);
+    }
+    parts
+}
+
+/// Whether the tiled `QuantityMenu` is built and currently visible.
+pub(crate) fn normal_touch_quantity_shown(ui: &Ui) -> bool {
+    quantity_built(ui).yes() && ui.menu(QUANTITY_MENU).is_some_and(|menu| fnv_ui::input::shown(ui, menu))
+}
+
+/// [design: docs/design/android.md] Touch hit-testing for the tiled `QuantityMenu`,
+/// independent of whether the menu beneath it (Barter, Container, Inventory) is tiled
+/// or hand-built. Exact tile hits return `Source::Tile` (routing through the native
+/// tile pointer), while padded arrow/button/meter targets and backdrop taps outside
+/// `QM_MainRect` return `Source::Direct` so touch never soft-locks the prompt.
+pub(crate) fn normal_touch_quantity_hit(
+    ui: &Ui,
+    point: bevy::prelude::Vec2,
+    window: bevy::prelude::Vec2,
+) -> Option<crate::menu::normal_touch::Hit> {
+    use crate::menu::{model::Command, normal_touch::{Hit, Source, Target}};
+    use fnv_ui::input::{hit_candidates, no_measure, top_hit};
+    let menu = ui.menu(QUANTITY_MENU)?;
+    if !fnv_ui::input::shown(ui, menu) {
+        return None;
+    }
+    let at = super::input::to_menu_units(point, window, bevy::prelude::Vec2::splat(0.5));
+    let candidates = hit_candidates(ui, menu, &no_measure);
+    if let Some(picked) = top_hit(ui, &candidates, at) {
+        if let Some(kind) = quantity_tile(ui, picked.tile) {
+            let target = match kind {
+                QuantityTile::Ok => Target::Command(Command::AmountOk),
+                QuantityTile::Cancel => Target::Command(Command::AmountCancel),
+                QuantityTile::Decrease => Target::Command(Command::AmountStep(-1)),
+                QuantityTile::Increase => Target::Command(Command::AmountStep(1)),
+                QuantityTile::Meter => {
+                    let b = meter_box(ui)?;
+                    if !b.width.is_finite() || b.width <= 0.0 {
+                        return None;
+                    }
+                    Target::Meter(((at.0 - b.left) / b.width).clamp(0.0, 1.0) as f32)
+                }
+            };
+            return Some(Hit { source: Source::Tile(menu, picked.tile), target, pane: None, row_step: 0.0 });
+        }
+    }
+    // Padded finger targets for the prompt's arrows, buttons, and meter.
+    const PAD: f64 = 16.0;
+    for c in candidates.iter().rev() {
+        let Some(kind) = quantity_tile(ui, c.under) else { continue };
+        let r = c.region();
+        if r.width <= 0.0 || r.height <= 0.0 {
+            continue;
+        }
+        let (px, py) = match kind {
+            QuantityTile::Meter => (4.0, 12.0),
+            _ => (PAD, PAD),
+        };
+        if at.0 >= r.left - px && at.0 < r.left + r.width + px && at.1 >= r.top - py && at.1 < r.top + r.height + py {
+            let target = match kind {
+                QuantityTile::Ok => Target::Command(Command::AmountOk),
+                QuantityTile::Cancel => Target::Command(Command::AmountCancel),
+                QuantityTile::Decrease => Target::Command(Command::AmountStep(-1)),
+                QuantityTile::Increase => Target::Command(Command::AmountStep(1)),
+                QuantityTile::Meter => {
+                    let b = meter_box(ui)?;
+                    if !b.width.is_finite() || b.width <= 0.0 {
+                        return None;
+                    }
+                    Target::Meter(((at.0 - b.left) / b.width).clamp(0.0, 1.0) as f32)
+                }
+            };
+            return Some(Hit { source: Source::Direct(menu, c.under), target, pane: None, row_step: 0.0 });
+        }
+    }
+    // Tapping outside the modal dialog card cancels the prompt cleanly.
+    if let Some(main) = ui.find_tile("QuantityMenu/NOGLOW_BRANCH/QM_MainRect") {
+        let inside = super::layout::layout(ui, main, &|_, _, _| (0.0, 0.0), true)
+            .into_iter()
+            .find(|i| i.tile == main)
+            .is_some_and(|i| {
+                let r = i.rect;
+                at.0 >= r.left && at.0 < r.left + r.width && at.1 >= r.top && at.1 < r.top + r.height
+            });
+        if !inside {
+            return Some(Hit {
+                source: Source::Direct(menu, menu),
+                target: Target::Command(Command::AmountCancel),
+                pane: None,
+                row_step: 0.0,
+            });
+        }
+    }
+    None
+}
+
 /// What a text tile's size was last measured from, and the size written.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Measured {
     string: String,
     font: f64,
     wrap: Option<f64>,
+    scale: f64,
     size: (f64, f64),
 }
 
@@ -636,7 +870,7 @@ pub fn write_text_sizes(ui: &mut Ui, menu: TileId, last: &mut SizesWritten, size
 /// for the fonts and the sizes both).
 pub fn write_text_sizes_of(ui: &mut Ui, tiles: &[TileId], last: &mut SizesWritten, size: &Size<'_>) -> usize {
     last.retain(|t, _| tiles.contains(t));
-    let title = ui.find_tile(&format!("{MAIN}/MM_Title"));
+    super::layout::mark_zoom_scaled_texts(ui, tiles);
     let mut written = 0;
     for &t in tiles {
         let tile = ui.tile(t);
@@ -648,24 +882,34 @@ pub fn write_text_sizes_of(ui: &mut Ui, tiles: &[TileId], last: &mut SizesWritte
         let string = tile.get("string").map(Value::text).unwrap_or_default();
         let font = tile.get("font").map_or(0.0, Value::num);
         let wrap = tile.get("wrapwidth").map(Value::num).filter(|w| *w > 0.0);
+        let scale = super::layout::text_scale(ui, t, size);
         let now = (tile.get("width").map(Value::num), tile.get("height").map(Value::num));
         if let Some(m) = last.get(&t) {
             let kept = (!own_width || now.0 == Some(m.size.0)) && (!own_height || now.1 == Some(m.size.1));
-            if m.string == string && m.font == font && m.wrap == wrap && kept {
+            if m.string == string && m.font == font && m.wrap == wrap && m.scale == scale && kept {
                 continue;
             }
         }
-        // The box's empty title is measured (one space wide, one line high: it keeps its
-        // room) [observed: hud_menus capture 2026-10-31, 14 x 38]; another empty text
-        // (the files', a mod's) measures nothing, as before [design: not captured].
-        let measured = if string.is_empty() && Some(t) != title { (0.0, 0.0) } else { size(font, &string, wrap) };
+        // Every empty text tile is measured via size(font, "", wrap) (one space wide,
+        // one line high) [observed: Fallout: New Vegas 1.4.0.525 + xNVSE 6.4.9 + JIP LN
+        // 57.30 + JohnnyGuitar 5.28, 2026-12-08, GSDocMitchellHouse, pure vanilla
+        // FalloutNV.esm, isolated staging copy, tools/capture/text_metrics_probe.py:
+        // P6856_EmptyText (font 3, empty string) w=14 h=31, matching P6856_FullText
+        // ("A", font 3) w=14 h=31, and MM_Title (font 6) 14 x 38 in hud_menus
+        // 2026-10-31]. Off the gated mod path `scale` is 1.0, so this is
+        // size(font, string, wrap) verbatim there; on a marked tile the wrap
+        // is divided by `scale` and the measured size is multiplied by it.
+        let measured = {
+            let (width, height) = size(font, &string, wrap.map(|w| w / scale));
+            (width * scale, height * scale)
+        };
         if own_width {
             ui.set_trait(t, "width", Value::Num(measured.0));
         }
         if own_height {
             ui.set_trait(t, "height", Value::Num(measured.1));
         }
-        last.insert(t, Measured { string, font, wrap, size: measured });
+        last.insert(t, Measured { string, font, wrap, scale, size: measured });
         written += 1;
     }
     written
@@ -685,8 +929,62 @@ pub fn describe_quantity(ui: &Ui) -> String {
     format!("tiles: {QUANTITY_MENU} drawn from tiles: amount {shown} of {}", Value::Num(most).text())
 }
 
+/// Module-owned authored prompt fixture, no production API or game file access.
+/// [design] A layout written for the sharp design's tests ([`sharp_prompt`]), with its own
+/// structure and plain numbers; it does not come from the game's files. It keeps the tiles'
+/// names, which are what [`sharp_prompt`] reads, and the places and sizes docs/spec-notes/
+/// barter-menu.md §7 describes: the frame 690 wide, its bottom line 290 lower, sides 50 long;
+/// the meter 391 x 24 at 149.5, 115, half full; the arrows 17.5 x 35 at 130 and 549; Ok's box
+/// shown (the pointer over it), Cancel's not; the background at 237, as [`write_quantity`]
+/// writes it.
+#[cfg(test)]
+pub(crate) const SHARP_PROMPT_TEST_LAYOUT: &str = r#"<menu name="QuantityMenu"><rect name="NOGLOW_BRANCH">
+  <image name="QM_Background"><filename>Interface\Shared\background\solid_black.dds</filename><x>270</x><y>295</y><width>740</width><height>370</height><zoom>-1</zoom><alpha>237</alpha><depth>1</depth></image>
+  <hotrect name="QM_MainRect"><x>292</x><y>337</y><depth>2</depth>
+    <rect name="QM_TopBracket"><width>690</width><height>50</height>
+      <image name="MainLine"><filename>solid.dds</filename><texatlas>Interface\InterfaceShared.tai</texatlas><width>690</width><height>2</height></image>
+      <image name="LeftVert"><filename>fade_to_bottom.dds</filename><texatlas>Interface\InterfaceShared.tai</texatlas><width>2</width><height>50</height></image>
+      <image name="RightVert"><filename>fade_to_bottom.dds</filename><texatlas>Interface\InterfaceShared.tai</texatlas><x>688</x><width>2</width><height>50</height></image>
+    </rect>
+    <rect name="QM_BottomBracket"><y>290</y><width>690</width><height>50</height>
+      <image name="MainLine"><filename>solid.dds</filename><texatlas>Interface\InterfaceShared.tai</texatlas><width>690</width><height>2</height></image>
+      <image name="LeftVert"><filename>fade_to_top.dds</filename><texatlas>Interface\InterfaceShared.tai</texatlas><y>-49</y><width>2</width><height>50</height></image>
+      <image name="RightVert"><filename>fade_to_top.dds</filename><texatlas>Interface\InterfaceShared.tai</texatlas><x>688</x><y>-49</y><width>2</width><height>50</height></image>
+    </rect>
+    <text name="QM_HowManyText"><x>345</x><y>50</y><font>2</font><string>How many?</string></text>
+    <rect name="QM_AmountMeter"><x>149.5</x><y>115</y><width>391</width><height>24</height>
+      <image name="MeterBackground"><filename>solid.dds</filename><texatlas>Interface\InterfaceShared.tai</texatlas><width>391</width><height>24</height><alpha>64</alpha><depth>1</depth></image>
+      <image name="MeterImage"><filename>Interface\HUD\hud_tick_mark.dds</filename><width>195.5</width><height>24</height><tile>1</tile><depth>2</depth></image>
+    </rect>
+    <image name="QM_DecreaseArrow"><filename>Interface\Main\main_arrow_left.dds</filename><x>130</x><y>115</y><width>17.5</width><height>35</height><zoom>-1</zoom></image>
+    <image name="QM_IncreaseArrow"><filename>Interface\Main\main_arrow_right.dds</filename><x>549</x><y>115</y><width>17.5</width><height>35</height><zoom>-1</zoom></image>
+    <text name="QM_AmountChosen"><x>345</x><y>170</y><font>6</font><string>10</string></text>
+    <hotrect name="QM_OKButton"><x>600</x><y>155</y><width>65</width><height>40</height>
+      <text name="button_text"><x>10</x><y>10</y><string>OK</string></text>
+      <rect name="box"><width>65</width><height>40</height>
+        <image name="top"><filename>solid.dds</filename><texatlas>Interface\InterfaceShared.tai</texatlas><width>65</width><height>2</height></image>
+        <image name="left"><filename>solid.dds</filename><texatlas>Interface\InterfaceShared.tai</texatlas><y>2</y><width>2</width><height>36</height></image>
+        <image name="bottom"><filename>solid.dds</filename><texatlas>Interface\InterfaceShared.tai</texatlas><y>38</y><width>65</width><height>2</height></image>
+        <image name="right"><filename>solid.dds</filename><texatlas>Interface\InterfaceShared.tai</texatlas><x>63</x><y>2</y><width>2</width><height>36</height></image>
+      </rect>
+      <image name="xbox_button"><filename>general_button_a.dds</filename><texatlas>Interface\InterfaceShared.tai</texatlas><x>48</x><width>75</width><height>75</height></image>
+    </hotrect>
+    <hotrect name="QM_CancelButton"><x>580</x><y>200</y><width>85</width><height>40</height>
+      <text name="button_text"><x>10</x><y>10</y><string>Cancel</string></text>
+      <rect name="box"><visible>0</visible><width>85</width><height>40</height>
+        <image name="top"><filename>solid.dds</filename><texatlas>Interface\InterfaceShared.tai</texatlas><width>85</width><height>2</height></image>
+      </rect>
+    </hotrect>
+  </hotrect></rect></menu>"#;
+
+#[cfg(test)]
+pub(crate) fn load_quantity_fixture_for_touch_tests(ui:&mut Ui,change:impl FnOnce(&str)->String) {
+    tests::load_whole_prompt(ui,change);
+}
+
 #[cfg(test)]
 mod tests {
+    use super::super::draw::{pieces, Look, Select};
     use super::*;
     use fnv_ui::MemSource;
 
@@ -858,10 +1156,12 @@ mod tests {
 
     /// A prompt's file with every path the model writes.
     fn whole_prompt() -> Ui {
-        let src = MemSource::default().with("q.xml", r#"<menu name="QuantityMenu"><rect name="NOGLOW_BRANCH"><image name="QM_Background"/><rect name="QM_MainRect"><rect name="QM_AmountMeter"/></rect></rect></menu>"#);
-        let mut ui = Ui::new();
-        ui.load_menu(&src, "q.xml").unwrap();
-        ui
+        let mut ui=Ui::new();load_whole_prompt(&mut ui,str::to_owned);ui
+    }
+    pub(super) fn load_whole_prompt(ui:&mut Ui,change:impl FnOnce(&str)->String) {
+        let xml=r#"<menu name="QuantityMenu"><rect name="NOGLOW_BRANCH"><image name="QM_Background"/><rect name="QM_MainRect"><rect name="QM_AmountMeter"/></rect></rect></menu>"#;
+        let src=MemSource::default().with("q.xml",&change(xml));
+        ui.load_menu(&src,"q.xml").unwrap();
     }
 
     #[test]
@@ -893,7 +1193,7 @@ mod tests {
     #[test]
     fn an_icon_shows_and_makes_room() {
         let mut ui = message();
-        let mut v = view(None, "Liked", &["OK"]);
+        let mut v = view(None, "Hello", &["OK"]);
         v.icon = Some(r"textures\interface\icons\message icons\glow_message_vaultboy_very_happy.dds".into());
         write_message(&mut ui, &v, Some(0), true, &size);
         assert_eq!(f(&ui, "MM_MessageIcon/visible"), 1.0);
@@ -1071,10 +1371,10 @@ mod tests {
         write_text_sizes(&mut ui, menu, &mut SizesWritten::new(), &sized);
         ui.update();
         assert_eq!((f(&ui, "MM_Title/width"), f(&ui, "MM_Title/height"), f(&ui, "MM_Title/visible")), (14.0, 38.0, 0.0));
-        // Another empty text (here the message's own, emptied) measures nothing.
+        // Every empty `<text>` tile is measured via `size` (not only `MM_Title`).
         ui.set_string("MessageMenu/NOGLOW_BRANCH/MM_MainRect/MM_MessageText/string", "");
         write_text_sizes(&mut ui, menu, &mut SizesWritten::new(), &sized);
-        assert_eq!((f(&ui, "MM_MessageText/width"), f(&ui, "MM_MessageText/height")), (0.0, 0.0));
+        assert_eq!((f(&ui, "MM_MessageText/width"), f(&ui, "MM_MessageText/height")), (0.0, 30.0));
         // The row's text, font 2: set out on font 2's line, 16 under its tile's top
         // [observed: hud_menus capture 2026-10-31, "Ok" 16.5 under ListItemText's y].
         let (set, _) = pieces(&ui, menu, &sized, Select::Whole { kept: &[], strip: None }, true);
@@ -1121,4 +1421,258 @@ mod tests {
         assert_eq!(quantity_tile(&ui, tile("QM_DecreaseArrow")), Some(QuantityTile::Decrease));
         assert_eq!(quantity_tile(&ui, tile("QM_AmountChosen")), None);
     }
+
+    /// The prompt in the sharp design [design: "transfer how many
+    /// box still uses old box design in Sharp"]: the brackets one frame in the top line's place
+    /// with its backing (the hand-built prompt's `quantity_frame` with its fill, from the same
+    /// numbers), drawn first, in place of the background picture; the meter's ground and ticks;
+    /// the arrows the one triangle centred on the meter (the hand-built prompt's 5.5 over the
+    /// meter's top); the shown button's box one frame; the rest as it was.
+    #[test]
+    fn the_prompts_pictures_take_the_sharp_design() {
+        use super::super::draw::{pieces, Look, Select};
+        use crate::vector_menu::{Dir, Drawing};
+        use bevy::prelude::Vec2;
+        let src = MemSource::default().with("q.xml", SHARP_PROMPT_TEST_LAYOUT);
+        let mut ui = Ui::new();
+        let menu = ui.load_menu(&src, "q.xml").unwrap();
+        ui.update();
+        let (before, _) = pieces(&ui, menu, &size, Select::Whole { kept: &[], strip: None }, false);
+        let mut after = before.clone();
+        let parts = sharp_prompt(&ui, &mut after);
+        let tile = |p: &str| ui.find_tile(&format!("{MAIN_RECT}/{p}")).unwrap();
+        let named = |p: &super::super::draw::Piece| ui.path_of(p.tile);
+        // Dropped: the background, the frame's other pieces and the shown box's other sides.
+        let gone: Vec<String> = before.iter().filter(|p| !after.iter().any(|a| a.tile == p.tile)).map(named).collect();
+        assert_eq!(gone.len(), 9, "{gone:?}");
+        assert!(gone.iter().any(|p| p.ends_with("QM_Background")));
+        // The frame: first, over the frame's box, the hand-built prompt's drawing.
+        let frame = &after[0];
+        assert_eq!(frame.tile, tile("QM_TopBracket/MainLine"));
+        assert_eq!((frame.rect.left, frame.rect.top, frame.rect.width, frame.rect.height), (292.0, 337.0, 690.0, 293.0));
+        let hand_built = Drawing::new(690.0, 293.0)
+            .hline(0.0, 690.0, 0.0)
+            .vline(0.0, 0.0, 50.0)
+            .vline_left(690.0, 0.0, 50.0)
+            .hline_up(0.0, 690.0, 293.0)
+            .vline(0.0, 243.0, 293.0)
+            .vline_left(690.0, 243.0, 293.0)
+            .fill(0.0, 0.0, 690.0, 293.0);
+        // Its backing at least the background picture's alpha (the layout's 237).
+        assert_eq!(parts[&frame.tile], SharpPart::Backed(hand_built, 237.0 / 255.0));
+        // The meter.
+        assert_eq!(parts[&tile("QM_AmountMeter/MeterBackground")], SharpPart::Ground);
+        assert_eq!(parts[&tile("QM_AmountMeter/MeterImage")], SharpPart::Ticks { full: 391.0 });
+        // The arrows: the titles' triangle, its middle on the meter's (127).
+        for (path, dir) in [("QM_DecreaseArrow", Dir::Left), ("QM_IncreaseArrow", Dir::Right)] {
+            assert_eq!(parts[&tile(path)], SharpPart::Drawing(Drawing::new(17.5, 35.0).arrow(0.0, 0.0, 17.5, 35.0, dir), Vec2::new(0.0, -5.5)), "{path}");
+        }
+        // Ok's box one frame over the box; Cancel's not shown.
+        let ok = after.iter().find(|p| p.tile == tile("QM_OKButton/box/top")).unwrap();
+        assert_eq!((ok.rect.width, ok.rect.height), (65.0, 40.0));
+        assert_eq!(parts[&ok.tile], SharpPart::Drawing(Drawing::new(65.0, 40.0).frame(0.0, 0.0, 65.0, 40.0), Vec2::ZERO));
+        assert_eq!(parts.len(), 6);
+        // Kept as they were: the texts and the controller button's picture.
+        for p in after.iter().filter(|p| !parts.contains_key(&p.tile)) {
+            assert!(before.contains(p), "{}", named(p));
+            assert!(matches!(&p.look, Look::Text { .. }) || p.tile == tile("QM_OKButton/xbox_button"), "{}", named(p));
+        }
+        // Without the meter the arrows centre on their pictures' triangles (10.5 of 32 rows).
+        let mut no_meter: Vec<_> = before.iter().filter(|p| !named(p).contains("QM_AmountMeter")).cloned().collect();
+        let parts = sharp_prompt(&ui, &mut no_meter);
+        let SharpPart::Drawing(_, at) = &parts[&tile("QM_DecreaseArrow")] else { panic!("an arrow") };
+        assert!((at.y - (35.0 * 10.5 / 32.0 - 17.5)).abs() < 1e-4, "{at:?}");
+        // A mod's other pictures keep their own; a bracket short of a side keeps the pictures.
+        let mut modded = before.clone();
+        for p in &mut modded {
+            if let Look::Picture { name, .. } = &mut p.look {
+                *name = name.replace("main_arrow_left", "mod_arrow").replace("hud_tick_mark", "mod_tick");
+            }
+        }
+        modded.retain(|p| p.tile != tile("QM_BottomBracket/RightVert"));
+        let parts = sharp_prompt(&ui, &mut modded);
+        assert!(!parts.contains_key(&tile("QM_DecreaseArrow")) && !parts.contains_key(&tile("QM_AmountMeter/MeterImage")));
+        assert!(!parts.contains_key(&tile("QM_TopBracket/MainLine")));
+        assert!(modded.iter().any(|p| named(p).ends_with("QM_Background")), "the background stays with the pictures");
+        assert!(parts.contains_key(&tile("QM_IncreaseArrow")));
+    }
+
+    #[test]
+    fn text_zoom_scales_written_sizes_and_clamps_condition_runs_within_meter_backing() {
+        let source = MemSource::default().with(
+            "menu.xml",
+            r#"
+            <menu name="InventoryMenu">
+                <rect name="ConditionInfo"><user5>0.5</user5><_VUI+CNDmax>90</_VUI+CNDmax>
+                    <rect name="ConditionMeter"><width>120</width><height>16</height></rect>
+                    <text name="ConditionLabel"><string><copy src="parent" trait="user5"/><mul>90</mul></string>
+                      <zoom>80</zoom><brightness>0</brightness></text>
+                    <text name="ConditionLabelDiv"><string>/</string>
+                      <x><copy src="sibling(ConditionLabel)" trait="width"/></x>
+                      <zoom><copy src="sibling(ConditionLabel)" trait="zoom"/></zoom></text>
+                    <text name="ConditionLabelMax"><string>90</string>
+                      <x><copy src="sibling(ConditionLabelDiv)" trait="x"/><add src="sibling(ConditionLabelDiv)" trait="width"/></x>
+                      <zoom><copy src="sibling(ConditionLabel)" trait="zoom"/></zoom></text>
+                    <text name="CI_TitleText"><string>CND</string><zoom>80</zoom></text>
+                </rect>
+            </menu>"#,
+        );
+        let mut ui = Ui::new();
+        let menu = ui.load_menu(&source, "menu.xml").unwrap();
+        let mut measured = SizesWritten::new();
+        let size = |_: f64, s: &str, _: Option<f64>| (if s.is_empty() { 14.0 } else { s.len() as f64 * 10.0 }, 20.0);
+        for (zoom, width, factor, divider_left, max_left) in [(80.0, 120.0, 0.8, 16.0, 24.0), (50.0, 120.0, 0.5, 10.0, 15.0), (80.0, 33.0, 0.5, 10.0, 15.0)] {
+            ui.set_float("InventoryMenu/ConditionInfo/ConditionLabel/zoom", zoom);
+            ui.set_float("InventoryMenu/ConditionInfo/ConditionMeter/width", width);
+            ui.update();
+            write_text_sizes(&mut ui, menu, &mut measured, &size);
+            ui.update();
+            let (pieces, _) = pieces(&ui, menu, &size, Select::Whole { kept: &[], strip: None }, true);
+            let by_name = |name: &str| pieces.iter().find(|p| ui.tile(p.tile).name == name).unwrap();
+            let check = |name: &str, text: &str, left: f64, factor: f32| {
+                let piece = by_name(name);
+                assert!(matches!(piece.look, Look::Text { ref string, scale, .. } if string == text && scale == factor));
+                assert_eq!(piece.rect.left, left);
+                assert_eq!(piece.rect.width, f64::from(factor * text.len() as f32 * 10.0));
+            };
+            check("ConditionLabel", "45", 0.0, factor);
+            check("ConditionLabelDiv", "/", divider_left, factor);
+            check("ConditionLabelMax", "90", max_left, factor);
+            assert!(matches!(by_name("CI_TitleText").look, Look::Text { ref string, scale, .. } if string == "CND" && scale == 0.8));
+            assert_eq!(by_name("ConditionLabel").colour, [0.0, 0.0, 0.0, 1.0]);
+            assert!(ui.tile(by_name("ConditionLabel").tile).get(super::super::layout::ZOOM_SCALE_TEXT).is_some_and(fnv_ui::Value::truthy), "engine marks the mod runs");
+        }
+    }
+
+    /// #6838: a mod's ConditionMeter whose height is copied from its ConditionLabel run keeps
+    /// a line's height when that run's string is empty (an empty text is one space wide and
+    /// one line high, `draw::measure_written` [observed]), and runs too wide for the backing
+    /// shrink by one factor so the last glyph ends inside it ([design], `layout::text_scale`).
+    /// The layout is our own, written for this test.
+    #[test]
+    fn condition_meter_sized_from_an_empty_run_keeps_its_height_and_wide_runs_fit_the_backing() {
+        let source = MemSource::default().with(
+            "menu.xml",
+            r#"
+            <menu name="InventoryMenu">
+                <rect name="ConditionInfo">
+                    <rect name="ConditionMeter"><width>120</width>
+                      <height><copy src="sibling(ConditionLabel)" trait="height"/></height></rect>
+                    <text name="ConditionLabel"><string></string><zoom>80</zoom></text>
+                    <text name="ConditionLabelDiv"><string>/</string><zoom>80</zoom>
+                      <x><copy src="sibling(ConditionLabel)" trait="width"/></x></text>
+                    <text name="ConditionLabelMax"><string></string><zoom>80</zoom>
+                      <x><copy src="sibling(ConditionLabelDiv)" trait="x"/><add src="sibling(ConditionLabelDiv)" trait="width"/></x></text>
+                </rect>
+            </menu>"#,
+        );
+        let mut ui = Ui::new();
+        let menu = ui.load_menu(&source, "menu.xml").unwrap();
+        let mut measured = SizesWritten::new();
+        // One space 14 wide, other glyphs 10, every line 31 high.
+        let size = |_: f64, s: &str, _: Option<f64>| (if s.is_empty() { 14.0 } else { s.len() as f64 * 10.0 }, 31.0);
+        let float = |ui: &Ui, path: &str| ui.get_float(&format!("InventoryMenu/ConditionInfo/{path}")).unwrap();
+        ui.update();
+        write_text_sizes(&mut ui, menu, &mut measured, &size);
+        ui.update();
+        // Empty run: a line high at its zoom, so the meter backs the whole line.
+        assert!((float(&ui, "ConditionLabel/height") - 31.0 * 0.8).abs() < 1e-9);
+        assert!((float(&ui, "ConditionMeter/height") - 31.0 * 0.8).abs() < 1e-9, "the meter does not collapse");
+        assert!(float(&ui, "ConditionLabel/width") > 0.0);
+
+        // Runs 60 + 10 + 60 = 130 at zoom 100 against 120 - 8 = 112 of backing.
+        for run in ["ConditionLabel", "ConditionLabelDiv", "ConditionLabelMax"] {
+            ui.set_float(&format!("InventoryMenu/ConditionInfo/{run}/zoom"), 100.0);
+        }
+        ui.set_string("InventoryMenu/ConditionInfo/ConditionLabel/string", "100000");
+        ui.set_string("InventoryMenu/ConditionInfo/ConditionLabelMax/string", "100000");
+        ui.update();
+        write_text_sizes(&mut ui, menu, &mut measured, &size);
+        ui.update();
+        let factor = 112.0 / 130.0;
+        let (pieces, _) = pieces(&ui, menu, &size, Select::Whole { kept: &[], strip: None }, true);
+        let by_name = |name: &str| pieces.iter().find(|p| ui.tile(p.tile).name == name).unwrap();
+        for run in ["ConditionLabel", "ConditionLabelDiv", "ConditionLabelMax"] {
+            assert!(matches!(by_name(run).look, Look::Text { scale, .. } if (f64::from(scale) - factor).abs() < 1e-6), "{run} shrinks by the group's one factor");
+        }
+        let last = by_name("ConditionLabelMax").rect;
+        assert!(last.left + last.width <= 112.0 + 1e-9, "the last glyph ends inside the backing");
+        assert!((float(&ui, "ConditionMeter/height") - 31.0 * factor).abs() < 1e-9);
+    }
+
+    #[test]
+    fn stock_zoom_text_is_not_scaled_in_written_sizes_or_pieces() {
+        let source = MemSource::default().with(
+            "menu.xml",
+            r#"<menu name="HUDMainMenu"><text name="H2O"><string>H2O</string><zoom>75</zoom></text></menu>"#,
+        );
+        let mut ui = Ui::new();
+        let menu = ui.load_menu(&source, "menu.xml").unwrap();
+        let size = |_: f64, s: &str, _: Option<f64>| (s.len() as f64 * 10.0, 20.0);
+        let mut measured = SizesWritten::new();
+        assert_eq!(write_text_sizes(&mut ui, menu, &mut measured, &size), 1);
+        ui.update();
+        assert_eq!(ui.get_float("HUDMainMenu/H2O/width"), Some(30.0), "written at full size");
+        assert_eq!(ui.get_float("HUDMainMenu/H2O/height"), Some(20.0));
+        let (pieces, _) = pieces(&ui, menu, &size, Select::Whole { kept: &[], strip: None }, true);
+        let piece = pieces.iter().find(|p| ui.tile(p.tile).name == "H2O").unwrap();
+        assert!(matches!(piece.look, Look::Text { scale: 1.0, .. }), "stock zoom 75 drawn full-size (T12e)");
+        assert!(ui.tile(piece.tile).get(super::super::layout::ZOOM_SCALE_TEXT).is_none());
+    }
+
+    #[test]
+    fn non_title_empty_text_uses_measured_size() {
+        let src = MemSource::default().with(
+            "m.xml",
+            r#"<menu name="M">
+                <text name="EmptyLabel"><string></string><font>3</font></text>
+                <text name="FilledLabel"><string>A</string><font>3</font></text>
+            </menu>"#,
+        );
+        let mut ui = Ui::new();
+        let menu = ui.load_menu(&src, "m.xml").unwrap();
+        ui.update();
+        let measure_like_written = |font: f64, text: &str, wrap: Option<f64>| {
+            if font == 3.0 && (text.is_empty() || text == "A") {
+                (14.0, 31.0)
+            } else {
+                size(font, text, wrap)
+            }
+        };
+        let mut last = SizesWritten::new();
+        assert_eq!(write_text_sizes(&mut ui, menu, &mut last, &measure_like_written), 2);
+        assert_eq!(ui.get_float("M/EmptyLabel/width"), Some(14.0));
+        assert_eq!(ui.get_float("M/EmptyLabel/height"), Some(31.0));
+        assert_eq!(ui.get_float("M/FilledLabel/width"), Some(14.0));
+        assert_eq!(ui.get_float("M/FilledLabel/height"), Some(31.0));
+    }
+
+    #[test]
+    fn sibling_rect_inherits_empty_text_height_via_copy() {
+        let src = MemSource::default().with(
+            "m.xml",
+            r#"<menu name="M">
+                <text name="EmptyLabel"><string></string><font>3</font></text>
+                <rect name="Frame"><height><copy src="sibling" trait="height"/></height></rect>
+            </menu>"#,
+        );
+        let mut ui = Ui::new();
+        let menu = ui.load_menu(&src, "m.xml").unwrap();
+        ui.update();
+        assert_eq!(ui.get_float("M/Frame/height"), Some(0.0));
+        let measure_like_written = |font: f64, text: &str, wrap: Option<f64>| {
+            if font == 3.0 && text.is_empty() {
+                (14.0, 31.0)
+            } else {
+                size(font, text, wrap)
+            }
+        };
+        let mut last = SizesWritten::new();
+        assert_eq!(write_text_sizes(&mut ui, menu, &mut last, &measure_like_written), 1);
+        ui.update();
+        assert_eq!(ui.get_float("M/EmptyLabel/width"), Some(14.0));
+        assert_eq!(ui.get_float("M/EmptyLabel/height"), Some(31.0));
+        assert_eq!(ui.get_float("M/Frame/height"), Some(31.0));
+    }
 }
+

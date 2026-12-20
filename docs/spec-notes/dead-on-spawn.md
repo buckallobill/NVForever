@@ -66,6 +66,26 @@ dead actor searches it (`nvf_play::activate`).
   and then it starts awake (physics.md §4.3, #2753).
 - Corpses whose base respawns come back alive after three days away (§4).
 
+### 3.1 Plugins added to a game under way [2026-12-13, issue #7984]
+
+- [observed: player report R-HDT5NY6W, 0.9.2] Lonesome Road's General Martin Retslaf
+  (ACHR 0x0100D1A5, NPC_ `NVDLC04DeadGeneral`, Base Health 0 [documented:
+  LonesomeRoad.esm]) stood alive and greeted the player; laid out only at New Game, he
+  stays alive in a game the add-on joined later [hypothesis: the report's log does not
+  show the load].
+- [hypothesis] The original spawns a Base-Health-0 actor as a corpse whenever it is first
+  built (§1), so an add-on's corpses lie dead in a game it was added to later.
+- In NVForever [design]: a load lays out, as `Game::new_game` does, every placed corpse
+  the save does not know: not in the save's record of laid-out corpses
+  (`GameSnapshot::corpses_laid_out`) and without run-time state of its own (`RefExtra`;
+  a save from before the record keeps its new game's corpses only there). Dead, no
+  killer, no OnDeath, no count in GetDeadCount, its death item owed. Every placed corpse
+  is in the record afterwards, so none is laid out twice: one a cell reset brought back
+  alive (§4) stays alive across loads. In a save from before the record, such a
+  respawned corpse has no state left and is laid out dead once more on its first load
+  [design: the save cannot tell it from an added one]. The load logs
+  `load: laid out N placed corpses the save did not know`.
+
 ## 4. Cell resets: Respawn [2026-10-12]
 
 Code: `crates/fnv-game/src/respawn.rs` (from `Game::set_loaded`),
@@ -95,7 +115,12 @@ Code: `crates/fnv-game/src/respawn.rs` (from `Game::set_loaded`),
   run: each dead actor reference placed in it (its authored cell) whose base respawns is
   recreated: alive, at its authored place and facing, its run-time state dropped (actor
   values and damage, killer, factions and packages set by scripts), its inventory rolled
-  again [hypothesis: "recreated" read as starting again as authored]. Respawning
+  again [hypothesis: "recreated" read as starting again as authored]. Its ash or goo pile
+  is removed and the effect shaders scripts played on its body stop, as ResurrectActor's
+  (ash-piles.md §3, resurrect.md) [hypothesis: as ResurrectActor, #7044]. Its active
+  effects end (no finish block runs), and its combat and awareness state, detections and
+  the script orders it was carrying out (UseWeapon, a walk-up greeting, Look) are dropped
+  with the rest of its run-time state; crimes against the player stay [design, #7044]. Respawning
   containers in the cell get their contents back (`World::attach_cell`, simulation.md §3;
   until now nothing in the engine called it). The engine takes the corpse away (death
   pose, ragdoll, the remembered resting pose) and the residents start the actor again
@@ -105,6 +130,95 @@ Code: `crates/fnv-game/src/respawn.rs` (from `Game::set_loaded`),
 - In the masters the village's seven Fiends and the burned bodies around it have the flag
   and come back, and so do killed creatures of leveled spawns (`VSpawnTier3CazadorSmall50`
   …) [observed: `corpse-respawn` run, 2026-10-12].
+- A recreated actor runs its OnLoad with the rest of the cell (`Game::set_loaded`):
+  after the reset, the cell's OnReset blocks and the outfitting of its actors, before
+  the cell's next frame and before the engine draws the reset. A script that kills it
+  there (the placeholders of §4.1) leaves it dead again before any per-frame block, AI
+  or combat step runs [design: the order of `set_loaded`]. A recreated actor whose new
+  pick runs another script (template flag "Script", a mixed list; compared with the
+  script it ran before the reset, a SetScript change included) starts that script's
+  instance afresh; a ScriptWait is dropped unless it is of the script it runs now
+  [design].
+
+### 4.1 The leveled spawns' placeholder creature [2026-11-21, #3228; #3139]
+
+What the records hold [observed: `fnvtool esm decode`, FalloutNV.esm]:
+
+- The leveled creature lists behind the `VSpawnTier…` bases mix a real creature with
+  `VCrILikeOblivionChancedSpawns` (CREA 0x00157B25) and set no chance none (LVLD 0):
+  `VEncTier1BigHornerSmall75` (0x0015C6CD) holds three entries of the bighorner calf
+  (0x0014F47E) and one of the placeholder, all at level 1; `VEncTier1BloatFlyMed50`
+  (0x0015C6C9) four bloatflies and three placeholders. The number in the Editor ID is
+  about the creature's share of the entries. The spawn bases (`VSpawnTier1BigHornerSmall75`
+  0x0015C648 …) take Traits, Stats, Factions, Actor Effect List, AI Data,
+  Model/Animation, Base Data, Inventory and Script from the list (template flags 991).
+- The placeholder: model `creatures\NVVoid\skeleton.nif` + `NVVoid.NIF` (no shapes,
+  #2753), base scale 0.1, Health 0, Damage 0, ACBS flags Respawn, Walks, No Low Level
+  Processing, No Blood Spray/Decal, Can't Open Doors and Is Ghost, Aggression
+  Unaggressive, Assistance Helps Nobody, Sound Level Silent, one faction
+  `VCrVoidCritterFaction` (FULL "Faction for Void Creatures Used in Chanced Spawns",
+  flagged Hidden from PC) and the script `OblivionSpawnTestScript` (0x00159603), whose
+  only block with a statement is `Begin OnLoad`: `Kill`, `SetDestroyed 1`, `Set bDead to
+  1` (a `MoveTo VVoidCreatureMarker01` and a `ResetCell VDoNotDelete` beside them are
+  commented out; the cell `VDONOTDELETE`, "Cell for Dead \"Void Creatures\"", and its
+  markers exist).
+- A leveled creature is used only as a template, and its dialog offers the calculate
+  flags, level and count, no chance none [documented: GECK wiki LeveledCreature, Leveled
+  Character Dialog].
+- So the placeholder is the list's "nothing" [hypothesis, from all of the above: a share
+  of no creature in a list that cannot give none, "chanced spawns" in the faction's name
+  and the Oblivion-style chance in the creature's]: whenever it is the pick, its OnLoad
+  kills it as the cell loads; it is a corpse of no shapes, Health 0 also laying it out dead
+  at a new game (§1), and its Respawn flag brings it back alive at a cell reset (§4) only
+  for the same OnLoad to kill it again.
+- **In NVForever** (`GameData::script_through_template`, scripts.md §7.1): a placed
+  actor whose base has no script of its own but may run one through its template chain
+  (a list's pick, a list placed directly, or an actor on the way kept when its list
+  yields no entry) gets the lifecycle blocks OnLoad and OnReset, so the placeholder's
+  OnLoad runs at each load of its cell, the reset one included. Before, only references
+  whose own base has `SCRI` got them: the placeholder's OnLoad never ran, a reset left
+  it alive at health 1, and as a herd mate (the same base) it heard its herd's alarms,
+  ran OnStartCombat, hit the player for 0.3 and kept the detection meter at Caution,
+  unseen and, a ghost, unhurt (#3228). Its corpse is drawn and ragdolled as before (§3,
+  physics.md §4.3).
+- **A loaded save** keeps its cells loaded, so no cell load runs OnLoad: after a restore
+  the living actors now in a loaded cell (where they were placed, or moved to) that are
+  scripted only through their template and whose script has an OnLoad block run it at
+  the first frame (`Game::queue_template_onloads`, `Game::restored_onload`), each
+  checked again then (present, in a loaded cell, alive) and skipped if a cell load ran
+  its OnLoad first. A save from an earlier build that holds a
+  placeholder alive so has it dead and destroyed at once [design; hypothesis: the
+  original runs OnLoad when a reference's 3D loads, a loaded save's too]. References
+  scripted by their own base get no OnLoad on a load, as before.
+- **Per-frame blocks** [design, #3228]: the template index schedules OnLoad and
+  OnReset. Moved actors keep their usual GameMode, MenuMode and eligible far-frame
+  runs (`Game::active_refs`, `Game::run_far_frame`). The blocks sent to one reference
+  (OnDeath, OnStartCombat, OnHit …) already read the template script (`Game::ref_script`).
+- How far the rule reaches [observed: data test
+  `spawn_placeholders::the_camp_golf_herd_runs_its_placeholder_script`, FalloutNV.esm
+  alone]: 1,359 references are indexed through a template only (7,597 by their own
+  base), 1,157 of them whose chain may give `OblivionSpawnTestScript`; the rest may give
+  17 other scripts, six of them with an OnLoad block (`VHDLegionaryScript` 32
+  references, `VBSRefugeeSCRIPT` 11, `CrNightkinSCRIPT` 4, `SlaveScript` 2,
+  `VVault21FluffNPCSelf01` 1) and three with a GameMode block
+  (`vGlowingOneSCRIPT` 81, `CrNightkinSCRIPT` 4, `GunRunnerGuardScript` 3). At Camp Golf
+  the herd's spawns 0x00168D45, 47, 4C, 4D, 4F and 50 pick the placeholder (the pick is
+  seeded by the reference and every entry is level 1, so a new game and a reset pick the
+  same).
+- #3139's attached log does not show a placeholder at work: its Caution came from two
+  ravens (`VCrTier0Raven` 0x0016177A and 0x0016177D, in the same faction, Unaggressive)
+  in a combat state carried over in the save ("Lost → Combat") [observed: the issue's
+  log]. Since #3139 the sneak word and the level-up gate count a searcher only while it
+  would attack the player, is enabled and has its AI running (hud.md §9); the ravens'
+  carried-over search counts while their rule makes them hostile to the player (a
+  grudge, an order) and no longer once it does not [design]. The placeholder OnLoads in it ran on
+  references already dead. The name the player gives ("vControlOblivionChanceSpawns") is
+  most likely the placeholder's Editor ID [hypothesis].
+- What a ghost does is unchanged: nobody attacks or detects it as an enemy, and it may
+  still attack [documented: GECK wiki SetGhost notes, "Enemies of this calling ref will
+  not go into combat or detect an actor with this flag", "*Can* inflict damage";
+  `Game::would_attack`]. Not checked against the original: that it runs this OnLoad for a
+  reference recreated by a reset, and the frame the corpse is back.
 - An encounter zone with "Never Resets" keeps its cells from resetting (2026-10-21,
   [encounter-zones](encounter-zones.md) §4).
 - Not done [documented, not built]: the bodies of
@@ -157,8 +271,22 @@ resting pose it feeds. Surveyed with a private script over FalloutNV.esm (not co
   out of the ground [observed: `dead-on-spawn` run, 2026-10-12]; before, they fell from the
   death pose.
 - Not checked against the original: whether its bodies show exactly this pose (no capture
-  taken). Creature corpses follow the same rule, checked only by the entry count against
-  their skeleton's bodies; `REFR` ragdolls (clutter skeletons): §5.1.
+  taken). `REFR` ragdolls (clutter skeletons): §5.1.
+- **Creature corpses** (#3408): the reading above does not hold for every skeleton
+  [observed 2026-11-25, the brahmin, `creatures\brahmin\skeleton.nif`, 31 bodies, root body
+  `Bip01 Spine0`, corpses 0x00094BCF in FalloutNV.esm and 0x0601D3CA in TTW's
+  Fallout3.esm]: entries 1 to 30 match their bone's bind translation under its parent node
+  within 0.2 units, except the two thighs (stored (0, ∓9.2, 0) against a bind (0, 0, ±9.3)
+  under `Bip01 Pelvis`, a body-less node, as if turned 90° about x) and `Bip01 Tail1`
+  (under `Bip01 Tail`, also body-less). So read, the Arefu dead brahmin (TTW) hung in the
+  air upside down and the Mojave's started up to 51 units under the ground. What the
+  entries of a bone under a body-less node mean is not worked out [hypothesis: another
+  frame than the parent node's]. **In NVForever** [design, #3408]: a stored pose is held
+  at rest only on a skeleton whose root body is `Bip01 NonAccum` (the human one, where
+  the reading was checked: `authored_pose::CHECKED_ROOT`); on any other the corpse starts
+  awake in that pose and settles under physics, as one lifted out of the ground already
+  did. The three Arefu brahmin then lie on their sides on the ground (trunk 22 to 24 units
+  over the lowest bone) [observed: same day].
 
 ### 5.1 Clutter skeletons (`REFR` with `XRGD`) [2026-10-16, playtest list 5 item 71]
 
@@ -229,7 +357,9 @@ than it can hold" (a single-body item with extra entries), 12 "the model has no 
 (an `XRGD` on a model with no collision). The engine's `clutter_pose::pose` can also
 refuse with "fewer XRGD entries than bodies", "no XRGD entries", "a body's node is
 unnamed", "an entry is not finite" or "a node's parent comes after it"; none of those
-occur in the ten masters.
+occur in the ten masters. Since #6068 (§5.4) a body on the mesh root, and a lone body
+there with extra entries, are no longer refused: of the three reasons only "the model has
+no bodies" remains in the masters.
 
 The `not posable type` rows, by base type, with how many have a *fitting* `XRGD` (the
 count rule holds, every body on a named node below the root) [observed]:
@@ -317,3 +447,61 @@ references 0x000ED563)].
   door, script groups) stay unposed on both paths, as before.
 - Smoke: `wild-wasteland-fridge-skeleton` enables the enabler from the console and expects
   the line above and the collision's.
+
+### 5.4 A body on the model's root [2026-12-10, issue #6068]
+
+Players' logs (0.9.1) showed `clutter pose: … its XRGD does not fit` for the school globe
+(283 of 397 sessions), the hanging office lights and a few single-body items [reported:
+the issue, from the player reports store]. Both refusals of §5.2 that remained, "a
+body's node is not in the model" and "one body, but more XRGD entries than it can
+hold", turned out to be a body hung on the mesh root. Surveyed with `fnvtool esm decode`
+of every refused reference in FalloutNV.esm (343 with bodies) and `fnvtool nif decode`
+of the models [observed, private scripts, not committed]:
+
+- **The models**: `clutter\school\globe01.nif` has two bodies, the first on the root
+  `BSFadeNode` `Globe01`, the second on the ball's `NiNode` `Globe01b` (about 17 units
+  above the root, turned 30° about x), joined by a `bhkHingeConstraint`.
+  `dungeons\office\lights\offrmlighthanging01.nif` has three, the first on the root (the
+  ceiling plate, `bhkRigidBodyT`, motion system 7), then `c_Link02` and
+  `HanginPartMesh`, two nodes below the plate (each placed from its parent: the link
+  about 55 units out to the side, the hanging part about 25 units down), joined by a
+  `bhkRagdollConstraint` and a `bhkLimitedHingeConstraint`. `offrmlightoff01.nif`, `offrmlighthangingoff01.nif` and
+  `whetstone.nif` have one body, on the root.
+- **The root body's entry** (entry 0, the first body in block order) holds the
+  reference's own world place, not a transform under it: equal to the reference's `DATA`
+  position and rotation on 115 of 118 hanging lights and 80 of 84 globes; on the rest its
+  rotation still equals the reference's while its position is (0, 0, 0) (2 globes) or
+  another place 3 to 784 units off (5). Single-body weapons and items placed as STAT/MISC
+  have (0, 0, 0) or a place up to 99,227 units away (the Anti-Materiel Rifle). The
+  skeleton rule (§5.1, an entry is the node's transform under its parent, a node under
+  the root taken under the reference) does not carry over to the root itself: read so,
+  the globe would be drawn its own world position away from where it stands.
+- **The entries below the root** are local transforms as in §5.1: all 118 hanging lights
+  repeat `c_Link02`'s and `HanginPartMesh`'s file translations exactly, unturned (the
+  file's own pose); 77 of 84 globes repeat `Globe01b`'s; five globes turn the ball about
+  its axis (by up to about 75°, the rest equal; the most on 0x00103B28 in `SSHQ01`).
+- **One body with more entries** (125 references, every one with its body on the root):
+  the extra entries are another model's, naming nodes this model does not have. 95 repeat
+  the hanging light's two below-root nodes exactly (unlit office lights, a pipe, a rubble
+  pile) and 4 more a posed variant of them (`c_Link02` moved about 110 units aside);
+  13 repeat the globe's ball (whetstone, microscope, clipboards, books, a camera…); 9
+  carry one unturned entry a little above the root and 3 one a little aside and turned
+  about 30° about z, neither traced to a model; one car hulk carries four. Their entry 0 equals the reference's `DATA` on 61
+  of 75 `offrmlightoff01` and is stale on the rest (up to 825 units off).
+- [hypothesis] The editor stores every body's place when the pose is captured, the root
+  body's in world space; references swapped to another base keep the old base's entries.
+  Not checked against the original: whether it draws a root body at the reference
+  (`DATA`) or at its entry when the two differ, and whether the five turned globes show
+  their ball turned (observer check `docs/handoff/observer-checks/6068-root-body-pose.md`).
+- **In NVForever** [design, #6068]: a body on the mesh root keeps the reference's place
+  and its entry is not used, in the drawing (`clutter_pose::pose`, `BodyNode::Root`) and
+  the collision (`NodeTree::pose_objects`); the bodies below it take their entries as in
+  §5.1. A model whose one body hangs on the root takes the first entry for it and ignores
+  the rest (`xrgd::matching`'s `lone_on_root`); with every body on the root nothing
+  moves, so it is drawn and collided as the file has it (not counted as posed). A lone
+  body below the root with extra entries stays refused (none in the masters).
+  `fnvtool world posed-clutter` puts such references on a `root_only` branch. Over
+  FalloutNV.esm alone [observed: `--summary`, before → after]: posed 1,017 → 1,222,
+  refused 353 → 10 (all "the model has no bodies"), `root_only` 138.
+- Smoke: `posed-clutter-root-body` (the Sunset Sarsaparilla factory floor, `SSHQ01`:
+  the turned globe and the hanging lights posed, no refusal logged).

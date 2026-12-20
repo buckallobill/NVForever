@@ -230,7 +230,7 @@ fn plugin_bytes() -> Vec<u8> {
         record(b"NPC_", id, &subs)
     };
     let npcs = cat(&[
-        &npc(BASE, "Base", 0, 0, vec![cnto(OUTFIT), cnto(ARMOR), cnto(GLOVES), sub(b"PNAM", fid(BEARD)), sub(b"HNAM", fid(HAIR))]),
+        &npc(BASE, "Base", 0, 0, vec![cnto(OUTFIT), cnto(ARMOR), cnto(GLOVES), sub(b"PNAM", fid(BEARD)), sub(b"HNAM", fid(HAIR)), sub(b"NAM6", 1.05f32.to_le_bytes().to_vec())]),
         &npc(HATTED, "Hatted", 0, 0, vec![cnto(COWBOY_HAT), sub(b"HNAM", fid(HAIR))]),
         &npc(HELMETED, "Helmeted", 0, 0, vec![cnto(HELMET), sub(b"PNAM", fid(BEARD)), sub(b"HNAM", fid(HAIR))]),
         &npc(WIGGED, "Wigged", 0, 0, vec![cnto(WIG), sub(b"HNAM", fid(HAIR))]),
@@ -242,7 +242,7 @@ fn plugin_bytes() -> Vec<u8> {
             "Templated",
             1,
             template::TRAITS | template::MODEL_ANIMATION,
-            vec![sub(b"TPLT", fid(LEVELED)), cnto(WIG)],
+            vec![sub(b"TPLT", fid(LEVELED)), cnto(WIG), sub(b"NAM6", 0.9f32.to_le_bytes().to_vec())],
         ),
         &record(b"NPC_", MARKER, &[sub(b"EDID", z("Marker")), sub(b"MODL", z("marker_creature.nif")), acbs(0, 0), sub(b"RNAM", fid(RACE))]),
     ]);
@@ -413,6 +413,23 @@ fn the_first_person_arms_wear_a_fist_weapons_only_model() {
     assert_eq!(f.actors.weapons[&FormId(BLADED)].model, None);
     assert!(first_person::wears_weapon_addons(&f.actors.weapons[&FormId(BLADED)]));
     assert!(!first_person::wears_weapon_addons(&f.actors.weapons[&FormId(POWER_FIST)]));
+    // A weapon whose model is one of its own addons' (the boxing gloves: MODL the left
+    // glove, BIPL both gloves) is worn as its addons too (#5859); the power fist's rigid
+    // model is not its metal hand's, so it keeps the bare hand.
+    let mut gloves = f.actors.weapons[&FormId(BLADED)].clone();
+    gloves.model = Some("Weapons/Hand2Hand/BladedGuantlet.NIF".into());
+    assert!(!first_person::wears_weapon_addons(&gloves));
+    assert!(first_person::model_is_own_addon(&f.actors, &gloves));
+    assert!(first_person::wears_weapon_addons_of(&f.actors, &gloves));
+    assert!(!first_person::model_is_own_addon(&f.actors, &f.actors.weapons[&FormId(POWER_FIST)]));
+    assert!(!first_person::wears_weapon_addons_of(&f.actors, &f.actors.weapons[&FormId(POWER_FIST)]));
+    // Any view's model is judged the same way (the third-person body and NPCs, #6595):
+    // the addon's model, spelt with other case, slashes and a `meshes\` prefix, is it;
+    // the power fist's rigid model and another path are not.
+    assert!(first_person::is_own_addon_model(&f.actors, &gloves, r"meshes\weapons\hand2hand\bladedguantlet.nif"));
+    let fist = &f.actors.weapons[&FormId(POWER_FIST)];
+    assert!(!first_person::is_own_addon_model(&f.actors, fist, fist.model.as_deref().unwrap()));
+    assert!(!first_person::is_own_addon_model(&f.actors, &gloves, "Weapons/Hand2Hand/Other.NIF"));
     let r = Resolver { actors: &f.actors, forms: &f.forms };
     // (the first-person rig's parts, the addons it wears)
     let first = |wearing: &[u32]| {
@@ -475,6 +492,9 @@ fn templates_follow_their_groups() {
     assert_eq!(a.worn, vec![FormId(WIG)]);
     assert!(roles(&a).contains(&"head_part beard.nif".to_string()));
     assert!(roles(&a).iter().all(|p| !p.starts_with("hair")));
+    // Height (NAM6) is on the Traits tab: BASE's, not its own 0.9 (#7380).
+    assert_eq!(a.height, f64::from(1.05f32));
+    assert_eq!(r.resolve(FormId(BASE), FormId(0x906)).unwrap().height, f64::from(1.05f32));
 }
 
 #[test]
@@ -483,4 +503,161 @@ fn editor_marker_skeleton_falls_back() {
     let r = Resolver { actors: &f.actors, forms: &f.forms };
     let a = r.resolve(FormId(MARKER), FormId(0x906)).unwrap();
     assert_eq!(a.skeleton, HUMAN_SKELETON);
+}
+
+fn tes4_with_masters(masters: &[&str]) -> Vec<u8> {
+    let hedr = cat(&[&1.34f32.to_le_bytes(), &0i32.to_le_bytes(), &0x800u32.to_le_bytes()]);
+    let mut subs = vec![sub(b"HEDR", hedr)];
+    for m in masters {
+        subs.push(sub(b"MAST", z(m)));
+        subs.push(sub(b"DATA", vec![0; 8]));
+    }
+    let payload = write_subrecords(&subs);
+    cat(&[b"TES4", &(payload.len() as u32).to_le_bytes(), &0u32.to_le_bytes(), &0u32.to_le_bytes(), &[0; 4], &15u16.to_le_bytes(), &[0; 2], &payload])
+}
+
+fn record_flagged(sig: &[u8; 4], flags: u32, fid: u32, subs: &[Subrecord]) -> Vec<u8> {
+    let payload = write_subrecords(subs);
+    cat(&[sig, &(payload.len() as u32).to_le_bytes(), &flags.to_le_bytes(), &fid.to_le_bytes(), &[0; 4], &15u16.to_le_bytes(), &[0; 2], &payload])
+}
+
+fn race_data(flags: u32) -> Subrecord {
+    sub(
+        b"DATA",
+        cat(&[&[0u8; 16], &1.0f32.to_le_bytes(), &1.0f32.to_le_bytes(), &1.0f32.to_le_bytes(), &1.0f32.to_le_bytes(), &flags.to_le_bytes()]),
+    )
+}
+
+#[test]
+fn multi_plugin_race_hair_and_eye_merge_and_playable_sharing() {
+    // Base.esm (plugin 0): Race A (playable), Race B (playable), Race C (non-playable),
+    // Hair1 (playable), Eye1 (playable), HairB (playable), EyeB (playable),
+    // HairNpcOnly (non-playable), EyeNpcOnly (non-playable), HairDeleted (deleted in Mod2).
+    const RACE_A: u32 = 0x0000_0810;
+    const RACE_B: u32 = 0x0000_0811;
+    const RACE_C: u32 = 0x0000_0812;
+    const HAIR_1: u32 = 0x0000_0820;
+    const HAIR_B: u32 = 0x0000_0821;
+    const HAIR_NPC: u32 = 0x0000_0822;
+    const HAIR_DEL: u32 = 0x0000_0823;
+    const EYE_1: u32 = 0x0000_0830;
+    const EYE_B: u32 = 0x0000_0831;
+    const EYE_NPC: u32 = 0x0000_0832;
+
+    // Mod1 (plugin 1) defines local 0x0100_0840 / 0x0100_0850 -> global 0x0100_0840 / 0x0100_0850.
+    const HAIR_2_LOCAL: u32 = 0x0100_0840;
+    const EYE_2_LOCAL: u32 = 0x0100_0850;
+    const HAIR_2: u32 = 0x0100_0840;
+    const EYE_2: u32 = 0x0100_0850;
+
+    // Mod2 (plugin 2) defines local 0x0100_0840 / 0x0100_0850 -> global 0x0200_0840 / 0x0200_0850.
+    const HAIR_3_LOCAL: u32 = 0x0100_0840;
+    const EYE_3_LOCAL: u32 = 0x0100_0850;
+    const HAIR_3: u32 = 0x0200_0840;
+    const EYE_3: u32 = 0x0200_0850;
+
+    let hair_rec = |id: u32, edid: &str, flags: u8| {
+        record(b"HAIR", id, &[sub(b"EDID", z(edid)), sub(b"FULL", z(edid)), sub(b"MODL", z("Characters\\Hair\\Test.nif")), sub(b"DATA", vec![flags])])
+    };
+    let eye_rec = |id: u32, edid: &str, flags: u8| {
+        record(b"EYES", id, &[sub(b"EDID", z(edid)), sub(b"FULL", z(edid)), sub(b"ICON", z("Characters\\Eyes\\Test.dds")), sub(b"DATA", vec![flags])])
+    };
+    let race_rec = |id: u32, edid: &str, playable: bool, hairs: &[u32], eyes: &[u32]| {
+        let hnam: Vec<u8> = hairs.iter().flat_map(|&x| fid(x)).collect();
+        let enam: Vec<u8> = eyes.iter().flat_map(|&x| fid(x)).collect();
+        record(
+            b"RACE",
+            id,
+            &[sub(b"EDID", z(edid)), sub(b"FULL", z(edid)), race_data(u32::from(playable)), sub(b"HNAM", hnam), sub(b"ENAM", enam)],
+        )
+    };
+
+    let base_bytes = cat(&[
+        &tes4(),
+        &top(
+            b"HAIR",
+            &cat(&[
+                &hair_rec(HAIR_1, "Hair1", 1),
+                &hair_rec(HAIR_B, "HairB", 1),
+                &hair_rec(HAIR_NPC, "HairNpc", 0),
+                &hair_rec(HAIR_DEL, "HairDel", 1),
+            ]),
+        ),
+        &top(b"EYES", &cat(&[&eye_rec(EYE_1, "Eye1", 1), &eye_rec(EYE_B, "EyeB", 1), &eye_rec(EYE_NPC, "EyeNpc", 0)])),
+        &top(
+            b"RACE",
+            &cat(&[
+                &race_rec(RACE_A, "RaceA", true, &[HAIR_1, HAIR_DEL], &[EYE_1]),
+                &race_rec(RACE_B, "RaceB", true, &[HAIR_B], &[EYE_B]),
+                &race_rec(RACE_C, "RaceC", false, &[HAIR_NPC], &[EYE_NPC]),
+            ]),
+        ),
+    ]);
+
+    let mod1_bytes = cat(&[
+        &tes4_with_masters(&["Base.esm"]),
+        &top(b"HAIR", &hair_rec(HAIR_2_LOCAL, "Hair2", 1)),
+        &top(b"EYES", &eye_rec(EYE_2_LOCAL, "Eye2", 1)),
+        &top(b"RACE", &race_rec(RACE_A, "RaceA", true, &[HAIR_1, HAIR_2_LOCAL], &[EYE_1, EYE_2_LOCAL])),
+    ]);
+
+    let mod2_bytes = cat(&[
+        &tes4_with_masters(&["Base.esm"]),
+        &top(b"HAIR", &cat(&[&hair_rec(HAIR_3_LOCAL, "Hair3", 1), &record_flagged(b"HAIR", 0x20, HAIR_DEL, &[sub(b"EDID", z("HairDel"))])])),
+        &top(b"EYES", &eye_rec(EYE_3_LOCAL, "Eye3", 1)),
+        &top(b"RACE", &race_rec(RACE_A, "RaceA", true, &[HAIR_1, HAIR_3_LOCAL], &[EYE_1, EYE_3_LOCAL])),
+    ]);
+
+    let plugins = vec![
+        Plugin::parse(&base_bytes, "Base.esm".into()).unwrap(),
+        Plugin::parse(&mod1_bytes, "HairMod1.esp".into()).unwrap(),
+        Plugin::parse(&mod2_bytes, "HairMod2.esp".into()).unwrap(),
+    ];
+    let lo = LoadOrder::new(&plugins).unwrap();
+    let s = schema();
+
+    // 1. Default / OFF: vanilla last-winner wins (Hair1 + Hair3, Eye1 + Eye3).
+    let vanilla = ActorForms::build(&lo, &s);
+    assert_eq!(vanilla.races[&FormId(RACE_A)].hairs, vec![FormId(HAIR_1), FormId(HAIR_3)]);
+    assert_eq!(vanilla.races[&FormId(RACE_A)].eyes, vec![FormId(EYE_1), FormId(EYE_3)]);
+    assert_eq!(vanilla.races[&FormId(RACE_B)].hairs, vec![FormId(HAIR_B)]);
+    assert_eq!(vanilla.races[&FormId(RACE_C)].hairs, vec![FormId(HAIR_NPC)]);
+
+    // 2. Merge ON, Share OFF: Race A unions Base + Mod1 + Mod2 in deterministic order,
+    // deduplicating Hair1/Eye1 and filtering deleted HairDel. Race B and Race C stay untouched.
+    let merge_only = fnv_actor::RaceHairEyeMerge { merge_overrides: true, share_playable: false };
+    let merged = ActorForms::build_with_race_merge(&lo, &s, merge_only);
+    assert_eq!(merged.races[&FormId(RACE_A)].hairs, vec![FormId(HAIR_1), FormId(HAIR_2), FormId(HAIR_3)]);
+    assert_eq!(merged.races[&FormId(RACE_A)].eyes, vec![FormId(EYE_1), FormId(EYE_2), FormId(EYE_3)]);
+    assert_eq!(merged.races[&FormId(RACE_B)].hairs, vec![FormId(HAIR_B)]);
+    assert_eq!(merged.races[&FormId(RACE_B)].eyes, vec![FormId(EYE_B)]);
+    assert_eq!(merged.races[&FormId(RACE_C)].hairs, vec![FormId(HAIR_NPC)]);
+
+    // Character creator Catalogue reflects the merged lists too.
+    let cat_merged = fnv_actor::creator::Catalogue::build(&merged, true);
+    let race_a_choice = cat_merged.race(FormId(RACE_A)).unwrap();
+    assert_eq!(race_a_choice.hairs[0].iter().map(|c| c.id).collect::<Vec<_>>(), vec![FormId(HAIR_1), FormId(HAIR_2), FormId(HAIR_3)]);
+    assert_eq!(race_a_choice.eyes[0].iter().map(|c| c.id).collect::<Vec<_>>(), vec![FormId(EYE_1), FormId(EYE_2), FormId(EYE_3)]);
+
+    // 3. Merge ON + Share Playable ON: Playable Race B keeps its own HairB/EyeB first, then
+    // receives all playable hairs/eyes (Hair1, Hair2, Hair3 / Eye1, Eye2, Eye3), excluding
+    // non-playable HairNpc/EyeNpc and deleted HairDel; non-playable Race C stays untouched.
+    let merge_and_share = fnv_actor::RaceHairEyeMerge { merge_overrides: true, share_playable: true };
+    let mut shared = vanilla;
+    shared.apply_race_merge(merge_and_share);
+    assert_eq!(
+        shared.races[&FormId(RACE_B)].hairs,
+        vec![FormId(HAIR_B), FormId(HAIR_1), FormId(HAIR_2), FormId(HAIR_3)]
+    );
+    assert_eq!(
+        shared.races[&FormId(RACE_B)].eyes,
+        vec![FormId(EYE_B), FormId(EYE_1), FormId(EYE_2), FormId(EYE_3)]
+    );
+    assert_eq!(shared.races[&FormId(RACE_C)].hairs, vec![FormId(HAIR_NPC)]);
+    assert_eq!(shared.races[&FormId(RACE_C)].eyes, vec![FormId(EYE_NPC)]);
+
+    // Turning both switches back off restores exact vanilla winning lists.
+    shared.apply_race_merge(fnv_actor::RaceHairEyeMerge::default());
+    assert_eq!(shared.races[&FormId(RACE_A)].hairs, vec![FormId(HAIR_1), FormId(HAIR_3)]);
+    assert_eq!(shared.races[&FormId(RACE_B)].hairs, vec![FormId(HAIR_B)]);
 }

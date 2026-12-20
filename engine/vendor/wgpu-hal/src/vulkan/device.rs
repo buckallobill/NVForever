@@ -904,11 +904,12 @@ impl super::Device {
     /// The prediction quality depends on accurately selecting the heap that
     /// [`gpu_allocator`] will use for the allocation, and is subject to
     /// deteriorate if the logic in [`gpu_allocator`] changes.
-    fn error_if_would_oom_on_resource_allocation(
+    /// Checks the budget and returns the memory types permitted for allocation.
+    fn budgeted_resource_memory_type_bits(
         &self,
         location: gpu_allocator::MemoryLocation,
         requirements: &vk::MemoryRequirements,
-    ) -> Result<(), crate::DeviceError> {
+    ) -> Result<u32, crate::DeviceError> {
         use gpu_allocator::MemoryLocation;
 
         let Some(threshold) = self
@@ -917,30 +918,47 @@ impl super::Device {
             .memory_budget_thresholds
             .for_resource_creation
         else {
-            return Ok(());
+            return Ok(requirements.memory_type_bits);
         };
 
         let Some(memory_properties) = self.get_memory_properties() else {
-            return Ok(());
+            return Ok(requirements.memory_type_bits);
         };
 
         // memory types not used by gpu-allocator
         let invalid_flags =
             vk::MemoryPropertyFlags::LAZILY_ALLOCATED | vk::MemoryPropertyFlags::PROTECTED;
 
+        if location == MemoryLocation::CpuToGpu {
+            // Align with `gpu-allocator`'s `CpuToGpu` candidate priority and full fallback walk:
+            // prefer non-DEVICE_LOCAL host-coherent system RAM before DEVICE_LOCAL ReBAR/UMA,
+            // and pass only candidates with budget headroom to the allocator.
+            let candidates = gpu_allocator::vulkan::cpu_to_gpu_memory_type_candidates(
+                memory_properties
+                    .types()
+                    .iter()
+                    .enumerate()
+                    .map(|(i, ty)| (i, ty.property_flags)),
+                requirements.memory_type_bits & self.valid_ash_memory_types,
+            );
+            return cpu_to_gpu_budget_memory_type_bits(
+                candidates.as_slice(),
+                memory_properties.types(),
+                memory_properties.heap_usage(),
+                memory_properties.heap_budget(),
+                requirements,
+                threshold,
+            );
+        }
+
         let preferred_flags = match location {
             MemoryLocation::GpuOnly => vk::MemoryPropertyFlags::DEVICE_LOCAL,
-            MemoryLocation::CpuToGpu => {
-                vk::MemoryPropertyFlags::HOST_VISIBLE
-                    | vk::MemoryPropertyFlags::HOST_COHERENT
-                    | vk::MemoryPropertyFlags::DEVICE_LOCAL
-            }
             MemoryLocation::GpuToCpu => {
                 vk::MemoryPropertyFlags::HOST_VISIBLE
                     | vk::MemoryPropertyFlags::HOST_COHERENT
                     | vk::MemoryPropertyFlags::HOST_CACHED
             }
-            MemoryLocation::Unknown => vk::MemoryPropertyFlags::empty(),
+            MemoryLocation::CpuToGpu | MemoryLocation::Unknown => vk::MemoryPropertyFlags::empty(),
         };
 
         let mut selected_heap = memory_properties
@@ -977,7 +995,7 @@ impl super::Device {
             let heap_usage = memory_properties.heap_usage()[i];
             let heap_budget = memory_properties.heap_budget()[i];
             if heap_usage + requirements.size < heap_budget / 100 * threshold as u64 {
-                Ok(())
+                Ok(requirements.memory_type_bits)
             } else {
                 log::warn!(
                     "Allocation would result in an OOM condition\n\
@@ -1025,7 +1043,8 @@ impl crate::Device for super::Device {
             (false, false) => gpu_allocator::MemoryLocation::GpuOnly,
         };
 
-        self.error_if_would_oom_on_resource_allocation(location, &requirements)
+        requirements.memory_type_bits = self
+            .budgeted_resource_memory_type_bits(location, &requirements)
             .inspect_err(|_| {
                 unsafe { self.shared.raw.destroy_buffer(raw, None) };
             })?;
@@ -1192,7 +1211,7 @@ impl crate::Device for super::Device {
     ) -> Result<super::Texture, crate::DeviceError> {
         let image = self.create_image_without_memory(desc, None)?;
 
-        self.error_if_would_oom_on_resource_allocation(
+        self.budgeted_resource_memory_type_bits(
             gpu_allocator::MemoryLocation::GpuOnly,
             &image.requirements,
         )
@@ -2492,7 +2511,7 @@ impl crate::Device for super::Device {
         // queries on an AMD W6800 with driver version 32.0.12030.9. The
         // size and allocation policy may vary; this is an approximate
         // check only.
-        self.error_if_would_oom_on_resource_allocation(
+        self.budgeted_resource_memory_type_bits(
             gpu_allocator::MemoryLocation::GpuToCpu,
             &vk::MemoryRequirements {
                 size: desc.count as u64 * 256,
@@ -2838,7 +2857,7 @@ impl crate::Device for super::Device {
 
             let requirements = self.shared.raw.get_buffer_memory_requirements(raw_buffer);
 
-            self.error_if_would_oom_on_resource_allocation(
+            self.budgeted_resource_memory_type_bits(
                 gpu_allocator::MemoryLocation::GpuOnly,
                 &requirements,
             )
@@ -3126,4 +3145,126 @@ impl super::DeviceShared {
 struct ImageWithoutMemory {
     raw: vk::Image,
     requirements: vk::MemoryRequirements,
+}
+
+/// Returns the compatible CpuToGpu types whose heaps have headroom below the
+/// budget threshold. Passing this mask to the allocator keeps its preferred
+/// order and limits allocation and fallback attempts to those heaps [design].
+pub fn cpu_to_gpu_budget_memory_type_bits(
+    candidates: &[usize],
+    memory_types: &[vk::MemoryType],
+    heap_usage: &[u64],
+    heap_budget: &[u64],
+    requirements: &vk::MemoryRequirements,
+    threshold: u8,
+) -> Result<u32, crate::DeviceError> {
+    if candidates.is_empty() {
+        log::warn!("Failed to find a suitable heap for {requirements:?}");
+        return Err(crate::DeviceError::OutOfMemory);
+    }
+
+    let mut eligible_types = 0;
+    for &type_idx in candidates {
+        let heap_idx = memory_types[type_idx].heap_index as usize;
+        let usage = heap_usage[heap_idx];
+        let budget = heap_budget[heap_idx];
+        if usage.saturating_add(requirements.size) < budget / 100 * threshold as u64 {
+            eligible_types |= 1 << type_idx;
+        }
+    }
+    if eligible_types != 0 {
+        return Ok(eligible_types);
+    }
+
+    let primary_heap = memory_types[candidates[0]].heap_index;
+    let primary_idx = primary_heap as usize;
+    log::warn!(
+        "Allocation would result in an OOM condition\n\
+        Request: {requirements:?}\n\
+        Primary heap {index} had {usage}B used of {budget}B total before this request (all compatible fallback heaps also over threshold).",
+        index = primary_heap,
+        usage = heap_usage[primary_idx],
+        budget = heap_budget[primary_idx],
+    );
+    Err(crate::DeviceError::OutOfMemory)
+}
+
+#[cfg(test)]
+mod cpu_to_gpu_budget_tests {
+    use super::*;
+
+    fn mem_type(flags: vk::MemoryPropertyFlags, heap_index: u32) -> vk::MemoryType {
+        vk::MemoryType::default()
+            .property_flags(flags)
+            .heap_index(heap_index)
+    }
+
+    #[test]
+    fn full_device_local_heap_does_not_reject_when_host_ram_has_headroom() {
+        let hv_hc = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+        let types = [
+            mem_type(vk::MemoryPropertyFlags::DEVICE_LOCAL, 0),
+            mem_type(hv_hc | vk::MemoryPropertyFlags::DEVICE_LOCAL, 0),
+            mem_type(hv_hc, 1),
+        ];
+        // Heap 0 (DEVICE_LOCAL VRAM) is 99% full; Heap 1 (system RAM) has plenty of headroom.
+        let usage = [990, 100];
+        let budget = [1_000, 10_000];
+        let req = vk::MemoryRequirements::default()
+            .size(100)
+            .memory_type_bits(0b111);
+        let cands = gpu_allocator::vulkan::cpu_to_gpu_memory_type_candidates(
+            types.iter().enumerate().map(|(i, ty)| (i, ty.property_flags)),
+            req.memory_type_bits,
+        );
+        assert_eq!(cands.as_slice(), &[2, 1]);
+        let eligible = cpu_to_gpu_budget_memory_type_bits(
+            cands.as_slice(), &types, &usage, &budget, &req, 90,
+        )
+        .unwrap();
+        assert_eq!(eligible, 0b100);
+    }
+
+    #[test]
+    fn exhausted_host_heap_falls_back_to_device_local_headroom_and_rejects_when_all_full() {
+        let hv_hc = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+        let types = [
+            mem_type(hv_hc | vk::MemoryPropertyFlags::DEVICE_LOCAL, 0),
+            mem_type(hv_hc | vk::MemoryPropertyFlags::HOST_CACHED, 1),
+            mem_type(hv_hc, 1),
+        ];
+        let req = vk::MemoryRequirements::default()
+            .size(100)
+            .memory_type_bits(0b111);
+        let cands = gpu_allocator::vulkan::cpu_to_gpu_memory_type_candidates(
+            types.iter().enumerate().map(|(i, ty)| (i, ty.property_flags)),
+            req.memory_type_bits,
+        );
+        assert_eq!(cands.as_slice(), &[2, 1, 0]);
+
+        // Host heap 1 over threshold, but DEVICE_LOCAL heap 0 has headroom -> allowed.
+        let eligible = cpu_to_gpu_budget_memory_type_bits(
+            cands.as_slice(),
+            &types,
+            &[100, 950],
+            &[1_000, 1_000],
+            &req,
+            90,
+        )
+        .unwrap();
+        assert_eq!(eligible, 0b001);
+
+        // Both heaps over threshold -> OutOfMemory.
+        assert!(matches!(
+            cpu_to_gpu_budget_memory_type_bits(
+                cands.as_slice(),
+                &types,
+                &[950, 950],
+                &[1_000, 1_000],
+                &req,
+                90,
+            ),
+            Err(crate::DeviceError::OutOfMemory)
+        ));
+    }
 }

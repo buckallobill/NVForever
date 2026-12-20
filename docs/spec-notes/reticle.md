@@ -71,6 +71,10 @@ box.
   "VAL" right of the stem and the value right-aligned at the right end, 50.5 units under
   the divider picture's top. A bottle cap shows "--" for its weight and "1" for its
   value. A container (4) and an actor (2) have no third row.
+  NVForever writes its own words in place of the abbreviations read here: the item stats
+  display's settings `sInventoryWeightUpper` and `sInventoryValue`, the load order's text
+  or else NVForever's labels ("WEIGHT", "Value"), as the Pip-Boy's cards do; a figure too
+  long for its room moves right of its word [design, #4495].
 
 The constants of `reticle.rs` are these measurements, corrected once against
 NVForever's own frame at 1280 x 720 so that the letters land on the screenshots'
@@ -147,6 +151,11 @@ pixels (the font's glyphs start a little after their pen position).
   texel for unit in the crosshair's colour: each bar's middle line on the view's middle,
   its solid end the spread of §6 from the middle and never nearer than 4 units. Off, or
   with any other weapon, the arrows as before; the filled crosshair is unchanged.
+- [design: owner 2026-12-07, #5369] The pictures were too big and thick (a player's
+  report: 32 by 8 units each, about 36 by 9 pixels at 1080p). NVForever now draws the
+  four bars itself as solid lines in the crosshair's colour, 2 units across and 14 long,
+  centred on the view's middle lines, the inner ends placed as above; the `target_*.dds`
+  pictures are no longer read, so the cross shows with or without them.
 - Log: `reticle: gun cross (four bars)` and `reticle: arrows` when it changes.
 - [design: owner 2026-10-30] A row of the settings page's Gameplay group under Dynamic
   crosshair, "Crosshair style" (`crosshair-style` in `NVForever.ini`), chooses between
@@ -172,3 +181,56 @@ pixels (the font's glyphs start a little after their pen position).
 [design] The existing Talk action reads the effective sTargetTypeTalk string before
 its XATO override; see [string-settings.md](string-settings.md) for the source contract
 and unverified native/persistence limits. Other action labels retain their own rules.
+
+## 8. Crosshair customisation (owner 2026-12-07, #6663)
+
+- [design: owner 2026-12-07, "better crosshair customization in general", then a dynamic
+  crosshair mod's menu the owner showed as the list of options wanted; built in NVForever's
+  own words and code, nothing of the mod's read] The Display tab's Crosshair category holds
+  Dynamic crosshair, Crosshair style and the rows of `engine/nvf-play/src/reticle/look.rs`
+  (docs/settings-reference.md, Display › Crosshair). `look::shown` decides what the plain
+  crosshair is from the situation; `look::piece_rect` lays the drawn pieces out.
+- [design] Crosshair style: Cross (§7, the default), Dot (a round dot in the middle, sized
+  by Size), Cross and dot (the bars and a dot as wide as a bar), Circle, Arrows (§6).
+- [design: the owner's screenshot of a split-circle crosshair, 2026-12-07, "be good for
+  shotguns"] Circle: four arcs of 60° centred top, bottom, left and right, the gaps on the
+  diagonals, Thickness wide, of radius 7, 11 or 16 units by Size plus the spread (the
+  arcs' radius is the spread whatever Spread shows as). Each arc is a ring clipped to its
+  box (`look::ring_rect`). Shotgun style gives a weapon of several projectiles a shot a
+  style of its own (Same: Crosshair style's).
+- [design] The look: Size sets the bars' length (8, 14, 20 units) and the Dot style's dot
+  (2, 3, 5); Thickness the bars' width (1, 2, 3); Gap the nearest the bars' inner ends come
+  to the middle (2, 4, 8). Colour: the HUD's colour or White, Green, Cyan, Yellow, Pink;
+  never red, which still marks a hostile (§6). Outline: a one-unit dark edge round the drawn
+  pieces. Own opacity (owner 2026-12-07: kept apart from the game's HUD opacity) switches
+  the crosshair to its own Opacity row; off, it follows the HUD's opacity, which NVForever
+  does not have yet (§7 of hud.md), so it is drawn solid as before.
+- [design] What shows when, with Dynamic crosshair on (off: the arrows standing still,
+  hidden down true sights and through a scope, as before):
+  - a gun at the hip: In first person / In third person, Dynamic (the style parting), Fixed
+    (the style still), Arrows (still) or Hidden;
+  - down true iron sights in first person: Down the sights, Hidden (the default: the
+    crosshair and its prompts go, as before), Same as hip, Dot (3 units) or Big dot (8);
+    Guns without sights too extends it to aiming a gun with no sighting node; the Tweaks
+    tab's Crosshair when aiming still keeps the hip crosshair;
+  - aiming in third person: Same as hip (the default), Dot, Big dot or Hidden;
+  - through a scope: Nothing (the default, as before), Dot or Big dot;
+  - without a gun (holstered, melee, unarmed): Arrows (the default, still), the Style
+    standing still, a Dot, or Hidden; the filled box over something to use shows whatever
+    these rows say.
+- [design] The spread: Spread shows as Gap (the bars move apart, the default), Size (the
+  bars grow by half the spread and the dot by a quarter, the bars at their gap) or both;
+  Spread scale multiplies §6's spread on the screen (50%–300%), Widest spread holds it (80,
+  160, 240 as before, 480 units), Spread speed is the share of the way it moves each 60th
+  of a second (0.06, 0.125 as §6, 0.3, all of it). Shotguns: Pellets (the cone with the
+  weapon's own spread, as before) or Aim (the actor's aim alone,
+  `fnv_combat::spread::aim_cone_deg`, for a weapon of more than one projectile a shot).
+- [design] Rows that cannot apply are greyed (`settings_layout::NEEDS`, `NEEDS_CHOICE`), on
+  the launcher's page too.
+- [design] While a crosshair row is chosen on the settings page, a preview stands beside
+  its note where the dialogue appearance rows show theirs: a dark square with the crosshair
+  as it shows with a gun at the hip in first person, at its size in play, its spread opening
+  and closing over 2.5 s at the chosen scale, limit and speed.
+- Log: `reticle: gun dot`, `reticle: gun cross and dot`, `reticle: dot`, `reticle: no
+  crosshair` and `…, fixed` beside §7's lines when what shows changes; `settings:
+  crosshair preview <style>: …` when the preview shows or the look changes.

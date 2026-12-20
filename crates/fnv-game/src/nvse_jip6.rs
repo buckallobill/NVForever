@@ -14,6 +14,7 @@ use std::collections::{HashMap, HashSet};
 #[derive(Debug, Default)]
 pub struct Jip6State {
     /// Destruction data a setter changed, whole, by base form (`Game::destruction`).
+    /// Carried across same-run loads via `Game::take_session` / `put_session`, not saved.
     pub destruction: HashMap<FormId, DestructionDef>,
     /// A creature's model list with each model on or off (ToggleCreatureModel), by base.
     pub creature_models: HashMap<FormId, Vec<(String, bool)>>,
@@ -58,7 +59,7 @@ impl Game<'_> {
 
     /// The session copy of a base form's destruction data to change; `None` for a form
     /// without any.
-    fn destruction_mut(&mut self, base: FormId) -> Option<&mut DestructionDef> {
+    pub(crate) fn destruction_mut(&mut self, base: FormId) -> Option<&mut DestructionDef> {
         if !self.other.jip6.destruction.contains_key(&base) {
             let d = self.data.destructibles.get(&base)?.clone();
             self.other.jip6.destruction.insert(base, d);
@@ -109,6 +110,38 @@ impl Game<'_> {
             _ => Vec::new(),
         };
         list.into_iter().filter(|s| !s.is_empty()).map(|s| (s, true)).collect()
+    }
+}
+
+/// A creature base's skeleton and model list as scripts changed them (see
+/// [`Game::creature_model_changes`]); `None`: the record's own.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CreatureModelChange {
+    /// SetCRESkeletonModel's path, as given (relative to `meshes\`).
+    pub skeleton: Option<String>,
+    /// ToggleCreatureModel's list: the models turned on, in list order.
+    pub models: Option<Vec<String>>,
+}
+
+impl Game<'_> {
+    /// Every creature base whose skeleton (SetCRESkeletonModel, the MODL override) or
+    /// model list (ToggleCreatureModel) a script changed this session, for the renderer:
+    /// a creature drawn after the change is drawn from it (docs/spec-notes/actors.md
+    /// §10.7, #9134).
+    pub fn creature_model_changes(&self) -> std::collections::BTreeMap<FormId, CreatureModelChange> {
+        let mut out: std::collections::BTreeMap<FormId, CreatureModelChange> = std::collections::BTreeMap::new();
+        for ((f, key), v) in self.field_overrides.weapon_model_keys() {
+            if let (b"MODL/", XVal::Str(p)) = (key.as_bytes(), v) {
+                if self.data.sig(*f) == Some(*b"CREA") {
+                    out.entry(*f).or_default().skeleton = Some(p.clone());
+                }
+            }
+        }
+        for (f, list) in &self.other.jip6.creature_models {
+            let on = list.iter().filter(|(_, on)| *on).map(|(m, _)| m.clone()).collect();
+            out.entry(*f).or_default().models = Some(on);
+        }
+        out
     }
 }
 
@@ -179,6 +212,10 @@ fn renumber(d: &mut DestructionDef) {
     }
 }
 
+#[cfg(test)]
+#[path = "w6d12_dest_stage_form_tests.rs"]
+mod w6d12_dest_stage_form_tests;
+
 /// The functions of this file; `None` for any other name.
 pub(crate) fn call(g: &mut Game, _ctx: &RunCtx, name: &str, subject: Option<FormId>, args: &[XVal]) -> Option<Result<XVal, String>> {
     let base = |g: &Game, f: FormId| crate::functions::base_of(g, f).unwrap_or(f);
@@ -212,10 +249,12 @@ pub(crate) fn call(g: &mut Game, _ctx: &RunCtx, name: &str, subject: Option<Form
         "setnthdestructionstagedebris" | "setnthdestructionstageexplosion" | "setnthdestructionstagereplacement" | "setnthdestructionstagetrait" => {
             let i = usize::try_from(num(args, 1, -1.0) as i64).ok();
             let (new_form, path, t, v) = (form(args, 2), text(args, 2), num(args, 2, -1.0) as i64, num(args, 3, 0.0));
+            let typed_debr = new_form.filter(|&f| g.data.sig(g.unclone(f)) == Some(*b"DEBR"));
+            let typed_expl = new_form.filter(|&f| g.data.sig(g.unclone(f)) == Some(*b"EXPL"));
             if let Some(s) = form(args, 0).map(|f| base(g, f)).and_then(|b| g.destruction_mut(b)).and_then(|d| d.stages.get_mut(i?)) {
                 match name {
-                    "setnthdestructionstagedebris" => s.debris = new_form,
-                    "setnthdestructionstageexplosion" => s.explosion = new_form,
+                    "setnthdestructionstagedebris" => s.debris = typed_debr,
+                    "setnthdestructionstageexplosion" => s.explosion = typed_expl,
                     "setnthdestructionstagereplacement" => {
                         s.model = Some(path).filter(|p| !p.is_empty());
                         // the replacement setter alone returns 1 [observed: jip6 dest.setrepl;
@@ -347,14 +386,18 @@ pub(crate) fn call(g: &mut Game, _ctx: &RunCtx, name: &str, subject: Option<Form
         }
         // ---- messages [documented: the pages; flags 1 Is Message Box, 2 Auto-display].
         "getmessageflags" => XVal::Num(of_sig(g, form(args, 0), b"MESG").map_or(0, |m| g.message_flags(m)) as f64),
+        // Values > 3 (`7`) are ignored without mutating DNAM [observed:
+        // `w6d2p3_47_jip6_messages_creatures_and_bptd`]; `< 0` (`-1`) rejection and `.trunc()`
+        // are [hypothesis], and ignoring omitted/non-finite args is [design].
         "setmessageflags" => {
-            if let Some(m) = of_sig(g, form(args, 0), b"MESG") {
-                g.field_overrides.insert((m, "DNAM/".into()), XVal::Num(f64::from(num(args, 1, 0.0).max(0.0) as u32 & 3)));
+            let v = num(args, 1, f64::NAN).trunc();
+            if let Some(m) = of_sig(g, form(args, 0), b"MESG").filter(|_| (0.0..=3.0).contains(&v)) {
+                g.field_overrides.insert((m, "DNAM/".into()), XVal::Num(v));
             }
             zero
         }
         // TNAM is a u32 of seconds (xEdit MESG): a negative value, one past it, NaN or
-        // infinity is not set [hypothesis].
+        // infinity is not set (see docs/spec-notes/jip-records-6.md §3).
         "setmessagedisplaytime" => {
             let v = num(args, 1, f64::NAN).trunc();
             if let Some(m) = of_sig(g, form(args, 0), b"MESG").filter(|_| (0.0..=f64::from(u32::MAX)).contains(&v)) {

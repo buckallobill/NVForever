@@ -85,6 +85,44 @@ impl<'a> Game<'a> {
         (now, full)
     }
 
+    /// `actor`'s armour rating: the summed Damage Resistance of the armour it has
+    /// equipped, in percent, the armour part of `GetArmorRating` (unrounded here). The GECK
+    /// wiki's Confidence page names an "armor rating" in its health calculation
+    /// [documented: GECK wiki Confidence, Health Calculation]; that it is this sum (DR,
+    /// not New Vegas's DT) is [hypothesis: the formula divides by 100 as a percentage,
+    /// and DR is the armour value GetArmorRating names]. New Vegas armour protects
+    /// mostly by DT and most of it has DR 0 [observed: `fnvtool esm decode`, noted at
+    /// `functions::fighting::get_armor_rating`], so in the shipped data this moves few
+    /// ratios.
+    ///
+    /// Each piece counts at its condition's share ([`Game::armor_condition_mult`]): a
+    /// DR 10 piece at 25 % condition gives 8.0 (the observed 0.8 slope, #7272) [hypothesis: reported in #4331 from an
+    /// uncommitted probe, `w6d6p3_10b_armor_rating_dr1000`: GetArmorRating 8.00 at 25 %
+    /// against 10.00 at full; docs/spec-notes/actor-values.md]. The threat ratios read the same scaled sum
+    /// [design: damaged armour protects less].
+    pub fn armour_rating(&mut self, actor: FormId) -> f64 {
+        let worn: Vec<(FormId, f32)> = self
+            .world
+            .get(actor)
+            .ok()
+            .and_then(|s| s.inventory.as_ref())
+            .map(|inv| inv.equipped().into_iter().map(|i| (i, inv.condition_in_use(i).unwrap_or(1.0))).collect())
+            .unwrap_or_default();
+        worn.into_iter()
+            .filter(|&(i, _)| self.world.resolve_item(i).is_some_and(|it| it.kind == fnv_sim::forms::ItemKind::Armor))
+            .filter_map(|(i, condition)| self.world.effective_armor_dr(i).map(|dr| f64::from(dr) * self.armor_condition_mult(condition)))
+            .sum()
+    }
+
+    /// `actor`'s combat strength for the threat ratios (`combat_group::Strength`): its
+    /// health now counting its armour ([`effective_health`] of [`Game::armour_rating`])
+    /// [documented: GECK wiki Confidence, Health Calculation], and the damage per second
+    /// `dps` the caller rates its weapon at (#5542: the engine used raw health before).
+    pub fn combat_strength(&mut self, actor: FormId, dps: f64) -> crate::combat_group::Strength {
+        let (health, _) = self.health_now_and_full(actor);
+        crate::combat_group::Strength { health: effective_health(health, self.armour_rating(actor)), dps }
+    }
+
     /// The longest time between two flee checks [documented: fCombatThreatRatioUpdateTime].
     pub fn threat_ratio_update_time(&self) -> f64 {
         crate::combat::setting(self, "fCombatThreatRatioUpdateTime", 7.5)
@@ -104,7 +142,7 @@ impl<'a> Game<'a> {
     /// Whether `actor`, fighting with `cs`, holds an explosive shot that would catch a
     /// bystander (§17.6): not with Ignore Damaging Spectators, nor when its Responsibility
     /// is below iAvoidHurtingNonTargetsResponsibility [documented; the setting is in no
-    /// master: [`AVOID_HURTING_RESPONSIBILITY`], hypothesis].
+    /// master, so [`AVOID_HURTING_RESPONSIBILITY`] is the engine's observed default, #7389].
     pub fn spares_spectators(&mut self, actor: FormId, cs: &CombatStyleDef) -> bool {
         if cs.ignore_damaging_spectators {
             return false;
@@ -114,9 +152,13 @@ impl<'a> Game<'a> {
     }
 }
 
-/// iAvoidHurtingNonTargetsResponsibility where the load order has none (§17.6)
-/// [hypothesis: no master carries it].
-pub const AVOID_HURTING_RESPONSIBILITY: f64 = 30.0;
+/// iAvoidHurtingNonTargetsResponsibility where the load order has none (§17.6). The
+/// setting is in no master, so this is the engine's own default [observed: 2026-12-11,
+/// Fallout: New Vegas 1.4.0.525 (040020D0) + xNVSE 6.4.9 + JIP LN NVSE 57.30, unmodified
+/// `FalloutNV.esm`, `GetNumericGameSetting iAvoidHurtingNonTargetsResponsibility` = 50.0;
+/// #7389]. Default actor Responsibility is 50, so an actor with the default Responsibility
+/// holds its fire around bystanders unless it has Ignore Damaging Spectators.
+pub const AVOID_HURTING_RESPONSIBILITY: f64 = 50.0;
 
 /// A number 1–100 from a roll in [0, 1), for "a random number from 1-100" [documented:
 /// Combat Style].
@@ -157,9 +199,29 @@ pub enum Maneuver {
     Dodge(DodgeDir, f32),
 }
 
+/// The encumbered walking speed of an actor nothing slows, as the Encumbered Speed
+/// Modifier counts it [documented: GECK wiki Combat Style, "Encumbered Speed is usually
+/// somewhere around 110"; the styles of the masters keep a base of −110 and a mult of 1,
+/// so such an actor's modifier is about 0, observed].
+pub const USUAL_ENCUMBERED_SPEED: f32 = 110.0;
+
+/// The encumbered walking speed the Encumbered Speed Modifier reads for one of the Ghost
+/// People (`Game::dodge_speed`; everyone else's is its walking speed, owner decision
+/// 2026-12-19) that keeps `share` of its speed (1: nothing slows it; `Awarenesses::pace_of`: crippled
+/// legs, a two-handed weapon drawn): [`USUAL_ENCUMBERED_SPEED`] times the share [design,
+/// #8449: the speed was the actor's walking speed in game units a second, 72 to 87, so
+/// the masters' base of −110 took 23 to 38 points off every dodge chance and a style
+/// with Dodge % 25 (the Ghost People's ranged style) never dodged; the page's 110 is
+/// the scale the styles were written on, and what that scale measures in the original
+/// is not known: observer check #8449].
+pub fn encumbered_speed(share: f32) -> f32 {
+    USUAL_ENCUMBERED_SPEED * share.clamp(0.0, 1.0)
+}
+
 /// The maneuver decision's chance to dodge, 0 and up (§17.1): Dodge % + the fatigue
-/// modifier (`fatigue`, 0–1) + the encumbered speed modifier (`walk_speed`, units/s), times
-/// the under-attack multiplier or not [documented: GECK wiki Combat Style].
+/// modifier (`fatigue`, 0–1) + the encumbered speed modifier (`walk_speed`,
+/// `Game::dodge_speed`), times the under-attack multiplier or not [documented: GECK wiki
+/// Combat Style].
 pub fn dodge_chance(cs: &CombatStyleDef, fatigue: f32, walk_speed: f32, under_attack: bool) -> f32 {
     let base = cs.dodge_chance + cs.dodge_fatigue_mod.0 + cs.dodge_fatigue_mod.1 * fatigue + cs.encumbered_speed_mod.0 + cs.encumbered_speed_mod.1 * walk_speed;
     (base * if under_attack { cs.dodge_mult.0 } else { cs.dodge_mult.1 }).max(0.0)
@@ -286,8 +348,15 @@ pub fn melee_attack_chance(cs: &CombatStyleDef, skill: f32, hand_to_hand: bool, 
 /// (module notes): Power Attack % Chance, plus Recoil/Stagger Bonus to Power Attack while
 /// the opponent recoils, plus Unconscious Bonus to Power Attack while it is unconscious,
 /// plus the Power Attack Fatigue Modifier at `fatigue` (0–1) [documented: GECK wiki
-/// Combat Style].
+/// Combat Style]. A Power Attack % Chance of 0 is never: neither the bonuses nor the
+/// modifier are added to it [hypothesis: the styles that set 0 are those of fighters that
+/// make no power attacks (fire ants, Protectrons, turrets), yet most of them carry the
+/// masters' usual modifier and bonuses, which would otherwise give them about 5 %;
+/// combat-ai.md §17.3, #7371].
 pub fn power_attack_chance(cs: &CombatStyleDef, opp: Opponent, fatigue: f32) -> f32 {
+    if cs.power_attack_chance <= 0.0 {
+        return 0.0;
+    }
     (cs.power_attack_chance + if opp.recoiling { cs.recoil_stagger_power_bonus } else { 0.0 } + if opp.unconscious { cs.unconscious_power_bonus } else { 0.0 } + power_attack_fatigue(cs, fatigue)).clamp(0.0, 100.0)
 }
 
@@ -355,6 +424,64 @@ mod tests {
         assert!((melee_attack_chance(&cs, 50.0, false, swinging) - 37.5).abs() < 1e-4);
     }
 
+    /// iAvoidHurtingNonTargetsResponsibility defaults to the engine's observed 50, not 30
+    /// (#7389): the threshold is what an actor's Responsibility is compared against, so an
+    /// actor at the default Responsibility (50) holds its fire around bystanders and one
+    /// below it does not — under the old 30 default, an actor at 40 would have spared.
+    #[test]
+    fn the_default_avoid_hurting_responsibility_is_fifty() {
+        use crate::common::*;
+        use crate::functions::set_actor_value_current;
+        use crate::game::{Game, GameConfig};
+        use crate::GameData;
+        use fnv_esm::{LoadOrder, Plugin, Schema};
+        use fnv_script::FunctionTable;
+        use fnv_sim::{FormId, FormStore, RefTable, SimConfig, World};
+
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schemas");
+        let schema = Schema::load_dir(root.join("fnv")).unwrap();
+        let path = root.join("script/functions.json");
+        let catalog: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let table = FunctionTable::load(&path).unwrap();
+
+        // No GMST record in the load order: the engine's default (50) applies.
+        let plugins = vec![Plugin::parse(&tes4(), "Test.esm".into()).unwrap()];
+        let lo = LoadOrder::new(&plugins).unwrap();
+        let forms = FormStore::build(&lo, &schema);
+        let refs = RefTable::build(&lo, &schema);
+        let data = GameData::build(&lo, &schema, table.clone(), &catalog, &refs);
+        let mut g = Game::new(&data, World::new(&forms, &refs, SimConfig::default()), GameConfig { strict: true, ..GameConfig::default() });
+
+        let p = FormId::PLAYER_REF;
+        let cs = CombatStyleDef::default();
+        // The constant is the engine's observed default, 50 (not the old 30) [#7389].
+        assert_eq!(AVOID_HURTING_RESPONSIBILITY, 50.0);
+        // An actor at the default Responsibility (50) holds its fire around bystanders.
+        set_actor_value_current(&mut g, p, crate::actor_values::RESPONSIBILITY, 50.0).unwrap();
+        assert!(g.spares_spectators(p, &cs), "Responsibility 50 holds its fire under the default 50");
+        // One below it (40) fires freely — the bug was 30, under which 40 would have spared.
+        set_actor_value_current(&mut g, p, crate::actor_values::RESPONSIBILITY, 40.0).unwrap();
+        assert!(!g.spares_spectators(p, &cs), "Responsibility 40 fires freely under the default 50");
+
+        // An explicit GMST record still wins: with the setting at 30, Responsibility 40
+        // spares again (40 >= 30); a runtime change still applies over the record.
+        // The setting's Editor ID starts with `i`, so its GMST DATA is an integer (#7389:
+        // the engine reads iAvoidHurtingNonTargetsResponsibility as 50, an integer).
+        let gmst_rec = record(b"GMST", 0, 0x801, &[sub(b"EDID", z("iAvoidHurtingNonTargetsResponsibility")), sub(b"DATA", 30i32.to_le_bytes().to_vec())]);
+        let with_record = [tes4(), top(b"GMST", &gmst_rec)].concat();
+        let plugins2 = vec![Plugin::parse(&with_record, "Test.esm".into()).unwrap()];
+        let lo2 = LoadOrder::new(&plugins2).unwrap();
+        let forms2 = FormStore::build(&lo2, &schema);
+        let refs2 = RefTable::build(&lo2, &schema);
+        let data2 = GameData::build(&lo2, &schema, table, &catalog, &refs2);
+        let mut g2 = Game::new(&data2, World::new(&forms2, &refs2, SimConfig::default()), GameConfig { strict: true, ..GameConfig::default() });
+        set_actor_value_current(&mut g2, p, crate::actor_values::RESPONSIBILITY, 40.0).unwrap();
+        assert!(g2.spares_spectators(p, &cs), "the GMST record (30) still applies over the default");
+        g2.world.change_setting("iAvoidHurtingNonTargetsResponsibility", fnv_sim::settings::Setting::Int(60)).unwrap();
+        set_actor_value_current(&mut g2, p, crate::actor_values::RESPONSIBILITY, 50.0).unwrap();
+        assert!(!g2.spares_spectators(p, &cs), "a runtime change (60) still wins over the record");
+    }
+
     #[test]
     fn the_melee_block_chance_and_its_terms() {
         // FalloutNV.esm's DefaultCombatstyle [observed: fnvtool esm decode].
@@ -394,6 +521,16 @@ mod tests {
         assert_eq!(power_attack_chance(&all, Opponent { recoiling: true, ..calm }, 0.0), 100.0);
         // The attack chance's own unconscious bonus.
         assert_eq!(melee_attack_chance(&cs, 0.0, false, Opponent { unconscious: true, ..calm }), 5.0);
+        // A chance of 0 stays 0 with a non-zero fatigue modifier and bonuses (#7371): rested,
+        // tired, recoiling or unconscious. Made-up values.
+        let zero = CombatStyleDef { power_attack_chance: 0.0, power_attack_fatigue_mod: (7.0, -12.0), recoil_stagger_power_bonus: 9.0, unconscious_power_bonus: 11.0, ..Default::default() };
+        for fatigue in [0.0, 0.5, 1.0] {
+            for opp in [calm, Opponent { recoiling: true, ..calm }, Opponent { unconscious: true, ..calm }] {
+                assert_eq!(power_attack_chance(&zero, opp, fatigue), 0.0, "fatigue {fatigue} {opp:?}");
+            }
+        }
+        // The same style at 1 % takes them all.
+        assert_eq!(power_attack_chance(&CombatStyleDef { power_attack_chance: 1.0, ..zero.clone() }, Opponent { recoiling: true, ..calm }, 0.0), 17.0);
     }
 
     #[test]
@@ -440,6 +577,25 @@ mod tests {
             combat_radius: 10000.0,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn an_actor_nothing_slows_dodges_at_its_styles_chance() {
+        // #8449: the masters' styles keep an Encumbered Speed Modifier of −110 + 1 × the
+        // speed, and the speed of an actor nothing slows counts as the documented usual
+        // 110. A style of Dodge % 25 (the Ghost People's ranged style) then dodges; with
+        // a walking speed of 72 units a second for it, it never did.
+        let ranged = CombatStyleDef { dodge_chance: 25.0, dodge_fatigue_mod: (0.0, -20.0), encumbered_speed_mod: (-110.0, 1.0), dodge_mult: (1.0, 0.75), ..Default::default() };
+        let melee = CombatStyleDef { dodge_chance: 75.0, ..ranged.clone() };
+        assert_eq!(encumbered_speed(1.0), USUAL_ENCUMBERED_SPEED);
+        assert_eq!(dodge_chance(&ranged, 0.0, 72.1, true), 0.0, "as it was");
+        assert!((dodge_chance(&ranged, 0.0, encumbered_speed(1.0), true) - 25.0).abs() < 1e-3);
+        assert!((dodge_chance(&ranged, 0.0, encumbered_speed(1.0), false) - 18.75).abs() < 1e-3);
+        assert!((dodge_chance(&melee, 0.0, encumbered_speed(1.0), true) - 75.0).abs() < 1e-3);
+        assert!((dodge_chance(&melee, 0.0, encumbered_speed(1.0), false) - 56.25).abs() < 1e-3);
+        // What slows it still tells: crippled legs or a two-handed weapon's share.
+        assert!((dodge_chance(&melee, 0.0, encumbered_speed(0.9), true) - 64.0).abs() < 1e-3);
+        assert_eq!(encumbered_speed(3.0), USUAL_ENCUMBERED_SPEED);
     }
 
     #[test]

@@ -309,7 +309,7 @@ fn create_descriptor_pool(
         capacity = (u32::MAX / count.max(1)).min(capacity);
     }
 
-    let pool_sizes = counts
+    let mut pool_sizes = counts
         .into_iter()
         .filter(|&(_, count)| count != 0)
         .map(|(ty, count)| vk::DescriptorPoolSize {
@@ -317,6 +317,20 @@ fn create_descriptor_pool(
             descriptor_count: count * capacity,
         })
         .collect::<ArrayVec<_, NR_OF_DESCRIPTOR_TYPES>>();
+
+    // NVForever (2026-11-28, LootJunkieAzza/NVForever#4951): a layout with no
+    // descriptors (wgpu-core's internal empty bind group layout, made in
+    // `Device::new`) gave a pool with `poolSizeCount = 0`, and the Intel HD 630
+    // Vulkan driver (27.20.100.9664) faulted inside `vkCreateDescriptorPool` on it.
+    // Before Vulkan 1.3.215 `poolSizeCount` had to be non-zero. One sampler slot is
+    // always valid and never used by such a layout's sets. Upstream's fix, the same
+    // change: gfx-rs/wgpu#10124 (trunk), backport to 30.x gfx-rs/wgpu#10985 (open).
+    if pool_sizes.is_empty() {
+        pool_sizes.push(vk::DescriptorPoolSize {
+            ty: Dt::SAMPLER,
+            descriptor_count: 1,
+        });
+    }
 
     let mut flags = vk::DescriptorPoolCreateFlags::FREE_DESCRIPTOR_SET;
     if key.update_after_bind {

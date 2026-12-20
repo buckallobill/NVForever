@@ -157,9 +157,10 @@ pub trait RecordDiagnostics: Send + Sync {
         E: WriteTimestamp,
         N: Into<Cow<'static, str>>,
     {
-        self.begin_time_span(encoder, name.into());
+        let id = self.begin_time_span_id(encoder, name.into());
         TimeSpanGuard {
             recorder: self,
+            id,
             marker: PhantomData,
         }
     }
@@ -174,10 +175,11 @@ pub trait RecordDiagnostics: Send + Sync {
         N: Into<Cow<'static, str>>,
     {
         let name = name.into();
-        self.begin_pass_span(pass, name.clone());
+        let id = self.begin_pass_span_id(pass, name.clone());
         PassSpanGuard {
             recorder: self,
             name,
+            id,
             marker: PhantomData,
         }
     }
@@ -203,10 +205,32 @@ pub trait RecordDiagnostics: Send + Sync {
     fn end_time_span<E: WriteTimestamp>(&self, encoder: &mut E);
 
     #[doc(hidden)]
+    fn begin_time_span_id<E: WriteTimestamp>(&self, encoder: &mut E, name: Cow<'static, str>) -> u64 {
+        self.begin_time_span(encoder, name);
+        0
+    }
+
+    #[doc(hidden)]
+    fn end_time_span_id<E: WriteTimestamp>(&self, encoder: &mut E, _id: u64) {
+        self.end_time_span(encoder);
+    }
+
+    #[doc(hidden)]
     fn begin_pass_span<P: Pass>(&self, pass: &mut P, name: Cow<'static, str>);
 
     #[doc(hidden)]
     fn end_pass_span<P: Pass>(&self, pass: &mut P);
+
+    #[doc(hidden)]
+    fn begin_pass_span_id<P: Pass>(&self, pass: &mut P, name: Cow<'static, str>) -> u64 {
+        self.begin_pass_span(pass, name);
+        0
+    }
+
+    #[doc(hidden)]
+    fn end_pass_span_id<P: Pass>(&self, pass: &mut P, _id: u64) {
+        self.end_pass_span(pass);
+    }
 }
 
 /// Guard returned by [`RecordDiagnostics::time_span`].
@@ -214,13 +238,14 @@ pub trait RecordDiagnostics: Send + Sync {
 /// Will panic on drop unless [`TimeSpanGuard::end`] is called.
 pub struct TimeSpanGuard<'a, R: ?Sized, E> {
     recorder: &'a R,
+    id: u64,
     marker: PhantomData<E>,
 }
 
 impl<R: RecordDiagnostics + ?Sized, E: WriteTimestamp> TimeSpanGuard<'_, R, E> {
     /// End the span.
     pub fn end(self, encoder: &mut E) {
-        self.recorder.end_time_span(encoder);
+        self.recorder.end_time_span_id(encoder, self.id);
         core::mem::forget(self);
     }
 }
@@ -237,13 +262,14 @@ impl<R: ?Sized, E> Drop for TimeSpanGuard<'_, R, E> {
 pub struct PassSpanGuard<'a, R: ?Sized, P> {
     recorder: &'a R,
     name: Cow<'static, str>,
+    id: u64,
     marker: PhantomData<P>,
 }
 
 impl<R: RecordDiagnostics + ?Sized, P: Pass> PassSpanGuard<'_, R, P> {
     /// End the span. You have to provide the same pass which was used to begin the span.
     pub fn end(self, pass: &mut P) {
-        self.recorder.end_pass_span(pass);
+        self.recorder.end_pass_span_id(pass, self.id);
         core::mem::forget(self);
     }
 }
@@ -285,6 +311,20 @@ impl<T: RecordDiagnostics> RecordDiagnostics for Option<Arc<T>> {
         }
     }
 
+    fn begin_time_span_id<E: WriteTimestamp>(&self, encoder: &mut E, name: Cow<'static, str>) -> u64 {
+        if let Some(recorder) = &self {
+            recorder.begin_time_span_id(encoder, name)
+        } else {
+            0
+        }
+    }
+
+    fn end_time_span_id<E: WriteTimestamp>(&self, encoder: &mut E, id: u64) {
+        if let Some(recorder) = &self {
+            recorder.end_time_span_id(encoder, id);
+        }
+    }
+
     fn begin_pass_span<P: Pass>(&self, pass: &mut P, name: Cow<'static, str>) {
         if let Some(recorder) = &self {
             recorder.begin_pass_span(pass, name);
@@ -294,6 +334,20 @@ impl<T: RecordDiagnostics> RecordDiagnostics for Option<Arc<T>> {
     fn end_pass_span<P: Pass>(&self, pass: &mut P) {
         if let Some(recorder) = &self {
             recorder.end_pass_span(pass);
+        }
+    }
+
+    fn begin_pass_span_id<P: Pass>(&self, pass: &mut P, name: Cow<'static, str>) -> u64 {
+        if let Some(recorder) = &self {
+            recorder.begin_pass_span_id(pass, name)
+        } else {
+            0
+        }
+    }
+
+    fn end_pass_span_id<P: Pass>(&self, pass: &mut P, id: u64) {
+        if let Some(recorder) = &self {
+            recorder.end_pass_span_id(pass, id);
         }
     }
 }
@@ -329,6 +383,20 @@ impl<'a, T: RecordDiagnostics> RecordDiagnostics for Option<&'a T> {
         }
     }
 
+    fn begin_time_span_id<E: WriteTimestamp>(&self, encoder: &mut E, name: Cow<'static, str>) -> u64 {
+        if let Some(recorder) = self {
+            recorder.begin_time_span_id(encoder, name)
+        } else {
+            0
+        }
+    }
+
+    fn end_time_span_id<E: WriteTimestamp>(&self, encoder: &mut E, id: u64) {
+        if let Some(recorder) = self {
+            recorder.end_time_span_id(encoder, id);
+        }
+    }
+
     fn begin_pass_span<P: Pass>(&self, pass: &mut P, name: Cow<'static, str>) {
         if let Some(recorder) = self {
             recorder.begin_pass_span(pass, name);
@@ -338,6 +406,20 @@ impl<'a, T: RecordDiagnostics> RecordDiagnostics for Option<&'a T> {
     fn end_pass_span<P: Pass>(&self, pass: &mut P) {
         if let Some(recorder) = self {
             recorder.end_pass_span(pass);
+        }
+    }
+
+    fn begin_pass_span_id<P: Pass>(&self, pass: &mut P, name: Cow<'static, str>) -> u64 {
+        if let Some(recorder) = self {
+            recorder.begin_pass_span_id(pass, name)
+        } else {
+            0
+        }
+    }
+
+    fn end_pass_span_id<P: Pass>(&self, pass: &mut P, id: u64) {
+        if let Some(recorder) = self {
+            recorder.end_pass_span_id(pass, id);
         }
     }
 }

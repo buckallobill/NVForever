@@ -1,0 +1,10 @@
+id = "cape"
+name = "Cape Physics"
+version = "0.1.0"
+api = "0.1"
+component = "mod.wasm"
+authors = ["NVForever contributors"]
+license = "MIT OR Apache-2.0"
+description = "Simulates a cape with a visual-only Verlet bone chain."
+permissions = ["visual.bones", "visual.nif-data", "visual.world"]
+function-prefix = "Cape_"

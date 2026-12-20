@@ -5,9 +5,15 @@
 
 use crate::common;
 
+#[path = "aid/threshold_reeval.rs"]
+mod threshold_reeval;
+
+#[path = "aid/healing_probe.rs"]
+mod healing_probe;
+
 use common::*;
 use fnv_esm::{LoadOrder, Plugin, Schema};
-use fnv_game::functions::{actor_value, add_actor_value_damage, set_actor_value_current, Ctx};
+use fnv_game::functions::{actor_value, actor_value_parts, actor_value_temporary, add_actor_value_damage, set_actor_value_current, Ctx};
 use fnv_game::game::{Game, GameConfig};
 use fnv_game::trace::EventKind;
 use fnv_game::GameData;
@@ -53,7 +59,32 @@ const POISON: u32 = 0x86D;
 const WITHDRAWAL_HELD: u32 = 0x873;
 const NAMED_FX: u32 = 0x85B;
 const SCRIPT_FX: u32 = 0x85C;
+const LIMB_COND_FX: u32 = 0x85D;
 const PSYCHO: u32 = 0x86E;
+const REGEN: u32 = 0x85F;
+const DAMAGE_HEALTH: u32 = 0x85E;
+const RADS200: u32 = 0x879;
+const RADS400: u32 = 0x875;
+const REGEN_CAST: u32 = 0x876;
+const HEAL_ABILITY: u32 = 0x877;
+const HURT_ABILITY: u32 = 0x878;
+const RAD1: u32 = 0x881;
+const RAD2: u32 = 0x882;
+const RAD_CHILD: u32 = 0x893;
+const DRBAG: u32 = 0x86F;
+const HYDRA: u32 = 0x874;
+const TEST_HEALTH_MOD: u32 = 0x894;
+const TEST_HEALTH_BUFF: u32 = 0x895;
+const OTHER_HEALTH_BUFF: u32 = 0x896;
+const HEALTH_ABILITY: u32 = 0x897;
+const TEST_END_MOD: u32 = 0x898;
+const DUAL_BUFF: u32 = 0x899;
+const SMALL_BUFF: u32 = 0x89A;
+const LOW_HP_NPC: u32 = 0x89B;
+const HIGH_HP_NPC: u32 = 0x89C;
+const STIM_ETYP11: u32 = 0x87A;
+const FOOD_ETYP_NONE: u32 = 0x87B;
+const DIRTY_WATER: u32 = 0x87C;
 
 const P: FormId = FormId::PLAYER_REF;
 const STRENGTH: u16 = 5;
@@ -123,12 +154,16 @@ fn effect_if(base: u32, magnitude: u32, duration: u32, av: i32, conds: Vec<fnv_e
     e
 }
 
-/// ALCH with ETYP, DATA, ENIT (value, flags, withdrawal, addiction chance, sound) and effects.
-fn alch(fid: u32, edid: &str, flags: u8, withdrawal: u32, chance: f32, effects: Vec<Vec<fnv_esm::raw::Subrecord>>) -> Vec<u8> {
+fn alch_etyp(fid: u32, edid: &str, etyp: i32, flags: u8, withdrawal: u32, chance: f32, effects: Vec<Vec<fnv_esm::raw::Subrecord>>) -> Vec<u8> {
     let enit = [u32s(&[1]), vec![flags, 0, 0, 0], u32s(&[withdrawal]), f32b(chance), u32s(&[0])].concat();
-    let mut subs = vec![sub(b"EDID", z(edid)), sub(b"ETYP", 10i32.to_le_bytes().to_vec()), sub(b"DATA", f32b(0.0)), sub(b"ENIT", enit)];
+    let mut subs = vec![sub(b"EDID", z(edid)), sub(b"ETYP", etyp.to_le_bytes().to_vec()), sub(b"DATA", f32b(0.0)), sub(b"ENIT", enit)];
     subs.extend(effects.into_iter().flatten());
     record(b"ALCH", 0, fid, &subs)
+}
+
+/// ALCH with ETYP 10 (Chems), DATA, ENIT (value, flags, withdrawal, addiction chance, sound) and effects.
+fn alch(fid: u32, edid: &str, flags: u8, withdrawal: u32, chance: f32, effects: Vec<Vec<fnv_esm::raw::Subrecord>>) -> Vec<u8> {
+    alch_etyp(fid, edid, 10, flags, withdrawal, chance, effects)
 }
 
 /// SPEL with SPIT (type, cost, level, flags) and effects.
@@ -166,6 +201,8 @@ fn plugin_bytes() -> Vec<u8> {
     // Addiction, 34 Value And Parts.
     let mgefs = [
         mgef(MOD_STR, "IncStrength", 2, 0, 5),
+        mgef(TEST_HEALTH_MOD, "TestHealthModifier", 2, 0, 16),
+        mgef(TEST_END_MOD, "TestEndModifier", 2, 0, 7),
         mgef(RESTORE_HEALTH, "RestoreHealth", 0, 0, 16),
         mgef(PARTS, "RestoreHealthParts", 0, 34, 16),
         mgef(RESTORE_RADS, "RestoreRads", 0, 0, 54),
@@ -181,9 +218,18 @@ fn plugin_bytes() -> Vec<u8> {
         // Psycho's "Damage +25%", and one not, as a Nuka-Cola's cap.
         mgef(NAMED_FX, "PsychoMagicEffect", 1 << 13, 1, -1),
         mgef(SCRIPT_FX, "PlainScriptEffect", 0, 1, -1),
+        // Self and No Duration, as the masters' Regeneration.
+        mgef(REGEN, "Regen", 0x10 | 0x80, 0, 16),
+        mgef(DAMAGE_HEALTH, "DamageHealth", 1 | 4, 0, 16),
+        // Limb Condition (archetype 35): NVRestoreLimbs for Doctor's Bag (instant) and Hydra (over time).
+        mgef(LIMB_COND_FX, "RestoreLimbs", 0, 35, -1),
     ]
     .concat();
     let alchs = [
+        alch(TEST_HEALTH_BUFF, "TestHealthBuff", 0, 0, 0.0, vec![effect(TEST_HEALTH_MOD, 60, 4, 16)]),
+        alch(DUAL_BUFF, "DualBuff", 0, 0, 0.0, vec![effect(TEST_END_MOD, 3, 9, 7), effect(TEST_HEALTH_MOD, 60, 9, 16)]),
+        alch(SMALL_BUFF, "SmallBuff", 0, 0, 0.0, vec![effect(TEST_HEALTH_MOD, 25, 8, 16)]),
+        alch(OTHER_HEALTH_BUFF, "OtherHealthBuff", 0, 0, 0.0, vec![effect_if(TEST_HEALTH_MOD, 17, 7, 16, vec![is_hardcore(0.0)])]),
         alch(STIM, "Stim", 4, 0, 0.0, vec![effect(PARTS, 30, 0, 16)]),
         alch(STIM_HC, "StimHC", 4, 0, 0.0, vec![effect(RESTORE_HEALTH, 5, 6, 16)]),
         alch(BUFF, "Buff", 0, WITHDRAWAL, 0.1, vec![effect(MOD_STR, 2, 4, 5), effect(UMON, 30, 100, -1)]),
@@ -204,16 +250,45 @@ fn plugin_bytes() -> Vec<u8> {
         alch(CHEM_HELD, "ChemHeld", 0, WITHDRAWAL_HELD, 0.0, vec![effect(MOD_STR, 2, 4, 5)]),
         alch(POISON, "TestVenom", 0, 0, 0.0, vec![effect(POISON_FX, 5, 0, 16)]),
         alch(PSYCHO, "Psycho", 0, 0, 0.0, vec![effect(NAMED_FX, 0, 240, -1), effect(SCRIPT_FX, 0, 240, -1), effect(MOD_STR, 1, 240, 5)]),
+        alch(DRBAG, "DrBag", 4, 0, 0.0, vec![effect(LIMB_COND_FX, 36, 0, -1)]),
+        alch(HYDRA, "Hydra", 0, 0, 0.0, vec![effect(LIMB_COND_FX, 10, 6, -1)]),
+        // Authentic FalloutNV.esm Stimpak equip type (`ETYP 11` = EQUIP_STIMPAK).
+        alch_etyp(
+            STIM_ETYP11,
+            "StimEtyp11",
+            11,
+            4,
+            0,
+            0.0,
+            vec![
+                effect_if(PARTS, 30, 0, 16, vec![is_hardcore(0.0)]),
+                effect_if(RESTORE_HEALTH, 5, 6, 16, vec![is_hardcore(1.0)]),
+            ],
+        ),
+        // Non-chem food/drink (`ETYP -1`, FoodItem flag) HoT negative control.
+        alch_etyp(FOOD_ETYP_NONE, "FoodEtypNone", -1, 2, 0, 0.0, vec![effect(RESTORE_HEALTH, 5, 6, 16)]),
+        // A drink as the masters' Dirty Water's shape: Health a second and rads (#9002's probe).
+        alch(DIRTY_WATER, "TestDirtyWater", 2, 0, 0.0, vec![effect(RESTORE_HEALTH, 1, 5, 16), effect(DAMAGE_RADS, 5, 0, 54)]),
     ]
     .concat();
     let spels = [
         spel(WITHDRAWAL, "BuffWithdrawal", 10, vec![effect(REDUCE_STR, 1, 0, 5)]),
         spel(ABILITY, "StrongAbility", 4, vec![effect(MOD_STR, 1, 0, 5)]),
+        spel(HEALTH_ABILITY, "HealthAbility", 4, vec![effect(TEST_HEALTH_MOD, 12, 0, 16)]),
         spel(THIRST1, "Dehydration200", 1, vec![effect(REDUCE_STR, 1, 0, 5)]),
+        // Stages of radiation sickness that regenerate Health with the perk (Disease).
+        spel(RADS200, "Radiation200", 1, vec![effect(REDUCE_STR, 1, 0, 5), effect_if(REGEN, 2, 0, 16, vec![has_perk(RAD_CHILD, 1.0)])]),
+        spel(RADS400, "Radiation400", 1, vec![effect(REDUCE_STR, 2, 0, 5), effect_if(REGEN, 4, 0, 16, vec![has_perk(RAD_CHILD, 1.0)])]),
+        // The same base effect cast once, and abilities that are no regeneration.
+        spel(REGEN_CAST, "RegenCast", 0, vec![effect(REGEN, 5, 0, 16)]),
+        spel(HEAL_ABILITY, "HealAbility", 4, vec![effect(RESTORE_HEALTH, 10, 0, 16)]),
+        spel(HURT_ABILITY, "HurtAbility", 4, vec![effect(DAMAGE_HEALTH, 10, 0, 16)]),
         spel(WITHDRAWAL_HELD, "HeldWithdrawal", 10, vec![effect_if(REDUCE_STR, 1, 0, 5, vec![lucky()]), effect_if(REDUCE_END, 1, 0, 7, vec![lucky()])]),
     ]
     .concat();
     let stages = record(b"DEHY", 0, WATER1, &[sub(b"EDID", z("Water1")), sub(b"DATA", u32s(&[200, THIRST1]))]);
+    let rads =
+        [(RAD1, "Rad1", 200, RADS200), (RAD2, "Rad2", 400, RADS400)].map(|(id, edid, at, spell)| record(b"RADS", 0, id, &[sub(b"EDID", z(edid)), sub(b"DATA", u32s(&[at, spell]))])).concat();
     let settings = [
         gmst(0x8A0, "fHCStarvationRate", 25.0),
         gmst(0x8A1, "fHCSleepDeprivationRate", 50.0),
@@ -221,15 +296,18 @@ fn plugin_bytes() -> Vec<u8> {
         gmst(0x8A3, "fAVDCarryWeightMult", 10.0),
     ]
     .concat();
-    let perks = [perk(CHEMIST, "Chemist", 25, 3, 2.0), perk(RESISTANT, "ChemResistant", 23, 3, 0.5), perk(LEAD_BELLY, "LeadBelly", 44, 3, 0.5)].concat();
-    let player = record(b"NPC_", 0, 0x7, &[sub(b"EDID", z("Player")), sub(b"DATA", [100i32.to_le_bytes().to_vec(), vec![5; 7]].concat())]);
+    let perks = [perk(CHEMIST, "Chemist", 25, 3, 2.0), perk(RESISTANT, "ChemResistant", 23, 3, 0.5), perk(LEAD_BELLY, "LeadBelly", 44, 3, 0.5), perk(RAD_CHILD, "RadChild", 24, 3, 1.0)].concat();
+    let actors = [(0x7, "Player", 100i32), (LOW_HP_NPC, "TestLow", 5), (HIGH_HP_NPC, "TestHigh", 45)]
+        .map(|(id, name, hp)| record(b"NPC_", 0, id, &[sub(b"EDID", z(name)), sub(b"DATA", [hp.to_le_bytes().to_vec(), vec![5; 7]].concat())]))
+        .concat();
     let cell = record(b"CELL", 0, CELL, &[sub(b"EDID", z("TestCell"))]);
     [
         tes4(),
         top(b"GMST", &settings),
-        top(b"NPC_", &player),
+        top(b"NPC_", &actors),
         top(b"PERK", &perks),
         top(b"DEHY", &stages),
+        top(b"RADS", &rads),
         top(b"MGEF", &mgefs),
         top(b"SPEL", &spels),
         top(b"ALCH", &alchs),
@@ -277,7 +355,11 @@ fn near(a: f64, b: f64) -> bool {
 }
 
 fn call(g: &mut Game, op: u16, args: &[ArgValue]) -> f64 {
-    let ctx = Ctx { unit: "test".into(), opcode: op, on: Some(P), self_ref: None, action_ref: None, quest: None, inst: None, in_condition: false };
+    call_on(g, P, op, args)
+}
+
+fn call_on(g: &mut Game, actor: FormId, op: u16, args: &[ArgValue]) -> f64 {
+    let ctx = Ctx { unit: "test".into(), opcode: op, on: Some(actor), self_ref: None, action_ref: None, quest: None, inst: None, in_condition: false };
     let before = g.events.len();
     let v = g.call_function(&ctx, args);
     for e in &g.events[before..] {
@@ -343,6 +425,39 @@ fn a_stimpak_on_a_limb_gives_it_the_whole_amount() {
     assert!(near(av(&mut g, PERCEPTION_CONDITION + 1), 50.0));
 }
 
+/// A Doctor's Bag aimed at one limb in Hardcore heals only that limb to full; un-aimed it
+/// restores every limb by `36 * potency`, and a duration Limb Condition item (Hydra) still
+/// restores all limbs over time (#3431).
+#[test]
+fn a_doctors_bag_aimed_at_a_limb_heals_only_that_limb() {
+    let f = fixture();
+    let mut g = game(&f);
+    let head = PERCEPTION_CONDITION;
+    let left_arm = PERCEPTION_CONDITION + 2;
+    let left_leg = PERCEPTION_CONDITION + 4;
+    // Aimed at left arm: only left arm heals to 100; head and left leg stay crippled.
+    for limb in [head, left_arm, left_leg] {
+        add_actor_value_damage(&mut g, P, limb, 100.0);
+    }
+    g.ingest_on(P, FormId(DRBAG), Some(left_arm));
+    assert!(near(av(&mut g, head), 0.0), "head must stay untouched when left arm is targeted");
+    assert!(near(av(&mut g, left_arm), 100.0), "targeted left arm heals to full");
+    assert!(near(av(&mut g, left_leg), 0.0), "left leg must stay untouched");
+    // Aimed at head: only head heals to 100; left leg stays at 0.
+    g.ingest_on(P, FormId(DRBAG), Some(head));
+    assert!(near(av(&mut g, head), 100.0));
+    assert!(near(av(&mut g, left_leg), 0.0));
+    // Un-aimed (body): restores every damaged limb by floor(36 * 1.3) = 46 at Medicine 15.
+    add_actor_value_damage(&mut g, P, head, 100.0);
+    g.ingest_on(P, FormId(DRBAG), None);
+    assert!(near(av(&mut g, head), 46.0));
+    assert!(near(av(&mut g, left_leg), 46.0));
+    // Duration Limb Condition (Hydra): restores all limbs over time even if a limb was passed.
+    g.ingest_on(P, FormId(HYDRA), Some(head));
+    g.frames(120);
+    assert!(av(&mut g, head) > 65.0 && av(&mut g, left_leg) > 65.0);
+}
+
 /// Without Recover and with a duration the magnitude is restored every second while
 /// the effect lasts, and no more after it.
 #[test]
@@ -388,6 +503,169 @@ fn a_chem_raises_a_value_while_it_lasts() {
     assert_eq!(av(&mut g, STRENGTH), 5.0);
     // The usage monitor lasts on.
     assert_eq!(call(&mut g, 0x122B, &[form(BUFF)]), 30.0);
+}
+
+// #4345: the player dispels gave 1 HP. The same result at expiry is a hypothesis.
+fn health_modifier_removal_at_low_health(dispel: bool) {
+    let f = fixture();
+    let mut g = game(&f);
+    let item = FormId(TEST_HEALTH_BUFF);
+    let id = g.ingest(P, item).effects[0];
+    assert_eq!(av(&mut g, HEALTH), 160.0);
+    add_actor_value_damage(&mut g, P, HEALTH, 140.0);
+    assert_eq!(av(&mut g, HEALTH), 20.0);
+    assert!(!g.is_dead(P));
+    // A handler can ask to dispel the same effect before finish_effect drops it.
+    g.run_query(r#"Begin Function {}
+SetOnActorValueChangeEventHandler 1 (Begin Function {int code, float oldValue, float newValue}
+PrintC "%g to %g (current %g)" oldValue newValue (PlayerRef.GetAV Health)
+PlayerRef.Dispel TestHealthBuff
+End) 1 16
+End"#, Default::default()).unwrap();
+    if dispel {
+        assert_eq!(g.dispel(P, None, |e| e.source == item), 1);
+    } else {
+        g.advance_effects(5.0);
+    }
+    assert_eq!(av(&mut g, HEALTH), 1.0);
+    assert!(!g.is_dead(P));
+    assert_eq!(actor_value_parts(&mut g, P, HEALTH).unwrap(), [100.0, 0.0, 99.0]);
+    assert!(!g.extra[&P].av_temporary.contains_key(&HEALTH));
+    assert_eq!(g.dispel(P, None, |e| e.source == item), 0);
+    assert_eq!(g.console_out, ["20 to 1 (current 1)"]);
+    assert_eq!(g.events.iter().filter(|e| matches!(e.kind, EventKind::EffectFinished { id: i, .. } if i == id)).count(), 1);
+}
+
+#[test]
+fn health_modifier_dispel_at_low_health() {
+    health_modifier_removal_at_low_health(true);
+}
+
+#[test]
+fn health_modifier_expiry_at_low_health() {
+    health_modifier_removal_at_low_health(false);
+}
+
+// #4345, aid-items.md §3. Match the observed pools at removal, not the NPC records
+// or the earlier healing ticks. The synthetic NPCs derive 20 HP from Endurance.
+#[test]
+fn health_modifier_npc_dispel_matches_getavinfo_pools() {
+    let f = fixture();
+    for (actor, set, item, base, bonus, damage, remaining) in [
+        (LOW_HP_NPC, None, DUAL_BUFF, 25.0, 60.0, 65.0, 24.0), // B1 and natural arm
+        (HIGH_HP_NPC, None, DUAL_BUFF, 65.0, 60.0, 105.0, 64.0), // B2
+        (LOW_HP_NPC, Some(25.0), DUAL_BUFF, 25.0, 60.0, 65.0, 24.0),
+        (LOW_HP_NPC, None, SMALL_BUFF, 25.0, 25.0, 30.0, 24.0), // C1
+        (LOW_HP_NPC, Some(100.0), SMALL_BUFF, 100.0, 25.0, 105.0, 99.0), // C2
+    ] {
+        let mut g = game(&f);
+        let npc = g.world.place(FormId(actor), Some(FormId(CELL)), [0.0; 3], [0.0; 3], 1).unwrap();
+        if let Some(hp) = set {
+            call_on(&mut g, npc, 0x100F, &[ArgValue::Enum(HEALTH), ArgValue::Value(Value::Num(hp))]);
+        }
+        assert_eq!(actor_value(&mut g, npc, HEALTH).unwrap(), base);
+        g.ingest(npc, FormId(item));
+        assert_eq!(actor_value(&mut g, npc, HEALTH).unwrap(), base + bonus);
+        call_on(&mut g, npc, 0x1181, &[ArgValue::Enum(HEALTH), ArgValue::Value(Value::Num(damage))]);
+        assert_eq!(actor_value(&mut g, npc, HEALTH).unwrap(), 20.0);
+        assert_eq!(actor_value_parts(&mut g, npc, HEALTH).unwrap(), [base, 0.0, damage]);
+        assert_eq!(actor_value_temporary(&g, npc, HEALTH), bonus);
+        assert_eq!(actor_value_temporary(&g, npc, ENDURANCE), if item == DUAL_BUFF { 3.0 } else { 0.0 });
+        call_on(&mut g, npc, 0x1142, &[form(item)]);
+        for elapsed in [0.0, 5.0] {
+            if elapsed > 0.0 {
+                g.advance_effects(elapsed);
+            }
+            assert_eq!(g.extra[&npc].actor_values.get(&HEALTH).copied(), set);
+            assert_eq!(actor_value(&mut g, npc, HEALTH).unwrap(), 1.0);
+            assert_eq!(actor_value_parts(&mut g, npc, HEALTH).unwrap(), [base, 0.0, remaining]);
+            assert_eq!(actor_value_temporary(&g, npc, HEALTH), 0.0);
+            assert_eq!(actor_value_temporary(&g, npc, ENDURANCE), 0.0);
+            assert!(!g.is_dead(npc));
+        }
+    }
+}
+
+#[test]
+fn health_modifier_release_accounts_for_other_bonuses_and_removes_each_in_full() {
+    let f = fixture();
+    let mut g = game(&f);
+    g.ingest(P, FormId(TEST_HEALTH_BUFF));
+    g.ingest(P, FormId(OTHER_HEALTH_BUFF));
+    add_actor_value_damage(&mut g, P, HEALTH, 117.0);
+    assert_eq!(av(&mut g, HEALTH), 60.0); // First release would land exactly on zero.
+    g.advance_effects(4.0);
+    assert_eq!(av(&mut g, HEALTH), 1.0);
+    assert_eq!(actor_value_temporary(&g, P, HEALTH), 17.0);
+    assert_eq!(g.extra[&P].av_damage[&HEALTH], 116.0);
+    g.advance_effects(3.0);
+    assert_eq!(av(&mut g, HEALTH), 1.0);
+    assert_eq!(actor_value_temporary(&g, P, HEALTH), 0.0);
+    assert_eq!(g.extra[&P].av_damage[&HEALTH], 99.0);
+    g.ingest(P, FormId(STIM));
+    assert_eq!(av(&mut g, HEALTH), 40.0);
+}
+
+#[test]
+fn health_modifier_held_by_a_condition_releases_only_once() {
+    let f = fixture();
+    let mut g = game(&f);
+    let id = g.ingest(P, FormId(OTHER_HEALTH_BUFF)).effects[0];
+    add_actor_value_damage(&mut g, P, HEALTH, 110.0);
+    g.set_hardcore(true);
+    g.advance_effects(1.0);
+    let effect = g.effects.iter().find(|e| e.id == id).unwrap();
+    assert!(effect.inactive);
+    assert_eq!(effect.change.unwrap().applied, 0.0);
+    assert_eq!(av(&mut g, HEALTH), 1.0);
+    g.advance_effects(6.0);
+    assert_eq!(av(&mut g, HEALTH), 1.0);
+    assert_eq!(actor_value_temporary(&g, P, HEALTH), 0.0);
+}
+
+#[test]
+fn health_modifier_release_only_protects_a_living_actor_crossing_zero() {
+    let f = fixture();
+    for (before, dead, down) in [(20.0, false, false), (0.0, false, false), (20.0, true, false), (1.0, false, true)] {
+        let mut g = game(&f);
+        let npc = g.world.place(FormId::PLAYER_BASE, Some(FormId(CELL)), [0.0; 3], [0.0; 3], 1).unwrap();
+        set_actor_value_current(&mut g, npc, HEALTH, 100.0).unwrap();
+        g.ingest(npc, FormId(TEST_HEALTH_BUFF));
+        add_actor_value_damage(&mut g, npc, HEALTH, 160.0 - before);
+        g.extra.get_mut(&npc).unwrap().dead = dead;
+        if down {
+            assert!(g.knock_out(npc, fnv_game::unconscious::Cause::Essential, None));
+        }
+        assert_eq!(g.dispel(npc, None, |e| e.source == FormId(TEST_HEALTH_BUFF)), 1);
+        let after = actor_value(&mut g, npc, HEALTH).unwrap();
+        assert_eq!(g.is_dead(npc), dead);
+        assert_eq!(g.knockout(npc).is_some(), down);
+        assert_eq!(actor_value_temporary(&g, npc, HEALTH), 0.0);
+        if before > 0.0 && !dead && !down {
+            // Both NPC reports agree on survival, not a particular final HP.
+            assert!(after > 0.0 && after <= before);
+        } else {
+            assert_eq!(g.extra[&npc].av_damage[&HEALTH], 160.0 - before);
+        }
+    }
+}
+
+#[test]
+fn health_modifier_release_neither_rounds_up_fractions_nor_repairs_other_sources() {
+    let f = fixture();
+    for (before, expected) in [(93.0, 33.0), (60.5, 0.5), (0.5, 0.5)] {
+        let mut g = game(&f);
+        g.ingest(P, FormId(TEST_HEALTH_BUFF));
+        add_actor_value_damage(&mut g, P, HEALTH, 160.0 - before);
+        g.advance_effects(4.0);
+        assert_eq!(av(&mut g, HEALTH), expected);
+    }
+    let mut g = game(&f);
+    g.add_spell(P, FormId(HEALTH_ABILITY));
+    add_actor_value_damage(&mut g, P, HEALTH, 105.0);
+    assert_eq!(av(&mut g, HEALTH), 7.0);
+    g.dispel(P, None, |e| e.source == FormId(HEALTH_ABILITY));
+    assert_eq!(actor_value_parts(&mut g, P, HEALTH).unwrap(), [100.0, 0.0, 105.0]);
 }
 
 /// RadAway lowers rads (Medicine potency), never below 0.
@@ -673,6 +951,32 @@ fn a_sleep_outside_hardcore_restores_health() {
     assert_eq!(av(&mut g, HEALTH), 100.0);
 }
 
+/// #9002 (player report: Health full, torso 88, right arm 96.1, nothing crippled): limbs
+/// that are hurt but not crippled heal as crippled ones do. A Stimpak used at full Health
+/// still gives every limb its share; a wait mends nothing; a sleep outside Hardcore takes
+/// away every limb's damage, though it names no limb healed (none was crippled).
+#[test]
+fn healing_reaches_limbs_hurt_but_not_crippled() {
+    let f = fixture();
+    let mut g = game(&f);
+    let (torso, right_arm) = (PERCEPTION_CONDITION + 1, PERCEPTION_CONDITION + 3);
+    add_actor_value_damage(&mut g, P, torso, 12.0);
+    add_actor_value_damage(&mut g, P, right_arm, 3.9);
+    assert!(near(av(&mut g, HEALTH), 100.0));
+    g.ingest(P, FormId(STIM));
+    let share = 39.0 * fnv_game::aid::PARTS_LIMB_SHARE;
+    assert!(near(av(&mut g, torso), 88.0 + share), "{}", av(&mut g, torso));
+    assert!(near(av(&mut g, right_arm), 100.0), "never past the whole limb");
+    assert!(near(av(&mut g, HEALTH), 100.0));
+    add_actor_value_damage(&mut g, P, right_arm, 3.9);
+    let waited = g.pass_hours(1.0, false);
+    assert!(waited.limbs_healed.is_empty());
+    assert!(near(av(&mut g, torso), 88.0 + share) && near(av(&mut g, right_arm), 96.1));
+    let slept = g.pass_hours(1.0, true);
+    assert!(slept.limbs_healed.is_empty(), "no limb was crippled");
+    assert_eq!((av(&mut g, torso), av(&mut g, right_arm)), (100.0, 100.0));
+}
+
 /// Hardcore Tweaks: sleep heals as its option says, in Hardcore or out of it.
 #[test]
 fn the_hardcore_tweaks_set_sleep_healing_apart_from_the_mode() {
@@ -808,6 +1112,32 @@ fn god_mode_keeps_damaging_effects_off_the_player() {
     g.toggles.god_mode = false;
     g.ingest(P, FormId(NUKA));
     assert!(near(av(&mut g, RAD_LEVEL), 10.0));
+}
+
+/// The card writes a value that grows the way it moves (#6599, player report R-8E5EREHW):
+/// a Damage Rads item adds rads and a Restore Rads item takes them away, a Restore Hunger
+/// item takes hunger away; the rads given carry Modify Radiation Consumed, as the use does.
+#[test]
+fn the_preview_writes_growing_values_the_way_they_move() {
+    let f = fixture();
+    let mut g = game(&f);
+    assert_eq!(g.aid_preview(P, FormId(NUKA)), vec![(RAD_LEVEL, 10.0)]);
+    // A Medicine item at Medicine 15: potency 1.3.
+    assert_eq!(g.aid_preview(P, FormId(RADAWAY)), vec![(RAD_LEVEL, -65.0)]);
+    assert_eq!(g.aid_preview(P, FormId(BREAD)), vec![(HUNGER, -30.0)]);
+    let rads = g.av_short_name(RAD_LEVEL);
+    assert_eq!(g.item_effect_text(P, FormId(NUKA)), format!("{rads} +10"));
+    assert_eq!(g.item_effect_text(P, FormId(RADAWAY)), format!("{rads} -65"));
+    // The record's own list (no preview) has the same signs.
+    assert!(!g.magic_changes(FormId(NUKA))[0].detrimental);
+    assert!(g.magic_changes(FormId(RADAWAY))[0].detrimental);
+    // Half the rads with the perk, and the use gives what the card said.
+    g.player.perks.insert(FormId(LEAD_BELLY), 1);
+    assert_eq!(g.aid_preview(P, FormId(NUKA)), vec![(RAD_LEVEL, 5.0)]);
+    g.ingest(P, FormId(NUKA));
+    assert!(near(av(&mut g, RAD_LEVEL), 5.0));
+    // A value that does not grow keeps its signs.
+    assert!(!fnv_game::aid::written_minus(HEALTH, false) && fnv_game::aid::written_minus(HEALTH, true));
 }
 
 /// In god mode a script does not hurt the player (#2792, the maintainer's request on
@@ -1018,4 +1348,475 @@ fn the_preview_names_script_effects_shown_by_name() {
     let m = &g.data.magic_effects[&FormId(NAMED_FX)];
     assert!(m.shows_name());
     assert!(!g.data.magic_effects[&FormId(SCRIPT_FX)].shows_name());
+}
+
+/// What a regeneration of `magnitude` gives in `seconds` (aid-items.md §3).
+fn regen(magnitude: f64, seconds: f64) -> f64 {
+    magnitude * seconds * fnv_game::aid::REGENERATION_RATE
+}
+
+/// The player at Health 100 hurt by `hurt`, with `rads`, in their stage (and the perk).
+fn irradiated(f: &Fixture, hurt: f64, rads: f64, rad_child: bool) -> Game<'_> {
+    let mut g = game(f);
+    if rad_child {
+        g.player.perks.insert(FormId(RAD_CHILD), 1);
+    }
+    set_actor_value_current(&mut g, P, RAD_LEVEL, rads).unwrap();
+    g.frames(1);
+    add_actor_value_damage(&mut g, P, HEALTH, hurt);
+    g
+}
+
+/// #3471: with Rad Child a stage of radiation sickness gives Health back by the second,
+/// up to the maximum; the next stage's rate takes over, and it stops with the perk or
+/// below the first stage (aid-items.md §3).
+#[test]
+fn rad_child_regenerates_by_the_second_in_a_stage() {
+    let f = fixture();
+    // Without the perk, nothing.
+    let mut g = irradiated(&f, 80.0, 250.0, false);
+    g.frames(600);
+    assert!(near(av(&mut g, HEALTH), 20.0));
+    // The perk is noticed within a second (the conditions' check).
+    g.player.perks.insert(FormId(RAD_CHILD), 1);
+    g.frames(62);
+    let h = av(&mut g, HEALTH);
+    g.frames(600);
+    let now = av(&mut g, HEALTH);
+    assert!((now - h - regen(2.0, 10.0)).abs() < 1e-3, "{h} -> {now}");
+    // The second stage: its rate alone.
+    set_actor_value_current(&mut g, P, RAD_LEVEL, 450.0).unwrap();
+    g.frames(2);
+    let h = av(&mut g, HEALTH);
+    g.frames(300);
+    let now = av(&mut g, HEALTH);
+    assert!((now - h - regen(4.0, 5.0)).abs() < 1e-3, "{h} -> {now}");
+    // Back to the first.
+    set_actor_value_current(&mut g, P, RAD_LEVEL, 399.0).unwrap();
+    g.frames(2);
+    let h = av(&mut g, HEALTH);
+    g.frames(60);
+    let now = av(&mut g, HEALTH);
+    assert!((now - h - regen(2.0, 1.0)).abs() < 1e-3, "{h} -> {now}");
+    // Not past the maximum.
+    g.pass_hours(10.0, false);
+    assert_eq!(av(&mut g, HEALTH), 100.0);
+    g.frames(60);
+    assert_eq!(av(&mut g, HEALTH), 100.0);
+    // The perk gone: it stops.
+    add_actor_value_damage(&mut g, P, HEALTH, 50.0);
+    g.player.perks.remove(&FormId(RAD_CHILD));
+    g.frames(62);
+    let h = av(&mut g, HEALTH);
+    g.frames(300);
+    assert_eq!(av(&mut g, HEALTH), h);
+    // Rads under the first stage: it stops at once.
+    let mut g = irradiated(&f, 50.0, 250.0, true);
+    g.frames(60);
+    assert!(av(&mut g, HEALTH) > 50.0);
+    set_actor_value_current(&mut g, P, RAD_LEVEL, 199.0).unwrap();
+    g.frames(2);
+    let h = av(&mut g, HEALTH);
+    g.frames(300);
+    assert_eq!(av(&mut g, HEALTH), h);
+    // Nor does a body regenerate.
+    let mut g = irradiated(&f, 50.0, 250.0, true);
+    g.extra.entry(P).or_default().dead = true;
+    let h = av(&mut g, HEALTH);
+    g.frames(60);
+    assert_eq!(av(&mut g, HEALTH), h);
+}
+
+#[test]
+fn add_spell_ns_ignores_non_spell_and_continues_the_script() {
+    let f = fixture();
+    let mut g = game(&f);
+    let result = g.run_query(
+        "Begin Function {}\nPlayerREF.AddSpellNS TestCell\nPlayerREF.AddSpellNS Dehydration200\nPlayerREF.AddSpellNS Dehydration200\nSetFunctionValue 42\nEnd\n",
+        Default::default(),
+    ).unwrap();
+    assert_eq!(result, fnv_script::vm::XVal::Num(42.0));
+    assert_eq!(g.extra[&P].spells, vec![FormId(THIRST1)]);
+}
+
+#[test]
+fn set_hardcore_stage_threshold_ignores_a_non_stage_form() {
+    let f = fixture();
+    let mut g = game(&f);
+    g.set_hardcore(true);
+    let result = g.run_query(
+        "Begin Function {}\nPlayer.SetAV Dehydration 250\nSetHardcoreStageThreshold TestCell 25\nSetFunctionValue (GetHardcoreStageThreshold TestCell)\nEnd\n",
+        Default::default(),
+    ).unwrap();
+    assert_eq!(result, fnv_script::vm::XVal::Num(0.0));
+    assert!(!g.jip2.stage_thresholds.contains_key(&FormId(CELL)));
+    assert!(!g.extra[&P].spells.contains(&FormId(THIRST1)));
+    g.frames(1);
+    assert!(g.extra[&P].spells.contains(&FormId(THIRST1)));
+}
+
+#[test]
+fn set_hardcore_stage_threshold_takes_effect_on_stage_evaluation() {
+    let f = fixture();
+    let mut g = game(&f);
+    g.set_hardcore(true);
+    let run_q = |g: &mut Game, src: &str| {
+        g.run_query(&format!("Begin Function {{ }}\n{src}\nEnd\n"), Default::default()).unwrap()
+    };
+    let has_stage = |g: &Game| g.extra[&P].spells.contains(&FormId(THIRST1));
+
+    run_q(&mut g, "SetHardcoreStageThreshold Water1 50\nPlayer.SetAV Dehydration 60");
+    assert_eq!(run_q(&mut g, "SetFunctionValue (GetHardcoreStageThreshold Water1)"), fnv_script::vm::XVal::Num(50.0));
+    assert!(!has_stage(&g));
+    g.frames(4);
+    assert!(has_stage(&g));
+
+    run_q(&mut g, "SetHardcoreStageThreshold Water1 200");
+    assert!(!has_stage(&g));
+}
+
+/// #3471: saved while active, the regeneration goes on at its rate, neither lost nor
+/// twice; one saved as a single restoration (before the fix) goes on by the second too.
+#[test]
+fn a_regeneration_is_saved() {
+    use fnv_game::aid::ChangeKind;
+    let f = fixture();
+    let mut g = irradiated(&f, 80.0, 250.0, true);
+    g.frames(120);
+    let before = av(&mut g, HEALTH);
+    for old in [false, true] {
+        let mut s = g.snapshot();
+        for e in s.effects.iter_mut().filter(|e| old && e.effect == FormId(REGEN)) {
+            e.change.as_mut().unwrap().kind = ChangeKind::Once;
+        }
+        let text = serde_json::to_string(&s).unwrap();
+        let back: fnv_game::game::GameSnapshot = serde_json::from_str(&text).unwrap();
+        let world = World::restore(&f.forms, &f.refs, &back.sim).unwrap();
+        let mut h = Game::restore(&f.data, world, g.cfg, &back).unwrap();
+        assert!(near(av(&mut h, HEALTH), before), "old {old}");
+        h.frames(300);
+        assert_eq!(h.effects.iter().filter(|e| e.target == P && e.effect == FormId(REGEN)).count(), 1);
+        let now = av(&mut h, HEALTH);
+        assert!((now - before - regen(2.0, 5.0)).abs() < 1e-3, "old {old}: {before} -> {now}");
+    }
+}
+
+/// #3471: a wait gives the regeneration of the seconds of play its hours stand for, up
+/// to the maximum, and checks the conditions first.
+#[test]
+fn a_wait_regenerates_for_its_seconds() {
+    let f = fixture();
+    let mut g = irradiated(&f, 80.0, 250.0, true);
+    let h = av(&mut g, HEALTH);
+    let passed = g.pass_hours(0.1, false);
+    assert!(near(passed.seconds, 12.0));
+    let now = av(&mut g, HEALTH);
+    assert!((now - (h + regen(2.0, 12.0)).min(100.0)).abs() < 1e-6, "{h} -> {now}");
+    g.pass_hours(1.0, false);
+    let next = av(&mut g, HEALTH);
+    assert!((next - (now + regen(2.0, 120.0)).min(100.0)).abs() < 1e-6, "{now} -> {next}");
+    // The perk just gone: the wait does not heal.
+    let mut g = irradiated(&f, 80.0, 250.0, true);
+    g.frames(1);
+    g.player.perks.remove(&FormId(RAD_CHILD));
+    let h = av(&mut g, HEALTH);
+    g.pass_hours(1.0, false);
+    assert_eq!(av(&mut g, HEALTH), h);
+}
+
+/// #3471: what is no permanent regeneration acts once, as before.
+#[test]
+fn other_restorations_still_act_once() {
+    let f = fixture();
+    let mut g = game(&f);
+    add_actor_value_damage(&mut g, P, HEALTH, 60.0);
+    g.apply_magic_item(P, FormId(REGEN_CAST), None, false);
+    assert!(near(av(&mut g, HEALTH), 45.0));
+    call(&mut g, 0x101C, &[form(HEAL_ABILITY)]);
+    assert!(near(av(&mut g, HEALTH), 55.0));
+    call(&mut g, 0x101C, &[form(HURT_ABILITY)]);
+    g.frames(120);
+    assert!(near(av(&mut g, HEALTH), 45.0));
+}
+
+/// `[Sleep Healing] bMiscStatRequiresSleepDuration`: with a minimum sleep duration set,
+/// Times Slept increments only when the sleep meets that duration unless the option is off.
+#[test]
+fn sleep_misc_stat_requires_duration_gates_times_slept() {
+    use fnv_game::misc_stats::TIMES_SLEPT;
+    let f = fixture();
+
+    // Default (sleep_heal_min_hours = 0): any sleep counts.
+    let mut g = game(&f);
+    assert_eq!(g.tweaks.sleep_heal_min_hours, 0);
+    assert!(g.tweaks.sleep_misc_stat_requires_duration);
+    g.begin_rest(true, 1);
+    assert_eq!(g.misc_stat(TIMES_SLEPT), 1.0);
+
+    // Min duration 6h, bMiscStatRequiresSleepDuration = true: 3h does not count, 6h does.
+    let mut g = game(&f);
+    g.tweaks.sleep_heal_min_hours = 6;
+    g.tweaks.sleep_misc_stat_requires_duration = true;
+    g.begin_rest(true, 3);
+    assert_eq!(g.misc_stat(TIMES_SLEPT), 0.0, "short sleep skipped");
+    g.rest.end();
+    g.begin_rest(true, 6);
+    assert_eq!(g.misc_stat(TIMES_SLEPT), 1.0, "full duration sleep counts");
+
+    // Min duration 6h, bMiscStatRequiresSleepDuration = false: 3h still counts.
+    let mut g = game(&f);
+    g.tweaks.sleep_heal_min_hours = 6;
+    g.tweaks.sleep_misc_stat_requires_duration = false;
+    g.begin_rest(true, 3);
+    assert_eq!(g.misc_stat(TIMES_SLEPT), 1.0);
+}
+
+/// `[Grabbing Items Is Crime] fMinValue`: grabbing an owned item counts as stealing only
+/// when the grabbed stack's base value (unit value × count) meets `fMinValue`.
+#[test]
+fn grab_triggers_theft_respects_min_value_and_stack_count() {
+    const VAL0: u32 = 0x901;
+    const VAL5: u32 = 0x902;
+    const VAL15: u32 = 0x903;
+    let misc = |id: u32, edid: &str, value: i32| {
+        record(b"MISC", 0, id, &[sub(b"EDID", z(edid)), sub(b"DATA", [value.to_le_bytes(), 1.0f32.to_le_bytes()].concat())])
+    };
+    let bytes = [
+        tes4(),
+        top(b"MISC", &[misc(VAL0, "Worthless", 0), misc(VAL5, "Cheap", 5), misc(VAL15, "Costly", 15)].concat()),
+        top(b"NPC_", &record(b"NPC_", 0, 0x7, &[sub(b"EDID", z("Player"))])),
+        top(b"CELL", &group(0i32.to_le_bytes(), 2, &group(0i32.to_le_bytes(), 3, &record(b"CELL", 0, CELL, &[sub(b"EDID", z("Room"))])))),
+    ]
+    .concat();
+    let plugins = vec![Plugin::parse(&bytes, "GrabVal.esm".into()).unwrap()];
+    let lo = LoadOrder::new(&plugins).unwrap();
+    let schema = Schema::load_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../../schemas/fnv")).unwrap();
+    let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schemas/script/functions.json");
+    let j: Json = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+    let table = FunctionTable::load(&p).unwrap();
+    let forms = FormStore::build(&lo, &schema);
+    let refs = RefTable::build(&lo, &schema);
+    let data = GameData::build(&lo, &schema, table, &j, &refs);
+    let world = World::new(&forms, &refs, SimConfig::default());
+    let mut g = Game::new(&data, world, GameConfig::default());
+
+    // Tweak off: never triggers.
+    assert!(!g.grab_triggers_theft(FormId(VAL15), 1));
+
+    // fMinValue = 0.0: even worthless items trigger.
+    g.tweaks.grabbing_is_theft = true;
+    g.tweaks.grabbing_is_theft_min_value = 0.0;
+    assert!(g.grab_triggers_theft(FormId(VAL0), 1));
+    assert!(g.grab_triggers_theft(FormId(VAL5), 1));
+
+    // fMinValue = 10.0: single 5-cap item skipped; stack of 2x5 = 10 triggers; single 15 triggers.
+    g.tweaks.grabbing_is_theft_min_value = 10.0;
+    assert!(!g.grab_triggers_theft(FormId(VAL0), 1));
+    assert!(!g.grab_triggers_theft(FormId(VAL5), 1));
+    assert!(g.grab_triggers_theft(FormId(VAL5), 2));
+    assert!(g.grab_triggers_theft(FormId(VAL15), 1));
+}
+
+#[test]
+fn temp_effects_hide_usage_monitor_and_inactive_and_report_scaled_magnitude() {
+    let f = fixture();
+    let mut g = game(&f);
+    let run_q = |g: &mut Game, body: &str| -> f64 {
+        match g.run_query(&format!("Begin Function {{ }}\n{body}\nEnd\n"), fnv_game::game::RunCtx::default()).unwrap() {
+            fnv_script::vm::XVal::Num(v) => v,
+            other => panic!("expected num, got {other:?}"),
+        }
+    };
+    // Outside Hardcore, StimGated's Hardcore-only HoT is inactive and must not appear in GetTempEffects.
+    g.ingest(P, FormId(STIM_GATED));
+    assert_eq!(run_q(&mut g, "SetFunctionValue (ar_Size (Player.GetTempEffects))"), -1.0);
+    assert_eq!(run_q(&mut g, "SetFunctionValue (ar_Size (GetTempIngestibleEffects))"), 0.0);
+
+    // Buff has MOD_STR (4s) + USAGE_MONITOR (0x14F, 100s); UMON must be hidden.
+    g.ingest(P, FormId(BUFF));
+    assert_eq!(run_q(&mut g, "SetFunctionValue (ar_Size (Player.GetTempEffects))"), 1.0, "only active non-monitor Buff effect");
+    assert_eq!(run_q(&mut g, "SetFunctionValue (ar_Size (GetTempIngestibleEffects))"), 1.0, "one ingestible row");
+    let ing_dur = run_q(&mut g, "array_var a\narray_var r\nlet a := GetTempIngestibleEffects\nlet r := a[0]\nSetFunctionValue (r[2])");
+    assert_eq!(ing_dur, 4.0, "GetTempIngestibleEffects does not report 100s USAGE_MONITOR");
+    assert_eq!(run_q(&mut g, "SetFunctionValue (Player.RemoveNthTempEffect 0)"), 1.0);
+    assert_eq!(run_q(&mut g, "SetFunctionValue (ar_Size (Player.GetTempEffects))"), -1.0);
+
+    // Hardcore StimGated at Medicine 100 reports scaled magnitude (5 * 3.0 = 15.0).
+    g.dispel(P, None, |_| true);
+    g.set_hardcore(true);
+    set_actor_value_current(&mut g, P, MEDICINE, 100.0).unwrap();
+    g.ingest(P, FormId(STIM_GATED));
+    assert_eq!(run_q(&mut g, "SetFunctionValue (ar_Size (Player.GetTempEffects))"), 1.0, "one active HC stimpak effect");
+    let mag = run_q(&mut g, "array_var t\narray_var r\nlet t := Player.GetTempEffects\nlet r := t[0]\nSetFunctionValue (r[2])");
+    assert_eq!(mag, 15.0, "GetTempEffects reports scaled magnitude");
+}
+
+#[test]
+fn growing_needs_and_rads_damage_restore_use_damage_pool_not_base() {
+    let f = fixture();
+    let mut g = game(&f);
+    let run_stmt = |g: &mut Game, body: &str| {
+        g.run_source(body, fnv_game::game::RunCtx::default()).unwrap();
+    };
+
+    // 1. DamageAV on Hardcore needs and rads writes to the damage pool while keeping base at 0.
+    run_stmt(
+        &mut g,
+        "Player.DamageAV Dehydration 100\n\
+         Player.DamageAV Hunger 80\n\
+         Player.DamageAV SleepDeprivation 60\n\
+         Player.DamageAV RadiationRads 50\n",
+    );
+    for (code, expected) in [
+        (DEHYDRATION, 100.0),
+        (HUNGER, 80.0),
+        (SLEEP_DEPRIVATION, 60.0),
+        (RAD_LEVEL, 50.0),
+    ] {
+        assert_eq!(av(&mut g, code), expected, "current AV {code}");
+        assert_eq!(
+            fnv_game::functions::actor_value_parts(&mut g, P, code).unwrap(),
+            [0.0, 0.0, expected],
+            "base must stay 0 while damage holds {expected} for AV {code}"
+        );
+    }
+
+    // 2. RestoreAV lowers only the damage pool, clamping at 0 without mutating base.
+    run_stmt(&mut g, "Player.RestoreAV Dehydration 40");
+    assert_eq!(av(&mut g, DEHYDRATION), 60.0);
+    assert_eq!(fnv_game::functions::actor_value_parts(&mut g, P, DEHYDRATION).unwrap(), [0.0, 0.0, 60.0]);
+    run_stmt(&mut g, "Player.RestoreAV Dehydration 200");
+    assert_eq!(av(&mut g, DEHYDRATION), 0.0);
+    assert_eq!(fnv_game::functions::actor_value_parts(&mut g, P, DEHYDRATION).unwrap(), [0.0, 0.0, 0.0]);
+
+    // 3. When SetAV wrote a non-zero base, DamageAV raises the damage pool and RestoreAV
+    //    drains the damage pool first before reducing the base toward 0.
+    run_stmt(&mut g, "Player.SetAV Dehydration 120\nPlayer.DamageAV Dehydration 30");
+    assert_eq!(av(&mut g, DEHYDRATION), 150.0);
+    assert_eq!(fnv_game::functions::actor_value_parts(&mut g, P, DEHYDRATION).unwrap(), [120.0, 0.0, 30.0]);
+    run_stmt(&mut g, "Player.RestoreAV Dehydration 20");
+    assert_eq!(av(&mut g, DEHYDRATION), 130.0);
+    assert_eq!(fnv_game::functions::actor_value_parts(&mut g, P, DEHYDRATION).unwrap(), [120.0, 0.0, 10.0]);
+    run_stmt(&mut g, "Player.RestoreAV Dehydration 200");
+    assert_eq!(av(&mut g, DEHYDRATION), 0.0);
+    assert_eq!(fnv_game::functions::actor_value_parts(&mut g, P, DEHYDRATION).unwrap(), [0.0, 0.0, 0.0]);
+
+    // 4. Hardcore tick raises the damage pool and leaves base at 0.
+    set_actor_value_current(&mut g, P, DEHYDRATION, 0.0).unwrap();
+    g.set_hardcore(true);
+    g.frames(60 * 60);
+    let [base_after, perm_after, dmg_after] = fnv_game::functions::actor_value_parts(&mut g, P, DEHYDRATION).unwrap();
+    assert_eq!((base_after, perm_after), (0.0, 0.0));
+    assert!(dmg_after > 0.0, "Hardcore tick should raise damage pool, got {dmg_after}");
+
+    // 5. God mode still spares RadiationRads from DamageAV.
+    let rads_before = av(&mut g, RAD_LEVEL);
+    g.toggles.god_mode = true;
+    run_stmt(&mut g, "Player.DamageAV RadiationRads 100");
+    assert_eq!(av(&mut g, RAD_LEVEL), rads_before);
+}
+
+#[test]
+fn growing_av_base_survives_restore_and_drains_via_aid_and_restore_av() {
+    let f = fixture();
+    let mut g = game(&f);
+    let run_stmt = |g: &mut Game<'_>, body: &str| {
+        g.run_query(&format!("Begin Function {{}}\n{body}\nEnd\n"), Default::default())
+            .unwrap_or_else(|e| panic!("{body}: {e}"));
+    };
+
+    // Simulate a save with growing AVs in base `actor_values` (from SetAV, .fos AV2, or
+    // an older pre-fix NVForever save), plus an existing `av_damage` on Hunger and a
+    // non-growing Medicine override.
+    run_stmt(
+        &mut g,
+        "Player.SetAV RadiationRads 150\n\
+         Player.SetAV Dehydration 220\n\
+         Player.SetAV Hunger 90\n\
+         Player.DamageAV Hunger 15\n\
+         Player.SetAV SleepDeprivation 40\n\
+         Player.SetAV Medicine 55\n",
+    );
+    let med_before = fnv_game::functions::actor_value_parts(&mut g, P, MEDICINE).unwrap()[0];
+
+    // Save and restore through Game::restore: base overrides must survive untouched.
+    let world_snap = g.world.snapshot();
+    let game_snap = g.snapshot();
+    let restored_world = World::restore(&f.forms, &f.refs, &world_snap).unwrap();
+    let mut restored = Game::restore(&f.data, restored_world, GameConfig::default(), &game_snap).unwrap();
+
+    assert_eq!(fnv_game::functions::actor_value_parts(&mut restored, P, RAD_LEVEL).unwrap(), [150.0, 0.0, 0.0]);
+    assert_eq!(fnv_game::functions::actor_value_parts(&mut restored, P, DEHYDRATION).unwrap(), [220.0, 0.0, 0.0]);
+    assert_eq!(fnv_game::functions::actor_value_parts(&mut restored, P, HUNGER).unwrap(), [90.0, 0.0, 15.0]);
+    assert_eq!(fnv_game::functions::actor_value_parts(&mut restored, P, SLEEP_DEPRIVATION).unwrap(), [40.0, 0.0, 0.0]);
+    assert_eq!(fnv_game::functions::actor_value_parts(&mut restored, P, MEDICINE).unwrap()[0], med_before);
+
+    // Aid items drain av_damage first, then fall through to reduce a pre-existing base.
+    // (Medicine=55 scales RADAWAY magnitude 50 -> 120, draining 150 -> 30.)
+    restored.ingest(P, FormId(RADAWAY));
+    let rads_after_aid = fnv_game::functions::actor_value_parts(&mut restored, P, RAD_LEVEL).unwrap();
+    assert_eq!(rads_after_aid, [30.0, 0.0, 0.0]);
+    restored.ingest(P, FormId(BREAD));
+    let [hunger_base, hunger_perm, hunger_dmg] =
+        fnv_game::functions::actor_value_parts(&mut restored, P, HUNGER).unwrap();
+    assert_eq!((hunger_perm, hunger_dmg), (0.0, 0.0));
+    assert!(hunger_base < 90.0 && hunger_base > 0.0, "expected BREAD to drain av_damage then base, got {hunger_base}");
+
+    // RestoreAV also drains through shift_growing_or_base and clamps cleanly at 0.
+    run_stmt(
+        &mut restored,
+        "Player.RestoreAV RadiationRads 200\n\
+         Player.RestoreAV Dehydration 300\n\
+         Player.RestoreAV Hunger 100\n\
+         Player.RestoreAV SleepDeprivation 100\n",
+    );
+    for code in [RAD_LEVEL, DEHYDRATION, HUNGER, SLEEP_DEPRIVATION] {
+        assert_eq!(av(&mut restored, code), 0.0, "drained AV {code}");
+        assert_eq!(fnv_game::functions::actor_value_parts(&mut restored, P, code).unwrap(), [0.0, 0.0, 0.0]);
+    }
+}
+
+#[test]
+fn chemist_doubles_hardcore_stimpak_etyp11_duration_without_changing_non_hardcore() {
+    let f = fixture();
+    let mut g = game(&f);
+    set_actor_value_current(&mut g, P, MEDICINE, 0.0).unwrap();
+    set_actor_value_current(&mut g, P, SURVIVAL, 0.0).unwrap();
+    g.player.perks.insert(FormId(CHEMIST), 1);
+
+    // 1. Non-Hardcore: instant Stimpak (duration 0) stays 30 HP once.
+    g.set_hardcore(false);
+    assert_eq!(g.aid_preview(P, FormId(STIM_ETYP11)), vec![(HEALTH, 30.0)]);
+    add_actor_value_damage(&mut g, P, HEALTH, 80.0);
+    let before = av(&mut g, HEALTH);
+    let instant = g.ingest(P, FormId(STIM_ETYP11));
+    assert_eq!(instant.applied.len(), 1);
+    assert_eq!(instant.applied[0].duration, 0.0);
+    assert!(near(av(&mut g, HEALTH) - before, 30.0));
+
+    // 2. Hardcore: Chemist doubles the 6s HoT on ETYP 11 Stimpak to 12s (5 HP/s * 12s = 60 HP).
+    g.dispel(P, None, |_| true);
+    g.set_hardcore(true);
+    assert_eq!(g.aid_preview(P, FormId(STIM_ETYP11)), vec![(HEALTH, 60.0)]);
+    add_actor_value_damage(&mut g, P, HEALTH, 80.0);
+    let before_hc = av(&mut g, HEALTH);
+    let hc = g.ingest(P, FormId(STIM_ETYP11));
+    assert_eq!(hc.applied.len(), 1);
+    assert_eq!(hc.applied[0].duration, 12.0);
+    assert!(hc.perks.contains(&(FormId(CHEMIST), 25)));
+    g.frames(12 * 60 + 1);
+    assert!(near(av(&mut g, HEALTH) - before_hc, 60.0));
+
+    // 3. Negative control: non-chem food/drink (`ETYP -1`) HoT stays 6s (30 HP) under Chemist
+    // in both `aid_preview` and `ingest`.
+    g.dispel(P, None, |_| true);
+    assert_eq!(g.aid_preview(P, FormId(FOOD_ETYP_NONE)), vec![(HEALTH, 30.0)]);
+    add_actor_value_damage(&mut g, P, HEALTH, 80.0);
+    let before_food = av(&mut g, HEALTH);
+    let food = g.ingest(P, FormId(FOOD_ETYP_NONE));
+    assert_eq!(food.applied.len(), 1);
+    assert_eq!(food.applied[0].duration, 6.0);
+    assert!(!food.perks.contains(&(FormId(CHEMIST), 25)));
+    g.frames(12 * 60 + 1);
+    assert!(near(av(&mut g, HEALTH) - before_food, 30.0));
 }

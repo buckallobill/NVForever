@@ -16,6 +16,9 @@ An expectation is written in the scenario file as a string or as a table:
   and must match the same nonzero number of lines [design, #2573].
 - `gap = ["first", "second"]` with `range`: seconds between the first line matching
   each, by the log's timestamps.
+- `after = "regex"` with `text` or `re`: only the lines after the first line matching it
+  count. An expectation (and an `order` step) is missing when that line never comes; a
+  forbidden line before it is no failure, and with no such line nothing is forbidden.
 - `{ json = "a.b.*.c" }` (tool scenarios, whose output is JSON): the values at that path
   in each JSON document of the log (`*` every element, `?field=value` the elements whose
   field has that value, `#` the length of a list or object, a key with dots in it taken
@@ -28,6 +31,10 @@ An expectation is written in the scenario file as a string or as a table:
   (`linux`, `windows`, `macos`). On a platform the table does not name the expectation
   is judged as if it had no mark: a missing line is a failure, and a pass is not
   reported as one to drop.
+- A scenario's `exit_known_failing` (a string or the same platform table) with `known_exit`
+  marks its exit code the same way: exactly `known_exit` (the code the known bug gives, e.g.
+  -11 for a crash at exit, #5282) is KNOWN where marked, any other wrong code still fails, and
+  `exit` is reported so the mark can go. A launch error stays a failure.
 """
 from __future__ import annotations
 
@@ -101,6 +108,15 @@ def mark(value, where: str = "") -> str | dict[str, str] | None:
     return out
 
 
+def reason_on(k: str | dict[str, str] | None, platform: str | None = None) -> str | None:
+    """A [`mark`]'s reason on `platform` (default: this one); none when unmarked there."""
+    if isinstance(k, str):
+        return k
+    if isinstance(k, dict):
+        return k.get(platform_name() if platform is None else platform)
+    return None
+
+
 @dataclass
 class Expect:
     label: str
@@ -113,6 +129,7 @@ class Expect:
     all: bool = False
     gap: tuple["Expect", "Expect"] | None = None
     known_failing: str | dict[str, str] | None = None
+    after: re.Pattern | None = None
     json_path: list[str] | None = None
     schema: str | None = None
     equals: object = None
@@ -125,7 +142,7 @@ class Expect:
         if not isinstance(item, dict):
             raise ScenarioError(f"{where}: expectation must be a string or a table, got {item!r}")
         known = {"text", "re", "count", "min", "max", "range", "all", "gap", "known_failing", "label",
-                 "json", "schema", "equals", "null", "above"}
+                 "json", "schema", "equals", "null", "above", "after"}
         extra = set(item) - known
         if extra:
             raise ScenarioError(f"{where}: unknown expectation keys {sorted(extra)}")
@@ -172,16 +189,25 @@ class Expect:
             if e.pattern is not None and e.pattern.groups == 0:
                 raise ScenarioError(f"{where}: range needs a capture group in {e.label!r}")
         e.all = bool(item.get("all", False))
+        if "after" in item:
+            if "gap" in item or "json" in item:
+                raise ScenarioError(f"{where}: after needs text or re")
+            try:
+                e.after = re.compile(item["after"])
+            except re.error as err:
+                raise ScenarioError(f"{where}: bad after regex {item['after']!r}: {err}") from err
         return e
 
     def known_reason(self, platform: str | None = None) -> str | None:
         """The known-failing reason on `platform` (default: this one); none when unmarked."""
-        k = self.known_failing
-        if isinstance(k, str):
-            return k
-        if isinstance(k, dict):
-            return k.get(platform_name() if platform is None else platform)
-        return None
+        return reason_on(self.known_failing, platform)
+
+    def since(self, lines: list[str]) -> int | None:
+        """Index of the first line this expectation looks at: past the first line `after`
+        matches, else the first; `None` when no line matches `after`."""
+        if self.after is None:
+            return 0
+        return next((i + 1 for i, ln in enumerate(lines) if self.after.search(ln)), None)
 
     def json_values(self, docs: list) -> list:
         out = []
@@ -252,14 +278,15 @@ def walk(node, path: list[str]) -> list:
     return []
 
 
-_DOCS: dict[int, list] = {}
+# The last log read and its documents. The log itself is kept, not its id(): a list freed
+# after one launch was judged can leave its id to the next launch's (#7896).
+_DOCS: list = []
 
 
 def json_docs(lines: list[str]) -> list:
     """Every JSON object in the log (tool output; other lines are skipped)."""
-    key = id(lines)
-    if key in _DOCS:
-        return _DOCS[key]
+    if _DOCS and _DOCS[0] is lines:
+        return _DOCS[1]
     text, dec, i, out = "\n".join(lines), json.JSONDecoder(), 0, []
     while (j := text.find("{", i)) >= 0:
         try:
@@ -267,8 +294,7 @@ def json_docs(lines: list[str]) -> list:
             out.append(obj)
         except ValueError:
             i = j + 1
-    _DOCS.clear()
-    _DOCS[key] = out
+    _DOCS[:] = [lines, out]
     return out
 
 
@@ -329,9 +355,12 @@ def check_one(e: Expect, lines: list[str], platform: str | None = None) -> Outco
         ok = e.range[0] <= gap <= e.range[1]
         return Outcome(ok, e.known_reason(platform), "gap", e.label, f"{gap:.2f} s apart, want {e.range[0]:g}–{e.range[1]:g}",
                        [] if ok else [short(lines[a]), short(lines[b])])
-    hits = [(i, m) for i, ln in enumerate(lines) if (m := e.pattern.search(ln))]
+    start = e.since(lines)
+    if start is None:
+        return Outcome(False, e.known_reason(platform), "missing", e.label, f"no line matched after = {e.after.pattern!r}")
+    hits = [(i, m) for i, ln in enumerate(lines) if i >= start and (m := e.pattern.search(ln))]
     if e.above is not None:
-        others = [(i, m) for i, ln in enumerate(lines) if (m := e.above.search(ln))]
+        others = [(i, m) for i, ln in enumerate(lines) if i >= start and (m := e.above.search(ln))]
         if not hits or len(hits) != len(others):
             return Outcome(False, e.known_reason(platform), "above", e.label,
                            f"re matched {len(hits)} lines; above matched {len(others)} lines; want equal nonzero counts")
@@ -371,7 +400,7 @@ def check_order(seq: list[Expect], lines: list[str], platform: str | None = None
     out = []
     at = 0
     for k, e in enumerate(seq):
-        i = e.first(lines, at)
+        i = None if (start := e.since(lines)) is None else e.first(lines, max(at, start))
         if i is None:
             anywhere = e.first(lines, 0)
             detail = "" if anywhere is None else f"found only before the previous step (line {anywhere + 1})"
@@ -388,7 +417,8 @@ def check_order(seq: list[Expect], lines: list[str], platform: str | None = None
 def check_forbid(e: Expect, lines: list[str], platform: str | None = None) -> Outcome:
     if e.pattern is None:
         raise ScenarioError(f"forbid needs text or re: {e.label!r}")
-    for ln in lines:
+    start = e.since(lines)
+    for ln in lines[start:] if start is not None else []:
         m = e.pattern.search(ln)
         if m and e.in_range(m):
             return Outcome(False, e.known_reason(platform), "unexpected", e.label, "", [short(ln)])
