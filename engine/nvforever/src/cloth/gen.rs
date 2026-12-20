@@ -411,7 +411,7 @@ pub(super) fn classify(
         // Of the drawn vertices below the waist and held by the legs, the least clearance
         // past any leg's fitted radius, in bins: up to 0, 2.5 (the margin), 5, 10, beyond.
         let mut clearance = [0usize; 5];
-        for (i, p) in points.iter().enumerate().filter(|&(i, p)| used[i] && p.z < top && weight_on(&weights[i], lower) >= 0.85) {
+        for p in points.iter().enumerate().filter(|&(i, p)| used[i] && p.z < top && weight_on(&weights[i], lower) >= 0.85).map(|(_, p)| p) {
             let least = legs.iter().zip(radii).map(|(l, r)| l.radius(*p) - r.unwrap_or_default()).fold(f32::INFINITY, f32::min);
             clearance[match least {
                 c if c <= 0.0 => 0,

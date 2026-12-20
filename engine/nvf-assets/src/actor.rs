@@ -127,7 +127,7 @@ impl PartShape {
             name: Some(name.into()), mesh: Handle::default(), material: Handle::default(),
             props: Props::default(), cpu: Arc::new(cpu), skin: Some((Handle::default(), bones)), skin_blocks: Vec::new(),
             transform: Affine3A::IDENTITY, cap: false, partitions: Arc::new(partitions),
-            ancestors: Vec::new(), own: Affine3A::IDENTITY, geometry_index: 0,
+            ancestors: Vec::new(), own: Affine3A::IDENTITY, geometry_index: 0, inverse_binds: None,
         }
     }
 
