@@ -3988,7 +3988,11 @@ fn follow_npcs(
     // below reaches it, and no older sample shows it again until the host enables it.
     for &(r, on) in &coop.presence.fresh {
         if on {
-            coop.host_disabled.remove(&r);
+            // Enabled again: the samples kept from before its disable are stale (a body
+            // that lay then is up now, #8415); the host's new ones show how it is.
+            if coop.host_disabled.remove(&r) {
+                coop.npcs.remove(&r);
+            }
         } else {
             coop.host_disabled.insert(r);
             if coop.npcs.remove(&r).is_some() {
@@ -4238,6 +4242,15 @@ fn follow_npcs(
     }
     // Knockdowns: lying here while the host's lies, getting up when the host's does
     // ([`follow_knockdowns`]).
+    // One the host disabled lies here no more, however the disable was heard (the
+    // reliable stream's `Enabled`, `replication.rs`, or the presence list above).
+    let mut unseen: Vec<u32> = coop.host_disabled.iter().copied().collect();
+    unseen.sort_unstable();
+    for r in unseen {
+        if end_knockdown_unseen(g, FormId(r)) {
+            info!("co-op: the host disabled {} while it lay knocked down: it is not drawn here, and its knockdown ends with no get-up", g.data.name(FormId(r)));
+        }
+    }
     for (id, down) in follow_knockdowns(g, &coop.npcs, &coop.host_disabled) {
         if down {
             info!("co-op: {} is knocked down in the host's world: down here too", g.data.name(id));
