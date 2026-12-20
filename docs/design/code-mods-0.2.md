@@ -512,6 +512,12 @@ and Luau (`vehicles`) strictly when `api = "0.2"`:
     it. Recreate visuals on each peer from replicated mod state. Missing nodes or load errors
     are logged at render time and require a new attachment to retry
     (engine/nvforever/src/codemod_vehicles.rs, engine/nvf-play/src/codemod_p2d.rs).
+  - [documented] `vehicles.set_dent_limits(handle, limits)` sets how deep and wide one of the
+    mod's vehicles dents: optional `max_depth` (up to 70 game units, 1 m), `max_radius`
+    (17.5..=210, 25 cm to 3 m) and `depth_per_kmh` (up to 5). A field left out keeps the engine
+    default (9 cm, 60 cm, 0.2 per km/h), so vehicles of mods that never call it are unchanged.
+    The host's limits make the dents; saved dents and the dents co-op guests take from the host
+    are held only to the API maximums (engine/nvf-play/src/vehicle_damage.rs).
 - **Persistent Vehicle Trunk & Bounded `.nvfsave` Persistence:**
   - Vehicles declaring `trunk-capacity` allocate a persistent container in `[0xFE7F_7000, 0xFE7F_8000)`
     opened via `open-vehicle-trunk` (closing cleanly on unload) and persisted with vehicle pose

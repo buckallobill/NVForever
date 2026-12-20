@@ -1261,6 +1261,16 @@ interface vehicles {
     get-vehicle-damage: func(handle: owned-handle) -> result<vehicle-damage, error>;
     /// Mechanic repair: clears every dent and restores the factory body.
     repair-vehicle: func(handle: owned-handle) -> result<_, error>;
+    /// How deep and wide this vehicle's body dents, in game units. A field left out keeps
+    /// the engine default (9 cm deep, 60 cm wide, 0.2 units deeper per km/h of speed change).
+    /// Mod limits: max-depth up to 70 (1 m), max-radius 17.5..=210 (25 cm to 3 m),
+    /// depth-per-kmh up to 5.
+    record dent-limits {
+        max-depth: option<f32>,
+        max-radius: option<f32>,
+        depth-per-kmh: option<f32>,
+    }
+    set-dent-limits: func(handle: owned-handle, limits: dent-limits) -> result<_, error>;
     get-vehicle-state: func(handle: owned-handle) -> result<vehicle-state, error>;
     /// Dominant ground and each wheel's ground in vehicle-state order.
     get-vehicle-surfaces: func(handle: owned-handle) -> result<tuple<string, list<string>>, error>;

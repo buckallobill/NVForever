@@ -4626,6 +4626,27 @@ impl vehicles::Host for Data {
         Ok(())
     }
 
+    fn set_dent_limits(
+        &mut self,
+        handle: modifier_types::OwnedHandle,
+        limits: vehicles::DentLimits,
+    ) -> Result<(), types::Error> {
+        self.v02_stage("vehicles", "vehicles.control", true)?;
+        let token = self.check_handle(handle, owned_handles::HandleKind::Vehicle)?;
+        let limits = crate::phase2d::VehicleDentLimits {
+            max_depth: limits.max_depth,
+            max_radius: limits.max_radius,
+            depth_per_kmh: limits.depth_per_kmh,
+        };
+        crate::phase2d::validate_dent_limits(&limits).map_err(invalid_arg)?;
+        let owner = self.scope.owner.clone();
+        self.scope.state().record_phase2d_command(
+            &owner,
+            crate::phase2d::Phase2dCommand::SetDentLimits { token, limits },
+        );
+        Ok(())
+    }
+
     // Keep the original 0.2 state record ABI intact for existing components.
     fn get_vehicle_surfaces(
         &mut self,

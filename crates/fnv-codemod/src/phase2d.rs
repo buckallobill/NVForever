@@ -275,6 +275,11 @@ pub enum Phase2dCommand {
     RepairVehicle {
         token: HandleToken,
     },
+    /// How deep and wide this vehicle's body dents (validated by [`validate_dent_limits`]).
+    SetDentLimits {
+        token: HandleToken,
+        limits: VehicleDentLimits,
+    },
     AiDriveTo {
         token: HandleToken,
         spec: AiDriveSpec,
@@ -320,6 +325,41 @@ pub struct VehicleDamageSummary {
     pub dents: u32,
     /// 0 (factory) ..= 1 (wrecked).
     pub severity: f32,
+}
+
+/// Dent limits a mod sets on one of its vehicles, in game units; `None` keeps the engine
+/// default for that field.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct VehicleDentLimits {
+    /// Deepest dent.
+    pub max_depth: Option<f32>,
+    /// Widest dent radius.
+    pub max_radius: Option<f32>,
+    /// Dent depth per km/h of speed change past the denting threshold.
+    pub depth_per_kmh: Option<f32>,
+}
+
+/// Deepest dent a mod may allow: 1 m.
+pub const MAX_DENT_DEPTH_LIMIT: f32 = 70.0;
+/// Narrowest widest-dent radius a mod may set: the engine's smallest dent, 25 cm.
+pub const MIN_DENT_RADIUS_LIMIT: f32 = 17.5;
+/// Widest dent radius a mod may allow: 3 m.
+pub const MAX_DENT_RADIUS_LIMIT: f32 = 210.0;
+/// Fastest dent growth a mod may allow, game units per km/h.
+pub const MAX_DENT_DEPTH_PER_KMH: f32 = 5.0;
+
+pub fn validate_dent_limits(limits: &VehicleDentLimits) -> Result<(), String> {
+    fn check(v: Option<f32>, lo: f32, hi: f32, label: &str) -> Result<(), String> {
+        match v {
+            Some(x) if !(x.is_finite() && x > 0.0 && x >= lo && x <= hi) => {
+                Err(format!("{label} must be in {lo}..={hi} game units, got {x}"))
+            }
+            _ => Ok(()),
+        }
+    }
+    check(limits.max_depth, 0.0, MAX_DENT_DEPTH_LIMIT, "max_depth")?;
+    check(limits.max_radius, MIN_DENT_RADIUS_LIMIT, MAX_DENT_RADIUS_LIMIT, "max_radius")?;
+    check(limits.depth_per_kmh, 0.0, MAX_DENT_DEPTH_PER_KMH, "depth_per_kmh")
 }
 
 pub trait Phase2dHost: Send + Sync {
