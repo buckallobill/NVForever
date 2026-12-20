@@ -240,6 +240,7 @@ pub(super) fn excluded_shape(name: &str) -> bool {
 const HIP_MARGIN: f32 = 2.0;
 const MIN_PANEL: usize = 8;
 const LEG_MARGIN: f32 = 2.5;
+const NEAR_LEG_LOOSENESS: f32 = 0.5;
 
 fn weight_on(weights: &[(u16, f32)], slots: impl Fn(u16) -> bool) -> f32 {
     weights.iter().filter(|(slot, _)| slots(*slot)).map(|(_, w)| w).sum()
@@ -320,13 +321,20 @@ pub(super) fn classify(
     let mut welded = vec![0; points.len()];
     let mut loose = vec![false; points.len()];
     let mut eligible = vec![true; points.len()];
+    let mut clear = vec![true; points.len()];
     for (i, (&p, w)) in points.iter().zip(weights).enumerate().filter(|(i, _)| used[*i]) {
         let bits = p.to_array().map(|v| (v + 0.0).to_bits());
         let id = *welds.entry(bits).or_insert(i);
         welded[i] = id;
-        let candidate = p.z < top && weight_on(w, lower) >= 0.85 && (strip || legs.iter().zip(radii).all(|(l, r)| l.radius(p) > r.unwrap_or_default() + LEG_MARGIN));
+        // A coat's panels hang close to the legs, so a vertex only has to be outside the
+        // fitted leg to join a region; the ones well clear of it (by `LEG_MARGIN`) are
+        // swung fully, those just outside it half as far.
+        let base = p.z < top && weight_on(w, lower) >= 0.85;
+        let outside = strip || legs.iter().zip(radii).all(|(l, r)| l.radius(p) > r.unwrap_or_default());
+        let far = strip || legs.iter().zip(radii).all(|(l, r)| l.radius(p) > r.unwrap_or_default() + LEG_MARGIN);
         loose[id] = true;
-        eligible[id] &= candidate;
+        eligible[id] &= base && outside;
+        clear[id] &= base && far;
     }
 
     let mut edges = HashMap::<_, u8>::new();
@@ -447,7 +455,7 @@ pub(super) fn classify(
         );
     }
     Ok(Panel {
-        looseness: welded.iter().zip(used).map(|(&i, used)| if used && accepted[i] { 1.0 } else { 0.0 }).collect(),
+        looseness: welded.iter().zip(used).map(|(&i, used)| if used && accepted[i] { if clear[i] { 1.0 } else { NEAR_LEG_LOOSENESS } } else { 0.0 }).collect(),
         top,
     })
 }
