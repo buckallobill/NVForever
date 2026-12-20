@@ -467,6 +467,7 @@ struct InvSession {
     mine: BTreeMap<FormId, i32>,
     /// The container menu was seen open.
     seen_open: bool,
+    warned: bool,
     /// When the list came, and when moves were last sent.
     at: f32,
     sent: f32,
@@ -586,6 +587,17 @@ fn with_unsent(
         }
     }
     out.into_iter().filter(|(_, n)| *n > 0).collect()
+}
+
+fn shown_after_reply(
+    host: &[(FormId, i32)],
+    last: &BTreeMap<FormId, i32>,
+    cur: &BTreeMap<FormId, i32>,
+    mine: &BTreeMap<FormId, i32>,
+    mine_now: &BTreeMap<FormId, i32>,
+) -> Vec<(FormId, i32)> {
+    let paired = paired_picture(last, cur, mine, mine_now);
+    with_unsent(host, last, &paired)
 }
 
 pub struct CoopCompanionsPlugin;
@@ -1112,7 +1124,8 @@ fn guest(
                     let shown = match st.inv.as_ref() {
                         Some(s) if !open && s.actor == actor => {
                             let cur = companion_items(&rt.game, actor);
-                            with_unsent(&items, &s.last, &cur)
+                            let mine_now = companion_items(&rt.game, FormId::PLAYER_REF);
+                            shown_after_reply(&items, &s.last, &cur, &s.mine, &mine_now)
                         }
                         _ => items,
                     };
@@ -1124,6 +1137,7 @@ fn guest(
                             last,
                             mine,
                             seen_open: false,
+                            warned: false,
                             at: now,
                             sent: now,
                             backlog: false,
@@ -1185,10 +1199,13 @@ fn guest(
             let paired = paired_picture(&s.last, &cur, &s.mine, &mine_now);
             if paired != cur {
                 // A change the player's side does not mirror: back to what the host holds.
-                info!(
-                    "co-op companions: {}'s inventory changed without a move of the player's: shown as the host holds it",
-                    rt.game.data.name(s.actor)
-                );
+                if !s.warned {
+                    info!(
+                        "co-op companions: {}'s inventory changed without a move of the player's: shown as the host holds it",
+                        rt.game.data.name(s.actor)
+                    );
+                    s.warned = true;
+                }
                 let actor = s.actor;
                 with_world(rt, sim, |rt| {
                     let list: Vec<(FormId, i32)> = paired.iter().map(|(i, n)| (*i, *n)).collect();
@@ -1271,6 +1288,19 @@ mod tests {
         // A list from the host that changed under it (the companion used an item) stands.
         let shown = with_unsent(&[(FormId(1), 4), (FormId(2), 3)], &last, &cur);
         assert_eq!(shown, vec![(FormId(1), 2), (FormId(2), 3), (FormId(9), 4)]);
+    }
+
+    #[test]
+    fn a_reply_keeps_worn_items_and_removes_only_what_the_player_took() {
+        let host = [(FormId(1), 1), (FormId(2), 1), (FormId(3), 1)];
+        let last = host.iter().copied().collect();
+        let mine = inv(&[]);
+        let cur = inv(&[(3, 1)]);
+        assert_eq!(shown_after_reply(&host, &last, &cur, &mine, &mine), host);
+
+        let mine_now = inv(&[(3, 1)]);
+        let shown = shown_after_reply(&host, &last, &inv(&[]), &mine, &mine_now);
+        assert_eq!(shown, vec![(FormId(1), 1), (FormId(2), 1)]);
     }
 
     #[test]
