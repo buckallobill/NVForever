@@ -165,7 +165,38 @@ fn spawn_model_entity(
     e.id()
 }
 
-/// Sync Phase 2C AI directives, runtime `.glb` world objects, and layered `.glb` model swaps.
+#[derive(Component)]
+pub(crate) struct StaticNif(String, u32);
+
+/// Keep the placement identifiable after StaticNif is consumed. Only its
+/// meshes carry RefVisual for picking.
+#[derive(Component)]
+pub(crate) struct StaticNifRoot(pub u32);
+
+/// Resolve game assets separately because ModelCtx also borrows the mesh/image stores.
+pub(crate) fn load_static_nifs(
+    pending: Query<(Entity, &StaticNif)>,
+    mut models: nvf_assets::model::ModelCtx,
+    mut commands: Commands,
+) {
+    for (root, StaticNif(path, id)) in &pending {
+        commands.entity(root).remove::<StaticNif>();
+        let Some(model) = models.model(path) else {
+            warn!("codemod: could not load {path} for {id:#010X}");
+            continue;
+        };
+        for shape in &model.shapes {
+            // Put the reference on each mesh so the normal bounds picker sees it.
+            commands.spawn((
+                ChildOf(root), CodemodContentVisual, RefVisual(*id),
+                Mesh3d(shape.mesh.clone()), MeshMaterial3d(shape.material.clone()),
+                Transform::from_matrix(Mat4::from(shape.transform)), Visibility::Inherited,
+            ));
+        }
+    }
+}
+
+/// Sync Phase 2C AI directives, runtime world objects and layered model swaps.
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub fn drive_codemod_content(
     mut commands: Commands,
@@ -205,7 +236,7 @@ pub fn drive_codemod_content(
     if epoch_changed || state.interior != interior {
         state.interior = interior;
         let mut wanted = bridge2c.runtime_visuals_snapshot();
-        // A board is local to its interior. Skip unresolved aliases too.
+        // Minigame props are local to their interior. Skip unresolved aliases too.
         wanted.retain(|&id, entry| {
             entry.mod_id != nvf_play::minigames::PACKAGE || sim.as_deref().is_some_and(|sim| {
                 sim.world.peek(fnv_sim::FormId(id)).is_some_and(|r| {
@@ -238,6 +269,20 @@ pub fn drive_codemod_content(
                 -entry.rotation[0],
             );
             let rot = space::view_rotation(game_rot);
+            let path = entry.model_asset.to_ascii_lowercase().replace('/', "\\");
+            if path.starts_with("meshes\\") && path.ends_with(".nif") {
+                // NIF vertices still use Z up, unlike glTF.
+                let transform = Transform {
+                    translation: pos,
+                    rotation: Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2) * game_rot,
+                    scale: Vec3::splat(entry.scale),
+                };
+                let entity = commands.spawn((
+                    StaticNif(path, ref_id), StaticNifRoot(ref_id), transform, Visibility::Inherited,
+                )).id();
+                state.runtime_entities.insert(ref_id, (entry, entity));
+                continue;
+            }
             let transform = Transform {
                 translation: pos,
                 rotation: rot,

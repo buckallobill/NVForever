@@ -20,6 +20,41 @@ local boards = {
     { "QJOffice", 2169.8, -542.5, 18805.7, 0 },
 }
 
+local knives = {
+    -- Original location. dinertable01NV (-422.4,-579.9), booths north and south of it:
+    -- the open side is east.
+    { "GSProspectorSaloonInterior", -379.1, -576.6, 3511.3, 90 },
+    -- Original location. East end of a long table (bottles and glasses run west);
+    -- stools stand along its south side.
+    { "MojaveOutpostBarracks01", 2191.5, 2072.0, 9404.0, 180 },
+    -- Original location. NVCasinoTableC (1695.5,842.7): the knife is on the rim between
+    -- the chairs at south and west, so the player stands out that way (bearing 205).
+    { "BCSaloonInterior", 1677.1, 803.8, 11448.2, 205 },
+    -- Original location. North edge of the bar top (items run south from y=1961);
+    -- open floor to the north.
+    { "FreesideAtomicWrangler", 2623.1, 1961.1, 13666.6, 0 },
+    -- Original location. West edge of the bar top; the stools stand on the west.
+    { "VikkiAndVance", 2817.0, 4646.3, 7374.3, -90 },
+}
+
+local function place(object, rows, pitch, height)
+    for _, row in ipairs(rows) do
+        local cell = forms.by_editor_id(row[1])
+        if cell then
+            local ref, err = content.spawn_world_ref({
+                base = object.form_id, cell = cell,
+                position = { x = row[2], y = row[3], z = row[4] + height },
+                rotation = { x = pitch, y = 0, z = math.rad(row[5]) }, scale = 1,
+            })
+            if not ref then
+                log.warn(row[1] .. ": " .. tostring(err and err.message))
+            end
+        else
+            log.warn("Minigame cell missing: " .. row[1])
+        end
+    end
+end
+
 function on_init()
     -- Our Big Horn board overlaps the vanilla bulletin board and target, as in the
     -- original mod. script.call("Disable", ref, {0}) needs the game.write permission.
@@ -35,19 +70,12 @@ function on_init()
         key = "dartboard", kind = "activator", name = "Dartboard",
         model = "assets/dartboard.glb",
     }))
-    for _, row in ipairs(boards) do
-        local cell = forms.by_editor_id(row[1])
-        if cell then
-            local ref, err = content.spawn_world_ref({
-                base = board.form_id, cell = cell,
-                position = { x = row[2], y = row[3], z = row[4] },
-                rotation = { x = 0, y = 0, z = math.rad(row[5]) }, scale = 1,
-            })
-            if not ref then
-                log.warn(row[1] .. ": " .. tostring(err and err.message))
-            end
-        else
-            log.warn("Dartboard cell missing: " .. row[1])
-        end
-    end
+    place(board, boards, 0, 0)
+    local knife = assert(content.define_world_object({
+        key = "fillet_knife", kind = "activator", name = "Five Finger Fillet",
+        model = [[meshes\weapons\1handmelee\combatknife.nif]],
+    }))
+    -- WeapKnifeCombat OBND extends to +25 Y. Pitch +90 sends +Y down,
+    -- leaving two units of blade embedded [design].
+    place(knife, knives, math.rad(90), 23)
 end

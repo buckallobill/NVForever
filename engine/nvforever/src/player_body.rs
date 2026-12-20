@@ -1400,6 +1400,14 @@ struct Drawn {
     /// One the first-person rig has its own of (arms, hands, gloves, the Pip-Boy): not
     /// seen while that rig's arms are up in front of the body.
     arm: bool,
+    /// Of an arm's shoulder or upper arm (body parts 3, 5 and their torso sections): the
+    /// Five Finger Fillet table camera looks down over the shoulders, where these filled the
+    /// bottom of the view; only forearms and hands are drawn there.
+    upper: bool,
+    /// Of the right arm from the shoulder to the wrist, not its hand (the fist round the
+    /// knife stays): the Five Finger Fillet table camera sees the knife hand, not the arm
+    /// reaching over the frame to it.
+    right: bool,
 }
 
 /// Where a layer's time is after going round the repeated part of its clip, `start` to
@@ -2318,6 +2326,12 @@ impl PlayerBody {
         self.script_rig(false)
     }
 
+    pub(crate) fn fillet_visibility(&mut self, head: bool, commands: &mut Commands, visibility: &mut Query<&mut Visibility>) {
+        let Some(body) = self.body.as_mut() else { return };
+        let hidden = body.third.seen.is_some_and(|seen| !seen.body);
+        show_rigs(body, commands, visibility, Seen::fillet(head), false, hidden);
+    }
+
     /// Where a player rig's root was posed this frame, before the first-person lens
     /// (`Rig::posed_root`): the rig's place in the world, as the scripts' world
     /// positions take it (`nif_mirror`).
@@ -2421,7 +2435,7 @@ impl PlayerBody {
     /// (`BODY_LAYER` when the third-person body is seen by the camera or before the first
     /// `show_rigs` pass; `SHADOW_LAYER` while hidden in first person) [design].
     pub fn third_person_layer(&self) -> RenderLayers {
-        let on = self.body.as_ref().and_then(|b| b.third.seen).is_none_or(|s| s.body);
+        let on = self.body.as_ref().and_then(|b| b.third.seen).is_none_or(|s| s.body && !s.arms_only);
         Seen::layer(on)
     }
 }
@@ -3490,6 +3504,150 @@ fn body_arm_shapes(u: &mut PartUse, meshes: &mut Assets<Mesh>, show: Option<Show
     arms
 }
 
+/// Whether partition body part `bp` may be a shoulder or an upper arm: the arms' torso
+/// sections (3000-6000) unless their weights say otherwise, the arm parts themselves (3-6)
+/// only by their weights, for those run from the shoulder to the wrist, hands included
+/// ([`first_person::is_arm_limb_part`]).
+fn is_upper_arm_part(bp: u16, weighted: Option<bool>) -> bool {
+    match bp {
+        3000 | 4000 | 5000 | 6000 => weighted.unwrap_or(true),
+        3..=6 => weighted == Some(true),
+        _ => false,
+    }
+}
+
+/// Whether a partition whose vertices weigh most on `top_bones` (each vertex's heaviest bone)
+/// lies on the shoulder and upper arm alone: none, or under a twentieth, of them on a forearm,
+/// its twist bone, the hand or a finger. `None` when no vertex has a bone to go by.
+fn upper_arm_weighted<'a>(top_bones: impl IntoIterator<Item = &'a str>) -> Option<bool> {
+    let (mut lower, mut all) = (0usize, 0usize);
+    for b in top_bones {
+        let n = b.to_ascii_lowercase();
+        all += 1;
+        if ["forearm", "foretwist", "hand", "finger"].iter().any(|k| n.contains(k)) {
+            lower += 1;
+        }
+    }
+    (all > 0).then_some(lower * 20 < all)
+}
+
+/// Per shape of part `u`, whether it is only a shoulder or upper arm of an arm shape
+/// (`arms`: per shape, as [`body_arm_shapes`]). A shape of both upper and lower partitions
+/// is split, the upper one pushed after the others. Forearms and hands (also the arm parts
+/// 3 and 5 that run down to the wrist) stay.
+fn body_upper_shapes(u: &mut PartUse, meshes: &mut Assets<Mesh>, arms: &[bool]) -> Vec<bool> {
+    let n = u.part.shapes.len().min(arms.len());
+    let mut upper = vec![false; u.part.shapes.len()];
+    for si in 0..n {
+        let s = &u.part.shapes[si];
+        if !arms[si] || s.cap {
+            continue;
+        }
+        let cpu = part_mesh(u, si, meshes);
+        let bones = s.skin.as_ref().map_or(&[][..], |(_, names)| names.as_slice());
+        let split: Vec<bool> = s
+            .partitions
+            .iter()
+            .map(|p| !p.cap && !p.indices.is_empty() && is_upper_arm_part(p.body_part, upper_arm_weighted(partition_top_bones(cpu, p, bones))))
+            .collect();
+        if !split.iter().any(|&x| x) {
+            continue;
+        }
+        if s.partitions.iter().zip(&split).all(|(p, &x)| x || p.cap || p.indices.is_empty()) {
+            upper[si] = true;
+            continue;
+        }
+        split_shape(u, meshes, si, &split);
+    }
+    upper.resize(u.part.shapes.len(), true);
+    upper
+}
+
+/// Whether partition body part `bp` is the right arm's (BP_RIGHTARM, BP_RIGHTARM2 and their
+/// torso sections).
+fn is_right_arm_part(bp: u16) -> bool {
+    matches!(bp, 5 | 6 | 5000 | 6000)
+}
+
+/// Whether a bone is of the hand: the hand itself or a finger (the thumb is `Finger0`).
+fn is_hand_bone(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    n.contains("hand") || n.contains("finger")
+}
+
+/// The heaviest skin bone of each vertex of `cpu` (`bones`: the skin's bone names).
+fn vertex_top_bones<'a>(cpu: &Mesh, bones: &'a [String]) -> Vec<Option<&'a str>> {
+    let (Some(VertexAttributeValues::Uint16x4(j)), Some(VertexAttributeValues::Float32x4(w))) =
+        (cpu.attribute(Mesh::ATTRIBUTE_JOINT_INDEX), cpu.attribute(Mesh::ATTRIBUTE_JOINT_WEIGHT))
+    else {
+        return Vec::new();
+    };
+    j.iter().zip(w).map(|(j, w)| {
+        let k = (0..4).max_by(|&a, &b| w[a].total_cmp(&w[b]))?;
+        bones.get(usize::from(j[k])).map(String::as_str)
+    }).collect()
+}
+
+/// Splits the triangles `indices` (3 vertices each) of a right arm partition into the hand's
+/// (two of three vertices weigh most on the hand or a finger) and the rest, the wrist, forearm
+/// and upper arm. `top`: each vertex's heaviest bone.
+fn split_hand_triangles(top: &[Option<&str>], indices: &[u32]) -> (Vec<u32>, Vec<u32>) {
+    let (mut hand, mut rest) = (Vec::new(), Vec::new());
+    for tri in indices.chunks_exact(3) {
+        let on_hand = tri.iter().filter(|&&v| top.get(v as usize).copied().flatten().is_some_and(is_hand_bone)).count();
+        if on_hand >= 2 { hand.extend_from_slice(tri) } else { rest.extend_from_slice(tri) }
+    }
+    (hand, rest)
+}
+
+/// Per shape of part `u` (`arms`: as [`body_arm_shapes`]; `upper`: as [`body_upper_shapes`]),
+/// whether it is the right arm's shoulder, upper arm or forearm without its hand. A right arm
+/// partition that also draws the hand is split by triangle, the hand's kept, and the shape is
+/// split by partition, the arm's draw pushed after the others.
+fn body_right_arm_shapes(u: &mut PartUse, meshes: &mut Assets<Mesh>, arms: &[bool], upper: &[bool]) -> Vec<bool> {
+    let n = u.part.shapes.len().min(arms.len()).min(upper.len());
+    let mut right = vec![false; u.part.shapes.len()];
+    for si in 0..n {
+        let s = &u.part.shapes[si];
+        if !arms[si] || upper[si] || s.cap || !s.partitions.iter().any(|p| !p.cap && is_right_arm_part(p.body_part)) {
+            continue;
+        }
+        let cpu = part_mesh(u, si, meshes);
+        let bones = s.skin.as_ref().map_or(&[][..], |(_, names)| names.as_slice());
+        let tops = vertex_top_bones(cpu, bones);
+        let (mut parts, mut split) = (Vec::new(), Vec::new());
+        for p in s.partitions.iter() {
+            if p.cap || p.indices.is_empty() || !is_right_arm_part(p.body_part) {
+                parts.push(p.clone());
+                split.push(false);
+                continue;
+            }
+            let (hand, rest) = split_hand_triangles(&tops, &p.indices);
+            if !rest.is_empty() {
+                parts.push(Partition { indices: rest, ..p.clone() });
+                split.push(true);
+            }
+            if !hand.is_empty() {
+                parts.push(Partition { indices: hand, ..p.clone() });
+                split.push(false);
+            }
+        }
+        if !split.iter().any(|&x| x) {
+            continue;
+        }
+        let all = parts.iter().zip(&split).all(|(p, &x)| x || p.cap || p.indices.is_empty());
+        Arc::make_mut(&mut u.part).shapes[si].partitions = Arc::new(parts);
+        if all {
+            right[si] = true;
+        } else {
+            split_shape(u, meshes, si, &split);
+        }
+    }
+    // The shapes a split pushed are the arm's draw.
+    right.resize(u.part.shapes.len(), true);
+    right
+}
+
 /// Per shape of part `u` of the third-person body, whether it is of the head (`whole`: the
 /// head itself, the hair or headgear, every shape; `by_shape`: a piece covering the upper
 /// body and a head slot, [`first_person::head_by_shape`], its hood alone). Of such a piece
@@ -3744,6 +3902,30 @@ fn build_rig(commands: &mut Commands, parent: Entity, world: &ActorWorld, ctx: &
         a.resize(h.len(), false);
         a
     }).collect();
+    // The arm shapes' shoulders and upper arms, split off (third person only; the table
+    // camera of Five Finger Fillet draws the forearms and hands alone).
+    let mut arms = arms;
+    let mut hide = hide;
+    let (upper, right): (Vec<Vec<bool>>, Vec<Vec<bool>>) = uses
+        .iter_mut()
+        .zip(arms.iter_mut().zip(hide.iter_mut()))
+        .map(|((_, u), (a, h))| {
+            if view != View::Third {
+                return (vec![false; a.len()], vec![false; a.len()]);
+            }
+            let up = body_upper_shapes(u, &mut ctx.models.meshes, a);
+            // A split pushed shapes after the others: the same arm shapes, not head ones.
+            a.resize(up.len(), true);
+            h.resize(up.len(), false);
+            // The right arm without its hand, likewise.
+            let right = body_right_arm_shapes(u, &mut ctx.models.meshes, a, &up);
+            a.resize(right.len(), true);
+            h.resize(right.len(), false);
+            let mut up = up;
+            up.resize(right.len(), false);
+            (up, right)
+        })
+        .unzip();
     let part_index: Vec<usize> = uses.iter().map(|(i, _)| *i).collect();
     let mut uses: Vec<PartUse> = uses.into_iter().map(|(_, u)| u).collect();
     if view == View::First {
@@ -3769,7 +3951,7 @@ fn build_rig(commands: &mut Commands, parent: Entity, world: &ActorWorld, ctx: &
         });
     }
     let drawn = (spawned.drawn.iter().zip(&spawned.part_of).zip(&spawned.shape_of))
-        .map(|((&entity, &p), &s)| Drawn { entity, head: hide[p][s], arm: arms[p][s] })
+        .map(|((&entity, &p), &s)| Drawn { entity, head: hide[p][s], arm: arms[p][s], upper: upper[p][s], right: right[p][s] })
         .collect();
     if view == View::Third {
         for ((&e, &p), &s) in spawned.drawn.iter().zip(&spawned.part_of).zip(&spawned.shape_of) {
@@ -5333,6 +5515,8 @@ fn clear_eye(from: Vec3, to: Vec3, hits: impl Iterator<Item = f32>, margin: f32)
 /// What of the third-person rig the camera sees. All of it casts the shadow.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Seen {
+    /// Restrict the table camera to the arm partitions and hands.
+    arms_only: bool,
     /// Any of it.
     body: bool,
     /// Its head, its arms and hands, the weapon on its `Weapon` node.
@@ -5365,9 +5549,13 @@ fn effect_bone_part(skel: &PreparedSkeleton, mut bone: usize) -> EffectPart {
 }
 
 impl Seen {
+    fn fillet(head: bool) -> Self {
+        Self { arms_only: !head, body: true, head, arms: true, weapon: false }
+    }
+
     fn effect_part(self, part: EffectPart) -> bool {
         self.body && match part {
-            EffectPart::Body => true,
+            EffectPart::Body => !self.arms_only,
             EffectPart::Head => self.head,
             EffectPart::Arms => self.arms,
         }
@@ -5381,7 +5569,7 @@ impl Seen {
     /// weapon is hidden while the arms rig holds it.
     fn upright(in_hand: bool, weapon_moving: bool, pipboy_up: bool) -> Self {
         let arms_up = in_hand || weapon_moving || pipboy_up;
-        Seen { body: true, head: false, arms: !arms_up, weapon: !in_hand }
+        Seen { arms_only: false, body: true, head: false, arms: !arms_up, weapon: !in_hand }
     }
 
     /// Seen on furniture: in third person all of it, in first person all but the head
@@ -5390,7 +5578,7 @@ impl Seen {
     /// hand by the face (`DynamicIdle_Sleep`, docs/spec-notes/furniture.md §7), and with
     /// the eye at the posed head that hand hung in front of the view (#6956) [design].
     fn on_furniture(third_view: bool, drawn: bool, out_of_view: bool, lying: bool) -> Self {
-        Seen { body: (third_view || drawn) && !out_of_view, head: third_view, arms: third_view || !lying, weapon: true }
+        Seen { arms_only: false, body: (third_view || drawn) && !out_of_view, head: third_view, arms: third_view || !lying, weapon: true }
     }
 
     /// The render layer of a drawn entity: the seen body's when the camera sees it, else
@@ -5401,13 +5589,13 @@ impl Seen {
     }
 
     fn part(self, d: &Drawn) -> bool {
-        self.body && (self.head || !d.head) && (self.arms || !d.arm)
+        self.body && (!self.arms_only || (d.arm && !d.upper && !d.right)) && (self.head || !d.head) && (self.arms || !d.arm)
     }
 
     /// A shape of the weapon model: the ones on a bone of their own (the minigun's
     /// backpack) are seen with the body.
     fn weapon_part(self, p: &WeaponPart) -> bool {
-        self.body && (self.weapon || p.on_bone)
+        self.body && !self.arms_only && (self.weapon || p.on_bone)
     }
 }
 
@@ -5415,7 +5603,7 @@ impl Seen {
 ///
 /// `hidden` (photo mode's Hide Player): neither is seen, whatever the view.
 fn show_rigs(body: &mut Body, commands: &mut Commands, visibility: &mut Query<&mut Visibility>, seen: Seen, first: bool, hidden: bool) {
-    let (seen, first) = if hidden { (Seen { body: false, head: false, arms: false, weapon: false }, false) } else { (seen, first) };
+    let (seen, first) = if hidden { (Seen { arms_only: false, body: false, head: false, arms: false, weapon: false }, false) } else { (seen, first) };
     let third = &mut body.third;
     if third.seen != Some(seen) {
         for d in &third.drawn {
@@ -5941,7 +6129,7 @@ fn drive_body(
         state.weapon_aim = None;
         // The third-person body motion starts again from rest when the body is the player's.
         state.motion.third.reset();
-        show_rigs(body, &mut commands, &mut visibility, Seen { body: true, head: death.third_person() || knock.ragdolled(), arms: true, weapon: true }, false, hidden);
+        show_rigs(body, &mut commands, &mut visibility, Seen { arms_only: false, body: true, head: death.third_person() || knock.ragdolled(), arms: true, weapon: true }, false, hidden);
         return;
     }
     let (time, real) = time;
@@ -6056,7 +6244,7 @@ fn drive_body(
         state.muzzle_entity = None;
         state.casing_entity = None;
         state.weapon_aim = None;
-        show_rigs(body, &mut commands, &mut visibility, Seen { body: false, head: false, arms: false, weapon: false }, false, hidden);
+        show_rigs(body, &mut commands, &mut visibility, Seen { arms_only: false, body: false, head: false, arms: false, weapon: false }, false, hidden);
         return;
     }
     if let Some(o) = furniture.0.as_ref() {
@@ -6154,7 +6342,15 @@ fn drive_body(
         state.muzzle_entity = None;
         state.casing_entity = None;
         state.weapon_aim = None;
-        show_rigs(body, &mut commands, &mut visibility, Seen::on_furniture(third_view, own_body, state.out_of_view, o.lying), false, hidden);
+        let seen = if o.serial == crate::fillet_stage::SERIAL {
+            // Forearms and hands alone from the first frame of the move in: the whole rig
+            // showed the head, hat and torso to the camera on its way to the table. The
+            // stage's blend (`fillet_visibility`) brings the body back on the way out.
+            Seen::fillet(false)
+        } else {
+            Seen::on_furniture(third_view, own_body, state.out_of_view, o.lying)
+        };
+        show_rigs(body, &mut commands, &mut visibility, seen, false, hidden);
         return;
     }
     if body.third.furniture.take().is_some() {
@@ -6995,7 +7191,7 @@ fn drive_body(
         Seen::upright(m.hands.in_hand, m.hands.phase != WeaponPhase::Holstered, pipboy.is_some())
     } else {
         // The glance checked: the weapon in the hand is not seen (`pipboy_check.rs`).
-        Seen { body: third_view || !has_first, head: third_view || has_first, arms: true, weapon: !(m.hands.in_hand && check.0.hides_weapon()) }
+        Seen { arms_only: false, body: third_view || !has_first, head: third_view || has_first, arms: true, weapon: !(m.hands.in_hand && check.0.hides_weapon()) }
     };
     // Through a scope the arms rig is not drawn (docs/spec-notes/weapon-scopes.md §2),
     // unless the scope is shown in its lens (3D scopes) or the active scope NIF has zero
@@ -8066,11 +8262,11 @@ mod tests {
             skeleton: String::new(), skel: Arc::new(PreparedSkeleton::default()), nodes: vec![root], base_scale: 1.0,
         });
         let mut pb = PlayerBody::synthetic_script_models(rig(third), Some(rig(first)));
-        pb.body.as_mut().unwrap().third.drawn.push(Drawn { entity: sleeve, head: false, arm: true });
+        pb.body.as_mut().unwrap().third.drawn.push(Drawn { entity: sleeve, head: false, arm: true, upper: false, right: false });
         world.insert_resource(pb);
         for outside in [true, false] {
             world.run_system_once(move |mut pb: ResMut<PlayerBody>, mut commands: Commands, mut vis: Query<&mut Visibility>| {
-                let seen = Seen { body: outside, head: true, arms: true, weapon: true };
+                let seen = Seen { arms_only: false, body: outside, head: true, arms: true, weapon: true };
                 show_rigs(pb.body.as_mut().unwrap(), &mut commands, &mut vis, seen, !outside, false);
             }).unwrap();
         }
@@ -8079,6 +8275,62 @@ mod tests {
         world.run_system_once(sync_third_layers).unwrap();
         assert_eq!(world.get::<RenderLayers>(sleeve), Some(&RenderLayers::layer(SHADOW_LAYER)));
         assert!(world.resource::<PlayerBody>().first_person_drawn());
+    }
+
+    #[test]
+    fn fillet_restores_head_and_torso_together() {
+        let normal = Seen::fillet(true);
+        for (head, arm, visible) in [(false, true, true), (true, false, false), (false, false, false)] {
+            let shape = Drawn { entity: Entity::PLACEHOLDER, head, arm, upper: false, right: false };
+            assert_eq!(Seen::fillet(false).part(&shape), visible);
+            assert!(normal.part(&shape));
+        }
+        // Arms only while the stage is up: forearms and hands, not shoulders or upper arms.
+        let upper = Drawn { entity: Entity::PLACEHOLDER, head: false, arm: true, upper: true, right: false };
+        assert!(!Seen::fillet(false).part(&upper));
+        assert!(Seen::fillet(true).part(&upper));
+        assert!(Seen::fillet(false).part(&Drawn { upper: false, ..upper }));
+        // The right forearm is hidden with the stage up, the fist stays; both return after it.
+        let forearm = Drawn { upper: false, right: true, ..upper };
+        assert!(!Seen::fillet(false).part(&forearm));
+        assert!(Seen::fillet(true).part(&forearm));
+        assert!(Seen::fillet(false).part(&Drawn { right: false, ..forearm }));
+    }
+
+    #[test]
+    fn right_arm_partitions_lose_their_arm_and_keep_the_hand() {
+        assert!([5, 6, 5000, 6000].into_iter().all(is_right_arm_part));
+        assert!(![0, 3, 4, 3000, 4000, 7].into_iter().any(is_right_arm_part));
+        // Two triangles on the hand and fingers, a cuff triangle on the forearm, one on the upper arm.
+        let top = [
+            Some("Bip01 R Hand"), Some("Bip01 R Finger1"), Some("Bip01 R Finger0"),
+            Some("Bip01 R Forearm"), Some("Bip01 R UpperArm"), None,
+            Some("Bip01 R Hand"), Some("Bip01 R Forearm"), Some("Bip01 R Finger2"),
+        ];
+        let indices = [0, 1, 2, 3, 4, 5, 6, 7, 8, 0, 3, 4];
+        let (hand, rest) = split_hand_triangles(&top, &indices);
+        assert_eq!(hand, vec![0, 1, 2, 6, 7, 8]);
+        assert_eq!(rest, vec![3, 4, 5, 0, 3, 4]);
+    }
+
+    #[test]
+    fn upper_arm_partitions_are_the_shoulders_and_upper_arms_only() {
+        // The arm parts 3-6 run to the wrist: upper only when no vertex weighs on the forearm or hand.
+        for (bp, weighted, upper) in [
+            (3000, None, true), (6000, Some(true), true), (5000, Some(false), false),
+            (3, Some(true), true), (5, Some(true), true), (3, Some(false), false), (5, None, false),
+            (4, Some(true), true), (0, Some(true), false), (1000, None, false),
+        ] {
+            assert_eq!(is_upper_arm_part(bp, weighted), upper, "{bp} {weighted:?}");
+        }
+    }
+
+    #[test]
+    fn upper_arm_weights_keep_the_forearm_and_hand() {
+        assert_eq!(upper_arm_weighted(["Bip01 L UpperArm", "Bip01 L UpArmTwistBone", "Bip01 L Clavicle"]), Some(true));
+        assert_eq!(upper_arm_weighted(["Bip01 R UpperArm", "Bip01 R Forearm", "Bip01 R Hand"]), Some(false));
+        assert_eq!(upper_arm_weighted(["Bip01 L Hand"]), Some(false));
+        assert_eq!(upper_arm_weighted(std::iter::empty::<&str>()), None);
     }
 
     #[test]
@@ -8113,7 +8365,7 @@ mod tests {
             ..Default::default()
         };
         world.insert_resource(pb);
-        let seen = Seen { body: false, head: true, arms: true, weapon: true };
+        let seen = Seen { arms_only: false, body: false, head: true, arms: true, weapon: true };
         world.run_system_once(move |mut pb: ResMut<PlayerBody>, mut commands: Commands, mut vis: Query<&mut Visibility>| {
             show_rigs(pb.body.as_mut().unwrap(), &mut commands, &mut vis, seen, true, false);
         }).unwrap();
@@ -8132,9 +8384,9 @@ mod tests {
         // Weapon away, Pip-Boy down: the body's own arms are seen.
         assert!(Seen::upright(false, false, false).arms);
         // Weapon away, Pip-Boy up: the arms rig's raised arm stands in for them (#1523).
-        assert_eq!(Seen::upright(false, false, true), Seen { body: true, head: false, arms: false, weapon: true });
+        assert_eq!(Seen::upright(false, false, true), Seen { arms_only: false, body: true, head: false, arms: false, weapon: true });
         // Weapon out or moving, as before.
-        assert_eq!(Seen::upright(true, true, false), Seen { body: true, head: false, arms: false, weapon: false });
+        assert_eq!(Seen::upright(true, true, false), Seen { arms_only: false, body: true, head: false, arms: false, weapon: false });
         assert!(!Seen::upright(false, true, false).arms);
     }
 
@@ -8142,11 +8394,11 @@ mod tests {
     fn on_a_bed_the_bodys_arms_are_hidden_from_the_first_person_view() {
         // #6956: first person with the body drawn, on a bed (getting on, lying, getting
         // off): the body but neither its head nor its arms.
-        assert_eq!(Seen::on_furniture(false, true, false, true), Seen { body: true, head: false, arms: false, weapon: true });
+        assert_eq!(Seen::on_furniture(false, true, false, true), Seen { arms_only: false, body: true, head: false, arms: false, weapon: true });
         // On a seat the arms stay seen, as before.
-        assert_eq!(Seen::on_furniture(false, true, false, false), Seen { body: true, head: false, arms: true, weapon: true });
+        assert_eq!(Seen::on_furniture(false, true, false, false), Seen { arms_only: false, body: true, head: false, arms: true, weapon: true });
         // Third person on a bed: all of it.
-        assert_eq!(Seen::on_furniture(true, false, false, true), Seen { body: true, head: true, arms: true, weapon: true });
+        assert_eq!(Seen::on_furniture(true, false, false, true), Seen { arms_only: false, body: true, head: true, arms: true, weapon: true });
         // First person, body not drawn (or out of view): nothing of it, bed or not.
         for lying in [false, true] {
             assert!(!Seen::on_furniture(false, false, false, lying).body);
@@ -8194,11 +8446,11 @@ mod tests {
     #[test]
     fn effect_addons_follow_first_person_headless_and_third_person_parts() {
         let parts = [EffectPart::Body, EffectPart::Head, EffectPart::Arms];
-        let first = Seen { body: false, head: true, arms: true, weapon: true };
+        let first = Seen { arms_only: false, body: false, head: true, arms: true, weapon: true };
         assert_eq!(parts.map(|p| first.effect_part(p)), [false, false, false]);
-        let headless = Seen { body: true, head: false, arms: false, weapon: false };
+        let headless = Seen { arms_only: false, body: true, head: false, arms: false, weapon: false };
         assert_eq!(parts.map(|p| headless.effect_part(p)), [true, false, false]);
-        let third = Seen { body: true, head: true, arms: true, weapon: true };
+        let third = Seen { arms_only: false, body: true, head: true, arms: true, weapon: true };
         assert_eq!(parts.map(|p| third.effect_part(p)), [true, true, true]);
         assert!(!PlayerBody::default().sees_effect(EffectPart::Body));
     }

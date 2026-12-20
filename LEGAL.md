@@ -184,14 +184,15 @@ Our first-party code mod supplies the boards and placements. The dart and audio
 come from the player's base game. No Nexus install is required for darts.
 Existing boards from Luke2172's plugin remain playable.
 
-**Five Finger Fillet.** Fillet still uses the mod's records, models and sounds, which
-players install from Nexus Mods. NVForever reimplements the game from clean-room notes.
-No mod files or script text are shipped.
+**Five Finger Fillet.** Inspired by Luke2172's [Five Finger Fillet](https://www.nexusmods.com/newvegas/mods/100243),
+NVForever uses its own placements and hand poses with the player's vanilla combat
+knife and impact sounds. Existing knives from Luke2172's plugin remain playable.
 
 **How.** Our code for each game is a clean-room reimplementation written from the mod's
 public files (its scripts, menus, plugin and meshes), described first in plain language in
 `docs/spec-notes/pool.md`, `darts.md` and `fillet.md`. No script text is copied, and no file
-of the mods is shipped. The credit is in those notes.
+of the mods is shipped. None of the three Nexus mods is required to play pool,
+darts or Five Finger Fillet. The credit is in those notes.
 
 ## Licence
 

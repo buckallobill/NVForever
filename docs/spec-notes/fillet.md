@@ -1,8 +1,20 @@
-# Five Finger Fillet (Nexus 100243, version 2; plugin "Knife Minigame.esp"): rules extraction
+# Five Finger Fillet
 
-NVForever's fillet game is inspired by Luke2172's *Five Finger Fillet*. For now it still
-plays with the mod's records, models and sounds, installed from Nexus Mods; the notes
-below describe that plugin.
+NVForever's solo and co-op game is inspired by Luke2172's *Five Finger Fillet*.
+No Nexus mod is required for fillet, darts or pool. The first-party
+`nvforever-minigames` package places knives on vanilla tables. The engine uses
+the base game's combat knife, idle and four knife impacts.
+
+**Current staging [design].** The row centre lies directly below the knife grip.
+The player's heading defines forward. The palm rests seven units behind the row,
+three units above the surface to allow for skin depth measured in
+`armwrestle_free_arm.rs`. The four fingers fan between five gaps spaced four
+units apart, with a shorter reach at the little finger and thumb. The same row
+drives the HUD and blade contact. The rules clock determines when the tip reaches
+the surface. The placement log reports the downward collision ray after cell load.
+
+The following historical observations describe the inspiration, including its
+plugin and assets. They are not installation instructions.
 
 **Credit.** *Five Finger Fillet* by [Luke2172](https://www.nexusmods.com/newvegas/users/523258)
 ([Ko-fi](https://ko-fi.com/luke2172)), version 2, Nexus Mods

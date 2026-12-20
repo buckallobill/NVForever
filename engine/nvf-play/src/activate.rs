@@ -343,7 +343,7 @@ pub(crate) fn find_target(
     let (eye, dir) = crate::control::Crosshair::ray(crosshair.as_ref(), player.eye(), player.look_dir());
     let mut picker=TargetPicker {
         interior: location.as_deref().and_then(|loc| loc.interior),
-        native_darts: crate::coop_tables::darts_on(tables.as_deref(), extra.as_deref()),
+        native_minigames: crate::coop_tables::darts_on(tables.as_deref(), extra.as_deref()),
         pool_on: crate::coop_tables::native_pool_on(tables.as_deref(), extra.as_deref()),
         phys:phys.as_deref_mut(),sim:&mut sim,play:&play,
         visuals:&visuals,script:script.as_deref_mut(),talkers:&mut talkers,parts:parts.as_deref(),combat:combat.as_deref(),talk:talk.as_deref(),bindings:Some(&*input.bindings),here:place.here(),p2b_hooks:p2b_hooks.as_deref_mut()};
@@ -477,7 +477,7 @@ struct TargetPicker<'a,'w,'s>{
     /// The place picks keep to ([`PickPlace::here`]).
     here:Option<crate::Location>,
     interior: Option<u32>,
-    native_darts: bool,
+    native_minigames: bool,
     p2b_hooks: Option<&'a mut crate::codemod_p2b::Phase2bEventQueue>,
 }
 impl TargetPicker<'_,'_,'_>{
@@ -568,7 +568,7 @@ impl TargetPicker<'_,'_,'_>{
     let mut bounds: Vec<pick::BoxSpan> = bounds.map(|(id, entry, exit)| (id, entry, exit, sim.is_actor(id))).collect();
     // The glTF root has no mesh bounds. Offer the scoring face through the
     // normal bounds picker, including its collision and touch sight checks.
-    if let Some(cell) = self.interior.filter(|_| self.native_darts) {
+    if let Some(cell) = self.interior.filter(|_| self.native_minigames) {
         let id = crate::minigames::board_ref(FormId(cell));
         if let Some(r) = sim.world.peek(id).filter(|r| r.cell == Some(FormId(cell)) && r.enabled() && !r.deleted()) {
             if crate::minigames::is_board(sim, id.0) {
@@ -803,9 +803,16 @@ impl TargetPicker<'_,'_,'_>{
     let game = script.as_deref().and_then(|s| s.rt.as_ref()).map(|rt| &rt.game);
     let chosen = chosen.and_then(|(Pick { form_id, distance, source }, (name, mut action))| {
         if crate::minigames::is_board(sim, form_id) {
-            if self.native_darts {
+            if self.native_minigames {
                 action = Action::Custom(tr("Play Darts").into());
             } else if sim.base_of(form_id) == sim.forms.content_form(crate::minigames::PACKAGE, crate::minigames::BOARD_KEY) {
+                return None;
+            }
+        }
+        if crate::minigames::is_knife(sim, form_id) {
+            if self.native_minigames {
+                action = Action::Custom(tr("Play Five Finger Fillet").into());
+            } else if sim.base_of(form_id) == sim.forms.content_form(crate::minigames::PACKAGE, crate::minigames::KNIFE_KEY) {
                 return None;
             }
         }
@@ -1493,13 +1500,14 @@ pub(crate) fn activate(
         info!("activate 0x{:08X} {}: nothing to do (an inaccessible door)", t.form_id, t.name);
         return;
     }
-    // [design] Solo pool and solo darts open without a session; the other matches require co-op.
+    // [design] Solo pool, darts and fillet open without a session; the other matches require co-op.
     // In a session the host decides for all of them.
     let tables = match_tables.as_deref();
     let extra = match_extra.as_deref();
     if (crate::coop_tables::native_on(tables, extra) && crate::minigames::claims(&sim, t.form_id))
         || (crate::coop_tables::native_pool_on(tables, extra) && crate::pool::is_table(&sim, t.form_id))
-        || (crate::coop_tables::darts_on(tables, extra) && crate::minigames::is_board(&sim, t.form_id))
+        || (crate::coop_tables::darts_on(tables, extra)
+            && (crate::minigames::is_board(&sim, t.form_id) || crate::minigames::is_knife(&sim, t.form_id)))
     {
         sounds.write(crate::world_sounds::Activated { reference: t.form_id });
         info!("activate 0x{:08X} {}: a native game table", t.form_id, t.name);

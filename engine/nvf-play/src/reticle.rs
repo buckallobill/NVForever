@@ -231,7 +231,7 @@ impl Prompt {
         // place of the action word; not over a lock or an inaccessible door
         // (docs/spec-notes/cells-refs.md §3) [hypothesis: which states it replaces].
         let fixed = matches!(t.action, Action::Locked { .. } | Action::UsePassword | Action::Unlock | Action::Name | Action::Hostile | Action::Inaccessible | Action::Revive { .. } | Action::Player)
-            || (matches!(t.action, Action::Custom(_)) && crate::minigames::is_board(sim, t.form_id));
+            || (matches!(t.action, Action::Custom(_)) && (crate::minigames::is_board(sim, t.form_id) || crate::minigames::is_knife(sim, t.form_id)));
         if !fixed {
             if let Some(p) = activation_prompt(sim, t.form_id) {
                 action = p;
