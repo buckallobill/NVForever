@@ -2453,7 +2453,9 @@ fn hit_view(h: &RelayedHit) -> HitView {
         blast: h.more.blast.map_or(0, |b| b.0),
         poison: h.more.poison.map_or(0, |p| p.0),
         // Both or neither: a point alone gives no push, a way alone no place on the body.
-        at: h.more.hit_pos.zip(h.more.hit_dir.and_then(fnv_game::combat::unit_hit_dir)).map(|(point, dir)| HitAt { point, dir }),
+        at: h.more.hit_pos.zip(h.more.hit_dir.and_then(fnv_game::combat::unit_hit_dir)).map(|(point, dir)| HitAt {
+            point, dir, vehicle: h.more.vehicle.map(|(net, projectile, normal)| net::VehicleContact { net, projectile, normal }),
+        }),
     }
 }
 
@@ -2468,6 +2470,7 @@ fn relayed_hit(h: &HitView) -> RelayedHit {
         power: h.power,
         limb: h.limb.map(|l| fnv_game::combat::LimbHit { condition: l.condition, health_percent: l.health_percent, damage: l.damage, points: l.points }),
         more: HitMore {
+            vehicle: h.at.and_then(|at| at.vehicle).map(|v| (v.net, v.projectile, v.normal)),
             ammo: Some(h.ammo).filter(|&a| a != 0).map(FormId),
             blast: Some(h.blast).filter(|&b| b != 0).map(FormId),
             poison: Some(h.poison).filter(|&p| p != 0).map(FormId),
@@ -2795,7 +2798,14 @@ fn take_events(
             // actor's (module notes).
             Event::Hit { id, hit, .. } if is_host => {
                 let mut h = relayed_hit(&hit);
-                let by = coop.peers.get(&id).and_then(|p| p.actor).unwrap_or(FormId::PLAYER_REF);
+                if let Some((net, _, _)) = h.more.vehicle {
+                    // A guest's proxy, body and VATS reference are all local IDs.
+                    let Some(reference) = combat.as_deref().and_then(|c| c.phase4b.as_ref())
+                        .and_then(|b| b.vehicle_ref_for_host_token(net)) else { continue };
+                    h.target = FormId(reference);
+                }
+                let fallback = if h.more.vehicle.is_some() { FormId(0) } else { FormId::PLAYER_REF };
+                let by = coop.peers.get(&id).and_then(|p| p.actor).unwrap_or(fallback);
                 // A guest draws the other players as puppets (`PUPPET_REF` + their id)
                 // and its hits on them name the puppet: here it is the player itself,
                 // the host's player or that guest's actor.
@@ -4133,7 +4143,7 @@ fn follow_npcs(
             // Nor is a shot into a static (a wall, a rock): the host takes object hits only
             // on what can be moved, opened or used (`checks::hit`); 889 were refused in 55
             // co-op pilot chains, 2026-12-01 [observed].
-            let static_thing = h.location == HitView::OBJECT
+            let static_thing = h.more.vehicle.is_none() && h.location == HitView::OBJECT
                 && sim.as_deref().is_some_and(|s| {
                     use checks::HostWorld as _;
                     checks::SimWorld { sim: s, combat: None, phys: None }.thing(h.target.0).is_some_and(|t| matches!(t.kind, checks::ThingKind::Actor | checks::ThingKind::Other))
@@ -7297,7 +7307,7 @@ mod tests {
                 critical: true,
                 power: true,
                 limb: Some(limb),
-                more: HitMore { ammo: Some(FormId(0x210)), blast: Some(FormId(0x230)), poison: Some(FormId(0x220)), sneak_attack: true, hit_pos: Some([10.0, -20.5, 64.0]), hit_dir: Some([0.0, 1.0, 0.0]) },
+                more: HitMore { vehicle: None, ammo: Some(FormId(0x210)), blast: Some(FormId(0x230)), poison: Some(FormId(0x220)), sneak_attack: true, hit_pos: Some([10.0, -20.5, 64.0]), hit_dir: Some([0.0, 1.0, 0.0]) },
             },
             RelayedHit { target: FormId(7), dealt: 0.0, weapon: None, location: -1, critical: false, power: false, limb: None, more: HitMore { blast: Some(FormId(0x230)), ..HitMore::default() } },
             RelayedHit { target: FormId(7), dealt: 0.0, weapon: None, location: -1, critical: false, power: false, limb: None, more: HitMore::default() },

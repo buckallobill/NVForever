@@ -185,7 +185,11 @@ pub fn check_hit(ctx: &Ctx, hit: &HitView) -> Verdict {
         }
     }
     let Some(last) = ctx.last else { return rule(why::NO_STATE) };
-    if !holds(&last, hit.weapon, ctx.now) {
+    // A mod-spawned projectile has no equipped weapon. Only the vehicle
+    // notification path accepts it, after resolving a live host handle.
+    let mod_shot = hit.weapon == 0 && hit.location == HitView::OBJECT
+        && hit.at.is_some_and(|at| at.vehicle.is_some());
+    if !mod_shot && !holds(&last, hit.weapon, ctx.now) {
         return rule(why::HIT_WEAPON_HELD);
     }
     if hit.at.is_some_and(|at| distance(at.point, last.feet) > BLAST_REACH) {
@@ -582,7 +586,7 @@ mod tests {
         assert_eq!(check_hit(&c, &HitView { blast: BAD, ..hit() }), refused(why::HIT_BLAST_FORM));
         assert_eq!(check_hit(&c, &HitView { poison: BAD, ..hit() }), refused(why::HIT_POISON_FORM));
         // Where it struck is somewhere a shot of the guest's could reach.
-        let at = |point| Some(HitAt { point, dir: [0.0, 1.0, 0.0] });
+        let at = |point| Some(HitAt { vehicle: None, point, dir: [0.0, 1.0, 0.0] });
         assert_eq!(check_hit(&c, &HitView { at: at([500.0, 2_000.0, 150.0]), ..hit() }), Verdict::Accept);
         assert_eq!(check_hit(&c, &HitView { at: at([BLAST_REACH * 2.0, 0.0, 0.0]), ..hit() }), refused(why::HIT_POINT));
         // A weapon, but not the one in hand; fists while holding a gun.

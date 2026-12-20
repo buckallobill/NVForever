@@ -243,6 +243,7 @@ pub enum EventKindV02 {
     VehicleImpact = 1 << 17,
     VehicleAiArrived = 1 << 18,
     VehicleJointBroken = 1 << 19,
+    VehicleHit = 1 << 20,
 }
 
 impl EventKindV02 {
@@ -321,6 +322,16 @@ pub enum EventV02 {
         mods: u32,
         origin: Option<[f32; 3]>,
         dir: Option<[f32; 3]>,
+    },
+    VehicleHit {
+        vehicle: u64,
+        point: [f32; 3],
+        normal: [f32; 3],
+        damage: f32,
+        weapon: u32,
+        projectile: u32,
+        shooter: u32,
+        hitscan: bool,
     },
     ProjectileHit {
         shooter: u32,
@@ -457,6 +468,7 @@ impl EventV02 {
     pub const fn kind(&self) -> EventKindV02 {
         match self {
             Self::WeaponFire { .. } => EventKindV02::WeaponFire,
+            Self::VehicleHit { .. } => EventKindV02::VehicleHit,
             Self::ProjectileHit { .. } => EventKindV02::ProjectileHit,
             Self::Jump { .. } => EventKindV02::Jump,
             Self::Reload { .. } => EventKindV02::Reload,

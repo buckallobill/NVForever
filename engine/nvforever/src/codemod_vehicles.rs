@@ -353,6 +353,7 @@ pub fn drive_vehicles(
             }
             if let Some(p4b) = p4b.as_deref() {
                 p4b.bind_vehicle_ref(item.token, ref_id);
+                p4b.bind_vehicle_body(item.phys_id, ref_id);
                 p4b.update_bound_object_pose(ref_id, item.pos);
             }
             state.vehicles.insert(
@@ -373,6 +374,7 @@ pub fn drive_vehicles(
         if let Some(rv) = state.vehicles.get_mut(&item.token) {
             let tf = chassis_transform(item.pos, item.rot, rv.model_rot, rv.model_scale);
             if let Some(p4b) = p4b.as_deref() {
+                p4b.bind_vehicle_net(rv.ref_id, item.net);
                 p4b.update_bound_object_pose(rv.ref_id, item.pos);
             }
             let dx = item.pos[0] - rv.last_collider_pos[0];

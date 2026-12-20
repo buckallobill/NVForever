@@ -1282,9 +1282,16 @@ fn from_wit_event_kind_v02(kind: events_v02::EventKindV02) -> phase2b::EventKind
     }
 }
 
-pub(super) fn to_wit_event_v02(event: &phase2b::EventV02) -> events_v02::EventV02 {
+// Keep the original event variant unchanged for already compiled components.
+#[derive(Clone)]
+pub(super) enum EventCallback {
+    Standard(events_v02::EventV02),
+    VehicleHit(events_v02::VehicleHitInfo),
+}
+
+pub(super) fn to_wit_event_v02(event: &phase2b::EventV02) -> EventCallback {
     use phase2b::EventV02 as E;
-    match event {
+    EventCallback::Standard(match event {
         E::WeaponFire {
             shooter,
             weapon,
@@ -1299,6 +1306,18 @@ pub(super) fn to_wit_event_v02(event: &phase2b::EventV02) -> events_v02::EventV0
             mods: *mods,
             origin: origin.map(to_wit_vec3),
             dir: dir.map(to_wit_vec3),
+        }),
+        E::VehicleHit {
+            vehicle, point, normal, damage, weapon, projectile, shooter, hitscan,
+        } => return EventCallback::VehicleHit(events_v02::VehicleHitInfo {
+            vehicle: *vehicle,
+            point: to_wit_vec3(*point),
+            normal: to_wit_vec3(*normal),
+            damage: *damage,
+            weapon: *weapon,
+            projectile: *projectile,
+            shooter: *shooter,
+            hitscan: *hitscan,
         }),
         E::ProjectileHit {
             shooter,
@@ -1511,7 +1530,7 @@ pub(super) fn to_wit_event_v02(event: &phase2b::EventV02) -> events_v02::EventV0
             vehicle_a_token: *vehicle_a_token,
             reason: reason.clone(),
         }),
-    }
+    })
 }
 
 pub(super) fn p2b_host_err(msg: String) -> types::Error {
@@ -2366,33 +2385,31 @@ impl spatial_query::Host for Data {
 }
 
 impl events_v02::Host for Data {
+    fn set_vehicle_hit_subscription(&mut self, enabled: bool) -> Result<(), types::Error> {
+        self.set_event_subscription(phase2b::EventKindV02::VehicleHit, enabled)
+    }
+
     fn subscribe(&mut self, kind: events_v02::EventKindV02) -> Result<(), types::Error> {
-        self.v02_stage("events-v02", "events", true)?;
-        let k = from_wit_event_kind_v02(kind);
-        self.extensions.events_v02_mask |= k.bit();
-        let owner = self.scope.owner.clone();
-        self.scope.state().record_phase2b_command(
-            &owner,
-            Phase2bCommand::SubscribeEventV02 {
-                owner: owner.clone(),
-                kind: k,
-            },
-        );
-        Ok(())
+        self.set_event_subscription(from_wit_event_kind_v02(kind), true)
     }
 
     fn unsubscribe(&mut self, kind: events_v02::EventKindV02) -> Result<(), types::Error> {
-        self.v02_stage("events-v02", "events", false)?;
-        let k = from_wit_event_kind_v02(kind);
-        self.extensions.events_v02_mask &= !k.bit();
+        self.set_event_subscription(from_wit_event_kind_v02(kind), false)
+    }
+}
+
+impl Data {
+    fn set_event_subscription(&mut self, kind: phase2b::EventKindV02, enabled: bool) -> Result<(), types::Error> {
+        self.v02_stage("events-v02", "events", enabled)?;
         let owner = self.scope.owner.clone();
-        self.scope.state().record_phase2b_command(
-            &owner,
-            Phase2bCommand::UnsubscribeEventV02 {
-                owner: owner.clone(),
-                kind: k,
-            },
-        );
+        let command = if enabled {
+            self.extensions.events_v02_mask |= kind.bit();
+            Phase2bCommand::SubscribeEventV02 { owner: owner.clone(), kind }
+        } else {
+            self.extensions.events_v02_mask &= !kind.bit();
+            Phase2bCommand::UnsubscribeEventV02 { owner: owner.clone(), kind }
+        };
+        self.scope.state().record_phase2b_command(&owner, command);
         Ok(())
     }
 }

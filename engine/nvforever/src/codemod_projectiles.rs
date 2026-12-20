@@ -55,6 +55,7 @@ struct LiveProjectile {
     vel: Vec3, // Fallout Z-up velocity
     age: f32,
     bounces_left: u8,
+    reported_vehicle: bool,
 }
 
 struct ImpactFlash {
@@ -385,6 +386,13 @@ fn steer_toward(vel: Vec3, to_target: Vec3, max_turn_rad: f32) -> Vec3 {
     }
 }
 
+type ProjectileCombat<'w> = (
+    Option<Res<'w, Combat>>,
+    Option<Res<'w, nvf_play::codemod_p4b::Phase4bBridge>>,
+    Option<ResMut<'w, nvf_play::combat::CombatStats>>,
+    Option<ResMut<'w, nvf_play::codemod_p2b::Phase2bEventQueue>>,
+);
+
 #[allow(clippy::too_many_arguments)]
 pub fn drive_codemod_projectiles(
     mut commands: Commands,
@@ -400,7 +408,7 @@ pub fn drive_codemod_projectiles(
     mut images: ResMut<Assets<Image>>,
     (mut pbr_materials, mut asset_cache, mut inverse_bindposes): crate::codemod_gltf_pbr::CodemodGltfCacheParams,
     mut transforms: Query<&mut Transform>,
-    combat: Option<Res<Combat>>,
+    (combat, vehicles, mut stats, mut hooks): ProjectileCombat<'_>,
 ) {
     let dt = time.delta_secs().clamp(0.0, 0.05);
 
@@ -461,6 +469,7 @@ pub fn drive_codemod_projectiles(
                         vel,
                         age: 0.0,
                         bounces_left,
+                        reported_vehicle: false,
                     },
                 );
                 state.projectiles_spawned += 1;
@@ -570,6 +579,35 @@ pub fn drive_codemod_projectiles(
                     step_len,
                     &ray_filter,
                 ) {
+                    if let (false, fnv_phys::world::Owner::Ref { form_id, .. }, Some(bridge)) =
+                        (proj.reported_vehicle, hit.owner, vehicles.as_deref())
+                    {
+                        if let Some(net) = bridge.vehicle_net_for_hit(form_id) {
+                            proj.reported_vehicle = true;
+                            let projectile = match &proj.spec.visual {
+                                ProjectileVisual::Form(id) => *id,
+                                ProjectileVisual::Asset(_) => 0,
+                            };
+                            if let Some(out) = stats.as_deref_mut().and_then(|s| s.relay.as_mut()) {
+                                use nvf_play::combat::{HitMore, RelayedHit, OBJECT_LOCATION};
+                                out.push(RelayedHit {
+                                    target: FormId(form_id), dealt: proj.spec.damage, weapon: None,
+                                    location: OBJECT_LOCATION, critical: false, power: false, limb: None,
+                                    more: HitMore {
+                                        vehicle: Some((net, projectile, hit.normal)),
+                                        hit_pos: Some(hit.point), hit_dir: Some(dir.to_array()),
+                                        ..Default::default()
+                                    },
+                                });
+                            } else if let Some(queue) = hooks.as_deref_mut() {
+                                queue.vehicle_hit(bridge, form_id, nvf_play::codemod_p2b::VehicleContact {
+                                    point: hit.point, normal: hit.normal, damage: proj.spec.damage,
+                                    weapon: 0, projectile, shooter: proj.spec.shooter.unwrap_or_default(),
+                                    hitscan: false,
+                                });
+                            }
+                        }
+                    }
                     let hit_pt = Vec3::from_array(hit.point);
                     let normal = Vec3::from_array(hit.normal).normalize_or_zero();
                     if proj.bounces_left > 0 && normal.length_squared() > 0.5 {
@@ -724,6 +762,57 @@ mod tests {
             shooter: None,
             impact_radius: 64.0,
             impact_color: Rgba { r: 0.2, g: 0.9, b: 0.4, a: 1.0 },
+        }
+    }
+
+    #[test]
+    fn spawned_projectile_hits_vehicle_once_or_relays_the_host_identity() {
+        use fnv_codemod::modifiers::{InstanceGeneration, SessionEpoch, TierKind};
+        use fnv_codemod::phase2b1::Phase2b1Host;
+        use nvf_play::codemod_p2b::{Phase2bEvent, Phase2bEventQueue, Phase2bHook};
+        use nvf_play::codemod_p4b::Phase4bBridge;
+        use nvf_play::combat::CombatStats;
+
+        for guest in [false, true] {
+            let mut app = App::new();
+            let vehicles = Phase4bBridge::new();
+            let reference = 0x7e90_0001;
+            vehicles.bind_vehicle_ref(HandleToken::new(73).unwrap(), reference);
+            vehicles.bind_vehicle_net(reference, if guest { 98 } else { 73 });
+            let mut phys = PhysState::default();
+            assert!(phys.world.add_query_trimesh(reference,
+                &[[-40.0, 40.0, 0.0], [60.0, 40.0, 0.0], [10.0, 40.0, 100.0]], &[[0, 1, 2]]));
+            phys.world.update_queries();
+            let bridge = Phase2b1Bridge::default();
+            bridge.apply_action(Phase2b1Action::Command(Phase2b1Command::SpawnProjectile {
+                owner: OwnerScope::new(SessionEpoch(1), "armor", InstanceGeneration(1), TierKind::Gameplay),
+                token: HandleToken::new(74).unwrap(),
+                spec: spec(ProjectileVisual::Form(FORM_A)),
+            }));
+            let mut hooks = Phase2bEventQueue::default();
+            hooks.subscribe("armor", Phase2bHook::VehicleHit);
+            let mut time = Time::<()>::default();
+            time.advance_by(std::time::Duration::from_millis(40));
+            app.insert_resource(time).insert_resource(phys).insert_resource(vehicles)
+                .insert_resource(bridge).insert_resource(hooks)
+                .insert_resource(CombatStats { relay: guest.then(Vec::new), ..Default::default() })
+                .init_resource::<CodemodProjectileState>()
+                .init_resource::<Assets<Mesh>>().init_resource::<Assets<StandardMaterial>>()
+                .init_resource::<Assets<Image>>().add_systems(Update, drive_codemod_projectiles);
+            app.update();
+            app.update();
+            let events = app.world_mut().resource_mut::<Phase2bEventQueue>().drain();
+            if guest {
+                assert!(events.is_empty());
+                let relay = app.world().resource::<CombatStats>().relay.as_ref().unwrap();
+                assert_eq!(relay.len(), 1);
+                assert_eq!(relay[0].more.vehicle.unwrap().0, 98);
+            } else {
+                let [Phase2bEvent::VehicleHit(73, hit)] = events.as_slice() else { panic!("{events:?}") };
+                assert_eq!(hit.projectile, FORM_A);
+                assert_eq!(hit.damage, 10.0);
+                assert!(Vec3::from_array(hit.point).distance(Vec3::new(10.0, 40.0, 30.0)) < 0.01);
+            }
         }
     }
 

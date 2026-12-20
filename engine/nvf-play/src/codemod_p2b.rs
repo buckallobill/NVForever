@@ -10,7 +10,7 @@
 //!   running in [`PlaySet::Sync`] after `aim_zoom` and `dialogue_zoom` with an empty-layer
 //!   fast path and pre-frame base restoration so vanilla camera/aim/FOV never drift.
 //! - **Expanded gameplay hook capture queue** ([`Phase2bEventQueue`]) gated by a zero-overhead
-//!   subscription bitmask across all 11 audited commit boundaries.
+//!   subscription bitmask at gameplay commit points.
 //! - **Deterministic spatial batch queries** ([`actors_in_radius`], [`refs_in_radius`],
 //!   [`sample_terrain_height`], [`get_biome`]).
 
@@ -1231,7 +1231,7 @@ fn apply_camera_cosmetics(
 /// Maximum buffered Phase 2B hook events before dropping oldest.
 pub const MAX_HOOK_EVENTS: usize = 4096;
 
-/// One of the 11 Phase 2B gameplay hooks.
+/// A Phase 2B gameplay hook.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u16)]
 pub enum Phase2bHook {
@@ -1246,9 +1246,22 @@ pub enum Phase2bHook {
     CrosshairTarget = 1 << 8,
     WeatherTick = 1 << 9,
     MovementTick = 1 << 10,
+    VehicleHit = 1 << 11,
 }
 
-/// Typed payload captured at each of the 11 audited commit boundaries.
+/// A world-space contact before resolving the collider to its live vehicle.
+#[derive(Debug, Clone, PartialEq)]
+pub struct VehicleContact {
+    pub point: [f32; 3],
+    pub normal: [f32; 3],
+    pub damage: f32,
+    pub weapon: u32,
+    pub projectile: u32,
+    pub shooter: u32,
+    pub hitscan: bool,
+}
+
+/// Typed payload captured at the combat and gameplay hooks.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Phase2bEvent {
     WeaponFire {
@@ -1259,6 +1272,7 @@ pub enum Phase2bEvent {
         origin: Option<[f32; 3]>,
         dir: Option<[f32; 3]>,
     },
+    VehicleHit(u64, VehicleContact),
     ProjectileHit {
         shooter: FormId,
         weapon: FormId,
@@ -1332,6 +1346,7 @@ impl Phase2bEvent {
     pub fn hook(&self) -> Phase2bHook {
         match self {
             Self::WeaponFire { .. } => Phase2bHook::WeaponFire,
+            Self::VehicleHit(..) => Phase2bHook::VehicleHit,
             Self::ProjectileHit { .. } => Phase2bHook::ProjectileHit,
             Self::Jump { .. } => Phase2bHook::Jump,
             Self::Reload { .. } => Phase2bHook::Reload,
@@ -1364,6 +1379,15 @@ pub struct Phase2bEventQueue {
 }
 
 impl Phase2bEventQueue {
+    pub fn vehicle_hit(&mut self, bridge: &crate::codemod_p4b::Phase4bBridge, object: u32, hit: VehicleContact) {
+        if !self.wants(Phase2bHook::VehicleHit) {
+            return;
+        }
+        if let Some(token) = bridge.vehicle_token_for_hit(object) {
+            self.push(Phase2bEvent::VehicleHit(token.get(), hit));
+        }
+    }
+
     /// Subscribe `owner` to one hook.
     pub fn subscribe(&mut self, owner: &str, hook: Phase2bHook) {
         if owner.is_empty() {
@@ -2120,6 +2144,7 @@ fn to_blend_op(mode: BlendMode) -> BlendOp {
 fn to_p2b_hook(kind: EventKindV02) -> Option<Phase2bHook> {
     Some(match kind {
         EventKindV02::WeaponFire => Phase2bHook::WeaponFire,
+        EventKindV02::VehicleHit => Phase2bHook::VehicleHit,
         EventKindV02::ProjectileHit => Phase2bHook::ProjectileHit,
         EventKindV02::Jump => Phase2bHook::Jump,
         EventKindV02::Reload => Phase2bHook::Reload,
@@ -2160,6 +2185,16 @@ fn to_event_v02(ev: Phase2bEvent) -> EventV02 {
             mods,
             origin,
             dir,
+        },
+        Phase2bEvent::VehicleHit(vehicle, hit) => EventV02::VehicleHit {
+            vehicle,
+            point: hit.point,
+            normal: hit.normal,
+            damage: hit.damage,
+            weapon: hit.weapon,
+            projectile: hit.projectile,
+            shooter: hit.shooter,
+            hitscan: hit.hitscan,
         },
         Phase2bEvent::ProjectileHit {
             shooter,

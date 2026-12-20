@@ -235,6 +235,18 @@ impl Guest for GuestHost {
         }));
     }
 
+    fn on_vehicle_hit(hit: nvforever_codemod::v02::VehicleHitInfo) {
+        if is_v02_or_newer() {
+            log_error(with_host(|host| {
+                host.callback(
+                    "on_event_v02",
+                    |lua| api_v02::vehicle_hit_args(lua, hit),
+                    |_, _| Ok(()),
+                )
+            }));
+        }
+    }
+
     fn on_event_v02(event: nvforever_codemod::v02::EventV02) {
         if is_v02_or_newer() {
             log_error(with_host(|host| {
