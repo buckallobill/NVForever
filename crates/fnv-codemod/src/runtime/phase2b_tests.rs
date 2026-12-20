@@ -275,6 +275,39 @@ fn phase2b_two_way_rust_luau_parity() {
 }
 
 #[test]
+fn vehicle_hit_reaches_luau_without_combat_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let _ = p2b_package(dir.path(), Guest::Luau, r#""events", "save""#);
+    fs::write(dir.path().join("main.luau"), r#"
+        function on_init()
+            assert(events_v02.subscribe("vehicle-hit"))
+        end
+        function on_event_v02(kind, hit)
+            assert(kind == "vehicle-hit" and hit.vehicle == 73)
+            assert(hit.point.x == 1 and hit.point.y == 2 and hit.point.z == 3)
+            assert(hit.normal.z == 1 and hit.weapon == 10 and hit.projectile == 20)
+            assert(hit.damage == 17.5 and hit.shooter == 30)
+            storage.set("received", hit.kind)
+        end
+    "#).unwrap();
+    let package = Package::open(dir.path()).unwrap();
+    let world = WorldFixture::combat();
+    let mut game = world.game();
+    let mut h = host();
+    let bridge = seed_recording_host();
+    h.set_phase2b_host(Arc::clone(&bridge) as Arc<dyn crate::phase2b::Phase2bHost>).unwrap();
+    h.load_package_in_game(&package, dir.path(), None, &mut game).unwrap();
+    for (hitscan, kind) in [(true, "hitscan"), (false, "projectile")] {
+        bridge.push_event(EventV02::VehicleHit {
+            vehicle: 73, point: [1.0, 2.0, 3.0], normal: [0.0, 0.0, 1.0],
+            damage: 17.5, weapon: 10, projectile: 20, shooter: 30, hitscan,
+        });
+        h.drain_phase2b_events(Some(&mut game));
+        assert_eq!(h.snapshot()[ID].storage["received"], kind.as_bytes());
+    }
+}
+
+#[test]
 fn phase2b_permission_denials_in_luau() {
     let dir = tempfile::tempdir().unwrap();
     let package = p2b_package(dir.path(), Guest::Luau, "\"script.functions\", \"save\"");

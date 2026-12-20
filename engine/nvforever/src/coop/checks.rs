@@ -171,6 +171,10 @@ pub struct Weapon {
 pub trait HostWorld {
     /// The thing `reference` is, when it is loaded in the host's world.
     fn thing(&self, reference: u32) -> Option<Thing>;
+    /// Query-only vehicle refs are valid shot targets, never pickup or carry targets.
+    fn hit_target(&self, reference: u32) -> Option<Thing> {
+        self.thing(reference)
+    }
     /// Weapon `form`'s numbers, when the host's load order has it.
     fn weapon(&self, form: u32) -> Option<Weapon>;
     /// Whether weapon `weapon` loads the ammunition `ammo`, by the host's load order.
@@ -203,7 +207,7 @@ fn near(g: &Guest, t: &Thing, reach: f32) -> bool {
 /// hand, `nvf_coop::world::check_hit`): the host reads the ammunition's effects from its
 /// own records, and never for a pair no game could fire.
 pub fn hit(w: &dyn HostWorld, g: &Guest, h: &HitView) -> Verdict {
-    let t = w.thing(h.target).ok_or(why::HIT_TARGET)?;
+    let t = w.hit_target(h.target).ok_or(why::HIT_TARGET)?;
     let object = h.location == HitView::OBJECT;
     match (object, t.kind) {
         (false, ThingKind::Actor) => {}
@@ -228,6 +232,7 @@ pub fn hit(w: &dyn HostWorld, g: &Guest, h: &HitView) -> Verdict {
         }
         // No weapon, or one the load order has but this world cannot resolve: the
         // unarmed reach [design].
+        None if h.weapon == 0 && h.at.is_some_and(|at| at.vehicle.is_some()) => HIT_RANGE_MAX,
         None => MELEE_REACH + MELEE_LUNGE,
     };
     if dist(g.feet, t.pos) > reach + SLACK {
@@ -253,7 +258,7 @@ pub fn hit(w: &dyn HostWorld, g: &Guest, h: &HitView) -> Verdict {
 /// (no push on the body, nothing for the scripts' `GetHit3DData`) rather than be refused:
 /// the guest's copy of a moving actor is a little behind the host's [design].
 pub fn hit_point(w: &dyn HostWorld, h: &HitView) -> Option<[f32; 3]> {
-    let (at, t) = (h.at?, w.thing(h.target)?);
+    let (at, t) = (h.at?, w.hit_target(h.target)?);
     (dist(at.point, t.pos) <= HIT_POINT_REACH).then_some(at.point)
 }
 
@@ -508,6 +513,23 @@ impl SimWorld<'_> {
 }
 
 impl HostWorld for SimWorld<'_> {
+    fn hit_target(&self, reference: u32) -> Option<Thing> {
+        if let Some(bridge) = self.combat.and_then(|c| c.phase4b.as_ref()) {
+            if bridge.vehicle_token_for_ref(reference).is_some() {
+                return Some(Thing {
+                    kind: ThingKind::Other,
+                    space: super::space_of_ref(&self.sim.world, fnv_sim::FormId::PLAYER_REF),
+                    pos: bridge.bound_object_pose(reference)?,
+                    locked: false,
+                    key_only: false,
+                    player_drop: false,
+                    loose: true,
+                });
+            }
+        }
+        self.thing(reference)
+    }
+
     fn thing(&self, reference: u32) -> Option<Thing> {
         let w = &self.sim.world;
         let r = fnv_sim::FormId(reference);
@@ -643,7 +665,7 @@ mod tests {
     #[test]
     fn a_hits_point_is_used_only_near_its_target_here() {
         let w = world();
-        let at = |point| Some(nvf_coop::net::HitAt { point, dir: [1.0, 0.0, 0.0] });
+        let at = |point| Some(nvf_coop::net::HitAt { vehicle: None, point, dir: [1.0, 0.0, 0.0] });
         let on = [1010.0, 5.0, 90.0];
         assert_eq!(hit_point(&w, &HitView { at: at(on), ..shot(NPC, PISTOL, 30.0) }), Some(on));
         // The host's copy of the actor is elsewhere by now: the hit lands, its point is not used.

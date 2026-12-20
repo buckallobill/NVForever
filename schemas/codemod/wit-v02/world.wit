@@ -392,6 +392,17 @@ interface events-v02 {
         dir: option<vec3>,
     }
 
+    record vehicle-hit-info {
+        vehicle: u64,
+        point: vec3,
+        normal: vec3,
+        damage: f32,
+        weapon: form-id,
+        projectile: form-id,
+        shooter: ref-id,
+        hitscan: bool,
+    }
+
     record projectile-hit-info {
         shooter: ref-id,
         weapon: form-id,
@@ -553,6 +564,8 @@ interface events-v02 {
         vehicle-joint-broken(vehicle-joint-broken-info),
     }
 
+    // Additive hook keeps the existing enum and variant ABI for compiled guests.
+    set-vehicle-hit-subscription: func(enabled: bool) -> result<_, error>;
     subscribe: func(kind: event-kind-v02) -> result<_, error>;
     unsubscribe: func(kind: event-kind-v02) -> result<_, error>;
 }
@@ -1294,11 +1307,12 @@ world code-mod-v02 {
     import vehicles;
     use nvforever:api/types@0.1.0.{value};
     use nvforever:api/script@0.1.0.{call-ctx};
-    use events-v02.{event-v02};
+    use events-v02.{event-v02, vehicle-hit-info};
     use combat-pipeline.{pre-damage-event, damage-decision};
     use dialogue-audio.{dialogue-choice-event, dialogue-response};
     export call-function: func(id: u32, args: list<value>, ctx: call-ctx) -> result<value, string>;
     export on-event-v02: func(e: event-v02);
+    export on-vehicle-hit: func(hit: vehicle-hit-info);
     export on-pre-damage: func(e: pre-damage-event) -> damage-decision;
     export on-dialogue-choice: func(e: dialogue-choice-event) -> dialogue-response;
 }

@@ -84,6 +84,8 @@ pub struct VehicleSeatSnapshot {
 #[derive(Clone, Debug)]
 pub struct VehicleRenderItem {
     pub token: HandleToken,
+    /// Host identity, also for a locally rebound car or a guest proxy.
+    pub net: u64,
     /// The vehicle's body in `PhysState` (to tie its VATS box to it).
     pub phys_id: u32,
     pub mod_id: String,
@@ -1373,6 +1375,7 @@ impl Phase2dBridge {
                 let reversing = has_driver && (v.last_gear < 0 || active_controls.throttle < -0.05);
                 VehicleRenderItem {
                     token: v.token,
+                    net: v.coop_net.unwrap_or_else(|| v.token.get()),
                     phys_id: v.phys_id,
                     mod_id: v.owner.mod_id.to_string(),
                     vehicle_key: v.vehicle_key.clone(),
@@ -3540,6 +3543,7 @@ mod tests {
         let snap = guest.vehicles_snapshot();
         assert_eq!(snap.len(), 1);
         assert_eq!((snap[0].token, snap[0].pos), (first, [900.0, 100.0, 60.0]));
+        assert_eq!(guest.render_snapshot()[0].net, htok.get(), "shot relays name the host car");
         // The host's vehicle goes: the guest's mod keeps its handle, hidden.
         assert!(guest.coop_remove_host_vehicle(heard[0].net));
         assert!(guest.vehicles_snapshot().is_empty());

@@ -424,8 +424,17 @@ pub struct HitView {
 /// within a tenth: one that is not does not parse).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct HitAt {
+    /// Host handle, projectile form and surface normal for a mod vehicle contact.
+    pub vehicle: Option<VehicleContact>,
     pub point: [f32; 3],
     pub dir: [f32; 3],
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct VehicleContact {
+    pub net: u64,
+    pub projectile: u32,
+    pub normal: [f32; 3],
 }
 
 /// [`HitView::flags`] bits.
@@ -434,6 +443,7 @@ pub mod hit_flag {
     pub const SNEAK: u8 = 1;
     /// On the wire only: [`super::HitView::at`] follows.
     pub(super) const AT: u8 = 0x80;
+    pub(super) const VEHICLE: u8 = 0x40;
     /// Every bit a game may set in [`super::HitView::flags`]; a hit with another does not
     /// parse.
     pub const KNOWN: u8 = SNEAK;
@@ -3375,7 +3385,11 @@ pub(crate) fn encode(msg: &Msg) -> Vec<u8> {
                 hit_bits |= HIT_BIT_POWER;
             }
             b.push(hit_bits);
-            b.push(hit.flags & hit_flag::KNOWN | if hit.at.is_some() { hit_flag::AT } else { 0 });
+            let vehicle = hit.at.and_then(|at| at.vehicle);
+            let mut flags = hit.flags & hit_flag::KNOWN;
+            if hit.at.is_some() { flags |= hit_flag::AT; }
+            if vehicle.is_some() { flags |= hit_flag::VEHICLE; }
+            b.push(flags);
             for v in [hit.ammo, hit.blast, hit.poison] {
                 b.extend_from_slice(&v.to_le_bytes());
             }
@@ -3383,6 +3397,11 @@ pub(crate) fn encode(msg: &Msg) -> Vec<u8> {
                 for v in at.point.into_iter().chain(at.dir) {
                     b.extend_from_slice(&v.to_le_bytes());
                 }
+            }
+            if let Some(v) = vehicle {
+                b.extend_from_slice(&v.net.to_le_bytes());
+                b.extend_from_slice(&v.projectile.to_le_bytes());
+                for x in v.normal { b.extend_from_slice(&x.to_le_bytes()); }
             }
             match hit.limb {
                 Some(l) => {
@@ -3710,15 +3729,31 @@ pub(crate) fn decode(b: &[u8]) -> Option<Msg> {
                 return None;
             }
             let (critical, power) = (hit_bits & HIT_BIT_CRITICAL != 0, hit_bits & HIT_BIT_POWER != 0);
-            let flags = r.u8().filter(|f| f & !(hit_flag::KNOWN | hit_flag::AT) == 0)?;
+            let flags = r.u8().filter(|f| f & !(hit_flag::KNOWN | hit_flag::AT | hit_flag::VEHICLE) == 0)?;
             let (ammo, blast, poison) = (r.u32()?, r.u32()?, r.u32()?);
             let at = if flags & hit_flag::AT != 0 {
-                let at = HitAt { point: [r.finite()?, r.finite()?, r.finite()?], dir: [r.finite()?, r.finite()?, r.finite()?] };
+                let point = [r.finite()?, r.finite()?, r.finite()?];
+                let dir = [r.finite()?, r.finite()?, r.finite()?];
+                let vehicle = if flags & hit_flag::VEHICLE != 0 {
+                    let net = r.u64().filter(|n| *n != 0)?;
+                    let projectile = r.u32()?;
+                    let normal = [r.finite()?, r.finite()?, r.finite()?];
+                    if location != HitView::OBJECT || normal.iter().any(|x| x.abs() > 1.01) {
+                        return None;
+                    }
+                    Some(VehicleContact { net, projectile, normal })
+                } else {
+                    None
+                };
+                let at = HitAt { point, dir, vehicle };
                 let len = at.dir.iter().map(|v| v * v).sum::<f32>().sqrt();
                 Some((0.9..=1.1).contains(&len).then_some(at)?)
             } else {
                 None
             };
+            if flags & hit_flag::VEHICLE != 0 && at.is_none() {
+                return None;
+            }
             let flags = flags & hit_flag::KNOWN;
             let limb = match r.u8()? {
                 0 => None,
@@ -4082,7 +4117,7 @@ mod tests {
             ammo: 0x0001_5169,
             blast: 0,
             poison: 0x0001_5170,
-            at: Some(HitAt { point: [-1200.5, 300.0, 64.25], dir: [0.0, 0.6, -0.8] }),
+            at: Some(HitAt { vehicle: None, point: [-1200.5, 300.0, 64.25], dir: [0.0, 0.6, -0.8] }),
         }
     }
 
@@ -4096,6 +4131,19 @@ mod tests {
 
     fn pose(reference: u32) -> ActorPose {
         ActorPose { reference, feet: [100.0, -200.0, 50.0], heading: 1.0, pitch: 0.0, flags: npc_flag::MOVING, attacks: 3, blocks: npc_block::BLOCKING | 9 }.quantised()
+    }
+
+    #[test]
+    fn vehicle_contact_keeps_the_host_handle_and_surface_across_the_wire() {
+        let mut shot = hit(0xfe7f_6001);
+        shot.location = HitView::OBJECT;
+        shot.at.as_mut().unwrap().vehicle = Some(VehicleContact {
+            net: (1 << 40) + 73, projectile: 0x1234, normal: [0.0, -1.0, 0.0],
+        });
+        let msg = |hit| Msg::Hit { id: 8, by: 0, hit };
+        assert_eq!(decode(&encode(&msg(shot))), Some(msg(shot)));
+        shot.location = 1;
+        assert!(decode(&encode(&msg(shot))).is_none());
     }
 
     #[test]

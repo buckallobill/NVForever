@@ -1422,9 +1422,14 @@ fn install_events_v02(lua: &Lua) -> Result<()> {
         "subscribe",
         lua.create_function(|lua, kind_s: LuaString| {
             let k = text(&kind_s)?;
-            let kind = EventKindV02::from_name(&k)
-                .ok_or_else(|| Error::runtime(format!("unknown events_v02 kind {k:?}")))?;
-            match events_v02::subscribe(kind) {
+            let result = if k == "vehicle-hit" {
+                events_v02::set_vehicle_hit_subscription(true)
+            } else {
+                let kind = EventKindV02::from_name(&k)
+                    .ok_or_else(|| Error::runtime(format!("unknown events_v02 kind {k:?}")))?;
+                events_v02::subscribe(kind)
+            };
+            match result {
                 Ok(()) => multi_ok_unit(),
                 Err(error) => multi_err(lua, error),
             }
@@ -1434,9 +1439,14 @@ fn install_events_v02(lua: &Lua) -> Result<()> {
         "unsubscribe",
         lua.create_function(|lua, kind_s: LuaString| {
             let k = text(&kind_s)?;
-            let kind = EventKindV02::from_name(&k)
-                .ok_or_else(|| Error::runtime(format!("unknown events_v02 kind {k:?}")))?;
-            match events_v02::unsubscribe(kind) {
+            let result = if k == "vehicle-hit" {
+                events_v02::set_vehicle_hit_subscription(false)
+            } else {
+                let kind = EventKindV02::from_name(&k)
+                    .ok_or_else(|| Error::runtime(format!("unknown events_v02 kind {k:?}")))?;
+                events_v02::unsubscribe(kind)
+            };
+            match result {
                 Ok(()) => multi_ok_unit(),
                 Err(error) => multi_err(lua, error),
             }
@@ -1444,6 +1454,22 @@ fn install_events_v02(lua: &Lua) -> Result<()> {
     )?;
     lua.globals().set("events_v02", lib)?;
     Ok(())
+}
+
+pub fn vehicle_hit_args(lua: &Lua, i: events_v02::VehicleHitInfo) -> Result<MultiValue> {
+    let data = lua.create_table()?;
+    data.set("vehicle", i.vehicle as f64)?;
+    data.set("point", vec3_table(lua, i.point)?)?;
+    data.set("normal", vec3_table(lua, i.normal)?)?;
+    data.set("damage", i.damage)?;
+    data.set("weapon", i.weapon)?;
+    data.set("projectile", i.projectile)?;
+    data.set("shooter", i.shooter)?;
+    data.set("kind", if i.hitscan { "hitscan" } else { "projectile" })?;
+    Ok(MultiValue::from_iter([
+        Value::String(lua.create_string("vehicle-hit")?),
+        Value::Table(data),
+    ]))
 }
 
 pub fn event_v02_args(lua: &Lua, event: EventV02) -> Result<MultiValue> {

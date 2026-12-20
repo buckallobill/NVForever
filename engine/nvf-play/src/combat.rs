@@ -1293,6 +1293,8 @@ pub struct RelayedHit {
 /// ([`remote_hit_items`]).
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct HitMore {
+    /// Vehicle identity on the host, projectile form and world surface normal.
+    pub vehicle: Option<(u64, u32, V3)>,
     /// The ammunition of the shot (None: a blow, a blast, or not known).
     pub ammo: Option<FormId>,
     /// The explosion whose blast the hit is (None: not a blast's).
@@ -1319,7 +1321,7 @@ impl RelayedHit {
             critical: info.critical,
             power,
             limb: info.limb,
-            more: HitMore { ammo: info.ammo, blast: info.blast, poison, sneak_attack: info.sneak_attack, hit_pos: info.hit_pos, hit_dir: info.hit_dir },
+            more: HitMore { vehicle: None, ammo: info.ammo, blast: info.blast, poison, sneak_attack: info.sneak_attack, hit_pos: info.hit_pos, hit_dir: info.hit_dir },
         }
     }
 }
@@ -1582,6 +1584,8 @@ struct VatsThrow {
 
 /// A hit waiting for its delivery time (hitscan: distance ÷ speed).
 struct Pending {
+    projectile: FormId,
+    hitscan: bool,
     due: f32,
     actor: Option<ActorId>,
     /// The body part hit (step C8).
@@ -6133,7 +6137,7 @@ fn remote_hits_land(state: Res<State<PlayState>>, hold: Option<Res<crate::coop_h
     matches!(state.get(), PlayState::Playing | PlayState::Dialogue) || crate::coop_hold::world_goes_on(*state.get(), hold.as_deref().copied().unwrap_or_default())
 }
 
-type RemoteHitContext<'w> = (Option<ResMut<'w, Combat>>, Option<ResMut<'w, PhysState>>, MessageWriter<'w, ActorPush>, Guard<'w>);
+type RemoteHitContext<'w> = (Option<ResMut<'w, Combat>>, Option<ResMut<'w, PhysState>>, MessageWriter<'w, ActorPush>, Guard<'w>, Option<ResMut<'w, crate::codemod_p2b::Phase2bEventQueue>>);
 
 /// Hits from another game ([`RemoteHit`]: a co-op guest's on this host's actors), applied
 /// as this game's own are. Only co-op writes a [`RemoteHit`].
@@ -6144,9 +6148,32 @@ fn remote_hits(
     mut script: Option<ResMut<ScriptState>>,
     mut feedback: ResMut<HitFeedback>,
     mut messages: MessageWriter<ActorHit>,
-    (mut combat, mut phys, mut pushes, guard): RemoteHitContext,
+    (mut combat, mut phys, mut pushes, guard, mut hooks): RemoteHitContext,
 ) {
     for RemoteHit { by, hit, from_guest } in remote.read().copied() {
+        // A validated guest contact is informational only. Never feed a mod
+        // projectile into the ordinary actor or destructible damage paths.
+        if let Some((net, form, normal)) = hit.more.vehicle {
+            let (true, Some(q), Some(c), Some(point)) =
+                (from_guest, hooks.as_deref_mut(), combat.as_deref(), hit.more.hit_pos) else { continue };
+            let Some(bridge) = c.phase4b.as_ref() else { continue };
+            if bridge.vehicle_ref_for_host_token(net) != Some(hit.target.0) {
+                continue;
+            }
+            let projectile = match hit.weapon {
+                Some(weapon) => {
+                    let Some(id) = c.forms.chain(weapon, hit.more.ammo).and_then(|ch| ch.projectile) else { continue };
+                    id
+                }
+                None => FormId(form),
+            };
+            q.vehicle_hit(bridge, hit.target.0, crate::codemod_p2b::VehicleContact {
+                point, normal, damage: hit.dealt, weapon: hit.weapon.map_or(0, |w| w.0),
+                projectile: projectile.0, shooter: by.0,
+                hitscan: hit.weapon.is_some() && c.forms.projectiles.get(&projectile).is_some_and(|p| p.has("Hitscan")),
+            });
+            continue;
+        }
         // A shot on a placed object (not an actor): its hit blocks run, as `by`'s, and it
         // takes the damage, as a shot of this game's own does (the projectile branch).
         if hit.location == OBJECT_LOCATION && !sim.is_actor(hit.target.0) {
@@ -8435,7 +8462,7 @@ fn fly(
                         let d = vec::sub(point, from);
                         let dir = if vec::len(d) > 1e-3 { vec::scale(d, 1.0 / vec::len(d)) } else { [0.0; 3] };
                         let since = c.time - f.p.age;
-                        c.pending.push(Pending { due: c.time + delay, actor, part, object, point, dir, normal, material, projectiles: f.projectiles_per_shot, force: f.force, by: f.by, rref: f.rref.take(), since, speed_mult: f.speed_mult, flown: launch_worth(&f.p) });
+                        c.pending.push(Pending { projectile: f.proj, hitscan: f.p.hitscan, due: c.time + delay, actor, part, object, point, dir, normal, material, projectiles: f.projectiles_per_shot, force: f.force, by: f.by, rref: f.rref.take(), since, speed_mult: f.speed_mult, flown: launch_worth(&f.p) });
                         if let Some(weapon) = lands {
                             let struck = actor.map(|a| if a == PLAYER { FormId::PLAYER_REF } else { FormId(a as u32) });
                             c.landed.push(LandedThrow { weapon, proj: f.proj, point, normal: Some(normal), dir: f.dir, struck, by: f.by.actor });
@@ -8472,7 +8499,7 @@ fn fly(
                             let dir = if vec::len(d) > 1e-3 { vec::scale(d, 1.0 / vec::len(d)) } else { f.dir };
                             let normal = vec::scale(dir, -1.0);
                             let since = c.time - f.p.age;
-                            c.pending.push(Pending { due: c.time, actor: Some(aid), part: None, object: None, point: center, dir, normal, material: None, projectiles: f.projectiles_per_shot, force: f.force, by: f.by, rref: f.rref.take(), since, speed_mult: f.speed_mult, flown: launch_worth(&f.p) });
+                            c.pending.push(Pending { projectile: f.proj, hitscan: f.p.hitscan, due: c.time, actor: Some(aid), part: None, object: None, point: center, dir, normal, material: None, projectiles: f.projectiles_per_shot, force: f.force, by: f.by, rref: f.rref.take(), since, speed_mult: f.speed_mult, flown: launch_worth(&f.p) });
                             if let Some(weapon) = lands {
                                 c.landed.push(LandedThrow { weapon, proj: f.proj, point: center, normal: Some(normal), dir: f.dir, struck: f.by.sure, by: f.by.actor });
                             }
@@ -9094,7 +9121,8 @@ fn fly(
                     if let Some(out) = stats.relay.as_mut() {
                         let (ap, _) = hit_perks(script.as_deref_mut(), &mut sim, shooter, id, None);
                         let d = damage::hit(&c.rules, &c.tuning, &h, &a, &Target::default(), &ap, &NoPerks, roll);
-                        let more = HitMore { ammo: shot_ammo, hit_pos: Some(p.point), hit_dir: fnv_game::combat::unit_hit_dir(p.dir), ..HitMore::default() };
+                        let vehicle = c.phase4b.as_ref().and_then(|b| b.vehicle_net_for_hit(r.0)).map(|net| (net, p.projectile.0, p.normal));
+                        let more = HitMore { vehicle, ammo: shot_ammo, hit_pos: Some(p.point), hit_dir: fnv_game::combat::unit_hit_dir(p.dir), ..HitMore::default() };
                         out.push(RelayedHit { target: r, dealt: d.dealt, weapon: Some(id), location: OBJECT_LOCATION, critical: false, power: false, limb: None, more });
                         let impulse = vec::scale(p.dir, p.force * OBJECT_PUSH * phys.world.params.units_per_metre);
                         phys.world.push_ref(obj as u32, p.point, impulse, OBJECT_PUSH_MAX_SPEED);
@@ -9113,6 +9141,14 @@ fn fly(
                 let (ap, _) = hit_perks(script.as_deref_mut(), &mut sim, shooter, id, None);
                 let d = damage::hit(&c.rules, &c.tuning, &h, &a, &Target::default(), &ap, &NoPerks, roll);
                 let dealt = resolve_projectile_vats_weakpoint_damage(c.phase4b.as_ref(), &p.by, r, d.dealt);
+                if stats.relay.is_none() {
+                    if let (Some(q), Some(bridge)) = (p2b_hooks.as_deref_mut(), c.phase4b.as_ref()) {
+                        q.vehicle_hit(bridge, r.0, crate::codemod_p2b::VehicleContact {
+                            point: p.point, normal: p.normal, damage: dealt, weapon: id.0,
+                            projectile: p.projectile.0, shooter: shooter.0, hitscan: p.hitscan,
+                        });
+                    }
+                }
                 damage_destructible(c, &mut sim, script.as_deref_mut(), r, dealt, Some(Cause::of(&p.by)));
                 // A loose object is knocked away.
                 let impulse = vec::scale(p.dir, p.force * OBJECT_PUSH * phys.world.params.units_per_metre);
@@ -12156,6 +12192,51 @@ mod launch_tests {
     fn proj(kind: &str, hitscan: bool) -> Projectile {
         let stats = ProjectileStats { kind: Some(kind.to_string()), speed: 600.0, range: 500.0, flags: if hitscan { vec!["Hitscan".to_string()] } else { Vec::new() }, ..Default::default() };
         Projectile::spawn(&stats, None, [0.0, 0.0, 50.0], [0.0, 1.0, 0.0], Some(0x100), 0.0, &CombatTuning::default())
+    }
+
+    fn vehicle_shot(hitscan: bool, collider: u32) {
+        use crate::codemod_p2b::{Phase2bEvent, Phase2bEventQueue, Phase2bHook, VehicleContact};
+        use fnv_codemod::owned_handles::HandleToken;
+
+        let bridge = crate::codemod_p4b::Phase4bBridge::new();
+        let token = HandleToken::new(73).unwrap();
+        let reference = 0x7e90_0049;
+        bridge.bind_vehicle_ref(token, reference);
+        bridge.bind_vehicle_body(0xfe7f_6001, reference);
+        let mut phys = PhysState::default();
+        assert!(phys.world.add_query_trimesh(collider,
+            &[[-40.0, 40.0, 0.0], [40.0, 40.0, 0.0], [0.0, 40.0, 100.0]], &[[0, 1, 2]]));
+        phys.world.update_queries();
+        let world = view(&mut phys, None, None);
+        let mut shot = proj("Missile", hitscan);
+        let mut queue = Phase2bEventQueue::default();
+        queue.subscribe("armor", Phase2bHook::VehicleHit);
+        for event in shot.step(&world, 0.1) {
+            if let ProjEvent::Hit { object: Some(object), point, normal, .. } = event {
+                queue.vehicle_hit(&bridge, object as u32, VehicleContact {
+                    point, normal, damage: 17.5, weapon: 1, projectile: 2, shooter: 3, hitscan: shot.hitscan,
+                });
+            }
+        }
+        let events = queue.drain();
+        let [Phase2bEvent::VehicleHit(handle, hit)] = events.as_slice() else { panic!("{events:?}") };
+        assert_eq!(*handle, token.get());
+        assert_eq!(hit.hitscan, hitscan);
+        assert!(vec::len(vec::sub(hit.point, [0.0, 40.0, 50.0])) < 0.01);
+        assert_eq!(hit.damage, 17.5);
+        bridge.unbind_vehicle_ref(token);
+        queue.vehicle_hit(&bridge, collider, hit.clone());
+        assert!(queue.is_empty());
+    }
+
+    #[test]
+    fn hitscan_routes_vehicle_query_box_contact() {
+        vehicle_shot(true, 0x7e90_0049);
+    }
+
+    #[test]
+    fn projectile_routes_vehicle_chassis_contact() {
+        vehicle_shot(false, 0xfe7f_6001);
     }
 
     /// The gecko's flame, a laser's beam and a plasma bolt are sent on to the other players;
