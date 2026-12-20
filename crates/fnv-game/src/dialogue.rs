@@ -1349,7 +1349,7 @@ impl<'a> Game<'a> {
     /// The follow-up of `def` the actor says next in the player's conversation: the first
     /// it can say now, passing over Goodbye lines when `def` has choices
     /// ([`Game::finish_line`], #964).
-    fn next_follow_up(&mut self, actor: FormId, def: &InfoDef) -> Option<FormId> {
+    pub(crate) fn next_follow_up(&mut self, actor: FormId, def: &InfoDef) -> Option<FormId> {
         let dv = self.dialogue_view();
         let listener = Some(FormId::PLAYER_REF);
         def.follow_ups.iter().copied().find(|&f| dv.info(&f).is_some_and(|fd| !fd.goodbye || def.choices.is_empty()) && self.can_say(actor, listener, f))

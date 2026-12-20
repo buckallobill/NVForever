@@ -49,6 +49,7 @@ const I_FAREWELL: u32 = 0xA0A;
 const T_HIRE: u32 = 0x93A;
 const I_HIRE: u32 = 0xA0B;
 const I_INTRO: u32 = 0xA0C;
+const I_WELCOME: u32 = 0xA0D;
 
 const ADD_ITEM: u16 = 0x1002;
 const REMOVE_ITEM: u16 = 0x1052;
@@ -143,10 +144,14 @@ struct Opts {
     intro_hire: bool,
     /// The introduction is said only to whoever carries the key.
     intro_needs_key: bool,
+    /// The introduction offers no choice: it goes on, as its follow-up (TCFU), to a
+    /// greeting line that offers the hire (as Veronica's answer goes on to "Well, welcome,
+    /// then", #8570).
+    intro_follow_up: bool,
 }
 
 fn plugin_bytes(o: Opts) -> Vec<u8> {
-    let Opts { hello_flags, trade, submenu, hello_needs_key, intercom, no_repair, farewell, companion, intro_hire, intro_needs_key } = o;
+    let Opts { hello_flags, trade, submenu, hello_needs_key, intercom, no_repair, farewell, companion, intro_hire, intro_needs_key, intro_follow_up } = o;
     let misc = |id: u32, edid: &str| record(b"MISC", 0, id, &[sub(b"EDID", z(edid)), sub(b"DATA", [1i32.to_le_bytes(), 0f32.to_le_bytes()].concat())]);
     let qust = record(
         b"QUST",
@@ -177,11 +182,15 @@ fn plugin_bytes(o: Opts) -> Vec<u8> {
     let hire_topic = if companion { topic(T_HIRE, "TestHire", topic_type::TOPIC, hire_flags, info(I_HIRE, 0, "Come with me", vec![], hire)) } else { Vec::new() };
     // The introduction: said once, it offers the hire and moves the quest on.
     let intro = if intro_hire {
-        let mut conds = vec![sub(b"TCLT", u32b(T_HIRE))];
+        let mut conds = vec![sub(if intro_follow_up { b"TCFU" } else { b"TCLT" }, u32b(if intro_follow_up { I_WELCOME } else { T_HIRE }))];
         if intro_needs_key {
             conds.push(carries(KEY));
         }
-        info(I_INTRO, info_flag::SAY_ONCE, "Haven't seen you before", conds, unit(0, &set_stage(1, 10), &[], &[QC]))
+        let mut lines = info(I_INTRO, info_flag::SAY_ONCE, "Haven't seen you before", conds, unit(0, &set_stage(1, 10), &[], &[QC]));
+        if intro_follow_up {
+            lines.extend(info(I_WELCOME, 0, "Welcome, then", vec![sub(b"TCLT", u32b(T_HIRE))], unit(0, &[], &[], &[])));
+        }
+        lines
     } else {
         Vec::new()
     };
@@ -1315,6 +1324,20 @@ fn a_first_hire_after_a_party_talk_walked_to_it_runs_nothing_again() {
     assert_eq!(host.coop_companion_line(HIRER, clerk(), FormId(I_HIRE)), Ok(true));
     let results = host.events[events..].iter().filter(|e| matches!(e.kind, EventKind::ResultScript { .. })).count();
     assert_eq!(results, 1, "only the hire's result ran: {:?}", &host.events[events..]);
+}
+
+#[test]
+fn a_first_hire_the_introduction_reaches_through_its_follow_up_is_offered_and_runs_both() {
+    let f = fixture_opts(Opts { companion: true, intro_hire: true, intro_follow_up: true, ..Opts::default() });
+    let (mut host, _hirer, _other) = host_with_two_guests(&f);
+    // The introduction offers nothing itself: its follow-up, said next with no choice
+    // between, offers the hire.
+    assert_eq!(host.coop_hire_way(clerk(), FormId(I_HIRE)), Some(vec![FormId(I_INTRO), FormId(I_WELCOME)]));
+    assert_eq!(host.coop_offers_for(HIRER, clerk()), vec![FormId(I_HIRE)]);
+    assert_eq!(host.coop_companion_line(HIRER, clerk(), FormId(I_HIRE)), Ok(true));
+    assert_eq!(stage(&host), 10, "the introduction's result ran");
+    assert!(host.said.contains(&(clerk(), FormId(I_WELCOME))), "and its follow-up was said");
+    assert_eq!(host.coop_party.leader_of(clerk()), Some(HIRER));
 }
 
 #[test]

@@ -67,8 +67,11 @@ fn a_guest_beside_an_unhired_boone_is_offered_his_hire_line_once_his_talk_leads_
     assert!(!g.coop_offers_for(GUEST, BOONE_REF).contains(&HIRE_LINE));
     // Once the host's world knows the topic, it is.
     g.player.topics.learn(&[COME_WITH_ME]);
+    // "You don't want to do that." (INFO 0x0009656B) offers the topic whose answer
+    // (0x000964EA) goes on to his hire line as its follow-up (TCFU) [observed:
+    // FalloutNV.esm].
     let way = g.coop_hire_way(BOONE_REF, HIRE_LINE);
-    assert!(way.as_ref().is_some_and(|w| w.last() == Some(&FormId(0x0009_656B))), "his way: {way:X?}");
+    assert!(way.as_ref().is_some_and(|w| w.ends_with(&[FormId(0x0009_656B), FormId(0x0009_64EA)])), "his way: {way:X?}");
     let offers = g.coop_offers_for(GUEST, BOONE_REF);
     assert!(offers.contains(&HIRE_LINE), "Boone offers his hire line to the guest: {offers:X?}");
     // Restrained (a test aid's SetRestrained 1, as in the pair run), he still does.

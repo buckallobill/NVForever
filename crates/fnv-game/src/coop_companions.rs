@@ -828,17 +828,29 @@ impl Game<'_> {
                 continue;
             }
             let (topic, known) = (seen[&line].topic, seen[&line].known.clone());
+            // A line with a follow-up (TCFU) goes on to it with no choice between: the
+            // first follow-up the speaker can say is said next, and the talk goes on from
+            // there ([`Game::next_follow_up`]). Veronica's answer to "I came from the
+            // Mojave" (INFO 0x001467AD) goes on to "Well, welcome, then. I'm Veronica"
+            // (0x001467AE), whose added topic leads on to her hire [observed: FalloutNV.esm].
+            if let Some(next) = self.next_follow_up(actor, def) {
+                if next == info {
+                    return Some(Self::way_to(&seen, line, |s| s.before));
+                }
+                if !seen.contains_key(&next) {
+                    if seen.len() >= WAY_LINES_MAX {
+                        return None;
+                    }
+                    let next_topic = dv.info(&next).and_then(|d| d.topic).unwrap_or(topic);
+                    seen.insert(next, Step { topic: next_topic, before: Some(line), known: taught(&known, next) });
+                    queue.push_back(next);
+                }
+                continue;
+            }
             for link in self.player_links_known(topic, def, &known) {
                 for next in self.player_link_lines(actor, link, true) {
                     if next == info {
-                        let mut way = vec![line];
-                        let mut at = seen[&line].before;
-                        while let Some(b) = at {
-                            way.push(b);
-                            at = seen[&b].before;
-                        }
-                        way.reverse();
-                        return Some(way);
+                        return Some(Self::way_to(&seen, line, |s| s.before));
                     }
                     if seen.len() >= WAY_LINES_MAX {
                         return None;
@@ -851,6 +863,19 @@ impl Game<'_> {
             }
         }
         None
+    }
+
+    /// The lines from the greeting to `last`, in the order they are said, by each line's
+    /// `before` in `seen` ([`Game::coop_hire_way`]).
+    fn way_to<S>(seen: &BTreeMap<FormId, S>, last: FormId, before: impl Fn(&S) -> Option<FormId>) -> Vec<FormId> {
+        let mut way = vec![last];
+        let mut at = before(&seen[&last]);
+        while let Some(b) = at {
+            way.push(b);
+            at = before(&seen[&b]);
+        }
+        way.reverse();
+        way
     }
 
     /// Before `actor`'s hire line `info` runs for a guest: the lines of the conversation
