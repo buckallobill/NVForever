@@ -1416,16 +1416,24 @@ impl PhysWorld {
             // the service brake path and its friction caps): it holds on a hill and comes to
             // rest after a shove, while a hit faster than the hold speed rolls and slides it.
             // Only with every wheel down: a car hanging off a ledge on two wheels tips over
-            // the edge instead of being braked in place.
+            // the edge instead of being braked in place. A seated driver who touches nothing
+            // at a crawl gets the same hold (an automatic's brake hold), released the step
+            // they press throttle or reverse.
             let park_hold = is_wheeled
                 && grounded_count == wheels.len()
-                && parking_brake_holds(
+                && (parking_brake_holds(
                     occupants.is_empty(),
                     ai_drive.is_some(),
                     towed.contains(&vid),
                     &controls,
                     speed_abs,
-                );
+                ) || idle_brake_holds(
+                    !occupants.is_empty(),
+                    ai_drive.is_some(),
+                    towed.contains(&vid),
+                    &controls,
+                    speed_abs,
+                ));
             let service_brake = if park_hold { 1.0 } else { controls.brake };
             if is_wheeled {
                 shift_timer = (shift_timer - dt).max(0.0);
@@ -2297,6 +2305,30 @@ fn parking_brake_holds(
         && controls.throttle.abs() <= 1e-3
         && speed_mps.is_finite()
         && speed_mps < PARK_HOLD_SPEED_MPS
+}
+
+/// [design 12-20] Below this speed (m/s) a car whose seated driver gives no input holds
+/// still, like an automatic's brake hold: it does not creep down a slope with nobody
+/// pressing anything. Faster than this it coasts as before.
+const IDLE_HOLD_SPEED_MPS: f32 = 1.0;
+
+/// Whether a driven car's brake hold catches it this step: someone aboard, no autopilot,
+/// not towed, neither throttle (or reverse) nor brake pressed, and slower than
+/// [`IDLE_HOLD_SPEED_MPS`].
+fn idle_brake_holds(
+    occupied: bool,
+    ai_driven: bool,
+    towed: bool,
+    controls: &VehicleControls,
+    speed_mps: f32,
+) -> bool {
+    occupied
+        && !ai_driven
+        && !towed
+        && controls.throttle.abs() <= 1e-3
+        && controls.brake.abs() <= 1e-3
+        && speed_mps.is_finite()
+        && speed_mps < IDLE_HOLD_SPEED_MPS
 }
 
 #[cfg(test)]
@@ -3807,5 +3839,109 @@ mod tests {
             assert!(drot < 0.01, "slope {deg}: the box tilted the car: {drot}");
             assert!(dspeed < 0.05, "slope {deg}: the box changed its speed by {dspeed} m/s");
         }
+    }
+
+    /// The Highwayman parked nose-up on a `deg` slope with a driver aboard (no autopilot).
+    fn driven_car_on_a_hill(deg: f32, vid: u32) -> PhysWorld {
+        let mut w = flat_ground_world();
+        add_ramp(&mut w, 906, -600.0, deg);
+        let ground_z = 600.0 * deg.to_radians().tan();
+        let mut spec = highwayman_spec([0.0, 0.0, ground_z + 10.0]);
+        let half = (deg * 0.5).to_radians();
+        spec.rotation = [half.sin(), 0.0, 0.0, half.cos()]; // nose up the slope
+        w.add_vehicle(vid, spec).expect("spawn highwayman");
+        assert!(w.set_vehicle_occupants(vid, [0x14]));
+        w
+    }
+
+    #[test]
+    fn idle_driver_holds_the_car_on_a_slope() {
+        for deg in [8.0_f32, 14.0, 20.0] {
+            let vid = VEHICLE_PHYS_ID_BASE + 68;
+            let mut w = driven_car_on_a_hill(deg, vid);
+            for _ in 0..90 {
+                w.step();
+            }
+            let settled = w.vehicle_state(vid).expect("car");
+            for _ in 0..300 {
+                w.step();
+            }
+            let end = w.vehicle_state(vid).expect("car");
+            let rolled = end.pos[1] - settled.pos[1];
+            eprintln!("idle hold {deg} deg: rolled {rolled:.1} units, {:.3} m/s", speed_mps(&end));
+            assert!(rolled.abs() < 15.0, "an idle driver's car must hold on {deg} deg: rolled {rolled:.1}");
+            assert!(speed_mps(&end) < 0.2, "the held car must be at rest on {deg} deg");
+        }
+    }
+
+    #[test]
+    fn throttle_from_the_idle_hold_pulls_away_up_the_slope() {
+        let vid = VEHICLE_PHYS_ID_BASE + 69;
+        let mut w = driven_car_on_a_hill(8.0, vid);
+        for _ in 0..90 {
+            w.step();
+        }
+        let held = w.vehicle_state(vid).expect("car");
+        assert!(w.set_vehicle_controls(vid, VehicleControls { throttle: 1.0, ..Default::default() }));
+        for _ in 0..90 {
+            w.step();
+        }
+        let end = w.vehicle_state(vid).expect("car");
+        let climbed = end.pos[1] - held.pos[1];
+        eprintln!("pull away: climbed {climbed:.1} units, {:.2} m/s", speed_mps(&end));
+        assert!(climbed > 100.0, "throttle must pull away from the hold: climbed {climbed:.1}");
+        assert!(speed_mps(&end) > 3.0, "the car must be under way: {:.2} m/s", speed_mps(&end));
+    }
+
+    #[test]
+    fn idle_hold_leaves_a_coasting_car_alone() {
+        // Accelerate to about 10 m/s, let go, coast one second: a seated driver must coast
+        // exactly like an undriven car (no hold above the crawl speed).
+        let coast = |occupied: bool| {
+            let mut w = flat_ground_world();
+            let vid = VEHICLE_PHYS_ID_BASE + 70;
+            w.add_vehicle(vid, highwayman_spec([0.0, 0.0, 8.0])).expect("spawn highwayman");
+            if occupied {
+                assert!(w.set_vehicle_occupants(vid, [0x14]));
+            }
+            for _ in 0..90 {
+                w.step();
+            }
+            assert!(w.set_vehicle_controls(vid, VehicleControls { throttle: 1.0, ..Default::default() }));
+            let mut n = 0;
+            while speed_mps(&w.vehicle_state(vid).expect("car")) < 10.0 {
+                w.step();
+                n += 1;
+                assert!(n < 1200, "the car never reached 10 m/s");
+            }
+            assert!(w.set_vehicle_controls(vid, VehicleControls::default()));
+            let start = speed_mps(&w.vehicle_state(vid).expect("car"));
+            for _ in 0..60 {
+                w.step();
+            }
+            (start, speed_mps(&w.vehicle_state(vid).expect("car")))
+        };
+        let (s0, driven) = coast(true);
+        let (_, undriven) = coast(false);
+        eprintln!("coast from {s0:.2}: driven {driven:.2} m/s, undriven {undriven:.2} m/s");
+        assert!((driven - undriven).abs() < 0.05, "the hold must not touch a coasting car");
+        assert!(driven > s0 - 2.0, "a coasting car must keep most of its speed: {driven:.2}");
+    }
+
+    #[test]
+    fn idle_brake_holds_only_a_slow_driven_car_with_no_input() {
+        let idle = VehicleControls::default();
+        let gas = VehicleControls { throttle: 0.5, ..Default::default() };
+        let reverse = VehicleControls { throttle: -0.5, ..Default::default() };
+        let brake = VehicleControls { brake: 1.0, ..Default::default() };
+        assert!(idle_brake_holds(true, false, false, &idle, 0.5));
+        assert!(!idle_brake_holds(false, false, false, &idle, 0.5), "empty cars use the parking brake");
+        assert!(!idle_brake_holds(true, true, false, &idle, 0.5), "autopilot drives");
+        assert!(!idle_brake_holds(true, false, true, &idle, 0.5), "towed cars roll free");
+        assert!(!idle_brake_holds(true, false, false, &gas, 0.5), "throttle releases it");
+        assert!(!idle_brake_holds(true, false, false, &reverse, 0.5), "reverse releases it");
+        assert!(!idle_brake_holds(true, false, false, &brake, 0.5), "the driver brakes for himself");
+        assert!(!idle_brake_holds(true, false, false, &idle, 1.5), "coasting is left alone");
+        assert!(!idle_brake_holds(true, false, false, &idle, f32::NAN));
     }
 }
