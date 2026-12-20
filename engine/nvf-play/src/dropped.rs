@@ -346,6 +346,7 @@ fn sync_drawn(
     mut not_drawn: Local<BTreeSet<(FormId, u8)>>,
     mut last_sync: Local<Option<DroppedSyncKey>>,
     phys: Option<Res<crate::phys::PhysState>>,
+    bridge: Option<Res<crate::codemod_p2c::Phase2cBridge>>,
 ) {
     let redraw_empty = phys.as_deref().is_none_or(|p| p.between.redraw.is_empty());
     let mut cell_count = 0usize;
@@ -442,6 +443,12 @@ fn sync_drawn(
             let root = commands.spawn((Name::new(format!("Dropped {id:08X}")), DroppedRoot(id), DroppedLight { reference: id, base: base.0 }, t, Visibility::default(), ChildOf(cell_e))).id();
             info!("dropped reference 0x{id:08X} drawn: light {base}, no model, in {:?} at ({:.1}, {:.1}, {:.1})", w.cell, w.pos[0], w.pos[1], w.pos[2]);
             drawn.0.insert(id, DrawnRef { root, cell_entity: cell_e, at: w });
+            continue;
+        }
+        // A code-mod world object (`define-world-object`, e.g. the darts board) has no
+        // record model; `codemod_content.rs` draws it from its mod's asset. Not pending:
+        // nothing is waiting to load here.
+        if bridge.as_deref().is_some_and(|b| b.draws_runtime_world_object(base.0)) {
             continue;
         }
         // Known from the records alone, so asked once: such a reference is in the plan every frame.

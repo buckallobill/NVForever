@@ -6,6 +6,38 @@ use crate::{
 use bevy::ecs::system::RunSystemOnce;
 use std::fs;
 
+#[test]
+fn minigames_manifest_loads_but_the_id_alone_never_grants_permission() {
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../codemods/nvforever-minigames");
+    let id = crate::minigames::PACKAGE;
+    let temp = tempfile::tempdir().unwrap();
+    let home = EngineHome::new(temp.path());
+    let folder = home.root.join("codemods").join(id);
+    fs::create_dir_all(&folder).unwrap();
+    for file in ["codemod.toml", "main.luau"] {
+        fs::copy(source.join(file), folder.join(file)).unwrap();
+    }
+    let mut launch = discover(&home);
+    assert!(!launch.bundled(id));
+    assert!(!launch.enabled(id));
+    // Simulate admission from the install root, then replacement by the home
+    // copy on the next discovery. The opt-in must not approve its permissions.
+    launch.bundled_minigames = true;
+    assert!(launch.enabled(id));
+    launch.set_enabled(id, None).unwrap();
+    assert!(!launch.enabled(id));
+    let approved = permissions(&launch.discovery.packages[id]);
+    launch.set_enabled(id, Some(&approved)).unwrap();
+    assert!(launch.enabled(id));
+    let mut launch = discover(&home);
+    assert!(!launch.enabled(id));
+    launch.set_enabled(id, Some(&approved)).unwrap();
+    assert!(launch.plan.order.iter().any(|name| name == id));
+    launch.set_enabled(id, None).unwrap();
+    assert!(launch.ini.explicitly_off(id));
+    assert!(!discover(&home).enabled(id));
+}
+
 pub(crate) fn installed(
     home: &EngineHome,
     id: &str,

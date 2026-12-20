@@ -1,10 +1,9 @@
-//! Darts and five finger fillet, the two Nexus minigames ("Darts Minigame", "Five Finger
-//! Fillet"), played natively: their scripts need a script extender this engine
-//! does not run, so activating one of their boards or knives opens NVForever's own game
-//! with the mods' own records, sounds and placements. The rules are `fnv_game::darts` and
+//! NVForever darts, inspired by Luke2172's Dart Boards Of The Mojave, and Five Finger
+//! Fillet. The first-party package supplies boards. Legacy boards also work. Five Finger
+//! Fillet uses its mod's own records, sounds and placements. The rules are `fnv_game::darts` and
 //! `fnv_game::fillet` (docs/spec-notes/darts.md, fillet.md).
 //!
-//! - **Opening.** E on a reference whose base is the darts mod's board activator
+//! - **Opening.** E on a reference whose base is a first-party or legacy board activator
 //!   (`zzDartsPracticeBoard`) or the fillet mod's knife (`zzKnifeGame`), by Editor ID, so
 //!   wherever the plugins sit in the load order. It is a `PlayState::Menu` like the casino
 //!   tables (in co-op the world goes on, `crate::coop_tables`).
@@ -22,7 +21,7 @@
 //!   docs/spec-notes/darts.md §10]: the camera stands fixed, facing the board
 //!   ([`darts_camera`]): at the player's eyes on their own turn, behind the line in third
 //!   person otherwise; the aim is where the view's ray through the
-//!   cursor meets the board's face ([`BoardFrame`]); the darts are the mod's models, flying
+//!   cursor meets the board's face ([`BoardFrame`]); the darts use the Dart Gun projectile, flying
 //!   from the hand and stuck in the board (nvforever `darts_world.rs`). Only the scores,
 //!   the timing bar and the crosshair are drawn over the view.
 //! - **Darts in co-op.** At a board another player near is at, the menu offers their
@@ -44,9 +43,8 @@
 //!   other by themselves. `fnv_game::fillet::race` ranks the two ends; the winner takes
 //!   both bets, a draw gives each its own back. Leaving the race forfeits it.
 //!
-//! The mods' sounds are played from their files: `hand.wav` as a darts turn starts,
-//! `impact0..5.wav` as a dart lands (never the same twice running), `stab.wav` for a clean
-//! stab.
+//! Darts uses the game's cloth movement and wood impacts. Five Finger Fillet uses
+//! the mod's `stab.wav` for a clean stab.
 
 use fnv_util::words::{tr, tr_str, trf};
 use crate::darts_foes::{self, DartsOpponent};
@@ -67,6 +65,23 @@ use nvf_assets::GameData;
 use rand_chacha::ChaCha8Rng;
 use rand_core::{RngCore, SeedableRng};
 
+pub const PACKAGE: &str = "nvforever-minigames";
+pub const BOARD_KEY: &str = "dartboard";
+
+/// One board per vanilla interior. Fold the cell into a separate dynamic window
+/// below guest allocation and the FF7F_Axxx contest props. A collision fails
+/// closed at World::place_as, never falling back to a peer-local number.
+pub fn board_ref(cell: FormId) -> FormId {
+    FormId(0xFF7D_0000 | ((cell.0 ^ (cell.0 >> 16)) & 0xFFFF))
+}
+
+pub fn is_board(sim: &SimState, r: u32) -> bool {
+    sim.base_of(r).is_some_and(|base| {
+        Some(base) == sim.forms.by_edid(DARTS_BOARD)
+            || Some(base) == sim.forms.content_form(PACKAGE, BOARD_KEY)
+    })
+}
+
 pub const DARTS_BOARD: &str = "zzDartsPracticeBoard";
 pub const FILLET_KNIFE: &str = "zzKnifeGame";
 pub const CAPS: FormId = FormId(0xF);
@@ -81,7 +96,7 @@ const ROUND_PAUSE: f32 = 1.5;
 /// Whether `r` is a darts board, a fillet knife or a pool table a co-op match is played at.
 pub fn claims(sim: &SimState, r: u32) -> bool {
     let base = sim.base_of(r);
-    base.is_some() && (base == sim.world.forms.by_edid(DARTS_BOARD) || base == sim.world.forms.by_edid(FILLET_KNIFE)) || crate::pool::is_table(sim, r)
+    is_board(sim, r) || (base.is_some() && base == sim.world.forms.by_edid(FILLET_KNIFE)) || crate::pool::is_table(sim, r)
 }
 
 /// The board's own frame [observed: docs/spec-notes/darts.md §10]: local +x the
@@ -106,11 +121,11 @@ pub const UP: [f32; 3] = [-22.0, LINE[1], 0.0];
 /// Where the player waiting for their turn stands: back from the line and to the left,
 /// out of the view [design].
 pub const WAIT: [f32; 3] = [-48.0, LINE[1] - 50.0, 0.0];
-/// Where the camera stands, local: fixed behind the line and to the right of the
-/// thrower, a little above the bull, looking at it [design: the mod's
-/// camera stood 64 in front of the bull, where a co-op friend at the line stood in the
-/// view].
-pub const EYE: [f32; 3] = [16.0, LINE[1] - 36.0, 8.0];
+/// Where the camera stands off the player's turn, local: at the line, just behind and to
+/// the right of the head of whoever stands at [`UP`], a little above the bull, looking at
+/// it, so the board fills the view [design: the old spot, 36 back and 16 right, saw the
+/// board small and far over the room's props].
+pub const EYE: [f32; 3] = [-6.0, LINE[1] - 12.0, 6.0];
 /// Where the camera stands on this player's own turn, local: their eyes at the line,
 /// straight in front of the bull (the body at [`OWN_UP`]), at about the bull's height
 /// [design: first person on one's own turn, third on the other's].
@@ -203,6 +218,7 @@ pub struct Press {
 
 pub struct Darts {
     pub board: u32,
+    pub(crate) opened_in_session: bool,
     /// The board's frame (its reference's place), for the camera and the darts' models.
     pub frame: Option<BoardFrame>,
     /// The game's clock as last stepped (the darts' models follow it).
@@ -246,7 +262,7 @@ pub struct Darts {
     /// Players who asked to throw against this board.
     pub asking: Vec<u8>,
     pub settled: bool,
-    pub leave: bool,
+    leave_reason: Option<&'static str>,
     /// This player's throws so far.
     pub thrown: u32,
     /// Where this player stands now: at the line (true) or waiting (false).
@@ -281,7 +297,8 @@ pub struct Darts {
     pub arrived: bool,
     /// Players near the board, this one counted (the Challenge page greys the modes).
     pub at_hand: usize,
-    last_impact: u32,
+    impacts: Vec<String>,
+    last_impact: Option<usize>,
     rng: ChaCha8Rng,
 }
 
@@ -447,12 +464,43 @@ impl Plugin for MinigamesPlugin {
             .init_resource::<FilletStage>()
             .init_resource::<DartsOpponent>()
             .add_message::<PlayFile>()
+            .add_systems(Update, check_placement)
             .add_systems(Update, open.after(PlaySet::Activation).before(PlaySet::Scripts))
             .add_systems(Update, ((darts_keys, darts_step, fillet_keys, fillet_step).chain().run_if(in_state(PlayState::Menu)), draw, play_files).chain().in_set(PlaySet::Ui))
             .add_systems(Update, (darts_stand, darts_opponent_walk, darts_pointer).after(PlaySet::Ui))
             .add_systems(PostUpdate, darts_camera.before(bevy::transform::TransformSystems::Propagate))
             .add_systems(OnExit(PlayState::Menu), close);
     }
+}
+
+/// Only the current interior has collision. Check once per visit after streaming.
+fn check_placement(
+    sim: Res<SimState>,
+    phys: Option<ResMut<crate::phys::PhysState>>,
+    mut checked: Local<Option<(FormId, [f32; 3], f32)>>,
+) {
+    let Some(mut phys) = phys else { return };
+    let crate::phys::cells::PhysCell::Interior(cell) = phys.cell_at([0.0; 3]) else {
+        *checked = None;
+        return;
+    };
+    let id = board_ref(FormId(cell));
+    let Some(r) = sim.world.peek(id).filter(|r| r.cell == Some(FormId(cell)) && r.enabled() && !r.deleted()) else {
+        *checked = None;
+        return;
+    };
+    let key = (id, r.pos, r.rot[2]);
+    if *checked == Some(key) || !phys.ready_at(r.pos) || !is_board(&sim, id.0) {
+        return;
+    }
+    let frame = BoardFrame::of(r.pos, r.rot, r.scale);
+    let face = frame.to_world([0.0, FACE_Y, 0.0]);
+    let (s, c) = frame.theta.sin_cos();
+    let wall_distance = phys.ray(face, [s, c, 0.0], 2048.0, crate::table_spots::filter()).map(|hit| hit.distance);
+    let wall = wall_distance.is_some_and(|distance| distance <= 3.0);
+    let clear = phys.ray(face, [-s, -c, 0.0], 120.0, crate::table_spots::filter()).is_none();
+    info!("darts placement: cell={cell:#010X} pos={:?} yaw={} deg wall_within_3={wall} clear_120={clear} face_to_wall={wall_distance:?}", r.pos, frame.theta.to_degrees());
+    *checked = Some(key);
 }
 
 pub(crate) fn seed(r: u32, now: f32) -> u64 {
@@ -478,6 +526,7 @@ pub(crate) fn give_caps(rt: &mut crate::script::Runtime, sim: &mut SimState, n: 
 /// E on a board or a knife of the mods opens its game.
 #[allow(clippy::too_many_arguments)]
 fn open(
+    data: Option<Res<GameData>>,
     mut activated: MessageReader<crate::world_sounds::Activated>,
     sim: Res<SimState>,
     state: Res<State<PlayState>>,
@@ -487,23 +536,21 @@ fn open(
     tables: Option<Res<Tables>>,
     extra: Option<Res<crate::extra_games::ExtraGames>>,
     time: AidTime,
-    mut bases: Local<Option<(Option<FormId>, Option<FormId>)>>,
 ) {
-    // Co-op matches only: in a session with the host's Extra Co-op Games on. Single player
-    // and a session without them leave the boards and knives to their mods.
-    if !crate::coop_tables::native_on(tables.as_deref(), extra.as_deref()) {
-        return;
-    }
-    let (board, knife) = *bases.get_or_insert_with(|| (sim.world.forms.by_edid(DARTS_BOARD), sim.world.forms.by_edid(FILLET_KNIFE)));
+    let native = crate::coop_tables::native_on(tables.as_deref(), extra.as_deref());
+    let darts_on = crate::coop_tables::darts_on(tables.as_deref(), extra.as_deref());
+    let knife = native.then(|| sim.forms.by_edid(FILLET_KNIFE)).flatten();
     let now = time.elapsed_secs();
     for a in activated.read() {
         let base = sim.base_of(a.reference);
-        if base.is_none() || (base != board && base != knife) || *state.get() != PlayState::Playing || dscreen.0.is_some() || fscreen.0.is_some() {
+        let board = darts_on && is_board(&sim, a.reference);
+        let fillet = knife.is_some() && base == knife;
+        if !(board || fillet) || *state.get() != PlayState::Playing || dscreen.0.is_some() || fscreen.0.is_some() {
             continue;
         }
         let tables = tables.as_deref().filter(|t| t.on);
         let rng = ChaCha8Rng::seed_from_u64(seed(a.reference, now));
-        if base == board {
+        if board {
             let special = script.as_mut().and_then(|s| s.rt.as_mut()).map_or((5, 5), |rt| darts::player_special(&mut rt.game));
             let joined = tables.and_then(|t| t.near_at_all(a.reference, game::DARTS).find_map(|(p, b)| DartsView::decode(b).filter(|v| v.owner == p && Some(p) != t.me).map(|_| p)));
             info!("darts: open at 0x{:08X} (Perception {}, Agility {}){}", a.reference, special.0, special.1, joined.map(|p| format!(", {}'s board", tables.map(|t| t.name(p)).unwrap_or_default())).unwrap_or_default());
@@ -515,6 +562,7 @@ fn open(
             }
             dscreen.0 = Some(Darts {
                 board: a.reference,
+                opened_in_session: tables.is_some(),
                 frame,
                 now,
                 page: Page::Main,
@@ -543,7 +591,7 @@ fn open(
                 leaving: None,
                 asking: Vec::new(),
                 settled: true,
-                leave: false,
+                leave_reason: None,
                 thrown: 0,
                 stands_up: None,
                 stands_own: false,
@@ -561,7 +609,12 @@ fn open(
                 lobby: None,
                 arrived: false,
                 at_hand: 1,
-                last_impact: 9,
+                impacts: data.as_deref().map_or_else(Vec::new, |data| {
+                    let paths = data.vfs.paths(|p| p.starts_with(IMPACT) && p.ends_with(".wav"));
+                    info!("darts: wood impacts {paths:?}");
+                    paths
+                }),
+                last_impact: None,
                 rng,
             });
         } else {
@@ -750,7 +803,7 @@ fn guest_bets(d: &mut Darts, b: &crate::coop_tables::StakeView, owner: u8, me: u
             if let Some(t) = tables.as_deref_mut() {
                 t.send(d.board, game::DARTS, DartsAction::Leave.encode());
             }
-            d.leave = true;
+            d.leave_reason = Some("owner announced an invalid stake");
             return;
         }
         let funds = b.seats.iter().find(|s| s.0 == owner).map_or(v, |s| s.1);
@@ -890,7 +943,7 @@ fn darts_keys(
                     info!("darts: left the staked match: {} caps lost", d.held);
                     d.bets_done = true;
                 }
-                d.leave = true;
+                d.leave_reason = Some("player pressed Leave or Escape");
             }
         }
         return;
@@ -1044,7 +1097,8 @@ pub type ViewQueries<'w, 's> = (Query<'w, 's, &'static Window, With<PrimaryWindo
 /// the board's face in about a second and a half [design].
 const PAD_AIM_SPEED: f32 = darts::AIM_LIMIT * 1.3;
 
-const HAND: &str = "sound\\fx\\minigames\\darts\\hand.wav";
+const HAND: &str = r"sound\fx\phy\human\cloth_l\phy_clothmovement_l_";
+const IMPACT: &str = r"sound\fx\fx\bullet\impact\newood\fx_bullet_impact_wood_";
 
 /// Test aid `NVF_PLAY_TEST_DARTS_AIM=x,z`: the aim is held at (x, z) on the board's face
 /// (board units, the bull at 0,0) instead of following the mouse, and every throw is let
@@ -1192,10 +1246,30 @@ fn darts_pointer(screen: Res<DartsScreen>, mut cursor: Query<&mut CursorOptions,
     }
 }
 
+/// How far short of a solid thing the camera stops, game units [design].
+pub const CAMERA_MARGIN: f32 = 6.0;
+/// The nearest the camera comes to the board's face, game units [design].
+pub const CAMERA_NEAR: f32 = 30.0;
+
+/// Where the camera stands when it wants to be at `eye` looking at `at` (game space), given
+/// the distance from `at` along the way to `eye` at which something solid first stands
+/// (`blocked`): at `eye` when the way is clear, else in front of the thing, never nearer
+/// the board than [`CAMERA_NEAR`] and never farther than `eye` [design: the jukebox filled
+/// the view].
+pub fn camera_place(eye: [f32; 3], at: [f32; 3], blocked: Option<f32>) -> [f32; 3] {
+    let d = [eye[0] - at[0], eye[1] - at[1], eye[2] - at[2]];
+    let len = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+    let Some(hit) = blocked.filter(|h| len > 1e-3 && *h < len) else { return eye };
+    let dist = (hit - CAMERA_MARGIN).max(CAMERA_NEAR).min(len);
+    let s = dist / len;
+    [at[0] + d[0] * s, at[1] + d[1] * s, at[2] + d[2] * s]
+}
+
 /// While a darts game is open the camera stands fixed, looking at the bull: at this
-/// player's eyes on their own turn ([`OWN_EYE`]), else behind the throw line ([`EYE`])
-/// [design].
-fn darts_camera(screen: Res<DartsScreen>, mut cams: Query<&mut Transform, With<PlayerCamera>>) {
+/// player's eyes on their own turn ([`OWN_EYE`]), else just behind and beside the
+/// thrower's head at the line ([`EYE`]); in front of anything solid between it and the
+/// board [design].
+fn darts_camera(screen: Res<DartsScreen>, mut phys: Option<ResMut<crate::phys::PhysState>>, mut cams: Query<&mut Transform, With<PlayerCamera>>) {
     let Some((f, own)) = screen.0.as_ref().and_then(|d| d.frame.map(|f| (f, first_person(d)))) else { return };
     let Ok(mut t) = cams.single_mut() else { return };
     // Test aid `NVF_PLAY_TEST_DARTS_EYE=x,y,z,ax,ay,az`: the camera at (x, y, z) looking at
@@ -1206,8 +1280,19 @@ fn darts_camera(screen: Res<DartsScreen>, mut cams: Query<&mut Transform, With<P
         (v.len() == 6).then(|| ([v[0], v[1], v[2]], [v[3], v[4], v[5]]))
     });
     let (eye, at) = aid.unwrap_or((if own { OWN_EYE } else { EYE }, [0.0, FACE_Y, 0.0]));
-    let eye = crate::space::to_bevy(f.to_world(eye));
-    let bull = crate::space::to_bevy(f.to_world(at));
+    let (eye, at) = (f.to_world(eye), f.to_world(at));
+    // Whatever stands between the board and the camera (the placement check's ray, from the
+    // face towards the viewer) brings the camera in front of it.
+    let blocked = match (aid, phys.as_deref_mut()) {
+        (None, Some(p)) => {
+            let d = [eye[0] - at[0], eye[1] - at[1], eye[2] - at[2]];
+            let len = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+            if len > 1e-3 { p.ray(at, [d[0] / len, d[1] / len, d[2] / len], len, crate::table_spots::filter()).map(|h| h.distance) } else { None }
+        }
+        _ => None,
+    };
+    let eye = crate::space::to_bevy(camera_place(eye, at, blocked));
+    let bull = crate::space::to_bevy(at);
     let out = Transform::from_translation(eye).looking_at(bull, Vec3::Y);
     if out.translation.is_finite() && out.rotation.is_finite() {
         *t = out;
@@ -1298,7 +1383,7 @@ fn darts_step(
                             info!("darts: left the staked match: {} caps lost", d.held);
                             d.bets_done = true;
                         }
-                        d.leave = true;
+                        d.leave_reason = Some("pending leave acknowledged or timed out");
                     }
                 }
                 if staking {
@@ -1369,7 +1454,7 @@ fn darts_step(
                     }
                     // The owner's darts in the air are never heard of again.
                     d.flights.retain(|f| f.2 < REMOTE);
-                    d.leave = true;
+                    d.leave_reason = Some("board owner left or timed out");
                 }
             }
             None => {}
@@ -1594,7 +1679,7 @@ fn darts_step(
             info!("darts: match over, side {w} won (stake {})", d.stake);
         }
     }
-    if d.leave && d.flights.is_empty() {
+    if d.leave_reason.is_some() && d.flights.is_empty() {
         next.set(PlayState::Playing);
     }
 }
@@ -2001,7 +2086,7 @@ fn fillet_step(
 /// Leaving: a stake not settled is settled (fillet before its first round: back).
 fn close(mut d: ResMut<DartsScreen>, mut f: ResMut<FilletScreen>, mut script: Option<ResMut<ScriptState>>, mut sim: ResMut<SimState>) {
     if let Some(d) = d.0.take() {
-        info!("darts: closed ({} throws)", d.throws);
+        info!("darts: closed at {:#010X} ({} throws): {}", d.board, d.throws, d.leave_reason.unwrap_or("PlayState exited Menu externally"));
     }
     if let Some(f) = f.0.take() {
         if let Some(d) = f.duel.as_ref().filter(|d| d.foe.is_some() && !d.confirmed && d.result.is_none()) {
@@ -2022,14 +2107,18 @@ fn close(mut d: ResMut<DartsScreen>, mut f: ResMut<FilletScreen>, mut script: Op
     }
 }
 
-/// A dart going into the board: one of the six impact sounds, never the same twice running.
+/// Pick among the mounted wood impacts without an immediate repeat.
 fn impact(d: &mut Darts, files: &mut MessageWriter<PlayFile>) {
-    let mut pick = d.rng.next_u32() % 6;
-    if pick == d.last_impact {
-        pick = (pick + 1) % 6;
+    let count = d.impacts.len();
+    if count == 0 {
+        return;
     }
-    d.last_impact = pick;
-    files.write(PlayFile(format!("sound\\fx\\minigames\\darts\\impact{pick}.wav")));
+    let mut pick = d.rng.next_u32() as usize % count;
+    if Some(pick) == d.last_impact {
+        pick = (pick + 1) % count;
+    }
+    d.last_impact = Some(pick);
+    files.write(PlayFile(d.impacts[pick].clone()));
 }
 
 /// A race's winnings for this racer: the pot (every racer's bet) to the best
@@ -2143,9 +2232,29 @@ pub fn fillet_view(f: &Fillet) -> Option<FilletView> {
     })
 }
 
-fn play_files(mut files: MessageReader<PlayFile>, data: Option<Res<GameData>>, mut assets: ResMut<Assets<PcmSound>>, mut commands: Commands) {
+fn play_files(
+    mut files: MessageReader<PlayFile>,
+    data: Option<Res<GameData>>,
+    mut assets: ResMut<Assets<PcmSound>>,
+    mut commands: Commands,
+    mut cloth: Local<Option<Vec<String>>>,
+    mut next: Local<usize>,
+) {
     for PlayFile(path) in files.read() {
-        let Some(bytes) = data.as_deref().and_then(|d| d.read(path)) else {
+        let Some(data) = data.as_deref() else { continue };
+        let path = if path == HAND {
+            let paths = cloth.get_or_insert_with(|| {
+                let paths = data.vfs.paths(|p| p.starts_with(HAND) && p.ends_with(".wav"));
+                info!("darts: cloth movement {paths:?}");
+                paths
+            });
+            let Some(sound) = paths.get(*next) else { continue };
+            *next = (*next + 1) % paths.len();
+            sound
+        } else {
+            path
+        };
+        let Some(bytes) = data.read(path) else {
             warn_once!("minigames: {path} not found");
             continue;
         };
@@ -2561,6 +2670,98 @@ fn draw_race(p: &mut ChildSpawnerCommands, d: &Duel, g: &fillet::Game, now: f32,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_camera_stands_at_the_line_aimed_at_the_board_and_comes_in_when_blocked() {
+        let f = BoardFrame::of([492.0, 52.0, 3576.0], [0.0, 0.0, std::f32::consts::FRAC_PI_2], None);
+        let at = f.to_world([0.0, FACE_Y, 0.0]);
+        let line = f.to_world(LINE);
+        for local in [EYE, OWN_EYE] {
+            let eye = f.to_world(local);
+            // Clear: the camera stays where it is, between the line's depth and the board.
+            assert_eq!(camera_place(eye, at, None), eye);
+            let (a, b) = (Vec3::from(at), Vec3::from(eye));
+            assert!((b - a).length() < (Vec3::from(line) - a).length() + 20.0, "within a step of the line");
+            // Blocked 50 from the board: in front of it, still on the line from the board to the eye.
+            let moved = Vec3::from(camera_place(eye, at, Some(50.0)));
+            assert!(((moved - a).length() - (50.0 - CAMERA_MARGIN)).abs() < 1e-3);
+            assert!((moved - a).normalize().dot((b - a).normalize()) > 0.9999);
+            // Blocked right in front of the board: not nearer than the floor of the distance.
+            assert!(((Vec3::from(camera_place(eye, at, Some(2.0))) - a).length() - CAMERA_NEAR).abs() < 1e-3);
+            // A thing behind the camera changes nothing.
+            assert_eq!(camera_place(eye, at, Some((b - a).length() + 10.0)), eye);
+        }
+        // The first-person eye looks square at the bull from straight in front of it.
+        assert!(OWN_EYE[0].abs() < 1e-6 && EYE[1] > LINE[1] - 20.0);
+    }
+
+    fn peer(base: FormId, next: u32, room: FormId) -> (SimState, FormId) {
+        let mut sim = SimState::over_placed([]);
+        sim.forms.upsert_runtime_base(fnv_sim::forms::BaseForm {
+            id: base, sig: *b"ACTI", edid: Some(BOARD_KEY.into()), name: Some("Dartboard".into()),
+            script: None, prompt: None, voice_filter: false, data: fnv_sim::forms::BaseData::Activator,
+        });
+        sim.world.number_created_from(next);
+        let id = sim.world.place_as(board_ref(room), base, Some(room), [0.0; 3], [0.0; 3]).unwrap();
+        sim.forms.bind_content("another-mod", BOARD_KEY, base);
+        assert!(!is_board(&sim, id.0));
+        sim.forms.bind_content(PACKAGE, BOARD_KEY, base);
+        assert!(claims(&sim, id.0));
+        (sim, id)
+    }
+
+    #[test]
+    fn solo_board_survives_lobby_cleanup_on_activation_and_in_menu() {
+        use crate::world_sounds::Activated;
+        let (sim, board) = peer(FormId(0xFE7F_8001), 0xFF00_0100, FormId(0x000D_7845));
+        let mut app = App::new();
+        app.insert_resource(sim)
+            .insert_resource(State::new(PlayState::Playing))
+            .init_resource::<NextState<PlayState>>()
+            .init_resource::<Time>()
+            .init_resource::<crate::pause::PlayClock>()
+            .init_resource::<DartsScreen>()
+            .init_resource::<FilletScreen>()
+            .init_resource::<crate::pool::PoolScreen>()
+            .init_resource::<crate::match_lobby::WaitingScreen>()
+            .add_message::<Activated>()
+            .add_systems(Update, (open, crate::match_lobby::release_table_hold).chain());
+        app.world_mut().write_message(Activated { reference: board.0 });
+        app.update();
+        assert_eq!(app.world().resource::<DartsScreen>().0.as_ref().unwrap().board, board.0);
+        app.insert_resource(State::new(PlayState::Menu)).insert_resource(Tables::default());
+        app.update();
+        assert!(app.world().resource::<DartsScreen>().0.is_some());
+    }
+
+    #[test]
+    fn peers_with_different_allocators_share_the_board_and_table_view() {
+        let room = FormId(0x000D_7845);
+        let (_, host) = peer(FormId(0xFE7F_8001), 0xFF00_0100, room);
+        let (guest_sim, guest) = peer(FormId(0xFE7F_8020), 0xFF80_0000, room);
+        assert_eq!(host, guest);
+        assert_ne!(host, board_ref(FormId(room.0 + 1)));
+        let mut tables = Tables::default();
+        tables.near.push(1);
+        tables.seen.insert(1, (host.0, game::DARTS, vec![42], 0.0));
+        assert_eq!(tables.near_at_all(guest.0, game::DARTS).count(), 1);
+        guest_sim.forms.remove_runtime_base(guest_sim.base_of(guest.0).unwrap());
+        assert!(!is_board(&guest_sim, guest.0));
+    }
+
+    #[test]
+    fn darts_solo_and_host_switch() {
+        use crate::coop_tables::darts_on;
+        let mut tables = Tables::default();
+        assert!(darts_on(None, None));
+        assert!(darts_on(Some(&tables), None));
+        tables.on = true;
+        let mut extra = crate::extra_games::ExtraGames::default();
+        extra.set_host(Some(false));
+        assert!(!darts_on(Some(&tables), Some(&extra)));
+        extra.set_host(Some(true));
+        assert!(darts_on(Some(&tables), Some(&extra)));
+    }
 
     #[test]
     fn staked_players_matches_pay_the_pot_and_share_a_leavers_stake() {

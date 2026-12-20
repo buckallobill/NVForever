@@ -179,10 +179,19 @@ level base-game tables without the mod. NVForever generates the balls and sounds
 uses the player's game data for the billiards texture, number glyphs and cue. The mod's
 table activators are also supported.
 
-**Darts and Five Finger Fillet.** Players install the respective mods from Nexus Mods
-for their records, models and sounds. NVForever reimplements the games from clean-room
-notes. No mod files or script text are shipped. See `docs/spec-notes/pool.md`,
-`darts.md` and `fillet.md`.
+**Darts.** NVForever's own game is inspired by Luke2172's Dart Boards Of The Mojave.
+Our first-party code mod supplies the boards and placements. The dart and audio
+come from the player's base game. No Nexus install is required for darts.
+Existing boards from Luke2172's plugin remain playable.
+
+**Five Finger Fillet.** Fillet still uses the mod's records, models and sounds, which
+players install from Nexus Mods. NVForever reimplements the game from clean-room notes.
+No mod files or script text are shipped.
+
+**How.** Our code for each game is a clean-room reimplementation written from the mod's
+public files (its scripts, menus, plugin and meshes), described first in plain language in
+`docs/spec-notes/pool.md`, `darts.md` and `fillet.md`. No script text is copied, and no file
+of the mods is shipped. The credit is in those notes.
 
 ## Licence
 

@@ -119,6 +119,14 @@ impl Ini {
         }
     }
 
+    pub(super) fn switch_bundled(home: &Home, id: &str, on: bool) -> io::Result<Self> {
+        home.edit(&[(ENABLED, id, if on { "1" } else { "0" })])
+    }
+
+    pub(super) fn explicitly_off(&self, id: &str) -> bool {
+        self.get(ENABLED, id) == Some("0")
+    }
+
     pub(super) fn enabled(&self, id: &str, permissions: &str) -> bool {
         self.get(ENABLED, id) == Some("1") && self.get(APPROVED, id) == Some(permissions)
     }

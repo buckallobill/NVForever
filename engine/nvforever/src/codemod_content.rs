@@ -67,6 +67,7 @@ pub struct CodemodContentVisual;
 #[derive(Resource, Default)]
 pub struct CodemodContentState {
     last_epoch: u64,
+    interior: Option<u32>,
     /// Spawned runtime world-object visuals keyed by world `ref_id`.
     runtime_entities: BTreeMap<u32, (ModelVisualEntry, Entity)>,
     /// Active layered model swaps keyed by `ref_id`: `(swap, spawned_glb_entity, hidden_originals)`.
@@ -173,6 +174,7 @@ pub fn drive_codemod_content(
     sim: Option<Res<SimState>>,
     mut residents: Option<ResMut<crate::residents::Residents>>,
     mut state: ResMut<CodemodContentState>,
+    location: Option<Res<nvf_play::Location>>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut images: ResMut<Assets<Image>>,
@@ -199,8 +201,18 @@ pub fn drive_codemod_content(
     let epoch_changed = epoch != state.last_epoch;
 
     // 2. Sync runtime world objects (`define-world-object` + `spawn-world-ref`).
-    if epoch_changed {
-        let wanted = bridge2c.runtime_visuals_snapshot();
+    let interior = location.as_deref().and_then(|loc| loc.interior);
+    if epoch_changed || state.interior != interior {
+        state.interior = interior;
+        let mut wanted = bridge2c.runtime_visuals_snapshot();
+        // A board is local to its interior. Skip unresolved aliases too.
+        wanted.retain(|&id, entry| {
+            entry.mod_id != nvf_play::minigames::PACKAGE || sim.as_deref().is_some_and(|sim| {
+                sim.world.peek(fnv_sim::FormId(id)).is_some_and(|r| {
+                    r.cell.is_some_and(|cell| Some(cell.0) == interior) && r.enabled() && !r.deleted()
+                })
+            })
+        });
         // Despawn retired runtime visuals.
         let retired: Vec<u32> = state
             .runtime_entities

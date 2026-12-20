@@ -549,6 +549,7 @@ struct RuntimeFormOverlay {
     bases: HashMap<FormId, Arc<BaseForm>>,
     sigs: HashMap<FormId, [u8; 4]>,
     edids: HashMap<String, FormId>,
+    content: HashMap<String, HashMap<String, FormId>>,
     /// Additive leveled-item injections keyed by `(list_id -> [(handle_token, entry)])`.
     leveled_injections: HashMap<FormId, Vec<(u64, LeveledEntry)>>,
 }
@@ -788,6 +789,18 @@ impl FormStore {
         self.sigs.get(&id).copied()
     }
 
+    /// Cache live code-mod bindings separately from the shared Editor ID namespace.
+    pub fn bind_content(&self, owner: &str, key: &str, id: FormId) {
+        if let Ok(mut ov) = self.runtime_overlay.write() {
+            ov.content.entry(owner.into()).or_default().insert(key.into(), id);
+        }
+    }
+
+    pub fn content_form(&self, owner: &str, key: &str) -> Option<FormId> {
+        let ov = self.runtime_overlay.read().ok()?;
+        ov.content.get(owner)?.get(key).copied()
+    }
+
     /// Register or update a runtime-defined or layered-patched `BaseForm` in the overlay.
     pub fn upsert_runtime_base(&self, form: BaseForm) {
         let id = form.id;
@@ -813,6 +826,9 @@ impl FormStore {
             ov.bases.remove(&id);
             ov.sigs.remove(&id);
             ov.edids.retain(|_, v| *v != id);
+            for keys in ov.content.values_mut() {
+                keys.retain(|_, value| *value != id);
+            }
             let active = !ov.bases.is_empty()
                 || !ov.sigs.is_empty()
                 || !ov.leveled_injections.is_empty();

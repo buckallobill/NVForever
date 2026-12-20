@@ -1,4 +1,13 @@
-# Dart Boards Of The Mojave (Nexus 100118, version 3; plugin "Darts Minigame.esp"): rules extraction
+# NVForever darts
+
+NVForever's own darts game is inspired by Luke2172's Dart Boards Of The Mojave.
+No Nexus install is required. The bundled `nvforever-minigames` code mod supplies
+the boards. The projectile, cloth movement and wood impacts come from vanilla
+New Vegas. Solo play is native. In co-op the host enables Extra Co-op Games.
+
+The observations below describe the original version 3 plugin and its rules.
+Its placement and asset tables are historical references. See
+`codemods/nvforever-minigames/main.luau` for NVForever's placements.
 
 **Credit.** *Dart Boards Of The Mojave* by [Luke2172](https://www.nexusmods.com/newvegas/users/523258)
 ([Ko-fi](https://ko-fi.com/luke2172)), version 3, Nexus Mods

@@ -179,6 +179,7 @@ pub(crate) struct Saved {
 #[derive(Resource)]
 pub struct Launch {
     discovery: Discovery,
+    bundled_minigames: bool,
     plan: Plan,
     vfs: Arc<Vfs>,
     options: DiscoveryOptions,
@@ -229,12 +230,29 @@ pub struct Refreshed {
     pub live: bool,
 }
 
-/// Find the packages, falling back to the installed ones when the `--codemod` folder is bad.
+/// #6540: trust only the distribution's own directory, never a manifest flag,
+/// current working directory, home package or Data override.
+fn bundled_minigames() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?.canonicalize().ok()?;
+    let mut path = exe.parent()?.join("codemods").join(crate::minigames::PACKAGE);
+    if !path.exists() && exe.file_stem()? == "nvforever" {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(2)?.canonicalize().ok()?;
+        // A binary built in this checkout can use its own source package.
+        if !exe.starts_with(root.join("engine/target")) && !exe.starts_with(root.join("target")) {
+            return None;
+        }
+        path = root.join("codemods").join(crate::minigames::PACKAGE);
+    }
+    let canonical = path.canonicalize().ok()?;
+    (canonical == path).then_some(canonical)
+}
+
+/// Find installed and bundled packages, falling back on a bad developer override.
 fn find_packages(
     root: Option<&Path>,
     vfs: &Vfs,
     options: &DiscoveryOptions,
-) -> Result<Discovery, String> {
+) -> Result<(Discovery, bool), String> {
     fnv_codemod::discover_with_home(root, Some(vfs), options)
         .or_else(|error| {
             if options.dev_override.is_none() {
@@ -242,6 +260,22 @@ fn find_packages(
             }
             warn!("codemod[dev]: {error:#}");
             fnv_codemod::discover_with_home(root, Some(vfs), &DiscoveryOptions::default())
+        })
+        .map(|mut found| {
+            let id = crate::minigames::PACKAGE;
+            if !options.no_codemods && !found.packages.contains_key(id) {
+                if let Some(path) = bundled_minigames() {
+                    match fnv_codemod::Package::open(&path) {
+                        Ok(package) if package.manifest.id == id && package.folder() == path.as_path() => {
+                            found.packages.insert(id.into(), package);
+                            return (found, true);
+                        }
+                        Ok(_) => warn!("codemod[host]: unexpected bundled package identity"),
+                        Err(e) => warn!("codemod[host]: bundled minigames: {e:#}"),
+                    }
+                }
+            }
+            (found, false)
         })
         .map_err(|error| format!("{error:#}"))
 }
@@ -327,7 +361,7 @@ impl Launch {
             no_codemods: false,
             dev_override: dev_folder.clone(),
         };
-        let discovery = match find_packages(root, &vfs, &options) {
+        let (discovery, bundled_minigames) = match find_packages(root, &vfs, &options) {
             Ok(discovery) => discovery,
             Err(error) => {
                 warn!("codemod[host]: discovery failed: {error}");
@@ -357,6 +391,7 @@ impl Launch {
         let schemas = config_schemas(&discovery);
         let mut launch = Self {
             discovery,
+            bundled_minigames,
             plan: Plan::default(),
             vfs,
             options,
@@ -519,11 +554,12 @@ impl Launch {
                 .map_err(|e| format!("could not read codemods.ini: {e}"))?,
             None => preferences::Ini::default(),
         };
-        let discovery = find_packages(root, &self.vfs, &self.options)
+        let (discovery, bundled_minigames) = find_packages(root, &self.vfs, &self.options)
             .map_err(|e| format!("discovery failed: {e}"))?;
         self.order = read_load_order(root);
         self.schemas = config_schemas(&discovery);
         self.discovery = discovery;
+        self.bundled_minigames = bundled_minigames;
         self.legacy = legacy;
         self.ini = ini;
         self.keep_approvals = true;
@@ -744,12 +780,17 @@ impl Launch {
             .map(|(id, package)| (id.as_str(), package))
     }
 
+    pub(crate) fn bundled(&self, id: &str) -> bool {
+        self.bundled_minigames && id == crate::minigames::PACKAGE
+    }
+
     pub(crate) fn enabled(&self, id: &str) -> bool {
         let Some(package) = self.discovery.packages.get(id) else {
             return false;
         };
         self.legacy.enabled
             && (self.discovery.dev_id() == Some(id)
+                || (self.bundled(id) && !self.ini.explicitly_off(id))
                 || self.ini.enabled(id, &permissions(package))
                 || (self.keep_approvals && self.ini.approved_before(id)))
     }
@@ -798,8 +839,13 @@ impl Launch {
         if approved.is_some_and(|summary| summary != permissions(package)) {
             return Err(std::io::Error::other("code-mod permissions changed"));
         }
-        self.ini =
-            preferences::Ini::enable(self.home.as_ref().expect("settings home"), id, approved)?;
+        // Never transfer the distribution's trust to a future home/Data copy.
+        let home = self.home.as_ref().expect("settings home");
+        self.ini = if self.bundled(id) {
+            preferences::Ini::switch_bundled(home, id, approved.is_some())?
+        } else {
+            preferences::Ini::enable(home, id, approved)?
+        };
         self.resolve();
         Ok(())
     }

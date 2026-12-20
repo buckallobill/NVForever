@@ -1,5 +1,9 @@
 # Five Finger Fillet (Nexus 100243, version 2; plugin "Knife Minigame.esp"): rules extraction
 
+NVForever's fillet game is inspired by Luke2172's *Five Finger Fillet*. For now it still
+plays with the mod's records, models and sounds, installed from Nexus Mods; the notes
+below describe that plugin.
+
 **Credit.** *Five Finger Fillet* by [Luke2172](https://www.nexusmods.com/newvegas/users/523258)
 ([Ko-fi](https://ko-fi.com/luke2172)), version 2, Nexus Mods
 <https://www.nexusmods.com/newvegas/mods/100243>. Permission: "Everything in this mod is

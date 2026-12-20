@@ -121,7 +121,7 @@ pub fn view_reads(g: u8, blob: &[u8]) -> bool {
 }
 
 /// Whether the native co-op matches run: in a session, with the host's Extra Co-op Games
-/// on. Pool also runs outside a session.
+/// on. Pool and darts also run outside a session; in co-op the host decides.
 pub fn native_on(tables: Option<&Tables>, extra: Option<&crate::extra_games::ExtraGames>) -> bool {
     tables.is_some_and(|t| t.on) && crate::extra_games::enabled(extra)
 }
@@ -129,6 +129,11 @@ pub fn native_on(tables: Option<&Tables>, extra: Option<&crate::extra_games::Ext
 /// [design] Solo pool needs no plugin. In a session the host decides.
 pub fn native_pool_on(tables: Option<&Tables>, extra: Option<&crate::extra_games::ExtraGames>) -> bool {
     tables.is_none_or(|t| !t.on) || native_on(tables, extra)
+}
+
+/// Darts also runs outside a session. In co-op the host still decides.
+pub fn darts_on(tables: Option<&Tables>, extra: Option<&crate::extra_games::ExtraGames>) -> bool {
+    !Tables::in_session(tables) || native_on(tables, extra)
 }
 
 #[test]

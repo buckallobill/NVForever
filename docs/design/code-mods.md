@@ -88,6 +88,13 @@ xNVSE / JIP LN / JohnnyGuitar function libraries (extender-compat.md).
 
 If the same `id` is found in both places, the home copy wins and a log line says so.
 
+**Proposal for Azza (#6540).** Release archives also carry
+`codemods/nvforever-minigames/` beside the executable. A binary under the
+checkout's build target can use the corresponding source directory when the
+installed copy is absent. Discovery checks the canonical path and package ID.
+A developer, home or Data copy takes precedence and follows its usual policy.
+A manifest cannot grant itself first-party status.
+
 ### 4.2 Folder contents
 
 ```
@@ -147,6 +154,17 @@ motion-workers = 1                     # API 0.4 motion instances (code-mods-0.4
 ```
 
 ## 5. Discovery, load order, enabling
+
+- **First-party proposal (#6540).** The bundled package in §4.1 starts on
+  without a permission dialog. The master switch and `--no-codemods` still apply.
+  Settings → Code Mods writes `nvforever-minigames=0` to opt out next session.
+  Re-enabling the bundled copy grants no permissions to a replacement package.
+  Both peers run their local gameplay package at session start. The guest in
+  §8.12 is the sandboxed component. Co-op does not synchronize its allocator.
+  The engine caches live (owner, key) bindings and places one transient dartboard
+  per vanilla interior with `World::place_as` in the FF7D window. Both peers
+  fold the same cell ID into the low 16 bits. This keeps the ref stable across
+  load order and position edits. A taken ID fails placement and logs a warning.
 
 - `NVForever.ini`, section `[CodeMods]`, still supplies the master switch `Enabled=1`
   (default 1). An installed package is off until the player enables it and accepts the

@@ -680,6 +680,17 @@ impl Phase2cBridge {
             .clone()
     }
 
+    /// Whether `base` is a runtime world object (`define-world-object`) whose model the
+    /// code-mod content layer draws itself (`nvforever` `codemod_content.rs`: a `.glb`,
+    /// a `procedural:*` shape or its fallback box). The generic dropped-reference drawing
+    /// (`dropped.rs`) finds no record model for such a base and must leave it alone.
+    pub fn draws_runtime_world_object(&self, base: u32) -> bool {
+        let st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        st.runtime_forms
+            .get(&base)
+            .is_some_and(|rf| matches!(&rf.spec, RuntimeFormSpec::WorldObject(wo) if wo.model.is_some()))
+    }
+
     /// Look up a custom `[E]` activator prompt for `(world_ref, base_form)`.
     /// Prefers an exact `WorldRef` match (checking both live world ref and bridge ref alias)
     /// over a `BaseForm` match.
@@ -1585,7 +1596,7 @@ pub(crate) fn sync_phase2c_world(
     // 1. Apply dirty / removed forms and leveled injections into FormStore, GameData, CombatForms.
     let (dirty_forms, removed_forms, leveled_add, leveled_remove, spawns, despawns, voices) = {
         let mut st = bridge.state.lock().unwrap_or_else(PoisonError::into_inner);
-        let dirty: Vec<(u32, Option<RuntimeFormSpec>, Vec<FormLayerEntry>)> = std::mem::take(&mut st.dirty_forms)
+        let dirty: Vec<_> = std::mem::take(&mut st.dirty_forms)
             .into_iter()
             .map(|id| {
                 let spec = st.runtime_forms.get(&id).map(|r| r.spec.clone());
@@ -1598,7 +1609,7 @@ pub(crate) fn sync_phase2c_world(
                         b.name.as_str(),
                     ))
                 });
-                (id, spec, layers)
+                (id, spec, layers, st.runtime_forms.get(&id).map(|r| r.owner.mod_id.clone()))
             })
             .collect();
         let removed: Vec<u32> = std::mem::take(&mut st.removed_forms).into_iter().collect();
@@ -1628,7 +1639,7 @@ pub(crate) fn sync_phase2c_world(
         }
     }
 
-    for (id, spec_opt, layers) in dirty_forms {
+    for (id, spec_opt, layers, owner) in dirty_forms {
         let fid = FormId(id);
         // Build or clone BaseForm for `FormStore`.
         let mut base = if let Some(ref spec) = spec_opt {
@@ -1658,6 +1669,9 @@ pub(crate) fn sync_phase2c_world(
         let edid = base.edid.clone();
         let full_name = base.name.clone();
         sim.forms.upsert_runtime_base(base);
+        if let (Some(owner), Some(spec)) = (owner, spec_opt.as_ref()) {
+            sim.forms.bind_content(&owner, spec.key(), fid);
+        }
 
         // Mirror metadata (and ActorDef for NPCs) into `GameData`.
         if let Some(ref rt) = script.rt {
@@ -1738,9 +1752,35 @@ pub(crate) fn sync_phase2c_world(
     if let Some(rt) = script.rt.as_mut() {
         crate::script::with_world(rt, &mut sim, |rt| {
             let player_cell = rt.game.world.peek(FormId::PLAYER_REF).and_then(|s| s.cell);
+            let mut despawns = despawns;
             for (ref_id, spec) in spawns {
                 let cell = spec.cell.map(FormId).or(player_cell);
-                if let Ok(actual) = rt.game.create_at(FormId(spec.base), cell, spec.position, spec.rotation) {
+                let base = FormId(spec.base);
+                let board = cell.filter(|_| {
+                    rt.game.world.forms.content_form(crate::minigames::PACKAGE, crate::minigames::BOARD_KEY) == Some(base)
+                });
+                let created = if let Some(room) = board {
+                    let id = crate::minigames::board_ref(room);
+                    info!("darts placement: cell={room:?} ref={id:?} pos={:?} yaw={} deg (rays pending cell load)", spec.position, spec.rotation[2].to_degrees());
+                    // Developer refresh retires and redefines the same board.
+                    // Only reuse a retired transient slot of this base and cell.
+                    let world = &mut rt.game.world;
+                    if world.is_transient_reference(id) && world.peek(id).is_some_and(|r| {
+                        r.base == base && r.cell == cell && (!r.enabled() || despawns.contains(&id.0))
+                    }) {
+                        despawns.retain(|&old| old != id.0);
+                        world.get(id).map(|r| {
+                            r.pos = spec.position;
+                            r.rot = spec.rotation;
+                            r.scale = None;
+                        }).and_then(|()| world.set_enabled(id, true)).map(|()| id).map_err(|e| e.to_string())
+                    } else {
+                        world.place_as(id, base, cell, spec.position, spec.rotation).map_err(|e| e.to_string())
+                    }
+                } else {
+                    rt.game.create_at(base, cell, spec.position, spec.rotation)
+                };
+                if let Ok(actual) = created {
                     rt.game.world.mark_transient_reference(actual).expect("newly created Phase 2C reference");
                     if (spec.scale - 1.0).abs() > 1e-4 {
                         if let Ok(r) = rt.game.world.get(actual) {
@@ -1775,6 +1815,9 @@ pub(crate) fn sync_phase2c_world(
                     }
                 } else {
                     let mut st = bridge.state.lock().unwrap_or_else(PoisonError::into_inner);
+                    if board.is_some() {
+                        warn!("darts placement failed for {cell:?}: {created:?}");
+                    }
                     st.retire_spawned_ref(ref_id);
                 }
             }
@@ -2808,6 +2851,35 @@ mod tests {
             bridge.export_runtime_forms_section().is_none(),
             "uncommitted allocate_runtime_form must not leak into runtime_forms_v1 export"
         );
+    }
+
+    #[test]
+    fn draws_runtime_world_object_only_for_modelled_world_objects() {
+        use fnv_codemod::phase2c::{WorldObjectDef, WorldObjectKind};
+        let bridge = Phase2cBridge::default();
+        let def = |model: Option<&str>| {
+            RuntimeFormSpec::WorldObject(WorldObjectDef {
+                key: "dartboard".into(),
+                clone_from: None,
+                kind: WorldObjectKind::Activator,
+                name: "Dartboard".into(),
+                model: model.map(str::to_owned),
+                light_radius: None,
+                light_color: None,
+            })
+        };
+        {
+            let mut st = bridge.state.lock().unwrap();
+            for (id, spec) in [(CODEMOD_RUNTIME_FORM_BASE, def(Some("assets/dartboard.glb"))), (CODEMOD_RUNTIME_FORM_BASE + 1, def(None))] {
+                st.runtime_forms.insert(
+                    id,
+                    RuntimeFormRecord { owner: test_owner("m", 1), token: HandleToken::new(1).unwrap(), form_id: id, spec },
+                );
+            }
+        }
+        assert!(bridge.draws_runtime_world_object(CODEMOD_RUNTIME_FORM_BASE));
+        assert!(!bridge.draws_runtime_world_object(CODEMOD_RUNTIME_FORM_BASE + 1), "no model: nothing draws it");
+        assert!(!bridge.draws_runtime_world_object(0x0001_2345), "a record base is drawn by the generic path");
     }
 
     const SYNC_NPC_BASE: u32 = 0x200;

@@ -57,10 +57,9 @@ const THUMB_BEND: [f32; 2] = [0.15, 0.20];
 const TIP: f32 = 2.2;
 const PAD: f32 = 0.8;
 const BARREL: f32 = 0.6;
-/// How far the dart's tip is ahead of the pinch, towards the board: the fingers hold the
-/// barrel, not the point (the model's tip is its origin, its flights 9.3 behind
-/// [observed: practicedart.nif's bounds]) [design].
-const TIP_AHEAD: f32 = 3.5;
+/// Pinch the barrel about three eighths of the normalized projectile length
+/// behind the tip. darts_world derives the mesh scale from its runtime bounds.
+const TIP_AHEAD: f32 = crate::darts_world::DART_LENGTH * 0.375;
 
 /// Where the held dart's tip is, board-local, for the pinch at `grip` (world).
 fn tip(f: &BoardFrame, grip: Vec3) -> [f32; 3] {

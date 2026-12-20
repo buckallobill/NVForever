@@ -341,8 +341,11 @@ pub(crate) fn find_target(
     let Some(player) = player else { return };
     let crosshair = control.as_deref().and_then(|c| c.crosshair);
     let (eye, dir) = crate::control::Crosshair::ray(crosshair.as_ref(), player.eye(), player.look_dir());
-    let mut picker=TargetPicker {phys:phys.as_deref_mut(),sim:&mut sim,play:&play,
+    let mut picker=TargetPicker {
+        interior: location.as_deref().and_then(|loc| loc.interior),
+        native_darts: crate::coop_tables::darts_on(tables.as_deref(), extra.as_deref()),
         pool_on: crate::coop_tables::native_pool_on(tables.as_deref(), extra.as_deref()),
+        phys:phys.as_deref_mut(),sim:&mut sim,play:&play,
         visuals:&visuals,script:script.as_deref_mut(),talkers:&mut talkers,parts:parts.as_deref(),combat:combat.as_deref(),talk:talk.as_deref(),bindings:Some(&*input.bindings),here:place.here(),p2b_hooks:p2b_hooks.as_deref_mut()};
     let (mut new, note)=picker.at(eye,dir,true);
     if let Some(touch)=touch.as_deref_mut() {
@@ -473,6 +476,8 @@ struct TargetPicker<'a,'w,'s>{
     bindings: Option<&'a crate::bindings::Bindings>,
     /// The place picks keep to ([`PickPlace::here`]).
     here:Option<crate::Location>,
+    interior: Option<u32>,
+    native_darts: bool,
     p2b_hooks: Option<&'a mut crate::codemod_p2b::Phase2bEventQueue>,
 }
 impl TargetPicker<'_,'_,'_>{
@@ -560,7 +565,24 @@ impl TargetPicker<'_,'_,'_>{
         Some((r.0, entry, exit))
     });
     // An actor's box is rough (`pick::choose_precise_first`, #3125).
-    let bounds: Vec<pick::BoxSpan> = bounds.map(|(id, entry, exit)| (id, entry, exit, sim.is_actor(id))).collect();
+    let mut bounds: Vec<pick::BoxSpan> = bounds.map(|(id, entry, exit)| (id, entry, exit, sim.is_actor(id))).collect();
+    // The glTF root has no mesh bounds. Offer the scoring face through the
+    // normal bounds picker, including its collision and touch sight checks.
+    if let Some(cell) = self.interior.filter(|_| self.native_darts) {
+        let id = crate::minigames::board_ref(FormId(cell));
+        if let Some(r) = sim.world.peek(id).filter(|r| r.cell == Some(FormId(cell)) && r.enabled() && !r.deleted()) {
+            if crate::minigames::is_board(sim, id.0) {
+                let f = crate::minigames::BoardFrame::of(r.pos, r.rot, r.scale);
+                if let Some((x, z)) = f.on_face(eye, dir) {
+                    let point = f.to_world([x, crate::minigames::FACE_Y, z]);
+                    let dist = Vec3::from(point).distance(Vec3::from(eye));
+                    if x.hypot(z) <= 13.0 && dist <= REACH {
+                        bounds.push((id.0, dist, dist + 0.1, false));
+                    }
+                }
+            }
+        }
+    }
     // The crosshair reference and its prompt preview, published (OnCrosshairOff/On run)
     // only once the prompt's target is known below, so a handler's
     // GetIsActivationPromptShown answers for this frame's target, not the last frame's
@@ -779,10 +801,17 @@ impl TargetPicker<'_,'_,'_>{
     let (picked, through) = see_through::talk_through(picked, through, REACH, |id| matches!(describe_once(id), Some((_, Action::Talk))));
     let chosen = picked.and_then(|p| describe_once(p.form_id).map(|d| (p, d)));
     let game = script.as_deref().and_then(|s| s.rt.as_ref()).map(|rt| &rt.game);
-    let chosen = chosen.map(|(Pick { form_id, distance, source }, (name, action))| {
+    let chosen = chosen.and_then(|(Pick { form_id, distance, source }, (name, mut action))| {
+        if crate::minigames::is_board(sim, form_id) {
+            if self.native_darts {
+                action = Action::Custom(tr("Play Darts").into());
+            } else if sim.base_of(form_id) == sim.forms.content_form(crate::minigames::PACKAGE, crate::minigames::BOARD_KEY) {
+                return None;
+            }
+        }
         let crime = owned_by_other(game, sim, form_id, &action);
         let empty = holds_nothing(game, sim, form_id, &action);
-        Targeted { form_id, name, action, distance, source, crime, empty, through }
+        Some(Targeted { form_id, name, action, distance, source, crime, empty, through })
     });
     if publish_crosshair {
         if let Some(rt) = script.and_then(|s| s.rt.as_mut()) {
@@ -1464,11 +1493,13 @@ pub(crate) fn activate(
         info!("activate 0x{:08X} {}: nothing to do (an inaccessible door)", t.form_id, t.name);
         return;
     }
-    // [design] Native pool also opens in solo play. Other matches require co-op.
+    // [design] Solo pool and solo darts open without a session; the other matches require co-op.
+    // In a session the host decides for all of them.
     let tables = match_tables.as_deref();
     let extra = match_extra.as_deref();
     if (crate::coop_tables::native_on(tables, extra) && crate::minigames::claims(&sim, t.form_id))
         || (crate::coop_tables::native_pool_on(tables, extra) && crate::pool::is_table(&sim, t.form_id))
+        || (crate::coop_tables::darts_on(tables, extra) && crate::minigames::is_board(&sim, t.form_id))
     {
         sounds.write(crate::world_sounds::Activated { reference: t.form_id });
         info!("activate 0x{:08X} {}: a native game table", t.form_id, t.name);
