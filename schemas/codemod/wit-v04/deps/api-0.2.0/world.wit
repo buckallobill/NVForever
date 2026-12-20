@@ -1224,6 +1224,8 @@ interface vehicles {
     /// Mechanic repair: clears every dent and restores the factory body.
     repair-vehicle: func(handle: owned-handle) -> result<_, error>;
     get-vehicle-state: func(handle: owned-handle) -> result<vehicle-state, error>;
+    /// Dominant ground and each wheel's ground in vehicle-state order.
+    get-vehicle-surfaces: func(handle: owned-handle) -> result<tuple<string, list<string>>, error>;
     ai-drive-to: func(handle: owned-handle, spec: ai-drive-spec) -> result<_, error>;
     clear-ai-drive: func(handle: owned-handle) -> result<_, error>;
     attach-vehicle-joint: func(spec: vehicle-joint-spec) -> result<owned-handle, error>;

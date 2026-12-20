@@ -778,8 +778,8 @@ impl Phase2dState {
 pub type EngineDismount = (usize, [f32; 3], [f32; 4], [f32; 3]);
 
 /// One 2 Hz driving telemetry sample: `(speed_mps, gear, rpm, slip_f, slip_r, roll_deg,
-/// pitch_deg, handbrake)`.
-type CarLogSample = (f32, i8, f32, f32, f32, f32, f32, bool);
+/// pitch_deg, handbrake, surface)`.
+type CarLogSample = (f32, i8, f32, f32, f32, f32, f32, bool, &'static str);
 
 #[derive(Resource, Clone, Default)]
 pub struct Phase2dBridge {
@@ -2254,12 +2254,14 @@ pub(crate) fn post_physics_vehicles(
                         rpm: tel.rpm,
                         altitude: tel.altitude,
                         submerged: tel.submerged,
+                        surface: tel.dominant_surface().as_str(),
                         wheels: tel
                             .wheels
                             .into_iter()
                             .map(|w| WheelState {
                                 grounded: w.grounded,
                                 slip: w.slip,
+                                surface: w.surface.as_str(),
                                 travel: w.travel,
                                 contact_pos: w.contact_pos,
                                 spin_rad: w.spin_rad,
@@ -2334,6 +2336,7 @@ pub(crate) fn post_physics_vehicles(
                                 roll_deg,
                                 pitch_deg,
                                 v.controls.handbrake,
+                                v.last_state.surface,
                             ));
                         }
                     } else {
@@ -2409,14 +2412,14 @@ pub(crate) fn post_physics_vehicles(
     }
 
     // 3b. Emit 2 Hz telemetry log while the player drives a wheeled car.
-    if let Some((speed_mps, gear, rpm, slip_f, slip_r, roll_deg, pitch_deg, handbrake)) =
+    if let Some((speed_mps, gear, rpm, slip_f, slip_r, roll_deg, pitch_deg, handbrake, surface)) =
         car_log_sample
     {
         *car_log_timer += time.delta_secs();
         if *car_log_timer >= 0.5 {
             *car_log_timer -= 0.5;
             info!(
-                "mod car: speed={:.2} gear={} rpm={:.0} slip_f={:.3} slip_r={:.3} roll={:.1} pitch={:.1} handbrake={}",
+                "mod car: speed={:.2} gear={} rpm={:.0} slip_f={:.3} slip_r={:.3} roll={:.1} pitch={:.1} handbrake={} surface={surface}",
                 speed_mps,
                 gear,
                 rpm,

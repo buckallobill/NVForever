@@ -359,10 +359,22 @@ impl PreparedRef {
 /// [`PreparedRef`]; added by [`PhysWorld::insert_terrain`]).
 pub struct PreparedTerrain {
     pub grid: (i32, i32),
+    materials: Option<Arc<LandMaterials>>,
     collider: ColliderBuilder,
 }
 
+struct LandMaterials {
+    coverage: fnv_world::grass::Coverage,
+    codes: Vec<(u32, Option<u32>)>,
+}
+
 impl PreparedTerrain {
+    /// Resolve LTEX codes once during cell preparation, outside the physics step.
+    pub fn set_materials(&mut self, coverage: fnv_world::grass::Coverage, code: impl Fn(u32) -> Option<u32>) {
+        let codes = coverage.textures().into_iter().map(|id| (id, code(id))).collect();
+        self.materials = Some(Arc::new(LandMaterials { coverage, codes }));
+    }
+
     /// The terrain of the cell at `grid` from its LAND heights, for a world with `params`.
     pub fn new(params: &PhysParams, grid: (i32, i32), heights: &[f32]) -> PreparedTerrain {
         PreparedTerrain::build(1.0 / params.units_per_metre, grid, heights)
@@ -371,11 +383,11 @@ impl PreparedTerrain {
     /// The terrain of the cell at `grid` on its landscape surface (`surface`: the LAND grid
     /// as stored or smoothed, `fnv_world::land_surface`), for a world with `params`.
     pub fn from_surface(params: &PhysParams, grid: (i32, i32), surface: &fnv_world::land_surface::Surface) -> PreparedTerrain {
-        PreparedTerrain { grid, collider: crate::terrain::collider_surface(grid, surface, 1.0 / params.units_per_metre) }
+        PreparedTerrain { grid, materials: None, collider: crate::terrain::collider_surface(grid, surface, 1.0 / params.units_per_metre) }
     }
 
     fn build(k: f32, grid: (i32, i32), heights: &[f32]) -> PreparedTerrain {
-        PreparedTerrain { grid, collider: crate::terrain::collider(grid, heights, k) }
+        PreparedTerrain { grid, materials: None, collider: crate::terrain::collider(grid, heights, k) }
     }
 }
 
@@ -455,6 +467,7 @@ pub struct PhysWorld {
     /// Metres per game unit (rapier's internal length unit).
     pub(crate) k: f32,
     terrain: BTreeMap<(i32, i32), ColliderHandle>,
+    land_materials: BTreeMap<(i32, i32), Arc<LandMaterials>>,
     terrain_friction: f32,
     pub(crate) refs: BTreeMap<u32, Vec<RigidBodyHandle>>,
     /// The node each body of a reference hangs on, in `refs`' order (`crate::script`).
@@ -579,6 +592,7 @@ impl PhysWorld {
             w,
             k,
             terrain: BTreeMap::new(),
+            land_materials: BTreeMap::new(),
             terrain_friction: ColliderBuilder::default_friction(),
             refs: BTreeMap::new(),
             ref_nodes: BTreeMap::new(),
@@ -656,11 +670,32 @@ impl PhysWorld {
         let c = t.collider.friction(self.terrain_friction).user_data(Owner::Terrain { x: grid.0, y: grid.1 }.encode()).contact_skin(TERRAIN_SHELL * self.k);
         let h = self.w.insert_collider(c, None);
         self.terrain.insert(grid, h);
+        if let Some(materials) = t.materials {
+            self.land_materials.insert(grid, materials);
+        }
         self.fit_prediction();
         self.mark_dirty(DirtyBy::Bodies);
     }
 
+    pub(crate) fn terrain_material(&self, grid: (i32, i32), point: [f32; 3]) -> Option<u32> {
+        let land = self.land_materials.get(&grid)?;
+        let x = point[0] - grid.0 as f32 * fnv_world::CELL_SIZE;
+        let y = point[1] - grid.1 as f32 * fnv_world::CELL_SIZE;
+        // Same dominant-layer threshold and tie order as terrain footsteps.
+        let mut best = None;
+        let mut share = 0.0;
+        for &(id, code) in &land.codes {
+            let weight = land.coverage.at(id, x, y);
+            if weight > share {
+                best = code;
+                share = weight;
+            }
+        }
+        best.filter(|_| share >= 0.5)
+    }
+
     pub fn remove_terrain(&mut self, grid: (i32, i32)) -> bool {
+        self.land_materials.remove(&grid);
         let Some(h) = self.terrain.remove(&grid) else { return false };
         self.w.remove_collider(h);
         self.fit_prediction();
@@ -2116,6 +2151,7 @@ impl PhysWorld {
             },
             k: self.k,
             terrain: self.terrain.clone(),
+            land_materials: self.land_materials.clone(),
             terrain_friction: self.terrain_friction,
             refs: self.refs.clone(),
             ref_nodes: self.ref_nodes.clone(),

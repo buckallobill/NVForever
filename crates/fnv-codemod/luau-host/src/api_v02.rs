@@ -3350,11 +3350,15 @@ fn install_vehicles(lua: &Lua) -> Result<()> {
                     out.set("rpm", st.rpm)?;
                     out.set("altitude", st.altitude)?;
                     out.set("submerged", st.submerged)?;
+                    let (surface, wheel_surfaces) = vehicles::get_vehicle_surfaces(h)
+                        .unwrap_or_else(|_| ("road".into(), Vec::new()));
+                    out.set("surface", surface)?;
                     let wt = lua.create_table()?;
                     for (idx, w) in st.wheels.into_iter().enumerate() {
                         let row = lua.create_table()?;
                         row.set("grounded", w.grounded)?;
                         row.set("slip", w.slip)?;
+                        row.set("surface", wheel_surfaces.get(idx).map_or("road", String::as_str))?;
                         row.set("travel", w.travel)?;
                         row.set("contact_pos", vec3_table(lua, w.contact_pos)?)?;
                         row.set("spin_rad", w.spin_rad)?;

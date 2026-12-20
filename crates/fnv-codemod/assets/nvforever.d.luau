@@ -692,7 +692,7 @@ declare vehicles: {
     open_vehicle_trunk: (handle: OwnedHandle) -> (boolean?, HostError?),
     repair_vehicle: (handle: OwnedHandle) -> (boolean?, HostError?),
     get_ride_state: () -> ({ mounted: boolean, speed_kmh: number, throttle: number, brake: number, airborne: boolean, asset: string }?, HostError?),
-    get_vehicle_state: (handle: OwnedHandle) -> ({ pos: Vec3, rot: { x: number, y: number, z: number, w: number }, linear_vel: Vec3, angular_vel: Vec3, speed_kmh: number, rpm: number, altitude: number, submerged: number, wheels: { { grounded: boolean, slip: number, travel: number, contact_pos: Vec3, spin_rad: number } }, damage: { dents: number, severity: number } }?, HostError?),
+    get_vehicle_state: (handle: OwnedHandle) -> ({ pos: Vec3, rot: { x: number, y: number, z: number, w: number }, linear_vel: Vec3, angular_vel: Vec3, speed_kmh: number, rpm: number, altitude: number, submerged: number, surface: "road" | "dirt" | "rock" | "sand", wheels: { { surface: "road" | "dirt" | "rock" | "sand", grounded: boolean, slip: number, travel: number, contact_pos: Vec3, spin_rad: number } }, damage: { dents: number, severity: number } }?, HostError?),
     ai_drive_to: (handle: OwnedHandle, spec: {
         waypoints: { Vec3 },
         max_speed: number?,

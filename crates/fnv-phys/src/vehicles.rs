@@ -148,8 +148,56 @@ impl VehicleControls {
     }
 }
 
+/// Ground under a wheel. Unclassified contacts preserve the road tuning.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum WheelSurface {
+    #[default]
+    Road,
+    Dirt,
+    Rock,
+    Sand,
+}
+
+impl WheelSurface {
+    // Fallout3HavokMaterial uses banks of 32 for platform and stair variants.
+    // Solid concrete/stone (0) includes paved roads. Heavy stone and broken
+    // concrete are rougher. See fnv_actor::anim_sounds::footstep_family.
+    fn from_material(code: Option<u32>) -> Self {
+        match code.filter(|&c| c < 128).map(|c| c % 32) {
+            Some(2 | 4) => Self::Dirt,
+            Some(10 | 19) => Self::Rock,
+            Some(18) => Self::Sand,
+            _ => Self::Road,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Road => "road",
+            Self::Dirt => "dirt",
+            Self::Rock => "rock",
+            Self::Sand => "sand",
+        }
+    }
+
+    // Grip multiplier, rolling resistance coefficient and slip-angle stretch.
+    // Loose ground consumes more drive force and reaches the combined slip
+    // limit sooner. Its lateral force also builds and peaks at a larger slip
+    // angle (about 11 deg on paving, 22 on dirt), so the car slides sideways
+    // further before the tires bite instead of only running wide.
+    fn tire_coefficients(self) -> (f32, f32, f32) {
+        match self {
+            Self::Road => (1.0, 0.015, 1.0),
+            Self::Rock => (0.82, 0.045, 1.2),
+            Self::Dirt => (0.64, 0.085, 2.0),
+            Self::Sand => (0.50, 0.13, 2.2),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct WheelTelemetry {
+    pub surface: WheelSurface,
     pub grounded: bool,
     pub slip: f32,
     pub travel: f32,
@@ -176,6 +224,22 @@ pub struct VehicleTelemetry {
     pub altitude: f32,
     pub submerged: f32,
     pub wheels: Vec<WheelTelemetry>,
+}
+
+impl VehicleTelemetry {
+    /// Count grounded wheels by surface, breaking ties in mount order.
+    pub fn dominant_surface(&self) -> WheelSurface {
+        let mut best = WheelSurface::Road;
+        let mut count = 0;
+        for wheel in self.wheels.iter().filter(|w| w.grounded) {
+            let votes = self.wheels.iter().filter(|w| w.grounded && w.surface == wheel.surface).count();
+            if votes > count {
+                best = wheel.surface;
+                count = votes;
+            }
+        }
+        best
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1497,6 +1561,7 @@ impl PhysWorld {
                     let spin_rad = (prev_spin + prev_omega[idx] * dt) % std::f32::consts::TAU;
                     new_wheel_state.push(WheelTelemetry {
                         grounded: false,
+                        surface: WheelSurface::Road,
                         slip: 0.0,
                         travel: 0.0,
                         contact_pos: [0.0; 3],
@@ -1559,12 +1624,24 @@ impl PhysWorld {
                 let wheel_speed = v_long.hypot(v_lat);
 
                 let is_rear_handbrake = controls.handbrake && !w.steerable;
-                let mu_load = load_sensitive_mu(w.grip, f_n, nominal_load);
-                let lat_mu = if is_rear_handbrake {
-                    mu_load * 0.26
-                } else {
-                    mu_load
+                let material = match hit.owner {
+                    Owner::Terrain { x, y } => self.terrain_material((x, y), hit.point),
+                    _ => hit.material,
                 };
+                let surface = WheelSurface::from_material(material);
+                let (grip, rolling, slip_stretch) = surface.tire_coefficients();
+                let mu_load = load_sensitive_mu(w.grip, f_n, nominal_load) * grip;
+                // High-grip mods (e.g. the 2.2-grip buggy) can generate more
+                // roll torque than the outside suspension can resist. Limit
+                // the lateral axis of the traction ellipse before load transfer
+                // and rear lockup. Preserve longitudinal drive and brake grip.
+                let lateral_grip = if drive_kind == DriveKind::Wheeled {
+                    w.grip.min(1.45)
+                } else {
+                    w.grip
+                };
+                let lat_mu = load_sensitive_mu(lateral_grip, f_n, nominal_load) * grip
+                    * if is_rear_handbrake { 0.26 } else { 1.0 };
                 let long_mu = if is_rear_handbrake {
                     mu_load * 0.62
                 } else {
@@ -1581,7 +1658,7 @@ impl PhysWorld {
                 };
                 let denom = (grounded_count.max(1) as f32) * dt;
                 let mut f_lat = if is_wheeled {
-                    let pacejka_f = max_lat_f * pacejka_lateral(slip_angle);
+                    let pacejka_f = max_lat_f * pacejka_lateral(slip_angle / slip_stretch);
                     let static_f = (-v_lat * mass / denom * 0.45).clamp(-max_lat_f, max_lat_f);
                     let blend = ((wheel_speed - 0.5) / 1.5).clamp(0.0, 1.0);
                     static_f + (pacejka_f - static_f) * blend
@@ -1651,8 +1728,14 @@ impl PhysWorld {
                         let stop_f = (-v_long * mass / denom + hold_f).clamp(-brake_cap, brake_cap);
                         f_long += stop_f;
                     } else if is_wheeled {
-                        // Physical tire rolling resistance (`C_rr ≈ 0.015`).
-                        let c_rr = 0.015 * f_n * (v_long.abs() / 0.5).clamp(0.0, 1.0);
+                        // Small spatial drag variation over rubble, repeatable at the
+                        // same contact point and with no vertical kick at rest.
+                        let roughness = if surface == WheelSurface::Rock {
+                            1.0 + 0.15 * (contact_m.x * 7.0 + contact_m.y * 11.0).sin()
+                        } else {
+                            1.0
+                        };
+                        let c_rr = rolling * roughness * f_n * (v_long.abs() / 0.5).clamp(0.0, 1.0);
                         f_long -= v_long.signum() * c_rr;
                     } else {
                         f_long += (-v_long * 0.15 * f_n).clamp(-max_long_f * 0.25, max_long_f * 0.25);
@@ -1700,6 +1783,7 @@ impl PhysWorld {
                 let spin_rad = (prev_spin + prev_omega[idx] * dt) % std::f32::consts::TAU;
                 new_wheel_state.push(WheelTelemetry {
                     grounded: true,
+                    surface,
                     slip,
                     travel: comp_u,
                     contact_pos: hit.point,
@@ -2354,8 +2438,13 @@ mod tests {
     }
 
     fn flat_ground_world() -> PhysWorld {
+        test_track(5000.0, None)
+    }
+
+    fn test_track(extent: f32, material: Option<u32>) -> PhysWorld {
         let mut w = PhysWorld::new(PhysParams::default());
-        let floor = static_box([5000.0, 5000.0, 20.0], layers::GROUND);
+        let mut floor = static_box([extent, extent, 20.0], layers::GROUND);
+        floor.material = material;
         w.add_ref(
             &RefPose {
                 form_id: 1,
@@ -3948,12 +4037,274 @@ mod tests {
         assert!(!idle_brake_holds(true, false, false, &idle, f32::NAN));
     }
 
+    #[test]
+    fn throttle_after_the_idle_hold_engages_on_flat_ground_pulls_away() {
+        // The game's order: drive, brake to a stop, let go (the idle hold engages), then
+        // press throttle with the hold still active from the previous step.
+        let vid = VEHICLE_PHYS_ID_BASE + 78;
+        let mut w = flat_ground_world();
+        w.add_vehicle(vid, highwayman_spec([0.0, 0.0, 8.0])).expect("spawn highwayman");
+        assert!(w.set_vehicle_occupants(vid, [0x14]));
+        for _ in 0..90 {
+            w.step();
+        }
+        assert!(w.set_vehicle_controls(vid, VehicleControls { throttle: 1.0, ..Default::default() }));
+        for _ in 0..120 {
+            w.step();
+        }
+        assert!(w.set_vehicle_controls(vid, VehicleControls { brake: 1.0, ..Default::default() }));
+        let mut n = 0;
+        while speed_mps(&w.vehicle_state(vid).expect("car")) > 0.2 {
+            w.step();
+            n += 1;
+            assert!(n < 600, "the car never stopped");
+        }
+        assert!(w.set_vehicle_controls(vid, VehicleControls::default()));
+        for _ in 0..60 {
+            w.step();
+        }
+        let held = w.vehicle_state(vid).expect("car");
+        assert!(speed_mps(&held) < 0.2, "the idle hold must keep the stopped car still");
+        assert!(w.set_vehicle_controls(vid, VehicleControls { throttle: 1.0, ..Default::default() }));
+        for _ in 0..120 {
+            w.step();
+        }
+        let end = speed_mps(&w.vehicle_state(vid).expect("car"));
+        eprintln!("pull away from the idle hold on flat ground: {end:.2} m/s after 2 s");
+        assert!(end > 3.0, "throttle must release the idle hold at once: {end:.2} m/s");
+    }
+
     /// Roll (degrees, right side down positive) and total tilt from upright of a car.
     fn roll_and_tilt_deg(st: &VehicleTelemetry) -> (f32, f32) {
         let [x, y, z, w] = st.rot;
         let right_z = 2.0 * (x * z - w * y);
         let up_z = 1.0 - 2.0 * (x * x + y * y);
         (right_z.clamp(-1.0, 1.0).asin().to_degrees(), up_z.clamp(-1.0, 1.0).acos().to_degrees())
+    }
+
+    #[test]
+    fn wheels_sample_different_land_layers_and_forget_unloaded_materials() {
+        use fnv_world::grass::Coverage;
+        use fnv_world::land::{Land, Layer, SIDE};
+
+        let params = PhysParams::default();
+        let mut w = PhysWorld::new(params);
+        let grid = (-1, 0);
+        let heights = vec![0.0; SIDE * SIDE];
+        let mut terrain = crate::PreparedTerrain::new(&params, grid, &heights);
+        let land = Land {
+            layers: (0..2).map(|quadrant| Layer {
+                quadrant,
+                texture: Some(100 + u32::from(quadrant)),
+                base: true,
+                layer: 0,
+                alpha: Vec::new(),
+            }).collect(),
+            ..Default::default()
+        };
+        terrain.set_materials(Coverage::new(&land), |id| Some(if id == 100 { 2 } else { 18 }));
+        w.insert_terrain(terrain);
+        let vid = VEHICLE_PHYS_ID_BASE + 76;
+        w.add_vehicle(vid, highwayman_spec([-2048.0, 1024.0, 8.0])).unwrap();
+        for _ in 0..90 {
+            w.step();
+        }
+        let state = w.vehicle_state(vid).unwrap();
+        assert_eq!(state.dominant_surface(), WheelSurface::Dirt);
+        assert_eq!(state.wheels[1].surface, WheelSurface::Sand);
+        assert_eq!(state.wheels[3].surface, WheelSurface::Sand);
+        w.add_terrain(grid, &heights);
+        w.step();
+        assert!(w.vehicle_state(vid).unwrap().wheels.iter().all(|wheel| wheel.surface == WheelSurface::Road));
+    }
+
+    /// Top speed after 30 s, stopping distance (m) from 15 m/s, and the mean slip of all
+    /// wheels and of the rear (driven) pair over one second of full lock from 15 m/s.
+    fn surface_run(material: u32, expected: WheelSurface) -> (f32, f32, f32, f32) {
+        let vid = VEHICLE_PHYS_ID_BASE + 75;
+        let start = || {
+            let mut w = test_track(150_000.0, Some(material));
+            w.add_vehicle(vid, highwayman_spec([0.0, 0.0, 8.0])).unwrap();
+            assert!(w.set_vehicle_occupants(vid, [0x14]));
+            for _ in 0..90 {
+                w.step();
+            }
+            let state = w.vehicle_state(vid).unwrap();
+            assert_eq!(state.dominant_surface(), expected);
+            assert!(state.wheels.iter().all(|wheel| wheel.grounded && wheel.surface == expected));
+            assert!(w.set_vehicle_controls(vid, VehicleControls { throttle: 1.0, ..Default::default() }));
+            w
+        };
+        let mut w = start();
+        for _ in 0..1800 {
+            w.step();
+        }
+        let top = speed_mps(&w.vehicle_state(vid).unwrap());
+
+        // Start both manoeuvres at the same speed, independent of acceleration.
+        let at_speed = || {
+            let mut w = start();
+            for _ in 0..900 {
+                w.step();
+                if speed_mps(&w.vehicle_state(vid).unwrap()) >= 15.0 {
+                    return w;
+                }
+            }
+            panic!("failed to reach 15 m/s on {expected:?}");
+        };
+        let mut w = at_speed();
+        let y = w.vehicle_state(vid).unwrap().pos[1];
+        assert!(w.set_vehicle_controls(vid, VehicleControls { brake: 1.0, ..Default::default() }));
+        for _ in 0..300 {
+            w.step();
+        }
+        let stopped = w.vehicle_state(vid).unwrap();
+        assert!(speed_mps(&stopped) < 0.2);
+        let distance = (stopped.pos[1] - y) / 70.0;
+
+        let mut w = at_speed();
+        assert!(w.set_vehicle_controls(vid, VehicleControls { throttle: 0.8, steer: 1.0, ..Default::default() }));
+        let (mut slip, mut rear) = (0.0, 0.0);
+        for _ in 0..60 {
+            w.step();
+            let state = w.vehicle_state(vid).unwrap();
+            slip += state.wheels.iter().map(|w| w.slip).sum::<f32>();
+            rear += state.wheels[2].slip + state.wheels[3].slip;
+        }
+        (top, distance, slip / 240.0, rear / 120.0)
+    }
+
+    #[test]
+    fn dirt_slides_clearly_more_than_road_in_a_hard_turn() {
+        // At full lock from 15 m/s the steered pair is past its peak on every surface
+        // (slip about 0.9), so the sliding the driver feels is the rear stepping out.
+        let (_, _, road_all, road) = surface_run(0, WheelSurface::Road);
+        let (_, _, dirt_all, dirt) = surface_run(2, WheelSurface::Dirt);
+        eprintln!(
+            "hard turn rear slip: road {road:.3}, dirt {dirt:.3} ({:+.0}%); all wheels {road_all:.3} / {dirt_all:.3}",
+            (dirt / road - 1.0) * 100.0
+        );
+        assert!(dirt >= road * 1.15, "dirt must slide at least 15% more than road: road {road:.3}, dirt {dirt:.3}");
+        assert!(dirt_all > road_all, "dirt must slide more over all four wheels too");
+    }
+
+    #[test]
+    fn road_rock_and_dirt_order_speed_braking_and_cornering_slip() {
+        let road = surface_run(0, WheelSurface::Road);
+        let rock = surface_run(19, WheelSurface::Rock);
+        let dirt = surface_run(2, WheelSurface::Dirt);
+        eprintln!("(speed, stopping distance, slip): road {road:?}, rock {rock:?}, dirt {dirt:?}");
+        assert!(road.0 > rock.0 && rock.0 > dirt.0);
+        assert!(road.1 < rock.1 && rock.1 < dirt.1);
+        assert!(road.2 < rock.2 && rock.2 < dirt.2);
+    }
+
+    // Acceleration plus three seconds of turning exceeds the usual 5000-unit
+    // floor. Losing the outside wheels over its edge looks like a rollover.
+    const TRACK_EXTENT: f32 = 15_000.0;
+
+    /// Drive the Highwayman in `w` straight up to `mps`, then hold full lock `steer`
+    /// at part throttle for three seconds; returns the largest roll and tilt seen, and the
+    /// final tilt.
+    fn hard_turn(mut w: PhysWorld, vid: u32, mps: f32, steer: f32) -> (f32, f32, f32) {
+        assert!(w.set_vehicle_occupants(vid, [0x14]));
+        for _ in 0..90 {
+            w.step();
+        }
+        assert!(w.set_vehicle_controls(vid, VehicleControls { throttle: 1.0, ..Default::default() }));
+        let mut n = 0;
+        while speed_mps(&w.vehicle_state(vid).expect("car")) < mps {
+            w.step();
+            n += 1;
+            assert!(n < 1500, "the car never reached {mps} m/s");
+        }
+        assert!(w.set_vehicle_controls(vid, VehicleControls { throttle: 0.4, steer, ..Default::default() }));
+        let (mut max_roll, mut max_tilt) = (0.0_f32, 0.0_f32);
+        for _ in 0..180 {
+            w.step();
+            let state = w.vehicle_state(vid).expect("car");
+            assert!(state.pos[0].abs().max(state.pos[1].abs()) < TRACK_EXTENT - 300.0);
+            let (roll, tilt) = roll_and_tilt_deg(&state);
+            max_roll = max_roll.max(roll.abs());
+            max_tilt = max_tilt.max(tilt);
+        }
+        let (_, end_tilt) = roll_and_tilt_deg(&w.vehicle_state(vid).expect("car"));
+        (max_roll, max_tilt, end_tilt)
+    }
+
+    #[test]
+    fn high_grip_buggy_slides_before_tipping_at_full_lock() {
+        // Centre-origin, narrow track and high grip as in the wasteland-buggy mod.
+        let mut spec = highwayman_spec([0.0, 0.0, 65.0]);
+        spec.mass = 920.0;
+        spec.half_extents = [42.0, 84.0, 14.0];
+        spec.com_offset = [0.0, 0.0, -10.0];
+        spec.wheels = buggy_wheels();
+        for wheel in &mut spec.wheels {
+            wheel.mount[2] = -18.0;
+            wheel.travel = 26.0;
+            wheel.stiffness = 38_000.0;
+            wheel.damping = 4_200.0;
+            wheel.driven = true;
+            wheel.grip = 2.2;
+        }
+        spec.tuning = VehicleTuning {
+            engine_force: 36_000.0,
+            brake_force: 28_000.0,
+            max_speed_units: 1600.0,
+            anti_roll: 5200.0,
+            linear_drag: 0.12,
+            angular_drag: 1.8,
+            ..Default::default()
+        };
+        for steer in [1.0, -1.0] {
+            let mut w = test_track(TRACK_EXTENT, None);
+            let vid = VEHICLE_PHYS_ID_BASE + 77;
+            w.add_vehicle(vid, spec.clone()).unwrap();
+            let (roll, tilt, end) = hard_turn(w, vid, 20.0, steer);
+            eprintln!("buggy max roll {roll:.1}, max tilt {tilt:.1}, end tilt {end:.1}");
+            assert!(roll < 15.0 && end < 20.0);
+        }
+    }
+
+    #[test]
+    fn full_lock_at_20_mps_on_flat_ground_leans_but_does_not_roll() {
+        for steer in [1.0_f32, -1.0] {
+            let mut w = test_track(TRACK_EXTENT, None);
+            let vid = VEHICLE_PHYS_ID_BASE + 71;
+            w.add_vehicle(vid, highwayman_spec([0.0, 0.0, 8.0])).expect("spawn highwayman");
+            let (roll, tilt, end) = hard_turn(w, vid, 20.0, steer);
+            eprintln!("flat full lock {steer}: max roll {roll:.1}, max tilt {tilt:.1}, end tilt {end:.1}");
+            assert!(roll < 15.0, "a hard turn must not roll the car past 15 deg: {roll:.1}");
+            assert!(end < 20.0, "the car must end on its wheels: tilt {end:.1}");
+        }
+    }
+
+    #[test]
+    fn full_lock_at_20_mps_on_a_10_deg_side_slope_stays_upright() {
+        // Ground tilted 10 deg about the y axis (rising toward +x); the car drives along +y,
+        // across the slope, then turns hard uphill and downhill.
+        for steer in [1.0_f32, -1.0] {
+            let mut w = PhysWorld::new(PhysParams::default());
+            let (s, c) = 10.0_f32.to_radians().sin_cos();
+            let floor = static_box([TRACK_EXTENT, TRACK_EXTENT, 20.0], layers::GROUND);
+            w.add_ref(
+                &RefPose {
+                    form_id: 1,
+                    position: [0.0, 0.0, -20.0],
+                    rotation: [c, 0.0, s, 0.0, 1.0, 0.0, -s, 0.0, c],
+                    scale: 1.0,
+                },
+                &[floor],
+            );
+            w.update_queries();
+            let vid = VEHICLE_PHYS_ID_BASE + 72;
+            w.add_vehicle(vid, highwayman_spec([0.0, 0.0, 40.0])).expect("spawn highwayman");
+            let (roll, tilt, end) = hard_turn(w, vid, 20.0, steer);
+            eprintln!("side slope full lock {steer}: max roll {roll:.1}, max tilt {tilt:.1}, end tilt {end:.1}");
+            assert!(tilt < 35.0, "the car must stay upright on a 10 deg side slope: tilt {tilt:.1}");
+            assert!(end < 25.0, "the car must end on its wheels: tilt {end:.1}");
+        }
     }
 
     #[test]

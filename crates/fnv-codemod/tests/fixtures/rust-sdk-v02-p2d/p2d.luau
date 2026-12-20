@@ -50,6 +50,7 @@ function on_init()
     assert(ride.throttle == 0.75 and ride.brake == 0.25)
     assert(ride.airborne == false and ride.asset == "assets/meshes/piper.glb")
     local st = assert(vehicles.get_vehicle_state(veh))
+    assert(st.surface == "rock" and st.wheels[1].surface == "rock")
     if st.rpm >= 0 then
         log.info("state-ok")
     end

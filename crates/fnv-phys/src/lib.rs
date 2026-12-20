@@ -79,7 +79,7 @@ pub use vehicles::{
     DriveKind, SweptActorHit, VehicleActorHit, VehicleAiArrived, VehicleAiDrive, VehicleControls,
     VehicleImpact, VehicleJointBreakReason, VehicleJointBroken, VehicleJointKind, VehicleJointSpec,
     VehicleJointTarget, VehicleSpawnSpec, VehicleTelemetry, VehicleTuning, WheelSpec,
-    WheelTelemetry, MAX_AI_WAYPOINTS, MAX_VEHICLES_IN_WORLD, MAX_VEHICLE_JOINTS_IN_WORLD,
+    WheelSurface, WheelTelemetry, MAX_AI_WAYPOINTS, MAX_VEHICLES_IN_WORLD, MAX_VEHICLE_JOINTS_IN_WORLD,
     MAX_VEHICLE_WHEELS, VEHICLE_PHYS_ID_BASE,
 };
 pub use water::{PlacedWater, WaterArea};

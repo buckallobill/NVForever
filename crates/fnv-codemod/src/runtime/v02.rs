@@ -4501,6 +4501,21 @@ impl vehicles::Host for Data {
         Ok(())
     }
 
+    // Keep the original 0.2 state record ABI intact for existing components.
+    fn get_vehicle_surfaces(
+        &mut self,
+        handle: modifier_types::OwnedHandle,
+    ) -> Result<(String, Vec<String>), types::Error> {
+        self.v02_stage("vehicles", "vehicles.control", false)?;
+        let token = self.check_handle(handle, owned_handles::HandleKind::Vehicle)?;
+        let owner = self.scope.owner.clone();
+        let state = match self.scope.state().phase2d() {
+            Some(host) => host.get_vehicle_state(&owner, token).map_err(p2b_host_err)?,
+            None => crate::phase2d::VehicleState::default(),
+        };
+        Ok((state.surface.into(), state.wheels.iter().map(|w| w.surface.into()).collect()))
+    }
+
     fn get_vehicle_state(
         &mut self,
         handle: modifier_types::OwnedHandle,

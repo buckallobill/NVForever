@@ -67,6 +67,8 @@ impl Phase2dHost for RecordingPhase2dHost {
     ) -> Result<VehicleState, String> {
         Ok(VehicleState {
             pos: [100.0, 200.0, 50.0],
+            surface: "rock",
+            wheels: vec![crate::phase2d::WheelState { surface: "rock", grounded: true, ..Default::default() }],
             rpm: 1200.0,
             speed_kmh: 18.0,
             ..VehicleState::default()

@@ -126,6 +126,7 @@ pub struct VehicleControls {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct WheelState {
+    pub surface: &'static str,
     pub grounded: bool,
     pub slip: f32,
     pub travel: f32,
@@ -135,6 +136,7 @@ pub struct WheelState {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct VehicleState {
+    pub surface: &'static str,
     pub pos: [f32; 3],
     pub rot: [f32; 4],
     pub linear_vel: [f32; 3],
@@ -149,6 +151,7 @@ pub struct VehicleState {
 impl Default for VehicleState {
     fn default() -> Self {
         Self {
+            surface: "road",
             pos: [0.0; 3],
             rot: [0.0, 0.0, 0.0, 1.0],
             linear_vel: [0.0; 3],
