@@ -18,7 +18,7 @@ use crate::owned_handles::{
 use crate::phase2a::{Phase2aAction, Phase2aCommand, Phase2aHost, WeatherStateSnapshot};
 use crate::phase2b::{Phase2bAction, Phase2bCommand, Phase2bHost};
 use crate::phase2b1::{Phase2b1Action, Phase2b1Command, Phase2b1Host};
-use crate::phase2c::{Phase2cAction, Phase2cCommand, Phase2cHost};
+use crate::phase2c::{Phase2cAction, Phase2cCommand, Phase2cHost, SpawnTarget};
 use crate::phase2c1::{Phase2c1Action, Phase2c1Command, Phase2c1Host};
 use crate::phase2d::{Phase2dAction, Phase2dCommand, Phase2dHost};
 use crate::phase3a::{ModRateLimiter, Phase3aAction, Phase3aCommand, Phase3aHost};
@@ -1823,6 +1823,16 @@ impl ScopeState {
                 }
             }
         }
+    }
+
+    pub(super) fn spawn_target(&self, owner: &OwnerScope, raw: u32) -> SpawnTarget {
+        // A spawn in this transaction is not visible to the engine until commit.
+        if self.open.get(owner).is_some_and(|tx| tx.actions.iter().any(|action| {
+            matches!(action, ScopeAction::Phase2c(Phase2cCommand::SpawnWorldRef { ref_id, .. }) if *ref_id == raw)
+        })) {
+            return SpawnTarget::Pending;
+        }
+        self.phase2c.as_ref().map_or(SpawnTarget::Live(raw), |host| host.spawn_target(raw))
     }
 
     pub(super) fn record_phase2c_command(&mut self, owner: &OwnerScope, command: Phase2cCommand) {

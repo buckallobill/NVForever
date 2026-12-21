@@ -106,6 +106,9 @@ fn normalize_commands(actions: &[Phase2cAction]) -> Vec<String> {
                 Phase2cCommand::SetAggressionLayer { actor, value, .. } => {
                     format!("aggression:{:08x}:{value}", actor)
                 }
+                Phase2cCommand::ChangeSpawnEquipment { ref_id, change } => {
+                    format!("equipment:{ref_id:08x}:{change:?}")
+                }
                 Phase2cCommand::SetConfidenceLayer { actor, value, .. } => {
                     format!("confidence:{:08x}:{value}", actor)
                 }

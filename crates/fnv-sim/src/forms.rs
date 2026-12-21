@@ -547,6 +547,8 @@ struct RuntimeFormOverlay {
     /// Replacing or removing an entry drops only the overlay's `Arc`, so any
     /// caller holding a `FormRef`/`ItemRef`/`EntriesRef` stays memory-safe.
     bases: HashMap<FormId, Arc<BaseForm>>,
+    /// Additions to a runtime actor's own or templated inventory, in declaration order.
+    actor_items: HashMap<FormId, Arc<[(Entry, bool)]>>,
     sigs: HashMap<FormId, [u8; 4]>,
     edids: HashMap<String, FormId>,
     /// Additive leveled-item injections keyed by `(list_id -> [(handle_token, entry)])`.
@@ -790,10 +792,23 @@ impl FormStore {
 
     /// Register or update a runtime-defined or layered-patched `BaseForm` in the overlay.
     pub fn upsert_runtime_base(&self, form: BaseForm) {
+        self.upsert_runtime_base_with_items(form, Vec::new());
+    }
+
+    /// Each pair adds a carried entry and says whether to equip it on first outfitting.
+    pub fn upsert_runtime_base_with_items(&self, mut form: BaseForm, items: Vec<(Entry, bool)>) {
+        if let BaseData::Actor(actor) = &mut form.data {
+            actor.entries.extend(items.iter().map(|&(entry, _)| entry));
+        }
         let id = form.id;
         let sig = form.sig;
         let edid = form.edid.as_ref().map(|e| e.to_ascii_lowercase());
         if let Ok(mut ov) = self.runtime_overlay.write() {
+            if items.is_empty() {
+                ov.actor_items.remove(&id);
+            } else {
+                ov.actor_items.insert(id, items.into());
+            }
             if ov.bases.get(&id).is_some_and(|cur| cur.as_ref() == &form) {
                 return;
             }
@@ -806,11 +821,19 @@ impl FormStore {
         }
     }
 
+    pub(crate) fn runtime_actor_items(&self, id: FormId) -> Option<Arc<[(Entry, bool)]>> {
+        if !self.has_runtime_overlay.load(Ordering::Relaxed) {
+            return None;
+        }
+        self.runtime_overlay.read().ok()?.actor_items.get(&id).cloned()
+    }
+
     /// Remove a runtime-defined or layered-patched form from the overlay, immediately
     /// reverting to the untouched vanilla base (if any).
     pub fn remove_runtime_base(&self, id: FormId) {
         if let Ok(mut ov) = self.runtime_overlay.write() {
             ov.bases.remove(&id);
+            ov.actor_items.remove(&id);
             ov.sigs.remove(&id);
             ov.edids.retain(|_, v| *v != id);
             let active = !ov.bases.is_empty()

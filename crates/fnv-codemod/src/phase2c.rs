@@ -885,6 +885,19 @@ pub fn validate_say_line(
 // Host Commands, Action Stream & Bridge Trait
 // ---------------------------------------------------------------------------
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SpawnTarget {
+    Pending,
+    Live(u32),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EquipmentChange {
+    pub item: u32,
+    pub equip: bool,
+    pub silent: bool,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Phase2cCommand {
     DefineRuntimeForm {
@@ -898,6 +911,10 @@ pub enum Phase2cCommand {
         token: HandleToken,
         ref_id: u32,
         spec: SpawnRefSpec,
+    },
+    ChangeSpawnEquipment {
+        ref_id: u32,
+        change: EquipmentChange,
     },
     InjectLeveledItem {
         owner: OwnerScope,
@@ -1007,6 +1024,11 @@ pub enum Phase2cAction {
 
 /// Engine bridge for Code Mods 0.2 Phase 2C.
 pub trait Phase2cHost: Send + Sync {
+    /// Only a known, unmaterialized spawn may defer gameplay writes.
+    fn spawn_target(&self, raw: u32) -> SpawnTarget {
+        SpawnTarget::Live(raw)
+    }
+
     fn reference_handle(&self, _owner: &OwnerScope, _raw: u32) -> Option<HandleToken> { None }
 
     /// Allocate or return the existing durable runtime FormID for `(mod_id, key)`.
