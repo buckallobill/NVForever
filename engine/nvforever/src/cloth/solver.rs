@@ -94,11 +94,39 @@ impl Capsule {
     }
 }
 
+#[derive(Debug, Clone)]
+pub(super) struct HemLift {
+    pub anchor: usize,
+    pub rest_height: f32,
+    pub points: Vec<(usize, f32)>,
+}
+
+impl HemLift {
+    /// Pull only from below the raised hang. Bound the correction by the
+    /// lift itself so a tiny drop can't snap a swinging point back to skin.
+    fn apply(&self, pos: &mut [Vec3], pose: &[Affine3A], travel: f32) {
+        if !travel.is_finite() || travel <= 0.0 {
+            return;
+        }
+        let waist = pose[self.anchor].translation.y;
+        for &(i, share) in &self.points {
+            let rest = pose[i].translation.y;
+            let rise = (travel * share).min((waist - rest).max(0.0));
+            let target = rest + rise;
+            let y = &mut pos[i].y;
+            if target.is_finite() && target > *y {
+                *y += (target - *y).min(rise) * MAX_SPRING_SHARE;
+            }
+        }
+    }
+}
+
 /// A rig: its bones (parents first) and links.
 #[derive(Debug, Clone, Default)]
 pub struct Rig {
     pub bones: Vec<Bone>,
     pub links: Vec<Link>,
+    pub(super) hem_lift: Option<HemLift>,
     /// Per bone, its first child among the bones (what its turn follows).
     child: Vec<Option<usize>>,
     /// Per link, the rest distance between its bones (rig units).
@@ -125,7 +153,21 @@ impl Rig {
         }
         let links: Vec<Link> = links.into_iter().filter(|l| l.a < n && l.b < n && l.a != l.b && (bones[l.a].dynamic || bones[l.b].dynamic)).collect();
         let rest_len = links.iter().map(|l| (rest[l.a].translation - rest[l.b].translation).length()).collect();
-        Rig { bones, links, child, rest_len, unstretch }
+        Rig { bones, links, child, rest_len, unstretch, hem_lift: None }
+    }
+
+    /// Measure in the actor's Z-up bind space, independent of terrain and actor scale.
+    pub(super) fn waist_drop(&self, root: Affine3A, driven: &[Affine3A]) -> f32 {
+        let Some(lift) = &self.hem_lift else { return 0.0 };
+        let Some(anchor) = driven.get(lift.anchor) else { return 0.0 };
+        let up = root.matrix3.z_axis;
+        let scale_sq = up.length_squared();
+        if !scale_sq.is_normal() {
+            return 0.0;
+        }
+        let height = (anchor.translation - root.translation).dot(up) / scale_sq;
+        let drop = lift.rest_height - height;
+        if drop.is_finite() { drop.max(0.0) } else { 0.0 }
     }
 
     pub fn dynamic_count(&self) -> usize {
@@ -164,6 +206,7 @@ pub struct State {
     /// Every bone's world transform after the last step (what is drawn).
     pub world: Vec<Affine3A>,
     prev_driven: Vec<Affine3A>,
+    prev_drop: f32,
     pub live: bool,
 }
 
@@ -209,6 +252,7 @@ impl State {
         self.vel = vec![Vec3::ZERO; n];
         self.rot = self.world.iter().map(rotation).collect();
         self.prev_driven = driven.to_vec();
+        self.prev_drop = 0.0;
         self.live = true;
     }
 
@@ -295,8 +339,14 @@ impl State {
     /// of the driven bones, by bone index; others ignored). True when the system blew up
     /// and was started over at rest.
     pub fn step(&mut self, rig: &Rig, driven: &[Affine3A], env: &Env, dt: f32) -> bool {
+        self.step_with_drop(rig, driven, env, dt, 0.0)
+    }
+
+    pub(super) fn step_with_drop(&mut self, rig: &Rig, driven: &[Affine3A], env: &Env, dt: f32, drop: f32) -> bool {
+        let drop = if drop.is_finite() { drop.max(0.0) } else { 0.0 };
         if !self.live || self.pos.len() != rig.bones.len() || self.prev_driven.len() != driven.len() {
             self.reset(rig, driven);
+            self.prev_drop = drop;
             return false;
         }
         let (n, h) = substeps(dt, env.min_fps, env.max_substeps);
@@ -375,9 +425,13 @@ impl State {
                     _ => {}
                 }
             }
+            let travel = (self.prev_drop + (drop - self.prev_drop) * t) * env.scale;
             for _ in 0..env.iterations.max(1) {
                 for (li, l) in rig.links.iter().enumerate() {
                     self.solve(rig, li, l, env.scale);
+                }
+                if let Some(lift) = &rig.hem_lift {
+                    lift.apply(&mut self.pos, &pose, travel);
                 }
                 self.collide(rig, env);
                 self.update_turns(rig);
@@ -409,6 +463,7 @@ impl State {
             }
         }
         self.prev_driven = driven.to_vec();
+        self.prev_drop = drop;
         // A blown-up system starts over at rest.
         let blown = rig.bones.iter().enumerate().any(|(i, b)| {
             b.dynamic
@@ -540,6 +595,79 @@ mod tests {
 
     fn env(capsules: &[Capsule]) -> Env<'_> {
         Env { gravity: Vec3::new(0.0, -686.7, 0.0), wind: Vec3::ZERO, capsules, bone_r: &[], ground: None, scale: 1.0, iterations: 10, min_fps: 100.0, max_substeps: 4 }
+    }
+
+    fn hanging_hem(lift: Option<f32>, drop: f32) -> State {
+        let (mut rig, mut driven) = chain(4, 10.0, 1.0);
+        rig.hem_lift = lift.map(|amount| HemLift {
+            anchor: 0,
+            rest_height: 60.0,
+            points: (1..=4).map(|i| (i, amount * (i as f32 / 4.0))).collect(),
+        });
+        driven[0] = Affine3A::from_rotation_translation(
+            Quat::from_rotation_z(-std::f32::consts::FRAC_PI_2),
+            Vec3::Y * (60.0 - drop),
+        );
+        let mut e = env(&[]);
+        e.ground = Some(0.0);
+        let mut state = State::default();
+        for _ in 0..60 {
+            assert!(!state.step_with_drop(&rig, &driven, &e, 1.0 / 60.0, drop));
+            for i in 1..=4 {
+                assert!(state.pos[i].is_finite() && state.vel[i].is_finite());
+                assert!(state.world[i].to_cols_array().iter().all(|x| x.is_finite()));
+            }
+        }
+        assert!(state.pos[1..].iter().all(|p| p.y >= 0.5));
+        state
+    }
+
+    #[test]
+    fn zero_lift_and_standing_preserve_the_original_hang() {
+        assert_eq!(hanging_hem(Some(0.0), 20.0).pos, hanging_hem(None, 20.0).pos);
+        assert_eq!(hanging_hem(Some(1.0), 0.0).pos, hanging_hem(None, 0.0).pos);
+    }
+
+    #[test]
+    fn lowering_the_waist_raises_the_free_hem_before_contact() {
+        let plain = hanging_hem(None, 20.0);
+        let lifted = hanging_hem(Some(0.5), 20.0);
+        assert_eq!(lifted.pos[0], plain.pos[0]);
+        assert!(lifted.pos[4].y > plain.pos[4].y);
+        assert!(lifted.pos[3].y > plain.pos[3].y);
+    }
+
+    #[test]
+    fn extreme_lift_stays_finite_and_never_pulls_above_the_waist() {
+        let lift = HemLift { anchor: 0, rest_height: 10.0, points: vec![(1, 1.0)] };
+        let pose = [Affine3A::from_translation(Vec3::Y * 10.0), Affine3A::IDENTITY];
+        let mut pos = [Vec3::Y * 10.0, Vec3::ZERO];
+        for travel in [f32::NAN, f32::NEG_INFINITY, f32::INFINITY, f32::MAX] {
+            lift.apply(&mut pos, &pose, travel);
+            assert!(pos[1].is_finite() && (0.0..=10.0).contains(&pos[1].y));
+        }
+        assert!(pos[1].y > 0.0);
+    }
+
+    #[test]
+    fn waist_drop_uses_rig_units_and_ignores_invalid_heights() {
+        let (mut rig, mut driven) = chain(1, 10.0, 1.0);
+        rig.hem_lift = Some(HemLift {
+            anchor: 0, rest_height: 60.0, points: vec![(1, 1.0)],
+        });
+        let root = Affine3A::from_scale_rotation_translation(
+            Vec3::splat(2.0),
+            Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2),
+            Vec3::new(10.0, 100.0, -30.0),
+        );
+        driven[0] = root * Affine3A::from_translation(Vec3::Z * 40.0);
+        assert!((rig.waist_drop(root, &driven) - 20.0).abs() < 1e-4);
+        driven[0] = root * Affine3A::from_translation(Vec3::Z * 70.0);
+        assert_eq!(rig.waist_drop(root, &driven), 0.0);
+        for height in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, f32::MAX] {
+            driven[0].translation.y = height;
+            assert!(rig.waist_drop(root, &driven).is_finite());
+        }
     }
 
     #[test]

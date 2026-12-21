@@ -47,6 +47,8 @@ interface cloth {
         blend: f32,
         waist-pin: f32,
         hem-pin: f32,
+        /// Fraction of downward anchor travel taken up at the hem (0..1, zero disables).
+        hem-lift: f32,
         min-len: f32,
         max-links: u32,
         min-members: u32,

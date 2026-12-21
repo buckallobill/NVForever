@@ -67,6 +67,25 @@ fn valid(values: &[f32]) -> bool {
     values.iter().all(|x| (0.0..=1_000_000.0).contains(x))
 }
 
+fn valid_hem_lift(lift: f32) -> bool {
+    (0.0..=1.0).contains(&lift)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::valid_hem_lift;
+
+    #[test]
+    fn hem_lift_requires_a_finite_fraction() {
+        for lift in [0.0, 0.5, 1.0] {
+            assert!(valid_hem_lift(lift));
+        }
+        for lift in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -0.01, 1.01] {
+            assert!(!valid_hem_lift(lift));
+        }
+    }
+}
+
 impl api::Host for Data {
     fn set_wind(&mut self, field: api::WindField) -> Result<(), types::Error> {
         self.cloth_init()?;
@@ -137,6 +156,7 @@ impl api::Host for Data {
         ]
         .iter()
         .any(|&x| x > 1.0)
+            || !valid_hem_lift(p.hem_lift)
             || r.min_panel == 0
             || r.min_samples == 0
             || p.min_members == 0

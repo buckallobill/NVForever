@@ -144,6 +144,17 @@ the weight changes smoothly. `near_leg_looseness` scales movement in
 the clearance band. `strip_enabled` permits separate skirt strips and
 `shared_hem` lets supported regions share a free hem on the same shape.
 
+For worn drapes, `hem_lift` is a finite fraction from 0 to 1 and defaults
+to zero in Luau. Each rig measures how far its waist anchor has dropped
+below its bind height in actor space. Walking downhill or changing actor
+scale does not count as a crouch. The solver interpolates the drop across
+substeps and raises each free point's target by
+`hem_lift * drop * (row / link_count)`, capped at the waist. The anchor
+stays fixed to the skeleton. A soft pull toward this target runs before
+body and ground contact, so the actual rise can differ from the target.
+At or above standing height there is no lift. The example sets only the
+Duster to `0.6`, targeting a 12-unit hem rise for a 20-unit drop.
+
 With `inherit_support` enabled, a split skirt region can inherit support
 through connected triangles, including held vertices, or under a supported
 waist edge in the same pelvis-centered drape sector. The shape still needs

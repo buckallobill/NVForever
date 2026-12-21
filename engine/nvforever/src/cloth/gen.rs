@@ -29,6 +29,8 @@ pub struct GenBone {
 pub struct Generated {
     pub bones: Vec<GenBone>,
     pub joints: Vec<(usize, usize)>,
+    /// Free bone index and fraction of the waist drop taken up at that row.
+    pub hem_lift: Vec<(usize, f32)>,
     pub ties: Vec<(usize, usize)>,
     pub weights: Vec<[(u16, f32); 4]>,
 }
@@ -113,6 +115,9 @@ pub fn generate(shape: Shape, p: Drape) -> Option<Generated> {
             g.bones.push(GenBone { rest: Affine3A::from_rotation_translation(rot, Vec3::new(xy.x, xy.y, z)), parent: ids.last().copied(), dynamic: j > 0 });
             if j > 0 {
                 g.joints.push((id, id - 1));
+                if p.hem_lift > 0.0 {
+                    g.hem_lift.push((id, p.hem_lift * (j as f32 / links as f32)));
+                }
             }
             ids.push(id);
         }
@@ -765,6 +770,15 @@ mod tests {
         assert_eq!(anchors, defaults().drape.sectors as usize);
         assert!(g.bones.iter().all(|b| b.dynamic == b.parent.is_some()));
         assert_eq!(g.joints.len(), g.bones.len() - anchors);
+        assert!(g.hem_lift.is_empty());
+        let mut drape = defaults().drape;
+        drape.hem_lift = 1.0;
+        let lifted = generate(shape(&pts, &own, 1, &vec![1.0; pts.len()]), drape).unwrap();
+        assert_eq!(lifted.hem_lift.len(), g.joints.len());
+        for &(i, share) in &lifted.hem_lift {
+            assert!(g.bones[i].dynamic);
+            assert!((share - (5.0 - g.bones[i].rest.translation.z) / 15.0).abs() < 1e-5);
+        }
         for (v, w) in pts.iter().zip(&g.weights) {
             let sum: f32 = w.iter().map(|p| p.1).sum();
             assert!((sum - 1.0).abs() < 1e-4);

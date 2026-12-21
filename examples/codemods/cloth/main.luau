@@ -1,10 +1,11 @@
 -- Only use the reviewed archive versions. Custom meshes can pass false instead.
+local duster = [[meshes\armor\lucassimms\m\outfitm.nif]]
 local outfits = {
     [[meshes\armor\combatranger\combatranger.nif]],
     [[meshes\armor\mysteriousstranger\outfitm.nif]],
     [[meshes\armor\caesar\caesar.nif]],
     [[meshes\armor\legion\legionveteran.nif]],
-    [[meshes\armor\lucassimms\m\outfitm.nif]], -- ARMO 0x00020429
+    duster, -- ARMO 0x00020429
 }
 local placed = {
     { [[meshes\architecture\wasteland\tents\tentsidenv.nif]], "tent" },
@@ -64,6 +65,7 @@ local drape = {
     blend = 5,
     waist_pin = 1,
     hem_pin = 0,
+    hem_lift = 0,
     min_len = 8,
     max_links = 5,
     min_members = 6,
@@ -129,7 +131,11 @@ function on_init()
         local own = table.clone(region)
         own.near_leg_looseness = 0
         own.leg_margin = 3.5
-        assert(cloth.register_outfit(path, true, own, drape))
+        local links = table.clone(drape)
+        if path == duster then
+            links.hem_lift = 0.6
+        end
+        assert(cloth.register_outfit(path, true, own, links))
     end
     for _, entry in ipairs(placed) do
         local panel = table.clone(sheet)

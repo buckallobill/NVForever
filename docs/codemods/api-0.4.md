@@ -108,6 +108,11 @@ permissions = ["events", "audio.radio"]
 The `nvforever:api/cloth@0.4.0` interface uses `anim.rig` during gameplay
 init. Rust guests use `nvforever_codemod::v04::cloth`. Luau exposes
 `cloth.set_wind`, `cloth.register_outfit`, `cloth.register_placed` and `cloth.disable`.
+For worn outfits, `drape.hem_lift` is a finite fraction from 0 to 1 of the
+waist's downward travel to take up at the hem. Luau defaults it to zero.
+Rust callers must set `hem_lift: 0.0` for the original behavior and rebuild
+against the updated WIT record (`hem-lift: f32`).
+
 See the [registration rules](../design/cloth-physics.md#registering-cloth-with-code-mods-7503)
 and [complete Luau example](../../examples/codemods/cloth/main.luau).
 

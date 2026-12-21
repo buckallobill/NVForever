@@ -1108,6 +1108,7 @@ export type ClothDrape = {
     blend: number,
     waist_pin: number,
     hem_pin: number,
+    hem_lift: number?,
     min_len: number,
     max_links: number,
     min_members: number,

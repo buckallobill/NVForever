@@ -15,7 +15,7 @@ pub(super) fn outfit() -> Outfit {
         },
         drape: Drape {
             sectors: 8, seg: 4.0, blend: 4.0,
-            waist_pin: 1.0, hem_pin: 0.0,
+            waist_pin: 1.0, hem_pin: 0.0, hem_lift: 0.0,
             min_len: 6.0, max_links: 4, min_members: 4,
             sample_span: 0.75, mass: 1.0, damping: 0.42,
             wind: 0.0, radius: 1.0, swing: 1.0,

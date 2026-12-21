@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-use crate::api_v03::{checked_f32, checked_u32, multi_err, multi_ok_unit, opt_checked_bool};
+use crate::api_v03::{
+    checked_f32, checked_u32, multi_err, multi_ok_unit, opt_checked_bool, opt_checked_f32,
+};
 use mlua::{Error, Lua, Result, Table, Value};
 use nvforever_codemod::v04::cloth::{self, Drape, Region, Sheet, Support};
 
@@ -39,6 +41,7 @@ fn drape(t: Table) -> Result<Drape> {
         blend: number("blend")?,
         waist_pin: number("waist_pin")?,
         hem_pin: number("hem_pin")?,
+        hem_lift: opt_checked_f32(&t, "hem_lift")?.unwrap_or(0.0),
         min_len: number("min_len")?,
         max_links: count("max_links")?,
         min_members: count("min_members")?,
