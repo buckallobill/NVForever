@@ -182,6 +182,9 @@ pub struct PreDamageEvent {
     pub is_critical: bool,
     pub is_headshot: bool,
     pub hit_pos: Option<[f32; 3]>,
+    pub blast_center: Option<[f32; 3]>,
+    pub source_pos: Option<[f32; 3]>,
+    pub victim_pos: Option<[f32; 3]>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]

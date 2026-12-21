@@ -578,6 +578,7 @@ export type DamageKind = "ballistic" | "melee" | "explosion" | "projectile" | "f
 export type PreDamageEvent = {
     attacker: FormId?, target: FormId, base_damage: number, weapon: FormId?,
     damage_kind: DamageKind, is_critical: boolean, is_headshot: boolean, hit_pos: Vec3?,
+    blast_center: Vec3?, source_pos: Vec3?, victim_pos: Vec3?,
 }
 export type DamageDecision = {
     scale: number?, flat_delta: number?, cancel: boolean?, reflect_to_attacker: number?,
@@ -714,7 +715,14 @@ declare world: {
     find_refs: (spec: { base_ids: { FormId }, center: Vec3, radius: number, max: number? }) -> ({ { ref: FormId, base: FormId, pos: Vec3 } }?, HostError?),
 }
 
+export type MeshMount = { actor: FormId, handle: OwnedHandle, persist_key: string?, generation: number }
+export type MountEvent = MeshMount & { mounted: boolean, forced: boolean }
+
 declare ride: {
+    get_actor_ride: (actor: FormId) -> (MeshMount?, HostError?),
+    take_mount_events: () -> ({ MountEvent }?, HostError?),
+    -- Wait for forced=true, mounted=false on this actor and generation before launching.
+    force_dismount: (handle: OwnedHandle, actor: FormId, generation: number) -> (boolean?, HostError?),
     set_power_limit: (limit: number, power_key: string?) -> (boolean?, HostError?),
     get_ride_state: () -> ({ mounted: boolean, speed_kmh: number, throttle: number, brake: number, airborne: boolean, asset: string, power_key: string }?, HostError?),
 }

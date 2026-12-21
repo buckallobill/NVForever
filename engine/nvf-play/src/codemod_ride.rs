@@ -648,8 +648,14 @@ impl CrashMonitor {
     }
 }
 
+#[derive(Component)]
+pub struct RideOwner(pub fnv_codemod::modifiers::OwnerScope);
+
 #[derive(Resource, Default)]
 pub struct RideToggle {
+    next_generation: u32,
+    driver_generation: u32,
+    passenger_generations: std::collections::HashMap<Entity, u32>,
     fov: Option<(f32, f32)>,
     enabled: bool,
     explicitly_disabled: bool,
@@ -1212,14 +1218,27 @@ impl RideToggle {
             .map(|m| (m.root, m.pos, m.yaw, m.speed))
     }
 
+    fn new_generation(&mut self) -> u32 {
+        self.next_generation = self.next_generation.wrapping_add(1).max(1);
+        self.next_generation
+    }
+
+    pub fn passenger_generation(&self, root: Entity) -> Option<u32> {
+        self.passenger_generations.get(&root).copied()
+    }
+
     /// Set or clear the pillion occupant for a motorcycle root entity.
     pub fn set_pillion(&mut self, root: Entity, actor: Option<u32>) {
         match actor {
             Some(id) => {
-                self.pillion.insert(root, id);
+                if self.pillion.insert(root, id) != Some(id) {
+                    let generation = self.new_generation();
+                    self.passenger_generations.insert(root, generation);
+                }
             }
             None => {
                 self.pillion.remove(&root);
+                self.passenger_generations.remove(&root);
             }
         }
     }
@@ -1315,7 +1334,10 @@ pub struct CodemodRidePlugin;
 impl Plugin for CodemodRidePlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<RideToggle>()
-            .add_systems(PostUpdate, sync_ride_state)
+            .add_systems(PostUpdate, (
+                force_driver_exit.run_if(resource_exists::<PlayerControl>).run_if(resource_exists::<PlayerSeat>),
+                sync_ride_state,
+            ).chain())
             .add_systems(
                 FixedUpdate,
                 (
@@ -1367,9 +1389,26 @@ fn ride_power_key(
     Some(if ordinal == 0 { asset.0.clone() } else { format!("{}#{ordinal}", asset.0) })
 }
 
+fn force_driver_exit(
+    mut ride: ResMut<RideToggle>,
+    mut rider: Rider,
+    tokens: Query<&crate::vehicle_custom::VehicleHandleToken>,
+) {
+    let Some(root) = ride.mounted_root() else { return };
+    let Some(bridge) = rider.vehicles.as_deref().cloned() else { return };
+    let Ok(token) = tokens.get(root) else { return };
+    let generation = ride.driver_generation;
+    let actor = FormId::PLAYER_REF.0;
+    if bridge.mesh_exit_requested(actor, token.0, generation) {
+        rider.dismount(&mut ride);
+        bridge.confirm_mesh_exit(actor, generation);
+    }
+}
+
 // Publish even when riding is disabled so dismounts clear the previous frame.
 fn sync_ride_state(
     ride: Res<RideToggle>,
+    owners: Query<&RideOwner>,
     tokens: Query<&crate::vehicle_custom::VehicleHandleToken>,
     assets: Query<(Entity, &VehicleAssetName), With<RideMesh>>,
     bridge: Option<Res<crate::codemod_p2d::Phase2dBridge>>,
@@ -1387,6 +1426,23 @@ fn sync_ride_state(
         }
     });
     bridge.set_ride_state(snapshot);
+    let mut seats = std::collections::BTreeMap::new();
+    let mut record = |root, actor, generation| {
+        let (Ok(owner), Ok(raw)) = (owners.get(root), tokens.get(root)) else { return };
+        let Some(token) = fnv_codemod::owned_handles::HandleToken::new(raw.0) else { return };
+        seats.insert(actor, (owner.0.clone(), fnv_codemod::phase2d::MeshMount {
+            actor, token, generation, persist_key: bridge.bound_ride_key(raw.0),
+        }));
+    };
+    if let Some(root) = ride.mounted_root() {
+        record(root, FormId::PLAYER_REF.0, ride.driver_generation);
+    }
+    for (&root, &actor) in &ride.pillion {
+        if let Some(generation) = ride.passenger_generation(root) {
+            record(root, actor, generation);
+        }
+    }
+    bridge.sync_mesh_mounts(seats);
 }
 
 fn read_controls(input: ControlInput, mut ride: ResMut<RideToggle>, mut seat: ResMut<PlayerSeat>) {
@@ -5470,6 +5526,7 @@ fn mount(
     });
     let surface = bikes.sample_surface(root, mesh, &upright_tf);
     let wheelbase_m = bikes.wheelbase_m(root, mesh, &upright_tf);
+    ride.driver_generation = ride.new_generation();
     let m = ride.mounted.insert(Mount {
         bank: default(),
         slip: 0.0,
@@ -5946,6 +6003,42 @@ mod tests {
         assert_eq!(m.chase.as_ref().unwrap().yaw, m.yaw);
         assert!(m.pose.rider.distance(Vec3::new(200., 300., 50.)) < 0.001);
         assert!((m.pose.heading - FRAC_PI_2).abs() < 0.001);
+    }
+
+    #[test]
+    fn forced_driver_exit_releases_only_the_requested_seat() {
+        use crate::codemod_p2d::Phase2dBridge;
+        use fnv_codemod::modifiers::{InstanceGeneration, OwnerScope, SessionEpoch, TierKind};
+        use fnv_codemod::phase2d::{Phase2dAction, Phase2dCommand, Phase2dHost};
+
+        let (mut app, root) = aimed_owner_bike();
+        let world = app.world_mut();
+        let bridge = Phase2dBridge::new();
+        let owner = OwnerScope::new(SessionEpoch(1), "ride", InstanceGeneration(1), TierKind::Gameplay);
+        world.insert_resource(bridge.clone());
+        world.entity_mut(root).insert((RideOwner(owner.clone()), crate::vehicle_custom::VehicleHandleToken(7)));
+        assert_eq!(console_reply(world, "mount".into()), "bike: mounted");
+        world.resource_mut::<RideToggle>().set_pillion(root, Some(42));
+        world.run_system_cached(sync_ride_state).unwrap();
+        let actor = FormId::PLAYER_REF.0;
+        let m = bridge.actor_ride(&owner, actor).unwrap();
+        let passenger = bridge.actor_ride(&owner, 42).unwrap();
+        assert_eq!(passenger.token, m.token);
+        assert_ne!(passenger.generation, m.generation);
+        bridge.apply_actions(&[Phase2dAction::Command {
+            owner: owner.clone(),
+            command: Phase2dCommand::ForceMeshExit { token: m.token, actor, generation: m.generation },
+        }]);
+        world.run_system_cached(force_driver_exit).unwrap();
+        world.run_system_cached(sync_ride_state).unwrap();
+        assert!(!world.resource::<RideToggle>().is_mounted());
+        assert!(world.resource::<PlayerSeat>().hold.is_none());
+        assert!(bridge.actor_ride(&owner, actor).is_none());
+        assert_eq!(bridge.actor_ride(&owner, 42), Some(passenger));
+        let events = bridge.take_mount_events(&owner);
+        assert_eq!(events.len(), 3);
+        assert!(events[2].forced && !events[2].mounted);
+        assert_eq!(events[2].mount, m);
     }
 
     #[test]

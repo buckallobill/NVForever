@@ -312,6 +312,7 @@ pub fn validate_object(id: &str, data: Option<&str>) -> Result<(), String> {
 pub enum Phase2dCommand {
     SetOwner { token: HandleToken, kind: String, id: u32, reference: Option<u32> },
     SetRidePowerLimit { asset: String, limit: f32 },
+    ForceMeshExit { token: HandleToken, actor: u32, generation: u32 },
     SetPowerLimit { token: HandleToken, limit: f32 },
     DoorPolicy { token: HandleToken, enabled: bool, reach: f32 },
     Rider { token: HandleToken, actor: u32, offset: Option<[f32;3]> },
@@ -430,6 +431,21 @@ pub enum Phase2dAction {
         command: Phase2dCommand,
     },
     Scope(ScopeEvent),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MeshMount {
+    pub actor: u32,
+    pub token: HandleToken,
+    pub persist_key: Option<String>,
+    pub generation: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MountEvent {
+    pub mount: MeshMount,
+    pub mounted: bool,
+    pub forced: bool,
 }
 
 /// Present only while the local player is riding a mod bike.
@@ -560,6 +576,18 @@ pub trait Phase2dHost: Send + Sync {
         _token: HandleToken,
     ) -> Result<VehicleDamageSummary, String> {
         Ok(VehicleDamageSummary::default())
+    }
+
+    fn actor_ride(&self, _owner: &OwnerScope, _actor: u32) -> Option<MeshMount> {
+        None
+    }
+
+    fn take_mount_events(&self, _owner: &OwnerScope) -> Vec<MountEvent> {
+        Vec::new()
+    }
+
+    fn can_force_dismount(&self, _owner: &OwnerScope, _token: HandleToken, _actor: u32, _generation: u32) -> bool {
+        false
     }
 
     fn get_ride_state(&self) -> Option<RideStateSnapshot> {

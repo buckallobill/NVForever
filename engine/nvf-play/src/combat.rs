@@ -6269,7 +6269,7 @@ fn remote_hits(
                 });
             }
         }
-        let r = apply_hit(script.as_deref_mut(), &mut sim, hit.target, dealt, info, &mut stats, &mut feedback, None, &mut messages, &items, guard_broken, crit);
+        let r = apply_hit_in_vats(script.as_deref_mut(), &mut sim, hit.target, dealt, info, &mut stats, &mut feedback, None, &mut messages, &items, guard_broken, crit, false, phys.as_deref());
         if more.blast.is_none() {
             spread_hit_areas(script.as_deref_mut(), &mut sim, &mut stats, hit.target, &items, info.attacker);
         }
@@ -6439,7 +6439,7 @@ pub(crate) fn apply_hit(
     guard_broken: bool,
     crit: Option<(FormId, bool)>,
 ) -> Option<HitResult> {
-    apply_hit_in_vats(script, sim, target, dealt, info, stats, feedback, hud, messages, effects, guard_broken, crit, false)
+    apply_hit_in_vats(script, sim, target, dealt, info, stats, feedback, hud, messages, effects, guard_broken, crit, false, None)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6457,9 +6457,10 @@ fn apply_hit_in_vats(
     guard_broken: bool,
     crit: Option<(FormId, bool)>,
     in_vats: bool,
+    contact: Option<&PhysState>,
 ) -> Option<HitResult> {
     let mut reflected = Vec::new();
-    let (r, hit) = hit_actor_inner(script, sim, target, dealt, info, stats, feedback, hud, effects, guard_broken, crit, &[], in_vats, true, Some(&mut reflected))?;
+    let (r, hit) = hit_actor_inner(script, sim, target, dealt, info, stats, feedback, hud, effects, guard_broken, crit, &[], (contact, None), in_vats, true, Some(&mut reflected))?;
     if let Some(h) = hit {
         messages.write(h);
     }
@@ -6517,6 +6518,7 @@ fn hit_actor_inner(
     guard_broken: bool,
     crit: Option<(FormId, bool)>,
     blast: &[LimbHit],
+    contact: (Option<&PhysState>, Option<V3>),
     in_vats: bool,
     allow_pre_damage: bool,
     reflected_hits: Option<&mut Vec<ActorHit>>,
@@ -6550,6 +6552,17 @@ fn hit_actor_inner(
                     !blast.is_empty(),
                 );
                 let is_headshot = info.limb.is_some_and(|l| l.condition == fnv_game::combat::HEAD) || info.location == 1;
+                let position = |actor: FormId| {
+                    contact.0.and_then(|p| {
+                        if actor == FormId::PLAYER_REF {
+                            p.player.as_ref().map(|c| c.feet)
+                        } else {
+                            // Seated actors can have hit volumes without a walking controller.
+                            p.npcs.get(&actor.0).map(|n| n.ch.feet)
+                                .or_else(|| p.world.actor_volume(actor.0).map(|v| v.center()))
+                        }
+                    }).or_else(|| ref_pos(sim, actor))
+                };
                 let pre_event = fnv_codemod::phase2b1::PreDamageEvent {
                     attacker: info.attacker.map(|f| f.0),
                     target: target.0,
@@ -6559,6 +6572,9 @@ fn hit_actor_inner(
                     is_critical: info.critical,
                     is_headshot,
                     hit_pos: ref_pos(sim, target),
+                    blast_center: contact.1,
+                    victim_pos: position(target),
+                    source_pos: info.attacker.and_then(position),
                 };
                 crate::codemods::run_pre_damage(rt, sim, &pre_event)
             });
@@ -6584,6 +6600,7 @@ fn hit_actor_inner(
                         false,
                         None,
                         &[],
+                        (None, None),
                         false,
                         false,
                         None,
@@ -7320,7 +7337,7 @@ fn melee(
             // A co-op guest's power attack goes to the host with the blow: the host's NPC's block
             // does not stop it (`remote_hits`).
             stats.relay_power = stats.relay.is_some() && power.is_some();
-            let r = apply_hit_in_vats(script.as_deref_mut(), &mut sim, target, dealt, info, &mut stats, &mut feedback, hud.as_deref_mut(), &mut messages, &items, guard_broken, crit_effect(c, Some(id)), vats_mark.is_some());
+            let r = apply_hit_in_vats(script.as_deref_mut(), &mut sim, target, dealt, info, &mut stats, &mut feedback, hud.as_deref_mut(), &mut messages, &items, guard_broken, crit_effect(c, Some(id)), vats_mark.is_some(), Some(&phys));
             stats.relay_power = false;
             armour_lines(script.as_deref_mut(), Some(FormId::PLAYER_REF), target, &d, c.tuning.dt_floor);
             spread_hit_areas(script.as_deref_mut(), &mut sim, &mut stats, target, &items, info.attacker);
@@ -7857,7 +7874,7 @@ fn actor_attacks(
         let items = hit_items(c, script.as_deref_mut(), &mut sim, &mut stats, b.attacker, b.weapon, b.anim);
         note_hit_point(script.as_deref_mut(), b.target, b.point);
         note_armour(script.as_deref_mut(), b.target, &d);
-        let r = apply_hit(script.as_deref_mut(), &mut sim, b.target, d.dealt, info, &mut stats, &mut feedback, hud.as_deref_mut(), &mut messages, &items, guard_broken, crit_effect(c, b.weapon));
+        let r = apply_hit_in_vats(script.as_deref_mut(), &mut sim, b.target, d.dealt, info, &mut stats, &mut feedback, hud.as_deref_mut(), &mut messages, &items, guard_broken, crit_effect(c, b.weapon), false, Some(&phys));
         armour_lines(script.as_deref_mut(), Some(b.attacker), b.target, &d, c.tuning.dt_floor);
         // A killing blow (or one on a corpse) may dismember the part it lands on, by the
         // weapon's On Hit, as the player's blows (dismemberment.md §4, §7); the part is the
@@ -8802,7 +8819,7 @@ fn fly(
             // after armour; `Game::blast_limbs` applies the difficulty, as `hit` does to Health.
             let limbs = blast_limb_hits(c, &parts, target, dealt, cause.and_then(|k| c.forms.weapons.get(&k.weapon)));
             let mut reflected = Vec::new();
-            let (r, hit) = hit_actor_inner(script.as_deref_mut(), &mut sim, target, dealt, info, &mut stats, &mut feedback, hud.as_deref_mut(), &items, false, None, &limbs, cause.is_some_and(|c| c.vats), true, Some(&mut reflected)).unzip();
+            let (r, hit) = hit_actor_inner(script.as_deref_mut(), &mut sim, target, dealt, info, &mut stats, &mut feedback, hud.as_deref_mut(), &items, false, None, &limbs, (Some(&phys), Some(at)), cause.is_some_and(|c| c.vats), true, Some(&mut reflected)).unzip();
             for rh in reflected {
                 messages.write(rh);
             }
@@ -9230,7 +9247,7 @@ fn fly(
         note_hit_point(script.as_deref_mut(), target, p.point);
         note_armour(script.as_deref_mut(), target, &d);
         let dealt = resolve_projectile_vats_weakpoint_damage(c.phase4b.as_ref(), &p.by, target, d.dealt);
-        let r = apply_hit_in_vats(script.as_deref_mut(), &mut sim, target, dealt, info, &mut stats, &mut feedback, hud.as_deref_mut(), &mut messages, &items, false, crit_effect(c, Some(id)), p.by.vats);
+        let r = apply_hit_in_vats(script.as_deref_mut(), &mut sim, target, dealt, info, &mut stats, &mut feedback, hud.as_deref_mut(), &mut messages, &items, false, crit_effect(c, Some(id)), p.by.vats, None);
         armour_lines(script.as_deref_mut(), Some(shooter), target, &d, c.tuning.dt_floor);
         spread_hit_areas(script.as_deref_mut(), &mut sim, &mut stats, target, &items, info.attacker);
         if fatigue > 0.0 && r.as_ref().is_some_and(|r| !r.immune) {

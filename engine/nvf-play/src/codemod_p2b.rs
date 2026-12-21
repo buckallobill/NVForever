@@ -2000,14 +2000,12 @@ fn clear_consumed_controls(mut consumed: ResMut<ControlConsumeState>) {
 pub enum RagdollError {
     InvalidOrUnloaded,
     NotAnActor,
-    PlayerUnsupported,
     ActorDead,
     CannotKnockDown,
 }
 
 /// Safely toggle live actor ragdoll state via `fnv_game::unconscious` with strict guardrails
-/// requiring a loaded live NPC body in [`PhysState::npcs`] and rejecting invalid, unloaded,
-/// non-actor, player, or dead references.
+/// requiring a loaded player or NPC controller and a living actor.
 pub fn set_ragdoll(
     sim: &SimState,
     phys: &PhysState,
@@ -2015,13 +2013,16 @@ pub fn set_ragdoll(
     target_ref: FormId,
     enabled: bool,
 ) -> Result<bool, RagdollError> {
-    if target_ref == FormId::PLAYER_REF {
-        return Err(RagdollError::PlayerUnsupported);
-    }
-    if target_ref.0 == 0 || !sim.present(target_ref.0) || !phys.npcs.contains_key(&target_ref.0) {
+    let player = target_ref == FormId::PLAYER_REF;
+    let loaded = if player {
+        phys.player.is_some()
+    } else {
+        target_ref.0 != 0 && sim.present(target_ref.0) && phys.npcs.contains_key(&target_ref.0)
+    };
+    if !loaded {
         return Err(RagdollError::InvalidOrUnloaded);
     }
-    if !sim.is_actor(target_ref.0) {
+    if !player && !sim.is_actor(target_ref.0) {
         return Err(RagdollError::NotAnActor);
     }
     if game.is_dead(target_ref) {
@@ -2031,7 +2032,8 @@ pub fn set_ragdoll(
         if !game.can_knock_down(target_ref) {
             return Err(RagdollError::CannotKnockDown);
         }
-        Ok(game.knock_down(target_ref, None, [0.0; 3]))
+        let shove = phys.codemod_get_velocity(target_ref.0).unwrap_or_default();
+        Ok(game.knock_down(target_ref, None, shove))
     } else if game.knockout(target_ref).is_some() {
         game.end_knockout(target_ref);
         Ok(true)
@@ -3265,8 +3267,44 @@ fn to_camera_spec(
     }
 }
 
+// A remote player's character controller exists only in its owner's game.
+fn route_remote_physics(
+    cmd: &Phase2bCommand,
+    mounts: Option<&crate::codemod_p2d::Phase2dBridge>,
+    tables: Option<&crate::coop_tables::Tables>,
+    remote: &mut BTreeMap<u8, crate::coop_vehicle_seats::Launch>,
+) -> bool {
+    let actor = match cmd {
+        Phase2bCommand::SetVelocity { target, .. }
+        | Phase2bCommand::AddImpulse { target, .. }
+        | Phase2bCommand::SetRagdoll { target, .. } => *target,
+        _ => return false,
+    };
+    if mounts.is_some_and(|m| m.blocks_actor_motion(actor)) {
+        return true;
+    }
+    let Some(t) = tables.filter(|t| t.on && t.host) else { return false };
+    let peer = t.actors.iter().find_map(|(&id, &r)| (r == actor).then_some(id))
+        .or_else(|| t.names.keys().copied().find(|&id| {
+            id != 0 && actor == crate::coop_downed::PUPPET_BASE + u32::from(id)
+        }));
+    let Some(peer) = peer else { return false };
+    let motion = remote.entry(peer).or_default();
+    match cmd {
+        Phase2bCommand::SetVelocity { velocity, .. } => {
+            motion.velocity = Some(*velocity);
+            motion.impulse = None;
+        }
+        Phase2bCommand::AddImpulse { impulse, .. } => motion.add(*impulse),
+        Phase2bCommand::SetRagdoll { enabled, .. } => motion.ragdoll = Some(*enabled),
+        _ => return false,
+    }
+    true
+}
+
 #[allow(clippy::too_many_arguments)]
 fn drive_phase2b_play(
+    mut tables: Option<ResMut<crate::coop_tables::Tables>>,
     mounts: Option<Res<crate::codemod_p2d::Phase2dBridge>>,
     bridge: Res<Phase2bBridge>,
     mut runtime: ResMut<Phase2bPlayRuntime>,
@@ -3280,15 +3318,21 @@ fn drive_phase2b_play(
     mut script: Option<ResMut<crate::script::ScriptState>>,
     bindings: Option<Res<Bindings>>,
 ) {
+    let mut remote = BTreeMap::<u8, crate::coop_vehicle_seats::Launch>::new();
+    let mut ragdolls = BTreeMap::new();
     let actions = bridge.drain_play();
     for action in actions {
+        if let Phase2bAction::Command(cmd) = &action {
+            if route_remote_physics(cmd, mounts.as_deref(), tables.as_deref(), &mut remote) {
+                continue;
+            }
+        }
         match action {
             Phase2bAction::Command(cmd) => match cmd {
                 Phase2bCommand::SetVelocity {
                     target, velocity, ..
                 } => {
                     if let Some(p) = phys.as_deref_mut() {
-                        if mounts.as_deref().is_some_and(|m|fnv_codemod::phase2d::Phase2dHost::rider_frozen(m,target)){continue;}
                         p.codemod_set_velocity(target, velocity);
                     }
                 }
@@ -3296,7 +3340,6 @@ fn drive_phase2b_play(
                     target, impulse, ..
                 } => {
                     if let Some(p) = phys.as_deref_mut() {
-                        if mounts.as_deref().is_some_and(|m|fnv_codemod::phase2d::Phase2dHost::rider_frozen(m,target)){continue;}
                         p.codemod_add_impulse(target, impulse);
                     }
                 }
@@ -3520,13 +3563,7 @@ fn drive_phase2b_play(
                 Phase2bCommand::SetRagdoll {
                     target, enabled, ..
                 } => {
-                    if let (Some(p), Some(s), Some(rt)) = (
-                        phys.as_deref(),
-                        sim.as_deref(),
-                        script.as_deref_mut().and_then(|st| st.rt.as_mut()),
-                    ) {
-                        let _ = p.codemod_set_ragdoll(s, &mut rt.game, FormId(target), enabled);
-                    }
+                    ragdolls.insert(target, enabled);
                 }
                 Phase2bCommand::GrabRef {
                     owner,
@@ -3706,6 +3743,34 @@ fn drive_phase2b_play(
                     }
                 }
             },
+        }
+    }
+
+    // Read controller velocity only after both velocity and impulse writes, in either
+    // order relative to set_ragdoll. The ragdoll consumes the resulting shove once.
+    if let (Some(p), Some(s), Some(rt)) = (
+        phys.as_deref(), sim.as_deref(), script.as_deref_mut().and_then(|st| st.rt.as_mut()),
+    ) {
+        for (actor, enabled) in ragdolls {
+            let changed = p.codemod_set_ragdoll(s, &mut rt.game, FormId(actor), enabled);
+            if enabled && changed == Ok(true) {
+                if let Some(t) = tables.as_deref_mut().filter(|t| t.on && t.host) {
+                    let velocity = p.codemod_get_velocity(actor).unwrap_or_default();
+                    let msg = crate::coop_vehicle_seats::Msg::Shove { actor, velocity };
+                    t.send(crate::coop_tables::game::EVERYONE, crate::coop_tables::game::VEHICLE_SEATS, msg.encode());
+                }
+            }
+        }
+    }
+    if let Some(tables) = tables.as_deref_mut() {
+        for (peer, motion) in remote {
+            let msg = crate::coop_vehicle_seats::Msg::Launch { peer, motion };
+            if let Some(v) = motion.shove() {
+                let actor = tables.actors.get(&peer).copied()
+                    .unwrap_or(crate::coop_downed::PUPPET_BASE + u32::from(peer));
+                tables.replica_shoves.insert(actor, (v, 2.0));
+            }
+            tables.send(crate::coop_tables::game::EVERYONE, crate::coop_tables::game::VEHICLE_SEATS, msg.encode());
         }
     }
 
@@ -4218,7 +4283,46 @@ mod tests {
     }
 
     #[test]
-    fn set_ragdoll_rejects_player_zero_and_unloaded_actor_refs() {
+    fn remote_actor_physics_routes_only_on_host_and_preserves_write_order() {
+        use fnv_codemod::modifiers::{InstanceGeneration, SessionEpoch, TierKind};
+        let owner = OwnerScope::new(SessionEpoch(1), "ride", InstanceGeneration(1), TierKind::Gameplay);
+        let mut tables = crate::coop_tables::Tables { on: true, host: true, ..default() };
+        let target = 0x1234;
+        tables.actors.insert(2, target);
+        let mut remote = BTreeMap::new();
+        let impulse = Phase2bCommand::AddImpulse { owner: owner.clone(), target, impulse: [1.0; 3] };
+        let velocity = Phase2bCommand::SetVelocity { owner: owner.clone(), target, velocity: [10.0; 3] };
+        let ragdoll = Phase2bCommand::SetRagdoll { owner, target, enabled: true };
+        for cmd in [&impulse, &ragdoll, &velocity, &impulse] {
+            assert!(route_remote_physics(cmd, None, Some(&tables), &mut remote));
+        }
+        assert_eq!(remote.len(), 1);
+        assert_eq!(remote[&2].shove(), Some([11.0; 3]));
+        tables.host = false;
+        assert!(!route_remote_physics(&velocity, None, Some(&tables), &mut remote));
+    }
+
+    #[test]
+    fn living_player_ragdoll_inherits_velocity_and_pending_impulse() {
+        let lo = fnv_esm::LoadOrder::new(&[]).unwrap();
+        let sim = SimState::new_with_mod_roots(
+            &lo, &fnv_esm::Schema::default(), &fnv_world::WorldIndex::default(), &[],
+        );
+        let mut phys = PhysState::default();
+        phys.player = Some(phys.world.add_character(0, fnv_phys::CharacterParams::default(), [0.0; 3]));
+        let mut script = crate::script::ScriptState::over_plugins(&[]);
+        let game = &mut script.rt.as_mut().unwrap().game;
+        let actor = FormId::PLAYER_REF;
+        assert!(phys.codemod_set_velocity(actor.0, [200.0, 0.0, 350.0]));
+        assert!(phys.codemod_add_impulse(actor.0, [0.0, -50.0, 20.0]));
+        assert_eq!(phys.codemod_set_ragdoll(&sim, game, actor, true), Ok(true));
+        assert_eq!(game.take_shove(actor), Some([200.0, -50.0, 370.0]));
+        assert_eq!(game.take_shove(actor), None);
+        assert_eq!(phys.codemod_set_ragdoll(&sim, game, actor, false), Ok(true));
+    }
+
+    #[test]
+    fn set_ragdoll_rejects_unloaded_player_zero_and_unloaded_actor_refs() {
         let lo = fnv_esm::LoadOrder::new(&[]).unwrap();
         let sim = SimState::new_with_mod_roots(
             &lo,
@@ -4230,10 +4334,10 @@ mod tests {
         let mut script = crate::script::ScriptState::over_plugins(&[]);
         let game = &mut script.rt.as_mut().unwrap().game;
 
-        // Player ref and zero FormID are rejected immediately.
+        // No player controller is loaded in this world.
         assert_eq!(
             phys.codemod_set_ragdoll(&sim, game, FormId::PLAYER_REF, true),
-            Err(RagdollError::PlayerUnsupported)
+            Err(RagdollError::InvalidOrUnloaded)
         );
         assert_eq!(
             phys.codemod_set_ragdoll(&sim, game, FormId(0), true),

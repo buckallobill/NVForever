@@ -16,8 +16,38 @@ const WORLD_XY: f32 = 1_000_000.0;
 const WORLD_Z: f32 = 100_000.0;
 const MAX_SPEED_KMH: f32 = 500.0;
 
+/// One host physics batch, applied by the player who owns the controller.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Launch {
+    pub velocity: Option<[f32; 3]>,
+    pub impulse: Option<[f32; 3]>,
+    pub ragdoll: Option<bool>,
+}
+
+impl Launch {
+    pub fn shove(self) -> Option<[f32; 3]> {
+        use fnv_phys::movement_mod::{MAX_CHAR_SPEED, clamp_vec3_length};
+        if self.ragdoll != Some(true) {
+            return None;
+        }
+        let v = clamp_vec3_length(self.velocity.unwrap_or_default(), MAX_CHAR_SPEED)?;
+        let dv = self.impulse.unwrap_or_default();
+        clamp_vec3_length(std::array::from_fn(|i| v[i] + dv[i]), MAX_CHAR_SPEED)
+    }
+
+    pub fn add(&mut self, impulse: [f32; 3]) {
+        use fnv_phys::movement_mod::{MAX_CHAR_SPEED, clamp_vec3_length};
+        let Some(delta) = clamp_vec3_length(impulse, MAX_CHAR_SPEED) else { return };
+        let prev = self.impulse.unwrap_or_default();
+        self.impulse = clamp_vec3_length(std::array::from_fn(|i| prev[i] + delta[i]), MAX_CHAR_SPEED);
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Msg {
+    Launch { peer: u8, motion: Launch },
+    /// Observer velocity for a host player or NPC. The normal pose stream owns recovery.
+    Shove { actor: u32, velocity: [f32; 3] },
     DoorIntent {vehicle_id:u32,door:u32},
     DoorPlaced {vehicle_id:u32,world:u32,pos:[f32;3],rot:[f32;4]},
     /// Guest -> Host: request to enter the nearest free seat of `vehicle_id` from `pos`.
@@ -57,6 +87,19 @@ impl Msg {
     pub fn encode(&self) -> Vec<u8> {
         let mut w = W::default();
         match *self {
+            Msg::Shove { actor, velocity } => {
+                w.u8(8).u32(actor);
+                for n in velocity { w.f32(n); }
+            }
+            Msg::Launch { peer, motion } => {
+                let flags = u8::from(motion.velocity.is_some())
+                    | (u8::from(motion.impulse.is_some()) << 1)
+                    | match motion.ragdoll { None => 0, Some(false) => 4, Some(true) => 8 };
+                w.u8(7).u8(peer).u8(flags);
+                for v in motion.velocity.into_iter().chain(motion.impulse) {
+                    for n in v { w.f32(n); }
+                }
+            }
             Msg::DoorIntent{vehicle_id,door}=>{w.u8(5).u32(vehicle_id).u32(door);}
             Msg::DoorPlaced{vehicle_id,world,pos,rot}=>{
                 w.u8(6).u32(vehicle_id).u32(world);
@@ -107,6 +150,29 @@ impl Msg {
         let mut r = R(blob);
         let tag = r.u8()?;
         let msg = match tag {
+            8 => {
+                let actor = r.u32()?;
+                let velocity = [r.f32()?, r.f32()?, r.f32()?];
+                if actor == 0 || !velocity.iter().all(|x| x.is_finite()) {
+                    return None;
+                }
+                Msg::Shove { actor, velocity }
+            }
+            7 => {
+                let peer = r.u8()?;
+                let flags = r.u8()?;
+                if peer == 0 || !(1..=11).contains(&flags) {
+                    return None;
+                }
+                let mut vector = || {
+                    let v = [r.f32()?, r.f32()?, r.f32()?];
+                    v.iter().all(|x| x.is_finite()).then_some(v)
+                };
+                let velocity = if flags & 1 != 0 { Some(vector()?) } else { None };
+                let impulse = if flags & 2 != 0 { Some(vector()?) } else { None };
+                let ragdoll = (flags & 12 != 0).then_some(flags & 8 != 0);
+                Msg::Launch { peer, motion: Launch { velocity, impulse, ragdoll } }
+            }
             5=>{
                 let vehicle_id=r.u32()?;let door=r.u32()?;
                 if vehicle_id==0||door==0{return None}
@@ -188,6 +254,12 @@ mod tests {
     #[test]
     fn round_trip_vehicle_seat_messages() {
         let msgs = [
+            Msg::Shove { actor: 42, velocity: [-50.0, 20.0, 100.0] },
+            Msg::Launch { peer: 2, motion: Launch {
+                velocity: Some([-200.0, 100.0, 450.0]),
+                impulse: Some([50.0, 0.0, 40.0]),
+                ragdoll: Some(true),
+            } },
             Msg::Enter {
                 vehicle_id: 0x1234_5678,
                 pos: [100.0, -250.5, 42.0],
@@ -217,6 +289,11 @@ mod tests {
 
     #[test]
     fn rejects_invalid_vehicle_seat_messages() {
+        assert_eq!(Msg::decode(&[7, 1, 12]), None);
+        assert_eq!(Msg::decode(&[7, 1, 1]), None);
+        assert_eq!(Msg::decode(&Msg::Launch {
+            peer: 1, motion: Launch { velocity: Some([f32::NAN; 3]), ..Default::default() },
+        }.encode()), None);
         assert!(Msg::decode(&[]).is_none());
         assert!(Msg::decode(&Msg::Leave { vehicle_id: 0 }.encode()).is_none());
         assert!(Msg::decode(&Msg::Enter {

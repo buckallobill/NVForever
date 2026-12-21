@@ -437,6 +437,10 @@ pub struct VehiclePassengersState {
     seats: BTreeMap<(u32, usize), VehicleOccupant>,
     /// Active companion state machines keyed by companion FormID (solo & host only).
     companions: BTreeMap<u32, TrackedCompanion>,
+    /// Keep ejected followers on foot until their driver leaves.
+    ejected: BTreeMap<u32, u32>,
+    /// Reliable launch actions may arrive before the seat snapshot.
+    pending_launches: Vec<(nvf_play::coop_vehicle_seats::Launch, f32)>,
     /// Current drawn car seat for the late third-person player correction.
     pub(crate) player_car_seat: Option<(Vec3, Quat)>,
     /// Previous local guest seat assignment `(vehicle_id, seat_index)` to detect dismount.
@@ -462,6 +466,7 @@ impl VehiclePassengersState {
         self.local_peer_id = local_peer_id;
         if !connected {
             self.peer_refs.clear();
+            self.pending_launches.clear();
             if was_guest {
                 self.seats.clear();
                 self.guest_local_seat = None;
@@ -1026,9 +1031,62 @@ pub fn drive_passengers(
 
     // 1. Handle co-op network messages (`game::VEHICLE_SEATS`).
     if is_host {
+        // A guest may have boarded before the host created its actor. Replace
+        // the temporary puppet ID so damage and seat lookup use the same ref.
+        if let Some(ride) = world_p.ride.as_deref_mut() {
+            for v in &vehicles {
+                let LiveVehicleRef::Bike(root) = v.kind else { continue };
+                let Some(VehicleOccupant::Player(peer)) = state.seats.get(&(v.vehicle_id, 1)) else { continue };
+                if let Some(&actor) = state.peer_refs.get(peer) {
+                    if ride.pillion(root) == Some(nvf_play::coop_downed::PUPPET_BASE + u32::from(*peer)) {
+                        ride.set_pillion(root, Some(actor));
+                    }
+                }
+            }
+        }
         handle_host_coop_messages(&mut state, &mut world_p, &mut actor_p, &mut vehicles, dt);
     } else if is_guest {
         handle_guest_coop_sync(&mut state, &mut world_p, &mut q.transforms, &mut vehicles, dt);
+        state.pending_launches.retain_mut(|(_, ttl)| {
+            *ttl -= dt;
+            *ttl > 0.0
+        });
+        if state.guest_local_seat.is_none() {
+            if let Some(phys) = world_p.phys.as_deref_mut().filter(|p| p.player.is_some()) {
+                for (motion, _) in state.pending_launches.drain(..) {
+                    if let Some(v) = motion.velocity {
+                        phys.codemod_set_velocity(PLAYER_REF, v);
+                    }
+                    if let Some(v) = motion.impulse {
+                        phys.codemod_add_impulse(PLAYER_REF, v);
+                    }
+                    if let (Some(enabled), Some(sim), Some(rt)) = (
+                        motion.ragdoll, actor_p.sim.as_deref(),
+                        actor_p.script.as_deref_mut().and_then(|s| s.rt.as_mut()),
+                    ) {
+                        let _ = phys.codemod_set_ragdoll(sim, &mut rt.game, FormId::PLAYER_REF, enabled);
+                    }
+                }
+            }
+        }
+    }
+
+    // Reliable actions and pose snapshots can arrive in either order. Consume
+    // exactly once, including when the replica has already started falling.
+    if let Some(tables) = world_p.tables.as_deref_mut() {
+        let rt = actor_p.script.as_deref_mut().and_then(|s| s.rt.as_mut());
+        let mut game = rt.map(|rt| &mut rt.game);
+        tables.replica_shoves.retain(|&actor, (velocity, ttl)| {
+            *ttl -= dt;
+            if let Some(k) = game.as_deref_mut()
+                .and_then(|g| g.extra.get_mut(&FormId(actor)))
+                .and_then(|e| e.knocked_out.as_mut()).filter(|k| k.lying())
+            {
+                k.shove = Some(*velocity);
+                return false;
+            }
+            state.coop_connected && *ttl > 0.0
+        });
     }
 
     // Re-collect if guest applied remote vehicle poses or mounts mutated seat occupancy.
@@ -1038,6 +1096,7 @@ pub fn drive_passengers(
 
     // 2. Solo & host: track player driver seats and run companion boarding + follow-on-foot.
     if !is_guest {
+        release_mesh_passengers(&mut state, &mut world_p, &mut actor_p, &mut vehicles);
         sync_local_player_seat_logs(&mut state, &vehicles);
         drive_companions(&mut state, &mut world_p, &mut actor_p, &q, &vehicles, dt);
         vehicles = collect_live_vehicles(&world_p, &q.transforms, &q.parents);
@@ -1299,7 +1358,7 @@ fn handle_host_coop_messages(
                     }
                 }
             }
-            SeatWireMsg::VehiclePose { .. } | SeatWireMsg::DoorPlaced {..} => {}
+            SeatWireMsg::VehiclePose { .. } | SeatWireMsg::DoorPlaced {..} | SeatWireMsg::Launch { .. } | SeatWireMsg::Shove { .. } => {}
         }
     }
 
@@ -1358,7 +1417,26 @@ fn handle_guest_coop_sync(
         if from != 0 {
             continue;
         }
-        if let Some(SeatWireMsg::DoorPlaced{vehicle_id,world,pos,rot})=SeatWireMsg::decode(&blob) {
+        let Some(message) = SeatWireMsg::decode(&blob) else { continue };
+        if let SeatWireMsg::Launch { peer, motion } = message {
+            if peer == state.local_peer_id {
+                if state.pending_launches.len() < 32 {
+                    state.pending_launches.push((motion, 2.0));
+                }
+            } else if let (Some(v), Some(t)) = (motion.shove(), world_p.tables.as_deref_mut()) {
+                let actor = nvf_play::coop_downed::PUPPET_BASE + u32::from(peer);
+                t.replica_shoves.insert(actor, (v, 2.0));
+            }
+            continue;
+        }
+        if let SeatWireMsg::Shove { actor, velocity } = message {
+            if let Some(t) = world_p.tables.as_deref_mut() {
+                let id = if actor == PLAYER_REF { nvf_play::coop_downed::PUPPET_BASE } else { actor };
+                t.replica_shoves.insert(id, (velocity, 2.0));
+            }
+            continue;
+        }
+        if let SeatWireMsg::DoorPlaced { vehicle_id, world, pos, rot } = message {
             if let Some(v)=vehicles.iter().find(|v|v.vehicle_id==vehicle_id) {
                 if let (LiveVehicleRef::Car(tok),Some(bridge))=(v.kind,world_p.bridge2d.as_deref()) {
                     state.replicas.remove(&vehicle_id);
@@ -1367,13 +1445,12 @@ fn handle_guest_coop_sync(
             }
             continue;
         }
-        let Some(SeatWireMsg::VehiclePose {
+        let SeatWireMsg::VehiclePose {
             vehicle_id,
             pos,
             rot,
             speed_kmh,
-        }) = SeatWireMsg::decode(&blob)
-        else {
+        } = message else {
             continue;
         };
         state
@@ -1624,40 +1701,25 @@ fn handle_guest_coop_sync(
         }
     } else if let Some((prev_vid, prev_sidx)) = state.guest_local_seat {
         info!("vehicle seat: Player {} left", my_peer + 1);
+        // Clear the local pose even if the ride streamed out before its empty seat arrived.
+        if let Some(ride) = world_p.ride.as_deref_mut() {
+            ride.set_local_pillion(None, None);
+        }
+        if let Some(ps) = world_p.player_seat.as_deref_mut() {
+            ps.hold = None;
+            ps.seated = false;
+        }
         if let Some(v) = vehicles.iter().find(|v| v.vehicle_id == prev_vid) {
             let exit = v
                 .seats
                 .get(prev_sidx)
                 .map(|s| s.exit_offset)
                 .unwrap_or([95.0, 0.0, 24.0]);
-            match v.kind {
-                LiveVehicleRef::Car(_) => {
-                    if let (Some(phys), Some(player)) =
-                        (world_p.phys.as_deref_mut(), world_p.player.as_deref_mut())
-                    {
-                        let spot = find_safe_dismount_spot(phys, v.pos_game, v.rot_game, exit);
-                        place_dismounted_player(phys, player, spot);
-                    }
-                    if let Some(ps) = world_p.player_seat.as_deref_mut() {
-                        ps.hold = None;
-                        ps.seated = false;
-                    }
-                }
-                LiveVehicleRef::Bike(_) => {
-                    if let Some(ride) = world_p.ride.as_deref_mut() {
-                        ride.set_local_pillion(None, None);
-                    }
-                    if let Some(ps) = world_p.player_seat.as_deref_mut() {
-                        ps.hold = None;
-                        ps.seated = false;
-                    }
-                    if let (Some(phys), Some(player)) =
-                        (world_p.phys.as_deref_mut(), world_p.player.as_deref_mut())
-                    {
-                        let spot = find_safe_dismount_spot(phys, v.pos_game, v.rot_game, exit);
-                        place_dismounted_player(phys, player, spot);
-                    }
-                }
+            if let (Some(phys), Some(player)) =
+                (world_p.phys.as_deref_mut(), world_p.player.as_deref_mut())
+            {
+                let spot = find_safe_dismount_spot(phys, v.pos_game, v.rot_game, exit);
+                place_dismounted_player(phys, player, spot);
             }
         }
     }
@@ -1738,6 +1800,9 @@ fn drive_companions(
             desired_followers.entry(follower_id).or_insert(v.vehicle_id);
         }
     }
+
+    state.ejected.retain(|cid, vid| desired_followers.get(cid) == Some(&*vid));
+    desired_followers.retain(|cid, _| !state.ejected.contains_key(cid));
 
     // Release companions whose driver exited, who stopped following, or whose vehicle disappeared.
     let to_release: Vec<u32> = state
@@ -2148,6 +2213,50 @@ fn drive_companions(
                 }
             }
         }
+    }
+}
+
+fn release_mesh_passengers(
+    state: &mut VehiclePassengersState,
+    world: &mut PassengerWorldParams,
+    actors: &mut PassengerActorParams,
+    vehicles: &mut [LiveVehicleInfo],
+) {
+    let (Some(bridge), Some(ride)) = (world.bridge2d.as_deref(), world.ride.as_deref_mut()) else { return };
+    for v in vehicles {
+        let LiveVehicleRef::Bike(root) = v.kind else { continue };
+        let (Some(actor), Some(generation), Ok(token)) = (
+            ride.pillion(root), ride.passenger_generation(root), world.handle_tokens.get(root),
+        ) else { continue };
+        if !bridge.mesh_exit_requested(actor, token.0, generation) {
+            continue;
+        }
+        let Some(seat) = v.seats.get_mut(1) else { continue };
+        let key = (v.vehicle_id, seat.index);
+        if !matches!(state.seats.get(&key), Some(VehicleOccupant::Player(_))) {
+            // Seated NPCs have no character controller. Restore it before publishing
+            // the unmount so next tick's physics writes have a live target.
+            let Some(phys) = world.phys.as_deref_mut() else { continue };
+            let spot = find_safe_dismount_spot(phys, v.pos_game, v.rot_game, seat.exit_offset);
+            if !phys.npcs.contains_key(&actor) && !phys.add_npc_in_air(actor, spot) {
+                continue;
+            }
+            state.companions.remove(&actor);
+            state.ejected.insert(actor, v.vehicle_id);
+            if let Some(res) = actors.residents.as_deref_mut() {
+                res.release_pose(actor);
+                res.put_walker(FormId(actor), spot, v.heading);
+            }
+            if let Some(sim) = actors.sim.as_deref_mut() {
+                if let Ok(r) = sim.world.get(FormId(actor)) {
+                    r.pos = spot;
+                }
+            }
+        }
+        ride.set_pillion(root, None);
+        seat.occupant = None;
+        state.seats.remove(&key);
+        bridge.confirm_mesh_exit(actor, generation);
     }
 }
 

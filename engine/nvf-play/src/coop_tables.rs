@@ -96,6 +96,8 @@ pub struct Tables {
     pub names: HashMap<u8, String>,
     /// The host: each guest's actor in this world (the reference), when it has one.
     pub actors: HashMap<u8, u32>,
+    /// One-shot velocities awaiting a replicated lying pose (actor -> velocity, seconds left).
+    pub replica_shoves: HashMap<u32, ([f32; 3], f32)>,
     /// The host: each guest's place by the pose the host heard (space, feet).
     pub spots: HashMap<u8, (u32, [f32; 3])>,
     /// Negotiated text chat (`nvf_coop::net::CHAT_FEATURE`) is active with our peer link

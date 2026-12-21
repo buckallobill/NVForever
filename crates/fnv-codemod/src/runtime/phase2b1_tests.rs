@@ -144,6 +144,9 @@ fn run_parity_guest(guest: Guest) -> (Vec<Phase2b1Command>, FoldedDamageDecision
         is_critical: false,
         is_headshot: false,
         hit_pos: Some([10.0, 20.0, 30.0]),
+        blast_center: None,
+        source_pos: None,
+        victim_pos: None,
     };
     let head_event = PreDamageEvent {
         is_headshot: true,
@@ -165,6 +168,21 @@ fn run_parity_guest(guest: Guest) -> (Vec<Phase2b1Command>, FoldedDamageDecision
     assert_eq!(h.with_scope(|s| s.handles().len()), 0);
 
     (commands, body_decision, head_decision)
+}
+
+#[test]
+fn pre_damage_keeps_blast_center_separate_from_contact_positions() {
+    let event = PreDamageEvent {
+        attacker: Some(10), target: 20, base_damage: 50.0, weapon: None,
+        damage_kind: DamageKind::Explosion, is_critical: false, is_headshot: false,
+        hit_pos: None, blast_center: Some([1.0, 2.0, 3.0]),
+        source_pos: Some([4.0, 5.0, 6.0]), victim_pos: Some([7.0, 8.0, 9.0]),
+    };
+    let wit = super::v02::to_wit_pre_damage_event(&event);
+    assert!(wit.hit_pos.is_none());
+    assert_eq!(wit.blast_center.map(super::v02::from_wit_vec3), event.blast_center);
+    assert_eq!(wit.source_pos.map(super::v02::from_wit_vec3), event.source_pos);
+    assert_eq!(wit.victim_pos.map(super::v02::from_wit_vec3), event.victim_pos);
 }
 
 #[test]

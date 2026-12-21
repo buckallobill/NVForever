@@ -9,6 +9,7 @@ use bevy::prelude::*;
 use fnv_codemod::phase2d::{ObjectStreamed, ObjectTarget, ParkedObject};
 use fnv_save::{SavedObject, SavedObjectSpace};
 mod persistence;
+mod mesh_mounts;
 pub(crate) mod doors;
 mod objects;
 use objects::Adapter;
@@ -332,6 +333,7 @@ struct PendingDismount {
 
 #[derive(Default)]
 struct Phase2dState {
+    mesh: mesh_mounts::Seats,
     doors: doors::State,
     ride_power: BTreeMap<String, f32>,
     remote_ride_power: BTreeMap<String, f32>,
@@ -526,6 +528,14 @@ impl Phase2dState {
         v.damage.add_dent(dent, &limits)
     }
 
+    fn can_exit_mesh(&self, owner: &OwnerScope, token: HandleToken, actor: u32, generation: u32) -> bool {
+        !self.coop_guest_mode && !self.doors.frozen(token) && !self.doors.rider_frozen(actor)
+            && !self.mesh.pending.contains(&(actor, generation))
+            && self.mesh.live.get(&actor).is_some_and(|(scope, m)| {
+                scope == owner && m.token == token && m.generation == generation
+            })
+    }
+
     fn apply_command(&mut self, owner: OwnerScope, cmd: Phase2dCommand) {
         if self.doors.blocks(&cmd) { return; }
         match cmd {
@@ -539,6 +549,11 @@ impl Phase2dState {
                 } else {
                     self.transient_owners.insert(token, (owner, who));
                     if let Some(alias) = reference { self.pending_ref_owners.insert(token, alias); }
+                }
+            }
+            Phase2dCommand::ForceMeshExit { token, actor, generation } => {
+                if self.can_exit_mesh(&owner, token, actor, generation) {
+                    self.mesh.pending.insert((actor, generation));
                 }
             }
             Phase2dCommand::SetRidePowerLimit { asset, limit } => {
@@ -832,6 +847,7 @@ impl Phase2dState {
                     self.transient_owners.remove(&tok);
                     self.pending_ref_owners.remove(&tok);
                     self.doors.remove(tok);
+                    self.mesh.release(tok);
                     if self.bindings.remove(&tok).is_some() {
                         self.object_events.retain(|(_, event)| event.token != tok);
                         continue;
@@ -849,6 +865,7 @@ impl Phase2dState {
                 }
             }
             ScopeEvent::OwnerRetired { owner, reason, .. } => {
+                self.mesh.retire(&owner);
                 Arc::make_mut(&mut self.body_props).retain(|_, body| body.owner != owner);
                 self.transient_owners.retain(|_, (scope, _)| scope != &owner);
                 self.doors.retire(&owner);
@@ -1156,6 +1173,7 @@ impl Phase2dBridge {
         let mut st = self.lock();
         if st.coop_guest_mode != guest {
             st.coop_guest_mode = guest;
+            st.mesh = default();
             st.doors.worlds.clear();
             if !guest {
                 st.remote_ride_power.clear();
@@ -1703,6 +1721,7 @@ impl Phase2dBridge {
         }
         st.defs.clear();
         st.def_owners.clear();
+        st.mesh = default();
         st.pending_mount.clear();
         st.pending_dismount.clear();
         st.pending_trunk_open.clear();
@@ -1901,6 +1920,20 @@ impl Phase2dHost for Phase2dBridge {
     fn can_limit_ride(&self, key: &str) -> bool {
         let st = self.lock();
         st.ride_power.len() < 64 || st.ride_power.contains_key(key)
+    }
+
+    fn actor_ride(&self, owner: &OwnerScope, actor: u32) -> Option<fnv_codemod::phase2d::MeshMount> {
+        let st = self.lock();
+        let (scope, mount) = st.mesh.live.get(&actor)?;
+        (scope == owner && !st.coop_guest_mode).then(|| mount.clone())
+    }
+
+    fn take_mount_events(&self, owner: &OwnerScope) -> Vec<fnv_codemod::phase2d::MountEvent> {
+        self.lock().mesh.events.remove(owner).unwrap_or_default().into_iter().collect()
+    }
+
+    fn can_force_dismount(&self, owner: &OwnerScope, token: HandleToken, actor: u32, generation: u32) -> bool {
+        self.lock().can_exit_mesh(owner, token, actor, generation)
     }
 
     fn get_ride_state(&self) -> Option<fnv_codemod::phase2d::RideStateSnapshot> {

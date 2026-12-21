@@ -138,6 +138,7 @@ fn normalize_commands(actions: &[Phase2dAction]) -> Vec<String> {
                     format!("model:{vehicle_key}:{:?}:{:?}", transform.scale, transform.forward)
                 }
                 Phase2dCommand::SetOwner { kind, id, .. } => format!("owner:{kind}:{id}"),
+                Phase2dCommand::ForceMeshExit { actor, generation, .. } => format!("mesh-exit:{actor}:{generation}"),
                 Phase2dCommand::SetRidePowerLimit { asset, limit } => format!("ride-power:{asset}:{limit}"),
                 Phase2dCommand::SetPowerLimit { limit, .. } => format!("power:{limit}"),
                 Phase2dCommand::BindObject { persist_id, .. } => format!("bind:{persist_id}"),

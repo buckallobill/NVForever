@@ -1353,7 +1353,7 @@ impl PhysState {
         self.codemod_character(ref_id).map(Character::ground_info)
     }
 
-    /// Safely toggle live actor ragdoll state, requiring a loaded actor body in `self.npcs`.
+    /// Safely toggle live actor ragdoll state, requiring a loaded player or NPC body.
     pub fn codemod_set_ragdoll(
         &self,
         sim: &SimState,

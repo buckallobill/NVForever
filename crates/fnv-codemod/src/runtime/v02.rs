@@ -2579,6 +2579,9 @@ pub(super) fn to_wit_pre_damage_event(
         is_critical: event.is_critical,
         is_headshot: event.is_headshot,
         hit_pos: event.hit_pos.map(to_wit_vec3),
+        blast_center: event.blast_center.map(to_wit_vec3),
+        source_pos: event.source_pos.map(to_wit_vec3),
+        victim_pos: event.victim_pos.map(to_wit_vec3),
     }
 }
 
@@ -4345,7 +4348,59 @@ fn prop_transform(
 
 mod persistence;
 
+fn wit_mesh_mount(m: crate::phase2d::MeshMount) -> vehicles::MeshMount {
+    vehicles::MeshMount {
+        actor: m.actor,
+        handle: modifier_types::OwnedHandle {
+            token: m.token.get(),
+            kind: owned_handles::HandleKind::MeshInstance.into(),
+        },
+        persist_key: m.persist_key,
+        generation: m.generation,
+    }
+}
+
 impl vehicles::Host for Data {
+    fn get_actor_ride(&mut self, actor: u32) -> Result<Option<vehicles::MeshMount>, types::Error> {
+        self.v02_stage("vehicles", "vehicles.control", false)?;
+        let owner = self.scope.owner.clone();
+        Ok(self.scope.state().phase2d()
+            .and_then(|host| host.actor_ride(&owner, actor))
+            .map(wit_mesh_mount))
+    }
+
+    fn take_mount_events(&mut self) -> Result<Vec<vehicles::MountEvent>, types::Error> {
+        self.v02_stage("vehicles", "vehicles.control", false)?;
+        let owner = self.scope.owner.clone();
+        let events = self.scope.state().phase2d()
+            .map(|host| host.take_mount_events(&owner)).unwrap_or_default();
+        Ok(events.into_iter().map(|e| vehicles::MountEvent {
+            mount: wit_mesh_mount(e.mount),
+            mounted: e.mounted,
+            forced: e.forced,
+        }).collect())
+    }
+
+    fn force_dismount(
+        &mut self,
+        handle: modifier_types::OwnedHandle,
+        actor: u32,
+        generation: u32,
+    ) -> Result<(), types::Error> {
+        self.v02_stage("vehicles", "vehicles.control", true)?;
+        let token = self.check_handle_with_subkind(handle, owned_handles::HandleKind::MeshInstance, 0)?;
+        let owner = self.scope.owner.clone();
+        let mut state = self.scope.state();
+        if state.phase2d().is_some_and(|host| host.can_force_dismount(&owner, token, actor, generation)) {
+            state.record_phase2d_command(&owner, crate::phase2d::Phase2dCommand::ForceMeshExit {
+                token, actor, generation,
+            });
+            Ok(())
+        } else {
+            Err(invalid_arg("mesh mount unavailable, stale or already exiting".to_string()))
+        }
+    }
+
     fn set_power_limit(&mut self, handle: modifier_types::OwnedHandle, limit: f32) -> Result<(), types::Error> {
         self.v02_stage("vehicles", "vehicles.control", false)?;
         let token = self.check_handle(handle, owned_handles::HandleKind::Vehicle)?;

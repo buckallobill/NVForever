@@ -2119,6 +2119,16 @@ pub fn invoke_pre_damage(lua: &Lua, event: PreDamageEvent) -> std::result::Resul
         .map_err(|e| e.to_string())?;
     ev.set("is_headshot", event.is_headshot)
         .map_err(|e| e.to_string())?;
+    for (name, pos) in [
+        ("blast_center", event.blast_center),
+        ("source_pos", event.source_pos),
+        ("victim_pos", event.victim_pos),
+    ] {
+        if let Some(p) = pos {
+            ev.set(name, vec3_table(lua, p).map_err(|e| e.to_string())?)
+                .map_err(|e| e.to_string())?;
+        }
+    }
     if let Some(p) = event.hit_pos {
         ev.set("hit_pos", vec3_table(lua, p).map_err(|e| e.to_string())?)
             .map_err(|e| e.to_string())?;
@@ -3186,6 +3196,15 @@ fn prop_transform(t: Table) -> Result<vehicles::PropTransform> {
     })
 }
 
+fn mesh_mount_table(lua: &Lua, m: vehicles::MeshMount) -> Result<Table> {
+    let t = lua.create_table()?;
+    t.set("actor", m.actor)?;
+    t.set("handle", lua.create_userdata(Handle(m.handle))?)?;
+    t.set("persist_key", m.persist_key)?;
+    t.set("generation", m.generation)?;
+    Ok(t)
+}
+
 fn install_vehicles(lua: &Lua) -> Result<()> {
     let lib = lua.create_table()?;
     lib.set(
@@ -3706,6 +3725,34 @@ fn install_vehicles(lua: &Lua) -> Result<()> {
         })?,
     )?;
     let ride = lua.create_table()?;
+    ride.set("get_actor_ride", lua.create_function(|lua, actor: u32| {
+        match vehicles::get_actor_ride(actor) {
+            Ok(Some(m)) => Ok(MultiValue::from_iter([Value::Table(mesh_mount_table(lua, m)?)])),
+            Ok(None) => Ok(MultiValue::from_iter([Value::Nil])),
+            Err(e) => multi_err(lua, e),
+        }
+    })?)?;
+    ride.set("take_mount_events", lua.create_function(|lua, ()| {
+        match vehicles::take_mount_events() {
+            Ok(events) => {
+                let list = lua.create_table()?;
+                for (i, event) in events.into_iter().enumerate() {
+                    let t = mesh_mount_table(lua, event.mount)?;
+                    t.set("mounted", event.mounted)?;
+                    t.set("forced", event.forced)?;
+                    list.set(i + 1, t)?;
+                }
+                Ok(MultiValue::from_iter([Value::Table(list)]))
+            }
+            Err(e) => multi_err(lua, e),
+        }
+    })?)?;
+    ride.set("force_dismount", lua.create_function(|lua, (v, actor, generation): (Value, u32, u32)| {
+        match vehicles::force_dismount(handle(&v)?, actor, generation) {
+            Ok(()) => multi_ok_unit(),
+            Err(e) => multi_err(lua, e),
+        }
+    })?)?;
     ride.set("get_ride_state", lib.get::<Value>("get_ride_state")?)?;
     ride.set("set_power_limit", lua.create_function(|lua, (limit, asset): (f32, Option<String>)| {
         match vehicles::set_ride_power_limit(limit, asset.as_deref()) {

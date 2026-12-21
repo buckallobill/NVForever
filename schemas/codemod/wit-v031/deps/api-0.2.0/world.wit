@@ -705,6 +705,9 @@ interface combat-pipeline {
         is-critical: bool,
         is-headshot: bool,
         hit-pos: option<vec3>,
+        blast-center: option<vec3>,
+        source-pos: option<vec3>,
+        victim-pos: option<vec3>,
     }
 
     record damage-decision {
@@ -1285,6 +1288,22 @@ interface vehicles {
     /// bytes) in place of the seat or trunk verb. The mod still handles what E does.
     variant use-prompt { default, none, label(string) }
     set-use-prompt: func(handle: owned-handle, prompt: use-prompt) -> result<_, error>;
+    /// Host-side, scoped to the mod that owns the mesh. Generation changes on remount.
+    record mesh-mount {
+        actor: ref-id,
+        handle: owned-handle,
+        persist-key: option<string>,
+        generation: u32,
+    }
+    record mount-event {
+        mount: mesh-mount,
+        mounted: bool,
+        forced: bool,
+    }
+    get-actor-ride: func(actor: ref-id) -> result<option<mesh-mount>, error>;
+    take-mount-events: func() -> result<list<mount-event>, error>;
+    /// Acceptance only. Wait for forced unmount with the same generation before applying physics.
+    force-dismount: func(handle: owned-handle, actor: ref-id, generation: u32) -> result<_, error>;
     /// Local mod bike only. Absent when dismounted.
     record ride-state {
         speed-kmh: f32,
