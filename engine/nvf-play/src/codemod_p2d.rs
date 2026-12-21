@@ -609,6 +609,7 @@ impl Phase2dState {
                         bobble_asset: restored_bobble.then(|| "assets/meshes/bobble_ranger.glb".to_owned()),
                         bobble_marker: restored_bobble.then(|| "dash_bobble".to_owned()),
                         use_prompt: VehicleUsePrompt::Default,
+                        dent_limits: DentLimits::DEFAULT,
                         paint: restored_paint,
                         damage: restored_damage,
                         coop_net: None,
