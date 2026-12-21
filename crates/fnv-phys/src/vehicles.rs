@@ -199,6 +199,8 @@ impl WheelSurface {
 pub struct WheelTelemetry {
     pub surface: WheelSurface,
     pub grounded: bool,
+    /// Combined skid severity (0..=1) from lateral angle, spin/lock and excess
+    /// tire force demand. Even an undriven wheel can reach 1 in a sideways slide.
     pub slip: f32,
     pub travel: f32,
     pub contact_pos: [f32; 3],
@@ -3396,6 +3398,57 @@ mod tests {
             position,
             rotation: [0.0, 0.0, 0.0, 1.0],
         }
+    }
+
+    #[test]
+    fn fusion_flea_launches_straight_on_flat_road_without_saturating_slip() {
+        // Moto Fusion Flea, ground origin, 70 units/m. The narrow rear pair alone drives.
+        let mut spec = highwayman_spec([0.0, 0.0, 10.0]);
+        spec.mass = 360.0;
+        spec.half_extents = [0.65 * 70.0, 1.19 * 70.0, 0.32 * 70.0];
+        spec.com_offset = [0.0, -0.06 * 70.0, 0.35 * 70.0];
+        for wheel in &mut spec.wheels {
+            let (track_half, y, stiffness, damping) = if wheel.steerable {
+                (0.56431, 0.64878, 8800.0, 940.0)
+            } else {
+                (0.26810, -0.92613, 7200.0, 800.0)
+            };
+            wheel.radius = 0.19906 * 70.0;
+            wheel.travel = 0.21 * 70.0;
+            wheel.mount = [
+                wheel.mount[0].signum() * track_half * 70.0,
+                y * 70.0,
+                wheel.radius + wheel.travel - 0.11 * 70.0,
+            ];
+            wheel.stiffness = stiffness;
+            wheel.damping = damping;
+        }
+        spec.tuning.engine_force = 2150.0;
+        spec.tuning.brake_force = 5700.0;
+        spec.tuning.max_speed_units = 22.0 * 70.0;
+        spec.tuning.anti_roll = 2250.0;
+
+        let mut w = test_track(5000.0, Some(0));
+        let vid = VEHICLE_PHYS_ID_BASE + 78;
+        w.add_vehicle(vid, spec).unwrap();
+        assert!(w.set_vehicle_occupants(vid, [0x14]));
+        for _ in 0..120 {
+            w.step();
+        }
+        assert!(speed_mps(&w.vehicle_state(vid).unwrap()) < 0.1);
+        assert!(w.set_vehicle_controls(vid, VehicleControls { throttle: 1.0, ..Default::default() }));
+        for tick in 1..=36 {
+            w.step();
+            let state = w.vehicle_state(vid).unwrap();
+            assert_eq!(state.wheels.len(), 4);
+            for (i, wheel) in state.wheels.iter().enumerate() {
+                assert!(wheel.grounded && wheel.surface == WheelSurface::Road);
+                let limit = if i < 2 { 0.1 } else { 0.5 };
+                assert!((0.0..limit).contains(&wheel.slip), "tick {tick}, wheel {i}: {wheel:?}");
+            }
+        }
+        // Require actual forward progress even if the reported slip stays low.
+        assert!(w.vehicle_state(vid).unwrap().linear_vel[1] / 70.0 > 2.0);
     }
 
     #[test]
