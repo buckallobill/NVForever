@@ -1248,6 +1248,12 @@ interface vehicles {
     mount-actor: func(handle: owned-handle, seat-index: u32, actor: ref-id) -> result<_, error>;
     dismount-actor: func(handle: owned-handle, actor: ref-id) -> result<_, error>;
     open-vehicle-trunk: func(handle: owned-handle) -> result<_, error>;
+    /// What the [E] prompt offers on one of the mod's vehicles. `default` names the nearest
+    /// free seat or the trunk ("Drive", "Open Trunk"); `none` shows no prompt at all (a loose
+    /// part, a prop the mod only needs a seat to define); `label` shows that text (1..=64
+    /// bytes) in place of the seat or trunk verb. The mod still handles what E does.
+    variant use-prompt { default, none, label(string) }
+    set-use-prompt: func(handle: owned-handle, prompt: use-prompt) -> result<_, error>;
     /// Local mod bike only. Absent when dismounted.
     record ride-state {
         speed-kmh: f32,

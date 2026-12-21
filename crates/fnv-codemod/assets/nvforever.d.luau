@@ -721,6 +721,7 @@ declare vehicles: {
     set_part_transform: (handle: OwnedHandle, part_name: string, local_pos: Vec3?, local_rot: { x: number, y: number, z: number, w: number }?, local_scale: Vec3?) -> (boolean?, HostError?),
     mount_actor: (handle: OwnedHandle, seat_index: number, actor: FormId) -> (boolean?, HostError?),
     dismount_actor: (handle: OwnedHandle, actor: FormId) -> (boolean?, HostError?),
+    set_use_prompt: (handle: OwnedHandle, prompt: "default" | "none" | { label: string }) -> (boolean?, HostError?),
     open_vehicle_trunk: (handle: OwnedHandle) -> (boolean?, HostError?),
     repair_vehicle: (handle: OwnedHandle) -> (boolean?, HostError?),
     get_ride_state: () -> ({ mounted: boolean, speed_kmh: number, throttle: number, brake: number, airborne: boolean, asset: string }?, HostError?),

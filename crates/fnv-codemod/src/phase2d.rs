@@ -268,6 +268,11 @@ pub enum Phase2dCommand {
         token: HandleToken,
         actor: u32,
     },
+    /// What the `[E]` prompt offers on this vehicle (validated by [`validate_use_prompt`]).
+    SetUsePrompt {
+        token: HandleToken,
+        prompt: VehicleUsePrompt,
+    },
     OpenVehicleTrunk {
         token: HandleToken,
     },
@@ -312,6 +317,33 @@ pub struct RideStateSnapshot {
     pub brake: f32,
     pub airborne: bool,
     pub asset: String,
+}
+
+/// What the `[E]` prompt offers on a mod's vehicle (`vehicles.set-use-prompt`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum VehicleUsePrompt {
+    /// The nearest free seat or the trunk, named by the engine ("Drive", "Open Trunk").
+    #[default]
+    Default,
+    /// No prompt at all.
+    None,
+    /// This text in place of the seat or trunk verb.
+    Label(String),
+}
+
+/// Longest `label` a mod may give its vehicle's prompt.
+pub const MAX_USE_PROMPT_LABEL_BYTES: usize = 64;
+
+pub fn validate_use_prompt(prompt: &VehicleUsePrompt) -> Result<(), String> {
+    if let VehicleUsePrompt::Label(text) = prompt {
+        if text.trim().is_empty() || text.len() > MAX_USE_PROMPT_LABEL_BYTES {
+            return Err(format!("prompt label must be 1..={MAX_USE_PROMPT_LABEL_BYTES} bytes"));
+        }
+        if text.chars().any(char::is_control) {
+            return Err("prompt label contains control characters".into());
+        }
+    }
+    Ok(())
 }
 
 /// Body damage a vehicle carries until repaired.
@@ -437,8 +469,10 @@ pub fn validate_vehicle_spec(spec: &VehicleSpec) -> Result<(), String> {
             return Err(format!("wheel {idx} max_steer_rad must be in 0..=1.2"));
         }
     }
-    if spec.seats.is_empty() || spec.seats.len() > MAX_VEHICLE_SEATS {
-        return Err(format!("vehicle seat count must be 1..={MAX_VEHICLE_SEATS}"));
+    // No seats is a body nobody rides (a mod's loose part or prop); it never
+    // offers a seat in the [E] prompt.
+    if spec.seats.len() > MAX_VEHICLE_SEATS {
+        return Err(format!("vehicle seat count must be 0..={MAX_VEHICLE_SEATS}"));
     }
     for s in &spec.seats {
         validate_vec3(s.local_pos, "seat.local_pos")?;

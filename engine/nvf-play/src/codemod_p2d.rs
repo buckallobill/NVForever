@@ -11,7 +11,8 @@ use fnv_codemod::owned_handles::HandleToken;
 use fnv_codemod::phase2b::EventV02;
 use fnv_codemod::phase2d::{
     AiDriveSpec, DriveKind, Phase2dAction, Phase2dCommand, Phase2dHost, VehicleControls,
-    VehicleJointKind, VehicleJointSpec, VehicleJointTarget, VehicleProp, VehicleSpec, VehicleState, WheelState,
+    VehicleJointKind, VehicleJointSpec, VehicleJointTarget, VehicleProp, VehicleSpec, VehicleState,
+    VehicleUsePrompt, WheelState,
     CODEMOD_VEHICLE_TRUNK_FORM_BASE, CODEMOD_VEHICLE_TRUNK_FORM_END, MAX_VEHICLE_DEFS_PER_MOD,
 };
 use fnv_codemod::ScopeEvent;
@@ -79,6 +80,8 @@ pub struct VehicleSeatSnapshot {
     pub half_extents: [f32; 3],
     /// Whether the vehicle has a trunk to open.
     pub has_trunk: bool,
+    /// What the `[E]` prompt offers on it (`vehicles.set-use-prompt`).
+    pub use_prompt: VehicleUsePrompt,
 }
 
 #[derive(Clone, Debug)]
@@ -139,6 +142,8 @@ struct LiveVehicle {
     tuning_dirty: bool,
     bobble_asset: Option<String>,
     bobble_marker: Option<String>,
+    /// What the `[E]` prompt offers on it; the mod sets it (`vehicles.set-use-prompt`).
+    use_prompt: VehicleUsePrompt,
     paint: Option<crate::vehicle_custom::VehiclePaintSpec>,
     /// Dents from hard impacts, kept until a mechanic repairs them (host-authoritative).
     damage: VehicleDamage,
@@ -256,6 +261,7 @@ impl LiveVehicle {
             tuning_dirty: false,
             bobble_asset: None,
             bobble_marker: None,
+            use_prompt: VehicleUsePrompt::Default,
             paint: None,
             damage: VehicleDamage::default(),
             coop_net: None,
@@ -683,6 +689,11 @@ impl Phase2dState {
                     self.pending_dismount.push((owner, token, actor));
                 }
             }
+            Phase2dCommand::SetUsePrompt { token, prompt } => {
+                if let Some(v) = self.vehicles.get_mut(&token).filter(|v| v.owner == owner) {
+                    v.use_prompt = prompt;
+                }
+            }
             Phase2dCommand::OpenVehicleTrunk { token } => {
                 // A guest's trunk is the host's (`crate::coop_vehicles`): it never places its own.
                 if self.coop_guest_mode {
@@ -1077,6 +1088,7 @@ impl Phase2dBridge {
                 name: v.spec.name.clone(),
                 half_extents: v.spec.half_extents,
                 has_trunk: v.spec.trunk_capacity.is_some(),
+                use_prompt: v.use_prompt.clone(),
                 seats: v
                     .spec
                     .seats
@@ -3331,6 +3343,26 @@ mod tests {
             owner: own, reason: fnv_codemod::RetireReason::Unload, targets: vec![], released: vec![],
         })]);
         assert!(bridge.render_snapshot().is_empty());
+    }
+
+    #[test]
+    fn use_prompt_is_set_by_the_owning_mod_only() {
+        let bridge = Phase2dBridge::new();
+        let own = owner("plates");
+        let token = spawn_dent_test_vehicle(&bridge, &own);
+        assert_eq!(bridge.vehicles_snapshot()[0].use_prompt, VehicleUsePrompt::Default);
+        let set = |who: &OwnerScope, prompt: VehicleUsePrompt| {
+            bridge.apply_actions(&[Phase2dAction::Command {
+                owner: who.clone(),
+                command: Phase2dCommand::SetUsePrompt { token, prompt },
+            }]);
+        };
+        set(&owner("other-mod"), VehicleUsePrompt::None);
+        assert_eq!(bridge.vehicles_snapshot()[0].use_prompt, VehicleUsePrompt::Default);
+        set(&own, VehicleUsePrompt::None);
+        assert_eq!(bridge.vehicles_snapshot()[0].use_prompt, VehicleUsePrompt::None);
+        set(&own, VehicleUsePrompt::Label("Pick Up".into()));
+        assert_eq!(bridge.vehicles_snapshot()[0].use_prompt, VehicleUsePrompt::Label("Pick Up".into()));
     }
 
     #[test]
