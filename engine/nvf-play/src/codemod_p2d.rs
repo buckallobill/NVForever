@@ -346,6 +346,7 @@ struct Phase2dState {
     pending_dismount_actors: Vec<PendingDismount>,
     pending_npc_dismount_poses: Vec<(u32, [f32; 3])>,
     saved_vehicles: Vec<SavedCodemodVehicle>,
+    body_props: Arc<BTreeMap<HandleToken, BodyProp>>,
     bindings: BTreeMap<HandleToken, objects::Binding>,
     transient_owners: BTreeMap<HandleToken, (OwnerScope, crate::vehicle_custom::VehicleOwner)>,
     pending_ref_owners: BTreeMap<HandleToken, u32>,
@@ -641,6 +642,9 @@ impl Phase2dState {
                     }
                 }
             }
+            Phase2dCommand::AttachBodyProp { parent, token, prop } => {
+                Arc::make_mut(&mut self.body_props).insert(token, BodyProp { owner, parent, prop });
+            }
             Phase2dCommand::AttachProp { vehicle, token, prop } => {
                 if let Some(v) = self.vehicles.get_mut(&vehicle).filter(|v| v.owner == owner) {
                     Arc::make_mut(&mut v.props).insert(token, prop);
@@ -651,6 +655,12 @@ impl Phase2dState {
                     .filter(|v| v.owner == owner)
                     .and_then(|v| Arc::make_mut(&mut v.props).get_mut(&token))
                 {
+                    prop.local = local;
+                    prop.visible = visible;
+                } else if let Some(body) = Arc::make_mut(&mut self.body_props).get_mut(&token)
+                    .filter(|body| body.owner == owner && body.parent == vehicle)
+                {
+                    let prop = &mut body.prop;
                     prop.local = local;
                     prop.visible = visible;
                 }
@@ -791,6 +801,15 @@ impl Phase2dState {
         match event {
             ScopeEvent::HandlesReleased { released, .. } => {
                 for (tok, resource) in released {
+                    use fnv_codemod::owned_handles::HandleKind;
+                    if matches!(resource.kind, HandleKind::MeshInstance | HandleKind::SkinnedRig) {
+                        let props = Arc::make_mut(&mut self.body_props);
+                        if resource.backend == 0 {
+                            props.retain(|_, body| body.parent != tok);
+                        } else {
+                            props.remove(&tok);
+                        }
+                    }
                     self.transient_owners.remove(&tok);
                     self.pending_ref_owners.remove(&tok);
                     if self.bindings.remove(&tok).is_some() {
@@ -810,6 +829,7 @@ impl Phase2dState {
                 }
             }
             ScopeEvent::OwnerRetired { owner, reason, .. } => {
+                Arc::make_mut(&mut self.body_props).retain(|_, body| body.owner != owner);
                 self.transient_owners.retain(|_, (scope, _)| scope != &owner);
                 self.retire_bindings(&owner, matches!(reason,
                     fnv_codemod::RetireReason::Reload | fnv_codemod::RetireReason::Unload));
@@ -852,12 +872,27 @@ pub type EngineDismount = (usize, [f32; 3], [f32; 4], [f32; 3]);
 /// pitch_deg, handbrake, surface)`.
 type CarLogSample = (f32, i8, f32, f32, f32, f32, f32, bool, &'static str);
 
+#[derive(Clone)]
+pub struct BodyProp {
+    pub owner: OwnerScope,
+    pub parent: HandleToken,
+    pub prop: VehicleProp,
+}
+
 #[derive(Resource, Clone, Default)]
 pub struct Phase2dBridge {
     inner: Arc<Mutex<Phase2dState>>,
 }
 
 impl Phase2dBridge {
+    pub fn body_props(&self) -> Arc<BTreeMap<HandleToken, BodyProp>> {
+        let st = self.lock();
+        if st.coop_guest_mode {
+            return Arc::default();
+        }
+        Arc::clone(&st.body_props)
+    }
+
     /// Every live vehicle's dents, for the renderer (and the host's co-op sync).
     pub fn vehicle_damage_snapshot(&self) -> Vec<(HandleToken, VehicleDamage)> {
         self.lock()
@@ -1630,6 +1665,7 @@ impl Phase2dBridge {
         st.holding_player_seat = false;
         st.object_events.clear();
         st.bindings.clear();
+        st.body_props = Arc::default();
         st.transient_owners.clear();
         st.pending_ref_owners.clear();
         st.guest_data.clear();

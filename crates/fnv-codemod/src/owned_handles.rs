@@ -468,6 +468,11 @@ impl OwnedHandleRegistry {
         for dependent in self.by_token.values_mut() {
             if dependent.depends_on.remove(&old) {
                 dependent.depends_on.insert(next);
+                if dependent.resource.kind == HandleKind::MeshInstance
+                    && dependent.resource.backend == old.get()
+                {
+                    dependent.resource.backend = next.get();
+                }
             }
         }
         Some(next)
@@ -677,6 +682,18 @@ mod tests {
 
     fn tokens(released: &[Released]) -> Vec<u64> {
         released.iter().map(|(token, _)| token.get()).collect()
+    }
+
+    #[test]
+    fn restored_rig_retargets_prop_and_releases_it_first() {
+        let mut registry = OwnedHandleRegistry::default();
+        let m = owner("sample", 1);
+        let old = registry.insert(&m, OwnedResource::new(HandleKind::SkinnedRig, 0), BTreeSet::new()).unwrap();
+        let prop = registry.insert(&m, OwnedResource::new(HandleKind::MeshInstance, old.get()), BTreeSet::from([old])).unwrap();
+        let next = registry.renew_rig(&m, old).unwrap();
+        assert_eq!(registry.get(&m, prop, HandleKind::MeshInstance).unwrap().resource.backend, next.get());
+        assert_eq!(registry.release(&m, next, HandleKind::SkinnedRig).unwrap()[0].0, prop);
+        assert!(registry.is_empty());
     }
 
     #[test]

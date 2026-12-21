@@ -200,7 +200,7 @@ pub struct VehicleJointSpec {
     pub winch_speed: f32,
 }
 
-/// Model-space offset, relative to the chassis or the selected glTF node.
+/// Model-space offset relative to the drawn body root or selected glTF node.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PropTransform {
     pub translation: [f32; 3],
@@ -211,6 +211,7 @@ pub struct PropTransform {
 #[derive(Clone, Debug, PartialEq)]
 pub struct VehicleProp {
     pub asset: String,
+    /// Vehicle part or rig bone. Mesh instances always use the root.
     pub part: Option<String>,
     pub local: PropTransform,
     pub visible: bool,
@@ -322,6 +323,11 @@ pub enum Phase2dCommand {
     },
     HoldObject { token: HandleToken, held: bool },
     SetObjectData { persist_id: String, data: String },
+    AttachBodyProp {
+        parent: HandleToken,
+        token: HandleToken,
+        prop: VehicleProp,
+    },
     AttachProp {
         vehicle: HandleToken,
         token: HandleToken,

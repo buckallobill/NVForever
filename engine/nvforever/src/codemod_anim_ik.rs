@@ -144,7 +144,7 @@ impl LiveSkinnedRig {
             })
     }
 
-    fn find_node_index(&self, name: &str) -> Option<usize> {
+    pub(crate) fn find_node_index(&self, name: &str) -> Option<usize> {
         self.named_nodes.get(name).copied().or_else(|| {
             self.named_nodes
                 .iter()

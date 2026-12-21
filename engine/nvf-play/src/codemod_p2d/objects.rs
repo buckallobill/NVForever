@@ -344,6 +344,9 @@ impl Phase2dState {
         for (old, owner, event) in changes {
             if old != event.token {
                 if let Some(binding) = self.bindings.remove(&old) {
+                    for body in Arc::make_mut(&mut self.body_props).values_mut().filter(|body| body.parent == old) {
+                        body.parent = event.token;
+                    }
                     self.bindings.insert(event.token, binding);
                 }
             }

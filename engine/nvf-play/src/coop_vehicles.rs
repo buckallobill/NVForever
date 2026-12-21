@@ -64,9 +64,14 @@ const REBIND_EVERY: f32 = 1.0;
 /// How long a trunk view waits for its menu to show before it is given up (seconds).
 const VIEW_OPEN_WAIT: f32 = 3.0;
 
+mod props;
+pub use props::PropReplica;
+
 /// The messages of [`game::VEHICLES`].
 #[derive(Clone, Debug, PartialEq)]
 pub enum Msg {
+    Prop { net: u64, spec: Option<PropReplica> },
+    Mount { net: u64, pose: Transform },
     ObjectOwner { mod_id: String, id: String, owner: VehicleOwner },
     RefOwner { reference: u32, owner: u32, peer: Option<u8> },
     ObjectData { mod_id: String, id: String, data: Option<String> },
@@ -174,12 +179,14 @@ fn owner_of(kind: u8, id: u32) -> Option<VehicleOwner> {
 impl Msg {
     /// Whether only the host sends it.
     pub fn from_host(&self) -> bool {
-        matches!(self, Msg::ObjectOwner { .. } | Msg::RefOwner { .. } | Msg::ObjectData { .. } | Msg::ActorMotion { .. } | Msg::Vehicle(_) | Msg::Gone { .. } | Msg::Dents { .. } | Msg::Trunk { .. } | Msg::Granted { .. })
+        matches!(self, Msg::Prop { .. } | Msg::Mount { .. } | Msg::ObjectOwner { .. } | Msg::RefOwner { .. } | Msg::ObjectData { .. } | Msg::ActorMotion { .. } | Msg::Vehicle(_) | Msg::Gone { .. } | Msg::Dents { .. } | Msg::Trunk { .. } | Msg::Granted { .. })
     }
 
     pub fn encode(&self) -> Vec<u8> {
         let mut w = W::default();
         match self {
+            Msg::Prop { net, spec } => props::write_prop(&mut w, *net, spec.as_ref()),
+            Msg::Mount { net, pose } => props::write_mount(&mut w, *net, *pose),
             Msg::ActorMotion { actor, point, dv, fallen } => {
                 w.u8(TAG_MOTION).u32(*actor).u8(u8::from(*fallen));
                 for &c in point.iter().chain(dv) {
@@ -281,6 +288,8 @@ impl Msg {
     pub fn decode(blob: &[u8]) -> Option<Msg> {
         let mut r = R(blob);
         let msg = match r.u8()? {
+            props::PROP => props::read_prop(&mut r)?,
+            props::MOUNT => props::read_mount(&mut r)?,
             TAG_OWNER => {
                 let mod_id = r_key(&mut r)?;
                 let id = std::str::from_utf8(r.bytes()?).ok()?.to_owned();
@@ -701,6 +710,7 @@ struct View {
 #[derive(Resource, Default)]
 pub struct CoopVehicles {
     pub(crate) motions: Vec<Msg>,
+    props: props::PropShare,
     role: Role,
     since: f32,
     // Host.
@@ -872,6 +882,9 @@ pub(crate) fn sync(
         }
         _ => Role::Off,
     };
+    if role != share.role {
+        share.props = default();
+    }
     let (Some(bridge), Some(sim)) = (bridge.as_deref(), sim.as_deref_mut()) else {
         share.role = role;
         return;
@@ -999,7 +1012,7 @@ fn host_tick(
                     }
                 }
                 // The host's own kinds; the guard drops them from a guest.
-                Msg::ObjectOwner { .. } | Msg::RefOwner { .. } | Msg::ObjectData { .. } | Msg::ActorMotion { .. } | Msg::Vehicle(_) | Msg::Gone { .. } | Msg::Dents { .. } | Msg::Trunk { .. } | Msg::Granted { .. } => {}
+                Msg::Prop { .. } | Msg::Mount { .. } | Msg::ObjectOwner { .. } | Msg::RefOwner { .. } | Msg::ObjectData { .. } | Msg::ActorMotion { .. } | Msg::Vehicle(_) | Msg::Gone { .. } | Msg::Dents { .. } | Msg::Trunk { .. } | Msg::Granted { .. } => {}
             }
         }
         // Every viewer sees each trunk as it is now (the host's own moves included).
@@ -1024,7 +1037,11 @@ fn host_tick(
     share.since += dt;
     share.resend += dt;
     let fresh: Vec<u8> = guests.iter().copied().filter(|p| !share.synced.contains(p)).collect();
-    if share.since < RECORD_EVERY && fresh.is_empty() {
+    let record = share.since >= RECORD_EVERY || !fresh.is_empty();
+    if !guests.is_empty() {
+        share.props.send(tables, dt, !fresh.is_empty() || (record && share.resend >= RESEND_EVERY));
+    }
+    if !record {
         return;
     }
     share.since = 0.0;
@@ -1211,6 +1228,7 @@ fn guest_tick(
     // 1. The player's moves in the view, before the host's word puts the view back.
     reconcile_view(share, tables, sim, menu.as_deref_mut());
 
+    share.props.expire(dt);
     // 2. The host's word.
     for (from, _table, blob) in tables.take_actions(game::VEHICLES) {
         if from != 0 {
@@ -1233,6 +1251,8 @@ fn guest_tick(
                 }
             }
             Msg::ObjectData { mod_id, id, data } => bridge.receive_object_data(mod_id, id, data),
+            Msg::Prop { net, spec } => share.props.receive(net, spec),
+            Msg::Mount { net, pose } => share.props.receive_pose(net, pose),
             Msg::ActorMotion { .. } => share.motions.push(msg),
             Msg::Vehicle(rec) => {
                 let rec = for_me(rec, me);
