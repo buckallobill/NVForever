@@ -162,13 +162,39 @@ impl WheelSurface {
     // Fallout3HavokMaterial uses banks of 32 for platform and stair variants.
     // Solid concrete/stone (0) includes paved roads. Heavy stone and broken
     // concrete are rougher. See fnv_actor::anim_sounds::footstep_family.
-    fn from_material(code: Option<u32>) -> Self {
+    pub(crate) fn from_material(code: Option<u32>) -> Self {
         match code.filter(|&c| c < 128).map(|c| c % 32) {
             Some(2 | 4) => Self::Dirt,
             Some(10 | 19) => Self::Rock,
             Some(18) => Self::Sand,
             _ => Self::Road,
         }
+    }
+
+    // HNAM alone conflates asphalt with broken concrete and bare rock with
+    // pavement. Prefer the drawn diffuse's basename, then the LTEX editor ID.
+    pub(crate) fn from_land(code: Option<u32>, texture: &fnv_world::land::LandTexture) -> Self {
+        for name in [texture.diffuse.as_deref(), texture.edid.as_deref()].into_iter().flatten() {
+            let name = name.rsplit(['/', '\\']).next().unwrap_or_default().to_ascii_lowercase();
+            if name.contains("asphalt") {
+                return Self::Road;
+            }
+            // GravelRoadWasteland01 uses the sand material (18).
+            if name.contains("sandstone") {
+                return Self::Rock;
+            }
+            if name.contains("gravel") || name.contains("sand") {
+                return Self::Sand;
+            }
+            if name.contains("dirt") {
+                return Self::Dirt;
+            }
+            // RockCanyonRubble and RocksPebbles are authored as dirt.
+            if name.contains("rock") && !matches!(code, Some(2 | 4 | 18)) {
+                return Self::Rock;
+            }
+        }
+        Self::from_material(code)
     }
 
     pub fn as_str(self) -> &'static str {
@@ -1672,9 +1698,9 @@ impl PhysWorld {
                 let wheel_speed = v_long.hypot(v_lat);
 
                 let is_rear_handbrake = controls.handbrake && !w.steerable;
-                let material = match hit.owner {
+                let (material, reported_surface) = match hit.owner {
                     Owner::Terrain { x, y } => self.terrain_material((x, y), hit.point),
-                    _ => hit.material,
+                    _ => (hit.material, WheelSurface::from_material(hit.material)),
                 };
                 let surface = WheelSurface::from_material(material);
                 let (grip, rolling, slip_stretch) = surface.tire_coefficients();
@@ -1831,7 +1857,7 @@ impl PhysWorld {
                 let spin_rad = (prev_spin + prev_omega[idx] * dt) % std::f32::consts::TAU;
                 new_wheel_state.push(WheelTelemetry {
                     grounded: true,
-                    surface,
+                    surface: reported_surface,
                     slip,
                     travel: comp_u,
                     contact_pos: hit.point,
@@ -4189,6 +4215,57 @@ mod tests {
         let right_z = 2.0 * (x * z - w * y);
         let up_z = 1.0 - 2.0 * (x * x + y * y);
         (right_z.clamp(-1.0, 1.0).asin().to_degrees(), up_z.clamp(-1.0, 1.0).acos().to_degrees())
+    }
+
+    #[test]
+    fn land_surface_uses_texture_identity_for_ambiguous_materials() {
+        use fnv_world::land::LandTexture;
+
+        for (name, code, expected) in [
+            ("AsphaltWasteland01", 19, WheelSurface::Road),
+            ("RockCanyonRubble01", 2, WheelSurface::Dirt),
+            ("NV_RockFormations_02_D", 0, WheelSurface::Rock),
+            ("GravelRoadWasteland01", 18, WheelSurface::Sand),
+            ("WaterSandNV01", 18, WheelSurface::Sand),
+        ] {
+            let texture = LandTexture {
+                diffuse: Some(format!(r"Landscape\Roads\{name}.dds")),
+                ..Default::default()
+            };
+            assert_eq!(WheelSurface::from_land(Some(code), &texture), expected, "{name}");
+        }
+        let dirt = LandTexture { edid: Some("LDirtPathWasteland01".into()), ..Default::default() };
+        assert_eq!(WheelSurface::from_land(None, &dirt), WheelSurface::Dirt);
+    }
+
+    #[test]
+    fn land_surface_combines_dirt_over_asphalt_without_retuning_tires() {
+        use fnv_world::grass::Coverage;
+        use fnv_world::land::{Land, LandTexture, Layer, SIDE};
+
+        let params = PhysParams::default();
+        let mut world = PhysWorld::new(params);
+        let grid = (5, -9);
+        let mut terrain = crate::PreparedTerrain::new(&params, grid, &vec![0.0; SIDE * SIDE]);
+        let vertex = 15 * 17 + 13;
+        let land = Land {
+            layers: vec![
+                Layer { quadrant: 3, texture: Some(1), base: true, layer: -1, alpha: vec![] },
+                Layer { quadrant: 3, texture: Some(2), base: false, layer: 0, alpha: vec![(vertex, 0.4284)] },
+                Layer { quadrant: 3, texture: Some(3), base: false, layer: 1, alpha: vec![(vertex, 0.2575)] },
+            ],
+            ..Default::default()
+        };
+        terrain.set_land_materials(Coverage::new(&land), |id| match id {
+            1 => (Some(19), Some(LandTexture { edid: Some("LAsphaltWasteland01".into()), ..Default::default() })),
+            _ => (Some(2), None),
+        });
+        world.insert_terrain(terrain);
+        // Novac NE vertex (13, 15): asphalt 42%, two dirt layers 32% and 26%.
+        assert_eq!(world.terrain_material(grid, [24192.0, -32896.0, 0.0]), (None, WheelSurface::Dirt));
+        assert_eq!(world.terrain_material(grid, [24320.0, -32896.0, 0.0]), (Some(19), WheelSurface::Road));
+        // SW has no BTXT, so the renderer fills it with default dirt.
+        assert_eq!(world.terrain_material(grid, [20500.0, -36000.0, 0.0]), (None, WheelSurface::Dirt));
     }
 
     #[test]

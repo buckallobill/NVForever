@@ -409,8 +409,9 @@ pub fn cell(src: &Source, job: &Job) -> Prepared {
             use fnv_world::land::{LandParts, load_land};
             let parts = LandParts { heights: false, normals: false, colors: false, layers: true };
             if let Some(layers) = load_land(d.lo, d.schema, land, parts) {
-                terrain.set_materials(fnv_world::grass::Coverage::new(&layers), |id| {
-                    fnv_actor::anim_sounds::land_texture_material(d.lo, d.schema, id)
+                terrain.set_land_materials(fnv_world::grass::Coverage::new(&layers), |id| {
+                    let code = fnv_actor::anim_sounds::land_texture_material(d.lo, d.schema, id);
+                    (code, fnv_world::land::land_texture(d.lo, d.schema, id))
                 });
             }
         }

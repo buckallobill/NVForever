@@ -10,6 +10,7 @@
 //! the order of insertion is what counts.
 
 use crate::convert::{self, arr3, vec3, ConvertError, Leaf};
+use crate::vehicles::WheelSurface;
 use fnv_collide::{CollisionObject, Iso, Motion, Shape};
 use rapier3d::math::{Pose, Vector};
 use rapier3d::parry::query::ShapeCastOptions;
@@ -367,13 +368,26 @@ pub struct PreparedTerrain {
 
 struct LandMaterials {
     coverage: fnv_world::grass::Coverage,
-    codes: Vec<(u32, Option<u32>)>,
+    codes: Vec<(u32, Option<u32>, WheelSurface)>,
 }
 
 impl PreparedTerrain {
     /// Resolve LTEX codes once during cell preparation, outside the physics step.
     pub fn set_materials(&mut self, coverage: fnv_world::grass::Coverage, code: impl Fn(u32) -> Option<u32>) {
-        let codes = coverage.textures().into_iter().map(|id| (id, code(id))).collect();
+        self.set_land_materials(coverage, |id| (code(id), None));
+    }
+
+    /// Cache the telemetry classification alongside the original tire material.
+    pub fn set_land_materials(
+        &mut self,
+        coverage: fnv_world::grass::Coverage,
+        resolve: impl Fn(u32) -> (Option<u32>, Option<fnv_world::land::LandTexture>),
+    ) {
+        let codes = coverage.textures().into_iter().map(|id| {
+            let (code, texture) = resolve(id);
+            let surface = texture.as_ref().map_or_else(|| WheelSurface::from_material(code), |t| WheelSurface::from_land(code, t));
+            (id, code, surface)
+        }).collect();
         self.materials = Some(Arc::new(LandMaterials { coverage, codes }));
     }
 
@@ -681,21 +695,38 @@ impl PhysWorld {
         self.mark_dirty(DirtyBy::Bodies);
     }
 
-    pub(crate) fn terrain_material(&self, grid: (i32, i32), point: [f32; 3]) -> Option<u32> {
-        let land = self.land_materials.get(&grid)?;
+    pub(crate) fn terrain_material(&self, grid: (i32, i32), point: [f32; 3]) -> (Option<u32>, WheelSurface) {
+        let Some(land) = self.land_materials.get(&grid) else {
+            return (None, WheelSurface::Road);
+        };
         let x = point[0] - grid.0 as f32 * fnv_world::CELL_SIZE;
         let y = point[1] - grid.1 as f32 * fnv_world::CELL_SIZE;
         // Same dominant-layer threshold and tie order as terrain footsteps.
         let mut best = None;
         let mut share = 0.0;
-        for &(id, code) in &land.codes {
+        // Telemetry counts all visible layers of each family together. Two
+        // dirt textures can cover most of a wheel without either reaching 50%.
+        let mut shares = [0.0; 4];
+        let mut reported = WheelSurface::Road;
+        for &(id, code, surface) in &land.codes {
             let weight = land.coverage.at(id, x, y);
+            shares[surface as usize] += weight;
+            if shares[surface as usize] > shares[reported as usize] {
+                reported = surface;
+            }
             if weight > share {
                 best = code;
                 share = weight;
             }
         }
-        best.filter(|_| share >= 0.5)
+        // Coverage::textures omits null layers and missing BTXT. Their
+        // remaining share draws land::DEFAULT_DIFFUSE (DirtWasteland01).
+        let default_share = (1.0 - shares.iter().sum::<f32>()).max(0.0);
+        shares[WheelSurface::Dirt as usize] += default_share;
+        if shares[WheelSurface::Dirt as usize] > shares[reported as usize] {
+            reported = WheelSurface::Dirt;
+        }
+        (best.filter(|_| share >= 0.5), reported)
     }
 
     pub fn remove_terrain(&mut self, grid: (i32, i32)) -> bool {
