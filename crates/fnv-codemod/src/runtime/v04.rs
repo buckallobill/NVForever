@@ -17,6 +17,8 @@ use crate::phase4a::{
 };
 use crate::phase4b::{self, Phase4bCommand};
 
+pub mod cloth;
+
 mod wit_v04 {
     wasmtime::component::bindgen!({
         path: "../../schemas/codemod/wit-v04",
@@ -1665,6 +1667,22 @@ impl rig_chains::Host for Data {
 mod tests {
     use super::*;
 
+    #[test]
+    fn cloth_requires_gameplay_init_and_rig_permission() {
+        use cloth::api::Host as _;
+        let mut data = chain_data(crate::ApiVersion::V031);
+        let path = "Meshes/Test.nif".to_string();
+        assert!(data.disable(path.clone()).is_err());
+        data.api = crate::ApiVersion::V04;
+        data.init = false;
+        assert!(data.disable(path.clone()).is_err());
+        data.init = true;
+        data.disable(path.clone()).unwrap();
+        assert!(data.cloth.contains_key(r"meshes\test.nif"));
+        data.permissions.clear();
+        assert!(data.disable(path).is_err());
+    }
+
     fn chain_data(api: crate::ApiVersion) -> Data {
         use crate::modifiers::{InstanceGeneration, OwnerScope, TierKind};
         use std::sync::{Arc, Mutex};
@@ -1703,6 +1721,7 @@ mod tests {
             prefix: String::new(),
             mod_index: 0,
             instance_id: 0,
+            cloth: Default::default(),
             init: true,
             storage: Default::default(),
             extensions: Default::default(),

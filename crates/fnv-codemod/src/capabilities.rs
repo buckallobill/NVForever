@@ -188,7 +188,7 @@ pub const CAPABILITIES: &[CapabilityDescriptor] = &[
     v03(
         "anim.rig",
         "Load skinned glTF rigs, procedural IK targets, and active physics ragdoll blends",
-        &["anim-ik", "anim-ik-ext", "rig-chains"],
+        &["anim-ik", "anim-ik-ext", "rig-chains", "cloth"],
     ),
     v03(
         "ui.menus",
@@ -380,6 +380,7 @@ const V04_UNGATED: &[&str] = &["motion-types"];
 /// Gated interfaces in `nvforever:api@0.4.0`.
 const V04_GATED: &[&str] = &[
     "rig-chains",
+    "cloth",
     "pose-control",
     "movement-control",
     "anim-assets",
@@ -520,7 +521,7 @@ pub(crate) fn import_permission(interface: &str, function: Option<&str>) -> Opti
             }
             _ => Some("interop.call"),
         },
-        "anim-ik" | "anim-ik-ext" | "rig-chains" => Some("anim.rig"),
+        "anim-ik" | "anim-ik-ext" | "rig-chains" | "cloth" => Some("anim.rig"),
         "ui-menus" => Some("ui.menus"),
         "world-sim" => Some("world.sim"),
         "events-v03" => Some("events"),
@@ -554,16 +555,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn rig_chains_require_v04_even_with_the_inherited_rig_permission() {
-        for api in [ApiVersion::V03, ApiVersion::V031] {
-            validate_permission(api, "anim.rig").unwrap();
-            assert!(import_rule(api, (0, 4, 0), "rig-chains").is_err());
+    fn new_rig_interfaces_require_v04_even_with_the_inherited_rig_permission() {
+        for interface in ["rig-chains", "cloth"] {
+            for api in [ApiVersion::V03, ApiVersion::V031] {
+                validate_permission(api, "anim.rig").unwrap();
+                assert!(import_rule(api, (0, 4, 0), interface).is_err());
+            }
+            assert_eq!(
+                import_rule(ApiVersion::V04, (0, 4, 0), interface).unwrap(),
+                ImportRule::Gated
+            );
+            assert_eq!(import_permission(interface, None), Some("anim.rig"));
         }
-        assert_eq!(
-            import_rule(ApiVersion::V04, (0, 4, 0), "rig-chains").unwrap(),
-            ImportRule::Gated
-        );
-        assert_eq!(import_permission("rig-chains", None), Some("anim.rig"));
     }
 
     #[test]

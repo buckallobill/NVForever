@@ -81,6 +81,7 @@ pub struct PreparedShape {
 pub struct PreparedModel {
     /// Reviewed support for ordinary reference draws, after source admission.
     pub placed_cloth: Option<PlacedCloth>,
+    pub placed_path: Option<Box<str>>,
     /// Typed extras from the source NIF, shared between prepared variants.
     pub extra_data: Arc<crate::NifExtraData>,
     /// Source graph for `model_for_attachment`, from that same cached decode.
@@ -129,25 +130,6 @@ pub enum PlacedCloth {
     Flag,
 }
 
-const PLACED: &[(&str, PlacedCloth)] = &[
-    (r"meshes\architecture\wasteland\tents\tentsidenv.nif", PlacedCloth::Tent),
-    (r"meshes\architecture\wasteland\tents\tentsidealtnv.nif", PlacedCloth::Tent),
-    (r"meshes\architecture\wasteland\tents\tentcornernv.nif", PlacedCloth::Tent),
-    (r"meshes\architecture\wasteland\tents\tentcorneraltnv.nif", PlacedCloth::Tent),
-    (r"meshes\architecture\wasteland\tents\tentdoor01nv.nif", PlacedCloth::Tent),
-    (r"meshes\architecture\wasteland\tents\tentdoor02nv.nif", PlacedCloth::Tent),
-    (r"meshes\architecture\wasteland\tents\tentdoor03nv.nif", PlacedCloth::Tent),
-    (r"meshes\architecture\wasteland\tents\tentdoor01altnv.nif", PlacedCloth::Tent),
-    (r"meshes\architecture\wasteland\tents\tentdoor02altnv.nif", PlacedCloth::Tent),
-    (r"meshes\architecture\wasteland\tents\tentdoor03altnv.nif", PlacedCloth::Tent),
-    (r"meshes\architecture\bittersprings\nv_bs-refugee-tent.nif", PlacedCloth::Tent),
-    (r"meshes\architecture\generic\nvgreatkhantent01.nif", PlacedCloth::Tent),
-    (r"meshes\architecture\generic\nvgreatkhantent02.nif", PlacedCloth::Tent),
-    (r"meshes\architecture\generic\nvgreatkhantent03.nif", PlacedCloth::Tent),
-    (r"meshes\clutter\hiddenvalley\bosbanner.nif", PlacedCloth::Banner),
-    (r"meshes\clutter\flags\nv_ncr_flag_static.nif", PlacedCloth::Flag),
-];
-
 /// Whether the resolved mesh comes from the base mesh archive.
 pub fn base_mesh(data: &GameData, path: &str) -> bool {
     data.vfs.source_of(path).is_some_and(|source| source.eq_ignore_ascii_case("Fallout - Meshes.bsa"))
@@ -178,6 +160,7 @@ pub struct PlacedClothCandidate {
     pub shape: usize,
     pub cell: Entity,
     pub kind: PlacedCloth,
+    pub source: AssetId<Mesh>,
 }
 
 impl PlacedClothCandidate {
@@ -186,7 +169,22 @@ impl PlacedClothCandidate {
         if model.rig.is_some() || model.particles || model.shapes.get(shape)?.cpu.is_none() {
             return None;
         }
-        Some(Self { model: model.clone(), shape, cell, kind })
+        Some(Self { model: model.clone(), shape, cell, kind, source: model.shapes[shape].mesh.id() })
+    }
+}
+
+/// Development only. Retain draw identity without keeping every CPU mesh alive.
+#[derive(Component)]
+pub struct ClothWatch {
+    pub path: String,
+    pub block: u32,
+    pub source: AssetId<Mesh>,
+    pub cell: Entity,
+}
+
+impl ClothWatch {
+    pub fn new(path: &str, shape: &PreparedShape, cell: Entity) -> Self {
+        Self { path: fnv_vfs::normalize(path), block: shape.block, source: shape.mesh.id(), cell }
     }
 }
 
@@ -1380,6 +1378,21 @@ fn geometry_key(block: u32, mesh: &Mesh) -> Option<GeometryKey> {
 }
 
 impl ModelCache {
+    /// A newly listed model needs its CPU mesh. Discard old variants and pending
+    /// worker results for changed paths before accepting another request.
+    pub fn invalidate_cloth(&mut self, old: &crate::data::ClothPaths, new: &crate::data::ClothPaths) {
+        if old.placed == new.placed { return; }
+        let keep = |key: &str| {
+            let path = path_of_key(key);
+            old.placed.get(path) == new.placed.get(path)
+        };
+        self.map.retain(|key, _| keep(key));
+        self.geometry.retain(|path, _| keep(path));
+        self.fetching.retain(|key, _| keep(key));
+        self.fetched.retain(|key, _| keep(key));
+        self.tickets.retain(|key, _| keep(key));
+    }
+
     /// Put a prepared model (`None`: a failure) under `key`, with the meshes it drew that
     /// the other variants of its file may share ([`SharedGeometry::drawn`]).
     fn put(&mut self, key: String, m: Option<Arc<PreparedModel>>, drawn: DrawnGeometry) {
@@ -2305,8 +2318,7 @@ fn prepare_unguarded(sink: &mut impl ModelSink, path: &str, asked: Asked<'_>, sh
             || is_editor_marker(by_block.get(&b).and_then(|o| o.name.as_deref()))
     };
 
-    let listed = PLACED.iter().find(|(reviewed, _)| *reviewed == path);
-    let from_base = listed.is_some() && base_mesh(&game, path);
+    let listed = game.cloth.placed.get(path).copied();
     let static_source = listed.is_some() && {
         // A null skin reference decodes as -1, so only a non-negative one means skin.
         let has_skin = objects.iter().filter(|o| !o.is_node).any(|o| match dec.blocks[o.block].as_ref() {
@@ -2315,23 +2327,10 @@ fn prepare_unguarded(sink: &mut impl ModelSink, path: &str, asked: Asked<'_>, sh
         });
         static_cloth_source(file.blocks.iter().map(|b| b.type_name.as_str()), has_skin)
     };
-    let placed_cloth = listed.filter(|_| from_base && static_source).map(|&(_, kind)| kind);
-    if placed_cloth.is_none() {
-        let lower = path.to_ascii_lowercase();
-        if listed.is_some() || ["tent", "banner", "flag"].iter().any(|k| lower.contains(*k)) {
-            static TOLD: std::sync::Mutex<Option<HashSet<String>>> = std::sync::Mutex::new(None);
-            if TOLD.lock().unwrap_or_else(|p| p.into_inner()).get_or_insert_with(HashSet::new).insert(path.to_string()) {
-                let why = match (listed.is_some(), from_base, static_source) {
-                    (false, _, _) => "path is not in the placed-cloth list",
-                    (_, false, _) => "mesh does not come from Fallout - Meshes.bsa",
-                    _ => "model has skin, controllers or sequences (static_cloth_source)",
-                };
-                bevy::log::info!("cloth: model {path}: no placed cloth support: {why}");
-            }
-        }
-    }
+    let placed_cloth = listed.filter(|_| static_source);
     let mut out = PreparedModel {
         placed_cloth,
+        placed_path: placed_cloth.map(|_| path.into()),
         extra_data: Arc::new(crate::NifExtraData::from_decoded(&file, &dec)),
         ..default()
     };

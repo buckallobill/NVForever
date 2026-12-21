@@ -1,7 +1,7 @@
 //! Binding and publication for ordinary unskinned reference draws.
 
 use super::{
-    attribute, gen, mesh_positions, Affine3A, Aabb, Bone, ClothRig, DynamicSkinnedMeshBounds,
+    attribute, gen, mesh_positions, Sheet, Affine3A, Aabb, Bone, ClothRig, DynamicSkinnedMeshBounds,
     Frustum, Link, LinkKind, PrimitiveTopology, Rig, SkinnedMesh, SkinnedMeshInverseBindposes,
     Sphere, State, VertexAttributeValues, MAX_JOINTS, RANGE,
 };
@@ -15,6 +15,8 @@ pub(super) struct Binding {
     rig: Rig,
     rest: Vec<Vec3>,
     cap: f32,
+    cap_limit: f32,
+    normal_weight: f32,
     normals: Vec<Vec3>,
     to_model: Affine3A,
 }
@@ -22,6 +24,8 @@ pub(super) struct Binding {
 pub(super) struct Motion {
     rest: Vec<Vec3>,
     cap: f32,
+    cap_limit: f32,
+    normal_weight: f32,
     normals: Vec<Vec3>,
     to_model: Affine3A,
     to_mesh: Affine3A,
@@ -49,6 +53,7 @@ fn model_points(mesh: &Mesh, shape: &PreparedShape) -> Option<Vec<Vec3>> {
 
 pub(super) fn make_binding(
     candidate: &PlacedClothCandidate,
+    sheet: &Sheet,
     meshes: &mut Assets<Mesh>,
     binds: &mut Assets<SkinnedMeshInverseBindposes>,
 ) -> Result<Binding, &'static str> {
@@ -81,7 +86,7 @@ pub(super) fn make_binding(
         PlacedCloth::Banner => return Err("expected cloth and rod"),
         _ => None,
     };
-    let panel = gen::placed(candidate.kind, &points, rod.as_deref()).ok_or("unsupported placed cloth panel")?;
+    let panel = gen::placed(candidate.kind, &points, rod.as_deref(), sheet).ok_or("unsupported placed cloth panel")?;
     let g = panel.generated;
     if g.bones.len() >= MAX_JOINTS {
         return Err("placed joint limit");
@@ -100,8 +105,8 @@ pub(super) fn make_binding(
             driven: false,
             dynamic: b.dynamic,
             inv_mass: if b.dynamic { 1.0 } else { 0.0 },
-            damping: 0.9,
-            wind: 6.0,
+            damping: sheet.damping,
+            wind: sheet.wind,
             radius: 0.0,
             collide_body: false,
             collide_ground: false,
@@ -109,11 +114,11 @@ pub(super) fn make_binding(
     }
     let mut links: Vec<_> = g.joints.iter().map(|&(a, b)| Link {
         a: a + 1, b: b + 1,
-        kind: LinkKind::Joint { off: rest[a + 1] - rest[b + 1], swing: 0.35, k: 12.0 },
+        kind: LinkKind::Joint { off: rest[a + 1] - rest[b + 1], swing: sheet.swing, k: sheet.stiffness },
     }).collect();
     links.extend(g.ties.iter().map(|&(a, b)| Link {
         a: a + 1, b: b + 1,
-        kind: LinkKind::Spring { rest: 0.0, slack: 0.25, k: 16.0 },
+        kind: LinkKind::Spring { rest: 0.0, slack: sheet.tie_slack, k: sheet.tie_stiffness },
     }));
 
     let mut replacement = mesh.clone();
@@ -129,6 +134,8 @@ pub(super) fn make_binding(
         rig: Rig::new(bones, links, &rests),
         rest,
         cap: panel.cap,
+        cap_limit: sheet.cap_limit,
+        normal_weight: sheet.normal_weight,
         normals: panel.normals,
         to_model,
     })
@@ -181,6 +188,8 @@ pub(super) fn instantiate(
         placed: Some(Motion {
             rest: binding.rest.clone(),
             cap: binding.cap,
+            cap_limit: binding.cap_limit,
+            normal_weight: binding.normal_weight,
             normals: binding.normals.clone(),
             to_model: binding.to_model,
             to_mesh: binding.to_model.inverse(),
@@ -191,8 +200,8 @@ pub(super) fn instantiate(
 
 /// Limit translation before skinning. A normalized blend of translations of
 /// length <= cap is also limited to cap, including along the support fade.
-fn displacement(delta: Vec3, normal: Option<Vec3>, cap: f32) -> Vec3 {
-    let delta = normal.map_or(delta, |n| n * (0.85 * delta.dot(n)) + delta * 0.15);
+fn displacement(delta: Vec3, normal: Option<Vec3>, cap: f32, weight: f32) -> Vec3 {
+    let delta = normal.map_or(delta, |n| n * (weight * delta.dot(n)) + delta * (1.0 - weight));
     delta.clamp_length_max(cap)
 }
 
@@ -201,11 +210,11 @@ impl Motion {
         let rest = self.rest[i];
         let delta = self.to_model.transform_vector3(Vec3::from(solved.translation) - rest);
         let normal = self.normals.get(i - 1).copied();
-        let offset = self.to_mesh.transform_vector3(displacement(delta, normal, self.cap));
+        let offset = self.to_mesh.transform_vector3(displacement(delta, normal, self.cap, self.normal_weight));
         let offset = if normal.is_some() {
             // Scaled references still keep the visible surface close to fixed collision.
             let world_length = root.transform_vector3(offset).length();
-            offset * (4.0 / world_length.max(4.0))
+            offset * (self.cap_limit / world_length.max(self.cap_limit))
         } else {
             offset
         };
@@ -216,6 +225,7 @@ impl Motion {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cloth::tests::sheet_profile;
     use crate::cloth::{wind, ClothPlugin, Env, WIND_ACCEL};
     use bevy::asset::RenderAssetUsages;
     use bevy::mesh::Indices;
@@ -234,7 +244,7 @@ mod tests {
     #[test]
     fn tent_panel_pins_ridge_hem_and_frame_and_caps_the_skinned_motion() {
         let points = sheet(|x, z| Vec3::new(x as f32 * 20.0, 0.0, z as f32 * 20.0));
-        let panel = gen::placed(PlacedCloth::Tent, &points, None).unwrap();
+        let panel = gen::placed(PlacedCloth::Tent, &points, None, &sheet_profile()).unwrap();
         for i in 0..GRID {
             assert!(held(&panel, i, 0) && held(&panel, i, GRID - 1));
             assert!(held(&panel, 0, i) && held(&panel, GRID - 1, i));
@@ -283,7 +293,7 @@ mod tests {
         let candidate = PlacedClothCandidate::new(&model, 0, cell).unwrap();
         let mut meshes = Assets::default();
         let mut binds = Assets::default();
-        let binding = make_binding(&candidate, &mut meshes, &mut binds).unwrap();
+        let binding = make_binding(&candidate, &sheet_profile(), &mut meshes, &mut binds).unwrap();
 
         let source_mesh = Mesh3d(model.shapes[0].mesh.clone());
         let bounds = Aabb::from_min_max(Vec3::ZERO, Vec3::new(160.0, 0.0, 160.0));
@@ -328,25 +338,25 @@ mod tests {
     fn banner_checks_the_rod_against_the_cloth_top_in_model_space() {
         let points = sheet(|x, z| Vec3::new(x as f32 * 20.0, 0.0, z as f32 * 20.0 - 80.0));
         let rod = [Vec3::new(0.0, 0.0, 78.0), Vec3::new(160.0, 0.0, 82.0)];
-        let panel = gen::placed(PlacedCloth::Banner, &points, Some(&rod)).unwrap();
+        let panel = gen::placed(PlacedCloth::Banner, &points, Some(&rod), &sheet_profile()).unwrap();
         assert!((0..GRID).all(|x| held(&panel, x, GRID - 1)));
         assert!(!held(&panel, 4, 0));
         let misplaced = rod.map(|p| p - Vec3::Z * 80.0);
-        assert!(gen::placed(PlacedCloth::Banner, &points, Some(&misplaced)).is_none());
+        assert!(gen::placed(PlacedCloth::Banner, &points, Some(&misplaced), &sheet_profile()).is_none());
     }
 
     #[test]
     fn static_flag_selects_the_straighter_pole_edge_and_refuses_a_tie() {
         let flat = sheet(|x, z| Vec3::new(x as f32 * 30.0, 0.0, z as f32 * 10.0));
-        assert!(gen::placed(PlacedCloth::Flag, &flat, None).is_none());
+        assert!(gen::placed(PlacedCloth::Flag, &flat, None, &sheet_profile()).is_none());
         let wavy = sheet(|x, z| {
             let wave = if x == 0 { 0.0 } else { (z as f32 - 4.0) * 3.0 };
             Vec3::new(x as f32 * 30.0, wave, z as f32 * 10.0)
         });
-        let panel = gen::placed(PlacedCloth::Flag, &wavy, None).unwrap();
+        let panel = gen::placed(PlacedCloth::Flag, &wavy, None, &sheet_profile()).unwrap();
         assert!((0..GRID).all(|z| held(&panel, 0, z) && !held(&panel, GRID - 1, z)));
         let mirrored: Vec<_> = wavy.iter().map(|p| Vec3::new(-p.x, p.y, p.z)).collect();
-        let panel = gen::placed(PlacedCloth::Flag, &mirrored, None).unwrap();
+        let panel = gen::placed(PlacedCloth::Flag, &mirrored, None, &sheet_profile()).unwrap();
         assert!((0..GRID).all(|z| held(&panel, 0, z) && !held(&panel, GRID - 1, z)));
     }
 

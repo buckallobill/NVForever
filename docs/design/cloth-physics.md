@@ -119,6 +119,38 @@ Retire that unused `Env` input and its dedicated test. Keep native
 capsule and ground projection. Replace the old smoke's zero-rigs
 expectation with the positive and negative checks below.
 
+## Registering cloth with Code Mods (#7503)
+
+With no registrations, all meshes keep their ordinary draws. The
+[example mod](../../examples/codemods/cloth/main.luau) registers five
+outfits (including ARMO `0x00020429`) and sixteen placed meshes. Its
+`base_only` argument limits these registrations to the base mesh archive.
+
+Use API `0.4` with permission `anim.rig`. During gameplay init, call
+`cloth.register_outfit(path, base_only, region, drape)` or
+`cloth.register_placed(path, base_only, kind, sheet)`. Placed support
+kinds are `tent`, `banner` and `flag`. Pass false for `base_only` to
+allow loose files and replacement archives. Geometry, skeleton and
+static-source checks still apply. The last registration per normalized
+mesh path wins in load order. Use `cloth.disable(path)` to suppress an
+earlier registration. Removing a mod reveals earlier registrations.
+
+The [WIT records](../../schemas/codemod/wit-v04/cloth.wit) use game
+units and normalized weights. Luau uses underscores for hyphens. Copy
+the example tables and change fields before registering each path.
+`waist_pin` and `hem_pin` range from zero (free) to one (held by the
+original skin). `blend` sets the distance below the waist over which
+the weight changes smoothly. `near_leg_looseness` scales movement in
+the clearance band. `strip_enabled` permits separate skirt strips and
+`shared_hem` lets supported regions share a free hem on the same shape.
+
+Install the example folder under `codemods/`, enable it and grant
+`anim.rig`. Run with `--cloth-physics --codemod-dev` and leave
+`[CodeMods] File_Reload` enabled. Saving the Luau script replaces the
+mod's layer through the usual reload lifecycle. The next frame restores
+the source draws and retries classification, including previous rejects.
+The bundled Luau host must be rebuilt once to expose the new interface.
+
 ## Which items get cloth
 
 [documented] ARMO biped slots and worn models are described in

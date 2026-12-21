@@ -11,28 +11,7 @@
 
 use bevy::log::info;
 use bevy::math::{Affine3A, Vec2, Vec3};
-
-/// The generator's choices for one kind of shape.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct GenParams {
-    pub sectors: usize,
-    pub seg: f32,
-    pub blend: f32,
-    pub min_len: f32,
-    pub max_links: usize,
-    /// Physics of the links.
-    pub mass: f32,
-    pub damping: f32,
-    pub wind: f32,
-    pub radius: f32,
-    pub swing: f32,
-    pub stiffness: f32,
-    pub tie_slack: f32,
-    pub tie_stiffness: f32,
-}
-
-/// Chain calibration for coat tails and skirts [design].
-pub const DRAPE: GenParams = GenParams { sectors: 12, seg: 5.0, blend: 5.0, min_len: 8.0, max_links: 5, mass: 0.1, damping: 0.45, wind: 1.0, radius: 1.5, swing: 1.1, stiffness: 2.0, tie_slack: 1.2, tie_stiffness: 8.0 };
+use super::{Drape, Outfit, Region, Sheet};
 
 /// A generated bone: its rest world transform (root space) and parent: `None` for the
 /// anchor bone, else another generated bone's index.
@@ -80,15 +59,20 @@ pub struct Shape<'a> {
 }
 
 /// Rig `shape`; `None` when no sector reaches `min_len` below its top.
-pub fn generate(shape: Shape, p: GenParams) -> Option<Generated> {
+pub fn generate(shape: Shape, p: Drape) -> Option<Generated> {
     let Shape { points, own, own_joints, looseness, center, top, anchor } = shape;
-    let s = p.sectors.max(3);
+    let s = p.sectors as usize;
     let tau = std::f32::consts::TAU;
     let sector_of = |v: Vec3| {
         let a = (v.y - center.y).atan2(v.x - center.x).rem_euclid(tau);
         a / tau * s as f32
     };
-    let loose: Vec<f32> = points.iter().zip(looseness).map(|(v, l)| smooth((top - v.z) / p.blend.max(0.01)) * l.clamp(0.0, 1.0)).collect();
+    let loose: Vec<f32> = points.iter().zip(looseness).map(|(v, l)| {
+        if v.z >= top { return 0.0; }
+        let fade = smooth((top - v.z) / p.blend);
+        let free = (1.0 - p.waist_pin) * (1.0 - fade) + (1.0 - p.hem_pin) * fade;
+        free * l.clamp(0.0, 1.0)
+    }).collect();
     // Per sector, its loose vertices.
     let mut members: Vec<Vec<usize>> = vec![Vec::new(); s];
     for (i, v) in points.iter().enumerate() {
@@ -103,16 +87,16 @@ pub fn generate(shape: Shape, p: GenParams) -> Option<Generated> {
     for (k, m) in members.iter().enumerate() {
         let Some(low) = m.iter().map(|&i| points[i].z).reduce(f32::min) else { continue };
         let len = top - low;
-        if len < p.min_len || m.len() < 6 {
+        if len < p.min_len || m.len() < p.min_members as usize {
             continue;
         }
-        let links = ((len / p.seg).ceil() as usize).clamp(2, p.max_links.max(2));
+        let links = ((len / p.seg).ceil() as usize).clamp(2, p.max_links as usize);
         let seg = len / links as f32;
         let mut ids = Vec::new();
         let mut last_xy: Option<Vec2> = None;
         for j in 0..=links {
             let z = top - j as f32 * seg;
-            let near: Vec<Vec2> = m.iter().map(|&i| points[i]).filter(|v| (v.z - z).abs() <= seg * 0.75).map(|v| Vec2::new(v.x, v.y)).collect();
+            let near: Vec<Vec2> = m.iter().map(|&i| points[i]).filter(|v| (v.z - z).abs() <= seg * p.sample_span).map(|v| Vec2::new(v.x, v.y)).collect();
             let xy = if near.is_empty() {
                 last_xy.unwrap_or_else(|| {
                     let all: Vec<Vec2> = m.iter().map(|&i| Vec2::new(points[i].x, points[i].y)).collect();
@@ -237,18 +221,13 @@ pub(super) fn excluded_shape(name: &str) -> bool {
     ["meatcap", "gorecap", "pipboy", "wristband"].iter().any(|&prefix| name.starts_with(prefix))
 }
 
-const HIP_MARGIN: f32 = 2.0;
-const MIN_PANEL: usize = 8;
-const LEG_MARGIN: f32 = 2.5;
-const NEAR_LEG_LOOSENESS: f32 = 0.5;
-
 fn weight_on(weights: &[(u16, f32)], slots: impl Fn(u16) -> bool) -> f32 {
     weights.iter().filter(|(slot, _)| slots(*slot)).map(|(_, w)| w).sum()
 }
 
 /// A separate strip has no fitted trouser samples. Require a thin, supported surface
 /// near the waist with no substantial calf, foot or upper-body influence.
-fn skirt_strip(points: impl Iterator<Item = Vec3> + Clone, hip: f32) -> Option<f32> {
+fn skirt_strip(points: impl Iterator<Item = Vec3> + Clone, hip: f32, min_len: f32, r: &Region) -> Option<f32> {
     let first = points.clone().next()?;
     let axis = points.clone().map(|p| p.truncate() - first.truncate()).max_by(|a, b| a.length_squared().total_cmp(&b.length_squared())).unwrap_or_default();
     let side = axis.normalize_or_zero().perp();
@@ -259,8 +238,8 @@ fn skirt_strip(points: impl Iterator<Item = Vec3> + Clone, hip: f32) -> Option<f
             (lo.min(side), hi.max(side), bottom.min(p.z), top.max(p.z))
         },
     );
-    (axis.length() >= 2.0 && hi - lo <= 3.5 && (hip - 16.0..=hip + 1.0).contains(&top)
-        && top - bottom >= DRAPE.min_len).then_some(top)
+    (axis.length() >= r.strip_width && hi - lo <= r.strip_thickness && (hip - r.strip_below..=hip + r.strip_above).contains(&top)
+        && top - bottom >= min_len).then_some(top)
 }
 
 pub(super) struct Panel {
@@ -277,6 +256,7 @@ pub(super) fn classify(
     pelvis: u16,
     hip: f32,
     legs: Option<[LegSegment; 4]>,
+    tuning: &Outfit,
 ) -> Result<Panel, &'static str> {
     use std::collections::{HashMap, HashSet};
 
@@ -296,27 +276,32 @@ pub(super) fn classify(
     let drawn = points.iter().copied().zip(&used).filter_map(|(p, &used)| used.then_some(p));
     let upper = |j| j == pelvis || legs[..2].iter().any(|l| l.slot == Some(j));
     let lower = |j| upper(j) || legs[2..].iter().any(|l| l.slot == Some(j));
-    let strip_top = if weights.iter().zip(&used).all(|(w, &used)| !used || weight_on(w, upper) >= 0.95) {
-        skirt_strip(drawn, hip)
+    let rules = &tuning.rules;
+    let strip_top = if rules.strip_enabled && weights.iter().zip(&used).all(|(w, &used)| !used || weight_on(w, upper) >= rules.strip_weight) {
+        skirt_strip(drawn, hip, tuning.drape.min_len, rules)
     } else {
         None
     };
     let strip = strip_top.is_some();
-    // Use the lower quartile of strongly bound samples. The clearance margin and
+    // Use the requested quantile of strongly bound samples. The clearance margin and
     // the other leg's envelope both have to clear before a vertex can move.
     let radii = legs.map(|leg| {
         let mut samples: Vec<f32> = points.iter().zip(weights).zip(&used)
-            .filter(|&((p, w), &used)| used && p.z < hip && weight_on(w, |j| leg.slot == Some(j)) > 0.8)
+            .filter(|&((p, w), &used)| used && p.z < hip && weight_on(w, |j| leg.slot == Some(j)) > rules.sample_weight)
             .map(|((&p, _), _)| leg.radius(p))
             .collect();
         samples.sort_by(f32::total_cmp);
-        (samples.len() >= 8).then(|| samples[samples.len() / 4].max(1.0))
+        (samples.len() >= rules.min_samples as usize).then(|| {
+            let i = (samples.len() as f32 * rules.sample_quantile) as usize;
+            samples[i.min(samples.len() - 1)].max(rules.min_radius)
+        })
     });
     if !strip && radii.iter().any(Option::is_none) {
         return Err("insufficient fitted-leg samples");
     }
 
-    let top = strip_top.map_or(waist_top(hip), |seam| waist_top(hip).min(seam - 1.0));
+    let waist = hip - rules.hip_margin;
+    let top = strip_top.map_or(waist, |seam| waist.min(seam - rules.seam_margin));
     let mut welds = HashMap::new();
     let mut welded = vec![0; points.len()];
     let mut loose = vec![false; points.len()];
@@ -327,11 +312,11 @@ pub(super) fn classify(
         let id = *welds.entry(bits).or_insert(i);
         welded[i] = id;
         // A coat's panels hang close to the legs, so a vertex only has to be outside the
-        // fitted leg to join a region; the ones well clear of it (by `LEG_MARGIN`) are
-        // swung fully, those just outside it half as far.
-        let base = p.z < top && weight_on(w, lower) >= 0.85;
+        // fitted leg to join a region; the ones well clear of it (by `rules.leg_margin`) are
+        // swung fully, those just outside it use the near-leg weight.
+        let base = p.z < top && weight_on(w, lower) >= rules.lower_weight;
         let outside = strip || legs.iter().zip(radii).all(|(l, r)| l.radius(p) > r.unwrap_or_default());
-        let far = strip || legs.iter().zip(radii).all(|(l, r)| l.radius(p) > r.unwrap_or_default() + LEG_MARGIN);
+        let far = strip || legs.iter().zip(radii).all(|(l, r)| l.radius(p) > r.unwrap_or_default() + rules.leg_margin);
         loose[id] = true;
         eligible[id] &= base && outside;
         clear[id] &= base && far;
@@ -384,7 +369,7 @@ pub(super) fn classify(
             bottom = bottom.min(points[i].z);
             for &j in &adjacent[i] {
                 if !is_loose(j) {
-                    supported |= points[j].z >= points[i].z && weight_on(&weights[j], lower) >= 0.85;
+                    supported |= points[j].z >= points[i].z && weight_on(&weights[j], lower) >= rules.lower_weight;
                 } else if !visited[j] {
                     visited[j] = true;
                     panel.push(j);
@@ -393,9 +378,8 @@ pub(super) fn classify(
         }
         // A free hem is an open mesh edge low in the region. A real coat's lowest rows can
         // hug the legs (so they are not loose themselves) or sit ragged, so the edge may
-        // belong to a vertex next to the region and need only lie in the lowest quarter of
-        // the region's depth, not within 2 units of its very bottom.
-        let band = bottom + ((top - bottom) * 0.25).max(2.0);
+        // belong to a vertex next to the region within the configured hem band.
+        let band = bottom + ((top - bottom) * rules.hem_fraction).max(rules.hem_band);
         let mut member = vec![false; points.len()];
         for &i in &panel {
             member[i] = true;
@@ -413,15 +397,15 @@ pub(super) fn classify(
     // A coat's skirt breaks into several regions where it touches the legs, and only the
     // pieces holding the free hem would pass on their own. Once the shape has a hem, the
     // rest that hang from above and reach as deep take part too.
-    let has_hem = found.iter().any(|(panel, depth, supported, hem)| panel.len() >= MIN_PANEL && *depth >= DRAPE.min_len && *supported && *hem);
+    let has_hem = found.iter().any(|(panel, depth, supported, hem)| panel.len() >= rules.min_panel as usize && *depth >= tuning.drape.min_len && *supported && *hem);
     let mut kept = [0usize; 4];
     for (panel, depth, supported, hem) in found {
-        let big = panel.len() >= MIN_PANEL;
-        let deep = depth >= DRAPE.min_len;
+        let big = panel.len() >= rules.min_panel as usize;
+        let deep = depth >= tuning.drape.min_len;
         kept[0] += usize::from(!big);
         kept[1] += usize::from(big && !deep);
         kept[2] += usize::from(big && deep && !supported);
-        if big && deep && supported && (hem || has_hem) {
+        if big && deep && supported && (hem || rules.shared_hem && has_hem) {
             kept[3] += 1;
             for i in panel {
                 accepted[i] = true;
@@ -433,20 +417,20 @@ pub(super) fn classify(
         let eligible_count = (0..points.len()).filter(|&i| used[i] && is_loose(i)).count();
         let leg_samples = radii.map(|r| r.map(|r| (r * 10.0).round() / 10.0));
         // Of the drawn vertices below the waist and held by the legs, the least clearance
-        // past any leg's fitted radius, in bins: up to 0, 2.5 (the margin), 5, 10, beyond.
+        // past any leg's fitted radius, in bins: up to 0, the configured margin, 5, 10, beyond.
         let mut clearance = [0usize; 5];
-        for p in points.iter().enumerate().filter(|&(i, p)| used[i] && p.z < top && weight_on(&weights[i], lower) >= 0.85).map(|(_, p)| p) {
+        for p in points.iter().enumerate().filter(|&(i, p)| used[i] && p.z < top && weight_on(&weights[i], lower) >= rules.lower_weight).map(|(_, p)| p) {
             let least = legs.iter().zip(radii).map(|(l, r)| l.radius(*p) - r.unwrap_or_default()).fold(f32::INFINITY, f32::min);
             clearance[match least {
                 c if c <= 0.0 => 0,
-                c if c <= LEG_MARGIN => 1,
+                c if c <= rules.leg_margin => 1,
                 c if c <= 5.0 => 2,
                 c if c <= 10.0 => 3,
                 _ => 4,
             }] += 1;
         }
         info!(
-            "cloth: no loose region: {} drawn vertices of {}, {eligible_count} clear of the legs below the waist (top {top:.1}, hip {hip:.1}, strip {strip}), {regions} region(s), biggest {} vertices {:.1} deep, supported {}, free hem {}, leg radii {leg_samples:?}, clearance histogram (<=0, <=2.5, <=5, <=10, more) {clearance:?}",
+            "cloth: no loose region: {} drawn vertices of {}, {eligible_count} clear of the legs below the waist (top {top:.1}, hip {hip:.1}, strip {strip}), {regions} region(s), biggest {} vertices {:.1} deep, supported {}, free hem {}, leg radii {leg_samples:?}, clearance histogram (<=0, <=margin, <=5, <=10, more) {clearance:?}",
             used.iter().filter(|&&u| u).count(), points.len(), biggest.0, biggest.1, biggest.2, biggest.3,
         );
         return Err("no supported loose region with a free hem");
@@ -455,11 +439,11 @@ pub(super) fn classify(
         let accepted_count = (0..points.len()).filter(|&i| used[i] && accepted[welded[i]]).count();
         let eligible_count = (0..points.len()).filter(|&i| used[i] && is_loose(i)).count();
         let mut clearance = [0usize; 5];
-        for p in points.iter().enumerate().filter(|&(i, p)| used[i] && p.z < top && weight_on(&weights[i], lower) >= 0.85).map(|(_, p)| p) {
+        for p in points.iter().enumerate().filter(|&(i, p)| used[i] && p.z < top && weight_on(&weights[i], lower) >= rules.lower_weight).map(|(_, p)| p) {
             let least = legs.iter().zip(radii).map(|(l, r)| l.radius(*p) - r.unwrap_or_default()).fold(f32::INFINITY, f32::min);
             clearance[match least {
                 c if c <= 0.0 => 0,
-                c if c <= LEG_MARGIN => 1,
+                c if c <= rules.leg_margin => 1,
                 c if c <= 5.0 => 2,
                 c if c <= 10.0 => 3,
                 _ => 4,
@@ -471,13 +455,9 @@ pub(super) fn classify(
         );
     }
     Ok(Panel {
-        looseness: welded.iter().zip(used).map(|(&i, used)| if used && accepted[i] { if clear[i] { 1.0 } else { NEAR_LEG_LOOSENESS } } else { 0.0 }).collect(),
+        looseness: welded.iter().zip(used).map(|(&i, used)| if used && accepted[i] { if clear[i] { 1.0 } else { rules.near_leg_looseness } } else { 0.0 }).collect(),
         top,
     })
-}
-
-fn waist_top(hip: f32) -> f32 {
-    hip - HIP_MARGIN
 }
 
 /// Placed support geometry and the vertex displacement limit in model units.
@@ -531,12 +511,12 @@ fn horizontal_axis(points: &[Vec3]) -> Vec2 {
     Vec2::new(cos, sin)
 }
 
-fn flag_support(points: &[Vec3], axis: Vec2, sides: [f32; 2], height: f32) -> Option<usize> {
+fn flag_support(points: &[Vec3], axis: Vec2, sides: [f32; 2], height: f32, sheet: &Sheet) -> Option<usize> {
     let width = sides[1] - sides[0];
     let scores = sides.map(|edge| {
-        let members: Vec<_> = points.iter().filter(|p| (p.truncate().dot(axis) - edge).abs() <= width * 0.06).collect();
+        let members: Vec<_> = points.iter().filter(|p| (p.truncate().dot(axis) - edge).abs() <= width * sheet.edge_fraction).collect();
         let (lo, hi) = extent(members.iter().map(|p| p.z));
-        if hi - lo < height * 0.65 || !members.iter().any(|p| p.z > lo + height * 0.12 && p.z < hi - height * 0.12) {
+        if hi - lo < height * sheet.pole_height || !members.iter().any(|p| p.z > lo + height * sheet.pole_inset && p.z < hi - height * sheet.pole_inset) {
             return f32::INFINITY;
         }
         let (u, v) = extent(members.iter().map(|p| p.truncate().dot(axis)));
@@ -544,13 +524,13 @@ fn flag_support(points: &[Vec3], axis: Vec2, sides: [f32; 2], height: f32) -> Op
         Vec2::new(v - u, b - a).length()
     });
     let best = usize::from(scores[1] < scores[0]);
-    (scores[best] <= width * 0.035 && scores[best] + width * 0.015 < scores[1 - best]).then_some(best)
+    (scores[best] <= width * sheet.pole_width && scores[best] + width * sheet.pole_gap < scores[1 - best]).then_some(best)
 }
 
-fn rod_support(points: &[Vec3], rod: &[Vec3], axis: Vec2, top: f32, width: f32, height: f32) -> bool {
+fn rod_support(points: &[Vec3], rod: &[Vec3], axis: Vec2, top: f32, width: f32, height: f32, sheet: &Sheet) -> bool {
     let (low, high) = extent(rod.iter().map(|p| p.z));
-    let margin = (height * 0.06).clamp(2.0, 12.0);
-    if rod.is_empty() || rod.iter().any(|p| !p.is_finite()) || high - low > height * 0.18 || top < low - margin || top > high + margin {
+    let margin = (height * sheet.rod_margin).clamp(sheet.rod_min, sheet.rod_max);
+    if rod.is_empty() || rod.iter().any(|p| !p.is_finite()) || high - low > height * sheet.rod_height || top < low - margin || top > high + margin {
         return false;
     }
     let edge = || points.iter().filter(|p| top - p.z <= margin);
@@ -559,11 +539,8 @@ fn rod_support(points: &[Vec3], rod: &[Vec3], axis: Vec2, top: f32, width: f32, 
     let across = axis.perp();
     let (near, far) = extent(edge().map(|p| p.truncate().dot(across)));
     let (c, d) = extent(rod.iter().map(|p| p.truncate().dot(across)));
-    b.min(right) - a.max(left) >= width * 0.55 && c <= far + margin && d >= near - margin
+    b.min(right) - a.max(left) >= width * sheet.rod_overlap && c <= far + margin && d >= near - margin
 }
-
-const STRIPS: usize = 5;
-const KNOTS: usize = 5;
 
 /// Derive supports in game space, then lay open strips from the support through
 /// the sheet. Equal positions get equal bindings across duplicated render seams.
@@ -571,6 +548,7 @@ pub(super) fn placed(
     kind: nvf_assets::model::PlacedCloth,
     points: &[Vec3],
     rod: Option<&[Vec3]>,
+    sheet: &Sheet,
 ) -> Option<PlacedPanel> {
     use nvf_assets::model::PlacedCloth::{Banner, Flag, Tent};
     if !(12..=4096).contains(&points.len()) || points.iter().any(|p| !p.is_finite()) {
@@ -582,12 +560,13 @@ pub(super) fn placed(
     let (bottom, top) = extent(points.iter().map(|p| p.z));
     let width = right - left;
     let height = top - bottom;
-    if width.min(height) < 12.0 || !width.max(height).is_finite() {
+    let (strips, knots) = (sheet.strips as usize, sheet.knots as usize);
+    if width.min(height) < sheet.min_span || !width.max(height).is_finite() {
         return None;
     }
     let pole = match kind {
-        Flag => flag_support(points, axis, [left, right], height)?,
-        Banner if !rod_support(points, rod?, axis, top, width, height) => return None,
+        Flag => flag_support(points, axis, [left, right], height, sheet)?,
+        Banner if !rod_support(points, rod?, axis, top, width, height, sheet) => return None,
         _ => 0,
     };
     let coordinates = |p: Vec3| {
@@ -601,15 +580,15 @@ pub(super) fn placed(
     let hull = if kind == Tent { plan_hull(points) } else { Vec::new() };
     let (rear, front) = extent(points.iter().map(|p| p.truncate().dot(axis.perp())));
     let span = width.min(height);
-    let frame_margin = (span * 0.025).clamp(1.0, 6.0);
+    let frame_margin = (span * sheet.frame_margin).clamp(sheet.frame_min, sheet.frame_max);
     let fade = |p: Vec3| {
         let uv = coordinates(p);
         let (distance, margin) = match kind {
             Banner => (top - p.z, frame_margin),
-            Flag => (uv.y * width, width * 0.06),
+            Flag => (uv.y * width, width * sheet.edge_fraction),
             Tent => {
                 let along = uv.x.min(1.0 - uv.x) * width;
-                let edge = if hull.len() >= 3 && front - rear > span * 0.12 {
+                let edge = if hull.len() >= 3 && front - rear > span * sheet.hull_depth {
                     hull.iter().zip(hull.iter().cycle().skip(1)).map(|(&a, &b)| {
                         cross((b - a).normalize_or_zero(), p.truncate() - a).abs()
                     }).fold(along, f32::min)
@@ -619,20 +598,20 @@ pub(super) fn placed(
                 (edge.min(top - p.z).min(p.z - bottom), frame_margin)
             }
         };
-        smooth((distance - margin) / (span * 0.12))
+        smooth((distance - margin) / (span * sheet.fade))
     };
     let looseness: Vec<_> = points.iter().copied().map(fade).collect();
-    if points.iter().zip(&looseness).filter(|&(_, &weight)| weight > 0.2)
-        .map(|(p, _)| p.to_array().map(f32::to_bits)).collect::<std::collections::HashSet<_>>().len() < 6
+    if points.iter().zip(&looseness).filter(|&(_, &weight)| weight > sheet.min_free)
+        .map(|(p, _)| p.to_array().map(f32::to_bits)).collect::<std::collections::HashSet<_>>().len() < sheet.min_members as usize
     {
         return None;
     }
 
     let uv: Vec<_> = points.iter().copied().map(coordinates).collect();
     let mut generated = Generated::default();
-    for strip in 0..STRIPS {
-        for row in 0..KNOTS {
-            let target = Vec2::new(strip as f32 / (STRIPS - 1) as f32, row as f32 / (KNOTS - 1) as f32);
+    for strip in 0..strips {
+        for row in 0..knots {
+            let target = Vec2::new(strip as f32 / (strips - 1) as f32, row as f32 / (knots - 1) as f32);
             let mut closest = f32::INFINITY;
             let mut depth = 0.0;
             for (&p, &coord) in points.iter().zip(&uv) {
@@ -649,37 +628,37 @@ pub(super) fn placed(
             let xy = axis * (left + lateral * width) + axis.perp() * depth;
             let rest = Affine3A::from_translation(xy.extend(top - down * height));
             let i = generated.bones.len();
-            let edge = kind == Tent && (strip == 0 || strip + 1 == STRIPS || row + 1 == KNOTS);
+            let edge = kind == Tent && (strip == 0 || strip + 1 == strips || row + 1 == knots);
             let dynamic = row > 0 && !edge;
             let parent = dynamic.then(|| i - 1);
             generated.bones.push(GenBone { rest, parent, dynamic });
             if let Some(parent) = parent {
                 generated.joints.push((i, parent));
-            } else if kind == Tent && row + 1 == KNOTS {
+            } else if kind == Tent && row + 1 == knots {
                 generated.ties.push((i - 1, i));
             }
             if strip > 0 {
-                generated.ties.push((i, i - KNOTS));
+                generated.ties.push((i, i - knots));
             }
         }
     }
-    let knot = |strip: usize, row: usize| strip * KNOTS + row;
+    let knot = |strip: usize, row: usize| strip * knots + row;
     let position = |strip, row| Vec3::from(generated.bones[knot(strip, row)].rest.translation);
     let mut normals = Vec::new();
     if kind == Tent {
-        for strip in 0..STRIPS {
-            for row in 0..KNOTS {
-                let across = position((strip + 1).min(STRIPS - 1), row) - position(strip.saturating_sub(1), row);
-                let down = position(strip, (row + 1).min(KNOTS - 1)) - position(strip, row.saturating_sub(1));
+        for strip in 0..strips {
+            for row in 0..knots {
+                let across = position((strip + 1).min(strips - 1), row) - position(strip.saturating_sub(1), row);
+                let down = position(strip, (row + 1).min(knots - 1)) - position(strip, row.saturating_sub(1));
                 normals.push(across.cross(down).normalize_or_zero());
             }
         }
     }
     for (coord, free) in uv.into_iter().zip(looseness) {
-        let s = coord.x.clamp(0.0, 1.0) * (STRIPS - 1) as f32;
-        let r = coord.y.clamp(0.0, 1.0) * (KNOTS - 1) as f32;
-        let strip = (s as usize).min(STRIPS - 2);
-        let row = (r as usize).min(KNOTS - 2);
+        let s = coord.x.clamp(0.0, 1.0) * (strips - 1) as f32;
+        let r = coord.y.clamp(0.0, 1.0) * (knots - 1) as f32;
+        let strip = (s as usize).min(strips - 2);
+        let row = (r as usize).min(knots - 2);
         let (u, v) = (s - strip as f32, r - row as f32);
         let mut pairs = vec![(0, 1.0 - free)];
         let triangle = if u + v <= 1.0 {
@@ -692,9 +671,9 @@ pub(super) fn placed(
     }
 
     let cap = match kind {
-        Tent => (span * 0.03).min(4.0),
-        Banner => height * 0.08,
-        Flag => width * 0.08,
+        Tent => (span * sheet.cap_fraction).min(sheet.cap_limit),
+        Banner => height * sheet.cap_fraction,
+        Flag => width * sheet.cap_fraction,
     };
     Some(PlacedPanel { generated, cap, normals })
 }
@@ -702,6 +681,7 @@ pub(super) fn placed(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cloth::tests::outfit as defaults;
 
     fn shape<'a>(points: &'a [Vec3], own: &'a [Vec<(u16, f32)>], own_joints: usize, looseness: &'a [f32]) -> Shape<'a> {
         Shape { points, own, own_joints, looseness, center: Vec2::ZERO, top: 5.0, anchor: Affine3A::IDENTITY }
@@ -723,9 +703,9 @@ mod tests {
     fn hanging_drape_gets_chains_and_the_top_keeps_its_bone() {
         let pts = cylinder();
         let own = vec![vec![(0u16, 1.0)]; pts.len()];
-        let g = generate(shape(&pts, &own, 1, &vec![1.0; pts.len()]), DRAPE).expect("rigged");
+        let g = generate(shape(&pts, &own, 1, &vec![1.0; pts.len()]), defaults().drape).expect("rigged");
         let anchors = g.bones.iter().filter(|b| !b.dynamic).count();
-        assert_eq!(anchors, DRAPE.sectors);
+        assert_eq!(anchors, defaults().drape.sectors as usize);
         assert!(g.bones.iter().all(|b| b.dynamic == b.parent.is_some()));
         assert_eq!(g.joints.len(), g.bones.len() - anchors);
         for (v, w) in pts.iter().zip(&g.weights) {
@@ -744,17 +724,28 @@ mod tests {
     }
 
     #[test]
+    fn pinning_the_hem_and_waist_keeps_the_original_skin() {
+        let points = cylinder();
+        let own = vec![vec![(0, 1.0)]; points.len()];
+        let mut links = defaults().drape;
+        let free = vec![1.0; points.len()];
+        assert!(generate(shape(&points, &own, 1, &free), links).is_some());
+        links.hem_pin = 1.0;
+        assert!(generate(shape(&points, &own, 1, &free), links).is_none());
+    }
+
+    #[test]
     fn short_drape_gets_nothing() {
         let pts: Vec<Vec3> = cylinder().into_iter().filter(|v| v.z > 3.0).collect();
         let own = vec![vec![(0u16, 1.0)]; pts.len()];
-        assert!(generate(shape(&pts, &own, 1, &vec![1.0; pts.len()]), DRAPE).is_none());
+        assert!(generate(shape(&pts, &own, 1, &vec![1.0; pts.len()]), defaults().drape).is_none());
     }
 
     #[test]
     fn held_vertices_keep_their_own_weights() {
         let pts = cylinder();
         let own = vec![vec![(0u16, 0.5), (1u16, 0.5)]; pts.len()];
-        let g = generate(shape(&pts, &own, 2, &vec![0.0; pts.len()]), DRAPE);
+        let g = generate(shape(&pts, &own, 2, &vec![0.0; pts.len()]), defaults().drape);
         assert!(g.is_none(), "nothing loose: no chains");
     }
 
@@ -819,8 +810,35 @@ mod tests {
         }
 
         fn classify(&self, legs: Option<[LegSegment; 4]>) -> Result<Vec<f32>, &'static str> {
-            classify(&self.points, &self.weights, &self.indices, 0, 40.0, legs).map(|panel| panel.looseness)
+            classify(&self.points, &self.weights, &self.indices, 0, 40.0, legs, &defaults()).map(|panel| panel.looseness)
         }
+    }
+
+    #[test]
+    fn reloaded_panel_threshold_changes_the_next_classification() {
+        let mut mesh = Fixture::fitted_legs();
+        mesh.add_panel(0.8);
+        use crate::cloth::{Profiles, Registration};
+        let path = r"meshes\test.nif";
+        let layer = |t: Outfit| std::sync::Arc::<crate::cloth::Registrations>::new([(path.to_owned(), Registration::Outfit {
+            base_only: false, rules: t.rules, links: t.drape,
+        })].into());
+        let mut profiles = Profiles::default();
+        let accepted = |profiles: &Profiles| profiles.outfits.get(path).is_some_and(|tuning| {
+            classify(&mesh.points, &mesh.weights, &mesh.indices, 0, 40.0, Some(legs()), tuning).is_ok()
+        });
+        assert!(!accepted(&profiles));
+        let first = layer(defaults());
+        profiles.resolve(vec![first.clone()], |_| false);
+        assert!(accepted(&profiles));
+        let mut changed = defaults();
+        changed.rules.min_panel = 10000;
+        profiles.resolve(vec![first.clone(), layer(changed)], |_| false);
+        assert!(!accepted(&profiles));
+        profiles.resolve(vec![first], |_| false);
+        assert!(accepted(&profiles));
+        profiles.resolve(vec![], |_| false);
+        assert!(!accepted(&profiles));
     }
 
     #[test]
@@ -843,15 +861,15 @@ mod tests {
             own_joints: 5,
             looseness: &loose,
             center: Vec2::ZERO,
-            top: waist_top(40.0),
+            top: 40.0 - defaults().rules.hip_margin,
             anchor,
-        }, DRAPE).unwrap();
+        }, defaults().drape).unwrap();
         for (actual, original) in generated.weights.iter().zip(&mesh.weights).take(fitted + 4) {
             assert_eq!(&actual[..original.len()], original);
         }
         let pins: Vec<_> = generated.bones.iter().filter(|b| b.parent.is_none()).collect();
         assert!(!pins.is_empty());
-        assert!(pins.iter().all(|b| !b.dynamic && b.rest.translation.z == waist_top(40.0)));
+        assert!(pins.iter().all(|b| !b.dynamic && b.rest.translation.z == (40.0 - defaults().rules.hip_margin)));
         assert!(generated.weights.last().unwrap().iter().any(|&(j, w)| j >= 5 && w > 0.0));
     }
 
@@ -865,7 +883,7 @@ mod tests {
         for p in &mut mesh.points {
             p.z -= 8.0;
         }
-        let panel = classify(&mesh.points, &mesh.weights, &mesh.indices, 0, 40.0, Some(legs())).unwrap();
+        let panel = classify(&mesh.points, &mesh.weights, &mesh.indices, 0, 40.0, Some(legs()), &defaults()).unwrap();
         assert_eq!(panel.top, 31.0);
         assert_eq!(&panel.looseness[..4], &[0.0; 4]);
     }

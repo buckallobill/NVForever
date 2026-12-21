@@ -3570,18 +3570,10 @@ pub fn spawn_model(
         }
         let ordinary_draw = !scenery && !p.imposter && !billboard && stages.is_none() && posed.is_none();
         let candidate = nvf_assets::model::PlacedClothCandidate::new(&model, index, parent);
-        if model.placed_cloth.is_some() || ["tent", "banner", "flag"].iter().any(|k| path.to_ascii_lowercase().contains(*k)) {
-            static TOLD: std::sync::Mutex<Option<HashSet<(String, bool)>>> = std::sync::Mutex::new(None);
-            let inserted = candidate.is_some() && ordinary_draw;
-            if TOLD.lock().unwrap_or_else(|p| p.into_inner()).get_or_insert_with(HashSet::new).insert((path.clone(), inserted)) {
-                info!(
-                    "cloth: placed candidate {path} shape {index}: inserted {inserted} (placed_cloth {:?}, candidate {}, ordinary_draw {ordinary_draw}: scenery {scenery}, imposter {}, billboard {billboard}, stages {}, posed {})",
-                    model.placed_cloth, candidate.is_some(), p.imposter, stages.is_some(), posed.is_some()
-                );
-            }
-        }
         if let Some(candidate) = candidate.filter(|_| ordinary_draw) {
             commands.entity(e).insert(candidate);
+        } else if ordinary_draw && models.data.cloth.watch {
+            commands.entity(e).insert(nvf_assets::model::ClothWatch::new(&path, s, parent));
         }
         #[cfg(any(test, debug_assertions, feature = "dev-aids"))]
         if s.external_emittance && !scenery && !billboard && posed.is_none()

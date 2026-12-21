@@ -305,6 +305,7 @@ function on_init()
     assert(anim_ik.set_rig_chain == nil)
     assert(anim_ik.drive_rig_chain == nil)
     assert(anim_ik.clear_rig_chain == nil)
+    assert(cloth == nil)
 end
 "#),
         );
@@ -403,6 +404,32 @@ function-prefix = "Chains_"
         let msg = format!("{err:#}");
         assert!(!msg.contains("requires api"), "api 0.4 wrongly refused: {msg}");
     }
+}
+
+#[test]
+fn cloth_example_replaces_its_registrations_on_reload() {
+    let tmp = tempdir().unwrap();
+    let source = include_str!("../../../../examples/codemods/cloth/main.luau");
+    let package = |script: &str| write_p5_package(
+        tmp.path(), "cloth", "0.4", r#""anim.rig""#, GuestKind::Luau, Some(script),
+    );
+    let (mut host, _, fixture) = run_pkg(tmp.path(), package(source));
+    let mut game = fixture.game();
+    let layer = host.cloth_layers().next().unwrap().clone();
+    assert_eq!(layer.len(), 21);
+    // ARMO 0x00020429.
+    let path = r"meshes\armor\lucassimms\m\outfitm.nif";
+    let cloth::Registration::Outfit { rules, links, .. } = &layer[path] else { panic!() };
+    assert_eq!((rules.leg_margin, rules.near_leg_looseness), (2.5, 0.5));
+    assert_eq!((rules.min_panel, links.sectors), (8, 12));
+
+    let edited = source.replace("min_panel = 8,", "min_panel = 42,");
+    host.reload_in_game(&package(&edited), &mut game).unwrap();
+    let current = host.cloth_layers().next().unwrap();
+    let cloth::Registration::Outfit { rules, .. } = &current[path] else { panic!() };
+    assert_eq!(rules.min_panel, 42);
+    host.reload_in_game(&package("function on_init() end"), &mut game).unwrap();
+    assert!(host.cloth_layers().next().is_none());
 }
 
 #[test]

@@ -103,6 +103,14 @@ permissions = ["events", "audio.radio"]
   navmesh regions, emitting `events-v04::prop-stage-changed` and
   `prop-fractured`.
 
+## Cloth registration
+
+The `nvforever:api/cloth@0.4.0` interface uses `anim.rig` during gameplay
+init. Rust guests use `nvforever_codemod::v04::cloth`. Luau exposes
+`cloth.register_outfit`, `cloth.register_placed` and `cloth.disable`.
+See the [registration rules](../design/cloth-physics.md#registering-cloth-with-code-mods-7503)
+and [complete Luau example](../../examples/codemods/cloth/main.luau).
+
 ## Secondary chains
 
 With `api = "0.4"` or newer and the `anim.rig` permission, declare a chain

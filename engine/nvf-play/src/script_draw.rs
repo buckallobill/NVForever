@@ -320,6 +320,8 @@ pub(crate) fn sync(
                                     && s.node.and_then(|n| nvf_assets::model::damage_stages_of(&model.nodes, n)).is_none();
                                 if let Some(candidate) = nvf_assets::model::PlacedClothCandidate::new(&model, index, cell_e).filter(|_| ordinary_exterior) {
                                     commands.entity(e).insert(candidate);
+                                } else if ordinary_exterior && models.data.cloth.watch {
+                                    commands.entity(e).insert(nvf_assets::model::ClothWatch::new(&d.path, s, cell_e));
                                 }
                                 if let Some(x) = d.placement.emittance.filter(|_| s.external_emittance) {
                                     commands.entity(e).insert(WantsEmittance(x));

@@ -652,7 +652,7 @@ pub fn part_uses(a: &Appearance, world: &ActorWorld, ctx: &mut ActorCtx, stats: 
         hidden_shapes.extend(part.shapes.iter().filter_map(|s| s.name.clone().filter(|n| fnv_actor::mesh::hidden_for_pipboy(n, pipboy))));
         let cloth_skeleton = (p.role == "armor"
             && world.actors.armors.get(&p.form).is_some_and(|armor| armor.slots & fnv_actor::resolve::slot::UPPER_BODY != 0)
-            && crate::cloth::reviewed_path(&part.path)
+            && (ctx.models.data.cloth.watch || ctx.models.data.cloth.outfits.contains(&part.path))
             && meshes.iter().all(Option::is_none))
             .then(|| ctx.skeleton(&a.skeleton))
             .flatten();

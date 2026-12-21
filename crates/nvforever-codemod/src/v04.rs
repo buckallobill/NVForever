@@ -85,6 +85,8 @@ pub mod bindings {
     });
 }
 
+pub mod cloth;
+
 pub use anim_events::AnimKey;
 pub use rig_chains::{RigChainDrive, RigChainSpec};
 pub use bindings::nvforever::api0_4_0::{

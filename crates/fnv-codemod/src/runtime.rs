@@ -41,6 +41,7 @@ mod v02;
 mod v03;
 mod v031;
 mod v04;
+pub use v04::cloth;
 mod motion;
 pub(crate) mod motion_workers;
 pub use motion::{MotionCallError, MotionPrepared, PoseFinalized};
@@ -258,6 +259,7 @@ impl ResourceLimiter for Limits {
 }
 
 struct Data {
+    cloth: Arc<cloth::Registrations>,
     id: String,
     time: GameTime,
     rng: SharedRng,
@@ -438,6 +440,7 @@ fn finish_interop_linker(mut linker: Linker<Data>) -> Result<Linker<Data>> {
 /// and the motion interfaces (docs/design/code-mods-0.4-animation.md).
 fn v04_linker(engine: &Engine) -> Result<Linker<Data>> {
     let mut linker = Linker::new(engine);
+    cloth::api::add_to_linker::<_, HasSelf<_>>(&mut linker, |data| data)?;
     v04::CodeModHostV04::add_to_linker::<_, HasSelf<_>>(&mut linker, |data| data)?;
     finish_interop_linker(linker)
 }
@@ -1668,6 +1671,7 @@ impl Host {
                 prefix: manifest.function_prefix.clone(),
                 mod_index: start.identity.index,
                 instance_id: start.identity.id,
+                cloth: Default::default(),
                 init: false,
                 storage,
                 extensions,
@@ -2105,6 +2109,7 @@ impl Host {
                 prefix: String::new(),
                 mod_index: usize::MAX,
                 instance_id: 0,
+                cloth: Default::default(),
                 init: true,
                 storage: BTreeMap::new(),
                 extensions: extensions::State::default(),
@@ -2673,6 +2678,14 @@ impl Host {
             self.engine_frame = Some(frame);
         }
         self.begin_frame(time);
+    }
+
+    /// Only successfully initialized, still-live gameplay stores contribute.
+    pub fn cloth_layers(&self) -> impl Iterator<Item = &Arc<cloth::Registrations>> {
+        self.mods.iter().filter_map(|module| {
+            let layer = &module.gameplay.as_ref()?.store.data().cloth;
+            (!layer.is_empty()).then_some(layer)
+        })
     }
 
     pub fn gameplay_active(&self, id: &str) -> bool {

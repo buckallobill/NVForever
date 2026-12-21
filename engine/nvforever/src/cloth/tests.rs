@@ -1,6 +1,60 @@
 use super::*;
 use bevy::asset::RenderAssetUsages;
 
+// Synthetic profiles for the grid and cylinder fixtures.
+pub(super) fn outfit() -> Outfit {
+    Outfit {
+        rules: Region {
+            leg_margin: 1.75, near_leg_looseness: 0.4, hip_margin: 1.5,
+            min_panel: 5, strip_width: 1.0, strip_thickness: 2.0,
+            strip_below: 12.0, strip_above: 0.0, strip_weight: 0.9,
+            seam_margin: 1.0, sample_weight: 0.75, min_samples: 6,
+            sample_quantile: 0.3,
+            min_radius: 1.0, lower_weight: 0.8, hem_fraction: 0.2,
+            hem_band: 2.0, strip_enabled: true, shared_hem: true,
+        },
+        drape: Drape {
+            sectors: 8, seg: 4.0, blend: 4.0,
+            waist_pin: 1.0, hem_pin: 0.0,
+            min_len: 6.0, max_links: 4, min_members: 4,
+            sample_span: 0.75, mass: 1.0, damping: 0.42,
+            wind: 0.0, radius: 1.0, swing: 1.0,
+            stiffness: 1.0, tie_slack: 1.0, tie_stiffness: 1.0,
+        },
+    }
+}
+
+pub(super) fn sheet_profile() -> Sheet {
+    Sheet {
+        strips: 4, knots: 6, min_span: 10.0,
+        edge_fraction: 0.05, pole_height: 0.6, pole_inset: 0.1,
+        pole_width: 0.04, pole_gap: 0.01, rod_margin: 0.05,
+        rod_min: 1.0, rod_max: 10.0, rod_height: 0.15,
+        rod_overlap: 0.5, frame_margin: 0.02, frame_min: 1.0,
+        frame_max: 4.0, hull_depth: 0.1, fade: 0.1,
+        min_free: 0.1, min_members: 4, cap_fraction: 0.05,
+        cap_limit: 4.0, normal_weight: 0.8, damping: 0.8,
+        wind: 5.0, swing: 0.4, stiffness: 10.0,
+        tie_slack: 0.2, tie_stiffness: 15.0,
+    }
+}
+
+#[test]
+fn registration_layers_restore_prior_paths_and_respect_source() {
+    let mut profiles = Profiles::default();
+    let path = r"meshes\sheet.nif";
+    let layer = |entry| Arc::new(Registrations::from([(path.to_owned(), entry)]));
+    let first = layer(Registration::Placed {
+        base_only: true, kind: Support::Flag, panel: sheet_profile(),
+    });
+    let disabled = layer(Registration::Disabled);
+    assert!(profiles.resolve(vec![first.clone()], |_| false).placed.is_empty());
+    assert!(profiles.resolve(vec![first.clone(), disabled], |_| true).placed.is_empty());
+    assert_eq!(profiles.resolve(vec![first], |_| true).placed[path], PlacedCloth::Flag);
+    assert!(profiles.resolve(Vec::new(), |_| true).placed.is_empty());
+    assert!(profiles.sheets.is_empty());
+}
+
 #[test]
 fn one_mesh_with_two_skeletons_has_two_cache_entries() {
     let id = AssetId::<Mesh>::default();
