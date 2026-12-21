@@ -3545,6 +3545,28 @@ fn install_vehicles(lua: &Lua) -> Result<()> {
             Err(e) => multi_err(lua, e),
         })?,
     )?;
+    if crate::api_version_tuple() >= (0, 4, 0) {
+        use nvforever_codemod::v04::ride_crash;
+        lib.set("set_crash_tolerance", lua.create_function(|lua, (v, t): (Value, Table)| {
+            let limits = ride_crash::CrashTolerance {
+                min_impact_speed: t.get("min_impact_speed")?,
+                head_on_angle: t.get("head_on_angle")?,
+                max_land_fall_speed: t.get("max_land_fall_speed")?,
+                max_land_pitch: t.get("max_land_pitch")?,
+                max_land_lean: t.get("max_land_lean")?,
+                max_land_yaw: t.get("max_land_yaw")?,
+                flip_angle: t.get("flip_angle")?,
+                min_melee_damage: t.get("min_melee_damage")?,
+                min_power_damage: t.get("min_power_damage")?,
+                min_blast_damage: t.get("min_blast_damage")?,
+                max_blast_distance: t.get("max_blast_distance")?,
+            };
+            match ride_crash::set_crash_tolerance(handle(&v)?, limits) {
+                Ok(()) => multi_ok_unit(),
+                Err(e) => multi_err(lua, e),
+            }
+        })?)?;
+    }
     lib.set("set_power_limit", lua.create_function(|lua, (v, limit): (Value, f32)| {
         match vehicles::set_power_limit(handle(&v)?, limit) {
             Ok(()) => multi_ok_unit(),

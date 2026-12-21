@@ -546,7 +546,6 @@ pub struct Host {
     linker: Linker<Data>,
     linker_v02: Linker<Data>,
     linker_v03: Linker<Data>,
-    script_linker_v031: Linker<Data>,
     script_linker_v04: Linker<Data>,
     linker_v031: Linker<Data>,
     linker_v04: Linker<Data>,
@@ -720,7 +719,6 @@ impl Host {
         let linker_v02 = v02_linker(engine)?;
         let linker_v03 = v03_linker(engine)?;
         let script_engine = script_host_engine()?;
-        let script_linker_v031 = v031_linker(script_engine)?;
         let script_linker_v04 = v04_linker(script_engine)?;
         let linker_v031 = v031_linker(engine)?;
         let linker_v04 = v04_linker(engine)?;
@@ -739,7 +737,6 @@ impl Host {
             linker,
             linker_v02,
             linker_v03,
-            script_linker_v031,
             script_linker_v04,
             linker_v031,
             linker_v04,
@@ -1111,7 +1108,7 @@ impl Host {
             None if is_script_host => (script_host::component(engine)?, false),
             None => (Component::new(engine, bytes)?, false),
         };
-        // Trusted bundled script hosts import the unified 0.3 world and gate 0.2/0.3
+        // Trusted bundled script hosts share the latest linker and gate versioned
         // APIs at runtime on `codemod.api-version()` (with host defense-in-depth).
         // Untrusted Wasm components are strictly checked against their manifest API.
         let import_api = if is_script_host { ApiVersion::V04 } else { api };
@@ -1260,7 +1257,7 @@ impl Host {
                 )
             }
             (ApiVersion::V031, _) | (ApiVersion::V01 | ApiVersion::V02 | ApiVersion::V03, true) => {
-                let linker = if is_script_host { &self.script_linker_v031 } else { &self.linker_v031 };
+                let linker = if is_script_host { &self.script_linker_v04 } else { &self.linker_v031 };
                 let pre = linker
                     .instantiate_pre(&component)
                     .map_err(|e| e.context("link component imports"))?;
@@ -2171,7 +2168,7 @@ impl Host {
         let component = script_host::component(self.script_engine)
             .map_err(|e| format!("failed to load {} REPL host: {e:#}", runtime.label()))?;
         let pre = self
-            .script_linker_v031
+            .script_linker_v04
             .instantiate_pre(&component)
             .map_err(|e| format!("failed to link {} REPL host: {e:#}", runtime.label()))?;
         let scratch_id = format!("__devtools_repl_{}", runtime.label().to_ascii_lowercase());

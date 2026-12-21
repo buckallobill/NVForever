@@ -18,6 +18,7 @@ use bevy::math::Affine3A;
 use bevy::mesh::{Indices, PrimitiveTopology, VertexAttributeValues};
 use bevy::prelude::*;
 use fnv_codemod::owned_handles::HandleToken;
+use fnv_codemod::phase2d::CrashTolerance;
 use fnv_sim::FormId;
 use std::f32::consts::FRAC_PI_2;
 
@@ -1721,6 +1722,36 @@ fn evaluate_air_landing(
     }
 }
 
+fn ride_limits(
+    root: Entity,
+    bridge: Option<&crate::codemod_p2d::Phase2dBridge>,
+    tokens: &Query<&crate::vehicle_custom::VehicleHandleToken>,
+) -> Option<CrashTolerance> {
+    bridge?.crash_tolerance(tokens.get(root).ok()?.0)
+}
+
+fn tuned_landing(landing: &AirLanding, fall: f32, t: CrashTolerance) -> bool {
+    fall > t.max_land_fall_speed
+        && (landing.pitch_err > t.max_land_pitch.to_radians()
+            || landing.lean_err > t.max_land_lean.to_radians()
+            || landing.yaw_err > t.max_land_yaw.to_radians())
+}
+
+// Compare the bike's up axis with world up. Combined pitch and roll can cancel.
+fn tuned_flip(pitch: f32, lean: f32, t: CrashTolerance) -> Option<FlipKind> {
+    (pitch.cos() * lean.cos() <= t.flip_angle.to_radians().cos()).then_some(
+        if wrap_angle(pitch) < 0.0 { FlipKind::Stoppie } else { FlipKind::Wheelie },
+    )
+}
+
+// The swept velocity is horizontal. The sweep already projects onto each wall
+// normal and discounts slopes. Require enough of the approach speed into the wall.
+fn tuned_impact(normal: f32, incoming: f32, t: CrashTolerance) -> Option<f32> {
+    (normal > 0.0 && normal >= t.min_impact_speed
+        && normal >= incoming * t.head_on_angle.to_radians().cos())
+        .then_some(normal)
+}
+
 /// Whether an air landing throws the rider. Real jumps need a clean landing; a small hop
 /// (soft vertical impact) only throws the rider if the bike lands far off its wheels.
 fn landing_throws_rider(landing: &AirLanding, fall_speed: f32) -> bool {
@@ -1729,9 +1760,6 @@ fn landing_throws_rider(landing: &AirLanding, fall_speed: f32) -> bool {
     }
     if fall_speed > CRASH_FALL_SPEED {
         return true;
-    }
-    if landing.clean {
-        return false;
     }
     let small_hop = fall_speed < SMALL_HOP_FALL_SPEED;
     let absorbed = small_hop
@@ -2828,6 +2856,10 @@ pub struct RideKnock {
     pub heavy: bool,
     /// Explosion: the vanilla knockdown rule would lay the player down.
     pub knockdown: bool,
+    /// Actual power attack, independent of creature size.
+    pub power_attack: bool,
+    /// Blast damage after distance falloff, and distance to the nearest body part.
+    pub blast: Option<(f32, f32)>,
 }
 
 // [design] A melee blow this strong throws the rider off; weaker ones (and every shot) do not.
@@ -2861,6 +2893,20 @@ impl RideKnock {
             KnockKind::Collision => self.knockdown,
             KnockKind::Melee => melee_knocks_off(self.force, self.heavy),
             KnockKind::Explosion => self.knockdown && self.force.is_finite(),
+        }
+    }
+
+    fn passes_limits(&self, t: CrashTolerance) -> bool {
+        match self.kind {
+            // Actor hit energy isn't a solid-wall contact.
+            KnockKind::Collision => false,
+            KnockKind::Melee => self.force.is_finite()
+                && (self.force >= t.min_melee_damage
+                    || (self.power_attack && self.force >= t.min_power_damage)),
+            KnockKind::Explosion => self.knockdown && self.blast.is_some_and(|(damage, distance)| {
+                damage.is_finite() && damage >= t.min_blast_damage
+                    && (0.0..=t.max_blast_distance).contains(&distance)
+            }),
         }
     }
 
@@ -2939,6 +2985,8 @@ fn console_knock(blast: bool, dx: f32, dy: f32, force: f32) -> RideKnock {
         force,
         heavy: false,
         knockdown: blast,
+        power_attack: false,
+        blast: None,
     }
 }
 
@@ -4063,6 +4111,7 @@ fn knock_mounted(ride: &mut RideToggle, rider: &mut Rider, knock: RideKnock) -> 
 
 /// The hits combat queued for the ride: the first that throws a mounted rider off does.
 fn knock_off(
+    tokens: Query<&crate::vehicle_custom::VehicleHandleToken>,
     mut ride: ResMut<RideToggle>,
     mut rider: Rider,
     feedback: Option<ResMut<crate::combat::HitFeedback>>,
@@ -4075,7 +4124,12 @@ fn knock_off(
     if rider.vehicles.as_deref().is_some_and(|b| b.ride_in_transit()) {
         return;
     }
+    let limits = ride.mounted_root()
+        .and_then(|root| ride_limits(root, rider.vehicles.as_deref(), &tokens));
     for knock in knocks {
+        if limits.is_some_and(|t| !knock.passes_limits(t)) {
+            continue;
+        }
         if ride.mounted.is_none() {
             break;
         }
@@ -4299,6 +4353,7 @@ fn drive(
             m.air_flips = 0;
             m.stunt_log_timer = 1.0;
         }
+        let limits = ride_limits(m.root, bridge.as_deref(), &handle_tokens);
         let previous_speed = m.speed;
         let limit = bridge.as_ref().and_then(|b| {
             ride_power_key(m.root, b, &handle_tokens, &assets).map(|key| b.ride_power(&key))
@@ -4429,10 +4484,12 @@ fn drive(
             let mut impact_normal_loss = 0.0_f32;
             if let Sweep::Hit(_, normal_lost, hit) = &m.sweep {
                 let lost = (incoming - m.speed.abs()).max(0.0);
-                impact_normal_loss = *normal_lost;
+                if limits.is_none() || matches!(hit.owner, fnv_phys::Owner::Ref { .. }) {
+                    impact_normal_loss = *normal_lost;
+                }
                 if m.contact.replace(hit.owner) != Some(hit.owner) {
                     info!(
-                        "mod ride: impact lost={lost:.1} normal={:.3?} owner={:?}",
+                        "mod ride: impact lost={lost:.1} incoming={incoming:.1} normal_loss={impact_normal_loss:.1} normal={:.3?} owner={:?}",
                         hit.normal, hit.owner
                     );
                     kick = lost;
@@ -4543,13 +4600,17 @@ fn drive(
                     previous_speed,
                     road_normal,
                 );
-                air_landing_crash = landing_throws_rider(&air_landing, fall_speed);
+                air_landing_crash = match limits {
+                    Some(t) => tuned_landing(&air_landing, fall_speed, t),
+                    None => landing_throws_rider(&air_landing, fall_speed),
+                };
                 let status = if air_landing_crash { "crash" } else { "clean" };
                 info!(
-                    "mod ride: landing {status} pitch_err={:.1} lean_err={:.1} fall_speed={:.0}",
+                    "mod ride: landing {status} pitch_err={:.1} lean_err={:.1} fall_speed={:.0} yaw_err={:.1}",
                     air_landing.pitch_err.to_degrees(),
                     air_landing.lean_err.to_degrees(),
                     fall_speed,
+                    air_landing.yaw_err.to_degrees(),
                 );
                 if !air_landing_crash {
                     m.suspension.pitch = m.suspension.grade
@@ -4573,7 +4634,13 @@ fn drive(
             if kick > 0.0 {
                 m.motion.land(-kick);
             }
-            if let Some(flip_kind) = pitch_outcome.flip {
+            let flip = match limits {
+                Some(t) => tuned_flip(m.suspension.pitch, m.pose.lean, t),
+                None => pitch_outcome.flip,
+            };
+            if let Some(flip_kind) = flip {
+                info!("mod ride: crash cause=flip pitch={:.1} lean={:.1}",
+                    m.suspension.pitch.to_degrees(), m.pose.lean.to_degrees());
                 crash_kind = CrashKind::Flip(flip_kind);
                 crash_lost = Some(pre_linvel.length().max(CRASH_IMPACT_SPEED));
                 pre_angvel = bike_angular_velocity(
@@ -4596,7 +4663,7 @@ fn drive(
                     m.bank.velocity,
                     m.suspension.pitch_rate,
                 );
-            } else if pitch_outcome.landing_crash {
+            } else if limits.is_none() && pitch_outcome.landing_crash {
                 info!(
                     "mod ride: crash cause=pitch-slam rate={:.1}",
                     pitch_outcome.landing_rate
@@ -4613,7 +4680,10 @@ fn drive(
             } else {
                 // Air landings were already judged by `landing_throws_rider` above.
                 let fall = if landed_from_air { 0.0 } else { fall_speed };
-                crash_lost = crash_trigger(impact_normal_loss, fall);
+                crash_lost = match limits {
+                    Some(t) => tuned_impact(impact_normal_loss, incoming, t),
+                    None => crash_trigger(impact_normal_loss, fall),
+                };
                 if crash_lost.is_some() {
                     info!(
                         "mod ride: crash cause=impact normal_loss={impact_normal_loss:.0} fall={fall:.0}"
@@ -5851,6 +5921,86 @@ mod tests {
         assert!((slip + std::f32::consts::FRAC_PI_2).abs() < 1e-4);
         assert_eq!(side, -1.0);
         assert!(STAND_LEAN.abs() < 10_f32.to_radians() && STAND_LEAN.abs() > 7_f32.to_radians());
+    }
+
+    fn example_limits() -> CrashTolerance {
+        CrashTolerance {
+            min_impact_speed: 1350.0,
+            head_on_angle: 27.0,
+            max_land_fall_speed: 1150.0,
+            max_land_pitch: 65.0,
+            max_land_lean: 65.0,
+            max_land_yaw: 85.0,
+            flip_angle: 155.0,
+            min_melee_damage: 45.0,
+            min_power_damage: 35.0,
+            min_blast_damage: 110.0,
+            max_blast_distance: 175.0,
+        }
+    }
+
+    #[test]
+    fn tuned_glancing_hit_and_scrape_keep_the_rider() {
+        let hit = Vec3::new(1400.0, 1500.0, 0.0);
+        let normal = normal_loss(hit, [-1.0, 0.0, 0.0]);
+        assert!(normal > example_limits().min_impact_speed);
+        assert_eq!(tuned_impact(normal, hit.length(), example_limits()), None);
+        assert_eq!(tuned_impact(10.0, 1900.0, example_limits()), None);
+    }
+
+    #[test]
+    fn tuned_fast_head_on_hit_throws_but_slow_bump_does_not() {
+        let into = normal_loss(Vec3::X * 1600.0, [-1.0, 0.0, 0.0]);
+        assert_eq!(tuned_impact(into, 1600.0, example_limits()), Some(1600.0));
+        assert_eq!(tuned_impact(500.0, 500.0, example_limits()), None);
+    }
+
+    #[test]
+    fn tuned_medium_crooked_and_fast_level_landings_are_safe() {
+        let crooked = evaluate_air_landing(0.0, 1.3, 0.0, None, 1600.0, Vec3::Z);
+        let level = evaluate_air_landing(0.0, 0.0, 0.0, None, 1600.0, Vec3::Z);
+        assert!(!tuned_landing(&crooked, 950.0, example_limits()));
+        assert!(!tuned_landing(&level, 2100.0, example_limits()));
+    }
+
+    #[test]
+    fn tuned_big_fast_crooked_landing_throws() {
+        let crooked = evaluate_air_landing(0.0, 0.0, 1.3, None, 1600.0, Vec3::Z);
+        assert!(tuned_landing(&crooked, 1400.0, example_limits()));
+    }
+
+    #[test]
+    fn mod_limits_change_impact_landing_and_inversion_independently() {
+        let mut t = example_limits();
+        let crooked = evaluate_air_landing(0.0, 1.3, 0.0, None, 1200.0, Vec3::Z);
+        assert_eq!(tuned_impact(1200.0, 1200.0, t), None);
+        assert!(!tuned_landing(&crooked, 1000.0, t));
+        assert!(tuned_flip(0.0, 2.6, t).is_none());
+        t.min_impact_speed = 1100.0;
+        t.max_land_fall_speed = 900.0;
+        t.flip_angle = 145.0;
+        assert_eq!(tuned_impact(1200.0, 1200.0, t), Some(1200.0));
+        assert!(tuned_landing(&crooked, 1000.0, t));
+        assert!(tuned_flip(0.0, 2.6, t).is_some());
+        assert!(tuned_flip(-2.6, 0.0, t).is_some());
+    }
+
+    #[test]
+    fn tuned_knocks_require_heavy_damage_or_a_close_large_blast() {
+        let t = example_limits();
+        let mut hit = console_knock(false, 1.0, 0.0, 38.0);
+        assert!(!hit.passes_limits(t));
+        hit.power_attack = true;
+        assert!(hit.passes_limits(t));
+        hit.force = 20.0;
+        assert!(!hit.passes_limits(t));
+        let mut blast = console_knock(true, 1.0, 0.0, 500.0);
+        blast.blast = Some((150.0, 300.0));
+        assert!(!blast.passes_limits(t));
+        blast.blast = Some((60.0, 100.0));
+        assert!(!blast.passes_limits(t));
+        blast.blast = Some((150.0, 100.0));
+        assert!(blast.passes_limits(t));
     }
 
     #[test]

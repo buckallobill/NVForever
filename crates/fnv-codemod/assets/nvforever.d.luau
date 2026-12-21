@@ -727,7 +727,22 @@ declare ride: {
     get_ride_state: () -> ({ mounted: boolean, speed_kmh: number, throttle: number, brake: number, airborne: boolean, asset: string, power_key: string }?, HostError?),
 }
 
+type CrashTolerance = {
+    min_impact_speed: number,
+    head_on_angle: number,
+    max_land_fall_speed: number,
+    max_land_pitch: number,
+    max_land_lean: number,
+    max_land_yaw: number,
+    flip_angle: number,
+    min_melee_damage: number,
+    min_power_damage: number,
+    min_blast_damage: number,
+    max_blast_distance: number,
+}
+
 declare vehicles: {
+    set_crash_tolerance: ((handle: OwnedHandle, tolerance: CrashTolerance) -> (boolean?, HostError?))?,
     set_power_limit: (handle: OwnedHandle, limit: number) -> (boolean?, HostError?),
     get_power_limit: (handle: OwnedHandle) -> (number?, HostError?),
     attach_prop: (parent: OwnedHandle | AnimIkOwnedHandle, spec: { asset: string, part: string?, bone: string?, local_transform: VehiclePropTransform, visible: boolean?, tint: Rgb? }) -> (OwnedHandle?, HostError?),

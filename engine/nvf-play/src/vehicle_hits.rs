@@ -955,6 +955,8 @@ pub(crate) fn apply_vehicle_hits(
                     force: outcome.rel_speed_mps,
                     heavy: true,
                     knockdown: true,
+                    power_attack: false,
+                    blast: None,
                 },
             );
         }

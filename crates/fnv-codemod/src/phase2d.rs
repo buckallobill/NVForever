@@ -308,8 +308,25 @@ pub fn validate_object(id: &str, data: Option<&str>) -> Result<(), String> {
     Ok(())
 }
 
+/// Per-handle limits in game units, seconds and degrees.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CrashTolerance {
+    pub min_impact_speed: f32,
+    pub head_on_angle: f32,
+    pub max_land_fall_speed: f32,
+    pub max_land_pitch: f32,
+    pub max_land_lean: f32,
+    pub max_land_yaw: f32,
+    pub flip_angle: f32,
+    pub min_melee_damage: f32,
+    pub min_power_damage: f32,
+    pub min_blast_damage: f32,
+    pub max_blast_distance: f32,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Phase2dCommand {
+    SetCrashTolerance { token: HandleToken, tolerance: CrashTolerance },
     SetOwner { token: HandleToken, kind: String, id: u32, reference: Option<u32> },
     SetRidePowerLimit { asset: String, limit: f32 },
     ForceMeshExit { token: HandleToken, actor: u32, generation: u32 },

@@ -471,7 +471,7 @@ impl Data {
         ))
     }
 
-    fn check_handle_with_subkind(
+    pub(super) fn check_handle_with_subkind(
         &self,
         handle: modifier_types::OwnedHandle,
         expected: owned_handles::HandleKind,
@@ -520,7 +520,7 @@ impl Data {
         ))
     }
 
-    fn check_handle(
+    pub(super) fn check_handle(
         &self,
         handle: modifier_types::OwnedHandle,
         expected: owned_handles::HandleKind,

@@ -175,3 +175,30 @@ under [§17 item 1](../design/code-mods.md#17-owner-decisions-items-1-7-ruled-20
 The character motion tier (API 0.4: pose and movement claims, physical rigs on living
 actors, motion kernels) is designed in [code-mods-0.4-animation](../design/code-mods-0.4-animation.md);
 its smoke example is [motion-lean](../../examples/codemods/motion-lean/README.md).
+
+### Per-ride crash tolerance (API 0.4)
+
+With the vehicles.control permission, call Luau `vehicles.set_crash_tolerance(handle, limits)`
+or Rust `nvforever_codemod::v04::ride_crash::set_crash_tolerance` with a
+`ride_crash::CrashTolerance`. Supply every field. The gameplay call replaces the
+limits for one owned vehicle or standalone mesh. Reapply on spawn or a new
+streamed handle. Release and unload discard the setting. Only the mesh ride
+controller currently ejects riders. Conventional cars keep their seat behavior.
+Untuned rides retain the original impact, hop, pitch-slam, flip and combat rules.
+
+| Field | Meaning |
+| --- | --- |
+| min_impact_speed | Minimum speed into the surface in game units/s, discounted on slopes |
+| head_on_angle | Maximum deviation from a square hit, 0–90 degrees |
+| max_land_fall_speed | Downward speed in game units/s that can be absorbed at any landing angle |
+| max_land_pitch, max_land_lean, max_land_yaw | Pitch and lean errors relative to the ground and yaw error relative to flight, 0–180 degrees |
+| flip_angle | Independent inversion threshold measured from upright, 90–180 degrees |
+| min_melee_damage, min_power_damage | Minimum dealt damage for a strong blow or power-scaled damage for a power attack |
+| min_blast_damage, max_blast_distance | Minimum damage after falloff and maximum distance in game units to the nearest body part |
+
+Values must be finite and nonnegative. A landing requires both excessive fall
+speed and at least one excessive attitude error. A pitch slam or an actor hit
+alone cannot throw a tuned rider. Combat thresholds further restrict eligible
+hits, including the normal explosion knockdown roll. The setter returns true
+on success or nil and a host error in Luau. Check for the function before
+calling when using an older bundled script host.

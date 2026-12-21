@@ -7902,7 +7902,7 @@ fn actor_attacks(
             let force = d.dealt * if power_attack { POWER_PUSH } else { 1.0 };
             queue_ride_knock(
                 &mut feedback,
-                crate::codemod_ride::RideKnock { kind: crate::codemod_ride::KnockKind::Melee, dir: b.dir, force, heavy: power_attack || large, knockdown: false },
+                crate::codemod_ride::RideKnock { kind: crate::codemod_ride::KnockKind::Melee, dir: b.dir, force, heavy: power_attack || large, knockdown: false, power_attack, blast: None },
             );
         }
         if r.as_ref().is_some_and(|r| !r.died && !r.immune && !r.knocked_out) {
@@ -8892,7 +8892,7 @@ fn fly(
                 if target == FormId::PLAYER_REF && rolled && !r.died {
                     queue_ride_knock(
                         &mut feedback,
-                        crate::codemod_ride::RideKnock { kind: crate::codemod_ride::KnockKind::Explosion, dir: b.push, force: b.force, heavy: false, knockdown: true },
+                        crate::codemod_ride::RideKnock { kind: crate::codemod_ride::KnockKind::Explosion, dir: b.push, force: b.force, heavy: false, knockdown: true, power_attack: false, blast: Some((b.damage, b.distance)) },
                     );
                 }
                 if down {

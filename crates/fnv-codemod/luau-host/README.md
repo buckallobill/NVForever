@@ -1,8 +1,9 @@
 # NVForever Luau Script Host (`luau_host.wasm`)
 
-Standalone `wasm32-wasip2` component implementing NVForever's unified Luau script
-host for both `api = "0.1"` and `api = "0.2"` code mods (`runtime = "luau"` and
-`runtime = "script-host"` with `.lua`/`.luau` scripts).
+Standalone `wasm32-wasip2` component implementing the unified Luau host.
+It imports the 0.3.1 script world and the API 0.4 ride-crash interface.
+The manifest version gates Luau modules and individual additions such as
+`vehicles.set_crash_tolerance` before sandboxing.
 
 The compiled, stripped release artifact is checked in at
 `crates/fnv-codemod/assets/luau_host.wasm` so regular NVForever builds and tests

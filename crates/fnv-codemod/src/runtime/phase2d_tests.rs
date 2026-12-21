@@ -139,6 +139,7 @@ fn normalize_commands(actions: &[Phase2dAction]) -> Vec<String> {
                 }
                 Phase2dCommand::SetOwner { kind, id, .. } => format!("owner:{kind}:{id}"),
                 Phase2dCommand::ForceMeshExit { actor, generation, .. } => format!("mesh-exit:{actor}:{generation}"),
+                Phase2dCommand::SetCrashTolerance { token, .. } => format!("crash:{}", token.get()),
                 Phase2dCommand::SetRidePowerLimit { asset, limit } => format!("ride-power:{asset}:{limit}"),
                 Phase2dCommand::SetPowerLimit { limit, .. } => format!("power:{limit}"),
                 Phase2dCommand::BindObject { persist_id, .. } => format!("bind:{persist_id}"),
@@ -251,6 +252,56 @@ fn run_guest(guest: Guest) -> Vec<String> {
     );
     let _ = h.unload_in_game(ID, &mut game);
     normalize_commands(&rec.snapshot())
+}
+
+#[test]
+fn luau_v04_sets_crash_tolerance_on_an_owned_mesh() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::write(root.join("codemod.toml"), r#"id = "ride-limits"
+name = "Ride limits"
+version = "1.0.0"
+api = "0.4"
+runtime = "luau"
+scripts = ["main.luau"]
+authors = ["Test"]
+license = "MIT"
+description = "Crash tolerance binding"
+permissions = ["vfx.draw", "vehicles.control"]
+script-permissions = ["vfx.draw", "vehicles.control"]
+function-prefix = "RideLimits_"
+"#).unwrap();
+    fs::write(root.join("main.luau"), r#"
+function on_init()
+    local bike = assert(vfx.spawn_mesh_instance({
+        asset="assets/ride.glb", transform={translation={x=0,y=0,z=0}}
+    }))
+    local t = {
+        min_impact_speed=1234, head_on_angle=23, max_land_fall_speed=1050,
+        max_land_pitch=62, max_land_lean=63, max_land_yaw=80, flip_angle=150,
+        min_melee_damage=50, min_power_damage=37, min_blast_damage=100, max_blast_distance=165
+    }
+    assert(vehicles.set_crash_tolerance(bike, t))
+    t.head_on_angle = 91
+    assert(vehicles.set_crash_tolerance(bike, t) == nil)
+end
+"#).unwrap();
+    let pkg = Package::open(root).unwrap();
+    let fixture = WorldFixture::new();
+    let mut game = fixture.game();
+    let mut h = host();
+    let rec = Arc::new(RecordingPhase2dHost::default());
+    h.set_phase2a_host(Arc::new(crate::phase2a::RecordingPhase2aHost::default())).unwrap();
+    h.set_phase2d_host(rec.clone()).unwrap();
+    h.load_package_in_game(&pkg, root, None, &mut game).unwrap();
+    let limits: Vec<_> = rec.snapshot().into_iter().filter_map(|action| match action {
+        Phase2dAction::Command { command: Phase2dCommand::SetCrashTolerance { tolerance, .. }, .. } => Some(tolerance),
+        _ => None,
+    }).collect();
+    assert_eq!(limits.len(), 1);
+    assert_eq!(limits[0].min_impact_speed, 1234.0);
+    assert_eq!(limits[0].head_on_angle, 23.0);
+    assert_eq!(limits[0].max_blast_distance, 165.0);
 }
 
 #[test]

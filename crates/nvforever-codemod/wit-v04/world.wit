@@ -656,9 +656,32 @@ interface events-v04 {
     unsubscribe-v04: func(kind: event-v04-kind);
 }
 
+// Per owned ride. Speeds and distances use game units, angles use degrees.
+interface ride-crash {
+    use nvforever:api/types@0.1.0.{error};
+    use nvforever:api/modifier-types@0.2.0.{owned-handle};
+
+    record crash-tolerance {
+        min-impact-speed: f32,
+        head-on-angle: f32,
+        max-land-fall-speed: f32,
+        max-land-pitch: f32,
+        max-land-lean: f32,
+        max-land-yaw: f32,
+        flip-angle: f32,
+        min-melee-damage: f32,
+        min-power-damage: f32,
+        min-blast-damage: f32,
+        max-blast-distance: f32,
+    }
+
+    set-crash-tolerance: func(handle: owned-handle, tolerance: crash-tolerance) -> result<_, error>;
+}
+
 // Host link surface. Optional exports are resolved separately.
 world code-mod-host-v04 {
     include nvforever:api/code-mod-host-v031@0.3.1;
+    import ride-crash;
     import motion-types;
     import pose-control;
     import movement-control;
@@ -676,6 +699,7 @@ world code-mod-host-v04 {
 
 world code-mod-v04 {
     include nvforever:api/code-mod-v031@0.3.1;
+    import ride-crash;
     import motion-types;
     import pose-control;
     import movement-control;

@@ -86,7 +86,7 @@ mod wit_v04 {
 pub(super) use wit_v04::nvforever::api0_4_0::{
     anim_assets, anim_events, camera_cinematic, combat_vats, events_v04, motion_debug,
     motion_kernels, motion_types, movement_control, physical_rig, pose_control, radio_audio,
-    world_destruct,
+    ride_crash, world_destruct,
 };
 pub(super) use wit_v04::{CodeModHostV04, CodeModHostV04Pre};
 
@@ -1582,6 +1582,53 @@ impl world_destruct::Host for Data {
         let host = self.phase4b_host()?;
         host.get_destructible_hp(&self.scope.owner, token)
             .ok_or_else(|| gameplay::error(ErrorCode::NotFound, "destructible not found"))
+    }
+}
+
+impl ride_crash::Host for Data {
+    fn set_crash_tolerance(
+        &mut self,
+        handle: super::v02::modifier_types::OwnedHandle,
+        t: ride_crash::CrashTolerance,
+    ) -> Result<(), types::Error> {
+        use crate::phase2d::{CrashTolerance, Phase2dCommand};
+        self.v04_claim_stage("ride-crash", "vehicles.control")?;
+        let token = match HandleKind::from(handle.kind) {
+            HandleKind::Vehicle => self.check_handle(handle, HandleKind::Vehicle)?,
+            HandleKind::MeshInstance => self.check_handle_with_subkind(handle, HandleKind::MeshInstance, 0)?,
+            _ => return Err(gameplay::error(ErrorCode::WrongType, "expected a vehicle or ride mesh")),
+        };
+        if ![t.min_impact_speed, t.max_land_fall_speed, t.min_melee_damage,
+             t.min_power_damage, t.min_blast_damage, t.max_blast_distance]
+            .into_iter().all(|v| v.is_finite() && v >= 0.0)
+            || !(0.0..=90.0).contains(&t.head_on_angle)
+            || !(90.0..=180.0).contains(&t.flip_angle)
+            || ![t.max_land_pitch, t.max_land_lean, t.max_land_yaw]
+                .into_iter().all(|v| (0.0..=180.0).contains(&v))
+        {
+            return Err(invalid_arg("invalid crash speed, damage, distance or angle"));
+        }
+        let tolerance = CrashTolerance {
+            min_impact_speed: t.min_impact_speed,
+            head_on_angle: t.head_on_angle,
+            max_land_fall_speed: t.max_land_fall_speed,
+            max_land_pitch: t.max_land_pitch,
+            max_land_lean: t.max_land_lean,
+            max_land_yaw: t.max_land_yaw,
+            flip_angle: t.flip_angle,
+            min_melee_damage: t.min_melee_damage,
+            min_power_damage: t.min_power_damage,
+            min_blast_damage: t.min_blast_damage,
+            max_blast_distance: t.max_blast_distance,
+        };
+        let mut state = self.scope.state();
+        if state.phase2d().is_none() {
+            return Err(gameplay::error(ErrorCode::NotLoaded, "vehicle host is not attached"));
+        }
+        state.record_phase2d_command(
+            &self.scope.owner, Phase2dCommand::SetCrashTolerance { token, tolerance },
+        );
+        Ok(())
     }
 }
 

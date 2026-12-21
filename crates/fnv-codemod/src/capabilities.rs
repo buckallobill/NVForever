@@ -155,7 +155,7 @@ pub const CAPABILITIES: &[CapabilityDescriptor] = &[
     ),
     v02("ai.control", "Direct actors and companions", &["ai-patrols"]),
     v02("dialogue.write", "Add dialogue", &["dialogue-audio"]),
-    v02("vehicles.control", "Spawn and drive vehicles, including exterior door travel", &["vehicles"]),
+    v02("vehicles.control", "Spawn and drive vehicles, including exterior door travel", &["vehicles", "ride-crash"]),
     v03(
         "net.sync",
         "Sync code-mod messages and state in co-op",
@@ -390,6 +390,7 @@ const V04_GATED: &[&str] = &[
     "radio-audio",
     "combat-vats",
     "camera-cinematic",
+    "ride-crash",
     "world-destruct",
     "events-v04",
 ];
@@ -507,7 +508,7 @@ pub(crate) fn import_permission(interface: &str, function: Option<&str>) -> Opti
         "content" | "quests-world" | "rpg-economy" | "status-effects" => Some("content.define"),
         "ai-patrols" => Some("ai.control"),
         "dialogue-audio" => Some("dialogue.write"),
-        "vehicles" => Some("vehicles.control"),
+        "vehicles" | "ride-crash" => Some("vehicles.control"),
         "coop-net" => Some("net.sync"),
         "world-builder" => Some("world.build"),
         "render-fx" => match function {

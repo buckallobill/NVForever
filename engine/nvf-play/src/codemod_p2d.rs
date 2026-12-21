@@ -335,6 +335,7 @@ struct PendingDismount {
 struct Phase2dState {
     mesh: mesh_mounts::Seats,
     doors: doors::State,
+    crash_limits: BTreeMap<HandleToken, (OwnerScope, fnv_codemod::phase2d::CrashTolerance)>,
     ride_power: BTreeMap<String, f32>,
     remote_ride_power: BTreeMap<String, f32>,
     ride: Option<fnv_codemod::phase2d::RideStateSnapshot>,
@@ -555,6 +556,12 @@ impl Phase2dState {
                 if self.can_exit_mesh(&owner, token, actor, generation) {
                     self.mesh.pending.insert((actor, generation));
                 }
+            }
+            Phase2dCommand::SetCrashTolerance { token, tolerance } => {
+                info!("mod ride: crash tolerance token={} impact={:.0} angle={:.1} fall={:.0} flip={:.1}",
+                    token.get(), tolerance.min_impact_speed, tolerance.head_on_angle,
+                    tolerance.max_land_fall_speed, tolerance.flip_angle);
+                self.crash_limits.insert(token, (owner, tolerance));
             }
             Phase2dCommand::SetRidePowerLimit { asset, limit } => {
                 if !self.coop_guest_mode && (0.0..=1.0).contains(&limit)
@@ -844,6 +851,7 @@ impl Phase2dState {
                             props.remove(&tok);
                         }
                     }
+                    self.crash_limits.remove(&tok);
                     self.transient_owners.remove(&tok);
                     self.pending_ref_owners.remove(&tok);
                     self.doors.remove(tok);
@@ -865,6 +873,7 @@ impl Phase2dState {
                 }
             }
             ScopeEvent::OwnerRetired { owner, reason, .. } => {
+                self.crash_limits.retain(|_, (scope, _)| scope != &owner);
                 self.mesh.retire(&owner);
                 Arc::make_mut(&mut self.body_props).retain(|_, body| body.owner != owner);
                 self.transient_owners.retain(|_, (scope, _)| scope != &owner);
@@ -1122,6 +1131,10 @@ impl Phase2dBridge {
         let st = self.lock();
         let binding = st.bindings.get(&token)?;
         Some(format!("object:{}/{}", binding.owner.mod_id, binding.object.persist_id))
+    }
+
+    pub(crate) fn crash_tolerance(&self, token: u64) -> Option<fnv_codemod::phase2d::CrashTolerance> {
+        self.lock().crash_limits.get(&HandleToken::new(token)?).map(|(_, limits)| *limits)
     }
 
     pub fn ride_power_snapshot(&self) -> Vec<(String, f32)> {
