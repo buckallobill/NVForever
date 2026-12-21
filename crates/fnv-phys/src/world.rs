@@ -18,6 +18,8 @@ use rapier3d::prelude::*;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
+mod obstacles;
+
 /// World parameters. The defaults are engineering choices or [hypothesis] values to be
 /// replaced by captured ones (physics.md §6 lists the capture questions).
 #[derive(Debug, Clone, Copy, PartialEq, serde::Serialize)]
@@ -470,6 +472,7 @@ pub struct PhysWorld {
     land_materials: BTreeMap<(i32, i32), Arc<LandMaterials>>,
     terrain_friction: f32,
     pub(crate) refs: BTreeMap<u32, Vec<RigidBodyHandle>>,
+    npc_obstacles: Vec<obstacles::BodyBounds>,
     /// The node each body of a reference hangs on, in `refs`' order (`crate::script`).
     pub(crate) ref_nodes: BTreeMap<u32, Vec<Option<String>>>,
     /// The keyframed bodies of each reference (a subset of `refs`), kept because they are
@@ -595,6 +598,7 @@ impl PhysWorld {
             land_materials: BTreeMap::new(),
             terrain_friction: ColliderBuilder::default_friction(),
             refs: BTreeMap::new(),
+            npc_obstacles: Vec::new(),
             ref_nodes: BTreeMap::new(),
             keyframed: BTreeMap::new(),
             wind: BTreeMap::new(),
@@ -1094,6 +1098,7 @@ impl PhysWorld {
     }
 
     pub(crate) fn remove_body(&mut self, b: RigidBodyHandle) {
+        self.npc_obstacles.retain(|o| o.body != b);
         if let Some(body) = self.w.bodies.get(b) {
             for c in body.colliders() {
                 self.materials.remove(c);
@@ -1162,6 +1167,11 @@ impl PhysWorld {
             }
         }
         if n > 0 {
+            if !self.npc_obstacles.is_empty() {
+                for b in bodies.clone() {
+                    self.sync_npc_solid(b);
+                }
+            }
             self.mark_dirty(DirtyBy::Transform);
         }
         n
@@ -1801,6 +1811,7 @@ impl PhysWorld {
             let began = crate::step_cores::begin();
             self.step_world();
             self.collect_vehicle_impacts();
+            self.refresh_npc_obstacles();
             crate::step_cores::end(began, &mut self.step_cores);
             let c = &self.w.physics_pipeline.counters;
             for (a, t) in self.solver_ms.iter_mut().zip([c.solver.velocity_assembly_time, c.solver.velocity_resolution_time, c.stages.collision_detection_time, c.stages.island_construction_time, c.stages.ccd_time, c.step_time]) {
@@ -2154,6 +2165,7 @@ impl PhysWorld {
             land_materials: self.land_materials.clone(),
             terrain_friction: self.terrain_friction,
             refs: self.refs.clone(),
+            npc_obstacles: self.npc_obstacles.clone(),
             ref_nodes: self.ref_nodes.clone(),
             keyframed: self.keyframed.clone(),
             wind: self.wind.clone(),

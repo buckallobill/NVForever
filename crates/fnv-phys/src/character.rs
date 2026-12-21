@@ -240,6 +240,8 @@ pub struct Character {
     /// Reference colliders on these layers do not block the character; default
     /// [`crate::layers::character_ignores`] [hypothesis].
     pub ignore_layers: crate::layers::LayerSet,
+    /// Resident characters treat solid mod bodies as walls, even below step height.
+    pub avoid_mod_bodies: bool,
     /// Optional carrier excluded from this controller's casts and contacts while seated.
     pub carrier: Option<Key>,
     /// Gap kept from the support (the controller's offset), from the last support found
@@ -666,6 +668,7 @@ impl PhysWorld {
             vertical_speed: 0.0,
             grounded: false,
             ignore_layers: crate::layers::character_ignores(),
+            avoid_mod_bodies: false,
             carrier: None,
             gap: params.skin,
             swimming: false,
@@ -1249,7 +1252,12 @@ impl PhysWorld {
         let k = self.k;
         let ignore = c.ignore_layers;
         let passes = c.passes_characters;
-        let solid = solid_for(ignore, passes, c.carrier);
+        let accepts = solid_for(ignore, passes, c.carrier);
+        let npc = c.avoid_mod_bodies;
+        let solid = |h, co: &Collider| {
+            accepts(h, co) && !(npc && co.collision_groups() == crate::actors::NO_CONTACTS
+                && self.vehicle_target(Owner::decode(co.user_data)))
+        };
         let filter = QueryFilter::default().exclude_sensors().exclude_rigid_body(c.body).predicate(&solid);
         // No cast or contact callback writes the physics world. All sweeps
         // below can borrow the same immutable view and character filter.
@@ -1501,7 +1509,27 @@ impl PhysWorld {
             }
         }
         let pos = Pose::from_translation(c.center(k));
-        let kcc = c.controller(k);
+        let mut kcc = c.controller(k);
+        // Check the actual fixed-step displacement, including pushes and turns between
+        // AI updates. Neither Rapier's autostep nor our second stair attempt may lift
+        // the capsule onto one of these bodies.
+        let mut no_step = false;
+        if npc {
+            let end = [c.feet[0] + desired.x, c.feet[1] + desired.y, c.feet[2]];
+            let radius = c.params.radius + c.params.skin + 2.0;
+            for o in self.npc_obstacles() {
+                if o.blocks(c.feet, end, radius, c.params.height) {
+                    desired.x = 0.0;
+                    desired.y = 0.0;
+                    no_step = true;
+                    break;
+                }
+                no_step |= o.blocks(c.feet, c.feet, radius + c.params.step_width, c.params.height);
+            }
+            if no_step {
+                kcc.autostep = None;
+            }
+        }
         let ContactScratch { collisions, step_hits, touched: touched_handles, walls, manifolds } = scratch;
         collisions.clear();
         step_hits.clear();
@@ -1635,7 +1663,7 @@ impl PhysWorld {
             let got = Vector::new(moved.translation.x, moved.translation.y, 0.0);
             want.length() > 1e-6 && got.dot(want) < STEP_BLOCKED * want.length_squared()
         };
-        let may_step = !c.swimming && !jumping && c.vertical_speed <= 0.0 && (c.grounded || on_walkable) && c.params.step_height > 0.0;
+        let may_step = !no_step && !c.swimming && !jumping && c.vertical_speed <= 0.0 && (c.grounded || on_walkable) && c.params.step_height > 0.0;
         if may_step && blocked && (wedged_from.is_some() || collisions.iter().any(|h| h.hit.normal1.z < walkable && h.hit.normal1.z > -walkable)) {
             #[cfg(test)]
             let q = view!();

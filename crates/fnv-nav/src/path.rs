@@ -1098,6 +1098,7 @@ impl NavGraph {
     fn add_piece(&self, leg: &mut LegBuild, space: Space, piece: &Piece, end: [f32; 3], portals: &[([f32; 3], [f32; 3])], p: &PathParams) {
         let start_tri = if piece.start_tri != NONE { piece.start_tri } else { leg.corridor[piece.first] };
         let points = self.shortcut(space, start_tri, funnel(piece.start, end, portals), p);
+        let points = self.around_bodies(space, points, p);
         let (points, stops) = self.door_stops(space, &leg.corridor[piece.first..], points, p);
         let base = leg.points.len();
         leg.stops.extend(stops.into_iter().map(|s| DoorStop { door: s.door, point: s.point + base }));
@@ -1325,7 +1326,7 @@ impl NavGraph {
         while i + 1 < pts.len() {
             let mut next = (i + 1, NONE);
             for j in ((i + 2)..pts.len().min(i + 33)).rev() {
-                if cuts_into_avoided(&pts[i..=j], p) {
+                if cuts_into_avoided(&pts[i..=j], p) || self.body_between(space, pts[i], pts[j], p.radius).is_some() {
                     continue;
                 }
                 if let Some(t) = self.walkable_line(space, ti, pts[i], pts[j], clear, p) {

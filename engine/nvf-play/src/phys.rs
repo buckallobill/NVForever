@@ -2337,6 +2337,12 @@ impl PhysState {
             self.lift_onto_support(id);
             self.lift_out_of_terrain(id);
         }
+        // Phase 2C marks its world references transient (including those saved
+        // separately by Phase 2D). Follow the live collision through cell reloads
+        // and replacements, without treating ordinary dropped items as obstacles.
+        if ctx.sim.world.is_transient_reference(FormId(id)) {
+            self.world.track_npc_obstacle_ref(id);
+        }
         let added_at = self.world.stepped_secs();
         self.created.insert(id, CreatedBody { local, dynamic, start: s.pos, added_at, settled: false, marks: 0, rested_at: None, sank: false });
         self.bump_ref_cell_or_created();
@@ -2603,12 +2609,18 @@ impl PhysState {
             return false;
         }
         let Some(hit) = self.ground_below(feet, 48.0, 400.0) else { return false };
+        if self.world.npc_support_blocked(hit.owner) {
+            return false;
+        }
         if npc_snap_refused(feet[2], hit.point[2]) {
             debug!("actor {id:08X}: no character at ({:.0}, {:.0}, {:.0}): the ground under it is {:.0} units down, what it stands on is not in the world", feet[0], feet[1], feet[2], feet[2] - hit.point[2]);
             return false;
         }
         let params = npc_params(self.actor_heights.get(&id).copied());
         let start = [feet[0], feet[1], hit.point[2] + params.rest_gap(hit.shell)];
+        if self.world.npc_obstacles().any(|o| o.blocks(start, start, params.radius + 2.0, params.height)) {
+            return false;
+        }
         // The drawn ground is read before the character joins the world: adding it marks
         // the bodies dirty, and a ray after would rebuild the whole broad/narrow phase for
         // a ground the ray's filter leaves characters out of anyway (#5397).
@@ -2616,6 +2628,7 @@ impl PhysState {
             .ground_drawn([start[0], start[1], start[2] + 1.0], 1.0 + params.skin + DRAWN_FLOOR_WINDOW, Some(fnv_phys::Key::Character(id)))
             .map(|(_, drawn)| drawn);
         let mut ch = self.world.add_character(id, params, start);
+        ch.avoid_mod_bodies = true;
         ch.ignore_layers = fnv_phys::layers::character_ignores().union(fnv_phys::layers::actor_volumes());
         // A stuck actor's move is not swept again every step (`fnv_phys` `Held`, issue #1797).
         ch.hold_when_stuck = true;
@@ -2658,6 +2671,9 @@ impl PhysState {
             return Err(NpcSpotRefused::NotLoaded);
         }
         let Some(b) = self.npcs.get(&id) else { return Err(NpcSpotRefused::NotLoaded) };
+        if self.world.npc_obstacles().any(|o| o.blocks(at, at, b.ch.params.radius + 2.0, b.ch.params.height)) {
+            return Err(NpcSpotRefused::NoRoom);
+        }
         self.world.character_spot(&b.ch, at).map_err(|e| match e {
             fnv_phys::SpotRefused::NoSupport => NpcSpotRefused::NoSupport,
             fnv_phys::SpotRefused::NoRoom => NpcSpotRefused::NoRoom,
@@ -2689,6 +2705,7 @@ impl PhysState {
         }
         let params = npc_params(self.actor_heights.get(&id).copied());
         let mut ch = self.world.add_character(id, params, feet);
+        ch.avoid_mod_bodies = true;
         ch.ignore_layers = fnv_phys::layers::character_ignores().union(fnv_phys::layers::actor_volumes());
         let standing_height = ch.params.height;
         let b = NpcBody { prev_feet: ch.feet, ch, velocity: [0.0, 0.0], jump: false, sink: 0.0, lift: Default::default(), standing_height, sneak_crouch: false };

@@ -245,6 +245,9 @@ pub struct NavGraph {
     pub door_tris: HashMap<u32, Vec<u32>>,
     /// Obstacles that can come and go, by reference ([`crate::obstacles`]).
     pub obstacles: HashMap<u32, crate::obstacles::ObstacleCut>,
+    /// Moving obstacles in the loaded physics space. Never invalidate whole areas
+    /// for a body smaller than a single road triangle.
+    pub(crate) moving_obstacles: Vec<(Space, fnv_world::footprint::Footprint)>,
     /// A number no other obstacle state of this process had, taken anew at every change
     /// of `obstacles` ([`NavGraph::obstacles_stamp`]); 0 while none was learnt.
     pub(crate) obstacles_stamp: u64,

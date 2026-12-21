@@ -293,6 +293,10 @@ fn skip_spot(phys: &mut PhysState, nav: &NavGraph, f: &fnv_nav::Follower, id: u3
             refused[0] += 1;
             continue;
         };
+        if nav.body_between(space, feet, surface, 24.0).is_some() {
+            refused[3] += 1;
+            continue;
+        }
         match phys.npc_spot(id, surface) {
             Ok(spot) => return Ok((c, spot)),
             Err(NpcSpotRefused::NotLoaded) => refused[1] += 1,
@@ -309,10 +313,6 @@ fn skip_spot(phys: &mut PhysState, nav: &NavGraph, f: &fnv_nav::Follower, id: u3
 /// of the camper north of Goodsprings, #5858) is costed].
 const NO_ROOM_AVOID_RADIUS: f32 = 96.0;
 
-/// How many times a triangle in [`NO_ROOM_AVOID_RADIUS`] costs, planning the way around
-/// [design: a way round the outside of an object costs a few times its length through it].
-const NO_ROOM_AVOID_COST: f32 = 50.0;
-
 /// A way around passes no place that had no room nearer than this, horizontally, game
 /// units [design: the body's radius, 22, and a little more].
 const NO_ROOM_KEEP_OFF: f32 = 32.0;
@@ -324,20 +324,11 @@ const NO_ROOM_KEEP_OFF: f32 = 32.0;
 /// no collision and carried it on into what blocked it: Barton Thorn north of Goodsprings
 /// walked into a camper's low end and stood with his head through its roof.
 fn way_around(nav: &NavGraph, walker: &Walker, feet: [f32; 3], blocked: &[[f32; 3]], old: &fnv_nav::Follower) -> Option<fnv_nav::Follower> {
-    let trip = walker.trip.as_ref()?;
-    if blocked.is_empty() {
+    if walker.trip.is_none() || blocked.is_empty() {
         return None;
     }
-    let mut params = trip.params.clone();
-    params.avoid.extend(blocked.iter().map(|&p| (p, NO_ROOM_AVOID_RADIUS)));
-    params.avoid_cost = params.avoid_cost.max(NO_ROOM_AVOID_COST);
-    let path = nav.find_path(fnv_nav::Place { space: walker.space, pos: feet }, trip.to, &params).ok()?;
-    if !keeps_off(&path, blocked) {
-        return None;
-    }
-    let mut f = fnv_nav::Follower::new(path);
-    f.goal_radius = old.goal_radius;
-    Some(f)
+    let f = old.way_around(nav, walker, feet, blocked.iter().map(|&p| (p, NO_ROOM_AVOID_RADIUS)))?;
+    keeps_off(&f.path, blocked).then_some(f)
 }
 
 /// Whether no stretch of `path` passes within [`NO_ROOM_KEEP_OFF`] of a place in
@@ -433,6 +424,10 @@ fn hop_or_obstacle(phys: &mut PhysState, id: u32, f: &fnv_nav::Follower, walker:
     }
     let dir = [want[0] / asked, want[1] / asked, 0.0];
     let reach = radius + OBSTACLE_REACH;
+    let beyond = [feet[0] + dir[0] * reach, feet[1] + dir[1] * reach, feet[2]];
+    if phys.world.npc_obstacles().any(|o| o.blocks(feet, beyond, radius + 4.0, b.ch.params.height)) {
+        return (want, false);
+    }
     let mut filter = fnv_phys::Filter { exclude_layers: fnv_phys::layers::character_ignores().union(fnv_phys::layers::actor_volumes()), ..Default::default() };
     filter.exclude.extend(phys.npcs.values().map(|n| n.ch.key()));
     let probe = |phys: &mut PhysState, h: f32| phys.ray([feet[0], feet[1], feet[2] + h], dir, reach * 2.0, filter.clone()).map(|hit| hit.distance);
@@ -701,7 +696,18 @@ impl Mover for PhysMover<'_> {
             give_up(phys, walker, f);
             return None;
         }
-        let (event, velocity) = match f.steer(feet) {
+        let Some(steer) = f.steer_around(nav, walker, feet, dt) else {
+            if let Some(b) = phys.npcs.get_mut(&id) {
+                b.velocity = [0.0; 2];
+                b.jump = false;
+            }
+            walker.feet = feet;
+            walker.follower = Some(f);
+            walker.moving = false;
+            self.unstuck.remove(&id);
+            return Some(WalkEvent::Idle);
+        };
+        let (event, velocity) = match steer {
             // Not at the goal's height: a new path from here, if it has one left.
             Steer::OffPath if let Some(new) = judged.then(|| walker.off_path(nav, feet, &f)).flatten() => {
                 f = new;
@@ -800,6 +806,11 @@ impl Mover for PhysMover<'_> {
                     walker.heading = turn_towards(walker.heading, heading_of(h), walker.turn_rate * dt);
                     let (along, slow) = arc_step(walker.heading, h);
                     let speed = walker.moving_speed().min(remaining / dt.max(1e-3)) * slow;
+                    // The arc (or an unstuck sidestep) may cut inside a clear path
+                    // corner. Follow the verified segment while turning past the body.
+                    let ahead = (speed * dt).max(32.0).min(remaining);
+                    let end = [feet[0] + along[0] * ahead, feet[1] + along[1] * ahead, feet[2]];
+                    let along = if nav.body_between(walker.space, feet, end, phys.npcs[&id].ch.params.radius).is_some() { dir } else { along };
                     let want = [along[0] * speed, along[1] * speed];
                     // Over a ledge link, or jumping what it walks into.
                     let (v, jump) = hop_or_obstacle(phys, id, &f, walker, want, self.stats, self.hopped);
@@ -3243,6 +3254,18 @@ impl Core {
     ) {
         {
             let _span = info_span!("ai::arrive").entered();
+            if let Some(graph) = nav.graph_mut() {
+                if let Some(p) = phys.as_deref_mut() {
+                    let space = match p.space {
+                        nvf_play::phys::cells::Space::Interior(i) => Space::Interior(i),
+                        nvf_play::phys::cells::Space::Exterior => Space::World(p.worldspace),
+                    };
+                    p.world.refresh_npc_obstacles();
+                    graph.sync_moving_obstacles(p.world.npc_obstacles().map(|o| (space, o)));
+                } else {
+                    graph.sync_moving_obstacles([]);
+                }
+            }
             self.after_hour_jump(game, nav, world, streamer, staged, phys.as_deref_mut());
             self.arrive(game, nav, world, streamer, staged, phys.as_deref_mut());
             self.arrive_staged(game, nav, world, streamer, staged, staged_render, phys.as_deref_mut());

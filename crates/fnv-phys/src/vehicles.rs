@@ -603,6 +603,7 @@ impl PhysWorld {
 
         let wheel_count = spec.wheels.len();
         self.vehicle_bodies.insert(body_handle, vehicle_id);
+        self.track_npc_obstacle(body_handle);
         self.vehicles.insert(
             vehicle_id,
             VehicleBody {
@@ -675,8 +676,7 @@ impl PhysWorld {
             return false;
         };
         self.vehicle_bodies.remove(&v.body);
-        self.before.forget(v.body);
-        self.w.remove_body(v.body);
+        self.remove_body(v.body);
         self.mark_dirty(crate::world::DirtyBy::Other);
         true
     }
@@ -3396,6 +3396,21 @@ mod tests {
             position,
             rotation: [0.0, 0.0, 0.0, 1.0],
         }
+    }
+
+    #[test]
+    fn npc_obstacle_uses_the_live_offset_chassis_without_a_render_proxy() {
+        let mut w = flat_ground_world();
+        let mut spec = highwayman_spec([0.0; 3]);
+        let s = std::f32::consts::FRAC_1_SQRT_2;
+        spec.rotation = [0.0, 0.0, s, s];
+        w.add_vehicle(17, spec).unwrap();
+        let o = w.npc_obstacles().next().unwrap();
+        assert!(o.center[2] > o.half[2]);
+        assert!(o.blocks([150.0, -200.0, 0.0], [150.0, 200.0, 0.0], 22.0, 129.0));
+        assert!(!o.blocks([-200.0, 150.0, 0.0], [200.0, 150.0, 0.0], 22.0, 129.0));
+        assert!(w.remove_vehicle(17));
+        assert_eq!(w.npc_obstacles().count(), 0);
     }
 
     fn quat_yaw(q: [f32; 4]) -> f32 {

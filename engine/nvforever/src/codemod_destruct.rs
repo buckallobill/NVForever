@@ -532,6 +532,7 @@ fn spawn_and_sync_destructibles(
             let (verts, indices) = static_prop_box_trimesh(center, half);
             let collider_id = state.alloc_prop_collider_id();
             if phys_mut.world.add_static_trimesh(collider_id, &verts, &indices) {
+                phys_mut.world.track_npc_obstacle_ref(collider_id);
                 state.register_target_collider_id(target, collider_id);
                 state.allocated_prop_colliders.push(AllocatedPropCollider {
                     owner_mod_id,

@@ -899,7 +899,9 @@ fn drain_anim_ik_ops(
                         }
                         if let Some(phys) = phys.as_deref_mut() {
                             let (verts, indices) = rig_collider_box(spec.pos, spec.scale);
-                            phys.world.add_static_trimesh(ref_id, &verts, &indices);
+                            if phys.world.add_static_trimesh(ref_id, &verts, &indices) {
+                                phys.world.track_npc_obstacle_ref(ref_id);
+                            }
                             phys.world.update_queries();
                         }
                         if let Some(p4b) = p4b.as_deref() {
@@ -936,9 +938,20 @@ fn drain_anim_ik_ops(
                             p4b.update_bound_object_pose(ref_id, pos);
                         }
                         if let Some(phys) = phys.as_deref_mut() {
+                            // This collider is an upright square baked in world space.
+                            // Compare to the last installed box so sub-threshold motion accumulates.
+                            let s = scale.abs().max(0.25);
+                            if phys.world.ref_collision_box(ref_id).is_some_and(|(lo, hi)| {
+                                let base = [(lo[0] + hi[0]) * 0.5, (lo[1] + hi[1]) * 0.5, lo[2]];
+                                Vec3::from_array(base).distance(Vec3::from_array(pos)) + (hi[2] - lo[2] - 128.0 * s).abs() <= 2.0
+                            }) {
+                                continue;
+                            }
                             phys.world.remove_ref(ref_id);
                             let (verts, indices) = rig_collider_box(pos, scale);
-                            phys.world.add_static_trimesh(ref_id, &verts, &indices);
+                            if phys.world.add_static_trimesh(ref_id, &verts, &indices) {
+                                phys.world.track_npc_obstacle_ref(ref_id);
+                            }
                             phys.world.update_queries();
                         }
                     }

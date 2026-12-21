@@ -2013,6 +2013,7 @@ fn sync_chassis(
             }) else {
                 continue;
             };
+            world.track_npc_obstacle_ref(id);
             ride.chassis.insert(root, id);
             static ON: std::sync::Once = std::sync::Once::new();
             ON.call_once(|| info!("mod ride: collision on"));
@@ -2034,6 +2035,7 @@ fn sync_chassis(
             &fnv_collide::Iso::IDENTITY,
         );
     }
+    world.refresh_npc_obstacles();
     if let Some(m) = ride.mounted.as_ref() {
         if let Some(c) = phys.player.as_mut() {
             c.carrier = ride.chassis.get(&m.root).copied().map(fnv_phys::Key::Ref);
@@ -7118,6 +7120,7 @@ mod tests {
         world.despawn(near);
         world.run_system_cached(sync_chassis).unwrap();
         assert_eq!(world.resource::<RideToggle>().chassis.len(), 1);
+        assert_eq!(world.resource::<PhysState>().world.npc_obstacles().count(), 1);
     }
 
     #[test]
