@@ -244,6 +244,28 @@ pub(super) enum GuestCall<'a> {
 }
 
 impl GuestCall<'_> {
+    /// The guest export this call enters, for log lines.
+    pub(super) fn export_name(&self) -> &'static str {
+        match self {
+            Self::GameLoaded => "on-game-loaded",
+            Self::Tick => "tick",
+            Self::Config(_) => "on-config-changed",
+            Self::Event(_) => "on-event",
+            Self::EventV02(super::v02::EventCallback::VehicleHit(_)) => "on-vehicle-hit",
+            Self::EventV02(super::v02::EventCallback::VehicleActorHit(_)) => "on-vehicle-actor-hit",
+            Self::EventV02(_) => "on-event-v02",
+            Self::EventV03(_) => "on-event-v03",
+            Self::EventV031(_) => "on-event-v031",
+            Self::EventV04(_) => "on-event-v04",
+            Self::PreDamage(_) => "on-pre-damage",
+            Self::DialogueChoice(_) => "on-dialogue-choice",
+            Self::Hook(..) => "on-hook",
+            Self::Shutdown => "on-shutdown",
+            Self::Function { .. } => "call-function",
+            Self::InteropCall { .. } => "on-interop-call",
+        }
+    }
+
     pub(super) fn is_exported(&self, tier: &Tier) -> bool {
         match self {
             Self::GameLoaded => tier.game_loaded.is_some(),

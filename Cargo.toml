@@ -17,7 +17,7 @@ repository = "https://github.com/LootJunkieAzza/NVForever"
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 thiserror = "2"
-wasmtime = { version = "=51.0.2", default-features = false, features = ["anyhow", "std", "runtime", "cranelift", "component-model", "gc-drc", "backtrace", "demangle"] }
+wasmtime = { version = "=51.0.2", default-features = false, features = ["anyhow", "std", "runtime", "cranelift", "component-model", "gc-drc", "backtrace", "demangle", "call-hook"] }
 wasmtime-wasi = { version = "=51.0.2", default-features = false, features = ["p2"] }
 
 # Same bounded no-time collision refresh correction in both workspaces.

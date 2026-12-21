@@ -144,6 +144,9 @@ plugins  = ["MyCapes.esp"]             # ESPs it expects; a warning if not loade
 [limits]                               # requests, capped by the engine (§6.2)
 memory-mb = 32
 motion-workers = 1                     # API 0.4 motion instances (code-mods-0.4-animation.md §19)
+init-fuel = 2000000000                 # fuel requests (§6.2); omitted = the default
+call-fuel = 100000000
+frame-fuel = 200000000
 ```
 
 ## 5. Discovery, load order, enabling
@@ -205,9 +208,10 @@ motion-workers = 1                     # API 0.4 motion instances (code-mods-0.4
 | Limit | Default | Notes |
 |---|---|---|
 | Linear memory | 32 MiB | Manifest requests are clamped to 1–256 MiB total across both stores. Gameplay can reclaim the visual store to retain its full allowance. A `ResourceLimiter` charges both stores against one atomic budget. |
-| Work per gameplay call (event, function, hook) | 10 M fuel | **Fuel**, not time: wasmtime counts executed work, about one unit per wasm instruction [documented: wasmtime `Config::consume_fuel`], so the cutoff falls at the same point on every machine (§6.4) |
-| Work per gameplay frame, per mod | 20 M fuel | All of a mod's gameplay calls in one frame together. Running out stops the mod (§6.3), the same on every machine |
-| `init` | 200 M fuel per store | Gameplay initializes first. A visual-enabled mod then initializes its separate instance. |
+| Work per gameplay call (event, function, hook) | 100 M fuel; `call-fuel` in `[limits]` | **Fuel**, not time: wasmtime counts executed work, about one unit per wasm instruction [documented: wasmtime `Config::consume_fuel`], so the cutoff falls at the same point on every machine (§6.4). A tenth more (at least 1 M) is held back so a guest that reads `mod-scope.budget-left` can stop its own call; the Luau host does, so a Luau call that runs out ends with a logged script error and the mod keeps running. A guest that runs past the reserve traps (§6.3) |
+| Work per gameplay frame, per mod | 200 M fuel; `frame-fuel` in `[limits]` | All of a mod's gameplay calls in one frame together. When it is spent, the mod's later calls that frame are skipped with a warning and it runs again next frame. A mod that spends it all 300 frames in a row runs every other frame until a frame stays within it |
+| `init` | 2 G fuel per store; `init-fuel` in `[limits]` | Gameplay initializes first. A visual-enabled mod then initializes its separate instance. Paid once per load, so it is large: a big Luau mod's compile and `on_init` fit |
+| Most a mod may ask for | 20 G init, 1 G call, 2 G frame | `MaxInitFuel`, `MaxCallFuel`, `MaxFrameFuel` under `[CodeMods]` in `NVForever.ini`; a cap below a default lowers the default |
 | Time per visual tick | 1 ms target per mod; stopped past 8 ms | Cooperative **epoch interruption**. One shared thread advances the engine epoch every 0.5 ms during active ticks. The frame's visual budget starts a mod's tick only with the 1 ms target left; a tick is stopped (and the visual tier retired) only past 16 epochs, as wall time includes time the OS gives other work, and a busy machine made fixed, small ticks miss 1 ms (#8093). The thread shuts down and joins when its last host lease ends. |
 | Visual scheduling budget per frame | 2 ms, `[CodeMods] VisualBudgetMs` in `NVForever.ini` | Start a tick when its full slot fits. Rotate the starting mod each frame. |
 | Motion budget per frame (API 0.4) | 4 ms, Settings › Code Mods › Motion budget › Frame time (`codemod-motion-frame-ms`) | Both motion stages and all motion mods together (code-mods-0.4-animation.md §5.2) |
@@ -262,8 +266,9 @@ machine and not on a fast one, and the traces would then differ (review on #1399
 
 ### 6.3 Failure
 
-A gameplay trap stops the mod. Traps include a guest panic, fuel or memory
-exhaustion, or a fatal host error. Then:
+A gameplay trap stops the mod. Traps include a guest panic, running past the fuel
+reserve (§6.2), memory exhaustion, or a fatal host error. A spent frame budget is not a
+trap: the call is skipped and the mod keeps running. Then, for a trap:
 
 1. The call is abandoned. Script functions return `0` (the same as an unhandled function
    today). A hook keeps the value it had before this mod.

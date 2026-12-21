@@ -586,6 +586,11 @@ impl mod_scope::Host for Data {
             .release_handle(&scope.owner, token, kind)
             .map_err(|_| not_found())
     }
+
+    fn budget_left(&mut self) -> u64 {
+        // Stores without the fuel hook (scratch REPL) have no budget to report.
+        self.fuel_left.map_or(u64::MAX, |left| left.saturating_sub(self.fuel_reserve))
+    }
 }
 
 impl weather_sky::Host for Data {

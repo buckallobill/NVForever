@@ -28,7 +28,7 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use std::time::{Duration, Instant};
 use wasmtime::component::types::{ComponentItem, Type};
 use wasmtime::component::{Component, HasSelf, Linker, TypedFunc};
-use wasmtime::{Config, Engine, ResourceLimiter, Store, Strategy};
+use wasmtime::{AsContext, Config, Engine, ResourceLimiter, Store, Strategy};
 
 mod bridge;
 mod epoch;
@@ -87,9 +87,69 @@ wasmtime::component::bindgen!({
 
 use nvforever::api::{codemod, game_time, log, random, storage, types};
 
-pub const INIT_FUEL: u64 = 200_000_000;
-pub const CALL_FUEL: u64 = 10_000_000;
-pub const FRAME_FUEL: u64 = 20_000_000;
+// Fuel is Wasmtime's instruction meter: about one unit per Wasm instruction. A
+// Luau mod pays the interpreter's cost on top of its own (tens of Wasm
+// instructions per Luau bytecode op), so the old 200M / 10M / 20M budgets left a
+// big script mod only a few hundred thousand Luau ops per frame and stopped a
+// large mod's first load. Fuel is the runaway guard, not the frame-time limit:
+// wall-clock epochs and the engine's frame budget still apply.
+/// Default fuel for loading a mod (compiling its scripts and running `init`):
+/// paid once per load, so it can be large (about a second of interpreter time).
+pub const INIT_FUEL: u64 = 2_000_000_000;
+/// Default fuel for one call into a mod (an event, a tick, a hook).
+pub const CALL_FUEL: u64 = 100_000_000;
+/// Default fuel all of a mod's calls in one frame may use together.
+pub const FRAME_FUEL: u64 = 200_000_000;
+/// Default most a mod may ask for in `[limits]` (10x the defaults); the player
+/// may change these in `codemods.ini` `[CodeModBudgets]` ([`Host::set_fuel_caps`]).
+pub const MAX_INIT_FUEL: u64 = 10 * INIT_FUEL;
+pub const MAX_CALL_FUEL: u64 = 10 * CALL_FUEL;
+pub const MAX_FRAME_FUEL: u64 = 10 * FRAME_FUEL;
+/// Frames in a row a mod may spend its whole frame budget before it is
+/// throttled to every other frame (5 s at 60 fps).
+pub const THROTTLE_AFTER_FRAMES: u32 = 300;
+
+/// Fuel budgets for one mod's init, each call, and each frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FuelBudget {
+    pub init: u64,
+    pub call: u64,
+    pub frame: u64,
+}
+
+impl FuelBudget {
+    /// The engine defaults.
+    pub const DEFAULT: FuelBudget = FuelBudget { init: INIT_FUEL, call: CALL_FUEL, frame: FRAME_FUEL };
+    /// The default caps on what a mod may request.
+    pub const DEFAULT_CAPS: FuelBudget =
+        FuelBudget { init: MAX_INIT_FUEL, call: MAX_CALL_FUEL, frame: MAX_FRAME_FUEL };
+
+    /// What a mod gets: each budget it asks for in `[limits]` (else the default),
+    /// at most `caps`. A cap below the default lowers the default too. A call
+    /// may use at most the frame budget.
+    pub fn for_mod(limits: &crate::manifest::Limits, caps: &FuelBudget) -> FuelBudget {
+        let pick = |asked: Option<u64>, default: u64, cap: u64| asked.unwrap_or(default).min(cap).max(1);
+        let frame = pick(limits.frame_fuel, FRAME_FUEL, caps.frame);
+        FuelBudget {
+            init: pick(limits.init_fuel, INIT_FUEL, caps.init),
+            call: pick(limits.call_fuel, CALL_FUEL, caps.call).min(frame),
+            frame,
+        }
+    }
+}
+
+impl Default for FuelBudget {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+/// Fuel held back past a call's budget so a script host that checks
+/// `mod-scope.budget-left` can stop its own call cleanly (a Luau error) before
+/// Wasmtime traps, which would stop the mod: a tenth of the budget, at least 1M.
+pub fn fuel_reserve(budget: u64) -> u64 {
+    (budget / 10).max(1_000_000)
+}
 /// Canonical-lift fuel per visual host call. Wasmtime 51 charges the encoded
 /// byte length before validating or copying a guest string.
 pub const VISUAL_HOSTCALL_FUEL: usize = 16 * 1024;
@@ -289,6 +349,10 @@ struct Data {
     kernels: crate::motion_kernels::Matrices,
     /// `anim-events` keys of the motion call running now; `None` outside one.
     keys: Option<crate::phase4a::CallBuffer>,
+    /// Store fuel when the guest last called the host (the call hook keeps it).
+    fuel_left: Option<u64>,
+    /// Fuel held back past the running call's budget ([`fuel_reserve`]).
+    fuel_reserve: u64,
 }
 
 impl types::Host for Data {}
@@ -475,6 +539,8 @@ pub struct ComponentInfo {
 
 pub struct Host {
     config_home: Option<PathBuf>,
+    /// The most a mod may ask for in `[limits]` ([`Host::set_fuel_caps`]).
+    fuel_caps: FuelBudget,
     engine: &'static Engine,
     script_engine: &'static Engine,
     linker: Linker<Data>,
@@ -667,6 +733,7 @@ impl Host {
         });
         Ok(Self {
             config_home: None,
+            fuel_caps: FuelBudget::DEFAULT_CAPS,
             engine,
             script_engine,
             linker,
@@ -715,6 +782,17 @@ impl Host {
 
     pub fn dev_mode(&self) -> bool {
         self.dev_mode
+    }
+
+    /// The most fuel a mod may ask for in its `[limits]` (`init-fuel`,
+    /// `call-fuel`, `frame-fuel`); applies to mods loaded after the call.
+    pub fn set_fuel_caps(&mut self, caps: FuelBudget) {
+        self.fuel_caps = caps;
+    }
+
+    /// The fuel budgets `id` runs with, if it is loaded.
+    pub fn fuel_budget(&self, id: &str) -> Option<FuelBudget> {
+        self.mods.iter().find(|m| m.id == id).map(|m| m.budget)
     }
 
     /// Tests only: the visual tick's interrupt deadline, in epochs of
@@ -1571,6 +1649,7 @@ impl Host {
                 Err(e) => tracing::warn!("codemod[{id}]: motion init failed: {e:?}"),
             }
         }
+        let budget = FuelBudget::for_mod(&manifest.limits, &self.fuel_caps);
         let mut telemetry = existing
             .map(|i| self.mods[i].telemetry.clone())
             .unwrap_or_default();
@@ -1589,7 +1668,12 @@ impl Host {
             motion_restarts: 0,
             motion_overruns: 0,
             motion_workers: Vec::new(),
-            frame_fuel: existing.map_or(FRAME_FUEL, |i| self.mods[i].frame_fuel),
+            budget,
+            frame_fuel: existing.map_or(budget.frame, |i| self.mods[i].frame_fuel.min(budget.frame)),
+            spent_frames: 0,
+            frame_spent: false,
+            throttled: false,
+            off_frame: false,
             frame_time: existing.map_or(Duration::ZERO, |i| self.mods[i].frame_time),
             last_frame_time: existing.map_or(Duration::ZERO, |i| self.mods[i].last_frame_time),
             telemetry,
@@ -1681,16 +1765,28 @@ impl Host {
                 audio_hook_categories: std::collections::BTreeSet::new(),
                 audio_clamp_warned: false,
                 limits,
+                fuel_left: None,
+                fuel_reserve: 0,
             },
         );
         store.limiter(|data| &mut data.limits);
+        // Keep the fuel the guest has left current for `mod-scope.budget-left`.
+        store.call_hook(|mut state, hook| {
+            if matches!(hook, wasmtime::CallHook::CallingHost) {
+                let fuel = state.as_context().get_fuel().ok();
+                state.data_mut().fuel_left = fuel;
+            }
+            Ok(())
+        });
         store.set_epoch_deadline(u64::MAX / 2);
         store.set_hostcall_fuel(match tier {
             TierKind::Gameplay => GAMEPLAY_HOSTCALL_FUEL,
             TierKind::Motion => MOTION_HOSTCALL_FUEL,
             TierKind::Visual => VISUAL_HOSTCALL_FUEL,
         });
-        store.set_fuel(INIT_FUEL)?;
+        let init = FuelBudget::for_mod(&manifest.limits, &self.fuel_caps).init;
+        store.data_mut().fuel_reserve = fuel_reserve(init);
+        store.set_fuel(init.saturating_add(fuel_reserve(init)))?;
         let instance = bridge.drive(
             self,
             game.as_deref_mut(),
@@ -1917,7 +2013,7 @@ impl Host {
                     peak_us: module.telemetry.peak_us,
                     last_fuel_used: module.telemetry.last_fuel_used,
                     frame_fuel_used: module.telemetry.display_frame_fuel(),
-                    fuel_budget: FRAME_FUEL,
+                    fuel_budget: module.budget.frame,
                     total_ticks: module.telemetry.total_ticks,
                     total_events: module.telemetry.total_events,
                     total_faults: module.telemetry.total_faults,
@@ -2132,6 +2228,8 @@ impl Host {
                     total,
                     reclaim: None,
                 },
+                fuel_left: None,
+                fuel_reserve: 0,
             },
         );
         store.limiter(|data| &mut data.limits);
@@ -2670,7 +2768,7 @@ impl Host {
         ownership::lock(&self.scope).reset_frame_sound_rate();
         if time.frame != self.time.frame {
             for module in &mut self.mods {
-                module.frame_fuel = FRAME_FUEL;
+                module.frame_fuel = module.next_frame_fuel(time.frame);
                 module.telemetry.begin_frame();
                 if self.engine_frame.is_none() {
                     module.last_frame_time = std::mem::take(&mut module.frame_time);
@@ -3071,9 +3169,11 @@ impl Host {
         };
         let tier = running.tier.as_mut().expect("running tier");
         let start = Instant::now();
+        let reserve = fuel_reserve(budget);
         let result = contain_host_panic(|| {
-            tier.store.set_fuel(budget)?;
             ensure!(budget != 0, "interop callee fuel exhausted");
+            tier.store.data_mut().fuel_reserve = reserve;
+            tier.store.set_fuel(budget + reserve)?;
             let bridge = tier.store.data().bridge.clone();
             tier.store.data_mut().in_hook = false;
             tier.store.data_mut().in_shutdown = false;
@@ -3081,7 +3181,7 @@ impl Host {
             let output = bridge.drive(running.frame.host, game.as_deref_mut(), call.run(tier))?;
             Ok(output)
         });
-        let used = budget.saturating_sub(tier.store.get_fuel().unwrap_or(0));
+        let used = (budget + reserve).saturating_sub(tier.store.get_fuel().unwrap_or(0));
         let elapsed = start.elapsed();
         let module = &mut running.frame.host.mods[index];
         module.frame_fuel = module.frame_fuel.saturating_sub(used);
@@ -3150,11 +3250,29 @@ impl Host {
         call: GuestCall<'_>,
     ) -> Result<(bridge::GuestOutput, u64)> {
         let module = &mut self.mods[index];
-        let mut tier = module
-            .gameplay
-            .take()
-            .context("gameplay instance is unavailable")?;
-        let budget = CALL_FUEL.min(module.frame_fuel);
+        ensure!(module.gameplay.is_some(), "gameplay instance is unavailable");
+        // Shutdown always gets a full call: a spent frame must not skip a mod's cleanup.
+        let budget = if matches!(call, GuestCall::Shutdown) {
+            module.budget.call
+        } else {
+            module.budget.call.min(module.frame_fuel)
+        };
+        if budget == 0 {
+            // The frame's budget is spent: skip this call, keep the mod running.
+            if !module.frame_spent && !module.off_frame && module.spent_frames == 0 {
+                tracing::warn!(
+                    "codemod[{}]: frame fuel budget ({}) spent; {} skipped until the next frame",
+                    module.id,
+                    module.budget.frame,
+                    call.export_name(),
+                );
+            }
+            module.frame_spent |= !module.off_frame;
+            bail!("gameplay frame fuel spent; {} skipped", call.export_name());
+        }
+        let reserve = fuel_reserve(budget);
+        let export = call.export_name();
+        let mut tier = module.gameplay.take().context("gameplay instance is unavailable")?;
         tier.set_time(self.time);
         let mut running = GameplayStore {
             frame: CallFrame::new(self, index),
@@ -3176,8 +3294,8 @@ impl Host {
             );
         let start = Instant::now();
         let result = contain_host_panic(|| {
-            tier.store.set_fuel(budget)?;
-            ensure!(budget != 0, "gameplay frame fuel exhausted");
+            tier.store.data_mut().fuel_reserve = reserve;
+            tier.store.set_fuel(budget + reserve)?;
             let bridge = tier.store.data().bridge.clone();
             tier.store.data_mut().in_hook = matches!(call, GuestCall::Hook(..));
             tier.store.data_mut().in_shutdown = matches!(call, GuestCall::Shutdown);
@@ -3189,10 +3307,21 @@ impl Host {
             tier.store.data().scope.commit();
             Ok(result)
         });
-        let used = budget - tier.store.get_fuel()?;
+        let used = (budget + reserve).saturating_sub(tier.store.get_fuel()?);
         let elapsed = start.elapsed();
         let module = &mut running.frame.host.mods[index];
-        module.frame_fuel -= used;
+        module.frame_fuel = module.frame_fuel.saturating_sub(used);
+        if module.frame_fuel == 0 {
+            module.frame_spent = true;
+        }
+        if used >= budget {
+            // A script host stops its own call at the budget (`mod-scope.budget-left`);
+            // the mod keeps running.
+            tracing::warn!(
+                "codemod[{}]: {export} used its whole fuel budget ({budget}) and was cut short",
+                module.id
+            );
+        }
         module.frame_time += elapsed;
         module.telemetry.record_call(
             elapsed.as_secs_f64() * 1_000_000.0,
@@ -3540,13 +3669,51 @@ struct RunningMod {
     motion_overruns: u32,
     /// The mod's other motion instances, workers 1.. (`motion_workers`).
     motion_workers: Vec<Tier>,
+    /// Fuel budgets from the mod's `[limits]`, within the host's caps.
+    budget: FuelBudget,
     frame_fuel: u64,
+    /// Frames in a row the mod spent its whole frame budget.
+    spent_frames: u32,
+    /// The frame budget ran out this frame (a call was skipped or cut short).
+    frame_spent: bool,
+    /// Running only every other frame after [`THROTTLE_AFTER_FRAMES`] spent frames.
+    throttled: bool,
+    /// This frame is one a throttled mod sits out.
+    off_frame: bool,
     frame_time: Duration,
     last_frame_time: Duration,
     telemetry: crate::phase3g::ModTelemetryTracker,
 }
 
 impl RunningMod {
+    /// The fuel for a new frame: the full frame budget, or none on the off
+    /// frames of a mod throttled for spending its whole budget
+    /// [`THROTTLE_AFTER_FRAMES`] frames in a row.
+    fn next_frame_fuel(&mut self, frame: u64) -> u64 {
+        if !self.off_frame {
+            self.spent_frames = if self.frame_spent { self.spent_frames.saturating_add(1) } else { 0 };
+        }
+        self.frame_spent = false;
+        if !self.throttled && self.spent_frames >= THROTTLE_AFTER_FRAMES {
+            self.throttled = true;
+            tracing::warn!(
+                "codemod[{}]: spent its whole frame fuel budget ({}) {} frames in a row; running it every other frame",
+                self.id,
+                self.budget.frame,
+                self.spent_frames,
+            );
+        } else if self.throttled && self.spent_frames == 0 {
+            self.throttled = false;
+            tracing::info!("codemod[{}]: back within its frame fuel budget; running every frame", self.id);
+        }
+        self.off_frame = self.throttled && frame % 2 == 1;
+        if self.off_frame {
+            0
+        } else {
+            self.budget.frame
+        }
+    }
+
     /// Retire both scopes of the live generation without dropping the stores.
     fn retire(&self, reason: RetireReason) {
         if let Some(tier) = &self.gameplay {
