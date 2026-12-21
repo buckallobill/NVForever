@@ -1293,6 +1293,8 @@ interface vehicles {
         airborne: bool,
         asset: string,
     }
+    get-ride-power-key: func() -> result<option<string>, error>;
+    set-ride-power-limit: func(limit: f32, power-key: option<string>) -> result<_, error>;
     get-ride-state: func() -> result<option<ride-state>, error>;
     /// Body damage the vehicle carries until repaired. `severity` is 0 (factory) to 1 (wrecked).
     record vehicle-damage {

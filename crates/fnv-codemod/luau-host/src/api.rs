@@ -14,6 +14,60 @@ fn text(value: &LuaString) -> Result<BorrowedStr> {
     value.to_str()
 }
 
+fn inventory_number(value: Value) -> Result<u32> {
+    match value {
+        Value::Integer(n) => u32::try_from(n).map_err(Error::external),
+        Value::Number(n) if n.fract() == 0.0 && (0.0..=f64::from(u32::MAX)).contains(&n) => Ok(n as u32),
+        _ => Err(Error::runtime("expected unsigned integer")),
+    }
+}
+
+fn inventory_peer(value: Value) -> Result<u32> {
+    match value {
+        Value::String(s) if s.as_bytes().as_ref() == b"host" => Ok(0),
+        v => inventory_number(v),
+    }
+}
+
+fn inventory_rows(rows: Option<Table>) -> Result<Vec<inventory::Stack>> {
+    let Some(rows) = rows else { return Ok(Vec::new()) };
+    let len = rows.raw_len();
+    if len > 128 {
+        return Err(Error::runtime("too many inventory stacks"));
+    }
+    for pair in rows.clone().pairs::<Value, Value>() {
+        let index = inventory_number(pair?.0)? as usize;
+        if index == 0 || index > len {
+            return Err(Error::runtime("expected dense stack array"));
+        }
+    }
+    (1..=len).map(|index| {
+        let row: Table = rows.raw_get(index)?;
+        let field = |key: &str, pos: usize| -> Result<u32> {
+            let v: Value = row.raw_get(key)?;
+            inventory_number(if v.is_nil() { row.raw_get(pos)? } else { v })
+        };
+        Ok(inventory::Stack {
+            item: field("item", 1)?,
+            count: i32::try_from(field("count", 2)?).map_err(Error::external)?,
+        })
+    }).collect()
+}
+
+fn transaction_result(lua: &Lua, result: std::result::Result<Option<u32>, types::Error>) -> Result<mlua::MultiValue> {
+    match result {
+        Ok(None) => crate::api_v02::multi_ok_unit(),
+        Ok(Some(ticket)) => {
+            let pending = lua.create_table()?;
+            pending.set("code", "pending")?;
+            pending.set("message", "waiting for inventory receipt")?;
+            pending.set("ticket", ticket)?;
+            Ok(mlua::MultiValue::from_iter([Value::Nil, Value::Table(pending)]))
+        }
+        Err(e) => crate::api_v02::multi_err(lua, e),
+    }
+}
+
 fn next_u64() -> u64 {
     (u64::from(random::next_u32()) << 32) | u64::from(random::next_u32())
 }
@@ -413,6 +467,31 @@ fn install_game(lua: &Lua, env: &Table) -> Result<()> {
             },
         )?,
     )?;
+    inv_tbl.set("count_for", lua.create_function(|lua, (peer, item): (Value, Value)| {
+        match inventory::count_for(inventory_peer(peer)?, inventory_number(item)?) {
+            Ok(n) => Ok(mlua::MultiValue::from_iter([Value::Number(f64::from(n))])),
+            Err(e) => crate::api_v02::multi_err(lua, e),
+        }
+    })?)?;
+    inv_tbl.set("transact", lua.create_function(|lua, args: Table| {
+        let parse = || -> Result<_> {
+            let peer = inventory_peer(args.raw_get("peer")?)?;
+            let take = inventory_rows(args.raw_get("take")?)?;
+            let give = inventory_rows(args.raw_get("give")?)?;
+            Ok((peer, take, give))
+        };
+        match parse() {
+            Ok((peer, take, give)) => transaction_result(lua, inventory::transact(peer, &take, &give)),
+            Err(e) => crate::api_v02::multi_err(lua, types::Error {
+                code: types::ErrorCode::InvalidArg,
+                message: e.to_string(),
+            }),
+        }
+    })?)?;
+    inv_tbl.set("transaction_status", lua.create_function(|lua, ticket: Value| {
+        let ticket = inventory_number(ticket)?;
+        transaction_result(lua, inventory::transaction_status(ticket).map(|done| (!done).then_some(ticket)))
+    })?)?;
     env.set("inventory", inv_tbl)?;
 
     let forms_tbl = lua.create_table()?;

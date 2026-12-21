@@ -1,6 +1,7 @@
 //! Live engine bridge for Code Mods 0.3 Pillar 1 (Phase 3A):
 //! Co-op & Multiplayer Mod Sync (`coop-net` / `net.sync`) over `nvf-coop`.
 
+mod inventory;
 use bevy::prelude::*;
 use fnv_codemod::modifiers::OwnerScope;
 use fnv_codemod::owned_handles::HandleToken;
@@ -70,6 +71,7 @@ impl InterpolatedEntity {
 
 #[derive(Default)]
 struct Phase3aInner {
+    transactions: inventory::Transactions,
     connected: bool,
     is_host: bool,
     local_peer_id: u32,
@@ -279,7 +281,8 @@ impl Phase3aInner {
         // that is not loaded locally; bucket unknown IDs under a single sentinel per peer
         // so a malicious peer cannot grow `inbound_limiter` without bound.
         let bucket_key = match mod_id {
-            "__handshake__" | "__invalid__" | "__unknown__" => mod_id,
+            "__handshake__" | "__invalid__" | "__unknown__"
+            | "__inventory__" | "__inventory_receipt__" => mod_id,
             other if self.is_known_local_mod(other) => other,
             _ => "__unknown__",
         };
@@ -428,6 +431,10 @@ impl Phase3aBridge {
         !self.lock().local_manifests.is_empty()
     }
 
+    pub(crate) fn set_inventory_permissions(&self, permissions: BTreeMap<String, (bool, bool)>) {
+        self.lock().transactions.permissions = permissions;
+    }
+
     pub fn set_local_manifests(&self, manifests: Vec<LocalModManifest>) {
         self.lock().local_manifests = manifests;
     }
@@ -509,6 +516,11 @@ impl Phase3aBridge {
     /// Called when a peer leaves the lobby.
     pub fn on_peer_left(&self, peer_id: u32) -> EventV03 {
         let mut inner = self.lock();
+        inner.transactions.leave(peer_id);
+        inner.outbound.retain(|packet| {
+            packet.to.map(u32::from) != Some(peer_id)
+                || !matches!(&packet.wire, CodemodWireMsg::Inventory(_))
+        });
         inner.peer_manifests.remove(&peer_id);
         inner.peers.retain(|p| p.peer_id != peer_id);
         inner.inbound_limiter.retain(|(p, _), _| *p != peer_id);
@@ -520,6 +532,7 @@ impl Phase3aBridge {
     pub fn on_disconnected(&self) {
         let mut inner = self.lock();
         let was_client = inner.connected && !inner.is_host;
+        inner.transactions.disconnect();
         inner.connected = false;
         inner.is_host = false;
         inner.local_peer_id = 0;
@@ -655,6 +668,7 @@ impl Phase3aBridge {
                 CodemodWireMsg::EntityRemove { mod_id, entity_key } => {
                     (mod_id.as_str(), entity_key.len().saturating_add(16))
                 }
+                CodemodWireMsg::Inventory(_) | CodemodWireMsg::RidePower(_) => return events,
                 CodemodWireMsg::ModRetired { mod_id } => (mod_id.as_str(), 16),
             };
             Some((authoritative_sender, rate_mod, rate_bytes))
@@ -694,6 +708,7 @@ impl Phase3aBridge {
         }
 
         match wire {
+            CodemodWireMsg::Inventory(_) | CodemodWireMsg::RidePower(_) => return events,
             CodemodWireMsg::ManifestHandshake { mods } => {
                 inner.peer_manifests.insert(authoritative_sender, mods);
             }
@@ -979,6 +994,18 @@ impl Phase3aBridge {
 }
 
 impl Phase3aHost for Phase3aBridge {
+    fn guest_count(&self, owner: &str, peer: u32, item: u32) -> Result<i32, String> {
+        self.lock().count_for(owner, peer, item)
+    }
+
+    fn guest_exchange(&self, owner: &str, peer: u32, exchange: fnv_codemod::phase3a::Exchange) -> Result<u32, String> {
+        self.lock().submit(owner, peer, exchange)
+    }
+
+    fn exchange_status(&self, owner: &str, ticket: u32) -> Result<bool, String> {
+        self.lock().transactions.status(owner, ticket)
+    }
+
     fn apply_actions(&self, actions: &[Phase3aAction]) {
         let mut inner = self.lock();
         for action in actions {

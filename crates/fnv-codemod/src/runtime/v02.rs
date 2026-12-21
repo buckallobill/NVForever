@@ -4672,6 +4672,32 @@ impl vehicles::Host for Data {
         Ok(())
     }
 
+    fn get_ride_power_key(&mut self) -> Result<Option<String>, types::Error> {
+        self.v02_stage("vehicles", "vehicles.control", false)?;
+        Ok(self.scope.state().phase2d().and_then(|host| host.get_ride_state()).map(|ride| ride.power_key))
+    }
+
+    fn set_ride_power_limit(&mut self, limit: f32, asset: Option<String>) -> Result<(), types::Error> {
+        self.v02_stage("vehicles", "vehicles.control", false)?;
+        let mut state = self.scope.state();
+        let host = state.phase2d().ok_or_else(|| invalid_arg("rides unavailable".into()))?;
+        if host.is_guest() || state.phase3a().is_some_and(|h| !h.is_authoritative_host()) {
+            return Err(gameplay::error(ErrorCode::Denied, "host only"));
+        }
+        let asset = asset.or_else(|| host.get_ride_state().map(|ride| ride.power_key))
+            .filter(|s| !s.is_empty() && s.len() <= 256)
+            .ok_or_else(|| invalid_arg("expected a mounted ride or asset".into()))?;
+        if !(0.0..=1.0).contains(&limit) {
+            return Err(invalid_arg("power limit must be in 0..1".into()));
+        }
+        if limit != 1.0 && !host.can_limit_ride(&asset) {
+            return Err(invalid_arg("ride power table full".into()));
+        }
+        state.record_phase2d_command(&self.scope.owner,
+            crate::phase2d::Phase2dCommand::SetRidePowerLimit { asset, limit });
+        Ok(())
+    }
+
     fn get_ride_state(&mut self) -> Result<Option<vehicles::RideState>, types::Error> {
         self.v02_stage("vehicles", "vehicles.control", false)?;
         Ok(self.scope.state().phase2d().and_then(|host| host.get_ride_state()).map(|ride| {

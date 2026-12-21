@@ -59,6 +59,9 @@ pub struct ModManifestWire {
 /// Wire messages exchanged by `coop-net` peers over `nvf-coop`.
 #[derive(Clone, Debug, PartialEq)]
 pub enum CodemodWireMsg {
+    /// Engine-only messages. Never relay through a script channel.
+    Inventory(Vec<u8>),
+    RidePower(Vec<(String, f32)>),
     ManifestHandshake {
         mods: Vec<ModManifestWire>,
     },
@@ -106,6 +109,8 @@ pub enum CodemodWireMsg {
     },
 }
 
+const TAG_INVENTORY: u8 = 9;
+const TAG_RIDE_POWER: u8 = 10;
 const TAG_HANDSHAKE: u8 = 1;
 const TAG_CHANNEL: u8 = 2;
 const TAG_STATE_SET: u8 = 3;
@@ -214,6 +219,19 @@ impl CodemodWireMsg {
     pub fn encode(&self) -> Option<Vec<u8>> {
         let mut out = Vec::with_capacity(128);
         match self {
+            Self::Inventory(data) => {
+                out.push(TAG_INVENTORY);
+                write_bytes(&mut out, data, CODEMOD_REL_MAX_MSG - 3).then_some(())?;
+            }
+            Self::RidePower(limits) => {
+                if limits.len() > 64 { return None; }
+                out.extend([TAG_RIDE_POWER, limits.len() as u8]);
+                for (asset, limit) in limits {
+                    if asset.is_empty() || !(0.0..=1.0).contains(limit)
+                        || !write_str(&mut out, asset, 256) { return None; }
+                    out.extend(limit.to_le_bytes());
+                }
+            }
             Self::ManifestHandshake { mods } => {
                 if mods.len() > MAX_HANDSHAKE_MODS {
                     return None;
@@ -359,6 +377,19 @@ impl CodemodWireMsg {
         let mut r = WireReader(bytes);
         let tag = r.u8()?;
         let msg = match tag {
+            TAG_INVENTORY => Self::Inventory(r.bytes_bounded(CODEMOD_REL_MAX_MSG - 3)?),
+            TAG_RIDE_POWER => {
+                let n = r.u8()?;
+                if n > 64 { return None; }
+                let mut limits = Vec::new();
+                for _ in 0..n {
+                    let asset = r.str_bounded(256)?;
+                    let limit = r.f32()?;
+                    if asset.is_empty() || !(0.0..=1.0).contains(&limit) { return None; }
+                    limits.push((asset, limit));
+                }
+                Self::RidePower(limits)
+            }
             TAG_HANDSHAKE => {
                 let count = usize::from(r.u8()?);
                 if count > MAX_HANDSHAKE_MODS {
@@ -718,6 +749,16 @@ mod tests {
         };
         assert!(too_big_unrel.encode_unreliable().is_none());
         assert!(too_big_unrel.encode().is_some());
+    }
+
+    #[test]
+    fn engine_messages_are_reliable_only() {
+        for msg in [CodemodWireMsg::Inventory(vec![1, 2, 3]),
+            CodemodWireMsg::RidePower(vec![("ride.glb".into(), 0.0)])] {
+            let bytes = msg.encode().unwrap();
+            assert_eq!(CodemodWireMsg::decode(&bytes), Some(msg));
+            assert!(CodemodWireMsg::decode_unreliable(&bytes).is_none());
+        }
     }
 
     #[test]

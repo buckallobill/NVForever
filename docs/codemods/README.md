@@ -47,6 +47,58 @@ when unseen. No inventory stack is created or reclaimed. The legacy script call
 `ReportOwnedTheft` retains its witnessed-only behavior. Rust exposes these calls
 in `v02::objects`.
 
+### Player inventory transactions
+
+Use `inventory.count_for(peer, item)` with `game.read` and
+`inventory.transact{peer = peer, take = {...}, give = {...}}` with `game.write`.
+Both are host-only. Use `"host"` or 0 for the local host, or the authenticated
+numeric sender of a co-op request. Resolve item form IDs and compute quantities
+on the host. Never accept a player reference, price or recipient from a packet.
+
+Each row can be `{item = id, count = n}` or `{id, n}`. Either array may be
+omitted. Supply 1–128 rows total with positive signed 32-bit counts. All debits
+must succeed before any credit. The exchange rejects unknown forms, insufficient
+stock and overflow without changing any stack. Credits are plain items.
+The local host gets `true` on commit or `nil, err` on failure.
+
+Guest operations require API 0.3+, `net.sync` and matching mod packages.
+The host reads guest counts from reliable snapshots. These can lag play and
+return an error before synchronization. The guest owns its save and rechecks
+the entire exchange on its live player inventory. A modified client can lie
+about its own inventory and receipts. This is a trusted co-op protocol.
+
+```luau
+local ok, err = inventory.transact {
+    peer = sender, take = {{caps, price}}, give = {{part, 1}},
+}
+if ok then
+    finish_purchase(sender)
+elseif err.code == "pending" then
+    pending[err.ticket] = sender
+else
+    reject_purchase(sender, err.message)
+end
+
+-- In a later gameplay tick, poll each pending ticket once.
+for ticket, peer in pairs(pending) do
+    local done, status = inventory.transaction_status(ticket)
+    if done or status.code ~= "pending" then
+        pending[ticket] = nil
+        if done then finish_purchase(peer) else reject_purchase(peer, status.message) end
+    end
+end
+```
+
+Submit once. Only a successful receipt authorizes a separate service. One
+exchange per guest can be in flight. A terminal poll consumes its ticket.
+An interruption after commit can lose the receipt. On an unknown outcome,
+reconcile before taking further action. Never automatically repeat or refund.
+Session IDs reject delayed requests after reconnect and sequence numbers
+suppress duplicate delivery. The exchange covers inventory only. Script
+effects and later service delivery are separate. Rust uses `inventory::transact`
+with `Ok(None)` for local success or `Ok(Some(ticket))` for a pending request,
+then `inventory::transaction_status` (`Ok(false)` while pending).
+
 ### Vehicle power
 
 With `vehicles.control`, call `vehicles.set_power_limit(handle, fraction)` and
@@ -54,6 +106,20 @@ With `vehicles.control`, call `vehicles.set_power_limit(handle, fraction)` and
 Zero removes forward and reverse propulsion, including AI drive. Steering,
 brakes, momentum and vertical lift remain available. A saved vehicle restores
 its limit. The setter takes effect when the host commits the callback.
+
+For kinematic rides, `ride.set_power_limit(fraction)` targets the mounted ride.
+Pass a second argument, `ride.set_power_limit(fraction, power_key)`, to address
+a specific ride from the host. Both `ride.get_ride_state()` and
+`vehicles.get_ride_state()` expose `power_key`. Rust uses
+`v02::vehicles::{get_ride_power_key, set_ride_power_limit}`. The same
+`vehicles.control` permission and host rule apply. Zero cuts propulsion in
+both directions. Coasting, steering, handbrake and normal braking still work.
+The save and reliable host snapshots retain up to 64 non-default limits.
+Set 1 to clear a limit. Treat keys as opaque. A bound mesh uses the defining
+mod and persistent object ID, which must match across peers. Unbound meshes
+use their asset path and an ordinal for additional copies. They require the
+same spawn order across peers and loads. Removing an earlier unbound copy
+can change keys.
 
 ### Co-op writes
 

@@ -621,7 +621,72 @@ impl actors::Host for Data {
     }
 }
 
+impl Data {
+    fn inventory_backend(&self, remote: bool) -> GuestResult<Option<Arc<dyn crate::phase3a::Phase3aHost>>> {
+        let state = self.scope.state();
+        let net = state.phase3a();
+        if state.phase2d().is_some_and(|h| h.is_guest())
+            || net.as_ref().is_some_and(|h| !h.is_authoritative_host())
+        {
+            return Err(error(ErrorCode::Denied, "host only"));
+        }
+        if !remote {
+            return Ok(None);
+        }
+        if self.api < crate::ApiVersion::V03 {
+            return Err(error(ErrorCode::Denied, "guest inventory requires API 0.3"));
+        }
+        self.check_permission("net.sync")?;
+        net.map(Some).ok_or_else(|| fail("guest unavailable"))
+    }
+}
+
 impl inventory::Host for Data {
+    async fn count_for(&mut self, peer: u32, item: u32) -> HostResult<GuestResult<i32>> {
+        let net = match self.permit("game.read").and_then(|_| self.inventory_backend(peer != 0)) {
+            Ok(net) => net,
+            Err(e) => return Ok(Err(e)),
+        };
+        let owner = self.id.clone();
+        Ok(self.inspect(move |g| match net {
+            Some(net) => net.guest_count(&owner, peer, item).map_err(fail),
+            None => g.world.inspect_inventory(FormId::PLAYER_REF)
+                .map(|inv| inv.count(FormId(item))).map_err(world_error),
+        }).await)
+    }
+
+    async fn transact(&mut self, peer: u32, take: Vec<inventory::Stack>, give: Vec<inventory::Stack>)
+        -> HostResult<GuestResult<Option<u32>>>
+    {
+        let net = match self.permit("game.write").and_then(|_| self.inventory_backend(peer != 0)) {
+            Ok(net) => net,
+            Err(e) => return Ok(Err(e)),
+        };
+        let rows = |v: Vec<inventory::Stack>| v.into_iter().map(|s| (s.item, s.count)).collect();
+        let exchange = crate::phase3a::Exchange { take: rows(take), give: rows(give) };
+        let owner = self.id.clone();
+        Ok(self.game("game.write", move |g| {
+            exchange.validate().map_err(fail)?;
+            if let Some(net) = net {
+                net.guest_exchange(&owner, peer, exchange).map(Some).map_err(fail)
+            } else {
+                let result = exchange.apply(&mut g.world);
+                tracing::info!(%owner, ?exchange, ?result, "host inventory transaction");
+                result.map(|()| None).map_err(fail)
+            }
+        }).await)
+    }
+
+    async fn transaction_status(&mut self, ticket: u32) -> HostResult<GuestResult<bool>> {
+        let net = match self.permit("game.write").and_then(|_| self.inventory_backend(true)) {
+            Ok(Some(net)) => net,
+            Ok(None) => return Ok(Err(fail("guest unavailable"))),
+            Err(e) => return Ok(Err(e)),
+        };
+        let owner = self.id.clone();
+        Ok(self.game("game.write", move |_| net.exchange_status(&owner, ticket).map_err(fail)).await)
+    }
+
     async fn count(&mut self, holder: u32, item: u32) -> HostResult<i32> {
         self.inspect(move |g| {
             Ok(g.world

@@ -174,7 +174,11 @@ declare actors: {
     start_combat: (id: FormId, target: FormId) -> (),
 }
 
+export type TransactionError = HostError | { code: "pending", message: string, ticket: number }
 declare inventory: {
+    count_for: (peer: number | "host", item: FormId) -> (number?, HostError?),
+    transact: (request: { peer: number | "host", take: { InventoryStack | {number} }?, give: { InventoryStack | {number} }? }) -> (boolean?, TransactionError?),
+    transaction_status: (ticket: number) -> (boolean?, TransactionError?),
     count: (holder: FormId, item: FormId) -> number,
     items: (holder: FormId) -> { InventoryStack },
     add: (holder: FormId, item: FormId, count: number, silent: boolean?) -> (),
@@ -710,6 +714,11 @@ declare world: {
     find_refs: (spec: { base_ids: { FormId }, center: Vec3, radius: number, max: number? }) -> ({ { ref: FormId, base: FormId, pos: Vec3 } }?, HostError?),
 }
 
+declare ride: {
+    set_power_limit: (limit: number, power_key: string?) -> (boolean?, HostError?),
+    get_ride_state: () -> ({ mounted: boolean, speed_kmh: number, throttle: number, brake: number, airborne: boolean, asset: string, power_key: string }?, HostError?),
+}
+
 declare vehicles: {
     set_power_limit: (handle: OwnedHandle, limit: number) -> (boolean?, HostError?),
     get_power_limit: (handle: OwnedHandle) -> (number?, HostError?),
@@ -741,7 +750,7 @@ declare vehicles: {
     open_vehicle_trunk: (handle: OwnedHandle) -> (boolean?, HostError?),
     repair_vehicle: (handle: OwnedHandle) -> (boolean?, HostError?),
     set_dent_limits: (handle: OwnedHandle, limits: { max_depth: number?, max_radius: number?, depth_per_kmh: number? }) -> (boolean?, HostError?),
-    get_ride_state: () -> ({ mounted: boolean, speed_kmh: number, throttle: number, brake: number, airborne: boolean, asset: string }?, HostError?),
+    get_ride_state: () -> ({ mounted: boolean, speed_kmh: number, throttle: number, brake: number, airborne: boolean, asset: string, power_key: string }?, HostError?),
     get_vehicle_state: (handle: OwnedHandle) -> ({ pos: Vec3, rot: { x: number, y: number, z: number, w: number }, linear_vel: Vec3, angular_vel: Vec3, speed_kmh: number, rpm: number, altitude: number, submerged: number, surface: "road" | "dirt" | "rock" | "sand", wheels: { { surface: "road" | "dirt" | "rock" | "sand", grounded: boolean, slip: number, travel: number, contact_pos: Vec3, spin_rad: number } }, damage: { dents: number, severity: number } }?, HostError?),
     ai_drive_to: (handle: OwnedHandle, spec: {
         waypoints: { Vec3 },

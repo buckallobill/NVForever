@@ -1,8 +1,8 @@
 //! Code Mods 0.3 Pillar 1 (`coop-net`) live engine synchronization over `nvf-coop`.
 //!
 //! Bridges `nvf_coop::net::Link` with `nvf_play::codemod_p3a::Phase3aBridge`
-//! and dispatches `EventV03` to loaded API 0.3 mods. Zero network traffic is
-//! emitted when no `net.sync` mods are active.
+//! and dispatches `EventV03` to loaded API 0.3 mods. Host ride limits also
+//! travel on this stream for API 0.2 vehicles.
 
 use super::*;
 use nvf_play::codemods::host_api::phase3a::{EventV03, PeerInfo};
@@ -20,12 +20,14 @@ pub(super) struct CodemodSync {
     was_connected: bool,
     handshake_sent: bool,
     known_peers: BTreeSet<u32>,
+    ride_power: Vec<(String, f32)>,
 }
 
 pub(super) fn pump(
     time: Res<Time>,
     mut coop: ResMut<Coop>,
     bridge: Option<Res<Phase3aBridge>>,
+    rides: Option<Res<nvf_play::codemod_p2d::Phase2dBridge>>,
     mut script: Option<ResMut<nvf_play::script::ScriptState>>,
     mut sim: Option<ResMut<nvf_play::sim::SimState>>,
 ) {
@@ -50,6 +52,8 @@ pub(super) fn pump(
             coop.codemod.was_connected = false;
             coop.codemod.handshake_sent = false;
             coop.codemod.known_peers.clear();
+            coop.codemod.ride_power.clear();
+            if let Some(rides) = &rides { rides.receive_ride_power(Vec::new()); }
             coop.codemod.reassembler.clear();
             bridge.on_disconnected();
         }
@@ -62,7 +66,8 @@ pub(super) fn pump(
     let local_peer_id = if is_host {
         0u32
     } else {
-        u32::from(guest_peer_id.expect("checked guest_peer_id"))
+        let Some(id) = guest_peer_id else { return };
+        u32::from(id)
     };
     let rtts: HashMap<u8, u32> = coop
         .link
@@ -111,6 +116,8 @@ pub(super) fn pump(
         coop.codemod.handshake_sent = true;
     }
 
+    let mut refresh_power = false;
+    let reset_power = !rel_resets.is_empty();
     // Track peer joins and departures.
     let current_peer_ids: BTreeSet<u32> = peers
         .iter()
@@ -119,6 +126,7 @@ pub(super) fn pump(
         .collect();
     for peer in &peers {
         if peer.peer_id != local_peer_id && coop.codemod.known_peers.insert(peer.peer_id) {
+            refresh_power = true;
             events_to_dispatch.push(bridge.on_peer_joined(peer.clone()));
         }
     }
@@ -148,7 +156,19 @@ pub(super) fn pump(
 
     for (sender, item) in inbound_rel {
         if let Some(wire) = coop.codemod.reassembler.push_item_at(sender, &item, now) {
-            events_to_dispatch.extend(bridge.ingest_wire(sender, true, wire));
+            match wire {
+                CodemodWireMsg::Inventory(data) => {
+                    if let Some(sim) = sim.as_deref_mut() {
+                        bridge.receive_inventory(sender, &data, sim);
+                    }
+                }
+                CodemodWireMsg::RidePower(limits) => {
+                    if !is_host && sender == 0 {
+                        if let Some(rides) = &rides { rides.receive_ride_power(limits); }
+                    }
+                }
+                other => events_to_dispatch.extend(bridge.ingest_wire(sender, true, other)),
+            }
         }
     }
     for (sender, payload) in inbound_unrel {
@@ -157,6 +177,9 @@ pub(super) fn pump(
         }
     }
 
+    if let Some(sim) = sim.as_deref() {
+        bridge.publish_inventory(sim);
+    }
     bridge.tick(time.delta_secs());
     events_to_dispatch.extend(bridge.drain_pending_events());
 
@@ -167,7 +190,18 @@ pub(super) fn pump(
     );
 
     // Flush outbound packets over the active nvf-coop Link.
-    let outbound = bridge.drain_outbound();
+    let mut outbound = bridge.drain_outbound();
+    if is_host {
+        if let Some(rides) = &rides {
+            let limits = rides.ride_power_snapshot();
+            if reset_power || limits != coop.codemod.ride_power || (refresh_power && !limits.is_empty()) {
+                coop.codemod.ride_power.clone_from(&limits);
+                outbound.push(nvf_play::codemod_p3a::OutboundPacket {
+                    to: None, reliable: true, wire: CodemodWireMsg::RidePower(limits),
+                });
+            }
+        }
+    }
     if !outbound.is_empty() {
         let mut seq = coop.codemod.stream_seq;
         if let Some(link) = coop.link.as_ref() {
