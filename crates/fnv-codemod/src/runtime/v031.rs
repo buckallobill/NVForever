@@ -467,6 +467,9 @@ impl anim_ik_ext::Host for Data {
         ground: bool,
     ) -> Result<u32, types::Error> {
         let rig = self.checked_rig(rig)?;
+        if self.scope.state().phase2d().is_some_and(|host| host.frozen(rig)) {
+            return Err(invalid_arg("rig is crossing a door"));
+        }
         self.scene_host()?
             .move_rig_to(
                 &self.scope.owner,

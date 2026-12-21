@@ -2993,7 +2993,7 @@ pub(crate) fn run_scripts(
     mut open: MessageWriter<OpenContainer>,
     mut used: MessageReader<ItemUsed>,
     (mut sit, mut terminals, mut lockpicks, mut doors, mut refused, pending_engine, joining, tweak_settings, new_game_clock, code_mods, frame, assets): UsesAndLoads,
-    (paused, hold, (mut seamless, staged_phys, real)): (Res<crate::pause::Paused>, Option<Res<crate::coop_hold::CoopHold>>, SeamlessScripts),
+    (paused, hold, (mut seamless, staged_phys, real), mounts): (Res<crate::pause::Paused>, Option<Res<crate::coop_hold::CoopHold>>, SeamlessScripts, Option<Res<crate::codemod_p2d::Phase2dBridge>>),
     (cover, mut screen, bindings, tiles, page, mut mods_ticks, menu_to_open, voice, mut active): ScreenAndMenus,
 ) {
     // Items the player used up in the inventory menu (the menu already removed them),
@@ -3633,6 +3633,14 @@ pub(crate) fn run_scripts(
                 info!("test aid NVF_PLAY_TEST_STRESS: a script's move of the player to {:?} / {:?} at {:?} left out", t.interior, t.world, t.feet);
             }
             ScriptEffect::Travel(t) | ScriptEffect::DoorTravel(t, _) => {
+                if let (Some(d),Some(m))=(door,mounts.as_deref()) {
+                    if m.confirm_door(&mut sim,Some(rt),d,t,true) {
+                        screen.arriving=true;
+                        screen.black_next=true;
+                        travel.write(TravelRequest(t));
+                        continue;
+                    }
+                }
                 // A move to where the player already stands (VCG00 stage 0's MoveTo to the
                 // new game's start) needs no loading.
                 let here = t.destination(*location) == *location

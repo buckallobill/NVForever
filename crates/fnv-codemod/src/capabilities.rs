@@ -154,7 +154,7 @@ pub const CAPABILITIES: &[CapabilityDescriptor] = &[
     ),
     v02("ai.control", "Direct actors and companions", &["ai-patrols"]),
     v02("dialogue.write", "Add dialogue", &["dialogue-audio"]),
-    v02("vehicles.control", "Spawn and drive vehicles", &["vehicles"]),
+    v02("vehicles.control", "Spawn and drive vehicles, including exterior door travel", &["vehicles"]),
     v03(
         "net.sync",
         "Sync code-mod messages and state in co-op",
@@ -187,7 +187,7 @@ pub const CAPABILITIES: &[CapabilityDescriptor] = &[
     ),
     v03(
         "anim.rig",
-        "Load skinned glTF rigs, procedural IK targets, and active physics ragdoll blends",
+        "Load skinned glTF rigs, declare riders for exterior door travel, set IK targets and blend ragdolls",
         &["anim-ik", "anim-ik-ext"],
     ),
     v03(

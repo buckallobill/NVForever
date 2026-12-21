@@ -45,7 +45,7 @@ struct RadialRefs {
 enum HudElementKind {
     Rect,
     Bar(BarRefs),
-    Text,
+    Text { prompt: bool, hidden: bool },
     Icon,
     Radial(RadialRefs),
 }
@@ -459,6 +459,8 @@ pub fn publish_camera_projection(
 
 #[allow(clippy::too_many_arguments)]
 pub fn drive_codemod_hud(
+    mounts: Option<Res<nvf_play::codemod_p2d::Phase2dBridge>>,
+    bindings: Option<Res<nvf_play::bindings::Bindings>>,
     mut commands: Commands,
     bridge: Option<Res<Phase2b1Bridge>>,
     p2a: Option<Res<Phase2aBridge>>,
@@ -488,6 +490,13 @@ pub fn drive_codemod_hud(
         return;
     };
 
+    // Free-form overlays have no prompt flag. Recognize the bound activation hint,
+    // including the bracketed form used by scripts, without blanking other readouts.
+    let active = mounts.as_deref().is_some_and(|b| b.door_prompt_active());
+    let key = bindings.as_deref().map(|b|b.prompt(nvf_play::bindings::Control::Activate));
+    let is_prompt = |text: &str| key.as_deref().is_some_and(|k| {
+        text.split_whitespace().any(|word|word==k || word.strip_prefix('[').and_then(|s|s.strip_suffix(']'))==k.strip_suffix(')'))
+    });
     let actions = bridge.drain_hud();
     for action in actions {
         match action {
@@ -601,13 +610,16 @@ pub fn drive_codemod_hud(
                         (owner, token),
                         LiveHudElement {
                             entity,
-                            kind: HudElementKind::Text,
+                            kind: HudElementKind::Text {prompt:is_prompt(&spec.text),hidden:false},
                             remaining_ttl: spec.ttl_secs,
                         },
                     );
                     state.elements_spawned += 1;
                 }
                 Phase2b1Command::UpdateText { owner, token, spec } => {
+                    if let Some(LiveHudElement{kind:HudElementKind::Text{prompt,..},..})=state.elements.get_mut(&(owner.clone(),token)){
+                        *prompt=is_prompt(&spec.text);
+                    }
                     crate::codemod_probe::add(crate::codemod_probe::K::TextUpdates, 1);
                     if let Some(entry) = state.elements.get_mut(&(owner, token)) {
                         entry.remaining_ttl = spec.ttl_secs;
@@ -807,6 +819,13 @@ pub fn drive_codemod_hud(
     let dt = time.delta_secs().clamp(0.0, 0.25);
     let mut expired = Vec::new();
     for (key, elem) in &mut state.elements {
+        if let HudElementKind::Text {prompt,hidden}=&mut elem.kind {
+            let hide=active && *prompt;
+            if *hidden!=hide {
+                *hidden=hide;
+                commands.entity(elem.entity).insert(if hide {Visibility::Hidden} else {Visibility::Inherited});
+            }
+        }
         if let Some(ref mut ttl) = elem.remaining_ttl {
             *ttl -= dt;
             if *ttl <= 0.0 {

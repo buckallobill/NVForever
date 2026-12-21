@@ -1702,7 +1702,7 @@ impl PhysState {
 
     /// Prepare the centre and neighboring arrival cells concurrently [design].
     /// Travel has reset the old cells and pending requests before calling this.
-    fn load_arrival(&mut self, ctx: &LoadCtx, feet: [f32; 3]) {
+    pub(crate) fn load_arrival(&mut self, ctx: &LoadCtx, feet: [f32; 3]) {
         let centre = self.cell_at(feet);
         let PhysCell::Exterior(cx, cy) = centre else {
             self.load(ctx, centre);

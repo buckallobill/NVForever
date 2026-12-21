@@ -104,6 +104,7 @@ pub trait CodeModV031 {
 
     fn on_vehicle_actor_hit(_hit: crate::v02::VehicleActorHitInfo) {}
     fn on_event_v02(_event: EventV02) {}
+    fn on_door_travel(_e: crate::v02::objects::DoorEvent) -> bool { true }
     fn on_vehicle_hit(_hit: crate::v02::VehicleHitInfo) {}
 
     fn on_event_v03(_event: EventV03) {}
@@ -177,6 +178,9 @@ macro_rules! export_codemod_v031 {
             }
             fn on_event(event: $crate::Event) {
                 <$guest as $crate::v031::CodeModV031>::on_event(event);
+            }
+            fn on_door_travel(e: $crate::v02::objects::DoorEvent) -> bool {
+                <$guest as $crate::v031::CodeModV031>::on_door_travel(e)
             }
             fn on_vehicle_hit(hit: $crate::v02::VehicleHitInfo) {
                 <$guest as $crate::v031::CodeModV031>::on_vehicle_hit(hit);

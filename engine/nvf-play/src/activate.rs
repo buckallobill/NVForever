@@ -320,11 +320,12 @@ pub(crate) fn find_target(
     parts: Option<Res<crate::hitvol::ActorParts>>,
     combat: Option<Res<crate::combat::Combat>>,
     place: PickPlace,
-    (mut p2b_hooks, p2c, p3b, location): (
+    (mut p2b_hooks, p2c, p3b, location, mounts): (
         Option<ResMut<crate::codemod_p2b::Phase2bEventQueue>>,
         Option<Res<crate::codemod_p2c::Phase2cBridge>>,
         Option<Res<crate::codemod_p3b::Phase3bBridge>>,
         Option<Res<crate::Location>>,
+        Option<Res<crate::codemod_p2d::Phase2dBridge>>,
     ),
 ) {
     let Some(player) = player else { return };
@@ -422,6 +423,7 @@ pub(crate) fn find_target(
             }
         }
     }
+    if let Some(m)=mounts {m.door_target(&sim,&play,&mut new);}
     // Logged when what this pick finds changes (the reference, its action, owned, empty,
     // seen through), not whenever the target differs: co-op's social targeting
     // (`crate::coop_social`) takes back a target this pick finds again every frame.
@@ -1161,7 +1163,7 @@ pub(crate) fn activate(
     script: Option<ResMut<crate::script::ScriptState>>,
     locks: Option<Res<crate::control::ControlLocks>>,
     stats: Option<ResMut<crate::control::LockStats>>,
-    (mut mines, mut disarm_rolls, mut hold, mut used, (match_tables, match_extra, p2c, p3b, player), mut bottles, mut sips, (mut staged, location, staged_phys, real, crossing_hold)): (Option<ResMut<crate::mines::Mines>>, Local<u64>, Local<Option<(u32, f32, bool)>>, Option<ResMut<Messages<crate::ItemUsed>>>, (Option<Res<crate::coop_tables::Tables>>, Option<Res<crate::extra_games::ExtraGames>>, Option<Res<crate::codemod_p2c::Phase2cBridge>>, Option<Res<crate::codemod_p3b::Phase3bBridge>>, Option<Res<Player>>), Option<MessageWriter<crate::drink_world::BottleUsed>>, Local<SipPace>, SeamlessDoor),
+    (mut mines, mut disarm_rolls, mut hold, mut used, (match_tables, match_extra, p2c, p3b, player, mounts), mut bottles, mut sips, (mut staged, location, staged_phys, real, crossing_hold)): (Option<ResMut<crate::mines::Mines>>, Local<u64>, Local<Option<(u32, f32, bool)>>, Option<ResMut<Messages<crate::ItemUsed>>>, (Option<Res<crate::coop_tables::Tables>>, Option<Res<crate::extra_games::ExtraGames>>, Option<Res<crate::codemod_p2c::Phase2cBridge>>, Option<Res<crate::codemod_p3b::Phase3bBridge>>, Option<Res<Player>>, Option<Res<crate::codemod_p2d::Phase2dBridge>>), Option<MessageWriter<crate::drink_world::BottleUsed>>, Local<SipPace>, SeamlessDoor),
 ) {
     // A reference queued by a lock just opened, or by the perks' choice list answered
     // with the default action: activated as if E were pressed on it.
@@ -1247,6 +1249,11 @@ pub(crate) fn activate(
         pressed_now = full;
         *hold = None;
     }
+    let mounted = mounts.as_deref().and_then(|m|m.mounted_tap());
+    if let Some(tap) = mounted {
+        pressed_now=tap;
+        if queued.is_none() && !tap {return}
+    }
     if !pressed_now && !fired && queued.is_none() && touched.is_none() {
         return;
     }
@@ -1331,7 +1338,7 @@ pub(crate) fn activate(
         }
     }
     // Code Mods 0.2 Phase 2C: custom `[E]` activator prompts & programmatic dialogue roots.
-    if let Some(ref bridge2c) = p2c {
+    if let Some(bridge2c) = p2c.as_deref().filter(|_|mounted.is_none()) {
         let base_id = sim.base_of(t.form_id).map(|f| f.0);
         let guest_ref_id = bridge2c.resolve_bridge_ref(t.form_id);
         if let Some(prompt) = bridge2c.activator_prompt(t.form_id, base_id) {
@@ -1535,12 +1542,24 @@ pub(crate) fn activate(
     // (the crossing moves the player: a cut when its far side is ready, else the black held
     // until it is), any other behind black, as is one into a place the renderer does not
     // draw ahead (`Staged::declined`).
-    let way = match (staged.as_deref().filter(|s| s.on), location.as_deref()) {
+    let way = match (staged.as_deref().filter(|s| s.on && mounted.is_none()), location.as_deref()) {
         (Some(s), Some(here)) => crate::seamless::stage::stageable(&sim, &play, *here, t.form_id)
             .map(|w| w.and_then(|l| if s.declined.contains(&l.dest) { Err("the renderer does not draw its far side ahead") } else { Ok(l) })),
         _ => None,
     };
-    let deferred = matches!(way, Some(Ok(_)));
+    if mounted.is_some() {
+        let Some((m,here))=mounts.as_deref().zip(location.as_deref()) else {return};
+        if m.guest_door(t.form_id, matches!(t.action, Action::Travel { .. })) {
+            if let Action::Locked { level } = t.action {
+                hud.show(format!("[Locked - {}]", outcome::lock_text(level)));
+            } else if matches!(t.action, Action::Unlock) {
+                hud.show("Locked".to_string());
+            }
+            return;
+        }
+        if matches!(t.action,Action::Travel{..}|Action::Unlock) && !m.request_door(&mut sim,script.as_deref_mut(),t.form_id,*here) {return;}
+    }
+    let deferred = mounted.is_some() || matches!(way, Some(Ok(_)));
     let recipes_before = recipe_request_count(script.as_deref());
     let done = if deferred {
         crate::script::activate_by_hand_deferred(script.as_deref_mut(), &mut sim, t.form_id)
@@ -1607,7 +1626,7 @@ pub(crate) fn activate(
                 None => true,
             };
             if allowed {
-                let r = crate::hotkeys::use_live_slot(&mut sim, script, Some(crate::hotkeys::Slot::new(item.0, 0)));
+                let r = crate::hotkeys::use_live_slot(&mut sim, script.as_deref_mut(), Some(crate::hotkeys::Slot::new(item.0, 0)));
                 if let crate::hotkeys::Used::UsedUp(u) = r {
                     if let Some(m) = used.as_mut() {
                         m.write(crate::ItemUsed { item: u.0, limb: None });
@@ -1650,7 +1669,7 @@ pub(crate) fn activate(
     }
     // Deferred through a seamless door: the crossing moves the player, so no travel and
     // no loading screen, and the pose stays as it was until then.
-    let crossing = deferred && matches!(a.outcome, Outcome::Teleported { .. });
+    let crossing = mounted.is_none() && deferred && matches!(a.outcome, Outcome::Teleported { .. });
     if crossing {
         effects.retain(|e| !matches!(e, Effect::Travel { .. }));
     }
@@ -1697,6 +1716,11 @@ pub(crate) fn activate(
                     (None, Some(w)) => format!("worldspace 0x{w:08X}"),
                     (None, None) => "the worldspace".to_string(),
                 };
+                if mounted.is_some() {
+                    let Some(m)=mounts.as_deref() else {continue};
+                    if !m.confirm_door(&mut sim,script.as_deref_mut().and_then(|s|s.rt.as_mut()),t.form_id,Travel{world,interior,feet,heading_deg,pitch_deg:None},false) {continue}
+                    if let Some(s)=screen.as_deref_mut(){s.black_next=true;}
+                }
                 info!("travel to {to} at {feet:?} heading {heading_deg:.1}");
                 // The player's own trip through a load door (`Loading::arriving`).
                 if let Some(s) = screen.as_deref_mut() {

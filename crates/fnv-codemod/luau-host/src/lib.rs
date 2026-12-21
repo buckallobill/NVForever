@@ -257,6 +257,17 @@ impl Guest for GuestHost {
         }));
     }
 
+    fn on_door_travel(e: nvforever_codemod::v02::objects::DoorEvent) -> bool {
+        let name = if e.phase == "request" { "on_door_travel_request" } else { "on_door_travel" };
+        match with_host(|host| host.callback(name,|lua| api_v02::door_args(lua,e),|_,v| {
+            if let LuaValue::Table(t) = v { return Ok(t.get::<Option<bool>>("allow")? != Some(false)); }
+            Ok(true)
+        })) {
+            Ok(allow) => allow,
+            Err(e) => { log_error(Err(e)); true }
+        }
+    }
+
     fn on_vehicle_hit(hit: nvforever_codemod::v02::VehicleHitInfo) {
         if is_v02_or_newer() {
             log_error(with_host(|host| {

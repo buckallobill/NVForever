@@ -9,6 +9,7 @@ use bevy::prelude::*;
 use fnv_codemod::phase2d::{ObjectStreamed, ObjectTarget, ParkedObject};
 use fnv_save::{SavedObject, SavedObjectSpace};
 mod persistence;
+pub(crate) mod doors;
 mod objects;
 use objects::Adapter;
 use fnv_codemod::phase2d::{ObjectBackend, ObjectSpec, StreamAction};
@@ -325,6 +326,7 @@ struct PendingDismount {
 
 #[derive(Default)]
 struct Phase2dState {
+    doors: doors::State,
     ride: Option<fnv_codemod::phase2d::RideStateSnapshot>,
     defs: BTreeMap<(String, String), VehicleSpec>,
     vehicles: BTreeMap<HandleToken, LiveVehicle>,
@@ -423,6 +425,7 @@ impl Phase2dState {
     }
 
     fn retire_vehicle(&mut self, token: HandleToken) {
+        self.doors.remove(token);
         let coupled_joints: Vec<HandleToken> = self
             .joints
             .iter()
@@ -502,7 +505,10 @@ impl Phase2dState {
     }
 
     fn apply_command(&mut self, owner: OwnerScope, cmd: Phase2dCommand) {
+        if self.doors.blocks(&cmd) { return; }
         match cmd {
+            Phase2dCommand::DoorPolicy {token,enabled,reach} => self.doors.configure(owner,token,enabled,reach),
+            Phase2dCommand::Rider {token,actor,offset} => self.doors.rider(owner,token,actor,offset),
             Phase2dCommand::BindObject {token, persist_id, data, spec} => self.bind(owner, token, persist_id, data, spec),
             Phase2dCommand::SetObjectDefinition {persist_id, asset_path} => {
                 if self.coop_guest_mode { return; }
@@ -753,6 +759,7 @@ impl Phase2dState {
         match event {
             ScopeEvent::HandlesReleased { released, .. } => {
                 for (tok, resource) in released {
+                    self.doors.remove(tok);
                     if self.bindings.remove(&tok).is_some() {
                         self.object_events.retain(|(_, event)| event.token != tok);
                         continue;
@@ -770,6 +777,7 @@ impl Phase2dState {
                 }
             }
             ScopeEvent::OwnerRetired { owner, reason, .. } => {
+                self.doors.retire(&owner);
                 self.retire_bindings(&owner, matches!(reason,
                     fnv_codemod::RetireReason::Reload | fnv_codemod::RetireReason::Unload));
                 let joints_to_retire: Vec<HandleToken> = self
@@ -1032,6 +1040,7 @@ impl Phase2dBridge {
         let mut st = self.lock();
         if st.coop_guest_mode != guest {
             st.coop_guest_mode = guest;
+            st.doors.worlds.clear();
             st.guest_data.clear();
             st.guest_seat_requests.clear();
             st.guest_driver_controls = None;
@@ -1388,7 +1397,7 @@ impl Phase2dBridge {
         let st = self.lock();
         st.vehicles
             .values()
-            .filter(|v| !st.hidden(v))
+            .filter(|v| !st.hidden(v) && st.doors.worlds.get(&v.token).is_none_or(|&w|st.doors.here==Some(SavedObjectSpace::Exterior(w))))
             .map(|v| {
                 let driver_seat_idx = v
                     .spec
@@ -1578,12 +1587,17 @@ impl Phase2dBridge {
         st.holding_player_seat = false;
         st.object_events.clear();
         st.bindings.clear();
+        st.doors=default();
         st.guest_data.clear();
         st.saved_vehicles = section.map(|s| s.vehicles).unwrap_or_default();
     }
 }
 
 impl Phase2dHost for Phase2dBridge {
+    fn door_policy(&self, token: HandleToken) -> (bool,f32) { self.lock().doors.policy(token) }
+    fn frozen(&self,token:HandleToken) -> bool { self.lock().doors.frozen(token) }
+    fn rider_frozen(&self,actor:u32) -> bool { self.lock().doors.rider_frozen(actor) }
+    fn forget_rig(&self,token:HandleToken) { self.lock().doors.remove(token); }
     fn object_load_failed(&self, owner: &OwnerScope, token: HandleToken) -> bool {
         let mut st = self.lock();
         let Some(b) = st.bindings.get_mut(&token).filter(|b| &b.owner == owner) else { return false };
@@ -1616,7 +1630,9 @@ impl Phase2dHost for Phase2dBridge {
     }
     fn capture_rig(&self, token: HandleToken, pos: [f32;3], rot: [f32;4], scale: f32) {
         let mut st = self.lock();
-        if st.coop_guest_mode { return; }
+        if st.doors.frozen(token) { return; }
+        st.doors.rigs.insert(token,(pos,rot,scale));
+        if st.coop_guest_mode && !st.doors.local_rider(token) {return;}
         if let Some(ObjectSpec::Rig(rig)) = st.bindings.get_mut(&token).map(|b| &mut b.spec) {
             rig.pos = pos;
             rig.rot = rot;
@@ -2101,6 +2117,7 @@ pub(crate) fn pre_physics_vehicles(
         crate::phys::cells::Space::Exterior => SavedObjectSpace::Exterior(phys.worldspace),
         crate::phys::cells::Space::Interior(id) => SavedObjectSpace::Interior(id),
     };
+    st.doors.here=Some(space);
     let transitions = st.reconcile_objects(space, |pos| phys.ready_at(pos));
 
     // 1. Remove retired vehicle joints and rigid bodies from PhysWorld.
@@ -2115,9 +2132,10 @@ pub(crate) fn pre_physics_vehicles(
     let guest = st.coop_guest_mode;
     let tokens: Vec<HandleToken> = st.vehicles.keys().copied().collect();
     for tok in tokens {
+        let away=st.doors.worlds.get(&tok).is_some_and(|&world|space!=SavedObjectSpace::Exterior(world));
         let Some(v) = st.vehicles.get_mut(&tok) else { continue };
         // A co-op guest's own vehicle with no host vehicle bound to it is not in its world.
-        if (guest && v.coop_net.is_none()) || (!guest && v.parked) {
+        if away || (guest && v.coop_net.is_none()) || (!guest && v.parked) {
             if v.spawned_in_phys {
                 v.spawned_in_phys = false;
                 phys.world.remove_vehicle(v.phys_id);
@@ -2495,6 +2513,10 @@ pub(crate) fn post_physics_vehicles(
         }
         if let Some(phys) = phys.as_deref_mut() {
             let guest = st.coop_guest_mode;
+            if let Some(feet)=st.doors.declared_hold(){
+                place_dismounted_player(phys,&mut player,feet);
+                phys.codemod_set_velocity(PLAYER_REF,[0.;3]);
+            }
             // 1. Read committed telemetry from PhysWorld.
             for v in st.vehicles.values_mut() {
                 if !v.spawned_in_phys {
@@ -2804,11 +2826,11 @@ mod tests {
     use fnv_codemod::modifiers::{InstanceGeneration, SessionEpoch, TierKind};
     use fnv_codemod::phase2d::{SeatRole, SeatSpec};
 
-    fn owner(mod_id: &str) -> OwnerScope {
+    pub(super) fn owner(mod_id: &str) -> OwnerScope {
         OwnerScope::new(SessionEpoch(1), mod_id, InstanceGeneration(1), TierKind::Gameplay)
     }
 
-    fn sample_spec(with_trunk: bool) -> VehicleSpec {
+    pub(super) fn sample_spec(with_trunk: bool) -> VehicleSpec {
         VehicleSpec {
             vehicle_key: "buggy".into(),
             name: "Buggy".into(),

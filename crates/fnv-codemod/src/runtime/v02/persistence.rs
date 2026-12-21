@@ -70,7 +70,80 @@ impl Data {
     }
 }
 
+impl Data {
+    fn mount_token(
+        &self,
+        h: modifier_types::OwnedHandle,
+        write: bool,
+    ) -> Result<owned_handles::HandleToken, types::Error> {
+        use owned_handles::HandleKind;
+        let kind = h.kind.into();
+        match kind {
+            HandleKind::Vehicle => self.v02_stage("vehicles", "vehicles.control", write)?,
+            HandleKind::SkinnedRig => self.v03_stage("anim-ik", "anim.rig", write)?,
+            _ => return Err(invalid_arg("expected vehicle or skinned rig".into())),
+        }
+        self.check_handle(h, kind)
+    }
+}
+
 impl objects::Host for Data {
+    fn set_door_travel(
+        &mut self,
+        h: modifier_types::OwnedHandle,
+        p: objects::DoorPolicy,
+    ) -> Result<(), types::Error> {
+        let token = self.mount_token(h, true)?;
+        if !p.reach.is_finite() || p.reach <= 0.0 {
+            return Err(invalid_arg("positive finite reach required".into()));
+        }
+        self.scope.state().record_phase2d_command(
+            &self.scope.owner,
+            Phase2dCommand::DoorPolicy {
+                token,
+                enabled: p.enabled,
+                reach: p.reach,
+            },
+        );
+        Ok(())
+    }
+    fn get_door_travel(
+        &mut self,
+        h: modifier_types::OwnedHandle,
+    ) -> Result<objects::DoorPolicy, types::Error> {
+        let token = self.mount_token(h, false)?;
+        let pending = self
+            .scope
+            .state()
+            .pending_door_policy(&self.scope.owner, token);
+        let (enabled, reach) = match pending {
+            Some(policy) => policy,
+            None => self.objects_host()?.door_policy(token),
+        };
+        Ok(objects::DoorPolicy { enabled, reach })
+    }
+    fn set_rider(
+        &mut self,
+        h: modifier_types::OwnedHandle,
+        actor: u32,
+        offset: Option<types::Vec3>,
+    ) -> Result<(), types::Error> {
+        let token = self.mount_token(h, true)?;
+        phase2b::validate_ref_id(actor, "actor").map_err(invalid_arg)?;
+        let offset = offset.map(from_wit_vec3);
+        if let Some(o) = offset {
+            phase2a::validate_vec3(o, "seat_offset").map_err(invalid_arg)?;
+        }
+        self.scope.state().record_phase2d_command(
+            &self.scope.owner,
+            Phase2dCommand::Rider {
+                token,
+                actor,
+                offset,
+            },
+        );
+        Ok(())
+    }
     fn spawn(
         &mut self,
         spec: objects::ObjectSpec,

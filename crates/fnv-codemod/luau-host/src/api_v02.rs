@@ -3762,6 +3762,39 @@ fn install_vehicles(lua: &Lua) -> Result<()> {
         })?,
     )?;
     lua.globals().set("objects", api)?;
+    fn mount_handle(value: &Value) -> Result<OwnedHandle> {
+        if let Ok(h) = handle(value) { return Ok(h); }
+        let rig = crate::api_v03::extract_anim_ik_handle(value)?;
+        if rig.kind != nvforever_codemod::v03::anim_ik::AnimIkHandleKind::SkinnedRig {
+            return Err(Error::runtime("expected a vehicle or skinned rig"));
+        }
+        Ok(OwnedHandle {token:rig.token,kind:HandleKind::SkinnedRig})
+    }
+    let mounts = lua.create_table()?;
+    mounts.set("set_door_travel",lua.create_function(|lua,(v,t):(Value,Table)| {
+        let policy = objects::DoorPolicy { enabled:t.get("enabled")?, reach:opt_f32(&t,"reach")?.unwrap_or(4.0) };
+        match objects::set_door_travel(mount_handle(&v)?,policy) {
+            Ok(()) => multi_ok_unit(), Err(e) => multi_err(lua,e),
+        }
+    })?)?;
+    mounts.set("get_door_travel",lua.create_function(|lua,v:Value| {
+        match objects::get_door_travel(mount_handle(&v)?) {
+            Ok(p) => {
+                let t = lua.create_table()?;
+                t.set("enabled",p.enabled)?;
+                t.set("reach",p.reach)?;
+                Ok(MultiValue::from_iter([Value::Table(t)]))
+            }
+            Err(e) => multi_err(lua,e),
+        }
+    })?)?;
+    mounts.set("set_rider",lua.create_function(|lua,(v,actor,t):(Value,u32,Option<Table>)| {
+        let offset = t.map(|t| parse_vec3_value(&t.get("seat_offset")?,"seat_offset")).transpose()?;
+        match objects::set_rider(mount_handle(&v)?,actor,offset) {
+            Ok(()) => multi_ok_unit(), Err(e) => multi_err(lua,e),
+        }
+    })?)?;
+    lua.globals().set("mounts",mounts)?;
 
     Ok(())
 }
@@ -3777,4 +3810,19 @@ fn parse_world_ref(t: &Table) -> Result<SpawnRefSpec> {
         },
         scale: opt_f32(t, "scale")?.unwrap_or(1.0),
     })
+}
+
+pub(crate) fn door_args(lua:&Lua,e:objects::DoorEvent) -> Result<MultiValue> {
+    let t = lua.create_table()?;
+    t.set("mount",lua.create_userdata(Handle(e.mount))?)?;
+    t.set("persist_id",e.persist_id)?;
+    t.set("phase",e.phase)?;
+    t.set("door",e.door)?;
+    t.set("from_cell",e.from_cell)?;
+    t.set("to_cell",e.to_cell)?;
+    t.set("to_worldspace",e.to_worldspace)?;
+    t.set("pos",vec3_table(lua,e.pos)?)?;
+    t.set("rot",quat_to_table(lua,e.rot)?)?;
+    t.set("seat_pos",vec3_table(lua,e.seat_pos)?)?;
+    Ok(MultiValue::from_iter([Value::Table(t)]))
 }

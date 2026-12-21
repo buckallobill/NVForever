@@ -1082,6 +1082,14 @@ type PersistentSpec = {persist_id: string, data: string?} & (
     | ({kind: "mesh"} & MeshInstanceSpec)
     | {kind: "world_ref", base: FormId, cell: FormId?, position: Vec3, rotation: Vec3?, scale: number?}
 )
+export type DoorTravel = { mount: OwnedHandle, persist_id: string?, new_handle: OwnedHandle?, door: number, from_cell: number, to_cell: number, to_worldspace: number, phase: "request" | "start" | "placed" | "done", pos: Vec3, rot: Quat, seat_pos: Vec3 }
+-- on_door_travel_request(e: DoorTravel) may return { allow = false, reason = "..." }.
+-- on_door_travel(e: DoorTravel) receives start, placed and done.
+declare mounts: {
+    set_door_travel: (OwnedHandle | AnimIkOwnedHandle, { enabled: boolean, reach: number? }) -> (boolean?, HostError?),
+    get_door_travel: (OwnedHandle | AnimIkOwnedHandle) -> ({ enabled: boolean, reach: number }?, HostError?),
+    set_rider: (OwnedHandle | AnimIkOwnedHandle, number, { seat_offset: Vec3 }?) -> (boolean?, HostError?),
+}
 declare objects: {
     spawn: (spec: PersistentSpec) -> (OwnedHandle | AnimIkOwnedHandle | nil, HostError?),
     set_definition: (persist_id: string, asset_path: string) -> (boolean?, HostError?),
