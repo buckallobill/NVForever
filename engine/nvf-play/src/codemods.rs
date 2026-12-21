@@ -588,10 +588,14 @@ impl Launch {
 
     pub fn set_phase3a_bridge(&mut self, bridge: crate::codemod_p3a::Phase3aBridge) {
         let mut manifests = Vec::new();
+        let mut inventory_permissions = std::collections::BTreeMap::new();
         for id in &self.plan.order {
             if let Some(package) = self.discovery.packages.get(id) {
                 if package.manifest.permissions.contains("net.sync") {
                     if let Ok(sha256) = package.package_digest(Some(&self.vfs)) {
+                        let permissions = &package.manifest.permissions;
+                        inventory_permissions.insert(package.manifest.id.clone(),
+                            (permissions.contains("game.read"), permissions.contains("game.write")));
                         manifests.push(fnv_codemod::phase3a::LocalModManifest {
                             mod_id: package.manifest.id.clone(),
                             version: package.manifest.version.to_string(),
@@ -602,6 +606,7 @@ impl Launch {
                 }
             }
         }
+        bridge.set_inventory_permissions(inventory_permissions);
         bridge.set_local_manifests(manifests);
         self.phase3a = Some(bridge);
     }

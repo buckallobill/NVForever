@@ -396,10 +396,119 @@ pub enum Phase3aAction {
     Scope(ScopeEvent),
 }
 
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Exchange {
+    pub take: Vec<(u32, i32)>,
+    pub give: Vec<(u32, i32)>,
+}
+
+impl Exchange {
+    pub fn validate(&self) -> Result<(), String> {
+        if !(1..=128).contains(&(self.take.len() + self.give.len()))
+            || self.take.iter().chain(&self.give).any(|&(id, n)| id == 0 || n <= 0)
+        {
+            return Err("expected 1..128 positive item stacks".into());
+        }
+        Ok(())
+    }
+
+    pub fn apply(&self, world: &mut fnv_sim::World<'_>) -> Result<(), String> {
+        self.validate()?;
+        for &(id, _) in self.take.iter().chain(&self.give) {
+            if world.resolve_item(fnv_sim::FormId(id)).is_none() {
+                return Err(format!("unknown item {id:#x}"));
+            }
+        }
+        let inv = world.inventory_mut(fnv_sim::FormId::PLAYER_REF).map_err(|e| e.to_string())?;
+        self.commit(inv)
+    }
+
+    fn commit(&self, inv: &mut fnv_sim::inventory::Inventory) -> Result<(), String> {
+        let mut staged = inv.clone();
+        for &(id, n) in &self.take {
+            if staged.remove(fnv_sim::FormId(id), n) != n {
+                return Err(format!("insufficient item {id:#x}"));
+            }
+        }
+        for &(id, n) in &self.give {
+            let item = fnv_sim::FormId(id);
+            staged.count(item).checked_add(n).ok_or("inventory count overflow")?;
+            staged.add(item, n);
+        }
+        *inv = staged;
+        Ok(())
+    }
+}
+
+/// Private reliable messages. A fresh guest session fences delayed requests after reconnect.
+#[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub enum InventoryMessage {
+    Snapshot { session: u64, counts: Vec<(u32, i32)> },
+    Apply { session: u64, ticket: u32, owner: String, exchange: Exchange },
+    Receipt { session: u64, ticket: u32, result: Result<(), String> },
+}
+
+impl InventoryMessage {
+    pub fn session_id() -> u64 {
+        rand::random()
+    }
+
+    pub fn encode(&self) -> Option<Vec<u8>> {
+        postcard::to_allocvec(self).ok().filter(|v| v.len() <= 32 * 1024 - 3)
+    }
+
+    pub fn decode(data: &[u8]) -> Option<Self> {
+        let (msg, rest) = postcard::take_from_bytes(data).ok()?;
+        rest.is_empty().then_some(msg)
+    }
+}
+
+#[cfg(test)]
+mod exchange_tests {
+    use super::*;
+    use fnv_sim::{FormId, inventory::Inventory};
+
+    #[test]
+    fn insufficient_duplicate_debits_and_overflow_are_atomic() {
+        let mut inv = Inventory::default();
+        inv.add(FormId(1), 5);
+        inv.add(FormId(2), i32::MAX);
+        let before = inv.clone();
+        let mut x = Exchange { take: vec![(1, 4), (1, 2)], give: vec![(2, 1)] };
+        assert!(x.commit(&mut inv).is_err());
+        assert_eq!(inv, before);
+        x.take.pop();
+        assert!(x.commit(&mut inv).is_err());
+        assert_eq!(inv, before);
+        x.give = vec![(3, 2)];
+        assert_eq!(x.commit(&mut inv), Ok(()));
+        assert_eq!((inv.count(FormId(1)), inv.count(FormId(3))), (1, 2));
+    }
+
+    #[test]
+    fn inventory_replication_round_trip() {
+        let msg = InventoryMessage::Apply { session: 11, ticket: 42, owner: "test".into(),
+            exchange: Exchange { take: vec![(15, 10)], give: vec![(7, 1)] } };
+        assert_eq!(msg.encode().as_deref().and_then(InventoryMessage::decode), Some(msg));
+    }
+}
+
 /// Engine bridge trait implemented by `nvf_play::codemod_p3a::Phase3aBridge`
 /// (and test doubles in `fnv-codemod` unit tests).
 pub trait Phase3aHost: Send + Sync {
     fn apply_actions(&self, actions: &[Phase3aAction]);
+
+    fn guest_count(&self, _owner: &str, _peer: u32, _item: u32) -> Result<i32, String> {
+        Err("guest inventory unavailable".into())
+    }
+
+    fn guest_exchange(&self, _owner: &str, _peer: u32, _exchange: Exchange) -> Result<u32, String> {
+        Err("guest inventory unavailable".into())
+    }
+
+    fn exchange_status(&self, _owner: &str, _ticket: u32) -> Result<bool, String> {
+        Err("unknown transaction".into())
+    }
 
     fn lobby_status(&self) -> LobbyStatus {
         LobbyStatus::default()

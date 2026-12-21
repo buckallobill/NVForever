@@ -3517,6 +3517,9 @@ fn install_vehicles(lua: &Lua) -> Result<()> {
                 out.set("brake", ride.brake)?;
                 out.set("airborne", ride.airborne)?;
                 out.set("asset", ride.asset)?;
+                if let Ok(Some(key)) = vehicles::get_ride_power_key() {
+                    out.set("power_key", key)?;
+                }
                 Ok(MultiValue::from_iter([Value::Table(out)]))
             }
             Ok(None) => Ok(MultiValue::from_iter([Value::Nil])),
@@ -3702,6 +3705,15 @@ fn install_vehicles(lua: &Lua) -> Result<()> {
             }
         })?,
     )?;
+    let ride = lua.create_table()?;
+    ride.set("get_ride_state", lib.get::<Value>("get_ride_state")?)?;
+    ride.set("set_power_limit", lua.create_function(|lua, (limit, asset): (f32, Option<String>)| {
+        match vehicles::set_ride_power_limit(limit, asset.as_deref()) {
+            Ok(()) => multi_ok_unit(),
+            Err(e) => multi_err(lua, e),
+        }
+    })?)?;
+    lua.globals().set("ride", ride)?;
     lua.globals().set("vehicles", lib)?;
     use objects::{Owner, OwnerKind, OwnerTarget};
     fn target(v: Value) -> Result<OwnerTarget> {

@@ -311,6 +311,7 @@ pub fn validate_object(id: &str, data: Option<&str>) -> Result<(), String> {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Phase2dCommand {
     SetOwner { token: HandleToken, kind: String, id: u32, reference: Option<u32> },
+    SetRidePowerLimit { asset: String, limit: f32 },
     SetPowerLimit { token: HandleToken, limit: f32 },
     DoorPolicy { token: HandleToken, enabled: bool, reach: f32 },
     Rider { token: HandleToken, actor: u32, offset: Option<[f32;3]> },
@@ -434,6 +435,7 @@ pub enum Phase2dAction {
 /// Present only while the local player is riding a mod bike.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RideStateSnapshot {
+    pub power_key: String,
     pub speed_kmh: f32,
     pub throttle: f32,
     pub brake: f32,
@@ -516,6 +518,7 @@ pub trait Phase2dHost: Send + Sync {
         ("none", 0)
     }
     fn is_guest(&self) -> bool { false }
+    fn can_limit_ride(&self, _key: &str) -> bool { true }
     fn power_limit(&self, _owner: &OwnerScope, _token: HandleToken) -> Result<f32, String> {
         Err("vehicle unavailable".into())
     }

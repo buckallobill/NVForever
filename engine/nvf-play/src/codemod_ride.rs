@@ -1350,10 +1350,27 @@ impl Plugin for CodemodRidePlugin {
     }
 }
 
+// A persistent mesh can change its handle, asset or spawn order on reload.
+// For unbound copies use the same entity ordering as passenger replication.
+fn ride_power_key(
+    root: Entity,
+    bridge: &crate::codemod_p2d::Phase2dBridge,
+    tokens: &Query<&crate::vehicle_custom::VehicleHandleToken>,
+    assets: &Query<(Entity, &VehicleAssetName), With<RideMesh>>,
+) -> Option<String> {
+    if let Some(key) = tokens.get(root).ok().and_then(|t| bridge.bound_ride_key(t.0)) {
+        return Some(key);
+    }
+    let (_, asset) = assets.get(root).ok()?;
+    let ordinal = assets.iter().filter(|(e, name)| *e < root && name.0 == asset.0).count();
+    Some(if ordinal == 0 { asset.0.clone() } else { format!("{}#{ordinal}", asset.0) })
+}
+
 // Publish even when riding is disabled so dismounts clear the previous frame.
 fn sync_ride_state(
     ride: Res<RideToggle>,
-    assets: Query<&VehicleAssetName>,
+    tokens: Query<&crate::vehicle_custom::VehicleHandleToken>,
+    assets: Query<(Entity, &VehicleAssetName), With<RideMesh>>,
     bridge: Option<Res<crate::codemod_p2d::Phase2dBridge>>,
 ) {
     let Some(bridge) = bridge else { return };
@@ -1363,7 +1380,9 @@ fn sync_ride_state(
             throttle: bike.controls.gas.clamp(0.0, 1.0),
             brake: bike.controls.brake.clamp(0.0, 1.0),
             airborne: bike.suspension.airborne(),
-            asset: assets.get(bike.root).map(|a| a.0.clone()).unwrap_or_default(),
+            asset: assets.get(bike.root).map_or_else(|_| String::new(), |(_, a)| a.0.clone()),
+            power_key: ride_power_key(bike.root, &bridge, &tokens, &assets)
+                .map_or_else(String::new, |key| key),
         }
     });
     bridge.set_ride_state(snapshot);
@@ -1417,6 +1436,17 @@ fn control_analog(input: &ControlInput, c: Control) -> f32 {
 }
 
 impl RideControls {
+    fn limited(mut self, speed: f32, limit: f32) -> Self {
+        // At negative speed gas is the brake. At rest the brake can engage reverse.
+        if speed >= 0.0 {
+            self.gas *= limit;
+        }
+        if speed <= 0.0 {
+            self.brake *= limit;
+        }
+        self
+    }
+
     fn read(input: &ControlInput) -> Self {
         let (right, forward) = movement_axes(input);
         let gas_trigger = control_analog(input, Control::Use);
@@ -4134,6 +4164,8 @@ fn drive(
     mut roots: Query<&mut Transform, With<RideMesh>>,
     mut bars: Query<&mut Transform, Without<RideMesh>>,
     handle_tokens: Query<&crate::vehicle_custom::VehicleHandleToken>,
+    assets: Query<(Entity, &VehicleAssetName), With<RideMesh>>,
+    bridge: Option<Res<crate::codemod_p2d::Phase2dBridge>>,
     world: DriveWorld,
 ) {
     let DriveWorld {
@@ -4200,7 +4232,10 @@ fn drive(
             m.stunt_log_timer = 1.0;
         }
         let previous_speed = m.speed;
-        let mut controls = m.controls;
+        let limit = bridge.as_ref().and_then(|b| {
+            ride_power_key(m.root, b, &handle_tokens, &assets).map(|key| b.ride_power(&key))
+        }).map_or(1.0, |n| n);
+        let mut controls = m.controls.limited(m.speed, limit);
         if m.throttle_cut > 0.0 {
             controls.gas = 0.0;
             m.throttle_cut = (m.throttle_cut - dt).max(0.0);
@@ -5721,6 +5756,23 @@ mod tests {
     }
 
     #[test]
+    fn ride_limit_cuts_forward_and_reverse_but_preserves_coast_braking_and_steering() {
+        let input = RideControls { gas: 1.0, steer: 0.5, ..Default::default() };
+        let step = |v, c: RideControls, power| {
+            let c = c.limited(v, power);
+            assert_eq!(c.steer, 0.5);
+            next_speed(v, c.gas, c.brake, true, MAX_SPEED, MAX_DT)
+        };
+        let brake = RideControls { gas: 0.0, brake: 1.0, ..input };
+        assert_eq!(step(0.0, input, 0.0), 0.0);
+        assert_eq!(step(0.0, brake, 0.0), 0.0);
+        assert_eq!(step(0.0, input, 0.5), step(0.0, input, 1.0) * 0.5);
+        assert_eq!(step(200.0, input, 0.0), 200.0 - COAST_DECEL * MAX_DT);
+        assert!(step(200.0, brake, 0.0) < step(200.0, input, 0.0));
+        assert!(step(-50.0, brake, 0.0) > -50.0);
+    }
+
+    #[test]
     fn local_ride_snapshot_tracks_mount_and_dismount() {
         use crate::codemod_p2d::Phase2dBridge;
         use fnv_codemod::phase2d::Phase2dHost;
@@ -5743,6 +5795,7 @@ mod tests {
         let state = bridge.get_ride_state().unwrap();
         assert_eq!(state.speed_kmh, 36.0);
         assert_eq!(state.asset, asset);
+        assert_eq!(state.power_key, asset);
         assert_eq!((state.throttle, state.brake), (0.75, 0.25));
         assert_eq!(console_reply(world, "dismount".into()), "bike: dismounted");
         world.run_system_cached(sync_ride_state).unwrap();

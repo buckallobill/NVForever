@@ -19,6 +19,7 @@ const ID: &str = "p2d-parity";
 #[derive(Default)]
 struct RecordingPhase2dHost {
     mounted: bool,
+    guest: bool,
     actions: Mutex<Vec<Phase2dAction>>,
 }
 
@@ -32,6 +33,10 @@ impl RecordingPhase2dHost {
 }
 
 impl Phase2dHost for RecordingPhase2dHost {
+    fn is_guest(&self) -> bool {
+        self.guest
+    }
+
     fn apply_actions(&self, actions: &[Phase2dAction]) {
         self.actions
             .lock()
@@ -41,6 +46,7 @@ impl Phase2dHost for RecordingPhase2dHost {
 
     fn get_ride_state(&self) -> Option<crate::phase2d::RideStateSnapshot> {
         self.mounted.then(|| crate::phase2d::RideStateSnapshot {
+            power_key: "object:sample/one".into(),
             speed_kmh: 36.0,
             throttle: 0.75,
             brake: 0.25,
@@ -132,6 +138,7 @@ fn normalize_commands(actions: &[Phase2dAction]) -> Vec<String> {
                     format!("model:{vehicle_key}:{:?}:{:?}", transform.scale, transform.forward)
                 }
                 Phase2dCommand::SetOwner { kind, id, .. } => format!("owner:{kind}:{id}"),
+                Phase2dCommand::SetRidePowerLimit { asset, limit } => format!("ride-power:{asset}:{limit}"),
                 Phase2dCommand::SetPowerLimit { limit, .. } => format!("power:{limit}"),
                 Phase2dCommand::BindObject { persist_id, .. } => format!("bind:{persist_id}"),
                 Phase2dCommand::SetObjectDefinition { persist_id, .. } => format!("definition:{persist_id}"),
@@ -243,6 +250,34 @@ fn run_guest(guest: Guest) -> Vec<String> {
     );
     let _ = h.unload_in_game(ID, &mut game);
     normalize_commands(&rec.snapshot())
+}
+
+#[test]
+fn ride_power_requires_a_valid_target_limit_and_host() {
+    use super::v02::vehicles::Host as VehicleHost;
+    let dir = tempfile::tempdir().unwrap();
+    let pkg = p2d_package(dir.path(), ID, Guest::Rust, r#""vehicles.control", "events""#);
+    let fixture = WorldFixture::new();
+    let mut game = fixture.game();
+    let mut h = host();
+    let mounted = Arc::new(RecordingPhase2dHost { mounted: true, ..Default::default() });
+    h.set_phase2d_host(mounted.clone()).unwrap();
+    h.load_package_in_game(&pkg, dir.path(), None, &mut game).unwrap();
+    let data = h.mods[0].gameplay.as_mut().unwrap().store.data_mut();
+    let before = mounted.snapshot().len();
+    for invalid in [-0.1, 1.1, f32::NAN] {
+        assert!(data.set_ride_power_limit(invalid, None).is_err());
+    }
+    data.set_ride_power_limit(0.0, None).unwrap();
+    let key = data.get_ride_power_key().unwrap().unwrap();
+    assert_eq!(normalize_commands(&mounted.snapshot()[before..]), [format!("ride-power:{key}:0")]);
+    data.scope.state().set_phase2d(Arc::new(RecordingPhase2dHost::default()));
+    assert!(data.set_ride_power_limit(0.0, None).is_err());
+    data.set_ride_power_limit(1.0, Some(key.clone())).unwrap();
+    data.scope.state().set_phase2d(Arc::new(RecordingPhase2dHost {
+        guest: true, ..Default::default()
+    }));
+    assert_eq!(data.set_ride_power_limit(0.5, Some(key)).unwrap_err().code, ErrorCode::Denied);
 }
 
 #[test]

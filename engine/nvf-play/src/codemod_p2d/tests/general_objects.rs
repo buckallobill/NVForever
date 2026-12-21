@@ -56,6 +56,10 @@ fn lifecycle(spec: ObjectSpec, kind: &str, definition: &str) {
             },
         });
     }
+    let power_key = b.bound_ride_key(first.get());
+    if kind == "mesh" {
+        assert_eq!(power_key.as_deref(), Some("object:sample/one"));
+    }
     b.lock().apply_command(own.clone(), Phase2dCommand::SetOwner {
         token: first, kind: "faction".into(), id: 42, reference: None,
     });
@@ -153,6 +157,9 @@ fn lifecycle(spec: ObjectSpec, kind: &str, definition: &str) {
     );
     assert_eq!(b.parked_objects(&next).len(), 1);
     let token = bind(&next, 20, "ignored");
+    if kind == "mesh" {
+        assert_eq!(b.bound_ride_key(token.get()), power_key);
+    }
     assert_eq!(b.object_owner(&next, token), ("faction", 42));
     step(true);
     assert_eq!(b.take_object_events(&next)[0].token, token);

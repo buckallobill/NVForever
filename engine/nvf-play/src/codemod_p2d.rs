@@ -333,6 +333,8 @@ struct PendingDismount {
 #[derive(Default)]
 struct Phase2dState {
     doors: doors::State,
+    ride_power: BTreeMap<String, f32>,
+    remote_ride_power: BTreeMap<String, f32>,
     ride: Option<fnv_codemod::phase2d::RideStateSnapshot>,
     defs: BTreeMap<(String, String), VehicleSpec>,
     vehicles: BTreeMap<HandleToken, LiveVehicle>,
@@ -537,6 +539,17 @@ impl Phase2dState {
                 } else {
                     self.transient_owners.insert(token, (owner, who));
                     if let Some(alias) = reference { self.pending_ref_owners.insert(token, alias); }
+                }
+            }
+            Phase2dCommand::SetRidePowerLimit { asset, limit } => {
+                if !self.coop_guest_mode && (0.0..=1.0).contains(&limit)
+                    && !asset.is_empty() && asset.len() <= 256
+                {
+                    if limit == 1.0 {
+                        self.ride_power.remove(&asset);
+                    } else if self.ride_power.len() < 64 || self.ride_power.contains_key(&asset) {
+                        self.ride_power.insert(asset, limit);
+                    }
                 }
             }
             Phase2dCommand::SetPowerLimit { token, limit } => {
@@ -1087,6 +1100,27 @@ impl Phase2dBridge {
         std::mem::take(&mut self.lock().guest_repair_requests)
     }
 
+    pub(crate) fn bound_ride_key(&self, raw: u64) -> Option<String> {
+        let token = HandleToken::new(raw)?;
+        let st = self.lock();
+        let binding = st.bindings.get(&token)?;
+        Some(format!("object:{}/{}", binding.owner.mod_id, binding.object.persist_id))
+    }
+
+    pub fn ride_power_snapshot(&self) -> Vec<(String, f32)> {
+        self.lock().ride_power.iter().map(|(s, n)| (s.clone(), *n)).collect()
+    }
+
+    pub fn receive_ride_power(&self, limits: Vec<(String, f32)>) {
+        self.lock().remote_ride_power = limits.into_iter().collect();
+    }
+
+    pub(crate) fn ride_power(&self, asset: &str) -> f32 {
+        let st = self.lock();
+        let limits = if st.coop_guest_mode { &st.remote_ride_power } else { &st.ride_power };
+        limits.get(asset).copied().map_or(1.0, |n| n)
+    }
+
     pub(crate) fn set_ride_state(&self, ride: Option<fnv_codemod::phase2d::RideStateSnapshot>) {
         self.lock().ride = ride;
     }
@@ -1123,6 +1157,9 @@ impl Phase2dBridge {
         if st.coop_guest_mode != guest {
             st.coop_guest_mode = guest;
             st.doors.worlds.clear();
+            if !guest {
+                st.remote_ride_power.clear();
+            }
             st.guest_data.clear();
             st.guest_owners.clear();
             st.guest_seat_requests.clear();
@@ -1644,10 +1681,11 @@ impl Phase2dBridge {
                 vehicles.push(entry);
             }
         }
-        if vehicles.is_empty() {
+        if vehicles.is_empty() && st.ride_power.is_empty() {
             return None;
         }
         Some(CodemodVehiclesSection {
+            ride_power: st.ride_power.iter().map(|(s, n)| (s.clone(), *n)).collect(),
             version: CodemodVehiclesSection::CURRENT_VERSION,
             vehicles,
         })
@@ -1680,6 +1718,7 @@ impl Phase2dBridge {
         st.doors=default();
         st.guest_data.clear();
         st.guest_owners.clear();
+        st.ride_power = section.as_ref().map_or_else(BTreeMap::new, |s| s.ride_power.iter().cloned().collect());
         st.saved_vehicles = section.map(|s| s.vehicles).unwrap_or_default();
     }
 }
@@ -1857,6 +1896,11 @@ impl Phase2dHost for Phase2dBridge {
             scope != owner
         });
         out
+    }
+
+    fn can_limit_ride(&self, key: &str) -> bool {
+        let st = self.lock();
+        st.ride_power.len() < 64 || st.ride_power.contains_key(key)
     }
 
     fn get_ride_state(&self) -> Option<fnv_codemod::phase2d::RideStateSnapshot> {
@@ -3135,6 +3179,7 @@ mod tests {
         };
         older_save.sim.next_dynamic = old.0;
         bridge.restore_from_save(Some(CodemodVehiclesSection {
+            ride_power: Vec::new(),
             version: 1, vehicles: vec![SavedCodemodVehicle {
                 object: None,
                 mod_id: "vehicle-a".into(), vehicle_key: "buggy".into(), pos: [0.0; 3],
@@ -3185,6 +3230,7 @@ mod tests {
         let other_token = HandleToken::new(2).unwrap();
         let item_id = FormId(0x1234);
         bridge.restore_from_save(Some(CodemodVehiclesSection {
+            ride_power: Vec::new(),
             version: 1,
             vehicles: vec![SavedCodemodVehicle {
                 object: None,
@@ -3332,6 +3378,7 @@ mod tests {
         let tok1 = HandleToken::new(1).unwrap();
         // Restore saved vehicle with trunk items.
         bridge.restore_from_save(Some(CodemodVehiclesSection {
+            ride_power: Vec::new(),
             version: 1,
             vehicles: vec![SavedCodemodVehicle {
                 object: None,
@@ -3449,6 +3496,7 @@ mod tests {
             });
         }
         bridge.restore_from_save(Some(CodemodVehiclesSection {
+            ride_power: Vec::new(),
             version: 1,
             vehicles: tombstones,
         }));
@@ -4050,6 +4098,33 @@ mod tests {
             },
         }]);
         token
+    }
+
+    #[test]
+    fn ride_power_round_trip_and_guest_override() {
+        let bridge = Phase2dBridge::new();
+        let set = |limit| bridge.lock().apply_command(owner("test"),
+            Phase2dCommand::SetRidePowerLimit { asset: "ride.glb".into(), limit });
+        set(0.0);
+        set(f32::NAN);
+        let play = crate::script_draw::tests::play_over(&[]);
+        let sim = crate::sim::SimState::new(play.lo, play.schema, play.index);
+        let saved = bridge.build_save_section(&sim).unwrap();
+        let bytes = serde_json::to_vec(&saved).unwrap();
+        bridge.restore_from_save(Some(serde_json::from_slice(&bytes).unwrap()));
+        assert_eq!(bridge.ride_power("ride.glb"), 0.0);
+        assert_eq!(bridge.ride_power("other.glb"), 1.0);
+        bridge.set_coop_guest_mode(true);
+        bridge.receive_ride_power(vec![("ride.glb".into(), 0.4)]);
+        set(1.0);
+        assert_eq!(bridge.ride_power("ride.glb"), 0.4);
+        bridge.set_coop_guest_mode(false);
+        assert_eq!(bridge.ride_power("ride.glb"), 0.0);
+        set(1.0);
+        assert!(bridge.build_save_section(&sim).is_none());
+        let legacy = serde_json::from_str(r#"{"version":1,"vehicles":[]}"#).unwrap();
+        bridge.restore_from_save(Some(legacy));
+        assert_eq!(bridge.ride_power("ride.glb"), 1.0);
     }
 
     #[test]

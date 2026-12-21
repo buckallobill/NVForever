@@ -476,7 +476,7 @@ pub(crate) fn import_permission(interface: &str, function: Option<&str>) -> Opti
             Some(
                 "move-to" | "set-position" | "enable" | "disable" | "place-at" | "set-av"
                 | "mod-av" | "damage-av" | "restore-av" | "equip" | "unequip" | "kill"
-                | "start-combat" | "add" | "remove" | "set-stage" | "set-variable" | "start"
+                | "start-combat" | "transact" | "transaction-status" | "add" | "remove" | "set-stage" | "set-variable" | "start"
                 | "stop" | "set",
             ) => Some("game.write"),
             _ => Some("game.read"),

@@ -1061,6 +1061,8 @@ pub struct SavedVehicleDent {
 /// remain as inert tombstones without affecting gameplay.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct CodemodVehiclesSection {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ride_power: Vec<(String, f32)>,
     pub version: u32,
     #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "de_saved_vehicles")]
     pub vehicles: Vec<SavedCodemodVehicle>,
@@ -1070,7 +1072,7 @@ impl CodemodVehiclesSection {
     pub const CURRENT_VERSION: u32 = 1;
 
     pub fn is_empty(&self) -> bool {
-        self.vehicles.is_empty()
+        self.vehicles.is_empty() && self.ride_power.is_empty()
     }
 }
 
@@ -1080,6 +1082,11 @@ fn validate_codemod_vehicles_section(section: &CodemodVehiclesSection) -> Result
             "unsupported codemod_vehicles_v1 version {}",
             section.version
         ));
+    }
+    if section.ride_power.len() > 64 || section.ride_power.iter().any(|(asset, limit)| {
+        asset.is_empty() || asset.len() > 256 || !(0.0..=1.0).contains(limit)
+    }) {
+        return Err("invalid ride power limits".into());
     }
     for v in &section.vehicles {
         let rot_len_sq = v.rot[0] * v.rot[0] + v.rot[1] * v.rot[1] + v.rot[2] * v.rot[2] + v.rot[3] * v.rot[3];
@@ -2508,6 +2515,7 @@ mod tests {
             active_effects: vec![],
         };
         let valid_cv = CodemodVehiclesSection {
+            ride_power: Vec::new(),
             version: CodemodVehiclesSection::CURRENT_VERSION,
             vehicles: vec![SavedCodemodVehicle {
                 object: None,

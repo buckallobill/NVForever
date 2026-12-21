@@ -232,6 +232,9 @@ fn allowed() -> Manifest {
 #[test]
 fn gameplay_imports_enforce_permissions_before_linking() {
     for (interface, function, permission) in [
+        ("inventory", "transact", "game.write"),
+        ("inventory", "transaction-status", "game.write"),
+        ("inventory", "count-for", "game.read"),
         ("forms", "by-editor-id", "game.read"),
         ("refs", "enable", "game.write"),
         ("script", "register", "script.functions"),
@@ -295,6 +298,11 @@ fn typed_imports_operate_on_a_real_game_and_enforce_stage_and_budget() {
     assert!(!run!(actors::Host::is_dead(data, PLAYER)));
     run!(inventory::Host::add(data, PLAYER, ITEM, 3, true)).unwrap();
     assert_eq!(run!(inventory::Host::count(data, PLAYER, ITEM)), 3);
+    let stack = |count| inventory::Stack { item: ITEM, count };
+    assert!(run!(inventory::Host::transact(data, 0, vec![stack(2), stack(2)], vec![stack(1)])).is_err());
+    assert!(run!(inventory::Host::transact(data, 7, vec![stack(1)], vec![])).is_err());
+    assert_eq!(run!(inventory::Host::count_for(data, 0, ITEM)).unwrap(), 3);
+    assert_eq!(run!(inventory::Host::transact(data, 0, vec![stack(1)], vec![stack(1)])).unwrap(), None);
     assert!(run!(inventory::Host::items(data, PLAYER))
         .iter()
         .any(|s| s.item == ITEM && s.count == 3));

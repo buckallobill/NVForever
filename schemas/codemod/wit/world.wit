@@ -94,6 +94,10 @@ interface actors {
 interface inventory {
   use types.{ref-id, form-id, error};
   record stack { item: form-id, count: s32 }
+  count-for: func(peer: u32, item: form-id) -> result<s32, error>;
+  // None = committed locally. Some(ticket) must be checked before granting service.
+  transact: func(peer: u32, take: list<stack>, give: list<stack>) -> result<option<u32>, error>;
+  transaction-status: func(ticket: u32) -> result<bool, error>;
   count: func(holder: ref-id, item: form-id) -> s32;
   items: func(holder: ref-id) -> list<stack>;
   // game.write:
