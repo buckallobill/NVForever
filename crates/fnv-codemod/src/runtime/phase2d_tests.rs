@@ -155,7 +155,8 @@ fn normalize_commands(actions: &[Phase2dAction]) -> Vec<String> {
                 Phase2dCommand::ApplyTorque { torque, .. } => {
                     format!("torque:{:.0},{:.0},{:.0}", torque[0], torque[1], torque[2])
                 }
-                Phase2dCommand::AttachProp { prop, .. } => format!("attach:{}", prop.asset),
+                Phase2dCommand::AttachBodyProp { prop, .. }
+                | Phase2dCommand::AttachProp { prop, .. } => format!("attach:{}", prop.asset),
                 Phase2dCommand::UpdateProp { visible, .. } => format!("update:{visible}"),
                 Phase2dCommand::SetPartTransform { part_name, local_pos, .. } => {
                     format!("part:{}:{:.0},{:.0},{:.0}", part_name, local_pos[0], local_pos[1], local_pos[2])

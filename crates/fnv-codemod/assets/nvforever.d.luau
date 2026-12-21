@@ -713,7 +713,7 @@ declare world: {
 declare vehicles: {
     set_power_limit: (handle: OwnedHandle, limit: number) -> (boolean?, HostError?),
     get_power_limit: (handle: OwnedHandle) -> (number?, HostError?),
-    attach_prop: (vehicle: OwnedHandle, spec: { asset: string, part: string?, local_transform: VehiclePropTransform, visible: boolean?, tint: Rgb? }) -> (OwnedHandle?, HostError?),
+    attach_prop: (parent: OwnedHandle | AnimIkOwnedHandle, spec: { asset: string, part: string?, bone: string?, local_transform: VehiclePropTransform, visible: boolean?, tint: Rgb? }) -> (OwnedHandle?, HostError?),
     update_prop: (handle: OwnedHandle, local_transform: VehiclePropTransform, visible: boolean) -> (boolean?, HostError?),
     detach_prop: (handle: OwnedHandle) -> (boolean?, HostError?),
     define_vehicle: (spec: {

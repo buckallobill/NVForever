@@ -44,6 +44,18 @@ fn lifecycle(spec: ObjectSpec, kind: &str, definition: &str) {
             .reconcile_objects(SavedObjectSpace::Exterior(5), |_| resident);
     };
     let first = bind(&own, 1, "state");
+    let prop = HandleToken::new(41).unwrap();
+    if matches!(spec, ObjectSpec::Rig(_) | ObjectSpec::Mesh(_)) {
+        b.lock().apply_command(own.clone(), Phase2dCommand::AttachBodyProp {
+            parent: first, token: prop,
+            prop: VehicleProp {
+                asset: "assets/plate.glb".into(), visible: true, tint: None, part: None,
+                local: fnv_codemod::phase2d::PropTransform {
+                    translation: [0.; 3], rotation: [0., 0., 0., 1.], scale: [1.; 3],
+                },
+            },
+        });
+    }
     b.lock().apply_command(own.clone(), Phase2dCommand::SetOwner {
         token: first, kind: "faction".into(), id: 42, reference: None,
     });
@@ -84,6 +96,18 @@ fn lifecycle(spec: ObjectSpec, kind: &str, definition: &str) {
     assert!(event.loaded);
     assert_eq!(event.persist_id, "one");
     assert_eq!(event.kind, spec.handle_kind());
+    if matches!(spec, ObjectSpec::Rig(_) | ObjectSpec::Mesh(_)) {
+        let props = b.body_props();
+        assert_eq!(props[&prop].parent, event.token);
+        let mut local = props[&prop].prop.local;
+        local.translation[0] = 7.;
+        b.lock().apply_command(own.clone(), Phase2dCommand::UpdateProp {
+            vehicle: event.token, token: prop, local, visible: false,
+        });
+        let changed = b.body_props();
+        assert_eq!(changed[&prop].prop.local, local);
+        assert!(!changed[&prop].prop.visible);
+    }
     if kind == "skinned_rig" {
         assert_ne!(event.token, first);
         assert!(b
@@ -101,6 +125,7 @@ fn lifecycle(spec: ObjectSpec, kind: &str, definition: &str) {
         let events = b.take_object_events(&own);
         assert!(!events[0].loaded && events[1].loaded);
         assert_ne!(events[1].token, event.token);
+        assert_eq!(b.body_props()[&prop].parent, events[1].token);
     }
     step(false);
     let bytes = serde_json::to_vec(&b.build_save_section(&sim).unwrap()).unwrap();

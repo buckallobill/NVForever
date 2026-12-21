@@ -3362,15 +3362,30 @@ fn install_vehicles(lua: &Lua) -> Result<()> {
     )?;
     lib.set(
         "attach_prop",
-        lua.create_function(|lua, (vehicle, t): (Value, Table)| {
+        lua.create_function(|lua, (body, t): (Value, Table)| {
+            let parent = match handle(&body) {
+                Ok(h) => h,
+                Err(_) => OwnedHandle {
+                    token: crate::api_v03::extract_anim_ik_handle(&body)
+                        .map_err(|_| Error::runtime("expected a vehicle, mesh instance or skinned rig handle"))?
+                        .token,
+                    kind: HandleKind::SkinnedRig,
+                },
+            };
+            let bone = if matches!(parent.kind, HandleKind::SkinnedRig) {
+                opt_str(&t, "bone")?
+            } else {
+                None
+            };
             let spec = vehicles::PropSpec {
                 asset: req_str(&t, "asset")?,
-                part: opt_str(&t, "part")?,
+                // Use the existing node selector to keep the component ABI stable.
+                part: bone.or(opt_str(&t, "part")?),
                 local_transform: prop_transform(t.get("local_transform")?)?,
                 visible: opt_bool(&t, "visible")?.unwrap_or(true),
                 tint: opt_rgb(&t, "tint")?,
             };
-            match vehicles::attach_prop(handle(&vehicle)?, &spec) {
+            match vehicles::attach_prop(parent, &spec) {
                 Ok(h) => wrap_handle(lua, h),
                 Err(e) => multi_err(lua, e),
             }

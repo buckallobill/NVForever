@@ -1665,6 +1665,12 @@ pub fn run_android() {
 }
 
 fn register_codemod_asset_consumers(app: &mut App) {
+    app.add_systems(PostUpdate, (
+        codemod_vehicles::body_props::drive.before(bevy::transform::TransformSystems::Propagate)
+            .before(bevy::camera::visibility::VisibilitySystems::VisibilityPropagate),
+        codemod_vehicles::body_props::capture.after(bevy::transform::TransformSystems::Propagate)
+            .after(bevy::camera::visibility::VisibilitySystems::VisibilityPropagate),
+    ).run_if(nvf_play::codemods::host_active));
     app.add_systems(
         Update,
         codemod_vfx::drive_vfx

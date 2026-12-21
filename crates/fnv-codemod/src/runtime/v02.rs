@@ -4266,18 +4266,66 @@ pub(super) fn to_wit_quat(q: [f32; 4]) -> vehicles::Quat {
     }
 }
 
+#[cfg(test)]
+#[test]
+fn prop_parent_checks_kind_and_foreign_ownership() {
+    use crate::modifiers::{InstanceGeneration, OwnerScope, SessionEpoch, TierKind};
+    use owned_handles::{HandleKind, OwnedHandleRegistry};
+    let owner = |id| OwnerScope::new(SessionEpoch(1), id, InstanceGeneration(1), TierKind::Gameplay);
+    let mut registry = OwnedHandleRegistry::default();
+    for kind in [HandleKind::MeshInstance, HandleKind::SkinnedRig, HandleKind::Vehicle, HandleKind::Light] {
+        let token = registry.insert(&owner("sample"), OwnedResource::new(kind, 0), BTreeSet::new()).unwrap();
+        let handle = modifier_types::OwnedHandle { token: token.get(), kind: kind.into() };
+        let result = prop_parent(&registry, &owner("sample"), handle);
+        if kind == HandleKind::Light {
+            assert!(matches!(result.unwrap_err().code, ErrorCode::WrongType));
+        } else {
+            assert_eq!(result.unwrap(), token);
+            let err = prop_parent(&registry, &owner("other"), handle).unwrap_err();
+            assert!(matches!(err.code, ErrorCode::NotFound));
+            assert!(err.message.contains("not owned"));
+        }
+    }
+}
+
+fn prop_parent(
+    handles: &owned_handles::OwnedHandleRegistry,
+    owner: &crate::modifiers::OwnerScope,
+    handle: modifier_types::OwnedHandle,
+) -> Result<HandleToken, types::Error> {
+    use owned_handles::HandleKind;
+    let kind = HandleKind::from(handle.kind);
+    if !matches!(kind, HandleKind::Vehicle | HandleKind::MeshInstance | HandleKind::SkinnedRig) {
+        return Err(gameplay::error(ErrorCode::WrongType,
+            format!("expected a vehicle, mesh instance or skinned rig, got {kind}")));
+    }
+    let missing = || gameplay::error(ErrorCode::NotFound,
+        format!("{kind} handle {} is stale or not owned by this mod", handle.token));
+    let token = HandleToken::new(handle.token).ok_or_else(missing)?;
+    let entry = handles.get(owner, token, kind).map_err(|_| missing())?;
+    if kind == HandleKind::MeshInstance && entry.resource.backend != 0 {
+        return Err(invalid_arg("an attached prop cannot be a body".into()));
+    }
+    Ok(token)
+}
+
 impl Data {
     // Keep the 0.2 handle enum ABI stable. World meshes have backend zero,
     // attached meshes carry their nonzero parent token.
-    fn vehicle_prop(&self, handle: modifier_types::OwnedHandle) -> Result<(HandleToken, HandleToken), types::Error> {
+    fn attached_prop(&self, handle: modifier_types::OwnedHandle) -> Result<(HandleToken, HandleToken), types::Error> {
         let kind = owned_handles::HandleKind::MeshInstance;
-        let token = self.check_handle(handle, kind)?;
+        if owned_handles::HandleKind::from(handle.kind) != kind {
+            return Err(gameplay::error(ErrorCode::WrongType, "expected an attached prop"));
+        }
+        let missing = || gameplay::error(ErrorCode::NotFound,
+            format!("prop handle {} is stale or not owned by this mod", handle.token));
+        let token = HandleToken::new(handle.token).ok_or_else(missing)?;
         let state = self.scope.state();
         let entry = state.handles().get(&self.scope.owner, token, kind)
-            .map_err(|e| scope_err(ScopeError::Handle(e)))?;
-        let vehicle = HandleToken::new(entry.resource.backend)
-            .ok_or_else(|| invalid_arg("expected an attached vehicle prop".into()))?;
-        Ok((token, vehicle))
+            .map_err(|_| missing())?;
+        let parent = HandleToken::new(entry.resource.backend)
+            .ok_or_else(|| invalid_arg("expected an attached prop".into()))?;
+        Ok((token, parent))
     }
 }
 
@@ -4325,7 +4373,12 @@ impl vehicles::Host for Data {
         spec: vehicles::PropSpec,
     ) -> Result<modifier_types::OwnedHandle, types::Error> {
         self.v02_stage("vehicles", "vehicles.control", true)?;
-        let vehicle = self.check_handle(vehicle, owned_handles::HandleKind::Vehicle)?;
+        use owned_handles::HandleKind;
+        let parent_kind = HandleKind::from(vehicle.kind);
+        let vehicle = prop_parent(self.scope.state().handles(), &self.scope.owner, vehicle)?;
+        if parent_kind == HandleKind::MeshInstance && spec.part.is_some() {
+            return Err(invalid_arg("mesh props attach to the root only".into()));
+        }
         phase2a::validate_asset_path(&spec.asset, &[".glb", ".gltf"], false, "asset")
             .map_err(invalid_arg)?;
         let tint = spec.tint.map(from_wit_rgb);
@@ -4345,15 +4398,19 @@ impl vehicles::Host for Data {
         if state.handles().owner_kind_backends(owner, kind).iter()
             .filter(|(_, parent)| *parent == vehicle.get()).count() >= 128
         {
-            return Err(invalid_arg("vehicle already has 128 props".into()));
+            return Err(invalid_arg("parent already has 128 props".into()));
         }
         // The registry counts staged attachments too, and releases children first.
         let token = state.insert_handle(
             owner, OwnedResource::new(kind, vehicle.get()), BTreeSet::from([vehicle]),
         ).map_err(scope_err)?;
-        state.record_phase2d_command(owner, crate::phase2d::Phase2dCommand::AttachProp {
-            vehicle, token, prop,
-        });
+        use crate::phase2d::Phase2dCommand;
+        let command = if parent_kind == HandleKind::Vehicle {
+            Phase2dCommand::AttachProp { vehicle, token, prop }
+        } else {
+            Phase2dCommand::AttachBodyProp { parent: vehicle, token, prop }
+        };
+        state.record_phase2d_command(owner, command);
         Ok(modifier_types::OwnedHandle { token: token.get(), kind: kind.into() })
     }
 
@@ -4364,7 +4421,7 @@ impl vehicles::Host for Data {
         visible: bool,
     ) -> Result<(), types::Error> {
         self.v02_stage("vehicles", "vehicles.control", true)?;
-        let (token, vehicle) = self.vehicle_prop(handle)?;
+        let (token, vehicle) = self.attached_prop(handle)?;
         let local = prop_transform(None, local_transform)?;
         let owner = &self.scope.owner;
         let mut state = self.scope.state();
@@ -4377,7 +4434,7 @@ impl vehicles::Host for Data {
     fn detach_prop(&mut self, handle: modifier_types::OwnedHandle) -> Result<(), types::Error> {
         self.v02_stage("vehicles", "vehicles.control", false)?;
         let kind = owned_handles::HandleKind::MeshInstance;
-        let (token, _) = self.vehicle_prop(handle)?;
+        let (token, _) = self.attached_prop(handle)?;
         self.scope.state().release_handle(&self.scope.owner, token, kind)
             .map_err(|e| scope_err(ScopeError::Handle(e)))?;
         Ok(())

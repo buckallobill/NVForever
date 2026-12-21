@@ -16,6 +16,8 @@ use nvf_play::codemod_p2d::{PartTransform, Phase2dBridge};
 use nvf_play::vehicle_custom::BobbleSpring;
 use std::collections::{BTreeMap, BTreeSet};
 
+pub(crate) mod body_props;
+
 const UNITS_PER_M: f32 = 70.0;
 
 struct LiveBobblehead {
@@ -697,12 +699,7 @@ mod tests {
         );
     }
 
-    #[test]
-    fn props_follow_remote_chassis_and_moving_node_and_release_with_parent() {
-        use crate::codemod_gltf_pbr::{CodemodAssetCache, CodemodPbrMaterial};
-        use bevy::mesh::skinning::SkinnedMeshInverseBindposes;
-        use nvf_play::codemod_p2a::fnv_codemod::phase2d::{PropTransform, VehicleProp};
-
+    fn prop_assets() -> (tempfile::TempDir, Phase2aBridge) {
         let dir = tempfile::tempdir().unwrap();
         let assets = dir.path().join("assets");
         std::fs::create_dir(&assets).unwrap();
@@ -723,6 +720,92 @@ mod tests {
         std::fs::write(assets.join("plate.gltf"), triangle).unwrap();
         let loader = Phase2aBridge::default();
         loader.register_package_root("prop-test", dir.path().canonicalize().unwrap());
+        (dir, loader)
+    }
+
+    #[test]
+    fn mesh_and_rig_props_follow_drawn_root_and_bone_and_despawn() {
+        use crate::codemod_anim_ik::{AnimIkRuntime, LiveSkinnedRig};
+        use crate::codemod_vfx::CodemodVfxState;
+        use nvf_play::codemod_p2a::fnv_codemod::phase2d::{PropTransform, VehicleProp};
+        let (_dir, loader) = prop_assets();
+        let owner = OwnerScope::new(SessionEpoch(1), "prop-test", InstanceGeneration(1), TierKind::Gameplay);
+        let bridge = Phase2dBridge::new();
+        let mut app = App::new();
+        app.add_plugins(TransformPlugin)
+            .insert_resource(bridge.clone()).insert_resource(loader)
+            .init_resource::<Time>().init_resource::<Assets<Mesh>>()
+            .init_resource::<Assets<Image>>().init_resource::<Assets<StandardMaterial>>()
+            .add_systems(Update, body_props::drive);
+        let mesh = app.world_mut().spawn(Transform::IDENTITY).id();
+        let rig = app.world_mut().spawn(Transform::from_xyz(10., 0., 0.)).id();
+        let bone = app.world_mut().spawn((Transform::from_xyz(2., 0., 0.), ChildOf(rig))).id();
+        let id = |n| HandleToken::new(n).unwrap();
+        let mut vfx = CodemodVfxState::default();
+        vfx.insert_test_mesh_root(owner.clone(), id(1), mesh);
+        let mut rigs = AnimIkRuntime::default();
+        rigs.rigs.insert((owner.clone(), id(2)), LiveSkinnedRig {
+            owner: owner.clone(), root: rig, root_transform: Transform::IDENTITY,
+            node_entities: BTreeMap::from([(0, bone)]), named_nodes: BTreeMap::from([("Hand".into(), 0)]),
+            node_base_transforms: default(), node_parents: default(), animations: vec![],
+            active_clips: vec![], joint_overrides: default(), morphs: vec![], vats_ref_id: None,
+        });
+        app.insert_resource(vfx).insert_resource(rigs);
+        let attach = |parent, token, part| Phase2dAction::Command {
+            owner: owner.clone(),
+            command: Phase2dCommand::AttachBodyProp {
+                parent: id(parent), token: id(token), prop: VehicleProp {
+                    asset: "assets/plate.gltf".into(), part, tint: None, visible: true,
+                    local: PropTransform { translation: [0., 1., 0.], rotation: [0., 0., 0., 1.], scale: [1.; 3] },
+                },
+            },
+        };
+        bridge.apply_actions(&[attach(1, 3, None), attach(2, 4, None), attach(2, 5, Some("hand".into()))]);
+        app.update();
+        let child = |app: &App, parent| app.world().get::<Children>(parent).unwrap().into_iter().copied()
+            .find(|&e| e != bone).unwrap();
+        let (a, b, c) = (child(&app, mesh), child(&app, rig), child(&app, bone));
+        let pos = |app: &App, e| app.world().get::<GlobalTransform>(e).unwrap().translation();
+        assert_eq!(pos(&app, b), Vec3::new(10., 1., 0.));
+        assert_eq!(pos(&app, c), Vec3::new(12., 1., 0.));
+        app.world_mut().entity_mut(mesh).insert(Transform::from_xyz(7., 0., 0.).with_scale(Vec3::splat(2.)));
+        app.world_mut().entity_mut(bone).insert(Transform::from_xyz(5., 0., 0.));
+        app.update();
+        assert_eq!(pos(&app, a), Vec3::new(7., 2., 0.));
+        assert_eq!(pos(&app, c), Vec3::new(15., 1., 0.));
+        bridge.apply_actions(&[Phase2dAction::Command {
+            owner: owner.clone(),
+            command: Phase2dCommand::UpdateProp {
+                vehicle: id(1), token: id(3), visible: false,
+                local: PropTransform {
+                    translation: [1., 0., 0.], rotation: [0., 0., 0., 1.], scale: [1.; 3],
+                },
+            },
+        }, Phase2dAction::Scope(ScopeEvent::HandlesReleased {
+            owner: owner.clone(),
+            released: vec![(id(4), OwnedResource::new(HandleKind::MeshInstance, 2))],
+        })]);
+        app.update();
+        assert_eq!(pos(&app, a), Vec3::new(9., 0., 0.));
+        assert_eq!(app.world().get::<Visibility>(a), Some(&Visibility::Hidden));
+        assert!(app.world().get_entity(b).is_err());
+        assert_eq!(pos(&app, c), Vec3::new(15., 1., 0.));
+        bridge.apply_actions(&[Phase2dAction::Scope(ScopeEvent::HandlesReleased {
+            owner, released: vec![(id(1), OwnedResource::new(HandleKind::MeshInstance, 0)),
+                (id(2), OwnedResource::new(HandleKind::SkinnedRig, 0))],
+        })]);
+        app.update();
+        assert!(bridge.body_props().is_empty());
+        for e in [a, b, c] { assert!(app.world().get_entity(e).is_err()); }
+    }
+
+    #[test]
+    fn props_follow_remote_chassis_and_moving_node_and_release_with_parent() {
+        use crate::codemod_gltf_pbr::{CodemodAssetCache, CodemodPbrMaterial};
+        use bevy::mesh::skinning::SkinnedMeshInverseBindposes;
+        use nvf_play::codemod_p2a::fnv_codemod::phase2d::{PropTransform, VehicleProp};
+
+        let (_dir, loader) = prop_assets();
         let bridge = Phase2dBridge::new();
         let owner = OwnerScope::new(SessionEpoch(1), "prop-test", InstanceGeneration(1), TierKind::Gameplay);
         let command = |command| Phase2dAction::Command { owner: owner.clone(), command };
