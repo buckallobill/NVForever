@@ -178,6 +178,14 @@ fn a_close_bone_shrinks_the_thigh_only_for_itself() {
     assert_eq!(bone_r[0], 5.6);
     assert!((bone_r[1] - 1.96).abs() < 1e-4, "{}", bone_r[1]);
     assert_eq!(bone_r[2], 5.6);
+
+    // Turning the actor preserves the fit. Folding the thigh restores its radius.
+    let root = Affine3A::from_rotation_translation(Quat::from_rotation_x(1.0), Vec3::Y);
+    let hip = root.transform_point3(Vec3::ZERO);
+    let straight = caps[0].posed(root, hip, root.transform_point3(Vec3::NEG_Z * 20.0), 1.0);
+    let folded = caps[0].posed(root, hip, root.transform_point3(Vec3::X * 20.0), 1.0);
+    assert!((straight.fit - 1.0).abs() < 1e-5);
+    assert_eq!(folded.fit, 0.0);
 }
 
 #[test]

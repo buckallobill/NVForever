@@ -247,7 +247,18 @@ struct BodyCapsule {
     a_off: Vec3,
     b: usize,
     b_off: Vec3,
+    bind_axis: Vec3,
     r: f32,
+}
+
+impl BodyCapsule {
+    fn posed(&self, root: Affine3A, a: Vec3, b: Vec3, scale: f32) -> Capsule {
+        // A close fit in the bind pose need not follow a limb across the panel.
+        // Restore the full radius as it folds, ignoring turns of the whole actor.
+        let bind = root.transform_vector3(self.bind_axis).normalize_or_zero();
+        let fit = (b - a).try_normalize().map_or(1.0, |axis| axis.dot(bind).clamp(0.0, 1.0));
+        Capsule { a, b, r: self.r * scale, fit }
+    }
 }
 
 #[derive(Component)]
@@ -357,8 +368,9 @@ fn fit_capsules(skel: &PreparedSkeleton, rest: &[Option<(Vec3, f32)>], by: &Hash
     let mut caps = Vec::new();
     let place = |i: usize, root: Vec3| skel.bind_world[i].inverse().transform_point3(root);
     let mut add = |a: usize, pa: Vec3, b: usize, pb: Vec3, r: f32| {
-        caps.push(Capsule { a: pa, b: pb, r });
-        out.push(BodyCapsule { a, a_off: place(a, pa), b, b_off: place(b, pb), r });
+        caps.push(Capsule { a: pa, b: pb, r, fit: 1.0 });
+        let bind_axis = skel.bind_world[0].inverse().transform_vector3(pb - pa);
+        out.push(BodyCapsule { a, a_off: place(a, pa), b, b_off: place(b, pb), bind_axis, r });
     };
     for &(a, b, r) in BODY {
         let (Some(&ia), Some(&ib)) = (by.get(a), by.get(b)) else { continue };
@@ -982,8 +994,8 @@ fn simulate(
         let capsules = if collide {
             rig.capsules.iter().map(|c| {
                 let ends = transforms.get(rig.nodes[c.a]).ok().zip(transforms.get(rig.nodes[c.b]).ok());
-                ends.map_or(Capsule { a: Vec3::ZERO, b: Vec3::ZERO, r: 0.0 }, |(a, b)| {
-                    Capsule { a: a.1.transform_point(c.a_off), b: b.1.transform_point(c.b_off), r: c.r * scale }
+                ends.map_or(Capsule { a: Vec3::ZERO, b: Vec3::ZERO, r: 0.0, fit: 1.0 }, |(a, b)| {
+                    c.posed(root, a.1.transform_point(c.a_off), b.1.transform_point(c.b_off), scale)
                 })
             }).collect()
         } else {
