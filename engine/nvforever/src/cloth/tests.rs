@@ -11,7 +11,7 @@ pub(super) fn outfit() -> Outfit {
             seam_margin: 1.0, sample_weight: 0.75, min_samples: 6,
             sample_quantile: 0.3,
             min_radius: 1.0, lower_weight: 0.8, hem_fraction: 0.2,
-            hem_band: 2.0, strip_enabled: true, shared_hem: true,
+            hem_band: 2.0, strip_enabled: true, shared_hem: true, inherit_support: true,
         },
         drape: Drape {
             sectors: 8, seg: 4.0, blend: 4.0,
@@ -40,10 +40,33 @@ pub(super) fn sheet_profile() -> Sheet {
 }
 
 #[test]
+fn wind_only_layers_override_and_restore_the_previous_field() {
+    let layer = |medium| Arc::new(Registrations {
+        paths: default(),
+        wind: Some(WindField {
+            acceleration: 10.0, min_breeze: 0.0, gust_base: 1.0, gust_amplitude: 0.0,
+            gust_frequency: 0.0, mod_frequency: 0.0, mod_phase: 0.0,
+            subtle: 0.1, medium, high: 0.9,
+        }),
+    });
+    let mut profiles = Profiles::default();
+    let first = layer(0.4);
+    profiles.resolve(vec![first.clone(), layer(0.8), Arc::default()], |_| false);
+    assert_eq!(strength_gain(profiles.wind, 1), 0.8);
+    profiles.resolve(vec![first], |_| false);
+    assert_eq!(strength_gain(profiles.wind, 1), 0.4);
+    profiles.resolve(vec![], |_| false);
+    assert!(profiles.wind.is_none());
+}
+
+#[test]
 fn registration_layers_restore_prior_paths_and_respect_source() {
     let mut profiles = Profiles::default();
     let path = r"meshes\sheet.nif";
-    let layer = |entry| Arc::new(Registrations::from([(path.to_owned(), entry)]));
+    let layer = |entry| Arc::new(Registrations {
+        paths: [(path.to_owned(), entry)].into(),
+        wind: None,
+    });
     let first = layer(Registration::Placed {
         base_only: true, kind: Support::Flag, panel: sheet_profile(),
     });

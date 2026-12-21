@@ -1068,6 +1068,18 @@ type ActiveRagdollSpec = {
 }
 
 -- Gameplay init, API 0.4 with anim.rig.
+export type ClothWindField = {
+    acceleration: number,
+    min_breeze: number,
+    gust_base: number,
+    gust_amplitude: number,
+    gust_frequency: number,
+    mod_frequency: number,
+    mod_phase: number,
+    subtle: number,
+    medium: number,
+    high: number,
+}
 export type ClothRegion = {
     leg_margin: number,
     near_leg_looseness: number,
@@ -1088,6 +1100,7 @@ export type ClothRegion = {
     hem_band: number,
     strip_enabled: boolean,
     shared_hem: boolean,
+    inherit_support: boolean?,
 }
 export type ClothDrape = {
     sectors: number,
@@ -1140,6 +1153,7 @@ export type ClothSheet = {
     tie_stiffness: number,
 }
 declare cloth: {
+    set_wind: (field: ClothWindField) -> (boolean?, HostError?),
     register_outfit: (path: string, base_only: boolean, rules: ClothRegion, links: ClothDrape) -> (boolean?, HostError?),
     register_placed: (path: string, base_only: boolean, kind: "tent" | "banner" | "flag", panel: ClothSheet) -> (boolean?, HostError?),
     disable: (path: string) -> (boolean?, HostError?),

@@ -144,6 +144,23 @@ the weight changes smoothly. `near_leg_looseness` scales movement in
 the clearance band. `strip_enabled` permits separate skirt strips and
 `shared_hem` lets supported regions share a free hem on the same shape.
 
+With `inherit_support` enabled, a split skirt region can inherit support
+through connected triangles, including held vertices, or under a supported
+waist edge in the same pelvis-centered drape sector. The shape still needs
+a directly supported region with a free hem. Size, depth, leg clearance,
+skin weights and hem rules still apply. Inherited regions blend from
+`waist_pin` to `hem_pin` over their full drop. Held vertices keep their
+original skin. The example enables this for ARMO `0x00020429` and the
+other registered outfits.
+
+`cloth.set_wind{...}` sets one outdoor field for outfits, placed sheets
+and secondary chains. The last mod to set it wins, even if it registers
+no meshes. Reloading or removing that layer reveals the preceding field.
+With no field, weather contributes zero acceleration. Chains still respond
+to motion. The example supplies all fields, including `acceleration` in
+game units per second squared, `min_breeze` as a normalized speed floor,
+and `subtle`, `medium`, `high` as strength fractions in [0, 1].
+
 Install the example folder under `codemods/`, enable it and grant
 `anim.rig`. Run with `--cloth-physics --codemod-dev` and leave
 `[CodeMods] File_Reload` enabled. Saving the Luau script replaces the
@@ -304,15 +321,14 @@ the rest direction toward the first child's solved direction.
 `tree::wind_vector(&SkyState)`. It returns horizontal Bevy direction
 and normalized strength, with weather fades, effective direction and
 indoor calm. The weather speed is read in
-[fnv-world sky.rs](../../crates/fnv-world/src/sky.rs). The prior
-the #5273 `mod.rs` already calls this helper and multiplies the sample
-by a slow bounded gust and an INI-controlled gain.
-
-[hypothesis] Keep the helper and slow gust. Replace the INI gain with
-a native, bounded wind calibration times Cloth Strength. Retain
-generator-side per-bone wind response with its mass floor and verify
-the result at maximum weather strength. Missing or invalid wind is
-calm, and an interior draw gets no outdoor wind. Keep the native
+[fnv-world sky.rs](../../crates/fnv-world/src/sky.rs). Missing or invalid
+wind and interiors stay calm. Outdoors the shared multiplier at elapsed
+time `t` in seconds is
+`gust_base + gust_amplitude * sin(t * gust_frequency) * sin(t * mod_frequency + mod_phase)`.
+Both frequencies use radians per second and phase uses radians.
+The solver scales weather speed by this multiplier and the field's
+acceleration. Outfits and sheets apply the selected strength to wind,
+while chains apply it once to final rotation offsets. Keep the native
 gravity and damping path. Static pins enter through existing driven
 and kinematic bones. Placed rigs use empty body capsules and only use
 a ground plane when a reliable local support height is available.

@@ -1678,9 +1678,39 @@ mod tests {
         assert!(data.disable(path.clone()).is_err());
         data.init = true;
         data.disable(path.clone()).unwrap();
-        assert!(data.cloth.contains_key(r"meshes\test.nif"));
+        assert!(data.cloth.paths.contains_key(r"meshes\test.nif"));
         data.permissions.clear();
         assert!(data.disable(path).is_err());
+    }
+
+    #[test]
+    fn invalid_wind_does_not_replace_the_current_field() {
+        use cloth::api::{Host as _, WindField};
+        let mut data = chain_data(crate::ApiVersion::V04);
+        let field = WindField {
+            acceleration: 20.0,
+            min_breeze: 0.1,
+            gust_base: 1.0,
+            gust_amplitude: 0.2,
+            gust_frequency: 2.0,
+            mod_frequency: 0.5,
+            mod_phase: -1.0,
+            subtle: 0.3,
+            medium: 0.6,
+            high: 1.0,
+        };
+        data.set_wind(field).unwrap();
+        let previous = data.cloth.clone();
+        for invalid in [
+            WindField { min_breeze: 1.1, ..field },
+            WindField { high: -0.1, ..field },
+            WindField { gust_frequency: f32::NAN, ..field },
+        ] {
+            assert!(data.set_wind(invalid).is_err());
+        }
+        data.init = false;
+        assert!(data.set_wind(field).is_err());
+        assert!(std::sync::Arc::ptr_eq(&previous, &data.cloth));
     }
 
     fn chain_data(api: crate::ApiVersion) -> Data {

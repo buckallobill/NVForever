@@ -18,16 +18,16 @@ use bevy::transform::TransformSystems;
 use nvf_assets::actor::{ClothCandidate, PreparedSkeleton};
 use nvf_assets::model::{base_mesh, PlacedCloth, PlacedClothCandidate};
 use nvf_assets::{data::ClothPaths, GameData};
-use nvf_play::codemods::host_api::cloth::{api::{Drape, Region, Sheet, Support}, Registration, Registrations};
+use nvf_play::codemods::host_api::cloth::{
+    api::{Drape, Region, Sheet, Support, WindField},
+    Registration, Registrations,
+};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use solver::{Bone, Capsule, Env, Link, LinkKind, Rig, State};
 
 const GRAVITY: f32 = 9.81 * 70.0;
-const WIND_ACCEL: f32 = 90.0;
-/// Even a calm weather moves cloth a little: the wind strength never drops below this.
-const BREEZE: f32 = 0.25;
 const MIN_MASS: f32 = 0.01;
 const MIN_WIND_MASS: f32 = 0.05;
 const TELEPORT: f32 = 150.0;
@@ -43,7 +43,6 @@ const MAX_CACHED_BINDINGS: usize = 128;
 const MAX_LOGGED: usize = 128;
 
 pub(crate) const STRENGTHS: [&str; 3] = ["Subtle", "Medium", "High"];
-const WIND_GAINS: [f32; 3] = [0.5, 0.75, 1.0];
 
 #[derive(Resource)]
 pub(crate) struct ClothSettings {
@@ -79,7 +78,8 @@ impl Plugin for ClothPlugin {
 }
 
 #[derive(Resource, Default)]
-struct Profiles {
+pub(crate) struct Profiles {
+    wind: Option<WindField>,
     layers: Vec<Arc<Registrations>>,
     outfits: HashMap<String, Outfit>,
     sheets: HashMap<String, Sheet>,
@@ -93,11 +93,12 @@ struct Outfit {
 impl Profiles {
     fn resolve(&mut self, layers: Vec<Arc<Registrations>>, base: impl Fn(&str) -> bool) -> ClothPaths {
         self.layers = layers;
+        self.wind = self.layers.iter().rev().find_map(|layer| layer.wind);
         self.outfits.clear();
         self.sheets.clear();
         let mut paths = ClothPaths::default();
         for layer in &self.layers {
-            for (path, registration) in layer.iter() {
+            for (path, registration) in &layer.paths {
                 self.outfits.remove(path);
                 self.sheets.remove(path);
                 paths.placed.remove(path);
@@ -214,7 +215,6 @@ struct ClothCache {
     logged: HashSet<(String, usize)>,
     placed_logged: HashSet<(AssetId<Mesh>, PlacedCloth)>,
     placed_notes: HashMap<&'static str, u32>,
-    time: f32,
 }
 
 impl ClothCache {
@@ -474,14 +474,15 @@ fn make_binding(
         ibps.push(Mat4::from(anchor_bind.inverse()) * to_root);
         slot
     });
-    let hip = anchor_bind.translation.z;
-    let panel = gen::classify(&points, &own, &indices, anchor as u16, hip, legs, tuning)?;
+    let pelvis_pos = Vec3::from(anchor_bind.translation);
+    let panel = gen::classify(&points, &own, &indices, anchor as u16, pelvis_pos, legs, tuning)?;
     let generated = gen::generate(gen::Shape {
         points: &points,
         own: &own,
         own_joints: nodes.len(),
         looseness: &panel.looseness,
-        center: Vec2::new(anchor_bind.translation.x, anchor_bind.translation.y),
+        blend_depth: &panel.blend_depth,
+        center: pelvis_pos.truncate(),
         top: panel.top,
         anchor: anchor_bind,
     }, tuning.drape).ok_or("no loose sector long enough for a chain")?;
@@ -627,7 +628,6 @@ fn restore_disabled(mut commands: Commands, rigs: ActiveDraws<'_, '_>, mut cache
     }
     cache.meshes.clear();
     cache.placed.clear();
-    cache.time = 0.0;
 }
 
 type ClothCamera<'w, 's> = Query<'w, 's, (&'static Camera, &'static GlobalTransform, Option<&'static Frustum>), crate::fly::WorldCamera>;
@@ -879,14 +879,21 @@ type JointTransforms<'w, 's> = Query<'w, 's, (
     &'static mut Transform, &'static mut GlobalTransform,
 ), (Without<ClothRig>, Without<Camera3d>)>;
 
-fn wind(sky: Option<&crate::sky::SkyState>, time: f32, strength: usize) -> Vec3 {
+fn strength_gain(field: Option<WindField>, strength: usize) -> f32 {
+    // Without a field, chains still respond to anchor motion.
+    field.map_or(1.0, |f| [f.subtle, f.medium, f.high][strength])
+}
+
+fn wind(sky: Option<&crate::sky::SkyState>, time: f32, field: Option<WindField>) -> Vec3 {
+    let Some(f) = field else { return Vec3::ZERO };
     let Some(sky) = sky.filter(|s| s.interior.is_none()) else { return Vec3::ZERO };
     let w = crate::tree::wind_vector(sky);
     if !w.is_finite() {
         return Vec3::ZERO;
     }
-    let gust = 0.65 + 0.35 * (time * 1.3).sin() * (time * 0.37 + 1.0).sin();
-    w.truncate().normalize_or_zero() * w.w.clamp(BREEZE, 1.0) * (gust * WIND_ACCEL * WIND_GAINS[strength])
+    let gust = f.gust_base + f.gust_amplitude * (time * f.gust_frequency).sin()
+        * (time * f.mod_frequency + f.mod_phase).sin();
+    w.truncate().normalize_or_zero() * w.w.clamp(f.min_breeze, 1.0) * (gust * f.acceleration)
 }
 
 fn heading(root: Affine3A) -> Vec3 {
@@ -905,7 +912,7 @@ fn simulate(
     time: Res<Time>,
     settings: Res<ClothSettings>,
     (photo, paused, play): HoldState<'_>,
-    mut cache: ResMut<ClothCache>,
+    profiles: Res<Profiles>,
     sky: Option<Res<crate::sky::SkyState>>,
     cameras: ClothCamera<'_, '_>,
     mut rigs: Query<&mut ClothRig>,
@@ -923,9 +930,9 @@ fn simulate(
         return;
     }
     let dt = time.delta_secs();
-    cache.time += dt;
+    let wind = wind(sky.as_deref(), time.elapsed_secs(), profiles.wind)
+        * strength_gain(profiles.wind, settings.strength);
     let eye = cameras.iter().find(|(c, _, _)| c.is_active).map_or(Vec3::ZERO, |(_, g, _)| g.translation());
-    let wind = wind(sky.as_deref(), cache.time, settings.strength);
     let mut by_root = Vec::new();
     for rig in &rigs {
         if rig.placed.is_some() {

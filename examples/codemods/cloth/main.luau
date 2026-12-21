@@ -45,6 +45,7 @@ local region = {
     hem_band = 2,
     strip_enabled = true,
     shared_hem = true,
+    inherit_support = true,
 }
 
 local drape = {
@@ -100,6 +101,18 @@ local sheet = {
 }
 
 function on_init()
+    assert(cloth.set_wind{
+        acceleration = 90,
+        min_breeze = 0.25,
+        gust_base = 0.65,
+        gust_amplitude = 0.35,
+        gust_frequency = 1.3,
+        mod_frequency = 0.37,
+        mod_phase = 1,
+        subtle = 0.5,
+        medium = 0.75,
+        high = 1,
+    })
     for _, path in ipairs(outfits) do
         assert(cloth.register_outfit(path, true, region, drape))
     end

@@ -50,6 +50,8 @@ pub struct Shape<'a> {
     /// Per vertex how free it may be (0 held by its own weights, 1 free; multiplied with
     /// the fade below `top`).
     pub looseness: &'a [f32],
+    /// Per-vertex pin transition distance, or empty for the uniform drape blend.
+    pub blend_depth: &'a [f32],
     /// The vertical axis (x, y).
     pub center: Vec2,
     /// The height (z) the chains hang from.
@@ -58,18 +60,19 @@ pub struct Shape<'a> {
     pub anchor: Affine3A,
 }
 
+fn sector(v: Vec3, center: Vec2, sectors: usize) -> f32 {
+    let tau = std::f32::consts::TAU;
+    (v.y - center.y).atan2(v.x - center.x).rem_euclid(tau) / tau * sectors as f32
+}
+
 /// Rig `shape`; `None` when no sector reaches `min_len` below its top.
 pub fn generate(shape: Shape, p: Drape) -> Option<Generated> {
-    let Shape { points, own, own_joints, looseness, center, top, anchor } = shape;
+    let Shape { points, own, own_joints, looseness, blend_depth, center, top, anchor } = shape;
     let s = p.sectors as usize;
-    let tau = std::f32::consts::TAU;
-    let sector_of = |v: Vec3| {
-        let a = (v.y - center.y).atan2(v.x - center.x).rem_euclid(tau);
-        a / tau * s as f32
-    };
-    let loose: Vec<f32> = points.iter().zip(looseness).map(|(v, l)| {
+    let sector_of = |v| sector(v, center, s);
+    let loose: Vec<f32> = points.iter().zip(looseness).enumerate().map(|(i, (v, l))| {
         if v.z >= top { return 0.0; }
-        let fade = smooth((top - v.z) / p.blend);
+        let fade = smooth((top - v.z) / blend_depth.get(i).copied().unwrap_or(p.blend));
         let free = (1.0 - p.waist_pin) * (1.0 - fade) + (1.0 - p.hem_pin) * fade;
         free * l.clamp(0.0, 1.0)
     }).collect();
@@ -244,6 +247,7 @@ fn skirt_strip(points: impl Iterator<Item = Vec3> + Clone, hip: f32, min_len: f3
 
 pub(super) struct Panel {
     pub looseness: Vec<f32>,
+    pub blend_depth: Vec<f32>,
     pub top: f32,
 }
 
@@ -254,16 +258,18 @@ pub(super) fn classify(
     weights: &[Vec<(u16, f32)>],
     indices: &[usize],
     pelvis: u16,
-    hip: f32,
+    pelvis_pos: Vec3,
     legs: Option<[LegSegment; 4]>,
     tuning: &Outfit,
 ) -> Result<Panel, &'static str> {
     use std::collections::{HashMap, HashSet};
 
+    let hip = pelvis_pos.z;
+
     let legs = legs.filter(|legs| legs.iter().all(|l| {
         l.start.is_finite() && l.end.is_finite() && l.start.distance_squared(l.end) > 1.0
     })).ok_or("missing or invalid leg bones")?;
-    if !hip.is_finite() || points.len() != weights.len() || indices.is_empty() || !indices.len().is_multiple_of(3)
+    if !pelvis_pos.is_finite() || points.len() != weights.len() || indices.is_empty() || !indices.len().is_multiple_of(3)
         || indices.iter().any(|&i| i >= points.len()) || points.iter().any(|p| !p.is_finite())
     {
         return Err("invalid panel topology");
@@ -398,17 +404,67 @@ pub(super) fn classify(
     // pieces holding the free hem would pass on their own. Once the shape has a hem, the
     // rest that hang from above and reach as deep take part too.
     let has_hem = found.iter().any(|(panel, depth, supported, hem)| panel.len() >= rules.min_panel as usize && *depth >= tuning.drape.min_len && *supported && *hem);
+    let mut blend_depth = vec![tuning.drape.blend; points.len()];
+    let mut pending = Vec::new();
     let mut kept = [0usize; 4];
     for (panel, depth, supported, hem) in found {
-        let big = panel.len() >= rules.min_panel as usize;
-        let deep = depth >= tuning.drape.min_len;
-        kept[0] += usize::from(!big);
-        kept[1] += usize::from(big && !deep);
-        kept[2] += usize::from(big && deep && !supported);
-        if big && deep && supported && (hem || rules.shared_hem && has_hem) {
-            kept[3] += 1;
-            for i in panel {
-                accepted[i] = true;
+        if panel.len() < rules.min_panel as usize {
+            kept[0] += 1;
+        } else if depth < tuning.drape.min_len {
+            kept[1] += 1;
+        } else if hem || rules.shared_hem && has_hem {
+            if supported {
+                kept[3] += 1;
+                for i in panel {
+                    accepted[i] = true;
+                }
+            } else {
+                pending.push((panel, depth));
+            }
+        } else if !supported {
+            kept[2] += 1;
+        }
+    }
+    kept[2] += pending.len();
+    if rules.inherit_support && has_hem && !pending.is_empty() {
+        let sectors = tuning.drape.sectors as usize;
+        let bin = |i: usize| (sector(points[i], pelvis_pos.truncate(), sectors) as usize).min(sectors - 1);
+        let mut waist_bins = vec![false; sectors];
+        let mut stack = Vec::new();
+        for (i, &seed) in accepted.iter().enumerate() {
+            if !seed {
+                continue;
+            }
+            stack.push(i);
+            for &j in &adjacent[i] {
+                if points[j].z >= top && weight_on(&weights[j], lower) >= rules.lower_weight {
+                    waist_bins[bin(j)] = true;
+                    waist_bins[bin(i)] = true;
+                }
+            }
+        }
+        // A detached piece under a supported waist can itself carry support
+        // across a held seam. Seed these before traversing the welded mesh.
+        for (panel, _) in &pending {
+            if panel.iter().any(|&i| waist_bins[bin(i)]) {
+                stack.push(panel[0]);
+            }
+        }
+        // Connectivity passes through held vertices without changing their skin.
+        let mut joined = vec![false; points.len()];
+        while let Some(i) = stack.pop() {
+            if !std::mem::replace(&mut joined[i], true) {
+                stack.extend(adjacent[i].iter().copied());
+            }
+        }
+        for (panel, depth) in pending {
+            if joined[panel[0]] {
+                kept[2] -= 1;
+                kept[3] += 1;
+                for i in panel {
+                    accepted[i] = true;
+                    blend_depth[i] = depth;
+                }
             }
         }
     }
@@ -455,6 +511,7 @@ pub(super) fn classify(
         );
     }
     Ok(Panel {
+        blend_depth: welded.iter().map(|&i| blend_depth[i]).collect(),
         looseness: welded.iter().zip(used).map(|(&i, used)| if used && accepted[i] { if clear[i] { 1.0 } else { rules.near_leg_looseness } } else { 0.0 }).collect(),
         top,
     })
@@ -684,7 +741,7 @@ mod tests {
     use crate::cloth::tests::outfit as defaults;
 
     fn shape<'a>(points: &'a [Vec3], own: &'a [Vec<(u16, f32)>], own_joints: usize, looseness: &'a [f32]) -> Shape<'a> {
-        Shape { points, own, own_joints, looseness, center: Vec2::ZERO, top: 5.0, anchor: Affine3A::IDENTITY }
+        Shape { points, own, own_joints, looseness, blend_depth: &[], center: Vec2::ZERO, top: 5.0, anchor: Affine3A::IDENTITY }
     }
 
     /// A cylindrical drape: 16 vertices around, every unit from z 10 down to z -10.
@@ -810,7 +867,7 @@ mod tests {
         }
 
         fn classify(&self, legs: Option<[LegSegment; 4]>) -> Result<Vec<f32>, &'static str> {
-            classify(&self.points, &self.weights, &self.indices, 0, 40.0, legs, &defaults()).map(|panel| panel.looseness)
+            classify(&self.points, &self.weights, &self.indices, 0, Vec3::Z * 40.0, legs, &defaults()).map(|panel| panel.looseness)
         }
     }
 
@@ -820,12 +877,15 @@ mod tests {
         mesh.add_panel(0.8);
         use crate::cloth::{Profiles, Registration};
         let path = r"meshes\test.nif";
-        let layer = |t: Outfit| std::sync::Arc::<crate::cloth::Registrations>::new([(path.to_owned(), Registration::Outfit {
-            base_only: false, rules: t.rules, links: t.drape,
-        })].into());
+        let layer = |t: Outfit| std::sync::Arc::new(crate::cloth::Registrations {
+            paths: [(path.to_owned(), Registration::Outfit {
+                base_only: false, rules: t.rules, links: t.drape,
+            })].into(),
+            wind: None,
+        });
         let mut profiles = Profiles::default();
         let accepted = |profiles: &Profiles| profiles.outfits.get(path).is_some_and(|tuning| {
-            classify(&mesh.points, &mesh.weights, &mesh.indices, 0, 40.0, Some(legs()), tuning).is_ok()
+            classify(&mesh.points, &mesh.weights, &mesh.indices, 0, Vec3::Z * 40.0, Some(legs()), tuning).is_ok()
         });
         assert!(!accepted(&profiles));
         let first = layer(defaults());
@@ -847,6 +907,55 @@ mod tests {
     }
 
     #[test]
+    fn split_skirt_inherits_support_without_moving_fitted_tubes() {
+        let mut mesh = Fixture::fitted_legs();
+        let fitted = mesh.points.len();
+        mesh.add_panel(0.0);
+        let split = mesh.points.len();
+        // Detached below the waist in the same sector, then across the body
+        // through a held seam. The last piece has neither kind of support.
+        for (x, y) in [(2.0, 11.0), (-5.0, -10.0), (2.0, -11.0)] {
+            mesh.grid(6, 4, false, |row, col| {
+                Vec3::new(x + col as f32, y, 35.0 - row as f32 * 3.0)
+            }, &[(0, 1.0)]);
+        }
+        let joined = split + 24;
+        let isolated = joined + 24;
+        let seam = mesh.points.len();
+        mesh.points.extend([Vec3::new(-1.0, 7.0, 36.0), Vec3::new(-2.0, 6.0, 36.0)]);
+        mesh.weights.extend([vec![(5, 1.0)], vec![(5, 1.0)]]);
+        mesh.indices.extend([split, seam, seam + 1, seam, joined, seam + 1]);
+
+        let classify_coat = |tuning: &Outfit| {
+            classify(&mesh.points, &mesh.weights, &mesh.indices, 0, Vec3::Z * 40.0, Some(legs()), tuning).unwrap()
+        };
+        let mut tuning = defaults();
+        tuning.rules.inherit_support = false;
+        assert!(classify_coat(&tuning).looseness[split..].iter().all(|&l| l == 0.0));
+        tuning.rules.inherit_support = true;
+        let panel = classify_coat(&tuning);
+        let rig = generate(Shape {
+            points: &mesh.points,
+            own: &mesh.weights,
+            own_joints: 6,
+            looseness: &panel.looseness,
+            blend_depth: &panel.blend_depth,
+            center: Vec2::ZERO,
+            top: panel.top,
+            anchor: Affine3A::IDENTITY,
+        }, tuning.drape).unwrap();
+        let free = |i: usize| rig.weights[i].iter()
+            .filter(|&&(joint, _)| joint >= 6).map(|&(_, w)| w).sum::<f32>();
+        assert!((0..fitted + 4).all(|i| free(i) == 0.0));
+        assert!((fitted + 4..isolated).all(|i| free(i) > 0.0));
+        assert!((isolated..mesh.points.len()).all(|i| free(i) == 0.0));
+        for first in [split, joined] {
+            assert!(free(first) < free(first + 12) && free(first + 12) < free(first + 20));
+            assert!((free(first + 20) - 1.0).abs() < 1e-5);
+        }
+    }
+
+    #[test]
     fn flared_panel_hangs_from_the_pelvis_and_preserves_fitted_weights() {
         let mut mesh = Fixture::fitted_legs();
         let fitted = mesh.points.len();
@@ -860,6 +969,7 @@ mod tests {
             own: &mesh.weights,
             own_joints: 5,
             looseness: &loose,
+            blend_depth: &[],
             center: Vec2::ZERO,
             top: 40.0 - defaults().rules.hip_margin,
             anchor,
@@ -883,7 +993,7 @@ mod tests {
         for p in &mut mesh.points {
             p.z -= 8.0;
         }
-        let panel = classify(&mesh.points, &mesh.weights, &mesh.indices, 0, 40.0, Some(legs()), &defaults()).unwrap();
+        let panel = classify(&mesh.points, &mesh.weights, &mesh.indices, 0, Vec3::Z * 40.0, Some(legs()), &defaults()).unwrap();
         assert_eq!(panel.top, 31.0);
         assert_eq!(&panel.looseness[..4], &[0.0; 4]);
     }

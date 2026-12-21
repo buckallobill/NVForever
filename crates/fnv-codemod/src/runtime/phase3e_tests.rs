@@ -416,17 +416,21 @@ fn cloth_example_replaces_its_registrations_on_reload() {
     let (mut host, _, fixture) = run_pkg(tmp.path(), package(source));
     let mut game = fixture.game();
     let layer = host.cloth_layers().next().unwrap().clone();
-    assert_eq!(layer.len(), 21);
+    assert_eq!(layer.paths.len(), 21);
+    assert_eq!(layer.wind.unwrap().acceleration, 90.0);
     // ARMO 0x00020429.
     let path = r"meshes\armor\lucassimms\m\outfitm.nif";
-    let cloth::Registration::Outfit { rules, links, .. } = &layer[path] else { panic!() };
+    let cloth::Registration::Outfit { rules, links, .. } = &layer.paths[path] else { panic!() };
+    assert!(rules.inherit_support);
     assert_eq!((rules.leg_margin, rules.near_leg_looseness), (2.5, 0.5));
     assert_eq!((rules.min_panel, links.sectors), (8, 12));
 
-    let edited = source.replace("min_panel = 8,", "min_panel = 42,");
+    let edited = source.replace("min_panel = 8,", "min_panel = 42,")
+        .replace("acceleration = 90,", "acceleration = 12,");
     host.reload_in_game(&package(&edited), &mut game).unwrap();
     let current = host.cloth_layers().next().unwrap();
-    let cloth::Registration::Outfit { rules, .. } = &current[path] else { panic!() };
+    assert_eq!(current.wind.unwrap().acceleration, 12.0);
+    let cloth::Registration::Outfit { rules, .. } = &current.paths[path] else { panic!() };
     assert_eq!(rules.min_panel, 42);
     host.reload_in_game(&package("function on_init() end"), &mut game).unwrap();
     assert!(host.cloth_layers().next().is_none());

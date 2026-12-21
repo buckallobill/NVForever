@@ -5,6 +5,20 @@ package nvforever:api@0.4.0;
 interface cloth {
     use nvforever:api/types@0.1.0.{error};
     enum support { tent, banner, flag }
+    /// Angular frequencies in radians/sec, phase in radians. Strength gains are fractions.
+    record wind-field {
+        acceleration: f32,
+        min-breeze: f32,
+        gust-base: f32,
+        gust-amplitude: f32,
+        gust-frequency: f32,
+        mod-frequency: f32,
+        mod-phase: f32,
+        subtle: f32,
+        medium: f32,
+        high: f32,
+    }
+    set-wind: func(field: wind-field) -> result<_, error>;
     record region {
         leg-margin: f32,
         near-leg-looseness: f32,
@@ -25,6 +39,7 @@ interface cloth {
         hem-band: f32,
         strip-enabled: bool,
         shared-hem: bool,
+        inherit-support: bool,
     }
     record drape {
         sectors: u32,

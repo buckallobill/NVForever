@@ -1,5 +1,5 @@
 //! Secondary rotations in a translating, world-aligned frame (metres).
-use super::{wind, Bone, ClothSettings, Env, Link, LinkKind, Rig, State, MAX_RIGS, WIND_GAINS};
+use super::{strength_gain, wind, Bone, ClothSettings, Env, Link, LinkKind, Profiles, Rig, State, MAX_RIGS};
 use crate::codemod_anim_ik::{AnimIkRuntime, LiveSkinnedRig};
 use bevy::{math::Affine3A, prelude::*};
 use nvf_play::codemod_p3e::fnv_codemod::phase3e::{ChainChange, ChainDrive, ChainSpec};
@@ -204,6 +204,7 @@ impl Motion {
 
 pub(crate) fn simulate(
     settings: Option<Res<ClothSettings>>,
+    profiles: Option<Res<Profiles>>,
     sky: Option<Res<crate::sky::SkyState>>,
     time: Res<Time>,
     (photo, paused, play): super::HoldState<'_>,
@@ -219,11 +220,12 @@ pub(crate) fn simulate(
         paused.is_some_and(|p| p.0),
         play.map(|s| *s.get()),
     ) || time.delta_secs() <= 0.;
+    let field = profiles.and_then(|p| p.wind);
     let frame = Frame {
         dt: time.delta_secs(),
         time: time.elapsed_secs(),
-        air: wind(sky.as_deref(), time.elapsed_secs(), WIND_GAINS.len() - 1) / UNITS,
-        gain: WIND_GAINS[settings.strength],
+        air: wind(sky.as_deref(), time.elapsed_secs(), field) / UNITS,
+        gain: strength_gain(field, settings.strength),
     };
     for (rank, rig) in runtime
         .rigs

@@ -27,14 +27,23 @@ pub enum Registration {
     Disabled,
 }
 
-pub type Registrations = BTreeMap<String, Registration>;
+#[derive(Clone, Default)]
+pub struct Registrations {
+    pub paths: BTreeMap<String, Registration>,
+    pub wind: Option<api::WindField>,
+}
 
 impl Data {
-    fn register_cloth(&mut self, path: String, value: Registration) -> Result<(), types::Error> {
+    fn cloth_init(&self) -> Result<(), types::Error> {
         self.v04_claim_stage("cloth", "anim.rig")?;
         if !self.init {
             return Err(wrong_stage("register cloth during gameplay init"));
         }
+        Ok(())
+    }
+
+    fn register_cloth(&mut self, path: String, value: Registration) -> Result<(), types::Error> {
+        self.cloth_init()?;
         let path = path.replace('/', "\\").to_ascii_lowercase();
         if path.len() > 512
             || !path.starts_with("meshes\\")
@@ -46,10 +55,10 @@ impl Data {
                 "expected a relative meshes path ending in .nif",
             ));
         }
-        if self.cloth.len() >= 1024 && !self.cloth.contains_key(&path) {
+        if self.cloth.paths.len() >= 1024 && !self.cloth.paths.contains_key(&path) {
             return Err(invalid_arg("cloth path limit exceeded"));
         }
-        Arc::make_mut(&mut self.cloth).insert(path, value);
+        Arc::make_mut(&mut self.cloth).paths.insert(path, value);
         Ok(())
     }
 }
@@ -59,6 +68,25 @@ fn valid(values: &[f32]) -> bool {
 }
 
 impl api::Host for Data {
+    fn set_wind(&mut self, field: api::WindField) -> Result<(), types::Error> {
+        self.cloth_init()?;
+        if !valid(&[
+            field.acceleration,
+            field.gust_base,
+            field.gust_amplitude,
+            field.gust_frequency,
+            field.mod_frequency,
+        ]) || !field.mod_phase.is_finite()
+            || [field.min_breeze, field.subtle, field.medium, field.high]
+                .iter()
+                .any(|x| !(0.0..=1.0).contains(x))
+        {
+            return Err(invalid_arg("invalid cloth wind field"));
+        }
+        Arc::make_mut(&mut self.cloth).wind = Some(field);
+        Ok(())
+    }
+
     fn register_outfit(
         &mut self,
         path: String,

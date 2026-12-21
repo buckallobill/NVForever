@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-use crate::api_v03::{checked_f32, checked_u32, multi_err, multi_ok_unit};
+use crate::api_v03::{checked_f32, checked_u32, multi_err, multi_ok_unit, opt_checked_bool};
 use mlua::{Error, Lua, Result, Table, Value};
 use nvforever_codemod::v04::cloth::{self, Drape, Region, Sheet, Support};
 
@@ -26,6 +26,7 @@ fn region(t: Table) -> Result<Region> {
         hem_band: number("hem_band")?,
         strip_enabled: t.get("strip_enabled")?,
         shared_hem: t.get("shared_hem")?,
+        inherit_support: opt_checked_bool(&t, "inherit_support", false)?,
     })
 }
 
@@ -91,6 +92,28 @@ fn sheet(t: Table) -> Result<Sheet> {
 
 pub fn install(lua: &Lua) -> Result<()> {
     let api = lua.create_table()?;
+    api.set(
+        "set_wind",
+        lua.create_function(|lua, t: Table| {
+            let number = |key: &str| checked_f32(&t.get::<Value>(key)?, key);
+            let field = cloth::WindField {
+                acceleration: number("acceleration")?,
+                min_breeze: number("min_breeze")?,
+                gust_base: number("gust_base")?,
+                gust_amplitude: number("gust_amplitude")?,
+                gust_frequency: number("gust_frequency")?,
+                mod_frequency: number("mod_frequency")?,
+                mod_phase: number("mod_phase")?,
+                subtle: number("subtle")?,
+                medium: number("medium")?,
+                high: number("high")?,
+            };
+            match cloth::set_wind(field) {
+                Ok(()) => multi_ok_unit(),
+                Err(e) => multi_err(lua, e),
+            }
+        })?,
+    )?;
     api.set(
         "register_outfit",
         lua.create_function(

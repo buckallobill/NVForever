@@ -226,7 +226,7 @@ impl Motion {
 mod tests {
     use super::*;
     use crate::cloth::tests::sheet_profile;
-    use crate::cloth::{wind, ClothPlugin, Env, WIND_ACCEL};
+    use crate::cloth::{wind, ClothPlugin, Env, WindField};
     use bevy::asset::RenderAssetUsages;
     use bevy::mesh::Indices;
     use nvf_assets::model::PreparedModel;
@@ -303,7 +303,7 @@ mod tests {
         let joints = rig.entities.clone();
         let motion = rig.placed.as_ref().unwrap();
         let max_wind = Env {
-            gravity: Vec3::ZERO, wind: Vec3::Y * WIND_ACCEL, capsules: &[], bone_r: &[], ground: None,
+            gravity: Vec3::ZERO, wind: Vec3::Y * 80.0, capsules: &[], bone_r: &[], ground: None,
             scale: 1.0, iterations: 4, min_fps: 100.0, max_substeps: 4,
         };
         let mut moved = false;
@@ -364,8 +364,16 @@ mod tests {
     fn inside_weather_is_calm_even_at_maximum_strength() {
         let mut sky = crate::sky::SkyState::default();
         sky.weather.wind_speed = u8::MAX;
-        assert!(wind(Some(&sky), 1.0, 2).length() > 0.0);
+        let field = Some(WindField {
+            acceleration: 20.0, min_breeze: 0.2, gust_base: 1.0, gust_amplitude: 0.5,
+            gust_frequency: std::f32::consts::FRAC_PI_2, mod_frequency: 0.0,
+            mod_phase: std::f32::consts::FRAC_PI_2, subtle: 0.2, medium: 0.6, high: 1.0,
+        });
+        assert_eq!(wind(Some(&sky), 1.0, None), Vec3::ZERO);
+        assert!((wind(Some(&sky), 1.0, field).length() - 30.0).abs() < 1e-4);
+        sky.weather.wind_speed = 0;
+        assert!((wind(Some(&sky), 0.0, field).length() - 4.0).abs() < 1e-4);
         sky.interior = Some(fnv_world::lighting::CellLighting::default());
-        assert_eq!(wind(Some(&sky), 1.0, 2), Vec3::ZERO);
+        assert_eq!(wind(Some(&sky), 1.0, field), Vec3::ZERO);
     }
 }

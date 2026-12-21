@@ -257,7 +257,7 @@ fn checked_bool(v: &Value, field: &str) -> Result<bool> {
     }
 }
 
-fn opt_checked_bool(t: &Table, key: &str, default: bool) -> Result<bool> {
+pub(crate) fn opt_checked_bool(t: &Table, key: &str, default: bool) -> Result<bool> {
     match t.get::<Value>(key)? {
         Value::Nil => Ok(default),
         v => checked_bool(&v, key),

@@ -2684,7 +2684,7 @@ impl Host {
     pub fn cloth_layers(&self) -> impl Iterator<Item = &Arc<cloth::Registrations>> {
         self.mods.iter().filter_map(|module| {
             let layer = &module.gameplay.as_ref()?.store.data().cloth;
-            (!layer.is_empty()).then_some(layer)
+            (layer.wind.is_some() || !layer.paths.is_empty()).then_some(layer)
         })
     }
 
