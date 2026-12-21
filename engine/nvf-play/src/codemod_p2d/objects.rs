@@ -303,8 +303,13 @@ impl Phase2dState {
         for (&token, b) in &mut self.bindings {
             if self.doors.frozen(token) { continue; }
             let home = *b.object.space.get_or_insert(space);
-            let wanted =
-                (!self.coop_guest_mode || (matches!(b.spec,ObjectSpec::Rig(_)) && self.doors.local_rider(token)))
+            // The seat channel needs a local root before it can assign a guest passenger.
+            let guest_mount = match &b.spec {
+                ObjectSpec::Rig(_) => self.doors.local_rider(token),
+                ObjectSpec::Mesh(_) => self.doors.policy(token).0,
+                ObjectSpec::WorldRef { .. } => false,
+            };
+            let wanted = (!self.coop_guest_mode || guest_mount)
                 && !b.object.held && b.spec.resident(home, space, ready);
             let mut next = token;
             if b.loaded && (!wanted || b.replace) {

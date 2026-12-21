@@ -985,12 +985,12 @@ const PRESS_LINE: &str = "Press any key to continue";
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn finish(
     mut commands: Commands,
+    mut rides: crate::codemod_ride::DoorPlacement,
     mut loading: ResMut<Loading>,
     mut phys: Option<ResMut<PhysState>>,
     mounts: Option<Res<crate::codemod_p2d::Phase2dBridge>>,
     mut player: Option<ResMut<crate::player::Player>>,
     mut sim: Option<ResMut<crate::sim::SimState>>,
-    mut seat: Option<ResMut<crate::furniture::PlayerSeat>>,
     mut scripts: Option<ResMut<crate::script::ScriptState>>,
     real: Res<Time<Real>>,
     mut clock: ResMut<Time<Virtual>>,
@@ -1056,7 +1056,7 @@ fn finish(
             return;
         }
         if let (Some(m),Some(physics),Some(p),Some(s))=(mounts.as_deref(),phys.as_deref_mut(),player.as_deref_mut(),sim.as_deref_mut()) {
-            if let Some(back)=m.place_door(trip.travel,physics,p,s,scripts.as_deref_mut(),seat.as_deref_mut()) {
+            if let Some(back) = m.place_door(trip.travel, physics, p, s, scripts.as_deref_mut(), &mut rides) {
                 trip.travel=back;trip.ready=None;trip.sent=false;trip.frames=SHOW_FRAMES;trip.started=now;
                 return;
             }

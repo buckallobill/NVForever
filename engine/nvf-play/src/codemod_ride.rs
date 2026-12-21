@@ -17,6 +17,7 @@ use bevy::camera::primitives::Aabb;
 use bevy::math::Affine3A;
 use bevy::mesh::{Indices, PrimitiveTopology, VertexAttributeValues};
 use bevy::prelude::*;
+use fnv_codemod::owned_handles::HandleToken;
 use fnv_sim::FormId;
 use std::f32::consts::FRAC_PI_2;
 
@@ -1863,9 +1864,12 @@ fn step_parked(
     // Parked bikes the ground no longer holds up: (root, pos, yaw, tip side).
     let mut fallen: Vec<(Entity, Vec3, f32, f32)> = Vec::new();
     let RideToggle {
-        parked, chassis, ..
+        parked, chassis, local_pillion, ..
     } = &mut *ride;
     for (&root, suspension) in parked.iter_mut() {
+        if *local_pillion == Some(root) {
+            continue;
+        }
         let Ok((mut tf, vis)) = roots.get_mut(root) else {
             continue;
         };
@@ -4010,6 +4014,9 @@ fn knock_off(
         return;
     }
     let knocks = std::mem::take(&mut feedback.ride_knocks);
+    if rider.vehicles.as_deref().is_some_and(|b| b.ride_in_transit()) {
+        return;
+    }
     for knock in knocks {
         if ride.mounted.is_none() {
             break;
@@ -4168,6 +4175,9 @@ fn drive(
     bridge: Option<Res<crate::codemod_p2d::Phase2dBridge>>,
     world: DriveWorld,
 ) {
+    if bridge.as_deref().is_some_and(|b| b.ride_in_transit()) {
+        return;
+    }
     let DriveWorld {
         custom,
         mut phys,
@@ -4746,7 +4756,7 @@ fn drive(
 // Ignore chassis proxies for picking. Use the normal activation ray and the
 // visible primitive bounds, stopping at nearer world geometry or a picked ref.
 #[derive(bevy::ecs::system::SystemParam)]
-struct Bikes<'w, 's> {
+pub(crate) struct Bikes<'w, 's> {
     roots: Query<
         'w,
         's,
@@ -4773,7 +4783,47 @@ struct Bikes<'w, 's> {
     meshes: Option<Res<'w, Assets<Mesh>>>,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct DoorRide {
+    pub root: Entity,
+    pub token: HandleToken,
+    pub pos: [f32; 3],
+    pub rot: [f32; 4],
+    pub half: Vec3,
+    pub chassis: Option<u32>,
+    pub seat: [f32; 3],
+    pub passenger: Option<(u32, [f32; 3])>,
+    pub driver: bool,
+}
+
 impl Bikes<'_, '_> {
+    pub(crate) fn door_ride(&self, ride: &RideToggle) -> Option<DoorRide> {
+        let driver = ride.mounted_root();
+        let root = driver.or(ride.local_pillion_root())?;
+        let token = HandleToken::new(self.handle_tokens.get(root).ok()?.0)?;
+        let (_, mesh, tf, visibility) = self.roots.get(root).ok()?;
+        if *visibility == Visibility::Hidden {
+            return None;
+        }
+        // Sample in root space with the authored scale, including nested marker transforms.
+        let local = Transform::from_scale(tf.scale);
+        let rider = self.marker(root, mesh.rider, &local).unwrap_or(Vec3::Y * 45.);
+        let rear = mesh.seat_rear.and_then(|e| self.marker(root, e, &local));
+        let pillion = space::to_game(pillion_world_pos_bevy(&local, rider, rear));
+        let basis = Quat::from_rotation_x(FRAC_PI_2);
+        Some(DoorRide {
+            root,
+            token,
+            pos: space::to_game(tf.translation),
+            rot: (basis * tf.rotation * basis.inverse()).normalize().to_array(),
+            half: Vec3::from_array(HALF),
+            chassis: ride.chassis_ref(root),
+            seat: if driver.is_some() { space::to_game(rider) } else { pillion },
+            passenger: driver.and_then(|_| ride.pillion(root)).map(|id| (id, pillion)),
+            driver: driver.is_some(),
+        })
+    }
+
     fn pick(
         &self,
         player: &Player,
@@ -5142,6 +5192,83 @@ fn release(mut ride: ResMut<RideToggle>, mut rider: Rider) {
     }
 }
 
+#[derive(bevy::ecs::system::SystemParam)]
+pub(crate) struct DoorPlacement<'w, 's> {
+    pub seat: Option<ResMut<'w, PlayerSeat>>,
+    ride: Option<ResMut<'w, RideToggle>>,
+    view: Option<ResMut<'w, PlayerControl>>,
+    roots: ParamSet<'w, 's, (Bikes<'w, 's>, Query<'w, 's, &'static mut Transform, With<RideMesh>>)>,
+}
+
+impl DoorPlacement<'_, '_> {
+    pub(crate) fn place(
+        &mut self,
+        root: Entity,
+        pos: [f32; 3],
+        rot: [f32; 4],
+        player: &mut Player,
+    ) -> bool {
+        let Some(seat) = self.seat.as_deref_mut() else { return false };
+        let (Some(ride), Some(view)) = (self.ride.as_deref_mut(), self.view.as_deref_mut()) else {
+            return false;
+        };
+        if ride.mounted_root() != Some(root) && ride.local_pillion_root() != Some(root) {
+            return false;
+        }
+        let forward = Quat::from_array(rot) * Vec3::X;
+        let yaw = forward.y.atan2(forward.x);
+        {
+            let mut roots = self.roots.p1();
+            let Ok(mut tf) = roots.get_mut(root) else { return false };
+            tf.translation = space::to_bevy(pos);
+            tf.rotation = Quat::from_rotation_y(yaw);
+        }
+        seat.moved_away = false;
+        if let Some(m) = ride.mounted.as_mut() {
+            m.pos = Vec3::from_array(pos);
+            m.yaw = yaw;
+            m.speed = 0.;
+            m.controls = default();
+            m.suspension = Suspension {
+                wheelbase_m: m.suspension.wheelbase_m,
+                comp: SAG,
+                ..default()
+            };
+            m.bank = default();
+            m.slip = 0.;
+            m.throttle_cut = 0.;
+            m.contact = None;
+            m.sweep = Sweep::Idle;
+            m.stop = default();
+            m.assist = default();
+            m.angle = 0.;
+            m.wheel_speed = [0.; 2];
+            m.yaw_rate = 0.;
+            m.pitch_rate = 0.;
+            m.flight_yaw = None;
+            m.air_start_pitch = 0.;
+            m.air_flips = 0;
+            m.air_elapsed = 0.;
+            m.air_yaw_rate = 0.;
+            m.fp_air_pitch = 0.;
+            m.motion = default();
+            m.look = default();
+            m.ease = default();
+            m.pose = default();
+            // Retain the selected POV and orbit, discard source-world camera smoothing.
+            m.chase = m.chase.as_ref().map(|_| Chase { yaw, ..default() });
+            self.roots.p0().snap(m, 0., seat, player, view);
+        } else if let Some(pose) = &mut ride.local_pillion_pose {
+            pose.bike_origin = Vec3::from_array(pos);
+            pose.bike_frame = bike_frame_from_rotation(Quat::from_rotation_y(yaw));
+            pose.heading = FRAC_PI_2 - yaw;
+            pose.rider = Vec3::from_array(player.feet);
+            pose.eye = pose.rider + Vec3::Z * 49.;
+        }
+        true
+    }
+}
+
 fn sync_seat(
     mut ride: ResMut<RideToggle>,
     bikes: Bikes,
@@ -5149,6 +5276,9 @@ fn sync_seat(
     time: Option<Res<Time>>,
 ) {
     let Some(m) = &mut ride.mounted else { return };
+    if rider.vehicles.as_deref().is_some_and(|b| b.ride_in_transit()) {
+        return;
+    }
     if rider.seat.hold.is_none()
         || rider.seat.on.is_some()
         || rider.vehicle_took_seat()
@@ -5179,6 +5309,10 @@ fn activate(
     mut target: ResMut<Target>,
 ) -> bool {
     let pressed = input.just_pressed(Control::Activate);
+    let bridge = rider.vehicles.as_deref();
+    if bridge.is_some_and(|b| b.reserve_activate()) {
+        return false;
+    }
     if let Some(pillion_root) = ride.local_pillion {
         if !pressed {
             return false;
@@ -5187,7 +5321,7 @@ fn activate(
         return true;
     }
     if ride.mounted.is_some() {
-        if !pressed {
+        if !pressed && !bridge.is_some_and(|b| b.ride_dismount()) {
             return false;
         }
         rider.dismount(&mut ride);
@@ -5770,6 +5904,46 @@ mod tests {
         assert_eq!(step(200.0, input, 0.0), 200.0 - COAST_DECEL * MAX_DT);
         assert!(step(200.0, brake, 0.0) < step(200.0, input, 0.0));
         assert!(step(-50.0, brake, 0.0) > -50.0);
+    }
+
+    #[test]
+    fn door_placement_keeps_the_scaled_marker_and_chase_on_the_same_root() {
+        fn place(mut placement: DoorPlacement, mut player: ResMut<Player>) {
+            let root = placement.ride.as_ref().unwrap().mounted_root().unwrap();
+            assert!(placement.place(
+                root, [200., 300., 10.], Quat::IDENTITY.to_array(), &mut player,
+            ));
+        }
+        fn snapshot(bikes: Bikes, ride: Res<RideToggle>) -> DoorRide {
+            bikes.door_ride(&ride).unwrap()
+        }
+        let (mut app, root) = aimed_owner_bike();
+        let world = app.world_mut();
+        world.entity_mut(root).insert(crate::vehicle_custom::VehicleHandleToken(7));
+        assert_eq!(console_reply(world, "mount".into()), "bike: mounted");
+        {
+            let mut ride = world.resource_mut::<RideToggle>();
+            let m = ride.mounted.as_mut().unwrap();
+            m.speed = 500.;
+            m.suspension.vz = 300.;
+            m.chase = Some(Chase { yaw: 2., ..default() });
+        }
+        world.resource_mut::<PlayerSeat>().travelled();
+        world.run_system_cached(place).unwrap();
+        let snapshot = world.run_system_cached(snapshot).unwrap();
+        assert_eq!(snapshot.token.get(), 7);
+        assert_eq!(snapshot.root, root);
+        assert_eq!(snapshot.pos, [200., 300., 10.]);
+        assert!((snapshot.seat[2] - 40.).abs() < 0.001);
+        let seat = world.resource::<PlayerSeat>();
+        assert!(seat.game && seat.seated && !seat.moved_away && !seat.leave);
+        assert_eq!(seat.hold, Some(world.resource::<Player>().feet));
+        let m = world.resource::<RideToggle>().mounted.as_ref().unwrap();
+        assert_eq!(m.pos, Vec3::from_array(snapshot.pos));
+        assert_eq!((m.speed, m.suspension.vz), (0., 0.));
+        assert_eq!(m.chase.as_ref().unwrap().yaw, m.yaw);
+        assert!(m.pose.rider.distance(Vec3::new(200., 300., 50.)) < 0.001);
+        assert!((m.pose.heading - FRAC_PI_2).abs() < 0.001);
     }
 
     #[test]

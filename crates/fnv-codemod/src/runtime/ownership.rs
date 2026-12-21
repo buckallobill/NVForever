@@ -1438,6 +1438,9 @@ impl ScopeState {
                 match action {
                     ScopeAction::Phase2a(command) => {
                         if let (Some(host), Phase2aCommand::UpdateMeshInstance { token, transform, visible, .. }) = (&self.phase2d, &command) {
+                            if host.frozen(*token) {
+                                continue;
+                            }
                             host.capture_mesh(*token, *transform, *visible);
                         }
                         if let Some(phase2a) = &self.phase2a {

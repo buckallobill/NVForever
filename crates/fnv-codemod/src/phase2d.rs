@@ -882,7 +882,7 @@ mod tests {
 #[derive(Clone, Debug)]
 pub struct DoorEvent {
     pub token: HandleToken,
-    pub rig: bool,
+    pub kind: crate::owned_handles::HandleKind,
     pub persist_id: Option<String>,
     pub door: u32,
     pub from_cell: u32,

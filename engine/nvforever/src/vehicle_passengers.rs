@@ -1383,6 +1383,13 @@ fn handle_guest_coop_sync(
             .push(now, pos, rot, speed_kmh);
     }
     // Draw every host-driven vehicle from its smoothed history each frame, not only on packets.
+    // RiderArrival moves the local passenger with the root. Discard source-side samples
+    // throughout the crossing, including any delayed packets received behind black.
+    if world_p.bridge2d.as_deref().is_some_and(Phase2dBridge::ride_in_transit) {
+        if let Some((id, _)) = state.guest_local_seat {
+            state.replicas.remove(&id);
+        }
+    }
     state.replicas.retain(|id, _| vehicles.iter().any(|v| v.vehicle_id == *id));
     state.replica_log_accum += dt;
     let log_now = state.replica_log_accum >= 1.0;

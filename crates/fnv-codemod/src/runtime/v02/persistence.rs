@@ -112,8 +112,12 @@ impl Data {
         let kind = h.kind.into();
         match kind {
             HandleKind::Vehicle => self.v02_stage("vehicles", "vehicles.control", write)?,
+            HandleKind::MeshInstance => {
+                self.v02_stage("vfx-render", "vfx.draw", write)?;
+                return self.check_handle_with_subkind(h, kind, 0);
+            }
             HandleKind::SkinnedRig => self.v03_stage("anim-ik", "anim.rig", write)?,
-            _ => return Err(invalid_arg("expected vehicle or skinned rig".into())),
+            _ => return Err(invalid_arg("expected vehicle, mesh instance or skinned rig".into())),
         }
         self.check_handle(h, kind)
     }
@@ -239,6 +243,9 @@ impl objects::Host for Data {
         actor: u32,
         offset: Option<types::Vec3>,
     ) -> Result<(), types::Error> {
+        if matches!(h.kind, modifier_types::HandleKind::MeshInstance) {
+            return Err(invalid_arg("mesh riders are assigned by the ride controller".into()));
+        }
         let token = self.mount_token(h, true)?;
         phase2b::validate_ref_id(actor, "actor").map_err(invalid_arg)?;
         let offset = offset.map(from_wit_vec3);
