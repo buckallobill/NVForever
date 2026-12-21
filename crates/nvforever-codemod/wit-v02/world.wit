@@ -1240,6 +1240,19 @@ interface vehicles {
     }
 
     define-vehicle: func(spec: vehicle-spec) -> result<_, error>;
+    /// The model axis that points to the vehicle's front (glTF axes, +Y up).
+    enum model-forward { pos-x, neg-x, pos-z, neg-z }
+    /// How a defined vehicle's model maps to game space. A field given replaces the
+    /// engine's guess from the model's wheel-fl / wheel-rl nodes (metre models with +X
+    /// forward get scale 70 and pos-x; anything else scale 1 and neg-z), so a model
+    /// without wheel nodes needs no marker nodes. `model-scale` is game units per model
+    /// unit (70 for metres), 0.001..=1000. Set it before spawning: a vehicle's model is
+    /// placed once, when it first draws.
+    record model-transform {
+        model-scale: option<f32>,
+        model-forward: option<model-forward>,
+    }
+    set-model-transform: func(vehicle-key: string, transform: model-transform) -> result<_, error>;
     spawn-vehicle: func(vehicle-key: string, pos: vec3, rot: quat) -> result<owned-handle, error>;
     set-controls: func(handle: owned-handle, controls: vehicle-controls) -> result<_, error>;
     apply-force: func(handle: owned-handle, force: vec3, local-point: vec3) -> result<_, error>;

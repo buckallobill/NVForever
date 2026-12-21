@@ -4390,6 +4390,31 @@ impl vehicles::Host for Data {
         Ok(())
     }
 
+    fn set_model_transform(
+        &mut self,
+        vehicle_key: String,
+        transform: vehicles::ModelTransform,
+    ) -> Result<(), types::Error> {
+        self.v02_stage("vehicles", "vehicles.control", true)?;
+        crate::phase2d::validate_key(&vehicle_key, "vehicle-key").map_err(invalid_arg)?;
+        let transform = crate::phase2d::ModelTransform {
+            scale: transform.model_scale,
+            forward: transform.model_forward.map(|f| match f {
+                vehicles::ModelForward::PosX => crate::phase2d::ModelForward::PosX,
+                vehicles::ModelForward::NegX => crate::phase2d::ModelForward::NegX,
+                vehicles::ModelForward::PosZ => crate::phase2d::ModelForward::PosZ,
+                vehicles::ModelForward::NegZ => crate::phase2d::ModelForward::NegZ,
+            }),
+        };
+        crate::phase2d::validate_model_transform(&transform).map_err(invalid_arg)?;
+        let owner = self.scope.owner.clone();
+        self.scope.state().record_phase2d_command(
+            &owner,
+            crate::phase2d::Phase2dCommand::SetModelTransform { vehicle_key, transform },
+        );
+        Ok(())
+    }
+
     fn spawn_vehicle(
         &mut self,
         vehicle_key: String,

@@ -10,9 +10,9 @@ use fnv_codemod::modifiers::OwnerScope;
 use fnv_codemod::owned_handles::HandleToken;
 use fnv_codemod::phase2b::EventV02;
 use fnv_codemod::phase2d::{
-    AiDriveSpec, DriveKind, Phase2dAction, Phase2dCommand, Phase2dHost, VehicleControls,
-    VehicleJointKind, VehicleJointSpec, VehicleJointTarget, VehicleProp, VehicleSpec, VehicleState,
-    VehicleUsePrompt, WheelState,
+    AiDriveSpec, DriveKind, ModelTransform, Phase2dAction, Phase2dCommand, Phase2dHost,
+    VehicleControls, VehicleJointKind, VehicleJointSpec, VehicleJointTarget, VehicleProp,
+    VehicleSpec, VehicleState, VehicleUsePrompt, WheelState,
     CODEMOD_VEHICLE_TRUNK_FORM_BASE, CODEMOD_VEHICLE_TRUNK_FORM_END, MAX_VEHICLE_DEFS_PER_MOD,
 };
 use fnv_codemod::ScopeEvent;
@@ -108,6 +108,8 @@ pub struct VehicleRenderItem {
     pub armor_tier: u8,
     pub storage_tier: u8,
     pub paint: Option<crate::vehicle_custom::VehiclePaintSpec>,
+    /// The model's scale and facing as its mod set them (`vehicles.set-model-transform`).
+    pub model: ModelTransform,
 }
 
 #[derive(Clone, Debug)]
@@ -329,6 +331,8 @@ struct Phase2dState {
     guest_driver_controls: Option<(HandleToken, VehicleControls)>,
     /// The owner that defined each mod's vehicles, for the guest's co-op proxies.
     def_owners: BTreeMap<String, OwnerScope>,
+    /// How each `(mod_id, vehicle_key)` model maps to game space, as its mod set it.
+    model_transforms: BTreeMap<(String, String), ModelTransform>,
     /// Co-op guest: the host vehicles (`coop_net`) whose trunk the local mod opened.
     guest_trunk_requests: Vec<u64>,
     /// Co-op guest: the host vehicles (`coop_net`) the local mod repaired.
@@ -478,6 +482,13 @@ impl Phase2dState {
                 if mod_count < MAX_VEHICLE_DEFS_PER_MOD || self.defs.contains_key(&key) {
                     self.defs.insert(key, spec);
                     self.def_owners.insert(mod_id, owner);
+                }
+            }
+            Phase2dCommand::SetModelTransform { vehicle_key, transform } => {
+                let key = (owner.mod_id.to_string(), vehicle_key);
+                let count = self.model_transforms.keys().filter(|(m, _)| *m == key.0).count();
+                if count < MAX_VEHICLE_DEFS_PER_MOD || self.model_transforms.contains_key(&key) {
+                    self.model_transforms.insert(key, transform);
                 }
             }
             Phase2dCommand::SpawnVehicle {
@@ -801,6 +812,7 @@ impl Phase2dState {
                     self.retire_vehicle(tok);
                 }
                 self.defs.retain(|(m, _), _| m.as_str() != owner.mod_id.as_ref());
+                self.model_transforms.retain(|(m, _), _| m.as_str() != owner.mod_id.as_ref());
                 if self.def_owners.get(owner.mod_id.as_ref()) == Some(&owner) {
                     self.def_owners.remove(owner.mod_id.as_ref());
                 }
@@ -1410,6 +1422,11 @@ impl Phase2dBridge {
                     armor_tier: v.armor_tier,
                     storage_tier: v.storage_tier,
                     paint: v.paint.clone(),
+                    model: st
+                        .model_transforms
+                        .get(&(v.owner.mod_id.to_string(), v.vehicle_key.clone()))
+                        .copied()
+                        .unwrap_or_default(),
                 }
             })
             .collect()
@@ -3304,6 +3321,36 @@ mod tests {
             },
         ]);
         token
+    }
+
+    #[test]
+    fn model_transform_follows_the_defining_mod_and_its_key() {
+        let bridge = Phase2dBridge::new();
+        let own = owner("plates");
+        spawn_dent_test_vehicle(&bridge, &own);
+        assert_eq!(bridge.render_snapshot()[0].model, ModelTransform::default());
+        let set = |who: &OwnerScope, key: &str| {
+            bridge.apply_actions(&[Phase2dAction::Command {
+                owner: who.clone(),
+                command: Phase2dCommand::SetModelTransform {
+                    vehicle_key: key.into(),
+                    transform: ModelTransform {
+                        scale: Some(70.0),
+                        forward: Some(fnv_codemod::phase2d::ModelForward::PosX),
+                    },
+                },
+            }]);
+        };
+        // Another mod's key of the same name, and another key, change nothing.
+        set(&owner("other-mod"), "buggy");
+        set(&own, "truck");
+        assert_eq!(bridge.render_snapshot()[0].model, ModelTransform::default());
+        set(&own, "buggy");
+        assert_eq!(bridge.render_snapshot()[0].model.scale, Some(70.0));
+        bridge.apply_actions(&[Phase2dAction::Scope(ScopeEvent::OwnerRetired {
+            owner: own, reason: fnv_codemod::RetireReason::Unload, targets: vec![], released: vec![],
+        })]);
+        assert!(bridge.lock().model_transforms.keys().all(|(m, _)| m != "plates"));
     }
 
     #[test]

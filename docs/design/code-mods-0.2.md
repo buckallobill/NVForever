@@ -519,6 +519,13 @@ and Luau (`vehicles`) strictly when `api = "0.2"`:
   The prompt only labels; the mod still decides what E does
   (engine/nvf-play/src/vehicle_prompt.rs). `define-vehicle` also takes `seats = {}` for a body
   nobody rides; with no seats and no trunk it offers no prompt either.
+- **Model transform:** `set-model-transform(vehicle-key, { model-scale, model-forward })`
+  (Luau `vehicles.set_model_transform(key, { scale = 70, forward = "+x" })`) says how a defined
+  vehicle's model maps to game space: game units per model unit and the model axis (`+x`, `-x`,
+  `+z`, `-z`, glTF axes) that points to its front. A field left out keeps the guess from the
+  model's `wheel_fl` / `wheel_rl` nodes, so a model without wheel nodes needs no marker nodes.
+  Set it before spawning; a vehicle's model is placed once, when it first draws
+  (engine/nvforever/src/codemod_vehicles.rs).
 - **Persistent Vehicle Trunk & Bounded `.nvfsave` Persistence:**
   - Vehicles declaring `trunk-capacity` allocate a persistent container in `[0xFE7F_7000, 0xFE7F_8000)`
     opened via `open-vehicle-trunk` (closing cleanly on unload) and persisted with vehicle pose

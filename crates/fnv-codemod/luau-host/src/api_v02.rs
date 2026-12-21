@@ -3260,6 +3260,28 @@ fn install_vehicles(lua: &Lua) -> Result<()> {
         })?,
     )?;
     lib.set(
+        "set_model_transform",
+        lua.create_function(|lua, (key, t): (LuaString, Table)| {
+            let model_forward = match opt_str(&t, "forward")?.as_deref() {
+                None => None,
+                Some("+x") => Some(vehicles::ModelForward::PosX),
+                Some("-x") => Some(vehicles::ModelForward::NegX),
+                Some("+z") => Some(vehicles::ModelForward::PosZ),
+                Some("-z") => Some(vehicles::ModelForward::NegZ),
+                Some(other) => {
+                    return Err(Error::runtime(format!(
+                        "forward must be \"+x\", \"-x\", \"+z\" or \"-z\", got \"{other}\""
+                    )))
+                }
+            };
+            let transform = vehicles::ModelTransform { model_scale: opt_f32(&t, "scale")?, model_forward };
+            match vehicles::set_model_transform(&text(&key)?, transform) {
+                Ok(()) => multi_ok_unit(),
+                Err(e) => multi_err(lua, e),
+            }
+        })?,
+    )?;
+    lib.set(
         "spawn_vehicle",
         lua.create_function(|lua, (key, pos, rot): (LuaString, Value, Value)| {
             let p = parse_vec3_value(&pos, "pos")?;
