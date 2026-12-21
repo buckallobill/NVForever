@@ -10,8 +10,9 @@ use fnv_codemod::modifiers::OwnerScope;
 use fnv_codemod::owned_handles::HandleToken;
 use fnv_codemod::phase2b::EventV02;
 use fnv_codemod::phase2d::{
-    AiDriveSpec, DriveKind, ModelTransform, Phase2dAction, Phase2dCommand, Phase2dHost, VehicleControls,
-    VehicleJointKind, VehicleJointSpec, VehicleJointTarget, VehicleProp, VehicleSpec, VehicleState, WheelState,
+    AiDriveSpec, DriveKind, ModelTransform, Phase2dAction, Phase2dCommand, Phase2dHost,
+    VehicleControls, VehicleJointKind, VehicleJointSpec, VehicleJointTarget, VehicleProp,
+    VehicleSpec, VehicleState, WheelState,
     CODEMOD_VEHICLE_TRUNK_FORM_BASE, CODEMOD_VEHICLE_TRUNK_FORM_END, MAX_VEHICLE_DEFS_PER_MOD,
 };
 use fnv_codemod::ScopeEvent;
