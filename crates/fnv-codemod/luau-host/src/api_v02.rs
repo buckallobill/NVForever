@@ -3456,6 +3456,20 @@ fn install_vehicles(lua: &Lua) -> Result<()> {
         })?,
     )?;
     lib.set(
+        "set_dent_limits",
+        lua.create_function(|lua, (hval, t): (Value, Table)| {
+            let limits = vehicles::DentLimits {
+                max_depth: opt_f32(&t, "max_depth")?,
+                max_radius: opt_f32(&t, "max_radius")?,
+                depth_per_kmh: opt_f32(&t, "depth_per_kmh")?,
+            };
+            match vehicles::set_dent_limits(handle(&hval)?, limits) {
+                Ok(()) => multi_ok_unit(),
+                Err(e) => multi_err(lua, e),
+            }
+        })?,
+    )?;
+    lib.set(
         "get_ride_state",
         lua.create_function(|lua, ()| match vehicles::get_ride_state() {
             Ok(Some(ride)) => {

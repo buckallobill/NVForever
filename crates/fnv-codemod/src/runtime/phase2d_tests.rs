@@ -160,6 +160,9 @@ fn normalize_commands(actions: &[Phase2dAction]) -> Vec<String> {
                 Phase2dCommand::SetUsePrompt { prompt, .. } => format!("use-prompt:{prompt:?}"),
                 Phase2dCommand::OpenVehicleTrunk { .. } => "trunk".to_owned(),
                 Phase2dCommand::RepairVehicle { .. } => "repair".to_owned(),
+                Phase2dCommand::SetDentLimits { limits, .. } => {
+                    format!("dent-limits:{:?}:{:?}:{:?}", limits.max_depth, limits.max_radius, limits.depth_per_kmh)
+                }
                 Phase2dCommand::AiDriveTo { spec, .. } => {
                     format!(
                         "ai-drive:{}:{:.0}:{}:{:.0}",
@@ -792,4 +795,59 @@ function-prefix = "P2dRp_"
     let _ = h.unload_in_game("p2d-repair", &mut game);
     let trace = normalize_commands(&rec.snapshot());
     assert!(trace.iter().any(|e| e == "repair"), "expected repair, got {trace:?}");
+}
+
+#[test]
+fn phase2d_set_dent_limits_reaches_the_host_and_rejects_bad_values() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = r#"function on_init()
+  vehicles.define_vehicle({
+    vehicle_key = "dented",
+    name = "Dented",
+    asset = "assets/buggy.glb",
+    drive_kind = "wheeled",
+    mass = 900.0,
+    half_extents = { x = 42.0, y = 84.0, z = 14.0 },
+    wheels = {},
+    seats = {
+      { role = "driver", local_pos = { x = 0.0, y = 0.0, z = 10.0 }, exit_offset = { x = -80.0, y = 0.0, z = 20.0 } }
+    }
+  })
+  local vh = assert(vehicles.spawn_vehicle("dented", { x = 0.0, y = 200.0, z = 40.0 }, { x = 0.0, y = 0.0, z = 0.0, w = 1.0 }))
+  assert(vehicles.set_dent_limits(vh, { max_depth = 14.0, max_radius = 52.5 }))
+  local ok, err = vehicles.set_dent_limits(vh, { max_depth = 500.0 })
+  assert(ok == nil and err ~= nil, "too deep must fail")
+  ok, err = vehicles.set_dent_limits(vh, { max_radius = 5.0 })
+  assert(ok == nil and err ~= nil, "narrower than the smallest dent must fail")
+end
+"#;
+    fs::write(dir.path().join("main.luau"), src).unwrap();
+    fs::write(
+        dir.path().join("codemod.toml"),
+        r#"id = "p2d-dent-limits"
+name = "Phase 2D Dent Limits"
+version = "1.0.0"
+api = "0.2"
+runtime = "luau"
+scripts = ["main.luau"]
+authors = ["Test"]
+license = "MIT"
+description = "set-dent-limits reaches the host"
+permissions = ["vehicles.control"]
+function-prefix = "P2dDl_"
+"#,
+    )
+    .unwrap();
+    let pkg = Package::open(dir.path()).unwrap();
+    let world = WorldFixture::new();
+    let mut h = host();
+    let rec = Arc::new(RecordingPhase2dHost::default());
+    h.set_phase2d_host(Arc::clone(&rec) as Arc<dyn Phase2dHost>).unwrap();
+    let mut game = world.game();
+    h.load_package_in_game(&pkg, dir.path(), None, &mut game)
+        .expect("load dent-limits fixture");
+    let _ = h.unload_in_game("p2d-dent-limits", &mut game);
+    let trace = normalize_commands(&rec.snapshot());
+    let limits: Vec<_> = trace.iter().filter(|e| e.starts_with("dent-limits:")).collect();
+    assert_eq!(limits, ["dent-limits:Some(14.0):Some(52.5):None"], "got {trace:?}");
 }

@@ -23,7 +23,7 @@ use fnv_phys::{
     VehicleSpawnSpec, VehicleTuning as PhysVehicleTuning, WheelSpec as PhysWheelSpec,
     VEHICLE_PHYS_ID_BASE,
 };
-use crate::vehicle_damage::{Dent, VehicleDamage};
+use crate::vehicle_damage::{Dent, DentLimits, VehicleDamage};
 use fnv_save::{CodemodVehiclesSection, SavedCodemodVehicle, SavedVehicleDent, SavedVehicleTrunkItem};
 use fnv_sim::forms::{BaseData, BaseForm};
 use fnv_sim::FormId;
@@ -149,6 +149,9 @@ struct LiveVehicle {
     paint: Option<crate::vehicle_custom::VehiclePaintSpec>,
     /// Dents from hard impacts, kept until a mechanic repairs them (host-authoritative).
     damage: VehicleDamage,
+    /// How deep and wide new dents get (`vehicles.set-dent-limits`; engine default until the
+    /// mod sets them).
+    dent_limits: DentLimits,
     /// Co-op guest: the host's vehicle this one stands for (its handle token there). A
     /// guest draws, seats and collides with bound vehicles only; one of its own mod's
     /// vehicles the host has no counterpart for stays hidden and unsimulated.
@@ -266,6 +269,7 @@ impl LiveVehicle {
             use_prompt: VehicleUsePrompt::Default,
             paint: None,
             damage: VehicleDamage::default(),
+            dent_limits: DentLimits::DEFAULT,
             coop_net: None,
             coop_proxy: false,
         }
@@ -461,12 +465,19 @@ impl Phase2dState {
         let mass = v.spec.mass
             * crate::vehicle_custom::armor_tier_stats(v.armor_tier).mass_mult;
         let (pos, rot) = body_pose.unwrap_or((v.last_state.pos, v.last_state.rot));
-        let Some(dent) =
-            crate::vehicle_damage::dent_from_impact(total_impulse, mass, point, normal, pos, rot)
-        else {
+        let limits = v.dent_limits;
+        let Some(dent) = crate::vehicle_damage::dent_from_impact(
+            total_impulse,
+            mass,
+            point,
+            normal,
+            pos,
+            rot,
+            &limits,
+        ) else {
             return false;
         };
-        v.damage.add_dent(dent)
+        v.damage.add_dent(dent, &limits)
     }
 
     fn apply_command(&mut self, owner: OwnerScope, cmd: Phase2dCommand) {
@@ -736,6 +747,13 @@ impl Phase2dState {
                     v.damage.clear();
                 }
             }
+            Phase2dCommand::SetDentLimits { token, limits } => {
+                // Validated by the host call; a value out of range keeps the old limits.
+                let Ok(limits) = DentLimits::from_spec(&limits) else { return };
+                if let Some(v) = self.vehicles.get_mut(&token).filter(|v| v.owner == owner) {
+                    v.dent_limits = limits;
+                }
+            }
             Phase2dCommand::AiDriveTo { token, spec } => {
                 if let Some(v) = self.vehicles.get_mut(&token).filter(|v| v.owner == owner) {
                     v.ai_drive = Some(spec);
@@ -852,7 +870,8 @@ impl Phase2dBridge {
     pub fn set_vehicle_dents_from_host(&self, token: HandleToken, dents: &[Dent]) {
         let mut st = self.lock();
         if let Some(v) = st.vehicles.get_mut(&token) {
-            let next = VehicleDamage::from_dents(dents.iter().copied());
+            // The host's dents were made under its mod's limits: hold them to the API maximums.
+            let next = VehicleDamage::from_dents(dents.iter().copied(), &DentLimits::CEILING);
             if next.dents != v.damage.dents {
                 let revision = v.damage.revision.wrapping_add(1);
                 v.damage = VehicleDamage {
@@ -1636,7 +1655,7 @@ impl Phase2dHost for Phase2dBridge {
             .ok_or_else(|| format!("vehicle handle {} not found", token.get()))?;
         Ok(fnv_codemod::phase2d::VehicleDamageSummary {
             dents: v.damage.dents.len() as u32,
-            severity: v.damage.severity(),
+            severity: v.damage.severity(&v.dent_limits),
         })
     }
 
@@ -1710,13 +1729,18 @@ fn saved_dents(damage: &VehicleDamage) -> Vec<SavedVehicleDent> {
         .collect()
 }
 
+/// Saved dents were made under the limits the mod had set then (it sets them again after the
+/// vehicle spawns), so they are held only to the API maximums.
 fn damage_from_saved(dents: &[SavedVehicleDent]) -> VehicleDamage {
-    VehicleDamage::from_dents(dents.iter().map(|d| Dent {
-        local_pos: d.pos,
-        normal_local: d.normal,
-        radius: d.radius,
-        depth: d.depth,
-    }))
+    VehicleDamage::from_dents(
+        dents.iter().map(|d| Dent {
+            local_pos: d.pos,
+            normal_local: d.normal,
+            radius: d.radius,
+            depth: d.depth,
+        }),
+        &DentLimits::CEILING,
+    )
 }
 
 fn is_valid_saved_vehicle_pose(pos: [f32; 3], rot: [f32; 4]) -> bool {
@@ -3451,6 +3475,52 @@ mod tests {
         bridge.lock().coop_guest_mode = true;
         assert!(!bridge.lock().record_impact_dent(token, mass * 40.0 / 3.6, [100.0, 116.0, 50.0], [0.0, -1.0, 0.0], None));
         assert_eq!(bridge.vehicle_damage_snapshot()[0].1.dents.len(), 1);
+    }
+
+    #[test]
+    fn mod_dent_limits_shape_new_dents_and_other_mods_keep_the_default() {
+        let bridge = Phase2dBridge::new();
+        let own = owner("dent-mod");
+        let token = spawn_dent_test_vehicle(&bridge, &own);
+        let mass = 900.0;
+        let hit = mass * 200.0 / 3.6;
+        let out = [0.0, 1.0, 0.0];
+        // Default limits: capped at 9 cm.
+        assert!(bridge.lock().record_impact_dent(token, hit, [100.0, 284.0, 50.0], out, None));
+        let first = bridge.vehicle_damage_snapshot()[0].1.dents[0];
+        assert!((first.depth - DentLimits::DEFAULT.max_depth).abs() < 1e-4);
+        assert!((first.radius - DentLimits::DEFAULT.max_radius).abs() < 1e-4);
+        let limits = fnv_codemod::phase2d::VehicleDentLimits {
+            max_depth: Some(14.0),
+            max_radius: Some(52.5),
+            depth_per_kmh: None,
+        };
+        // Another mod can't change this vehicle's limits.
+        bridge.apply_actions(&[Phase2dAction::Command {
+            owner: owner("other-mod"),
+            command: Phase2dCommand::SetDentLimits { token, limits },
+        }]);
+        assert_eq!(bridge.lock().vehicles[&token].dent_limits, DentLimits::DEFAULT);
+        bridge.apply_actions(&[Phase2dAction::Command {
+            owner: own.clone(),
+            command: Phase2dCommand::SetDentLimits { token, limits },
+        }]);
+        assert!(bridge.lock().record_impact_dent(token, hit, [100.0, 116.0, 50.0], [0.0, -1.0, 0.0], None));
+        let second = bridge.vehicle_damage_snapshot()[0].1.dents[1];
+        assert!((second.depth - 14.0).abs() < 1e-4, "{second:?}");
+        assert!((second.radius - 52.5).abs() < 1e-4, "{second:?}");
+        // Out-of-range limits are ignored.
+        bridge.apply_actions(&[Phase2dAction::Command {
+            owner: own,
+            command: Phase2dCommand::SetDentLimits {
+                token,
+                limits: fnv_codemod::phase2d::VehicleDentLimits { max_depth: Some(1.0e6), ..Default::default() },
+            },
+        }]);
+        assert_eq!(bridge.lock().vehicles[&token].dent_limits.max_depth, 14.0);
+        // A guest keeps the host's deep dents as they are.
+        bridge.set_vehicle_dents_from_host(token, &[second]);
+        assert_eq!(bridge.vehicle_damage_snapshot()[0].1.dents, vec![second]);
     }
 
     #[test]

@@ -6,6 +6,7 @@
 //! (`nvforever::vehicle_dents`) deforms per-vehicle copies of the body meshes.
 
 use bevy::math::{Mat4, Quat, Vec3};
+use fnv_codemod::phase2d;
 
 /// Game units per metre.
 pub const UNITS_PER_M: f32 = 70.0;
@@ -31,6 +32,55 @@ pub const DENT_MERGE_FRACTION: f32 = 0.5;
 /// Summed depth (in max-depth dents) that counts as fully wrecked for `severity`.
 const SEVERITY_FULL_DENTS: f32 = 6.0;
 
+/// How deep, how wide and how fast a vehicle's body dents. Every vehicle starts with
+/// [`DentLimits::DEFAULT`]; a code mod may change its own vehicles' limits
+/// (`vehicles.set-dent-limits`) within [`DentLimits::CEILING`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DentLimits {
+    /// Deepest dent (game units).
+    pub max_depth: f32,
+    /// Widest dent radius (game units); never below [`DENT_MIN_RADIUS`].
+    pub max_radius: f32,
+    /// Dent depth (game units) per km/h of speed change above [`DENT_MIN_DV_KMH`].
+    pub depth_per_kmh: f32,
+}
+
+impl DentLimits {
+    /// The engine's own limits: 9 cm deep, 60 cm wide, 0.2 units per km/h.
+    pub const DEFAULT: DentLimits = DentLimits {
+        max_depth: DENT_MAX_DEPTH,
+        max_radius: DENT_MAX_RADIUS,
+        depth_per_kmh: DENT_DEPTH_PER_KMH,
+    };
+    /// The most a mod may ask for (`fnv_codemod::phase2d::validate_dent_limits`): 1 m deep,
+    /// 3 m wide, 5 units per km/h. Dents loaded from a save or taken from the co-op host are
+    /// only held to this, since the limits they were made under belong to the mod that set
+    /// them.
+    pub const CEILING: DentLimits = DentLimits {
+        max_depth: phase2d::MAX_DENT_DEPTH_LIMIT,
+        max_radius: phase2d::MAX_DENT_RADIUS_LIMIT,
+        depth_per_kmh: phase2d::MAX_DENT_DEPTH_PER_KMH,
+    };
+
+    /// [`DentLimits::DEFAULT`] with each field the mod gave replaced; `Err` when a given value
+    /// is out of range (see [`DentLimits::CEILING`]).
+    pub fn from_spec(spec: &phase2d::VehicleDentLimits) -> Result<DentLimits, String> {
+        phase2d::validate_dent_limits(spec)?;
+        let d = DentLimits::DEFAULT;
+        Ok(DentLimits {
+            max_depth: spec.max_depth.unwrap_or(d.max_depth),
+            max_radius: spec.max_radius.unwrap_or(d.max_radius),
+            depth_per_kmh: spec.depth_per_kmh.unwrap_or(d.depth_per_kmh),
+        })
+    }
+}
+
+impl Default for DentLimits {
+    fn default() -> Self {
+        DentLimits::DEFAULT
+    }
+}
+
 /// One dent, all in vehicle-local game units (`+Y` forward, `+Z` up).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Dent {
@@ -43,8 +93,8 @@ pub struct Dent {
 }
 
 impl Dent {
-    /// Finite, unit-ish normal, positive radius and depth within the caps.
-    pub fn sanitized(self) -> Option<Dent> {
+    /// Finite, unit-ish normal, positive radius and depth within `limits`.
+    pub fn sanitized(self, limits: &DentLimits) -> Option<Dent> {
         let n = Vec3::from_array(self.normal_local);
         if !self.local_pos.iter().all(|x| x.is_finite())
             || !n.is_finite()
@@ -59,8 +109,8 @@ impl Dent {
         Some(Dent {
             local_pos: self.local_pos,
             normal_local: n.normalize().to_array(),
-            radius: self.radius.clamp(DENT_MIN_RADIUS, DENT_MAX_RADIUS),
-            depth: self.depth.min(DENT_MAX_DEPTH),
+            radius: self.radius.clamp(DENT_MIN_RADIUS, limits.max_radius.max(DENT_MIN_RADIUS)),
+            depth: self.depth.min(limits.max_depth),
         })
     }
 }
@@ -74,9 +124,9 @@ pub struct VehicleDamage {
 }
 
 impl VehicleDamage {
-    pub fn from_dents(dents: impl IntoIterator<Item = Dent>) -> Self {
+    pub fn from_dents(dents: impl IntoIterator<Item = Dent>, limits: &DentLimits) -> Self {
         let mut out = VehicleDamage::default();
-        for d in dents.into_iter().filter_map(Dent::sanitized) {
+        for d in dents.into_iter().filter_map(|d| d.sanitized(limits)) {
             if out.dents.len() >= MAX_DENTS {
                 break;
             }
@@ -91,15 +141,15 @@ impl VehicleDamage {
     /// Add a dent: deepen an old one whose centre is within half its radius, else append;
     /// when full, the new dent replaces the shallowest one if it is deeper. Returns whether
     /// anything changed.
-    pub fn add_dent(&mut self, dent: Dent) -> bool {
-        let Some(dent) = dent.sanitized() else {
+    pub fn add_dent(&mut self, dent: Dent, limits: &DentLimits) -> bool {
+        let Some(dent) = dent.sanitized(limits) else {
             return false;
         };
         let p = Vec3::from_array(dent.local_pos);
         if let Some(old) = self.dents.iter_mut().find(|old| {
             Vec3::from_array(old.local_pos).distance(p) < DENT_MERGE_FRACTION * old.radius
         }) {
-            let depth = (old.depth + dent.depth).min(DENT_MAX_DEPTH);
+            let depth = (old.depth + dent.depth).min(limits.max_depth).max(old.depth);
             let radius = old.radius.max(dent.radius);
             if depth == old.depth && radius == old.radius {
                 return false;
@@ -136,23 +186,24 @@ impl VehicleDamage {
         true
     }
 
-    /// 0 (factory) ..= 1 (wrecked): summed depth over six max-depth dents.
-    pub fn severity(&self) -> f32 {
+    /// 0 (factory) ..= 1 (wrecked): summed depth over six dents as deep as `limits` allow.
+    pub fn severity(&self, limits: &DentLimits) -> f32 {
         let sum: f32 = self.dents.iter().map(|d| d.depth).sum();
-        (sum / (SEVERITY_FULL_DENTS * DENT_MAX_DEPTH)).clamp(0.0, 1.0)
+        (sum / (SEVERITY_FULL_DENTS * limits.max_depth)).clamp(0.0, 1.0)
     }
 }
 
 /// Dent `(radius, depth)` for an impact that changed the vehicle's speed by `dv_kmh`;
 /// `None` below the threshold.
-pub fn dent_size(dv_kmh: f32) -> Option<(f32, f32)> {
+pub fn dent_size(dv_kmh: f32, limits: &DentLimits) -> Option<(f32, f32)> {
     if !dv_kmh.is_finite() || dv_kmh <= DENT_MIN_DV_KMH {
         return None;
     }
     let over = dv_kmh - DENT_MIN_DV_KMH;
-    let depth = (DENT_DEPTH_PER_KMH * over).clamp(0.0, DENT_MAX_DEPTH);
+    let depth = (limits.depth_per_kmh * over).clamp(0.0, limits.max_depth);
     let t = (over / (DENT_FULL_DV_KMH - DENT_MIN_DV_KMH)).clamp(0.0, 1.0);
-    let radius = DENT_MIN_RADIUS + (DENT_MAX_RADIUS - DENT_MIN_RADIUS) * t;
+    let max_radius = limits.max_radius.max(DENT_MIN_RADIUS);
+    let radius = DENT_MIN_RADIUS + (max_radius - DENT_MIN_RADIUS) * t;
     Some((radius, depth))
 }
 
@@ -174,8 +225,8 @@ fn quat_of(rot: [f32; 4]) -> Quat {
 }
 
 /// Turn a physics impact (world point and outward normal in game units, total impulse in
-/// N·s) on a vehicle at `veh_pos`/`veh_rot` into a vehicle-local dent, or `None` when the
-/// hit is too soft.
+/// N·s) on a vehicle at `veh_pos`/`veh_rot` into a vehicle-local dent within `limits`, or
+/// `None` when the hit is too soft.
 pub fn dent_from_impact(
     total_impulse_ns: f32,
     mass_kg: f32,
@@ -183,8 +234,9 @@ pub fn dent_from_impact(
     normal_world: [f32; 3],
     veh_pos: [f32; 3],
     veh_rot: [f32; 4],
+    limits: &DentLimits,
 ) -> Option<Dent> {
-    let (radius, depth) = dent_size(impact_dv_kmh(total_impulse_ns, mass_kg))?;
+    let (radius, depth) = dent_size(impact_dv_kmh(total_impulse_ns, mass_kg), limits)?;
     let inv = quat_of(veh_rot).conjugate();
     let local = inv * (Vec3::from_array(point_world) - Vec3::from_array(veh_pos));
     let n = inv * Vec3::from_array(normal_world);
@@ -194,7 +246,7 @@ pub fn dent_from_impact(
         radius,
         depth,
     }
-    .sanitized()
+    .sanitized(limits)
 }
 
 /// Push mesh vertices in for every dent. `to_mesh_local` maps vehicle-local game units into
@@ -300,6 +352,8 @@ pub fn normals_dirty_mask(indices: &[u32], moved: &[bool]) -> Vec<bool> {
 mod tests {
     use super::*;
 
+    const D: DentLimits = DentLimits::DEFAULT;
+
     fn dent_at(pos: [f32; 3], normal: [f32; 3], radius: f32, depth: f32) -> Dent {
         Dent {
             local_pos: pos,
@@ -322,23 +376,23 @@ mod tests {
         let p = [0.0, 100.0, 20.0];
         let n = [0.0, 1.0, 0.0];
         let id = [0.0, 0.0, 0.0, 1.0];
-        assert!(dent_from_impact(bump, mass, p, n, [0.0; 3], id).is_none());
-        let d = dent_from_impact(wall, mass, p, n, [0.0; 3], id).expect("25 km/h dents");
+        assert!(dent_from_impact(bump, mass, p, n, [0.0; 3], id, &D).is_none());
+        let d = dent_from_impact(wall, mass, p, n, [0.0; 3], id, &D).expect("25 km/h dents");
         assert!(d.depth > 3.0 && d.depth < DENT_MAX_DEPTH, "depth {}", d.depth);
         assert!(d.radius > DENT_MIN_RADIUS && d.radius < DENT_MAX_RADIUS);
         // Same km/h on a bike (mass-normalised) gives the same dent.
-        let bike = dent_from_impact(360.0 * (25.0 / 3.6), 360.0, p, n, [0.0; 3], id).unwrap();
+        let bike = dent_from_impact(360.0 * (25.0 / 3.6), 360.0, p, n, [0.0; 3], id, &D).unwrap();
         assert!(close(bike.depth, d.depth));
     }
 
     #[test]
     fn dent_size_caps_depth_and_radius() {
-        assert!(dent_size(DENT_MIN_DV_KMH).is_none());
-        assert!(dent_size(f32::NAN).is_none());
-        let (r, dpt) = dent_size(500.0).unwrap();
+        assert!(dent_size(DENT_MIN_DV_KMH, &D).is_none());
+        assert!(dent_size(f32::NAN, &D).is_none());
+        let (r, dpt) = dent_size(500.0, &D).unwrap();
         assert!(close(r, DENT_MAX_RADIUS));
         assert!(close(dpt, DENT_MAX_DEPTH));
-        let (r_small, _) = dent_size(DENT_MIN_DV_KMH + 0.01).unwrap();
+        let (r_small, _) = dent_size(DENT_MIN_DV_KMH + 0.01, &D).unwrap();
         assert!((DENT_MIN_RADIUS..DENT_MIN_RADIUS + 0.1).contains(&r_small));
     }
 
@@ -349,7 +403,7 @@ mod tests {
         let veh_pos = [1000.0, 0.0, 0.0];
         let point = [1000.0 - 120.0, 0.0, 30.0]; // 120 units ahead of the car
         let normal = [-1.0, 0.0, 0.0]; // pointing out of the nose
-        let d = dent_from_impact(1500.0 * 10.0, 1500.0, point, normal, veh_pos, rot.to_array())
+        let d = dent_from_impact(1500.0 * 10.0, 1500.0, point, normal, veh_pos, rot.to_array(), &D)
             .unwrap();
         assert!(close(d.local_pos[0], 0.0) && close(d.local_pos[1], 120.0) && close(d.local_pos[2], 30.0), "{:?}", d.local_pos);
         assert!(close(d.normal_local[1], 1.0), "{:?}", d.normal_local);
@@ -358,17 +412,17 @@ mod tests {
     #[test]
     fn nearby_dent_deepens_instead_of_adding_and_caps() {
         let mut dmg = VehicleDamage::default();
-        assert!(dmg.add_dent(dent_at([0.0, 100.0, 20.0], [0.0, 1.0, 0.0], 20.0, 3.0)));
-        assert!(dmg.add_dent(dent_at([4.0, 100.0, 20.0], [0.0, 1.0, 0.0], 30.0, 3.0)));
+        assert!(dmg.add_dent(dent_at([0.0, 100.0, 20.0], [0.0, 1.0, 0.0], 20.0, 3.0), &D));
+        assert!(dmg.add_dent(dent_at([4.0, 100.0, 20.0], [0.0, 1.0, 0.0], 30.0, 3.0), &D));
         assert_eq!(dmg.dents.len(), 1);
         assert!(close(dmg.dents[0].depth, DENT_MAX_DEPTH.min(6.0)));
         assert!(close(dmg.dents[0].radius, 30.0));
         for _ in 0..10 {
-            dmg.add_dent(dent_at([0.0, 100.0, 20.0], [0.0, 1.0, 0.0], 20.0, 3.0));
+            dmg.add_dent(dent_at([0.0, 100.0, 20.0], [0.0, 1.0, 0.0], 20.0, 3.0), &D);
         }
         assert!(close(dmg.dents[0].depth, DENT_MAX_DEPTH));
         // A far one adds.
-        assert!(dmg.add_dent(dent_at([0.0, -100.0, 20.0], [0.0, -1.0, 0.0], 20.0, 1.0)));
+        assert!(dmg.add_dent(dent_at([0.0, -100.0, 20.0], [0.0, -1.0, 0.0], 20.0, 1.0), &D));
         assert_eq!(dmg.dents.len(), 2);
     }
 
@@ -376,14 +430,14 @@ mod tests {
     fn dent_count_is_capped_and_deeper_dents_replace_the_shallowest() {
         let mut dmg = VehicleDamage::default();
         for i in 0..(MAX_DENTS + 5) {
-            dmg.add_dent(dent_at([i as f32 * 100.0, 0.0, 0.0], [1.0, 0.0, 0.0], 20.0, 1.0 + i as f32 * 0.1));
+            dmg.add_dent(dent_at([i as f32 * 100.0, 0.0, 0.0], [1.0, 0.0, 0.0], 20.0, 1.0 + i as f32 * 0.1), &D);
         }
         assert_eq!(dmg.dents.len(), MAX_DENTS);
         let rev = dmg.revision;
         // Shallower than every kept dent: ignored.
-        assert!(!dmg.add_dent(dent_at([1.0e5, 0.0, 0.0], [1.0, 0.0, 0.0], 20.0, 0.5)));
+        assert!(!dmg.add_dent(dent_at([1.0e5, 0.0, 0.0], [1.0, 0.0, 0.0], 20.0, 0.5), &D));
         assert_eq!(dmg.revision, rev);
-        assert!(dmg.add_dent(dent_at([2.0e5, 0.0, 0.0], [1.0, 0.0, 0.0], 20.0, 6.0)));
+        assert!(dmg.add_dent(dent_at([2.0e5, 0.0, 0.0], [1.0, 0.0, 0.0], 20.0, 6.0), &D));
         assert_eq!(dmg.dents.len(), MAX_DENTS);
         assert!(dmg.dents.iter().any(|d| close(d.depth, 6.0)));
     }
@@ -391,14 +445,14 @@ mod tests {
     #[test]
     fn repair_clears_and_severity_tracks_depth() {
         let mut dmg = VehicleDamage::default();
-        assert_eq!(dmg.severity(), 0.0);
+        assert_eq!(dmg.severity(&D), 0.0);
         assert!(!dmg.clear());
-        dmg.add_dent(dent_at([0.0; 3], [0.0, 0.0, 1.0], 20.0, DENT_MAX_DEPTH));
-        assert!(dmg.severity() > 0.1 && dmg.severity() < 0.2);
+        dmg.add_dent(dent_at([0.0; 3], [0.0, 0.0, 1.0], 20.0, DENT_MAX_DEPTH), &D);
+        assert!(dmg.severity(&D) > 0.1 && dmg.severity(&D) < 0.2);
         for i in 1..12 {
-            dmg.add_dent(dent_at([i as f32 * 100.0, 0.0, 0.0], [0.0, 0.0, 1.0], 20.0, DENT_MAX_DEPTH));
+            dmg.add_dent(dent_at([i as f32 * 100.0, 0.0, 0.0], [0.0, 0.0, 1.0], 20.0, DENT_MAX_DEPTH), &D);
         }
-        assert_eq!(dmg.severity(), 1.0);
+        assert_eq!(dmg.severity(&D), 1.0);
         let rev = dmg.revision;
         assert!(dmg.clear());
         assert!(dmg.dents.is_empty());
@@ -408,9 +462,9 @@ mod tests {
     #[test]
     fn invalid_dents_are_rejected() {
         let mut dmg = VehicleDamage::default();
-        assert!(!dmg.add_dent(dent_at([f32::NAN, 0.0, 0.0], [1.0, 0.0, 0.0], 20.0, 1.0)));
-        assert!(!dmg.add_dent(dent_at([0.0; 3], [0.0, 0.0, 0.0], 20.0, 1.0)));
-        assert!(!dmg.add_dent(dent_at([0.0; 3], [1.0, 0.0, 0.0], 20.0, -1.0)));
+        assert!(!dmg.add_dent(dent_at([f32::NAN, 0.0, 0.0], [1.0, 0.0, 0.0], 20.0, 1.0), &D));
+        assert!(!dmg.add_dent(dent_at([0.0; 3], [0.0, 0.0, 0.0], 20.0, 1.0), &D));
+        assert!(!dmg.add_dent(dent_at([0.0; 3], [1.0, 0.0, 0.0], 20.0, -1.0), &D));
         assert!(dmg.dents.is_empty());
         assert_eq!(dmg.revision, 0);
     }
@@ -470,12 +524,69 @@ mod tests {
     #[test]
     fn from_dents_sanitizes_and_caps() {
         let many = (0..40).map(|i| dent_at([i as f32 * 100.0, 0.0, 0.0], [2.0, 0.0, 0.0], 1000.0, 1000.0));
-        let dmg = VehicleDamage::from_dents(many);
+        let dmg = VehicleDamage::from_dents(many, &D);
         assert_eq!(dmg.dents.len(), MAX_DENTS);
         assert_eq!(dmg.revision, 1);
         assert!(close(dmg.dents[0].radius, DENT_MAX_RADIUS));
         assert!(close(dmg.dents[0].depth, DENT_MAX_DEPTH));
         assert!(close(dmg.dents[0].normal_local[0], 1.0));
-        assert_eq!(VehicleDamage::from_dents([]).revision, 0);
+        assert_eq!(VehicleDamage::from_dents([], &D).revision, 0);
+    }
+
+    #[test]
+    fn default_limits_keep_the_engine_values() {
+        assert_eq!(DentLimits::default(), DentLimits::DEFAULT);
+        assert_eq!(D.max_depth, 0.09 * UNITS_PER_M);
+        assert_eq!(D.max_radius, 0.6 * UNITS_PER_M);
+        assert_eq!(D.depth_per_kmh, 0.2);
+        assert_eq!(DentLimits::from_spec(&phase2d::VehicleDentLimits { max_depth: None, max_radius: None, depth_per_kmh: None }), Ok(D));
+        // A 25 km/h wall hit still leaves ~3.4 units (~5 cm) under the defaults.
+        let (_, depth) = dent_size(25.0, &D).unwrap();
+        assert!(close(depth, 3.4), "depth {depth}");
+    }
+
+    #[test]
+    fn mod_limits_set_the_cap_radius_and_rate() {
+        let deep = DentLimits::from_spec(&phase2d::VehicleDentLimits { max_depth: Some(0.20 * UNITS_PER_M), max_radius: Some(0.75 * UNITS_PER_M), depth_per_kmh: Some(0.45) })
+        .unwrap();
+        let (r, dpt) = dent_size(500.0, &deep).unwrap();
+        assert!(close(r, 0.75 * UNITS_PER_M) && close(dpt, 0.20 * UNITS_PER_M));
+        let (_, d25) = dent_size(25.0, &deep).unwrap();
+        assert!(close(d25, 0.45 * 17.0), "depth {d25}");
+        // Only the given field changes.
+        let wide = DentLimits::from_spec(&phase2d::VehicleDentLimits { max_depth: None, max_radius: Some(0.75 * UNITS_PER_M), depth_per_kmh: None }).unwrap();
+        assert_eq!((wide.max_depth, wide.depth_per_kmh), (D.max_depth, D.depth_per_kmh));
+        // Deepening and severity follow the vehicle's own cap.
+        let mut dmg = VehicleDamage::default();
+        for _ in 0..20 {
+            dmg.add_dent(dent_at([0.0, 100.0, 20.0], [0.0, 1.0, 0.0], 30.0, 5.0), &deep);
+        }
+        assert!(close(dmg.dents[0].depth, deep.max_depth));
+        assert!(dmg.severity(&deep) < 0.2);
+        // A shallower cap never shrinks a dent that is already deeper.
+        assert!(!dmg.add_dent(dent_at([0.0, 100.0, 20.0], [0.0, 1.0, 0.0], 30.0, 5.0), &D));
+        assert!(close(dmg.dents[0].depth, deep.max_depth));
+    }
+
+    #[test]
+    fn out_of_range_limits_are_refused() {
+        for bad in [Some(0.0), Some(-1.0), Some(f32::NAN), Some(f32::INFINITY), Some(1.0e6)] {
+            assert!(DentLimits::from_spec(&phase2d::VehicleDentLimits { max_depth: bad, max_radius: None, depth_per_kmh: None }).is_err(), "{bad:?}");
+            assert!(DentLimits::from_spec(&phase2d::VehicleDentLimits { max_depth: None, max_radius: bad, depth_per_kmh: None }).is_err(), "{bad:?}");
+            assert!(DentLimits::from_spec(&phase2d::VehicleDentLimits { max_depth: None, max_radius: None, depth_per_kmh: bad }).is_err(), "{bad:?}");
+        }
+        // Narrower than the smallest dent; the API's floor is the engine's smallest dent.
+        assert_eq!(phase2d::MIN_DENT_RADIUS_LIMIT, DENT_MIN_RADIUS);
+        assert!(DentLimits::from_spec(&phase2d::VehicleDentLimits { max_depth: None, max_radius: Some(DENT_MIN_RADIUS - 1.0), depth_per_kmh: None }).is_err());
+        assert!(DentLimits::from_spec(&phase2d::VehicleDentLimits { max_depth: None, max_radius: Some(DENT_MIN_RADIUS), depth_per_kmh: None }).is_ok());
+    }
+
+    #[test]
+    fn ceiling_keeps_deep_dents_from_a_save_or_the_host() {
+        let deep = dent_at([0.0; 3], [0.0, 0.0, 1.0], 0.75 * UNITS_PER_M, 0.20 * UNITS_PER_M);
+        let held = VehicleDamage::from_dents([deep], &DentLimits::CEILING);
+        assert_eq!(held.dents[0], deep);
+        let capped = VehicleDamage::from_dents([deep], &D);
+        assert!(close(capped.dents[0].depth, D.max_depth));
     }
 }
