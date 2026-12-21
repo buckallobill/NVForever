@@ -124,7 +124,12 @@ function on_init()
         high = 1,
     })
     for _, path in ipairs(outfits) do
-        assert(cloth.register_outfit(path, true, region, drape))
+        -- Only parts that hang loose move: no half-strength zone beside the legs, and a wider
+        -- clear margin so trouser legs, belts and rigid gear stay skinned.
+        local own = table.clone(region)
+        own.near_leg_looseness = 0
+        own.leg_margin = 3.5
+        assert(cloth.register_outfit(path, true, own, drape))
     end
     for _, entry in ipairs(placed) do
         local panel = table.clone(sheet)
