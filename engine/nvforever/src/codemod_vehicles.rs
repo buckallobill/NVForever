@@ -129,6 +129,16 @@ fn view_rotation(q: [f32; 4]) -> Quat {
     (z_to_y * game_q * z_to_y.conjugate()).normalize()
 }
 
+pub(crate) fn seat_marker_name(index: usize) -> Option<&'static str> {
+    ["seat_driver", "seat_passenger", "seat_rear_l", "seat_rear_r"].get(index).copied()
+}
+
+/// Undo the asset's forward-axis correction, then convert Bevy axes back to game axes.
+pub(crate) fn chassis_frame(root: Quat, model: Quat) -> Quat {
+    let y_to_z = Quat::from_rotation_x(std::f32::consts::FRAC_PI_2);
+    (y_to_z * root * model.conjugate() * y_to_z.conjugate()).normalize()
+}
+
 fn chassis_transform(pos: [f32; 3], rot: [f32; 4], model_rot: Quat, model_scale: f32) -> Transform {
     Transform {
         translation: nvf_play::space::to_bevy(pos),
@@ -187,30 +197,18 @@ impl CodemodVehiclesRenderState {
     ) -> Option<nvf_play::codemod_ride::RidePose> {
         let (token, seat_idx) = bridge.player_seat_info()?;
         let rv = self.vehicles.get(&token)?;
-        let seat_name = match seat_idx {
-            0 => "seat_driver",
-            1 => "seat_passenger",
-            2 => "seat_rear_l",
-            3 => "seat_rear_r",
-            _ => "seat_driver",
-        };
-        let &(seat_entity, _) = rv.parts.get(seat_name)?;
         let root_gt = globals.get(rv.root).ok()?;
-        let seat_gt = globals.get(seat_entity).ok()?;
         let (_, root_rot, root_pos) = root_gt.to_scale_rotation_translation();
-        let rider = Vec3::from_array(nvf_play::space::to_game(seat_gt.translation()));
         let origin = Vec3::from_array(nvf_play::space::to_game(root_pos));
-
-        // If the `.glb` is +X forward (matching moto.glb), `bike_frame_from_rotation` maps
-        // Bevy (+Z, +X, +Y) -> game (right, forward, up). Otherwise derive directly from -Z fwd.
-        let bike_frame = if rv.model_rot != Quat::IDENTITY {
-            nvf_play::codemod_ride::bike_frame_from_rotation(root_rot)
+        let bike_frame = chassis_frame(root_rot, rv.model_rot);
+        let seat = seat_marker_name(seat_idx)
+            .and_then(|name| rv.parts.get(name))
+            .and_then(|&(entity, _)| globals.get(entity).ok());
+        let rider = if let Some(marker) = seat {
+            Vec3::from_array(nvf_play::space::to_game(marker.translation()))
         } else {
-            Quat::from_mat3(&Mat3::from_cols(
-                Vec3::from_array(nvf_play::space::to_game(root_rot * Vec3::X)),
-                Vec3::from_array(nvf_play::space::to_game(root_rot * Vec3::NEG_Z)),
-                Vec3::from_array(nvf_play::space::to_game(root_rot * Vec3::Y)),
-            ))
+            let snap = bridge.vehicles_snapshot().into_iter().find(|s| s.token == token)?;
+            origin + bike_frame * Vec3::from_array(snap.seats.get(seat_idx)?.local_pos)
         };
         let fwd = bike_frame * Vec3::Y;
         let up = bike_frame * Vec3::Z;
@@ -653,6 +651,18 @@ mod tests {
         assert_eq!(scaled, (detected.0, 35.0));
         let facing = ModelTransform { scale: None, forward: Some(ModelForward::NegZ) };
         assert_eq!(model_convention(&wheels, &facing), (Quat::IDENTITY, 70.0));
+    }
+
+    #[test]
+    fn seat_frame_follows_drawn_chassis_for_every_model_forward_axis() {
+        let frame = Quat::from_rotation_z(1.2) * Quat::from_rotation_x(-0.3);
+        for turns in [0.0, 1.0, -1.0, 2.0] {
+            let model = Quat::from_rotation_y(turns * std::f32::consts::FRAC_PI_2);
+            let drawn = chassis_transform([0.0; 3], frame.to_array(), model, 70.0);
+            let seat = chassis_frame(drawn.rotation, model);
+            assert!((seat * Vec3::Y).distance(frame * Vec3::Y) < 1e-5);
+            assert!((seat * Vec3::Z).distance(frame * Vec3::Z) < 1e-5);
+        }
     }
 
     #[test]
