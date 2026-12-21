@@ -259,6 +259,7 @@ pub struct NpcDef {
     pub key: String,
     pub clone_from: Option<u32>,
     pub name: String,
+    pub face_from: Option<u32>,
     pub race: Option<u32>,
     pub female: bool,
     pub level: u16,
@@ -645,6 +646,9 @@ pub fn validate_runtime_form_spec(spec: &RuntimeFormSpec) -> Result<(), String> 
             }
         }
         RuntimeFormSpec::Npc(d) => {
+            if d.face_from == Some(0) {
+                return Err("face_from must be an NPC base".into());
+            }
             if d.race == Some(0) {
                 return Err("npc race must be non-zero when provided".to_string());
             }
@@ -1003,6 +1007,8 @@ pub enum Phase2cAction {
 
 /// Engine bridge for Code Mods 0.2 Phase 2C.
 pub trait Phase2cHost: Send + Sync {
+    fn reference_handle(&self, _owner: &OwnerScope, _raw: u32) -> Option<HandleToken> { None }
+
     /// Allocate or return the existing durable runtime FormID for `(mod_id, key)`.
     /// Called during `define-*` before committing the transaction; if the transaction
     /// rolls back, the FormID binding remains reserved cleanly without publishing the form.

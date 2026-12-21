@@ -960,6 +960,12 @@ impl Phase2cBridge {
 }
 
 impl Phase2cHost for Phase2cBridge {
+    fn reference_handle(&self, owner: &OwnerScope, raw: u32) -> Option<HandleToken> {
+        let alias = self.resolve_bridge_ref(raw);
+        self.state.lock().ok()?.spawned_refs.get(&alias)
+            .filter(|rec| &rec.owner == owner).map(|rec| rec.token)
+    }
+
     fn allocate_runtime_form(
         &self,
         mod_id: &str,
@@ -1686,6 +1692,12 @@ pub(crate) fn sync_phase2c_world(
                     if let Some(race) = npc.race {
                         def.race = Some(FormId(race));
                     }
+                    // The resident assembler uses the donor's complete NPC_ appearance.
+                    // Keep simulation sex and race consistent with that skeleton.
+                    if let Some(donor) = npc.face_from.and_then(|id| rt.game.data.actors.get(&FormId(id))) {
+                        def.race = donor.race;
+                        def.female = donor.female;
+                    }
                     def.factions = npc
                         .factions
                         .iter()
@@ -1699,7 +1711,7 @@ pub(crate) fn sync_phase2c_world(
                 .data
                 .upsert_runtime_form_meta(fid, sig, edid, full_name, actor_def);
             if let Some(RuntimeFormSpec::Npc(npc)) = &spec_opt {
-                if let Some(src) = npc.clone_from {
+                if let Some(src) = npc.face_from.filter(|id| rt.game.data.sig(FormId(*id)) == Some(*b"NPC_")).or(npc.clone_from) {
                     rt.game.data.set_runtime_template_base(fid, src);
                 }
             }
@@ -2521,6 +2533,14 @@ mod tests {
             st.world_to_bridge.insert(live_target, bridge_target);
         }
 
+        bridge.set_active_dialogue(Some(ActiveCodemodDialogue {
+            owner_mod_id: "sample".into(), root_token: None, npc: bridge_actor,
+            speaker_name: "Scout".into(), node_id: "root".into(), line_text: None,
+            line_remaining: 1.0, choices: vec![], selected: 0, close_after_line: false,
+        }));
+        assert_eq!(bridge.active_dialogue_world_npc(), Some((live_actor, "Scout".into(), true)));
+        bridge.set_active_dialogue(None);
+
         // Register activator prompt, dialogue root, companion, and Follow(bridge_actor -> bridge_target).
         bridge.apply_actions(&[
             Phase2cAction::Command(Phase2cCommand::RegisterActivatorPrompt {
@@ -2967,6 +2987,31 @@ mod tests {
         let plugins = crate::save::plugin_list(&world.resource::<crate::PlayWorld>().0);
         let (_header, body, _) = crate::save::read_for_load(&path, &plugins).unwrap();
         body
+    }
+
+    #[test]
+    fn face_donor_overrides_clone_for_rendering_and_actor_traits() {
+        use bevy::ecs::system::RunSystemOnce;
+        let dir = tempfile::tempdir().unwrap();
+        let bridge = Phase2cBridge::default();
+        let mut world = build_actor_play_world(dir.path(), &bridge);
+        let form_id = bridge.allocate_runtime_form("sample", "scout", RuntimeFormKind::Npc).unwrap();
+        bridge.apply_actions(&[Phase2cAction::Command(Phase2cCommand::DefineRuntimeForm {
+            owner: test_owner("sample", 1), token: HandleToken::new(42).unwrap(), form_id,
+            spec: RuntimeFormSpec::Npc(fnv_codemod::phase2c::NpcDef {
+                key: "scout".into(), name: "Scout".into(), clone_from: Some(SYNC_BOONE_BASE),
+                face_from: Some(SYNC_NPC_BASE), race: Some(123), female: true,
+                level: 1, health: None, factions: vec![], inventory: vec![],
+            }),
+        })]);
+        world.run_system_once(sync_phase2c_world).unwrap();
+        let script = world.resource::<crate::script::ScriptState>();
+        let data = &script.rt.as_ref().unwrap().game.data;
+        assert_eq!(data.runtime_template_base(FormId(form_id)), Some(SYNC_NPC_BASE));
+        let actor = data.runtime_actor(FormId(form_id)).unwrap();
+        let donor = data.runtime_actor(FormId(SYNC_NPC_BASE)).unwrap();
+        assert_eq!((actor.race, actor.female), (donor.race, donor.female));
+        assert_eq!(data.name(FormId(form_id)), "Scout");
     }
 
     #[test]

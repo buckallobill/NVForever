@@ -131,6 +131,8 @@ fn normalize_commands(actions: &[Phase2dAction]) -> Vec<String> {
                 Phase2dCommand::SetModelTransform { vehicle_key, transform } => {
                     format!("model:{vehicle_key}:{:?}:{:?}", transform.scale, transform.forward)
                 }
+                Phase2dCommand::SetOwner { kind, id, .. } => format!("owner:{kind}:{id}"),
+                Phase2dCommand::SetPowerLimit { limit, .. } => format!("power:{limit}"),
                 Phase2dCommand::BindObject { persist_id, .. } => format!("bind:{persist_id}"),
                 Phase2dCommand::SetObjectDefinition { persist_id, .. } => format!("definition:{persist_id}"),
                 Phase2dCommand::HoldObject { held, .. } => format!("hold:{held}"),

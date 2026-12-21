@@ -189,6 +189,11 @@ pub struct LockState {
 /// ```
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RefState {
+    /// Party ownership uses the player base for vanilla crime checks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_peer: Option<u8>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub owner_edited: bool,
     pub base: FormId,
     pub cell: Option<FormId>,
     pub pos: [f32; 3],
@@ -1221,6 +1226,7 @@ impl<'a> World<'a> {
             }
         }
         Ok(RefState {
+            owner_peer: None, owner_edited: false,
             base,
             cell: placed.and_then(|p| p.cell),
             pos: placed.map(|p| p.pos).unwrap_or_default(),
@@ -2037,6 +2043,7 @@ impl<'a> World<'a> {
             self.refs.insert(
                 id,
                 RefState {
+                    owner_peer: None, owner_edited: false,
                     base: item,
                     cell: holder.cell,
                     pos,
@@ -3067,6 +3074,7 @@ impl<'a> World<'a> {
         self.refs.insert(
             id,
             RefState {
+                owner_peer: None, owner_edited: false,
                 base,
                 cell,
                 pos,

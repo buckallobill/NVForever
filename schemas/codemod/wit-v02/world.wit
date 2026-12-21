@@ -353,6 +353,8 @@ interface spatial-query {
         material: option<string>,
     }
 
+    record placed-ref { reference: ref-id, base: u32, pos: vec3 }
+    find-refs: func(base-ids: list<u32>, center: vec3, radius: f32, max-count: u32) -> result<list<placed-ref>, error>;
     actors-in-radius: func(pos: vec3, radius: f32, max-count: u32) -> result<list<ref-id>, error>;
     refs-in-radius: func(pos: vec3, radius: f32, form-types: list<string>, max-count: u32) -> result<list<ref-id>, error>;
     find-navmesh-path: func(%from: vec3, to: vec3) -> result<list<vec3>, error>;
@@ -834,10 +836,24 @@ interface content {
         rank: s8,
     }
 
+    // Keep the original record and import for already-built components.
     record npc-def {
         key: string,
         clone-from: option<form-id>,
         name: string,
+        race: option<form-id>,
+        female: bool,
+        level: u16,
+        health: option<f32>,
+        factions: list<npc-faction-rank>,
+        inventory: list<npc-item>,
+    }
+
+    record npc-face-def {
+        key: string,
+        clone-from: option<form-id>,
+        name: string,
+        face-from: option<form-id>,
         race: option<form-id>,
         female: bool,
         level: u16,
@@ -897,6 +913,7 @@ interface content {
     define-perk: func(spec: perk-def) -> result<runtime-form-result, error>;
     define-faction: func(spec: faction-def) -> result<runtime-form-result, error>;
     define-npc: func(spec: npc-def) -> result<runtime-form-result, error>;
+    define-npc-with-face: func(spec: npc-face-def) -> result<runtime-form-result, error>;
     define-world-object: func(spec: world-object-def) -> result<runtime-form-result, error>;
     resolve-runtime-form: func(key: string) -> option<form-id>;
     spawn-world-ref: func(spec: spawn-ref-spec) -> result<spawned-ref-result, error>;
@@ -1295,6 +1312,8 @@ interface vehicles {
         depth-per-kmh: option<f32>,
     }
     set-dent-limits: func(handle: owned-handle, limits: dent-limits) -> result<_, error>;
+    set-power-limit: func(handle: owned-handle, limit: f32) -> result<_, error>;
+    get-power-limit: func(handle: owned-handle) -> result<f32, error>;
     get-vehicle-state: func(handle: owned-handle) -> result<vehicle-state, error>;
     /// Dominant ground and each wheel's ground in vehicle-state order.
     get-vehicle-surfaces: func(handle: owned-handle) -> result<tuple<string, list<string>>, error>;
@@ -1373,6 +1392,13 @@ interface objects {
 
     use content.{spawn-ref-spec};
     use vfx-render.{mesh-instance-spec};
+
+    variant owner-target { reference(u32), handle(owned-handle) }
+    enum owner-kind { none, player, peer, npc, faction }
+    record owner { kind: owner-kind, id: u32 }
+    set-owner: func(target: owner-target, who: owner) -> result<_, error>;
+    get-owner: func(target: owner-target) -> result<owner, error>;
+    report-theft: func(victim: u32, item-name: string, value: u32, pos: option<vec3>) -> result<u32, error>;
 
     record vehicle-spec { key: string, pos: vec3, rot: quat }
     record rig-spec {

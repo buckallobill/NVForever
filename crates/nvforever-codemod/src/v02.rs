@@ -44,10 +44,18 @@ pub mod bindings {
 }
 
 pub use bindings::nvforever::api0_2_0::{
-    ai_patrols, animations, audio_3d, combat_pipeline, content, dialogue_audio, events_v02,
+    ai_patrols, animations, audio_3d, combat_pipeline, dialogue_audio, events_v02,
     hud_overlay, input_camera, mod_scope, modifier_types, physics_movement, quests_world,
     objects, rpg_economy, spatial_query, status_effects, vehicles, vfx_render, weather_sky,
 };
+/// Keep the source-level NPC API while retaining the original wire import for older guests.
+pub mod content {
+    pub use super::bindings::nvforever::api0_2_0::content::*;
+    pub use super::bindings::nvforever::api0_2_0::content::{
+        define_npc_with_face as define_npc, NpcFaceDef as NpcDef,
+    };
+}
+
 pub use modifier_types::{BlendMode, HandleKind, LayerSpec, OwnedHandle};
 pub use weather_sky::{PrecipitationKind, PrecipitationSpec, Rgb, WeatherLayerPatch, WeatherState};
 pub use vfx_render::{
@@ -57,7 +65,8 @@ pub use vfx_render::{
 pub use audio_3d::{MusicLayerSpec, SoundSource};
 pub use physics_movement::{FalloffMode, GroundState, LedgeHit, SweepHit, SwingMode};
 pub use input_camera::{AxisKind, CameraLayerPatch};
-pub use spatial_query::RayHit;
+pub use objects::{Owner, OwnerKind, OwnerTarget};
+pub use spatial_query::{PlacedRef, RayHit};
 pub use events_v02::{
     CraftInfo, CraftOutput, CrosshairTargetInfo, CustomActivateInfo, EffectEndInfo,
     EffectEndReason, EffectTickInfo, EventKindV02, EventV02, FootstepInfo, HackInfo,

@@ -120,6 +120,7 @@ pub struct VehicleRenderItem {
 
 #[derive(Clone, Debug)]
 struct LiveVehicle {
+    power_limit: f32,
     object: Option<SavedObject>,
     parked: bool,
     host_object: Option<(String, Option<String>)>,
@@ -165,6 +166,7 @@ struct LiveVehicle {
     /// guest draws, seats and collides with bound vehicles only; one of its own mod's
     /// vehicles the host has no counterpart for stays hidden and unsimulated.
     coop_net: Option<u64>,
+    local_drive: Option<(f32, crate::vehicle_custom::VehicleOwner)>,
     /// Co-op guest: made by the engine for a host vehicle the guest's own mod did not
     /// spawn (no mod holds its token); gone when the host's is, or when co-op ends.
     coop_proxy: bool,
@@ -178,6 +180,7 @@ const COOP_PROXY_TOKEN_BASE: u64 = 1 << 62;
 /// (`net`, the host's handle token; the mod and key that define it), where, and how it looks.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CoopVehicle {
+    pub power_limit: f32,
     pub object: Option<(String, Option<String>)>,
     pub net: u64,
     pub mod_id: String,
@@ -261,6 +264,7 @@ impl LiveVehicle {
             ai_drive: None,
             ai_drive_dirty: false,
             pending_forces: Vec::new(),
+            power_limit: 1.0,
             pending_torques: Vec::new(),
             seats: vec![None; seat_count],
             part_transforms: BTreeMap::new(),
@@ -284,12 +288,14 @@ impl LiveVehicle {
             damage: VehicleDamage::default(),
             dent_limits: DentLimits::DEFAULT,
             coop_net: None,
+            local_drive: None,
             coop_proxy: false,
         }
     }
 
     /// The host's owner, upgrades, bobblehead and paint (co-op guest).
     fn apply_host_look(&mut self, rec: &CoopVehicle) {
+        self.power_limit = rec.power_limit;
         self.host_object.clone_from(&rec.object);
         let engine = rec.engine_stage.min(crate::vehicle_custom::ENGINE_STAGE_MAX);
         let armor = rec.armor_tier.min(crate::vehicle_custom::ARMOR_TIER_MAX);
@@ -341,6 +347,9 @@ struct Phase2dState {
     pending_npc_dismount_poses: Vec<(u32, [f32; 3])>,
     saved_vehicles: Vec<SavedCodemodVehicle>,
     bindings: BTreeMap<HandleToken, objects::Binding>,
+    transient_owners: BTreeMap<HandleToken, (OwnerScope, crate::vehicle_custom::VehicleOwner)>,
+    pending_ref_owners: BTreeMap<HandleToken, u32>,
+    guest_owners: BTreeMap<(String, String), crate::vehicle_custom::VehicleOwner>,
     backend: Option<Arc<dyn ObjectBackend>>,
     guest_data: BTreeMap<(String, String), String>,
     // Restore the guest's local records when the host's pose, look and dents stop applying.
@@ -362,6 +371,16 @@ struct Phase2dState {
     /// Co-op guest: the host vehicles (`coop_net`) the local mod repaired.
     guest_repair_requests: Vec<u64>,
     next_proxy_token: u64,
+}
+
+fn reference_owner(who: crate::vehicle_custom::VehicleOwner) -> (Option<FormId>, Option<u8>) {
+    use crate::vehicle_custom::VehicleOwner;
+    match who {
+        VehicleOwner::None => (None, None),
+        VehicleOwner::Player => (Some(FormId::PLAYER_BASE), None),
+        VehicleOwner::CoopPlayer(p) => (Some(FormId::PLAYER_BASE), Some(p)),
+        VehicleOwner::Npc(n) | VehicleOwner::Faction(n) => (Some(FormId(n)), None),
+    }
 }
 
 impl Phase2dState {
@@ -503,6 +522,25 @@ impl Phase2dState {
 
     fn apply_command(&mut self, owner: OwnerScope, cmd: Phase2dCommand) {
         match cmd {
+            Phase2dCommand::SetOwner { token, kind, id, reference } => {
+                if self.coop_guest_mode { return; }
+                let who = crate::vehicle_custom::VehicleOwner::parse(&kind, id);
+                if let Some(v) = self.vehicles.get_mut(&token) {
+                    if v.owner == owner { v.vehicle_owner = who; }
+                } else if let Some(b) = self.bindings.get_mut(&token) {
+                    if b.owner == owner { b.gameplay_owner = who; }
+                } else {
+                    self.transient_owners.insert(token, (owner, who));
+                    if let Some(alias) = reference { self.pending_ref_owners.insert(token, alias); }
+                }
+            }
+            Phase2dCommand::SetPowerLimit { token, limit } => {
+                if !self.coop_guest_mode && (0.0..=1.0).contains(&limit) {
+                    if let Some(v) = self.vehicles.get_mut(&token).filter(|v| v.owner == owner) {
+                        v.power_limit = limit;
+                    }
+                }
+            }
             Phase2dCommand::BindObject {token, persist_id, data, spec} => self.bind(owner, token, persist_id, data, spec),
             Phase2dCommand::SetObjectDefinition {persist_id, asset_path} => {
                 if self.coop_guest_mode { return; }
@@ -753,6 +791,8 @@ impl Phase2dState {
         match event {
             ScopeEvent::HandlesReleased { released, .. } => {
                 for (tok, resource) in released {
+                    self.transient_owners.remove(&tok);
+                    self.pending_ref_owners.remove(&tok);
                     if self.bindings.remove(&tok).is_some() {
                         self.object_events.retain(|(_, event)| event.token != tok);
                         continue;
@@ -770,6 +810,7 @@ impl Phase2dState {
                 }
             }
             ScopeEvent::OwnerRetired { owner, reason, .. } => {
+                self.transient_owners.retain(|_, (scope, _)| scope != &owner);
                 self.retire_bindings(&owner, matches!(reason,
                     fnv_codemod::RetireReason::Reload | fnv_codemod::RetireReason::Unload));
                 let joints_to_retire: Vec<HandleToken> = self
@@ -856,6 +897,7 @@ impl Phase2dBridge {
             .map(|v| {
                 (
                     CoopVehicle {
+                        power_limit: v.power_limit,
                         object: v.object.as_ref().map(|o| (
                             o.persist_id.clone(), o.data.as_ref().filter(|s| s.len() <= 256).cloned(),
                         )),
@@ -909,6 +951,7 @@ impl Phase2dBridge {
             .map(|v| v.token);
         if let Some(tok) = local {
             if let Some(v) = st.vehicles.get_mut(&tok) {
+                v.local_drive = Some((v.power_limit, v.vehicle_owner));
                 v.coop_net = Some(rec.net);
                 v.last_state.pos = rec.pos;
                 v.last_state.rot = rec.rot;
@@ -943,6 +986,10 @@ impl Phase2dBridge {
             st.retire_vehicle(tok);
         } else if let Some(v) = st.vehicles.get_mut(&tok) {
             v.coop_net = None;
+            if let Some((limit, owner)) = v.local_drive.take() {
+                v.power_limit = limit;
+                v.vehicle_owner = owner;
+            }
             v.remote_pose_override = None;
             v.seats.fill(None);
         }
@@ -1033,6 +1080,7 @@ impl Phase2dBridge {
         if st.coop_guest_mode != guest {
             st.coop_guest_mode = guest;
             st.guest_data.clear();
+            st.guest_owners.clear();
             st.guest_seat_requests.clear();
             st.guest_driver_controls = None;
             st.guest_trunk_requests.clear();
@@ -1047,6 +1095,10 @@ impl Phase2dBridge {
                 for v in st.vehicles.values_mut() {
                     v.remote_pose_override = None;
                     v.coop_net = None;
+                    if let Some((limit, owner)) = v.local_drive.take() {
+                        v.power_limit = limit;
+                        v.vehicle_owner = owner;
+                    }
                 }
             }
             // Every body is made again: dynamic alone, a kinematic proxy as a guest.
@@ -1578,12 +1630,37 @@ impl Phase2dBridge {
         st.holding_player_seat = false;
         st.object_events.clear();
         st.bindings.clear();
+        st.transient_owners.clear();
+        st.pending_ref_owners.clear();
         st.guest_data.clear();
+        st.guest_owners.clear();
         st.saved_vehicles = section.map(|s| s.vehicles).unwrap_or_default();
     }
 }
 
 impl Phase2dHost for Phase2dBridge {
+    fn object_owner(&self, owner: &OwnerScope, token: HandleToken) -> (&'static str, u32) {
+        let st = self.lock();
+        if let Some(v) = st.vehicles.get(&token).filter(|v| &v.owner == owner) {
+            return v.vehicle_owner.as_parts();
+        }
+        if let Some(b) = st.bindings.get(&token).filter(|b| &b.owner == owner) {
+            return if st.coop_guest_mode {
+                st.guest_owners.get(&(owner.mod_id.to_string(), b.object.persist_id.clone()))
+                    .copied().map_or(("none", 0), |who| who.as_parts())
+            } else { b.gameplay_owner.as_parts() };
+        }
+        st.transient_owners.get(&token).filter(|(scope, _)| scope == owner)
+            .map_or(("none", 0), |(_, who)| who.as_parts())
+    }
+
+    fn is_guest(&self) -> bool { self.lock().coop_guest_mode }
+
+    fn power_limit(&self, owner: &OwnerScope, token: HandleToken) -> Result<f32, String> {
+        self.lock().vehicles.get(&token).filter(|v| &v.owner == owner)
+            .map(|v| v.power_limit).ok_or_else(|| "unknown vehicle".into())
+    }
+
     fn object_load_failed(&self, owner: &OwnerScope, token: HandleToken) -> bool {
         let mut st = self.lock();
         let Some(b) = st.bindings.get_mut(&token).filter(|b| &b.owner == owner) else { return false };
@@ -2167,6 +2244,7 @@ pub(crate) fn pre_physics_vehicles(
             v.ai_drive_dirty = false;
             continue;
         }
+        phys.world.set_vehicle_power_limit(v.phys_id, v.power_limit);
         if just_spawned || v.ai_drive_dirty {
             v.ai_drive_dirty = false;
             if let Some(ref ai) = v.ai_drive {
@@ -2468,10 +2546,28 @@ pub(crate) fn post_physics_vehicles(
     {
         let mut st = bridge.lock();
         if let (Some(sim), Some(content)) = (sim.as_deref_mut(), p2c.as_deref()) {
+            let pending = std::mem::take(&mut st.pending_ref_owners);
+            for (token, alias) in pending {
+                if let Some(&(_, who)) = st.transient_owners.get(&token) {
+                    let id = content.resolve_world_ref(alias);
+                    if id == alias {
+                        st.pending_ref_owners.insert(token, alias);
+                    } else if let Ok(s) = sim.world.get(FormId(id)) {
+                        (s.extra.owner, s.owner_peer) = reference_owner(who);
+                    }
+                }
+            }
             for b in st.bindings.values_mut().filter(|b| b.loaded) {
                 if let ObjectSpec::WorldRef {alias, spec} = &mut b.spec {
                     let id = content.resolve_world_ref(*alias);
                     if id != *alias {
+                        let (owner, peer) = reference_owner(b.gameplay_owner);
+                        if sim.world.peek(FormId(id)).is_some_and(|s| (s.extra.owner, s.owner_peer) != (owner, peer)) {
+                            if let Ok(s) = sim.world.get(FormId(id)) {
+                                s.extra.owner = owner;
+                                s.owner_peer = peer;
+                            }
+                        }
                         if b.restore_values {
                             if let Ok(reference) = sim.world.get(FormId(id)) {
                                 reference.actor_values.extend(b.object.actor_values.clone());
@@ -2907,7 +3003,7 @@ mod tests {
                 object: None,
                 mod_id: "vehicle-a".into(), vehicle_key: "buggy".into(), pos: [0.0; 3],
                 rot: [0.0, 0.0, 0.0, 1.0], trunk_items: vec![SavedVehicleTrunkItem { item: 0x1234, count: 9 }],
-                owner_kind: None, owner_id: None, engine_stage: 0, bobblehead: false,
+                owner_kind: None, owner_id: None, power_limit: None, engine_stage: 0, bobblehead: false,
                 armor_tier: 0, storage_tier: 0, paint_rgb: None, paint_stage: 0,
                 paint_material: None, paint_dir: None, dents: Vec::new(),
             }],
@@ -2959,7 +3055,7 @@ mod tests {
                 mod_id: "vehicle-a".into(), vehicle_key: "buggy".into(),
                 pos: [1.0, 2.0, 3.0], rot: [0.0, 0.0, 0.0, 1.0],
                 trunk_items: vec![SavedVehicleTrunkItem { item: item_id.0, count: 7 }],
-                owner_kind: None, owner_id: None, engine_stage: 0, bobblehead: false,
+                owner_kind: None, owner_id: None, power_limit: None, engine_stage: 0, bobblehead: false,
                 armor_tier: 0, storage_tier: 0, paint_rgb: None, paint_stage: 0,
                 paint_material: None, paint_dir: None, dents: Vec::new(),
             }],
@@ -3109,7 +3205,7 @@ mod tests {
                 rot: [0.0, 0.0, 0.0, 1.0],
                 trunk_items: vec![SavedVehicleTrunkItem { item: 0x00015169, count: 7 }],
                 owner_kind: None,
-                owner_id: None,
+                owner_id: None, power_limit: None,
                 engine_stage: 0,
                 bobblehead: false,
                 armor_tier: 0,
@@ -3204,7 +3300,7 @@ mod tests {
                     .map(|item| SavedVehicleTrunkItem { item, count: 1 })
                     .collect(),
                 owner_kind: None,
-                owner_id: None,
+                owner_id: None, power_limit: None,
                 engine_stage: 0,
                 bobblehead: false,
                 armor_tier: 0,
@@ -3820,6 +3916,36 @@ mod tests {
         token
     }
 
+    #[test]
+    fn power_limit_survives_save_and_rejects_guest_and_invalid_writes() {
+        let own = owner("sample");
+        let host = Phase2dBridge::new();
+        define(&host, &own, false);
+        let token = spawn(&host, &own, 1);
+        let set = |bridge: &Phase2dBridge, token, limit| {
+            bridge.lock().apply_command(own.clone(), Phase2dCommand::SetPowerLimit { token, limit });
+        };
+        assert_eq!(host.power_limit(&own, token), Ok(1.0));
+        set(&host, token, 0.0);
+        set(&host, token, f32::NAN);
+        assert_eq!(heard_from(&host)[0].power_limit, 0.0);
+        let play = crate::script_draw::tests::play_over(&[]);
+        let sim = crate::sim::SimState::new(play.lo, play.schema, play.index);
+        host.restore_from_save(host.build_save_section(&sim));
+        define(&host, &own, false);
+        let restored = spawn(&host, &own, 2);
+        assert_eq!(host.power_limit(&own, restored), Ok(0.0));
+        let guest = Phase2dBridge::new();
+        define(&guest, &own, false);
+        let copy = spawn(&guest, &own, 3);
+        guest.set_coop_guest_mode(true);
+        guest.coop_apply_host_vehicle(&heard_from(&host)[0]);
+        set(&guest, copy, 1.0);
+        assert_eq!(guest.power_limit(&own, copy), Ok(0.0));
+        guest.set_coop_guest_mode(false);
+        assert_eq!(guest.power_limit(&own, copy), Ok(1.0));
+    }
+
     /// The host's records of its vehicles, over the wire as a guest hears them.
     fn heard_from(host: &Phase2dBridge) -> Vec<CoopVehicle> {
         host.coop_host_vehicles()
@@ -3916,6 +4042,7 @@ mod tests {
         let token = spawn(&guest, &own, 7);
         guest.set_coop_guest_mode(true);
         let rec = CoopVehicle {
+            power_limit: 0.5,
             object: None,
             net: 42,
             mod_id: "veh-mod".into(),

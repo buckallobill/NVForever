@@ -308,6 +308,8 @@ pub fn validate_object(id: &str, data: Option<&str>) -> Result<(), String> {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Phase2dCommand {
+    SetOwner { token: HandleToken, kind: String, id: u32, reference: Option<u32> },
+    SetPowerLimit { token: HandleToken, limit: f32 },
     BindObject { token: HandleToken, persist_id: String, data: Option<String>, spec: ObjectSpec },
     SetObjectDefinition { persist_id: String, asset_path: String },
     SpawnPersistentVehicle {
@@ -501,6 +503,13 @@ pub fn validate_dent_limits(limits: &VehicleDentLimits) -> Result<(), String> {
 }
 
 pub trait Phase2dHost: Send + Sync {
+    fn object_owner(&self, _owner: &OwnerScope, _token: HandleToken) -> (&'static str, u32) {
+        ("none", 0)
+    }
+    fn is_guest(&self) -> bool { false }
+    fn power_limit(&self, _owner: &OwnerScope, _token: HandleToken) -> Result<f32, String> {
+        Err("vehicle unavailable".into())
+    }
     /// Keep the reservation if a persistent asset failed to materialize.
     fn object_load_failed(&self, _owner: &OwnerScope, _token: HandleToken) -> bool { false }
     fn before_object_reload(&self, _mod_id: &str, _world: &fnv_sim::world::World<'_>) {}

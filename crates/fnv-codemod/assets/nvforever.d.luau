@@ -636,7 +636,7 @@ declare content: {
     define_misc: (spec: { [string]: any }) -> (RuntimeFormResult?, HostError?),
     define_perk: (spec: { [string]: any }) -> (RuntimeFormResult?, HostError?),
     define_faction: (spec: { [string]: any }) -> (RuntimeFormResult?, HostError?),
-    define_npc: (spec: { [string]: any }) -> (RuntimeFormResult?, HostError?),
+    define_npc: (spec: { face_from: FormId?, [string]: any }) -> (RuntimeFormResult?, HostError?),
     define_world_object: (spec: { [string]: any }) -> (RuntimeFormResult?, HostError?),
     resolve_runtime_form: (key: string) -> FormId?,
     spawn_world_ref: (spec: { base: FormId, cell: FormId?, position: Vec3, rotation: Vec3?, scale: number? }) -> (SpawnedRefResult?, HostError?),
@@ -697,7 +697,22 @@ export type VehiclePropTransform = {
     scale: (number | Vec3)?,
 }
 
+export type ObjectOwner = { kind: "none" | "player" | "peer" | "npc" | "faction", id: number }
+declare ownership: {
+    set_owner: (target: FormId | OwnedHandle, owner: ObjectOwner) -> (boolean?, HostError?),
+    get_owner: (target: FormId | OwnedHandle) -> (ObjectOwner?, HostError?),
+}
+declare crime: {
+    report_theft: (spec: { victim: FormId, item_name: string, value: number, pos: Vec3? }) -> (number?, HostError?),
+}
+
+declare world: {
+    find_refs: (spec: { base_ids: { FormId }, center: Vec3, radius: number, max: number? }) -> ({ { ref: FormId, base: FormId, pos: Vec3 } }?, HostError?),
+}
+
 declare vehicles: {
+    set_power_limit: (handle: OwnedHandle, limit: number) -> (boolean?, HostError?),
+    get_power_limit: (handle: OwnedHandle) -> (number?, HostError?),
     attach_prop: (vehicle: OwnedHandle, spec: { asset: string, part: string?, local_transform: VehiclePropTransform, visible: boolean?, tint: Rgb? }) -> (OwnedHandle?, HostError?),
     update_prop: (handle: OwnedHandle, local_transform: VehiclePropTransform, visible: boolean) -> (boolean?, HostError?),
     detach_prop: (handle: OwnedHandle) -> (boolean?, HostError?),

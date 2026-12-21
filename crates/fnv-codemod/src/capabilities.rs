@@ -107,12 +107,13 @@ pub const CAPABILITIES: &[CapabilityDescriptor] = &[
             "globals",
             "spatial-query",
             "spatial-query-ext",
+            "objects",
         ],
     ),
     v01(
         "game.write",
         "Change the game world",
-        &["refs", "actors", "inventory", "quests", "globals", "script"],
+        &["refs", "actors", "inventory", "quests", "globals", "script", "objects"],
     ),
     v01(
         "events",
@@ -465,6 +466,11 @@ pub(crate) fn import_rule(
 /// interface whose members are unknown.
 pub(crate) fn import_permission(interface: &str, function: Option<&str>) -> Option<&'static str> {
     match interface {
+        "objects" => match function {
+            Some("set-owner" | "report-theft") => Some("game.write"),
+            Some("get-owner") => Some("game.read"),
+            _ => None,
+        },
         "forms" => Some("game.read"),
         "refs" | "actors" | "inventory" | "quests" | "globals" => match function {
             Some(
@@ -679,6 +685,14 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("unknown permission"));
+    }
+
+    #[test]
+    fn ownership_imports_separate_reads_from_authoritative_writes() {
+        assert_eq!(import_permission("objects", Some("get-owner")), Some("game.read"));
+        assert_eq!(import_permission("objects", Some("set-owner")), Some("game.write"));
+        assert_eq!(import_permission("objects", Some("report-theft")), Some("game.write"));
+        assert_eq!(import_permission("objects", Some("spawn")), None);
     }
 
     #[test]

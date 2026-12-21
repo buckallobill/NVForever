@@ -67,6 +67,8 @@ const VIEW_OPEN_WAIT: f32 = 3.0;
 /// The messages of [`game::VEHICLES`].
 #[derive(Clone, Debug, PartialEq)]
 pub enum Msg {
+    ObjectOwner { mod_id: String, id: String, owner: VehicleOwner },
+    RefOwner { reference: u32, owner: u32, peer: Option<u8> },
     ObjectData { mod_id: String, id: String, data: Option<String> },
     /// Host-only presentation. Health travels exclusively through combat.
     ActorMotion { actor: u32, point: [f32; 3], dv: [f32; 3], fallen: bool },
@@ -97,6 +99,10 @@ pub enum Msg {
 const TAG_VEHICLE: u8 = 1;
 const TAG_OBJECT: u8 = 7;
 const TAG_DATA: u8 = 8;
+const TAG_OWNER: u8 = 16;
+const TAG_REF_OWNER: u8 = 17;
+const TAG_LIMITED: u8 = 18;
+const TAG_LIMITED_OBJECT: u8 = 19;
 const TAG_GONE: u8 = 2;
 const TAG_DENTS: u8 = 3;
 const TAG_TRUNK: u8 = 4;
@@ -168,7 +174,7 @@ fn owner_of(kind: u8, id: u32) -> Option<VehicleOwner> {
 impl Msg {
     /// Whether only the host sends it.
     pub fn from_host(&self) -> bool {
-        matches!(self, Msg::ObjectData { .. } | Msg::ActorMotion { .. } | Msg::Vehicle(_) | Msg::Gone { .. } | Msg::Dents { .. } | Msg::Trunk { .. } | Msg::Granted { .. })
+        matches!(self, Msg::ObjectOwner { .. } | Msg::RefOwner { .. } | Msg::ObjectData { .. } | Msg::ActorMotion { .. } | Msg::Vehicle(_) | Msg::Gone { .. } | Msg::Dents { .. } | Msg::Trunk { .. } | Msg::Granted { .. })
     }
 
     pub fn encode(&self) -> Vec<u8> {
@@ -180,18 +186,26 @@ impl Msg {
                     w.f32(c);
                 }
             }
+            Msg::ObjectOwner { mod_id, id, owner } => {
+                let (kind, raw) = owner_parts(*owner);
+                w.u8(TAG_OWNER).str(mod_id).str(id).u8(kind).u32(raw);
+            }
+            Msg::RefOwner { reference, owner, peer } => {
+                w.u8(TAG_REF_OWNER).u32(*reference).u32(*owner).u8(u8::from(peer.is_some()));
+                if let Some(p) = peer { w.u8(*p); }
+            }
             Msg::ObjectData { mod_id, id, data } => {
                 w.u8(TAG_DATA).str(mod_id).str(id).u8(u8::from(data.is_some()));
                 if let Some(s) = data { w.str(s); }
             }
             Msg::Vehicle(v) => {
                 if let Some((id, data)) = &v.object {
-                    w.u8(TAG_OBJECT).str(id).u8(u8::from(data.is_some()));
+                    w.u8(if v.power_limit == 1.0 { TAG_OBJECT } else { TAG_LIMITED_OBJECT }).str(id).u8(u8::from(data.is_some()));
                     if let Some(s) = data {
                         w.str(s);
                     }
                 } else {
-                    w.u8(TAG_VEHICLE);
+                    w.u8(if v.power_limit == 1.0 { TAG_VEHICLE } else { TAG_LIMITED });
                 }
                 w_u64(&mut w, v.net);
                 w.str(&v.mod_id).str(&v.vehicle_key);
@@ -202,6 +216,7 @@ impl Msg {
                     w.f32(c);
                 }
                 let (kind, id) = owner_parts(v.owner);
+                if v.power_limit != 1.0 { w.f32(v.power_limit); }
                 w.u8(kind).u32(id).u8(v.engine_stage).u8(v.armor_tier).u8(v.storage_tier);
                 w.str(v.bobble_asset.as_deref().unwrap_or("")).str(v.bobble_marker.as_deref().unwrap_or(""));
                 match &v.paint {
@@ -266,6 +281,22 @@ impl Msg {
     pub fn decode(blob: &[u8]) -> Option<Msg> {
         let mut r = R(blob);
         let msg = match r.u8()? {
+            TAG_OWNER => {
+                let mod_id = r_key(&mut r)?;
+                let id = std::str::from_utf8(r.bytes()?).ok()?.to_owned();
+                if id.is_empty() || id.len() > 64 { return None; }
+                let owner = owner_of(r.u8()?, r.u32()?)?;
+                Msg::ObjectOwner { mod_id, id, owner }
+            }
+            TAG_REF_OWNER => {
+                let reference = r.u32()?;
+                let owner = r.u32()?;
+                let peer = match r.u8()? { 0 => None, 1 => Some(r.u8()?), _ => return None };
+                if reference == 0 || FormId(reference).is_dynamic() || peer.is_some() && owner != FormId::PLAYER_BASE.0 {
+                    return None;
+                }
+                Msg::RefOwner { reference, owner, peer }
+            }
             TAG_DATA => {
                 let mod_id = r_key(&mut r)?;
                 let id = std::str::from_utf8(r.bytes()?).ok()?.to_owned();
@@ -289,8 +320,8 @@ impl Msg {
                 }
                 Msg::ActorMotion { actor, point, dv, fallen }
             }
-            tag @ (TAG_VEHICLE | TAG_OBJECT) => {
-                let object = if tag == TAG_OBJECT {
+            tag @ (TAG_VEHICLE | TAG_OBJECT | TAG_LIMITED | TAG_LIMITED_OBJECT) => {
+                let object = if matches!(tag, TAG_OBJECT | TAG_LIMITED_OBJECT) {
                     let id = std::str::from_utf8(r.bytes()?).ok()?.to_owned();
                     let data = match r.u8()? {
                         0 => None,
@@ -312,6 +343,8 @@ impl Msg {
                 if !valid_pos(pos) || !valid_quat(rot) {
                     return None;
                 }
+                let power_limit = if matches!(tag, TAG_LIMITED | TAG_LIMITED_OBJECT) { r.f32()? } else { 1.0 };
+                if !(0.0..=1.0).contains(&power_limit) { return None; }
                 let kind = r.u8()?;
                 let id = r.u32()?;
                 let owner = owner_of(kind, id)?;
@@ -335,6 +368,7 @@ impl Msg {
                     _ => return None,
                 };
                 Msg::Vehicle(CoopVehicle {
+                    power_limit,
                     object,
                     net,
                     mod_id,
@@ -673,6 +707,8 @@ pub struct CoopVehicles {
     resend: f32,
     synced: BTreeSet<u8>,
     sent: BTreeMap<u64, CoopVehicle>,
+    object_owners: BTreeMap<(String, String), VehicleOwner>,
+    ref_owners: BTreeMap<FormId, (Option<FormId>, Option<u8>)>,
     object_data: BTreeMap<(String, String), String>,
     dents_sent: BTreeMap<u64, Vec<Dent>>,
     trunks: HostTrunks,
@@ -870,6 +906,8 @@ fn leave_host(share: &mut CoopVehicles, bridge: &Phase2dBridge, sim: &mut crate:
     share.synced.clear();
     share.sent.clear();
     share.object_data.clear();
+    share.object_owners.clear();
+    share.ref_owners.clear();
     share.dents_sent.clear();
     share.trunk_sent.clear();
 }
@@ -888,6 +926,12 @@ fn leave_guest(
     if let Some(v) = share.view.take() {
         close_view_menu(menu, v.container, state, next);
         drop_view(sim, v.container);
+    }
+    for (id, (owner, peer)) in std::mem::take(&mut share.ref_owners) {
+        if let Ok(state) = sim.world.get(id) {
+            state.extra.owner = owner;
+            state.owner_peer = peer;
+        }
     }
     share.heard.clear();
     share.heard_dents.clear();
@@ -955,7 +999,7 @@ fn host_tick(
                     }
                 }
                 // The host's own kinds; the guard drops them from a guest.
-                Msg::ObjectData { .. } | Msg::ActorMotion { .. } | Msg::Vehicle(_) | Msg::Gone { .. } | Msg::Dents { .. } | Msg::Trunk { .. } | Msg::Granted { .. } => {}
+                Msg::ObjectOwner { .. } | Msg::RefOwner { .. } | Msg::ObjectData { .. } | Msg::ActorMotion { .. } | Msg::Vehicle(_) | Msg::Gone { .. } | Msg::Dents { .. } | Msg::Trunk { .. } | Msg::Granted { .. } => {}
             }
         }
         // Every viewer sees each trunk as it is now (the host's own moves included).
@@ -987,6 +1031,27 @@ fn host_tick(
     let again = share.resend >= RESEND_EVERY;
     if again {
         share.resend = 0.0;
+    }
+    let owners = bridge.coop_object_owners();
+    for (key, &owner) in &owners {
+        if again || !fresh.is_empty() || share.object_owners.get(key) != Some(&owner) {
+            let owner = if owner == VehicleOwner::Player { VehicleOwner::CoopPlayer(me) } else { owner };
+            send_all(tables, &Msg::ObjectOwner { mod_id: key.0.clone(), id: key.1.clone(), owner });
+        }
+    }
+    for (mod_id, id) in share.object_owners.keys().filter(|key| !owners.contains_key(*key)) {
+        send_all(tables, &Msg::ObjectOwner { mod_id: mod_id.clone(), id: id.clone(), owner: VehicleOwner::None });
+    }
+    share.object_owners = owners;
+    for (id, state) in sim.world.changed().filter(|(id, s)| s.owner_edited && !id.is_dynamic()) {
+        let current = (state.extra.owner, state.owner_peer);
+        if again || !fresh.is_empty() || share.ref_owners.get(&id) != Some(&current) {
+            share.ref_owners.insert(id, current);
+            send_all(tables, &Msg::RefOwner {
+                reference: id.0, owner: current.0.map_or(0, |o| o.0),
+                peer: current.1.or_else(|| (current.0 == Some(FormId::PLAYER_BASE)).then_some(me)),
+            });
+        }
     }
     let data = bridge.coop_object_data();
     for ((mod_id, id), value) in &data {
@@ -1153,6 +1218,20 @@ fn guest_tick(
         }
         let Some(msg) = Msg::decode(&blob) else { continue };
         match msg {
+            Msg::ObjectOwner { mod_id, id, owner } => {
+                let owner = if owner == VehicleOwner::CoopPlayer(me) { VehicleOwner::Player } else { owner };
+                bridge.receive_object_owner(mod_id, id, owner);
+            }
+            Msg::RefOwner { reference, owner, peer } => {
+                let id = FormId(reference);
+                if sim.refs.get(id).is_some() {
+                    if let Ok(state) = sim.world.get(id) {
+                        share.ref_owners.entry(id).or_insert((state.extra.owner, state.owner_peer));
+                        state.extra.owner = (owner != 0).then_some(FormId(owner));
+                        state.owner_peer = peer.filter(|p| *p != me);
+                    }
+                }
+            }
             Msg::ObjectData { mod_id, id, data } => bridge.receive_object_data(mod_id, id, data),
             Msg::ActorMotion { .. } => share.motions.push(msg),
             Msg::Vehicle(rec) => {
@@ -1340,6 +1419,7 @@ mod tests {
     #[test]
     fn every_message_round_trips_and_bad_ones_are_refused() {
         let vehicle = CoopVehicle {
+            power_limit: 0.25,
             object: None,
             net: NET,
             mod_id: "moto-test".into(),
@@ -1355,6 +1435,9 @@ mod tests {
             paint: Some(VehiclePaintSpec { rgb: [200, 10, 10], stage: 2, material: "highwayman_atlas".into(), dir: "assets/textures-paint-highwayman".into() }),
         };
         let msgs = vec![
+            Msg::ObjectOwner { mod_id: "sample".into(), id: "one".into(), owner: VehicleOwner::Faction(7) },
+            Msg::RefOwner { reference: 42, owner: FormId::PLAYER_BASE.0, peer: Some(2) },
+            Msg::Vehicle(CoopVehicle { power_limit: 1.0, ..vehicle.clone() }),
             Msg::Vehicle(vehicle.clone()),
             Msg::Vehicle(CoopVehicle {
                 object: Some(("i".repeat(64), Some("x".repeat(256)))),

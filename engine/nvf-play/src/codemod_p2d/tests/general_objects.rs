@@ -44,6 +44,11 @@ fn lifecycle(spec: ObjectSpec, kind: &str, definition: &str) {
             .reconcile_objects(SavedObjectSpace::Exterior(5), |_| resident);
     };
     let first = bind(&own, 1, "state");
+    b.lock().apply_command(own.clone(), Phase2dCommand::SetOwner {
+        token: first, kind: "faction".into(), id: 42, reference: None,
+    });
+    assert_eq!(b.object_owner(&own, first), ("faction", 42));
+    assert_eq!(b.object_owner(&owner("other"), first), ("none", 0));
     assert!(b.validate_object_spawn(&own, "one").is_err());
     step(true);
     assert_eq!(b.take_object_events(&own)[0].token, first);
@@ -123,12 +128,15 @@ fn lifecycle(spec: ObjectSpec, kind: &str, definition: &str) {
     );
     assert_eq!(b.parked_objects(&next).len(), 1);
     let token = bind(&next, 20, "ignored");
+    assert_eq!(b.object_owner(&next, token), ("faction", 42));
     step(true);
     assert_eq!(b.take_object_events(&next)[0].token, token);
     assert_eq!(b.object_data(&next, "one").as_deref(), Some("state"));
     let data = b.coop_object_data();
     assert_eq!(data[&("sample".into(), "one".into())], "state");
     b.set_coop_guest_mode(true);
+    b.receive_object_owner("sample".into(), "one".into(), crate::vehicle_custom::VehicleOwner::Npc(23));
+    assert_eq!(b.object_owner(&next, token), ("npc", 23));
     assert!(b.validate_object_spawn(&next, "two").is_err());
     assert!(b
         .validate_object_write(&next, ObjectTarget::Id("one"))

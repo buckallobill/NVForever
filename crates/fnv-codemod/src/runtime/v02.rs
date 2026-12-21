@@ -18,6 +18,11 @@ use std::collections::BTreeSet;
 wasmtime::component::bindgen!({
     path: "../../schemas/codemod/wit-v02",
     world: "code-mod-host-v02",
+    imports: {
+        "nvforever:api/objects.set-owner": async,
+        "nvforever:api/objects.get-owner": async,
+        "nvforever:api/objects.report-theft": async,
+    },
     exports: { default: async },
     with: {
         "nvforever:api/types@0.1.0": crate::runtime::nvforever::api::types,
@@ -2304,6 +2309,22 @@ impl animations::Host for Data {
 }
 
 impl spatial_query::Host for Data {
+    fn find_refs(&mut self, mut bases: Vec<u32>, center: types::Vec3, radius: f32, max: u32)
+        -> Result<Vec<spatial_query::PlacedRef>, types::Error> {
+        self.v02_stage("spatial-query", "game.read", false)?;
+        let center = from_wit_vec3(center);
+        phase2b::validate_spatial_radius(center, radius, max).map_err(invalid_arg)?;
+        if bases.is_empty() || bases.len() > 64 || bases.contains(&0) {
+            return Err(invalid_arg("expected 1..64 nonzero base IDs".into()));
+        }
+        bases.sort_unstable();
+        bases.dedup();
+        let Some(host) = self.phase2b_host() else { return Ok(Vec::new()) };
+        Ok(host.find_refs(&bases, center, radius, max).into_iter()
+            .map(|(reference, base, pos)| spatial_query::PlacedRef { reference, base, pos: to_wit_vec3(pos) })
+            .collect())
+    }
+
     fn actors_in_radius(
         &mut self,
         pos: types::Vec3,
@@ -3132,10 +3153,22 @@ impl content::Host for Data {
         &mut self,
         spec: content::NpcDef,
     ) -> Result<content::RuntimeFormResult, types::Error> {
+        self.define_npc_with_face(content::NpcFaceDef {
+            key: spec.key, clone_from: spec.clone_from, name: spec.name, face_from: None,
+            race: spec.race, female: spec.female, level: spec.level, health: spec.health,
+            factions: spec.factions, inventory: spec.inventory,
+        })
+    }
+
+    fn define_npc_with_face(
+        &mut self,
+        spec: content::NpcFaceDef,
+    ) -> Result<content::RuntimeFormResult, types::Error> {
         self.define_runtime_form_inner(phase2c::RuntimeFormSpec::Npc(phase2c::NpcDef {
             key: spec.key,
             clone_from: spec.clone_from,
             name: spec.name,
+            face_from: spec.face_from,
             race: spec.race,
             female: spec.female,
             level: spec.level,
@@ -4262,6 +4295,27 @@ fn prop_transform(
 mod persistence;
 
 impl vehicles::Host for Data {
+    fn set_power_limit(&mut self, handle: modifier_types::OwnedHandle, limit: f32) -> Result<(), types::Error> {
+        self.v02_stage("vehicles", "vehicles.control", false)?;
+        let token = self.check_handle(handle, owned_handles::HandleKind::Vehicle)?;
+        if !(0.0..=1.0).contains(&limit) {
+            return Err(invalid_arg("power limit must be in 0..1".into()));
+        }
+        let mut state = self.scope.state();
+        if state.phase2d().is_some_and(|h| h.is_guest()) {
+            return Err(gameplay::error(ErrorCode::Denied, "send a power request to the host"));
+        }
+        state.record_phase2d_command(&self.scope.owner, crate::phase2d::Phase2dCommand::SetPowerLimit { token, limit });
+        Ok(())
+    }
+
+    fn get_power_limit(&mut self, handle: modifier_types::OwnedHandle) -> Result<f32, types::Error> {
+        self.v02_stage("vehicles", "vehicles.control", false)?;
+        let token = self.check_handle(handle, owned_handles::HandleKind::Vehicle)?;
+        self.scope.state().phase2d().ok_or_else(|| invalid_arg("vehicles unavailable".into()))?
+            .power_limit(&self.scope.owner, token).map_err(p2b_host_err)
+    }
+
     fn attach_prop(
         &mut self,
         vehicle: modifier_types::OwnedHandle,

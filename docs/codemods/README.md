@@ -20,6 +20,73 @@ Organizer 2 under `NVForever/CodeMods/<id>/` in the mod's Data tree. New mods
 start disabled. Enable the mod in NVForever and review its permission prompt
 (toggles while in-game apply live without a save reload).
 
+## Gameplay APIs from 0.2
+
+The [0.2 WIT](../../schemas/codemod/wit-v02/world.wit) also applies to later
+versions. Use an updated SDK or script host to access the new calls. Existing
+components retain the original `define-npc` import. In Rust source, set
+`face_from: None` to keep the existing appearance behavior.
+
+### Ownership and theft
+
+`ownership.get_owner(target)` needs `game.read`. Pass a world FormID or a handle
+owned by this mod. With `game.write`, use
+`ownership.set_owner(target, {kind = "faction", id = faction_id})`.
+Kinds are `none`, `player`, `peer` (0–255), `npc` (NPC base), and `faction`.
+Use ID zero for none and player. Clearing a reference's direct owner restores
+vanilla cell inheritance. A peer uses player ownership for vanilla party checks.
+Placed references save their ownership in the world. Vehicles and persistent
+objects save it alongside their data. Other handles retain it for their lifetime.
+
+`crime.report_theft{victim = faction_id, item_name = "Tool", value = 50, pos = point}`
+needs `game.write` and returns the number of witnesses. Supply the victim's NPC
+base or faction. The optional position and cap value describe the theft in the
+karma reason. Vanilla detection checks who sees the player. Crime counts and
+faction reactions follow the ordinary theft rules, including possible karma loss
+when unseen. No inventory stack is created or reclaimed. The legacy script call
+`ReportOwnedTheft` retains its witnessed-only behavior. Rust exposes these calls
+in `v02::objects`.
+
+### Vehicle power
+
+With `vehicles.control`, call `vehicles.set_power_limit(handle, fraction)` and
+`vehicles.get_power_limit(handle)`. The inclusive range is 0–1, initially 1.
+Zero removes forward and reverse propulsion, including AI drive. Steering,
+brakes, momentum and vertical lift remain available. A saved vehicle restores
+its limit. The setter takes effect when the host commits the callback.
+
+### Co-op writes
+
+Only the host sets ownership, reports theft or changes power. In API 0.3+
+with `net.sync`, guests send the requested action and stable object ID through
+[the mod channel](api-0.3.md). For example, a guest can call
+`coop_net.send_to_host("request-use", persist_id, true)`. The host also needs
+`events` and subscribes with `events_v03.subscribe("net-message")`. In that
+handler, validate the sender, distance, inventory and permission
+to use the object, resolve the host's handle and apply the change once.
+A guest cannot grant itself ownership or set an arbitrary limit. Handle tokens
+are local. The host replicates changes to placed refs, persistent objects
+and vehicles, including to joining peers.
+
+### Placed references
+
+With `game.read`, call
+`world.find_refs{base_ids = {base_a, base_b}, center = point, radius = 512, max = 16}`.
+Rust uses `v02::spatial_query::find_refs`. Each Luau row contains `ref`, `base`
+and `pos`. The query scans up to 65,536 entries from the loaded spatial snapshot.
+It skips disabled and dynamic references, filters by 1–64 nonzero bases and
+3D distance in game units (0–100,000), then sorts by distance and reference ID.
+The result limit defaults to 64 and accepts 1–256.
+
+### NPC appearance
+
+With `content.define`, pass `face_from` to `content.define_npc` with an existing
+NPC base FormID. The renderer uses that base's full appearance, including race,
+sex, hair, eyes, head parts and FaceGen. It takes precedence over the appearance
+from `clone_from`. Inventory, factions and name still come from the new
+definition. Use the spawned actor as the dialogue target so the ordinary
+dialogue camera tracks its head.
+
 ## API 0.1
 
 - Guests can log, read deterministic game time, and use a per-mod random stream.

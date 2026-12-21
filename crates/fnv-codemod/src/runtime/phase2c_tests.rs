@@ -468,6 +468,7 @@ fn phase2c_validation_rejects_bad_nif_paths_and_zero_form_ids() {
         key: "n".into(),
         clone_from: None,
         name: "N".into(),
+        face_from: None,
         race: Some(0),
         female: false,
         level: 1,
@@ -481,6 +482,7 @@ fn phase2c_validation_rejects_bad_nif_paths_and_zero_form_ids() {
         key: "n".into(),
         clone_from: None,
         name: "N".into(),
+        face_from: None,
         race: None,
         female: false,
         level: 1,
@@ -489,6 +491,18 @@ fn phase2c_validation_rejects_bad_nif_paths_and_zero_form_ids() {
         inventory: Vec::new(),
     }))
     .is_err());
+}
+
+#[test]
+fn face_donor_is_optional_but_cannot_be_zero() {
+    use crate::phase2c::{validate_runtime_form_spec, NpcDef, RuntimeFormSpec};
+    let mut npc = NpcDef {
+        key: "scout".into(), name: "Scout".into(), clone_from: None, face_from: Some(0),
+        race: None, female: false, level: 1, health: None, factions: vec![], inventory: vec![],
+    };
+    assert!(validate_runtime_form_spec(&RuntimeFormSpec::Npc(npc.clone())).is_err());
+    npc.face_from = Some(42);
+    assert!(validate_runtime_form_spec(&RuntimeFormSpec::Npc(npc)).is_ok());
 }
 
 #[test]

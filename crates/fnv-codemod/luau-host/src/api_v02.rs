@@ -1313,6 +1313,27 @@ fn install_anim(lua: &Lua) -> Result<()> {
 }
 
 fn install_spatial(lua: &Lua) -> Result<()> {
+    let world = lua.create_table()?;
+    world.set("find_refs", lua.create_function(|lua, t: Table| {
+        let bases = t.get::<Table>("base_ids")?.sequence_values::<u32>().take(65).collect::<Result<Vec<_>>>()?;
+        let center = parse_vec3_value(&t.get("center")?, "center")?;
+        let max = opt_u32(&t, "max")?.map_or(64, |v| v);
+        match spatial_query::find_refs(&bases, center, req_f32(&t, "radius")?, max) {
+            Ok(rows) => {
+                let out = lua.create_table()?;
+                for row in rows {
+                    let hit = lua.create_table()?;
+                    hit.set("ref", row.reference)?;
+                    hit.set("base", row.base)?;
+                    hit.set("pos", vec3_table(lua, row.pos)?)?;
+                    out.push(hit)?;
+                }
+                Ok(MultiValue::from_iter([Value::Table(out)]))
+            }
+            Err(e) => multi_err(lua, e),
+        }
+    })?)?;
+    lua.globals().set("world", world)?;
     let lib = lua.create_table()?;
     lib.set(
         "actors_in_radius",
@@ -2429,6 +2450,7 @@ fn install_content(lua: &Lua) -> Result<()> {
                 key: req_str(&t, "key")?,
                 clone_from: opt_u32(&t, "clone_from")?,
                 name: req_str(&t, "name")?,
+                face_from: opt_u32(&t, "face_from")?,
                 race: opt_u32(&t, "race")?,
                 female: opt_bool(&t, "female")?.unwrap_or(false),
                 level: opt_u16(&t, "level")?.unwrap_or(1),
@@ -3486,6 +3508,18 @@ fn install_vehicles(lua: &Lua) -> Result<()> {
             Err(e) => multi_err(lua, e),
         })?,
     )?;
+    lib.set("set_power_limit", lua.create_function(|lua, (v, limit): (Value, f32)| {
+        match vehicles::set_power_limit(handle(&v)?, limit) {
+            Ok(()) => multi_ok_unit(),
+            Err(e) => multi_err(lua, e),
+        }
+    })?)?;
+    lib.set("get_power_limit", lua.create_function(|lua, v: Value| {
+        match vehicles::get_power_limit(handle(&v)?) {
+            Ok(limit) => Ok(MultiValue::from_iter([Value::Number(limit as f64)])),
+            Err(e) => multi_err(lua, e),
+        }
+    })?)?;
     lib.set(
         "get_vehicle_state",
         lua.create_function(|lua, hval: Value| {
@@ -3654,6 +3688,54 @@ fn install_vehicles(lua: &Lua) -> Result<()> {
         })?,
     )?;
     lua.globals().set("vehicles", lib)?;
+    use objects::{Owner, OwnerKind, OwnerTarget};
+    fn target(v: Value) -> Result<OwnerTarget> {
+        match v {
+            Value::Integer(n) if n > 0 => Ok(OwnerTarget::Reference(n as u32)),
+            Value::Number(n) if n.fract() == 0.0 && n > 0.0 && n <= u32::MAX as f64 =>
+                Ok(OwnerTarget::Reference(n as u32)),
+            _ => Ok(OwnerTarget::Handle(handle(&v)?)),
+        }
+    }
+    let ownership = lua.create_table()?;
+    ownership.set("set_owner", lua.create_function(|lua, (v, t): (Value, Table)| {
+        let kind = match req_str(&t, "kind")?.as_str() {
+            "none" => OwnerKind::None,
+            "player" => OwnerKind::Player,
+            "peer" => OwnerKind::Peer,
+            "npc" => OwnerKind::Npc,
+            "faction" => OwnerKind::Faction,
+            _ => return Err(Error::runtime("invalid owner kind")),
+        };
+        let id = opt_u32(&t, "id")?.map_or(0, |n| n);
+        match objects::set_owner(target(v)?, Owner { kind, id }) {
+            Ok(()) => multi_ok_unit(),
+            Err(e) => multi_err(lua, e),
+        }
+    })?)?;
+    ownership.set("get_owner", lua.create_function(|lua, v: Value| {
+        match objects::get_owner(target(v)?) {
+            Ok(who) => {
+                let t = lua.create_table()?;
+                t.set("kind", match who.kind {
+                    OwnerKind::None => "none", OwnerKind::Player => "player",
+                    OwnerKind::Peer => "peer", OwnerKind::Npc => "npc", OwnerKind::Faction => "faction",
+                })?;
+                t.set("id", who.id)?;
+                Ok(MultiValue::from_iter([Value::Table(t)]))
+            }
+            Err(e) => multi_err(lua, e),
+        }
+    })?)?;
+    lua.globals().set("ownership", ownership)?;
+    let crime = lua.create_table()?;
+    crime.set("report_theft", lua.create_function(|lua, t: Table| {
+        match objects::report_theft(req_u32(&t, "victim")?, &req_str(&t, "item_name")?, req_u32(&t, "value")?, opt_vec3(&t, "pos")?) {
+            Ok(count) => Ok(MultiValue::from_iter([Value::Number(count as f64)])),
+            Err(e) => multi_err(lua, e),
+        }
+    })?)?;
+    lua.globals().set("crime", crime)?;
     let api = lua.create_table()?;
     api.set("spawn", lua.create_function(|lua, t: Table| {
         use objects::ObjectSpec;

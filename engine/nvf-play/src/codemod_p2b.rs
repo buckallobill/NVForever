@@ -1556,6 +1556,7 @@ pub struct SpatialRefHit {
 /// Candidate input for the pure deterministic spatial sorter/filter.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SpatialCandidate {
+    pub placed: bool,
     pub form_id: FormId,
     pub base_id: Option<FormId>,
     pub form_type: Option<[u8; 4]>,
@@ -1638,6 +1639,13 @@ fn ref_live_pos(sim: &SimState, phys: &PhysState, player: Option<&Player>, id: F
     sim.refs.get(id).map(|p| p.pos)
 }
 
+fn placed_refs(candidates: &[SpatialCandidate], bases: &[u32], pos: [f32; 3], radius: f32, max: u32) -> Vec<(u32, u32, [f32; 3])> {
+    let matches = candidates.iter().take(65_536).copied().filter(|c|
+        c.placed && c.base_id.is_some_and(|id| bases.binary_search(&id.0).is_ok()));
+    filter_and_sort_spatial(matches, pos, radius, false, None, max as usize)
+        .into_iter().filter_map(|h| Some((h.form_id.0, h.base_id?.0, h.pos))).collect()
+}
+
 fn collect_loaded_candidates(
     sim: &SimState,
     phys: &PhysState,
@@ -1671,6 +1679,7 @@ fn collect_loaded_candidates(
         };
         let is_actor = id == FormId::PLAYER_REF || sim.is_actor(raw);
         out.push(SpatialCandidate {
+            placed: sim.refs.get(id).is_some() && id != FormId::PLAYER_REF,
             form_id: id,
             base_id,
             form_type,
@@ -2441,6 +2450,9 @@ pub trait LivePhase2bQueries {
         max_reach: f32,
     ) -> Option<HostLedgeHit>;
     fn ground_info(&self, r: u32) -> Option<HostGroundInfo>;
+    fn find_refs(&self, _bases: &[u32], _pos: [f32; 3], _radius: f32, _max: u32) -> Vec<(u32, u32, [f32; 3])> {
+        Vec::new()
+    }
     fn actors_in_radius(&self, pos: [f32; 3], radius: f32, max_count: u32) -> Vec<u32>;
     fn refs_in_radius(
         &self,
@@ -2743,6 +2755,10 @@ impl LivePhase2bQueries for ScriptTickPhase2bQueries<'_> {
         .collect()
     }
 
+    fn find_refs(&self, bases: &[u32], pos: [f32; 3], radius: f32, max: u32) -> Vec<(u32, u32, [f32; 3])> {
+        placed_refs(self.candidates, bases, pos, radius, max)
+    }
+
     fn refs_in_radius(
         &self,
         pos: [f32; 3],
@@ -3021,6 +3037,10 @@ impl Phase2bHost for Phase2bBridge {
         max_count: u32,
     ) -> Result<Vec<u32>, String> {
         Ok(with_lent_queries(|q| q.actors_in_radius(pos, radius, max_count)).unwrap_or_default())
+    }
+
+    fn find_refs(&self, bases: &[u32], pos: [f32; 3], radius: f32, max: u32) -> Vec<(u32, u32, [f32; 3])> {
+        with_lent_queries(|q| q.find_refs(bases, pos, radius, max)).map_or_else(Vec::new, |rows| rows)
     }
 
     fn refs_in_radius(
@@ -3838,14 +3858,30 @@ mod tests {
     }
 
     #[test]
+    fn placed_ref_query_filters_before_limiting_and_skips_dynamic_refs() {
+        let row = SpatialCandidate {
+            placed: true, form_id: FormId(10), base_id: Some(FormId(7)), form_type: None,
+            pos: [3., 4., 0.], is_actor: false, enabled: true,
+        };
+        let rows = [
+            SpatialCandidate { form_id: FormId(1), base_id: Some(FormId(8)), pos: [0.; 3], ..row },
+            SpatialCandidate { form_id: FormId(2), placed: false, pos: [0.; 3], ..row },
+            SpatialCandidate { form_id: FormId(3), enabled: false, pos: [0.; 3], ..row },
+            row,
+        ];
+        assert_eq!(placed_refs(&rows, &[7], [0.; 3], 5., 1), vec![(10, 7, row.pos)]);
+        assert!(placed_refs(&rows, &[7], [0.; 3], 4., 1).is_empty());
+    }
+
+    #[test]
     fn spatial_batch_query_dedupes_filters_and_sorts_deterministically_by_distance_then_form_id() {
         let candidates = vec![
-            SpatialCandidate { form_id: FormId(30), base_id: Some(FormId(1)), form_type: Some(*b"NPC_"), pos: [100.0, 0.0, 0.0], is_actor: true, enabled: true },
-            SpatialCandidate { form_id: FormId(10), base_id: Some(FormId(1)), form_type: Some(*b"NPC_"), pos: [100.0, 0.0, 0.0], is_actor: true, enabled: true },
-            SpatialCandidate { form_id: FormId(10), base_id: Some(FormId(1)), form_type: Some(*b"NPC_"), pos: [100.0, 0.0, 0.0], is_actor: true, enabled: true }, // dup
-            SpatialCandidate { form_id: FormId(20), base_id: Some(FormId(2)), form_type: Some(*b"STAT"), pos: [50.0, 0.0, 0.0], is_actor: false, enabled: true },
-            SpatialCandidate { form_id: FormId(40), base_id: Some(FormId(1)), form_type: Some(*b"NPC_"), pos: [10.0, 0.0, 0.0], is_actor: true, enabled: false }, // disabled
-            SpatialCandidate { form_id: FormId(50), base_id: Some(FormId(1)), form_type: Some(*b"NPC_"), pos: [500.0, 0.0, 0.0], is_actor: true, enabled: true }, // out of radius
+            SpatialCandidate { placed: true, form_id: FormId(30), base_id: Some(FormId(1)), form_type: Some(*b"NPC_"), pos: [100.0, 0.0, 0.0], is_actor: true, enabled: true },
+            SpatialCandidate { placed: true, form_id: FormId(10), base_id: Some(FormId(1)), form_type: Some(*b"NPC_"), pos: [100.0, 0.0, 0.0], is_actor: true, enabled: true },
+            SpatialCandidate { placed: true, form_id: FormId(10), base_id: Some(FormId(1)), form_type: Some(*b"NPC_"), pos: [100.0, 0.0, 0.0], is_actor: true, enabled: true }, // dup
+            SpatialCandidate { placed: true, form_id: FormId(20), base_id: Some(FormId(2)), form_type: Some(*b"STAT"), pos: [50.0, 0.0, 0.0], is_actor: false, enabled: true },
+            SpatialCandidate { placed: true, form_id: FormId(40), base_id: Some(FormId(1)), form_type: Some(*b"NPC_"), pos: [10.0, 0.0, 0.0], is_actor: true, enabled: false }, // disabled
+            SpatialCandidate { placed: true, form_id: FormId(50), base_id: Some(FormId(1)), form_type: Some(*b"NPC_"), pos: [500.0, 0.0, 0.0], is_actor: true, enabled: true }, // out of radius
         ];
 
         // Actors only: FormId(10) before FormId(30) on tied distance 100.

@@ -70,7 +70,123 @@ impl Data {
     }
 }
 
+use fnv_sim::FormId;
+use objects::{Owner, OwnerKind, OwnerTarget};
+
+fn owner_parts(who: Owner) -> Result<(&'static str, u32), types::Error> {
+    match who.kind {
+        OwnerKind::None => Ok(("none", 0)),
+        OwnerKind::Player => Ok(("player", 0)),
+        OwnerKind::Peer if who.id <= 255 => Ok(("peer", who.id)),
+        OwnerKind::Npc if who.id != 0 => Ok(("npc", who.id)),
+        OwnerKind::Faction if who.id != 0 => Ok(("faction", who.id)),
+        _ => Err(invalid_arg("invalid owner ID".into())),
+    }
+}
+
+impl Data {
+    fn ownership_target(&self, target: OwnerTarget) -> OwnerTarget {
+        if let OwnerTarget::Reference(raw) = target {
+            if let Some(token) = self.phase2c_host().and_then(|host| host.reference_handle(&self.scope.owner, raw)) {
+                return OwnerTarget::Handle(modifier_types::OwnedHandle {
+                    kind: modifier_types::HandleKind::WorldReference,
+                    token: token.get(),
+                });
+            }
+        }
+        target
+    }
+
+    fn ownership_host(&self, write: bool) -> Result<std::sync::Arc<dyn Phase2dHost>, types::Error> {
+        self.v02_stage("objects", if write { "game.write" } else { "game.read" }, false)?;
+        let host = self.scope.state().phase2d().ok_or_else(|| invalid_arg("objects unavailable".into()))?;
+        if write && host.is_guest() {
+            return Err(gameplay::error(ErrorCode::Denied, "send an intent to the host"));
+        }
+        Ok(host)
+    }
+}
+
 impl objects::Host for Data {
+    async fn set_owner(&mut self, target: OwnerTarget, who: Owner) -> Result<(), types::Error> {
+        self.ownership_host(true)?;
+        let (kind, id) = owner_parts(who)?;
+        match self.ownership_target(target) {
+            OwnerTarget::Handle(h) => {
+                let token = self.check_handle(h, h.kind.into())?;
+                let mut state = self.scope.state();
+                let reference = if matches!(h.kind, modifier_types::HandleKind::WorldReference) {
+                    let entry = state.handles().get(&self.scope.owner, token, owned_handles::HandleKind::WorldReference)
+                        .map_err(|e| scope_err(ScopeError::Handle(e)))?;
+                    Some(entry.resource.backend as u32)
+                } else { None };
+                state.record_phase2d_command(&self.scope.owner,
+                    Phase2dCommand::SetOwner { token, kind: kind.into(), id, reference });
+                Ok(())
+            }
+            OwnerTarget::Reference(r) => self.game("game.write", move |g| {
+                let owner = match kind {
+                    "none" => None,
+                    "player" | "peer" => Some(FormId::PLAYER_BASE),
+                    "npc" if g.data.sig(FormId(id)) == Some(*b"NPC_") => Some(FormId(id)),
+                    "faction" if g.data.sig(FormId(id)) == Some(*b"FACT") => Some(FormId(id)),
+                    _ => return Err(invalid_arg("owner must be an NPC base or faction".into())),
+                };
+                g.set_reference_owner(FormId(r), owner, (kind == "peer").then_some(id as u8))
+                    .map_err(|e| gameplay::error(ErrorCode::NotFound, e))
+            }).await,
+        }
+    }
+
+    async fn get_owner(&mut self, target: OwnerTarget) -> Result<Owner, types::Error> {
+        let host = self.ownership_host(false)?;
+        match self.ownership_target(target) {
+            OwnerTarget::Handle(h) => {
+                let token = self.check_handle(h, h.kind.into())?;
+                let (kind, id) = host.object_owner(&self.scope.owner, token);
+                let kind = match kind {
+                    "player" => OwnerKind::Player,
+                    "coop" | "peer" => OwnerKind::Peer,
+                    "npc" => OwnerKind::Npc,
+                    "faction" => OwnerKind::Faction,
+                    _ => OwnerKind::None,
+                };
+                Ok(Owner { kind, id })
+            }
+            OwnerTarget::Reference(raw) => self.game("game.read", move |g| {
+                let r = FormId(raw);
+                if g.world.peek(r).is_none() && g.world.placed.get(r).is_none() {
+                    return Err(gameplay::error(ErrorCode::NotFound, "unknown reference"));
+                }
+                let Some(o) = g.ownership(r) else { return Ok(Owner { kind: OwnerKind::None, id: 0 }) };
+                if o.owner == FormId::PLAYER_BASE || o.owner == FormId::PLAYER_REF {
+                    if let Some(peer) = g.world.peek(r).filter(|s| s.extra.owner == Some(FormId::PLAYER_BASE)).and_then(|s| s.owner_peer) {
+                        return Ok(Owner { kind: OwnerKind::Peer, id: peer.into() });
+                    }
+                    return Ok(Owner { kind: OwnerKind::Player, id: 0 });
+                }
+                let kind = if g.data.sig(o.owner) == Some(*b"FACT") { OwnerKind::Faction } else { OwnerKind::Npc };
+                Ok(Owner { kind, id: o.owner.0 })
+            }).await,
+        }
+    }
+
+    async fn report_theft(&mut self, victim: u32, name: String, value: u32, pos: Option<types::Vec3>) -> Result<u32, types::Error> {
+        self.ownership_host(true)?;
+        if victim == 0 || name.trim().is_empty() || name.len() > 256 {
+            return Err(invalid_arg("expected a victim and a 1..256 byte item name".into()));
+        }
+        let pos = pos.map(from_wit_vec3);
+        if let Some(p) = pos { phase2a::validate_vec3(p, "pos").map_err(invalid_arg)?; }
+        self.game("game.write", move |g| {
+            let id = FormId(victim);
+            if !g.data.sig(id).is_some_and(|sig| sig == *b"NPC_" || sig == *b"FACT") {
+                return Err(invalid_arg("victim must be an NPC base or faction".into()));
+            }
+            Ok(g.report_object_theft(id, &name, value, pos) as u32)
+        }).await
+    }
+
     fn spawn(
         &mut self,
         spec: objects::ObjectSpec,

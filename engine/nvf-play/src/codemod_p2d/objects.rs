@@ -3,6 +3,7 @@ use super::*;
 use fnv_save::SavedObjectKind as Kind;
 
 pub(super) struct Binding {
+    pub gameplay_owner: crate::vehicle_custom::VehicleOwner,
     pub owner: OwnerScope,
     pub object: SavedObject,
     pub spec: ObjectSpec,
@@ -136,7 +137,13 @@ impl Adapter for ObjectSpec {
 
 impl Binding {
     pub fn save(&self) -> SavedCodemodVehicle {
-        self.spec.capture(&self.owner, &self.object)
+        let mut saved = self.spec.capture(&self.owner, &self.object);
+        if self.gameplay_owner != crate::vehicle_custom::VehicleOwner::None {
+            let (kind, id) = self.gameplay_owner.as_parts();
+            saved.owner_kind = Some(kind.into());
+            saved.owner_id = Some(id);
+        }
+        saved
     }
 
     fn reclaim(&mut self, saved: &SavedCodemodVehicle) -> bool {
@@ -175,6 +182,8 @@ impl Binding {
             _ => false,
         };
         if valid {
+            self.gameplay_owner = saved.owner_kind.as_deref().map_or_else(Default::default, |k|
+                crate::vehicle_custom::VehicleOwner::parse(k, saved.owner_id.map_or(0, |id| id)));
             self.object = o.clone();
         }
         valid
@@ -182,6 +191,23 @@ impl Binding {
 }
 
 impl Phase2dBridge {
+    pub(crate) fn coop_object_owners(&self) -> BTreeMap<(String, String), crate::vehicle_custom::VehicleOwner> {
+        let st = self.lock();
+        st.bindings.values().filter(|b| b.gameplay_owner != crate::vehicle_custom::VehicleOwner::None)
+            .map(|b| ((b.owner.mod_id.to_string(), b.object.persist_id.clone()), b.gameplay_owner)).collect()
+    }
+
+    pub(crate) fn receive_object_owner(&self, mod_id: String, id: String, owner: crate::vehicle_custom::VehicleOwner) {
+        let mut st = self.lock();
+        if !st.coop_guest_mode { return; }
+        let key = (mod_id, id);
+        if owner == crate::vehicle_custom::VehicleOwner::None {
+            st.guest_owners.remove(&key);
+        } else if st.guest_owners.len() < fnv_save::MAX_CODEMOD_SAVED_VEHICLES || st.guest_owners.contains_key(&key) {
+            st.guest_owners.insert(key, owner);
+        }
+    }
+
     pub(crate) fn coop_object_data(&self) -> BTreeMap<(String, String), String> {
         let st = self.lock();
         if st.coop_guest_mode { return BTreeMap::new(); }
@@ -241,6 +267,7 @@ impl Phase2dState {
             space: None,
         };
         let mut b = Binding {
+            gameplay_owner: Default::default(),
             owner,
             object,
             spec,
@@ -368,6 +395,7 @@ pub(super) fn vehicle_snapshot(
         trunk_items,
         owner_kind,
         owner_id,
+        power_limit: (v.power_limit != 1.0).then_some(v.power_limit),
         engine_stage: v.engine_stage,
         bobblehead: v.bobble_asset.is_some(),
         armor_tier: v.armor_tier,

@@ -28,6 +28,7 @@ impl Phase2dState {
                 }
         }) {
             let saved = self.saved_vehicles.remove(idx);
+            v.power_limit = saved.power_limit.filter(|n| (0.0..=1.0).contains(n)).map_or(1.0, |n| n);
             v.object = saved.object;
             v.parked = v.object.as_ref().is_some_and(|o| o.held);
             v.last_state.pos = saved.pos;

@@ -1024,6 +1024,8 @@ pub struct SavedCodemodVehicle {
     pub owner_kind: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner_id: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub power_limit: Option<f32>,
     #[serde(default, skip_serializing_if = "is_zero_u8")]
     pub engine_stage: u8,
     #[serde(default, skip_serializing_if = "is_false_bool")]
@@ -2515,7 +2517,7 @@ mod tests {
                 rot: [0.0, 0.0, 0.0, 1.0],
                 trunk_items: vec![SavedVehicleTrunkItem { item: 15, count: 3 }],
                 owner_kind: None,
-                owner_id: None,
+                owner_id: None, power_limit: None,
                 engine_stage: 0,
                 bobblehead: false,
                 armor_tier: 0,

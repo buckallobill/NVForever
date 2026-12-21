@@ -744,6 +744,10 @@ pub trait Phase2bHost: Send + Sync {
         Ok(Vec::new())
     }
 
+    fn find_refs(&self, _bases: &[u32], _center: [f32; 3], _radius: f32, _max: u32) -> Vec<(u32, u32, [f32; 3])> {
+        Vec::new()
+    }
+
     fn refs_in_radius(
         &self,
         _pos: [f32; 3],

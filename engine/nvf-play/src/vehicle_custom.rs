@@ -282,7 +282,7 @@ impl VehicleOwner {
     pub fn parse(kind: &str, id: u32) -> Self {
         match kind.to_ascii_lowercase().as_str() {
             "player" => Self::Player,
-            "coop" | "coop_player" => Self::CoopPlayer((id & 0xFF) as u8),
+            "peer" | "coop" | "coop_player" => Self::CoopPlayer((id & 0xFF) as u8),
             "npc" if id != 0 => Self::Npc(id),
             "faction" if id != 0 => Self::Faction(id),
             _ => Self::None,

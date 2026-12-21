@@ -369,6 +369,7 @@ struct PendingForce {
 
 #[derive(Clone)]
 pub(crate) struct VehicleBody {
+    power_limit: f32,
     pub body: RigidBodyHandle,
     pub collider: ColliderHandle,
     pub spec: VehicleSpawnSpec,
@@ -601,6 +602,7 @@ impl PhysWorld {
                 body: body_handle,
                 collider: collider_handle,
                 spec,
+                power_limit: 1.0,
                 controls: VehicleControls::default(),
                 ai_drive: None,
                 occupants: BTreeSet::new(),
@@ -674,6 +676,13 @@ impl PhysWorld {
 
     pub(crate) fn is_vehicle_body(&self, h: RigidBodyHandle) -> bool {
         self.vehicle_bodies.contains_key(&h)
+    }
+
+    /// Scale propulsion after driver/AI input, without changing tire or brake tuning.
+    pub fn set_vehicle_power_limit(&mut self, id: u32, limit: f32) {
+        if let Some(v) = self.vehicles.get_mut(&id).filter(|_| (0.0..=1.0).contains(&limit)) {
+            v.power_limit = limit;
+        }
     }
 
     pub fn set_vehicle_controls(&mut self, vehicle_id: u32, controls: VehicleControls) -> bool {
@@ -1192,7 +1201,7 @@ impl PhysWorld {
                 continue;
             }
             let own_refs: Vec<u32> = self.vehicles.get(&vid).map(|v| v.own_refs.iter().copied().collect()).unwrap_or_default();
-            let Some((body_h, drive_kind, mass, half_extents, wheels, tuning, mut controls, mut ai_drive, occupants, prev_comp, prev_spins, mut prev_omega, mut gear, mut shift_timer, mut smoothed_steer, mut rpm_cur, pending_forces, pending_torques)) =
+            let Some((body_h, drive_kind, mass, half_extents, wheels, tuning, power_limit, mut controls, mut ai_drive, occupants, prev_comp, prev_spins, mut prev_omega, mut gear, mut shift_timer, mut smoothed_steer, mut rpm_cur, pending_forces, pending_torques)) =
                 self.vehicles.get_mut(&vid).map(|v| {
                     let spins: Vec<f32> = v.wheel_state.iter().map(|w| w.spin_rad).collect();
                     (
@@ -1202,6 +1211,7 @@ impl PhysWorld {
                         v.spec.half_extents,
                         v.spec.wheels.clone(),
                         v.spec.tuning,
+                        v.power_limit,
                         v.controls,
                         v.ai_drive.clone(),
                         v.occupants.clone(),
@@ -1678,7 +1688,7 @@ impl PhysWorld {
                     wheelspin_ratio = if v_long.abs() > 1.0 { 0.85 } else { 0.0 };
                 } else {
                     if w.driven && controls.throttle.abs() > 1e-3 {
-                        let drive_force = if is_wheeled {
+                        let drive_force = power_limit * if is_wheeled {
                             let desired_dir = controls.throttle.signum();
                             let over_top = (v_long * desired_dir > max_speed_mps)
                                 || (gear < 0 && v_long < -(max_speed_mps * 0.28).max(8.0));
@@ -1929,7 +1939,7 @@ impl PhysWorld {
                     .unwrap_or(Vector::new(0.0, 1.0, 0.0));
                 let flat_right = Vector::new(flat_fwd.y, -flat_fwd.x, 0.0);
                 let speed_ratio = (linvel.length() / max_speed_mps).clamp(0.0, 1.0);
-                let thrust_f = controls.throttle * tuning.engine_force * (1.0 - speed_ratio * 0.85);
+                let thrust_f = controls.throttle * power_limit * tuning.engine_force * (1.0 - speed_ratio * 0.85);
                 total_impulse += flat_fwd * (thrust_f * dt);
                 // Keel lateral drag.
                 let lat_v = linvel.dot(flat_right);
@@ -1946,7 +1956,7 @@ impl PhysWorld {
                 total_impulse += up_w * (lift_f * dt);
                 // Forward cruise thrust.
                 if controls.throttle.abs() > 1e-3 {
-                    total_impulse += fwd_w * (controls.throttle * tuning.engine_force * dt);
+                    total_impulse += fwd_w * (controls.throttle * power_limit * tuning.engine_force * dt);
                 }
                 // Cyclic pitch (around +X right), roll (around +Y forward), yaw (around +Z up).
                 let t_mag = tuning.vtol_torque.clamp(0.0, MAX_VEHICLE_TORQUE_NM);
@@ -2516,6 +2526,12 @@ mod tests {
         let settled = w.vehicle_state(vid).expect("state");
         assert!(settled.wheels.iter().all(|wh| wh.grounded), "all 4 wheels should be grounded: {:?}", settled.wheels);
         assert!(settled.pos[2] > 20.0 && settled.pos[2] < 80.0, "resting height z={}", settled.pos[2]);
+
+        w.set_vehicle_power_limit(vid, 0.0);
+        w.set_vehicle_controls(vid, VehicleControls { throttle: 1.0, ..Default::default() });
+        for _ in 0..90 { w.step(); }
+        assert!(w.vehicle_state(vid).unwrap().speed_kmh.abs() < 1.0);
+        w.set_vehicle_power_limit(vid, 1.0);
 
         // Accelerate forward (+Y).
         w.set_vehicle_controls(vid, VehicleControls { throttle: 1.0, ..Default::default() });
