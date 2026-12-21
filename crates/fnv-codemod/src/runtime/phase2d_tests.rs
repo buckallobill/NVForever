@@ -154,6 +154,7 @@ fn normalize_commands(actions: &[Phase2dAction]) -> Vec<String> {
                 Phase2dCommand::DismountActor { actor, .. } => {
                     format!("dismount:{actor}")
                 }
+                Phase2dCommand::SetUsePrompt { prompt, .. } => format!("use-prompt:{prompt:?}"),
                 Phase2dCommand::OpenVehicleTrunk { .. } => "trunk".to_owned(),
                 Phase2dCommand::RepairVehicle { .. } => "repair".to_owned(),
                 Phase2dCommand::AiDriveTo { spec, .. } => {
@@ -617,6 +618,66 @@ function-prefix = "P2d1_"
     assert!(
         cmds.iter().any(|c| c == "attach-joint:Winch:120:0:64"),
         "expected omitted winch_speed to default to 64 for luau, got {cmds:?}"
+    );
+}
+
+#[test]
+fn phase2d_set_use_prompt_reaches_the_host_and_rejects_bad_labels() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = r#"function on_init()
+  vehicles.define_vehicle({
+    vehicle_key = "plate",
+    name = "Door Plate",
+    asset = "assets/buggy.glb",
+    drive_kind = "wheeled",
+    mass = 40.0,
+    half_extents = { x = 42.0, y = 84.0, z = 14.0 },
+    wheels = {},
+    seats = {
+      { role = "driver", local_pos = { x = 0.0, y = 0.0, z = 10.0 }, exit_offset = { x = -80.0, y = 0.0, z = 20.0 } }
+    }
+  })
+  local vh = assert(vehicles.spawn_vehicle("plate", { x = 0.0, y = 200.0, z = 40.0 }, { x = 0.0, y = 0.0, z = 0.0, w = 1.0 }))
+  assert(vehicles.set_use_prompt(vh, "none"))
+  assert(vehicles.set_use_prompt(vh, { label = "Pick Up" }))
+  assert(vehicles.set_use_prompt(vh, "default"))
+  local ok, err = vehicles.set_use_prompt(vh, { label = string.rep("x", 65) })
+  assert(ok == nil and err ~= nil, "long label must fail")
+  assert(not pcall(vehicles.set_use_prompt, vh, "sometimes"), "unknown prompt must raise")
+end
+"#;
+    fs::write(dir.path().join("main.luau"), src).unwrap();
+    fs::write(
+        dir.path().join("codemod.toml"),
+        r#"id = "p2d-use-prompt"
+name = "Phase 2D Use Prompt"
+version = "1.0.0"
+api = "0.2"
+runtime = "luau"
+scripts = ["main.luau"]
+authors = ["Test"]
+license = "MIT"
+description = "set-use-prompt reaches the host"
+permissions = ["vehicles.control"]
+function-prefix = "P2dUp_"
+"#,
+    )
+    .unwrap();
+    let pkg = Package::open(dir.path()).unwrap();
+    let world = WorldFixture::new();
+    let mut h = host();
+    let rec = Arc::new(RecordingPhase2dHost::default());
+    h.set_phase2d_host(Arc::clone(&rec) as Arc<dyn Phase2dHost>).unwrap();
+    let mut game = world.game();
+    h.load_package_in_game(&pkg, dir.path(), None, &mut game)
+        .expect("load use-prompt fixture");
+    let _ = h.unload_in_game("p2d-use-prompt", &mut game);
+    let trace = normalize_commands(&rec.snapshot());
+    let prompts: Vec<_> = trace.iter().filter(|e| e.starts_with("use-prompt:")).collect();
+    assert_eq!(
+        prompts,
+        ["use-prompt:None", "use-prompt:Label(\"Pick Up\")", "use-prompt:Default"],
+        "got {trace:?}"
     );
 }
 

@@ -4567,6 +4567,27 @@ impl vehicles::Host for Data {
         Ok(())
     }
 
+    fn set_use_prompt(
+        &mut self,
+        handle: modifier_types::OwnedHandle,
+        prompt: vehicles::UsePrompt,
+    ) -> Result<(), types::Error> {
+        self.v02_stage("vehicles", "vehicles.control", true)?;
+        let token = self.check_handle(handle, owned_handles::HandleKind::Vehicle)?;
+        let prompt = match prompt {
+            vehicles::UsePrompt::Default => crate::phase2d::VehicleUsePrompt::Default,
+            vehicles::UsePrompt::None => crate::phase2d::VehicleUsePrompt::None,
+            vehicles::UsePrompt::Label(text) => crate::phase2d::VehicleUsePrompt::Label(text),
+        };
+        crate::phase2d::validate_use_prompt(&prompt).map_err(invalid_arg)?;
+        let owner = self.scope.owner.clone();
+        self.scope.state().record_phase2d_command(
+            &owner,
+            crate::phase2d::Phase2dCommand::SetUsePrompt { token, prompt },
+        );
+        Ok(())
+    }
+
     fn open_vehicle_trunk(
         &mut self,
         handle: modifier_types::OwnedHandle,

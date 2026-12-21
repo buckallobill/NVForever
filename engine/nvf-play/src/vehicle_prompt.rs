@@ -5,7 +5,9 @@
 //! or the trunk point just behind the chassis. A vehicle counts as near when the player
 //! stands within [`USE_RANGE`] of its chassis box. The vehicle mod makes the same choice
 //! when E is pressed (`moto-test`'s `try_enter_nearest_car`), so the prompt and the
-//! action agree. The prompt only labels: entering and opening stay with the mod.
+//! action agree. The prompt only labels: entering and opening stay with the mod. A mod sets
+//! per vehicle what the prompt offers (`vehicles.set-use-prompt`): the engine's verb, no
+//! prompt, or its own label.
 
 use bevy::prelude::*;
 
@@ -13,6 +15,7 @@ use crate::activate::{outcome::Action, pick::Source, Target, Targeted};
 use crate::codemod_p2d::{Phase2dBridge, VehicleSeatSnapshot};
 use crate::furniture::PlayerSeat;
 use crate::player::Player;
+use fnv_codemod::phase2d::VehicleUsePrompt;
 
 /// How close to a vehicle's chassis box (game units) the player must stand to use it.
 pub const USE_RANGE: f32 = 150.0;
@@ -51,8 +54,12 @@ pub fn chassis_distance(v: &VehicleSeatSnapshot, player: Vec3) -> f32 {
 }
 
 /// The use E takes on `v` for a player standing at `player`, and the chassis distance;
-/// `None` when it is out of range or has no free seat and no trunk.
+/// `None` when its mod turned the prompt off, it is out of range, or it has no free seat and
+/// no trunk.
 pub fn choose_use(v: &VehicleSeatSnapshot, player: Vec3) -> Option<(VehicleUse, f32)> {
+    if v.use_prompt == VehicleUsePrompt::None {
+        return None;
+    }
     let d = chassis_distance(v, player);
     if !d.is_finite() || d > USE_RANGE {
         return None;
@@ -75,14 +82,15 @@ pub fn choose_use(v: &VehicleSeatSnapshot, player: Vec3) -> Option<(VehicleUse, 
 }
 
 fn prompt_for(v: &VehicleSeatSnapshot, u: VehicleUse, distance: f32) -> Targeted {
-    let name = match u {
-        VehicleUse::Trunk => format!("{} Trunk", v.name),
-        VehicleUse::Seat(_) => v.name.clone(),
+    let (name, verb) = match (&v.use_prompt, u) {
+        (VehicleUsePrompt::Label(label), _) => (v.name.clone(), label.clone()),
+        (_, VehicleUse::Trunk) => (format!("{} Trunk", v.name), u.verb().into()),
+        (_, VehicleUse::Seat(_)) => (v.name.clone(), u.verb().into()),
     };
     Targeted {
         form_id: 0,
         name,
-        action: Action::Custom(u.verb().into()),
+        action: Action::Custom(verb),
         distance,
         source: Source::Bounds,
         crime: false,
@@ -164,6 +172,7 @@ mod tests {
             name: "Chryslus Highwayman".into(),
             half_extents: [75.0, 180.0, 30.0],
             has_trunk: true,
+            use_prompt: VehicleUsePrompt::Default,
             seats: vec![
                 seat(0, SeatRole::Driver, -34.0, 24.0, occupied_driver.then_some(7)),
                 seat(1, SeatRole::Passenger, 34.0, 24.0, None),
@@ -191,6 +200,29 @@ mod tests {
         let (u, _) = choose_use(&v, Vec3::new(1000.0, 2000.0 - 240.0, 0.0)).unwrap();
         assert_eq!(u, VehicleUse::Trunk);
         assert_eq!(prompt_for(&v, u, 0.0).name, "Chryslus Highwayman Trunk");
+    }
+
+    #[test]
+    fn prompt_none_hides_every_use() {
+        let mut v = car(false);
+        v.use_prompt = VehicleUsePrompt::None;
+        let driver_door = Vec3::new(1000.0 - 120.0, 2024.0, 0.0);
+        let trunk = Vec3::new(1000.0, 2000.0 - 240.0, 0.0);
+        assert!(choose_use(&v, driver_door).is_none());
+        assert!(choose_use(&v, trunk).is_none());
+        v.use_prompt = VehicleUsePrompt::Default;
+        assert!(choose_use(&v, driver_door).is_some());
+    }
+
+    #[test]
+    fn prompt_label_replaces_the_verb_but_keeps_the_choice() {
+        let mut v = car(false);
+        v.use_prompt = VehicleUsePrompt::Label("Pick Up".into());
+        let (u, d) = choose_use(&v, Vec3::new(1000.0, 2000.0 - 240.0, 0.0)).unwrap();
+        assert_eq!(u, VehicleUse::Trunk);
+        let t = prompt_for(&v, u, d);
+        assert_eq!(t.action, Action::Custom("Pick Up".into()));
+        assert_eq!(t.name, "Chryslus Highwayman");
     }
 
     #[test]

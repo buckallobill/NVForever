@@ -3392,6 +3392,28 @@ fn install_vehicles(lua: &Lua) -> Result<()> {
         })?,
     )?;
     lib.set(
+        "set_use_prompt",
+        lua.create_function(|lua, (hval, p): (Value, Value)| {
+            let prompt = match &p {
+                Value::String(s) => match text(s)?.as_str() {
+                    "default" => vehicles::UsePrompt::Default,
+                    "none" => vehicles::UsePrompt::None,
+                    other => {
+                        return Err(Error::runtime(format!(
+                            "prompt must be \"default\", \"none\" or {{ label = text }}, got \"{other}\""
+                        )))
+                    }
+                },
+                Value::Table(t) => vehicles::UsePrompt::Label(req_str(t, "label")?),
+                _ => return Err(Error::runtime("prompt must be \"default\", \"none\" or { label = text }")),
+            };
+            match vehicles::set_use_prompt(handle(&hval)?, &prompt) {
+                Ok(()) => multi_ok_unit(),
+                Err(e) => multi_err(lua, e),
+            }
+        })?,
+    )?;
+    lib.set(
         "open_vehicle_trunk",
         lua.create_function(|lua, hval: Value| {
             let h = handle(&hval)?;
