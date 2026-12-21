@@ -720,6 +720,7 @@ impl Launch {
             mods,
             enabled: self.legacy.enabled,
             visual_budget_ms: self.legacy.visual_budget_ms,
+            fuel_caps: self.legacy.fuel_caps,
         };
         self.plan = fnv_codemod::resolve(
             &self.discovery,
@@ -1064,6 +1065,7 @@ impl Session {
                         if let Some(bridge) = &launch.phase3g {
                             host.set_dev_mode(bridge.is_dev_mode());
                         }
+                        host.set_fuel_caps(launch.legacy.fuel_caps);
                         if let Some(bridge) = &launch.phase3h {
                             host.set_phase3h_host(Arc::new(bridge.clone()))
                                 .expect("fresh code-mod host has no guests");

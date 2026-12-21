@@ -48,6 +48,10 @@ interface mod-scope {
 
     clear-layer: func(name: string) -> result<bool, error>;
     release-handle: func(handle: owned-handle) -> result<_, error>;
+    /// Fuel the running call (or the load) may still use before the host stops it.
+    /// A guest that stops its own call when this reaches 0 keeps running; one that
+    /// runs past it traps and is stopped. Any API version may call it; it never fails.
+    budget-left: func() -> u64;
 }
 
 // Gated by `weather.write` (api = "0.2").

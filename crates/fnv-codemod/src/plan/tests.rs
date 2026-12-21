@@ -156,6 +156,21 @@ fn ini_reserved_keys_do_not_hide_valid_ids() {
 }
 
 #[test]
+fn ini_fuel_caps_parse_and_round_trip() {
+    let settings = Settings::parse("[CodeMods]\nMaxInitFuel=40000000000\nMaxCallFuel=2_000_000_000\nMaxFrameFuel=0\n");
+    assert_eq!(settings.fuel_caps.init, 40_000_000_000);
+    assert_eq!(settings.fuel_caps.call, 2_000_000_000);
+    // Zero or junk keeps the default cap.
+    assert_eq!(settings.fuel_caps.frame, crate::FuelBudget::DEFAULT_CAPS.frame);
+    assert_eq!(Settings::parse("").fuel_caps, crate::FuelBudget::DEFAULT_CAPS);
+    let home = tempfile::tempdir().unwrap();
+    settings.write(home.path()).unwrap();
+    let text = std::fs::read_to_string(home.path().join("NVForever.ini")).unwrap();
+    assert!(text.contains("MaxInitFuel=40000000000") && !text.contains("MaxFrameFuel"), "{text}");
+    assert_eq!(Settings::read(home.path()).unwrap().fuel_caps, settings.fuel_caps);
+}
+
+#[test]
 fn vfs_component_must_stay_in_its_physical_package() {
     let root = tempfile::tempdir().unwrap();
     let home = root.path().join("home");

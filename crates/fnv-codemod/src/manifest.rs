@@ -184,6 +184,11 @@ pub struct Limits {
     /// Motion instances the mod may run at once (its instances keep no
     /// per-actor state); 1 by default (code-mods-0.4-animation.md §19).
     motion_workers: u8,
+    /// Fuel the mod asks for to load (compile and `init`), per call, and per
+    /// frame; the host gives at most its caps (`FuelBudget::for_mod`).
+    pub init_fuel: Option<u64>,
+    pub call_fuel: Option<u64>,
+    pub frame_fuel: Option<u64>,
 }
 
 impl Default for Limits {
@@ -191,6 +196,9 @@ impl Default for Limits {
         Self {
             memory_mb: DEFAULT_MEMORY_MB,
             motion_workers: 1,
+            init_fuel: None,
+            call_fuel: None,
+            frame_fuel: None,
         }
     }
 }

@@ -162,6 +162,7 @@ impl ScriptHost {
         // untrusted mod scripts. Top-level script globals stay writable in the
         // sandboxed global environment.
         lua.sandbox(true).map_err(|e| e.to_string())?;
+        install_budget_interrupt(&lua);
 
         let mut chunks = Vec::with_capacity(files.len());
         for (name, bytes) in files {
@@ -198,12 +199,32 @@ impl ScriptHost {
             LuaValue::Nil => LuaValue::Nil,
             LuaValue::Function(function) => {
                 let args = args(&self.lua).map_err(|e| e.to_string())?;
-                function.call::<LuaValue>(args).map_err(|e| e.to_string())?
+                function.call::<LuaValue>(args).map_err(|e| format!("{name}: {e}"))?
             }
             _ => return Err(format!("{name} must be a function")),
         };
         result(&self.lua, value).map_err(|e| e.to_string())
     }
+}
+
+/// VM interrupts between two `mod-scope.budget-left` checks: a host call each
+/// time is too dear, and 64 interrupts (calls and loop turns) use far less fuel
+/// than the host's reserve past the budget (`fuel_reserve`, at least 1M).
+const BUDGET_CHECK_INTERRUPTS: u32 = 64;
+
+/// Stop the running Luau call with an error once the host's fuel budget for it is
+/// spent. The error unwinds like any script error (logged with the callback's
+/// name) and the mod keeps running; without it Wasmtime would trap and stop the
+/// mod. A `pcall` that catches it is stopped again at the next check.
+fn install_budget_interrupt(lua: &Lua) {
+    let ticks = std::sync::atomic::AtomicU32::new(0);
+    lua.set_interrupt(move |_| {
+        let n = ticks.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if n % BUDGET_CHECK_INTERRUPTS == 0 && nvforever_codemod::v02::mod_scope::budget_left() == 0 {
+            return Err(mlua::Error::RuntimeError("fuel budget for this call is spent".into()));
+        }
+        Ok(mlua::VmState::Continue)
+    });
 }
 
 fn with_host<R>(f: impl FnOnce(&mut ScriptHost) -> Result<R, String>) -> Result<R, String> {
@@ -500,7 +521,7 @@ impl Guest for GuestHost {
                 Ok(mlua::VmState::Continue)
             });
             let call_res: mlua::Result<MultiValue> = func.call(());
-            host.lua.remove_interrupt();
+            install_budget_interrupt(&host.lua);
             let values = call_res.map_err(|e| e.to_string())?;
             if values.is_empty() {
                 return Ok("nil".into());

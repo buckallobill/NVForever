@@ -451,6 +451,12 @@ pub fn release_handle(handle: OwnedHandle) -> Result<(), types::Error> {
     mod_scope::release_handle(handle)
 }
 
+/// Fuel the running call (or the load) may still use. A mod that stops its own
+/// work when this reaches 0 keeps running; one that runs past it traps and is stopped.
+pub fn budget_left() -> u64 {
+    mod_scope::budget_left()
+}
+
 /// API 0.2 guest callbacks. Every method has a no-op default.
 pub trait CodeModV02 {
     fn init() -> Result<(), String> {

@@ -204,25 +204,55 @@ fn restoring_older_save_resets_script_gameplay_rng_to_fresh_draw() {
 }
 
 #[test]
-fn script_host_measures_the_same_wasmtime_fuel_cutoff() {
+fn script_host_stops_a_runaway_call_and_the_next_call_works() {
     let temp = tempfile::tempdir().unwrap();
     let pkg = package(
         temp.path(),
         HELLO,
-        "function on_config_changed(key) while true do end end",
+        r#"function on_config_changed(key)
+  if key == "spin" then
+    while true do end
+  end
+  storage.set("done", key)
+end
+"#,
     );
-    let mut remaining = Vec::new();
+    let (log, _guard) = capture_logs();
+    let mut used = Vec::new();
     for _ in 0..3 {
         let mut host = host();
         let fixture = WorldFixture::combat();
         host.load_package_in_game(&pkg, temp.path(), None, &mut fixture.game())
             .unwrap();
-        let err = host.config_changed("hello-script", "x").unwrap_err();
-        assert_eq!(err.downcast_ref::<Trap>(), Some(&Trap::OutOfFuel));
-        assert!(!host.gameplay_active("hello-script"));
-        remaining.push(host.mods[0].frame_fuel);
+        // The loop is stopped at the call's budget as a Luau error, not a trap.
+        let spent = host.config_changed("hello-script", "spin").unwrap().unwrap();
+        assert!(spent >= CALL_FUEL && spent < CALL_FUEL + fuel_reserve(CALL_FUEL), "{spent}");
+        assert!(host.gameplay_active("hello-script"));
+        assert!(host.snapshot()["hello-script"].storage.get("done").is_none());
+        // The frame has budget left for another call, and the mod still answers.
+        host.config_changed("hello-script", "after").unwrap().unwrap();
+        assert_eq!(host.snapshot()["hello-script"].storage["done"], b"after".to_vec());
+        used.push(spent);
     }
-    assert_eq!(remaining, [FRAME_FUEL - CALL_FUEL; 3]);
+    assert!(used.windows(2).all(|w| w[0] == w[1]), "fuel cutoff must be deterministic: {used:?}");
+    let text = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+    assert!(text.contains("on_config_changed: ") && text.contains("fuel budget for this call is spent"), "{text}");
+}
+
+#[test]
+fn script_host_load_uses_the_mods_requested_init_budget_within_the_cap() {
+    let temp = tempfile::tempdir().unwrap();
+    let manifest = format!("{HELLO}\n[limits]\ninit-fuel = 3000000000\ncall-fuel = 50000000\nframe-fuel = 99000000000\n");
+    let pkg = package(temp.path(), &manifest, "function on_init() end");
+    let mut host = host();
+    host.set_fuel_caps(FuelBudget { frame: 400_000_000, ..FuelBudget::DEFAULT_CAPS });
+    let fixture = WorldFixture::combat();
+    host.load_package_in_game(&pkg, temp.path(), None, &mut fixture.game())
+        .unwrap();
+    assert_eq!(
+        host.fuel_budget("hello-script"),
+        Some(FuelBudget { init: 3_000_000_000, call: 50_000_000, frame: 400_000_000 })
+    );
 }
 
 #[test]

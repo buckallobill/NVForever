@@ -1686,7 +1686,8 @@ pub(super) async fn call_mod_with_fuel(
     {
         return Err(failed("interop call-mod rate limit exceeded"));
     }
-    let caller_remaining = store.get_fuel().unwrap_or(0);
+    // The caller's own budget, not the reserve held back past it.
+    let caller_remaining = store.get_fuel().unwrap_or(0).saturating_sub(store.data().fuel_reserve);
     if caller_remaining < phase3d::MIN_INTEROP_CALL_FUEL {
         return Err(failed("insufficient caller fuel for interop call"));
     }
@@ -1705,7 +1706,8 @@ pub(super) async fn call_mod_with_fuel(
         })
         .await;
     let remaining_after = caller_remaining.saturating_sub(callee_used);
-    let _ = store.set_fuel(remaining_after);
+    let reserve = store.data().fuel_reserve;
+    let _ = store.set_fuel(remaining_after.saturating_add(reserve));
     result
 }
 
