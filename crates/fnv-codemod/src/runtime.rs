@@ -259,7 +259,7 @@ impl ResourceLimiter for Limits {
 }
 
 struct Data {
-    cloth: Arc<cloth::Registrations>,
+    cloth: Option<Arc<cloth::Registrations>>,
     id: String,
     time: GameTime,
     rng: SharedRng,
@@ -494,6 +494,7 @@ pub struct Host {
     time: GameTime,
     engine_frame: Option<u32>,
     mods: Vec<RunningMod>,
+    cloth_layers: BTreeMap<usize, Arc<cloth::Registrations>>,
     pending_box_purges: Vec<InstanceIdentity>,
     registry: Registry,
     call_stack: Vec<usize>,
@@ -585,6 +586,7 @@ impl Drop for GameplayStore<'_> {
                 .unwrap_or_else(|e| e.into_inner())
                 .remove(&module.id);
             host.registry.remove_mod(self.index);
+            host.cloth_layers.remove(&self.index);
         }
     }
 }
@@ -684,6 +686,7 @@ impl Host {
             time: GameTime::default(),
             engine_frame: None,
             mods: Vec::new(),
+            cloth_layers: BTreeMap::new(),
             pending_box_purges: Vec::new(),
             registry: Registry::default(),
             call_stack: Vec::new(),
@@ -1397,6 +1400,7 @@ impl Host {
         });
         self.generations.insert(id.clone(), generation);
         if let Some(index) = existing {
+            self.cloth_layers.remove(&index);
             let module = &mut self.mods[index];
             if let Some(tier) = module.gameplay.take() {
                 tier.store.data().scope.retire(RetireReason::Reload);
@@ -1470,6 +1474,9 @@ impl Host {
                 return Err(e).with_context(|| format!("codemod[{id}]: init failed"));
             }
         };
+        if let Some(layer) = &gameplay.store.data().cloth {
+            self.cloth_layers.insert(index, layer.clone());
+        }
         let wants_audio = manifest.permissions.contains("audio.control");
         let wants_visual = source.scripts().is_none()
             && manifest.permissions.contains("visual.bones")
@@ -2247,6 +2254,7 @@ impl Host {
     ) -> BTreeMap<String, String> {
         self.saved = self.retire_all_in_game(game);
         self.mods.clear();
+        self.cloth_layers.clear();
         self.registry = Registry::default();
         let failed = self.load_plan_in_game(discovery, plan, vfs, game);
         self.deliver_late_game_loaded(&plan.order, &failed, game);
@@ -2682,10 +2690,7 @@ impl Host {
 
     /// Only successfully initialized, still-live gameplay stores contribute.
     pub fn cloth_layers(&self) -> impl Iterator<Item = &Arc<cloth::Registrations>> {
-        self.mods.iter().filter_map(|module| {
-            let layer = &module.gameplay.as_ref()?.store.data().cloth;
-            (layer.wind.is_some() || !layer.paths.is_empty()).then_some(layer)
-        })
+        self.cloth_layers.values()
     }
 
     pub fn gameplay_active(&self, id: &str) -> bool {
@@ -2783,6 +2788,7 @@ impl Host {
             module.retire(RetireReason::Shutdown);
         }
         self.mods.clear();
+        self.cloth_layers.clear();
         self.registry = Registry::default();
         self.ticker = None;
         self.loaded.write().unwrap().clear();

@@ -1,6 +1,7 @@
 //! Secondary rotations in a translating, world-aligned frame (metres).
 use super::{strength_gain, wind, Bone, ClothSettings, Env, Link, LinkKind, Profiles, Rig, State, MAX_RIGS};
-use crate::codemod_anim_ik::{AnimIkRuntime, LiveSkinnedRig};
+use crate::codemod_anim_ik::AnimIkRuntime;
+use nvf_play::codemod_p3e::fnv_codemod::{modifiers::OwnerScope, owned_handles::HandleToken};
 use bevy::{math::Affine3A, prelude::*};
 use nvf_play::codemod_p3e::fnv_codemod::phase3e::{ChainChange, ChainDrive, ChainSpec};
 use std::collections::BTreeMap;
@@ -34,29 +35,20 @@ pub(crate) fn resolve(
 }
 
 pub(crate) struct Chain {
-    nodes: Vec<usize>,
+    nodes: Option<Vec<usize>>,
     spec: ChainSpec,
     drive: ChainDrive,
     motion: Motion,
     offsets: Vec<Quat>,
 }
 
-pub(crate) fn change(rig: &mut LiveSkinnedRig, id: String, change: ChainChange) {
+pub(crate) fn change(runtime: &mut AnimIkRuntime, key: (OwnerScope, HandleToken), id: String, change: ChainChange) {
     match change {
         ChainChange::Set(spec) => {
-            let Ok(nodes) = resolve(&spec.bones, &rig.named_nodes, &rig.node_parents) else {
-                warn!("cloth: rig hierarchy changed before binding chain {id}");
-                return;
-            };
-            info!(
-                "cloth: code-mod chain {id} on rig {:?}: {} simulated bones",
-                rig.root,
-                nodes.len() - 1
-            );
-            rig.chains.insert(
+            runtime.chains.entry(key).or_default().insert(
                 id,
                 Chain {
-                    nodes,
+                    nodes: None,
                     spec,
                     drive: Default::default(),
                     motion: Default::default(),
@@ -65,10 +57,15 @@ pub(crate) fn change(rig: &mut LiveSkinnedRig, id: String, change: ChainChange) 
             );
         }
         ChainChange::Clear => {
-            rig.chains.remove(&id);
+            if let Some(chains) = runtime.chains.get_mut(&key) {
+                chains.remove(&id);
+                if chains.is_empty() {
+                    runtime.chains.remove(&key);
+                }
+            }
         }
         ChainChange::Drive(drive) => {
-            if let Some(chain) = rig.chains.get_mut(&id) {
+            if let Some(chain) = runtime.chains.get_mut(&key).and_then(|chains| chains.get_mut(&id)) {
                 chain.drive = drive;
             }
         }
@@ -203,6 +200,17 @@ impl Motion {
     }
 }
 
+pub(crate) fn reset(world: &mut World) {
+    if let Some(mut runtime) = world.get_resource_mut::<AnimIkRuntime>() {
+        for chain in runtime.chains.values_mut().flat_map(|chains| chains.values_mut()) {
+            chain.nodes = None;
+            chain.motion = Motion::default();
+            chain.drive = ChainDrive::default();
+            chain.offsets = Vec::new();
+        }
+    }
+}
+
 pub(crate) fn simulate(
     settings: Option<Res<ClothSettings>>,
     profiles: Option<Res<Profiles>>,
@@ -212,10 +220,8 @@ pub(crate) fn simulate(
     mut runtime: ResMut<AnimIkRuntime>,
     mut transforms: Query<&mut Transform>,
 ) {
-    let Some(settings) = settings else { return };
-    if !runtime.rigs.values().any(|rig| !rig.chains.is_empty()) {
-        return;
-    }
+    let Some(settings) = settings.filter(|settings| settings.enabled) else { return };
+    let runtime = &mut *runtime;
     let held = super::cloth_held(
         photo.is_some_and(|p| p.on),
         paused.is_some_and(|p| p.0),
@@ -228,23 +234,33 @@ pub(crate) fn simulate(
         air: wind(sky.as_deref(), time.elapsed_secs(), field) / UNITS,
         gain: strength_gain(field, settings.strength),
     };
-    for (rank, rig) in runtime
-        .rigs
-        .values_mut()
-        .filter(|r| !r.chains.is_empty())
-        .enumerate()
-    {
-        for chain in rig.chains.values_mut() {
-            if !settings.enabled || rank >= MAX_RIGS {
+    for (rank, (key, chains)) in runtime.chains.iter_mut().enumerate() {
+        let Some(rig) = runtime.rigs.get(key) else { continue };
+        for (id, chain) in chains {
+            if rank >= MAX_RIGS {
                 chain.motion = Motion::default();
                 chain.drive = ChainDrive::default();
                 chain.offsets.clear();
                 continue;
             }
 
+            let nodes = chain.nodes.get_or_insert_with(|| {
+                match resolve(&chain.spec.bones, &rig.named_nodes, &rig.node_parents) {
+                    Ok(nodes) => {
+                        info!("cloth: code-mod chain {id} on rig {:?}: {} simulated bones", rig.root, nodes.len() - 1);
+                        nodes
+                    }
+                    Err(reason) => {
+                        warn!("cloth: cannot bind chain {id}: {reason}");
+                        Vec::new()
+                    }
+                }
+            });
+            let Some(&first) = nodes.first() else { continue };
+
             // GlobalTransform is still last frame's here. Compose the current locals.
             let local = |i: usize| transforms.get(*rig.node_entities.get(&i)?).ok().copied();
-            let mut anchor = chain.nodes[0];
+            let mut anchor = first;
             let Some(mut world) = local(anchor) else {
                 continue;
             };
@@ -257,8 +273,8 @@ pub(crate) fn simulate(
                 continue;
             };
             let mut pose = vec![*root * world];
-            pose.extend(chain.nodes[1..].iter().filter_map(|&i| local(i)));
-            if pose.len() != chain.nodes.len()
+            pose.extend(nodes[1..].iter().filter_map(|&i| local(i)));
+            if pose.len() != nodes.len()
                 || pose.iter().any(|p| {
                     !p.translation.is_finite()
                         || !p.rotation.is_finite()
@@ -277,7 +293,7 @@ pub(crate) fn simulate(
                         .motion
                         .step(&chain.spec, std::mem::take(&mut chain.drive), &pose, &frame);
             }
-            for (&i, &offset) in chain.nodes[1..].iter().zip(&chain.offsets) {
+            for (&i, &offset) in nodes[1..].iter().zip(&chain.offsets) {
                 if let Ok(mut tf) = transforms.get_mut(rig.node_entities[&i]) {
                     tf.rotation = (tf.rotation * offset).normalize();
                 }
@@ -290,7 +306,7 @@ pub(crate) fn simulate(
 mod tests {
     use super::*;
     use nvf_play::codemod_p3e::fnv_codemod::{
-        modifiers::*, owned_handles::HandleToken, phase3e::ChainRegistry,
+        modifiers::{InstanceGeneration, SessionEpoch, TierKind}, phase3e::ChainRegistry,
     };
 
     fn spec() -> ChainSpec {
@@ -426,7 +442,7 @@ mod tests {
             InstanceGeneration(1),
             TierKind::Gameplay,
         );
-        let mut rig = LiveSkinnedRig {
+        let rig = crate::codemod_anim_ik::LiveSkinnedRig {
             owner: owner.clone(),
             root,
             root_transform: Transform::IDENTITY,
@@ -437,21 +453,19 @@ mod tests {
             animations: vec![],
             active_clips: vec![],
             joint_overrides: Default::default(),
-            chains: Default::default(),
             morphs: vec![],
             vats_ref_id: None,
         };
-        change(&mut rig, "a".into(), ChainChange::Set(spec()));
         let mut rt = AnimIkRuntime::default();
         let key = (owner, HandleToken::new(1).unwrap());
         rt.rigs.insert(key.clone(), rig);
+        change(&mut rt, key.clone(), "a".into(), ChainChange::Set(spec()));
         w.insert_resource(rt);
         w.run_system_once(simulate).unwrap();
         w.resource_mut::<AnimIkRuntime>()
-            .rigs
+            .chains
             .get_mut(&key)
             .unwrap()
-            .chains
             .get_mut("a")
             .unwrap()
             .drive
@@ -463,7 +477,7 @@ mod tests {
         assert!(angle > 0.001 && angle <= CONE);
         assert_eq!(*w.get::<Transform>(pin).unwrap(), Transform::IDENTITY);
         assert_eq!(
-            w.resource::<AnimIkRuntime>().rigs[&key].chains["a"].drive,
+            w.resource::<AnimIkRuntime>().chains[&key]["a"].drive,
             ChainDrive::default()
         );
     }

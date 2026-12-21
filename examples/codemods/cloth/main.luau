@@ -113,6 +113,9 @@ local sheet = {
 }
 
 function on_init()
+    if config.get_bool("register_profiles") == false then
+        return
+    end
     assert(cloth.set_wind{
         acceleration = 90,
         min_breeze = 0.25,

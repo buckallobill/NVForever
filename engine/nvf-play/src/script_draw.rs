@@ -312,16 +312,26 @@ pub(crate) fn sync(
                             // Shapes below a billboard node under an entity for it that
                             // turns to the camera, as render streaming draws them (#2549).
                             let mut boards = nvf_assets::model::BakedBillboards::default();
-                            for (index, s) in model.shapes.iter().enumerate() {
+                            let cloth = models.data.cloth.clone().filter(|paths| !paths.placed.is_empty());
+                            let cloth_path = cloth.as_ref().map(|_| fnv_vfs::normalize(&d.path));
+                            let mut cloth_model = None;
+                            for s in &model.shapes {
                                 let shape = clutter_pose::shape_transform(posed.as_ref(), s);
                                 let (parent, shape) = posed.is_none().then(|| boards.place(&mut commands, root, &model, Affine3A::IDENTITY, s, ())).flatten().unwrap_or((root, shape));
                                 let e = commands.spawn((Mesh3d(s.mesh.clone()), MeshMaterial3d(s.material.clone()), Transform::from_matrix(Mat4::from(shape)), RefVisual(id), ChildOf(parent))).id();
-                                let ordinary_exterior = matches!(cell, RenderCell::Exterior { .. }) && parent == root && posed.is_none()
-                                    && s.node.and_then(|n| nvf_assets::model::damage_stages_of(&model.nodes, n)).is_none();
-                                if let Some(candidate) = nvf_assets::model::PlacedClothCandidate::new(&model, index, cell_e).filter(|_| ordinary_exterior) {
-                                    commands.entity(e).insert(candidate);
-                                } else if ordinary_exterior && models.data.cloth.watch {
-                                    commands.entity(e).insert(nvf_assets::model::ClothWatch::new(&d.path, s, cell_e));
+                                if let Some((paths, path)) = cloth.as_deref().zip(cloth_path.as_deref()) {
+                                    if (paths.watch || paths.placed.contains_key(path))
+                                        && matches!(cell, RenderCell::Exterior { .. }) && parent == root && posed.is_none()
+                                        && s.node.and_then(|n| nvf_assets::model::damage_stages_of(&model.nodes, n)).is_none()
+                                    {
+                                        let candidate = cloth_model.get_or_insert_with(|| models.cloth_model(path, &[]))
+                                            .as_ref().and_then(|m| nvf_assets::model::PlacedClothCandidate::for_draw(paths, path, m, s, cell_e));
+                                        if let Some(candidate) = candidate {
+                                            commands.entity(e).insert(candidate);
+                                        } else if paths.watch {
+                                            commands.entity(e).insert(nvf_assets::model::ClothWatch::new(path, s, cell_e));
+                                        }
+                                    }
                                 }
                                 if let Some(x) = d.placement.emittance.filter(|_| s.external_emittance) {
                                     commands.entity(e).insert(WantsEmittance(x));

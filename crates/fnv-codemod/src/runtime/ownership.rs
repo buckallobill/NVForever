@@ -2735,6 +2735,7 @@ impl super::Host {
             .unwrap_or_else(PoisonError::into_inner)
             .remove(id);
         self.registry.remove_mod(index);
+        self.cloth_layers.remove(&index);
         Ok(true)
     }
 

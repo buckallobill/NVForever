@@ -23,7 +23,7 @@ pub struct GameData {
     /// mount's index attached. (Public because it is read in many places.)
     pub vfs: Arc<Vfs>,
     pub schema: Arc<Schema>,
-    pub cloth: Arc<ClothPaths>,
+    pub cloth: Option<Arc<ClothPaths>>,
     /// The authored material sets under `textures\pbr\` (#2981), built from `vfs` the
     /// first time [`GameData::pbr_index`] is asked, and the sets' scalar files read once
     /// ([`GameData::pbr_scalars`]); clones share both, as they share `vfs`. Private, so it is
@@ -41,7 +41,7 @@ struct PbrMount {
 impl GameData {
     /// `vfs` and `schema` with an authored-material index of their own, not yet built.
     pub fn new(vfs: Arc<Vfs>, schema: Arc<Schema>) -> GameData {
-        GameData { vfs, schema, cloth: Arc::default(), pbr: Arc::default() }
+        GameData { vfs, schema, cloth: None, pbr: Arc::default() }
     }
 
     /// Mount another VFS: the authored-material index starts afresh with it. Clones made

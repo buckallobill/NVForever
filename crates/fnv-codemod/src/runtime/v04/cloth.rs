@@ -55,10 +55,11 @@ impl Data {
                 "expected a relative meshes path ending in .nif",
             ));
         }
-        if self.cloth.paths.len() >= 1024 && !self.cloth.paths.contains_key(&path) {
+        let layer = self.cloth.get_or_insert_with(Arc::default);
+        if layer.paths.len() >= 1024 && !layer.paths.contains_key(&path) {
             return Err(invalid_arg("cloth path limit exceeded"));
         }
-        Arc::make_mut(&mut self.cloth).paths.insert(path, value);
+        Arc::make_mut(layer).paths.insert(path, value);
         Ok(())
     }
 }
@@ -102,7 +103,7 @@ impl api::Host for Data {
         {
             return Err(invalid_arg("invalid cloth wind field"));
         }
-        Arc::make_mut(&mut self.cloth).wind = Some(field);
+        Arc::make_mut(self.cloth.get_or_insert_with(Arc::default)).wind = Some(field);
         Ok(())
     }
 

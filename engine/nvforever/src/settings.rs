@@ -1136,7 +1136,7 @@ fn register_cloth(app: &mut App) {
         note: "Loose fabric on supported outfits moves with the wearer and the wind.",
         switches: "--cloth-physics",
         get: |w| w.resource::<ClothSettings>().enabled,
-        set: |w, on| w.resource_mut::<ClothSettings>().enabled = on,
+        set: crate::cloth::set_enabled,
         slider: None,
     });
     let chosen = |w: &World| STRENGTHS[w.resource::<ClothSettings>().strength].to_string();

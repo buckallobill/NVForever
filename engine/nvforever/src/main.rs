@@ -3974,14 +3974,11 @@ fn install_code_mods(
             .get_resource::<nvf_play::codemod_p3e::Phase3eBridge>()
             .cloned()
             .unwrap_or_default();
-        let assets = app.world().resource::<nvf_play::codemod_p2a::Phase2aBridge>().clone();
-        let limits = app.world().get_resource::<codemod_gltf::budget::AssetBudget>()
-            .map(|budget| budget.effective()).unwrap_or_default();
-        bridge3e.set_chain_validator(move |owner, path, bones| {
-            codemod_gltf::validate_chain_path(&assets, &limits, owner, path, bones)
-        });
         launch.set_phase3e_bridge(bridge3e.clone());
         app.insert_resource(bridge3e);
+        if app.world().get_resource::<cloth::ClothSettings>().is_some_and(|settings| settings.enabled) {
+            codemod_anim_ik::configure_chain_validation(app.world());
+        }
         app.add_plugins(codemod_anim_ik::CodemodAnimIkPlugin);
         let bridge3f = app
             .world()

@@ -15,7 +15,7 @@ pub use fnv_codemod;
 use fnv_codemod::modifiers::{LayerName, OwnerScope};
 use fnv_codemod::owned_handles::{HandleKind, HandleToken};
 use fnv_codemod::phase3e::{
-    ActiveRagdollSpec, IkTargetSpec, Phase3eAction, Phase3eCommand, Phase3eHost, RagdollBoneGroup,
+    ActiveRagdollSpec, ChainChange, ChainRegistry, IkTargetSpec, Phase3eAction, Phase3eCommand, Phase3eHost, RagdollBoneGroup,
     SkinnedRigSpec, IK_LAYER_TARGET_PREFIX, RAGDOLL_LAYER_TARGET_PREFIX,
 };
 use fnv_codemod::ScopeEvent;
@@ -104,12 +104,21 @@ type ChainValidator = dyn Fn(&str, &str, &[String]) -> Result<(), String> + Send
 
 #[derive(Default)]
 struct Inner {
-    rigs: BTreeMap<(OwnerScope, HandleToken), fnv_codemod::phase3e::ChainRegistry>,
+    rigs: BTreeMap<(OwnerScope, HandleToken), String>,
+    chain_registries: BTreeMap<(OwnerScope, HandleToken), ChainRegistry>,
     validator: Option<Arc<ChainValidator>>,
     ik_layers: BTreeMap<(OwnerScope, LayerName), IkTargetSpec>,
     ragdoll_layers: BTreeMap<(OwnerScope, LayerName), ActiveRagdollSpec>,
     engine_ops: Vec<Phase3eEngineOp>,
     finished_handles: Vec<(OwnerScope, HandleToken)>,
+}
+
+impl Inner {
+    fn remove_rig(&mut self, owner: &OwnerScope, token: HandleToken) -> bool {
+        let key = (owner.clone(), token);
+        self.chain_registries.remove(&key);
+        self.rigs.remove(&key).is_some()
+    }
 }
 
 /// Thread-safe engine bridge for API 0.3 Pillar 5 (`anim-ik`).
@@ -121,6 +130,10 @@ pub struct Phase3eBridge {
 impl Phase3eBridge {
     pub fn set_chain_validator(&self, f: impl Fn(&str, &str, &[String]) -> Result<(), String> + Send + Sync + 'static) {
         self.lock().validator = Some(Arc::new(f));
+    }
+
+    pub fn clear_chain_validator(&self) {
+        self.lock().validator = None;
     }
 
     pub fn new() -> Self {
@@ -140,7 +153,7 @@ impl Phase3eBridge {
     /// `OwnedHandleRegistry` reclaims it cleanly.
     pub fn report_finished_handle(&self, owner: OwnerScope, token: HandleToken) {
         let mut inner = self.lock();
-        inner.rigs.remove(&(owner.clone(), token));
+        inner.remove_rig(&owner, token);
         inner.finished_handles.push((owner, token));
     }
 
@@ -197,12 +210,16 @@ impl Phase3eBridge {
 
 impl Phase3eHost for Phase3eBridge {
     fn chains(&self, owner: &OwnerScope, token: HandleToken) -> Option<fnv_codemod::phase3e::ChainRegistry> {
-        self.lock().rigs.get(&(owner.clone(), token)).cloned()
+        let inner = self.lock();
+        let key = (owner.clone(), token);
+        let path = inner.rigs.get(&key)?.clone();
+        let ids = inner.chain_registries.get(&key).map(|r| r.ids.clone()).unwrap_or_default();
+        Some(ChainRegistry { path, ids })
     }
 
     fn validate_chain_path(&self, owner: &OwnerScope, path: &str, bones: &[String]) -> Result<(), String> {
-        let validate = self.lock().validator.clone().ok_or("rig hierarchy unavailable")?;
-        validate(&owner.mod_id, path, bones)
+        let validate = self.lock().validator.clone();
+        validate.map_or(Ok(()), |validate| validate(&owner.mod_id, path, bones))
     }
 
     fn apply_actions(&self, actions: &[Phase3eAction]) {
@@ -213,9 +230,7 @@ impl Phase3eHost for Phase3eBridge {
                     Phase3eCommand::SpawnSkinnedRig { token, spec } => {
                         inner
                             .rigs
-                            .insert((owner.clone(), *token), fnv_codemod::phase3e::ChainRegistry {
-                                path: spec.asset_path.clone(), ..Default::default()
-                            });
+                            .insert((owner.clone(), *token), spec.asset_path.clone());
                         inner.engine_ops.push(Phase3eEngineOp::SpawnSkinnedRig {
                             owner: owner.clone(),
                             token: *token,
@@ -292,15 +307,27 @@ impl Phase3eHost for Phase3eBridge {
                             });
                     }
                     Phase3eCommand::RigChain { token, id, change } => {
-                        if let Some(registry) = inner.rigs.get_mut(&(owner.clone(), *token)) {
-                            registry.apply(id, change);
+                        let key = (owner.clone(), *token);
+                        if inner.rigs.contains_key(&key) {
+                            match change {
+                                ChainChange::Set(_) => inner.chain_registries.entry(key).or_default().apply(id, change),
+                                ChainChange::Clear => {
+                                    if let Some(registry) = inner.chain_registries.get_mut(&key) {
+                                        registry.apply(id, change);
+                                        if registry.ids.is_empty() {
+                                            inner.chain_registries.remove(&key);
+                                        }
+                                    }
+                                }
+                                ChainChange::Drive(_) => {}
+                            }
                             inner.engine_ops.push(Phase3eEngineOp::RigChain {
                                 owner: owner.clone(), token: *token, id: id.clone(), change: change.clone(),
                             });
                         }
                     }
                     Phase3eCommand::DestroySkinnedRig { token } => {
-                        inner.rigs.remove(&(owner.clone(), *token));
+                        inner.remove_rig(owner, *token);
                         inner.engine_ops.push(Phase3eEngineOp::DestroySkinnedRig {
                             owner: owner.clone(),
                             token: *token,
@@ -360,7 +387,7 @@ impl Phase3eHost for Phase3eBridge {
                     ScopeEvent::HandlesReleased { owner, released } => {
                         for (token, res) in released {
                             if res.kind == HandleKind::SkinnedRig
-                                && inner.rigs.remove(&(owner.clone(), *token)).is_some()
+                                && inner.remove_rig(owner, *token)
                             {
                                 inner.engine_ops.push(Phase3eEngineOp::DestroySkinnedRig {
                                     owner: owner.clone(),
@@ -406,7 +433,7 @@ impl Phase3eHost for Phase3eBridge {
                             .map(|(_, t)| *t)
                             .collect();
                         for token in rig_tokens {
-                            inner.rigs.remove(&(owner.clone(), token));
+                            inner.remove_rig(owner, token);
                             inner.engine_ops.push(Phase3eEngineOp::DestroySkinnedRig {
                                 owner: owner.clone(),
                                 token,

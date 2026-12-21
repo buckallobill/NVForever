@@ -9,6 +9,8 @@ use bevy::asset::AssetId;
 use bevy::camera::primitives::{Aabb, Frustum, Sphere};
 use bevy::camera::visibility::{DynamicSkinnedMeshBounds, VisibilitySystems};
 use bevy::ecs::batching::BatchingStrategy;
+use bevy::ecs::schedule::{ScheduleCleanupPolicy, ScheduleLabel, Schedules};
+use bevy::ecs::system::RunSystemOnce;
 use bevy::math::Affine3A;
 use bevy::mesh::skinning::{SkinnedMesh, SkinnedMeshInverseBindposes};
 use bevy::mesh::{PrimitiveTopology, VertexAttributeValues};
@@ -23,7 +25,7 @@ use nvf_play::codemods::host_api::cloth::{
     Registration, Registrations,
 };
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use solver::{Bone, Capsule, Env, Link, LinkKind, Rig, State};
 
@@ -56,30 +58,68 @@ pub(crate) struct ClothPlugin {
 
 impl Plugin for ClothPlugin {
     fn build(&self, app: &mut App) {
-        app.insert_resource(ClothSettings { enabled: self.enabled, strength: 0 })
-            .init_resource::<Profiles>()
-            .init_resource::<ClothCache>()
-            .add_systems(PreUpdate, (
-                sync_tuning,
-                admit_watched.run_if(|profiles: Res<Profiles>, data: Option<Res<GameData>>| {
-                    profiles.is_changed() && !profiles.sheets.is_empty() && data.is_some_and(|d| d.cloth.watch)
-                }),
-            ).chain())
-            .add_systems(
-                PostUpdate,
-                (
-                    restore_disabled.run_if(|s: Res<ClothSettings>| !s.enabled && s.is_changed()),
-                    (rig_candidates, simulate).chain().run_if(|s: Res<ClothSettings>| s.enabled),
-                )
-                    .after(TransformSystems::Propagate)
-                    .before(VisibilitySystems::CalculateBounds),
-            );
+        app.insert_resource(ClothSettings { enabled: self.enabled, strength: 0 });
+        if self.enabled {
+            install_systems(app.world_mut());
+            crate::codemod_anim_ik::configure_chain_validation(app.world());
+        }
     }
+}
+
+#[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct ClothSystems;
+
+#[derive(Resource)]
+struct ClothSystemsInstalled;
+
+pub(crate) fn set_enabled(world: &mut World, enabled: bool) {
+    if world.resource::<ClothSettings>().enabled == enabled {
+        return;
+    }
+    world.resource_mut::<ClothSettings>().enabled = enabled;
+    if enabled {
+        install_systems(world);
+    } else if world.remove_resource::<ClothSystemsInstalled>().is_some() {
+        if let Err(error) = world.run_system_once(disable_draws) {
+            warn!("cloth: could not restore draws on disable: {error}");
+        }
+        chains::reset(world);
+        for schedule in [PreUpdate.intern(), PostUpdate.intern()] {
+            if let Ok(Err(error)) = world.try_schedule_scope(schedule, |world, schedule| {
+                schedule.remove_systems_in_set(ClothSystems, world, ScheduleCleanupPolicy::RemoveSetAndSystems)
+            }) {
+                warn!("cloth: could not remove disabled systems: {error:?}");
+            }
+        }
+    }
+    crate::codemod_anim_ik::configure_chain_validation(world);
+}
+
+fn install_systems(world: &mut World) {
+    if world.contains_resource::<ClothSystemsInstalled>() {
+        return;
+    }
+    world.insert_resource(ClothSystemsInstalled);
+    let mut schedules = world.get_resource_or_init::<Schedules>();
+    schedules.entry(PreUpdate).add_systems((
+        sync_tuning.run_if(|settings: Res<ClothSettings>| settings.enabled),
+        (admit_watched, refresh_outfits).run_if(|profiles: Option<Res<Profiles>>| profiles.is_some_and(|p| p.is_changed())),
+    ).chain().in_set(ClothSystems));
+    let post = schedules.entry(PostUpdate);
+    post.add_systems((rig_candidates, simulate).chain()
+        .run_if(|settings: Res<ClothSettings>, cache: Option<Res<ClothCache>>| settings.enabled && cache.is_some())
+        .after(TransformSystems::Propagate)
+        .before(VisibilitySystems::CalculateBounds)
+        .in_set(ClothSystems));
+    crate::codemod_anim_ik::schedule_chain_solver(post);
 }
 
 #[derive(Resource, Default)]
 pub(crate) struct Profiles {
     wind: Option<WindField>,
+    mount: Weak<fnv_vfs::Vfs>,
+    watch: bool,
+    added_outfits: HashSet<String>,
     layers: Vec<Arc<Registrations>>,
     outfits: HashMap<String, Outfit>,
     sheets: HashMap<String, Sheet>,
@@ -131,33 +171,70 @@ fn sync_tuning(
     script: Option<Res<nvf_play::script::ScriptState>>,
     data: Option<ResMut<GameData>>,
     models: Option<ResMut<nvf_assets::model::ModelCache>>,
-    mut cache: ResMut<ClothCache>,
+    settings: Res<ClothSettings>,
     rigs: ActiveDraws<'_, '_>,
     rejected: Query<Entity, With<ClothNone>>,
-    mut placed: Query<&mut PlacedClothCandidate>,
-    mut profiles: ResMut<Profiles>,
+    outfits: Query<(Entity, &ClothCandidate)>,
+    mut placed: Query<(Entity, &mut PlacedClothCandidate)>,
+    watches: Query<Entity, With<nvf_assets::model::ClothWatch>>,
+    profiles: Option<Res<Profiles>>,
     dev: Option<Res<crate::codemod_devtools::CodemodDevToolsConfig>>,
+    mut cloth_dev: Local<Option<bool>>,
+    live_placed: Query<(Entity, &Mesh3d, &ChildOf), (With<nvf_play::RefVisual>, Without<nvf_play::DrawOnly>, Without<PlacedClothCandidate>)>,
+    script_roots: Query<&ChildOf, With<nvf_play::script_draw::ScriptDrawnRoot>>,
+    cells: Query<&nvf_play::RenderCell>,
 ) {
     let Some(mut data) = data else { return };
-    let watch = dev.is_some_and(|config| config.dev_mode);
-    let unchanged = data.cloth.watch == watch && !data.is_added();
-    let host = script.as_deref().and_then(nvf_play::codemods::visual_host);
+    let watch = settings.enabled && dev.is_some_and(|config| config.dev_mode)
+        && *cloth_dev.get_or_insert_with(|| std::env::var_os("NVF_CLOTH_DEV").is_some_and(|v| v == "1"));
+    let old_layers = profiles.as_ref().map_or(&[][..], |p| p.layers.as_slice());
+    let unchanged = profiles.as_ref().is_some_and(|p| p.watch == watch && std::ptr::eq(p.mount.as_ptr(), Arc::as_ptr(&data.vfs))) && !data.is_added();
+    let host = if settings.enabled { script.as_deref().and_then(nvf_play::codemods::visual_host) } else { None };
     let layers = if let Some(host) = host {
         let Ok(host) = host.try_lock() else { return };
-        if unchanged && host.cloth_layers().map(Arc::as_ptr).eq(profiles.layers.iter().map(Arc::as_ptr)) {
+        let current = host.cloth_layers();
+        if (unchanged || old_layers.is_empty()) && current.map(Arc::as_ptr).eq(old_layers.iter().map(Arc::as_ptr)) {
             return;
         }
         host.cloth_layers().cloned().collect()
-    } else if unchanged && profiles.layers.is_empty() {
+    } else if old_layers.is_empty() {
         return;
     } else {
         Vec::new()
     };
-    let mut next = profiles.resolve(layers, |path| base_mesh(&data, path));
-    next.watch = watch;
-    let old = std::mem::replace(&mut data.cloth, Arc::new(next));
+    let mut profiles = Profiles { mount: Arc::downgrade(&data.vfs), watch, ..default() };
+    let mut paths = profiles.resolve(layers, |path| base_mesh(&data, path));
+    paths.watch = watch;
+    profiles.added_outfits = paths.outfits.iter().filter(|path| {
+        data.cloth.as_deref().is_none_or(|old| !old.outfits.contains(*path))
+    }).cloned().collect();
+    let active = !paths.outfits.is_empty() || !paths.placed.is_empty();
+    let next = active.then(|| Arc::new(paths));
+    if !active || !watch {
+        for entity in &watches {
+            commands.entity(entity).remove::<nvf_assets::model::ClothWatch>();
+        }
+    }
     if let Some(mut models) = models {
-        models.invalidate_cloth(&old, &data.cloth);
+        if let Some(paths) = next.as_deref() {
+            let sources = models.cloth_draw_sources(paths, data.cloth.as_deref());
+            if !sources.is_empty() {
+                for (entity, mesh, parent) in &live_placed {
+                    let Some((path, block)) = sources.get(&mesh.0.id()) else { continue };
+                    let owner = parent.parent();
+                    let cell = script_roots.get(owner).map_or(owner, ChildOf::parent);
+                    if matches!(cells.get(cell), Ok(nvf_play::RenderCell::Exterior { .. })) {
+                        commands.entity(entity).insert(nvf_assets::model::ClothWatch {
+                            path: path.to_string(), block: *block, source: mesh.0.id(), cell,
+                        });
+                    }
+                }
+            }
+        }
+        models.invalidate_cloth(data.cloth.as_deref(), next.as_deref());
+    }
+    if data.cloth.is_some() || next.is_some() {
+        data.cloth = next;
     }
     for (entity, rig, mesh, skin) in &rigs {
         restore(&mut commands, entity, rig, mesh, skin);
@@ -165,12 +242,35 @@ fn sync_tuning(
     for entity in &rejected {
         commands.entity(entity).remove::<ClothNone>();
     }
-    for mut candidate in &mut placed {
-        if let Some(kind) = candidate.model.placed_path.as_deref().and_then(|p| data.cloth.placed.get(p)) {
-            candidate.kind = *kind;
+    for (entity, candidate) in &outfits {
+        if !active || (!watch && !profiles.outfits.contains_key(candidate.path.as_ref())) {
+            commands.entity(entity).remove::<ClothCandidate>();
         }
     }
-    *cache = default();
+    for (entity, mut candidate) in &mut placed {
+        let kind = data.cloth.as_deref().and_then(|paths| paths.placed.get(candidate.path.as_ref())).copied();
+        if let Some(kind) = kind {
+            candidate.kind = kind;
+        } else {
+            if active && watch {
+                let shape = &candidate.model.shapes[candidate.shape];
+                commands.entity(entity).insert(nvf_assets::model::ClothWatch {
+                    path: candidate.path.to_string(), block: shape.block, source: candidate.source, cell: candidate.cell,
+                });
+            }
+            commands.entity(entity).remove::<PlacedClothCandidate>();
+        }
+    }
+    if profiles.layers.is_empty() {
+        commands.remove_resource::<Profiles>();
+    } else {
+        commands.insert_resource(profiles);
+    }
+    if active {
+        commands.insert_resource(ClothCache::default());
+    } else {
+        commands.remove_resource::<ClothCache>();
+    }
 }
 
 /// Newly registered placed meshes may already be GPU-only. Decode just the
@@ -180,15 +280,49 @@ fn admit_watched(
     mut models: nvf_assets::model::ModelCtx,
     watched: Query<(Entity, &nvf_assets::model::ClothWatch, &Mesh3d)>,
 ) {
+    let Some(paths) = models.data.cloth.clone().filter(|paths| !paths.placed.is_empty()) else { return };
     for (entity, draw, mesh) in &watched {
-        if draw.source != mesh.0.id() || !models.data.cloth.placed.contains_key(&draw.path) {
+        if !paths.watch {
+            commands.entity(entity).remove::<nvf_assets::model::ClothWatch>();
+        }
+        if draw.source != mesh.0.id() || !paths.placed.contains_key(&draw.path) {
             continue;
         }
-        let Some(model) = models.model(&draw.path) else { continue };
+        let Some(model) = models.cloth_model(&draw.path, &[]) else { continue };
         let Some(index) = model.shapes.iter().position(|s| s.block == draw.block) else { continue };
-        if let Some(mut candidate) = PlacedClothCandidate::new(&model, index, draw.cell) {
+        if let Some(mut candidate) = PlacedClothCandidate::new(Some(&paths), &draw.path, &model, index, draw.cell) {
             candidate.source = draw.source;
             commands.entity(entity).remove::<nvf_assets::model::ClothWatch>().insert(candidate);
+        }
+    }
+}
+
+/// Queue the existing body refresh for live actors wearing a newly registered model.
+fn refresh_outfits(
+    profiles: Res<Profiles>,
+    script: Option<ResMut<nvf_play::script::ScriptState>>,
+    actors: Query<(&crate::limbs::ActorRig, &crate::outfits::Dressed)>,
+    player: Option<Res<crate::player_body::PlayerBody>>,
+    world: Option<Res<crate::actors::ActorWorld>>,
+) {
+    if profiles.added_outfits.is_empty() {
+        return;
+    }
+    let Some(mut script) = script else { return };
+    let Some(runtime) = script.rt.as_mut() else { return };
+    let mask = fnv_actor::resolve::slot::UPPER_BODY;
+    for (rig, dressed) in &actors {
+        if dressed.parts.iter().any(|(key, _)| {
+            let mut fields = key.split('|');
+            fields.next() == Some("armor")
+                && fields.nth(1).is_some_and(|path| profiles.added_outfits.contains(&fnv_vfs::normalize(path)))
+        }) {
+            runtime.game.queue_equipped_model_reload(fnv_sim::FormId(rig.reference), mask);
+        }
+    }
+    if let Some((player, world)) = player.zip(world) {
+        if player.wears_cloth_path(&world.actors, &profiles.added_outfits) {
+            runtime.game.queue_equipped_model_reload(fnv_sim::FormId::PLAYER_REF, mask);
         }
     }
 }
@@ -210,9 +344,9 @@ struct Binding {
 struct ClothCache {
     meshes: HashMap<MeshKey, CachedBinding>,
     placed: HashMap<(AssetId<Mesh>, PlacedCloth), Result<placed::Binding, &'static str>>,
-    rejected: HashSet<(String, usize, &'static str)>,
+    rejected: HashSet<(Arc<str>, usize, &'static str)>,
     rejection_counts: HashMap<&'static str, u32>,
-    logged: HashSet<(String, usize)>,
+    logged: HashSet<(Arc<str>, usize)>,
     placed_logged: HashSet<(AssetId<Mesh>, PlacedCloth)>,
     placed_notes: HashMap<&'static str, u32>,
 }
@@ -231,9 +365,9 @@ impl ClothCache {
     fn reject(&mut self, candidate: &ClothCandidate, reason: &'static str) {
         let count = self.rejection_counts.entry(reason).or_default();
         *count = count.saturating_add(1);
-        if self.rejected.len() < MAX_LOGGED && self.rejected.insert((candidate.part.path.clone(), candidate.shape, reason)) {
+        if self.rejected.len() < MAX_LOGGED && self.rejected.insert((candidate.path.clone(), candidate.shape, reason)) {
             let name = candidate.part.shapes[candidate.shape].name.as_deref().unwrap_or("");
-            info!("cloth: rejected {} {name:?}: {reason}", candidate.part.path);
+            info!("cloth: rejected {} {name:?}: {reason}", candidate.path);
         }
     }
 }
@@ -411,7 +545,7 @@ fn body_samples(
     let bind = &cand.skel.bind_world;
     let mut samples = vec![Vec::new(); bind.len()];
     let shape = &cand.part.shapes[cand.shape];
-    if let Some(inverse) = &shape.inverse_binds {
+    if let Some(inverse) = shape.skin.as_ref().and_then(|(handle, _)| binds.get(handle)) {
         let palette: Vec<_> = binding.nodes.iter().zip(inverse.iter())
             .map(|(&node, &inv)| Some((node, Mat4::from(bind[node]) * inv))).collect();
         sample_skin(&mut samples, &cand.cpu, &palette, Some(binding));
@@ -525,8 +659,8 @@ fn make_binding(
     binds: &mut Assets<SkinnedMeshInverseBindposes>,
 ) -> Result<Binding, &'static str> {
     let shape = &cand.part.shapes[cand.shape];
-    let (_, names) = shape.skin.as_ref().ok_or("no skin")?;
-    let inverse = shape.inverse_binds.as_ref().ok_or("no inverse binds")?;
+    let (handle, names) = shape.skin.as_ref().ok_or("no skin")?;
+    let inverse = binds.get(handle).ok_or("no inverse binds")?;
     if names.len() != inverse.len() || names.is_empty() || names.len() > MAX_JOINTS {
         return Err("invalid skin palette");
     }
@@ -721,10 +855,12 @@ type Draws<'w, 's> = Query<'w, 's, (
 
 fn restore(commands: &mut Commands, entity: Entity, rig: &ClothRig, mesh: Option<&Mesh3d>, skin: Option<&SkinnedMesh>) {
     let mut draw = commands.entity(entity);
-    if mesh.is_some_and(|m| m.0.id() == rig.drawn_mesh) {
+    let owns_mesh = mesh.is_some_and(|m| m.0.id() == rig.drawn_mesh);
+    let owns_skin = skin.is_some_and(|s| s.inverse_bindposes.id() == rig.drawn_binds);
+    if owns_mesh {
         draw.insert(rig.source_mesh.clone());
     }
-    if skin.is_some_and(|s| s.inverse_bindposes.id() == rig.drawn_binds) {
+    if owns_skin {
         if let Some(source) = &rig.source_skin {
             draw.insert(source.clone());
         } else {
@@ -733,7 +869,9 @@ fn restore(commands: &mut Commands, entity: Entity, rig: &ClothRig, mesh: Option
     }
     draw.remove::<ClothRig>();
     if let Some(placed) = &rig.placed {
-        draw.remove::<DynamicSkinnedMeshBounds>().insert(placed.source_bounds);
+        if owns_mesh || owns_skin {
+            draw.remove::<DynamicSkinnedMeshBounds>().insert(placed.source_bounds);
+        }
         commands.entity(rig.root).try_despawn();
     } else {
         for &i in &rig.made {
@@ -744,12 +882,27 @@ fn restore(commands: &mut Commands, entity: Entity, rig: &ClothRig, mesh: Option
 
 type ActiveDraws<'w, 's> = Query<'w, 's, (Entity, &'static ClothRig, Option<&'static Mesh3d>, Option<&'static SkinnedMesh>)>;
 
-fn restore_disabled(mut commands: Commands, rigs: ActiveDraws<'_, '_>, mut cache: ResMut<ClothCache>) {
+fn disable_draws(
+    mut commands: Commands,
+    data: Option<ResMut<GameData>>,
+    models: Option<ResMut<nvf_assets::model::ModelCache>>,
+    rigs: ActiveDraws<'_, '_>,
+    candidates: Query<Entity, Or<(With<ClothCandidate>, With<PlacedClothCandidate>, With<ClothNone>, With<nvf_assets::model::ClothWatch>)>>,
+) {
+    if let Some(mut data) = data.filter(|data| data.cloth.is_some()) {
+        let old = data.cloth.take();
+        if let Some(mut models) = models {
+            models.invalidate_cloth(old.as_deref(), None);
+        }
+    }
     for (entity, rig, mesh, skin) in &rigs {
         restore(&mut commands, entity, rig, mesh, skin);
     }
-    cache.meshes.clear();
-    cache.placed.clear();
+    for entity in &candidates {
+        commands.entity(entity).remove::<(ClothCandidate, PlacedClothCandidate, ClothNone, nvf_assets::model::ClothWatch)>();
+    }
+    commands.remove_resource::<ClothCache>();
+    commands.remove_resource::<Profiles>();
 }
 
 type ClothCamera<'w, 's> = Query<'w, 's, (&'static Camera, &'static GlobalTransform, Option<&'static Frustum>), crate::fly::WorldCamera>;
@@ -764,7 +917,7 @@ fn admission(
     if shape.cap || shape.is_hair() || gen::excluded_shape(shape.name.as_deref().unwrap_or("")) {
         return Err("excluded shape");
     }
-    if !candidate.skeleton_attachment || skin.is_none() || !base_draw {
+    if skin.is_none() || !base_draw {
         return Err("unsupported skin attachment");
     }
     if mesh.0.id() != candidate.source {
@@ -793,7 +946,7 @@ fn rig_candidates(
     let camera = cameras.iter().find(|(c, _, _)| c.is_active).map(|(_, g, f)| (g.translation(), f));
     let mut ranked = Vec::new();
     for (entity, cand, mesh, skin, rig, parent, transform, visible, bounds, placed, aabb, blended) in &draws {
-        if placed.is_some_and(|p| p.model.placed_path.as_deref().is_none_or(|path| !profiles.sheets.contains_key(path))) {
+        if placed.is_some_and(|p| !profiles.sheets.contains_key(p.path.as_ref())) {
             continue;
         }
         let base_draw = bounds && cand.is_some_and(|c| parent.is_some_and(|p| p.parent() == c.nodes[0]))
@@ -860,7 +1013,7 @@ fn rig_candidates(
             continue;
         }
         let Some(cand) = cand else { continue };
-        if !profiles.outfits.contains_key(&cand.part.path) {
+        if !profiles.outfits.contains_key(cand.path.as_ref()) {
             continue;
         }
         let root = roots.get(cand.nodes[0]).ok().map(|g| g.affine()).filter(|root| {
@@ -924,7 +1077,7 @@ fn rig_candidates(
                 cache.meshes.clear();
                 cache.placed.clear();
             }
-            let Some(panel) = candidate.model.placed_path.as_deref().and_then(|p| profiles.sheets.get(p)) else { continue };
+            let Some(panel) = profiles.sheets.get(candidate.path.as_ref()) else { continue };
             let entry = cache.placed.entry(key).or_insert_with(|| placed::make_binding(candidate, panel, &mut meshes, &mut binds));
             match entry {
                 Ok(binding) => {
@@ -959,7 +1112,7 @@ fn rig_candidates(
         let shape = &cand.part.shapes[cand.shape];
         let name = shape.name.as_deref().unwrap_or("");
         let result = admission(cand, mesh, skin, base_draw).and_then(|()| {
-            let tuning = profiles.outfits.get(&cand.part.path).ok_or("unregistered outfit")?;
+            let tuning = profiles.outfits.get(cand.path.as_ref()).ok_or("unregistered outfit")?;
             let key = mesh_cache_key(mesh.0.id(), &cand.skel);
             if cache.meshes.len() + cache.placed.len() >= MAX_CACHED_BINDINGS && !cache.meshes.contains_key(&key) {
                 cache.meshes.clear();
@@ -971,11 +1124,11 @@ fn rig_candidates(
             let binding = entry.as_ref().map_err(|(reason, _)| *reason)?;
             let skin = skin.ok_or("no skin")?;
             let samples = body_samples(cand, binding, &children, &limbs, &binds);
-            rig_generated(&mut commands, entity, cand, mesh, skin, binding, &samples, tuning.drape, root, format!("{} {name:?}", cand.part.path))
+            rig_generated(&mut commands, entity, cand, mesh, skin, binding, &samples, tuning.drape, root, format!("{} {name:?}", cand.path))
         });
         match result {
             Ok(rig) => {
-                if cache.logged.len() < MAX_LOGGED && cache.logged.insert((cand.part.path.clone(), cand.shape)) {
+                if cache.logged.len() < MAX_LOGGED && cache.logged.insert((cand.path.clone(), cand.shape)) {
                     info!("cloth: {}: rigged, {} simulated bones", rig.label, rig.rig.dynamic_count());
                 }
                 commands.entity(entity).insert(rig);

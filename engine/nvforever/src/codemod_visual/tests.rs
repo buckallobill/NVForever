@@ -235,7 +235,7 @@ fn spawn_rig(
         materials: vec![],
         layers: vec![],
         meshes: vec![],
-        cloth_skeleton: None,
+        cloth: None,
         hidden_shapes: vec![],
         by_ancestor: false,
         no_shadow: false,

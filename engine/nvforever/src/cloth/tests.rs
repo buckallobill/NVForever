@@ -2,6 +2,19 @@ use super::*;
 use bevy::asset::RenderAssetUsages;
 
 #[test]
+fn cloth_systems_are_absent_until_enabled() {
+    let mut app = App::new();
+    app.add_plugins(ClothPlugin { enabled: false });
+    assert!(!app.world().contains_resource::<ClothSystemsInstalled>());
+    assert!(!app.world().contains_resource::<Profiles>());
+    assert!(!app.world().contains_resource::<ClothCache>());
+    set_enabled(app.world_mut(), true);
+    assert!(app.world().contains_resource::<ClothSystemsInstalled>());
+    set_enabled(app.world_mut(), false);
+    assert!(!app.world().contains_resource::<ClothSystemsInstalled>());
+}
+
+#[test]
 fn weapon_fits_the_combined_shapes_before_posing_the_mount() {
     let half = Vec3::new(2.0, 6.0, 3.0);
     let shapes = [-6.0, 6.0].into_iter().map(|y| {
@@ -133,6 +146,7 @@ fn schedule_accepts_the_camera_and_transform_queries() {
         .init_resource::<Assets<Mesh>>()
         .init_resource::<Assets<SkinnedMeshInverseBindposes>>()
         .add_plugins(ClothPlugin { enabled: true });
+    app.init_resource::<Profiles>().init_resource::<ClothCache>();
     app.world_mut().spawn((Camera3d::default(), Transform::IDENTITY));
     app.world_mut().run_schedule(PostUpdate);
 }
@@ -143,7 +157,8 @@ fn disabling_cloth_restores_the_draw_and_retires_generated_joints() {
     app.init_resource::<Time>()
         .init_resource::<Assets<Mesh>>()
         .init_resource::<Assets<SkinnedMeshInverseBindposes>>()
-        .add_plugins(ClothPlugin { enabled: false });
+        .add_plugins(ClothPlugin { enabled: true });
+    app.init_resource::<Profiles>().init_resource::<ClothCache>();
     let mesh = || Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::RENDER_WORLD);
     let source = app.world_mut().resource_mut::<Assets<Mesh>>().add(mesh());
     let drawn = app.world_mut().resource_mut::<Assets<Mesh>>().add(mesh());
@@ -177,8 +192,10 @@ fn disabling_cloth_restores_the_draw_and_retires_generated_joints() {
             job: None,
         },
     )).id();
-    app.world_mut().run_schedule(PostUpdate);
+    set_enabled(app.world_mut(), false);
     let world = app.world();
+    assert!(!world.contains_resource::<Profiles>());
+    assert!(!world.contains_resource::<ClothCache>());
     assert_eq!(world.get::<Mesh3d>(draw).unwrap().0, source);
     assert_eq!(world.get::<SkinnedMesh>(draw).unwrap().inverse_bindposes, original_binds);
     assert!(world.get::<ClothRig>(draw).is_none());

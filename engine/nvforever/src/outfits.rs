@@ -384,7 +384,7 @@ fn follow_inventory(
         let mut put_on = new.clone();
         put_on.parts = new.parts.iter().zip(&new_keys).filter(|(_, k)| !have.contains(k)).map(|(p, _)| p.clone()).collect();
         let mut st = ActorStats::default();
-        let (part_index, uses): (Vec<usize>, Vec<_>) = part_uses(&put_on, &world, &mut ctx, &mut st).into_iter().unzip();
+        let (part_index, uses): (Vec<usize>, Vec<_>) = part_uses(&put_on, &world, &mut ctx, &mut st, true).into_iter().unzip();
         spawn_parts(&mut commands, &rig.skel, &uses, &mut spawned);
         for e in &spawned.drawn {
             commands.entity(*e).insert(RefVisual(rig.reference));

@@ -264,7 +264,6 @@ mod tests {
         }
         cpu.insert_indices(Indices::U32(indices));
         let model = Arc::new(PreparedModel {
-            placed_cloth: Some(PlacedCloth::Tent),
             shapes: vec![PreparedShape {
                 mesh: Handle::default(),
                 material: Handle::default(),
@@ -290,7 +289,10 @@ mod tests {
             .add_plugins(ClothPlugin { enabled: false });
         let world = app.world_mut();
         let cell = world.spawn(nvf_play::RenderCell::Exterior { world: 1, x: 0, y: 0 }).id();
-        let candidate = PlacedClothCandidate::new(&model, 0, cell).unwrap();
+        let mut paths = nvf_assets::data::ClothPaths::default();
+        paths.placed.insert("tent.nif".into(), PlacedCloth::Tent);
+        assert!(PlacedClothCandidate::new(None, "tent.nif", &model, 0, cell).is_none());
+        let candidate = PlacedClothCandidate::new(Some(&paths), "tent.nif", &model, 0, cell).unwrap();
         let mut meshes = Assets::default();
         let mut binds = Assets::default();
         let binding = make_binding(&candidate, &sheet_profile(), &mut meshes, &mut binds).unwrap();
