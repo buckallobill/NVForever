@@ -2012,8 +2012,9 @@ fn to_phys_spawn_spec(
                 mount: w.mount,
                 radius: w.radius,
                 travel: w.travel,
-                stiffness: w.stiffness,
-                damping: w.damping,
+                // Preserve static sag, natural frequency and damping ratio as mass changes.
+                stiffness: w.stiffness * armor_mass_mult,
+                damping: w.damping * armor_mass_mult,
                 steerable: w.steerable,
                 driven: w.driven,
                 max_steer_rad: w.max_steer_rad,
@@ -2202,7 +2203,8 @@ pub(crate) fn pre_physics_vehicles(
             continue;
         }
         let mut just_spawned = false;
-        if !v.spawned_in_phys {
+        if !v.spawned_in_phys || v.tuning_dirty {
+            // Always rebuild from the mod definition, including restores and host tier changes.
             let spawn_spec = to_phys_spawn_spec(
                 &v.spec,
                 v.last_state.pos,
@@ -2210,13 +2212,12 @@ pub(crate) fn pre_physics_vehicles(
                 v.engine_stage,
                 v.armor_tier,
             );
-            match phys.world.add_vehicle(v.phys_id, spawn_spec) {
-                Ok(()) => {
-                    v.spawned_in_phys = true;
-                    v.tuning_dirty = false;
-                    just_spawned = true;
+            if v.spawned_in_phys {
+                if !phys.world.apply_vehicle_upgrade(v.phys_id, &spawn_spec) {
+                    warn!("codemod[vehicles]: rejected physics upgrade for {}", v.vehicle_key);
                 }
-                Err(e) => {
+            } else {
+                if let Err(e) = phys.world.add_vehicle(v.phys_id, spawn_spec) {
                     warn!("codemod[vehicles]: failed to spawn physics body for {}: {e}", v.vehicle_key);
                     if v.object.is_some() && !guest {
                         // A full physics world must not destroy a saved object. Retry next step.
@@ -2228,11 +2229,10 @@ pub(crate) fn pre_physics_vehicles(
                     st.retire_vehicle(tok);
                     continue;
                 }
+                v.spawned_in_phys = true;
+                just_spawned = true;
             }
-        } else if v.tuning_dirty {
             v.tuning_dirty = false;
-            let upgraded = phys_tuning_for(&v.spec, v.engine_stage, v.armor_tier);
-            phys.world.set_vehicle_tuning(v.phys_id, upgraded);
         }
         if guest {
             // The host's vehicle: a kinematic proxy where the host says it is, never driven here.
@@ -2921,6 +2921,84 @@ mod tests {
             }],
             trunk_capacity: with_trunk.then_some(250.0),
             tuning: None,
+        }
+    }
+
+    fn suspension_spec() -> VehicleSpec {
+        let mut spec = sample_spec(false);
+        spec.wheels = vec![fnv_codemod::phase2d::WheelSpec {
+            mount: [20.0, 30.0, -10.0],
+            radius: 22.0,
+            travel: 24.0,
+            stiffness: 24_000.0,
+            damping: 3_200.0,
+            steerable: true,
+            driven: true,
+            max_steer_rad: 0.5,
+            grip: 1.0,
+        }; 4];
+        spec
+    }
+
+    #[test]
+    fn armor_preserves_rest_compression_and_damping_ratio() {
+        let spec = suspension_spec();
+        let spawn = |tier| to_phys_spawn_spec(&spec, [0.0; 3], [0.0, 0.0, 0.0, 1.0], 0, tier);
+        let base = spawn(0);
+        let armored = spawn(3);
+        assert_eq!(base.mass, spec.mass);
+        assert_eq!(base.wheels[0].stiffness, spec.wheels[0].stiffness);
+        assert_eq!(base.wheels[0].damping, spec.wheels[0].damping);
+        assert_eq!(armored.mass, spec.mass * 1.3);
+        let ride = |s: &VehicleSpawnSpec, w: &PhysWheelSpec| {
+            let m = s.mass / s.wheels.len() as f32;
+            (m * 9.81 / w.stiffness, w.damping / (2.0 * (w.stiffness * m).sqrt()))
+        };
+        for (a, b) in base.wheels.iter().zip(&armored.wheels) {
+            let (sag, ratio) = ride(&base, a);
+            let (new_sag, new_ratio) = ride(&armored, b);
+            assert!((sag - new_sag).abs() < 1e-6);
+            assert!((ratio - new_ratio).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn restored_armor_scales_the_original_definition_once_per_spawn() {
+        let play = crate::script_draw::tests::play_over(&[]);
+        let sim = crate::sim::SimState::new(play.lo, play.schema, play.index);
+        let bridge = Phase2dBridge::new();
+        let own = owner("ride-mod");
+        let token = HandleToken::new(1).unwrap();
+        let spec = suspension_spec();
+        let spawn = || bridge.apply_actions(&[
+            Phase2dAction::Command {
+                owner: own.clone(),
+                command: Phase2dCommand::DefineVehicle { spec: spec.clone() },
+            },
+            Phase2dAction::Command {
+                owner: own.clone(),
+                command: Phase2dCommand::SpawnVehicle {
+                    token, vehicle_key: spec.vehicle_key.clone(),
+                    pos: [0.0; 3], rot: [0.0, 0.0, 0.0, 1.0],
+                },
+            },
+        ]);
+        spawn();
+        bridge.set_vehicle_customization(token, VehicleCustomization {
+            owner: crate::vehicle_custom::VehicleOwner::None,
+            engine_stage: 2, armor_tier: 3, storage_tier: 0,
+            bobble_asset: None, bobble_marker: None,
+        });
+        for _ in 0..2 {
+            let section = bridge.build_save_section(&sim).unwrap();
+            bridge.restore_from_save(Some(section));
+            spawn();
+            let state = bridge.lock();
+            let v = &state.vehicles[&token];
+            let s = to_phys_spawn_spec(&v.spec, v.last_state.pos, v.last_state.rot, v.engine_stage, v.armor_tier);
+            assert_eq!(s.mass, spec.mass * 1.3);
+            assert_eq!(s.wheels[0].stiffness, spec.wheels[0].stiffness * 1.3);
+            assert_eq!(s.wheels[0].damping, spec.wheels[0].damping * 1.3);
         }
     }
 

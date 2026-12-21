@@ -45,7 +45,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 use crate::actors::ActorWorld;
-use crate::codemod_vehicles::CodemodVehiclesRenderState;
+use crate::codemod_vehicles::{chassis_frame, seat_marker_name, CodemodVehiclesRenderState};
 use crate::dialogue_look::BodyHeld;
 use crate::furniture::Furnishings;
 use crate::limbs::{ActorRig, SKULL_SHARE};
@@ -319,6 +319,8 @@ pub struct VehicleSeatedPose {
     /// Pelvis height (`Bip01.z`) of the sitting clip in game units so the actor's hips align
     /// cleanly onto the seat marker.
     pub bip01_z: f32,
+    marker: Vec3,
+    frame: Quat,
 }
 
 impl VehicleSeatedPose {
@@ -435,6 +437,8 @@ pub struct VehiclePassengersState {
     seats: BTreeMap<(u32, usize), VehicleOccupant>,
     /// Active companion state machines keyed by companion FormID (solo & host only).
     companions: BTreeMap<u32, TrackedCompanion>,
+    /// Current drawn car seat for the late third-person player correction.
+    pub(crate) player_car_seat: Option<(Vec3, Quat)>,
     /// Previous local guest seat assignment `(vehicle_id, seat_index)` to detect dismount.
     guest_local_seat: Option<(u32, usize)>,
     /// Last logged local/host seat assignments so enter/leave logs fire cleanly once.
@@ -516,16 +520,6 @@ impl VehiclePassengersState {
 
 // ---- Geometry & anatomy helpers ----------------------------------------------------------
 
-fn seat_marker_name(seat_idx: usize) -> &'static str {
-    match seat_idx {
-        0 => "seat_driver",
-        1 => "seat_passenger",
-        2 => "seat_rear_l",
-        3 => "seat_rear_r",
-        _ => "seat_passenger",
-    }
-}
-
 fn door_marker_name(seat_idx: usize) -> &'static str {
     match seat_idx {
         0 | 2 => "door_l",
@@ -534,6 +528,16 @@ fn door_marker_name(seat_idx: usize) -> &'static str {
 }
 
 fn marker_world_bevy(
+    root: Entity,
+    marker: Entity,
+    transforms: &Query<&mut Transform>,
+    parents: &Query<&ChildOf>,
+) -> Option<Vec3> {
+    let local = point_in_root(root, marker, transforms, parents)?;
+    Some(transforms.get(root).ok()?.transform_point(local))
+}
+
+pub(crate) fn point_in_root(
     root: Entity,
     marker: Entity,
     transforms: &Query<&mut Transform>,
@@ -551,8 +555,7 @@ fn marker_world_bevy(
             return None;
         }
     }
-    let root_tf = transforms.get(root).ok()?;
-    Some(root_tf.transform_point(local))
+    Some(local)
 }
 
 fn rotate_vec3_by_quat(q: [f32; 4], v: [f32; 3]) -> [f32; 3] {
@@ -568,18 +571,6 @@ fn rotate_vec3_by_quat(q: [f32; 4], v: [f32; 3]) -> [f32; 3] {
 fn transform_point_game(pos: [f32; 3], rot: [f32; 4], local: [f32; 3]) -> [f32; 3] {
     let r = rotate_vec3_by_quat(rot, local);
     [pos[0] + r[0], pos[1] + r[1], pos[2] + r[2]]
-}
-
-fn vehicle_frame_from_root(root_rot: Quat, model_rot: Quat) -> Quat {
-    if model_rot != Quat::IDENTITY {
-        bike_frame_from_rotation(root_rot)
-    } else {
-        Quat::from_mat3(&Mat3::from_cols(
-            Vec3::from_array(space::to_game(root_rot * Vec3::X)),
-            Vec3::from_array(space::to_game(root_rot * Vec3::NEG_Z)),
-            Vec3::from_array(space::to_game(root_rot * Vec3::Y)),
-        ))
-    }
 }
 
 fn heading_from_fwd(fwd: Vec3) -> f32 {
@@ -864,21 +855,17 @@ fn collect_live_vehicles(
             let vehicle_id = vehicle_id_for(&label, ord);
 
             let rendered = render.get_rendered(snap.token);
-            let (frame, root_entity) = if let Some(rv) = rendered.as_ref() {
-                let root_rot = transforms
-                    .get(rv.root)
-                    .map(|t| t.rotation)
-                    .unwrap_or(Quat::IDENTITY);
-                (vehicle_frame_from_root(root_rot, rv.model_rot), Some(rv.root))
-            } else {
-                let raw = Quat::from_xyzw(snap.rot[0], snap.rot[1], snap.rot[2], snap.rot[3]);
-                let q = if raw.length_squared() > 1e-8 {
-                    raw.normalize()
-                } else {
-                    Quat::IDENTITY
-                };
-                (q, None)
-            };
+            // A guest can already have a newer network sample in the bridge. Use the
+            // drawn root for both the marker and local_pos fallback in this frame.
+            let drawn = rendered.as_ref().and_then(|rv| {
+                let tf = transforms.get(rv.root).ok()?;
+                Some((chassis_frame(tf.rotation, rv.model_rot), space::to_game(tf.translation)))
+            });
+            let (frame, origin) = drawn.unwrap_or_else(|| {
+                let raw = Quat::from_array(snap.rot);
+                let frame = if raw.length_squared() > 1e-8 { raw.normalize() } else { Quat::IDENTITY };
+                (frame, snap.pos)
+            });
             let fwd_game = (frame * Vec3::Y).normalize_or(Vec3::Y);
             let up_game = (frame * Vec3::Z).normalize_or(Vec3::Z);
             let heading = heading_from_fwd(fwd_game);
@@ -887,23 +874,21 @@ fn collect_live_vehicles(
             for s in &snap.seats {
                 let seat_world_game = rendered
                     .as_ref()
-                    .zip(root_entity)
-                    .and_then(|(rv, root)| {
-                        let &(seat_e, _) = rv.parts.get(seat_marker_name(s.index))?;
-                        let bevy_p = marker_world_bevy(root, seat_e, transforms, parents)?;
+                    .and_then(|rv| {
+                        let &(seat_e, _) = rv.parts.get(seat_marker_name(s.index)?)?;
+                        let bevy_p = marker_world_bevy(rv.root, seat_e, transforms, parents)?;
                         Some(space::to_game(bevy_p))
                     })
-                    .unwrap_or_else(|| transform_point_game(snap.pos, snap.rot, s.local_pos));
+                    .unwrap_or_else(|| transform_point_game(origin, frame.to_array(), s.local_pos));
 
                 let door_world_game = rendered
                     .as_ref()
-                    .zip(root_entity)
-                    .and_then(|(rv, root)| {
+                    .and_then(|rv| {
                         let &(door_e, _) = rv.parts.get(door_marker_name(s.index))?;
-                        let bevy_p = marker_world_bevy(root, door_e, transforms, parents)?;
+                        let bevy_p = marker_world_bevy(rv.root, door_e, transforms, parents)?;
                         Some(space::to_game(bevy_p))
                     })
-                    .unwrap_or_else(|| transform_point_game(snap.pos, snap.rot, s.exit_offset));
+                    .unwrap_or_else(|| transform_point_game(origin, frame.to_array(), s.exit_offset));
 
                 seats.push(LiveSeatInfo {
                     index: s.index,
@@ -2167,10 +2152,11 @@ fn apply_seated_actor_poses(
     vehicles: &[LiveVehicleInfo],
     dt: f32,
 ) {
-    // Build `actor_ref -> (target_seat_pos_game, target_rot_game, up_game, heading)` for
+    // Build `actor_ref -> (target_seat_pos_game, target_rot_game, heading)` for
     // every seated or entering actor (companions AND remote co-op players).
-    let mut targets: HashMap<u32, ([f32; 3], Quat, Vec3, f32)> = HashMap::new();
+    let mut targets: HashMap<u32, ([f32; 3], Quat, f32)> = HashMap::new();
 
+    state.player_car_seat = None;
     for (&(vid, sidx), &occ) in &state.seats {
         let Some(v) = vehicles.iter().find(|v| v.vehicle_id == vid) else {
             continue;
@@ -2182,7 +2168,9 @@ fn apply_seated_actor_poses(
             VehicleOccupant::Npc(fid) => fid,
             VehicleOccupant::Player(pid) => {
                 if pid == state.local_peer_id {
-                    // Local player's own rig is posed by `player_body` via `RidePose`.
+                    if matches!(v.kind, LiveVehicleRef::Car(_)) {
+                        state.player_car_seat = Some((Vec3::from_array(seat_info.seat_world_game), v.frame));
+                    }
                     continue;
                 }
                 state
@@ -2208,12 +2196,21 @@ fn apply_seated_actor_poses(
             ),
             _ => (seat_info.seat_world_game, v.frame),
         };
-        targets.insert(actor_ref, (pos, rot, v.up_game, v.heading));
+        // Direct mod mounts also need the marker and heading, even without companion AI.
+        if matches!(occ, VehicleOccupant::Npc(_)) {
+            if let Some(sim) = actor_p.sim.as_deref_mut() {
+                if let Ok(r) = sim.world.get(FormId(actor_ref)) {
+                    r.pos = pos;
+                    r.rot = [0.0, 0.0, v.heading];
+                }
+            }
+        }
+        targets.insert(actor_ref, (pos, rot, v.heading));
     }
 
     // Keep physics collision OFF for every seated actor (companions + remote co-op puppets)
-    // and update Residents/SimState for seated NPCs so AI/scripts see exact position.
-    for (&actor_ref, &(pos, _, _, heading)) in &targets {
+    // and hold companion AI at its seat.
+    for (&actor_ref, &(pos, _, heading)) in &targets {
         if let Some(phys) = world_p.phys.as_deref_mut() {
             phys.remove_npc(actor_ref);
         }
@@ -2230,16 +2227,10 @@ fn apply_seated_actor_poses(
                     },
                 );
             }
-            if let Some(sim) = actor_p.sim.as_deref_mut() {
-                if let Ok(r) = sim.world.get(FormId(actor_ref)) {
-                    r.pos = pos;
-                    r.rot = [0.0, 0.0, heading];
-                }
-            }
         }
     }
 
-    // Apply exact same-frame Transform lock & chair sitting idle clip to drawn ActorRig entities.
+    // Play the chair idle and retain the drawn seat for the post-animation lock.
     let mut ctx = ActorCtx {
         cache: &mut actor_p.parts,
         models: &mut actor_p.models,
@@ -2247,11 +2238,13 @@ fn apply_seated_actor_poses(
     let mut active_now = BTreeSet::new();
 
     for (entity, rig, existing_pose) in &mut q.rigs {
-        if let Some(&(seat_pos, seat_rot, up_game, _)) = targets.get(&rig.reference) {
+        if let Some(&(seat_pos, seat_rot, _)) = targets.get(&rig.reference) {
             active_now.insert(rig.reference);
-            let bip01_z = if let Some(mut pose) = existing_pose {
+            let marker = Vec3::from_array(seat_pos);
+            if let Some(mut pose) = existing_pose {
                 pose.elapsed += dt;
-                pose.bip01_z
+                pose.marker = marker;
+                pose.frame = seat_rot;
             } else {
                 let female = actor_p
                     .actor_world
@@ -2269,18 +2262,11 @@ fn apply_seated_actor_poses(
                         clip: bound,
                         elapsed: 0.0,
                         bip01_z: z,
+                        marker,
+                        frame: seat_rot,
                     },
                     BodyHeld,
                 ));
-                z
-            };
-
-            // Align seated pelvis onto the seat marker (root sits `bip01_z` below seat cushion
-            // along the chassis up axis) and match chassis 3D orientation with zero lag.
-            let root_pos = Vec3::from_array(seat_pos) - up_game * bip01_z;
-            if let Ok(mut tf) = q.transforms.get_mut(entity) {
-                tf.translation = root_pos;
-                tf.rotation = seat_rot;
             }
         } else if existing_pose.is_some() {
             q.commands
@@ -2290,6 +2276,30 @@ fn apply_seated_actor_poses(
     }
 
     state.seated_entities = active_now;
+}
+
+/// Sample the actual pelvis after locomotion has written this frame's chair idle.
+/// The marker and frame came from the current drawn chassis, before transform propagation.
+pub fn lock_seated_rigs(
+    rigs: Query<(Entity, &ActorRig, &VehicleSeatedPose)>,
+    parents: Query<&ChildOf>,
+    mut transforms: Query<&mut Transform>,
+) {
+    for (entity, rig, pose) in &rigs {
+        let hip = rig.skel.by_name.get("Bip01 Pelvis")
+            .and_then(|&index| rig.nodes.get(index))
+            .and_then(|&bone| point_in_root(entity, bone, &transforms, &parents))
+            .unwrap_or(Vec3::Z * pose.bip01_z);
+        if let Ok(mut root) = transforms.get_mut(entity) {
+            align_seated_root(&mut root, hip, pose.marker, pose.frame);
+        }
+    }
+}
+
+fn align_seated_root(root: &mut Transform, hip: Vec3, marker: Vec3, frame: Quat) {
+    root.rotation = frame;
+    root.translation = crate::player_body::ride::seated_pelvis(marker, frame)
+        - frame * (root.scale * hip);
 }
 
 // ---- Unit Tests --------------------------------------------------------------------------
@@ -2309,6 +2319,24 @@ mod tests {
             actor_scale: 1.0,
             is_child: false,
             race_edid: Some("Caucasian".into()),
+        }
+    }
+
+    #[test]
+    fn player_and_npc_hips_match_on_a_moving_banked_seat() {
+        let mut root = Transform::from_scale(Vec3::splat(1.08));
+        for step in [0.0, 1.0] {
+            let marker = Vec3::new(10.0 + step * 75.0, -20.0, 30.0 + step * 5.0);
+            let frame = Quat::from_rotation_z(0.7 * step) * Quat::from_rotation_x(0.25 * step);
+            let hip = Vec3::new(2.0, -4.0, 36.0 + step);
+            align_seated_root(&mut root, hip, marker, frame);
+            let player = crate::player_body::ride::seat_target(RidePose {
+                rider: marker, bike_frame: frame, ..default()
+            });
+            let npc = root.transform_point(hip);
+            assert!(npc.distance(player) < 0.01 * UNITS_PER_M);
+            assert!(((npc - marker).dot(frame * Vec3::Z) / UNITS_PER_M - 0.12).abs() < 0.01);
+            assert!((root.rotation * Vec3::Y).distance(frame * Vec3::Y) < 1e-5);
         }
     }
 

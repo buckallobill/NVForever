@@ -18,30 +18,37 @@ pub(super) struct BodyCheck {
 pub(super) fn lock_rendered_seat(
     ride: Option<Res<nvf_play::codemod_ride::RideToggle>>,
     body: Res<PlayerBody>,
+    passengers: Option<ResMut<crate::vehicle_passengers::VehiclePassengersState>>,
     bikes: Query<&nvf_play::codemod_ride::RideMesh>,
     parents: Query<&ChildOf>,
     mut transforms: Query<&mut Transform>,
     mut last_check: Local<Option<std::time::Instant>>,
 ) {
-    let Some(toggle) = ride.as_deref() else { return };
-    let (Some(pose), Some(bike), Some(body)) =
-        (toggle.pose(), toggle.mounted_root(), body.body.as_ref()) else { return };
+    let car = passengers.and_then(|mut state| state.player_car_seat.take());
+    let Some(body) = body.body.as_ref() else { return };
     let rig = &body.third;
     if !rig.seen.is_some_and(|seen| seen.body) {
         return;
     }
     let a = &rig.animator;
-    let (Some(root), Some(&hip), Ok(mesh), Ok(&tf)) = (
-        rig.posed_root, a.skel.by_name.get("Bip01 Pelvis"), bikes.get(bike), transforms.get(bike),
-    ) else { return };
-    let relative = |mut node: Entity, parent: Entity| -> Option<Vec3> {
-        let mut p = Vec3::ZERO;
-        while node != parent {
-            p = transforms.get(node).ok()?.transform_point(p);
-            node = parents.get(node).ok()?.parent();
-        }
-        Some(p)
+    let Some(&hip) = a.skel.by_name.get("Bip01 Pelvis") else { return };
+    let relative = |node, parent| {
+        crate::vehicle_passengers::point_in_root(parent, node, &transforms, &parents)
     };
+    if let Some((marker, frame)) = car {
+        // The body solver ran before this frame's vehicle draw. Keep its bind rotation
+        // and move the animated hip to the same drawn marker as the other passengers.
+        let Some(pelvis) = relative(a.nodes[hip], rig.root) else { return };
+        if let Ok(mut actual) = transforms.get_mut(rig.root) {
+            let correction = seated_pelvis(marker, frame) - actual.transform_point(pelvis);
+            actual.translation += correction;
+        }
+        return;
+    }
+    let Some(toggle) = ride.as_deref() else { return };
+    let (Some(pose), Some(bike)) = (toggle.pose(), toggle.mounted_root()) else { return };
+    let (Some(root), Ok(mesh), Ok(&tf)) = (rig.posed_root, bikes.get(bike), transforms.get(bike))
+        else { return };
     let (Some(marker), Some(pelvis)) = (relative(mesh.rider, bike), relative(a.nodes[hip], rig.root))
         else { return };
     // Preserve the solved lift/back clearance in mesh coordinates. The bike is
@@ -837,8 +844,13 @@ const MAX_BACK_SHIFT: f32 = 0.25;
 const BACK_SHIFT_STEP: f32 = 0.02;
 const MAX_KNEE_OPENING_DEG: f32 = 88.0;
 
-fn seat_target(pose: RidePose) -> Vec3 {
-    pose.rider + pose.bike_frame * Vec3::Z * PELVIS_HEIGHT
+pub(crate) fn seat_target(pose: RidePose) -> Vec3 {
+    seated_pelvis(pose.rider, pose.bike_frame)
+}
+
+/// Seat markers describe the cushion. Both rigs need the same clearance along chassis up.
+pub(crate) fn seated_pelvis(marker: Vec3, frame: Quat) -> Vec3 {
+    marker + frame * Vec3::Z * PELVIS_HEIGHT
 }
 
 fn clamp_seat(root: &mut Transform, hip: Vec3, pose: RidePose) {

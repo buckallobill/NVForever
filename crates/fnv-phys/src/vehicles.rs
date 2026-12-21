@@ -478,6 +478,28 @@ fn clamp_vec3(v: Vector, max_len: f32) -> Vector {
     }
 }
 
+impl VehicleSpawnSpec {
+    fn chassis_mass_properties(&self, k: f32) -> MassProperties {
+        let [hx, hy, hz] = self.half_extents.map(|e| e * k);
+        // Compute box principal moments of inertia for stability, slightly widened for suspension.
+        let m = self.mass;
+        let ix = (m / 12.0) * ((2.0 * hy).powi(2) + (2.0 * hz).powi(2)) * 1.15;
+        let iy = (m / 12.0) * ((2.0 * hx).powi(2) + (2.0 * hz).powi(2)) * 1.15;
+        let iz = (m / 12.0) * ((2.0 * hx).powi(2) + (2.0 * hy).powi(2)) * 1.15;
+        // [owner-feel 12-17] Ground-origin models (tyre bottom at local z = 0) carry their mass
+        // lower than the spec's centre height, so cars do not tip over at speed. Only the mass
+        // moves: the collision box below still sits from the spec's height.
+        let ground_origin = self.wheels.iter().any(|w| w.mount[2] > 0.0);
+        let com_z_share = if ground_origin { COM_HEIGHT_SHARE } else { 1.0 };
+        let com = Vector::new(
+            self.com_offset[0] * k,
+            self.com_offset[1] * k,
+            self.com_offset[2] * k * com_z_share,
+        );
+        MassProperties::new(com, m, Vector::new(ix.max(1.0), iy.max(1.0), iz.max(1.0)))
+    }
+}
+
 impl PhysWorld {
     /// Spawn a dynamic rigid-body vehicle in this physics world.
     /// Returns `Err` if the world is at capacity or the spec has non-finite/out-of-range values.
@@ -527,22 +549,7 @@ impl PhysWorld {
         let hy = spec.half_extents[1] * k;
         let hz = spec.half_extents[2] * k;
 
-        // Compute box principal moments of inertia for stability, slightly widened for suspension.
-        let m = spec.mass;
-        let ix = (m / 12.0) * ((2.0 * hy).powi(2) + (2.0 * hz).powi(2)) * 1.15;
-        let iy = (m / 12.0) * ((2.0 * hx).powi(2) + (2.0 * hz).powi(2)) * 1.15;
-        let iz = (m / 12.0) * ((2.0 * hx).powi(2) + (2.0 * hy).powi(2)) * 1.15;
-        // [owner-feel 12-17] Ground-origin models (tyre bottom at local z = 0) carry their mass
-        // lower than the spec's centre height, so cars do not tip over at speed. Only the mass
-        // moves: the collision box below still sits from the spec's height.
-        let ground_origin = spec.wheels.iter().any(|w| w.mount[2] > 0.0);
-        let com_z_share = if ground_origin { COM_HEIGHT_SHARE } else { 1.0 };
-        let com = Vector::new(
-            spec.com_offset[0] * k,
-            spec.com_offset[1] * k,
-            spec.com_offset[2] * k * com_z_share,
-        );
-        let mass_props = MassProperties::new(com, m, Vector::new(ix.max(1.0), iy.max(1.0), iz.max(1.0)));
+        let mass_props = spec.chassis_mass_properties(k);
 
         let owner = Owner::Ref {
             form_id: vehicle_id,
@@ -693,6 +700,38 @@ impl PhysWorld {
         v.controls = controls.sanitized();
         if let Some(b) = self.w.bodies.get_mut(v.body) {
             b.wake_up(true);
+        }
+        true
+    }
+
+    /// Apply absolute upgrade values without replacing the chassis, joints or wheel history.
+    pub fn apply_vehicle_upgrade(&mut self, vehicle_id: u32, upgraded: &VehicleSpawnSpec) -> bool {
+        let Some(v) = self.vehicles.get(&vehicle_id) else {
+            return false;
+        };
+        if !(10.0..=100_000.0).contains(&upgraded.mass)
+            || upgraded.wheels.len() != v.spec.wheels.len()
+            || upgraded.wheels.iter().any(|w| {
+                !w.stiffness.is_finite() || w.stiffness < 0.0
+                    || !w.damping.is_finite() || w.damping < 0.0
+            })
+            || !self.w.bodies.contains(v.body)
+            || !self.set_vehicle_tuning(vehicle_id, upgraded.tuning)
+        {
+            return false;
+        }
+        let Some(v) = self.vehicles.get_mut(&vehicle_id) else {
+            return false;
+        };
+        for (wheel, source) in v.spec.wheels.iter_mut().zip(&upgraded.wheels) {
+            wheel.stiffness = source.stiffness;
+            wheel.damping = source.damping;
+        }
+        if v.spec.mass != upgraded.mass {
+            v.spec.mass = upgraded.mass;
+            let body = &mut self.w.bodies[v.body];
+            body.set_additional_mass_properties(v.spec.chassis_mass_properties(self.k), true);
+            body.recompute_mass_properties_from_colliders(&self.w.colliders);
         }
         true
     }
@@ -3294,6 +3333,31 @@ mod tests {
             end_dist < start_dist - 100.0,
             "winch with winch_speed==0 should snap rest length and reel body closer: start={start_dist}, end={end_dist}"
         );
+    }
+
+    #[test]
+    fn live_upgrade_preserves_body_and_applies_absolute_mass_and_rates() {
+        let mut world = flat_ground_world();
+        let base = highwayman_spec([0.0; 3]);
+        world.add_vehicle(7, base.clone()).unwrap();
+        let handle = world.vehicles[&7].body;
+        for factor in [1.3, 1.3, 1.0] {
+            let mut spec = base.clone();
+            spec.mass *= factor;
+            for wheel in &mut spec.wheels {
+                wheel.stiffness *= factor;
+                wheel.damping *= factor;
+            }
+            assert!(world.apply_vehicle_upgrade(7, &spec));
+            let live = &world.vehicles[&7];
+            assert_eq!(live.body, handle);
+            assert!((world.w.bodies[handle].mass() - spec.mass).abs() < 0.01);
+            assert_eq!(live.spec.mass, spec.mass);
+            for (actual, expected) in live.spec.wheels.iter().zip(&spec.wheels) {
+                assert_eq!(actual.stiffness, expected.stiffness);
+                assert_eq!(actual.damping, expected.damping);
+            }
+        }
     }
 
     fn highwayman_spec(position: [f32; 3]) -> VehicleSpawnSpec {

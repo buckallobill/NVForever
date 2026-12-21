@@ -1690,6 +1690,12 @@ fn register_codemod_asset_consumers(app: &mut App) {
             .run_if(nvf_play::codemods::host_active),
     );
     app.add_systems(
+        PostUpdate,
+        vehicle_passengers::lock_seated_rigs
+            .after(nif_mirror::MirrorSystems)
+            .before(bevy::transform::TransformSystems::Propagate),
+    );
+    app.add_systems(
         Update,
         (
             vehicle_lights::sync_vehicle_lights
