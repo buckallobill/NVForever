@@ -586,6 +586,7 @@ impl Phase2dState {
                         tuning_dirty: restored_stage > 0 || restored_armor > 0,
                         bobble_asset: restored_bobble.then(|| "assets/meshes/bobble_ranger.glb".to_owned()),
                         bobble_marker: restored_bobble.then(|| "dash_bobble".to_owned()),
+                        use_prompt: VehicleUsePrompt::Default,
                         paint: restored_paint,
                         damage: restored_damage,
                         coop_net: None,
