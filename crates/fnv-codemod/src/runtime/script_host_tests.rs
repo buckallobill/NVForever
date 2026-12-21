@@ -6,7 +6,6 @@ use super::{
 use crate::{discover, resolve, DiscoveryOptions, Settings};
 use fnv_game::{code_mod::Event, game::RunCtx};
 use std::{fs, path::Path};
-use wasmtime::Trap;
 
 const HELLO: &str = include_str!("../../../../examples/codemods/hello-script/codemod.toml");
 const LUA: &str = include_str!("../../../../examples/codemods/hello-script/main.lua");
@@ -228,7 +227,7 @@ end
         let spent = host.config_changed("hello-script", "spin").unwrap().unwrap();
         assert!(spent >= CALL_FUEL && spent < CALL_FUEL + fuel_reserve(CALL_FUEL), "{spent}");
         assert!(host.gameplay_active("hello-script"));
-        assert!(host.snapshot()["hello-script"].storage.get("done").is_none());
+        assert!(!host.snapshot()["hello-script"].storage.contains_key("done"));
         // The frame has budget left for another call, and the mod still answers.
         host.config_changed("hello-script", "after").unwrap().unwrap();
         assert_eq!(host.snapshot()["hello-script"].storage["done"], b"after".to_vec());

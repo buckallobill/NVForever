@@ -201,7 +201,7 @@ fn mod_fuel_requests_are_capped_by_the_host() {
         FuelBudget::for_mod(&asked.limits, &caps),
         FuelBudget { init: 5_000_000_000, call: 300_000_000, frame: 600_000_000 }
     );
-    let greedy = toml("init-fuel = 18446744073709551615\ncall-fuel = 18446744073709551615");
+    let greedy = toml("init-fuel = 9223372036854775807\ncall-fuel = 9223372036854775807");
     assert_eq!(FuelBudget::for_mod(&greedy.limits, &caps), FuelBudget { init: caps.init, call: FRAME_FUEL, frame: FRAME_FUEL });
     // A player cap below the default lowers the default too.
     let tight = FuelBudget { init: 1_000, call: 10, frame: 100 };
