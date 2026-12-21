@@ -215,6 +215,14 @@ mod tests {
     }
 
     #[test]
+    fn seatless_trunkless_body_shows_no_prompt() {
+        let mut v = car(false);
+        v.seats.clear();
+        v.has_trunk = false;
+        assert!(choose_use(&v, Vec3::new(1000.0 - 120.0, 2024.0, 0.0)).is_none());
+    }
+
+    #[test]
     fn prompt_label_replaces_the_verb_but_keeps_the_choice() {
         let mut v = car(false);
         v.use_prompt = VehicleUsePrompt::Label("Pick Up".into());

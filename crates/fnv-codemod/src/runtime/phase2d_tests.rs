@@ -644,6 +644,17 @@ fn phase2d_set_use_prompt_reaches_the_host_and_rejects_bad_labels() {
   local ok, err = vehicles.set_use_prompt(vh, { label = string.rep("x", 65) })
   assert(ok == nil and err ~= nil, "long label must fail")
   assert(not pcall(vehicles.set_use_prompt, vh, "sometimes"), "unknown prompt must raise")
+  vehicles.define_vehicle({
+    vehicle_key = "loose",
+    name = "Loose Panel",
+    asset = "assets/buggy.glb",
+    drive_kind = "wheeled",
+    mass = 20.0,
+    half_extents = { x = 42.0, y = 84.0, z = 14.0 },
+    wheels = {},
+    seats = {}
+  })
+  assert(vehicles.spawn_vehicle("loose", { x = 0.0, y = 400.0, z = 40.0 }, { x = 0.0, y = 0.0, z = 0.0, w = 1.0 }))
 end
 "#;
     fs::write(dir.path().join("main.luau"), src).unwrap();

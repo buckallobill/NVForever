@@ -469,8 +469,10 @@ pub fn validate_vehicle_spec(spec: &VehicleSpec) -> Result<(), String> {
             return Err(format!("wheel {idx} max_steer_rad must be in 0..=1.2"));
         }
     }
-    if spec.seats.is_empty() || spec.seats.len() > MAX_VEHICLE_SEATS {
-        return Err(format!("vehicle seat count must be 1..={MAX_VEHICLE_SEATS}"));
+    // No seats is a body nobody rides (a mod's loose part or prop); it never
+    // offers a seat in the [E] prompt.
+    if spec.seats.len() > MAX_VEHICLE_SEATS {
+        return Err(format!("vehicle seat count must be 0..={MAX_VEHICLE_SEATS}"));
     }
     for s in &spec.seats {
         validate_vec3(s.local_pos, "seat.local_pos")?;

@@ -517,7 +517,8 @@ and Luau (`vehicles`) strictly when `api = "0.2"`:
   seat or the trunk, as before), `"none"` (no prompt: a loose part or prop that only needs a
   seat to be defined) or `{ label = text }` (1..=64 bytes in place of the seat or trunk verb).
   The prompt only labels; the mod still decides what E does
-  (engine/nvf-play/src/vehicle_prompt.rs).
+  (engine/nvf-play/src/vehicle_prompt.rs). `define-vehicle` also takes `seats = {}` for a body
+  nobody rides; with no seats and no trunk it offers no prompt either.
 - **Persistent Vehicle Trunk & Bounded `.nvfsave` Persistence:**
   - Vehicles declaring `trunk-capacity` allocate a persistent container in `[0xFE7F_7000, 0xFE7F_8000)`
     opened via `open-vehicle-trunk` (closing cleanly on unload) and persisted with vehicle pose
