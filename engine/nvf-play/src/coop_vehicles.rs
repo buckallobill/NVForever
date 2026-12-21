@@ -94,6 +94,7 @@ pub enum Msg {
 }
 
 const TAG_VEHICLE: u8 = 1;
+const TAG_OBJECT: u8 = 7;
 const TAG_GONE: u8 = 2;
 const TAG_DENTS: u8 = 3;
 const TAG_TRUNK: u8 = 4;
@@ -178,7 +179,14 @@ impl Msg {
                 }
             }
             Msg::Vehicle(v) => {
-                w.u8(TAG_VEHICLE);
+                if let Some((id, data)) = &v.object {
+                    w.u8(TAG_OBJECT).str(id).u8(u8::from(data.is_some()));
+                    if let Some(s) = data {
+                        w.str(s);
+                    }
+                } else {
+                    w.u8(TAG_VEHICLE);
+                }
                 w_u64(&mut w, v.net);
                 w.str(&v.mod_id).str(&v.vehicle_key);
                 for c in v.pos {
@@ -262,7 +270,21 @@ impl Msg {
                 }
                 Msg::ActorMotion { actor, point, dv, fallen }
             }
-            TAG_VEHICLE => {
+            tag @ (TAG_VEHICLE | TAG_OBJECT) => {
+                let object = if tag == TAG_OBJECT {
+                    let id = std::str::from_utf8(r.bytes()?).ok()?.to_owned();
+                    let data = match r.u8()? {
+                        0 => None,
+                        1 => Some(std::str::from_utf8(r.bytes()?).ok()?.to_owned()),
+                        _ => return None,
+                    };
+                    if id.is_empty() || id.len() > 64 || data.as_ref().is_some_and(|s| s.len() > 256) {
+                        return None;
+                    }
+                    Some((id, data))
+                } else {
+                    None
+                };
                 let net = r_net(&mut r)?;
                 let mod_id = r_key(&mut r)?;
                 let vehicle_key = r_key(&mut r)?;
@@ -294,6 +316,7 @@ impl Msg {
                     _ => return None,
                 };
                 Msg::Vehicle(CoopVehicle {
+                    object,
                     net,
                     mod_id,
                     vehicle_key,
@@ -1285,6 +1308,7 @@ mod tests {
     #[test]
     fn every_message_round_trips_and_bad_ones_are_refused() {
         let vehicle = CoopVehicle {
+            object: None,
             net: NET,
             mod_id: "moto-test".into(),
             vehicle_key: "highwayman".into(),
@@ -1300,6 +1324,10 @@ mod tests {
         };
         let msgs = vec![
             Msg::Vehicle(vehicle.clone()),
+            Msg::Vehicle(CoopVehicle {
+                object: Some(("i".repeat(64), Some("x".repeat(256)))),
+                ..vehicle.clone()
+            }),
             Msg::Vehicle(CoopVehicle { paint: None, bobble_asset: None, bobble_marker: None, owner: VehicleOwner::CoopPlayer(0), ..vehicle.clone() }),
             Msg::Gone { net: NET },
             Msg::ActorMotion { actor: 42, point: [0.0; 3], dv: [300.0, 0.0, 120.0], fallen: true },

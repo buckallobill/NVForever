@@ -46,7 +46,7 @@ wasmtime::component::bindgen!({
 pub(super) use nvforever::api0_2_0::{
     ai_patrols, animations, audio_3d, combat_pipeline, content, dialogue_audio, events_v02,
     hud_overlay, input_camera, mod_scope, modifier_types, physics_movement, quests_world,
-    rpg_economy, spatial_query, status_effects, vehicles, vfx_render, weather_sky,
+    objects, rpg_economy, spatial_query, status_effects, vehicles, vfx_render, weather_sky,
 };
 
 impl From<modifier_types::HandleKind> for owned_handles::HandleKind {
@@ -4258,6 +4258,8 @@ fn prop_transform(
     Ok(crate::phase2d::PropTransform { translation, rotation, scale })
 }
 
+mod persistence;
+
 impl vehicles::Host for Data {
     fn attach_prop(
         &mut self,
@@ -4421,28 +4423,7 @@ impl vehicles::Host for Data {
         pos: types::Vec3,
         rot: vehicles::Quat,
     ) -> Result<modifier_types::OwnedHandle, types::Error> {
-        self.v02_stage("vehicles", "vehicles.control", true)?;
-        crate::phase2d::validate_key(&vehicle_key, "vehicle-key").map_err(invalid_arg)?;
-        let pos_arr = from_wit_vec3(pos);
-        phase2a::validate_vec3(pos_arr, "pos").map_err(invalid_arg)?;
-        let rot_arr = crate::phase2d::validate_quat(from_wit_quat(rot), "rot").map_err(invalid_arg)?;
-        let (token, out_handle) = self.mint_bounded_handle(
-            owned_handles::HandleKind::Vehicle,
-            0,
-            crate::phase2d::MAX_VEHICLES_PER_MOD,
-            "vehicles",
-        )?;
-        let owner = self.scope.owner.clone();
-        self.scope.state().record_phase2d_command(
-            &owner,
-            crate::phase2d::Phase2dCommand::SpawnVehicle {
-                token,
-                vehicle_key,
-                pos: pos_arr,
-                rot: rot_arr,
-            },
-        );
-        Ok(out_handle)
+        self.stage_vehicle_spawn(vehicle_key, pos, rot, None)
     }
 
     fn set_controls(

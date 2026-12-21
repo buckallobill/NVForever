@@ -1828,6 +1828,16 @@ impl ScopeState {
         }
     }
 
+    pub(super) fn pending_object(&self, owner: &OwnerScope, id: &str) -> bool {
+        self.open.get(owner).is_some_and(|tx| {
+            tx.actions.iter().any(|action| {
+                matches!(action, ScopeAction::Phase2d {
+                command: Phase2dCommand::SpawnPersistentVehicle { persist_id, .. }, ..
+            } if persist_id == id)
+            })
+        })
+    }
+
     pub(super) fn record_phase2d_command(
         &mut self,
         owner: &OwnerScope,

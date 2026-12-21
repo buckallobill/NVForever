@@ -72,6 +72,7 @@ mod wit_v031 {
             "nvforever:api/quests-world@0.2.0": crate::runtime::v02::nvforever::api0_2_0::quests_world,
             "nvforever:api/rpg-economy@0.2.0": crate::runtime::v02::nvforever::api0_2_0::rpg_economy,
             "nvforever:api/status-effects@0.2.0": crate::runtime::v02::nvforever::api0_2_0::status_effects,
+            "nvforever:api/objects@0.2.0": crate::runtime::v02::nvforever::api0_2_0::objects,
             "nvforever:api/vehicles@0.2.0": crate::runtime::v02::nvforever::api0_2_0::vehicles,
             "nvforever:api/coop-net@0.3.0": crate::runtime::v03::coop_net,
             "nvforever:api/world-builder@0.3.0": crate::runtime::v03::world_builder,

@@ -1326,6 +1326,7 @@ world code-mod-host-v02 {
     import rpg-economy;
     import status-effects;
     import vehicles;
+    import objects;
 }
 
 world code-mod-v02 {
@@ -1349,6 +1350,7 @@ world code-mod-v02 {
     import rpg-economy;
     import status-effects;
     import vehicles;
+    import objects;
     use nvforever:api/types@0.1.0.{value};
     use nvforever:api/script@0.1.0.{call-ctx};
     use events-v02.{event-v02, vehicle-hit-info, vehicle-actor-hit-info};
@@ -1360,4 +1362,32 @@ world code-mod-v02 {
     export on-vehicle-hit: func(hit: vehicle-hit-info);
     export on-pre-damage: func(e: pre-damage-event) -> damage-decision;
     export on-dialogue-choice: func(e: dialogue-choice-event) -> dialogue-response;
+}
+
+/// Persistent objects are scoped to the calling mod. Vehicle handles survive parking.
+interface objects {
+    use nvforever:api/types@0.1.0.{vec3, error};
+    use modifier-types.{owned-handle};
+    use vehicles.{quat};
+
+    record parked-object {
+        persist-id: string,
+        definition: string,
+        pos: vec3,
+        rot: quat,
+    }
+    record object-streamed {
+        persist-id: string,
+        handle: owned-handle,
+        loaded: bool,
+    }
+
+    /// Reissue after load. Saved state wins over initial values.
+    spawn-vehicle: func(key: string, pos: vec3, rot: quat, persist-id: string, data: option<string>) -> result<owned-handle, error>;
+    park: func(handle: owned-handle) -> result<_, error>;
+    restore: func(handle: owned-handle) -> result<_, error>;
+    list-parked: func() -> result<list<parked-object>, error>;
+    get-data: func(persist-id: string) -> result<option<string>, error>;
+    set-data: func(persist-id: string, data: string) -> result<_, error>;
+    take-events: func() -> result<list<object-streamed>, error>;
 }

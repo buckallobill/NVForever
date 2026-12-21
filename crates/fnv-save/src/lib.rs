@@ -880,7 +880,23 @@ fn de_saved_vehicles<'de, D>(d: D) -> Result<Vec<SavedCodemodVehicle>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
-    de_bounded_vec(d, MAX_CODEMOD_SAVED_VEHICLES, "vehicles")
+    let vehicles: Vec<SavedCodemodVehicle> =
+        de_bounded_vec(d, MAX_CODEMOD_SAVED_VEHICLES, "vehicles")?;
+    let mut seen = std::collections::BTreeSet::new();
+    for v in &vehicles {
+        if let Some(o) = &v.object {
+            if o.persist_id.is_empty()
+                || o.persist_id.len() > 64
+                || o.data.as_ref().is_some_and(|s| s.len() > 65536)
+                || !seen.insert((&v.mod_id, &o.persist_id))
+            {
+                return Err(serde::de::Error::custom(
+                    "invalid or duplicate persistent object",
+                ));
+            }
+        }
+    }
+    Ok(vehicles)
 }
 
 fn de_trunk_items<'de, D>(d: D) -> Result<Vec<SavedVehicleTrunkItem>, D::Error>
@@ -948,7 +964,23 @@ fn is_false_bool(v: &bool) -> bool {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SavedObject {
+    pub persist_id: String,
+    pub data: Option<String>,
+    pub held: bool,
+    pub space: Option<SavedObjectSpace>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub enum SavedObjectSpace {
+    Exterior(u32),
+    Interior(u32),
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SavedCodemodVehicle {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub object: Option<SavedObject>,
     #[serde(deserialize_with = "de_mod_id")]
     pub mod_id: String,
     #[serde(deserialize_with = "de_key")]
@@ -2315,6 +2347,23 @@ mod tests {
     }
 
     #[test]
+    fn persistent_object_ids_are_mod_scoped_and_bounded() {
+        let record = serde_json::json!({
+            "mod_id": "a", "vehicle_key": "shared", "pos": [0,0,0], "rot": [0,0,0,1],
+            "object": { "persist_id": "first", "data": "opaque", "held": true }
+        });
+        let mut section = serde_json::json!({"version": 1, "vehicles": [record, record]});
+        assert!(serde_json::from_value::<CodemodVehiclesSection>(section.clone()).is_err());
+        section["vehicles"][1]["mod_id"] = "b".into();
+        assert!(serde_json::from_value::<CodemodVehiclesSection>(section.clone()).is_ok());
+        section["vehicles"][1]["object"]["data"] = "a".repeat(65537).into();
+        assert!(serde_json::from_value::<CodemodVehiclesSection>(section.clone()).is_err());
+        section["vehicles"][1]["object"]["data"] = serde_json::Value::Null;
+        section["vehicles"][1]["object"]["persist_id"] = "".into();
+        assert!(serde_json::from_value::<CodemodVehiclesSection>(section).is_err());
+    }
+
+    #[test]
     fn codemod_vehicles_v1_streaming_deserializer_enforces_all_bounds() {
         let mut too_many = Vec::new();
         for i in 0..=MAX_CODEMOD_SAVED_VEHICLES {
@@ -2430,6 +2479,7 @@ mod tests {
         let valid_cv = CodemodVehiclesSection {
             version: CodemodVehiclesSection::CURRENT_VERSION,
             vehicles: vec![SavedCodemodVehicle {
+                object: None,
                 mod_id: "good-mod".into(),
                 vehicle_key: "buggy".into(),
                 pos: [1.0, 2.0, 3.0],

@@ -56,6 +56,7 @@ pub mod bindings {
             "nvforever:api/quests-world@0.2.0": crate::v02::quests_world,
             "nvforever:api/rpg-economy@0.2.0": crate::v02::rpg_economy,
             "nvforever:api/status-effects@0.2.0": crate::v02::status_effects,
+            "nvforever:api/objects@0.2.0": crate::v02::objects,
             "nvforever:api/vehicles@0.2.0": crate::v02::vehicles,
         },
     });

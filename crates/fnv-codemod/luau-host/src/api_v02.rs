@@ -9,7 +9,7 @@ use nvforever_codemod::types::{Error as HostError, ErrorCode, Quat, Transform, V
 use nvforever_codemod::v02::{
     ai_patrols, animations, audio_3d, combat_pipeline, content, dialogue_audio, events_v02,
     hud_overlay, input_camera, mod_scope, physics_movement, quests_world, rpg_economy,
-    spatial_query, status_effects, vehicles, vfx_render, weather_sky,
+    objects, spatial_query, status_effects, vehicles, vfx_render, weather_sky,
     ActivatorTarget, AmmoDef, ArmorDef, AxisKind, BeamAnchor, BeamSpec, BlendMode,
     CameraLayerPatch, ConsumableDef, DamageDecision, DamageKind, DecalSpec, DialogueCheck,
     DialogueChoice, DialogueChoiceEvent, DialogueResponse, DialogueTarget, EncounterSpawnerSpec,
@@ -3283,10 +3283,18 @@ fn install_vehicles(lua: &Lua) -> Result<()> {
     )?;
     lib.set(
         "spawn_vehicle",
-        lua.create_function(|lua, (key, pos, rot): (LuaString, Value, Value)| {
+        lua.create_function(|lua, (key, pos, rot, opts): (LuaString, Value, Value, Option<Table>)| {
             let p = parse_vec3_value(&pos, "pos")?;
             let r = parse_quat_luau(&rot, "rot")?;
-            match vehicles::spawn_vehicle(&text(&key)?, p, r) {
+            let key = text(&key)?;
+            let result = match opts {
+                Some(t) => match opt_str(&t, "persist_id")? {
+                    Some(id) => objects::spawn_vehicle(&key, p, r, &id, opt_str(&t, "data")?.as_deref()),
+                    None => vehicles::spawn_vehicle(&key, p, r),
+                },
+                None => vehicles::spawn_vehicle(&key, p, r),
+            };
+            match result {
                 Ok(h) => wrap_handle(lua, h),
                 Err(e) => multi_err(lua, e),
             }
@@ -3654,5 +3662,80 @@ fn install_vehicles(lua: &Lua) -> Result<()> {
         })?,
     )?;
     lua.globals().set("vehicles", lib)?;
+    let api = lua.create_table()?;
+    for (name, held) in [("park", true), ("restore", false)] {
+        api.set(
+            name,
+            lua.create_function(move |lua, value: Value| {
+                let h = handle(&value)?;
+                match if held {
+                    objects::park(h)
+                } else {
+                    objects::restore(h)
+                } {
+                    Ok(()) => multi_ok_unit(),
+                    Err(e) => multi_err(lua, e),
+                }
+            })?,
+        )?;
+    }
+    api.set(
+        "get_data",
+        lua.create_function(|lua, id: LuaString| match objects::get_data(&text(&id)?) {
+            Ok(Some(s)) => Ok(MultiValue::from_iter([Value::String(
+                lua.create_string(s)?,
+            )])),
+            Ok(None) => Ok(MultiValue::from_iter([Value::Nil])),
+            Err(e) => multi_err(lua, e),
+        })?,
+    )?;
+    api.set(
+        "set_data",
+        lua.create_function(|lua, (id, data): (LuaString, LuaString)| {
+            match objects::set_data(&text(&id)?, &text(&data)?) {
+                Ok(()) => multi_ok_unit(),
+                Err(e) => multi_err(lua, e),
+            }
+        })?,
+    )?;
+    api.set(
+        "list_parked",
+        lua.create_function(|lua, ()| {
+            let rows = match objects::list_parked() {
+                Ok(rows) => rows,
+                Err(e) => return multi_err(lua, e),
+            };
+            let out = lua.create_table()?;
+            for o in rows {
+                let t = lua.create_table()?;
+                t.set("persist_id", o.persist_id)?;
+                t.set("definition", o.definition)?;
+                t.set("pos", vec3_table(lua, o.pos)?)?;
+                t.set("rot", quat_to_table(lua, o.rot)?)?;
+                out.push(t)?;
+            }
+            Ok(MultiValue::from_iter([Value::Table(out)]))
+        })?,
+    )?;
+    api.set(
+        "take_events",
+        lua.create_function(|lua, ()| {
+            let events = match objects::take_events() {
+                Ok(events) => events,
+                Err(e) => return multi_err(lua, e),
+            };
+            let out = lua.create_table()?;
+            for event in events {
+                let t = lua.create_table()?;
+                t.set("persist_id", event.persist_id)?;
+                t.set("handle", lua.create_userdata(Handle(event.handle))?)?;
+                t.set("loaded", event.loaded)?;
+                out.push(t)?;
+            }
+            Ok(MultiValue::from_iter([Value::Table(out)]))
+        })?,
+    )?;
+    lua.globals().set("objects", api)?;
+
     Ok(())
 }

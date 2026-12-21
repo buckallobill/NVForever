@@ -46,7 +46,7 @@ pub mod bindings {
 pub use bindings::nvforever::api0_2_0::{
     ai_patrols, animations, audio_3d, combat_pipeline, content, dialogue_audio, events_v02,
     hud_overlay, input_camera, mod_scope, modifier_types, physics_movement, quests_world,
-    rpg_economy, spatial_query, status_effects, vehicles, vfx_render, weather_sky,
+    objects, rpg_economy, spatial_query, status_effects, vehicles, vfx_render, weather_sky,
 };
 pub use modifier_types::{BlendMode, HandleKind, LayerSpec, OwnedHandle};
 pub use weather_sky::{PrecipitationKind, PrecipitationSpec, Rgb, WeatherLayerPatch, WeatherState};

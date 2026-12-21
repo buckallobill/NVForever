@@ -244,8 +244,47 @@ pub fn validate_model_transform(transform: &ModelTransform) -> Result<(), String
     Ok(())
 }
 
+pub enum ObjectTarget<'a> {
+    Handle(HandleToken),
+    Id(&'a str),
+}
+
+pub struct ParkedObject {
+    pub persist_id: String,
+    pub definition: String,
+    pub pos: [f32; 3],
+    pub rot: [f32; 4],
+}
+
+#[derive(Clone, Debug)]
+pub struct ObjectStreamed {
+    pub persist_id: String,
+    pub token: HandleToken,
+    pub loaded: bool,
+}
+
+pub fn validate_object(id: &str, data: Option<&str>) -> Result<(), String> {
+    if id.is_empty() || id.len() > 64 {
+        return Err("persist_id must contain 1..=64 UTF-8 bytes".into());
+    }
+    if data.is_some_and(|s| s.len() > 65536) {
+        return Err("object data exceeds 64 KiB".into());
+    }
+    Ok(())
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Phase2dCommand {
+    SpawnPersistentVehicle {
+        token: HandleToken,
+        vehicle_key: String,
+        pos: [f32; 3],
+        rot: [f32; 4],
+        persist_id: String,
+        data: Option<String>,
+    },
+    HoldObject { token: HandleToken, held: bool },
+    SetObjectData { persist_id: String, data: String },
     AttachProp {
         vehicle: HandleToken,
         token: HandleToken,
@@ -427,6 +466,26 @@ pub fn validate_dent_limits(limits: &VehicleDentLimits) -> Result<(), String> {
 }
 
 pub trait Phase2dHost: Send + Sync {
+    fn validate_object_spawn(&self, _owner: &OwnerScope, _id: &str) -> Result<(), String> {
+        Err("persistent objects unavailable".into())
+    }
+
+    fn validate_object_write(&self, _owner: &OwnerScope, _target: ObjectTarget<'_>) -> Result<(), String> {
+        Err("persistent objects unavailable".into())
+    }
+
+    fn parked_objects(&self, _owner: &OwnerScope) -> Vec<ParkedObject> {
+        Vec::new()
+    }
+
+    fn object_data(&self, _owner: &OwnerScope, _id: &str) -> Option<String> {
+        None
+    }
+
+    fn take_object_events(&self, _owner: &OwnerScope) -> Vec<ObjectStreamed> {
+        Vec::new()
+    }
+
     fn get_vehicle_damage(
         &self,
         _owner: &OwnerScope,
@@ -730,6 +789,14 @@ pub fn validate_winch_length(rest_length: f32) -> Result<f32, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn object_bounds_count_utf8_bytes() {
+        assert!(validate_object("", None).is_err());
+        assert!(validate_object(&"é".repeat(32), Some(&"x".repeat(65536))).is_ok());
+        assert!(validate_object(&"é".repeat(33), None).is_err());
+        assert!(validate_object("id", Some(&"x".repeat(65537))).is_err());
+    }
 
     #[test]
     fn huge_finite_quat_force_and_torque_normalize_without_overflow() {

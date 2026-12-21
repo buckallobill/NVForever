@@ -154,7 +154,7 @@ pub const CAPABILITIES: &[CapabilityDescriptor] = &[
     ),
     v02("ai.control", "Direct actors and companions", &["ai-patrols"]),
     v02("dialogue.write", "Add dialogue", &["dialogue-audio"]),
-    v02("vehicles.control", "Spawn and drive vehicles", &["vehicles"]),
+    v02("vehicles.control", "Spawn and drive vehicles", &["vehicles", "objects"]),
     v03(
         "net.sync",
         "Sync code-mod messages and state in co-op",
@@ -345,6 +345,7 @@ const V02_GATED: &[&str] = &[
     "rpg-economy",
     "status-effects",
     "vehicles",
+    "objects",
 ];
 
 /// Gated interfaces in `nvforever:api@0.3.0`.
@@ -501,7 +502,7 @@ pub(crate) fn import_permission(interface: &str, function: Option<&str>) -> Opti
         "content" | "quests-world" | "rpg-economy" | "status-effects" => Some("content.define"),
         "ai-patrols" => Some("ai.control"),
         "dialogue-audio" => Some("dialogue.write"),
-        "vehicles" => Some("vehicles.control"),
+        "vehicles" | "objects" => Some("vehicles.control"),
         "coop-net" => Some("net.sync"),
         "world-builder" => Some("world.build"),
         "render-fx" => match function {
