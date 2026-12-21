@@ -13,6 +13,11 @@ mod api_v03;
 mod api_v031;
 mod payload;
 
+fn lua_integer_to_i32(value: mlua::Integer) -> Result<i32, std::num::TryFromIntError> {
+    // Widen exactly first so the checked conversion works for either Lua integer width.
+    i32::try_from(i128::from(value))
+}
+
 #[allow(
     clippy::too_many_arguments,
     reason = "the canonical ABI flattens WIT records"
@@ -221,7 +226,9 @@ fn install_budget_interrupt(lua: &Lua) {
     let ticks = std::sync::atomic::AtomicU32::new(0);
     lua.set_interrupt(move |_| {
         let n = ticks.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        if n % BUDGET_CHECK_INTERRUPTS == 0 && nvforever_codemod::v02::mod_scope::budget_left() == 0 {
+        if n.is_multiple_of(BUDGET_CHECK_INTERRUPTS)
+            && nvforever_codemod::v02::mod_scope::budget_left() == 0
+        {
             return Err(mlua::Error::RuntimeError("fuel budget for this call is spent".into()));
         }
         Ok(mlua::VmState::Continue)

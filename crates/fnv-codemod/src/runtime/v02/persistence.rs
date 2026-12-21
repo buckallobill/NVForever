@@ -1,7 +1,7 @@
 use super::*;
 use crate::phase2d::{validate_object, ObjectTarget, Phase2dCommand, Phase2dHost};
 use fnv_sim::FormId;
-use objects::{Owner, OwnerKind, OwnerTarget};
+use objects::{ObjectHandle, Owner, OwnerKind, OwnerTarget};
 
 fn owner_parts(who: Owner) -> Result<(&'static str, u32), types::Error> {
     match who.kind {
@@ -66,13 +66,22 @@ impl Data {
             .ok_or_else(|| invalid_arg("objects unavailable".into()))
     }
 
+    fn check_object(&self, handle: ObjectHandle) -> Result<HandleToken, types::Error> {
+        let (raw, kind) = object_parts(handle);
+        let missing = || gameplay::error(ErrorCode::NotFound,
+            format!("{kind} handle {raw} is not owned by this mod"));
+        let token = HandleToken::new(raw).ok_or_else(missing)?;
+        self.scope.state().handles().get(&self.scope.owner, token, kind).map_err(|_| missing())?;
+        Ok(token)
+    }
+
     fn hold_object(
         &self,
-        handle: modifier_types::OwnedHandle,
+        handle: ObjectHandle,
         held: bool,
     ) -> Result<(), types::Error> {
         let host = self.objects_host()?;
-        let token = self.check_handle(handle, handle.kind.into())?;
+        let token = self.check_object(handle)?;
         let owner = &self.scope.owner;
         host.validate_object_write(owner, ObjectTarget::Handle(token))
             .map_err(p2b_host_err)?;
@@ -85,10 +94,7 @@ impl Data {
     fn ownership_target(&self, target: OwnerTarget) -> OwnerTarget {
         if let OwnerTarget::Reference(raw) = target {
             if let Some(token) = self.phase2c_host().and_then(|host| host.reference_handle(&self.scope.owner, raw)) {
-                return OwnerTarget::Handle(modifier_types::OwnedHandle {
-                    kind: modifier_types::HandleKind::WorldReference,
-                    token: token.get(),
-                });
+                return OwnerTarget::Handle(object_handle(token, owned_handles::HandleKind::WorldReference));
             }
         }
         target
@@ -105,21 +111,24 @@ impl Data {
 
     fn mount_token(
         &self,
-        h: modifier_types::OwnedHandle,
+        h: ObjectHandle,
         write: bool,
     ) -> Result<owned_handles::HandleToken, types::Error> {
         use owned_handles::HandleKind;
-        let kind = h.kind.into();
-        match kind {
-            HandleKind::Vehicle => self.v02_stage("vehicles", "vehicles.control", write)?,
-            HandleKind::MeshInstance => {
-                self.v02_stage("vfx-render", "vfx.draw", write)?;
-                return self.check_handle_with_subkind(h, kind, 0);
-            }
-            HandleKind::SkinnedRig => self.v03_stage("anim-ik", "anim.rig", write)?,
-            _ => return Err(invalid_arg("expected vehicle, mesh instance or skinned rig".into())),
+        match h {
+            ObjectHandle::Owned(handle) => match handle.kind {
+                modifier_types::HandleKind::Vehicle => {
+                    self.v02_stage("vehicles", "vehicles.control", write)?;
+                }
+                modifier_types::HandleKind::MeshInstance => {
+                    self.v02_stage("vfx-render", "vfx.draw", write)?;
+                    return self.check_handle_with_subkind(handle, HandleKind::MeshInstance, 0);
+                }
+                _ => return Err(invalid_arg("expected vehicle, mesh instance or skinned rig".into())),
+            },
+            ObjectHandle::SkinnedRig(_) => self.v03_stage("anim-ik", "anim.rig", write)?,
         }
-        self.check_handle(h, kind)
+        self.check_object(h)
     }
 }
 
@@ -129,9 +138,9 @@ impl objects::Host for Data {
         let (kind, id) = owner_parts(who)?;
         match self.ownership_target(target) {
             OwnerTarget::Handle(h) => {
-                let token = self.check_handle(h, h.kind.into())?;
+                let token = self.check_object(h)?;
                 let mut state = self.scope.state();
-                let reference = if matches!(h.kind, modifier_types::HandleKind::WorldReference) {
+                let reference = if object_parts(h).1 == owned_handles::HandleKind::WorldReference {
                     let entry = state.handles().get(&self.scope.owner, token, owned_handles::HandleKind::WorldReference)
                         .map_err(|e| scope_err(ScopeError::Handle(e)))?;
                     Some(entry.resource.backend as u32)
@@ -158,7 +167,7 @@ impl objects::Host for Data {
         let host = self.ownership_host(false)?;
         match self.ownership_target(target) {
             OwnerTarget::Handle(h) => {
-                let token = self.check_handle(h, h.kind.into())?;
+                let token = self.check_object(h)?;
                 let (kind, id) = host.object_owner(&self.scope.owner, token);
                 let kind = match kind {
                     "player" => OwnerKind::Player,
@@ -205,7 +214,7 @@ impl objects::Host for Data {
 
     fn set_door_travel(
         &mut self,
-        h: modifier_types::OwnedHandle,
+        h: ObjectHandle,
         p: objects::DoorPolicy,
     ) -> Result<(), types::Error> {
         let token = self.mount_token(h, true)?;
@@ -224,7 +233,7 @@ impl objects::Host for Data {
     }
     fn get_door_travel(
         &mut self,
-        h: modifier_types::OwnedHandle,
+        h: ObjectHandle,
     ) -> Result<objects::DoorPolicy, types::Error> {
         let token = self.mount_token(h, false)?;
         let pending = self
@@ -239,11 +248,11 @@ impl objects::Host for Data {
     }
     fn set_rider(
         &mut self,
-        h: modifier_types::OwnedHandle,
+        h: ObjectHandle,
         actor: u32,
         offset: Option<types::Vec3>,
     ) -> Result<(), types::Error> {
-        if matches!(h.kind, modifier_types::HandleKind::MeshInstance) {
+        if object_parts(h).1 == owned_handles::HandleKind::MeshInstance {
             return Err(invalid_arg("mesh riders are assigned by the ride controller".into()));
         }
         let token = self.mount_token(h, true)?;
@@ -267,7 +276,7 @@ impl objects::Host for Data {
         spec: objects::ObjectSpec,
         persist_id: String,
         data: Option<String>,
-    ) -> Result<modifier_types::OwnedHandle, types::Error> {
+    ) -> Result<ObjectHandle, types::Error> {
         use crate::phase2d::ObjectSpec;
         use objects::ObjectSpec as W;
         use owned_handles::HandleKind;
@@ -294,6 +303,7 @@ impl objects::Host for Data {
         let (token, spec) = match spec {
             W::Vehicle(v) => {
                 return self.stage_vehicle_spawn(v.key, v.pos, v.rot, Some((persist_id, data)))
+                    .map(ObjectHandle::Owned);
             }
             W::SkinnedRig(r) => {
                 self.v03_stage("anim-ik", "anim.rig", true)?;
@@ -351,7 +361,7 @@ impl objects::Host for Data {
                 )
             }
         };
-        let kind = spec.handle_kind().into();
+        let kind = spec.handle_kind();
         self.scope.state().record_phase2d_command(
             owner,
             Phase2dCommand::BindObject {
@@ -361,10 +371,7 @@ impl objects::Host for Data {
                 spec,
             },
         );
-        Ok(modifier_types::OwnedHandle {
-            token: token.get(),
-            kind,
-        })
+        Ok(object_handle(token, kind))
     }
 
     fn set_definition(
@@ -400,7 +407,7 @@ impl objects::Host for Data {
         persist_id: String,
         data: Option<String>,
     ) -> Result<modifier_types::OwnedHandle, types::Error> {
-        self.spawn(
+        match self.spawn(
             objects::ObjectSpec::Vehicle(objects::VehicleSpec {
                 key: vehicle_key,
                 pos,
@@ -408,14 +415,17 @@ impl objects::Host for Data {
             }),
             persist_id,
             data,
-        )
+        )? {
+            ObjectHandle::Owned(h) => Ok(h),
+            ObjectHandle::SkinnedRig(_) => unreachable!("vehicle spawn returned a rig"),
+        }
     }
 
-    fn park(&mut self, handle: modifier_types::OwnedHandle) -> Result<(), types::Error> {
+    fn park(&mut self, handle: ObjectHandle) -> Result<(), types::Error> {
         self.hold_object(handle, true)
     }
 
-    fn restore(&mut self, handle: modifier_types::OwnedHandle) -> Result<(), types::Error> {
+    fn restore(&mut self, handle: ObjectHandle) -> Result<(), types::Error> {
         self.hold_object(handle, false)
     }
 
@@ -461,10 +471,7 @@ impl objects::Host for Data {
             .map(|e| objects::ObjectStreamed {
                 persist_id: e.persist_id,
                 loaded: e.loaded,
-                handle: modifier_types::OwnedHandle {
-                    token: e.token.get(),
-                    kind: e.kind.into(),
-                },
+                handle: object_handle(e.token, e.kind),
             })
             .collect())
     }

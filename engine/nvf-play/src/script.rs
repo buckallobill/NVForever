@@ -2767,6 +2767,13 @@ const START_MENU_FRAMES: u32 = 60;
 /// the game (`seamless::Crossing::holds_world`). Absent in tests that build without them.
 type SeamlessScripts<'w> = (Option<ResMut<'w, crate::seamless::Staged>>, Option<Res<'w, crate::phys::StagedPhys>>, Option<Res<'w, Time<Real>>>);
 
+type ScriptTravel<'w> = (
+    Res<'w, crate::pause::Paused>,
+    Option<Res<'w, crate::coop_hold::CoopHold>>,
+    SeamlessScripts<'w>,
+    Option<Res<'w, crate::codemod_p2d::Phase2dBridge>>,
+);
+
 type ScreenAndMenus<'w, 's> = (
     Option<Res<'w, crate::loading::StartCover>>,
     ResMut<'w, crate::loading::Loading>,
@@ -2993,7 +3000,7 @@ pub(crate) fn run_scripts(
     mut open: MessageWriter<OpenContainer>,
     mut used: MessageReader<ItemUsed>,
     (mut sit, mut terminals, mut lockpicks, mut doors, mut refused, pending_engine, joining, tweak_settings, new_game_clock, code_mods, frame, assets): UsesAndLoads,
-    (paused, hold, (mut seamless, staged_phys, real), mounts): (Res<crate::pause::Paused>, Option<Res<crate::coop_hold::CoopHold>>, SeamlessScripts, Option<Res<crate::codemod_p2d::Phase2dBridge>>),
+    (paused, hold, (mut seamless, staged_phys, real), mounts): ScriptTravel,
     (cover, mut screen, bindings, tiles, page, mut mods_ticks, menu_to_open, voice, mut active): ScreenAndMenus,
 ) {
     // Items the player used up in the inventory menu (the menu already removed them),

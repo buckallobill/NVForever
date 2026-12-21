@@ -183,7 +183,7 @@ impl Binding {
         };
         if valid {
             self.gameplay_owner = saved.owner_kind.as_deref().map_or_else(Default::default, |k|
-                crate::vehicle_custom::VehicleOwner::parse(k, saved.owner_id.map_or(0, |id| id)));
+                crate::vehicle_custom::VehicleOwner::parse(k, saved.owner_id.unwrap_or(0)));
             self.object = o.clone();
         }
         valid
