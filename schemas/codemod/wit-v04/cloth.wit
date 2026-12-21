@@ -1,5 +1,5 @@
-// SPDX-License-Identifier: MIT OR Apache-2.0
 package nvforever:api@0.4.0;
+// SPDX-License-Identifier: MIT OR Apache-2.0
 
 // Gameplay init only. Each path is replaced atomically in mod load order.
 interface cloth {

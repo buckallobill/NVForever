@@ -148,9 +148,11 @@ fn wit_v04_mirror_is_byte_identical() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     for file in [
         "world.wit",
+        "cloth.wit",
         "deps/api-0.1.0/world.wit",
         "deps/api-0.2.0/world.wit",
         "deps/api-0.3.0/world.wit",
+        "deps/api-0.3.1/world.wit",
     ] {
         let schema = std::fs::read(root.join("../../schemas/codemod/wit-v04").join(file)).unwrap();
         let sdk = std::fs::read(root.join("../nvforever-codemod/wit-v04").join(file)).unwrap();
@@ -172,6 +174,10 @@ fn wit_v04_mirror_is_byte_identical() {
         (
             "deps/api-0.3.0/world.wit",
             "../../schemas/codemod/wit-v03/world.wit",
+        ),
+        (
+            "deps/api-0.3.1/world.wit",
+            "../../schemas/codemod/wit-v031/world.wit",
         ),
     ] {
         let copy = std::fs::read(root.join("../../schemas/codemod/wit-v04").join(dep)).unwrap();
