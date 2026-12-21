@@ -1766,6 +1766,7 @@ pub fn spawn_parts(commands: &mut Commands, skel: &PreparedSkeleton, parts: &[Pa
                     commands.entity(e).insert(ClothCandidate {
                         path: cloth.path.clone(),
                         part: u.part.clone(),
+                        shape: i,
                         skel: cloth.skeleton.clone(),
                         nodes: nodes.clone(),
                         cpu: cpu.clone(),

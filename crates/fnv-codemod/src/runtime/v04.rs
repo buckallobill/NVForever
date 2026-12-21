@@ -1678,7 +1678,7 @@ mod tests {
         assert!(data.disable(path.clone()).is_err());
         data.init = true;
         data.disable(path.clone()).unwrap();
-        assert!(data.cloth.paths.contains_key(r"meshes\test.nif"));
+        assert!(data.cloth.as_ref().unwrap().paths.contains_key(r"meshes\test.nif"));
         data.permissions.clear();
         assert!(data.disable(path).is_err());
     }
@@ -1700,7 +1700,7 @@ mod tests {
             high: 1.0,
         };
         data.set_wind(field).unwrap();
-        let previous = data.cloth.clone();
+        let previous = data.cloth.as_ref().unwrap().clone();
         for invalid in [
             WindField { min_breeze: 1.1, ..field },
             WindField { high: -0.1, ..field },
@@ -1710,7 +1710,7 @@ mod tests {
         }
         data.init = false;
         assert!(data.set_wind(field).is_err());
-        assert!(std::sync::Arc::ptr_eq(&previous, &data.cloth));
+        assert!(std::sync::Arc::ptr_eq(&previous, data.cloth.as_ref().unwrap()));
     }
 
     fn chain_data(api: crate::ApiVersion) -> Data {
