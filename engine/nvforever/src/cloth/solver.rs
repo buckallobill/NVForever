@@ -72,7 +72,7 @@ pub struct Link {
     pub kind: LinkKind,
 }
 
-/// A body capsule in world space.
+/// A body or weapon capsule in world space.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Capsule {
     pub a: Vec3,
@@ -217,7 +217,9 @@ pub struct Env<'a> {
     /// World-space acceleration of the wind on a bone of wind factor 1.
     pub wind: Vec3,
     pub capsules: &'a [Capsule],
-    /// Per bone and capsule (`bone * capsules.len() + capsule`), the capsule's radius for
+    /// Width of each body row. Any appended contacts always use their own radius.
+    pub body_count: usize,
+    /// Per bone and body capsule (`bone * body_count + capsule`), the capsule's radius for
     /// that bone in rig units, when it is less than the capsule's own: a bone resting
     /// close to the body is held no closer than it rests. Empty: every bone gets `r`.
     pub bone_r: &'a [f32],
@@ -578,8 +580,11 @@ impl State {
         let before = self.pos[i];
         let r = b.radius * env.scale;
         if b.collide_body {
-            let n = env.capsules.len();
+            let n = env.body_count;
             let radius = |ci: usize, c: &Capsule| {
+                if ci >= n {
+                    return c.r;
+                }
                 env.bone_r.get(i * n + ci).map_or(c.r, |&br| {
                     c.r - c.fit * (c.r - br * env.scale).max(0.0)
                 })
@@ -637,7 +642,23 @@ mod tests {
     }
 
     fn env(capsules: &[Capsule]) -> Env<'_> {
-        Env { gravity: Vec3::new(0.0, -686.7, 0.0), wind: Vec3::ZERO, capsules, bone_r: &[], ground: None, scale: 1.0, iterations: 10, min_fps: 100.0, max_substeps: 4 }
+        Env { gravity: Vec3::new(0.0, -686.7, 0.0), wind: Vec3::ZERO, capsules, body_count: capsules.len(), bone_r: &[], ground: None, scale: 1.0, iterations: 10, min_fps: 100.0, max_substeps: 4 }
+    }
+
+    #[test]
+    fn weapon_pushout_preserves_body_rows_and_uses_full_radius() {
+        let (rig, _) = chain(2, 10.0, 0.0);
+        let body = Capsule { a: -Vec3::Y, b: Vec3::Y, r: 5.0, fit: 1.0, thigh: false };
+        let weapon = Capsule { a: Vec3::X * 8.0, b: Vec3::X * 12.0, r: 2.0, fit: 0.0, thigh: false };
+        let caps = [body, weapon];
+        let mut e = env(&caps);
+        e.body_count = 1;
+        e.bone_r = &[5.0, 1.0, 0.0];
+        let mut state = State { pos: vec![Vec3::ZERO, Vec3::X, Vec3::X * 10.0], ..State::default() };
+        state.collide(&rig, &e);
+        assert_eq!(state.pos[1], Vec3::X * 1.5);
+        let p = state.pos[2];
+        assert!(p.is_finite() && (p.distance(weapon.closest(p)) - 2.5).abs() < 1e-5);
     }
 
     #[test]

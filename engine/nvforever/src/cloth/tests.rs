@@ -1,6 +1,35 @@
 use super::*;
 use bevy::asset::RenderAssetUsages;
 
+#[test]
+fn weapon_fits_the_combined_shapes_before_posing_the_mount() {
+    let half = Vec3::new(2.0, 6.0, 3.0);
+    let shapes = [-6.0, 6.0].into_iter().map(|y| {
+        (Affine3A::from_translation(Vec3::Y * y), Aabb::from_min_max(-half, half))
+    });
+    let mount = Affine3A::from_scale_rotation_translation(
+        Vec3::splat(2.0), Quat::from_rotation_z(std::f32::consts::FRAC_PI_2), Vec3::Z,
+    );
+    let c = weapon_capsule(mount, shapes).unwrap();
+    assert!(c.a.distance(Vec3::new(20.0, 0.0, 1.0)) < 1e-4);
+    assert!(c.b.distance(Vec3::new(-20.0, 0.0, 1.0)) < 1e-4);
+    assert!((c.r - 4.0).abs() < 1e-5);
+    assert!(!c.thigh && c.fit == 0.0);
+}
+
+#[test]
+fn weapon_skips_missing_or_invalid_bounds_and_clamps_thin_and_wide_models() {
+    let id = Affine3A::IDENTITY;
+    assert!(weapon_capsule(id, std::iter::empty()).is_none());
+    let fit = |half: Vec3| weapon_capsule(id, std::iter::once((id, Aabb::from_min_max(-half, half))));
+    assert!(fit(Vec3::ZERO).is_none());
+    assert!(fit(Vec3::splat(f32::NAN)).is_none());
+    let short = fit(Vec3::Z * 0.25).unwrap();
+    assert_eq!((short.a, short.b, short.r), (Vec3::ZERO, Vec3::ZERO, 1.0));
+    let wide = fit(Vec3::new(20.0, 8.0, 6.0)).unwrap();
+    assert_eq!((wide.b, wide.r), (Vec3::X * 15.0, 5.0));
+}
+
 // Synthetic profiles for the grid and cylinder fixtures.
 pub(super) fn outfit() -> Outfit {
     Outfit {

@@ -1031,6 +1031,70 @@ fn jumped(root: Affine3A, pos: Vec3, facing: Vec3, angle: f32) -> bool {
         || (facing != Vec3::ZERO && forward != Vec3::ZERO && forward.angle_between(facing).to_degrees() > angle)
 }
 
+/// Fit the union in Weapon space, so turning the actor cannot change the long axis.
+/// The rounded ends stop at the box ends. Short models collapse to a sphere.
+fn weapon_capsule(node: Affine3A, shapes: impl Iterator<Item = (Affine3A, Aabb)>) -> Option<Capsule> {
+    let (lo, hi) = shapes.filter_map(|(local, bounds)| {
+        let h = Vec3::from(bounds.half_extents);
+        if h.min_element() < 0.0 || !h.is_finite() || h == Vec3::ZERO {
+            return None;
+        }
+        let center = local.transform_point3(bounds.center.into());
+        // Project the three half-axes onto the attachment frame.
+        let half = local.transform_vector3(Vec3::X * h.x).abs()
+            + local.transform_vector3(Vec3::Y * h.y).abs()
+            + local.transform_vector3(Vec3::Z * h.z).abs();
+        let (lo, hi) = (center - half, center + half);
+        (lo.is_finite() && hi.is_finite() && lo != hi).then_some((lo, hi))
+    }).reduce(|(lo, hi), (a, b)| (lo.min(a), hi.max(b)))?;
+    let half = (hi - lo) * 0.5;
+    if !half.is_finite() {
+        return None;
+    }
+    let axis = if half.x >= half.y && half.x >= half.z {
+        Vec3::X
+    } else if half.y >= half.z {
+        Vec3::Y
+    } else {
+        Vec3::Z
+    };
+    // In rig units, give thin blades some clearance and limit bulky grips.
+    let radius = half.min_element().clamp(1.0, 5.0);
+    let offset = axis * (half.max_element() - radius).max(0.0);
+    let center = lo + half;
+    let a = node.transform_point3(center - offset);
+    let b = node.transform_point3(center + offset);
+    let r = radius * node.matrix3.x_axis.length();
+    (a.is_finite() && b.is_finite() && (b - a).length_squared().is_finite() && r.is_finite() && r > 0.0)
+        .then_some(Capsule { a, b, r, fit: 0.0, thigh: false })
+}
+
+type WeaponQueries<'w, 's> = (
+    Query<'w, 's, &'static crate::weapons::WeaponHold>,
+    Query<'w, 's, (&'static Children, Option<&'static Visibility>)>,
+    Query<'w, 's, (&'static Aabb, &'static Visibility), With<crate::weapons::HeldWeapon>>,
+);
+
+fn attached_weapon(rig: &ClothRig, transforms: &JointTransforms, weapons: &WeaponQueries) -> Option<Capsule> {
+    let (holds, mounts, shapes) = weapons;
+    let hold = holds.get(rig.root).ok()?;
+    let node = *rig.nodes.get(hold.stance.weapon_node)?;
+    let (children, visibility) = mounts.get(node).ok()?;
+    if hold.body || visibility == Some(&Visibility::Hidden) {
+        return None;
+    }
+    // spawn_model parents rigid shapes directly to Weapon. It follows the hand
+    // or holster, while accessories on separate bones stay out of this union.
+    let world = transforms.get(node).ok()?.1.affine();
+    weapon_capsule(world, children.iter().filter_map(|child| {
+        let (bounds, visibility) = shapes.get(child).ok()?;
+        if *visibility == Visibility::Hidden {
+            return None;
+        }
+        Some((transforms.get(child).ok()?.0.compute_affine(), *bounds))
+    }))
+}
+
 /// Gather the driven pose, solve independently, then publish before bounds extraction.
 #[allow(clippy::too_many_arguments)]
 fn simulate(
@@ -1042,6 +1106,7 @@ fn simulate(
     cameras: ClothCamera<'_, '_>,
     mut rigs: Query<&mut ClothRig>,
     mut transforms: JointTransforms<'_, '_>,
+    weapons: WeaponQueries<'_, '_>,
 ) {
     if rigs.is_empty() {
         return;
@@ -1105,12 +1170,16 @@ fn simulate(
         rig.last_root = Some((pos, facing));
         let collide = by_root.iter().any(|&(e, _)| e == rig.root);
         let capsules = if collide {
-            rig.capsules.iter().map(|c| {
+            let weapon = attached_weapon(rig, &transforms, &weapons);
+            let mut posed = Vec::with_capacity(rig.capsules.len() + usize::from(weapon.is_some()));
+            posed.extend(rig.capsules.iter().map(|c| {
                 let ends = transforms.get(rig.nodes[c.a]).ok().zip(transforms.get(rig.nodes[c.b]).ok());
                 ends.map_or(Capsule { a: Vec3::ZERO, b: Vec3::ZERO, r: 0.0, fit: 1.0, thigh: c.thigh }, |(a, b)| {
                     c.posed(root, a.1.transform_point(c.a_off), b.1.transform_point(c.b_off), scale)
                 })
-            }).collect()
+            }));
+            posed.extend(weapon);
+            posed
         } else {
             Vec::new()
         };
@@ -1126,7 +1195,7 @@ fn simulate(
         let Some(job) = rig.job.take() else { return };
         let env = Env {
             gravity: if rig.placed.is_some() { Vec3::ZERO } else { Vec3::NEG_Y * GRAVITY },
-            wind, capsules: &job.capsules, bone_r: &rig.bone_r,
+            wind, capsules: &job.capsules, body_count: rig.capsules.len(), bone_r: &rig.bone_r,
             ground: job.ground, scale: job.scale, iterations: job.iterations, min_fps: 100.0, max_substeps: 4,
         };
         if rig.state.step_with_drop(&rig.rig, &job.driven, &env, dt, job.waist_drop) {

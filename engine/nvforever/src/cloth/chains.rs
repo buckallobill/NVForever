@@ -168,6 +168,7 @@ impl Motion {
                 + flutter,
             wind: (air - velocity) * spec.drag,
             capsules: &[],
+            body_count: 0,
             bone_r: &[],
             ground: None,
             scale: 1.,

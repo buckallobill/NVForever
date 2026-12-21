@@ -338,6 +338,21 @@ the rest direction toward the first child's solved direction.
    the per-point rest clearance reduction. Folding a limb through 90
    degrees restores full thickness.
 
+   For worn cloth in the same collision budget, follow the stance's
+   `Weapon` node as it moves between hand and holster. Each frame, union
+   the local mesh boxes of its visible `HeldWeapon` children in the node's
+   frame using their current local transforms. Omit separately mounted
+   accessories, hidden models and missing, point-sized or invalid boxes.
+   With no usable shapes there is no weapon contact.
+
+   Fit one capsule along the longest box axis. Clamp the smaller transverse
+   half-extent to 1–5 rig units for thin blades and bulky grips, inset both
+   ends by that radius and use a sphere if the ends meet. Transform the
+   endpoints and scale the radius with the node. Append this capsule after
+   the body contacts, keeping the `bone_r` row width at the body count.
+   The full weapon radius applies to every body-colliding cloth point.
+   Only cloth moves during pushout.
+
    Where the two thighs touch or overlap after accounting for clearance
    and point radius, project points between them out of the local thigh
    plane before individual capsule contacts. Preserve the point's side
