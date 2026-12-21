@@ -714,6 +714,7 @@ declare vehicles: {
         trunk_capacity: number?,
         tuning: { engine_force: number?, brake_force: number?, max_speed_units: number?, anti_roll: number?, bike_lean_max_rad: number?, hover_height: number?, buoyancy_strength: number?, vtol_lift_force: number?, vtol_torque: number?, linear_drag: number?, angular_drag: number? }?,
     }) -> (boolean?, HostError?),
+    set_model_transform: (vehicle_key: string, transform: { scale: number?, forward: ("+x" | "-x" | "+z" | "-z")? }) -> (boolean?, HostError?),
     spawn_vehicle: (vehicle_key: string, pos: Vec3, rot: { x: number, y: number, z: number, w: number }?) -> (OwnedHandle?, HostError?),
     set_controls: (handle: OwnedHandle, controls: { throttle: number?, steer: number?, brake: number?, handbrake: boolean?, pitch: number?, roll: number?, lift: number? }) -> (boolean?, HostError?),
     apply_force: (handle: OwnedHandle, force: Vec3, local_point: Vec3?) -> (boolean?, HostError?),

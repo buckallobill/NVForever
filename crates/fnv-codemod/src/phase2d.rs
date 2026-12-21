@@ -217,6 +217,33 @@ pub struct VehicleProp {
     pub tint: Option<crate::phase2a::Rgb>,
 }
 
+/// The model axis (glTF, +Y up) that points to a vehicle's front.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ModelForward {
+    PosX,
+    NegX,
+    PosZ,
+    NegZ,
+}
+
+/// How a defined vehicle's model maps to game space (`vehicles.set-model-transform`);
+/// a field left out keeps the engine's guess from the model's wheel nodes.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ModelTransform {
+    /// Game units per model unit (70 for a metre model).
+    pub scale: Option<f32>,
+    pub forward: Option<ModelForward>,
+}
+
+pub fn validate_model_transform(transform: &ModelTransform) -> Result<(), String> {
+    if let Some(scale) = transform.scale {
+        if !(scale.is_finite() && (0.001..=1000.0).contains(&scale)) {
+            return Err(format!("model_scale must be in 0.001..=1000, got {scale}"));
+        }
+    }
+    Ok(())
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Phase2dCommand {
     AttachProp {
@@ -232,6 +259,11 @@ pub enum Phase2dCommand {
     },
     DefineVehicle {
         spec: VehicleSpec,
+    },
+    /// How the mod's vehicle `vehicle_key` model maps to game space.
+    SetModelTransform {
+        vehicle_key: String,
+        transform: ModelTransform,
     },
     SpawnVehicle {
         token: HandleToken,

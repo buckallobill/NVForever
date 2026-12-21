@@ -10,6 +10,7 @@
 
 use bevy::prelude::*;
 use nvf_play::codemod_p2a::fnv_codemod::owned_handles::HandleToken;
+use nvf_play::codemod_p2a::fnv_codemod::phase2d::{ModelForward, ModelTransform};
 use nvf_play::codemod_p2a::Phase2aBridge;
 use nvf_play::codemod_p2d::{PartTransform, Phase2dBridge};
 use nvf_play::vehicle_custom::BobbleSpring;
@@ -97,6 +98,24 @@ fn detect_model_convention(parts: &BTreeMap<String, (Entity, Transform)>) -> (Qu
         return (rot, scale);
     }
     (Quat::IDENTITY, 1.0)
+}
+
+/// The model's scale and facing: what its mod set (`vehicles.set-model-transform`), and the
+/// guess from its wheel nodes for whatever it left out.
+fn model_convention(
+    parts: &BTreeMap<String, (Entity, Transform)>,
+    set: &ModelTransform,
+) -> (Quat, f32) {
+    let (detected_rot, detected_scale) = detect_model_convention(parts);
+    // Each rotation turns the model's forward axis onto Bevy -Z (engine +Y).
+    let rot = match set.forward {
+        None => detected_rot,
+        Some(ModelForward::NegZ) => Quat::IDENTITY,
+        Some(ModelForward::PosX) => Quat::from_rotation_y(std::f32::consts::FRAC_PI_2),
+        Some(ModelForward::NegX) => Quat::from_rotation_y(-std::f32::consts::FRAC_PI_2),
+        Some(ModelForward::PosZ) => Quat::from_rotation_y(std::f32::consts::PI),
+    };
+    (rot, set.scale.unwrap_or(detected_scale))
 }
 
 fn view_rotation(q: [f32; 4]) -> Quat {
@@ -335,7 +354,7 @@ pub fn drive_vehicles(
                     .id();
                 (e, BTreeMap::new())
             };
-            let (model_rot, model_scale) = detect_model_convention(&parts);
+            let (model_rot, model_scale) = model_convention(&parts, &item.model);
             if model_rot != Quat::IDENTITY || (model_scale - 1.0).abs() > 1e-3 {
                 let adjusted_tf = chassis_transform(item.pos, item.rot, model_rot, model_scale);
                 commands.entity(root).insert(adjusted_tf);
@@ -607,6 +626,33 @@ mod tests {
         let (rot_legacy, scale_legacy) = detect_model_convention(&legacy_parts);
         assert_eq!(rot_legacy, Quat::IDENTITY);
         assert!((scale_legacy - 1.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn mod_model_transform_needs_no_wheel_nodes_and_unset_fields_keep_the_guess() {
+        let none = BTreeMap::new();
+        assert_eq!(model_convention(&none, &ModelTransform::default()), (Quat::IDENTITY, 1.0));
+        for (forward, axis) in [
+            (ModelForward::PosX, Vec3::X),
+            (ModelForward::NegX, Vec3::NEG_X),
+            (ModelForward::PosZ, Vec3::Z),
+            (ModelForward::NegZ, Vec3::NEG_Z),
+        ] {
+            let set = ModelTransform { scale: Some(70.0), forward: Some(forward) };
+            let (rot, scale) = model_convention(&none, &set);
+            assert_eq!(scale, 70.0);
+            assert!((rot * axis - Vec3::NEG_Z).length() < 1e-5, "{forward:?}");
+        }
+        // Metre +X wheel nodes: a scale alone keeps the detected facing, and vice versa.
+        let mut wheels = BTreeMap::new();
+        wheels.insert("wheel_fl".to_owned(), (Entity::PLACEHOLDER, Transform::from_xyz(1.78, 0.41, -0.94)));
+        wheels.insert("wheel_rl".to_owned(), (Entity::PLACEHOLDER, Transform::from_xyz(-1.29, 0.41, -0.94)));
+        let detected = detect_model_convention(&wheels);
+        assert_eq!(model_convention(&wheels, &ModelTransform::default()), detected);
+        let scaled = model_convention(&wheels, &ModelTransform { scale: Some(35.0), forward: None });
+        assert_eq!(scaled, (detected.0, 35.0));
+        let facing = ModelTransform { scale: None, forward: Some(ModelForward::NegZ) };
+        assert_eq!(model_convention(&wheels, &facing), (Quat::IDENTITY, 70.0));
     }
 
     #[test]

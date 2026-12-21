@@ -512,6 +512,13 @@ and Luau (`vehicles`) strictly when `api = "0.2"`:
     it. Recreate visuals on each peer from replicated mod state. Missing nodes or load errors
     are logged at render time and require a new attachment to retry
     (engine/nvforever/src/codemod_vehicles.rs, engine/nvf-play/src/codemod_p2d.rs).
+- **Model transform:** `set-model-transform(vehicle-key, { model-scale, model-forward })`
+  (Luau `vehicles.set_model_transform(key, { scale = 70, forward = "+x" })`) says how a defined
+  vehicle's model maps to game space: game units per model unit and the model axis (`+x`, `-x`,
+  `+z`, `-z`, glTF axes) that points to its front. A field left out keeps the guess from the
+  model's `wheel_fl` / `wheel_rl` nodes, so a model without wheel nodes needs no marker nodes.
+  Set it before spawning; a vehicle's model is placed once, when it first draws
+  (engine/nvforever/src/codemod_vehicles.rs).
 - **Persistent Vehicle Trunk & Bounded `.nvfsave` Persistence:**
   - Vehicles declaring `trunk-capacity` allocate a persistent container in `[0xFE7F_7000, 0xFE7F_8000)`
     opened via `open-vehicle-trunk` (closing cleanly on unload) and persisted with vehicle pose

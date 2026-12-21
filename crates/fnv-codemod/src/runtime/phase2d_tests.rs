@@ -128,6 +128,9 @@ fn normalize_commands(actions: &[Phase2dAction]) -> Vec<String> {
                         spec.seats.len()
                     )
                 }
+                Phase2dCommand::SetModelTransform { vehicle_key, transform } => {
+                    format!("model:{vehicle_key}:{:?}:{:?}", transform.scale, transform.forward)
+                }
                 Phase2dCommand::SpawnVehicle { vehicle_key, pos, .. } => {
                     format!("spawn:{}:{:.0},{:.0},{:.0}", vehicle_key, pos[0], pos[1], pos[2])
                 }
@@ -277,6 +280,52 @@ fn phase2d_two_way_rust_luau_parity() {
             "controls:0.00,0.00,0.50,false",
             "owner-retired",
         ]
+    );
+}
+
+#[test]
+fn phase2d_set_model_transform_reaches_the_host_and_rejects_bad_values() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = r#"function on_init()
+  assert(vehicles.set_model_transform("plate", { scale = 70.0, forward = "+x" }))
+  assert(vehicles.set_model_transform("crate", { forward = "-z" }))
+  local ok, err = vehicles.set_model_transform("plate", { scale = 0.0 })
+  assert(ok == nil and err ~= nil, "zero scale must fail")
+  assert(not pcall(vehicles.set_model_transform, "plate", { forward = "up" }), "unknown axis must raise")
+end
+"#;
+    fs::write(dir.path().join("main.luau"), src).unwrap();
+    fs::write(
+        dir.path().join("codemod.toml"),
+        r#"id = "p2d-model"
+name = "Phase 2D Model Transform"
+version = "1.0.0"
+api = "0.2"
+runtime = "luau"
+scripts = ["main.luau"]
+authors = ["Test"]
+license = "MIT"
+description = "set-model-transform reaches the host"
+permissions = ["vehicles.control"]
+function-prefix = "P2dMt_"
+"#,
+    )
+    .unwrap();
+    let pkg = Package::open(dir.path()).unwrap();
+    let world = WorldFixture::new();
+    let mut h = host();
+    let rec = Arc::new(RecordingPhase2dHost::default());
+    h.set_phase2d_host(Arc::clone(&rec) as Arc<dyn Phase2dHost>).unwrap();
+    let mut game = world.game();
+    h.load_package_in_game(&pkg, dir.path(), None, &mut game)
+        .expect("load model-transform fixture");
+    let _ = h.unload_in_game("p2d-model", &mut game);
+    let trace = normalize_commands(&rec.snapshot());
+    let models: Vec<_> = trace.iter().filter(|e| e.starts_with("model:")).collect();
+    assert_eq!(
+        models,
+        ["model:plate:Some(70.0):Some(PosX)", "model:crate:None:Some(NegZ)"],
+        "got {trace:?}"
     );
 }
 
