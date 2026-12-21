@@ -313,6 +313,11 @@ fn wrap_anim_ik_handle(lua: &Lua, h: AnimIkOwnedHandle) -> Result<MultiValue> {
 }
 
 pub(crate) fn extract_anim_ik_handle(value: &Value) -> Result<AnimIkOwnedHandle> {
+    if let Ok(h) = crate::api_v02::handle(value) {
+        if matches!(h.kind, nvforever_codemod::v02::HandleKind::SkinnedRig) {
+            return Ok(AnimIkOwnedHandle { token: h.token, kind: anim_ik::AnimIkHandleKind::SkinnedRig });
+        }
+    }
     match value {
         Value::UserData(ud) => ud
             .borrow::<AnimIkHandle>()
@@ -388,7 +393,8 @@ fn extract_render_fx_handle(value: &Value) -> Result<RenderFxOwnedHandle> {
 
 pub(crate) fn checked_i32(v: &Value, field: &str) -> Result<i32> {
     match v {
-        Value::Integer(n) => Ok(*n),
+        Value::Integer(n) => i32::try_from(*n)
+            .map_err(|_| Error::runtime(format!("{field} must be an i32 integer"))),
         Value::Number(n) => {
             if !n.is_finite() || n.fract() != 0.0 || *n < f64::from(i32::MIN) || *n > f64::from(i32::MAX) {
                 return Err(Error::runtime(format!("{field} must be an i32 integer")));
@@ -1540,40 +1546,7 @@ pub fn install(lua: &Lua) -> Result<()> {
     aik.set(
         "spawn_skinned_rig",
         lua.create_function(|lua, spec: Table| {
-            let asset_path: String = spec.get("asset_path")?;
-            let pos = parse_vec3(&spec.get::<Value>("pos")?, "pos")?;
-            let rot = match spec.get::<Value>("rot")? {
-                Value::Nil => Quat {
-                    x: 0.0,
-                    y: 0.0,
-                    z: 0.0,
-                    w: 1.0,
-                },
-                v => parse_quat(&v, "rot")?,
-            };
-            let scale = match spec.get::<Value>("scale")? {
-                Value::Nil => 1.0,
-                v => checked_f32(&v, "scale")?,
-            };
-            let initial_clip = opt_string(&spec, "initial_clip")?;
-            let looping = match spec.get::<Value>("looping")? {
-                Value::Nil => true,
-                Value::Boolean(b) => b,
-                _ => return Err(Error::runtime("expected boolean for looping")),
-            };
-            let speed = match spec.get::<Value>("speed")? {
-                Value::Nil => 1.0,
-                v => checked_f32(&v, "speed")?,
-            };
-            match anim_ik::spawn_skinned_rig(&SkinnedRigSpec {
-                asset_path,
-                pos,
-                rot,
-                scale,
-                initial_clip,
-                looping,
-                speed,
-            }) {
+            match anim_ik::spawn_skinned_rig(&parse_rig(&spec)?) {
                 Ok(h) => wrap_anim_ik_handle(lua, h),
                 Err(e) => multi_err(lua, e),
             }
@@ -2285,4 +2258,41 @@ pub fn install(lua: &Lua) -> Result<()> {
     globals.set("world_sim", wsim)?;
     globals.set("events_v03", ev)?;
     Ok(())
+}
+
+pub(crate) fn parse_rig(spec: &Table) -> Result<SkinnedRigSpec> {
+    let asset_path: String = spec.get("asset_path")?;
+    let pos = parse_vec3(&spec.get::<Value>("pos")?, "pos")?;
+    let rot = match spec.get::<Value>("rot")? {
+        Value::Nil => Quat {
+            x: 0.0,
+            y: 0.0,
+            z: 0.0,
+            w: 1.0,
+        },
+        v => parse_quat(&v, "rot")?,
+    };
+    let scale = match spec.get::<Value>("scale")? {
+        Value::Nil => 1.0,
+        v => checked_f32(&v, "scale")?,
+    };
+    let initial_clip = opt_string(spec, "initial_clip")?;
+    let looping = match spec.get::<Value>("looping")? {
+        Value::Nil => true,
+        Value::Boolean(b) => b,
+        _ => return Err(Error::runtime("expected boolean for looping")),
+    };
+    let speed = match spec.get::<Value>("speed")? {
+        Value::Nil => 1.0,
+        v => checked_f32(&v, "speed")?,
+    };
+    Ok(SkinnedRigSpec {
+        asset_path,
+        pos,
+        rot,
+        scale,
+        initial_clip,
+        looping,
+        speed,
+    })
 }

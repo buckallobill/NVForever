@@ -119,7 +119,8 @@ fn req_u32(t: &Table, key: &str) -> Result<u32> {
 fn opt_i32(t: &Table, key: &str) -> Result<Option<i32>> {
     match t.get::<Value>(key)? {
         Value::Nil => Ok(None),
-        Value::Integer(n) => Ok(Some(n)),
+        Value::Integer(n) => i32::try_from(n).map(Some)
+            .map_err(|_| Error::runtime(format!("expected integer for {key}"))),
         Value::Number(n)
             if n.is_finite()
                 && n.fract() == 0.0
@@ -1130,7 +1131,7 @@ fn install_physics(lua: &Lua) -> Result<()> {
                     upward_lift.unwrap_or(0.0),
                     affect_actors.unwrap_or(false),
                 ) {
-                    Ok(count) => Ok(MultiValue::from_iter([Value::Integer(count as i32)])),
+                    Ok(count) => Ok(MultiValue::from_iter([Value::Integer(count as mlua::Integer)])),
                     Err(error) => multi_err(lua, error),
                 }
             },
@@ -2473,16 +2474,7 @@ fn install_content(lua: &Lua) -> Result<()> {
     lib.set(
         "spawn_world_ref",
         lua.create_function(|lua, t: Table| {
-            let spec = SpawnRefSpec {
-                base: opt_u32(&t, "base")?.ok_or_else(|| Error::runtime("spawn_world_ref requires base"))?,
-                cell: opt_u32(&t, "cell")?,
-                position: parse_vec3(&t.get::<Value>("position")?, "position")?,
-                rotation: match t.get::<Value>("rotation")? {
-                    Value::Nil => Vec3 { x: 0.0, y: 0.0, z: 0.0 },
-                    v => parse_vec3(&v, "rotation")?,
-                },
-                scale: opt_f32(&t, "scale")?.unwrap_or(1.0),
-            };
+            let spec = parse_world_ref(&t)?;
             match content::spawn_world_ref(spec) {
                 Ok(res) => wrap_spawned_ref(lua, res),
                 Err(e) => multi_err(lua, e),
@@ -3289,7 +3281,7 @@ fn install_vehicles(lua: &Lua) -> Result<()> {
             let key = text(&key)?;
             let result = match opts {
                 Some(t) => match opt_str(&t, "persist_id")? {
-                    Some(id) => objects::spawn_vehicle(&key, p, r, &id, opt_str(&t, "data")?.as_deref()),
+                    Some(id) => objects::spawn(&objects::ObjectSpec::Vehicle(objects::VehicleSpec { key, pos: p, rot: r }), &id, opt_str(&t, "data")?.as_deref()),
                     None => vehicles::spawn_vehicle(&key, p, r),
                 },
                 None => vehicles::spawn_vehicle(&key, p, r),
@@ -3663,6 +3655,38 @@ fn install_vehicles(lua: &Lua) -> Result<()> {
     )?;
     lua.globals().set("vehicles", lib)?;
     let api = lua.create_table()?;
+    api.set("spawn", lua.create_function(|lua, t: Table| {
+        use objects::ObjectSpec;
+        let id: String = t.get("persist_id")?;
+        let data = opt_str(&t, "data")?;
+        let spec = match t.get::<String>("kind")?.as_str() {
+            "vehicle" => ObjectSpec::Vehicle(objects::VehicleSpec {
+                key: t.get("key")?,
+                pos: parse_vec3_value(&t.get::<Value>("pos")?, "pos")?,
+                rot: parse_quat_luau(&t.get::<Value>("rot")?, "rot")?,
+            }),
+            "mesh" => ObjectSpec::Mesh(parse_mesh_spec(&t)?),
+            "world_ref" => ObjectSpec::WorldRef(parse_world_ref(&t)?),
+            "skinned_rig" => {
+                let r = crate::api_v03::parse_rig(&t)?;
+                ObjectSpec::SkinnedRig(objects::RigSpec {
+                    asset_path: r.asset_path, pos: r.pos, rot: r.rot, scale: r.scale,
+                    initial_clip: r.initial_clip, looping: r.looping, speed: r.speed,
+                })
+            }
+            _ => return Err(Error::runtime("unknown persistent object kind")),
+        };
+        match objects::spawn(&spec, &id, data.as_deref()) {
+            Ok(h) => wrap_handle(lua, h),
+            Err(e) => multi_err(lua, e),
+        }
+    })?)?;
+    api.set("set_definition", lua.create_function(|lua, (id, asset): (String, String)| {
+        match objects::set_definition(&id, &asset) {
+            Ok(()) => multi_ok_unit(),
+            Err(e) => multi_err(lua, e),
+        }
+    })?)?;
     for (name, held) in [("park", true), ("restore", false)] {
         api.set(
             name,
@@ -3710,6 +3734,8 @@ fn install_vehicles(lua: &Lua) -> Result<()> {
                 let t = lua.create_table()?;
                 t.set("persist_id", o.persist_id)?;
                 t.set("definition", o.definition)?;
+                t.set("kind", o.kind)?;
+                t.set("scale", o.scale)?;
                 t.set("pos", vec3_table(lua, o.pos)?)?;
                 t.set("rot", quat_to_table(lua, o.rot)?)?;
                 out.push(t)?;
@@ -3738,4 +3764,17 @@ fn install_vehicles(lua: &Lua) -> Result<()> {
     lua.globals().set("objects", api)?;
 
     Ok(())
+}
+
+fn parse_world_ref(t: &Table) -> Result<SpawnRefSpec> {
+    Ok(SpawnRefSpec {
+        base: opt_u32(t, "base")?.ok_or_else(|| Error::runtime("spawn_world_ref requires base"))?,
+        cell: opt_u32(t, "cell")?,
+        position: parse_vec3(&t.get::<Value>("position")?, "position")?,
+        rotation: match t.get::<Value>("rotation")? {
+            Value::Nil => Vec3 { x: 0.0, y: 0.0, z: 0.0 },
+            v => parse_vec3(&v, "rotation")?,
+        },
+        scale: opt_f32(t, "scale")?.unwrap_or(1.0),
+    })
 }

@@ -15,15 +15,6 @@ impl Data {
         phase2a::validate_vec3(pos, "pos").map_err(invalid_arg)?;
         let rot = crate::phase2d::validate_quat(from_wit_quat(rot), "rot").map_err(invalid_arg)?;
         let owner = &self.scope.owner;
-        if let Some((id, data)) = &object {
-            validate_object(id, data.as_deref()).map_err(invalid_arg)?;
-            if self.scope.state().pending_object(owner, id) {
-                return Err(invalid_arg("duplicate persist_id".into()));
-            }
-            self.objects_host()?
-                .validate_object_spawn(owner, id)
-                .map_err(p2b_host_err)?;
-        }
         let (token, handle) = self.mint_bounded_handle(
             owned_handles::HandleKind::Vehicle,
             0,
@@ -51,7 +42,11 @@ impl Data {
     }
 
     fn objects_host(&self) -> Result<std::sync::Arc<dyn Phase2dHost>, types::Error> {
-        self.v02_stage("objects", "vehicles.control", false)?;
+        let permission = ["vehicles.control", "vfx.draw", "content.define", "anim.rig"]
+            .into_iter()
+            .find(|p| self.check_permission(p).is_ok())
+            .ok_or_else(|| gameplay::error(ErrorCode::Denied, "object capability required"))?;
+        self.v02_stage("objects", permission, false)?;
         self.scope
             .state()
             .phase2d()
@@ -64,7 +59,7 @@ impl Data {
         held: bool,
     ) -> Result<(), types::Error> {
         let host = self.objects_host()?;
-        let token = self.check_handle(handle, owned_handles::HandleKind::Vehicle)?;
+        let token = self.check_handle(handle, handle.kind.into())?;
         let owner = &self.scope.owner;
         host.validate_object_write(owner, ObjectTarget::Handle(token))
             .map_err(p2b_host_err)?;
@@ -76,6 +71,136 @@ impl Data {
 }
 
 impl objects::Host for Data {
+    fn spawn(
+        &mut self,
+        spec: objects::ObjectSpec,
+        persist_id: String,
+        data: Option<String>,
+    ) -> Result<modifier_types::OwnedHandle, types::Error> {
+        use crate::phase2d::ObjectSpec;
+        use objects::ObjectSpec as W;
+        use owned_handles::HandleKind;
+        let owner = &self.scope.owner;
+        let host = self.objects_host()?;
+        validate_object(&persist_id, data.as_deref()).map_err(invalid_arg)?;
+        if self.scope.state().pending_object(owner, &persist_id) {
+            return Err(invalid_arg("duplicate persist_id".into()));
+        }
+        host.validate_object_spawn(owner, &persist_id)
+            .map_err(p2b_host_err)?;
+        let kind = match &spec {
+            W::Vehicle(_) => "vehicle",
+            W::Mesh(_) => "mesh",
+            W::WorldRef(_) => "world_ref",
+            W::SkinnedRig(_) => "skinned_rig",
+        };
+        if host
+            .object_kind(owner, &persist_id)
+            .is_some_and(|old| old != kind)
+        {
+            return Err(invalid_arg("persist_id belongs to a different kind".into()));
+        }
+        let (token, spec) = match spec {
+            W::Vehicle(v) => {
+                return self.stage_vehicle_spawn(v.key, v.pos, v.rot, Some((persist_id, data)))
+            }
+            W::SkinnedRig(r) => {
+                self.v03_stage("anim-ik", "anim.rig", true)?;
+                let spec =
+                    crate::phase3e::validate_skinned_rig_spec(&crate::phase3e::SkinnedRigSpec {
+                        asset_path: r.asset_path,
+                        pos: from_wit_vec3(r.pos),
+                        rot: from_wit_quat(r.rot),
+                        scale: r.scale,
+                        initial_clip: r.initial_clip,
+                        looping: r.looping,
+                        speed: r.speed,
+                    })
+                    .map_err(invalid_arg)?;
+                (self.mint_rig()?, ObjectSpec::Rig(spec))
+            }
+            W::Mesh(m) => {
+                self.v02_stage("vfx-render", "vfx.draw", true)?;
+                let spec = from_wit_mesh_spec(m);
+                phase2a::validate_mesh_instance_spec(&spec).map_err(invalid_arg)?;
+                (
+                    self.mint_handle(HandleKind::MeshInstance)?.0,
+                    ObjectSpec::Mesh(spec),
+                )
+            }
+            W::WorldRef(r) => {
+                self.v02_stage("content", "content.define", true)?;
+                let spec = phase2c::SpawnRefSpec {
+                    base: r.base,
+                    cell: r.cell,
+                    position: from_wit_vec3(r.position),
+                    rotation: from_wit_vec3(r.rotation),
+                    scale: r.scale,
+                };
+                phase2c::validate_spawn_ref_spec(&spec).map_err(invalid_arg)?;
+                self.check_bounded_handle_quota(
+                    HandleKind::WorldReference,
+                    256,
+                    "content world-reference",
+                )?;
+                let alias = self
+                    .phase2c_host()
+                    .ok_or_else(|| invalid_arg("content unavailable".into()))?
+                    .allocate_world_ref(spec.base)
+                    .map_err(p2b_host_err)?;
+                (
+                    self.mint_bounded_handle(
+                        HandleKind::WorldReference,
+                        u64::from(alias),
+                        256,
+                        "content world-reference",
+                    )?
+                    .0,
+                    ObjectSpec::WorldRef { alias, spec },
+                )
+            }
+        };
+        let kind = spec.handle_kind().into();
+        self.scope.state().record_phase2d_command(
+            owner,
+            Phase2dCommand::BindObject {
+                token,
+                persist_id,
+                data,
+                spec,
+            },
+        );
+        Ok(modifier_types::OwnedHandle {
+            token: token.get(),
+            kind,
+        })
+    }
+
+    fn set_definition(
+        &mut self,
+        persist_id: String,
+        asset_path: String,
+    ) -> Result<(), types::Error> {
+        self.v03_stage("anim-ik", "anim.rig", true)?;
+        phase2a::validate_asset_path(&asset_path, &[".glb", ".gltf"], false, "asset-path")
+            .map_err(invalid_arg)?;
+        let owner = &self.scope.owner;
+        let host = self.objects_host()?;
+        host.validate_object_write(owner, ObjectTarget::Id(&persist_id))
+            .map_err(p2b_host_err)?;
+        if host.object_kind(owner, &persist_id) != Some("skinned_rig") {
+            return Err(invalid_arg("expected a persistent skinned rig".into()));
+        }
+        self.scope.state().record_phase2d_command(
+            owner,
+            Phase2dCommand::SetObjectDefinition {
+                persist_id,
+                asset_path,
+            },
+        );
+        Ok(())
+    }
+
     fn spawn_vehicle(
         &mut self,
         vehicle_key: String,
@@ -84,7 +209,15 @@ impl objects::Host for Data {
         persist_id: String,
         data: Option<String>,
     ) -> Result<modifier_types::OwnedHandle, types::Error> {
-        self.stage_vehicle_spawn(vehicle_key, pos, rot, Some((persist_id, data)))
+        self.spawn(
+            objects::ObjectSpec::Vehicle(objects::VehicleSpec {
+                key: vehicle_key,
+                pos,
+                rot,
+            }),
+            persist_id,
+            data,
+        )
     }
 
     fn park(&mut self, handle: modifier_types::OwnedHandle) -> Result<(), types::Error> {
@@ -120,6 +253,8 @@ impl objects::Host for Data {
             .into_iter()
             .map(|o| objects::ParkedObject {
                 persist_id: o.persist_id,
+                kind: o.kind.into(),
+                scale: o.scale,
                 definition: o.definition,
                 pos: to_wit_vec3(o.pos),
                 rot: to_wit_quat(o.rot),
@@ -137,7 +272,7 @@ impl objects::Host for Data {
                 loaded: e.loaded,
                 handle: modifier_types::OwnedHandle {
                     token: e.token.get(),
-                    kind: modifier_types::HandleKind::Vehicle,
+                    kind: e.kind.into(),
                 },
             })
             .collect())

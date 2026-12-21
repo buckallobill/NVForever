@@ -316,7 +316,39 @@ pub(super) fn to_wit_event_v03(event: &EventV03) -> events_v03::EventV03 {
 }
 
 impl Data {
-    fn v03_stage(
+    pub(super) fn mint_rig(&self) -> Result<HandleToken, types::Error> {
+        let owner = self.scope.owner.clone();
+        let mut state = self.scope.state();
+        state.drain_finished_phase2a_handles();
+        let owner_count = state
+            .handles()
+            .owner_kind_len(&owner, owned_handles::HandleKind::SkinnedRig);
+        if owner_count >= phase3e::MAX_SKINNED_RIGS_PER_MOD {
+            return Err(failed(format!(
+                "skinned rig quota exceeded (max {} per mod)",
+                phase3e::MAX_SKINNED_RIGS_PER_MOD
+            )));
+        }
+        let global_count = state
+            .handles()
+            .kind_len(owned_handles::HandleKind::SkinnedRig);
+        if global_count >= phase3e::MAX_GLOBAL_SKINNED_RIGS {
+            return Err(failed(format!(
+                "global skinned rig quota exceeded (max {})",
+                phase3e::MAX_GLOBAL_SKINNED_RIGS
+            )));
+        }
+        let token = state
+            .insert_handle(
+                &owner,
+                OwnedResource::new(owned_handles::HandleKind::SkinnedRig, 0),
+                std::collections::BTreeSet::new(),
+            )
+            .map_err(scope_error)?;
+        Ok(token)
+    }
+
+    pub(super) fn v03_stage(
         &self,
         interface: &str,
         permission: &str,
@@ -1784,34 +1816,9 @@ impl anim_ik::Host for Data {
             speed: spec.speed,
         };
         let validated = phase3e::validate_skinned_rig_spec(&domain).map_err(invalid_arg)?;
+        let token = self.mint_rig()?;
         let owner = self.scope.owner.clone();
         let mut state = self.scope.state();
-        state.drain_finished_phase2a_handles();
-        let owner_count = state
-            .handles()
-            .owner_kind_len(&owner, owned_handles::HandleKind::SkinnedRig);
-        if owner_count >= phase3e::MAX_SKINNED_RIGS_PER_MOD {
-            return Err(failed(format!(
-                "skinned rig quota exceeded (max {} per mod)",
-                phase3e::MAX_SKINNED_RIGS_PER_MOD
-            )));
-        }
-        let global_count = state
-            .handles()
-            .kind_len(owned_handles::HandleKind::SkinnedRig);
-        if global_count >= phase3e::MAX_GLOBAL_SKINNED_RIGS {
-            return Err(failed(format!(
-                "global skinned rig quota exceeded (max {})",
-                phase3e::MAX_GLOBAL_SKINNED_RIGS
-            )));
-        }
-        let token = state
-            .insert_handle(
-                &owner,
-                OwnedResource::new(owned_handles::HandleKind::SkinnedRig, 0),
-                std::collections::BTreeSet::new(),
-            )
-            .map_err(scope_error)?;
         state.record_phase3e_command(
             &owner,
             Phase3eCommand::SpawnSkinnedRig {

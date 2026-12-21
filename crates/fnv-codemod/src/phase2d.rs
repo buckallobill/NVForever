@@ -249,7 +249,39 @@ pub enum ObjectTarget<'a> {
     Id(&'a str),
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub enum ObjectSpec {
+    Rig(crate::phase3e::SkinnedRigSpec),
+    Mesh(crate::phase2a::MeshInstanceSpec),
+    WorldRef { alias: u32, spec: crate::phase2c::SpawnRefSpec },
+}
+
+impl ObjectSpec {
+    pub fn handle_kind(&self) -> crate::owned_handles::HandleKind {
+        use crate::owned_handles::HandleKind;
+        match self {
+            Self::Rig(_) => HandleKind::SkinnedRig,
+            Self::Mesh(_) => HandleKind::MeshInstance,
+            Self::WorldRef { .. } => HandleKind::WorldReference,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StreamAction {
+    Spawn,
+    Park,
+    Restore,
+}
+
+/// Called between guest transactions. Parking keeps the ownership reservation.
+pub trait ObjectBackend: Send + Sync {
+    fn stream(&self, owner: &OwnerScope, token: HandleToken, spec: &ObjectSpec, action: StreamAction) -> Option<HandleToken>;
+}
+
 pub struct ParkedObject {
+    pub kind: &'static str,
+    pub scale: f32,
     pub persist_id: String,
     pub definition: String,
     pub pos: [f32; 3],
@@ -258,6 +290,7 @@ pub struct ParkedObject {
 
 #[derive(Clone, Debug)]
 pub struct ObjectStreamed {
+    pub kind: crate::owned_handles::HandleKind,
     pub persist_id: String,
     pub token: HandleToken,
     pub loaded: bool,
@@ -275,6 +308,8 @@ pub fn validate_object(id: &str, data: Option<&str>) -> Result<(), String> {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Phase2dCommand {
+    BindObject { token: HandleToken, persist_id: String, data: Option<String>, spec: ObjectSpec },
+    SetObjectDefinition { persist_id: String, asset_path: String },
     SpawnPersistentVehicle {
         token: HandleToken,
         vehicle_key: String,
@@ -466,6 +501,14 @@ pub fn validate_dent_limits(limits: &VehicleDentLimits) -> Result<(), String> {
 }
 
 pub trait Phase2dHost: Send + Sync {
+    /// Keep the reservation if a persistent asset failed to materialize.
+    fn object_load_failed(&self, _owner: &OwnerScope, _token: HandleToken) -> bool { false }
+    fn before_object_reload(&self, _mod_id: &str, _world: &fnv_sim::world::World<'_>) {}
+    fn set_object_backend(&self, _backend: std::sync::Arc<dyn ObjectBackend>) {}
+    fn capture_mesh(&self, _token: HandleToken, _transform: crate::phase2a::MeshTransform, _visible: bool) {}
+    fn capture_rig(&self, _token: HandleToken, _pos: [f32;3], _rot: [f32;4], _scale: f32) {}
+    fn object_kind(&self, _owner: &OwnerScope, _id: &str) -> Option<&'static str> { None }
+
     fn validate_object_spawn(&self, _owner: &OwnerScope, _id: &str) -> Result<(), String> {
         Err("persistent objects unavailable".into())
     }

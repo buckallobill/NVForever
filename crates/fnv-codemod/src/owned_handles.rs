@@ -458,6 +458,21 @@ impl OwnedHandleRegistry {
         Ok(token)
     }
 
+    /// Replace a streamed rig's token atomically, retaining quota and dependency edges.
+    pub(crate) fn renew_rig(&mut self, owner: &OwnerScope, old: HandleToken) -> Option<HandleToken> {
+        let entry = self.get(owner, old, HandleKind::SkinnedRig).ok()?.clone();
+        let next = HandleToken::new(self.last.checked_add(1)?)?;
+        self.last = next.get();
+        self.remove_uncommitted(owner, old);
+        self.restore(next, entry);
+        for dependent in self.by_token.values_mut() {
+            if dependent.depends_on.remove(&old) {
+                dependent.depends_on.insert(next);
+            }
+        }
+        Some(next)
+    }
+
     /// Add an edge `token -> dependency` between two handles of `owner`.
     pub fn add_dependency(
         &mut self,
@@ -662,6 +677,19 @@ mod tests {
 
     fn tokens(released: &[Released]) -> Vec<u64> {
         released.iter().map(|(token, _)| token.get()).collect()
+    }
+
+    #[test]
+    fn streaming_renews_only_owned_rigs() {
+        let mut registry = OwnedHandleRegistry::default();
+        let m = owner("sample", 1);
+        let old = registry.insert(&m, OwnedResource::new(HandleKind::SkinnedRig, 0), BTreeSet::new()).unwrap();
+        assert!(registry.renew_rig(&owner("other", 1), old).is_none());
+        let new = registry.renew_rig(&m, old).unwrap();
+        assert_ne!(old, new);
+        assert_eq!(registry.len(), 1);
+        assert!(registry.get(&m, old, HandleKind::SkinnedRig).is_err());
+        assert!(registry.get(&m, new, HandleKind::SkinnedRig).is_ok());
     }
 
     #[test]

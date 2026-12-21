@@ -82,6 +82,7 @@ impl From<modifier_types::HandleKind> for owned_handles::HandleKind {
             W::Terminal => Self::Terminal,
             W::StatusEffect => Self::StatusEffect,
             W::VehicleJoint => Self::VehicleJoint,
+            W::SkinnedRig => Self::SkinnedRig,
         }
     }
 }
@@ -119,6 +120,7 @@ impl From<owned_handles::HandleKind> for modifier_types::HandleKind {
             H::Terminal => Self::Terminal,
             H::StatusEffect => Self::StatusEffect,
             H::VehicleJoint => Self::VehicleJoint,
+            H::SkinnedRig => Self::SkinnedRig,
             H::ReplicatedEntity
             | H::InteriorCell
             | H::DoorPortal
@@ -126,7 +128,6 @@ impl From<owned_handles::HandleKind> for modifier_types::HandleKind {
             | H::PostShader
             | H::RenderCamera
             | H::HudRtt
-            | H::SkinnedRig
             | H::UiPanel
             | H::SimAgent
             | H::PoseClaim

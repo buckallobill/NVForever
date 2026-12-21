@@ -131,6 +131,8 @@ fn normalize_commands(actions: &[Phase2dAction]) -> Vec<String> {
                 Phase2dCommand::SetModelTransform { vehicle_key, transform } => {
                     format!("model:{vehicle_key}:{:?}:{:?}", transform.scale, transform.forward)
                 }
+                Phase2dCommand::BindObject { persist_id, .. } => format!("bind:{persist_id}"),
+                Phase2dCommand::SetObjectDefinition { persist_id, .. } => format!("definition:{persist_id}"),
                 Phase2dCommand::HoldObject { held, .. } => format!("hold:{held}"),
                 Phase2dCommand::SetObjectData { persist_id, .. } => format!("data:{persist_id}"),
                 Phase2dCommand::SpawnPersistentVehicle { vehicle_key, pos, .. }

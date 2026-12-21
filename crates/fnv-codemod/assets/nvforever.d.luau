@@ -715,7 +715,7 @@ declare vehicles: {
         tuning: { engine_force: number?, brake_force: number?, max_speed_units: number?, anti_roll: number?, bike_lean_max_rad: number?, hover_height: number?, buoyancy_strength: number?, vtol_lift_force: number?, vtol_torque: number?, linear_drag: number?, angular_drag: number? }?,
     }) -> (boolean?, HostError?),
     set_model_transform: (vehicle_key: string, transform: { scale: number?, forward: ("+x" | "-x" | "+z" | "-z")? }) -> (boolean?, HostError?),
-    spawn_vehicle: (vehicle_key: string, pos: Vec3, rot: { x: number, y: number, z: number, w: number }?) -> (OwnedHandle?, HostError?),
+    spawn_vehicle: (vehicle_key: string, pos: Vec3, rot: Quat?, options: {persist_id: string, data: string?}?) -> (OwnedHandle?, HostError?),
     set_controls: (handle: OwnedHandle, controls: { throttle: number?, steer: number?, brake: number?, handbrake: boolean?, pitch: number?, roll: number?, lift: number? }) -> (boolean?, HostError?),
     apply_force: (handle: OwnedHandle, force: Vec3, local_point: Vec3?) -> (boolean?, HostError?),
     apply_torque: (handle: OwnedHandle, torque: Vec3) -> (boolean?, HostError?),
@@ -1074,6 +1074,23 @@ type SkinnedRigSpec = {
     initial_clip: string?,
     looping: boolean?,
     speed: number?,
+}
+
+type PersistentSpec = {persist_id: string, data: string?} & (
+    {kind: "vehicle", key: string, pos: Vec3, rot: Quat?}
+    | ({kind: "skinned_rig"} & SkinnedRigSpec)
+    | ({kind: "mesh"} & MeshInstanceSpec)
+    | {kind: "world_ref", base: FormId, cell: FormId?, position: Vec3, rotation: Vec3?, scale: number?}
+)
+declare objects: {
+    spawn: (spec: PersistentSpec) -> (OwnedHandle | AnimIkOwnedHandle | nil, HostError?),
+    set_definition: (persist_id: string, asset_path: string) -> (boolean?, HostError?),
+    park: (handle: OwnedHandle | AnimIkOwnedHandle) -> (boolean?, HostError?),
+    restore: (handle: OwnedHandle | AnimIkOwnedHandle) -> (boolean?, HostError?),
+    list_parked: () -> ({{persist_id: string, kind: string, definition: string, pos: Vec3, rot: Quat, scale: number}}?, HostError?),
+    get_data: (persist_id: string) -> (string?, HostError?),
+    set_data: (persist_id: string, data: string) -> (boolean?, HostError?),
+    take_events: () -> ({{persist_id: string, handle: OwnedHandle | AnimIkOwnedHandle, loaded: boolean}}?, HostError?),
 }
 
 type IkSolver = "two-bone" | "fabrik"

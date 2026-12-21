@@ -71,9 +71,15 @@ impl Phase2dState {
         if self.coop_guest_mode {
             return Err("persistent objects are host-only".into());
         }
-        if self.vehicles.values().any(|v| {
-            v.owner.mod_id == owner.mod_id && v.object.as_ref().is_some_and(|o| o.persist_id == id)
-        }) {
+        if self
+            .bindings
+            .values()
+            .any(|b| b.owner.mod_id == owner.mod_id && b.object.persist_id == id)
+            || self.vehicles.values().any(|v| {
+                v.owner.mod_id == owner.mod_id
+                    && v.object.as_ref().is_some_and(|o| o.persist_id == id)
+            })
+        {
             return Err("duplicate persist_id".into());
         }
         let claimed = self
@@ -90,7 +96,7 @@ impl Phase2dState {
                     .is_some_and(|o| s.mod_id != owner.mod_id.as_ref() || o.persist_id != id)
             })
             .count();
-        if claimed + others >= fnv_save::MAX_CODEMOD_SAVED_VEHICLES {
+        if self.bindings.len() + claimed + others >= fnv_save::MAX_CODEMOD_SAVED_VEHICLES {
             return Err("persistent object save limit reached".into());
         }
         Ok(())
@@ -102,14 +108,16 @@ impl Phase2dState {
         ready: impl Fn([f32; 3]) -> bool,
     ) -> Vec<(OwnerScope, ObjectStreamed)> {
         let mut transitions = Vec::new();
+        self.stream_bindings(space, &ready);
         if self.coop_guest_mode {
             return transitions;
         }
         for v in self.vehicles.values_mut() {
             let Some(o) = &mut v.object else { continue };
             let home = *o.space.get_or_insert(space);
-            let parked = (o.held || home != space || !ready(v.last_state.pos))
-                && v.seats.iter().all(Option::is_none);
+            let held = o.held;
+            let parked =
+                (held || !v.resident(home, space, &ready)) && v.seats.iter().all(Option::is_none);
             if parked {
                 v.pending_forces.clear();
                 v.pending_torques.clear();
@@ -136,10 +144,12 @@ impl Phase2dState {
                 v.last_state.angular_vel = [0.0; 3];
                 v.last_state.speed_kmh = 0.0;
             }
+            let Some(object) = &v.object else { continue };
             transitions.push((
                 v.owner.clone(),
                 ObjectStreamed {
-                    persist_id: o.persist_id.clone(),
+                    persist_id: object.persist_id.clone(),
+                    kind: fnv_codemod::owned_handles::HandleKind::Vehicle,
                     token: v.token,
                     loaded: !parked,
                 },

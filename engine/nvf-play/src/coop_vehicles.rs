@@ -67,6 +67,7 @@ const VIEW_OPEN_WAIT: f32 = 3.0;
 /// The messages of [`game::VEHICLES`].
 #[derive(Clone, Debug, PartialEq)]
 pub enum Msg {
+    ObjectData { mod_id: String, id: String, data: Option<String> },
     /// Host-only presentation. Health travels exclusively through combat.
     ActorMotion { actor: u32, point: [f32; 3], dv: [f32; 3], fallen: bool },
     /// Host -> everyone, or one joining guest: a live vehicle of the host's, whole.
@@ -95,6 +96,7 @@ pub enum Msg {
 
 const TAG_VEHICLE: u8 = 1;
 const TAG_OBJECT: u8 = 7;
+const TAG_DATA: u8 = 8;
 const TAG_GONE: u8 = 2;
 const TAG_DENTS: u8 = 3;
 const TAG_TRUNK: u8 = 4;
@@ -166,7 +168,7 @@ fn owner_of(kind: u8, id: u32) -> Option<VehicleOwner> {
 impl Msg {
     /// Whether only the host sends it.
     pub fn from_host(&self) -> bool {
-        matches!(self, Msg::ActorMotion { .. } | Msg::Vehicle(_) | Msg::Gone { .. } | Msg::Dents { .. } | Msg::Trunk { .. } | Msg::Granted { .. })
+        matches!(self, Msg::ObjectData { .. } | Msg::ActorMotion { .. } | Msg::Vehicle(_) | Msg::Gone { .. } | Msg::Dents { .. } | Msg::Trunk { .. } | Msg::Granted { .. })
     }
 
     pub fn encode(&self) -> Vec<u8> {
@@ -177,6 +179,10 @@ impl Msg {
                 for &c in point.iter().chain(dv) {
                     w.f32(c);
                 }
+            }
+            Msg::ObjectData { mod_id, id, data } => {
+                w.u8(TAG_DATA).str(mod_id).str(id).u8(u8::from(data.is_some()));
+                if let Some(s) = data { w.str(s); }
             }
             Msg::Vehicle(v) => {
                 if let Some((id, data)) = &v.object {
@@ -260,6 +266,19 @@ impl Msg {
     pub fn decode(blob: &[u8]) -> Option<Msg> {
         let mut r = R(blob);
         let msg = match r.u8()? {
+            TAG_DATA => {
+                let mod_id = r_key(&mut r)?;
+                let id = std::str::from_utf8(r.bytes()?).ok()?.to_owned();
+                let data = match r.u8()? {
+                    0 => None,
+                    1 => Some(std::str::from_utf8(r.bytes()?).ok()?.to_owned()),
+                    _ => return None,
+                };
+                if id.is_empty() || id.len() > 64 || data.as_ref().is_some_and(|s| s.len() > 256) {
+                    return None;
+                }
+                Msg::ObjectData { mod_id, id, data }
+            }
             TAG_MOTION => {
                 let actor = r.u32()?;
                 let fallen = match r.u8()? { 0 => false, 1 => true, _ => return None };
@@ -654,6 +673,7 @@ pub struct CoopVehicles {
     resend: f32,
     synced: BTreeSet<u8>,
     sent: BTreeMap<u64, CoopVehicle>,
+    object_data: BTreeMap<(String, String), String>,
     dents_sent: BTreeMap<u64, Vec<Dent>>,
     trunks: HostTrunks,
     trunk_sent: BTreeMap<u64, Vec<(u32, i32)>>,
@@ -849,6 +869,7 @@ fn leave_host(share: &mut CoopVehicles, bridge: &Phase2dBridge, sim: &mut crate:
     share.trunks = HostTrunks::default();
     share.synced.clear();
     share.sent.clear();
+    share.object_data.clear();
     share.dents_sent.clear();
     share.trunk_sent.clear();
 }
@@ -934,7 +955,7 @@ fn host_tick(
                     }
                 }
                 // The host's own kinds; the guard drops them from a guest.
-                Msg::ActorMotion { .. } | Msg::Vehicle(_) | Msg::Gone { .. } | Msg::Dents { .. } | Msg::Trunk { .. } | Msg::Granted { .. } => {}
+                Msg::ObjectData { .. } | Msg::ActorMotion { .. } | Msg::Vehicle(_) | Msg::Gone { .. } | Msg::Dents { .. } | Msg::Trunk { .. } | Msg::Granted { .. } => {}
             }
         }
         // Every viewer sees each trunk as it is now (the host's own moves included).
@@ -967,6 +988,16 @@ fn host_tick(
     if again {
         share.resend = 0.0;
     }
+    let data = bridge.coop_object_data();
+    for ((mod_id, id), value) in &data {
+        if again || !fresh.is_empty() || share.object_data.get(&(mod_id.clone(), id.clone())) != Some(value) {
+            send_all(tables, &Msg::ObjectData { mod_id: mod_id.clone(), id: id.clone(), data: Some(value.clone()) });
+        }
+    }
+    for (mod_id, id) in share.object_data.keys().filter(|key| !data.contains_key(*key)) {
+        send_all(tables, &Msg::ObjectData { mod_id: mod_id.clone(), id: id.clone(), data: None });
+    }
+    share.object_data = data;
     let now = bridge.coop_host_vehicles();
     let live: BTreeSet<u64> = now.iter().map(|(v, _)| v.net).collect();
     for (rec, damage) in &now {
@@ -1122,6 +1153,7 @@ fn guest_tick(
         }
         let Some(msg) = Msg::decode(&blob) else { continue };
         match msg {
+            Msg::ObjectData { mod_id, id, data } => bridge.receive_object_data(mod_id, id, data),
             Msg::ActorMotion { .. } => share.motions.push(msg),
             Msg::Vehicle(rec) => {
                 let rec = for_me(rec, me);

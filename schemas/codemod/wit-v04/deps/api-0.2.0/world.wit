@@ -37,6 +37,7 @@ interface modifier-types {
         terminal,
         status-effect,
         vehicle-joint,
+        skinned-rig,
     }
     record owned-handle { token: u64, kind: handle-kind }
 }
@@ -1370,7 +1371,26 @@ interface objects {
     use modifier-types.{owned-handle};
     use vehicles.{quat};
 
+    use content.{spawn-ref-spec};
+    use vfx-render.{mesh-instance-spec};
+
+    record vehicle-spec { key: string, pos: vec3, rot: quat }
+    record rig-spec {
+        asset-path: string, pos: vec3, rot: quat, scale: f32,
+        initial-clip: option<string>, looping: bool, speed: f32,
+    }
+    variant object-spec {
+        vehicle(vehicle-spec),
+        skinned-rig(rig-spec),
+        world-ref(spawn-ref-spec),
+        mesh(mesh-instance-spec),
+    }
+    spawn: func(spec: object-spec, persist-id: string, data: option<string>) -> result<owned-handle, error>;
+    set-definition: func(persist-id: string, asset-path: string) -> result<_, error>;
+
     record parked-object {
+        kind: string,
+        scale: f32,
         persist-id: string,
         definition: string,
         pos: vec3,

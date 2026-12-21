@@ -186,6 +186,7 @@ impl HandleKind {
             Self::Terminal => "terminal",
             Self::StatusEffect => "status-effect",
             Self::VehicleJoint => "vehicle-joint",
+            Self::SkinnedRig => "skinned-rig",
         }
     }
 

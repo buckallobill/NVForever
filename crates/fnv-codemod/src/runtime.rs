@@ -887,6 +887,7 @@ impl Host {
             self.mods.is_empty(),
             "phase 2D host must be configured before loading mods"
         );
+        adapter.set_object_backend(Arc::new(ownership::StreamBackend(Arc::downgrade(&self.scope))));
         ownership::lock(&self.scope).set_phase2d(adapter);
         Ok(())
     }
@@ -1476,6 +1477,9 @@ impl Host {
         self.generations.insert(id.clone(), generation);
         if let Some(index) = existing {
             let module = &mut self.mods[index];
+            if let (Some(game), Some(host)) = (game.as_deref(), ownership::lock(&self.scope).phase2d()) {
+                host.before_object_reload(id, &game.world);
+            }
             if let Some(tier) = module.gameplay.take() {
                 tier.store.data().scope.retire(RetireReason::Reload);
                 self.saved.insert(

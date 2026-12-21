@@ -887,6 +887,9 @@ where
         if let Some(o) = &v.object {
             if o.persist_id.is_empty()
                 || o.persist_id.len() > 64
+                || o.actor_values.len() > 128
+                || o.actor_values.iter().any(|(k,v)| k.len() > 64 || !v.is_finite())
+                || !o.kind.valid()
                 || o.data.as_ref().is_some_and(|s| s.len() > 65536)
                 || !seen.insert((&v.mod_id, &o.persist_id))
             {
@@ -965,6 +968,10 @@ fn is_false_bool(v: &bool) -> bool {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SavedObject {
+    #[serde(default)]
+    pub kind: SavedObjectKind,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub actor_values: std::collections::BTreeMap<String, f32>,
     pub persist_id: String,
     pub data: Option<String>,
     pub held: bool,
@@ -977,7 +984,29 @@ pub enum SavedObjectSpace {
     Interior(u32),
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// Extra fields for non-vehicle records in the shared v1 object envelope.
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+pub enum SavedObjectKind {
+    #[default]
+    Vehicle,
+    SkinnedRig { asset_path: String, scale: f32 },
+    Mesh { asset: String, scale: f32 },
+    WorldRef { base: u32, cell: Option<u32>, rotation: [f32; 3], scale: f32 },
+}
+
+impl SavedObjectKind {
+    fn valid(&self) -> bool {
+        match self {
+            Self::Vehicle => true,
+            Self::SkinnedRig { asset_path: asset, scale } | Self::Mesh { asset, scale } =>
+                !asset.is_empty() && asset.len() <= 256 && scale.is_finite() && *scale > 0.0,
+            Self::WorldRef { base, rotation, scale, .. } =>
+                *base != 0 && rotation.iter().all(|n| n.is_finite()) && scale.is_finite() && *scale > 0.0,
+        }
+    }
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SavedCodemodVehicle {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub object: Option<SavedObject>,
