@@ -94,7 +94,7 @@ impl Phase3aInner {
         if !self.transactions.permissions.get(owner).is_some_and(|p| p.0) {
             return Err("guest inventory read denied".into());
         }
-        Ok(self.guest(owner, peer)?.2.get(&item).copied().map_or(0, |n| n))
+        Ok(self.guest(owner, peer)?.2.get(&item).copied().unwrap_or(0))
     }
 
     pub(super) fn submit(&mut self, owner: &str, peer: u32, exchange: Exchange) -> Result<u32, String> {

@@ -1423,7 +1423,7 @@ fn sync_ride_state(
             airborne: bike.suspension.airborne(),
             asset: assets.get(bike.root).map_or_else(|_| String::new(), |(_, a)| a.0.clone()),
             power_key: ride_power_key(bike.root, &bridge, &tokens, &assets)
-                .map_or_else(String::new, |key| key),
+                .unwrap_or_default(),
         }
     });
     bridge.set_ride_state(snapshot);
@@ -4259,9 +4259,9 @@ fn step_downed(
     }
 }
 
-/// The optional world resources the `drive` system reads and writes.
+/// World resources and vehicle metadata used by the `drive` system.
 #[derive(bevy::ecs::system::SystemParam)]
-struct DriveWorld<'w> {
+struct DriveWorld<'w, 's> {
     /// Upgrade data for the bike being ridden.
     custom: Option<Res<'w, crate::vehicle_custom::VehicleCustomState>>,
     /// Physics world for sweeps and ground probes.
@@ -4274,6 +4274,8 @@ struct DriveWorld<'w> {
     fell: Option<ResMut<'w, Messages<Fell>>>,
     /// Queue of vehicle-hits-actor events.
     vehicle_hits: Option<ResMut<'w, crate::vehicle_hits::VehicleHitQueue>>,
+    handle_tokens: Query<'w, 's, &'static crate::vehicle_custom::VehicleHandleToken>,
+    assets: Query<'w, 's, (Entity, &'static VehicleAssetName), With<RideMesh>>,
 }
 
 fn drive(
@@ -4282,8 +4284,6 @@ fn drive(
     mut seat: ResMut<PlayerSeat>,
     mut roots: Query<&mut Transform, With<RideMesh>>,
     mut bars: Query<&mut Transform, Without<RideMesh>>,
-    handle_tokens: Query<&crate::vehicle_custom::VehicleHandleToken>,
-    assets: Query<(Entity, &VehicleAssetName), With<RideMesh>>,
     bridge: Option<Res<crate::codemod_p2d::Phase2dBridge>>,
     world: DriveWorld,
 ) {
@@ -4297,6 +4297,8 @@ fn drive(
         mut script,
         mut fell,
         mut vehicle_hits,
+        handle_tokens,
+        assets,
     } = world;
     let base_top = ride.speed_limit.unwrap_or(DEFAULT_TOP_SPEED);
     let (engine_stage, armor_tier) = ride
@@ -4355,9 +4357,12 @@ fn drive(
         }
         let limits = ride_limits(m.root, bridge.as_deref(), &handle_tokens);
         let previous_speed = m.speed;
-        let limit = bridge.as_ref().and_then(|b| {
-            ride_power_key(m.root, b, &handle_tokens, &assets).map(|key| b.ride_power(&key))
-        }).map_or(1.0, |n| n);
+        let limit = bridge
+            .as_ref()
+            .and_then(|b| {
+                ride_power_key(m.root, b, &handle_tokens, &assets).map(|key| b.ride_power(&key))
+            })
+            .unwrap_or(1.0);
         let mut controls = m.controls.limited(m.speed, limit);
         if m.throttle_cut > 0.0 {
             controls.gas = 0.0;
@@ -5438,7 +5443,7 @@ fn activate(
 ) -> bool {
     let pressed = input.just_pressed(Control::Activate);
     let bridge = rider.vehicles.as_deref();
-    if bridge.is_some_and(|b| b.reserve_activate()) {
+    if bridge.is_some_and(|b| b.reserve_activate() && !b.ride_dismount()) {
         return false;
     }
     if let Some(pillion_root) = ride.local_pillion {

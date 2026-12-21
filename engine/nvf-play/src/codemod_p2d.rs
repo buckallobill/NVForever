@@ -1148,7 +1148,7 @@ impl Phase2dBridge {
     pub(crate) fn ride_power(&self, asset: &str) -> f32 {
         let st = self.lock();
         let limits = if st.coop_guest_mode { &st.remote_ride_power } else { &st.ride_power };
-        limits.get(asset).copied().map_or(1.0, |n| n)
+        limits.get(asset).copied().unwrap_or(1.0)
     }
 
     pub(crate) fn set_ride_state(&self, ride: Option<fnv_codemod::phase2d::RideStateSnapshot>) {

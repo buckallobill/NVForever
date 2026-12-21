@@ -1,12 +1,13 @@
 //! Mounted XTEL activation. Never hold the bridge lock across a mod callback.
 use super::*;
 use crate::{
-    activate::{outcome::Action, Targeted},
+    activate::{outcome::Action, pick as aim, Targeted},
     bindings::{Control, ControlInput},
     codemod_ride::{Bikes, DoorPlacement, DoorRide, RideToggle},
     phys::PhysState,
     player::Player,
     sim::SimState,
+    space,
     vehicle_hits::UNITS_PER_METRE as M,
     Location, Travel,
 };
@@ -61,10 +62,11 @@ pub(super) struct State {
     ride: Option<DoorRide>,
     dismount: bool,
     policies: BTreeMap<HandleToken, Policy>,
+    any_enabled: bool,
     colliders: BTreeMap<HandleToken, u32>,
     pub(super) rigs: BTreeMap<HandleToken, ([f32; 3], [f32; 4], f32)>,
     pending: Option<Trip>,
-    target: Option<(HandleToken, u32, f32)>,
+    target: Option<(HandleToken, aim::Pick)>,
     held: Option<(HandleToken, u32, f32)>,
     tap: bool,
     mounted: bool,
@@ -99,6 +101,7 @@ impl State {
         let p = self.entry(owner, t);
         p.enabled = enabled;
         p.reach = reach;
+        self.any_enabled = enabled || self.policies.values().any(|p| p.enabled);
     }
     pub(super) fn rider(
         &mut self,
@@ -152,7 +155,9 @@ impl State {
         if self.ride.is_some_and(|r| r.token == t) {
             self.ride = None;
         }
-        self.policies.remove(&t);
+        if self.policies.remove(&t).is_some_and(|p| p.enabled) {
+            self.any_enabled = self.policies.values().any(|p| p.enabled);
+        }
         self.rigs.remove(&t);
         self.colliders.remove(&t);
         self.worlds.remove(&t);
@@ -324,8 +329,8 @@ impl Mount {
         Quat::from_array(rot) * if self.mesh.is_some() { Vec3::X } else { Vec3::Y }
     }
 
-    fn reaches(&self, point: [f32; 3]) -> bool {
-        let (center, rot) = if self.phys.is_some() {
+    fn volume(&self) -> ([f32; 3], [f32; 4]) {
+        if self.phys.is_some() {
             (self.pos, self.rot)
         } else if self.mesh.is_some() {
             (transform_point(self.pos, self.rot, [0., 0., self.half.z]), self.rot)
@@ -334,14 +339,16 @@ impl Mount {
                 (Vec3::from_array(self.pos) + Vec3::Z * self.half.z).to_array(),
                 Quat::IDENTITY.to_array(),
             )
-        };
+        }
+    }
+    fn reaches(&self, point: [f32; 3]) -> bool {
+        let (center, rot) = self.volume();
         in_reach(center, rot, self.half, point, self.reach)
     }
     fn filter(&self, phys: &PhysState) -> fnv_phys::Filter {
         let mut f = fnv_phys::Filter::default();
         f.exclude_layers.insert(fnv_phys::layers::TRIGGER);
-        f.exclude
-            .extend(self.phys.or(self.rig_ref).map(fnv_phys::Key::Ref));
+        f.exclude.extend(self.phys.into_iter().chain(self.rig_ref).map(fnv_phys::Key::Ref));
         if let Some(c) = &phys.player {
             f.exclude.push(c.key());
         }
@@ -352,22 +359,122 @@ impl Mount {
         f
     }
 }
+struct DoorBounds {
+    id: u32,
+    entry: Option<f32>,
+    near: [f32; 3],
+}
+
+// Only exempt statics explicitly associated with this panel. Proximity
+// alone cannot distinguish a frame from a wall in front of the gate.
+fn gate_static(sim: &SimState, door: u32, hit: u32) -> bool {
+    let (Some(panel), Some(frame)) = (sim.refs.get(FormId(door)), sim.refs.get(FormId(hit))) else {
+        return false;
+    };
+    let related = |a: &fnv_sim::refs::PlacedRef, b: FormId| {
+        a.linked == Some(b)
+            || a.enable_parent.is_some_and(|p| p.reference == b)
+            || a.activate_parents.iter().any(|p| p.reference == b)
+    };
+    matches!(sim.forms.sig(frame.base), Some(sig) if sig == *b"STAT" || sig == *b"SCOL")
+        && (related(panel, frame.id) || related(frame, panel.id))
+}
+
+impl Mount {
+    fn clear_segment(&self, physics: &mut PhysState, sim: &SimState, b: &DoorBounds) -> bool {
+        // Mesh and rig roots sit on the ground. Start at the volume centre
+        // so a flat road under the mount doesn't occlude the entire gate.
+        let start = self.volume().0;
+        let delta = Vec3::from_array(b.near) - Vec3::from_array(start);
+        let mut filter = self.filter(physics);
+        filter.exclude.push(fnv_phys::Key::Ref(b.id));
+        physics.world.queries().ray_all(start, delta.to_array(), delta.length(), &filter)
+            .into_iter()
+            .all(|hit| matches!(hit.owner, fnv_phys::Owner::Ref { form_id, .. } if gate_static(sim, b.id, form_id)))
+    }
+
+    // Keep the aimed door even if a different panel is closer. Only the
+    // fallback uses heading, so the rider can still aim to either side.
+    fn pick_door(
+        &self,
+        eye: [f32; 3],
+        dir: [f32; 3],
+        hit: Option<aim::RayHit>,
+        bounds: impl Iterator<Item = DoorBounds>,
+        eligible: impl Fn(u32) -> bool,
+        mut clear: impl FnMut(&DoorBounds) -> bool,
+    ) -> Option<aim::Pick> {
+        let origin = Vec3::from_array(self.pos);
+        let forward = self.forward(self.rot).truncate().normalize_or_zero();
+        let cos_limit = 35_f32.to_radians().cos();
+        let eye = Vec3::from_array(eye);
+        let mut nearest: Option<(f32, aim::Pick)> = None;
+        let entries = bounds.filter_map(|b| {
+            let point = Vec3::from_array(b.near);
+            let delta = point - origin;
+            let flat = delta.truncate();
+            let d2 = delta.length_squared();
+            if flat.length_squared() > 0.
+                && forward.dot(flat) >= cos_limit * flat.length()
+                && self.reaches(b.near)
+                && nearest.is_none_or(|(best, p)| (d2, b.id) < (best, p.form_id))
+                && eligible(b.id)
+                && clear(&b)
+            {
+                nearest = Some((d2, aim::Pick {
+                    form_id: b.id,
+                    distance: eye.distance(point),
+                    source: aim::Source::Bounds,
+                }));
+            }
+            Some((b.id, b.entry?))
+        });
+        let range = eye.distance(origin) + self.half.length() + self.reach;
+        aim::choose(hit, entries, range, &eligible)
+            .filter(|p| self.reaches((eye + Vec3::from_array(dir) * p.distance).to_array()))
+            .or_else(|| nearest.map(|(_, p)| p))
+    }
+}
+
+#[derive(bevy::ecs::system::SystemParam)]
+pub(crate) struct DoorPickWorld<'w> {
+    bridge: Option<Res<'w, Phase2dBridge>>,
+    ride: Option<Res<'w, RideToggle>>,
+    player: Option<Res<'w, Player>>,
+    phys: Option<ResMut<'w, PhysState>>,
+    sim: Option<Res<'w, SimState>>,
+    play: Option<Res<'w, crate::PlayWorld>>,
+    script: Option<Res<'w, crate::script::ScriptState>>,
+    loc: Option<Res<'w, Location>>,
+}
+
 pub(crate) fn pick(
-    bridge: Option<Res<Phase2dBridge>>,
-    ride: Option<Res<RideToggle>>,
+    world: DoorPickWorld,
     bikes: Bikes,
-    player: Option<Res<Player>>,
-    mut phys: Option<ResMut<PhysState>>,
-    sim: Option<Res<SimState>>,
-    loc: Option<Res<Location>>,
+    visuals: crate::PickVisuals,
     control: Option<Res<crate::control::PlayerControl>>,
     input: ControlInput,
     time: Res<Time<Real>>,
     state: Res<StateResource>,
 ) {
+    let DoorPickWorld {
+        bridge,
+        ride,
+        player,
+        mut phys,
+        sim,
+        play,
+        script,
+        loc,
+    } = world;
     let Some(b) = bridge else { return };
-    let mesh = ride.as_deref().and_then(|r| bikes.door_ride(r));
     let mut st = b.lock();
+    // Skip even the bike marker queries without an enabled policy. Let the
+    // normal cleanup run once on dismount or when a policy is withdrawn.
+    if !st.doors.any_enabled && !st.doors.mounted && st.doors.pending.is_none() {
+        return;
+    }
+    let mesh = ride.as_deref().and_then(|r| bikes.door_ride(r));
     st.doors.ride = mesh;
     // Kinematic drive writes the ECS root directly, bypassing UpdateMeshInstance.
     if let Some(r) = mesh.filter(|r| st.doors.policy(r.token).0 && !st.doors.frozen(r.token)) {
@@ -410,14 +517,54 @@ pub(crate) fn pick(
         filter
             .exclude_layers
             .insert(fnv_phys::layers::INVISIBLE_WALL);
-        let range =
-            Vec3::from_array(eye).distance(Vec3::from_array(m.pos)) + m.half.length() + m.reach;
-        let h = physics.world.queries().ray(eye, dir, range, &filter)?;
-        let fnv_phys::Owner::Ref { form_id, .. } = h.owner else {
-            return None;
+        let sim = sim.as_deref()?;
+        let index = play.as_deref()?.index;
+        let rt = script.as_deref().and_then(|s| s.rt.as_ref());
+        let usable = |id: u32| {
+            let r = FormId(id);
+            !rt.is_some_and(|rt| {
+                rt.game.activation_refused(r) || rt.game.culled(r) || rt.game.player_interaction_disabled(r)
+            }) && crate::activate::describe(sim, index, id).is_some()
         };
-        link(sim.as_deref()?, form_id, here.world)?;
-        m.reaches(h.point).then_some((m.token, form_id, h.distance))
+        let linked = |id| {
+            link(sim, id, here.world).is_some()
+                && sim.base_of(id).and_then(|base| sim.forms.get(base))
+                    .is_some_and(|f| matches!(f.data, BaseData::Door(_)))
+        };
+        let radius = m.half.length() + m.reach;
+        let range = Vec3::from_array(eye).distance(Vec3::from_array(m.pos)) + radius;
+        let hit = physics.world.queries().ray(eye, dir, range, &filter);
+        let hit = hit.and_then(|h| {
+            let (first, behind) = crate::activate::activation_hits(physics, eye, dir, &filter, h);
+            aim::door_behind(Some(first), behind.filter(|b| b.form_id.is_some_and(linked)), usable)
+        });
+        // Only scan streamed, visible boxes for a player on a policy-enabled
+        // mount. A wide gate's hinge can be far outside reach of its panel.
+        let origin = space::to_bevy(m.volume().0);
+        let bounds = visuals.iter().filter_map(|(r, aabb, gt, visible)| {
+            if !visible.get() {
+                return None;
+            }
+            let t = gt.affine();
+            let (c, half) = (Vec3::from(aabb.center), Vec3::from(aabb.half_extents));
+            let (center, size) = aim::bounding_sphere(&t, c, half);
+            if center.distance_squared(origin) > (radius + size + m.half.z).powi(2)
+                || sim.refs.get(FormId(r.0))?.teleport.is_none()
+            {
+                return None;
+            }
+            Some(DoorBounds {
+                id: r.0,
+                entry: aim::ray_box(space::to_bevy(eye), space::to_bevy(dir), &t, c, half),
+                near: space::to_game(aim::nearest_box_point(origin, &t, c, half)?),
+            })
+        });
+        let picked = m.pick_door(
+            eye, dir, hit, bounds,
+            |id| linked(id) && usable(id),
+            |b| m.clear_segment(physics, sim, b),
+        )?;
+        Some((m.token, picked))
     })();
     activate_mount(
         &mut st,
@@ -437,7 +584,7 @@ fn activate_mount(
 ) {
     st.doors.dismount = false;
     st.doors.tap = false;
-    let Some((t, id, _)) = st.doors.target else {
+    let Some((t, aim::Pick { form_id: id, .. })) = st.doors.target else {
         st.doors.held = None;
         return;
     };
@@ -540,12 +687,7 @@ impl Phase2dBridge {
     }
     pub fn reserve_activate(&self) -> bool {
         let st = self.lock();
-        st.doors.pending.is_some()
-            || (st.doors.target.is_some()
-                && !st
-                    .doors
-                    .held
-                    .is_some_and(|(_, _, s)| s >= crate::activate::HOLD_ACTIVATE))
+        st.doors.pending.is_some() || st.doors.target.is_some()
     }
     pub(crate) fn door_target(
         &self,
@@ -557,14 +699,23 @@ impl Phase2dBridge {
         if !st.doors.mounted {
             return;
         }
-        *new = st.doors.target.and_then(|(_, form_id, distance)| {
+        // Preserve the native prompt (including renamed destinations) when
+        // both picks agree. A custom action must not bypass request_door.
+        if let (Some((_, p)), Some(t)) = (st.doors.target, new.as_ref()) {
+            if t.form_id == p.form_id
+                && matches!(t.action, Action::Travel { .. } | Action::Unlock | Action::Locked { .. })
+            {
+                return;
+            }
+        }
+        *new = st.doors.target.and_then(|(_, aim::Pick { form_id, distance, source })| {
             let (name, action) = crate::activate::describe(sim, play.index, form_id)?;
             Some(Targeted {
                 form_id,
                 name,
                 action,
                 distance,
-                source: crate::activate::pick::Source::Collision,
+                source,
                 crime: false,
                 empty: false,
                 through: None,
@@ -578,7 +729,7 @@ impl Phase2dBridge {
     pub(crate) fn request_door(
         &self,
         sim: &mut SimState,
-        mut script: Option<&mut crate::script::ScriptState>,
+        script: Option<&mut crate::script::ScriptState>,
         door: u32,
         here: Location,
     ) -> bool {
@@ -600,7 +751,7 @@ impl Phase2dBridge {
         };
         let trip = {
             let mut st = self.lock();
-            let Some((token, id, _)) = st.doors.target else {
+            let Some((token, aim::Pick { form_id: id, .. })) = st.doors.target else {
                 return false;
             };
             if door != id || st.doors.pending.is_some() || st.coop_guest_mode {
@@ -631,7 +782,7 @@ impl Phase2dBridge {
             st.doors.pending = Some(trip.clone());
             trip
         };
-        if !notify(script.as_deref_mut(), sim, &trip, "request") {
+        if !notify(script, sim, &trip, "request") {
             self.lock().doors.pending = None;
             return false;
         }
@@ -1015,8 +1166,7 @@ impl Phase2dBridge {
     }
     pub(crate) fn follow_declared(
         &self,
-        mod_id: &str,
-        id: &str,
+        (mod_id, id): (&str, &str),
         door: u32,
         world: u32,
         pos: [f32; 3],
@@ -1078,7 +1228,8 @@ impl Phase2dBridge {
         if !unlocked {
             return true;
         }
-        if let Some((t, id, _)) = st.doors.target.filter(|(_, id, _)| *id == door) {
+        if let Some((t, p)) = st.doors.target.filter(|(_, p)| p.form_id == door) {
+            let id = p.form_id;
             if st.vehicles.contains_key(&t) {
                 st.doors.intent = Some((t, id));
             } else {
@@ -1134,8 +1285,10 @@ pub(crate) fn remote_doors(
     mut script: Option<ResMut<crate::script::ScriptState>>,
     play: Option<Res<crate::PlayWorld>>,
     data: Option<Res<nvf_assets::GameData>>,
-    mut loading: Option<ResMut<crate::loading::Loading>>,
-    mut requests: Option<ResMut<Messages<crate::loading::TravelRequest>>>,
+    (mut loading, mut requests): (
+        Option<ResMut<crate::loading::Loading>>,
+        Option<ResMut<Messages<crate::loading::TravelRequest>>>,
+    ),
 ) {
     let (Some(b), Some(phys), Some(sim), Some(play), Some(screen), Some(messages)) = (
         bridge.as_deref(),
@@ -1307,7 +1460,7 @@ pub(crate) fn remote_doors(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn mesh_ride(token: HandleToken) -> DoorRide {
@@ -1322,6 +1475,133 @@ mod tests {
             passenger: Some((99, [-20., 0., 42.])),
             driver: true,
         }
+    }
+
+    fn pick_mount(enabled: bool) -> Option<Mount> {
+        let bridge = Phase2dBridge::new();
+        let token = HandleToken::new(7).unwrap();
+        let mut st = bridge.lock();
+        st.doors.ride = Some(mesh_ride(token));
+        st.doors.configure(super::super::tests::owner("test"), token, enabled, 1.);
+        st.mount_for(token, PLAYER_REF)
+    }
+
+    fn panel(id: u32, x: f32, y: f32) -> DoorBounds {
+        DoorBounds { id, entry: None, near: [x, y, 30.] }
+    }
+
+    const EYE: [f32; 3] = [0., 0., 60.];
+    const LOOK: [f32; 3] = [0., 1., 0.];
+
+    pub(crate) fn mounted_target(id: u32) -> Phase2dBridge {
+        let bridge = Phase2dBridge::new();
+        let token = HandleToken::new(7).unwrap();
+        let mut st = bridge.lock();
+        st.doors.ride = Some(mesh_ride(token));
+        st.doors.configure(super::super::tests::owner("test"), token, true, 4.);
+        st.doors.mounted = true;
+        st.doors.target = Some((token, aim::Pick {
+            form_id: id,
+            distance: 100.,
+            source: aim::Source::Bounds,
+        }));
+        st.doors.tap = true;
+        drop(st);
+        bridge
+    }
+
+    #[test]
+    fn fallback_sees_through_linked_frame_but_not_a_wall_behind_it() {
+        use crate::activate::tests::{placed, scene};
+        use fnv_sim::{FormStore, RefTable, SimConfig, World};
+
+        let mut forms = FormStore::default();
+        forms.sigs.insert(FormId(20), *b"STAT");
+        let mut refs = RefTable::default();
+        let mut door = placed(1, 10, 100);
+        door.linked = Some(FormId(2));
+        refs.refs.insert(door.id, door);
+        for id in [2, 3] {
+            refs.refs.insert(FormId(id), placed(id, 20, 100));
+        }
+        let forms = Box::leak(Box::new(forms));
+        let refs = Box::leak(Box::new(refs));
+        let sim = SimState { forms, refs, world: World::new(forms, refs, SimConfig::default()) };
+        let mut m = pick_mount(true).unwrap();
+        m.rot = Quat::IDENTITY.to_array();
+        m.pos = [0., 0., 70.];
+        let pick = |boxes: &[(u32, f32)]| {
+            let mut app = scene(boxes);
+            let mut phys = app.world_mut().resource_mut::<PhysState>();
+            let door = DoorBounds { id: 1, entry: None, near: [100., 0., 100.] };
+            m.pick_door([0., 0., 100.], LOOK, None, [door].into_iter(), |_| true,
+                |b| m.clear_segment(&mut phys, &sim, b))
+        };
+        assert!(pick(&[(77, 20.), (2, 45.), (1, 95.)]).is_some());
+        assert!(pick(&[(2, 45.), (3, 70.), (1, 95.)]).is_none());
+    }
+
+    #[test]
+    fn gate_frame_between_panels_still_targets_the_gate() {
+        let m = pick_mount(true).unwrap();
+        let frame = aim::RayHit { form_id: Some(1), distance: 90. };
+        let gate = panel(0x00116425, 14., 100.);
+        let picked = m.pick_door(EYE, LOOK, Some(frame), [gate].into_iter(), |id| id == 0x00116425, |_| true);
+        assert_eq!(picked.unwrap().form_id, 0x00116425);
+    }
+
+    #[test]
+    fn nearest_in_cone_wins_unless_a_door_is_aimed_at() {
+        let m = pick_mount(true).unwrap();
+        let panels = || [panel(1, 0., 120.), panel(2, 20., 80.), panel(3, 40., 40.)].into_iter();
+        let picked = m.pick_door(EYE, LOOK, None, panels(), |_| true, |_| true);
+        assert_eq!(picked.unwrap().form_id, 2);
+        let frame = aim::RayHit { form_id: Some(4), distance: 110. };
+        let door = aim::RayHit { form_id: Some(1), distance: 120. };
+        let hit = aim::door_behind(Some(frame), Some(door), |id| id != 4);
+        let picked = m.pick_door(EYE, LOOK, hit, panels(), |id| id != 4, |_| true);
+        assert_eq!(picked.unwrap().form_id, 1);
+    }
+
+    #[test]
+    fn fallback_ignores_doors_behind_or_beyond_mount_reach() {
+        let m = pick_mount(true).unwrap();
+        let panels = [panel(1, 0., -80.), panel(2, 0., 131.)];
+        assert!(m.pick_door(EYE, LOOK, None, panels.into_iter(), |_| true, |_| true).is_none());
+    }
+
+    #[test]
+    fn an_interior_link_cannot_win_by_ray_or_proximity() {
+        use crate::activate::tests::placed;
+        use fnv_sim::{refs::Teleport, FormStore, RefTable, SimConfig, World};
+
+        let mut refs = RefTable::default();
+        refs.cell_world.insert(FormId(10), FormId(100));
+        let mut source = placed(1, 20, 10);
+        source.teleport = Some(Teleport {
+            door: FormId(2),
+            pos: [0.; 3],
+            rot: [0.; 3],
+            no_alarm: false,
+        });
+        refs.refs.insert(source.id, source);
+        refs.refs.insert(FormId(2), placed(2, 20, 11));
+        let forms: &'static FormStore = Box::leak(Box::default());
+        let refs = Box::leak(Box::new(refs));
+        let sim = SimState { forms, refs, world: World::new(forms, refs, SimConfig::default()) };
+        let m = pick_mount(true).unwrap();
+        let mut door = panel(1, 0., 80.);
+        door.entry = Some(80.);
+        let picked = m.pick_door(EYE, LOOK, None, [door].into_iter(), |id| link(&sim, id, 100).is_some(), |_| true);
+        assert!(picked.is_none());
+    }
+
+    #[test]
+    fn disabled_policy_cannot_pick_a_nearby_gate() {
+        let picked = pick_mount(false).and_then(|m| {
+            m.pick_door(EYE, LOOK, None, [panel(1, 0., 80.)].into_iter(), |_| true, |_| true)
+        });
+        assert!(picked.is_none());
     }
 
     #[test]
@@ -1351,16 +1631,8 @@ mod tests {
 
     #[test]
     fn mesh_door_reserves_activate_for_tap_and_dismounts_once_on_hold() {
-        let bridge = Phase2dBridge::new();
+        let bridge = mounted_target(42);
         let token = HandleToken::new(7).unwrap();
-        let owner = super::super::tests::owner("test");
-        {
-            let mut st = bridge.lock();
-            st.doors.ride = Some(mesh_ride(token));
-            st.doors.configure(owner, token, true, 4.);
-            st.doors.mounted = true;
-            st.doors.target = Some((token, 42, 100.));
-        }
         let input = |pressed, down, dt| {
             let mut st = bridge.lock();
             let mount = st.mount_for(token, PLAYER_REF);
@@ -1374,7 +1646,7 @@ mod tests {
         assert!(!bridge.ride_dismount());
         input(true, true, 0.01);
         input(false, true, crate::activate::HOLD_ACTIVATE);
-        assert!(!bridge.reserve_activate());
+        assert!(bridge.reserve_activate());
         assert!(bridge.ride_dismount());
         input(false, true, 0.01);
         assert!(!bridge.ride_dismount());
@@ -1445,9 +1717,9 @@ mod tests {
             seat: [-20., 0., 42.],
             ..mesh_ride(token)
         });
-        bridge.follow_declared("test", "other", 42, 2, pos, rot, *feet);
+        bridge.follow_declared(("test", "other"), 42, 2, pos, rot, *feet);
         assert!(bridge.lock().doors.follow.is_none());
-        bridge.follow_declared("test", id, 42, 2, pos, rot, *feet);
+        bridge.follow_declared(("test", id), 42, 2, pos, rot, *feet);
         let st = bridge.lock();
         let follow = st.doors.follow.unwrap();
         assert_eq!(follow.feet, *feet);
