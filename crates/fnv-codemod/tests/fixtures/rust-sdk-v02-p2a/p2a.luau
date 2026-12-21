@@ -183,7 +183,8 @@ function on_call(id, args, _ctx)
         weather.set_layer(storm_spec("transient-trap"), { fog_density = 0.9 })
         vfx.spawn_dynamic_light(sample_light(1000.0))
         audio.play_sound_2d("assets/audio/rad_thunder.wav", 1.0, 1.0)
-        while true do end
+        -- Swallowing the budget stop runs past the reserve: a real fuel trap.
+        while true do pcall(function() while true do end end) end
     elseif id == perm_id then
         local which = args[1]
         if which == "weather" then
