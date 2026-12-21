@@ -1379,6 +1379,8 @@ world code-mod-v02 {
     export call-function: func(id: u32, args: list<value>, ctx: call-ctx) -> result<value, string>;
     export on-vehicle-actor-hit: func(hit: vehicle-actor-hit-info);
     export on-event-v02: func(e: event-v02);
+    use objects.{door-event};
+    export on-door-travel: func(e: door-event) -> bool;
     export on-vehicle-hit: func(hit: vehicle-hit-info);
     export on-pre-damage: func(e: pre-damage-event) -> damage-decision;
     export on-dialogue-choice: func(e: dialogue-choice-event) -> dialogue-response;
@@ -1436,4 +1438,13 @@ interface objects {
     get-data: func(persist-id: string) -> result<option<string>, error>;
     set-data: func(persist-id: string, data: string) -> result<_, error>;
     take-events: func() -> result<list<object-streamed>, error>;
+    record door-event {
+        mount: owned-handle, persist-id: option<string>, door: u32,
+        from-cell: u32, to-cell: u32, to-worldspace: u32, phase: string,
+        pos: vec3, rot: quat, seat-pos: vec3,
+    }
+    record door-policy { enabled: bool, reach: f32 }
+    set-door-travel: func(mount: owned-handle, policy: door-policy) -> result<_, error>;
+    get-door-travel: func(mount: owned-handle) -> result<door-policy, error>;
+    set-rider: func(mount: owned-handle, actor: u32, seat-offset: option<vec3>) -> result<_, error>;
 }

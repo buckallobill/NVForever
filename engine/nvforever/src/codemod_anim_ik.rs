@@ -810,6 +810,7 @@ fn resolve_actor_entity(
 
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn drain_anim_ik_ops(
+    mounts: Option<Res<nvf_play::codemod_p2d::Phase2dBridge>>,
     mut commands: Commands,
     bridge: Option<Res<Phase3eBridge>>,
     p2a: Option<Res<Phase2aBridge>>,
@@ -889,6 +890,7 @@ fn drain_anim_ik_ops(
                         let ref_id = RIG_VATS_REF_BASE.wrapping_add(runtime.next_rig_ref_seq);
                         runtime.next_rig_ref_seq = runtime.next_rig_ref_seq.wrapping_add(1);
                         live.vats_ref_id = Some(ref_id);
+                        if let Some(m)=mounts.as_deref() { m.bind_mount_collider(token,ref_id); }
                         if let Some(prev) = runtime.rigs.insert((owner, token), live) {
                             commands.entity(prev.root).try_despawn();
                             if let (Some(old_id), Some(phys)) = (prev.vats_ref_id, phys.as_deref_mut()) {

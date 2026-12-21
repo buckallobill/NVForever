@@ -1290,10 +1290,24 @@ fn handle_host_coop_messages(
                     }
                 }
             }
-            SeatWireMsg::VehiclePose { .. } => {}
+            SeatWireMsg::DoorIntent {vehicle_id,door} => {
+                if let Some(v)=vehicles.iter().find(|v|v.vehicle_id==vehicle_id) {
+                    if let (LiveVehicleRef::Car(tok),Some(bridge))=(v.kind,world_p.bridge2d.as_deref()) {
+                        if v.seats.iter().enumerate().any(|(i,s)|s.role==SeatRole::Driver && state.seats.get(&(vehicle_id,i))==Some(&VehicleOccupant::Player(from_peer))) {
+                            bridge.queue_driver_door(tok,guest_actor,from_peer,door);
+                        }
+                    }
+                }
+            }
+            SeatWireMsg::VehiclePose { .. } | SeatWireMsg::DoorPlaced {..} => {}
         }
     }
 
+    if let Some((token,world,pos,rot))=world_p.bridge2d.as_deref().and_then(Phase2dBridge::take_door_placement) {
+        if let (Some(v),Some(tables))=(vehicles.iter().find(|v|matches!(v.kind,LiveVehicleRef::Car(t) if t==token)),world_p.tables.as_deref_mut()) {
+            tables.send(game::EVERYONE,game::VEHICLE_SEATS,SeatWireMsg::DoorPlaced{vehicle_id:v.vehicle_id,world,pos,rot}.encode());
+        }
+    }
     // Periodically broadcast host-authoritative vehicle poses for occupied or moving vehicles.
     state.pose_sync_accum += dt;
     if state.pose_sync_accum >= POSE_SYNC_INTERVAL {
@@ -1340,7 +1354,19 @@ fn handle_guest_coop_sync(
         .unwrap_or_default();
     state.replica_clock += f64::from(dt);
     let now = state.replica_clock;
-    for (_from, _table, blob) in actions {
+    for (from, _table, blob) in actions {
+        if from != 0 {
+            continue;
+        }
+        if let Some(SeatWireMsg::DoorPlaced{vehicle_id,world,pos,rot})=SeatWireMsg::decode(&blob) {
+            if let Some(v)=vehicles.iter().find(|v|v.vehicle_id==vehicle_id) {
+                if let (LiveVehicleRef::Car(tok),Some(bridge))=(v.kind,world_p.bridge2d.as_deref()) {
+                    state.replicas.remove(&vehicle_id);
+                    bridge.follow_vehicle_door(tok,world,pos,rot);
+                }
+            }
+            continue;
+        }
         let Some(SeatWireMsg::VehiclePose {
             vehicle_id,
             pos,
@@ -1405,6 +1431,11 @@ fn handle_guest_coop_sync(
         }
     }
 
+    if let Some((token,door))=world_p.bridge2d.as_deref().and_then(Phase2dBridge::take_door_intent) {
+        if let (Some(v),Some(tables))=(vehicles.iter().find(|v|matches!(v.kind,LiveVehicleRef::Car(t) if t==token)),world_p.tables.as_deref_mut()) {
+            tables.send(0,game::VEHICLE_SEATS,SeatWireMsg::DoorIntent{vehicle_id:v.vehicle_id,door}.encode());
+        }
+    }
     // 2. Forward guest local Enter / Leave requests (cars via Phase2dBridge, bikes via RideToggle).
     let player_feet = world_p
         .player

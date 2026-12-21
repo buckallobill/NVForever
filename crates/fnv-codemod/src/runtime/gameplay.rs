@@ -388,6 +388,7 @@ impl refs::Host for Data {
         target: u32,
         offset: types::Vec3,
     ) -> HostResult<GuestResult<()>> {
+        if self.scope.state().phase2d().is_some_and(|h|h.rider_frozen(r)) {return Ok(Ok(()))}
         Ok(self
             .game("game.write", move |g| {
                 verb(
@@ -406,6 +407,7 @@ impl refs::Host for Data {
             .await)
     }
     async fn set_position(&mut self, r: u32, p: types::Vec3) -> HostResult<GuestResult<()>> {
+        if self.scope.state().phase2d().is_some_and(|h|h.rider_frozen(r)) {return Ok(Ok(()))}
         Ok(self
             .game("game.write", move |g| {
                 if ![p.x, p.y, p.z].into_iter().all(f32::is_finite) {

@@ -69,6 +69,8 @@ const VIEW_OPEN_WAIT: f32 = 3.0;
 pub enum Msg {
     ObjectOwner { mod_id: String, id: String, owner: VehicleOwner },
     RefOwner { reference: u32, owner: u32, peer: Option<u8> },
+    RigDoorIntent { door:u32 },
+    RiderArrival { mod_id:String, id:String, door:u32, world:u32, pos:[f32;3], rot:[f32;4], feet:[f32;3] },
     ObjectData { mod_id: String, id: String, data: Option<String> },
     /// Host-only presentation. Health travels exclusively through combat.
     ActorMotion { actor: u32, point: [f32; 3], dv: [f32; 3], fallen: bool },
@@ -114,6 +116,7 @@ const TAG_TAKE: u8 = 12;
 const TAG_PUT: u8 = 13;
 const TAG_ACK: u8 = 14;
 const TAG_REPAIR: u8 = 15;
+const TAG_RIG_DOOR_INTENT: u8 = 20;
 
 fn w_u64(w: &mut W, v: u64) {
     w.u32(v as u32).u32((v >> 32) as u32);
@@ -174,12 +177,17 @@ fn owner_of(kind: u8, id: u32) -> Option<VehicleOwner> {
 impl Msg {
     /// Whether only the host sends it.
     pub fn from_host(&self) -> bool {
-        matches!(self, Msg::ObjectOwner { .. } | Msg::RefOwner { .. } | Msg::ObjectData { .. } | Msg::ActorMotion { .. } | Msg::Vehicle(_) | Msg::Gone { .. } | Msg::Dents { .. } | Msg::Trunk { .. } | Msg::Granted { .. })
+        matches!(self, Msg::ObjectOwner { .. } | Msg::RefOwner { .. } | Msg::RiderArrival { .. } | Msg::ObjectData { .. } | Msg::ActorMotion { .. } | Msg::Vehicle(_) | Msg::Gone { .. } | Msg::Dents { .. } | Msg::Trunk { .. } | Msg::Granted { .. })
     }
 
     pub fn encode(&self) -> Vec<u8> {
         let mut w = W::default();
         match self {
+            Msg::RigDoorIntent {door} => {w.u8(TAG_RIG_DOOR_INTENT).u32(*door);}
+            Msg::RiderArrival{mod_id,id,door,world,pos,rot,feet}=>{
+                w.u8(9).str(mod_id).str(id).u32(*door).u32(*world);
+                for &v in pos.iter().chain(rot).chain(feet){w.f32(v);}
+            }
             Msg::ActorMotion { actor, point, dv, fallen } => {
                 w.u8(TAG_MOTION).u32(*actor).u8(u8::from(*fallen));
                 for &c in point.iter().chain(dv) {
@@ -296,6 +304,18 @@ impl Msg {
                     return None;
                 }
                 Msg::RefOwner { reference, owner, peer }
+            }
+            TAG_RIG_DOOR_INTENT => Msg::RigDoorIntent{door:r.u32().filter(|&d|d!=0)?},
+            9=>{
+                let mod_id=r_key(&mut r)?;
+                let id=r.str().filter(|s|s.len()<=64)?;
+                let door=r.u32().filter(|&d|d!=0)?;
+                let world=r.u32().filter(|&w|w!=0)?;
+                let pos=[r.f32()?,r.f32()?,r.f32()?];
+                let rot=[r.f32()?,r.f32()?,r.f32()?,r.f32()?];
+                let feet=[r.f32()?,r.f32()?,r.f32()?];
+                if !valid_pos(pos)||!valid_pos(feet)||!valid_quat(rot){return None}
+                Msg::RiderArrival{mod_id,id,door,world,pos,rot,feet}
             }
             TAG_DATA => {
                 let mod_id = r_key(&mut r)?;
@@ -947,6 +967,11 @@ fn host_tick(
     dt: f32,
 ) {
     let me = tables.me.unwrap_or(0);
+    for (actor,msg) in bridge.take_declared_arrivals() {
+        if let Some((&peer,_))=tables.actors.iter().find(|(_,id)|**id==actor){
+            send_to(tables,peer,&msg);
+        }
+    }
     let guests: BTreeSet<u8> = tables.names.keys().copied().filter(|&id| id != me && id != 0).collect();
     let mut touched = false;
     {
@@ -968,6 +993,9 @@ fn host_tick(
             }
             let Some(msg) = Msg::decode(&blob) else { continue };
             match msg {
+                Msg::RigDoorIntent{door}=>{
+                    if let Some(&actor)=tables.actors.get(&from){bridge.queue_rig_door(actor,from,door);}
+                }
                 Msg::Open { net } => {
                     if share.trunks.open(&mut store, from, net) {
                         // Its first contents go with the next send to every viewer.
@@ -999,7 +1027,7 @@ fn host_tick(
                     }
                 }
                 // The host's own kinds; the guard drops them from a guest.
-                Msg::ObjectOwner { .. } | Msg::RefOwner { .. } | Msg::ObjectData { .. } | Msg::ActorMotion { .. } | Msg::Vehicle(_) | Msg::Gone { .. } | Msg::Dents { .. } | Msg::Trunk { .. } | Msg::Granted { .. } => {}
+                Msg::ObjectOwner { .. } | Msg::RefOwner { .. } | Msg::RiderArrival { .. } | Msg::ObjectData { .. } | Msg::ActorMotion { .. } | Msg::Vehicle(_) | Msg::Gone { .. } | Msg::Dents { .. } | Msg::Trunk { .. } | Msg::Granted { .. } => {}
             }
         }
         // Every viewer sees each trunk as it is now (the host's own moves included).
@@ -1211,6 +1239,7 @@ fn guest_tick(
     // 1. The player's moves in the view, before the host's word puts the view back.
     reconcile_view(share, tables, sim, menu.as_deref_mut());
 
+    if let Some(door)=bridge.take_rig_intent(){send_to(tables,0,&Msg::RigDoorIntent{door});}
     // 2. The host's word.
     for (from, _table, blob) in tables.take_actions(game::VEHICLES) {
         if from != 0 {
@@ -1232,6 +1261,8 @@ fn guest_tick(
                     }
                 }
             }
+            Msg::RigDoorIntent{..}=>{}
+            Msg::RiderArrival{mod_id,id,door,world,pos,rot,feet}=>bridge.follow_declared(&mod_id,&id,door,world,pos,rot,feet),
             Msg::ObjectData { mod_id, id, data } => bridge.receive_object_data(mod_id, id, data),
             Msg::ActorMotion { .. } => share.motions.push(msg),
             Msg::Vehicle(rec) => {
@@ -1437,6 +1468,7 @@ mod tests {
         let msgs = vec![
             Msg::ObjectOwner { mod_id: "sample".into(), id: "one".into(), owner: VehicleOwner::Faction(7) },
             Msg::RefOwner { reference: 42, owner: FormId::PLAYER_BASE.0, peer: Some(2) },
+            Msg::RigDoorIntent { door: 4 },
             Msg::Vehicle(CoopVehicle { power_limit: 1.0, ..vehicle.clone() }),
             Msg::Vehicle(vehicle.clone()),
             Msg::Vehicle(CoopVehicle {

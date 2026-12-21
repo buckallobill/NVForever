@@ -187,6 +187,16 @@ pub fn install_phase2b_nav_provider(
     }
 }
 
+pub fn project_mount_door(
+    mounts: Option<Res<nvf_play::codemod_p2d::Phase2dBridge>>,
+    nav: Option<Res<NavState>>,
+    sim: Option<Res<nvf_play::sim::SimState>>,
+) {
+    if let (Some(m),Some(n),Some(s))=(mounts,nav,sim) {
+        m.project_door(&s,|world,p,radius| n.graph.nearest(Space::World(world),p,radius).map(|(_,point)|point));
+    }
+}
+
 /// Publish an `Arc` handle to `NavState::graph` into `Phase2bNavSlot` right before
 /// `PlaySet::Scripts` (O(1) refcount bump; `nav.graph` stays live and non-empty).
 pub fn publish_phase2b_nav_graph(

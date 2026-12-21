@@ -251,6 +251,7 @@ impl GuestCall<'_> {
             Self::Tick => "tick",
             Self::Config(_) => "on-config-changed",
             Self::Event(_) => "on-event",
+            Self::EventV02(super::v02::EventCallback::Door(..)) => "on-door-travel",
             Self::EventV02(super::v02::EventCallback::VehicleHit(_)) => "on-vehicle-hit",
             Self::EventV02(super::v02::EventCallback::VehicleActorHit(_)) => "on-vehicle-actor-hit",
             Self::EventV02(_) => "on-event-v02",
@@ -296,6 +297,12 @@ impl GuestCall<'_> {
             Self::Event(event) => {
                 if let Some(f) = tier.on_event {
                     f.call_async(&mut tier.store, (event,)).await?;
+                }
+            }
+            Self::EventV02(super::v02::EventCallback::Door(event, allowed)) => {
+                if let Some(f) = tier.on_door_travel {
+                    let (allow,) = f.call_async(&mut tier.store, (event,)).await?;
+                    allowed.store(allow, std::sync::atomic::Ordering::Relaxed);
                 }
             }
             Self::EventV02(super::v02::EventCallback::VehicleHit(hit)) => {

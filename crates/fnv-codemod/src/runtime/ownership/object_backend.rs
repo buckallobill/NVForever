@@ -6,6 +6,40 @@ pub(in crate::runtime) struct StreamBackend(
 );
 
 impl ObjectBackend for StreamBackend {
+    fn move_rig(
+        &self,
+        owner: &OwnerScope,
+        token: HandleToken,
+        pos: [f32; 3],
+        rot: [f32; 4],
+        scale: f32,
+    ) -> bool {
+        let Some(scope) = self.0.upgrade() else {
+            return false;
+        };
+        let Ok(state) = scope.try_lock() else {
+            return false;
+        };
+        if state.handles.get(owner, token, HandleKind::SkinnedRig).is_err() {
+            return false;
+        }
+        if let Some(scene) = state.phase3b() {
+            scene.direct_transform(owner, token);
+        }
+        let Some(host) = &state.phase3e else {
+            return false;
+        };
+        host.apply_actions(&[Phase3eAction::Command {
+            owner: owner.clone(),
+            command: Phase3eCommand::SetRigTransform {
+                token,
+                pos,
+                rot,
+                scale,
+            },
+        }]);
+        true
+    }
     fn stream(
         &self,
         owner: &OwnerScope,

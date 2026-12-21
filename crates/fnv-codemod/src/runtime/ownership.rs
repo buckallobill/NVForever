@@ -1486,7 +1486,15 @@ impl ScopeState {
                     }
                     ScopeAction::Phase3e { owner, command } => {
                         if let (Some(host), Phase3eCommand::SetRigTransform { token, pos, rot, scale }) = (&self.phase2d, &command) {
+                            if host.frozen(*token) { continue; }
                             host.capture_rig(*token, *pos, *rot, *scale);
+                        }
+                        if let Some(host) = &self.phase2d {
+                            match &command {
+                                Phase3eCommand::SpawnSkinnedRig {token,spec} => host.capture_rig(*token,spec.pos,spec.rot,spec.scale),
+                                Phase3eCommand::DestroySkinnedRig {token} => host.forget_rig(*token),
+                                _ => {}
+                            }
                         }
                         if let Some(phase3e) = &self.phase3e {
                             phase3e.apply_actions(&[Phase3eAction::Command { owner, command }]);
@@ -1838,6 +1846,15 @@ impl ScopeState {
                 }
             }
         }
+    }
+
+    pub(super) fn pending_door_policy(&self, owner: &OwnerScope, token: HandleToken) -> Option<(bool, f32)> {
+        self.open.get(owner)?.actions.iter().rev().find_map(|action| match action {
+            ScopeAction::Phase2d {
+                command: Phase2dCommand::DoorPolicy { token: t, enabled, reach }, ..
+            } if *t == token => Some((*enabled, *reach)),
+            _ => None,
+        })
     }
 
     pub(super) fn pending_object(&self, owner: &OwnerScope, id: &str) -> bool {

@@ -18,6 +18,8 @@ const MAX_SPEED_KMH: f32 = 500.0;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Msg {
+    DoorIntent {vehicle_id:u32,door:u32},
+    DoorPlaced {vehicle_id:u32,world:u32,pos:[f32;3],rot:[f32;4]},
     /// Guest -> Host: request to enter the nearest free seat of `vehicle_id` from `pos`.
     Enter { vehicle_id: u32, pos: [f32; 3] },
     /// Guest -> Host: request to exit `vehicle_id`.
@@ -55,6 +57,11 @@ impl Msg {
     pub fn encode(&self) -> Vec<u8> {
         let mut w = W::default();
         match *self {
+            Msg::DoorIntent{vehicle_id,door}=>{w.u8(5).u32(vehicle_id).u32(door);}
+            Msg::DoorPlaced{vehicle_id,world,pos,rot}=>{
+                w.u8(6).u32(vehicle_id).u32(world);
+                for x in pos.into_iter().chain(rot){w.f32(x);}
+            }
             Msg::Enter { vehicle_id, pos } => {
                 w.u8(1).u32(vehicle_id).f32(pos[0]).f32(pos[1]).f32(pos[2]);
             }
@@ -100,6 +107,17 @@ impl Msg {
         let mut r = R(blob);
         let tag = r.u8()?;
         let msg = match tag {
+            5=>{
+                let vehicle_id=r.u32()?;let door=r.u32()?;
+                if vehicle_id==0||door==0{return None}
+                Msg::DoorIntent{vehicle_id,door}
+            }
+            6=>{
+                let vehicle_id=r.u32()?;let world=r.u32()?;
+                let pos=[r.f32()?,r.f32()?,r.f32()?];let rot=[r.f32()?,r.f32()?,r.f32()?,r.f32()?];
+                if vehicle_id==0||world==0||!valid_pos(pos)||!valid_quat(rot){return None}
+                Msg::DoorPlaced{vehicle_id,world,pos,rot}
+            }
             1 => {
                 let vehicle_id = r.u32()?;
                 let pos = [r.f32()?, r.f32()?, r.f32()?];

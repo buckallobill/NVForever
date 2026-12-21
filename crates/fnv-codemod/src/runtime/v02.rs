@@ -1296,6 +1296,7 @@ fn from_wit_event_kind_v02(kind: events_v02::EventKindV02) -> phase2b::EventKind
 // Keep the original event variant unchanged for already compiled components.
 #[derive(Clone)]
 pub(super) enum EventCallback {
+    Door(objects::DoorEvent, std::sync::Arc<std::sync::atomic::AtomicBool>),
     Standard(events_v02::EventV02),
     VehicleHit(events_v02::VehicleHitInfo),
     VehicleActorHit(events_v02::VehicleActorHitInfo),
@@ -1580,6 +1581,7 @@ impl physics_movement::Host for Data {
     fn set_velocity(&mut self, r: u32, vel: types::Vec3) -> Result<(), types::Error> {
         self.v02_stage("physics-movement", "physics.write", true)?;
         phase2b::validate_ref_id(r, "target").map_err(invalid_arg)?;
+        if self.scope.state().phase2d().is_some_and(|h| h.rider_frozen(r)) { return Ok(()); }
         let velocity = from_wit_vec3(vel);
         phase2b::validate_velocity(velocity, "vel").map_err(invalid_arg)?;
         let owner = self.scope.owner.clone();
@@ -1597,6 +1599,7 @@ impl physics_movement::Host for Data {
     fn add_impulse(&mut self, r: u32, impulse: types::Vec3) -> Result<(), types::Error> {
         self.v02_stage("physics-movement", "physics.write", true)?;
         phase2b::validate_ref_id(r, "target").map_err(invalid_arg)?;
+        if self.scope.state().phase2d().is_some_and(|h| h.rider_frozen(r)) { return Ok(()); }
         let impulse = from_wit_vec3(impulse);
         phase2b::validate_velocity(impulse, "impulse").map_err(invalid_arg)?;
         let owner = self.scope.owner.clone();
@@ -4254,7 +4257,7 @@ fn from_wit_quat(q: vehicles::Quat) -> [f32; 4] {
     [q.x, q.y, q.z, q.w]
 }
 
-fn to_wit_quat(q: [f32; 4]) -> vehicles::Quat {
+pub(super) fn to_wit_quat(q: [f32; 4]) -> vehicles::Quat {
     vehicles::Quat {
         x: q[0],
         y: q[1],

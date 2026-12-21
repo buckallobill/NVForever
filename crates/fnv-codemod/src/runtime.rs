@@ -1809,6 +1809,8 @@ impl Host {
             .get_func(&mut store, "on-event")
             .map(|f| f.typed(&store))
             .transpose()?;
+        let on_door_travel = instance.get_func(&mut store, "on-door-travel")
+            .map(|f| f.typed(&store)).transpose()?;
         let on_vehicle_hit = instance
             .get_func(&mut store, "on-vehicle-hit")
             .map(|f| f.typed(&store))
@@ -1938,6 +1940,7 @@ impl Host {
             on_event,
             on_vehicle_actor_hit,
             on_event_v02,
+            on_door_travel,
             on_vehicle_hit,
             on_event_v03,
             on_event_v031,
@@ -2385,8 +2388,21 @@ impl Host {
         self.run_stage(game, || GuestCall::GameLoaded);
     }
 
-    /// Deliver the gameplay tick after the VM has finished its frame.
-    /// Deliver one Phase 2B (`events-v02`) event to subscribed API 0.2 mods.
+    /// Optional, generation-scoped callback. Only an explicit negative reply vetoes travel.
+    pub fn dispatch_door(&mut self, game: &mut Game<'_>, owner: &crate::modifiers::OwnerScope, e: &crate::phase2d::DoorEvent) -> bool {
+        let Some(index) = self.mods.iter().position(|m| m.gameplay.as_ref().is_some_and(|t| t.on_door_travel.is_some() && &t.store.data().scope.owner == owner)) else { return true };
+        let allowed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        use crate::owned_handles::HandleKind;
+        let event = v02::objects::DoorEvent {
+            mount: v02::modifier_types::OwnedHandle { token:e.token.get(), kind: if e.rig {HandleKind::SkinnedRig} else {HandleKind::Vehicle}.into() },
+            persist_id:e.persist_id.clone(), door:e.door, from_cell:e.from_cell, to_cell:e.to_cell, to_worldspace:e.to_worldspace,
+            phase:e.phase.into(), pos:v02::to_wit_vec3(e.pos), rot:v02::to_wit_quat(e.rot), seat_pos:v02::to_wit_vec3(e.seat_pos),
+        };
+        let _ = self.run_gameplay(index,Some(game),GuestCall::EventV02(v02::EventCallback::Door(event,allowed.clone())));
+        allowed.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Deliver one Phase 2B event to subscribed API 0.2 mods.
     pub fn dispatch_event_v02(
         &mut self,
         game: Option<&mut Game<'_>>,
@@ -2416,6 +2432,7 @@ impl Host {
                 continue;
             };
             if match &wit_event {
+                v02::EventCallback::Door(..) => tier.on_door_travel.is_none(),
                 v02::EventCallback::Standard(_) => tier.on_event_v02.is_none(),
                 v02::EventCallback::VehicleHit(_) => tier.on_vehicle_hit.is_none(),
                 v02::EventCallback::VehicleActorHit(_) => tier.on_vehicle_actor_hit.is_none(),
@@ -3582,6 +3599,7 @@ struct Tier {
     bindings: CodeModHost,
     on_visual_tick: Option<TypedFunc<(f32,), ()>>,
     on_event: Option<TypedFunc<(nvforever::api::events::Event,), ()>>,
+    on_door_travel: Option<TypedFunc<(v02::objects::DoorEvent,), (bool,)>>,
     on_vehicle_hit: Option<TypedFunc<(v02::events_v02::VehicleHitInfo,), ()>>,
     on_vehicle_actor_hit: Option<TypedFunc<(v02::events_v02::VehicleActorHitInfo,), ()>>,
     on_event_v02: Option<TypedFunc<(v02::events_v02::EventV02,), ()>>,

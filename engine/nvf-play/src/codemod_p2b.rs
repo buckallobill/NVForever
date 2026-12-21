@@ -474,6 +474,7 @@ pub(crate) fn movement_axes(control_input: &ControlInput) -> (f32, f32) {
 /// System running in `PlaySet::Input` after `mouse_look`: snapshots dynamic mod actions and axes once per frame.
 #[allow(clippy::too_many_arguments)]
 fn snapshot_dynamic_input(
+    mounts: Option<Res<crate::codemod_p2d::Phase2dBridge>>,
     mut registry: ResMut<DynamicInputRegistry>,
     state: Res<State<PlayState>>,
     control_input: ControlInput,
@@ -532,6 +533,8 @@ fn snapshot_dynamic_input(
     };
     let is_pad = bindings.device == InputDevice::Controller;
     let allow_keys = !is_pad || crate::bindings::keys_with_pad();
+    let reserve = mounts.as_deref().is_some_and(|m| m.reserve_activate());
+    let activate = bindings.get(Control::Activate);
     registry.snapshot_with(allowed, axes, |bind| {
         let km = allow_keys
             && (bind.key.is_some_and(|k| keys.pressed(k))
@@ -543,7 +546,10 @@ fn snapshot_dynamic_input(
                     .iter()
                     .any(|g| d.amount(g.left_stick()) >= crate::pad::STICK_PRESS),
             });
-        km || pad_hit
+        let reserved_key = bind.key.is_some() && bind.key == activate.key;
+        let reserved_mouse = bind.mouse.is_some() && bind.mouse == activate.mouse;
+        let reserved_pad = bind.pad.is_some() && bind.pad == bindings.pad(Control::Activate);
+        (km && !(reserve && (reserved_key || reserved_mouse))) || (pad_hit && !(reserve && reserved_pad))
     });
     let samples = match raw_pad {
         Some(mut r) => raw_sticks.read(r.read()),
@@ -2078,6 +2084,8 @@ impl Plugin for CodemodPhase2bPlugin {
             .add_systems(
                 Update,
                 (
+                    crate::codemod_p2d::doors::remote_doors,
+                    crate::codemod_p2d::doors::pick,
                     snapshot_dynamic_input,
                     sync_phase2b_inputs_and_events,
                 )
@@ -3259,6 +3267,7 @@ fn to_camera_spec(
 
 #[allow(clippy::too_many_arguments)]
 fn drive_phase2b_play(
+    mounts: Option<Res<crate::codemod_p2d::Phase2dBridge>>,
     bridge: Res<Phase2bBridge>,
     mut runtime: ResMut<Phase2bPlayRuntime>,
     mut input: ResMut<DynamicInputRegistry>,
@@ -3279,6 +3288,7 @@ fn drive_phase2b_play(
                     target, velocity, ..
                 } => {
                     if let Some(p) = phys.as_deref_mut() {
+                        if mounts.as_deref().is_some_and(|m|fnv_codemod::phase2d::Phase2dHost::rider_frozen(m,target)){continue;}
                         p.codemod_set_velocity(target, velocity);
                     }
                 }
@@ -3286,6 +3296,7 @@ fn drive_phase2b_play(
                     target, impulse, ..
                 } => {
                     if let Some(p) = phys.as_deref_mut() {
+                        if mounts.as_deref().is_some_and(|m|fnv_codemod::phase2d::Phase2dHost::rider_frozen(m,target)){continue;}
                         p.codemod_add_impulse(target, impulse);
                     }
                 }

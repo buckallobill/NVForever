@@ -458,8 +458,8 @@ impl GameRule for VehicleSeats {
         }
         match V::decode(blob) {
             None => Verdict::Drop(Reason::Rule("vehicle seats: unreadable")),
-            Some(V::Enter { .. } | V::Leave { .. } | V::DriveInput { .. }) => Verdict::Accept,
-            Some(V::VehiclePose { .. }) => Verdict::Drop(Reason::HostOnly),
+            Some(V::Enter { .. } | V::Leave { .. } | V::DriveInput { .. } | V::DoorIntent { .. }) => Verdict::Accept,
+            Some(V::VehiclePose { .. } | V::DoorPlaced { .. }) => Verdict::Drop(Reason::HostOnly),
         }
     }
 }

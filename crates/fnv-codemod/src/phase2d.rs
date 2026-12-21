@@ -276,6 +276,7 @@ pub enum StreamAction {
 
 /// Called between guest transactions. Parking keeps the ownership reservation.
 pub trait ObjectBackend: Send + Sync {
+    fn move_rig(&self, _owner: &OwnerScope, _token: HandleToken, _pos: [f32;3], _rot: [f32;4], _scale:f32) -> bool { false }
     fn stream(&self, owner: &OwnerScope, token: HandleToken, spec: &ObjectSpec, action: StreamAction) -> Option<HandleToken>;
 }
 
@@ -310,6 +311,8 @@ pub fn validate_object(id: &str, data: Option<&str>) -> Result<(), String> {
 pub enum Phase2dCommand {
     SetOwner { token: HandleToken, kind: String, id: u32, reference: Option<u32> },
     SetPowerLimit { token: HandleToken, limit: f32 },
+    DoorPolicy { token: HandleToken, enabled: bool, reach: f32 },
+    Rider { token: HandleToken, actor: u32, offset: Option<[f32;3]> },
     BindObject { token: HandleToken, persist_id: String, data: Option<String>, spec: ObjectSpec },
     SetObjectDefinition { persist_id: String, asset_path: String },
     SpawnPersistentVehicle {
@@ -510,6 +513,10 @@ pub trait Phase2dHost: Send + Sync {
     fn power_limit(&self, _owner: &OwnerScope, _token: HandleToken) -> Result<f32, String> {
         Err("vehicle unavailable".into())
     }
+    fn door_policy(&self, _token: HandleToken) -> (bool, f32) { (false, 4.0) }
+    fn frozen(&self, _token: HandleToken) -> bool { false }
+    fn rider_frozen(&self, _actor: u32) -> bool { false }
+    fn forget_rig(&self, _token: HandleToken) {}
     /// Keep the reservation if a persistent asset failed to materialize.
     fn object_load_failed(&self, _owner: &OwnerScope, _token: HandleToken) -> bool { false }
     fn before_object_reload(&self, _mod_id: &str, _world: &fnv_sim::world::World<'_>) {}
@@ -861,4 +868,19 @@ mod tests {
         let t = validate_torque([1e20, 0.0, 0.0]).expect("huge finite torque");
         assert!((t[0] - MAX_VEHICLE_TORQUE_NM).abs() < 1.0 && t[1] == 0.0 && t[2] == 0.0, "got {t:?}");
     }
+}
+
+#[derive(Clone, Debug)]
+pub struct DoorEvent {
+    pub token: HandleToken,
+    pub rig: bool,
+    pub persist_id: Option<String>,
+    pub door: u32,
+    pub from_cell: u32,
+    pub to_cell: u32,
+    pub to_worldspace: u32,
+    pub phase: &'static str,
+    pub pos: [f32;3],
+    pub rot: [f32;4],
+    pub seat_pos: [f32;3],
 }

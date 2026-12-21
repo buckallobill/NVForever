@@ -1,5 +1,18 @@
 use super::*;
 use crate::phase2d::{validate_object, ObjectTarget, Phase2dCommand, Phase2dHost};
+use fnv_sim::FormId;
+use objects::{Owner, OwnerKind, OwnerTarget};
+
+fn owner_parts(who: Owner) -> Result<(&'static str, u32), types::Error> {
+    match who.kind {
+        OwnerKind::None => Ok(("none", 0)),
+        OwnerKind::Player => Ok(("player", 0)),
+        OwnerKind::Peer if who.id <= 255 => Ok(("peer", who.id)),
+        OwnerKind::Npc if who.id != 0 => Ok(("npc", who.id)),
+        OwnerKind::Faction if who.id != 0 => Ok(("faction", who.id)),
+        _ => Err(invalid_arg("invalid owner ID".into())),
+    }
+}
 
 impl Data {
     pub(super) fn stage_vehicle_spawn(
@@ -68,23 +81,7 @@ impl Data {
             .record_phase2d_command(owner, Phase2dCommand::HoldObject { token, held });
         Ok(())
     }
-}
 
-use fnv_sim::FormId;
-use objects::{Owner, OwnerKind, OwnerTarget};
-
-fn owner_parts(who: Owner) -> Result<(&'static str, u32), types::Error> {
-    match who.kind {
-        OwnerKind::None => Ok(("none", 0)),
-        OwnerKind::Player => Ok(("player", 0)),
-        OwnerKind::Peer if who.id <= 255 => Ok(("peer", who.id)),
-        OwnerKind::Npc if who.id != 0 => Ok(("npc", who.id)),
-        OwnerKind::Faction if who.id != 0 => Ok(("faction", who.id)),
-        _ => Err(invalid_arg("invalid owner ID".into())),
-    }
-}
-
-impl Data {
     fn ownership_target(&self, target: OwnerTarget) -> OwnerTarget {
         if let OwnerTarget::Reference(raw) = target {
             if let Some(token) = self.phase2c_host().and_then(|host| host.reference_handle(&self.scope.owner, raw)) {
@@ -104,6 +101,21 @@ impl Data {
             return Err(gameplay::error(ErrorCode::Denied, "send an intent to the host"));
         }
         Ok(host)
+    }
+
+    fn mount_token(
+        &self,
+        h: modifier_types::OwnedHandle,
+        write: bool,
+    ) -> Result<owned_handles::HandleToken, types::Error> {
+        use owned_handles::HandleKind;
+        let kind = h.kind.into();
+        match kind {
+            HandleKind::Vehicle => self.v02_stage("vehicles", "vehicles.control", write)?,
+            HandleKind::SkinnedRig => self.v03_stage("anim-ik", "anim.rig", write)?,
+            _ => return Err(invalid_arg("expected vehicle or skinned rig".into())),
+        }
+        self.check_handle(h, kind)
     }
 }
 
@@ -187,6 +199,62 @@ impl objects::Host for Data {
         }).await
     }
 
+    fn set_door_travel(
+        &mut self,
+        h: modifier_types::OwnedHandle,
+        p: objects::DoorPolicy,
+    ) -> Result<(), types::Error> {
+        let token = self.mount_token(h, true)?;
+        if !p.reach.is_finite() || p.reach <= 0.0 {
+            return Err(invalid_arg("positive finite reach required".into()));
+        }
+        self.scope.state().record_phase2d_command(
+            &self.scope.owner,
+            Phase2dCommand::DoorPolicy {
+                token,
+                enabled: p.enabled,
+                reach: p.reach,
+            },
+        );
+        Ok(())
+    }
+    fn get_door_travel(
+        &mut self,
+        h: modifier_types::OwnedHandle,
+    ) -> Result<objects::DoorPolicy, types::Error> {
+        let token = self.mount_token(h, false)?;
+        let pending = self
+            .scope
+            .state()
+            .pending_door_policy(&self.scope.owner, token);
+        let (enabled, reach) = match pending {
+            Some(policy) => policy,
+            None => self.objects_host()?.door_policy(token),
+        };
+        Ok(objects::DoorPolicy { enabled, reach })
+    }
+    fn set_rider(
+        &mut self,
+        h: modifier_types::OwnedHandle,
+        actor: u32,
+        offset: Option<types::Vec3>,
+    ) -> Result<(), types::Error> {
+        let token = self.mount_token(h, true)?;
+        phase2b::validate_ref_id(actor, "actor").map_err(invalid_arg)?;
+        let offset = offset.map(from_wit_vec3);
+        if let Some(o) = offset {
+            phase2a::validate_vec3(o, "seat_offset").map_err(invalid_arg)?;
+        }
+        self.scope.state().record_phase2d_command(
+            &self.scope.owner,
+            Phase2dCommand::Rider {
+                token,
+                actor,
+                offset,
+            },
+        );
+        Ok(())
+    }
     fn spawn(
         &mut self,
         spec: objects::ObjectSpec,

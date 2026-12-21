@@ -3482,6 +3482,7 @@ fn run_with_args(line: Vec<String>) -> AppExit {
         if play.is_some() {
             app.init_resource::<nav::Phase2bNavSlot>()
                 .add_systems(Startup, nav::install_phase2b_nav_provider)
+                .add_systems(PreUpdate, nav::project_mount_door)
                 .add_systems(
                     Update,
                     nav::publish_phase2b_nav_graph

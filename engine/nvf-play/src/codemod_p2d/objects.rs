@@ -301,9 +301,11 @@ impl Phase2dState {
         };
         let mut changes = Vec::new();
         for (&token, b) in &mut self.bindings {
+            if self.doors.frozen(token) { continue; }
             let home = *b.object.space.get_or_insert(space);
             let wanted =
-                !self.coop_guest_mode && !b.object.held && b.spec.resident(home, space, ready);
+                (!self.coop_guest_mode || (matches!(b.spec,ObjectSpec::Rig(_)) && self.doors.local_rider(token)))
+                && !b.object.held && b.spec.resident(home, space, ready);
             let mut next = token;
             if b.loaded && (!wanted || b.replace) {
                 if backend
@@ -344,6 +346,7 @@ impl Phase2dState {
         for (old, owner, event) in changes {
             if old != event.token {
                 if let Some(binding) = self.bindings.remove(&old) {
+                    self.doors.renew(old,event.token);
                     self.bindings.insert(event.token, binding);
                 }
             }
