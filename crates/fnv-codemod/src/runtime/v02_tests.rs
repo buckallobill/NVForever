@@ -560,19 +560,29 @@ function-prefix = "Mix_"
         .to_string()
         .contains(".lua, .luau"));
 
-    // 2. Fuel exhaustion disables only the offending mod.
-    for (runtime, file, loop_body, ok_body) in [
+    // 2. A loop is stopped at the call's budget and the mod keeps running; a loop that
+    //    swallows that stop runs past the reserve, traps, and disables only that mod.
+    for (runtime, file, loop_body, ok_body, traps) in [
         (
             "luau",
             "main.luau",
-            "function on_config_changed(_) while true do end end",
+            "function on_config_changed(k) if k == 'x' then while true do end end storage.set(k, 'ok') end",
             "function on_config_changed(k) storage.set(k, 'ok') end",
+            false,
         ),
         (
             "script-host",
             "main.lua",
-            "function on_config_changed(_) while true do end end",
+            "function on_config_changed(k) if k == 'x' then while true do end end storage.set(k, 'ok') end",
             "function on_config_changed(k) storage.set(k, 'ok') end",
+            false,
+        ),
+        (
+            "luau",
+            "main.luau",
+            "function on_config_changed(_) while true do pcall(function() while true do end end) end end",
+            "function on_config_changed(k) storage.set(k, 'ok') end",
+            true,
         ),
     ] {
         let bad_dir = tempfile::tempdir().unwrap();
@@ -607,9 +617,16 @@ function-prefix = "Mix_"
             .unwrap();
         h.load_package_in_game(&good_pkg, good_dir.path(), None, &mut game)
             .unwrap();
-        let err = h.config_changed("bad-loop", "x").unwrap_err();
-        assert_eq!(err.downcast_ref::<Trap>(), Some(&Trap::OutOfFuel));
-        assert!(!h.gameplay_active("bad-loop"));
+        if traps {
+            let err = h.config_changed("bad-loop", "x").unwrap_err();
+            assert_eq!(err.downcast_ref::<Trap>(), Some(&Trap::OutOfFuel), "{runtime}");
+            assert!(!h.gameplay_active("bad-loop"), "{runtime}");
+        } else {
+            h.config_changed("bad-loop", "x").unwrap();
+            assert!(h.gameplay_active("bad-loop"), "{runtime}");
+            h.config_changed("bad-loop", "y").unwrap();
+            assert_eq!(h.snapshot()["bad-loop"].storage["y"], b"ok", "{runtime}");
+        }
         assert!(h.gameplay_active("good-mod"));
         h.config_changed("good-mod", "ping").unwrap();
         assert_eq!(h.snapshot()["good-mod"].storage["ping"], b"ok");
