@@ -80,6 +80,8 @@ pub struct Capsule {
     pub r: f32,
     /// Fraction of the bind-pose radius reduction still applicable.
     pub fit: f32,
+    /// The two hip-to-knee segments are adjacent in the body list.
+    pub thigh: bool,
 }
 
 impl Capsule {
@@ -92,6 +94,38 @@ impl Capsule {
         }
         self.a + ab * ((p - self.a).dot(ab) / l2).clamp(0.0, 1.0)
     }
+}
+
+/// Close the valley between touching thighs before either radial projection
+/// can drive a point through the opposite leg. Preserve its side of the
+/// posed thigh plane, with a deterministic direction on the midline.
+fn between_thighs(p: Vec3, left: &Capsule, right: &Capsule, lr: f32, rr: f32) -> Vec3 {
+    let l = left.closest(p);
+    let r = right.closest(p);
+    let span = r - l;
+    let width2 = span.length_squared();
+    let across = (p - l).dot(span);
+    if width2 <= 0.0 || width2 > (lr + rr).powi(2) || !(0.0..=width2).contains(&across) {
+        return p;
+    }
+    if p.distance_squared(l + span * (across / width2)) >= lr.max(rr).powi(2) {
+        return p;
+    }
+    let along = (left.b - left.a) + (right.b - right.a);
+    let Some(mut normal) = span.cross(along).try_normalize() else { return p };
+    if (p - l).dot(normal) < 0.0 {
+        normal = -normal;
+    }
+    // For skew thighs the closest axis points may move as we project.
+    // Clear a support plane of each cylinder perpendicular to its own axis.
+    let clearance = |c: &Capsule, radius: f32| {
+        let axis = (c.b - c.a).normalize_or_zero();
+        let radial = normal - axis * normal.dot(axis);
+        let end = (c.a - p).dot(normal).max((c.b - p).dot(normal)) + radius;
+        let Some(n) = radial.try_normalize() else { return end };
+        end.min((radius - (p - c.a).dot(n)) / n.dot(normal))
+    };
+    p + normal * clearance(left, lr).max(clearance(right, rr)).max(0.0)
 }
 
 #[derive(Debug, Clone)]
@@ -545,12 +579,21 @@ impl State {
         let r = b.radius * env.scale;
         if b.collide_body {
             let n = env.capsules.len();
-            for (ci, c) in env.capsules.iter().enumerate() {
-                let cr = env.bone_r.get(i * n + ci).map_or(c.r, |&br| {
+            let radius = |ci: usize, c: &Capsule| {
+                env.bone_r.get(i * n + ci).map_or(c.r, |&br| {
                     c.r - c.fit * (c.r - br * env.scale).max(0.0)
-                });
+                })
+            };
+            for (ci, c) in env.capsules.iter().enumerate() {
+                let cr = radius(ci, c);
                 if cr <= 0.0 {
                     continue;
+                }
+                if let Some(other) = env.capsules.get(ci + 1).filter(|next| c.thigh && next.thigh) {
+                    let other_r = radius(ci + 1, other);
+                    if other_r > 0.0 {
+                        self.pos[i] = between_thighs(self.pos[i], c, other, cr + r, other_r + r);
+                    }
                 }
                 let at = c.closest(self.pos[i]);
                 let d = self.pos[i] - at;
@@ -595,6 +638,47 @@ mod tests {
 
     fn env(capsules: &[Capsule]) -> Env<'_> {
         Env { gravity: Vec3::new(0.0, -686.7, 0.0), wind: Vec3::ZERO, capsules, bone_r: &[], ground: None, scale: 1.0, iterations: 10, min_fps: 100.0, max_substeps: 4 }
+    }
+
+    #[test]
+    fn crouched_thighs_eject_the_midline_and_preserve_either_side() {
+        let (rig, _) = chain(1, 10.0, 0.0);
+        let thigh = |x| Capsule {
+            a: Vec3::new(x, 10.0, 0.0), b: Vec3::new(x, 10.0, -20.0),
+            r: 5.0, fit: 0.0, thigh: true,
+        };
+        let caps = [thigh(-4.0), thigh(4.0)];
+        let mut e = env(&caps);
+        e.bone_r = &[5.0, 5.0, 2.0, 2.0];
+        let center = Vec3::new(0.0, 10.0, -10.0);
+        for dy in [0.0, -0.25, 0.25] {
+            let mut state = State { pos: vec![Vec3::ZERO, center + Vec3::Y * dy], ..State::default() };
+            assert!(state.collide_one(1, &rig.bones[1], &e));
+            let p = state.pos[1];
+            assert!(p.is_finite() && p.x.abs() < 1e-5);
+            assert!((p.y - center.y) * dy >= 0.0);
+            for c in caps {
+                assert!(p.distance(c.closest(p)) >= c.r + rig.bones[1].radius - 1e-5);
+            }
+        }
+        assert_eq!(between_thighs(center, &thigh(-8.0), &thigh(8.0), 5.5, 5.5), center);
+        // With full bind clearance reduction the same pair has an open gap.
+        let straight = caps.map(|c| Capsule { fit: 1.0, ..c });
+        let mut reduced = env(&straight);
+        reduced.bone_r = e.bone_r;
+        let mut state = State { pos: vec![Vec3::ZERO, center], ..State::default() };
+        assert!(!state.collide_one(1, &rig.bones[1], &reduced));
+    }
+
+    #[test]
+    fn skew_thighs_clear_both_axes_after_the_closest_points_move() {
+        let left = Capsule { a: Vec3::new(-3.0, 0.0, 8.0), b: Vec3::new(-3.0, 0.0, -8.0), r: 5.0, fit: 0.0, thigh: true };
+        let right = Capsule { a: Vec3::new(3.0, 4.0, 8.0), b: Vec3::new(3.0, -4.0, -8.0), r: 6.0, ..left };
+        let p = between_thighs(Vec3::ZERO, &left, &right, left.r, right.r);
+        assert!(p.is_finite());
+        for c in [left, right] {
+            assert!(p.distance(c.closest(p)) >= c.r - 1e-5);
+        }
     }
 
     fn hanging_hem(lift: Option<f32>, drop: f32) -> State {
@@ -728,7 +812,7 @@ mod tests {
     fn bones_stay_out_of_capsules_and_off_the_ground() {
         let (rig, _) = chain(4, 5.0, 0.0);
         let driven = vec![Affine3A::IDENTITY; 5];
-        let caps = [Capsule { a: Vec3::new(10.0, -30.0, 0.0), b: Vec3::new(10.0, 0.0, 0.0), r: 3.0, fit: 1.0 }];
+        let caps = [Capsule { a: Vec3::new(10.0, -30.0, 0.0), b: Vec3::new(10.0, 0.0, 0.0), r: 3.0, fit: 1.0, thigh: false }];
         let mut e = env(&caps);
         e.ground = Some(-12.0);
         let mut s = State::default();
@@ -749,7 +833,7 @@ mod tests {
         let (rig, _) = chain(4, 5.0, 0.0);
         let driven = vec![Affine3A::IDENTITY; 5];
         // A thigh across the chain's hanging line, 3 below the root; bone 1 rests 1 from it.
-        let caps = [Capsule { a: Vec3::new(0.0, -8.0, -20.0), b: Vec3::new(0.0, -8.0, 20.0), r: 6.0, fit: 1.0 }];
+        let caps = [Capsule { a: Vec3::new(0.0, -8.0, -20.0), b: Vec3::new(0.0, -8.0, 20.0), r: 6.0, fit: 1.0, thigh: false }];
         let bone_r = [6.0, 0.5, 6.0, 6.0, 6.0];
         let mut e = env(&caps);
         e.bone_r = &bone_r;
@@ -818,7 +902,7 @@ mod tests {
             // Sweep across the hanging line, offset in Z so contact pushes sideways.
             let a = hip + Vec3::new(-4.0, 0.0, 1.8);
             let b = a + Quat::from_rotation_z(quarter * t) * Vec3::NEG_Y * 20.0;
-            let cap = Capsule { a, b, r: 2.0, fit: 1.0 };
+            let cap = Capsule { a, b, r: 2.0, fit: 1.0, thigh: false };
             assert!(!s.step(&rig, &driven, &env(&[cap]), 1.0 / 60.0));
             for (i, &p) in s.pos.iter().enumerate().skip(1) {
                 assert!(p.is_finite() && s.vel[i].is_finite());
@@ -841,7 +925,7 @@ mod tests {
     fn final_stretch_clamp_preserves_capsule_contact() {
         let (rig, driven) = chain(1, 5.0, 0.0);
         let center = Vec3::new(4.5, -1.5, 0.0);
-        let caps = [Capsule { a: center, b: center, r: 1.5, fit: 1.0 }];
+        let caps = [Capsule { a: center, b: center, r: 1.5, fit: 1.0, thigh: false }];
         let mut e = env(&caps);
         e.gravity = Vec3::ZERO;
         e.iterations = 1;

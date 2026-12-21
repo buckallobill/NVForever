@@ -157,6 +157,30 @@ fn disabling_cloth_restores_the_draw_and_retires_generated_joints() {
     assert!(world.get_entity(root).is_ok());
 }
 
+#[test]
+fn skin_samples_use_the_dominant_slot_and_its_bind_frame() {
+    let mut mesh = Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::RENDER_WORLD);
+    mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, vec![[1.0f32, 2.0, 3.0]; 2]);
+    mesh.insert_attribute(Mesh::ATTRIBUTE_JOINT_INDEX, VertexAttributeValues::Uint16x4(vec![[1, 0, 0, 0]; 2]));
+    mesh.insert_attribute(Mesh::ATTRIBUTE_JOINT_WEIGHT, vec![[0.2f32, 0.8, 0.0, 0.0], [0.0; 4]]);
+    let mut samples = vec![Vec::new(); 2];
+    let palette = [Some((1, Mat4::from_translation(Vec3::X))), Some((0, Mat4::IDENTITY))];
+    sample_skin(&mut samples, &mesh, &palette, None);
+    assert!(samples[0].is_empty());
+    assert_eq!(samples[1], [Vec3::new(2.0, 2.0, 3.0)]);
+}
+
+#[test]
+fn skin_radius_trims_outliers_and_ignores_vertices_beyond_the_segment() {
+    let a = Vec3::new(2.0, 1.0, 0.0);
+    let b = a + Vec3::Y * 10.0;
+    let mut points = vec![a + Vec3::new(4.0, 5.0, 0.0); 18];
+    points.extend([a + Vec3::Z * 6.0, a + Vec3::Z * 50.0, b + Vec3::new(100.0, 1.0, 0.0)]);
+    assert_eq!(skin_radius(&points, a, b), Some(6.0));
+    assert_eq!(skin_radius(&points, a, a), None);
+    assert_eq!(skin_radius(&[], a, b), None);
+}
+
 /// One coat bone resting close to the thigh gets the thigh capsule at its own rest
 /// distance; the others keep the whole capsule (a coat's front panel went
 /// through the thigh when one close bone shrank it for all).
@@ -171,7 +195,11 @@ fn a_close_bone_shrinks_the_thigh_only_for_itself() {
         bbx_half_width: None,
     };
     let rest = [None, Some((Vec3::new(3.0, 0.0, -10.0), 1.0)), Some((Vec3::new(10.0, 0.0, -10.0), 1.0))];
-    let (caps, bone_r) = fit_capsules(&skel, &rest, &lower_index(&skel).unwrap());
+    let by = lower_index(&skel).unwrap();
+    let (fitted, _) = fit_capsules(&skel, &rest, &by, &[vec![Vec3::new(7.0, 0.0, -10.0)]]);
+    assert_eq!(fitted[0].r, 7.0);
+    assert!(fitted[0].thigh);
+    let (caps, bone_r) = fit_capsules(&skel, &rest, &by, &[]);
     assert_eq!(caps.len(), 1);
     assert_eq!(caps[0].r, 5.6);
     assert_eq!(bone_r.len(), 3);

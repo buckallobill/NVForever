@@ -53,8 +53,23 @@ calibration. Validate them on vanilla candidates before setting defaults.
 [design] From the #5273 `mod.rs`, retain the vanilla skeleton lookup
 in `lower_index`, the CPU readers `mesh_positions` and `mesh_weights`,
 `BodyCapsule` and the rest clearance calculation in `fit_capsules`.
-Use the native capsule sizes at unit leg scale. Retain `cloth_held` and
+Retain `cloth_held` and
 the gather, independent solve, and writeback structure of `simulate`.
+
+At worn-rig creation, sample the original CPU skin of the candidate and
+the actor's other skinned body draws under the same skeleton root. Skip
+cap shapes, repeated material layers and vertices receiving generated
+weights on the candidate. Map each vertex's strongest positive joint
+through its own draw palette. Transform it into skeleton bind space with
+that joint's bind world matrix times its inverse bind pose.
+
+For each segment, take vertices dominated by the starting bone whose
+axial projection lies between the endpoints. Use the nearest-rank 95th
+percentile of perpendicular distance as the radius in rig units. This
+includes fitted clothing and limits the influence of isolated protrusions.
+Keep the original radius when there is no usable positive estimate or
+the segment has zero length, including the skull sphere. Fit once per
+rig so actors sharing a generated binding can wear different body parts.
 
 ### Keep with changes
 
@@ -317,9 +332,19 @@ the rest direction toward the first child's solved direction.
    parent's unswung reference frame when appropriate. Split corrections
    by inverse mass, with zero share for kinematic bones. Project free
    points outside posed body capsules and above the optional ground
-   plane, then update turns. Per-point rest clearance can shrink a
-   capsule for that point. A point on a capsule axis uses world up for
-   separation. Ground projection clamps world Y to plane plus radius.
+   plane, then update turns. Animate the endpoints from the bones each
+   pose and scale the fitted radius with the actor. The clamped dot
+   product of the posed axis and the root-transformed bind axis weights
+   the per-point rest clearance reduction. Folding a limb through 90
+   degrees restores full thickness.
+
+   Where the two thighs touch or overlap after accounting for clearance
+   and point radius, project points between them out of the local thigh
+   plane before individual capsule contacts. Preserve the point's side
+   and break exact ties using the ordered thigh span crossed with the
+   summed hip-to-knee directions. Separated legs and degenerate planes
+   use ordinary contact. On an axis, use a perpendicular direction or
+   world up for a sphere. Ground projection clamps world Y to plane plus radius.
 4. [design] Make a root-outward pass to cap stretched joint links at
    102% of scaled rest length. Reconstruct velocity from corrected
    displacement divided by step length. Reset to rest on the driven
