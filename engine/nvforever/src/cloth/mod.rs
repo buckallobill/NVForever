@@ -25,7 +25,9 @@ use std::sync::Arc;
 use solver::{Bone, Capsule, Env, Link, LinkKind, Rig, State};
 
 const GRAVITY: f32 = 9.81 * 70.0;
-const WIND_ACCEL: f32 = 24.0;
+const WIND_ACCEL: f32 = 90.0;
+/// Even a calm weather moves cloth a little: the wind strength never drops below this.
+const BREEZE: f32 = 0.25;
 const MIN_MASS: f32 = 0.01;
 const MIN_WIND_MASS: f32 = 0.05;
 const TELEPORT: f32 = 150.0;
@@ -884,7 +886,7 @@ fn wind(sky: Option<&crate::sky::SkyState>, time: f32, strength: usize) -> Vec3 
         return Vec3::ZERO;
     }
     let gust = 0.65 + 0.35 * (time * 1.3).sin() * (time * 0.37 + 1.0).sin();
-    w.truncate().normalize_or_zero() * w.w.clamp(0.0, 1.0) * (gust * WIND_ACCEL * WIND_GAINS[strength])
+    w.truncate().normalize_or_zero() * w.w.clamp(BREEZE, 1.0) * (gust * WIND_ACCEL * WIND_GAINS[strength])
 }
 
 fn heading(root: Affine3A) -> Vec3 {
