@@ -100,6 +100,13 @@ impl Rt {
         }
     }
 
+    pub(super) fn interrupt(&mut self, processed: u32) {
+        if let Some(out) = self.out.last_mut() {
+            out.rounds = processed;
+        }
+        self.wind_up = None;
+    }
+
     /// A melee blow: one at the lit part takes AP, an ordinary swing only counts as an attack.
     pub(super) fn blow_out(&mut self, aimed: bool) {
         if aimed {
@@ -697,7 +704,7 @@ mod tests {
         ] {
             let mut lobby = crate::lobby_settings::LobbySettings::default();
             lobby.set_session(true);
-            lobby.set_own("vats-style-lock", lock);
+            lobby.set_host(Some(vec![("vats-style-lock".into(), lock.into())]));
             let (mut app, _) = playing_app(InputDevice::KeyboardMouse);
             let mut sim = test_world::sim(Vec::new(), Vec::new());
             let mut script = ScriptState::over_no_plugins();

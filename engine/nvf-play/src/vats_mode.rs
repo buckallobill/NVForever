@@ -1250,6 +1250,12 @@ impl VatsMode {
         self.rt.as_mut()?.gun_cycle(aim, was_winding, winding, trigger, rounds)
     }
 
+    pub(crate) fn rt_interrupt(&mut self, processed: u32) {
+        if let Some(rt) = self.rt.as_mut() {
+            rt.interrupt(processed);
+        }
+    }
+
     /// Equipment can change between Real Time's preview and the actual attack.
     pub(crate) fn rt_weapon_matches(&self, weapon: FormId) -> bool {
         self.weapon.as_ref().is_some_and(|w| w.id == weapon)
