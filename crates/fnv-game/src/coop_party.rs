@@ -319,8 +319,8 @@ impl TraitChange {
         c
     }
 
-    /// This change in parts, one per source: first what has none (the reputations are all in
-    /// it: a guest's own save takes none live, only the replay's). Empty parts are left out.
+    /// Group changes by source. A source alone records karma that netted to zero,
+    /// including a reward that hit the limit. Keep it distinct from perk-only chunks.
     fn by_source(mut self, from: &Sourced) -> Vec<TraitChange> {
         fn part(parts: &mut Vec<TraitChange>, source: Source) -> &mut TraitChange {
             let i = match parts.iter().position(|p| p.source == Some(source)) {
@@ -342,14 +342,25 @@ impl TraitChange {
         if self.karma.abs() < 1e-9 {
             self.karma = 0.0;
         }
+        let mut markers = Vec::new();
+        parts.retain(|p| {
+            if p.karma == 0.0 {
+                markers.push(p.clone());
+                false
+            } else {
+                true
+            }
+        });
         for (p, rank) in std::mem::take(&mut self.perks) {
             match from.replayable(from.perks.get(&p).copied().flatten()) {
                 Some(s) => part(&mut parts, s).perks.push((p, rank)),
                 None => self.perks.push((p, rank)),
             }
         }
-        parts.insert(0, self);
-        parts.retain(|p| !p.is_empty());
+        if !self.is_empty() {
+            parts.insert(0, self);
+        }
+        parts.extend(markers);
         parts
     }
 }
@@ -1228,8 +1239,17 @@ impl Game<'_> {
     /// claimed stages keep it. Karma and perks that name their source are left out when this
     /// character's own world replayed that source already (`crate::coop_joint::LiveAward`).
     pub fn party_apply_traits(&mut self, c: &TraitChange) {
+        if c.is_empty() {
+            if let Some(source) = c.source {
+                self.player.claims.karma_arrived(source);
+            }
+            return;
+        }
         if c.karma.is_finite() && c.karma != 0.0 && c.source.is_none_or(|s| self.player.claims.karma_arrived(s)) {
-            self.change_karma(c.karma.clamp(-2000.0, 2000.0), "a result script the host ran for this game's character");
+            let max = self.world.setting_f32("iKarmaMax").map_or(1000.0, f64::from);
+            let min = self.world.setting_f32("iKarmaMin").map_or(-1000.0, f64::from);
+            let span = (max - min).max(0.0);
+            self.change_karma(c.karma.clamp(-span, span), "a result script the host ran for this game's character");
         }
         for &(perk, rank) in c.perks.iter().take(PERKS_MAX) {
             let Some(max) = self.data.perks.get(&perk).map(|d| d.ranks.max(1)) else { continue };

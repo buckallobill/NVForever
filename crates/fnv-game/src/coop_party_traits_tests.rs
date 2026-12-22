@@ -189,3 +189,30 @@ fn a_change_names_the_stage_or_the_line_that_gave_it() {
     );
     assert_eq!(g.party.traits[&1].stats[&KARMA], 7.0);
 }
+
+#[test]
+fn a_full_karma_range_and_a_capped_reward_reach_the_guest() {
+    use crate::coop_joint::Source;
+    use fnv_sim::settings::Setting;
+    let (data, mut forms, refs) = data();
+    forms.settings.insert("ikarmamin".into(), Setting::Int(-1500));
+    forms.settings.insert("ikarmamax".into(), Setting::Int(1500));
+    let mut g = Game::new(&data, World::new(&forms, &refs, SimConfig::default()), GameConfig::default());
+    g.change_karma(-5000.0, "start at minimum");
+    g.party_apply_traits(&TraitChange { karma: 3000.0, ..Default::default() });
+    assert_eq!(karma(&mut g), 1500.0);
+    let source = Source::Stage { quest: FormId(0x900), stage: 10 };
+    g.party.traits.insert(1, Traits { stats: BTreeMap::from([(KARMA, 1500.0)]), ..Default::default() });
+    g.party_swap(1, &BTreeMap::new(), None, |g| {
+        g.coop_source = Some(source);
+        g.change_karma(10.0, "at maximum");
+        g.coop_source = None;
+    });
+    for (_, c) in std::mem::take(&mut g.party.changed) {
+        g.party_apply_traits(&c);
+    }
+    g.change_karma(-20.0, "later loss");
+    g.coop_replaying = true;
+    g.coop_source = Some(source);
+    assert_eq!(g.change_karma(10.0, "replay"), 1480.0);
+}

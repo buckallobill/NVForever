@@ -615,9 +615,16 @@ fn a_replay_gives_back_a_perk_the_leaving_took() {
     let f = fixture();
     let mut g = game(&f);
     let before = karma(&mut g);
+    let solo = g.snapshot();
+    g.coop_guest = true;
     g.party_apply_traits(&live_award());
-    g.player.perks.remove(&FormId(RANK_PERK));
     claim(&mut g, QK, 10);
+    let mut now = g.snapshot();
+    g.coop_story_to_undo().undo_on(&mut now);
+    let saved = solo.with_character_of(&now);
+    assert!(!saved.player.perks.contains_key(&FormId(RANK_PERK)));
+    let world = World::new(&f.forms, &f.refs, SimConfig::default());
+    let mut g = Game::restore(&f.data, world, GameConfig::default(), &saved).unwrap();
     g.replay_claims();
     assert_eq!((karma(&mut g), rank(&g)), (before + 10.0, 1));
     assert!(g.player.claims.paid.is_empty(), "it came live: nothing is left to drop");
@@ -639,17 +646,23 @@ fn an_award_after_the_replay_is_dropped() {
     assert_eq!(karma(&mut g), before + 15.0);
 }
 
-/// A guest that shares no quest progress replays nothing: it keeps what came live, and its next
-/// load at home drops the mark.
+/// Without a claim the guest keeps karma, loses the story perk and clears the mark.
 #[test]
-fn a_guest_that_shares_no_progress_keeps_what_came_live() {
+fn a_guest_that_shares_no_progress_keeps_its_karma() {
     let f = fixture();
     let mut g = game(&f);
     let before = karma(&mut g);
+    let solo = g.snapshot();
+    g.coop_guest = true;
     g.party_apply_traits(&live_award());
+    let mut now = g.snapshot();
+    g.coop_story_to_undo().undo_on(&mut now);
+    let saved = solo.with_character_of(&now);
+    let world = World::new(&f.forms, &f.refs, SimConfig::default());
+    let mut g = Game::restore(&f.data, world, GameConfig::default(), &saved).unwrap();
     assert!(g.replay_claims().is_empty());
-    assert_eq!((karma(&mut g), rank(&g)), (before + 10.0, 1));
+    assert_eq!((karma(&mut g), rank(&g)), (before + 10.0, 0));
     assert!(g.player.claims.is_empty());
     g.set_stage(FormId(QK), 10);
-    assert_eq!((karma(&mut g), rank(&g)), (before + 20.0, 2), "its own game's stage pays");
+    assert_eq!((karma(&mut g), rank(&g)), (before + 20.0, 1));
 }
