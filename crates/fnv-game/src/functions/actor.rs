@@ -781,7 +781,12 @@ pub fn kill_actor(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
     // BodyPart::location and GECK KillActor use indices 0 (torso) through 14 (weapon).
     let limb = a.int(1).ok().filter(|location| (0..=14).contains(location) && r != FormId::PLAYER_REF);
     let cause = a.int(2).ok();
-    if g.kill_scripted(r, killer, limb, cause) {
+    let death = if r == FormId::PLAYER_REF && !g.is_dead(r) {
+        g.scripted_death_snapshot(ctx.quest, ctx.inst)
+    } else {
+        None
+    };
+    if g.kill_scripted(r, killer, limb, cause, death) {
         if let Some(cause) = cause {
             g.extra.entry(r).or_default().death_cause = Some(cause);
         }
