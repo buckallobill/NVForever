@@ -12,7 +12,7 @@ use bevy::math::{Quat, Vec3};
 use std::collections::VecDeque;
 
 /// How far behind the newest packet the car is drawn (seconds).
-pub const RENDER_DELAY: f64 = 0.10;
+pub const RENDER_DELAY: f64 = 0.055;
 /// Longest time to keep guessing ahead with no new packet (seconds).
 pub const MAX_EXTRAPOLATE: f64 = 0.5;
 /// A jump bigger than this (game units, ~8 m) is a teleport: drop history and snap.
@@ -25,6 +25,7 @@ struct Snap {
     pos: Vec3,
     rot: Quat,
     speed_kmh: f32,
+    velocity: Option<Vec3>,
 }
 
 /// Drawn pose for one frame.
@@ -43,7 +44,7 @@ pub struct VehicleReplica {
 }
 
 impl VehicleReplica {
-    /// Record a pose that arrived at local time `t` (seconds).
+    /// Record a pose with source time `t` in seconds.
     pub fn push(&mut self, t: f64, pos: [f32; 3], rot: [f32; 4], speed_kmh: f32) {
         let pos = Vec3::from_array(pos);
         let q = Quat::from_xyzw(rot[0], rot[1], rot[2], rot[3]);
@@ -59,10 +60,25 @@ impl VehicleReplica {
                 self.snaps.clear();
             }
         }
-        self.snaps.push_back(Snap { t, pos, rot, speed_kmh });
+        self.snaps.push_back(Snap { t, pos, rot, speed_kmh, velocity: None });
         while self.snaps.len() > KEEP {
             self.snaps.pop_front();
         }
+    }
+
+
+    pub fn push_host(&mut self, t: f64, pos: [f32; 3], rot: [f32; 4], speed: f32, velocity: [f32; 3]) {
+        if self.snaps.back().is_some_and(|s| s.t >= t) { return; }
+        self.push(t, pos, rot, speed);
+        if let Some(last) = self.snaps.back_mut().filter(|s| s.t == t) {
+            last.velocity = Some(Vec3::from_array(velocity));
+        }
+    }
+
+    pub fn velocity_at(&self, now: f64) -> [f32; 3] {
+        let t = now - RENDER_DELAY;
+        self.snaps.iter().rev().find(|s| s.t <= t).or_else(|| self.snaps.front())
+            .and_then(|s| s.velocity).unwrap_or_default().to_array()
     }
 
     /// Pose to draw at local time `now`.
@@ -87,7 +103,13 @@ impl VehicleReplica {
         // Catmull-Rom through the neighbours keeps speed continuous across packets.
         let p0 = if i >= 2 { self.snaps[i - 2].pos } else { a.pos * 2.0 - b.pos };
         let p3 = if i + 1 < n { self.snaps[i + 1].pos } else { b.pos * 2.0 - a.pos };
-        let pos = catmull_rom(p0, a.pos, b.pos, p3, u);
+        // No cubic overshoot across an abrupt reversal or a stop.
+        let pos = if a.velocity.zip(b.velocity).is_some_and(|(x, y)|
+            x.dot(y) <= 0.0 || x.distance(y) > 250.0) {
+            a.pos.lerp(b.pos, u)
+        } else {
+            catmull_rom(p0, a.pos, b.pos, p3, u).clamp(a.pos.min(b.pos), a.pos.max(b.pos))
+        };
         Some(Sample {
             pos,
             rot: a.rot.slerp(b.rot, u),
@@ -102,8 +124,9 @@ impl VehicleReplica {
         let b = self.snaps[n - 1];
         let a = self.snaps[n - 2];
         let dt = (b.t - a.t).max(1e-3) as f32;
-        let ahead = ahead.min(MAX_EXTRAPOLATE) as f32;
-        let vel = (b.pos - a.pos) / dt;
+        let limit = if b.velocity.is_some() { 0.035 } else { MAX_EXTRAPOLATE };
+        let ahead = ahead.min(limit) as f32;
+        let vel = b.velocity.unwrap_or_else(|| (b.pos - a.pos) / dt);
         let yaw_rate = yaw_of(b.rot, a.rot) / dt;
         // Integrate a constant turn: rotate velocity about Z as time passes.
         let pos = if yaw_rate.abs() < 1e-4 {
@@ -154,6 +177,15 @@ mod tests {
 
     fn q_yaw(y: f32) -> [f32; 4] {
         Quat::from_rotation_z(y).to_array()
+    }
+
+    #[test]
+    fn host_stop_does_not_coast_on_pre_impact_velocity() {
+        let mut r = VehicleReplica::default();
+        r.push_host(0.0, [0.0; 3], q_yaw(0.0), 50.0, [1000.0, 0.0, 0.0]);
+        r.push_host(0.05, [50.0, 0.0, 0.0], q_yaw(0.0), 0.0, [0.0; 3]);
+        assert_eq!(r.sample(0.3).unwrap().pos.x, 50.0);
+        assert_eq!(r.velocity_at(0.3), [0.0; 3]);
     }
 
     #[test]

@@ -1213,6 +1213,10 @@ impl RideToggle {
         self.remote_bikes.get(&root).map(|r| r.speed.abs() / UNITS_PER_M * 3.6)
     }
 
+    pub fn remote_forward_speed(&self, root: Entity) -> Option<f32> {
+        self.remote_bikes.get(&root).map(|r| r.speed)
+    }
+
     pub fn set_guest_driver_speed(&mut self, speed: Option<f32>) {
         self.guest_driver_speed = speed;
     }

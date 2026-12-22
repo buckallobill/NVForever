@@ -139,6 +139,8 @@ struct LiveVehicle {
     restored_trunk_items: Vec<SavedVehicleTrunkItem>,
     controls: VehicleControls,
     remote_controls: Option<VehicleControls>,
+    remote_age: f32,
+    contact: Option<(u64, f32, f32)>,
     remote_pose_override: Option<([f32; 3], [f32; 4], f32)>,
     ai_drive: Option<AiDriveSpec>,
     ai_drive_dirty: bool,
@@ -262,6 +264,8 @@ impl LiveVehicle {
             restored_trunk_items: Vec::new(),
             controls: VehicleControls::default(),
             remote_controls: None,
+            remote_age: 0.0,
+            contact: None,
             remote_pose_override: None,
             ai_drive: None,
             ai_drive_dirty: false,
@@ -655,7 +659,9 @@ impl Phase2dState {
             }
             Phase2dCommand::SetControls { token, controls } => {
                 if self.coop_guest_mode {
-                    if self.vehicles.get(&token).is_some_and(|v| v.owner == owner) {
+                    if self.vehicles.get(&token).is_some_and(|v| v.owner == owner
+                        && v.spec.seats.iter().zip(&v.seats).any(|(seat, actor)|
+                            seat.role == fnv_codemod::phase2d::SeatRole::Driver && *actor == Some(PLAYER_REF))) {
                         self.guest_driver_controls = Some((token, controls));
                     }
                     return;
@@ -934,6 +940,12 @@ pub struct BodyProp {
 #[derive(Resource, Clone, Default)]
 pub struct Phase2dBridge {
     inner: Arc<Mutex<Phase2dState>>,
+}
+
+pub fn vehicle_contact_aid() -> bool {
+    static ENABLED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(||
+        std::env::var("NVF_PLAY_TEST_COOP").is_ok_and(|s| s.eq_ignore_ascii_case("on")));
+    *ENABLED
 }
 
 impl Phase2dBridge {
@@ -1399,6 +1411,10 @@ impl Phase2dBridge {
     pub fn set_remote_driver_controls(&self, token: HandleToken, controls: VehicleControls) {
         if let Some(v) = self.lock().vehicles.get_mut(&token) {
             v.remote_controls = Some(controls);
+            v.remote_age = 0.0;
+            if v.ai_drive.take().is_some() {
+                v.ai_drive_dirty = true;
+            }
         }
     }
 
@@ -1406,6 +1422,25 @@ impl Phase2dBridge {
     pub fn clear_remote_driver_controls(&self, token: HandleToken) {
         if let Some(v) = self.lock().vehicles.get_mut(&token) {
             v.remote_controls = None;
+        }
+    }
+
+    /// Co-op motion and strongest chassis contact since the last draw update.
+    pub fn take_chassis_contact(&self, token: HandleToken) -> Option<(u64, f32, f32)> {
+        self.lock().vehicles.get_mut(&token)?.contact.take()
+    }
+
+    pub fn contact_diagnostics(&self, token: HandleToken) -> Option<(String, String, usize, f32)> {
+        let st = self.lock();
+        let v = st.vehicles.get(&token)?;
+        let id = v.host_object.as_ref().map(|o| o.0.clone())
+            .or_else(|| v.object.as_ref().map(|o| o.persist_id.clone())).unwrap_or_default();
+        Some((v.owner.mod_id.to_string(), id, v.damage.dents.len(), v.damage.severity(&v.dent_limits)))
+    }
+
+    pub fn set_remote_velocity(&self, token: HandleToken, velocity: [f32; 3]) {
+        if let Some(v) = self.lock().vehicles.get_mut(&token) {
+            v.last_state.linear_vel = velocity;
         }
     }
 
@@ -1433,6 +1468,11 @@ impl Phase2dBridge {
             for (idx, slot) in v.seats.iter_mut().enumerate() {
                 *slot = occupants.get(idx).copied().flatten();
             }
+        }
+        if st.guest_driver_controls.is_some_and(|(t, _)| t == token)
+            && !occupants.contains(&Some(PLAYER_REF))
+        {
+            st.guest_driver_controls = None;
         }
         st.holding_player_seat = st
             .vehicles
@@ -2790,6 +2830,15 @@ pub(crate) fn post_physics_vehicles(
             }
             // 1. Read committed telemetry from PhysWorld.
             for v in st.vehicles.values_mut() {
+                v.contact = None;
+                if v.remote_controls.is_some() {
+                    v.remote_age += time.delta_secs();
+                    if v.remote_age > 0.4 {
+                        v.remote_controls = Some(VehicleControls {
+                            brake: 1.0, handbrake: true, ..VehicleControls::default()
+                        });
+                    }
+                }
                 if !v.spawned_in_phys {
                     continue;
                 }
@@ -2925,11 +2974,27 @@ pub(crate) fn post_physics_vehicles(
                     owner_mod_id: Some(v.owner.mod_id.to_string()),
                     handle_token: tok.get(),
                     hit_ref,
-                    impulse: imp.impulse,
+                    impulse: if imp.chassis_contact.is_some() { imp.total_impulse } else { imp.impulse },
                     point: imp.point,
                     normal: imp.normal,
                 });
                 st.record_impact_dent(tok, imp.total_impulse, imp.point, imp.normal, body_pose);
+                if let Some((other, closing, dv)) = imp.chassis_contact {
+                    if let Some(&other_tok) = st.phys_to_token.get(&other) {
+                        if vehicle_contact_aid() {
+                            if let Some([before, after]) = imp.solver_velocities {
+                                let delta = std::array::from_fn::<_, 3, _>(|i| after[i] - before[i]);
+                                info!("vehicle solver: net={} other={} point={:?} normal={:?} before_m_s={before:?} after_m_s={after:?} dv_m_s={delta:?} closing_m_s={closing:.3} impulse_ns={:.2}",
+                                    tok.get(), other_tok.get(), imp.point, imp.normal, imp.total_impulse);
+                            }
+                        }
+                        if let Some(car) = st.vehicles.get_mut(&tok) {
+                            if car.contact.is_none_or(|(_, _, prev)| dv > prev) {
+                                car.contact = Some((other_tok.get(), closing, dv));
+                            }
+                        }
+                    }
+                }
             }
 
             // 2b. Drain AI arrival events from PhysWorld -> EventV02::VehicleAiArrived.

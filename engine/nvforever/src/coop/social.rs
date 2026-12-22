@@ -1444,6 +1444,7 @@ mod tests {
             pos: [0.0; 3],
             rot: [0.0, 0.0, 0.0, 1.0],
             speed_kmh: 45.0,
+            stamp_ms: 0, velocity: [0.0; 3], contact: None,
         }
         .encode();
 

@@ -34,6 +34,7 @@ use nvf_play::codemod_ride::{
 use nvf_play::PlayerCamera;
 use nvf_play::coop_tables::{game, Tables};
 use nvf_play::coop_vehicle_seats::Msg as SeatWireMsg;
+use nvf_play::codemod_p2d::vehicle_contact_aid as contact_aid;
 use nvf_play::furniture::PlayerSeat;
 use nvf_play::phys::PhysState;
 use nvf_play::player::Player;
@@ -77,8 +78,44 @@ const APPROACH_RUN_SPEED: f32 = 380.0;
 const FOLLOWER_SPRINT_SPEED: f32 = 430.0;
 const BOARD_REACH_U: f32 = 145.0;
 const FOLLOW_STOP_DIST_U: f32 = 240.0;
-const POSE_SYNC_INTERVAL: f32 = 0.05;
-const DRIVE_INPUT_INTERVAL: f32 = 0.05;
+const POSE_SYNC_INTERVAL: f32 = 1.0 / 30.0;
+const DRIVE_INPUT_INTERVAL: f32 = 1.0 / 30.0;
+
+struct ContactTrace {
+    id: u32,
+    other: u32,
+    stamp: u32,
+    closing: f32,
+    dv: f32,
+    next: usize,
+}
+
+fn trace_contacts(state: &mut VehiclePassengersState, world: &PassengerWorldParams,
+                  vehicles: &[LiveVehicleInfo], at: f64, side: &str) {
+    if !vehicles.is_empty() && contact_aid() && (at - state.last_trace_sample).abs() >= 0.04 {
+        state.last_trace_sample = at;
+        for v in vehicles.iter().filter(|v| v.seats.iter().any(|s| s.occupant.is_some())) {
+            info!("vehicle track {side}: t={at:.3} id={:08X} pos={:?} vel_u_s={:?} speed_kmh={:.2}",
+                v.vehicle_id, v.pos_game, v.velocity, v.speed_kmh);
+        }
+    }
+    if state.traces.is_empty() { return; }
+    let Some(bridge) = world.bridge2d.as_deref() else { return };
+    state.traces.retain_mut(|trace| {
+        let elapsed = at - f64::from(trace.stamp) * 0.001;
+        let offset = [0, 1, 3, 5][trace.next];
+        if elapsed < f64::from(offset) - 0.0005 { return true; }
+        let Some(v) = vehicles.iter().find(|v| v.vehicle_id == trace.id) else { return false };
+        let LiveVehicleRef::Car(token) = v.kind else { return false };
+        if let Some((owner, slot, dents, severity)) = bridge.contact_diagnostics(token) {
+            let values = world.replication.as_deref().map(|r| r.object_state_fingerprints(&owner, &slot));
+            info!("vehicle contact {side}: stamp_ms={} id={:08X} other={:08X} net={} slot={slot} +{offset}s elapsed={elapsed:.3} pos={:?} rot={:?} vel_u_s={:?} closing_m_s={:.3} dv_m_s={:.3} dents={dents} severity={severity:.4} state={values:?}",
+                trace.stamp, trace.id, trace.other, bridge.seat_net(token), v.pos_game, v.rot_game, v.velocity, trace.closing, trace.dv);
+        }
+        trace.next += 1;
+        trace.next < 4
+    });
+}
 const DEFAULT_SIT_BIP01_Z: f32 = 36.0;
 
 // ---- Pure rules (unit-tested) ------------------------------------------------------------
@@ -420,6 +457,7 @@ struct LiveVehicleInfo {
     up_game: Vec3,
     heading: f32,
     speed_kmh: f32,
+    velocity: [f32; 3],
     seats: Vec<LiveSeatInfo>,
 }
 
@@ -455,9 +493,22 @@ pub struct VehiclePassengersState {
     replicas: HashMap<u32, crate::vehicle_replica::VehicleReplica>,
     replica_clock: f64,
     replica_log_accum: f32,
+    newest_pose: Option<f64>,
+    moving: BTreeSet<u32>,
+    traces: Vec<ContactTrace>,
+    last_trace_sample: f64,
+    contact_frame: Option<f64>,
+    idle_sync_accum: f32,
 }
 
 impl VehiclePassengersState {
+    fn note_contact(&mut self, id: u32, other: u32, stamp: u32, closing: f32, dv: f32) {
+        if self.traces.len() < 64 && !self.traces.iter().any(|t| t.id == id && t.other == other
+            && stamp.saturating_sub(t.stamp) < 500) {
+            self.traces.push(ContactTrace { id, other, stamp, closing, dv, next: 0 });
+        }
+    }
+
     pub fn set_coop_role(&mut self, connected: bool, is_host: bool, local_peer_id: u8) {
         let was_guest = self.coop_connected && !self.coop_is_host;
         self.coop_connected = connected;
@@ -465,9 +516,14 @@ impl VehiclePassengersState {
         self.local_peer_id = local_peer_id;
         if was_guest && (!connected || is_host) {
             self.replicas.clear();
+            self.newest_pose = None;
+            self.replica_clock = 0.0;
+            self.contact_frame = None;
             self.drive_input_accum = 0.0;
         }
         if !connected {
+            self.traces.clear();
+            self.moving.clear();
             self.peer_refs.clear();
             self.pending_launches.clear();
             if was_guest {
@@ -810,6 +866,7 @@ fn step_toward_target(
 #[derive(SystemParam)]
 pub struct PassengerWorldParams<'w, 's> {
     pub bridge2d: Option<Res<'w, Phase2dBridge>>,
+    pub replication: Option<Res<'w, nvf_play::codemod_p3a::Phase3aBridge>>,
     pub vehicles2d: Option<Res<'w, CodemodVehiclesRenderState>>,
     pub ride: Option<ResMut<'w, RideToggle>>,
     pub ride_meshes: Query<'w, 's, (Entity, &'static RideMesh, Option<&'static VehicleAssetName>)>,
@@ -920,6 +977,7 @@ fn collect_live_vehicles(
                 up_game,
                 heading,
                 speed_kmh: snap.speed_kmh,
+                velocity: snap.linear_vel,
                 seats,
             });
         }
@@ -988,6 +1046,10 @@ fn collect_live_vehicles(
             up_game,
             heading,
             speed_kmh,
+            velocity: (fwd_game * mounted_info.filter(|(r, _, _, _)| *r == root)
+                .map(|(_, _, _, speed)| speed)
+                .or_else(|| world_p.ride.as_deref()?.remote_forward_speed(root))
+                .unwrap_or(0.0)).to_array(),
             seats: vec![
                 LiveSeatInfo {
                     index: 0,
@@ -1167,7 +1229,7 @@ fn handle_host_coop_messages(
                     LiveVehicleRef::Car(tok) => {
                         if let Some(bridge) = world_p.bridge2d.as_deref() {
                             bridge.engine_dismount_actor(tok, actor_ref);
-                            if sidx == 0 {
+                            if v.seats.get(sidx).is_some_and(|s| s.role == SeatRole::Driver) {
                                 bridge.clear_remote_driver_controls(tok);
                             }
                         }
@@ -1333,7 +1395,7 @@ fn handle_host_coop_messages(
                             LiveVehicleRef::Car(tok) => {
                                 if let Some(bridge) = world_p.bridge2d.as_deref() {
                                     bridge.engine_dismount_actor(tok, guest_actor);
-                                    if sidx == 0 {
+                                    if v.seats.get(sidx).is_some_and(|s| s.role == SeatRole::Driver) {
                                         bridge.clear_remote_driver_controls(tok);
                                     }
                                 }
@@ -1359,8 +1421,9 @@ fn handle_host_coop_messages(
                 handbrake,
             } => {
                 // Only the assigned driver can control this vehicle.
-                if state.seats.get(&(vehicle_id, 0)) == Some(&VehicleOccupant::Player(from_peer)) {
-                    if let Some(v) = vehicles.iter().find(|v| v.vehicle_id == vehicle_id) {
+                if let Some(v) = vehicles.iter().find(|v| v.vehicle_id == vehicle_id) {
+                    if v.seats.iter().any(|s| s.role == SeatRole::Driver
+                        && state.seats.get(&(vehicle_id, s.index)) == Some(&VehicleOccupant::Player(from_peer))) {
                         if let LiveVehicleRef::Bike(root) = v.kind {
                             if let Some(ride) = world_p.ride.as_deref_mut() {
                                 ride.drive_remote(root, throttle, steer, brake, handbrake);
@@ -1403,13 +1466,33 @@ fn handle_host_coop_messages(
     }
     // Periodically broadcast host-authoritative vehicle poses for occupied or moving vehicles.
     state.pose_sync_accum += dt;
-    if state.pose_sync_accum >= POSE_SYNC_INTERVAL {
-        state.pose_sync_accum = 0.0;
+    state.replica_clock += f64::from(dt);
+    let stamp_ms = (state.replica_clock * 1000.0).round() as u32;
+    let due = state.pose_sync_accum >= POSE_SYNC_INTERVAL;
+    if due { state.pose_sync_accum %= POSE_SYNC_INTERVAL; }
+    state.idle_sync_accum += dt;
+    let heartbeat = due && state.idle_sync_accum >= 0.25;
+    if heartbeat { state.idle_sync_accum %= 0.25; }
+    if !vehicles.is_empty() {
+        state.moving.retain(|id| vehicles.iter().any(|v| v.vehicle_id == *id));
         if let Some(tables) = world_p.tables.as_deref_mut() {
             for v in vehicles.iter() {
                 let occupied = v.seats.iter().any(|s| s.occupant.is_some())
                     || state.seats.keys().any(|&(vid, _)| vid == v.vehicle_id);
-                if matches!(v.kind, LiveVehicleRef::Bike(_)) || occupied || v.speed_kmh > 0.5 {
+                let contact = match v.kind {
+                    LiveVehicleRef::Car(token) => world_p.bridge2d.as_deref()
+                        .and_then(|b| b.take_chassis_contact(token))
+                        .map(|(net, closing, dv)| (vehicle_id_for(&format!("car/{net}"), 0), closing, dv)),
+                    LiveVehicleRef::Bike(_) => None,
+                };
+                if !due && contact.is_none() { continue; }
+                let moving = v.speed_kmh > 0.5;
+                let settling = !moving && state.moving.remove(&v.vehicle_id);
+                if moving { state.moving.insert(v.vehicle_id); }
+                if (heartbeat && matches!(v.kind, LiveVehicleRef::Bike(_))) || occupied || moving || settling || contact.is_some() {
+                    if let Some((other, closing, dv)) = contact.filter(|_| contact_aid()) {
+                        state.note_contact(v.vehicle_id, other, stamp_ms, closing, dv);
+                    }
                     state.replica_log_accum += POSE_SYNC_INTERVAL;
                     if state.replica_log_accum >= 1.0 && v.speed_kmh > 0.5 {
                         state.replica_log_accum = 0.0;
@@ -1423,6 +1506,7 @@ fn handle_host_coop_messages(
                         pos: v.pos_game,
                         rot: v.rot_game,
                         speed_kmh: v.speed_kmh,
+                        stamp_ms, velocity: v.velocity, contact,
                     }
                     .encode();
                     tables.send(game::EVERYONE, game::VEHICLE_SEATS, blob);
@@ -1430,6 +1514,7 @@ fn handle_host_coop_messages(
             }
         }
     }
+    trace_contacts(state, world_p, vehicles, f64::from(stamp_ms) * 0.001, "host");
 }
 
 fn handle_guest_coop_sync(
@@ -1445,8 +1530,10 @@ fn handle_guest_coop_sync(
         .as_deref_mut()
         .map(|t| t.take_actions(game::VEHICLE_SEATS))
         .unwrap_or_default();
-    state.replica_clock += f64::from(dt);
-    let now = state.replica_clock;
+    // The bridge still contains the pose rendered this frame. Sample it before advancing.
+    let drawn_at = state.replica_clock - crate::vehicle_replica::RENDER_DELAY;
+    trace_contacts(state, world_p, vehicles, drawn_at, "guest");
+    let mut latest: Option<f64> = None;
     for (from, _table, blob) in actions {
         if from != 0 {
             continue;
@@ -1484,18 +1571,43 @@ fn handle_guest_coop_sync(
             pos,
             rot,
             speed_kmh,
+            stamp_ms, velocity, contact,
         } = message else {
             continue;
         };
         if let Some(bridge) = world_p.bridge2d.as_deref() {
             bridge.receive_mount_position(|key| mount_seat_id(key) == vehicle_id, pos);
         }
-        state
-            .replicas
-            .entry(vehicle_id)
-            .or_default()
-            .push(now, pos, rot, speed_kmh);
+        let t = f64::from(stamp_ms) * 0.001;
+        latest = Some(latest.map_or(t, |last| last.max(t)));
+        if contact.is_some() && t > drawn_at && state.contact_frame.is_none() {
+            state.contact_frame = Some(t);
+        }
+        if let Some((other, closing, dv)) = contact.filter(|_| contact_aid()) {
+            state.note_contact(vehicle_id, other, stamp_ms, closing, dv);
+        }
+        state.replicas.entry(vehicle_id).or_default().push_host(t, pos, rot, speed_kmh, velocity);
     }
+    // All cars share one source clock. Reliable bursts retain their original spacing.
+    let step = f64::from(dt);
+    state.replica_clock += step;
+    if let Some(t) = latest {
+        if state.newest_pose.is_none() || t - state.replica_clock > 0.25 {
+            state.replica_clock = t;
+        } else {
+            state.replica_clock += (t - state.replica_clock).clamp(-step * 0.1, step * 0.1);
+        }
+        state.newest_pose = Some(t);
+    }
+    // Present the actual contact sample once for the entire scene, even between draw ticks.
+    if let Some(t) = state.contact_frame {
+        let anchor = t + crate::vehicle_replica::RENDER_DELAY;
+        if state.replica_clock >= anchor {
+            state.replica_clock = anchor;
+            state.contact_frame = None;
+        }
+    }
+    let now = state.replica_clock;
     // Draw every host-driven vehicle from its smoothed history each frame, not only on packets.
     // RiderArrival moves the local passenger with the root. Discard source-side samples
     // throughout the crossing, including any delayed packets received behind black.
@@ -1527,13 +1639,26 @@ fn handle_guest_coop_sync(
             );
         }
         if let Some(v) = vehicles.iter_mut().find(|v| v.vehicle_id == vehicle_id) {
-            v.pos_game = pos;
+                if matches!(v.kind, LiveVehicleRef::Bike(_)) {
+                    let frame = Quat::from_array(rot);
+                    let delta = frame * v.frame.inverse();
+                    for seat in &mut v.seats {
+                        let offset = Vec3::from_array(seat.seat_world_game) - Vec3::from_array(v.pos_game);
+                        seat.seat_world_game = (sample.pos + delta * offset).to_array();
+                    }
+                    v.frame = frame;
+                    v.fwd_game = frame * Vec3::Y;
+                    v.up_game = frame * Vec3::Z;
+                    v.heading = heading_from_fwd(v.fwd_game);
+                }
+                v.pos_game = pos;
             v.rot_game = rot;
             v.speed_kmh = speed_kmh;
             match v.kind {
                 LiveVehicleRef::Car(tok) => {
                     if let Some(bridge) = world_p.bridge2d.as_deref() {
                         bridge.set_remote_vehicle_pose(tok, pos, rot, speed_kmh);
+                        bridge.set_remote_velocity(tok, replica.velocity_at(now));
                     }
                 }
                 LiveVehicleRef::Bike(root) => {
@@ -1641,6 +1766,9 @@ fn handle_guest_coop_sync(
         (occ == VehicleOccupant::Player(my_peer)).then_some((vid, sidx))
     });
 
+    if host_assigned != state.guest_local_seat {
+        state.drive_input_accum = DRIVE_INPUT_INTERVAL;
+    }
     for v in vehicles.iter() {
         let mut seat_actors: Vec<Option<u32>> = vec![None; v.seats.len()];
         for (sidx, slot) in seat_actors.iter_mut().enumerate() {
@@ -1689,16 +1817,14 @@ fn handle_guest_coop_sync(
                     if let Some(ride) = world_p.ride.as_deref_mut() {
                         ride.set_local_pillion(None, None);
                     }
-                    // If host assigned us seat 0 (driver), forward our driving inputs to host!
-                    if sidx == 0 {
+                    if v.seats.get(sidx).is_some_and(|s| s.role == SeatRole::Driver) {
                         state.drive_input_accum += dt;
-                        if let Some((ctok, ctrls)) = world_p
-                            .bridge2d
-                            .as_deref()
-                            .and_then(Phase2dBridge::take_guest_driver_controls)
-                        {
-                            if ctok == tok && state.drive_input_accum >= DRIVE_INPUT_INTERVAL {
-                                state.drive_input_accum = 0.0;
+                        if state.drive_input_accum >= DRIVE_INPUT_INTERVAL {
+                            if let Some((_, ctrls)) = world_p.bridge2d.as_deref()
+                                .and_then(Phase2dBridge::take_guest_driver_controls)
+                                .filter(|(ctok, _)| *ctok == tok)
+                            {
+                                state.drive_input_accum %= DRIVE_INPUT_INTERVAL;
                                 if let Some(tables) = world_p.tables.as_deref_mut() {
                                     let blob = SeatWireMsg::DriveInput {
                                         vehicle_id: vid,
@@ -1718,7 +1844,7 @@ fn handle_guest_coop_sync(
                     if sidx == 0 {
                         state.drive_input_accum += dt;
                         if state.drive_input_accum >= DRIVE_INPUT_INTERVAL {
-                            state.drive_input_accum = 0.0;
+                            state.drive_input_accum %= DRIVE_INPUT_INTERVAL;
                             if let (Some(ride), Some(tables)) = (world_p.ride.as_deref(), world_p.tables.as_deref_mut()) {
                                 let (throttle, steer, brake, handbrake) = ride.bike_input();
                                 tables.send(0, game::VEHICLE_SEATS, SeatWireMsg::DriveInput {

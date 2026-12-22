@@ -272,6 +272,9 @@ impl VehicleTelemetry {
 pub struct VehicleImpact {
     pub vehicle_id: u32,
     pub hit_ref: Option<u32>,
+    /// Other chassis id, normal approach speed and this body's measured velocity change (m/s).
+    pub chassis_contact: Option<(u32, f32, f32)>,
+    pub solver_velocities: Option<[[f32; 3]; 2]>,
     pub impulse: f32,
     /// Sum of the contact impulses (N·s) over every point of this contact pair in the
     /// step (`impulse` is the largest single point). Damage uses this one.
@@ -416,6 +419,7 @@ pub(crate) struct VehicleBody {
     /// A co-op guest's stand-in for the host's vehicle ([`PhysWorld::set_vehicle_proxy_pose`]):
     /// kinematic, placed where the host says, never driven or dented here.
     pub proxy: bool,
+    pub(crate) before_solve: Vector,
     /// Reference colliders that belong to this vehicle (its VATS box): its own wheel and
     /// height rays pass through them ([`PhysWorld::set_vehicle_own_refs`]).
     pub own_refs: BTreeSet<u32>,
@@ -652,6 +656,7 @@ impl PhysWorld {
                 pending_forces: Vec::new(),
                 pending_torques: Vec::new(),
                 proxy: false,
+                before_solve: Vector::ZERO,
                 own_refs: BTreeSet::new(),
             },
         );
@@ -1466,6 +1471,15 @@ impl PhysWorld {
                 filter.exclude.push(Key::Actor(*occ));
             }
             filter.exclude.extend(own_refs.iter().map(|r| Key::Ref(*r)));
+            // Leave chassis contacts to the solver so suspension cannot climb a neighbouring car.
+            if matches!(drive_kind, DriveKind::Wheeled) {
+                for (&id, other) in &self.vehicles {
+                    if id != vid && !other.spec.wheels.is_empty() && matches!(other.spec.drive_kind, DriveKind::Wheeled) {
+                        filter.exclude.push(Key::Ref(id));
+                        filter.exclude.extend(other.own_refs.iter().copied().map(Key::Ref));
+                    }
+                }
+            }
 
             // Cast wheel rays (read-only borrow of self via Queries).
             let mut wheel_hits: Vec<Option<crate::world::RayHit>> = Vec::with_capacity(wheels.len());
@@ -2255,6 +2269,7 @@ impl PhysWorld {
         let k = self.k;
         let mut events = Vec::new();
         let mut actor_hits = Vec::new();
+        let mut stabilize = BTreeSet::new();
         let mut seen_actors: BTreeSet<(u32, u32)> = BTreeSet::new();
         for (&vid, v) in &self.vehicles {
             // A co-op proxy's hits are the host's to make.
@@ -2328,9 +2343,32 @@ impl PhysWorld {
                         }
                     }
                 }
-                if best_imp >= threshold && best_imp.is_finite() {
+                // Require the actual collider: unrelated world refs can share an integer id.
+                let chassis = hit_ref.and_then(|id| self.vehicles.get(&id)
+                    .filter(|other| other.collider == other_c && !other.proxy
+                        && !v.spec.wheels.is_empty() && !other.spec.wheels.is_empty())
+                    .map(|other| (id, other)));
+                let impulse = if chassis.is_some() { total_imp } else { best_imp };
+                if impulse >= threshold && impulse.is_finite() {
+                    let chassis_contact = chassis.map(|(id, other)| {
+                        let n = Vector::new(best_normal[0], best_normal[1], best_normal[2]);
+                        let closing = (v.before_solve - other.before_solve).dot(n).max(0.0);
+                        if matches!(v.spec.drive_kind, DriveKind::Wheeled)
+                            && matches!(other.spec.drive_kind, DriveKind::Wheeled)
+                            && v.wheel_state.iter().filter(|w| w.grounded).count() >= 2
+                            && best_normal[2].abs() < 0.6
+                        {
+                            stabilize.insert(vid);
+                        }
+                        (id, closing, (linvel - v.before_solve).length())
+                    });
                     events.push(VehicleImpact {
                         vehicle_id: vid,
+                        chassis_contact,
+                        solver_velocities: chassis_contact.map(|_| [
+                            [v.before_solve.x, v.before_solve.y, v.before_solve.z],
+                            [linvel.x, linvel.y, linvel.z],
+                        ]),
                         hit_ref,
                         impulse: best_imp,
                         total_impulse: total_imp,
@@ -2424,6 +2462,8 @@ impl PhysWorld {
                         if est_imp >= threshold.min(80.0) && est_imp.is_finite() {
                             events.push(VehicleImpact {
                                 vehicle_id: vid,
+                                chassis_contact: None,
+                                solver_velocities: None,
                                 hit_ref: Some(aid),
                                 impulse: est_imp,
                                 total_impulse: est_imp,
@@ -2433,6 +2473,17 @@ impl PhysWorld {
                         }
                     }
                 }
+            }
+        }
+        // Keep Rapier's horizontal momentum exchange. Limit upward kick and angular
+        // speed only for grounded, predominantly horizontal wheel-vehicle contacts.
+        for id in stabilize {
+            let v = &self.vehicles[&id];
+            if let Some(body) = self.w.bodies.get_mut(v.body) {
+                let mut lv = body.linvel();
+                lv.z = lv.z.min(v.before_solve.z.max(1.5));
+                body.set_linvel(lv, true);
+                body.set_angvel(clamp_vec3(body.angvel(), 2.0), true);
             }
         }
         for ev in events {
@@ -3891,6 +3942,38 @@ mod tests {
         eprintln!("hill: rolled {rolled:.1} units, end speed {:.3} m/s", speed_mps(&end));
         assert!(rolled.abs() < 15.0, "an empty car must hold on a {deg} deg hill: rolled {rolled:.1}");
         assert!(speed_mps(&end) < 0.2, "the parked car must be at rest");
+    }
+
+    #[test]
+    fn opposing_chassis_report_the_same_contact_on_both_bodies() {
+        let mut w = flat_ground_world();
+        let a = VEHICLE_PHYS_ID_BASE + 66;
+        let b = a + 1;
+        w.add_vehicle(a, highwayman_spec([0.0, -300.0, 8.0])).unwrap();
+        let mut other = highwayman_spec([0.0, 300.0, 8.0]);
+        other.rotation = [0.0, 0.0, 1.0, 0.0];
+        w.add_vehicle(b, other).unwrap();
+        for _ in 0..90 { w.step(); }
+        let _ = w.drain_vehicle_impacts();
+        assert!(w.apply_vehicle_hit_response(a, [0.0, 12.0, 0.0], [0.0; 3]));
+        assert!(w.apply_vehicle_hit_response(b, [0.0, -12.0, 0.0], [0.0; 3]));
+        for _ in 0..90 {
+            w.step();
+            let hits = w.drain_vehicle_impacts();
+            let hit = |id| hits.iter().find(|h| h.vehicle_id == id && h.chassis_contact.is_some());
+            if let Some(left) = hit(a) {
+                let right = hit(b).expect("opposing contact");
+                let (peer, speed, dv) = left.chassis_contact.unwrap();
+                let (back, closing, change) = right.chassis_contact.unwrap();
+                assert_eq!((peer, back), (b, a));
+                assert!(speed > 5.0 && dv > 1.0 && change > 1.0);
+                assert!((speed - closing).abs() < 0.01);
+                assert!((left.total_impulse - right.total_impulse).abs() < 1.0);
+                assert!(w.vehicle_state(a).unwrap().pos[1] < w.vehicle_state(b).unwrap().pos[1]);
+                return;
+            }
+        }
+        panic!("no chassis impact");
     }
 
     #[test]
