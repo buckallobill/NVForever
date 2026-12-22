@@ -4,7 +4,7 @@
 //! effects come from this game's records, by what the message names. Portable records, no
 //! native or scene evidence.
 use super::*;
-use fnv_combat::data::{AmmoEffect, AmmoStats, ExplosionStats, ProjectileStats, WeaponStats};
+use fnv_combat::data::{AmmoEffect, AmmoStats, BodyPartData, ExplosionStats, ProjectileStats, WeaponStats};
 use fnv_game::game::RunCtx;
 use fnv_script::vm::XVal;
 use fnv_sim::{SimConfig, World};
@@ -252,4 +252,110 @@ fn another_games_impact_is_counted_by_material_in_the_world_sounds_summary() {
     let materials: Vec<&str> = picked.iter().map(|p| p.material).collect();
     assert_eq!(materials, ["organic", "wood"], "{picked:?}");
     assert!(picked.iter().all(|p| !p.no_material));
+}
+
+fn equip_armor(a: &mut App, item: FormId) {
+    let mut sim = a.world_mut().resource_mut::<SimState>();
+    sim.world.add_item(FormId::PLAYER_REF, item, 1).unwrap();
+    sim.world.equip(FormId::PLAYER_REF, item).unwrap();
+}
+
+fn armor_condition(a: &App, item: FormId) -> f32 {
+    let sim = a.world().resource::<SimState>();
+    sim.world.peek(FormId::PLAYER_REF).and_then(|s| s.inventory.as_ref()).and_then(|i| i.condition_in_use(item)).unwrap()
+}
+
+fn player_relay(dealt: f32, location: i32) -> RelayedHit {
+    RelayedHit { target: FormId::PLAYER_REF, dealt, weapon: Some(GUN), location, critical: false, power: false, limb: None, more: HitMore::default() }
+}
+
+fn land_player_relay(a: &mut App, hit: RelayedHit) {
+    a.world_mut().write_message(RemoteHit { from_guest: false, by: SHOOTER, hit });
+    a.world_mut().resource_mut::<Time>().advance_by(std::time::Duration::from_secs_f64(1.0 / 60.0));
+    a.update();
+}
+
+/// Runs `check` in a process of its own with god mode off: god mode keeps the condition,
+/// and its switch is one for the whole test process.
+fn with_god_mode_off(test: &str, check: impl FnOnce(&mut App)) {
+    const CHILD: &str = "NVF_REMOTE_ARMOR_TEST_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let test = format!("combat::remote_hit_tests::{test}");
+        let out = std::process::Command::new(std::env::current_exe().unwrap()).args(["--exact", &test, "--nocapture"]).env(CHILD, "1").output().unwrap();
+        let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert!(out.status.success() && stdout.contains("1 passed"), "{stdout}\n{stderr}");
+        return;
+    }
+    let mut a = app();
+    set_god_mode(false);
+    check(&mut a);
+}
+
+/// The armour this player wears loses condition from a hit another game decided on it
+/// (the host's NPC on a guest): the hit is applied here, where the armour is, and the
+/// armour wears as it does from a hit of this game's own (`wear_armor`).
+#[test]
+fn a_hit_on_this_player_wears_the_armour_it_wears_here() {
+    with_god_mode_off("a_hit_on_this_player_wears_the_armour_it_wears_here", |a| {
+        equip_armor(a, VEST);
+        land_player_relay(a, player_relay(30.0, -1));
+        assert!(armor_condition(a, VEST) < 1.0, "the vest wore");
+        assert!(a.world().resource::<CombatStats>().armor_wear > 0.0);
+    });
+}
+
+/// With localized DT and DR the head has the helmet's (0) and not the vest's (5): all 7
+/// goes through, as for a shot of this game's own, and wears by the total DT of 5.
+#[test]
+fn a_relayed_headshot_meets_the_heads_own_dt_where_dt_is_localized() {
+    with_god_mode_off("a_relayed_headshot_meets_the_heads_own_dt_where_dt_is_localized", |a| {
+        equip_armor(a, VEST);
+        equip_armor(a, HELMET);
+        a.world_mut().resource_mut::<Combat>().localized_dt_dr = true;
+        land_player_relay(a, player_relay(7.0, 1));
+        let expected = condition::armor_wear(&a.world().resource::<Combat>().rules, 7.0, 5.0);
+        let wear = a.world().resource::<CombatStats>().armor_wear;
+        assert!((wear - expected).abs() < 1e-4, "{wear} of {expected}");
+        assert!(armor_condition(a, HELMET) < 1.0, "the helmet wore");
+        assert_eq!(armor_condition(a, VEST), 1.0);
+    });
+}
+
+#[test]
+fn a_relayed_hit_wears_the_zone_it_struck() {
+    use fnv_game::combat::{LimbHit, HEAD};
+    let limb = |condition| LimbHit { condition, health_percent: 10.0, damage: 1.0, points: false };
+    let mut hit = player_relay(10.0, -1);
+    hit.limb = Some(limb(HEAD));
+    hit.more.blast = Some(FormId(0xb62));
+    assert_eq!(relayed_zone(&hit), Zone::All, "a blast is no one place");
+    hit.more.blast = None;
+    assert_eq!(relayed_zone(&hit), Zone::Head);
+    hit.limb = Some(limb(HEAD + 1));
+    assert_eq!(relayed_zone(&hit), Zone::Body);
+    hit.limb = None;
+    assert_eq!(relayed_zone(&hit), Zone::Body);
+}
+
+#[test]
+fn a_relayed_headshot_wears_the_helmet_like_the_equivalent_body_shot() {
+    with_god_mode_off("a_relayed_headshot_wears_the_helmet_like_the_equivalent_body_shot", |a| {
+        equip_armor(a, VEST);
+        equip_armor(a, HELMET);
+        a.world_mut().resource_mut::<Combat>().forms.body_parts.insert(FormId(0xb63), BodyPartData {
+            edid: None,
+            model: Some(HUMAN_SKELETON.into()),
+            parts: vec![BodyPart { part_type: Some("Head 1".into()), damage_mult: 2.0, ..BodyPart::default() }],
+            ragdoll: None,
+        });
+        // No limb payload: the hit location still identifies the helmet.
+        land_player_relay(a, player_relay(14.0, 1));
+        assert_eq!(armor_condition(a, VEST), 1.0);
+        let helmet = armor_condition(a, HELMET);
+        assert!(helmet < 1.0, "the helmet wore");
+
+        land_player_relay(a, player_relay(7.0, 0));
+        assert!((helmet - armor_condition(a, VEST)).abs() < 1e-6);
+        assert_eq!(armor_condition(a, HELMET), helmet);
+    });
 }

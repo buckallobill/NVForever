@@ -6218,7 +6218,7 @@ fn remote_hits_land(state: Res<State<PlayState>>, hold: Option<Res<crate::coop_h
     matches!(state.get(), PlayState::Playing | PlayState::Dialogue) || crate::coop_hold::world_goes_on(*state.get(), hold.as_deref().copied().unwrap_or_default())
 }
 
-type RemoteHitContext<'w> = (Option<ResMut<'w, Combat>>, Option<ResMut<'w, PhysState>>, MessageWriter<'w, ActorPush>, Guard<'w>);
+type RemoteHitContext<'w> = (Option<ResMut<'w, Combat>>, Option<ResMut<'w, PhysState>>, MessageWriter<'w, ActorPush>, Guard<'w>, Option<Res<'w, ActorParts>>);
 
 /// Hits from another game ([`RemoteHit`]: a co-op guest's on this host's actors), applied
 /// as this game's own are. Only co-op writes a [`RemoteHit`].
@@ -6229,7 +6229,7 @@ fn remote_hits(
     mut script: Option<ResMut<ScriptState>>,
     mut feedback: ResMut<HitFeedback>,
     mut messages: MessageWriter<ActorHit>,
-    (mut combat, mut phys, mut pushes, guard): RemoteHitContext,
+    (mut combat, mut phys, mut pushes, guard, parts): RemoteHitContext,
 ) {
     for RemoteHit { by, hit, from_guest } in remote.read().copied() {
         // A shot on a placed object (not an actor): its hit blocks run, as `by`'s, and it
@@ -6290,13 +6290,18 @@ fn remote_hits(
             note_hit_point(script.as_deref_mut(), hit.target, point);
         }
         let mut dealt = hit.dealt;
+        // What the armour wears from: without the body part's multiplier (`Damage::through_armour`).
+        let mut through = 0.0;
         let mut guard_broken = false;
         // A hit on this player in the host's world, dealt against an actor that wears
         // nothing there: this player's armour takes its part here, as an explosion's
         // damage meets it (`fly`).
         if let (FormId::PLAYER_REF, Some(c)) = (hit.target, combat.as_deref()) {
-            let (dt, dr) = target_armor(c, script.as_deref_mut(), &mut sim, FormId::PLAYER_REF);
-            dealt = (dealt - dt).max(dealt * c.tuning.dt_floor) * (1.0 - dr.clamp(0.0, c.rules.max_armor_rating) / 100.0);
+            // Of the place struck where DT and DR are localized, as a hit of this game's own.
+            let (dt, dr) = target_armor_for_zone(c, script.as_deref_mut(), &mut sim, FormId::PLAYER_REF, Some(relayed_zone(&hit)));
+            let mitigate = |damage: f32| (damage - dt).max(damage * c.tuning.dt_floor) * (1.0 - dr.clamp(0.0, c.rules.max_armor_rating) / 100.0);
+            dealt = mitigate(hit.dealt);
+            through = mitigate(hit.dealt / relayed_part_multiplier(c, parts.as_deref(), &hit));
         }
         if from_guest {
             if let Some(c) = combat.as_deref_mut() {
@@ -6310,6 +6315,9 @@ fn remote_hits(
                             info!("combat: {} blocks {by}'s blow: {:.1} of {dealt:.1} stopped", hit.target, dealt - left);
                         }
                     }
+                    if dealt > 0.0 {
+                        through *= left / dealt;
+                    }
                     dealt = left;
                     guard_broken = broken;
                     info.blocking = !broken;
@@ -6317,6 +6325,14 @@ fn remote_hits(
             }
         }
         let r = apply_hit(script.as_deref_mut(), &mut sim, hit.target, dealt, info, &mut stats, &mut feedback, None, &mut messages, &items, guard_broken, crit);
+        // The armour this player wears wears from the hit as a hit of this game's own wears
+        // it (`wear_armor`: the player's only): the host's NPCs hit a guest's stand-in, which
+        // wears nothing, so the hit's wear is done here, on the guest's own inventory [design].
+        if hit.target == FormId::PLAYER_REF && hit_deals_damage(r.as_ref(), dealt) {
+            if let Some(c) = combat.as_deref() {
+                wear_armor(c, script.as_deref_mut(), &mut sim, &mut stats, FormId::PLAYER_REF, relayed_zone(&hit), through);
+            }
+        }
         if more.blast.is_none() {
             spread_hit_areas(script.as_deref_mut(), &mut sim, &mut stats, hit.target, &items, info.attacker);
         }
@@ -6327,6 +6343,35 @@ fn remote_hits(
                 info!("combat: {target} loses {fatigue:.0} fatigue to {by}'s ammo (another game's hit)");
             }
         }
+    }
+}
+
+/// Where a hit from another game struck, for the armour it wears here: a blast is no one
+/// place, a hit on the head the head, any other hit the body [design]. The location says
+/// so for a weapon that does no limb damage too (`BodyPart::location`).
+fn relayed_zone(hit: &RelayedHit) -> Zone {
+    if hit.more.blast.is_some() {
+        Zone::All
+    } else if matches!(hit.location, 1 | 2 | 13) || hit.limb.is_some_and(|l| l.condition == fnv_game::combat::HEAD) {
+        Zone::Head
+    } else {
+        Zone::Body
+    }
+}
+
+/// The body part's damage multiplier that the relayed damage holds, from this player's
+/// own body part data [design]. 1 for a blast, for location 0 (also what a hit with no
+/// location sends) and where the location is not one part of the data.
+fn relayed_part_multiplier(c: &Combat, parts: Option<&ActorParts>, hit: &RelayedHit) -> f32 {
+    if hit.more.blast.is_some() || !(1..=13).contains(&hit.location) {
+        return 1.0;
+    }
+    let data = parts.and_then(|p| p.data_of(FormId::PLAYER_REF.0)).or_else(|| c.forms.body_parts_for(FormId::PLAYER_BASE, HUMAN_SKELETON));
+    let Some(data) = data.and_then(|id| c.forms.body_parts.get(&id)) else { return 1.0 };
+    let mut matches = data.parts.iter().filter(|p| p.location() == hit.location);
+    match (matches.next(), matches.next()) {
+        (Some(part), None) => part.hit_part().damage_mult,
+        _ => 1.0,
     }
 }
 
