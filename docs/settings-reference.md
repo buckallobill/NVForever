@@ -838,7 +838,11 @@ Gameplay, Progression and Social tabs (the pause menu's Lobby entry, between Co-
 - In full: Shown only with two or more graphics cards to choose between (#6636). Auto leaves
   the pick to the renderer, as before the row. A chosen card is kept by its vendor and device
   ID and name (`gpu=10de:2786:NVIDIA GeForce RTX 4070`); when it is gone at a start, the game
-  logs it and starts on Auto, keeping the choice. `WGPU_ADAPTER_NAME`, when set, wins.
+  logs it and starts on Auto, keeping the choice; on Windows the line asks for High
+  performance for nvforever.exe in Windows' graphics setting or the NVIDIA Control Panel
+  (#9135). `nvforever.exe` asks a laptop's switchable-graphics driver for the discrete GPU
+  itself (`NvOptimusEnablement`, `AmdPowerXpressRequestHighPerformance`, #9135), so on such a
+  laptop the dedicated card is listed. `WGPU_ADAPTER_NAME`, when set, wins.
 - Registered in `engine/nvforever/src/gpu_choice.rs`
 
 ### `resolution`: Resolution
@@ -2721,7 +2725,12 @@ graphics preset leaves the switch off. Enhanced turns it on.
   landscape's colour and shading over the lowest 8 units above the ground (fading out on
   faces steeper than 60 degrees, none on near-vertical ones), from a cache of the landscape
   around the camera. Off by default and in both presets; switches at once, no restart.
-  The test aid `NVF_PLAY_TEST_MESH_BLEND` overrides it.
+  The test aid `NVF_PLAY_TEST_MESH_BLEND` overrides it. On RDNA3 and RDNA4 cards (RX 7000 and
+  9000 series, Radeon 740M to 780M) under Windows with AMD's driver 26.10.44 to 26.12.1 (LLPC)
+  the game keeps it off for a known crash (#8607), whatever turns the row on, and the row says
+  `Off on this graphics driver (known crash)`; its note names `rt-ignore-known-crash=1`, the
+  `[Settings]` key of the ray-traced rows, which admits the adapter anyway from the next start at
+  the player's own risk. The launcher shows a line under the row where the rule may apply.
 - Command-line switches: `--graphics-only` (`--graphics-only mesh-terrain-blend`)
 - More: docs/design/graphics-enhanced.md §3.14
 - Registered in `engine/nvforever/src/settings.rs`

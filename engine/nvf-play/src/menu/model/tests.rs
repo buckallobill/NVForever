@@ -2227,6 +2227,27 @@ fn barter_hides_keys_on_both_sides_in_all_and_misc_while_inventory_and_container
     assert!(names(inv.list(Side::Player)).contains(&("Keyring", 3)));
 }
 
+#[test]
+fn row_key_all_matches_indexed_keys_for_duplicates_references_and_ysi_folders() {
+    let row = |item: u32, at: Option<f32>, mods: u8, folder: Option<FolderRow>, reference: Option<FormId>| Row {
+        item: FormId(item), at, name: format!("Item {item}"), count: 1, weight: None, value: None,
+        kind: None, equipped: false, quest: false, condition: None, icon: None, price: None,
+        bartered: false, loaded: false, dim: false, mods, mods_value: 0, folder, reference, live: false, source: None, ysi: None,
+    };
+    let rows = vec![
+        row(1, None, 0, None, None),
+        row(1, None, 1, None, None),
+        row(1, None, 0, None, Some(FormId(9))),
+        row(1, Some(0.5), 0, None, None),
+        row(1, None, 0, Some(FolderRow::Open(Folder::Ysi(7))), None),
+        row(1, None, 0, None, None),
+        row(1, None, 0, Some(FolderRow::Open(Folder::Keys)), None),
+    ];
+    let indexed: Vec<RowKey> = (0..rows.len()).map(|i| RowKey::at(&rows, i).unwrap()).collect();
+    assert_eq!(RowKey::all(&rows), indexed);
+    assert_eq!(indexed.iter().map(|key| key.nth).collect::<Vec<_>>(), [0, 0, 0, 0, 0x8000_0007, 1, 2]);
+}
+
 /// #3442: ammo the weapon cannot fire is dim; the weapon's other kinds and every
 /// row that is not ammo stay full; with the fists out every ammo row is dim; not
 /// knowing the weapon dims nothing [observed: observer check 288].

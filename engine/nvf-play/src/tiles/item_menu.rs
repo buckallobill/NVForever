@@ -98,9 +98,9 @@ pub struct Snapshot {
 /// The rows of a listing with their keys.
 /// `suffix`: the "(n)" count after a name ([`look::row_text`]).
 pub fn rows_shown(rows: &[Row], suffix: bool) -> Vec<RowShown> {
+    let keys = RowKey::all(rows);
     let mut out: Vec<RowShown> = Vec::with_capacity(rows.len());
-    for (index, r) in rows.iter().enumerate() {
-        let Some(key) = RowKey::at(rows, index) else { continue };
+    for (r, key) in rows.iter().zip(keys) {
         out.push(RowShown { key, name: r.name.clone(), text: look::row_text(r, suffix), equipped: r.equipped || r.loaded, dim: r.dim, ysi: r.ysi.clone() });
     }
     out

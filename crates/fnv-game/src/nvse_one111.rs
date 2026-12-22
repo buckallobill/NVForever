@@ -138,7 +138,8 @@ impl Game<'_> {
     /// wherever the game tests that list [documented: SetConditionFormOneInt, "changes
     /// the condition"; hypothesis: that the game's own tests read the changed list, as
     /// they read the one the plugin edits in place]. Recipes, terminal items, message
-    /// buttons, topic infos and packages read through this
+    /// buttons, topic infos, packages, idles, effects, quests and their targets, and
+    /// perks read through this or [`Game::perk_entry_conditions`]
     /// (docs/spec-notes/ext-one111.md).
     pub fn condition_list<'c>(&self, key: ListKey, record: &'c [Condition]) -> std::borrow::Cow<'c, [Condition]> {
         if !self.one111.lists.is_empty() {
@@ -147,6 +148,27 @@ impl Game<'_> {
             }
         }
         std::borrow::Cow::Borrowed(record)
+    }
+
+    /// A perk entry's conditions as (page, condition), with each page (0–2) a script
+    /// changed (`ListKey::Three(perk, entry, page)`, the entry by its place in the perk's
+    /// entries) read instead of the record's conditions on that page; `record` is the
+    /// entry's own. A page the record leaves empty counts once a script gives it
+    /// conditions [hypothesis: as [`Game::condition_list`]].
+    pub fn perk_entry_conditions<'c>(&self, perk: FormId, entry: usize, record: &'c [(i8, Condition)]) -> std::borrow::Cow<'c, [(i8, Condition)]> {
+        if self.one111.lists.is_empty() {
+            return std::borrow::Cow::Borrowed(record);
+        }
+        let Ok(entry) = i32::try_from(entry) else { return std::borrow::Cow::Borrowed(record) };
+        let pages: Vec<(i8, &Vec<Condition>)> = (0..=2i8).filter_map(|p| self.one111.lists.get(&ListKey::Three(perk, entry, i32::from(p))).map(|l| (p, l))).collect();
+        if pages.is_empty() {
+            return std::borrow::Cow::Borrowed(record);
+        }
+        let mut out: Vec<(i8, Condition)> = record.iter().filter(|(t, _)| !pages.iter().any(|(p, _)| p == t)).cloned().collect();
+        for (p, l) in pages {
+            out.extend(l.iter().map(|c| (p, c.clone())));
+        }
+        std::borrow::Cow::Owned(out)
     }
 
     /// A condition list: the script's changed copy, else the record's; `None` for an

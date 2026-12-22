@@ -578,15 +578,17 @@ impl Game<'_> {
             let max_r = rank.max(1);
             let at = |e: &&PerkEntry| matches!(&e.effect, PerkEffect::EntryPoint(ep) if ep.point == point) && e.rank < max_r;
             let Some(top) = def.entries.iter().filter(at).map(|e| e.rank).max() else { continue };
-            'entry: for e in def.entries.iter().filter(at).filter(|e| e.rank == top) {
+            'entry: for (place, e) in def.entries.iter().enumerate().filter(|(_, e)| at(e) && e.rank == top) {
                 let PerkEffect::EntryPoint(ep) = &e.effect else { continue };
-                let Some(conds) = ep.conditions.as_ref() else { continue };
+                let Some(record) = ep.conditions.as_ref() else { continue };
+                // Pages a script changed (One111's SetConditionFormThree…, `crate::nvse_one111`).
+                let conds = self.perk_entry_conditions(perk, place, record);
                 if !conds.is_empty() {
                     let label = format!("{} entry point {point}", data.name(perk));
                     let mut tab_buf = [0i8; 4];
                     let mut tab_len = 0usize;
                     let mut tab_overflow: Option<Vec<i8>> = None;
-                    for (t, _) in conds {
+                    for (t, _) in conds.iter() {
                         if let Some(v) = tab_overflow.as_mut() {
                             if !v.contains(t) {
                                 v.push(*t);
