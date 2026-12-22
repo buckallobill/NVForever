@@ -1731,6 +1731,9 @@ impl Runtime {
                     if g.dialogue.is_some() {
                         info!("dialogue: the player talks to {}: its greeting is {}", g.data.name(actor), g.data.name(info));
                         done = Some(ByHand::Talk(serial));
+                    } else if g.party.opening.is_some() {
+                        info!("dialogue: the player talks to {}: the host is asked", g.data.name(actor));
+                        done = done.or(Some(ByHand::Greeted));
                     } else {
                         info!("dialogue: {} says its greeting {} at the player (a Goodbye line: no conversation)", g.data.name(actor), g.data.name(info));
                         done = done.or(Some(ByHand::Greeted));
@@ -2079,7 +2082,8 @@ pub enum ByHand {
     /// opened itself, when there was one.
     Talk(Option<u32>),
     /// The target is an actor whose greeting has the Goodbye flag: it said the line at
-    /// the player and no conversation started (`Runtime::talk_after`).
+    /// the player and no conversation started (`Runtime::talk_after`). Also a party guest's
+    /// ask, until the host answers it (`fnv_game::coop_party`, `PartyState::opening`).
     Greeted,
     /// The player's perks offer choices on the target: their list opened
     /// (`fnv_game::activate_choices`, `crate::script_hud`).
