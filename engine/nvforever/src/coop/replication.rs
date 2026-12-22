@@ -2937,8 +2937,7 @@ pub(super) fn corpses_in(
             }
             // Where it lies and where it goes: neither may be in view.
             let spots = here.iter().chain(&pose).flatten().map(|i| Vec3::from_array(i.translation)).chain([Vec3::from_array(nvf_play::space::to_game(at.translation()))]);
-            let bounds = crate::particles::sphere_bounds(spots.map(|p| (p, BODY_ROOM)));
-            let seen = root.is_none_or(|e| frame.may_see(bounds, e, &about.views));
+            let seen = root.is_none_or(|e| frame.may_see_any(spots.map(|p| (p, BODY_ROOM)), e, &about.views));
             let in_hand = about.looted(id) || phys.as_deref().is_some_and(|p| p.world.ragdoll_held(id));
             let (now_ok, unseen) = may_lay(seen, in_hand, lay.unseen, now);
             lay.unseen = unseen;
@@ -4584,6 +4583,43 @@ mod tests {
         w.despawn(body);
         assert!(!frame(&mut w, 60.0));
         assert!(w.resource::<Coop>().repl.rest_to_lay.is_empty());
+    }
+
+    /// A sprawled body close behind the player is out of view, though one box round all of it
+    /// crosses every side of the view (Chet, 100 units behind a guest that had turned away, was
+    /// never moved) [observed: buckallobill, in game, two-player run of 2026-12-22].
+    #[test]
+    fn a_sprawled_body_close_behind_the_camera_is_out_of_view() {
+        use bevy::camera::primitives::Frustum;
+        use bevy::ecs::system::RunSystemOnce;
+        let look = |heading: f32| {
+            let mut world = World::new();
+            let to_bevy = crate::world::game_to_bevy();
+            world.spawn((crate::world::WorldRoot, to_bevy, GlobalTransform::from(to_bevy)));
+            // The guest's eye, level, facing `heading` (0 north, 90 east).
+            let eye = to_bevy.transform_point(Vec3::new(-14.0, 599.0, 657.0));
+            let (s, c) = heading.to_radians().sin_cos();
+            let at = Transform::from_translation(eye).looking_at(to_bevy.transform_point(Vec3::new(-14.0 + s, 599.0 + c, 657.0)), Vec3::Y);
+            let projection = Projection::Perspective(PerspectiveProjection { fov: 47f32.to_radians(), aspect_ratio: 16.0 / 9.0, near: 5.0, ..default() });
+            let placed = GlobalTransform::from(at);
+            let f: Frustum = projection.compute_frustum(&placed);
+            world.spawn((Camera3d::default(), Camera::default(), projection, at, placed, f));
+            // Where he fell here and where the host's lies, a limb out each way.
+            let body: Vec<Vec3> = [Vec3::new(30.0, 703.0, 570.0), Vec3::new(-25.0, 748.0, 560.0)]
+                .into_iter()
+                .flat_map(|p| [Vec3::ZERO, Vec3::X * 40.0, Vec3::X * -40.0, Vec3::Y * 40.0, Vec3::Y * -40.0, Vec3::Z * 50.0].map(|d| p + d))
+                .collect();
+            world
+                .run_system_once(move |about: AboutBodies| {
+                    let (frame, root) = (about.views.frame(), about.root.iter().next().unwrap());
+                    let spheres = || body.iter().map(|&p| (p, BODY_ROOM));
+                    (frame.may_see(crate::particles::sphere_bounds(spheres()), root, &about.views), frame.may_see_any(spheres(), root, &about.views))
+                })
+                .unwrap()
+        };
+        assert_eq!(look(173.0), (true, false), "turned away: the box says seen, its parts do not");
+        assert_eq!(look(24.0), (true, true), "looking at it");
+        assert!(look(75.0).1, "at the edge of the view");
     }
 
     /// A leg shot off here stays where it lies; the rest takes the host's pose.
