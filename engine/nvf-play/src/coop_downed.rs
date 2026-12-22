@@ -21,6 +21,7 @@
 //! (nothing shown) unless `nvforever`'s co-op link writes them.
 
 use crate::interface::{amber, at, in_menu_frame, plain_font, screen_face, Face, Pictures, MIDDLE};
+use crate::script_events::PlayerName;
 use crate::PlaySet;
 use bevy::image::CompressedImageFormatSupport;
 use bevy::prelude::*;
@@ -49,21 +50,25 @@ pub enum Downed {
     /// The respawn waits this many seconds more.
     Waiting { seconds: u32 },
     /// The player can respawn beside `by` (`None`: where the game puts it).
-    Ready { by: Option<String> },
+    Ready { by: Option<PlayerName> },
     /// Another player is reviving this one.
-    Reviving { by: String },
+    Reviving { by: PlayerName },
 }
 
 impl Downed {
     /// The lines shown, given the Activate control's prompt (`"E)"`), and whether the
     /// picture is dimmed.
     pub fn lines(&self, key: &str) -> (String, Option<&'static str>, bool) {
+        self.lines_naming(key, |n| &n.shown)
+    }
+
+    fn lines_naming(&self, key: &str, name: fn(&PlayerName) -> &String) -> (String, Option<&'static str>, bool) {
         let wait = tr("or wait for a revive");
         match self {
             Downed::Waiting { seconds } => (trf("Respawn in {n}", &[("n", seconds)]), Some(wait), true),
-            Downed::Ready { by: Some(n) } => (trf("{key} Respawn by {name}", &[("key", &key), ("name", n)]), Some(wait), false),
+            Downed::Ready { by: Some(n) } => (trf("{key} Respawn by {name}", &[("key", &key), ("name", name(n))]), Some(wait), false),
             Downed::Ready { by: None } => (trf("{key} Respawn", &[("key", &key)]), Some(wait), false),
-            Downed::Reviving { by } => (trf("{name} is reviving you", &[("name", by)]), None, false),
+            Downed::Reviving { by } => (trf("{name} is reviving you", &[("name", name(by))]), None, false),
         }
     }
 }
@@ -206,7 +211,8 @@ fn draw(
             }
         });
     });
-    info!("co-op downed screen: {first}{}", second.map_or(String::new(), |s| format!(" / {s}")));
+    let (logged, ..) = shown.lines_naming(&key, |n| &n.logged);
+    info!("co-op downed screen: {logged}{}", second.map_or(String::new(), |s| format!(" / {s}")));
 }
 
 /// The syncing screen (module notes): the downed screen's look on its own black.
@@ -299,6 +305,11 @@ mod tests {
         assert_eq!(Downed::Waiting { seconds: 42 }.lines("E)"), ("Respawn in 42".into(), Some("or wait for a revive"), true));
         assert_eq!(Downed::Ready { by: Some("Emi".into()) }.lines("F)"), ("F) Respawn by Emi".into(), Some("or wait for a revive"), false));
         assert_eq!(Downed::Reviving { by: "Emi".into() }.lines("E)"), ("Emi is reviving you".into(), None, false));
+        // The log keeps the lobby's name.
+        let by = PlayerName { shown: "Six".into(), logged: "Courier".into() };
+        let down = Downed::Reviving { by };
+        assert_eq!(down.lines("E)").0, "Six is reviving you");
+        assert_eq!(down.lines_naming("E)", |n| &n.logged).0, "Courier is reviving you");
     }
 
     /// Every player's actor, in any game, is one that drops nothing: the player's own, a

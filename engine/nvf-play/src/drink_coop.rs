@@ -800,7 +800,7 @@ fn begin(coop: &mut DrinkCoop, link: &mut DrinkLink, starts: &mut MessageWriter<
     let Msg::Start { nonce, bottle, seed, stake, drinkers } = m else { return false };
     let ids: Vec<u8> = drinkers.iter().map(|d| d.0).collect();
     let Some(slot) = ids.iter().position(|&i| i == me) else { return false };
-    let list: Vec<Drinker> = drinkers.iter().map(|&(id, endurance)| Drinker { who: Who::Player(id), name: tables.name(id), endurance }).collect();
+    let list: Vec<Drinker> = drinkers.iter().map(|&(id, endurance)| Drinker { who: Who::Player(id), name: tables.shown(id), endurance }).collect();
     let taken = take_caps(sim, *stake);
     info!("drink coop: contest {nonce:04X} starts at {bottle:08X}: {} drinker(s), this player's slot {slot}, stake {taken} caps, {}", ids.len(), if leader == me { "deciding" } else { "following" });
     let n = ids.len();
@@ -1193,7 +1193,7 @@ pub fn banner_text(coop: &DrinkCoop, name_of: impl Fn(u8) -> String) -> Option<S
 }
 
 fn draw_banner(mut commands: Commands, coop: Res<DrinkCoop>, tables: Option<Res<Tables>>, casino: Option<Res<CasinoFaces>>, roots: Query<Entity, With<BannerRoot>>, mut last: Local<Option<String>>) {
-    let text = banner_text(&coop, |id| tables.as_deref().map_or_else(|| id.to_string(), |t| t.name(id)));
+    let text = banner_text(&coop, |id| tables.as_deref().map_or_else(|| id.to_string(), |t| t.shown(id)));
     if *last == text {
         return;
     }

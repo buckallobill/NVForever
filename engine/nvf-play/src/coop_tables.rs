@@ -85,7 +85,10 @@ pub struct Tables {
     pub me: Option<u8>,
     /// This game hosts the session.
     pub host: bool,
+    /// The players by the names on the lobby list; the log names them so ([`Tables::name`]).
     pub names: HashMap<u8, String>,
+    /// The other players by the names over their heads ([`Tables::shown`]).
+    pub world_names: HashMap<u8, String>,
     /// The host: each guest's actor in this world (the reference), when it has one.
     pub actors: HashMap<u8, u32>,
     /// The host: each guest's place by the pose the host heard (space, feet).
@@ -152,6 +155,13 @@ impl Tables {
         out
     }
 
+    /// The name the screen shows for `player`: the one over its head once known. Not for the
+    /// log ([`Tables::name`]).
+    pub fn shown(&self, player: u8) -> String {
+        self.world_names.get(&player).filter(|n| !n.is_empty()).cloned().unwrap_or_else(|| self.name(player))
+    }
+
+    /// The name of `player` for the log, as the lobby lists it.
     pub fn name(&self, player: u8) -> String {
         self.names.get(&player).filter(|n| !n.is_empty()).cloned().unwrap_or_else(|| if player == 0 { tr("Host").into() } else { trf("Player {n}", &[("n", &player)]) })
     }
@@ -228,6 +238,18 @@ impl<'a> R<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The screen names a player by the name over its head once that is known; the log keeps
+    /// the lobby's.
+    #[test]
+    fn the_screen_and_the_log_name_a_player_each_its_own_way() {
+        let mut t = Tables::default();
+        assert_eq!((t.shown(2), t.name(2)), ("Player 2".into(), "Player 2".into()));
+        t.names.insert(2, "Courier".into());
+        assert_eq!(t.shown(2), "Courier");
+        t.world_names.insert(2, "Six".into());
+        assert_eq!((t.shown(2), t.name(2)), ("Six".into(), "Courier".into()));
+    }
 
     #[test]
     fn actions_go_out_only_in_a_session_and_come_in_by_game() {

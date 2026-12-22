@@ -456,7 +456,7 @@ fn take_pings(real: Res<Time<Real>>, mut pings: ResMut<Pings>, mut tables: ResMu
             let [x, y, z] = msg.pos;
             info!("world marks: {name} pinged ({x:.0}, {y:.0}, {z:.0}){}", thing.as_deref().map(|t| format!(" on {t}")).unwrap_or_default());
         }
-        pings.take(from, msg, label(&name, thing.as_deref()), now);
+        pings.take(from, msg, label(&tables.shown(from), thing.as_deref()), now);
     }
     if pings.0.iter().any(|p| p.until <= now) {
         pings.0.retain(|p| p.until > now);

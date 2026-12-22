@@ -900,7 +900,7 @@ fn darts_keys(
             if let Some(owner) = d.joined {
                 if keys.just_pressed(Control::GameConfirm) {
                     send(&mut tables, d.board, DartsAction::Join);
-                    d.status = trf("Asked {who} for a match.", &[("who", &(tables.as_deref().map(|t| t.name(owner)).unwrap_or_default()))]);
+                    d.status = trf("Asked {who} for a match.", &[("who", &(tables.as_deref().map(|t| t.shown(owner)).unwrap_or_default()))]);
                 }
                 return;
             }
@@ -1404,7 +1404,7 @@ fn darts_step(
                         start_players(d, &[from], false, now);
                         files.write(PlayFile(HAND.into()));
                     } else {
-                        d.status = trf("{who} wants a match (press 3 after this one).", &[("who", &t.name(from))]);
+                        d.status = trf("{who} wants a match (press 3 after this one).", &[("who", &t.shown(from))]);
                     }
                 }
                 DartsAction::Bet { funds, offer } => {
@@ -1426,7 +1426,7 @@ fn darts_step(
                     {
                         d.bets = None;
                         d.page = Page::Main;
-                        d.status = trf("{who} left: no match.", &[("who", &t.name(from))]);
+                        d.status = trf("{who} left: no match.", &[("who", &t.shown(from))]);
                     }
                 }
                 DartsAction::Leave => {
@@ -1446,7 +1446,7 @@ fn darts_step(
                     }
                     if theirs {
                         if dropped || !(d.bets_taken && d.held > 0) {
-                            d.status = trf("{who} left the match.", &[("who", &t.name(from))]);
+                            d.status = trf("{who} left the match.", &[("who", &t.shown(from))]);
                         }
                         d.page = Page::Main;
                     }
@@ -1484,7 +1484,7 @@ fn darts_step(
     }
     // "Waiting for all players..." while the match gathers (the owner's, or the one this
     // player came for).
-    let name = |p: u8| tables.as_deref().map_or_else(|| trf("Player {p}", &[("p", &p)]), |t| t.name(p));
+    let name = |p: u8| tables.as_deref().map_or_else(|| trf("Player {p}", &[("p", &p)]), |t| t.shown(p));
     let want = match (d.page, d.gather.as_ref(), d.lobby.as_ref()) {
         (Page::Gather, Some(g), _) => Some((game::DARTS, g.view().still_to_come(&name))),
         (Page::Gather, None, Some(l)) => Some((game::DARTS, l.still_to_come(&name))),
@@ -1864,7 +1864,7 @@ fn fillet_step(
     }
     if let (Some(d), Some(g)) = (f.duel.as_mut(), f.game.as_mut()) {
         let foe = d.foe.unwrap_or(0);
-        let name = tables.map_or_else(|| trf("Player {foe}", &[("foe", &foe)]), |t| t.name(foe));
+        let name = tables.map_or_else(|| trf("Player {foe}", &[("foe", &foe)]), |t| t.shown(foe));
         if let Some(v) = at_knife(foe).filter(|v| v.duel.is_some_and(|x| x.races(me) && x.seed == d.seed)) {
             d.confirmed = true;
             d.foe_seen = now;
@@ -1945,7 +1945,7 @@ fn fillet_step(
                     give_caps(rt, &mut sim, bet as i64);
                 }
                 f.status = if bet > 0 { tr("The race did not start: your bet is back.").into() } else { tr("The race did not start.").into() };
-                info!("fillet: the race against {name} did not start");
+                info!("fillet: the race against player {} did not start", foe + 1);
                 f.duel = None;
                 f.game = None;
                 f.page = FPage::Main;
@@ -1955,7 +1955,7 @@ fn fillet_step(
                     give_caps(rt, &mut sim, payout(Ordering::Greater) as i64);
                 }
                 f.status = if bet > 0 { trf("{name} left the race and loses their stake: you win {n} caps.", &[("name", &name), ("n", &(payout(Ordering::Greater) - bet))]) } else { trf("{name} left the race.", &[("name", &name)]) };
-                info!("fillet: {name} left the race");
+                info!("fillet: player {} left the race", foe + 1);
             } else if let (Some(a), Some(b)) = (mine, theirs) {
                 let r = fillet::race(&a, &b);
                 d.result = Some(r);
@@ -2205,7 +2205,7 @@ fn draw(
         commands.entity(e).despawn();
     }
     let now = time.elapsed_secs();
-    let name = |p: u8| tables.as_deref().map_or_else(|| trf("Player {p}", &[("p", &p)]), |t| t.name(p));
+    let name = |p: u8| tables.as_deref().map_or_else(|| trf("Player {p}", &[("p", &p)]), |t| t.shown(p));
     if let Some(d) = d.0.as_ref() {
         // The world shows through: the board is the cabinet's own. The menus darken it a little.
         let shade = if d.page == Page::Play && d.frame.is_some() { 0.0 } else { 0.55 };
