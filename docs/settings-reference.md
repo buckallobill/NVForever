@@ -194,11 +194,16 @@ The [Android settings supplement](settings-reference-android.md) covers the mobi
 
 ### `vats-style`: V.A.T.S. style
 
-- On the page: What the V.A.T.S. key starts. Classic: the world stops and you pick body
-  parts to hit. Mark and Fire: time runs very slowly while you mark targets.
-- In full: What the V.A.T.S. key starts. Classic: the world stops, you pick a target and its
-  body parts from their chances to hit, then the queued attacks play. Mark and Fire: time
-  runs very slowly while you mark targets under the crosshair.
+- On the page: What the V.A.T.S. key starts. Classic: the world stops while you pick body
+  parts. Mark and Fire: time runs very slowly while you mark. Real Time: you move and your
+  attacks auto-aim at the lit part.
+- In full: What the V.A.T.S. key starts. Classic (the default): the world stops, you pick a
+  target and its body parts from their chances to hit, then the queued attacks play. Mark and Fire:
+  time runs very slowly while you mark targets under the crosshair. Real Time: the
+  world runs on and you move; the limb nearest your crosshair is lit with its chance, and
+  each shot or blow you make at it auto-aims on that chance and costs AP, which slowly drain
+  while it is on and do not come back. B or the V.A.T.S. key leaves it, and it ends when the
+  AP run out (docs/design/vats-mode.md §22).
 - Registered in `engine/nvf-play/src/vats_classic.rs`
 
 ### `vats-slowdown`: V.A.T.S. time slowdown

@@ -91,6 +91,7 @@ use crate::vats_classic::{self as classic, Candidate, ClassicTarget, VatsSlowdow
 use crate::{space, PlaySet, PlayState, PlayerCamera};
 
 pub mod touch;
+mod realtime;
 
 /// The clock's speed while marking [design: the owner's "very, very slow"].
 pub const MARK_SCALE: f32 = 0.05;
@@ -531,6 +532,13 @@ pub struct VatsMode {
     /// marked (§17.5), and the parts list it is built from (kept for its room).
     preview: Preview,
     preview_list: Vec<Option<u8>>,
+    /// The real-time style's state while it is on (`realtime`), and V asking for it on
+    /// or off this frame (`update` asks, `realtime::frame` answers).
+    rt: Option<realtime::Rt>,
+    rt_ask: bool,
+    /// Real-time V.A.T.S.'s point for the rounds `crate::combat::fire` fires this frame
+    /// with the trigger held, set each frame by `realtime::frame`.
+    rt_aim: Option<[f32; 3]>,
     /// The style this stay was entered in, and the classic style's state
     /// (docs/design/vats-classic.md).
     style: VatsStyle,
@@ -886,6 +894,9 @@ impl VatsMode {
     /// previewed actor's part under the crosshair [design: the fork owner 2026-11-10,
     /// "port all the fixes we put in vats into deadeye also"].
     pub fn highlighted(&self) -> Option<(u32, Option<u8>)> {
+        if let Some(rt) = self.rt.as_ref() {
+            return rt.lit;
+        }
         if self.style == VatsStyle::DeadEye {
             let actor = self.preview.target.and_then(ClassicTarget::actor).filter(|_| self.phase == Phase::Marking)?;
             return self.preview.parts.iter().find(|p| p.under).map(|p| (actor, p.part));
@@ -1230,6 +1241,32 @@ impl VatsMode {
         std::mem::take(&mut self.downed)
     }
 
+    /// Resolve Real Time's aim against what the normal gun cycle actually did.
+    pub(crate) fn rt_gun_cycle(&mut self, weapon: FormId, was_winding: bool, winding: bool, trigger: bool, rounds: u32) -> Option<[f32; 3]> {
+        let aim = self.rt_aim.take();
+        if !self.rt_weapon_matches(weapon) {
+            return None;
+        }
+        self.rt.as_mut()?.gun_cycle(aim, was_winding, winding, trigger, rounds)
+    }
+
+    /// Equipment can change between Real Time's preview and the actual attack.
+    pub(crate) fn rt_weapon_matches(&self, weapon: FormId) -> bool {
+        self.weapon.as_ref().is_some_and(|w| w.id == weapon)
+    }
+
+    /// `crate::combat::melee`: a blow was struck; `aimed`: at the lit part (landed or
+    /// missed), not an ordinary swing.
+    pub(crate) fn rt_blow_out(&mut self, aimed: bool) {
+        if let Some(rt) = self.rt.as_mut() {
+            rt.blow_out(aimed);
+        }
+    }
+
+    pub(crate) fn real_time_active(&self) -> bool {
+        self.rt.is_some()
+    }
+
     /// `crate::combat`: the throw it was handed has left the hand, or cannot.
     pub fn throw_left(&mut self) {
         self.throw_held = None;
@@ -1341,6 +1378,10 @@ impl VatsMode {
     /// ground it must be for the blow to land on it (the weapon's reach plus
     /// [`CLOSE_SLACK`]) (§16.2), and whether the hit roll lets it land (§17.4).
     pub fn melee_mark(&self) -> Option<(u32, [f32; 3], f32, bool)> {
+        // Real time: the lit part, when it is within the swing's reach (vats-mode.md §22).
+        if let Some(rt) = self.rt.as_ref() {
+            return rt.blow;
+        }
         if self.phase != Phase::Firing {
             return None;
         }
@@ -1924,9 +1965,12 @@ fn read_keys(
     // (`vats.draw_weapon`); Dead Eye draws at once.
     let requested_draw = std::mem::take(&mut vats.draw_weapon);
     let draw_now = requested_draw || (vats.keys.toggle && style.as_deref().copied().unwrap_or_default() != VatsStyle::Classic);
-    if vats.phase == Phase::Off && playing && draw_now && !control.weapon_out && !locks.fighting && !drinking {
+    if vats.phase == Phase::Off && vats.rt.is_none() && playing && draw_now && !control.weapon_out && !locks.fighting && !drinking {
         control.weapon_out = true;
         vats.drew_weapon = true;
+        if style.as_deref() == Some(&VatsStyle::RealTime) {
+            vats.fired = 0;
+        }
         vats.phase = Phase::Drawing;
         vats.drawing_at = Some(now);
         vats.keys.toggle = false;
@@ -2123,13 +2167,18 @@ fn update(
                     info!("vats mode: AP regeneration {what} at {now:.1} of {max:.0} AP ({damage:.1} spent)");
                 }
             }
-            if let Some(m) = regenerate(script.as_deref_mut(), &mut sim, combat.rules.ap_restore_rate, regen_seconds(sprinting, logic_held, time.delta_secs())) {
+            // Nor in real-time V.A.T.S., whose AP drain instead (`realtime`, §22).
+            let regen_dt = if v.rt.is_some() { 0.0 } else { regen_seconds(sprinting, logic_held, time.delta_secs()) };
+            if let Some(m) = regenerate(script.as_deref_mut(), &mut sim, combat.rules.ap_restore_rate, regen_dt) {
                 if v.regen_mult != Some(m) && (v.regen_mult.is_some() || m != 1.0) {
                     info!("vats mode: AP regenerates at {m:.2} x (the Action Point Regen perks)");
                 }
                 v.regen_mult = Some(m);
             }
-            if keys.toggle {
+            // Real Time starts or ends at once; a drink in hand turns the start down as the rest.
+            if keys.toggle && (v.rt.is_some() || (*style == VatsStyle::RealTime && !drinking)) {
+                v.rt_ask = true;
+            } else if keys.toggle {
                 let allowed = playing && !dead && !held && !locks.fighting;
                 if allowed && drinking {
                     info!("vats mode: turned down, {}", crate::seamless::fade::LockHolder::Drink.why());
@@ -2165,6 +2214,9 @@ fn update(
                 v.phase = Phase::Off;
                 v.put_away |= std::mem::take(&mut v.drew_weapon);
                 info!("vats mode: entering cancelled");
+            } else if anim.ready && control.weapon_out && *style == VatsStyle::RealTime {
+                v.phase = Phase::Off;
+                v.rt_ask = true;
             } else if anim.ready && control.weapon_out {
                 v.phase = Phase::Off;
                 (v.style, v.classic.scale) = (*style, classic::clock_scale(slowdown.0));
@@ -2501,7 +2553,8 @@ fn validate_enter(
     // Classic VATS permits entering at 0 AP to inspect targets and limb conditions while
     // still enforcing loaded rounds; queueing checks AP per attack. Dead Eye keeps its
     // AP-on-entry refusal.
-    let check_ap = if style == VatsStyle::Classic { f32::INFINITY } else { ap_now };
+    // Real Time checks the per-round cost in realtime::frame.
+    let check_ap = if style != VatsStyle::DeadEye { f32::INFINITY } else { ap_now };
     queue.check_costing(check_ap, min_cost).map_err(Refusal::message)?;
     // The player's tweak: entering costs Action Points, and is refused without them [design: docs/design/tweaks.md].
     let entry_ap = script.as_deref().and_then(|s| s.rt.as_ref()).map_or(0.0, |rt| rt.game.tweaks.vats_entry_ap);
@@ -3856,6 +3909,7 @@ fn preview(
             }
         }
     };
+    let target = realtime::preview_actor(v.real_time_active(), target, script.as_deref());
     let mut pv = std::mem::take(&mut v.preview);
     if target != pv.target || v.now - pv.built_at >= PREVIEW_REBUILD {
         let changed = target != pv.target;
@@ -5259,7 +5313,7 @@ impl VatsMode {
     /// The preview labels to draw (§17.5), while marking only: each shown part's point,
     /// its text and whether the crosshair is on it.
     fn previewed(&self) -> impl Iterator<Item = (&PreviewPart, [f32; 3])> {
-        let on = self.phase == Phase::Marking;
+        let on = self.phase == Phase::Marking || self.rt.is_some();
         self.preview.parts.iter().filter(move |p| on && p.shown).map(|p| (p, p.spot.point))
     }
 }
@@ -5498,6 +5552,7 @@ impl Plugin for VatsModePlugin {
             .add_systems(Startup, spawn_marks)
             .add_systems(Update, read_keys.in_set(VatsReadKeys).in_set(crate::player::MoveStep::Vats).after(crate::control::enforce_locks).after(crate::player::encumbered_walks))
             .add_systems(Update, update.in_set(PlaySet::Activation).in_set(VatsUpdate).after(crate::activate::activate).before(crate::combat::CombatSteps).before(crate::combat::fire))
+            .add_systems(Update, (realtime::frame, realtime::hold_b).chain().in_set(PlaySet::Activation).after(VatsUpdate).before(crate::combat::CombatSteps).before(crate::combat::fire))
             .add_systems(Update, (draw_marks, draw_labels, draw_previews.after(crate::tiles::vats_menu::write_system)).after(PlaySet::Activation))
             .add_systems(Last, report);
     }
