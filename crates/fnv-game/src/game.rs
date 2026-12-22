@@ -4963,13 +4963,20 @@ impl<'a> Game<'a> {
             self.start_quest(q);
         }
         let qst = self.quest(q);
-        qst.stages_done.insert(stage);
+        let repeated = !qst.stages_done.insert(stage);
+        let running = qst.running;
         if let Some(cur) = qst.current_stage {
             if stage >= qst.stages_done.iter().next_back().copied().unwrap_or(stage) {
                 qst.current_stage = None;
             } else if stage > cur {
                 qst.current_stage = Some(stage);
             }
+        }
+        // Replaying a repeatable stage can restart a helper without changing stages_done.
+        if repeated && running && self.coop_replaying
+            && def.script.and_then(|s| data.enabled_script(s)).is_some_and(|u| u.has_block(event::GAME_MODE))
+        {
+            self.coop_replay_hold.insert(q);
         }
         // Joint progression: the guests here claim it (`crate::coop_joint`).
         self.coop_joint_stage(q, stage);

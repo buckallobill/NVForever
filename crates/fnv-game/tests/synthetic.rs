@@ -6464,6 +6464,25 @@ fn replay_holds_a_quest_a_result_moves_though_no_claim_names_it() {
 }
 
 #[test]
+fn replay_restarts_a_helper_on_a_repeated_stage_without_paying_again() {
+    let mut f = replay_fixture();
+    let fast = FormId(QUEST + 2);
+    f.data.quests.get_mut(&fast).unwrap().flags |= fnv_game::quest::ALLOW_REPEATED_STAGES;
+    let mut g = game(&f);
+    g.new_game();
+    g.cfg.frame_seconds = 0.25;
+    assert!(g.set_stage(fast, 10));
+    assert!(g.stop_quest(fast));
+    let xp = g.player.xp;
+    replay_stage(&mut g, q(), 30);
+    g.tick();
+    assert_eq!(g.var(InstKey::Quest { quest: fast }, 1), Value::Num(1.0));
+    assert_eq!(g.player.xp, xp);
+    g.tick();
+    assert_eq!(g.player.xp, xp + 7.0);
+}
+
+#[test]
 fn replay_completion_does_not_claim_a_hosts_live_script_xp() {
     use fnv_game::coop_rewards::{QuestReward, SCRIPT_XP};
     let f = replay_fixture();
