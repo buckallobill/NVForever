@@ -821,6 +821,17 @@ impl Plugin for CoopPlugin {
             // Like send_uses, consume pickup notices outside a lobby too, so the first
             // shared frame cannot claim an item picked up in single player.
             .add_systems(Update, loot::tick.after(replication::replicate).before(follow_looks))
+            // Always, for the same reason: what a guest takes for itself is kept with its save.
+            .init_resource::<nvf_play::save::GuestLoot>()
+            .add_message::<nvf_play::crime::ItemsTaken>()
+            .add_systems(
+                Update,
+                nvf_play::save::remember_guest_loot
+                    .after(nvf_play::PlaySet::Sync)
+                    .after(games::sync_lobby_settings)
+                    .after(progress::progress)
+                    .before(nvf_play::save::SaveSnapshotSystems),
+            )
             .add_systems(Update, traps::traps.after(replication::replicate).run_if(coop_runs))
             .add_systems(Update, (replication::dismember_out.before(replication::replicate), replication::dismember_in.after(replication::replicate)).run_if(coop_runs))
             .add_systems(Update, (replication::blasts_out.before(replication::replicate), replication::blasts_in.after(replication::replicate)).run_if(coop_runs))

@@ -695,6 +695,9 @@ pub struct World<'a> {
     time_global_ids: TimeGlobalIds,
     /// Unloaded cells and the GameDaysPassed at which they were unloaded.
     detached_cells: BTreeMap<FormId, f32>,
+    // Only during a private guest visit. Neither belongs in a world snapshot.
+    guest_kept: BTreeMap<FormId, BTreeMap<FormId, Option<f32>>>,
+    guest_refills: Option<BTreeSet<FormId>>,
     /// Quest-item flags set at run time (`set_quest_object`); they replace the record's.
     quest_objects: BTreeMap<FormId, bool>,
     /// Default-open flags set at run time (`set_default_open`); they replace the placement's ONAM flag.
@@ -855,6 +858,8 @@ impl<'a> World<'a> {
             fine_clock: clock::FineClock::default(),
             time_global_ids: TimeGlobalIds { hour: forms.by_edid(clock::GAME_HOUR), days_passed: forms.by_edid(clock::GAME_DAYS_PASSED) },
             detached_cells: BTreeMap::new(),
+            guest_kept: BTreeMap::new(),
+            guest_refills: None,
             quest_objects: BTreeMap::new(),
             default_open: BTreeMap::new(),
             leveled_added: BTreeMap::new(),
@@ -2768,6 +2773,7 @@ impl<'a> World<'a> {
     /// The engine unloads `cell` (the player left it).
     pub fn detach_cell(&mut self, cell: FormId) -> Result<(), SimError> {
         let now = self.calendar()?.days_passed;
+        self.forget_guest_containers(cell);
         self.detached_cells.insert(cell, now);
         Ok(())
     }
@@ -2785,6 +2791,37 @@ impl<'a> World<'a> {
         self.detached_cells.get(&cell).copied()
     }
 
+    /// Watch actual refills so a guest can forget just those takes before the next save.
+    pub fn guest_refills(&mut self, private: bool) -> BTreeSet<FormId> {
+        if private {
+            std::mem::take(self.guest_refills.get_or_insert_with(BTreeSet::new))
+        } else {
+            self.guest_kept.clear();
+            self.guest_refills = None;
+            BTreeSet::new()
+        }
+    }
+
+    /// A solo absence that started before this visit must not refill recent guest loot.
+    pub fn keep_guest_container(&mut self, cell: FormId, id: FormId) {
+        if self.detached_cells.contains_key(&cell) {
+            self.guest_kept.entry(cell).or_default().insert(id, None);
+        }
+    }
+
+    /// Update only an outstanding first attachment, never arm a later one.
+    pub fn date_guest_container(&mut self, id: FormId, day: Option<f32>) {
+        let Some(cell) = self.placed.get(id).and_then(|p| p.cell) else { return };
+        if let Some(date) = self.guest_kept.get_mut(&cell).and_then(|m| m.get_mut(&id)) {
+            *date = day;
+        }
+    }
+
+    /// A scripted reset wins even if a timed reset is due on the same entry.
+    pub fn forget_guest_containers(&mut self, cell: FormId) {
+        self.guest_kept.remove(&cell);
+    }
+
     /// The engine loads `cell` again. If it stayed unloaded for at least
     /// `respawn_hours`, the containers in it whose base has the Respawns flag go back
     /// to their authored state: their next use rolls new contents, and anything left in
@@ -2800,6 +2837,7 @@ impl<'a> World<'a> {
     /// caller (so `fnv-game` can include session `SetZoneFlag` and `SetCellEncounterZone`
     /// overrides alongside saved `SetZoneRespawns`).
     pub fn attach_cell_with_never_resets(&mut self, cell: FormId, never_resets: bool) -> Result<Vec<FormId>, SimError> {
+        let kept = self.guest_kept.remove(&cell);
         let Some(since) = self.detached_cells.remove(&cell) else { return Ok(Vec::new()) };
         let now = self.calendar()?.days_passed;
         // GameDaysPassed is an f32 global, so an exact delay can come out a hair short
@@ -2813,13 +2851,25 @@ impl<'a> World<'a> {
         if never_resets {
             return Ok(Vec::new());
         }
-        Ok(self.reset_containers(cell))
+        let hours = f64::from(self.respawn_hours());
+        Ok(self.refill_containers(cell, |id| {
+            match kept.as_ref().and_then(|entries| entries.get(id)) {
+                None => true,
+                Some(None) => false,
+                Some(Some(day)) => (f64::from(now) - f64::from(*day)) * 24.0 + 1e-3 >= hours,
+            }
+        }))
     }
 
     /// The containers of `cell` whose base has the Respawns flag go back to their
     /// authored state now, as [`World::attach_cell`] does after the respawn delay (a
     /// script's ResetInterior). Returns the containers reset.
     pub fn reset_containers(&mut self, cell: FormId) -> Vec<FormId> {
+        self.forget_guest_containers(cell);
+        self.refill_containers(cell, |_| true)
+    }
+
+    fn refill_containers(&mut self, cell: FormId, refill: impl Fn(&FormId) -> bool) -> Vec<FormId> {
         let reset: Vec<FormId> = self
             .placed
             .by_cell
@@ -2827,8 +2877,11 @@ impl<'a> World<'a> {
             .into_iter()
             .flatten()
             .copied()
-            .filter(|id| self.refs.get(id).is_some_and(|s| self.container_respawns(s.base)))
+            .filter(|id| self.refs.get(id).is_some_and(|s| self.container_respawns(s.base)) && refill(id))
             .collect();
+        if let Some(ids) = &mut self.guest_refills {
+            ids.extend(reset.iter().copied());
+        }
         for id in &reset {
             if let Some(t) = self.touched.as_mut() {
                 t.insert(*id);

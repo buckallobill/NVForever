@@ -93,3 +93,37 @@ writes them, and a load gives it none (test:
 The map markers' round trip (join, find places beside the host, leave, load the guest's
 own save, join again) is `a_guests_map_markers_survive_joining_leaving_and_joining_again`
 (`nvf_play::save`) [design].
+
+### What a guest took, when it comes back (#6098) [design]
+
+A guest's save is its own game, so what it took in the host's world would be there again at its
+next visit. With the host's **Shared loot** off (each player loots their own copy,
+docs/design/coop-social.md), what a guest took stays taken for that guest:
+
+- A private join hides picked-up placed items. A container in the frozen solo snapshot
+  gets ceilings only on the forms taken. For a new roll, keep the last remainder too
+  (including empty), even if replication materializes the reference before restore.
+  Depositing and taking the same form cannot raise its ceiling.
+- [design] A quest item the character no longer carries stays available at its source.
+  Keep uncarried quest gear in a fresh roll and recover one missing copy of a taken
+  quest form there. This favors access over uniqueness after storage or a hand-in.
+  The current quest flag and inventory are the evidence available to this rule.
+- A respawning container in a resettable cell loses its ceiling on a return after
+  `iHoursToRespawnCell` since the take on the host clock. Normal cell resets govern
+  actual refill. Taking another item while the cell stays loaded keeps earlier
+  limits. A real refill clears only the refilled containers' history. If the frozen
+  solo game already had the cell unloaded, the first entry keeps recent or undated
+  restored contents through a timed reset. Other containers and actors reset as
+  usual. A scripted reset still wins. No cell timestamp changes. If the clock is
+  late, apply history conservatively at join and date new takes at the first available
+  host time, possibly on a later visit. Never replay again when the clock arrives.
+- Use `engine.extra.guest_loot` by host key, including a session peer key for address
+  joins when available. Keyless visits share `direct`. Old mixed records cannot be
+  attributed to individual peers. Campaigns using one key share history. Quest sync
+  still requires its proven key. Only a private start replays history. Switching
+  sharing off keeps the current copy (coop-social.md). Solo and host play never replay.
+- [design] Allow 32 hosts per character, 2,048 references and 4,096 combined item rows
+  per host, and up to 1,000,000 units per stack. Log and skip excess updates, keeping
+  existing history. Ignore oversized histories on load and skip invalid containers.
+- Excludes bodies, deposits after the last take, and reconstruction of condition and
+  mods. Older saves without this optional record start empty.
