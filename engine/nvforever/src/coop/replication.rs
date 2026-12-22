@@ -1519,7 +1519,7 @@ fn guest_side(commands: &mut Commands, coop: &mut Coop, sim: &mut nvf_play::sim:
             Event::Reliable { item, .. } => {
                 if let Some(changes) = repl::unpack_changes(&item) {
                     for c in changes {
-                        if local_clone_ref(&sim.world, c.reference) {
+                        if local_clone_ref(&sim.world, c.reference) && !takes_retired_number(&sim.world, &c) {
                             continue;
                         }
                         // What this game's physics carries is its own until it is put
@@ -1840,11 +1840,18 @@ fn local_clone_ref(world: &fnv_sim::World, reference: u32) -> bool {
     world.peek(FormId(reference)).is_some_and(|state| is_clone_alias(state.base))
 }
 
+/// Whether the host's change `c` makes an ordinary reference under the number of a
+/// temporary clone this game has deleted since it was started or loaded: the clone is gone
+/// but its state is still here, and nothing else of the host's may touch it (#9436).
+fn takes_retired_number(world: &fnv_sim::World, c: &Change) -> bool {
+    matches!(c.value, Value::Exists { base, .. } if !is_clone_alias(FormId(base))) && world.peek(FormId(c.reference)).is_some_and(|s| s.deleted())
+}
+
 /// Apply one of the host's changes here; whether it changed anything.
 fn apply(sim: &mut nvf_play::sim::SimState, slow: &mut HashMap<u32, Slow>, c: &Change, residents: Option<&mut Residents>, commands: &mut Commands, shared_items: bool) -> bool {
     let rf = FormId(c.reference);
     let w = &mut sim.world;
-    if local_clone_ref(w, c.reference) {
+    if local_clone_ref(w, c.reference) && !(takes_retired_number(w, c) && w.retire_deleted(rf)) {
         return false;
     }
     match &c.value {
@@ -3450,6 +3457,24 @@ mod tests {
         before.sim.deleted_created.insert(id, alias);
         before.retired_scene_bases.insert(alias, RetiredSceneBase { original, kind: *b"MISC", model_override: None });
         before
+    }
+
+    #[test]
+    fn a_clone_deleted_in_this_session_leaves_its_number_to_the_host() {
+        let (mut host, mut guest) = two_worlds();
+        let alias = FormId(HOST_CLONE);
+        let id = guest.world.place(alias, None, [5.0; 3], [0.0; 3], 1).unwrap();
+        let mine = host.world.place(FormId(0x4300), None, [1.0; 3], [0.0; 3], 1).unwrap();
+        assert_eq!(mine, id);
+        // Alive, it is this game's own: the host's reference stays out.
+        send_to_guest(&host, &mut guest, &[mine]);
+        assert_eq!(guest.world.peek(id).unwrap().base, alias);
+        // Deleted, and no save or load since: the host's reference takes the number.
+        guest.world.set_deleted(id, true).unwrap();
+        send_to_guest(&host, &mut guest, &[mine]);
+        let state = guest.world.peek(id).unwrap();
+        assert_eq!((state.base, state.pos, state.deleted()), (FormId(0x4300), [1.0; 3], false));
+        assert_eq!(guest.world.deleted_base(id), None);
     }
 
     #[test]
