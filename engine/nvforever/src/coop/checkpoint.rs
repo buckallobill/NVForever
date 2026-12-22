@@ -49,6 +49,12 @@
 //! there too [design, owner 2026-12-11: with shared progression the guest is stripped with
 //! the host and gets the gear back with the host's].
 //!
+//! **In step with the host's world.** A host that loads a save starts a new run, which may stand
+//! before the strip, after it or past the give-back, while its guests still hold what they handed
+//! over. So the host looks once at each guest that takes its place in the run (and again when its
+//! stream started anew): with the host's player stripped, the guest is told of the give-back when
+//! it comes; otherwise its own comes back at once ([`strips_in_step`]).
+//!
 //! **At the door, the host's verdict.** A guest that comes into a place with a weapon check
 //! without the host is disarmed at the door, as the guard would have it; one that comes in
 //! where the host's player is going is not (the host's check decides there), and where the
@@ -67,12 +73,13 @@
 //! comes in later and is checked, a guest disarmed at the door keeps its own hand-over
 //! ([`skip_host_part`]).
 
-use super::{Coop, Place};
+use super::{Coop, Peer, Place};
 use bevy::prelude::*;
 use fnv_sim::FormId;
+use nvf_coop::net::more_flag;
 use nvf_coop::repl::Effect;
 use nvf_play::{script::ScriptState, Location};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 /// How long after the host's check a player coming in still answers with the party
 /// (seconds): the greeting's length [design: the greeter's lines play about this long].
@@ -124,15 +131,16 @@ impl Parties {
     }
 
     /// Guests that came into a party's place while its greeting still plays: they answer
-    /// with it. The effects to send them.
-    pub fn late(&mut self, now: f32, guests: &[(u8, Place)], sharing: &[u8]) -> Vec<(u8, Effect)> {
+    /// with it. The effects to send them. `shares`: whether a guest shares the story of the
+    /// strip at a container with the host (a weapon check does not ask).
+    pub fn late(&mut self, now: f32, guests: &[(u8, Place)], shares: impl Fn(u32, u8) -> bool) -> Vec<(u8, Effect)> {
         let mut out = Vec::new();
         for party in &mut self.0 {
             if now - party.at > PARTY_WINDOW {
                 continue;
             }
             for &(id, place) in guests {
-                if place == party.place && answers(party.code, id, sharing) && party.members.insert(id) {
+                if place == party.place && (!fnv_game::coop::is_whole_gear_strip(party.code) || shares(party.container, id)) && party.members.insert(id) {
                     out.push((id, Effect::Checkpoint { container: party.container, code: party.code, except: party.except, back: false }));
                 }
             }
@@ -149,6 +157,25 @@ impl Parties {
         self.0.retain(|p| !p.members.is_empty() || now - p.at <= PARTY_WINDOW);
     }
 
+    /// The player in slot `id` left or started its game again: it answered nothing yet.
+    pub fn forget(&mut self, id: u8) {
+        for p in &mut self.0 {
+            p.members.remove(&id);
+        }
+    }
+
+    /// The host's player is stripped at `container` already (a save loaded after the strip, or a
+    /// guest that joined since): `id` is told of the give-back too. No window: it hands nothing
+    /// over now.
+    pub fn told_of_return(&mut self, container: u32, id: u8) {
+        match self.0.iter_mut().find(|p| p.container == container && p.at == f32::NEG_INFINITY) {
+            Some(p) => {
+                p.members.insert(id);
+            }
+            None => self.0.push(Party { container, code: -1, except: 0, at: f32::NEG_INFINITY, place: Place::Interior(0), members: BTreeSet::from([id]) }),
+        }
+    }
+
     /// The container gave the host's player's things back: the party is over and each member is
     /// told (its own game returns its own at its door out, [`host_back_returns`]).
     pub fn give_back(&mut self, container: u32) -> Vec<(u8, Effect)> {
@@ -161,6 +188,33 @@ impl Parties {
             false
         });
         out
+    }
+}
+
+/// The host's: the checkpoint effects on their way to one guest each. They are events, not
+/// state: one its full reliable stream refuses waits here and goes again, before any later one
+/// to the same guest; another guest's are not held up.
+#[derive(Debug, Default)]
+pub(super) struct PendingChecks(BTreeMap<u8, VecDeque<Effect>>);
+
+impl PendingChecks {
+    pub fn push(&mut self, id: u8, effect: Effect) {
+        self.0.entry(id).or_default().push_back(effect);
+    }
+
+    /// The player in slot `id` left or started its game again: nothing waits for it.
+    pub fn forget(&mut self, id: u8) {
+        self.0.remove(&id);
+    }
+
+    /// Send what waits through `send` (false: refused), for each guest up to the first refused.
+    pub fn flush(&mut self, mut send: impl FnMut(u8, &Effect) -> bool) {
+        self.0.retain(|&id, effects| {
+            while effects.front().is_some_and(|e| send(id, e)) {
+                effects.pop_front();
+            }
+            !effects.is_empty()
+        });
     }
 }
 
@@ -254,6 +308,14 @@ pub(super) fn back_due(held: &mut BTreeMap<u32, Held>, guest: bool, checked: &[u
     Back::Doors(settle(held, indoors))
 }
 
+/// Where the host counts a guest for its checks: the place it was last heard in, and none while
+/// that place is not where it stands: out of touch, still joining (its own save's place), or
+/// behind a loading screen (the place it is leaving).
+pub(super) fn placed_guest(id: u8, peer: &Peer) -> Option<(u8, Place)> {
+    let state = peer.newest()?;
+    (!peer.lost && !state.loading() && state.more & more_flag::JOINING == 0).then_some((id, state.place))
+}
+
 /// The host's: where each guest in its place in the session was last heard, to tell when one
 /// comes into a place.
 #[derive(Debug, Default)]
@@ -262,6 +324,12 @@ pub(super) struct Doors {
 }
 
 impl Doors {
+    /// The player in slot `id` left or started its game again: the next place it is heard in
+    /// is a coming in.
+    pub fn forget(&mut self, id: u8) {
+        self.seen.remove(&id);
+    }
+
     /// The guests heard in an interior they were not heard in before, each with that interior
     /// (`guests`: where each is heard now; `known`: the ids of the players the host has that
     /// are in their place in the session; the others, gone or joining, are forgotten). The
@@ -535,6 +603,31 @@ pub(super) fn strip_opened(coop: Res<Coop>, mut opened: MessageReader<nvf_play::
     }
 }
 
+/// The host's, once for each guest that takes its place in this run: what the guest may still
+/// hold in each whole-gear strip container follows the world the host plays. The host's player
+/// stripped there (`fnv_game::Game::coop_host_stripped_in`): the guest is told when the container
+/// gives the host's back. Not stripped (a save from before the strip, or the gear given back
+/// while the guest was away): the guest gets its own back now, which does nothing for one that
+/// holds nothing [design: held gear always comes back]. Not while a load is being put back.
+pub(super) fn strips_in_step(mut coop: ResMut<Coop>, mut script: Option<ResMut<ScriptState>>, sim: Option<Res<nvf_play::sim::SimState>>, loading: Option<Res<nvf_play::save::PendingEngine>>) {
+    if !coop.is_host() || loading.is_some() {
+        return;
+    }
+    let new: Vec<u8> = coop.peers.iter().filter_map(|(&id, p)| placed_guest(id, p)).map(|(id, _)| id).filter(|id| !coop.repl.strips_told.contains(id)).collect();
+    if new.is_empty() {
+        return;
+    }
+    let (Some(rt), Some(sim)) = (script.as_deref_mut().and_then(|s| s.rt.as_mut()), sim) else { return };
+    for c in rt.game.coop_strip_containers() {
+        let stripped = rt.game.coop_host_stripped_in(&sim.world, c);
+        for &id in &new {
+            info!("co-op: the strip container {c} and player {}: {}", id + 1, if stripped { "the host is stripped, its own come back with the host's" } else { "the host is not stripped, anything it holds comes back" });
+            coop.repl.strip_in_step(id, c.0, stripped);
+        }
+    }
+    coop.repl.strips_told.extend(new);
+}
+
 /// What [`guest_door`] keeps between frames: the load order's weapon checks.
 #[derive(Default)]
 pub(super) struct Casinos {
@@ -596,6 +689,83 @@ mod tests {
     const STREET: Place = Place::Exterior(0x20);
     const BOX: u32 = 0x30;
 
+    #[test]
+    fn a_guest_joining_or_behind_a_loading_screen_is_checked_once_it_stands_there() {
+        use nvf_coop::net::PlayerState;
+        for bit in [more_flag::JOINING, more_flag::LOADING] {
+            let mut peer = Peer::default();
+            let mut state = PlayerState::at(CASINO, [0.0; 3], 0.0);
+            state.more |= bit;
+            peer.samples.push_back((0.0, state));
+            let guests: Vec<_> = placed_guest(1, &peer).into_iter().collect();
+            let mut parties = Parties::default();
+            assert!(parties.check(0.0, CASINO, BOX, 40, 0, (&guests, &[])).is_empty());
+            assert!(parties.late(1.0, &guests, |_, _| false).is_empty());
+
+            state.more &= !bit;
+            peer.samples.push_back((2.0, state));
+            let guests: Vec<_> = placed_guest(1, &peer).into_iter().collect();
+            assert_eq!(Doors::default().entered(&guests, &[1]), [(1, 0x10)]);
+            assert_eq!(ids(&parties.late(2.0, &guests, |_, _| false)), [1]);
+            peer.lost = true;
+            assert_eq!(placed_guest(1, &peer), None);
+        }
+    }
+
+    #[test]
+    fn a_refused_check_goes_again_before_a_later_one_and_holds_up_no_other_guest() {
+        let door = Effect::DoorCheck { container: BOX, cell: 0x10 };
+        let back = Effect::Checkpoint { container: BOX, code: -1, except: 0, back: true };
+        let mut pending = PendingChecks::default();
+        pending.push(1, door.clone());
+        pending.push(2, door.clone());
+        let mut sent = Vec::new();
+        pending.flush(|id, e| {
+            if id == 1 {
+                return false;
+            }
+            sent.push((id, e.clone()));
+            true
+        });
+        assert_eq!(sent, [(2, door.clone())]);
+        pending.push(1, back.clone());
+        pending.push(3, door.clone());
+        pending.forget(3);
+        for _ in 0..2 {
+            pending.flush(|id, e| {
+                sent.push((id, e.clone()));
+                true
+            });
+        }
+        assert_eq!(sent, [(2, door.clone()), (1, door), (1, back)], "once each, in order, none to a player that left");
+    }
+
+    #[test]
+    fn a_player_that_starts_its_game_again_is_checked_anew() {
+        let guests = [(1, CASINO)];
+        let mut doors = Doors::default();
+        assert_eq!(doors.entered(&guests, &[1]), [(1, 0x10)]);
+        assert!(doors.entered(&guests, &[1]).is_empty());
+        doors.forget(1);
+        assert_eq!(doors.entered(&guests, &[1]), [(1, 0x10)]);
+        let mut parties = Parties::default();
+        assert_eq!(ids(&parties.check(0.0, CASINO, BOX, 40, 0, (&guests, &[]))), [1]);
+        parties.forget(1);
+        assert_eq!(ids(&parties.late(1.0, &guests, |_, _| false)), [1]);
+    }
+
+    #[test]
+    fn a_guest_told_of_the_hosts_older_strip_gets_its_own_back_with_the_hosts_and_hands_nothing_over() {
+        let mut p = Parties::default();
+        p.told_of_return(BOX, 1);
+        p.told_of_return(BOX, 2);
+        p.told_of_return(BOX, 2);
+        assert!(p.late(0.0, &[(3, Place::Interior(0))], |_, _| true).is_empty(), "no window");
+        p.prune(0.0, &[1, 2]);
+        assert_eq!(ids(&p.give_back(BOX)), [1, 2]);
+        assert!(p.give_back(BOX).is_empty());
+    }
+
     fn ids(v: &[(u8, Effect)]) -> Vec<u8> {
         v.iter().map(|(i, _)| *i).collect()
     }
@@ -635,15 +805,15 @@ mod tests {
         p.check(100.0, CASINO, BOX, 40, 0, (&[(1, CASINO)], &[]));
         // Player 2 walks in 5 s later: handed over, once.
         let guests = [(1, CASINO), (2, CASINO)];
-        assert_eq!(ids(&p.late(105.0, &guests, &[])), vec![2]);
-        assert!(p.late(106.0, &guests, &[]).is_empty(), "no second dialogue, no second hand-over");
+        assert_eq!(ids(&p.late(105.0, &guests, |_, _| false)), vec![2]);
+        assert!(p.late(106.0, &guests, |_, _| false).is_empty(), "no second dialogue, no second hand-over");
     }
 
     #[test]
     fn a_guest_coming_in_after_the_greeting_is_not_in_the_party() {
         let mut p = Parties::default();
         p.check(100.0, CASINO, BOX, 40, 0, (&[(1, CASINO)], &[]));
-        assert!(p.late(100.0 + PARTY_WINDOW + 1.0, &[(2, CASINO)], &[]).is_empty());
+        assert!(p.late(100.0 + PARTY_WINDOW + 1.0, &[(2, CASINO)], |_, _| false).is_empty());
     }
 
     #[test]
@@ -689,7 +859,7 @@ mod tests {
         p.check(100.0, CASINO, BOX, 40, 0, (&[], &[]));
         let now = 100.0 + PARTY_WINDOW + 60.0;
         p.prune(now, &[1]);
-        let late = p.late(now, &[(1, CASINO)], &[]);
+        let late = p.late(now, &[(1, CASINO)], |_, _| false);
         assert!(late.is_empty(), "the greeting is over: no party for it");
         // The host's game says its player's weapons are at the container (its record of the
         // check, or a loaded save's container holding them).
@@ -710,14 +880,14 @@ mod tests {
         let cell = 0x10;
         let mut p = Parties::default();
         p.check(100.0, CASINO, BOX, 40, 0, (&[], &[]));
-        let late = p.late(105.0, &[(1, CASINO)], &[]);
+        let late = p.late(105.0, &[(1, CASINO)], |_, _| false);
         assert_eq!(ids(&late), vec![1]);
         let call = door_call(door(Some(CASINO), None, cell), true, !late.is_empty());
         assert_eq!(call, DoorCall::Party);
         assert!(!call.sends(), "one message, the party's");
         // A member that went out (its own back at its door out) and comes in again while the
         // greeting still plays is not taken by the party twice: the door takes it.
-        assert!(p.late(110.0, &[(1, CASINO)], &[]).is_empty());
+        assert!(p.late(110.0, &[(1, CASINO)], |_, _| false).is_empty());
         assert_eq!(door_call(door(Some(CASINO), None, cell), true, false), DoorCall::HostDisarmed);
     }
 
@@ -760,7 +930,7 @@ mod tests {
         assert_eq!(ids(&sent), vec![1], "3 plays its own story, 2 is not there");
         assert!(sent.iter().all(|(_, e)| matches!(e, Effect::Checkpoint { container: BOX, code: -1, back: false, .. })));
         // A sharing guest coming in at once answers with it; one that does not share, not.
-        assert_eq!(ids(&p.late(105.0, &[(2, CASINO), (4, CASINO)], &[2])), vec![2]);
+        assert_eq!(ids(&p.late(105.0, &[(2, CASINO), (4, CASINO)], |_, id| id == 2)), vec![2]);
         // The host's gear given back: each member's comes back with it.
         assert_eq!(ids(&p.give_back(BOX)), vec![1, 2]);
     }

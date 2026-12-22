@@ -1778,6 +1778,46 @@ impl Game<'_> {
         self.strip_containers.get_or_insert_with(|| strip_containers_of(data)).contains(&container)
     }
 
+    /// The load order's whole-gear strip containers ([`strip_containers_of`]).
+    pub fn coop_strip_containers(&mut self) -> BTreeSet<FormId> {
+        let data = self.data;
+        self.strip_containers.get_or_insert_with(|| strip_containers_of(data)).clone()
+    }
+
+    /// The strip containers whose story is a questline a guest can sit out, each with that
+    /// quest's lines (Hidden Valley's VMS55, Dead Money's NVDLC01MQ01): a guest that sits one
+    /// out plays its own story there and is not stripped with the host [design].
+    pub fn coop_strip_lines(&self) -> Vec<(FormId, crate::coop_questlines::Mask)> {
+        [("HVStripContainer", "VMS55"), ("NVDLC01PlayerEquipmentContainerRef", "NVDLC01MQ01")]
+            .into_iter()
+            .filter_map(|(container, quest)| Some((self.data.by_edid(container)?, self.coop_questlines().lines_of(self.data.by_edid(quest)?))))
+            .collect()
+    }
+
+    /// The host's: whether its player's gear is in strip container `container` of the played
+    /// `world`: this run saw it go in, or a loaded save stands between the strip and the way out
+    /// by its quest (VMS55 stage 1 or 2 done; NVDLC01MQ01 stage 5 done and NVDLC01MQ03 stage 100
+    /// not) with things in the container. Read from a save, it is recorded, so the container
+    /// giving the host's back tells the guests. Any other container a save holds things in is
+    /// not known for a strip: its guests get their own back rather than wait for nothing [design].
+    pub fn coop_host_stripped_in(&mut self, world: &fnv_sim::World<'_>, container: FormId) -> bool {
+        if self.coop_checkpoint_holds.contains(&container) {
+            return true;
+        }
+        let is = |edid: &str| self.data.by_edid(edid) == Some(container);
+        let done = |quest: &str, stage: i32| self.data.by_edid(quest).and_then(|q| self.quests.get(&q)).is_some_and(|st| st.stages_done.contains(&stage));
+        let at_strip = if is("HVStripContainer") {
+            done("VMS55", 1) || done("VMS55", 2)
+        } else {
+            is("NVDLC01PlayerEquipmentContainerRef") && done("NVDLC01MQ01", 5) && !done("NVDLC01MQ03", 100)
+        };
+        let stripped = at_strip && world.peek(container).and_then(|s| s.inventory.as_ref()).is_some_and(|i| i.iter().any(|(_, n)| n > 0));
+        if stripped {
+            self.coop_checkpoint_holds.insert(container);
+        }
+        stripped
+    }
+
     /// Whether a real leave from a host's game keeps Dead Money's strip and the add-on's gear:
     /// the same rule as a solo load ([`Game::coop_strip_kept_on_solo_load`]), asked of the
     /// world the leaving save loads into. That is the character's own world with its claimed

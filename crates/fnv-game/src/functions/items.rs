@@ -231,10 +231,11 @@ fn remove_all_items_now(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, Stri
             if to == FormId::PLAYER_REF && !g.coop_guest && g.coop_checkpoint_holds.remove(&from) {
                 g.coop_checkpoints.push((from, -1, None, true));
             }
-            // The host announces every successful player.RemoveAllItems <target>. The scan
-            // in strip_containers_of finds the same call when the player and target are literal
-            // forms, including the Hidden Valley and Dead Money containers.
-            if from == FormId::PLAYER_REF && to != from && !g.coop_guest && g.coop_effects.is_some() {
+            // The host announces its player's strip into a container the scripts strip the player
+            // into (`strip_containers_of`: Hidden Valley's and Dead Money's among them). Only
+            // those give a guest's gear back when they are opened, so a call with a target the
+            // scan cannot name (a mod's stash in a variable) takes no guest's gear.
+            if from == FormId::PLAYER_REF && to != from && !g.coop_guest && g.coop_effects.is_some() && g.is_strip_container(to) {
                 g.coop_checkpoints.push((to, -1, None, false));
                 g.coop_checkpoint_holds.insert(to);
             }

@@ -744,6 +744,7 @@ impl Plugin for CoopPlugin {
                         // settle on their own when the link goes, so they run always too.
                         checkpoint::guest_checkout,
                         checkpoint::guest_door,
+                        checkpoint::strips_in_step.run_if(coop_runs),
                     )
                         .chain(),
                     (scene::share_scene, downed, revive::bodies, replication::hud).chain().run_if(coop_runs),
@@ -1365,6 +1366,7 @@ impl Coop {
     /// the next frame, and their aims with them ([`draw`]).
     fn forget_peers(&mut self) {
         for (id, p) in std::mem::take(&mut self.peers) {
+            self.repl.forget_checkpoint_guest(id);
             self.strays.extend(p.references(id));
         }
     }
@@ -2633,6 +2635,7 @@ fn take_events(
     for e in link.events() {
         if let Some(id) = guest_started_over(&e, is_host) {
             forget_player(&coop.social_open, id);
+            coop.repl.forget_checkpoint_guest(id);
         }
         match e {
             Event::Welcomed(id) => {
@@ -2662,8 +2665,13 @@ fn take_events(
             Event::JoinRejected(err) => {
                 refusal = Some(err);
             }
-            // (A guest's restart: `guest_started_over` forgot its sessions above.)
-            Event::Restarted { .. } => {}
+            // A guest's restart (`guest_started_over` forgot its sessions above): where the old
+            // run stood says nothing of the new one.
+            Event::Restarted { id } => {
+                if let Some(p) = coop.peers.get_mut(&id) {
+                    p.samples.clear();
+                }
+            }
             Event::Joined { id, name } => {
                 let p = coop.peers.entry(id).or_default();
                 if !name.is_empty() && p.character.is_none() {

@@ -775,6 +775,61 @@ fn dead_moneys_local_trap_and_host_strip_use_one_guest_hold() {
     }
 }
 
+/// The host's own strip is told to its guests only into a container that gives them their own
+/// back when it is opened.
+#[test]
+fn the_host_announces_a_strip_only_into_a_strip_container() {
+    use fnv_game::functions::{lookup_name, Args, Ctx, Kind};
+    use fnv_script::vm::{ArgValue, Value};
+
+    let Some(dir) = data_dir() else { return };
+    let l = load(&dir);
+    let footlocker = l.data.by_edid("HVStripContainer").expect("the bunker's strip container");
+    let ctx = Ctx { unit: "test".into(), opcode: 0x10AD, on: Some(FormId::PLAYER_REF), self_ref: None, action_ref: None, quest: None, inst: None, in_condition: false };
+    let Some(Kind::Impl(remove_all_items)) = lookup_name("RemoveAllItems") else { panic!("missing RemoveAllItems") };
+    let args = [ArgValue::Value(Value::Ref(footlocker.0))];
+    for known in [true, false] {
+        let mut host = game(&l);
+        host.coop_effects = Some(Vec::new());
+        if !known {
+            host.strip_containers = Some([DM_CHECKPOINT].into_iter().collect());
+        }
+        host.world.add_item(FormId::PLAYER_REF, FormId(0x000E_3778), 1).unwrap();
+        remove_all_items(&mut host, &ctx, &Args(&args)).unwrap();
+        assert_eq!(host.coop_checkpoints.len(), usize::from(known), "told once: {known}");
+        assert_eq!(host.coop_checkpoint_holds.contains(&footlocker), known);
+    }
+}
+
+/// A host's loaded save says whether its player is stripped at Hidden Valley's container: the
+/// quest past the strip and things in the container, never one alone (a guest that waits for a
+/// return that cannot come would lose its gear for the session).
+#[test]
+fn a_loaded_host_is_stripped_by_its_quest_and_its_container() {
+    let Some(dir) = data_dir() else { return };
+    let l = load(&dir);
+    let footlocker = l.data.by_edid("HVStripContainer").expect("the bunker's strip container");
+    let quest = l.data.by_edid("VMS55").expect("Still in the Dark");
+    let empty = World::new(&l.forms, &l.refs, SimConfig::default());
+    let mut played = World::new(&l.forms, &l.refs, SimConfig::default());
+    played.add_item(footlocker, FormId(0x000E_3778), 1).unwrap();
+
+    let mut host = game(&l);
+    assert!(!host.coop_host_stripped_in(&played, footlocker), "before the strip");
+    host.quest(quest).stages_done.insert(1);
+    assert!(!host.coop_host_stripped_in(&empty, footlocker), "the gear taken out again");
+    assert!(host.coop_checkpoint_holds.is_empty());
+    assert!(host.coop_host_stripped_in(&played, footlocker), "between the strip and the footlocker");
+    assert!(host.coop_checkpoint_holds.contains(&footlocker), "recorded: opening it tells the guests");
+    assert!(!host.coop_host_stripped_in(&played, DM_CHECKPOINT), "Dead Money's is its own quest's");
+
+    let lines = host.coop_strip_lines();
+    for (container, key) in [(footlocker, "bos"), (DM_CHECKPOINT, "dead-money")] {
+        let bit = fnv_game::coop_questlines::bit(fnv_game::coop_questlines::index(key).unwrap());
+        assert!(lines.iter().any(|(c, m)| *c == container && m & bit != 0), "{key}: {lines:X?}");
+    }
+}
+
 /// The Hidden Valley bunker's strip (bug 217): its container is found from the scripts, a
 /// guest's gear goes in and comes back, and a solo load keeps it only with shared progression
 /// in Still in the Dark, the own world past the strip and the footlocker open to it now or
