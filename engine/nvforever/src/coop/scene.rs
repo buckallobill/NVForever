@@ -254,9 +254,10 @@ fn summon_to(place: Place, feet: [f32; 3], yaw: f32) -> (u32, u32, [f32; 3], f32
 }
 
 // A welcome and wait can precede the host's first position or the guest's own
-// save. Do not offer a trip that leash cannot take, or one into a closing lobby.
+// save. Do not offer a trip that leash cannot take (a downed guest's waits for the
+// revive, with the host's place of now), or one into a closing lobby.
 fn story_ready(coop: &Coop, kept: bool, typing: bool) -> bool {
-    kept && !typing && coop.host.is_some() && !coop.ended && !coop.parting && matches!(coop.leaving, super::leave::Leaving::No)
+    kept && !typing && coop.host.is_some() && coop.downed_at.is_none() && !coop.ended && !coop.parting && matches!(coop.leaving, super::leave::Leaving::No)
 }
 
 /// A guest's story offer on the screen (`nvf_play::coop_social::Social::story`) and its
@@ -970,6 +971,9 @@ mod tests {
         assert!(!story_ready(&guest, false, false), "own game still being kept");
         assert!(!story_ready(&guest, true, true), "already typing when a wait arrives");
         assert!(story_ready(&guest, true, false));
+        guest.downed_at = Some(0.0);
+        assert!(!story_ready(&guest, true, false), "down where it fell");
+        guest.downed_at = None;
         guest.parting = true;
         assert!(!story_ready(&guest, true, false));
     }

@@ -657,7 +657,7 @@ fn coop_runs(coop: Res<Coop>) -> bool {
 }
 
 fn add_story_offer(app: &mut App) {
-    app.add_systems(Update, scene::story_offer.after(scene::share_scene).run_if(coop_runs));
+    app.add_systems(Update, scene::story_offer.after(downed).run_if(coop_runs));
 }
 
 impl Plugin for CoopPlugin {
