@@ -431,6 +431,21 @@ impl GameRule for Companions {
     }
 }
 
+/// A guest's audio message: its Pip-Boy station or the stations it hears, table 0, within
+/// the layout's bounds. The clock and the stations' lines are the host's to say.
+struct Audio;
+
+const _: () = assert!(game::AUDIO == action::AUDIO);
+
+impl GameRule for Audio {
+    fn check(&self, _: &Ctx, _: u8, table: u32, blob: &[u8]) -> Verdict {
+        if table != 0 || !nvf_play::coop_audio::guest_may_send(blob) {
+            return Verdict::Drop(Reason::Rule("audio: not a guest's station message"));
+        }
+        Verdict::Accept
+    }
+}
+
 /// A guest's skip of the host's scene (`nvf_play::coop_skip`): only a press, and only to
 /// the host (table 0); the offers, skips and ends are the host's alone.
 struct Skip;
@@ -483,6 +498,9 @@ pub(super) fn host_rules(open: Open) -> Actions {
     a.register(game::SKIP, Rate { burst: 4.0, per_sec: 1.0 }, Box::new(Skip));
     // The co-op matches' asks (`super::matches`).
     super::matches::register(&mut a);
+    // [design: the guest's own Pip-Boy station on a change and every few seconds, its heard
+    // stations every few seconds; the clock and the lines are the host's only.]
+    a.register(game::AUDIO, Rate { burst: 8.0, per_sec: 2.0 }, Box::new(Audio));
     // [design: a drinking contest's steering goes 12 times a second; answers, a leave and the rest are a
     // few a minute.]
     a.register(game::DRINK, Rate { burst: 30.0, per_sec: 20.0 }, Box::new(super::drink::Drink::new(open.clone())));
@@ -511,6 +529,10 @@ pub(super) fn pump(mut coop: ResMut<Coop>, mut tables: ResMut<Tables>, mut heard
     let host = link.is_host();
     let names = coop.peers.iter().map(|(&id, p)| (id, label(id, &p.name))).chain(me.map(|id| (id, coop.name.clone()))).collect();
     let on = me.is_some();
+    let radio_sync = on && link.radio_sync();
+    if tables.radio_sync != radio_sync {
+        tables.radio_sync = radio_sync;
+    }
     let chat = on && link.supports_peer(0, nvf_coop::net::CHAT_FEATURE);
     let mut chat_peers: Vec<u8> = if host && chat {
         std::iter::once(0)
@@ -577,7 +599,7 @@ pub(super) fn pump(mut coop: ResMut<Coop>, mut tables: ResMut<Tables>, mut heard
             // Admitted by the guard already; to the other guests, the sender stamped.
             let a = action::relay(id, a);
             // A guest's party-mode request and chat parts are the host's alone to take.
-            if let Some(item) = a.encode().filter(|_| a.game != game::PARTY && a.game != game::CHAT) {
+            if let Some(item) = a.encode().filter(|_| relays_to_guests(&a)) {
                 for &guest in coop.peers.keys().filter(|&&g| g != id && g != 0) {
                     if !link.send_reliable(Some(guest), item.clone()) {
                         warn!("co-op actions: player {}'s stream refused a relayed action (full)", guest + 1);
@@ -596,9 +618,28 @@ pub(super) fn pump(mut coop: ResMut<Coop>, mut tables: ResMut<Tables>, mut heard
     }
 }
 
+/// Whether the host passes a guest's action on to the other guests: not a party-mode request or
+/// a chat part (the host's alone), nor a guest's heard-stations list (only the host reads it).
+fn relays_to_guests(a: &Action) -> bool {
+    a.game != game::PARTY && a.game != game::CHAT && !(a.game == game::AUDIO && nvf_play::coop_audio::is_heard(&a.blob))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_host_keeps_a_guests_heard_list_from_the_other_guests() {
+        let act = |blob: Vec<u8>| Action { game: game::AUDIO, from: 1, table: 0, blob };
+        // Message::Heard: tag 2, a count, then the references (little endian).
+        let heard = vec![2, 2, 0, 0x10, 0, 0, 0, 0x20, 0, 0, 0];
+        assert!(!relays_to_guests(&act(heard)), "the Heard list stays with the host");
+        // Message::PipBoy: tag 3, the station.
+        let pipboy = vec![3, 7, 0, 0, 0];
+        assert!(relays_to_guests(&act(pipboy)), "a Pip-Boy station goes to the others");
+        assert!(!relays_to_guests(&Action { game: game::PARTY, from: 1, table: 0, blob: vec![1] }));
+        assert!(!relays_to_guests(&Action { game: game::CHAT, from: 1, table: 0, blob: vec![1] }));
+    }
 
     /// Plain units: no condition, no mods.
     const P: Units = Units { at: None, mods: 0 };
@@ -868,6 +909,17 @@ mod tests {
             assert_eq!(ok(make(nonce, 0x100, 21_476, PRICE_MAX, deal())), refused, "just over it");
             assert_eq!(ok(make(nonce, 0x9999, 3, 40, deal())), refused, "not an item");
         }
+    }
+
+    #[test]
+    fn the_host_has_a_rule_for_a_guests_audio_messages() {
+        let acts = host_rules(Open::default());
+        let now = Instant::now();
+        let no = Verdict::Drop(Reason::Rule("audio: not a guest's station message"));
+        // The game byte is registered (an unregistered one is dropped as of no known game), and
+        // the rule refuses a blob that is not one of a guest's own messages.
+        assert_eq!(check(&acts, 1, game::AUDIO, 0, vec![0xEE; 3], now), no);
+        assert_eq!(check(&acts, 1, game::AUDIO, 5, vec![], now), no, "only table 0");
     }
 
     #[test]
