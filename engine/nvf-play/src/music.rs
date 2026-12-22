@@ -478,15 +478,19 @@ struct Track {
     /// The place's music (a set or the cell's or worldspace's type), which the Pip-Boy
     /// radio turns down ([`radio_share`]); false for a battle loop and script music.
     place: bool,
-    /// Started at the co-op clock's point, at this clock epoch (`crate::coop_audio`).
-    synced: Option<u32>,
+    /// Clock epoch and actual offset when this track started.
+    synced: Option<(u32, f64)>,
     /// The co-op clock's reading it was started at, until its files are in.
     shared_clock: Option<(f64, std::time::Instant)>,
 }
 
 impl Track {
-    fn needs_timeline_change(&self, epoch: Option<u32>) -> bool {
-        self.place && self.synced != epoch
+    fn needs_timeline_change(&self, timeline: Option<(u32, f64)>) -> bool {
+        self.place && match (self.synced, timeline) {
+            (Some((old, start)), Some((epoch, now))) => old != epoch || (now - start).abs() > crate::coop_audio::RESYNC,
+            (None, None) => false,
+            _ => true,
+        }
     }
 }
 
@@ -529,9 +533,8 @@ pub struct Music {
     regions: HashMap<u32, Option<u32>>,
     current: Option<Track>,
     leaving: Vec<Track>,
-    /// The co-op clock, epoch and seed for the next track [`Music::start`]s
-    /// (`crate::coop_audio`).
-    next_shared: Option<(f64, u32, u64)>,
+    /// Clock reading, timeline and seed for the next place track.
+    next_shared: Option<(f64, (u32, f64), u64)>,
     /// The co-op seed the marker's set was last picked with (a marker already stood in when
     /// the session's seed arrived picks again).
     seed_seen: Option<u64>,
@@ -862,7 +865,7 @@ impl Music {
             on_since: [now; 3],
             layer_names: w.layers,
             place: slot == Slot::Place && !matches!(w.key, Key::Battle(_)),
-            synced: shared.map(|(_, epoch, _)| epoch),
+            synced: shared.map(|(_, timeline, _)| timeline),
             shared_clock: shared.map(|(time, _, _)| (time, std::time::Instant::now())),
         };
         let layers: Vec<&str> = (0..3).filter(|&k| w.on[k] && w.files[k].is_some()).map(|k| w.layers[k]).collect();
@@ -1283,8 +1286,12 @@ fn play(
     };
 
     // Restart place music when the shared timeline arrives, moves, or goes away.
-    let shared_now = shared.as_deref().and_then(|s| Some((s.now(time.elapsed_secs_f64())?, s.epoch, s.seed?)));
-    if let Some(mut old) = music.current.take_if(|t| t.needs_timeline_change(shared_now.map(|(_, epoch, _)| epoch))) {
+    let local = time.elapsed_secs_f64();
+    let shared_now = shared.as_deref().and_then(|s| {
+        let now = s.now(local)?;
+        Some((now, (s.epoch, now - local), s.seed?))
+    });
+    if let Some(mut old) = music.current.take_if(|t| t.needs_timeline_change(shared_now.map(|(_, timeline, _)| timeline))) {
         old.target = [0.0; 3];
         music.leaving.push(old);
     }
@@ -1872,12 +1879,13 @@ mod tests {
     fn only_place_music_restarts_when_the_shared_timeline_changes() {
         let mut place = track(true);
         assert!(!place.needs_timeline_change(None), "single-player playback stays local");
-        assert!(place.needs_timeline_change(Some(1)), "joined");
-        place.synced = Some(1);
-        assert!(!place.needs_timeline_change(Some(1)), "same clock");
-        assert!(place.needs_timeline_change(Some(2)), "clock moved");
+        assert!(place.needs_timeline_change(Some((1, 10.2))), "joined");
+        place.synced = Some((1, 10.2));
+        assert!(!place.needs_timeline_change(Some((1, 10.0))), "within tolerance");
+        assert!(place.needs_timeline_change(Some((1, 9.9))), "drift from track start within one epoch");
+        assert!(place.needs_timeline_change(Some((2, 10.2))), "clock moved");
         assert!(place.needs_timeline_change(None), "left");
-        assert!(!track(false).needs_timeline_change(Some(1)), "other music stays local");
+        assert!(!track(false).needs_timeline_change(Some((1, 10.2))), "other music stays local");
     }
 
     /// What the mixer is told for the first layer of `t`.

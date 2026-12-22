@@ -386,6 +386,15 @@ struct Programme {
     quiet: bool,
 }
 
+impl Programme {
+    fn follow_quiet(&mut self, quiet: bool) {
+        self.quiet = quiet;
+        if quiet {
+            self.on_air = None;
+        }
+    }
+}
+
 /// What something plays.
 #[derive(Debug, Clone, PartialEq)]
 enum Track {
@@ -1249,8 +1258,8 @@ fn play(
                     }
                 }
             }
-            // Its loop plays when the host's does.
-            p.quiet = shared.as_deref().is_some_and(|s| s.quiet.contains(&st));
+            // A host skip can end a line well before this copy would finish.
+            p.follow_quiet(shared.as_deref().is_some_and(|s| s.quiet.contains(&st)));
         }
     }
     if !held && !follows {
@@ -2007,6 +2016,19 @@ mod tests {
         assert_eq!(take_line(true, false, None, 100.0, 45.0), Take::Keep, "taken and over");
         assert_eq!(take_line(false, false, None, 100.0, 45.0), Take::Put, "a new line");
         assert_eq!(take_line(false, true, Some(99.0), 100.0, 45.0), Take::Resync(-44.0), "its own copy of a new line");
+    }
+
+    #[test]
+    fn a_quiet_snapshot_interrupts_an_unfinished_line() {
+        let part = Part { response: 0, path: None, stereo: None, seconds: 180.0, song: true, gain: 1.0 };
+        let on = OnAir { info: FormId(7), parts: vec![part], part: 0, started: 10.0 };
+        let mut p = Programme { on_air: Some(on), ..default() };
+        p.follow_quiet(false);
+        assert!(p.on_air.is_some());
+        p.follow_quiet(true);
+        assert!(p.quiet && p.on_air.is_none());
+        p.follow_quiet(false);
+        assert!(!p.quiet && p.on_air.is_none());
     }
 
     #[test]

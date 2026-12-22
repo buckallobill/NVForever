@@ -449,7 +449,10 @@ fn exchange(time: Res<Time<Real>>, mut tables: Option<ResMut<Tables>>, mut share
                     shared.host_stations = Some(set);
                 }
             }
-            Message::Quiet(list) if !shared.host && from == 0 => shared.quiet = list.into_iter().collect(),
+            Message::Quiet(list) if !shared.host && from == 0 => {
+                shared.quiet = list.into_iter().collect();
+                shared.lines.retain(|station, _| !shared.quiet.contains(station));
+            }
             Message::Heard(list) if shared.host => {
                 for s in list {
                     shared.asked.insert(s, local + 2.0 * HEARD_EVERY);
