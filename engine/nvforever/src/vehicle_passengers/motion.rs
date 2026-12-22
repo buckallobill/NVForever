@@ -237,7 +237,7 @@ fn shutting(left: f32) -> f32 {
 
 // Getting out, the door stays open until the body has arrived and stepped out of its
 // swing, then shuts this fast.
-const SHUT_AFTER: f32 = 0.3;
+const SHUT_AFTER: f32 = 0.4;
 // Across the ground from the point outside the door: nearer than this, the door would
 // swing through the body.
 const DOOR_CLEAR: f32 = 1.2 * UNITS_PER_M;
@@ -382,16 +382,17 @@ pub(crate) fn draw(
             if let Some(mut active) = travel.take() {
                 if let Some((v, r)) = lookup(active.seat) {
                     let vehicle = active.seat.0;
+                    // Once out, the body is free: only the door is still waiting.
+                    let arrived = !active.entering && active.elapsed >= r.leave;
                     let slot = active.seat.1 as u8 + if active.entering { 0 } else { 8 };
                     let moved = v.speed > r.speed
                         || v.origin.distance(active.vehicle.origin) > r.drift
                         || (v.frame * Vec3::Y - active.vehicle.frame * Vec3::Y).length() * r.end > r.drift;
-                    if v.root != active.vehicle.root || v.origin.distance(active.vehicle.origin) > r.end {
+                    // Once out, a vehicle driving away takes its own door with it to the frame.
+                    if v.root != active.vehicle.root || (!arrived && v.origin.distance(active.vehicle.origin) > r.end) {
                         history.riders.insert(peer, Rider { pose, seat, hp, impact, travel: None });
                         continue;
                     }
-                    // Once out, the body is free: only the door is still waiting.
-                    let arrived = !active.entering && active.elapsed >= r.leave;
                     if !active.settling && !arrived
                         && (hit || moved || cancelled.get(&peer) == Some(&(vehicle, slot)))
                     {
