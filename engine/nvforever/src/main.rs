@@ -1688,6 +1688,7 @@ fn register_codemod_asset_consumers(app: &mut App) {
         Update,
         (
             codemod_hud::drive_codemod_hud,
+            codemod_hud::style_hud_letters.after(codemod_hud::drive_codemod_hud),
             (
                 codemod_projectiles::drive_codemod_projectiles,
                 codemod_projectiles::attach_form_models.run_if(resource_exists::<GameData>),
