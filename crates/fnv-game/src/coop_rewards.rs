@@ -539,6 +539,11 @@ impl Game<'_> {
         if !give {
             return Ok(0);
         }
+        // Given live: this stage's replay in the character's own world owes nothing
+        // (`crate::coop_joint::ClaimLedger::given`).
+        if let (Some(q), Some(stage)) = (gift.quest, gift.stage) {
+            self.player.claims.given.entry(q).or_default().insert(stage);
+        }
         // A card joins the collection as its script's AddCardToPlayer does on the host;
         // it is not left in the inventory.
         // What is taken here is recorded with the quest and stage that gave it, for the
