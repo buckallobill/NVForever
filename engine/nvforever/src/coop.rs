@@ -3612,7 +3612,7 @@ fn stand_ins(
         }
         let x = rt.game.extra.entry(r).or_default();
         x.ai_off = true;
-        x.force_sneak = stand_in_sneaks(newest, p.lost);
+        x.force_sneak = stand_in_sneaks(newest, live);
         // What it wears, for its own disguises (`fnv_game::coop_standing`).
         let worn: Vec<FormId> = newest.worn().iter().map(|&w| FormId(w)).collect();
         if rt.game.coop_standing.worn.get(&r) != Some(&worn) {
@@ -3660,9 +3660,10 @@ fn stand_in_presence(in_world: bool, lost: bool, down: bool, loading: bool) -> (
     (live, live && !down)
 }
 
+/// Whether a guest's stand-in sneaks: only one enabled in this world (`stand_in_presence`).
 /// A loading packet repeats the previous pose, including its old sneak flag.
-fn stand_in_sneaks(state: PlayerState, lost: bool) -> bool {
-    !lost && !state.loading() && state.has(flag::SNEAKING)
+fn stand_in_sneaks(state: PlayerState, live: bool) -> bool {
+    live && state.has(flag::SNEAKING)
 }
 
 /// The stance to send for a guest-led companion without a body drawn on the host.
@@ -7273,18 +7274,23 @@ mod tests {
     }
 
     #[test]
-    fn loading_and_lost_guests_do_not_keep_their_old_sneak_stance() {
+    fn a_stand_in_out_of_this_world_does_not_keep_its_old_sneak_stance() {
+        let sneaks = |state: PlayerState, in_world: bool, lost: bool| {
+            let (live, _) = stand_in_presence(in_world, lost, state.has(flag::DOWN), state.loading());
+            stand_in_sneaks(state, live)
+        };
         let mut state = PlayerState::at(Place::Interior(1), [0.0; 3], 0.0);
         state.flags = flag::SNEAKING;
-        assert!(stand_in_sneaks(state, false));
-        assert!(!stand_in_sneaks(state, true));
+        assert!(sneaks(state, true, false));
+        assert!(!sneaks(state, true, true), "lost");
+        assert!(!sneaks(state, false, false), "somewhere this world has no place for");
 
         state.more |= net::more_flag::LOADING;
-        assert!(!stand_in_sneaks(state, false));
+        assert!(!sneaks(state, true, false), "loading");
         state.more &= !net::more_flag::LOADING;
-        assert!(stand_in_sneaks(state, false));
+        assert!(sneaks(state, true, false));
         state.flags = 0;
-        assert!(!stand_in_sneaks(state, false));
+        assert!(!sneaks(state, true, false));
     }
 
     #[test]
