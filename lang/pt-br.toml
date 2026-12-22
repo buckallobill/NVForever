@@ -3684,6 +3684,8 @@ name = "Português (Brasil)"
 "You and the host have different editions of the game ({mine} / {theirs}). Co-op works, but the same edition is recommended." = "Você e o anfitrião têm edições diferentes do jogo ({mine} / {theirs}). O cooperativo funciona, mas a mesma edição é recomendada."
 "You and {name} have different editions of the game ({mine} / {theirs}). Co-op works, but the same edition is recommended." = "Você e {name} têm edições diferentes do jogo ({mine} / {theirs}). O cooperativo funciona, mas a mesma edição é recomendada."
 "another store" = "outra loja"
+# [design; engine/nvforever/src/coop/checkpoint.rs] The message shown to a guest whose weapons a casino's check holds.
+"Your weapons are held until you leave." = "Suas armas ficam guardadas até você sair."
 # [design, #5908; engine/nvforever/src/coop.rs] Co-op: what a guest reads while the host loads a save, and when the lobby does not come back. {host} and {why} are filled in.
 "{host} is loading a save: waiting for their game" = "{host} está carregando um jogo salvo: aguardando o jogo dele"
 "Reconnected to {host}: back in their game" = "Reconectado a {host}: de volta ao jogo dele"
