@@ -391,7 +391,7 @@ impl Game<'_> {
     /// Restore the killing script once before the engine raises the player. Returns whether a snapshot was kept.
     pub fn restore_scripted_death(&mut self) -> bool {
         let Some(kept) = self.scripted_death.take() else { return false };
-        let now = crate::functions::clock_now(self.time);
+        let now = self.time;
         if let Some((q, state)) = kept.quest {
             let was = self.quest_state(q);
             *self.quest(q) = state;

@@ -381,6 +381,7 @@ fn an_engine_raise_outside_the_coop_revive_path_discards_the_snapshot() {
     assert!(!g.is_dead(FormId::PLAYER_REF));
     assert!(!g.quest_state(QUEST).running);
     assert_eq!(left(&g), 0.0);
+    assert!(g.scripted_death.is_none());
 }
 
 #[test]
@@ -417,7 +418,7 @@ fn the_restored_instance_clock_restarts_at_the_revive() {
     revive(&mut g);
 
     let inst = &g.instances[&InstKey::Quest { quest: QUEST }];
-    assert_eq!(inst.run_last, Some(fnv_game::functions::clock_now(g.time)));
+    assert_eq!(inst.run_last, Some(g.time));
     assert_eq!(inst.run_prev, None);
 }
 
@@ -426,13 +427,18 @@ fn fractional_game_time_keeps_the_full_hold() {
     let f = fixture();
     let mut g = game(&f, true);
     play_to_the_blast(&mut g);
-    g.time = 6.1; // (6.1 + 10.0) - 6.1 rounds above 10.0.
+    g.time = 6.1;
     revive(&mut g);
 
     let key = InstKey::Quest { quest: QUEST };
     let context = RunCtx { quest: Some(QUEST), ..Default::default() };
+    let deadline = g.time + SCRIPTED_DEATH_HOLD;
+    g.time = f64::from_bits(deadline.to_bits() - 1);
     assert!(!g.run_event(key, SCRIPT, event::GAME_MODE, None, context));
     assert!(!g.is_dead(FormId::PLAYER_REF));
+    g.time = deadline;
+    assert!(g.run_event(key, SCRIPT, event::GAME_MODE, None, context));
+    assert!(g.is_dead(FormId::PLAYER_REF));
 }
 
 #[test]
