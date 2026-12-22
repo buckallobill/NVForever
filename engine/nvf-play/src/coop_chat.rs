@@ -695,8 +695,10 @@ fn type_line(
     let loading = state.as_deref().is_some_and(|s| *s.get() == crate::PlayState::Loading);
     let social_tab = !loading && pip.as_deref().is_some_and(|p| social_tab_live(p, paused.as_deref().is_some_and(|p| p.0), covered));
     let same_recipient = |id: u8, label: &str| tables.as_deref().is_some_and(|t| t.names.contains_key(&id) && t.name(id) == label);
-    let asked = std::mem::take(&mut line.ask_open);
-    let whisper = line.ask_whisper.take().filter(|(id, label)| same_recipient(*id, label));
+    // Only taken when set: an idle frame must not mark the line changed.
+    let asked = line.ask_open && std::mem::take(&mut line.ask_open);
+    let whisper = if line.ask_whisper.is_some() { line.ask_whisper.take() } else { None };
+    let whisper = whisper.filter(|(id, label)| same_recipient(*id, label));
     if !line.open {
         let free = playing && active.as_deref().is_none_or(|a| a.0.is_none());
         let pressed = crate::bindings::binding_just_pressed(bindings.as_deref(), crate::bindings::Control::Chat, |k| keys.just_pressed(k), |m| mouse.just_pressed(m));

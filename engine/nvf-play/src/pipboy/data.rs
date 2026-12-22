@@ -3023,7 +3023,7 @@ fn tab_buttons(tab: usize, f: &HintFacts) -> Vec<Button> {
             let hint = if let Some(k) = f.chat_key {
                 crate::pad::hint(&[k], crate::pad::at_menu(fnv_game::game::menus::MAP))
             } else {
-                f.chat_mouse.map_or_else(String::new, |m| format!("[{}]", crate::bindings::mouse_name(m)))
+                f.chat_mouse.map_or_else(String::new, |m| format!("{})", crate::bindings::mouse_name(m)))
             };
             Some(b(fnv_util::words::tr("Chat"), hint, false, ButtonKind::Chat))
         }
@@ -6204,12 +6204,12 @@ mod tests {
     fn social_offers_chat_until_typing() {
         crate::pad::set_labels(crate::pad::Labels::Keys);
         let f = HintFacts { chat_key: Some(KeyCode::KeyY), ..HintFacts::default() };
-        assert_eq!(shown(SOCIAL, &f), [hint("Chat [Y]", false)]);
+        assert_eq!(shown(SOCIAL, &f), [hint("Chat Y)", false)]);
         let f = HintFacts { players: true, ..f };
-        assert_eq!(shown(SOCIAL, &f), [hint("Whisper [X]", false), hint("Chat [Y]", false)]);
+        assert_eq!(shown(SOCIAL, &f), [hint("Whisper X)", false), hint("Chat Y)", false)]);
         assert!(shown(SOCIAL, &HintFacts { typing: true, ..f }).is_empty());
         let by_mouse = HintFacts { chat_mouse: Some(MouseButton::Back), ..HintFacts::default() };
-        assert_eq!(shown(SOCIAL, &by_mouse), [hint("Chat [Mouse 4]", false)], "no key bound: the mouse button is named");
+        assert_eq!(shown(SOCIAL, &by_mouse), [hint("Chat Mouse 4)", false)], "no key bound: the mouse button is named");
         crate::pad::set_labels(crate::pad::Labels::Xbox);
         let pad = shown(SOCIAL, &HintFacts { pad: true, ..f });
         assert_eq!(pad.len(), 2, "{pad:?}");
