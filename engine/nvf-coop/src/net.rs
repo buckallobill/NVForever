@@ -67,6 +67,7 @@ use std::time::{Duration, Instant};
 use crate::guard::{FormCheck, Guard, Kind, Rate, Reason, Rule, Stats, Verdict};
 use crate::item_use::{self, ItemUse, Receiver as ItemUseReceiver, Sender as ItemUseSender};
 use crate::rel::{Frame, Reliable, ITEM_MAX, PACKET_BUDGET};
+use crate::reward_early::{self, Receiver as RewardEarlyReceiver, RewardEarly};
 use crate::seam::{Admission, Admit, Transport};
 use crate::voice::{self, Receiver as VoiceReceiver, Sender as VoiceSender, VoiceFrame};
 
@@ -127,6 +128,8 @@ pub const FAMILY: u32 = 256;
 
 /// Negotiated optional text chat lane (`engine/nvf-coop/features/coop-chat.wire`).
 pub const CHAT_FEATURE: u32 = features::CHAT;
+/// Negotiated optional early quest reward lane (`engine/nvf-coop/features/reward-early.wire`).
+pub const REWARD_EARLY_FEATURE: u32 = features::REWARD_EARLY;
 
 pub const MAX_GUESTS: usize = 5;
 pub const SEND_HZ: u32 = 20;
@@ -175,6 +178,8 @@ pub const EVENTS_MAX: usize = 4096;
 pub const VOICE_EVENTS_MAX: usize = 256;
 /// Optional item-use events waiting for the game at most; the oldest are dropped first [design].
 pub const ITEM_USE_EVENTS_MAX: usize = 64;
+/// Optional early-reward events waiting for the game at most; the oldest are dropped first [design].
+pub const REWARD_EARLY_EVENTS_MAX: usize = 64;
 
 /// Where a player is: an interior cell, or a worldspace (exterior), by FormID in the
 /// game's load order. Both games must run the same load order for the IDs to agree.
@@ -798,6 +803,9 @@ pub enum Msg {
     /// One animated item-use event ([`crate::item_use`]), optional kind-32 lane: a guest's
     /// to the host, and from it to the other guests that negotiated the lane.
     ItemUse(ItemUse),
+    /// Early quest completion reward ([`crate::reward_early`]), optional kind-32 lane
+    /// (feature `8652`, host-only): sent in [`COPIES`] copies to guests that negotiated the lane.
+    RewardEarly(RewardEarly),
 }
 
 impl Msg {
@@ -832,6 +840,7 @@ impl Msg {
             Msg::JoinDiag(_) => Kind::JoinDiag,
             Msg::CodemodUnreliable { .. } => Kind::CodemodUnreliable,
             Msg::ItemUse(_) => Kind::ItemUse,
+            Msg::RewardEarly(_) => Kind::RewardEarly,
         }
     }
 }
@@ -931,6 +940,9 @@ pub enum Event {
     /// optional lane. On the host, a guest's reaches the other guests only through
     /// [`Session::relay_item_use`].
     ItemUse(ItemUse),
+    /// An early quest completion reward from the host on the optional kind-32 lane (guests
+    /// only; burst copies deduplicated on `(quest, stage)`).
+    RewardEarly(RewardEarly),
 }
 
 impl Event {
@@ -941,7 +953,7 @@ impl Event {
             Event::Welcomed(id) | Event::Lost(id) | Event::Back(id) | Event::Left(id) => Some(*id),
             Event::Joined { id, .. } | Event::State { id, .. } | Event::Look { id, .. } | Event::Named { id, .. } | Event::Reliable { id, .. } | Event::RelReset { id } | Event::Restarted { id } | Event::CodemodUnreliable { id, .. } => Some(*id),
             Event::Incompatible(_) | Event::JoinRejected(_) | Event::Refused | Event::HostLost | Event::HostRestarting | Event::HostBack | Event::HostGone | Event::Kicked { .. } => Some(0),
-            Event::Npcs(_) | Event::Hit { .. } | Event::Unlocked { .. } | Event::Clock(_) | Event::Scene(_) | Event::Lines(_) | Event::Presence { .. } | Event::Wear(_) | Event::Door { .. } | Event::Revived { .. } | Event::ReviveAsked { .. } | Event::ReviveAnswered { .. } | Event::Actors { .. } | Event::Voice(_) | Event::ItemUse(_) => None,
+            Event::Npcs(_) | Event::Hit { .. } | Event::Unlocked { .. } | Event::Clock(_) | Event::Scene(_) | Event::Lines(_) | Event::Presence { .. } | Event::Wear(_) | Event::Door { .. } | Event::Revived { .. } | Event::ReviveAsked { .. } | Event::ReviveAnswered { .. } | Event::Actors { .. } | Event::Voice(_) | Event::ItemUse(_) | Event::RewardEarly(_) => None,
         }
     }
 
@@ -1142,6 +1154,8 @@ pub struct Session {
     /// The optional item-use lane: local event numbers and duplicate/order check on heard ones.
     item_use_out: ItemUseSender,
     item_use_in: ItemUseReceiver,
+    /// The optional early-reward lane: burst-copy deduplication on heard host messages (guest only).
+    reward_early_in: RewardEarlyReceiver,
 }
 
 impl Session {
@@ -1207,6 +1221,7 @@ impl Session {
             diag_pages: join_diag::pack_profile(1, &crate::join_error::JoinProfile::default()),
             item_use_out: ItemUseSender::default(),
             item_use_in: ItemUseReceiver::default(),
+            reward_early_in: RewardEarlyReceiver::default(),
         }
     }
 
@@ -1222,6 +1237,7 @@ impl Session {
         self.pending_welcome = None;
         self.host_build = None;
         self.item_use_in.clear();
+        self.reward_early_in.clear();
         self.world.hit_copies.clear();
         *candidates = vec![to];
         *host = Some(to);
@@ -1387,11 +1403,15 @@ impl Session {
     pub fn send_reliable(&mut self, to: Option<u8>, item: Vec<u8>) -> bool {
         let spawn = crate::progress::is_spawn(&item);
         if self.is_host() {
+            // A guest that did not agree to award numbers gets the reward without one.
+            let plain = crate::progress::reward_without_award(&item);
             let mut all = true;
             for p in self.peers.iter_mut().filter(|p| to.is_none_or(|t| t == p.id)) {
                 if spawn && !p.agreed.as_ref().is_some_and(|a| a.has(features::GUEST_PLACE)) {
                     continue;
                 }
+                let numbered = p.agreed.as_ref().is_some_and(|a| a.has(features::REWARD_EARLY));
+                let item = plain.as_ref().filter(|_| !numbered).unwrap_or(&item);
                 all &= p.rel.push(item.clone());
             }
             all
@@ -1660,6 +1680,16 @@ impl Session {
         self.relay_from(except, &Msg::ItemUse(item));
     }
 
+    /// Early quest completion reward to every guest that negotiated feature 8652
+    /// ([`COPIES`] times; host only). False on a guest or when `reward` is invalid.
+    pub fn send_reward_early(&self, reward: RewardEarly) -> bool {
+        if !self.is_host() || !reward_early::valid(&reward) {
+            return false;
+        }
+        self.to_all_copies(&Msg::RewardEarly(reward));
+        true
+    }
+
     /// Guest `except`'s door [`Event::Door`], once the game's own checks passed: to every
     /// other guest ([`COPIES`] times; host only).
     pub fn relay_door(&mut self, except: u8, reference: u32, open: bool) {
@@ -1763,6 +1793,7 @@ impl Session {
                 *host_lost = true;
                 self.host_agreement = None;
                 self.item_use_in.clear();
+                self.reward_early_in.clear();
                 self.world.hit_copies.clear();
                 self.events.push(Event::HostLost);
             }
@@ -1940,6 +1971,16 @@ impl Session {
         agreed.is_some_and(|a| a.has(feature))
     }
 
+    /// The ids of the features agreed with peer `id` (the same peers as [`Self::supports_peer`]); for logs.
+    pub fn agreed_features(&self, id: u8) -> Vec<u32> {
+        match &self.role {
+            Role::Host if id == 0 => self.offer.ids(),
+            Role::Host => self.peers.iter().find(|p| p.id == id).and_then(|p| p.agreed.as_ref()).map(|a| a.ids()).unwrap_or_default(),
+            Role::Guest { .. } if id == 0 => self.host_agreement.as_ref().map(|a| a.ids()).unwrap_or_default(),
+            Role::Guest { .. } => Vec::new(),
+        }
+    }
+
     /// Whether optional `feature` is active with peer `id`:
     /// - Host: `id == 0` checks the host's own offer; guest `id` checks that guest's agreement.
     /// - Guest: `id == 0` checks the host's agreement; other peer ids return `false`.
@@ -1969,6 +2010,9 @@ impl Session {
             return;
         }
         if matches!(msg, Msg::ItemUse(_)) && !self.supports(to, features::ITEM_USE) {
+            return;
+        }
+        if matches!(msg, Msg::RewardEarly(_)) && !self.supports(to, features::REWARD_EARLY) {
             return;
         }
         let bytes = encode(msg);
@@ -2055,6 +2099,16 @@ impl Session {
             let held = self.events.iter().filter(|o| matches!(o, Event::ItemUse(_))).count();
             if held >= ITEM_USE_EVENTS_MAX {
                 if let Some(i) = self.events.iter().position(|o| matches!(o, Event::ItemUse(_))) {
+                    self.events.remove(i);
+                    self.events_dropped += 1;
+                }
+            }
+        }
+        // Optional early-reward events never crowd out core events either.
+        if matches!(e, Event::RewardEarly(_)) {
+            let held = self.events.iter().filter(|o| matches!(o, Event::RewardEarly(_))).count();
+            if held >= REWARD_EARLY_EVENTS_MAX {
+                if let Some(i) = self.events.iter().position(|o| matches!(o, Event::RewardEarly(_))) {
                     self.events.remove(i);
                     self.events_dropped += 1;
                 }
@@ -2351,7 +2405,7 @@ impl Session {
                 }
             }
             // Dropped by the guard: only the host sends these.
-            Msg::Welcome { .. } | Msg::Full { .. } | Msg::Incompatible { .. } | Msg::Who | Msg::Kicked { .. } | Msg::Names { .. } | Msg::Restarting => {}
+            Msg::Welcome { .. } | Msg::Full { .. } | Msg::Incompatible { .. } | Msg::Who | Msg::Kicked { .. } | Msg::Names { .. } | Msg::Restarting | Msg::RewardEarly(_) => {}
             Msg::Npcs { .. } | Msg::Lines { .. } | Msg::Presence { .. } | Msg::Wear { .. } | Msg::Clock(_) | Msg::Scene(_) | Msg::Actors { .. } => {}
             // Checked by the guard (size, the sender's own id, rate); late and repeated
             // frames end here, the rest wait for [`Session::relay_voice`].
@@ -2415,6 +2469,7 @@ impl Session {
         self.world.heard_npcs = None;
         self.world.heard_lines = None;
         self.world.heard_actors = None;
+        self.reward_early_in.clear();
     }
 
     fn guest_handle(&mut self, msg: Msg, from: SocketAddr, now: Instant) {
@@ -2475,6 +2530,7 @@ impl Session {
                 self.pending_welcome = None;
                 self.host_agreement = None;
                 self.item_use_in.clear();
+                self.reward_early_in.clear();
                 self.world.hit_copies.clear();
                 for p in std::mem::take(&mut self.peers) {
                     self.push_event(Event::Left(p.id));
@@ -2567,6 +2623,7 @@ impl Session {
                 self.host_agreement = None;
                 self.pending_welcome = None;
                 self.item_use_in.clear();
+                self.reward_early_in.clear();
                 self.world.hit_copies.clear();
                 *asked = true;
                 *last_hello = None;
@@ -2665,6 +2722,9 @@ impl Session {
                     if crate::progress::is_spawn(&item) && !self.supports(from, features::GUEST_PLACE) {
                         continue;
                     }
+                    if crate::progress::names_award(&item) && !self.supports(from, features::REWARD_EARLY) {
+                        continue;
+                    }
                     self.push_event(Event::Reliable { id: 0, item });
                 }
             }
@@ -2742,6 +2802,12 @@ impl Session {
             Msg::ItemUse(u) => {
                 if Some(u.player) != me && self.item_use_in.take(u.player, u.seq, now) {
                     self.push_event(Event::ItemUse(u));
+                }
+            }
+            // From the host on the optional kind-32 lane: dedupe the three UDP copies.
+            Msg::RewardEarly(r) => {
+                if self.reward_early_in.take(&r, now) {
+                    self.push_event(Event::RewardEarly(r));
                 }
             }
             // A guest's messages, for the host only; the host's restart is taken above.
@@ -2993,6 +3059,11 @@ impl Link {
         self.with(|s| s.supports_peer(id, feature))
     }
 
+    /// [`Session::agreed_features`].
+    pub fn agreed_features(&self, id: u8) -> Vec<u32> {
+        self.with(|s| s.agreed_features(id))
+    }
+
     pub fn local_addr(&self) -> std::io::Result<SocketAddr> {
         self.with(|s| s.local_addr())
     }
@@ -3175,6 +3246,11 @@ impl Link {
     /// [`Session::relay_item_use`].
     pub fn relay_item_use(&self, except: u8, item: ItemUse) {
         self.with(|s| s.relay_item_use(except, item));
+    }
+
+    /// [`Session::send_reward_early`].
+    pub fn send_reward_early(&self, reward: RewardEarly) -> bool {
+        self.with(|s| s.send_reward_early(reward))
     }
 
     /// [`Session::relay_door`].
@@ -3545,6 +3621,14 @@ pub(crate) fn encode(msg: &Msg) -> Vec<u8> {
                 b.extend_from_slice(&body);
             }
         }
+        Msg::RewardEarly(r) => {
+            if let Some(body) = reward_early::encode(r) {
+                b.push(32);
+                b.extend_from_slice(&features::REWARD_EARLY.to_le_bytes());
+                b.extend_from_slice(&(body.len() as u16).to_le_bytes());
+                b.extend_from_slice(&body);
+            }
+        }
         Msg::Actors { seq, ms, poses } => {
             b.push(31);
             b.extend_from_slice(&seq.to_le_bytes());
@@ -3810,6 +3894,7 @@ pub(crate) fn decode(b: &[u8]) -> Option<Msg> {
                 (features::JOIN_DIAG, body) => Msg::JoinDiag(join_diag::decode(body)?),
                 (features::RESTART, []) => Msg::Restarting,
                 (features::ITEM_USE, body) => Msg::ItemUse(item_use::decode(body)?),
+                (features::REWARD_EARLY, body) => Msg::RewardEarly(reward_early::decode(body)?),
                 _ => return None,
             };
             r.0 = &[];
@@ -3998,6 +4083,8 @@ mod tests {
             Msg::State { id: 1, seq: 4, state: PlayerState { flags: flag::LIGHT | flag::SNEAKING, light: YELLOW_SPOT, ..state(6.0) } },
             Msg::ItemUse(ItemUse { player: 2, seq: 7, kind: item_use::use_kind::DRINK }),
             Msg::ItemUse(ItemUse { player: 0, seq: u16::MAX, kind: item_use::use_kind::INJECT }),
+            Msg::RewardEarly(RewardEarly { quest: 0x0010_4C1D, award: 100, xp: 250, caps: 50 }),
+            Msg::RewardEarly(RewardEarly { quest: 0x0010_4C1E, award: 101, xp: 0, caps: 10 }),
             Msg::Bye { id: 3 },
             Msg::Restarting,
         ] {
@@ -5763,5 +5850,61 @@ mod tests {
         // Leaving resets the receiver's sequence state for that peer.
         host.push_event(Event::Left(1));
         assert!(host.item_use_in.take(1, 0, clock));
+    }
+
+    /// Host sends RewardEarly in three copies; the guest emits one event and a guest
+    /// sending RewardEarly (valid or malformed) is dropped by the host's guard.
+    #[test]
+    fn reward_early_sends_three_copies_dedupes_on_guest_and_blocks_guest_senders() {
+        let (_hub, mut host, mut guest, mut clock) = host_with_raw_guest();
+        let r = RewardEarly { quest: 0x0010_4C1D, award: 100, xp: 250, caps: 50 };
+
+        // Guest cannot send RewardEarly via the Session API.
+        assert!(!guest.send_reward_early(r));
+
+        // Host sends three copies on the wire; guest receives one Event::RewardEarly.
+        let before = host.sent.borrow().get(&addr(2)).copied().unwrap_or(0);
+        assert!(host.send_reward_early(r));
+        let packet_len = encode(&Msg::RewardEarly(r)).len() as u64;
+        assert_eq!(packet_len, (MAGIC.len() + 1 + 4 + 2 + reward_early::BODY_LEN) as u64);
+        assert_eq!(
+            host.sent.borrow().get(&addr(2)).copied().unwrap_or(0) - before,
+            COPIES as u64 * (packet_len + UDP_OVERHEAD),
+            "host must send COPIES (3) copies"
+        );
+        clock += Duration::from_millis(10);
+        guest.tick(clock);
+        let got: Vec<_> = guest
+            .take_events()
+            .into_iter()
+            .filter_map(|e| match e {
+                Event::RewardEarly(r) => Some(r),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(got, vec![r]);
+
+        // A raw guest sending RewardEarly or malformed 8652 packets is dropped and counted bad.
+        let bad_before = host.bad_messages(1);
+        let raw_8652 = |body: &[u8]| {
+            let mut p = MAGIC.to_vec();
+            p.push(32);
+            p.extend_from_slice(&features::REWARD_EARLY.to_le_bytes());
+            p.extend_from_slice(&(body.len() as u16).to_le_bytes());
+            p.extend_from_slice(body);
+            p
+        };
+        for packet in [
+            encode(&Msg::RewardEarly(r)),
+            raw_8652(&[]),
+            raw_8652(&[0u8; reward_early::BODY_LEN]),
+            raw_8652(&[1u8; reward_early::BODY_LEN + 1]),
+        ] {
+            guest.transport.send_to(&packet, addr(1)).unwrap();
+        }
+        clock += Duration::from_millis(10);
+        host.tick(clock);
+        assert!(!host.take_events().iter().any(|e| matches!(e, Event::RewardEarly(_))));
+        assert_eq!(host.bad_messages(1), bad_before + 4);
     }
 }
