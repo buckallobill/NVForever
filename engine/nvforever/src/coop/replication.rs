@@ -1819,7 +1819,10 @@ fn guest_side(commands: &mut Commands, coop: &mut Coop, sim: &mut nvf_play::sim:
                             } else {
                                 // Already handed over at the door on the host's verdict (`checkpoint::guest_door`): its
                                 // own Sneak list stands, not the host's.
-                                let had = super::checkpoint::skip_host_part(rt.game.coop_checked.contains_key(&c), r.host_held.contains(&container));
+                                // An earlier verdict can still be waiting for guest_door this frame.
+                                let pending_door = fnv_game::coop::is_typed_weapon_check(code)
+                                    && loc.and_then(|l| l.interior).is_some_and(|cell| r.door_verdicts.contains(&(container, cell)));
+                                let had = pending_door || super::checkpoint::skip_host_part(rt.game.coop_checked.contains_key(&c), r.host_held.contains(&container));
                                 if code > 0 && !had {
                                     r.host_held.insert(container);
                                     r.held_typed.entry(container).or_insert(super::checkpoint::Held::Fresh);
