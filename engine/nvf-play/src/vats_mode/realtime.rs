@@ -409,7 +409,8 @@ pub(super) fn frame(
             hud.show(Refusal::ActionPoints.message().to_string());
             sounds.play(v, "UIVATSInsufficientAP");
         }
-        return leave(v, why, same_weapon_out, &mut sounds);
+        // A drink in hand keeps the weapon as it is (the classic styles' exit too).
+        return leave(v, why, same_weapon_out && !drinking, &mut sounds);
     }
     // The part lit: Mark and Fire's preview of the actor at the crosshair, one part of it.
     preview(v, &combat, &parts, None, None, script.as_deref_mut(), &mut sim, &mut phys, &player, &control, None);

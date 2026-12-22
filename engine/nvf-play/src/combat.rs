@@ -5566,7 +5566,10 @@ pub(crate) fn fire(
                     let fresh = std::mem::take(&mut c.fresh_reload) && w.has_flag("No Jam After Reload");
                     // The player's tweak: no jams in god mode [design: docs/design/tweaks.md].
                     let no_jam = god && script.as_ref().and_then(|s| s.rt.as_ref()).is_some_and(|rt| rt.game.tweaks.god_mode_no_jams);
-                    let jams = !no_jam && !fresh && vats_shot.is_none() && c.ammo.is_some() && c.rng.next_f32() < condition::jam_chance(&c.tuning, item_condition(&sim, FormId::PLAYER_REF, id));
+                    // A queued V.A.T.S. shot does not jam; Real Time's rounds leave on the
+                    // weapon's own cycle, so they do.
+                    let can_jam = vats_shot.is_none() || rt_aim.is_some();
+                    let jams = !no_jam && !fresh && can_jam && c.ammo.is_some() && c.rng.next_f32() < condition::jam_chance(&c.tuning, item_condition(&sim, FormId::PLAYER_REF, id));
                     let points = weapon_wear(&c.rules, script.as_deref(), id, &w, &effects);
                     if wear_weapon(&c.forms, &mut sim, &mut stats, hud.as_deref_mut(), None, script.as_deref_mut(), FormId::PLAYER_REF, id, points, None).is_some_and(|w| w.broke) {
                         break;
@@ -7232,9 +7235,12 @@ fn melee(
             // and the look ahead for an impact) stop on the Transparent layer (#2340).
             let mut world = view(&mut phys, script.as_deref(), Some(&sim)).for_melee();
             world.protect(script.as_deref(), FormId::PLAYER_REF);
+            let real_time = vats.as_deref().is_some_and(|v| v.real_time_active());
             let straight = vats_mark.and_then(|(target, point, close, lands)| {
-                // The hit roll missed (vats-mode.md §17.4): the blow lands on no one.
-                if !lands {
+                // The hit roll missed (vats-mode.md §17.4): the blow lands on no one. In Real
+                // Time only one that could have struck: with something in the way it is an
+                // ordinary swing, hit or miss (§22).
+                if !lands && !real_time {
                     info!("combat: vats mode blow on {target:08X}: missed (the hit roll)");
                     return Some(Vec::new());
                 }
@@ -7242,6 +7248,10 @@ fn melee(
                 let d = vec::sub(point, eye);
                 let end = vec::add(eye, vec::scale(vec::normalize(d), vec::len(d) + VATS_BLOW_PAST));
                 let hit = (flat <= close).then(|| world.ray(eye, end, &[PLAYER])).flatten().filter(|h| h.actor == Some(target as ActorId));
+                if !lands && hit.is_some() {
+                    info!("combat: vats mode blow on {target:08X}: missed (the hit roll)");
+                    return Some(Vec::new());
+                }
                 info!(
                     "combat: vats mode blow on {target:08X} ({}): {:.0} units across, {}",
                     hit.as_ref().and_then(|h| h.part).map_or("whole".to_string(), |p| format!("part {p}")),
