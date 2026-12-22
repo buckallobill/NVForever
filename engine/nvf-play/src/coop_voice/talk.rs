@@ -68,6 +68,101 @@ impl Gate {
     }
 }
 
+/// The start of a send with nothing to fade in from: the ramp over the frame's first
+/// samples (5 ms) [design].
+pub const EDGE_RAMP: usize = (RATE as usize) / 200;
+
+/// The edges of what the [`Gate`] lets through, shaped so the far end never hears the wave
+/// start or stop on a step (#7470) [design]. Frames go out one frame late:
+/// - when the gate opens, the frame before it (held back, under the threshold or before
+///   the key went down) goes first, faded in over its length, so the start of a word is
+///   not cut and the voice rises from nothing;
+/// - when the gate closes, the frame that closed it goes last, faded out over its length.
+///
+/// A gate that opens again at once (no frame held back) fades its first frame in over
+/// [`EDGE_RAMP`].
+#[derive(Debug, Default)]
+pub struct GateEdges {
+    held: Option<Vec<f32>>,
+    sending: bool,
+}
+
+impl GateEdges {
+    /// One frame and the gate's answer for it; `send` gets each frame to encode, in order.
+    pub fn feed(&mut self, frame: Vec<f32>, open: bool, mut send: impl FnMut(&[f32])) {
+        match (self.sending, open) {
+            (false, false) => self.held = Some(frame),
+            (false, true) => {
+                self.sending = true;
+                match self.held.replace(frame) {
+                    Some(mut before) => {
+                        let n = before.len();
+                        fade(&mut before, true, n);
+                        send(&before);
+                    }
+                    None => {
+                        if let Some(first) = self.held.as_mut() {
+                            fade(first, true, EDGE_RAMP);
+                        }
+                    }
+                }
+            }
+            (true, true) => {
+                if let Some(last) = self.held.replace(frame) {
+                    send(&last);
+                }
+            }
+            (true, false) => {
+                self.sending = false;
+                if let Some(last) = self.held.take() {
+                    send(&last);
+                }
+                let mut end = frame;
+                let n = end.len();
+                fade(&mut end, false, n);
+                send(&end);
+            }
+        }
+    }
+
+    /// Whether frames are going out.
+    pub fn sending(&self) -> bool {
+        self.sending
+    }
+}
+
+/// A linear ramp over the first `n` samples of `frame` (in), or over all of it, ending at
+/// nothing on the last sample (out).
+fn fade(frame: &mut [f32], rising: bool, n: usize) {
+    let len = frame.len();
+    if rising {
+        let n = n.min(len).max(1);
+        for (i, s) in frame.iter_mut().take(n).enumerate() {
+            *s *= i as f32 / n as f32;
+        }
+    } else {
+        let d = len.saturating_sub(1).max(1) as f32;
+        for (i, s) in frame.iter_mut().enumerate() {
+            *s *= 1.0 - i as f32 / d;
+        }
+    }
+}
+
+/// Where [`soft_clip`] starts to bend [design].
+pub const KNEE: f32 = 0.8;
+
+/// The microphone after Mic Volume, kept under full scale without a hard corner: as it is
+/// under [`KNEE`], then bent smoothly towards 1, so a loud voice turned up is rounded off
+/// instead of clipped flat (a hard clip crackles) [design].
+pub fn soft_clip(s: f32) -> f32 {
+    let a = s.abs();
+    if a <= KNEE || !a.is_finite() {
+        return if a.is_finite() { s } else { 0.0 };
+    }
+    let room = 1.0 - KNEE;
+    (KNEE + room * ((a - KNEE) / room).tanh()).copysign(s)
+}
+
 /// The level of a frame: its root mean square, 0 to 1.
 pub fn rms(frame: &[f32]) -> f32 {
     if frame.is_empty() {
@@ -263,6 +358,113 @@ mod tests {
         let input: Vec<f32> = (0..16_000).map(|i| (i as f32 / 16_000.0 * 200.0 * std::f32::consts::TAU).sin()).collect();
         let frames = collect(16_000, 1, &input, 160);
         assert!((frames.len() as i32 - 50).abs() <= 1);
+    }
+
+    /// A 300 Hz tone at 0.8, cut into frames: frame `k`.
+    fn tone_frame(k: usize) -> Vec<f32> {
+        (k * FRAME..(k + 1) * FRAME).map(|i| (i as f32 / RATE as f32 * 300.0 * std::f32::consts::TAU).sin() * 0.8).collect()
+    }
+
+    /// The most a 300 Hz tone at 0.8 moves between two samples, with room for the fades.
+    fn max_step() -> f32 {
+        300.0 * std::f32::consts::TAU / RATE as f32 * 0.8 + 0.8 / EDGE_RAMP as f32 + 1e-3
+    }
+
+    /// Feeds frames of a tone with the gate's answers; returns the runs that went out
+    /// (each a stretch of frames sent back to back).
+    fn shape(gate: &[bool]) -> Vec<Vec<f32>> {
+        let mut e = GateEdges::default();
+        let mut runs: Vec<Vec<f32>> = Vec::new();
+        let mut last_sending = false;
+        for (k, &open) in gate.iter().enumerate() {
+            let mut out = Vec::new();
+            e.feed(tone_frame(k), open, |f| out.extend_from_slice(f));
+            if !out.is_empty() {
+                if !last_sending || runs.is_empty() {
+                    runs.push(Vec::new());
+                }
+                runs.last_mut().unwrap().extend(out);
+            }
+            last_sending = e.sending();
+        }
+        runs
+    }
+
+    #[test]
+    fn gate_edges_start_and_end_at_nothing_with_no_step_between() {
+        // Open Mic style: closed, open for a while, closed, open again at once, closed.
+        let gate = [false, false, true, true, true, true, false, false, true, true, false, true, false, false];
+        let runs = shape(&gate);
+        assert!(!runs.is_empty());
+        for run in &runs {
+            assert!(run[0].abs() < 1e-6, "a send starts at nothing: {}", run[0]);
+            assert!(run.last().unwrap().abs() < 1e-6, "and ends at nothing: {}", run.last().unwrap());
+            let step = run.windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0, f32::max);
+            assert!(step <= max_step(), "no step in the wave: {step}");
+        }
+    }
+
+    #[test]
+    fn opening_sends_the_frame_before_and_closing_sends_one_after() {
+        let mut e = GateEdges::default();
+        let mut sent = Vec::new();
+        for (k, open) in [false, false, true, true, false, false].into_iter().enumerate() {
+            let mut n = 0;
+            e.feed(tone_frame(k), open, |f| {
+                assert_eq!(f.len(), FRAME);
+                n += 1;
+            });
+            sent.push(n);
+        }
+        // Frame 1 (lead-in) goes out with frame 2's opening; frames 2 and 3 as they come;
+        // frame 4 (the closing one, faded) with frame 3; then nothing.
+        assert_eq!(sent, vec![0, 0, 1, 1, 2, 0]);
+        assert!(!e.sending());
+    }
+
+    #[test]
+    fn inside_a_send_the_frames_go_out_unchanged() {
+        let mut e = GateEdges::default();
+        let mut out = Vec::new();
+        for k in 0..6 {
+            e.feed(tone_frame(k), true, |f| out.push(f.to_vec()));
+        }
+        // The first frame sent is the first fed, faded in at its start; the rest as they were.
+        assert!(out[0][0].abs() < 1e-6);
+        assert_eq!(out[0][EDGE_RAMP..], tone_frame(0)[EDGE_RAMP..]);
+        for (k, f) in out.iter().enumerate().skip(1) {
+            assert_eq!(*f, tone_frame(k));
+        }
+    }
+
+    #[test]
+    fn push_to_talk_edges_are_faded_too() {
+        let mut g = Gate::default();
+        let held = [false, true, true, true, false, false, true, true, false];
+        let answers: Vec<bool> = held.iter().map(|&h| g.open(TalkMode::PushToTalk, 0.5, DEFAULT_THRESHOLD, h)).collect();
+        for run in shape(&answers) {
+            assert!(run[0].abs() < 1e-6 && run.last().unwrap().abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn soft_clip_is_plain_under_the_knee_and_smooth_to_full_scale() {
+        for s in [-0.8f32, -0.3, 0.0, 0.25, 0.8] {
+            assert_eq!(soft_clip(s), s);
+        }
+        let mut last = soft_clip(KNEE);
+        let mut i = 1;
+        while i <= 400 {
+            let x = KNEE + i as f32 * 0.005;
+            let y = soft_clip(x);
+            assert!(y > last - 1e-7 && y <= 1.0, "rising, never past full scale: {x} -> {y}");
+            assert!(y - last <= 0.005 + 1e-6, "never steeper than the plain line");
+            assert!((soft_clip(-x) + y).abs() < 1e-6, "the same on both sides");
+            last = y;
+            i += 1;
+        }
+        assert_eq!(soft_clip(f32::NAN), 0.0);
+        assert_eq!(soft_clip(f32::INFINITY), 0.0);
     }
 
     #[test]
