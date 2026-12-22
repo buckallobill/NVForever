@@ -514,22 +514,9 @@ impl TargetPicker<'_,'_,'_>{
         let s: &SimState = sim;
         let closed_door = |id: u32| s.base_of(id).and_then(|b| s.forms.get(b)).is_some_and(|f| matches!(f.data, BaseData::Door(_))) && s.world.peek(FormId(id)).is_none_or(|st| !st.open);
         through = see_through::actor_behind(&mut p.world, eye, dir, REACH, &h, &filter, closed_door);
-        let owner = |o: Owner| match o {
-            // An actor's hit volume (combat C3) targets the actor.
-            Owner::Ref { form_id, .. } | Owner::Actor { form_id, .. } => Some(form_id),
-            _ => None,
-        };
-        let first = owner(h.owner);
-        // The first other reference within DOOR_SLACK behind it (a door set just
-        // behind a building's face, `pick::door_behind`), past the first hit's other faces.
-        let mut from = h.distance;
-        while behind.is_none() && from < h.distance + pick::DOOR_SLACK {
-            let start = [eye[0] + dir[0] * (from + NUDGE), eye[1] + dir[1] * (from + NUDGE), eye[2] + dir[2] * (from + NUDGE)];
-            let Some(b) = p.world.queries().ray(start, dir, h.distance + pick::DOOR_SLACK - from - NUDGE, &filter) else { break };
-            from += NUDGE + b.distance;
-            behind = owner(b.owner).filter(|id| Some(*id) != first).map(|id| RayHit { form_id: Some(id), distance: from });
-        }
-        Some(RayHit { form_id: first, distance: h.distance })
+        let (first, next) = activation_hits(p, eye, dir, &filter, h);
+        behind = next;
+        Some(first)
     });
     // Only a door is looked for behind a face.
     let behind = behind.filter(|b| b.form_id.and_then(|id| sim.base_of(id)).and_then(|base| sim.forms.get(base)).is_some_and(|f| matches!(f.data, BaseData::Door(_))));
@@ -791,6 +778,31 @@ impl TargetPicker<'_,'_,'_>{
 
 /// How far past a surface the ray behind it starts, game units.
 const NUDGE: f32 = 0.5;
+
+/// Return the first hit and the first different reference just behind its faces.
+/// Both mounted and on-foot activation use this probe for recessed doors.
+pub(crate) fn activation_hits(
+    p: &mut PhysState,
+    eye: [f32; 3],
+    dir: [f32; 3],
+    filter: &Filter,
+    h: fnv_phys::RayHit,
+) -> (RayHit, Option<RayHit>) {
+    let owner = |o: Owner| match o {
+        Owner::Ref { form_id, .. } | Owner::Actor { form_id, .. } => Some(form_id),
+        _ => None,
+    };
+    let first = owner(h.owner);
+    let mut behind = None;
+    let mut from = h.distance;
+    while behind.is_none() && from < h.distance + pick::DOOR_SLACK {
+        let start = [eye[0] + dir[0] * (from + NUDGE), eye[1] + dir[1] * (from + NUDGE), eye[2] + dir[2] * (from + NUDGE)];
+        let Some(b) = p.world.queries().ray(start, dir, h.distance + pick::DOOR_SLACK - from - NUDGE, filter) else { break };
+        from += NUDGE + b.distance;
+        behind = owner(b.owner).filter(|id| Some(*id) != first).map(|id| RayHit { form_id: Some(id), distance: from });
+    }
+    (RayHit { form_id: first, distance: h.distance }, behind)
+}
 
 /// Whether `NVF_PLAY_TEST_PICK_LOG` is on: each new target logs the raw first collision
 /// hit, every render box the view ray enters (reference, entry and exit, rough, bed) and
@@ -1291,6 +1303,11 @@ pub(crate) fn activate(
         seat.leave |= seat.hold.is_some() && !crate::tweaks::SEAT_KEEPS_ON_ACTIVATE.load(std::sync::atomic::Ordering::Relaxed);
         return;
     };
+    // Vehicle seat/trunk labels have no world reference. The mod's input
+    // action owns the use, including creation of the actual trunk container.
+    if t.form_id == 0 && matches!(t.action, Action::Custom(_)) {
+        return;
+    }
     // E pressed on something the player can hold: a tap activates it when E comes up,
     // a hold picks it up (`crate::grab`, docs/spec-notes/grab.md §2).
     // With a controller and Grab (Hold) on a binding of its own (`crate::bindings::SPLITS`),
@@ -1549,15 +1566,24 @@ pub(crate) fn activate(
     };
     if mounted.is_some() {
         let Some((m,here))=mounts.as_deref().zip(location.as_deref()) else {return};
-        if m.guest_door(t.form_id, matches!(t.action, Action::Travel { .. })) {
-            if let Action::Locked { level } = t.action {
-                hud.show(format!("[Locked - {}]", outcome::lock_text(level)));
+        // Re-read the applicable lock at activation, including the partner's
+        // lock and the player's choice to pick it despite carrying a key.
+        // A blocked local activation still runs the ordinary OnActivate and
+        // OpenLockpick path below, without notifying the travel mod.
+        let blocked = sim.world.locked_against(FormId::PLAYER_REF, FormId(t.form_id));
+        if m.guest_door(t.form_id, !blocked && matches!(t.action, Action::Travel { .. })) {
+            if blocked {
+                lockpicks.write(crate::lockpick::OpenLockpick { reference: t.form_id });
             } else if matches!(t.action, Action::Unlock) {
                 hud.show("Locked".to_string());
             }
             return;
         }
-        if matches!(t.action,Action::Travel{..}|Action::Unlock) && !m.request_door(&mut sim,script.as_deref_mut(),t.form_id,*here) {return;}
+        if !blocked && matches!(t.action, Action::Travel { .. } | Action::Unlock)
+            && !m.request_door(&mut sim, script.as_deref_mut(), t.form_id, *here)
+        {
+            return;
+        }
     }
     let deferred = mounted.is_some() || matches!(way, Some(Ok(_)));
     let recipes_before = recipe_request_count(script.as_deref());

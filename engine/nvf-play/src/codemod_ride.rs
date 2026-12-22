@@ -4361,9 +4361,12 @@ fn drive(
         }
         let limits = ride_limits(m.root, bridge.as_deref(), &handle_tokens);
         let previous_speed = m.speed;
-        let limit = bridge.as_ref().and_then(|b| {
-            ride_power_key(m.root, b, &handle_tokens, &assets).map(|key| b.ride_power(&key))
-        }).unwrap_or(1.0);
+        let limit = bridge
+            .as_ref()
+            .and_then(|b| {
+                ride_power_key(m.root, b, &handle_tokens, &assets).map(|key| b.ride_power(&key))
+            })
+            .unwrap_or(1.0);
         let mut controls = m.controls.limited(m.speed, limit);
         if m.throttle_cut > 0.0 {
             controls.gas = 0.0;
@@ -5444,7 +5447,7 @@ fn activate(
 ) -> bool {
     let pressed = input.just_pressed(Control::Activate);
     let bridge = rider.vehicles.as_deref();
-    if bridge.is_some_and(|b| b.reserve_activate()) {
+    if bridge.is_some_and(|b| b.reserve_activate() && !b.ride_dismount()) {
         return false;
     }
     if let Some(pillion_root) = ride.local_pillion {

@@ -1280,7 +1280,15 @@ fn guest_tick(
                 }
             }
             Msg::RigDoorIntent{..}=>{}
-            Msg::RiderArrival { mod_id, id, door, world, pos, rot, feet } => {
+            Msg::RiderArrival {
+                mod_id,
+                id,
+                door,
+                world,
+                pos,
+                rot,
+                feet,
+            } => {
                 bridge.follow_declared(
                     &mod_id,
                     &id,

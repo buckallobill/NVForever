@@ -153,6 +153,8 @@ impl AxisSnapshot {
 /// Owner-scoped dynamic action registry sitting beside vanilla [`crate::bindings::Bindings`].
 #[derive(Resource, Debug, Default)]
 pub struct DynamicInputRegistry {
+    // A masked binding becoming visible while still down would synthesize a press.
+    door_activate_down: bool,
     /// Active registrations keyed by `"{owner}:{name}"`.
     actions: BTreeMap<String, RegisteredAction>,
     /// Persisted user rebind overrides keyed by `"{owner}:{name}"` (survive mod reload).
@@ -533,9 +535,7 @@ fn snapshot_dynamic_input(
     };
     let is_pad = bindings.device == InputDevice::Controller;
     let allow_keys = !is_pad || crate::bindings::keys_with_pad();
-    let reserve = mounts.as_deref().is_some_and(|m| m.reserve_activate());
-    let activate = bindings.get(Control::Activate);
-    registry.snapshot_with(allowed, axes, |bind| {
+    let sample = |bind: DynamicBind| {
         let km = allow_keys
             && (bind.key.is_some_and(|k| keys.pressed(k))
                 || bind.mouse.is_some_and(|m| mouse.pressed(m)));
@@ -546,11 +546,27 @@ fn snapshot_dynamic_input(
                     .iter()
                     .any(|g| d.amount(g.left_stick()) >= crate::pad::STICK_PRESS),
             });
-        let reserved_key = bind.key.is_some() && bind.key == activate.key;
-        let reserved_mouse = bind.mouse.is_some() && bind.mouse == activate.mouse;
-        let reserved_pad = bind.pad.is_some() && bind.pad == bindings.pad(Control::Activate);
-        (km && !(reserve && (reserved_key || reserved_mouse))) || (pad_hit && !(reserve && reserved_pad))
-    });
+        km || pad_hit
+    };
+    // Sample the physical binding even after a hold dismounts or aim leaves the
+    // gate. The ride system can still handle its own long-hold gesture.
+    if registry.door_activate_down || mounts.as_deref().is_some_and(|m| m.reserve_activate()) {
+        let activate = bindings.get(Control::Activate);
+        let activate_pad = bindings.pad(Control::Activate);
+        registry.door_activate_down = sample(DynamicBind {
+            key: activate.key,
+            mouse: activate.mouse,
+            pad: activate_pad,
+        });
+        registry.snapshot_with(allowed, axes, |mut bind| {
+            if bind.key == activate.key { bind.key = None; }
+            if bind.mouse == activate.mouse { bind.mouse = None; }
+            if bind.pad == activate_pad { bind.pad = None; }
+            sample(bind)
+        });
+    } else {
+        registry.snapshot_with(allowed, axes, sample);
+    }
     let samples = match raw_pad {
         Some(mut r) => raw_sticks.read(r.read()),
         None => Default::default(),
@@ -4969,40 +4985,63 @@ mod tests {
         assert_eq!(bridge.pad_snapshot(), pad, "the host reads what the frame published");
     }
 
+    fn car_input_app(unattended: bool) -> App {
+        let mut app = App::new();
+        app.add_plugins(bevy::state::app::StatesPlugin)
+            .insert_state(PlayState::Playing)
+            .insert_resource(DynamicInputRegistry::new())
+            .init_resource::<Phase2bBridge>()
+            .init_resource::<Phase2bEventQueue>()
+            .init_resource::<ButtonInput<KeyCode>>()
+            .init_resource::<ButtonInput<MouseButton>>()
+            .init_resource::<AccumulatedMouseMotion>()
+            .insert_resource(MoveIntent::default())
+            .init_resource::<Bindings>()
+            .init_resource::<ControlConsumeState>()
+            .insert_resource(crate::test_aid::Unattended(unattended))
+            .insert_resource(crate::test_aid::HandsOn(false))
+            .add_message::<WindowFocused>()
+            .add_systems(
+                Update,
+                (snapshot_dynamic_input, sync_phase2b_inputs_and_events).chain(),
+            );
+        let vanilla = app.world().resource::<Bindings>().clone();
+        app.world_mut()
+            .resource_mut::<DynamicInputRegistry>()
+            .register_action("moto-test", "car.enter_kb", DynamicBind::key(KeyCode::KeyE), &vanilla)
+            .expect("register car.enter_kb");
+        app
+    }
+
+    #[test]
+    fn mounted_activate_stays_hidden_from_car_until_release() {
+        use fnv_codemod::phase2b::Phase2bHost;
+        use crate::codemod_p2d::{doors::tests::mounted_target, Phase2dBridge};
+
+        let mut app = car_input_app(true);
+        app.insert_resource(mounted_target(42));
+        app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::KeyE);
+        for frame in 0..3 {
+            if frame == 1 {
+                app.world_mut().remove_resource::<Phase2dBridge>();
+            } else if frame == 2 {
+                app.world_mut().resource_mut::<ButtonInput<KeyCode>>().release(KeyCode::KeyE);
+            }
+            app.update();
+            assert!(!app.world().resource::<DynamicInputRegistry>().is_pressed("moto-test", "car.enter_kb"));
+            assert!(app.world().resource::<Phase2bBridge>().drain_events().is_empty());
+        }
+        app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::KeyE);
+        app.update();
+        assert!(app.world().resource::<DynamicInputRegistry>().just_pressed("moto-test", "car.enter_kb"));
+    }
+
     #[test]
     fn unattended_test_keys_reach_dynamic_actions_when_window_is_unfocused() {
         use fnv_codemod::phase2b::Phase2bHost;
 
-        let make_app = |unattended: bool| {
-            let mut app = App::new();
-            app.add_plugins(bevy::state::app::StatesPlugin)
-                .insert_state(PlayState::Playing)
-                .insert_resource(DynamicInputRegistry::new())
-                .init_resource::<Phase2bBridge>()
-                .init_resource::<Phase2bEventQueue>()
-                .init_resource::<ButtonInput<KeyCode>>()
-                .init_resource::<ButtonInput<MouseButton>>()
-                .init_resource::<AccumulatedMouseMotion>()
-                .insert_resource(MoveIntent::default())
-                .init_resource::<Bindings>()
-                .init_resource::<ControlConsumeState>()
-                .insert_resource(crate::test_aid::Unattended(unattended))
-                .insert_resource(crate::test_aid::HandsOn(false))
-                .add_message::<WindowFocused>()
-                .add_systems(
-                    Update,
-                    (snapshot_dynamic_input, sync_phase2b_inputs_and_events).chain(),
-                );
-            let vanilla = app.world().resource::<Bindings>().clone();
-            app.world_mut()
-                .resource_mut::<DynamicInputRegistry>()
-                .register_action("moto-test", "car.enter_kb", DynamicBind::key(KeyCode::KeyE), &vanilla)
-                .expect("register car.enter_kb");
-            app
-        };
-
         // Unattended run: even after WindowFocused(false), test-injected KeyE and W reach mod actions/axes.
-        let mut unattended_app = make_app(true);
+        let mut unattended_app = car_input_app(true);
         unattended_app.world_mut().write_message(WindowFocused {
             window: Entity::PLACEHOLDER,
             focused: false,
@@ -5033,7 +5072,7 @@ mod tests {
         );
 
         // Attended run: WindowFocused(false) still suppresses dynamic mod actions and axes.
-        let mut attended_app = make_app(false);
+        let mut attended_app = car_input_app(false);
         attended_app.world_mut().write_message(WindowFocused {
             window: Entity::PLACEHOLDER,
             focused: false,
