@@ -15,7 +15,7 @@ use std::time::Duration;
 use tempfile::tempdir;
 
 #[derive(Default)]
-struct RecordingPhase4aHost {
+pub(super) struct RecordingPhase4aHost {
     actions: Mutex<Vec<Phase4aAction>>,
     cache: Mutex<std::collections::HashMap<(String, String), Vec<u8>>>,
     walk: Mutex<crate::phase4a::WalkState>,

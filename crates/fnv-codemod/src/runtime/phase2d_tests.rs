@@ -312,6 +312,72 @@ fn run_guest(guest: Guest) -> Vec<String> {
     normalize_commands(&rec.snapshot())
 }
 
+/// A Luau mod that walks the player to its ride and seats them, with these permissions.
+fn load_walk_up(permissions: &str, body: &str) -> Vec<Phase2dAction> {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::write(root.join("codemod.toml"), format!(r#"id = "walk-up"
+name = "Walk up"
+version = "1.0.0"
+api = "0.4"
+runtime = "luau"
+scripts = ["main.luau"]
+authors = ["Test"]
+license = "MIT"
+description = "Walk to a ride and get on"
+permissions = [{permissions}]
+script-permissions = [{permissions}]
+function-prefix = "WalkUp_"
+"#)).unwrap();
+    fs::write(root.join("main.luau"), format!(r#"
+function on_init()
+    local bike = assert(vfx.spawn_mesh_instance({{
+        asset="assets/ride.glb", transform={{translation={{x=0,y=0,z=0}}}}
+    }}))
+{body}
+end
+"#)).unwrap();
+    let pkg = Package::open(root).unwrap();
+    let fixture = WorldFixture::new();
+    let mut game = fixture.game();
+    let mut h = host();
+    let rec = Arc::new(RecordingPhase2dHost::default());
+    h.set_phase2a_host(Arc::new(crate::phase2a::RecordingPhase2aHost::default())).unwrap();
+    h.set_phase2d_host(rec.clone()).unwrap();
+    h.set_phase4a_host(Arc::new(super::phase4a_tests::RecordingPhase4aHost::default())).unwrap();
+    h.load_package_in_game(&pkg, root, None, &mut game).unwrap();
+    rec.snapshot()
+}
+
+#[test]
+fn a_luau_mod_may_ask_for_every_permission_of_a_walk_up() {
+    let seats = |actions: &[Phase2dAction]| actions.iter().filter(|a| matches!(a,
+        Phase2dAction::Command { command: Phase2dCommand::SeatPlayer { .. }, .. })).count();
+    let ride = r#"
+    assert(vehicles.hold_use(bike, true))
+    assert(vehicles.get_use(bike) == "pressed")
+    assert(vehicles.get_ride_place(bike))
+    assert(vehicles.seat_player(bike))
+"#;
+    let walk = "    local claim = assert(movement.claim_movement(0x14, \"engine-velocity\"))\n    assert(movement.walk_to(claim, 10, 20, 1.5))\n";
+    let no_walk = "    local claim, err = movement.claim_movement(0x14, \"engine-velocity\")\n    assert(claim == nil and err.code == \"denied\")\n";
+    let both = r#""vfx.draw", "vehicles.control", "anim.movement""#;
+    assert_eq!(seats(&load_walk_up(both, &format!("{walk}{ride}"))), 1);
+    assert_eq!(seats(&load_walk_up(r#""vfx.draw", "vehicles.control""#, &format!("{no_walk}{ride}"))), 1);
+    let no_ride = r#"
+    for _, call in {
+        function() return vehicles.hold_use(bike, true) end,
+        function() return vehicles.get_use(bike) end,
+        function() return vehicles.get_ride_place(bike) end,
+        function() return vehicles.seat_player(bike) end,
+    } do
+        local ok, err = call()
+        assert(ok == nil and err.code == "denied")
+    end
+"#;
+    assert_eq!(seats(&load_walk_up(r#""vfx.draw", "anim.movement""#, &format!("{walk}{no_ride}"))), 0);
+}
+
 #[test]
 fn luau_v04_vehicle_motion_ride_view_and_owned_mesh_crash_tolerance() {
     let dir = tempfile::tempdir().unwrap();
