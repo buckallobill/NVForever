@@ -3781,3 +3781,10 @@ name = "Português (Brasil)"
 # Start-up: a home folder that refuses writes (#9225)
 "NVForever could not start: it was not allowed to make its folder {folder}. Check the folder's permissions (on Windows also Controlled folder access in Windows Security, and OneDrive), then start NVForever again." = "O NVForever não pôde iniciar: não teve permissão para criar sua pasta {folder}. Verifique as permissões da pasta (no Windows, também o acesso controlado a pastas na Segurança do Windows e o OneDrive) e inicie o NVForever de novo."
 "NVForever is not allowed to write to {folder}. Until it can, saves, settings and logs are not kept and split screen cannot start. Check the folder's permissions (on Windows also Controlled folder access in Windows Security, and OneDrive), then start NVForever again." = "O NVForever não tem permissão para gravar em {folder}. Até que possa, jogos salvos, configurações e registros não são mantidos e a tela dividida não pode iniciar. Verifique as permissões da pasta (no Windows, também o acesso controlado a pastas na Segurança do Windows e o OneDrive) e inicie o NVForever de novo."
+
+# [design; engine/nvf-play/src/coop_listen.rs, lobby_settings.rs] Listen to Conversation (#5218): the prompt and the Lobby menu rows.
+"Listen to Conversation" = "Ouvir a conversa"
+"Listen to Conversations" = "Ouvir conversas"
+"On: you can listen in to another player's conversation, and they to yours. Off: neither; others see Wait for you." = "Ligado: você pode ouvir a conversa de outro jogador, e ele a sua. Desligado: nenhum dos dois; os outros veem que devem esperar você."
+"Listeners' skills count in conversations" = "Habilidades dos ouvintes contam nas conversas"
+"On: a listener's higher skills and S.P.E.C.I.A.L. count in the checks of the conversation it listens to. Off: only the speaker's own count. The host's choice counts for all." = "Ligado: as habilidades e os S.P.E.C.I.A.L. mais altos de um ouvinte contam nos testes da conversa que ele ouve. Desligado: só contam os de quem fala. Vale a escolha do anfitrião."
