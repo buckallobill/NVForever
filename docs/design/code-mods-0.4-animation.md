@@ -254,6 +254,14 @@ interface movement-control {
 }
 ```
 
+- **`movement-control.walk-to(claim, x, y, heading)`** walks the player to a spot with the
+  game's own movement (speed, collision, slopes, clips, footsteps), turns to `heading` there,
+  and `get-walk-state` says `walking`, `arrived`, `blocked` (no nearer for 0.7 s, or 10 s in
+  all) or `let-go` (the player's movement keys or Jump, a menu, a seat, a driven view, a stun,
+  another walk). It works by writing the frame's movement keys in `player::read_input`, after
+  the player's own, so it passes the same gates; only the local player, so co-op peers see it
+  through the usual player sync. Unused, it changes nothing. Checked by the `walk_to_*` unit
+  tests. [design: 2026-12-22]
 - The engine still runs the capsule: collision, step-up, slopes, gravity, water. The
   difference between wanted and actual displacement comes back in `actor-post` so the
   mod can correct its trajectory and pose (warping, §5 of the mod doc). [design]

@@ -20,6 +20,7 @@ use bevy::prelude::*;
 pub use fnv_codemod;
 use fnv_codemod::modifiers::{OwnerScope, TierKind};
 use fnv_codemod::owned_handles::{HandleKind, HandleToken};
+use fnv_codemod::phase4a::WalkState;
 use fnv_codemod::phase4a::{
     ActionFlags, ActorFrameIn, AnalogPush, AnimEvent, AnimKey, ClaimSpec, DebugShape, FrameFlags,
     GroundSample, HitInfo, Intent, Phase4aAction, Phase4aCommand, Phase4aHost, RigBalance,
@@ -71,6 +72,9 @@ pub struct MovementClaimInfo {
 struct Inner {
     pose: BTreeMap<(OwnerScope, HandleToken), (u32, ClaimSpec)>,
     movement: BTreeMap<(OwnerScope, HandleToken), (u32, RootMotionMode)>,
+    /// The player's walks (`walk-to`), by the movement claim each was asked under; at most one
+    /// is walking.
+    walks: BTreeMap<(OwnerScope, HandleToken), Walk>,
     finished: Vec<(OwnerScope, HandleToken)>,
     /// The player's Code Mods › Motion budget › Frame time; `None`: [`MOTION_BUDGET`].
     budget: Option<Duration>,
@@ -297,6 +301,20 @@ impl Phase4aBridge {
             .collect()
     }
 
+    /// One frame of the walk under way: the keys that take the player at `feet`, facing
+    /// `heading`, on toward its spot. `let_go` ends it (the player's controls were needed
+    /// elsewhere). `None` when nothing walks.
+    pub fn walk_step(&self, dt: f32, feet: [f32; 3], heading: f32, let_go: bool) -> Option<WalkStep> {
+        let mut inner = self.lock();
+        let inner = &mut *inner;
+        let (claim, walk) = inner.walks.iter_mut().find(|(_, w)| w.state == WalkState::Walking)?;
+        if let_go || !inner.movement.contains_key(claim) {
+            walk.state = WalkState::LetGo;
+            return None;
+        }
+        walk.step(dt, feet, heading)
+    }
+
     pub fn has_claims(&self) -> bool {
         let inner = self.lock();
         !inner.pose.is_empty() || !inner.movement.is_empty()
@@ -333,6 +351,22 @@ impl Phase4aHost for Phase4aBridge {
                     }
                     Phase4aCommand::ReleaseMovement { token } => {
                         inner.movement.remove(&(owner.clone(), *token));
+                        inner.walks.remove(&(owner.clone(), *token));
+                    }
+                    Phase4aCommand::WalkTo { token, x, y, heading } => {
+                        let claim = (owner.clone(), *token);
+                        if inner.movement.get(&claim).is_some_and(|&(actor, _)| actor == PLAYER) {
+                            let before = inner.walks.get(&claim).copied();
+                            for walk in inner.walks.values_mut() {
+                                if walk.state == WalkState::Walking {
+                                    walk.state = WalkState::LetGo;
+                                }
+                            }
+                            inner.walks.insert(claim, Walk::new([*x, *y], *heading, before));
+                        }
+                    }
+                    Phase4aCommand::StopWalk { token } => {
+                        inner.walks.remove(&(owner.clone(), *token));
                     }
                     Phase4aCommand::CreateRig { token, actor } => {
                         inner.rigs.insert((owner.clone(), *token), *actor);
@@ -350,6 +384,7 @@ impl Phase4aHost for Phase4aBridge {
                                 }
                                 HandleKind::MovementClaim => {
                                     inner.movement.remove(&(owner.clone(), *token));
+                                    inner.walks.remove(&(owner.clone(), *token));
                                 }
                                 HandleKind::PhysicalRig => {
                                     inner.rigs.remove(&(owner.clone(), *token));
@@ -361,12 +396,17 @@ impl Phase4aHost for Phase4aBridge {
                     ScopeEvent::OwnerRetired { owner, .. } => {
                         inner.pose.retain(|(o, _), _| o != owner);
                         inner.movement.retain(|(o, _), _| o != owner);
+                        inner.walks.retain(|(o, _), _| o != owner);
                         inner.rigs.retain(|(o, _), _| o != owner);
                     }
                     ScopeEvent::LayersCleared { .. } => {}
                 },
             }
         }
+    }
+
+    fn walk_state(&self, owner: &OwnerScope, token: HandleToken) -> WalkState {
+        self.lock().walks.get(&(owner.clone(), token)).map_or(WalkState::Idle, |w| w.state)
     }
 
     fn drain_finished_handles(&self) -> Vec<(OwnerScope, HandleToken)> {
@@ -1734,6 +1774,133 @@ fn hold_still(stunned: &HashSet<u32>, root: &mut RootMotionOverride) {
     }
 }
 
+/// One `walk-to` of the player.
+#[derive(Clone, Copy, Debug)]
+struct Walk {
+    spot: [f32; 2],
+    heading: Option<f32>,
+    state: WalkState,
+    /// At the spot, turning to `heading`.
+    turning: bool,
+    /// The nearest it has been, how long since it came nearer, and how long it has been going.
+    best: f32,
+    stalled: f32,
+    age: f32,
+}
+
+/// Near enough to the spot (units).
+const WALK_ARRIVED: f32 = 8.0;
+/// Seconds without coming nearer, and seconds altogether, before a walk is blocked.
+const WALK_STALLED: f32 = 0.7;
+const WALK_LONGEST: f32 = 10.0;
+/// The turn to the heading at the spot (radians a second).
+const WALK_TURN: f32 = 4.5;
+
+impl Walk {
+    fn new(spot: [f32; 2], heading: Option<f32>, before: Option<Walk>) -> Self {
+        let fresh = Walk { spot, heading, state: WalkState::Walking, turning: false, best: f32::INFINITY, stalled: 0.0, age: 0.0 };
+        match before {
+            // The same errand with its goal moved a little: the patience runs on.
+            Some(old) if old.state == WalkState::Walking && (old.spot[0] - spot[0]).hypot(old.spot[1] - spot[1]) < 32.0 => {
+                Walk { turning: old.turning, best: old.best, stalled: old.stalled, age: old.age, ..fresh }
+            }
+            _ => fresh,
+        }
+    }
+
+    fn step(&mut self, dt: f32, feet: [f32; 3], heading: f32) -> Option<WalkStep> {
+        use std::f32::consts::{PI, TAU};
+        let [dx, dy] = [self.spot[0] - feet[0], self.spot[1] - feet[1]];
+        let far = dx.hypot(dy);
+        self.age += dt;
+        let still = |heading| Some(WalkStep { forward: 0.0, right: 0.0, scale: 0.0, heading });
+        if self.turning || far <= WALK_ARRIVED {
+            let Some(face) = self.heading else {
+                self.state = WalkState::Arrived;
+                return None;
+            };
+            let off = (face - heading + PI).rem_euclid(TAU) - PI;
+            let turn = WALK_TURN * dt;
+            if off.abs() <= turn.max(0.02) || self.age > WALK_LONGEST {
+                self.state = WalkState::Arrived;
+                return still(Some(face));
+            }
+            self.turning = true;
+            return still(Some((heading + turn * off.signum()).rem_euclid(TAU)));
+        }
+        if far < self.best - 1.0 {
+            (self.best, self.stalled) = (far, 0.0);
+        } else {
+            self.stalled += dt;
+        }
+        if self.stalled > WALK_STALLED || self.age > WALK_LONGEST {
+            self.state = WalkState::Blocked;
+            return None;
+        }
+        // As `player::velocity` reads them: forward (sin h, cos h), right (cos h, -sin h).
+        let (s, c) = heading.sin_cos();
+        Some(WalkStep {
+            forward: (dx * s + dy * c) / far,
+            right: (dx * c - dy * s) / far,
+            scale: (far / 40.0).clamp(0.4, 1.0),
+            heading: None,
+        })
+    }
+}
+
+/// What a walk asks of one frame: the movement keys and, turning at the spot, the heading.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WalkStep {
+    pub forward: f32,
+    pub right: f32,
+    pub scale: f32,
+    pub heading: Option<f32>,
+}
+
+/// This frame's [`WalkStep`], which `player::read_input` applies behind the same gates as the
+/// player's own keys.
+#[derive(Resource, Clone, Copy, Debug, Default, PartialEq)]
+pub struct ModWalk {
+    pub step: Option<WalkStep>,
+    /// The step was written into this frame's intent.
+    pub used: bool,
+}
+
+impl ModWalk {
+    /// Writes the walk into the intent the player's own controls made; their keys or Jump win.
+    pub fn apply(&mut self, intent: &mut MoveIntent) {
+        let Some(step) = self.step else { return };
+        if intent.forward != 0.0 || intent.right != 0.0 || intent.jump {
+            return;
+        }
+        (intent.forward, intent.right, intent.walk) = (step.forward, step.right, true);
+        intent.analog_scale = step.scale;
+        intent.walk_by_push = false;
+        self.used = true;
+    }
+}
+
+fn drive_walk(
+    time: Res<Time>,
+    bridge: Option<Res<Phase4aBridge>>,
+    frame: Option<Res<MotionFrame>>,
+    player: Option<ResMut<Player>>,
+    mut walk: ResMut<ModWalk>,
+) {
+    let (Some(bridge), Some(mut player)) = (bridge, player) else {
+        *walk = ModWalk::default();
+        return;
+    };
+    // A step nothing took (a menu, a seat, a driven view, the player's own keys) ends the walk.
+    let refused = walk.step.is_some() && !walk.used;
+    let stunned = frame.is_some_and(|f| f.stunned.contains(&PLAYER));
+    let step = bridge.walk_step(time.delta_secs(), player.feet, player.heading, refused || stunned);
+    if let Some(heading) = step.and_then(|s| s.heading) {
+        player.heading = heading;
+    }
+    *walk = ModWalk { step, used: false };
+}
+
 /// Whether a code mod holds a pose claim on the player: the mod poses the body,
 /// so the engine's own lean into starts, stops and turns stands aside
 /// (`nvforever::player_body`), and the settings page shows that row as set by a
@@ -1771,6 +1938,8 @@ pub fn install(app: &mut App) {
     .init_resource::<RootMotionOverride>()
     .init_resource::<PlayerPosedByMod>()
     .add_systems(Update, publish_posed.before(crate::PlaySet::Input))
+    .init_resource::<ModWalk>()
+    .add_systems(Update, drive_walk.before(crate::PlaySet::Input))
     .add_systems(
         Update,
         (motion_prepare, hold_stunned)
@@ -1878,6 +2047,136 @@ mod tests {
             released: Vec::new(),
         })]);
         assert!(!bridge.has_claims());
+    }
+
+    fn walker(bridge: &Phase4aBridge, id: &str, token: u64, actor: u32) -> (OwnerScope, HandleToken) {
+        let (who, token) = (owner(id), HandleToken::new(token).unwrap());
+        bridge.apply_actions(&[Phase4aAction::Command {
+            owner: who.clone(),
+            command: Phase4aCommand::ClaimMovement { token, actor, mode: RootMotionMode::EngineVelocity },
+        }]);
+        (who, token)
+    }
+
+    fn tell(bridge: &Phase4aBridge, claim: &(OwnerScope, HandleToken), command: Phase4aCommand) {
+        bridge.apply_actions(&[Phase4aAction::Command { owner: claim.0.clone(), command }]);
+    }
+
+    fn go(bridge: &Phase4aBridge, claim: &(OwnerScope, HandleToken), x: f32, y: f32, heading: Option<f32>) {
+        tell(bridge, claim, Phase4aCommand::WalkTo { token: claim.1, x, y, heading });
+    }
+
+    #[test]
+    fn walk_to_unused_changes_nothing() {
+        let bridge = Phase4aBridge::new();
+        // No claim, a claim alone, and a walk under another actor's claim: nothing moves.
+        assert_eq!(bridge.walk_step(0.016, [0.0; 3], 0.0, false), None);
+        walker(&bridge, "mod-a", 1, PLAYER);
+        let npc = walker(&bridge, "mod-b", 2, 0x801);
+        go(&bridge, &npc, 100.0, 0.0, None);
+        assert_eq!(bridge.walk_step(0.016, [0.0; 3], 0.0, false), None);
+        assert_eq!(bridge.walk_state(&npc.0, npc.1), WalkState::Idle);
+        let mine = MoveIntent { forward: 1.0, right: -1.0, jump: true, ..Default::default() };
+        for before in [mine, MoveIntent::default()] {
+            let (mut walk, mut intent) = (ModWalk::default(), before);
+            walk.apply(&mut intent);
+            assert_eq!((intent, walk), (before, ModWalk::default()));
+        }
+    }
+
+    #[test]
+    fn walk_to_arrives_and_turns_to_the_facing() {
+        let bridge = Phase4aBridge::new();
+        let claim = walker(&bridge, "mod-a", 1, PLAYER);
+        // East of a player facing north: the keys say right.
+        go(&bridge, &claim, 100.0, 0.0, Some(1.0));
+        let step = bridge.walk_step(0.1, [0.0; 3], 0.0, false).unwrap();
+        assert!(step.forward.abs() < 1e-5 && (step.right - 1.0).abs() < 1e-5 && step.heading.is_none());
+        let (mut walk, mut intent) = (ModWalk { step: Some(step), used: false }, MoveIntent::default());
+        walk.apply(&mut intent);
+        assert!(walk.used && intent.walk && intent.right == step.right);
+        // At the spot it turns on the spot, then says it has arrived.
+        let mut heading = 0.0;
+        for _ in 0..10 {
+            if let Some(s) = bridge.walk_step(0.05, [98.0, 0.0, 0.0], heading, false) {
+                assert_eq!((s.forward, s.right), (0.0, 0.0));
+                heading = s.heading.unwrap();
+            }
+        }
+        assert!((heading - 1.0).abs() < 1e-5);
+        assert_eq!(bridge.walk_state(&claim.0, claim.1), WalkState::Arrived);
+    }
+
+    #[test]
+    fn walk_to_lets_go_when_the_controls_are_taken_back() {
+        let bridge = Phase4aBridge::new();
+        let claim = walker(&bridge, "mod-a", 1, PLAYER);
+        go(&bridge, &claim, 0.0, 200.0, None);
+        let step = bridge.walk_step(0.016, [0.0; 3], 0.0, false);
+        // The player's own key or Jump: the step is not taken.
+        for mine in [MoveIntent { forward: -1.0, ..Default::default() }, MoveIntent { jump: true, ..Default::default() }] {
+            let (mut walk, mut intent) = (ModWalk { step, used: false }, mine);
+            walk.apply(&mut intent);
+            assert_eq!((intent, walk.used), (mine, false));
+        }
+        assert_eq!(bridge.walk_step(0.016, [0.0; 3], 0.0, true), None);
+        assert_eq!(bridge.walk_state(&claim.0, claim.1), WalkState::LetGo);
+        // It stays let go, and another walk takes over the one under way.
+        assert_eq!(bridge.walk_step(0.016, [0.0; 3], 0.0, false), None);
+        go(&bridge, &claim, 0.0, 200.0, None);
+        let other = walker(&bridge, "mod-b", 2, PLAYER);
+        go(&bridge, &other, 0.0, -200.0, None);
+        assert_eq!(bridge.walk_state(&claim.0, claim.1), WalkState::LetGo);
+        assert_eq!(bridge.walk_state(&other.0, other.1), WalkState::Walking);
+    }
+
+    #[test]
+    fn walk_to_goes_with_its_claim() {
+        let bridge = Phase4aBridge::new();
+        let claim = walker(&bridge, "mod-a", 1, PLAYER);
+        for end in [0, 1, 2, 3] {
+            walker(&bridge, "mod-a", 1, PLAYER);
+            go(&bridge, &claim, 0.0, 200.0, None);
+            assert_eq!(bridge.walk_state(&claim.0, claim.1), WalkState::Walking);
+            match end {
+                0 => tell(&bridge, &claim, Phase4aCommand::StopWalk { token: claim.1 }),
+                1 => tell(&bridge, &claim, Phase4aCommand::ReleaseMovement { token: claim.1 }),
+                2 => bridge.apply_actions(&[Phase4aAction::Scope(ScopeEvent::HandlesReleased {
+                    owner: claim.0.clone(),
+                    released: vec![(claim.1, OwnedResource::new(HandleKind::MovementClaim, u64::from(PLAYER)))],
+                })]),
+                _ => bridge.apply_actions(&[Phase4aAction::Scope(ScopeEvent::OwnerRetired {
+                    owner: claim.0.clone(),
+                    reason: fnv_codemod::RetireReason::Unload,
+                    targets: Vec::new(),
+                    released: Vec::new(),
+                })]),
+            }
+            assert_eq!(bridge.walk_step(0.016, [0.0; 3], 0.0, false), None, "end {end}");
+            assert_eq!(bridge.walk_state(&claim.0, claim.1), WalkState::Idle, "end {end}");
+        }
+    }
+
+    #[test]
+    fn walk_to_gives_up_when_blocked_or_too_long() {
+        let bridge = Phase4aBridge::new();
+        let claim = walker(&bridge, "mod-a", 1, PLAYER);
+        go(&bridge, &claim, 0.0, 200.0, None);
+        // Against a wall: no nearer. Asking again for the same spot does not start over.
+        for _ in 0..12 {
+            go(&bridge, &claim, 0.0, 201.0, None);
+            bridge.walk_step(0.1, [0.0; 3], 0.0, false);
+            if bridge.walk_state(&claim.0, claim.1) == WalkState::Blocked {
+                break;
+            }
+        }
+        assert_eq!(bridge.walk_state(&claim.0, claim.1), WalkState::Blocked);
+        // Creeping on forever is ended too.
+        go(&bridge, &claim, 0.0, 10_000.0, None);
+        for i in 0..210 {
+            bridge.walk_step(0.05, [0.0, 2.0 * i as f32, 0.0], 0.0, false);
+        }
+        assert_eq!(bridge.walk_state(&claim.0, claim.1), WalkState::Blocked);
     }
 
     #[test]

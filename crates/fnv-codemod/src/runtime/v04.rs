@@ -232,6 +232,20 @@ impl Data {
         Ok(token.get())
     }
 
+    /// The token of a movement claim this mod holds.
+    fn movement_token(&mut self, raw: u64) -> Result<HandleToken, types::Error> {
+        self.v04_claim_stage("movement-control", "anim.movement")?;
+        let token = HandleToken::new(raw).ok_or_else(|| invalid_arg("claim token cannot be 0"))?;
+        let owner = self.scope.owner.clone();
+        let mut state = self.scope.state();
+        state.drain_finished_phase2a_handles();
+        state
+            .handles()
+            .get(&owner, token, HandleKind::MovementClaim)
+            .map_err(handle_error)?;
+        Ok(token)
+    }
+
     fn release(
         &mut self,
         interface: &str,
@@ -348,6 +362,43 @@ impl movement_control::Host for Data {
             |token| Phase4aCommand::ClaimMovement { token, actor, mode },
         )?;
         Ok(movement_control::MovementClaim { token })
+    }
+
+    fn walk_to(
+        &mut self,
+        claim: movement_control::MovementClaim,
+        x: f32,
+        y: f32,
+        heading: Option<f32>,
+    ) -> Result<(), types::Error> {
+        if !(x.is_finite() && y.is_finite() && heading.is_none_or(f32::is_finite)) {
+            return Err(invalid_arg("x, y and heading must be finite"));
+        }
+        let token = self.movement_token(claim.token)?;
+        let owner = self.scope.owner.clone();
+        self.scope.state().record_phase4a_command(&owner, Phase4aCommand::WalkTo { token, x, y, heading });
+        Ok(())
+    }
+
+    fn get_walk_state(
+        &mut self,
+        claim: movement_control::MovementClaim,
+    ) -> Result<movement_control::WalkState, types::Error> {
+        let token = self.movement_token(claim.token)?;
+        Ok(match self.phase4a_host()?.walk_state(&self.scope.owner, token) {
+            phase4a::WalkState::Idle => movement_control::WalkState::Idle,
+            phase4a::WalkState::Walking => movement_control::WalkState::Walking,
+            phase4a::WalkState::Arrived => movement_control::WalkState::Arrived,
+            phase4a::WalkState::Blocked => movement_control::WalkState::Blocked,
+            phase4a::WalkState::LetGo => movement_control::WalkState::LetGo,
+        })
+    }
+
+    fn stop_walk(&mut self, claim: movement_control::MovementClaim) -> Result<(), types::Error> {
+        let token = self.movement_token(claim.token)?;
+        let owner = self.scope.owner.clone();
+        self.scope.state().record_phase4a_command(&owner, Phase4aCommand::StopWalk { token });
+        Ok(())
     }
 
     fn release_movement(

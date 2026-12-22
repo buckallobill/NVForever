@@ -199,6 +199,11 @@ impl Phase4aHost for TapeHost {
         self.inner.drain_finished_handles()
     }
 
+    // A gameplay-tier question: motion calls, the ones a replay answers, cannot ask it.
+    fn walk_state(&self, owner: &OwnerScope, token: HandleToken) -> crate::phase4a::WalkState {
+        self.inner.walk_state(owner, token)
+    }
+
     fn read_package_file(&self, mod_id: &str, path: &str) -> Result<Vec<u8>, String> {
         self.inner.read_package_file(mod_id, path)
     }

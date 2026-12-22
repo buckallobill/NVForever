@@ -982,6 +982,7 @@ type MovementContext<'w> = (
     Option<Res<'w, crate::pad::TouchDeviceSwitch>>,
     Option<Res<'w, crate::touch_movement::TouchMovementInput>>,
     Option<Res<'w, crate::tweaks::TweakSettings>>,
+    Option<ResMut<'w, crate::codemod_p4a::ModWalk>>,
 );
 
 type MoveGateContext<'w> = (
@@ -1001,7 +1002,7 @@ pub fn read_input(
     mut intent: ResMut<MoveIntent>,
     mut seat: ResMut<crate::furniture::PlayerSeat>,
     (driven, cam_layers, phase3f, phase3g): MoveGateContext<'_>,
-    (held_sneak, touch_switch, touch_move, tweaks): MovementContext<'_>,
+    (held_sneak, touch_switch, touch_move, tweaks, mod_walk): MovementContext<'_>,
 ) {
     // All early-return paths publish neutral Jump, including a loading/arm cover.
     JUMP_HELD.store(false, std::sync::atomic::Ordering::Relaxed);
@@ -1071,6 +1072,10 @@ pub fn read_input(
         intent.jump = true;
     }
     JUMP_HELD.store(input.pressed(Control::Jump), std::sync::atomic::Ordering::Relaxed);
+    // A code mod walking the player (`walk-to`): last, so the player's own keys and Jump win.
+    if let Some(mut walk) = mod_walk {
+        walk.apply(&mut intent);
+    }
 }
 
 /// Actors walked by another system whose moves are planned on the compute pool when at

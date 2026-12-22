@@ -660,6 +660,17 @@ pub enum RootMotionMode {
     EngineVelocity,
 }
 
+/// Where a `walk-to` stands.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum WalkState {
+    #[default]
+    Idle,
+    Walking,
+    Arrived,
+    Blocked,
+    LetGo,
+}
+
 /// Committed Phase 4A command from a gameplay-tier call transaction.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Phase4aCommand {
@@ -677,6 +688,16 @@ pub enum Phase4aCommand {
         mode: RootMotionMode,
     },
     ReleaseMovement {
+        token: HandleToken,
+    },
+    /// Walk the player to `x`, `y`, under its movement claim `token`.
+    WalkTo {
+        token: HandleToken,
+        x: f32,
+        y: f32,
+        heading: Option<f32>,
+    },
+    StopWalk {
         token: HandleToken,
     },
     /// A physical rig on `actor` (design §6.5).
@@ -707,6 +728,11 @@ pub trait Phase4aHost: Send + Sync {
     /// Claims the engine dropped (actor deleted, mod package gone) since the last drain.
     fn drain_finished_handles(&self) -> Vec<(OwnerScope, HandleToken)> {
         Vec::new()
+    }
+
+    /// Where the walk asked under the movement claim `token` stands.
+    fn walk_state(&self, _owner: &OwnerScope, _token: HandleToken) -> WalkState {
+        WalkState::Idle
     }
 
     /// Bytes of `path` inside `mod_id`'s package; the engine confines the read.

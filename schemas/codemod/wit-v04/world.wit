@@ -221,6 +221,29 @@ interface movement-control {
 
     claim-movement: func(actor: u32, mode: root-motion-mode) -> result<movement-claim, error>;
     release-movement: func(claim: movement-claim) -> result<_, error>;
+
+    // Where a `walk-to` stands.
+    enum walk-state {
+        // None asked, or asked this frame and not yet begun.
+        idle,
+        walking,
+        // At the spot, turned to the heading.
+        arrived,
+        // No nearer for a while (a wall, a car in the way) or too long about it.
+        blocked,
+        // The player took the controls back (a movement key or Jump), a menu, a seat or
+        // something else that holds the player, a stun, or another walk took over.
+        let-go,
+    }
+
+    // Walk the player to the ground point `x`, `y` with the game's own walk (its speed,
+    // collision, slopes and animation), then turn to `heading` if given (radians clockwise
+    // from north, as `root-transform.yaw`). `claim` must be a movement claim on the player
+    // (others stay idle). Asking again for a spot close by (under 32 units) moves the goal
+    // without starting the patience over.
+    walk-to: func(claim: movement-claim, x: f32, y: f32, heading: option<f32>) -> result<_, error>;
+    get-walk-state: func(claim: movement-claim) -> result<walk-state, error>;
+    stop-walk: func(claim: movement-claim) -> result<_, error>;
 }
 
 // Gated by `anim.assets` (api = "0.4"). Gameplay and motion tiers.
