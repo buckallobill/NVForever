@@ -35,6 +35,7 @@ pub(crate) fn lock_rendered_seat(
     mut last_check: Local<Option<std::time::Instant>>,
 ) {
     let car = passengers.and_then(|mut state| state.player_car_seat.take());
+    let ridden = body.ridden;
     let Some(body) = body.body.as_ref() else { return };
     let rig = &body.third;
     if !rig.seen.is_some_and(|seen| seen.body) {
@@ -56,7 +57,14 @@ pub(crate) fn lock_rendered_seat(
         return;
     }
     let Some(toggle) = ride.as_deref() else { return };
-    let (Some(pose), Some(bike)) = (toggle.pose(), toggle.mounted_root()) else { return };
+    let Some(pose) = toggle.pose() else { return };
+    let Some(bike) = toggle.mounted_root() else {
+        // A co-op guest's seat was moved to the host's newest pose after the body was solved.
+        if let (Some(from), Some(root), Ok(mut actual)) = (ridden, rig.posed_root, transforms.get_mut(rig.root)) {
+            *actual = carried_root(root, from, pose);
+        }
+        return;
+    };
     let (Some(root), Ok(mesh), Ok(&tf)) = (rig.posed_root, bikes.get(bike), transforms.get(bike))
         else { return };
     let (Some(marker), Some(pelvis)) = (relative(mesh.rider, bike), relative(a.nodes[hip], rig.root))
@@ -80,6 +88,16 @@ pub(crate) fn lock_rendered_seat(
         if error.length_squared() > 0.01_f32.powi(2) {
             actual.translation += error;
         }
+    }
+}
+
+/// `root`, solved on the seat of `from`, moved in one piece with the seat to `to`.
+fn carried_root(root: Transform, from: RidePose, to: RidePose) -> Transform {
+    let turn = to.bike_frame * from.bike_frame.inverse();
+    Transform {
+        translation: to.rider + turn * (root.translation - from.rider),
+        rotation: turn * root.rotation,
+        scale: root.scale,
     }
 }
 
@@ -1796,6 +1814,32 @@ fn leg_probes_catch_a_narrow_obstruction_between_midpoint_and_ankle() {
         assert!(leg_lateral_deficit(&surface, hip, knee, ankle, side) > 0.02);
         let outside = Vec3::Z * (side * 0.10);
         assert_eq!(leg_lateral_deficit(&surface, hip, knee + outside, ankle + outside, side), 0.0);
+    }
+}
+
+#[test]
+fn a_solved_body_is_carried_with_its_moved_seat() {
+    let from = RidePose {
+        rider: Vec3::new(-69_792.0, 56_180.0, 4_306.0),
+        bike_frame: Quat::from_rotation_z(0.4),
+        ..default()
+    };
+    let to = RidePose {
+        rider: from.rider + Vec3::new(30.0, 110.0, -4.0),
+        bike_frame: Quat::from_rotation_z(0.6) * Quat::from_rotation_y(0.2),
+        ..default()
+    };
+    let root = Transform {
+        translation: from.rider + Vec3::new(3.0, -8.0, -30.0),
+        rotation: from.bike_frame * Quat::from_rotation_z(0.1),
+        scale: Vec3::splat(1.05),
+    };
+    let on_seat = |root: Transform, pose: RidePose, p: Vec3| {
+        pose.bike_frame.inverse() * (root.transform_point(p) - pose.rider)
+    };
+    let moved = carried_root(root, from, to);
+    for p in [Vec3::ZERO, Vec3::new(2.0, 3.0, 40.0)] {
+        assert!(on_seat(moved, to, p).distance(on_seat(root, from, p)) < 0.05);
     }
 }
 

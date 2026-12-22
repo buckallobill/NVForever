@@ -2134,6 +2134,8 @@ pub struct PlayerBody {
     /// The third-person head's eye this frame, game space, while the view is from
     /// outside; `None` in first person or without a body.
     head_eye: Option<[f32; 3]>,
+    /// The ride pose the third-person body was solved on this frame, while it is seated.
+    ridden: Option<nvf_play::codemod_ride::RidePose>,
     /// The weapon muzzle position and barrel forward unit vector (game space) in the rig
     /// in view while a weapon is drawn in hand; `None` when holstered or unarmed.
     weapon_aim: Option<([f32; 3], [f32; 3])>,
@@ -5946,6 +5948,7 @@ fn drive_body(
     anim.drawing = false;
     anim.holstering = false;
     state.head_eye = None;
+    state.ridden = None;
     // A layer eye must not pull the seated root back under the vanilla arms camera.
     let headless = layers.as_deref().is_some_and(|l| l.resolved_body_visibility() == nvf_play::codemod_p2b::BodyVisibility::HideHead);
     let own_body = state.first_person_body && !headless;
@@ -6158,6 +6161,7 @@ fn drive_body(
             let surface = ride_toggle.as_deref().and_then(|r| r.surface());
             if third_view {
                 (third, body_check) = ride::pose(&mut body.third, p, clip, surface, scale, &mut ctx, &mut transforms);
+                state.ridden = third.then_some(p);
             } else if let Some(f) = body.first.as_mut() {
                 (first, _) = ride::pose(f, p, clip, surface, scale, &mut ctx, &mut transforms);
                 for part in &mut f.weapon_parts {
