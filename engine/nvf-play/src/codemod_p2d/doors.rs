@@ -352,19 +352,26 @@ impl Mount {
         f
     }
 }
+
+#[derive(bevy::ecs::system::SystemParam)]
+pub(crate) struct DoorView<'w> {
+    player: Option<Res<'w, Player>>,
+    phys: Option<ResMut<'w, PhysState>>,
+    sim: Option<Res<'w, SimState>>,
+    loc: Option<Res<'w, Location>>,
+    control: Option<Res<'w, crate::control::PlayerControl>>,
+}
+
 pub(crate) fn pick(
     bridge: Option<Res<Phase2dBridge>>,
     ride: Option<Res<RideToggle>>,
     bikes: Bikes,
-    player: Option<Res<Player>>,
-    mut phys: Option<ResMut<PhysState>>,
-    sim: Option<Res<SimState>>,
-    loc: Option<Res<Location>>,
-    control: Option<Res<crate::control::PlayerControl>>,
+    view: DoorView,
     input: ControlInput,
     time: Res<Time<Real>>,
     state: Res<StateResource>,
 ) {
+    let DoorView { player, mut phys, sim, loc, control } = view;
     let Some(b) = bridge else { return };
     let mesh = ride.as_deref().and_then(|r| bikes.door_ride(r));
     let mut st = b.lock();
@@ -578,7 +585,7 @@ impl Phase2dBridge {
     pub(crate) fn request_door(
         &self,
         sim: &mut SimState,
-        mut script: Option<&mut crate::script::ScriptState>,
+        script: Option<&mut crate::script::ScriptState>,
         door: u32,
         here: Location,
     ) -> bool {
@@ -631,7 +638,7 @@ impl Phase2dBridge {
             st.doors.pending = Some(trip.clone());
             trip
         };
-        if !notify(script.as_deref_mut(), sim, &trip, "request") {
+        if !notify(script, sim, &trip, "request") {
             self.lock().doors.pending = None;
             return false;
         }
@@ -1017,12 +1024,9 @@ impl Phase2dBridge {
         &self,
         mod_id: &str,
         id: &str,
-        door: u32,
-        world: u32,
-        pos: [f32; 3],
-        rot: [f32; 4],
-        feet: [f32; 3],
+        arrival: RiderArrival,
     ) {
+        let RiderArrival { door, world, pos, rot, feet } = arrival;
         let mut st = self.lock();
         if !st.coop_guest_mode {
             return;
@@ -1127,6 +1131,21 @@ impl Phase2dBridge {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct RiderArrival {
+    pub(crate) door: u32,
+    pub(crate) world: u32,
+    pub(crate) pos: [f32; 3],
+    pub(crate) rot: [f32; 4],
+    pub(crate) feet: [f32; 3],
+}
+
+#[derive(bevy::ecs::system::SystemParam)]
+pub(crate) struct DoorLoading<'w> {
+    loading: Option<ResMut<'w, crate::loading::Loading>>,
+    requests: Option<ResMut<'w, Messages<crate::loading::TravelRequest>>>,
+}
+
 pub(crate) fn remote_doors(
     bridge: Option<Res<Phase2dBridge>>,
     mut phys: Option<ResMut<PhysState>>,
@@ -1134,9 +1153,9 @@ pub(crate) fn remote_doors(
     mut script: Option<ResMut<crate::script::ScriptState>>,
     play: Option<Res<crate::PlayWorld>>,
     data: Option<Res<nvf_assets::GameData>>,
-    mut loading: Option<ResMut<crate::loading::Loading>>,
-    mut requests: Option<ResMut<Messages<crate::loading::TravelRequest>>>,
+    travel: DoorLoading,
 ) {
+    let DoorLoading { mut loading, mut requests } = travel;
     let (Some(b), Some(phys), Some(sim), Some(play), Some(screen), Some(messages)) = (
         bridge.as_deref(),
         phys.as_deref_mut(),
@@ -1445,9 +1464,10 @@ mod tests {
             seat: [-20., 0., 42.],
             ..mesh_ride(token)
         });
-        bridge.follow_declared("test", "other", 42, 2, pos, rot, *feet);
+        let arrival = RiderArrival { door: 42, world: 2, pos, rot, feet: *feet };
+        bridge.follow_declared("test", "other", arrival);
         assert!(bridge.lock().doors.follow.is_none());
-        bridge.follow_declared("test", id, 42, 2, pos, rot, *feet);
+        bridge.follow_declared("test", id, arrival);
         let st = bridge.lock();
         let follow = st.doors.follow.unwrap();
         assert_eq!(follow.feet, *feet);

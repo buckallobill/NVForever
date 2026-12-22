@@ -77,6 +77,8 @@ function on_init()
     assert(events_v02.subscribe("radial-select"))
     assert(nvf.combat.on_pre_damage(function(ev)
         if ev.is_headshot then
+            assert(ev.blast_center.x == 1 and ev.source_pos.y == 5 and ev.victim_pos.z == 9)
+            assert(ev.hit_pos.x == 10)
             return { scale = 1.0, flat_delta = 0.0, cancel = true, reflect_to_attacker = 12.0 }
         else
             return { scale = 0.5, flat_delta = -5.0, cancel = false, reflect_to_attacker = 10.0 }

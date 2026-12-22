@@ -312,12 +312,14 @@ fn wrap_anim_ik_handle(lua: &Lua, h: AnimIkOwnedHandle) -> Result<MultiValue> {
     Ok(MultiValue::from_iter([Value::UserData(ud)]))
 }
 
+pub(crate) fn rig_userdata(lua: &Lua, token: u64) -> Result<AnyUserData> {
+    lua.create_userdata(AnimIkHandle(AnimIkOwnedHandle {
+        token,
+        kind: anim_ik::AnimIkHandleKind::SkinnedRig,
+    }))
+}
+
 pub(crate) fn extract_anim_ik_handle(value: &Value) -> Result<AnimIkOwnedHandle> {
-    if let Ok(h) = crate::api_v02::handle(value) {
-        if matches!(h.kind, nvforever_codemod::v02::HandleKind::SkinnedRig) {
-            return Ok(AnimIkOwnedHandle { token: h.token, kind: anim_ik::AnimIkHandleKind::SkinnedRig });
-        }
-    }
     match value {
         Value::UserData(ud) => ud
             .borrow::<AnimIkHandle>()
@@ -393,7 +395,7 @@ fn extract_render_fx_handle(value: &Value) -> Result<RenderFxOwnedHandle> {
 
 pub(crate) fn checked_i32(v: &Value, field: &str) -> Result<i32> {
     match v {
-        Value::Integer(n) => i32::try_from(*n)
+        Value::Integer(n) => crate::lua_integer_to_i32(*n)
             .map_err(|_| Error::runtime(format!("{field} must be an i32 integer"))),
         Value::Number(n) => {
             if !n.is_finite() || n.fract() != 0.0 || *n < f64::from(i32::MIN) || *n > f64::from(i32::MAX) {

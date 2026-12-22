@@ -227,7 +227,10 @@ pub(super) enum GuestCall<'a> {
     EventV03(super::v03::events_v03::EventV03),
     EventV031(super::v031::events_v031::ExtensionEvent),
     EventV04(super::v04::events_v04::EventV04),
-    PreDamage(super::v02::combat_pipeline::PreDamageEvent),
+    PreDamage(
+        super::v02::combat_pipeline::PreDamageEvent,
+        super::v02::combat_pipeline::DamageOrigins,
+    ),
     DialogueChoice(super::v02::dialogue_audio::DialogueChoiceEvent),
     Hook(hooks::Hook, Vec<u8>),
     Shutdown,
@@ -258,7 +261,7 @@ impl GuestCall<'_> {
             Self::EventV03(_) => "on-event-v03",
             Self::EventV031(_) => "on-event-v031",
             Self::EventV04(_) => "on-event-v04",
-            Self::PreDamage(_) => "on-pre-damage",
+            Self::PreDamage(..) => "on-pre-damage",
             Self::DialogueChoice(_) => "on-dialogue-choice",
             Self::Hook(..) => "on-hook",
             Self::Shutdown => "on-shutdown",
@@ -335,9 +338,12 @@ impl GuestCall<'_> {
                     f.call_async(&mut tier.store, (event,)).await?;
                 }
             }
-            Self::PreDamage(event) => {
+            Self::PreDamage(event, origins) => {
                 if let Some(f) = tier.on_pre_damage {
-                    let (decision,) = f.call_async(&mut tier.store, (event,)).await?;
+                    tier.store.data_mut().extensions.damage_origins = Some(origins);
+                    let result = f.call_async(&mut tier.store, (event,)).await;
+                    tier.store.data_mut().extensions.damage_origins = None;
+                    let (decision,) = result?;
                     return Ok(GuestOutput::PreDamage(decision));
                 }
             }

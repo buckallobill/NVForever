@@ -307,14 +307,15 @@ end
 #[test]
 fn ride_power_requires_a_valid_target_limit_and_host() {
     use super::v02::vehicles::Host as VehicleHost;
-    let dir = tempfile::tempdir().unwrap();
-    let pkg = p2d_package(dir.path(), ID, Guest::Rust, r#""vehicles.control", "events""#);
-    let fixture = WorldFixture::new();
-    let mut game = fixture.game();
+    // Exercise the host directly, without loading the parity guest's vehicle setup.
+    let manifest = Manifest::parse(&format!(
+        "{}\npermissions = [\"vehicles.control\"]",
+        super::tests::MANIFEST.replace("api = \"0.1\"", "api = \"0.2\"")
+    )).unwrap();
     let mut h = host();
     let mounted = Arc::new(RecordingPhase2dHost { mounted: true, ..Default::default() });
     h.set_phase2d_host(mounted.clone()).unwrap();
-    h.load_package_in_game(&pkg, dir.path(), None, &mut game).unwrap();
+    h.load(&manifest, &super::tests::fixture("", "", "", "", "")).unwrap();
     let data = h.mods[0].gameplay.as_mut().unwrap().store.data_mut();
     let before = mounted.snapshot().len();
     for invalid in [-0.1, 1.1, f32::NAN] {
@@ -322,6 +323,7 @@ fn ride_power_requires_a_valid_target_limit_and_host() {
     }
     data.set_ride_power_limit(0.0, None).unwrap();
     let key = data.get_ride_power_key().unwrap().unwrap();
+    assert_eq!(key, "object:sample/one");
     assert_eq!(normalize_commands(&mounted.snapshot()[before..]), [format!("ride-power:{key}:0")]);
     data.scope.state().set_phase2d(Arc::new(RecordingPhase2dHost::default()));
     assert!(data.set_ride_power_limit(0.0, None).is_err());

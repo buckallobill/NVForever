@@ -1423,7 +1423,7 @@ fn sync_ride_state(
             airborne: bike.suspension.airborne(),
             asset: assets.get(bike.root).map_or_else(|_| String::new(), |(_, a)| a.0.clone()),
             power_key: ride_power_key(bike.root, &bridge, &tokens, &assets)
-                .map_or_else(String::new, |key| key),
+                .unwrap_or_default(),
         }
     });
     bridge.set_ride_state(snapshot);
@@ -4276,17 +4276,23 @@ struct DriveWorld<'w> {
     vehicle_hits: Option<ResMut<'w, crate::vehicle_hits::VehicleHitQueue>>,
 }
 
+#[derive(bevy::ecs::system::SystemParam)]
+struct DriveVehicles<'w, 's> {
+    handle_tokens: Query<'w, 's, &'static crate::vehicle_custom::VehicleHandleToken>,
+    assets: Query<'w, 's, (Entity, &'static VehicleAssetName), With<RideMesh>>,
+    bridge: Option<Res<'w, crate::codemod_p2d::Phase2dBridge>>,
+}
+
 fn drive(
     time: Res<Time<Fixed>>,
     mut ride: ResMut<RideToggle>,
     mut seat: ResMut<PlayerSeat>,
     mut roots: Query<&mut Transform, With<RideMesh>>,
     mut bars: Query<&mut Transform, Without<RideMesh>>,
-    handle_tokens: Query<&crate::vehicle_custom::VehicleHandleToken>,
-    assets: Query<(Entity, &VehicleAssetName), With<RideMesh>>,
-    bridge: Option<Res<crate::codemod_p2d::Phase2dBridge>>,
+    vehicles: DriveVehicles,
     world: DriveWorld,
 ) {
+    let DriveVehicles { handle_tokens, assets, bridge } = vehicles;
     if bridge.as_deref().is_some_and(|b| b.ride_in_transit()) {
         return;
     }
@@ -4357,7 +4363,7 @@ fn drive(
         let previous_speed = m.speed;
         let limit = bridge.as_ref().and_then(|b| {
             ride_power_key(m.root, b, &handle_tokens, &assets).map(|key| b.ride_power(&key))
-        }).map_or(1.0, |n| n);
+        }).unwrap_or(1.0);
         let mut controls = m.controls.limited(m.speed, limit);
         if m.throttle_cut > 0.0 {
             controls.gas = 0.0;

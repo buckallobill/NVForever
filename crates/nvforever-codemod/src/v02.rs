@@ -65,7 +65,7 @@ pub use vfx_render::{
 pub use audio_3d::{MusicLayerSpec, SoundSource};
 pub use physics_movement::{FalloffMode, GroundState, LedgeHit, SweepHit, SwingMode};
 pub use input_camera::{AxisKind, CameraLayerPatch};
-pub use objects::{Owner, OwnerKind, OwnerTarget};
+pub use objects::{ObjectHandle, Owner, OwnerKind, OwnerTarget};
 pub use spatial_query::{PlacedRef, RayHit};
 pub use events_v02::{
     CraftInfo, CraftOutput, CrosshairTargetInfo, CustomActivateInfo, EffectEndInfo,
@@ -79,7 +79,7 @@ pub use hud_overlay::{
     ScreenPoint, TextAlign,
 };
 pub use combat_pipeline::{
-    DamageDecision, DamageKind, PreDamageEvent, ProjectileSpec, ProjectileVisual,
+    DamageDecision, DamageKind, DamageOrigins, PreDamageEvent, ProjectileSpec, ProjectileVisual,
 };
 pub use content::{
     AmmoDef, ArmorDef, ConsumableDef, FactionDef, FactionDisposition, FactionRelation,
@@ -197,7 +197,6 @@ impl HandleKind {
             Self::Terminal => "terminal",
             Self::StatusEffect => "status-effect",
             Self::VehicleJoint => "vehicle-joint",
-            Self::SkinnedRig => "skinned-rig",
         }
     }
 

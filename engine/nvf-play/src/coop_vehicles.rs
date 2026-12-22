@@ -1280,7 +1280,13 @@ fn guest_tick(
                 }
             }
             Msg::RigDoorIntent{..}=>{}
-            Msg::RiderArrival{mod_id,id,door,world,pos,rot,feet}=>bridge.follow_declared(&mod_id,&id,door,world,pos,rot,feet),
+            Msg::RiderArrival { mod_id, id, door, world, pos, rot, feet } => {
+                bridge.follow_declared(
+                    &mod_id,
+                    &id,
+                    crate::codemod_p2d::doors::RiderArrival { door, world, pos, rot, feet },
+                );
+            }
             Msg::ObjectData { mod_id, id, data } => bridge.receive_object_data(mod_id, id, data),
             Msg::Prop { net, spec } => share.props.receive(net, spec),
             Msg::Mount { net, pose } => share.props.receive_pose(net, pose),

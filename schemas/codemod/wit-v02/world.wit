@@ -37,7 +37,6 @@ interface modifier-types {
         terminal,
         status-effect,
         vehicle-joint,
-        skinned-rig,
     }
     record owned-handle { token: u64, kind: handle-kind }
 }
@@ -705,6 +704,10 @@ interface combat-pipeline {
         is-critical: bool,
         is-headshot: bool,
         hit-pos: option<vec3>,
+    }
+
+    /// Only available inside on-pre-damage. Keep the original callback ABI.
+    record damage-origins {
         blast-center: option<vec3>,
         source-pos: option<vec3>,
         victim-pos: option<vec3>,
@@ -738,6 +741,7 @@ interface combat-pipeline {
         lifetime-secs: f32,
     }
 
+    get-damage-origins: func() -> option<damage-origins>;
     subscribe-pre-damage: func() -> result<_, error>;
     unsubscribe-pre-damage: func() -> result<_, error>;
     spawn-projectile: func(spec: projectile-spec) -> result<owned-handle, error>;
@@ -1148,6 +1152,7 @@ interface vehicles {
         visible: bool,
         tint: option<rgb>,
     }
+    attach-rig-prop: func(rig: u64, spec: prop-spec) -> result<owned-handle, error>;
     attach-prop: func(vehicle: owned-handle, spec: prop-spec) -> result<owned-handle, error>;
     update-prop: func(handle: owned-handle, local-transform: prop-transform, visible: bool) -> result<_, error>;
     detach-prop: func(handle: owned-handle) -> result<_, error>;
@@ -1416,7 +1421,10 @@ interface objects {
     use content.{spawn-ref-spec};
     use vfx-render.{mesh-instance-spec};
 
-    variant owner-target { reference(u32), handle(owned-handle) }
+    /// Keep modifier-types.owned-handle closed for compiled 0.2 guests.
+    /// The skinned-rig payload is an anim-ik rig token owned by this mod.
+    variant object-handle { owned(owned-handle), skinned-rig(u64) }
+    variant owner-target { reference(u32), handle(object-handle) }
     enum owner-kind { none, player, peer, npc, faction }
     record owner { kind: owner-kind, id: u32 }
     set-owner: func(target: owner-target, who: owner) -> result<_, error>;
@@ -1434,7 +1442,7 @@ interface objects {
         world-ref(spawn-ref-spec),
         mesh(mesh-instance-spec),
     }
-    spawn: func(spec: object-spec, persist-id: string, data: option<string>) -> result<owned-handle, error>;
+    spawn: func(spec: object-spec, persist-id: string, data: option<string>) -> result<object-handle, error>;
     set-definition: func(persist-id: string, asset-path: string) -> result<_, error>;
 
     record parked-object {
@@ -1447,25 +1455,25 @@ interface objects {
     }
     record object-streamed {
         persist-id: string,
-        handle: owned-handle,
+        handle: object-handle,
         loaded: bool,
     }
 
     /// Reissue after load. Saved state wins over initial values.
     spawn-vehicle: func(key: string, pos: vec3, rot: quat, persist-id: string, data: option<string>) -> result<owned-handle, error>;
-    park: func(handle: owned-handle) -> result<_, error>;
-    restore: func(handle: owned-handle) -> result<_, error>;
+    park: func(handle: object-handle) -> result<_, error>;
+    restore: func(handle: object-handle) -> result<_, error>;
     list-parked: func() -> result<list<parked-object>, error>;
     get-data: func(persist-id: string) -> result<option<string>, error>;
     set-data: func(persist-id: string, data: string) -> result<_, error>;
     take-events: func() -> result<list<object-streamed>, error>;
     record door-event {
-        mount: owned-handle, persist-id: option<string>, door: u32,
+        mount: object-handle, persist-id: option<string>, door: u32,
         from-cell: u32, to-cell: u32, to-worldspace: u32, phase: string,
         pos: vec3, rot: quat, seat-pos: vec3,
     }
     record door-policy { enabled: bool, reach: f32 }
-    set-door-travel: func(mount: owned-handle, policy: door-policy) -> result<_, error>;
-    get-door-travel: func(mount: owned-handle) -> result<door-policy, error>;
-    set-rider: func(mount: owned-handle, actor: u32, seat-offset: option<vec3>) -> result<_, error>;
+    set-door-travel: func(mount: object-handle, policy: door-policy) -> result<_, error>;
+    get-door-travel: func(mount: object-handle) -> result<door-policy, error>;
+    set-rider: func(mount: object-handle, actor: u32, seat-offset: option<vec3>) -> result<_, error>;
 }

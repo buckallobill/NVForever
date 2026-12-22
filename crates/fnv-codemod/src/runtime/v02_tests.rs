@@ -49,6 +49,33 @@ fn wit_roots_keep_frozen_01_copies_identical() {
 }
 
 #[test]
+fn published_v02_handle_and_damage_types_stay_compatible() {
+    // Rebuilding both sides of the parity tests can mask a break for existing components.
+    let wit = include_str!("../../../../schemas/codemod/wit-v02/world.wit")
+        .lines()
+        .map(|line| line.split("//").next().unwrap_or_default())
+        .flat_map(str::split_whitespace)
+        .collect::<String>();
+    for declaration in [
+        "enum handle-kind {
+            light, beam, rope, particle-emitter, decal, mesh-instance, sound, input-binding,
+            tether, runtime-form, world-reference, leveled-list-injection, animation,
+            attached-prop, ai-order, encounter-spawner, dialogue-tree, vehicle, hud-element,
+            projectile, activator-prompt, quest, map-marker, recipe, vendor, note, terminal,
+            status-effect, vehicle-joint,
+        }",
+        "record owned-handle { token: u64, kind: handle-kind }",
+        "record pre-damage-event {
+            attacker: option<ref-id>, target: ref-id, base-damage: f32, weapon: option<form-id>,
+            damage-kind: damage-kind, is-critical: bool, is-headshot: bool, hit-pos: option<vec3>,
+        }",
+    ] {
+        let expected = declaration.split_whitespace().collect::<String>();
+        assert!(wit.contains(&expected), "changed API 0.2 declaration: {declaration}");
+    }
+}
+
+#[test]
 fn manifest_api_version_gates_capability_tokens() {
     let v01 = Manifest::parse(&with_permissions(MANIFEST, "\"game.read\", \"visual.world\"")).unwrap();
     assert_eq!(v01.api_version().unwrap(), ApiVersion::V01);

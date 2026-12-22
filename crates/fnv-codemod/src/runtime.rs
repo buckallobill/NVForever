@@ -2390,7 +2390,7 @@ impl Host {
         let Some(index) = self.mods.iter().position(|m| m.gameplay.as_ref().is_some_and(|t| t.on_door_travel.is_some() && &t.store.data().scope.owner == owner)) else { return true };
         let allowed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
         let event = v02::objects::DoorEvent {
-            mount: v02::modifier_types::OwnedHandle { token:e.token.get(), kind: e.kind.into() },
+            mount: v02::object_handle(e.token, e.kind),
             persist_id:e.persist_id.clone(), door:e.door, from_cell:e.from_cell, to_cell:e.to_cell, to_worldspace:e.to_worldspace,
             phase:e.phase.into(), pos:v02::to_wit_vec3(e.pos), rot:v02::to_wit_quat(e.rot), seat_pos:v02::to_wit_vec3(e.seat_pos),
         };
@@ -2675,6 +2675,7 @@ impl Host {
             return None;
         }
         let wit_event = v02::to_wit_pre_damage_event(event);
+        let origins = v02::to_wit_damage_origins(event);
         let mut decisions = Vec::new();
         for index in 0..self.mods.len() {
             let Some(tier) = self.mods[index].gameplay.as_ref() else {
@@ -2693,7 +2694,7 @@ impl Host {
             if let Ok((bridge::GuestOutput::PreDamage(decision), _)) = self.run_gameplay(
                 index,
                 game.as_deref_mut(),
-                GuestCall::PreDamage(wit_event),
+                GuestCall::PreDamage(wit_event, origins),
             ) {
                 decisions.push(v02::from_wit_damage_decision(decision));
             }

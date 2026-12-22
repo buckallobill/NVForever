@@ -63,6 +63,24 @@ pub(crate) fn handle(value: &Value) -> Result<OwnedHandle> {
     }
 }
 
+fn object_handle(value: &Value) -> Result<objects::ObjectHandle> {
+    if let Ok(h) = handle(value) {
+        return Ok(objects::ObjectHandle::Owned(h));
+    }
+    let rig = crate::api_v03::extract_anim_ik_handle(value)?;
+    if rig.kind != nvforever_codemod::v03::anim_ik::AnimIkHandleKind::SkinnedRig {
+        return Err(Error::runtime("expected an owned object or skinned rig"));
+    }
+    Ok(objects::ObjectHandle::SkinnedRig(rig.token))
+}
+
+fn object_userdata(lua: &Lua, h: objects::ObjectHandle) -> Result<AnyUserData> {
+    match h {
+        objects::ObjectHandle::Owned(h) => lua.create_userdata(Handle(h)),
+        objects::ObjectHandle::SkinnedRig(token) => crate::api_v03::rig_userdata(lua, token),
+    }
+}
+
 pub(crate) fn wrap_handle(lua: &Lua, h: OwnedHandle) -> Result<MultiValue> {
     let ud: AnyUserData = lua.create_userdata(Handle(h))?;
     Ok(MultiValue::from_iter([Value::UserData(ud)]))
@@ -119,7 +137,8 @@ fn req_u32(t: &Table, key: &str) -> Result<u32> {
 fn opt_i32(t: &Table, key: &str) -> Result<Option<i32>> {
     match t.get::<Value>(key)? {
         Value::Nil => Ok(None),
-        Value::Integer(n) => i32::try_from(n).map(Some)
+        Value::Integer(n) => crate::lua_integer_to_i32(n)
+            .map(Some)
             .map_err(|_| Error::runtime(format!("expected integer for {key}"))),
         Value::Number(n)
             if n.is_finite()
@@ -517,9 +536,17 @@ fn install_mod_scope(lua: &Lua) -> Result<()> {
     )?;
     lib.set(
         "release_handle",
-        lua.create_function(|lua, value: Value| match mod_scope::release_handle(handle(&value)?) {
-            Ok(()) => multi_ok_unit(),
-            Err(error) => multi_err(lua, error),
+        lua.create_function(|lua, value: Value| {
+            let result = match handle(&value) {
+                Ok(h) => mod_scope::release_handle(h),
+                Err(_) => nvforever_codemod::v03::anim_ik::destroy_skinned_rig(
+                    crate::api_v03::extract_anim_ik_handle(&value)?,
+                ),
+            };
+            match result {
+                Ok(()) => multi_ok_unit(),
+                Err(error) => multi_err(lua, error),
+            }
         })?,
     )?;
     lib.set(
@@ -542,7 +569,10 @@ fn install_mod_scope(lua: &Lua) -> Result<()> {
     lib.set(
         "token",
         lua.create_function(|_, value: Value| {
-            let token = handle(&value)?.token;
+            let token = match object_handle(&value)? {
+                objects::ObjectHandle::Owned(h) => h.token,
+                objects::ObjectHandle::SkinnedRig(token) => token,
+            };
             if token > 9_007_199_254_740_991 {
                 return Err(Error::runtime(
                     "handle token exceeds the Luau exact integer range",
@@ -553,7 +583,10 @@ fn install_mod_scope(lua: &Lua) -> Result<()> {
     )?;
     lib.set(
         "kind",
-        lua.create_function(|_, value: Value| Ok(handle(&value)?.kind.name()))?,
+        lua.create_function(|_, value: Value| Ok(match object_handle(&value)? {
+            objects::ObjectHandle::Owned(h) => h.kind.name(),
+            objects::ObjectHandle::SkinnedRig(_) => "skinned-rig",
+        }))?,
     )?;
     lua.globals().set("mod_scope", lib)?;
     Ok(())
@@ -1317,7 +1350,7 @@ fn install_spatial(lua: &Lua) -> Result<()> {
     world.set("find_refs", lua.create_function(|lua, t: Table| {
         let bases = t.get::<Table>("base_ids")?.sequence_values::<u32>().take(65).collect::<Result<Vec<_>>>()?;
         let center = parse_vec3_value(&t.get("center")?, "center")?;
-        let max = opt_u32(&t, "max")?.map_or(64, |v| v);
+        let max = opt_u32(&t, "max")?.unwrap_or(64);
         match spatial_query::find_refs(&bases, center, req_f32(&t, "radius")?, max) {
             Ok(rows) => {
                 let out = lua.create_table()?;
@@ -2119,14 +2152,16 @@ pub fn invoke_pre_damage(lua: &Lua, event: PreDamageEvent) -> std::result::Resul
         .map_err(|e| e.to_string())?;
     ev.set("is_headshot", event.is_headshot)
         .map_err(|e| e.to_string())?;
-    for (name, pos) in [
-        ("blast_center", event.blast_center),
-        ("source_pos", event.source_pos),
-        ("victim_pos", event.victim_pos),
-    ] {
-        if let Some(p) = pos {
-            ev.set(name, vec3_table(lua, p).map_err(|e| e.to_string())?)
-                .map_err(|e| e.to_string())?;
+    if let Some(origins) = combat_pipeline::get_damage_origins() {
+        for (name, pos) in [
+            ("blast_center", origins.blast_center),
+            ("source_pos", origins.source_pos),
+            ("victim_pos", origins.victim_pos),
+        ] {
+            if let Some(p) = pos {
+                ev.set(name, vec3_table(lua, p).map_err(|e| e.to_string())?)
+                    .map_err(|e| e.to_string())?;
+            }
         }
     }
     if let Some(p) = event.hit_pos {
@@ -3322,7 +3357,7 @@ fn install_vehicles(lua: &Lua) -> Result<()> {
             let key = text(&key)?;
             let result = match opts {
                 Some(t) => match opt_str(&t, "persist_id")? {
-                    Some(id) => objects::spawn(&objects::ObjectSpec::Vehicle(objects::VehicleSpec { key, pos: p, rot: r }), &id, opt_str(&t, "data")?.as_deref()),
+                    Some(id) => objects::spawn_vehicle(&key, p, r, &id, opt_str(&t, "data")?.as_deref()),
                     None => vehicles::spawn_vehicle(&key, p, r),
                 },
                 None => vehicles::spawn_vehicle(&key, p, r),
@@ -3382,16 +3417,8 @@ fn install_vehicles(lua: &Lua) -> Result<()> {
     lib.set(
         "attach_prop",
         lua.create_function(|lua, (body, t): (Value, Table)| {
-            let parent = match handle(&body) {
-                Ok(h) => h,
-                Err(_) => OwnedHandle {
-                    token: crate::api_v03::extract_anim_ik_handle(&body)
-                        .map_err(|_| Error::runtime("expected a vehicle, mesh instance or skinned rig handle"))?
-                        .token,
-                    kind: HandleKind::SkinnedRig,
-                },
-            };
-            let bone = if matches!(parent.kind, HandleKind::SkinnedRig) {
+            let parent = object_handle(&body)?;
+            let bone = if matches!(parent, objects::ObjectHandle::SkinnedRig(_)) {
                 opt_str(&t, "bone")?
             } else {
                 None
@@ -3404,7 +3431,11 @@ fn install_vehicles(lua: &Lua) -> Result<()> {
                 visible: opt_bool(&t, "visible")?.unwrap_or(true),
                 tint: opt_rgb(&t, "tint")?,
             };
-            match vehicles::attach_prop(parent, &spec) {
+            let result = match parent {
+                objects::ObjectHandle::Owned(h) => vehicles::attach_prop(h, &spec),
+                objects::ObjectHandle::SkinnedRig(token) => vehicles::attach_rig_prop(token, &spec),
+            };
+            match result {
                 Ok(h) => wrap_handle(lua, h),
                 Err(e) => multi_err(lua, e),
             }
@@ -3790,7 +3821,7 @@ fn install_vehicles(lua: &Lua) -> Result<()> {
             Value::Integer(n) if n > 0 => Ok(OwnerTarget::Reference(n as u32)),
             Value::Number(n) if n.fract() == 0.0 && n > 0.0 && n <= u32::MAX as f64 =>
                 Ok(OwnerTarget::Reference(n as u32)),
-            _ => Ok(OwnerTarget::Handle(handle(&v)?)),
+            _ => Ok(OwnerTarget::Handle(object_handle(&v)?)),
         }
     }
     let ownership = lua.create_table()?;
@@ -3803,7 +3834,7 @@ fn install_vehicles(lua: &Lua) -> Result<()> {
             "faction" => OwnerKind::Faction,
             _ => return Err(Error::runtime("invalid owner kind")),
         };
-        let id = opt_u32(&t, "id")?.map_or(0, |n| n);
+        let id = opt_u32(&t, "id")?.unwrap_or(0);
         match objects::set_owner(target(v)?, Owner { kind, id }) {
             Ok(()) => multi_ok_unit(),
             Err(e) => multi_err(lua, e),
@@ -3855,7 +3886,7 @@ fn install_vehicles(lua: &Lua) -> Result<()> {
             _ => return Err(Error::runtime("unknown persistent object kind")),
         };
         match objects::spawn(&spec, &id, data.as_deref()) {
-            Ok(h) => wrap_handle(lua, h),
+            Ok(h) => Ok(MultiValue::from_iter([Value::UserData(object_userdata(lua, h)?)])),
             Err(e) => multi_err(lua, e),
         }
     })?)?;
@@ -3869,7 +3900,7 @@ fn install_vehicles(lua: &Lua) -> Result<()> {
         api.set(
             name,
             lua.create_function(move |lua, value: Value| {
-                let h = handle(&value)?;
+                let h = object_handle(&value)?;
                 match if held {
                     objects::park(h)
                 } else {
@@ -3932,7 +3963,7 @@ fn install_vehicles(lua: &Lua) -> Result<()> {
             for event in events {
                 let t = lua.create_table()?;
                 t.set("persist_id", event.persist_id)?;
-                t.set("handle", lua.create_userdata(Handle(event.handle))?)?;
+                t.set("handle", object_userdata(lua, event.handle)?)?;
                 t.set("loaded", event.loaded)?;
                 out.push(t)?;
             }
@@ -3940,23 +3971,15 @@ fn install_vehicles(lua: &Lua) -> Result<()> {
         })?,
     )?;
     lua.globals().set("objects", api)?;
-    fn mount_handle(value: &Value) -> Result<OwnedHandle> {
-        if let Ok(h) = handle(value) { return Ok(h); }
-        let rig = crate::api_v03::extract_anim_ik_handle(value)?;
-        if rig.kind != nvforever_codemod::v03::anim_ik::AnimIkHandleKind::SkinnedRig {
-            return Err(Error::runtime("expected a vehicle or skinned rig"));
-        }
-        Ok(OwnedHandle {token:rig.token,kind:HandleKind::SkinnedRig})
-    }
     let mounts = lua.create_table()?;
     mounts.set("set_door_travel",lua.create_function(|lua,(v,t):(Value,Table)| {
         let policy = objects::DoorPolicy { enabled:t.get("enabled")?, reach:opt_f32(&t,"reach")?.unwrap_or(4.0) };
-        match objects::set_door_travel(mount_handle(&v)?,policy) {
+        match objects::set_door_travel(object_handle(&v)?,policy) {
             Ok(()) => multi_ok_unit(), Err(e) => multi_err(lua,e),
         }
     })?)?;
     mounts.set("get_door_travel",lua.create_function(|lua,v:Value| {
-        match objects::get_door_travel(mount_handle(&v)?) {
+        match objects::get_door_travel(object_handle(&v)?) {
             Ok(p) => {
                 let t = lua.create_table()?;
                 t.set("enabled",p.enabled)?;
@@ -3968,7 +3991,7 @@ fn install_vehicles(lua: &Lua) -> Result<()> {
     })?)?;
     mounts.set("set_rider",lua.create_function(|lua,(v,actor,t):(Value,u32,Option<Table>)| {
         let offset = t.map(|t| parse_vec3_value(&t.get("seat_offset")?,"seat_offset")).transpose()?;
-        match objects::set_rider(mount_handle(&v)?,actor,offset) {
+        match objects::set_rider(object_handle(&v)?,actor,offset) {
             Ok(()) => multi_ok_unit(), Err(e) => multi_err(lua,e),
         }
     })?)?;
@@ -3992,7 +4015,7 @@ fn parse_world_ref(t: &Table) -> Result<SpawnRefSpec> {
 
 pub(crate) fn door_args(lua:&Lua,e:objects::DoorEvent) -> Result<MultiValue> {
     let t = lua.create_table()?;
-    t.set("mount",lua.create_userdata(Handle(e.mount))?)?;
+    t.set("mount",object_userdata(lua, e.mount)?)?;
     t.set("persist_id",e.persist_id)?;
     t.set("phase",e.phase)?;
     t.set("door",e.door)?;

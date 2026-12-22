@@ -3050,7 +3050,7 @@ impl Phase2bHost for Phase2bBridge {
     }
 
     fn find_refs(&self, bases: &[u32], pos: [f32; 3], radius: f32, max: u32) -> Vec<(u32, u32, [f32; 3])> {
-        with_lent_queries(|q| q.find_refs(bases, pos, radius, max)).map_or_else(Vec::new, |rows| rows)
+        with_lent_queries(|q| q.find_refs(bases, pos, radius, max)).unwrap_or_default()
     }
 
     fn refs_in_radius(

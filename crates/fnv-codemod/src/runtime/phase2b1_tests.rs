@@ -151,10 +151,16 @@ fn run_parity_guest(guest: Guest) -> (Vec<Phase2b1Command>, FoldedDamageDecision
     let head_event = PreDamageEvent {
         is_headshot: true,
         is_critical: true,
+        blast_center: Some([1.0, 2.0, 3.0]),
+        source_pos: Some([4.0, 5.0, 6.0]),
+        victim_pos: Some([7.0, 8.0, 9.0]),
         ..body_event.clone()
     };
     let body_decision = h.run_pre_damage(None, &body_event).expect("subscribed");
     let head_decision = h.run_pre_damage(None, &head_event).expect("subscribed");
+
+    let data = h.mods[0].gameplay.as_mut().unwrap().store.data_mut();
+    assert!(super::v02::combat_pipeline::Host::get_damage_origins(data).is_none());
 
     // Verify full retirement on unload.
     assert!(h.unload(ID).unwrap());
@@ -180,9 +186,10 @@ fn pre_damage_keeps_blast_center_separate_from_contact_positions() {
     };
     let wit = super::v02::to_wit_pre_damage_event(&event);
     assert!(wit.hit_pos.is_none());
-    assert_eq!(wit.blast_center.map(super::v02::from_wit_vec3), event.blast_center);
-    assert_eq!(wit.source_pos.map(super::v02::from_wit_vec3), event.source_pos);
-    assert_eq!(wit.victim_pos.map(super::v02::from_wit_vec3), event.victim_pos);
+    let origins = super::v02::to_wit_damage_origins(&event);
+    assert_eq!(origins.blast_center.map(super::v02::from_wit_vec3), event.blast_center);
+    assert_eq!(origins.source_pos.map(super::v02::from_wit_vec3), event.source_pos);
+    assert_eq!(origins.victim_pos.map(super::v02::from_wit_vec3), event.victim_pos);
 }
 
 #[test]
