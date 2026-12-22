@@ -100,6 +100,13 @@ impl Rt {
         }
     }
 
+    pub(super) fn interrupt(&mut self, processed: u32) {
+        if let Some(out) = self.out.last_mut() {
+            out.rounds = processed;
+        }
+        self.wind_up = None;
+    }
+
     /// A melee blow: one at the lit part takes AP, an ordinary swing only counts as an attack.
     pub(super) fn blow_out(&mut self, aimed: bool) {
         if aimed {
