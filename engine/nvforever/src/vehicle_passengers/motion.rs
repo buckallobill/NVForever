@@ -235,8 +235,18 @@ fn shutting(left: f32) -> f32 {
     q * (2.0 - q)
 }
 
-// Getting out, the door waits for the body to arrive before it swings shut.
+// Getting out, the door stays open until the body has arrived and stepped out of its
+// swing, then shuts this fast.
 const SHUT_AFTER: f32 = 0.3;
+// Across the ground from the point outside the door: nearer than this, the door would
+// swing through the body.
+const DOOR_CLEAR: f32 = 1.2 * UNITS_PER_M;
+
+fn in_doorway(v: Vehicle, outside: Vec3, body: Vec3) -> bool {
+    let d = body - (v.origin + v.frame * outside);
+    let up = v.frame * Vec3::Z;
+    (d - up * d.dot(up)).length() < DOOR_CLEAR
+}
 
 // How far open the door is `elapsed` seconds into getting in or out, which takes `duration`.
 fn door_open(entering: bool, elapsed: f32, duration: f32, edge: f32, start_open: f32) -> f32 {
@@ -380,7 +390,11 @@ pub(crate) fn draw(
                         history.riders.insert(peer, Rider { pose, seat, hp, impact, travel: None });
                         continue;
                     }
-                    if !active.settling && (hit || moved || cancelled.get(&peer) == Some(&(vehicle, slot))) {
+                    // Once out, the body is free: only the door is still waiting.
+                    let arrived = !active.entering && active.elapsed >= r.leave;
+                    if !active.settling && !arrived
+                        && (hit || moved || cancelled.get(&peer) == Some(&(vehicle, slot)))
+                    {
                         if state.coop_connected && (state.coop_is_host || (peer == local && hit)) {
                             if let Some(bus) = tables.as_deref_mut() {
                                 let target = if state.coop_is_host { game::EVERYONE } else { 0 };
@@ -402,7 +416,14 @@ pub(crate) fn draw(
                             else if active.settling { r.leave }
                             else { r.leave + SHUT_AFTER };
                         if active.elapsed < duration {
+                            let before = active.elapsed;
                             active.elapsed += time.delta_secs() / if active.settling { r.edge } else { 1.0 };
+                            // A door already swinging shut is not pulled open again.
+                            if !active.entering && !active.settling && before <= r.leave && r.panel.is_some()
+                                && in_doorway(v, r.outside, pose.hip)
+                            {
+                                active.elapsed = active.elapsed.min(r.leave);
+                            }
                             travel = Some(active);
                         }
                     }
@@ -432,6 +453,19 @@ mod tests {
         assert!((half - 0.75).abs() < 1e-4, "{half}");
         assert_eq!(door_open(false, 0.6 + SHUT_AFTER, 0.6, 0.3, 0.0), 0.0);
         assert_eq!(door_open(true, 0.8, 0.8, 0.3, 0.0), 0.0);
+    }
+
+    #[test]
+    fn a_body_in_the_doorway_holds_the_door() {
+        let v = Vehicle {
+            origin: Vec3::new(52.0, 3.0, 20.0), frame: Quat::from_rotation_z(1.1),
+            root: Entity::PLACEHOLDER, speed: 0.0,
+        };
+        let outside = Vec3::new(-120.0, 20.0, 66.0);
+        let at = |x: f32, z: f32| v.origin + v.frame * Vec3::new(x, 20.0, z);
+        assert!(in_doorway(v, outside, at(-120.0, 0.0)), "height does not count");
+        assert!(in_doorway(v, outside, at(-190.0, 66.0)));
+        assert!(!in_doorway(v, outside, at(-120.0 - DOOR_CLEAR - 1.0, 66.0)));
     }
 
     #[test]
