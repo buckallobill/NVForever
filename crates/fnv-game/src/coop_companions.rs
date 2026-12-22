@@ -48,6 +48,7 @@ use fnv_script::ir::{Arg, Stmt};
 use fnv_script::vm::Value;
 use fnv_sim::FormId;
 use serde::{Deserialize, Serialize};
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 
 pub use crate::coop_joint::CharacterId;
@@ -63,6 +64,11 @@ pub const LEAVE_GRACE: f64 = 180.0;
 /// units) [design: the reach a conversation may start from and stay within,
 /// `nvf-play`'s `coop_talk::WALKED_AWAY` and a little more for a companion running up].
 pub const TALK_REACH: f32 = 700.0;
+
+/// The most lines [`Game::coop_hire_way`] looks at for one hire line [design: a
+/// companion's talk up to its hire is a few dozen lines; Veronica's introduction has under
+/// 50].
+pub const WAY_LINES_MAX: usize = 400;
 
 /// The followers quest's variables that make the party's limit, which each leader has a
 /// copy of [observed: FalloutNV.esm VNPCFollowersQuestSCRIPT: `bHumanoidInParty`,
@@ -747,10 +753,11 @@ impl Game<'_> {
         self.coop_reach(leader, actor) == Reach::Near
     }
 
-    /// The lines of `actor` that `leader` may pick now: its hire lines when it is nobody's
-    /// and the conditions hold in the host's world with the leader's variables, its fire
-    /// lines when the leader leads it. Said by the host's rules for the line: the same
-    /// ones the original checks.
+    /// The lines of `actor` that `leader` may pick now: its hire lines when it is nobody's,
+    /// the conditions hold in the host's world with the leader's variables and a
+    /// conversation with it leads there now ([`Game::coop_hire_way`]), its fire lines when
+    /// the leader leads it. Said by the host's rules for the line: the same ones the
+    /// original checks.
     pub fn coop_offers_for(&mut self, leader: CharacterId, actor: FormId) -> Vec<FormId> {
         let led = self.coop_party.leader_of(actor);
         if led.is_some_and(|l| l != leader)
@@ -770,9 +777,131 @@ impl Game<'_> {
         self.coop_with_leader(leader, |g| {
             cands
                 .into_iter()
-                .filter(|&i| g.can_say(actor, Some(FormId::PLAYER_REF), i))
+                .filter(|&i| g.can_say(actor, Some(FormId::PLAYER_REF), i) && (led.is_some() || g.coop_hire_way(actor, i).is_some()))
                 .collect()
         })
+    }
+
+    /// The lines a conversation with `actor` says before the player may pick its hire line
+    /// `info`, as the host's world has them now: from a greeting `actor` could open with,
+    /// through the topics each line offers (its choices, or the top-level and known
+    /// topics, with what the lines before taught: their Add Topics), to a line that offers
+    /// `info`. The shortest such way; `None` when none is there now (it may be later: a
+    /// topic not learned yet, a condition not met). The original reaches a companion's
+    /// first hire only through its talk: Veronica's hire line (INFO 0x00147789) is reached
+    /// only through her introduction (GREETING 0x001467AC and the topics after it), whose
+    /// greeting sets the reputation thresholds her quit check reads
+    /// (`VVeronicaBoSRepWarn1`, GLOB 0x00167161, to 6); Boone's (0x0015F30D) answers
+    /// CraigBooneComeWithMe, a topic his quest's talk teaches (INFO 0x00096526's Add
+    /// Topics) [observed: FalloutNV.esm]. A line said before (a talk already walked there,
+    /// a Party-mode guest's) counts though Say Once holds it back now
+    /// ([`Game::player_link_lines`]).
+    pub fn coop_hire_way(&mut self, actor: FormId, info: FormId) -> Option<Vec<FormId>> {
+        struct Step {
+            topic: FormId,
+            before: Option<FormId>,
+            known: Vec<FormId>,
+        }
+        let greeting = self.data.greeting?;
+        let dv = self.dialogue_view();
+        let base: Vec<FormId> = self.player.topics.iter().copied().collect();
+        let taught = |known: &[FormId], line: FormId| {
+            let mut k = known.to_vec();
+            for &t in dv.info(&line).map_or(&[][..], |d| d.add_topics.as_slice()) {
+                if !k.contains(&t) {
+                    k.push(t);
+                }
+            }
+            k
+        };
+        let mut seen: BTreeMap<FormId, Step> = BTreeMap::new();
+        let mut queue = std::collections::VecDeque::new();
+        for line in self.player_link_lines(actor, crate::dialogue::Link { topic: greeting, from: None }, false) {
+            if let Entry::Vacant(slot) = seen.entry(line) {
+                slot.insert(Step { topic: greeting, before: None, known: taught(&base, line) });
+                queue.push_back(line);
+            }
+        }
+        while let Some(line) = queue.pop_front() {
+            let Some(def) = dv.info(&line) else { continue };
+            // A Goodbye line ends the talk: nothing is offered after it.
+            if def.has(crate::data::info_flag::GOODBYE) {
+                continue;
+            }
+            let (topic, known) = (seen[&line].topic, seen[&line].known.clone());
+            // A line with a follow-up (TCFU) goes on to it with no choice between: the
+            // first follow-up the speaker can say is said next, and the talk goes on from
+            // there ([`Game::next_follow_up`]). Veronica's answer to one of her
+            // introduction's choices (INFO 0x001467AD) goes on to INFO 0x001467AE, whose
+            // added topic leads on to her hire [observed: FalloutNV.esm, TCFU and NAME].
+            if let Some(next) = self.next_follow_up(actor, def) {
+                if next == info {
+                    return Some(Self::way_to(&seen, line, |s| s.before));
+                }
+                if !seen.contains_key(&next) {
+                    if seen.len() >= WAY_LINES_MAX {
+                        return None;
+                    }
+                    let next_topic = dv.info(&next).and_then(|d| d.topic).unwrap_or(topic);
+                    seen.insert(next, Step { topic: next_topic, before: Some(line), known: taught(&known, next) });
+                    queue.push_back(next);
+                }
+                continue;
+            }
+            for link in self.player_links_known(topic, def, &known) {
+                for next in self.player_link_lines(actor, link, true) {
+                    if next == info {
+                        return Some(Self::way_to(&seen, line, |s| s.before));
+                    }
+                    if seen.len() >= WAY_LINES_MAX {
+                        return None;
+                    }
+                    if let Entry::Vacant(slot) = seen.entry(next) {
+                        slot.insert(Step { topic: link.topic, before: Some(line), known: taught(&known, next) });
+                        queue.push_back(next);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// The lines from the greeting to `last`, in the order they are said, by each line's
+    /// `before` in `seen` ([`Game::coop_hire_way`]).
+    fn way_to<S>(seen: &BTreeMap<FormId, S>, last: FormId, before: impl Fn(&S) -> Option<FormId>) -> Vec<FormId> {
+        let mut way = vec![last];
+        let mut at = before(&seen[&last]);
+        while let Some(b) = at {
+            way.push(b);
+            at = before(&seen[&b]);
+        }
+        way.reverse();
+        way
+    }
+
+    /// Before `actor`'s hire line `info` runs for a guest: the lines of the conversation
+    /// that leads there ([`Game::coop_hire_way`]) that the host's world has not said yet
+    /// run first, as the original runs them when its player talks there (their result
+    /// scripts, the topics they teach, said for Say Once). A talk the guest walked in Party
+    /// mode said them already: nothing runs again.
+    fn coop_hire_walk(&mut self, actor: FormId, info: FormId) -> Result<(), String> {
+        let name = self.data.name(actor);
+        let way = self.coop_hire_way(actor, info).ok_or_else(|| format!("no talk with {name} leads to {info} now"))?;
+        let unsaid: Vec<FormId> = way.into_iter().filter(|l| !self.said.contains(&(actor, *l))).collect();
+        if unsaid.is_empty() {
+            return Ok(());
+        }
+        let list: Vec<String> = unsaid.iter().map(|l| l.to_string()).collect();
+        tracing::info!("co-op companions: {name}'s talk up to {info} runs first, unsaid in the host's world: {}", list.join(", "));
+        for line in unsaid {
+            self.run_info(line, Some(actor), false)?;
+            self.mark_said(actor, line, true);
+            let added = self.dialogue_view().info(&line).map(|d| d.add_topics.clone()).unwrap_or_default();
+            for t in self.player.topics.learn(&added) {
+                self.emit(crate::trace::EventKind::TopicAdded { topic: t, by: Some(line) });
+            }
+        }
+        Ok(())
     }
 
     /// `leader` picked `info`, a line of the companion `actor` (module notes): the host
@@ -799,7 +928,12 @@ impl Game<'_> {
             _ => {}
         }
         self.coop_reach_check(leader, actor)?;
-        let ran = self.coop_with_leader(leader, |g| g.run_info(info, Some(actor), false));
+        let ran = self.coop_with_leader(leader, |g| {
+            if line.hires {
+                g.coop_hire_walk(actor, info)?;
+            }
+            g.run_info(info, Some(actor), false)
+        });
         if let Err(why) = ran {
             return Err(Refusal::Conditions(why));
         }
