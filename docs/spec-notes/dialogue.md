@@ -361,6 +361,13 @@ King's north bodyguard's Topic002. So a line with choices passes over its Goodby
 follow-ups and offers its choices; other follow-ups are said first, as above [design,
 issue #964; what the original does is observer check 65].
 
+A guest's trade line in Party mode: the vendors' lines 0x000E7593 and 0x00163CA6 carry
+the Goodbye flag, and their end script only opens the barter menu [observed: FalloutNV.esm
+INFO DATA flags and result scripts, #8568]. The guest's game says such a line and runs its
+script itself. Then the talk ends by the same rule as in single player
+(`Game::ends_conversation`), the barter menu stays open, and the host is told, so the
+vendor is free for the next player [design, #8568].
+
 When the player chooses a topic from a list, the topic's own lines that carry on a
 chain inside it (a line stored under the same topic names them as its follow-up) are
 passed over while another line of the topic can be said; only when none can is one
