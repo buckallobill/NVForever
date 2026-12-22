@@ -30,6 +30,11 @@ is not drawn while it shows: the list stands for it.
 
 ## 2. What shows it
 
+[design] With [Shared loot](coop-social.md#shared-loot-design) on, guests use the full
+menu for containers and bodies. Activate opens it even if the host just turned sharing
+on while the list was visible. Guests can still pick pockets through Quick Loot.
+See [the co-op note](../spec-notes/shared-loot-quick-loot.md).
+
 The activation target (`activate::Target`) is:
 
 - a container that opens (`Action::Open` on a CONT). A locked one keeps its lock prompt;

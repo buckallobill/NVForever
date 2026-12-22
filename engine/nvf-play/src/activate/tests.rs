@@ -511,6 +511,84 @@ fn activating_furniture_asks_to_use_it_and_says_nothing() {
     assert!(drain::<OpenContainer>(&mut app).is_empty());
 }
 
+#[test]
+fn shared_loot_hands_a_visible_list_back_to_activate() {
+    use crate::bindings::{Bindings, Control};
+    use crate::coop_downed::CoopSeat;
+    use crate::lobby_settings::LobbySettings;
+    use crate::menu::{model::Mode, ActiveMenu};
+    use crate::quick_loot::{self, Kind, QuickLoot};
+
+    // Quick Loot owns process-wide switches. Keep them out of other input tests.
+    const CHILD: &str = "NVF_TEST_SHARED_QUICK_LOOT_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "activate::tests::shared_loot_hands_a_visible_list_back_to_activate", "--nocapture"])
+            .env(CHILD, "1").output().unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success() && stderr.contains("shared loot handoff checked"), "{stderr}");
+        return;
+    }
+
+    quick_loot::enable_for_test();
+    for (id, kind) in [(CHEST_REF, Kind::Container), (ROBOT_REF, Kind::Body)] {
+        for control in [Control::Activate, Control::ReadyItem] {
+            let mut app = scene(&[(id, 60.0)]);
+            app.world_mut().resource_mut::<Schedules>().remove(Update);
+            let mut script = crate::script::ScriptState::over_no_plugins();
+            if kind == Kind::Body {
+                script.rt.as_mut().unwrap().game.extra.entry(FormId(id)).or_default().dead = true;
+            }
+            app.add_plugins(bevy::state::app::StatesPlugin).init_state::<PlayState>()
+                .insert_resource(script)
+                .insert_resource(CoopSeat { host: false, guest: true })
+                .init_resource::<Time>()
+                .init_resource::<bevy::input::mouse::AccumulatedMouseScroll>()
+                .init_resource::<QuickLoot>();
+            crate::menu::add_open_and_keys(&mut app, (find_target, quick_loot::follow, activate).chain());
+            app.world_mut().resource_mut::<SimState>().world.add_item(FormId(id), FormId(MAGAZINE), 3).unwrap();
+
+            // The guest saved the opposite setting. Start with a real stack on screen.
+            let mut lobby = LobbySettings::default();
+            let mut host = LobbySettings::default();
+            assert!(lobby.set_own("shared-loot", "1"));
+            assert!(host.set_own("shared-loot", "0"));
+            lobby.set_host(Some(host.host_rows()));
+            app.insert_resource(lobby.clone());
+            app.update();
+            let shown = app.world().resource::<QuickLoot>().shown.as_ref().unwrap();
+            assert_eq!(shown.kind, kind);
+            assert_eq!(shown.rows().len(), 1);
+            assert!(quick_loot::holds_input());
+
+            assert!(lobby.set_own("shared-loot", "0"));
+            assert!(host.set_own("shared-loot", "1"));
+            lobby.set_host(Some(host.host_rows()));
+            app.insert_resource(lobby);
+            let key = app.world().resource::<Bindings>().get(control).key.unwrap();
+            app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(key);
+            app.update();
+            assert!(app.world().resource::<QuickLoot>().shown.is_none());
+            assert!(!quick_loot::holds_input());
+            if control == Control::ReadyItem {
+                assert!(app.world().resource::<ActiveMenu>().0.is_none());
+                let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+                keys.release(key);
+                keys.clear();
+                // Still aiming at it, the list must not reopen on the next press.
+                press_e(&mut app);
+            }
+            let menu = app.world().resource::<ActiveMenu>().0.as_ref().unwrap();
+            assert_eq!(menu.mode, Mode::Container(FormId(id)));
+            assert!(menu.steal.is_none());
+            let world = &mut app.world_mut().resource_mut::<SimState>().world;
+            assert_eq!(world.item_count(FormId(id), FormId(MAGAZINE)).unwrap(), 3);
+            assert_eq!(world.item_count(FormId::PLAYER_REF, FormId(MAGAZINE)).unwrap(), 0);
+        }
+    }
+    eprintln!("shared loot handoff checked");
+}
+
 /// The playtest's "cannot open containers" (2026-10-11): E opens a container, and E also
 /// closes the container menu; the press that opens it must not close it in the same frame.
 #[test]

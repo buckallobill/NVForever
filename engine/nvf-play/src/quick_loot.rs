@@ -36,6 +36,8 @@
 use crate::activate::outcome::Action;
 use crate::activate::Target;
 use crate::bindings::Control;
+use crate::coop_downed::CoopSeat;
+use crate::lobby_settings::LobbySettings;
 use crate::interface::{amber, at, bc_supported, set_line, Face};
 use crate::menu::model::{Command, MenuModel, Row, Side};
 use crate::start_menu::Faces;
@@ -871,15 +873,23 @@ fn press(activate: bool, ready_item: bool, rest: bool, kind: Kind, empty: bool) 
     }
 }
 
+#[cfg(test)]
+pub(crate) fn enable_for_test() {
+    ON.store(true, Ordering::Relaxed);
+}
+
+fn shared_stock(action: &Action, seat: Option<&CoopSeat>, lobby: Option<&LobbySettings>) -> bool {
+    matches!(action, Action::Open | Action::Search)
+        && seat.is_some_and(|s| s.guest)
+        && lobby.is_some_and(|l| l.on("shared-loot"))
+}
+
 /// Follows the target, reads the keys: in `PlaySet::Activation`, after the target is found
 /// and before `crate::activate::activate` reads Activate.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn follow(
-    input: crate::bindings::ControlInput,
-    scroll: Res<AccumulatedMouseScroll>,
-    time: Res<Time>,
-    target: Res<Target>,
-    mut ql: ResMut<QuickLoot>,
+    (input, scroll, time): (crate::bindings::ControlInput, Res<AccumulatedMouseScroll>, Res<Time>),
+    (target, mut ql): (Res<Target>, ResMut<QuickLoot>),
+    (seat, lobby): (Option<Res<CoopSeat>>, Option<Res<LobbySettings>>),
     mut sim: ResMut<SimState>,
     script: Option<ResMut<crate::script::ScriptState>>,
     (wheel, vats, creator, driven, kill_cam, locks, hud_hidden): Overlays,
@@ -904,7 +914,12 @@ pub(crate) fn follow(
         // Not drawn, so not holding the keys either (module notes).
         || hud_hidden.is_some_and(|h| h.on)
         || mod_loot;
-    let t = target.0.as_ref().filter(|_| ON.load(Ordering::Relaxed) && !busy);
+    // Only the full menu sends stock changes to the host. Drop even a list
+    // already on screen before reading its keys. Activate still has the target.
+    let t = target.0.as_ref().filter(|t| {
+        ON.load(Ordering::Relaxed) && !busy
+            && !shared_stock(&t.action, seat.as_deref(), lobby.as_deref())
+    });
     if ql.closed_on.is_some() && t.map(|t| t.form_id) != ql.closed_on {
         ql.closed_on = None;
     }
@@ -1300,6 +1315,23 @@ impl Plugin for QuickLootPlugin {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shared_stock_leaves_pockets_hosts_and_solo_alone() {
+        let mut lobby = LobbySettings::default();
+        assert!(lobby.set_own("shared-loot", "1"));
+        let host = CoopSeat { host: true, guest: false };
+        let solo = CoopSeat::default();
+        let guest = CoopSeat { host: false, guest: true };
+        assert!(!shared_stock(&Action::Steal, Some(&guest), Some(&lobby)));
+        for action in [Action::Open, Action::Search] {
+            assert!(shared_stock(&action, Some(&guest), Some(&lobby)));
+            for seat in [Some(&host), Some(&solo), None] {
+                assert!(!shared_stock(&action, seat, Some(&lobby)));
+            }
+            assert!(!shared_stock(&action, Some(&guest), None));
+        }
+    }
 
     /// #5498: a take through the box raises no "X added" corner message, so the take path
     /// (`follow`) neither reads nor writes the corner messages at all.
