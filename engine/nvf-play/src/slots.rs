@@ -1084,8 +1084,8 @@ mod tests {
         spun_sounds(speed, until).0
     }
 
-    /// As `spun`, with the sounds the step asked for.
-    fn spun_sounds(speed: CasinoSpeed, until: f32) -> (SlotsScreen, Vec<RatedSound>) {
+    /// A menu open at `speed` in `phase`, a bet of 2 set, no system yet.
+    fn slots_app(speed: CasinoSpeed, phase: Phase) -> App {
         let mut app = App::new();
         app.init_resource::<Time>()
             .init_resource::<crate::pause::PlayClock>()
@@ -1107,7 +1107,7 @@ mod tests {
                 limits: Limits::new(1, 10),
                 bet: 2,
                 stops: [0; REELS],
-                phase: Phase::Spinning { since: 0.0, from: [0; REELS], to: [0; REELS] },
+                phase,
                 chips: 100,
                 earnings: 0,
                 status: None,
@@ -1122,8 +1122,14 @@ mod tests {
             })))
             .add_message::<PlaySound>()
             .add_message::<RatedSound>()
-            .add_message::<SlotsSpin>()
-            .add_systems(Update, step);
+            .add_message::<SlotsSpin>();
+        app
+    }
+
+    /// As `spun`, with the sounds the step asked for.
+    fn spun_sounds(speed: CasinoSpeed, until: f32) -> (SlotsScreen, Vec<RatedSound>) {
+        let mut app = slots_app(speed, Phase::Spinning { since: 0.0, from: [0; REELS], to: [0; REELS] });
+        app.add_systems(Update, step);
         app.world_mut().resource_mut::<Time>().advance_by(std::time::Duration::from_secs_f32(until));
         app.update();
         let sounds = app.world_mut().resource_mut::<bevy::ecs::message::Messages<RatedSound>>().drain().collect();
@@ -1208,7 +1214,15 @@ mod tests {
                 let (heard, seen) = (speed.scale(clunk), speed.scale(*stop));
                 assert!((heard - seen).abs() < 0.05 / speed.factor(), "{speed:?}: {heard} vs {seen}");
             }
-            assert_eq!(speed.sound(sounds::PULL).rate, speed.factor());
+            // Pressing Spin asks for it as the reels set off.
+            let mut app = slots_app(speed, Phase::Betting);
+            app.add_message::<SlotsInput>().add_systems(Update, apply);
+            app.world_mut().resource_mut::<SimState>().world.add_item(FormId::PLAYER_REF, FormId(0x300), 100).unwrap();
+            app.world_mut().write_message(SlotsInput::Spin);
+            app.update();
+            assert!(matches!(app.world().resource::<SlotsScreen>().0.as_ref().unwrap().phase, Phase::Spinning { .. }));
+            let heard: Vec<RatedSound> = app.world_mut().resource_mut::<bevy::ecs::message::Messages<RatedSound>>().drain().collect();
+            assert_eq!(heard.iter().map(|s| (s.sound, s.rate)).collect::<Vec<_>>(), [(sounds::PULL, speed.factor())]);
         }
     }
 

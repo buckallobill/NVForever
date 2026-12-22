@@ -177,11 +177,19 @@ pub struct Coop {
     applied: usize,
     /// Asked of the host at this time (aid seconds): the buttons wait for its answer.
     asked: Option<f32>,
+    /// The host has dealt this seat a hand that waits for this screen to finish the last
+    /// one ([`follow`]): it is played before the player can be gone.
+    held: bool,
 }
 
 impl Coop {
     pub fn new(table: u32, me: u8) -> Coop {
-        Coop { table, me, view: None, names: Vec::new(), round: 0, applied: 0, asked: None }
+        Coop { table, me, view: None, names: Vec::new(), round: 0, applied: 0, asked: None, held: false }
+    }
+
+    /// Whether `tells`, not followed yet, deal this seat a further hand.
+    fn dealt_in(&self, tells: &[View]) -> bool {
+        tells.iter().any(|v| v.round != self.round && v.seat(self.me).is_some_and(|s| !s.steps.is_empty()))
     }
 
     /// This player's place at the table, as told.
@@ -234,6 +242,12 @@ impl Session {
 
     pub fn betting(&self) -> bool {
         self.table.phase != Phase::Playing
+    }
+
+    /// Whether the player can get up now: no hand under way, none dealt and waiting for
+    /// this screen ([`Coop::held`]), the cards down.
+    fn may_leave(&self, now: f32) -> bool {
+        self.betting() && now >= self.busy_until && !self.coop.as_ref().is_some_and(|c| c.held)
     }
 
     /// The chips on the table at this player's seat now: the bet being set, the hands'
@@ -841,7 +855,7 @@ fn apply(
             }
             _ if s.leaving.is_some() || s.help.is_some() || s.banned_at.is_some() => continue,
             BlackjackInput::Exit => {
-                if s.betting() && now >= s.busy_until {
+                if s.may_leave(now) {
                     s.begin_leaving(now, "the player left");
                 } else {
                     s.leave_after = true;
@@ -1004,11 +1018,15 @@ fn follow(
         return;
     }
     let now = time.elapsed_secs();
+    let held = s.coop.as_ref().is_some_and(|c| c.dealt_in(&net.queue));
+    if let Some(c) = s.coop.as_mut() {
+        c.held = held;
+    }
     if s.leave_after && !s.leave_told && net.at.is_some() {
-        // Exit pressed in a hand: told now so nobody deals this seat in again; the hand
-        // is played out before the menu closes [design].
+        // Exit pressed in a hand, or with the next one dealt already: told now so nobody
+        // deals this seat in again; the hand is played out before the menu closes [design].
         s.leave_told = true;
-        if !s.betting() && tables.as_deref().is_some_and(|t| !t.host) {
+        if held || (!s.betting() && tables.as_deref().is_some_and(|t| !t.host)) {
             net.ask(Intent::Leave);
         } else {
             net.leave();
@@ -1054,10 +1072,15 @@ fn follow(
             break;
         }
         follow_view(s, rt, &mut sim, &mut stats, &view, tables.as_deref(), now);
-        if s.leave_told && s.betting() {
+        // Up from the table once no hand of this seat is left to play.
+        if s.leave_told && s.betting() && !s.coop.as_ref().is_some_and(|c| c.dealt_in(views.as_slice())) {
             net.detach();
             break;
         }
+    }
+    let held = s.coop.as_ref().is_some_and(|c| c.dealt_in(&net.queue));
+    if let Some(c) = s.coop.as_mut() {
+        c.held = held;
     }
 }
 
@@ -1319,7 +1342,7 @@ fn step(time: AidTime, mut screen: ResMut<BlackjackScreen>, mut next: ResMut<Nex
             s.sounds.push((now + s.speed.scale(0.3), UiEvent::Collected { dealer: true }));
         }
     }
-    if s.leave_after && s.betting() && now >= s.busy_until {
+    if s.leave_after && s.may_leave(now) {
         s.begin_leaving(now, "the player left after the round");
     }
     if let Some(at) = s.banned_at {
@@ -1894,6 +1917,46 @@ mod tests {
         assert_eq!(r.s().table.rounds, 2, "both hands were played here");
         assert_eq!(r.s().table.phase, Phase::Playing);
         assert_eq!(r.chips() as u32 + r.s().table.staked(), r.s().chips + r.s().table.staked(), "the carried chips are what the menu counts");
+    }
+
+    #[test]
+    fn exiting_with_the_next_hand_dealt_already_plays_that_hand_out_first() {
+        let mut r = Rig::new(500);
+        r.frame(0.1);
+        r.host.stack(T, &cards("10h 9c 6d 7s 8h"));
+        r.host.handle(0.0, 2, T, &Intent::Arrive { casino: 7, min: 5, max: 100, chips: 300 }, &lookup);
+        r.wait(10);
+        r.press(BlackjackInput::Deal);
+        r.wait(10);
+        r.press(BlackjackInput::Play(Action::Stay));
+        r.other(Intent::Act { action: Action::Stay, chips: 295 });
+        r.frame(0.1);
+        assert_eq!(r.s().table.phase, Phase::Over);
+        let settled_chips = r.chips();
+        // The faster peer deals again while this screen still shows the last result: 17
+        // here, the dealer 6 + 8 and then a 5.
+        r.host.stack(T, &cards("10h 9c 6d 7s 5c 8h 5h"));
+        r.other(Intent::Deal { chips: 300 });
+        r.app.world_mut().write_message(BlackjackInput::Exit);
+        r.frame(0.01);
+        assert!(r.t < r.s().busy_until, "the result is still shown");
+        r.frame(0.01);
+        assert!(r.host.table(T).unwrap().seat_of(ME).unwrap().leaving, "the host knows, and the hand stays in play");
+        assert_eq!(r.app.world().resource::<BlackjackNet>().at, Some(T));
+        assert_eq!((r.chips(), r.s().table.rounds), (settled_chips, 1));
+        r.other(Intent::Act { action: Action::Stay, chips: 295 });
+        assert!(r.host.table(T).unwrap().seat_of(ME).is_none(), "gone from the host's table with the round");
+        // The result is over: the hand dealt meanwhile is played here, then the menu closes.
+        r.wait(10);
+        r.frame(0.01);
+        assert!(r.s().leaving.is_none(), "not before that hand");
+        r.frame(0.01);
+        assert_eq!((r.s().table.rounds, r.s().table.phase), (2, Phase::Over));
+        assert_eq!(r.chips(), settled_chips - 5, "17 loses to 19: the stake is paid");
+        assert!(r.app.world().resource::<BlackjackNet>().at.is_none());
+        r.wait(10);
+        r.frame(0.01);
+        assert!(r.s().leaving.is_some());
     }
 
     #[test]
