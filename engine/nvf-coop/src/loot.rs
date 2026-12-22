@@ -41,6 +41,7 @@
 //! `Result`, `Delta`, `Refused`) are dropped from a guest (`crate::world`).
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::RangeInclusive;
 
 use crate::repl::{kind, Reader};
 
@@ -93,7 +94,7 @@ fn write_moves(b: &mut Vec<u8>, moves: &[Move]) {
     }
 }
 
-fn read_moves(r: &mut Reader, max: usize, nonzero: bool) -> Option<Vec<Move>> {
+fn read_moves(r: &mut Reader, max: usize, counts: RangeInclusive<i32>) -> Option<Vec<Move>> {
     let n = r.u32()? as usize;
     if n > max {
         return None;
@@ -101,7 +102,7 @@ fn read_moves(r: &mut Reader, max: usize, nonzero: bool) -> Option<Vec<Move>> {
     let mut v = Vec::with_capacity(n);
     for _ in 0..n {
         let (base, count) = (r.u32()?, r.i32()?);
-        if nonzero && (count == 0 || count.unsigned_abs() > COUNT_MAX as u32) {
+        if count == 0 || !counts.contains(&count) {
             return None;
         }
         v.push((base, count));
@@ -145,8 +146,8 @@ pub fn pack_loot(l: &Loot) -> Vec<u8> {
     b
 }
 
-/// A [`kind::LOOT`] item (None: it does not parse, a list is too long, a count is 0 or past
-/// [`COUNT_MAX`], or a stock has a stack that is not positive).
+/// Older hosts send a whole stack or change in one entry. Only guest moves and
+/// their replies must fit in [`COUNT_MAX`] when reading a [`kind::LOOT`] item.
 pub fn unpack_loot(item: &[u8]) -> Option<Loot> {
     let (&k, rest) = item.split_first()?;
     if k != kind::LOOT {
@@ -158,13 +159,13 @@ pub fn unpack_loot(item: &[u8]) -> Option<Loot> {
         2 => Loot::Close { reference: r.u32()? },
         3 => {
             let (reference, last) = (r.u32()?, r.u8()? != 0);
-            let items = read_moves(&mut r, STOCK_MAX, true)?;
-            if items.iter().any(|&(_, n)| n < 0) {
-                return None;
-            }
+            let items = read_moves(&mut r, STOCK_MAX, 1..=i32::MAX)?;
             Loot::Stock { reference, last, items }
         }
-        4 => Loot::Request { reference: r.u32()?, moves: read_moves(&mut r, MOVES_MAX, true)? },
+        4 => Loot::Request {
+            reference: r.u32()?,
+            moves: read_moves(&mut r, MOVES_MAX, -COUNT_MAX..=COUNT_MAX)?,
+        },
         5 => {
             let reference = r.u32()?;
             let n = r.u32()? as usize;
@@ -183,7 +184,10 @@ pub fn unpack_loot(item: &[u8]) -> Option<Loot> {
             }
             Loot::Result { reference, moves }
         }
-        6 => Loot::Delta { reference: r.u32()?, moves: read_moves(&mut r, MOVES_MAX, true)? },
+        6 => Loot::Delta {
+            reference: r.u32()?,
+            moves: read_moves(&mut r, MOVES_MAX, -i32::MAX..=i32::MAX)?,
+        },
         7 => Loot::Refused { reference: r.u32()? },
         _ => return None,
     };
@@ -236,8 +240,22 @@ fn changes(told: &BTreeMap<u32, i32>, now: &BTreeMap<u32, i32>) -> Vec<Move> {
     v
 }
 
+/// Older guests reject the whole message if one entry is too large.
+/// Split before counting entries so each message still fits.
+fn steps(moves: impl IntoIterator<Item = Move>) -> Vec<Move> {
+    let mut out = Vec::new();
+    for (base, mut left) in moves {
+        while left != 0 {
+            let step = left.clamp(-COUNT_MAX, COUNT_MAX);
+            out.push((base, step));
+            left -= step;
+        }
+    }
+    out
+}
+
 fn stock(reference: u32, items: &BTreeMap<u32, i32>) -> Vec<Loot> {
-    let all: Vec<Move> = items.iter().map(|(&b, &n)| (b, n)).collect();
+    let all = steps(items.iter().map(|(&b, &n)| (b, n)));
     let mut chunks: Vec<&[Move]> = all.chunks(STOCK_MAX).collect();
     if chunks.is_empty() {
         chunks.push(&[]);
@@ -247,7 +265,7 @@ fn stock(reference: u32, items: &BTreeMap<u32, i32>) -> Vec<Loot> {
 }
 
 fn deltas(reference: u32, to: &BTreeSet<u8>, moves: Vec<Move>, out: &mut Vec<Out>) {
-    for chunk in moves.chunks(MOVES_MAX) {
+    for chunk in steps(moves).chunks(MOVES_MAX) {
         for &g in to {
             out.push((g, Loot::Delta { reference, moves: chunk.to_vec() }));
         }
@@ -434,7 +452,7 @@ struct Seen {
     building: BTreeMap<u32, i32>,
     /// What this guest asked for that the host has not answered, by item (the container's
     /// side: a take is negative).
-    pending: BTreeMap<u32, i32>,
+    pending: BTreeMap<u32, i64>,
     /// What this guest's copy held as of the last frame this side read or wrote it.
     copy: BTreeMap<u32, i32>,
     /// The menu is closed: kept until every ask is answered.
@@ -450,6 +468,10 @@ pub struct Guest {
     seen: BTreeMap<u32, Seen>,
 }
 
+fn projected(count: i32, change: i64) -> i32 {
+    (i64::from(count) + change).clamp(0, i64::from(i32::MAX)) as i32
+}
+
 impl Seen {
     /// What the copy should hold of `base`: the host's word plus what this guest asked for
     /// since, never below 0.
@@ -457,7 +479,7 @@ impl Seen {
         match &self.host {
             // Not heard yet: the copy as it is.
             None => self.copy.get(&base).copied().unwrap_or(0),
-            Some(h) => (h.get(&base).copied().unwrap_or(0) + self.pending.get(&base).copied().unwrap_or(0)).max(0),
+            Some(h) => projected(h.get(&base).copied().unwrap_or(0), self.pending.get(&base).copied().unwrap_or(0)),
         }
     }
 
@@ -521,18 +543,11 @@ impl Guest {
     /// steps so large stacks are never dropped silently.
     pub fn frame(&mut self, reference: u32, copy: &BTreeMap<u32, i32>) -> Vec<Loot> {
         let Some(s) = self.seen.get_mut(&reference).filter(|s| !s.closed && !s.refused) else { return Vec::new() };
-        let mut moves = Vec::new();
-        for (base, mut d) in changes(&s.copy, copy) {
-            while d != 0 {
-                let step = d.clamp(-COUNT_MAX, COUNT_MAX);
-                moves.push((base, step));
-                d -= step;
-            }
-        }
+        let moves = steps(changes(&s.copy, copy));
         s.copy = copy.clone();
         for &(base, d) in &moves {
             let p = s.pending.entry(base).or_insert(0);
-            *p += d;
+            *p += i64::from(d);
             if *p == 0 {
                 s.pending.remove(&base);
             }
@@ -575,7 +590,8 @@ impl Guest {
             Loot::Stock { reference, last, items } => {
                 let Some(s) = self.seen.get_mut(reference).filter(|s| !s.closed && !s.refused) else { return Vec::new() };
                 for &(base, n) in items {
-                    *s.building.entry(base).or_insert(0) += n.max(0);
+                    let count = s.building.entry(base).or_insert(0);
+                    *count = count.saturating_add(n.max(0));
                 }
                 if !*last {
                     return Vec::new();
@@ -588,7 +604,7 @@ impl Guest {
                 let Some(host) = s.host.as_mut() else { return Vec::new() };
                 for &(base, d) in moves {
                     let n = host.entry(base).or_insert(0);
-                    *n = (*n + d).max(0);
+                    *n = n.saturating_add(d).max(0);
                     if *n == 0 {
                         host.remove(&base);
                     }
@@ -605,7 +621,7 @@ impl Guest {
                 let mut intact = BTreeMap::new();
                 let bases: BTreeSet<u32> = s.copy.keys().chain(s.pending.keys()).copied().collect();
                 for base in bases {
-                    let orig = (s.copy.get(&base).copied().unwrap_or(0) - s.pending.get(&base).copied().unwrap_or(0)).max(0);
+                    let orig = projected(s.copy.get(&base).copied().unwrap_or(0), -s.pending.get(&base).copied().unwrap_or(0));
                     if orig > 0 {
                         intact.insert(base, orig);
                     }
@@ -620,14 +636,14 @@ impl Guest {
                     // The guest's pending ask is answered: what the host did is the host's
                     // word now; what it did not is given back from the guest's pockets.
                     if let Some(p) = s.pending.get_mut(&base) {
-                        *p -= asked;
+                        *p -= i64::from(asked);
                         if *p == 0 {
                             s.pending.remove(&base);
                         }
                     }
                     if let Some(h) = s.host.as_mut() {
                         let n = h.entry(base).or_insert(0);
-                        *n = (*n + applied).max(0);
+                        *n = n.saturating_add(applied).max(0);
                         if *n == 0 {
                             h.remove(&base);
                         }
@@ -748,10 +764,13 @@ mod tests {
 
     #[test]
     fn bad_counts_and_lists_do_not_parse() {
-        for moves in [vec![(CAPS, 0)], vec![(CAPS, COUNT_MAX + 1)], vec![(CAPS, -COUNT_MAX - 1)], vec![(CAPS, i32::MIN)]] {
-            for l in [Loot::Request { reference: SAFE, moves: moves.clone() }, Loot::Delta { reference: SAFE, moves }] {
-                assert_eq!(unpack_loot(&pack_loot(&l)), None, "{l:?}");
-            }
+        for count in [0, COUNT_MAX + 1, -COUNT_MAX - 1, i32::MIN] {
+            let l = Loot::Request { reference: SAFE, moves: vec![(CAPS, count)] };
+            assert_eq!(unpack_loot(&pack_loot(&l)), None, "{l:?}");
+        }
+        for count in [0, i32::MIN] {
+            let l = Loot::Delta { reference: SAFE, moves: vec![(CAPS, count)] };
+            assert_eq!(unpack_loot(&pack_loot(&l)), None, "{l:?}");
         }
         let too_many = vec![(CAPS, 1); MOVES_MAX + 1];
         assert_eq!(unpack_loot(&pack_loot(&Loot::Request { reference: SAFE, moves: too_many })), None);
@@ -764,8 +783,84 @@ mod tests {
         b[6] = 9;
         assert_eq!(unpack_loot(&b), None);
         // A result that applied more than asked, or the other way.
-        for (asked, applied) in [(-2, -3), (-2, 1), (2, -1), (2, 3), (0, 0)] {
+        for (asked, applied) in [(-2, -3), (-2, 1), (2, -1), (2, 3), (0, 0), (COUNT_MAX + 1, 0)] {
             assert_eq!(unpack_loot(&pack_loot(&Loot::Result { reference: SAFE, moves: vec![(CAPS, asked, applied)] })), None, "{asked} {applied}");
+        }
+    }
+
+    fn deliver(guest: &mut Guest, message: &Loot) -> Vec<Fix> {
+        let decoded = unpack_loot(&pack_loot(message)).expect("host message parses");
+        assert_eq!(&decoded, message);
+        guest.hear(&decoded)
+    }
+
+    #[test]
+    fn large_host_stock_keeps_neighbors_and_settles_only_at_the_end() {
+        for count in [COUNT_MAX, COUNT_MAX + 1, i32::MAX] {
+            for large in [CAPS, 0xFFFF] {
+                let mut items: Vec<_> = (0..STOCK_MAX as u32).map(|i| (0x1000 + i, 3)).collect();
+                items.push((large, count));
+                let mut world = World::with(SAFE, &items);
+                let mut guest = Guest::default();
+                guest.open(SAFE, BTreeMap::new());
+                let out = Shared::default().open(&mut world, 1, SAFE);
+                for (i, (_, message)) in out.iter().enumerate() {
+                    let Loot::Stock { last, items, .. } = message else { panic!("expected stock") };
+                    assert_eq!(*last, i + 1 == out.len());
+                    assert!(items.iter().all(|&(_, n)| (1..=COUNT_MAX).contains(&n)));
+                    let fixes = deliver(&mut guest, message);
+                    if !*last {
+                        assert!(fixes.is_empty());
+                    } else {
+                        assert_eq!(fixes.len(), STOCK_MAX + 1);
+                    }
+                }
+                assert_eq!(guest.seen[&SAFE].copy, world.0[&SAFE]);
+            }
+        }
+    }
+
+    #[test]
+    fn large_host_changes_reach_a_watching_guest_in_both_directions() {
+        let mut world = World::with(SAFE, &[]);
+        let mut shared = Shared::default();
+        let mut guest = Guest::default();
+        guest.open(SAFE, BTreeMap::new());
+        for (_, message) in shared.open(&mut world, 1, SAFE) {
+            assert!(deliver(&mut guest, &message).is_empty());
+        }
+        for count in [COUNT_MAX, COUNT_MAX + 1, i32::MAX] {
+            for adding in [true, false] {
+                for (base, n) in [(CAPS, count), (STIMPAK, 3)] {
+                    if adding {
+                        world.put(SAFE, base, n);
+                    } else {
+                        world.take(SAFE, base, n);
+                    }
+                }
+                for (_, message) in shared.sweep(&mut world) {
+                    let Loot::Delta { moves, .. } = &message else { panic!("expected delta") };
+                    assert!(moves.iter().all(|&(_, d)| d.unsigned_abs() <= COUNT_MAX as u32));
+                    deliver(&mut guest, &message);
+                }
+                assert_eq!(guest.seen[&SAFE].copy, world.0[&SAFE]);
+            }
+        }
+    }
+
+    #[test]
+    fn large_host_entries_from_an_older_sender_work_without_splitting() {
+        for count in [COUNT_MAX + 1, i32::MAX] {
+            let mut guest = Guest::default();
+            guest.open(SAFE, BTreeMap::new());
+            let items = vec![(CAPS, count), (STIMPAK, 3)];
+            let stock = Loot::Stock { reference: SAFE, last: true, items };
+            assert_eq!(deliver(&mut guest, &stock).len(), 2);
+            for (d, to) in [(-count, 0), (count, count)] {
+                let delta = Loot::Delta { reference: SAFE, moves: vec![(CAPS, d)] };
+                assert_eq!(deliver(&mut guest, &delta), vec![Fix::Container { reference: SAFE, base: CAPS, to }]);
+                assert_eq!(guest.seen[&SAFE].copy[&STIMPAK], 3);
+            }
         }
     }
 

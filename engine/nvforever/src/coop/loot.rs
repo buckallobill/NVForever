@@ -92,7 +92,15 @@ impl Holder for Inventories<'_> {
     }
 
     fn put(&mut self, reference: u32, base: u32, n: i32) -> i32 {
-        self.0.add_item(FormId(reference), FormId(base), n).map_or(0, |added| added.iter().map(|&(_, c)| c).sum())
+        // A stack stops growing at i32::MAX, but add_item reports the amount asked for.
+        // Leave any excess for the guest to get back in the reply.
+        let (rf, item) = (FormId(reference), FormId(base));
+        let Ok(have) = self.0.item_count(rf, item) else { return 0 };
+        let fits = n.min(i32::MAX.saturating_sub(have));
+        if fits <= 0 {
+            return 0;
+        }
+        self.0.add_item(rf, item, fits).map_or(0, |added| added.iter().map(|&(_, c)| c).sum())
     }
 }
 
@@ -584,6 +592,44 @@ mod tests {
         assert_eq!(results_to(&out, 0), vec![(CAPS, -10, 0)], "out of reach");
         assert_eq!(held(&mut sim, CAN).get(&CAPS), Some(&100));
         assert!(!checks.refused.is_empty(), "the refusals are counted");
+    }
+
+    #[test]
+    fn large_host_stack_returns_the_part_of_a_guest_put_that_no_longer_fits() {
+        for room in [0, 1] {
+            let (mut host, mut guest) = (host_world(), host_world());
+            let (mut h, mut g) = (State::default(), State::default());
+            let open = g.guest.open(CAN, held(&mut guest, CAN));
+            for (_, stock) in decide(&mut h, &mut host, true, vec![(0, open)]) {
+                assert!(g.guest.hear(&stock).is_empty());
+            }
+
+            let caps = FormId(CAPS);
+            let player = FormId::PLAYER_REF;
+            guest.world.get(player).unwrap();
+            guest.world.add_item(player, caps, 2).unwrap();
+            assert_eq!(guest.world.remove_item(player, caps, 2).unwrap(), 2);
+            guest.world.add_item(FormId(CAN), caps, 2).unwrap();
+            let requests = g.guest.frame(CAN, &held(&mut guest, CAN));
+
+            // The host fills the stack after the guest puts two caps in its copy.
+            host.world.add_item(FormId(CAN), caps, i32::MAX - 100 - room).unwrap();
+            let inbox = requests.into_iter().map(|l| (0, l)).collect();
+            let out = decide(&mut h, &mut host, true, inbox);
+            assert_eq!(results_to(&out, 0), vec![(CAPS, 2, room)]);
+            for (_, message) in out {
+                let decoded = wire::unpack_loot(&wire::pack_loot(&message)).unwrap();
+                if matches!(&decoded, Loot::Result { .. }) {
+                    assert_eq!(held(&mut guest, CAN)[&CAPS], i32::MAX);
+                }
+                let fixes = g.guest.hear(&decoded);
+                apply_fixes(&mut g, &mut guest, None, &fixes);
+            }
+            assert_eq!(held(&mut host, CAN)[&CAPS], i32::MAX);
+            assert_eq!(held(&mut guest, CAN), held(&mut host, CAN));
+            assert_eq!(guest.world.item_count(player, caps).unwrap(), 2 - room);
+            assert!(decide(&mut h, &mut host, true, vec![]).is_empty());
+        }
     }
 
     /// The host's own player taking from a container reaches the guest looking at it.

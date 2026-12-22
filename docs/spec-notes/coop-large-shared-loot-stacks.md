@@ -1,0 +1,6 @@
+# Shared Loot stack counts
+
+- [documented] At a387cb135d, `engine/nvf-coop/src/loot.rs` writes signed 32-bit counts. Its stock and delta senders divide lists by length. Its reader rejects a whole list if one magnitude exceeds 65,535. The guest adds repeated stock entries until the last part and applies changes in order in `Guest::hear`.
+- [documented] A plain group stops growing at the signed 32-bit maximum in `crates/fnv-sim/src/inventory.rs` (`Stack`). The ordinary item path in `crates/fnv-sim/src/world.rs` (`add_item_with`) reports the requested count even then.
+- [design] Send repeated entries of at most 65,535 units before dividing stock and changes into messages. Read older hosts' single entries for any positive inventory count or nonzero difference between two such counts including an empty endpoint. Keep guest requests and replies bounded. See `engine/nvf-coop/src/loot.rs` and `engine/nvf-coop/src/world.rs` (`check_loot`).
+- [design] Keep pending changes in a wider sum and clamp the displayed count to the inventory range. On a guest deposit, check the current total before adding and return the part that cannot fit through the usual reply. See `engine/nvforever/src/coop/loot.rs` (`Inventories::put`).
