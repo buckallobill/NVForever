@@ -12,6 +12,13 @@ use fnv_sim::FormId;
 pub const CLONE_BASE: u32 = 0xFE00_0000;
 pub const CLONE_LOCAL: u32 = 0x00FE_0000;
 
+/// Whether `id` is a temporary clone's identity (from either range above). Each game
+/// numbers its own clones, so the host's `0x00FE0018` is not the form a guest's
+/// `0x00FE0018` is, and a reference of one cannot be shared between games.
+pub fn is_clone_alias(id: FormId) -> bool {
+    (CLONE_LOCAL + 1..=0x00FF_FFFF).contains(&id.0) || (CLONE_BASE + 1..crate::game::COMPILED_BASE).contains(&id.0)
+}
+
 fn text(args: &[XVal], k: usize) -> String {
     match args.get(k) {
         Some(XVal::Str(s)) => s.clone(),

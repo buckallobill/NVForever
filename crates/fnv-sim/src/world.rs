@@ -3078,7 +3078,11 @@ impl<'a> World<'a> {
         if !id.is_dynamic() || self.refs.contains_key(&id) || self.placed.get(id).is_some() {
             return Err(SimError::Taken(id));
         }
-        self.put_new(id, base, cell, pos, rot, 1)
+        let made = self.put_new(id, base, cell, pos, rot, 1)?;
+        // A guest's pre-join save may have retired this number. Only a successful
+        // placement supersedes that tombstone. A save cannot contain both (#9436).
+        self.deleted_created.remove(&id);
+        Ok(made)
     }
 
     /// Move the dynamic counter to at least `next`: references created from now on are
