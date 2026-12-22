@@ -146,6 +146,14 @@ pub(super) fn solo_perf() -> bool {
 }
 
 impl Repl {
+    /// The host's: the player in slot `id` left or started its game again, so what the weapon
+    /// checks knew of it goes.
+    pub(super) fn forget_checkpoint_guest(&mut self, id: u8) {
+        self.parties.forget(id);
+        self.doors.forget(id);
+        self.pending_checks.forget(id);
+    }
+
     /// A guest's digest goes on its next frame (the syncing screen's ask follows it on
     /// the same stream, so what its own save changed in its area is sent back first).
     pub(super) fn digest_now(&mut self) {
@@ -273,6 +281,8 @@ pub(super) struct Repl {
     /// The host's: the casinos' weapon checks the host's player went through, and the guests
     /// that answered with it ([`super::checkpoint`]).
     parties: super::checkpoint::Parties,
+    /// The host's: the checks' effects a guest's full stream refused, to go again.
+    pending_checks: super::checkpoint::PendingChecks,
     /// The host's: where each guest was last heard, for the door's verdict when one comes into
     /// a place with a weapon check ([`super::checkpoint::Doors`]).
     doors: super::checkpoint::Doors,
@@ -803,6 +813,7 @@ pub(super) fn replicate(
     player: Option<Res<Player>>,
     (grab, mut phys, mut repose, mut changed): (Option<Res<nvf_play::grab::GrabState>>, Option<ResMut<nvf_play::phys::PhysState>>, MessageWriter<nvf_play::RefRepose>, MessageWriter<nvf_play::RefChanged>),
     (solo, nav, loading): (Option<Res<nvf_play::save::SoloBase>>, Option<Res<crate::nav::NavState>>, Option<Res<nvf_play::loading::Loading>>),
+    mut corner: Option<ResMut<nvf_play::corner_messages::CornerMessages>>,
 ) {
     let started = Instant::now();
     let now = time.elapsed_secs();
@@ -857,7 +868,7 @@ pub(super) fn replicate(
         if std::mem::take(&mut coop.repl.held_for_solo) {
             info!("replication: this game is kept as the guest's own; the host's stream ({} messages waiting) is applied", coop.repl.inbox.len());
         }
-        guest_side(&mut commands, coop, sim, script.as_deref_mut(), residents.as_deref_mut(), (loc.as_deref(), player.as_deref(), phys.as_deref()), now)
+        guest_side(&mut commands, coop, sim, script.as_deref_mut(), residents.as_deref_mut(), (loc.as_deref(), player.as_deref(), phys.as_deref(), corner.as_deref_mut()), now)
     };
     // The guests the checks refused here are marked on the link.
     super::note_bad(coop);
@@ -1087,9 +1098,8 @@ fn host_side(coop: &mut Coop, sim: &mut nvf_play::sim::SimState, mut script: Opt
             let c = s.cell?;
             sim.world.placed.world_of(c).is_none().then_some(Place::Interior(c.0))
         });
-        // Before placement, the guest's reported location belongs to its own save.
         let joining: Vec<u8> = coop.peers.iter().filter(|(_, p)| p.samples.back().is_some_and(|(_, s)| s.more & nvf_coop::net::more_flag::JOINING != 0)).map(|(&id, _)| id).collect();
-        let placed: Vec<(u8, Place)> = guests.iter().filter(|(id, ..)| !joining.contains(id)).map(|&(id, place, ..)| (id, place)).collect();
+        let placed: Vec<(u8, Place)> = coop.peers.iter().filter_map(|(&id, p)| super::checkpoint::placed_guest(id, p)).collect();
         let mut checkpoint: Vec<(u8, Effect)> = Vec::new();
         for (container, code, except, back) in std::mem::take(&mut g.coop_checkpoints) {
             if back {
@@ -1110,7 +1120,9 @@ fn host_side(coop: &mut Coop, sim: &mut nvf_play::sim::SimState, mut script: Opt
         // Not a guest still joining (its states say so): its place is its own save's until its
         // trip beside the host is over; the place it is first heard in after that is a coming in.
         let placed_known: Vec<u8> = known.iter().copied().filter(|id| !joining.contains(id)).collect();
-        for (id, cell) in r.doors.entered(&placed, &placed_known) {
+        // Counted only once the host's own place is known: a coming in is told once.
+        let entries = if host_at.or(host_place).is_some() { r.doors.entered(&placed, &placed_known) } else { Vec::new() };
+        for (id, cell) in entries {
             let checks = r.door_checks.get_or_insert_with(|| {
                 let found: Vec<(u32, u32)> = fnv_game::coop::weapon_checks_of(g.data)
                     .into_iter()
@@ -1130,21 +1142,21 @@ fn host_side(coop: &mut Coop, sim: &mut nvf_play::sim::SimState, mut script: Opt
                 let call = super::checkpoint::door_call(how, how == super::checkpoint::Door::HostThere && g.coop_host_checked_in(&sim.world, FormId(container)), party_took);
                 info!("co-op: player {} enters {} with a weapon check ({}): {}", id + 1, FormId(cell), FormId(container), call.says());
                 if call.sends() {
-                    r.effects_sent += 1;
-                    for item in repl::pack_effects(&[Effect::DoorCheck { container, cell }], ITEM) {
-                        // A full stream refuses it; the stream starts again and resends the whole state.
-                        let _ = link.send_reliable(Some(id), item);
-                    }
+                    r.pending_checks.push(id, Effect::DoorCheck { container, cell });
                 }
             }
         }
         for (id, e) in checkpoint {
             info!("replication: the host's weapon check reaches player {}: {}", id + 1, if matches!(e, Effect::Checkpoint { back: true, .. }) { "its own come back" } else { "it hands over its own" });
-            r.effects_sent += 1;
-            for item in repl::pack_effects(std::slice::from_ref(&e), ITEM) {
-                let _ = link.send_reliable(Some(id), item);
-            }
+            r.pending_checks.push(id, e);
         }
+        let mut sent = 0;
+        r.pending_checks.flush(|id, e| {
+            let went = guests.iter().any(|g| g.0 == id) && repl::pack_effects(std::slice::from_ref(e), ITEM).into_iter().all(|item| link.send_reliable(Some(id), item));
+            sent += u64::from(went);
+            went
+        });
+        r.effects_sent += sent;
         // Shared faction standing: the host's real reputations, for the guests' Pip-Boys.
         let standing = standing_of(g);
         if r.standing_sent.as_ref() != Some(&standing) {
@@ -1562,7 +1574,7 @@ fn snapshot_lag(floor: &mut Option<i64>, here_ms: u32, host_ms: u32) -> f32 {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn guest_side(commands: &mut Commands, coop: &mut Coop, sim: &mut nvf_play::sim::SimState, mut script: Option<&mut nvf_play::script::ScriptState>, mut residents: Option<&mut Residents>, (loc, player, phys): (Option<&Location>, Option<&Player>, Option<&nvf_play::phys::PhysState>), now: f32) -> Vec<u32> {
+fn guest_side(commands: &mut Commands, coop: &mut Coop, sim: &mut nvf_play::sim::SimState, mut script: Option<&mut nvf_play::script::ScriptState>, mut residents: Option<&mut Residents>, (loc, player, phys, mut corner): (Option<&Location>, Option<&Player>, Option<&nvf_play::phys::PhysState>, Option<&mut nvf_play::corner_messages::CornerMessages>), now: f32) -> Vec<u32> {
     // The references whose place changed here (their collision follows).
     let mut moved = Vec::new();
     let Some(link) = coop.link.as_ref() else { return moved };
@@ -1787,19 +1799,23 @@ fn guest_side(commands: &mut Commands, coop: &mut Coop, sim: &mut nvf_play::sim:
                             }
                         }
                         // The inventory is the world's: put the game's world in place for it.
+                        let indoors = loc.is_some_and(|l| l.interior.is_some());
                         for (container, code, except, back) in checkpoints {
                             let c = FormId(container);
                             if back {
                                 // The host's party is over; what this player still has inside is its
                                 // own to fetch at its own door out (`checkpoint::guest_checkout`).
                                 r.host_held.remove(&container);
-                                if super::checkpoint::host_back_returns(r.held_typed.get(&container).copied()) {
+                                if super::checkpoint::host_back_returns(r.held_typed.get(&container).copied(), indoors) {
                                     r.held_typed.remove(&container);
                                     let n = nvf_play::script::with_world(rt, sim, |rt| rt.game.coop_check_out(c));
                                     info!("co-op: the checkpoint {c} gives this player's own back: {n} item(s)");
                                 } else {
                                     info!("co-op: the checkpoint {c} gave the host's back: this player is still inside, its own come back at its own door out");
                                 }
+                            } else if !indoors && fnv_game::coop::is_typed_weapon_check(code) {
+                                // Checked in the host's place, gone from it before the word came.
+                                info!("co-op: the checkpoint {c} finds this player outdoors already: nothing handed over");
                             } else {
                                 // Already handed over at the door on the host's verdict (`checkpoint::guest_door`): its
                                 // own Sneak list stands, not the host's.
@@ -1810,6 +1826,7 @@ fn guest_side(commands: &mut Commands, coop: &mut Coop, sim: &mut nvf_play::sim:
                                 }
                                 let n = if had { 0 } else { nvf_play::script::with_world(rt, sim, |rt| rt.game.coop_check_in(c, code, (except != 0).then_some(FormId(except)))) };
                                 info!("co-op: the checkpoint {c} takes this player's own (type {code}): {n} item(s)");
+                                super::checkpoint::hand_over_notice(corner.as_deref_mut(), n);
                             }
                         }
                     }

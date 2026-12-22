@@ -33,6 +33,10 @@ player's items of a form type into a container (`RemoveAllTypedItems`).
   calls, INFO results and conditions, read from the records].
 - A guest has no dialogue to choose with, so it gets one check per container: the script with
   the most exception lists, the first among equals [design].
+- A guest behind a loading screen is in no place for these checks, and a party hand-over that
+  reaches a guest already outdoors takes nothing [design].
+- A check or give-back a guest's full stream refuses goes again before any later one to that
+  guest; a guest that left or started its game again is checked anew [design].
 - Single player is unchanged: this runs only with the co-op effects set (the host in a session).
 - The wire part (the door verdict, `Effect::DoorCheck` tag 15, and the state bit `more_flag::JOINING`)
   is the required negotiated feature 5189 (the issue #5467 fixes) revision 1 (`engine/nvf-coop/features/casino-weapon-check.wire`),

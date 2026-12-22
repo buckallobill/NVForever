@@ -15,11 +15,9 @@ use fnv_sim::{FormId, FormStore, RefTable, SimConfig, World};
 use serde_json::Value as Json;
 use std::path::Path;
 
-/// The Tops greeter (VTopsGreeter1REF), her frisking trigger (REFR 0x001287E8, SCPT
-/// 0x001287E2: activated by her, `player.RemoveAllTypedItems TopsWeaponLockerREF 1 0 40`;
-/// activated by the player at the way out, SCPT 0x001287E4, `TopsWeaponLockerREF.RemoveAllItems
-/// Player`) and the locker (TopsWeaponLockerREF) [observed: FalloutNV.esm SCPT 0x001287E2,
-/// 0x001287E4].
+/// The Tops greeter, her frisking trigger (activated by her it moves the player's weapons to
+/// the locker, activated by the player at the way out it gives them back) and the locker
+/// [observed: FalloutNV.esm REFR 0x001287E8, SCPT 0x001287E2 and 0x001287E4, script records].
 const GREETER: FormId = FormId(0x0012_8594);
 const FRISK: FormId = FormId(0x0012_87E8);
 const LOCKER: FormId = FormId(0x0012_7D84);
@@ -98,4 +96,20 @@ fn the_host_is_checked_by_the_played_worlds_locker_not_the_games_stand_in_world(
     assert!(!g.coop_host_checked(LOCKER), "the game's own stand-in world holds nothing");
     assert!(g.coop_host_checked_in(&played, LOCKER), "the played world's locker holds the host's weapon");
     assert!(g.coop_checkpoint_holds.contains(&LOCKER), "recorded, so the door out gives the guests theirs");
+}
+
+/// The Ultra-Luxe's two scripts for one locker (SCPT 0x00165687 and 0x00165689) reach a guest
+/// as one check, the one with the exception lists, and its Sneak picks the list.
+#[test]
+fn the_ultra_luxe_is_one_check_that_keeps_what_the_guests_sneak_allows() {
+    let Some(dir) = nvf_test_data::data_dir() else { return };
+    let l = load(&dir);
+    let checks = fnv_game::coop::weapon_checks_of(&l.data);
+    let at: Vec<_> = checks.iter().filter(|c| c.container == FormId(0x0016_569C)).collect();
+    assert_eq!(at.len(), 1, "one check at the locker: {at:X?}");
+    let (low, high) = (at[0].plan(false), at[0].plan(true));
+    for plan in [&low, &high] {
+        assert!(matches!(plan.as_slice(), [(fnv_game::coop::WEAPON_TYPE, Some(_))]), "weapons, with a list: {plan:X?}");
+    }
+    assert_ne!(low, high, "a high Sneak keeps another list");
 }

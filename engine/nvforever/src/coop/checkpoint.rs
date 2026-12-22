@@ -54,12 +54,13 @@
 //! comes in later and is checked, a guest disarmed at the door keeps its own hand-over
 //! ([`skip_host_part`]).
 
-use super::{Coop, Place};
+use super::{Coop, Peer, Place};
 use bevy::prelude::*;
 use fnv_sim::FormId;
+use nvf_coop::net::more_flag;
 use nvf_coop::repl::Effect;
 use nvf_play::{script::ScriptState, Location};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 /// How long after the host's check a player coming in still answers with the party
 /// (seconds): the greeting's length [design: the greeter's lines play about this long].
@@ -134,6 +135,13 @@ impl Parties {
         self.0.retain(|p| !p.members.is_empty() || now - p.at <= PARTY_WINDOW);
     }
 
+    /// The player in slot `id` left or started its game again: it answered nothing yet.
+    pub fn forget(&mut self, id: u8) {
+        for p in &mut self.0 {
+            p.members.remove(&id);
+        }
+    }
+
     /// The container gave the host's player's things back: the party is over and each member is
     /// told (its own game returns its own at its door out, [`host_back_returns`]).
     pub fn give_back(&mut self, container: u32) -> Vec<(u8, Effect)> {
@@ -146,6 +154,33 @@ impl Parties {
             false
         });
         out
+    }
+}
+
+/// The host's: the checkpoint effects on their way to one guest each. They are events, not
+/// state: one its full reliable stream refuses waits here and goes again, before any later one
+/// to the same guest; another guest's are not held up.
+#[derive(Debug, Default)]
+pub(super) struct PendingChecks(BTreeMap<u8, VecDeque<Effect>>);
+
+impl PendingChecks {
+    pub fn push(&mut self, id: u8, effect: Effect) {
+        self.0.entry(id).or_default().push_back(effect);
+    }
+
+    /// The player in slot `id` left or started its game again: nothing waits for it.
+    pub fn forget(&mut self, id: u8) {
+        self.0.remove(&id);
+    }
+
+    /// Send what waits through `send` (false: refused), for each guest up to the first refused.
+    pub fn flush(&mut self, mut send: impl FnMut(u8, &Effect) -> bool) {
+        self.0.retain(|&id, effects| {
+            while effects.front().is_some_and(|e| send(id, e)) {
+                effects.pop_front();
+            }
+            !effects.is_empty()
+        });
     }
 }
 
@@ -189,11 +224,16 @@ pub(super) fn adopt(held: &mut BTreeMap<u32, Held>, checked: &[u32]) {
 
 /// Whether the host's give-back returns what a guest's game holds in that container (`held`,
 /// None: no weapon hold of this game's, as Dead Money's strip) at once: not while this game is
-/// in the place with it ([`Held::Indoors`]), where the casino keeps a player's weapons until
+/// in the place with it ([`Held::Indoors`], or `indoors` now with a hold [`settle`] has not
+/// looked at yet: the hand-over and the give-back heard in one frame), where the casino keeps a player's weapons until
 /// that player walks out itself ([`back_due`] returns them then); a hand-over that came
-/// outdoors, or with this very frame, has no door out to wait for.
-pub(super) fn host_back_returns(held: Option<Held>) -> bool {
-    held != Some(Held::Indoors)
+/// outdoors has no door out to wait for.
+pub(super) fn host_back_returns(held: Option<Held>, indoors: bool) -> bool {
+    match held {
+        None => true,
+        Some(Held::Indoors) => false,
+        Some(Held::Fresh | Held::Outdoors) => !indoors,
+    }
 }
 
 /// What comes back to this player this frame.
@@ -217,6 +257,14 @@ pub(super) fn back_due(held: &mut BTreeMap<u32, Held>, guest: bool, checked: &[u
     Back::Doors(settle(held, indoors))
 }
 
+/// Where the host counts a guest for its checks: the place it was last heard in, and none while
+/// that place is not where it stands: out of touch, still joining (its own save's place), or
+/// behind a loading screen (the place it is leaving).
+pub(super) fn placed_guest(id: u8, peer: &Peer) -> Option<(u8, Place)> {
+    let state = peer.newest()?;
+    (!peer.lost && !state.loading() && state.more & more_flag::JOINING == 0).then_some((id, state.place))
+}
+
 /// The host's: where each guest in its place in the session was last heard, to tell when one
 /// comes into a place.
 #[derive(Debug, Default)]
@@ -225,6 +273,12 @@ pub(super) struct Doors {
 }
 
 impl Doors {
+    /// The player in slot `id` left or started its game again: the next place it is heard in
+    /// is a coming in.
+    pub fn forget(&mut self, id: u8) {
+        self.seen.remove(&id);
+    }
+
     /// The guests heard in an interior they were not heard in before, each with that interior
     /// (`guests`: where each is heard now; `known`: the ids of the players the host has that
     /// are in their place in the session; the others, gone or joining, are forgotten). The
@@ -446,11 +500,17 @@ pub(super) fn guest_door(
                 let n = nvf_play::script::with_world(rt, &mut sim, |rt| rt.game.coop_weapon_check_in(check));
                 info!("co-op: this player enters a place with a weapon check ({c}), on the host's verdict: {n} item(s) handed over, kept for it");
                 coop.repl.held_typed.insert(container, Held::Indoors);
-                if let (Some(m), true) = (corner.as_mut(), n > 0) {
-                    m.push(fnv_util::words::tr("Your weapons are held until you leave.").into());
-                }
+                hand_over_notice(corner.as_deref_mut(), n);
             }
         }
+    }
+}
+
+/// Tell this player in the corner that `taken` of its weapons were handed over, by the door's
+/// check or with the host's party; nothing when none were.
+pub(super) fn hand_over_notice(corner: Option<&mut nvf_play::corner_messages::CornerMessages>, taken: i32) {
+    if let Some(m) = corner.filter(|_| taken > 0) {
+        m.push(fnv_util::words::tr("Your weapons are held until you leave.").into());
     }
 }
 
@@ -461,6 +521,71 @@ mod tests {
     const CASINO: Place = Place::Interior(0x10);
     const STREET: Place = Place::Exterior(0x20);
     const BOX: u32 = 0x30;
+
+    #[test]
+    fn a_guest_joining_or_behind_a_loading_screen_is_checked_once_it_stands_there() {
+        use nvf_coop::net::PlayerState;
+        for bit in [more_flag::JOINING, more_flag::LOADING] {
+            let mut peer = Peer::default();
+            let mut state = PlayerState::at(CASINO, [0.0; 3], 0.0);
+            state.more |= bit;
+            peer.samples.push_back((0.0, state));
+            let guests: Vec<_> = placed_guest(1, &peer).into_iter().collect();
+            let mut parties = Parties::default();
+            assert!(parties.check(0.0, CASINO, BOX, 40, 0, &guests).is_empty());
+            assert!(parties.late(1.0, &guests).is_empty());
+
+            state.more &= !bit;
+            peer.samples.push_back((2.0, state));
+            let guests: Vec<_> = placed_guest(1, &peer).into_iter().collect();
+            assert_eq!(Doors::default().entered(&guests, &[1]), [(1, 0x10)]);
+            assert_eq!(ids(&parties.late(2.0, &guests)), [1]);
+            peer.lost = true;
+            assert_eq!(placed_guest(1, &peer), None);
+        }
+    }
+
+    #[test]
+    fn a_refused_check_goes_again_before_a_later_one_and_holds_up_no_other_guest() {
+        let door = Effect::DoorCheck { container: BOX, cell: 0x10 };
+        let back = Effect::Checkpoint { container: BOX, code: -1, except: 0, back: true };
+        let mut pending = PendingChecks::default();
+        pending.push(1, door.clone());
+        pending.push(2, door.clone());
+        let mut sent = Vec::new();
+        pending.flush(|id, e| {
+            if id == 1 {
+                return false;
+            }
+            sent.push((id, e.clone()));
+            true
+        });
+        assert_eq!(sent, [(2, door.clone())]);
+        pending.push(1, back.clone());
+        pending.push(3, door.clone());
+        pending.forget(3);
+        for _ in 0..2 {
+            pending.flush(|id, e| {
+                sent.push((id, e.clone()));
+                true
+            });
+        }
+        assert_eq!(sent, [(2, door.clone()), (1, door), (1, back)], "once each, in order, none to a player that left");
+    }
+
+    #[test]
+    fn a_player_that_starts_its_game_again_is_checked_anew() {
+        let guests = [(1, CASINO)];
+        let mut doors = Doors::default();
+        assert_eq!(doors.entered(&guests, &[1]), [(1, 0x10)]);
+        assert!(doors.entered(&guests, &[1]).is_empty());
+        doors.forget(1);
+        assert_eq!(doors.entered(&guests, &[1]), [(1, 0x10)]);
+        let mut parties = Parties::default();
+        assert_eq!(ids(&parties.check(0.0, CASINO, BOX, 40, 0, &guests)), [1]);
+        parties.forget(1);
+        assert_eq!(ids(&parties.late(1.0, &guests)), [1]);
+    }
 
     fn ids(v: &[(u8, Effect)]) -> Vec<u8> {
         v.iter().map(|(i, _)| *i).collect()
@@ -560,7 +685,7 @@ mod tests {
         // give-back names no member, and one that did reach it would not arm it inside.
         assert_eq!(door_verdict(Some(cell), cell, false), Verdict::HandOver);
         assert!(p.give_back(BOX).is_empty(), "no member: no give-back message");
-        assert!(!host_back_returns(Some(Held::Indoors)));
+        assert!(!host_back_returns(Some(Held::Indoors), true));
         let mut held = BTreeMap::from([(BOX, Held::Indoors)]);
         assert_eq!(back_due(&mut held, true, &[BOX], false), Back::Doors(vec![BOX]));
     }
@@ -648,7 +773,7 @@ mod tests {
         assert_eq!(back_due(&mut held, true, &[BOX], true), Back::Doors(vec![]));
         assert_eq!(held[&BOX], Held::Indoors);
         // The host walks out: its give-back reaches this game, still inside.
-        assert!(!host_back_returns(held.get(&BOX).copied()), "the casino keeps them until this player leaves");
+        assert!(!host_back_returns(held.get(&BOX).copied(), true), "the casino keeps them until this player leaves");
         assert_eq!(back_due(&mut held, true, &[BOX], true), Back::Doors(vec![]), "still inside: still held");
         assert_eq!(held[&BOX], Held::Indoors);
         // This player walks out: back, once.
@@ -662,24 +787,25 @@ mod tests {
         // The host's give-back comes while this game still travels out (its place still the
         // casino): not returned by it, then by the door out.
         let mut held = BTreeMap::from([(BOX, Held::Indoors)]);
-        assert!(!host_back_returns(held.get(&BOX).copied()));
+        assert!(!host_back_returns(held.get(&BOX).copied(), true));
         assert_eq!(back_due(&mut held, true, &[BOX], false), Back::Doors(vec![BOX]));
         assert_eq!(back_due(&mut held, true, &[], false), Back::Doors(vec![]), "not twice");
         // The other order: out first (the door out returned them), the give-back after it finds
         // no hold of this game's and returns what the game still holds there: nothing.
         let mut held = BTreeMap::from([(BOX, Held::Indoors)]);
         assert_eq!(back_due(&mut held, true, &[BOX], false), Back::Doors(vec![BOX]));
-        assert!(host_back_returns(held.get(&BOX).copied()));
+        assert!(host_back_returns(held.get(&BOX).copied(), false));
         assert!(held.is_empty());
     }
 
     #[test]
     fn a_hand_over_that_came_outdoors_comes_back_with_the_hosts_give_back() {
         let mut held = BTreeMap::from([(BOX, Held::Fresh)]);
-        assert!(host_back_returns(held.get(&BOX).copied()), "check and give-back in one frame");
+        assert!(host_back_returns(held.get(&BOX).copied(), false), "check and give-back in one frame, outdoors");
+        assert!(!host_back_returns(held.get(&BOX).copied(), true), "the same inside: its own door out gives them back");
         assert_eq!(back_due(&mut held, true, &[BOX], false), Back::Doors(vec![]));
-        assert!(host_back_returns(held.get(&BOX).copied()), "never in: no door out to pass");
-        assert!(host_back_returns(None), "no weapon hold of this game's (Dead Money's strip): its story's give-back");
+        assert!(host_back_returns(held.get(&BOX).copied(), false), "never in: no door out to pass");
+        assert!(host_back_returns(None, true), "no weapon hold of this game's (Dead Money's strip): its story's give-back");
     }
 
     #[test]
@@ -799,7 +925,7 @@ mod tests {
         // Disarmed at the door on the host's verdict; the host came in after it, was checked and left.
         let mut held = BTreeMap::from([(BOX, Held::Indoors)]);
         assert!(skip_host_part(true, false), "the host's check does not take again");
-        assert!(!host_back_returns(held.get(&BOX).copied()), "the host's give-back does not arm it inside");
+        assert!(!host_back_returns(held.get(&BOX).copied(), true), "the host's give-back does not arm it inside");
         assert_eq!(back_due(&mut held, true, &[BOX], true), Back::Doors(vec![]));
         assert_eq!(back_due(&mut held, true, &[BOX], false), Back::Doors(vec![BOX]), "its own door out");
         assert!(held.is_empty());

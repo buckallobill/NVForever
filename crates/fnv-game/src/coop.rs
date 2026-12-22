@@ -1703,6 +1703,10 @@ impl Game<'_> {
     /// The checkpoints that hold this player's weapons: not Dead Money's whole-gear strip
     /// containers ([`strip_containers_of`]), whose story gives its own back.
     pub fn coop_weapon_holds(&mut self) -> Vec<FormId> {
+        // Asked every frame, in solo too: the scripts are not scanned for a game that holds nothing.
+        if self.coop_checked.is_empty() {
+            return Vec::new();
+        }
         let data = self.data;
         let strip = self.strip_containers.get_or_insert_with(|| strip_containers_of(data));
         self.coop_checked.keys().copied().filter(|c| !strip.contains(c)).collect()
@@ -1846,7 +1850,7 @@ pub fn weapon_checks_of(data: &GameData) -> Vec<WeaponCheck> {
 
 /// One check per container. Scripts that hand over to one container are one place's ways in,
 /// and a guest has no dialogue to pick one with. The Ultra-Luxe's greeter offers two
-/// (INFO 0x001602F5 "keep holdout weapons", INFO 0x001602F6 "hand over"; scripts 0x00165689
+/// (INFO 0x001602F5 keeps some weapons, INFO 0x001602F6 none; scripts 0x00165689
 /// and 0x00165687, one locker) [observed: the ESM's records], and the keeping offer is there
 /// whenever the player has weapons it keeps [observed: its conditions]. A player with none has
 /// nothing to keep, so the keeping script hands over the same as the plain one. So the
