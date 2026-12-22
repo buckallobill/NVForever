@@ -6305,8 +6305,10 @@ fn remote_hits(
         };
         if hit.target == FormId::PLAYER_REF {
             // As with local hits, record the point for Get3DDistanceFromHitToNiNode.
-            if let Some(point) = info.hit_pos {
-                note_hit_point(script.as_deref_mut(), hit.target, point);
+            // A hit that tells none does not leave the one before's to be read as its own.
+            match info.hit_pos {
+                Some(point) => note_hit_point(script.as_deref_mut(), hit.target, point),
+                None => forget_hit_point(script.as_deref_mut(), hit.target),
             }
             match (info.hit_pos, info.hit_dir) {
                 (Some(p), d) => debug!("combat: {by}'s hit (another game's) on the player struck at ({:.0}, {:.0}, {:.0}), heading {}", p[0], p[1], p[2], d.map_or("unknown".to_string(), |d| format!("({:.2}, {:.2}, {:.2})", d[0], d[1], d[2]))),
@@ -6540,6 +6542,13 @@ fn remote_push(phys: &mut PhysState, c: &Combat, sim: &SimState, by: FormId, r: 
 fn note_hit_point(script: Option<&mut ScriptState>, target: FormId, at: [f32; 3]) {
     if let Some(rt) = script.and_then(|s| s.rt.as_mut()) {
         rt.game.note_hit_point(target, at);
+    }
+}
+
+/// The last hit on `target` told no place it struck ([`note_hit_point`]).
+fn forget_hit_point(script: Option<&mut ScriptState>, target: FormId) {
+    if let Some(e) = script.and_then(|s| s.rt.as_mut()).and_then(|rt| rt.game.extra.get_mut(&target)) {
+        e.hit_point = None;
     }
 }
 
