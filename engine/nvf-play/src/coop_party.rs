@@ -73,6 +73,9 @@ pub enum Msg {
     Activate { seq: u32, reference: u32 },
     /// A guest picks button `index` of the box the host sent it.
     Button { seq: u32, index: u8 },
+    /// A guest asks for its choices again, with the character it sent just before
+    /// (`Game::party_refresh`).
+    Refresh { seq: u32 },
     /// The host's answer to request `seq`.
     Reply { seq: u32, reply: Reply },
     /// The host's answer to an [`Msg::Activate`] or [`Msg::Button`].
@@ -90,6 +93,9 @@ const T_GREET: u8 = 5;
 const T_ACTIVATE: u8 = 6;
 /// A guest's button choice on a relayed message box (#8122).
 const T_BUTTON: u8 = 7;
+/// A guest's [`Msg::Refresh`]: its listeners changed (`crate::coop_listen`; Listen to
+/// Conversation's required feature 5218, so every game in a session reads it).
+const T_REFRESH: u8 = 8;
 /// Values a [`Msg::Stats`] carries at most [design: S.P.E.C.I.A.L., karma and the skills are
 /// 21, so this leaves room for more].
 const STATS_MAX: usize = 40;
@@ -195,6 +201,9 @@ impl Msg {
             Msg::Button { seq, index } => {
                 w.u8(T_BUTTON).u32(*seq).u8(*index);
             }
+            Msg::Refresh { seq } => {
+                w.u8(T_REFRESH).u32(*seq);
+            }
             Msg::MenuReply { seq, reply } => {
                 w.u8(T_MENU_REPLY).u32(*seq);
                 match &reply.then {
@@ -298,6 +307,7 @@ impl Msg {
             T_LEAVE => Msg::Leave { seq: r.u32()? },
             T_ACTIVATE => Msg::Activate { seq: r.u32()?, reference: r.u32()? },
             T_BUTTON => Msg::Button { seq: r.u32()?, index: r.u8()? },
+            T_REFRESH => Msg::Refresh { seq: r.u32()? },
             T_MENU_REPLY => {
                 let seq = r.u32()?;
                 let then = match r.u8()? {
@@ -497,13 +507,13 @@ fn host_talks(g: &mut fnv_game::Game, tables: &mut Tables, party: bool, held: &m
                     info!("party mode: {} left its conversation", tables.name(from));
                 }
             }
-            Msg::Open { seq, .. } | Msg::Pick { seq, .. } if !party => {
+            Msg::Open { seq, .. } | Msg::Pick { seq, .. } | Msg::Refresh { seq } if !party => {
                 tables.send(u32::from(from), game::PARTY, reply(seq, Reply::refused(Refusal::Off)));
             }
             // Incomplete or missing item snapshot for this sequence (e.g. a dropped items
             // message): retryable `Busy` rather than `NotAvailable`, so the guest keeps the
             // choice on screen and can try again.
-            Msg::Open { seq, .. } | Msg::Pick { seq, .. } if held.items.get(&from).is_none_or(|(s, _, whole)| *s != seq || !*whole) => {
+            Msg::Open { seq, .. } | Msg::Pick { seq, .. } | Msg::Refresh { seq } if held.items.get(&from).is_none_or(|(s, _, whole)| *s != seq || !*whole) => {
                 tables.send(u32::from(from), game::PARTY, reply(seq, Reply::refused(Refusal::Busy)));
             }
             Msg::Open { seq, actor, topic } => {
@@ -537,6 +547,12 @@ fn host_talks(g: &mut fnv_game::Game, tables: &mut Tables, party: bool, held: &m
                 let items: std::collections::BTreeMap<FormId, i32> = held.items[&from].1.iter().copied().collect();
                 let r = g.party_pick(from, at, &items, usize::from(index), FormId(info));
                 info!("party mode: {} picks {} ({}): {}", tables.name(from), index, g.data.name(FormId(info)), outcome(&r));
+                tables.send(u32::from(from), game::PARTY, reply(seq, r));
+            }
+            Msg::Refresh { seq } => {
+                let items: std::collections::BTreeMap<FormId, i32> = held.items[&from].1.iter().copied().collect();
+                let r = g.party_refresh(from, at, &items);
+                info!("party mode: {} asks for its choices again (its listeners changed): {}", tables.name(from), outcome(&r));
                 tables.send(u32::from(from), game::PARTY, reply(seq, r));
             }
             Msg::Reply { .. } | Msg::MenuReply { .. } => {}
@@ -666,10 +682,11 @@ fn guest_talks(
             Request::Leave => Msg::Leave { seq },
             Request::Activate { reference } => Msg::Activate { seq, reference: reference.0 },
             Request::Button { index } => Msg::Button { seq, index: index.min(255) as u8 },
+            Request::Refresh => Msg::Refresh { seq },
         };
         // The answer waited for; a Leave has none, and drops what was waited for.
         match req {
-            Request::Open { .. } | Request::Pick { .. } => held.pending = Some(seq),
+            Request::Open { .. } | Request::Pick { .. } | Request::Refresh => held.pending = Some(seq),
             Request::Leave => held.pending = None,
             Request::Activate { .. } | Request::Button { .. } => held.menu_pending = Some(seq),
         }
@@ -699,6 +716,7 @@ mod tests {
             Msg::Leave { seq: 10 },
             Msg::Activate { seq: 11, reference: 0x000A_CDA3 },
             Msg::Button { seq: 12, index: 2 },
+            Msg::Refresh { seq: 13 },
             Msg::MenuReply { seq: 11, reply: MenuReply { then: MenuThen::Shown { message: FormId(0x000A_F687), buttons: 3, hidden: vec![1] }, items: vec![] } },
             Msg::MenuReply { seq: 12, reply: MenuReply { then: MenuThen::Done, items: vec![(FormId(0x0F), -5)] } },
             Msg::MenuReply { seq: 12, reply: MenuReply::refused(Refusal::OutOfReach) },

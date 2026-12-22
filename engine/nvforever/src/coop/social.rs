@@ -24,6 +24,7 @@ use nvf_coop::net::MAX_GUESTS;
 use nvf_play::coop_social::duel::DELAY_MS;
 use nvf_play::coop_social::trade::{cost, PRICE_MAX};
 use nvf_coop::repl::ItemData;
+use nvf_play::coop_listen::Msg as ListenMsg;
 use nvf_play::coop_social::wire::{Data, Msg, Units};
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -297,17 +298,45 @@ impl GameRule for Ping {
 /// The actor a guest talks to: table 0, one reference (0: none), a placed actor the host
 /// knows. Not measured against the guest: the host's rule sees the actor's place in the
 /// plugins, not where it is now (a companion or a scheduled NPC is far from it) [design].
-struct Talk;
+struct Talk(Talking);
+
+/// The actor each guest last told the host it talks to, for the conversation's messages
+/// ([`Listen`]); the host's own talk is not in it (the guard does not see it).
+#[derive(Clone, Default)]
+pub(super) struct Talking(Arc<Mutex<BTreeMap<u8, u32>>>);
+
+impl Talking {
+    fn lock(&self) -> MutexGuard<'_, BTreeMap<u8, u32>> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn set(&self, player: u8, actor: u32) {
+        if actor == 0 {
+            self.lock().remove(&player);
+        } else {
+            self.lock().insert(player, actor);
+        }
+    }
+
+    fn actor(&self, player: u8) -> Option<u32> {
+        self.lock().get(&player).copied()
+    }
+}
 
 impl GameRule for Talk {
-    fn check(&self, ctx: &Ctx, _: u8, table: u32, blob: &[u8]) -> Verdict {
+    fn check(&self, ctx: &Ctx, from: u8, table: u32, blob: &[u8]) -> Verdict {
         let mut r = R(blob);
         let (0, Some(actor), true) = (table, r.u32(), r.done()) else { return Verdict::Drop(Reason::Rule("talk: not one reference")) };
         if actor == 0 {
+            self.0.set(from, 0);
             return Verdict::Accept; // the talk is over
         }
-        let Some(forms) = ctx.forms else { return Verdict::Accept };
+        let Some(forms) = ctx.forms else {
+            self.0.set(from, actor);
+            return Verdict::Accept;
+        };
         if forms.actor(actor) {
+            self.0.set(from, actor);
             return Verdict::Accept;
         }
         // A reference made at run time (0xFF...) is in no plugin: the host's table cannot
@@ -343,7 +372,7 @@ impl GameRule for Party {
                     Verdict::Accept
                 }
             }
-            Some(Msg::Items { .. } | Msg::Stats { .. } | Msg::Pick { .. } | Msg::Leave { .. } | Msg::Button { .. }) => Verdict::Accept,
+            Some(Msg::Items { .. } | Msg::Stats { .. } | Msg::Pick { .. } | Msg::Leave { .. } | Msg::Button { .. } | Msg::Refresh { .. }) => Verdict::Accept,
             Some(Msg::Reply { .. } | Msg::MenuReply { .. }) => Verdict::Drop(Reason::HostOnly),
             None => Verdict::Drop(Reason::Rule("party: unreadable")),
         }
@@ -446,6 +475,63 @@ impl GameRule for Skip {
     }
 }
 
+/// The most a listener's skills and attributes may stand at [design: skills stop at 100,
+/// with room for what raises them].
+const LENT_MAX: f32 = 255.0;
+
+/// Listen to Conversation's messages (`nvf_play::coop_listen`) [design]:
+/// - readable and exactly as the game writes them (a longer list, a longer tag or an extra
+///   byte is not one a game sends);
+/// - a listener's (a join, a leave, a vote) for another player: the speaker, who answers;
+/// - a speaker's (a view, an end of the conversation) under the sender's own id, and a view
+///   only while the sender has told the host it talks, about that actor, with votes by
+///   players and for choices the view lists;
+/// - a join lends each skill and S.P.E.C.I.A.L. attribute at most once, each finite and
+///   within [`LENT_MAX`].
+struct Listen(Talking);
+
+impl GameRule for Listen {
+    fn check(&self, _: &Ctx, from: u8, table: u32, blob: &[u8]) -> Verdict {
+        let Some(m) = ListenMsg::decode(blob) else { return Verdict::Drop(Reason::Rule("listen: unreadable")) };
+        if m.encode() != blob {
+            return Verdict::Drop(Reason::Bounds);
+        }
+        match &m {
+            ListenMsg::Join { .. } | ListenMsg::Leave | ListenMsg::Vote { .. } => {
+                if !a_player(table) || table == u32::from(from) {
+                    return Verdict::Drop(Reason::Rule("listen: for no other player"));
+                }
+            }
+            ListenMsg::View(_) | ListenMsg::End | ListenMsg::Open { .. } => {
+                if table != u32::from(from) {
+                    return Verdict::Drop(Reason::Rule("listen: not under the sender's own id"));
+                }
+            }
+        }
+        let in_bounds = match &m {
+            ListenMsg::Join { values } => {
+                let mut seen = Vec::new();
+                values.iter().all(|&(code, v)| {
+                    let fresh = !seen.contains(&code);
+                    seen.push(code);
+                    fresh && fnv_game::coop_listen::lent(code) && v.is_finite() && (0.0..=LENT_MAX).contains(&v)
+                })
+            }
+            ListenMsg::View(v) => {
+                self.0.actor(from) == Some(v.actor)
+                    && v.choices.iter().all(|c| c.topic != 0 && c.info != 0 && c.flags & !0xF == 0)
+                    && v.votes.iter().all(|&(who, at)| a_player(u32::from(who)) && usize::from(at) < v.choices.len())
+            }
+            ListenMsg::Leave | ListenMsg::Vote { .. } | ListenMsg::End | ListenMsg::Open { .. } => true,
+        };
+        if in_bounds {
+            Verdict::Accept
+        } else {
+            Verdict::Drop(Reason::Bounds)
+        }
+    }
+}
+
 /// The host's checks on actions, for its guard ([`Actions::kind`]).
 pub(super) fn host_rules(open: Open) -> Actions {
     let mut a = Actions::default();
@@ -455,13 +541,14 @@ pub(super) fn host_rules(open: Open) -> Actions {
     // [design: a ping a second is plenty; a few at once to place one and clear it.]
     a.register(game::PING, Rate { burst: 4.0, per_sec: 1.0 }, Box::new(Ping));
     // [design: told on a change and again every few seconds.]
+    let talking = Talking::default();
     a.register(
         game::TALK,
         Rate {
             burst: 4.0,
             per_sec: 2.0,
         },
-        Box::new(Talk),
+        Box::new(Talk(talking.clone())),
     );
     // [design: a hire or a command now and then; a few at once to give several.]
     a.register(
@@ -492,6 +579,9 @@ pub(super) fn host_rules(open: Open) -> Actions {
     // [design: a message is one part, or up to 45 for the longest; the host's game keeps the
     // message budget (`nvf_play::coop_chat::SPAM_BURST`), this bounds the parts.]
     a.register(game::CHAT, Rate { burst: 48.0, per_sec: 24.0 }, Box::new(ChatPart));
+    // [design: a listener's join once a second and its votes; a speaker's view twice a
+    // second and when the list, the line or a vote changes.]
+    a.register(game::LISTEN, Rate { burst: 12.0, per_sec: 6.0 }, Box::new(Listen(talking)));
     a
 }
 
@@ -1169,6 +1259,89 @@ mod tests {
         assert_eq!(g.bad(1), 0);
         g.note(nvf_coop::guard::Kind::State, Reason::Bounds, Some(1));
         assert_eq!(g.bad(1), 1);
+    }
+
+    /// A listener's and a speaker's messages as the host's rule takes them
+    /// (`nvf_play::coop_listen`).
+    #[test]
+    fn a_conversations_messages_are_read_and_bounded() {
+        use nvf_play::coop_listen::{RemoteChoice, View, MOST_CHOICES, MOST_TAG};
+        let acts = host_rules(Open::default());
+        let now = Instant::now();
+        // Each a second on from the last: this is the rule's test, not the rate's.
+        let n = std::cell::Cell::new(0u64);
+        let send = |from: u8, g: u8, table: u32, blob: Vec<u8>| {
+            n.set(n.get() + 1);
+            check(&acts, from, g, table, blob, now + Duration::from_secs(n.get()))
+        };
+        let listen = |from: u8, table: u32, m: &ListenMsg| send(from, game::LISTEN, table, m.encode());
+        let bounds = Verdict::Drop(Reason::Bounds);
+        let skill = *fnv_game::actor_values::SKILLS.start();
+        let special = *fnv_game::actor_values::SPECIALS.start();
+        // A listener's messages go to another player: the speaker.
+        let join = ListenMsg::Join { values: vec![(skill, 60.0), (special, 7.0)] };
+        assert_eq!(listen(1, 0, &join), Verdict::Accept, "to the host");
+        assert_eq!(listen(1, 2, &join), Verdict::Accept, "to another guest");
+        assert_eq!(listen(1, 1, &join), Verdict::Drop(Reason::Rule("listen: for no other player")), "to itself");
+        assert_eq!(listen(1, 9, &join), Verdict::Drop(Reason::Rule("listen: for no other player")), "to no player");
+        assert_eq!(listen(1, 0, &ListenMsg::Leave), Verdict::Accept);
+        assert_eq!(listen(1, 0, &ListenMsg::Vote { choice: Some((0x100, 0x200)) }), Verdict::Accept);
+        assert_eq!(listen(1, 0, &ListenMsg::Vote { choice: None }), Verdict::Accept, "a vote taken back");
+        assert_eq!(listen(1, 1, &ListenMsg::Leave), Verdict::Drop(Reason::Rule("listen: for no other player")));
+        // What is not one a game writes.
+        assert_eq!(send(1, game::LISTEN, 0, vec![99]), Verdict::Drop(Reason::Rule("listen: unreadable")));
+        assert_eq!(send(1, game::LISTEN, 0, vec![]), Verdict::Drop(Reason::Rule("listen: unreadable")));
+        let mut padded = ListenMsg::Leave.encode();
+        padded.push(0);
+        assert_eq!(send(1, game::LISTEN, 0, padded), bounds, "a byte too many");
+        // A join lends skills and attributes, each once, finite, within the cap.
+        assert_eq!(listen(1, 0, &ListenMsg::Join { values: vec![(skill, 60.0), (skill, 70.0)] }), bounds, "a skill twice");
+        assert_eq!(listen(1, 0, &ListenMsg::Join { values: vec![(0, 60.0)] }), bounds, "not a skill");
+        assert_eq!(listen(1, 0, &ListenMsg::Join { values: vec![(skill, f32::NAN)] }), bounds, "not finite");
+        assert_eq!(listen(1, 0, &ListenMsg::Join { values: vec![(skill, -1.0)] }), bounds, "below none");
+        assert_eq!(listen(1, 0, &ListenMsg::Join { values: vec![(skill, 1000.0)] }), bounds, "past the cap");
+        assert_eq!(listen(1, 0, &ListenMsg::Join { values: vec![(skill, 255.0)] }), Verdict::Accept, "at the cap");
+        // A speaker's messages are under its own id.
+        let actor = 0x0010_C1DB;
+        let choice = |topic: u32| RemoteChoice { topic, info: topic + 1, flags: 0, tag: "[Speech 50]".into() };
+        let view = |actor: u32| ListenMsg::View(View { actor, through: 0, list: 3, line: Some((0x300, 1)), choices: vec![choice(0x100), choice(0x110)], votes: vec![(0, 1)] });
+        assert_eq!(listen(2, 2, &ListenMsg::End), Verdict::Accept);
+        assert_eq!(listen(2, 2, &ListenMsg::Open { open: false }), Verdict::Accept, "a player closes its own talks");
+        assert_eq!(listen(2, 1, &ListenMsg::Open { open: false }), Verdict::Drop(Reason::Rule("listen: not under the sender's own id")), "closing another's");
+        assert_eq!(listen(2, 1, &ListenMsg::End), Verdict::Drop(Reason::Rule("listen: not under the sender's own id")), "an end for another");
+        assert_eq!(listen(2, 2, &view(actor)), bounds, "a view before the talk was told");
+        assert_eq!(send(2, game::TALK, 0, actor.to_le_bytes().to_vec()), Verdict::Accept);
+        assert_eq!(listen(2, 2, &view(actor)), Verdict::Accept, "a view of the talk");
+        assert_eq!(listen(2, 1, &view(actor)), Verdict::Drop(Reason::Rule("listen: not under the sender's own id")), "a view in another's name");
+        assert_eq!(listen(2, 2, &view(0x0010_C1DC)), bounds, "a view of another actor than it talks to");
+        assert_eq!(listen(3, 3, &view(actor)), bounds, "a view from a guest that does not talk");
+        let shaped = |f: &dyn Fn(&mut View)| {
+            let ListenMsg::View(mut v) = view(actor) else { unreachable!() };
+            f(&mut v);
+            ListenMsg::View(v)
+        };
+        assert_eq!(listen(2, 2, &shaped(&|v| v.votes = vec![(9, 0)])), bounds, "a vote by no player");
+        assert_eq!(listen(2, 2, &shaped(&|v| v.votes = vec![(0, 2)])), bounds, "a vote for no choice");
+        assert_eq!(listen(2, 2, &shaped(&|v| v.choices[0].topic = 0)), bounds, "a choice of no topic");
+        assert_eq!(listen(2, 2, &shaped(&|v| v.choices[0].flags = 0x40)), bounds, "a flag there is none of");
+        assert_eq!(listen(2, 2, &shaped(&|v| v.choices = (1..=MOST_CHOICES as u32).map(choice).collect())), Verdict::Accept, "as many choices as a view carries");
+        // More than a game's writer sends: it cuts a list at MOST_CHOICES and a tag at MOST_TAG
+        // (a view's head is 19 bytes, then the count of choices, each 9 bytes and a tag).
+        let mut wire = ListenMsg::View(View { actor, through: 0, list: 1, line: None, choices: (1..=MOST_CHOICES as u32).map(|t| RemoteChoice { tag: String::new(), ..choice(t) }).collect(), votes: vec![] }).encode();
+        wire[19] += 1;
+        let votes_at = wire.len() - 1;
+        wire.splice(votes_at..votes_at, [9, 0, 0, 0, 9, 0, 0, 0, 0, 0]);
+        assert!(ListenMsg::decode(&wire).is_some(), "a list one too long reads");
+        assert_eq!(send(2, game::LISTEN, 2, wire), bounds, "a longer list than a game sends");
+        let mut wire = ListenMsg::View(View { actor, through: 0, list: 1, line: None, choices: vec![RemoteChoice { tag: String::new(), ..choice(1) }], votes: vec![] }).encode();
+        wire[29] = (MOST_TAG + 1) as u8;
+        wire.splice(30..30, std::iter::repeat_n(b'x', MOST_TAG + 1));
+        assert!(ListenMsg::decode(&wire).is_some(), "a tag one too long reads");
+        assert_eq!(send(2, game::LISTEN, 2, wire), bounds, "a longer tag than a game sends");
+
+        // A talk over: the views stop being taken.
+        assert_eq!(send(2, game::TALK, 0, 0u32.to_le_bytes().to_vec()), Verdict::Accept);
+        assert_eq!(listen(2, 2, &view(actor)), bounds, "a view after the talk");
     }
 
     #[test]

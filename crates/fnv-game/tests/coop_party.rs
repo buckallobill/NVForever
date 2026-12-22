@@ -169,10 +169,12 @@ struct Opts {
     /// quest is at stage 10, to a player in the clerk's cell (`GetStage QClerk >= 10`,
     /// `GetInSameCell PlayerRef == 1`, both on the clerk).
     hello_story: bool,
+    /// The Speech response also requires the player to be in the clerk's cell.
+    speech_in_cell: bool,
 }
 
 fn plugin_bytes(o: Opts) -> Vec<u8> {
-    let Opts { hello_flags, trade, submenu, hello_needs_key, intercom, no_repair, farewell, companion, hello_story } = o;
+    let Opts { hello_flags, trade, submenu, hello_needs_key, intercom, no_repair, farewell, companion, hello_story, speech_in_cell } = o;
     let misc = |id: u32, edid: &str| record(b"MISC", 0, id, &[sub(b"EDID", z(edid)), sub(b"DATA", [1i32.to_le_bytes(), 0f32.to_le_bytes()].concat())]);
     let qust = record(
         b"QUST",
@@ -202,12 +204,16 @@ fn plugin_bytes(o: Opts) -> Vec<u8> {
     let hire_topic = if companion { topic(T_HIRE, "TestHire", topic_type::TOPIC, 2, info(I_HIRE, 0, "Come with me", vec![], hire)) } else { Vec::new() };
     let top_level = 2u8;
     let farewell = if farewell { topic(T_FAREWELL, "TestFarewell", topic_type::TOPIC, top_level, info(I_FAREWELL, info_flag::GOODBYE, "See you", vec![], unit(0, &[], &[], &[]))) } else { Vec::new() };
+    let mut speech_conds = vec![speaks_well()];
+    if speech_in_cell {
+        speech_conds.push(on_speaker(0x00, 1.0, GET_IN_SAME_CELL, FormId::PLAYER_REF.0));
+    }
     let dial = [
         topic(GREETING, "GREETING", topic_type::TOPIC, 0, info(I_HELLO, hello_flags, "Welcome", hello_conds(hello_needs_key, hello_story), unit(0, &[], &[], &[]))),
         topic(GOODBYE, "GOODBYE", topic_type::CONVERSATION, 0, info(I_BYE, info_flag::GOODBYE, "Bye", vec![], unit(0, &[], &[], &[]))),
         topic(T_DELIVER, "TestDeliver", topic_type::TOPIC, top_level, info(I_DELIVER, 0, "Here is the key", vec![carries(KEY)], deliver)),
         topic(T_CHAT, "TestChat", topic_type::TOPIC, top_level, info(I_CHAT, 0, "Nice weather", vec![], unit(0, &[], &[], &[]))),
-        topic(T_SPEECH, "TestSpeech", topic_type::TOPIC, top_level, info(I_SPEECH, 0, "Let me persuade you", vec![speaks_well()], unit(0, &[], &[], &[]))),
+        topic(T_SPEECH, "TestSpeech", topic_type::TOPIC, top_level, info(I_SPEECH, 0, "Let me persuade you", speech_conds, unit(0, &[], &[], &[]))),
         if no_repair { Vec::new() } else { topic(T_REPAIR, "TestRepair", topic_type::TOPIC, top_level, info(I_REPAIR, 0, "I can repair that", vec![], repair)) },
         trade_topic,
         ask,
@@ -1286,6 +1292,69 @@ fn a_party_guest_sends_a_companions_hire_line_over_the_companions_wire() {
     // The host runs it as the companions' wire does: the guest leads the clerk.
     assert_eq!(host.coop_companion_line(HIRER, clerk(), FormId(I_HIRE)), Ok(true));
     assert_eq!(host.coop_party.leader_of(clerk()), Some(HIRER));
+}
+
+// ---- Listen to Conversation in Party mode (#5218) -------------------------------------
+
+#[test]
+fn the_hosts_listeners_lend_to_its_own_talk_and_not_to_a_guests() {
+    let f = fixture();
+    let (mut host, guest) = host_with_guest(&f, 100.0);
+    // A player listening to the host lends Speech 80 (`Game::coop_listen_boost`).
+    host.coop_listen_boost = [(SPEECH as u16, 80.0)].into_iter().collect();
+    // The guest told nothing: its talk is not offered the Speech line, the host's listener
+    // notwithstanding.
+    let r = open(&mut host, guest, &[]);
+    assert!(!choices(&r).contains(&FormId(I_SPEECH)), "the host's listener does not lend to the guest");
+    assert_eq!(host.coop_listen_boost.get(&(SPEECH as u16)), Some(&80.0), "the host's boost is put back after the guest's run");
+    // The host's own talk is offered it.
+    host.party_leave(1);
+    host.start_dialogue(clerk(), None).unwrap();
+    for _ in 0..8 {
+        if host.dialogue.as_ref().is_some_and(|c| c.line.is_some()) {
+            host.skip_response();
+        }
+    }
+    assert!(shown(&host).contains(&FormId(I_SPEECH)), "the host's listener lends to the host's own talk");
+}
+
+#[test]
+fn a_guest_asks_for_its_choices_again_when_its_listeners_change() {
+    let f = fixture_opts(Opts { speech_in_cell: true, ..Opts::default() });
+    let (mut host, stand_in) = host_with_guest(&f, 100.0);
+    host.world.get(FormId::PLAYER_REF).unwrap().cell = Some(FormId(0x201));
+    let mut guest = talking(&f, &mut host, stand_in);
+    assert!(!shown(&guest).is_empty() && !shown(&guest).contains(&FormId(I_SPEECH)), "alone, the guest is not offered the Speech line");
+    // A listener with Speech 80 joins the guest: the guest asks the host, and tells it the
+    // boosted value.
+    guest.coop_listen_boost = [(SPEECH as u16, 80.0)].into_iter().collect();
+    assert!(guest.refresh_listen_choices(), "the host is asked");
+    assert_eq!(guest.party.out, vec![Request::Refresh]);
+    let told = guest.party_my_traits();
+    assert!(told.stats.iter().any(|&(c, v)| c == SPEECH as u16 && v == 80.0), "the listener's Speech is told: {:?}", told.stats);
+    // The host builds the same line's choices again with it: nothing is said again.
+    host.party_set_traits(1, &told);
+    let r = host.party_refresh(1, Some(stand_in), &items(&[]));
+    assert!(r.lines.is_empty(), "no line is said again: {:?}", r.lines);
+    assert!(choices(&r).contains(&FormId(I_SPEECH)), "the boosted Speech passes in the guest's cell");
+    assert_eq!(host.party.acting_at, None, "the guest's place only applies during the refresh");
+    guest.party_reply(r);
+    assert!(shown(&guest).contains(&FormId(I_SPEECH)), "the guest shows the new list");
+    // Asked again while its answer is not yet shown, or with no choices on screen, nothing goes.
+    guest.party.out.clear();
+    guest.dialogue.as_mut().unwrap().choices.clear();
+    assert!(!guest.refresh_listen_choices());
+    assert!(guest.party.out.is_empty());
+}
+
+#[test]
+fn a_refresh_without_a_talk_or_out_of_reach_is_refused() {
+    let f = fixture();
+    let (mut host, guest) = host_with_guest(&f, 100.0);
+    assert_eq!(host.party_refresh(1, Some(guest), &items(&[])).then, Then::Refused(Refusal::NoTalk));
+    let _ = open(&mut host, guest, &[]);
+    host.world.get(guest).unwrap().pos = [100_000.0, 0.0, 0.0];
+    assert_eq!(host.party_refresh(1, Some(guest), &items(&[])).then, Then::Refused(Refusal::OutOfReach));
 }
 
 /// #8918: a story greeting the host gives a guest beside the NPC while the host stands

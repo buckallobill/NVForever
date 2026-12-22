@@ -773,7 +773,7 @@ impl Plugin for CoopPlugin {
             .init_resource::<LitPuppets>()
             .add_systems(
                 Update,
-                (stand_ins, second_listener, draw, one_body_each, scene::hide_players_in_scene, peer_lights, swimmers, peer_pipboys, peer_uses, peer_emotes)
+                (stand_ins, second_listener, draw, one_body_each, scene::hide_players_in_scene, scene::hide_speaker_while_listening, peer_lights, swimmers, peer_pipboys, peer_uses, peer_emotes)
                     .chain()
                     .after(nvf_play::PlaySet::Sync)
                     .before(crate::locomotion::walk_test)

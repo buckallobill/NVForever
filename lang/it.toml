@@ -3849,3 +3849,10 @@ name = "Italiano"
 # Start-up: a home folder that refuses writes (#9225)
 "NVForever could not start: it was not allowed to make its folder {folder}. Check the folder's permissions (on Windows also Controlled folder access in Windows Security, and OneDrive), then start NVForever again." = "NVForever non è riuscito ad avviarsi: non gli è stato permesso di creare la sua cartella {folder}. Controlla i permessi della cartella (su Windows anche l'accesso alle cartelle controllato in Sicurezza di Windows, e OneDrive), poi avvia di nuovo NVForever."
 "NVForever is not allowed to write to {folder}. Until it can, saves, settings and logs are not kept and split screen cannot start. Check the folder's permissions (on Windows also Controlled folder access in Windows Security, and OneDrive), then start NVForever again." = "NVForever non ha il permesso di scrivere in {folder}. Finché non potrà farlo, salvataggi, impostazioni e registri non vengono conservati e lo schermo condiviso non può avviarsi. Controlla i permessi della cartella (su Windows anche l'accesso alle cartelle controllato in Sicurezza di Windows, e OneDrive), poi avvia di nuovo NVForever."
+
+# [design; engine/nvf-play/src/coop_listen.rs, lobby_settings.rs] Listen to Conversation (#5218): the prompt and the Lobby menu rows.
+"Listen to Conversation" = "Ascolta la conversazione"
+"Listen to Conversations" = "Ascolta conversazioni"
+"On: you can listen in to another player's conversation, and they to yours. Off: neither; others see Wait for you." = "Sì: puoi ascoltare la conversazione di un altro giocatore e loro la tua. No: nessuna delle due; gli altri vedono Attendi."
+"Listeners' skills count in conversations" = "Le abilità degli ascoltatori contano nelle conversazioni"
+"On: a listener's higher skills and S.P.E.C.I.A.L. count in the checks of the conversation it listens to. Off: only the speaker's own count. The host's choice counts for all." = "Sì: le abilità e gli attributi S.P.E.C.I.A.L. più alti di un ascoltatore contano nelle prove della conversazione che ascolta. No: contano solo quelli di chi parla. La scelta dell'host vale per tutti."
