@@ -33,6 +33,7 @@ pub const MAX_WINCH_SPEED: f32 = 5_000.0;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum DriveKind {
     Wheeled,
+    Tracked,
     Bike,
     HoverBoat,
     VtolAircraft,
@@ -425,6 +426,20 @@ pub enum Phase2dCommand {
         token: HandleToken,
         torque: [f32; 3],
     },
+    SetPassengerPose {
+        token: HandleToken,
+        seat: u8,
+        local_pos: [f32; 3],
+    },
+    SetPivot {
+        token: HandleToken,
+        node: String,
+        pitch: bool,
+        lower: f32,
+        upper: f32,
+        rate: f32,
+        target: f32,
+    },
     SetPartTransform {
         token: HandleToken,
         part_name: String,
@@ -595,6 +610,18 @@ pub fn validate_dent_limits(limits: &VehicleDentLimits) -> Result<(), String> {
 pub trait Phase2dHost: Send + Sync {
     fn object_owner(&self, _owner: &OwnerScope, _token: HandleToken) -> (&'static str, u32) {
         ("none", 0)
+    }
+    fn local_seat(&self, _owner: &OwnerScope, _token: HandleToken) -> Option<u8> { None }
+    fn passenger_pose(&self, _owner: &OwnerScope, _token: HandleToken, _seat: u8,
+        _offset: [f32; 3], _yaw_node: &str) -> Result<[f32; 3], String> {
+        Err("passenger pose unavailable".into())
+    }
+    fn remote_seat(&self, _owner: &OwnerScope, _token: HandleToken, _peer: u8) -> Option<u8> { None }
+    fn track_speeds(&self, _owner: &OwnerScope, _token: HandleToken) -> Result<[f32; 2], String> {
+        Err("tracked vehicle unavailable".into())
+    }
+    fn pivot_angle(&self, _owner: &OwnerScope, _token: HandleToken, _node: &str) -> Result<f32, String> {
+        Err("pivot unavailable".into())
     }
     fn is_guest(&self) -> bool { false }
     fn can_limit_ride(&self, _key: &str) -> bool { true }

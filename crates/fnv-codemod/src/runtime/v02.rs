@@ -4541,69 +4541,7 @@ impl vehicles::Host for Data {
 
     fn define_vehicle(&mut self, spec: vehicles::VehicleSpec) -> Result<(), types::Error> {
         self.v02_stage("vehicles", "vehicles.control", true)?;
-        let domain = crate::phase2d::VehicleSpec {
-            vehicle_key: spec.vehicle_key,
-            name: spec.name,
-            asset: spec.asset,
-            drive_kind: match spec.drive_kind {
-                vehicles::DriveKind::Wheeled => crate::phase2d::DriveKind::Wheeled,
-                vehicles::DriveKind::Bike => crate::phase2d::DriveKind::Bike,
-                vehicles::DriveKind::HoverBoat => crate::phase2d::DriveKind::HoverBoat,
-                vehicles::DriveKind::VtolAircraft => crate::phase2d::DriveKind::VtolAircraft,
-            },
-            mass: spec.mass,
-            half_extents: from_wit_vec3(spec.half_extents),
-            com_offset: from_wit_vec3(spec.com_offset),
-            wheels: spec
-                .wheels
-                .into_iter()
-                .map(|w| crate::phase2d::WheelSpec {
-                    mount: from_wit_vec3(w.mount),
-                    radius: w.radius,
-                    travel: w.travel,
-                    stiffness: w.stiffness,
-                    damping: w.damping,
-                    steerable: w.steerable,
-                    driven: w.driven,
-                    max_steer_rad: w.max_steer_rad,
-                    grip: w.grip,
-                })
-                .collect(),
-            seats: spec
-                .seats
-                .into_iter()
-                .map(|s| crate::phase2d::SeatSpec {
-                    role: match s.role {
-                        vehicles::SeatRole::Driver => crate::phase2d::SeatRole::Driver,
-                        vehicles::SeatRole::Passenger => crate::phase2d::SeatRole::Passenger,
-                        vehicles::SeatRole::Gunner => crate::phase2d::SeatRole::Gunner,
-                    },
-                    local_pos: from_wit_vec3(s.local_pos),
-                    exit_offset: from_wit_vec3(s.exit_offset),
-                })
-                .collect(),
-            trunk_capacity: spec.trunk_capacity,
-            tuning: spec.tuning.map(|t| crate::phase2d::VehicleTuning {
-                engine_force: t.engine_force,
-                brake_force: t.brake_force,
-                max_speed_units: t.max_speed_units,
-                anti_roll: t.anti_roll,
-                bike_lean_max_rad: t.bike_lean_max_rad,
-                hover_height: t.hover_height,
-                buoyancy_strength: t.buoyancy_strength,
-                vtol_lift_force: t.vtol_lift_force,
-                vtol_torque: t.vtol_torque,
-                linear_drag: t.linear_drag,
-                angular_drag: t.angular_drag,
-            }),
-        };
-        crate::phase2d::validate_vehicle_spec(&domain).map_err(invalid_arg)?;
-        let owner = self.scope.owner.clone();
-        self.scope.state().record_phase2d_command(
-            &owner,
-            crate::phase2d::Phase2dCommand::DefineVehicle { spec: domain },
-        );
-        Ok(())
+        self.register_vehicle_spec(spec, false)
     }
 
     fn set_model_transform(
@@ -5118,4 +5056,88 @@ impl vehicles::Host for Data {
         );
         Ok(())
     }
+}
+
+impl Data {
+    pub(super) fn register_vehicle_spec(&mut self, spec: vehicles::VehicleSpec, tracked: bool) -> Result<(), types::Error> {
+        let mut domain = crate::phase2d::VehicleSpec {
+            vehicle_key: spec.vehicle_key,
+            name: spec.name,
+            asset: spec.asset,
+            drive_kind: match spec.drive_kind {
+                vehicles::DriveKind::Wheeled => crate::phase2d::DriveKind::Wheeled,
+                vehicles::DriveKind::Bike => crate::phase2d::DriveKind::Bike,
+                vehicles::DriveKind::HoverBoat => crate::phase2d::DriveKind::HoverBoat,
+                vehicles::DriveKind::VtolAircraft => crate::phase2d::DriveKind::VtolAircraft,
+            },
+            mass: spec.mass,
+            half_extents: from_wit_vec3(spec.half_extents),
+            com_offset: from_wit_vec3(spec.com_offset),
+            wheels: spec
+                .wheels
+                .into_iter()
+                .map(|w| crate::phase2d::WheelSpec {
+                    mount: from_wit_vec3(w.mount),
+                    radius: w.radius,
+                    travel: w.travel,
+                    stiffness: w.stiffness,
+                    damping: w.damping,
+                    steerable: w.steerable,
+                    driven: w.driven,
+                    max_steer_rad: w.max_steer_rad,
+                    grip: w.grip,
+                })
+                .collect(),
+            seats: spec
+                .seats
+                .into_iter()
+                .map(|s| crate::phase2d::SeatSpec {
+                    role: match s.role {
+                        vehicles::SeatRole::Driver => crate::phase2d::SeatRole::Driver,
+                        vehicles::SeatRole::Passenger => crate::phase2d::SeatRole::Passenger,
+                        vehicles::SeatRole::Gunner => crate::phase2d::SeatRole::Gunner,
+                    },
+                    local_pos: from_wit_vec3(s.local_pos),
+                    exit_offset: from_wit_vec3(s.exit_offset),
+                })
+                .collect(),
+            trunk_capacity: spec.trunk_capacity,
+            tuning: spec.tuning.map(|t| crate::phase2d::VehicleTuning {
+                engine_force: t.engine_force,
+                brake_force: t.brake_force,
+                max_speed_units: t.max_speed_units,
+                anti_roll: t.anti_roll,
+                bike_lean_max_rad: t.bike_lean_max_rad,
+                hover_height: t.hover_height,
+                buoyancy_strength: t.buoyancy_strength,
+                vtol_lift_force: t.vtol_lift_force,
+                vtol_torque: t.vtol_torque,
+                linear_drag: t.linear_drag,
+                angular_drag: t.angular_drag,
+            }),
+        };
+        if tracked {
+            domain.drive_kind = crate::phase2d::DriveKind::Tracked;
+            for side in [-1.0, 1.0] {
+                let mut mounts = domain.wheels.iter().filter(|w| w.mount[0] * side > 0.0);
+                let first = mounts.next().ok_or_else(|| invalid_arg("missing track".into()))?;
+                if !mounts.any(|w| (w.mount[1] - first.mount[1]).abs() > 1.0) {
+                    return Err(invalid_arg("each track needs longitudinally spaced contacts".into()));
+                }
+            }
+            for w in &mut domain.wheels {
+                if w.mount[0] == 0.0 { return Err(invalid_arg("track contact on centre line".into())); }
+                w.steerable = false;
+                w.driven = true;
+            }
+        }
+        crate::phase2d::validate_vehicle_spec(&domain).map_err(invalid_arg)?;
+        let owner = self.scope.owner.clone();
+        self.scope.state().record_phase2d_command(
+            &owner,
+            crate::phase2d::Phase2dCommand::DefineVehicle { spec: domain },
+        );
+        Ok(())
+    }
+
 }

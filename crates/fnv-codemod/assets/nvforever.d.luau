@@ -743,8 +743,29 @@ type CrashTolerance = {
     max_blast_distance: number,
 }
 
+type RideFeel = {
+    stiffness: number?,
+    damping: number?,
+    travel: number?,
+    rough_absorption: number?,
+    steering: number?,
+    lean_response: number?,
+    terrain_slip_deg: number?,
+    air_pitch: number?,
+    air_gravity: number?,
+    landing_absorption: number?,
+    chase_lag: number?,
+    chase_pullback: number?,
+}
+
 declare vehicles: {
+    local_seat: ((handle: OwnedHandle) -> (number?, HostError?))?,
+    set_passenger_pose: ((handle: OwnedHandle, seat: number, offset: Vec3, yaw_node: string) -> (Vec3?, HostError?))?,
+    remote_seat: ((handle: OwnedHandle, peer: number) -> (number?, HostError?))?,
+    get_track_speeds: ((handle: OwnedHandle) -> ({ left: number, right: number }?, HostError?))?,
+    set_pivot_target: ((handle: OwnedHandle, node: string, spec: { pitch: boolean, lower: number, upper: number, rate: number, target: number }) -> (number?, HostError?))?,
     set_crash_tolerance: ((handle: OwnedHandle, tolerance: CrashTolerance) -> (boolean?, HostError?))?,
+    set_ride_feel: ((handle: OwnedHandle, feel: RideFeel) -> (boolean?, HostError?))?,
     set_power_limit: (handle: OwnedHandle, limit: number) -> (boolean?, HostError?),
     get_power_limit: (handle: OwnedHandle) -> (number?, HostError?),
     attach_prop: (parent: OwnedHandle | AnimIkOwnedHandle, spec: { asset: string, part: string?, bone: string?, local_transform: VehiclePropTransform, visible: boolean?, tint: Rgb? }) -> (OwnedHandle?, HostError?),
@@ -754,7 +775,7 @@ declare vehicles: {
         vehicle_key: string,
         name: string,
         asset: string,
-        drive_kind: "wheeled" | "bike" | "hover-boat" | "vtol-aircraft",
+        drive_kind: "tracked" | "wheeled" | "bike" | "hover-boat" | "vtol-aircraft",
         mass: number,
         half_extents: Vec3,
         com_offset: Vec3?,

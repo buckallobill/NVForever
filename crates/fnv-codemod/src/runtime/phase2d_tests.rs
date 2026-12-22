@@ -33,6 +33,25 @@ impl RecordingPhase2dHost {
 }
 
 impl Phase2dHost for RecordingPhase2dHost {
+    fn local_seat(&self, _: &OwnerScope, _: HandleToken) -> Option<u8> { Some(2) }
+
+    fn remote_seat(&self, _: &OwnerScope, _: HandleToken, peer: u8) -> Option<u8> {
+        (peer == 7).then_some(1)
+    }
+
+    fn passenger_pose(&self, _: &OwnerScope, _: HandleToken, seat: u8,
+        offset: [f32; 3], _: &str) -> Result<[f32; 3], String> {
+        if seat == 2 { Ok(offset) } else { Err("expected passenger".into()) }
+    }
+
+    fn pivot_angle(&self, _: &OwnerScope, _: HandleToken, _: &str) -> Result<f32, String> {
+        Ok(0.25)
+    }
+
+    fn track_speeds(&self, _: &OwnerScope, _: HandleToken) -> Result<[f32; 2], String> {
+        Ok([70., -70.])
+    }
+
     fn is_guest(&self) -> bool {
         self.guest
     }
@@ -145,6 +164,8 @@ fn normalize_commands(actions: &[Phase2dAction]) -> Vec<String> {
                 }
                 Phase2dCommand::SetOwner { kind, id, .. } => format!("owner:{kind}:{id}"),
                 Phase2dCommand::ForceMeshExit { actor, generation, .. } => format!("mesh-exit:{actor}:{generation}"),
+                Phase2dCommand::SetPassengerPose { seat, .. } => format!("passenger:{seat}"),
+                Phase2dCommand::SetPivot { node, .. } => format!("pivot:{node}"),
                 Phase2dCommand::SetCrashTolerance { token, .. } => format!("crash:{}", token.get()),
                 Phase2dCommand::SetRideFeel { token, .. } => format!("feel:{}", token.get()),
                 Phase2dCommand::SetRidePowerLimit { asset, limit } => format!("ride-power:{asset}:{limit}"),
@@ -262,7 +283,7 @@ fn run_guest(guest: Guest) -> Vec<String> {
 }
 
 #[test]
-fn luau_v04_sets_crash_tolerance_on_an_owned_mesh() {
+fn luau_v04_vehicle_motion_and_owned_mesh_crash_tolerance() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     fs::write(root.join("codemod.toml"), r#"id = "ride-limits"
@@ -288,6 +309,29 @@ function on_init()
     assert(vfx.emit_dust(puff))
     puff.strength = 2
     assert(vfx.emit_dust(puff) == nil)
+    local spec = {vehicle_key="crawler",name="Crawler",asset="assets/crawler.glb",
+        drive_kind="tracked",half_extents={x=40,y=75,z=20},wheels={}}
+    assert(vehicles.define_vehicle(spec)==nil)
+    for _,x in ipairs({-35,35}) do
+        for _,y in ipairs({-55,55}) do
+            table.insert(spec.wheels,{mount={x=x,y=y,z=10},steerable=true})
+        end
+    end
+    assert(vehicles.define_vehicle(spec))
+    local h=assert(vehicles.spawn_vehicle("crawler",{x=0,y=0,z=50}))
+    local s=assert(vehicles.get_track_speeds(h))
+    assert(s.left==70 and s.right==-70)
+    assert(vehicles.local_seat(h)==2)
+    assert(vehicles.remote_seat(h,7)==1)
+    assert(vehicles.remote_seat(h,8)==nil)
+    local roof={x=0,y=20,z=150}
+    assert(vehicles.set_passenger_pose(h,2,roof,"mount").z==150)
+    assert(vehicles.set_passenger_pose(h,0,roof,"mount")==nil)
+    assert(vehicles.set_passenger_pose(h,2,{x=0,y=0,z=5000},"")==nil)
+    local p={pitch=false, lower=-1, upper=1, target=4, rate=1}
+    assert(vehicles.set_pivot_target(h,"mount",p)==0.25)
+    p.rate=0
+    assert(vehicles.set_pivot_target(h,"mount",p)==nil)
     local bike = assert(vfx.spawn_mesh_instance({
         asset="assets/ride.glb", transform={translation={x=0,y=0,z=0}}
     }))
@@ -320,6 +364,20 @@ end
     assert_eq!(effects.actions().iter().filter(|a| matches!(
         a, Phase2aAction::Command(Phase2aCommand::EmitDust { .. })
     )).count(), 1);
+    assert!(rec.snapshot().iter().any(|a| matches!(a,
+        Phase2dAction::Command { command: Phase2dCommand::DefineVehicle { spec }, .. }
+        if spec.drive_kind == crate::phase2d::DriveKind::Tracked
+            && spec.wheels.iter().all(|w| w.driven && !w.steerable))));
+    assert!(rec.snapshot().iter().any(|a| matches!(a,
+        Phase2dAction::Command { command: Phase2dCommand::SetPivot { target, .. }, .. }
+        if *target == 1.)));
+    let poses: Vec<_> = rec.snapshot().into_iter().filter_map(|action| match action {
+        Phase2dAction::Command { command: Phase2dCommand::SetPassengerPose { seat, local_pos, .. }, .. } => {
+            Some((seat, local_pos))
+        }
+        _ => None,
+    }).collect();
+    assert_eq!(poses, [(2, [0.0, 20.0, 150.0])]);
     let limits: Vec<_> = rec.snapshot().into_iter().filter_map(|action| match action {
         Phase2dAction::Command { command: Phase2dCommand::SetCrashTolerance { tolerance, .. }, .. } => Some(tolerance),
         _ => None,

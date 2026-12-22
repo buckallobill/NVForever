@@ -32,6 +32,7 @@ mod bindings {
             include nvforever:api/code-mod-v031@0.3.1;
             import nvforever:api/ride-crash@0.4.0;
             import nvforever:api/dust@0.4.0;
+            import nvforever:api/vehicle-motion@0.4.0;
             export prepare-scripts: func(files: list<tuple<string, list<u8>>>) -> result<_, string>;
             export eval-repl: func(source: string) -> result<string, string>;
         }
@@ -95,6 +96,7 @@ mod bindings {
             "nvforever:api/audio-3d-ext@0.3.1": nvforever_codemod::v031::audio_3d_ext,
             "nvforever:api/spatial-query-ext@0.3.1": nvforever_codemod::v031::spatial_query_ext,
             "nvforever:api/world-sim-ext@0.3.1": nvforever_codemod::v031::world_sim_ext,
+            "nvforever:api/vehicle-motion@0.4.0": nvforever_codemod::v04::vehicle_motion,
             "nvforever:api/ride-crash@0.4.0": nvforever_codemod::v04::ride_crash,
             "nvforever:api/dust@0.4.0": nvforever_codemod::v04::dust,
             "nvforever:api/audio-live@0.3.1": nvforever_codemod::v031::audio_live,

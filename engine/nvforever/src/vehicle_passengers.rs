@@ -217,6 +217,15 @@ pub fn choose_nearest_free_seat(
     actor_pos: [f32; 3],
     allow_driver: bool,
 ) -> Option<usize> {
+    rank_free_seats(seats, actor_pos, allow_driver, true)
+}
+
+fn rank_free_seats(
+    seats: &[SeatCandidate],
+    actor_pos: [f32; 3],
+    allow_driver: bool,
+    front_first: bool,
+) -> Option<usize> {
     let mut best: Option<(usize, (bool, f32))> = None;
     for s in seats {
         if s.occupied {
@@ -231,7 +240,7 @@ pub fn choose_nearest_free_seat(
         // The front row (the first two authored seats: driver and front passenger) fills
         // before any back seat; distance only chooses within a row.
         let d2 = dx * dx + dy * dy + dz * dz;
-        let rank = (s.index >= 2, d2);
+        let rank = (front_first && s.index >= 2, d2);
         if best.is_none_or(|(_, best_rank)| rank < best_rank) {
             best = Some((s.index, rank));
         }
@@ -1210,7 +1219,9 @@ fn handle_host_coop_messages(
                             || state.seats.contains_key(&(vehicle_id, s.index)),
                     })
                     .collect();
-                let Some(chosen) = choose_nearest_free_seat(&candidates, pos, allow_driver) else {
+                let tracked = matches!(v.kind, LiveVehicleRef::Car(tok)
+                    if world_p.bridge2d.as_deref().is_some_and(|b| b.tracked_crew(tok)));
+                let Some(chosen) = rank_free_seats(&candidates, pos, allow_driver, !tracked) else {
                     info!(
                         "vehicle seat: {} follows on foot (no free seat)",
                         guest_name
@@ -1232,6 +1243,11 @@ fn handle_host_coop_messages(
                     }
                 };
                 if ok {
+                    if let LiveVehicleRef::Car(tok) = v.kind {
+                        if let Some(bridge) = world_p.bridge2d.as_deref() {
+                            bridge.bind_remote_rider(tok, from_peer, guest_actor);
+                        }
+                    }
                     if let Some(seat) = v.seats.get_mut(chosen) {
                         seat.occupant = Some(guest_actor);
                     }
@@ -2485,6 +2501,16 @@ mod tests {
             assert!(((npc - marker).dot(frame * Vec3::Z) / UNITS_PER_M - 0.12).abs() < 0.01);
             assert!((root.rotation * Vec3::Y).distance(frame * Vec3::Y) < 1e-5);
         }
+    }
+
+    #[test]
+    fn tracked_crew_can_choose_the_rear_before_a_commander_boards() {
+        let seats = [
+            SeatCandidate { index: 1, role: SeatRole::Gunner, world_pos: [0.; 3], occupied: false },
+            SeatCandidate { index: 2, role: SeatRole::Passenger, world_pos: [0., -90., 0.], occupied: false },
+        ];
+        assert_eq!(rank_free_seats(&seats, [0., -100., 0.], true, false), Some(2));
+        assert_eq!(choose_nearest_free_seat(&seats, [0., -100., 0.], true), Some(1));
     }
 
     #[test]
