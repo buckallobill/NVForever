@@ -312,13 +312,14 @@ impl Phase2dState {
 }
 
 impl Phase2dBridge {
-    /// How far the drawn socket carries the player from the sample that placed them, in game
-    /// space. Both ends use the offset set now: a mod that moves its offset this frame has not
-    /// moved the player's feet yet, and its pose is laid from those feet. Physics and
-    /// replication retain the authoritative sample.
-    pub fn drawn_player_seat_shift(
-        &self, owner: &OwnerScope, token: HandleToken,
+    /// Visual seat in game space. `offset` gets the socket-space offset the player's `feet`
+    /// stand at, not the one set last: a mod that moves its offset this frame has not moved
+    /// the feet yet, and its pose is laid from them. It returns the offset to draw. Physics
+    /// and replication retain the authoritative sample.
+    pub fn drawn_player_seat(
+        &self, owner: &OwnerScope, token: HandleToken, feet: [f32; 3],
         sample: impl FnOnce(Option<&str>) -> Option<([f32; 3], [f32; 4])>,
+        offset: impl FnOnce(Vec3) -> Vec3,
     ) -> Option<[f32; 3]> {
         let st = self.lock();
         let a = st.attachments.live.values().find(|a| {
@@ -327,9 +328,9 @@ impl Phase2dBridge {
         })?;
         let ActorAnchor::Rig(_, bone) = &a.spec.anchor else { return None };
         let (pos, rot) = sample(bone.as_deref())?;
-        let drawn = Frame { pos, rot }.apply(a.spec.options).pos;
-        let placed = a.last?.apply(a.spec.options).pos;
-        Some((Vec3::from_array(drawn) - Vec3::from_array(placed)).to_array())
+        let last = a.last?;
+        let stood = Quat::from_array(last.rot).inverse() * (Vec3::from_array(feet) - Vec3::from_array(last.pos));
+        Some(transform_point(pos, rot, offset(stood).to_array()))
     }
 
     /// Sample only requested joints, after the same IK pass that drives the mesh.

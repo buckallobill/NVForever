@@ -1384,9 +1384,37 @@ fn apply_ik_to_rig(
     }
 }
 
+/// The seat offset the attached player's pose is laid from, drawn between the same steps
+/// as the pose's bones (`codemod_motion`), so the two cannot shake against each other.
+#[derive(Default)]
+struct SeatTrack {
+    at: Option<(HandleToken, Vec3)>,
+    offset: TickTrack<PoseSample>,
+}
+
+impl SeatTrack {
+    fn draw(&mut self, token: HandleToken, feet: [f32; 3], offset: Vec3, clock: Option<(TickClock, u64)>) -> Vec3 {
+        let feet = Vec3::from_array(feet);
+        // The bones forget their steps on the same jump.
+        if self.at.replace((token, feet)).is_none_or(|(old, at)| old != token || at.distance(feet) > TELEPORT_UNITS) {
+            self.offset.reset();
+        }
+        let Some((clock, stamp)) = clock else {
+            self.offset.reset();
+            return offset;
+        };
+        self.offset.write(PoseSample(Transform::from_translation(offset)));
+        self.offset.commit(stamp);
+        self.offset.sample(clock.render_time(), MAX_EXTRAPOLATE_TICKS).map_or(offset, |p| p.0.translation)
+    }
+}
+
 #[derive(bevy::ecs::system::SystemParam)]
 struct RigScene<'w, 's> {
     body: Option<Res<'w, crate::player_body::PlayerBody>>,
+    player: Option<Res<'w, nvf_play::player::Player>>,
+    hooks: Option<Res<'w, nvf_play::codemod_p2b::Phase2bEventQueue>>,
+    seat: Local<'s, SeatTrack>,
     frame: Option<Res<'w, bevy::diagnostic::FrameCount>>,
     had_colliders: Local<'s, bool>,
     scene: Option<Res<'w, nvf_play::codemod_p3b::Phase3bBridge>>,
@@ -1446,7 +1474,7 @@ fn advance_skinned_rigs_and_springs(
     mut runtime: ResMut<AnimIkRuntime>,
     mut transforms: Query<&mut Transform>,
     seats: Option<Res<nvf_play::codemod_p2d::Phase2dBridge>>,
-    RigScene { scene, mut phys, mut faces, mut had_colliders, frame, body }: RigScene,
+    RigScene { scene, mut phys, mut faces, mut had_colliders, frame, body, player, hooks, mut seat }: RigScene,
     mut trace: Local<InterpTrace>,
 ) {
     let dt = time.delta_secs();
@@ -1622,12 +1650,20 @@ fn advance_skinned_rigs_and_springs(
             // BodySet placed the body at the controller before scripts. Apply only
             // the socket displacement to its game-space draw transform.
             if seats.attachments_active() {
-                if let (Some(root), Some(shift)) = (
+                if let (Some(root), Some(player)) = (
                     body.as_deref().and_then(crate::player_body::PlayerBody::third_person_root),
-                    seats.drawn_player_seat_shift(owner, *token, |bone| socket(bone, drawn, &local_poses)),
+                    player.as_deref(),
                 ) {
-                    if let Ok(mut tf) = transforms.get_mut(root) {
-                        tf.translation += Vec3::from_array(shift);
+                    let stamp = clock.map(|c| (c, hooks.as_deref().map_or(c.tick, |q| q.answered_tick(c.tick))));
+                    let pos = seats.drawn_player_seat(
+                        owner,
+                        *token,
+                        player.feet,
+                        |bone| socket(bone, drawn, &local_poses),
+                        |offset| seat.draw(*token, player.feet, offset, stamp),
+                    );
+                    if let (Some(pos), Ok(mut tf)) = (pos, transforms.get_mut(root)) {
+                        tf.translation += Vec3::from_array(pos) - Vec3::from_array(player.feet);
                     }
                 }
             }
@@ -2051,6 +2087,37 @@ mod tests {
         rig.tracks.root.write(PoseSample(rig.root_transform));
         rig.tracks.root.commit(4);
         assert_eq!(drawn_root(&rig, Some(TickClock { tick: 4, alpha: 0.3 })).translation.x, 9000.0);
+    }
+
+    #[test]
+    fn seat_offset_draws_between_the_steps_its_pose_does() {
+        let token = HandleToken::new(7).unwrap();
+        let at = |x: f32| Vec3::new(x, 0.0, 0.0);
+        let clock = |tick: u64, alpha: f32| Some((TickClock { tick, alpha }, tick));
+        let mut seat = SeatTrack::default();
+        // A steady offset draws as it is, whatever the share of the step.
+        for (tick, alpha) in [(1, 0.2), (1, 0.8), (2, 0.4), (3, 0.0)] {
+            assert!((seat.draw(token, [0.0; 3], at(5.0), clock(tick, alpha)) - at(5.0)).length() < 1e-4);
+        }
+        // A moving one draws as far between two steps as a bone written on the same steps.
+        let mut bone = TickTrack::default();
+        bone.write(PoseSample(Transform::from_translation(at(-5.0))));
+        bone.commit(3);
+        for (tick, x) in [(4u64, 8.0), (5, 11.0), (6, 9.0)] {
+            bone.write(PoseSample(Transform::from_translation(at(-x))));
+            bone.commit(tick);
+            for alpha in [0.0, 0.3, 0.7, 1.0] {
+                let drawn = seat.draw(token, [0.0; 3], at(x), clock(tick, alpha));
+                let time = TickClock { tick, alpha }.render_time();
+                let held = bone.sample(time, MAX_EXTRAPOLATE_TICKS).unwrap().0.translation;
+                // The body stays where the pose puts it: offset and bone cancel out.
+                assert!((drawn + held).length() < 1e-3, "tick {tick} alpha {alpha}: {drawn:?} {held:?}");
+            }
+        }
+        // Another mount, or a jump of the feet, starts over.
+        let other = HandleToken::new(8).unwrap();
+        assert_eq!(seat.draw(other, [0.0; 3], at(40.0), clock(7, 0.1)), at(40.0));
+        assert_eq!(seat.draw(other, [9000.0, 0.0, 0.0], at(50.0), clock(8, 0.1)), at(50.0));
     }
 
     #[test]
