@@ -65,8 +65,8 @@ fn under_bind_base(bind: Transform, base: Transform, carrier: Transform) -> Tran
 /// for are left out (the rest of the body keeps the engine's own animation on the other
 /// side). `None` when nothing is left.
 ///
-/// A carried pose is sent against the base's bind place, and the base itself is not sent:
-/// the other side puts its copy's base at bind ([`locals_to_lay`]).
+/// The base itself is never sent. A carried pose is sent against the base's bind place, and
+/// the other side puts its copy's base there ([`locals_to_lay`]).
 pub(crate) fn pose_to_send<'a>(writes: impl IntoIterator<Item = (&'a str, Transform)>, rest_of: impl Fn(&str) -> Option<Transform>) -> Option<RiderPose> {
     let mut bones: Vec<(u8, [f32; 4])> = Vec::new();
     let (mut pelvis, mut carrier, mut carrier_local, mut base) = (None, None, None, None);
@@ -93,9 +93,6 @@ pub(crate) fn pose_to_send<'a>(writes: impl IntoIterator<Item = (&'a str, Transf
                 bone.1 = under.rotation.to_array();
             }
         }
-        if let Some(id) = pose_bone_id(BASE_BONE) {
-            bones.retain(|(b, _)| *b != id);
-        }
         under.and_then(|u| rest_of(CARRIER_BONE).map(|rest| u.translation - rest.translation))
     } else {
         let id = pose_bone_id(CARRIER_BONE);
@@ -103,6 +100,10 @@ pub(crate) fn pose_to_send<'a>(writes: impl IntoIterator<Item = (&'a str, Transf
         pelvis
     };
     bones.sort_by_key(|(id, _)| *id);
+    // Never the base: the other body's animation already has its turn, on the carrier.
+    if let Some(id) = pose_bone_id(BASE_BONE) {
+        bones.retain(|(b, _)| *b != id);
+    }
     bones.truncate(MAX_POSE_BONES);
     RiderPose::new(root.unwrap_or(Vec3::ZERO).to_array(), 0.0, &bones)
 }
@@ -298,7 +299,7 @@ mod tests {
             writes.extend(base.map(|t| ("Bip01", t)));
             let want = base.unwrap_or(Transform::IDENTITY) * carrier.unwrap_or(Transform::IDENTITY) * pelvis;
             let pose = pose_to_send(writes, rest_of).unwrap();
-            assert!(carrier.is_none() || pose.bones().iter().all(|b| pose_bone_name(b.bone) != Some("Bip01")), "{seat}: the base is not sent");
+            assert!(pose.bones().iter().all(|b| pose_bone_name(b.bone) != Some("Bip01")), "{seat}: the base is not sent");
             let body = rest.iter().enumerate().map(|(i, (n, t))| (i as u32, *n, *t));
             let laid = locals_to_lay(&pose, body, |_| Some(Transform::IDENTITY));
             let drawn = |i: u32| laid.iter().find(|(b, _)| *b == i).map_or(Transform::IDENTITY, |(_, t)| *t);
@@ -306,5 +307,8 @@ mod tests {
             assert!(got.translation.distance(want.translation) < 0.5, "{seat}: drawn {:?}, seat {:?}", got.translation, want.translation);
             assert!(got.rotation.dot(want.rotation).abs() > 0.999, "{seat}: turned {:?}, seat {:?}", got.rotation, want.rotation);
         }
+        // Nor with the pelvis alone, over a base the mod wrote.
+        let pose = pose_to_send([("Bip01", bind), ("Bip01 Pelvis", at(2.0, 1.0, -30.0, turn(0.3, 0.5)))], rest_of).unwrap();
+        assert!(pose.bones().iter().all(|b| pose_bone_name(b.bone) != Some("Bip01")), "the base is not sent");
     }
 }
