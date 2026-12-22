@@ -1578,6 +1578,12 @@ fn sync_ride_state(
         let root = ride.local_pillion?;
         let (_, asset) = assets.get(root).ok()?;
         Some(fnv_codemod::phase2d::RideStateSnapshot {
+            // The host simulates a guest's ride: only its speed and the controls are known here.
+            wheels: Default::default(),
+            motion: fnv_codemod::phase2d::RideMotion {
+                signed_speed: speed_kmh / 3.6 * UNITS_PER_M,
+                ..Default::default()
+            },
             speed_kmh,
             throttle: ride.guest_controls.gas,
             brake: ride.guest_controls.brake,

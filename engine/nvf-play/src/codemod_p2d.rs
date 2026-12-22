@@ -3056,7 +3056,7 @@ pub(crate) fn post_physics_vehicles(
                 } else if guest {
                     // A co-op proxy stays at the host's last pose.
                 } else if let Some(tel) = phys.world.vehicle_state(v.phys_id) {
-                    if let Some(pivots) = v.pivots.as_deref_mut() {
+                    if let Some(pivots) = v.pivots.as_mut() {
                         for (node, pivot) in pivots {
                             if let Some(part) = v.part_transforms.get_mut(node) {
                                 *part = pivot.advance(time.delta_secs().clamp(0., 0.25));

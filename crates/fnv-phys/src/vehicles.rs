@@ -4829,7 +4829,7 @@ mod tests {
             com_offset: [0.0, -0.24 * 70.0, 1.48 * 70.0],
             wheels,
             tuning: VehicleTuning {
-                engine_force: 105_000.0,
+                engine_force: 140_000.0,
                 brake_force: 230_000.0,
                 max_speed_units: 27.0 * 70.0,
                 anti_roll: 64_000.0,
