@@ -3591,7 +3591,7 @@ fn stand_ins(
             s.rot = [0.0, 0.0, yaw];
             s.cell = own_cell.or(cell);
         }
-        let (live, hittable) = stand_in_presence(place == here || own_cell.is_some(), p.lost, newest.has(flag::DOWN), newest.loading());
+        let (live, hittable, sneaking) = stand_in_flags(newest, place == here || own_cell.is_some(), p.lost);
         let was = sim.world.is_enabled(r).unwrap_or(true);
         let _ = sim.world.set_enabled(r, live);
         // Enabled again (back in touch, or back in this world): a body of it spawned while it
@@ -3612,7 +3612,7 @@ fn stand_ins(
         }
         let x = rt.game.extra.entry(r).or_default();
         x.ai_off = true;
-        x.force_sneak = stand_in_sneaks(newest, live);
+        x.force_sneak = sneaking;
         // What it wears, for its own disguises (`fnv_game::coop_standing`).
         let worn: Vec<FormId> = newest.worn().iter().map(|&w| FormId(w)).collect();
         if rt.game.coop_standing.worn.get(&r) != Some(&worn) {
@@ -3660,10 +3660,10 @@ fn stand_in_presence(in_world: bool, lost: bool, down: bool, loading: bool) -> (
     (live, live && !down)
 }
 
-/// Whether a guest's stand-in sneaks: only one enabled in this world (`stand_in_presence`).
-/// A loading packet repeats the previous pose, including its old sneak flag.
-fn stand_in_sneaks(state: PlayerState, live: bool) -> bool {
-    live && state.has(flag::SNEAKING)
+/// Derive stance from the same presence decision that enables the stand-in.
+fn stand_in_flags(state: PlayerState, in_world: bool, lost: bool) -> (bool, bool, bool) {
+    let (live, hittable) = stand_in_presence(in_world, lost, state.has(flag::DOWN), state.loading());
+    (live, hittable, live && state.has(flag::SNEAKING))
 }
 
 /// The stance to send for a guest-led companion without a body drawn on the host.
@@ -7275,10 +7275,7 @@ mod tests {
 
     #[test]
     fn a_stand_in_out_of_this_world_does_not_keep_its_old_sneak_stance() {
-        let sneaks = |state: PlayerState, in_world: bool, lost: bool| {
-            let (live, _) = stand_in_presence(in_world, lost, state.has(flag::DOWN), state.loading());
-            stand_in_sneaks(state, live)
-        };
+        let sneaks = |state, in_world, lost| stand_in_flags(state, in_world, lost).2;
         let mut state = PlayerState::at(Place::Interior(1), [0.0; 3], 0.0);
         state.flags = flag::SNEAKING;
         assert!(sneaks(state, true, false));
