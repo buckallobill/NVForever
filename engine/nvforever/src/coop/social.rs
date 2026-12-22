@@ -1448,6 +1448,7 @@ mod tests {
         .encode();
 
         let attachment = SeatMsg::Attachment {
+            space: 0,
             actor: 20, peer: Some(0), pos: [0.; 3], rot: [0., 0., 0., 1.],
             sit: false, active: true,
         };
