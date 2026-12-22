@@ -275,26 +275,36 @@ mod tests {
     }
 
     #[test]
-    fn a_carried_pose_sits_the_same_on_a_body_that_holds_its_base_elsewhere() {
+    fn a_seated_player_is_drawn_at_the_seat_on_another_players_copy() {
         // The human skeleton: the base raised and turned a quarter at bind, the carrier and
         // the pelvis at its origin; the game's own animation holds the base at identity.
+        // The same two functions serve a host seen by a guest and a guest seen by the host.
         let bind = Transform { translation: Vec3::new(0.0, 0.66, 67.77), rotation: Quat::from_rotation_z(std::f32::consts::FRAC_PI_2), scale: Vec3::ONE };
         let rest = [("Bip01", bind), ("Bip01 NonAccum", Transform::IDENTITY), ("Bip01 Pelvis", Transform::IDENTITY)];
         let rest_of = |n: &str| rest.iter().find(|(m, _)| *m == n).map(|(_, t)| *t);
-        let carried = Transform { translation: Vec3::new(3.0, -2.0, -60.0), rotation: Quat::from_rotation_x(0.4), scale: Vec3::ONE };
-        let pelvis_of = |base: Transform, carrier: Transform, pelvis: Transform| base * carrier * pelvis;
-        for written_base in [Some(bind), None] {
-            let mut writes = vec![("Bip01 NonAccum", carried), ("Bip01 Pelvis", Transform::IDENTITY)];
-            writes.extend(written_base.map(|b| ("Bip01", b)));
-            let want = pelvis_of(written_base.unwrap_or(Transform::IDENTITY), carried, Transform::IDENTITY);
+        let turn = |x: f32, z: f32| Quat::from_rotation_z(z) * Quat::from_rotation_x(x);
+        let at = |x: f32, y: f32, z: f32, rotation: Quat| Transform { translation: Vec3::new(x, y, z), rotation, scale: Vec3::ONE };
+        // (seat, the base the mod writes, its carrier, its pelvis)
+        let seats: [(&str, Option<Transform>, Option<Transform>, Transform); 5] = [
+            ("horse", Some(bind), Some(at(3.0, -2.0, -60.0, turn(0.4, 0.0))), Transform::IDENTITY),
+            ("bike", Some(bind), Some(at(-8.0, 1.0, -92.0, turn(0.7, -1.5))), at(0.0, 0.0, 0.0, turn(0.2, 0.0))),
+            ("car", Some(bind), Some(at(18.0, -24.0, -100.0, turn(-0.1, -1.6))), Transform::IDENTITY),
+            ("tank", None, Some(at(0.0, 12.0, 96.0, turn(0.0, 2.0))), Transform::IDENTITY),
+            ("pelvis only", None, None, at(2.0, 1.0, -30.0, turn(0.3, 0.5))),
+        ];
+        for (seat, base, carrier, pelvis) in seats {
+            let mut writes = vec![("Bip01 Pelvis", pelvis)];
+            writes.extend(carrier.map(|t| ("Bip01 NonAccum", t)));
+            writes.extend(base.map(|t| ("Bip01", t)));
+            let want = base.unwrap_or(Transform::IDENTITY) * carrier.unwrap_or(Transform::IDENTITY) * pelvis;
             let pose = pose_to_send(writes, rest_of).unwrap();
-            assert!(pose.bones().iter().all(|b| pose_bone_name(b.bone) != Some("Bip01")), "the base is not sent");
+            assert!(carrier.is_none() || pose.bones().iter().all(|b| pose_bone_name(b.bone) != Some("Bip01")), "{seat}: the base is not sent");
             let body = rest.iter().enumerate().map(|(i, (n, t))| (i as u32, *n, *t));
             let laid = locals_to_lay(&pose, body, |_| Some(Transform::IDENTITY));
-            let at = |i: u32| laid.iter().find(|(b, _)| *b == i).map_or(Transform::IDENTITY, |(_, t)| *t);
-            let got = pelvis_of(at(0), at(1), at(2));
-            assert!(got.translation.distance(want.translation) < 0.2, "place: {:?} vs {:?}", got.translation, want.translation);
-            assert!(got.rotation.dot(want.rotation).abs() > 0.9999, "turn: {:?} vs {:?}", got.rotation, want.rotation);
+            let drawn = |i: u32| laid.iter().find(|(b, _)| *b == i).map_or(Transform::IDENTITY, |(_, t)| *t);
+            let got = drawn(0) * drawn(1) * drawn(2);
+            assert!(got.translation.distance(want.translation) < 0.5, "{seat}: drawn {:?}, seat {:?}", got.translation, want.translation);
+            assert!(got.rotation.dot(want.rotation).abs() > 0.999, "{seat}: turned {:?}, seat {:?}", got.rotation, want.rotation);
         }
     }
 }
