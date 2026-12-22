@@ -83,6 +83,7 @@ mod friend_hit_condition;
 mod functions;
 mod game_clock;
 mod title_menu_group;
+mod guest_quest_enables;
 mod jip_remove_filters;
 mod itr_eligible_perks_ex;
 mod add_perk_rank;
