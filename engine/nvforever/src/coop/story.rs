@@ -75,6 +75,8 @@ pub(super) struct Shared {
     quest_anchor: Option<Anchor>,
     any_anchor: Option<Anchor>,
     settled: bool,
+    /// A guest's: what this run of the host's game has sent ([`HostRun`]).
+    pub(super) host_run: HostRun,
     /// A guest's: the quest lines shown for the host's quests ([`Told`]), so the story's and
     /// the active quest's lines never say the same twice.
     pub(super) told: std::collections::BTreeSet<Told>,
@@ -83,6 +85,38 @@ pub(super) struct Shared {
 /// A quest line a guest showed: a quest added (no text), or an objective's text shown
 /// (`done` false) or done.
 pub(super) type Told = (u32, String, bool);
+
+/// What a guest has heard of the host's story since the host's game last started (a host that
+/// loads a save runs anew): the quests kept from before may not be so any more.
+#[derive(Default)]
+pub(super) struct HostRun {
+    quests: std::collections::BTreeSet<u32>,
+    anchor: Option<Anchor>,
+    all: bool,
+}
+
+impl HostRun {
+    fn hear(&mut self, page: &[StoryEntry]) {
+        self.quests.extend(page.iter().filter_map(|e| if let StoryEntry::Quest { quest, .. } = e { Some(*quest) } else { None }));
+        self.all = self.all || Anchor::watch(&mut self.anchor, page, |e| matches!(e, StoryEntry::Quest { .. }));
+    }
+
+    #[cfg(test)]
+    pub(super) fn hear_quest(&mut self, quest: u32) {
+        self.quests.insert(quest);
+    }
+
+    /// Whether this run sent `quest`.
+    pub(super) fn heard(&self, quest: FormId) -> bool {
+        self.quests.contains(&quest.0)
+    }
+
+    /// Whether every quest this run has was heard (a full round of its pages, as
+    /// [`Shared::hear`] counts it).
+    pub(super) fn all_heard(&self) -> bool {
+        self.all
+    }
+}
 
 /// An entry of the story watched for coming round again.
 struct Anchor {
@@ -289,6 +323,7 @@ fn hear_page_into<'a>(
     def: impl Fn(FormId) -> Option<&'a fnv_game::quest::QuestDef>,
 ) -> (Vec<(u32, String)>, Vec<QuestNotice>) {
     shared.hear(&page);
+    shared.host_run.hear(&page);
     let mut changed = Vec::new();
     let swapped = take(story, swaps, page, &mut changed);
     let mut lines = Vec::new();
@@ -430,6 +465,17 @@ pub(super) fn share_story(time: Res<Time>, mut coop: ResMut<Coop>, mut script: O
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
+
+    #[test]
+    fn a_host_run_is_all_heard_after_a_full_round_of_its_pages() {
+        let quest = |quest| StoryEntry::Quest { quest, stage: 0, running: true, ended: false, done: vec![], failed: false, objectives: vec![], seen: 0 };
+        let mut run = HostRun::default();
+        for (page, all) in [(quest(1), false), (quest(2), false), (quest(1), false), (quest(2), false), (quest(1), true), (quest(2), true)] {
+            run.hear(&[page]);
+            assert_eq!(run.all_heard(), all);
+        }
+        assert!(run.heard(FormId(1)) && run.heard(FormId(2)) && !run.heard(FormId(3)));
+    }
 
     #[test]
     fn target_snapshot_reuses_entries_until_the_next_check() {
