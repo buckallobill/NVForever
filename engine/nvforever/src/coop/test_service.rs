@@ -419,6 +419,48 @@ mod tests {
         assert!(output.status.success() && stdout.contains("1 passed"), "{stdout}\n{}", String::from_utf8_lossy(&output.stderr));
     }
 
+    #[test]
+    fn a_failed_guest_handoff_retries_the_saved_address() {
+        use bevy::ecs::system::RunSystemOnce;
+        use crate::coop::{carry_join, carry_resume, hand_over_on_load};
+
+        in_local_service_process("coop::test_service::tests::a_failed_guest_handoff_retries_the_saved_address", || {
+            let code = "127.0.0.1:27015";
+            let resume = stack::Resume { host: code.parse().unwrap(), host_key: Identity::generate().public(), v4: None, v6: None };
+            carry_join(code, "");
+            carry_resume(Some(resume));
+            let mut coop = Coop::new("Guest".into());
+            coop.joined_code = Some(code.into());
+            coop.handed_off = true;
+            let mut app = App::new();
+            app.insert_resource(coop).init_resource::<crate::handoff::Handoff>();
+            app.world_mut().run_system_once(hand_over_on_load).unwrap();
+
+            let coop = app.world().resource::<Coop>();
+            assert!(!coop.handed_off);
+            assert_eq!(coop.going_back, Some((code.into(), resume.host)));
+            // Kept on without a link, so a next load that fails retries as well.
+            assert!(coop.session_seen);
+        });
+    }
+
+    #[test]
+    fn lobby_ended_startup_discards_a_carried_guest_route() {
+        use crate::coop::{carried_join, carried_resume, carry_join, carry_resume};
+
+        in_local_service_process("coop::test_service::tests::lobby_ended_startup_discards_a_carried_guest_route", || {
+            let code = "127.0.0.1:27015";
+            let resume = stack::Resume { host: code.parse().unwrap(), host_key: Identity::generate().public(), v4: None, v6: None };
+            carry_join(code, "");
+            carry_resume(Some(resume));
+            std::env::set_var(leave::NO_LOBBY_ENV, "1");
+            let mut app = App::new();
+            app.add_plugins(CoopPlugin(Config { host: None, join: None, name: "Guest".into() }));
+            assert!(app.world().resource::<Coop>().link.is_none());
+            assert!(carried_join().is_none() && carried_resume().is_none());
+        });
+    }
+
     fn check_solo_and_direct_joins() {
         let start = |join| {
             let mut app = App::new();
