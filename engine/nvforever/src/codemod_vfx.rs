@@ -7,6 +7,9 @@
 //! PNG/DDS decoding), procedural mesh instances, and layered post-process
 //! overrides (with an empty-layer fast path).
 
+mod dust;
+pub use dust::DustQuality;
+
 use bevy::camera::visibility::RenderLayers;
 use bevy::light::NotShadowCaster;
 use bevy::pbr::decal::{ForwardDecal, ForwardDecalMaterial, ForwardDecalMaterialExt};
@@ -109,6 +112,7 @@ pub struct CodemodVfxState {
     emitters: BTreeMap<(OwnerScope, HandleToken), EmitterEntry>,
     pending_bone_bursts: Vec<ParticleEmitterSpec>,
     particles: Vec<LiveParticle>,
+    dust: dust::Pool,
     particle_mesh: Option<Handle<Mesh>>,
     particle_tex: Option<Handle<Image>>,
     decal_tex_cache: BTreeMap<(String, String), Handle<Image>>,
@@ -564,7 +568,7 @@ fn spawn_one_particle(
     spec: &ParticleEmitterSpec,
     rng: &mut u64,
 ) {
-    if state.particles.len() >= MAX_CODEMOD_PARTICLES {
+    if state.particles.len() + state.dust.len() >= MAX_CODEMOD_PARTICLES {
         return;
     }
     let mesh = state
@@ -732,6 +736,7 @@ pub fn drive_vfx(
     mut point_lights: Query<&mut PointLight>,
     mut spot_lights: Query<&mut SpotLight>,
     mut transforms: Query<(&mut Transform, &mut Visibility)>,
+    (quality, sky): (Option<Res<DustQuality>>, Option<Res<crate::sky::SkyState>>),
 ) {
     // Expire previous frame's one-shot `draw-beam` meshes.
     for e in state.frame_beams.drain(..) {
@@ -743,6 +748,14 @@ pub fn drive_vfx(
         .single()
         .ok()
         .map_or(Quat::IDENTITY, |gt| gt.to_scale_rotation_translation().1);
+
+    if state.dust.running() {
+        if let Some(mats) = pbr_materials.as_deref_mut() {
+            let eye = cam.single().map_or(Vec3::INFINITY, GlobalTransform::translation);
+            let wind = sky.as_deref().and_then(crate::wind_dust::game_wind_velocity).unwrap_or_default();
+            state.dust.advance(&mut commands, mats, &mut transforms, (eye, cam_rot), wind, dt);
+        }
+    }
 
     if let Some(bridge) = bridge.as_deref() {
         let actions = bridge.drain_vfx();
@@ -942,6 +955,38 @@ pub fn drive_vfx(
                                 }
                             }
                             entry.spec = spec;
+                        }
+                    }
+                    Phase2aCommand::EmitDust { spec } => {
+                        let VfxAnchor::World(pos) = &spec.anchor else { continue };
+                        let Ok(camera) = cam.single() else { continue };
+                        let origin = nvf_play::space::to_bevy(*pos);
+                        if !dust::nearby(origin, camera.translation()) {
+                            continue;
+                        }
+                        let quality = quality.as_deref().copied().unwrap_or_default();
+                        let count = quality.slices(pbr_materials.is_some());
+                        if state.particles.len() + state.dust.len() + count > MAX_CODEMOD_PARTICLES {
+                            continue;
+                        }
+                        let mut rng = 0xD1B5_4A32_D192_ED03 ^ u64::from(state.particles_emitted);
+                        if count == 1 {
+                            spawn_one_particle(
+                                &mut commands, &mut state, &mut meshes, &mut images,
+                                &mut materials, cam_rot, origin, &spec, &mut rng,
+                            );
+                        } else if let Some(mats) = pbr_materials.as_deref_mut() {
+                            if !state.dust.room(count) {
+                                continue;
+                            }
+                            let mesh = state.particle_mesh.get_or_insert_with(|| {
+                                meshes.add(Rectangle::new(1.0, 1.0))
+                            }).clone();
+                            let tex = state.particle_tex.get_or_insert_with(|| {
+                                images.add(crate::codemod_weather::soft_radial_puff_image())
+                            }).clone();
+                            state.dust.emit(&mut commands, mats, (mesh, tex), &spec, origin, &mut rng);
+                            state.particles_emitted = state.particles_emitted.wrapping_add(count as u32);
                         }
                     }
                     Phase2aCommand::BurstParticles { spec, .. } => match &spec.anchor {
@@ -1938,6 +1983,47 @@ mod tests {
             burst_count: 0,
             additive: false,
             emit_radius: 0.0,
+        }
+    }
+
+    #[test]
+    fn dust_commands_obey_quality_distance_and_reuse_the_material_pool() {
+        use crate::codemod_gltf_pbr::CodemodPbrMaterial;
+        let (mut app, bridge) = setup_bone_vfx_test_app(1, &[]);
+        app.init_resource::<Assets<CodemodPbrMaterial>>();
+        app.world_mut().spawn((
+            crate::FlyCam { yaw: 0.0, pitch: 0.0, speed: 0.0 }, Transform::IDENTITY,
+        ));
+        let emit = |x| {
+            let mut spec = test_bone_emitter_spec(1, "Root", [0.0; 3], 0.0);
+            spec.anchor = VfxAnchor::World([x, 0.0, 0.0]);
+            spec.lifetime = 0.12;
+            bridge.apply_action(Phase2aAction::Command(Phase2aCommand::EmitDust { spec }));
+        };
+        app.update();
+        emit(9000.0);
+        app.update();
+        assert!(app.world().resource::<Assets<CodemodPbrMaterial>>().is_empty());
+        for quality in [DustQuality::Off, DustQuality::Low] {
+            app.insert_resource(quality);
+            emit(5.0);
+            app.update();
+            let state = app.world().resource::<CodemodVfxState>();
+            assert!(!state.dust.running());
+            assert!(!state.particles.is_empty());
+        }
+        app.insert_resource(DustQuality::High);
+        for _ in 0..2 {
+            for _ in 0..150 {
+                emit(5.0);
+            }
+            app.update();
+            assert_eq!(app.world().resource::<CodemodVfxState>().dust.len(), 384);
+            assert_eq!(app.world().resource::<Assets<CodemodPbrMaterial>>().len(), 384);
+            for _ in 0..4 {
+                app.update();
+            }
+            assert!(!app.world().resource::<CodemodVfxState>().dust.running());
         }
     }
 

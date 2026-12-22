@@ -302,6 +302,9 @@ pub enum Phase2aCommand {
         token: HandleToken,
         spec: ParticleEmitterSpec,
     },
+    EmitDust {
+        spec: ParticleEmitterSpec,
+    },
     BurstParticles {
         owner: OwnerScope,
         spec: ParticleEmitterSpec,

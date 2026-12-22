@@ -129,7 +129,7 @@ pub const CAPABILITIES: &[CapabilityDescriptor] = &[
     v01("visual.nif-data", "Read model metadata", &["nif-data"]),
     v01("visual.world", "Query the visible world", &["world-query"]),
     v02("weather.write", "Change weather and sky", &["weather-sky"]),
-    v02("vfx.draw", "Draw lights and effects", &["vfx-render"]),
+    v02("vfx.draw", "Draw lights and effects", &["vfx-render", "dust"]),
     v02("audio.play", "Play sounds and music", &["audio-3d", "audio-3d-ext"]),
     v02(
         "physics.write",
@@ -391,6 +391,7 @@ const V04_GATED: &[&str] = &[
     "combat-vats",
     "camera-cinematic",
     "ride-crash",
+    "dust",
     "world-destruct",
     "events-v04",
 ];
@@ -496,7 +497,7 @@ pub(crate) fn import_permission(interface: &str, function: Option<&str>) -> Opti
         "nif-data" => Some("visual.nif-data"),
         "world-query" => Some("visual.world"),
         "weather-sky" => Some("weather.write"),
-        "vfx-render" => Some("vfx.draw"),
+        "vfx-render" | "dust" => Some("vfx.draw"),
         "audio-3d" => Some("audio.play"),
         "physics-movement" => Some("physics.write"),
         "input-camera" => Some("input.bind"),

@@ -86,7 +86,7 @@ mod wit_v04 {
 pub(super) use wit_v04::nvforever::api0_4_0::{
     anim_assets, anim_events, camera_cinematic, combat_vats, events_v04, motion_debug,
     motion_kernels, motion_types, movement_control, physical_rig, pose_control, radio_audio,
-    ride_crash, world_destruct,
+    dust, ride_crash, world_destruct,
 };
 pub(super) use wit_v04::{CodeModHostV04, CodeModHostV04Pre};
 
@@ -1585,7 +1585,52 @@ impl world_destruct::Host for Data {
     }
 }
 
+impl dust::Host for Data {
+    fn emit_dust(&mut self, d: dust::DustSpec) -> Result<(), types::Error> {
+        use crate::phase2a::{validate_particle_spec, ParticleEmitterSpec, Phase2aCommand, Rgb, VfxAnchor};
+        self.v04_claim_stage("dust", "vfx.draw")?;
+        if !(0.0..=512.0).contains(&d.size) || !(0.0..=15.0).contains(&d.lifetime) {
+            return Err(invalid_arg("dust size or lifetime out of range"));
+        }
+        let color = Rgb { r: d.color.r, g: d.color.g, b: d.color.b };
+        let spec = ParticleEmitterSpec {
+            anchor: VfxAnchor::World(from_vec3(d.pos)),
+            velocity: from_vec3(d.vel),
+            spread_angle: 0.15,
+            rate: 0.0,
+            lifetime: d.lifetime,
+            size_start: d.size,
+            size_end: d.size * 2.2,
+            color_start: color,
+            color_end: color,
+            alpha: d.strength,
+            gravity: 0.0,
+            texture: None,
+            burst_count: 1,
+            additive: false,
+            emit_radius: 0.0,
+        };
+        validate_particle_spec(&spec, true).map_err(invalid_arg)?;
+        if d.strength > 0.0 {
+            let owner = self.scope.owner.clone();
+            self.scope.state().record_command(&owner, Phase2aCommand::EmitDust { spec });
+        }
+        Ok(())
+    }
+}
+
 impl ride_crash::Host for Data {
+    fn get_ride_wheels(&mut self) -> Result<Vec<ride_crash::WheelContact>, types::Error> {
+        self.v04_read_stage("ride-crash", "vehicles.control")?;
+        let ride = self.scope.state().phase2d().and_then(|host| host.get_ride_state());
+        Ok(ride.into_iter().flat_map(|r| r.wheels).map(|w| ride_crash::WheelContact {
+            grounded: w.grounded,
+            point: to_vec3(w.point),
+            slip: w.slip,
+            surface: w.surface.into(),
+        }).collect())
+    }
+
     fn set_crash_tolerance(
         &mut self,
         handle: super::v02::modifier_types::OwnedHandle,

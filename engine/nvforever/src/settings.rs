@@ -1789,6 +1789,46 @@ fn register_graphics_rows(app: &mut App, frame_generation: bool) {
         Setting { key: AO_KEY, group: GROUP_GRAPHICS, label: "Ambient occlusion", note: AO_NOTE, switches: "--graphics, --ambient-occlusion, --graphics-only", get: |_| false, set: |_, _| {}, slider: None },
         ChoiceList { names: |_| AO_CHOICES.iter().map(|c| (*c).to_string()).collect(), chosen: ao_chosen, pick: take_ao, save: ao_chosen, load: take_ao, ask_keep: false },
     );
+    use crate::codemod_vfx::DustQuality;
+    fn dust_chosen(world: &World) -> String {
+        world.resource::<DustQuality>().name().to_owned()
+    }
+    fn take_dust(world: &mut World, text: &str) -> bool {
+        let Some(level) = DustQuality::CHOICES.into_iter()
+            .find(|level| level.name().eq_ignore_ascii_case(text.trim())) else { return false };
+        world.insert_resource(level);
+        true
+    }
+    // Map the config metadata onto the native live INI choice row.
+    struct DustSetting {
+        label: &'static str,
+        category: &'static str,
+        widget: ChoiceList,
+        restart_required: bool,
+    }
+    let dust = DustSetting {
+        label: "Volumetric dust",
+        category: GROUP_GRAPHICS,
+        widget: ChoiceList {
+            names: |_| DustQuality::CHOICES.into_iter().map(|q| q.name().to_owned()).collect(),
+            chosen: dust_chosen, pick: take_dust, save: dust_chosen, load: take_dust, ask_keep: false,
+        },
+        restart_required: false,
+    };
+    app.init_resource::<DustQuality>();
+    add_choice_list(
+        app,
+        Setting {
+            key: "volumetric-dust", group: dust.category, label: dust.label,
+            note: if dust.restart_required {
+                "Restart to apply the new dust quality."
+            } else {
+                "High lights drifting dust and softens contact with the ground. Off and Low use simple puffs."
+            },
+            switches: "", get: |_| false, set: |_, _| {}, slider: None,
+        },
+        dust.widget,
+    );
     // Volumetric clouds: a list of Off and its levels [design, 2026-11-23: 7
     // or fewer values]; the INI's older on/off still loads, on as Normal.
     add_choice_list(
@@ -4254,6 +4294,24 @@ dlss-model=Preset K
         assert_eq!(app.world().resource::<Graphics>().full_detail, FullDetail::Seven);
         assert!(!take_full_detail(app.world_mut(), "11 x 11"));
         assert_eq!(app.world().resource::<Graphics>().full_detail, FullDetail::Seven, "unchanged");
+    }
+
+    #[test]
+    fn volumetric_dust_is_live_and_round_trips_all_choices() {
+        let _offer_probe = crate::dlss_download::TestOfferProbe::new(Some(false));
+        let mut app = rows_app();
+        let i = row(&app, "volumetric-dust");
+        let list = app.world().resource::<Settings>().choices(i).unwrap();
+        assert_eq!((list.names)(app.world()), ["Off", "Low", "High"]);
+        assert_eq!((list.chosen)(app.world()), "High");
+        for name in ["Off", "Low", "High"] {
+            assert!((list.pick)(app.world_mut(), name));
+            assert_eq!((list.save)(app.world()), name);
+            assert!((list.load)(app.world_mut(), &name.to_lowercase()));
+            assert_eq!((list.chosen)(app.world()), name);
+        }
+        assert!(!(list.load)(app.world_mut(), "unknown"));
+        assert_eq!((list.chosen)(app.world()), "High");
     }
 
     /// #3014: the Distant objects row is off by default (both presets) and takes each reach

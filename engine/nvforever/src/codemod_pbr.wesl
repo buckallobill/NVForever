@@ -30,6 +30,11 @@ import bevy_render::bindless::{bindless_samplers_filtering, bindless_textures_2d
 @if(SCREEN_SPACE_AMBIENT_OCCLUSION && !PREPASS_PIPELINE) import bevy_pbr::render::mesh_view_bindings::screen_space_ambient_occlusion_texture;
 @if(SCREEN_SPACE_AMBIENT_OCCLUSION && !PREPASS_PIPELINE) import bevy_pbr::ssao::utils::ssao_multibounce;
 
+@if(NVF_CODEMOD_DUST && DEPTH_PREPASS && !PREPASS_PIPELINE) import bevy_pbr::{
+    prepass::utils::prepass_depth,
+    render::view_transformations::depth_ndc_to_view_z,
+};
+
 struct CodemodPbrUniform {
     // Each slot packs affine columns + translation + channel:
     // uv0 = (c0.x, c0.y, c1.x, c1.y)
@@ -42,7 +47,7 @@ struct CodemodPbrUniform {
     occlusion_uv1: vec4<f32>,
     emissive_uv0: vec4<f32>,
     emissive_uv1: vec4<f32>,
-    // x = normal_scale, y = occlusion_strength, z = bitflags, w = unused
+    // x = normal_scale, y = occlusion_strength, z = bitflags, w = dust fade distance
     // bit 0 (1): normal custom uv / scale
     // bit 1 (2): mr custom uv
     // bit 2 (4): occlusion custom uv / strength
@@ -231,6 +236,12 @@ fn fragment(
             nt * 0.5 + 0.5,
         );
     }
+}
+
+@if(NVF_CODEMOD_DUST && DEPTH_PREPASS && !PREPASS_PIPELINE) {
+    let scene = prepass_depth(in.position, 0u);
+    let gap = depth_ndc_to_view_z(max(in.position.z, 1e-7)) - depth_ndc_to_view_z(max(scene, 1e-7));
+    pbr_input.material.base_color.a *= smoothstep(0.0, codemod_pbr.scalars.w, gap);
 }
 
     pbr_input.material.base_color = alpha_discard(

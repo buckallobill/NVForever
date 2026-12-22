@@ -527,6 +527,15 @@ impl VehicleSpawnSpec {
 }
 
 impl PhysWorld {
+    /// Physical material and visual surface at a suspension ray hit. LAND
+    /// texture blends can report a different surface from the grip code.
+    pub fn wheel_material(&self, hit: &crate::RayHit) -> (Option<u32>, WheelSurface) {
+        match hit.owner {
+            Owner::Terrain { x, y } => self.terrain_material((x, y), hit.point),
+            _ => (hit.material, WheelSurface::from_material(hit.material)),
+        }
+    }
+
     /// Spawn a dynamic rigid-body vehicle in this physics world.
     /// Returns `Err` if the world is at capacity or the spec has non-finite/out-of-range values.
     pub fn add_vehicle(&mut self, vehicle_id: u32, spec: VehicleSpawnSpec) -> Result<(), String> {
@@ -1698,10 +1707,7 @@ impl PhysWorld {
                 let wheel_speed = v_long.hypot(v_lat);
 
                 let is_rear_handbrake = controls.handbrake && !w.steerable;
-                let (material, reported_surface) = match hit.owner {
-                    Owner::Terrain { x, y } => self.terrain_material((x, y), hit.point),
-                    _ => (hit.material, WheelSurface::from_material(hit.material)),
-                };
+                let (material, reported_surface) = self.wheel_material(&hit);
                 let surface = WheelSurface::from_material(material);
                 let (grip, rolling, slip_stretch) = surface.tire_coefficients();
                 let mu_load = load_sensitive_mu(w.grip, f_n, nominal_load) * grip;

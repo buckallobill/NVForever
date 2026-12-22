@@ -1,7 +1,7 @@
 # NVForever Luau Script Host (`luau_host.wasm`)
 
 Standalone `wasm32-wasip2` component implementing the unified Luau host.
-It imports the 0.3.1 script world and the API 0.4 ride-crash interface.
+It imports the 0.3.1 script world and the API 0.4 ride-crash and dust interfaces.
 The manifest version gates Luau modules and individual additions such as
 `vehicles.set_crash_tolerance` before sandboxing.
 

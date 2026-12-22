@@ -90,10 +90,12 @@ pub use anim_events::AnimKey;
 pub use bindings::nvforever::api0_4_0::{
     anim_assets, anim_events, camera_cinematic, combat_vats, events_v04, motion_debug,
     motion_kernels, motion_types, movement_control, physical_rig, pose_control, radio_audio,
-    ride_crash, world_destruct,
+    dust, ride_crash, world_destruct,
 };
 pub use camera_cinematic::{ActorCue, CameraKeyframe, CutsceneSpec, CutsceneState, SubtitleCue};
 pub use combat_vats::{VatsPartSpec, VatsTarget};
+pub use dust::DustSpec;
+pub use ride_crash::WheelContact;
 pub use events_v04::{
     CutsceneFinishedEvent, EventV04, EventV04Kind, PropFractureEvent, RadioQuestNewsEvent,
     RadioTrackEvent, VatsPartHitEvent,

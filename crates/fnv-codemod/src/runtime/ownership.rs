@@ -1782,6 +1782,9 @@ impl ScopeState {
 
     pub(super) fn record_command(&mut self, owner: &OwnerScope, command: Phase2aCommand) {
         match self.open.get_mut(owner) {
+            Some(transaction) if matches!(&command, Phase2aCommand::EmitDust { .. }) => {
+                Self::push_bounded_action(owner, transaction, ScopeAction::Phase2a(command));
+            }
             Some(transaction) => transaction.actions.push(ScopeAction::Phase2a(command)),
             None => {
                 if let Some(phase2a) = &self.phase2a {

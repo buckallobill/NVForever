@@ -119,8 +119,7 @@ fn req_u32(t: &Table, key: &str) -> Result<u32> {
 fn opt_i32(t: &Table, key: &str) -> Result<Option<i32>> {
     match t.get::<Value>(key)? {
         Value::Nil => Ok(None),
-        Value::Integer(n) => i32::try_from(n).map(Some)
-            .map_err(|_| Error::runtime(format!("expected integer for {key}"))),
+        Value::Integer(n) => Ok(Some(n)),
         Value::Number(n)
             if n.is_finite()
                 && n.fract() == 0.0
@@ -696,6 +695,23 @@ fn install_vfx(lua: &Lua) -> Result<()> {
             }
         })?,
     )?;
+    if crate::api_version_tuple() >= (0, 4, 0) {
+        use nvforever_codemod::v04::dust;
+        lib.set("emit_dust", lua.create_function(|lua, t: Table| {
+            let spec = dust::DustSpec {
+                pos: parse_vec3_value(&t.get("pos")?, "pos")?,
+                vel: parse_vec3_value(&t.get("vel")?, "vel")?,
+                strength: t.get("strength")?,
+                color: parse_rgb_value(&t.get("color")?, "color")?,
+                size: t.get("size")?,
+                lifetime: t.get("lifetime")?,
+            };
+            match dust::emit_dust(spec) {
+                Ok(()) => multi_ok_unit(),
+                Err(e) => multi_err(lua, e),
+            }
+        })?)?;
+    }
     lib.set(
         "burst_particles",
         lua.create_function(|lua, spec_tbl: Table| {
@@ -1317,7 +1333,7 @@ fn install_spatial(lua: &Lua) -> Result<()> {
     world.set("find_refs", lua.create_function(|lua, t: Table| {
         let bases = t.get::<Table>("base_ids")?.sequence_values::<u32>().take(65).collect::<Result<Vec<_>>>()?;
         let center = parse_vec3_value(&t.get("center")?, "center")?;
-        let max = opt_u32(&t, "max")?.map_or(64, |v| v);
+        let max = opt_u32(&t, "max")?.unwrap_or(64);
         match spatial_query::find_refs(&bases, center, req_f32(&t, "radius")?, max) {
             Ok(rows) => {
                 let out = lua.create_table()?;
@@ -3525,9 +3541,10 @@ fn install_vehicles(lua: &Lua) -> Result<()> {
             }
         })?,
     )?;
+    let include_wheels = crate::api_version_tuple() >= (0, 4, 0);
     lib.set(
         "get_ride_state",
-        lua.create_function(|lua, ()| match vehicles::get_ride_state() {
+        lua.create_function(move |lua, ()| match vehicles::get_ride_state() {
             Ok(Some(ride)) => {
                 let out = lua.create_table()?;
                 out.set("mounted", true)?;
@@ -3536,6 +3553,22 @@ fn install_vehicles(lua: &Lua) -> Result<()> {
                 out.set("brake", ride.brake)?;
                 out.set("airborne", ride.airborne)?;
                 out.set("asset", ride.asset)?;
+                if include_wheels {
+                    let wheels = lua.create_table()?;
+                    let contacts = match nvforever_codemod::v04::ride_crash::get_ride_wheels() {
+                        Ok(contacts) => contacts,
+                        Err(e) => return multi_err(lua, e),
+                    };
+                    for (i, w) in contacts.into_iter().enumerate() {
+                        let wheel = lua.create_table()?;
+                        wheel.set("grounded", w.grounded)?;
+                        wheel.set("point", vec3_table(lua, w.point)?)?;
+                        wheel.set("slip", w.slip)?;
+                        wheel.set("surface", w.surface)?;
+                        wheels.set(i + 1, wheel)?;
+                    }
+                    out.set("wheels", wheels)?;
+                }
                 if let Ok(Some(key)) = vehicles::get_ride_power_key() {
                     out.set("power_key", key)?;
                 }
@@ -3803,7 +3836,7 @@ fn install_vehicles(lua: &Lua) -> Result<()> {
             "faction" => OwnerKind::Faction,
             _ => return Err(Error::runtime("invalid owner kind")),
         };
-        let id = opt_u32(&t, "id")?.map_or(0, |n| n);
+        let id = opt_u32(&t, "id")?.unwrap_or(0);
         match objects::set_owner(target(v)?, Owner { kind, id }) {
             Ok(()) => multi_ok_unit(),
             Err(e) => multi_err(lua, e),
