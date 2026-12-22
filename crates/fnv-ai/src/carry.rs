@@ -2771,11 +2771,14 @@ impl Ai {
                 // line with none its timed length (`Game::say`); a line cut short ends it
                 // too. The conversation a Say To line to an actor leads on to
                 // (`Game::say_package_line`) goes on after the package [hypothesis].
+                // A speech to itself (the target is the actor) holds nobody
+                // (`Game::in_actor_conversation`), but the package lasts as long (#8646).
                 let speaking = if talk.say_to {
                     says_package_line(game, actor, talk.topic)
                 } else {
                     let with_actor = talk.target != FormId::PLAYER_REF && game.in_actor_conversation(actor);
-                    game.dialogue.as_ref().is_some_and(|c| c.actor == actor) || greets(game, actor) || with_actor
+                    let to_itself = talk.target == actor && game.speech.iter().any(|s| s.conversation.is_some() && s.speaker == actor);
+                    game.dialogue.as_ref().is_some_and(|c| c.actor == actor) || greets(game, actor) || with_actor || to_itself
                 };
                 if speaking {
                     // It turns to the one it talks to [documented: unless No
