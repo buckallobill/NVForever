@@ -175,9 +175,22 @@ impl Repl {
     /// not applied yet goes (the new run sends its own whole), what it did to this player
     /// (`repl::Effect`) stays.
     pub(super) fn drop_old_world(&mut self) {
-        self.inbox.retain(|e| match e {
+        self.dismembered.clear();
+        self.inbox.retain_mut(|e| match e {
             Event::Actors { .. } => false,
-            Event::Reliable { item, .. } => repl::unpack_changes(item).is_none(),
+            Event::Reliable { item, .. } => {
+                let Some(mut effects) = repl::unpack_effects(item) else {
+                    return repl::unpack_changes(item).is_none();
+                };
+                // One packet can hold both script effects and the old world's limb losses.
+                let before = effects.len();
+                effects.retain(|e| !matches!(e, Effect::Dismember { .. }));
+                if effects.len() != before {
+                    let Some(kept) = repl::pack_effects(&effects, usize::MAX).pop() else { return false };
+                    *item = kept;
+                }
+                true
+            }
             _ => true,
         });
     }
@@ -3184,7 +3197,9 @@ mod tests {
         r.inbox.push(Event::RelReset { id: 0 });
         r.inbox.push(Event::Reliable { id: 0, item: repl::pack_changes(&[change], ITEM).remove(0) });
         r.inbox.push(Event::Actors { ms: 10, here_ms: 20, poses: Vec::new() });
-        r.inbox.push(Event::Reliable { id: 0, item: effect.clone() });
+        let lost = Effect::Dismember { actor: NPC, data: 1, part: 1, location: 1, exploded: false, point: [0.0; 3], dir: [0.0; 3] };
+        let mixed = repl::pack_effects(&[Effect::Shown { message: 7 }, lost], ITEM).remove(0);
+        r.inbox.push(Event::Reliable { id: 0, item: mixed });
         r.drop_old_world();
         assert_eq!(r.inbox.len(), 2);
         assert!(matches!(r.inbox[0], Event::RelReset { id: 0 }));
@@ -3192,8 +3207,11 @@ mod tests {
 
         r.slow.insert(NPC, Slow { space: 1, dead: true, ..Slow::default() });
         r.poses_in.push((NPC, Vec::new()));
-        r.forget_host_actors();
-        assert!(r.slow.is_empty() && r.poses_in.is_empty());
+        let mut coop = Coop::new(String::new());
+        coop.repl = r;
+        let _ = coop.host_event(&Event::HostRestarting);
+        let _ = coop.host_event(&Event::HostBack);
+        assert!(coop.repl.slow.is_empty() && coop.repl.poses_in.is_empty());
     }
 
     #[test]
