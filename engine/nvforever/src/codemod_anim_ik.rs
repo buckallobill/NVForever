@@ -1387,7 +1387,6 @@ fn apply_ik_to_rig(
 #[derive(bevy::ecs::system::SystemParam)]
 struct RigScene<'w, 's> {
     body: Option<Res<'w, crate::player_body::PlayerBody>>,
-    player: Option<Res<'w, nvf_play::player::Player>>,
     frame: Option<Res<'w, bevy::diagnostic::FrameCount>>,
     had_colliders: Local<'s, bool>,
     scene: Option<Res<'w, nvf_play::codemod_p3b::Phase3bBridge>>,
@@ -1447,7 +1446,7 @@ fn advance_skinned_rigs_and_springs(
     mut runtime: ResMut<AnimIkRuntime>,
     mut transforms: Query<&mut Transform>,
     seats: Option<Res<nvf_play::codemod_p2d::Phase2dBridge>>,
-    RigScene { scene, mut phys, mut faces, mut had_colliders, frame, body, player }: RigScene,
+    RigScene { scene, mut phys, mut faces, mut had_colliders, frame, body }: RigScene,
     mut trace: Local<InterpTrace>,
 ) {
     let dt = time.delta_secs();
@@ -1623,13 +1622,12 @@ fn advance_skinned_rigs_and_springs(
             // BodySet placed the body at the controller before scripts. Apply only
             // the socket displacement to its game-space draw transform.
             if seats.attachments_active() {
-                if let (Some(root), Some(player), Some(pos)) = (
+                if let (Some(root), Some(shift)) = (
                     body.as_deref().and_then(crate::player_body::PlayerBody::third_person_root),
-                    player.as_deref(),
-                    seats.drawn_player_seat(owner, *token, |bone| socket(bone, drawn, &local_poses)),
+                    seats.drawn_player_seat_shift(owner, *token, |bone| socket(bone, drawn, &local_poses)),
                 ) {
                     if let Ok(mut tf) = transforms.get_mut(root) {
-                        tf.translation += Vec3::from_array(pos) - Vec3::from_array(player.feet);
+                        tf.translation += Vec3::from_array(shift);
                     }
                 }
             }
