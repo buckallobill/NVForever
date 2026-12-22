@@ -1097,7 +1097,26 @@ impl Game<'_> {
     /// [`Game::hostility`], with `forced` false leaving StartCombat's orders out: what the
     /// records, grudges and crimes alone say.
     fn hostility_as(&self, actor: FormId, other: FormId, aggression: &dyn Fn(FormId) -> Option<i64>, forced: bool) -> Option<Hostile> {
+        // Check the actual target before reading a guest's standing through PLAYER_REF.
+        if self.is_dead(other) {
+            return Some(Hostile::No);
+        }
         self.hostility_wearing(actor, other, aggression, forced, None)
+    }
+
+    /// Whether `actor` is hostile to the side `companion` defends. [design] While the host
+    /// or the companion's leader is down, that is every player still up, each by its own
+    /// standing; who leads the companion does not change.
+    fn hostile_to_party(&self, actor: FormId, companion: FormId, aggression: &dyn Fn(FormId) -> Option<i64>) -> Option<bool> {
+        if !self.coop_game || !(self.is_dead(FormId::PLAYER_REF) || self.is_dead(self.follow_target(companion))) {
+            return Some(self.hostility(actor, FormId::PLAYER_REF, aggression)?.is());
+        }
+        for player in self.living_players() {
+            if self.hostility(actor, player, aggression)?.is() {
+                return Some(true);
+            }
+        }
+        Some(false)
     }
 
     /// [`Game::hostility_as`]; with `worn`, `other` is the player as another player wearing
@@ -1111,11 +1130,11 @@ impl Game<'_> {
         if self.is_fixture(actor) || self.combat_disabled(actor) {
             return Some(Hostile::No);
         }
-        let out = |g: &Game, r: FormId| g.extra.get(&r).is_some_and(|e| e.dead || e.out_cold());
+        let out = |r| self.extra.get(&r).is_some_and(|e| e.out_cold());
         let restrained = |r| self.extra.get(&r).is_some_and(|e| e.restrained);
         // A knocked-down player stays a target (unconscious.md §5.4) [design].
         let player_down = other == FormId::PLAYER_REF && self.extra.get(&other).is_some_and(|e| e.knocked_out.is_some() && !e.unconscious && !e.restrained);
-        if out(self, actor) || restrained(actor) || (out(self, other) && !player_down) || self.is_dead(other) {
+        if self.is_dead(actor) || out(actor) || restrained(actor) || (out(other) && !player_down) {
             return Some(Hostile::No);
         }
         if forced && self.awareness.forced.contains(&(actor, other)) {
@@ -1147,7 +1166,7 @@ impl Game<'_> {
         // A coward a script set on a player it would leave alone is no teammate's foe, and
         // its fight is the player's alone ([`Game::harmless_scripted_foe`], #6091).
         if other_mate {
-            let against = self.hostility(actor, FormId::PLAYER_REF, aggression)?.is() && !self.harmless_scripted(actor, aggression)?;
+            let against = self.hostile_to_party(actor, other, aggression)? && !self.harmless_scripted(actor, aggression)?;
             return Some(Hostile::of(against, Hostile::AsAgainstThePlayer));
         }
         if mate && self.harmless_scripted(other, aggression)? {
@@ -1160,7 +1179,7 @@ impl Game<'_> {
         if mate && self.is_passive_teammate(actor) {
             return Some(Hostile::of(self.fights_the_players_side(other), Hostile::FightsThePlayersSide));
         }
-        if mate && self.hostility(other, FormId::PLAYER_REF, aggression)?.is() {
+        if mate && self.hostile_to_party(other, actor, aggression)? {
             return Some(Hostile::DefendsThePlayer);
         }
         if other == FormId::PLAYER_REF {
@@ -1628,6 +1647,8 @@ impl Game<'_> {
             // CombatToNormal, not CombatToLost [documented: Category:Detection, "Combat
             // --> Normal … no targets in my combat list (i.e. they're all dead …)";
             // docs/spec-notes/combat-dialogue.md §5].
+            // [design] Forget each downed body separately. Living guests keep their
+            // own target entries even when the host supplies their faction standing.
             let gone: Vec<FormId> = {
                 let a = &self.awareness.actors[&id];
                 let gone = |o: FormId| if o == FormId::PLAYER_REF { self.is_dead(o) } else { !self.present(o) || self.is_dead(o) || self.knockout(o).is_some() };
