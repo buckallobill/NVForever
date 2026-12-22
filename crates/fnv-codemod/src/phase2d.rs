@@ -351,6 +351,25 @@ pub struct CrashTolerance {
     pub max_blast_distance: f32,
 }
 
+/// Where the local player's Activate on a mod's ride mesh stands (API 0.4 vehicle-motion).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum UseState {
+    #[default]
+    Idle,
+    Pressed,
+    Asked,
+    Seated,
+    Refused,
+}
+
+/// Where a held ride stands: ground point, heading (radians clockwise from north), seats.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RidePlace {
+    pub pos: [f32; 3],
+    pub heading: f32,
+    pub seats: Vec<[f32; 3]>,
+}
+
 /// Resolved per-ride settings. See API 0.4 ride-crash for units and ranges.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RideFeel {
@@ -440,6 +459,12 @@ pub enum Phase2dCommand {
     UpdateAttachment { token: HandleToken, patch: AttachmentPatch },
     DetachActor { token: HandleToken, exit: AttachmentExit },
     SetRideFeel { token: HandleToken, feel: RideFeel },
+    /// The mod answers the local player's Activate on this ride mesh.
+    HoldUse { token: HandleToken, hold: bool },
+    /// Seat the local player on this ride mesh; `None` is the seat Activate would give.
+    SeatPlayer { token: HandleToken, seat: Option<u8> },
+    /// Seconds riders take to step on and off this ride mesh; 0 is at once.
+    SetRideSwing { token: HandleToken, seconds: f32 },
     AddRideView(RideViewDelta),
     SetCrashTolerance { token: HandleToken, tolerance: CrashTolerance },
     SetOwner { token: HandleToken, kind: String, id: u32, reference: Option<u32> },
@@ -725,6 +750,9 @@ pub trait Phase2dHost: Send + Sync {
         Err("passenger pose unavailable".into())
     }
     fn remote_seat(&self, _owner: &OwnerScope, _token: HandleToken, _peer: u8) -> Option<u8> { None }
+    /// Reading a waiting press tells the engine the mod still has it.
+    fn use_state(&self, _owner: &OwnerScope, _token: HandleToken) -> UseState { UseState::Idle }
+    fn ride_place(&self, _owner: &OwnerScope, _token: HandleToken) -> Option<RidePlace> { None }
     fn track_speeds(&self, _owner: &OwnerScope, _token: HandleToken) -> Result<[f32; 2], String> {
         Err("tracked vehicle unavailable".into())
     }

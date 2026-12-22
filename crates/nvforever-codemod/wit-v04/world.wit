@@ -798,6 +798,36 @@ interface vehicle-motion {
     get-track-speeds: func(handle: owned-handle) -> result<track-speeds, error>;
     set-pivot-target: func(handle: owned-handle, node: string, spec: pivot-target) -> result<f32, error>;
     set-pose: func(handle: owned-handle, pos: vec3, rot: option<tuple<f32, f32, f32, f32>>, worldspace: option<u32>) -> result<_, error>;
+
+    // Where the local player's Activate on one of the mod's ride meshes stands.
+    enum use-state {
+        idle,
+        // Pressed on a ride the mod holds, and not yet answered. Read it at least every half
+        // second until then: an unread press, or a second one, mounts as if it were not held.
+        pressed,
+        // A co-op guest's `seat-player`, on its way to the host.
+        asked,
+        seated,
+        // `seat-player` found the seat taken, the player too far off, dead, held or already
+        // seated, or the host gave no seat.
+        refused,
+    }
+
+    // Hand the local player's Activate on this ride mesh to the mod, or give it back. Holding
+    // it again drops a press that waits. The prompt, getting off and other rides are untouched.
+    hold-use: func(handle: owned-handle, hold: bool) -> result<_, error>;
+    get-use: func(handle: owned-handle) -> result<use-state, error>;
+    // Seat the local player as Activate would (theft, co-op host and all). `none` is the seat
+    // Activate would give. On a declared vehicle `seat` is required, and it is `mount-actor`.
+    seat-player: func(handle: owned-handle, seat: option<u8>) -> result<_, error>;
+
+    // Where a held ride stands on this side now: its ground point, heading (radians clockwise
+    // from north) and seats, front first. Absent while it is not held or not drawn.
+    record ride-place { pos: vec3, heading: f32, seats: list<vec3> }
+    get-ride-place: func(handle: owned-handle) -> result<option<ride-place>, error>;
+    // Riders of this mesh step on and off over `seconds` (up to 3) in third person, instead of
+    // at once. 0 is at once, as without this call.
+    set-ride-swing: func(handle: owned-handle, seconds: f32) -> result<_, error>;
 }
 
 // Host link surface. Optional exports are resolved separately.

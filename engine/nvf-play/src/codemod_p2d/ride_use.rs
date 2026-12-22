@@ -1,0 +1,202 @@
+//! A mod answering the local player's Activate on its own ride mesh (API 0.4
+//! `vehicle-motion`: `hold-use`, `get-use`, `seat-player`). With nothing held, Activate is the
+//! engine's own.
+
+use super::*;
+use fnv_codemod::phase2d::{RidePlace, UseState};
+
+/// Seconds a press may wait unread before the engine answers it itself.
+const UNREAD: f32 = 0.5;
+/// Seconds a guest waits for the host's seat.
+const ASKED: f32 = 2.0;
+/// The most one frame counts for, so a hitch is not taken for a mod gone quiet.
+const FRAME: f32 = 0.1;
+
+pub(super) struct HeldUse {
+    pub(super) owner: OwnerScope,
+    hold: bool,
+    state: UseState,
+    /// Since the press was last read, or since the host was asked.
+    waited: f32,
+    pub(super) place: Option<RidePlace>,
+}
+
+impl HeldUse {
+    fn new(owner: OwnerScope, hold: bool) -> Self {
+        Self { owner, hold, state: UseState::Idle, waited: 0.0, place: None }
+    }
+}
+
+impl Phase2dState {
+    pub(super) fn hold_use(&mut self, owner: OwnerScope, token: HandleToken, hold: bool) {
+        if hold {
+            self.uses.insert(token, HeldUse::new(owner, true));
+        } else if self.uses.get(&token).is_some_and(|u| u.owner == owner) {
+            self.uses.remove(&token);
+        }
+    }
+
+    pub(super) fn ask_seat(&mut self, owner: OwnerScope, token: HandleToken, seat: Option<u8>) {
+        self.uses.entry(token).or_insert_with(|| HeldUse::new(owner, false));
+        self.seat_player = Some((token, seat));
+    }
+
+    pub(super) fn read_use(&mut self, owner: &OwnerScope, token: HandleToken) -> UseState {
+        let Some(held) = self.uses.get_mut(&token).filter(|u| &u.owner == owner) else {
+            return UseState::Idle;
+        };
+        if held.state == UseState::Pressed {
+            held.waited = 0.0;
+        }
+        held.state
+    }
+}
+
+impl Phase2dBridge {
+    pub(crate) fn uses_held(&self) -> bool {
+        !self.lock().uses.is_empty()
+    }
+
+    /// Seconds riders take to step on and off, by ride. `None` when no mod set any.
+    pub(crate) fn ride_swings(&self) -> Option<BTreeMap<u64, f32>> {
+        let st = self.lock();
+        (!st.ride_swing.is_empty())
+            .then(|| st.ride_swing.iter().map(|(token, (_, seconds))| (token.get(), *seconds)).collect())
+    }
+
+    /// Where each held ride stands this frame.
+    pub(crate) fn place_uses(&self, mut place: impl FnMut(u64) -> Option<RidePlace>) {
+        for (token, held) in &mut self.lock().uses {
+            held.place = place(token.get());
+        }
+    }
+
+    /// Activate on ride `token`: whether its mod answers it. A second press while the first
+    /// waits is the engine's.
+    pub(crate) fn press_use(&self, token: u64) -> bool {
+        let mut st = self.lock();
+        let Some(held) = HandleToken::new(token).and_then(|t| st.uses.get_mut(&t)).filter(|u| u.hold) else {
+            return false;
+        };
+        if held.state == UseState::Pressed {
+            held.state = UseState::Idle;
+            return false;
+        }
+        (held.state, held.waited) = (UseState::Pressed, 0.0);
+        true
+    }
+
+    /// One frame, with the ride the local player sits on. Returns the seat to give now: one a
+    /// mod asked for, or that of a press its mod stopped reading.
+    pub(crate) fn step_uses(&self, dt: f32, seated: Option<u64>) -> Option<(HandleToken, Option<u8>)> {
+        let mut st = self.lock();
+        let mut give = st.seat_player.take().filter(|(token, _)| st.uses.contains_key(token));
+        for (&token, held) in &mut st.uses {
+            if seated == Some(token.get()) {
+                held.state = UseState::Seated;
+                continue;
+            }
+            held.waited += dt.min(FRAME);
+            match held.state {
+                UseState::Seated => held.state = UseState::Idle,
+                UseState::Pressed if seated.is_some() => held.state = UseState::Idle,
+                UseState::Pressed if held.waited > UNREAD && give.is_none() => {
+                    warn!("mod ride: {} left a press unanswered, mounting", held.owner.mod_id);
+                    held.state = UseState::Idle;
+                    give = Some((token, None));
+                }
+                UseState::Asked if held.waited > ASKED => held.state = UseState::Refused,
+                _ => {}
+            }
+        }
+        give
+    }
+
+    pub(crate) fn answer_use(&self, token: HandleToken, state: UseState) {
+        if let Some(held) = self.lock().uses.get_mut(&token) {
+            (held.state, held.waited) = (state, 0.0);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::tests::owner;
+    use super::*;
+
+    fn held() -> (Phase2dBridge, OwnerScope, HandleToken) {
+        let (bridge, own, token) = (Phase2dBridge::new(), owner("rider"), HandleToken::new(7).unwrap());
+        tell(&bridge, &own, Phase2dCommand::HoldUse { token, hold: true });
+        (bridge, own, token)
+    }
+
+    fn tell(bridge: &Phase2dBridge, own: &OwnerScope, command: Phase2dCommand) {
+        bridge.apply_actions(&[Phase2dAction::Command { owner: own.clone(), command }]);
+    }
+
+    #[test]
+    fn a_press_is_the_engines_unless_held() {
+        let bridge = Phase2dBridge::new();
+        assert!(!bridge.uses_held() && !bridge.press_use(7));
+        assert_eq!(bridge.step_uses(1.0, None), None);
+        let (bridge, own, token) = held();
+        assert!(!bridge.press_use(8), "another ride");
+        // Another mod cannot read the press or give it back.
+        assert!(bridge.press_use(7));
+        assert_eq!(bridge.use_state(&owner("other"), token), UseState::Idle);
+        tell(&bridge, &owner("other"), Phase2dCommand::HoldUse { token, hold: false });
+        assert_eq!(bridge.use_state(&own, token), UseState::Pressed);
+        // Holding again drops the press; giving it back ends it all.
+        tell(&bridge, &own, Phase2dCommand::HoldUse { token, hold: true });
+        assert_eq!(bridge.use_state(&own, token), UseState::Idle);
+        tell(&bridge, &own, Phase2dCommand::HoldUse { token, hold: false });
+        assert!(!bridge.uses_held() && !bridge.press_use(7));
+    }
+
+    #[test]
+    fn an_unread_or_second_press_mounts_as_usual() {
+        let (bridge, own, token) = held();
+        assert!(bridge.press_use(7));
+        // Read every frame, it waits for as long as the mod likes.
+        for _ in 0..100 {
+            assert_eq!(bridge.step_uses(0.1, None), None);
+            assert_eq!(bridge.use_state(&own, token), UseState::Pressed);
+        }
+        // One long hitch is not silence; half a second of frames is.
+        assert_eq!(bridge.step_uses(5.0, None), None);
+        let given = (0..10).find_map(|_| bridge.step_uses(0.1, None));
+        assert_eq!(given, Some((token, None)));
+        assert!(bridge.press_use(7));
+        assert!(!bridge.press_use(7));
+        assert_eq!(bridge.use_state(&own, token), UseState::Idle);
+    }
+
+    #[test]
+    fn holds_end_with_their_mod() {
+        let (bridge, own, token) = held();
+        assert!(bridge.press_use(7));
+        tell(&bridge, &own, Phase2dCommand::SeatPlayer { token, seat: None });
+        bridge.apply_actions(&[Phase2dAction::Scope(ScopeEvent::OwnerRetired {
+            owner: own, reason: fnv_codemod::RetireReason::Unload, targets: vec![], released: vec![],
+        })]);
+        assert_eq!(bridge.step_uses(0.1, None), None);
+        assert!(!bridge.press_use(7));
+    }
+
+    #[test]
+    fn a_guest_waits_for_the_host_only_so_long() {
+        let (bridge, own, token) = held();
+        bridge.answer_use(token, UseState::Asked);
+        bridge.step_uses(0.1, None);
+        assert_eq!(bridge.use_state(&own, token), UseState::Asked);
+        bridge.step_uses(0.1, Some(7));
+        assert_eq!(bridge.use_state(&own, token), UseState::Seated);
+        bridge.step_uses(0.1, None);
+        assert_eq!(bridge.use_state(&own, token), UseState::Idle);
+        bridge.answer_use(token, UseState::Asked);
+        for _ in 0..25 {
+            assert_eq!(bridge.step_uses(0.1, None), None);
+        }
+        assert_eq!(bridge.use_state(&own, token), UseState::Refused);
+    }
+}

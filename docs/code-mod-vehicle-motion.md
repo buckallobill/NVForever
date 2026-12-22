@@ -106,3 +106,25 @@ offset with an empty name on release, including disconnect and ejection.
 The pose is local to each instance. Replicate the host's station assignment
 via mod state and apply it on every peer. Only the host should spawn damage.
 Rust exposes both functions through `vehicle_motion`.
+## Answering Activate on a ride
+
+A ride mesh (a mesh with a `rider` node) is mounted by the engine on Activate. A mod that
+wants to do something first, such as walk the player to its side, holds the press:
+
+- `vehicles.hold_use(handle, true)` sends the local player's Activate on that ride to the
+  mod. The prompt, getting off and every other ride stay the engine's. `false` gives it back.
+- `vehicles.get_use(handle)` is `idle`, `pressed`, `asked`, `seated` or `refused`. Read it
+  every tick while it is `pressed`. A press left unread for half a second (a mod that failed)
+  or pressed again mounts as if it were not held. To drop a press, hold again.
+- `vehicles.seat_player(handle, seat)` seats the local player as Activate would, theft
+  included. Leave `seat` out for the seat Activate would give. It is `refused` when the seat
+  is taken or the player is too far, dead, held or already seated. A co-op guest's mod asks
+  the host (`asked`), who gives the seat. The host player rides seat 0 only.
+- `vehicles.get_ride_place(handle)` is where a held ride stands on this side now: ground
+  point, heading and seat points, front first.
+- `vehicles.set_ride_swing(handle, seconds)` has the local player step on and off over that
+  time in third person, the far leg over behind the saddle, instead of at once. Controls
+  wait for it. Set it on every peer.
+
+On a declared vehicle `seat_player` is `mount_actor` for the player, and Activate is the
+mod's already. Unused, none of this changes anything.

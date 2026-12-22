@@ -37,6 +37,14 @@ impl Phase2dHost for RecordingPhase2dHost {
 
     fn local_seat(&self, _: &OwnerScope, _: HandleToken) -> Option<u8> { Some(2) }
 
+    fn use_state(&self, _: &OwnerScope, _: HandleToken) -> crate::phase2d::UseState {
+        crate::phase2d::UseState::Pressed
+    }
+
+    fn ride_place(&self, _: &OwnerScope, _: HandleToken) -> Option<crate::phase2d::RidePlace> {
+        Some(crate::phase2d::RidePlace { pos: [1.0, 2.0, 3.0], heading: 0.5, seats: vec![[4.0; 3], [5.0; 3]] })
+    }
+
     fn remote_seat(&self, _: &OwnerScope, _: HandleToken, peer: u8) -> Option<u8> {
         (peer == 7).then_some(1)
     }
@@ -188,6 +196,9 @@ fn normalize_commands(actions: &[Phase2dAction]) -> Vec<String> {
                 Phase2dCommand::AddRideView(_) => "ride-view".into(),
                 Phase2dCommand::SetCrashTolerance { token, .. } => format!("crash:{}", token.get()),
                 Phase2dCommand::SetRideFeel { token, .. } => format!("feel:{}", token.get()),
+                Phase2dCommand::HoldUse { hold, .. } => format!("hold-use:{hold}"),
+                Phase2dCommand::SeatPlayer { seat, .. } => format!("seat-player:{seat:?}"),
+                Phase2dCommand::SetRideSwing { seconds, .. } => format!("swing:{seconds}"),
                 Phase2dCommand::SetRidePowerLimit { asset, limit } => format!("ride-power:{asset}:{limit}"),
                 Phase2dCommand::SetPowerLimit { limit, .. } => format!("power:{limit}"),
                 Phase2dCommand::BindObject { persist_id, .. } => format!("bind:{persist_id}"),
@@ -381,6 +392,19 @@ function on_init()
     assert(vehicles.set_ride_feel(bike, {landing_absorption=1.1}) == nil)
     assert(vehicles.set_ride_feel(bike, {terrain_slip_deg=-1}) == nil)
     assert(vehicles.set_ride_feel(bike, {}))
+    assert(vehicles.hold_use(bike, true))
+    assert(vehicles.get_use(bike) == "pressed")
+    assert(vehicles.seat_player(bike))
+    assert(vehicles.seat_player(bike, 1))
+    assert(vehicles.seat_player(bike, 2) == nil)
+    local place = assert(vehicles.get_ride_place(bike))
+    assert(place.pos.y == 2 and place.heading == 0.5 and #place.seats == 2 and place.seats[2].z == 5)
+    assert(vehicles.set_ride_swing(bike, 1.25))
+    assert(vehicles.set_ride_swing(bike, 3.5) == nil)
+    -- A declared vehicle's mod has its Activate already; it names the seat.
+    assert(vehicles.hold_use(h, true) == nil)
+    assert(vehicles.seat_player(h) == nil)
+    assert(vehicles.seat_player(h, 0))
 end
 "#).unwrap();
     let pkg = Package::open(root).unwrap();
@@ -427,6 +451,15 @@ end
     assert_eq!(limits[0].min_impact_speed, 1234.0);
     assert_eq!(limits[0].head_on_angle, 23.0);
     assert_eq!(limits[0].max_blast_distance, 165.0);
+    let uses: Vec<_> = rec.snapshot().into_iter().filter_map(|action| match action {
+        Phase2dAction::Command { command: Phase2dCommand::HoldUse { hold, .. }, .. } => Some(format!("hold {hold}")),
+        Phase2dAction::Command { command: Phase2dCommand::SeatPlayer { seat, .. }, .. } => Some(format!("{seat:?}")),
+        Phase2dAction::Command { command: Phase2dCommand::MountActor { seat_index, actor, .. }, .. } => {
+            Some(format!("mount {seat_index} {actor}"))
+        }
+        _ => None,
+    }).collect();
+    assert_eq!(uses, ["hold true", "None", "Some(1)", "mount 0 20"]);
     use crate::phase2d::RideFeel;
     let settings: Vec<_> = rec.snapshot().into_iter().filter_map(|action| match action {
         Phase2dAction::Command { command: Phase2dCommand::SetRideFeel { feel, .. }, .. } => Some(feel),

@@ -3698,6 +3698,53 @@ fn install_vehicles(lua: &Lua) -> Result<()> {
                 Err(e) => multi_err(lua, e),
             }
         })?)?;
+        lib.set("hold_use", lua.create_function(|lua, (v, hold): (Value, bool)| {
+            match vehicle_motion::hold_use(handle(&v)?, hold) {
+                Ok(()) => Ok(MultiValue::from_iter([Value::Boolean(true)])),
+                Err(e) => multi_err(lua, e),
+            }
+        })?)?;
+        lib.set("get_use", lua.create_function(|lua, v: Value| {
+            match vehicle_motion::get_use(handle(&v)?) {
+                Ok(state) => Ok(MultiValue::from_iter([Value::String(lua.create_string(match state {
+                    vehicle_motion::UseState::Idle => "idle",
+                    vehicle_motion::UseState::Pressed => "pressed",
+                    vehicle_motion::UseState::Asked => "asked",
+                    vehicle_motion::UseState::Seated => "seated",
+                    vehicle_motion::UseState::Refused => "refused",
+                })?)])),
+                Err(e) => multi_err(lua, e),
+            }
+        })?)?;
+        lib.set("seat_player", lua.create_function(|lua, (v, seat): (Value, Option<u8>)| {
+            match vehicle_motion::seat_player(handle(&v)?, seat) {
+                Ok(()) => Ok(MultiValue::from_iter([Value::Boolean(true)])),
+                Err(e) => multi_err(lua, e),
+            }
+        })?)?;
+        lib.set("get_ride_place", lua.create_function(|lua, v: Value| {
+            match vehicle_motion::get_ride_place(handle(&v)?) {
+                Ok(None) => Ok(MultiValue::from_iter([Value::Nil])),
+                Ok(Some(place)) => {
+                    let t = lua.create_table()?;
+                    t.set("pos", vec3_table(lua, place.pos)?)?;
+                    t.set("heading", place.heading)?;
+                    let seats = lua.create_table()?;
+                    for seat in place.seats {
+                        seats.push(vec3_table(lua, seat)?)?;
+                    }
+                    t.set("seats", seats)?;
+                    Ok(MultiValue::from_iter([Value::Table(t)]))
+                }
+                Err(e) => multi_err(lua, e),
+            }
+        })?)?;
+        lib.set("set_ride_swing", lua.create_function(|lua, (v, seconds): (Value, f32)| {
+            match vehicle_motion::set_ride_swing(handle(&v)?, seconds) {
+                Ok(()) => Ok(MultiValue::from_iter([Value::Boolean(true)])),
+                Err(e) => multi_err(lua, e),
+            }
+        })?)?;
         lib.set("remote_seat", lua.create_function(|lua, (v, peer): (Value, u8)| {
             match vehicle_motion::remote_seat(handle(&v)?, peer) {
                 Ok(seat) => Ok(MultiValue::from_iter([seat.map_or(Value::Nil, |i| Value::Number(i as f64))])),

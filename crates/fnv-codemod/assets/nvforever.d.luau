@@ -822,6 +822,16 @@ declare vehicles: {
     local_seat: ((handle: OwnedHandle) -> (number?, HostError?))?,
     set_passenger_pose: ((handle: OwnedHandle, seat: number, offset: Vec3, yaw_node: string) -> (Vec3?, HostError?))?,
     remote_seat: ((handle: OwnedHandle, peer: number) -> (number?, HostError?))?,
+    -- API 0.4. The player's Activate on a ride mesh goes to the mod. Read get_use every tick
+    -- while "pressed": unread for half a second, or pressed again, it mounts as usual.
+    hold_use: ((handle: OwnedHandle, hold: boolean) -> (boolean?, HostError?))?,
+    get_use: ((handle: OwnedHandle) -> (("idle" | "pressed" | "asked" | "seated" | "refused")?, HostError?))?,
+    -- Seats the player as Activate would. No seat: the one Activate would give.
+    seat_player: ((handle: OwnedHandle, seat: number?) -> (boolean?, HostError?))?,
+    -- A held ride's ground point, heading (radians clockwise from north) and seats, front first.
+    get_ride_place: ((handle: OwnedHandle) -> ({ pos: Vec3, heading: number, seats: { Vec3 } }?, HostError?))?,
+    -- Riders step on and off over this many seconds (0 to 3, 0 is at once).
+    set_ride_swing: ((handle: OwnedHandle, seconds: number) -> (boolean?, HostError?))?,
     get_track_speeds: ((handle: OwnedHandle) -> ({ left: number, right: number }?, HostError?))?,
     set_pivot_target: ((handle: OwnedHandle, node: string, spec: { pitch: boolean, lower: number, upper: number, rate: number, target: number }) -> (number?, HostError?))?,
     set_crash_tolerance: ((handle: OwnedHandle, tolerance: CrashTolerance) -> (boolean?, HostError?))?,

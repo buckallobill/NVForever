@@ -2064,11 +2064,24 @@ fn handle_guest_coop_sync(
                 .get(prev_sidx)
                 .map(|s| s.exit_offset)
                 .unwrap_or([95.0, 0.0, 24.0]);
+            let steps = matches!(v.kind, LiveVehicleRef::Bike(root) if v.velocity.iter().map(|x| x * x).sum::<f32>() < 70.0 * 70.0
+                && world_p.ride.as_deref().is_some_and(|r| r.steps_off(root)));
+            let exit = if steps {
+                let seat = v.seats.get(prev_sidx).map_or(0.0, |s| {
+                    (v.frame.inverse() * (Vec3::from_array(s.seat_world_game) - Vec3::from_array(v.pos_game))).y
+                });
+                [-nvf_play::codemod_ride::SWING_STAND, seat, exit[2]]
+            } else {
+                exit
+            };
             if let (Some(phys), Some(player)) =
                 (world_p.phys.as_deref_mut(), world_p.player.as_deref_mut())
             {
                 let spot = find_safe_dismount_spot(phys, v.pos_game, v.rot_game, exit);
                 place_dismounted_player(phys, player, spot);
+                if let Some(ride) = world_p.ride.as_deref_mut().filter(|_| steps) {
+                    ride.stepped_off(spot, player.heading);
+                }
             }
         }
     }

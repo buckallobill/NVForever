@@ -1757,6 +1757,76 @@ impl vehicle_motion::Host for Data {
         Ok(host.remote_seat(&self.scope.owner, token, peer))
     }
 
+    fn hold_use(&mut self, handle: super::v02::modifier_types::OwnedHandle, hold: bool)
+        -> Result<(), types::Error>
+    {
+        self.v04_claim_stage("vehicle-motion", "vehicles.control")?;
+        let token = self.check_handle_with_subkind(handle, HandleKind::MeshInstance, 0)?;
+        let owner = self.scope.owner.clone();
+        self.scope.state().record_phase2d_command(&owner, crate::phase2d::Phase2dCommand::HoldUse { token, hold });
+        Ok(())
+    }
+
+    fn get_use(&mut self, handle: super::v02::modifier_types::OwnedHandle)
+        -> Result<vehicle_motion::UseState, types::Error>
+    {
+        use crate::phase2d::UseState;
+        self.v04_claim_stage("vehicle-motion", "vehicles.control")?;
+        let token = self.check_handle_with_subkind(handle, HandleKind::MeshInstance, 0)?;
+        let host = self.scope.state().phase2d().ok_or_else(|| invalid_arg("vehicle host unavailable"))?;
+        Ok(match host.use_state(&self.scope.owner, token) {
+            UseState::Idle => vehicle_motion::UseState::Idle,
+            UseState::Pressed => vehicle_motion::UseState::Pressed,
+            UseState::Asked => vehicle_motion::UseState::Asked,
+            UseState::Seated => vehicle_motion::UseState::Seated,
+            UseState::Refused => vehicle_motion::UseState::Refused,
+        })
+    }
+
+    fn seat_player(&mut self, handle: super::v02::modifier_types::OwnedHandle, seat: Option<u8>)
+        -> Result<(), types::Error>
+    {
+        use super::v02::vehicles::Host as _;
+        self.v04_claim_stage("vehicle-motion", "vehicles.control")?;
+        if HandleKind::from(handle.kind) == HandleKind::Vehicle {
+            let seat = seat.ok_or_else(|| invalid_arg("name a seat of this vehicle"))?;
+            return self.mount_actor(handle, u32::from(seat), fnv_sim::FormId::PLAYER_REF.0);
+        }
+        let token = self.check_handle_with_subkind(handle, HandleKind::MeshInstance, 0)?;
+        if seat.is_some_and(|s| s > 1) {
+            return Err(invalid_arg("a ride mesh has seats 0 and 1"));
+        }
+        let owner = self.scope.owner.clone();
+        self.scope.state().record_phase2d_command(&owner, crate::phase2d::Phase2dCommand::SeatPlayer { token, seat });
+        Ok(())
+    }
+
+    fn get_ride_place(&mut self, handle: super::v02::modifier_types::OwnedHandle)
+        -> Result<Option<vehicle_motion::RidePlace>, types::Error>
+    {
+        self.v04_claim_stage("vehicle-motion", "vehicles.control")?;
+        let token = self.check_handle_with_subkind(handle, HandleKind::MeshInstance, 0)?;
+        let host = self.scope.state().phase2d().ok_or_else(|| invalid_arg("vehicle host unavailable"))?;
+        Ok(host.ride_place(&self.scope.owner, token).map(|p| vehicle_motion::RidePlace {
+            pos: to_vec3(p.pos),
+            heading: p.heading,
+            seats: p.seats.into_iter().map(to_vec3).collect(),
+        }))
+    }
+
+    fn set_ride_swing(&mut self, handle: super::v02::modifier_types::OwnedHandle, seconds: f32)
+        -> Result<(), types::Error>
+    {
+        self.v04_claim_stage("vehicle-motion", "vehicles.control")?;
+        let token = self.check_handle_with_subkind(handle, HandleKind::MeshInstance, 0)?;
+        if !(0.0..=3.0).contains(&seconds) {
+            return Err(invalid_arg("a swing takes 0 to 3 seconds"));
+        }
+        let owner = self.scope.owner.clone();
+        self.scope.state().record_phase2d_command(&owner, crate::phase2d::Phase2dCommand::SetRideSwing { token, seconds });
+        Ok(())
+    }
+
     fn get_track_speeds(&mut self, handle: super::v02::modifier_types::OwnedHandle)
         -> Result<vehicle_motion::TrackSpeeds, types::Error>
     {

@@ -12,6 +12,7 @@ mod persistence;
 mod mesh_mounts;
 pub(crate) mod doors;
 mod objects;
+mod ride_use;
 use objects::Adapter;
 use fnv_codemod::phase2d::{ObjectBackend, ObjectSpec, StreamAction};
 mod attachments;
@@ -483,6 +484,10 @@ struct Phase2dState {
     doors: doors::State,
     crash_limits: BTreeMap<HandleToken, (OwnerScope, fnv_codemod::phase2d::CrashTolerance)>,
     ride_feel: BTreeMap<HandleToken, (OwnerScope, fnv_codemod::phase2d::RideFeel)>,
+    /// Ride meshes whose Activate a mod answers, and the seat a mod asked for.
+    uses: BTreeMap<HandleToken, ride_use::HeldUse>,
+    ride_swing: BTreeMap<HandleToken, (OwnerScope, f32)>,
+    seat_player: Option<(HandleToken, Option<u8>)>,
     ride_power: BTreeMap<String, f32>,
     remote_ride_power: BTreeMap<String, f32>,
     ride: Option<fnv_codemod::phase2d::RideStateSnapshot>,
@@ -727,6 +732,15 @@ impl Phase2dState {
             Phase2dCommand::SetRideFeel { token, feel } => {
                 info!("mod ride: feel token={} {feel:?}", token.get());
                 self.ride_feel.insert(token, (owner, feel));
+            }
+            Phase2dCommand::HoldUse { token, hold } => self.hold_use(owner, token, hold),
+            Phase2dCommand::SeatPlayer { token, seat } => self.ask_seat(owner, token, seat),
+            Phase2dCommand::SetRideSwing { token, seconds } => {
+                if seconds > 0.0 {
+                    self.ride_swing.insert(token, (owner, seconds));
+                } else if self.ride_swing.get(&token).is_some_and(|(o, _)| *o == owner) {
+                    self.ride_swing.remove(&token);
+                }
             }
             Phase2dCommand::SetRidePowerLimit { asset, limit } => {
                 if !self.coop_guest_mode && (0.0..=1.0).contains(&limit)
@@ -1076,6 +1090,8 @@ impl Phase2dState {
                     self.guest_copies.remove(&tok);
                     self.crash_limits.remove(&tok);
                     self.ride_feel.remove(&tok);
+                    self.uses.remove(&tok);
+                    self.ride_swing.remove(&tok);
                     self.transient_owners.remove(&tok);
                     self.pending_ref_owners.remove(&tok);
                     self.doors.remove(tok);
@@ -1102,6 +1118,8 @@ impl Phase2dState {
                 self.ride_views.remove(&owner);
                 self.crash_limits.retain(|_, (scope, _)| scope != &owner);
                 self.ride_feel.retain(|_, (scope, _)| scope != &owner);
+                self.uses.retain(|_, held| held.owner != owner);
+                self.ride_swing.retain(|_, (scope, _)| scope != &owner);
                 self.attachments.retire(&owner);
                 self.rig_collision.retire(&owner);
                 self.mesh.retire(&owner);
@@ -2113,6 +2131,9 @@ impl Phase2dBridge {
             st.retire_vehicle(tok);
         }
         st.ride_views.clear();
+        st.uses.clear();
+        st.ride_swing.clear();
+        st.seat_player = None;
         st.native_view = None;
         st.ride = None;
         st.defs.clear();
@@ -2191,6 +2212,14 @@ impl Phase2dHost for Phase2dBridge {
         } else {
             offset
         })
+    }
+
+    fn use_state(&self, owner: &OwnerScope, token: HandleToken) -> fnv_codemod::phase2d::UseState {
+        self.lock().read_use(owner, token)
+    }
+
+    fn ride_place(&self, owner: &OwnerScope, token: HandleToken) -> Option<fnv_codemod::phase2d::RidePlace> {
+        self.lock().uses.get(&token).filter(|u| &u.owner == owner)?.place.clone()
     }
 
     fn remote_seat(&self, owner: &OwnerScope, token: HandleToken, peer: u8) -> Option<u8> {
