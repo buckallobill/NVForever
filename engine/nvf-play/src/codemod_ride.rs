@@ -1468,6 +1468,14 @@ impl RideToggle {
         self.swings.contains_key(&root)
     }
 
+    pub fn step_seconds(&self, root: Entity) -> Option<f32> {
+        self.swings.get(&root).copied()
+    }
+
+    pub fn any_steps(&self) -> bool {
+        !self.swings.is_empty()
+    }
+
     fn step_on(&mut self, root: Entity, stood: Option<(Vec3, f32)>, bike: Vec3) {
         let (Some(&seconds), Some((stand, heading))) = (self.swings.get(&root), stood) else { return };
         if stand.distance(bike) > SWING_REACH {

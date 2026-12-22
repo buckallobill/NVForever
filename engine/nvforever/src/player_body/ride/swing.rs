@@ -30,6 +30,17 @@ fn standing(stand: Vec3, heading: f32) -> Transform {
     Transform { translation: stand, rotation: Quat::from_rotation_z(-heading), ..default() }
 }
 
+/// The far foot `k` of the way over behind the saddle, in the ride's own axes: a cubic whose
+/// middle clears `seat`. `near` is the side stood on, 0 left and 1 right.
+fn over_saddle(from: Vec3, to: Vec3, stand_x: f32, seat: Vec3, near: usize, k: f32) -> Vec3 {
+    let up = (8.0 * (seat.z + CLEARS) - from.z - to.z) / 6.0;
+    let away = if near == 0 { 32.0 } else { -32.0 };
+    let a = Vec3::new(stand_x, seat.y - BEHIND, up);
+    let b = Vec3::new(away, seat.y - BEHIND, up);
+    let j = 1.0 - k;
+    from * j.powi(3) + a * (3.0 * j * j * k) + b * (3.0 * j * k * k) + to * k.powi(3)
+}
+
 /// The riding pose `on` of the way from the ground to the saddle, for hips `hip` units above
 /// the feet when standing.
 pub(crate) fn swing_pose(seated: RidePose, swing: &RideSwing, hip: f32) -> RidePose {
@@ -63,13 +74,7 @@ pub(crate) fn swing_pose(seated: RidePose, swing: &RideSwing, hip: f32) -> RideP
             ground.lerp(goal, k) + Vec3::Z * 8.0 * (std::f32::consts::PI * k).sin()
         } else {
             let (from, to) = (local(ground), local(goal));
-            // A cubic whose middle clears the saddle.
-            let up = (8.0 * (seat.z + CLEARS) - from.z - to.z) / 6.0;
-            let a = Vec3::new(stand.x, seat.y - BEHIND, up);
-            let b = Vec3::new(-near * 32.0, seat.y - BEHIND, up);
-            let k = span(on, FAR_LEG);
-            let j = 1.0 - k;
-            world(from * j.powi(3) + a * (3.0 * j * j * k) + b * (3.0 * j * k * k) + to * k.powi(3))
+            world(over_saddle(from, to, stand.x, seat, usize::from(near > 0.0), span(on, FAR_LEG)))
         });
         if let Some(grip) = seated.grips[i] {
             let hangs = hips + p.bike_frame * Vec3::new(side * 20.0, 8.0, 4.0);
@@ -188,6 +193,63 @@ pub(in crate::player_body) fn pose_swing(
     true
 }
 
+/// A drawn body: its root and joints.
+#[derive(Clone)]
+pub(crate) struct Drawn {
+    pub root: Transform,
+    pub locals: Vec<Transform>,
+}
+
+/// Another player's body `on` of the way from `ground`, on foot, to `seat`, in the saddle:
+/// the same step as [`swing_pose`], between two bodies as they are drawn.
+pub(crate) fn between(a: &mut Animator, ground: &Drawn, seat: &Drawn, on: f32) -> Option<Transform> {
+    if [&ground.locals, &seat.locals].iter().any(|l| l.len() != a.locals.len()) {
+        return None;
+    }
+    let pelvis = a.skel.by_name.get("Bip01 Pelvis").copied()?;
+    let legs = [
+        chain(a, ["Bip01 L Thigh", "Bip01 L Calf", "Bip01 L Foot"])?,
+        chain(a, ["Bip01 R Thigh", "Bip01 R Calf", "Bip01 R Foot"])?,
+    ];
+    let mut read = |body: &Drawn| {
+        a.locals.clone_from_slice(&body.locals);
+        let hips = body.root.transform_point(point(a, pelvis));
+        let feet = legs.map(|leg| {
+            (body.root.transform_point(point(a, leg[2])), body.root.rotation * model_rot(a, leg[2]))
+        });
+        (hips, feet)
+    };
+    let (hips_down, feet_down) = read(ground);
+    let (hips_up, feet_up) = read(seat);
+    a.locals.clone_from_slice(&ground.locals);
+    mix(&mut a.locals, &seat.locals, ease(on));
+    let mut root = Transform {
+        rotation: ground.root.rotation.slerp(seat.root.rotation, span(on, TURN)),
+        ..seat.root
+    };
+    let hips = hips_down.lerp(hips_up, span(on, HIPS_OVER));
+    root.translation = hips - root.rotation * (root.scale * point(a, pelvis));
+    let frame = seat.root.rotation;
+    let local = |p: Vec3| frame.inverse() * (p - hips_up);
+    let near = if local(hips_down).x < 0.0 { 0 } else { 1 };
+    let into = |p: Vec3| root.rotation.inverse() * (p - root.translation) / root.scale;
+    for (i, leg) in legs.into_iter().enumerate() {
+        let ((down, flat), (up, resting)) = (feet_down[i], feet_up[i]);
+        let k = span(on, if i == near { NEAR_FOOT } else { FAR_LEG });
+        let foot = if i == near {
+            down.lerp(up, k) + Vec3::Z * 8.0 * (std::f32::consts::PI * k).sin()
+        } else {
+            hips_up + frame * over_saddle(local(down), local(up), local(hips_down).x, Vec3::ZERO, near, k)
+        };
+        let out = if i == 0 { -0.3 } else { 0.3 };
+        reach(a, leg, into(foot), Vec3::new(out, 1.0, 0.0));
+        let parent = a.skel.parents[leg[2]].map_or(Quat::IDENTITY, |p| model_rot(a, p));
+        a.locals[leg[2]].rotation =
+            (parent.inverse() * root.rotation.inverse() * flat.slerp(resting, k)).normalize();
+    }
+    Some(root)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -276,5 +338,36 @@ mod tests {
                 assert!(hip.distance(seat_hip) < 12.0, "{hip} {seat_hip}");
             }
         }
+    }
+
+    #[test]
+    fn another_players_step_meets_both_drawn_bodies() {
+        let (mut a, seat_root) = posed_test_rider(parked());
+        let seat = Drawn { root: seat_root, locals: a.locals.clone() };
+        fresh(&mut a);
+        let ground = Drawn {
+            root: Transform::from_xyz(56.0, 25.0, 76.0).with_rotation(Quat::from_rotation_z(-1.57)),
+            locals: a.locals.clone(),
+        };
+        let feet = |a: &Animator, root: &Transform| ["Bip01 L Foot", "Bip01 R Foot", "Bip01 Pelvis"]
+            .map(|n| root.transform_point(point(a, a.skel.by_name[n])));
+        let mut last: Option<[Vec3; 3]> = None;
+        for i in 0..=60 {
+            let on = i as f32 / 60.0;
+            let root = between(&mut a, &ground, &seat, on).unwrap();
+            let now = feet(&a, &root);
+            for end in [(0, &ground), (60, &seat)].into_iter().filter(|e| e.0 == i) {
+                a.locals.clone_from_slice(&end.1.locals);
+                for (x, y) in now.iter().zip(feet(&a, &end.1.root)) {
+                    assert!(x.distance(y) < 1.0, "step {i}: {x} {y}");
+                }
+            }
+            if let Some(last) = last {
+                assert!(now.iter().zip(last).all(|(x, y)| x.distance(y) < 11.0), "step {i}");
+            }
+            last = Some(now);
+        }
+        a.locals.pop();
+        assert!(between(&mut a, &ground, &seat, 0.5).is_none());
     }
 }
