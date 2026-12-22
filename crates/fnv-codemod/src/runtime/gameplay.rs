@@ -5,6 +5,7 @@ use super::{
     types::{self, ErrorCode},
     Data, Game,
 };
+use crate::phase2c::{EquipmentChange, Phase2cCommand, SpawnTarget};
 use fnv_game::{
     functions::{
         self,
@@ -454,6 +455,39 @@ impl refs::Host for Data {
     }
 }
 
+impl EquipmentChange {
+    fn execute(self, game: &mut Game<'_>, target: u32) -> GuestResult<()> {
+        actor(game, target)?;
+        let name = if self.equip { "EquipItem" } else { "UnequipItem" };
+        verb(game, name, Some(target), &[form(self.item), number(0), number(u8::from(self.silent))]).map(|_| ())
+    }
+
+    /// Run the same gameplay verb once the engine has created the pending actor.
+    pub fn apply_to_spawn(self, game: &mut Game<'_>, target: u32) -> Result<(), String> {
+        self.execute(game, target).map_err(|e| e.message)
+    }
+}
+
+impl Data {
+    async fn change_equipment(&mut self, ref_id: u32, change: EquipmentChange) -> GuestResult<()> {
+        self.permit("game.write")?;
+        let target = {
+            let mut state = self.scope.state();
+            match state.spawn_target(&self.scope.owner, ref_id) {
+                SpawnTarget::Live(id) => id,
+                SpawnTarget::Pending => {
+                    state.record_phase2c_command(
+                        &self.scope.owner,
+                        Phase2cCommand::ChangeSpawnEquipment { ref_id, change },
+                    );
+                    return Ok(());
+                }
+            }
+        };
+        self.game("game.write", move |game| change.execute(game, target)).await
+    }
+}
+
 impl actors::Host for Data {
     async fn get_av(&mut self, a: u32, name: String) -> HostResult<GuestResult<f64>> {
         Ok(self
@@ -508,7 +542,9 @@ impl actors::Host for Data {
         .map_err(trap)
     }
     async fn equipped(&mut self, a: u32) -> HostResult<Vec<u32>> {
+        let target = self.scope.state().spawn_target(&self.scope.owner, a);
         self.inspect(move |g| {
+            let SpawnTarget::Live(a) = target else { return Ok(Vec::new()) };
             Ok(g.world
                 .inspect_inventory(FormId(a))
                 .ok()
@@ -577,32 +613,10 @@ impl actors::Host for Data {
             .await)
     }
     async fn equip(&mut self, a: u32, item: u32, silent: bool) -> HostResult<GuestResult<()>> {
-        Ok(self
-            .game("game.write", move |g| {
-                actor(g, a)?;
-                verb(
-                    g,
-                    "EquipItem",
-                    Some(a),
-                    &[form(item), number(0), number(u8::from(silent))],
-                )
-                .map(|_| ())
-            })
-            .await)
+        Ok(self.change_equipment(a, EquipmentChange { item, equip: true, silent }).await)
     }
     async fn unequip(&mut self, a: u32, item: u32, silent: bool) -> HostResult<GuestResult<()>> {
-        Ok(self
-            .game("game.write", move |g| {
-                actor(g, a)?;
-                verb(
-                    g,
-                    "UnequipItem",
-                    Some(a),
-                    &[form(item), number(0), number(u8::from(silent))],
-                )
-                .map(|_| ())
-            })
-            .await)
+        Ok(self.change_equipment(a, EquipmentChange { item, equip: false, silent }).await)
     }
     async fn kill(&mut self, a: u32, killer: Option<u32>) -> HostResult<GuestResult<()>> {
         Ok(self

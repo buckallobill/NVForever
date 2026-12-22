@@ -2459,6 +2459,42 @@ fn an_npc_starts_with_its_outfit_and_weapon_equipped() {
 }
 
 #[test]
+fn runtime_starting_gear_overrides_conflicts_without_changing_the_source() {
+    let f = fixture();
+    let mut w = World::new(&f.forms, &f.refs, SimConfig::default());
+    let mut guard = f.forms.bases[&id(GUARD)].clone();
+    let base = id(0xff10_0000);
+    guard.id = base;
+    guard.edid = None;
+    let items = vec![
+        (Entry::new(id(HAT), 1), true),
+        (Entry::new(id(THROWN_SPEAR), 1), true),
+        (Entry::new(id(HELMET), 1), false),
+        (Entry::new(id(STIMPAK), 1), true),
+    ];
+    f.forms.upsert_runtime_base_with_items(guard.clone(), items);
+    let actor = w.place(base, None, [0.0; 3], [0.0; 3], 1).unwrap();
+    let inv = w.inspect_inventory(actor).unwrap();
+    assert_eq!(inv.count(id(HAT)), 2);
+    assert_eq!(inv.count(id(STIMPAK)), 1);
+    for item in [HAT, THROWN_SPEAR, SUIT] {
+        assert!(inv.is_equipped(id(item)));
+    }
+    for item in [HELMET, LONG_GUN, STIMPAK] {
+        assert!(!inv.is_equipped(id(item)));
+    }
+    f.forms.remove_runtime_base(base);
+    f.forms.upsert_runtime_base(guard);
+    for source in [base, id(GUARD)] {
+        let other = w.place(source, None, [0.0; 3], [0.0; 3], 1).unwrap();
+        let inv = w.inspect_inventory(other).unwrap();
+        assert_eq!(inv.count(id(HAT)), 1);
+        assert!(inv.is_equipped(id(HELMET)));
+        assert!(inv.is_equipped(id(LONG_GUN)));
+    }
+}
+
+#[test]
 fn an_npcs_equipment_is_what_it_has_equipped_once_outfitted() {
     // World::equipment, what the engine draws: the equipped items once outfitted (EquipItem
     // and UnequipItem change it), before that the items the outfitting will equip.

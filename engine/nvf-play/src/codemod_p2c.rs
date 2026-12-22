@@ -10,8 +10,8 @@ use fnv_codemod::modifiers::{BlendMode, LayerName, OwnerScope};
 use fnv_codemod::owned_handles::HandleToken;
 use fnv_codemod::phase2c::{
     ActivatorTarget, AiOrderSpec, DialogueCheck, DialogueChoice, DialogueResponse, DialogueTarget,
-    EncounterSpawnerSpec, FormLayerPatch, Phase2cAction, Phase2cCommand, Phase2cHost,
-    RuntimeFormKind, RuntimeFormSpec, SpawnRefSpec, CODEMOD_RUNTIME_FORM_BASE,
+    EncounterSpawnerSpec, EquipmentChange, FormLayerPatch, Phase2cAction, Phase2cCommand, Phase2cHost,
+    RuntimeFormKind, RuntimeFormSpec, SpawnRefSpec, SpawnTarget, CODEMOD_RUNTIME_FORM_BASE,
     CODEMOD_RUNTIME_FORM_END,
 };
 use fnv_codemod::ScopeEvent;
@@ -150,6 +150,7 @@ struct SpawnedRefRecord {
     ref_id: u32,
     world_ref_id: Option<u32>,
     spec: SpawnRefSpec,
+    pending_equipment: Vec<EquipmentChange>,
 }
 
 #[derive(Clone, Debug)]
@@ -960,6 +961,14 @@ impl Phase2cBridge {
 }
 
 impl Phase2cHost for Phase2cBridge {
+    fn spawn_target(&self, raw: u32) -> SpawnTarget {
+        let st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        match st.spawned_refs.get(&raw) {
+            Some(rec) => rec.world_ref_id.map_or(SpawnTarget::Pending, SpawnTarget::Live),
+            None => SpawnTarget::Live(raw),
+        }
+    }
+
     fn reference_handle(&self, owner: &OwnerScope, raw: u32) -> Option<HandleToken> {
         let alias = self.resolve_bridge_ref(raw);
         self.state.lock().ok()?.spawned_refs.get(&alias)
@@ -1129,8 +1138,14 @@ impl Phase2cHost for Phase2cBridge {
                                 ref_id: *ref_id,
                                 world_ref_id: None,
                                 spec: *spec,
+                                pending_equipment: Vec::new(),
                             },
                         );
+                    }
+                    Phase2cCommand::ChangeSpawnEquipment { ref_id, change } => {
+                        if let Some(rec) = st.spawned_refs.get_mut(ref_id).filter(|r| r.world_ref_id.is_none()) {
+                            rec.pending_equipment.push(*change);
+                        }
                     }
                     Phase2cCommand::InjectLeveledItem {
                         owner,
@@ -1677,7 +1692,13 @@ pub(crate) fn sync_phase2c_world(
         let sig = base.sig;
         let edid = base.edid.clone();
         let full_name = base.name.clone();
-        sim.forms.upsert_runtime_base(base);
+        let items = match &spec_opt {
+            Some(RuntimeFormSpec::Npc(npc)) => npc.inventory.iter()
+                .map(|i| (Entry::new(FormId(i.item), i.count as i32), i.equip))
+                .collect(),
+            _ => Vec::new(),
+        };
+        sim.forms.upsert_runtime_base_with_items(base, items);
 
         // Mirror metadata (and ActorDef for NPCs) into `GameData`.
         if let Some(ref rt) = script.rt {
@@ -1779,6 +1800,7 @@ pub(crate) fn sync_phase2c_world(
                         continue;
                     };
                     rec.world_ref_id = Some(actual.0);
+                    let equipment = std::mem::take(&mut rec.pending_equipment);
                     st.bridge_to_world.insert(ref_id, actual.0);
                     st.world_to_bridge.insert(actual.0, ref_id);
                     if let Some(vis) = st.runtime_visuals.remove(&ref_id) {
@@ -1798,6 +1820,13 @@ pub(crate) fn sync_phase2c_world(
                     merge_actor_layers(&mut st.confidence_layers, ref_id, actual.0);
                     if st.dirty_confidence.remove(&ref_id) {
                         st.dirty_confidence.insert(actual.0);
+                    }
+                    // Gameplay verbs can dispatch events. Release the bridge lock first.
+                    drop(st);
+                    for change in equipment {
+                        if let Err(error) = change.apply_to_spawn(&mut rt.game, actual.0) {
+                            warn!("code mod equipment for {actual}: {error}");
+                        }
                     }
                 } else {
                     let mut st = bridge.state.lock().unwrap_or_else(PoisonError::into_inner);
@@ -2125,12 +2154,9 @@ fn build_base_form(forms: &fnv_sim::FormStore, id: FormId, spec: &RuntimeFormSpe
         RuntimeFormSpec::Misc(m) => {
             BaseData::Item(Item::minimal(ItemKind::Misc, m.value.map(|v| v as i32), Some(m.weight.unwrap_or(1.0))))
         }
-        RuntimeFormSpec::Npc(n) => BaseData::Actor(fnv_sim::forms::ActorBase {
-            entries: n
-                .inventory
-                .iter()
-                .map(|i| Entry::new(FormId(i.item), i.count as i32))
-                .collect(),
+        RuntimeFormSpec::Npc(_) => BaseData::Actor(fnv_sim::forms::ActorBase {
+            // The overlay adds the declared items to both fresh and cloned actors.
+            entries: Vec::new(),
             attributes: None,
         }),
         RuntimeFormSpec::WorldObject(wo) => match wo.kind {
@@ -2897,8 +2923,14 @@ mod tests {
             d.extend(0i32.to_le_bytes());
             sub(b"AIDT", d)
         };
+        let carried = |item: u32| sub(b"CNTO", [item.to_le_bytes(), 1i32.to_le_bytes()].concat());
+        let armor = |id, mask: u32| record(b"ARMO", 0, id, &[
+            sub(b"BMDT", [mask.to_le_bytes(), [0; 4]].concat()),
+            sub(b"DATA", vec![0; 12]),
+        ]);
         let npcs = [
             record(b"NPC_", 0, 0x7, &[sub(b"EDID", z("Player")), aidt(0, 2)]),
+            record(b"NPC_", 0, 0x202, &[sub(b"EDID", z("OutfitSource")), carried(0x500), carried(0x501)]),
             record(
                 b"NPC_",
                 0,
@@ -2941,6 +2973,8 @@ mod tests {
             &cell_group(SYNC_CELL.to_le_bytes(), 9, &refs),
         );
         let groups = vec![
+            top(b"ARMO", &[armor(0x500, 4), armor(0x501, 1), armor(0x502, 4)].concat()),
+            top(b"WEAP", &record(b"WEAP", 0, 0x503, &[sub(b"EDID", z("TestSidearm"))])),
             top(b"NPC_", &npcs),
             top(
                 b"CELL",
@@ -2987,6 +3021,106 @@ mod tests {
         let plugins = crate::save::plugin_list(&world.resource::<crate::PlayWorld>().0);
         let (_header, body, _) = crate::save::read_for_load(&path, &plugins).unwrap();
         body
+    }
+
+    #[test]
+    fn runtime_npc_starting_gear_survives_inventory_templates_and_resets() {
+        use bevy::ecs::system::RunSystemOnce;
+        use fnv_codemod::phase2c::{NpcDef, NpcItem};
+
+        let dir = tempfile::tempdir().unwrap();
+        let bridge = Phase2cBridge::default();
+        let mut world = build_actor_play_world(dir.path(), &bridge);
+        let form_id = bridge.allocate_runtime_form("sample", "guard", RuntimeFormKind::Npc).unwrap();
+        bridge.apply_actions(&[Phase2cAction::Command(Phase2cCommand::DefineRuntimeForm {
+            owner: test_owner("sample", 1), token: HandleToken::new(42).unwrap(), form_id,
+            spec: RuntimeFormSpec::Npc(NpcDef {
+                key: "guard".into(), name: "Guard".into(), clone_from: Some(0x202),
+                face_from: Some(SYNC_NPC_BASE), race: None, female: false,
+                level: 1, health: None, factions: vec![],
+                inventory: vec![
+                    NpcItem { item: 0x502, count: 2, equip: true },
+                    NpcItem { item: 0x503, count: 1, equip: true },
+                ],
+            }),
+        })]);
+        world.run_system_once(sync_phase2c_world).unwrap();
+        let mut sim = world.resource_mut::<crate::sim::SimState>();
+        let actor = sim.world.place(FormId(form_id), None, [0.0; 3], [0.0; 3], 1).unwrap();
+        let check = |sim: &crate::sim::SimState| {
+            let inv = sim.world.inspect_inventory(actor).unwrap();
+            assert_eq!(inv.count(FormId(0x500)), 1);
+            assert_eq!(inv.count(FormId(0x502)), 2);
+            assert_eq!(sim.world.equipment(actor).unwrap(), [FormId(0x501), FormId(0x502), FormId(0x503)]);
+        };
+        check(&sim);
+        sim.world.give_items_of(actor, FormId(0x202)).unwrap();
+        check(&sim);
+        sim.world.unequip(actor, FormId(0x502)).unwrap();
+        assert!(!sim.world.equipment(actor).unwrap().contains(&FormId(0x502)));
+        sim.world.reset_inventory(actor).unwrap();
+        check(&sim);
+    }
+
+    #[test]
+    fn luau_equipment_follows_spawn_alias_before_and_after_world_sync() {
+        use bevy::ecs::system::RunSystemOnce;
+        let dir = tempfile::tempdir().unwrap();
+        let bridge = Phase2cBridge::default();
+        let mut world = build_actor_play_world(dir.path(), &bridge);
+        let mut host = fnv_codemod::Host::new(None, 777, std::time::Duration::ZERO).unwrap();
+        host.set_phase2c_host(Arc::new(bridge.clone())).unwrap();
+        let mut load = |world: &mut World, id: &str, source: &str| {
+            let path = dir.path().join(id);
+            std::fs::create_dir_all(&path).unwrap();
+            std::fs::write(path.join("main.luau"), source).unwrap();
+            std::fs::write(path.join("codemod.toml"), format!(r#"id = "{id}"
+name = "Equipment test"
+version = "1.0.0"
+api = "0.2"
+runtime = "luau"
+scripts = ["main.luau"]
+authors = ["Test"]
+license = "MIT"
+description = "Exercise equipment on a spawned NPC."
+permissions = ["content.define", "game.write", "game.read"]
+function-prefix = "{id}_"
+"#)).unwrap();
+            let package = fnv_codemod::Package::open(&path).unwrap();
+            world.resource_scope(|world, mut sim: Mut<crate::sim::SimState>| {
+                let mut script = world.resource_mut::<crate::script::ScriptState>();
+                crate::script::with_world(script.rt.as_mut().unwrap(), &mut sim, |rt| {
+                    host.load_package_in_game(&package, dir.path(), None, &mut rt.game).unwrap();
+                });
+            });
+        };
+        load(&mut world, "outfitter", r#"
+local npc = assert(content.define_npc({
+    key = "guard", name = "Guard", clone_from = 0x202, face_from = 0x200,
+    inventory = { { item = 0x502, count = 1 } },
+}))
+local ref = assert(content.spawn_world_ref({
+    base = npc.form_id, position = { x = 0, y = 0, z = 0 },
+    rotation = { x = 0, y = 0, z = 0 }, scale = 1,
+})).ref_id
+actors.unequip(ref, 0x501, true)
+actors.equip(ref, 0x502, true)
+"#);
+        let alias = *bridge.state.lock().unwrap().spawned_refs.keys().next().unwrap();
+        assert_eq!(bridge.spawn_target(alias), SpawnTarget::Pending);
+        world.run_system_once(sync_phase2c_world).unwrap();
+        let live = FormId(bridge.resolve_world_ref(alias));
+        assert_ne!(live.0, alias);
+        assert_eq!(world.resource::<crate::sim::SimState>().world.equipment(live).unwrap(), [FormId(0x502)]);
+        load(&mut world, "redress", &format!(r#"
+local ref = {alias}
+assert(actors.equipped(ref)[1] == 0x502)
+actors.unequip(ref, 0x502, true)
+assert(#actors.equipped(ref) == 0)
+actors.equip(ref, 0x500, true)
+"#));
+        world.run_system_once(sync_phase2c_world).unwrap();
+        assert_eq!(world.resource::<crate::sim::SimState>().world.equipment(live).unwrap(), [FormId(0x500)]);
     }
 
     #[test]
