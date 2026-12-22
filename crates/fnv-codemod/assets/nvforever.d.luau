@@ -540,6 +540,20 @@ declare anim: {
     attach_prop_to_bone: (r: FormId, bone_name: string, mesh_asset: string, local_transform: Transform) -> (OwnedHandle?, HostError?),
 }
 
+-- API 0.4, permission anim.movement: the game's own walk for the local player, under a
+-- movement claim on 0x14. A straight line (no pathfinding); lets go on the player's keys,
+-- a menu, a seat or a stun, and reads "blocked" when it gets no nearer. get_walk_state
+-- reads "idle" until the tick after walk_to. After "blocked" or "let-go", ask again only
+-- on a new action of the player's. heading is in radians clockwise from north.
+declare class MovementClaim end
+declare movement: {
+    claim_movement: (actor: FormId, mode: ("engine-velocity" | "mod-displacement")?) -> (MovementClaim?, HostError?),
+    release_movement: (claim: MovementClaim) -> (boolean?, HostError?),
+    walk_to: (claim: MovementClaim, x: number, y: number, heading: number?) -> (boolean?, HostError?),
+    get_walk_state: (claim: MovementClaim) -> ("idle" | "walking" | "arrived" | "blocked" | "let-go" | nil, HostError?),
+    stop_walk: (claim: MovementClaim) -> (boolean?, HostError?),
+}
+
 declare spatial: {
     actors_in_radius: (pos: Vec3, radius: number, max_count: number?) -> ({ FormId }?, HostError?),
     refs_in_radius: (pos: Vec3, radius: number, form_types: { string }?, max_count: number?) -> ({ FormId }?, HostError?),

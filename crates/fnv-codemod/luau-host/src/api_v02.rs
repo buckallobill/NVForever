@@ -32,6 +32,8 @@ impl UserData for Handle {}
 mod seat_api;
 #[path = "rig_collision.rs"]
 mod rig_collision;
+#[path = "movement.rs"]
+mod movement_api;
 
 fn code(code: ErrorCode) -> &'static str {
     match code {
@@ -529,6 +531,9 @@ pub fn install(lua: &Lua) -> Result<()> {
     seat_api::install(lua)?;
     rig_collision::install(lua)?;
     install_vehicles(lua)?;
+    if crate::api_version_tuple() >= (0, 4, 0) {
+        movement_api::install(lua)?;
+    }
     Ok(())
 }
 

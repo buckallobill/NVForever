@@ -18,6 +18,7 @@ use tempfile::tempdir;
 struct RecordingPhase4aHost {
     actions: Mutex<Vec<Phase4aAction>>,
     cache: Mutex<std::collections::HashMap<(String, String), Vec<u8>>>,
+    walk: Mutex<crate::phase4a::WalkState>,
 }
 
 impl RecordingPhase4aHost {
@@ -44,6 +45,10 @@ impl RecordingPhase4aHost {
 }
 
 impl Phase4aHost for RecordingPhase4aHost {
+    fn walk_state(&self, _owner: &OwnerScope, _token: crate::owned_handles::HandleToken) -> crate::phase4a::WalkState {
+        *self.walk.lock().unwrap()
+    }
+
     fn apply_actions(&self, actions: &[Phase4aAction]) {
         self.actions.lock().unwrap().extend_from_slice(actions);
     }
@@ -671,4 +676,137 @@ fn motion_workers_split_a_call_and_match_one_instance() {
         "motion results in actor order, as one instance gives them"
     );
     assert_eq!(one.2, split.2, "poses in actor order");
+}
+
+/// A Luau mod whose `on_init` is `body`, with `anim.movement` in `perms` or not.
+fn load_luau(dir: &std::path::Path, api: &str, perms: &str, body: &str) -> (Host, Arc<RecordingPhase4aHost>) {
+    let root = dir.join("walker");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(
+        root.join("codemod.toml"),
+        format!(
+            r#"id = "walker"
+name = "Walker"
+version = "1.0.0"
+api = "{api}"
+runtime = "luau"
+scripts = ["main.luau"]
+authors = ["Test"]
+license = "MIT"
+description = "Walk binding"
+permissions = [{perms}]
+script-permissions = [{perms}]
+function-prefix = "Walker_"
+"#
+        ),
+    )
+    .unwrap();
+    std::fs::write(root.join("main.luau"), format!("function on_init()\n{body}\nend\n")).unwrap();
+    let pkg = Package::open(&root).unwrap();
+    let (host, rec, _fixture) = load(dir, &pkg);
+    (host, rec)
+}
+
+#[test]
+fn luau_walk_to_sends_the_claim_walk_stop_and_release() {
+    let tmp = tempdir().unwrap();
+    let (_host, rec) = load_luau(
+        tmp.path(),
+        "0.4",
+        r#""anim.movement""#,
+        r#"
+    local c = assert(movement.claim_movement(0x14))
+    assert(movement.walk_to(c, 10, 20, 1.5))
+    assert(movement.walk_to(c, 11, 21))
+    assert(movement.get_walk_state(c) == "idle")
+    local ok, err = movement.walk_to(c, 0 / 0, 0)
+    assert(ok == nil and err.code == "invalid-arg")
+    assert(not pcall(movement.walk_to, {}, 0, 0))
+    assert(not pcall(movement.claim_movement, 0x14, "sideways"))
+    assert(movement.stop_walk(c))
+    assert(movement.release_movement(c))
+"#,
+    );
+    let commands = rec.commands();
+    assert_eq!(commands.len(), 5, "{commands:?}");
+    assert!(matches!(
+        commands[0],
+        Phase4aCommand::ClaimMovement {
+            actor: 0x14,
+            mode: crate::phase4a::RootMotionMode::EngineVelocity,
+            ..
+        }
+    ));
+    assert!(matches!(commands[1], Phase4aCommand::WalkTo { x, y, heading: Some(h), .. } if x == 10.0 && y == 20.0 && h == 1.5));
+    assert!(matches!(commands[2], Phase4aCommand::WalkTo { heading: None, .. }));
+    assert!(matches!(commands[3], Phase4aCommand::StopWalk { .. }));
+    assert!(matches!(commands[4], Phase4aCommand::ReleaseMovement { .. }));
+}
+
+#[test]
+fn luau_walk_state_is_read_by_its_wit_name() {
+    use crate::phase4a::WalkState;
+    for (state, name) in [
+        (WalkState::Walking, "walking"),
+        (WalkState::Arrived, "arrived"),
+        (WalkState::Blocked, "blocked"),
+        (WalkState::LetGo, "let-go"),
+    ] {
+        let tmp = tempdir().unwrap();
+        let fixture = WorldFixture::new();
+        let mut game = fixture.game();
+        let rec = Arc::new(RecordingPhase4aHost::default());
+        *rec.walk.lock().unwrap() = state;
+        let root = tmp.path().join("walker");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            root.join("codemod.toml"),
+            r#"id = "walker"
+name = "Walker"
+version = "1.0.0"
+api = "0.4"
+runtime = "luau"
+scripts = ["main.luau"]
+authors = ["Test"]
+license = "MIT"
+description = "Walk binding"
+permissions = ["anim.movement"]
+script-permissions = ["anim.movement"]
+function-prefix = "Walker_"
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("main.luau"),
+            format!(
+                "function on_init()\n    local c = assert(movement.claim_movement(0x14))\n    assert(movement.get_walk_state(c) == \"{name}\")\n    assert(movement.stop_walk(c))\nend\n"
+            ),
+        )
+        .unwrap();
+        let pkg = Package::open(&root).unwrap();
+        let mut host = Host::new(None, 7, Duration::ZERO).unwrap();
+        host.set_phase4a_host(Arc::clone(&rec) as Arc<dyn Phase4aHost>).unwrap();
+        host.load_package_in_game(&pkg, tmp.path(), None, &mut game).unwrap();
+        // The script reached its last line only if the name matched.
+        assert!(rec.commands().iter().any(|c| matches!(c, Phase4aCommand::StopWalk { .. })), "{name}");
+    }
+}
+
+#[test]
+fn luau_walk_needs_its_permission_and_api_0_4() {
+    let tmp = tempdir().unwrap();
+    let (_host, rec) = load_luau(
+        tmp.path(),
+        "0.4",
+        r#""game.read""#,
+        r#"
+    local c, err = movement.claim_movement(0x14)
+    assert(c == nil and err.code == "denied")
+"#,
+    );
+    assert!(rec.commands().is_empty());
+
+    let tmp = tempdir().unwrap();
+    let (_host, rec) = load_luau(tmp.path(), "0.3", r#""game.read""#, "    assert(movement == nil)");
+    assert!(rec.commands().is_empty());
 }

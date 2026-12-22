@@ -262,6 +262,8 @@ interface movement-control {
   the player's own, so it passes the same gates; only the local player, so co-op peers see it
   through the usual player sync. Unused, it changes nothing. Checked by the `walk_to_*` unit
   tests. [design: 2026-12-22]
+  Luau scripts reach it as `movement.claim_movement`, `walk_to`, `get_walk_state`,
+  `stop_walk` and `release_movement`, under the same permission.
 - The engine still runs the capsule: collision, step-up, slopes, gravity, water. The
   difference between wanted and actual displacement comes back in `actor-post` so the
   mod can correct its trajectory and pose (warping, §5 of the mod doc). [design]
