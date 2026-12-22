@@ -179,6 +179,124 @@ fn incompatible_rules_and_cores_never_allocate_a_slot() {
     }
 }
 
+/// Read the bytes before a new receiver could hide a bad send from the test.
+fn next_state(session: &mut Session) -> PlayerState {
+    let mut buf = [0; 1500];
+    while let Some((n, _)) = session.transport.recv_from(&mut buf).unwrap() {
+        if let Some(Msg::State { state, .. }) = decode(&buf[..n]) {
+            return state;
+        }
+    }
+    panic!("expected a state packet");
+}
+
+#[test]
+fn mixed_weapon_check_builds_join_and_omit_joining() {
+    for (host_has_it, guest_has_it) in [(false, true), (true, false), (true, true)] {
+        let hub = Hub::new();
+        let mut host = Session::host_on(Box::new(hub.endpoint(addr(1))), Box::new(secret()));
+        let mut guest = guest(&hub, 2);
+        if !host_has_it {
+            host.offer.without(WEAPON_CHECK_FEATURE);
+        } else if !guest_has_it {
+            guest.offer.without(WEAPON_CHECK_FEATURE);
+        } else {
+            guest.offer.bump_revision(WEAPON_CHECK_FEATURE);
+        }
+        let now = Instant::now();
+        guest.tick(now);
+        host.tick(now);
+        let joining = PlayerState { more: more_flag::JOINING | more_flag::IN_MENU, ..state(1.0) };
+        guest.set_state(joining);
+        guest.tick(now);
+        assert_eq!(guest.id(), Some(1));
+        assert!(!guest.supports_peer(0, WEAPON_CHECK_FEATURE));
+        assert!(!host.supports_peer(1, WEAPON_CHECK_FEATURE));
+        assert_eq!(next_state(&mut host).more, more_flag::IN_MENU);
+        // A peer that sets the bit anyway cannot influence the host's door checks.
+        host.handle(&encode(&Msg::State { id: 1, seq: 10, state: joining }), addr(2), now);
+        assert!(host.take_events().iter().any(|e| matches!(e, Event::State { id: 1, state } if state.more == more_flag::IN_MENU)));
+        guest.handle(&encode(&Msg::State { id: 0, seq: 10, state: joining }), addr(1), now);
+        assert!(guest.take_events().iter().any(|e| matches!(e, Event::State { id: 0, state } if state.more == more_flag::IN_MENU)));
+    }
+}
+
+#[test]
+fn a_mixed_link_keeps_the_bunker_trip_but_neither_half_of_a_strip() {
+    use crate::repl::{pack_effects, unpack_effects, Effect};
+    for host_has_checks in [true, false] {
+        let hub = Hub::new();
+        let mut host = Session::host_on(Box::new(hub.endpoint(addr(1))), Box::new(secret()));
+        let mut guest = guest(&hub, 2);
+        if host_has_checks {
+            guest.offer.without(WEAPON_CHECK_FEATURE);
+        } else {
+            host.offer.without(WEAPON_CHECK_FEATURE);
+        }
+        let mut now = Instant::now();
+        guest.tick(now);
+        host.tick(now);
+        guest.tick(now);
+        let trip = Effect::Summon { interior: 4, world: 0, pos: [1.0; 3], yaw: 0.0 };
+        let strip = |back| Effect::Checkpoint { container: 5, code: -1, except: 0, back };
+        let item = pack_effects(&[strip(false), trip.clone(), strip(true)], crate::rel::ITEM_MAX).remove(0);
+        if host_has_checks {
+            assert!(host.send_reliable(Some(1), item));
+        } else {
+            // An old sender cannot be relied on to filter its own stream.
+            assert!(host.peers[0].rel.push(item));
+        }
+        let seen = settle(&mut [&mut host, &mut guest], &mut now, Duration::from_millis(10));
+        let heard: Vec<_> = seen[1].iter().filter_map(|e| match e {
+            Event::Reliable { item, .. } => unpack_effects(item),
+            _ => None,
+        }).flatten().collect();
+        assert_eq!(heard, [trip]);
+    }
+}
+
+#[test]
+fn only_the_agreeing_guest_gets_weapon_checks_and_only_the_host_sees_joining() {
+    use crate::repl::{pack_effects, Effect};
+    let hub = Hub::new();
+    let mut host = Session::host_on(Box::new(hub.endpoint(addr(1))), Box::new(secret()));
+    let mut new = guest(&hub, 2);
+    let mut old = guest(&hub, 3);
+    old.offer.without(WEAPON_CHECK_FEATURE);
+    let mut now = Instant::now();
+    new.tick(now);
+    old.tick(now);
+    host.tick(now);
+    new.set_state(PlayerState { more: more_flag::JOINING, ..state(1.0) });
+    new.tick(now);
+    old.tick(now);
+    host.tick(now);
+    assert!(host.take_events().iter().any(|e| matches!(e, Event::State { id: 1, state } if state.more == more_flag::JOINING)));
+    assert_eq!(next_state(&mut old).more, 0);
+
+    let checks = [
+        Effect::DoorCheck { container: 3, cell: 4 },
+        Effect::Checkpoint { container: 3, code: 40, except: 0, back: false },
+        Effect::Checkpoint { container: 3, code: -1, except: 0, back: true },
+    ];
+    let item = pack_effects(&checks, crate::rel::ITEM_MAX).remove(0);
+    assert!(host.send_reliable(None, item.clone()));
+    assert_eq!(host.peers[0].rel.pending(), 1);
+    assert_eq!(host.peers[1].rel.pending(), 0);
+    // Bypass the sender. An unsolicited check must not swallow the music beside it.
+    let music = Effect::Music { music: 7 };
+    let mut mixed = checks.to_vec();
+    mixed.push(music.clone());
+    assert!(host.peers[1].rel.push(pack_effects(&mixed, crate::rel::ITEM_MAX).remove(0)));
+    let seen = settle(&mut [&mut host, &mut new, &mut old], &mut now, Duration::from_millis(10));
+    assert!(seen[1].contains(&Event::Reliable { id: 0, item }));
+    let heard: Vec<_> = seen[2].iter().filter_map(|e| match e {
+        Event::Reliable { item, .. } => crate::repl::unpack_effects(item),
+        _ => None,
+    }).flatten().collect();
+    assert_eq!(heard, [music]);
+}
+
 #[test]
 fn friendly_fire_effects_negotiates_required_and_rejects_unpatched_or_legacy_peers() {
     const FRIENDLY_FIRE_EFFECTS: u32 = 8119;
