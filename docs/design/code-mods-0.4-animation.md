@@ -264,6 +264,8 @@ interface movement-control {
   tests. [design: 2026-12-22]
   Luau scripts reach it as `movement.claim_movement`, `walk_to`, `get_walk_state`,
   `stop_walk` and `release_movement`, under the same permission.
+  A script mod may ask for `anim.movement` without being a compiled component; the
+  other motion-tier permissions and the motion tier itself stay compiled-only.
 - The engine still runs the capsule: collision, step-up, slopes, gravity, water. The
   difference between wanted and actual displacement comes back in `actor-post` so the
   mod can correct its trajectory and pose (warping, §5 of the mod doc). [design]

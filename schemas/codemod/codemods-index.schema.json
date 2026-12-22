@@ -336,8 +336,8 @@
             "properties": {
               "runtime": { "enum": ["luau", "script-host"] },
               "api": { "enum": ["0.1", "0.2", "0.3", "0.3.1", "0.4"] },
-              "permissions": { "items": { "not": { "enum": ["anim.pose", "anim.movement", "physics.rig", "debug.draw", "anim.assets"] } } },
-              "script-permissions": { "items": { "not": { "enum": ["anim.pose", "anim.movement", "physics.rig", "debug.draw", "anim.assets"] } } }
+              "permissions": { "items": { "not": { "enum": ["anim.pose", "physics.rig", "debug.draw", "anim.assets"] } } },
+              "script-permissions": { "items": { "not": { "enum": ["anim.pose", "physics.rig", "debug.draw", "anim.assets"] } } }
             }
           }
         },

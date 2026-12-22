@@ -322,14 +322,16 @@ impl Manifest {
                 // The 0.4 motion tier requires a compiled Wasm component
                 // (code-mods-0.4-animation.md §5); all non-motion 0.4 pillars
                 // (radio, VATS/cinematics, destructibles, procedural, world)
-                // are available to Luau script mods.
+                // are available to Luau script mods. So is `anim.movement`: its
+                // claims and walk-to are plain commands, not per-frame motion work.
                 for permission in manifest
                     .permissions
                     .iter()
                     .chain(&manifest.script_permissions)
                 {
                     ensure!(
-                        !crate::capabilities::is_motion_tier_token(permission),
+                        permission == "anim.movement"
+                            || !crate::capabilities::is_motion_tier_token(permission),
                         "motion-tier permission {permission:?} requires runtime = \"wasm\" (compiled component)"
                     );
                 }

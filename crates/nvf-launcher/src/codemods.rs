@@ -445,7 +445,7 @@ impl Release {
         }
         if matches!(self.info.runtime.as_deref(), Some("luau" | "script-host"))
             && self.info.permissions.union(&self.info.script_permissions).any(|p| {
-                matches!(p.as_str(), "anim.pose" | "anim.movement" | "physics.rig" | "debug.draw" | "anim.assets")
+                matches!(p.as_str(), "anim.pose" | "physics.rig" | "debug.draw" | "anim.assets")
             })
         {
             return Some("Motion-tier permissions require a compiled Wasm component.".into());

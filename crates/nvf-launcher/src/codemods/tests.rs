@@ -340,6 +340,12 @@ fn script_entries_parse_and_bad_kinds_reject_the_source() {
                 script["permissions"] = json!(["config", "anim.pose"]);
                 motion["mods"].as_array_mut().unwrap().push(script);
                 assert!(!parse(&motion).unwrap().mods[1].current.compatible());
+                // anim.movement is plain commands: a script mod may ask for it.
+                let mut walk = index.clone();
+                let mut script = entry.clone();
+                script["permissions"] = json!(["config", "anim.movement"]);
+                walk["mods"].as_array_mut().unwrap().push(script);
+                assert!(parse(&walk).unwrap().mods[1].current.compatible(), "{runtime}");
             }
             index["mods"][0]["api"] = json!("0.4");
             index["mods"].as_array_mut().unwrap().push(entry);
