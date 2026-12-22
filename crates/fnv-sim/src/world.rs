@@ -3078,7 +3078,35 @@ impl<'a> World<'a> {
         if !id.is_dynamic() || self.refs.contains_key(&id) || self.placed.get(id).is_some() {
             return Err(SimError::Taken(id));
         }
-        self.put_new(id, base, cell, pos, rot, 1)
+        let made = self.put_new(id, base, cell, pos, rot, 1)?;
+        // A guest's pre-join save may have retired this number. Only a successful
+        // placement supersedes that tombstone. A save cannot contain both (#9436).
+        self.deleted_created.remove(&id);
+        Ok(made)
+    }
+
+    /// Keep only the tombstone of a created reference that is deleted, as a save does
+    /// ([`Snapshot::deleted_created`]), so [`World::place_as`] can use its number in the
+    /// session that deleted it too [design]. Whether it was one.
+    pub fn retire_deleted(&mut self, id: FormId) -> bool {
+        if !id.is_dynamic() || self.transient_refs.contains(&id) {
+            return false;
+        }
+        let Some(base) = self.refs.get(&id).filter(|s| s.deleted).map(|s| s.base) else { return false };
+        if let Some(t) = self.touched.as_mut() {
+            t.insert(id);
+        }
+        self.refs.remove(&id);
+        self.touched_refs.insert(id);
+        self.sorted_refs.remove(&id);
+        self.cell_index.get_mut().unwrap_or_else(|e| e.into_inner()).mark_dirty(id);
+        self.non_actor_created.remove(&id);
+        self.note_presence(Some(id));
+        self.ref_levels.remove(&id);
+        self.temporary_scene_ref_models.remove(&id);
+        self.note_dynamic_touch(id, None);
+        self.deleted_created.insert(id, base);
+        true
     }
 
     /// Move the dynamic counter to at least `next`: references created from now on are
