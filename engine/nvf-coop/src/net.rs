@@ -878,9 +878,10 @@ pub enum Event {
     /// a new stream from the host on a guest, id 0): what was sent on it before may be
     /// lost, so the layer above sends its whole state again.
     RelReset { id: u8 },
-    /// Guest `id`'s game started again (the host's: a Hello with a new token at the guest's
-    /// address, within the grace): its counters start over. A known token coming back
-    /// (the host was silent a while) is not this: nothing of its was lost.
+    /// The host recognized a guest's new run, or an observer accepted a restarted
+    /// state sequence. The player's counters start over. A guest reconnecting
+    /// with a known token alone does not establish a new run.
+    /// A normal sequence wrap is still forward progress.
     Restarted { id: u8 },
     /// Some of the host's NPCs, as it draws them (guests only).
     Npcs(Vec<NpcState>),
@@ -2590,6 +2591,7 @@ impl Session {
                 p.last_heard = now;
                 let back = std::mem::take(&mut p.lost);
                 let stale = p.last_seq.is_some_and(|s| !fresh(seq, s));
+                let restarted = !stale && p.last_seq.is_some_and(|s| !newer(seq, s));
                 if !stale {
                     p.last_seq = Some(seq);
                 }
@@ -2600,6 +2602,9 @@ impl Session {
                     self.push_event(Event::Back(peer));
                 }
                 if !stale {
+                    if restarted {
+                        self.push_event(Event::Restarted { id: peer });
+                    }
                     self.push_event(Event::State { id: peer, state });
                 }
             }
