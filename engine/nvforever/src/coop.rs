@@ -852,9 +852,17 @@ const NPC_DELAY_MAX: f32 = 0.6;
 /// faster or slower (it comes nearer or into view): the drawn copy runs a little slower
 /// or faster meanwhile instead of jumping back or on [design].
 const NPC_DELAY_EASE: f32 = 1.0;
-/// The least time between two of an NPC's states on a guest, in rounds of
-/// [`net::NPC_HZ`] [design: under one round, so stamps on time do not drift later than
-/// they came; [`NPC_DELAY`] is two rounds, so a spaced state is still blended to].
+/// How far behind its newest state a guest draws an NPC in a fight (aiming, or just
+/// attacked): two rounds of the host's top pose rate (`repl::FIGHT_HZ`, 0.1 s), about as far
+/// behind as its attacks land on a guest (#6393) [design].
+const NPC_FIGHT_DELAY: f32 = 2.0 / nvf_coop::repl::FIGHT_HZ;
+/// The time (seconds) a guest takes to go over to [`NPC_FIGHT_DELAY`] or back, quicker than
+/// [`NPC_DELAY_EASE`]: a hit has to look as if it came from where the NPC is drawn [design].
+const NPC_FIGHT_EASE: f32 = 0.25;
+/// The least time between two of an NPC's states on a guest, in rounds of the host's
+/// top pose rate (`repl::FIGHT_HZ`) [design: under one round, so stamps on time do not
+/// drift later than they came, whatever rate the host sends at; [`NPC_FIGHT_DELAY`] is two
+/// rounds, so a spaced state is still blended to].
 const NPC_SPACING: f32 = 0.75;
 /// The host goes on sending an NPC it stopped drawing this long (seconds), from where its
 /// AI has it, longer than a guest's [`NPC_FORGET`] would keep it ([`share_npcs`]).
@@ -930,7 +938,28 @@ fn eased_delay(delay: f32, spacing: f32, dt: f32) -> f32 {
     delay + (target - delay) * (dt / NPC_DELAY_EASE).clamp(0.0, 1.0)
 }
 
+/// [`eased_delay`] for an NPC that may be in a fight (`fighting`): then it is drawn
+/// [`NPC_FIGHT_DELAY`] behind when its states come that fast, and goes over to it (and
+/// back) within [`NPC_FIGHT_EASE`].
+fn eased_npc_delay(delay: f32, spacing: f32, dt: f32, fighting: bool) -> f32 {
+    if !fighting {
+        return eased_delay(delay, spacing, dt);
+    }
+    let target = (spacing * NPC_DELAY_ROUNDS).clamp(NPC_FIGHT_DELAY, NPC_DELAY_MAX);
+    if delay <= 0.0 {
+        return target;
+    }
+    delay + (target - delay) * (dt / NPC_FIGHT_EASE).clamp(0.0, 1.0)
+}
+
 impl NpcTrack {
+    /// Whether it is in a fight as its newest state has it: aiming, or it attacked within
+    /// [`AIM_AFTER_ATTACK`] (a dead one is not).
+    fn fighting(&self, now: f32) -> bool {
+        let Some((_, s)) = self.samples.back() else { return false };
+        !s.has(npc_flag::DEAD) && (s.has(npc_flag::AIMING) || self.attacked_at.is_some_and(|at| now - at < AIM_AFTER_ATTACK))
+    }
+
     /// The time between its states as they came (seconds; [`NPC_DELAY`]'s round when
     /// fewer than two).
     fn spacing(&self) -> f32 {
@@ -946,7 +975,7 @@ impl NpcTrack {
     /// was put 48-56 units on in one frame again and again [observed: buckallobill, in game, FNV 1.4.0.525].
     fn heard(&mut self, now: f32, n: NpcState) {
         self.first_heard.get_or_insert(now);
-        let at = self.samples.back().map_or(now, |&(last, _)| now.max(last + NPC_SPACING / net::NPC_HZ as f32));
+        let at = self.samples.back().map_or(now, |&(last, _)| now.max(last + NPC_SPACING / nvf_coop::repl::FIGHT_HZ));
         self.samples.push_back((at, n));
         while self.samples.len() > 8 {
             self.samples.pop_front();
@@ -4231,7 +4260,7 @@ fn follow_npcs(
             // first states were blended from where they were placed at 1165-1399 units/s
             // otherwise [observed: buckallobill, in game, FNV 1.4.0.525].
             let top = residents.as_deref().and_then(|res| res.top_speed(r)).map_or(NPC_JUMP_SPEED, |run| (run * NPC_RUN_ROOM).min(NPC_JUMP_SPEED));
-            t.delay = eased_delay(t.delay, t.spacing(), dt);
+            t.delay = eased_npc_delay(t.delay, t.spacing(), dt, t.fighting(now));
             let pose = t.pose(now - t.delay, top);
             if let (true, Some((feet, _, moving))) = (traced(r), pose) {
                 info!("co-op trace: {r:08X} drawn at {now:.3} for {:.3} (top {top:.0}): ({:.0}, {:.0}, {:.0}) moving {moving}", now - t.delay, feet[0], feet[1], feet[2]);
@@ -6928,6 +6957,39 @@ mod tests {
         // A frame's run is 7 units; a correction when a pose comes stays far under the
         // 48 units a frame that count as a placement.
         assert!(biggest < 24.0, "largest step {biggest:.0}");
+    }
+
+    /// An NPC in a fight, its poses coming at the top rate, is drawn 0.1 s behind (not
+    /// 0.2 s or more), reached within a quarter second; one that is not stays at 0.2 s
+    /// (#6393). Its states spaced as they come at 20 Hz do not drift later than they came.
+    #[test]
+    fn a_fighting_npc_is_drawn_two_rounds_of_the_top_rate_behind() {
+        const { assert!((NPC_FIGHT_DELAY - 0.1).abs() < 1e-6) };
+        assert_eq!(eased_npc_delay(0.0, 0.05, 1.0 / 60.0, true), NPC_FIGHT_DELAY);
+        assert_eq!(eased_npc_delay(0.0, 0.05, 1.0 / 60.0, false), NPC_DELAY);
+        // From a quiet NPC's 0.2 s: a quarter of the way in 1/16 s, all of it in a quarter second.
+        let step = eased_npc_delay(NPC_DELAY, 0.05, NPC_FIGHT_EASE / 4.0, true);
+        assert!(step < NPC_DELAY && step > NPC_FIGHT_DELAY, "{step}");
+        assert!((eased_npc_delay(NPC_DELAY, 0.05, NPC_FIGHT_EASE, true) - NPC_FIGHT_DELAY).abs() < 1e-6);
+        // A fight whose states come slower still follows them (never in front of the newest).
+        assert!((eased_npc_delay(0.0, 0.2, 1.0 / 60.0, true) - 0.2 * NPC_DELAY_ROUNDS).abs() < 1e-6);
+        // 20 Hz states heard on time keep the times they came at.
+        let state = |x: f32| net::NpcState { reference: 1, feet: [x, 0.0, 0.0], heading: 0.0, pitch: 0.0, flags: npc_flag::AIMING, weapon: 0, attacks: 0, blocks: 0, furniture: 0, base: 0, level: 0, all_levels: false, rolls: 0, hostile: false, space: 7 };
+        let mut t = NpcTrack::default();
+        for k in 0..8 {
+            t.heard(k as f32 * 0.05, state(k as f32 * 26.0));
+        }
+        assert!(t.samples.iter().enumerate().all(|(k, s)| (s.0 - k as f32 * 0.05).abs() < 1e-6), "{:?}", t.samples.iter().map(|s| s.0).collect::<Vec<_>>());
+        assert!(t.fighting(0.4), "aiming");
+        // Drawn at its pace, 0.1 s behind: where it was 0.1 s ago, not 0.2 s.
+        let x = t.pose(0.35 - NPC_FIGHT_DELAY, 5000.0).unwrap().0[0];
+        assert!((x - 0.25 / 0.05 * 26.0).abs() < 1.0, "{x}");
+        // Not aiming and no attack: not fighting; an attack makes it so for a moment.
+        let mut q = NpcTrack::default();
+        q.heard(0.0, net::NpcState { flags: 0, ..state(0.0) });
+        assert!(!q.fighting(0.0));
+        q.attacked_at = Some(1.0);
+        assert!(q.fighting(1.0 + AIM_AFTER_ATTACK - 0.1) && !q.fighting(1.0 + AIM_AFTER_ATTACK + 0.1));
     }
 
     #[test]
