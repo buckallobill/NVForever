@@ -61,10 +61,54 @@
 //!   the player tried again, and the new conversation cut the silent line before its end
 //!   script unlocked the door beside the intercom.
 
+use crate::data::{GameData, UnitId};
 use crate::functions::{base_of, yes, Args, Ctx};
 use crate::game::Game;
 use fnv_script::vm::Value;
 use fnv_sim::FormId;
+use std::collections::{BTreeSet, HashMap};
+
+/// The actors the load order's `SetTalkingActivatorActor` calls name, by what they are
+/// called on ([`Game::scripted_talking_actor`]).
+#[derive(Default)]
+pub(crate) struct TalkingActorCalls {
+    /// On a reference by name.
+    on_ref: HashMap<FormId, BTreeSet<FormId>>,
+    /// On the script's own reference, by the unit that calls.
+    on_self: HashMap<UnitId, BTreeSet<FormId>>,
+}
+
+/// Read every compiled unit for its `SetTalkingActivatorActor` calls
+/// ([`GameData::talking_actor_calls`] keeps the answer).
+pub(crate) fn talking_actor_calls(data: &GameData) -> TalkingActorCalls {
+    const SET_TALKING_ACTIVATOR_ACTOR: u16 = 0x1171;
+    #[cfg(test)]
+    tests::SCANS.set(tests::SCANS.get() + 1);
+    let mut out = TalkingActorCalls::default();
+    for (id, c) in data.units.iter().enumerate() {
+        let form = |i: fnv_script::ir::RefIndex| match c.unit.slot(i) {
+            Some(fnv_script::unit::RefSlot::Form(f)) => Some(FormId(f)),
+            _ => None,
+        };
+        c.program.walk(&mut |st| {
+            let fnv_script::ir::Stmt::Call { call } = st else { return };
+            if call.opcode != SET_TALKING_ACTIVATOR_ACTOR {
+                return;
+            }
+            // A call that clears the actor or names it by a variable names none.
+            let Some(fnv_script::ir::Arg::Ref(actor)) = call.args.first() else { return };
+            let Some(actor) = form(*actor) else { return };
+            if let Some(on) = call.on {
+                if let Some(r) = form(on) {
+                    out.on_ref.entry(r).or_default().insert(actor);
+                }
+            } else {
+                out.on_self.entry(id).or_default().insert(actor);
+            }
+        });
+    }
+    out
+}
 
 impl Game<'_> {
     /// Whether `r` is a placed talking activator (base TACT).
@@ -123,46 +167,16 @@ impl Game<'_> {
     /// they name exactly one: the `SetTalkingActivatorActor` calls of its base's own
     /// script (on itself) and the calls of any script on `r` by name (module notes,
     /// "No talking actor set yet"). `None` when no script names one, or several do.
+    ///
+    /// The scripts are read once (`GameData::talking_actor_calls`): in co-op every
+    /// actor's AI step asks who speaks through the activator a player is talking to
+    /// ([`Game::in_player_conversation`]), and each answer read them all again (#8609).
     pub fn scripted_talking_actor(&self, r: FormId) -> Option<FormId> {
-        const SET_TALKING_ACTIVATOR_ACTOR: u16 = 0x1171;
-        let own = base_of(self, r).and_then(|b| self.data.script_of_base(b));
-        let mut named: Option<FormId> = None;
-        for c in &self.data.units {
-            let is_own = own.is_some_and(|s| self.data.script(s).is_some_and(|o| std::ptr::eq(o, c)));
-            let form = |i: fnv_script::ir::RefIndex| match c.unit.slot(i) {
-                Some(fnv_script::unit::RefSlot::Form(f)) => Some(FormId(f)),
-                _ => None,
-            };
-            let mut several = false;
-            c.program.walk(&mut |st| {
-                let fnv_script::ir::Stmt::Call { call } = st else { return };
-                if call.opcode != SET_TALKING_ACTIVATOR_ACTOR {
-                    return;
-                }
-                let on_r = match call.on {
-                    None => is_own,
-                    Some(i) => form(i) == Some(r),
-                };
-                if !on_r {
-                    return;
-                }
-                let actor = match call.args.first() {
-                    Some(fnv_script::ir::Arg::Ref(i)) => form(*i),
-                    _ => None,
-                };
-                // A call that clears the actor or names it by a variable names none.
-                let Some(actor) = actor else { return };
-                match named {
-                    None => named = Some(actor),
-                    Some(a) if a != actor => several = true,
-                    _ => {}
-                }
-            });
-            if several {
-                return None;
-            }
-        }
-        named
+        let calls = self.data.talking_actor_calls();
+        let own = base_of(self, r).and_then(|b| self.data.script_of_base(b)).and_then(|s| self.data.scripts.get(&s));
+        let mut named = calls.on_ref.get(&r).into_iter().chain(own.and_then(|u| calls.on_self.get(u))).flatten();
+        let actor = *named.next()?;
+        named.all(|a| *a == actor).then_some(actor)
     }
 
     /// The activator `actor` talks through now, if any (module notes): while its line is
@@ -202,4 +216,88 @@ pub fn is_talking_activator_actor(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<V
     let r = ctx.subject()?;
     let actor = a.form(0)?;
     yes(g.extra.get(&r).and_then(|e| e.talking_actor) == Some(actor))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::common::{group, le16, record, script, st, sub, tes4, top, u32s, unit, z};
+    use crate::GameConfig;
+    use fnv_esm::{LoadOrder, Plugin, Schema};
+    use fnv_script::FunctionTable;
+    use fnv_sim::{FormStore, RefTable, SimConfig, World};
+
+    std::thread_local! {
+        /// How often this thread read the load order's scripts for who speaks.
+        pub(super) static SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    /// A panel no script names an actor for, and one whose own script names `SPEAKER`.
+    const PANEL: FormId = FormId(0x910);
+    const LINKED: FormId = FormId(0x911);
+    const SPEAKER: FormId = FormId(0x920);
+
+    fn with_panels(run: impl FnOnce(&mut Game)) {
+        let set = st(0x1171, &[le16(1), vec![b'r'], le16(1)].concat());
+        let code = script(&[(0x02, None, set)]);
+        let scpt = record(b"SCPT", 0, 0x930, &[vec![sub(b"EDID", z("PanelScript"))], unit(0, &code, &[], &[SPEAKER.0])].concat());
+        let bases = [record(b"TACT", 0, 0x901, &[]), record(b"TACT", 0, 0x902, &[sub(b"SCRI", u32s(&[0x930]))])].concat();
+        let place = |id: FormId, base| record(b"REFR", 0x400, id.0, &[sub(b"NAME", u32s(&[base])), sub(b"DATA", vec![0; 24])]);
+        let npc = record(b"NPC_", 0, 0x904, &[sub(b"EDID", z("PanelSpeaker"))]);
+        let actor = record(b"ACHR", 0x400, SPEAKER.0, &[sub(b"NAME", u32s(&[0x904])), sub(b"DATA", vec![0; 24])]);
+        let refs = [place(PANEL, 0x901), place(LINKED, 0x902), actor].concat();
+        let cell = 0x903u32.to_le_bytes();
+        let room = record(b"CELL", 0, 0x903, &[sub(b"DATA", vec![1])]);
+        let cells = [room, group(cell, 6, &group(cell, 8, &refs))].concat();
+        let bytes = [tes4(), top(b"NPC_", &npc), top(b"SCPT", &scpt), top(b"TACT", &bases), top(b"CELL", &cells)].concat();
+        let plugins = [Plugin::parse(&bytes, "Panels.esm".into()).unwrap()];
+        let lo = LoadOrder::new(&plugins).unwrap();
+        let schema = Schema::load_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../../schemas/fnv")).unwrap();
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schemas/script/functions.json");
+        let json = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let forms = FormStore::build(&lo, &schema);
+        let placed = RefTable::build(&lo, &schema);
+        let data = GameData::build(&lo, &schema, FunctionTable::load(&path).unwrap(), &json, &placed);
+        let world = World::new(&forms, &placed, SimConfig::default());
+        let mut g = Game::new(&data, world, GameConfig::default());
+        g.coop_game = true;
+        SCANS.set(0);
+        run(&mut g);
+    }
+
+    /// The host talks to a panel that speaks for itself while the others' AI steps ask
+    /// whether that talk holds them: the scripts are read once, not three times an actor.
+    #[test]
+    fn a_co_op_talk_through_a_panel_reads_the_scripts_once() {
+        with_panels(|g| {
+            g.dialogue = Some(crate::dialogue::Conversation { actor: PANEL, through: Some(PANEL), line: None, choices: vec![], topic_list: false, lines: 0, then: None, ending: false });
+            g.coop_talking.insert(PANEL);
+            for id in 0xa00..0xa20 {
+                assert!(!g.in_player_conversation(FormId(id)));
+            }
+            assert!(g.in_player_conversation(PANEL));
+            assert!(!g.in_another_players_talk(PANEL));
+            assert_eq!(SCANS.get(), 1);
+        });
+    }
+
+    /// Another player's talk through a panel holds the actor its script names; that
+    /// actor's death and what a script sets later still count.
+    #[test]
+    fn another_players_talk_through_a_panel_follows_the_actor_it_speaks_for() {
+        with_panels(|g| {
+            g.coop_talking.insert(LINKED);
+            for _ in 0..32 {
+                assert!(g.in_player_conversation(SPEAKER));
+            }
+            g.extra.entry(SPEAKER).or_default().dead = true;
+            assert!(!g.in_player_conversation(SPEAKER));
+            assert!(g.in_player_conversation(LINKED));
+            g.extra.entry(SPEAKER).or_default().dead = false;
+            assert!(g.in_player_conversation(SPEAKER));
+            g.extra.entry(LINKED).or_default().talking_actor_set = true;
+            assert!(!g.in_player_conversation(SPEAKER), "cleared by a script");
+            assert_eq!(SCANS.get(), 1);
+        });
+    }
 }
