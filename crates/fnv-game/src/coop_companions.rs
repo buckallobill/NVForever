@@ -69,9 +69,8 @@ pub const TALK_REACH: f32 = 700.0;
 /// 50].
 pub const WAY_LINES_MAX: usize = 400;
 
-/// Of those, the most looked at again because another way there taught a topic the earlier
-/// ones did not [design: a talk of many teaching topics has a great many orders to say them
-/// in; every line is looked at once before any is looked at again].
+/// Of those, the most revisits with different learned topics. Prefer unseen lines
+/// because a talk can teach topics in many orders.
 pub const WAY_AGAIN_MAX: usize = 100;
 
 /// A line on a way [`Game::coop_hire_way`] looks at.
@@ -94,17 +93,17 @@ struct HireSearch {
     taught: BTreeMap<(FormId, FormId), Vec<BTreeSet<FormId>>>,
     /// Lines not looked at yet, looked at before `again`.
     first: VecDeque<usize>,
-    /// Lines to look at again, with topics no earlier way there taught.
+    /// Lines to revisit with a different set of topics.
     again: VecDeque<usize>,
     /// How many steps went to `again`.
     repeats: usize,
 }
 
 impl HireSearch {
-    /// Look at `step` later, unless an earlier way to its line taught all that this one does.
+    /// A learned topic can shadow a Link From answer. Only identical sets are equivalent.
     fn visit(&mut self, step: HireStep) {
         let earlier = self.taught.entry((step.line, step.topic)).or_default();
-        if earlier.iter().any(|t| step.learned.is_subset(t)) {
+        if earlier.contains(&step.learned) {
             return;
         }
         let new = earlier.is_empty();
@@ -857,7 +856,7 @@ impl Game<'_> {
     /// `info`, as the host's world has them now: from a greeting `actor` could open with,
     /// through the topics each line offers (its choices, or the top-level and known
     /// topics, with what the lines before taught: their Add Topics), to a line that offers
-    /// `info`. The shortest such way; `None` when none is there now (it may be later: a
+    /// `info`. Unseen lines take priority over shorter revisits. `None` if no way is found (e.g. a
     /// topic not learned yet, a condition not met). The original reaches a companion's
     /// first hire only through its talk: Veronica's hire line (INFO 0x00147789) is reached
     /// only through her introduction (GREETING 0x001467AC and the topics after it), whose
@@ -970,6 +969,9 @@ impl Game<'_> {
         // they changed may have closed the way for a new talk.
         let walked = self.party_led_to(leader, actor, info);
         let ran = self.coop_with_leader(leader, |g| {
+            if walked && (g.is_dead(actor) || !g.can_say(actor, Some(FormId::PLAYER_REF), info)) {
+                return Err(format!("the offered hire {info} is no longer available"));
+            }
             if line.hires && !walked {
                 g.coop_hire_walk(actor, info)?;
             }
@@ -990,6 +992,7 @@ impl Game<'_> {
                 return Err(Refusal::NotHired);
             }
             self.coop_party.claim(actor, leader)?;
+            self.party.hires.remove(&leader);
             tracing::info!(
                 "co-op companions: {} joins character {leader:016x}'s party",
                 self.data.name(actor)
@@ -1268,6 +1271,7 @@ impl Game<'_> {
             .last_tick
             .map_or(0.0, |t| (now - t).clamp(0.0, 5.0));
         self.coop_party.last_tick = Some(now);
+        self.party.hires.retain(|leader, _| session && present.contains_key(leader));
         if self.coop_party.is_empty() && !self.coop_party.in_session && present.is_empty() {
             return Vec::new();
         }

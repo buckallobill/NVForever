@@ -314,7 +314,7 @@ pub struct PartyState {
     /// The host: the hire lines each guest's (by its character) last talk offered when it
     /// came to its last choices, and who says them ([`Game::party_led_to`]). Kept when the
     /// guest leaves the talk: its pick comes over the companions' wire, beside the leaving.
-    hires: BTreeMap<CharacterId, (FormId, Vec<FormId>)>,
+    pub(crate) hires: BTreeMap<CharacterId, (FormId, Vec<FormId>)>,
     /// A guest: the conversation the host runs for this game.
     pub guest: Option<GuestTalk>,
     /// A guest: asked to open, with when; waits for the host's answer.
@@ -369,6 +369,11 @@ impl GuestTalk {
 }
 
 impl PartyState {
+    /// A Party choice cannot carry over to ordinary dialogue.
+    pub fn clear_hires(&mut self) {
+        self.hires.clear();
+    }
+
     /// The talk is being closed by the host's own answer.
     pub fn closing_now(&self) -> bool {
         self.closing

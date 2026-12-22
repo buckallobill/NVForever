@@ -1390,6 +1390,7 @@ fn a_new_party_talk_that_does_not_offer_the_hire_takes_it_back() {
     let f = fixture_opts(Opts { companion: true, intro_hire: true, intro_before_stage: true, ..Opts::default() });
     let (mut host, hirer, _other) = host_with_two_guests(&f);
     open(&mut host, hirer, &[]);
+    assert_eq!(host.coop_offers_for(HIRER, clerk()), vec![FormId(I_HIRE)]);
     assert!(host.party_leave(1));
     let r = open(&mut host, hirer, &[]);
     assert!(!choices(&r).contains(&FormId(I_HIRE)), "greeted without the introduction: {:?}", r.then);
@@ -1409,6 +1410,33 @@ fn a_hire_only_one_of_two_ways_to_a_line_teaches_is_found_that_way() {
     chat.add_topics = vec![FormId(T_HIRE)];
     let (mut host, _hirer, _other) = host_with_two_guests(&f);
     assert_eq!(host.coop_hire_way(clerk(), FormId(I_HIRE)), Some(vec![FormId(I_INTRO), FormId(I_CHAT), FormId(I_YES)]));
+}
+
+#[test]
+fn learning_a_topic_can_hide_the_only_link_from_hire() {
+    let mut f = fixture_opts(Opts { companion: true, submenu: true, intro_hire: true, ..Opts::default() });
+    f.data.top_level.clear();
+    f.data.infos.get_mut(&FormId(I_INTRO)).unwrap().choices = vec![FormId(T_ASK), FormId(T_CHAT)];
+    f.data.infos.get_mut(&FormId(I_ASK)).unwrap().add_topics = vec![FormId(T_HIRE)];
+    f.data.infos.get_mut(&FormId(I_CHAT)).unwrap().choices = vec![FormId(T_YES)];
+    f.data.linked_from.insert(FormId(T_YES), vec![FormId(T_HIRE)]);
+    f.data.infos.get_mut(&FormId(I_HIRE)).unwrap().link_from.push(FormId(T_YES));
+    f.data.topics.get_mut(&FormId(T_HIRE)).unwrap().insert(0, FormId(I_BYE));
+    f.data.infos.get_mut(&FormId(I_BYE)).unwrap().topic = Some(FormId(T_HIRE));
+    let (mut host, _, _) = host_with_two_guests(&f);
+    assert_eq!(host.coop_hire_way(clerk(), FormId(I_HIRE)), Some(vec![FormId(I_INTRO), FormId(I_CHAT), FormId(I_YES)]));
+}
+
+#[test]
+fn a_party_hire_must_still_have_a_running_quest() {
+    let f = fixture_opts(Opts { companion: true, intro_hire: true, intro_before_stage: true, ..Opts::default() });
+    let (mut host, hirer, _) = host_with_two_guests(&f);
+    assert!(choices(&open(&mut host, hirer, &[])).contains(&FormId(I_HIRE)));
+    assert!(host.party_leave(1));
+    assert!(host.stop_quest(FormId(QC)));
+    assert!(host.coop_offers_for(HIRER, clerk()).is_empty());
+    assert!(host.coop_companion_line(HIRER, clerk(), FormId(I_HIRE)).is_err());
+    assert!(!host.is_teammate(clerk()));
 }
 
 #[test]
