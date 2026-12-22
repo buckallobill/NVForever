@@ -119,7 +119,8 @@ fn req_u32(t: &Table, key: &str) -> Result<u32> {
 fn opt_i32(t: &Table, key: &str) -> Result<Option<i32>> {
     match t.get::<Value>(key)? {
         Value::Nil => Ok(None),
-        Value::Integer(n) => i32::try_from(n).map(Some)
+        Value::Integer(n) => crate::lua_integer_to_i32(n)
+            .map(Some)
             .map_err(|_| Error::runtime(format!("expected integer for {key}"))),
         Value::Number(n)
             if n.is_finite()
@@ -1317,7 +1318,7 @@ fn install_spatial(lua: &Lua) -> Result<()> {
     world.set("find_refs", lua.create_function(|lua, t: Table| {
         let bases = t.get::<Table>("base_ids")?.sequence_values::<u32>().take(65).collect::<Result<Vec<_>>>()?;
         let center = parse_vec3_value(&t.get("center")?, "center")?;
-        let max = opt_u32(&t, "max")?.map_or(64, |v| v);
+        let max = opt_u32(&t, "max")?.unwrap_or(64);
         match spatial_query::find_refs(&bases, center, req_f32(&t, "radius")?, max) {
             Ok(rows) => {
                 let out = lua.create_table()?;
@@ -3547,6 +3548,26 @@ fn install_vehicles(lua: &Lua) -> Result<()> {
     )?;
     if crate::api_version_tuple() >= (0, 4, 0) {
         use nvforever_codemod::v04::ride_crash;
+        lib.set("set_ride_feel", lua.create_function(|lua, (v, t): (Value, Table)| {
+            let feel = ride_crash::RideFeel {
+                stiffness: t.get("stiffness")?,
+                damping: t.get("damping")?,
+                travel: t.get("travel")?,
+                rough_absorption: t.get("rough_absorption")?,
+                steering: t.get("steering")?,
+                lean_response: t.get("lean_response")?,
+                terrain_slip_deg: t.get("terrain_slip_deg")?,
+                air_pitch: t.get("air_pitch")?,
+                air_gravity: t.get("air_gravity")?,
+                landing_absorption: t.get("landing_absorption")?,
+                chase_lag: t.get("chase_lag")?,
+                chase_pullback: t.get("chase_pullback")?,
+            };
+            match ride_crash::set_ride_feel(handle(&v)?, feel) {
+                Ok(()) => multi_ok_unit(),
+                Err(e) => multi_err(lua, e),
+            }
+        })?)?;
         lib.set("set_crash_tolerance", lua.create_function(|lua, (v, t): (Value, Table)| {
             let limits = ride_crash::CrashTolerance {
                 min_impact_speed: t.get("min_impact_speed")?,
@@ -3803,7 +3824,7 @@ fn install_vehicles(lua: &Lua) -> Result<()> {
             "faction" => OwnerKind::Faction,
             _ => return Err(Error::runtime("invalid owner kind")),
         };
-        let id = opt_u32(&t, "id")?.map_or(0, |n| n);
+        let id = opt_u32(&t, "id")?.unwrap_or(0);
         match objects::set_owner(target(v)?, Owner { kind, id }) {
             Ok(()) => multi_ok_unit(),
             Err(e) => multi_err(lua, e),

@@ -1586,6 +1586,51 @@ impl world_destruct::Host for Data {
 }
 
 impl ride_crash::Host for Data {
+    fn set_ride_feel(
+        &mut self,
+        handle: super::v02::modifier_types::OwnedHandle,
+        t: ride_crash::RideFeel,
+    ) -> Result<(), types::Error> {
+        use crate::phase2d::{Phase2dCommand, RideFeel};
+        self.v04_claim_stage("ride-crash", "vehicles.control")?;
+        let token = match HandleKind::from(handle.kind) {
+            HandleKind::Vehicle => self.check_handle(handle, HandleKind::Vehicle)?,
+            HandleKind::MeshInstance => self.check_handle_with_subkind(handle, HandleKind::MeshInstance, 0)?,
+            _ => return Err(gameplay::error(ErrorCode::WrongType, "expected a vehicle or ride mesh")),
+        };
+        let stock = RideFeel::default();
+        let feel = RideFeel {
+            stiffness: t.stiffness.unwrap_or(stock.stiffness),
+            damping: t.damping.unwrap_or(stock.damping),
+            travel: t.travel.unwrap_or(stock.travel),
+            rough_absorption: t.rough_absorption.unwrap_or(stock.rough_absorption),
+            steering: t.steering.unwrap_or(stock.steering),
+            lean_response: t.lean_response.unwrap_or(stock.lean_response),
+            terrain_slip_deg: t.terrain_slip_deg.unwrap_or(stock.terrain_slip_deg),
+            air_pitch: t.air_pitch.unwrap_or(stock.air_pitch),
+            air_gravity: t.air_gravity.unwrap_or(stock.air_gravity),
+            landing_absorption: t.landing_absorption.unwrap_or(stock.landing_absorption),
+            chase_lag: t.chase_lag.unwrap_or(stock.chase_lag),
+            chase_pullback: t.chase_pullback.unwrap_or(stock.chase_pullback),
+        };
+        if ![feel.stiffness, feel.damping, feel.travel, feel.steering, feel.lean_response,
+             feel.air_pitch, feel.air_gravity, feel.chase_pullback]
+            .into_iter().all(|v| (0.5..=1.5).contains(&v))
+            || !(0.5..=3.0).contains(&feel.chase_lag)
+            || !(0.0..=1.0).contains(&feel.rough_absorption)
+            || !(0.0..=1.0).contains(&feel.landing_absorption)
+            || !(0.0..=10.0).contains(&feel.terrain_slip_deg)
+        {
+            return Err(invalid_arg("ride feel value outside supported range"));
+        }
+        let mut state = self.scope.state();
+        if state.phase2d().is_none() {
+            return Err(gameplay::error(ErrorCode::NotLoaded, "vehicle host is not attached"));
+        }
+        state.record_phase2d_command(&self.scope.owner, Phase2dCommand::SetRideFeel { token, feel });
+        Ok(())
+    }
+
     fn set_crash_tolerance(
         &mut self,
         handle: super::v02::modifier_types::OwnedHandle,

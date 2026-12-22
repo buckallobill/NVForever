@@ -393,7 +393,7 @@ fn extract_render_fx_handle(value: &Value) -> Result<RenderFxOwnedHandle> {
 
 pub(crate) fn checked_i32(v: &Value, field: &str) -> Result<i32> {
     match v {
-        Value::Integer(n) => i32::try_from(*n)
+        Value::Integer(n) => crate::lua_integer_to_i32(*n)
             .map_err(|_| Error::runtime(format!("{field} must be an i32 integer"))),
         Value::Number(n) => {
             if !n.is_finite() || n.fract() != 0.0 || *n < f64::from(i32::MIN) || *n > f64::from(i32::MAX) {
