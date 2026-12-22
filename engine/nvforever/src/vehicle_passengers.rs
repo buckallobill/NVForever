@@ -1580,7 +1580,7 @@ fn handle_guest_coop_sync(
         }
         let t = f64::from(stamp_ms) * 0.001;
         latest = Some(latest.map_or(t, |last| last.max(t)));
-        if contact.is_some() && t > drawn_at && state.contact_frame.is_none() {
+        if contact.is_some() && (state.newest_pose.is_none() || t > drawn_at) && state.contact_frame.is_none() {
             state.contact_frame = Some(t);
         }
         if let Some((other, closing, dv)) = contact.filter(|_| contact_aid()) {
@@ -1639,19 +1639,19 @@ fn handle_guest_coop_sync(
             );
         }
         if let Some(v) = vehicles.iter_mut().find(|v| v.vehicle_id == vehicle_id) {
-                if matches!(v.kind, LiveVehicleRef::Bike(_)) {
-                    let frame = Quat::from_array(rot);
-                    let delta = frame * v.frame.inverse();
-                    for seat in &mut v.seats {
-                        let offset = Vec3::from_array(seat.seat_world_game) - Vec3::from_array(v.pos_game);
-                        seat.seat_world_game = (sample.pos + delta * offset).to_array();
-                    }
-                    v.frame = frame;
-                    v.fwd_game = frame * Vec3::Y;
-                    v.up_game = frame * Vec3::Z;
-                    v.heading = heading_from_fwd(v.fwd_game);
+            if matches!(v.kind, LiveVehicleRef::Bike(_)) {
+                let frame = Quat::from_array(rot);
+                let delta = frame * v.frame.inverse();
+                for seat in &mut v.seats {
+                    let offset = Vec3::from_array(seat.seat_world_game) - Vec3::from_array(v.pos_game);
+                    seat.seat_world_game = (sample.pos + delta * offset).to_array();
                 }
-                v.pos_game = pos;
+                v.frame = frame;
+                v.fwd_game = frame * Vec3::Y;
+                v.up_game = frame * Vec3::Z;
+                v.heading = heading_from_fwd(v.fwd_game);
+            }
+            v.pos_game = pos;
             v.rot_game = rot;
             v.speed_kmh = speed_kmh;
             match v.kind {

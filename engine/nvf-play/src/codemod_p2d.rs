@@ -808,7 +808,7 @@ impl Phase2dState {
                 }
             }
             Phase2dCommand::AiDriveTo { token, spec } => {
-                if let Some(v) = self.vehicles.get_mut(&token).filter(|v| v.owner == owner) {
+                if let Some(v) = self.vehicles.get_mut(&token).filter(|v| v.owner == owner && v.remote_controls.is_none()) {
                     v.ai_drive = Some(spec);
                     v.ai_drive_dirty = true;
                 }
@@ -1470,7 +1470,11 @@ impl Phase2dBridge {
             }
         }
         if st.guest_driver_controls.is_some_and(|(t, _)| t == token)
-            && !occupants.contains(&Some(PLAYER_REF))
+            && st.vehicles.get(&token).is_none_or(|v| {
+                v.spec.seats.iter().zip(&v.seats).all(|(seat, actor)| {
+                    seat.role != fnv_codemod::phase2d::SeatRole::Driver || *actor != Some(PLAYER_REF)
+                })
+            })
         {
             st.guest_driver_controls = None;
         }

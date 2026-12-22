@@ -77,7 +77,9 @@ impl VehicleReplica {
 
     pub fn velocity_at(&self, now: f64) -> [f32; 3] {
         let t = now - RENDER_DELAY;
-        self.snaps.iter().rev().find(|s| s.t <= t).or_else(|| self.snaps.front())
+        // Undoing the render delay can round just below the contact timestamp.
+        // One microsecond is well below the wire's millisecond resolution.
+        self.snaps.iter().rfind(|s| s.t <= t + 1e-6).or_else(|| self.snaps.front())
             .and_then(|s| s.velocity).unwrap_or_default().to_array()
     }
 
@@ -177,6 +179,18 @@ mod tests {
 
     fn q_yaw(y: f32) -> [f32; 4] {
         Quat::from_rotation_z(y).to_array()
+    }
+
+    #[test]
+    fn contact_anchor_uses_the_new_velocity() {
+        let mut r = VehicleReplica::default();
+        r.push_host(0.0, [0.0; 3], q_yaw(0.0), 36.0, [700.0, 0.0, 0.0]);
+        for ms in 1..=1000 {
+            let t = f64::from(ms) * 0.001;
+            let vel = [ms as f32, 0.0, 0.0];
+            r.push_host(t, [0.0; 3], q_yaw(0.0), 0.0, vel);
+            assert_eq!(r.velocity_at(t + RENDER_DELAY), vel);
+        }
     }
 
     #[test]

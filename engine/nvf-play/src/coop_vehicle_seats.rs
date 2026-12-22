@@ -309,6 +309,15 @@ mod tests {
                 speed_kmh: 64.5,
                 stamp_ms: 100, velocity: [0.0, -250.0, 0.0], contact: Some((2, 20.0, 10.0)),
             },
+            Msg::VehiclePose {
+                vehicle_id: 1,
+                pos: [0.0; 3],
+                rot: [0.0, 0.0, 0.0, 1.0],
+                speed_kmh: 0.0,
+                stamp_ms: 101,
+                velocity: [0.0; 3],
+                contact: None,
+            },
         ];
         for m in msgs {
             let enc = m.encode();
