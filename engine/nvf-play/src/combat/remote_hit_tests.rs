@@ -129,6 +129,29 @@ fn a_hit_with_a_point_and_a_way_pushes_the_body_part_struck() {
 }
 
 #[test]
+fn a_remote_player_hit_records_its_point_without_pushing_the_player() {
+    let mut a = app();
+    let target = FormId::PLAYER_REF;
+    let point = [1.0, 2.0, 3.0];
+    let hit = RelayedHit {
+        target,
+        dealt: 10.0,
+        weapon: Some(GUN),
+        location: 0,
+        critical: false,
+        power: false,
+        limb: None,
+        more: HitMore { hit_pos: Some(point), hit_dir: Some([0.0, 1.0, 0.0]), ..HitMore::default() },
+    };
+    a.world_mut().write_message(RemoteHit { from_guest: false, by: SHOOTER, hit });
+    a.update();
+
+    let game = &a.world().resource::<ScriptState>().rt.as_ref().unwrap().game;
+    assert_eq!(game.extra.get(&target).and_then(|extra| extra.hit_point), Some(point));
+    assert!(a.world_mut().resource_mut::<Messages<ActorPush>>().drain().next().is_none());
+}
+
+#[test]
 fn a_sneak_attack_reads_as_one_to_the_hit_blocks() {
     let mut a = app();
     send(&mut a, GUN, HitMore { sneak_attack: true, ..HitMore::default() });
