@@ -523,7 +523,7 @@ fn show(
         Phase::Spinning { since, clip, pocket } | Phase::Paid { since, clip, pocket, .. } => {
             let c = t.clip(clip);
             let turn = t.ball_end[clip as usize - 1].map_or(0.0, |b| b - pocket_angle(pocket));
-            t.space(c, clip_time(c, now - since), turn)
+            t.space(c, clip_time(c, s.speed.clock(now - since)), turn)
         }
     };
     t.pose(&world, &mut transforms);

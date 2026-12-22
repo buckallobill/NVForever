@@ -736,7 +736,7 @@ mod shared_table_tests {
         weapon-impacts robots-heal-with-scrap robot-heal-base robot-heal-per-repair robot-heal-expert \
         no-weapon-move-penalty unequip-broken-armor hide-crosshair-first hide-crosshair-third no-skill-books-at-max \
         red-hp-below red-ap-below weapon-cnd-red-below weapon-cnd-flash-below blackjack-total player-pain-gap \
-        pause-on-load swap-ammo-holstered slots-hold-to-spin no-auto-continue-dialogue shift-talks-sneaking \
+        pause-on-load swap-ammo-holstered slots-hold-to-spin casino-speed no-auto-continue-dialogue shift-talks-sneaking \
         no-quest-set-on-objective no-quest-set-on-complete hide-read-notes tab-closes-terminals \
         tab-back-in-pause unsafe-fast-travel vats-auto-head vats-drops-disarmed-shots vats-target-projectiles \
         vats-target-mines vats-target-own-projectiles vats-ignore-non-explosive vats-burst-stops-on-kill \
