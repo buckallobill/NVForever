@@ -166,7 +166,7 @@ fn pivot_rate_limits_and_wrap() {
 #[derive(Clone, Debug)]
 struct LiveVehicle {
     remote_riders: BTreeMap<u8, u32>,
-    pivots: Option<Box<BTreeMap<String, Pivot>>>,
+    pivots: Option<BTreeMap<String, Pivot>>,
     power_limit: f32,
     object: Option<SavedObject>,
     parked: bool,
@@ -1074,7 +1074,7 @@ impl Phase2dBridge {
             .map(|v| {
                 (
                     CoopVehicle {
-                        pivots: v.pivots.as_deref().map(|p| p.keys().filter_map(|name| {
+                        pivots: v.pivots.as_ref().map(|p| p.keys().filter_map(|name| {
                             Some((name.clone(), v.part_transforms.get(name)?.local_rot))
                         }).collect()).unwrap_or_default(),
                         power_limit: v.power_limit,
@@ -1914,7 +1914,7 @@ impl Phase2dHost for Phase2dBridge {
     fn pivot_angle(&self, owner: &OwnerScope, token: HandleToken, node: &str) -> Result<f32, String> {
         let st = self.lock();
         let v = st.vehicles.get(&token).filter(|v| &v.owner == owner).ok_or("vehicle unavailable")?;
-        if let Some(p) = v.pivots.as_deref() {
+        if let Some(p) = v.pivots.as_ref() {
             if let Some(value) = p.get(node) { return Ok(value.angle); }
             if p.len() >= 16 { return Err("pivot limit reached".into()); }
         }

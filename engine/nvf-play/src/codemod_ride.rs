@@ -2687,11 +2687,11 @@ impl Suspension {
                 -gravity
             };
             let rel_vz = self.vz - road_vz;
-            for i in 0..2 {
-                if comp[i] > 0.0 {
+            for (i, &c) in comp.iter().enumerate() {
+                if c > 0.0 {
                     let k = gravity / self.sag(i);
                     let damping = SUSPENSION_DAMPING * self.feel.damping;
-                    let force = k * comp[i] - damping * k.sqrt() * rel_vz / up;
+                    let force = k * c - damping * k.sqrt() * rel_vz / up;
                     accel += 0.5 * up * force.max(0.0);
                 }
             }
