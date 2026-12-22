@@ -37,15 +37,27 @@ impl Phase2dState {
         let trunk_base = spec.trunk_capacity.map(|_| self.alloc_trunk_id());
         let mut v = LiveVehicle::fresh(owner, token, phys_id, trunk_base, key, spec, pose);
         v.object = object;
-        // An anonymous spawn must never consume a named record, even for the same definition.
-        if let Some(idx) = self.saved_vehicles.iter().position(|s| {
-            s.mod_id == mod_id
-                && match (&v.object, &s.object) {
-                    (Some(a), Some(b)) => a.persist_id == b.persist_id,
-                    (None, None) => s.vehicle_key == v.vehicle_key,
-                    _ => false,
-                }
-        }) {
+        let saved_index = if let Some(object) = &v.object {
+            self.saved_vehicles.iter().position(|saved| {
+                saved.mod_id == mod_id
+                    && saved.object.as_ref().is_some_and(|old| old.persist_id == object.persist_id)
+            })
+        } else {
+            // Legacy records have no instance ID. Use the requested pose to distinguish
+            // nearby same-definition records and retain the sole-match fallback.
+            let distance = |saved: &SavedCodemodVehicle| {
+                saved.pos.iter().zip(v.last_state.pos).map(|(a, b)| (a - b).powi(2)).sum::<f32>()
+            };
+            let mut candidates = self.saved_vehicles.iter().enumerate().filter(|(_, saved)| {
+                saved.mod_id == mod_id && saved.object.is_none() && saved.vehicle_key == v.vehicle_key
+            });
+            candidates.next().map(|first| {
+                candidates.fold(first, |best, candidate| {
+                    if distance(candidate.1) < distance(best.1) { candidate } else { best }
+                }).0
+            })
+        };
+        if let Some(idx) = saved_index {
             let saved = self.saved_vehicles.remove(idx);
             v.power_limit = saved
                 .power_limit

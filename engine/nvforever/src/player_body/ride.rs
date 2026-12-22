@@ -2,7 +2,10 @@
 use super::*;
 use nvf_play::codemod_ride::{BikeSurface, RidePose};
 
-pub(crate) fn third_skeleton(body: &PlayerBody) -> Option<(Entity, &[Entity], Entity, [Option<Entity>; 2])> {
+/// Root, bones, pelvis and both thighs.
+pub(crate) type ThirdSkeleton<'a> = (Entity, &'a [Entity], Entity, [Option<Entity>; 2]);
+
+pub(crate) fn third_skeleton(body: &PlayerBody) -> Option<ThirdSkeleton<'_>> {
     let rig = &body.body.as_ref()?.third;
     let a = &rig.animator;
     let bone = |name: &str| a.nodes.get(*a.skel.by_name.get(name)?).copied();

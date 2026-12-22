@@ -2253,6 +2253,9 @@ fn step_parked(
             folded.push((root, pos, yaw, Vec3::from_array(car.linear_vel)));
         }
     }
+    // Parked roots come from a HashMap. Cell requests determine Rapier
+    // insertion order, so give equal sets of remote bikes a stable order.
+    phys.bike_anchors.sort_unstable_by_key(|p| fnv_world::cell_of(p[0], p[1]));
     for (root, pos, yaw, vel) in folded {
         let Some(suspension) = ride.parked.remove(&root) else { continue };
         let (speed, slip, side) = stand_fold_shove(yaw, vel);

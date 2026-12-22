@@ -79,7 +79,15 @@ pub fn plan_around(space: Space, loaded: &[PhysCell], feet: [f32; 3], anchors: &
         },
         Space::Exterior => {
             let centre = cell_of(feet[0], feet[1]);
-            let others: Vec<(i32, i32)> = anchors.iter().map(|a| cell_of(a[0], a[1])).collect();
+            // Keep the first occurrence (player, then vehicle order). A
+            // stationary car and its prediction usually name the same cell.
+            let mut others = Vec::new();
+            for a in anchors {
+                let grid = cell_of(a[0], a[1]);
+                if grid != centre && !others.contains(&grid) {
+                    others.push(grid);
+                }
+            }
             let unload = loaded
                 .iter()
                 .copied()
@@ -117,6 +125,24 @@ mod tests {
         assert_eq!(p, Plan::default());
         let loaded: Vec<PhysCell> = wanted((10, 0)).into_iter().map(|(x, y)| PhysCell::Exterior(x, y)).collect();
         assert_eq!(plan_around(Space::Exterior, &loaded, at(0, 0), &[]).unload.len(), 9);
+    }
+
+    #[test]
+    fn six_centres_share_duplicates_and_release_on_entry() {
+        let feet = at(0, 0);
+        let mut anchors = vec![feet, feet];
+        for i in 1..6 {
+            anchors.extend([at(-10 * i, 0); 2]);
+        }
+        let p = plan_around(Space::Exterior, &[], feet, &anchors);
+        assert_eq!(p.load.len(), 54);
+        assert_eq!(p.load[0], PhysCell::Exterior(0, 0));
+        assert_eq!(p.load[9], PhysCell::Exterior(-10, 0));
+        let inside = plan_around(Space::Interior(7), &p.load, feet, &anchors);
+        assert_eq!(inside.unload, p.load);
+        assert_eq!(inside.load, vec![PhysCell::Interior(7)]);
+        let back = plan_around(Space::Exterior, &p.load, feet, &[]);
+        assert_eq!(back.unload.len(), 45);
     }
 
     #[test]

@@ -484,6 +484,9 @@ pub struct PhysWorld {
     /// Metres per game unit (rapier's internal length unit).
     pub(crate) k: f32,
     pub(crate) terrain: BTreeMap<(i32, i32), ColliderHandle>,
+    /// Outdoor streaming is active even between unloading and inserting the last LAND.
+    /// The set contains installed reference/water cells without native LAND.
+    pub(crate) landless_cells: Option<std::collections::BTreeSet<(i32, i32)>>,
     land_materials: BTreeMap<(i32, i32), Arc<LandMaterials>>,
     terrain_friction: f32,
     pub(crate) refs: BTreeMap<u32, Vec<RigidBodyHandle>>,
@@ -611,6 +614,7 @@ impl PhysWorld {
             k,
             rig_bodies: Vec::new(),
             terrain: BTreeMap::new(),
+            landless_cells: None,
             land_materials: BTreeMap::new(),
             terrain_friction: ColliderBuilder::default_friction(),
             refs: BTreeMap::new(),
@@ -2225,6 +2229,7 @@ impl PhysWorld {
             k: self.k,
             rig_bodies: Vec::new(),
             terrain: self.terrain.clone(),
+            landless_cells: self.landless_cells.clone(),
             land_materials: self.land_materials.clone(),
             terrain_friction: self.terrain_friction,
             refs: self.refs.clone(),

@@ -2761,8 +2761,18 @@ pub(crate) fn pre_physics_vehicles(
     let guest = st.coop_guest_mode;
     let tokens: Vec<HandleToken> = st.vehicles.keys().copied().collect();
     for tok in tokens {
-        let away=st.doors.worlds.get(&tok).is_some_and(|&world|space!=SavedObjectSpace::Exterior(world));
+        let door_world = st.doors.worlds.get(&tok).copied();
         let Some(v) = st.vehicles.get_mut(&tok) else { continue };
+        // An occupied persistent car stays network-visible when the host
+        // walks indoors. Its saved exterior still owns the simulation.
+        let home = door_world.map(SavedObjectSpace::Exterior).or_else(|| {
+            if guest { None } else { v.object.as_ref().and_then(|o| o.space) }
+        });
+        let away = home.is_some_and(|home| home != space);
+        if away {
+            v.pending_forces.clear();
+            v.pending_torques.clear();
+        }
         // A co-op guest's own vehicle with no host vehicle bound to it is not in its world.
         if away || (guest && v.coop_net.is_none()) || (!guest && v.parked) {
             if v.spawned_in_phys {

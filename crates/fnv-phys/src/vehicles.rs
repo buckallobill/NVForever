@@ -1284,17 +1284,35 @@ impl PhysWorld {
         hits
     }
 
-    /// Solve suspension, tires, bike gyro, hover/buoyancy, VTOL flight, and queued
-    /// forces/torques for every active vehicle. Called ONCE per fixed substep in `PhysWorld::step`.
-    /// In a world with terrain, a car over a cell whose LAND is not loaded (a co-op guest far
-    /// from the host) stays where it is instead of falling through the world.
+    /// Called on exterior insertion or removal. A failed LAND build is never
+    /// classified as a deliberately LAND-less cell.
+    pub fn set_landless_cell_ready(&mut self, grid: (i32, i32), ready: bool) {
+        let cells = self.landless_cells.get_or_insert_with(Default::default);
+        if ready {
+            cells.insert(grid);
+        } else {
+            cells.remove(&grid);
+        }
+    }
+
+    /// Interior floors are references and use no exterior grid.
+    pub fn leave_exterior_stream(&mut self) {
+        self.landless_cells = None;
+    }
+
+    /// Wait for collision under the body, including during a cold exterior load.
     fn hold_over_unloaded_ground(&mut self, vehicle_id: u32) -> bool {
         let k = self.k;
         let Some(v) = self.vehicles.get_mut(&vehicle_id) else { return false };
         let Some(body) = self.w.bodies.get_mut(v.body) else { return false };
         let p = body.translation();
-        let cell = |m: f32| (m / k / fnv_world::CELL_SIZE).floor() as i32;
-        if !self.terrain.is_empty() && !self.terrain.contains_key(&(cell(p.x), cell(p.y))) {
+        let grid = fnv_world::cell_of(p.x / k, p.y / k);
+        if self.landless_cells.as_ref().is_some_and(|cells| !cells.contains(&grid))
+            && !self.terrain.contains_key(&grid)
+        {
+            // These inputs belong to this substep. Never replay a backlog on release.
+            v.pending_forces.clear();
+            v.pending_torques.clear();
             if v.ground_hold.is_none() {
                 v.ground_hold = Some(body.gravity_scale());
             }
@@ -1324,6 +1342,8 @@ impl PhysWorld {
         out
     }
 
+    /// Solve suspension, tires, bike gyro, hover/buoyancy, VTOL flight, and queued
+    /// forces/torques for every active vehicle once per fixed substep.
     pub(crate) fn drive_vehicles(&mut self) {
         if self.vehicles.is_empty() {
             return;
@@ -4569,6 +4589,7 @@ mod tests {
         let heights = vec![0.0; fnv_world::land::SIDE * fnv_world::land::SIDE];
         let mut w = PhysWorld::new(PhysParams::default());
         w.add_terrain((0, 0), &heights);
+        w.set_landless_cell_ready((0, 0), false);
         let vid = VEHICLE_PHYS_ID_BASE + 77;
         w.add_vehicle(vid, highwayman_spec([-2048.0, 1024.0, 100.0])).unwrap();
         for _ in 0..90 {
@@ -4580,6 +4601,43 @@ mod tests {
             w.step();
         }
         assert!(w.vehicle_state(vid).unwrap().pos[2] < 99.0);
+    }
+
+    #[test]
+    fn streamed_ground_survives_empty_terrain_and_releases_on_a_static_road() {
+        let mut w = flat_ground_world();
+        let id = VEHICLE_PHYS_ID_BASE + 78;
+        w.add_vehicle(id, highwayman_spec([-100.0, 500.0, 100.0])).unwrap();
+        w.set_landless_cell_ready((-1, 0), false);
+        w.apply_vehicle_force(id, [100.0; 3], [0.0; 3]).unwrap();
+        w.apply_vehicle_torque(id, [100.0; 3]).unwrap();
+        for _ in 0..30 { w.step(); }
+        assert!(w.vehicles[&id].pending_forces.is_empty());
+        assert!(w.vehicles[&id].pending_torques.is_empty());
+        assert!((w.vehicle_state(id).unwrap().pos[2] - 100.0).abs() < 1.0);
+        w.set_landless_cell_ready((-1, 0), true);
+        for _ in 0..30 { w.step(); }
+        assert!(w.vehicle_state(id).unwrap().pos[2] < 99.0);
+        w.set_landless_cell_ready((-1, 0), false);
+        assert!(w.hold_over_unloaded_ground(id));
+        w.leave_exterior_stream();
+        assert!(!w.hold_over_unloaded_ground(id));
+    }
+
+    #[test]
+    fn occupied_reverse_anchors_exclude_proxies_and_empty_cars() {
+        let mut w = flat_ground_world();
+        let id = VEHICLE_PHYS_ID_BASE + 79;
+        let pos = [100.0, 10.0, 100.0];
+        w.add_vehicle(id, highwayman_spec(pos)).unwrap();
+        assert!(w.driven_vehicle_anchors().is_empty());
+        w.set_vehicle_occupants(id, [42]);
+        w.apply_vehicle_hit_response(id, [0.0, -10.0, 0.0], [0.0; 3]);
+        let anchors = w.driven_vehicle_anchors();
+        assert_eq!(anchors.len(), 2);
+        assert!(anchors[0][1] > 0.0 && anchors[1][1] < 0.0);
+        assert!(w.set_vehicle_proxy_pose(id, pos, [0.0, 0.0, 0.0, 1.0]));
+        assert!(w.driven_vehicle_anchors().is_empty());
     }
 
     /// Top speed after 30 s, stopping distance (m) from 15 m/s, and the mean slip of all

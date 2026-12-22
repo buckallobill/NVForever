@@ -132,11 +132,14 @@ struct Travel {
     settling: bool,
 }
 
+/// The two forms, the number and the two flags that mark one impact.
+type Impact = (Option<FormId>, Option<FormId>, i32, bool, bool);
+
 struct Rider {
     pose: Pose,
     seat: Option<Seat>,
     hp: Option<f64>,
-    impact: Option<(Option<FormId>, Option<FormId>, i32, bool, bool)>,
+    impact: Option<Impact>,
     travel: Option<Travel>,
 }
 
