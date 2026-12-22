@@ -5294,6 +5294,46 @@ impl Bikes<'_, '_> {
         chosen
     }
 
+    // At arm's length the third-person reticle can pass over the entire bike.
+    // Use the live replica, never the mod's cached spawn or refuel position.
+    fn nearby_guest_bike(
+        &self,
+        player: &Player,
+        ride: &RideToggle,
+        phys: &mut PhysState,
+        vehicles: Option<&crate::codemod_p2d::Phase2dBridge>,
+    ) -> Option<(Entity, f32)> {
+        let feet = space::to_bevy(player.feet);
+        let (root, tf, distance) = self.roots.iter()
+            .filter(|(_, _, _, vis)| **vis != Visibility::Hidden)
+            .map(|(root, _, tf, _)| (root, tf, tf.translation.distance(feet)))
+            .filter(|(_, _, d)| *d <= pick::REACH)
+            .min_by(|a, b| a.2.total_cmp(&b.2).then_with(|| a.0.cmp(&b.0)))?;
+
+        // Lua also receives E for car seats and trunks, independently of Activate.
+        if vehicles.is_some_and(|bridge| {
+            bridge.vehicles_snapshot().iter().any(|v| {
+                crate::vehicle_prompt::chassis_distance(v, Vec3::from_array(player.feet))
+                    < crate::vehicle_prompt::USE_RANGE
+            })
+        }) {
+            return None;
+        }
+        let eye = player.eye();
+        let middle = Vec3::from_array(space::to_game(tf.translation)) + Vec3::Z * HALF[2];
+        let delta = middle - Vec3::from_array(eye);
+        let mut filter = fnv_phys::Filter::default();
+        filter.exclude_layers.insert(fnv_phys::layers::TRIGGER);
+        filter.exclude.extend(phys.world.held_key());
+        filter.exclude.extend(ride.chassis_ref(root).map(fnv_phys::Key::Ref));
+        if delta.try_normalize().is_some_and(|dir| {
+            phys.ray(eye, dir.to_array(), delta.length(), filter).is_some()
+        }) {
+            return None;
+        }
+        Some((root, distance))
+    }
+
     // FixedUpdate changed the root since the last GlobalTransform propagation.
     // Compose the current local chain, including nested nodes and model scale.
     fn marker(&self, root: Entity, mut node: Entity, tf: &Transform) -> Option<Vec3> {
@@ -5757,7 +5797,13 @@ fn activate(
     else {
         return false;
     };
-    let Some((root, distance)) = bikes.pick(player, &rider.view, &target, &ride, phys) else {
+    let picked = bikes.pick(player, &rider.view, &target, &ride, phys).or_else(|| {
+        if !ride.coop_guest || target.0.is_some() {
+            return None;
+        }
+        bikes.nearby_guest_bike(player, &ride, phys, rider.vehicles.as_deref())
+    });
+    let Some((root, distance)) = picked else {
         return false;
     };
     let bike_owner = rider
@@ -5804,6 +5850,7 @@ fn activate(
         return false;
     }
     if ride.coop_guest {
+        info!("mod ride: guest enter request root={root:?} distance={distance:.1}");
         ride.guest_bike_toggle = Some(root);
         return true;
     }
@@ -6731,6 +6778,58 @@ mod tests {
         app.world_mut().resource_mut::<Target>().0 = Some(nearer.clone());
         app.update();
         assert_eq!(app.world().resource::<Target>().0.as_ref(), Some(&nearer));
+    }
+
+    #[test]
+    fn guest_beside_bike_gets_prompt_and_requests_host_seat() {
+        let (mut app, root) = aimed_owner_bike();
+        app.world_mut().resource_mut::<Player>().feet = [70., 0., 0.];
+        app.update();
+        assert!(app.world().resource::<Target>().0.is_none());
+
+        app.world_mut().resource_mut::<RideToggle>().set_coop_guest(true);
+        app.update();
+        let w = app.world_mut();
+        let hit = w.resource::<Target>().0.as_ref().unwrap();
+        assert_eq!(hit.form_id, w.resource::<RideToggle>().chassis[&root]);
+        assert_eq!(hit.action, Action::Custom("Ride / Pillion".into()));
+        let mut door = hit.clone();
+        door.form_id = 501;
+        door.action = Action::Open;
+        w.resource_mut::<Target>().0 = Some(door.clone());
+        app.update();
+        assert_eq!(app.world().resource::<Target>().0.as_ref(), Some(&door));
+
+        // Simulate find_target clearing the previous frame's prompt.
+        let w = app.world_mut();
+        w.resource_mut::<Target>().0 = None;
+        w.resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::KeyE);
+        app.update();
+        let mut ride = app.world_mut().resource_mut::<RideToggle>();
+        assert_eq!(ride.take_guest_bike_toggle(), Some(root));
+        assert!(ride.mounted.is_none());
+    }
+
+    #[test]
+    fn guest_proximity_respects_reach_visibility_and_walls() {
+        let (mut app, root) = aimed_owner_bike();
+        let w = app.world_mut();
+        w.resource_mut::<RideToggle>().set_coop_guest(true);
+        w.resource_mut::<Player>().feet = [pick::REACH + 1., 0., 0.];
+        app.update();
+        assert!(app.world().resource::<Target>().0.is_none());
+        let w = app.world_mut();
+        w.resource_mut::<Player>().feet = [70., 0., 0.];
+        *w.get_mut::<Visibility>(root).unwrap() = Visibility::Hidden;
+        app.update();
+        assert!(app.world().resource::<Target>().0.is_none());
+        let w = app.world_mut();
+        *w.get_mut::<Visibility>(root).unwrap() = Visibility::Inherited;
+        assert!(w.resource_mut::<PhysState>().world.add_static_box(
+            501, [35., 0., 40.], [2., 40., 40.]
+        ));
+        app.update();
+        assert!(app.world().resource::<Target>().0.is_none());
     }
 
     #[test]
