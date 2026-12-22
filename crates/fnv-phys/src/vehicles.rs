@@ -740,6 +740,36 @@ impl PhysWorld {
         true
     }
 
+    /// Put `vehicle_id` at `position` (game units) and `rotation` (quaternion xyzw) at rest,
+    /// keeping its joints, occupants and tuning. False when there is no such vehicle, it is a
+    /// co-op proxy or the pose is not finite.
+    pub fn teleport_vehicle(&mut self, vehicle_id: u32, position: [f32; 3], rotation: [f32; 4]) -> bool {
+        if !finite3(position) {
+            return false;
+        }
+        let Some(rot) = sanitize_quat(rotation) else {
+            return false;
+        };
+        let k = self.k;
+        let pose = Pose::from_parts(Vector::new(position[0] * k, position[1] * k, position[2] * k), rot);
+        let Some(v) = self.vehicles.get_mut(&vehicle_id).filter(|v| !v.proxy) else {
+            return false;
+        };
+        let Some(b) = self.w.bodies.get_mut(v.body) else {
+            return false;
+        };
+        v.ai_drive = None;
+        v.pending_forces.clear();
+        v.pending_torques.clear();
+        b.set_position(pose, true);
+        b.set_linvel(Vector::ZERO, true);
+        b.set_angvel(Vector::ZERO, true);
+        b.reset_forces(true);
+        b.reset_torques(true);
+        self.mark_dirty(crate::world::DirtyBy::Other);
+        true
+    }
+
     /// Remove a vehicle rigid body and collider from the physics world.
     pub fn remove_vehicle(&mut self, vehicle_id: u32) -> bool {
         self.break_joints_for_vehicle(vehicle_id);

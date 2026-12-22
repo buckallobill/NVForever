@@ -792,6 +792,8 @@ declare vehicles: {
     set_ride_feel: ((handle: OwnedHandle, feel: RideFeel) -> (boolean?, HostError?))?,
     -- Renew each frame. Offset is right/forward/up, angles are pitch/yaw/roll.
     add_ride_view: ((offset: Vec3, angles: Vec3) -> (boolean?, HostError?))?,
+    -- API 0.4, host only. Moves a vehicle at rest; no rot keeps its heading, upright.
+    set_pose: ((handle: OwnedHandle, pos: Vec3, rot: { x: number, y: number, z: number, w: number }?, worldspace: FormId?) -> (boolean?, HostError?))?,
     set_power_limit: (handle: OwnedHandle, limit: number) -> (boolean?, HostError?),
     get_power_limit: (handle: OwnedHandle) -> (number?, HostError?),
     attach_prop: (parent: OwnedHandle | AnimIkOwnedHandle, spec: { asset: string, part: string?, bone: string?, local_transform: VehiclePropTransform, visible: boolean?, tint: Rgb? }) -> (OwnedHandle?, HostError?),
@@ -1630,6 +1632,10 @@ export type EventV04Kind =
     | "prop-fractured"
 
 declare radio_audio: {
+    -- API 0.4: the game's own stations, played from a mod's source (a car radio).
+    stations: (() -> ({ { form: FormId, name: string, receivable: boolean } }?, HostError?))?,
+    set_source: ((key: string, spec: { station: FormId, pos: Vec3, range: number, volume: number, listener_inside: boolean?, line: { file: string, flat_file: string, into: number }? }?) -> (boolean?, HostError?))?,
+    source_line: ((key: string) -> ({ file: string, flat_file: string, into: number }?, HostError?))?,
     register_radio_station: (spec: RadioStationSpec) -> number,
     unregister_radio_station: (handle: number) -> boolean,
     queue_radio_dj_line: (station: number, asset: string, subtitle: string?, interrupt: boolean) -> (),

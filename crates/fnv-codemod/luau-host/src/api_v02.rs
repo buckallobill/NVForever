@@ -3713,6 +3713,16 @@ fn install_vehicles(lua: &Lua) -> Result<()> {
                 Err(e) => multi_err(lua, e),
             }
         })?)?;
+        lib.set("set_pose", lua.create_function(|lua, (v, pos, rot, world): (Value, Value, Option<Table>, Option<u32>)| {
+            let rot = match rot {
+                Some(q) => Some((q.get("x")?, q.get("y")?, q.get("z")?, q.get("w")?)),
+                None => None,
+            };
+            match vehicle_motion::set_pose(handle(&v)?, parse_vec3(&pos, "pos")?, rot, world) {
+                Ok(()) => multi_ok_unit(),
+                Err(e) => multi_err(lua, e),
+            }
+        })?)?;
         lib.set("set_crash_tolerance", lua.create_function(|lua, (v, t): (Value, Table)| {
             let limits = ride_crash::CrashTolerance {
                 min_impact_speed: t.get("min_impact_speed")?,
@@ -4131,8 +4141,72 @@ fn install_vehicles(lua: &Lua) -> Result<()> {
         }
     })?)?;
     lua.globals().set("mounts",mounts)?;
+    if crate::api_version_tuple() >= (0, 4, 0) {
+        register_radio(lua)?;
+    }
 
     Ok(())
+}
+
+/// The game's stations on a mod's own source (a car radio).
+fn register_radio(lua: &Lua) -> Result<()> {
+    use nvforever_codemod::v04::radio_audio;
+    fn line_table(lua: &Lua, line: radio_audio::SourceLine) -> Result<Table> {
+        let t = lua.create_table()?;
+        t.set("file", line.file)?;
+        t.set("flat_file", line.flat_file)?;
+        t.set("into", line.into)?;
+        Ok(t)
+    }
+    let lib = lua.create_table()?;
+    lib.set("stations", lua.create_function(|lua, ()| {
+        match radio_audio::game_stations() {
+            Ok(list) => {
+                let out = lua.create_table()?;
+                for (i, s) in list.into_iter().enumerate() {
+                    let t = lua.create_table()?;
+                    t.set("form", s.form)?;
+                    t.set("name", s.name)?;
+                    t.set("receivable", s.receivable)?;
+                    out.set(i + 1, t)?;
+                }
+                Ok(MultiValue::from_iter([Value::Table(out)]))
+            }
+            Err(e) => multi_err(lua, e),
+        }
+    })?)?;
+    lib.set("set_source", lua.create_function(|lua, (key, spec): (LuaString, Option<Table>)| {
+        let spec = match spec {
+            Some(t) => Some(radio_audio::RadioSource {
+                station: t.get("station")?,
+                pos: parse_vec3(&t.get::<Value>("pos")?, "pos")?,
+                range: t.get("range")?,
+                volume: t.get("volume")?,
+                listener_inside: t.get::<Option<bool>>("listener_inside")?.unwrap_or(false),
+                line: match t.get::<Option<Table>>("line")? {
+                    Some(l) => Some(radio_audio::SourceLine {
+                        file: l.get("file")?,
+                        flat_file: l.get("flat_file")?,
+                        into: l.get("into")?,
+                    }),
+                    None => None,
+                },
+            }),
+            None => None,
+        };
+        match radio_audio::set_source(&key.to_str()?, spec.as_ref()) {
+            Ok(()) => multi_ok_unit(),
+            Err(e) => multi_err(lua, e),
+        }
+    })?)?;
+    lib.set("source_line", lua.create_function(|lua, key: LuaString| {
+        match radio_audio::source_line_now(&key.to_str()?) {
+            Ok(Some(line)) => Ok(MultiValue::from_iter([Value::Table(line_table(lua, line)?)])),
+            Ok(None) => Ok(MultiValue::from_iter([Value::Nil])),
+            Err(e) => multi_err(lua, e),
+        }
+    })?)?;
+    lua.globals().set("radio_audio", lib)
 }
 
 fn parse_world_ref(t: &Table) -> Result<SpawnRefSpec> {

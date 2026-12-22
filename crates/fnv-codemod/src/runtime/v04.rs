@@ -1170,6 +1170,45 @@ impl Data {
 }
 
 impl radio_audio::Host for Data {
+    fn game_stations(&mut self) -> Result<Vec<radio_audio::GameStation>, types::Error> {
+        self.v04_api("radio-audio")?;
+        Ok(self
+            .phase4b_host()?
+            .game_stations()
+            .into_iter()
+            .map(|(form, name, receivable)| radio_audio::GameStation { form, name, receivable })
+            .collect())
+    }
+
+    fn set_source(&mut self, key: String, spec: Option<radio_audio::RadioSource>) -> Result<(), types::Error> {
+        self.v04_api("radio-audio")?;
+        self.permit_mutation("audio.radio")?;
+        let spec = spec.map(|s| phase4b::RadioSource {
+            station: s.station,
+            pos: wit_vec3(s.pos),
+            range: s.range,
+            volume: s.volume,
+            listener_inside: s.listener_inside,
+            line: s.line.map(|l| phase4b::SourceLine { file: l.file, flat_file: l.flat_file, into: l.into }),
+        });
+        if let Some(spec) = &spec {
+            phase4b::validate_radio_source(&key, spec).map_err(invalid_arg)?;
+        }
+        let owner = self.scope.owner.clone();
+        self.phase4b_host()?
+            .execute(phase4b::Phase4bCommand::SetRadioSource { owner, key, spec })
+            .map_err(failed)
+    }
+
+    fn source_line_now(&mut self, key: String) -> Result<Option<radio_audio::SourceLine>, types::Error> {
+        self.v04_api("radio-audio")?;
+        let owner = self.scope.owner.clone();
+        Ok(self
+            .phase4b_host()?
+            .radio_source_line(&owner, &key)
+            .map(|l| radio_audio::SourceLine { file: l.file, flat_file: l.flat_file, into: l.into }))
+    }
+
     fn register_radio_station(
         &mut self,
         spec: radio_audio::RadioStationSpec,
@@ -1674,6 +1713,26 @@ impl vehicle_motion::Host for Data {
         let [left, right] = host.track_speeds(&self.scope.owner, token)
             .map_err(super::v02::p2b_host_err)?;
         Ok(vehicle_motion::TrackSpeeds { left, right })
+    }
+
+    fn set_pose(&mut self, handle: super::v02::modifier_types::OwnedHandle,
+        pos: types::Vec3, rot: Option<(f32, f32, f32, f32)>, world: Option<u32>) -> Result<(), types::Error>
+    {
+        self.v04_claim_stage("vehicle-motion", "vehicles.control")?;
+        let token = self.check_handle(handle, HandleKind::Vehicle)?;
+        let pos = [pos.x, pos.y, pos.z];
+        let rot = rot.map(|(x, y, z, w)| [x, y, z, w]);
+        if !pos.iter().all(|v| v.is_finite() && v.abs() < 1.0e7)
+            || rot.is_some_and(|q| !q.iter().all(|v| v.is_finite()) || q.iter().map(|v| v * v).sum::<f32>() < 1.0e-6)
+        {
+            return Err(invalid_arg("invalid pose"));
+        }
+        let owner = self.scope.owner.clone();
+        let mut state = self.scope.state();
+        let host = state.phase2d().ok_or_else(|| invalid_arg("vehicle host unavailable"))?;
+        if host.is_guest() { return Err(invalid_arg("only the host moves vehicles")); }
+        state.record_phase2d_command(&owner, crate::phase2d::Phase2dCommand::SetPose { token, pos, rot, world });
+        Ok(())
     }
 
     fn set_pivot_target(&mut self, handle: super::v02::modifier_types::OwnedHandle,

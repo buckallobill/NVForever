@@ -424,6 +424,20 @@ interface radio-audio {
         static-falloff: f32,
     }
 
+    record game-station { form: u32, name: string, receivable: bool }
+    record source-line { file: string, flat-file: string, into: f32 }
+    record radio-source {
+        station: u32,
+        pos: vec3,
+        range: f32,
+        volume: f32,
+        listener-inside: bool,
+        line: option<source-line>,
+    }
+    game-stations: func() -> result<list<game-station>, error>;
+    set-source: func(key: string, spec: option<radio-source>) -> result<_, error>;
+    source-line-now: func(key: string) -> result<option<source-line>, error>;
+
     record radio-station-spec {
         key: string,
         name: string,
@@ -760,6 +774,7 @@ interface vehicle-motion {
     remote-seat: func(handle: owned-handle, peer: u8) -> result<option<u8>, error>;
     get-track-speeds: func(handle: owned-handle) -> result<track-speeds, error>;
     set-pivot-target: func(handle: owned-handle, node: string, spec: pivot-target) -> result<f32, error>;
+    set-pose: func(handle: owned-handle, pos: vec3, rot: option<tuple<f32, f32, f32, f32>>, worldspace: option<u32>) -> result<_, error>;
 }
 
 // Host link surface. Optional exports are resolved separately.
