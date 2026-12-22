@@ -521,6 +521,438 @@ fn dead_moneys_gear_stays_in_the_sierra_madre() {
     assert!(loaded.coop_check_out(DM_CHECKPOINT) > 0, "loaded: the checkpoint gives its items back");
     assert_eq!(held(&mut loaded, pistol), 1, "loaded: the guest's own pistol is back");
     assert!(held(&mut loaded, jumpsuit) > 0, "loaded: the jumpsuit is the guest's now");
+
+    // The same save loaded solo (no host, no join): the strip is no weapon hold, and the
+    // load keeps it only with shared progression at that quest state. This save shared
+    // nothing (no claim of NVDLC01MQ01) and its own world never reached the bunker, so the
+    // engine gives the add-on's held items back; before that, nothing else
+    // moved [design, owner 2026-12-09].
+    let mut solo = Game::restore(&l.data, World::restore(&l.forms, &l.refs, &back.sim).unwrap(), saver.cfg, &back).unwrap();
+    assert!(!solo.coop_checked.is_empty(), "solo: the save holds the strip");
+    assert!(solo.coop_weapon_holds().is_empty(), "solo: the strip is no weapon hold, nothing to give back");
+    assert_eq!(held(&mut solo, pistol), 0, "solo: the pistol is still in the checkpoint");
+    assert!(held(&mut solo, collar) > 0, "solo: the collar is still on");
+    assert!(solo.coop_checked.contains_key(&DM_CHECKPOINT) && !solo.coop_checkpoint_gear.is_empty(), "solo: the checkpoint's records are kept");
+    assert!(!solo.coop_strip_kept_on_solo_load(), "solo: no shared progression, not at that state: given back");
+    // Shared progression (a claim of the bunker quest) but an own world not at that state:
+    // still given back, nobody soft-locked.
+    solo.player.claims.done.entry(mq01).or_default().insert(5);
+    assert!(!solo.coop_strip_kept_on_solo_load(), "solo: shared, but its own world never reached the bunker: given back");
+    // Shared progression and its own world between the bunker and the way out: the strip
+    // and the collar stay for the way out, as in the base game.
+    solo.quest(mq01).stages_done.insert(5);
+    assert!(solo.coop_strip_kept_on_solo_load(), "solo: shared and at that quest state: the strip is kept");
+    // Kept, its own world plays the way out: NVDLC01MQ03 stage 100 takes the collar, and the
+    // return trigger (SCPT 0x01013FB4) gives back what the guest handed over in the host's
+    // game too (held by the game, not in its own world's container), so nothing is lost.
+    let mut kept = Game::restore(&l.data, World::restore(&l.forms, &l.refs, &back.sim).unwrap(), saver.cfg, &back).unwrap();
+    kept.player.claims.done.entry(mq01).or_default().insert(5);
+    kept.quest(mq01).stages_done.insert(5);
+    assert!(kept.coop_strip_kept_on_solo_load(), "kept: shared and at that quest state");
+    kept.set_stage(FormId(0x0100_0FC1), 100);
+    let ctx = RunCtx { self_ref: Some(FormId(0x0101_3FB3)), action_ref: Some(FormId::PLAYER_REF), quest: None };
+    kept.run_event(fnv_game::game::InstKey::Ref { reference: FormId(0x0101_3FB3) }, FormId(0x0101_3FB4), fnv_game::game::event::ON_TRIGGER, Some(fnv_script::vm::Value::Ref(FormId::PLAYER_REF.0)), ctx);
+    assert_eq!(held(&mut kept, pistol), 1, "kept: its own way out gives the guest's own pistol back");
+    assert!(!kept.coop_checked.contains_key(&DM_CHECKPOINT), "kept: the strip holds nothing any more");
+    // Its own world already past the way out: nothing would give it back, so it is given back now.
+    let way_out = l.data.by_edid("NVDLC01MQ03").expect("Dead Money's way-out quest");
+    solo.quest(way_out).stages_done.insert(100);
+    assert!(!solo.coop_strip_kept_on_solo_load(), "solo: shared, but past the way out: given back");
+
+    // A guest that really leaves the host inside the Sierra Madre (no way out played): everything
+    // every checkpoint holds, the strip's too, is given back (before its leaving save).
+    let mut leaver = Game::restore(&l.data, World::restore(&l.forms, &l.refs, &back.sim).unwrap(), saver.cfg, &back).unwrap();
+    assert_eq!(held(&mut leaver, pistol), 0, "left: the pistol is in the checkpoint");
+    assert!(held(&mut leaver, collar) > 0, "left: the collar is still on before");
+    assert!(leaver.coop_check_out_all() > 0, "left: the checkpoints give the guest's items back");
+    assert_eq!(held(&mut leaver, collar), 0, "left: the add-on's collar stays in the add-on");
+    assert_eq!(held(&mut leaver, pistol), 1, "left: the guest's own pistol is back");
+    assert!(leaver.coop_checked.is_empty(), "left: nothing is held any more");
+
+    // The leave itself asks the same rule as the solo load. No claim of the bunker quest:
+    // everything comes back, as above.
+    let mut plain = Game::restore(&l.data, World::restore(&l.forms, &l.refs, &back.sim).unwrap(), saver.cfg, &back).unwrap();
+    assert!(!plain.coop_strip_kept_on_leave(), "leave, nothing shared: not kept");
+    let (n, kept) = plain.coop_check_out_on_leave();
+    assert!(n > 0 && !kept, "leave, nothing shared: everything back");
+    assert_eq!(held(&mut plain, pistol), 1, "leave, nothing shared: the pistol is back");
+    assert_eq!(held(&mut plain, collar), 0, "leave, nothing shared: the collar stays in the add-on");
+    // Shared progression that claimed the bunker stage (replayed in its own world after the
+    // leave): the strip and the collar stay for its own way out [design, owner 2026-12-09].
+    let mut sharer = Game::restore(&l.data, World::restore(&l.forms, &l.refs, &back.sim).unwrap(), saver.cfg, &back).unwrap();
+    sharer.player.claims.stages.entry(mq01).or_default().push(fnv_game::coop_joint::ClaimedStage { stage: 5, line: None });
+    assert!(sharer.coop_strip_kept_on_leave(), "leave, bunker stage claimed: kept");
+    let (n, kept) = sharer.coop_check_out_on_leave();
+    assert!(n == 0 && kept, "leave, bunker stage claimed: nothing comes back (no weapon check held anything)");
+    assert_eq!(held(&mut sharer, pistol), 0, "leave, bunker stage claimed: the pistol stays in the checkpoint");
+    assert!(held(&mut sharer, collar) > 0, "leave, bunker stage claimed: the collar stays on");
+    assert!(sharer.coop_checked.contains_key(&DM_CHECKPOINT), "leave, bunker stage claimed: the checkpoint still holds its items");
+    // A claim of the way out too: its own world is past it after the replay, so everything comes back.
+    sharer.player.claims.done.entry(way_out).or_default().insert(100);
+    assert!(!sharer.coop_strip_kept_on_leave(), "leave, way out claimed too: not kept");
+
+    // The leaving save of a sharer, loaded in its own world: the claimed bunker stage is
+    // replayed with where the original has the player at that stage, the Villa's start
+    // marker (REFR 0x0100527B, `player.MoveTo DLC01StartMarker` in SCPT 0x01010AF0), collared.
+    let mut arrives = Game::restore(&l.data, World::restore(&l.forms, &l.refs, &back.sim).unwrap(), saver.cfg, &back).unwrap();
+    arrives.player.claims.stages.entry(mq01).or_default().push(fnv_game::coop_joint::ClaimedStage { stage: 5, line: None });
+    arrives.player.claims.order.push(mq01);
+    let (_, kept) = arrives.coop_check_out_on_leave();
+    assert!(kept, "arrives: the leave keeps the strip");
+    arrives.quests.remove(&mq01);
+    let start = l.data.by_edid("DLC01StartMarker").expect("Dead Money's arrival marker");
+    assert_eq!(start, FormId(0x0100_527B));
+    let (marker_cell, marker_pos) = arrives.world.get(start).map(|m| (m.cell, m.pos)).expect("the marker is placed");
+    arrives.replay_claims();
+    assert!(arrives.quests.get(&mq01).is_some_and(|q| q.stages_done.contains(&5)), "arrives: the bunker stage is replayed");
+    let at = arrives.world.peek(FormId::PLAYER_REF).map(|p| (p.cell, p.pos)).expect("the player");
+    assert_eq!(at.1, marker_pos, "arrives: the player stands at the add-on's start marker");
+    assert!(at.0.is_some() && marker_cell.is_some(), "arrives: in the Villa's cell");
+    assert!(held(&mut arrives, collar) > 0, "arrives: collared");
+    assert_eq!(held(&mut arrives, pistol), 0, "arrives: its own pistol is still held for the way out");
+    // Nothing shared: the replay moves nobody.
+    let mut stays = Game::restore(&l.data, World::restore(&l.forms, &l.refs, &back.sim).unwrap(), saver.cfg, &back).unwrap();
+    let before = stays.world.get(FormId::PLAYER_REF).map(|p| (p.cell, p.pos)).ok();
+    stays.replay_claims();
+    assert_eq!(stays.world.get(FormId::PLAYER_REF).map(|p| (p.cell, p.pos)).ok(), before, "nothing shared: the player stays where its own game was");
+
+    // A sharer that was elsewhere while its host set the bunker stage: its own world gets
+    // the stage replayed with the item lines muted, and they are owed. Its own trip to the
+    // fountain (SCPT 0x010118E3: `SetStage NVDLC01MQ01 5`) hands them out there, once.
+    let holorifle = l.data.by_edid("NVDLC01WeapHolorifle").expect("the holorifle");
+    let cells = l.data.by_edid("AmmoMicroFusionCellBulk").expect("its cells");
+    let drained = l.data.by_edid("DrainedMicrofusionCell").expect("the drained cells");
+    let mut away = game(&l);
+    away.player.claims.stages.entry(mq01).or_default().push(fnv_game::coop_joint::ClaimedStage { stage: 5, line: None });
+    away.player.claims.order.push(mq01);
+    let before = away.world.get(FormId::PLAYER_REF).map(|p| (p.cell, p.pos)).ok();
+    away.replay_claims();
+    assert_eq!(away.world.get(FormId::PLAYER_REF).map(|p| (p.cell, p.pos)).ok(), before, "away: no strip held, so nobody is moved");
+    assert_eq!(held(&mut away, collar), 0, "away: the replay gives no collar");
+    let owed = away.player.claims.owed.get(&mq01).and_then(|o| o.get(&5)).cloned().unwrap_or_default();
+    assert_eq!(owed.iter().filter(|o| !matches!(o, fnv_game::coop_joint::OwedLine::Equip { .. })).count(), 5, "away: five item lines owed: {owed:?}");
+    assert_eq!(owed.iter().filter(|o| matches!(o, fnv_game::coop_joint::OwedLine::Equip { .. })).count(), 3, "away: three equips owed: {owed:?}");
+    assert!(!away.set_stage(mq01, 5), "away: the stage is already done");
+    for (item, n, what) in [(collar, 1, "collar"), (jumpsuit, 1, "jumpsuit"), (holorifle, 1, "holorifle"), (cells, 25, "cells"), (drained, 50, "drained cells")] {
+        assert_eq!(held(&mut away, item), n, "away: the fountain's SetStage hands out the {what}");
+    }
+    assert!(away.player.claims.owed.is_empty(), "away: paid and cleared");
+    assert!(!away.set_stage(mq01, 5), "away: set again");
+    assert_eq!(held(&mut away, collar), 1, "away: never given twice");
+    assert_eq!(held(&mut away, cells), 25, "away: never given twice (cells)");
+    // Given live in the host's game: the replay owes nothing.
+    let mut live = game(&l);
+    live.player.claims.stages.entry(mq01).or_default().push(fnv_game::coop_joint::ClaimedStage { stage: 5, line: None });
+    live.player.claims.given.entry(mq01).or_default().insert(5);
+    live.replay_claims();
+    assert!(live.player.claims.owed.is_empty(), "given live: nothing owed");
+    // Kept through the leave (above): the arrival cleared what the replay noted.
+    assert!(arrives.player.claims.owed.is_empty(), "arrives: strip and gear kept, nothing owed");
+}
+
+#[test]
+fn a_solo_load_returning_dead_money_gear_keeps_the_hidden_valley_strip() {
+    let Some(dir) = data_dir() else { return };
+    let l = load(&dir);
+    let footlocker = FormId(0x000E_3669);
+    let pistol = FormId(0x000E_3778);
+    let collar = FormId(0x0100_6E8F);
+    let mut guest = game(&l);
+
+    guest.world.add_item(FormId::PLAYER_REF, pistol, 1).unwrap();
+    assert!(guest.coop_check_in(footlocker, -1, None) > 0);
+    assert_eq!(held(&mut guest, pistol), 0);
+    guest.world.add_item(FormId::PLAYER_REF, pistol, 2).unwrap();
+    assert!(guest.coop_check_in(DM_CHECKPOINT, -1, None) > 0);
+    assert_eq!(held(&mut guest, pistol), 0);
+
+    let mut host = game(&l);
+    host.coop_rewards.on = true;
+    host.set_stage(FormId(0x0100_0FBF), 5);
+    guest.follow_story_gear(&host.story_gear());
+    // The stage hand-out registers the already-worn collar with the checkpoint.
+    let mut last = None;
+    for gift in &host.coop_rewards.gifts {
+        guest.take_coop_gift(gift, &mut last).unwrap();
+    }
+    assert!(held(&mut guest, collar) > 0);
+
+    let valley = l.data.by_edid("VMS55").unwrap();
+    guest.player.claims.done.entry(valley).or_default().insert(1);
+    assert!(guest.coop_check_out_on_solo_load() > 0);
+    assert_eq!(held(&mut guest, pistol), 2);
+    assert_eq!(held(&mut guest, collar), 0);
+    assert!(!guest.coop_checked.contains_key(&DM_CHECKPOINT));
+    assert!(guest.coop_checked[&footlocker].iter().any(|(item, count, _)| *item == pistol && *count == 1));
+
+    assert!(guest.coop_check_out_all() > 0);
+    assert_eq!(held(&mut guest, pistol), 3);
+    assert!(guest.coop_checked.is_empty());
+}
+
+#[test]
+fn another_addon_strip_returns_without_releasing_dead_moneys_gear() {
+    let Some(dir) = data_dir() else { return };
+    let l = load(&dir);
+    let mut guest = game(&l);
+    let other = FormId(0x0700_FFFF);
+    let same_addon = FormId(0x0100_FFFF);
+    let pistol = FormId(0x000E_3778);
+    let mq01 = l.data.by_edid("NVDLC01MQ01").unwrap();
+    guest.player.claims.done.entry(mq01).or_default().insert(5);
+    guest.quest(mq01).stages_done.insert(5);
+    guest.strip_containers = Some([DM_CHECKPOINT, other, same_addon].into_iter().collect());
+    for (container, count) in [(DM_CHECKPOINT, 1), (other, 2), (same_addon, 3)] {
+        guest.world.add_item(FormId::PLAYER_REF, pistol, count).unwrap();
+        assert_eq!(guest.coop_check_in(container, -1, None), count);
+    }
+
+    let mut host = game(&l);
+    host.coop_rewards.on = true;
+    host.set_stage(mq01, 5);
+    guest.follow_story_gear(&host.story_gear());
+    let mut last = None;
+    for gift in &host.coop_rewards.gifts {
+        guest.take_coop_gift(gift, &mut last).unwrap();
+    }
+    let collar = FormId(0x0100_6E8F);
+    assert!(guest.coop_checkpoint_gear.contains_key(&DM_CHECKPOINT));
+    assert_eq!(guest.coop_check_out_on_solo_load(), 5);
+    assert_eq!(held(&mut guest, pistol), 5);
+    assert_eq!(held(&mut guest, collar), 1);
+    assert!(guest.coop_checked.contains_key(&DM_CHECKPOINT));
+    assert!(guest.coop_checkpoint_gear.contains_key(&DM_CHECKPOINT));
+    assert!(!guest.coop_checked.contains_key(&other));
+    assert!(!guest.coop_checked.contains_key(&same_addon));
+
+    // The host's story has handed this guest more than its pistols by now.
+    let handed_over = guest.coop_check_in(other, -1, None);
+    assert!(handed_over >= 5);
+    assert_eq!(guest.coop_check_out_on_leave(), (handed_over, true));
+    assert_eq!(held(&mut guest, pistol), 5);
+    assert_eq!(held(&mut guest, collar), 1);
+    assert!(guest.coop_checked.contains_key(&DM_CHECKPOINT));
+}
+
+#[test]
+fn a_guest_on_an_old_host_can_recover_both_local_strips_without_a_host_return() {
+    use fnv_game::functions::{lookup_name, Args, Ctx, Kind};
+    use fnv_script::vm::{ArgValue, Value};
+
+    let Some(dir) = data_dir() else { return };
+    let l = load(&dir);
+    let pistol = FormId(0x000E_3778);
+    let collar = FormId(0x0100_6E8F);
+    let footlocker = l.data.by_edid("HVStripContainer").unwrap();
+    let ctx = Ctx { unit: "test".into(), opcode: 0x10AD, on: Some(FormId::PLAYER_REF), self_ref: None, action_ref: None, quest: None, inst: None, in_condition: false };
+    let Some(Kind::Impl(remove)) = lookup_name("RemoveAllItems") else { panic!("missing RemoveAllItems") };
+    for container in [DM_CHECKPOINT, footlocker] {
+        let mut guest = game(&l);
+        guest.coop_guest = true;
+        guest.coop_skip_weapon_checks = true;
+        guest.world.add_item(FormId::PLAYER_REF, pistol, 1).unwrap();
+        assert_eq!(guest.coop_checkpoint_of(collar), CheckpointGear::Out);
+        remove(&mut guest, &ctx, &Args(&[ArgValue::Value(Value::Ref(container.0))])).unwrap();
+        assert_eq!(held(&mut guest, pistol), 0);
+        assert!(guest.coop_weapon_holds().is_empty());
+        if container == DM_CHECKPOINT {
+            assert_eq!(guest.coop_checkpoint_of(collar), CheckpointGear::In(container));
+            let back = Ctx { on: Some(container), ..ctx.clone() };
+            remove(&mut guest, &back, &Args(&[ArgValue::Value(Value::Ref(FormId::PLAYER_REF.0))])).unwrap();
+        } else {
+            // Opening the footlocker uses this personal checkout even without a host verdict.
+            assert_eq!(guest.coop_check_out(container), 1);
+        }
+        assert_eq!(guest.coop_check_out(container), 0);
+        assert_eq!(held(&mut guest, pistol), 1);
+        assert_eq!(guest.coop_checkpoint_of(collar), CheckpointGear::Out);
+    }
+}
+
+#[test]
+fn losing_weapon_checks_returns_only_the_casino_hold_and_leaves_the_collar_until_leave() {
+    let Some(dir) = data_dir() else { return };
+    let l = load(&dir);
+    let mut guest = game(&l);
+    guest.coop_guest = true;
+    let pistol = FormId(0x000E_3778);
+    let collar = FormId(0x0100_6E8F);
+    let locker = FormId(0x0012_7D84);
+    let footlocker = l.data.by_edid("HVStripContainer").unwrap();
+    for (container, code, count) in [(locker, 40, 1), (footlocker, -1, 2), (DM_CHECKPOINT, -1, 3)] {
+        guest.world.add_item(FormId::PLAYER_REF, pistol, count).unwrap();
+        assert_eq!(guest.coop_check_in(container, code, None), count);
+    }
+    let mut host = game(&l);
+    host.coop_rewards.on = true;
+    host.set_stage(FormId(0x0100_0FBF), 5);
+    guest.follow_story_gear(&host.story_gear());
+    let mut last = None;
+    for gift in &host.coop_rewards.gifts {
+        guest.take_coop_gift(gift, &mut last).unwrap();
+    }
+    guest.coop_skip_weapon_checks = true;
+    assert_eq!(guest.coop_weapon_holds(), [locker]);
+    for container in guest.coop_weapon_holds() {
+        guest.coop_check_out(container);
+    }
+    assert_eq!(held(&mut guest, pistol), 1);
+    assert_eq!(held(&mut guest, collar), 1);
+    assert!(guest.coop_checkpoint_gear.contains_key(&DM_CHECKPOINT));
+    assert!(guest.coop_checked.contains_key(&footlocker));
+    assert_eq!(guest.coop_check_out_on_leave(), (5, false));
+    assert_eq!(held(&mut guest, pistol), 6);
+    assert_eq!(held(&mut guest, collar), 0);
+    assert!(guest.coop_checked.is_empty());
+}
+
+#[test]
+fn dead_moneys_local_trap_and_host_strip_use_one_guest_hold() {
+    use fnv_game::functions::{lookup_name, Args, Ctx, Kind};
+    use fnv_script::vm::{ArgValue, Value};
+
+    let Some(dir) = data_dir() else { return };
+    let l = load(&dir);
+    let pistol = FormId(0x000E_3778);
+    let ctx = Ctx { unit: "test".into(), opcode: 0x10AD, on: Some(FormId::PLAYER_REF), self_ref: None, action_ref: None, quest: None, inst: None, in_condition: false };
+    let Some(Kind::Impl(remove_all_items)) = lookup_name("RemoveAllItems") else { panic!("missing RemoveAllItems") };
+    let args = [ArgValue::Value(Value::Ref(DM_CHECKPOINT.0))];
+
+    for host_first in [true, false] {
+        let mut guest = game(&l);
+        guest.coop_guest = true;
+        let before = guest.world.item_count(DM_CHECKPOINT, pistol).unwrap();
+        guest.world.add_item(FormId::PLAYER_REF, pistol, 1).unwrap();
+        if host_first {
+            assert_eq!(guest.coop_check_in(DM_CHECKPOINT, -1, None), 1);
+            guest.world.add_item(FormId::PLAYER_REF, pistol, 2).unwrap();
+        }
+        remove_all_items(&mut guest, &ctx, &Args(&args)).unwrap();
+        assert!(guest.coop_checked.contains_key(&DM_CHECKPOINT), "a host strip arriving after the trap sees an existing hold");
+        assert_eq!(guest.world.item_count(DM_CHECKPOINT, pistol).unwrap(), before);
+        let remaining = if host_first { 2 } else { 0 };
+        assert_eq!(held(&mut guest, pistol), remaining);
+        assert_eq!(guest.coop_check_out(DM_CHECKPOINT), 1);
+        assert_eq!(guest.coop_check_out(DM_CHECKPOINT), 0);
+        assert_eq!(held(&mut guest, pistol), remaining + 1);
+
+        // The host's return already arrived, but the guest's local script can still run
+        // before the next update of the host's locker inventory.
+        guest.world.add_item(DM_CHECKPOINT, pistol, 1).unwrap();
+        let return_ctx = Ctx { on: Some(DM_CHECKPOINT), ..ctx.clone() };
+        let return_args = [ArgValue::Value(Value::Ref(FormId::PLAYER_REF.0))];
+        remove_all_items(&mut guest, &return_ctx, &Args(&return_args)).unwrap();
+        assert_eq!(held(&mut guest, pistol), remaining + 1);
+        assert_eq!(guest.world.item_count(DM_CHECKPOINT, pistol).unwrap(), before + 1);
+    }
+}
+
+/// The host's own strip is told to its guests only into a container that gives them their own
+/// back when it is opened.
+#[test]
+fn the_host_announces_a_strip_only_into_a_strip_container() {
+    use fnv_game::functions::{lookup_name, Args, Ctx, Kind};
+    use fnv_script::vm::{ArgValue, Value};
+
+    let Some(dir) = data_dir() else { return };
+    let l = load(&dir);
+    let footlocker = l.data.by_edid("HVStripContainer").expect("the bunker's strip container");
+    let ctx = Ctx { unit: "test".into(), opcode: 0x10AD, on: Some(FormId::PLAYER_REF), self_ref: None, action_ref: None, quest: None, inst: None, in_condition: false };
+    let Some(Kind::Impl(remove_all_items)) = lookup_name("RemoveAllItems") else { panic!("missing RemoveAllItems") };
+    let args = [ArgValue::Value(Value::Ref(footlocker.0))];
+    for known in [true, false] {
+        let mut host = game(&l);
+        host.coop_effects = Some(Vec::new());
+        if !known {
+            host.strip_containers = Some([DM_CHECKPOINT].into_iter().collect());
+        }
+        host.world.add_item(FormId::PLAYER_REF, FormId(0x000E_3778), 1).unwrap();
+        remove_all_items(&mut host, &ctx, &Args(&args)).unwrap();
+        assert_eq!(host.coop_checkpoints.len(), usize::from(known), "told once: {known}");
+        assert_eq!(host.coop_checkpoint_holds.contains(&footlocker), known);
+    }
+}
+
+/// A host's loaded save says whether its player is stripped at Hidden Valley's container: the
+/// quest past the strip and things in the container, never one alone (a guest that waits for a
+/// return that cannot come would lose its gear for the session).
+#[test]
+fn a_loaded_host_is_stripped_by_its_quest_and_its_container() {
+    let Some(dir) = data_dir() else { return };
+    let l = load(&dir);
+    let footlocker = l.data.by_edid("HVStripContainer").expect("the bunker's strip container");
+    let quest = l.data.by_edid("VMS55").expect("Still in the Dark");
+    let empty = World::new(&l.forms, &l.refs, SimConfig::default());
+    let mut played = World::new(&l.forms, &l.refs, SimConfig::default());
+    played.add_item(footlocker, FormId(0x000E_3778), 1).unwrap();
+
+    let mut host = game(&l);
+    assert!(!host.coop_host_stripped_in(&played, footlocker), "before the strip");
+    host.quest(quest).stages_done.insert(1);
+    assert!(!host.coop_host_stripped_in(&empty, footlocker), "the gear taken out again");
+    assert!(host.coop_checkpoint_holds.is_empty());
+    assert!(host.coop_host_stripped_in(&played, footlocker), "between the strip and the footlocker");
+    assert!(host.coop_checkpoint_holds.contains(&footlocker), "recorded: opening it tells the guests");
+    assert!(!host.coop_host_stripped_in(&played, DM_CHECKPOINT), "Dead Money's is its own quest's");
+
+    let mut former_guest = game(&l);
+    former_guest.quest(quest).stages_done.insert(1);
+    former_guest.player.claims.done.entry(quest).or_default().insert(1);
+    former_guest.world.add_item(FormId::PLAYER_REF, FormId(0x000E_3778), 1).unwrap();
+    assert!(former_guest.coop_check_in(footlocker, -1, None) > 0);
+    assert!(former_guest.coop_strip_held_on_solo_load(footlocker));
+    assert!(former_guest.coop_host_stripped_in(&empty, footlocker));
+    assert!(former_guest.coop_checkpoint_holds.contains(&footlocker));
+
+    let lines = host.coop_strip_lines();
+    for (container, key) in [(footlocker, "bos"), (DM_CHECKPOINT, "dead-money")] {
+        let bit = fnv_game::coop_questlines::bit(fnv_game::coop_questlines::index(key).unwrap());
+        assert!(lines.iter().any(|(c, m)| *c == container && m & bit != 0), "{key}: {lines:X?}");
+    }
+}
+
+/// The Hidden Valley bunker's strip (bug 217): its container is found from the scripts, a
+/// guest's gear goes in and comes back, and a solo load keeps it only with shared progression
+/// in Still in the Dark, the own world past the strip and the footlocker open to it now or
+/// after the deal (`Game::coop_hidden_valley_kept_on_solo_load`).
+#[test]
+fn hidden_valleys_strip_holds_a_guests_gear_and_a_solo_load_keeps_it_only_at_that_state() {
+    let Some(dir) = data_dir() else { return };
+    let l = load(&dir);
+    let footlocker = l.data.by_edid("HVStripContainer").expect("the bunker's strip container");
+    let quest = l.data.by_edid("VMS55").expect("Still in the Dark");
+    assert!(fnv_game::coop::strip_containers_of(&l.data).contains(&footlocker), "the bunker's container is found from the scripts");
+
+    // A sharing guest stripped with the host: its own gear goes in, and comes back.
+    let mut guest = game(&l);
+    let pistol = FormId(0x000E_3778);
+    guest.world.add_item(FormId::PLAYER_REF, pistol, 1).unwrap();
+    assert!(guest.coop_check_in(footlocker, -1, None) > 0, "the guest hands over its own");
+    assert_eq!(held(&mut guest, pistol), 0);
+    assert!(guest.coop_weapon_holds().is_empty(), "the strip is no weapon hold: no door out gives it back");
+    assert!(guest.is_strip_container(footlocker));
+
+    // A solo load of that save: no shared progression, given back.
+    assert!(!guest.coop_strip_held_on_solo_load(footlocker), "no shared progression: given back");
+    guest.player.claims.done.entry(quest).or_default().insert(0);
+    assert!(!guest.coop_strip_held_on_solo_load(footlocker), "shared, but not at the strip in either world: given back");
+    // As the load finds it (run n217b2): the strip's stage claimed in the host's world, not
+    // yet replayed into this one (`replay_claims` runs with the engine's part of the load).
+    guest.player.claims.stages.entry(quest).or_default().push(fnv_game::coop_joint::ClaimedStage { stage: 1, line: None });
+    assert!(guest.coop_strip_held_on_solo_load(footlocker), "the strip's stage claimed, its replay still ahead: kept for the footlocker");
+    guest.player.claims.stages.clear();
+    assert!(!guest.coop_strip_held_on_solo_load(footlocker));
+    guest.quest(quest).stages_done.insert(1);
+    assert!(guest.coop_strip_held_on_solo_load(footlocker), "shared, past the strip, the deal ahead: kept for the footlocker");
+    // Past the deal: kept only while its own world's footlocker can be opened.
+    guest.quest(quest).stages_done.insert(10);
+    let open = guest.world.peek(footlocker).is_some_and(|s| s.enabled());
+    assert_eq!(guest.coop_strip_held_on_solo_load(footlocker), open, "past the deal: kept only with the footlocker open");
+    // Dead Money's rule is not asked for the base game's container, nor Hidden Valley's for Dead Money's.
+    assert!(!guest.coop_strip_held_on_solo_load(DM_CHECKPOINT), "not in Dead Money: given back");
+
+    assert_eq!(guest.coop_check_out(footlocker), 1, "the footlocker gives its own back");
+    assert_eq!(held(&mut guest, pistol), 1);
 }
 
 /// A quest the host fails (a Fail Quest stage) is kept for its guests, as a completion

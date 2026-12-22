@@ -796,7 +796,10 @@ impl crate::game::GameSnapshot {
         }
         Character::of(&now.player).put_on(&mut self.player);
         // The checkpoints' records go with the inventory they were taken from:
-        // a guest saved inside the Sierra Madre has its items back at the way out.
+        // a guest saved inside the Sierra Madre has its items back at the way out
+        // (a solo load of that save keeps them held only with shared progression at that
+        // quest state, `Game::coop_strip_kept_on_solo_load`, else gives them back; a real
+        // leave from a host's game asks the same rule before its save: `Game::coop_check_out_on_leave`).
         self.coop_checked = now.coop_checked.clone();
         self.coop_checkpoint_gear = now.coop_checkpoint_gear.clone();
         // The player's effects as they are now, numbered after this game's own.
@@ -1616,6 +1619,16 @@ fn story_speakers(data: &GameData) -> std::collections::HashMap<FormId, Vec<Form
     out
 }
 
+/// The form-type code of a weapon (the casinos' and the Fort's weapon checks).
+pub const WEAPON_TYPE: i32 = 40;
+
+/// Whether a `RemoveAllTypedItems` type code is a weapon check's hand-over, the only kind
+/// the guests answer with the host: weapons. Not -1 (everything: Dead Money's whole-gear
+/// strip), 0, nor another type (a mod's ammo or aid sorter).
+pub fn is_typed_weapon_check(code: i32) -> bool {
+    code == WEAPON_TYPE
+}
+
 /// A co-op guest at the host's checkpoint (observed: buckallobill, in game, FNV 1.4.0.525; `Game::coop_checked`):
 /// a Strip casino's weapon check took the host's player's weapons into a container, all
 /// but those in an exception list (the guard's dialogue result, `RemoveAllTypedItems`
@@ -1630,7 +1643,8 @@ impl Game<'_> {
     /// Hand over this player's items of form type `code` (-1: all), but those in
     /// `except` (a form list), to checkpoint `container`; what it took, counted.
     pub fn coop_check_in(&mut self, container: FormId, code: i32, except: Option<FormId>) -> i32 {
-        if code == 0 {
+        // A local checkpoint can take several types. Leave whole-gear strips (-1) alone.
+        if code == 0 || (self.coop_guest && self.coop_skip_weapon_checks && code > 0) {
             return 0;
         }
         let except = except.map(|l| crate::functions::refs::list_members(self, l)).unwrap_or_default();
@@ -1639,12 +1653,16 @@ impl Game<'_> {
         let forms = self.world.forms;
         let stacks: Vec<(FormId, i32)> = self.world.peek(FormId::PLAYER_REF).and_then(|s| s.inventory.as_ref()).map(|i| i.iter().collect()).unwrap_or_default();
         let mut took = 0;
+        let carried = stacks.len();
+        let (mut other_type, mut kept) = (0, 0);
         for (item, n) in stacks {
             let Some(it) = forms.item(item) else { continue };
             if it.non_playable_biped() || except.contains(&item) || self.world.is_quest_item(item) {
+                kept += 1;
                 continue;
             }
             if code != -1 && forms.sig(item).as_ref().and_then(crate::functions::items::form_type_code) != Some(code) {
+                other_type += 1;
                 continue;
             }
             let Ok(inv) = self.world.inventory_mut(FormId::PLAYER_REF) else { continue };
@@ -1655,7 +1673,203 @@ impl Game<'_> {
                 held.push((item, c, extra));
             }
         }
+        tracing::info!("co-op: checkpoint {container}: {carried} stack(s) carried, {took} item(s) handed over (type {code}); {other_type} of another type, {kept} kept (excepted, quest or unplayable armour)");
         took
+    }
+
+    /// Give this player back everything every checkpoint holds of its; how many. Only for a
+    /// real leave from a host's game (it left the lobby, or the link to the host is gone:
+    /// nobody else will). Dead Money's whole-gear strip container is one of them: its own
+    /// return is the host's story (SCPT 0x01013FB4), which a player that is no guest any more
+    /// never plays, so what it holds comes back with the rest [design: a guest keeps its items
+    /// when it leaves a host; they are missing only while it is in the add-on]. A solo load
+    /// decides each strip by its own rule instead ([`Game::coop_check_out_on_solo_load`]).
+    pub fn coop_check_out_all(&mut self) -> i32 {
+        let all = self.coop_held_checkpoints();
+        self.coop_recover_checkpoints(all)
+    }
+
+    /// Recover checkpoints that this world cannot play the way out of, after a solo load
+    /// has replayed the character's claimed quest stages.
+    pub fn coop_check_out_on_solo_load(&mut self) -> i32 {
+        let mut lost = self.coop_held_checkpoints();
+        lost.retain(|&c| !self.coop_strip_held_on_solo_load(c));
+        self.coop_recover_checkpoints(lost)
+    }
+
+    fn coop_held_checkpoints(&self) -> BTreeSet<FormId> {
+        self.coop_checked.keys().chain(self.coop_checkpoint_gear.keys()).copied().collect()
+    }
+
+    fn coop_recover_checkpoints(&mut self, containers: BTreeSet<FormId>) -> i32 {
+        // The add-on's gear the host's story handed this player stays in the add-on: with the
+        // host gone, nothing takes it off, so it goes before the items come back
+        // (what the way out's NVDLC01MQ03 stage 100 and the story gear do for a guest that
+        // stays) [design].
+        let me = FormId::PLAYER_REF;
+        let mut taken_off: Vec<String> = Vec::new();
+        for container in &containers {
+            for (item, n) in self.coop_checkpoint_gear.remove(container).unwrap_or_default() {
+                self.coop_story_gear.remove(&item);
+                let _ = self.world.lock_equip(me, item, None);
+                let _ = self.world.unequip(me, item);
+                let _ = self.world.remove_item(me, item, n.max(1));
+                taken_off.push(format!("{} x{}", self.data.name(item), n.max(1)));
+            }
+        }
+        if !taken_off.is_empty() {
+            tracing::info!("co-op: the add-on's gear taken off this player as it leaves: {} item(s): {}", taken_off.len(), taken_off.join(", "));
+        }
+        containers.into_iter().map(|c| self.coop_check_out(c)).sum()
+    }
+
+    /// Whether a solo load of a guest's save made inside the Sierra Madre keeps Dead Money's
+    /// strip and the add-on's gear (the items come back at the way out): only when the
+    /// character shared quest progress there (its claim ledger, `coop_joint::ClaimLedger`,
+    /// has the bunker quest NVDLC01MQ01) and its own world is at that state now (NVDLC01MQ01
+    /// stage 5 done, where the bunker takes the items and hands the collar; NVDLC01MQ03 stage
+    /// 100, the way out, not done) [observed: DeadMoney.esm QUST and SCPT records]. Otherwise
+    /// its own world has no way out to play, so the load returns the add-on's held items
+    /// ([`Game::coop_check_out_on_solo_load`]) and nobody is soft-locked [design, owner 2026-12-09: strip kept on a solo load only with shared progression at that quest state, so nobody is soft-locked].
+    pub fn coop_strip_kept_on_solo_load(&self) -> bool {
+        let (Some(bunker), Some(way_out)) = (self.data.by_edid("NVDLC01MQ01"), self.data.by_edid("NVDLC01MQ03")) else { return false };
+        let claims = &self.player.claims;
+        let shared = claims.done.contains_key(&bunker) || claims.stages.contains_key(&bunker);
+        let done = |q: FormId, stage: i32| self.quests.get(&q).is_some_and(|st| st.stages_done.contains(&stage));
+        strip_kept_on_solo_load(shared, done(bunker, 5), done(way_out, 100))
+    }
+
+    /// Whether a solo load of a guest's save keeps what strip container `container` holds
+    /// of this player: Hidden Valley's by [`Game::coop_hidden_valley_kept_on_solo_load`],
+    /// Dead Money's by [`Game::coop_strip_kept_on_solo_load`], any other
+    /// strip never, so nobody is soft-locked [design, owner 2026-12-09: strip kept on a solo
+    /// load only with shared progression at that quest state, so nobody is soft-locked].
+    pub fn coop_strip_held_on_solo_load(&self, container: FormId) -> bool {
+        if self.data.by_edid("HVStripContainer") == Some(container) {
+            return self.coop_hidden_valley_kept_on_solo_load();
+        }
+        self.data.by_edid("NVDLC01PlayerEquipmentContainerRef") == Some(container) && self.coop_strip_kept_on_solo_load()
+    }
+
+    /// Whether a solo load of a guest's save made in the Hidden Valley bunker after the
+    /// Brotherhood took its gear keeps it held (it comes back when the player opens the
+    /// bunker's strip container, as the base game's footlocker): only when the character
+    /// shared quest progress there (its claim ledger has Still in the Dark, VMS55), its own
+    /// world is at that state (VMS55 stage 1 or 2 done, set where the escort's box takes
+    /// the gear) and that world can still open the container (HVStripContainer enabled,
+    /// or VMS55 stage 10 not done yet: the deal's line enables it) [observed: FalloutNV.esm
+    /// SCPT 0x0015E57A, INFO 0x000E2849, INFO 0x0016329B, SCPT 0x00176982, script records].
+    /// Otherwise it gives the gear back ([`hidden_valley_strip_kept_on_solo_load`]).
+    pub fn coop_hidden_valley_kept_on_solo_load(&self) -> bool {
+        let Some(quest) = self.data.by_edid("VMS55") else { return false };
+        let claims = &self.player.claims;
+        let shared = claims.done.contains_key(&quest) || claims.stages.contains_key(&quest);
+        // A stage claimed in the host's world counts as reached here: the claims replay with
+        // the load (`replay_claims`), so this world's own stage may not be set yet.
+        let claimed = |stage: i32| claims.done.get(&quest).is_some_and(|d| d.contains(&stage)) || claims.stages.get(&quest).is_some_and(|v| v.iter().any(|c| c.stage == stage));
+        let done = |stage: i32| claimed(stage) || self.quests.get(&quest).is_some_and(|st| st.stages_done.contains(&stage));
+        let open = self.data.by_edid("HVStripContainer").and_then(|c| self.world.peek(c)).is_some_and(|s| s.enabled());
+        hidden_valley_strip_kept_on_solo_load(shared, done(1) || done(2), done(10), open)
+    }
+
+    /// Whether `container` is one of the load order's whole-gear strip containers
+    /// ([`strip_containers_of`]).
+    pub fn is_strip_container(&mut self, container: FormId) -> bool {
+        let data = self.data;
+        self.strip_containers.get_or_insert_with(|| strip_containers_of(data)).contains(&container)
+    }
+
+    /// The load order's whole-gear strip containers ([`strip_containers_of`]).
+    pub fn coop_strip_containers(&mut self) -> BTreeSet<FormId> {
+        let data = self.data;
+        self.strip_containers.get_or_insert_with(|| strip_containers_of(data)).clone()
+    }
+
+    /// The strip containers whose story is a questline a guest can sit out, each with that
+    /// quest's lines (Hidden Valley's VMS55, Dead Money's NVDLC01MQ01): a guest that sits one
+    /// out plays its own story there and is not stripped with the host [design].
+    pub fn coop_strip_lines(&self) -> Vec<(FormId, crate::coop_questlines::Mask)> {
+        [("HVStripContainer", "VMS55"), ("NVDLC01PlayerEquipmentContainerRef", "NVDLC01MQ01")]
+            .into_iter()
+            .filter_map(|(container, quest)| Some((self.data.by_edid(container)?, self.coop_questlines().lines_of(self.data.by_edid(quest)?))))
+            .collect()
+    }
+
+    /// The host's: whether its player's gear is in strip container `container` of the played
+    /// `world`: this run saw it go in, or a loaded save stands between the strip and the way out
+    /// by its quest (VMS55 stage 1 or 2 done; NVDLC01MQ01 stage 5 done and NVDLC01MQ03 stage 100
+    /// not) with things in the container. Read from a save, it is recorded, so the container
+    /// giving the host's back tells the guests. Any other container a save holds things in is
+    /// not known for a strip: its guests get their own back rather than wait for nothing [design].
+    pub fn coop_host_stripped_in(&mut self, world: &fnv_sim::World<'_>, container: FormId) -> bool {
+        if self.coop_checkpoint_holds.contains(&container) {
+            return true;
+        }
+        let is = |edid: &str| self.data.by_edid(edid) == Some(container);
+        let done = |quest: &str, stage: i32| self.data.by_edid(quest).and_then(|q| self.quests.get(&q)).is_some_and(|st| st.stages_done.contains(&stage));
+        let at_strip = if is("HVStripContainer") {
+            done("VMS55", 1) || done("VMS55", 2)
+        } else {
+            is("NVDLC01PlayerEquipmentContainerRef") && done("NVDLC01MQ01", 5) && !done("NVDLC01MQ03", 100)
+        };
+        // A former guest can host a save whose strip is in its personal hold.
+        let stripped = at_strip && (self.coop_checked.contains_key(&container)
+            || world.peek(container).and_then(|s| s.inventory.as_ref()).is_some_and(|i| i.iter().any(|(_, n)| n > 0)));
+        if stripped {
+            self.coop_checkpoint_holds.insert(container);
+        }
+        stripped
+    }
+
+    /// Whether a real leave from a host's game keeps Dead Money's strip and the add-on's gear:
+    /// the same rule as a solo load ([`Game::coop_strip_kept_on_solo_load`]), asked of the
+    /// world the leaving save loads into. That is the character's own world with its claimed
+    /// stages replayed ([`Game::replay_claims`]), so the claim ledger answers: it shared the
+    /// bunker quest and claimed NVDLC01MQ01 stage 5 (where the bunker takes the items and
+    /// hands the collar), and did not claim the way out (NVDLC01MQ03 stage 100). Its own
+    /// world then stands at that quest state, and its story gives the items back at the way
+    /// out, as in the base game. With no such claim its own world has no way out to play, so
+    /// the leave gives everything back [design, owner 2026-12-09: strip kept on a solo load only with shared progression at that quest state, so nobody is soft-locked].
+    /// The load asks again with the world it really has
+    /// ([`Game::coop_strip_kept_on_solo_load`]): an own world already past the way out
+    /// gives everything back there.
+    pub fn coop_strip_kept_on_leave(&self) -> bool {
+        let (Some(bunker), Some(way_out)) = (self.data.by_edid("NVDLC01MQ01"), self.data.by_edid("NVDLC01MQ03")) else { return false };
+        let claims = &self.player.claims;
+        let claimed = |q: FormId, stage: i32| {
+            claims.done.get(&q).is_some_and(|done| done.contains(&stage)) || claims.stages.get(&q).is_some_and(|waiting| waiting.iter().any(|c| c.stage == stage))
+        };
+        let shared = claims.done.contains_key(&bunker) || claims.stages.contains_key(&bunker);
+        strip_kept_on_solo_load(shared, claimed(bunker, 5), claimed(way_out, 100))
+    }
+
+    /// A real leave from a host's game (it left the lobby, or the link to the host is gone):
+    /// what the checkpoints give this player back, and whether the strip stays. The weapon
+    /// checks always give their own back. Dead Money's strip and the add-on's gear stay only
+    /// under [`Game::coop_strip_kept_on_leave`]; otherwise everything comes back
+    /// ([`Game::coop_check_out_all`]).
+    pub fn coop_check_out_on_leave(&mut self) -> (i32, bool) {
+        if !self.coop_strip_kept_on_leave() {
+            return (self.coop_check_out_all(), false);
+        }
+        let mut returned = self.coop_held_checkpoints();
+        if let Some(kept) = self.data.by_edid("NVDLC01PlayerEquipmentContainerRef") {
+            returned.remove(&kept);
+        }
+        (self.coop_recover_checkpoints(returned), true)
+    }
+
+    /// The checkpoints that hold this player's weapons: not the whole-gear strip
+    /// containers ([`strip_containers_of`]), which give theirs back with the host's
+    /// (or, in a game of its own, when the player opens the container or its story does).
+    pub fn coop_weapon_holds(&mut self) -> Vec<FormId> {
+        // Asked every frame, in solo too: the scripts are not scanned for a game that holds nothing.
+        if self.coop_checked.is_empty() {
+            return Vec::new();
+        }
+        let data = self.data;
+        let strip = self.strip_containers.get_or_insert_with(|| strip_containers_of(data));
+        self.coop_checked.keys().copied().filter(|c| !strip.contains(c)).collect()
     }
 
     /// Give this player back what checkpoint `container` holds of its; how many. The
@@ -1697,6 +1911,24 @@ pub enum CheckpointGear {
     Out,
 }
 
+/// [`Game::coop_strip_kept_on_solo_load`] (pure): the strip stays only with shared progression
+/// in the add-on and the own world between the bunker and the way out.
+pub fn strip_kept_on_solo_load(shared: bool, bunker_done: bool, way_out_done: bool) -> bool {
+    shared && bunker_done && !way_out_done
+}
+
+/// [`Game::coop_hidden_valley_kept_on_solo_load`] (pure): the strip stays only with shared
+/// progression in Still in the Dark, the own world past the strip, and the strip container
+/// open to it now or later (the deal still ahead).
+pub fn hidden_valley_strip_kept_on_solo_load(shared: bool, stripped: bool, deal_done: bool, container_enabled: bool) -> bool {
+    shared && stripped && (container_enabled || !deal_done)
+}
+
+/// Whether a checkpoint's type code is a whole-gear strip (`RemoveAllItems`: -1, everything).
+pub fn is_whole_gear_strip(code: i32) -> bool {
+    code == -1
+}
+
 /// The containers the load order's scripts put the player's whole inventory in: a
 /// `player.RemoveAllItems <container>` call (Dead Money's bunker, SCPT 0x0100C59E into
 /// NVDLC01PlayerEquipmentContainerRef 0x0100EFCC; FalloutNV.esm SCPT 0x0015E57A and INFO
@@ -1720,6 +1952,133 @@ pub fn strip_containers_of(data: &GameData) -> BTreeSet<FormId> {
         });
     }
     out
+}
+
+/// One weapon check in the data: a script result that puts the player's items of a form type
+/// into a container (`player.RemoveAllTypedItems <container> .. <type> <exception list>`),
+/// as the Strip casinos' guards do. `parts` are its calls in source order: calls of one type
+/// are alternatives (the list picked when the player's Sneak is high first, the other list
+/// last), calls of
+/// different types all apply [hypothesis: read from the load order's scripts by
+/// `weapon_checks_of`, not checked in play; docs/spec-notes/coop-weapon-check.md].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WeaponCheck {
+    pub container: FormId,
+    pub parts: Vec<(i32, Option<FormId>)>,
+}
+
+impl WeaponCheck {
+    /// What a player hands over: per type the first alternative with high Sneak, else the last.
+    pub fn plan(&self, high_sneak: bool) -> Vec<(i32, Option<FormId>)> {
+        let mut codes: Vec<i32> = Vec::new();
+        for (c, _) in &self.parts {
+            if !codes.contains(c) {
+                codes.push(*c);
+            }
+        }
+        codes
+            .into_iter()
+            .filter_map(|code| {
+                let mut alts = self.parts.iter().filter(|(c, _)| *c == code);
+                if high_sneak { alts.next() } else { alts.next_back() }.copied()
+            })
+            .collect()
+    }
+}
+
+/// Every weapon check the load order's scripts make on the player ([`WeaponCheck`]), by container.
+pub fn weapon_checks_of(data: &GameData) -> Vec<WeaponCheck> {
+    use fnv_script::ir::Stmt;
+    let typed = data.table.by_name("RemoveAllTypedItems");
+    let mut out: Vec<WeaponCheck> = Vec::new();
+    for c in &data.units {
+        let mut calls: Vec<(FormId, i32, Option<FormId>)> = Vec::new();
+        c.program.walk(&mut |s| {
+            let Stmt::Call { call } = s else { return };
+            if Some(call.opcode) != typed || !matches!(call.on.and_then(|r| c.unit.slot(r)), Some(RefSlot::Form(f)) if f == FormId::PLAYER_REF.0) {
+                return;
+            }
+            let form = |a: Option<&Arg>| match a {
+                Some(Arg::Ref(r)) => match c.unit.slot(*r) {
+                    Some(RefSlot::Form(f)) if f != 0 => Some(FormId(f)),
+                    _ => None,
+                },
+                _ => None,
+            };
+            let num = |a: Option<&Arg>| match a {
+                Some(Arg::Int(i)) => Some(*i),
+                Some(Arg::Float(f)) => Some(*f as i32),
+                _ => None,
+            };
+            // Weapons only (type 40): the casinos' check; a mod's sorting of other types into a container is not one.
+            if let (Some(container), Some(code @ 40)) = (form(call.args.first()), num(call.args.get(3))) {
+                calls.push((container, code, form(call.args.get(4))));
+            }
+        });
+        for (container, ..) in calls.clone() {
+            let parts: Vec<(i32, Option<FormId>)> = calls.iter().filter(|c| c.0 == container).map(|c| (c.1, c.2)).collect();
+            let check = WeaponCheck { container, parts };
+            if !out.contains(&check) {
+                out.push(check);
+            }
+        }
+    }
+    out
+}
+
+/// Whether the host's player counts as checked at a weapon check's container: `recorded`,
+/// this run saw the check put its items there and not give them back
+/// ([`Game::coop_checkpoint_holds`]); `held`, what the container holds now, each stack's form
+/// type code ([`crate::functions::items::form_type_code`]) and count. A run started by loading
+/// a save has no record: the save's world says it, a container that holds weapons holds the
+/// host's (the check's container takes nothing else, and the door out empties it).
+pub fn host_checked_at(recorded: bool, held: impl IntoIterator<Item = (Option<i32>, i32)>) -> bool {
+    recorded || held.into_iter().any(|(code, n)| n > 0 && code == Some(WEAPON_TYPE))
+}
+
+/// What `container` holds in `world`: each stack's form type code and count.
+fn held_stacks(world: &fnv_sim::World<'_>, container: FormId) -> Vec<(Option<i32>, i32)> {
+    let forms = world.forms;
+    world
+        .peek(container)
+        .and_then(|s| s.inventory.as_ref())
+        .map(|i| i.iter().map(|(item, n)| (forms.sig(item).as_ref().and_then(crate::functions::items::form_type_code), n)).collect())
+        .unwrap_or_default()
+}
+
+impl Game<'_> {
+    /// The host's: whether its player handed over its weapons at checkpoint `container` and
+    /// has not got them back ([`host_checked_at`]). A hold read from the container alone (a
+    /// loaded save's) is recorded, so the door out tells the guests of its give-back as after
+    /// a check this run saw.
+    pub fn coop_host_checked(&mut self, container: FormId) -> bool {
+        let held = held_stacks(&self.world, container);
+        self.coop_host_checked_held(container, held)
+    }
+
+    /// [`Game::coop_host_checked`] read from `world`, the played world, when this game's own
+    /// world is not in place (the engine's systems hold the played world apart from the
+    /// script runtime's game and swap it in only for a script's run).
+    pub fn coop_host_checked_in(&mut self, world: &fnv_sim::World<'_>, container: FormId) -> bool {
+        let held = held_stacks(world, container);
+        self.coop_host_checked_held(container, held)
+    }
+
+    fn coop_host_checked_held(&mut self, container: FormId, held: Vec<(Option<i32>, i32)>) -> bool {
+        let recorded = self.coop_checkpoint_holds.contains(&container);
+        let checked = host_checked_at(recorded, held);
+        if checked && !recorded {
+            self.coop_checkpoint_holds.insert(container);
+        }
+        checked
+    }
+
+    /// This player's own hand-over for `check` (its Sneak picks the exception list): how many
+    /// items it handed over.
+    pub fn coop_weapon_check_in(&mut self, check: &WeaponCheck) -> i32 {
+        let high = crate::functions::actor::actor_value(self, FormId::PLAYER_REF, crate::actor_values::SNEAK).unwrap_or(0.0) >= 50.0;
+        check.plan(high).into_iter().map(|(code, except)| self.coop_check_in(check.container, code, except)).sum()
+    }
 }
 
 /// An add-on whose story takes the player's whole inventory into a container (Dead
@@ -1760,6 +2119,40 @@ impl Game<'_> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_solo_load_with_shared_progression_at_the_add_ons_state_keeps_the_strip() {
+        assert!(super::strip_kept_on_solo_load(true, true, false));
+    }
+
+    #[test]
+    fn a_solo_load_in_hidden_valley_keeps_the_strip_only_with_shared_progression_and_a_way_to_the_gear() {
+        use super::hidden_valley_strip_kept_on_solo_load as kept;
+        assert!(kept(true, true, false, false), "shared, stripped, the deal (which opens the container) still ahead");
+        assert!(kept(true, true, true, true), "shared, past the deal, the container open");
+        assert!(!kept(false, true, false, true), "no shared progression: its own world never stripped it");
+        assert!(!kept(true, false, false, true), "shared, but its own world is not past the strip");
+        assert!(!kept(true, true, true, false), "past the deal with the container shut: no way to the gear");
+    }
+
+    #[test]
+    fn only_remove_all_items_is_a_whole_gear_strip() {
+        assert!(super::is_whole_gear_strip(-1));
+        assert!(!super::is_whole_gear_strip(40));
+        assert!(!super::is_whole_gear_strip(0));
+    }
+
+    #[test]
+    fn a_solo_load_without_shared_progression_gives_everything_back() {
+        assert!(!super::strip_kept_on_solo_load(false, true, false), "its own world went through the bunker on its own: no claims");
+        assert!(!super::strip_kept_on_solo_load(false, false, false));
+    }
+
+    #[test]
+    fn a_solo_load_whose_own_world_is_not_at_that_state_gives_everything_back() {
+        assert!(!super::strip_kept_on_solo_load(true, false, false), "shared, but its own world never reached the bunker");
+        assert!(!super::strip_kept_on_solo_load(true, true, true), "shared, but its own world is past the way out");
+    }
+
     /// #6942: a vendor whose trade topic is learned only by AddTopic (Cliff Briscoe's
     /// shape: a top-level question adds a topic, which adds the trade topic) is reached by
     /// a guest through both; a line that adds the trade topic but runs a script, or leads
@@ -1814,6 +2207,44 @@ mod tests {
         };
         assert!(super::says_nothing(&compiled(Vec::new())));
         assert!(!super::says_nothing(&compiled(vec![Stmt::Return])));
+    }
+
+    /// A host that loads a save starts a new run with no record of its checks: the save's
+    /// world says whether its player is disarmed at a container.
+    #[test]
+    fn the_host_counts_as_checked_by_this_runs_record_or_by_the_weapons_the_container_holds() {
+        use super::{host_checked_at, WEAPON_TYPE};
+        // This run saw the check: checked, even with nothing to hand over.
+        assert!(host_checked_at(true, []));
+        // A save loaded with the host inside and disarmed: its weapons are in the container.
+        assert!(host_checked_at(false, [(Some(47), 30), (Some(WEAPON_TYPE), 1)]));
+        // A save loaded with the host outside, or inside and never checked: the container
+        // holds no weapon (nothing, other things, or a stack taken out again).
+        assert!(!host_checked_at(false, []));
+        assert!(!host_checked_at(false, [(Some(47), 30), (None, 1), (Some(WEAPON_TYPE), 0)]));
+    }
+
+    #[test]
+    fn only_a_typed_hand_over_is_a_weapon_check_not_the_whole_gear_strip() {
+        assert!(super::is_typed_weapon_check(40));
+        assert!(!super::is_typed_weapon_check(47), "a mod's ammo sorter is no weapon check");
+        assert!(!super::is_typed_weapon_check(-1), "Dead Money's RemoveAllItems");
+        assert!(!super::is_typed_weapon_check(0));
+    }
+
+    #[test]
+    fn a_weapon_check_hands_over_the_list_its_sneak_picks_per_type() {
+        use super::WeaponCheck;
+        use fnv_sim::FormId;
+        let c = FormId(1);
+        let (a, b) = (Some(FormId(2)), Some(FormId(3)));
+        // Made-up forms (the test needs no data): two alternatives of one type.
+        let gate = WeaponCheck { container: c, parts: vec![(40, a), (40, b)] };
+        assert_eq!(gate.plan(true), vec![(40, a)]);
+        assert_eq!(gate.plan(false), vec![(40, b)]);
+        // Different types all apply.
+        let fort = WeaponCheck { container: c, parts: vec![(40, None), (47, None)] };
+        assert_eq!(fort.plan(false), vec![(40, None), (47, None)]);
     }
 
     #[test]

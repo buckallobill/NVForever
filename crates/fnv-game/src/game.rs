@@ -2729,6 +2729,8 @@ pub struct Game<'a> {
     /// quests, so this player talks only to trade, to play and to change chips at a casino's
     /// cashier ([`Game::guest_lines`]) and no script starts a conversation with it.
     pub coop_guest: bool,
+    /// This guest's host did not agree to casino weapon checks. Local dialogue must skip them too.
+    pub coop_skip_weapon_checks: bool,
     pub coop_no_friendly_fire: bool,
     /// The host's roster, for hit presentation on a guest.
     pub coop_hit_companions: std::collections::BTreeSet<FormId>,
@@ -2886,7 +2888,8 @@ pub struct Game<'a> {
     /// given back). Taken by the engine each frame.
     pub coop_checkpoints: Vec<(FormId, i32, Option<FormId>, bool)>,
     /// The host's: the containers a checkpoint put the player's items in, until they are
-    /// given back.
+    /// given back. Not kept in a save: a loaded one's is read from the container
+    /// (`Game::coop_host_checked`).
     pub coop_checkpoint_holds: BTreeSet<FormId>,
     /// A guest's: what each checkpoint holds of this player's, by container, until the
     /// host gets its own back (design: guests kept their guns in the
@@ -4558,6 +4561,7 @@ impl<'a> Game<'a> {
             coop_trigger_spent: BTreeSet::new(),
             coop_trigger_run: None,
             coop_guest: false,
+            coop_skip_weapon_checks: false,
             coop_no_friendly_fire: false,
             coop_hit_companions: Default::default(),
             coop_disarms: BTreeSet::new(),
@@ -5038,12 +5042,19 @@ impl<'a> Game<'a> {
             return false;
         };
         if self.quest(q).stages_done.contains(&stage) && !def.repeated_stages() {
+            // Co-op: what a replay of this stage muted is handed out here, at the
+            // original's own hand-out point (`Game::coop_pay_owed`).
+            self.coop_pay_owed(q, stage);
             self.emit(EventKind::StageIgnored { quest: q, stage, reason: "already_done" });
             return false;
         }
         // Completed before this call, and not by a fail: a Fail Quest flag of this stage
         // leaves it so (above, #8576).
         let was_completed = self.quests.get(&q).is_some_and(|s| s.completed && !s.failed);
+        // The stage's script runs (again): its own lines give what a replay owed.
+        if !self.coop_replaying {
+            self.coop_forget_owed(q, stage);
+        }
         if !self.quest(q).completed {
             self.start_quest(q);
         }

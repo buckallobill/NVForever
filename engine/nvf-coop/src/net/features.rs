@@ -11,6 +11,7 @@ pub(super) const RESTART: u32 = 5908;
 pub(super) const PARTY_GUEST_MENU: u32 = 8122;
 pub(super) const ITEM_USE: u32 = 7758;
 pub(super) const CHAT: u32 = 8124;
+pub(super) const WEAPON_CHECK: u32 = 5189;
 const LIMIT: usize = 128;
 const LOCAL: &[Feature] = include!(concat!(env!("OUT_DIR"), "/features.rs"));
 const _: () = assert!(LOCAL.len() <= LIMIT);
@@ -22,6 +23,7 @@ pub fn feature_name(id: u32) -> Option<&'static str> {
         JOIN_DIAG => Some("Join Diagnostics"),
         RESTART => Some("Host Restart Notice"),
         GUEST_PLACE => Some("Guest Placement"),
+        WEAPON_CHECK => Some("Casino Weapon Check"),
         6009 => Some("Shared Scene Skip"),
         6382 => Some("Destroyed Doors"),
         6661 => Some("Code Mod Sync"),
