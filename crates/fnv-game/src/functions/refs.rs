@@ -13,7 +13,7 @@ use fnv_sim::FormId;
 /// `Disable 1` holds the reference ([`FADE_OUT_HOLD`]) ends the hold and fades it back.
 pub fn enable(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
     let r = ctx.subject()?;
-    if has_enable_parent(g, r) {
+    if host_controls_enable(g, r) || has_enable_parent(g, r) {
         return none();
     }
     enable_ref(g, r, a.num_or(0, 1.0) != 0.0)
@@ -73,7 +73,7 @@ pub fn disable(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
     if g.spend_perk_trigger(r) {
         return none();
     }
-    if has_enable_parent(g, r) {
+    if host_controls_enable(g, r) || has_enable_parent(g, r) {
         return none();
     }
     disable_ref(g, r, a.num_or(0, 0.0) != 0.0)
@@ -141,6 +141,12 @@ pub(crate) fn drop_orders(g: &mut Game, r: FormId) {
     g.drop_weapon_use(r);
     g.senses.looks.remove(&r);
     g.walk_up_greets.remove(&r);
+}
+
+/// A guest's periodic quest scripts leave placed references' enable state to the host [design: the host owns the world's placed references,
+/// docs/spec-notes/coop-guest-quest-enables.md].
+pub(crate) fn host_controls_enable(g: &Game, r: FormId) -> bool {
+    g.coop_guest && g.guest_quest_pass && g.world.placed.get(r).is_some()
 }
 
 /// A reference whose enable state is its enable parent's: Enable and Disable called on
