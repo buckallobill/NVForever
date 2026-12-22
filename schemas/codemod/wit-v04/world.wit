@@ -232,7 +232,7 @@ interface movement-control {
         // No nearer for a while (a wall, a car in the way) or too long about it.
         blocked,
         // The player took the controls back (a movement key or Jump), a menu, a seat or
-        // something else that holds the player, a stun, or another walk took over.
+        // something else that holds the player, a stun, a hit, a fall, or another walk took over.
         let-go,
     }
 

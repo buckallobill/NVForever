@@ -1184,6 +1184,9 @@ pub struct HitFeedback {
     pub target: Option<(String, f32, f32, f32)>,
     /// Hits the player took since [`player_flinch`] last looked.
     pub player_hits: Vec<PlayerHit>,
+    /// All the hits [`player_flinch`] has read (wrapping): a walk a code mod asked for
+    /// ends on a new one (`codemod_p4a`).
+    pub player_hits_counted: u32,
     /// Hits the player took since the code mods were last told (`hit-taken`,
     /// `codemod_p4a`), at most [`PLAYER_HITS_KEPT`].
     pub player_hits_for_mods: Vec<PlayerHitAt>,
@@ -3347,6 +3350,7 @@ fn player_flinch(mut c: ResMut<Combat>, mut feedback: ResMut<HitFeedback>, mut p
     let no_stagger = tweaks.is_some_and(|t| t.no_player_stagger);
     let c = &mut *c;
     let now = c.time;
+    feedback.player_hits_counted = feedback.player_hits_counted.wrapping_add(feedback.player_hits.len() as u32);
     for h in std::mem::take(&mut feedback.player_hits) {
         let since = c.flinch_end.map(|end| now - end);
         if no_stagger || now < c.flinch_until || !damage::staggers(&c.tuning, h.crippled, h.part_crippled, h.torso_crippled, since) {

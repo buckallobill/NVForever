@@ -1880,11 +1880,34 @@ impl ModWalk {
     }
 }
 
+/// Off the ground this long (seconds) is a fall, not a step down.
+const WALK_AIRBORNE: f32 = 0.3;
+
+/// What has happened to the player's body while walked: hits and time off the ground.
+#[derive(Default)]
+struct WalkWatch {
+    hits: u32,
+    airborne: f32,
+}
+
+impl WalkWatch {
+    /// Whether the walk under way is over: a new hit, or a fall. `hits` is the running count.
+    fn ends(&mut self, walking: bool, hits: u32, grounded: bool, dt: f32) -> bool {
+        let hit = walking && hits != self.hits;
+        self.hits = hits;
+        self.airborne = if grounded || !walking { 0.0 } else { self.airborne + dt };
+        hit || self.airborne > WALK_AIRBORNE
+    }
+}
+
 fn drive_walk(
     time: Res<Time>,
     bridge: Option<Res<Phase4aBridge>>,
     frame: Option<Res<MotionFrame>>,
+    phys: Option<Res<PhysState>>,
+    hits: Option<Res<crate::combat::HitFeedback>>,
     player: Option<ResMut<Player>>,
+    mut watch: Local<WalkWatch>,
     mut walk: ResMut<ModWalk>,
 ) {
     let (Some(bridge), Some(mut player)) = (bridge, player) else {
@@ -1894,7 +1917,10 @@ fn drive_walk(
     // A step nothing took (a menu, a seat, a driven view, the player's own keys) ends the walk.
     let refused = walk.step.is_some() && !walk.used;
     let stunned = frame.is_some_and(|f| f.stunned.contains(&PLAYER));
-    let step = bridge.walk_step(time.delta_secs(), player.feet, player.heading, refused || stunned);
+    let grounded = phys.as_ref().and_then(|p| p.player.as_ref()).is_none_or(|c| c.grounded);
+    let hits = hits.map_or(0, |f| f.player_hits_counted);
+    let thrown = watch.ends(walk.step.is_some(), hits, grounded, time.delta_secs());
+    let step = bridge.walk_step(time.delta_secs(), player.feet, player.heading, refused || stunned || thrown);
     if let Some(heading) = step.and_then(|s| s.heading) {
         player.heading = heading;
     }
@@ -2128,6 +2154,21 @@ mod tests {
         go(&bridge, &other, 0.0, -200.0, None);
         assert_eq!(bridge.walk_state(&claim.0, claim.1), WalkState::LetGo);
         assert_eq!(bridge.walk_state(&other.0, other.1), WalkState::Walking);
+    }
+
+    #[test]
+    fn walk_to_ends_on_a_hit_or_a_fall() {
+        let mut watch = WalkWatch::default();
+        // Hits from before the walk don't count; a new one during it does.
+        assert!(!watch.ends(false, 3, true, 0.1));
+        assert!(!watch.ends(true, 3, true, 0.1));
+        assert!(watch.ends(true, 4, true, 0.1));
+        // A step down is not a fall; staying off the ground is.
+        assert!(!watch.ends(true, 4, false, 0.2));
+        assert!(!watch.ends(true, 4, true, 0.1));
+        assert!(!watch.ends(true, 4, false, 0.2));
+        assert!(watch.ends(true, 4, false, 0.2));
+        assert!(!watch.ends(false, 4, false, 1.0));
     }
 
     #[test]
