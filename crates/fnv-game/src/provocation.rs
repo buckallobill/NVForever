@@ -842,7 +842,7 @@ impl Game<'_> {
     /// unaffected.
     pub(crate) fn cross_faction_creature_assist_relay(&self, sender: FormId, foe: FormId, receiver: FormId) -> bool {
         let key = if self.is_teammate(foe) && !self.provocations.holds(sender, foe) { FormId::PLAYER_REF } else { foe };
-        if self.awareness.forced.contains(&(sender, key)) {
+        if self.awareness.forced.contains(&(sender, key)) || (self.is_coop_actor(key) && self.awareness.forced.contains(&(sender, FormId::PLAYER_REF))) {
             return false;
         }
         let Some(Why::Assist { victim: orig }) = self.provocations.grudges.get(&(sender, key)).map(|g| g.why) else {
