@@ -287,11 +287,11 @@ impl Msg {
 
 /// The votes a speaker shows: each listener's vote that names a choice still offered, as
 /// (listener, index), in the listeners' order. A vote for a choice no longer offered (the
-/// list moved on) counts for nothing.
+/// list moved on), or past the [`MOST_CHOICES`] a view carries, counts for nothing.
 pub fn tally(votes: &BTreeMap<u8, (u32, u32)>, choices: &[RemoteChoice]) -> Vec<(u8, u8)> {
     votes
         .iter()
-        .filter_map(|(who, (t, i))| choices.iter().position(|c| c.topic == *t && c.info == *i).filter(|&at| at <= u8::MAX as usize).map(|at| (*who, at as u8)))
+        .filter_map(|(who, (t, i))| choices.iter().take(MOST_CHOICES).position(|c| c.topic == *t && c.info == *i).map(|at| (*who, at as u8)))
         .take(MOST_VOTES)
         .collect()
 }
@@ -420,7 +420,8 @@ fn gate(real: Res<Time<Real>>, st: Res<Listen>, tables: Option<Res<Tables>>, mut
 #[derive(Resource, Debug, Default, Clone, Copy, PartialEq)]
 pub struct ListenCamera {
     pub now: Option<Eye>,
-    /// The last one, held while the zoom eases out.
+    /// The one the camera stands at this frame, held while the zoom eases out; none while no
+    /// zoom moves the camera (the zoom is off, or has no face to frame).
     pub last: Option<Eye>,
 }
 
@@ -624,6 +625,8 @@ fn speak(real: Res<Time<Real>>, mut tables: Option<ResMut<Tables>>, mut script: 
         // it told before, so it is asked again as soon as that list is shown.
         st.refresh_due = true;
     }
+    // The host was busy or did not answer (`fnv_game::Game::party_refresh_reply`): again.
+    st.refresh_due |= std::mem::take(&mut g.party.refresh_again);
     if st.refresh_due {
         let asked = g.refresh_listen_choices();
         st.refresh_due = !asked && g.party.guest.is_some();
@@ -715,6 +718,8 @@ fn listen(
             st.listening = Some(Listening { speaker, since: now, view: None, heard: now, cursor: 0, vote: None, joined: f32::NEG_INFINITY });
         }
     }
+    // Either switch turned off while listening ends it.
+    let allowed = st.listening.as_ref().is_some_and(|l| st.may_listen(l.speaker, now));
     let Some(l) = st.listening.as_mut() else {
         LISTENING.store(false, Ordering::Relaxed);
         return;
@@ -742,7 +747,7 @@ fn listen(
         }
     }
     let me_down = rt.game.is_dead(FormId::PLAYER_REF) || downed.as_deref().is_some_and(|d| d.0.is_some());
-    let why = listen_ends(rt.game.dialogue.is_some(), me_down, loading.as_deref().is_some_and(|l| l.active()), tables.names.contains_key(&l.speaker), now - l.heard, ended);
+    let why = listen_ends(rt.game.dialogue.is_some(), me_down, loading.as_deref().is_some_and(|l| l.active()), tables.names.contains_key(&l.speaker), now - l.heard, ended).or((!allowed).then_some("listening was turned off"));
     if let Some(why) = why {
         info!("co-op listen: stopped listening to {} after {:.0} s: {why}", tables.name(l.speaker), now - l.since);
         tables.send(u32::from(l.speaker), game::LISTEN, Msg::Leave.encode());
@@ -970,21 +975,19 @@ fn place_camera(
     if cam.now != now {
         cam.now = now;
     }
-    if now.is_some() && cam.last != now {
-        cam.last = now;
-    }
-    let Some(zoom) = zoom.filter(|_| !own_talk && !free.is_some_and(|f| f.on)) else { return };
-    let s = zoom.blend();
-    let (Some(c), Some(face)) = (cam.last, zoom.face()) else { return };
-    if s <= 0.0 {
-        if now.is_none() {
+    let framed = zoom.filter(|z| !own_talk && !free.is_some_and(|f| f.on) && z.blend() > 0.0).and_then(|z| Some((z.blend(), z.face()?, z.face_drop())));
+    let (Some((s, face, drop)), Some(c), Ok(mut t)) = (framed, now.or(cam.last), cams.single_mut()) else {
+        // The camera is this player's own: the speaker's body is drawn.
+        if cam.last.is_some() {
             cam.last = None;
         }
         return;
+    };
+    if cam.last != Some(c) {
+        cam.last = Some(c);
     }
-    let Ok(mut t) = cams.single_mut() else { return };
     let eye = crate::space::to_bevy(c.eye);
-    let aim = crate::space::to_bevy([face[0], face[1], face[2] - zoom.face_drop()]);
+    let aim = crate::space::to_bevy([face[0], face[1], face[2] - drop]);
     let want = Transform::from_translation(eye).looking_at(aim, Vec3::Y);
     t.translation = t.translation.lerp(want.translation, s);
     t.rotation = t.rotation.slerp(want.rotation, s);
@@ -1205,6 +1208,10 @@ mod tests {
         votes.insert(3u8, (30, 31));
         assert_eq!(tally(&votes, &choices), vec![(1, 0), (2, 2), (3, 2)]);
         assert!(tally(&votes, &[]).is_empty());
+        // A choice past those a view carries: its listeners do not see it, nor a head by it.
+        let long: Vec<RemoteChoice> = (0..=MOST_CHOICES as u32).map(|i| choice(100 + i, 200 + i, "")).collect();
+        let last = MOST_CHOICES as u32;
+        assert_eq!(tally(&BTreeMap::from([(2u8, (99 + last, 199 + last)), (3, (100 + last, 200 + last))]), &long), vec![(2, last as u8 - 1)]);
     }
 
     #[test]

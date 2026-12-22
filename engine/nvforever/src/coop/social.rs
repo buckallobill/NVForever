@@ -484,8 +484,9 @@ const LENT_MAX: f32 = 255.0;
 ///   byte is not one a game sends);
 /// - a listener's (a join, a leave, a vote) for another player: the speaker, who answers;
 /// - a speaker's (a view, an end of the conversation) under the sender's own id, and a view
-///   only while the sender has told the host it talks, about that actor, with votes by
-///   players and for choices the view lists;
+///   only while the sender has told the host it talks, about that actor, with a line or
+///   choices, not both, and votes by players and for choices the view lists;
+/// - a vote names both its topic and its line, or neither (taken back);
 /// - a join lends each skill and S.P.E.C.I.A.L. attribute at most once, each finite and
 ///   within [`LENT_MAX`].
 struct Listen(Talking);
@@ -519,10 +520,12 @@ impl GameRule for Listen {
             }
             ListenMsg::View(v) => {
                 self.0.actor(from) == Some(v.actor)
+                    && (v.line.is_none() || v.choices.is_empty())
                     && v.choices.iter().all(|c| c.topic != 0 && c.info != 0 && c.flags & !0xF == 0)
                     && v.votes.iter().all(|&(who, at)| a_player(u32::from(who)) && usize::from(at) < v.choices.len())
             }
-            ListenMsg::Leave | ListenMsg::Vote { .. } | ListenMsg::End | ListenMsg::Open { .. } => true,
+            ListenMsg::Vote { choice } => choice.is_none_or(|(topic, info)| topic != 0 && info != 0),
+            ListenMsg::Leave | ListenMsg::End | ListenMsg::Open { .. } => true,
         };
         if in_bounds {
             Verdict::Accept
@@ -1304,7 +1307,7 @@ mod tests {
         // A speaker's messages are under its own id.
         let actor = 0x0010_C1DB;
         let choice = |topic: u32| RemoteChoice { topic, info: topic + 1, flags: 0, tag: "[Speech 50]".into() };
-        let view = |actor: u32| ListenMsg::View(View { actor, through: 0, list: 3, line: Some((0x300, 1)), choices: vec![choice(0x100), choice(0x110)], votes: vec![(0, 1)] });
+        let view = |actor: u32| ListenMsg::View(View { actor, through: 0, list: 3, line: None, choices: vec![choice(0x100), choice(0x110)], votes: vec![(0, 1)] });
         assert_eq!(listen(2, 2, &ListenMsg::End), Verdict::Accept);
         assert_eq!(listen(2, 2, &ListenMsg::Open { open: false }), Verdict::Accept, "a player closes its own talks");
         assert_eq!(listen(2, 1, &ListenMsg::Open { open: false }), Verdict::Drop(Reason::Rule("listen: not under the sender's own id")), "closing another's");
@@ -1320,6 +1323,8 @@ mod tests {
             f(&mut v);
             ListenMsg::View(v)
         };
+        assert_eq!(listen(2, 2, &shaped(&|v| v.line = Some((0x300, 1)))), bounds, "a line and choices at once");
+        assert_eq!(listen(2, 0, &ListenMsg::Vote { choice: Some((0x100, 0)) }), bounds, "a vote without its line");
         assert_eq!(listen(2, 2, &shaped(&|v| v.votes = vec![(9, 0)])), bounds, "a vote by no player");
         assert_eq!(listen(2, 2, &shaped(&|v| v.votes = vec![(0, 2)])), bounds, "a vote for no choice");
         assert_eq!(listen(2, 2, &shaped(&|v| v.choices[0].topic = 0)), bounds, "a choice of no topic");

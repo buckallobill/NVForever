@@ -24,14 +24,17 @@ the host to a guest. Nothing in the host's world changes hands: the listener onl
 conversation runs in the host's world, and the guest's game shows it (`Game::party_reply`
 puts the lines and choices in its `Game::dialogue`). The guest's game is still the one its
 listeners join and the one that sends them the view; the host only builds the list. The
-listeners' skills reach the host with the values the guest tells before each request
-(`Game::party_my_traits` reads them with the boost), and when a listener comes or goes the
+listeners' skills reach the host beside the guest's own values, told before each request
+(`Told::listen_boost`; the host's lines' checks read them, a result script reads the guest's
+own values), and when a listener comes or goes the
 guest asks for its list again (`Request::Refresh`, `Game::party_refresh`), which the host
 builds from the same line with the new values, saying nothing and running no script. The
+choices stay on screen and can be picked meanwhile; a refresh the host was too busy for or
+did not answer is asked again. The
 host's own listeners lend to the host's own conversation only: a guest's run on the host
 sets the host's boost and offered line aside (`Game::party_swap`).
 
-**On the wire** the game is the required co-op feature 5218 (nvf-coop
+**On the wire** the game is the required co-op feature 5218, revision 2 (nvf-coop
 `features/coop-listen.wire`, #7719): a host and a guest join only when both declare it, so
 every player in a session can listen and be listened to, and every host reads a guest's
 `Refresh`.
@@ -73,7 +76,8 @@ unit-tested).
 burst of 12, 6 a second): the message reads and re-encodes to the same bytes (so no list,
 tag or vote count past what a game writes); a listener's message is for another player; a
 speaker's (view, end) is under the sender's own id, and a view only while the sender has told
-the host it talks to that actor, with votes by real players for choices it lists; a join lends
+the host it talks to that actor, with a line or choices (not both) and votes by real players
+for choices it lists; a vote names both its topic and its line, or neither; a join lends
 each skill and S.P.E.C.I.A.L. value once, finite, 0 to 255; an `Open` is under the sender's
 own id. A guest's `Refresh` (game `PARTY`) is checked with its other party requests
 (`Party`). Tests in the same file.
@@ -114,7 +118,7 @@ Not a big change. The zoom (`dialogue_zoom::track`) and the depth of field
   so going in and coming out look the way the speaker's own do.
 - The DOF focus is the distance from the camera to the face, so it follows on its own.
 - The speaker's puppet is not drawn on the listener's screen while the camera stands at its
-  eye (`ListenCamera.now`, or `last` while the zoom eases out; nvforever
+  eye (`ListenCamera.last`, held while the zoom eases out and empty without a zoom; nvforever
   `coop::scene::hide_speaker_while_listening`). It is drawn again when listening ends
   [design]. Without this, co-op runs on 2026-12-01 showed the speaker's torso, its head cut by
   the near plane, across the left of the listener's view [observed].

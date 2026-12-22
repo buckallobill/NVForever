@@ -8,7 +8,7 @@ use crate::common;
 use common::*;
 use fnv_esm::raw::Subrecord;
 use fnv_esm::{LoadOrder, Plugin, Schema};
-use fnv_game::coop_party::{Notice, Refusal, Reply, Request, Then, Told, GOODBYE_WAIT, MIN_GAP, WAIT};
+use fnv_game::coop_party::{Notice, Refusal, Reply, Request, Then, Told, GOODBYE_WAIT, MIN_GAP, REFRESH_RETRY, WAIT};
 use fnv_game::data::{info_flag, topic_type};
 use fnv_game::game::{menus, Game, GameConfig};
 use fnv_game::trace::EventKind;
@@ -782,10 +782,11 @@ fn what_a_guest_tells_of_itself_is_kept_within_the_games_ranges() {
     let f = fixture();
     let (mut host, _) = host_with_guest(&f, 100.0);
     // Speech past 100, a number that is not one, a code that is not told, a perk the data lacks.
-    host.party_set_traits(1, &Told { stats: vec![(SPEECH as u16, 900.0), (36, f32::NAN), (16, 5000.0), (23, -9999.0), (5, 0.0)], perks: vec![(FormId(0xDEAD), 1)], reps: vec![(FormId(0xDEAD), [5.0, 5.0])] });
+    host.party_set_traits(1, &Told { stats: vec![(SPEECH as u16, 900.0), (36, f32::NAN), (16, 5000.0), (23, -9999.0), (5, 0.0)], perks: vec![(FormId(0xDEAD), 1)], reps: vec![(FormId(0xDEAD), [5.0, 5.0])], listen_boost: vec![(SPEECH as u16, 80.0), (36, f32::NAN), (23, 100.0), (32, 900.0)] });
     let t = &host.party.traits[&1];
     assert_eq!(t.stats.get(&(SPEECH as u16)), Some(&100.0));
     assert_eq!(t.stats.get(&23), Some(&-1000.0), "karma is kept within its range");
+    assert_eq!(t.listen_boost, [(SPEECH as u16, 80.0)].into_iter().collect(), "only a skill or attribute a player can have is lent");
     assert_eq!(t.stats.get(&5), Some(&1.0), "S.P.E.C.I.A.L. is at least 1");
     assert!(!t.stats.contains_key(&36) && !t.stats.contains_key(&16));
     assert!(t.perks.is_empty() && t.reps.is_empty(), "a perk or reputation the data lacks is left out");
@@ -1326,20 +1327,46 @@ fn a_guest_asks_for_its_choices_again_when_its_listeners_change() {
     let mut guest = talking(&f, &mut host, stand_in);
     assert!(!shown(&guest).is_empty() && !shown(&guest).contains(&FormId(I_SPEECH)), "alone, the guest is not offered the Speech line");
     // A listener with Speech 80 joins the guest: the guest asks the host, and tells it the
-    // boosted value.
+    // listener's value beside its own.
     guest.coop_listen_boost = [(SPEECH as u16, 80.0)].into_iter().collect();
     assert!(guest.refresh_listen_choices(), "the host is asked");
     assert_eq!(guest.party.out, vec![Request::Refresh]);
     let told = guest.party_my_traits();
-    assert!(told.stats.iter().any(|&(c, v)| c == SPEECH as u16 && v == 80.0), "the listener's Speech is told: {:?}", told.stats);
+    assert!(told.stats.iter().any(|&(c, v)| c == SPEECH as u16 && v < 80.0), "a result script reads the guest's own Speech: {:?}", told.stats);
+    assert_eq!(told.listen_boost, vec![(SPEECH as u16, 80.0)], "the listener's Speech is told apart");
     // The host builds the same line's choices again with it: nothing is said again.
     host.party_set_traits(1, &told);
     let r = host.party_refresh(1, Some(stand_in), &items(&[]));
     assert!(r.lines.is_empty(), "no line is said again: {:?}", r.lines);
     assert!(choices(&r).contains(&FormId(I_SPEECH)), "the boosted Speech passes in the guest's cell");
     assert_eq!(host.party.acting_at, None, "the guest's place only applies during the refresh");
-    guest.party_reply(r);
+    guest.party_refresh_reply(r.clone());
     assert!(shown(&guest).contains(&FormId(I_SPEECH)), "the guest shows the new list");
+    // A busy host: the choices stay, nothing is said on screen, and it is asked again later.
+    guest.party.out.clear();
+    guest.party.clock += MIN_GAP;
+    assert!(guest.refresh_listen_choices());
+    guest.party_refresh_reply(Reply::refused(Refusal::HostBusy));
+    assert!(std::mem::take(&mut guest.party.refresh_again));
+    assert!(guest.party.notice.is_none() && shown(&guest).contains(&FormId(I_SPEECH)));
+    guest.party.clock += MIN_GAP;
+    assert!(!guest.refresh_listen_choices(), "not at once");
+    guest.party.clock += REFRESH_RETRY;
+    assert!(guest.refresh_listen_choices());
+    // No answer: the talk goes on and it is asked again.
+    guest.party.clock += WAIT + 0.1;
+    guest.party_tick();
+    assert!(std::mem::take(&mut guest.party.refresh_again));
+    assert!(guest.party.notice.is_none() && shown(&guest).contains(&FormId(I_SPEECH)));
+    // A pick while a refresh is out goes to the host, and the refresh's answer is not taken.
+    assert!(guest.refresh_listen_choices());
+    guest.party.clock += MIN_GAP;
+    let at = shown(&guest).iter().position(|i| *i == FormId(I_SPEECH)).unwrap();
+    guest.choose(at).unwrap();
+    assert!(matches!(guest.party.out.last(), Some(Request::Pick { .. })), "{:?}", guest.party.out);
+    assert!(guest.party.refresh_again, "the choices shown next are asked for again");
+    guest.party_refresh_reply(r);
+    assert!(shown(&guest).is_empty(), "the pick is still waited for");
     // Asked again while its answer is not yet shown, or with no choices on screen, nothing goes.
     guest.party.out.clear();
     guest.dialogue.as_mut().unwrap().choices.clear();

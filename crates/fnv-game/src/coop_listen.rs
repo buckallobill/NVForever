@@ -87,8 +87,8 @@ impl Game<'_> {
     /// Nothing while a line is said or ends.
     pub fn refresh_listen_choices(&mut self) -> bool {
         // A guest's conversation in Party mode is the host's to build
-        // (`crate::coop_party`): it is asked again, and this player's values it is told
-        // carry the boost (`Game::party_my_traits`).
+        // (`crate::coop_party`): it is asked again, and is told the boost beside this
+        // player's own values (`Game::party_my_traits`).
         if self.party.guest.is_some() {
             return self.party_ask_refresh();
         }

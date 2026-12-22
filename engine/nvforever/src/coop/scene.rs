@@ -648,8 +648,8 @@ pub(super) fn hide_players_in_scene(
 }
 
 /// Hides the body of the player this one listens to, on this screen, while the listener's
-/// camera stands at that player's eye (`nvf_play::coop_listen::ListenCamera`, held while
-/// the zoom eases out); after [`hide_players_in_scene`], which draws the others.
+/// camera stands at that player's eye (`nvf_play::coop_listen::ListenCamera::last`, held while
+/// the zoom eases out; none without a zoom); after [`hide_players_in_scene`], which draws the others.
 pub(super) fn hide_speaker_while_listening(
     cam: Option<Res<nvf_play::coop_listen::ListenCamera>>,
     mates: Option<Res<nvf_play::coop_mates::SocialMates>>,
@@ -659,7 +659,7 @@ pub(super) fn hide_speaker_while_listening(
 ) {
     // A conversation of this player's own: its camera is its own, so nobody is hidden.
     let own_talk = script.as_deref().and_then(|s| s.rt.as_ref()).is_some_and(|rt| rt.game.dialogue.is_some());
-    let speaker = cam.filter(|_| !own_talk).and_then(|c| c.now.or(c.last)).map(|e| e.speaker);
+    let speaker = cam.filter(|_| !own_talk).and_then(|c| c.last).map(|e| e.speaker);
     let reference = speaker.zip(mates.as_deref()).and_then(|(id, m)| nvf_play::coop_social::mate(m, id)).map(|m| m.reference);
     if *was != reference {
         match reference {
@@ -1104,6 +1104,9 @@ mod tests {
         let eye = Eye { speaker: 1, actor: FormId(0x0010_4C79), through: false, eye: [0.0; 3] };
         app.world_mut().resource_mut::<ListenCamera>().now = Some(eye);
         app.update();
+        assert_eq!(vis(&app, speaker), Visibility::Inherited, "listening without the zoom: this player's own camera, so the speaker is drawn");
+        app.world_mut().resource_mut::<ListenCamera>().last = Some(eye);
+        app.update();
         assert_eq!((vis(&app, speaker), vis(&app, other)), (Visibility::Hidden, Visibility::Inherited));
         // Held while the zoom eases out (the last eye only).
         let mut cam = app.world_mut().resource_mut::<ListenCamera>();
@@ -1111,5 +1114,10 @@ mod tests {
         cam.last = Some(eye);
         app.update();
         assert_eq!(vis(&app, speaker), Visibility::Hidden);
+        // Over: nothing hides it any more (the body itself is drawn by `hide_players_in_scene`).
+        app.world_mut().entity_mut(speaker).insert(Visibility::Inherited);
+        app.world_mut().resource_mut::<ListenCamera>().last = None;
+        app.update();
+        assert_eq!(vis(&app, speaker), Visibility::Inherited);
     }
 }
