@@ -173,7 +173,9 @@ A refused action is dropped and counted (`Session::guard_stats`). A guest's stat
 - [design] Every player's game shows and sounds a blast the others caused: a projectile's, a
   throw's or a charge's (item kind 0x13, net `VERSION` 150), so a grenade or a missile
   that goes off in one game is seen and heard in all. Damage is not part of it: it already
-  reaches the host's world as hits.
+  reaches the host's world as hits. The impact on the ground under it (the EXPL's data set:
+  dirt, decal, sound) is not sent: each game picks it from its own ground when the blast
+  arrives, as for its own blasts.
 - [design] A guest runs none of the host world's scripts, so a script's blast (a
   `PlaceAtMe` of an explosion, which has no cause) exists only in the host's game. The
   host shares it like any other. [observed: FalloutNV.esm] The Boomers' artillery at Nellis is such a
