@@ -1194,6 +1194,20 @@ exchanges of 2 to 6 lines, e.g. GenericFiend's (two to four lines between Fiends
 a five-line exchange at Nellis. 1,065 have Link From blank, so can start one
 [documented: "The starting HELLO must have 'Link From' left blank"].
 
+- **A wall blocks a force greet (#8637).** A Dialogue package moves the actor
+  toward its target to start dialogue [documented: GECK wiki, Dialogue Package].
+  A greet needs a clear line [owner statement 2026-10-23, `Game::greet_sight`].
+  In Primm, a wall blocked ED-E after repair. Both players lost control.
+  In the fixed run the greet (INFO 0x001579D7) restored controls [observed: NVForever
+  local play and logs, solo and co-op, 2026-12-17, #8637].
+  [design] Even within activation range, a mobile greeter aims for the player's
+  position (zero package distance) while sight is blocked. Seated or restrained
+  actors stay put. Plan once per spot while the player stays within
+  `REPLAN_DISTANCE` and the greeter within `arrive` of its starting point.
+  Failed searches keep the usual retry delay but never set the package aside:
+  the greeter is near enough to greet once the line clears. Clear sight or a new
+  wait after the player leaves ends that attempt.
+
 - **A hello to the player** (`Game::say_hello`): the actor's HELLO line for the player as
   the conditions' target, Link From blank, said in the world (`LineKind::Hello`): no
   menu, no SayToDone, no Add Topics [hypothesis for these]. Lines that open an exchange
