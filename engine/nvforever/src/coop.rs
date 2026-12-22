@@ -707,6 +707,10 @@ fn coop_runs(coop: Res<Coop>) -> bool {
     coop.runs()
 }
 
+fn add_story_offer(app: &mut App) {
+    app.add_systems(Update, scene::story_offer.after(downed).run_if(coop_runs));
+}
+
 impl Plugin for CoopPlugin {
     fn build(&self, app: &mut App) {
         net_settings::register(app);
@@ -860,6 +864,7 @@ impl Plugin for CoopPlugin {
             // role current, in single player too. `codemod_sync::pump` always: it dispatches
             // the code mods' local events in single player too.
             .add_systems(Update, (progress::progress, story::share_story.run_if(coop_runs), codemod_sync::pump).chain().after(take_events));
+        add_story_offer(app);
         error_dialog::add(app);
     }
 }
@@ -1138,6 +1143,9 @@ impl Coop {
                 info!("co-op: {host} is loading a save: waiting for the host's new run");
                 self.host_lost = true;
                 self.host_restarting = true;
+                // The old run's destination cannot be used in the new world.
+                self.scene.clear_story();
+                self.repl.summon = None;
                 Some(trf("{host} is loading a save: waiting for their game", &[("host", &host)]))
             }
             Event::HostLost => {
@@ -1430,6 +1438,8 @@ impl Coop {
     }
 
     fn stop_joining(&mut self) {
+        self.scene.clear_story();
+        self.repl.summon = None;
         self.joined_code = None;
         self.going_back = None;
         self.link = None;
@@ -3127,6 +3137,7 @@ fn take_events(
                 coop.uses_heard.push(u);
             }
             Event::Scene(v) => coop.scene.heard = Some((v, now)),
+            Event::StoryWait(waiting) => coop.scene.waiting = waiting.map(|w| (w, now)),
             Event::Clock(c) => {
                 // Not before this game is kept as the guest's own.
                 if let Some(sim) = sim.as_deref_mut().filter(|_| solo.is_some()) {
@@ -5904,6 +5915,33 @@ mod tests {
     }
 
     #[test]
+    fn story_offer_skips_solo_but_cleans_up_after_a_lobby() {
+        use nvf_play::coop_social::Social;
+        let mut app = App::new();
+        app.insert_resource(Coop::new(String::new())).init_resource::<Time>().init_resource::<Social>();
+        add_story_offer(&mut app);
+        // A pending input makes it observable whether the system ran.
+        app.world_mut().resource_mut::<Social>().story_accepted = true;
+        app.update();
+        assert_eq!(app.world().resource::<Social>().story_accepted, !replication::solo_perf());
+        app.world_mut().resource_mut::<Coop>().session_seen = true;
+        app.world_mut().resource_mut::<Social>().story = Some(String::new());
+        app.update();
+        assert!(app.world().resource::<Social>().story.is_none());
+        assert!(!app.world().resource::<Social>().story_accepted);
+    }
+
+    #[test]
+    fn leaving_drops_a_wait_and_a_summon_before_another_join() {
+        let mut guest = Coop::new(String::new());
+        guest.scene.waiting = Some(((7, vec![1]), 0.0));
+        guest.repl.summon = Some((7, 0, [0.0; 3], 0.0));
+        guest.stop_joining();
+        assert!(guest.scene.waiting.is_none());
+        assert!(guest.repl.summon.is_none());
+    }
+
+    #[test]
     fn solo_plugin_leaves_coop_idle_until_a_lobby_is_requested() {
         let mut app = App::new();
         app.add_plugins(CoopPlugin(Config { host: None, join: None, name: "Solo".into() }));
@@ -5966,7 +6004,10 @@ mod tests {
         let mut g = Coop::new("Guest".into());
         g.peers.entry(0).or_default().name = "Courier".into();
         g.host_place = Some((Place::Exterior(0x3C), 5.0));
+        g.scene.waiting = Some(((7, vec![1]), 0.0));
+        g.repl.summon = Some((7, 0, [0.0; 3], 0.0));
         let told = g.host_event(&Event::HostRestarting).expect("a note");
+        assert!(g.scene.waiting.is_none() && g.repl.summon.is_none());
         assert!(told.contains("Courier") && told.contains("loading a save"), "{told}");
         assert!(g.host_lost && g.host_restarting && !g.ended);
         assert_eq!(g.host_event(&Event::HostLost), None, "said once");
