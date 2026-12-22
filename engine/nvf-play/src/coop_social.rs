@@ -719,6 +719,15 @@ impl MenuUp {
     }
 }
 
+/// Whether Activate is the ride's this frame: while the player rides, and for the press that
+/// gets them off, until it is let go. Getting off may run before or after [`target`] in the
+/// frame, or in a later one [design]. `kept` is what the frame before left.
+fn ride_takes_activate(kept: &mut bool, riding: bool, activate_down: bool) -> bool {
+    let takes = riding || *kept;
+    *kept = riding || (*kept && activate_down);
+    takes
+}
+
 /// The Interact prompt on another player in reach, and E on it opens the wheel.
 #[allow(clippy::too_many_arguments)]
 fn target(
@@ -732,7 +741,9 @@ fn target(
     (mut social, combat, script, extra): TargetState,
     vats: Option<Res<crate::vats_mode::VatsMode>>,
     (state, menu, weapon_wheel): MenusUp,
+    (seat, mut ride_kept): (Option<Res<crate::furniture::PlayerSeat>>, Local<bool>),
 ) {
+    let on_ride = ride_takes_activate(&mut ride_kept, seat.is_some_and(|s| s.riding()), input.pressed(Control::Activate));
     let Some(player) = player else { return };
     // A menu that takes Activate is up (a conversation's lines above all): the press is
     // the menu's, so no Talk prompt and no wheel on the other player standing in front
@@ -743,7 +754,9 @@ fn target(
         menu_open: menu.is_some_and(|m| m.0.is_some()),
         weapon_wheel: weapon_wheel.is_some_and(|w| w.holds_input()),
     };
-    if menu_up.takes_activate() {
+    // On a ride Activate gets the player off, and the driver ahead of a passenger is under
+    // the crosshair all the way: no prompt and no wheel there either.
+    if menu_up.takes_activate() || on_ride {
         if found.0.as_ref().is_some_and(|t| is_stand_in_target(t, &mates)) {
             found.0 = None;
         }
@@ -1583,6 +1596,37 @@ mod tests {
         press_activate(&mut app);
         assert!(app.world().resource::<Social>().wheel.is_none(), "the press is the conversation's");
         assert!(app.world().resource::<crate::activate::Target>().0.is_none(), "no prompt on the other player");
+    }
+
+    #[test]
+    fn a_riders_activate_only_gets_them_off() {
+        use crate::furniture::PlayerSeat;
+        let offered = |app: &App| app.world().resource::<crate::activate::Target>().0.is_some();
+        let wheel = |app: &App| app.world().resource::<Social>().wheel.is_some();
+        let mut app = wheel_app(PlayState::Playing);
+        app.insert_resource(PlayerSeat { hold: Some([0.0; 3]), seated: true, ..default() });
+        app.update();
+        assert!(!offered(&app), "no prompt on a ride");
+        press_activate(&mut app);
+        assert!(!offered(&app) && !wheel(&app), "the press is the ride's");
+        // Off the ride before this system ran, with the press still down.
+        app.insert_resource(PlayerSeat::default());
+        app.update();
+        assert!(!offered(&app) && !wheel(&app), "the press that got the player off");
+        let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+        keys.release(KeyCode::KeyE);
+        keys.clear();
+        app.update();
+        app.update();
+        assert!(offered(&app) && !wheel(&app), "on foot the prompt is back");
+        press_activate(&mut app);
+        assert!(wheel(&app), "and a new press opens the wheel");
+
+        // A chair is no ride.
+        let mut app = wheel_app(PlayState::Playing);
+        app.insert_resource(PlayerSeat { hold: Some([0.0; 3]), on: Some(5), seated: true, ..default() });
+        press_activate(&mut app);
+        assert!(wheel(&app));
     }
 
     #[test]

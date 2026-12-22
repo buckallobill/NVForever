@@ -53,6 +53,12 @@ pub struct PlayerSeat {
 }
 
 impl PlayerSeat {
+    /// The player rides something, as driver or passenger: a vehicle, a mod's ride or what
+    /// a mod attached them to. Furniture of the world (a chair, a stool) does not count.
+    pub fn riding(&self) -> bool {
+        self.seated && self.on.is_none()
+    }
+
     /// A travel put the player elsewhere: let go now, so the next physics step does not
     /// put the character back at the furniture's position in the place just left.
     pub fn travelled(&mut self) {
