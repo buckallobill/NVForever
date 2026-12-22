@@ -1603,9 +1603,7 @@ fn guest_side(commands: &mut Commands, coop: &mut Coop, sim: &mut nvf_play::sim:
                         // [observed: buckallobill, in game, FNV 1.4.0.525]).
                         if let Value::Enabled { enabled, deleted } = c.value {
                             r.enabled_heard.insert(c.reference, now);
-                            if enabled && !deleted {
-                                coop.host_disabled.remove(&c.reference);
-                            } else if coop.host_disabled.insert(c.reference) && coop.npcs.remove(&c.reference).is_some() {
+                            if coop.host_disabled.hear(&mut coop.npcs, c.reference, enabled && !deleted) {
                                 info!("replication: the host disabled {:#010X}: not followed here any more", c.reference);
                             }
                         }
@@ -1821,7 +1819,7 @@ fn guest_side(commands: &mut Commands, coop: &mut Coop, sim: &mut nvf_play::sim:
                 r.lag.push(snapshot_lag(&mut r.lag_floor, here_ms, ms));
                 r.poses_heard += poses.len() as u64;
                 for p in poses {
-                    if coop.host_disabled.contains(&p.reference) {
+                    if coop.host_disabled.current.contains(&p.reference) {
                         continue;
                     }
                     let Some(s) = r.slow.get(&p.reference).filter(|s| s.space != 0) else { continue };
