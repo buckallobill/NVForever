@@ -71,6 +71,23 @@ them, as short records on an optional kind 32 lane ([coop-net-core](coop-net-cor
 - The other players' copies already swim and jump by their state (`more_flag::SWIMMING`,
   `flag::AIR`).
 
+## Hit reactions and a limp (#6408)
+
+| Tag | Act | What it says |
+|---|---|---|
+| 4 | reacts | A hit reaction began, and its hit location (the torso's for a broken guard) |
+| 5 | limps | Whether the actor limps on a crippled leg from now on |
+
+- The host decides which hits stagger (`deaths.rs`): it knows the limbs and the guard. It tells
+  each reaction it began, its NPCs' to the guests near them and a player's stand-in's to every
+  other guest. The copy plays it as a forced one, so the stagger rule is not asked twice. A
+  player's own body is left to that player's game.
+- A limp is a state, told as swimming is. The host tells its NPCs', and each player's game its
+  own player's (`acts::check` lets a guest tell that). `limping::RemoteLimps` overrides this
+  game's own limb conditions for those actors; one nothing was told of is left to them, as
+  before the lane.
+- A copy is not slowed by its leg here: it moves as fast as its pose does.
+
 ## Not covered
 
 An NPC that fights a guest away from the host (`far_combat.rs`) is not drawn on

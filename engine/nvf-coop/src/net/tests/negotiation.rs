@@ -118,7 +118,7 @@ fn acts_reach_only_the_guests_that_agreed_to_the_lane() {
     let swing = Attack { kind: attack::SWING, swing: Swing { group: Swing::LEFT, form_b: true }, turn: 0 };
     // The state that counts it follows it at once: the others hear the swing first, without
     // the host's game in between.
-    new.send_own_attack(7, swing);
+    new.send_own_act(7, What::Attack(swing));
     new.set_state(PlayerState { attacks: 7, attack_kind: attack::SWING, ..PlayerState::at(Place::Interior(1), [0.0; 3], 0.0) });
     clock += Duration::from_millis(100);
     new.tick(clock);

@@ -90,15 +90,25 @@ pub enum What {
     /// How it moves from now on, until told otherwise: swimming, in the air, or neither
     /// (never both).
     Moves { swimming: bool, in_air: bool },
+    /// A hit reaction, for where it was hit (`GetHitLocation`'s numbering, up to
+    /// [`LOCATION_LAST`]; the torso's when its guard was broken).
+    Reacts { location: u8 },
+    /// Whether it limps on a crippled leg from now on, until told otherwise.
+    Limps { on: bool },
 }
+
+/// The last hit location [observed: the body part numbers of BPTD, 0 to 14].
+pub const LOCATION_LAST: u8 = 14;
 
 impl What {
     /// Its tag on the wire.
-    fn tag(&self) -> u8 {
+    pub fn tag(&self) -> u8 {
         match self {
             What::Attack(_) => 1,
             What::Reload { .. } => 2,
             What::Moves { .. } => 3,
+            What::Reacts { .. } => 4,
+            What::Limps { .. } => 5,
         }
     }
 }
@@ -145,6 +155,9 @@ pub fn encode(acts: &[Act]) -> Option<Vec<u8>> {
             What::Reload { round } => b.push(u8::from(round)),
             What::Moves { swimming: true, in_air: true } => return None,
             What::Moves { swimming, in_air } => b.push(u8::from(swimming) | u8::from(in_air) << 1),
+            What::Reacts { location } if location > LOCATION_LAST => return None,
+            What::Reacts { location } => b.push(location),
+            What::Limps { on } => b.push(u8::from(on)),
         }
         b[at + 1] = (b.len() - at - 2) as u8;
     }
@@ -164,7 +177,7 @@ pub fn decode(b: &[u8]) -> Option<Vec<Act>> {
         let (&[tag, len], rest) = b.split_first_chunk::<2>()?;
         let (body, rest) = rest.split_at_checked(usize::from(len))?;
         b = rest;
-        if !matches!(tag, 1..=3) {
+        if !matches!(tag, 1..=5) {
             continue;
         }
         let (&[class, i0, i1, i2, i3, c0, c1], what) = body.split_first_chunk::<7>()?;
@@ -178,6 +191,8 @@ pub fn decode(b: &[u8]) -> Option<Vec<Act>> {
             (1, &[kind, swing, turn]) => What::Attack(Some(Attack { kind, swing: Swing::of(swing), turn }).filter(Attack::valid)?),
             (2, &[round @ (0 | 1)]) => What::Reload { round: round == 1 },
             (3, &[m @ 0..=2]) => What::Moves { swimming: m == 1, in_air: m == 2 },
+            (4, &[location @ 0..=LOCATION_LAST]) => What::Reacts { location },
+            (5, &[on @ (0 | 1)]) => What::Limps { on: on == 1 },
             _ => return None,
         };
         acts.push(Act { who, count: u16::from_le_bytes([c0, c1]), what });
@@ -185,10 +200,11 @@ pub fn decode(b: &[u8]) -> Option<Vec<Act>> {
     b.is_empty().then_some(acts)
 }
 
-/// The host's check on a guest's packet: its own player's attacks and nothing else (its
-/// reloads are counted in its state, which says too whether it swims or is in the air).
+/// The host's check on a guest's packet: its own player's attacks and whether it limps, and
+/// nothing else (its reloads are counted in its state, which says too whether it swims or is
+/// in the air; how a hit staggers it is the host's to say).
 pub fn check(sender: u8, acts: &[Act]) -> bool {
-    acts.iter().all(|a| a.who == Who::Player(sender) && matches!(a.what, What::Attack(_)))
+    acts.iter().all(|a| a.who == Who::Player(sender) && matches!(a.what, What::Attack(_) | What::Limps { .. }))
 }
 
 /// A state heard again this long after is no copy of the packet before [design: half the
@@ -208,7 +224,7 @@ pub struct Receiver {
 impl Receiver {
     /// The acts not heard before: newer than the newest heard of that actor and tag, or the
     /// first in [`RESYNC`] (an actor's counts start again with its game). A state told again
-    /// ([`What::Moves`]) is taken too, that it still lasts being news, but not its copies.
+    /// ([`What::Moves`], [`What::Limps`]) is taken too, that it still lasts being news, but not its copies.
     pub fn take(&mut self, mut acts: Vec<Act>, now: Instant) -> Vec<Act> {
         let quiet = |at: Instant| now.saturating_duration_since(at) >= RESYNC;
         if self.last.len() > KEPT {
@@ -216,7 +232,7 @@ impl Receiver {
         }
         acts.retain(|a| {
             let key = (a.who, a.what.tag());
-            let new = self.last.get(&key).is_none_or(|&(last, at)| quiet(at) || newer(a.count, last) || (a.count == last && matches!(a.what, What::Moves { .. }) && now.saturating_duration_since(at) >= TOLD_AGAIN));
+            let new = self.last.get(&key).is_none_or(|&(last, at)| quiet(at) || newer(a.count, last) || (a.count == last && matches!(a.what, What::Moves { .. } | What::Limps { .. }) && now.saturating_duration_since(at) >= TOLD_AGAIN));
             if new {
                 self.last.insert(key, (a.count, now));
             }
@@ -266,6 +282,10 @@ mod tests {
             moves(7, 1, true, false),
             moves(7, 2, false, true),
             moves(7, 3, false, false),
+            Act { who: Who::Npc(7), count: 1, what: What::Reacts { location: LOCATION_LAST } },
+            Act { who: Who::Player(2), count: 1, what: What::Reacts { location: 0 } },
+            Act { who: Who::Npc(7), count: 1, what: What::Limps { on: true } },
+            Act { who: Who::Player(3), count: 2, what: What::Limps { on: false } },
         ]
     }
 
@@ -316,6 +336,13 @@ mod tests {
         let mut b = encode(&[moves(5, 1, true, false)]).unwrap();
         *b.last_mut().unwrap() = 3;
         assert!(decode(&b).is_none());
+        // A hit location no body has, and a limp that is neither.
+        assert!(encode(&[Act { who: Who::Npc(5), count: 1, what: What::Reacts { location: LOCATION_LAST + 1 } }]).is_none());
+        for (what, bad) in [(What::Reacts { location: 3 }, LOCATION_LAST + 1), (What::Limps { on: true }, 2)] {
+            let mut b = encode(&[Act { who: Who::Npc(5), count: 1, what }]).unwrap();
+            *b.last_mut().unwrap() = bad;
+            assert!(decode(&b).is_none(), "{what:?}");
+        }
         // A class no actor has, and a player id over a byte.
         for (at, v) in [(3, 2), (5, 1)] {
             let mut b = encode(&[swing(Who::Player(1), 1)]).unwrap();
@@ -369,6 +396,8 @@ mod tests {
     #[test]
     fn a_guest_tells_only_its_own_players_attacks() {
         assert!(check(2, &[swing(Who::Player(2), 1)]));
+        let own = |what| check(2, &[Act { who: Who::Player(2), count: 1, what }]);
+        assert!(own(What::Limps { on: true }) && !own(What::Reacts { location: 0 }) && !own(What::Moves { swimming: true, in_air: false }));
         assert!(!check(2, &[swing(Who::Player(1), 1)]));
         assert!(!check(2, &[swing(Who::Npc(2), 1)]));
         assert!(!check(2, &[swing(Who::Player(2), 1), Act { who: Who::Player(2), count: 1, what: What::Reload { round: false } }]));

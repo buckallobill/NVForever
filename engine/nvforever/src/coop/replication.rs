@@ -335,10 +335,10 @@ pub(super) struct Repl {
     pub npc_acts: Vec<nvf_coop::acts::Act>,
     /// A guest's: acts of NPCs no pose came of yet, and when they were heard.
     early_acts: Vec<(nvf_coop::acts::Act, f32)>,
-    /// The host's: how its drawn NPCs that swam or were in the air move now, by reference, and
-    /// what each guest was told of it.
-    pub npc_moves: HashMap<u32, nvf_coop::acts::Act>,
-    moves_sent: HashMap<u8, HashMap<u32, acts::MovesSent>>,
+    /// The host's: how its NPCs that swam, were in the air or limped move now, and what each
+    /// guest was told of it, by reference and tag.
+    pub npc_states: Vec<nvf_coop::acts::Act>,
+    states_sent: HashMap<u8, HashMap<(nvf_coop::acts::Who, u8), acts::StateSent>>,
     /// The host's: its hurt NPCs' Health as `share_npcs` last read it ([`Vitals`]), by
     /// reference, and when (seconds of `Time`).
     pub host_vitals: HashMap<u32, Vitals>,
@@ -948,8 +948,8 @@ fn host_side(coop: &mut Coop, sim: &mut nvf_play::sim::SimState, mut script: Opt
         r.traps_in.clear();
         r.shots.clear();
         r.npc_acts.clear();
-        r.npc_moves.clear();
-        r.moves_sent.clear();
+        r.npc_states.clear();
+        r.states_sent.clear();
         if let Some(g) = game {
             g.coop_effects = None;
             g.coop_notices.clear();
@@ -1157,7 +1157,7 @@ fn host_side(coop: &mut Coop, sim: &mut nvf_play::sim::SimState, mut script: Opt
                 r.shadows.remove(&id);
                 r.sent_at.remove(&id);
                 r.poses.remove(&id);
-                r.moves_sent.remove(&id);
+                r.states_sent.remove(&id);
                 r.starting.insert(id);
                 r.start_round.remove(&id);
                 r.start_backlog.remove(&id);
@@ -1410,17 +1410,23 @@ fn host_side(coop: &mut Coop, sim: &mut nvf_play::sim::SimState, mut script: Opt
             }
         }
         // What they did goes before the poses that count it.
-        let mut done: Vec<_> = npc_acts.iter().copied().filter(|a| scoped.iter().any(|(n, left)| left.is_none() && a.who == nvf_coop::acts::Who::Npc(n.reference))).collect();
+        let near: HashSet<u32> = scoped.iter().filter(|(_, left)| left.is_none()).map(|(n, _)| n.reference).collect();
+        // The players' stand-ins' (their hit reactions) go to every guest but its own.
+        let for_it = |a: &nvf_coop::acts::Act| match a.who {
+            nvf_coop::acts::Who::Npc(n) => near.contains(&n),
+            nvf_coop::acts::Who::Player(p) => p != id,
+        };
+        let mut done: Vec<_> = npc_acts.iter().copied().filter(for_it).collect();
         // How they move, when that changed and while it lasts.
-        let moves_sent = r.moves_sent.entry(id).or_default();
-        for (n, _) in scoped.iter().filter(|(_, left)| left.is_none()) {
-            let Some(act) = r.npc_moves.get(&n.reference) else { continue };
-            let mut was = moves_sent.get(&n.reference).copied();
-            if acts::MovesSent::due(&mut was, act, now) {
+        let states_sent = r.states_sent.entry(id).or_default();
+        for act in r.npc_states.iter().filter(|a| for_it(a)) {
+            let key = (act.who, act.what.tag());
+            let mut was = states_sent.get(&key).copied();
+            if acts::StateSent::due(&mut was, act, now) {
                 done.push(*act);
             }
             if let Some(was) = was {
-                moves_sent.insert(n.reference, was);
+                states_sent.insert(key, was);
             }
         }
         if !done.is_empty() {
