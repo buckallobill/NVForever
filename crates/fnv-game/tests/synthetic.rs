@@ -6445,6 +6445,25 @@ fn replay_includes_claims_set_by_an_earlier_result_and_skips_guest_story_ticks()
 }
 
 #[test]
+fn replay_holds_a_quest_a_result_moves_though_no_claim_names_it() {
+    let f = replay_fixture();
+    let mut g = game(&f);
+    g.new_game();
+    g.cfg.frame_seconds = 0.25;
+    let fast = FormId(QUEST + 2);
+    let xp = g.player.xp;
+    replay_stage(&mut g, q(), 30);
+    assert!(g.quest_state(fast).stages_done.contains(&10), "the first quest's result set it");
+    g.tick();
+    assert_eq!(g.var(InstKey::Quest { quest: fast }, 1), Value::Num(1.0));
+    assert_eq!(g.player.xp, xp, "its first run is part of the replay");
+    // Slow's own first run, muted too, comes on the same frame as this one.
+    g.tick();
+    assert_eq!(g.var(InstKey::Quest { quest: fast }, 1), Value::Num(2.0));
+    assert_eq!(g.player.xp, xp + 7.0);
+}
+
+#[test]
 fn replay_completion_does_not_claim_a_hosts_live_script_xp() {
     use fnv_game::coop_rewards::{QuestReward, SCRIPT_XP};
     let f = replay_fixture();
