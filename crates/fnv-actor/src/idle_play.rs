@@ -85,13 +85,21 @@ pub struct IdlePlay {
     hold: f32,
     /// [design, #2685] Keep effect idles at their end until explicitly replaced/stopped.
     clamp: bool,
+    /// Seconds of the clip and its fades that pass in one ([`IdlePlay::at_rate`]).
+    rate: f32,
 }
 
 impl IdlePlay {
     /// Start an idle that plays its loop `passes` times (`None`: until
     /// [`IdlePlay::leave_loop`] or [`IdlePlay::stop`]).
     pub fn new(keys: IdleKeys, passes: Option<u32>) -> IdlePlay {
-        IdlePlay { keys, t: 0.0, age: 0.0, passes: passes.map(|n| n.max(1)), out: None, hold: 0.0, clamp: false }
+        IdlePlay { keys, t: 0.0, age: 0.0, passes: passes.map(|n| n.max(1)), out: None, hold: 0.0, clamp: false, rate: 1.0 }
+    }
+
+    /// Play `rate` (above 0) times as fast, the fades too.
+    pub fn at_rate(mut self, rate: f32) -> Self {
+        self.rate = rate;
+        self
     }
 
     /// [design, #2685] Hold the final sample without fading; stop still releases it.
@@ -118,7 +126,7 @@ impl IdlePlay {
     /// its clip on its last pass): from then on it holds its last pose and fades out,
     /// and whatever follows may start [design: so two idles in a row cross-fade].
     pub fn advance(&mut self, dt: f32) -> bool {
-        let dt = if dt.is_finite() { dt.max(0.0) } else { 0.0 };
+        let dt = if dt.is_finite() { dt.max(0.0) * self.rate } else { 0.0 };
         self.age += dt;
         if let Some(o) = self.out.as_mut() {
             *o += dt;
@@ -248,6 +256,17 @@ mod tests {
         play.stop();
         play.advance(1.0);
         assert!(play.gone());
+    }
+
+    #[test]
+    fn an_idle_at_a_rate_plays_its_clip_and_its_fades_that_much_faster() {
+        let mut plain = IdlePlay::new(LOOPED, Some(2));
+        let mut fast = plain.at_rate(2.0);
+        for _ in 0..200 {
+            assert_eq!(plain.advance(0.125), fast.advance(0.0625));
+            assert_eq!((plain.time(), plain.weight(), plain.gone()), (fast.time(), fast.weight(), fast.gone()));
+        }
+        assert!(fast.gone());
     }
 
     #[test]

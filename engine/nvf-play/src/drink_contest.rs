@@ -516,7 +516,7 @@ fn show_events(time: AidTime, mut screen: ResMut<DrinkScreen>, mut out: MessageW
                 d.page = Page::Result;
                 d.ended = Some(now);
                 if won {
-                    flourish.write(crate::flourish::Flourish { kind: crate::flourish::Highlight::DrinkContest, text: tr("YOU WIN").into() });
+                    flourish.write(crate::flourish::Flourish { kind: crate::flourish::Highlight::DrinkContest, text: tr("YOU WIN").into(), rate: 1.0 });
                 }
             }
         }

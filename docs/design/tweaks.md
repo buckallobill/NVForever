@@ -461,6 +461,7 @@ unless the player binds them, so nothing changes until then.
 | Pause On Load | `bPauseOnSaveLoad` | `loading::finish`: a start from a save (`Runtime::restored_from_save`) asks the pause menu as ShowPauseMenu does |
 | Swap Ammo While Holstered | `bSwapAmmoWithWeaponHolstered` | `combat::fire` takes the Ammo Swap before the weapon-not-ready return; the reload follows once drawn |
 | Slots: Hold to Spin | `bSlotsAutoSpinHotkey` | `slots::keys` sends Spin while W is held and the machine is waiting for a bet |
+| Casino Speed (1x, 1.5x, 2x, 3x; NVForever's own, #9105) | none | `CasinoSpeed` scales the presentation timing of blackjack, roulette and the slots on this player's screen only (cards, wheel, reels, pauses, the win popup) and plays their sounds at the speed's playback rate (pitch with it) from the scaled event times; outcomes, RNG and the wire are untouched |
 | Click to Continue Dialogue | `bNoAutoContinueDialog` | `Game::update_dialogue` holds a response that ran out until `skip_response` (the click) |
 | Shift to Talk While Sneaking | `bTalkWhileSneakingIfShiftIsHeld` | `activate::shift_talks` sets a switch read by `actor_action_in`, which then offers Talk |
 | No Active Quest From New Objectives / After Completing One | `bDontSetQuestWhenObjectivesAdded`, `bDontSetQuestWhenCompletingObjectives` | `pipboy::data` stops picking the first quest under way by itself; either switch does it, as NVForever has no separate objective-added moment there |
