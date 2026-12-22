@@ -2212,7 +2212,11 @@ impl<'a> Game<'a> {
     /// talk to each other and the player overhears them [documented: GECK wiki
     /// StartConversation: it "forces a conversation between two NPCs, optionally starting
     /// with a specified topic"; Conversation Tab: a conversation is "a series of infos
-    /// that are played between two actors"]. The speaker says the line of `topic` it can
+    /// that are played between two actors"]. When `speaker == target`, it is a speech:
+    /// the speaker says the topic's line aloud to nobody in particular (holding nobody,
+    /// as SayTo to self does, [`Game::in_actor_conversation`]) and goes on through its
+    /// follow-ups and linked topics as any actor conversation does [design, observer check
+    /// 8646-self-targeted-start-conversation]. The speaker says the line of `topic` it can
     /// say to the target ([`Game::select_line`], the target as the conditions' target),
     /// HELLO when `topic` is none [hypothesis, from the Conversation Tab: random
     /// conversations start with HELLO]. Returns the line.
@@ -2233,14 +2237,11 @@ impl<'a> Game<'a> {
     /// when the speaker has no line to say [hypothesis].
     pub fn start_actor_conversation(&mut self, speaker: FormId, target: FormId, topic: Option<FormId>) -> Result<FormId, String> {
         let data = self.data;
-        if speaker == target {
-            return Err(format!("{} cannot talk to itself", data.name(speaker)));
-        }
         for who in [speaker, target] {
             if !self.present(who) || self.extra.get(&who).is_some_and(|e| e.dead) {
                 return Err(format!("{} is not there to talk", data.name(who)));
             }
-            if self.dialogue_actor() == Some(who) || self.in_actor_conversation(who) {
+            if self.dialogue_actor() == Some(who) || self.speech.iter().any(|s| s.conversation.is_some() && (s.speaker == who || s.target == Some(who))) {
                 return Err(format!("{} is already in a conversation", data.name(who)));
             }
         }
@@ -2376,10 +2377,14 @@ impl<'a> Game<'a> {
         Some(info)
     }
 
-    /// Whether an actor is saying, or listening to, a line of a conversation between
-    /// actors.
+    /// Whether an actor is saying, or listening to, a line of a conversation between two
+    /// actors. A self-targeted speech (`speaker == target`) holds nobody, as a SayTo line
+    /// to self does ([`Game::in_say_to_between_actors`]) [design, observer check
+    /// 8646-self-targeted-start-conversation].
     pub fn in_actor_conversation(&self, actor: FormId) -> bool {
-        self.speech.iter().any(|s| s.conversation.is_some() && (s.speaker == actor || s.target == Some(actor)))
+        self.speech
+            .iter()
+            .any(|s| s.conversation.is_some() && s.target != Some(s.speaker) && (s.speaker == actor || s.target == Some(actor)))
     }
 
     /// Whether `actor` says a SayTo line to another actor, or another actor says one to
@@ -2459,7 +2464,7 @@ impl<'a> Game<'a> {
         }
         let turns: &[(FormId, FormId)] = match def.next_speaker {
             1 => &[(speaker, listener)],
-            2 => &[(listener, speaker), (speaker, listener)],
+            2 if speaker != listener => &[(listener, speaker), (speaker, listener)],
             _ => &[(listener, speaker)],
         };
         let next = LineKind::Conversation(lines + 1);
