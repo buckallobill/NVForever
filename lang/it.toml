@@ -1221,6 +1221,8 @@ name = "Italiano"
 "Leave Lobby" = "Esci dalla lobby"
 "Players ({n} of {max}):" = "Giocatori ({n} su {max}):"
 "No answer from the host: check the code, and that their lobby is open." = "Nessuna risposta dall'host: controlla il codice, e che la sua lobby sia aperta."
+# [design; engine/nvforever/src/coop/checkpoint.rs] The message shown to a guest whose weapons a casino's check holds.
+"Your weapons are held until you leave." = "Le tue armi sono trattenute finché non esci."
 
 # [design, #5956; engine/nvf-play/src/hud.rs, activate/outcome.rs, menu/] The HUD, the prompts and
 # the container and barter menus: shown when the install's language plugin does not name them.

@@ -355,6 +355,12 @@ impl Loading {
         self.trip.is_some() || self.cover || self.start.is_some()
     }
 
+    /// The travel this screen is up for, gone out or still waiting for the screen to be
+    /// drawn: where the player is going before [`Location`] says so.
+    pub fn going(&self) -> Option<Travel> {
+        self.trip.as_ref().map(|t| t.travel)
+    }
+
     /// Fewer pipelines are waited for than the frame before (one was made): the cap's
     /// clock starts again, so the cap ends a screen only after [`PIPELINE_CAP_SECS`] without
     /// progress. A steadily shrinking queue is not stuck: on a cold driver cache a start can

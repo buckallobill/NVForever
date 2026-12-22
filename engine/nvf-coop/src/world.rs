@@ -780,6 +780,7 @@ mod tests {
         assert_eq!(check_effects(&[Effect::Lobby { rows: vec![("friendly-fire".into(), "1".into())] }]), Verdict::Drop(Reason::HostOnly), "a guest cannot set the party's lobby settings");
         assert_eq!(check_effects(&[Effect::Standing { shared: true, reps: vec![(0x0011_E662, [0.0, 0.0])] }]), Verdict::Drop(Reason::HostOnly), "a guest cannot set the party's faction standing");
         assert_eq!(check_effects(&[Effect::Summon { interior: 1, world: 0, pos: [0.0; 3], yaw: 0.0 }]), Verdict::Drop(Reason::HostOnly));
+        assert_eq!(check_effects(&[Effect::DoorCheck { container: 1, cell: 2 }]), Verdict::Drop(Reason::HostOnly), "a guest cannot disarm another at a door");
         // What a host's script shows or plays for one player alone is the host's to send.
         assert_eq!(check_effects(&[Effect::Shown { message: 0x0017_4AC6 }]), Verdict::Drop(Reason::HostOnly));
         assert_eq!(check_effects(&[Effect::Heard { sound: 0x0016_1FC6, system: false }]), Verdict::Drop(Reason::HostOnly));

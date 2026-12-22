@@ -179,6 +179,28 @@ fn incompatible_rules_and_cores_never_allocate_a_slot() {
     }
 }
 
+/// #5467: a build with the casino weapon check and one without it (main's) never share a
+/// lobby: the one that joins is told the games disagree on feature 5189, no slot is
+/// allocated, and nothing is heard from either side's gameplay.
+#[test]
+fn a_build_without_the_casino_weapon_check_is_refused_cleanly() {
+    const CASINO_WEAPON_CHECK: u32 = 5189;
+    for host_has_it in [false, true] {
+        let hub = Hub::new();
+        let mut host = Session::host_on(Box::new(hub.endpoint(addr(1))), Box::new(secret()));
+        let mut guest = guest(&hub, 2);
+        assert!(host.offer.has(CASINO_WEAPON_CHECK) && guest.offer.has(CASINO_WEAPON_CHECK), "this build declares it");
+        if host_has_it { guest.offer.without(CASINO_WEAPON_CHECK) } else { host.offer.without(CASINO_WEAPON_CHECK) }
+        let now = Instant::now();
+        guest.tick(now);
+        host.tick(now);
+        guest.tick(now);
+        assert_eq!(guest.take_events(), [Event::Incompatible(Mismatch::Required(CASINO_WEAPON_CHECK))], "host has it: {host_has_it}");
+        assert_eq!(guest.id(), None);
+        assert!(host.peers.is_empty() && host.take_events().is_empty());
+    }
+}
+
 #[test]
 fn friendly_fire_effects_negotiates_required_and_rejects_unpatched_or_legacy_peers() {
     const FRIENDLY_FIRE_EFFECTS: u32 = 8119;
