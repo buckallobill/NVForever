@@ -1363,3 +1363,53 @@ ends it where it is, its explosion going off there as the player's (`Combat::sho
 With Mines Too, an armed mine lying in the world is marked as a placed object (§20) and
 the shot sets it off as any destructible. The classic style's target list still holds
 actors only.
+
+## 22. Real time (2026-12-10; the owner's answers 2026-12-11)
+
+Classic stays the default [design: the owner's ruling of 2026-11-24]. Pick "Real Time"
+on the "V.A.T.S. style" row (`vats-style = Real Time`) or set
+`NVF_PLAY_TEST_VATS_STYLE=realtime`. Real Time uses the classic limb highlight and
+percentage-based auto aim. You can move and aim with the mouse or right stick without
+marking targets [design: the fork owner 2026-12-10]. `nvf_play::vats_mode::realtime` holds it.
+
+- V with a gun or a melee weapon in hand turns it on (V with the weapon away draws it
+  first); V again or B on a controller turns it off, and the controls bound to B are held
+  back while it is on, so B does nothing else (`ControlHold::pad_back`). Putting the weapon
+  away, switching weapons, opening a menu or conversation, starting a drink, loading, a
+  script's lock on fighting, death, or falling below one round's AP turns it off too. Nothing is queued: it is real time [design: 2026-12-11,
+  "there are NO queued shots at all. B just leaves VATS"]. The mode itself stays off
+  meanwhile: the world runs at its own speed and the player moves and aims as always.
+  Thrown weapons are refused ("Real-time V.A.T.S. needs a gun or a melee weapon."), and
+  so is entering with less than one round's AP ("Not enough action points.").
+- The actor under the crosshair, else the nearest within `PREVIEW_CONE` (§17.5's preview),
+  has one part lit: the one under the crosshair, else the one nearest the crosshair's line.
+  It is lit with the classic style's highlight (nvforever `vats_highlight`) and its name and
+  chance (§17) are drawn on it as the one label. Other co-op players are never lit.
+- Guns: with a part lit and the trigger held, rounds follow the weapon's normal firing
+  cycle [design: 2026-12-11, "hold to fire"]. If the trigger is released during an accepted
+  wind-up, the shot keeps the point and roll from the start of the wind-up. The cycle
+  discards that aim if it cancels the wind-up. A replacement weapon cannot inherit the
+  previous weapon's aim. Rounds fired in one update use the same roll (§17.4). A hit goes straight at the part with
+  no spread but crippled arms', a miss wide of it. The wide point is §9.1's `miss_point`,
+  drawn again (`MISS_DRAWS`) and then two and three times as far while its line from the eye
+  still meets the target. If all those rays meet it, the shot uses the last wide point
+  [design: 2026-12-11, "show the bullet actually going wide"; the first version could hit
+  with a miss].
+- Melee: a swing's blow with a part lit within the weapon's reach plus `CLOSE_SLACK`
+  across the ground lands straight on the part on a hit, as Mark and Fire's blow does
+  (§16.2), and on no one on a miss (`VatsMode::melee_mark`); a part out of reach leaves an
+  ordinary swing [design: 2026-12-11, "real-time VATS works for melee too"].
+- AP: each round or blow takes the attack's cost (`Combat::vats_weapon`, after the Action
+  Point Cost perks) shared over its rounds, a burst's (§16.1) or an automatic blade's blows
+  in a burst's time (`Combat::player_vats_blows`) [design: 2026-12-11, "a 3-shot burst
+  costing 9 AP means 3 AP per shot"]. They do not come back while the style is on, and
+  drain at `realtime::DRAIN` (2 a second) besides [design: 2026-12-11, "a slow drain the
+  whole time you're in VATS"]. Below one round's AP the style ends with "Not enough action
+  points." and the insufficient-AP sound; the player keeps shooting and swinging as always.
+  Passive drain stops on an explicit exit or when the preceding attack already leaves too
+  little AP. Loading discards the old session's state. The holster tweak applies only to the
+  same weapon drawn for entry if no attack took place, even if an attack would have used
+  ordinary aim.
+- Log: `vats realtime: on (<weapon>, <n> AP a round|blow (<n> an attack), <n> AP)`,
+  `vats realtime: shot|blow at <name> <part>: <c>% to hit: hit|missed (rolled <r>)[, <n>
+  rounds], <n> AP`, `vats realtime: off (<why>)`.
