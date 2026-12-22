@@ -92,6 +92,8 @@ use std::sync::{
 };
 
 mod death_recovery;
+mod guest_loot;
+pub use guest_loot::{remember_guest_loot, GuestLoot};
 mod null_floats;
 #[cfg(test)]
 mod codemod_tests;
@@ -1485,6 +1487,9 @@ fn engine_snapshot(world: &World) -> EngineSnapshot {
         None => game.and_then(|g| g.ui.active_quest).map(|q| q.0),
     };
     e.coop = world.get_resource::<CoopEngineState>().map(|c| c.0.clone()).unwrap_or_default();
+    if let Some(loot) = world.get_resource::<GuestLoot>() {
+        loot.save(&mut e);
+    }
     let hooks = world.resource::<SaveHooks>().0.clone();
     for h in hooks {
         if let Some(v) = (h.save)(world) {
@@ -1504,9 +1509,14 @@ fn engine_snapshot(world: &World) -> EngineSnapshot {
 /// the host comes then, and the markers around the host were found there) (#7744). Neither
 /// holds a marker only the host found, nor one found in this run before the kept game was
 /// loaded (another save's or character's): `found_here` is this game's own walking since it
-/// was kept, never a save's set nor the host's (#6221).
+/// was kept, never a save's set nor the host's (#6221). And what it took beside the hosts it
+/// visited ([`GuestLoot`], #6098).
 fn guest_engine(solo: &EngineSnapshot, live: &EngineSnapshot, now: &mut fnv_game::game::PlayerState, found_here: &std::collections::BTreeSet<u32>) -> EngineSnapshot {
     let mut e = solo.clone();
+    // What this character took beside the hosts it visited (`guest_loot`).
+    if let Some(takes) = live.extra.get(guest_loot::KEY) {
+        e.extra.insert(guest_loot::KEY.into(), takes.clone());
+    }
     let mut found = std::mem::take(&mut now.claims.markers);
     found.extend(found_here.iter().map(|&f| fnv_sim::FormId(f)));
     carry_found_markers(&mut e, found);
@@ -1605,6 +1615,8 @@ fn apply_engine(world: &mut World) {
         return;
     }
     let Some(PendingEngine(e, path, order)) = world.remove_resource::<PendingEngine>() else { return };
+    // Before the parts' hooks: a save without them has none, whatever the game before had.
+    world.insert_resource(GuestLoot::load(&e));
     // The game that was loaded is not the one a console line was entered in: whatever
     // the console held across a change of state is dropped with the old game (#8482).
     if let Some(mut c) = world.get_resource_mut::<crate::console::Console>() {
@@ -1943,6 +1955,47 @@ mod tests {
         assert_eq!(found_of(&e), vec![0x10, 0x30], "the host's 0x20 is not the guest's");
         // Carried once: not left in the character for the next load to replay too.
         assert!(now.claims.markers.is_empty());
+    }
+
+    /// A guest's takes beside a host, as its save holds them ([`GuestLoot`]).
+    fn takes() -> serde_json::Value {
+        serde_json::json!({"visits": {"direct": {
+            "loose": ["0x00000123"],
+            "containers": {"0x00000456": {"day": 2.5, "left": {"0x0000000F": 3}, "least": {"0x0000000F": 3}}}
+        }}})
+    }
+
+    /// A guest's save carries what it took beside the host, and nothing else of the host's
+    /// world's engine part (#6098).
+    #[test]
+    fn a_guests_save_keeps_what_it_took_beside_the_host() {
+        let (mut world, path, _) = csty_save_world(fnv_save::AUTO_NAME, "");
+        world.init_resource::<crate::loading::Loading>();
+        join(&mut world);
+        // Through a hook, so the same test runs on a build without `GuestLoot`.
+        world.resource_mut::<SaveHooks>().0.push(SaveHook { key: "guest_loot", save: |_| Some(takes()), load: |_, _| {}, remap: None });
+        world.resource_mut::<SaveHooks>().0.push(SaveHook { key: "host_only", save: |_| Some(serde_json::json!(true)), load: |_, _| {}, remap: None });
+        save_now(&mut world, &SaveRequest { name: String::new(), kind: SaveKind::Auto }).unwrap();
+        let body: SaveBody = serde_json::from_slice(&world.resource::<SaveWrites>().waiting.last().unwrap().body.to_bytes()).unwrap();
+        drop(world);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_dir(path.parent().unwrap());
+        assert_eq!(body.engine.extra.get("guest_loot"), Some(&takes()));
+        assert!(!body.engine.extra.contains_key("host_only"));
+    }
+
+    /// The takes go through a load and a solo save unchanged, and a save without them loads
+    /// with none left over from the game before it.
+    #[test]
+    fn a_guests_takes_go_through_a_solo_save() {
+        let mut engine = EngineSnapshot::default();
+        engine.extra.insert("guest_loot".into(), takes());
+        let mut world = World::new();
+        world.init_resource::<SaveHooks>();
+        world.insert_resource(GuestLoot::load(&engine));
+        assert_eq!(engine_snapshot(&world).extra.get("guest_loot"), Some(&takes()));
+        world.insert_resource(GuestLoot::load(&EngineSnapshot::default()));
+        assert!(!engine_snapshot(&world).extra.contains_key("guest_loot"));
     }
 
     /// A failed save says so in the corner, by kind, with a short reason (#3147).

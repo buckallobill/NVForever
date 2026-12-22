@@ -93,3 +93,21 @@ writes them, and a load gives it none (test:
 The map markers' round trip (join, find places beside the host, leave, load the guest's
 own save, join again) is `a_guests_map_markers_survive_joining_leaving_and_joining_again`
 (`nvf_play::save`) [design].
+
+### What a guest took, when it comes back (#6098) [design]
+
+A guest's save is its own game, so what it took in the host's world would be there again at its
+next visit. With the host's **Shared loot** off (each player loots their own copy,
+docs/design/coop-social.md), what a guest took stays taken for that guest:
+
+- **Items lying in the world** (placed ones) it picked up stay gone.
+- **Containers** hold no more of an item than its takes left. One its own game never opened, whose
+  contents would be rolled anew, holds what was left in it. A container that respawns is full again
+  once the cell reset time (`iHoursToRespawnCell`) has gone by on the host's clock since the last
+  take.
+- The takes are kept in the guest's save (`engine.extra.guest_loot`, `nvf_play::save::GuestLoot`),
+  by the host's key; joins by address, which have no key, share one record. They are taken out of
+  the guest's world once, when it is back with that host. Its own game alone, a game it hosts and
+  a host with Shared loot on do not use them. The host's world is not touched.
+- Not kept: loot of bodies, what the guest put into a container after its last take from it, and
+  the condition of what was left. A save from before this has no takes.

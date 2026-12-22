@@ -3374,16 +3374,18 @@ mod tests {
     const PLATE: u32 = 0x0010_0010;
     const SHELF_BOX: u32 = 0x0010_0011;
     const CRATE_REF: u32 = 0x0010_0012;
+    const SAFE: u32 = 0x0010_0013;
 
     fn shared_world() -> nvf_play::sim::SimState {
         let mut forms = fnv_sim::forms::FormStore::default();
         let item = fnv_sim::forms::BaseData::Item(fnv_sim::forms::Item { kind: fnv_sim::forms::ItemKind::Misc, value: Some(1), money: None, auto_worth: None, weight: Some(0.5), slots: None, projectile: None, health: None, non_playable: false, cant_drop: false, armor_class: Default::default(), power_armor: false, armor_dr: None, armor_dt: None, weapon_damage: None, weight_mods: [0.0; 3], drawable: false, not_for_npcs: false, thrown: false, quest_item: false, icon: None, placed_count: None, teaches: None, cant_be_taken: false, modulates_voice: false, weapon_traits: None });
-        for (id, sig, data) in [(0x30u32, *b"MISC", item), (0x31, *b"ACTI", fnv_sim::forms::BaseData::Activator)] {
+        let safe = fnv_sim::forms::BaseData::Container(fnv_sim::forms::Container { respawns: false, entries: Vec::new() });
+        for (id, sig, data) in [(0x30u32, *b"MISC", item), (0x31, *b"ACTI", fnv_sim::forms::BaseData::Activator), (0x32, *b"CONT", safe)] {
             forms.bases.insert(FormId(id), fnv_sim::forms::BaseForm { id: FormId(id), sig, edid: None, name: None, script: None, prompt: None, voice_filter: false, data });
             forms.sigs.insert(FormId(id), sig);
         }
         let mut refs = fnv_sim::RefTable::default();
-        for (id, base, x) in [(PLATE, 0x30, 100.0), (SHELF_BOX, 0x30, 120.0), (CRATE_REF, 0x31, 100.0)] {
+        for (id, base, x) in [(PLATE, 0x30, 100.0), (SHELF_BOX, 0x30, 120.0), (CRATE_REF, 0x31, 100.0), (SAFE, 0x32, 80.0)] {
             refs.refs.insert(
                 FormId(id),
                 fnv_sim::refs::PlacedRef {
@@ -3412,6 +3414,64 @@ mod tests {
         }
         queue.apply(&mut bevy_world);
         guest.world.peek(FormId(reference)).is_some_and(|s| s.deleted())
+    }
+
+    /// Per-player loot, a guest that saves, quits and comes back: what it took from the world
+    /// and from a container stays taken for it beside that host, also after the host's next
+    /// sweep; not beside another host, with shared loot on, or in the host's own world (#6098).
+    #[test]
+    fn a_guests_takes_stay_taken_when_it_comes_back() {
+        use nvf_play::coop_progress::{CoopProgress, Role};
+        use nvf_play::crime::ItemsTaken;
+        use nvf_play::lobby_settings::LobbySettings;
+        use nvf_play::save::{remember_guest_loot, GuestLoot, SoloBase};
+        use nvf_play::sim::SimState;
+        use nvf_play::RefChanged;
+
+        const LOOT: FormId = FormId(0x30);
+        // A run of the guest's game beside `host`; its own game has `rolled` in the safe
+        // (`None`: never seen by it).
+        let visit = |loot: GuestLoot, host: &str, shared: bool, rolled: Option<i32>| {
+            let mut app = App::new();
+            let mut lobby = LobbySettings::default();
+            lobby.set_host(Some(vec![("shared-loot".into(), (if shared { "1" } else { "0" }).into())]));
+            let mut sim = shared_world();
+            if let Some(n) = rolled {
+                sim.world.add_item(FormId(SAFE), LOOT, n).unwrap();
+            }
+            app.insert_resource(sim)
+                .insert_resource(loot)
+                .insert_resource(lobby)
+                .insert_resource(SoloBase(None))
+                .insert_resource(CoopProgress { role: Role::Guest, host_key: Some(host.into()), host_clock: true, ..default() })
+                .add_message::<RefChanged>()
+                .add_message::<ItemsTaken>()
+                .add_systems(Update, remember_guest_loot);
+            app.update();
+            app
+        };
+        let mut first = visit(GuestLoot::default(), "a", false, Some(5));
+        let w = first.world_mut();
+        {
+            let mut sim = w.resource_mut::<SimState>();
+            sim.world.set_deleted(FormId(PLATE), true).unwrap();
+            sim.world.remove_item(FormId(SAFE), LOOT, 2).unwrap();
+        }
+        w.write_message(RefChanged::picked_up(PLATE, FormId::PLAYER_REF.0));
+        w.write_message(ItemsTaken { container: FormId(SAFE), items: vec![(LOOT, 2)] });
+        first.update();
+        let saved = serde_json::to_vec(first.world().resource::<GuestLoot>()).unwrap();
+        let mut host = shared_world();
+        for (key, shared, rolled, stays, left) in [("a", false, Some(5), true, 3), ("a", false, None, true, 3), ("b", false, Some(5), false, 5), ("a", true, Some(5), false, 5)] {
+            let mut next = visit(serde_json::from_slice(&saved).unwrap(), key, shared, rolled);
+            // Once a run: nothing more goes on the frames after.
+            next.update();
+            let mut guest = next.world_mut().resource_mut::<SimState>();
+            assert_eq!(taken_there(&mut host, &mut guest, PLATE, shared), stays, "{key} {shared} {rolled:?}");
+            assert!(!taken_there(&mut host, &mut guest, SHELF_BOX, shared));
+            assert_eq!(guest.world.item_count(FormId(SAFE), LOOT).unwrap(), left, "{key} {shared} {rolled:?}");
+        }
+        assert!(!host.world.peek(FormId(PLATE)).is_some_and(|s| s.deleted()));
     }
 
     /// Items lying in the world, shared loot on: what one player took is gone for every other
