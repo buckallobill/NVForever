@@ -4640,6 +4640,79 @@ mod tests {
         assert!(w.driven_vehicle_anchors().is_empty());
     }
 
+    fn pickup_spec(position: [f32; 3], rotation: [f32; 4]) -> VehicleSpawnSpec {
+        let mut spec = highwayman_spec(position);
+        spec.rotation = rotation;
+        spec.mass = 1900.0;
+        spec.half_extents = [1.18 * 70.0, 2.55 * 70.0, 0.50 * 70.0];
+        spec.com_offset = [0.0, 0.25 * 70.0, 0.72 * 70.0];
+        let z = (0.41232 + 0.34 - 0.125) * 70.0;
+        for (i, w) in spec.wheels.iter_mut().enumerate() {
+            let front = i < 2;
+            let x = if i % 2 == 0 { -0.93967 } else { 0.93967 };
+            w.mount = [x * 70.0, if front { 1.78 } else { -1.28864 } * 70.0, z];
+            w.radius = 0.41232 * 70.0;
+            w.travel = 0.34 * 70.0;
+            w.stiffness = if front { 36_000.0 } else { 39_000.0 };
+            w.damping = if front { 4_400.0 } else { 4_600.0 };
+            w.grip = if front { 1.22 } else { 1.16 };
+            w.max_steer_rad = 0.58;
+        }
+        spec.tuning.engine_force = 20_000.0;
+        spec.tuning.brake_force = 26_000.0;
+        spec.tuning.max_speed_units = 45.0 * 70.0;
+        spec.tuning.anti_roll = 8_500.0;
+        spec.tuning.angular_drag = 0.95;
+        spec
+    }
+
+    #[test]
+    fn pickups_meeting_head_on_stay_on_the_ground_and_gain_no_energy() {
+        let (a, b) = (VEHICLE_PHYS_ID_BASE + 90, VEHICLE_PHYS_ID_BASE + 91);
+        let mut failures = Vec::new();
+        for (kmh_a, kmh_b, offset, throttle) in [(13.0f32, 13.0f32, 0.0f32, 1.0f32), (30.0, 30.0, 0.0, 1.0), (60.0, 60.0, 0.0, 1.0), (13.0, 32.0, 1.5, 1.0), (30.0, 30.0, 0.0, 0.0), (60.0, 60.0, 0.0, 0.0), (13.0, 32.0, 40.0, 1.0)] {
+            let mut w = test_track(150_000.0, None);
+            w.add_vehicle(a, pickup_spec([0.0, 0.0, 2.0], [0.0, 0.0, 0.0, 1.0])).unwrap();
+            w.add_vehicle(b, pickup_spec([offset, 600.0, 2.0], [0.0, 0.0, 1.0, 0.0])).unwrap();
+            assert!(w.set_vehicle_occupants(a, [0x14]));
+            assert!(w.set_vehicle_occupants(b, [0x15]));
+            for _ in 0..90 {
+                w.step();
+            }
+            for (id, speed) in [(a, kmh_a), (b, -kmh_b)] {
+                let body = w.vehicles[&id].body;
+                w.w.bodies.get_mut(body).unwrap().set_linvel(Vector::new(0.0, speed / 3.6, 0.0), true);
+                w.set_vehicle_controls(id, VehicleControls { throttle, ..Default::default() });
+            }
+            let rest = [w.vehicle_state(a).unwrap().pos[2], w.vehicle_state(b).unwrap().pos[2]];
+            let (mut rise, mut at_contact, mut after, mut touched) = (0.0f32, 0.0f32, 0.0f32, None);
+            for step in 0..240 {
+                w.step();
+                let (sa, sb) = (w.vehicle_state(a).unwrap(), w.vehicle_state(b).unwrap());
+                rise = rise.max(sa.pos[2] - rest[0]).max(sb.pos[2] - rest[1]);
+                let e = speed_mps(&sa).powi(2) + speed_mps(&sb).powi(2);
+                if touched.is_none() && sb.pos[1] - sa.pos[1] > 362.0 {
+                    at_contact = e;
+                } else {
+                    let t = *touched.get_or_insert(step);
+                    if step > t + 3 {
+                        after = after.max(e);
+                    }
+                }
+                if kmh_b == 32.0 && offset == 1.5 && touched.is_some() && step % 3 == 0 && step < 110 {
+                    let v = |s: &VehicleTelemetry| s.linear_vel.map(|v| (v / 70.0 * 10.0).round() / 10.0);
+                    eprintln!("s{step}: gap {:.0} z {:.0}/{:.0} va {:?} vb {:?} a {:?} b {:?}", sb.pos[1] - sa.pos[1], sa.pos[2], sb.pos[2], v(&sa), v(&sb), sa.wheels.iter().map(|w| w.travel.round()).collect::<Vec<_>>(), sb.wheels.iter().map(|w| w.travel.round()).collect::<Vec<_>>());
+                }
+            }
+            let case = format!("{kmh_a}+{kmh_b} km/h offset {offset} throttle {throttle}: rise {rise:.1} u, energy {after:.1} after {at_contact:.1}");
+            eprintln!("head-on {case}");
+            if rise >= 70.0 || after > at_contact * 1.05 {
+                failures.push(case);
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
     /// Top speed after 30 s, stopping distance (m) from 15 m/s, and the mean slip of all
     /// wheels and of the rear (driven) pair over one second of full lock from 15 m/s.
     fn surface_run(material: u32, expected: WheelSurface) -> (f32, f32, f32, f32) {
