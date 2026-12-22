@@ -2150,6 +2150,7 @@ fn step_parked(
     vehicles: Option<Res<crate::codemod_p2d::Phase2dBridge>>,
 ) {
     let Some(mut phys) = phys else { return };
+    phys.bike_anchors.clear();
     let cars = vehicles.as_deref().map(|b| b.vehicles_snapshot()).unwrap_or_default();
     let mut folded: Vec<(Entity, Vec3, f32, Vec3)> = Vec::new();
     // Parked bikes the ground no longer holds up: (root, pos, yaw, tip side).
@@ -2172,6 +2173,7 @@ fn step_parked(
         let pos = Vec3::from_array(space::to_game(tf.translation));
         let bike = chassis.get(&root).copied();
         if let Some(r) = remote_bikes.get_mut(&root) {
+            phys.bike_anchors.push(pos.to_array());
             let dt = time.delta_secs().min(MAX_DT);
             r.age += dt;
             let limit = vehicles.as_deref().and_then(|b| {

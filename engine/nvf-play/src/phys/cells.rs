@@ -66,6 +66,12 @@ pub struct Plan {
 }
 
 pub fn plan(space: Space, loaded: &[PhysCell], feet: [f32; 3]) -> Plan {
+    plan_around(space, loaded, feet, &[])
+}
+
+/// [`plan`], also keeping the squares around each of `anchors` (cars and bikes driven far
+/// from the player) exterior-loaded.
+pub fn plan_around(space: Space, loaded: &[PhysCell], feet: [f32; 3], anchors: &[[f32; 3]]) -> Plan {
     match space {
         Space::Interior(id) => Plan {
             unload: loaded.iter().copied().filter(|&c| c != PhysCell::Interior(id)).collect(),
@@ -73,19 +79,22 @@ pub fn plan(space: Space, loaded: &[PhysCell], feet: [f32; 3]) -> Plan {
         },
         Space::Exterior => {
             let centre = cell_of(feet[0], feet[1]);
+            let others: Vec<(i32, i32)> = anchors.iter().map(|a| cell_of(a[0], a[1])).collect();
             let unload = loaded
                 .iter()
                 .copied()
                 .filter(|&c| match c {
-                    PhysCell::Exterior(x, y) => ring((x, y), centre) > RADIUS + HYSTERESIS,
+                    PhysCell::Exterior(x, y) => std::iter::once(&centre).chain(&others).all(|&c| ring((x, y), c) > RADIUS + HYSTERESIS),
                     PhysCell::Interior(_) => true,
                 })
                 .collect();
-            let load = wanted(centre)
-                .into_iter()
-                .map(|(x, y)| PhysCell::Exterior(x, y))
-                .filter(|c| !loaded.contains(c))
-                .collect();
+            let mut load: Vec<PhysCell> = Vec::new();
+            for (x, y) in std::iter::once(centre).chain(others).flat_map(wanted) {
+                let c = PhysCell::Exterior(x, y);
+                if !loaded.contains(&c) && !load.contains(&c) {
+                    load.push(c);
+                }
+            }
             Plan { unload, load }
         }
     }
@@ -98,6 +107,16 @@ mod tests {
 
     fn at(gx: i32, gy: i32) -> [f32; 3] {
         [(gx as f32 + 0.5) * CELL_SIZE, (gy as f32 + 0.5) * CELL_SIZE, 0.0]
+    }
+
+    #[test]
+    fn a_far_car_keeps_its_own_squares_loaded() {
+        let p = plan_around(Space::Exterior, &[], at(0, 0), &[at(10, 0)]);
+        assert_eq!(p.load.len(), 18);
+        let p = plan_around(Space::Exterior, &p.load, at(0, 0), &[at(10, 0)]);
+        assert_eq!(p, Plan::default());
+        let loaded: Vec<PhysCell> = wanted((10, 0)).into_iter().map(|(x, y)| PhysCell::Exterior(x, y)).collect();
+        assert_eq!(plan_around(Space::Exterior, &loaded, at(0, 0), &[]).unload.len(), 9);
     }
 
     #[test]

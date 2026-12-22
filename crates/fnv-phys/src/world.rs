@@ -483,7 +483,7 @@ pub struct PhysWorld {
     pub(crate) w: PhysicsWorld,
     /// Metres per game unit (rapier's internal length unit).
     pub(crate) k: f32,
-    terrain: BTreeMap<(i32, i32), ColliderHandle>,
+    pub(crate) terrain: BTreeMap<(i32, i32), ColliderHandle>,
     land_materials: BTreeMap<(i32, i32), Arc<LandMaterials>>,
     terrain_friction: f32,
     pub(crate) refs: BTreeMap<u32, Vec<RigidBodyHandle>>,

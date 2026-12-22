@@ -423,6 +423,8 @@ pub(crate) struct VehicleBody {
     /// kinematic, placed where the host says, never driven or dented here.
     pub proxy: bool,
     pub(crate) before_solve: Vector,
+    /// The gravity scale to give back once the ground under it is loaded again.
+    ground_hold: Option<f32>,
     /// Reference colliders that belong to this vehicle (its VATS box): its own wheel and
     /// height rays pass through them ([`PhysWorld::set_vehicle_own_refs`]).
     pub own_refs: BTreeSet<u32>,
@@ -697,6 +699,7 @@ impl PhysWorld {
                 pending_torques: Vec::new(),
                 proxy: false,
                 before_solve: Vector::ZERO,
+                ground_hold: None,
                 own_refs: BTreeSet::new(),
             },
         );
@@ -1283,6 +1286,44 @@ impl PhysWorld {
 
     /// Solve suspension, tires, bike gyro, hover/buoyancy, VTOL flight, and queued
     /// forces/torques for every active vehicle. Called ONCE per fixed substep in `PhysWorld::step`.
+    /// In a world with terrain, a car over a cell whose LAND is not loaded (a co-op guest far
+    /// from the host) stays where it is instead of falling through the world.
+    fn hold_over_unloaded_ground(&mut self, vehicle_id: u32) -> bool {
+        let k = self.k;
+        let Some(v) = self.vehicles.get_mut(&vehicle_id) else { return false };
+        let Some(body) = self.w.bodies.get_mut(v.body) else { return false };
+        let p = body.translation();
+        let cell = |m: f32| (m / k / fnv_world::CELL_SIZE).floor() as i32;
+        if !self.terrain.is_empty() && !self.terrain.contains_key(&(cell(p.x), cell(p.y))) {
+            if v.ground_hold.is_none() {
+                v.ground_hold = Some(body.gravity_scale());
+            }
+            body.set_gravity_scale(0.0, false);
+            body.set_linvel(Vector::ZERO, false);
+            body.set_angvel(Vector::ZERO, false);
+            return true;
+        }
+        if let Some(scale) = v.ground_hold.take() {
+            body.set_gravity_scale(scale, true);
+        }
+        false
+    }
+
+    /// Where a driven car is and where it will be in 1.5 s: the ground the host must keep
+    /// loaded however far the driver (a co-op guest) is from its own player.
+    pub fn driven_vehicle_anchors(&self) -> Vec<[f32; 3]> {
+        let k = self.k;
+        let mut out = Vec::new();
+        for v in self.vehicles.values().filter(|v| !v.proxy && !v.occupants.is_empty()) {
+            let Some(body) = self.w.bodies.get(v.body) else { continue };
+            let p = body.translation() / k;
+            let ahead = p + body.linvel() / k * 1.5;
+            out.push([p.x, p.y, p.z]);
+            out.push([ahead.x, ahead.y, ahead.z]);
+        }
+        out
+    }
+
     pub(crate) fn drive_vehicles(&mut self) {
         if self.vehicles.is_empty() {
             return;
@@ -1308,6 +1349,9 @@ impl PhysWorld {
         for vid in vehicle_ids {
             // A co-op proxy follows the host's pose alone (`set_vehicle_proxy_pose`).
             if self.vehicles.get(&vid).is_some_and(|v| v.proxy) {
+                continue;
+            }
+            if self.hold_over_unloaded_ground(vid) {
                 continue;
             }
             let own_refs: Vec<u32> = self.vehicles.get(&vid).map(|v| v.own_refs.iter().copied().collect()).unwrap_or_default();
@@ -4520,6 +4564,24 @@ mod tests {
         assert!(w.vehicle_state(vid).unwrap().wheels.iter().all(|wheel| wheel.surface == WheelSurface::Road));
     }
 
+    #[test]
+    fn a_car_over_an_unloaded_cell_is_held_until_its_ground_loads() {
+        let heights = vec![0.0; fnv_world::land::SIDE * fnv_world::land::SIDE];
+        let mut w = PhysWorld::new(PhysParams::default());
+        w.add_terrain((0, 0), &heights);
+        let vid = VEHICLE_PHYS_ID_BASE + 77;
+        w.add_vehicle(vid, highwayman_spec([-2048.0, 1024.0, 100.0])).unwrap();
+        for _ in 0..90 {
+            w.step();
+        }
+        assert!((w.vehicle_state(vid).unwrap().pos[2] - 100.0).abs() < 1.0);
+        w.add_terrain((-1, 0), &heights);
+        for _ in 0..90 {
+            w.step();
+        }
+        assert!(w.vehicle_state(vid).unwrap().pos[2] < 99.0);
+    }
+
     /// Top speed after 30 s, stopping distance (m) from 15 m/s, and the mean slip of all
     /// wheels and of the rear (driven) pair over one second of full lock from 15 m/s.
     fn surface_run(material: u32, expected: WheelSurface) -> (f32, f32, f32, f32) {
@@ -4880,7 +4942,7 @@ mod tests {
     fn heavy_vehicles_drive_turn_and_stop() {
         for (name, spec, top) in [("tank", tank_spec([0.0, 0.0, 10.0]), 11.0), ("carrier", carrier_spec([0.0, 0.0, 10.0]), 12.0)] {
             let vid = VEHICLE_PHYS_ID_BASE + 81;
-            let mut w = flat_ground_world();
+            let mut w = test_track(150_000.0, None);
             w.add_vehicle(vid, spec).expect("spawn");
             assert!(w.set_vehicle_occupants(vid, [0x14]));
             for _ in 0..90 { w.step(); }

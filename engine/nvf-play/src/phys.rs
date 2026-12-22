@@ -94,6 +94,8 @@ pub struct PhysState {
     /// `None` until then: the character's position may still be a default, and the
     /// fall-through rule waits for it (#6805).
     pub placed_at: Option<[f32; 3]>,
+    /// Remote riders' bikes, set each frame: collision stays loaded around them too.
+    pub(crate) bike_anchors: Vec<[f32; 3]>,
     /// Characters of actors another system walks (`nvforever`'s residents), by
     /// reference: each is moved by its velocity at every fixed step, with the player.
     pub npcs: BTreeMap<u32, NpcBody>,
@@ -279,6 +281,7 @@ impl PhysState {
         PhysState {
             travel_serial: 0,
             placed_at: None,
+            bike_anchors: Vec::new(),
             world: world.into(),
             sinks_owed: false,
             stepper: Stepper::default(),
@@ -2871,7 +2874,9 @@ impl PhysState {
     fn stream_cells(&mut self, ctx: &LoadCtx, feet: [f32; 3], budget: usize, underfoot_now: bool) {
         let mut known: Vec<PhysCell> = self.cells.keys().copied().collect();
         known.extend(self.loader.pending());
-        let plan = cells::plan(self.space, &known, feet);
+        let mut anchors = self.world.driven_vehicle_anchors();
+        anchors.extend_from_slice(&self.bike_anchors);
+        let plan = cells::plan_around(self.space, &known, feet, &anchors);
         crate::perf_probe::add(crate::perf_probe::K::PhysPlans, 1);
         crate::perf_probe::add(crate::perf_probe::K::PhysNonEmpty, (!plan.load.is_empty() || !plan.unload.is_empty()) as u64);
         for c in plan.unload {
