@@ -6,7 +6,8 @@
 //! The text is `MARK hud MARK anchor MARK row MARK words MARK ratio MARK icons`, `anchor`
 //! `ammo` or `health`, `row` 0 to 5 upwards, `ratio` empty for no bar, `icons` the mod's
 //! own pictures, comma separated. A pure red spec colour draws the HUD's warning colour;
-//! any other the player's HUD colour. The spec's alpha is kept.
+//! any other the player's HUD colour. The spec's alpha is kept. Photo mode hides the rows,
+//! in co-op too, where the world keeps running under it.
 
 use bevy::image::CompressedImageFormatSupport;
 use bevy::prelude::*;
@@ -110,9 +111,11 @@ fn draw(
     formats: Option<Res<CompressedImageFormatSupport>>,
     widgets: Query<(Entity, Ref<HudWidget>)>,
     mut face: Local<Kept<Face>>,
-    mut seen: Local<([u8; 3], u32)>,
+    photo: Option<Res<crate::photo_mode::PhotoMode>>,
+    mut seen: Local<([u8; 3], u32, bool)>,
 ) {
-    let now = (crate::interface::hud_rgb(), crate::vector_font::letters());
+    let hidden = photo.is_some_and(|p| p.on);
+    let now = (crate::interface::hud_rgb(), crate::vector_font::letters(), hidden);
     let all = std::mem::replace(&mut *seen, now) != now;
     if widgets.iter().all(|(_, w)| !all && !w.is_changed()) {
         return;
@@ -121,6 +124,10 @@ fn draw(
     let face = face.get_or_make(|| screen_face(crate::hud::FONT, plain_font(36.0, 15.0), data.as_deref(), &mut images, bc_supported(formats.as_deref())));
     for (entity, w) in &widgets {
         if !all && !w.is_changed() {
+            continue;
+        }
+        if hidden {
+            commands.entity(entity).despawn_related::<Children>();
             continue;
         }
         let color = ink(w.color);
