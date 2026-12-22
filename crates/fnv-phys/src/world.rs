@@ -1840,6 +1840,11 @@ impl PhysWorld {
         {
             let _span = tracing::info_span!("phys::rapier_step").entered();
             let began = crate::step_cores::begin();
+            for v in self.vehicles.values_mut() {
+                if let Some(body) = self.w.bodies.get(v.body) {
+                    v.before_solve = body.linvel();
+                }
+            }
             self.step_world();
             self.collect_vehicle_impacts();
             self.refresh_npc_obstacles();

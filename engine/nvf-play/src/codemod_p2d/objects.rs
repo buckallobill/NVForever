@@ -278,6 +278,8 @@ impl Phase2dState {
     ) {
         if self.check_spawn(&owner, &persist_id).is_err()
             || fnv_codemod::phase2d::validate_object(&persist_id, data.as_deref()).is_err()
+            || (self.coop_guest_mode && (!matches!(&spec, ObjectSpec::Mesh(_))
+                || !self.guest_data.contains_key(&(owner.mod_id.to_string(), persist_id.clone()))))
         {
             self.finished_handles.push((owner, token));
             return;
@@ -301,6 +303,11 @@ impl Phase2dState {
             replace: false,
             restore_values: false,
         };
+        if self.coop_guest_mode {
+            self.guest_copies.insert(token);
+            self.bindings.insert(token, b);
+            return;
+        }
         if let Some(i) = self.saved_vehicles.iter().position(|s| {
             s.mod_id == b.owner.mod_id.as_ref()
                 && s.object
@@ -331,11 +338,13 @@ impl Phase2dState {
             // The seat channel needs a local root before it can assign a guest passenger.
             let guest_mount = match &b.spec {
                 ObjectSpec::Rig(_) => self.doors.local_rider(token),
-                ObjectSpec::Mesh(_) => self.doors.policy(token).0,
+                ObjectSpec::Mesh(_) => self.doors.policy(token).0
+                    && self.guest_data.contains_key(&(b.owner.mod_id.to_string(), b.object.persist_id.clone())),
                 ObjectSpec::WorldRef { .. } => false,
             };
-            let wanted = (!self.coop_guest_mode || guest_mount)
-                && !b.object.held && b.spec.resident(home, space, ready);
+            let resident = self.guest_positions.get(&token).map_or_else(
+                || b.spec.resident(home, space, ready), |&pos| home == space && ready(pos));
+            let wanted = (!self.coop_guest_mode || guest_mount) && !b.object.held && resident;
             let mut next = token;
             if b.loaded && (!wanted || b.replace) {
                 if backend
@@ -374,6 +383,10 @@ impl Phase2dState {
             ));
         }
         for (old, owner, event) in changes {
+            if let Some(pos) = self.guest_positions.remove(&old) {
+                self.guest_positions.insert(event.token, pos);
+            }
+            if self.guest_copies.remove(&old) { self.guest_copies.insert(event.token); }
             if old != event.token {
                 if let Some(binding) = self.bindings.remove(&old) {
                     self.doors.renew(old,event.token);
@@ -392,16 +405,18 @@ impl Phase2dState {
 
     pub(super) fn retire_bindings(&mut self, owner: &OwnerScope, reload: bool) {
         self.object_events.retain(|(o, _)| o != owner);
-        self.bindings.retain(|_, b| {
+        self.bindings.retain(|token, b| {
             if &b.owner != owner {
                 return true;
             }
-            if reload {
+            self.guest_positions.remove(token);
+            self.guest_copies.remove(token);
+            if reload && !self.coop_guest_mode {
                 self.saved_vehicles.push(b.save());
             }
             false
         });
-        if reload {
+        if reload && !self.coop_guest_mode {
             for v in self.vehicles.values().filter(|v| &v.owner == owner) {
                 if let Some(object) = &v.object {
                     self.saved_vehicles.push(v.capture(owner, object));

@@ -427,6 +427,16 @@ impl Phase3aBridge {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Compare per-object replicated values in unattended diagnostics without logging payloads.
+    pub fn object_state_fingerprints(&self, owner: &str, id: &str) -> Vec<(String, u32)> {
+        self.lock().replicated_state.iter()
+            .filter(|((m, _, key), _)| m == owner && key == id)
+            .map(|((_, table, _), raw)| {
+                let hash = raw.iter().fold(2166136261_u32, |h, b| (h ^ u32::from(*b)).wrapping_mul(16777619));
+                (table.clone(), hash)
+            }).collect()
+    }
+
     pub fn has_net_sync_mods(&self) -> bool {
         !self.lock().local_manifests.is_empty()
     }

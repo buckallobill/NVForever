@@ -68,6 +68,9 @@ pub enum Msg {
         pos: [f32; 3],
         rot: [f32; 4],
         speed_kmh: f32,
+        stamp_ms: u32,
+        velocity: [f32; 3],
+        contact: Option<(u32, f32, f32)>,
     },
 }
 
@@ -130,6 +133,7 @@ impl Msg {
                 pos,
                 rot,
                 speed_kmh,
+                stamp_ms, velocity, contact,
             } => {
                 w.u8(4)
                     .u32(vehicle_id)
@@ -141,6 +145,13 @@ impl Msg {
                     .f32(rot[2])
                     .f32(rot[3])
                     .f32(speed_kmh.clamp(0.0, MAX_SPEED_KMH));
+                w.u32(stamp_ms);
+                for x in velocity { w.f32(x); }
+                if let Some((other, closing, dv)) = contact {
+                    w.u32(other).f32(closing).f32(dv);
+                } else {
+                    w.u32(0);
+                }
             }
         }
         w.0
@@ -226,6 +237,22 @@ impl Msg {
                 let pos = [r.f32()?, r.f32()?, r.f32()?];
                 let rot = [r.f32()?, r.f32()?, r.f32()?, r.f32()?];
                 let speed_kmh = r.f32()?;
+                let stamp_ms = r.u32()?;
+                let velocity = [r.f32()?, r.f32()?, r.f32()?];
+                if velocity.iter().any(|x| !x.is_finite() || x.abs() > 100_000.0) {
+                    return None;
+                }
+                let contact = match r.u32()? {
+                    0 => None,
+                    other => {
+                        let closing = r.f32()?;
+                        let dv = r.f32()?;
+                        if !(0.0..=2000.0).contains(&closing) || !(0.0..=2000.0).contains(&dv) {
+                            return None;
+                        }
+                        Some((other, closing, dv))
+                    }
+                };
                 if vehicle_id == 0
                     || !valid_pos(pos)
                     || !valid_quat(rot)
@@ -239,6 +266,7 @@ impl Msg {
                     pos,
                     rot,
                     speed_kmh,
+                    stamp_ms, velocity, contact,
                 }
             }
             _ => return None,
@@ -279,6 +307,16 @@ mod tests {
                 pos: [500.0, 600.0, 80.0],
                 rot: [0.0, 0.0, 0.0, 1.0],
                 speed_kmh: 64.5,
+                stamp_ms: 100, velocity: [0.0, -250.0, 0.0], contact: Some((2, 20.0, 10.0)),
+            },
+            Msg::VehiclePose {
+                vehicle_id: 1,
+                pos: [0.0; 3],
+                rot: [0.0, 0.0, 0.0, 1.0],
+                speed_kmh: 0.0,
+                stamp_ms: 101,
+                velocity: [0.0; 3],
+                contact: None,
             },
         ];
         for m in msgs {
@@ -317,6 +355,7 @@ mod tests {
             pos: [0.0; 3],
             rot: [0.0; 4],
             speed_kmh: 10.0,
+            stamp_ms: 0, velocity: [0.0; 3], contact: None,
         }
         .encode())
         .is_none());

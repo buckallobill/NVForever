@@ -14,6 +14,25 @@ impl Phase2dState {
             self.finished_handles.push((owner, token));
             return;
         };
+        if self.coop_guest_mode {
+            if let Some(o) = object.as_ref() {
+                // Adopt the live proxy atomically, preserving physics, pose, seats and damage.
+                let old = self.vehicles.values().find(|v| v.coop_proxy && v.owner == owner
+                    && v.vehicle_key == key && v.host_object.as_ref().is_some_and(|(id,_)| id == &o.persist_id))
+                    .map(|v| v.token);
+                if let Some(mut v) = old.and_then(|t| self.vehicles.remove(&t)) {
+                    v.token = token;
+                    v.coop_proxy = false;
+                    v.object = object;
+                    self.phys_to_token.insert(v.phys_id, token);
+                    self.guest_copies.insert(token);
+                    self.vehicles.insert(token, v);
+                } else {
+                    self.finished_handles.push((owner, token));
+                }
+                return;
+            }
+        }
         let phys_id = self.alloc_phys_id();
         let trunk_base = spec.trunk_capacity.map(|_| self.alloc_trunk_id());
         let mut v = LiveVehicle::fresh(owner, token, phys_id, trunk_base, key, spec, pose);
@@ -72,8 +91,12 @@ impl Phase2dState {
     }
 
     pub(super) fn check_spawn(&self, owner: &OwnerScope, id: &str) -> Result<(), String> {
-        if self.coop_guest_mode {
-            return Err("persistent objects are host-only".into());
+        if self.coop_guest_mode
+            && !self.guest_data.contains_key(&(owner.mod_id.to_string(), id.to_owned()))
+            && !self.vehicles.values().any(|v| v.coop_proxy && &v.owner == owner
+                && v.host_object.as_ref().is_some_and(|(key,_)| key == id))
+        {
+            return Err("no host object to mirror".into());
         }
         if self
             .bindings
