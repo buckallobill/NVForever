@@ -1026,7 +1026,7 @@ fn follow(
         // Exit pressed in a hand, or with the next one dealt already: told now so nobody
         // deals this seat in again; the hand is played out before the menu closes [design].
         s.leave_told = true;
-        if held || (!s.betting() && tables.as_deref().is_some_and(|t| !t.host)) {
+        if held || !s.betting() {
             net.ask(Intent::Leave);
         } else {
             net.leave();
@@ -1919,8 +1919,7 @@ mod tests {
         assert_eq!(r.chips() as u32 + r.s().table.staked(), r.s().chips + r.s().table.staked(), "the carried chips are what the menu counts");
     }
 
-    #[test]
-    fn exiting_with_the_next_hand_dealt_already_plays_that_hand_out_first() {
+    fn rig_with_a_second_hand_queued() -> Rig {
         let mut r = Rig::new(500);
         r.frame(0.1);
         r.host.stack(T, &cards("10h 9c 6d 7s 8h"));
@@ -1932,11 +1931,40 @@ mod tests {
         r.other(Intent::Act { action: Action::Stay, chips: 295 });
         r.frame(0.1);
         assert_eq!(r.s().table.phase, Phase::Over);
-        let settled_chips = r.chips();
+        assert!(r.t < r.s().busy_until);
         // The faster peer deals again while this screen still shows the last result: 17
         // here, the dealer 6 + 8 and then a 5.
         r.host.stack(T, &cards("10h 9c 6d 7s 5c 8h 5h"));
         r.other(Intent::Deal { chips: 300 });
+        r
+    }
+
+    #[test]
+    fn host_exits_as_the_queued_hand_starts() {
+        let mut r = rig_with_a_second_hand_queued();
+        r.app.world_mut().resource_mut::<Tables>().host = true;
+        let settled_chips = r.chips();
+        r.frame(0.01);
+        r.wait(10);
+        r.frame(0.01); // Clear the previous result in step, after follow.
+        assert!(r.s().coop.as_ref().unwrap().held);
+        r.press(BlackjackInput::Exit);
+        assert_eq!(r.s().table.phase, Phase::Playing);
+        assert_eq!(r.app.world().resource::<BlackjackNet>().at, Some(T));
+        r.other(Intent::Act { action: Action::Stay, chips: 295 });
+        r.frame(0.01);
+        assert_eq!(r.s().table.phase, Phase::Over);
+        assert_eq!(r.chips(), settled_chips - 5);
+        assert!(r.app.world().resource::<BlackjackNet>().at.is_none());
+        r.wait(10);
+        r.frame(0.01);
+        assert!(r.s().leaving.is_some());
+    }
+
+    #[test]
+    fn exiting_with_the_next_hand_dealt_already_plays_that_hand_out_first() {
+        let mut r = rig_with_a_second_hand_queued();
+        let settled_chips = r.chips();
         r.app.world_mut().write_message(BlackjackInput::Exit);
         r.frame(0.01);
         assert!(r.t < r.s().busy_until, "the result is still shown");
