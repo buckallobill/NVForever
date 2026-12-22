@@ -156,6 +156,17 @@ pub struct ScaledSound {
     pub gain: f32,
 }
 
+/// Play a SOUN once as [`PlaySound`] does, at the listener or a place, its playback rate
+/// times `rate` (1 = as the record has it; 2 plays it twice as fast and an octave up, as a
+/// sped-up recording does): the casino games' sounds at the player's Casino Speed
+/// [design: docs/design/tweaks.md].
+#[derive(Message, Clone, Copy, Debug)]
+pub struct RatedSound {
+    pub sound: FormId,
+    pub at: Option<[f32; 3]>,
+    pub rate: f32,
+}
+
 /// Play a SOUN once as [`PlaySound`] does, for a sound key of an object's animation group
 /// (nvforever `object_anims.rs`), and log what became of it: `sfx: sound key …` with its
 /// file, place and gain, or why it is not heard (#3444).
@@ -1670,6 +1681,8 @@ enum Wanted {
     Once(Option<[f32; 3]>),
     /// [`ScaledSound`]: once, its loudness times the gain.
     Scaled(Option<[f32; 3]>, f32),
+    /// [`RatedSound`]: once, played at the rate times the record's own speed.
+    Rated(Option<[f32; 3]>, f32),
     /// [`KeyedSound`]: once, at a place, logged.
     Keyed([f32; 3]),
     /// [`ActorSound`]: once, at a place, by the record's distances.
@@ -1702,7 +1715,7 @@ pub const MAX_ONE_SHOT_WAIT: Duration = Duration::from_millis(150);
 
 /// Whether a request is a one-shot that [`MAX_ONE_SHOT_WAIT`] holds to.
 fn wait_limited(wanted: Wanted) -> bool {
-    matches!(wanted, Wanted::Once(_) | Wanted::Scaled(..) | Wanted::Keyed(_) | Wanted::Actor(_))
+    matches!(wanted, Wanted::Once(_) | Wanted::Scaled(..) | Wanted::Rated(..) | Wanted::Keyed(_) | Wanted::Actor(_))
 }
 
 /// Log a [`KeyedSound`] dropped because its file or its voice slot came too late.
@@ -2229,7 +2242,7 @@ fn begin(out: &mut Out, sfx: &mut Sfx, heard: &mut Vec<(u32, Option<f32>)>, r: &
             fade_in(out, sfx, wanted, begun);
             begun
         }
-        Wanted::Script { looping: false, .. } | Wanted::Once(_) | Wanted::Scaled(..) | Wanted::Keyed(_) | Wanted::Actor(_) => {
+        Wanted::Script { looping: false, .. } | Wanted::Once(_) | Wanted::Scaled(..) | Wanted::Rated(..) | Wanted::Keyed(_) | Wanted::Actor(_) => {
             let (seconds, begun) = one_shot_ready(out, sfx, r, handle, sound, wanted, asked, asked_frame, None);
             one_shot_decided(out, sfx, heard, sound, wanted, seconds, begun);
             begun
@@ -2387,9 +2400,10 @@ fn reconcile(sfx: &mut Sfx, playing: &Voices) {
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn play(
     mut commands: Commands,
-    (mut requests, mut scaled, mut keyed, mut actors, mut path_sounds): (
+    (mut requests, mut scaled, mut rated, mut keyed, mut actors, mut path_sounds): (
         MessageReader<PlaySound>,
         MessageReader<ScaledSound>,
+        MessageReader<RatedSound>,
         MessageReader<KeyedSound>,
         MessageReader<ActorSound>,
         MessageReader<PlaySoundPath>,
@@ -2409,6 +2423,7 @@ fn play(
     let (Some(mut sfx), Some(data)) = (sfx, data) else {
         requests.clear();
         scaled.clear();
+        rated.clear();
         keyed.clear();
         actors.clear();
         path_sounds.clear();
@@ -2492,6 +2507,9 @@ fn play(
     }
     for r in scaled.read() {
         request(&mut out, sfx, vfs, &mut ss.heard, r.sound, Wanted::Scaled(r.at, r.gain.max(0.0)));
+    }
+    for r in rated.read() {
+        request(&mut out, sfx, vfs, &mut ss.heard, r.sound, Wanted::Rated(r.at, r.rate.max(0.0)));
     }
     for r in keyed.read() {
         request(&mut out, sfx, vfs, &mut ss.heard, r.sound, Wanted::Keyed(r.at));
@@ -2836,6 +2854,7 @@ fn one_shot_ready(out: &mut Out, sfx: &mut Sfx, r: &Resolved, handle: Handle<Pcm
         Wanted::Once(at) | Wanted::Script { at, .. } => (at, 1.0),
         // The player's Weapon Volume tweak's shots (`ScaledSound`).
         Wanted::Scaled(at, gain) => (at, gain),
+        Wanted::Rated(at, _) => (at, 1.0),
         Wanted::Keyed(at) | Wanted::Actor(at) => (Some(at), 1.0),
         Wanted::Loop => (None, 1.0),
     };
@@ -2859,7 +2878,11 @@ fn one_shot_ready(out: &mut Out, sfx: &mut Sfx, r: &Resolved, handle: Handle<Pcm
             if s.has("Random Frequency Shift") {
                 speed *= 0.95 + 0.1 * sfx.rng.next_f32();
             }
-            speed.clamp(0.25, 4.0)
+            let speed = speed.clamp(0.25, 4.0);
+            match wanted {
+                Wanted::Rated(_, rate) => speed * rate.clamp(0.25, 4.0),
+                _ => speed,
+            }
         }
     };
     let seconds = out.assets.get(&handle).map_or(0.0, |p| p.seconds() as f32) / speed;
@@ -3158,6 +3181,7 @@ impl Plugin for SfxPlugin {
             .add_audio_source::<PcmSound>()
             .add_message::<PlaySound>()
             .add_message::<ScaledSound>()
+            .add_message::<RatedSound>()
             .add_message::<KeyedSound>()
             .add_message::<ActorSound>()
             .add_message::<PlaySoundPath>()
@@ -3851,6 +3875,7 @@ mod tests {
             .init_resource::<Assets<PcmSound>>()
             .add_message::<PlaySound>()
             .add_message::<ScaledSound>()
+            .add_message::<RatedSound>()
             .add_message::<KeyedSound>()
             .add_message::<ActorSound>()
             .add_message::<PlaySoundPath>()
@@ -4317,6 +4342,21 @@ mod tests {
 
     fn stops(app: &App) -> SoundStops {
         app.world().resource::<SoundStops>().clone()
+    }
+
+    #[test]
+    fn a_rated_sound_multiplies_the_records_normal_playback_speed() {
+        let (mut app, _files) = sound_app_with_output();
+        beep_ready(&mut app);
+        app.world_mut().resource_mut::<Sfx>().forms.sounds.get_mut(&BEEP).unwrap().frequency_adjust_percent = 50.0;
+        app.world_mut().write_message(PlaySound { sound: BEEP, at: None });
+        app.world_mut().write_message(RatedSound { sound: BEEP, at: None, rate: 3.0 });
+        app.update();
+
+        let world = app.world_mut();
+        let mut speeds: Vec<_> = world.query::<(&OneShot, &PlaybackSettings)>().iter(world).map(|(_, playback)| playback.speed).collect();
+        speeds.sort_by(f32::total_cmp);
+        assert_eq!(speeds, vec![1.5, 4.5]);
     }
 
     #[test]

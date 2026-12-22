@@ -37,6 +37,7 @@
 
 pub mod screen;
 
+use crate::casino_speed::CasinoSpeed;
 use crate::coop_tables::blackjack::{BlackjackNet, Intent, Why};
 use crate::coop_tables::Tables;
 use crate::lockpick::Help;
@@ -44,7 +45,7 @@ use crate::pause::{AidTime, Paused};
 use crate::script::{with_world, ScriptState};
 use crate::sim::SimState;
 use crate::flourish::{Flourish, Highlight};
-use crate::ui_sounds::{UiEvent, UiMenu, UiSound};
+use crate::ui_sounds::{UiEvent, UiMenu, UiSound, UiSoundRated};
 use crate::PlayState;
 use crate::PlaySet;
 use bevy::prelude::*;
@@ -156,6 +157,9 @@ pub struct Session {
     pub table_ref: Option<FormId>,
     /// At a table the host's game keeps for every player at it (co-op), else `None`.
     pub coop: Option<Coop>,
+    /// This player's Casino Speed tweak, read as the menu opened: it scales the cards' and
+    /// the dealer's pacing on this screen only (the cards, rounds and wire are unchanged).
+    pub speed: CasinoSpeed,
 }
 
 /// A session at a shared table: what the host last told, and how much of this seat's round
@@ -212,8 +216,8 @@ fn sweep(shown: &mut Vec<Shown>, discard: &mut Option<(f32, Vec<Shown>)>, now: f
 
 /// When a new deal's first card may leave the shoe: after the cards being swept off are
 /// gone (they are the same cards of the models).
-fn after_discard(discard: &Option<(f32, Vec<Shown>)>, t: f32) -> f32 {
-    discard.as_ref().map_or(t, |(d, _)| t.max(d + DISCARD_SECONDS))
+fn after_discard(discard: &Option<(f32, Vec<Shown>)>, t: f32, speed: CasinoSpeed) -> f32 {
+    discard.as_ref().map_or(t, |(d, _)| t.max(d + speed.scale(DISCARD_SECONDS)))
 }
 
 impl Session {
@@ -591,7 +595,7 @@ fn open(
     time: AidTime,
     (mut stats, mut corner, mut sounds, bindings): (ResMut<BlackjackStats>, Option<ResMut<crate::corner_messages::CornerMessages>>, MessageWriter<UiSound>, Res<crate::bindings::Bindings>),
     play: Option<Res<crate::PlayWorld>>,
-    (tables, mut net): (Option<Res<Tables>>, ResMut<BlackjackNet>),
+    (tables, mut net, tweaks): (Option<Res<Tables>>, ResMut<BlackjackNet>, Option<Res<crate::tweaks::TweakSettings>>),
 ) {
     let Some(OpenBlackjack(r)) = requests.read().last().copied() else { return };
     stats.asked += 1;
@@ -643,10 +647,11 @@ fn open(
         table.luck_tilt = with_world(rt, &mut sim, |rt| fnv_game::casino::player_luck_tilt(&mut rt.game));
     }
     info!("blackjack: Luck tilt {:+.2} (casino-luck.md)", table.luck_tilt);
+    let casino_speed = tweaks.as_deref().map_or_else(CasinoSpeed::default, |t| t.casino_speed);
     table.stack(&std::mem::take(&mut aid.stack));
     let earnings = rt.game.player.casino_earnings.get(&r.casino).copied().unwrap_or(0);
     info!(
-        "blackjack: open at {} ({}): bets {} to {}, {} decks shuffled at {:.0}%, blackjack pays {}, dealer {} soft 17; {chips} {chip_name}s, earnings {earnings} of {max_winnings}",
+        "blackjack: open at {} ({}): bets {} to {}, {} decks shuffled at {:.0}%, blackjack pays {}, dealer {} soft 17; {chips} {chip_name}s, earnings {earnings} of {max_winnings}, casino speed {}",
         def.name,
         r.casino,
         r.min_bet,
@@ -654,7 +659,8 @@ fn open(
         def.decks,
         def.shuffle_share * 100.0,
         def.payout,
-        if def.stay_soft17 { "stays on" } else { "hits" }
+        if def.stay_soft17 { "stays on" } else { "hits" },
+        casino_speed.name()
     );
     rt.game.open_menu(MENU_BLACKJACK);
     let help = rules::first_help(&mut rt.game).map(|(title, text)| Help::new(&rt.game, title, &text, &bindings));
@@ -705,6 +711,7 @@ fn open(
         paid: None,
         table_ref,
         coop,
+        speed: casino_speed,
     });
     sounds.write(UiSound { menu: UiMenu::Blackjack, event: UiEvent::Opened });
     next.set(PlayState::Menu);
@@ -905,12 +912,12 @@ fn apply(
 #[allow(clippy::too_many_arguments)]
 fn dealt(s: &mut Session, events: Vec<Event>, bet: u32, chips: u32, now: f32, stats: &mut BlackjackStats, rt: &mut crate::script::Runtime, sim: &mut SimState) {
     // Last round's cards are swept off first.
-    let mut t = after_discard(&s.discard, now.max(s.busy_until));
+    let mut t = after_discard(&s.discard, now.max(s.busy_until), s.speed);
     s.collect_at = None;
     if sweep(&mut s.shown, &mut s.discard, now) {
         s.sounds.push((now, UiEvent::Collected { dealer: false }));
-        s.sounds.push((now + 0.3, UiEvent::Collected { dealer: true }));
-        t = after_discard(&s.discard, t);
+        s.sounds.push((now + s.speed.scale(0.3), UiEvent::Collected { dealer: true }));
+        t = after_discard(&s.discard, t, s.speed);
     }
     s.reveal = None;
     s.status = None;
@@ -1036,8 +1043,16 @@ fn follow(
         }
         return;
     }
-    // Every tell in the order it came: one that ended a hand, then one that dealt the next.
-    for view in std::mem::take(&mut net.queue) {
+    // Follow every tell in order. A faster peer can deal again while this screen is
+    // still turning over the dealer's cards or showing the previous result.
+    let mut views = std::mem::take(&mut net.queue).into_iter();
+    while let Some(view) = views.next() {
+        let next_round = s.coop.as_ref().is_some_and(|c| view.round != c.round);
+        if next_round && s.table.phase == Phase::Over && (now < s.busy_until || s.pending.is_some()) {
+            net.queue.push(view);
+            net.queue.extend(views);
+            break;
+        }
         follow_view(s, rt, &mut sim, &mut stats, &view, tables.as_deref(), now);
         if s.leave_told && s.betting() {
             net.detach();
@@ -1157,18 +1172,20 @@ fn take_chips(rt: &mut crate::script::Runtime, sim: &mut SimState, s: &mut Sessi
 /// A round's events, put on the table one after another from `t`; the chips won paid and
 /// the earnings counted at once (the screen shows the result when the cards are down).
 fn schedule(s: &mut Session, events: Vec<Event>, mut t: f32, stats: &mut BlackjackStats, rt: &mut crate::script::Runtime, sim: &mut SimState) {
+    let speed = s.speed;
+    let t0 = t;
     for e in events {
         match e {
             Event::Shuffled => {
                 info!("blackjack: the shoe is shuffled ({} cards)", s.table.shoe.len());
                 s.sounds.push((t, UiEvent::Shuffled));
-                t += SHUFFLE_SECONDS;
+                t += speed.scale(SHUFFLE_SECONDS);
             }
             Event::Card { seat, index, card, up } => {
                 info!("blackjack: {} {} card {}: {}", seat_name(seat), ordinal(index), if up { "up" } else { "down" }, card.short());
                 s.shown.push(Shown { seat, index, card, since: t });
                 s.sounds.push((t, UiEvent::CardDealt));
-                t += DEAL_GAP;
+                t += speed.scale(DEAL_GAP);
             }
             Event::Split => {
                 info!("blackjack: split");
@@ -1178,13 +1195,13 @@ fn schedule(s: &mut Session, events: Vec<Event>, mut t: f32, stats: &mut Blackja
                     c.since = t;
                 }
                 s.sounds.push((t, UiEvent::CardDealt));
-                t += DEAL_GAP;
+                t += speed.scale(DEAL_GAP);
             }
             Event::Reveal(card) => {
                 info!("blackjack: the dealer turns over {}", card.short());
                 s.reveal = Some(t);
                 s.sounds.push((t, UiEvent::CardFlipped));
-                t += REVEAL_SECONDS + REVEAL_PAUSE;
+                t += speed.scale(REVEAL_SECONDS + REVEAL_PAUSE);
             }
             Event::Active(h) => info!("blackjack: playing hand {}", h + 1),
             Event::HandOver { hand, outcome } => info!("blackjack: hand {} {}", hand + 1, outcome.name()),
@@ -1214,8 +1231,8 @@ fn schedule(s: &mut Session, events: Vec<Event>, mut t: f32, stats: &mut Blackja
                 stats.naturals += outcomes.iter().filter(|(o, _)| *o == Outcome::Blackjack).count() as u32;
                 s.pending = Some((t, line));
                 s.paid = Some((t, paid));
-                s.collect_at = Some(t + COLLECT_SECONDS);
-                t += PAID_SECONDS;
+                s.collect_at = Some(t + speed.scale(COLLECT_SECONDS));
+                t += speed.scale(PAID_SECONDS);
                 if net != 0 {
                     s.sounds.push((t, UiEvent::RoundOver { won: net > 0 }));
                 }
@@ -1228,7 +1245,15 @@ fn schedule(s: &mut Session, events: Vec<Event>, mut t: f32, stats: &mut Blackja
             }
         }
     }
-    s.busy_until = s.busy_until.max(t + CARD_SECONDS - DEAL_GAP);
+    s.busy_until = s.busy_until.max(t + speed.scale(CARD_SECONDS - DEAL_GAP));
+    let span = t - t0;
+    info!(
+        "blackjack: round {} presented at {}: {span:.2}s from the deal to the result ({:.2}s at 1x), table busy {:.2}s",
+        s.table.rounds,
+        speed.name(),
+        span * speed.factor(),
+        s.busy_until - t0
+    );
 }
 
 fn seat_name(seat: Seat) -> &'static str {
@@ -1245,9 +1270,9 @@ fn won(outcomes: &[(Outcome, u32)]) -> Option<bool> {
 }
 
 /// The highlight of a hand won.
-fn win_flourish(natural: bool) -> Flourish {
+fn win_flourish(natural: bool, speed: CasinoSpeed) -> Flourish {
     let text = if natural { tr("BLACKJACK") } else { tr("YOU WIN THE HAND") };
-    Flourish { kind: Highlight::HandWon, text: text.into() }
+    Flourish { kind: Highlight::HandWon, text: text.into(), rate: speed.factor() }
 }
 
 fn ordinal(i: usize) -> String {
@@ -1255,7 +1280,7 @@ fn ordinal(i: usize) -> String {
 }
 
 /// Timed sounds and lines; the end after a ban; leaving.
-fn step(time: AidTime, mut screen: ResMut<BlackjackScreen>, mut next: ResMut<NextState<PlayState>>, mut sounds: MessageWriter<UiSound>, mut flourish: MessageWriter<Flourish>) {
+fn step(time: AidTime, mut screen: ResMut<BlackjackScreen>, mut next: ResMut<NextState<PlayState>>, mut sounds: MessageWriter<UiSoundRated>, mut flourish: MessageWriter<Flourish>) {
     let Some(s) = screen.0.as_mut() else { return };
     let now = time.elapsed_secs();
     // Several due at once: one banner (they would lie over each other).
@@ -1269,11 +1294,11 @@ fn step(time: AidTime, mut screen: ResMut<BlackjackScreen>, mut next: ResMut<Nex
         }
     });
     if let Some(natural) = due {
-        flourish.write(win_flourish(natural));
+        flourish.write(win_flourish(natural, s.speed));
     }
     s.sounds.retain(|(t, e)| {
         if *t <= now {
-            sounds.write(UiSound { menu: UiMenu::Blackjack, event: *e });
+            sounds.write(s.speed.ui_sound(UiMenu::Blackjack, *e));
             false
         } else {
             true
@@ -1282,7 +1307,7 @@ fn step(time: AidTime, mut screen: ResMut<BlackjackScreen>, mut next: ResMut<Nex
     if s.pending.as_ref().is_some_and(|(t, _)| *t <= now) {
         s.status = s.pending.take().map(|(_, l)| l);
     }
-    if s.discard.as_ref().is_some_and(|(t, _)| now - t >= DISCARD_SECONDS) {
+    if s.discard.as_ref().is_some_and(|(t, _)| now - t >= s.speed.scale(DISCARD_SECONDS)) {
         s.discard = None;
     }
     // A settled round's cards are swept off once read (the chips stay until the next bet).
@@ -1291,7 +1316,7 @@ fn step(time: AidTime, mut screen: ResMut<BlackjackScreen>, mut next: ResMut<Nex
         if sweep(&mut s.shown, &mut s.discard, now) {
             s.reveal = None;
             s.sounds.push((now, UiEvent::Collected { dealer: false }));
-            s.sounds.push((now + 0.3, UiEvent::Collected { dealer: true }));
+            s.sounds.push((now + s.speed.scale(0.3), UiEvent::Collected { dealer: true }));
         }
     }
     if s.leave_after && s.betting() && now >= s.busy_until {
@@ -1384,6 +1409,7 @@ pub fn report_progress_fixture(step: usize) -> BlackjackScreen {
         paid: None,
         table_ref: None,
         coop: None,
+        speed: CasinoSpeed::default(),
     }))
 }
 
@@ -1415,8 +1441,10 @@ mod tests {
         // A bust (or a surrender) alone: no dealer's total, it drew nothing.
         assert_eq!(result_line(&[(Outcome::Bust, 0)], 13, -20), "Bust. Dealer has 13. -20");
         assert_eq!(result_line(&[(Outcome::Bust, 0), (Outcome::Surrendered, 5)], 13, -15), "Bust / Surrendered. Dealer has 13. -15");
-        assert_eq!(win_flourish(true).text, "BLACKJACK");
-        assert_eq!(win_flourish(false).text, "YOU WIN THE HAND");
+        let natural = win_flourish(true, CasinoSpeed::X3);
+        assert_eq!((natural.text.as_str(), natural.rate), ("BLACKJACK", 3.0));
+        let ordinary = win_flourish(false, CasinoSpeed::X1);
+        assert_eq!((ordinary.text.as_str(), ordinary.rate), ("YOU WIN THE HAND", 1.0));
     }
 
     fn session() -> Session {
@@ -1450,6 +1478,7 @@ mod tests {
             leave_told: false,
             paid: None,
             coop: None,
+            speed: CasinoSpeed::default(),
         }
     }
 
@@ -1462,9 +1491,10 @@ mod tests {
         assert!(!sweep(&mut shown, &mut discard, 6.0), "nothing left to sweep");
         assert_eq!(discard.as_ref().unwrap().0, 5.0, "the sweep under way is kept");
         // A deal at 5.5 waits for the cards to be gone; one later goes at once.
-        assert_eq!(after_discard(&discard, 5.5), 5.0 + DISCARD_SECONDS);
-        assert_eq!(after_discard(&discard, 9.0), 9.0);
-        assert_eq!(after_discard(&None, 5.5), 5.5);
+        let x1 = CasinoSpeed::default();
+        assert_eq!(after_discard(&discard, 5.5, x1), 5.0 + DISCARD_SECONDS);
+        assert_eq!(after_discard(&discard, 9.0, x1), 9.0);
+        assert_eq!(after_discard(&None, 5.5, x1), 5.5);
     }
 
     #[test]
@@ -1552,6 +1582,7 @@ mod tests {
                 .insert_resource(sim)
                 .insert_resource(script)
                 .add_message::<UiSound>()
+                .add_message::<UiSoundRated>()
                 .add_message::<Flourish>()
                 .add_message::<BlackjackInput>()
                 .add_systems(Update, (follow, apply, step).chain());
@@ -1679,6 +1710,78 @@ mod tests {
     }
 
     #[test]
+    fn casino_speed_shortens_the_deal_and_the_waits_but_deals_the_same_cards_and_pays_the_same() {
+        // One hand from the host's cards at a speed: the cards, the chips, and how long the
+        // four cards take to come down and the buttons to come back.
+        let play = |speed: CasinoSpeed| {
+            let mut r = Rig::new(500);
+            r.s().speed = speed;
+            r.frame(0.1);
+            r.frame(0.1);
+            r.host.stack(T, &cards("10h 7s 9c 8h 3d"));
+            r.wait(10);
+            r.press(BlackjackInput::SetBet(10));
+            r.wait(10);
+            r.press(BlackjackInput::Deal);
+            let (first, last) = r.s().shown.iter().fold((f32::MAX, f32::MIN), |(lo, hi), c| (lo.min(c.since), hi.max(c.since)));
+            let held = r.s().busy_until - first;
+            let hand = r.s().table.hands[0].cards.clone();
+            r.wait(10);
+            r.press(BlackjackInput::Play(Action::Stay));
+            r.wait(10);
+            r.frame(0.1);
+            r.frame(0.1);
+            (hand, r.s().table.dealer.clone(), r.chips(), last - first, held)
+        };
+        let (hand1, dealer1, chips1, span1, held1) = play(CasinoSpeed::X1);
+        let (hand3, dealer3, chips3, span3, held3) = play(CasinoSpeed::X3);
+        assert_eq!((hand1, dealer1, chips1), (hand3, dealer3, chips3), "the same cards and payout at any speed");
+        assert!(span3 < span1 && (span3 - span1 / 3.0).abs() < 1e-3, "the cards come down 3x as close: {span1} then {span3}");
+        assert!(held3 < held1, "the buttons come back sooner: {held1} then {held3}");
+    }
+
+    #[test]
+    fn casino_speed_plays_each_sound_at_its_scaled_time_at_the_speeds_rate() {
+        // The sounds of a hand's deal and of its stay (the dealer's turn and the result), as
+        // (seconds after the press, event, rate), heard frame by frame.
+        let heard = |speed: CasinoSpeed| {
+            let mut r = Rig::new(500);
+            r.s().speed = speed;
+            r.frame(0.1);
+            r.frame(0.1);
+            r.host.stack(T, &cards("10h 7s 9c 8h 3d"));
+            r.wait(10);
+            r.press(BlackjackInput::SetBet(10));
+            r.wait(10);
+            let phase = |r: &mut Rig, input: BlackjackInput, frames: u32| {
+                let start = r.t;
+                r.app.world_mut().write_message(input);
+                let mut out: Vec<(f32, UiEvent, f32)> = Vec::new();
+                for _ in 0..frames {
+                    r.frame(0.01);
+                    let t = r.t - start;
+                    out.extend(r.app.world_mut().resource_mut::<bevy::ecs::message::Messages<UiSoundRated>>().drain().map(|m| (t, m.sound.event, m.rate)));
+                }
+                out
+            };
+            let deal = phase(&mut r, BlackjackInput::Deal, 400);
+            r.wait(10);
+            let stay = phase(&mut r, BlackjackInput::Play(Action::Stay), 800);
+            (deal, stay)
+        };
+        let ((deal1, stay1), (deal3, stay3)) = (heard(CasinoSpeed::X1), heard(CasinoSpeed::X3));
+        assert!(deal1.iter().any(|s| s.1 == UiEvent::CardDealt));
+        for (x1, x3) in [(deal1, deal3), (stay1, stay3)] {
+            assert!(!x1.is_empty());
+            assert_eq!(x1.iter().map(|s| s.1).collect::<Vec<_>>(), x3.iter().map(|s| s.1).collect::<Vec<_>>(), "the same sounds in the same order");
+            for ((t1, _, r1), (t3, _, r3)) in x1.iter().zip(&x3) {
+                assert_eq!((*r1, *r3), (1.0, 3.0), "the rate is the speed");
+                assert!((t3 - t1 / 3.0).abs() < 0.03, "{t1} at 1x, {t3} at 3x");
+            }
+        }
+    }
+
+    #[test]
     fn a_seat_that_has_stood_waits_for_the_other_players_and_a_repeated_tell_changes_nothing() {
         let mut r = Rig::new(500);
         r.host.handle(0.0, 2, T, &Intent::Arrive { casino: 7, min: 5, max: 100, chips: 300 }, &lookup);
@@ -1758,7 +1861,7 @@ mod tests {
     }
 
     #[test]
-    fn two_tells_in_one_frame_play_every_step_of_both_hands() {
+    fn a_fast_peers_next_deal_waits_for_the_previous_result_on_the_slower_screen() {
         let mut r = Rig::new(500);
         r.frame(0.1);
         r.host.stack(T, &cards("10h 9c 6d 7s 8h"));
@@ -1768,13 +1871,26 @@ mod tests {
         r.wait(10);
         r.press(BlackjackInput::Play(Action::Stay));
         r.other(Intent::Act { action: Action::Stay, chips: 295 });
-        // The hand is over for everyone; the next deal comes in the same frame as its end.
-        r.host.stack(T, &cards("10h 9c 6d 7s 5c 8h"));
-        r.host.handle(0.0, 2, T, &Intent::Deal { chips: 300 }, &lookup);
-        r.tell();
-        r.wait(10);
+        // The local screen follows the settlement. A peer at 3x can deal again while
+        // this 1x screen is still presenting the last hand.
         r.frame(0.1);
+        assert_eq!(r.s().table.phase, Phase::Over);
+        let settled_chips = r.chips();
+        let busy_until = r.s().busy_until;
+        let fast_wait = CasinoSpeed::X3.scale(busy_until - r.t);
+        r.frame(fast_wait);
+        r.host.stack(T, &cards("10h 9c 6d 7s 5c 8h"));
+        r.other(Intent::Deal { chips: 300 });
+        assert_eq!(r.host.table(T).unwrap().view().round, 2);
+        r.frame(0.01);
+        assert_eq!(r.s().table.rounds, 1, "the new deal must not sweep the old cards away yet");
+        assert_eq!(r.chips(), settled_chips);
+
+        r.frame(busy_until - r.t - 0.01);
+        assert!(r.s().status.is_some(), "the previous result reached the screen");
+        r.frame(0.02);
         assert_eq!(r.s().coop.as_ref().unwrap().round, 2);
+        assert_eq!(r.chips(), settled_chips - 5, "the next stake is taken once");
         assert_eq!(r.s().table.rounds, 2, "both hands were played here");
         assert_eq!(r.s().table.phase, Phase::Playing);
         assert_eq!(r.chips() as u32 + r.s().table.staked(), r.s().chips + r.s().table.staked(), "the carried chips are what the menu counts");
