@@ -574,7 +574,7 @@ pub enum VehicleUsePrompt {
 }
 
 /// Longest `label` a mod may give its vehicle's prompt.
-pub const MAX_USE_PROMPT_LABEL_BYTES: usize = 64;
+pub const MAX_USE_PROMPT_LABEL_BYTES: usize = 160;
 
 pub fn validate_use_prompt(prompt: &VehicleUsePrompt) -> Result<(), String> {
     if let VehicleUsePrompt::Label(text) = prompt {

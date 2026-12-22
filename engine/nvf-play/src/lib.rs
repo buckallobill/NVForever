@@ -159,6 +159,7 @@ pub mod levelup;
 pub mod hotkeys;
 pub mod hud;
 pub mod hud_readability;
+pub mod hud_widget;
 pub mod hud_breath;
 pub mod hud_limbs;
 pub mod heartbeat;

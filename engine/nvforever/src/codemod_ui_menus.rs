@@ -1157,6 +1157,96 @@ const LAYOUT_ACCENT_HI: Color = Color::srgba(1.0, 0.72, 0.42, 1.0);
 const LAYOUT_POSITIVE: Color = Color::srgba(0.68, 0.88, 0.56, 0.95);
 const LAYOUT_DISABLED: Color = Color::srgba(0.55, 0.55, 0.55, 0.65);
 
+/// A panel whose key starts so is drawn as one of the game's own menus: the player's HUD
+/// colour on black, and the HUD's letters [design]. Its layout and controls are the same.
+pub const HUD_PANEL_PREFIX: &str = "hud.";
+
+/// The colours this system last wrote on a node of such a panel, so that it restyles only
+/// what the panel drew anew.
+#[derive(Component, Default, Clone, Copy)]
+struct HudStyled {
+    text: Option<Color>,
+    back: Option<Color>,
+    border: Option<Color>,
+}
+
+/// What a panel's own colour becomes. Dimmed words stay dimmed; a dark ground stays black
+/// but the chosen row's, which takes the HUD colour faintly, as the game's menus mark it.
+fn hud_text_colour(own: Color, hud: Color) -> Color {
+    let c = own.to_srgba();
+    let grey = (c.red - c.blue).abs() < 0.05 && c.red < 0.7;
+    hud.with_alpha(if grey { 0.45 } else { c.alpha })
+}
+
+fn hud_ground_colour(own: Color, hud: Color) -> Color {
+    let c = own.to_srgba();
+    let chosen = c.red > 0.15 && c.red > 1.8 * c.blue;
+    if chosen {
+        hud.with_alpha(0.25)
+    } else {
+        Color::srgba(0.0, 0.0, 0.0, c.alpha)
+    }
+}
+
+#[allow(clippy::type_complexity)]
+fn hud_style_panels(
+    mut commands: Commands,
+    state: Res<CodemodUiMenusState>,
+    data: Option<Res<nvf_assets::GameData>>,
+    mut images: ResMut<Assets<Image>>,
+    children: Query<&Children>,
+    mut nodes: Query<(Option<&mut TextColor>, Option<&mut TextFont>, Option<&mut BackgroundColor>, Option<&mut BorderColor>, Option<&HudStyled>)>,
+    mut font: Local<Option<Handle<bevy::text::Font>>>,
+) {
+    let roots = || state.panels.values().filter(|p| p.spec.panel_key.starts_with(HUD_PANEL_PREFIX)).filter_map(|p| p.root_entity);
+    if roots().next().is_none() {
+        return;
+    }
+    if font.is_none() {
+        *font = nvf_play::hud_widget::hud_font(data.as_deref(), &mut images, false);
+    }
+    let hud = nvf_play::interface::amber(255.0);
+    for root in roots() {
+        for entity in std::iter::once(root).chain(children.iter_descendants(root)) {
+            let Ok((text, letters, back, border, seen)) = nodes.get_mut(entity) else { continue };
+            let mut now = seen.copied().unwrap_or_default();
+            let mut changed = false;
+            if let Some(mut c) = text {
+                if now.text != Some(c.0) {
+                    c.0 = hud_text_colour(c.0, hud);
+                    now.text = Some(c.0);
+                    changed = true;
+                }
+            }
+            if let (Some(mut f), Some(handle)) = (letters, font.as_ref()) {
+                let source = bevy::text::FontSource::Handle(handle.clone());
+                if f.font != source {
+                    f.font = source;
+                    commands.entity(entity).insert(bevy::ui::widget::TextShadow::default());
+                }
+            }
+            if let Some(mut c) = back {
+                if c.0.alpha() > 0.0 && now.back != Some(c.0) {
+                    c.0 = hud_ground_colour(c.0, hud);
+                    now.back = Some(c.0);
+                    changed = true;
+                }
+            }
+            if let Some(mut c) = border {
+                if c.top.alpha() > 0.0 && now.border != Some(c.top) {
+                    let new = hud.with_alpha(c.top.alpha());
+                    *c = BorderColor::all(new);
+                    now.border = Some(new);
+                    changed = true;
+                }
+            }
+            if changed {
+                commands.entity(entity).insert(now);
+            }
+        }
+    }
+}
+
 fn label_text<'a>(panel: &'a LivePanel, wid: &str) -> &'a str {
     panel
         .widgets
@@ -4190,6 +4280,7 @@ impl Plugin for CodemodUiMenusPlugin {
                 ui_menus_keyboard_gamepad_system,
                 tick_preview_3d_system,
                 dispatch_ui_menu_events_system,
+                hud_style_panels,
             )
                 .chain(),
         );

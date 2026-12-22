@@ -21,6 +21,7 @@ use fnv_codemod::ScopeEvent;
 use nvf_play::codemod_p2a::{Phase2aBridge, MAX_MOD_ASSET_BYTES};
 use nvf_play::codemod_p2b1::{CameraProjectionSnapshot, Phase2b1Bridge};
 use nvf_play::hud::HudView;
+use nvf_play::hud_widget::{self, HudWidget};
 use std::collections::BTreeMap;
 
 /// Maximum cumulative decoded icon RGBA bytes cached across all mods (64 MiB).
@@ -46,6 +47,7 @@ enum HudElementKind {
     Rect,
     Bar(BarRefs),
     Text { prompt: bool, hidden: bool },
+    Widget(nvf_play::hud_widget::HudWidget),
     Icon,
     Radial(RadialRefs),
 }
@@ -138,6 +140,23 @@ fn load_hud_icon(
     state.icon_cache_bytes += decoded_bytes;
     state.icon_cache.insert(key, (handle.clone(), decoded_bytes));
     Some(handle)
+}
+
+/// The HUD row a marked text asks for, with the mod's own pictures and the spec's colour.
+fn hud_row(
+    state: &mut CodemodHudState,
+    p2a: Option<&Phase2aBridge>,
+    mod_id: &str,
+    spec: &HudTextSpec,
+    images: &mut Assets<Image>,
+) -> Option<HudWidget> {
+    let row = hud_widget::parse(&spec.text)?;
+    let icons = row
+        .icons
+        .iter()
+        .filter_map(|asset| load_hud_icon(state, p2a?, mod_id, asset, images))
+        .collect();
+    Some(HudWidget { row, icons, color: rgba_to_color(spec.color) })
 }
 
 fn apply_rect_node(node: &mut Node, spec: &HudRectSpec) {
@@ -605,6 +624,12 @@ pub fn drive_codemod_hud(
                 }
                 Phase2b1Command::DrawText { owner, token, spec } => {
                     let root = ensure_root(&mut commands, &mut state, shown);
+                    if let Some(widget) = hud_row(&mut state, p2a.as_deref(), &owner.mod_id, &spec, &mut images) {
+                        let entity = commands.spawn((hud_widget::bundle(widget.clone()), ZIndex(spec.z_order), ChildOf(root))).id();
+                        state.elements.insert((owner, token), LiveHudElement { entity, kind: HudElementKind::Widget(widget), remaining_ttl: spec.ttl_secs });
+                        state.elements_spawned += 1;
+                        continue;
+                    }
                     let entity = spawn_text(&mut commands, root, &spec);
                     state.elements.insert(
                         (owner, token),
@@ -617,6 +642,18 @@ pub fn drive_codemod_hud(
                     state.elements_spawned += 1;
                 }
                 Phase2b1Command::UpdateText { owner, token, spec } => {
+                    if let Some(widget) = hud_row(&mut state, p2a.as_deref(), &owner.mod_id, &spec, &mut images) {
+                        if let Some(entry) = state.elements.get_mut(&(owner, token)) {
+                            entry.remaining_ttl = spec.ttl_secs;
+                            if let HudElementKind::Widget(old) = &mut entry.kind {
+                                if *old != widget {
+                                    *old = widget.clone();
+                                    commands.entity(entry.entity).insert(widget);
+                                }
+                            }
+                        }
+                        continue;
+                    }
                     if let Some(LiveHudElement{kind:HudElementKind::Text{prompt,..},..})=state.elements.get_mut(&(owner.clone(),token)){
                         *prompt=is_prompt(&spec.text);
                     }

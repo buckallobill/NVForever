@@ -919,7 +919,7 @@ fn phase2d_set_use_prompt_reaches_the_host_and_rejects_bad_labels() {
   assert(vehicles.set_use_prompt(vh, "none"))
   assert(vehicles.set_use_prompt(vh, { label = "Pick Up" }))
   assert(vehicles.set_use_prompt(vh, "default"))
-  local ok, err = vehicles.set_use_prompt(vh, { label = string.rep("x", 65) })
+  local ok, err = vehicles.set_use_prompt(vh, { label = string.rep("x", 161) })
   assert(ok == nil and err ~= nil, "long label must fail")
   assert(not pcall(vehicles.set_use_prompt, vh, "sometimes"), "unknown prompt must raise")
   vehicles.define_vehicle({
