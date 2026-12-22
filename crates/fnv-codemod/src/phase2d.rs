@@ -324,8 +324,45 @@ pub struct CrashTolerance {
     pub max_blast_distance: f32,
 }
 
+/// Resolved per-ride settings. See API 0.4 ride-crash for units and ranges.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RideFeel {
+    pub stiffness: f32,
+    pub damping: f32,
+    pub travel: f32,
+    pub rough_absorption: f32,
+    pub steering: f32,
+    pub lean_response: f32,
+    pub terrain_slip_deg: f32,
+    pub air_pitch: f32,
+    pub air_gravity: f32,
+    pub landing_absorption: f32,
+    pub chase_lag: f32,
+    pub chase_pullback: f32,
+}
+
+impl Default for RideFeel {
+    fn default() -> Self {
+        Self {
+            stiffness: 1.0,
+            damping: 1.0,
+            travel: 1.0,
+            rough_absorption: 0.0,
+            steering: 1.0,
+            lean_response: 1.0,
+            terrain_slip_deg: 0.0,
+            air_pitch: 1.0,
+            air_gravity: 1.0,
+            landing_absorption: 0.0,
+            chase_lag: 1.0,
+            chase_pullback: 1.0,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Phase2dCommand {
+    SetRideFeel { token: HandleToken, feel: RideFeel },
     SetCrashTolerance { token: HandleToken, tolerance: CrashTolerance },
     SetOwner { token: HandleToken, kind: String, id: u32, reference: Option<u32> },
     SetRidePowerLimit { asset: String, limit: f32 },

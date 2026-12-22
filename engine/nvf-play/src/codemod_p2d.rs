@@ -336,6 +336,7 @@ struct Phase2dState {
     mesh: mesh_mounts::Seats,
     doors: doors::State,
     crash_limits: BTreeMap<HandleToken, (OwnerScope, fnv_codemod::phase2d::CrashTolerance)>,
+    ride_feel: BTreeMap<HandleToken, (OwnerScope, fnv_codemod::phase2d::RideFeel)>,
     ride_power: BTreeMap<String, f32>,
     remote_ride_power: BTreeMap<String, f32>,
     ride: Option<fnv_codemod::phase2d::RideStateSnapshot>,
@@ -562,6 +563,10 @@ impl Phase2dState {
                     token.get(), tolerance.min_impact_speed, tolerance.head_on_angle,
                     tolerance.max_land_fall_speed, tolerance.flip_angle);
                 self.crash_limits.insert(token, (owner, tolerance));
+            }
+            Phase2dCommand::SetRideFeel { token, feel } => {
+                info!("mod ride: feel token={} {feel:?}", token.get());
+                self.ride_feel.insert(token, (owner, feel));
             }
             Phase2dCommand::SetRidePowerLimit { asset, limit } => {
                 if !self.coop_guest_mode && (0.0..=1.0).contains(&limit)
@@ -852,6 +857,7 @@ impl Phase2dState {
                         }
                     }
                     self.crash_limits.remove(&tok);
+                    self.ride_feel.remove(&tok);
                     self.transient_owners.remove(&tok);
                     self.pending_ref_owners.remove(&tok);
                     self.doors.remove(tok);
@@ -874,6 +880,7 @@ impl Phase2dState {
             }
             ScopeEvent::OwnerRetired { owner, reason, .. } => {
                 self.crash_limits.retain(|_, (scope, _)| scope != &owner);
+                self.ride_feel.retain(|_, (scope, _)| scope != &owner);
                 self.mesh.retire(&owner);
                 Arc::make_mut(&mut self.body_props).retain(|_, body| body.owner != owner);
                 self.transient_owners.retain(|_, (scope, _)| scope != &owner);
@@ -1135,6 +1142,10 @@ impl Phase2dBridge {
 
     pub(crate) fn crash_tolerance(&self, token: u64) -> Option<fnv_codemod::phase2d::CrashTolerance> {
         self.lock().crash_limits.get(&HandleToken::new(token)?).map(|(_, limits)| *limits)
+    }
+
+    pub(crate) fn ride_feel(&self, token: u64) -> Option<fnv_codemod::phase2d::RideFeel> {
+        self.lock().ride_feel.get(&HandleToken::new(token)?).map(|(_, feel)| *feel)
     }
 
     pub fn ride_power_snapshot(&self) -> Vec<(String, f32)> {
@@ -3885,6 +3896,26 @@ mod tests {
             owner: own, reason: fnv_codemod::RetireReason::Unload, targets: vec![], released: vec![],
         })]);
         assert!(bridge.lock().model_transforms.keys().all(|(m, _)| m != "plates"));
+    }
+
+    #[test]
+    fn ride_feel_is_per_handle_and_expires_with_owner() {
+        use fnv_codemod::phase2d::RideFeel;
+        let bridge = Phase2dBridge::new();
+        let feel = RideFeel { damping: 1.2, ..default() };
+        let set = |id, scope| Phase2dAction::Command {
+            owner: scope,
+            command: Phase2dCommand::SetRideFeel { token: HandleToken::new(id).unwrap(), feel },
+        };
+        bridge.apply_actions(&[set(1, owner("first")), set(2, owner("second"))]);
+        assert_eq!(bridge.ride_feel(1), Some(feel));
+        assert_eq!(bridge.ride_feel(3), None);
+        bridge.apply_actions(&[Phase2dAction::Scope(ScopeEvent::OwnerRetired {
+            owner: owner("first"), reason: fnv_codemod::RetireReason::Unload,
+            targets: vec![], released: vec![],
+        })]);
+        assert_eq!(bridge.ride_feel(1), None);
+        assert_eq!(bridge.ride_feel(2), Some(feel));
     }
 
     #[test]

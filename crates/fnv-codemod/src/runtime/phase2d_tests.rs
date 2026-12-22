@@ -140,6 +140,7 @@ fn normalize_commands(actions: &[Phase2dAction]) -> Vec<String> {
                 Phase2dCommand::SetOwner { kind, id, .. } => format!("owner:{kind}:{id}"),
                 Phase2dCommand::ForceMeshExit { actor, generation, .. } => format!("mesh-exit:{actor}:{generation}"),
                 Phase2dCommand::SetCrashTolerance { token, .. } => format!("crash:{}", token.get()),
+                Phase2dCommand::SetRideFeel { token, .. } => format!("feel:{}", token.get()),
                 Phase2dCommand::SetRidePowerLimit { asset, limit } => format!("ride-power:{asset}:{limit}"),
                 Phase2dCommand::SetPowerLimit { limit, .. } => format!("power:{limit}"),
                 Phase2dCommand::BindObject { persist_id, .. } => format!("bind:{persist_id}"),
@@ -284,6 +285,12 @@ function on_init()
     assert(vehicles.set_crash_tolerance(bike, t))
     t.head_on_angle = 91
     assert(vehicles.set_crash_tolerance(bike, t) == nil)
+    assert(vehicles.set_ride_feel(bike, {travel=1.25, terrain_slip_deg=4, chase_lag=2}))
+    assert(vehicles.set_ride_feel(bike, {damping=0}) == nil)
+    assert(vehicles.set_ride_feel(bike, {steering=0/0}) == nil)
+    assert(vehicles.set_ride_feel(bike, {landing_absorption=1.1}) == nil)
+    assert(vehicles.set_ride_feel(bike, {terrain_slip_deg=-1}) == nil)
+    assert(vehicles.set_ride_feel(bike, {}))
 end
 "#).unwrap();
     let pkg = Package::open(root).unwrap();
@@ -302,6 +309,15 @@ end
     assert_eq!(limits[0].min_impact_speed, 1234.0);
     assert_eq!(limits[0].head_on_angle, 23.0);
     assert_eq!(limits[0].max_blast_distance, 165.0);
+    use crate::phase2d::RideFeel;
+    let settings: Vec<_> = rec.snapshot().into_iter().filter_map(|action| match action {
+        Phase2dAction::Command { command: Phase2dCommand::SetRideFeel { feel, .. }, .. } => Some(feel),
+        _ => None,
+    }).collect();
+    assert_eq!(settings, [
+        RideFeel { travel: 1.25, terrain_slip_deg: 4.0, chase_lag: 2.0, ..RideFeel::default() },
+        RideFeel::default(),
+    ]);
 }
 
 #[test]

@@ -676,6 +676,26 @@ interface ride-crash {
     }
 
     set-crash-tolerance: func(handle: owned-handle, tolerance: crash-tolerance) -> result<_, error>;
+
+    /// Replaces this ride's settings. Omitted fields restore stock behavior.
+    /// Scales default to 1 (0.5..1.5), except chase-lag (0.5..3).
+    /// Absorption fractions (0..1) and terrain slip (0..10 degrees) default to zero.
+    record ride-feel {
+        stiffness: option<f32>,
+        damping: option<f32>,
+        travel: option<f32>,
+        rough-absorption: option<f32>,
+        steering: option<f32>,
+        lean-response: option<f32>,
+        terrain-slip-deg: option<f32>,
+        air-pitch: option<f32>,
+        air-gravity: option<f32>,
+        landing-absorption: option<f32>,
+        chase-lag: option<f32>,
+        chase-pullback: option<f32>,
+    }
+
+    set-ride-feel: func(handle: owned-handle, feel: ride-feel) -> result<_, error>;
 }
 
 // Host link surface. Optional exports are resolved separately.

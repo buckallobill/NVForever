@@ -3578,6 +3578,26 @@ fn install_vehicles(lua: &Lua) -> Result<()> {
     )?;
     if crate::api_version_tuple() >= (0, 4, 0) {
         use nvforever_codemod::v04::ride_crash;
+        lib.set("set_ride_feel", lua.create_function(|lua, (v, t): (Value, Table)| {
+            let feel = ride_crash::RideFeel {
+                stiffness: t.get("stiffness")?,
+                damping: t.get("damping")?,
+                travel: t.get("travel")?,
+                rough_absorption: t.get("rough_absorption")?,
+                steering: t.get("steering")?,
+                lean_response: t.get("lean_response")?,
+                terrain_slip_deg: t.get("terrain_slip_deg")?,
+                air_pitch: t.get("air_pitch")?,
+                air_gravity: t.get("air_gravity")?,
+                landing_absorption: t.get("landing_absorption")?,
+                chase_lag: t.get("chase_lag")?,
+                chase_pullback: t.get("chase_pullback")?,
+            };
+            match ride_crash::set_ride_feel(handle(&v)?, feel) {
+                Ok(()) => multi_ok_unit(),
+                Err(e) => multi_err(lua, e),
+            }
+        })?)?;
         lib.set("set_crash_tolerance", lua.create_function(|lua, (v, t): (Value, Table)| {
             let limits = ride_crash::CrashTolerance {
                 min_impact_speed: t.get("min_impact_speed")?,
