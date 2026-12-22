@@ -393,6 +393,12 @@ impl Cycle {
     }
 
     pub fn step(&mut self, t: &CombatTuning, i: Input) -> Vec<Event> {
+        self.step_through(t, i, u32::MAX)
+    }
+
+    /// Replay a tick only through the shot that interrupted the attack.
+    pub fn step_through(&mut self, t: &CombatTuning, i: Input, shot_limit: u32) -> Vec<Event> {
+        let mut fired = 0;
         let mut out = Vec::new();
         let fresh = i.trigger && !self.held;
         let mut pulled = fresh || (i.trigger && self.automatic);
@@ -498,6 +504,10 @@ impl Cycle {
                     self.magazine -= rounds;
                     out.push(Event::Fired { rounds });
                     self.phase = Phase::Cooldown { left: (self.timing.interval - self.timing.fire_delay).max(0.0) };
+                    fired += 1;
+                    if fired >= shot_limit {
+                        break;
+                    }
                 }
                 Phase::Cooldown { left } => {
                     // The tweaks [design: docs/design/tweaks.md]: a reload cuts the recovery short, and a
