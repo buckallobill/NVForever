@@ -529,6 +529,7 @@ pub struct VehiclePassengersState {
     attachment_clock: f64,
     replica_clock: f64,
     replica_log_accum: f32,
+    /// Guest only: the host's clock by its newest pose, run on between packets.
     newest_pose: Option<f64>,
     moving: BTreeSet<u32>,
     traces: Vec<ContactTrace>,
@@ -1785,16 +1786,8 @@ fn handle_guest_coop_sync(
         state.replicas.entry(vehicle_id).or_default().push_host(t, pos, rot, speed_kmh, velocity);
     }
     // All cars share one source clock. Reliable bursts retain their original spacing.
-    let step = f64::from(dt);
-    state.replica_clock += step;
-    if let Some(t) = latest {
-        if state.newest_pose.is_none() || t - state.replica_clock > 0.25 {
-            state.replica_clock = t;
-        } else {
-            state.replica_clock += (t - state.replica_clock).clamp(-step * 0.1, step * 0.1);
-        }
-        state.newest_pose = Some(t);
-    }
+    state.replica_clock =
+        crate::vehicle_replica::advance_clock(state.replica_clock, &mut state.newest_pose, latest, f64::from(dt));
     // Present the actual contact sample once for the entire scene, even between draw ticks.
     if let Some(t) = state.contact_frame {
         let anchor = t + crate::vehicle_replica::RENDER_DELAY;

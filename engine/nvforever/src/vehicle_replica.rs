@@ -18,6 +18,27 @@ pub const MAX_EXTRAPOLATE: f64 = 0.5;
 /// A jump bigger than this (game units, ~8 m) is a teleport: drop history and snap.
 pub const SNAP_DISTANCE: f32 = 8.0 / 0.0142875;
 const KEEP: usize = 8;
+/// A source clock this far ahead of the drawn one (seconds) is taken at once.
+const CLOCK_SNAP: f64 = 0.25;
+/// Most the drawn clock runs fast or slow to meet the source's, as a share of real time.
+const CLOCK_SLEW: f64 = 0.1;
+/// Share of the clocks' difference made up each second, up to [`CLOCK_SLEW`].
+const CLOCK_GAIN: f64 = 2.0;
+
+/// The guest's vehicle clock one frame of `step` seconds on. `latest` is the newest pose time
+/// that arrived this frame; `newest` runs on from it between packets. The host's clock stands
+/// still behind its loading screen while the guest's runs, so the guest's can be well ahead:
+/// it is eased back in every frame, never turned back.
+pub fn advance_clock(clock: f64, newest: &mut Option<f64>, latest: Option<f64>, step: f64) -> f64 {
+    let next = clock + step;
+    let first = newest.is_none();
+    *newest = latest.or(newest.map(|t| t + step));
+    let Some(host) = *newest else { return next };
+    if latest.is_some() && (first || host - next > CLOCK_SNAP) {
+        return host;
+    }
+    next + step * ((host - next) * CLOCK_GAIN).clamp(-CLOCK_SLEW, CLOCK_SLEW)
+}
 
 #[derive(Clone, Copy, Debug)]
 struct Snap {
@@ -244,6 +265,54 @@ mod tests {
             prev_v = Some(v);
             prev = x;
         }
+    }
+
+    /// The host stood behind a loading screen: the guest's clock is 0.2 s ahead, so the car sits
+    /// at the end of its extrapolation and steps with the packets. It comes back between two
+    /// real poses within 2.5 s, without the clock or the car going backwards.
+    #[test]
+    fn a_clock_ahead_of_the_host_eases_back_to_interpolating() {
+        let speed = 1500.0_f32;
+        let step = 0.005;
+        let mut r = VehicleReplica::default();
+        let mut newest = Some(0.0);
+        let mut clock = 0.2;
+        let mut last_x = f32::MIN;
+        for ms in (0..4000).step_by(5) {
+            let host = f64::from(ms) * 0.001;
+            let packet = (ms % 45 == 0).then_some(host);
+            if let Some(t) = packet {
+                r.push_host(t, [speed * t as f32, 0.0, 0.0], q_yaw(0.0), 77.0, [speed, 0.0, 0.0]);
+            }
+            if ms > 0 {
+                let before = clock;
+                clock = advance_clock(clock, &mut newest, packet, step);
+                assert!(clock - before >= step * 0.89, "at {ms} ms the clock went {}", clock - before);
+            }
+            let s = r.sample(clock).unwrap();
+            assert!(s.pos.x >= last_x - 0.01, "at {ms} ms the car went back from {last_x} to {}", s.pos.x);
+            if (45..500).contains(&ms) {
+                assert!(s.extrapolating, "at {ms} ms");
+            }
+            if ms > 2500 {
+                assert!(!s.extrapolating, "at {ms} ms");
+                let moved = s.pos.x - last_x;
+                assert!((moved - speed * step as f32).abs() < 0.5, "at {ms} ms it moved {moved}");
+            }
+            last_x = s.pos.x;
+        }
+    }
+
+    #[test]
+    fn a_clock_behind_the_host_catches_up() {
+        // The first pose sets the clock, and so does one far ahead (the guest was loading).
+        let mut newest = None;
+        assert_eq!(advance_clock(5.0, &mut newest, None, 0.01), 5.01);
+        assert_eq!(advance_clock(5.0, &mut newest, Some(90.0), 0.01), 90.0);
+        assert_eq!(advance_clock(90.0, &mut newest, Some(90.5), 0.01), 90.5);
+        // A little behind: it runs faster, by a tenth at most.
+        let next = advance_clock(90.5, &mut newest, Some(90.7), 0.01);
+        assert!((next - 90.511).abs() < 1e-9, "{next}");
     }
 
     #[test]
