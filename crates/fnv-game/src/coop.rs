@@ -1817,7 +1817,9 @@ impl Game<'_> {
         } else {
             is("NVDLC01PlayerEquipmentContainerRef") && done("NVDLC01MQ01", 5) && !done("NVDLC01MQ03", 100)
         };
-        let stripped = at_strip && world.peek(container).and_then(|s| s.inventory.as_ref()).is_some_and(|i| i.iter().any(|(_, n)| n > 0));
+        // A former guest can host a save whose strip is in its personal hold.
+        let stripped = at_strip && (self.coop_checked.contains_key(&container)
+            || world.peek(container).and_then(|s| s.inventory.as_ref()).is_some_and(|i| i.iter().any(|(_, n)| n > 0)));
         if stripped {
             self.coop_checkpoint_holds.insert(container);
         }

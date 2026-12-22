@@ -179,15 +179,15 @@ impl Parties {
     /// The container gave the host's player's things back: the party is over and each member is
     /// told (its own game returns its own at its door out, [`host_back_returns`]).
     pub fn give_back(&mut self, container: u32) -> Vec<(u8, Effect)> {
-        let mut out = Vec::new();
+        let mut members = BTreeSet::new();
         self.0.retain(|p| {
             if p.container != container {
                 return true;
             }
-            out.extend(p.members.iter().map(|&id| (id, Effect::Checkpoint { container, code: -1, except: 0, back: true })));
+            members.extend(p.members.iter().copied());
             false
         });
-        out
+        members.into_iter().map(|id| (id, Effect::Checkpoint { container, code: -1, except: 0, back: true })).collect()
     }
 }
 
@@ -764,6 +764,15 @@ mod tests {
         p.prune(0.0, &[1, 2]);
         assert_eq!(ids(&p.give_back(BOX)), [1, 2]);
         assert!(p.give_back(BOX).is_empty());
+    }
+
+    #[test]
+    fn a_stream_reset_during_a_strip_returns_each_guests_gear_once() {
+        let mut p = Parties::default();
+        p.check(0.0, CASINO, BOX, -1, 0, (&[(1, CASINO)], &[1]));
+        p.told_of_return(BOX, 1);
+        p.told_of_return(BOX, 2);
+        assert_eq!(ids(&p.give_back(BOX)), [1, 2]);
     }
 
     fn ids(v: &[(u8, Effect)]) -> Vec<u8> {

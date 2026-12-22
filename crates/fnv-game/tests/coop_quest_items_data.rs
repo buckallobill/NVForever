@@ -823,6 +823,15 @@ fn a_loaded_host_is_stripped_by_its_quest_and_its_container() {
     assert!(host.coop_checkpoint_holds.contains(&footlocker), "recorded: opening it tells the guests");
     assert!(!host.coop_host_stripped_in(&played, DM_CHECKPOINT), "Dead Money's is its own quest's");
 
+    let mut former_guest = game(&l);
+    former_guest.quest(quest).stages_done.insert(1);
+    former_guest.player.claims.done.entry(quest).or_default().insert(1);
+    former_guest.world.add_item(FormId::PLAYER_REF, FormId(0x000E_3778), 1).unwrap();
+    assert!(former_guest.coop_check_in(footlocker, -1, None) > 0);
+    assert!(former_guest.coop_strip_held_on_solo_load(footlocker));
+    assert!(former_guest.coop_host_stripped_in(&empty, footlocker));
+    assert!(former_guest.coop_checkpoint_holds.contains(&footlocker));
+
     let lines = host.coop_strip_lines();
     for (container, key) in [(footlocker, "bos"), (DM_CHECKPOINT, "dead-money")] {
         let bit = fnv_game::coop_questlines::bit(fnv_game::coop_questlines::index(key).unwrap());
