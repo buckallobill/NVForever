@@ -76,6 +76,15 @@ pub enum Phase3eEngineOp {
         impulse: [f32; 3],
         duration_secs: f32,
     },
+    RigIkWrite {
+        owner: OwnerScope,
+        token: HandleToken,
+        layer: LayerName,
+        restart: bool,
+        target: [f32; 3],
+        pole: Option<[f32; 3]>,
+        weight: f32,
+    },
     IkLayersChanged,
     RagdollLayersChanged,
     RetireOwner {
@@ -328,9 +337,23 @@ impl Phase3eHost for Phase3eBridge {
                         });
                     }
                     Phase3eCommand::SetIkTarget { layer, spec } => {
-                        inner
-                            .ik_layers
-                            .insert((owner.clone(), layer.clone()), spec.clone());
+                        let previous = inner.ik_layers.insert((owner.clone(), layer.clone()), spec.clone());
+                        // Keep intermediate writes when several movement steps drain together.
+                        if let fnv_codemod::phase3e::IkSubject::Rig(token) = spec.subject {
+                            let restart = previous.is_none_or(|old| {
+                                old.subject != spec.subject || old.solver != spec.solver
+                                    || old.limb != spec.limb || old.chain_bones != spec.chain_bones
+                            });
+                            inner.engine_ops.push(Phase3eEngineOp::RigIkWrite {
+                                owner: owner.clone(),
+                                token,
+                                layer: layer.clone(),
+                                restart,
+                                target: spec.target_pos,
+                                pole: spec.pole_vec,
+                                weight: spec.weight,
+                            });
+                        }
                         inner.engine_ops.push(Phase3eEngineOp::IkLayersChanged);
                     }
                     Phase3eCommand::ClearIkTarget { layer } => {

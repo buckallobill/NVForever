@@ -993,6 +993,12 @@ impl PhysState {
         self.stepper.alpha(self.world.params.dt)
     }
 
+    /// Where the frame is on the steps' clock, for what scripts write once per step and the
+    /// frame draws between steps ([`crate::tick_interp`]).
+    pub fn draw_clock(&self) -> crate::tick_interp::TickClock {
+        crate::tick_interp::TickClock { tick: self.world.steps(), alpha: self.draw_alpha() }
+    }
+
     /// The reference pose (position, row-major rotation) to draw reference `id` at this
     /// frame, from its body drawn between the last two steps (`fnv_phys::drawn`,
     /// [`PhysState::draw_alpha`]): for placed clutter physics has moved and dropped items
@@ -1388,7 +1394,15 @@ impl PhysState {
                 filter.exclude.push(fnv_phys::Key::Ref(rid));
             }
         }
-        self.world.queries_no_hitvol().sweep_capsule(from, to, radius, height, &filter)
+        // A mod sweeping its own rig must not hit its targeting shell.
+        let solid_rigs = self.world.has_rig_colliders();
+        let queries = self.world.queries_no_hitvol();
+        let queries = if solid_rigs {
+            queries.for_character(filter.exclude_layers, false)
+        } else {
+            queries
+        };
+        queries.sweep_capsule(from, to, radius, height, &filter)
     }
 
     /// Run the 4-stage parkour ledge probe for character `ref_id`.

@@ -344,13 +344,15 @@ pub(crate) fn place(
     mut transforms: Query<&mut Transform>,
     mut stats: ResMut<FootIkStats>,
     (mut land, mut todo): (Local<LandCache>, Local<Vec<Todo>>),
-    bridge: Option<Res<nvf_play::codemod_p4a::Phase4aBridge>>,
+    (bridge, riders): (Option<Res<nvf_play::codemod_p4a::Phase4aBridge>>, Option<Res<crate::rider_pose::RiderPuppets>>),
 ) {
     let t0 = std::time::Instant::now();
     let ease = 1.0 - (-EASE_RATE * time.delta_secs()).exp();
     let cam = camera.iter().next().map(|g| g.translation());
     // Feet a code mod poses are the mod's to place (codemod_motion.rs).
-    let modded = crate::codemod_motion::mod_posed(bridge.as_deref(), "Bip01 L Thigh");
+    let mut modded = crate::codemod_motion::mod_posed(bridge.as_deref(), "Bip01 L Thigh");
+    // Stand-ins of players a mod poses (riding, driving) take their legs from the pose.
+    if let Some(riders) = riders { modded.extend(riders.legs.iter().copied()); }
     if let Some(p) = phys.as_deref_mut() {
         p.world.update_queries();
     }

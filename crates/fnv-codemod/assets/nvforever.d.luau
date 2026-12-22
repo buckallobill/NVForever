@@ -359,9 +359,11 @@ export type MusicLayerSpec = {
 }
 
 -- API 0.2 only (nil when manifest declares api = "0.1")
+declare class AttachmentHandle end
+
 declare mod_scope: {
     clear_layer: (name: string) -> (boolean?, HostError?),
-    release_handle: (handle: OwnedHandle) -> (boolean?, HostError?),
+    release_handle: (handle: OwnedHandle | AttachmentHandle) -> (boolean?, HostError?),
     handle: (token: number, kind: HandleKind) -> OwnedHandle,
     token: (handle: OwnedHandle) -> number,
     kind: (handle: OwnedHandle) -> HandleKind,
@@ -523,7 +525,8 @@ declare input: {
     consume_control: (control_name: string) -> (boolean?, HostError?),
 }
 
-export type BodyVisibility = "inherit" | "hide-third-person" | "hide-all"
+--- hide-head shows the local third-person body and weapon without the head or separate arms rig. The layer supplies the eye.
+export type BodyVisibility = "inherit" | "hide-third-person" | "hide-all" | "hide-head"
 
 declare camera: {
     set_layer: (spec: LayerSpec, patch: CameraLayerPatch) -> (boolean?, HostError?),
@@ -765,6 +768,25 @@ type CrashTolerance = {
     min_power_damage: number,
     min_blast_damage: number,
     max_blast_distance: number,
+}
+
+-- actors.attach, host only. Offsets are in game units, angle limits in radians.
+export type ActorAnchor = { rig: AnimIkOwnedHandle, bone: string? } | { vehicle: OwnedHandle, seat: number? } | { ref: FormId }
+export type AttachmentPatch = {
+    local_offset: Vec3?, actor_offset: Vec3?, local_rot: Quat?, exit_offset: Vec3?,
+    first_person: boolean?, camera_smoothing: number?,
+}
+export type AttachmentSpec = AttachmentPatch & {
+    actor: FormId, anchor: ActorAnchor, carry_velocity: boolean?, pose: string?,
+    gunner: boolean?, yaw_limit: number?, pitch_limit: number?, fall_speed: number?,
+}
+export type AttachmentExit = { exit_offset: Vec3?, safe_drop: boolean?, ragdoll: { impulse: Vec3? }? }
+export type AttachmentEvent = { actor: FormId, kind: "attach" | "detach", position: Vec3, reason: string, pose: string? }
+declare attachments: {
+    attach_actor: (spec: AttachmentSpec) -> (AttachmentHandle?, HostError?),
+    update_attachment: (handle: AttachmentHandle, options: AttachmentPatch) -> (boolean?, HostError?),
+    detach_actor: (handle: AttachmentHandle, options: AttachmentExit?) -> (Vec3?, HostError?),
+    take_events: () -> ({ AttachmentEvent }?, HostError?),
 }
 
 type RideFeel = {
@@ -1161,6 +1183,19 @@ declare mod_interop: {
 
 --- API 0.3 Pillar 5 (anim.rig): Skinned glTF Rigs, Procedural IK & Active Ragdolls ---
 
+
+-- rig-collision 0.2.0, world.collide. Set replaces all shapes on an owned rig.
+type RigCollider = {
+    kind: "capsule" | "box" | "sphere", bone: string?, local_offset: Vec3, local_rot: Quat?,
+    radius: number?, half_height: number?, half_extents: Vec3?,
+}
+type RigCollisionSpec = {
+    shapes: {RigCollider}, ignore: {number}?, collides_with: ("actors" | "all" | "world-only")?,
+}
+declare rig_collision: {
+    set_rig_colliders: (rig: AnimIkOwnedHandle, spec: RigCollisionSpec) -> (boolean?, HostError?),
+    clear_rig_colliders: (rig: AnimIkOwnedHandle) -> (boolean?, HostError?),
+}
 
 type SkinnedRigSpec = {
     asset_path: string,

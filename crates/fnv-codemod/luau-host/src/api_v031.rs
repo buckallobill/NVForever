@@ -156,8 +156,15 @@ fn parse_body_visibility(name: &str) -> Result<BodyVisibility> {
         "inherit" => Ok(BodyVisibility::Inherit),
         "hide-third-person" => Ok(BodyVisibility::HideThirdPerson),
         "hide-all" => Ok(BodyVisibility::HideAll),
+        "hide-head" => Ok(BodyVisibility::HideHead),
         _ => Err(Error::runtime(format!("unknown body visibility {name:?}"))),
     }
+}
+
+#[test]
+fn parses_headless_layer() {
+    assert!(matches!(parse_body_visibility("hide-head"), Ok(BodyVisibility::HideHead)));
+    assert!(parse_body_visibility("hide-heads").is_err());
 }
 
 fn parse_asset_kind(name: &str) -> Result<AssetKind> {

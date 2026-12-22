@@ -219,7 +219,7 @@ fn host_info(name: &str, o: &HostOptions, place: &str, friendly_fire: bool) -> H
 /// A host's link on `port`, every network, and its control, with the host's choices.
 /// `again`: the online code and secret of the lobby a load restarted (the port may still be
 /// the old run's for a moment: tried for a few seconds).
-pub(super) fn host_link(port: u16, name: &str, o: &HostOptions, place: &str, friendly_fire: bool, again: Option<&(String, String)>) -> Result<(Link, Control), String> {
+pub(super) fn host_link(port: u16, name: &str, o: &HostOptions, place: &str, friendly_fire: bool, again: Option<&(String, String)>, share_poses: bool) -> Result<(Link, Control), String> {
     let tries = if again.is_some() || std::env::var_os(HOST_ENV).is_some() { 40 } else { 1 };
     let mut socks = Sockets::host(port, Scope::All);
     for _ in 1..tries {
@@ -245,7 +245,7 @@ pub(super) fn host_link(port: u16, name: &str, o: &HostOptions, place: &str, fri
     }
     info!("co-op: hosting on UDP port {port} (encrypted; this game's key {})", stack.identity().fingerprint());
     let admission = stack.admission();
-    let link = Link::new(Session::host_on(Box::new(stack), Box::new(admission))).map_err(|e| e.to_string())?;
+    let link = Link::new(Session::host_on(Box::new(stack), Box::new(admission)).with_pose_sharing(share_poses)).map_err(|e| e.to_string())?;
     link.set_name(name);
     Ok((link, control))
 }
@@ -267,7 +267,7 @@ pub(super) fn network_side(service: &str, port: u16, name: &str, o: &HostOptions
 
 /// A guest's link to the host `at` names (an online code, an address code, or an address),
 /// with the lobby's password (empty: none; the service checks it for an online code).
-pub(super) fn guest_link(at: &str, name: &str, password: &str) -> Result<(Link, Control), String> {
+pub(super) fn guest_link(at: &str, name: &str, password: &str, share_poses: bool) -> Result<(Link, Control), String> {
     if let Some(nvf_signal::code::JoinForm::Online(code)) = nvf_signal::code::JoinForm::parse(at) {
         let Some(service) = super::test_service::service() else {
             return Err(tr("That is an online code, and Co-op connection is set to LAN only: change it in Settings to join.").into());
@@ -279,7 +279,7 @@ pub(super) fn guest_link(at: &str, name: &str, password: &str) -> Result<(Link, 
         info!("co-op: joining online code {at} through {service} as {name} (encrypted; this game's key {fp})");
         let admission = stack.admission();
         let s = Session::join_on(Box::new(stack), Box::new(admission), &[stack::ONLINE_HOST], 0, name, token);
-        return Ok((Link::new(s).map_err(|e| e.to_string())?, control));
+        return Ok((Link::new(s.with_pose_sharing(share_poses)).map_err(|e| e.to_string())?, control));
     }
     let (candidates, key) = match Lobby::decode(at) {
         Some(l) => (l.candidates(reach::local_ip), l.key()),
@@ -296,7 +296,7 @@ pub(super) fn guest_link(at: &str, name: &str, password: &str) -> Result<(Link, 
     let (stack, control) = Stack::guest(socks, me, key);
     let admission = stack.admission();
     let s = Session::join_on(Box::new(stack), Box::new(admission), &candidates, key, name, token);
-    Ok((Link::new(s).map_err(|e| e.to_string())?, control))
+    Ok((Link::new(s.with_pose_sharing(share_poses)).map_err(|e| e.to_string())?, control))
 }
 
 /// An address typed in (a host name or IP, with or without the port).

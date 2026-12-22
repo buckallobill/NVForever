@@ -1,0 +1,371 @@
+use super::*;
+use crate::{furniture::PlayerSeat, phys::PhysState, player::Player};
+use fnv_codemod::phase2d::{ActorAnchor, AttachmentPatch, AttachmentSpec};
+
+fn token(raw: u64) -> HandleToken {
+    HandleToken::new(raw).unwrap()
+}
+
+fn setup() -> (World, Phase2dBridge, OwnerScope) {
+    setup_with(ActorAnchor::Rig(token(1), Some("joint".into())))
+}
+
+fn setup_with(anchor: ActorAnchor) -> (World, Phase2dBridge, OwnerScope) {
+    let mut world = World::new();
+    let bridge = Phase2dBridge::new();
+    let own = owner("anchor-test");
+    world.insert_resource(bridge.clone());
+    if let ActorAnchor::Vehicle(id, _) = anchor {
+        define(&bridge, &own, false);
+        spawn(&bridge, &own, id.get());
+    }
+    world.init_resource::<Time>();
+    world.init_resource::<PlayerSeat>();
+    world.insert_resource(Player {
+        feet: [0., 0., 2.],
+        heading: 0.,
+        pitch: 0.,
+        eye_height: 50.,
+        body_eye: None,
+        body_view: None,
+        placed: None,
+    });
+    let mut phys = PhysState::default();
+    phys.player = Some(
+        phys.world
+            .add_character(0, Default::default(), [0., 0., 2.]),
+    );
+    world.insert_resource(phys);
+    let spec = AttachmentSpec {
+        actor: PLAYER_REF,
+        anchor,
+        options: AttachmentPatch {
+            local_offset: Some([10., 0., 20.]),
+            ..Default::default()
+        },
+        carry_velocity: true,
+        gunner: false,
+        yaw_limit: 0.,
+        pitch_limit: 1.,
+        pose: None,
+        fall_speed: None,
+    };
+    bridge.apply_actions(&[Phase2dAction::Command {
+        owner: own.clone(),
+        command: Phase2dCommand::AttachActor {
+            token: token(2),
+            spec,
+        },
+    }]);
+    (world, bridge, own)
+}
+
+fn sample(world: &mut World, b: &Phase2dBridge, own: &OwnerScope, pos: [f32; 3], rot: Quat) {
+    b.sample_attachment_rig(own, token(1), (rot * Vec3::Z).z < 0., |bone| {
+        assert_eq!(bone, Some("joint"));
+        Some((pos, rot.to_array()))
+    });
+    world.run_system_once(attachments::follow).unwrap();
+}
+
+#[test]
+fn rotating_rig_locks_capsule_at_both_render_rates() {
+    for hz in [30, 120] {
+        let (mut world, b, own) = setup();
+        for i in 0..=hz {
+            let t = i as f32 / hz as f32;
+            world
+                .resource_mut::<Time>()
+                .advance_by(std::time::Duration::from_secs_f32(1. / hz as f32));
+            let angle = t * 60_f32.to_radians();
+            let x = t * 8. * 70.;
+            sample(
+                &mut world,
+                &b,
+                &own,
+                [x, 0., 0.],
+                Quat::from_rotation_z(angle),
+            );
+            let expected = Vec3::new(x + 10. * angle.cos(), 10. * angle.sin(), 20.);
+            let actual = world.resource::<PhysState>().player.as_ref().unwrap().feet;
+            assert!(Vec3::from_array(actual).distance(expected) < 0.01);
+            assert_eq!(world.resource::<PlayerSeat>().hold, Some(actual));
+            assert_eq!(world.resource::<Player>().feet, actual);
+        }
+        assert_eq!(b.take_attachment_events(&own).len(), 1);
+    }
+}
+
+#[test]
+fn mirrored_dry_exit_after_handle_release_preserves_character_filter() {
+    let (mut world, b, own) = setup();
+    let mut p = world.resource_mut::<PhysState>();
+    let filter = p.player.as_ref().unwrap().ignore_layers;
+    let gravity = p
+        .player
+        .as_ref()
+        .unwrap()
+        .modifiers
+        .effective_gravity_scale();
+    assert!(p.world.add_static_trimesh(
+        501,
+        &[
+            [-300., -300., 0.],
+            [300., -300., 0.],
+            [300., 300., 0.],
+            [-300., 300., 0.]
+        ],
+        &[[0, 1, 2], [0, 2, 3]]
+    ));
+    p.world
+        .set_water(fnv_phys::WaterArea::Exterior(-1, 0), Some(40.));
+    p.world.update_queries();
+    sample(&mut world, &b, &own, [0., 100., 10.], Quat::IDENTITY);
+    b.apply_actions(&[Phase2dAction::Scope(ScopeEvent::HandlesReleased {
+        owner: own.clone(),
+        released: vec![(
+            token(2),
+            fnv_codemod::owned_handles::OwnedResource::new(
+                fnv_codemod::owned_handles::HandleKind::Attachment,
+                0,
+            ),
+        )],
+    })]);
+    world.run_system_once(attachments::follow).unwrap();
+    assert!(world.resource::<PlayerSeat>().hold.is_none());
+    assert!(!world.resource::<PlayerSeat>().attached);
+    let ch = world.resource::<PhysState>().player.as_ref().unwrap();
+    assert_eq!(ch.ignore_layers, filter);
+    assert_eq!(ch.modifiers.effective_gravity_scale(), gravity);
+    assert!(ch.grounded && ch.feet[0] > 0. && ch.feet[2] < 10.);
+    let events = b.take_attachment_events(&own);
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[1].reason, "released");
+    assert_eq!(events[1].position, ch.feet);
+}
+
+#[test]
+fn missing_rig_flip_and_retirement_release_the_seat() {
+    for reason in ["anchor-gone", "flip", "unload"] {
+        let (mut world, b, own) = setup();
+        sample(&mut world, &b, &own, [0.; 3], Quat::IDENTITY);
+        if reason == "unload" {
+            b.apply_actions(&[Phase2dAction::Scope(ScopeEvent::OwnerRetired {
+                owner: own.clone(),
+                reason: fnv_codemod::RetireReason::Unload,
+                targets: vec![],
+                released: vec![],
+            })]);
+        }
+        if reason == "flip" {
+            sample(
+                &mut world,
+                &b,
+                &own,
+                [0.; 3],
+                Quat::from_rotation_x(std::f32::consts::PI),
+            );
+        } else {
+            world.run_system_once(attachments::follow).unwrap();
+        }
+        assert!(!b.attachments_active());
+        assert!(!b.is_actor_seated(PLAYER_REF));
+        assert!(world.resource::<PlayerSeat>().hold.is_none());
+        assert!(!world.resource::<PlayerSeat>().attached);
+        if reason != "unload" {
+            assert_eq!(
+                b.take_attachment_events(&own).last().unwrap().reason,
+                reason
+            );
+        }
+        assert_eq!(b.drain_finished_handles(), vec![(own, token(2))]);
+    }
+}
+
+#[test]
+fn foreign_patch_is_ignored_and_actor_override_wins() {
+    let (mut world, b, own) = setup();
+    let patch = |owner, offset| Phase2dAction::Command {
+        owner,
+        command: Phase2dCommand::UpdateAttachment {
+            token: token(2),
+            patch: AttachmentPatch {
+                actor_offset: Some(offset),
+                ..Default::default()
+            },
+        },
+    };
+    b.apply_actions(&[
+        patch(own.clone(), [1., 2., 3.]),
+        patch(owner("foreign"), [99.; 3]),
+    ]);
+    sample(&mut world, &b, &own, [1., 1., 1.], Quat::IDENTITY);
+    assert_eq!(world.resource::<Player>().feet, [2., 3., 4.]);
+    b.set_coop_guest_mode(true);
+    assert!(!b.attachment_authority());
+}
+
+#[test]
+fn obstructed_or_missing_support_uses_the_walkable_side() {
+    for wall in [true, false] {
+        let (mut world, b, own) = setup();
+        let mut p = world.resource_mut::<PhysState>();
+        let left = if wall { -300. } else { 20. };
+        // A rising ramp, with either a wall through the requested exit or a cliff.
+        assert!(p.world.add_static_trimesh(
+            502,
+            &[
+                [left, -300., 0.],
+                [300., -300., 0.],
+                [300., 300., 40.],
+                [left, 300., 40.]
+            ],
+            &[[0, 1, 2], [0, 2, 3]]
+        ));
+        if wall {
+            assert!(p.world.add_static_trimesh(
+                503,
+                &[
+                    [-90., -100., 0.],
+                    [-90., 100., 0.],
+                    [-90., 100., 250.],
+                    [-90., -100., 250.]
+                ],
+                &[[0, 1, 2], [0, 2, 3]]
+            ));
+        }
+        p.world.update_queries();
+        sample(&mut world, &b, &own, [0., 0., 30.], Quat::IDENTITY);
+        b.apply_actions(&[Phase2dAction::Command {
+            owner: own.clone(),
+            command: Phase2dCommand::DetachActor {
+                token: token(2),
+                exit: AttachmentExit {
+                    exit_offset: None,
+                    safe_drop: true,
+                    impulse: None,
+                },
+            },
+        }]);
+        world.run_system_once(attachments::follow).unwrap();
+        let ch = world.resource::<PhysState>().player.as_ref().unwrap();
+        assert!(ch.grounded && ch.feet[0] > 0. && (19.0..45.0).contains(&ch.feet[2]));
+        assert_eq!(ch.get_velocity(), [0.; 3]);
+    }
+}
+
+#[test]
+fn vehicle_attachment_reserves_and_releases_the_legacy_slot() {
+    let (mut world, b, own) = setup_with(ActorAnchor::Vehicle(token(3), 0));
+    world.run_system_once(attachments::follow).unwrap();
+    assert_eq!(b.player_seat_info(), Some((token(3), 0)));
+    assert_eq!(world.resource::<Player>().feet, [110., 200., 70.]);
+    assert!(b.validate_mount(&own, token(3), 0, 55).is_err());
+    b.apply_actions(&[Phase2dAction::Command {
+        owner: own.clone(),
+        command: Phase2dCommand::DetachActor {
+            token: token(2),
+            exit: AttachmentExit {
+                exit_offset: None,
+                safe_drop: false,
+                impulse: None,
+            },
+        },
+    }]);
+    world.run_system_once(attachments::follow).unwrap();
+    assert!(b.player_seat_info().is_none());
+    assert_eq!(world.resource::<Player>().feet, [2., 200., 78.]);
+    assert!(b.validate_mount(&own, token(3), 0, 55).is_ok());
+}
+
+#[test]
+fn moving_reference_detaches_on_deletion() {
+    let mut sim = crate::codemods::m3b_tests::sim();
+    sim.forms.upsert_runtime_base(BaseForm {
+        id: FormId(0x1235),
+        sig: *b"CONT",
+        edid: None,
+        name: None,
+        script: None,
+        prompt: None,
+        voice_filter: false,
+        data: BaseData::Container(fnv_sim::forms::Container {
+            respawns: false,
+            entries: vec![],
+        }),
+    });
+    let id = sim
+        .world
+        .place(FormId(0x1235), None, [0.; 3], [0.; 3], 1)
+        .unwrap();
+    let (mut world, b, own) = setup_with(ActorAnchor::Reference(id.0));
+    world.insert_resource(sim);
+    world.run_system_once(attachments::follow).unwrap();
+    world
+        .resource_mut::<crate::sim::SimState>()
+        .world
+        .get(id)
+        .unwrap()
+        .pos = [40., 0., 0.];
+    world.run_system_once(attachments::follow).unwrap();
+    assert_eq!(world.resource::<Player>().feet, [50., 0., 20.]);
+    world
+        .resource_mut::<crate::sim::SimState>()
+        .world
+        .set_deleted(id, true)
+        .unwrap();
+    world.run_system_once(attachments::follow).unwrap();
+    assert_eq!(
+        b.take_attachment_events(&own).last().unwrap().reason,
+        "anchor-gone"
+    );
+}
+
+#[test]
+fn ragdoll_exit_inherits_motion_once() {
+    use crate::script::ScriptState;
+    let (mut world, b, own) = setup();
+    world.insert_resource(ScriptState::over_no_plugins());
+    sample(&mut world, &b, &own, [0.; 3], Quat::IDENTITY);
+    world
+        .resource_mut::<Time>()
+        .advance_by(std::time::Duration::from_millis(100));
+    sample(&mut world, &b, &own, [50., 0., 0.], Quat::IDENTITY);
+    b.apply_actions(&[Phase2dAction::Command {
+        owner: own,
+        command: Phase2dCommand::DetachActor {
+            token: token(2),
+            exit: AttachmentExit {
+                exit_offset: None,
+                safe_drop: true,
+                impulse: Some([0., 0., 80.]),
+            },
+        },
+    }]);
+    world.run_system_once(attachments::follow).unwrap();
+    assert!(!world.resource::<PlayerSeat>().attached);
+    let mut script = world.resource_mut::<ScriptState>();
+    let game = &mut script.rt.as_mut().unwrap().game;
+    assert_eq!(game.take_shove(FormId::PLAYER_REF), Some([500., 0., 80.]));
+    assert_eq!(game.take_shove(FormId::PLAYER_REF), None);
+}
+
+#[test]
+fn camera_lag_never_moves_the_body() {
+    let (mut world, b, own) = setup();
+    b.apply_actions(&[Phase2dAction::Command {
+        owner: own.clone(),
+        command: Phase2dCommand::UpdateAttachment {
+            token: token(2),
+            patch: AttachmentPatch {
+                camera_smoothing: Some(0.2),
+                ..Default::default()
+            },
+        },
+    }]);
+    sample(&mut world, &b, &own, [0.; 3], Quat::IDENTITY);
+    sample(&mut world, &b, &own, [100., 0., 0.], Quat::IDENTITY);
+    let x = b.camera_pivot([110., 0., 70.], 1. / 60.)[0];
+    assert!(x > 10. && x < 110.);
+    assert_eq!(world.resource::<Player>().feet, [110., 0., 20.]);
+}

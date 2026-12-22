@@ -82,6 +82,134 @@ pub enum Pov {
     Third,
 }
 
+fn clip_orbit(phys: &mut PhysState, pivot: [f32; 3], base: [f32; 3], want: [f32; 3], collides: bool) -> [f32; 3] {
+    if !collides { return want; }
+    // The camera is not pushed in by actors' hit volumes (combat C3).
+    let filter = Filter { exclude_layers: fnv_phys::layers::object_ignores().union(fnv_phys::layers::actor_volumes()), ..Default::default() };
+    // From the pivot sideways to the shoulder, then back along the view.
+    let mut from = pivot;
+    let mut to = base;
+    let mut out = base;
+    for leg in 0..2 {
+        let d = [to[0] - from[0], to[1] - from[1], to[2] - from[2]];
+        let len = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+        if len > 1e-3 {
+            let reach = match phys.ray(from, d, len + WALL_MARGIN, filter.clone()) {
+                Some(h) => (h.distance - WALL_MARGIN).max(0.0).min(len),
+                None => len,
+            };
+            out = [from[0] + d[0] / len * reach, from[1] + d[1] / len * reach, from[2] + d[2] / len * reach];
+            if reach < len {
+                break;
+            }
+        }
+        if leg == 0 {
+            (from, to) = (out, want);
+        }
+    }
+    out
+}
+
+// With no direct eye, a locked orbit can supply its own moving pivot.
+// Keep the ordinary shoulder, look controls, wall tests and combat ray.
+fn orbit_anchor(pose: crate::codemod_p2b::ResolvedCameraPose) -> Option<[f32; 3]> {
+    if pose.lock_player_movement && pose.orbit_distance.is_some() && pose.override_pos.is_none() && pose.world_target.is_none() {
+        pose.look_at
+    } else {
+        None
+    }
+}
+
+fn layer_distance(distance: f32, pm: crate::codemod_p2b::ResolvedCameraPose) -> f32 {
+    let mut d = pm.orbit_distance.unwrap_or(distance);
+    if let Some(lo) = pm.orbit_distance_min {
+        d = d.max(lo);
+    }
+    if let Some(hi) = pm.orbit_distance_max {
+        d = d.min(hi);
+    }
+    d.clamp(MIN_DISTANCE, MAX_DISTANCE * 2.0)
+}
+
+pub(crate) struct OrbitPlacement {
+    pose: crate::codemod_p2b::ResolvedCameraPose,
+    position: Vec3,
+    heading: f32,
+    pitch: f32,
+    shoulder: [f32; 2],
+    distance: f32,
+    collides: bool,
+}
+
+/// The Physics placement before later camera effects, refreshed after Scripts.
+#[derive(Resource, Default)]
+pub struct LayerPlacement {
+    pub(crate) orbit: Option<OrbitPlacement>,
+    pub(crate) direct: Option<(Vec3, Quat, bool)>,
+    pub(crate) target: Option<[f32; 3]>,
+}
+
+fn place_direct(t: &mut Transform, op: [f32; 3], target: Option<[f32; 3]>, p: &Player) {
+    t.translation = space::to_bevy(op);
+    if let Some(target) = target {
+        let look = [target[0] - op[0], target[1] - op[1], target[2] - op[2]];
+        let hlen = look[0].hypot(look[1]);
+        if hlen > 1e-3 || look[2].abs() > 1e-3 {
+            t.rotation = space::look_rotation(look[0].atan2(look[1]), look[2].atan2(hlen));
+        }
+    } else {
+        t.rotation = space::look_rotation(p.heading, p.pitch);
+    }
+}
+
+impl LayerPlacement {
+    pub(crate) fn refresh_orbit(
+        &mut self,
+        camera: &mut Transform,
+        control: &mut PlayerControl,
+        layers: &crate::codemod_p2b::CameraLayerState,
+        phys: &mut PhysState,
+        clock: crate::tick_interp::TickClock,
+    ) {
+        let Some(o) = self.orbit.take() else { return };
+        if camera.translation != o.position { return; }
+        let pose = layers.resolve_pose_drawn(control.distance, Some(clock));
+        let Some(pivot) = orbit_anchor(pose) else { return };
+        if o.pose == pose { return; }
+        let shoulder = [o.shoulder[0] + pose.local_offset[0], o.shoulder[1] + pose.local_offset[2]];
+        let (base, mut want) = third_person_spot(pivot, o.heading, o.pitch, shoulder, layer_distance(o.distance, pose));
+        for (v, d) in want.iter_mut().zip(space::look_dir(o.heading, o.pitch)) {
+            *v += d * pose.local_offset[1];
+        }
+        let out = clip_orbit(phys, pivot, base, want, o.collides);
+        camera.translation = space::to_bevy(out);
+        control.crosshair = Some(Crosshair::placed(out, o.heading, o.pitch, pivot));
+        self.target = Some(pivot);
+    }
+
+    pub(crate) fn refresh(
+        &mut self,
+        camera: &mut Transform,
+        control: &mut PlayerControl,
+        player: &Player,
+        layers: &crate::codemod_p2b::CameraLayerState,
+        clock: crate::tick_interp::TickClock,
+    ) {
+        let Some((pos, rotation, aimed)) = self.direct.take() else { return };
+        // A free or scripted camera that took over after Physics keeps the view.
+        if camera.translation != pos { return; }
+        let pose = layers.resolve_pose_drawn(control.distance, Some(clock));
+        let Some(op) = pose.override_pos else { return };
+        let target = pose.look_at.or(pose.world_target);
+        if !pose.lock_player_movement || aimed != target.is_some() { return; }
+        let shake = rotation.inverse() * camera.rotation;
+        place_direct(camera, op, target, player);
+        camera.rotation *= shake;
+        self.target = target.or(Some(op));
+        control.crosshair = Crosshair::layer_eye(pose, player.heading, player.pitch, player.eye());
+    }
+}
+
 /// The camera circling the player while Toggle POV is held: angles added to the view's
 /// heading and pitch for the camera only.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
@@ -325,6 +453,13 @@ pub struct Crosshair {
 }
 
 impl Crosshair {
+    fn layer_eye(pose: crate::codemod_p2b::ResolvedCameraPose, heading: f32, pitch: f32, eye: [f32; 3]) -> Option<Self> {
+        if pose.body_visibility != crate::codemod_p2b::BodyVisibility::HideHead || pose.look_at.or(pose.world_target).is_some() {
+            return None;
+        }
+        Some(Self::placed(pose.override_pos?, heading, pitch, eye))
+    }
+
     /// The line of a camera placed at `camera`, looking along `heading` and `pitch`.
     pub fn placed(camera: [f32; 3], heading: f32, pitch: f32, pivot: [f32; 3]) -> Crosshair {
         let dir = space::look_dir(heading, pitch);
@@ -899,11 +1034,20 @@ pub fn read_controls(
         Option<Res<crate::codemod_p3f::Phase3fBridge>>,
         Option<Res<crate::codemod_p3g::Phase3gBridge>>,
     ),
+    cam_layers: Option<Res<crate::codemod_p2b::CameraLayerState>>,
     aim: AimContext<'_, '_>,
     ride: Option<Res<crate::codemod_ride::RideToggle>>,
 ) {
     control.holstered_by_input = false;
-    if let Some(held) = held_sneak.as_deref_mut() {
+    let locked = cam_layers.as_deref().is_some_and(|layers| layers.locks_mounted_stance());
+    if locked {
+        control.sneak = false;
+        *native_sneak_hold = false;
+        if let Some(held) = held_sneak.as_deref_mut() {
+            held.controller_active = false;
+            held.apply(false, false);
+        }
+    } else if let Some(held) = held_sneak.as_deref_mut() {
         control.sneak = held.base(control.sneak);
     }
     if *state.get() != PlayState::Playing
@@ -943,30 +1087,32 @@ pub fn read_controls(
     let mut message: Option<String> = None;
     let c = &mut *control;
     let was_out = c.weapon_out;
-    let android_sneak_hold = cfg!(target_os = "android") || held_sneak.is_some();
-    let controller_hold = android_sneak_hold && input.controller() && controller_options.as_deref().is_some_and(|o|o.hold_sneak);
-    let sneak_pressed = if controller_hold { crate::bindings::keys_with_pad() && input.physical_pressed(Control::CrouchSneak) } else { input.pressed(Control::CrouchSneak) };
-    let sneak_start = if controller_hold { crate::bindings::keys_with_pad() && input.physical_just_pressed(Control::CrouchSneak) } else { input.just_pressed(Control::CrouchSneak) };
-    let sneak_end = if controller_hold { crate::bindings::keys_with_pad() && input.physical_just_released(Control::CrouchSneak) } else { input.just_released(Control::CrouchSneak) };
-    let native_hold_mode = tweaks.as_ref().is_some_and(|t| t.hold_to_sneak);
-    if *native_sneak_hold && (!native_hold_mode || !sneak_pressed) {
-        c.sneak = false;
-        *native_sneak_hold = false;
-    }
-    // Native hold affects only the restored base; virtual/controller holds apply below.
-    if native_hold_mode {
-        if sneak_start { *native_sneak_hold = true; }
-        if sneak_pressed != c.sneak && (sneak_start || sneak_end) {
-            c.sneak = sneak_pressed;
-            info!("Crouch/Sneak held: sneaking {} asked", if c.sneak { "on" } else { "off" });
+    if !locked {
+        let android_sneak_hold = cfg!(target_os = "android") || held_sneak.is_some();
+        let controller_hold = android_sneak_hold && input.controller() && controller_options.as_deref().is_some_and(|o|o.hold_sneak);
+        let sneak_pressed = if controller_hold { crate::bindings::keys_with_pad() && input.physical_pressed(Control::CrouchSneak) } else { input.pressed(Control::CrouchSneak) };
+        let sneak_start = if controller_hold { crate::bindings::keys_with_pad() && input.physical_just_pressed(Control::CrouchSneak) } else { input.just_pressed(Control::CrouchSneak) };
+        let sneak_end = if controller_hold { crate::bindings::keys_with_pad() && input.physical_just_released(Control::CrouchSneak) } else { input.just_released(Control::CrouchSneak) };
+        let native_hold_mode = tweaks.as_ref().is_some_and(|t| t.hold_to_sneak);
+        if *native_sneak_hold && (!native_hold_mode || !sneak_pressed) {
+            c.sneak = false;
+            *native_sneak_hold = false;
         }
-    } else if sneak_start {
-        c.sneak = !c.sneak;
-        info!("Crouch/Sneak pressed: sneaking {} asked", if c.sneak { "on" } else { "off" });
-    }
-    if let Some(held) = held_sneak.as_deref_mut() {
-        c.sneak = held.apply(c.sneak, input.virtual_action_allowed(Control::CrouchSneak)
-            && touch_switch.as_deref().is_none_or(crate::pad::TouchDeviceSwitch::allows_actions));
+        // Native hold affects only the restored base; virtual/controller holds apply below.
+        if native_hold_mode {
+            if sneak_start { *native_sneak_hold = true; }
+            if sneak_pressed != c.sneak && (sneak_start || sneak_end) {
+                c.sneak = sneak_pressed;
+                info!("Crouch/Sneak held: sneaking {} asked", if c.sneak { "on" } else { "off" });
+            }
+        } else if sneak_start {
+            c.sneak = !c.sneak;
+            info!("Crouch/Sneak pressed: sneaking {} asked", if c.sneak { "on" } else { "off" });
+        }
+        if let Some(held) = held_sneak.as_deref_mut() {
+            c.sneak = held.apply(c.sneak, input.virtual_action_allowed(Control::CrouchSneak)
+                && touch_switch.as_deref().is_none_or(crate::pad::TouchDeviceSwitch::allows_actions));
+        }
     }
     if input.just_pressed(Control::AlwaysRun) {
         c.always_run = !c.always_run;
@@ -1767,6 +1913,7 @@ pub fn place_camera(
     body: Res<BodyView>,
     mut phys: ResMut<PhysState>,
     mut cams: Query<(&mut Transform, Option<&mut Projection>), With<PlayerCamera>>,
+    (attachments, placed): (Option<Res<crate::codemod_p2d::Phase2dBridge>>, Option<ResMut<LayerPlacement>>),
     mut told: Local<Option<bool>>,
     mut eased: Local<(Option<[f32; 3]>, Option<CameraSpot>)>,
     switches: Option<Res<crate::script_switches::ScriptSwitches>>,
@@ -1774,6 +1921,12 @@ pub fn place_camera(
     cam_layers: Option<Res<crate::codemod_p2b::CameraLayerState>>,
     mut ride: Option<ResMut<crate::codemod_ride::RideToggle>>,
 ) {
+    let mut placed = placed.filter(|_| cam_layers.as_deref().is_some_and(|l| l.has_pose_overrides()));
+    if let Some(frame) = placed.as_deref_mut() {
+        frame.direct = None;
+        frame.orbit = None;
+        frame.target = player.as_deref().map(Player::eye);
+    }
     // Say which line the crosshair follows when it changes (smoke tests read it).
     let third = control.crosshair.is_some();
     if *told != Some(third) {
@@ -1828,21 +1981,21 @@ pub fn place_camera(
     let pose_mod = cam_layers
         .as_deref()
         .filter(|cl| cl.has_pose_overrides())
-        .map(|cl| cl.resolve_pose(control.distance));
+        .map(|cl| cl.resolve_pose_drawn(control.distance, Some(phys.draw_clock())));
     if let Some(op) = pose_mod.and_then(|pm| pm.override_pos) {
         // Full camera pose takeover (Photo Mode, Free-Cam, Bullet-Cam, CCTV, cutscenes):
         // places camera directly at `override_pos` and aims at `look_at` / `world_target`.
-        t.translation = space::to_bevy(op);
-        if let Some(target) = pose_mod.and_then(|pm| pm.look_at.or(pm.world_target)) {
-            let look = [target[0] - op[0], target[1] - op[1], target[2] - op[2]];
-            let hlen = look[0].hypot(look[1]);
-            if hlen > 1e-3 || look[2].abs() > 1e-3 {
-                t.rotation = space::look_rotation(look[0].atan2(look[1]), look[2].atan2(hlen));
+        let target = pose_mod.and_then(|pm| pm.look_at.or(pm.world_target));
+        place_direct(&mut t, op, target, &p);
+        if let Some(frame) = placed.as_deref_mut() {
+            frame.target = target.or(Some(op));
+            if pose_mod.is_some_and(|pm| pm.lock_player_movement) {
+                frame.direct = Some((t.translation, t.rotation, target.is_some()));
             }
-        } else {
-            t.rotation = space::look_rotation(p.heading, p.pitch);
         }
-        control.crosshair = None;
+        // A mounted weapon uses player look from a displaced layer eye. Converge
+        // on its reticle through the usual obstruction-aware combat ray.
+        control.crosshair = pose_mod.and_then(|pm| Crosshair::layer_eye(pm, p.heading, p.pitch, eye));
         return;
     }
     // The conversation's free camera starts from the close-up placed here, as if it were not
@@ -1918,20 +2071,15 @@ pub fn place_camera(
     t.rotation = space::look_rotation(heading, pitch);
     // Detached, the camera keeps its shoulder wherever it looks.
     let shoulder = if o.free { shoulder } else { orbit_shoulder(shoulder, o.yaw) };
-    let pivot = body.pivot.unwrap_or(eye);
-    let eff_distance = match pose_mod {
-        Some(pm) => {
-            let mut d = pm.orbit_distance.unwrap_or(distance);
-            if let Some(lo) = pm.orbit_distance_min {
-                d = d.max(lo);
-            }
-            if let Some(hi) = pm.orbit_distance_max {
-                d = d.min(hi);
-            }
-            d.clamp(MIN_DISTANCE, MAX_DISTANCE * 2.0)
-        }
-        None => distance,
-    };
+    let anchor = pose_mod.and_then(orbit_anchor);
+    let pivot = anchor.or(body.pivot).unwrap_or(eye);
+    if let Some(frame) = placed.as_deref_mut() {
+        frame.target = Some(pivot);
+    }
+    let pivot = attachments.as_deref().filter(|b| anchor.is_none() && b.smoothing_active())
+        .map_or(pivot, |b| b.camera_pivot(pivot, time.delta_secs()));
+    let eff_distance = pose_mod.map_or(distance, |pm| layer_distance(distance, pm));
+    let raw_shoulder = shoulder;
     let shoulder = match pose_mod {
         Some(pm) => [shoulder[0] + pm.local_offset[0], shoulder[1] + pm.local_offset[2]],
         None => shoulder,
@@ -1943,31 +2091,8 @@ pub fn place_camera(
             want = [want[0] + d[0] * pm.local_offset[1], want[1] + d[1] * pm.local_offset[1], want[2] + d[2] * pm.local_offset[1]];
         }
     }
-    // The camera is not pushed in by actors' hit volumes (combat C3).
-    let filter = Filter { exclude_layers: fnv_phys::layers::object_ignores().union(fnv_phys::layers::actor_volumes()), ..Default::default() };
-    // From the pivot sideways to the shoulder, then back along the view.
-    let mut from = pivot;
-    let mut to = base;
-    let mut out = base;
-    for leg in 0..2 {
-        let d = [to[0] - from[0], to[1] - from[1], to[2] - from[2]];
-        let len = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
-        // ToggleCameraCollision 0: the camera goes through walls (`crate::script_switches`).
-        let collides = switches.as_deref().is_none_or(|s| s.camera_collision);
-        if len > 1e-3 && collides {
-            let reach = match phys.ray(from, d, len + WALL_MARGIN, filter.clone()) {
-                Some(h) => (h.distance - WALL_MARGIN).max(0.0).min(len),
-                None => len,
-            };
-            out = [from[0] + d[0] / len * reach, from[1] + d[1] / len * reach, from[2] + d[2] / len * reach];
-            if reach < len {
-                break;
-            }
-        }
-        if leg == 0 {
-            (from, to) = (out, want);
-        }
-    }
+    let collides = switches.as_deref().is_none_or(|s| s.camera_collision);
+    let mut out = if !collides && anchor.is_none() { base } else { clip_orbit(&mut phys, pivot, base, want, collides) };
     for (o, e) in out.iter_mut().zip(eye) {
         *o += (e - *o) * close;
     }
@@ -1983,6 +2108,12 @@ pub fn place_camera(
     // Detached, what the player uses is what the camera looks at.
     if third_view && (!control.orbit.active() || control.orbit.free) {
         control.crosshair = Some(Crosshair::placed(out, heading, pitch, pivot));
+        if let Some(mut frame) = placed.filter(|_| anchor.is_some() && close == 0.0) {
+            frame.orbit = Some(OrbitPlacement {
+                position: t.translation, heading, pitch, shoulder: raw_shoulder, distance, collides,
+                pose: pose_mod.unwrap_or_default(),
+            });
+        }
     }
 }
 
@@ -2134,6 +2265,21 @@ mod tests {
         // Stepped left: looking back along −y from +y, the camera's left is +x.
         let (at, ..) = Portrait { shift: 10.0, ..p }.spot([0.0, 0.0, 120.0], 0.0);
         assert!((at[0] - 10.0).abs() < 1e-3 && (at[1] - 50.0).abs() < 1e-3, "{at:?}");
+    }
+
+    #[test]
+    fn layer_eye_tracks_player_look_only_for_the_headless_body() {
+        use crate::codemod_p2b::{BodyVisibility, ResolvedCameraPose};
+        let eye = [0.0, 0.0, 100.0];
+        let camera = [2.0, 0.0, 140.0];
+        let mut pose = ResolvedCameraPose { override_pos: Some(camera), ..Default::default() };
+        let line = |p| Crosshair::layer_eye(p, 0.0, 0.0, eye);
+        assert!(line(pose).is_none());
+        pose.body_visibility = BodyVisibility::HideHead;
+        let cross = line(pose).unwrap();
+        assert_eq!(Crosshair::ray(Some(&cross), eye, [0.0; 3]), (camera, [0.0, 1.0, 0.0]));
+        pose.look_at = Some(eye);
+        assert!(line(pose).is_none());
     }
 
     #[test]
@@ -2546,6 +2692,119 @@ mod tests {
             app.update();
             assert!(control(&app).trigger, "a new fire press must work");
         }
+    }
+
+    #[test]
+    fn camera_locked_orbit_refreshes_pivot_and_reticle_after_batch() {
+        use crate::codemod_p2b::{CameraLayerSpec, CameraLayerState};
+        let mut layers = CameraLayerState::default();
+        let mut control = PlayerControl::default();
+        let mut camera = Transform::default();
+        let mut phys = PhysState::default();
+        let clock = crate::tick_interp::TickClock { tick: 13, alpha: 0.5 };
+        for tick in 9..=12 {
+            assert!(layers.set_layer("mod", "orbit", CameraLayerSpec {
+                orbit_distance: Some(260.0), look_at: Some([tick as f32 * 10.0, 0.0, 0.0]),
+                lock_player_movement: true, ..Default::default()
+            }));
+            if tick == 10 { layers.commit_ticks(10); }
+        }
+        let early = orbit_anchor(layers.resolve_pose_drawn(control.distance, Some(clock))).unwrap();
+        assert_eq!(early[0], 120.0);
+        let mut frame = LayerPlacement {
+            target: Some(early),
+            orbit: Some(OrbitPlacement {
+                position: camera.translation, heading: 0.0, pitch: 0.0,
+                shoulder: [70.0, -25.0], distance: 260.0, collides: false,
+                pose: layers.resolve_pose_drawn(control.distance, Some(clock)),
+            }),
+            direct: None,
+        };
+        layers.commit_ticks(12);
+        frame.refresh_orbit(&mut camera, &mut control, &layers, &mut phys, clock);
+        let pivot = [125.0, 0.0, 0.0];
+        let (_, want) = third_person_spot(pivot, 0.0, 0.0, [70.0, -25.0], 260.0);
+        assert_eq!(frame.target, Some(pivot));
+        assert_eq!(camera.translation, space::to_bevy(want));
+        let ray = control.crosshair.unwrap();
+        assert_eq!((ray.camera, ray.pivot), (want, pivot));
+    }
+
+    #[test]
+    fn camera_refresh_matches_rig_time_on_batched_steps() {
+        use crate::codemod_p2b::{CameraLayerSpec, CameraLayerState};
+        use crate::tick_interp::TickClock;
+        let player = Player {
+            heading: 0.0, pitch: 0.0, feet: [0.0; 3], eye_height: 60.0,
+            body_eye: None, body_view: None, placed: None,
+        };
+        let mut control = PlayerControl::default();
+        let mut layers = CameraLayerState::default();
+        let write = |layers: &mut CameraLayerState, tick: u64| {
+            let x = tick as f32 * 10.0;
+            assert!(layers.set_layer("mod", "follow", CameraLayerSpec {
+                override_pos: Some([x, -100.0, 0.0]), look_at: Some([x, 0.0, 0.0]),
+                lock_player_movement: true, ..Default::default()
+            }));
+        };
+        write(&mut layers, 9);
+        write(&mut layers, 10);
+        layers.commit_ticks(10);
+        let mut previous = 12;
+        let mut answered = 10;
+        let mut early = Vec::new();
+        let mut drawn = Vec::new();
+        for (tick, alpha) in [(13, 0.5), (15, 0.0), (16, 0.5), (18, 0.0), (18, 0.5)] {
+            let clock = TickClock { tick, alpha };
+            let pose = layers.resolve_pose_drawn(control.distance, Some(clock));
+            let op = pose.override_pos.unwrap();
+            early.push(op[0]);
+            let mut camera = Transform::default();
+            place_direct(&mut camera, op, pose.look_at, &player);
+            let mut frame = LayerPlacement {
+                orbit: None, direct: Some((camera.translation, camera.rotation, true)), target: pose.look_at,
+            };
+            let shake = Quat::from_rotation_z(0.02);
+            camera.rotation *= shake;
+            for step in answered + 1..=previous { write(&mut layers, step); }
+            layers.commit_ticks(previous);
+            frame.refresh(&mut camera, &mut control, &player, &layers, clock);
+            assert!(camera.rotation.abs_diff_eq(space::look_rotation(0.0, 0.0) * shake, 1e-5));
+            let expected = clock.render_time() as f32 * 10.0;
+            assert!((space::to_game(camera.translation)[0] - expected).abs() < 0.001);
+            drawn.push(frame.target.unwrap()[0]);
+            answered = previous;
+            previous = tick;
+        }
+        assert_eq!(early, [120.0, 140.0, 150.0, 170.0, 175.0]);
+        assert_eq!(drawn, [125.0, 140.0, 155.0, 170.0, 175.0]);
+    }
+
+    #[test]
+    fn camera_lock_stands_and_blocks_sneak_until_release() {
+        use crate::codemod_p2b::{CameraLayerSpec, CameraLayerState};
+        let mut app = app();
+        tap(&mut app, KeyCode::ControlLeft);
+        assert!(control(&app).sneak);
+        let mut layers = CameraLayerState::default();
+        assert!(layers.set_layer("mod", "seat", CameraLayerSpec {
+            override_pos: Some([0.0, 0.0, 80.0]),
+            lock_player_movement: true, ..Default::default()
+        }));
+        app.insert_resource(layers).init_resource::<HeldSneakInput>();
+        app.update();
+        assert!(!control(&app).sneak);
+        tap(&mut app, KeyCode::ControlLeft);
+        assert!(!control(&app).sneak);
+        app.world_mut().resource_mut::<HeldSneakInput>().active = true;
+        app.update();
+        assert!(!control(&app).sneak);
+        app.world_mut().resource_mut::<HeldSneakInput>().active = false;
+        app.world_mut().resource_mut::<CameraLayerState>().clear_layer("mod", "seat");
+        app.update();
+        assert!(!control(&app).sneak);
+        tap(&mut app, KeyCode::ControlLeft);
+        assert!(control(&app).sneak);
     }
 
     #[test]

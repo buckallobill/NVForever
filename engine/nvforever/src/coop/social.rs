@@ -447,7 +447,7 @@ impl GameRule for Skip {
 }
 
 /// A guest's vehicle seat request or driving input (`nvf_play::coop_vehicle_seats`):
-/// only to the host (table 0), and only Enter, Leave, or DriveInput; VehiclePose is host-only.
+/// Guests can send only Enter, Leave, DriveInput and DoorIntent to the host (table 0).
 struct VehicleSeats;
 
 impl GameRule for VehicleSeats {
@@ -459,7 +459,7 @@ impl GameRule for VehicleSeats {
         match V::decode(blob) {
             None => Verdict::Drop(Reason::Rule("vehicle seats: unreadable")),
             Some(V::Enter { .. } | V::Leave { .. } | V::DriveInput { .. } | V::DoorIntent { .. }) => Verdict::Accept,
-            Some(V::VehiclePose { .. } | V::DoorPlaced { .. } | V::Launch { .. } | V::Shove { .. }) => Verdict::Drop(Reason::HostOnly),
+            Some(V::Attachment { .. } | V::VehiclePose { .. } | V::DoorPlaced { .. } | V::Launch { .. } | V::Shove { .. }) => Verdict::Drop(Reason::HostOnly),
         }
     }
 }
@@ -1447,6 +1447,14 @@ mod tests {
         }
         .encode();
 
+        let attachment = SeatMsg::Attachment {
+            actor: 20, peer: Some(0), pos: [0.; 3], rot: [0., 0., 0., 1.],
+            sit: false, active: true,
+        };
+        assert_eq!(
+            check_forms(&acts, 1, game::VEHICLE_SEATS, 0, attachment.encode(), now),
+            Verdict::Drop(Reason::HostOnly),
+        );
         let launch = SeatMsg::Launch {
             peer: 2,
             motion: nvf_play::coop_vehicle_seats::Launch { ragdoll: Some(true), ..Default::default() },

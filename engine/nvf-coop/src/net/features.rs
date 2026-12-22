@@ -11,6 +11,8 @@ pub(super) const RESTART: u32 = 5908;
 pub(super) const PARTY_GUEST_MENU: u32 = 8122;
 pub(super) const ITEM_USE: u32 = 7758;
 pub(super) const CHAT: u32 = 8124;
+/// The claimed pose block on `Msg::State` (a rider's bones), and the riding bit with it.
+pub(super) const RIDER_POSE: u32 = 8201;
 const LIMIT: usize = 128;
 const LOCAL: &[Feature] = include!(concat!(env!("OUT_DIR"), "/features.rs"));
 const _: () = assert!(LOCAL.len() <= LIMIT);
@@ -31,7 +33,7 @@ pub struct Offer {
 
 impl Default for Offer {
     fn default() -> Self {
-        Self { cores: 1, features: LOCAL.to_vec() }
+        Self { cores: 1, features: LOCAL.iter().copied().filter(|f| f.id != RIDER_POSE).collect() }
     }
 }
 
@@ -42,6 +44,10 @@ pub enum Mismatch {
 }
 
 impl Offer {
+    pub(super) fn enable_pose(&mut self) {
+        self.features = LOCAL.to_vec();
+    }
+
     pub(super) fn select(&self, guest: &Self) -> Result<Self, Mismatch> {
         if !self.cores.is_power_of_two() || self.cores & guest.cores == 0 {
             return Err(Mismatch::Core);

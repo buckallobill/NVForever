@@ -14,6 +14,11 @@ pub(crate) mod doors;
 mod objects;
 use objects::Adapter;
 use fnv_codemod::phase2d::{ObjectBackend, ObjectSpec, StreamAction};
+mod attachments;
+mod rig_collision;
+pub(crate) use attachments::dry_spot;
+pub use attachments::{AttachmentFrame, AttachmentPose};
+use fnv_codemod::phase2d::{AttachmentEvent, AttachmentExit};
 use fnv_codemod::modifiers::OwnerScope;
 use fnv_codemod::owned_handles::HandleToken;
 use fnv_codemod::phase2b::EventV02;
@@ -390,6 +395,8 @@ type NativeRideView = (bool, [f32; 3], [f32; 4]);
 
 #[derive(Default)]
 struct Phase2dState {
+    attachments: attachments::Seats,
+    rig_collision: rig_collision::Registry,
     native_view: Option<(u32, NativeRideView)>,
     mesh: mesh_mounts::Seats,
     doors: doors::State,
@@ -662,6 +669,12 @@ impl Phase2dState {
                     }
                 }
             }
+            Phase2dCommand::RigColliders { token, spec } => {
+                if !self.coop_guest_mode { self.rig_collision.edit(owner, token, spec); }
+            }
+            Phase2dCommand::AttachActor { token, spec } => self.attach(owner, token, spec),
+            Phase2dCommand::UpdateAttachment { token, patch } => self.attachments.update(&owner, token, patch),
+            Phase2dCommand::DetachActor { token, exit } => self.attachments.detach(&owner, token, exit),
             Phase2dCommand::SpawnPersistentVehicle { token, vehicle_key, pos, rot, persist_id, data } => {
                 if self.check_spawn(&owner, &persist_id).is_err()
                     || self.saved_vehicles.iter().any(|s| s.mod_id == owner.mod_id.as_ref()
@@ -948,6 +961,8 @@ impl Phase2dState {
                     self.transient_owners.remove(&tok);
                     self.pending_ref_owners.remove(&tok);
                     self.doors.remove(tok);
+                    if self.attachments.active() { self.attachments.release(tok); }
+                    if self.rig_collision.active() { self.rig_collision.release(tok); }
                     self.mesh.release(tok);
                     if self.bindings.remove(&tok).is_some() {
                         self.object_events.retain(|(_, event)| event.token != tok);
@@ -969,6 +984,8 @@ impl Phase2dState {
                 self.ride_views.remove(&owner);
                 self.crash_limits.retain(|_, (scope, _)| scope != &owner);
                 self.ride_feel.retain(|_, (scope, _)| scope != &owner);
+                self.attachments.retire(&owner);
+                self.rig_collision.retire(&owner);
                 self.mesh.retire(&owner);
                 Arc::make_mut(&mut self.body_props).retain(|_, body| body.owner != owner);
                 self.transient_owners.retain(|_, (scope, _)| scope != &owner);
@@ -1023,7 +1040,37 @@ pub struct BodyProp {
 
 #[derive(Resource, Clone, Default)]
 pub struct Phase2dBridge {
-    inner: Arc<Mutex<Phase2dState>>,
+    inner: Arc<BridgeState>,
+}
+
+#[derive(Default)]
+struct BridgeState {
+    state: Mutex<Phase2dState>,
+    active: std::sync::atomic::AtomicU8,
+}
+
+impl Phase2dBridge {
+    // Publish under the registry lock so clones can skip dormant features without locking.
+    fn publish_activity(&self, st: &Phase2dState) {
+        let flags = u8::from(st.attachments.active())
+            | (u8::from(!st.coop_guest_mode && st.rig_collision.active()) << 1)
+            | (u8::from(st.attachments.smoothing()) << 2);
+        if self.inner.active.load(std::sync::atomic::Ordering::Relaxed) != flags {
+            self.inner.active.store(flags, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    pub fn attachments_active(&self) -> bool {
+        self.inner.active.load(std::sync::atomic::Ordering::Acquire) & 1 != 0
+    }
+
+    pub fn colliders_active(&self) -> bool {
+        self.inner.active.load(std::sync::atomic::Ordering::Acquire) & 2 != 0
+    }
+
+    pub(crate) fn smoothing_active(&self) -> bool {
+        self.inner.active.load(std::sync::atomic::Ordering::Acquire) & 4 != 0
+    }
 }
 
 impl Phase2dBridge {
@@ -1293,11 +1340,12 @@ impl Phase2dBridge {
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Phase2dState> {
-        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+        self.inner.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     pub(crate) fn holds_player(&self) -> bool {
-        self.lock().holding_player_seat
+        let st = self.lock();
+        st.holding_player_seat || st.attachments.occupied(PLAYER_REF)
     }
 
     /// Enable or disable co-op guest mode: while true, local mod mount/dismount/control
@@ -1306,6 +1354,7 @@ impl Phase2dBridge {
         let mut st = self.lock();
         if st.coop_guest_mode != guest {
             st.coop_guest_mode = guest;
+            self.publish_activity(&st);
             st.mesh = default();
             st.doors.worlds.clear();
             if !guest {
@@ -1409,6 +1458,7 @@ impl Phase2dBridge {
         actor: u32,
     ) -> Result<(), String> {
         let mut st = self.lock();
+        if st.attachments.occupied(actor) { return Err("actor already attached".into()); }
         let Some(v) = st.vehicles.get(&token) else {
             return Err("vehicle not found".into());
         };
@@ -1533,10 +1583,8 @@ impl Phase2dBridge {
 
     /// Whether `actor` is currently seated in any live Phase 2D vehicle.
     pub fn is_actor_seated(&self, actor: u32) -> bool {
-        self.lock()
-            .vehicles
-            .values()
-            .any(|v| v.seats.contains(&Some(actor)))
+        let st = self.lock();
+        st.attachments.occupied(actor) || st.vehicles.values().any(|v| v.seats.contains(&Some(actor)))
     }
 
     /// Return `(vehicle_token, seat_index)` if the player is currently seated in a live vehicle.
@@ -1861,6 +1909,9 @@ impl Phase2dBridge {
 
     pub fn restore_from_save(&self, section: Option<CodemodVehiclesSection>) {
         let mut st = self.lock();
+        st.attachments.reset();
+        st.rig_collision = Default::default();
+        self.publish_activity(&st);
         let active_joints: Vec<HandleToken> = st.joints.keys().copied().collect();
         for jtok in active_joints {
             st.retire_joint(jtok, None);
@@ -2033,6 +2084,20 @@ impl Phase2dHost for Phase2dBridge {
             .find(|o| o.persist_id == id).map(|o| objects::kind_name(&o.kind))
     }
 
+    fn solid_rigs(&self, owner: &OwnerScope) -> Vec<HandleToken> {
+        self.lock().rig_collision.tokens(owner)
+    }
+
+    fn attachment_authority(&self) -> bool { !self.lock().coop_guest_mode }
+
+    fn take_attachment_events(&self, owner: &OwnerScope) -> Vec<AttachmentEvent> {
+        self.lock().attachments.events.remove(owner).unwrap_or_default()
+    }
+
+    fn attachment_exit(&self, owner: &OwnerScope, token: HandleToken, exit: AttachmentExit) -> Option<[f32; 3]> {
+        self.lock().attachments.landing(owner, token, exit)
+    }
+
     fn validate_object_spawn(&self, owner: &OwnerScope, id: &str) -> Result<(), String> {
         self.lock().check_spawn(owner, id)
     }
@@ -2161,8 +2226,16 @@ impl Phase2dHost for Phase2dBridge {
             match action {
                 Phase2dAction::Command { owner, command } => {
                     st.apply_command(owner.clone(), command.clone());
+                    if matches!(command, Phase2dCommand::AttachActor { .. }
+                        | Phase2dCommand::RigColliders { .. })
+                    {
+                        self.publish_activity(&st);
+                    }
                 }
-                Phase2dAction::Scope(ev) => st.apply_scope(ev.clone()),
+                Phase2dAction::Scope(ev) => {
+                    st.apply_scope(ev.clone());
+                    if self.colliders_active() { self.publish_activity(&st); }
+                }
             }
         }
     }
@@ -2372,18 +2445,26 @@ fn to_phys_spawn_spec(
     }
 }
 
+fn dismount_candidates(
+    veh_pos: [f32; 3],
+    veh_rot: [f32; 4],
+    exit_offset: [f32; 3],
+) -> [[f32; 3]; 4] {
+    [
+        transform_point(veh_pos, veh_rot, exit_offset),
+        transform_point(veh_pos, veh_rot, [-exit_offset[0], exit_offset[1], exit_offset[2]]),
+        transform_point(veh_pos, veh_rot, [0.0, -140.0, 24.0]),
+        transform_point(veh_pos, veh_rot, [0.0, 0.0, 96.0]),
+    ]
+}
+
 pub fn find_safe_dismount_spot(
     phys: &mut crate::phys::PhysState,
     veh_pos: [f32; 3],
     veh_rot: [f32; 4],
     exit_offset: [f32; 3],
 ) -> [f32; 3] {
-    let candidates = [
-        transform_point(veh_pos, veh_rot, exit_offset),
-        transform_point(veh_pos, veh_rot, [-exit_offset[0], exit_offset[1], exit_offset[2]]),
-        transform_point(veh_pos, veh_rot, [0.0, -140.0, 24.0]),
-        transform_point(veh_pos, veh_rot, [0.0, 0.0, 96.0]),
-    ];
+    let candidates = dismount_candidates(veh_pos, veh_rot, exit_offset);
     if let Some(ch) = phys.player.as_ref() {
         for cand in candidates {
             if let Ok(spot) = phys.world.character_spot(ch, cand) {
@@ -2727,6 +2808,7 @@ pub(crate) fn pre_physics_vehicles(
     let pending_mounts = std::mem::take(&mut st.pending_mount);
     for (owner, tok, seat_idx, raw_actor) in pending_mounts {
         let actor = resolve_actor(raw_actor);
+        if st.attachments.occupied(actor) { continue; }
         let seat_available = st
             .vehicles
             .get(&tok)
@@ -2867,6 +2949,7 @@ pub(crate) fn pre_physics_vehicles(
 /// actor poses, dispatch `events-v02::vehicle-impact`, and service trunk open/cleanup.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn post_physics_vehicles(
+    hooks: Option<ResMut<crate::codemod_p2b::Phase2bEventQueue>>,
     time: Res<Time>,
     bridge: Option<Res<Phase2dBridge>>,
     p2c: Option<Res<crate::codemod_p2c::Phase2cBridge>>,
@@ -2942,8 +3025,29 @@ pub(crate) fn post_physics_vehicles(
                 place_dismounted_player(phys,&mut player,feet);
                 phys.codemod_set_velocity(PLAYER_REF,[0.;3]);
             }
+            let Phase2dState { vehicles, attachments, .. } = &mut *st;
+            let seats = attachments.active().then_some(&*attachments);
+            if let Some(a) = seats {
+                // Nonvehicle seats bypass the player's normal movement loop. Queue
+                // the same fixed steps for next Input, including zero on a redraw.
+                use crate::codemod_p2b::{Phase2bEvent, Phase2bHook};
+                let tick = a.post_physics(phys, &mut npc_seat_updates);
+                if let (Some((feet, velocity, grounded)), Some(mut hooks)) = (
+                    tick, hooks.filter(|q| *state.get() == crate::PlayState::Playing
+                        && q.wants(Phase2bHook::MovementTick)),
+                ) {
+                    let now = phys.world.steps();
+                    let steps = (now - hooks.answered_tick(now)).min(u64::from(phys.world.params.max_substeps));
+                    for _ in 0..steps {
+                        hooks.push(Phase2bEvent::MovementTick {
+                            actor: FormId::PLAYER_REF, dt: phys.world.params.dt, feet, velocity,
+                            grounded, swimming: false, sliding: false, wall_normal: None,
+                        });
+                    }
+                }
+            }
             // 1. Read committed telemetry from PhysWorld.
-            for v in st.vehicles.values_mut() {
+            for v in vehicles.values_mut() {
                 if !v.spawned_in_phys {
                     continue;
                 }
@@ -3004,20 +3108,16 @@ pub(crate) fn post_physics_vehicles(
                         .get(idx)
                         .map(|s| s.local_pos)
                         .unwrap_or([0.0, 0.0, 20.0]);
-                    let world_pos = transform_point(v.last_state.pos, v.last_state.rot, local);
+                    let attached = seats.and_then(|a| a.vehicle_pose(*actor, (v.last_state.pos, v.last_state.rot)));
+                    let world_pos = attached.map_or_else(
+                        || transform_point(v.last_state.pos, v.last_state.rot, local), |p| p.pos);
                     if *actor == PLAYER_REF {
-                        seat.hold = Some(world_pos);
-                        player.feet = world_pos;
+                        attachments::lock_player(phys, &mut player, &mut seat, world_pos);
                         let fwd = rotate_vec3_by_quat(v.last_state.rot, [0.0, 1.0, 0.0]);
                         let right = rotate_vec3_by_quat(v.last_state.rot, [1.0, 0.0, 0.0]);
-                        if fwd[0].hypot(fwd[1]) > 1e-4 {
+                        if attached.is_none() && fwd[0].hypot(fwd[1]) > 1e-4 {
                             player.heading = fwd[0].atan2(fwd[1]).rem_euclid(std::f32::consts::TAU);
                         }
-                        let p = &mut *phys;
-                        if let Some(c) = p.player.as_mut() {
-                            p.world.place_character(c, world_pos);
-                        }
-                        p.prev_feet = world_pos;
                         let grounded = v.last_state.wheels.iter().any(|w| w.grounded);
                         seated_player_tick = Some((world_pos, v.last_state.linear_vel, grounded));
                         if matches!(v.spec.drive_kind, DriveKind::Wheeled) {
@@ -3231,9 +3331,15 @@ impl Plugin for CodemodPhase2dPlugin {
     fn build(&self, app: &mut App) {
         crate::ScriptStep::CodeModVehicles.configure(app);
         app.init_resource::<crate::coop_vehicles::CoopVehicles>();
+
         app.add_systems(
             Update,
             (
+                attachments::follow.in_set(AttachmentFrame)
+                    .after(crate::PlaySet::Input).before(crate::PlaySet::Physics)
+                    .run_if(|bridge: Option<Res<Phase2dBridge>>| {
+                        bridge.as_deref().is_some_and(Phase2dBridge::attachments_active)
+                    }),
                 pre_physics_vehicles
                     .in_set(crate::PlaySet::Input),
                 post_physics_vehicles
@@ -3254,6 +3360,8 @@ mod tests {
     use super::*;
     mod persistent_objects;
     mod general_objects;
+    mod actor_anchors;
+    mod rig_collision_tests;
     use bevy::ecs::system::RunSystemOnce;
     use fnv_codemod::modifiers::{InstanceGeneration, SessionEpoch, TierKind};
     use fnv_codemod::phase2d::{SeatRole, SeatSpec};

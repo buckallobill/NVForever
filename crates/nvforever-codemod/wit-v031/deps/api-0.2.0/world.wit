@@ -1373,6 +1373,8 @@ world code-mod-host-v02 {
     import status-effects;
     import vehicles;
     import objects;
+    import attachments;
+    import rig-collision;
 }
 
 world code-mod-v02 {
@@ -1397,6 +1399,8 @@ world code-mod-v02 {
     import status-effects;
     import vehicles;
     import objects;
+    import attachments;
+    import rig-collision;
     use nvforever:api/types@0.1.0.{value};
     use nvforever:api/script@0.1.0.{call-ctx};
     use events-v02.{event-v02, vehicle-hit-info, vehicle-actor-hit-info};
@@ -1476,4 +1480,45 @@ interface objects {
     set-door-travel: func(mount: object-handle, policy: door-policy) -> result<_, error>;
     get-door-travel: func(mount: object-handle) -> result<door-policy, error>;
     set-rider: func(mount: object-handle, actor: u32, seat-offset: option<vec3>) -> result<_, error>;
+}
+
+/// Host-authoritative, gated by actors.attach. Tokens belong to the calling generation.
+interface attachments {
+    use nvforever:api/types@0.1.0.{vec3, ref-id, error};
+    use vehicles.{quat};
+    use modifier-types.{owned-handle};
+    record rig-anchor { token: u64, bone: option<string> }
+    record vehicle-anchor { vehicle: owned-handle, seat: u32 }
+    variant anchor { rig(rig-anchor), vehicle(vehicle-anchor), reference(ref-id) }
+    record patch {
+        local-offset: option<vec3>, local-rot: option<quat>,
+        actor-offset: option<vec3>, exit-offset: option<vec3>,
+        camera-smoothing: option<f32>, first-person: option<bool>,
+    }
+    record spec {
+        actor: ref-id, target: anchor, options: patch, carry-velocity: bool,
+        gunner: bool, yaw-limit: f32, pitch-limit: f32, pose: option<string>,
+        fall-speed: option<f32>,
+    }
+    record exit-options { exit-offset: option<vec3>, safe-drop: bool, impulse: option<vec3> }
+    record transition { actor: ref-id, attached: bool, position: vec3, reason: string, pose: option<string> }
+    attach-actor: func(request: spec) -> result<u64, error>;
+    update-attachment: func(token: u64, options: patch) -> result<_, error>;
+    detach-actor: func(token: u64, options: exit-options) -> result<option<vec3>, error>;
+    take-events: func() -> result<list<transition>, error>;
+}
+
+/// Rig collision contract 0.2.0. The token identifies a caller-owned skinned rig.
+interface rig-collision {
+    use nvforever:api/types@0.1.0.{vec3, ref-id, error, quat};
+    record capsule { radius: f32, half-height: f32 }
+    variant primitive { sphere(f32), capsule(capsule), box(vec3) }
+    record shape {
+        geometry: primitive, bone: option<string>,
+        local-offset: vec3, local-rot: option<quat>,
+    }
+    enum mask { actors, all, world-only }
+    record spec { shapes: list<shape>, ignore: list<ref-id>, collides-with: mask }
+    set-rig-colliders: func(rig: u64, request: spec) -> result<_, error>;
+    clear-rig-colliders: func(rig: u64) -> result<_, error>;
 }

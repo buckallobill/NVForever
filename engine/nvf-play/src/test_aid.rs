@@ -57,6 +57,7 @@
 //!   between shots of one still view; to three decimals, so a scenario's comparison of the
 //!   printed values is not decided by rounding (#8049). Only in tests, debug builds and builds with the `dev-aids`
 //!   feature (nvforever dev_aids.rs).
+//! - `NVF_PLAY_TEST_DENSE_SHOTS=start,end`: one frame-numbered image per draw in this interval.
 //! - `NVF_PLAY_TEST_SHOTS=<seconds>[:<path.png>][,...]`: save a screenshot at each time,
 //!   to the path given, else as `play-<seconds>s.png` in `NVF_PLAY_TEST_SHOT_DIR`
 //!   (default: the current folder).
@@ -854,6 +855,7 @@ pub(crate) fn wait_crossings(
 /// Scheduled actions.
 #[derive(Resource, Default)]
 struct Aids {
+    dense: Option<(f32, f32, PathBuf)>,
     shots: Vec<(f32, PathBuf)>,
     face: Vec<(f32, FormId)>,
     looks: Vec<(f32, (f32, f32))>,
@@ -939,6 +941,14 @@ pub(crate) fn setup(app: &mut App) {
         }
     }
     let mut aids = Aids::default();
+    if let Some(v) = var("NVF_PLAY_TEST_DENSE_SHOTS") {
+        if let Some((start, end)) = v.split_once(',').and_then(|(s, e)| Some((s.parse::<f32>().ok()?, e.parse::<f32>().ok()?))) {
+            if start >= 0.0 && end > start && end - start <= 5.0 {
+                let dir = std::env::var_os("NVF_PLAY_TEST_SHOT_DIR").map_or_else(|| PathBuf::from("."), PathBuf::from);
+                aids.dense = Some((start, end, dir));
+            }
+        }
+    }
     if let Some(v) = var("NVF_PLAY_TEST_SHOTS") {
         let dir = std::env::var_os("NVF_PLAY_TEST_SHOT_DIR").map_or_else(|| PathBuf::from("."), PathBuf::from);
         aids.shots = shots(&v, &dir);
@@ -970,7 +980,7 @@ pub(crate) fn setup(app: &mut App) {
             Err(e) => warn!("NVF_PLAY_TEST_CONTROL: {e}"),
         }
     }
-    if aids.shots.is_empty() && aids.face.is_empty() && aids.looks.is_empty() && aids.gotos.is_empty() && aids.moves.is_empty() && aids.presses.is_empty() {
+    if aids.dense.is_none() && aids.shots.is_empty() && aids.face.is_empty() && aids.looks.is_empty() && aids.gotos.is_empty() && aids.moves.is_empty() && aids.presses.is_empty() {
         return;
     }
     app.insert_resource(aids).add_systems(
@@ -1169,9 +1179,16 @@ fn aim_at_nearest_mate(mates: &[crate::coop_mates::Mate], player: &mut Player, c
     info!("test aid: aiming at player {} ({}{}) at ({:.0}, {:.0}, {:.0}), {d:.0} units away, from the eye at ({:.0}, {:.0}, {:.0})", m.id, m.name, if m.down { ", down" } else { "" }, c[0], c[1], c[2], eye[0], eye[1], eye[2]);
 }
 
-fn take_shots(time: crate::pause::AidTime, mut aids: ResMut<Aids>, mut commands: Commands) {
+fn take_shots(time: crate::pause::AidTime, frame: Option<Res<bevy::diagnostic::FrameCount>>,  mut aids: ResMut<Aids>, mut commands: Commands) {
     let Some(now) = time.world_secs() else { return };
-    for path in take_due(&mut aids.shots, now) {
+    let mut paths = take_due(&mut aids.shots, now);
+    if let (Some((start, end, dir)), Some(frame)) = (&aids.dense, frame) {
+        if (*start..*end).contains(&now) {
+            info!("dense-shot frame={} time={now:.6}", frame.0);
+            paths.push(dir.join(format!("play-frame-{:09}.png", frame.0)));
+        }
+    }
+    for path in paths {
         if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
             let _ = std::fs::create_dir_all(dir);
         }

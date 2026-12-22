@@ -35,6 +35,7 @@ pub mod air;
 pub mod arrival;
 pub mod buoyancy;
 pub mod character;
+pub mod rig_collision;
 pub mod contacts;
 pub mod convert;
 #[cfg(feature = "debug-lines")]

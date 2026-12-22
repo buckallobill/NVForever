@@ -33,6 +33,8 @@ impl RecordingPhase2dHost {
 }
 
 impl Phase2dHost for RecordingPhase2dHost {
+    fn attachment_authority(&self) -> bool { !self.guest }
+
     fn local_seat(&self, _: &OwnerScope, _: HandleToken) -> Option<u8> { Some(2) }
 
     fn remote_seat(&self, _: &OwnerScope, _: HandleToken, peer: u8) -> Option<u8> {
@@ -174,6 +176,10 @@ fn normalize_commands(actions: &[Phase2dAction]) -> Vec<String> {
                 Phase2dCommand::SetModelTransform { vehicle_key, transform } => {
                     format!("model:{vehicle_key}:{:?}:{:?}", transform.scale, transform.forward)
                 }
+                Phase2dCommand::RigColliders { .. } => "rig-colliders".into(),
+                Phase2dCommand::AttachActor { .. } => "attach-actor".into(),
+                Phase2dCommand::UpdateAttachment { .. } => "update-attachment".into(),
+                Phase2dCommand::DetachActor { .. } => "detach-actor".into(),
                 Phase2dCommand::SetOwner { kind, id, .. } => format!("owner:{kind}:{id}"),
                 Phase2dCommand::ForceMeshExit { actor, generation, .. } => format!("mesh-exit:{actor}:{generation}"),
                 Phase2dCommand::SetPassengerPose { seat, .. } => format!("passenger:{seat}"),
@@ -1076,4 +1082,67 @@ function-prefix = "P2dDl_"
     let trace = normalize_commands(&rec.snapshot());
     let limits: Vec<_> = trace.iter().filter(|e| e.starts_with("dent-limits:")).collect();
     assert_eq!(limits, ["dent-limits:Some(14.0):Some(52.5):None"], "got {trace:?}");
+}
+
+#[test]
+fn packaged_luau_owns_rig_and_attachment_in_one_transaction() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::write(root.join("codemod.toml"), r#"id = "rig-seat"
+name = "Rig seat"
+version = "1.0.0"
+api = "0.4"
+runtime = "luau"
+scripts = ["main.luau"]
+authors = ["Test"]
+license = "MIT"
+description = "Exercise owned rig and attachment bindings"
+permissions = ["anim.rig", "actors.attach", "world.collide"]
+script-permissions = ["anim.rig", "actors.attach", "world.collide"]
+function-prefix = "RigSeat_"
+"#).unwrap();
+    fs::write(root.join("main.luau"), r#"
+function on_init()
+    local zero = {x=0, y=0, z=0}
+    local rig = assert(anim_ik.spawn_skinned_rig({
+        asset_path="assets/platform.glb", pos=zero, rot={x=0,y=0,z=0,w=1},
+        scale=1, speed=1, looping=true
+    }))
+    assert(rig_collision.set_rig_colliders(rig, {
+        shapes={{kind="capsule", radius=32, half_height=10, local_offset=zero}},
+        ignore={20}, collides_with="actors"
+    }))
+    local h = assert(attachments.attach_actor({
+        actor=20, anchor={rig=rig,bone="seat"}, local_offset=zero,
+        local_rot={x=0,y=0,z=1,w=0}, exit_offset={x=80,y=0,z=0},
+        pose="straddle", gunner=true, carry_velocity=false
+    }))
+    assert(attachments.update_attachment(h, {actor_offset={x=0,y=1,z=2}}))
+    assert(type(attachments.take_events()) == "table")
+    local _, err = attachments.detach_actor(h, {
+        safe_drop=false, exit_offset=zero, ragdoll={impulse={x=0,y=0,z=80}}
+    })
+    assert(err == nil)
+    assert(rig_collision.clear_rig_colliders(rig))
+end
+"#).unwrap();
+    let pkg = Package::open(root).unwrap();
+    let fixture = WorldFixture::new();
+    let mut game = fixture.game();
+    let mut h = host();
+    let rec = Arc::new(RecordingPhase2dHost::default());
+    h.set_phase2d_host(rec.clone()).unwrap();
+    h.load_package_in_game(&pkg, root, None, &mut game).unwrap();
+    let actions = rec.snapshot();
+    let commands: Vec<_> = actions.iter().filter_map(|action| match action {
+        Phase2dAction::Command { command, .. } => Some(command),
+        _ => None,
+    }).collect();
+    assert!(matches!(commands.as_slice(), [
+        Phase2dCommand::RigColliders { spec: Some(_), .. },
+        Phase2dCommand::AttachActor { .. },
+        Phase2dCommand::UpdateAttachment { .. },
+        Phase2dCommand::DetachActor { .. },
+        Phase2dCommand::RigColliders { spec: None, .. },
+    ]));
 }

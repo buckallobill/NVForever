@@ -18,6 +18,25 @@ use rapier3d::parry::query::{DefaultQueryDispatcher, PersistentQueryDispatcher, 
 use rapier3d::prelude::*;
 use std::cell::RefCell;
 
+// Select once per query. The ordinary predicate never inspects rig tags.
+// Both borrowed closures must outlive the pipeline using the filter.
+macro_rules! character_filter {
+    ($filter:ident, $rigs:expr, $c:ident, $stock:ident) => {
+        let rigs = &$rigs;
+        let actor = $c.id;
+        let extended = |h, co: &Collider| {
+            crate::rig_collision::blocks(rigs, co.user_data, actor)
+                .unwrap_or_else(|| $stock(h, co))
+        };
+        let base = QueryFilter::default().exclude_sensors().exclude_rigid_body($c.body);
+        let $filter = if rigs.is_empty() {
+            base.predicate(&$stock)
+        } else {
+            base.predicate(&extended)
+        };
+    };
+}
+
 #[derive(Default)]
 struct ContactScratch {
     collisions: Vec<CharacterCollision>,
@@ -858,7 +877,9 @@ impl PhysWorld {
         }
         let p = &c.params;
         let filter = crate::world::Filter { exclude_layers: c.ignore_layers, no_dynamic: true, no_actors: true, ..Default::default() };
+        let solid_rigs = self.has_rig_colliders();
         let q = self.queries();
+        let q = if solid_rigs { q.for_character(c.ignore_layers, false) } else { q };
         let (mut top, bottom) = (at[2] + SPOT_UP, at[2] - SPOT_DOWN);
         // Walkable surfaces met: (rest height, distance from `at`, the hit).
         let mut supports: Vec<(f32, f32, crate::world::RayHit)> = Vec::new();
@@ -1077,7 +1098,7 @@ impl PhysWorld {
     fn caught_under(&self, c: &Character, feet: [f32; 3]) -> Option<f32> {
         let k = self.k;
         let solid = solid_for(c.ignore_layers, c.passes_characters, c.carrier);
-        let filter = QueryFilter::default().exclude_sensors().exclude_rigid_body(c.body).predicate(&solid);
+        character_filter!(filter, self.rig_bodies, c, solid);
         let q = self.w.query_pipeline_with_filter(filter);
         let offset = c.gap.min(WALL_GAP).max(c.params.skin);
         let opts = ShapeCastOptions {
@@ -1100,7 +1121,7 @@ impl PhysWorld {
     fn boxed_in(&self, c: &Character) -> bool {
         let k = self.k;
         let solid = solid_for(c.ignore_layers, c.passes_characters, c.carrier);
-        let filter = QueryFilter::default().exclude_sensors().exclude_rigid_body(c.body).predicate(&solid);
+        character_filter!(filter, self.rig_bodies, c, solid);
         let q = self.w.query_pipeline_with_filter(filter);
         let kcc = c.controller(k);
         let pos = Pose::from_translation(c.center(k));
@@ -1170,7 +1191,7 @@ impl PhysWorld {
             // controller's skin to spare above the head.
             let k = self.k;
             let solid = solid_for(c.ignore_layers, c.passes_characters, c.carrier);
-            let filter = QueryFilter::default().exclude_sensors().exclude_rigid_body(c.body).predicate(&solid);
+            character_filter!(filter, self.rig_bodies, c, solid);
             let q = self.w.query_pipeline_with_filter(filter);
             c.tucked = !fits(&q, c.shape.as_ref(), &Pose::from_translation(c.center(k) + Vector::Z * (c.params.skin * k)), k);
         }
@@ -1258,7 +1279,7 @@ impl PhysWorld {
             accepts(h, co) && !(npc && co.collision_groups() == crate::actors::NO_CONTACTS
                 && self.vehicle_target(Owner::decode(co.user_data)))
         };
-        let filter = QueryFilter::default().exclude_sensors().exclude_rigid_body(c.body).predicate(&solid);
+        character_filter!(filter, self.rig_bodies, c, solid);
         // No cast or contact callback writes the physics world. All sweeps
         // below can borrow the same immutable view and character filter.
         let q = self.w.query_pipeline_with_filter(filter);
@@ -2146,7 +2167,7 @@ impl PhysWorld {
     pub fn apply_move(&mut self, c: &Character, push: Push) {
         if !push.collisions.is_empty() {
             let solid = solid_for(push.ignore, push.passes, c.carrier);
-            let filter = QueryFilter::default().exclude_sensors().exclude_rigid_body(c.body).predicate(&solid);
+            character_filter!(filter, self.rig_bodies, c, solid);
             let w = &mut self.w;
             let mut q = w.broad_phase.as_query_pipeline_mut(
                 w.narrow_phase.query_dispatcher(),

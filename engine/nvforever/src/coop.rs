@@ -317,6 +317,7 @@ pub(crate) struct Coop {
     /// sets this too), and it stays set after the lobby ends: the systems that clean up
     /// after a session keep running ([`coop_runs`]).
     session_seen: bool,
+    share_poses: bool,
     /// Item uses taken from other players on the optional lane, waiting for `peer_uses`.
     uses_heard: Vec<nvf_coop::item_use::ItemUse>,
     /// The loopback port and secret of the lobby this game opened for split screen's player 2
@@ -518,6 +519,7 @@ impl Coop {
             link: None,
             voice_heard: Vec::new(),
             session_seen: false,
+            share_poses: false,
             uses_heard: Vec::new(),
             local: None,
             name,
@@ -630,6 +632,8 @@ fn runs_coop(linked: bool, seen: bool, solo_perf: bool) -> bool {
 }
 
 impl Coop {
+    pub(crate) fn pose_linked(&self) -> bool { self.share_poses && self.link.is_some() }
+
     /// [`runs_coop`] for this game.
     fn runs(&self) -> bool {
         runs_coop(self.link.is_some(), self.session_seen, replication::solo_perf())
@@ -656,6 +660,14 @@ impl Plugin for CoopPlugin {
         let offline = if modded { vehicle_lights_offline::<true> } else { vehicle_lights_offline::<false> };
         let c = &self.0;
         let mut coop = Coop::new(c.name.clone());
+        coop.share_poses = app.world().get_resource::<nvf_play::codemods::Launch>()
+            .is_some_and(nvf_play::codemods::Launch::has_pose_provider);
+        if coop.share_poses {
+            if !app.is_plugin_added::<nvf_assets::bone_overrides::BoneOverridePlugin>() {
+                app.add_plugins(nvf_assets::bone_overrides::BoneOverridePlugin);
+            }
+            app.add_plugins(crate::rider_pose::RiderPosePlugin);
+        }
         coop.favourites = browse::load_favourites();
         // A lobby a load restarted, or a scripted run's, takes its choices from the
         // environment (the lobby screen sets them otherwise).
@@ -994,6 +1006,17 @@ impl Coop {
         self.peers.get(&id).map_or(PUPPET_REF + id as u32, |p| p.reference(id))
     }
 
+    /// The players whose copies ride now, with the body to pose and the pose it takes at the
+    /// time the puppets are drawn at (a little behind the newest, [`DELAY`]).
+    pub(crate) fn riding_poses(&self, now: f32) -> impl Iterator<Item = (&u8, Entity, net::RiderPose)> {
+        self.peers.iter().filter_map(move |(id, p)| {
+            if p.lost || !p.newest().is_some_and(|s| s.more & net::more_flag::RIDING != 0) {
+                return None;
+            }
+            Some((id, p.root?, p.rider.as_deref()?.sample(now - DELAY, now)?))
+        })
+    }
+
     pub(crate) fn is_host(&self) -> bool {
         self.link.as_ref().is_some_and(Link::is_host)
     }
@@ -1091,7 +1114,7 @@ impl Coop {
     }
 
     fn start_hosting(&mut self, port: u16, again: Option<(String, String)>) {
-        match connect::host_link(port, &self.name, &self.host_options, &self.place, self.friendly_fire, again.as_ref()) {
+        match connect::host_link(port, &self.name, &self.host_options, &self.place, self.friendly_fire, again.as_ref(), self.share_poses) {
             Ok((link, control)) => {
                 self.link = Some(link);
                 self.session_seen = true;
@@ -1160,7 +1183,7 @@ impl Coop {
         let port = transport.local_addr().map_err(|e| e.to_string())?.port();
         // Together: the network's side can be opened beside it later ([`Coop::open_online`]).
         let session = Session::host_on(Box::new(nvf_coop::seam::Together::new(Box::new(transport))), Box::new(nvf_coop::seam::TogetherAdmission::new(Box::new(secret))));
-        let link = Link::new(session).map_err(|e| format!("no network thread: {e}"))?;
+        let link = Link::new(session.with_pose_sharing(self.share_poses)).map_err(|e| format!("no network thread: {e}"))?;
         self.link = Some(link);
         self.session_seen = true;
         self.local = Some((port, secret.value()));
@@ -1267,7 +1290,7 @@ impl Coop {
                 self.fail("No loopback port to join from.");
                 return;
             };
-            match Link::new(Session::join_on(Box::new(transport), Box::new(secret), &[addr], 0, &self.name, net::new_token())) {
+            match Link::new(Session::join_on(Box::new(transport), Box::new(secret), &[addr], 0, &self.name, net::new_token()).with_pose_sharing(self.share_poses)) {
                 Ok(link) => {
                     info!("co-op: joining the lobby on this PC at {addr} (split screen)");
                     self.progress.places.reset_guest();
@@ -1282,7 +1305,7 @@ impl Coop {
             }
             return;
         }
-        match connect::guest_link(at, &self.name, &self.join_password) {
+        match connect::guest_link(at, &self.name, &self.join_password, self.share_poses) {
             Ok((link, control)) => {
                 self.joined_code = Some(at.to_string());
                 self.progress.places.reset_guest();
@@ -1892,6 +1915,8 @@ struct Peer {
     body: Option<[f32; 3]>,
     /// Revived: its puppet getting up from where the body lay ([`revive`]).
     rising: Option<revive::Rising>,
+    /// The poses a mod holds on this player, as its states brought them ([`crate::rider_pose`]).
+    rider: Option<Box<net::RiderPoseBuffer>>,
 }
 
 impl Peer {
@@ -2170,10 +2195,11 @@ fn send(
     loading: Option<Res<Loading>>,
     main_menu: Option<Res<nvf_play::main_menu::MainMenu>>,
     doing: Doing,
-    (vehicle_lights, vehicle_passengers, vehicle_paint): (
+    (vehicle_lights, vehicle_passengers, vehicle_paint, rider_pose): (
         Option<Res<crate::vehicle_lights::VehicleLightsState>>,
         Option<Res<crate::vehicle_passengers::VehiclePassengersState>>,
         Option<Res<crate::vehicle_paint::VehiclePaintState>>,
+        Option<Res<crate::rider_pose::OutgoingRiderPose>>,
     ),
     (mut was_lying, mut was_loading, mut last): (Local<bool>, Local<bool>, Local<Option<PlayerState>>),
 ) {
@@ -2256,6 +2282,11 @@ fn send(
             let paints = vpaint.wire_paint_entries();
             s.set_vehicle_paints(&paints);
         }
+    }
+    // A mod holds a pose on this player: the others' copy takes it (sent every other state).
+    if let Some(pose) = rider_pose.as_deref().and_then(|r| r.0) {
+        s.more |= net::more_flag::RIDING;
+        s.rider_pose = Some(pose);
     }
     s.flags = flags;
     s.pipboy = if doing.pipboy.as_deref().is_some_and(|p| p.open()) { PIPBOY_UP } else { 0 };
@@ -2680,10 +2711,19 @@ fn take_events(
                 while p.samples.len() > 16 {
                     p.samples.pop_front();
                 }
+                // A pose a mod holds on it: kept to blend between; none once it rides no more.
+                if p.rider.is_some() && (state.loading() || state.more & net::more_flag::RIDING == 0
+                    || p.samples.iter().rev().nth(1).is_some_and(|(_, s)| s.place != state.place)) {
+                    p.rider = None;
+                }
+                if let Some(pose) = state.rider_pose.filter(|_| !state.loading()) {
+                    p.rider.get_or_insert_with(Default::default).push(now, pose);
+                }
             }
             Event::Lost(id) => {
                 let p = coop.peers.entry(id).or_default();
                 p.lost = true;
+                p.rider = None;
                 // A guest hears of the host's loss as HostLost too: say it once.
                 if id != 0 || is_host {
                     notes.push(trf("{name} lost connection, waiting for them", &[("name", &label(id, &p.name))]));
@@ -3208,7 +3248,10 @@ fn draw(
         }
         let reference = p.reference(id);
         let base = PLAYER_BASE;
-        let who = Who { reference, base, creature: false, scale: 1.0, strafe: true, air: newest.has(flag::AIR), jumped: false, at_once: false };
+        // A player a mod poses (riding, driving) is carried, not walking or falling: its copy
+        // takes the pose, not locomotion legs ([`crate::rider_pose`]).
+        let riding = newest.more & net::more_flag::RIDING != 0 && p.rider.as_deref().and_then(|b| b.sample(now - DELAY, now)).is_some_and(|pose| pose.controls_legs());
+        let who = Who { reference, base, creature: false, scale: 1.0, strafe: true, air: newest.has(flag::AIR) && !riding, jumped: false, at_once: false };
         let sim_world = sim.as_deref().map(|s| &s.world);
         if moving != p.was_moving {
             p.was_moving = moving;
@@ -3224,7 +3267,7 @@ fn draw(
         // Its legs take the speed and way it was seen moving over the last moments
         // ([`Peer::motion`]), not the one frame's drawn step `show_actor` gave them (#5532).
         if let Some((t, Some(mut lo))) = p.root.filter(|_| visible).and_then(|e| actors.get_mut(e).ok()) {
-            lo.velocity = motion.map_or([0.0; 2], |v| crate::nav::body_velocity(Vec2::from_array(v), yaw, t.scale.x.max(1e-3)));
+            lo.velocity = motion.filter(|_| !riding).map_or([0.0; 2], |v| crate::nav::body_velocity(Vec2::from_array(v), yaw, t.scale.x.max(1e-3)));
         }
         if visible && p.spawned {
             p.drawn_in = Some(here);
@@ -3313,6 +3356,7 @@ fn ear_at(feet: [f32; 3], yaw: f32) -> Ear {
 #[allow(clippy::type_complexity, clippy::too_many_arguments)]
 fn stand_ins(
     time: Res<Time>,
+    (phys, mounts): (Option<Res<nvf_play::phys::PhysState>>, Option<Res<nvf_play::codemod_p2d::Phase2dBridge>>),
     mut coop: ResMut<Coop>,
     loc: Option<Res<Location>>,
     actor_world: Option<Res<ActorWorld>>,
@@ -3426,6 +3470,8 @@ fn stand_ins(
     }
     let here = place_of(&loc);
     let now = time.elapsed_secs();
+    let rig_world = phys.as_deref().filter(|_| mounts.as_deref().is_some_and(|m| m.colliders_active()))
+        .map(|p| &p.world).filter(|w| w.has_rig_colliders());
     let cell = sim.world.peek(FormId::PLAYER_REF).and_then(|s| s.cell);
     for (&id, p) in coop.peers.iter_mut() {
         let (Some((place, feet, yaw, _)), Some(&(_, newest))) = (p.pose(now - DELAY), p.samples.back()) else { continue };
@@ -3462,8 +3508,13 @@ fn stand_ins(
         };
         // The place it is met and hit at is the guest's own, carried on from its newest
         // state, not the smoothed place its puppet is drawn at (`Peer::hit_feet`).
-        let hit_feet = p.hit_feet(now, place).unwrap_or(feet);
+        let mut hit_feet = p.hit_feet(now, place).unwrap_or(feet);
         if let Ok(s) = sim.world.get(r) {
+            // Stand-ins bypass the character controller. Do not sweep between spaces.
+            if let Some(world) = rig_world.filter(|_| place == here && s.cell == own_cell.or(cell)
+                && !p.lost && !newest.loading()) {
+                hit_feet = world.sweep_rig_actor(r.0, s.pos, hit_feet, newest.has(flag::SNEAKING));
+            }
             s.pos = hit_feet;
             s.rot = [0.0, 0.0, yaw];
             s.cell = own_cell.or(cell);
