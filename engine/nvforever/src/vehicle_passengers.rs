@@ -487,6 +487,7 @@ struct LiveVehicleInfo {
 #[derive(Resource, Default)]
 pub struct VehiclePassengersState {
     motion: motion::Frame,
+    driver_slots: BTreeMap<u32, usize>,
     coop_connected: bool,
     coop_is_host: bool,
     local_peer_id: u8,
@@ -519,6 +520,9 @@ pub struct VehiclePassengersState {
     attachment_space: u32,
     remote_attachments: BTreeMap<u32, (crate::vehicle_replica::VehicleReplica, f64, bool)>,
     held_attachment: Option<([f32; 3], [f32; 4])>,
+    // Untimestamped rig and attachment samples use local arrival time. Vehicle
+    // timestamps can jump on first sync or rewind to present a contact.
+    attachment_clock: f64,
     replica_clock: f64,
     replica_log_accum: f32,
     newest_pose: Option<f64>,
@@ -550,6 +554,7 @@ impl VehiclePassengersState {
         if was_guest && (!connected || is_host) {
             self.replicas.clear();
             self.newest_pose = None;
+            self.attachment_clock = 0.0;
             self.replica_clock = 0.0;
             self.contact_frame = None;
             self.drive_input_accum = 0.0;
@@ -579,7 +584,9 @@ impl VehiclePassengersState {
     pub(crate) fn remote_driver(&self, vehicle_id: u32, peer: u8) -> bool {
         self.coop_is_host
             && peer != 0
-            && self.seats.get(&(vehicle_id, 0)) == Some(&VehicleOccupant::Player(peer))
+            && self.driver_slots.get(&vehicle_id).is_some_and(|&slot| {
+                self.seats.get(&(vehicle_id, slot)) == Some(&VehicleOccupant::Player(peer))
+            })
     }
 
     /// Build the bounded `VehicleSeatSync` slice carried on `PlayerState` by the host.
@@ -947,7 +954,7 @@ pub struct PassengerQueryParams<'w, 's> {
 // ---- Live vehicle collector --------------------------------------------------------------
 
 // Persistent IDs are case-sensitive. The asset-label helper folds ASCII case.
-fn mount_seat_id(key: &str) -> u32 {
+pub(crate) fn mount_seat_id(key: &str) -> u32 {
     key.bytes().fold(0x811c_9dc5_u32, |h, b| {
         (h ^ u32::from(b)).wrapping_mul(0x0100_0193)
     }).max(1)
@@ -964,7 +971,7 @@ fn collect_live_vehicles(
     if let (Some(bridge), Some(render)) = (world_p.bridge2d.as_deref(), world_p.vehicles2d.as_deref()) {
         for snap in bridge.vehicles_snapshot() {
             let label = vehicle_label_from_asset(&snap.asset, &snap.vehicle_key);
-            let vehicle_id = vehicle_id_for(&format!("car/{}", bridge.seat_net(snap.token)), 0);
+            let vehicle_id = crate::vehicle_lights::car_id(bridge.seat_net(snap.token));
 
             let rendered = render.get_rendered(snap.token);
             // A guest can already have a newer network sample in the bridge. Use the
@@ -1203,7 +1210,7 @@ pub fn drive_passengers(
     } else if is_guest {
         handle_guest_coop_sync(&mut state, &mut world_p, &mut q.transforms, &mut vehicles, dt);
         if state.rig_sync.needs_sync() {
-            let now = state.replica_clock;
+            let now = state.attachment_clock;
             state.rig_sync.apply_remote(&mut world_p, now);
         }
         state.pending_launches.retain_mut(|(_, ttl)| {
@@ -1554,8 +1561,8 @@ fn handle_host_coop_messages(
     state.idle_sync_accum += dt;
     let heartbeat = due && state.idle_sync_accum >= 0.25;
     if heartbeat { state.idle_sync_accum %= 0.25; }
-    if !vehicles.is_empty() {
-        state.moving.retain(|id| vehicles.iter().any(|v| v.vehicle_id == *id));
+    // Send rig snapshots and removals even when there are no cars or bikes.
+    if due {
         if let Some(tables) = world_p.tables.as_deref_mut() {
             let bridge = world_p.bridge2d.as_deref();
             if state.rig_sync.has_sent() || bridge.is_some_and(Phase2dBridge::colliders_active) {
@@ -1583,13 +1590,18 @@ fn handle_host_coop_messages(
                     tables.send(game::EVERYONE, game::VEHICLE_SEATS, msg.encode());
                 }
             }
+        }
+    }
+    if !vehicles.is_empty() {
+        state.moving.retain(|id| vehicles.iter().any(|v| v.vehicle_id == *id));
+        if let Some(tables) = world_p.tables.as_deref_mut() {
             for v in vehicles.iter() {
                 let occupied = v.seats.iter().any(|s| s.occupant.is_some())
                     || state.seats.keys().any(|&(vid, _)| vid == v.vehicle_id);
                 let contact = match v.kind {
                     LiveVehicleRef::Car(token) => world_p.bridge2d.as_deref()
                         .and_then(|b| b.take_chassis_contact(token))
-                        .map(|(net, closing, dv)| (vehicle_id_for(&format!("car/{net}"), 0), closing, dv)),
+                        .map(|(net, closing, dv)| (crate::vehicle_lights::car_id(net), closing, dv)),
                     LiveVehicleRef::Bike(_) => None,
                 };
                 if !due && contact.is_none() { continue; }
@@ -1637,7 +1649,8 @@ fn handle_guest_coop_sync(
         .as_deref_mut()
         .map(|t| t.take_actions(game::VEHICLE_SEATS))
         .unwrap_or_default();
-    let now = state.replica_clock;
+    state.attachment_clock += f64::from(dt);
+    let now = state.attachment_clock;
     let here = world_p.rig_location.as_deref().map_or(0, |l| l.interior.unwrap_or(l.world));
     if state.attachment_space != here {
         state.attachment_space = here;
@@ -1757,10 +1770,10 @@ fn handle_guest_coop_sync(
             state.contact_frame = None;
         }
     }
-    let now = state.replica_clock;
     if !state.remote_attachments.is_empty() {
         state.remote_attachments.retain(|_, (_, at, _)| now - *at < 1.0);
     }
+    let now = state.replica_clock;
     // Draw every host-driven vehicle from its smoothed history each frame, not only on packets.
     // RiderArrival moves the local passenger with the root. Discard source-side samples
     // throughout the crossing, including any delayed packets received behind black.
@@ -1800,6 +1813,7 @@ fn handle_guest_coop_sync(
                     seat.seat_world_game = (sample.pos + delta * offset).to_array();
                 }
                 v.frame = frame;
+                v.velocity = replica.velocity_at(now);
                 v.fwd_game = frame * Vec3::Y;
                 v.up_game = frame * Vec3::Z;
                 v.heading = heading_from_fwd(v.fwd_game);
@@ -2018,7 +2032,8 @@ fn handle_guest_coop_sync(
                         };
                         if let Some(ride) = world_p.ride.as_deref_mut() {
                             ride.set_local_pillion(Some(root), Some(pose));
-                            ride.set_guest_driver_speed((sidx == 0).then_some(v.speed_kmh));
+                            let forward = Vec3::from_array(v.velocity).dot(v.fwd_game);
+                            ride.set_guest_driver_speed((sidx == 0).then_some(v.speed_kmh.copysign(forward)));
                         }
                         if let Some(ps) = world_p.player_seat.as_deref_mut() {
                             ps.hold = Some(seat_info.seat_world_game);
@@ -2611,7 +2626,11 @@ fn rebuild_authoritative_seat_table(
     vehicles: &[LiveVehicleInfo],
 ) {
     let mut table: BTreeMap<(u32, usize), VehicleOccupant> = BTreeMap::new();
+    state.driver_slots.clear();
     for v in vehicles {
+        if let Some(driver) = v.seats.iter().find(|s| s.role == SeatRole::Driver) {
+            state.driver_slots.insert(v.vehicle_id, driver.index);
+        }
         for s in &v.seats {
             let Some(occ_ref) = s.occupant else {
                 continue;
@@ -2714,7 +2733,7 @@ fn apply_seated_actor_poses(
         let guest = state.coop_connected && !state.coop_is_host;
         let poses = if guest {
             state.remote_attachments.iter().filter_map(|(&actor, (history, _, sit))| {
-                let sample = history.sample(state.replica_clock)?;
+                let sample = history.sample(state.attachment_clock)?;
                 Some(nvf_play::codemod_p2d::AttachmentPose {
                     actor, pos: sample.pos.to_array(), rot: sample.rot.to_array(), sit: *sit,
                 })
@@ -3146,8 +3165,9 @@ mod tests {
     fn only_the_confirmed_remote_driver_can_report_lamps() {
         let mut host = VehiclePassengersState::default();
         host.set_coop_role::<true>(true, true, 0);
-        host.seats.insert((7, 0), VehicleOccupant::Player(2));
-        host.seats.insert((7, 1), VehicleOccupant::Player(3));
+        host.driver_slots.insert(7, 1);
+        host.seats.insert((7, 0), VehicleOccupant::Player(3));
+        host.seats.insert((7, 1), VehicleOccupant::Player(2));
         assert!(host.remote_driver(7, 2));
         assert!(!host.remote_driver(7, 3));
         assert!(!host.remote_driver(8, 2));

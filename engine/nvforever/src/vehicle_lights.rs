@@ -149,6 +149,10 @@ pub fn vehicle_label_from_asset(asset: &str, fallback: &str) -> String {
     }
 }
 
+pub(crate) fn car_id(net: u64) -> u32 {
+    vehicle_id_for(&format!("car/{net}"), 0)
+}
+
 /// Stable non-zero FNV-1a 32-bit vehicle ID shared identically across host,
 /// guests, and late joiners for a `(label, ordinal)` pair.
 pub fn vehicle_id_for(label: &str, ordinal: usize) -> u32 {
@@ -704,17 +708,8 @@ pub fn sync_vehicle_lights(
     if let (Some(bridge2d), Some(vehicles2d)) =
         (inputs.bridge2d.as_deref(), inputs.vehicles2d.as_deref())
     {
-        // Use the seat roster even while one of two matching models is
-        // streaming or culled in another world. Never compress its ordinal.
-        let ids: BTreeMap<_, _> = bridge2d.vehicles_snapshot().into_iter().map(|seat| {
-            let label = vehicle_label_from_asset(&seat.asset, &seat.vehicle_key);
-            let ord = label_counts.entry(label.to_ascii_lowercase()).or_default();
-            let id = vehicle_id_for(&label, *ord);
-            *ord += 1;
-            (seat.token, id)
-        }).collect();
         for item in bridge2d.render_snapshot() {
-            let Some(&vehicle_id) = ids.get(&item.token) else { continue };
+            let vehicle_id = car_id(item.net);
             let Some(rv) = vehicles2d.get_rendered(item.token) else {
                 continue;
             };
@@ -760,7 +755,7 @@ pub fn sync_vehicle_lights(
     }
 
     // 2. Collect motorcycles (`moto.glb` spawned with `RideMesh`).
-    let mounted_bike = inputs.ride.as_deref().and_then(RideToggle::mounted_root);
+    let mounted_bike = inputs.ride.as_deref().and_then(RideToggle::lamp_driver_root);
     let bike_braking = inputs.ride.as_deref().is_some_and(RideToggle::is_braking);
     let bike_reversing = inputs.ride.as_deref().is_some_and(RideToggle::is_reversing);
     let mut bikes: Vec<_> = inputs.ride_meshes.iter().collect();
@@ -782,7 +777,10 @@ pub fn sync_vehicle_lights(
             *c += 1;
             cur
         };
-        let vehicle_id = vehicle_id_for(&label, ord);
+        let vehicle_id = inputs.bridge2d.as_deref()
+            .and_then(|b| b.bound_ride_key(token?.0))
+            .map_or_else(|| vehicle_id_for(&label, ord), |key| crate::vehicle_passengers::mount_seat_id(&key));
+        let remote = inputs.ride.as_deref().and_then(|r| r.remote_lamp_signals(root));
         let is_mounted = mounted_bike == Some(root);
         active.push(ActiveVehicleDesc {
             vehicle_id,
@@ -791,9 +789,9 @@ pub fn sync_vehicle_lights(
             root,
             is_bike: true,
             driver_is_player: is_mounted,
-            has_driver: is_mounted,
-            braking: is_mounted && bike_braking,
-            reversing: is_mounted && bike_reversing,
+            has_driver: is_mounted || remote.is_some(),
+            braking: if is_mounted { bike_braking } else { remote.is_some_and(|s| s.0) },
+            reversing: if is_mounted { bike_reversing } else { remote.is_some_and(|s| s.1) },
             fwd,
             up,
             broken: [false; 4],

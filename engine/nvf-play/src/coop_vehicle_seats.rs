@@ -394,10 +394,13 @@ mod tests {
                 contact: None,
             },
         ];
-        let mut tags = std::collections::BTreeSet::from([RIG_COLLISION]);
-        for m in msgs {
+        // Both VehiclePose payloads use tag 4, with and without contact.
+        let expected = [9, 5, 6, 11, 8, 7, 1, 2, 3, 4, 4];
+        assert_eq!(RIG_COLLISION, 10);
+        assert_eq!(msgs.len(), expected.len());
+        for (m, tag) in msgs.into_iter().zip(expected) {
             let enc = m.encode();
-            assert!(tags.insert(enc[0]), "duplicate seat tag {}", enc[0]);
+            assert_eq!(enc[0], tag, "wrong seat tag for {m:?}");
             assert_eq!(Msg::decode(&enc), Some(m), "round-trip failed for {m:?}");
         }
     }

@@ -66,7 +66,7 @@ pub(crate) fn install(
         if enter <= 0.0 || leave <= 0.0 || edge <= 0.0 || edge >= 0.5
             || speed <= 0.0 || drift <= 0.0 || end <= 0.0
             || !marker.translation.is_finite() || marker.translation.length() > 100.0
-            || !marker.rotation.is_finite()
+            || !marker.rotation.is_finite() || !marker.rotation.is_normalized()
         { continue }
         routes.0.insert(index, Route {
             panel, open: PanelOpen { point: marker.translation, turn: marker.rotation.normalize() }, enter, leave, edge, speed,
@@ -290,6 +290,13 @@ pub(crate) fn draw(
         history.riders.clear();
         history.panels.clear();
         return;
+    }
+    // Guest snapshots can lead the rendered chassis. Use its drawn origin just
+    // as the seat markers and frame do, without changing network or physics data.
+    for v in state.motion.vehicles.values_mut() {
+        if let Ok(root) = transforms.get(v.root) {
+            v.origin = Vec3::from_array(space::to_game(root.translation));
+        }
     }
     let lookup = |seat: Seat| {
         let v = *state.motion.vehicles.get(&seat.0)?;

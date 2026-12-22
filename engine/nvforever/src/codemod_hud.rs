@@ -642,20 +642,38 @@ pub fn drive_codemod_hud(
                     state.elements_spawned += 1;
                 }
                 Phase2b1Command::UpdateText { owner, token, spec } => {
-                    if let Some(widget) = hud_row(&mut state, p2a.as_deref(), &owner.mod_id, &spec, &mut images) {
-                        if let Some(entry) = state.elements.get_mut(&(owner, token)) {
-                            entry.remaining_ttl = spec.ttl_secs;
-                            if let HudElementKind::Widget(old) = &mut entry.kind {
-                                if *old != widget {
-                                    *old = widget.clone();
-                                    commands.entity(entry.entity).insert(widget);
-                                }
+                    let key = (owner.clone(), token);
+                    let Some(entry) = state.elements.get(&key) else { continue };
+                    let was_widget = matches!(&entry.kind, HudElementKind::Widget(_));
+                    let widget = hud_row(&mut state, p2a.as_deref(), &owner.mod_id, &spec, &mut images);
+                    if was_widget != widget.is_some() {
+                        let root = ensure_root(&mut commands, &mut state, shown);
+                        let entry = state.elements.get_mut(&key).unwrap();
+                        commands.entity(entry.entity).try_despawn();
+                        entry.remaining_ttl = spec.ttl_secs;
+                        if let Some(row) = widget {
+                            entry.entity = commands.spawn((hud_widget::bundle(row.clone()), ZIndex(spec.z_order), ChildOf(root))).id();
+                            entry.kind = HudElementKind::Widget(row);
+                        } else {
+                            entry.entity = spawn_text(&mut commands, root, &spec);
+                            entry.kind = HudElementKind::Text { prompt: is_prompt(&spec.text), hidden: false };
+                        }
+                        continue;
+                    }
+                    if let Some(row) = widget {
+                        let entry = state.elements.get_mut(&key).unwrap();
+                        entry.remaining_ttl = spec.ttl_secs;
+                        commands.entity(entry.entity).insert(ZIndex(spec.z_order));
+                        if let HudElementKind::Widget(old) = &mut entry.kind {
+                            if *old != row {
+                                *old = row.clone();
+                                commands.entity(entry.entity).insert(hud_widget::bundle(row));
                             }
                         }
                         continue;
                     }
-                    if let Some(LiveHudElement{kind:HudElementKind::Text{prompt,..},..})=state.elements.get_mut(&(owner.clone(),token)){
-                        *prompt=is_prompt(&spec.text);
+                    if let Some(LiveHudElement { kind: HudElementKind::Text { prompt, .. }, .. }) = state.elements.get_mut(&key) {
+                        *prompt = is_prompt(&spec.text);
                     }
                     crate::codemod_probe::add(crate::codemod_probe::K::TextUpdates, 1);
                     if let Some(entry) = state.elements.get_mut(&(owner, token)) {

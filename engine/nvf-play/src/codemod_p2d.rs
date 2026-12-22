@@ -1515,8 +1515,7 @@ impl Phase2dBridge {
     /// Snapshot all live vehicles with their seats and current occupants.
     pub fn vehicles_snapshot(&self) -> Vec<VehicleSeatSnapshot> {
         let st = self.lock();
-        // The seat and lamp protocols count same-model cars in host order.
-        // Guest proxies can have entirely different local handle numbers.
+        // Keep guest snapshots ordered by host identity even when local handles differ.
         let mut live: Vec<_> = st.vehicles.values().filter(|v| !st.hidden(v)).collect();
         live.sort_by_key(|v| v.coop_net.unwrap_or_else(|| v.token.get()));
         live.into_iter()
@@ -1878,13 +1877,9 @@ impl Phase2dBridge {
             .values()
             .filter(|v| !st.hidden(v) && st.doors.worlds.get(&v.token).is_none_or(|&w|st.doors.here==Some(SavedObjectSpace::Exterior(w))))
             .map(|v| {
-                let driver_seat_idx = v
-                    .spec
-                    .seats
-                    .iter()
+                let driver_actor = v.spec.seats.iter()
                     .position(|s| matches!(s.role, fnv_codemod::phase2d::SeatRole::Driver))
-                    .unwrap_or(0);
-                let driver_actor = v.seats.get(driver_seat_idx).copied().flatten();
+                    .and_then(|idx| v.seats.get(idx).copied().flatten());
                 let has_driver = driver_actor.is_some();
                 let driver_is_player = driver_actor == Some(PLAYER_REF);
                 let (braking, reversing) = rear_signals(has_driver, v.driving_controls(), v.last_gear);

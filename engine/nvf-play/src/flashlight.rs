@@ -196,7 +196,7 @@ pub(crate) fn menu_key(
     // key switches its night vision instead [design: docs/design/tweaks.md].
     let nv = tweaks.as_ref().filter(|t| t.night_vision_toggle && crate::aim_zoom::night_scope_up()).map(|t| t.night_vision_off_first);
     let driving_vehicle = phase2d.as_deref().is_some_and(|b| b.player_is_driver())
-        || ride.as_deref().is_some_and(|r| r.is_mounted());
+        || ride.as_deref().and_then(|r| r.lamp_driver_root()).is_some();
     let mut toggle = |light: &mut Flashlight| {
         if driving_vehicle {
             if let Some(vt) = vehicle_toggle.as_deref_mut() {

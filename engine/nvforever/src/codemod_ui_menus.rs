@@ -1196,15 +1196,13 @@ fn hud_style_panels(
     mut images: ResMut<Assets<Image>>,
     children: Query<&Children>,
     mut nodes: Query<(Option<&mut TextColor>, Option<&mut TextFont>, Option<&mut BackgroundColor>, Option<&mut BorderColor>, Option<&HudStyled>)>,
-    mut font: Local<Option<Handle<bevy::text::Font>>>,
+    mut font: Local<nvf_play::interface::Kept<Option<Handle<bevy::text::Font>>>>,
 ) {
     let roots = || state.panels.values().filter(|p| p.spec.panel_key.starts_with(HUD_PANEL_PREFIX)).filter_map(|p| p.root_entity);
     if roots().next().is_none() {
         return;
     }
-    if font.is_none() {
-        *font = nvf_play::hud_widget::hud_font(data.as_deref(), &mut images, false);
-    }
+    let font = font.get_or_make(|| nvf_play::hud_widget::hud_font(data.as_deref(), &mut images, false));
     let hud = nvf_play::interface::amber(255.0);
     for root in roots() {
         for entity in std::iter::once(root).chain(children.iter_descendants(root)) {
