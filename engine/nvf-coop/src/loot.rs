@@ -40,7 +40,7 @@
 //! is bounded and a count is never 0. Items only the host sends (`Stock`,
 //! `Result`, `Delta`, `Refused`) are dropped from a guest (`crate::world`).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use crate::repl::{kind, Reader};
 
@@ -435,6 +435,12 @@ struct Seen {
     /// What this guest asked for that the host has not answered, by item (the container's
     /// side: a take is negative).
     pending: BTreeMap<u32, i32>,
+    /// One entry per request, even when a take and a put cancel in pending.
+    requests: VecDeque<Vec<Move>>,
+    /// How many requests at the front belong to earlier visits.
+    older: usize,
+    /// Opens still waiting for the last part of stock or a refusal.
+    opens: usize,
     /// What this guest's copy held as of the last frame this side read or wrote it.
     copy: BTreeMap<u32, i32>,
     /// The menu is closed: kept until every ask is answered.
@@ -451,6 +457,20 @@ pub struct Guest {
 }
 
 impl Seen {
+    fn undo(&self, reference: u32, copy: &BTreeMap<u32, i32>) -> Vec<Fix> {
+        let moves = changes(&self.copy, copy);
+        if moves.is_empty() {
+            return Vec::new();
+        }
+        let mut fixes = Vec::new();
+        for (base, delta) in moves {
+            fixes.push(Fix::Player { base, delta });
+            let to = self.copy.get(&base).copied().unwrap_or(0);
+            fixes.push(Fix::Container { reference, base, to });
+        }
+        fixes
+    }
+
     /// What the copy should hold of `base`: the host's word plus what this guest asked for
     /// since, never below 0.
     fn target(&self, base: u32) -> i32 {
@@ -494,7 +514,14 @@ impl Guest {
 
     /// The menu of `reference` opened here, its copy holding `copy`: the message to send.
     pub fn open(&mut self, reference: u32, copy: BTreeMap<u32, i32>) -> Loot {
-        self.seen.insert(reference, Seen { copy, ..Seen::default() });
+        let previous = self.seen.remove(&reference).unwrap_or_default();
+        self.seen.insert(reference, Seen {
+            copy,
+            older: previous.requests.len(),
+            requests: previous.requests,
+            opens: previous.opens + 1,
+            ..Seen::default()
+        });
         Loot::Open { reference }
     }
 
@@ -504,7 +531,7 @@ impl Guest {
         let s = self.seen.get_mut(&reference).filter(|s| !s.closed)?;
         s.closed = true;
         let refused = s.refused;
-        if s.pending.is_empty() {
+        if s.requests.is_empty() && s.opens == 0 {
             self.seen.remove(&reference);
         }
         (!refused).then_some(Loot::Close { reference })
@@ -537,7 +564,49 @@ impl Guest {
                 s.pending.remove(&base);
             }
         }
-        moves.chunks(MOVES_MAX).map(|c| Loot::Request { reference, moves: c.to_vec() }).collect()
+        moves.chunks(MOVES_MAX).map(|c| {
+            s.requests.push_back(c.to_vec());
+            Loot::Request { reference, moves: c.to_vec() }
+        }).collect()
+    }
+
+    /// Read the last local edits before any reply can replace them. A refusal
+    /// for this visit makes those edits read-only right away.
+    pub fn read_edits<'a>(&mut self, reference: u32, mut copy: BTreeMap<u32, i32>, inbox: impl Iterator<Item = &'a Loot>, mut pockets: impl FnMut(u32) -> i32) -> (Vec<Loot>, Vec<Fix>) {
+        let Some(s) = self.seen.get(&reference).filter(|s| !s.closed) else { return Default::default() };
+        if copy == s.copy {
+            return Default::default();
+        }
+        let refused = s.opens > 0 && inbox.filter(|l| match l {
+            Loot::Stock { reference: r, last: true, .. } | Loot::Refused { reference: r } => *r == reference,
+            _ => false,
+        }).nth(s.opens - 1).is_some_and(|l| matches!(l, Loot::Refused { .. }));
+        if s.refused || refused {
+            return (Vec::new(), s.undo(reference, &copy));
+        }
+
+        // Do not pay for a put with items the host may still take back.
+        // Return just the part the player cannot cover from other stock.
+        let mut fixes = Vec::new();
+        for (&base, n) in &mut copy {
+            let put = *n - s.copy.get(&base).copied().unwrap_or(0);
+            if put <= 0 {
+                continue;
+            }
+            let owed = self.seen.values().flat_map(|v| v.requests.iter().flatten())
+                .filter(|&&(b, d)| b == base && d < 0)
+                .fold(0_i32, |sum, &(_, d)| sum.saturating_sub(d));
+            if owed > 0 {
+                let back = put.min(owed.saturating_sub(pockets(base)));
+                if back > 0 {
+                    *n -= back;
+                    fixes.push(Fix::Player { base, delta: back });
+                    fixes.push(Fix::Container { reference, base, to: *n });
+                }
+            }
+        }
+        copy.retain(|_, n| *n > 0);
+        (self.frame(reference, &copy), fixes)
     }
 
     /// If `reference` is open in refused (read-only) mode and the local copy changed since
@@ -545,24 +614,14 @@ impl Guest {
     /// move so the refused container stays intact and read-only.
     pub fn revert_refused(&mut self, reference: u32, copy: &BTreeMap<u32, i32>) -> Vec<Fix> {
         let Some(s) = self.seen.get(&reference).filter(|s| !s.closed && s.refused) else { return Vec::new() };
-        let moves = changes(&s.copy, copy);
-        if moves.is_empty() {
-            return Vec::new();
-        }
-        let mut fixes = Vec::new();
-        for (base, delta) in moves {
-            fixes.push(Fix::Player { base, delta });
-            let to = s.copy.get(&base).copied().unwrap_or(0);
-            fixes.push(Fix::Container { reference, base, to });
-        }
-        fixes
+        s.undo(reference, copy)
     }
 
     /// The guest's copy of `reference` was written as asked ([`Fix`]) and now holds `copy`.
     pub fn wrote(&mut self, reference: u32, copy: &BTreeMap<u32, i32>) {
         if let Some(s) = self.seen.get_mut(&reference) {
             s.copy = copy.clone();
-            if s.refused && s.pending.is_empty() {
+            if s.refused && s.requests.is_empty() {
                 s.host = Some(copy.clone());
             }
         }
@@ -570,6 +629,21 @@ impl Guest {
 
     /// A message from the host: what the guest's copies must do.
     pub fn hear(&mut self, l: &Loot) -> Vec<Fix> {
+        // A closed visit can still have stock in flight. Discard all its
+        // parts, counting only the last part as the answer to its open.
+        if let Loot::Stock { reference, .. } | Loot::Refused { reference } = l {
+            let Some(s) = self.seen.get_mut(reference) else { return Vec::new() };
+            let old = s.closed || s.opens > 1;
+            if !matches!(l, Loot::Stock { last: false, .. }) {
+                s.opens = s.opens.saturating_sub(1);
+            }
+            if old {
+                if s.closed && s.opens == 0 && s.requests.is_empty() {
+                    self.seen.remove(reference);
+                }
+                return Vec::new();
+            }
+        }
         match l {
             Loot::Open { .. } | Loot::Close { .. } | Loot::Request { .. } => Vec::new(),
             Loot::Stock { reference, last, items } => {
@@ -615,15 +689,26 @@ impl Guest {
             }
             Loot::Result { reference, moves } => {
                 let Some(s) = self.seen.get_mut(reference) else { return Vec::new() };
+                let Some(request) = s.requests.front() else { return Vec::new() };
+                if !request.iter().copied().eq(moves.iter().map(|&(base, asked, _)| (base, asked))) {
+                    return Vec::new();
+                }
+                s.requests.pop_front();
+                let old = s.older > 0;
+                s.older = s.older.saturating_sub(1);
                 let mut fixes = Vec::new();
                 for &(base, asked, applied) in moves {
-                    // The guest's pending ask is answered: what the host did is the host's
-                    // word now; what it did not is given back from the guest's pockets.
-                    if let Some(p) = s.pending.get_mut(&base) {
-                        *p -= asked;
-                        if *p == 0 {
-                            s.pending.remove(&base);
-                        }
+                    if asked != applied {
+                        fixes.push(Fix::Player { base, delta: asked - applied });
+                    }
+                    if old || s.closed {
+                        continue;
+                    }
+                    // A zero balance may still have an opposite move waiting.
+                    let p = s.pending.entry(base).or_default();
+                    *p -= asked;
+                    if *p == 0 {
+                        s.pending.remove(&base);
                     }
                     if let Some(h) = s.host.as_mut() {
                         let n = h.entry(base).or_insert(0);
@@ -632,15 +717,12 @@ impl Guest {
                             h.remove(&base);
                         }
                     }
-                    if asked != applied {
-                        fixes.push(Fix::Player { base, delta: asked - applied });
-                    }
                 }
                 if s.closed {
-                    if s.pending.is_empty() {
+                    if s.requests.is_empty() && s.opens == 0 {
                         self.seen.remove(reference);
                     }
-                } else {
+                } else if !old {
                     fixes.extend(s.settle(*reference));
                 }
                 fixes
@@ -1112,6 +1194,88 @@ mod tests {
         assert_eq!(host.count(SAFE, CAPS), 0);
         assert_eq!(k.player.get(&CAPS), Some(&3), "5 asked, 3 there: the guest keeps 3, not 5");
         assert!(k.container.is_empty());
+    }
+
+    #[test]
+    fn opposite_moves_still_need_both_answers_after_close() {
+        for (take, put, correction) in [(0, 1, -1), (-1, 0, 1)] {
+            let mut g = Guest::default();
+            let one = BTreeMap::from([(CAPS, 1)]);
+            g.open(SAFE, one.clone());
+            g.frame(SAFE, &BTreeMap::new());
+            g.frame(SAFE, &one);
+            g.hear(&Loot::Stock { reference: SAFE, last: true, items: vec![(CAPS, 1)] });
+            g.close(SAFE);
+            assert!(g.knows(SAFE));
+            let mut fixes = g.hear(&Loot::Result { reference: SAFE, moves: vec![(CAPS, -1, take)] });
+            assert!(g.knows(SAFE));
+            fixes.extend(g.hear(&Loot::Result { reference: SAFE, moves: vec![(CAPS, 1, put)] }));
+            assert_eq!(fixes, vec![Fix::Player { base: CAPS, delta: correction }]);
+            assert!(!g.knows(SAFE));
+        }
+    }
+
+    #[test]
+    fn answering_a_zero_balance_leaves_the_other_move_visible() {
+        let mut g = Guest::default();
+        let one = BTreeMap::from([(CAPS, 1)]);
+        g.open(SAFE, one.clone());
+        g.hear(&Loot::Stock { reference: SAFE, last: true, items: vec![(CAPS, 1)] });
+        g.frame(SAFE, &BTreeMap::new());
+        g.frame(SAFE, &one);
+        assert!(g.hear(&Loot::Result { reference: SAFE, moves: vec![(CAPS, -1, -1)] }).is_empty());
+        assert_eq!(g.hear(&Loot::Result { reference: SAFE, moves: vec![(CAPS, 1, 0)] }), vec![
+            Fix::Player { base: CAPS, delta: 1 },
+            Fix::Container { reference: SAFE, base: CAPS, to: 0 },
+        ]);
+    }
+
+    #[test]
+    fn a_late_refund_survives_reopening_and_closing_again() {
+        let mut g = Guest::default();
+        let one = BTreeMap::from([(CAPS, 1)]);
+        g.open(SAFE, one.clone());
+        g.hear(&Loot::Stock { reference: SAFE, last: true, items: vec![(CAPS, 1)] });
+        g.frame(SAFE, &BTreeMap::new());
+        g.frame(SAFE, &one);
+        g.close(SAFE);
+        g.open(SAFE, one);
+        assert!(g.hear(&Loot::Result { reference: SAFE, moves: vec![(CAPS, -1, -1)] }).is_empty());
+        g.close(SAFE);
+        let refund = Loot::Result { reference: SAFE, moves: vec![(CAPS, 1, 0)] };
+        assert_eq!(g.hear(&refund), vec![Fix::Player { base: CAPS, delta: 1 }]);
+        assert!(g.hear(&refund).is_empty());
+        assert!(g.hear(&Loot::Stock { reference: SAFE, last: true, items: vec![] }).is_empty());
+        assert!(!g.knows(SAFE));
+    }
+
+    #[test]
+    fn old_answers_do_not_settle_a_new_visit() {
+        let mut g = Guest::default();
+        let one = BTreeMap::from([(CAPS, 1)]);
+        g.open(SAFE, one.clone());
+        g.frame(SAFE, &BTreeMap::new());
+        g.close(SAFE);
+        g.open(SAFE, one.clone());
+        g.frame(SAFE, &BTreeMap::new());
+        g.close(SAFE);
+        g.open(SAFE, one);
+        g.frame(SAFE, &BTreeMap::new());
+        assert!(g.hear(&Loot::Refused { reference: SAFE }).is_empty());
+        let refused = Loot::Result { reference: SAFE, moves: vec![(CAPS, -1, 0)] };
+        assert_eq!(g.hear(&refused), vec![Fix::Player { base: CAPS, delta: -1 }]);
+        for last in [false, true] {
+            assert!(g.hear(&Loot::Stock { reference: SAFE, last, items: vec![(CAPS, 5)] }).is_empty());
+        }
+        assert!(g.hear(&Loot::Result { reference: SAFE, moves: vec![(CAPS, -1, -1)] }).is_empty());
+        assert_eq!(g.hear(&Loot::Stock { reference: SAFE, last: true, items: vec![(CAPS, 3)] }),
+            vec![Fix::Container { reference: SAFE, base: CAPS, to: 2 }]);
+        assert_eq!(g.hear(&refused), vec![
+            Fix::Player { base: CAPS, delta: -1 },
+            Fix::Container { reference: SAFE, base: CAPS, to: 3 },
+        ]);
+        g.close(SAFE);
+        assert!(!g.knows(SAFE));
     }
 
     #[test]

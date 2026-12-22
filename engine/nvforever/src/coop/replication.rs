@@ -1567,7 +1567,7 @@ fn guest_side(commands: &mut Commands, coop: &mut Coop, sim: &mut nvf_play::sim:
                         // lacks: not a put into a body the player has open (`loot::flush`).
                         let dressing = matches!(c.value, Value::Look { .. }) && r.loot.watching(c.reference);
                         if dressing {
-                            super::loot::flush(link, &mut r.loot, sim, c.reference);
+                            super::loot::flush(link, &mut r.loot, sim, c.reference, &r.loot_in);
                         }
                         let applied = apply_heard(sim, r, &c, residents.as_deref_mut(), commands);
                         if dressing {
