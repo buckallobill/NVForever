@@ -594,7 +594,7 @@ pub struct ChatLine {
     /// name under that id is another player, and the draft is dropped.
     whisper_name: Option<String>,
     /// Lines sent since [`net`] last ran, each with its whisper's target.
-    sent: Vec<(String, Option<u8>)>,
+    sent: Vec<(String, Option<u8>, Option<String>)>,
 }
 
 impl ChatLine {
@@ -729,7 +729,8 @@ fn type_line(
                 let text = std::mem::take(&mut line.text);
                 if !text.trim().is_empty() {
                     let to = line.to;
-                    line.sent.push((text, to));
+                    let label = line.whisper_name.take();
+                    line.sent.push((text, to, label));
                 }
                 line.close();
                 break;
@@ -764,10 +765,10 @@ fn chat_aid(time: crate::pause::AidTime, mut steps: Local<Option<Vec<(f32, Strin
         let (_, step) = steps.remove(0);
         info!("test aid NVF_PLAY_TEST_CHAT: {step}");
         match step.split_once('=') {
-            Some(("say", text)) => line.sent.push((text.to_string(), None)),
+            Some(("say", text)) => line.sent.push((text.to_string(), None, None)),
             // `whisper=<player id>=<text>`: a whisper to that player.
             Some(("whisper", rest)) => match rest.split_once('=').and_then(|(to, text)| Some((to.trim().parse::<u8>().ok()?, text))) {
-                Some((to, text)) => line.sent.push((text.to_string(), Some(to))),
+                Some((to, text)) => line.sent.push((text.to_string(), Some(to), None)),
                 None => warn!("test aid NVF_PLAY_TEST_CHAT: {step:?}: expected whisper=<player id>=<text>"),
             },
             Some(("type", text)) => {
@@ -855,6 +856,8 @@ fn log_seen(m: &Message, tables: &crate::coop_tables::Tables, failed: &mut bool)
     }
 }
 
+type ChatLocation<'w> = (Option<Res<'w, crate::Location>>, Option<Res<'w, crate::player::Player>>, Option<Res<'w, State<crate::PlayState>>>);
+
 /// Each frame in a session: this player's lines out, the others' messages in; on the host,
 /// every message checked, cut and sent on to whoever negotiated chat (module notes).
 #[allow(clippy::too_many_arguments)]
@@ -865,7 +868,7 @@ fn net(
     mut line: ResMut<ChatLine>,
     lobby: Option<Res<crate::lobby_settings::LobbySettings>>,
     real: Res<Time<Real>>,
-    (loc, player, state): (Option<Res<crate::Location>>, Option<Res<crate::player::Player>>, Option<Res<State<crate::PlayState>>>),
+    (loc, player, state): ChatLocation,
     mut log_failed: Local<bool>,
     mut was_active: Local<bool>,
 ) {
@@ -915,7 +918,12 @@ fn net(
     };
     let mut deliveries = Vec::new();
     if !line.sent.is_empty() {
-        for (text, to) in std::mem::take(&mut line.sent) {
+        for (text, to, label) in std::mem::take(&mut line.sent) {
+            if let Some((id, expected)) = to.zip(label) {
+                if !tables.names.contains_key(&id) || tables.name(id) != expected {
+                    continue;
+                }
+            }
             let kind = if to.is_some() { Kind::Whisper } else { Kind::Public };
             let parts = chat.say(&text, kind, to, limit);
             info!("co-op chat: sent a message ({} characters)", text.chars().count().min(limit));
@@ -1335,7 +1343,7 @@ mod tests {
         let mut app = net_app(true, 0);
         // Guest 2 unpatched (excluded from chat_peers): only guest 1 receives deliveries.
         app.world_mut().resource_mut::<Tables>().chat_peers = vec![0, 1];
-        app.world_mut().resource_mut::<ChatLine>().sent.push(("hi all".into(), None));
+        app.world_mut().resource_mut::<ChatLine>().sent.push(("hi all".into(), None, None));
         app.update();
         let out = std::mem::take(&mut app.world_mut().resource_mut::<Tables>().actions_out);
         assert_eq!(out.iter().map(|(t, _, _)| *t).collect::<Vec<_>>(), [1]);
@@ -1346,7 +1354,7 @@ mod tests {
     #[test]
     fn a_guest_sends_its_line_to_the_host_and_takes_what_the_host_sends_back() {
         let mut app = net_app(false, 1);
-        app.world_mut().resource_mut::<ChatLine>().sent.push(("  hey  ".into(), None));
+        app.world_mut().resource_mut::<ChatLine>().sent.push(("  hey  ".into(), None, None));
         app.update();
         let out = std::mem::take(&mut app.world_mut().resource_mut::<Tables>().actions_out);
         assert_eq!(out.len(), 1);
@@ -1363,7 +1371,7 @@ mod tests {
     fn unnegotiated_session_drops_outbound_and_inbound_chat() {
         let mut app = net_app(false, 1);
         app.world_mut().resource_mut::<Tables>().chat = false;
-        app.world_mut().resource_mut::<ChatLine>().sent.push(("blocked".into(), None));
+        app.world_mut().resource_mut::<ChatLine>().sent.push(("blocked".into(), None, None));
         let unsolicited = from(0, &split("unsolicited", Kind::Public, NO_ONE, NO_ONE, 1).remove(0));
         app.world_mut().resource_mut::<Tables>().actions_in.push((0, 1, game::CHAT, unsolicited));
         app.update();
@@ -1459,7 +1467,7 @@ mod tests {
             let mut line = app.world_mut().resource_mut::<ChatLine>();
             line.open = true;
             line.text = "draft".into();
-            line.sent.push(("queued".into(), None));
+            line.sent.push(("queued".into(), None, None));
         }
         // Lose chat negotiation while still in session (`on = true`, `chat = false`).
         app.world_mut().resource_mut::<Tables>().chat = false;
@@ -1544,7 +1552,7 @@ mod tests {
         app.update();
         let line = app.world().resource::<ChatLine>();
         assert!(!line.open);
-        assert_eq!(line.sent, [("hi".to_string(), None)]);
+        assert_eq!(line.sent, [("hi".to_string(), None, None)]);
     }
 
     /// The typing system itself, with the Social tab up: the Chat key opens the line in the
@@ -1640,7 +1648,7 @@ mod tests {
     #[test]
     fn the_hosts_whisper_goes_to_the_target_and_its_own_history() {
         let mut app = net_app(true, 0);
-        app.world_mut().resource_mut::<ChatLine>().sent.push(("psst".into(), Some(2)));
+        app.world_mut().resource_mut::<ChatLine>().sent.push(("psst".into(), Some(2), None));
         app.update();
         let out = &app.world().resource::<Tables>().actions_out;
         assert_eq!(out.len(), 1);
@@ -1675,7 +1683,7 @@ mod tests {
     #[test]
     fn a_whisper_on_the_line_goes_to_its_target() {
         let mut app = net_app(false, 1);
-        app.world_mut().resource_mut::<ChatLine>().sent.push(("psst".into(), Some(2)));
+        app.world_mut().resource_mut::<ChatLine>().sent.push(("psst".into(), Some(2), None));
         app.update();
         let out = std::mem::take(&mut app.world_mut().resource_mut::<Tables>().actions_out);
         assert_eq!(out[0].0, 2, "its table the target");
