@@ -14,7 +14,7 @@ use fnv_esm::{LoadOrder, Plugin, Schema};
 use fnv_game::game::{Game, GameConfig};
 use fnv_game::package::flags;
 use fnv_game::GameData;
-use fnv_nav::record::{NavMeshRecord, Triangle};
+use fnv_nav::record::{DoorLink, NavMeshRecord, Triangle};
 use fnv_nav::{NavGraph, Space};
 use fnv_script::FunctionTable;
 use fnv_sim::{FormId, FormStore, RefTable, SimConfig, World};
@@ -835,8 +835,55 @@ fn a_blocked_greeter_without_a_way_never_gives_its_package_up() {
     s.game.detection.record(FormId(R_GREET), FormId(PLAYER), blocked, 0.0);
     s.nav = NavGraph::default();
     s.run(240.0);
+    assert!(s.events().iter().any(|e| matches!(e, AiEvent::FollowNoWay { .. })), "it looked for a way: {:?}", s.events());
     assert!(!s.events().iter().any(|e| matches!(e, AiEvent::Unreachable { .. })), "{:?}", s.events());
     assert_eq!(s.talks(), 0);
+    let clear = Detection { clear: true, ..Detection::default() };
+    s.game.detection.record(FormId(R_GREET), FormId(PLAYER), clear, s.game.time);
+    s.run(1.0);
+    assert_eq!(s.talks(), 1, "{:?}", s.events());
+}
+
+/// Two floors in the room, 100 units apart, the greeter's and the player's, with only a
+/// load door from the first to the second.
+fn two_floors() -> NavGraph {
+    const DOOR: u32 = 0x8A0;
+    const DOOR_ACROSS: u32 = 0x8A1;
+    let floor = |form_id: u32, x0: f32, x1: f32, door: u32| NavMeshRecord {
+        form_id,
+        vertices: vec![[x0, 0.0, 0.0], [x1, 0.0, 0.0], [x1, 1200.0, 0.0], [x0, 1200.0, 0.0]],
+        triangles: vec![Triangle { v: [0, 1, 2], edges: [-1, -1, 1], flags: 0, cover: 0 }, Triangle { v: [0, 2, 3], edges: [0, -1, -1], flags: 0, cover: 0 }],
+        door_links: vec![DoorLink { door, triangle: 0 }],
+        ..Default::default()
+    };
+    let (near, far) = (floor(1, 0.0, 640.0, DOOR), floor(2, 740.0, 1200.0, DOOR_ACROSS));
+    let input = [(&near, Some(CELL), Some(ROOM)), (&far, Some(CELL), Some(ROOM))];
+    let mut g = NavGraph::assemble(&input);
+    g.join_doors(&input, |door| (door == DOOR).then_some((DOOR_ACROSS, [1000.0, 200.0, 0.0], 0.0, ROOM)));
+    g
+}
+
+/// A creature that cannot open doors, the only way to the player through one: the held
+/// greeter keeps its package as well and greets once the line clears.
+#[test]
+fn a_blocked_greeter_that_cannot_open_doors_keeps_its_package() {
+    use fnv_game::detection::Detection;
+    let mut f = fixture();
+    let def = f.data.actors.get_mut(&FormId(N_GREET)).unwrap();
+    (def.sig, def.cant_open_doors) = (*b"CREA", true);
+    let mut s = sim(&f, R_GREET, [750.0, 1050.0, 0.0]);
+    assert!(s.game.cant_open_doors(FormId(R_GREET)));
+    s.nav = two_floors();
+    let at = |pos: [f32; 3]| fnv_nav::Place { space: ROOM, pos };
+    let through = fnv_nav::PathParams::default();
+    assert!(s.nav.can_reach(at(GREETER), at([750.0, 1050.0, 0.0]), &through), "a way for one that opens doors");
+    s.game.detection.measures_player = true;
+    let blocked = Detection { clear: false, ..Detection::default() };
+    s.game.detection.record(FormId(R_GREET), FormId(PLAYER), blocked, 0.0);
+    s.run(10.0);
+    assert!(s.events().iter().any(|e| matches!(e, AiEvent::FollowNoWay { .. })), "it looked for a way: {:?}", s.events());
+    assert!(!s.events().iter().any(|e| matches!(e, AiEvent::DoorsClosedToIt { .. })), "{:?}", s.events());
+    assert_eq!(s.game.current_package(FormId(R_GREET)), Some(FormId(P_GREET)));
     let clear = Detection { clear: true, ..Detection::default() };
     s.game.detection.record(FormId(R_GREET), FormId(PLAYER), clear, s.game.time);
     s.run(1.0);

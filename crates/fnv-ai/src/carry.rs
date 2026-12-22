@@ -587,6 +587,18 @@ pub enum Talking {
     Done,
 }
 
+/// Why a Dialogue package's actor goes up to the one it is to talk to ([`Ai::approach`]).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GreetWalk {
+    /// It sets off.
+    First,
+    /// The target moved while it walked.
+    Replan,
+    /// It is near enough to talk already and only seeks a clear line
+    /// ([`Ai::close_in_unseen`]): without a way it keeps its package.
+    CloseIn,
+}
+
 /// Whether `actor` is saying the Say To line of its Dialogue package (`topic`): a SayTo
 /// line of that topic, outside a conversation (`Game::say_package_line`).
 fn says_package_line(game: &Game, actor: FormId, topic: Option<FormId>) -> bool {
@@ -2826,7 +2838,7 @@ impl Ai {
                     }
                 } else if triggered && !stays && !self.no_way_pending(game, actor, package, talk.target) {
                     // Not while it waits to try again after a way not found (#7047).
-                    self.approach(game, nav, actor, package, &talk, target, true);
+                    self.approach(game, nav, actor, package, &talk, target, GreetWalk::First);
                 }
             }
             Talking::Approaching { to, replan } => {
@@ -2843,7 +2855,7 @@ impl Ai {
                         self.close_in_unseen(game, nav, actor, package, &talk, target);
                     }
                 } else if moved && game.time >= replan {
-                    self.approach(game, nav, actor, package, &talk, target, false);
+                    self.approach(game, nav, actor, package, &talk, target, GreetWalk::Replan);
                 }
             }
             _ => {}
@@ -2881,12 +2893,12 @@ impl Ai {
             return;
         }
         match phase {
-            Talking::Waiting if talk.trigger.holds_actor(game, feet, talk.target, target) && !self.no_way_pending(game, actor, package, talk.target) => self.approach(game, nav, actor, package, &talk, target, true),
+            Talking::Waiting if talk.trigger.holds_actor(game, feet, talk.target, target) && !self.no_way_pending(game, actor, package, talk.target) => self.approach(game, nav, actor, package, &talk, target, GreetWalk::First),
             Talking::Approaching { to, .. } if left_the_trigger_space(&talk, feet, to, target) => self.talk_target_left(game, nav, actor, package, &talk, feet),
             Talking::Approaching { to, .. } if !travelling => {
                 let moved = to.space != target.space || goal::dist(to.pos, target.pos) > REPLAN_DISTANCE;
                 if moved {
-                    self.approach(game, nav, actor, package, &talk, target, false);
+                    self.approach(game, nav, actor, package, &talk, target, GreetWalk::Replan);
                 }
             }
             _ => {}
@@ -3075,7 +3087,7 @@ impl Ai {
             Err(e) => {
                 a.following = None;
                 let from = Place { space: a.walker.space, pos: a.walker.feet };
-                self.follow_no_way(game, nav, actor, package, f.target, from, target, e);
+                self.follow_no_way(game, nav, actor, package, f.target, from, target, e, false);
             }
         }
     }
@@ -3096,11 +3108,12 @@ impl Ai {
     /// as before ([`AiEvent::DoorsClosedToIt`]). A Dialogue package's walk up to an actor
     /// ([`Ai::approach`]) and a Find package's after one ([`Ai::no_way`]) go after a
     /// target that moves too, and take the same short waits [design: the rule of #7047
-    /// on the sibling walks; a target that does not move keeps the set-aside].
+    /// on the sibling walks; a target that does not move keeps the set-aside]. With `keeps`
+    /// ([`GreetWalk::CloseIn`]) the package is never set aside, only tried again.
     #[allow(clippy::too_many_arguments)]
-    fn follow_no_way(&mut self, game: &mut Game, nav: &NavGraph, actor: FormId, package: FormId, after: FormId, from: Place, to: Place, e: PathError) {
+    fn follow_no_way(&mut self, game: &mut Game, nav: &NavGraph, actor: FormId, package: FormId, after: FormId, from: Place, to: Place, e: PathError, keeps: bool) {
         let params = self.path_params(game, actor);
-        if matches!(e, PathError::Unreachable { .. }) && !params.opens_doors && nav.can_reach(from, to, &PathParams { opens_doors: true, ..params.clone() }) {
+        if !keeps && matches!(e, PathError::Unreachable { .. }) && !params.opens_doors && nav.can_reach(from, to, &PathParams { opens_doors: true, ..params.clone() }) {
             self.log(game, actor, AiEvent::DoorsClosedToIt { package });
             return self.set_aside(game, actor, package);
         }
@@ -3111,7 +3124,7 @@ impl Ai {
         let a = self.agents.get_mut(&actor).expect("listed");
         // The first failure of this run of them; a way found in between started it again.
         let same = a.follow_no_way.filter(|r| r.package == package && r.target == after);
-        let since = same.map_or(now, |r| r.since);
+        let since = same.filter(|_| !keeps).map_or(now, |r| r.since);
         if now - since >= FOLLOW_NO_WAY_GIVE_UP {
             a.follow_no_way = None;
             return self.unreachable_why(game, nav, actor, package, from, to, &params, &e);
@@ -3172,7 +3185,7 @@ impl Ai {
     /// actor: then it waits where it stands and tries again shortly, the package kept
     /// ([`Ai::follow_no_way`], #7047).
     #[allow(clippy::too_many_arguments)]
-    fn approach(&mut self, game: &mut Game, nav: &NavGraph, actor: FormId, package: FormId, talk: &Talk, target: Place, first: bool) {
+    fn approach(&mut self, game: &mut Game, nav: &NavGraph, actor: FormId, package: FormId, talk: &Talk, target: Place, walk: GreetWalk) {
         let running = game.package_def(&package).is_some_and(|d| d.has(flags::ALWAYS_RUN));
         let params = self.path_params(game, actor);
         let speed = self.pace(game, actor, running);
@@ -3199,7 +3212,7 @@ impl Ai {
                 // A way found again: any prior follow retry is cleared so the next failure
                 // starts fresh.
                 a.follow_no_way = None;
-                if first {
+                if walk != GreetWalk::Replan {
                     let away = (from.space == target.space).then(|| goal::dist(from.pos, target.pos));
                     self.log(game, actor, AiEvent::Approach { package, target: talk.target, away, length, doors, running });
                 }
@@ -3208,7 +3221,7 @@ impl Ai {
             // stands (as for a target gone, `Ai::talk_step`) and tries again shortly.
             Err(e) if moving => {
                 a.talk = Some(Talking::Waiting);
-                self.follow_no_way(game, nav, actor, package, talk.target, from, target, e);
+                self.follow_no_way(game, nav, actor, package, talk.target, from, target, e, walk == GreetWalk::CloseIn);
             }
             Err(e) => {
                 a.talk = None;
@@ -3245,12 +3258,9 @@ impl Ai {
         }
         self.closed_in.remove(&actor);
         // It waits within the activate distance and greets from there once the line is
-        // clear, so a way not found never sets the package aside ([`FOLLOW_NO_WAY_GIVE_UP`]).
-        if let Some(r) = self.agents.get_mut(&actor).expect("listed").follow_no_way.as_mut() {
-            r.since = game.time;
-        }
+        // clear, so a way not found never sets the package aside ([`GreetWalk::CloseIn`]).
         let close = Talk { distance: 0.0, ..talk.clone() };
-        self.approach(game, nav, actor, package, &close, target, true);
+        self.approach(game, nav, actor, package, &close, target, GreetWalk::CloseIn);
         // A failed search must still get its normal retry, even at the same spot.
         if matches!(self.agents[&actor].talk, Some(Talking::Approaching { .. })) {
             self.closed_in.insert(actor, (target, feet));
@@ -4139,7 +4149,7 @@ impl Ai {
     #[allow(clippy::too_many_arguments)]
     fn no_way(&mut self, game: &mut Game, nav: &NavGraph, actor: FormId, package: FormId, from: Place, to: Place, patrol_point: Option<FormId>, e: PathError, params: &PathParams) {
         if let Some(after) = self.find_chases(game, actor) {
-            return self.follow_no_way(game, nav, actor, package, after, from, to, e);
+            return self.follow_no_way(game, nav, actor, package, after, from, to, e, false);
         }
         if !matches!(e, PathError::Unreachable { .. }) {
             let (why, _) = why_unreachable(game, nav, from, to, params, &e);
