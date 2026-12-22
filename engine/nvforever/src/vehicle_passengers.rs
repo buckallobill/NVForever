@@ -468,23 +468,33 @@ pub struct VehiclePassengersState {
 }
 
 impl VehiclePassengersState {
-    pub fn set_coop_role(&mut self, connected: bool, is_host: bool, local_peer_id: u8) {
+    pub fn set_coop_role<const MODDED: bool>(&mut self, connected: bool, is_host: bool, local_peer_id: u8) {
         let was_guest = self.coop_connected && !self.coop_is_host;
         self.coop_connected = connected;
         self.coop_is_host = is_host;
         self.local_peer_id = local_peer_id;
-        if !connected {
+        if !connected || (MODDED && was_guest && is_host) {
             self.peer_refs.clear();
             self.pending_launches.clear();
             if was_guest {
                 self.seats.clear();
-                self.guest_local_seat = None;
+                if MODDED {
+                    self.replicas.clear();
+                } else {
+                    self.guest_local_seat = None;
+                }
             }
         }
     }
 
     pub fn set_peer_refs(&mut self, refs: HashMap<u8, u32>) {
         self.peer_refs = refs;
+    }
+
+    pub(crate) fn remote_driver(&self, vehicle_id: u32, peer: u8) -> bool {
+        self.coop_is_host
+            && peer != 0
+            && self.seats.get(&(vehicle_id, 0)) == Some(&VehicleOccupant::Player(peer))
     }
 
     /// Build the bounded `VehicleSeatSync` slice carried on `PlayerState` by the host.
@@ -1031,6 +1041,15 @@ pub fn drive_passengers(
 
     if let Some(bridge) = world_p.bridge2d.as_deref() {
         bridge.set_coop_guest_mode(is_guest);
+        if !is_guest && state.guest_local_seat.take().is_some() {
+            if let Some(ride) = world_p.ride.as_deref_mut() {
+                ride.set_local_pillion(None, None);
+            }
+            if let Some(seat) = world_p.player_seat.as_deref_mut() {
+                seat.hold = None;
+                seat.seated = false;
+            }
+        }
     }
     if let Some(ride) = world_p.ride.as_deref_mut() {
         ride.set_coop_guest(is_guest);
@@ -2723,9 +2742,25 @@ mod tests {
     }
 
     #[test]
+    fn only_the_confirmed_remote_driver_can_report_lamps() {
+        let mut host = VehiclePassengersState::default();
+        host.set_coop_role::<true>(true, true, 0);
+        host.seats.insert((7, 0), VehicleOccupant::Player(2));
+        host.seats.insert((7, 1), VehicleOccupant::Player(3));
+        assert!(host.remote_driver(7, 2));
+        assert!(!host.remote_driver(7, 3));
+        assert!(!host.remote_driver(8, 2));
+        assert!(!host.remote_driver(7, 0));
+        host.set_coop_role::<true>(true, false, 2);
+        assert!(!host.remote_driver(7, 2));
+        host.set_coop_role::<true>(true, true, 0);
+        assert!(host.seats.is_empty());
+    }
+
+    #[test]
     fn coop_seat_state_round_trips_from_host_to_late_joiner() {
         let mut host = VehiclePassengersState::default();
-        host.set_coop_role(true, true, 0);
+        host.set_coop_role::<true>(true, true, 0);
         let truck_id = vehicle_id_for("truck", 0);
         let moto_id = vehicle_id_for("moto", 0);
         host.seats.insert((truck_id, 0), VehicleOccupant::Player(0));
@@ -2743,7 +2778,7 @@ mod tests {
 
         // Late joiner starts empty and receives the exact host seat state on its first host packet.
         let mut late_joiner = VehiclePassengersState::default();
-        late_joiner.set_coop_role(true, false, 3);
+        late_joiner.set_coop_role::<true>(true, false, 3);
         late_joiner.guest_apply_host_seats(decoded.vehicle_seats());
         assert_eq!(late_joiner.seat_assignments(), host.seat_assignments());
     }

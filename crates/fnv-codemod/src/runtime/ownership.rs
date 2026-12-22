@@ -375,6 +375,10 @@ impl ScopeState {
         self.phase3e = Some(host);
     }
 
+    pub(super) fn phase3e(&self) -> Option<&dyn Phase3eHost> {
+        self.phase3e.as_deref()
+    }
+
     pub(super) fn set_phase3f(&mut self, host: Arc<dyn Phase3fHost>) {
         self.phase3f = Some(host);
     }

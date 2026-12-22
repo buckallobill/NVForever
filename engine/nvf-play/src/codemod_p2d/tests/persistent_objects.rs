@@ -64,6 +64,13 @@ fn reverse_claim_preserves_identity_parked_inventory_damage_and_legacy_matching(
         assert!(st.pending_cleanup_trunks.is_empty());
     }
     assert_eq!(b.parked_objects(&own)[0].persist_id, "first");
+    b.set_object_headlight_mode(a, 2);
+    b.set_object_headlight_mode(a, 3);
+    b.set_coop_guest_mode(true);
+    b.set_object_headlight_mode(a, 0);
+    assert_eq!(b.object_headlight_mode(a), None);
+    b.set_coop_guest_mode(false);
+    assert_eq!(b.object_headlight_mode(a), Some(2));
     let bytes = serde_json::to_vec(&b.build_save_section(&sim).unwrap()).unwrap();
     b.restore_from_save(Some(serde_json::from_slice(&bytes).unwrap()));
     assert_eq!(b.parked_objects(&own).len(), 2);
@@ -73,6 +80,9 @@ fn reverse_claim_preserves_identity_parked_inventory_damage_and_legacy_matching(
     let second = persistent(&b, &own, 5, "second");
     assert_eq!(b.build_save_section(&sim).unwrap().vehicles.len(), 3);
     let first = persistent(&b, &own, 6, "first");
+    assert_eq!(b.object_headlight_mode(first), Some(2));
+    assert_eq!(b.object_headlight_mode(second), Some(0));
+    assert_eq!(b.object_headlight_mode(anon), None);
     assert_eq!(b.object_data(&own, "first").as_deref(), Some("saved"));
     assert_eq!(b.object_data(&own, "second").as_deref(), Some("initial-2"));
     assert_eq!(b.parked_objects(&own).len(), 1);
@@ -97,6 +107,31 @@ fn reverse_claim_preserves_identity_parked_inventory_damage_and_legacy_matching(
     assert_eq!(v.engine_stage, 1);
     assert_eq!(v.restored_trunk_items[0].count, 7);
     assert_eq!(v.damage.dents.len(), 1);
+}
+
+#[test]
+fn resaving_unclaimed_anonymous_vehicles_preserves_both_trunks() {
+    let play = crate::script_draw::tests::play_over(&[]);
+    let sim = crate::sim::SimState::new(play.lo, play.schema, play.index);
+    let bridge = Phase2dBridge::new();
+    let own = owner("legacy-trunks");
+    define(&bridge, &own, true);
+    for item in [123, 456] {
+        let token = spawn(&bridge, &own, u64::from(item));
+        bridge.lock().vehicles.get_mut(&token).unwrap().restored_trunk_items =
+            vec![SavedVehicleTrunkItem { item, count: 1 }];
+    }
+    bridge.restore_from_save(bridge.build_save_section(&sim));
+    // Without a registered definition, retain the legacy tombstone behavior.
+    assert_eq!(bridge.build_save_section(&sim).unwrap().vehicles.len(), 1);
+    define(&bridge, &own, true);
+    let saved_again = bridge.build_save_section(&sim).unwrap();
+    let items: Vec<_> = saved_again.vehicles.iter().map(|v| v.trunk_items[0].item).collect();
+    assert_eq!(items, vec![123, 456]);
+    spawn(&bridge, &own, 789);
+    let partial = bridge.build_save_section(&sim).unwrap();
+    assert_eq!(partial.vehicles.len(), 2);
+    assert_eq!(partial.vehicles[1].trunk_items[0].item, 456);
 }
 
 #[test]

@@ -3581,7 +3581,7 @@ fn install_vehicles(lua: &Lua) -> Result<()> {
             }
         })?,
     )?;
-    let include_wheels = crate::api_version_tuple() >= (0, 4, 0);
+    let extended_ride_state = crate::api_version_tuple() >= (0, 4, 0);
     lib.set(
         "get_ride_state",
         lua.create_function(move |lua, ()| match vehicles::get_ride_state() {
@@ -3593,7 +3593,7 @@ fn install_vehicles(lua: &Lua) -> Result<()> {
                 out.set("brake", ride.brake)?;
                 out.set("airborne", ride.airborne)?;
                 out.set("asset", ride.asset)?;
-                if include_wheels {
+                if extended_ride_state {
                     let wheels = lua.create_table()?;
                     let contacts = match nvforever_codemod::v04::ride_crash::get_ride_wheels() {
                         Ok(contacts) => contacts,
@@ -3611,6 +3611,27 @@ fn install_vehicles(lua: &Lua) -> Result<()> {
                 }
                 if let Ok(Some(key)) = vehicles::get_ride_power_key() {
                     out.set("power_key", key)?;
+                }
+                if extended_ride_state {
+                    use nvforever_codemod::v04::ride_crash;
+                    if let Ok(Some(m)) = ride_crash::get_ride_motion() {
+                        out.set("signed_speed", m.signed_speed)?;
+                        out.set("vertical_speed", m.vertical_speed)?;
+                        out.set("bank", m.bank)?;
+                        out.set("pitch", m.pitch)?;
+                        out.set("compression_front", m.compression_front)?;
+                        out.set("compression_rear", m.compression_rear)?;
+                        out.set("seat", vec3_table(lua, m.seat)?)?;
+                        out.set("eye", vec3_table(lua, m.eye)?)?;
+                        out.set("first_person", m.first_person)?;
+                        if let Some(pos) = m.view_position {
+                            out.set("view_position", vec3_table(lua, pos)?)?;
+                        }
+                        out.set("seat_rotation", quat_to_table(lua, m.seat_rotation)?)?;
+                        if let Some(rot) = m.view_rotation {
+                            out.set("view_rotation", quat_to_table(lua, rot)?)?;
+                        }
+                    }
                 }
                 Ok(MultiValue::from_iter([Value::Table(out)]))
             }
@@ -3636,6 +3657,14 @@ fn install_vehicles(lua: &Lua) -> Result<()> {
                 chase_pullback: t.get("chase_pullback")?,
             };
             match ride_crash::set_ride_feel(handle(&v)?, feel) {
+                Ok(()) => multi_ok_unit(),
+                Err(e) => multi_err(lua, e),
+            }
+        })?)?;
+        lib.set("add_ride_view", lua.create_function(|lua, (offset, angles): (Value, Value)| {
+            let offset = parse_vec3_value(&offset, "offset")?;
+            let angles = parse_vec3_value(&angles, "angles")?;
+            match ride_crash::add_ride_view(offset, angles) {
                 Ok(()) => multi_ok_unit(),
                 Err(e) => multi_err(lua, e),
             }

@@ -364,6 +364,7 @@ impl Default for RideFeel {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Phase2dCommand {
     SetRideFeel { token: HandleToken, feel: RideFeel },
+    AddRideView(RideViewDelta),
     SetCrashTolerance { token: HandleToken, tolerance: CrashTolerance },
     SetOwner { token: HandleToken, kind: String, id: u32, reference: Option<u32> },
     SetRidePowerLimit { asset: String, limit: f32 },
@@ -525,10 +526,33 @@ pub struct RideWheel {
     pub surface: &'static str,
 }
 
+/// Native local ride, sampled at the end of the last update.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RideMotion {
+    pub generation: u32,
+    pub signed_speed: f32,
+    pub vertical_speed: f32,
+    pub bank: f32,
+    pub pitch: f32,
+    pub compression: [f32; 2],
+    pub seat: [f32; 3],
+    pub seat_rotation: [f32; 4],
+    pub eye: [f32; 3],
+    pub view: Option<(bool, [f32; 3], [f32; 4])>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RideViewDelta {
+    pub generation: u32,
+    pub offset: [f32; 3],
+    pub angles: [f32; 3],
+}
+
 /// Present only while the local player is riding a mod bike.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RideStateSnapshot {
     pub wheels: [RideWheel; 2],
+    pub motion: RideMotion,
     pub power_key: String,
     pub speed_kmh: f32,
     pub throttle: f32,

@@ -86,7 +86,7 @@ pub use render_fx::{
     PostShaderSpec, RenderCameraSpec, RenderFxHandleKind,
 };
 pub use anim_ik::{
-    ActiveRagdollSpec, AnimIkHandleKind, IkLimb, IkSolver, IkSubject, IkTargetSpec,
+    ActiveRagdollSpec, AnimIkHandleKind, BonePose, IkLimb, IkSolver, IkSubject, IkTargetSpec,
     OwnedHandle as AnimIkOwnedHandle, RagdollBoneGroup, SkinnedRigSpec,
 };
 pub use ui_menus::{

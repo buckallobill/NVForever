@@ -71,6 +71,18 @@ impl Phase2dHost for RecordingPhase2dHost {
                 },
                 Default::default(),
             ],
+            motion: crate::phase2d::RideMotion {
+                generation: 7,
+                signed_speed: -700.0,
+                vertical_speed: -35.0,
+                bank: 0.125,
+                pitch: -0.25,
+                compression: [2.0, 4.0],
+                seat: [10.0, 20.0, 30.0],
+                seat_rotation: [0.0, 0.0, 0.0, 1.0],
+                eye: [10.0, 20.0, 50.0],
+                view: Some((true, [11.0, 22.0, 51.0], [0.0, 0.0, 0.0, 1.0])),
+            },
             power_key: "object:sample/one".into(),
             speed_kmh: 36.0,
             throttle: 0.75,
@@ -166,6 +178,7 @@ fn normalize_commands(actions: &[Phase2dAction]) -> Vec<String> {
                 Phase2dCommand::ForceMeshExit { actor, generation, .. } => format!("mesh-exit:{actor}:{generation}"),
                 Phase2dCommand::SetPassengerPose { seat, .. } => format!("passenger:{seat}"),
                 Phase2dCommand::SetPivot { node, .. } => format!("pivot:{node}"),
+                Phase2dCommand::AddRideView(_) => "ride-view".into(),
                 Phase2dCommand::SetCrashTolerance { token, .. } => format!("crash:{}", token.get()),
                 Phase2dCommand::SetRideFeel { token, .. } => format!("feel:{}", token.get()),
                 Phase2dCommand::SetRidePowerLimit { asset, limit } => format!("ride-power:{asset}:{limit}"),
@@ -283,7 +296,7 @@ fn run_guest(guest: Guest) -> Vec<String> {
 }
 
 #[test]
-fn luau_v04_vehicle_motion_and_owned_mesh_crash_tolerance() {
+fn luau_v04_vehicle_motion_ride_view_and_owned_mesh_crash_tolerance() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     fs::write(root.join("codemod.toml"), r#"id = "ride-limits"
@@ -295,15 +308,27 @@ scripts = ["main.luau"]
 authors = ["Test"]
 license = "MIT"
 description = "Crash tolerance binding"
-permissions = ["vfx.draw", "vehicles.control"]
-script-permissions = ["vfx.draw", "vehicles.control"]
+permissions = ["vfx.draw", "vehicles.control", "input.bind"]
+script-permissions = ["vfx.draw", "vehicles.control", "input.bind"]
 function-prefix = "RideLimits_"
 "#).unwrap();
     fs::write(root.join("main.luau"), r#"
 function on_init()
-    local wheels = assert(vehicles.get_ride_state()).wheels
+    local state = assert(vehicles.get_ride_state())
+    local wheels = state.wheels
     assert(#wheels == 2 and wheels[1].grounded and not wheels[2].grounded)
     assert(wheels[1].surface == "sand" and wheels[1].slip == 0.5 and wheels[1].point.z == 3)
+    assert(state.speed_kmh == 36 and state.signed_speed == -700 and state.vertical_speed == -35)
+    assert(state.bank == 0.125 and state.pitch == -0.25)
+    assert(state.compression_front == 2 and state.compression_rear == 4)
+    assert(state.seat.z == 30 and state.seat_rotation.w == 1 and state.eye.z == 50)
+    assert(state.first_person == true and state.view_position.z == 51 and state.view_rotation.w == 1)
+    assert(ride.get_ride_state().signed_speed == state.signed_speed)
+    local offset = {x=1,y=2,z=3}
+    local angles = {x=0.125,y=-0.125,z=0}
+    assert(vehicles.add_ride_view(offset, angles))
+    assert(vehicles.add_ride_view({x=13,y=0,z=0}, angles) == nil)
+    assert(vehicles.add_ride_view(offset, {x=0,y=0.5,z=0}) == nil)
     local puff = {pos=wheels[1].point, vel={x=0,y=0,z=15}, color={r=1,g=0.7,b=0.4},
                   strength=0.5, size=30, lifetime=1}
     assert(vfx.emit_dust(puff))
@@ -378,6 +403,15 @@ end
         _ => None,
     }).collect();
     assert_eq!(poses, [(2, [0.0, 20.0, 150.0])]);
+    let view_deltas: Vec<_> = rec.snapshot().into_iter().filter_map(|action| match action {
+        Phase2dAction::Command { command: Phase2dCommand::AddRideView(delta), .. } => Some(delta),
+        _ => None,
+    }).collect();
+    assert_eq!(view_deltas, [crate::phase2d::RideViewDelta {
+        generation: 7,
+        offset: [1.0, 2.0, 3.0],
+        angles: [0.125, -0.125, 0.0],
+    }]);
     let limits: Vec<_> = rec.snapshot().into_iter().filter_map(|action| match action {
         Phase2dAction::Command { command: Phase2dCommand::SetCrashTolerance { tolerance, .. }, .. } => Some(tolerance),
         _ => None,

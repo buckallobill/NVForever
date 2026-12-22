@@ -98,7 +98,7 @@ pub use bindings::nvforever::api0_4_0::{
 pub use camera_cinematic::{ActorCue, CameraKeyframe, CutsceneSpec, CutsceneState, SubtitleCue};
 pub use combat_vats::{VatsPartSpec, VatsTarget};
 pub use dust::DustSpec;
-pub use ride_crash::{RideFeel, WheelContact};
+pub use ride_crash::{RideFeel, RideMotion, WheelContact};
 pub use events_v04::{
     CutsceneFinishedEvent, EventV04, EventV04Kind, PropFractureEvent, RadioQuestNewsEvent,
     RadioTrackEvent, VatsPartHitEvent,

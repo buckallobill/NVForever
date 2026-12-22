@@ -720,13 +720,37 @@ declare world: {
 export type MeshMount = { actor: FormId, handle: OwnedHandle, persist_key: string?, generation: number }
 export type MountEvent = MeshMount & { mounted: boolean, forced: boolean }
 
+export type RideState = {
+    mounted: boolean,
+    speed_kmh: number,
+    throttle: number,
+    brake: number,
+    airborne: boolean,
+    asset: string,
+    power_key: string?,
+    -- API 0.4 telemetry. Positions and compression use game units, angles use radians.
+    wheels: {{ grounded: boolean, point: Vec3, slip: number, surface: string }}?,
+    signed_speed: number?,
+    vertical_speed: number?,
+    bank: number?,
+    pitch: number?,
+    compression_front: number?,
+    compression_rear: number?,
+    seat: Vec3?,
+    seat_rotation: Quat?,
+    eye: Vec3?,
+    first_person: boolean?,
+    view_position: Vec3?,
+    view_rotation: Quat?,
+}
+
 declare ride: {
     get_actor_ride: (actor: FormId) -> (MeshMount?, HostError?),
     take_mount_events: () -> ({ MountEvent }?, HostError?),
     -- Wait for forced=true, mounted=false on this actor and generation before launching.
     force_dismount: (handle: OwnedHandle, actor: FormId, generation: number) -> (boolean?, HostError?),
     set_power_limit: (limit: number, power_key: string?) -> (boolean?, HostError?),
-    get_ride_state: () -> ({ mounted: boolean, speed_kmh: number, throttle: number, brake: number, airborne: boolean, asset: string, power_key: string, wheels: {{ grounded: boolean, point: Vec3, slip: number, surface: string }}? }?, HostError?),
+    get_ride_state: () -> (RideState?, HostError?),
 }
 
 type CrashTolerance = {
@@ -766,6 +790,8 @@ declare vehicles: {
     set_pivot_target: ((handle: OwnedHandle, node: string, spec: { pitch: boolean, lower: number, upper: number, rate: number, target: number }) -> (number?, HostError?))?,
     set_crash_tolerance: ((handle: OwnedHandle, tolerance: CrashTolerance) -> (boolean?, HostError?))?,
     set_ride_feel: ((handle: OwnedHandle, feel: RideFeel) -> (boolean?, HostError?))?,
+    -- Renew each frame. Offset is right/forward/up, angles are pitch/yaw/roll.
+    add_ride_view: ((offset: Vec3, angles: Vec3) -> (boolean?, HostError?))?,
     set_power_limit: (handle: OwnedHandle, limit: number) -> (boolean?, HostError?),
     get_power_limit: (handle: OwnedHandle) -> (number?, HostError?),
     attach_prop: (parent: OwnedHandle | AnimIkOwnedHandle, spec: { asset: string, part: string?, bone: string?, local_transform: VehiclePropTransform, visible: boolean?, tint: Rgb? }) -> (OwnedHandle?, HostError?),
@@ -796,7 +822,7 @@ declare vehicles: {
     open_vehicle_trunk: (handle: OwnedHandle) -> (boolean?, HostError?),
     repair_vehicle: (handle: OwnedHandle) -> (boolean?, HostError?),
     set_dent_limits: (handle: OwnedHandle, limits: { max_depth: number?, max_radius: number?, depth_per_kmh: number? }) -> (boolean?, HostError?),
-    get_ride_state: () -> ({ mounted: boolean, speed_kmh: number, throttle: number, brake: number, airborne: boolean, asset: string, power_key: string, wheels: {{ grounded: boolean, point: Vec3, slip: number, surface: string }}? }?, HostError?),
+    get_ride_state: () -> (RideState?, HostError?),
     get_vehicle_state: (handle: OwnedHandle) -> ({ pos: Vec3, rot: { x: number, y: number, z: number, w: number }, linear_vel: Vec3, angular_vel: Vec3, speed_kmh: number, rpm: number, altitude: number, submerged: number, surface: "road" | "dirt" | "rock" | "sand", wheels: { { surface: "road" | "dirt" | "rock" | "sand", grounded: boolean, slip: number, travel: number, contact_pos: Vec3, spin_rad: number } }, damage: { dents: number, severity: number } }?, HostError?),
     ai_drive_to: (handle: OwnedHandle, spec: {
         waypoints: { Vec3 },
@@ -1212,6 +1238,8 @@ declare anim_ik: {
     set_rig_joint_override: (handle: AnimIkOwnedHandle, joint_name: string, rot_euler_deg: Vec3, pos_offset: Vec3, weight: number) -> (boolean?, HostError?),
     clear_rig_joint_override: (handle: AnimIkOwnedHandle, joint_name: string) -> (boolean?, HostError?),
     destroy_skinned_rig: (handle: AnimIkOwnedHandle) -> (boolean?, HostError?),
+    -- Last propagated actor bone in game space. Poll to renew the sample.
+    actor_bone: (actor: FormId, name: string) -> ({ pos: Vec3, rot: Quat }?, HostError?),
     set_ik_target: (layer: string, spec: IkTargetSpec) -> (boolean?, HostError?),
     clear_ik_target: (layer: string) -> (boolean?, HostError?),
     clear_all_ik_targets: () -> (boolean?, HostError?),
