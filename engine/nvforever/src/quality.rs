@@ -402,7 +402,8 @@ thread_local! {
 
 /// The Graphics rows no tier sets, each with its reason [design: #6473]. The Quality row
 /// itself is not a row it sets.
-pub const LEFT_OUT: [(&str, &str); 8] = [
+pub const LEFT_OUT: [(&str, &str); 9] = [
+    ("volumetric-dust", "a code-mod vehicle effect: it costs nothing until a mod emits dust"),
     ("rt-bounce-look", "a look of the bounce light, not a cost"),
     ("tonemap-preset", "a look (tonemapping and grading), not a cost"),
     ("grade", "a look (the image space's grade, Off for comparisons), not a cost"),

@@ -552,7 +552,7 @@ const RELEASE_FIELDS: &[&str] = &[
     "after", "plugins", "tier", "tag", "download_url", "sha256", "size_bytes", "changelog",
 ];
 const REQUIREMENT_FIELDS: &[&str] = &["id", "version"];
-const LIMIT_FIELDS: &[&str] = &["memory-mb", "motion-workers"];
+const LIMIT_FIELDS: &[&str] = &["memory-mb", "motion-workers", "init-fuel", "call-fuel", "frame-fuel"];
 
 /// Shown for an entry this build can't read; it doesn't promise that updating helps.
 const UNREADABLE: &str = "This entry uses something this NVForever doesn't understand.";

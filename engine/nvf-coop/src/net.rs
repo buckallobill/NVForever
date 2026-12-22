@@ -5461,7 +5461,7 @@ mod tests {
         unknown[count_at + 1] = POSE_BONE_NAMES.len() as u8;
         ignored(&unknown, "a bone that is not one");
         let mut invalid_rotation = good.clone();
-        for component in invalid_rotation[count_at + 2..count_at + 8].chunks_exact_mut(2) {
+        for component in invalid_rotation[count_at + 2..count_at + 8].as_chunks_mut::<2>().0 {
             component.copy_from_slice(&i16::MAX.to_le_bytes());
         }
         ignored(&invalid_rotation, "impossible packed rotation");

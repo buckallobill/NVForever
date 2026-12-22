@@ -3507,7 +3507,7 @@ impl Plugin for CodemodPhase2dPlugin {
             Update,
             (
                 attachments::follow.in_set(AttachmentFrame)
-                    .after(crate::PlaySet::Input).before(crate::PlaySet::Physics)
+                    .after(crate::PlaySet::Input).after(crate::player::MoveStep::Scripts).before(crate::PlaySet::Physics)
                     .run_if(|bridge: Option<Res<Phase2dBridge>>| {
                         bridge.as_deref().is_some_and(Phase2dBridge::attachments_active)
                     }),
