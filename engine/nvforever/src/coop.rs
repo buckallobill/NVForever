@@ -400,6 +400,8 @@ pub(crate) struct Coop {
     npcs: HashMap<u32, NpcTrack>,
     /// A host's: the attacks and reloads each of its NPCs began, counted.
     npc_attacks: HashMap<u32, acts::NpcActs>,
+    /// A guest's: which of the host's NPCs swim or are in the air ([`acts`]).
+    npc_moves: HashMap<u32, acts::CopyMoves>,
     /// A host's: what its NPCs were asked to play last frame, told this frame ([`acts`]).
     npc_begun: Vec<PlayAttack>,
     /// A host's: which clip in turn those began with ([`AttackTimes::begun`]), once known.
@@ -571,6 +573,7 @@ impl Coop {
             hello_drops: (0, 0.0),
             npcs: HashMap::new(),
             npc_attacks: HashMap::new(),
+            npc_moves: HashMap::new(),
             npc_begun: Vec::new(),
             npc_turns: Vec::new(),
             ai_was_off: None,
@@ -3005,6 +3008,12 @@ fn take_events(
                 let mut npcs_acts = Vec::new();
                 for a in &acts {
                     match (a.who, a.what) {
+                        (nvf_coop::acts::Who::Npc(r), nvf_coop::acts::What::Moves { swimming, in_air }) => {
+                            if traced(r) {
+                                info!("co-op trace: {r:08X} is told swimming {swimming}, in the air {in_air}");
+                            }
+                            coop.npc_moves.entry(r).or_default().told(now, swimming, in_air);
+                        }
                         // In their place among its poses ([`replication`]).
                         (nvf_coop::acts::Who::Npc(_), _) => npcs_acts.push(*a),
                         (nvf_coop::acts::Who::Player(id), nvf_coop::acts::What::Attack(k)) => {
@@ -3706,6 +3715,7 @@ fn share_npcs(
     // were drawn with ([`follow_looks`]).
     let rolls = actor_world.as_deref().and_then(|w| w.rolls.lock().ok().map(|r| r.clone())).unwrap_or_default();
     let mut npcs = Vec::new();
+    let mut npc_moves = HashMap::new();
     let mut wear: Vec<(u32, Vec<u32>)> = Vec::new();
     // Knocked down and lying here: the guests' copies lie too.
     let knocked = |r: u32| script.as_deref().and_then(|s| s.rt.as_ref()).is_some_and(|rt| rt.game.knockout(FormId(r)).is_some_and(|k| k.lying()));
@@ -3728,6 +3738,16 @@ fn share_npcs(
         // pilot 2026-12-01].
         flags |= if hold.is_some_and(|h| h.drawn) || stance.is_some_and(|s| s.drawn) { npc_flag::DRAWN } else { 0 };
         flags |= if lo.is_some_and(|l| l.sneaking) { npc_flag::SNEAKING } else { 0 };
+        // Swimming or in the air, as its clips here have it (`swimming.rs`, `actor_jumps.rs`);
+        // a dead or knocked-down body plays neither.
+        let (swims, flies) = lo.filter(|_| !dying).map_or((false, false), |l| (l.swimming, l.in_air));
+        if swims || flies || coop.npc_attacks.contains_key(&r) {
+            let acts = coop.npc_attacks.entry(r).or_default();
+            acts.moves(swims, flies);
+            if let Some(act) = acts.moving(r) {
+                npc_moves.insert(r, act);
+            }
+        }
         flags |= if dying && !out_cold(r) { npc_flag::DEAD } else { 0 };
         flags |= if knocked(r) { npc_flag::KNOCKED } else { 0 };
         flags |= if pitch.is_some() { npc_flag::AIMING } else { 0 };
@@ -3886,6 +3906,16 @@ fn share_npcs(
         info!("co-op: sending the guests {} NPCs", npcs.len());
     }
     // The replication build sends them on its compact stream (`replication`).
+    // One not drawn here any more is not known to swim or fly.
+    for (&r, acts) in &mut coop.npc_attacks {
+        if let std::collections::hash_map::Entry::Vacant(e) = npc_moves.entry(r) {
+            acts.moves(false, false);
+            if let Some(act) = acts.moving(r) {
+                e.insert(act);
+            }
+        }
+    }
+    coop.repl.npc_moves = npc_moves;
     coop.repl.host_npcs = npcs;
 }
 
@@ -4107,6 +4137,7 @@ fn follow_npcs(
                 }
             }
             coop.npcs.clear();
+            coop.npc_moves.clear();
             info!("co-op: this game runs its own NPCs again");
         }
         return;
@@ -4280,9 +4311,14 @@ fn follow_npcs(
                     }
                 }
             }
-            pose.map(|(feet, heading, moving)| (r, RemotePose { feet, heading, moving, furniture, space }))
+            let in_air = coop.npc_moves.get_mut(&r).is_some_and(|m| {
+                m.drawn_at(now - t.delay);
+                m.in_air
+            });
+            pose.map(|(feet, heading, moving)| (r, RemotePose { feet, heading, moving, furniture, space, in_air }))
         })
         .collect();
+    coop.npc_moves.retain(|_, m| !m.walks() && !m.lost(now));
     if poses.len().abs_diff(*told) >= 5 || (*told == 0) != poses.is_empty() {
         *told = poses.len();
         let mut some: Vec<String> = poses.keys().take(8).map(|r| format!("{r:08X}")).collect();
@@ -5174,10 +5210,10 @@ fn peer_lights(
     }
 }
 
-/// The other players swimming in their own games: their bodies here swim too
-/// (`swimming.rs`).
+/// The other players swimming in their own games, and on a guest the host's NPCs swimming in
+/// the host's: their bodies here swim too (`swimming.rs`).
 fn swimmers(coop: Res<Coop>, mut swim: ResMut<crate::swimming::Swimmers>, mut was: Local<HashMap<u8, bool>>) {
-    let mut now = std::collections::HashSet::new();
+    let mut now: HashSet<u32> = coop.npc_moves.iter().filter(|(r, m)| m.swimming && coop.npcs.contains_key(r)).map(|(&r, _)| r).collect();
     for (&id, p) in coop.peers.iter() {
         let swims = !p.lost && p.samples.back().is_some_and(|(_, s)| s.more & nvf_coop::net::more_flag::SWIMMING != 0);
         if swims {
