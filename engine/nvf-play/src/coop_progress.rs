@@ -140,6 +140,8 @@ pub struct CoopProgress {
     /// A guest: the host's proven key as hex (nvforever `coop` sets it), whose sync choice is
     /// remembered with the character; `None` when it joined by address.
     pub host_key: Option<String>,
+    /// Session peer key for private loot only. Never grants quest sync trust.
+    pub loot_peer: Option<String>,
     /// A guest: the host's clock was heard this session (nvforever `coop` sets it), so this
     /// world's clock is the host's.
     pub host_clock: bool,

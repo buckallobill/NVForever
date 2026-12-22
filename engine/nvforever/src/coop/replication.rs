@@ -3446,7 +3446,7 @@ mod tests {
         let mut forms = fnv_sim::forms::FormStore::default();
         let item = fnv_sim::forms::BaseData::Item(fnv_sim::forms::Item { kind: fnv_sim::forms::ItemKind::Misc, value: Some(1), money: None, auto_worth: None, weight: Some(0.5), slots: None, projectile: None, health: None, non_playable: false, cant_drop: false, armor_class: Default::default(), power_armor: false, armor_dr: None, armor_dt: None, weapon_damage: None, weight_mods: [0.0; 3], drawable: false, not_for_npcs: false, thrown: false, quest_item: false, icon: None, placed_count: None, teaches: None, cant_be_taken: false, modulates_voice: false, weapon_traits: None });
         let safe = fnv_sim::forms::BaseData::Container(fnv_sim::forms::Container { respawns: false, entries: Vec::new() });
-        for (id, sig, data) in [(0x30u32, *b"MISC", item), (0x31, *b"ACTI", fnv_sim::forms::BaseData::Activator), (0x32, *b"CONT", safe)] {
+        for (id, sig, data) in [(0x30u32, *b"MISC", item.clone()), (0x33, *b"MISC", item), (0x31, *b"ACTI", fnv_sim::forms::BaseData::Activator), (0x32, *b"CONT", safe)] {
             forms.bases.insert(FormId(id), fnv_sim::forms::BaseForm { id: FormId(id), sig, edid: None, name: None, script: None, prompt: None, voice_filter: false, data });
             forms.sigs.insert(FormId(id), sig);
         }
@@ -3538,6 +3538,140 @@ mod tests {
             assert_eq!(guest.world.item_count(FormId(SAFE), LOOT).unwrap(), left, "{key} {shared} {rolled:?}");
         }
         assert!(!host.world.peek(FormId(PLATE)).is_some_and(|s| s.deleted()));
+    }
+
+    fn private_visit(record: serde_json::Value, stable: bool, quest: bool, carried: bool, shared: bool) -> App {
+        use nvf_play::coop_progress::{CoopProgress, Role};
+        use nvf_play::lobby_settings::LobbySettings;
+        use nvf_play::save::{remember_guest_loot, GuestLoot, Solo, SoloBase};
+
+        let mut sim = shared_world();
+        let safe = FormId(SAFE);
+        let item = FormId(0x30);
+        sim.world.set_quest_object(item, quest);
+        sim.world.set_cell_detached_at(FormId(WORLD_CELL), 0.25);
+        if carried {
+            sim.world.get(FormId::PLAYER_REF).unwrap().inventory = Some(fnv_sim::inventory::Inventory::new());
+            sim.world.add_item(FormId::PLAYER_REF, item, 1).unwrap();
+        }
+        if stable {
+            sim.world.add_item(safe, item, 3).unwrap();
+        }
+        let frozen = fnv_sim::World::restore(sim.forms, sim.refs, &sim.world.snapshot()).unwrap();
+        let game = crate::outfits::tests::game(frozen).snapshot();
+        assert_eq!(game.sim.refs.contains_key(&safe), stable);
+        let solo = Solo { game, engine: default(), header: fnv_save::SaveHeader::new(fnv_save::SaveKind::Auto) };
+        // The stream materializes the safe before the first private restore.
+        let mut host = shared_world();
+        host.world.get(safe).unwrap();
+        taken_there(&mut host, &mut sim, SAFE, false);
+        assert!(sim.world.peek(safe).is_some());
+        sim.world.add_item(safe, FormId(0x33), 2).unwrap();
+        let mut lobby = LobbySettings::default();
+        lobby.set_host(Some(vec![("shared-loot".into(), (if shared { "1" } else { "0" }).into())]));
+        let mut app = App::new();
+        app.insert_resource(sim)
+            .insert_resource(serde_json::from_value::<GuestLoot>(record).unwrap())
+            .insert_resource(lobby)
+            .insert_resource(SoloBase(Some(Box::new(solo))))
+            .insert_resource(CoopProgress { role: Role::Guest, loot_peer: Some("peer".into()), ..default() })
+            .add_message::<nvf_play::RefChanged>()
+            .add_message::<nvf_play::crime::ItemsTaken>()
+            .add_systems(Update, remember_guest_loot);
+        app.update();
+        assert_eq!(app.world().resource::<nvf_play::sim::SimState>().world.detached_since(FormId(WORLD_CELL)), Some(0.25));
+        app
+    }
+
+    fn empty_safe(limit: i32, left: serde_json::Value) -> serde_json::Value {
+        serde_json::json!({"visits": {"peer": {
+            "loose": [FormId(PLATE)],
+            "containers": {(FormId(SAFE).to_string()): {"day": 1.0, "left": left, "least": {"0x00000030": limit}}}
+        }}})
+    }
+
+    #[test]
+    fn frozen_roll_decides_whether_to_replace_a_streamed_safe() {
+        for stable in [false, true] {
+            let mut app = private_visit(empty_safe(0, serde_json::json!({})), stable, false, false, false);
+            let mut sim = app.world_mut().resource_mut::<nvf_play::sim::SimState>();
+            assert_eq!(sim.world.item_count(FormId(SAFE), FormId(0x30)).unwrap(), 0);
+            assert_eq!(sim.world.item_count(FormId(SAFE), FormId(0x33)).unwrap(), if stable { 2 } else { 0 });
+        }
+    }
+
+    #[test]
+    fn address_visits_do_not_borrow_another_peers_history() {
+        let mut record = empty_safe(0, serde_json::json!({}));
+        let other = record["visits"]["peer"].take();
+        record["visits"] = serde_json::json!({"other": other});
+        let mut app = private_visit(record, false, false, false, false);
+        let mut sim = app.world_mut().resource_mut::<nvf_play::sim::SimState>();
+        assert!(!sim.world.peek(FormId(PLATE)).is_some_and(|s| s.deleted()));
+        assert_eq!(sim.world.item_count(FormId(SAFE), FormId(0x33)).unwrap(), 2);
+    }
+
+    #[test]
+    fn corrupt_history_never_partly_clears_a_safe() {
+        for (stable, limit, left) in [
+            (true, i32::MIN, serde_json::json!({})),
+            (false, 0, serde_json::json!({"0x00000030": -1})),
+            (false, 0, serde_json::json!({"0x00000030": i32::MAX})),
+            (false, 0, serde_json::json!({"0x00000031": 1})),
+            (false, 0, serde_json::json!({"0x00009999": 1})),
+        ] {
+            let mut app = private_visit(empty_safe(limit, left), stable, false, false, false);
+            let mut sim = app.world_mut().resource_mut::<nvf_play::sim::SimState>();
+            assert_eq!(sim.world.item_count(FormId(SAFE), FormId(0x33)).unwrap(), 2);
+            assert_eq!(sim.world.item_count(FormId(SAFE), FormId(0x30)).unwrap(), if stable { 3 } else { 0 });
+        }
+    }
+
+    #[test]
+    fn uncarried_quest_gear_remains_reachable_at_both_kinds_of_source() {
+        for (stable, carried, count) in [(true, false, 3), (false, false, 1), (true, true, 0), (false, true, 0)] {
+            let mut app = private_visit(empty_safe(0, serde_json::json!({})), stable, true, carried, false);
+            let mut sim = app.world_mut().resource_mut::<nvf_play::sim::SimState>();
+            assert_eq!(sim.world.peek(FormId(PLATE)).is_some_and(|s| s.deleted()), carried);
+            assert_eq!(sim.world.item_count(FormId(SAFE), FormId(0x30)).unwrap(), count);
+        }
+    }
+
+    #[test]
+    fn switching_off_sharing_keeps_the_current_copy() {
+        let mut app = private_visit(empty_safe(0, serde_json::json!({})), false, false, false, true);
+        app.world_mut().resource_mut::<nvf_play::lobby_settings::LobbySettings>().set_host(Some(vec![("shared-loot".into(), "0".into())]));
+        app.update();
+        let mut sim = app.world_mut().resource_mut::<nvf_play::sim::SimState>();
+        assert!(!sim.world.peek(FormId(PLATE)).is_some_and(|s| s.deleted()));
+        assert_eq!(sim.world.item_count(FormId(SAFE), FormId(0x33)).unwrap(), 2);
+    }
+
+    #[test]
+    fn pre_clock_takes_save_immediately_and_a_late_clock_does_not_replay() {
+        use nvf_play::save::GuestLoot;
+        use nvf_play::sim::SimState;
+        for stable in [true, false] {
+            let mut app = private_visit(serde_json::json!({"visits": {}}), stable, false, false, false);
+            let w = app.world_mut();
+            let safe = FormId(SAFE);
+            let item = FormId(0x33);
+            w.resource_mut::<SimState>().world.set_deleted(FormId(PLATE), true).unwrap();
+            w.resource_mut::<SimState>().world.remove_item(safe, item, 1).unwrap();
+            w.write_message(nvf_play::RefChanged::picked_up(PLATE, FormId::PLAYER_REF.0));
+            w.write_message(nvf_play::crime::ItemsTaken { container: safe, items: vec![(item, 1)] });
+            app.update();
+            let saved = serde_json::to_value(app.world().resource::<GuestLoot>()).unwrap();
+            let visit = &saved["visits"]["peer"];
+            assert_eq!(visit["loose"], serde_json::json!([FormId(PLATE)]));
+            let entry = &visit["containers"][safe.to_string()];
+            assert_eq!(entry["least"]["0x00000033"], 1);
+            assert_eq!(entry.get("left").is_none(), stable);
+            app.world_mut().resource_mut::<SimState>().world.add_item(safe, item, 2).unwrap();
+            app.world_mut().resource_mut::<nvf_play::coop_progress::CoopProgress>().host_clock = true;
+            app.update();
+            assert_eq!(app.world_mut().resource_mut::<SimState>().world.item_count(safe, item).unwrap(), 3);
+        }
     }
 
     /// Items lying in the world, shared loot on: what one player took is gone for every other
@@ -4289,6 +4423,37 @@ mod tests {
             super::apply(&mut other, &mut slow, c, None, &mut commands, false);
         }
         assert!(!live_mine(&other.world, mine), "gone for the other guest too");
+    }
+
+    #[test]
+    fn four_guest_drops_survive_host_save_and_fresh_rejoin_once() {
+        let mut host = shared_world();
+        host.world.number_created_from(GUEST_CREATED + 0x300);
+        let mut guest = shared_world();
+        guest.world.number_created_from(GUEST_CREATED + 0x1000);
+        let solo = guest.world.snapshot();
+        let mut ids = BTreeSet::new();
+        for (x, base) in [0x30, 0x30, 0x30, 0x33].into_iter().enumerate() {
+            let own = guest.world.place(FormId(base), None, [x as f32, 0.0, 0.0], [0.0; 3], 1).unwrap();
+            guest.world.get(own).unwrap().player_drop = true;
+            ids.insert(guest_drop_to_host(&guest, &mut host, own).0);
+        }
+        assert_eq!(ids.len(), 4);
+        for _ in 0..2 {
+            let bytes = serde_json::to_vec(&host.world.snapshot()).unwrap();
+            host.world = fnv_sim::World::restore(host.forms, host.refs, &serde_json::from_slice(&bytes).unwrap()).unwrap();
+            let mut next = shared_world();
+            next.world = fnv_sim::World::restore(next.forms, next.refs, &solo).unwrap();
+            for &id in &ids {
+                host_shows_to(&host, FormId(id), &mut next);
+            }
+            assert!(own_drops(&next.world, &BTreeSet::new(), &ids).is_empty());
+            for sim in [&host, &next] {
+                let mut bases: Vec<_> = sim.world.created().filter(|(_, s)| s.player_drop && !s.deleted()).map(|(_, s)| (s.base.0, s.count)).collect();
+                bases.sort_unstable();
+                assert_eq!(bases, [(0x30, 1), (0x30, 1), (0x30, 1), (0x33, 1)]);
+            }
+        }
     }
 
     /// #6098: a dropped item of the host's world that a guest's game makes (its

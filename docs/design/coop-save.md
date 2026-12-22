@@ -100,14 +100,26 @@ A guest's save is its own game, so what it took in the host's world would be the
 next visit. With the host's **Shared loot** off (each player loots their own copy,
 docs/design/coop-social.md), what a guest took stays taken for that guest:
 
-- **Items lying in the world** (placed ones) it picked up stay gone.
-- **Containers** hold no more of an item than its takes left. One its own game never opened, whose
-  contents would be rolled anew, holds what was left in it. A container that respawns is full again
-  once the cell reset time (`iHoursToRespawnCell`) has gone by on the host's clock since the last
-  take.
-- The takes are kept in the guest's save (`engine.extra.guest_loot`, `nvf_play::save::GuestLoot`),
-  by the host's key; joins by address, which have no key, share one record. They are taken out of
-  the guest's world once, when it is back with that host. Its own game alone, a game it hosts and
-  a host with Shared loot on do not use them. The host's world is not touched.
-- Not kept: loot of bodies, what the guest put into a container after its last take from it, and
-  the condition of what was left. A save from before this has no takes.
+- A private join hides picked-up placed items. A container in the frozen solo snapshot
+  gets ceilings only on the forms taken. For a new roll, keep the last remainder too
+  (including empty), even if replication materializes the reference before restore.
+  Depositing and taking the same form cannot raise its ceiling.
+- [design] A quest item the character no longer carries stays available at its source.
+  Keep uncarried quest gear in a fresh roll and recover one missing copy of a taken
+  quest form there. This favors access over uniqueness after storage or a hand-in.
+  The current quest flag and inventory are the evidence available to this rule.
+- A respawning container in a resettable cell loses its ceiling on a return after
+  `iHoursToRespawnCell` since the take on the host clock. Normal cell resets govern
+  actual refill, including during a visit. No cell timestamp changes. If the clock is
+  late, apply history conservatively at join and date new takes at the first available
+  host time, possibly on a later visit. Never replay again when the clock arrives.
+- Use `engine.extra.guest_loot` by host key, including a session peer key for address
+  joins when available. Keyless visits share `direct`. Old mixed records cannot be
+  attributed to individual peers. Campaigns using one key share history. Quest sync
+  still requires its proven key. Only a private start replays history. Switching
+  sharing off keeps the current copy (coop-social.md). Solo and host play never replay.
+- [design] Allow 32 hosts per character, 2,048 references and 4,096 combined item rows
+  per host, and up to 1,000,000 units per stack. Log and skip excess updates, keeping
+  existing history. Ignore oversized histories on load and skip invalid containers.
+- Excludes bodies, deposits after the last take, and reconstruction of condition and
+  mods. Older saves without this optional record start empty.

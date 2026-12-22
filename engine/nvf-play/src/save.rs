@@ -1516,6 +1516,8 @@ fn guest_engine(solo: &EngineSnapshot, live: &EngineSnapshot, now: &mut fnv_game
     // What this character took beside the hosts it visited (`guest_loot`).
     if let Some(takes) = live.extra.get(guest_loot::KEY) {
         e.extra.insert(guest_loot::KEY.into(), takes.clone());
+    } else {
+        e.extra.remove(guest_loot::KEY);
     }
     let mut found = std::mem::take(&mut now.claims.markers);
     found.extend(found_here.iter().map(|&f| fnv_sim::FormId(f)));
@@ -1972,8 +1974,9 @@ mod tests {
         let (mut world, path, _) = csty_save_world(fnv_save::AUTO_NAME, "");
         world.init_resource::<crate::loading::Loading>();
         join(&mut world);
-        // Through a hook, so the same test runs on a build without `GuestLoot`.
-        world.resource_mut::<SaveHooks>().0.push(SaveHook { key: "guest_loot", save: |_| Some(takes()), load: |_, _| {}, remap: None });
+        let mut engine = EngineSnapshot::default();
+        engine.extra.insert(guest_loot::KEY.into(), takes());
+        world.insert_resource(GuestLoot::load(&engine));
         world.resource_mut::<SaveHooks>().0.push(SaveHook { key: "host_only", save: |_| Some(serde_json::json!(true)), load: |_, _| {}, remap: None });
         save_now(&mut world, &SaveRequest { name: String::new(), kind: SaveKind::Auto }).unwrap();
         let body: SaveBody = serde_json::from_slice(&world.resource::<SaveWrites>().waiting.last().unwrap().body.to_bytes()).unwrap();
@@ -1996,6 +1999,8 @@ mod tests {
         assert_eq!(engine_snapshot(&world).extra.get("guest_loot"), Some(&takes()));
         world.insert_resource(GuestLoot::load(&EngineSnapshot::default()));
         assert!(!engine_snapshot(&world).extra.contains_key("guest_loot"));
+        let merged = guest_engine(&engine, &engine_snapshot(&world), &mut Default::default(), &Default::default());
+        assert!(!merged.extra.contains_key(guest_loot::KEY), "the frozen record must not come back");
     }
 
     /// A failed save says so in the corner, by kind, with a short reason (#3147).

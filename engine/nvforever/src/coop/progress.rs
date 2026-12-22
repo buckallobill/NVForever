@@ -280,6 +280,13 @@ pub(super) fn progress(
     p.my_id = coop.link.as_ref().and_then(Link::id);
     // The host's proven key (a join by online code), whose sync choice this guest keeps.
     p.host_key = if role == Role::Guest { coop.control.as_ref().and_then(|c| c.host_key()).map(|k| k.iter().map(|b| format!("{b:02x}")).collect()) } else { None };
+    p.loot_peer = if role == Role::Guest && p.host_key.is_none() {
+        coop.link.as_ref().and_then(Link::host_addr)
+            .and_then(|addr| coop.control.as_ref()?.key_at(addr))
+            .map(|key| key.iter().map(|b| format!("{b:02x}")).collect())
+    } else {
+        None
+    };
     // Not a clock heard in a session before this one.
     if role == Role::Solo {
         coop.clock_heard = None;

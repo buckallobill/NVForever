@@ -16,37 +16,145 @@ use std::collections::{BTreeMap, BTreeSet};
 /// Its part of the engine's save ([`EngineSnapshot::extra`]).
 pub(super) const KEY: &str = "guest_loot";
 
-/// The takes beside one host. The FormIDs are map keys and list entries, so a save made with
-/// another load order moves or drops them (`fnv_save::remap_json_with`).
+// [design] Per character, then per host. Reject new entries at capacity without
+// evicting another visit. Counts leave headroom for later inventory operations.
+const HOSTS: usize = 32;
+const REFS: usize = 2048;
+const ROWS: usize = 4096;
+const MAX_COUNT: i32 = 1_000_000;
+
+type Counts = BTreeMap<FormId, i32>;
+
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 struct Takes {
-    /// Items that lay in the world.
     loose: BTreeSet<FormId>,
     containers: BTreeMap<FormId, Looted>,
 }
 
-/// A container as the last take left it.
-#[derive(Default, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
 struct Looted {
-    /// GameDaysPassed then (the host's clock).
-    day: f32,
-    /// All it held then.
-    left: BTreeMap<FormId, i32>,
-    /// The fewest left of each item taken, so an item put in and taken out again is no
-    /// second take.
-    least: BTreeMap<FormId, i32>,
+    // None until the first host clock after an early take.
+    day: Option<f32>,
+    // Absent for stable rolls. An empty map explicitly replaces a fresh roll.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    left: Option<Counts>,
+    least: Counts,
+}
+
+impl Looted {
+    fn rows(&self) -> usize {
+        self.least.len() + self.left.as_ref().map_or(0, Counts::len)
+    }
+
+    fn valid(&self, sim: &SimState) -> bool {
+        let item = |id: FormId| !id.is_dynamic() && sim.forms.item(id).is_some();
+        self.day.is_none_or(|d| d.is_finite() && d >= 0.0)
+            && !self.least.is_empty()
+            && self.least.iter().all(|(&id, n)| item(id) && (0..=MAX_COUNT).contains(n))
+            && self.left.iter().flatten().all(|(&id, n)| item(id) && (1..=MAX_COUNT).contains(n))
+    }
+
+    fn restore(&self, sim: &mut SimState, id: FormId, stable: bool) {
+        if !container(sim, id) || !self.valid(sim) {
+            warn!("guest loot: ignoring invalid container {id}");
+            return;
+        }
+        let Ok(inv) = sim.world.inventory_mut(id) else { return };
+        let mut next = inv.clone();
+        let replacement = self.left.as_ref().filter(|_| !stable);
+        if let Some(left) = replacement {
+            // Keep live units, runtime forms and uncarried quest gear. Change
+            // only the difference, preserving extra data on surviving units.
+            for (item, n) in next.free_iter().collect::<Vec<_>>() {
+                let keep = left.get(&item).copied().unwrap_or(0);
+                if !item.is_dynamic() && !recoverable(sim, item) && n > keep && next.remove(item, n - keep) != n - keep {
+                    return;
+                }
+            }
+            for (&item, &n) in left {
+                let add = n - next.free_count(item);
+                if add > 0 {
+                    if next.count(item).checked_add(add).is_none() {
+                        return;
+                    }
+                    next.add(item, add);
+                }
+            }
+        }
+        for (&item, &limit) in &self.least {
+            let n = next.free_count(item);
+            if recoverable(sim, item) {
+                // A randomized source need no longer roll the stored object.
+                if replacement.is_some() && n == 0 && next.count(item) == 0 {
+                    next.add(item, 1);
+                }
+            } else if n > limit && next.remove(item, n - limit) != n - limit {
+                return;
+            }
+        }
+        if let Ok(inv) = sim.world.inventory_mut(id) {
+            *inv = next;
+        }
+    }
+}
+
+fn recoverable(sim: &SimState, item: FormId) -> bool {
+    sim.world.is_quest_item(item)
+        && sim.world.peek(FormId::PLAYER_REF).and_then(|s| s.inventory.as_ref()).is_none_or(|i| i.count(item) == 0)
+}
+
+impl Takes {
+    fn len(&self) -> usize {
+        self.loose.len() + self.containers.len()
+    }
+
+    fn rows(&self) -> usize {
+        self.containers.values().map(Looted::rows).sum()
+    }
+
+    fn record(&mut self, sim: &SimState, t: &ItemsTaken, stable: bool, day: Option<f32>) {
+        let id = t.container;
+        let old = self.containers.get(&id);
+        let Some(inv) = sim.world.peek(id).and_then(|s| s.inventory.as_ref()) else { return };
+        let mut entry = old.filter(|l| l.valid(sim) && !l.day.zip(day).is_some_and(|(then, now)| expired(sim, id, then, now)))
+            .cloned().unwrap_or_default();
+        entry.day = day;
+        entry.left = (!stable).then(|| inv.free_iter().filter(|(item, _)| !item.is_dynamic()).take(ROWS + 1).collect());
+        for &(item, n) in &t.items {
+            if n > 0 && !item.is_dynamic() {
+                let left = inv.free_count(item);
+                entry.least.entry(item).and_modify(|v| *v = (*v).min(left)).or_insert(left);
+            }
+        }
+        if (old.is_none() && self.len() >= REFS) || self.rows() - old.map_or(0, Looted::rows) + entry.rows() > ROWS || !entry.valid(sim) {
+            warn!("guest loot: invalid or oversized take from {id}, keeping prior history");
+            return;
+        }
+        self.containers.insert(id, entry);
+    }
 }
 
 #[derive(Resource, Default, serde::Serialize, serde::Deserialize)]
 pub struct GuestLoot {
-    /// By the host's key ([`CoopProgress::host_key`]); [`DIRECT`] for a join by address.
     visits: BTreeMap<String, Takes>,
-    /// The hosts whose takes were taken out of this run's world already.
     #[serde(skip)]
     restored: BTreeSet<String>,
+    #[serde(skip)]
+    awaiting_clock: bool,
 }
 
-const DIRECT: &str = "direct";
+// Bound the second decode, including unknown fields. A full visit has at most
+// four nodes per container (record, day and two maps) plus its item rows.
+fn fits(value: &serde_json::Value, remaining: &mut usize) -> bool {
+    let Some(rest) = remaining.checked_sub(1) else { return false };
+    *remaining = rest;
+    match value {
+        serde_json::Value::Object(m) => m.iter().all(|(k, v)| k.len() <= 64 && fits(v, remaining)),
+        serde_json::Value::Array(a) => a.iter().all(|v| fits(v, remaining)),
+        serde_json::Value::String(s) => s.len() <= 64,
+        _ => true,
+    }
+}
 
 impl GuestLoot {
     pub(super) fn save(&self, engine: &mut EngineSnapshot) {
@@ -57,50 +165,41 @@ impl GuestLoot {
 
     pub(super) fn load(engine: &EngineSnapshot) -> Self {
         let Some(v) = engine.extra.get(KEY) else { return Self::default() };
-        serde_json::from_value(v.clone()).unwrap_or_else(|e| {
-            warn!("guest loot: the save's takes cannot be read ({e}): none kept");
-            Self::default()
-        })
+        let mut budget = 2 + HOSTS * (3 + 4 * REFS + ROWS);
+        if fits(v, &mut budget) {
+            if let Ok(mut loot) = <Self as serde::Deserialize>::deserialize(v) {
+                loot.visits.retain(|_, t| t.len() != 0);
+                if loot.visits.len() <= HOSTS && loot.visits.values().all(|t| t.len() <= REFS && t.rows() <= ROWS) {
+                    return loot;
+                }
+            }
+        }
+        warn!("guest loot: invalid or oversized history");
+        Self::default()
     }
 
-    /// Take what this player took beside `host` out of its world again, once a run.
-    fn restore(&mut self, host: &str, sim: &mut SimState, changed: &mut MessageWriter<RefChanged>) {
-        if !self.restored.insert(host.to_owned()) {
-            return;
+    fn visit(&mut self, host: &str) -> Option<&mut Takes> {
+        if host.len() > 64 || (self.visits.len() >= HOSTS && !self.visits.contains_key(host)) {
+            warn!("guest loot: host limit reached, keeping prior history");
+            return None;
         }
+        Some(self.visits.entry(host.to_owned()).or_default())
+    }
+
+    fn restore(&mut self, host: &str, solo: Option<&super::Solo>, sim: &mut SimState, day: Option<f32>, changed: &mut MessageWriter<RefChanged>) {
         let Some(takes) = self.visits.get_mut(host) else { return };
         for &id in &takes.loose {
-            if placed_item(sim, id) && !sim.world.peek(id).is_some_and(|s| s.deleted()) && sim.world.set_deleted(id, true).is_ok() {
+            if placed_item(sim, id) && sim.refs.get(id).is_some_and(|p| !recoverable(sim, p.base))
+                && !sim.world.peek(id).is_some_and(|s| s.deleted()) && sim.world.set_deleted(id, true).is_ok()
+            {
                 changed.write(RefChanged::restored(id.0));
-                info!("guest loot: {id} stays taken");
             }
         }
-        // One that has respawned since is full again.
-        takes.containers.retain(|&id, l| !respawned(sim, id, l.day));
+        // Expiry lifts the cap. Only the simulation resets a cell.
+        takes.containers.retain(|&id, l| !l.day.zip(day).is_some_and(|(then, now)| expired(sim, id, then, now)));
         for (&id, l) in &takes.containers {
-            let Some(p) = sim.refs.get(id).filter(|_| container(sim, id)) else { continue };
-            // Its cell's reset clock in this player's own game may be older than the visit.
-            if let Some(cell) = p.cell.filter(|&c| sim.world.detached_since(c).is_some_and(|d| d < l.day)) {
-                sim.world.set_cell_detached_at(cell, l.day);
-            }
-            if sim.world.peek(id).is_some() {
-                // This player's own game has rolled its contents, the same at every visit.
-                for (&item, &least) in &l.least {
-                    let more = sim.world.item_count(id, item).unwrap_or(0) - least;
-                    if more > 0 {
-                        let _ = sim.world.remove_item(id, item, more);
-                    }
-                }
-            } else if sim.world.get(id).is_ok() {
-                // Rolled anew here, it would hold other loot: it is as it was left.
-                for (item, n) in contents(sim, id) {
-                    let _ = sim.world.remove_item(id, item, n);
-                }
-                for (&item, &n) in &l.left {
-                    let _ = sim.world.add_item(id, item, n);
-                }
-            }
-            info!("guest loot: {id} stays looted, {} kind(s) of item left", contents(sim, id).len());
+            let stable = solo.map_or_else(|| sim.world.peek(id).is_some(), |s| s.game.sim.refs.contains_key(&id));
+            l.restore(sim, id, stable);
         }
     }
 }
@@ -113,17 +212,10 @@ fn container(sim: &SimState, id: FormId) -> bool {
     !id.is_dynamic() && sim.refs.get(id).and_then(|p| sim.forms.get(p.base)).is_some_and(|b| matches!(&b.data, BaseData::Container(_)))
 }
 
-/// What a container holds, by item.
-fn contents(sim: &SimState, id: FormId) -> BTreeMap<FormId, i32> {
-    sim.world.peek(id).and_then(|s| s.inventory.as_ref()).map(|i| i.free_iter().filter(|&(item, n)| n > 0 && !item.is_dynamic()).collect()).unwrap_or_default()
-}
-
-/// Whether a container last taken from on `day` has respawned since: its base respawns, its
-/// cell's zone lets it, and the cell reset time has gone by [design: counted from the take, not
-/// from when the cell was left].
-fn respawned(sim: &SimState, id: FormId, day: f32) -> bool {
-    let (Some(p), Ok(now)) = (sim.refs.get(id), sim.world.calendar()) else { return false };
-    sim.world.container_respawns(p.base) && !p.cell.is_some_and(|c| sim.world.cell_never_resets(c)) && reset_due(day, now.days_passed, sim.world.respawn_hours())
+/// Expiry only lifts the saved limit. Normal cell attachment handles refill.
+fn expired(sim: &SimState, id: FormId, day: f32, now: f32) -> bool {
+    let Some(p) = sim.refs.get(id) else { return false };
+    sim.world.container_respawns(p.base) && !p.cell.is_some_and(|c| sim.world.cell_never_resets(c)) && reset_due(day, now, sim.world.respawn_hours())
 }
 
 fn reset_due(day: f32, now: f32, hours: f32) -> bool {
@@ -133,7 +225,7 @@ fn reset_due(day: f32, now: f32, hours: f32) -> bool {
 /// A guest with the host's Shared loot off: its takes from the last visits are taken out of its
 /// world once, and what it takes now is noted. Waits for this game to be kept as the guest's
 /// own (its world is not to change before), for the host's word on Shared loot (the default
-/// shown until then is off too) and for the host's clock.
+/// shown until then is off too). The clock is needed only for expiry.
 pub fn remember_guest_loot(
     progress: Res<CoopProgress>,
     solo: Option<Res<SoloBase>>,
@@ -143,32 +235,59 @@ pub fn remember_guest_loot(
     mut changes: ParamSet<(MessageReader<RefChanged>, MessageWriter<RefChanged>)>,
     mut taken: MessageReader<ItemsTaken>,
 ) {
-    let own_loot = lobby.as_deref().and_then(LobbySettings::host).and_then(|rows| rows.get("shared-loot")).is_some_and(|v| v == "0");
-    let visiting = progress.role == Role::Guest && progress.host_clock && solo.is_some() && own_loot;
-    let Some(mut sim) = sim.filter(|_| visiting) else {
+    let mode = lobby.as_deref().and_then(LobbySettings::host).and_then(|rows| rows.get("shared-loot")).map(String::as_str);
+    let host = progress.host_key.as_deref().or(progress.loot_peer.as_deref()).unwrap_or("direct");
+    let visiting = progress.role == Role::Guest && solo.is_some();
+    if visiting && mode == Some("1") && !loot.restored.contains(host) {
+        // Switching off sharing keeps the current copy (coop-social.md).
+        loot.restored.insert(host.to_owned());
+    }
+    let Some(mut sim) = sim.filter(|_| visiting && mode == Some("0")) else {
         changes.p0().clear();
         taken.clear();
         return;
     };
-    let host = progress.host_key.as_deref().unwrap_or(DIRECT);
-    loot.restore(host, &mut sim, &mut changes.p1());
+    let base = solo.as_deref().and_then(|s| s.0.as_deref());
+    let first = !loot.restored.contains(host);
+    // A delayed clock must never trigger a second restore over this visit's edits.
+    let day = if progress.host_clock && (first || loot.awaiting_clock || !taken.is_empty()) {
+        sim.world.calendar().ok().map(|c| c.days_passed).filter(|d| d.is_finite() && *d >= 0.0)
+    } else {
+        None
+    };
+    if first {
+        loot.restored.insert(host.to_owned());
+        loot.restore(host, base, &mut sim, day, &mut changes.p1());
+    }
+    if first || loot.awaiting_clock {
+        if let Some(now) = day {
+            if let Some(takes) = loot.visits.get_mut(host) {
+                for entry in takes.containers.values_mut() {
+                    entry.day.get_or_insert(now);
+                }
+            }
+        }
+        loot.awaiting_clock = day.is_none();
+    }
     for c in changes.p0().read() {
         let id = FormId(c.form_id);
         if c.taker == Some(FormId::PLAYER_REF.0) && !c.restored && !c.bought && placed_item(&sim, id) && sim.world.peek(id).is_some_and(|s| s.deleted()) {
-            loot.visits.entry(host.to_owned()).or_default().loose.insert(id);
+            let Some(takes) = loot.visit(host) else { continue };
+            if takes.len() < REFS {
+                takes.loose.insert(id);
+            } else if !takes.loose.contains(&id) {
+                warn!("guest loot: reference limit reached, ignoring {id}");
+            }
         }
     }
     for t in taken.read().filter(|t| container(&sim, t.container)) {
-        let l = loot.visits.entry(host.to_owned()).or_default().containers.entry(t.container).or_default();
-        if respawned(&sim, t.container, l.day) {
-            *l = Looted::default();
+        if let Some(takes) = loot.visit(host) {
+            takes.record(&sim, t, base.is_some_and(|s| s.game.sim.refs.contains_key(&t.container)), day);
         }
-        l.day = sim.world.calendar().map_or(0.0, |c| c.days_passed);
-        l.left = contents(&sim, t.container);
-        for &(item, _) in t.items.iter().filter(|(item, n)| *n > 0 && !item.is_dynamic()) {
-            let left = l.left.get(&item).copied().unwrap_or(0);
-            l.least.entry(item).and_modify(|n| *n = (*n).min(left)).or_insert(left);
-        }
+        loot.awaiting_clock |= day.is_none();
+    }
+    if loot.visits.get(host).is_some_and(|t| t.len() == 0) {
+        loot.visits.remove(host);
     }
 }
 
@@ -176,10 +295,25 @@ pub fn remember_guest_loot(
 mod tests {
     use super::reset_due;
 
-    /// A looted container is full again once the cell reset time has gone by since, never
-    /// for a host's clock that went back (an earlier save loaded).
     #[test]
-    fn a_looted_container_respawns_after_the_cell_reset_time() {
+    fn full_history_keeps_prior_hosts_and_rejects_excess_on_load() {
+        let mut loot = super::GuestLoot::default();
+        for i in 0..super::HOSTS {
+            loot.visit(&i.to_string()).unwrap().loose.insert(super::FormId(1));
+        }
+        assert!(loot.visit("extra").is_none());
+        let mut engine = super::EngineSnapshot::default();
+        loot.save(&mut engine);
+        assert_eq!(super::GuestLoot::load(&engine).visits.len(), super::HOSTS);
+        let mut extra = super::Takes::default();
+        extra.loose.insert(super::FormId(2));
+        loot.visits.insert("extra".into(), extra);
+        loot.save(&mut engine);
+        assert!(super::GuestLoot::load(&engine).visits.is_empty());
+    }
+
+    #[test]
+    fn ceilings_expire_on_elapsed_host_time_but_not_on_rollback() {
         assert!(!reset_due(10.0, 10.5, 72.0));
         assert!(!reset_due(10.0, 12.9, 72.0));
         assert!(reset_due(10.0, 13.0, 72.0));
