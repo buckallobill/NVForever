@@ -440,6 +440,8 @@ fn exchange(time: Res<Time<Real>>, mut tables: Option<ResMut<Tables>>, mut share
                 if shared.lines.get(&station) != Some(&line) {
                     debug!("co-op radio: {station:08X} from the host: {:08X} part {} from {:.1}", line.info, line.part, line.started);
                 }
+                // The host sends the new line before its updated quiet list.
+                shared.quiet.remove(&station);
                 shared.lines.insert(station, line);
             }
             Message::Stations(list) if !shared.host && from == 0 => {
