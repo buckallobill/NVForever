@@ -305,7 +305,7 @@ mod tests {
         let joints = rig.entities.clone();
         let motion = rig.placed.as_ref().unwrap();
         let max_wind = Env {
-            gravity: Vec3::ZERO, wind: Vec3::Y * 80.0, capsules: &[], body_count: 0, bone_r: &[], ground: None,
+            gravity: Vec3::ZERO, wind: Vec3::Y * 80.0, capsules: &[], bone_r: &[], ground: None,
             scale: 1.0, iterations: 4, min_fps: 100.0, max_substeps: 4,
         };
         let mut moved = false;

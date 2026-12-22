@@ -56,20 +56,12 @@ in `lower_index`, the CPU readers `mesh_positions` and `mesh_weights`,
 Retain `cloth_held` and
 the gather, independent solve, and writeback structure of `simulate`.
 
-At worn-rig creation, sample the original CPU skin of the candidate and
-the actor's other skinned body draws under the same skeleton root. Skip
-cap shapes, repeated material layers and vertices receiving generated
-weights on the candidate. Map each vertex's strongest positive joint
-through its own draw palette. Transform it into skeleton bind space with
-that joint's bind world matrix times its inverse bind pose.
-
-For each segment, take vertices dominated by the starting bone whose
-axial projection lies between the endpoints. Use the nearest-rank 95th
-percentile of perpendicular distance as the radius in rig units. This
-includes fitted clothing and limits the influence of isolated protrusions.
-Keep the original radius when there is no usable positive estimate or
-the segment has zero length, including the skull sphere. Fit once per
-rig so actors sharing a generated binding can wear different body parts.
+Worn rigs use fixed body capsule radii in rig units, including 5.6 for
+each thigh. Fit a separate radius for each cloth point and capsule at
+bind time. For a dynamic point, subtract its own collision radius from
+the bind distance to the capsule segment, multiply by 0.98, and clamp to
+the range from zero to the capsule radius. This preserves clearance for
+points that rest close to the body.
 
 ### Keep with changes
 
@@ -167,8 +159,8 @@ substeps and raises each free point's target by
 `hem_lift * drop * (row / link_count)`, capped at the waist. The anchor
 stays fixed to the skeleton. A soft pull toward this target runs before
 body and ground contact, so the actual rise can differ from the target.
-At or above standing height there is no lift. The example sets only the
-Duster to `0.6`, targeting a 12-unit hem rise for a 20-unit drop.
+At or above standing height there is no lift. The Duster example sets
+`hem_lift` to zero and uses the standard drape.
 
 With `inherit_support` enabled, a split skirt region can inherit support
 through connected triangles, including held vertices, or under a supported
@@ -332,41 +324,19 @@ the rest direction toward the first child's solved direction.
    parent's unswung reference frame when appropriate. Split corrections
    by inverse mass, with zero share for kinematic bones. Project free
    points outside posed body capsules and above the optional ground
-   plane, then update turns. Animate the endpoints from the bones each
-   pose and scale the fitted radius with the actor. The clamped dot
-   product of the posed axis and the root-transformed bind axis weights
-   the per-point rest clearance reduction. Folding a limb through 90
-   degrees restores full thickness.
-
-   For worn cloth in the same collision budget, follow the stance's
-   `Weapon` node as it moves between hand and holster. Each frame, union
-   the local mesh boxes of its visible `HeldWeapon` children in the node's
-   frame using their current local transforms. Omit separately mounted
-   accessories, hidden models and missing, point-sized or invalid boxes.
-   With no usable shapes there is no weapon contact.
-
-   Fit one capsule along the longest box axis. Clamp the smaller transverse
-   half-extent to 1–5 rig units for thin blades and bulky grips, inset both
-   ends by that radius and use a sphere if the ends meet. Transform the
-   endpoints and scale the radius with the node. Append this capsule after
-   the body contacts, keeping the `bone_r` row width at the body count.
-   The full weapon radius applies to every body-colliding cloth point.
-   Only cloth moves during pushout.
-
-   Where the two thighs touch or overlap after accounting for clearance
-   and point radius, project points between them out of the local thigh
-   plane before individual capsule contacts. Preserve the point's side
-   and break exact ties using the ordered thigh span crossed with the
-   summed hip-to-knee directions. Separated legs and degenerate planes
-   use ordinary contact. On an axis, use a perpendicular direction or
-   world up for a sphere. Ground projection clamps world Y to plane plus radius.
-4. [design] Make a root-outward pass to cap stretched joint links at
-   102% of scaled rest length. Reconstruct velocity from corrected
-   displacement divided by step length. Reset to rest on the driven
-   pose if a dynamic point is nonfinite or exceeds six scaled rest
-   lengths from its parent, using a one-unit floor on the rest length.
-   The final stretch pass follows collision, so verify contact at the
-   published pose. Calm cloth settles under gravity and the rest pull.
+   plane, then update turns. Animate the capsule endpoints from the
+   bones each pose and scale the fixed radii and per-point clearance
+   with the actor. Resolve capsules in body-list order with radial
+   pushout, using world up for a point on the axis. Ground projection
+   clamps world Y to the plane plus point radius.
+4. [design] Make a root-outward pass over joint links with a dynamic
+   child to cap stretch at 102% of scaled rest length. This pass applies
+   one length correction per stretched link after the last contact
+   projection. Reconstruct velocity from corrected displacement divided
+   by step length. Reset to rest on the driven pose if a dynamic point
+   is nonfinite or exceeds six scaled rest lengths from its parent,
+   using a one-unit floor on the rest length. Calm cloth settles under
+   gravity and the rest pull.
 
 [tree.rs](../../engine/nvforever/src/tree.rs) exposes
 `tree::wind_vector(&SkyState)`. It returns horizontal Bevy direction

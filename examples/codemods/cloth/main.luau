@@ -136,7 +136,7 @@ function on_init()
         own.leg_margin = 3.5
         local links = table.clone(drape)
         if path == duster then
-            links.hem_lift = 0.6
+            links.hem_lift = 0
         end
         assert(cloth.register_outfit(path, true, own, links))
     end

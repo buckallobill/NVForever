@@ -14,35 +14,6 @@ fn cloth_systems_are_absent_until_enabled() {
     assert!(!app.world().contains_resource::<ClothSystemsInstalled>());
 }
 
-#[test]
-fn weapon_fits_the_combined_shapes_before_posing_the_mount() {
-    let half = Vec3::new(2.0, 6.0, 3.0);
-    let shapes = [-6.0, 6.0].into_iter().map(|y| {
-        (Affine3A::from_translation(Vec3::Y * y), Aabb::from_min_max(-half, half))
-    });
-    let mount = Affine3A::from_scale_rotation_translation(
-        Vec3::splat(2.0), Quat::from_rotation_z(std::f32::consts::FRAC_PI_2), Vec3::Z,
-    );
-    let c = weapon_capsule(mount, shapes).unwrap();
-    assert!(c.a.distance(Vec3::new(20.0, 0.0, 1.0)) < 1e-4);
-    assert!(c.b.distance(Vec3::new(-20.0, 0.0, 1.0)) < 1e-4);
-    assert!((c.r - 4.0).abs() < 1e-5);
-    assert!(!c.thigh && c.fit == 0.0);
-}
-
-#[test]
-fn weapon_skips_missing_or_invalid_bounds_and_clamps_thin_and_wide_models() {
-    let id = Affine3A::IDENTITY;
-    assert!(weapon_capsule(id, std::iter::empty()).is_none());
-    let fit = |half: Vec3| weapon_capsule(id, std::iter::once((id, Aabb::from_min_max(-half, half))));
-    assert!(fit(Vec3::ZERO).is_none());
-    assert!(fit(Vec3::splat(f32::NAN)).is_none());
-    let short = fit(Vec3::Z * 0.25).unwrap();
-    assert_eq!((short.a, short.b, short.r), (Vec3::ZERO, Vec3::ZERO, 1.0));
-    let wide = fit(Vec3::new(20.0, 8.0, 6.0)).unwrap();
-    assert_eq!((wide.b, wide.r), (Vec3::X * 15.0, 5.0));
-}
-
 // Synthetic profiles for the grid and cylinder fixtures.
 pub(super) fn outfit() -> Outfit {
     Outfit {
@@ -203,30 +174,6 @@ fn disabling_cloth_restores_the_draw_and_retires_generated_joints() {
     assert!(world.get_entity(root).is_ok());
 }
 
-#[test]
-fn skin_samples_use_the_dominant_slot_and_its_bind_frame() {
-    let mut mesh = Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::RENDER_WORLD);
-    mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, vec![[1.0f32, 2.0, 3.0]; 2]);
-    mesh.insert_attribute(Mesh::ATTRIBUTE_JOINT_INDEX, VertexAttributeValues::Uint16x4(vec![[1, 0, 0, 0]; 2]));
-    mesh.insert_attribute(Mesh::ATTRIBUTE_JOINT_WEIGHT, vec![[0.2f32, 0.8, 0.0, 0.0], [0.0; 4]]);
-    let mut samples = vec![Vec::new(); 2];
-    let palette = [Some((1, Mat4::from_translation(Vec3::X))), Some((0, Mat4::IDENTITY))];
-    sample_skin(&mut samples, &mesh, &palette, None);
-    assert!(samples[0].is_empty());
-    assert_eq!(samples[1], [Vec3::new(2.0, 2.0, 3.0)]);
-}
-
-#[test]
-fn skin_radius_trims_outliers_and_ignores_vertices_beyond_the_segment() {
-    let a = Vec3::new(2.0, 1.0, 0.0);
-    let b = a + Vec3::Y * 10.0;
-    let mut points = vec![a + Vec3::new(4.0, 5.0, 0.0); 18];
-    points.extend([a + Vec3::Z * 6.0, a + Vec3::Z * 50.0, b + Vec3::new(100.0, 1.0, 0.0)]);
-    assert_eq!(skin_radius(&points, a, b), Some(6.0));
-    assert_eq!(skin_radius(&points, a, a), None);
-    assert_eq!(skin_radius(&[], a, b), None);
-}
-
 /// One coat bone resting close to the thigh gets the thigh capsule at its own rest
 /// distance; the others keep the whole capsule (a coat's front panel went
 /// through the thigh when one close bone shrank it for all).
@@ -241,25 +188,13 @@ fn a_close_bone_shrinks_the_thigh_only_for_itself() {
         bbx_half_width: None,
     };
     let rest = [None, Some((Vec3::new(3.0, 0.0, -10.0), 1.0)), Some((Vec3::new(10.0, 0.0, -10.0), 1.0))];
-    let by = lower_index(&skel).unwrap();
-    let (fitted, _) = fit_capsules(&skel, &rest, &by, &[vec![Vec3::new(7.0, 0.0, -10.0)]]);
-    assert_eq!(fitted[0].r, 7.0);
-    assert!(fitted[0].thigh);
-    let (caps, bone_r) = fit_capsules(&skel, &rest, &by, &[]);
+    let (caps, bone_r) = fit_capsules(&skel, &rest, &lower_index(&skel).unwrap());
     assert_eq!(caps.len(), 1);
     assert_eq!(caps[0].r, 5.6);
     assert_eq!(bone_r.len(), 3);
     assert_eq!(bone_r[0], 5.6);
     assert!((bone_r[1] - 1.96).abs() < 1e-4, "{}", bone_r[1]);
     assert_eq!(bone_r[2], 5.6);
-
-    // Turning the actor preserves the fit. Folding the thigh restores its radius.
-    let root = Affine3A::from_rotation_translation(Quat::from_rotation_x(1.0), Vec3::Y);
-    let hip = root.transform_point3(Vec3::ZERO);
-    let straight = caps[0].posed(root, hip, root.transform_point3(Vec3::NEG_Z * 20.0), 1.0);
-    let folded = caps[0].posed(root, hip, root.transform_point3(Vec3::X * 20.0), 1.0);
-    assert!((straight.fit - 1.0).abs() < 1e-5);
-    assert_eq!(folded.fit, 0.0);
 }
 
 #[test]

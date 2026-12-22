@@ -17,7 +17,7 @@ use bevy::mesh::{PrimitiveTopology, VertexAttributeValues};
 use bevy::pbr::MAX_JOINTS;
 use bevy::prelude::*;
 use bevy::transform::TransformSystems;
-use nvf_assets::actor::{ClothCandidate, LimbShape, PreparedSkeleton};
+use nvf_assets::actor::{ClothCandidate, PreparedSkeleton};
 use nvf_assets::model::{base_mesh, PlacedCloth, PlacedClothCandidate};
 use nvf_assets::{data::ClothPaths, GameData};
 use nvf_play::codemods::host_api::cloth::{
@@ -381,19 +381,7 @@ struct BodyCapsule {
     a_off: Vec3,
     b: usize,
     b_off: Vec3,
-    bind_axis: Vec3,
-    thigh: bool,
     r: f32,
-}
-
-impl BodyCapsule {
-    fn posed(&self, root: Affine3A, a: Vec3, b: Vec3, scale: f32) -> Capsule {
-        // A close fit in the bind pose need not follow a limb across the panel.
-        // Restore the full radius as it folds, ignoring turns of the whole actor.
-        let bind = root.transform_vector3(self.bind_axis).normalize_or_zero();
-        let fit = (b - a).try_normalize().map_or(1.0, |axis| axis.dot(bind).clamp(0.0, 1.0));
-        Capsule { a, b, r: self.r * scale, fit, thigh: self.thigh }
-    }
 }
 
 #[derive(Component)]
@@ -433,7 +421,7 @@ struct Job {
     iterations: u32,
 }
 
-// Fallback dimensions in rig units. Keep the two thighs adjacent for paired contact.
+// Body capsule radii in rig units.
 const BODY: &[(&str, &str, f32)] = &[
     ("bip01 pelvis", "bip01 spine1", 9.0),
     ("bip01 spine1", "bip01 spine2", 9.5),
@@ -497,124 +485,23 @@ fn mesh_weights(mesh: &Mesh) -> Option<SkinWeights<'_>> {
     Some((joints, weights))
 }
 
-/// Group original skin vertices by dominant skeleton node in skeleton bind space.
-/// Each draw has its own joint palette and mesh-to-skeleton transform.
-fn sample_skin(
-    samples: &mut [Vec<Vec3>],
-    mesh: &Mesh,
-    palette: &[Option<(usize, Mat4)>],
-    panel: Option<&Binding>,
-) {
-    let Some(VertexAttributeValues::Float32x3(points)) = attribute(mesh, Mesh::ATTRIBUTE_POSITION) else { return };
-    let Some((joints, weights)) = mesh_weights(mesh) else { return };
-    // Partition filtering can remove triangles without compacting vertices.
-    let used = mesh.indices().map(|indices| {
-        let mut used = vec![false; points.len()];
-        for index in indices.iter() {
-            if let Some(entry) = used.get_mut(index) {
-                *entry = true;
-            }
-        }
-        used
-    });
-    for (i, ((p, slots), ws)) in points.iter().zip(joints).zip(weights).enumerate() {
-        if used.as_ref().is_some_and(|used| !used[i]) {
-            continue;
-        }
-        if panel.is_some_and(|binding| binding.generated.weights[i].iter()
-            .any(|&(j, w)| usize::from(j) >= binding.nodes.len() && w > 0.0)) {
-            continue;
-        }
-        let Some((&slot, _)) = slots.iter().zip(ws).filter(|(_, w)| w.is_finite() && **w > 0.0)
-            .max_by(|a, b| a.1.total_cmp(b.1)) else { continue };
-        let Some(Some((node, frame))) = palette.get(usize::from(slot)) else { continue };
-        let point = frame.transform_point3(Vec3::from_array(*p));
-        if point.is_finite() {
-            samples[*node].push(point);
-        }
-    }
-}
-
-fn body_samples(
-    cand: &ClothCandidate,
-    binding: &Binding,
-    children: &Query<&Children>,
-    limbs: &Query<(&LimbShape, &SkinnedMesh, Option<&ClothCandidate>)>,
-    binds: &Assets<SkinnedMeshInverseBindposes>,
-) -> Vec<Vec<Vec3>> {
-    let bind = &cand.skel.bind_world;
-    let mut samples = vec![Vec::new(); bind.len()];
-    let shape = &cand.part.shapes[cand.shape];
-    if let Some(inverse) = shape.skin.as_ref().and_then(|(handle, _)| binds.get(handle)) {
-        let palette: Vec<_> = binding.nodes.iter().zip(inverse.iter())
-            .map(|(&node, &inv)| Some((node, Mat4::from(bind[node]) * inv))).collect();
-        sample_skin(&mut samples, &cand.cpu, &palette, Some(binding));
-    }
-    // Skinned parts are children of the skeleton root, including body draws
-    // that were never offered as cloth. Count material layers only once.
-    let Ok(draws) = children.get(cand.nodes[0]) else { return samples };
-    let nodes: HashMap<_, _> = cand.nodes.iter().copied().enumerate().map(|(i, e)| (e, i)).collect();
-    let mut seen = HashSet::from([Arc::as_ptr(&shape.cpu)]);
-    for entity in draws.iter() {
-        let Ok((limb, skin, candidate)) = limbs.get(entity) else { continue };
-        if limb.cap || limb.binds.as_ref() != Some(&skin.inverse_bindposes) || !seen.insert(Arc::as_ptr(&limb.cpu)) {
-            continue;
-        }
-        let Some(inverse) = binds.get(&skin.inverse_bindposes) else { continue };
-        let palette: Vec<_> = skin.joints.iter().zip(inverse.iter()).map(|(joint, &inv)| {
-            let &node = nodes.get(joint)?;
-            Some((node, Mat4::from(bind[node]) * inv))
-        }).collect();
-        let mesh = candidate.map_or(&limb.cpu, |c| &c.cpu);
-        sample_skin(&mut samples, mesh, &palette, None);
-    }
-    samples
-}
-
-/// Cover most of the skin while trimming isolated protrusions.
-const SKIN_PERCENTILE: usize = 95;
-
-/// Nearest-rank perpendicular distance within the segment's axial range.
-fn skin_radius(points: &[Vec3], a: Vec3, b: Vec3) -> Option<f32> {
-    let axis = b - a;
-    let length2 = axis.length_squared();
-    if length2 == 0.0 {
-        return None;
-    }
-    let mut distances: Vec<_> = points.iter().filter_map(|&p| {
-        let t = (p - a).dot(axis) / length2;
-        if !(0.0..=1.0).contains(&t) {
-            return None;
-        }
-        let d = (p - a - axis * t).length_squared();
-        d.is_finite().then_some(d)
-    }).collect();
-    let rank = (distances.len() * SKIN_PERCENTILE).div_ceil(100).checked_sub(1)?;
-    let (_, d, _) = distances.select_nth_unstable_by(rank, f32::total_cmp);
-    (*d > 0.0).then(|| d.sqrt())
-}
-
 /// Keep each link's rest clearance from a capsule without shrinking that capsule
 /// for links that already hang clear of it.
-fn fit_capsules(
-    skel: &PreparedSkeleton, rest: &[Option<(Vec3, f32)>], by: &HashMap<String, usize>, samples: &[Vec<Vec3>],
-) -> (Vec<BodyCapsule>, Vec<f32>) {
+fn fit_capsules(skel: &PreparedSkeleton, rest: &[Option<(Vec3, f32)>], by: &HashMap<String, usize>) -> (Vec<BodyCapsule>, Vec<f32>) {
     let mut out = Vec::new();
     let mut caps = Vec::new();
     let place = |i: usize, root: Vec3| skel.bind_world[i].inverse().transform_point3(root);
-    let mut add = |a: usize, pa: Vec3, b: usize, pb: Vec3, fallback: f32, thigh: bool| {
-        let r = samples.get(a).and_then(|points| skin_radius(points, pa, pb)).unwrap_or(fallback);
-        caps.push(Capsule { a: pa, b: pb, r, fit: 1.0, thigh });
-        let bind_axis = skel.bind_world[0].inverse().transform_vector3(pb - pa);
-        out.push(BodyCapsule { a, a_off: place(a, pa), b, b_off: place(b, pb), bind_axis, r, thigh });
+    let mut add = |a: usize, pa: Vec3, b: usize, pb: Vec3, r: f32| {
+        caps.push(Capsule { a: pa, b: pb, r });
+        out.push(BodyCapsule { a, a_off: place(a, pa), b, b_off: place(b, pb), r });
     };
     for &(a, b, r) in BODY {
         let (Some(&ia), Some(&ib)) = (by.get(a), by.get(b)) else { continue };
-        add(ia, skel.bind_world[ia].translation.into(), ib, skel.bind_world[ib].translation.into(), r, a == LEGS[0].0 || a == LEGS[1].0);
+        add(ia, skel.bind_world[ia].translation.into(), ib, skel.bind_world[ib].translation.into(), r);
     }
     if let Some(&h) = by.get("bip01 head") {
         let c = Vec3::from(skel.bind_world[h].translation) + Vec3::Z * SKULL_UP;
-        add(h, c, h, c, SKULL_R, false);
+        add(h, c, h, c, SKULL_R);
     }
     let mut bone_r = Vec::with_capacity(rest.len() * caps.len());
     for r in rest {
@@ -775,7 +662,6 @@ fn rig_generated(
     source_mesh: &Mesh3d,
     source_skin: &SkinnedMesh,
     binding: &Binding,
-    samples: &[Vec<Vec3>],
     params: Drape,
     root: Affine3A,
     label: String,
@@ -832,7 +718,7 @@ fn rig_generated(
         });
     }
     let rest_pts: Vec<_> = rig.bones.iter().zip(&rests).map(|(b, r)| b.dynamic.then(|| (Vec3::from(r.translation), b.radius))).collect();
-    let (capsules, bone_r) = fit_capsules(&cand.skel, &rest_pts, &by, samples);
+    let (capsules, bone_r) = fit_capsules(&cand.skel, &rest_pts, &by);
     commands.entity(entity).insert((
         Mesh3d(binding.mesh.clone()),
         SkinnedMesh { inverse_bindposes: binding.binds.clone(), joints: entities.clone() },
@@ -934,8 +820,6 @@ fn rig_candidates(
     mut meshes: ResMut<Assets<Mesh>>,
     mut binds: ResMut<Assets<SkinnedMeshInverseBindposes>>,
     draws: Draws<'_, '_>,
-    children: Query<&Children>,
-    limbs: Query<(&LimbShape, &SkinnedMesh, Option<&ClothCandidate>)>,
     roots: Query<&GlobalTransform>,
     cells: Query<&nvf_play::RenderCell>,
     parents: Query<&ChildOf>,
@@ -1123,8 +1007,7 @@ fn rig_candidates(
             });
             let binding = entry.as_ref().map_err(|(reason, _)| *reason)?;
             let skin = skin.ok_or("no skin")?;
-            let samples = body_samples(cand, binding, &children, &limbs, &binds);
-            rig_generated(&mut commands, entity, cand, mesh, skin, binding, &samples, tuning.drape, root, format!("{} {name:?}", cand.path))
+            rig_generated(&mut commands, entity, cand, mesh, skin, binding, tuning.drape, root, format!("{} {name:?}", cand.path))
         });
         match result {
             Ok(rig) => {
@@ -1184,70 +1067,6 @@ fn jumped(root: Affine3A, pos: Vec3, facing: Vec3, angle: f32) -> bool {
         || (facing != Vec3::ZERO && forward != Vec3::ZERO && forward.angle_between(facing).to_degrees() > angle)
 }
 
-/// Fit the union in Weapon space, so turning the actor cannot change the long axis.
-/// The rounded ends stop at the box ends. Short models collapse to a sphere.
-fn weapon_capsule(node: Affine3A, shapes: impl Iterator<Item = (Affine3A, Aabb)>) -> Option<Capsule> {
-    let (lo, hi) = shapes.filter_map(|(local, bounds)| {
-        let h = Vec3::from(bounds.half_extents);
-        if h.min_element() < 0.0 || !h.is_finite() || h == Vec3::ZERO {
-            return None;
-        }
-        let center = local.transform_point3(bounds.center.into());
-        // Project the three half-axes onto the attachment frame.
-        let half = local.transform_vector3(Vec3::X * h.x).abs()
-            + local.transform_vector3(Vec3::Y * h.y).abs()
-            + local.transform_vector3(Vec3::Z * h.z).abs();
-        let (lo, hi) = (center - half, center + half);
-        (lo.is_finite() && hi.is_finite() && lo != hi).then_some((lo, hi))
-    }).reduce(|(lo, hi), (a, b)| (lo.min(a), hi.max(b)))?;
-    let half = (hi - lo) * 0.5;
-    if !half.is_finite() {
-        return None;
-    }
-    let axis = if half.x >= half.y && half.x >= half.z {
-        Vec3::X
-    } else if half.y >= half.z {
-        Vec3::Y
-    } else {
-        Vec3::Z
-    };
-    // In rig units, give thin blades some clearance and limit bulky grips.
-    let radius = half.min_element().clamp(1.0, 5.0);
-    let offset = axis * (half.max_element() - radius).max(0.0);
-    let center = lo + half;
-    let a = node.transform_point3(center - offset);
-    let b = node.transform_point3(center + offset);
-    let r = radius * node.matrix3.x_axis.length();
-    (a.is_finite() && b.is_finite() && (b - a).length_squared().is_finite() && r.is_finite() && r > 0.0)
-        .then_some(Capsule { a, b, r, fit: 0.0, thigh: false })
-}
-
-type WeaponQueries<'w, 's> = (
-    Query<'w, 's, &'static crate::weapons::WeaponHold>,
-    Query<'w, 's, (&'static Children, Option<&'static Visibility>)>,
-    Query<'w, 's, (&'static Aabb, &'static Visibility), With<crate::weapons::HeldWeapon>>,
-);
-
-fn attached_weapon(rig: &ClothRig, transforms: &JointTransforms, weapons: &WeaponQueries) -> Option<Capsule> {
-    let (holds, mounts, shapes) = weapons;
-    let hold = holds.get(rig.root).ok()?;
-    let node = *rig.nodes.get(hold.stance.weapon_node)?;
-    let (children, visibility) = mounts.get(node).ok()?;
-    if hold.body || visibility == Some(&Visibility::Hidden) {
-        return None;
-    }
-    // spawn_model parents rigid shapes directly to Weapon. It follows the hand
-    // or holster, while accessories on separate bones stay out of this union.
-    let world = transforms.get(node).ok()?.1.affine();
-    weapon_capsule(world, children.iter().filter_map(|child| {
-        let (bounds, visibility) = shapes.get(child).ok()?;
-        if *visibility == Visibility::Hidden {
-            return None;
-        }
-        Some((transforms.get(child).ok()?.0.compute_affine(), *bounds))
-    }))
-}
-
 /// Gather the driven pose, solve independently, then publish before bounds extraction.
 #[allow(clippy::too_many_arguments)]
 fn simulate(
@@ -1259,7 +1078,6 @@ fn simulate(
     cameras: ClothCamera<'_, '_>,
     mut rigs: Query<&mut ClothRig>,
     mut transforms: JointTransforms<'_, '_>,
-    weapons: WeaponQueries<'_, '_>,
 ) {
     if rigs.is_empty() {
         return;
@@ -1323,16 +1141,12 @@ fn simulate(
         rig.last_root = Some((pos, facing));
         let collide = by_root.iter().any(|&(e, _)| e == rig.root);
         let capsules = if collide {
-            let weapon = attached_weapon(rig, &transforms, &weapons);
-            let mut posed = Vec::with_capacity(rig.capsules.len() + usize::from(weapon.is_some()));
-            posed.extend(rig.capsules.iter().map(|c| {
+            rig.capsules.iter().map(|c| {
                 let ends = transforms.get(rig.nodes[c.a]).ok().zip(transforms.get(rig.nodes[c.b]).ok());
-                ends.map_or(Capsule { a: Vec3::ZERO, b: Vec3::ZERO, r: 0.0, fit: 1.0, thigh: c.thigh }, |(a, b)| {
-                    c.posed(root, a.1.transform_point(c.a_off), b.1.transform_point(c.b_off), scale)
+                ends.map_or(Capsule { a: Vec3::ZERO, b: Vec3::ZERO, r: 0.0 }, |(a, b)| {
+                    Capsule { a: a.1.transform_point(c.a_off), b: b.1.transform_point(c.b_off), r: c.r * scale }
                 })
-            }));
-            posed.extend(weapon);
-            posed
+            }).collect()
         } else {
             Vec::new()
         };
@@ -1348,7 +1162,7 @@ fn simulate(
         let Some(job) = rig.job.take() else { return };
         let env = Env {
             gravity: if rig.placed.is_some() { Vec3::ZERO } else { Vec3::NEG_Y * GRAVITY },
-            wind, capsules: &job.capsules, body_count: rig.capsules.len(), bone_r: &rig.bone_r,
+            wind, capsules: &job.capsules, bone_r: &rig.bone_r,
             ground: job.ground, scale: job.scale, iterations: job.iterations, min_fps: 100.0, max_substeps: 4,
         };
         if rig.state.step_with_drop(&rig.rig, &job.driven, &env, dt, job.waist_drop) {

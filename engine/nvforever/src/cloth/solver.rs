@@ -21,11 +21,7 @@ const MAX_SPRING_SHARE: f32 = 0.5;
 /// system starts over at rest [design].
 const BLOWN: f32 = 6.0;
 /// How far past its rest length a joint may be left at the end of a substep.
-const MAX_STRETCH: f32 = 1.02;
-/// Anchor travel in rig units per frame before the chain starts following its skin.
-const REANCHOR_TRAVEL: f32 = 2.0;
-const MAX_REANCHOR_SHARE: f32 = 0.75;
-const CONTACT_RETRIES: usize = 8;
+const UNSTRETCHED: f32 = 1.02;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Bone {
@@ -72,16 +68,12 @@ pub struct Link {
     pub kind: LinkKind,
 }
 
-/// A body or weapon capsule in world space.
+/// A body capsule in world space.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Capsule {
     pub a: Vec3,
     pub b: Vec3,
     pub r: f32,
-    /// Fraction of the bind-pose radius reduction still applicable.
-    pub fit: f32,
-    /// The two hip-to-knee segments are adjacent in the body list.
-    pub thigh: bool,
 }
 
 impl Capsule {
@@ -94,38 +86,6 @@ impl Capsule {
         }
         self.a + ab * ((p - self.a).dot(ab) / l2).clamp(0.0, 1.0)
     }
-}
-
-/// Close the valley between touching thighs before either radial projection
-/// can drive a point through the opposite leg. Preserve its side of the
-/// posed thigh plane, with a deterministic direction on the midline.
-fn between_thighs(p: Vec3, left: &Capsule, right: &Capsule, lr: f32, rr: f32) -> Vec3 {
-    let l = left.closest(p);
-    let r = right.closest(p);
-    let span = r - l;
-    let width2 = span.length_squared();
-    let across = (p - l).dot(span);
-    if width2 <= 0.0 || width2 > (lr + rr).powi(2) || !(0.0..=width2).contains(&across) {
-        return p;
-    }
-    if p.distance_squared(l + span * (across / width2)) >= lr.max(rr).powi(2) {
-        return p;
-    }
-    let along = (left.b - left.a) + (right.b - right.a);
-    let Some(mut normal) = span.cross(along).try_normalize() else { return p };
-    if (p - l).dot(normal) < 0.0 {
-        normal = -normal;
-    }
-    // For skew thighs the closest axis points may move as we project.
-    // Clear a support plane of each cylinder perpendicular to its own axis.
-    let clearance = |c: &Capsule, radius: f32| {
-        let axis = (c.b - c.a).normalize_or_zero();
-        let radial = normal - axis * normal.dot(axis);
-        let end = (c.a - p).dot(normal).max((c.b - p).dot(normal)) + radius;
-        let Some(n) = radial.try_normalize() else { return end };
-        end.min((radius - (p - c.a).dot(n)) / n.dot(normal))
-    };
-    p + normal * clearance(left, lr).max(clearance(right, rr)).max(0.0)
 }
 
 #[derive(Debug, Clone)]
@@ -165,8 +125,9 @@ pub struct Rig {
     child: Vec<Option<usize>>,
     /// Per link, the rest distance between its bones (rig units).
     rest_len: Vec<f32>,
-    /// Child, parent and rest distance for every free bone, parents first.
-    unstretch: Vec<(usize, usize, f32)>,
+    /// The joint links whose first bone is simulated, nearest the root first: the last
+    /// pass of each substep takes the stretch out of them in this order.
+    unstretch: Vec<usize>,
 }
 
 impl Rig {
@@ -176,17 +137,23 @@ impl Rig {
     pub fn new(bones: Vec<Bone>, links: Vec<Link>, rest: &[Affine3A]) -> Rig {
         let n = bones.len();
         let mut child = vec![None; n];
-        let mut unstretch = Vec::new();
         for (i, b) in bones.iter().enumerate() {
-            if let Some(p) = b.parent.filter(|&p| p < i) {
-                child[p].get_or_insert(i);
-                if b.dynamic {
-                    unstretch.push((i, p, (rest[i].translation - rest[p].translation).length()));
+            if let Some(p) = b.parent {
+                if p < i && child[p].is_none() {
+                    child[p] = Some(i);
                 }
             }
         }
         let links: Vec<Link> = links.into_iter().filter(|l| l.a < n && l.b < n && l.a != l.b && (bones[l.a].dynamic || bones[l.b].dynamic)).collect();
         let rest_len = links.iter().map(|l| (rest[l.a].translation - rest[l.b].translation).length()).collect();
+        let mut depth = vec![0usize; n];
+        for (i, b) in bones.iter().enumerate() {
+            if let Some(p) = b.parent.filter(|&p| p < i) {
+                depth[i] = depth[p] + 1;
+            }
+        }
+        let mut unstretch: Vec<usize> = (0..links.len()).filter(|&li| matches!(links[li].kind, LinkKind::Joint { .. }) && bones[links[li].a].dynamic).collect();
+        unstretch.sort_by_key(|&li| depth[links[li].a]);
         Rig { bones, links, child, rest_len, unstretch, hem_lift: None }
     }
 
@@ -217,9 +184,7 @@ pub struct Env<'a> {
     /// World-space acceleration of the wind on a bone of wind factor 1.
     pub wind: Vec3,
     pub capsules: &'a [Capsule],
-    /// Width of each body row. Any appended contacts always use their own radius.
-    pub body_count: usize,
-    /// Per bone and body capsule (`bone * body_count + capsule`), the capsule's radius for
+    /// Per bone and capsule (`bone * capsules.len() + capsule`), the capsule's radius for
     /// that bone in rig units, when it is less than the capsule's own: a bone resting
     /// close to the body is held no closer than it rests. Empty: every bone gets `r`.
     pub bone_r: &'a [f32],
@@ -392,27 +357,8 @@ impl State {
         let spring = |k: f32| (k * SPRING_SCALE * h * h).clamp(0.0, MAX_SPRING_SHARE);
         let prev = std::mem::take(&mut self.prev_driven);
         let mut pose = driven.to_vec();
-        // A caller may supply only the driven prefix. Compose the full unsimulated
-        // pose in parent order and inherit the nearest anchor's frame travel.
-        pose.resize(rig.bones.len(), Affine3A::IDENTITY);
-        let mut follow = vec![0.0; rig.bones.len()];
-        let threshold = REANCHOR_TRAVEL * env.scale;
-        for (i, b) in rig.bones.iter().enumerate() {
-            if !b.driven {
-                pose[i] = b.parent.map_or(b.rest_local, |p| pose[p] * b.rest_local);
-            }
-            if b.dynamic {
-                if let Some(p) = b.parent {
-                    follow[i] = follow[p];
-                }
-            } else if rig.child[i].is_some() {
-                let travel = self.pos[i].distance(pose[i].translation.into());
-                if travel > threshold {
-                    let t = 1.0 - threshold / travel;
-                    let share = MAX_REANCHOR_SHARE * t * t * (3.0 - 2.0 * t);
-                    follow[i] = 1.0 - (1.0 - share).powf(1.0 / n as f32);
-                }
-            }
+        if rig.hem_lift.is_some() {
+            pose.resize(rig.bones.len(), Affine3A::IDENTITY);
         }
         let mut start = vec![Vec3::ZERO; rig.bones.len()];
         for s in 0..n {
@@ -420,8 +366,6 @@ impl State {
             for (i, b) in rig.bones.iter().enumerate() {
                 if b.driven {
                     pose[i] = lerp_affine(&prev[i], &driven[i], t);
-                } else if let Some(p) = b.parent {
-                    pose[i] = pose[p] * b.rest_local;
                 }
             }
             self.place_kinematic(rig, &pose);
@@ -430,12 +374,6 @@ impl State {
             for (i, b) in rig.bones.iter().enumerate() {
                 if !b.dynamic {
                     continue;
-                }
-                // Move the velocity baseline too, so following the anchor cannot
-                // launch the hem when the pose stops changing.
-                if follow[i] > 0.0 {
-                    self.pos[i] = self.pos[i].lerp(pose[i].translation.into(), follow[i]);
-                    self.vel[i] *= 1.0 - follow[i];
                 }
                 let keep = (1.0 - b.damping).clamp(0.0, 1.0).powf(h);
                 self.vel[i] = self.vel[i] * keep + (env.gravity + env.wind * b.wind) * h;
@@ -462,11 +400,18 @@ impl State {
                 }
             }
             let travel = (self.prev_drop + (drop - self.prev_drop) * t) * env.scale;
+            let lift = rig.hem_lift.as_ref().filter(|_| travel > 0.0);
+            if lift.is_some() {
+                // Compose the unsimulated pose for the raised targets.
+                for (i, b) in rig.bones.iter().enumerate().filter(|(_, b)| !b.driven) {
+                    pose[i] = b.parent.map_or(b.rest_local, |p| pose[p] * b.rest_local);
+                }
+            }
             for _ in 0..env.iterations.max(1) {
                 for (li, l) in rig.links.iter().enumerate() {
                     self.solve(rig, li, l, env.scale);
                 }
-                if let Some(lift) = &rig.hem_lift {
+                if let Some(lift) = lift {
                     lift.apply(&mut self.pos, &pose, travel);
                 }
                 self.collide(rig, env);
@@ -474,21 +419,13 @@ impl State {
             }
             // A few iterations leave a long chain stretched after a hard jerk of its root:
             // take what is left out of the joints from the root outward.
-            for &(i, p, rest) in &rig.unstretch {
-                let parent = self.pos[p];
-                let limit = rest * env.scale * MAX_STRETCH;
-                // Clamping toward the parent can undo contact. Alternate the two
-                // projections on this child only, keeping the hard length bound
-                // even if the parent is buried too deep for both to be feasible.
-                for retry in 0..=CONTACT_RETRIES {
-                    let d = self.pos[i] - parent;
-                    if d.length_squared() <= limit * limit {
-                        break;
-                    }
-                    self.pos[i] = parent + d.clamp_length_max(limit);
-                    if retry == CONTACT_RETRIES || !self.collide_one(i, &rig.bones[i], env) {
-                        break;
-                    }
+            for &li in &rig.unstretch {
+                let l = &rig.links[li];
+                let d = self.pos[l.a] - self.pos[l.b];
+                let len = d.length();
+                let rest = rig.rest_len[li] * env.scale;
+                if len > rest * UNSTRETCHED {
+                    self.pos[l.a] = self.pos[l.b] + d / len * rest * UNSTRETCHED;
                 }
             }
             self.update_turns(rig);
@@ -570,56 +507,33 @@ impl State {
 
     fn collide(&mut self, rig: &Rig, env: &Env) {
         for (i, b) in rig.bones.iter().enumerate() {
-            if b.dynamic {
-                self.collide_one(i, b, env);
+            if !b.dynamic {
+                continue;
             }
-        }
-    }
-
-    fn collide_one(&mut self, i: usize, b: &Bone, env: &Env) -> bool {
-        let before = self.pos[i];
-        let r = b.radius * env.scale;
-        if b.collide_body {
-            let n = env.body_count;
-            let radius = |ci: usize, c: &Capsule| {
-                if ci >= n {
-                    return c.r;
-                }
-                env.bone_r.get(i * n + ci).map_or(c.r, |&br| {
-                    c.r - c.fit * (c.r - br * env.scale).max(0.0)
-                })
-            };
-            for (ci, c) in env.capsules.iter().enumerate() {
-                let cr = radius(ci, c);
-                if cr <= 0.0 {
-                    continue;
-                }
-                if let Some(other) = env.capsules.get(ci + 1).filter(|next| c.thigh && next.thigh) {
-                    let other_r = radius(ci + 1, other);
-                    if other_r > 0.0 {
-                        self.pos[i] = between_thighs(self.pos[i], c, other, cr + r, other_r + r);
+            let r = b.radius * env.scale;
+            if b.collide_body {
+                let n = env.capsules.len();
+                for (ci, c) in env.capsules.iter().enumerate() {
+                    let cr = env.bone_r.get(i * n + ci).map_or(c.r, |&br| c.r.min(br * env.scale));
+                    if cr <= 0.0 {
+                        continue;
+                    }
+                    let at = c.closest(self.pos[i]);
+                    let d = self.pos[i] - at;
+                    let len = d.length();
+                    let min = cr + r;
+                    if len < min {
+                        let out = if len > 1e-6 { d / len } else { Vec3::Y };
+                        self.pos[i] = at + out * min;
                     }
                 }
-                let at = c.closest(self.pos[i]);
-                let d = self.pos[i] - at;
-                let len = d.length();
-                let min = cr + r;
-                if len < min {
-                    let out = if len > 1e-6 {
-                        d / len
-                    } else {
-                        (c.b - c.a).try_normalize().map_or(Vec3::Y, |axis| axis.any_orthonormal_vector())
-                    };
-                    self.pos[i] = at + out * min;
+            }
+            if let Some(g) = env.ground.filter(|_| b.collide_ground) {
+                if self.pos[i].y < g + r {
+                    self.pos[i].y = g + r;
                 }
             }
         }
-        if let Some(g) = env.ground.filter(|_| b.collide_ground) {
-            if self.pos[i].y < g + r {
-                self.pos[i].y = g + r;
-            }
-        }
-        self.pos[i] != before
     }
 }
 
@@ -642,64 +556,7 @@ mod tests {
     }
 
     fn env(capsules: &[Capsule]) -> Env<'_> {
-        Env { gravity: Vec3::new(0.0, -686.7, 0.0), wind: Vec3::ZERO, capsules, body_count: capsules.len(), bone_r: &[], ground: None, scale: 1.0, iterations: 10, min_fps: 100.0, max_substeps: 4 }
-    }
-
-    #[test]
-    fn weapon_pushout_preserves_body_rows_and_uses_full_radius() {
-        let (rig, _) = chain(2, 10.0, 0.0);
-        let body = Capsule { a: -Vec3::Y, b: Vec3::Y, r: 5.0, fit: 1.0, thigh: false };
-        let weapon = Capsule { a: Vec3::X * 8.0, b: Vec3::X * 12.0, r: 2.0, fit: 0.0, thigh: false };
-        let caps = [body, weapon];
-        let mut e = env(&caps);
-        e.body_count = 1;
-        e.bone_r = &[5.0, 1.0, 0.0];
-        let mut state = State { pos: vec![Vec3::ZERO, Vec3::X, Vec3::X * 10.0], ..State::default() };
-        state.collide(&rig, &e);
-        assert_eq!(state.pos[1], Vec3::X * 1.5);
-        let p = state.pos[2];
-        assert!(p.is_finite() && (p.distance(weapon.closest(p)) - 2.5).abs() < 1e-5);
-    }
-
-    #[test]
-    fn crouched_thighs_eject_the_midline_and_preserve_either_side() {
-        let (rig, _) = chain(1, 10.0, 0.0);
-        let thigh = |x| Capsule {
-            a: Vec3::new(x, 10.0, 0.0), b: Vec3::new(x, 10.0, -20.0),
-            r: 5.0, fit: 0.0, thigh: true,
-        };
-        let caps = [thigh(-4.0), thigh(4.0)];
-        let mut e = env(&caps);
-        e.bone_r = &[5.0, 5.0, 2.0, 2.0];
-        let center = Vec3::new(0.0, 10.0, -10.0);
-        for dy in [0.0, -0.25, 0.25] {
-            let mut state = State { pos: vec![Vec3::ZERO, center + Vec3::Y * dy], ..State::default() };
-            assert!(state.collide_one(1, &rig.bones[1], &e));
-            let p = state.pos[1];
-            assert!(p.is_finite() && p.x.abs() < 1e-5);
-            assert!((p.y - center.y) * dy >= 0.0);
-            for c in caps {
-                assert!(p.distance(c.closest(p)) >= c.r + rig.bones[1].radius - 1e-5);
-            }
-        }
-        assert_eq!(between_thighs(center, &thigh(-8.0), &thigh(8.0), 5.5, 5.5), center);
-        // With full bind clearance reduction the same pair has an open gap.
-        let straight = caps.map(|c| Capsule { fit: 1.0, ..c });
-        let mut reduced = env(&straight);
-        reduced.bone_r = e.bone_r;
-        let mut state = State { pos: vec![Vec3::ZERO, center], ..State::default() };
-        assert!(!state.collide_one(1, &rig.bones[1], &reduced));
-    }
-
-    #[test]
-    fn skew_thighs_clear_both_axes_after_the_closest_points_move() {
-        let left = Capsule { a: Vec3::new(-3.0, 0.0, 8.0), b: Vec3::new(-3.0, 0.0, -8.0), r: 5.0, fit: 0.0, thigh: true };
-        let right = Capsule { a: Vec3::new(3.0, 4.0, 8.0), b: Vec3::new(3.0, -4.0, -8.0), r: 6.0, ..left };
-        let p = between_thighs(Vec3::ZERO, &left, &right, left.r, right.r);
-        assert!(p.is_finite());
-        for c in [left, right] {
-            assert!(p.distance(c.closest(p)) >= c.r - 1e-5);
-        }
+        Env { gravity: Vec3::new(0.0, -686.7, 0.0), wind: Vec3::ZERO, capsules, bone_r: &[], ground: None, scale: 1.0, iterations: 10, min_fps: 100.0, max_substeps: 4 }
     }
 
     fn hanging_hem(lift: Option<f32>, drop: f32) -> State {
@@ -833,7 +690,7 @@ mod tests {
     fn bones_stay_out_of_capsules_and_off_the_ground() {
         let (rig, _) = chain(4, 5.0, 0.0);
         let driven = vec![Affine3A::IDENTITY; 5];
-        let caps = [Capsule { a: Vec3::new(10.0, -30.0, 0.0), b: Vec3::new(10.0, 0.0, 0.0), r: 3.0, fit: 1.0, thigh: false }];
+        let caps = [Capsule { a: Vec3::new(10.0, -30.0, 0.0), b: Vec3::new(10.0, 0.0, 0.0), r: 3.0 }];
         let mut e = env(&caps);
         e.ground = Some(-12.0);
         let mut s = State::default();
@@ -854,7 +711,7 @@ mod tests {
         let (rig, _) = chain(4, 5.0, 0.0);
         let driven = vec![Affine3A::IDENTITY; 5];
         // A thigh across the chain's hanging line, 3 below the root; bone 1 rests 1 from it.
-        let caps = [Capsule { a: Vec3::new(0.0, -8.0, -20.0), b: Vec3::new(0.0, -8.0, 20.0), r: 6.0, fit: 1.0, thigh: false }];
+        let caps = [Capsule { a: Vec3::new(0.0, -8.0, -20.0), b: Vec3::new(0.0, -8.0, 20.0), r: 6.0 }];
         let bone_r = [6.0, 0.5, 6.0, 6.0, 6.0];
         let mut e = env(&caps);
         e.bone_r = &bone_r;
@@ -893,68 +750,40 @@ mod tests {
     }
 
     #[test]
-    fn fast_anchor_travel_blends_a_swung_bone_toward_skin_without_snapping() {
+    fn a_fast_waist_drop_keeps_the_swung_bone_out_of_the_skin_rest_axis() {
         let (rig, rest) = chain(1, 5.0, 0.0);
         let mut e = env(&[]);
         e.gravity = Vec3::ZERO;
-        let swing = |travel| {
-            let mut s = State::default();
-            s.reset(&rig, &rest);
-            s.pos[1] = Vec3::Y * 5.0;
-            let root = Affine3A::from_translation(Vec3::Z * travel);
-            assert!(!s.step(&rig, &[root, Affine3A::IDENTITY], &e, 0.01));
-            s.pos[1].x
-        };
-        assert_eq!(swing(REANCHOR_TRAVEL), 0.0);
-        let x = swing(2.0 * REANCHOR_TRAVEL);
-        assert!(x > 0.0 && x < 5.0);
+        let mut state = State::default();
+        state.reset(&rig, &rest);
+        state.pos[1] = Vec3::Z * 5.0;
+        let waist = Affine3A::from_translation(Vec3::NEG_Y * 4.0);
+
+        assert!(!state.step(&rig, &[waist], &e, 0.01));
+
+        let offset = state.pos[1] - state.pos[0];
+        assert!(offset.x.abs() < 1e-5, "swung toward the bind axis: {offset:?}");
+        assert!(offset.z > 0.0);
     }
 
     #[test]
-    fn a_crouch_keeps_the_chain_clear_and_returns_to_hang() {
-        let (rig, mut driven) = chain(4, 5.0, 0.0);
-        let mut s = State::default();
-        let mut contacted = false;
-        for frame in 0..=606 {
-            let t = frame.min(6) as f32 / 6.0;
-            let hip = Vec3::NEG_Y * (20.0 * t);
-            let quarter = std::f32::consts::FRAC_PI_2;
-            driven[0] = Affine3A::from_rotation_translation(Quat::from_rotation_z(-quarter), hip);
-            // Sweep across the hanging line, offset in Z so contact pushes sideways.
-            let a = hip + Vec3::new(-4.0, 0.0, 1.8);
-            let b = a + Quat::from_rotation_z(quarter * t) * Vec3::NEG_Y * 20.0;
-            let cap = Capsule { a, b, r: 2.0, fit: 1.0, thigh: false };
-            assert!(!s.step(&rig, &driven, &env(&[cap]), 1.0 / 60.0));
-            for (i, &p) in s.pos.iter().enumerate().skip(1) {
-                assert!(p.is_finite() && s.vel[i].is_finite());
-                assert!(s.world[i].to_cols_array().iter().all(|v| v.is_finite()));
-                assert!(p.distance(s.pos[i - 1]) <= 5.0 * MAX_STRETCH + 1e-4);
-                let clearance = p.distance(cap.closest(p)) - cap.r - rig.bones[i].radius;
-                assert!(clearance >= -1e-3, "frame {frame}, bone {i}: {clearance}");
-                // Only the capsule can impart motion out of the XY plane.
-                contacted |= frame <= 6 && p.z < -1e-3;
-            }
-        }
-        assert!(contacted);
-        for (i, &p) in s.pos.iter().enumerate().skip(1) {
-            let hang = s.pos[0] + Vec3::NEG_Y * (5.0 * i as f32);
-            assert!(p.distance(hang) < 1.0, "bone {i}: {p:?}");
-        }
-    }
-
-    #[test]
-    fn final_stretch_clamp_preserves_capsule_contact() {
+    fn a_stretched_joint_uses_one_final_projection_after_contact() {
         let (rig, driven) = chain(1, 5.0, 0.0);
         let center = Vec3::new(4.5, -1.5, 0.0);
-        let caps = [Capsule { a: center, b: center, r: 1.5, fit: 1.0, thigh: false }];
+        let caps = [Capsule { a: center, b: center, r: 1.5 }];
         let mut e = env(&caps);
         e.gravity = Vec3::ZERO;
         e.iterations = 1;
-        let mut s = State::default();
-        s.reset(&rig, &driven);
-        assert!(!s.step(&rig, &driven, &e, 0.01));
-        assert!(s.pos[1].length() <= 5.0 * MAX_STRETCH + 1e-5);
-        assert!(s.pos[1].distance(center) >= caps[0].r + rig.bones[1].radius - 1e-5);
+        let mut state = State::default();
+        state.reset(&rig, &driven);
+
+        assert!(!state.step(&rig, &driven, &e, 0.01));
+
+        let reach = caps[0].r + rig.bones[1].radius;
+        let pushout = center + (Vec3::X * 5.0 - center).normalize() * reach;
+        assert!(pushout.length() > 5.0 * UNSTRETCHED);
+        let expected = pushout.normalize() * (5.0 * UNSTRETCHED);
+        assert!(state.pos[1].distance(expected) < 1e-5);
     }
 
     #[test]
