@@ -18,6 +18,11 @@ use nvf_coop::net::{pose_bone_id, pose_bone_name, RiderPose, MAX_POSE_BONES};
 
 /// The bone whose translation carries the root offset.
 const ROOT_BONE: &str = "Bip01 Pelvis";
+/// The bone above both the pelvis and the spine. A pose that moves the whole body moves
+/// this one, and then the pose's root offset is its offset.
+const CARRIER_BONE: &str = "Bip01 NonAccum";
+/// Game units a bone has to be from its rest place to count as moved.
+const MOVED: f32 = 0.05;
 /// The override key the stand-ins' poses are written under.
 const KEY: &str = "coop-rider-pose";
 
@@ -39,25 +44,35 @@ pub(crate) struct RiderPuppets {
 pub(crate) type BodyBone<'a> = (u32, &'a str, Transform);
 
 /// The pose to send from the bones a mod wrote this frame: `(bone name, local transform)`.
-/// The root offset is the pelvis's translation against its rest place (`rest_of` gives a
+/// The root offset is one bone's translation against its rest place (`rest_of` gives a
 /// bone's rest transform by name), so the other side lays the same place whatever its
-/// animation is. Bones the wire has no id for are left out (the rest of the body keeps the
-/// engine's own animation on the other side). `None` when nothing is left.
+/// animation is: the carrier's when the pose is carried there (the pose then lists the
+/// carrier), the pelvis's otherwise (the carrier is then left out). Bones the wire has no id
+/// for are left out (the rest of the body keeps the engine's own animation on the other
+/// side). `None` when nothing is left.
 pub(crate) fn pose_to_send<'a>(writes: impl IntoIterator<Item = (&'a str, Transform)>, rest_of: impl Fn(&str) -> Option<Transform>) -> Option<RiderPose> {
     let mut bones: Vec<(u8, [f32; 4])> = Vec::new();
-    let mut root = [0.0; 3];
+    let (mut pelvis, mut carrier) = (None, None);
     for (name, local) in writes {
         let Some(id) = pose_bone_id(name) else { continue };
         if name == ROOT_BONE {
-            if let Some(rest) = rest_of(name) {
-                root = (local.translation - rest.translation).to_array();
-            }
+            pelvis = rest_of(name).map(|rest| local.translation - rest.translation);
+        } else if name == CARRIER_BONE {
+            carrier = rest_of(name).map(|rest| local.translation - rest.translation);
         }
         bones.push((id, local.rotation.to_array()));
     }
+    let moved = |offset: Option<Vec3>| offset.is_some_and(|o| !o.is_finite() || o.length() > MOVED);
+    let root = if carrier.is_some() && (moved(carrier) || !moved(pelvis)) {
+        carrier
+    } else {
+        let id = pose_bone_id(CARRIER_BONE);
+        bones.retain(|(b, _)| Some(*b) != id);
+        pelvis
+    };
     bones.sort_by_key(|(id, _)| *id);
     bones.truncate(MAX_POSE_BONES);
-    RiderPose::new(root, 0.0, &bones)
+    RiderPose::new(root.unwrap_or(Vec3::ZERO).to_array(), 0.0, &bones)
 }
 
 /// The local transforms to lay on a body for `pose`: for each carried bone the body has, the
@@ -66,6 +81,8 @@ pub(crate) fn pose_to_send<'a>(writes: impl IntoIterator<Item = (&'a str, Transf
 pub(crate) fn locals_to_lay<'a>(pose: &RiderPose, body: impl IntoIterator<Item = BodyBone<'a>>, current: impl Fn(u32) -> Option<Transform>) -> Vec<(u32, Transform)> {
     let body: Vec<BodyBone> = body.into_iter().collect();
     let offset = Vec3::from_array(pose.root_offset());
+    let carried = pose.bones().iter().any(|b| pose_bone_name(b.bone) == Some(CARRIER_BONE));
+    let root_bone = if carried { CARRIER_BONE } else { ROOT_BONE };
     pose.bones()
         .iter()
         .filter_map(|pb| {
@@ -74,8 +91,11 @@ pub(crate) fn locals_to_lay<'a>(pose: &RiderPose, body: impl IntoIterator<Item =
             let mut local = current(index).unwrap_or(rest);
             let rotation = Quat::from_array(pb.rotation());
             local.rotation = if rotation.is_finite() { rotation.normalize() } else { return None };
-            if name == ROOT_BONE {
+            if name == root_bone {
                 local.translation = rest.translation + offset;
+            } else if name == ROOT_BONE {
+                // The carrier holds the move: the pelvis sits where the body has it at rest.
+                local.translation = rest.translation;
             }
             Some((index, local))
         })
@@ -192,5 +212,25 @@ mod tests {
         let laid = locals_to_lay(&pose, body(&rest), |_| None);
         assert_eq!(laid.len(), 1);
         assert_eq!(laid[0].0, 2);
+    }
+
+    #[test]
+    fn a_pose_carried_above_the_pelvis_takes_the_spine_with_it() {
+        let rest: Vec<(String, Transform)> = ["Bip01 NonAccum", "Bip01 Pelvis", "Bip01 Spine"]
+            .iter()
+            .enumerate()
+            .map(|(i, n)| (n.to_string(), Transform::from_translation(Vec3::new(0.0, 0.0, 60.0 - 20.0 * i as f32))))
+            .collect();
+        let rest_of = |n: &str| rest.iter().find(|(m, _)| m == n).map(|(_, t)| *t);
+        let drop = Vec3::new(3.0, -2.0, -48.0);
+        let carried = Transform { translation: rest[0].1.translation + drop, ..Transform::IDENTITY };
+        let written = [("Bip01 NonAccum", carried), ("Bip01 Pelvis", rest[1].1), ("Bip01 Spine", rest[2].1)];
+        let pose = pose_to_send(written.iter().copied(), rest_of).unwrap();
+        let bob = |i: u32| Some(Transform::from_translation(rest[i as usize].1.translation + Vec3::Z * 5.0));
+        let laid = locals_to_lay(&pose, body(&rest), bob);
+        let at = |i: u32| laid.iter().find(|(b, _)| *b == i).unwrap().1.translation;
+        assert!(at(0).distance(carried.translation) < 0.1, "carrier: {:?}", at(0));
+        assert_eq!(at(1), rest[1].1.translation, "the pelvis does not take the body's own bob");
+        assert_eq!(at(2), rest[2].1.translation + Vec3::Z * 5.0, "the spine keeps its place on the carrier");
     }
 }
