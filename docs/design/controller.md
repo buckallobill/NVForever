@@ -243,6 +243,15 @@ Vertical`; the Controls tab rebinds them (the next controller button pressed, a 
 the control that had it, Start cancels, Delete clears, Defaults puts back the game's).
 Start cannot be bound.
 
+Every button, the D-pad and the left stick's directions above are some control's default,
+so NVForever's own controls (Ping, Emote, Chat, co-op Voice: Push to Talk) start with no
+controller input rather than clash with one [design, #9351]. Voice: Push to Talk is a hold:
+bind it under Controls with a controller (a press, hold, double tap or combo).
+Voice transmits while the resolved binding and its physical inputs are down. A press
+shared as a combo modifier acts after the combo window if the combo has not claimed
+it. Short taps that only produce a release pulse do not transmit [design].
+Split screen's second player has its own bindings and controller in its own game.
+
 ## 2a. Binding kinds: hold, double tap, combo; the split holds
 
 [design: three binding kinds beyond the plain press (combo, double tap, hold); the
