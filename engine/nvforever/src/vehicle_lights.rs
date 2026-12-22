@@ -8,6 +8,7 @@
 //! lights, reverse lights, and glowing lens meshes.
 
 use bevy::ecs::system::SystemParam;
+use bevy::math::Affine3A;
 use bevy::prelude::*;
 use nvf_play::codemod_p2a::fnv_codemod::owned_handles::HandleToken;
 use nvf_coop::net::{vehicle_light_mask, VehicleLightSync, MAX_VEHICLE_LIGHTS};
@@ -211,16 +212,16 @@ pub fn lens_emissive(kind: LensKind, mask: u8) -> LinearRgba {
         },
         LensKind::Taillight => {
             if mask & vehicle_light_mask::BRAKE != 0 {
-                LinearRgba::rgb(10.0, 0.25, 0.10)
+                LinearRgba::rgb(9.0, 0.12, 0.05)
             } else if mask & vehicle_light_mask::TAIL != 0 {
-                LinearRgba::rgb(2.2, 0.08, 0.04)
+                LinearRgba::rgb(0.8, 0.02, 0.01)
             } else {
                 LinearRgba::BLACK
             }
         }
         LensKind::Brakelight => {
             if mask & vehicle_light_mask::BRAKE != 0 {
-                LinearRgba::rgb(10.0, 0.25, 0.10)
+                LinearRgba::rgb(9.0, 0.12, 0.05)
             } else {
                 LinearRgba::BLACK
             }
@@ -260,8 +261,8 @@ const HEAD_HIGH_PITCH_RAD: f32 = -1.0_f32.to_radians();
 
 const TAIL_BRIGHTNESS: f32 = 0.25;
 const TAIL_RANGE: f32 = 350.0;
-const BRAKE_BRIGHTNESS: f32 = 1.15;
-const BRAKE_RANGE: f32 = 750.0;
+const BRAKE_BRIGHTNESS: f32 = 0.85;
+const BRAKE_RANGE: f32 = 460.0;
 const REVERSE_BRIGHTNESS: f32 = 0.45;
 const REVERSE_RANGE: f32 = 520.0;
 // Rear lamps throw a wide cone backwards and a little down (a lamp lights what is behind it,
@@ -664,6 +665,18 @@ pub struct VehicleLightRenderQueries<'w, 's> {
         &'static mut Transform,
         With<VehicleLightEntity>,
     >,
+    roots: Query<'w, 's, &'static Transform, (Without<VehicleLightEntity>, Without<ChildOf>)>,
+}
+
+/// The global transforms are last frame's, but the vehicle's root has already moved this
+/// frame: lamps placed from them sit inside the body of a reversing car and hang behind one
+/// driving forward. This carries a point of the old pose to the root's pose now.
+fn moved_since(old: &GlobalTransform, now: Option<&Transform>) -> Affine3A {
+    now.map_or(Affine3A::IDENTITY, |now| now.compute_affine() * old.affine().inverse())
+}
+
+fn moved_part(moved: Affine3A, part: &GlobalTransform) -> GlobalTransform {
+    GlobalTransform::from(moved * part.affine())
 }
 
 struct ActiveVehicleDesc {
@@ -687,6 +700,7 @@ struct ActiveVehicleDesc {
     bike_wheel_r: Option<Entity>,
     root_pos: Vec3,
     root_rot: Quat,
+    moved: Affine3A,
 }
 
 /// Synchronize all mod vehicle lights (cars & motorcycles), lens emissive glow,
@@ -716,13 +730,14 @@ pub fn sync_vehicle_lights(
             let Ok(root_gt) = queries.globals.get(rv.root) else {
                 continue;
             };
-            let (_, root_rot, root_pos) = root_gt.to_scale_rotation_translation();
+            let moved = moved_since(root_gt, queries.roots.get(rv.root).ok());
+            let (_, root_rot, root_pos) = moved_part(moved, root_gt).to_scale_rotation_translation();
             let chassis = root_rot * rv.model_rot.conjugate();
             let fwd = chassis * Vec3::NEG_Z;
             let up = chassis * Vec3::Y;
             let marker = |name: &str| -> Option<Vec3> {
                 let &(e, _) = rv.parts.get(name)?;
-                queries.globals.get(e).ok().map(GlobalTransform::translation)
+                queries.globals.get(e).ok().map(|part| moved.transform_point3(part.translation()))
             };
             let label = vehicle_label_from_asset(&item.asset, &item.vehicle_key);
             active.push(ActiveVehicleDesc {
@@ -750,6 +765,7 @@ pub fn sync_vehicle_lights(
                 bike_wheel_r: None,
                 root_pos,
                 root_rot,
+                moved,
             });
         }
     }
@@ -764,7 +780,8 @@ pub fn sync_vehicle_lights(
         let Ok(root_gt) = queries.globals.get(root) else {
             continue;
         };
-        let (_, root_rot, root_pos) = root_gt.to_scale_rotation_translation();
+        let moved = moved_since(root_gt, queries.roots.get(root).ok());
+        let (_, root_rot, root_pos) = moved_part(moved, root_gt).to_scale_rotation_translation();
         let fwd = (root_rot * Vec3::X).normalize_or(Vec3::NEG_Z);
         let up = (root_rot * Vec3::Y).normalize_or(Vec3::Y);
         let label = vehicle_label_from_asset(
@@ -803,6 +820,7 @@ pub fn sync_vehicle_lights(
             bike_wheel_r: ride_mesh.wheel_r,
             root_pos,
             root_rot,
+            moved,
         });
     }
 
@@ -903,8 +921,9 @@ pub fn sync_vehicle_lights(
         let head_mode = HeadlightMode::from_mask(mask);
         if let Some((spec, pitch)) = headlight_spec(head_mode, v.is_bike) {
             if v.is_bike {
-                let steer_gt = v.bike_steer.and_then(|e| queries.globals.get(e).ok());
-                let tf = bike_headlight_transform(v.root_pos, v.root_rot, steer_gt, pitch);
+                let steer_gt = v.bike_steer.and_then(|e| queries.globals.get(e).ok())
+                    .map(|part| moved_part(v.moved, part));
+                let tf = bike_headlight_transform(v.root_pos, v.root_rot, steer_gt.as_ref(), pitch);
                 desired_lights.insert((v.vehicle_id, VehicleLightSlot::HeadCenter), (tf, spec));
             } else {
                 let dir = (v.fwd * pitch.cos() + v.up * pitch.sin()).normalize_or(v.fwd);
@@ -937,8 +956,9 @@ pub fn sync_vehicle_lights(
         let rear_tf = |pos: Vec3| Transform::from_translation(pos).looking_to(rear_dir, v.up);
         if let Some(spec) = tail_spec(mask) {
             if v.is_bike {
-                let wheel_gt = v.bike_wheel_r.and_then(|e| queries.globals.get(e).ok());
-                let pos = bike_taillight_position(v.root_pos, v.root_rot, wheel_gt);
+                let wheel_gt = v.bike_wheel_r.and_then(|e| queries.globals.get(e).ok())
+                    .map(|part| moved_part(v.moved, part));
+                let pos = bike_taillight_position(v.root_pos, v.root_rot, wheel_gt.as_ref());
                 desired_lights.insert(
                     (v.vehicle_id, VehicleLightSlot::TailCenter),
                     (rear_tf(pos), spec),
@@ -982,13 +1002,14 @@ pub fn sync_vehicle_lights(
                         let key = (v.vehicle_id, slot);
                         let white = pos + inward * (0.12 * UNITS_PER_METRE);
                         desired_lights.insert(key, (rear_tf(white - v.fwd * CAR_REVERSE_BACK_OFFSET), spec));
-                        lenses.insert(key, (white - v.fwd * 1.5, vehicle_light_mask::REVERSE, 2.6));
+                        lenses.insert(key, (white - v.fwd * 1.5, vehicle_light_mask::REVERSE, 3.2));
                     }
                 }
             } else {
                 let pos = if v.is_bike {
-                    let wheel = v.bike_wheel_r.and_then(|e| queries.globals.get(e).ok());
-                    bike_taillight_position(v.root_pos, v.root_rot, wheel)
+                    let wheel = v.bike_wheel_r.and_then(|e| queries.globals.get(e).ok())
+                        .map(|part| moved_part(v.moved, part));
+                    bike_taillight_position(v.root_pos, v.root_rot, wheel.as_ref())
                         - v.up * (0.04 * UNITS_PER_METRE)
                 } else {
                     v.root_pos - v.fwd * (2.3 * UNITS_PER_METRE) + v.up * (0.75 * UNITS_PER_METRE)
@@ -1217,7 +1238,7 @@ mod tests {
             LensKind::Taillight,
             vehicle_light_mask::TAIL | vehicle_light_mask::BRAKE,
         );
-        assert!(tail.red > 1.0 && brake.red > tail.red);
+        assert!(tail.red > 0.5 && brake.red > tail.red * 4.0);
 
         assert_eq!(
             lens_emissive(LensKind::Brakelight, vehicle_light_mask::TAIL),
@@ -1324,6 +1345,16 @@ mod tests {
         assert!((tf.translation.y - expected_y).abs() < 1e-3);
         // SpotLight looks down local -Z -> should point along +X (bike forward).
         assert!(tf.forward().as_vec3().x > 0.99);
+    }
+
+    #[test]
+    fn lamps_follow_a_root_moved_since_the_last_frame() {
+        let old = GlobalTransform::from(Transform::from_xyz(100.0, 0.0, 0.0).with_scale(Vec3::splat(70.0)));
+        let now = Transform::from_xyz(130.0, 0.0, 0.0).with_scale(Vec3::splat(70.0));
+        let moved = moved_since(&old, Some(&now));
+        let lamp = moved.transform_point3(Vec3::new(100.0, 40.0, -90.0));
+        assert!(lamp.abs_diff_eq(Vec3::new(130.0, 40.0, -90.0), 0.01), "{lamp:?}");
+        assert_eq!(moved_since(&old, None), Affine3A::IDENTITY);
     }
 
     #[test]
