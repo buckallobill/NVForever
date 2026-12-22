@@ -596,6 +596,7 @@ struct Mount {
     air_elapsed: f32,
     air_yaw_rate: f32,
     fp_air_pitch: f32,
+    contacts: [fnv_codemod::phase2d::RideWheel; 2],
     wheel_spin: [f32; 2],
     wheel_speed: [f32; 2],
     stunt_log_timer: f32,
@@ -1423,6 +1424,7 @@ fn sync_ride_state(
     let Some(bridge) = bridge else { return };
     let snapshot = ride.mounted.as_ref().filter(|_| ride.enabled).map(|bike| {
         fnv_codemod::phase2d::RideStateSnapshot {
+            wheels: bike.contacts,
             speed_kmh: bike.speed.abs() / UNITS_PER_M * 3.6,
             throttle: bike.controls.gas.clamp(0.0, 1.0),
             brake: bike.controls.brake.clamp(0.0, 1.0),
@@ -3337,6 +3339,8 @@ fn axle_road(
     probe_axles(phys, pos, yaw, pitch, half_wb_u, bike, 140.0)
 }
 
+type AxleSamples = (Road, Vec3, [Option<fnv_phys::RayHit>; 2]);
+
 fn axle_road_with_normal(
     phys: &mut PhysState,
     pos: Vec3,
@@ -3344,12 +3348,12 @@ fn axle_road_with_normal(
     pitch: f32,
     half_wb_u: f32,
     bike: Option<u32>,
-) -> (Road, Vec3, bool) {
+) -> AxleSamples {
     probe_axles_with_normal(phys, pos, yaw, pitch, half_wb_u, bike, 140.0)
 }
 
 /// The axle roads (as [`probe_axles`]) and the mean ground normal under them (`Z` when
-/// neither hit has one facing up), plus whether the rear ray hit landscape terrain.
+/// neither hit has one facing up), plus the front and rear ray hits.
 fn probe_axles_with_normal(
     phys: &mut PhysState,
     pos: Vec3,
@@ -3358,7 +3362,7 @@ fn probe_axles_with_normal(
     half_wb_u: f32,
     bike: Option<u32>,
     depth: f32,
-) -> (Road, Vec3, bool) {
+) -> AxleSamples {
     let filter = road_filter(phys, bike);
     let queries = phys.world.queries_no_hitvol();
     let ground = |at: Vec3| {
@@ -3374,8 +3378,7 @@ fn probe_axles_with_normal(
             .or_else(|| down(140.0).filter(|h| matches!(h.owner, fnv_phys::Owner::Terrain { .. })))
             .and_then(|h| {
                 let z = h.point[2];
-                let terrain = matches!(h.owner, fnv_phys::Owner::Terrain { .. });
-                z.is_finite().then(|| (z, Vec3::from_array(h.normal), terrain))
+                z.is_finite().then(|| (z, Vec3::from_array(h.normal), h))
             })
     };
     let axle = Quat::from_rotation_z(yaw) * Vec3::X * half_wb_u * pitch.cos();
@@ -3389,7 +3392,7 @@ fn probe_axles_with_normal(
         }
     }
     let normal = sum.try_normalize().unwrap_or(Vec3::Z);
-    (road, normal, r.is_some_and(|sample| sample.2))
+    (road, normal, [f.map(|s| s.2), r.map(|s| s.2)])
 }
 
 fn probe_axles(
@@ -3532,6 +3535,13 @@ fn passable(
         return false;
     }
     true
+}
+
+// Kinematic tyre scrub. Suppress parking-speed pivot noise and count
+// longitudinal motion against a locked rear tyre as sliding.
+fn wheel_slip(speed: f32, lateral: f32, locked: bool) -> f32 {
+    let sliding = if locked { speed.hypot(lateral) } else { lateral.abs() };
+    (sliding / speed.abs().max(UNITS_PER_M)).min(1.0)
 }
 
 // +X travel, +Y up. The bottom of the tyre moves toward -X.
@@ -4392,10 +4402,13 @@ fn drive(
             .and_then(|b| b.ride_feel(handle_tokens.get(m.root).ok()?.0))
             .unwrap_or_default();
         m.suspension.feel = feel;
-        let (initial, initial_normal, rear_terrain) = phys
+        m.contacts = default();
+        let (initial, initial_normal, initial_hits) = phys
             .as_deref_mut()
             .map(|p| axle_road_with_normal(p, start, old, pitch, half_wb_u, bike))
-            .unwrap_or(([None; 2], Vec3::Z, false));
+            .unwrap_or(([None; 2], Vec3::Z, [None; 2]));
+        let rear_terrain =
+            initial_hits[1].is_some_and(|hit| matches!(hit.owner, fnv_phys::Owner::Terrain { .. }));
         let was_airborne = m.suspension.airborne();
         let saved_flight_yaw = m.flight_yaw;
         let impact_vz = m.suspension.vz;
@@ -4569,8 +4582,8 @@ fn drive(
                     m.slip *= (-4.0 * dt).exp();
                 }
             }
-            let (mut road, mut road_normal, _) = if m.pos == start && m.yaw == old {
-                (initial, initial_normal, rear_terrain)
+            let (mut road, mut road_normal, mut hits) = if m.pos == start && m.yaw == old {
+                (initial, initial_normal, initial_hits)
             } else {
                 axle_road_with_normal(p, m.pos, m.yaw, pitch, half_wb_u, bike)
             };
@@ -4580,6 +4593,7 @@ fn drive(
             {
                 road = initial;
                 road_normal = initial_normal;
+                hits = initial_hits;
                 m.yaw = old;
                 m.speed = 0.0;
                 m.sweep = Sweep::Steep;
@@ -4633,6 +4647,23 @@ fn drive(
                 p.world.params.gravity,
                 dt,
             );
+            // Reuse the accepted suspension rays, including the steep-step rollback.
+            // A ray may see the ground well below an unloaded wheel.
+            for (i, hit) in hits.into_iter().enumerate() {
+                if let Some(hit) = hit.filter(|_| m.suspension.comp[i] > 0.0) {
+                    let axle = if i == 0 { half_wb_u } else { -half_wb_u };
+                    let steer = if i == 0 { m.angle } else { 0.0 };
+                    let lateral = m.speed * (m.slip - steer).sin()
+                        + m.yaw_rate * axle * pitch.cos() * steer.cos();
+                    let locked = i == 1 && controls.handbrake;
+                    m.contacts[i] = fnv_codemod::phase2d::RideWheel {
+                        grounded: true,
+                        point: hit.point,
+                        slip: wheel_slip(m.speed, lateral, locked),
+                        surface: p.world.wheel_material(&hit).1.as_str(),
+                    };
+                }
+            }
             m.pitch_rate = m.suspension.pitch_rate;
             if !was_airborne && !entered_air && m.suspension.airborne() {
                 m.air_yaw_rate = m.yaw_rate.clamp(-AIR_MAX_YAW_RATE, AIR_MAX_YAW_RATE);
@@ -5698,6 +5729,7 @@ fn mount(
             grade: pitch,
             ..default()
         }),
+        contacts: default(),
         wheel_spin: [0.0; 2],
         wheel_speed: [0.0; 2],
         stunt_log_timer: 1.0,
@@ -6007,6 +6039,14 @@ mod tests {
         let slip = |v| terrain_slip(0.0, 1.0, v, 1600.0, tuned.feel, MAX_DT);
         assert!(slip(800.0) < slip(1600.0) && slip(1600.0) < 0.0);
         assert_eq!(slip(0.0), 0.0);
+    }
+
+    #[test]
+    fn wheel_slip_tracks_lock_and_scrub_in_both_directions() {
+        assert_eq!(wheel_slip(0.0, 0.0, true), 0.0);
+        assert_eq!(wheel_slip(400.0, 0.0, false), 0.0);
+        assert_eq!(wheel_slip(-400.0, 0.0, true), 1.0);
+        assert_eq!(wheel_slip(400.0, -100.0, false), 0.25);
     }
 
     #[test]
@@ -6320,10 +6360,18 @@ mod tests {
             bike.speed = 10.0 * UNITS_PER_M;
             bike.controls.gas = 0.75;
             bike.controls.brake = 0.25;
+            bike.contacts[1] = fnv_codemod::phase2d::RideWheel {
+                grounded: true, point: [12.0, 23.0, 34.0], slip: 0.6, surface: "sand",
+            };
         }
         world.run_system_cached(sync_ride_state).unwrap();
         let state = bridge.get_ride_state().unwrap();
         assert_eq!(state.speed_kmh, 36.0);
+        assert!(!state.wheels[0].grounded);
+        assert!(state.wheels[1].grounded);
+        assert_eq!(state.wheels[1].point, [12.0, 23.0, 34.0]);
+        assert_eq!(state.wheels[1].surface, "sand");
+        assert_eq!(state.wheels[1].slip, 0.6);
         assert_eq!(state.asset, asset);
         assert_eq!(state.power_key, asset);
         assert_eq!((state.throttle, state.brake), (0.75, 0.25));
@@ -6942,6 +6990,19 @@ mod tests {
             assert!(yaw * steer > 0.0);
             let nose = pos.x + HALF[0] * yaw.cos() + HALF[1] * yaw.sin().abs();
             assert!(nose <= HALF[0] + 0.01, "{nose}");
+        }
+    }
+
+    #[test]
+    fn wheel_rays_keep_front_and_rear_hit_points_separate() {
+        let mut phys = PhysState::default();
+        assert!(phys.world.add_static_box(500, [0.0, 0.0, -5.0], [500.0, 500.0, 5.0]));
+        let (_, _, hits) = axle_road_with_normal(&mut phys, Vec3::ZERO, 0.0, 0.0, AXLE_OFFSET, None);
+        for (hit, x) in hits.into_iter().zip([AXLE_OFFSET, -AXLE_OFFSET]) {
+            let hit = hit.unwrap();
+            assert!((hit.point[0] - x).abs() < 0.01);
+            assert!(hit.point[2].abs() < 0.01);
+            assert_eq!(phys.world.wheel_material(&hit).1.as_str(), "road");
         }
     }
 

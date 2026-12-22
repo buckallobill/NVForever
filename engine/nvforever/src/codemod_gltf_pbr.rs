@@ -5,7 +5,9 @@ use bevy::asset::{embedded_asset, RenderAssetUsages};
 use bevy::image::{ImageAddressMode, ImageFilterMode, ImageSampler, ImageSamplerDescriptor};
 use bevy::math::Affine2;
 use bevy::mesh::skinning::SkinnedMeshInverseBindposes;
-use bevy::pbr::{ExtendedMaterial, MaterialExtension};
+use bevy::mesh::MeshVertexBufferLayoutRef;
+use bevy::pbr::{ExtendedMaterial, MaterialExtension, MaterialExtensionKey, MaterialExtensionPipeline};
+use bevy::render::render_resource::{RenderPipelineDescriptor, SpecializedMeshPipelineError};
 use bevy::prelude::*;
 use bevy::render::render_resource::{AsBindGroup, Extent3d, ShaderType, TextureDimension, TextureFormat};
 use bevy::shader::ShaderRef;
@@ -107,6 +109,7 @@ pub fn eval_vehicle_paint_linear(
 }
 
 #[derive(Asset, AsBindGroup, Reflect, Debug, Clone, Default, PartialEq)]
+#[bind_group_data(CodemodPbrKey)]
 pub struct CodemodPbrExt {
     #[uniform(100)]
     pub params: CodemodPbrUniform,
@@ -117,7 +120,32 @@ pub struct CodemodPbrExt {
     pub paint_kw: Option<Handle<Image>>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct CodemodPbrKey {
+    dust: bool,
+}
+
+impl From<&CodemodPbrExt> for CodemodPbrKey {
+    fn from(ext: &CodemodPbrExt) -> Self {
+        Self { dust: ext.params.scalars.w > 0.0 }
+    }
+}
+
 impl MaterialExtension for CodemodPbrExt {
+    fn specialize(
+        _: &MaterialExtensionPipeline,
+        descriptor: &mut RenderPipelineDescriptor,
+        _: &MeshVertexBufferLayoutRef,
+        key: MaterialExtensionKey<Self>,
+    ) -> Result<(), SpecializedMeshPipelineError> {
+        if key.bind_group_data.dust {
+            if let Some(fragment) = &mut descriptor.fragment {
+                fragment.shader_defs.push("NVF_CODEMOD_DUST".into());
+            }
+        }
+        Ok(())
+    }
+
     fn fragment_shader() -> ShaderRef {
         CODEMOD_PBR_SHADER.into()
     }

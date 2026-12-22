@@ -729,6 +729,23 @@ fn install_vfx(lua: &Lua) -> Result<()> {
             }
         })?,
     )?;
+    if crate::api_version_tuple() >= (0, 4, 0) {
+        use nvforever_codemod::v04::dust;
+        lib.set("emit_dust", lua.create_function(|lua, t: Table| {
+            let spec = dust::DustSpec {
+                pos: parse_vec3_value(&t.get("pos")?, "pos")?,
+                vel: parse_vec3_value(&t.get("vel")?, "vel")?,
+                strength: t.get("strength")?,
+                color: parse_rgb_value(&t.get("color")?, "color")?,
+                size: t.get("size")?,
+                lifetime: t.get("lifetime")?,
+            };
+            match dust::emit_dust(spec) {
+                Ok(()) => multi_ok_unit(),
+                Err(e) => multi_err(lua, e),
+            }
+        })?)?;
+    }
     lib.set(
         "burst_particles",
         lua.create_function(|lua, spec_tbl: Table| {
@@ -3556,9 +3573,10 @@ fn install_vehicles(lua: &Lua) -> Result<()> {
             }
         })?,
     )?;
+    let include_wheels = crate::api_version_tuple() >= (0, 4, 0);
     lib.set(
         "get_ride_state",
-        lua.create_function(|lua, ()| match vehicles::get_ride_state() {
+        lua.create_function(move |lua, ()| match vehicles::get_ride_state() {
             Ok(Some(ride)) => {
                 let out = lua.create_table()?;
                 out.set("mounted", true)?;
@@ -3567,6 +3585,22 @@ fn install_vehicles(lua: &Lua) -> Result<()> {
                 out.set("brake", ride.brake)?;
                 out.set("airborne", ride.airborne)?;
                 out.set("asset", ride.asset)?;
+                if include_wheels {
+                    let wheels = lua.create_table()?;
+                    let contacts = match nvforever_codemod::v04::ride_crash::get_ride_wheels() {
+                        Ok(contacts) => contacts,
+                        Err(e) => return multi_err(lua, e),
+                    };
+                    for (i, w) in contacts.into_iter().enumerate() {
+                        let wheel = lua.create_table()?;
+                        wheel.set("grounded", w.grounded)?;
+                        wheel.set("point", vec3_table(lua, w.point)?)?;
+                        wheel.set("slip", w.slip)?;
+                        wheel.set("surface", w.surface)?;
+                        wheels.set(i + 1, wheel)?;
+                    }
+                    out.set("wheels", wheels)?;
+                }
                 if let Ok(Some(key)) = vehicles::get_ride_power_key() {
                     out.set("power_key", key)?;
                 }

@@ -176,6 +176,47 @@ The character motion tier (API 0.4: pose and movement claims, physical rigs on l
 actors, motion kernels) is designed in [code-mods-0.4-animation](../design/code-mods-0.4-animation.md);
 its smoke example is [motion-lean](../../examples/codemods/motion-lean/README.md).
 
+### Dust and mesh ride wheels (API 0.4)
+
+Declare `vfx.draw` for gameplay dust and `vehicles.control` for ride telemetry.
+Luau scripts need the corresponding script permissions too. Call once per
+footfall or at a distance interval per moving wheel. For example, in a
+gameplay callback after a wheel has travelled 20 game units, use
+
+```luau
+local state = vehicles.get_ride_state()
+if state and state.speed_kmh > 2 then
+    for _, w in ipairs(state.wheels) do
+        if w.grounded and w.surface == "sand" then
+            vfx.emit_dust {
+                pos = w.point, vel = {x=0, y=0, z=22},
+                strength = 0.35 + 0.45 * w.slip, color = {r=0.62, g=0.45, b=0.27},
+                size = 32, lifetime = 1.3,
+            }
+        end
+    end
+end
+```
+
+Positions are world game units (Z up), velocity is game units per second,
+size is initial diameter in (0, 512], lifetime is seconds in (0, 15], and
+strength is opacity in [0, 1]. Use linear RGB, normally 0 to 1. Zero strength
+emits nothing. Invalid input returns nil and a host error. Successful calls
+are best effort. Distance and particle budgets can suppress rendering.
+High uses wind, scene lighting and soft depth intersections on the main
+camera. Off and Low use the same call for a simple puff.
+
+The local mesh ride reports front then rear. Only read point and surface
+while grounded. Surfaces are `road`, `rock`, `dirt` or `sand`. Slip is an
+estimated 0 to 1 fraction from sideways motion and rear brake lock.
+Dismounting clears the snapshot. For hooves, pass the actual footfall
+world position directly to `vfx.emit_dust`. No vehicle permission is needed.
+
+Rust guests enable the `v04` SDK feature. Use
+`v04::ride_crash::get_ride_wheels()` (empty off a ride) alongside the existing
+ride state and call `v04::dust::emit_dust(v04::DustSpec { pos, vel, strength,
+color, size, lifetime })` with `types::Vec3` and `v02::Rgb`.
+
 ### Per-ride crash tolerance (API 0.4)
 
 With the vehicles.control permission, call Luau `vehicles.set_crash_tolerance(handle, limits)`

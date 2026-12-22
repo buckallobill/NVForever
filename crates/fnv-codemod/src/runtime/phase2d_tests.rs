@@ -46,6 +46,12 @@ impl Phase2dHost for RecordingPhase2dHost {
 
     fn get_ride_state(&self) -> Option<crate::phase2d::RideStateSnapshot> {
         self.mounted.then(|| crate::phase2d::RideStateSnapshot {
+            wheels: [
+                crate::phase2d::RideWheel {
+                    grounded: true, point: [1.0, 2.0, 3.0], slip: 0.5, surface: "sand",
+                },
+                Default::default(),
+            ],
             power_key: "object:sample/one".into(),
             speed_kmh: 36.0,
             throttle: 0.75,
@@ -274,6 +280,14 @@ function-prefix = "RideLimits_"
 "#).unwrap();
     fs::write(root.join("main.luau"), r#"
 function on_init()
+    local wheels = assert(vehicles.get_ride_state()).wheels
+    assert(#wheels == 2 and wheels[1].grounded and not wheels[2].grounded)
+    assert(wheels[1].surface == "sand" and wheels[1].slip == 0.5 and wheels[1].point.z == 3)
+    local puff = {pos=wheels[1].point, vel={x=0,y=0,z=15}, color={r=1,g=0.7,b=0.4},
+                  strength=0.5, size=30, lifetime=1}
+    assert(vfx.emit_dust(puff))
+    puff.strength = 2
+    assert(vfx.emit_dust(puff) == nil)
     local bike = assert(vfx.spawn_mesh_instance({
         asset="assets/ride.glb", transform={translation={x=0,y=0,z=0}}
     }))
@@ -297,10 +311,15 @@ end
     let fixture = WorldFixture::new();
     let mut game = fixture.game();
     let mut h = host();
-    let rec = Arc::new(RecordingPhase2dHost::default());
-    h.set_phase2a_host(Arc::new(crate::phase2a::RecordingPhase2aHost::default())).unwrap();
+    let rec = Arc::new(RecordingPhase2dHost { mounted: true, ..Default::default() });
+    let effects = Arc::new(crate::phase2a::RecordingPhase2aHost::default());
+    h.set_phase2a_host(effects.clone()).unwrap();
     h.set_phase2d_host(rec.clone()).unwrap();
     h.load_package_in_game(&pkg, root, None, &mut game).unwrap();
+    use crate::phase2a::{Phase2aAction, Phase2aCommand};
+    assert_eq!(effects.actions().iter().filter(|a| matches!(
+        a, Phase2aAction::Command(Phase2aCommand::EmitDust { .. })
+    )).count(), 1);
     let limits: Vec<_> = rec.snapshot().into_iter().filter_map(|action| match action {
         Phase2dAction::Command { command: Phase2dCommand::SetCrashTolerance { tolerance, .. }, .. } => Some(tolerance),
         _ => None,

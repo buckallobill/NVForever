@@ -502,9 +502,18 @@ pub struct MountEvent {
     pub forced: bool,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct RideWheel {
+    pub grounded: bool,
+    pub point: [f32; 3],
+    pub slip: f32,
+    pub surface: &'static str,
+}
+
 /// Present only while the local player is riding a mod bike.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RideStateSnapshot {
+    pub wheels: [RideWheel; 2],
     pub power_key: String,
     pub speed_kmh: f32,
     pub throttle: f32,

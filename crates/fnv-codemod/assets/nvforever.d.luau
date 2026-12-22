@@ -381,6 +381,8 @@ declare vfx: {
     update_light: (handle: OwnedHandle, spec: LightSpec) -> (boolean?, HostError?),
     spawn_particle_emitter: (spec: ParticleEmitterSpec) -> (OwnedHandle?, HostError?),
     update_particle_emitter: (handle: OwnedHandle, spec: ParticleEmitterSpec) -> (boolean?, HostError?),
+    -- API 0.4, vfx.draw
+    emit_dust: ((spec: { pos: Vec3, vel: Vec3, strength: number, color: Rgb, size: number, lifetime: number }) -> (boolean?, HostError?))?,
     burst_particles: (spec: ParticleEmitterSpec) -> (boolean?, HostError?),
     spawn_decal: (spec: DecalSpec) -> (OwnedHandle?, HostError?),
     set_post_process_layer: (spec: LayerSpec, patch: PostProcessPatch) -> (boolean?, HostError?),
@@ -724,7 +726,7 @@ declare ride: {
     -- Wait for forced=true, mounted=false on this actor and generation before launching.
     force_dismount: (handle: OwnedHandle, actor: FormId, generation: number) -> (boolean?, HostError?),
     set_power_limit: (limit: number, power_key: string?) -> (boolean?, HostError?),
-    get_ride_state: () -> ({ mounted: boolean, speed_kmh: number, throttle: number, brake: number, airborne: boolean, asset: string, power_key: string }?, HostError?),
+    get_ride_state: () -> ({ mounted: boolean, speed_kmh: number, throttle: number, brake: number, airborne: boolean, asset: string, power_key: string, wheels: {{ grounded: boolean, point: Vec3, slip: number, surface: string }}? }?, HostError?),
 }
 
 type CrashTolerance = {
@@ -773,7 +775,7 @@ declare vehicles: {
     open_vehicle_trunk: (handle: OwnedHandle) -> (boolean?, HostError?),
     repair_vehicle: (handle: OwnedHandle) -> (boolean?, HostError?),
     set_dent_limits: (handle: OwnedHandle, limits: { max_depth: number?, max_radius: number?, depth_per_kmh: number? }) -> (boolean?, HostError?),
-    get_ride_state: () -> ({ mounted: boolean, speed_kmh: number, throttle: number, brake: number, airborne: boolean, asset: string, power_key: string }?, HostError?),
+    get_ride_state: () -> ({ mounted: boolean, speed_kmh: number, throttle: number, brake: number, airborne: boolean, asset: string, power_key: string, wheels: {{ grounded: boolean, point: Vec3, slip: number, surface: string }}? }?, HostError?),
     get_vehicle_state: (handle: OwnedHandle) -> ({ pos: Vec3, rot: { x: number, y: number, z: number, w: number }, linear_vel: Vec3, angular_vel: Vec3, speed_kmh: number, rpm: number, altitude: number, submerged: number, surface: "road" | "dirt" | "rock" | "sand", wheels: { { surface: "road" | "dirt" | "rock" | "sand", grounded: boolean, slip: number, travel: number, contact_pos: Vec3, spin_rad: number } }, damage: { dents: number, severity: number } }?, HostError?),
     ai_drive_to: (handle: OwnedHandle, spec: {
         waypoints: { Vec3 },

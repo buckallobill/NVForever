@@ -658,8 +658,16 @@ interface events-v04 {
 
 // Per owned ride. Speeds and distances use game units, angles use degrees.
 interface ride-crash {
-    use nvforever:api/types@0.1.0.{error};
+    use nvforever:api/types@0.1.0.{vec3, error};
     use nvforever:api/modifier-types@0.2.0.{owned-handle};
+    record wheel-contact {
+        grounded: bool,
+        point: vec3,
+        slip: f32,
+        surface: string,
+    }
+    // Local mesh ride, front then rear. Ignore point and surface when airborne.
+    get-ride-wheels: func() -> result<list<wheel-contact>, error>;
 
     record crash-tolerance {
         min-impact-speed: f32,
@@ -698,10 +706,25 @@ interface ride-crash {
     set-ride-feel: func(handle: owned-handle, feel: ride-feel) -> result<_, error>;
 }
 
+interface dust {
+    use nvforever:api/types@0.1.0.{vec3, error};
+    use nvforever:api/weather-sky@0.2.0.{rgb};
+    record dust-spec {
+        pos: vec3,
+        vel: vec3,
+        strength: f32,
+        color: rgb,
+        size: f32,
+        lifetime: f32,
+    }
+    emit-dust: func(spec: dust-spec) -> result<_, error>;
+}
+
 // Host link surface. Optional exports are resolved separately.
 world code-mod-host-v04 {
     include nvforever:api/code-mod-host-v031@0.3.1;
     import ride-crash;
+    import dust;
     import motion-types;
     import pose-control;
     import movement-control;
@@ -720,6 +743,7 @@ world code-mod-host-v04 {
 world code-mod-v04 {
     include nvforever:api/code-mod-v031@0.3.1;
     import ride-crash;
+    import dust;
     import motion-types;
     import pose-control;
     import movement-control;

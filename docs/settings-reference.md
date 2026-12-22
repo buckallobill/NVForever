@@ -2053,6 +2053,13 @@ The movement controls are the tab's own rows (above); after Sprint's stands its 
 - More: docs/design/graphics-enhanced.md
 - Registered in `engine/nvforever/src/settings.rs`
 
+### `volumetric-dust` — Volumetric dust
+
+Graphics → Lighting and Effects. High (default) draws wind-driven, lit dust
+with soft intersections. Off and Low retain one simple puff per emission.
+Changes apply to new emissions immediately. Existing clouds finish their
+lifetimes. Only code mods calling the API 0.4 dust effect use this choice.
+
 ### `volumetric-clouds`: Volumetric clouds (experimental)
 
 - On the page: The weather's clouds drawn with depth and lit by the sun: Off, or
