@@ -109,6 +109,11 @@ A refused action is dropped and counted (`Session::guard_stats`). A guest's stat
 
 - Name tags show the other players' names over their heads, through walls. They fade between
   two distances (settings; both distances are lists of seven).
+- The name is the player's Username, or the character's name when the Username is empty. Until
+  that player's look comes it is the name on the lobby list ("Courier" for an empty Username).
+  Messages about a player (is down, is back up, left, lost connection), chat lines and the
+  shared tables use the same name; "joined", the player list and the log keep the list's
+  (`Peer::called`, `Tables::shown`).
 - A ping (Ping, unbound until the player binds it) marks what is under the crosshair for
   every player:
   - a diamond, the distance and the name;

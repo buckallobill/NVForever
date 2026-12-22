@@ -831,7 +831,7 @@ fn draw_line(
 ) {
     use crate::interface::{amber, at, face as make_face, plain_font, set_line, FONT_FILES};
     let want: Option<Vec<String>> = line.open.then(|| {
-        let mut rows: Vec<String> = chat.history().iter().rev().take(LINE_HISTORY).rev().map(|m| format!("{}: {}", tables.as_deref().map_or_else(|| m.from.to_string(), |t| t.name(m.from)), m.text)).collect();
+        let mut rows: Vec<String> = chat.history().iter().rev().take(LINE_HISTORY).rev().map(|m| format!("{}: {}", tables.as_deref().map_or_else(|| m.from.to_string(), |t| t.shown(m.from)), m.text)).collect();
         rows.push(format!("{} {}_", fnv_util::words::tr("Say:"), line.text));
         rows
     });

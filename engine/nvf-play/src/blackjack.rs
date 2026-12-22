@@ -668,7 +668,7 @@ fn open(
         net.arrive(id, r.casino.0, r.min_bet, r.max_bet, chips);
         info!("blackjack: at the shared table {id:08X}: watching until joined or dealt in");
         let mut c = Coop::new(id, tables.as_deref().and_then(|t| t.me).unwrap_or(0));
-        c.names = tables.as_deref().map(|t| t.names.keys().map(|&p| (p, t.name(p))).collect()).unwrap_or_default();
+        c.names = tables.as_deref().map(|t| t.names.keys().map(|&p| (p, t.shown(p))).collect()).unwrap_or_default();
         c
     });
     match table_ref {
@@ -1054,7 +1054,7 @@ fn follow_view(s: &mut Session, rt: &mut crate::script::Runtime, sim: &mut SimSt
             c.view = Some(view.clone());
             c.asked = None;
             if let Some(t) = tables {
-                c.names = t.names.keys().map(|&p| (p, t.name(p))).collect();
+                c.names = t.names.keys().map(|&p| (p, t.shown(p))).collect();
             }
         }
         // A new hand: this seat's steps start again.

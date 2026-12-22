@@ -838,7 +838,7 @@ fn keys(
             if let Some(owner) = p.joined {
                 if keys.just_pressed(Control::GameConfirm) {
                     send(&mut tables, p.table_ref, PoolAction::Join);
-                    p.status = trf("Asked {who} for a game.", &[("who", &(tables.as_deref().map(|t| t.name(owner)).unwrap_or_default()))]);
+                    p.status = trf("Asked {who} for a game.", &[("who", &(tables.as_deref().map(|t| t.shown(owner)).unwrap_or_default()))]);
                 }
                 return;
             }
@@ -1044,7 +1044,7 @@ fn step(
     // Players near; "Waiting for all players..." while a game gathers here.
     if let Some(t) = tables.as_deref() {
         p.at_hand = 1 + t.near.iter().filter(|x| t.at_table(**x).is_none_or(|g| g == game::POOL)).count();
-        let name = |x: u8| t.name(x);
+        let name = |x: u8| t.shown(x);
         let want = match (p.page, p.gather.as_ref(), p.lobby.as_ref()) {
             (Page::Gather, Some(g), _) => Some((game::POOL, g.view().still_to_come(&name))),
             (Page::Gather, None, Some(l)) => Some((game::POOL, l.still_to_come(&name))),
@@ -1121,7 +1121,7 @@ fn step(
                     {
                         p.stakes = TableStake::default();
                         p.page = Page::Main;
-                        p.status = trf("{who} left: no game.", &[("who", &t.name(from))]);
+                        p.status = trf("{who} left: no game.", &[("who", &t.shown(from))]);
                     }
                 }
                 PoolAction::Join if !t.near.contains(&from) => {}
@@ -1133,7 +1133,7 @@ fn step(
                         info!("pool: {} plays at this table", t.name(from));
                         start_players(p, &[from], pool::Mode::EightBall1v1, &mut files);
                     } else {
-                        p.status = trf("{who} wants a game (press 3 after this one).", &[("who", &t.name(from))]);
+                        p.status = trf("{who} wants a game (press 3 after this one).", &[("who", &t.shown(from))]);
                     }
                 }
                 PoolAction::Leave => {
@@ -1154,7 +1154,7 @@ fn step(
                         }
                         p.game.winner = Some(0);
                         if dropped || !(p.stakes.taken && p.stakes.held > 0) {
-                            p.status = trf("{who} left the game.", &[("who", &t.name(from))]);
+                            p.status = trf("{who} left the game.", &[("who", &t.shown(from))]);
                         }
                     }
                 }
@@ -1229,7 +1229,7 @@ fn step(
                 p.game.in_hand = m.in_hand;
                 p.game.break_shot = m.break_shot;
                 p.game.winner = m.winner.map(|_| usize::from(!m.seat_won(0)));
-                let names: Vec<String> = p.players.iter().enumerate().map(|(i, x)| if i == 0 { tr("You").to_string() } else { tables.as_deref().map_or_else(|| trf("Player {x}", &[("x", &x)]), |t| t.name(*x)) }).collect();
+                let names: Vec<String> = p.players.iter().enumerate().map(|(i, x)| if i == 0 { tr("You").to_string() } else { tables.as_deref().map_or_else(|| trf("Player {x}", &[("x", &x)]), |t| t.shown(*x)) }).collect();
                 p.status = multi_notice(m, 0, shooter, &|s| names.get(s).cloned().unwrap_or_default());
             } else {
                 let side = p.game.turn;
@@ -1443,7 +1443,7 @@ fn follow(p: &mut Pool, owner: u8, watch: &PoolWatch, mut tables: Option<&mut Ta
         p.charge = None;
     }
     if let (Some(m), true) = (p.multi.as_ref(), p.page == Page::Play) {
-        let names: Vec<String> = p.players.iter().map(|x| if Some(*x) == me { tr("You").to_string() } else { tables.map_or_else(|| trf("Player {x}", &[("x", &x)]), |t| t.name(*x)) }).collect();
+        let names: Vec<String> = p.players.iter().map(|x| if Some(*x) == me { tr("You").to_string() } else { tables.map_or_else(|| trf("Player {x}", &[("x", &x)]), |t| t.shown(*x)) }).collect();
         let shooter = if matches!(m.notice, MultiNotice::OpponentPotted) { m.turn } else { m.turn.wrapping_sub(1) % m.mode.players() };
         p.status = if m.winner.is_some() {
             if m.seat_won(p.seat) { tr("You win the game.").into() } else { tr("You lose the game.").into() }
@@ -1454,7 +1454,7 @@ fn follow(p: &mut Pool, owner: u8, watch: &PoolWatch, mut tables: Option<&mut Ta
         let shooter = if matches!(p.game.notice, Notice::OwnPotted | Notice::OneLeft) { p.game.turn } else { 1usize.saturating_sub(p.game.turn) };
         p.status = notice(&p.game, 1, shooter);
     } else if let Some(w) = p.game.winner {
-        p.status = if w == 1 { tr("You win the game.").into() } else { trf("{who} wins the game.", &[("who", &(tables.map(|t| t.name(owner)).unwrap_or_default()))]) };
+        p.status = if w == 1 { tr("You win the game.").into() } else { trf("{who} wins the game.", &[("who", &(tables.map(|t| t.shown(owner)).unwrap_or_default()))]) };
     }
     if p.page == Page::Play {
         settle_stake(p, rt, sim);
@@ -1893,7 +1893,7 @@ pub fn summary(tables: &Tables, name: &str, blob: &[u8]) -> Vec<String> {
         POOL_PRACTICE => None,
         POOL_AI => Some(tr("the opponent").to_string()),
         x if tables.me == Some(x) => Some("you".into()),
-        x => Some(tables.name(x)),
+        x => Some(tables.shown(x)),
     };
     let left = |g: u8| (1..16usize).filter(|i| *i != 8 && v.balls[*i].is_some() && pool::group_of(*i) == g).count();
     let mut out = Vec::new();
@@ -1946,7 +1946,7 @@ fn draw(
     }
     let Some(p) = screen.0.as_ref() else { return };
     let now = time.elapsed_secs();
-    let name = |x: u8| tables.as_deref().map_or_else(|| trf("Player {x}", &[("x", &x)]), |t| t.name(x));
+    let name = |x: u8| tables.as_deref().map_or_else(|| trf("Player {x}", &[("x", &x)]), |t| t.shown(x));
     let shade = if p.page == Page::Play && p.frame.is_some() { 0.0 } else { 0.55 };
     let root = commands.spawn((PoolRoot, Node { position_type: PositionType::Absolute, width: Val::Percent(100.0), height: Val::Percent(100.0), ..default() }, BackgroundColor(Color::srgba(0.02, 0.02, 0.02, shade)), GlobalZIndex(25))).id();
     let proj = windows.single().ok().zip(cams.single().ok()).zip(p.frame);

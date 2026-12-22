@@ -1455,7 +1455,7 @@ pub(crate) fn activate(
         }
     }
     if let Action::HostOnly { host } = &t.action {
-        info!("activate 0x{:08X} {}: in another player's conversation, or its talk is the host's: wait for {host}", t.form_id, t.name);
+        info!("activate 0x{:08X} {}: in another player's conversation, or its talk is the host's", t.form_id, t.name);
         hud.show(trf("Wait for {host}", &[("host", host)]));
         return;
     }

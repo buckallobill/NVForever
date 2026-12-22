@@ -184,6 +184,23 @@ impl Drink {
             self.contest.drinkers.get(slot).map_or_else(String::new, |d| d.name.clone())
         }
     }
+
+    /// [`Drink::name`] for the log.
+    fn log_name(&self, slot: usize) -> String {
+        if Some(slot) == self.me {
+            "You".into()
+        } else {
+            self.contest.drinkers.get(slot).map_or_else(String::new, log_name)
+        }
+    }
+}
+
+/// A drinker as the log names it: another player by its number, not its character's name.
+fn log_name(d: &Drinker) -> String {
+    match d.who {
+        Who::Player(id) => format!("player {}", id + 1),
+        Who::Npc(_) => d.name.clone(),
+    }
 }
 
 #[derive(Resource, Default)]
@@ -352,7 +369,7 @@ fn open(mut starts: MessageReader<DrinkStart>, mut screen: ResMut<DrinkScreen>, 
         }
         let s = &s;
         let d = Drink::new(s, &link, time.elapsed_secs());
-        let who: Vec<String> = d.contest.drinkers.iter().map(|x| format!("{} (Endurance {})", x.name, x.endurance)).collect();
+        let who: Vec<String> = d.contest.drinkers.iter().map(|x| format!("{} (Endurance {})", log_name(x), x.endurance)).collect();
         let role = match (link.on, link.authority) {
             (false, _) => "",
             (true, true) => " (co-op, deciding)",
@@ -495,7 +512,7 @@ fn show_events(time: AidTime, mut screen: ResMut<DrinkScreen>, mut out: MessageW
         out.write(DrinkEvent { bottle: d.bottle, tick, event: e });
         match e {
             Event::Shrink { slot, step, radius } => {
-                info!("drink contest: {} takes drink {step}, target {radius:.2} (tick {tick})", d.name(slot));
+                info!("drink contest: {} takes drink {step}, target {radius:.2} (tick {tick})", d.log_name(slot));
                 if Some(slot) == d.me {
                     d.drank_at = Some(now);
                 }
@@ -507,11 +524,11 @@ fn show_events(time: AidTime, mut screen: ResMut<DrinkScreen>, mut out: MessageW
                     Why::OffCentre => "off centre at a drink",
                     Why::Left => "got up",
                 };
-                info!("drink contest: {} passes out ({why}) at {:.1}s, drinks {}", d.name(slot), tick as f32 * dc::DT, d.contest.slots.get(slot).map_or(0, finished_drinks));
+                info!("drink contest: {} passes out ({why}) at {:.1}s, drinks {}", d.log_name(slot), tick as f32 * dc::DT, d.contest.slots.get(slot).map_or(0, finished_drinks));
             }
             Event::Winner { slot, pot } => {
                 let won = slot.is_some() && slot == d.me;
-                let who = |s: usize| format!("slot {s} ({}) wins{}", d.contest.drinkers.get(s).map_or("", |x| x.name.as_str()), if won { ", this player" } else { "" });
+                let who = |s: usize| format!("slot {s} ({}) wins{}", d.contest.drinkers.get(s).map_or_else(String::new, log_name), if won { ", this player" } else { "" });
                 info!("drink contest: {} after {:.1}s, pot {pot}", slot.map_or_else(|| "a draw".to_string(), who), tick as f32 * dc::DT);
                 d.page = Page::Result;
                 d.ended = Some(now);

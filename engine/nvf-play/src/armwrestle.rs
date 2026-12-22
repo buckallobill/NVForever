@@ -381,7 +381,7 @@ fn watch_foe(time: AidTime, mut screen: ResMut<ArmScreen>, mut script: Option<Re
     if state == a.foe_state && (state != Foe::Seated || a.foe.is_some()) {
         return;
     }
-    info!("arm wrestle: opponent {} {state:?}", a.foe_name);
+    info!("arm wrestle: opponent {} {state:?}", foe_log_name(a));
     a.foe_state = state;
     if let (Some(s), Some(npc)) = (strength, npc) {
         a.foe = Some(npc);
@@ -391,6 +391,11 @@ fn watch_foe(time: AidTime, mut screen: ResMut<ArmScreen>, mut script: Option<Re
         a.foe = None;
         a.foe_seated_at = None;
     }
+}
+
+/// The opponent as the log names it: another player by its number, not its character's name.
+fn foe_log_name(a: &Arm) -> String {
+    a.foe_player.map_or_else(|| a.foe_name.clone(), |p| format!("player {}", p + 1))
 }
 
 fn keys(input: ControlInput, time: AidTime, mut screen: ResMut<ArmScreen>, mut arm: ResMut<ArmSeat>, mut aid_taps: Local<u32>) {
@@ -410,7 +415,7 @@ fn keys(input: ControlInput, time: AidTime, mut screen: ResMut<ArmScreen>, mut a
                 let seated = a.foe_seated_at.filter(|_| a.foe.is_some());
                 let start = tap || seated.is_some_and(|t| test.is_some_and(|aid| now - t >= aid.1));
                 if seated.is_some() && start && !arm.asked_npc {
-                    info!("arm wrestle: asks for the bout against {} (co-op)", a.foe_name);
+                    info!("arm wrestle: asks for the bout against {} (co-op)", foe_log_name(a));
                     arm.want_npc = true;
                     arm.asked_npc = true;
                 }
@@ -503,7 +508,7 @@ fn step(time: AidTime, mut screen: ResMut<ArmScreen>, mut flourish: MessageWrite
             a.side = side;
             a.npc = None;
             a.foe_name = match who[1 - side as usize] {
-                Wrestler::Player(p) => tables.as_deref().map_or_else(|| trf("Player {n}", &[("n", &p)]), |t| t.name(p)),
+                Wrestler::Player(p) => tables.as_deref().map_or_else(|| trf("Player {n}", &[("n", &p)]), |t| t.shown(p)),
                 Wrestler::Npc(r) => sim.ref_name(None, r).map(std::borrow::Cow::into_owned).filter(|n| !n.is_empty()).unwrap_or_else(|| a.foe_name.clone()),
             };
             a.foe_strength = b.strength[1 - side as usize];
@@ -512,7 +517,7 @@ fn step(time: AidTime, mut screen: ResMut<ArmScreen>, mut flourish: MessageWrite
                 Wrestler::Npc(_) => None,
             };
             if a.page == Page::Offer && b.phase != Phase::Done {
-                info!("arm wrestle: the bout begins against {} (co-op, side {side})", a.foe_name);
+                info!("arm wrestle: the bout begins against {} (co-op, side {side})", foe_log_name(a));
                 a.page = Page::Bout;
             }
             if a.page != Page::Offer {

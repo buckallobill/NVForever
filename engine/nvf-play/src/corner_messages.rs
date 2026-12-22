@@ -419,7 +419,7 @@ fn draw(
             if stepped || rebuilt {
                 info!(
                     "corner message: \"{}\" for {} s, icon {} ({} waiting){}",
-                    note.text.replace('\n', " / "),
+                    note.log_text().replace('\n', " / "),
                     seconds(note),
                     note.icon.as_deref().map_or("default".into(), file_name),
                     corner.waiting(),
