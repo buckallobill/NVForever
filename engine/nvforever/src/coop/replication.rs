@@ -372,6 +372,8 @@ pub(super) struct Repl {
     /// Per actor: what its Look, Anim and Life said.
     slow: HashMap<u32, Slow>,
     last_digest: f32,
+    /// The guest's placed doors and their destinations, read once per session.
+    door_links: Option<Vec<(FormId, FormId)>>,
     applied: u64,
     corrections: u64,
     /// The guest's: corrections since the last perf line, by reference and component,
@@ -549,7 +551,10 @@ fn world_values(world: &fnv_sim::World, r: FormId, shared_items: bool) -> Option
     }
     if let Some(l) = world.lock_of(r) {
         out.push(Value::Lock { has: true, locked: l.locked, level: l.level });
-    } else if placed.is_some_and(|p| p.lock.is_some()) {
+    } else if placed.is_some_and(|p| p.lock.is_some())
+        || matches!(data, Some(fnv_sim::forms::BaseData::Door(_) | fnv_sim::forms::BaseData::Container(_)))
+    {
+        // A full reply must clear locks that exist only in the guest's game.
         out.push(Value::Lock { has: false, locked: false, level: 0 });
     }
     Some(out)
@@ -777,11 +782,12 @@ fn guest_changes(shadow: &mut Shadow, area: &[FormId], forced: &BTreeSet<u32>, v
 /// place made the host send it again every round, the guest's physics moving it back each
 /// time [design]. What it is, and whether it is gone, still count.
 fn digest_of_ref(rf: FormId, values: &[Value]) -> u32 {
+    // Older games omit a missing lock. A present but unlocked record still counts.
+    let values = values.iter().filter(|v| !matches!(v, Value::Lock { has: false, .. }));
     if !rf.is_dynamic() {
         return repl::digest_of(values);
     }
     let kept: Vec<Value> = values
-        .iter()
         .filter(|v| !matches!(v, Value::Place { .. }))
         .map(|v| match v {
             Value::Exists { base, cell, .. } => Value::Exists { base: *base, cell: *cell, pos: [0.0; 3], rot: [0.0; 3] },
@@ -1861,28 +1867,43 @@ fn guest_side(commands: &mut Commands, coop: &mut Coop, sim: &mut nvf_play::sim:
         let (Some(loc), Some(player)) = (loc, player) else { return moved };
         let place = place_of(loc);
         let feet = player.feet;
-        // Not this game's own created references, nor its actors hidden as not in the
-        // host's world here (`not_in_hosts_world`).
-        let hidden = &coop.hidden;
-        let refs: Vec<FormId> = sim.world.changed().map(|(k, _)| k).filter(|&k| k != FormId::PLAYER_REF && k.0 < GUEST_CREATED && !hidden.contains(&k)).collect();
-        let mut d = Digest { refs: Vec::new() };
-        // With the enable parents of what is here, wherever they stand: a parent this
-        // game alone enabled (its own player's Wild Wasteland enabler) is the host's again
-        // (issue #7743).
-        let children = super::enable_children(sim.world.placed);
-        for rf in refs {
-            if in_area_or_enabling(&sim.world, &children, rf, place, feet) {
-                if let Some(v) = world_values(&sim.world, rf, shared_items) {
-                    d.refs.push((rf.0, digest_of_ref(rf, &v)));
-                }
-            }
-        }
+        let d = guest_digest(&sim.world, &mut r.door_links, &coop.hidden, place, feet, shared_items);
         for item in repl::pack_digest(&d, ITEM) {
             // A full stream refuses it; the stream starts again and resends the whole state.
             let _ = link.send_reliable(None, item);
         }
     }
     moved
+}
+
+/// Compare what the guest holds nearby, including distant enable parents (#7743).
+fn guest_digest(
+    world: &fnv_sim::World,
+    links: &mut Option<Vec<(FormId, FormId)>>,
+    hidden: &HashSet<FormId>,
+    place: Place,
+    feet: [f32; 3],
+    shared_items: bool,
+) -> Digest {
+    // A door with no state here can still read a lock from another cell. Start
+    // with the near door's link because the far door need not point back.
+    let doors = links.get_or_insert_with(|| {
+        world.placed.iter().filter_map(|(&id, p)| p.teleport.map(|t| (id, t.door))).collect()
+    });
+    let inherited = doors.iter().copied()
+        .filter(|&(near, far)| {
+            world.peek(far).is_some_and(|s| s.lock.is_some())
+                && world.peek(near).is_none()
+                && world.lock_source(near) == far
+        })
+        .map(|(near, _)| near);
+    let children = super::enable_children(world.placed);
+    let refs = world.changed().map(|(id, _)| id).chain(inherited)
+        .filter(|&id| id != FormId::PLAYER_REF && id.0 < GUEST_CREATED && !hidden.contains(&id))
+        .filter(|&id| in_area_or_enabling(world, &children, id, place, feet))
+        .filter_map(|id| world_values(world, id, shared_items).map(|v| (id.0, digest_of_ref(id, &v))))
+        .collect();
+    Digest { refs }
 }
 
 /// The place reference `rf` has here, as the stream carries it.
@@ -1956,14 +1977,7 @@ fn apply(sim: &mut nvf_play::sim::SimState, slow: &mut HashMap<u32, Slow>, c: &C
             st.open = *o;
             changed
         }
-        Value::Lock { has, locked, level } => {
-            let was = w.lock_of(rf).map(|l| (l.locked, l.level));
-            let _ = match (has, locked) {
-                (true, true) => w.lock(rf, Some(*level)),
-                _ => w.unlock(rf),
-            };
-            w.lock_of(rf).map(|l| (l.locked, l.level)) != was
-        }
+        Value::Lock { has, locked, level } => w.apply_coop_lock(rf, has.then_some((*locked, *level))).unwrap_or(false),
         Value::Exists { base, cell, pos, rot } => {
             if w.peek(rf).is_some() {
                 return false;
@@ -3201,6 +3215,142 @@ mod tests {
         let mut shadow = Shadow::default();
         sweep_to_guest(&host, &mut guest, &mut shadow, &forced, here);
         assert!(!guest.is_enabled(FormId(SKELETON)).unwrap(), "the host's world has no Wild Wasteland item here");
+    }
+
+    fn lock_world(linked_doors: Option<bool>) -> nvf_play::sim::SimState {
+        use fnv_sim::forms::{BaseData, BaseForm, Container, Door};
+
+        let mut refs = fnv_sim::RefTable::default();
+        let mut target = placed_in(0x100, 0x200, false, None);
+        let (sig, data) = if let Some(mutual) = linked_doors {
+            let mut partner = placed_in(0x101, 0x201, false, None);
+            target.teleport = Some(fnv_sim::refs::Teleport { door: partner.id, pos: [0.0; 3], rot: [0.0; 3], no_alarm: false });
+            partner.teleport = mutual.then_some(fnv_sim::refs::Teleport { door: target.id, pos: [0.0; 3], rot: [0.0; 3], no_alarm: false });
+            refs.refs.insert(partner.id, partner);
+            (*b"DOOR", BaseData::Door(Door { automatic: false, minimal_use: false }))
+        } else {
+            (*b"CONT", BaseData::Container(Container { respawns: false, entries: Vec::new() }))
+        };
+        let base = target.base;
+        refs.refs.insert(target.id, target);
+        let mut forms = fnv_sim::FormStore::default();
+        forms.sigs.insert(base, sig);
+        forms.bases.insert(base, BaseForm { id: base, sig, edid: None, name: None, script: None, prompt: None, voice_filter: false, data });
+        let (forms, refs) = (Box::leak(Box::new(forms)), Box::leak(Box::new(refs)));
+        nvf_play::sim::SimState { forms, refs, world: fnv_sim::World::new(forms, refs, Default::default()) }
+    }
+
+    // Follow the first digest through the host's resend and the guest's receiver.
+    fn replay_lock(host: &nvf_play::sim::SimState, guest: &mut nvf_play::sim::SimState, expected: Value) {
+        let near = FormId(0x100);
+        let here = Place::Interior(0x200);
+        let mut links = None;
+        let mut compare = |world: &fnv_sim::World| guest_digest(world, &mut links, &HashSet::new(), here, [0.0; 3], false);
+        let first = compare(&guest.world);
+        assert_eq!(first.refs.iter().map(|v| v.0).collect::<Vec<_>>(), [near.0]);
+        let values = |rf| world_values(&host.world, rf, false);
+        let authored = |rf, v: &Value| is_authored(&host.world, rf, v);
+        let mut r = Repl::default();
+        r.starting.insert(1);
+        let mut checks = checks::HostChecks::default();
+        for item in repl::pack_digest(&first, ITEM) {
+            let d = repl::unpack_digest(&item).unwrap();
+            host_digest(&mut r, &mut checks, 1, &d, 10.0, values, |_| String::new());
+        }
+        assert_eq!(r.start_fixes, 1);
+        let forced = r.forced.remove(&1).unwrap();
+        assert_eq!(forced, BTreeSet::from([near.0]));
+        let shadow = r.shadows.get_mut(&1).unwrap();
+        let changes = guest_changes(shadow, &[], &forced, values, authored);
+        assert!(changes.iter().any(|c| c.reference == near.0 && c.value == expected));
+        let bevy_world = bevy::ecs::world::World::new();
+        let mut queue = bevy::ecs::world::CommandQueue::default();
+        let mut commands = Commands::new(&mut queue, &bevy_world);
+        let mut receiver = Repl::default();
+        for item in repl::pack_changes(&changes, ITEM) {
+            for c in repl::unpack_changes(&item).unwrap() {
+                let changed = apply_heard(guest, &mut receiver, &c, None, &mut commands);
+                if c.value == expected {
+                    assert!(changed);
+                    let after = guest.world.lock_serial();
+                    assert!(!apply_heard(guest, &mut receiver, &c, None, &mut commands));
+                    assert_eq!(guest.world.lock_serial(), after);
+                }
+            }
+        }
+        let next = compare(&guest.world);
+        assert_eq!(next.refs, [(near.0, digest_of_ref(near, &values(near).unwrap()))]);
+        assert!(out_of_step(&next.refs, &HashMap::new(), 20.0, values).is_empty());
+    }
+
+    #[test]
+    fn a_near_door_reports_a_guest_lock_in_another_cell() {
+        let (near, far) = (FormId(0x100), FormId(0x101));
+        for mutual in [false, true] {
+            let host = lock_world(Some(mutual));
+            let mut guest = lock_world(Some(mutual));
+            guest.world.lock(far, Some(50)).unwrap();
+            assert!(guest.world.peek(near).is_none());
+            assert_eq!(guest.world.lock_source(near), far);
+            assert!(!in_area(&guest.world, far, Place::Interior(0x200), [0.0; 3]));
+            let before = guest.world.lock_serial();
+            replay_lock(&host, &mut guest, Value::Lock { has: false, locked: false, level: 0 });
+            assert!(guest.world.lock_of(near).is_none());
+            assert!(guest.world.own_lock(far).is_none());
+            assert_eq!(guest.world.lock_serial(), before + 1);
+
+            // Both sides now have their own lock. Removing one exposes the other.
+            guest.world.lock(far, Some(50)).unwrap();
+            guest.world.lock(near, Some(25)).unwrap();
+            let before = guest.world.lock_serial();
+            replay_lock(&host, &mut guest, Value::Lock { has: false, locked: false, level: 0 });
+            assert!(guest.world.own_lock(near).is_none());
+            assert!(guest.world.own_lock(far).is_none());
+            assert_eq!(guest.world.lock_serial(), before + 2);
+        }
+    }
+
+    #[test]
+    fn a_full_reply_distinguishes_no_lock_from_an_unlocked_container() {
+        let id = FormId(0x100);
+        let mut host = lock_world(None);
+        let absent = Value::Lock { has: false, locked: false, level: 0 };
+        let mut shadow = Shadow::default();
+        assert!(guest_changes(&mut shadow, &[id], &BTreeSet::new(),
+            |rf| world_values(&host.world, rf, false), |rf, v| is_authored(&host.world, rf, v)).is_empty());
+        for locked in [true, false] {
+            let mut guest = lock_world(None);
+            guest.world.lock(id, Some(50)).unwrap();
+            if !locked {
+                guest.world.unlock(id).unwrap();
+            }
+            replay_lock(&host, &mut guest, absent.clone());
+            assert!(guest.world.lock_of(id).is_none());
+        }
+        assert!(host.world.peek(id).is_none());
+        host.world.lock(id, Some(75)).unwrap();
+        host.world.unlock(id).unwrap();
+        for existing in [false, true] {
+            let mut guest = lock_world(None);
+            if existing {
+                guest.world.lock(id, Some(25)).unwrap();
+                guest.world.unlock(id).unwrap();
+            } else {
+                guest.world.get(id).unwrap();
+            }
+            replay_lock(&host, &mut guest, Value::Lock { has: true, locked: false, level: 75 });
+            assert_eq!(guest.world.lock_of(id), host.world.lock_of(id));
+        }
+    }
+
+    #[test]
+    fn missing_locks_compare_like_omitted_components() {
+        for id in [FormId(0x100), FormId::FIRST_DYNAMIC] {
+            let absent = Value::Lock { has: false, locked: false, level: 0 };
+            let unlocked = Value::Lock { has: true, locked: false, level: 0 };
+            assert_eq!(digest_of_ref(id, &[absent]), digest_of_ref(id, &[]));
+            assert_ne!(digest_of_ref(id, &[unlocked]), digest_of_ref(id, &[]));
+        }
     }
 
     fn hurt(target: Option<u32>) -> Vitals {

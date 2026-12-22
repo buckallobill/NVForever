@@ -2943,6 +2943,33 @@ impl<'a> World<'a> {
         Ok(())
     }
 
+    /// Apply the host's lock state and level. The message carries no key.
+    pub fn apply_coop_lock(&mut self, id: FormId, lock: Option<(bool, u8)>) -> Result<bool, SimError> {
+        let source = self.lock_source(id);
+        let current = self.own_lock_of(source);
+        if current.map(|l| (l.locked, l.level)) == lock {
+            return Ok(false);
+        }
+        // As with script Lock, a different locked value belongs on this door.
+        // Unlock still follows the existing source across a door link.
+        let target = if matches!(lock, Some((true, _))) { id } else { source };
+        self.get(target)?.lock = lock.map(|(locked, level)| LockState {
+            locked,
+            level,
+            key: current.filter(|_| target == source).and_then(|l| l.key),
+        });
+        self.lock_serial += 1;
+        // Removing this door's own lock can uncover a second lock across the link.
+        if lock.is_none() && source == id {
+            let partner = self.lock_source(id);
+            if partner != id {
+                self.get(partner)?.lock = None;
+                self.lock_serial += 1;
+            }
+        }
+        Ok(true)
+    }
+
     /// [hypothesis, #2538] Change the applicable source lock's key without changing
     /// its level or access state, as `unlock` shares the source. A reference with no
     /// applicable lock gets an open level-zero lock [hypothesis: existing fallback].
@@ -2955,7 +2982,7 @@ impl<'a> World<'a> {
     }
 
     /// [design] Goes up with every lock change ([`World::lock`], [`World::unlock`],
-    /// [`World::set_open_key`]): a reader that
+    /// [`World::apply_coop_lock`], [`World::set_open_key`]): a reader that
     /// saw the same number has nothing new to learn about locks.
     pub fn lock_serial(&self) -> u64 {
         self.lock_serial
