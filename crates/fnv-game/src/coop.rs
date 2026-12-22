@@ -1825,6 +1825,27 @@ pub fn weapon_checks_of(data: &GameData) -> Vec<WeaponCheck> {
             }
         }
     }
+    one_check_per_container(out)
+}
+
+/// One check per container. Scripts that hand over to one container are one place's ways in,
+/// and a guest has no dialogue to pick one with. The Ultra-Luxe's greeter offers two
+/// (INFO 0x001602F5 keeps some weapons, INFO 0x001602F6 none; scripts 0x00165689
+/// and 0x00165687, one locker) [observed: the ESM's records], and the keeping offer is there
+/// whenever the player has weapons it keeps [observed: its conditions]. A player with none has
+/// nothing to keep, so the keeping script hands over the same as the plain one. So the
+/// check that carries exception lists stands for the container, and the plain one is dropped
+/// [design]. Among equals the first stays.
+pub fn one_check_per_container(checks: Vec<WeaponCheck>) -> Vec<WeaponCheck> {
+    let lists = |c: &WeaponCheck| c.parts.iter().filter(|(_, except)| except.is_some()).count();
+    let mut out: Vec<WeaponCheck> = Vec::new();
+    for check in checks {
+        match out.iter().position(|o| o.container == check.container) {
+            Some(i) if lists(&check) > lists(&out[i]) => out[i] = check,
+            Some(_) => {}
+            None => out.push(check),
+        }
+    }
     out
 }
 
@@ -1998,6 +2019,27 @@ mod tests {
         assert!(!super::is_typed_weapon_check(47), "a mod's ammo sorter is no weapon check");
         assert!(!super::is_typed_weapon_check(-1), "Dead Money's RemoveAllItems");
         assert!(!super::is_typed_weapon_check(0));
+    }
+
+    #[test]
+    fn a_container_with_two_scripts_is_one_check_that_keeps_the_exempt_weapons() {
+        use super::{one_check_per_container, WeaponCheck};
+        use fnv_sim::FormId;
+        let (locker, other) = (FormId(1), FormId(9));
+        let (improved, holdout) = (Some(FormId(2)), Some(FormId(3)));
+        // The Ultra-Luxe's two frisk scripts (0x00165687, 0x00165689) hand over to one locker: the
+        // plain one takes every weapon, the holdout one all but its Sneak-picked list.
+        let plain = WeaponCheck { container: locker, parts: vec![(40, None)] };
+        let keeping = WeaponCheck { container: locker, parts: vec![(40, improved), (40, holdout)] };
+        let elsewhere = WeaponCheck { container: other, parts: vec![(40, None)] };
+        for order in [vec![plain.clone(), keeping.clone(), elsewhere.clone()], vec![keeping.clone(), plain.clone(), elsewhere.clone()]] {
+            let one = one_check_per_container(order);
+            assert_eq!(one.iter().filter(|c| c.container == locker).count(), 1, "one check at the locker");
+            let at = one.iter().find(|c| c.container == locker).unwrap();
+            assert_eq!(at.plan(true), vec![(40, improved)], "a high Sneak keeps the improved list's weapons");
+            assert_eq!(at.plan(false), vec![(40, holdout)]);
+            assert!(one.contains(&elsewhere), "another container's check stays");
+        }
     }
 
     #[test]

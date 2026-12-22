@@ -1,7 +1,7 @@
 # Co-op weapon checks
 
 What the host's game does when a casino's guard asks the player to hand over weapons, and what
-each guest gets of it. No form numbers are listed here: the checks are found in the load
+each guest gets of it. No list of checks is kept here: they are found in the load
 order's scripts at run time (`fnv_game::coop::weapon_checks_of`), by the call that puts the
 player's items of a form type into a container (`RemoveAllTypedItems`).
 
@@ -26,6 +26,13 @@ player's items of a form type into a container (`RemoveAllTypedItems`).
   comes in later, the host's player still inside and disarmed, hands over at the door on the
   host's verdict. With the host's player inside and not checked (not asked yet, or it has its
   own back), a guest coming in keeps its own until the host answers [design].
+- The Ultra-Luxe has two scripts for one locker, 0x0016569C: SCPT 0x00165687 takes every
+  weapon, SCPT 0x00165689 keeps those on the exception list the player's Sneak picks. The
+  greeter's dialogue offers the keeping one (INFO 0x001602F5) beside the plain one
+  (INFO 0x001602F6) when the player has weapons it would keep [observed: FalloutNV.esm SCPT
+  calls, INFO results and conditions, read from the records].
+- A guest has no dialogue to choose with, so it gets one check per container: the script with
+  the most exception lists, the first among equals [design].
 - A guest behind a loading screen is in no place for these checks, and a party hand-over that
   reaches a guest already outdoors takes nothing [design].
 - A check or give-back a guest's full stream refuses goes again before any later one to that
