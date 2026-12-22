@@ -3203,4 +3203,66 @@ mod tests {
         late_joiner.guest_apply_host_seats(decoded.vehicle_seats());
         assert_eq!(late_joiner.seat_assignments(), host.seat_assignments());
     }
+
+    #[test]
+    fn a_seated_body_is_drawn_on_its_seat_on_the_other_screen() {
+        use crate::rider_pose::{locals_to_lay, pose_to_send};
+        let quarter = Quat::from_rotation_z(std::f32::consts::FRAC_PI_2);
+        // skeleton.nif: the body's offset is on Bip01; pelvis and spine are siblings.
+        let rest: Vec<(&str, Transform)> = (0..25u8).map(|i| {
+            let name = nvf_coop::net::pose_bone_name(i).unwrap();
+            (name, match name {
+                "Bip01" => Transform { translation: Vec3::new(0.0, 0.657, 67.771), rotation: quarter, scale: Vec3::ONE },
+                "Bip01 Spine" => Transform::from_xyz(1.608, 0.0, 6.193),
+                _ => Transform::IDENTITY,
+            })
+        }).collect();
+        let at = |pose: &[Transform], name: &str| {
+            let get = |n: &str| pose[rest.iter().position(|(m, _)| *m == n).unwrap()];
+            get("Bip01").mul_transform(get("Bip01 NonAccum")).mul_transform(get(name))
+        };
+        // The other screen's animation: Bip01 held at identity, the body on NonAccum.
+        let animated = |z: f32| -> Vec<Transform> {
+            rest.iter().map(|(n, t)| match *n {
+                "Bip01" => Transform::IDENTITY,
+                "Bip01 NonAccum" => Transform { translation: Vec3::new(0.0, -0.296, z), rotation: quarter, scale: Vec3::ONE },
+                _ => *t,
+            }).collect()
+        };
+        // (mount, posed by a mod, seat, frame)
+        for (mount, posed, seat, frame) in [
+            ("horse", true, Vec3::new(0.0, 6.0, 1.0), Quat::IDENTITY),
+            ("bike", false, Vec3::new(40.0, -20.0, 55.0), Quat::from_rotation_x(0.2)),
+            ("car", false, Vec3::new(-30.0, 10.0, 35.0), Quat::from_rotation_z(0.7)),
+            ("tank", false, Vec3::new(0.0, 70.0, 120.0), Quat::from_rotation_z(-2.0) * Quat::from_rotation_y(0.1)),
+        ] {
+            let (pelvis, spine, want) = if posed {
+                let mut sent: Vec<Transform> = rest.iter().map(|(_, t)| *t).collect();
+                let up = rest.iter().find(|(n, _)| *n == "Bip01").unwrap().1;
+                let carrier = rest.iter().position(|(n, _)| *n == "Bip01 NonAccum").unwrap();
+                sent[carrier].translation = up.rotation.inverse() * (seat - up.translation);
+                let pose = pose_to_send(
+                    rest.iter().zip(&sent).map(|((n, _), t)| (*n, *t)),
+                    |n| rest.iter().find(|(m, _)| *m == n).map(|(_, t)| *t),
+                ).unwrap();
+                let mut drawn = animated(66.33);
+                let current = drawn.clone();
+                for (i, t) in locals_to_lay(&pose, rest.iter().enumerate().map(|(i, (n, t))| (i as u32, *n, *t)), |i| Some(current[i as usize])) {
+                    drawn[i as usize] = t;
+                }
+                let (got, host) = (at(&drawn, "Bip01 Pelvis"), at(&sent, "Bip01 Pelvis"));
+                assert!(got.rotation.angle_between(host.rotation) < 0.01, "{mount}: turned from the seat");
+                (got.translation, at(&drawn, "Bip01 Spine").translation, seat)
+            } else {
+                let body = animated(36.0);
+                let (hip, back) = (at(&body, "Bip01 Pelvis").translation, at(&body, "Bip01 Spine").translation);
+                let mut root = Transform::IDENTITY;
+                align_seated_root(&mut root, hip, seat, frame);
+                (root.transform_point(hip), root.transform_point(back), crate::player_body::ride::seated_pelvis(seat, frame))
+            };
+            assert!(pelvis.distance(want) < 0.2, "{mount}: pelvis {pelvis:?}, seat {want:?}");
+            let spine_want = want + frame * (quarter * Vec3::new(1.608, 0.0, 6.193));
+            assert!(spine.distance(spine_want) < 0.2, "{mount}: spine {spine:?}, wanted {spine_want:?}");
+        }
+    }
 }
