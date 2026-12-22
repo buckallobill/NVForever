@@ -19,7 +19,14 @@
 //!   calls for those do nothing on the host. The guest's items stand in the player's place
 //!   (`Game::party_swap`), so an item the script asks for or takes is the guest's, and the change
 //!   is dropped here. A script this one sets off (a stage's, an activated object's) is not
-//!   filtered: that is the host's story, as when the host's player sets it off.
+//!   filtered: that is the host's story, as when the host's player sets it off. A stage's script
+//!   finds the host's own perks and reputation ([`Game::terminal_stage`]) and pays every player;
+//!   the items it gives go to the guests as hand-outs (`crate::coop_rewards`), and the host's
+//!   items stay as they are.
+//! - **The guest is paid once.** Its own run set the same stage and paid it, and the host's reward
+//!   for that quest comes too: what the guest's run gave comes off it
+//!   (`crate::coop_rewards::ChoicePay`). A guest whose game had done the stage was paid nothing by
+//!   its own run and takes the host's reward whole.
 //!
 //! Not tied to Party mode: it holds for every guest. **Known gaps**: an actor told to attack
 //! "the player" attacks the host's; a guest's own quest variables can list an item the host's
@@ -45,6 +52,14 @@ pub struct TerminalPick {
     /// The guest holds the terminal's password note: the host cannot see the guest's notes, so
     /// the guest's word stands, for a terminal that has such a note.
     pub password: bool,
+}
+
+/// The host's own character, aside while a guest's stands in its place (`Game::party_swap`).
+#[derive(Debug, Clone, Default)]
+pub(crate) struct HostSelf {
+    perks: BTreeMap<FormId, u8>,
+    reputation: BTreeMap<FormId, [f64; 2]>,
+    reputation_hidden: BTreeMap<FormId, [f64; 2]>,
 }
 
 /// Functions that act on the user or the screen of the game that runs them: RewardXP, AddNote,
@@ -94,6 +109,8 @@ impl Game<'_> {
         let unit = terminal::item(self, menu, item).and_then(|i| i.unit).ok_or(Refusal::NotAvailable)?;
         let key = self.data.unit(unit).shared_key().clone();
         self.party.acting_at = at;
+        let p = &self.player;
+        self.party.host_self = Some(HostSelf { perks: p.perks.clone(), reputation: p.reputation.clone(), reputation_hidden: p.reputation_hidden.clone() });
         let (ran, ..) = self.party_swap(guest, items, None, |g| {
             // The guest's notes are not known here: its game listed the item with them.
             if !terminal::listed(g, reference, menu, item, true) {
@@ -106,7 +123,37 @@ impl Game<'_> {
             true
         });
         self.party.acting_at = None;
+        // With what the stages changed.
+        if let Some(own) = self.party.host_self.take().filter(|_| ran) {
+            self.player.perks = own.perks;
+            self.player.reputation = own.reputation;
+            self.player.reputation_hidden = own.reputation_hidden;
+        }
         ran.then_some(()).ok_or(Refusal::NotAvailable)
+    }
+
+    /// `SetStage` from a script. From a guest's terminal script the stage is the host's story: it
+    /// runs with the host's own perks, skills and reputation back in place, so what it changes of
+    /// them stays. The items are the guest's still: the host's never change.
+    pub(crate) fn terminal_stage(&mut self, quest: FormId, stage: i32) -> bool {
+        let Some(unit) = self.party.terminal_unit.take() else { return self.set_stage(quest, stage) };
+        self.swap_host_self();
+        let (acting, stats) = (self.party.acting.take(), self.party.stats.take());
+        self.party.terminal_staging = true;
+        let set = self.set_stage(quest, stage);
+        self.party.terminal_staging = false;
+        self.party.acting = acting;
+        self.party.stats = stats;
+        self.swap_host_self();
+        self.party.terminal_unit = Some(unit);
+        set
+    }
+
+    fn swap_host_self(&mut self) {
+        let Some(own) = self.party.host_self.as_mut() else { return };
+        std::mem::swap(&mut own.perks, &mut self.player.perks);
+        std::mem::swap(&mut own.reputation, &mut self.player.reputation);
+        std::mem::swap(&mut own.reputation_hidden, &mut self.player.reputation_hidden);
     }
 
     /// Whether `menu` is terminal `base` or a sub menu its items lead to.

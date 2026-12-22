@@ -295,6 +295,14 @@ pub struct PartyState {
     /// The host: the terminal item's result script it runs for a guest (its unit's key), whose
     /// calls on its user are the guest's own (`crate::coop_terminal`).
     pub terminal_unit: Option<std::sync::Arc<str>>,
+    /// The host: its own character while [`PartyState::terminal_unit`] runs, for the stages the
+    /// script sets ([`Game::terminal_stage`]).
+    pub(crate) host_self: Option<crate::coop_terminal::HostSelf>,
+    /// The host: a stage a guest's terminal script set runs now. The items are still the guest's.
+    pub(crate) terminal_staging: bool,
+    /// A guest: the host runs this player's terminal choices too (set by the engine), so what
+    /// they pay is counted ([`crate::coop_rewards::ChoicePay`]).
+    pub terminals_shared: bool,
     /// The host: what each guest said of its character (skills, S.P.E.C.I.A.L., karma, perks).
     pub traits: BTreeMap<u8, Traits>,
     /// The host: where each guest is by its own word (space, feet), from the pose the host heard

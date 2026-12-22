@@ -341,8 +341,17 @@ stayed locked and the host's state then locked the guest's again.
 3. **What the script does to its user is the guest's alone**: the script's own calls for a note,
    experience, a perk, reputation, a map marker, a message, a sound, a menu or the player's controls do
    nothing on the host (`Game::terminal_users_own`), and item changes are made on the guest's items and
-   dropped. A script it sets off (a stage's, an activated object's) runs whole.
+   dropped. A script it sets off (a stage's, an activated object's) runs whole. A stage it sets runs
+   with the host's own perks and reputation (`Game::terminal_stage`; VES34Vault's stage 30 changes a
+   reputation [observed: FalloutNV.esm, QUST stage scripts, read with a record scan]); the items such a
+   stage gives go to the guests as hand-outs, and the host's own items never change.
 4. **Once**: the items sent with a choice are used up by it, so the same message again does nothing.
+5. **Paid once, sync on or off.** A stage the choice sets runs in both games: the guest's own run pays
+   the guest, and the host's reward for that quest comes too (§3). What the guest's run gave (XP, caps)
+   comes off the host's reward, and a quest it ended shows its line once
+   (`fnv_game::coop_rewards::ChoicePay`). A guest whose own game had done the stage takes the host's
+   reward whole. When the host's game had done the stage, or the host lacks the feature, only the
+   guest's own run pays.
 
 Declared as the optional wire feature in `engine/nvf-coop/features/guest-terminal-choice.wire`: builds
 that differ still join, and a guest tells only a host that has it; else the choice stays the guest's
@@ -350,7 +359,8 @@ own, as before.
 
 **Known gaps** [design, a first step]: an actor a terminal tells to attack the player attacks the
 host's player; an item listed by the guest's own quest variables but not by the host's is refused
-(logged as `co-op terminal: ...`).
+(logged as `co-op terminal: ...`); an item a stage gives reaches the guests but not the host's player
+(no stage a terminal sets in the masters gives one [observed: the same scan]).
 
 Tests: `crates/fnv-game/tests/coop_terminal.rs`, `engine/nvf-play/src/coop_party.rs`,
 `engine/nvforever/src/coop/social.rs`, `engine/nvf-coop/src/net/tests/negotiation.rs`. Needs a

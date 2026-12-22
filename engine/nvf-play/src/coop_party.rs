@@ -700,6 +700,7 @@ fn guest_talks(
             c.push(line.to_string().into());
         }
     }
+    g.party.terminals_shared = tables.terminals;
     for req in std::mem::take(&mut g.party.out) {
         if !on && matches!(req, Request::Activate { .. } | Request::Button { .. }) {
             continue;

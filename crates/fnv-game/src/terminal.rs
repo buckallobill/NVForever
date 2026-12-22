@@ -402,9 +402,13 @@ pub fn choose(g: &mut Game, reference: FormId, base: FormId, item: usize) -> Opt
         // A co-op guest's choice changes the host's world too (`crate::coop_terminal`).
         if g.coop_guest {
             g.coop_ask_terminal(reference, base, item);
+            if g.party.terminals_shared {
+                g.coop_rewards.choice.unit = Some(data.unit(u).shared_key().clone());
+            }
         }
         g.emit(EventKind::ResultScript { unit: data.unit(u).key(), on: Some(reference) });
         g.run_result(u, RunCtx { self_ref: Some(reference), action_ref: Some(FormId::PLAYER_REF), quest: None });
+        g.coop_rewards.choice.unit = None;
     }
     if it.flags & 1 != 0 {
         if let Some(n) = it.note {

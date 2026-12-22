@@ -2,14 +2,16 @@
 //! result script in its own world after its own checks, and what the script does to its user
 //! stays with the guest. A synthetic plugin built in memory: a terminal whose item unlocks a
 //! door, takes a pass from the user and gives it a note and experience, and a sub menu whose
-//! item unlocks another door. No game data.
+//! items unlock another door and set a quest stage that pays, gives an item and ends the quest.
+//! Who is paid what, and how often, is checked on both sides. No game data.
 
 use crate::common;
 
 use common::*;
 use fnv_esm::raw::Subrecord;
 use fnv_esm::{LoadOrder, Plugin, Schema};
-use fnv_game::coop_party::{Refusal, Request};
+use fnv_game::coop_party::{Refusal, Request, Traits};
+use fnv_game::coop_rewards::{QuestReward, AFTER, CHOICE_KEPT, SCRIPT_XP};
 use fnv_game::coop_terminal::TerminalPick;
 use fnv_game::game::{Game, GameConfig};
 use fnv_game::terminal::{self, Access};
@@ -31,7 +33,14 @@ const R_TERM: u32 = 0xB00;
 const R_DOOR: u32 = 0xB01;
 const R_DOOR2: u32 = 0xB02;
 const PLAYER: u32 = 0x14;
+const CAPS: u32 = 0xF;
+const GIFT: u32 = 0x304;
+const QUEST: u32 = 0x920;
+const REP: u32 = 0x930;
 
+const ADD_ITEM: u16 = 0x1002;
+const SET_STAGE: u16 = 0x1039;
+const ADD_REPUTATION: u16 = 0x1239;
 const REMOVE_ITEM: u16 = 0x1052;
 const UNLOCK: u16 = 0x1073;
 const REWARD_XP: u16 = 0x1177;
@@ -86,6 +95,23 @@ fn plugin_bytes() -> Vec<u8> {
         vec![player_has(382, NOTE)],
     ]
     .concat();
+    let int = |n: i32| [vec![b'n'], n.to_le_bytes().to_vec()].concat();
+    let give = |slot: u16, n: i32| on(1, st(ADD_ITEM, &[le16(2), vec![b'r'], le16(slot), int(n)].concat()));
+    // Stage 10 pays 40 XP and 25 caps, gives an item and fame, and completes the quest.
+    let pay = [
+        st(REWARD_XP, &[le16(1), int(40)].concat()),
+        give(2, 25),
+        give(3, 1),
+        st(ADD_REPUTATION, &[le16(3), vec![b'r'], le16(4), int(1), int(3)].concat()),
+    ]
+    .concat();
+    let quest = [
+        vec![sub(b"EDID", z("TestPayQuest")), sub(b"DATA", vec![0; 8]), sub(b"INDX", 10i16.to_le_bytes().to_vec()), sub(b"QSDT", vec![1])],
+        unit(0, &pay, &[], &[PLAYER, CAPS, GIFT, REP]),
+    ]
+    .concat();
+    let set_stage = st(SET_STAGE, &[le16(2), vec![b'r'], le16(1), int(10)].concat());
+    let story = [vec![sub(b"ITXT", z("Go on")), sub(b"RNAM", z("")), sub(b"ANAM", vec![0])], unit(0, &set_stage, &[], &[QUEST])].concat();
     let menu = |edid: &str| {
         [
             vec![sub(b"EDID", z(edid)), sub(b"DNAM", vec![1, 0, 0, 0]), sub(b"ITXT", z("Open the back door")), sub(b"RNAM", z("")), sub(b"ANAM", vec![0])],
@@ -93,17 +119,19 @@ fn plugin_bytes() -> Vec<u8> {
         ]
         .concat()
     };
-    let terms = [record(b"TERM", 0, TERM, &main), record(b"TERM", 0, SUB, &menu("TestSub")), record(b"TERM", 0, OTHER, &menu("TestOther"))].concat();
+    let terms = [record(b"TERM", 0, TERM, &main), record(b"TERM", 0, SUB, &[menu("TestSub"), story].concat()), record(b"TERM", 0, OTHER, &menu("TestOther"))].concat();
     let notes = [record(b"NOTE", 0, NOTE, &[sub(b"EDID", z("TestNote"))]), record(b"NOTE", 0, WORD, &[sub(b"EDID", z("TestWord"))])].concat();
     let refs = [placed(R_TERM, "TestTerminalRef", TERM), placed(R_DOOR, "TestDoorRef", DOOR), placed(R_DOOR2, "TestDoor2Ref", DOOR)].concat();
     let cell = record(b"CELL", 0, CELL, &[sub(b"EDID", z("TestCell"))]);
     let cells = [cell, group(CELL.to_le_bytes(), 6, &group(CELL.to_le_bytes(), 9, &refs))].concat();
     [
         tes4(),
-        top(b"MISC", &record(b"MISC", 0, PASS, &[sub(b"EDID", z("TestPass"))])),
+        top(b"MISC", &[(CAPS, "Caps001"), (PASS, "TestPass"), (GIFT, "TestGift")].map(|(id, edid)| record(b"MISC", 0, id, &[sub(b"EDID", z(edid))])).concat()),
+        top(b"REPU", &record(b"REPU", 0, REP, &[sub(b"EDID", z("TestRep")), sub(b"DATA", 20f32.to_le_bytes().to_vec())])),
         top(b"NOTE", &notes),
         top(b"DOOR", &record(b"DOOR", 0, DOOR, &[sub(b"EDID", z("TestDoor"))])),
         top(b"TERM", &terms),
+        top(b"QUST", &record(b"QUST", 0, QUEST, &quest)),
         top(b"NPC_", &record(b"NPC_", 0, 0x7, &[sub(b"EDID", z("Player"))])),
         top(b"CELL", &group(0i32.to_le_bytes(), 2, &group(0i32.to_le_bytes(), 3, &cells))),
     ]
@@ -239,4 +267,121 @@ fn a_guest_tells_the_host_what_it_carried_before_the_script_ran() {
     g.party.out.clear();
     terminal::choose(&mut g, FormId(R_TERM), FormId(TERM), 1).unwrap();
     assert!(g.party.out.is_empty());
+}
+
+const STAGE_ITEM: (u32, usize) = (SUB, 1);
+
+fn count(g: &mut Game, item: u32) -> i32 {
+    g.world.item_count(FormId::PLAYER_REF, FormId(item)).unwrap()
+}
+
+/// A guest whose host runs its terminal choices.
+fn guest(f: &Fixture) -> Game<'_> {
+    let mut g = game(f, 100.0);
+    g.coop_guest = true;
+    g.party.terminals_shared = true;
+    g
+}
+
+fn choose_stage(g: &mut Game) {
+    terminal::choose(g, FormId(R_TERM), FormId(STAGE_ITEM.0), STAGE_ITEM.1).unwrap();
+}
+
+/// What the host sends every guest after guest 1 chose the stage item: the rewards.
+fn host_rewards(f: &Fixture) -> Vec<QuestReward> {
+    let mut h = game(f, 100.0);
+    h.coop_rewards.on = true;
+    assert_eq!(h.coop_terminal_choose(1, None, &BTreeMap::new(), pick(STAGE_ITEM.0, STAGE_ITEM.1)), Ok(()));
+    let now = h.frame;
+    h.coop_rewards.due(now + AFTER)
+}
+
+fn take(g: &mut Game, rewards: &[QuestReward]) {
+    for r in rewards {
+        g.take_coop_quest_reward(r.quest, r.xp, r.caps).unwrap();
+    }
+}
+
+#[test]
+fn the_host_shares_a_stages_pay_and_keeps_its_own_items() {
+    let f = fixture();
+    let mut h = game(&f, 100.0);
+    h.coop_rewards.on = true;
+    // The guest's character stands in while the script runs; the host's standing moves, not its.
+    h.party.traits.insert(1, Traits { reps: BTreeMap::from([(FormId(REP), [0.0, 9.0])]), ..Default::default() });
+    let xp = h.player.xp;
+    assert_eq!(h.coop_terminal_choose(1, None, &BTreeMap::new(), pick(STAGE_ITEM.0, STAGE_ITEM.1)), Ok(()));
+    assert_eq!(h.player.xp, xp + 40.0, "the host's story pays its player");
+    let fame = h.player.reputation.get(&FormId(REP)).map_or(0.0, |r| r[1]);
+    assert!(fame > 0.0 && fame < 9.0, "the host's own standing grew: {fame}");
+    assert_eq!((count(&mut h, CAPS), count(&mut h, GIFT)), (0, 0), "its items never change");
+    assert_eq!(h.coop_rewards.ended, vec![(FormId(QUEST), false)], "one completed line");
+    let gifts: Vec<_> = h.coop_rewards.gifts.iter().map(|g| (g.item, g.count, g.stage)).collect();
+    assert_eq!(gifts, vec![(FormId(GIFT), 1, Some(10))], "for the guests that lack it");
+    let now = h.frame;
+    assert_eq!(h.coop_rewards.due(now + AFTER), vec![QuestReward { quest: FormId(QUEST), xp: 40.0, caps: 25 }]);
+    assert!(h.party.acting.is_none() && h.party.terminal_unit.is_none());
+    // A stage the host's game had done pays nobody again.
+    h.coop_rewards.gifts.clear();
+    assert_eq!(h.coop_terminal_choose(1, None, &BTreeMap::new(), pick(STAGE_ITEM.0, STAGE_ITEM.1)), Ok(()));
+    let now = h.frame;
+    assert!(h.coop_rewards.due(now + AFTER).is_empty() && h.coop_rewards.gifts.is_empty());
+}
+
+#[test]
+fn a_guest_is_paid_once_for_the_stage_it_set() {
+    let f = fixture();
+    let rewards = host_rewards(&f);
+    let mut g = guest(&f);
+    let xp = g.player.xp;
+    choose_stage(&mut g);
+    assert_eq!((g.player.xp, count(&mut g, CAPS), count(&mut g, GIFT)), (xp + 40.0, 25, 1), "its own run paid it");
+    let now = g.frame;
+    assert!(g.coop_rewards.choice.told(now, FormId(QUEST), false), "its own completed line shows");
+    assert!(!g.coop_rewards.choice.told(now + CHOICE_KEPT + 1, FormId(QUEST), false));
+    take(&mut g, &rewards);
+    take(&mut g, &rewards);
+    assert_eq!((g.player.xp, count(&mut g, CAPS), count(&mut g, GIFT)), (xp + 40.0, 25, 1), "the host's reward is the same pay");
+    // The next pay is whole again.
+    g.take_coop_quest_reward(SCRIPT_XP, 15.0, 0).unwrap();
+    assert_eq!(g.player.xp, xp + 55.0);
+}
+
+#[test]
+fn a_guest_that_had_the_stage_takes_the_hosts_pay_whole() {
+    let f = fixture();
+    let rewards = host_rewards(&f);
+    let mut g = guest(&f);
+    g.set_stage(FormId(QUEST), 10);
+    let (xp, caps) = (g.player.xp, count(&mut g, CAPS));
+    choose_stage(&mut g);
+    let now = g.frame;
+    assert_eq!((g.player.xp, count(&mut g, CAPS)), (xp, caps), "its own run pays nothing");
+    assert!(!g.coop_rewards.choice.told(now, FormId(QUEST), false), "the host's line is its only one");
+    take(&mut g, &rewards);
+    assert_eq!((g.player.xp, count(&mut g, CAPS), count(&mut g, GIFT)), (xp + 40.0, caps + 25, 1));
+}
+
+#[test]
+fn a_guest_loses_no_later_pay_when_the_host_does_not_run_the_stage() {
+    let f = fixture();
+    let (q, reward) = (FormId(QUEST), 40.0);
+    // A host without the feature, and one whose game has done the stage.
+    let mut old = guest(&f);
+    old.party.terminals_shared = false;
+    let mut done = guest(&f);
+    done.coop_host_story.quests.insert(q, fnv_game::coop::HostQuestState { stage: 10, done: [10].into_iter().collect(), ..Default::default() });
+    for mut g in [old, done] {
+        let xp = g.player.xp;
+        choose_stage(&mut g);
+        g.take_coop_quest_reward(q, reward, 0).unwrap();
+        assert_eq!(g.player.xp, xp + 40.0 + reward);
+    }
+    // The item's own experience is never the host's to pay.
+    let mut g = guest(&f);
+    g.world.add_item(FormId::PLAYER_REF, FormId(PASS), 1).unwrap();
+    let xp = g.player.xp;
+    terminal::choose(&mut g, FormId(R_TERM), FormId(TERM), 0).unwrap();
+    g.take_coop_quest_reward(SCRIPT_XP, 15.0, 0).unwrap();
+    assert_eq!(g.player.xp, xp + 65.0);
 }
