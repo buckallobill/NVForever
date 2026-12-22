@@ -1350,6 +1350,8 @@ pub struct GameData {
     attached_models: OnceLock<Vec<String>>,
     /// [`GameData::divided_faction`]'s factions, found the first time it is asked.
     divided_factions: OnceLock<HashSet<FormId>>,
+    /// [`GameData::talking_actor_calls`], found the first time it is asked.
+    talking_actor_calls: OnceLock<crate::talking_activators::TalkingActorCalls>,
 }
 
 /// An idle animation (IDLE) as far as playing it goes: the file it names and how often
@@ -2338,6 +2340,7 @@ impl GameData {
             nif_block_scripts: OnceLock::new(),
             story_reads: OnceLock::new(),
             divided_factions: OnceLock::new(),
+            talking_actor_calls: OnceLock::new(),
             camera_path_tree: OnceLock::new(),
             attached_models: OnceLock::new(),
         };
@@ -2787,6 +2790,12 @@ impl GameData {
     /// first time it is asked.
     pub fn story_reads(&self) -> &crate::coop::StoryReads {
         self.story_reads.get_or_init(|| crate::coop::story_reads(self))
+    }
+
+    /// The actors the scripts' `SetTalkingActivatorActor` calls name
+    /// (`Game::scripted_talking_actor`): found once, the first time it is asked.
+    pub(crate) fn talking_actor_calls(&self) -> &crate::talking_activators::TalkingActorCalls {
+        self.talking_actor_calls.get_or_init(|| crate::talking_activators::talking_actor_calls(self))
     }
 
     /// Whether `faction` names no reactions and the records put it on actors whose other
