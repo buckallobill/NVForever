@@ -3677,8 +3677,7 @@ type Untracked<'w, 's> = Query<'w, 's, (Entity, &'static RefVisual, &'static Mes
 /// are left out; those can never blend anyway.
 pub(crate) fn blend_backfill(
     mut commands: Commands,
-    world: Res<WorldData>,
-    streamer: Res<Streamer>,
+    (world, streamer): (Res<WorldData>, Res<Streamer>),
     mut state: ResMut<crate::mesh_terrain_blend::BlendState>,
     mut models: ModelCtx,
     shapes: Untracked,

@@ -180,7 +180,7 @@ fn sync_tuning(
     profiles: Option<Res<Profiles>>,
     dev: Option<Res<crate::codemod_devtools::CodemodDevToolsConfig>>,
     mut cloth_dev: Local<Option<bool>>,
-    live_placed: Query<(Entity, &Mesh3d, &ChildOf), (With<nvf_play::RefVisual>, Without<nvf_play::DrawOnly>, Without<PlacedClothCandidate>)>,
+    live_placed: LivePlaced<'_, '_>,
     script_roots: Query<&ChildOf, With<nvf_play::script_draw::ScriptDrawnRoot>>,
     cells: Query<&nvf_play::RenderCell>,
 ) {
@@ -766,6 +766,12 @@ fn restore(commands: &mut Commands, entity: Entity, rig: &ClothRig, mesh: Option
     }
 }
 
+/// Placed models drawn now that are not cloth candidates yet.
+type LivePlaced<'w, 's> = Query<'w, 's, (Entity, &'static Mesh3d, &'static ChildOf), (With<nvf_play::RefVisual>, Without<nvf_play::DrawOnly>, Without<PlacedClothCandidate>)>;
+
+/// A draw with any cloth marker on it.
+type AnyClothMark = Or<(With<ClothCandidate>, With<PlacedClothCandidate>, With<ClothNone>, With<nvf_assets::model::ClothWatch>)>;
+
 type ActiveDraws<'w, 's> = Query<'w, 's, (Entity, &'static ClothRig, Option<&'static Mesh3d>, Option<&'static SkinnedMesh>)>;
 
 fn disable_draws(
@@ -773,7 +779,7 @@ fn disable_draws(
     data: Option<ResMut<GameData>>,
     models: Option<ResMut<nvf_assets::model::ModelCache>>,
     rigs: ActiveDraws<'_, '_>,
-    candidates: Query<Entity, Or<(With<ClothCandidate>, With<PlacedClothCandidate>, With<ClothNone>, With<nvf_assets::model::ClothWatch>)>>,
+    candidates: Query<Entity, AnyClothMark>,
 ) {
     if let Some(mut data) = data.filter(|data| data.cloth.is_some()) {
         let old = data.cloth.take();

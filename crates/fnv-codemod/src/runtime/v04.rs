@@ -2198,6 +2198,8 @@ mod tests {
                 }),
                 reclaim: None,
             },
+            fuel_left: None,
+            fuel_reserve: 0,
         }
     }
 

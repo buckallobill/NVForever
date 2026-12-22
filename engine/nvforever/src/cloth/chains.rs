@@ -453,6 +453,7 @@ mod tests {
             active_clips: vec![],
             joint_overrides: Default::default(),
             morphs: vec![],
+            tracks: Default::default(),
             vats_ref_id: None,
         };
         let mut rt = AnimIkRuntime::default();
