@@ -224,6 +224,11 @@ impl Game<'_> {
         if let Some(result) = self.player_view_call(&name, args) {
             return Some(result);
         }
+        // Puts the actor's weapon away; for the player it acts on this machine's own
+        // player, so a co-op guest's mod can call it too.
+        if name == "holsterweapon" {
+            return crate::nvse_hud::call(self, &name, subject, args);
+        }
         crate::nvse_actor_queries::call(self, &name, subject, args)
             .or_else(|| crate::nvse_faction_modifiers::call(self, &name, args))
             .or_else(|| crate::nvse_refs::call(self, &name, subject, args))

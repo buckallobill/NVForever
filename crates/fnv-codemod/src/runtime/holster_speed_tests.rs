@@ -78,3 +78,34 @@ end
         .unwrap();
     assert_eq!(game.gaps.holster_speed_request, None, "nothing was filed");
 }
+
+#[test]
+fn a_luau_mod_holsters_the_players_weapon_on_a_guest_too() {
+    for guest in [false, true] {
+        let dir = tempdir().unwrap();
+        let pkg = package(
+            dir.path(),
+            "holster-now",
+            "0.3",
+            r#""script.functions", "game.write""#,
+            r#"
+function on_init()
+    script.call("SetNextHolsterSpeed", nil, { 2 })
+    script.call("HolsterWeapon", 0x14, {})
+end
+"#,
+        );
+        let mut host = Host::new(None, 7, Duration::ZERO).unwrap();
+        let fixture = WorldFixture::new();
+        let mut game = fixture.game();
+        game.coop_guest = guest;
+        host.load_package_in_game(&pkg, dir.path(), None, &mut game)
+            .unwrap();
+        assert_eq!(game.gaps.holster_speed_request, Some(2.0), "guest: {guest}");
+        assert_eq!(
+            game.hud.weapon_asks,
+            [(fnv_sim::FormId::PLAYER_REF, false)],
+            "guest: {guest}"
+        );
+    }
+}

@@ -247,6 +247,11 @@ and the [Render FX design](../design/code-mods-0.3.md) for the budgets and
   the weapon away. It needs `script.functions` and `game.write`. It raises a Luau error
   when refused or on a build without it: wrap it in `pcall`. Other players see the holster
   at its usual speed [design].
+- **Put the weapon away (`HolsterWeapon`, Luau, through `script.call`):**
+  `script.call("HolsterWeapon", 0x14, {})` holsters the local player's weapon, on the host
+  and on a co-op guest alike. It locks nothing: the player can draw again at once. It needs
+  `script.functions` and `game.write`. `DisablePlayerControls` does nothing on a guest, so
+  use this instead.
 
 ## Clean-room & packaging rules
 

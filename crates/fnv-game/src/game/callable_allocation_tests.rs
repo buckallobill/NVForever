@@ -335,3 +335,18 @@ fn code_mod_view_calls_file_the_scripted_view_request() {
     assert!(matches!(g.invoke_gameplay_extender("ToggleFirstPerson", &ctx, &[XVal::Str("first".into())]), Some(Err(_))));
     assert_eq!(g.gaps.view_request, None, "a bad argument changes nothing");
 }
+
+/// A code mod's HolsterWeapon asks the engine to put the player's weapon away, on the host
+/// and on a co-op guest (whose DisablePlayerControls does nothing).
+#[test]
+fn code_mod_holster_puts_the_local_players_weapon_away() {
+    use fnv_script::vm::XVal;
+    let (forms, refs, data) = fixture();
+    for guest in [false, true] {
+        let mut g = Game::new(&data, World::new(&forms, &refs, Default::default()), Default::default());
+        g.coop_guest = guest;
+        let ctx = crate::functions::Ctx { unit: "t".into(), opcode: 0, on: Some(FormId::PLAYER_REF), self_ref: None, action_ref: None, quest: None, inst: None, in_condition: false };
+        assert_eq!(g.invoke_gameplay_extender("HolsterWeapon", &ctx, &[]), Some(Ok(XVal::Num(0.0))));
+        assert_eq!(g.hud.weapon_asks, [(FormId::PLAYER_REF, false)], "guest: {guest}");
+    }
+}
