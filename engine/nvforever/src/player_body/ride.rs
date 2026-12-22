@@ -1,7 +1,6 @@
 //! Bike pose in the player skeleton's native Z-up game coordinates.
 use super::*;
 use nvf_play::codemod_ride::{BikeSurface, RidePose};
-pub(crate) mod swing;
 
 /// Root, bones, pelvis and both thighs.
 pub(crate) type ThirdSkeleton<'a> = (Entity, &'a [Entity], Entity, [Option<Entity>; 2]);
@@ -56,7 +55,7 @@ pub(crate) fn lock_rendered_seat(
         }
         return;
     }
-    let Some(toggle) = ride.as_deref().filter(|r| r.swing().is_none()) else { return };
+    let Some(toggle) = ride.as_deref() else { return };
     let (Some(pose), Some(bike)) = (toggle.pose(), toggle.mounted_root()) else { return };
     let (Some(root), Ok(mesh), Ok(&tf)) = (rig.posed_root, bikes.get(bike), transforms.get(bike))
         else { return };

@@ -1113,8 +1113,6 @@ struct Rig {
     /// ([`place_lens`]) takes it under itself: the rig's place for the scripts' world
     /// positions (`nif_mirror`, [`PlayerBody::posed_root`]).
     posed_root: Option<Transform>,
-    /// Third person: the body on foot before it stepped onto a ride ([`ride::swing`]).
-    stood: Option<ride::swing::Stood>,
     /// First person: what the camera was placed from this frame: the script nodes' offset
     /// above the camera node ([`script_offset`]), the rig's root and the camera node in
     /// the animator's model space; [`follow_script_nodes`] moves the view by what the
@@ -2276,7 +2274,7 @@ impl PlayerBody {
             view, root, lens: None, folder: String::new(), skeleton: String::new(),
             animator: Animator::new(skel.clone(), vec![root], None),
             clips: HashMap::new(), clip_info_by_path: HashMap::new(), variants: HashMap::new(), overrides: Arc::default(), active_clip: None, pipboy_clip: None, head: None,
-            eye_local: Vec3::ZERO, looking: None, camera: None, script_turn: None, posed_root: None, stood: None,
+            eye_local: Vec3::ZERO, looking: None, camera: None, script_turn: None, posed_root: None,
             script_used: None, translate: None, weapon_node: None, weapon_parent: None, holstered_weapon: None, furniture_logged: None, idle_weapon_logged: None, attached: None,
             weapon_model: None, weapon_root: Transform::IDENTITY, weapon_emitter: None, weapon_materials: None, weapon_parts: Vec::new(), idle_logged: false,
             sights_turned: None, muzzle: None, muzzle_entity: None, casing: None, casing_entity: None,
@@ -2377,7 +2375,7 @@ impl PlayerBody {
                 view, root, lens: None, folder: String::new(), skeleton: actor.skeleton,
                 animator: Animator::new(actor.skel, actor.nodes, None),
                 clips: HashMap::new(), clip_info_by_path: HashMap::new(), variants: HashMap::new(), overrides: Arc::default(), active_clip: None, pipboy_clip: None, head: None,
-                eye_local: Vec3::ZERO, looking: None, camera: None, script_turn: None, posed_root: None, stood: None, script_used: None, translate: None,
+                eye_local: Vec3::ZERO, looking: None, camera: None, script_turn: None, posed_root: None, script_used: None, translate: None,
                 weapon_node: None, weapon_parent: None, holstered_weapon: None, furniture_logged: None, idle_weapon_logged: None, attached: None,
                 weapon_model: None, weapon_root: Transform::IDENTITY, weapon_emitter: None, weapon_materials: None, weapon_parts: Vec::new(),
                 idle_logged: false, sights_turned: None, muzzle: None, muzzle_entity: None,
@@ -3850,7 +3848,7 @@ fn build_rig(commands: &mut Commands, parent: Entity, world: &ActorWorld, ctx: &
         looking,
         camera,
         script_turn: None,
-        posed_root: None, stood: None,
+        posed_root: None,
         script_used: None,
         translate,
         weapon_node,
@@ -6104,8 +6102,6 @@ fn drive_body(
     } else {
         knock.third_person_view(&control)
     };
-    let swing = ride_toggle.as_deref().and_then(|r| r.swing()).filter(|_| third_view);
-    let ride = ride.or(swing.filter(|s| s.off).map(|s| s.pose));
     // A general attachment locks the feet while the usual gun and pose-claim paths
     // continue to drive the body. Only the legacy vehicle path owns the whole rig.
     if ride.is_some() || (seat.seated && !seat.attached && furniture.0.is_none()) {
@@ -6127,12 +6123,9 @@ fn drive_body(
         if let Some(p) = pose {
             let scale = body.scale * script_scale;
             let clip = ride_toggle.as_deref().and_then(|r| r.mounted_root())
-                .or(swing.filter(|s| s.off).and_then(|s| s.root))
                 .and_then(|root| ride_clips.get(root).ok());
             let surface = ride_toggle.as_deref().and_then(|r| r.surface());
-            if let Some(swing) = swing {
-                third = ride::swing::pose_swing(&mut body.third, swing, clip, surface, scale, &mut ctx, &mut transforms);
-            } else if third_view {
+            if third_view {
                 (third, body_check) = ride::pose(&mut body.third, p, clip, surface, scale, &mut ctx, &mut transforms);
             } else if let Some(f) = body.first.as_mut() {
                 (first, _) = ride::pose(f, p, clip, surface, scale, &mut ctx, &mut transforms);
@@ -8089,7 +8082,7 @@ mod tests {
             view: View::Third, root: third_root, lens: None, folder: String::new(), skeleton: String::new(),
             animator: Animator::new(skel, vec![third_root, bone], None),
             clips: HashMap::new(), clip_info_by_path: HashMap::new(), variants: HashMap::new(), overrides: Arc::default(), active_clip: None, pipboy_clip: None, head: None,
-            eye_local: Vec3::ZERO, looking: None, camera: None, script_turn: None, posed_root: None, stood: None,
+            eye_local: Vec3::ZERO, looking: None, camera: None, script_turn: None, posed_root: None,
             script_used: None, translate: None, weapon_node: None, weapon_parent: None, holstered_weapon: None, furniture_logged: None, idle_weapon_logged: None, attached: None,
             weapon_model: None, weapon_root: Transform::IDENTITY, weapon_emitter: None, weapon_materials: None, weapon_parts: Vec::new(), idle_logged: false,
             sights_turned: None, muzzle: None, muzzle_entity: None, casing: None, casing_entity: None,
@@ -8104,7 +8097,7 @@ mod tests {
             clips: [(ClipKey::PipBoy(false), Some(pip_clip))].into_iter().collect(),
             clip_info_by_path: HashMap::new(),
             variants: HashMap::new(), overrides: Arc::default(), active_clip: None, pipboy_clip: None, head: None,
-            eye_local: Vec3::ZERO, looking: None, camera: None, script_turn: None, posed_root: None, stood: None,
+            eye_local: Vec3::ZERO, looking: None, camera: None, script_turn: None, posed_root: None,
             script_used: None, translate: None, weapon_node: None, weapon_parent: None, holstered_weapon: None, furniture_logged: None, idle_weapon_logged: None, attached: None,
             weapon_model: None, weapon_root: Transform::IDENTITY, weapon_emitter: None, weapon_materials: None, weapon_parts: Vec::new(), idle_logged: false,
             sights_turned: None, muzzle: None, muzzle_entity: None, casing: None, casing_entity: None,
@@ -8202,7 +8195,7 @@ mod tests {
             view, root, lens: None, folder: String::new(), skeleton: String::new(),
             animator: Animator::new(skel.clone(), vec![root], None),
             clips: HashMap::new(), clip_info_by_path: HashMap::new(), variants: HashMap::new(), overrides: Arc::default(), active_clip: None, pipboy_clip: None, head: None,
-            eye_local: Vec3::ZERO, looking: None, camera: None, script_turn: None, posed_root: None, stood: None,
+            eye_local: Vec3::ZERO, looking: None, camera: None, script_turn: None, posed_root: None,
             script_used: None, translate: None, weapon_node: None, weapon_parent: None, holstered_weapon: None, furniture_logged: None, idle_weapon_logged: None, attached: None,
             weapon_model: None, weapon_root: Transform::IDENTITY, weapon_emitter: None, weapon_materials: None, weapon_parts: Vec::new(), idle_logged: false,
             sights_turned: None, muzzle: None, muzzle_entity: None, casing: None, casing_entity: None,
@@ -9332,7 +9325,7 @@ mod tests {
             view, root, lens: None, folder: String::new(), skeleton: String::new(),
             animator: Animator::new(skel.clone(), vec![root], None),
             clips: HashMap::new(), clip_info_by_path: HashMap::new(), variants: HashMap::new(), overrides: Arc::default(), active_clip: None, pipboy_clip: None, head: None,
-            eye_local: Vec3::ZERO, looking: None, camera: None, script_turn: None, posed_root: None, stood: None,
+            eye_local: Vec3::ZERO, looking: None, camera: None, script_turn: None, posed_root: None,
             script_used: None, translate: None, weapon_node: None, weapon_parent: None, holstered_weapon: None, furniture_logged: None, idle_weapon_logged: None, attached: None,
             weapon_model: None, weapon_root: Transform::IDENTITY, weapon_emitter: None, weapon_materials: None, weapon_parts: Vec::new(), idle_logged: false,
             sights_turned: None, muzzle: None, muzzle_entity: None, casing: None, casing_entity: None,

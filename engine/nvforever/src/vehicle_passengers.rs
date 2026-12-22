@@ -54,7 +54,6 @@ use crate::residents::{RemotePose, Residents};
 use crate::vehicle_lights::{vehicle_id_for, vehicle_label_from_asset, VehicleAssetName};
 
 pub(crate) mod motion;
-pub(crate) mod swing;
 
 const PLAYER_REF: u32 = FormId::PLAYER_REF.0;
 const UNITS_PER_M: f32 = 70.0;
@@ -378,8 +377,6 @@ pub struct VehicleSeatedPose {
     /// Pelvis height (`Bip01.z`) of the sitting clip in game units so the actor's hips align
     /// cleanly onto the seat marker.
     pub bip01_z: f32,
-    /// Seconds they take to step on and off, 0 for at once.
-    swing: f32,
     marker: Vec3,
     frame: Quat,
 }
@@ -2067,24 +2064,11 @@ fn handle_guest_coop_sync(
                 .get(prev_sidx)
                 .map(|s| s.exit_offset)
                 .unwrap_or([95.0, 0.0, 24.0]);
-            let steps = matches!(v.kind, LiveVehicleRef::Bike(root) if v.velocity.iter().map(|x| x * x).sum::<f32>() < 70.0 * 70.0
-                && world_p.ride.as_deref().is_some_and(|r| r.steps_off(root)));
-            let exit = if steps {
-                let seat = v.seats.get(prev_sidx).map_or(0.0, |s| {
-                    (v.frame.inverse() * (Vec3::from_array(s.seat_world_game) - Vec3::from_array(v.pos_game))).y
-                });
-                [-nvf_play::codemod_ride::SWING_STAND, seat, exit[2]]
-            } else {
-                exit
-            };
             if let (Some(phys), Some(player)) =
                 (world_p.phys.as_deref_mut(), world_p.player.as_deref_mut())
             {
                 let spot = find_safe_dismount_spot(phys, v.pos_game, v.rot_game, exit);
                 place_dismounted_player(phys, player, spot);
-                if let Some(ride) = world_p.ride.as_deref_mut().filter(|_| steps) {
-                    ride.stepped_off(spot, player.heading);
-                }
             }
         }
     }
@@ -2691,7 +2675,6 @@ fn apply_seated_actor_poses(
     // Build `actor_ref -> (target_seat_pos_game, target_rot_game, heading)` for
     // every seated or entering actor (companions AND remote co-op players).
     let mut targets: HashMap<u32, ([f32; 3], Quat, f32, bool)> = HashMap::new();
-    let mut swings: HashMap<u32, f32> = HashMap::new();
 
     state.player_car_seat = None;
     for (&(vid, sidx), &occ) in &state.seats {
@@ -2740,11 +2723,6 @@ fn apply_seated_actor_poses(
                     r.pos = pos;
                     r.rot = [0.0, 0.0, v.heading];
                 }
-            }
-        }
-        if let (LiveVehicleRef::Bike(root), VehicleOccupant::Player(_)) = (v.kind, occ) {
-            if let Some(seconds) = world_p.ride.as_deref().and_then(|r| r.step_seconds(root)) {
-                swings.insert(actor_ref, seconds);
             }
         }
         targets.insert(actor_ref, (pos, rot, v.heading, true));
@@ -2845,9 +2823,7 @@ fn apply_seated_actor_poses(
             }
             active_now.insert(rig.reference);
             let marker = Vec3::from_array(seat_pos);
-            let swing = swings.get(&rig.reference).copied().unwrap_or(0.0);
             if let Some(mut pose) = existing_pose {
-                pose.swing = swing;
                 pose.elapsed += dt;
                 pose.marker = marker;
                 pose.frame = seat_rot;
@@ -2868,7 +2844,6 @@ fn apply_seated_actor_poses(
                         clip: bound,
                         elapsed: 0.0,
                         bip01_z: z,
-                        swing,
                         marker,
                         frame: seat_rot,
                     },

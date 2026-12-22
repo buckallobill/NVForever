@@ -497,29 +497,6 @@ impl BikeSurface {
     }
 }
 
-/// The local player stepping on or off a ride whose mod asked for it (`set-ride-swing`).
-#[derive(Clone, Copy, Default, Debug)]
-pub struct RideSwing {
-    pub id: u32,
-    pub root: Option<Entity>,
-    /// Where they stand beside it (game space), and their heading there.
-    pub stand: Vec3,
-    pub heading: f32,
-    pub seconds: f32,
-    pub t: f32,
-    pub off: bool,
-    /// The seated pose, live while getting on.
-    pub pose: RidePose,
-}
-
-impl RideSwing {
-    /// 0 on the ground, 1 in the saddle.
-    pub fn on(&self) -> f32 {
-        let done = (self.t / self.seconds.max(0.01)).clamp(0.0, 1.0);
-        if self.off { 1.0 - done } else { done }
-    }
-}
-
 /// Current game-space targets for the renderer. Absent outside a ride.
 #[derive(Clone, Copy, Default, Debug)]
 pub struct RidePose {
@@ -717,14 +694,6 @@ pub struct RideToggle {
     local_pillion: Option<Entity>,
     /// Seated pose when the local player is riding as a pillion passenger.
     local_pillion_pose: Option<RidePose>,
-    /// Seconds riders take to step on and off, by ride. Empty unless a mod asked.
-    swings: std::collections::HashMap<Entity, f32>,
-    swing: Option<RideSwing>,
-    /// The player's feet and heading when last on foot, while `swings` is not empty.
-    stood: Option<(Vec3, f32)>,
-    /// The ride a guest just left, until its exit spot is known.
-    left: Option<(Entity, RidePose)>,
-    left_surface: Option<BikeSurface>,
 }
 
 // [design] Vertical field of view, fraction of bank, peak angular shake.
@@ -1444,65 +1413,8 @@ impl RideToggle {
             self.guest_controls = default();
         }
         self.guest_driver_speed = None;
-        let was = self.local_pillion.zip(self.local_pillion_pose);
         self.local_pillion = root;
         self.local_pillion_pose = if root.is_some() { pose } else { None };
-        match (was, root) {
-            (None, Some(root)) => self.step_on(root, self.stood, pose.unwrap_or_default().bike_origin),
-            (Some(left), None) => self.left = Some(left),
-            _ => {}
-        }
-    }
-
-    /// The step on or off under way, with the seated pose it goes to or comes from.
-    pub fn swing(&self) -> Option<RideSwing> {
-        let mut swing = self.swing.filter(|_| self.enabled)?;
-        if !swing.off {
-            swing.pose = self.pose()?;
-        }
-        Some(swing)
-    }
-
-    /// Whether riders of `root` step off beside it, and so stand closer than a plain exit.
-    pub fn steps_off(&self, root: Entity) -> bool {
-        self.swings.contains_key(&root)
-    }
-
-    pub fn step_seconds(&self, root: Entity) -> Option<f32> {
-        self.swings.get(&root).copied()
-    }
-
-    pub fn any_steps(&self) -> bool {
-        !self.swings.is_empty()
-    }
-
-    fn step_on(&mut self, root: Entity, stood: Option<(Vec3, f32)>, bike: Vec3) {
-        let (Some(&seconds), Some((stand, heading))) = (self.swings.get(&root), stood) else { return };
-        if stand.distance(bike) > SWING_REACH {
-            return;
-        }
-        let id = self.new_generation();
-        self.swing = Some(RideSwing { id, root: Some(root), stand, heading, seconds, ..default() });
-        info!("mod ride: stepping on over {seconds:.2}s");
-    }
-
-    /// A guest who left their seat now stands at `feet`.
-    pub fn stepped_off(&mut self, feet: [f32; 3], heading: f32) {
-        if let Some((root, pose)) = self.left.take() {
-            self.step_off(root, feet, heading, pose, None);
-        }
-    }
-
-    fn step_off(&mut self, root: Entity, feet: [f32; 3], heading: f32, pose: RidePose, surface: Option<BikeSurface>) {
-        let Some(&seconds) = self.swings.get(&root) else { return };
-        let stand = Vec3::from_array(feet);
-        if stand.distance(pose.bike_origin) > SWING_REACH {
-            return;
-        }
-        let id = self.new_generation();
-        self.left_surface = surface;
-        self.swing = Some(RideSwing { id, root: Some(root), stand, heading, seconds, t: 0.0, off: true, pose });
-        info!("mod ride: stepping off over {seconds:.2}s");
     }
 
     /// Whether the local player is currently seated on a motorcycle's pillion seat.
@@ -1515,7 +1427,6 @@ impl RideToggle {
             .as_ref()
             .filter(|_| self.enabled)
             .and_then(|m| m.surface.as_ref())
-            .or(self.left_surface.as_ref())
     }
 
     pub fn take_crash(&mut self) -> Option<RideCrash> {
@@ -1596,7 +1507,6 @@ impl Plugin for CodemodRidePlugin {
                         .in_set(PlaySet::Input)
                         .after(crate::player::mouse_look)
                         .after(crate::codemod_p2d::pre_physics_vehicles),
-                    step_swing.in_set(PlaySet::Input).after(crate::player::read_input),
                     log_crash_separation.after(PlaySet::Physics),
                     animate_stand.after(PlaySet::Physics),
                     activate
@@ -1721,55 +1631,9 @@ fn sync_ride_state(
     bridge.sync_mesh_mounts(seats);
 }
 
-// [design] Farther than this from the ride, the player did not step on or off it.
-const SWING_REACH: f32 = 160.0;
-/// Beside the saddle, clear of the player's own radius (units).
-pub const SWING_STAND: f32 = 44.0;
-
-fn step_swing(
-    time: Option<Res<Time>>,
-    mut ride: ResMut<RideToggle>,
-    tokens: Query<(Entity, &crate::vehicle_custom::VehicleHandleToken), With<RideMesh>>,
-    bridge: Option<Res<crate::codemod_p2d::Phase2dBridge>>,
-    player: Option<Res<Player>>,
-    intent: Option<ResMut<crate::player::MoveIntent>>,
-) {
-    let asked = bridge.as_deref().and_then(|b| b.ride_swings());
-    if asked.is_none() && ride.swings.is_empty() && ride.swing.is_none() {
-        return;
-    }
-    let asked = asked.unwrap_or_default();
-    ride.swings = tokens.iter().filter_map(|(root, t)| Some((root, *asked.get(&t.0)?))).collect();
-    ride.left = None;
-    let seated = ride.mounted_root().or(ride.local_pillion);
-    let feet = player.as_deref().map(|p| (Vec3::from_array(p.feet), p.heading));
-    if seated.is_none() {
-        ride.stood = feet;
-    }
-    let Some(mut swing) = ride.swing else { return };
-    swing.t += time.map_or(0.0, |t| t.delta_secs()).min(0.05);
-    let there = if swing.off {
-        seated.is_none() && feet.is_some_and(|(at, _)| at.distance(swing.stand) < 30.0)
-    } else {
-        seated == swing.root
-    };
-    if swing.t >= swing.seconds || !there {
-        ride.swing = None;
-        ride.left_surface = None;
-        return;
-    }
-    ride.swing = Some(swing);
-    // The feet stay put until the body stands on them.
-    if let Some(mut intent) = intent.filter(|_| swing.off) {
-        (intent.forward, intent.right, intent.jump) = (0.0, 0.0, false);
-    }
-}
-
 fn read_controls(input: ControlInput, mut ride: ResMut<RideToggle>, mut seat: ResMut<PlayerSeat>) {
-    // No throttle with a leg still over the saddle.
-    let settled = ride.swing.is_none();
     if ride.coop_guest && ride.local_pillion.is_some() {
-        ride.guest_controls = if settled { RideControls::read(&input) } else { default() };
+        ride.guest_controls = RideControls::read(&input);
     }
     let Some(m) = ride.mounted.as_mut() else {
         return;
@@ -1779,7 +1643,7 @@ fn read_controls(input: ControlInput, mut ride: ResMut<RideToggle>, mut seat: Re
     }
     // The furniture games publish this flag afresh each frame.
     seat.game = true;
-    m.controls = if settled { RideControls::read(&input) } else { default() };
+    m.controls = RideControls::read(&input);
 }
 
 fn control_analog(input: &ControlInput, c: Control) -> f32 {
@@ -5776,24 +5640,16 @@ impl Rider<'_, '_> {
         if let (Some(phys), Some(player)) = (self.phys.as_deref_mut(), self.player.as_deref_mut()) {
             // Phase 2D mirrors the local X exit. Rotate its frame to try both bike sides.
             let rot = Quat::from_rotation_z(m.yaw - FRAC_PI_2);
-            let steps = ride.steps_off(root) && m.speed.abs() < STEP_OFF_SPEED;
-            let exit = if steps {
-                let seat = rot.inverse() * (m.pose.rider - m.pos);
-                [-SWING_STAND, seat.y, 24.0]
-            } else {
-                [-100.0, 0.0, 24.0] // [design] side clearance
-            };
-            let spot = find_safe_dismount_spot(phys, m.pos.to_array(), rot.to_array(), exit);
+            let spot = find_safe_dismount_spot(
+                phys,
+                m.pos.to_array(),
+                rot.to_array(),
+                [-100.0, 0.0, 24.0],
+            ); // [design] side clearance
             place_dismounted_player(phys, player, spot);
-            if steps {
-                ride.step_off(root, spot, player.heading, m.pose, m.surface);
-            }
         }
     }
 }
-
-// [design] Faster than this (1 m/s), getting off is a jump, not a step.
-const STEP_OFF_SPEED: f32 = 70.0;
 
 fn release(mut ride: ResMut<RideToggle>, mut rider: Rider) {
     rider.dismount(&mut ride);
@@ -5968,9 +5824,6 @@ fn activate(
         }
     }
     let pressed = input.just_pressed(Control::Activate);
-    if ride.swing.is_some() {
-        return pressed;
-    }
     let bridge = rider.vehicles.as_deref();
     if bridge.is_some_and(|b| b.reserve_activate() && !b.ride_dismount()) {
         return false;
@@ -6163,7 +6016,6 @@ fn mount(
     let Some(player) = rider.player.as_deref_mut() else {
         return false;
     };
-    let stood = (Vec3::from_array(player.feet), player.heading);
     let Ok((_, mesh, tf, _)) = bikes.roots.get(root) else {
         return false;
     };
@@ -6249,8 +6101,6 @@ fn mount(
     rider.view.reload = false;
     rider.view.orbit = default();
     bikes.snap_with(m, 0.0, &upright_tf, &mut rider.seat, player, &mut rider.view);
-    let at = m.pos;
-    ride.step_on(root, Some(stood), at);
     true
 }
 
@@ -7142,49 +6992,6 @@ mod tests {
         assert!(app.world().resource::<RideToggle>().mounted.is_none());
         use_frame(&mut app, true);
         assert_eq!(app.world().resource::<RideToggle>().mounted_root(), Some(root));
-    }
-
-    #[test]
-    fn a_rider_steps_on_and_off_only_where_a_mod_asked() {
-        use fnv_codemod::phase2d::Phase2dCommand;
-        let (mut app, root, bridge) = held_bike();
-        app.init_resource::<Time>().init_resource::<crate::player::MoveIntent>();
-        assert_eq!(seat_now(&mut app, &bridge, None), UseState::Seated);
-        assert!(app.world().resource::<RideToggle>().swing().is_none());
-        use_frame(&mut app, true);
-        assert!(app.world().resource::<RideToggle>().swing().is_none());
-        let token = HandleToken::new(7).unwrap();
-        tell_ride(&bridge, Phase2dCommand::SetRideSwing { token, seconds: 1.0 });
-        app.world_mut().resource_mut::<Player>().feet = [0., -110., 0.];
-        use_frame(&mut app, false);
-        assert_eq!(seat_now(&mut app, &bridge, None), UseState::Seated);
-        let swing = app.world().resource::<RideToggle>().swing().unwrap();
-        assert!(!swing.off && swing.stand == Vec3::new(0., -110., 0.) && swing.root == Some(root));
-        // Activate waits for the seat, then steps off close beside the saddle and holds the feet.
-        let run = |app: &mut App, secs: f32, press| {
-            app.world_mut().resource_mut::<Time>().advance_by(std::time::Duration::from_secs_f32(secs));
-            use_frame(app, press);
-        };
-        run(&mut app, 0.05, true);
-        assert_eq!(app.world().resource::<RideToggle>().mounted_root(), Some(root));
-        for _ in 0..25 {
-            run(&mut app, 0.05, false);
-        }
-        assert!(app.world().resource::<RideToggle>().swing().is_none());
-        use_frame(&mut app, true);
-        let ride = app.world().resource::<RideToggle>();
-        assert!(ride.mounted.is_none());
-        let off = ride.swing().unwrap();
-        assert!(off.off && off.stand.distance(off.pose.bike_origin) < 75.0, "{off:?}");
-        app.world_mut().resource_mut::<crate::player::MoveIntent>().forward = 1.0;
-        run(&mut app, 0.05, false);
-        assert_eq!(app.world().resource::<crate::player::MoveIntent>().forward, 0.0);
-        for _ in 0..25 {
-            run(&mut app, 0.05, false);
-        }
-        app.world_mut().resource_mut::<crate::player::MoveIntent>().forward = 1.0;
-        run(&mut app, 0.05, false);
-        assert_eq!(app.world().resource::<crate::player::MoveIntent>().forward, 1.0);
     }
 
     #[test]

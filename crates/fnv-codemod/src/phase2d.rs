@@ -463,8 +463,6 @@ pub enum Phase2dCommand {
     HoldUse { token: HandleToken, hold: bool },
     /// Seat the local player on this ride mesh; `None` is the seat Activate would give.
     SeatPlayer { token: HandleToken, seat: Option<u8> },
-    /// Seconds riders take to step on and off this ride mesh; 0 is at once.
-    SetRideSwing { token: HandleToken, seconds: f32 },
     AddRideView(RideViewDelta),
     SetCrashTolerance { token: HandleToken, tolerance: CrashTolerance },
     SetOwner { token: HandleToken, kind: String, id: u32, reference: Option<u32> },

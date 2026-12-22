@@ -825,9 +825,6 @@ interface vehicle-motion {
     // from north) and seats, front first. Absent while it is not held or not drawn.
     record ride-place { pos: vec3, heading: f32, seats: list<vec3> }
     get-ride-place: func(handle: owned-handle) -> result<option<ride-place>, error>;
-    // Riders of this mesh step on and off over `seconds` (up to 3) in third person, instead of
-    // at once. 0 is at once, as without this call.
-    set-ride-swing: func(handle: owned-handle, seconds: f32) -> result<_, error>;
 }
 
 // Host link surface. Optional exports are resolved separately.

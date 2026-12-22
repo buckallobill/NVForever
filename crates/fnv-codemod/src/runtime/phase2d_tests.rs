@@ -198,7 +198,6 @@ fn normalize_commands(actions: &[Phase2dAction]) -> Vec<String> {
                 Phase2dCommand::SetRideFeel { token, .. } => format!("feel:{}", token.get()),
                 Phase2dCommand::HoldUse { hold, .. } => format!("hold-use:{hold}"),
                 Phase2dCommand::SeatPlayer { seat, .. } => format!("seat-player:{seat:?}"),
-                Phase2dCommand::SetRideSwing { seconds, .. } => format!("swing:{seconds}"),
                 Phase2dCommand::SetRidePowerLimit { asset, limit } => format!("ride-power:{asset}:{limit}"),
                 Phase2dCommand::SetPowerLimit { limit, .. } => format!("power:{limit}"),
                 Phase2dCommand::BindObject { persist_id, .. } => format!("bind:{persist_id}"),
@@ -399,8 +398,6 @@ function on_init()
     assert(vehicles.seat_player(bike, 2) == nil)
     local place = assert(vehicles.get_ride_place(bike))
     assert(place.pos.y == 2 and place.heading == 0.5 and #place.seats == 2 and place.seats[2].z == 5)
-    assert(vehicles.set_ride_swing(bike, 1.25))
-    assert(vehicles.set_ride_swing(bike, 3.5) == nil)
     -- A declared vehicle's mod has its Activate already; it names the seat.
     assert(vehicles.hold_use(h, true) == nil)
     assert(vehicles.seat_player(h) == nil)

@@ -174,7 +174,7 @@ fn authored_rig(world: &mut World, view: View, root_x: f32) -> OwnedRig {
         looking: None,
         camera: None,
         script_turn: None,
-        posed_root: None, stood: None,
+        posed_root: None,
         script_used: None,
         translate: None,
         weapon_node: None,

@@ -1705,7 +1705,6 @@ fn register_codemod_asset_consumers(app: &mut App) {
         PostUpdate,
         vehicle_passengers::motion::draw
             .after(vehicle_passengers::lock_seated_rigs)
-            .after(vehicle_passengers::swing::swing_riders)
             .after(player_body::ride::lock_rendered_seat)
             .before(bevy::transform::TransformSystems::Propagate)
             .run_if(nvf_play::codemods::host_active)
@@ -1718,13 +1717,6 @@ fn register_codemod_asset_consumers(app: &mut App) {
         vehicle_passengers::lock_seated_rigs
             .after(nif_mirror::MirrorSystems)
             .before(bevy::transform::TransformSystems::Propagate),
-    )
-    .add_systems(
-        PostUpdate,
-        vehicle_passengers::swing::swing_riders
-            .after(vehicle_passengers::lock_seated_rigs)
-            .before(bevy::transform::TransformSystems::Propagate)
-            .run_if(resource_exists::<vehicle_passengers::VehiclePassengersState>),
     );
     app.add_systems(
         Update,

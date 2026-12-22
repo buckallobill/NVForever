@@ -1814,19 +1814,6 @@ impl vehicle_motion::Host for Data {
         }))
     }
 
-    fn set_ride_swing(&mut self, handle: super::v02::modifier_types::OwnedHandle, seconds: f32)
-        -> Result<(), types::Error>
-    {
-        self.v04_claim_stage("vehicle-motion", "vehicles.control")?;
-        let token = self.check_handle_with_subkind(handle, HandleKind::MeshInstance, 0)?;
-        if !(0.0..=3.0).contains(&seconds) {
-            return Err(invalid_arg("a swing takes 0 to 3 seconds"));
-        }
-        let owner = self.scope.owner.clone();
-        self.scope.state().record_phase2d_command(&owner, crate::phase2d::Phase2dCommand::SetRideSwing { token, seconds });
-        Ok(())
-    }
-
     fn get_track_speeds(&mut self, handle: super::v02::modifier_types::OwnedHandle)
         -> Result<vehicle_motion::TrackSpeeds, types::Error>
     {

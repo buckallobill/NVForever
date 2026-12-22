@@ -57,13 +57,6 @@ impl Phase2dBridge {
         !self.lock().uses.is_empty()
     }
 
-    /// Seconds riders take to step on and off, by ride. `None` when no mod set any.
-    pub(crate) fn ride_swings(&self) -> Option<BTreeMap<u64, f32>> {
-        let st = self.lock();
-        (!st.ride_swing.is_empty())
-            .then(|| st.ride_swing.iter().map(|(token, (_, seconds))| (token.get(), *seconds)).collect())
-    }
-
     /// Where each held ride stands this frame.
     pub(crate) fn place_uses(&self, mut place: impl FnMut(u64) -> Option<RidePlace>) {
         for (token, held) in &mut self.lock().uses {

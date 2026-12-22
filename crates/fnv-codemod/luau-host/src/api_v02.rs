@@ -3739,12 +3739,6 @@ fn install_vehicles(lua: &Lua) -> Result<()> {
                 Err(e) => multi_err(lua, e),
             }
         })?)?;
-        lib.set("set_ride_swing", lua.create_function(|lua, (v, seconds): (Value, f32)| {
-            match vehicle_motion::set_ride_swing(handle(&v)?, seconds) {
-                Ok(()) => Ok(MultiValue::from_iter([Value::Boolean(true)])),
-                Err(e) => multi_err(lua, e),
-            }
-        })?)?;
         lib.set("remote_seat", lua.create_function(|lua, (v, peer): (Value, u8)| {
             match vehicle_motion::remote_seat(handle(&v)?, peer) {
                 Ok(seat) => Ok(MultiValue::from_iter([seat.map_or(Value::Nil, |i| Value::Number(i as f64))])),

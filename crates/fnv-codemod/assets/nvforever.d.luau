@@ -830,8 +830,6 @@ declare vehicles: {
     seat_player: ((handle: OwnedHandle, seat: number?) -> (boolean?, HostError?))?,
     -- A held ride's ground point, heading (radians clockwise from north) and seats, front first.
     get_ride_place: ((handle: OwnedHandle) -> ({ pos: Vec3, heading: number, seats: { Vec3 } }?, HostError?))?,
-    -- Riders step on and off over this many seconds (0 to 3, 0 is at once).
-    set_ride_swing: ((handle: OwnedHandle, seconds: number) -> (boolean?, HostError?))?,
     get_track_speeds: ((handle: OwnedHandle) -> ({ left: number, right: number }?, HostError?))?,
     set_pivot_target: ((handle: OwnedHandle, node: string, spec: { pitch: boolean, lower: number, upper: number, rate: number, target: number }) -> (number?, HostError?))?,
     set_crash_tolerance: ((handle: OwnedHandle, tolerance: CrashTolerance) -> (boolean?, HostError?))?,
