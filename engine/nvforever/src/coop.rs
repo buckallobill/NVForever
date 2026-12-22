@@ -1375,6 +1375,7 @@ impl Coop {
             Ok((link, control)) => {
                 self.joined_code = Some(code.to_string());
                 self.link = Some(link);
+                self.session_seen = true;
                 self.control = Some(control);
                 self.joining = Joining::Finding;
                 self.finding_since = None;
