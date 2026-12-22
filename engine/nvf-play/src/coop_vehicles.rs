@@ -70,6 +70,8 @@ pub use props::PropReplica;
 /// The messages of [`game::VEHICLES`].
 #[derive(Clone, Debug, PartialEq)]
 pub enum Msg {
+    /// Separate when the vehicle's optional fields leave too little room.
+    Pivots { net: u64, nodes: Vec<(String, [f32; 4])> },
     Prop { net: u64, spec: Option<PropReplica> },
     Mount { net: u64, pose: Transform },
     ObjectOwner { mod_id: String, id: String, owner: VehicleOwner },
@@ -122,6 +124,26 @@ const TAG_PUT: u8 = 13;
 const TAG_ACK: u8 = 14;
 const TAG_REPAIR: u8 = 15;
 const TAG_RIG_DOOR_INTENT: u8 = 20;
+
+fn write_pivots(w: &mut W, nodes: &[(String, [f32; 4])]) {
+    w.u8(nodes.len() as u8);
+    for (name, rotation) in nodes {
+        w.str(name);
+        for &c in rotation { w.f32(c); }
+    }
+}
+
+fn read_pivots(r: &mut R<'_>) -> Option<Vec<(String, [f32; 4])>> {
+    let count = r.u8().filter(|n| (1..=16).contains(n))?;
+    let mut nodes = Vec::with_capacity(count as usize);
+    for _ in 0..count {
+        let name = r.str().filter(|s| !s.is_empty() && s.len() <= 44 && !s.contains(char::is_control))?;
+        let rot = [r.f32()?, r.f32()?, r.f32()?, r.f32()?];
+        if !valid_quat(rot) { return None; }
+        nodes.push((name, rot));
+    }
+    Some(nodes)
+}
 
 fn w_u64(w: &mut W, v: u64) {
     w.u32(v as u32).u32((v >> 32) as u32);
@@ -182,7 +204,7 @@ fn owner_of(kind: u8, id: u32) -> Option<VehicleOwner> {
 impl Msg {
     /// Whether only the host sends it.
     pub fn from_host(&self) -> bool {
-        matches!(self, Msg::Prop { .. } | Msg::Mount { .. } | Msg::ObjectOwner { .. } | Msg::RefOwner { .. } | Msg::RiderArrival { .. } | Msg::ObjectData { .. } | Msg::ActorMotion { .. } | Msg::Vehicle(_) | Msg::Gone { .. } | Msg::Dents { .. } | Msg::Trunk { .. } | Msg::Granted { .. })
+        matches!(self, Msg::Pivots { .. } | Msg::Prop { .. } | Msg::Mount { .. } | Msg::ObjectOwner { .. } | Msg::RefOwner { .. } | Msg::RiderArrival { .. } | Msg::ObjectData { .. } | Msg::ActorMotion { .. } | Msg::Vehicle(_) | Msg::Gone { .. } | Msg::Dents { .. } | Msg::Trunk { .. } | Msg::Granted { .. })
     }
 
     pub fn encode(&self) -> Vec<u8> {
@@ -192,6 +214,11 @@ impl Msg {
             Msg::RiderArrival{mod_id,id,door,world,pos,rot,feet}=>{
                 w.u8(9).str(mod_id).str(id).u32(*door).u32(*world);
                 for &v in pos.iter().chain(rot).chain(feet){w.f32(v);}
+            }
+            Msg::Pivots { net, nodes } => {
+                w.u8(23);
+                w_u64(&mut w, *net);
+                write_pivots(&mut w, nodes);
             }
             Msg::Prop { net, spec } => props::write_prop(&mut w, *net, spec.as_ref()),
             Msg::Mount { net, pose } => props::write_mount(&mut w, *net, *pose),
@@ -241,6 +268,10 @@ impl Msg {
                     Some(p) => {
                         w.u8(1).u8(p.rgb[0]).u8(p.rgb[1]).u8(p.rgb[2]).u8(p.stage).str(&p.material).str(&p.dir);
                     }
+                }
+                // No trailer for ordinary vehicles, including legacy recordings.
+                if !v.pivots.is_empty() {
+                    write_pivots(&mut w, &v.pivots);
                 }
             }
             Msg::Gone { net } => {
@@ -296,6 +327,7 @@ impl Msg {
     pub fn decode(blob: &[u8]) -> Option<Msg> {
         let mut r = R(blob);
         let msg = match r.u8()? {
+            23 => Msg::Pivots { net: r_net(&mut r)?, nodes: read_pivots(&mut r)? },
             props::PROP => props::read_prop(&mut r)?,
             props::MOUNT => props::read_mount(&mut r)?,
             TAG_OWNER => {
@@ -396,7 +428,9 @@ impl Msg {
                     }
                     _ => return None,
                 };
+                let pivots = if r.done() { Vec::new() } else { read_pivots(&mut r)? };
                 Msg::Vehicle(CoopVehicle {
+                    pivots,
                     power_limit,
                     object,
                     net,
@@ -813,7 +847,23 @@ impl GuestInventory for PlayerInventory<'_> {
 }
 
 fn send_to(tables: &mut Tables, peer: u8, msg: &Msg) {
-    tables.send(u32::from(peer), game::VEHICLES, msg.encode());
+    send_record(tables, u32::from(peer), msg);
+}
+
+fn send_record(tables: &mut Tables, peer: u32, msg: &Msg) {
+    let bytes = msg.encode();
+    if bytes.len() > 1024 {
+        if let Msg::Vehicle(v) = msg {
+            let mut base = v.clone();
+            let nodes = std::mem::take(&mut base.pivots);
+            if !nodes.is_empty() {
+                tables.send(peer, game::VEHICLES, Msg::Vehicle(base).encode());
+                tables.send(peer, game::VEHICLES, Msg::Pivots { net: v.net, nodes }.encode());
+                return;
+            }
+        }
+    }
+    tables.send(peer, game::VEHICLES, bytes);
 }
 
 pub(crate) fn send_motion(tables: &mut Tables, actor: u32, point: [f32; 3], dv: [f32; 3], fallen: bool) {
@@ -830,7 +880,7 @@ pub(crate) fn send_motion(tables: &mut Tables, actor: u32, point: [f32; 3], dv: 
 }
 
 fn send_all(tables: &mut Tables, msg: &Msg) {
-    tables.send(game::EVERYONE, game::VEHICLES, msg.encode());
+    send_record(tables, game::EVERYONE, msg);
 }
 
 /// The menu shows `container`: its rows read again.
@@ -1040,7 +1090,7 @@ fn host_tick(
                     }
                 }
                 // The host's own kinds; the guard drops them from a guest.
-                Msg::Prop { .. } | Msg::Mount { .. } | Msg::ObjectOwner { .. } | Msg::RefOwner { .. } | Msg::RiderArrival { .. } | Msg::ObjectData { .. } | Msg::ActorMotion { .. } | Msg::Vehicle(_) | Msg::Gone { .. } | Msg::Dents { .. } | Msg::Trunk { .. } | Msg::Granted { .. } => {}
+                Msg::Pivots { .. } | Msg::Prop { .. } | Msg::Mount { .. } | Msg::ObjectOwner { .. } | Msg::RefOwner { .. } | Msg::RiderArrival { .. } | Msg::ObjectData { .. } | Msg::ActorMotion { .. } | Msg::Vehicle(_) | Msg::Gone { .. } | Msg::Dents { .. } | Msg::Trunk { .. } | Msg::Granted { .. } => {}
             }
         }
         // Every viewer sees each trunk as it is now (the host's own moves included).
@@ -1285,6 +1335,12 @@ fn guest_tick(
             Msg::Prop { net, spec } => share.props.receive(net, spec),
             Msg::Mount { net, pose } => share.props.receive_pose(net, pose),
             Msg::ActorMotion { .. } => share.motions.push(msg),
+            Msg::Pivots { net, nodes } => {
+                if let Some(rec) = share.heard.get_mut(&net) {
+                    rec.pivots = nodes;
+                    bridge.coop_apply_host_vehicle(rec);
+                }
+            }
             Msg::Vehicle(rec) => {
                 let rec = for_me(rec, me);
                 apply_host_vehicle(share, bridge, &rec);
@@ -1470,6 +1526,7 @@ mod tests {
     #[test]
     fn every_message_round_trips_and_bad_ones_are_refused() {
         let vehicle = CoopVehicle {
+            pivots: Vec::new(),
             power_limit: 0.25,
             object: None,
             net: NET,
@@ -1489,6 +1546,8 @@ mod tests {
             Msg::ObjectOwner { mod_id: "sample".into(), id: "one".into(), owner: VehicleOwner::Faction(7) },
             Msg::RefOwner { reference: 42, owner: FormId::PLAYER_BASE.0, peer: Some(2) },
             Msg::RigDoorIntent { door: 4 },
+            Msg::Pivots { net: NET, nodes: vec![("x".repeat(44), [0., 0., 0., 1.]); 16] },
+            Msg::Vehicle(CoopVehicle { pivots: vec![("turret".into(), [0., 0., 0., 1.])], ..vehicle.clone() }),
             Msg::Vehicle(CoopVehicle { power_limit: 1.0, ..vehicle.clone() }),
             Msg::Vehicle(vehicle.clone()),
             Msg::Vehicle(CoopVehicle {

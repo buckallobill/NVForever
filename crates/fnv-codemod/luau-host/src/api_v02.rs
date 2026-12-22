@@ -119,8 +119,7 @@ fn req_u32(t: &Table, key: &str) -> Result<u32> {
 fn opt_i32(t: &Table, key: &str) -> Result<Option<i32>> {
     match t.get::<Value>(key)? {
         Value::Nil => Ok(None),
-        Value::Integer(n) => i32::try_from(n).map(Some)
-            .map_err(|_| Error::runtime(format!("expected integer for {key}"))),
+        Value::Integer(n) => Ok(Some(n)),
         Value::Number(n)
             if n.is_finite()
                 && n.fract() == 0.0
@@ -1317,7 +1316,7 @@ fn install_spatial(lua: &Lua) -> Result<()> {
     world.set("find_refs", lua.create_function(|lua, t: Table| {
         let bases = t.get::<Table>("base_ids")?.sequence_values::<u32>().take(65).collect::<Result<Vec<_>>>()?;
         let center = parse_vec3_value(&t.get("center")?, "center")?;
-        let max = opt_u32(&t, "max")?.map_or(64, |v| v);
+        let max = opt_u32(&t, "max")?.unwrap_or(64);
         match spatial_query::find_refs(&bases, center, req_f32(&t, "radius")?, max) {
             Ok(rows) => {
                 let out = lua.create_table()?;
@@ -3210,7 +3209,10 @@ fn install_vehicles(lua: &Lua) -> Result<()> {
     lib.set(
         "define_vehicle",
         lua.create_function(|lua, t: Table| {
+            let tracked = crate::api_version_tuple() >= (0, 4, 0)
+                && opt_str(&t, "drive_kind")?.as_deref() == Some("tracked");
             let drive_kind = match opt_str(&t, "drive_kind")?.as_deref().unwrap_or("wheeled") {
+                "tracked" if tracked => vehicles::DriveKind::Wheeled,
                 "wheeled" => vehicles::DriveKind::Wheeled,
                 "bike" => vehicles::DriveKind::Bike,
                 "hover-boat" | "hover_boat" => vehicles::DriveKind::HoverBoat,
@@ -3286,7 +3288,12 @@ fn install_vehicles(lua: &Lua) -> Result<()> {
                 trunk_capacity: opt_f32(&t, "trunk_capacity")?,
                 tuning,
             };
-            match vehicles::define_vehicle(&spec) {
+            let result = if tracked {
+                nvforever_codemod::v04::vehicle_motion::define_tracked(&spec)
+            } else {
+                vehicles::define_vehicle(&spec)
+            };
+            match result {
                 Ok(()) => multi_ok_unit(),
                 Err(e) => multi_err(lua, e),
             }
@@ -3546,7 +3553,46 @@ fn install_vehicles(lua: &Lua) -> Result<()> {
         })?,
     )?;
     if crate::api_version_tuple() >= (0, 4, 0) {
-        use nvforever_codemod::v04::ride_crash;
+        use nvforever_codemod::v04::{ride_crash, vehicle_motion};
+        lib.set("local_seat", lua.create_function(|lua, v: Value| {
+            match vehicle_motion::local_seat(handle(&v)?) {
+                Ok(seat) => Ok(MultiValue::from_iter([seat.map_or(Value::Nil, |i| Value::Number(i as f64))])),
+                Err(e) => multi_err(lua, e),
+            }
+        })?)?;
+        lib.set("set_passenger_pose", lua.create_function(|lua, (v, seat, pos, node): (Value, u8, Value, LuaString)| {
+            match vehicle_motion::set_passenger_pose(handle(&v)?, seat, parse_vec3(&pos, "offset")?, &text(&node)?) {
+                Ok(p) => Ok(MultiValue::from_iter([Value::Table(vec3_table(lua, p)?)])),
+                Err(e) => multi_err(lua, e),
+            }
+        })?)?;
+        lib.set("remote_seat", lua.create_function(|lua, (v, peer): (Value, u8)| {
+            match vehicle_motion::remote_seat(handle(&v)?, peer) {
+                Ok(seat) => Ok(MultiValue::from_iter([seat.map_or(Value::Nil, |i| Value::Number(i as f64))])),
+                Err(e) => multi_err(lua, e),
+            }
+        })?)?;
+        lib.set("get_track_speeds", lua.create_function(|lua, v: Value| {
+            match vehicle_motion::get_track_speeds(handle(&v)?) {
+                Ok(s) => {
+                    let t = lua.create_table()?;
+                    t.set("left", s.left)?;
+                    t.set("right", s.right)?;
+                    Ok(MultiValue::from_iter([Value::Table(t)]))
+                }
+                Err(e) => multi_err(lua, e),
+            }
+        })?)?;
+        lib.set("set_pivot_target", lua.create_function(|lua, (v, name, t): (Value, LuaString, Table)| {
+            let spec = vehicle_motion::PivotTarget {
+                pitch: t.get("pitch")?, lower: t.get("lower")?, upper: t.get("upper")?,
+                rate: t.get("rate")?, target: t.get("target")?,
+            };
+            match vehicle_motion::set_pivot_target(handle(&v)?, &text(&name)?, spec) {
+                Ok(a) => Ok(MultiValue::from_iter([Value::Number(a as f64)])),
+                Err(e) => multi_err(lua, e),
+            }
+        })?)?;
         lib.set("set_crash_tolerance", lua.create_function(|lua, (v, t): (Value, Table)| {
             let limits = ride_crash::CrashTolerance {
                 min_impact_speed: t.get("min_impact_speed")?,
@@ -3803,7 +3849,7 @@ fn install_vehicles(lua: &Lua) -> Result<()> {
             "faction" => OwnerKind::Faction,
             _ => return Err(Error::runtime("invalid owner kind")),
         };
-        let id = opt_u32(&t, "id")?.map_or(0, |n| n);
+        let id = opt_u32(&t, "id")?.unwrap_or(0);
         match objects::set_owner(target(v)?, Owner { kind, id }) {
             Ok(()) => multi_ok_unit(),
             Err(e) => multi_err(lua, e),

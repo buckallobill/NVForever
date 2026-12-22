@@ -2,6 +2,9 @@
 //! Opt-in guest API for `codemod.toml` manifests with `api = "0.4"`: the
 //! character motion tier (docs/design/code-mods-0.4-animation.md).
 //!
+//! Use [`vehicle_motion`] with `vehicles.control` for skid steering and
+//! articulated vehicle nodes. The registration spec is [`crate::v02::vehicles::VehicleSpec`].
+//!
 //! API 0.4 keeps every 0.1, 0.2 and 0.3 interface unchanged and adds
 //! `motion-types`, `pose-control` (`anim.pose`), `movement-control`
 //! (`anim.movement`) and `anim-assets`
@@ -90,7 +93,7 @@ pub use anim_events::AnimKey;
 pub use bindings::nvforever::api0_4_0::{
     anim_assets, anim_events, camera_cinematic, combat_vats, events_v04, motion_debug,
     motion_kernels, motion_types, movement_control, physical_rig, pose_control, radio_audio,
-    ride_crash, world_destruct,
+    ride_crash, vehicle_motion, world_destruct,
 };
 pub use camera_cinematic::{ActorCue, CameraKeyframe, CutsceneSpec, CutsceneState, SubtitleCue};
 pub use combat_vats::{VatsPartSpec, VatsTarget};
@@ -101,6 +104,7 @@ pub use events_v04::{
 pub use radio_audio::{
     MusicStem, MusicStemsSpec, RadioStationSpec, RadioTrack, RadioTransmitter,
 };
+pub use vehicle_motion::{PivotTarget, TrackSpeeds};
 pub use world_destruct::{DebrisSpec, DestructTarget, DestructibleSpec, FractureStage};
 pub use motion_debug::Rgba;
 pub use motion_kernels::{FeatureMatrix, IndexKind, RowRange};

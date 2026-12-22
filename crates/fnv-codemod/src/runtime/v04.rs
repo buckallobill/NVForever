@@ -86,7 +86,7 @@ mod wit_v04 {
 pub(super) use wit_v04::nvforever::api0_4_0::{
     anim_assets, anim_events, camera_cinematic, combat_vats, events_v04, motion_debug,
     motion_kernels, motion_types, movement_control, physical_rig, pose_control, radio_audio,
-    ride_crash, world_destruct,
+    ride_crash, vehicle_motion, world_destruct,
 };
 pub(super) use wit_v04::{CodeModHostV04, CodeModHostV04Pre};
 
@@ -1582,6 +1582,89 @@ impl world_destruct::Host for Data {
         let host = self.phase4b_host()?;
         host.get_destructible_hp(&self.scope.owner, token)
             .ok_or_else(|| gameplay::error(ErrorCode::NotFound, "destructible not found"))
+    }
+}
+
+impl vehicle_motion::Host for Data {
+    fn define_tracked(&mut self, spec: super::v02::vehicles::VehicleSpec) -> Result<(), types::Error> {
+        self.v04_claim_stage("vehicle-motion", "vehicles.control")?;
+        self.register_vehicle_spec(spec, true)
+    }
+
+    fn local_seat(&mut self, handle: super::v02::modifier_types::OwnedHandle)
+        -> Result<Option<u8>, types::Error>
+    {
+        self.v04_claim_stage("vehicle-motion", "vehicles.control")?;
+        let token = self.check_handle(handle, HandleKind::Vehicle)?;
+        let state = self.scope.state();
+        let host = state.phase2d().ok_or_else(|| invalid_arg("vehicle host unavailable"))?;
+        Ok(host.local_seat(&self.scope.owner, token))
+    }
+
+    fn set_passenger_pose(&mut self, handle: super::v02::modifier_types::OwnedHandle,
+        seat: u8, offset: types::Vec3, yaw_node: String) -> Result<types::Vec3, types::Error>
+    {
+        self.v04_claim_stage("vehicle-motion", "vehicles.control")?;
+        let token = self.check_handle(handle, HandleKind::Vehicle)?;
+        let offset = from_vec3(offset);
+        if yaw_node.len() > 44 || !offset.iter().all(|x| x.is_finite() && x.abs() <= 1024.) {
+            return Err(invalid_arg("invalid passenger pose"));
+        }
+        let owner = self.scope.owner.clone();
+        let mut state = self.scope.state();
+        let host = state.phase2d().ok_or_else(|| invalid_arg("vehicle host unavailable"))?;
+        let local_pos = host.passenger_pose(&owner, token, seat, offset, &yaw_node)
+            .map_err(super::v02::p2b_host_err)?;
+        state.record_phase2d_command(&owner, crate::phase2d::Phase2dCommand::SetPassengerPose {
+            token, seat, local_pos,
+        });
+        Ok(to_vec3(local_pos))
+    }
+
+    fn remote_seat(&mut self, handle: super::v02::modifier_types::OwnedHandle, peer: u8)
+        -> Result<Option<u8>, types::Error>
+    {
+        self.v04_claim_stage("vehicle-motion", "vehicles.control")?;
+        let token = self.check_handle(handle, HandleKind::Vehicle)?;
+        let host = self.scope.state().phase2d().ok_or_else(|| invalid_arg("vehicle host unavailable"))?;
+        Ok(host.remote_seat(&self.scope.owner, token, peer))
+    }
+
+    fn get_track_speeds(&mut self, handle: super::v02::modifier_types::OwnedHandle)
+        -> Result<vehicle_motion::TrackSpeeds, types::Error>
+    {
+        self.v04_claim_stage("vehicle-motion", "vehicles.control")?;
+        let token = self.check_handle(handle, HandleKind::Vehicle)?;
+        let state = self.scope.state();
+        let host = state.phase2d().ok_or_else(|| invalid_arg("vehicle host unavailable"))?;
+        let [left, right] = host.track_speeds(&self.scope.owner, token)
+            .map_err(super::v02::p2b_host_err)?;
+        Ok(vehicle_motion::TrackSpeeds { left, right })
+    }
+
+    fn set_pivot_target(&mut self, handle: super::v02::modifier_types::OwnedHandle,
+        node: String, spec: vehicle_motion::PivotTarget) -> Result<f32, types::Error>
+    {
+        self.v04_claim_stage("vehicle-motion", "vehicles.control")?;
+        let token = self.check_handle(handle, HandleKind::Vehicle)?;
+        let vehicle_motion::PivotTarget { pitch, lower, upper, rate, target } = spec;
+        if ![lower, upper, rate, target].into_iter().all(f32::is_finite)
+            || lower > upper || lower < -1000.0 || upper > 1000.0 || rate <= 0.0 || rate > 500.0
+            || node.len() > 44 || node.contains(char::is_control) || upper - lower > std::f32::consts::TAU + 0.00001
+        {
+            return Err(invalid_arg("invalid pivot limits, node or rate"));
+        }
+        crate::phase2d::validate_part_transform(&node, [0.0; 3], [0., 0., 0., 1.], [1.; 3])
+            .map_err(invalid_arg)?;
+        let owner = self.scope.owner.clone();
+        let mut state = self.scope.state();
+        let host = state.phase2d().ok_or_else(|| invalid_arg("vehicle host unavailable"))?;
+        if host.is_guest() { return Err(invalid_arg("only the host controls pivots")); }
+        let angle = host.pivot_angle(&owner, token, &node).map_err(super::v02::p2b_host_err)?;
+        state.record_phase2d_command(&owner, crate::phase2d::Phase2dCommand::SetPivot {
+            token, node, pitch, lower, upper, rate, target: target.clamp(lower, upper),
+        });
+        Ok(angle)
     }
 }
 

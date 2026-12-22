@@ -1,5 +1,5 @@
 //! Unified first-class rigid-body vehicle physics for Code Mods 0.2 Phase 2D
-//! (`DriveKind::{Wheeled, Bike, HoverBoat, VtolAircraft}`).
+//! (`DriveKind::{Wheeled, Tracked, Bike, HoverBoat, VtolAircraft}`).
 //!
 //! Runs inside [`PhysWorld::step`] once per fixed substep (across regular, seated, and
 //! noclip player branches — never double-stepped). All public coordinates, extents,
@@ -32,6 +32,7 @@ pub const MAX_JOINT_EVENTS_PER_WORLD: usize = 64;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum DriveKind {
     Wheeled,
+    Tracked,
     Bike,
     HoverBoat,
     VtolAircraft,
@@ -427,6 +428,19 @@ const REVERSE_RATIO: f32 = 3.10;
 const IDLE_RPM: f32 = 850.0;
 const REDLINE_RPM: f32 = 6200.0;
 
+fn track_target(throttle: f32, steer: f32, x: f32, top: f32) -> f32 {
+    let turn = steer * top.min(3.0);
+    (throttle * (top - turn.abs()) - x.signum() * turn).clamp(-top, top)
+}
+
+#[test]
+fn tracked_pivot_and_reverse() {
+    assert_eq!(track_target(0.0, 1.0, -1.0, 15.0), 3.0);
+    assert_eq!(track_target(0.0, 1.0, 1.0, 15.0), -3.0);
+    assert_eq!(track_target(-1.0, 0.0, 1.0, 15.0), -15.0);
+    assert!(track_target(1.0, 0.5, -1.0, 15.0) > track_target(1.0, 0.5, 1.0, 15.0));
+}
+
 /// Simplified Pacejka Magic Formula normalized lateral grip curve in `[-1, 1]`.
 /// Peaks near `|slip_rad| ≈ 0.19 rad` (~11°), then falls off smoothly past the peak
 /// so wheeled vehicles break into controllable, catchable slides instead of rails.
@@ -529,7 +543,7 @@ impl VehicleSpawnSpec {
 impl PhysWorld {
     /// Spawn a dynamic rigid-body vehicle in this physics world.
     /// Returns `Err` if the world is at capacity or the spec has non-finite/out-of-range values.
-    pub fn add_vehicle(&mut self, vehicle_id: u32, spec: VehicleSpawnSpec) -> Result<(), String> {
+    pub fn add_vehicle(&mut self, vehicle_id: u32, mut spec: VehicleSpawnSpec) -> Result<(), String> {
         if self.vehicles.len() >= MAX_VEHICLES_IN_WORLD && !self.vehicles.contains_key(&vehicle_id) {
             return Err(format!("vehicle physics capacity ({MAX_VEHICLES_IN_WORLD}) exceeded"));
         }
@@ -564,6 +578,21 @@ impl PhysWorld {
                 || w.grip <= 0.0
             {
                 return Err(format!("vehicle wheel {idx} has invalid parameters"));
+            }
+        }
+
+        if spec.drive_kind == DriveKind::Tracked {
+            for side in [-1., 1.] {
+                let mut row = spec.wheels.iter().filter(|w| w.mount[0] * side > 0.);
+                let first = row.next().ok_or("missing track contacts")?;
+                if !row.any(|w| (w.mount[1] - first.mount[1]).abs() > 1.) {
+                    return Err("each track needs spaced contacts".into());
+                }
+            }
+            for w in &mut spec.wheels {
+                if w.mount[0] == 0. { return Err("centre-line track contact".into()); }
+                w.steerable = false;
+                w.driven = true;
             }
         }
 
@@ -1711,6 +1740,9 @@ impl PhysWorld {
                 // and rear lockup. Preserve longitudinal drive and brake grip.
                 let lateral_grip = if drive_kind == DriveKind::Wheeled {
                     w.grip.min(1.45)
+                } else if drive_kind == DriveKind::Tracked {
+                    // Long contact patches scrub sideways during skid steering.
+                    w.grip * (1.0 - 0.88 * smoothed_steer.abs())
                 } else {
                     w.grip
                 };
@@ -1752,7 +1784,17 @@ impl PhysWorld {
                     f_long += stop_f;
                     wheelspin_ratio = if v_long.abs() > 1.0 { 0.85 } else { 0.0 };
                 } else {
-                    if w.driven && controls.throttle.abs() > 1e-3 {
+                    if drive_kind == DriveKind::Tracked {
+                        let target = track_target(controls.throttle, smoothed_steer, w.mount[0], max_speed_mps);
+                        let peak = tuning.engine_force / wheels.len() as f32;
+                        // Reserve steering authority even when both speed errors
+                        // would saturate the drive at launch.
+                        let centre = controls.throttle * (max_speed_mps - smoothed_steer.abs() * max_speed_mps.min(3.0));
+                        let surge = ((centre - fwd_speed_mps) / 2.0).clamp(-1.0, 1.0);
+                        let differential = ((target - centre) - (v_long - fwd_speed_mps)) / 2.0;
+                        let turn = differential.clamp(-1.0, 1.0);
+                        f_long += power_limit * peak * (surge * (1.0 - turn.abs()) + turn);
+                    } else if w.driven && controls.throttle.abs() > 1e-3 {
                         let drive_force = power_limit * if is_wheeled {
                             let desired_dir = controls.throttle.signum();
                             let over_top = (v_long * desired_dir > max_speed_mps)
@@ -2563,6 +2605,32 @@ mod tests {
             mk(-46.0, -68.0, false, true),
             mk(46.0, -68.0, false, true),
         ]
+    }
+
+    #[test]
+    fn tracked_contacts_pivot_on_the_spot() {
+        let mut world = flat_ground_world();
+        let id = VEHICLE_PHYS_ID_BASE + 1;
+        let mut contacts = buggy_wheels();
+        for w in &mut contacts {
+            w.steerable = false;
+            w.driven = true;
+            w.max_steer_rad = 0.;
+            w.mount[1] = w.mount[1].signum() * 70.;
+        }
+        world.add_vehicle(id, VehicleSpawnSpec {
+            drive_kind: DriveKind::Tracked, mass: 900.,
+            half_extents: [52., 96., 28.], com_offset: [0., 0., -8.],
+            wheels: contacts, tuning: VehicleTuning::default(),
+            position: [0., 0., 60.], rotation: [0., 0., 0., 1.],
+        }).unwrap();
+        for _ in 0..90 { world.step(); }
+        world.set_vehicle_controls(id, VehicleControls { steer: 1., ..Default::default() });
+        for _ in 0..60 { world.step(); }
+        let state = world.vehicle_state(id).unwrap();
+        assert!(state.wheels.iter().all(|w| w.grounded));
+        assert!(state.angular_vel[2] < -0.1);
+        assert!(state.pos[0].hypot(state.pos[1]) < 20.);
     }
 
     #[test]

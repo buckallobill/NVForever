@@ -121,7 +121,52 @@ pub struct VehicleRenderItem {
 }
 
 #[derive(Clone, Debug)]
+struct Pivot {
+    pitch: bool,
+    angle: f32,
+    lower: f32,
+    upper: f32,
+    target: f32,
+    rate: f32,
+}
+
+impl Pivot {
+    fn advance(&mut self, dt: f32) -> PartTransform {
+        let step = self.rate * dt;
+        let mut delta = self.target - self.angle;
+        let wrap = self.upper - self.lower >= std::f32::consts::TAU;
+        if wrap {
+            delta = delta.sin().atan2(delta.cos());
+        }
+        self.angle += delta.clamp(-step, step);
+        if wrap {
+            self.angle = self.lower + (self.angle - self.lower).rem_euclid(std::f32::consts::TAU);
+        }
+        self.angle = self.angle.clamp(self.lower, self.upper);
+        let q = if self.pitch { Quat::from_rotation_x(self.angle) } else { Quat::from_rotation_z(self.angle) };
+        PartTransform { local_pos: [0.; 3], local_rot: q.to_array(), local_scale: [1.; 3] }
+    }
+}
+
+#[test]
+fn pivot_rate_limits_and_wrap() {
+    let mut p = Pivot { pitch: true, angle: 0., lower: -0.1, upper: 0.4, target: 0.4, rate: 1. };
+    p.advance(0.1);
+    assert_eq!(p.angle, 0.1);
+    p.advance(1.);
+    assert_eq!(p.angle, 0.4);
+    p.lower = -std::f32::consts::PI;
+    p.upper = -p.lower;
+    p.angle = 3.1;
+    p.target = -3.1;
+    p.advance(0.1);
+    assert!((p.angle + 3.1).abs() < 0.001);
+}
+
+#[derive(Clone, Debug)]
 struct LiveVehicle {
+    remote_riders: BTreeMap<u8, u32>,
+    pivots: Option<Box<BTreeMap<String, Pivot>>>,
     power_limit: f32,
     object: Option<SavedObject>,
     parked: bool,
@@ -182,6 +227,7 @@ const COOP_PROXY_TOKEN_BASE: u64 = 1 << 62;
 /// (`net`, the host's handle token; the mod and key that define it), where, and how it looks.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CoopVehicle {
+    pub pivots: Vec<(String, [f32; 4])>,
     pub power_limit: f32,
     pub object: Option<(String, Option<String>)>,
     pub net: u64,
@@ -269,6 +315,8 @@ impl LiveVehicle {
             power_limit: 1.0,
             pending_torques: Vec::new(),
             seats: vec![None; seat_count],
+            remote_riders: BTreeMap::new(),
+            pivots: None,
             part_transforms: BTreeMap::new(),
             props: Arc::default(),
             last_state: VehicleState {
@@ -297,6 +345,13 @@ impl LiveVehicle {
 
     /// The host's owner, upgrades, bobblehead and paint (co-op guest).
     fn apply_host_look(&mut self, rec: &CoopVehicle) {
+        for (name, rot) in &rec.pivots {
+            if self.part_transforms.len() < 64 || self.part_transforms.contains_key(name) {
+                self.part_transforms.insert(name.clone(), PartTransform {
+                    local_pos: [0.; 3], local_rot: *rot, local_scale: [1.; 3],
+                });
+            }
+        }
         self.power_limit = rec.power_limit;
         self.host_object.clone_from(&rec.object);
         let engine = rec.engine_stage.min(crate::vehicle_custom::ENGINE_STAGE_MAX);
@@ -706,6 +761,31 @@ impl Phase2dState {
                     prop.visible = visible;
                 }
             }
+            Phase2dCommand::SetPassengerPose { token, seat, local_pos } => {
+                // Instance-only. Keep the original occupancy and dismount point.
+                if let Some(s) = self.vehicles.get_mut(&token).filter(|v| v.owner == owner)
+                    .and_then(|v| v.spec.seats.get_mut(usize::from(seat)))
+                    .filter(|s| matches!(s.role, fnv_codemod::phase2d::SeatRole::Passenger))
+                {
+                    s.local_pos = local_pos;
+                }
+            }
+            Phase2dCommand::SetPivot { token, node, pitch, lower, upper, rate, target } => {
+                if !self.coop_guest_mode {
+                    if let Some(v) = self.vehicles.get_mut(&token).filter(|v| v.owner == owner) {
+                        let pivots = v.pivots.get_or_insert_with(Default::default);
+                        if (pivots.len() < 16 || pivots.contains_key(&node))
+                            && (v.part_transforms.len() < 64 || v.part_transforms.contains_key(&node))
+                        {
+                            let angle = pivots.get(&node).map_or(0., |p| p.angle);
+                            v.part_transforms.entry(node.clone()).or_insert(PartTransform {
+                                local_pos: [0.; 3], local_rot: [0., 0., 0., 1.], local_scale: [1.; 3],
+                            });
+                            pivots.insert(node, Pivot { pitch, angle, lower, upper, rate, target });
+                        }
+                    }
+                }
+            }
             Phase2dCommand::SetPartTransform {
                 token,
                 part_name,
@@ -979,6 +1059,9 @@ impl Phase2dBridge {
             .map(|v| {
                 (
                     CoopVehicle {
+                        pivots: v.pivots.as_deref().map(|p| p.keys().filter_map(|name| {
+                            Some((name.clone(), v.part_transforms.get(name)?.local_rot))
+                        }).collect()).unwrap_or_default(),
                         power_limit: v.power_limit,
                         object: v.object.as_ref().map(|o| (
                             o.persist_id.clone(), o.data.as_ref().filter(|s| s.len() <= 256).cloned(),
@@ -1342,6 +1425,7 @@ impl Phase2dBridge {
             }
         }
         if let Some((idx, _, _, _)) = found {
+            v.remote_riders.retain(|_, id| *id != actor);
             let is_driver = v.spec.seats.get(idx).map_or(idx == 0, |s| {
                 matches!(s.role, fnv_codemod::phase2d::SeatRole::Driver)
             });
@@ -1350,6 +1434,19 @@ impl Phase2dBridge {
             }
         }
         found
+    }
+
+    /// Tracked crew stations are selected by proximity, including the rear row.
+    pub fn tracked_crew(&self, token: HandleToken) -> bool {
+        self.lock().vehicles.get(&token).is_some_and(|v| v.spec.drive_kind == DriveKind::Tracked)
+    }
+
+    /// Remember the sender only after the host accepted its seat request.
+    pub fn bind_remote_rider(&self, token: HandleToken, peer: u8, actor: u32) {
+        if let Some(v) = self.lock().vehicles.get_mut(&token) {
+            v.remote_riders.retain(|_, id| *id != actor);
+            v.remote_riders.insert(peer, actor);
+        }
     }
 
     /// Apply driving controls sent by a remote co-op guest occupying the driver seat on host.
@@ -1771,6 +1868,68 @@ impl Phase2dHost for Phase2dBridge {
             .map_or(("none", 0), |(_, who)| who.as_parts())
     }
 
+    fn pivot_angle(&self, owner: &OwnerScope, token: HandleToken, node: &str) -> Result<f32, String> {
+        let st = self.lock();
+        let v = st.vehicles.get(&token).filter(|v| &v.owner == owner).ok_or("vehicle unavailable")?;
+        if let Some(p) = v.pivots.as_deref() {
+            if let Some(value) = p.get(node) { return Ok(value.angle); }
+            if p.len() >= 16 { return Err("pivot limit reached".into()); }
+        }
+        if v.part_transforms.len() >= 64 && !v.part_transforms.contains_key(node) {
+            return Err("part limit reached".into());
+        }
+        Ok(0.)
+    }
+
+    fn local_seat(&self, owner: &OwnerScope, token: HandleToken) -> Option<u8> {
+        let st = self.lock();
+        let v = st.vehicles.get(&token).filter(|v| &v.owner == owner)?;
+        v.seats.iter().position(|s| *s == Some(PLAYER_REF)).map(|i| i as u8)
+    }
+
+    fn passenger_pose(&self, owner: &OwnerScope, token: HandleToken, seat: u8,
+        offset: [f32; 3], yaw_node: &str) -> Result<[f32; 3], String> {
+        let st = self.lock();
+        let v = st.vehicles.get(&token).filter(|v| &v.owner == owner).ok_or("vehicle unavailable")?;
+        if !v.spec.seats.get(usize::from(seat))
+            .is_some_and(|s| matches!(s.role, fnv_codemod::phase2d::SeatRole::Passenger))
+        {
+            return Err("expected a passenger seat".into());
+        }
+        // Guests already have the host rotations in part_transforms.
+        Ok(if let Some(part) = v.part_transforms.get(yaw_node) {
+            rotate_vec3_by_quat(part.local_rot, offset)
+        } else {
+            offset
+        })
+    }
+
+    fn remote_seat(&self, owner: &OwnerScope, token: HandleToken, peer: u8) -> Option<u8> {
+        let st = self.lock();
+        if st.coop_guest_mode { return None; }
+        let v = st.vehicles.get(&token).filter(|v| &v.owner == owner)?;
+        let actor = *v.remote_riders.get(&peer)?;
+        v.seats.iter().position(|s| *s == Some(actor)).map(|i| i as u8)
+    }
+
+    fn track_speeds(&self, owner: &OwnerScope, token: HandleToken) -> Result<[f32; 2], String> {
+        let st = self.lock();
+        let v = st.vehicles.get(&token).filter(|v| &v.owner == owner && v.spec.drive_kind == DriveKind::Tracked)
+            .ok_or("expected a tracked vehicle")?;
+        let state = &v.last_state;
+        let inv = Quat::from_array(state.rot).conjugate();
+        let velocity = inv * Vec3::from_array(state.linear_vel);
+        let omega = inv * Vec3::from_array(state.angular_vel);
+        let mut sum = [0.; 2];
+        let mut count = [0u32; 2];
+        for w in &v.spec.wheels {
+            let side = usize::from(w.mount[0] > 0.);
+            sum[side] += velocity.y + omega.z * (w.mount[0] - v.spec.com_offset[0]);
+            count[side] += 1;
+        }
+        Ok([sum[0] / count[0].max(1) as f32, sum[1] / count[1].max(1) as f32])
+    }
+
     fn is_guest(&self) -> bool { self.lock().coop_guest_mode }
 
     fn power_limit(&self, owner: &OwnerScope, token: HandleToken) -> Result<f32, String> {
@@ -2140,6 +2299,7 @@ fn to_phys_spawn_spec(
     VehicleSpawnSpec {
         drive_kind: match spec.drive_kind {
             DriveKind::Wheeled => PhysDriveKind::Wheeled,
+            DriveKind::Tracked => PhysDriveKind::Tracked,
             DriveKind::Bike => PhysDriveKind::Bike,
             DriveKind::HoverBoat => PhysDriveKind::HoverBoat,
             DriveKind::VtolAircraft => PhysDriveKind::VtolAircraft,
@@ -2751,6 +2911,13 @@ pub(crate) fn post_physics_vehicles(
                 } else if guest {
                     // A co-op proxy stays at the host's last pose.
                 } else if let Some(tel) = phys.world.vehicle_state(v.phys_id) {
+                    if let Some(pivots) = v.pivots.as_deref_mut() {
+                        for (node, pivot) in pivots {
+                            if let Some(part) = v.part_transforms.get_mut(node) {
+                                *part = pivot.advance(time.delta_secs().clamp(0., 0.25));
+                            }
+                        }
+                    }
                     v.last_gear = tel.gear;
                     v.last_state = VehicleState {
                         pos: tel.pos,
@@ -3382,6 +3549,43 @@ mod tests {
         assert_eq!(sim.world.inspect_inventory(restored).unwrap().iter().collect::<Vec<_>>(), vec![(item_id, 7)]);
         let section = bridge.build_save_section(sim).unwrap();
         assert_eq!(section.vehicles.iter().find(|v| v.mod_id == "vehicle-a").unwrap().trunk_items[0].count, 7);
+    }
+
+    #[test]
+    fn passenger_pose_keeps_back_seat_exclusive_and_rejects_driver() {
+        let bridge = Phase2dBridge::new();
+        let own = owner("crew");
+        let tok = HandleToken::new(1).unwrap();
+        let mut spec = sample_spec(false);
+        spec.seats.push(SeatSpec {
+            role: SeatRole::Passenger,
+            local_pos: [0., -60., 45.],
+            exit_offset: [90., -60., 0.],
+        });
+        bridge.apply_actions(&[
+            Phase2dAction::Command { owner: own.clone(), command: Phase2dCommand::DefineVehicle { spec } },
+            Phase2dAction::Command { owner: own.clone(), command: Phase2dCommand::SpawnVehicle {
+                token: tok, vehicle_key: "buggy".into(), pos: [0.; 3], rot: [0., 0., 0., 1.],
+            }},
+        ]);
+        bridge.engine_mount_actor(tok, 0, PLAYER_REF).unwrap();
+        bridge.engine_mount_actor(tok, 1, 99).unwrap();
+        bridge.bind_remote_rider(tok, 2, 99);
+        assert_eq!(bridge.local_seat(&own, tok), Some(0));
+        assert!(bridge.passenger_pose(&own, tok, 0, [0.; 3], "").is_err());
+        assert!(bridge.passenger_pose(&owner("other"), tok, 1, [0.; 3], "").is_err());
+        for pos in [[0., 20., 150.], [0., -60., 45.]] {
+            let local_pos = bridge.passenger_pose(&own, tok, 1, pos, "").unwrap();
+            bridge.apply_actions(&[Phase2dAction::Command {
+                owner: own.clone(),
+                command: Phase2dCommand::SetPassengerPose { token: tok, seat: 1, local_pos },
+            }]);
+            assert_eq!(bridge.vehicles_snapshot()[0].seats[1].local_pos, pos);
+            assert_eq!(bridge.remote_seat(&own, tok, 2), Some(1));
+            assert!(bridge.engine_mount_actor(tok, 1, 100).is_err());
+        }
+        bridge.engine_dismount_actor(tok, 99);
+        assert_eq!(bridge.remote_seat(&own, tok, 2), None);
     }
 
     #[test]
@@ -4299,6 +4503,7 @@ mod tests {
         let token = spawn(&guest, &own, 7);
         guest.set_coop_guest_mode(true);
         let rec = CoopVehicle {
+            pivots: Vec::new(),
             power_limit: 0.5,
             object: None,
             net: 42,
