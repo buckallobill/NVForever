@@ -45,6 +45,7 @@ impl Launch {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Msg {
+    CancelMotion { peer: u8, vehicle: u32, slot: u8 },
     Launch { peer: u8, motion: Launch },
     /// Observer velocity for a host player or NPC. The normal pose stream owns recovery.
     Shove { actor: u32, velocity: [f32; 3] },
@@ -90,6 +91,7 @@ impl Msg {
     pub fn encode(&self) -> Vec<u8> {
         let mut w = W::default();
         match *self {
+            Msg::CancelMotion { peer, vehicle, slot } => { w.u8(9).u8(peer).u32(vehicle).u8(slot); }
             Msg::Shove { actor, velocity } => {
                 w.u8(8).u32(actor);
                 for n in velocity { w.f32(n); }
@@ -161,6 +163,11 @@ impl Msg {
         let mut r = R(blob);
         let tag = r.u8()?;
         let msg = match tag {
+            9 => {
+                let (peer, vehicle, slot) = (r.u8()?, r.u32()?, r.u8()?);
+                if vehicle == 0 || slot >= 16 { return None }
+                Msg::CancelMotion { peer, vehicle, slot }
+            }
             8 => {
                 let actor = r.u32()?;
                 let velocity = [r.f32()?, r.f32()?, r.f32()?];
@@ -282,6 +289,7 @@ mod tests {
     #[test]
     fn round_trip_vehicle_seat_messages() {
         let msgs = [
+            Msg::CancelMotion { peer: 1, vehicle: 7, slot: 9 },
             Msg::Shove { actor: 42, velocity: [-50.0, 20.0, 100.0] },
             Msg::Launch { peer: 2, motion: Launch {
                 velocity: Some([-200.0, 100.0, 450.0]),

@@ -52,6 +52,8 @@ use crate::limbs::{ActorRig, SKULL_SHARE};
 use crate::residents::{RemotePose, Residents};
 use crate::vehicle_lights::{vehicle_id_for, vehicle_label_from_asset, VehicleAssetName};
 
+pub(crate) mod motion;
+
 const PLAYER_REF: u32 = FormId::PLAYER_REF.0;
 const UNITS_PER_M: f32 = 70.0;
 
@@ -483,6 +485,7 @@ struct LiveVehicleInfo {
 /// Central resource tracking companion seating/following and co-op vehicle seat sync.
 #[derive(Resource, Default)]
 pub struct VehiclePassengersState {
+    motion: motion::Frame,
     coop_connected: bool,
     coop_is_host: bool,
     local_peer_id: u8,
@@ -1238,6 +1241,7 @@ pub fn drive_passengers(
     // 3. Lock all seated NPCs and remote co-op puppets to their exact same-frame chassis
     //    seat transform and maintain their furniture chair sitting idle pose.
     apply_seated_actor_poses(&mut state, &mut world_p, &mut actor_p, &mut q, &vehicles, dt);
+    state.motion.collect(&vehicles, world_p.vehicles2d.as_deref());
 }
 
 fn handle_host_coop_messages(
@@ -1307,6 +1311,11 @@ fn handle_host_coop_messages(
             .unwrap_or(nvf_play::coop_downed::PUPPET_BASE + u32::from(from_peer));
 
         match msg {
+            SeatWireMsg::CancelMotion { peer, vehicle, slot } => {
+                if from_peer != 0 && peer == from_peer && state.peer_refs.contains_key(&peer) {
+                    state.motion.cancel.insert(peer, (vehicle, slot));
+                }
+            }
             SeatWireMsg::Enter { vehicle_id, pos } => {
                 // If already seated somewhere, ignore duplicate enter until they leave.
                 if state
@@ -1587,6 +1596,10 @@ fn handle_guest_coop_sync(
             continue;
         }
         let Some(message) = SeatWireMsg::decode(&blob) else { continue };
+        if let SeatWireMsg::CancelMotion { peer, vehicle, slot } = message {
+            state.motion.cancel.insert(peer, (vehicle, slot));
+            continue;
+        }
         if let SeatWireMsg::Launch { peer, motion } = message {
             if peer == state.local_peer_id {
                 if state.pending_launches.len() < 32 {

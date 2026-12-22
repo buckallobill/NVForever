@@ -197,17 +197,17 @@ pub(crate) fn menu_key(
     let nv = tweaks.as_ref().filter(|t| t.night_vision_toggle && crate::aim_zoom::night_scope_up()).map(|t| t.night_vision_off_first);
     let driving_vehicle = phase2d.as_deref().is_some_and(|b| b.player_is_driver())
         || ride.as_deref().is_some_and(|r| r.is_mounted());
-    let mut toggle = |light: &mut Flashlight| match nv {
-        Some(off_first) => {
-            let on = crate::aim_zoom::switch_night_vision(off_first);
-            info!("scope: night vision switched {} (tweak)", if on { "on" } else { "off" });
-        }
-        None if driving_vehicle => {
+    let mut toggle = |light: &mut Flashlight| {
+        if driving_vehicle {
             if let Some(vt) = vehicle_toggle.as_deref_mut() {
                 vt.trigger();
             }
+        } else if let Some(off_first) = nv {
+            let on = crate::aim_zoom::switch_night_vision(off_first);
+            info!("scope: night vision switched {} (tweak)", if on { "on" } else { "off" });
+        } else {
+            light.toggle();
         }
-        None => light.toggle(),
     };
     let playing = *state.get() == PlayState::Playing
         && !phase3f.is_some_and(|b| b.has_modal_open())

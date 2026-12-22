@@ -36,6 +36,7 @@ pub enum VehicleLightSlot {
     TailRight,
     TailCenter,
     Reverse,
+    ReverseRight,
 }
 
 /// Marker component on Bevy light entities owned by [`VehicleLightsState`].
@@ -305,6 +306,8 @@ pub struct VehicleLightsState {
     light_roots: BTreeMap<u32, (Entity, Option<HandleToken>)>,
     spawned_lights: BTreeMap<(u32, VehicleLightSlot), (Entity, LightSpec)>,
     applied_lens_masks: BTreeMap<Entity, u8>,
+    lens_mesh: Option<Handle<Mesh>>,
+    lens_materials: BTreeMap<u8, Handle<StandardMaterial>>,
 }
 
 impl VehicleLightsState {
@@ -401,13 +404,18 @@ impl VehicleLightsState {
                 continue;
             }
             active.insert(entry.vehicle_id);
-            let mask = entry.mask & vehicle_light_mask::KNOWN;
+            // The confirmed driver owns the switch. Only host physics knows
+            // the engaged gear and the resolved service/parking pedals.
+            let head = HeadlightMode::from_mask(entry.mask);
+            self.local_headlights.insert(entry.vehicle_id, head);
+            let pedals = self.local_masks.get(&entry.vehicle_id).copied().unwrap_or(0)
+                & (vehicle_light_mask::BRAKE | vehicle_light_mask::REVERSE);
+            let mask = head.mask_bits() | pedals;
             if mask == 0 {
                 self.host_authoritative.remove(&entry.vehicle_id);
             } else {
                 self.host_authoritative.insert(entry.vehicle_id, mask);
             }
-            // Remote driver reports are temporary. Keep the host switch intact.
         }
         for vid in self.guest_lit_vehicles.difference(&active).copied() {
             if Some(vid) != local_driven {
@@ -479,13 +487,13 @@ impl VehicleLightsState {
         self.local_masks.insert(vehicle_id, mask);
 
         if self.coop_connected && self.coop_is_host {
-            if driver_is_player {
+            if driver_is_player || self.guest_lit_vehicles.contains(&vehicle_id) {
                 if mask == 0 {
                     self.host_authoritative.remove(&vehicle_id);
                 } else {
                     self.host_authoritative.insert(vehicle_id, mask);
                 }
-            } else if !has_driver && !self.guest_lit_vehicles.contains(&vehicle_id) {
+            } else if !has_driver {
                 // If this vehicle was driven by the host and just vacated, keep any
                 // left-on headlights/tail lights while clearing brake/reverse.
                 if let Some(prev) = self.host_authoritative.get(&vehicle_id).copied() {
@@ -649,10 +657,7 @@ pub struct VehicleLightRenderQueries<'w, 's> {
     light_entities: Query<
         'w,
         's,
-        (
-            &'static mut Transform,
-            Option<&'static mut SpotLight>,
-        ),
+        &'static mut Transform,
         With<VehicleLightEntity>,
     >,
 }
@@ -669,6 +674,7 @@ struct ActiveVehicleDesc {
     reversing: bool,
     fwd: Vec3,
     up: Vec3,
+    broken: [bool; 4],
     head_l: Option<Vec3>,
     head_r: Option<Vec3>,
     tail_l: Option<Vec3>,
@@ -686,6 +692,7 @@ pub fn sync_vehicle_lights(
     mut state: ResMut<VehicleLightsState>,
     mut inputs: VehicleLightInputs,
     mut queries: VehicleLightRenderQueries,
+    mut meshes: Option<ResMut<Assets<Mesh>>>,
     mut materials: Option<ResMut<Assets<StandardMaterial>>>,
     mut pbr_materials: Option<ResMut<Assets<CodemodPbrMaterial>>>,
 ) {
@@ -697,9 +704,17 @@ pub fn sync_vehicle_lights(
     if let (Some(bridge2d), Some(vehicles2d)) =
         (inputs.bridge2d.as_deref(), inputs.vehicles2d.as_deref())
     {
-        let mut snapshot = bridge2d.render_snapshot();
-        snapshot.sort_by_key(|v| v.token);
-        for item in snapshot {
+        // Use the seat roster even while one of two matching models is
+        // streaming or culled in another world. Never compress its ordinal.
+        let ids: BTreeMap<_, _> = bridge2d.vehicles_snapshot().into_iter().map(|seat| {
+            let label = vehicle_label_from_asset(&seat.asset, &seat.vehicle_key);
+            let ord = label_counts.entry(label.to_ascii_lowercase()).or_default();
+            let id = vehicle_id_for(&label, *ord);
+            *ord += 1;
+            (seat.token, id)
+        }).collect();
+        for item in bridge2d.render_snapshot() {
+            let Some(&vehicle_id) = ids.get(&item.token) else { continue };
             let Some(rv) = vehicles2d.get_rendered(item.token) else {
                 continue;
             };
@@ -707,29 +722,14 @@ pub fn sync_vehicle_lights(
                 continue;
             };
             let (_, root_rot, root_pos) = root_gt.to_scale_rotation_translation();
-            let (fwd, up) = if rv.model_rot != Quat::IDENTITY {
-                (
-                    (root_rot * Vec3::X).normalize_or(Vec3::NEG_Z),
-                    (root_rot * Vec3::Y).normalize_or(Vec3::Y),
-                )
-            } else {
-                (
-                    (root_rot * Vec3::NEG_Z).normalize_or(Vec3::NEG_Z),
-                    (root_rot * Vec3::Y).normalize_or(Vec3::Y),
-                )
-            };
+            let chassis = root_rot * rv.model_rot.conjugate();
+            let fwd = chassis * Vec3::NEG_Z;
+            let up = chassis * Vec3::Y;
             let marker = |name: &str| -> Option<Vec3> {
                 let &(e, _) = rv.parts.get(name)?;
                 queries.globals.get(e).ok().map(GlobalTransform::translation)
             };
             let label = vehicle_label_from_asset(&item.asset, &item.vehicle_key);
-            let ord = {
-                let c = label_counts.entry(label.to_ascii_lowercase()).or_insert(0);
-                let cur = *c;
-                *c += 1;
-                cur
-            };
-            let vehicle_id = vehicle_id_for(&label, ord);
             active.push(ActiveVehicleDesc {
                 vehicle_id,
                 token: Some(item.token),
@@ -742,6 +742,11 @@ pub fn sync_vehicle_lights(
                 reversing: item.reversing,
                 fwd,
                 up,
+                // Minimum uniform part scale disables a named lamp without
+                // losing the mount (missing mounts have separate fallbacks).
+                broken: ["light_head_l", "light_head_r", "light_tail_l", "light_tail_r"]
+                    .map(|name| item.part_transforms.get(name)
+                        .is_some_and(|part| part.local_scale == [0.001; 3])),
                 head_l: marker("light_head_l"),
                 head_r: marker("light_head_r"),
                 tail_l: marker("light_tail_l"),
@@ -791,6 +796,7 @@ pub fn sync_vehicle_lights(
             reversing: is_mounted && bike_reversing,
             fwd,
             up,
+            broken: [false; 4],
             head_l: None,
             head_r: None,
             tail_l: None,
@@ -813,6 +819,7 @@ pub fn sync_vehicle_lights(
     let mut desired_lights: BTreeMap<(u32, VehicleLightSlot), (Transform, LightSpec)> =
         BTreeMap::new();
 
+    let mut lenses = BTreeMap::new();
     for v in &active {
         active_ids.insert(v.vehicle_id);
         active_roots.insert(v.root);
@@ -849,43 +856,49 @@ pub fn sync_vehicle_lights(
                 0
             },
         );
-        if authority && v.driver_is_player && pending_toggles != 0 {
+        let save_switch = (v.driver_is_player && pending_toggles != 0)
+            || state.guest_lit_vehicles.contains(&v.vehicle_id);
+        if authority && save_switch {
             if let (Some(bridge), Some(token)) = (bridge, v.token) {
-                bridge.set_object_headlight_mode(token, HeadlightMode::from_mask(local_mask).saved());
+                let mode = HeadlightMode::from_mask(local_mask).saved();
+                if bridge.object_headlight_mode(token).is_some_and(|old| old != mode) {
+                    bridge.set_object_headlight_mode(token, mode);
+                }
             }
         }
         let mask = state.effective_mask(v.vehicle_id);
 
         // Log on change: "mod vehicle lights: <vehicle> head=<off|low|high> brake=<0|1>".
-        let log_key = mask
-            & (vehicle_light_mask::HEAD_LOW
-                | vehicle_light_mask::HEAD_HIGH
-                | vehicle_light_mask::BRAKE);
+        let log_key = mask;
         let prev_logged = state.last_logged.get(&v.vehicle_id).copied().unwrap_or(0);
         if log_key != prev_logged {
             state.last_logged.insert(v.vehicle_id, log_key);
             let head = HeadlightMode::from_mask(mask);
             let brake = (mask & vehicle_light_mask::BRAKE) != 0;
             info!(
-                "mod vehicle lights: {} head={} brake={}",
+                "mod vehicle lights: {} head={} brake={} reverse={}",
                 v.label,
                 head.as_str(),
                 u8::from(brake),
+                u8::from(mask & vehicle_light_mask::REVERSE != 0),
             );
         }
 
         // Update emissive lens materials when mask changed (or first visit).
-        let needs_lens_update = state.applied_lens_masks.get(&v.root).copied() != Some(mask);
+        // A single glTF primitive can contain both lenses. Darken the
+        // shared pair on damage and let independent marker lenses take over.
+        let glass = shared_glass(mask, v.broken);
+        let needs_lens_update = state.applied_lens_masks.get(&v.root).copied() != Some(glass);
         if needs_lens_update {
             apply_lens_emissive(
                 v.root,
-                mask,
+                glass,
                 &queries.children,
                 &queries.lens_prims,
                 materials.as_deref_mut(),
                 pbr_materials.as_deref_mut(),
             );
-            state.applied_lens_masks.insert(v.root, mask);
+            state.applied_lens_masks.insert(v.root, glass);
         }
 
         // Place light entities for this vehicle.
@@ -897,15 +910,17 @@ pub fn sync_vehicle_lights(
                 desired_lights.insert((v.vehicle_id, VehicleLightSlot::HeadCenter), (tf, spec));
             } else {
                 let dir = (v.fwd * pitch.cos() + v.up * pitch.sin()).normalize_or(v.fwd);
-                if let Some(pos) = v.head_l {
-                    let tf = Transform::from_translation(pos + v.fwd * CAR_HEAD_FWD_OFFSET)
-                        .looking_to(dir, v.up);
-                    desired_lights.insert((v.vehicle_id, VehicleLightSlot::HeadLeft), (tf, spec));
-                }
-                if let Some(pos) = v.head_r {
-                    let tf = Transform::from_translation(pos + v.fwd * CAR_HEAD_FWD_OFFSET)
-                        .looking_to(dir, v.up);
-                    desired_lights.insert((v.vehicle_id, VehicleLightSlot::HeadRight), (tf, spec));
+                for (i, slot, mount) in [
+                    (0, VehicleLightSlot::HeadLeft, v.head_l),
+                    (1, VehicleLightSlot::HeadRight, v.head_r),
+                ] {
+                    if let Some(pos) = mount.filter(|_| !v.broken[i]) {
+                        let tf = Transform::from_translation(pos + v.fwd * CAR_HEAD_FWD_OFFSET)
+                            .looking_to(dir, v.up);
+                        let key = (v.vehicle_id, slot);
+                        desired_lights.insert(key, (tf, spec));
+                        lenses.insert(key, (pos + v.fwd * 1.2, head_mode.mask_bits(), 5.0));
+                    }
                 }
                 // Fallback if a custom car glTF lacks light_head_l/r markers.
                 if v.head_l.is_none() && v.head_r.is_none() {
@@ -931,17 +946,20 @@ pub fn sync_vehicle_lights(
                     (rear_tf(pos), spec),
                 );
             } else {
-                if let Some(pos) = v.tail_l {
-                    desired_lights.insert(
-                        (v.vehicle_id, VehicleLightSlot::TailLeft),
-                        (rear_tf(pos - v.fwd * CAR_TAIL_BACK_OFFSET), spec),
-                    );
-                }
-                if let Some(pos) = v.tail_r {
-                    desired_lights.insert(
-                        (v.vehicle_id, VehicleLightSlot::TailRight),
-                        (rear_tf(pos - v.fwd * CAR_TAIL_BACK_OFFSET), spec),
-                    );
+                for (i, slot, mount) in [
+                    (2, VehicleLightSlot::TailLeft, v.tail_l),
+                    (3, VehicleLightSlot::TailRight, v.tail_r),
+                ] {
+                    if let Some(pos) = mount.filter(|_| !v.broken[i]) {
+                        let key = (v.vehicle_id, slot);
+                        let signal = if mask & vehicle_light_mask::BRAKE != 0 {
+                            vehicle_light_mask::BRAKE
+                        } else {
+                            vehicle_light_mask::TAIL
+                        };
+                        desired_lights.insert(key, (rear_tf(pos - v.fwd * CAR_TAIL_BACK_OFFSET), spec));
+                        lenses.insert(key, (pos - v.fwd * 1.2, signal, 3.6));
+                    }
                 }
                 if v.tail_l.is_none() && v.tail_r.is_none() {
                     let pos = v.root_pos
@@ -956,25 +974,29 @@ pub fn sync_vehicle_lights(
         }
 
         if let Some(spec) = reverse_spec(mask) {
-            let rev_pos = if v.is_bike {
-                let wheel_gt = v.bike_wheel_r.and_then(|e| queries.globals.get(e).ok());
-                bike_taillight_position(v.root_pos, v.root_rot, wheel_gt)
-                    - v.up * (0.04 * UNITS_PER_METRE)
-            } else {
-                match (v.tail_l, v.tail_r) {
-                    (Some(l), Some(r)) => (l + r) * 0.5 - v.fwd * CAR_REVERSE_BACK_OFFSET,
-                    (Some(p), None) | (None, Some(p)) => p - v.fwd * CAR_REVERSE_BACK_OFFSET,
-                    (None, None) => {
-                        v.root_pos
-                            - v.fwd * (2.3 * UNITS_PER_METRE)
-                            + v.up * (0.75 * UNITS_PER_METRE)
+            if v.tail_l.is_some() || v.tail_r.is_some() {
+                let right = v.fwd.cross(v.up);
+                for (i, slot, mount, inward) in [
+                    (2, VehicleLightSlot::Reverse, v.tail_l, right),
+                    (3, VehicleLightSlot::ReverseRight, v.tail_r, -right),
+                ] {
+                    if let Some(pos) = mount.filter(|_| !v.broken[i]) {
+                        let key = (v.vehicle_id, slot);
+                        let white = pos + inward * (0.12 * UNITS_PER_METRE);
+                        desired_lights.insert(key, (rear_tf(white - v.fwd * CAR_REVERSE_BACK_OFFSET), spec));
+                        lenses.insert(key, (white - v.fwd * 1.5, vehicle_light_mask::REVERSE, 2.6));
                     }
                 }
-            };
-            desired_lights.insert(
-                (v.vehicle_id, VehicleLightSlot::Reverse),
-                (rear_tf(rev_pos), spec),
-            );
+            } else {
+                let pos = if v.is_bike {
+                    let wheel = v.bike_wheel_r.and_then(|e| queries.globals.get(e).ok());
+                    bike_taillight_position(v.root_pos, v.root_rot, wheel)
+                        - v.up * (0.04 * UNITS_PER_METRE)
+                } else {
+                    v.root_pos - v.fwd * (2.3 * UNITS_PER_METRE) + v.up * (0.75 * UNITS_PER_METRE)
+                };
+                desired_lights.insert((v.vehicle_id, VehicleLightSlot::Reverse), (rear_tf(pos), spec));
+            }
         }
     }
 
@@ -1001,18 +1023,14 @@ pub fn sync_vehicle_lights(
 
     for (key, (tf, spec)) in desired_lights {
         if let Some((entity, existing_spec)) = state.spawned_lights.get_mut(&key) {
-            if let Ok((mut t, spot)) = queries.light_entities.get_mut(*entity) {
-                *t = tf;
-                if *existing_spec != spec {
-                    *existing_spec = spec;
-                    if let Some(mut s) = spot {
-                        let LightSpec::Spot { colour, range, brightness, inner_deg, outer_deg, shadows } = spec;
-                        *s = vehicle_spot_light(colour, range, brightness, inner_deg, outer_deg, shadows);
-                    }
+            // A mode change also replaces its child lens. In steady state
+            // only the parent transform moves.
+            if *existing_spec == spec {
+                if let Ok(mut t) = queries.light_entities.get_mut(*entity) {
+                    *t = tf;
+                    continue;
                 }
-                continue;
             }
-            // The entity disappeared: respawn it cleanly below.
             commands.entity(*entity).try_despawn();
             state.spawned_lights.remove(&key);
         }
@@ -1026,8 +1044,57 @@ pub fn sync_vehicle_lights(
             crate::place_layers::SlotAware,
             vehicle_spot_light(colour, range, brightness, inner_deg, outer_deg, shadows),
         ));
-        state.spawned_lights.insert(key, (e.id(), spec));
+        let parent = e.id();
+        state.spawned_lights.insert(key, (parent, spec));
+        if let (Some(&(pos, signal, radius)), Some(meshes), Some(mats)) =
+            (lenses.get(&key), meshes.as_deref_mut(), materials.as_deref_mut())
+        {
+            // Some models use one glass atlas for windows and lamps. Use a
+            // shallow luminous cap at each mount without lighting the windows.
+            let mesh = state.lens_mesh.get_or_insert_with(||
+                meshes.add(Sphere::new(1.0).mesh().uv(16, 8))).clone();
+            let mat = state.lens_materials.entry(signal).or_insert_with(|| {
+                let kind = match signal {
+                    vehicle_light_mask::REVERSE => LensKind::Reverselight,
+                    vehicle_light_mask::TAIL | vehicle_light_mask::BRAKE => LensKind::Taillight,
+                    _ => LensKind::Headlight,
+                };
+                mats.add(StandardMaterial {
+                    base_color: Color::BLACK,
+                    emissive: lens_emissive(kind, signal),
+                    ..default()
+                })
+            }).clone();
+            commands.spawn((
+                Mesh3d(mesh),
+                MeshMaterial3d(mat),
+                Transform::from_translation(tf.rotation.inverse() * (pos - tf.translation))
+                    .with_scale(Vec3::new(radius, radius, 1.0)),
+                ChildOf(parent),
+                crate::place_layers::SlotAware,
+                bevy::light::NotShadowCaster,
+            ));
+        }
     }
+}
+
+fn shared_glass(mut mask: u8, broken: [bool; 4]) -> u8 {
+    if broken[0] || broken[1] {
+        mask &= !(vehicle_light_mask::HEAD_LOW | vehicle_light_mask::HEAD_HIGH);
+    }
+    if broken[2] || broken[3] {
+        mask &= !(vehicle_light_mask::TAIL | vehicle_light_mask::BRAKE | vehicle_light_mask::REVERSE);
+    }
+    mask
+}
+
+#[test]
+fn vehicle_smashed_shared_glass_cannot_glow_through_a_dead_mount() {
+    let head = vehicle_light_mask::HEAD_LOW;
+    let rear = vehicle_light_mask::TAIL | vehicle_light_mask::BRAKE | vehicle_light_mask::REVERSE;
+    assert_eq!(shared_glass(head | rear, [true, false, false, false]), rear);
+    assert_eq!(shared_glass(head | rear, [false, false, false, true]), head);
+    assert_eq!(shared_glass(head | rear, [false; 4]), head | rear);
 }
 
 fn apply_lens_emissive(
@@ -1187,7 +1254,11 @@ mod tests {
         host.set_coop_role::<true>(true, true);
         host.active_driver_vehicle = Some(moto);
         host.update_local_vehicle(moto, true, true, false, false, 2);
-        host.host_merge_peer_lights(&guest1_wire);
+        // Guest cannot invent reverse or suppress a host-observed brake.
+        host.update_local_vehicle(truck, false, true, true, false, 0);
+        let mut request = guest1_wire;
+        request[0].mask = vehicle_light_mask::HEAD_LOW | vehicle_light_mask::REVERSE;
+        host.host_merge_peer_lights(&request);
         let host_wire = host.wire_entries(true);
         assert_eq!(host_wire.len(), 2);
 
@@ -1212,14 +1283,20 @@ mod tests {
             vehicle_light_mask::HEAD_HIGH | vehicle_light_mask::TAIL
         );
 
+        // The same guest report remains in flight while the host shifts.
+        host.update_local_vehicle(truck, false, true, false, true, 0);
+        host.host_merge_peer_lights(&request);
+        guest1.guest_apply_host_snapshot(&host.wire_entries(true));
+        assert_eq!(guest1.effective_mask(truck), HeadlightMode::Low.mask_bits() | vehicle_light_mask::REVERSE);
+        host.update_local_vehicle(truck, false, false, false, false, 0);
         host.host_merge_peer_lights(&[]);
         late_joiner.guest_apply_host_snapshot(&host.wire_entries(true));
-        assert_eq!(late_joiner.effective_mask(truck), 0);
+        assert_eq!(late_joiner.effective_mask(truck), HeadlightMode::Low.mask_bits());
         assert_ne!(late_joiner.effective_mask(moto), 0);
     }
 
     #[test]
-    fn guest_darkness_is_temporary_and_stock_relay_keeps_its_last_report() {
+    fn guest_switch_persists_and_stock_relay_keeps_its_last_report() {
         let mut host = VehicleLightsState::default();
         host.toggle_headlights(7);
         host.update_local_vehicle(7, false, false, false, false, 0);
@@ -1229,7 +1306,7 @@ mod tests {
         host.host_merge_peer_lights(&[VehicleLightSync { vehicle_id: 7, mask: 0 }]);
         assert_eq!(host.effective_mask(7), 0);
         host.host_merge_peer_lights(&[]);
-        assert_eq!(host.effective_mask(7), parked);
+        assert_eq!(host.effective_mask(7), 0);
 
         let mut stock = VehicleLightsState::default();
         stock.set_coop_role::<false>(true, true);

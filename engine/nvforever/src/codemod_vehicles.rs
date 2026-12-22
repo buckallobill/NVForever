@@ -355,6 +355,7 @@ pub fn drive_vehicles(
                 (e, BTreeMap::new())
             };
             let (model_rot, model_scale) = model_convention(&parts, &item.model);
+            crate::vehicle_passengers::motion::install(&mut commands, root, &parts);
             if model_rot != Quat::IDENTITY || (model_scale - 1.0).abs() > 1e-3 {
                 let adjusted_tf = chassis_transform(item.pos, item.rot, model_rot, model_scale);
                 commands.entity(root).insert(adjusted_tf);

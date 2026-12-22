@@ -280,7 +280,60 @@ pub enum CoopBind {
     NoDefinition,
 }
 
+// A guest proxy receives pose and speed magnitude, not signed wheel telemetry.
+// Resolve an opposing pedal against host motion before the gearbox sees it.
+fn wheel_pedals(mut input: VehicleControls, forward_units: f32) -> VehicleControls {
+    // Ignore stationary jitter within 0.05 m/s.
+    if (forward_units > 3.5 && input.throttle < 0.0)
+        || (forward_units < -3.5 && input.throttle > 0.0)
+    {
+        input.brake = input.brake.max(input.throttle.abs());
+        input.throttle = 0.0;
+    }
+    input
+}
+
+fn rear_signals(occupied: bool, pedals: VehicleControls, gear: i8) -> (bool, bool) {
+    (
+        occupied && (pedals.brake > 0.0 || pedals.handbrake),
+        occupied && gear < 0,
+    )
+}
+
+#[test]
+fn vehicle_rear_signals_follow_pedals_and_engaged_gear() {
+    let idle = VehicleControls::default();
+    let back = VehicleControls { throttle: -0.72, ..idle };
+    let hand = VehicleControls { handbrake: true, ..idle };
+    let foot = VehicleControls { brake: 0.03, ..idle };
+    // Coasting and in-gear engine braking, including the last roll to rest.
+    for (speed, gear) in [(700., 4), (420., 2), (0., 1), (0., 0)] {
+        assert_eq!(rear_signals(true, wheel_pedals(idle, speed), gear), (false, false));
+    }
+    for speed in [700., 35., 4.] {
+        let stopping = wheel_pedals(back, speed);
+        assert_eq!(stopping.throttle, 0.);
+        assert_eq!(rear_signals(true, stopping, 1), (true, false));
+    }
+    assert_eq!(rear_signals(true, foot, 1), (true, false));
+    assert_eq!(rear_signals(true, hand, 1), (true, false));
+    assert_eq!(rear_signals(true, wheel_pedals(back, 0.), 1), (false, false));
+    assert_eq!(rear_signals(true, back, -1), (false, true));
+    assert_eq!(rear_signals(true, idle, -1), (false, true));
+    assert_eq!(rear_signals(true, hand, -1), (true, true));
+    assert_eq!(rear_signals(false, hand, -1), (false, false));
+}
+
 impl LiveVehicle {
+    fn driving_controls(&self) -> VehicleControls {
+        let controls = self.remote_controls.unwrap_or(self.controls);
+        if self.spec.drive_kind != DriveKind::Wheeled {
+            return controls;
+        }
+        let forward = Quat::from_array(self.last_state.rot) * Vec3::Y;
+        wheel_pedals(controls, forward.dot(Vec3::from_array(self.last_state.linear_vel)))
+    }
+
     /// A vehicle as a spawn makes it, nothing restored.
     fn fresh(
         owner: OwnerScope,
@@ -1413,9 +1466,11 @@ impl Phase2dBridge {
     /// Snapshot all live vehicles with their seats and current occupants.
     pub fn vehicles_snapshot(&self) -> Vec<VehicleSeatSnapshot> {
         let st = self.lock();
-        st.vehicles
-            .values()
-            .filter(|v| !st.hidden(v))
+        // The seat and lamp protocols count same-model cars in host order.
+        // Guest proxies can have entirely different local handle numbers.
+        let mut live: Vec<_> = st.vehicles.values().filter(|v| !st.hidden(v)).collect();
+        live.sort_by_key(|v| v.coop_net.unwrap_or_else(|| v.token.get()));
+        live.into_iter()
             .map(|v| VehicleSeatSnapshot {
                 token: v.token,
                 mod_id: v.owner.mod_id.to_string(),
@@ -1784,9 +1839,7 @@ impl Phase2dBridge {
                 let driver_actor = v.seats.get(driver_seat_idx).copied().flatten();
                 let has_driver = driver_actor.is_some();
                 let driver_is_player = driver_actor == Some(PLAYER_REF);
-                let active_controls = v.remote_controls.unwrap_or(v.controls);
-                let braking = has_driver && active_controls.brake > 0.05;
-                let reversing = has_driver && (v.last_gear < 0 || active_controls.throttle < -0.05);
+                let (braking, reversing) = rear_signals(has_driver, v.driving_controls(), v.last_gear);
                 VehicleRenderItem {
                     token: v.token,
                     net: v.coop_net.unwrap_or_else(|| v.token.get()),
@@ -2705,7 +2758,7 @@ pub(crate) fn pre_physics_vehicles(
             }
         }
         if v.ai_drive.is_none() {
-            let src = v.remote_controls.unwrap_or(v.controls);
+            let src = v.driving_controls();
             let controls = PhysVehicleControls {
                 throttle: src.throttle,
                 steer: src.steer,
