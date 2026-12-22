@@ -126,6 +126,9 @@ const PIPBOY: u32 = u32::MAX;
 const PIPBOY_STATIC: u32 = u32::MAX - 1;
 const TABLE: u32 = u32::MAX - 2;
 
+mod mod_sources;
+pub use mod_sources::ModSource;
+
 /// A station heard at the listener, flat, wherever the player is: the casino's music at
 /// NVForever's poker table (`crate::poker`, docs/design/poker.md §4). While it is set
 /// the world's receivers, actors and the Pip-Boy are not heard [design: the player is
@@ -377,6 +380,8 @@ struct Programme {
 enum Track {
     Line { info: FormId, part: usize },
     Loop(String),
+    /// A file a mod source was handed (another peer's programme).
+    Given(String),
 }
 
 /// Something sounding.
@@ -513,6 +518,8 @@ pub struct Radio {
     /// The Skip Radio Song key was pressed (`crate::tweaks`): the Pip-Boy's station ends
     /// the line it is saying now [design: docs/design/tweaks.md].
     pub skip: bool,
+    /// Game stations played from mod sources (`mod_sources`).
+    mod_sources: Vec<ModSource>,
 }
 
 impl Radio {
@@ -983,8 +990,19 @@ fn play(
             }
             heard.push((actor.0, base, heard_gain(&t, eye, second, s.pos), false, Some(s.pos)));
         }
-        if let (Some((_, base)), Some(share)) = (pip_station, pip_share) {
+        // Inside a mod's source, it is the radio heard: the Pip-Boy's waits.
+        let inside = radio.mod_sources.iter().any(|s| s.spec.listener_inside);
+        if let (Some((_, base)), Some(share), false) = (pip_station, pip_share, inside) {
             heard.push((PIPBOY, base, 1.0 - share, true, None));
+        }
+        for s in &radio.mod_sources {
+            let station = s.spec.station;
+            if s.spec.line.is_some() || !places.station_ref.contains_key(&station) {
+                continue;
+            }
+            // Out of range it is heard at no gain: the programme goes on for those near it.
+            let (gain, at) = s.heard(eye).unwrap_or((0.0, Some(s.spec.pos)));
+            heard.push((s.want_key(), station, gain, at.is_none(), at));
         }
     }
     // Heard at all: on, tuned to a station received here, sound on, not at the poker table.
@@ -1134,7 +1152,22 @@ fn play(
             None => {}
         }
     }
-    if let (Some((_, base)), Some(share), Some(s)) = (pip_station, pip_share.filter(|&x| x > 0.0 && settings.play && table.is_none()), static_sound.as_ref()) {
+    for s in radio.mod_sources.iter().filter(|_| settings.play && table.is_none()) {
+        let (Some(line), Some((dgain, at))) = (s.spec.line.as_ref(), s.heard(eye)) else { continue };
+        let path = if at.is_none() { line.flat_file.clone() } else { line.file.clone() };
+        wants.push(Want {
+            key: s.want_key(),
+            station: s.spec.station,
+            track: Track::Given(path.clone()),
+            path,
+            level: dgain,
+            into: f64::from(line.into),
+            response: None,
+            at,
+        });
+    }
+    let inside_source = radio.mod_sources.iter().any(|s| s.spec.listener_inside);
+    if let (Some((_, base)), Some(share), Some(s)) = (pip_station, pip_share.filter(|&x| x > 0.0 && settings.play && table.is_none() && !inside_source), static_sound.as_ref()) {
         if let Some(path) = sound_path(s) {
             wants.push(Want { key: PIPBOY_STATIC, station: base, track: Track::Loop(path.clone()), path, level: static_gain(s) * share, into: 0.0, response: None, at: None });
         }
@@ -1245,6 +1278,7 @@ fn play(
         match w.key {
             PIPBOY => radio.pipboy_parts += 1,
             PIPBOY_STATIC | TABLE => {}
+            k if mod_sources::is_key(k) => {}
             k if rt.game.radio.npc_radios.contains_key(&FormId(k)) => {}
             k => {
                 radio.heard.insert(k);
@@ -1291,7 +1325,8 @@ fn play(
         with_world(rt, &mut sim, |rt| rt.game.report_itr_radio_track(track));
     }
     radio.pipboy_line_at = pipboy_line_seen(radio.pipboy_line_at, tuned.map(|(s, _)| s), line_gain, muted, now);
-    radio.pipboy_playing = pipboy_holds_music(tuned.map(|(s, _)| s), held, radio_volume, radio.pipboy_line_at, now);
+    radio.pipboy_playing = pipboy_holds_music(tuned.map(|(s, _)| s), held, radio_volume, radio.pipboy_line_at, now)
+        || (!held && radio_volume > 0.0 && radio.mod_sources.iter().any(|s| s.spec.listener_inside && radio.playing.contains_key(&s.want_key())));
     for sink in &sinks {
         match (held, sink.is_paused()) {
             (true, false) => sink.pause(),
@@ -1538,6 +1573,11 @@ pub fn sync_codemod_radio_stations(
     let Some(bridge) = phase4b else {
         return;
     };
+    radio.mod_sources = bridge.radio_sources();
+    if let Some(places) = places.as_deref() {
+        let (lines, stations) = radio.report_sources(places);
+        bridge.set_radio_report(lines, stations);
+    }
     let allow_unavailable = tweaks
         .as_deref()
         .is_some_and(|t| t.game.select_unavailable_radios);

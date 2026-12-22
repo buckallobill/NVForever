@@ -184,6 +184,7 @@ fn normalize_commands(actions: &[Phase2dAction]) -> Vec<String> {
                 Phase2dCommand::ForceMeshExit { actor, generation, .. } => format!("mesh-exit:{actor}:{generation}"),
                 Phase2dCommand::SetPassengerPose { seat, .. } => format!("passenger:{seat}"),
                 Phase2dCommand::SetPivot { node, .. } => format!("pivot:{node}"),
+                Phase2dCommand::SetPose { pos, .. } => format!("pose:{:.0},{:.0},{:.0}", pos[0], pos[1], pos[2]),
                 Phase2dCommand::AddRideView(_) => "ride-view".into(),
                 Phase2dCommand::SetCrashTolerance { token, .. } => format!("crash:{}", token.get()),
                 Phase2dCommand::SetRideFeel { token, .. } => format!("feel:{}", token.get()),

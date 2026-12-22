@@ -147,6 +147,10 @@ struct PendingEventV04 {
 #[derive(Default)]
 struct Phase4bState {
     stations: BTreeMap<HandleToken, ActiveRadioStation>,
+    /// Game stations played from mod sources, by `(mod_id, key)`.
+    sources: BTreeMap<(String, String), crate::radio::ModSource>,
+    source_lines: BTreeMap<(String, String), fnv_codemod::phase4b::SourceLine>,
+    game_stations: Vec<(u32, String, bool)>,
     music_stems: BTreeMap<HandleToken, ActiveMusicStems>,
     vats_parts: BTreeMap<HandleToken, ActiveVatsPart>,
     cutscenes: BTreeMap<HandleToken, ActiveCutscene>,
@@ -986,6 +990,22 @@ impl Phase4bBridge {
         std::mem::take(&mut self.state.lock().unwrap().pending_navmesh_invalidations)
     }
 
+    /// The sources mods have on now.
+    pub(crate) fn radio_sources(&self) -> Vec<crate::radio::ModSource> {
+        self.state.lock().unwrap().sources.values().cloned().collect()
+    }
+
+    /// What the radios are playing, for the mods to ask.
+    pub(crate) fn set_radio_report(
+        &self,
+        lines: BTreeMap<(String, String), fnv_codemod::phase4b::SourceLine>,
+        stations: Vec<(u32, String, bool)>,
+    ) {
+        let mut s = self.state.lock().unwrap();
+        s.source_lines = lines;
+        s.game_stations = stations;
+    }
+
     pub fn drain_retired_owners(&self) -> Vec<(String, u64)> {
         std::mem::take(&mut self.state.lock().unwrap().retired_owners)
     }
@@ -999,6 +1019,21 @@ impl Phase4bHost for Phase4bBridge {
     fn execute(&self, command: Phase4bCommand) -> Result<(), String> {
         let mut s = self.state.lock().unwrap();
         match command {
+            Phase4bCommand::SetRadioSource { owner, key, spec } => {
+                let id = (owner.mod_id.to_string(), key);
+                let Some(spec) = spec else {
+                    s.sources.remove(&id);
+                    s.source_lines.remove(&id);
+                    return Ok(());
+                };
+                let slot = match s.sources.get(&id) {
+                    Some(old) => old.slot,
+                    None => (0..fnv_codemod::phase4b::MAX_RADIO_SOURCES)
+                        .find(|&n| s.sources.values().all(|v| v.slot != n))
+                        .ok_or("too many radio sources")?,
+                };
+                s.sources.insert(id.clone(), crate::radio::ModSource { owner, key: id.1, slot, spec });
+            }
             Phase4bCommand::RegisterRadioStation { owner, token, spec } => {
                 let signal_strength = if spec.transmitter.is_none() && spec.initial_enabled {
                     1.0
@@ -1235,6 +1270,7 @@ impl Phase4bHost for Phase4bBridge {
                 let owner_id = owner.mod_id.as_ref();
                 let owner_gen = owner.generation.0;
                 s.stations.retain(|_, v| v.owner != owner);
+                s.sources.retain(|_, v| v.owner != owner);
                 s.music_stems.retain(|_, v| v.owner != owner);
                 s.vats_parts.retain(|_, v| v.owner != owner);
                 let active_cs = s.last_cutscene_frame.active_handle;
@@ -1280,6 +1316,15 @@ impl Phase4bHost for Phase4bBridge {
             }
         }
         Ok(())
+    }
+
+    fn game_stations(&self) -> Vec<(u32, String, bool)> {
+        self.state.lock().unwrap().game_stations.clone()
+    }
+
+    fn radio_source_line(&self, owner: &OwnerScope, key: &str) -> Option<fnv_codemod::phase4b::SourceLine> {
+        let id = (owner.mod_id.to_string(), key.to_owned());
+        self.state.lock().unwrap().source_lines.get(&id).cloned()
     }
 
     fn get_vats_part_hp(&self, owner: &OwnerScope, token: HandleToken) -> Option<f32> {

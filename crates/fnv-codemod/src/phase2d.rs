@@ -508,6 +508,14 @@ pub enum Phase2dCommand {
         seat: u8,
         local_pos: [f32; 3],
     },
+    /// Move a vehicle at rest; `rot` None keeps its heading, upright. `world` is the
+    /// exterior worldspace of `pos` when it is not the vehicle's own.
+    SetPose {
+        token: HandleToken,
+        pos: [f32; 3],
+        rot: Option<[f32; 4]>,
+        world: Option<u32>,
+    },
     SetPivot {
         token: HandleToken,
         node: String,

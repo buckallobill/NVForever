@@ -192,6 +192,8 @@ struct LiveVehicle {
     remote_age: f32,
     contact: Option<(u64, f32, f32)>,
     remote_pose_override: Option<([f32; 3], [f32; 4], f32)>,
+    /// A pose a mod set that the physics body has yet to take.
+    teleport: Option<([f32; 3], [f32; 4])>,
     ai_drive: Option<AiDriveSpec>,
     ai_drive_dirty: bool,
     pending_forces: Vec<([f32; 3], [f32; 3])>,
@@ -371,6 +373,7 @@ impl LiveVehicle {
             remote_age: 0.0,
             contact: None,
             remote_pose_override: None,
+            teleport: None,
             ai_drive: None,
             ai_drive_dirty: false,
             pending_forces: Vec::new(),
@@ -947,6 +950,29 @@ impl Phase2dState {
                 }
                 if self.pending_trunk_open.len() < MAX_PENDING_TRUNK_OPENS {
                     self.pending_trunk_open.push((owner, token));
+                }
+            }
+            Phase2dCommand::SetPose { token, pos, rot, world } => {
+                if self.coop_guest_mode {
+                    return;
+                }
+                let Some(v) = self.vehicles.get_mut(&token).filter(|v| v.owner == owner) else { return };
+                let rot = rot.map_or_else(|| upright(v.last_state.rot), unit_quat);
+                v.last_state.pos = pos;
+                v.last_state.rot = rot;
+                v.last_state.linear_vel = [0.0; 3];
+                v.last_state.angular_vel = [0.0; 3];
+                v.last_state.speed_kmh = 0.0;
+                v.pending_forces.clear();
+                v.pending_torques.clear();
+                v.teleport = Some((pos, rot));
+                if let Some(world) = world {
+                    if let Some(o) = v.object.as_mut() {
+                        o.space = Some(SavedObjectSpace::Exterior(world));
+                    }
+                    if self.doors.worlds.contains_key(&token) {
+                        self.doors.worlds.insert(token, world);
+                    }
                 }
             }
             Phase2dCommand::RepairVehicle { token } => {
@@ -2798,6 +2824,11 @@ pub(crate) fn pre_physics_vehicles(
             }
             continue;
         }
+        if let Some((pos, rot)) = v.teleport.take() {
+            if v.spawned_in_phys {
+                phys.world.teleport_vehicle(v.phys_id, pos, rot);
+            }
+        }
         let mut just_spawned = false;
         if !v.spawned_in_phys || v.tuning_dirty {
             // Always rebuild from the mod definition, including restores and host tier changes.
@@ -3238,8 +3269,8 @@ pub(crate) fn post_physics_vehicles(
                     v.last_state.pos = rpos;
                     v.last_state.rot = rrot;
                     v.last_state.speed_kmh = rspeed;
-                } else if guest {
-                    // A co-op proxy stays at the host's last pose.
+                } else if guest || v.teleport.is_some() {
+                    // A co-op proxy stays at the host's last pose, a moved vehicle at its new one.
                 } else if let Some(tel) = phys.world.vehicle_state(v.phys_id) {
                     if let Some(pivots) = v.pivots.as_mut() {
                         for (node, pivot) in pivots {
@@ -4945,4 +4976,27 @@ mod tests {
         assert!(guest.take_guest_trunk_requests().is_empty());
         assert!(guest.lock().pending_trunk_open.is_empty());
     }
+}/// The heading of `q` alone: the same way round, wheels down.
+fn upright(q: [f32; 4]) -> [f32; 4] {
+    let [x, y, z, w] = q;
+    let yaw = (2.0 * (w * z + x * y)).atan2(1.0 - 2.0 * (y * y + z * z));
+    let (sin, cos) = (yaw * 0.5).sin_cos();
+    [0.0, 0.0, sin, cos]
 }
+
+fn unit_quat(q: [f32; 4]) -> [f32; 4] {
+    let len = q.iter().map(|v| v * v).sum::<f32>().sqrt();
+    q.map(|v| v / len)
+}
+
+#[cfg(test)]
+#[test]
+fn a_moved_vehicle_keeps_its_heading_wheels_down() {
+    let q = upright(unit_quat([0.3, 0.0, 1.0, 1.0]));
+    assert!(q[0] == 0.0 && q[1] == 0.0);
+    assert!((q.iter().map(|v| v * v).sum::<f32>() - 1.0).abs() < 1.0e-5);
+    let flat = upright([0.0, 0.0, 0.5f32.sqrt(), 0.5f32.sqrt()]);
+    assert!((flat[2] - 0.5f32.sqrt()).abs() < 1.0e-5);
+}
+
+
