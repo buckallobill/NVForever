@@ -55,6 +55,9 @@ const PLAYABLE_PERK: u32 = 0xB01;
 /// player's teammate) and a line it says.
 const QD: u32 = 0x903;
 const COMPANION: u32 = 0x701;
+/// A quest whose stage gives karma and a rank of a playable perk with two ranks.
+const QK: u32 = 0x904;
+const RANK_PERK: u32 = 0xB04;
 const COMPANION_SCRIPT: u32 = 0x913;
 const LINE3: u32 = 0xE03;
 const COMPANION_PERK: u32 = 0xB02;
@@ -93,6 +96,8 @@ const NAMES: &[(&str, u32, &[u8; 4])] = &[
     ("TCompanionPerk", COMPANION_PERK, b"PERK"),
     ("Spotting", FOLLOW_PERK, b"PERK"),
     ("TQuestSpell", QSPELL, b"SPEL"),
+    ("TKarmaQuest", QK, b"QUST"),
+    ("TRankPerk", RANK_PERK, b"PERK"),
 ];
 
 struct Names;
@@ -183,6 +188,7 @@ end
         record(b"PERK", 0, PLAYABLE_PERK, &[sub(b"EDID", z("TPlayablePerk")), sub(b"DATA", vec![0, 1, 1, 1, 0])]),
         record(b"PERK", 0, COMPANION_PERK, &[sub(b"EDID", z("TCompanionPerk")), sub(b"DATA", vec![0, 1, 1, 0, 0])]),
         record(b"PERK", 0, FOLLOW_PERK, &[sub(b"EDID", z("Spotting")), sub(b"DATA", vec![0, 1, 1, 0, 0])]),
+        record(b"PERK", 0, RANK_PERK, &[sub(b"EDID", z("TRankPerk")), sub(b"DATA", vec![0, 1, 2, 1, 0])]),
     ]
     .concat();
     let spel = record(b"SPEL", 0, QSPELL, &[sub(b"EDID", z("TQuestSpell")), sub(b"SPIT", [4u32.to_le_bytes(), 0u32.to_le_bytes(), 0u32.to_le_bytes(), 0u32.to_le_bytes()].concat())]);
@@ -214,6 +220,7 @@ end
         quest(table, QD, "TCompanionQuest", None, &[(20, "player.AddPerk TCompanionPerk
 "), (30, "player.AddPerk Spotting
 ")]),
+        quest(table, QK, "TKarmaQuest", None, &[(10, "RewardKarma 10\nplayer.AddPerk TRankPerk\n")]),
         // A background quest running from the game's start (DATA flags 0x01), no name,
         // stages or objectives, whose script hands out TPack.
         record(b"QUST", 0, QC, &[sub(b"EDID", z("TPackQuest")), sub(b"SCRI", QC_SCRIPT.to_le_bytes().to_vec()), sub(b"DATA", [vec![1u8, 0, 0, 0], 5.0f32.to_le_bytes().to_vec()].concat())]),
@@ -564,3 +571,85 @@ fn a_hand_outs_note_and_cards_leave_with_the_story() {
     assert_eq!(s.player.caravan.cards, vec![own_card, card, card]);
 }
 // NEWAPI-END
+
+/// What QK's stage 10 gives, as the host's report of it in Party mode.
+fn live_award() -> fnv_game::coop_party::TraitChange {
+    let source = fnv_game::coop_joint::Source::Stage { quest: FormId(QK), stage: 10 };
+    fnv_game::coop_party::TraitChange { karma: 10.0, perks: vec![(FormId(RANK_PERK), 1)], source: Some(source), ..Default::default() }
+}
+
+fn karma(g: &mut Game) -> f64 {
+    g.change_karma(0.0, "a reading")
+}
+
+fn rank(g: &Game) -> u8 {
+    g.player.perks.get(&FormId(RANK_PERK)).copied().unwrap_or(0)
+}
+
+/// Karma and a perk that came live are left out of that stage's replay, also after a save
+/// between the two; the mark is used once.
+#[test]
+fn a_replay_leaves_out_what_came_live() {
+    let f = fixture();
+    let mut g = game(&f);
+    let before = karma(&mut g);
+    g.party_apply_traits(&live_award());
+    assert_eq!((karma(&mut g), rank(&g)), (before + 10.0, 1));
+    claim(&mut g, QK, 10);
+    let saved = serde_json::to_string(&g.player.claims).unwrap();
+    g.player.claims = serde_json::from_str(&saved).unwrap();
+    assert_eq!(g.player.claims.live.len(), 1, "the mark is saved");
+    g.replay_claims();
+    assert!(g.quests.get(&FormId(QK)).is_some_and(|q| q.stages_done.contains(&10)));
+    assert_eq!((karma(&mut g), rank(&g)), (before + 10.0, 1), "given once");
+    assert!(g.player.claims.live.is_empty() && g.player.claims.paid.is_empty());
+    // The stage running again in its own game pays.
+    g.quests.remove(&FormId(QK));
+    g.set_stage(FormId(QK), 10);
+    assert_eq!((karma(&mut g), rank(&g)), (before + 20.0, 2));
+}
+
+/// A perk taken back when the guest left is given by the replay, its karma is not.
+#[test]
+fn a_replay_gives_back_a_perk_the_leaving_took() {
+    let f = fixture();
+    let mut g = game(&f);
+    let before = karma(&mut g);
+    g.party_apply_traits(&live_award());
+    g.player.perks.remove(&FormId(RANK_PERK));
+    claim(&mut g, QK, 10);
+    g.replay_claims();
+    assert_eq!((karma(&mut g), rank(&g)), (before + 10.0, 1));
+    assert!(g.player.claims.paid.is_empty(), "it came live: nothing is left to drop");
+}
+
+/// An award that comes after its stage's replay paid is dropped, once; one with no source is not.
+#[test]
+fn an_award_after_the_replay_is_dropped() {
+    let f = fixture();
+    let mut g = game(&f);
+    let before = karma(&mut g);
+    claim(&mut g, QK, 10);
+    g.replay_claims();
+    assert_eq!((karma(&mut g), rank(&g)), (before + 10.0, 1), "a guest that got nothing live is paid by the replay");
+    g.party_apply_traits(&live_award());
+    assert_eq!((karma(&mut g), rank(&g)), (before + 10.0, 1));
+    assert!(g.player.claims.paid.is_empty(), "used once");
+    g.party_apply_traits(&fnv_game::coop_party::TraitChange { karma: 5.0, ..Default::default() });
+    assert_eq!(karma(&mut g), before + 15.0);
+}
+
+/// A guest that shares no quest progress replays nothing: it keeps what came live, and its next
+/// load at home drops the mark.
+#[test]
+fn a_guest_that_shares_no_progress_keeps_what_came_live() {
+    let f = fixture();
+    let mut g = game(&f);
+    let before = karma(&mut g);
+    g.party_apply_traits(&live_award());
+    assert!(g.replay_claims().is_empty());
+    assert_eq!((karma(&mut g), rank(&g)), (before + 10.0, 1));
+    assert!(g.player.claims.is_empty());
+    g.set_stage(FormId(QK), 10);
+    assert_eq!((karma(&mut g), rank(&g)), (before + 20.0, 2), "its own game's stage pays");
+}

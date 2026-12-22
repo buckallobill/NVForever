@@ -35,7 +35,7 @@ pub(crate) mod player_source;
 mod quest;
 pub(crate) mod refs;
 pub use refs::FADE_OUT_HOLD;
-mod reputation;
+pub(crate) mod reputation;
 pub mod senses;
 pub mod stubs;
 pub mod ui;

@@ -85,9 +85,18 @@ pub fn add_perk(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
         return rank_value(1);
     }
     let before = g.player.perks.get(&perk).copied().unwrap_or(0);
+    // A replayed stage's perk this character got live and still has (`crate::coop_joint`).
+    let replayed = g.coop_source.filter(|_| g.coop_replaying);
+    if replayed.is_some_and(|s| !g.player.claims.replay_perk(s, perk, before)) {
+        return rank_value(before);
+    }
     crate::perks::gain_rank(g, perk);
     let after = g.player.perks.get(&perk).copied().unwrap_or(0);
     if after != before {
+        if let Some(s) = replayed {
+            g.player.claims.perk_replayed(s, perk, after);
+        }
+        g.party_perk_changed(perk);
         if g.story_counts(ctx) {
             g.coop_story.record_perk(perk, before);
             tracing::info!("co-op story: {} gave the player perk {}", ctx.unit, g.data.name(perk));
@@ -121,6 +130,7 @@ pub fn remove_perk(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
         g.player.teammate_perks.remove(&perk);
     } else if let Some(before) = g.player.perks.remove(&perk) {
         g.player.perk_order.retain(|&p| p != perk);
+        g.party_perk_changed(perk);
         if g.story_counts(ctx) {
             g.coop_story.record_perk(perk, before);
             tracing::info!("co-op story: {} took perk {} from the player", ctx.unit, g.data.name(perk));
