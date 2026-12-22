@@ -84,6 +84,7 @@ mod vehicle_paint;
 mod vehicle_dents;
 mod vehicle_passengers;
 mod vehicle_replica;
+mod vehicle_tracks;
 mod codemod_visual;
 mod codemod_weather;
 mod codemod_world_builder;
@@ -1727,6 +1728,9 @@ fn register_codemod_asset_consumers(app: &mut App) {
                 .after(codemod_vehicles::drive_vehicles)
                 .after(codemod_vfx::drive_vfx)
                 .after(nvf_play::PlaySet::Sync),
+            vehicle_tracks::roll_tracks
+                .after(vehicle_paint::sync_vehicle_paint)
+                .after(codemod_vehicles::drive_vehicles),
             vehicle_dents::sync_vehicle_dents
                 .after(codemod_vehicles::drive_vehicles)
                 .after(nvf_play::PlaySet::Sync),

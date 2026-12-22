@@ -55,6 +55,7 @@ struct RenderedVehicle {
     bobble: Option<LiveBobblehead>,
     ref_id: u32,
     last_collider_pos: [f32; 3],
+    track_speeds: Option<[f32; 2]>,
 }
 
 fn vehicle_collider_box(center: [f32; 3]) -> (Vec<[f32; 3]>, Vec<[u32; 3]>) {
@@ -82,6 +83,17 @@ fn vehicle_collider_box(center: [f32; 3]) -> (Vec<[f32; 3]>, Vec<[u32; 3]>) {
 pub struct CodemodVehiclesRenderState {
     vehicles: BTreeMap<HandleToken, RenderedVehicle>,
     next_ref_seq: u32,
+}
+
+impl CodemodVehiclesRenderState {
+    /// `(root, model rotation, model scale, belt node, ground speed)` of every live track.
+    pub(crate) fn track_nodes(&self) -> impl Iterator<Item = (Entity, Quat, f32, Entity, f32)> + '_ {
+        self.vehicles.values().filter_map(|rv| Some((rv, rv.track_speeds?))).flat_map(|(rv, speeds)| {
+            crate::vehicle_tracks::TRACK_NODES.into_iter().zip(speeds).filter_map(move |(name, speed)| {
+                Some((rv.root, rv.model_rot, rv.model_scale, rv.parts.get(name)?.0, speed))
+            })
+        })
+    }
 }
 
 /// Detect `.glb` axis orientation and metre-vs-game-unit scale ONCE from wheel hub markers.
@@ -396,12 +408,14 @@ pub fn drive_vehicles(
                     bobble: None,
                     ref_id,
                     last_collider_pos: item.pos,
+                    track_speeds: None,
                 },
             );
         }
 
         if let Some(rv) = state.vehicles.get_mut(&item.token) {
             let tf = chassis_transform(item.pos, item.rot, rv.model_rot, rv.model_scale);
+            rv.track_speeds = item.track_speeds;
             if let Some(p4b) = p4b.as_deref() {
                 p4b.bind_vehicle_net(rv.ref_id, item.net);
                 p4b.update_bound_object_pose(rv.ref_id, item.pos);

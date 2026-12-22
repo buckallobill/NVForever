@@ -110,6 +110,8 @@ pub struct VehicleRenderItem {
     pub pos: [f32; 3],
     pub rot: [f32; 4],
     pub linear_vel: [f32; 3],
+    /// Ground speed of the left and right track in units a second; `None` for other drives.
+    pub track_speeds: Option<[f32; 2]>,
     pub part_transforms: BTreeMap<String, PartTransform>,
     pub props: Arc<BTreeMap<HandleToken, VehicleProp>>,
     pub driver_is_player: bool,
@@ -339,6 +341,25 @@ impl LiveVehicle {
         }
         let forward = Quat::from_array(self.last_state.rot) * Vec3::Y;
         wheel_pedals(controls, forward.dot(Vec3::from_array(self.last_state.linear_vel)))
+    }
+
+    /// Ground speed of the left and right track, from the hull's motion.
+    fn track_speeds(&self) -> Option<[f32; 2]> {
+        if self.spec.drive_kind != DriveKind::Tracked {
+            return None;
+        }
+        let state = &self.last_state;
+        let inv = Quat::from_array(state.rot).conjugate();
+        let velocity = inv * Vec3::from_array(state.linear_vel);
+        let omega = inv * Vec3::from_array(state.angular_vel);
+        let mut sum = [0.; 2];
+        let mut count = [0u32; 2];
+        for w in &self.spec.wheels {
+            let side = usize::from(w.mount[0] > 0.);
+            sum[side] += velocity.y + omega.z * (w.mount[0] - self.spec.com_offset[0]);
+            count[side] += 1;
+        }
+        Some([sum[0] / count[0].max(1) as f32, sum[1] / count[1].max(1) as f32])
     }
 
     /// A vehicle as a spawn makes it, nothing restored.
@@ -1928,6 +1949,7 @@ impl Phase2dBridge {
                     pos: v.last_state.pos,
                     rot: v.last_state.rot,
                     linear_vel: v.last_state.linear_vel,
+                    track_speeds: v.track_speeds(),
                     part_transforms: v.part_transforms.clone(),
                     props: Arc::clone(&v.props),
                     driver_is_player,
@@ -2180,21 +2202,9 @@ impl Phase2dHost for Phase2dBridge {
     }
 
     fn track_speeds(&self, owner: &OwnerScope, token: HandleToken) -> Result<[f32; 2], String> {
-        let st = self.lock();
-        let v = st.vehicles.get(&token).filter(|v| &v.owner == owner && v.spec.drive_kind == DriveKind::Tracked)
-            .ok_or("expected a tracked vehicle")?;
-        let state = &v.last_state;
-        let inv = Quat::from_array(state.rot).conjugate();
-        let velocity = inv * Vec3::from_array(state.linear_vel);
-        let omega = inv * Vec3::from_array(state.angular_vel);
-        let mut sum = [0.; 2];
-        let mut count = [0u32; 2];
-        for w in &v.spec.wheels {
-            let side = usize::from(w.mount[0] > 0.);
-            sum[side] += velocity.y + omega.z * (w.mount[0] - v.spec.com_offset[0]);
-            count[side] += 1;
-        }
-        Ok([sum[0] / count[0].max(1) as f32, sum[1] / count[1].max(1) as f32])
+        self.lock().vehicles.get(&token).filter(|v| &v.owner == owner)
+            .and_then(|v| v.track_speeds())
+            .ok_or_else(|| "expected a tracked vehicle".into())
     }
 
     fn is_guest(&self) -> bool { self.lock().coop_guest_mode }
