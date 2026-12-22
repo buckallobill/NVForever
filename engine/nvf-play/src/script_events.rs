@@ -77,9 +77,23 @@ pub struct Note {
     /// words, #6546): `message 0010A214` for a MESG, `setting sName` for the game
     /// setting whose text the line is; none for NVForever's own lines.
     pub source: Option<String>,
+    /// The line as the log has it, when that is not `text`: another player's character name
+    /// stays out of the log ([`PlayerName`]).
+    pub logged: Option<String>,
 }
 
 impl Note {
+    /// `text` on the screen, `logged` in the log.
+    pub fn logged_as(text: String, logged: String) -> Note {
+        let logged = (logged != text).then_some(logged);
+        Note { text, logged, ..Note::default() }
+    }
+
+    /// The line for the log.
+    pub fn log_text(&self) -> &str {
+        self.logged.as_deref().unwrap_or(&self.text)
+    }
+
     /// A MESG's line (`source`); none for a form-less one (MessageEx: FormId 0).
     pub fn message_source(message: u32) -> Option<String> {
         (message != 0).then(|| format!("message {message:08X}"))
@@ -106,6 +120,34 @@ impl From<String> for Note {
 impl From<&str> for Note {
     fn from(text: &str) -> Note {
         text.to_string().into()
+    }
+}
+
+/// Another player's name in a message: as the screen shows it (the name over its head) and as
+/// the log has it (the name on the lobby list) [design: a character's name is not logged with
+/// each message].
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct PlayerName {
+    pub shown: String,
+    pub logged: String,
+}
+
+impl PlayerName {
+    /// The message `line` makes of the name.
+    pub fn note(&self, line: impl Fn(&str) -> String) -> Note {
+        Note::logged_as(line(&self.shown), line(&self.logged))
+    }
+}
+
+impl From<String> for PlayerName {
+    fn from(name: String) -> PlayerName {
+        PlayerName { shown: name.clone(), logged: name }
+    }
+}
+
+impl From<&str> for PlayerName {
+    fn from(name: &str) -> PlayerName {
+        name.to_string().into()
     }
 }
 
@@ -444,11 +486,11 @@ pub fn effects_with_corner_clear(events: &[Event], skip: &BTreeSet<usize>, clear
                     out.push(ScriptEffect::MessageBox(BoxMessage { message: message.0, text, buttons: buttons.clone(), hidden: hidden.clone() }));
                 } else if !text.trim().is_empty() {
                     let (icon, seconds) = ctx.message_look(*message);
-                    push_notify(&mut out, i, Note { text, icon, seconds, already_queued: true, source: Note::message_source(message.0) });
+                    push_notify(&mut out, i, Note { text, icon, seconds, already_queued: true, source: Note::message_source(message.0), logged: None });
                 }
             }
             EventKind::NoteShown { text, icon, seconds } if !text.trim().is_empty() => {
-                push_notify(&mut out, i, Note { text: text.clone(), icon: icon.clone(), seconds: Some(*seconds), already_queued: true, source: None })
+                push_notify(&mut out, i, Note { text: text.clone(), icon: icon.clone(), seconds: Some(*seconds), already_queued: true, source: None, logged: None })
             }
             // The first objective of a quest to be shown adds the quest [documented: GECK
             // wiki SetObjectiveDisplayed]; an objective without text or a quest without a
@@ -1178,7 +1220,7 @@ mod tests {
             e,
             vec![
                 // A message's line has its record's icon and time; the others have neither.
-                ScriptEffect::Notify(Note { text: "Press Space to hop.".into(), icon: Some("icons\\pain.dds".into()), seconds: Some(10.0), already_queued: true, source: Some("message 000000AA".into()) }),
+                ScriptEffect::Notify(Note { text: "Press Space to hop.".into(), icon: Some("icons\\pain.dds".into()), seconds: Some(10.0), already_queued: true, source: Some("message 000000AA".into()), logged: None }),
                 ScriptEffect::MessageBox(BoxMessage { message: 0xBB, text: "The Dusty Expansion is ready.".into(), buttons: vec![], hidden: vec![] }),
                 ScriptEffect::MessageBox(BoxMessage { message: 0xCC, text: "Hardcore?".into(), buttons: vec!["No".into(), "Yes".into()], hidden: vec![] }),
                 // The quest was listed already: no "Quest added".
@@ -1284,7 +1326,7 @@ mod tests {
             vec![
                 ScriptEffect::Notify(Note { text: "Guns increased to 53".into(), ..Note::default() }),
                 ScriptEffect::Notify(Note { text: "Critical hit on Giant Soldier Ant".into(), seconds: Some(2.0), already_queued: true, ..Note::default() }),
-                ScriptEffect::Notify(Note { text: "With icon.".into(), icon: Some("icons\\pain.dds".into()), seconds: Some(10.0), already_queued: true, source: Some("message 000000AA".into()) }),
+                ScriptEffect::Notify(Note { text: "With icon.".into(), icon: Some("icons\\pain.dds".into()), seconds: Some(10.0), already_queued: true, source: Some("message 000000AA".into()), logged: None }),
             ]
         );
     }

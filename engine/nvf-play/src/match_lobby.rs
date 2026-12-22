@@ -328,7 +328,7 @@ pub(crate) fn hud_text_colour() -> Color {
 
 fn draw_invitation(mut commands: Commands, inv: Res<Invitation>, tables: Option<Res<Tables>>, roots: Query<Entity, With<InvitationRoot>>, mut last: Local<Option<(Option<String>, [u8; 3])>>) {
     let line = inv.shown.map(|(p, _, g, m, s)| {
-        let name = tables.as_deref().map_or_else(|| tr("A player").into(), |t| t.name(p));
+        let name = tables.as_deref().map_or_else(|| tr("A player").into(), |t| t.shown(p));
         match s {
             Seat::Asked => {
                 let (yes, no) = (crate::bindings::mode_key(crate::bindings::Control::Accept), crate::bindings::mode_key(crate::bindings::Control::Decline));
@@ -432,7 +432,7 @@ fn draw_waiting(
         crate::weapon_wheel::draw::text(r, &kit.large, tr("Waiting for all players..."), cx, y, 0, bright);
         crate::weapon_wheel::draw::text(r, &kit.small, &who, cx, y + kit.large.font.size + 2.0, 0, bright.with_alpha(0.75));
     });
-    info!("match lobby: waiting screen ({who})");
+    info!("match lobby: waiting screen ({})", game::word(g));
 }
 
 // ---- the table script's hold on the controls ------------------------------------------

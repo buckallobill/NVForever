@@ -45,6 +45,7 @@
 
 use crate::save::{LoadRequest, SaveConfig, SaveDone, SaveRequest};
 use crate::script::ScriptState;
+use crate::script_events::{Note, PlayerName};
 use bevy::prelude::*;
 use fnv_util::words::{tr, trf};
 use fnv_save::SaveKind;
@@ -178,7 +179,7 @@ pub struct CoopProgress {
     pub present: std::collections::BTreeSet<u8>,
     pub connected: std::collections::BTreeSet<u8>,
     /// The other players' names, by id (nvforever `coop`).
-    pub peer_names: std::collections::BTreeMap<u8, String>,
+    pub peer_names: std::collections::BTreeMap<u8, PlayerName>,
     /// The host: the players that dropped, and what they would have got ([`Returns`]).
     pub returns: Returns,
     /// A guest: the quests it was told the host went on without it in.
@@ -216,7 +217,7 @@ pub struct Returns {
 
 #[derive(Debug)]
 struct Away {
-    name: String,
+    name: PlayerName,
     /// It shared quest progress when it dropped.
     on: bool,
     since: std::time::Instant,
@@ -228,7 +229,7 @@ struct Away {
 #[derive(Debug, PartialEq)]
 pub struct Back {
     pub id: u8,
-    pub name: String,
+    pub name: PlayerName,
     pub items: Vec<Shared>,
 }
 
@@ -241,12 +242,12 @@ impl Returns {
     /// Who went away and who came back: `joint` is each player's character and choice by
     /// id, `connected` the ids heard from now. Returns the names of the newly away, and
     /// the players back with their catch-up.
-    pub fn track(&mut self, joint: &std::collections::BTreeMap<u8, (u64, bool)>, connected: &std::collections::BTreeSet<u8>, names: &std::collections::BTreeMap<u8, String>, now: std::time::Instant) -> (Vec<String>, Vec<Back>) {
+    pub fn track(&mut self, joint: &std::collections::BTreeMap<u8, (u64, bool)>, connected: &std::collections::BTreeSet<u8>, names: &std::collections::BTreeMap<u8, PlayerName>, now: std::time::Instant) -> (Vec<PlayerName>, Vec<Back>) {
         let here = |ch: u64| joint.iter().find(|(id, (c, _))| *c == ch && connected.contains(id)).map(|(id, (_, on))| (*id, *on));
         let mut gone = Vec::new();
         for (id, &(ch, on)) in joint {
             if here(ch).is_none() && !self.away.contains_key(&ch) {
-                let name = names.get(id).cloned().unwrap_or_else(|| trf("Player {n}", &[("n", &(id + 1))]));
+                let name = names.get(id).cloned().unwrap_or_else(|| trf("Player {n}", &[("n", &(id + 1))]).into());
                 gone.push(name.clone());
                 self.away.insert(ch, Away { name, on, since: now, backlog: Vec::new(), warned: Default::default() });
             }
@@ -274,7 +275,7 @@ impl Returns {
     /// Keeps `what`, just sent to the players here, for each player away; returns the
     /// host's warnings: one per quest and player while that player dropped less than
     /// [`Returns::WARN_FOR`] ago. `quest_name` names a quest the Pip-Boy lists.
-    pub fn record(&mut self, what: &Shared, quest_name: impl Fn(u32) -> Option<String>, now: std::time::Instant) -> Vec<String> {
+    pub fn record(&mut self, what: &Shared, quest_name: impl Fn(u32) -> Option<String>, now: std::time::Instant) -> Vec<Note> {
         let quest = match what {
             Shared::Stage { quest, .. } | Shared::QuestEnded { quest, .. } => Some(*quest),
             Shared::Reward { quest, .. } | Shared::Gift { quest, .. } => Some(*quest).filter(|q| *q != 0),
@@ -289,7 +290,7 @@ impl Returns {
             let since = now.saturating_duration_since(a.since);
             if since < Self::WARN_FOR && a.warned.insert(q) {
                 if let Some(n) = quest_name(q) {
-                    warn.push(trf("{name} dropped {secs} s ago: they get {quest} when they are back", &[("name", &a.name), ("secs", &since.as_secs().max(1)), ("quest", &n)]));
+                    warn.push(a.name.note(|name| trf("{name} dropped {secs} s ago: they get {quest} when they are back", &[("name", &name), ("secs", &since.as_secs().max(1)), ("quest", &n)])));
                 }
             }
         }
@@ -329,11 +330,12 @@ impl HandOuts {
     }
 
     /// The lines to show now: all of them once [`Self::HOLD`] has passed since the last.
-    pub fn due(&mut self, host: &str, now: std::time::Instant) -> Vec<String> {
+    pub fn due(&mut self, host: &PlayerName, now: std::time::Instant) -> Vec<Note> {
         match self.last {
             Some(t) if now.duration_since(t) >= Self::HOLD => {
                 self.last = None;
-                gift_lines(host, &std::mem::take(&mut self.pending))
+                let handed = std::mem::take(&mut self.pending);
+                gift_lines(&host.shown, &handed).into_iter().zip(gift_lines(&host.logged, &handed)).map(|(text, logged)| Note::logged_as(text, logged)).collect()
             }
             _ => Vec::new(),
         }
@@ -556,9 +558,14 @@ fn item_label(full_names: &std::collections::HashMap<FormId, String>, item: Form
 }
 
 fn say(corner: &mut Option<ResMut<crate::corner_messages::CornerMessages>>, n: String) {
-    info!("co-op: {n}");
+    say_note(corner, n.into());
+}
+
+/// [`say`] for a line that names a player.
+fn say_note(corner: &mut Option<ResMut<crate::corner_messages::CornerMessages>>, n: Note) {
+    info!("co-op: {}", n.log_text());
     if let Some(c) = corner.as_mut() {
-        c.push(n.into());
+        c.push(n);
     }
 }
 
@@ -573,8 +580,8 @@ fn take_inbox(
 ) {
     let p = &mut *p;
     let mut script = script;
-    // The host by its name in the lobby (nvforever `coop`).
-    let host_name = p.peer_names.get(&0).filter(|n| !n.is_empty()).cloned();
+    // The host by the name over its head (nvforever `coop`).
+    let host = p.peer_names.get(&0).filter(|n| !n.shown.is_empty()).cloned().unwrap_or_else(|| tr("The host").into());
     let now = std::time::Instant::now();
     if p.role != Role::Guest {
         p.unshared_told.clear();
@@ -607,8 +614,7 @@ fn take_inbox(
         p.held_since = None;
     }
     if caught_up > 0 {
-        let host = host_name.as_deref().unwrap_or(tr("The host"));
-        say(&mut corner, trf("Back with {host}: caught up on what you missed", &[("host", &host)]));
+        say_note(&mut corner, host.note(|host| trf("Back with {host}: caught up on what you missed", &[("host", &host)])));
         info!("co-op: {caught_up} catch-up messages from the host");
     }
     for (id, what) in inbox {
@@ -619,7 +625,6 @@ fn take_inbox(
                     continue;
                 };
                 let name = rt.game.data.name(FormId(quest));
-                let host = host_name.as_deref().unwrap_or("The host").to_string();
                 // A sat-out line (sync on) skips the reward; sync off still takes completion
                 // XP, caps and loose script XP (docs/design/coop-quest-sync.md §3).
                 if !rt.game.coop_takes_quest_reward((FormId(quest) != fnv_game::coop_rewards::SCRIPT_XP).then_some(FormId(quest))) {
@@ -642,14 +647,14 @@ fn take_inbox(
                 match taken {
                     Ok(None) => info!("co-op: the host's reward for {name} ({xp} XP, {caps} caps): already taken for this completion"),
                     // Script XP no completion claimed (`fnv_game::coop_rewards::SCRIPT_XP`).
-                    Ok(Some(gained)) if FormId(quest) == fnv_game::coop_rewards::SCRIPT_XP => say(&mut corner, trf("+{xp} XP, earned with {host}", &[("xp", &gained), ("host", &host)])),
-                    // The host by its character's name (its name in the lobby).
+                    Ok(Some(gained)) if FormId(quest) == fnv_game::coop_rewards::SCRIPT_XP => say_note(&mut corner, host.note(|host| trf("+{xp} XP, earned with {host}", &[("xp", &gained), ("host", &host)]))),
+                    // The host by the name over its head.
                     // The quest's COMPLETED line came with its own message ([`Shared::QuestEnded`]).
                     // By the quest's shown name (its FULL), never its editor ID ("VMS19" on
                     // screen [design: a found bug]); a quest with none: "a quest".
                     Ok(Some(gained)) => {
                         let shown = rt.game.data.quests.get(&FormId(quest)).and_then(|d| d.name.clone()).filter(|n| !n.trim().is_empty());
-                        say(&mut corner, reward_line(&host, shown.as_deref(), gained, caps))
+                        say_note(&mut corner, host.note(|host| reward_line(host, shown.as_deref(), gained, caps)))
                     }
                     Err(e) => warn!("co-op: the reward for {name} could not be given: {e}"),
                 }
@@ -681,7 +686,7 @@ fn take_inbox(
                     Ok(0) if done_here => info!("co-op: the host's hand-out {name} ({count}): this player did {} in its own game", rt.game.data.name(FormId(quest))),
                     Ok(0) => info!("co-op: the host's hand-out {name} ({count}): this player has its own"),
                     Ok(_) if card && !first_card => {}
-                    Ok(_) if card => say(&mut corner, trf("{host} handed out Caravan cards", &[("host", &host_name.as_deref().unwrap_or(tr("The host")))])),
+                    Ok(_) if card => say_note(&mut corner, host.note(|host| trf("{host} handed out Caravan cards", &[("host", &host)]))),
                     Ok(n) => {
                         debug!("co-op: the host's hand-out {name}: {n} taken (batch {batch})");
                         p.hand_outs.add(now, item, name, n);
@@ -803,8 +808,7 @@ fn take_inbox(
                         // once per quest; rewards still come, the quest is not shared.
                         if let (fnv_game::coop_joint::TurnedDown::Missed(_), Some(n)) = (why, name) {
                             if p.unshared_told.insert(quest) {
-                                let host = host_name.as_deref().unwrap_or(tr("The host"));
-                                say(&mut corner, trf("{host} went on without you: {quest} is no longer shared. You still get XP and caps", &[("host", &host), ("quest", &n)]));
+                                say_note(&mut corner, host.note(|host| trf("{host} went on without you: {quest} is no longer shared. You still get XP and caps", &[("host", &host), ("quest", &n)])));
                             }
                         }
                     }
@@ -848,9 +852,8 @@ fn take_inbox(
             other => debug!("co-op: dropped {other:?} from player {}", id + 1),
         }
     }
-    let host = host_name.as_deref().unwrap_or(tr("The host"));
-    for line in p.hand_outs.due(host, now) {
-        say(&mut corner, line);
+    for line in p.hand_outs.due(&host, now) {
+        say_note(&mut corner, line);
     }
 }
 
@@ -1103,12 +1106,12 @@ fn rewards(mut p: ResMut<CoopProgress>, script: Option<ResMut<ScriptState>>, mut
         let p = &mut *p;
         let (gone, back) = p.returns.track(&p.joint_peers, &p.connected, &p.peer_names, now);
         for n in gone {
-            say(&mut corner, trf("{name} dropped: what they miss reaches them when they are back", &[("name", &n)]));
+            say_note(&mut corner, n.note(|name| trf("{name} dropped: what they miss reaches them when they are back", &[("name", &name)])));
         }
         for b in back {
-            info!("co-op: {} is back: {} catch-up messages", b.name, b.items.len());
+            info!("co-op: {} is back: {} catch-up messages", b.name.logged, b.items.len());
             if !b.items.is_empty() {
-                say(&mut corner, trf("{name} is back: caught up on what they missed", &[("name", &b.name)]));
+                say_note(&mut corner, b.name.note(|name| trf("{name} is back: caught up on what they missed", &[("name", &name)])));
             }
             p.outbox.extend(b.items);
         }
@@ -1173,7 +1176,7 @@ fn rewards(mut p: ResMut<CoopProgress>, script: Option<ResMut<ScriptState>>, mut
         let name = |q: u32| rt.game.data.quests.get(&FormId(q)).and_then(|d| d.name.clone()).filter(|n| !n.trim().is_empty());
         for w in &sent {
             for line in p.returns.record(w, name, now) {
-                say(&mut corner, line);
+                say_note(&mut corner, line);
             }
         }
     }
@@ -1427,13 +1430,16 @@ mod tests {
             h.add(t0, 0x4241, "9mm Round".into(), 1);
         }
         // The next frame: still waiting for more.
-        assert!(h.due("Host", ms(5)).is_empty());
+        let host = PlayerName { shown: "Six".into(), logged: "Courier".into() };
+        assert!(h.due(&host, ms(5)).is_empty());
         for _ in 0..15 {
             h.add(ms(5), 0x4241, "9mm Round".into(), 1);
         }
-        assert!(h.due("Host", ms(400)).is_empty(), "under HOLD since the last piece");
-        assert_eq!(h.due("Host", ms(505)), ["Host handed out 9mm Pistol", "Host handed out 9mm Round (22)"]);
-        assert!(h.due("Host", ms(2000)).is_empty(), "told once");
+        assert!(h.due(&host, ms(400)).is_empty(), "under HOLD since the last piece");
+        let told = h.due(&host, ms(505));
+        assert_eq!(told.iter().map(|n| n.text.as_str()).collect::<Vec<_>>(), ["Six handed out 9mm Pistol", "Six handed out 9mm Round (22)"]);
+        assert_eq!(told.iter().map(Note::log_text).collect::<Vec<_>>(), ["Courier handed out 9mm Pistol", "Courier handed out 9mm Round (22)"]);
+        assert!(h.due(&host, ms(2000)).is_empty(), "told once");
     }
 
     #[test]
@@ -1637,25 +1643,28 @@ mod tests {
         let t0 = std::time::Instant::now();
         let mut r = Returns::default();
         let joint: BTreeMap<u8, (u64, bool)> = [(1, (0xAAAA, true)), (2, (0xBBBB, true))].into();
-        let names: BTreeMap<u8, String> = [(1, "Rowan".to_string()), (2, "Guest".to_string())].into();
+        let rowan = PlayerName { shown: "Rowan".into(), logged: "Courier".into() };
+        let names: BTreeMap<u8, PlayerName> = [(1, rowan.clone()), (2, "Guest".into())].into();
         let both: BTreeSet<u8> = [1, 2].into();
         assert_eq!(r.track(&joint, &both, &names, t0), (vec![], vec![]));
         // Player 1 drops.
         let only2: BTreeSet<u8> = [2].into();
         let (gone, back) = r.track(&joint, &only2, &names, t0);
-        assert_eq!((gone, back), (vec!["Rowan".to_string()], vec![]));
+        assert_eq!((gone, back), (vec![rowan.clone()], vec![]));
         assert!(r.away_sharing(), "its stages are still offered while it is away");
-        assert_eq!(r.track(&joint, &only2, &names, t0).0, Vec::<String>::new(), "told once");
+        assert_eq!(r.track(&joint, &only2, &names, t0).0, Vec::<PlayerName>::new(), "told once");
         let stage = |s: i32, prior: Vec<i32>| Shared::Stage { quest: 0x21A, stage: s, line: 0, line_end: false, prior, to: 0b100 };
         let name = |q: u32| (q == 0x21A).then(|| "Bye Bye Love".to_string());
         let w = r.record(&stage(40, vec![5, 10, 20, 30]), name, t0 + Duration::from_secs(10));
-        assert_eq!(w, vec!["Rowan dropped 10 s ago: they get Bye Bye Love when they are back".to_string()]);
+        assert_eq!(w.len(), 1);
+        assert_eq!(w[0].text, "Rowan dropped 10 s ago: they get Bye Bye Love when they are back");
+        assert_eq!(w[0].log_text(), "Courier dropped 10 s ago: they get Bye Bye Love when they are back");
         assert!(r.record(&stage(50, vec![5, 10, 20, 30, 40]), name, t0 + Duration::from_secs(12)).is_empty(), "once per quest");
         assert!(r.record(&Shared::Reward { quest: 0x19, xp: 100, caps: 0 }, name, t0 + Duration::from_secs(70)).is_empty(), "past the minute: no warning");
         assert!(r.record(&Shared::Save { stamp: 1, kind: SaveKind::Auto }, name, t0).is_empty());
         // Back with a new id (a new join, same character): all three, in order, for it alone.
         let joint2: BTreeMap<u8, (u64, bool)> = [(3, (0xAAAA, true)), (2, (0xBBBB, true))].into();
-        let names2: BTreeMap<u8, String> = [(3, "Rowan".to_string()), (2, "Guest".to_string())].into();
+        let names2: BTreeMap<u8, PlayerName> = [(3, rowan), (2, "Guest".into())].into();
         let now: BTreeSet<u8> = [2, 3].into();
         let (gone, back) = r.track(&joint2, &now, &names2, t0 + Duration::from_secs(80));
         assert!(gone.is_empty());

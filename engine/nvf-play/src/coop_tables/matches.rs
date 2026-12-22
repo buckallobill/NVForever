@@ -516,14 +516,14 @@ pub fn summary(tables: &Tables, name: &str, game: u8, blob: &[u8]) -> Vec<String
             let stake = if v.stake > 0 { trf(" for {n} caps", &[("n", &v.stake)]) } else { String::new() };
             let mut line = trf("{name}'s darts{stake}:", &[("name", &name), ("stake", &stake)]);
             for (i, (who, score, darts)) in v.sides.iter().enumerate() {
-                let who = if *who == DARTS_AI { tr("Opponent").to_string() } else { tables.name(*who) };
+                let who = if *who == DARTS_AI { tr("Opponent").to_string() } else { tables.shown(*who) };
                 let up = if i as u8 == v.up && v.winner.is_none() { "*" } else { "" };
                 let thrown: Vec<String> = darts.iter().map(|h| h.label()).collect();
                 line.push_str(&format!(" {up}{who} {score}{}", if thrown.is_empty() { String::new() } else { format!(" [{}]", thrown.join(" ")) }));
             }
             out.push(line);
             if let Some(w) = v.winner {
-                let who = v.sides.get(w as usize).map(|s| if s.0 == DARTS_AI { tr("The opponent").to_string() } else { tables.name(s.0) }).unwrap_or_default();
+                let who = v.sides.get(w as usize).map(|s| if s.0 == DARTS_AI { tr("The opponent").to_string() } else { tables.shown(s.0) }).unwrap_or_default();
                 out.push(trf("  {who} checked out", &[("who", &who)]));
             } else if v.open_seat {
                 out.push(tr("  Open darts at the same board to throw against them").to_string());
@@ -544,7 +544,7 @@ pub fn summary(tables: &Tables, name: &str, game: u8, blob: &[u8]) -> Vec<String
                 _ => trf("round {r}/3, {h}/{q} stabs, {m} mistakes", &[("r", &v.round), ("h", &v.hits), ("q", &v.required), ("m", &v.mistakes)]),
             };
             if let Some((d, foe)) = v.duel.and_then(|d| d.foe.map(|f| (d, f))) {
-                let foe = if tables.me == Some(foe) { tr("you").to_string() } else { tables.name(foe) };
+                let foe = if tables.me == Some(foe) { tr("you").to_string() } else { tables.shown(foe) };
                 out.push(trf("{name} races {foe} at five finger fillet for {n} caps: {state}, {s} s", &[("name", &name), ("foe", &foe), ("n", &d.bet), ("state", &state), ("s", &format!("{:.1}", d.seconds))]));
                 return out;
             }
@@ -751,7 +751,7 @@ fn watch_panel(
     if tables.on {
         for p in tables.near.clone() {
             if let Some((_, g, b)) = tables.view(p).filter(|(t, g, _)| open.0 != Some((*g, *t))) {
-                lines.extend(summary(&tables, &tables.name(p), g, b));
+                lines.extend(summary(&tables, &tables.shown(p), g, b));
             }
         }
     }

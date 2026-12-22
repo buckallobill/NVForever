@@ -34,6 +34,7 @@ use crate::limbs::ActorRig;
 use crate::locomotion::{Dying, Locomotion};
 use crate::ragdoll::{Corpse, Ragdolls};
 use bevy::prelude::*;
+use nvf_play::script_events::{Note, PlayerName};
 use nvf_play::RefVisual;
 use std::sync::Arc;
 
@@ -52,7 +53,7 @@ pub(super) const AGAIN_AFTER: f32 = 1.2;
 pub(crate) struct Pending {
     /// The downed player (its peer id) and its name as shown.
     pub target: u8,
-    pub name: String,
+    pub name: PlayerName,
     /// What the revive uses once it takes (`nvf_play::coop_mates::ReviveKit`).
     pub item: FormId,
     pub item_name: String,
@@ -72,16 +73,17 @@ impl Reviving {
     /// Activate on downed player `target`'s body with `kit` (the item and its name): Ok
     /// when a revive goes now (the caller sends it), Err with what to say when it cannot
     /// (no item), Err(None) while one already waits or the last went just now.
-    pub(crate) fn ask(&mut self, world: &fnv_sim::World, target: u8, name: &str, kit: Option<(FormId, String)>, now: f32) -> Result<(), Option<String>> {
+    pub(crate) fn ask(&mut self, world: &fnv_sim::World, target: u8, name: impl Into<PlayerName>, kit: Option<(FormId, String)>, now: f32) -> Result<(), Option<Note>> {
         if self.pending.is_some() || self.sent_at.is_some_and(|t| now - t < AGAIN_AFTER) {
             return Err(None);
         }
-        let need = || Some(trf("You need a Stimpak to revive {name}", &[("name", &name)]));
+        let name = name.into();
+        let need = || Some(name.note(|name| trf("You need a Stimpak to revive {name}", &[("name", &name)])));
         let Some((item, item_name)) = kit else { return Err(need()) };
         if carried(world, item) < 1 {
             return Err(need());
         }
-        self.pending = Some(Pending { target, name: name.to_string(), item, item_name, since: now });
+        self.pending = Some(Pending { target, name, item, item_name, since: now });
         self.sent_at = Some(now);
         Ok(())
     }
@@ -95,7 +97,7 @@ impl Reviving {
     /// Player `target`'s game answered this player's revive: the item used when it took,
     /// and what to say. None for an answer to no revive waiting here (a late copy, or one
     /// past [`ANSWER_WAIT`]).
-    pub(crate) fn answered(&mut self, world: &mut fnv_sim::World, target: u8, answer: u8) -> Option<String> {
+    pub(crate) fn answered(&mut self, world: &mut fnv_sim::World, target: u8, answer: u8) -> Option<Note> {
         let p = self.pending.take_if(|p| p.target == target)?;
         if answer != revive_answer::UP {
             let why = match answer {
@@ -103,22 +105,22 @@ impl Reviving {
                 revive_answer::REACH => tr("you are too far from them in their game"),
                 _ => tr("their game could not check it"),
             };
-            return Some(trf("{name} was not revived: {why} (nothing used)", &[("name", &p.name), ("why", &why)]));
+            return Some(p.name.note(|name| trf("{name} was not revived: {why} (nothing used)", &[("name", &name), ("why", &why)])));
         }
         // Used now that it took. One dropped or used while waiting is not there to take:
         // the revive stands all the same (the other game has already got up).
         if world.remove_item(FormId::PLAYER_REF, p.item, 1).is_ok_and(|n| n == 1) {
             let left = carried(world, p.item);
-            Some(trf("You revived {name} ({item} used, {left} left)", &[("name", &p.name), ("item", &p.item_name), ("left", &left)]))
+            Some(p.name.note(|name| trf("You revived {name} ({item} used, {left} left)", &[("name", &name), ("item", &p.item_name), ("left", &left)])))
         } else {
-            Some(trf("You revived {name}", &[("name", &p.name)]))
+            Some(p.name.note(|name| trf("You revived {name}", &[("name", &name)])))
         }
     }
 
     /// A revive unanswered for [`ANSWER_WAIT`] is given up, nothing used: what to say.
-    pub(crate) fn expire(&mut self, now: f32) -> Option<String> {
+    pub(crate) fn expire(&mut self, now: f32) -> Option<Note> {
         let p = self.pending.take_if(|p| now - p.since >= ANSWER_WAIT)?;
-        Some(trf("{name}'s game did not answer the revive (nothing used)", &[("name", &p.name)]))
+        Some(p.name.note(|name| trf("{name}'s game did not answer the revive (nothing used)", &[("name", &name)])))
     }
 }
 
@@ -324,7 +326,7 @@ mod tests {
             for t in [10.2, 10.5, 11.0, 12.0] {
                 assert_eq!(r.ask(&w, WICK, "Wick", kit(), t), Err(None), "pressed again at {t} s while it waits");
             }
-            let said = r.answered(&mut w, WICK, revive_answer::REACH).expect("the refusal is said");
+            let said = r.answered(&mut w, WICK, revive_answer::REACH).expect("the refusal is said").text;
             assert!(said.contains("Wick") && said.contains("too far") && said.contains("nothing used"), "{said}");
             assert!(!said.contains("You revived"), "{said}");
             assert_eq!(carried(&w, STIMPAK), 2, "a refusal uses nothing");
@@ -333,9 +335,9 @@ mod tests {
             assert_eq!(r.answered(&mut w, WICK, revive_answer::REACH), None);
             // Not down there, or no state to check by: said so, nothing used.
             assert_eq!(r.ask(&w, WICK, "Wick", kit(), 13.0), Ok(()));
-            assert!(r.answered(&mut w, WICK, revive_answer::NOT_DOWN).unwrap().contains("not down"));
+            assert!(r.answered(&mut w, WICK, revive_answer::NOT_DOWN).unwrap().text.contains("not down"));
             assert_eq!(r.ask(&w, WICK, "Wick", kit(), 15.0), Ok(()));
-            assert!(r.answered(&mut w, WICK, revive_answer::NO_STATE).unwrap().contains("could not check"));
+            assert!(r.answered(&mut w, WICK, revive_answer::NO_STATE).unwrap().text.contains("could not check"));
             assert_eq!(carried(&w, STIMPAK), 2);
         }
 
@@ -352,7 +354,7 @@ mod tests {
             assert_eq!(r.answered(&mut w, 3, revive_answer::UP), None);
             assert_eq!(carried(&w, STIMPAK), 2);
             let said = r.answered(&mut w, WICK, revive_answer::UP).expect("said once it took");
-            assert_eq!(said, "You revived Wick (Stimpak used, 1 left)");
+            assert_eq!(said.text, "You revived Wick (Stimpak used, 1 left)");
             assert_eq!(carried(&w, STIMPAK), 1, "one item for one revive");
             assert_eq!(r.answered(&mut w, WICK, revive_answer::UP), None, "a late copy uses nothing more");
             assert_eq!(carried(&w, STIMPAK), 1);
@@ -366,7 +368,7 @@ mod tests {
             let mut r = Reviving::default();
             assert_eq!(r.ask(&w, WICK, "Wick", kit(), 10.0), Ok(()));
             assert_eq!(r.expire(10.0 + ANSWER_WAIT - 0.1), None);
-            let said = r.expire(10.0 + ANSWER_WAIT).expect("given up");
+            let said = r.expire(10.0 + ANSWER_WAIT).expect("given up").text;
             assert!(said.contains("did not answer") && said.contains("nothing used"), "{said}");
             assert_eq!(carried(&w, STIMPAK), 1);
             assert_eq!(r.answered(&mut w, WICK, revive_answer::UP), None, "an answer after it was given up");
@@ -381,7 +383,7 @@ mod tests {
         fn no_item_no_revive() {
             let w = world(0);
             let mut r = Reviving::default();
-            let need = r.ask(&w, WICK, "Wick", kit(), 1.0).unwrap_err().expect("said");
+            let need = r.ask(&w, WICK, "Wick", kit(), 1.0).unwrap_err().expect("said").text;
             assert!(need.contains("need a Stimpak"), "{need}");
             assert!(r.ask(&w, WICK, "Wick", None, 2.0).unwrap_err().is_some());
             assert_eq!(r.waiting_on(), None);

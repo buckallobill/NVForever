@@ -510,6 +510,7 @@ pub(super) fn pump(mut coop: ResMut<Coop>, mut tables: ResMut<Tables>, mut heard
     let me = link.id();
     let host = link.is_host();
     let names = coop.peers.iter().map(|(&id, p)| (id, label(id, &p.name))).chain(me.map(|id| (id, coop.name.clone()))).collect();
+    let world_names = coop.peers.iter().map(|(&id, p)| (id, p.called(id).shown)).collect();
     let on = me.is_some();
     let chat = on && link.supports_peer(0, nvf_coop::net::CHAT_FEATURE);
     let mut chat_peers: Vec<u8> = if host && chat {
@@ -521,8 +522,8 @@ pub(super) fn pump(mut coop: ResMut<Coop>, mut tables: ResMut<Tables>, mut heard
     };
     chat_peers.sort_unstable();
     chat_peers.dedup();
-    if tables.on != on || tables.me != me || tables.host != host || tables.names != names || tables.chat != chat || tables.chat_peers != chat_peers {
-        (tables.on, tables.me, tables.host, tables.names, tables.chat, tables.chat_peers) = (on, me, host, names, chat, chat_peers);
+    if tables.on != on || tables.me != me || tables.host != host || tables.names != names || tables.world_names != world_names || tables.chat != chat || tables.chat_peers != chat_peers {
+        (tables.on, tables.me, tables.host, tables.names, tables.world_names, tables.chat, tables.chat_peers) = (on, me, host, names, world_names, chat, chat_peers);
     }
     // The guests' actors in this world, for the host's party-mode reach checks.
     let actors: std::collections::HashMap<u8, u32> = if host { coop.peers.iter().filter_map(|(&id, p)| Some((id, p.actor?.0))).collect() } else { Default::default() };

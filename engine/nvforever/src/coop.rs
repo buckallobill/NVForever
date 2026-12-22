@@ -166,6 +166,7 @@ use nvf_play::loading::{Loading, TravelRequest};
 use nvf_play::lobby::{Browse, CoopSwitch, HostOptions, Hosting, Joining, LobbyRequest, LobbyState};
 use nvf_play::lockpick::{LockOpened, OpenedBy};
 use nvf_play::player::Player;
+use nvf_play::script_events::{Note, PlayerName};
 use nvf_play::sfx::{Ear, PlaySound, SecondListener, Sfx};
 use nvf_play::{Location, PlayState, RefVisual, Travel};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -439,7 +440,7 @@ pub(crate) struct Coop {
     /// This player's revive waiting for the downed player's game to answer ([`revive`]).
     reviving: revive::Reviving,
     /// Revived by this player (name), shown on the black until it lifts.
-    revived_by: Option<String>,
+    revived_by: Option<PlayerName>,
     /// References whose every body in the world is taken away on the next frame ([`draw`]:
     /// players who left), and when the bodies were last checked for strays.
     strays: Vec<u32>,
@@ -1054,14 +1055,14 @@ impl Coop {
     /// welcomes it back is taken beside the host again (`rejoin`), wherever the save put it;
     /// a new run that never comes ends the lobby as a host that left does (#5908) [design:
     /// our own words].
-    fn host_event(&mut self, e: &Event) -> Option<String> {
-        let host = self.peers.get(&0).map_or_else(|| label(0, ""), |p| label(0, &p.name));
+    fn host_event(&mut self, e: &Event) -> Option<Note> {
+        let host = self.called(0);
         match e {
             Event::HostRestarting => {
-                info!("co-op: {host} is loading a save: waiting for the host's new run");
+                info!("co-op: {} is loading a save: waiting for the host's new run", host.logged);
                 self.host_lost = true;
                 self.host_restarting = true;
-                Some(trf("{host} is loading a save: waiting for their game", &[("host", &host)]))
+                Some(host.note(|host| trf("{host} is loading a save: waiting for their game", &[("host", &host)])))
             }
             Event::HostLost => {
                 self.host_lost = true;
@@ -1076,7 +1077,7 @@ impl Coop {
                     // The host's place as its new run sends it, not the old run's.
                     self.host = None;
                     self.host_place = None;
-                    Some(trf("Reconnected to {host}: back in their game", &[("host", &host)]))
+                    Some(host.note(|host| trf("Reconnected to {host}: back in their game", &[("host", &host)])))
                 } else {
                     Some(tr("Reconnected to the host").into())
                 }
@@ -1086,13 +1087,18 @@ impl Coop {
                 self.ended = true;
                 if std::mem::take(&mut self.host_restarting) {
                     info!("co-op: the host's new run never came back after its load: the lobby ended");
-                    Some(trf("{host}'s lobby ended: their game did not come back from loading the save", &[("host", &host)]))
+                    Some(host.note(|host| trf("{host}'s lobby ended: their game did not come back from loading the save", &[("host", &host)])))
                 } else {
                     Some(tr("The host's game has ended").into())
                 }
             }
             _ => None,
         }
+    }
+
+    /// Player `id` in a message ([`Peer::called`]); by its place in the lobby when unknown.
+    fn called(&self, id: u8) -> PlayerName {
+        self.peers.get(&id).map_or_else(|| label(id, "").into(), |p| p.called(id))
     }
 
     fn start_hosting(&mut self, port: u16, again: Option<(String, String)>) {
@@ -1851,6 +1857,34 @@ fn label(id: u8, name: &str) -> String {
     }
 }
 
+/// What a corner message says of another player ([`Peer::note`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Said {
+    Joined,
+    Lost,
+    Back,
+    Left,
+    RevivedYou,
+    Down,
+    Up,
+    RespawnedBy,
+}
+
+impl Said {
+    fn of(self, name: &PlayerName) -> Note {
+        name.note(|name| match self {
+            Said::Joined => trf("{name} joined", &[("name", &name)]),
+            Said::Lost => trf("{name} lost connection, waiting for them", &[("name", &name)]),
+            Said::Back => trf("{name} reconnected", &[("name", &name)]),
+            Said::Left => trf("{name} left", &[("name", &name)]),
+            Said::RevivedYou => trf("{name} revived you", &[("name", &name)]),
+            Said::Down => trf("{name} is down: go to them and revive them", &[("name", &name)]),
+            Said::Up => trf("{name} is back up", &[("name", &name)]),
+            Said::RespawnedBy => trf("You respawned by {name}", &[("name", &name)]),
+        })
+    }
+}
+
 fn place_of(loc: &Location) -> Place {
     loc.interior.map_or(Place::Exterior(loc.world), Place::Interior)
 }
@@ -1918,6 +1952,20 @@ impl Peer {
     /// The name shown in the world, falling back to the join name until a look names it.
     fn world_name(&self) -> &str {
         self.character.as_deref().unwrap_or(&self.name)
+    }
+
+    /// The player in a message: by its world name on the screen, by its join name in the log.
+    fn called(&self, id: u8) -> PlayerName {
+        PlayerName { shown: label(id, self.world_name()), logged: label(id, &self.name) }
+    }
+
+    /// The corner message `said` about this player. Joining the lobby is told by the name the
+    /// lobby lists; the rest by the name over its head.
+    fn note(&self, id: u8, said: Said) -> Note {
+        match said {
+            Said::Joined => said.of(&label(id, &self.name).into()),
+            _ => said.of(&self.called(id)),
+        }
     }
 
     fn update_stand_in_name(&self, current: &mut String) {
@@ -2625,7 +2673,7 @@ fn take_events(
     }
     let mut rt = script.as_deref_mut().and_then(|s| s.rt.as_mut());
     let is_host = link.is_host();
-    let mut notes = Vec::new();
+    let mut notes: Vec<Note> = Vec::new();
     let mut refusal: Option<nvf_coop::join_error::JoinError> = None;
     for e in link.events() {
         if let Some(id) = guest_started_over(&e, is_host) {
@@ -2642,7 +2690,7 @@ fn take_events(
                     }
                 }
                 coop.joining = Joining::Found;
-                notes.push(trf("Joined the host's game as player {n}", &[("n", &(id + 1))]));
+                notes.push(trf("Joined the host's game as player {n}", &[("n", &(id + 1))]).into());
             }
             Event::Refused => {
                 notes.push(tr("The host's game is full").into());
@@ -2667,7 +2715,7 @@ fn take_events(
                     p.name = name;
                 }
                 if is_host {
-                    notes.push(trf("{name} joined", &[("name", &label(id, &p.name))]));
+                    notes.push(p.note(id, Said::Joined));
                 }
             }
             Event::State { id, state } => {
@@ -2696,14 +2744,14 @@ fn take_events(
                 p.lost = true;
                 // A guest hears of the host's loss as HostLost too: say it once.
                 if id != 0 || is_host {
-                    notes.push(trf("{name} lost connection, waiting for them", &[("name", &label(id, &p.name))]));
+                    notes.push(p.note(id, Said::Lost));
                 }
             }
             Event::Back(id) => {
                 let p = coop.peers.entry(id).or_default();
                 p.lost = false;
                 if id != 0 || is_host {
-                    notes.push(trf("{name} reconnected", &[("name", &label(id, &p.name))]));
+                    notes.push(p.note(id, Said::Back));
                 }
             }
             Event::Named { id, name } => {
@@ -2761,7 +2809,7 @@ fn take_events(
                         coop.unknock.extend(p.references(id));
                     }
                     if id != 0 {
-                        notes.push(trf("{name} left", &[("name", &label(id, &p.name))]));
+                        notes.push(p.note(id, Said::Left));
                     }
                 }
                 coop.state_logged.remove(&id);
@@ -2789,7 +2837,7 @@ fn take_events(
                     };
                     refusal = Some(nvf_coop::join_error::JoinError::rejected(kind, note.clone()));
                 }
-                notes.push(note);
+                notes.push(note.into());
             }
             Event::Npcs(list) => {
                 for n in list {
@@ -2927,9 +2975,9 @@ fn take_events(
                         k.revived = true;
                     }
                     coop.downed_at = None;
-                    let name = label(by, &coop.peers.get(&by).map_or(String::new(), |p| p.name.clone()));
-                    coop.revived_by = Some(name.clone());
-                    notes.push(trf("{name} revived you", &[("name", &name)]));
+                    let name = coop.called(by);
+                    notes.push(Said::RevivedYou.of(&name));
+                    coop.revived_by = Some(name);
                 }
             }
             // A downed player's answer to a revive: this player's own (spend the item, or
@@ -3057,9 +3105,9 @@ fn take_events(
     }
     note_bad(coop);
     for n in notes {
-        info!("co-op: {n}");
+        info!("co-op: {}", n.log_text());
         if let Some(c) = corner.as_mut() {
-            c.push(n.into());
+            c.push(n);
         }
     }
     if let Some(err) = refusal {
@@ -5239,10 +5287,10 @@ fn downed_body(
     (now, wait): (f32, f32),
 ) {
     let here = place_of(loc);
-    let mut say = |n: String| {
-        info!("co-op: {n}");
+    let mut say = |n: Note| {
+        info!("co-op: {}", n.log_text());
         if let Some(c) = corner.as_mut() {
-            c.push(n.into());
+            c.push(n);
         }
     };
     // This player's revive that the downed player's game never answered ([`revive`]).
@@ -5298,13 +5346,13 @@ fn downed_body(
         g.extra.entry(FormId(r)).or_default().dead = down;
         if down {
             hits.write(ActorHit { form_id: r, died: true, knocked_out: false, location: -1, crippled: false, part_crippled: false, torso_crippled: false, by: None, share: 1.0, guard_broken: false, weapon: None });
-            say(trf("{name} is down: go to them and revive them", &[("name", &label(id, &p.name))]));
+            say(p.note(id, Said::Down));
         } else {
             // Revived: its body gets up from where it lies ([`revive`]); a body this game
             // cannot raise is drawn anew standing there.
             p.rising = Some(revive::Rising::Start { since: now });
             p.body = None;
-            say(trf("{name} is back up", &[("name", &label(id, &p.name))]));
+            say(p.note(id, Said::Up));
         }
     }
     let pressed = input.just_pressed(nvf_play::bindings::Control::Activate);
@@ -5337,10 +5385,10 @@ fn downed_body(
             .iter()
             .filter_map(|(&id, p)| p.samples.back().map(|&(_, q)| (id, p, q)))
             .min_by(|a, b| (a.2.has(flag::DOWN) || a.1.lost, dist(&a.2), a.0).partial_cmp(&(b.2.has(flag::DOWN) || b.1.lost, dist(&b.2), b.0)).unwrap_or(std::cmp::Ordering::Equal))
-            .map(|(id, p, q)| (label(id, &p.name), q));
+            .map(|(id, p, q)| (p.called(id), q));
         if !coop.told_respawn {
             coop.told_respawn = true;
-            info!("co-op: you can respawn{}", target.as_ref().map_or(String::new(), |(n, _)| format!(" by {n}")));
+            info!("co-op: you can respawn{}", target.as_ref().map_or(String::new(), |(n, _)| format!(" by {}", n.logged)));
         }
         *shown = Some(nvf_play::coop_downed::Downed::Ready { by: target.as_ref().map(|(n, _)| n.clone()) });
         if respawn_taken(just_downed, pressed) {
@@ -5351,7 +5399,7 @@ fn downed_body(
                     Place::Exterior(w) => (Some(w), None),
                 };
                 travel.write(TravelRequest(Travel { world, interior, feet: q.feet, heading_deg: q.yaw.to_degrees(), pitch_deg: None }));
-                say(trf("You respawned by {name}", &[("name", &name)]));
+                say(Said::RespawnedBy.of(&name));
             } else {
                 say(tr("You respawned").into());
             }
@@ -5367,14 +5415,14 @@ fn downed_body(
     // A downed player aimed at where the body lies: the crosshair's "Revive" rollover
     // (`nvf_play::coop_mates`); Activate revives them with a Stimpak.
     let aimed = target.0.as_ref().filter(|t| matches!(t.action, nvf_play::activate::outcome::Action::Revive { .. })).map(|t| t.form_id);
-    let near = aimed.and_then(|r| coop.peers.iter().find(|(&id, p)| p.down && !p.lost && p.reference(id) == r)).map(|(&id, p)| (id, label(id, &p.name)));
+    let near = aimed.and_then(|r| coop.peers.iter().find(|(&id, p)| p.down && !p.lost && p.reference(id) == r)).map(|(&id, p)| (id, p.called(id)));
     let Some((id, name)) = near else {
         coop.revive_offer = None;
         return;
     };
     if coop.revive_offer != Some(id) {
         coop.revive_offer = Some(id);
-        info!("co-op: aiming at {name}'s body: Revive");
+        info!("co-op: aiming at {}'s body: Revive", name.logged);
     }
     if !pressed {
         return;
@@ -5382,7 +5430,7 @@ fn downed_body(
     // What the revive uses: the crosshair's rollover named it (`ReviveKit`: a Stimpak).
     // It is used, and "You revived" said, only once the downed player's game takes the
     // revive (`take_events`, `Event::ReviveAnswered`; #7747). One waiting: nothing more.
-    match coop.reviving.ask(&sim.world, id, &name, kit.0.clone(), now) {
+    match coop.reviving.ask(&sim.world, id, name.clone(), kit.0.clone(), now) {
         Ok(()) => {}
         Err(Some(n)) => {
             say(n);
@@ -5395,7 +5443,7 @@ fn downed_body(
     if let Some(link) = coop.link.as_ref() {
         link.send_revive(id, perks);
     }
-    info!("co-op: reviving {name}: waiting for their game to take it");
+    info!("co-op: reviving {}: waiting for their game to take it", name.logged);
 }
 
 /// Where a reference is in this game's world, as [`net::NpcState::space`] tells it: its
@@ -5813,16 +5861,16 @@ mod tests {
         let mut g = Coop::new("Guest".into());
         g.peers.entry(0).or_default().name = "Courier".into();
         g.host_place = Some((Place::Exterior(0x3C), 5.0));
-        let told = g.host_event(&Event::HostRestarting).expect("a note");
+        let told = g.host_event(&Event::HostRestarting).expect("a note").text;
         assert!(told.contains("Courier") && told.contains("loading a save"), "{told}");
         assert!(g.host_lost && g.host_restarting && !g.ended);
         assert_eq!(g.host_event(&Event::HostLost), None, "said once");
-        let back = g.host_event(&Event::HostBack).expect("a note");
+        let back = g.host_event(&Event::HostBack).expect("a note").text;
         assert!(back.contains("Reconnected to Courier"), "{back}");
         assert!(!g.host_lost && !g.host_restarting && g.trip_again);
         assert!(g.host_place.is_none() && g.host.is_none(), "the new run's place, not the old one's");
-        assert_eq!(g.host_event(&Event::HostLost).as_deref(), Some("Lost the host: reconnecting"));
-        assert_eq!(g.host_event(&Event::HostBack).as_deref(), Some("Reconnected to the host"));
+        assert_eq!(g.host_event(&Event::HostLost).map(|n| n.text).as_deref(), Some("Lost the host: reconnecting"));
+        assert_eq!(g.host_event(&Event::HostBack).map(|n| n.text).as_deref(), Some("Reconnected to the host"));
     }
 
     /// A host whose new run never comes back after its load: the guest is told the lobby
@@ -5831,11 +5879,11 @@ mod tests {
     fn a_guest_whose_host_never_comes_back_from_its_load_is_told_the_lobby_ended() {
         let mut g = Coop::new("Guest".into());
         g.host_event(&Event::HostRestarting);
-        let why = g.host_event(&Event::HostGone).expect("a note");
+        let why = g.host_event(&Event::HostGone).expect("a note").text;
         assert!(why.contains("lobby ended") && why.contains("loading the save"), "{why}");
         assert!(g.ended && !g.host_restarting);
         let mut plain = Coop::new("Guest".into());
-        assert_eq!(plain.host_event(&Event::HostGone).as_deref(), Some("The host's game has ended"));
+        assert_eq!(plain.host_event(&Event::HostGone).map(|n| n.text).as_deref(), Some("The host's game has ended"));
     }
 
     /// The host's side of a load (#5908): its link goes with the guests told it is loading a
@@ -5860,7 +5908,7 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         assert!(!seen.contains(&Event::HostGone), "no goodbye: {seen:?}");
-        let note = guest.host_event(&Event::HostRestarting).expect("a note");
+        let note = guest.host_event(&Event::HostRestarting).expect("a note").text;
         assert!(note.contains("The host is loading a save"), "{note}");
     }
 
@@ -7319,6 +7367,52 @@ mod tests {
         peer.character = None;
         peer.update_stand_in_name(&mut stand_in);
         assert_eq!(stand_in, "Courier");
+    }
+
+    /// Every message about a player, with the Username empty (the join name is Courier) and
+    /// chosen, before and after its look comes: told by the name over its head once that is
+    /// known, joining by the lobby's name, and the log by the lobby's name throughout.
+    #[test]
+    fn messages_tell_players_apart_once_their_look_is_known() {
+        type Line = (Said, fn(&str) -> String);
+        let lines: [Line; 8] = [
+            (Said::Joined, |n| format!("{n} joined")),
+            (Said::Lost, |n| format!("{n} lost connection, waiting for them")),
+            (Said::Back, |n| format!("{n} reconnected")),
+            (Said::Left, |n| format!("{n} left")),
+            (Said::RevivedYou, |n| format!("{n} revived you")),
+            (Said::Down, |n| format!("{n} is down: go to them and revive them")),
+            (Said::Up, |n| format!("{n} is back up")),
+            (Said::RespawnedBy, |n| format!("You respawned by {n}")),
+        ];
+        for (username, joined_as) in [(None, "Courier"), (Some("Boone"), "Boone")] {
+            for look_came in [false, true] {
+                // The name its look brings is the one its own game sends.
+                let character = look_came.then(|| overhead_name(username, "Six", false).to_string());
+                let peer = Peer { name: joined_as.into(), character, ..Peer::default() };
+                let known = if look_came && username.is_none() { "Six" } else { joined_as };
+                for (said, line) in lines {
+                    let note = peer.note(2, said);
+                    let shown = if said == Said::Joined { joined_as } else { known };
+                    assert_eq!(note.text, line(shown), "username {username:?}, look {look_came}");
+                    assert_eq!(note.log_text(), line(joined_as), "the log: username {username:?}, look {look_came}");
+                }
+            }
+        }
+        // No name at all: by its place in the lobby.
+        assert_eq!(Peer::default().note(2, Said::Left).text, "Player 3 left");
+    }
+
+    /// The messages about the host, on a guest, name it the same way.
+    #[test]
+    fn the_hosts_load_is_told_by_the_name_over_its_head() {
+        let mut g = Coop::new("Courier".into());
+        assert_eq!(g.called(0), PlayerName::from("The host"));
+        g.peers.insert(0, Peer { name: "Courier".into(), character: Some("Six".into()), ..Peer::default() });
+        let told = g.host_event(&Event::HostRestarting).expect("a note");
+        assert_eq!(told.text, "Six is loading a save: waiting for their game");
+        assert_eq!(told.log_text(), "Courier is loading a save: waiting for their game");
+        assert_eq!(g.host_event(&Event::HostBack).expect("a note").text, "Reconnected to Six: back in their game");
     }
 
     #[test]

@@ -201,7 +201,7 @@ pub(crate) fn share(
     }
     // A player that left the session is forgotten at once.
     st.heard.retain(|p, (_, at)| now - *at < STALE && tables.names.contains_key(p));
-    st.talkers = st.heard.iter().map(|(p, (a, _))| (*a, tables.name(*p))).collect();
+    st.talkers = st.heard.iter().map(|(p, (a, _))| (*a, tables.shown(*p))).collect();
     let set = talking(own, &st.heard, now);
     if set != g.coop_talking {
         info!("co-op talk: in conversation now: {:?}", set.iter().map(|r| r.to_string()).collect::<Vec<_>>());
