@@ -222,6 +222,29 @@ lets the ignored benchmark measure an existing home read-only.
   gone (not a missing mod's) and reads the launcher's profiles again. If the open profile's
   folder is gone, no profile is open afterwards and the lists stay on the page [design].
 
+## Refresh by itself
+
+When the launcher window gets focus back while the Mods page is open, the page does what
+**Refresh** does, without the button [design]:
+
+- The scan of the mods folder runs on a thread of its own and the list on screen stays until
+  it is ready (`app/scan.rs`). Reading the profiles is quick and happens when the scan is
+  taken [design].
+- It waits while the game, the benchmark or an install runs, a row is being dragged, or a
+  rename, removal, separator, profile deletion or Apply question is open, or the home folder
+  is being copied; it runs after. Selected mods stay selected [design].
+- Coming back to the Mods page from another page does the same, so a refresh deferred while
+  the page was shut is not lost [design].
+- A scan that found what the page already shows changes nothing and says nothing. Otherwise
+  one line says what changed (for example "Mods refreshed: 2 new, 1 missing."). An error
+  message already on the page is left alone [design].
+- If the rows changed while it ran (a rename, an install), its result is dropped and it
+  scans again [design].
+- A scan whose thread sends nothing, and one that cannot read the mods folder, are tried
+  again after a pause a few times, then wait for the next focus [design].
+- There is no setting for it. The list files (`modlist.txt`, `plugins.txt`) are not watched
+  for outside edits [design].
+
 ## A profile is a name and two lists
 
 The player types a name. **Add profile**, and **Save** while a profile is open,

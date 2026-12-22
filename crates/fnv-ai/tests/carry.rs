@@ -28,6 +28,9 @@ mod wait_sandbox;
 #[path = "carry/use_weapon_heading.rs"]
 mod use_weapon_heading;
 
+#[path = "carry/unconscious_sleep.rs"]
+mod unconscious_sleep;
+
 #[path = "carry/door_swing_goal.rs"]
 mod door_swing_goal;
 
@@ -3971,6 +3974,28 @@ fn an_alerted_actor_searches_where_the_alarm_is_and_goes_back_after() {
     assert!(matches!(ev[over + 1], AiEvent::SearchBack { .. }), "{ev:?}");
     assert!(dist(s.feet(R_RADIUS), [350.0, 350.0, 0.0]) <= 150.0);
     assert!(s.ai.agents[&FormId(R_RADIUS)].search.is_none());
+}
+
+/// #8958: an actor searching for the player when an hour is waited does not walk the
+/// search to where the player waits; its alert has run out in the hour, and it is back
+/// at its package's place, in Normal, when the menu closes.
+#[test]
+fn an_hour_waited_ends_an_alert_and_the_searcher_walks_no_search() {
+    let f = fixture();
+    let mut s = sim(&f, &[R_RADIUS]);
+    s.run(30.0);
+    assert_eq!(s.ai.agents[&FormId(R_RADIUS)].activity, Activity::There);
+    let stood = s.feet(R_RADIUS);
+    let player_at = [150.0, 100.0, 0.0];
+    alert(&mut s, R_RADIUS, player_at);
+    s.game.open_menu(1012);
+    s.game.choose_packages_now();
+    s.ai.pass_time(&mut s.game, &s.nav, 120.0, 0.5);
+    let state = s.game.awareness.state(FormId(R_RADIUS));
+    assert!(!matches!(state, State::Alert | State::Combat | State::Lost), "{state:?}");
+    assert!(!s.events(R_RADIUS).iter().any(|e| matches!(e, AiEvent::Search { .. })), "{:?}", s.events(R_RADIUS));
+    assert!(dist(s.feet(R_RADIUS), stood) < 5.0, "{:?} {stood:?}", s.feet(R_RADIUS));
+    assert!(dist(s.feet(R_RADIUS), player_at) > 100.0);
 }
 
 #[test]

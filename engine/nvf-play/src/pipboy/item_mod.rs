@@ -320,7 +320,7 @@ pub(crate) fn has_mod_pc_button_x(ui: &fnv_ui::Ui) -> bool {
 #[allow(clippy::too_many_arguments)]
 pub fn keys(
     pip: Res<PipBoy>,
-    keys: crate::pad::PageKeys,
+    keys: crate::pad::TakingKeys,
     mut aid: MessageReader<ModInput>,
     mut menu: ResMut<PipItemMod>,
     repair: Res<super::repair::PipRepair>,

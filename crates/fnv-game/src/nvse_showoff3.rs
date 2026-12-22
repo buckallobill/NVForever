@@ -209,7 +209,7 @@ impl Game<'_> {
         for f in hs {
             let ctx = RunCtx::default();
             if let Err(error) = self.run_function(&f, None, vec![XVal::Str(name.to_string()), XVal::Ref(owner.0)], None, ctx) {
-                self.emit(crate::trace::EventKind::ScriptError { unit: "aux timer start handler".into(), error });
+                self.handler_failed("aux timer start handler".into(), error);
             }
         }
     }
@@ -256,7 +256,7 @@ impl Game<'_> {
                 let ctx = RunCtx::default();
                 let args = vec![XVal::Str(name.clone()), XVal::Ref(owner.0), XVal::Num(d)];
                 if let Err(error) = self.run_function(&f, None, args, None, ctx) {
-                    self.emit(crate::trace::EventKind::ScriptError { unit: "aux timer update handler".into(), error });
+                    self.handler_failed("aux timer update handler".into(), error);
                 }
             }
         }

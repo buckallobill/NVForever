@@ -608,6 +608,9 @@ mod dialog_menu_latch_tests {
         (data, forms, refs)
     }
 
+    /// Handles no script has taken yet: a handler that runs one is registered (#9501).
+    const LATER: u32 = crate::game::COMPILED_BASE;
+
     #[test]
     fn default_game_and_unrelated_ui_paths_do_not_latch_dialog_menu() {
         let (data, forms, refs) = fresh_game();
@@ -624,9 +627,9 @@ mod dialog_menu_latch_tests {
             &[XVal::Str("HUDMainMenu/HP".into()), XVal::Str("visible".into())],
         );
         // Unfiltered OnMenuOpen or another menu ID (Inventory 1002) must not latch DialogMenu.
-        g.jip_set("menuopen".into(), XVal::Ref(1), true, vec![], None);
-        g.jip_set("menuopen".into(), XVal::Ref(2), true, vec![XVal::Num(f64::from(menus::INVENTORY))], None);
-        g.jip_set("menuclick".into(), XVal::Ref(3), true, vec![XVal::Str("HUDMainMenu#1".into())], None);
+        g.jip_set("menuopen".into(), XVal::Ref(LATER + 1), true, vec![], None);
+        g.jip_set("menuopen".into(), XVal::Ref(LATER + 2), true, vec![XVal::Num(f64::from(menus::INVENTORY))], None);
+        g.jip_set("menuclick".into(), XVal::Ref(LATER + 3), true, vec![XVal::Str("HUDMainMenu#1".into())], None);
         assert!(!g.dialog_menu_queried());
     }
 
@@ -657,12 +660,12 @@ mod dialog_menu_latch_tests {
 
         // Explicit JIP OnMenuOpen for DIALOGUE (1009).
         let mut g = Game::new(&data, World::new(&forms, &refs, SimConfig::default()), GameConfig::default());
-        g.jip_set("menuopen".into(), XVal::Ref(1), true, vec![XVal::Num(f64::from(menus::DIALOGUE))], None);
+        g.jip_set("menuopen".into(), XVal::Ref(LATER + 1), true, vec![XVal::Num(f64::from(menus::DIALOGUE))], None);
         assert!(g.dialog_menu_queried());
 
         // Explicit JIP SetOnMenuClickEventHandler on DialogMenu#1.
         let mut g = Game::new(&data, World::new(&forms, &refs, SimConfig::default()), GameConfig::default());
-        g.jip_set("menuclick".into(), XVal::Ref(1), true, vec![XVal::Str("DialogMenu#1".into())], None);
+        g.jip_set("menuclick".into(), XVal::Ref(LATER + 1), true, vec![XVal::Str("DialogMenu#1".into())], None);
         assert!(g.dialog_menu_queried());
     }
 }

@@ -106,11 +106,22 @@ and a `pivot`; `min_angle`, `max_angle`, `max_friction`. `perp2` is axis × `per
   skeleton's (knees 1.22 in −0.87..1.52, elbows −0.07 in −2.27..0) only with this one].
 - A plain hinge has no limits.
 
+### Prismatic (bhkPrismaticConstraint)
+
+Fields [documented: nif.xml bhkPrismaticConstraintCInfo]: per body a `sliding`, `rotation`
+and `plane` axis and a `pivot`; `min_distance`, `max_distance` (stored Havok units, scaled
+to game units like pivots and spring lengths), and `friction` (read into `max_friction`
+when `max_friction` is absent). The three axes form a right-handed basis `(sliding,
+rotation, plane)` [documented: Havok prismatic constraint convention]; when `rotation` is
+missing or collinear with `sliding`, `plane × sliding` supplies it [design].
+
+- Body `a` slides along body `b`'s `sliding` axis without rotating relative to body `b`,
+  with `(pivot_a − pivot_b) · sliding_b` kept within `[min_distance, max_distance]`
+  [documented: nif.xml field names; design for sign convention].
+
 ### Others
 
-- Ball and socket: two pivots. Stiff spring: two pivots and a length. Prismatic: read,
-  not converted (held as a ball joint); none is on a body an actor's ragdoll uses except
-  the Protectron's two [observed].
+- Ball and socket: two pivots. Stiff spring: two pivots and a length.
 - `max_friction` on skeleton constraints is 100 (590), 20 (164), 40, 2, 5, … [observed].
   Its unit is not known [hypothesis: a torque in kg·(Havok unit)²/s², so 100 on the human
   skeleton is 1 N·m; §4 holds it as joint friction, #2083].
@@ -128,6 +139,26 @@ until the ground is there, then its ragdoll starts from that pose. Skeletons wit
 ragdoll keep the earlier presentation. [hypothesis: the original also drops placed
 corpses when their cell loads.]
 
+**Killed out where physics does not reach** (#9144). Outdoors physics is loaded in the
+player's square and one ring around it (`nvf_play::phys::cells::RADIUS`, an engineering
+choice), while actors are drawn and shot in the wider loaded grid. A corpse the death
+handling left to its ragdoll (its ground read as loaded) that `ragdoll::start` then finds
+with no physics under its first body is laid down while it waits
+(`ragdoll::waits_unloaded`) [design, #9144]: its death pose from its first frame, or on its
+back about its feet, as a corpse without a ragdoll is shown (below). Once physics loads
+there its ragdoll is built from that pose, as for any corpse the death handling laid out.
+One its ragdoll already posed (set aside where it lay) or that has a resting pose to be put
+back in is left as it is. Logged once as `ragdoll: actor <id>: no physics under it at (x, y,
+z) yet; shown dead without its ragdoll until it loads: <how>`, counted at exit (`ragdolls:
+<n> fresh corpse(s) laid down while they waited for physics under them`). Before, such a
+corpse kept the pose it died in, standing, until the player came within a square of it
+[observed: player report R-GUZKVBD6, 0.10.0: a sentry bot killed 6,942 units off had no
+`ragdoll:` line and stood]. Why the death handling read that corpse's ground as loaded is
+not confirmed [hypothesis: `deaths.rs` asks about the cell under the actor's root, `start`
+about the cell under the ragdoll's first body, a few units apart, and a square kept loaded
+by the hysteresis can drop in between]. What the original does with a corpse killed this
+far off: observer check 9144-far-kill-falls.
+
 **Bodies** (`PhysWorld::add_ragdoll`). One dynamic body per ragdoll body with the stored
 shape (scaled by the actor's scale), mass, inertia tensor (§2; actors' ragdolls, since
 2026-11-13, below; a Ragdoll Template's mass scales it; without a usable one rapier's from
@@ -139,7 +170,8 @@ world. Blasts reach the corpse by its ragdoll's bounds and bodies instead
 (`PhysWorld::ragdoll_bounds`, `ragdoll_body_centers`; combat-rules.md §11, #2346) [design].
 
 **Joints.** Body 1 is the constraint's b, body 2 its a; the joint frames are
-(twist, plane, twist × plane) or (axis, perp1, axis × perp1) at the pivots.
+(twist, plane, twist × plane), (axis, perp1, axis × perp1) or (sliding, rotation,
+sliding × rotation) at the pivots.
 
 - Ragdoll → a ball joint limited about x to the twist range, and two more joints between
   the same bodies, no axis locked, each limiting one angle between two axes with rapier's
@@ -148,6 +180,16 @@ world. Blasts reach the corpse by its ragdoll's bounds and bodies instead
   twist axis from b's plane axis, π/2 − `plane_max` to π/2 − `plane_min`), §3's readings
   in every direction (`fnv_phys::ragdoll::cone_joints`, since 2026-11-13).
 - Limited hinge → a revolute joint with the angle range; hinge → without.
+- Prismatic → a prismatic joint along x (`LOCKED_PRISMATIC_AXES`: all three rotations and
+  both transverse translations locked) limited on `LinX` to `[min_distance, max_distance]`
+  with velocity damping (`JOINT_DAMPING`) on the free sliding axis; the stored `friction`
+  is decoded but not applied: its unit is not known, and read as a force the way the
+  angular friction below is read as a torque it holds a light slider still [design]; the
+  limits are scaled by body `b`'s unit, the frame they are
+  measured in [hypothesis: the unit of a pair of unequal scales is not documented]; when
+  `max_distance − min_distance < 1e-4` (zero-width or inverted limits), all six axes are
+  locked (`LOCKED_FIXED_AXES`) at the midpoint offset along body `b`'s sliding axis;
+  degenerate axes fall back to a ball joint [design].
 - A range of zero width locks the axis (the human neck's twist). Twist and hinge limits
   are kept within ±3 radians (none of the human skeleton's comes near).
 - **Why the stored inertia and the cone joints** [observed 2026-11-13; the owner's hand

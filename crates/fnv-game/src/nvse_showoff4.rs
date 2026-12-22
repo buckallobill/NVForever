@@ -331,7 +331,7 @@ impl Game<'_> {
             for f in &handlers {
                 let args = vec![void(&msg), XVal::Num(0.0), void(&icon), void(""), XVal::Num(secs)];
                 if let Err(error) = self.run_function(f, None, args, None, RunCtx::default()) {
-                    self.emit(EventKind::ScriptError { unit: "corner message handler".into(), error });
+                    self.handler_failed("corner message handler".into(), error);
                 }
             }
         }

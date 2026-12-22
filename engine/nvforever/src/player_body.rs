@@ -103,7 +103,7 @@ use fnv_actor::player_clips::{
 use fnv_actor::weapon::AnimType;
 use fnv_actor::Appearance;
 use fnv_sim::FormId;
-use nvf_assets::actor::{dismember_mesh, rigid_local, spawn_actor, ActorCtx, ActorParts, PartShape, PartUse, Partition, PreparedSkeleton, SplitMesh};
+use nvf_assets::actor::{attach_held_nodes, dismember_mesh, rigid_local, spawn_actor, ActorCtx, ActorParts, LiveBone, PartShape, PartUse, Partition, PreparedSkeleton, SplitMesh};
 #[cfg(test)]
 use nvf_assets::actor::PreparedPart;
 use nvf_assets::anim_blend::{Animator, ExtraNode, Mode, DEFAULT_FADE};
@@ -1220,6 +1220,10 @@ struct Rig {
     /// While a 3D scope is up: the eye goes behind the eyepiece instead of on the
     /// sighting node (`line_up_sights`).
     use_lens: bool,
+    /// The equipped weapon has WEAP DNAM flags 1 bit 6, "Don't Use 1st Person IS
+    /// Animations" (`fnv_actor::records::Weapon::no_first_person_is`): the arms rig keeps the hip
+    /// clips while aimed ([`Rig::sights_clips`]). Set as the weapon is equipped.
+    no_first_person_is: bool,
     /// Down the iron sights: how far past the eye along the line of sight the sighting
     /// node goes (`iron_sights::eye_relief`), measured while the gun is only held (not
     /// during an attack's or a reload's clip, whose hand moves: a lever worked) and kept
@@ -1264,6 +1268,27 @@ struct Rig {
 fn is_replacement(overrides: &HashMap<String, Vec<String>>, path: &str) -> bool {
     let Some(rest) = path.get(7..).filter(|_| path.get(..7).is_some_and(|h| h.eq_ignore_ascii_case("meshes\\"))) else { return false };
     overrides.values().flatten().any(|p| p.eq_ignore_ascii_case(rest))
+}
+
+/// Whether a rig in `view` plays the down-the-sights clips (`…aimis…`, `…attack…is`)
+/// while Block is held (`aiming`), given the weapon's "Don't Use 1st Person IS
+/// Animations" flag (`no_first_person_is`) and whether its model has a sighting node
+/// (`has_sighting`; camera.md §4.1, #8381).
+///
+/// The third-person body always does [observed: the owner, 2026-10-24, "third person is
+/// still animated"; its own flag, "Don't Use 3rd Person IS Animations", is not built].
+/// The arms rig does unless the weapon has the flag: "When checked, the player will not
+/// use the weapon's iron sight animation in 1st person mode" [documented: GECK wiki
+/// Weapons]; with it the original keeps the hip pose and only narrows the view
+/// [observed: the owner's screenshots, 2026-10-24, Laser Rifle (flag on, no node) at the
+/// hip and aimed]. A gun without the flag and without a sighting node (the Plasma
+/// Pistol) plays the clip too [hypothesis: the original goes by the flag, not the node;
+/// observer check 8381]; true iron sights then have nothing to line up
+/// (`Rig::line_up_sights`). A flagged weapon whose model has a sighting node (none in
+/// FalloutNV.esm: #8381's survey) is aimed down its sights all the same, so a mod's or a
+/// script's added sights are used [design].
+fn plays_sights_clips(view: View, aiming: bool, no_first_person_is: bool, has_sighting: bool) -> bool {
+    aiming && (view != View::First || !no_first_person_is || has_sighting)
 }
 
 /// The node of a weapon model that shots are drawn from, by either of its names
@@ -1469,15 +1494,9 @@ impl Rig {
     }
 
     /// Whether the rig plays the down-the-sights clips (`…aimis…`, `…attack…is`) while
-    /// Block is held. The third-person body always does; the arms rig only with a weapon
-    /// model that has a sighting node (`iron_sights::SIGHTING_NODES`), whether from the
-    /// static weapon NIF or resolved live via `sighting_entity` [design]. Without one the
-    /// original keeps the hip pose and only narrows the view [observed: the owner's
-    /// screenshots, 2026-10-24, Laser Rifle in first person at the hip and aimed: same
-    /// pose, the view zoomed; the owner: "base game has no aim animation it literally
-    /// just zooms the screen in", "third person is still animated"].
+    /// Block is held: [`plays_sights_clips`] for this rig's view and weapon.
     fn sights_clips(&self, aiming: bool) -> bool {
-        aiming && (self.view != View::First || self.has_sighting())
+        plays_sights_clips(self.view, aiming, self.no_first_person_is, self.has_sighting())
     }
 
     /// Where the weapon's muzzle is in the last pose with the rig at `root` (game
@@ -2377,7 +2396,7 @@ impl PlayerBody {
             script_used: None, translate: None, weapon_node: None, weapon_parent: None, holstered_weapon: None, furniture_logged: None, idle_weapon_logged: None, attached: None,
             weapon_model: None, weapon_root: Transform::IDENTITY, weapon_emitter: None, weapon_materials: None, weapon_parts: Vec::new(), idle_logged: false, crouch_kept: false,
             sights_turned: None, muzzle: None, muzzle_entity: None, casing: None, casing_entity: None,
-            sighting: None, sighting_entity: None, scope_eye: None, use_lens: false, sight_relief: None, sights_line: SightsLine::default(), drawn: Vec::new(),
+            sighting: None, sighting_entity: None, scope_eye: None, use_lens: false, no_first_person_is: false, sight_relief: None, sights_line: SightsLine::default(), drawn: Vec::new(),
             spawned_forms: Vec::new(), shown, seen: None, furniture: None, furniture_over: None,
             since_attack: f32::INFINITY, attack_loop: None, wound_up: None, wound_hit: None,
             sighting2: None, sighting2_entity: None, attack_eject: None, ejected: false, carry: None,
@@ -2490,7 +2509,7 @@ impl PlayerBody {
                 weapon_model: None, weapon_root: Transform::IDENTITY, weapon_emitter: None, weapon_materials: None, weapon_parts: Vec::new(),
                 idle_logged: false, crouch_kept: false, sights_turned: None, muzzle: None, muzzle_entity: None,
                 casing: None, casing_entity: None, sighting: None, sighting_entity: None, scope_eye: None, sight_relief: None, sights_line: SightsLine::default(),
-                use_lens: false, drawn: Vec::new(), spawned_forms: Vec::new(), shown: Some(false), seen: None,
+                use_lens: false, no_first_person_is: false, drawn: Vec::new(), spawned_forms: Vec::new(), shown: Some(false), seen: None,
                 furniture: None, furniture_over: None, since_attack: f32::INFINITY, attack_loop: None,
                 wound_up: None, wound_hit: None, sighting2: None, sighting2_entity: None, attack_eject: None, ejected: false, carry: None,
             }
@@ -3214,6 +3233,7 @@ fn ensure_body(
         rig.sighting2 = None;
         rig.sighting2_entity = None;
         rig.scope_eye = None;
+        rig.no_first_person_is = w.is_some_and(|w| w.no_first_person_is);
         rig.sight_relief = None;
         rig.sights_line = SightsLine::default();
         for p in rig.weapon_parts.drain(..).filter(|p| p.on_bone) {
@@ -3274,6 +3294,8 @@ fn ensure_body(
                 // `##MinigunBarrel` name nodes of the weapon models; animation.md §9.8].
                 let local = |a: &Affine3A| Transform::from_matrix(Mat4::from(*a));
                 let part_nodes = spawn_weapon_nodes(&mut commands, holder, &pm.nodes);
+                // The same nodes on the rig's skeleton, for code mods' `visual-bones` (#8910).
+                let mut held = held_weapon_bones(rig.animator.nodes[node], holder, rig.weapon_root, &pm.nodes, &part_nodes);
                 let mut extra: Vec<ExtraNode> = Vec::new();
                 // Each node's place among the extra nodes, if it has a name.
                 let extra_of: Vec<Option<usize>> = pm
@@ -3311,7 +3333,11 @@ fn ensure_body(
                         commands.entity(holder).add_child(mount);
                         info!("scope lens: {path} eyepiece at ({:.2}, {:.2}, {:.2}), radius {:.2}", e.centre.x, e.centre.y, e.centre.z, e.radius);
                     }
-                    info!("player weapon model (First person): {}", if rig.sighting.is_some() { "a sighting node: aimed with the down-the-sights clips" } else { "no sighting node: aimed with the hip clips, the view zoomed" });
+                    info!(
+                        "player weapon model (First person): {}: aimed with the {}",
+                        if rig.sighting.is_some() { "a sighting node" } else { "no sighting node" },
+                        if rig.sights_clips(true) { "down-the-sights clips" } else { "hip clips, the view zoomed (Don't Use 1st Person IS Animations)" }
+                    );
                 }
                 let mut shapes = 0usize;
                 for s in &pm.shapes {
@@ -3349,6 +3375,7 @@ fn ensure_body(
                     }
                     if let (None, Some(name)) = (bone, &s.name) {
                         extra.push(ExtraNode { name: name.clone(), entity: e, bind: place });
+                        held.push((parent, LiveBone { name: Some(name.clone()), entity: e, parent: None, bind: place }));
                     }
                     shapes += 1;
                     rig.weapon_parts.push(WeaponPart { entity: e, tags, on_bone: bone.is_some(), never, shown: Some(shown) });
@@ -3378,10 +3405,37 @@ fn ensure_body(
                     warn!("{warning}");
                 }
                 rig.animator.set_extra(extra);
+                attach_held_nodes(&mut commands, rig.root, holder, held);
             }
             None => warn!("player weapon {path}: model not loaded"),
         }
     }
+}
+
+/// The held weapon's nodes as bones of the rig's skeleton (#8910): the holder, unnamed,
+/// under the `Weapon` bone (so a node's world place takes in the model root's own
+/// transform, #4721), then the model's nodes, parents first, named or not (an unnamed
+/// node keeps the chain whole but is not listed by name). Their entities and places are
+/// [`spawn_weapon_nodes`]'s; the named shapes the clips may move follow later.
+pub(crate) fn held_weapon_bones(weapon: Entity, holder: Entity, holder_place: Transform, nodes: &[nvf_assets::model::ModelNode], entities: &[Entity]) -> Vec<(Entity, LiveBone)> {
+    let depth = |mut i: usize| {
+        let mut d = 0;
+        // A parent index past the node list ends the walk (malformed model).
+        while let Some(p) = nodes.get(i).and_then(|n| n.parent).filter(|_| d <= nodes.len()) {
+            i = p;
+            d += 1;
+        }
+        d
+    };
+    let mut order: Vec<usize> = (0..nodes.len().min(entities.len())).collect();
+    order.sort_by_key(|&i| depth(i));
+    std::iter::once((weapon, LiveBone { name: None, entity: holder, parent: None, bind: holder_place }))
+        .chain(order.into_iter().map(|i| {
+            let n = &nodes[i];
+            let parent = n.parent.and_then(|p| entities.get(p).copied()).unwrap_or(holder);
+            (parent, LiveBone { name: n.name.clone(), entity: entities[i], parent: None, bind: Transform::from_matrix(Mat4::from(n.local)) })
+        }))
+        .collect()
 }
 
 /// Keep the authored transform tree under its weapon holder. The animator and
@@ -4145,6 +4199,11 @@ fn build_rig(commands: &mut Commands, parent: Entity, world: &ActorWorld, ctx: &
                 // button glow meshes on ARMS_LAYER cannot be frustum-culled after warm-up
                 // [design].
                 commands.entity(e).insert((part, crate::pipboy_arm::PartMesh(shape.cpu.clone())));
+                if matches!(part, crate::pipboy_arm::PipBoyPart::Needle | crate::pipboy_arm::PipBoyPart::TabKnob | crate::pipboy_arm::PipBoyPart::ScrollKnob) {
+                    // Which replacer it is, when a control is left still (#9502).
+                    let model = crate::pipboy_arm::model_from(&ctx.models.data.vfs, &a.parts[part_index[p]].model);
+                    commands.entity(e).insert(crate::pipboy_arm::PartModel(model.into()));
+                }
                 if matches!(part, crate::pipboy_arm::PipBoyPart::Glow(_)) {
                     commands.entity(e).insert(NoFrustumCulling);
                 }
@@ -4204,7 +4263,7 @@ fn build_rig(commands: &mut Commands, parent: Entity, world: &ActorWorld, ctx: &
         sighting2: None,
         sighting2_entity: None,
         scope_eye: None,
-        use_lens: false,
+        use_lens: false, no_first_person_is: false,
         sight_relief: None,
         sights_line: SightsLine::default(),
         drawn,
@@ -8728,7 +8787,7 @@ mod tests {
             script_used: None, translate: None, weapon_node: None, weapon_parent: None, holstered_weapon: None, furniture_logged: None, idle_weapon_logged: None, attached: None,
             weapon_model: None, weapon_root: Transform::IDENTITY, weapon_emitter: None, weapon_materials: None, weapon_parts: Vec::new(), idle_logged: false, crouch_kept: false,
             sights_turned: None, muzzle: None, muzzle_entity: None, casing: None, casing_entity: None,
-            sighting: None, sighting_entity: None, scope_eye: None, use_lens: false, sight_relief: None, sights_line: SightsLine::default(), drawn: Vec::new(),
+            sighting: None, sighting_entity: None, scope_eye: None, use_lens: false, no_first_person_is: false, sight_relief: None, sights_line: SightsLine::default(), drawn: Vec::new(),
             spawned_forms: Vec::new(), shown: Some(false), seen: None, furniture: None, furniture_over: None,
             since_attack: f32::INFINITY, attack_loop: None, wound_up: None, wound_hit: None,
             sighting2: None, sighting2_entity: None, attack_eject: None, ejected: false, carry: None,
@@ -8743,7 +8802,7 @@ mod tests {
             script_used: None, translate: None, weapon_node: None, weapon_parent: None, holstered_weapon: None, furniture_logged: None, idle_weapon_logged: None, attached: None,
             weapon_model: None, weapon_root: Transform::IDENTITY, weapon_emitter: None, weapon_materials: None, weapon_parts: Vec::new(), idle_logged: false, crouch_kept: false,
             sights_turned: None, muzzle: None, muzzle_entity: None, casing: None, casing_entity: None,
-            sighting: None, sighting_entity: None, scope_eye: None, use_lens: false, sight_relief: None, sights_line: SightsLine::default(), drawn: Vec::new(),
+            sighting: None, sighting_entity: None, scope_eye: None, use_lens: false, no_first_person_is: false, sight_relief: None, sights_line: SightsLine::default(), drawn: Vec::new(),
             spawned_forms: Vec::new(), shown: Some(false), seen: None, furniture: None, furniture_over: None,
             since_attack: f32::INFINITY, attack_loop: None, wound_up: None, wound_hit: None,
             sighting2: None, sighting2_entity: None, attack_eject: None, ejected: false, carry: None,
@@ -8841,7 +8900,7 @@ mod tests {
             script_used: None, translate: None, weapon_node: None, weapon_parent: None, holstered_weapon: None, furniture_logged: None, idle_weapon_logged: None, attached: None,
             weapon_model: None, weapon_root: Transform::IDENTITY, weapon_emitter: None, weapon_materials: None, weapon_parts: Vec::new(), idle_logged: false, crouch_kept: false,
             sights_turned: None, muzzle: None, muzzle_entity: None, casing: None, casing_entity: None,
-            sighting: None, sighting_entity: None, scope_eye: None, use_lens: false, sight_relief: None, sights_line: SightsLine::default(), drawn: Vec::new(),
+            sighting: None, sighting_entity: None, scope_eye: None, use_lens: false, no_first_person_is: false, sight_relief: None, sights_line: SightsLine::default(), drawn: Vec::new(),
             spawned_forms: Vec::new(), shown, seen: None, furniture: None, furniture_over: None,
             since_attack: f32::INFINITY, attack_loop: None, wound_up: None, wound_hit: None,
             sighting2: None, sighting2_entity: None, attack_eject: None, ejected: false, carry: None,
@@ -10060,6 +10119,26 @@ mod tests {
         assert_eq!(rescanned_ent, Some(alt_sight), "dirty frame (rescan_missing=true) discovers new sighting node");
     }
 
+    /// #8381: in first person the weapon's "Don't Use 1st Person IS Animations" flag
+    /// decides, not the sighting node; the third-person body always aims down the sights.
+    #[test]
+    fn sights_clips_follow_the_first_person_is_flag_not_the_sighting_node() {
+        // (weapon, flag, sighting node, first person plays the down-the-sights clips)
+        let cases = [
+            ("Plasma Pistol 00004343", false, false, true),
+            ("Plasma Defender 00090727", false, true, true),
+            ("Laser Rifle 00004336, Laser Pistol 00004335", true, false, false),
+            ("a flagged gun given sights by a mod or a script [design]", true, true, true),
+        ];
+        for (name, flag, node, first) in cases {
+            assert_eq!(plays_sights_clips(View::First, true, flag, node), first, "{name}: first person aimed");
+            assert!(plays_sights_clips(View::Third, true, flag, node), "{name}: third person aimed");
+            for view in [View::First, View::Third] {
+                assert!(!plays_sights_clips(view, false, flag, node), "{name}: {view:?} not aimed keeps the hip clips");
+            }
+        }
+    }
+
     #[test]
     fn sights_clips_tracks_live_sighting_entity_after_rename_swap_and_attachment() {
         use bevy::ecs::system::RunSystemOnce;
@@ -10083,6 +10162,9 @@ mod tests {
             rig.weapon_parent = Some(0);
             rig.weapon_node = Some(1);
             rig.animator.locals = vec![Transform::IDENTITY, Transform::IDENTITY];
+            // The Laser Rifle has "Don't Use 1st Person IS Animations": only a sighting node
+            // brings the down-the-sights clips (`plays_sights_clips`, #8381).
+            rig.no_first_person_is = true;
             // 1. Vanilla scoped weapon with static ##SightingNode: down-the-sights clips on.
             rig.sighting = Some(vec![(None, Transform::IDENTITY)]);
             rig.sighting_entity = Some(old_sight);
@@ -10259,7 +10341,7 @@ mod tests {
             script_used: None, translate: None, weapon_node: None, weapon_parent: None, holstered_weapon: None, furniture_logged: None, idle_weapon_logged: None, attached: None,
             weapon_model: None, weapon_root: Transform::IDENTITY, weapon_emitter: None, weapon_materials: None, weapon_parts: Vec::new(), idle_logged: false, crouch_kept: false,
             sights_turned: None, muzzle: None, muzzle_entity: None, casing: None, casing_entity: None,
-            sighting: None, sighting_entity: None, scope_eye: None, use_lens: false, sight_relief: None, sights_line: SightsLine::default(), drawn: Vec::new(),
+            sighting: None, sighting_entity: None, scope_eye: None, use_lens: false, no_first_person_is: false, sight_relief: None, sights_line: SightsLine::default(), drawn: Vec::new(),
             spawned_forms: Vec::new(), shown, seen: None, furniture: None, furniture_over: None,
             since_attack: f32::INFINITY, attack_loop: None, wound_up: None, wound_hit: None,
             sighting2: None, sighting2_entity: None, attack_eject: None, ejected: false, carry: None,

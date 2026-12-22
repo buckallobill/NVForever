@@ -191,6 +191,11 @@ impl Game<'_> {
         self.drop_weapon_use(r);
         self.walk_up_greets.remove(&r);
         self.senses.looks.remove(&r);
+        let old_seed = self.pick_seed(r);
+        self.unpin_actor_picks(r);
+        if old_seed != r {
+            self.unpin_seed(r);
+        }
         self.extra.remove(&r);
         if let Some(p) = self.world.placed.get(r) {
             let (cell, pos, rot) = (p.cell, p.pos, p.rot);

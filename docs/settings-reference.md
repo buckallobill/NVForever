@@ -838,7 +838,11 @@ Gameplay, Progression and Social tabs (the pause menu's Lobby entry, between Co-
 - In full: Shown only with two or more graphics cards to choose between (#6636). Auto leaves
   the pick to the renderer, as before the row. A chosen card is kept by its vendor and device
   ID and name (`gpu=10de:2786:NVIDIA GeForce RTX 4070`); when it is gone at a start, the game
-  logs it and starts on Auto, keeping the choice. `WGPU_ADAPTER_NAME`, when set, wins.
+  logs it and starts on Auto, keeping the choice; on Windows the line asks for High
+  performance for nvforever.exe in Windows' graphics setting or the NVIDIA Control Panel
+  (#9135). `nvforever.exe` asks a laptop's switchable-graphics driver for the discrete GPU
+  itself (`NvOptimusEnablement`, `AmdPowerXpressRequestHighPerformance`, #9135), so on such a
+  laptop the dedicated card is listed. `WGPU_ADAPTER_NAME`, when set, wins.
 - Registered in `engine/nvforever/src/gpu_choice.rs`
 
 ### `resolution`: Resolution
@@ -2441,7 +2445,7 @@ graphics preset leaves the switch off. Enhanced turns it on.
   not distant forms. Costs GPU time. Not in the original.
 - In full: [design, #2701] A list: Off, 7 x 7, 9 x 9; Off by default and in the vanilla
   preset, 7 x 7 in the enhanced preset (maintainer decision 2026-11-21, #3048).
-  Outdoors, the full models of statics, static collections, moveable statics and trees,
+  Outdoors, the full models of statics, static collections, moveable statics, doors and trees,
   and of every other reference flagged visible when distant, are drawn in the cells 3
   (7 x 7) or 4 (9 x 9) grid steps from yours, with their landscape at full resolution,
   where the distant LOD blocks stood. Draw-only: the game still loads the 5 x 5 cells it
@@ -2499,7 +2503,9 @@ graphics preset leaves the switch off. Enhanced turns it on.
   video memory use. Textures may be seen sharpening. Takes effect at the next start.
 - In full: [design] On: a texture a world model asks for first loads two mip levels
   blurrier than Texture size allows (keeping at least 3 levels), and is reloaded sharper,
-  within about a second, once its object is seen big on screen; while video memory is tight
+  within about a second, once its object is seen big on screen; behind a loading screen (a
+  start, a door, a fast travel, a save load) the textures in view are reloaded before it
+  comes down, the screen waiting up to 3 s for them (#9020); while video memory is tight
   a texture not seen for 10 seconds steps back one level at a time. Landscape, interface,
   cube map, first-person and Pip-Boy textures load as before. On by default (the owner,
   2026-12-15, #8266; off by default from #7502 until then): a start with no saved row
@@ -2562,9 +2568,9 @@ graphics preset leaves the switch off. Enhanced turns it on.
   the hour, weather or room light changed the reflections; the cube is then blurred for
   rough surfaces. Water, the player, decals and sun shadows are left out of it, and
   everything in it reflects as if far away. Until the first capture is ready the Sky and
-  room cube is shown; under Physical lighting Scene captures nothing and reflects as Sky and
-  room does. Scene costs frame rate and is chosen in no look. A metal's base colour is lifted
-  by its set's metal gain (12 by default) so it reflects as a metal. Only authored materials
+  room cube is shown; under Physical lighting the capture sits beside the sky's light (it
+  replaces only the reflection, not the sky's fill). Scene costs frame rate and is chosen
+  in no look. A metal's base colour is lifted by its set's metal gain (12 by default) so it reflects as a metal. Only authored materials
   reflect: the game's own materials, terrain, trees, grass and water are unchanged. Nothing
   changes without a pack, or with Authored materials off. Off: metallic stays held at 0 and
   no cube is made. Read once at the start, so a change applies at the next start. Not in the
@@ -2719,7 +2725,12 @@ graphics preset leaves the switch off. Enhanced turns it on.
   landscape's colour and shading over the lowest 8 units above the ground (fading out on
   faces steeper than 60 degrees, none on near-vertical ones), from a cache of the landscape
   around the camera. Off by default and in both presets; switches at once, no restart.
-  The test aid `NVF_PLAY_TEST_MESH_BLEND` overrides it.
+  The test aid `NVF_PLAY_TEST_MESH_BLEND` overrides it. On RDNA3 and RDNA4 cards (RX 7000 and
+  9000 series, Radeon 740M to 780M) under Windows with AMD's driver 26.10.44 to 26.12.1 (LLPC)
+  the game keeps it off for a known crash (#8607), whatever turns the row on, and the row says
+  `Off on this graphics driver (known crash)`; its note names `rt-ignore-known-crash=1`, the
+  `[Settings]` key of the ray-traced rows, which admits the adapter anyway from the next start at
+  the player's own risk. The launcher shows a line under the row where the rule may apply.
 - Command-line switches: `--graphics-only` (`--graphics-only mesh-terrain-blend`)
 - More: docs/design/graphics-enhanced.md §3.14
 - Registered in `engine/nvforever/src/settings.rs`
@@ -3105,7 +3116,9 @@ graphics preset leaves the switch off. Enhanced turns it on.
 - In full: On: the far side of the load door you stand in front of (between the outdoors
   and an interior, or between two interiors) is loaded while you stand there; once it is
   in, and if you have been there before since the game started, the door takes you there
-  at once, with no fade. Otherwise the screen turns black and stays black until the far
+  at once, with no fade under Door transition's Instant (its default; its Fade choices
+  fade every door to black, the third opening the door a little as it fades). Otherwise
+  the screen turns black and stays black until the far
   side is in and drawn whole (the first time somewhere, its look is made for your graphics
   card), then the black clears; the world waits meanwhile, as behind a loading screen. A
   door a script sends you through goes the same way when its far side is loaded ahead. A
@@ -3116,6 +3129,33 @@ graphics preset leaves the switch off. Enhanced turns it on.
   does every door in a co-op session. Off: every load door shows its loading screen, as in
   the original. Not in the original (docs/design/seamless-doors.md).
 - On NVF Features, off by default (the owner, 2026-12-04, #5771; confirmed [owner 2026-12-06, #6118]).
+- Registered in `engine/nvf-play/src/seamless.rs`
+
+### `seamless-door-transition`: Door transition
+
+- On the page: Instant: a ready door cuts at once; an unready one fades to black. Fade:
+  every door fades to black and back. Fade, door opens a little: the door opens a little
+  as it fades.
+- In full: How a seamless door crossing looks, in three choices. Instant (the default):
+  as before the row — a door whose far side is loaded ahead and drawn before takes you
+  there at once in the next frame, and any other door fades to black over 0.18 s, stays
+  black until the far side is in and drawn, then clears over 0.25 s. Fade: every door
+  fades to black and back, a cut too, and the fade lasts only as long as the loading
+  needs: the screen is fully black 0.10 s after the far side is ready at the latest (a
+  door loaded ahead: 0.10 s after you activate it), stays black until the place entered
+  is drawn whole, then clears over the time that took, 0.10 s to 0.25 s. Fade, door
+  opens a little: the door used opens a crack first, over 0.45 s with the screen still
+  clear; it swings outward, toward you, about 4 degrees as one piece, whatever its
+  model; the black starts at 0.35 s and is full 0.10 s after the far side is ready at
+  the latest (a door loaded ahead: at 0.45 s, as the door is open its little way), and
+  the swap goes out then at the earliest; the door is closed again from the swap on, and
+  nothing else about it changes (not its open state, its body or the simulation). A door
+  with no bounds simply gets the fade, with no door motion. Under Fade and Fade, door
+  opens a little the world waits from E until the black starts to clear, as behind a
+  loading screen, so nobody shoots you during the fade. Doors already in view when the
+  choice is switched to Fade, door opens a little swing from the next time their place
+  is loaded. Greyed while Seamless doors is off. Not in the original [design, #8227].
+- On NVF Features, Instant by default [design: owner 2026-12-15, #8227].
 - Registered in `engine/nvf-play/src/seamless.rs`
 
 ## NVF Features › Quick Loot

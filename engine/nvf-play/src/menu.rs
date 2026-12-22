@@ -152,7 +152,7 @@ pub struct MenuSystems;
 pub struct OpenNearestContainer;
 
 #[derive(Component)]
-struct MenuRoot;
+pub(crate) struct MenuRoot;
 
 /// A clickable row.
 #[derive(Component, Clone, Copy)]
@@ -773,13 +773,19 @@ fn command_moves_items(m: &MenuModel, cmd: Command) -> bool {
     }
 }
 
-fn close_menu(
+pub(crate) fn close_menu(
     mut commands: Commands,
     mut active: ResMut<ActiveMenu>,
     roots: Query<Entity, With<MenuRoot>>,
     script: Option<ResMut<crate::script::ScriptState>>,
     sim: Option<ResMut<crate::sim::SimState>>,
+    (over, live): (Option<Res<crate::pause::OverPipBoy>>, Option<Res<LiveMenu>>),
 ) {
+    // The pause menu's Continue back to the live Pip-Boy, which was up under it: it stays up
+    // (`crate::pause::OverPipBoy`, #8986).
+    if over.is_some_and(|o| *o == crate::pause::OverPipBoy::BackToLive) && live.is_some_and(|l| l.0) {
+        return;
+    }
     if let Some(m) = active.0.take() {
         let mut script = script.map(|s| s.into_inner());
         let mut sim = sim.map(|s| s.into_inner());

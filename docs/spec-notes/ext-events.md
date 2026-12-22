@@ -143,6 +143,19 @@ type-check filters on them [documented: User-Defined Event].
   `w6d1_03_set_event_handler_dups_and_bounds`:
   `PROBE|w6d1_03_set_event_handler_dups_and_bounds|std=1,0,n=1|alt=1,0,n=1|prio=0,1,1,0,0|arr=1,n=1`;
   no binary, DLL, PDB, or third-party source consulted].
+- **A handler that can never run** (#9501) is refused and the function returns `0`:
+  a record that is no script, a null, a script with no compiled unit or no `Function`
+  block, and text left from a name that resolved to nothing [hypothesis: no page says
+  what the extenders do with one; ours does not register it]. The same check covers JIP's
+  `SetOn…EventHandler`, and the handler setters of JohnnyGuitar, ShowOff, SUP and the
+  other extender functions. It is reported once per handler kind, registering script and
+  cause, at registration [design]:
+  `script error in JIP hit handler registered by <script>: cannot register: <function> has no Function block`.
+  Kept instead, because it can still become callable [design]: a name while code mods
+  are installed (one switched on during the game may have it; reported once at
+  registration), and a CompileScript or lambda handle not given out yet. Removing a
+  handler is not checked. SetGameMainLoopCallback has its own refusal
+  (`Game::main_loop_callable`).
 
 ## 4. SetEventHandlerAlt (xNVSE 6.2.8)
 

@@ -1137,6 +1137,11 @@ impl Runtime {
         rt
     }
 
+    /// Monotonic counter incremented when a save restore commits (unchanged on failed loads).
+    pub fn session_epoch(&self) -> u64 {
+        self.session_epoch
+    }
+
     /// [`Runtime::children`] built over `refs` again (tests whose played world is not the
     /// runtime's own).
     #[cfg(test)]
@@ -1204,6 +1209,17 @@ impl Runtime {
         let stand_in = World::new(sim.forms, sim.refs, world.config());
         // A refused snapshot must not drain the active game's session.
         let mut restored = Game::restore(data, world, cfg, &s)?;
+        // The world's session edits (game settings, leveled lists, base containers, zone
+        // overrides changed by script) last for the run, not in the save
+        // (`fnv_sim::world::WorldSession`). Empty here as the game's session is: a load
+        // while playing starts a new run (`crate::save` module notes), where
+        // GetGameRestarted is true again and scripts make their session edits anew; kept
+        // for a restore within a run, and from start-menu frames. Handed over once the
+        // snapshot is taken and before the game's session: `put_session` pins the loaded
+        // actors the save has no leveled pins for at the levels this world reads (zone
+        // overrides, level-modifier settings), as the runner's save and load does
+        // (#8384).
+        restored.world.put_session(sim.world.take_session());
         let session = self.game.take_session();
         restored.put_session(session);
         // Preserve the host's separate-player-model mode across save restores so
@@ -1229,14 +1245,10 @@ impl Runtime {
         // The engine's seats are not saved, so a load stands the player and every NPC up
         // (docs/design/save-load.md §3.4): `Game::restore` clears each saved furniture use,
         // or GetSitting and its kin go on reading the seat (#1573, #2797).
-        let mut world = std::mem::replace(&mut self.game.world, stand_in);
-        // The world's session edits (game settings, leveled lists, base containers changed
-        // by script) last for the run, not in the save (`fnv_sim::world::WorldSession`).
-        // Empty here as the game's session is: a load while playing starts a new run
-        // (`crate::save` module notes), where GetGameRestarted is true again and scripts
-        // make their session edits anew; kept for a restore within a run.
-        world.put_session(sim.world.take_session());
-        sim.world = world;
+        sim.world = std::mem::replace(&mut self.game.world, stand_in);
+        // The leveled pins are in place: the save's (`Game::restore`), and those of the
+        // loaded actors it had none for, pinned by `put_session` above on this same world
+        // with both sessions back (#8384).
         sim.world.set_inventory_sources(inventory_sources(data, sim, &self.game));
         self.opening_pending = false;
         self.new_game_files = false;
@@ -3820,7 +3832,8 @@ pub(crate) fn run_scripts(
         rt.game.loading = loading;
         rt.game.player.live_capsule = player_capsule.map(|c| [c.radius, c.height]);
         if !rt.game.paused() {
-            crate::script_trigger::update(rt, &play, &phys, assets.as_deref(), player_capsule, joining.is_some());
+            let objects = crate::script_trigger::objects_on_traps(&rt.triggers, &rt.game, &mut phys);
+            crate::script_trigger::update(rt, &play, &phys, assets.as_deref(), player_capsule, joining.is_some(), &objects);
             if let Some(contacts) = crate::phys::itr_contacts::collect(&rt.game, &mut phys, &rt.triggers.inside) {
                 with_ray_caster(&mut phys, &play.0, location.world, || rt.game.update_itr_contacts(contacts));
             } else {
@@ -4644,6 +4657,251 @@ mod restore_tests {
         assert_eq!(rt.game.furniture_use(ACTOR), None, "the NPC stands");
         assert_eq!(rt.game.furniture_use(FormId::PLAYER_REF), None, "the player stands");
         assert!(!rt.game.furniture_used_by_other(FormId::PLAYER_REF, MARKER), "the seat is free");
+    }
+
+    #[test]
+    fn start_menu_actor_list_edit_survives_restore_save() {
+        use fnv_esm::raw::{write_subrecords, Subrecord};
+
+        const ALPHA_TOKEN: u32 = 0x951;
+        const BETA_TOKEN: u32 = 0x952;
+        const ALPHA_CITIZEN: u32 = 0x801;
+        const BETA_CITIZEN: u32 = 0x802;
+        const ALPHA_CRITTER: u32 = 0x811;
+        const BETA_CRITTER: u32 = 0x812;
+        const CITIZEN_POOL: u32 = 0x821;
+        const CRITTER_POOL: u32 = 0x831;
+        const PATCH_SCRIPT: u32 = 0x900;
+        const PATCH_QUEST: u32 = 0x901;
+        const CELL_ALPHA: u32 = 0xA00;
+        const LOADED_CRITTER: u32 = 0xA11;
+        const LOADED_CITIZEN: u32 = 0xA21;
+
+        let sub = |sig: &[u8; 4], data: Vec<u8>| Subrecord { sig: *sig, data, extended: false };
+        let z = |s: &str| [s.as_bytes(), &[0]].concat();
+        let rec = |sig: &[u8; 4], id: u32, subs: &[Subrecord]| {
+            let body = write_subrecords(subs);
+            [&sig[..], &(body.len() as u32).to_le_bytes(), &[0; 4], &id.to_le_bytes(), &[0; 4], &15u16.to_le_bytes(), &[0; 2], &body].concat()
+        };
+        let grup = |label: [u8; 4], gtype: i32, body: &[u8]| {
+            [&b"GRUP"[..], &((24 + body.len()) as u32).to_le_bytes(), &label, &gtype.to_le_bytes(), &[0; 8], body].concat()
+        };
+        let top = |sig: &[u8; 4], body: &[u8]| grup(*sig, 0, body);
+        let actor = |sig: &[u8; 4], id: u32, edid: &str, token: u32| {
+            rec(sig, id, &[sub(b"EDID", z(edid)), sub(b"CNTO", [token.to_le_bytes(), 1i32.to_le_bytes()].concat())])
+        };
+        let lvlo = |entry: u32| {
+            [1u16.to_le_bytes().to_vec(), vec![0; 2], entry.to_le_bytes().to_vec(), 1u16.to_le_bytes().to_vec(), vec![0; 2]].concat()
+        };
+        let list = |sig: &[u8; 4], id: u32, edid: &str, entry: u32| {
+            rec(sig, id, &[sub(b"EDID", z(edid)), sub(b"LVLD", vec![0]), sub(b"LVLF", vec![0]), sub(b"LVLO", lvlo(entry))])
+        };
+        let placed_ref = |sig: &[u8; 4], id: u32, base: u32| {
+            rec(sig, id, &[sub(b"NAME", base.to_le_bytes().to_vec()), sub(b"DATA", vec![0; 24])])
+        };
+
+        // Minimal valid SCDA stub + extender SCTX so Auto mode compiles the MenuMode 1013 block.
+        let scda: Vec<u8> = [
+            0x1Du16.to_le_bytes().as_slice(),
+            &0u16.to_le_bytes(),
+            &0x10u16.to_le_bytes(),
+            &6u16.to_le_bytes(),
+            &0u16.to_le_bytes(),
+            &4u32.to_le_bytes(),
+            &0x11u16.to_le_bytes(),
+            &0u16.to_le_bytes(),
+        ]
+        .concat();
+        let mut schr = vec![0u8; 4];
+        schr.extend(0u32.to_le_bytes());
+        schr.extend((scda.len() as u32).to_le_bytes());
+        schr.extend(0u32.to_le_bytes());
+        schr.extend(1u16.to_le_bytes()); // Quest script
+        schr.extend(1u16.to_le_bytes());
+        let sctx = b"scn StartMenuPatchScript\n\
+string_var sMarker\n\
+Begin MenuMode 1013\n\
+    if GetGameRestarted\n\
+        LeveledListReplaceForm CritterPool AlphaCritter BetaCritter\n\
+        LeveledListReplaceForm CitizenPool AlphaCitizen BetaCitizen\n\
+    endif\n\
+End\n";
+        let scpt = rec(
+            b"SCPT",
+            PATCH_SCRIPT,
+            &[sub(b"EDID", z("StartMenuPatchScript")), sub(b"SCHR", schr), sub(b"SCDA", scda), sub(b"SCTX", sctx.to_vec())],
+        );
+        let qust = rec(
+            b"QUST",
+            PATCH_QUEST,
+            &[
+                sub(b"EDID", z("StartMenuPatchQuest")),
+                sub(b"SCRI", PATCH_SCRIPT.to_le_bytes().to_vec()),
+                sub(b"DATA", [1u8, 50, 0, 0, 0, 0, 0, 0].to_vec()), // bit 0 = Start game enabled
+            ],
+        );
+        let cell_alpha = [
+            rec(b"CELL", CELL_ALPHA, &[sub(b"EDID", z("CellAlpha")), sub(b"DATA", vec![1])]),
+            grup(
+                CELL_ALPHA.to_le_bytes(),
+                6,
+                &grup(
+                    CELL_ALPHA.to_le_bytes(),
+                    9,
+                    &[placed_ref(b"ACRE", LOADED_CRITTER, CRITTER_POOL), placed_ref(b"ACHR", LOADED_CITIZEN, CITIZEN_POOL)].concat(),
+                ),
+            ),
+        ]
+        .concat();
+        let bytes = [
+            rec(b"TES4", 0, &[sub(b"HEDR", [1.34f32.to_le_bytes(), 0i32.to_le_bytes(), 0x800u32.to_le_bytes()].concat())]),
+            top(b"MISC", &[rec(b"MISC", ALPHA_TOKEN, &[sub(b"EDID", z("AlphaToken"))]), rec(b"MISC", BETA_TOKEN, &[sub(b"EDID", z("BetaToken"))])].concat()),
+            top(b"NPC_", &[actor(b"NPC_", ALPHA_CITIZEN, "AlphaCitizen", ALPHA_TOKEN), actor(b"NPC_", BETA_CITIZEN, "BetaCitizen", BETA_TOKEN)].concat()),
+            top(b"CREA", &[actor(b"CREA", ALPHA_CRITTER, "AlphaCritter", ALPHA_TOKEN), actor(b"CREA", BETA_CRITTER, "BetaCritter", BETA_TOKEN)].concat()),
+            top(b"LVLN", &list(b"LVLN", CITIZEN_POOL, "CitizenPool", ALPHA_CITIZEN)),
+            top(b"LVLC", &list(b"LVLC", CRITTER_POOL, "CritterPool", ALPHA_CRITTER)),
+            top(b"SCPT", &scpt),
+            top(b"QUST", &qust),
+            top(b"CELL", &grup(0i32.to_le_bytes(), 2, &grup(0i32.to_le_bytes(), 3, &cell_alpha))),
+        ]
+        .concat();
+        let plugin = fnv_esm::Plugin::parse(&bytes, "StartMenuLeveled.esm".into()).unwrap();
+        let mut state = ScriptState::over_plugins(&[plugin]);
+        let mut rt = state.rt.take().unwrap();
+        let (forms, refs) = (rt.game.world.forms, rt.game.world.placed);
+        let mut sim = SimState { forms, refs, world: World::new(forms, refs, fnv_sim::SimConfig::default()) };
+
+        // Save snapshot made before the start-menu script edited the lists, with CellAlpha loaded.
+        let save = {
+            let mut pre = Game::new(rt.game.data, World::new(forms, refs, fnv_sim::SimConfig::default()), rt.game.cfg);
+            pre.loaded_cells.insert(FormId(CELL_ALPHA));
+            pre.snapshot()
+        };
+
+        // Start-menu phase: start-game-enabled quest runs in MenuMode 1013 under GetGameRestarted.
+        with_world(&mut rt, &mut sim, |rt| {
+            rt.game.new_game();
+            assert!(rt.game.other.lev_actors.is_empty());
+            rt.game.page_tick(1013);
+        });
+        assert!(rt.game.other.lev_actors.contains_key(&FormId(CRITTER_POOL)));
+        assert!(rt.game.other.lev_actors.contains_key(&FormId(CITIZEN_POOL)));
+
+        // Restoring the save must preserve the start-menu LVLC/LVLN edits and apply them to
+        // display_base, runtime_template_source, inventory sources, and loaded actor pins.
+        rt.restore_save(&mut sim, save).unwrap();
+
+        let at = fnv_sim::zones::LevelAt::plain(1);
+        assert!(rt.game.other.lev_actors.contains_key(&FormId(CRITTER_POOL)));
+        assert!(rt.game.other.lev_actors.contains_key(&FormId(CITIZEN_POOL)));
+        assert_eq!(rt.game.display_base(FormId(CRITTER_POOL), FormId(LOADED_CRITTER)), FormId(BETA_CRITTER));
+        assert_eq!(rt.game.display_base(FormId(CITIZEN_POOL), FormId(LOADED_CITIZEN)), FormId(BETA_CITIZEN));
+        assert_eq!(
+            rt.game.runtime_template_source(FormId(CRITTER_POOL), FormId(LOADED_CRITTER), at, |d| d.template_stats).map(|(id, _)| id),
+            Some(FormId(BETA_CRITTER)),
+        );
+        assert_eq!(
+            rt.game.runtime_template_source(FormId(CITIZEN_POOL), FormId(LOADED_CITIZEN), at, |d| d.template_stats).map(|(id, _)| id),
+            Some(FormId(BETA_CITIZEN)),
+        );
+        assert_eq!(sim.world.item_count(FormId(LOADED_CRITTER), FormId(BETA_TOKEN)).unwrap(), 1);
+        assert_eq!(sim.world.item_count(FormId(LOADED_CRITTER), FormId(ALPHA_TOKEN)).unwrap(), 0);
+        assert_eq!(sim.world.item_count(FormId(LOADED_CITIZEN), FormId(BETA_TOKEN)).unwrap(), 1);
+        assert_eq!(sim.world.item_count(FormId(LOADED_CITIZEN), FormId(ALPHA_TOKEN)).unwrap(), 0);
+        assert_eq!(
+            rt.game.pinned_actor_picks().get(&FormId(LOADED_CRITTER)).and_then(|m| m.get(&FormId(CRITTER_POOL))).copied(),
+            Some(Some(FormId(BETA_CRITTER))),
+        );
+        assert_eq!(
+            rt.game.pinned_actor_picks().get(&FormId(LOADED_CITIZEN)).and_then(|m| m.get(&FormId(CITIZEN_POOL))).copied(),
+            Some(Some(FormId(BETA_CITIZEN))),
+        );
+    }
+
+    /// #8384: a load pins the loaded actors a save has no pins for (an older save) at the
+    /// level the played world reads with its session back: a level-modifier setting a
+    /// start-menu frame changed raises the actor's level, so its pick is the higher entry.
+    #[test]
+    fn restore_save_pins_unsaved_actors_at_the_world_sessions_level() {
+        use fnv_esm::raw::{write_subrecords, Subrecord};
+
+        const LOW_CRITTER: u32 = 0x811;
+        const HIGH_CRITTER: u32 = 0x812;
+        const CRITTER_POOL: u32 = 0x831;
+        const BOSS_MULT: u32 = 0x960;
+        const CELL_ALPHA: u32 = 0xA00;
+        const BOSS_CRITTER: u32 = 0xA11;
+
+        let sub = |sig: &[u8; 4], data: Vec<u8>| Subrecord { sig: *sig, data, extended: false };
+        let z = |s: &str| [s.as_bytes(), &[0]].concat();
+        let rec = |sig: &[u8; 4], id: u32, subs: &[Subrecord]| {
+            let body = write_subrecords(subs);
+            [&sig[..], &(body.len() as u32).to_le_bytes(), &[0; 4], &id.to_le_bytes(), &[0; 4], &15u16.to_le_bytes(), &[0; 2], &body].concat()
+        };
+        let grup = |label: [u8; 4], gtype: i32, body: &[u8]| {
+            [&b"GRUP"[..], &((24 + body.len()) as u32).to_le_bytes(), &label, &gtype.to_le_bytes(), &[0; 8], body].concat()
+        };
+        let top = |sig: &[u8; 4], body: &[u8]| grup(*sig, 0, body);
+        let lvlo = |level: u16, entry: u32| {
+            [level.to_le_bytes().to_vec(), vec![0; 2], entry.to_le_bytes().to_vec(), 1u16.to_le_bytes().to_vec(), vec![0; 2]].concat()
+        };
+        // Level 1: LowCritter; level 10: HighCritter. Made-up values throughout.
+        let pool = rec(
+            b"LVLC",
+            CRITTER_POOL,
+            &[sub(b"EDID", z("CritterPool")), sub(b"LVLD", vec![0]), sub(b"LVLF", vec![0]), sub(b"LVLO", lvlo(1, LOW_CRITTER)), sub(b"LVLO", lvlo(10, HIGH_CRITTER))],
+        );
+        // The Boss level modifier (XLCM 3) at the setting's record value 2: level 1 reads
+        // the list at 2 (LowCritter); the session's 10 reads it at 10 (HighCritter).
+        let boss = rec(
+            b"ACRE",
+            BOSS_CRITTER,
+            &[sub(b"NAME", CRITTER_POOL.to_le_bytes().to_vec()), sub(b"XLCM", 3i32.to_le_bytes().to_vec()), sub(b"DATA", vec![0; 24])],
+        );
+        let cell_alpha = [
+            rec(b"CELL", CELL_ALPHA, &[sub(b"EDID", z("CellAlpha")), sub(b"DATA", vec![1])]),
+            grup(CELL_ALPHA.to_le_bytes(), 6, &grup(CELL_ALPHA.to_le_bytes(), 9, &boss)),
+        ]
+        .concat();
+        let bytes = [
+            rec(b"TES4", 0, &[sub(b"HEDR", [1.34f32.to_le_bytes(), 0i32.to_le_bytes(), 0x800u32.to_le_bytes()].concat())]),
+            top(b"GMST", &rec(b"GMST", BOSS_MULT, &[sub(b"EDID", z("fLeveledActorMultBoss")), sub(b"DATA", 2.0f32.to_le_bytes().to_vec())])),
+            top(
+                b"CREA",
+                &[rec(b"CREA", LOW_CRITTER, &[sub(b"EDID", z("LowCritter"))]), rec(b"CREA", HIGH_CRITTER, &[sub(b"EDID", z("HighCritter"))])].concat(),
+            ),
+            top(b"LVLC", &pool),
+            top(b"CELL", &grup(0i32.to_le_bytes(), 2, &grup(0i32.to_le_bytes(), 3, &cell_alpha))),
+        ]
+        .concat();
+        let plugin = fnv_esm::Plugin::parse(&bytes, "SessionLevel.esm".into()).unwrap();
+        let mut state = ScriptState::over_plugins(&[plugin]);
+        let mut rt = state.rt.take().unwrap();
+        let (forms, refs) = (rt.game.world.forms, rt.game.world.placed);
+        let mut sim = SimState { forms, refs, world: World::new(forms, refs, fnv_sim::SimConfig::default()) };
+
+        // A save with CellAlpha loaded and no pins (as an older save), no level fixed.
+        let save = {
+            let mut pre = Game::new(rt.game.data, World::new(forms, refs, fnv_sim::SimConfig::default()), rt.game.cfg);
+            pre.loaded_cells.insert(FormId(CELL_ALPHA));
+            assert_eq!(pre.display_base(FormId(CRITTER_POOL), FormId(BOSS_CRITTER)), FormId(LOW_CRITTER), "the record's share");
+            pre.snapshot()
+        };
+        assert!(save.actor_picks.is_empty());
+
+        // A start-menu frame changes the setting: a world session edit.
+        with_world(&mut rt, &mut sim, |rt| {
+            rt.game.world.change_setting("fLeveledActorMultBoss", fnv_sim::settings::Setting::Float(10.0)).unwrap();
+        });
+
+        rt.restore_save(&mut sim, save).unwrap();
+        assert_eq!(sim.world.setting_f32("fLeveledActorMultBoss"), Some(10.0), "the session's setting is kept");
+        assert_eq!(
+            rt.game.pinned_actor_picks().get(&FormId(BOSS_CRITTER)).and_then(|m| m.get(&FormId(CRITTER_POOL))).copied(),
+            Some(Some(FormId(HIGH_CRITTER))),
+            "pinned at the session's level, not the record's",
+        );
+        assert_eq!(rt.game.display_base(FormId(CRITTER_POOL), FormId(BOSS_CRITTER)), FormId(HIGH_CRITTER));
     }
 }
 

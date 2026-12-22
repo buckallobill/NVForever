@@ -1538,8 +1538,11 @@ removed the effect or striped the road's lip. Rocks stay subtle with it; that wa
   of texels stretches down the face. `S = smoothstep(cos 80°, cos 60°, u)`, with `u` the
   absolute cosine between the mesh face's geometric normal and up: whole up to 60 degrees
   from horizontal, 0 from 80 degrees. The geometric normal is the cross product of the
-  world position's screen derivatives, taken at the top of the fragment before any
-  discard, not the interpolated vertex normal, which smoothing tilts towards up on a lip;
+  position's screen derivatives (of the camera-relative position on world axes, the
+  same change per pixel without the absolute f32 position's steps far from the origin:
+  nif_material.wesl `camera_p`, #8261's siblings; of the absolute position in a shader with
+  the ray-traced lighting compiled in, #8437), taken at the top of the fragment before
+  any discard, not the interpolated vertex normal, which smoothing tilts towards up on a lip;
   where the derivatives are parallel (a face seen edge-on) the vertex normal stands in.
   `S` multiplies every contact shape's weight, and the weight view shows it
   (`nif_surface_blend.rs::face_up`, `steepness_fade`; `nif_surface_bindings.wesl`
@@ -1818,6 +1821,28 @@ change), with each ready line, every 600 skipped frames and at the stop; at most
 `verify shape-trigger` lines per signal name the model, shape index and reasons of a shape
 that fired it.
 
+**The known-crash rule (#8607)** [design, a stopgap until the pass that hangs is found:
+`mesh_blend_rule.rs`; the cards and versions: nvf_settings_layout `known_crash::mesh_blend`]:
+the row turns nothing on where the adapter is an RDNA3 or RDNA4 card by its PCI device ID, the
+build is Windows' (not under Wine or Proton) and the driver's text names AMD's LLPC compiler
+and a version from 26.10.44 to 26.12.1. It is asked once, before the row can start the blend.
+The row is greyed with the ray-traced rows' words (#8069, rtgi-entry.md "The device"), and
+the same key, `rt-ignore-known-crash=1`, admits the adapter; the test aid does too.
+- [observed: #8607, player logs and a Radeon 780M, 17 and 22 Dec 2026] The device was lost
+  0.4 to 22 s after the blend was ready, on an RX 9070 XT (26.10.44, 26.11.2), an RX 7900 GRE
+  (26.11.2), an RX 7600 (26.12.1) and the 780M (26.11.2; this row alone on: a time-out every
+  frame). An RX 6600, an RX 5600 XT and NVIDIA cards ran with it.
+- [hypothesis] The other cards of the two generations and the versions in between fail alike,
+  and the 26.10.44 run's compiler was LLPC (the issue does not say).
+- Not covered: later drivers (none seen yet), RDNA 3.5, and Linux, where one loss on an
+  RX 6800 XT under RADV is only weakly linked to the blend.
+- [observed: #9542] Two RX 9070 XT runs that stayed on FSR kept the blend on for 3.5 and 5 h
+  with no loss, so 4x multisampling may be a condition [hypothesis]. The rule does not ask it.
+- A device lost while the blend is on, on a card of the two generations and any driver, has
+  `Blend meshes into ground was on, on a card with a known crash (issue #8607)` in its crash
+  report's message, so it is grouped apart from other losses (player-reports.md §3.2). It
+  says that the blend was on, not that it was the cause.
+
 **Off** [design: `mesh_terrain_blend.rs::BlendGate`, `close_gate`;
 `terrain_surface.rs::SurfaceBakePlugin`; vendored bevy_pbr `MaterialGate` and bevy_render
 `ErasedRenderAssetPlugin::gated`, engine/vendor/README.md]: both material types, the
@@ -1830,7 +1855,7 @@ fallback buffer exists for them, the bake view is not extracted, the draw functi
 Bevy's own, round 10b's mip pipeline does not exist, and the receipt and span systems do not run (they need a bake view in the
 render world). Nothing is captured, baked, allocated or logged. What still runs that main
 does not have, every frame: `follow_setting` (the aid and the row compared with what is
-drawn); the run conditions themselves, an atomic load for each gated system or group, a
+drawn); the resource check that keeps the known-crash rule's question to one frame; the run conditions themselves, an atomic load for each gated system or group, a
 resource check for each material type's opening and closing and for putting the draw
 functions back, and an empty-query check for the receipt and span systems (the span
 systems' once per view); and bevy_asset's tracking systems of the two asset types, whose
@@ -3587,12 +3612,16 @@ behaviour; the code is `engine/nvforever/src/full_detail.rs`.
   on the same route; with the ring at 9 x 9 they must match the ring-off run's.
 - **Drawn**: STAT, SCOL and MSTT references (a moveable static with its idle sequence
   playing, nothing else of its rig, its pose never published to physics), SpeedTrees
-  (their generated geometry, else their billboard), and every other reference with a
+  (their generated geometry, else their billboard), DOOR references (#9487: a full
+  building without its door shows an empty doorway; never left out by the size cut of the
+  outermost cells, `may_cut`), and every other reference with a
   model flagged visible when distant (REFR record flag 0x8000 [documented: GECK wiki
   "Reference", GetReferenceFlag]), as plain static scenery: the model's shapes as stored,
   no rig, light source, emitter, stored pose or collision. A moveable static's idle stands
   still while its ring cell draws nothing (spawning, standing by fully under a loaded
-  cell). Trees: the ring draws exactly the trees the distant billboards draw, by one shared
+  cell). A door is drawn as its model is stored, shut for nearly every door
+  ([doors.md](../spec-notes/doors.md) §1): one standing open is drawn shut until its cell
+  loads. Trees: the ring draws exactly the trees the distant billboards draw, by one shared
   rule (treelod.rs `distant_tree_ref`: a TREE with a SpeedTree, no imposter, no primitive,
   enabled at the start, at its authored place), and the billboards crossfade with ring
   cells' trees as with loaded cells' (treelod.rs reads `DrawnCells`). Sharing the rule
@@ -3625,7 +3654,7 @@ behaviour; the code is `engine/nvforever/src/full_detail.rs`.
   shape) leaves the old copy in place.
 - **Left out** [design]: imposters (drawn by region), primitives, markers, deleted
   references, actors, light sources, sounds, placed and cell water (distant water keeps
-  covering ring cells), grass, and non-flagged activators, doors, containers, furniture,
+  covering ring cells), grass, and non-flagged activators, containers, furniture,
   terminals and items.
 - **Kept segments**: a cell keeps its LOD segment while a flagged reference in it is not
   drawn here: an actor, placed water (types the ring never draws, kept for good and never
@@ -4844,6 +4873,50 @@ and names its functions `vc_m2_*`); a run draws with it and nothing else.
     done: a temporal filter, the cost of the light volume's reads, the moon, local lights, FSR's reactive
     mask and the jitter offset, a whole-frame time against a frame without the light. Smoke:
     `volumetric-light`, `-taa`, `-fsr`, `-night`, `-off`, `-row`, `-clouds`.
+  - *One fog curve on the CPU* (#6469, "One medium for the air", Display side, slice D1; type-checked
+    only, nothing run or pictured). One curve type and one weather-fog decode, with no change to any
+    result, bit for bit [design].
+    - What is one now [documented: fog.rs, medium_air.rs, heat_haze.rs, medium_air_grid.rs, aerial.rs,
+      haze.rs, night_sky.rs, shafts.rs]: the type `fog::FogCurve` (near, far, power, strength), which
+      medium_air.rs's `AirFog` names; its two steps, `fog::span_t` (the normalised distance, `GAME_FOG`'s
+      `fog_t`) and `fog::power_step` (t^power above 0, else 0), from which `fog::share`, medium_air.rs
+      `fog_share` and heat_haze.rs `fog_share` are built (night_sky.rs `haze_share` and haze.rs `weight`
+      call `fog::share`); the camera fog's decode, `FogCurve::from_distance_fog`, which medium_air_grid.rs
+      `camera_air_fog` calls; and the weather's fog (`--fog` in place of `SkyState::fog`, with
+      `SkyState::fog_power`), `fog::weather_curve`, `None` without fog, read by aerial.rs, haze.rs,
+      night_sky.rs and shafts.rs: four of the six identical copies of that decode.
+    - Every reader keeps its own guards, unified in a later slice [design]: fog.rs `share` reads a
+      power not above 0 as 1; medium_air.rs `fog_share` leaves the power as it is, gives its literal 0
+      before the strength (+0 for a negative strength, where `share` x strength would give -0) and 0 for
+      a result that is not finite; heat_haze.rs reads a power that is not finite or not above 0 as 1 and
+      a normalised distance that is not a number (inf / inf among others) as thick fog, 1; night_sky.rs
+      holds near at 0 or above and far at near + 1 or above first [documented: those files].
+      fog_parity_tests.rs compares each with a copy of its body as it was (main 16a0b0159b) by `to_bits`,
+      over a grid with NaN and ±inf in every input, powers at and below 0 and a strength axis, and the
+      weather decode on skies with no fog (with powers of 1 and other than 1), a plain weather, fades
+      (between two fogs, into and out of no fog), `--fog`, a script's SetWeatherTraitNumeric fog and a
+      code mod's fog. `the_grid_pins_every_guard` checks that each guard of the old bodies, changed,
+      gives other bits somewhere on that grid, so a parity test cannot pass over a changed guard.
+    - Both curves stay as they are [design]: the weather's (`weather_curve`: haze, aerial perspective,
+      shafts, night sky) and the camera fog's, to which sky.rs `apply_cell_fog_scaled` applies a visual
+      preset's `fog_density`: other than 1, the near (held at 0 or above) and the far times
+      1 / `fog_density`, the far kept at least 1 beyond the near; at or below 1e-4, or not a number, the
+      fog cleared by an alpha of 0 with the weather's near and far kept. The light in the air reads the
+      camera fog's [documented: sky.rs, medium_air_grid.rs].
+    - Left as they are [documented: the files named]: sky.rs's own two copies of the weather decode (the
+      fog uniform's and the fog log line's), which move in slice D2 so that this one leaves sky.rs alone;
+      heat_haze.rs `traits` and sky.rs `physical_sky_clearness`, which read the weather record's fog
+      (`Weather::fog_at`) and so miss a script's fog and a code mod's, a fix of its own (#8598);
+      distant_lights.rs, which reads `SkyState::fog` without `--fog`, and codemod_weather.rs, which reads it
+      as its base; medium_air_local.rs's near-fog weight, a curve of its own (the power held at 0.25 or
+      above, read at 2,000 units); nvf-assets reflection_room.rs's copy of `fog::share` (that crate cannot
+      depend on nvforever; reflection_sky's test holds the two within 1e-6); water.rs's opacity ramp,
+      which is the water's, not the fog's; every shader's curve (slice D3); and night_sky.rs's cache key,
+      which leaves out the script and code-mod fog (while time stands still, a change to either leaves
+      the night sky's haze as it was).
+      The source test `no_live_code_decodes_the_weather_fog_or_spans_the_curve_elsewhere`
+      (fog_parity_tests.rs) fails when, in code that is not a test, the weather decode appears outside
+      fog.rs and sky.rs, or the curve's span outside fog.rs and the readers named here.
 - **What follows the weather** (from `SkyState` and the cover every frame, through weather
   fades: no weather names, no per-weather result kept): the amount (so the threshold, the types and the
   share of sky move smoothly through a fade), the drift (the layers' ONAM speeds along the wind, as the
@@ -6502,7 +6575,7 @@ limit, occlusion culling, and the World and Animation rows.
 | `grass` | grass lit with its own weights on the ambient and sun parts of the display sum (`GrassConfig::light`, the `--grass-light` option, not a record value); it casts no shadow | different: weights (1, 1) and canopy shading: tuft normals that lean with the wind, each plant's tint varied a little, the root darker. It casts for the sun and moon only, into the first cascade only (not for lamps, the flashlight or the arms' shade light). Without Subsurface scattering, backlit translucency and rim sheen come from each directional light not more than a little below the horizon (skipped where `L.y <= -0.05`), each shaded by its cascade shadow, Bevy's contact shadow and, for the outdoor sun, the sun visibility, as in the loop; but the occlusion pass's contact shadow goes on directional light index 0 of a world view (`i == 0u`), where the loop puts it on the key light marked by its flag bit (#6217). With it on, the loop's foliage transmission from every light (lamps too) replaces them, and direct diffuse is ×0.78 (#6127) | grass.rs:115-125, :218, :379, :449, :458-466, :631, :650-654; main.rs:2571; grass.wesl:173-176, :185-191, :221-228, :235-236, :244-293; vendor bevy_pbr pbr_functions.wesl contact shadow hook (`NVF_AMBIENT_OCCLUSION`); sky.rs:2446-2448; light_shadow_casters.rs:197, :223; player_body.rs:455; vendor bevy_pbr pbr_functions.wesl `NVF_LIGHTS_SSS` hooks; nvf-assets nif_material.rs:563-569 |
 | `anisotropic` | 16x in place of 8x on the game's textures; Bevy's default sampler 16x in place of none, set at the start | same | graphics.rs:803; settings.rs:1759; main.rs:2427-2434 |
 | `authored-materials` | pack maps shade surfaces; metallic factor 1 only while the run's reflections switch is on (else 0), held at 0 in any view without a cube | different: metallic factor 1 with Reflections off too (`NVF_PBR_METAL`), with the same hold in a view without a cube and the metal gain in one that has it, which here includes the sky's image-based light | nvf-assets authored.rs:830-832; nif_material.rs:459-461, :1165; nif_material.wesl:134-136, :1369-1374, :1437 |
-| `authored-reflections` | the run's switch is on with the row and Authored materials (opt-in def, metallic 1); the world camera's cube is made only where the mount has an authored set with an `_orm`; it reaches authored materials only | different: on only where the mount has an authored set with an `_orm`. The pairing edit then goes into every view's loop, and once the cube is ready (gate installed) the world view keeps the sky's diffuse image-based light with the cube's specular paired onto it (#6124): authored materials read the cube, every other surface reflects the sky's diffuse cube along its reflection. That view, its sky diffuse included, stays at `light_unit()` under any visual preset. The cube is made from the directional light (sun, moon or interior light) encoded back to display values, with Physical's gain on it divided out (#5133), and outdoors its sky and sun lobe through Tony McMapface's inverse, so the view's curve gives the dome back. The row's Scene (#6035) adds no capture here and reflects as Sky and room does (scene_cube.rs `run_mode`) | reflection_sky.rs:219-222, :1021-1023, :1029-1045, :1172-1186, :1191-1192, :1218-1228; main.rs:2373-2379; nvf-assets authored.rs:1246-1252; physical_ibl.rs:1328-1343, :1353-1359, :1446-1477; nvf-assets reflection_cube.rs:454-469; lights.rs:316-317, :397-409; vendor bevy_pbr pbr_functions.wesl `NVF_LIGHTS_DISPLAY` gate and `NVF_LIGHTS_PAIRING` |
+| `authored-reflections` | the run's switch is on with the row and Authored materials (opt-in def, metallic 1); the world camera's cube is made only where the mount has an authored set with an `_orm`; it reaches authored materials only | different: on only where the mount has an authored set with an `_orm`. The pairing edit then goes into every view's loop, and once the cube is ready (gate installed) the world view keeps the sky's diffuse image-based light with the cube's specular paired onto it (#6124): authored materials read the cube, every other surface reflects the sky's diffuse cube along its reflection. That view, its sky diffuse included, stays at `light_unit()` under any visual preset. The cube is made from the directional light (sun, moon or interior light) encoded back to display values, with Physical's gain on it divided out (#5133), and outdoors its sky and sun lobe through Tony McMapface's inverse, so the view's curve gives the dome back. With the row's Scene (#6035) the scene capture is installed here too since #6467 slice 3a: the bound capture takes the synthetic cube's specular place beside the sky's diffuse light, and the capture camera holds the sky's pair (§3.29; scene_cube.rs `run_mode`) | reflection_sky.rs:219-222, :1021-1023, :1029-1045, :1172-1186, :1191-1192, :1218-1228; main.rs:2373-2379; nvf-assets authored.rs:1246-1252; physical_ibl.rs:1328-1343, :1353-1359, :1446-1477; nvf-assets reflection_cube.rs:454-469; lights.rs:316-317, :397-409; vendor bevy_pbr pbr_functions.wesl `NVF_LIGHTS_DISPLAY` gate and `NVF_LIGHTS_PAIRING` |
 | `screen-space-reflections` | (#6151, §3.28) where the world camera has a cube, authored materials' cube reflection replaced by what the depth march hits on the screen, by the surface buffer's weight; the view kept HDR | same pass and weight: the cube it replaces is the reflection cube paired onto the view (the world camera's `EnvironmentMapLight` specular, which is what the pass reads), and where the mount has no authored set with an `_orm` there is no cube and the pass does not run | surface_buffer/reflect.rs (`running`, `extract_cube`); surface_reflections.wesl; main.rs (`ssr_cube`); graphics.rs (`apply`, the HDR rule) |
 | `terrain-height-blend` | height-based layer blending (§3.12) | same | no `physical_pbr()` or `NVF_PHYSICAL_PBR` in its code (terrain.rs:634-642; terrain_weights.wesl); the landscape's own def: terrain.rs:679-683 |
 | `terrain-anti-tiling` | layer anti-tiling (§3.13) | same | no `physical_pbr()` or `NVF_PHYSICAL_PBR` in its code (terrain.rs:676-678; nvf-assets terrain_sampling.rs, terrain_sampling.wesl, terrain_pbr.wesl) |
@@ -7392,7 +7465,8 @@ scene_cube.rs the bound capture, `CapturedLight`; each synthetic cube its `Refle
 component) and one system at the end of PostUpdate, `write_lights`, gives each view the first
 available pair of its row. A source test (`environment_light/tests.rs`) fails when any other
 file of nvforever or nvf_assets constructs, takes mutably or removes the component. Slice 1
-changes no picture: the table is what the writers did between them.
+changes no picture: the table is what the writers did between them. Slice 3a (below) adds the
+scene capture under Physical lighting: two Physical rows, marked in the table.
 
 | Lighting | View | Reflections on [1] | Pairs, in order of preference |
 |---|---|---|---|
@@ -7401,10 +7475,12 @@ changes no picture: the table is what the writers did between them.
 | display values | world camera | yes, scene cube installed | scene capture (black diffuse, the shown cube), synthetic |
 | display values | scope lens, water mirror, capture camera | any | none |
 | display values | room probe | yes / no | synthetic / none |
-| Physical | world camera | yes | sky's diffuse + synthetic specular, the sky's pair, synthetic [2] |
+| Physical | world camera | yes, no scene cube | sky's diffuse + synthetic specular, the sky's pair, synthetic [2] |
+| Physical | world camera | yes, scene cube installed | sky's diffuse + scene capture, sky's diffuse + synthetic specular, the sky's pair, synthetic [2] (slice 3a) |
 | Physical | world camera | no | the sky's pair |
 | Physical | scope lens, water mirror | any | the sky's pair |
-| Physical | capture camera, room probe | any | none (neither exists) |
+| Physical | capture camera | any | the sky's pair (slice 3a; it exists only where the scene cube is installed) |
+| Physical | room probe | any | none (none exists, reflection_sky.rs `produce`) |
 | both | any other entity with a cube (the reflection field's camera A) | any | synthetic |
 
 [1] Reflections on authored materials not Off, Authored materials on and an authored set with
@@ -7420,9 +7496,13 @@ never get a light.
   synthetic pair once the gate is installed and the cube's last fill is on the GPU, or while the
   view keeps the cube it showed before (a latch, dropped when the view's cube is another): a view
   keeps its cube through a refill, and a fall-back from the capture shows the synthetic cube
-  whether or not its refill is written; the capture while scene_cube.rs has it bound on the view.
+  whether or not its refill is written; the capture while scene_cube.rs has it bound on the view
+  and the view has a cube; under Physical lighting the sky's diffuse with the capture needs the
+  sky's cubes and the reflection gate as well (without the gate's pairing edit every fragment
+  would add the view's specular, so every surface would mirror the scene).
 - **Intensity**: `light_unit()` on every pair holding a cube's specular; the sky's pair the
-  visual preset's scale, held at 1 above it (§3.25). Written only past a thousandth, or whenever
+  visual preset's scale, held at 1 above it (§3.25), except on the capture camera, which keeps
+  `light_unit()` under every preset (slice 3a, a design choice: below). Written only past a thousandth, or whenever
   it differs where the target is `light_unit()`; only the fields that differ are assigned, so a
   frame that keeps the light does not mark it changed (the capture's re-bind at every refresh no
   longer does either).
@@ -7448,6 +7528,51 @@ never get a light.
   `environment light: <view> <entity>: diffuse <d>, specular <s>, intensity <v> (was ...)` at each
   change of a view's pair (info on the world camera, debug on the others) and `environment light
   summary: ...` at exit.
+
+**Slice 3a: the scene capture under Physical lighting** [design]. The row's Scene installs the
+capture in either lighting (scene_cube.rs `run_mode` and `off_reason` take no lighting; the start
+line `scene cube: off (Physical lighting ...)` is gone). Two Physical rows change (the table
+above): with reflections on and the scene cube installed the world camera prefers the sky's
+diffuse with the bound capture, so a capture replaces only the synthetic specular and the sky's
+diffuse light stays; and the capture camera holds the sky's pair, so the scene it draws takes the
+sky's light as the main view does and authored metals in it reflect the sky's specular cube. No
+row of the capture camera holds the synthetic cube or a capture, and it carries no cube, so it
+never sees itself. With the display-value lighting nothing changes.
+
+- **The capture camera's intensity** is `light_unit()` under every visual preset, the unit of the
+  world camera whose cube is paired, so the captured scene's ambient is what the main view's
+  surfaces get; the water mirror's rule (the preset's scale, at most 1) would make a reflection of
+  a wall darker than the wall under a dimming preset. A design choice, not something the code
+  holds to the world camera's value: after a fall-back whose synthetic fill is not yet on the GPU
+  the world camera can hold the sky's pair at the preset's scale while faces still draw at the
+  unit.
+- **Units**: a bound capture needs no correction in either lighting (docs/spec-notes/
+  pbr-materials.md "Units": the arithmetic, and the known differences of the capture from the
+  main view under Physical lighting). The synthetic cube under Physical lighting holds display
+  values with the directional light's gain divided out (reflection_sky.rs `directional`), so the
+  two are in different units there.
+- **Switches stay instant** [design]: a fade runs only between two captures (one unit set). The
+  switches between the synthetic cube and a capture (a room's first capture, the room-change and
+  blend-failure fall-backs, the synthetic cube gone) are instant, as with the display-value
+  lighting; under Physical lighting each also changes the unit set, so it can show as a step in
+  the reflection's brightness [hypothesis on its size: not measured yet].
+- **The capture waits for its light**: under Physical lighting scene_cube.rs `drive` draws no face
+  until the capture camera holds its light, and logs `scene cube: still waiting for the capture
+  camera's environment light ...` once after 600 frames. A defensive guard: physical_ibl.rs
+  publishes the sky's cubes in the first frame's Update, before the light is written in
+  PostUpdate, so in the game the capture camera is lit in the frame it is made; only the table
+  would let a capture start on the black synthetic pair first (the wait for the synthetic cube
+  compares the specular alone).
+- **Sun shadows** stay out of the capture under Physical lighting too (§8.9 item 2).
+- **Log**: the paired line `...; paired with physical diffuse IBL)` is not logged on a fall-back
+  from a capture (environment_light.rs `tells_pairing`), so it keeps its meaning and count in
+  runs without the capture; the world camera's `environment light: world camera ...: diffuse sky,
+  specular captured, ...` comes at each bind and fall-back; the summary's `scene capture` count is
+  1 in a Physical run with the capture and 0 with the display-value lighting.
+- **Without a pack**, Physical lighting with Scene now installs the capture and waits, as the
+  display-value lighting does without a pack: the blend shader is loaded (its pipeline is queued
+  only at a first fade, scene_cube.rs `blend_cubes`), no camera is made, `scene cube: still waiting after 30 s ...` is logged, and the env-light aid's
+  line ends `scene capture: not available ...` in place of `none in this run`. No picture changes.
 
 ## 4. Tried and dropped
 

@@ -193,6 +193,11 @@ The light level decides most of the visual term, and its measure is a hypothesis
   player standing, walking, running and sneaking at set distances, lit and dark, and the
   game's values of the fSneak* settings (the masters may override the documented
   defaults; `Settings::read` takes them when present).
+  The distance and sound settings are read: fSneakMaxDistance 2500,
+  fSneakExteriorDistanceMult 2, fSneakDistanceAttenuationExponent 2, fSneakSoundsMult
+  1.6, fSneakSoundLosMult 0.1, iSoundLevelLoud / Normal / Silent 100 / 50 / 10, all as
+  ours [observed: capture o49a, 2026-12-21; observer check
+  9445-detection-settings-in-play].
   The fSneakCombatMod direction capture is taken: the sneaking, stationary player
   read higher to its own fighter and lower to one fighting someone else [observed:
   captures run15b_t1 and run15b_t2, 2026-11-15; actor-behaviour.md §2.1a; answered

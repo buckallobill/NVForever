@@ -361,7 +361,7 @@ pub(crate) struct MarkerShown {
 /// What a quest-marker row stands for: an active quest's target (its reference), or the player's
 /// custom marker (drawn from the same template [hypothesis: the original's capture shows it as
 /// wide as the quest markers, pipboy.md §5.3]).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum QuestRow {
     Target(u32),
     Custom,
@@ -369,10 +369,22 @@ enum QuestRow {
 
 /// What a waypoint node or a dotted line stands for: the start at the player's arrow, or a line's
 /// far end (the custom marker, a quest target by reference).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum NodeRow {
     Start,
     End(data::marker::LineTo, u32),
+}
+
+impl list::ReconcileKey for QuestRow {
+    fn hash_into<H: std::hash::Hasher>(&self, state: &mut H) {
+        std::hash::Hash::hash(self, state);
+    }
+}
+
+impl list::ReconcileKey for NodeRow {
+    fn hash_into<H: std::hash::Hasher>(&self, state: &mut H) {
+        std::hash::Hash::hash(self, state);
+    }
 }
 
 /// The World Map as written (`data::WorldParts` and the model's highlight box): the picture's
@@ -767,7 +779,7 @@ impl WorldRows {
 /// Make `rows` stand for `keys` in order under the tile at `parent` from `template`, named `name`
 /// (`list::reconcile`), only when the keys changed: a frame whose rows stand for the same records
 /// touches none [design: the markers are hundreds; their moves are writes, not rows].
-fn keep_rows<K: PartialEq + Clone>(ui: &mut Ui, parent: &str, template: &str, rows: &mut Vec<RowTile<K>>, keys: &[K], name: &str) -> Result<(), String> {
+fn keep_rows<K: list::ReconcileKey>(ui: &mut Ui, parent: &str, template: &str, rows: &mut Vec<RowTile<K>>, keys: &[K], name: &str) -> Result<(), String> {
     let same = rows.len() == keys.len() && rows.iter().zip(keys).all(|(r, k)| r.key == *k && ui.is_live(r.tile));
     if same {
         return Ok(());

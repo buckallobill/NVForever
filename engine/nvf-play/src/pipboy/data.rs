@@ -884,6 +884,27 @@ pub struct Input<'w, 's> {
     bindings: Option<Res<'w, Bindings>>,
 }
 
+impl Input<'_, '_> {
+    /// The page's mouse buttons: none while the pause menu is open over the Pip-Boy (#8986),
+    /// so its clicks do not reach the map or the lists under it, nor in the frame a key was
+    /// taken (`crate::pipboy::KeysTaken`): a click on the pause menu's Continue closes it
+    /// within the frame and takes the frame's input, and this page's system is not ordered
+    /// against the pause menu's, so it may run after with `Paused` already false (peer
+    /// review on #8999). [`crate::pad::PageKeys::held`] is both.
+    fn mouse_held(&self) -> bool {
+        self.keys.held()
+    }
+    fn mouse_pressed(&self, b: MouseButton) -> bool {
+        !self.mouse_held() && self.buttons.pressed(b)
+    }
+    fn mouse_just_pressed(&self, b: MouseButton) -> bool {
+        !self.mouse_held() && self.buttons.just_pressed(b)
+    }
+    fn mouse_just_released(&self, b: MouseButton) -> bool {
+        !self.mouse_held() && self.buttons.just_released(b)
+    }
+}
+
 /// The page's drawing tools.
 #[derive(SystemParam)]
 pub struct Tools<'w> {
@@ -1027,7 +1048,7 @@ pub fn draw(
     // again: the redraw replaced the hints and rows under the pointer every frame or two,
     // so the release fell on another node than the press and no click came (the
     // Challenges hint under a playing voice note, issue #2571).
-    let pressing = input.buttons.pressed(MouseButton::Left) || input.aid.click == 1;
+    let pressing = input.mouse_pressed(MouseButton::Left) || input.aid.click == 1;
     if added.get(body).is_err() && pressing && st.shown.as_ref().is_some_and(|s| meter_only_moved(s, &view)) {
         return;
     }
@@ -2024,7 +2045,7 @@ fn take_input(st: &mut DataState, tab: usize, l: &Lists, game: &mut Game, input:
         st.acts.push(Act::Button(ButtonKind::Challenges));
     }
     // The player's tweak: a right click marks the selected note unread [design: docs/design/tweaks.md].
-    if tab == NOTES && !st.challenges && input.buttons.just_pressed(MouseButton::Right) {
+    if tab == NOTES && !st.challenges && input.mouse_just_pressed(MouseButton::Right) {
         if let (Some(note), Some(rt)) = (l.notes.get(st.sel[NOTES]).map(|n| n.form), game.script.as_mut().and_then(|s| s.rt.as_mut()).filter(|rt| rt.game.tweaks.mark_notes_unread)) {
             rt.game.mark_note_unread(FormId(note));
             info!("pipboy data: note {} marked unread (tweak)", FormId(note));
@@ -2093,7 +2114,10 @@ fn take_input(st: &mut DataState, tab: usize, l: &Lists, game: &mut Game, input:
     // stick moves the highlight box, the right stick's up and down zooms in and out
     // smoothly while held [observed: a player's report of the original, #6675; the
     // other way round was built first, from a claim with no source recorded].
-    if input.bindings.as_ref().is_some_and(|b| b.device == InputDevice::Controller) && (tab == LOCAL || tab == WORLD) {
+    // Not while the pause menu is over the Pip-Boy, or in the frame a key was taken (peer
+    // review on #8999): the sticks and A are the pause menu's then.
+    let pad_held = input.keys.held();
+    if !pad_held && input.bindings.as_ref().is_some_and(|b| b.device == InputDevice::Controller) && (tab == LOCAL || tab == WORLD) {
         let (moves, zooms) = map_sticks(crate::pad::stick(&input.pads, true), crate::pad::stick(&input.pads, false));
         let dt = input.time.delta_secs();
         if moves != Vec2::ZERO {
@@ -2108,7 +2132,7 @@ fn take_input(st: &mut DataState, tab: usize, l: &Lists, game: &mut Game, input:
     }
     // On Quests and Misc the right stick's up and down scrolls the right pane smoothly
     // while held [observed: the original, issue #1667; the speed is design].
-    if input.bindings.as_ref().is_some_and(|b| b.device == InputDevice::Controller) && (tab == NOTES || tab == QUESTS) {
+    if !pad_held && input.bindings.as_ref().is_some_and(|b| b.device == InputDevice::Controller) && (tab == NOTES || tab == QUESTS) {
         pane.stick = crate::pad::stick(&input.pads, false).y;
     }
     let acts = std::mem::take(&mut st.acts);
@@ -2140,11 +2164,11 @@ fn take_input(st: &mut DataState, tab: usize, l: &Lists, game: &mut Game, input:
             _ => {}
         }
     }
-    drag_bar(st, input.buttons.pressed(MouseButton::Left), pointer, &mut pane);
+    drag_bar(st, input.mouse_pressed(MouseButton::Left), pointer, &mut pane);
     // On the World Map Enter (or Space, or the Travel hint's click) asks to travel to the
     // Travel hint's marker, as the controller's A does (#1897). A also presses Enter
     // (`crate::pad`), so the two ask once.
-    let travel = tab == WORLD && (use_it || crate::pad::menu_button(&input.pads, input.bindings.as_deref(), GamepadButton::South));
+    let travel = tab == WORLD && (use_it || (!pad_held && crate::pad::menu_button(&input.pads, input.bindings.as_deref(), GamepadButton::South)));
     if use_it && len > 0 {
         use_row(st, tab, st.sel[tab].min(len - 1), l, game);
     }
@@ -2165,7 +2189,7 @@ fn take_input(st: &mut DataState, tab: usize, l: &Lists, game: &mut Game, input:
     // A click on the World Map (the left button let go where it went down) on a marker
     // asks to travel there (`travel`); so does the controller's A (the confirm button) on a
     // highlighted marker [observed: the original; docs/design/controller.md §3].
-    let mouse = (input.buttons.just_pressed(MouseButton::Left), input.buttons.just_released(MouseButton::Left));
+    let mouse = (input.mouse_just_pressed(MouseButton::Left), input.mouse_just_released(MouseButton::Left));
     // A click on the map is taken once it is drawn ([`take_click`]): the Map Selectable
     // Companions tweak's summon, a travel or Place Marker.
     if let Some(m) = travel_ask(st, tab, pointer, mouse, travel) {
@@ -2173,10 +2197,10 @@ fn take_input(st: &mut DataState, tab: usize, l: &Lists, game: &mut Game, input:
     }
     // Dragging a map moves the point at its middle: the left button held down on it (not
     // on a button at the right), the pointer moving (or the test aid's drag).
-    let held = input.buttons.pressed(MouseButton::Left);
+    let held = input.mouse_pressed(MouseButton::Left);
     if !held || !(tab == LOCAL || tab == WORLD) {
         st.drag_from = None;
-    } else if input.buttons.just_pressed(MouseButton::Left) {
+    } else if input.mouse_just_pressed(MouseButton::Left) {
         let on_map = pointer.filter(|_| !on_button(st, tab, pointer));
         st.drag_from = in_window(map_window(st, tab), on_map).and(on_map);
     } else if let (Some(from), Some(p)) = (st.drag_from, pointer) {
@@ -6288,6 +6312,39 @@ mod tests {
             b.press(MouseButton::Left);
         } else {
             b.release(MouseButton::Left);
+        }
+    }
+
+    /// Peer review on #8999: a click on the pause menu's Continue over the Pip-Boy closes the
+    /// pause menu within the frame and takes the frame's input (`KeysTaken`); the DATA page's
+    /// system, not ordered against it, may then run with `Paused` already false. The press is
+    /// not the map's, so its release in the next frame asks nothing; nor while paused. The
+    /// same press and release untaken asks Place Marker (the test is not vacuous).
+    #[test]
+    fn a_click_that_closed_the_pause_menu_does_not_reach_the_map() {
+        use crate::pipboy::KeysTaken;
+        for tiles in [false, true] {
+            for under in ["taken", "paused", "neither"] {
+                let window = layout_window(tiles);
+                let at = window.min + MAP_MID + Vec2::new(50.0, 0.0);
+                let mut w = map_world(tiles, window, at, Vec::new());
+                page_frame(&mut w, tiles);
+                let mut taken = KeysTaken::default();
+                if under == "taken" {
+                    taken.take();
+                }
+                w.insert_resource(taken);
+                w.insert_resource(crate::pause::Paused(under == "paused"));
+                mouse(&mut w, true);
+                page_frame(&mut w, tiles);
+                // The next frame: the take cleared (`clear_keys_taken`), the menu gone.
+                w.insert_resource(KeysTaken::default());
+                w.insert_resource(crate::pause::Paused(false));
+                mouse(&mut w, false);
+                page_frame(&mut w, tiles);
+                let asks = w.resource::<DataState>().popup.is_some();
+                assert_eq!(asks, under == "neither", "tiles {tiles}, {under}");
+            }
         }
     }
 

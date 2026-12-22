@@ -446,14 +446,9 @@ pub fn world_to_froxel(grid: &AirGrid, world: Vec3, proj_x: f32, proj_y: f32, wo
 // ---------------------------------------------------------------------------------------------
 
 /// The weather's fog as the camera's `DistanceFog` carries it: near, far, power (fog.rs
-/// `falloff`) and strength (the fog colour's alpha) [verified: fog.rs `GAME_FOG`].
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct AirFog {
-    pub near: f32,
-    pub far: f32,
-    pub power: f32,
-    pub strength: f32,
-}
+/// `falloff`) and strength (the fog colour's alpha) [verified: fog.rs `GAME_FOG`]. The one
+/// curve type, fog.rs `FogCurve` (#6469, slice D1).
+pub type AirFog = crate::fog::FogCurve;
 
 impl AirFog {
     /// Whether the light can make sense of this fog: false for any non-finite field,
@@ -468,10 +463,12 @@ impl AirFog {
 /// The share of fog a surface at `distance` (from the camera, not view depth) is given, the
 /// exact mirror of fog.rs `GAME_FOG`'s `fog_share`: `x = clamp((d - near) / max(far - near,
 /// 1), 0, 1)`; `x^power x strength` for x > 0, else 0. A non-finite result is 0 (such a fog is
-/// not [`AirFog::usable`] anyway).
+/// not [`AirFog::usable`] anyway). Its own guards around fog.rs's steps: the power is not
+/// held above 0, and the literal 0 for x <= 0 comes before the strength (a negative strength
+/// gives +0 there, not -0) [design, #6469 slice D1: same bits as before].
 pub fn fog_share(distance: f32, fog: AirFog) -> f32 {
-    let x = ((distance - fog.near) / (fog.far - fog.near).max(1.0)).clamp(0.0, 1.0);
-    let share = if x > 0.0 { x.powf(fog.power) * fog.strength } else { 0.0 };
+    let x = fog.t(distance);
+    let share = if x > 0.0 { crate::fog::power_step(x, fog.power) * fog.strength } else { 0.0 };
     if share.is_finite() { share } else { 0.0 }
 }
 

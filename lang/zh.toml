@@ -5,6 +5,7 @@
 name = "简体中文"
 
 [words]
+"Restart required" = "需要重启"
 "Virtualize long menu lists" = "虚拟化长菜单列表"
 "On: build only visible rows and nearby rows in long lists. Mods that read list rows may break. Off: keep every row available." = "开启：长列表仅创建可见行及附近的行。读取列表行的模组可能无法正常工作。关闭：所有行均可用。"
 # Load Game: original save import
@@ -3540,7 +3541,7 @@ name = "简体中文"
 "English" = "English"
 "Enigma" = "谜一般的人"
 "Every playable race can pick any playable hair and eyes, its own listed first. Character creation shows it from the next start." = "每个可玩种族都能选择任何可玩的发型和眼睛，本族的排在前面。角色创建界面在下次启动后显示。"
-"Experimental. On: with your weapon out you turn to run whichever way you push too, and face the camera's way to aim or fire. Off: you face where the camera looks." = "实验性功能。开启时，持武器也会转向移动输入的方向奔跑，瞄准或开火时转向镜头方向。关闭后角色始终面朝镜头方向。"
+"Experimental. On: weapon out, you run the way you push and face the camera's way to aim or fire. Off: you face where the camera looks." = "实验性功能。开启时，持武器也会转向移动输入的方向奔跑，瞄准或开火时转向镜头方向。关闭后角色始终面朝镜头方向。"
 "FSR 3.1" = "FSR 3.1"
 "FXAA" = "FXAA"
 "Faithful" = "忠实原版"
@@ -3839,3 +3840,15 @@ name = "简体中文"
 # Start-up: a home folder that refuses writes (#9225)
 "NVForever could not start: it was not allowed to make its folder {folder}. Check the folder's permissions (on Windows also Controlled folder access in Windows Security, and OneDrive), then start NVForever again." = "NVForever 无法启动：没有权限创建其文件夹 {folder}。请检查该文件夹的权限（在 Windows 上还需检查“Windows 安全中心”中的受控文件夹访问和 OneDrive），然后重新启动 NVForever。"
 "NVForever is not allowed to write to {folder}. Until it can, saves, settings and logs are not kept and split screen cannot start. Check the folder's permissions (on Windows also Controlled folder access in Windows Security, and OneDrive), then start NVForever again." = "NVForever 没有权限写入 {folder}。在此之前，存档、设置和日志都不会保存，分屏也无法启动。请检查该文件夹的权限（在 Windows 上还需检查“Windows 安全中心”中的受控文件夹访问和 OneDrive），然后重新启动 NVForever。"
+# Plugins left out at the start (#9500)
+"{plugin}: needs {master}, which is not installed or not turned on." = "{plugin}：需要 {master}，但它未安装或未启用。"
+"{plugin}: needs {master}, which loads after it." = "{plugin}：需要 {master}，但它的加载顺序在其之后。"
+"{plugin}: needs {master}, which was left out too." = "{plugin}：需要 {master}，但它也被跳过了。"
+"{plugin}: its file is missing or cannot be read." = "{plugin}：文件缺失或无法读取。"
+"{plugin}: it is in the load order twice." = "{plugin}：在加载顺序中出现了两次。"
+"{plugin}: more than 255 plugins are turned on." = "{plugin}：启用的插件超过 255 个。"
+"Plugins Left Out" = "被跳过的插件"
+"The game started without these plugins, so what they add or change is missing:" = "游戏启动时未加载以下插件，因此缺少它们添加或更改的内容："
+"And {n} more. The log names them all: {log}" = "另有 {n} 个。日志中列出了全部：{log}"
+"And {n} more." = "另有 {n} 个。"
+"To load them, install or turn on what they need, or move them below it in the load order, then start NVForever again. This is not shown again until the list changes." = "要加载它们，请安装或启用它们所需的文件，或在加载顺序中将它们移到所需文件之后，然后重新启动 NVForever。列表变化之前不会再次显示此提示。"

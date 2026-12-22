@@ -38,7 +38,7 @@ mod runtime;
 mod ui_files;
 
 pub use cache::{CacheTrust, KEY_FILE, MAX_CACHE_BYTES};
-pub use config::{ConfigKey, ConfigSchema, ConfigValue};
+pub use config::{ConfigKey, ConfigSchema, ConfigValue, ConfigWidget};
 pub use files::{read_bounded_file, read_bounded_handle, MAX_COMPONENT_BYTES, MAX_MANIFEST_BYTES};
 pub use hook_payload::*;
 pub use manifest::*;

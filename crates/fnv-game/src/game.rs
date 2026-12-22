@@ -229,6 +229,8 @@ pub enum InstKey {
     Effect { id: u32 },
     /// A challenge's reward script, run once (`crate::challenges`).
     Challenge { challenge: FormId },
+    /// An ammunition record's impact script (`AMMO` `SCRI`), run once on a hit (`crate::combat`).
+    AmmoImpact { ammo: FormId, target: FormId },
 }
 
 impl InstKey {
@@ -239,6 +241,7 @@ impl InstKey {
             InstKey::Item { holder, item } => format!("item:{item}@{holder}"),
             InstKey::Effect { id } => format!("effect:{id}"),
             InstKey::Challenge { challenge } => format!("challenge:{challenge}"),
+            InstKey::AmmoImpact { ammo, target } => format!("ammo_impact:{ammo}@{target}"),
         }
     }
 }
@@ -305,6 +308,11 @@ pub struct RefExtra {
     pub woken_until: Option<f64>,
     #[serde(skip_serializing_if = "std::ops::Not::not", default)]
     pub unconscious: bool,
+    /// Its own OnLoad block set `unconscious` (SetUnconscious 1), until it is cleared: an
+    /// actor whose package is a Sleep on furniture beside it then lies on that furniture
+    /// (`fnv_ai`, docs/spec-notes/unconscious.md §5.2 rule 6a, #9541).
+    #[serde(skip_serializing_if = "std::ops::Not::not", default)]
+    pub unconscious_on_load: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not", default)]
     pub marked_for_delete: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not", default)]
@@ -2193,6 +2201,9 @@ pub struct Game<'a> {
     pub(crate) code_mod_events: Option<crate::code_mod::State>,
     pub(crate) codemod_companion_deaths: BTreeSet<FormId>,
     pub(crate) code_mod_runtime: Option<std::sync::Arc<dyn functions::codemod::Runtime>>,
+    /// Code mods are installed, so a runtime can be attached during this game even when
+    /// none is now ([`Game::expect_code_mods`]).
+    pub(crate) code_mods_may_attach: bool,
     /// Non-serialized Code Mods 0.2 Phase 2C.1 status-effect temporary AV deltas
     /// folded additively into `temporary()` / `actor_value()` / `aggression_of()`
     /// without polluting serialized `RefExtra::av_temporary`.
@@ -3014,6 +3025,19 @@ pub struct Game<'a> {
     /// load), so the engine re-reads them only then ([`Game::actor_flags_generation`],
     /// #7419) [design]. Not saved.
     pub(crate) actor_flags_gen: u64,
+    /// Pinned leveled actor list picks per actor pick seed, so an actor the game has
+    /// loaded or the engine has drawn keeps the pick it was resolved with when a script
+    /// later edits its leveled list (#8384). A pin is made when the actor's cell loads, it
+    /// is created, it is drawn, or a load finds it loaded without one
+    /// ([`Game::put_session`]); it stays after the cell unloads and is forgotten only when
+    /// a cell reset respawns the actor (dead, with the Respawn flag:
+    /// `crate::respawn`) or ResurrectActor 0 rolls it again, so a living actor keeps its
+    /// pin for the rest of the game [design]. Saved, by reference
+    /// (`GameSnapshot::actor_picks`); not carried in `Session`.
+    pub(crate) pinned_actor_picks: std::collections::HashMap<FormId, crate::templates::ActorPicks>,
+    /// Bumped whenever `pinned_actor_picks` changes, so the engine resyncs its copy only
+    /// when picks change (zero work on quiet frames).
+    pub(crate) actor_picks_gen: u64,
     /// Actors whose race or sex changed since the engine last took them
     /// ([`Game::take_appearance_changes`], `crate::appearance`). Not saved.
     pub appearance_changes: Vec<crate::appearance::AppearanceChange>,
@@ -3128,6 +3152,11 @@ pub struct Game<'a> {
     /// Actors a script's StartConversation with allowMovement 1 lets go on moving while
     /// they talk to each other ([`Game::conversation_moves`]); not saved.
     pub moving_talkers: BTreeSet<FormId>,
+    /// Actors in a conversation between actors that the AI started (a Dialogue package, a
+    /// chat: [`Game::start_ai_conversation`], [`Game::say_package_line`]), not a script:
+    /// the player's talk with either side ends it ([`Game::open_dialogue`], #9090); not
+    /// saved.
+    pub ai_talkers: BTreeSet<FormId>,
     /// Co-op: the actors in a conversation with any player now (the engine sets it each
     /// frame, nvf-play `coop_talk`; empty outside a session). Only the players' hits
     /// hurt them meanwhile, or nobody's ([`Game::coop_talk_kill`]; `combat::talk_guard`).
@@ -3153,6 +3182,9 @@ pub struct Game<'a> {
     /// said has finished ([`Game::break_off_after_line`]: the player walked away); taken
     /// when the line ends or the conversation does. Not saved.
     pub(crate) break_after_line: Option<&'static str>,
+    /// The actor that last answered the player's own talk with its Goodbye greeting, and
+    /// the package it was in then ([`Game::greeted_in`]). Not saved.
+    pub(crate) greeted_in: Option<(FormId, Option<FormId>)>,
     /// Co-op, the host's setting "Players can kill NPCs in conversation" (on by default).
     pub coop_talk_kill: bool,
     /// The hello and idle chatter lines said of late, with when (`Game::time`): no actor
@@ -3211,6 +3243,9 @@ pub struct Game<'a> {
     /// script runs it); not saved. A count for the engine's game digest test aid
     /// (nvforever game_digest.rs).
     pub onload_runs: u64,
+    /// The reference whose own OnLoad block is running now, if any (the innermost);
+    /// not saved. SetUnconscious reads it (`RefExtra::unconscious_on_load`).
+    pub onload_of: Option<FormId>,
     /// Encounter zones given their level so far (`crate::zones`, when a cell loads: the
     /// zone's first entry); not saved. For the game digest test aid.
     pub zone_levels_set: u64,
@@ -3669,6 +3704,15 @@ pub struct GameSnapshot {
     /// corpses are known by their `extra` entries.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub corpses_laid_out: BTreeSet<FormId>,
+    /// The leveled actor list picks pinned per reference ([`Game::pinned_actor_picks`],
+    /// keyed there by pick seed; the reference's saved `extra` rolls give the seed again):
+    /// list -> the entry picked (`None`: empty or Chance none). A load puts them back
+    /// before anything reads a template chain, so an actor keeps the pick its saved
+    /// carried items came from for its body, name and stats when a script has edited the
+    /// list since (#8384) [design]. Absent in older saves: their loaded actors are pinned
+    /// from the lists as they stand at the load ([`Game::put_session`]).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub actor_picks: BTreeMap<FormId, crate::templates::ActorPicks>,
 }
 
 /// The sections of `listed` that did not load: unknown, or `held` says empty or unreadable.
@@ -3782,9 +3826,10 @@ impl GameSnapshot {
     /// or cell is gone (created ones: a plugin's creature placed with PlaceAtMe, its item
     /// dropped), script instances whose key or script is gone, magic effects whose effect,
     /// source, target or script is gone (and their effect scripts; a co-op player's
-    /// likewise), NX form variables naming a gone form, and the radio station
-    /// or weather shown. Live plants lose missing victims, items and object effects;
-    /// their witness lists lose missing or dropped references. A dropped reference's
+    /// likewise), NX form variables naming a gone form, an actor's leveled pins naming a
+    /// gone entry (`actor_picks`), and the radio station or weather shown. Live plants
+    /// lose missing victims, items and object effects; their witness lists lose missing or
+    /// dropped references. A dropped reference's
     /// detection state and place among the fighters go with it: in Combat and not among them, it would start a fight on the next tick.
     /// Other fields keep the gone ID, which names no form: a lookup of it
     /// fails as one of any form that does not exist [hypothesis: the original's behaviour
@@ -3801,6 +3846,12 @@ impl GameSnapshot {
             p.seen_by.retain(|w| !gone(*w) && !dropped.contains(w));
         }
         self.awareness.retain(|id, _| !dropped.contains(id));
+        // A pin that names a gone entry is dropped whole: the actor is pinned again from
+        // the lists as they stand at the load, as in a save without pins [design]. (A gone
+        // list's key the remap already dropped.)
+        let before = self.actor_picks.len();
+        self.actor_picks.retain(|r, picks| !dropped.contains(r) && !picks.is_empty() && !picks.values().flatten().any(|&p| gone(p)));
+        n += before - self.actor_picks.len();
         if let Some(fighting) = &mut self.fighting {
             fighting.retain(|id| !dropped.contains(id));
         }
@@ -3826,6 +3877,7 @@ impl GameSnapshot {
                 InstKey::Item { holder, item } => gone(*holder) || gone(*item),
                 InstKey::Effect { id } => !live.contains(id),
                 InstKey::Challenge { challenge } => gone(*challenge),
+                InstKey::AmmoImpact { ammo, target } => gone(*ammo) || gone(*target),
             };
             !key_gone && !inst.script.is_some_and(&gone)
         });
@@ -3858,7 +3910,7 @@ pub(crate) const LAMBDA_SNAPSHOT_FORMAT: &str = "fnv.game.state/2-lambda-handles
 /// `fnv_save::remap_json_with`: in a save's JSON such a tuple looks like a list of form
 /// IDs, and the remap must not shorten it when a plugin is gone (#1981). Every such
 /// field is listed, saved or not (`tests/save_pairs.rs` reads the sources for them).
-pub const SAVE_PAIR_FIELDS: [&str; 13] = ["coop_trigger_run", "trespassing", "then", "tape_playing", "talking_through", "farewell_then", "farewell_said", "set_climate", "recipe_menu", "item_running", "poison_asked", "set_aside", "line_after_menu"];
+pub const SAVE_PAIR_FIELDS: [&str; 14] = ["coop_trigger_run", "trespassing", "then", "tape_playing", "talking_through", "farewell_then", "farewell_said", "set_climate", "recipe_menu", "item_running", "poison_asked", "set_aside", "line_after_menu", "greeted_in"];
 
 /// What the default action of the player's own activation did
 /// ([`Game::default_activation_by_hand`]).
@@ -4070,6 +4122,10 @@ pub struct Session {
     /// plugin forms (excluding transient `0xFF` dynamic references) so nodes inserted in
     /// startup `Begin MenuMode 4` blocks survive save loads.
     jippp_nodes: std::collections::HashMap<FormId, Vec<crate::nvse_jippp::RuntimeNode>>,
+    /// Session-only edited actor leveled lists (`LVLN`, `LVLC`; `OtherState::lev_actors`).
+    lev_actors: std::collections::HashMap<FormId, crate::nvse_leveled::LevList>,
+    /// Session-only raw leveled-list flags (`OtherState::lev_flags`).
+    lev_flags: std::collections::HashMap<FormId, u8>,
 }
 
 /// An event handler: the event (lower case), the function or lambda, the filters by
@@ -4102,6 +4158,44 @@ pub const MAX_UDF_DEPTH: usize = 30;
 /// The ends of [`Game::run_function`]'s errors for a function that cannot run at all.
 const NOT_A_FUNCTION: &str = " is not a function script";
 const NO_FUNCTION_BLOCK: &str = " has no Function block";
+const NO_COMPILED_UNIT: &str = " has no compiled unit";
+const UNRESOLVED_NAME: &str = " is an unresolved name";
+const NEEDS_A_FUNCTION: &str = "Call needs a function script or a lambda";
+
+/// Why a handler's callable cannot run ([`Game::callable_fault`]), as its error says it.
+pub(crate) enum CallableFault {
+    /// Nothing in this game can make it callable: the registration is refused.
+    Never(String),
+    /// Not callable now, but it can become so: the registration is kept.
+    NotYet(String),
+}
+
+/// Whether an error says that the function cannot run at all, so that repeating it on
+/// every event tells nothing new.
+fn is_unusable(error: &str) -> bool {
+    [NOT_A_FUNCTION, NO_FUNCTION_BLOCK, NO_COMPILED_UNIT, UNRESOLVED_NAME].iter().any(|tail| error.ends_with(tail))
+        || error == NEEDS_A_FUNCTION
+        || error.starts_with(functions::codemod::UNKNOWN_FUNCTION)
+}
+
+/// The function an extender's handler setter is given, by its lower-case name; `None` when
+/// `name` is no such setter or the call removes a handler. JIP's own `SetOn…EventHandler`
+/// and SetEventHandler do not come this way (`Game::event_call`).
+fn registered_function<'v>(name: &str, args: &'v [fnv_script::vm::XVal]) -> Option<&'v fnv_script::vm::XVal> {
+    use fnv_script::vm::XVal;
+    match name {
+        "setsuponinterpolatefinishevent" => args.first(),
+        // `priority function …`.
+        "setoninstancedeconstruct" | "setoninstancereconstruct" => args.get(1),
+        // `priority function …`, or `function 0` to remove.
+        "onattachitemmod" | "ondetachitemmod" => args.get(1).filter(|_| !matches!(args[0], XVal::Ref(_))),
+        // `set|remove function …`.
+        _ if name.starts_with("set") && name.ends_with("handler") => {
+            args.get(1).filter(|_| args[0].num().ok().is_none_or(|set| set != 0.0))
+        }
+        _ => None,
+    }
+}
 
 /// Internal callable regions. Loaded records can also occupy these numbers: allocation
 /// skips them and dispatch uses actual ownership (callable-identity.md).
@@ -4258,6 +4352,7 @@ impl<'a> Game<'a> {
             code_mod_events: None,
             codemod_companion_deaths: BTreeSet::new(),
             code_mod_runtime: None,
+            code_mods_may_attach: false,
             codemod_av_temporary: BTreeMap::new(),
             codemod_av_layers: BTreeMap::new(),
             ext: Default::default(),
@@ -4546,6 +4641,8 @@ impl<'a> Game<'a> {
             level_news: Vec::new(),
             resurrections: Vec::new(),
             actor_flags_gen: 0,
+            pinned_actor_picks: std::collections::HashMap::new(),
+            actor_picks_gen: 0,
             appearance_changes: Vec::new(),
             face_from_base: std::collections::BTreeMap::new(),
             start_frames: false,
@@ -4583,12 +4680,14 @@ impl<'a> Game<'a> {
             conversation_result_line: None,
             say_to_unsaid: Vec::new(),
             moving_talkers: BTreeSet::new(),
+            ai_talkers: BTreeSet::new(),
             coop_talking: BTreeSet::new(),
             coop_host_talks: BTreeMap::new(),
             conversation_held: BTreeMap::new(),
             conversation_restarts: BTreeMap::new(),
             last_line_said: None,
             break_after_line: None,
+            greeted_in: None,
             coop_talk_kill: true,
             idle_said: BTreeMap::new(),
             said: SaidLines::default(),
@@ -4605,6 +4704,7 @@ impl<'a> Game<'a> {
             pending_onload: Vec::new(),
             restored_onload: Vec::new(),
             onload_runs: 0,
+            onload_of: None,
             zone_levels_set: 0,
             scripts_held: BTreeSet::new(),
             door_gates: Default::default(),
@@ -6101,7 +6201,7 @@ impl<'a> Game<'a> {
     /// main-loop callback (Mod.esp|SCPT 0x01001234)", "JohnnyGuitar Dying handler (...)":
     /// the handler and the function it runs, [`Game::handler_unit`], #6809 ...) failed
     /// with `error`. One
-    /// whose function cannot run at all (no function script, no Function block) is
+    /// whose function cannot run at all (`is_unusable`) is
     /// reported once per handler kind and error, not on every frame it fires (#2280: up
     /// to 47,000 times a session in the player reports); other errors every time.
     pub(crate) fn handler_failed(&mut self, unit: String, error: String) {
@@ -6114,8 +6214,7 @@ impl<'a> Game<'a> {
     }
 
     pub(crate) fn handler_failed_with_registrar(&mut self, unit: String, error: String, context: impl FnOnce() -> Option<String>, registrar: Option<&crate::jip_provenance::Registrar>) {
-        let unusable = error.ends_with(NOT_A_FUNCTION) || error.ends_with(NO_FUNCTION_BLOCK);
-        if unusable && !self.unusable_reported.insert((unit.clone(), error.clone())) {
+        if is_unusable(&error) && !self.unusable_reported.insert((unit.clone(), error.clone())) {
             return;
         }
         if let Some(context) = context() {
@@ -6162,6 +6261,64 @@ impl<'a> Game<'a> {
     /// Exact record/owned-handle identity, shared by dispatch and arity admission.
     fn callable_script(&self, id: u32) -> Option<&'a Compiled> {
         self.data.script(FormId(id)).or_else(|| self.compiled_slots.get(&id).and_then(|&i| self.compiled_files.get(i).copied()))
+    }
+
+    /// Why `f` could not run as an event handler now, `None` when it could (#9501). The
+    /// loaded records never change during a game, so one that is no function script stays
+    /// so; a name can still be answered by a code mod switched on later
+    /// (`Game::code_mods_may_attach`), and a runtime handle not given out yet may be.
+    pub(crate) fn callable_fault(&self, f: &fnv_script::vm::XVal) -> Option<CallableFault> {
+        use fnv_script::vm::XVal;
+        use CallableFault::{Never, NotYet};
+        let id = match f {
+            XVal::Ref(id) => *id,
+            XVal::Num(x) => *x as u32,
+            XVal::Array(id) => return Some(Never(format!("cannot register an array: {id}{NOT_A_FUNCTION}"))),
+            XVal::Str(name) => {
+                if self.code_mod_runtime.as_ref().is_some_and(|runtime| runtime.knows(self, name)) {
+                    return None;
+                }
+                let shown = name.chars().take(64).flat_map(char::escape_debug).collect::<String>();
+                return Some(if self.code_mod_runtime.is_some() || self.code_mods_may_attach {
+                    NotYet(format!("cannot run until a code mod has this function: {shown}{UNRESOLVED_NAME}"))
+                } else {
+                    Never(format!("cannot register text: {shown}{UNRESOLVED_NAME}"))
+                });
+            }
+        };
+        if self.lambda_slots.contains_key(&id) {
+            return None;
+        }
+        let shown = self.data.name(FormId(id));
+        if let Some(unit) = self.callable_script(id) {
+            return (!unit.has_block(fnv_script::ir::FUNCTION_BLOCK)).then(|| Never(format!("cannot register: {shown}{NO_FUNCTION_BLOCK}")));
+        }
+        Some(match self.data.sig(FormId(id)) {
+            Some(sig) if sig == *b"SCPT" => Never(format!("cannot register: {shown}{NO_COMPILED_UNIT}")),
+            Some(sig) => Never(format!("cannot register a record of type {}: {shown}{NOT_A_FUNCTION}", String::from_utf8_lossy(&sig))),
+            None if id == 0 => Never(format!("cannot register a null function: {shown}{NOT_A_FUNCTION}")),
+            // The regions CompileScript's functions and lambdas take their handles from.
+            None if (COMPILED_BASE..TEMP_REF_BASE).contains(&id) || (LAMBDA_BASE..FormId::FIRST_DYNAMIC.0).contains(&id) => return None,
+            None => Never(format!("cannot register a form that is not loaded: {shown}{NOT_A_FUNCTION}")),
+        })
+    }
+
+    /// Whether to register a handler that runs `f`. One that can never run is refused, one
+    /// that cannot run yet is kept; either is reported once, when it is registered, with
+    /// the cause, the function and the script that registers it (#9501), instead of on
+    /// every event. `kind` is the handler as its errors name it ("JIP hit handler").
+    pub(crate) fn admit_handler(&mut self, kind: &str, f: &fnv_script::vm::XVal, registrar: Option<&crate::jip_provenance::Registrar>) -> bool {
+        let (keep, error) = match self.callable_fault(f) {
+            None => return true,
+            Some(CallableFault::Never(error)) => (false, error),
+            Some(CallableFault::NotYet(error)) => (true, error),
+        };
+        let unit = match registrar {
+            Some(r) => format!("{kind} registered by {}", r.label()),
+            None => kind.to_string(),
+        };
+        self.handler_failed_with_registrar(unit, error, || None, None);
+        keep
     }
 
     /// Resolve a main-loop token using the dispatcher's numeric conversion [design].
@@ -6314,7 +6471,7 @@ impl<'a> Game<'a> {
         let id = match f {
             XVal::Ref(id) => *id,
             XVal::Num(x) => *x as u32,
-            _ => return Err("Call needs a function script or a lambda".into()),
+            _ => return Err(NEEDS_A_FUNCTION.into()),
         };
         if self.udf.len() >= MAX_UDF_DEPTH {
             return Err(format!("more than {MAX_UDF_DEPTH} nested user-defined function calls"));
@@ -6541,6 +6698,9 @@ impl<'a> Game<'a> {
                         }
                         _ => return Ok(XVal::Num(0.0)),
                     }
+                }
+                if !self.admit_handler(&format!("event handler for {event}"), &h.func, registrar.as_deref()) {
+                    return Ok(XVal::Num(0.0));
                 }
                 // Deduplicate identical (event, func, priority, filters) registrations
                 // for both SetEventHandler and SetEventHandlerAlt [observed: 2026-11-24,
@@ -6845,7 +7005,7 @@ impl<'a> Game<'a> {
             .into_iter()
             .filter(|(id, _)| (id.0 >> 24) != 0xFF)
             .collect();
-        Session { handlers, jip_handlers, main_loop, jip_registrars, jip_seq, restarted_seen: std::mem::take(&mut self.restarted_seen), handler_seq: self.handler_seq, pp, itr_kept: std::mem::take(&mut self.other.itr.kept), temp_particles: self.take_temp_particle_requests(), sr_registered, jip_kept: std::mem::take(&mut self.jip.kept), dialogue_edits: self.dialogue_edits.for_session(), save_files: std::mem::take(&mut self.save_files), kept_calls: self.take_kept_calls(), list_edits: std::mem::take(&mut self.list_edits), owner_ranks: std::mem::take(&mut self.other.owner_ranks), destruction: std::mem::take(&mut self.other.jip6.destruction), perk_edits: std::mem::take(&mut self.lu3.perk_edits), ref_radius: std::mem::take(&mut self.other.lutana.ref_radius), radiation: std::mem::take(&mut self.showoff.radiation), terminal_password_notes: std::mem::take(&mut self.terminals.password_notes), package_overrides, zone_changes: std::mem::take(&mut self.other.zone_changes), base_field_overrides, acbs_flags, power_armor, playable_overrides, drivables_encounters: std::mem::take(&mut self.other.drivables.encounters), drivables_references: std::mem::take(&mut self.other.drivables.references), drivables_specs: std::mem::take(&mut self.other.drivables.lifecycle_specs), jippp_nodes, ..session }
+        Session { handlers, jip_handlers, main_loop, jip_registrars, jip_seq, restarted_seen: std::mem::take(&mut self.restarted_seen), handler_seq: self.handler_seq, pp, itr_kept: std::mem::take(&mut self.other.itr.kept), temp_particles: self.take_temp_particle_requests(), sr_registered, jip_kept: std::mem::take(&mut self.jip.kept), dialogue_edits: self.dialogue_edits.for_session(), save_files: std::mem::take(&mut self.save_files), kept_calls: self.take_kept_calls(), list_edits: std::mem::take(&mut self.list_edits), owner_ranks: std::mem::take(&mut self.other.owner_ranks), destruction: std::mem::take(&mut self.other.jip6.destruction), perk_edits: std::mem::take(&mut self.lu3.perk_edits), ref_radius: std::mem::take(&mut self.other.lutana.ref_radius), radiation: std::mem::take(&mut self.showoff.radiation), terminal_password_notes: std::mem::take(&mut self.terminals.password_notes), package_overrides, zone_changes: std::mem::take(&mut self.other.zone_changes), base_field_overrides, acbs_flags, power_armor, playable_overrides, drivables_encounters: std::mem::take(&mut self.other.drivables.encounters), drivables_references: std::mem::take(&mut self.other.drivables.references), drivables_specs: std::mem::take(&mut self.other.drivables.lifecycle_specs), jippp_nodes, lev_actors: std::mem::take(&mut self.other.lev_actors), lev_flags: std::mem::take(&mut self.other.lev_flags), ..session }
     }
 
     /// Take over what lasts for the session ([`Game::take_session`]).
@@ -6918,6 +7078,16 @@ impl<'a> Game<'a> {
         }
         self.jippp.nodes = s.jippp_nodes;
         self.jippp.lists_replaced();
+        self.other.lev_actors = s.lev_actors;
+        self.other.lev_flags = s.lev_flags;
+        // A load's one walk over the loaded actors, now that the session's list edits are
+        // back: an actor the save holds pins for keeps them (`Game::restore`); one it holds
+        // none for (an older save, an actor never pinned) is pinned from the lists as they
+        // stand now (#8384) [design].
+        self.pin_loaded_actors();
+        if !self.other.lev_actors.is_empty() {
+            self.refresh_actor_inventory_sources(true);
+        }
     }
 
     /// Entry point handlers may query the same perk-derived value again.
@@ -7158,13 +7328,16 @@ impl<'a> Game<'a> {
             self.instance(key, Some(script));
             self.cover_block(|| unit.key(), i);
             ran = true;
-            if event == event::ON_LOAD && matches!(key, InstKey::Ref { .. }) {
+            let outer_onload = self.onload_of;
+            if let (event::ON_LOAD, InstKey::Ref { reference }) = (event, key) {
                 self.onload_runs += 1;
+                self.onload_of = Some(reference);
             }
             let outer = self.jip.wait_depth.replace(self.depth + 1);
             let cast_block = defer_self_cast.then_some((self.depth + 1, event));
             let outer_cast_block = std::mem::replace(&mut self.quest_self_cast_block, cast_block);
             let (returned, wait) = self.exec_at(unit, &b.body, Locals::Instance(key), ctx, resume.as_deref());
+            self.onload_of = outer_onload;
             self.jip.wait_depth = outer;
             self.quest_self_cast_block = outer_cast_block;
             // One waiting block per script: a new wait ends the old one [documented].
@@ -9056,7 +9229,7 @@ impl<'a> Game<'a> {
                 let s = self.speech.remove(k);
                 self.emit(EventKind::LineEnded { speaker, info: s.info, cut: true });
                 if let (Some(lines), Some(target)) = (s.conversation, s.target) {
-                    self.emit(EventKind::ActorConversationEnded { speaker, target, reason: crate::dialogue::ended::CUT, lines });
+                    self.actor_conversation_ended(speaker, target, crate::dialogue::ended::CUT, lines);
                 }
             }
         }
@@ -9150,7 +9323,7 @@ impl<'a> Game<'a> {
                 }
             }
             if let (Some(lines), Some(target)) = (s.conversation, s.target) {
-                self.emit(EventKind::ActorConversationEnded { speaker, target, reason: crate::dialogue::ended::CUT, lines });
+                self.actor_conversation_ended(speaker, target, crate::dialogue::ended::CUT, lines);
             }
         }
     }
@@ -9182,6 +9355,12 @@ impl<'a> Game<'a> {
     pub fn greets_player(&self, actor: FormId) -> bool {
         self.awareness.state(actor) != crate::awareness::State::Combat
             && self.speech.iter().any(|s| s.speaker == actor && s.greeting && s.target == Some(FormId::PLAYER_REF))
+    }
+
+    /// Whether `actor` is saying the Goodbye greeting the player's own talk drew from it
+    /// while it was in `package`: a line begun in an earlier package does not count.
+    pub fn greeted_in(&self, actor: FormId, package: FormId) -> bool {
+        self.greeted_in == Some((actor, Some(package))) && self.greets_player(actor)
     }
 
     /// One frame of dialogue (game time only, like script time [hypothesis: a line does
@@ -9345,6 +9524,7 @@ impl<'a> Game<'a> {
             if let Some(s) = self.speech.iter_mut().find(|s| s.speaker == speaker && s.info == info) {
                 s.leads_on = true;
             }
+            self.ai_talkers.extend([speaker, target]);
         }
         Some(info)
     }
@@ -10657,7 +10837,9 @@ impl<'a> Game<'a> {
             // PlayerConcussed is cast while the head is whole and its Reduced Perception
             // holds once the head is crippled (crippled-limbs.md §2) [hypothesis: the
             // original rechecks a spell's effects as it does an ability's].
-            let pass = self.conditions_pass(&e.conditions, Some(target), caster, &label);
+            // A list a script changed (One111's SetConditionFormTwo…, `crate::nvse_one111`).
+            let conds = self.condition_list(crate::nvse_one111::ListKey::Two(source, index as i32), &e.conditions);
+            let pass = self.conditions_pass(&conds, Some(target), caster, &label);
             let mgef = self.magic_effect_def(e.effect);
             if !pass && !permanent && e.duration == 0 {
                 if ingestible && (!mods.hit || self.resisted(target, mgef.as_ref()) < 1.0) {
@@ -11504,6 +11686,7 @@ impl<'a> Game<'a> {
             }
         }
         let omitted_misc = self.omit_temporary_scene_refs(&mut sim);
+        let actor_picks = self.saved_actor_picks(|r| !self.world.is_transient_reference(r) && (self.world.placed.get(r).is_some() || sim.refs.contains_key(&r)));
         let retired_scene_bases = self.retired_scene_snapshot(&sim);
         let clone_sequence_floor = (!retired_scene_bases.is_empty()).then_some(self.clone_seq);
         let mut queued = self.queued.clone();
@@ -11624,6 +11807,7 @@ impl<'a> Game<'a> {
             coop_party: self.coop_party.clone(),
             coop_checkpoint_gear: self.coop_checkpoint_gear.clone(),
             corpses_laid_out: self.corpses_laid_out.clone(),
+            actor_picks,
         };
         snap.mark_extender_saved();
         snap
@@ -11674,6 +11858,10 @@ impl<'a> Game<'a> {
             g.start_quest(q);
         }
         g.extra = ExtraState { refs: s.extra.clone(), ..ExtraState::default() };
+        // The saved leveled picks, under the seeds the restored rolls give, before anything
+        // below reads a template chain (the inventory sources) or pins again
+        // (`Game::put_session` pins the loaded actors the save has none for) (#8384).
+        g.restore_actor_picks(&s.actor_picks);
         // Placed corpses the save does not know (a plugin added since) are laid out now,
         // as a new game lays out its own (issue #7984).
         let known: BTreeSet<FormId> = s.extra.keys().copied().collect();
@@ -12011,6 +12199,7 @@ mod call_context_tests {
             InstKey::Item { holder: FormId(3), item: FormId(4) },
             InstKey::Effect { id: 5 },
             InstKey::Challenge { challenge: FormId(6) },
+            InstKey::AmmoImpact { ammo: FormId(7), target: FormId(8) },
         ] {
             let text = format!("{key:?}");
             assert!(text.len() < 128);
@@ -12157,6 +12346,14 @@ impl<'g, 'a> Exec<'g, 'a> {
             self.profiled = Some(p);
         }
         self
+    }
+
+    /// This unit as the script that registers a handler (jip-registration-provenance.md).
+    fn registrar(&mut self) -> crate::jip_provenance::Registrar {
+        let plugin = self.calling_plugin();
+        let compiled = self.game.compiled_slots.iter().find_map(|(&id, &index)| std::ptr::eq(self.game.compiled_files[index], self.unit).then_some(id));
+        let origin = compiled.and_then(|id| self.game.compiled_origins.get(id));
+        crate::jip_provenance::Registrar::capture(self.unit, self.ctx, plugin, compiled, origin)
     }
 
     /// Times an engine function call while the guard lives, when the profiler is on.
@@ -12824,13 +13021,11 @@ impl Host for Exec<'_, '_> {
         let sender = self.unit.unit.plugin.clone();
         let registrar = if matches!(
             &c,
-            fnv_script::vm::EventCall::JipSet { add: true, .. }
+            fnv_script::vm::EventCall::Set { .. }
+                | fnv_script::vm::EventCall::JipSet { add: true, .. }
                 | fnv_script::vm::EventCall::MainLoop { add: true, .. }
         ) {
-            let plugin = self.calling_plugin();
-            let compiled = self.game.compiled_slots.iter().find_map(|(&id, &index)| std::ptr::eq(self.game.compiled_files[index], self.unit).then_some(id));
-            let origin = compiled.and_then(|id| self.game.compiled_origins.get(id));
-            Some(std::sync::Arc::new(crate::jip_provenance::Registrar::capture(self.unit, self.ctx, plugin, compiled, origin)))
+            Some(std::sync::Arc::new(self.registrar()))
         } else { None };
         self.game.event_call_with_registrar(c, &sender, registrar)
     }
@@ -13014,6 +13209,12 @@ impl Host for Exec<'_, '_> {
         store_unit_plugin(&mut self.game.other.plugin, &self.unit.unit.plugin);
         self.game.other.runtime_caller = is_runtime_caller(&self.unit.unit.plugin, Some(&self.unit.unit.owner));
         self.game.other.script = self.current_script().map(FormId);
+        if let Some(f) = registered_function(name, args).filter(|f| self.game.callable_fault(f).is_some()) {
+            let registrar = self.registrar();
+            if !self.game.admit_handler(name, f, Some(&registrar)) {
+                return Some(Ok(fnv_script::vm::XVal::Num(0.0)));
+            }
+        }
         let timed = self.game.sr.is_running().then(std::time::Instant::now);
         let out = crate::nvse::call(self.game, &ctx, name, on, args);
         if let Some(t) = timed {

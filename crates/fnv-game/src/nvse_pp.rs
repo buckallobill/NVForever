@@ -280,7 +280,7 @@ impl Game<'_> {
         for h in hs {
             match self.run_function(&h.func, None, vec![XVal::Ref(id.0)], None, RunCtx::default()) {
                 Ok(v) => skip |= self.udf_value_set && v.truthy(),
-                Err(error) => self.emit(EventKind::ScriptError { unit: "instance handler".into(), error }),
+                Err(error) => self.handler_failed("instance handler".into(), error),
             }
         }
         skip
@@ -299,7 +299,7 @@ impl Game<'_> {
         hs.sort_by_key(|a| std::cmp::Reverse(a.priority));
         for h in hs {
             if let Err(error) = self.run_function(&h.func, None, vec![XVal::Ref(item_mod.0), XVal::Ref(object.0)], None, RunCtx::default()) {
-                self.emit(EventKind::ScriptError { unit: "item mod handler".into(), error });
+                self.handler_failed("item mod handler".into(), error);
             }
         }
     }

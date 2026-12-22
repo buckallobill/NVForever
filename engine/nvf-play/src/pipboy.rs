@@ -660,7 +660,9 @@ impl KeysTaken {
 fn route_app_input(
     bridge: Option<Res<crate::codemod_p3c::Phase3cBridge>>,
     pip: Res<PipBoy>,
-    keys: crate::pad::PageKeys,
+    // `TakingKeys`, not `PageKeys`: this system writes `KeysTaken`, which `PageKeys` reads
+    // (#8999); both in one system is a Bevy access conflict that panics at start-up.
+    keys: crate::pad::TakingKeys,
     scroll: Option<Res<bevy::input::mouse::AccumulatedMouseScroll>>,
     mut taken: ResMut<KeysTaken>,
     mut script: ResMut<crate::script::ScriptState>,
@@ -817,8 +819,8 @@ pub fn pipboy_open(pip: Res<PipBoy>) -> bool {
 /// menu's (`crate::tiles::stats_menu::StatsTiles::modal`,
 /// `crate::tiles::repair_menu::RepairTiles::modal`, `crate::tiles::inventory_menu::InventoryTiles::modal`,
 /// `crate::tiles::map_menu::MapTiles::modal`, `crate::tiles::item_mod_menu::ItemModTiles::modal`). A question box over the DATA page (fast travel's,
-/// Place Marker's) holds none of them, whichever drawing shows it: Tab and Esc close the Pip-Boy
-/// and the box with it, as they always did; the box over the page drawn from its tiles holds only
+/// Place Marker's) holds none of them, whichever drawing shows it: Tab closes the Pip-Boy and the
+/// box with it, as it always did, and Esc opens the pause menu over both ([`esc_pauses`]); the box over the page drawn from its tiles holds only
 /// the tile input (`crate::tiles::map_menu::MapTiles::popup_owns`).
 pub(crate) fn takes_keys(script: Option<Res<crate::script::ScriptState>>, tiles: Option<Res<crate::tiles::stats_menu::StatsTiles>>, repair_tiles: Option<Res<crate::tiles::repair_menu::RepairTiles>>, inventory: Option<Res<crate::tiles::inventory_menu::InventoryTiles>>, map: Option<Res<crate::tiles::map_menu::MapTiles>>, item_mod: Option<Res<crate::tiles::item_mod_menu::ItemModTiles>>, taken: Option<Res<KeysTaken>>) -> bool {
     !taken.is_some_and(|t| t.held_for_message())
@@ -1239,15 +1241,16 @@ fn camera_on(pip: Res<PipBoy>, screen: Option<Res<PipBoyScreen>>, fx: Res<device
     }
 }
 
-/// Keys of the Pip-Boy: Tab, Esc and E close it; F1–F3 the pages; A/D and Left/Right
-/// the tabs; none while the menus' "How many?" prompt is open. The ITEMS page's own keys
-/// are in [`items`].
+/// Keys of the Pip-Boy: Tab closes it (the live Pip-Boy: the glance's key, `glance`), and
+/// so does a controller's B; Esc and Start open the pause menu over it ([`esc_pauses`]);
+/// F1–F3 the pages; A/D and Left/Right the tabs; none while the menus' "How many?" prompt
+/// is open. The ITEMS page's own keys are in [`items`].
 pub(crate) fn close_keys(
     keys: crate::pad::PageKeys,
     prompt: Res<crate::menu::PromptKeys>,
     active: Res<crate::menu::ActiveMenu>,
     (pip, repair, modding): (Res<PipBoy>, Res<repair::PipRepair>, Res<item_mod::PipItemMod>),
-    taken: Res<KeysTaken>,
+    (taken, pad): (Res<KeysTaken>, Option<Res<crate::pad::MenuKeys>>),
     mut menu: MessageWriter<crate::menu::MenuInput>,
 ) {
     let keys = keys.snapshot();
@@ -1259,9 +1262,45 @@ pub(crate) fn close_keys(
     // Esc goes back from the repair list (`repair`) and the mod menu (`item_mod`), Tab
     // still puts the Pip-Boy away.
     // Tab on the live Pip-Boy makes it the full one (`glance::update`), it does not close it.
-    if (keys.just_pressed(Tab) && !pip.live) || (keys.just_pressed(Escape) && !repair.is_open() && !modding.is_open()) {
+    // Esc elsewhere opens the pause menu over the Pip-Boy (`crate::pause`, [`esc_pauses`]);
+    // a controller's B, which presses Esc in menus, still puts it away (#8986) [design].
+    let back = keys.just_pressed(Escape) && pad.is_some_and(|p| p.esc_is_back());
+    if (keys.just_pressed(Tab) && !pip.live) || (back && !repair.is_open() && !modding.is_open()) {
         menu.write(crate::menu::MenuInput(crate::menu::model::Command::Close));
     }
+}
+
+/// What [`esc_pauses`] reads.
+#[derive(bevy::ecs::system::SystemParam)]
+pub(crate) struct EscPauses<'w> {
+    active: Option<Res<'w, ActiveMenu>>,
+    pip: Option<Res<'w, PipBoy>>,
+    paused: Option<Res<'w, crate::pause::Paused>>,
+    repair: Option<Res<'w, repair::PipRepair>>,
+    modding: Option<Res<'w, item_mod::PipItemMod>>,
+    prompt: Option<Res<'w, crate::menu::PromptKeys>>,
+    taken: Option<Res<'w, KeysTaken>>,
+    pad: Option<Res<'w, crate::pad::MenuKeys>>,
+}
+
+/// Whether Esc (a controller's Start) opens the pause menu over the Pip-Boy, full or live,
+/// which stays open under it and is back as it was on Continue (`crate::pause`, #8986: an
+/// owner request; what the original does is not checked [hypothesis],
+/// docs/handoff/observer-checks/8986-pipboy-esc-pause.md). Not while the repair list or the
+/// mod menu is open (Esc goes back a step there), nor while "How many?", a box over the
+/// Pip-Boy or the page's own list has the keys ([`takes_keys`], read with this), nor for a
+/// controller's B, which puts the Pip-Boy away ([`close_keys`]).
+pub(crate) fn esc_pauses(input: EscPauses) -> bool {
+    let Some(pip) = input.pip.as_deref() else { return false };
+    let Some(active) = input.active.as_deref() else { return false };
+    active.0.as_ref().is_some_and(|m| m.mode == Mode::Inventory)
+        && pip.opening()
+        && !input.paused.is_some_and(|p| p.0)
+        && !input.repair.is_some_and(|r| r.is_open())
+        && !input.modding.is_some_and(|m| m.is_open())
+        && !input.prompt.is_some_and(|p| p.held(active))
+        && !input.taken.is_some_and(|t| t.taken())
+        && !input.pad.is_some_and(|p| p.esc_is_back())
 }
 
 pub(crate) fn keys(keys: crate::pad::PageKeys, prompt: Res<crate::menu::PromptKeys>, active: Res<ActiveMenu>, pip: Res<PipBoy>, stats: Option<Res<stats::StatsView>>, taken: Res<KeysTaken>, mut out: MessageWriter<PipBoyInput>) {
@@ -1579,7 +1618,7 @@ pub(crate) fn drive_pointer(
     mut moved: ResMut<PointerMoved>,
     (mut touch, touch_admission, mut touch_wheel, touch_routing, physical_priority): TouchPointerContext<'_>,
     mut navigation: tab_swipe::Navigation,
-    script: Option<Res<crate::script::ScriptState>>,
+    (script, paused): (Option<Res<crate::script::ScriptState>>, Option<Res<crate::pause::Paused>>),
 ) {
     moved.set_if_neq(PointerMoved(false));
     if let Some(wheel)=touch_wheel.as_deref_mut() {wheel.clear();}
@@ -1606,7 +1645,13 @@ pub(crate) fn drive_pointer(
         out.write(PointerInput::new(PIPBOY_POINTER, Location { target, position }, PointerAction::Cancel));
         return;
     }
-    if script.as_ref().and_then(|s| s.rt.as_ref()).is_some_and(|rt| rt.game.pipboy_under_message().is_some()) {
+    // A message box over the Pip-Boy, or the pause menu over it (#8986), has the pointer: the
+    // clicks meant for them are not the pages'.
+    let paused_over = paused.is_some_and(|p| p.0);
+    if paused_over || script.as_ref().and_then(|s| s.rt.as_ref()).is_some_and(|rt| rt.game.pipboy_under_message().is_some()) {
+        if paused_over {
+            window_events.clear();
+        }
         navigation.cancel();
         if let Some(touch) = touch.as_deref_mut() {
             touch.cancel();
@@ -1724,6 +1769,16 @@ mod tests {
         Warming { since: std::time::Instant::now(), frames: 0, asked_at: 0, covered, device, saved_frame: Frame::Device, saved_page: None, drawn: false }
     }
 
+    /// #8999 on main's Code Mods app input: `route_app_input` writes `KeysTaken` and reads the
+    /// keys; with `PageKeys` (which reads `KeysTaken`) the system's parameters conflicted and
+    /// every game start panicked (Bevy B0002). Initialising the system must not panic.
+    #[test]
+    fn app_input_routing_has_no_conflicting_parameters() {
+        use bevy::ecs::system::RunSystemOnce;
+        let mut world = World::new();
+        let _ = world.run_system_once(route_app_input);
+    }
+
     #[test]
     fn hidden_warming_draws_without_opening_a_menu_or_advancing_the_clip() {
         let mut p = PipBoy { warming: Some(warming(true, true)), ..default() };
@@ -1766,8 +1821,10 @@ mod tests {
     }
 
     #[test]
-    fn tab_and_escape_dispatch_close_through_the_held_raise_key_path() {
-        for key in [KeyCode::Tab, KeyCode::Escape] {
+    fn tab_and_b_dispatch_close_through_the_held_raise_key_path() {
+        // Esc from the keyboard (or Start) pauses over the Pip-Boy instead (#8986); a
+        // controller's B, which presses Esc in menus, still closes it.
+        for (key, back, closes) in [(KeyCode::Tab, false, true), (KeyCode::Escape, true, true), (KeyCode::Escape, false, false)] {
             let mut app = App::new();
             app.init_resource::<ButtonInput<KeyCode>>()
                 .init_resource::<crate::menu::PromptKeys>()
@@ -1777,12 +1834,15 @@ mod tests {
                 .init_resource::<item_mod::PipItemMod>()
                 .add_message::<crate::menu::MenuInput>()
                 .insert_resource(PipBoy { phase: Phase::Raising, warming: Some(warming(false, true)), ..default() })
+                .insert_resource(crate::pad::MenuKeys::with_back(back))
                 .add_systems(Update, close_keys.run_if(|pip: Res<PipBoy>| pip.opening()).run_if(takes_keys));
             app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(key);
             app.update();
             let messages: Vec<_> = app.world_mut().resource_mut::<Messages<crate::menu::MenuInput>>().drain().collect();
-            assert_eq!(messages.len(), 1);
-            assert_eq!(messages[0].0, crate::menu::model::Command::Close);
+            assert_eq!(messages.len(), usize::from(closes), "{key:?} back {back}");
+            if closes {
+                assert_eq!(messages[0].0, crate::menu::model::Command::Close);
+            }
         }
     }
 

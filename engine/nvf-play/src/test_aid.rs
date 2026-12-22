@@ -38,9 +38,12 @@
 //! crossing into a place never drawn is over, however long its pipelines take on the
 //! machine (#7325). `--run-seconds` is lengthened by the crossings too.
 //!
-//! - `NVF_PLAY_TEST_START_SETTINGS=<key>[,…]`: switch these rows of the settings page on at
-//!   the start, once the INI is read, as a click on each row would (`settings: <key> on`);
-//!   a row on already stays on.
+//! - `NVF_PLAY_TEST_START_SETTINGS=<key>[,…]` or `<key>=<choice>`: switch these rows of
+//!   the settings page on at the start, once the INI is read, as a click on each row
+//!   would (`settings: <key> on`), and take a list row's named choice as the page would
+//!   (`settings: <key> <choice>`); a row on or a choice already taken stays as it is. A
+//!   choice holding a comma (e.g. `seamless-door-transition=Fade, door opens a little`)
+//!   may be quoted: `key="Fade, door opens a little"`.
 //!
 //! - `NVF_PLAY_TEST_SHOT_FLATNESS=1`: each of those shots also logs how much of the view is
 //!   one colour and that colour's brightest channel ([`one_colour`]: `<n> % of the view is one
@@ -670,16 +673,74 @@ fn drop_desktop_pads(mut commands: Commands, pads: Query<Entity, (With<Gamepad>,
     }
 }
 
-/// `NVF_PLAY_TEST_START_SETTINGS=<key>[,…]`: switch these rows on at the start, once the
-/// INI is read and before the world is drawn, as a player whose INI has them on: through
-/// `crate::settings::flip`, which logs `settings: <key> on` (module notes).
-fn switch_on_at_start(world: &mut World, keys: &[String]) {
-    for key in keys {
+/// `NVF_PLAY_TEST_START_SETTINGS` items: `<key>` (switch that row on) or `<key>=<choice>`
+/// (take that choice of a list row). Items are comma-separated; a choice holding a comma
+/// is quoted (`key="Fade, door opens a little"`), and unquoted a fragment holding a space
+/// belongs to the choice before it (a row's key never holds one).
+fn start_settings(v: &str) -> Vec<(String, Option<String>)> {
+    let mut fragments: Vec<String> = Vec::new();
+    let mut quoted = false;
+    let mut current = String::new();
+    for ch in v.chars() {
+        match ch {
+            '"' => {
+                quoted = !quoted;
+                current.push(ch);
+            }
+            ',' if !quoted => fragments.push(std::mem::take(&mut current)),
+            _ => current.push(ch),
+        }
+    }
+    fragments.push(current);
+    let mut items: Vec<(String, Option<String>)> = Vec::new();
+    for fragment in fragments {
+        let fragment = fragment.trim();
+        if fragment.is_empty() {
+            continue;
+        }
+        if let Some((key, choice)) = fragment.split_once('=') {
+            let choice = choice.trim().trim_matches('"').trim().to_string();
+            items.push((key.trim().to_string(), Some(choice)));
+        } else if fragment.contains(' ') {
+            match items.last_mut() {
+                Some((_, Some(choice))) => {
+                    choice.push_str(", ");
+                    choice.push_str(fragment);
+                }
+                _ => items.push((fragment.to_string(), None)),
+            }
+        } else {
+            items.push((fragment.to_string(), None));
+        }
+    }
+    items
+}
+
+/// `NVF_PLAY_TEST_START_SETTINGS=<key>[,…]` / `<key>=<choice>[,…]`: switch these rows on
+/// at the start, once the INI is read and before the world is drawn, as a player whose
+/// INI has them on: through `crate::settings::flip`, which logs `settings: <key> on`
+/// (module notes); a `<key>=<choice>` takes the choice through `crate::settings::pick`,
+/// as the page does.
+fn switch_on_at_start(world: &mut World, items: &[(String, Option<String>)]) {
+    for (key, choice) in items {
         let found = world.get_resource::<crate::settings::Settings>().and_then(|s| s.index(key).map(|i| (i, (s.list()[i].get)(world))));
-        match found {
-            None => warn!("test aid NVF_PLAY_TEST_START_SETTINGS: no row {key:?}"),
-            Some((_, true)) => info!("test aid NVF_PLAY_TEST_START_SETTINGS: {key} is on already"),
-            Some((i, false)) => {
+        match (found, choice) {
+            (None, _) => warn!("test aid NVF_PLAY_TEST_START_SETTINGS: no row {key:?}"),
+            (Some((i, _)), Some(name)) => {
+                let chosen = world.get_resource::<crate::settings::Settings>().and_then(|s| s.choices(i)).map(|c| (c.chosen)(world));
+                match chosen {
+                    None => warn!("test aid NVF_PLAY_TEST_START_SETTINGS: {key} is not a list row that can take a choice"),
+                    Some(already) if already == *name => info!("test aid NVF_PLAY_TEST_START_SETTINGS: {key}={name} is taken already"),
+                    Some(_) => {
+                        info!("test aid NVF_PLAY_TEST_START_SETTINGS: {key}={name}");
+                        if !crate::settings::pick(world, i, name) {
+                            warn!("test aid NVF_PLAY_TEST_START_SETTINGS: {key}={name} not taken (not one of its choices, or greyed)");
+                        }
+                    }
+                }
+            }
+            (Some((_, true)), None) => info!("test aid NVF_PLAY_TEST_START_SETTINGS: {key} is on already"),
+            (Some((i, false)), None) => {
                 info!("test aid NVF_PLAY_TEST_START_SETTINGS: {key}");
                 if crate::settings::flip(world, i).is_none() {
                     warn!("test aid NVF_PLAY_TEST_START_SETTINGS: {key} is not a switch that can be flipped (a list, a slider or greyed)");
@@ -876,8 +937,8 @@ pub(crate) fn setup(app: &mut App) {
         leave_out_desktop_input(app);
     }
     if let Ok(v) = std::env::var("NVF_PLAY_TEST_START_SETTINGS") {
-        let keys: Vec<String> = v.split(',').map(|k| k.trim().to_string()).filter(|k| !k.is_empty()).collect();
-        app.add_systems(PostStartup, (move |world: &mut World| switch_on_at_start(world, &keys)).after(crate::settings::apply_stored));
+        let items = start_settings(&v);
+        app.add_systems(PostStartup, (move |world: &mut World| switch_on_at_start(world, &items)).after(crate::settings::apply_stored));
     }
     if crate::pause::WorldAidClock::from_env().waits_ready() {
         app.add_systems(Startup, || info!("test aid: NVF_PLAY_TEST_WAIT_READY: the aids wait until the game is fully loaded, then count from 0"))
@@ -1393,6 +1454,19 @@ fn goto_and_look(
 
 #[cfg(test)]
 mod tests {
+    /// `NVF_PLAY_TEST_START_SETTINGS`: a bare key switches a row on, `<key>=<choice>`
+    /// takes a list choice, and a choice holding a comma survives quoted or not.
+    #[test]
+    fn start_settings_reads_switches_and_choices() {
+        let on = |k: &str| (k.to_string(), None::<String>);
+        let pick = |k: &str, v: &str| (k.to_string(), Some(v.to_string()));
+        assert_eq!(start_settings("seamless-doors"), vec![on("seamless-doors")]);
+        assert_eq!(start_settings("seamless-doors,seamless-door-transition=Fade"), vec![on("seamless-doors"), pick("seamless-door-transition", "Fade")]);
+        assert_eq!(start_settings("seamless-doors,seamless-door-transition=Fade, door opens a little"), vec![on("seamless-doors"), pick("seamless-door-transition", "Fade, door opens a little")]);
+        assert_eq!(start_settings("seamless-door-transition=\"Fade, door opens a little\""), vec![pick("seamless-door-transition", "Fade, door opens a little")]);
+        assert_eq!(start_settings(""), Vec::<(String, Option<String>)>::new());
+    }
+
     #[test]
     fn aimmate_takes_a_down_player_first_at_its_body_and_skips_the_absent() {
         use crate::coop_mates::Mate;

@@ -178,7 +178,7 @@ pub fn named_function(error: &str) -> Option<String> {
         }
     }
     // A function script a handler or `Call` cannot run: the script's name first.
-    for tail in [" is not a function script", " has no Function block"] {
+    for tail in [" is not a function script", " has no Function block", " has no compiled unit", " is an unresolved name"] {
         if let Some(head) = error.strip_suffix(tail) {
             return Some(head.rsplit(": ").next().unwrap_or(head).to_string());
         }
@@ -655,6 +655,9 @@ mod tests {
         assert_eq!(f("not built yet: the JIP LN function SetOnHitEventHandler (tasks J5-J10)").as_deref(), Some("SetOnHitEventHandler"));
         assert_eq!(f("opcode 0x1234 is not in the function table").as_deref(), Some("opcode 0x1234"));
         assert_eq!(f("MyFnScript is not a function script").as_deref(), Some("MyFnScript"));
+        // A handler refused when it is registered (#9501).
+        assert_eq!(f("cannot register: MyFnScript has no compiled unit").as_deref(), Some("MyFnScript"));
+        assert_eq!(f("cannot register text: MyFnScript is an unresolved name").as_deref(), Some("MyFnScript"));
         assert_eq!(f("ToNumber could not convert \"x\"").as_deref(), Some("ToNumber"));
         assert_eq!(f("ar_Map without its argument").as_deref(), Some("ar_Map"));
         assert_eq!(f("step budget of 100000 statements exceeded"), None);

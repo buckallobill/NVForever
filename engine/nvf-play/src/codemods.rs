@@ -1201,6 +1201,7 @@ impl Session {
             engine_frame: None,
         });
         if let Some(launch) = launch {
+            game.expect_code_mods();
             session.index(launch);
             if !launch.plan.order.is_empty()
                 || launch.phase3g.as_ref().is_some_and(|b| b.is_dev_mode())

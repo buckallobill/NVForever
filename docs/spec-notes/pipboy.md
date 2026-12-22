@@ -169,9 +169,14 @@ root's ECS `Visibility` synchronized with `Rig::shown`.
     playtest 2026-11-05), and the sign is not resolved. The mouse wheel at the top of
     the list moved neither. Following the row means the pointer on a row turns it too [design].
   - Absolute `bind × rotation` on the shape's own transform, after the arm is posed; a rebuilt
-    rig's shapes take a bind of their own. Only rigid shapes of the size of the game's own
-    male and female arm turn: a replacement model can share the names with other pivots,
-    axes or skinning, so others are left still, said once ("pipboy: needle left still: …").
+    rig's shapes take a bind of their own. Rigid shapes of the size of the game's own male and
+    female arm turn, and so does a replacement model's rigid shape made about the same pivot
+    and axis, judged from its vertices whatever its size (#9502) [design]: the needle's
+    pointer from the origin along +X, flat across Z, or its hub round about Z; the tab knob's flat base
+    centred on the shaft; the wheel round about X. A shape that is skinned, off its pivot or on
+    another axis is left still, said once with the model's file and the archive or mod folder
+    it is from ("pipboy: needle left still: …"). That the original turns a replacement's
+    controls is [hypothesis] (observer check 9502-replacer-pipboy-controls).
     Only the arms rig: the third-person model's controls stay still and NPCs' arms are not
     touched [design]. Off the arm a control finishes travelling to the last reading, then
     holds [hypothesis]; the first reading is taken at once. Logged "pipboy: needle settled at …",
@@ -2036,8 +2041,8 @@ The page stays drawn from its tiles under it (no frame of the hand-built page). 
 after it is answered until the left button is let go, it owns the frame's tile input
 (`MapTiles::popup_owns`, set by the tile input before it acts): the page's tiles take neither the
 pointer nor the file's key bindings, so no click goes through it and no key acts twice. The
-shell's keys are not held (`pipboy::takes_keys`): Tab and Esc close the Pip-Boy, the box going
-with it, as on the hand-built page. Its own
+shell's keys are not held (`pipboy::takes_keys`): Tab closes the Pip-Boy, the box going
+with it, as on the hand-built page, and Esc opens the pause menu over both (#8986, §6). Its own
 keys and clicks are the model's (`popup_input`, which returns before anything else on the page
 moves). A menu over the page is not used for it (`MapTiles::over_data` stops the model's input
 altogether).
@@ -2162,7 +2167,18 @@ original's code writes there]; ours move by DATA's continuous pane.
 
 ## 6. Keys and pointer [hypothesis unless marked]
 
-- Tab opens and closes; Esc closes. F1, F2, F3 show STATS, ITEMS, DATA; A/D and
+- Tab opens and closes. Esc (a controller's Start) opens the pause menu over the Pip-Boy,
+  full or live, which stays open under it, its page, tab and selected row as they were;
+  Continue (or Esc on the pause menu's main page) goes back to it, live again if it was
+  live [design: owner request, #8986; what the original does is not checked, observer
+  check `docs/handoff/observer-checks/8986-pipboy-esc-pause.md`]. In the repair list and
+  the mod menu Esc still goes back a step, and "How many?" and a box over the Pip-Boy keep
+  it. A controller's B, which presses Esc in every menu, still puts the Pip-Boy away: B is
+  the controller's back button, Start its pause [design]. While the pause menu is open the
+  game is paused whatever the menu-pause setting says, and the Pip-Boy's keys and pointer
+  take nothing (`crate::pad::PageKeys` reads none). Save, Load and Settings work from it;
+  a load or the main menu closes the Pip-Boy, as a load closes any menu
+  (`nvf_play::pause::OverPipBoy`). F1, F2, F3 show STATS, ITEMS, DATA; A/D and
   Left/Right the tabs [design]. On the controller LT/RT step the pages (round again)
   and the D-pad's left/right the tabs [design: owner 2026-11-02; controller.md §3]. ITEMS: Up/Down (W/S), Page Up/Down, the wheel, Enter or
   Space to equip, unequip or use [design]. A right click on a row drops one (a stack asks
@@ -2301,8 +2317,8 @@ warm-up. It releases only after its own main/prepass pipelines and material bind
 are ready, or releases at a three-second wall-clock cap with a warning that readiness
 is incomplete. The cap allows cold preparation while bounding failure from a shader,
 upload or lost rig; scheduling and pose restoration can add a frame. A released raise
-does not hold again during that opening. Tab/Escape dispatch Close through the normal
-key handler during the hold; cancellation skips the lowering clip. Later opens reuse
+does not hold again during that opening. Tab (and a controller's B, #8986) dispatch Close
+through the normal key handler during the hold; cancellation skips the lowering clip. Later opens reuse
 the prepared rig; a new rig/material resets readiness.
 A missing rig keeps the existing flat-image fallback.
 A screen-menu warm-up draws only its page/image camera; it neither borrows the arm nor
@@ -2341,7 +2357,7 @@ cap warning. If the cap ever releases, a partial rig can show; that's the chosen
 trade-off over a locked player.
 Its shots should show a textured arm/device without blue, a world-filled hole or blur
 on the arm; during a hold the world stays unobstructed. The disabled twin remains a
-negative control. Unit checks cover Tab/Escape dispatch during a hold, bounded failure
+negative control. Unit checks cover Tab/B dispatch during a hold, bounded failure
 release, remembered page reporting, pose cleanup, and access-sound deferral/cancellation.
 Cold New Game, save load, screen menu, no device, interruption combinations and 16:9/4:3
 still need runtime checks after this review revision.

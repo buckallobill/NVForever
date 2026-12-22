@@ -734,17 +734,21 @@ pub fn not_now(world: &World) -> Option<String> {
         Some(PlayState::Dialogue) => Mode::Dialogue,
         Some(PlayState::Loading) => Mode::Loading,
     };
+    let paused = world.get_resource::<crate::pause::Paused>().is_some_and(|p| p.0);
+    // The Pip-Boy waiting under the pause menu (#8986, `crate::pause::OverPipBoy`) is no menu
+    // that holds a save up: the save keeps no open menu and a load closes it.
+    let over_pipboy = paused && world.get_resource::<crate::pause::OverPipBoy>().is_some_and(|o| *o != crate::pause::OverPipBoy::No);
     let facts = Facts {
         loading_screen: world.resource::<crate::loading::Loading>().active(),
         crossing: world.get_resource::<crate::seamless::Staged>().is_some_and(|s| s.crossing()),
         dead: player_dead(world),
         saves_disabled: rt.game.saves_disabled(),
         dialogue: rt.game.dialogue.is_some(),
-        script_menu: rt.game.menu.is_some() || rt.game.message_box.as_ref().is_some_and(|b| b.waiting()),
+        script_menu: rt.game.menu.is_some_and(|m| !(over_pipboy && fnv_game::game::menus::is_pipboy(m))) || rt.game.message_box.as_ref().is_some_and(|b| b.waiting()),
         mode,
-        paused: world.get_resource::<crate::pause::Paused>().is_some_and(|p| p.0),
+        paused,
         console: world.get_resource::<crate::console::Console>().is_some_and(|c| c.open),
-        menu: world.get_resource::<crate::menu::ActiveMenu>().is_some_and(|m| m.0.is_some()),
+        menu: !over_pipboy && world.get_resource::<crate::menu::ActiveMenu>().is_some_and(|m| m.0.is_some()),
     };
     refusal(facts, world.contains_resource::<LeaveSave>())
 }

@@ -694,6 +694,85 @@ fn an_ally_that_sees_a_fight_helps() {
     assert!(!g.would_attack(helper, FormId(SPAWN_HIGH_REF)));
 }
 
+/// A detection round keeps each actor's Aggression and kinship facts while allies take up
+/// fights (`Game::call_allies`); outside a round each is read afresh. Random fights among
+/// the fixture's actors, with grudges, teammates, cowards and frenzied actors among them:
+/// who joins, in what order, and everything noted is the same.
+#[test]
+fn allies_join_the_same_fights_with_the_rounds_kept_facts_and_without() {
+    const SET_AV: u16 = 0x100F;
+    const ACTORS: [u32; 16] = [
+        LEADER_REF, MEMBER_REF, SECOND_REF, OWN_REF, SPAWN_REF, SPAWN_HIGH_REF, LIST_REF, HELPER_REF, BANDIT_REF, WATCHMAN_REF, LOAFER_REF, GANGER_A_REF, GANGER_B_REF, COWARD_REF, LURKER_REF,
+        HOUND_REF,
+    ];
+    let f = fixture();
+    let (mut joins, mut cowards, mut dangers) = (0, 0, 0);
+    for seed in 0..300u64 {
+        let run = |in_round: bool| {
+            let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+            let mut below = |n: u64| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                (state >> 16) % n
+            };
+            let mut g = game(&f);
+            for r in ACTORS {
+                // Mostly aggressive, now and then frenzied; every Assistance; cowards too.
+                let aggression = [0, 1, 1, 2, 2, 3][below(6) as usize];
+                for (code, v) in [(av::AGGRESSION, aggression), (av::ASSISTANCE, below(3)), (av::CONFIDENCE, below(4))] {
+                    call(&mut g, SET_AV, r, &[ArgValue::Enum(code), ArgValue::Value(Value::Num(v as f64))]);
+                }
+                match below(16) {
+                    0 => g.extra.entry(FormId(r)).or_default().teammate = true,
+                    1 => g.extra.entry(FormId(r)).or_default().dead = true,
+                    _ => {}
+                }
+            }
+            let any = |n: u64| if n == 16 { PLAYER } else { ACTORS[n as usize] };
+            for _ in 0..8 {
+                let (a, b) = (any(below(16)), any(below(17)));
+                if a != b {
+                    fighting(&mut g, a, b);
+                }
+            }
+            for _ in 0..3 {
+                let (a, b) = (any(below(16)), any(below(17)));
+                g.provocations.grudges.insert((FormId(a), FormId(b)), Grudge { why: Why::Assault, since: g.time });
+            }
+            for a in ACTORS {
+                for b in ACTORS.into_iter().chain([PLAYER]) {
+                    if a != b && below(3) > 0 {
+                        g.detection.pairs.insert((FormId(a), FormId(b)), (Detection { value: 5.0, band: Band::Detected, ..Default::default() }, g.time));
+                    }
+                }
+            }
+            g.provocations.take_notes();
+            let mut joined = Vec::new();
+            // The second time finds the grudges of the first.
+            for _ in 0..2 {
+                if in_round {
+                    g.begin_detection_round();
+                    g.end_detection_hostility();
+                }
+                joined.push(g.call_allies());
+                // Nothing kept outlasts the step: the rest of the round reads afresh.
+                let kept: Vec<bool> = ACTORS.iter().flat_map(|&a| ACTORS.map(|b| (a, b))).map(|(a, b)| g.would_attack(FormId(a), FormId(b))).collect();
+                g.end_detection_round();
+                let afresh: Vec<bool> = ACTORS.iter().flat_map(|&a| ACTORS.map(|b| (a, b))).map(|(a, b)| g.would_attack(FormId(a), FormId(b))).collect();
+                assert_eq!(kept, afresh, "seed {seed}");
+            }
+            (joined, g.provocations.grudges.clone(), g.provocations.stayed_out.clone(), g.provocations.take_notes(), g.awareness.actors.clone())
+        };
+        let (kept, afresh) = (run(true), run(false));
+        assert_eq!(kept, afresh, "seed {seed}");
+        joins += kept.0.iter().sum::<usize>();
+        cowards += kept.2.len();
+        dangers += kept.1.values().filter(|g| matches!(g.why, Why::Assault)).count().saturating_sub(3);
+    }
+    assert!(joins > 1000 && cowards > 100 && dangers > 10, "too little happened: {joins} joins, {cowards} cowards, {dangers} dangers");
+}
+
 #[test]
 fn a_faction_friend_that_helps_friends_joins_a_fight_against_the_player() {
     // #2927 (combat-groups.md §4) [observed, base game: Gibson's dogs, Helps Friends and

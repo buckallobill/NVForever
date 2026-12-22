@@ -134,7 +134,7 @@ use crate::functions::actor::{actor_value, faction_relation, factions_of};
 use crate::game::Game;
 use crate::package::PackageType;
 use fnv_sim::FormId;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 const ASSISTANCE: u16 = crate::actor_values::ASSISTANCE;
 
@@ -369,7 +369,7 @@ impl Game<'_> {
         if relation != NEUTRAL || actor == FormId::PLAYER_REF || other == FormId::PLAYER_REF {
             return if frenzied && matches!(relation, ALLY | FRIEND) { NEUTRAL } else { relation };
         }
-        if !frenzied && self.kin(actor, other) {
+        if !frenzied && self.kin_in_round(actor, other) {
             return ALLY;
         }
         NEUTRAL
@@ -391,11 +391,21 @@ impl Game<'_> {
     /// Whether `helper` stays out of `victim`'s fight (a Cowardly helper, module notes);
     /// the first time for the pair it is noted ([`Note::StaysOut`]).
     pub fn stays_out(&mut self, helper: FormId, victim: FormId) -> bool {
-        let cowardly = actor_value(self, helper, crate::actor_values::CONFIDENCE).unwrap_or(2.0) as i64 == 0;
-        if cowardly && self.provocations.stayed_out.insert((helper, victim)) {
-            self.provocations.notes.push(Note::StaysOut { helper, victim });
+        let cowardly = self.is_cowardly(helper);
+        if cowardly {
+            self.note_stays_out(helper, victim);
         }
         cowardly
+    }
+
+    fn is_cowardly(&mut self, actor: FormId) -> bool {
+        actor_value(self, actor, crate::actor_values::CONFIDENCE).unwrap_or(2.0) as i64 == 0
+    }
+
+    fn note_stays_out(&mut self, helper: FormId, victim: FormId) {
+        if self.provocations.stayed_out.insert((helper, victim)) {
+            self.provocations.notes.push(Note::StaysOut { helper, victim });
+        }
     }
 
     /// Whether `victim`'s allies leave its fight against `foe` alone (module notes,
@@ -653,14 +663,18 @@ impl Game<'_> {
         // Who perceives whom (detected, seen or heard), in one pass over the pairs, each
         // victim's watchers in the pairs' order [engineering choice: one scan per victim
         // over every pair was a fifth of a 50-a-side battle's detection, CPU profile
-        // 2026-10-23]. Each helper's Assistance is read once.
+        // 2026-10-23]. Each helper's Assistance and courage are read once.
         let mut watching: HashMap<FormId, Vec<FormId>> = HashMap::new();
         for ((w, t), (d, _)) in &self.detection.pairs {
             if d.band == Band::Detected {
                 watching.entry(*t).or_default().push(*w);
             }
         }
-        let mut assistance_of: HashMap<FormId, i64> = HashMap::new();
+        // What the answers below rest on is kept until this step and the next end: how the
+        // helpers stand to each victim rebuilt both actors' faction lists for every pair.
+        let concerned: BTreeSet<FormId> = fights.iter().map(|(victim, _)| *victim).chain(fights.iter().filter_map(|(victim, _)| watching.get(victim)).flatten().copied()).collect();
+        self.keep_hostility_afresh(concerned);
+        let mut helper_of: HashMap<FormId, (i64, bool)> = HashMap::new();
         // Who would attack whom, worked out once per pair while no grudge is added: a
         // grudge is the only thing this loop changes that it depends on (`Game::would_attack`),
         // so the memo is emptied when one is. Asked again for every victim, it was 10 ms of
@@ -689,18 +703,19 @@ impl Game<'_> {
                 if victim == FormId::PLAYER_REF && (self.would_attack(helper, FormId::PLAYER_REF) || self.awareness.get(helper).is_some_and(|a| a.targets.contains_key(&FormId::PLAYER_REF))) {
                     continue;
                 }
-                let assistance = match assistance_of.get(&helper) {
-                    Some(&a) => a,
+                let (assistance, cowardly) = match helper_of.get(&helper) {
+                    Some(&h) => h,
                     None => {
-                        let a = actor_value(self, helper, ASSISTANCE).unwrap_or(0.0) as i64;
-                        assistance_of.insert(helper, a);
-                        a
+                        let h = (actor_value(self, helper, ASSISTANCE).unwrap_or(0.0) as i64, self.is_cowardly(helper));
+                        helper_of.insert(helper, h);
+                        h
                     }
                 };
                 if !helps(assistance, self.help_reaction(helper, victim)) {
                     continue;
                 }
-                if self.stays_out(helper, victim) {
+                if cowardly {
+                    self.note_stays_out(helper, victim);
                     continue;
                 }
                 // [design] A stored fight only recruits help against a foe in
@@ -739,11 +754,13 @@ impl Game<'_> {
                     self.provocations.notes.push(Note::Assists { helper, victim, attacker });
                     let t = self.awareness.timers.unwrap_or_default();
                     self.awareness.actors.entry(helper).or_default().alarm(attacker, at, 0.0, Cause::Ally, now, &t);
+                    self.forget_hostility_answers();
                     joined += 1;
                 }
             }
         }
         joined += self.join_against_dangers();
+        self.end_detection_hostility();
         joined += self.escorts_assist();
         // The player's teammates take up the player's fights (`crate::followers`).
         joined + self.teammates_assist()
@@ -909,6 +926,7 @@ impl Game<'_> {
                 // (`crate::combat_group`, which passes on no alarm from an ally).
                 let t = self.awareness.timers.unwrap_or_default();
                 self.awareness.actors.entry(helper).or_default().alarm(attacker, at, 0.0, Cause::Noticed, now, &t);
+                self.forget_hostility_answers();
                 joined += 1;
             }
         }

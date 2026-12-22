@@ -121,10 +121,15 @@ pub(super) fn rows(launch: &Launch) -> Vec<Row> {
                     detail.push_str(" · ");
                     detail.push_str(description);
                 }
+                if setting.restart_required {
+                    detail.push_str(" · ");
+                    detail.push_str(tr("Restart required"));
+                }
+                let label = setting.label.clone().unwrap_or_else(|| key.clone());
                 rows.push(Row {
                     id: id.into(),
                     key: Some(key.clone()),
-                    label: key.clone(),
+                    label,
                     detail,
                     value: launch.configurable_value(id, key, setting),
                     kind,

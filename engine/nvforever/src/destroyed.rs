@@ -82,6 +82,7 @@ fn swap_models(
     drawn: Query<(Entity, &RefVisual, &ChildOf), crate::lights::NotLightSource>,
     cells: Query<&Transform, With<CellEntity>>,
     (ring_cells, mut ring): (Query<(&Transform, &crate::full_detail::RingCell)>, Option<ResMut<crate::full_detail::FullDetailRing>>),
+    seamless: Option<Res<nvf_play::seamless::SeamlessSettings>>,
 ) {
     *wait -= time.delta_secs();
     if *wait > 0.0 {
@@ -107,6 +108,7 @@ fn swap_models(
     if !changed.is_empty() {
         streamer.model_overrides = want.clone();
     }
+    let ajar_doors = crate::doors::ajar_drawn(seamless.as_deref());
     for &r in &changed {
         // The full-detail ring's copies are redrawn below, once their model is prepared.
         if let Some(ring) = ring.as_deref_mut().filter(|ring| ring.radius > 0 || !ring.cells.is_empty()) {
@@ -132,7 +134,7 @@ fn swap_models(
         };
         let rt = Affine3A::from_translation(-cell.translation) * ref_affine(&p);
         let Streamer { hide, stats, .. } = &mut *streamer;
-        spawn_model(&mut commands, cell_e, &world, &p, r, &base, rt, &mut models, &mut emittance, hide, stats, crate::world::SpawnMode::Full);
+        spawn_model(&mut commands, cell_e, &world, &p, r, &base, rt, &mut models, &mut emittance, hide, stats, crate::world::SpawnMode::Full, ajar_doors);
     }
     // The ring's copies (full_detail.rs, #2701): drawn only, never preparing a model on this
     // thread. A reference whose new model is not prepared stays pending (asked of the worker
@@ -170,7 +172,7 @@ fn swap_models(
         for (cell_e, old) in targets {
             let Ok((cell, _)) = ring_cells.get(cell_e) else { continue };
             let rt = Affine3A::from_translation(-cell.translation) * ref_affine(&p);
-            let drew = spawn_model(&mut commands, cell_e, &world, &p, r, &base, rt, &mut models, &mut emittance, &streamer.hide, ring.redraw_stats(), crate::world::SpawnMode::Scenery);
+            let drew = spawn_model(&mut commands, cell_e, &world, &p, r, &base, rt, &mut models, &mut emittance, &streamer.hide, ring.redraw_stats(), crate::world::SpawnMode::Scenery, false);
             if crate::full_detail::swap_outcome(true, Some(drew)) == crate::full_detail::SwapOutcome::Replaced {
                 for e in &old {
                     commands.entity(*e).try_despawn();

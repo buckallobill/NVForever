@@ -16,6 +16,7 @@ expect = [
   { text = "scene cube: on (", count = 1, label = "the capture camera and textures made once the synthetic cube is attached" },
   { re = 'scene cube: bound on the world camera \S+ \(refresh [1-9]\d*\), in place of the synthetic cube', count = 1, label = "the first filtered capture replaces the synthetic cube's content" },
   { re = 'scene cube summary: [1-9]\d* refreshes finished \([1-9]\d* first, ', count = 1, label = "the exit summary counts the captures" },
+  { re = 'environment light summary: pair changes by view: world camera [1-9]\d*, scope 0, mod RTT 0, water mirror 0, scene capture 0, room probe 0, own cube 0;', count = 1, label = "with the display-value lighting the capture camera is never lit (environment_light.rs `table`, #6467 slice 3a)" },
 ]
 order = [["reflection cube: attached to", "scene cube: on (", "scene cube: bound on the world camera", "scene cube summary:"]]
 forbid = [

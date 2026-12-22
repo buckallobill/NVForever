@@ -52,7 +52,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 mod skin_attachment;
-pub use skin_attachment::{LiveBone, LiveSkeleton, PreparedSkinNode};
+pub use skin_attachment::{LiveBone, LiveSkeleton, PreparedSkinNode, attach_held_nodes};
 use skin_attachment::SkinAttachment;
 
 #[cfg(test)]

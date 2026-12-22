@@ -29,7 +29,7 @@ forbid = [
   { text = "lights: reflection gate installed (", label = "under Physical lighting the pairing goes in, not the display-value gate" },
   { text = "authored reflections: on, but no authored set in the mount reads a cube", label = "the generated sets' `_orm` reads the cube" },
   { re = 'reflection cube: attached to \S+ \(generation \d+, intensity [\d.]+\)$', label = "never the synthetic pair in place of the sky's diffuse light: under Physical lighting the cube only pairs its specular (environment_light.rs `table`)" },
-  { re = 'scene cube: (on|switched on|bound)', label = "no capture under Physical lighting (scene_cube.rs `run_mode`)" },
+  { re = 'scene cube: (on|switched on|bound)', label = "no capture with Sky and room (the row's Scene is not chosen; scene_cube.rs `run_mode`)" },
   { re = 'env light( log)?: ', label = "the developer aid adds nothing with its variable unset (env_light_log.rs)" },
   { text = "Caught rendering error", label = "a rendering (validation) error under Physical lighting with a pack" },
   { text = "failed and will not be tried again", label = "a pipeline that failed for good (a physical patch or the pairing that does not compile)" },

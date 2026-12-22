@@ -4,7 +4,7 @@ mod common;
 use common::*;
 use fnv_esm::{LoadOrder, Plugin, Schema};
 use fnv_game::{Game, GameData};
-use fnv_game::game::{GameConfig, RunCtx, LAMBDA_BASE};
+use fnv_game::game::{GameConfig, RunCtx, COMPILED_BASE, LAMBDA_BASE};
 use fnv_game::script_runner::Moment;
 use fnv_game::trace::EventKind;
 use fnv_script::{FunctionTable, VarDecl};
@@ -306,18 +306,20 @@ fn dynamic_evaluation_and_console_have_distinct_runtime_origins_without_plugin_g
 fn actual_source_provenance_preserves_the_unusable_error_gate_and_neighbor_frequency() {
     let f = fixture(); let mut g = game(&f);
     neighbor(&mut g);
-    // Null cannot be a function script. Registration succeeds, then the original
-    // error-key gate reports this unusable callback once across repeated events.
-    query(&mut g, "SetOnHitEventHandler 0 1 0");
+    // A CompileScript handle not given out yet is no function script. Registration
+    // succeeds (#9501), then the original error-key gate reports this unusable callback
+    // once across repeated events.
+    let later = COMPILED_BASE + 90;
+    query(&mut g, &format!("SetOnHitEventHandler {later}.0 1 0"));
     let rows = capture(|| { for _ in 0..3 { assert_eq!(fire(&mut g), 1); } });
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].get("registrar_kind"), Some(&serde_json::json!("query")));
-    assert_eq!(rows[0]["error"], "0x00000000 is not a function script");
+    assert_eq!(rows[0]["error"], format!("0x{later:08X} is not a function script"));
     assert_eq!(g.ui_tree.get_float("HUDMainMenu/Probe/_calls"), Some(3.0));
     let errors: Vec<_> = g.events.iter().filter_map(|event| match &event.kind {
         EventKind::ScriptError { unit, error } => Some((unit.as_str(), error.as_str())), _ => None,
     }).collect();
-    assert_eq!(errors, [("JIP hit handler (0x00000000)", "0x00000000 is not a function script")]);
+    assert_eq!(errors, [(&*format!("JIP hit handler (0x{later:08X})"), &*format!("0x{later:08X} is not a function script"))]);
 }
 
 #[test]

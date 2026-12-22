@@ -373,7 +373,7 @@ fn dispatch_repair_commit_click(
 #[allow(clippy::too_many_arguments)]
 pub fn keys(
     pip: Res<PipBoy>,
-    keys: crate::pad::PageKeys,
+    keys: crate::pad::TakingKeys,
     mut aid: MessageReader<RepairInput>,
     mut repair: ResMut<PipRepair>,
     mut active: ResMut<ActiveMenu>,

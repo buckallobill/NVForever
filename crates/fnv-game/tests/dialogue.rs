@@ -3362,6 +3362,52 @@ fn a_package_say_to_line_leads_on_to_the_reply() {
     assert_eq!(said(&h), vec![(a, K_OPEN)], "a scripted SayTo is one line");
 }
 
+/// #9090: the player's talk with the listener of a conversation between actors that the AI
+/// started ends it (TTW's water standoff: the player talked to one settler while the other
+/// spoke, and their Dialogue package talk went on to its fight line after the player had
+/// settled it), the line cut without its end script; a script's conversation
+/// (StartConversation) goes on. (Talking to the speaker cut its line before: its greeting
+/// is a line of its own.)
+#[test]
+fn the_players_talk_ends_an_ai_conversation_but_not_a_scripts() {
+    let f = fixture();
+    let (a, b) = (actor(), FormId(NPC2_REF));
+    let mut g = game(&f);
+    assert_eq!(g.start_ai_conversation(a, b, Some(FormId(T_ARGUE))), Ok(FormId(K_OPEN)));
+    assert!(g.start_dialogue(b, None).is_ok());
+    assert!(!g.in_actor_conversation(a), "{:?}", g.speech);
+    assert!(g.events.iter().any(|e| matches!(e.kind, EventKind::ActorConversationEnded { reason: "cut", .. })));
+    g.end_dialogue();
+    for _ in 0..2_000 {
+        g.tick();
+    }
+    assert!(!g.events.iter().any(|e| matches!(e.kind, EventKind::LineStarted { info, .. } if info == FormId(K_REPLY))), "the talk does not go on");
+
+    let mut h = game(&f);
+    assert_eq!(h.start_actor_conversation(a, b, Some(FormId(T_ARGUE))), Ok(FormId(K_OPEN)));
+    assert!(h.start_dialogue(b, None).is_ok());
+    assert!(h.in_actor_conversation(a), "a script's conversation goes on");
+}
+
+/// #9090: an AI conversation that ends on its own leaves no talker behind in
+/// `Game::ai_talkers`, so the set does not grow with every chat that ran to its end.
+#[test]
+fn an_ai_conversation_that_ends_on_its_own_leaves_no_talkers() {
+    let f = fixture();
+    let (a, b) = (actor(), FormId(NPC2_REF));
+    let mut g = game(&f);
+    assert_eq!(g.start_ai_conversation(a, b, Some(FormId(T_ARGUE))), Ok(FormId(K_OPEN)));
+    assert!(g.ai_talkers.contains(&a) && g.ai_talkers.contains(&b));
+    for _ in 0..4_000 {
+        g.tick();
+        if !g.in_actor_conversation(a) {
+            break;
+        }
+    }
+    assert!(g.events.iter().any(|e| matches!(e.kind, EventKind::ActorConversationEnded { .. })), "{:?}", g.speech);
+    assert!(g.ai_talkers.is_empty(), "{:?}", g.ai_talkers);
+}
+
 #[test]
 fn actors_talk_to_each_other_only_with_conversation_lines() {
     let f = fixture();
@@ -5032,4 +5078,24 @@ fn fo3_speech_challenge_intermediate_chance_rolls_probabilistically() {
     }
     assert_eq!(passes + failures, 64);
     assert!(passes >= 15 && failures >= 15, "expected ~47% passes across 64 seeds, got {passes} passes / {failures} failures");
+}
+
+/// #9540: between actors a line whose Link From names its own topic leads to the topic's
+/// other lines that do, but never back to itself: the conversation ends there. Doctor Li's
+/// last intercom line (TTW) was said again and again, in a quest that allows repeats.
+#[test]
+fn a_line_that_links_from_its_own_topic_does_not_answer_itself() {
+    const T_OWN: u32 = 0x983;
+    let line = |id: u32, flags: u16| L { id, quest: QREP, ty: CONV, next: 1, flags, responses: vec![(1, "Own", 0)], link_from: vec![T_OWN], ..L::default() };
+    let extra = topic(T_OWN, "OwnTopic", "Own", topic_type::CONVERSATION, 0, 50.0, vec![line(0xF83, info_flag::SAY_ONCE), line(0xF84, 0)]);
+    let f = fixture_bytes(&[plugin_bytes(), top(b"DIAL", &extra)].concat());
+    let r = |id: u32| ArgValue::Value(Value::Ref(id));
+    let mut g = game(&f);
+    call(&mut g, 0x1056, NPC1_REF, &[r(NPC2_REF), r(T_OWN)]);
+    for _ in 0..5_000 {
+        g.tick();
+    }
+    let lines: Vec<u32> = g.events.iter().filter_map(|e| if let EventKind::LineStarted { info, .. } = e.kind { Some(info.0) } else { None }).collect();
+    assert_eq!(lines, vec![0xF83, 0xF84], "the chain runs to its last line, said once");
+    assert!(g.events.iter().any(|e| matches!(e.kind, EventKind::ActorConversationEnded { reason: "no_links", lines: 2, .. })));
 }

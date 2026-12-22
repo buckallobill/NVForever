@@ -27,7 +27,7 @@ forbid = [
   { text = "lights: reflection gate installed (", label = "under Physical lighting the pairing goes in, not the display-value gate" },
   { re = 'reflection cube: attached to \S+ \(generation \d+, intensity [\d.]+\)$', label = "never the synthetic pair in place of the sky's diffuse light (environment_light.rs `table`)" },
   { re = 'reflection sky: room probes? ', label = "no room probe under Physical lighting: its black diffuse cube would take the sky's light from the surfaces in its box (room_probes.rs)" },
-  { re = 'scene cube: (on|switched on|bound)', label = "no capture indoors under Physical lighting (scene_cube.rs `run_mode`)" },
+  { re = 'scene cube: (on|switched on|bound)', label = "no capture indoors with Sky and room (the row's Scene is not chosen; scene_cube.rs `run_mode`)" },
   { re = 'env light( log)?: ', label = "the developer aid adds nothing indoors with its variable unset (env_light_log.rs)" },
   { text = "Caught rendering error", label = "a rendering (validation) error under Physical lighting with a pack" },
   { text = "failed and will not be tried again", label = "a pipeline that failed for good" },

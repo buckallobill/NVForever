@@ -21,3 +21,25 @@ Report each value, and whether the load order sets it.
 
 **In NVForever**: `fnvtool actor detect` prints the settings it measures with (its
 `settings` field) for the same load order; compare them value for value.
+
+## Answer, 2026-12-21 (capture job o49a_detection_settings_9445) [observed]
+
+Fallout: New Vegas 1.4.0.525, xNVSE 6.4.9, the 10 official masters, save nvftest. Each
+setting read on its own with `GetNumericGameSetting "<name>"`; which master sets it from
+`fnvtool esm decode --edid` over FalloutNV.esm and the five story and arsenal DLC masters:
+
+| Setting | In play | Set by | Ours |
+|---|---|---|---|
+| `fSneakMaxDistance` | 2500 | FalloutNV.esm | 2500 |
+| `fSneakExteriorDistanceMult` | 2 | FalloutNV.esm | 2 |
+| `fSneakDistanceAttenuationExponent` | 2 | no master: built in | 2 |
+| `fSneakSoundsMult` | 1.6 | no master: built in | 1.6 |
+| `fSneakSoundLosMult` | 0.1 | FalloutNV.esm | 0.1 |
+| `iSoundLevelLoud` | 100 | no master: built in | 100 |
+| `iSoundLevelNormal` | 50 | no master: built in | 50 |
+| `iSoundLevelSilent` | 10 | FalloutNV.esm | 10 |
+
+**All eight are the values NVForever uses** (`Settings::default`), so slow detection of a
+shooter at range (#9445) does not come from any of these settings. The four courier's
+stash pack masters do not name the built-in ones or fSneakMaxDistance either (a search of
+the files for the names). The owner's modded load order was not read.

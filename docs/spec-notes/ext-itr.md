@@ -364,7 +364,13 @@ Nexus pages could not be reached from the session that built this.
   challenge, a critical hit, a note, a co-op line), the same set ShowOff's
   `SetShowOffOnCornerMessageEventHandler` hears (ext-showoff.md). A line the corner
   leaves out (the same as the last, or more than 64 waiting) is not sent.
-  MessageExAlt's is not sent, as for ShowOff [hypothesis].
+  MessageExAlt's is not sent, as for ShowOff [design]; the original sends it to both
+  [observed: captures o48a and o49e, 2026-12-20/22].
+- [observed: o48a, o49e] In the original the handlers run in the frame the message is
+  queued. A quest's added and failed notices are not sent; a completion sends only the
+  challenge line it brings. The arguments: type 0 and meta 0 every time, seconds 2
+  (MessageExAlt: its own), `""` for no icon or sound, and an item's notice passes its icon
+  path and a sound (15 characters). Observer check 9041-itr-corner-message-arguments.
 - [hypothesis] The arguments: the text; the type 0; the icon path as the message gives it
   (`""` for none, not ShowOff's `"<void>"`); the sound path `""` (NVForever's corner
   messages carry none); the seconds it shows; the meta value 0. No page on hand gives

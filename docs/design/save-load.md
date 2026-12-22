@@ -105,6 +105,7 @@ original lacks it); **Save?**: *yes* (must be saved), *have* (already in the sna
 | Detection states: each actor's state (Normal/Alert/Combat/Lost), alert and target lists, the target fought; StartCombat's forced pairs | `awareness` (`awareness.actors`, `awareness.forced`) | not found | **saved since 2026-11-01** (#971): a fight goes on after a load, and IsInCombat on the player reads the same before the first detection round; the next round measures again as before. Combat groups' tactics, barks and the engine's engage/aim/crouch hints are rebuilt |
 | Who has had OnStartCombat and not yet OnCombatEnd | `fighting` | not found | **saved** (#1578): a load runs no OnStartCombat for a fight the save holds [documented: spec-notes/ext-save.md §4], a start still due at the save runs once, and the fight's OnCombatEnd runs when it ends. A created reference dropped on a load (§4.1) leaves it with its detection state. Saves from before this field did not record it, and that history cannot be recovered: their actors in Combat or Lost count as started, Alert does not, so a start still due in such a save does not run [design: `Game::restore`] |
 | StartCombat targets not measured since (#3390) | `scripted_combat` | not found | **saved** whenever there are forced pairs, empty too. A save with forced pairs and without it is older: there a target still holding the value StartCombat gave it counts as not measured [design: `Game::restore_scripted_combat`] |
+| Leveled actor list picks pinned per actor (#8384) | `pinned_actor_picks` (by pick seed), saved as `actor_picks` (by reference) | not found | **saved**: a load puts them back before anything reads a template chain, so an actor whose list a script edited since keeps the pick its saved carried items came from for its body, name and stats. A pin stays after its cell unloads; only a cell reset that respawns the actor (dead, with the Respawn flag) or ResurrectActor 0 forgets it, so a living actor keeps its pin for the rest of the game. Saves grow by one small entry per leveled actor ever pinned, bounded by the load order's placed leveled actors plus live created ones [hypothesis: not measured]. A save without the field (older) loads with its loaded actors pinned from the lists as they stand at the load, the session's edits included [design: `Game::restore`, `Game::put_session`] |
 | Config | `cfg: GameConfig` | none | rebuild from settings (seed: see §5) |
 
 ### 3.3 AI (fnv-ai, used by `engine/nvforever`)
@@ -484,7 +485,7 @@ load and save menus carry a Delete hint (`load_and_save_menus.xml`, `save_delete
 shown with a controller); the key, the question and its place are NVForever's]. Smoke
 `save-delete-console`.
 
-Not built: renaming saves from the menu, in-place loading
+Not built: in-place loading
 without a new run (by design, see above), AI agent progress, corpse poses beyond their position, the sitting or
 lying pose (the player and every NPC stand up, #1573, #2797), playback positions of music and radio.
 
@@ -503,6 +504,54 @@ are drawn again). A save the original could have made is never touched [design].
   scripts, `fnvtool script decompile`]. A save with `VStoryEventVisitsLucky38` ≥ 1 and
   the variable not 1 gets both set, as Victor's lines set them. Smoke
   `lucky38-door-repair-write` / `-load`.
+
+### 6.1.2 Renaming a save (2026-12-19, #9049)
+
+On the load page "Rename  R)" (Y with a controller) sits under "Delete  Del)". R, Y or a
+click puts the chosen save's name in a box on its row; "Rename  Enter)" and "Cancel  Esc)"
+take Delete's place, with a line under them saying how the name is edited or why the last
+one was refused. The keyboard types into the box (only letters, digits, spaces, `-` and
+`_`, 64 at most: the characters a save's name may hold, `fnv_save::check_name`), Backspace
+removes the last character and Delete the whole name. A controller has no keys to type
+with: the D-pad's Up and Down step the last character through those characters, Right adds
+one, Left removes one, X clears. Enter (A) or a click renames; Esc (B) or a click on Cancel
+keeps the old name. The pause menu's code is `engine/nvf-play/src/pause.rs` and
+`pause/save_rename.rs` [design: the original has no rename; the keys, the words and the
+place are NVForever's].
+
+`fnv_save::rename` does the work [design]:
+
+- **The file is renamed**, not a shown name changed. A save's name is its file's name (the
+  header holds none), and the save page's overwrite and the slots go by the file, so a
+  second, shown name would let two saves show alike and the name on the list say one thing
+  while the file says another.
+- **A name in use is refused**: another save's in the same folder in any case (a save
+  folder moves between file systems that tell case apart and those that do not), and the
+  rolling slots' names (`check_manual_name`). The same name in another case is a rename of
+  the one file.
+- **A rolling slot's save leaves its slot**: renaming the quick, auto or system save makes
+  its header's kind manual, so the slot's next save starts afresh and never rolls the
+  renamed one over. Everything else in the header, the thumbnail and the body is kept byte
+  for byte (a manual save's file is unchanged).
+- **The `.bak` goes with it**, under the new name.
+- **As safe as a save's write**: the renamed file is written whole beside its place as
+  `.tmp`, flushed, and put under the new name only where none is (a hard link, which a name
+  already there refuses; on a file system without hard links a check and a rename). The
+  `.bak` moves next, the old name goes last: a crash at any step leaves the save whole under
+  its old name or its new one, at worst under both. The same lock as `write` keeps two
+  writers apart. A case-only rename first asks whether the two names are one file (the
+  same device and inode on Unix, the same canonical path on Windows): where they are (a file
+  system that ignores case) the written file replaces it under the new name and nothing is
+  removed after, so the save is never lost whatever case the folder keeps (#9077); where
+  they are not, it is placed and the old name removed as for any other name, and a second
+  save already under the new name in another case is refused [hypothesis: a rename onto the
+  same file in another case keeps the new case on NTFS and APFS; not checked on Windows].
+
+Log `pause menu: rename <name>?`, `pause menu: renamed <old> to <new>`, `pause menu: rename
+refused: <why> (<error>)`, `pause menu: rename cancelled`. Tests: `fnv-save`'s
+`a_renamed_save_lists_under_its_new_name_with_its_body_and_thumbnail` and the three after
+it (temporary folders), nvf-play's `the_load_page_renames_a_save_and_refuses_a_name_in_use`.
+Not seen in a game run yet: the prompt as drawn.
 
 ### 6.2 Import original game saves
 

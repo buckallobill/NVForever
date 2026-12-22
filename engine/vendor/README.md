@@ -1550,6 +1550,44 @@ Jacobian derivatives`:
   CPU and their tests check these lines. It applies to every height map, the authored `_p` and
   game slot-3 maps alike. Drop when upstream bounds grazing parallax monotonically and handles
   UV-space anisotropy/TBN orthonormalization.
+- Outside a shader with the ray-traced lighting compiled in (`NVF_RT_SHADOWS`,
+  `NVF_RTGI_VOLUME`), the same rebuild feeds the NIF main pass's other screen derivatives of the
+  position (#8261's siblings; nvf-assets `nif_material.wesl` imports
+  `parallax_camera_relative_position`, so dropping this change means giving it a copy there).
+  A shader with the ray-traced lighting keeps `in.world_position` for every one of them, as it
+  does for `parallax_p` above (#8437: the rebuild does not go into those shaders without a run
+  on the Radeon 780M's driver; the cost is that these sites keep the absolute position's
+  precision with the ray-traced rows on). [design] Each site took `dpdx`/`dpdy`
+  (or `fwidth`) of the absolute `in.world_position` and so had the same f32 steps close up; each
+  uses only the derivatives (a direction, a ratio or a cross product), in which the camera's
+  position cancels, so their meaning is unchanged: the hair strand direction (`hair_strand`,
+  into `anisotropy_T`: the strand glint, seen closest in dialogue), the iris shift
+  (`eye_iris_shift`), the mesh-to-terrain blend's face steepness and layer gradients
+  (`mesh_terrain_face_up`, `MeshTerrainInputs`), the skin, leather and weave micro normal
+  (`micro_uv_bump` and the outfit's cotangent frame), the skin curvature's screen-space
+  fallback (a mesh without `VERTEX_UVS_B`), and the soft intersections' two facings (`soft_fade`: the shape's own at its frag coord, the surface
+  behind rebuilt at the prepass depth, in place of `position_ndc_to_world`), and the anti-tiled
+  landscape's coordinate change (nvf-assets `terrain_pbr.wesl`
+  `terrain_footprint_from_derivatives`: the coordinate is affine in the position, so its change
+  per pixel is the map's linear part applied to the rebuild's derivatives; the coordinate itself
+  stays absolute, and terrain.wesl keeps `terrain_footprint`). The rebuild is taken once at the
+  top of `nif_fragment`, before any discard, for every site but the soft fade, whose two
+  rebuilds sit in `soft_fade` where its derivatives were always taken; and only in the variants
+  with one of those sites and without the ray-traced lighting. In those with it `camera_p` is
+  `in.world_position.xyz` and `soft_fade` keeps its absolute facings, and the bounce volume's
+  face (nvforever `rtgi_volume.wesl` `nvf_rtgi_face`, only in such shaders) is of the absolute
+  position; every variant without a site composes the text it did (nvf-assets
+  `position_derivatives_are_camera_relative`, nvf-shader-tests `camera_relative_derivatives.rs`).
+  [hypothesis, as to drivers] `frag_coord.z` may carry the rasterizer's depth bias (the NIF
+  decals' and coincident shapes'); that bias is constant over a triangle, so it bends the rebuilt
+  surface, and with it the derivatives, far less than the f32 steps this fixes.
+  [observed in code] Every view these materials draw in renders with the vertex stage's own
+  `clip_from_world` (no NIF vertex shader of NVForever's; the first-person arms take their 55
+  degrees by being scaled in the world, nvforever `player_body.rs` `arms_magnification`, and
+  their depth squeeze is written by the fragment, so `in.position.z` is the camera's), and the
+  rebuild reads that view's own uniform: the water reflection, scope, lens, scene-cube and extra
+  cameras alike. [hypothesis] Not seen on screen yet: the hair glint and the micro normal close
+  up should lose blocks of a pixel or two at Mojave coordinates.
 
 Two guards in the same file (#2979): `sample_depth_map` holds the sampled height to 0..1
 before the inversion (`1.0 - clamp(r, 0.0, 1.0)`, comment `NVForever height range`), so a
@@ -2085,9 +2123,17 @@ spaces from `SurfaceCapabilities::color_spaces`), that format is chosen and conf
 configured format and colour space are logged. Upstream prefers an sRGB format.
 `SurfaceData` keeps the SDR format and whether fp16 in scRGB is offered; `nvf_hdr_changed`
 compares the asked-for output with the configured format each frame, and a change
-reconfigures the surface at once (no restart). Test aids `NVF_PLAY_TEST_SDR_SURFACE=1`: the
+reconfigures the surface at once (no restart). Every reconfigure reads the surface's formats
+again (#9326: another screen may offer no fp16, or offer it again): `nvf_surface_formats` picks
+the format, `nvf_set_format` writes it into the configuration with its colour space and view
+format. `NVF_SURFACE_RECHECK` (set by nvforever when the window's monitor changes) and a change
+of `NVF_HDR_SURFACE` have the formats read again without a size change; `extract_windows` takes
+both once a frame into `ExtractedWindow::nvf_recheck` and `nvf_hdr_asked`, and
+`SurfaceData::reconfigure_pending` counts them, so DLSS-G is off first. `prepare_windows` marks
+an outdated surface whose format has to change instead of configuring it as it was. Test aids `NVF_PLAY_TEST_SDR_SURFACE=1`: the
 surface counts as offering no `Rgba16Float`; `NVF_PLAY_TEST_NO_SCRGB=1`: it offers
-`Rgba16Float` in plain sRGB only. The two functions' tests are in nvforever `hdr.rs`.
+`Rgba16Float` in plain sRGB only; `NVF_TEST_SDR_SURFACE` is the first aid switched during a run
+(nvforever `hdr.rs`). The functions' tests are in nvforever `hdr.rs`.
 
 MeshAllocator in-place reuse and dense index cache (`#4792`, `[design]`), marked
 `NVForever (#4792)` in `src/mesh/allocator.rs` and `src/slab_allocator.rs`:

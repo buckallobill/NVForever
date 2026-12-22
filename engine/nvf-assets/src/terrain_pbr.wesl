@@ -41,6 +41,21 @@ fn terrain_footprint(world: vec4<f32>, repeat: f32, uv_transform: mat3x3<f32>) -
     return TerrainFootprint(uv, dpdx(uv) * mip_scale, dpdy(uv) * mip_scale);
 }
 
+// The same footprint for a caller that has the position's screen derivatives `dp_dx`, `dp_dy`
+// already (nif_material.wesl, #8261's siblings: of the camera-relative rebuild, not of the
+// absolute f32 position, whose steps at Mojave coordinates are a large share of a close-up
+// pixel's footprint). The coordinate is affine in the position, so its change across a pixel
+// is the same map's linear part (`terrain_world_uv` has no offset; the transform with w = 0)
+// applied to the position's change; the coordinate itself is still made from the absolute
+// position. Takes no derivative of its own, so it may be called anywhere.
+fn terrain_footprint_from_derivatives(world: vec4<f32>, dp_dx: vec3<f32>, dp_dy: vec3<f32>, repeat: f32, uv_transform: mat3x3<f32>) -> TerrainFootprint {
+    let uv = (uv_transform * vec3(terrain_world_uv(world.xyz, repeat), 1.0)).xy;
+    let mip_scale = exp2(view.mip_bias);
+    let duv_dx = (uv_transform * vec3(terrain_world_uv(dp_dx, repeat), 0.0)).xy;
+    let duv_dy = (uv_transform * vec3(terrain_world_uv(dp_dy, repeat), 0.0)).xy;
+    return TerrainFootprint(uv, duv_dx * mip_scale, duv_dy * mip_scale);
+}
+
 // Hex3 reads, shared by every texture the fragment reads [design, #2551].
 fn terrain_taps(uv: vec2<f32>) -> TerrainTaps {
     return terrain_hex3(uv);

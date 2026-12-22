@@ -528,6 +528,7 @@ fn save_and_load(g: &mut Game) -> Result<usize, String> {
     n.world.put_session(g.world.take_session());
     n.put_session(g.take_session());
     n.set_code_mod_runtime(g.code_mod_runtime.take());
+    n.code_mods_may_attach = g.code_mods_may_attach;
     n.voice = g.voice.take();
     n.coverage = g.coverage.take();
     n.events = std::mem::take(&mut g.events);

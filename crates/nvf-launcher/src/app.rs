@@ -16,6 +16,7 @@ use crate::update::{self, Msg, Phase};
 
 mod mods_warning;
 mod pictures;
+pub(crate) mod scan;
 mod themes;
 use nvf_settings_layout::menu;
 use eframe::egui::{self, load::Bytes, Align, Color32, CornerRadius, Frame, Layout, Margin, RichText, Sense, Stroke, Vec2};
@@ -277,6 +278,25 @@ pub struct App {
     mod_missing: HashSet<String>,
     /// Plugins (lower case) of the missing mods, kept in the load order.
     kept_plugins: HashSet<String>,
+    /// The window had focus at the last frame.
+    was_focused: bool,
+    /// A refresh by itself is due (the window got focus back); it waits while something holds it.
+    auto_wanted: bool,
+    /// The scan a refresh by itself is running on a thread of its own.
+    auto_scan: Option<Receiver<scan::Scan>>,
+    /// `notes_gen` when that scan was started.
+    auto_gen: u64,
+    /// The Mods page was open at the last frame.
+    was_mods: bool,
+    /// Scans of a refresh by itself that failed in a row (a thread that sent nothing, or a
+    /// mods folder that could not be read); at the limit the refresh waits for the next focus.
+    auto_retries: u8,
+    /// When a failed scan is tried again. A deadline, not a frame count: the launcher is
+    /// idle between frames, so counting frames could leave the retry waiting for the next
+    /// interaction instead of the pause (peer review on #8256).
+    auto_retry_at: Option<std::time::Instant>,
+    /// What the last scan put on the page said; a scan that says the same changes nothing.
+    scan_print: u64,
     /// Plugin name, then the ticked mods that contain it, top of the mod list first.
     plugin_folders: HashMap<String, Vec<String>>,
     /// What the header of each plugin the game would open says about its masters, by
@@ -491,8 +511,8 @@ pub struct App {
     monitors: Vec<crate::display::Monitor>,
     /// This PC's graphics cards, for the GPU row (asked once at start, src/gpu.rs, #6636).
     gpus: Vec<nvf_settings_layout::gpu::Gpu>,
-    /// This Windows build runs under Wine or Proton (src/wine.rs), for the ray-traced rows'
-    /// known-crash hint (#8367).
+    /// This Windows build runs under Wine or Proton (src/wine.rs), for the known-crash hints
+    /// (#8367, #8607).
     under_wine: bool,
     /// The Language list (the language files found at start).
     languages: Vec<crate::display::Choice>,
@@ -1025,6 +1045,14 @@ impl App {
             mods_present: HashSet::new(),
             mod_missing: HashSet::new(),
             kept_plugins: HashSet::new(),
+            was_focused: true,
+            auto_wanted: false,
+            auto_scan: None,
+            auto_gen: 0,
+            was_mods: false,
+            auto_retries: 0,
+            auto_retry_at: None,
+            scan_print: 0,
             plugin_folders: HashMap::new(),
             plugin_masters: HashMap::new(),
             plugin_files: HashSet::new(),
@@ -2047,6 +2075,7 @@ impl eframe::App for App {
         self.poll_news();
         self.poll_keeps(ctx);
         self.poll_install(ctx);
+        self.auto_refresh(ctx);
         #[cfg(windows)]
         self.poll_ffx();
         let running = self.running();
@@ -2651,76 +2680,6 @@ pub(crate) fn load_mod_rows(home: &EngineHome) -> Vec<ModRow> {
     order
 }
 
-/// What the folder scan of the Mods page reads from each mod folder, keyed by folder name
-/// (`App::refresh_plugin_notes` keeps it; the X3 benchmark times it, `mods_bench.rs`).
-#[derive(Default)]
-pub(crate) struct ModScan {
-    pub(crate) folder_counts: HashMap<String, usize>,
-    pub(crate) folder_types: HashMap<String, &'static str>,
-    pub(crate) mod_notes: HashMap<String, String>,
-    pub(crate) mod_sources: HashMap<String, String>,
-    pub(crate) row_plugins: HashMap<String, Vec<String>>,
-    pub(crate) folder_files: HashMap<String, Vec<String>>,
-    pub(crate) plugin_home: HashMap<String, String>,
-    pub(crate) plugin_folders: HashMap<String, Vec<String>>,
-    /// Rows whose folder is not there (name in lower case), and the plugins recorded for them.
-    pub(crate) mod_missing: HashSet<String>,
-    pub(crate) kept_plugins: HashSet<String>,
-    /// Each listed mod's plugins, to write to `mod-plugins.txt` when it changed.
-    pub(crate) record: std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
-}
-
-/// Reads every mod folder of `rows` once: its files, type, note, source line (`source`) and
-/// plugins. The table's Type column, a tooltip and the search use them. `before` is what
-/// `mod-plugins.txt` records, which a missing mod's plugins come from.
-pub(crate) fn scan_mod_folders(home: &EngineHome, rows: &[ModRow], before: &std::collections::BTreeMap<String, std::collections::BTreeSet<String>>, source: impl Fn(&str) -> Option<String>) -> ModScan {
-    let mods = home.mods();
-    // Only removing a mod forgets it: the rows of another profile may still list it.
-    let mut scan = ModScan { record: before.clone(), ..Default::default() };
-    for row in rows {
-        if row.separator {
-            continue;
-        }
-        let folder = mods.join(&row.name);
-        let key = row.name.to_ascii_lowercase();
-        if std::fs::read_dir(&folder).is_err() {
-            for plugin in before.get(&key).into_iter().flatten() {
-                let plugin = plugin.to_ascii_lowercase();
-                // A mod that is there wins the name; this only fills a gap, for the tick box.
-                scan.plugin_home.entry(plugin.clone()).or_insert_with(|| row.name.clone());
-                scan.kept_plugins.insert(plugin);
-            }
-            scan.mod_missing.insert(key);
-            continue;
-        }
-        let files = mod_file_keys(&folder);
-        let kind = if folder.is_symlink() { "linked" } else { crate::modlist::folder_type(&files, &top_level_names(&folder)) };
-        let note = std::fs::read_to_string(home.root.join("mod-meta").join(&row.name).join("note.txt")).unwrap_or_default();
-        let listed = plugins::plugins_in_tree(&folder);
-        if listed.is_empty() {
-            scan.record.remove(&key);
-        } else {
-            scan.record.insert(key, listed.iter().map(|(name, _)| name.clone()).collect());
-        }
-        scan.folder_counts.insert(row.name.clone(), listed.len());
-        scan.folder_types.insert(row.name.clone(), kind);
-        scan.mod_notes.insert(row.name.clone(), note);
-        if let Some(source) = source(&row.name) {
-            scan.mod_sources.insert(row.name.clone(), source);
-        }
-        scan.row_plugins.insert(row.name.clone(), listed.iter().map(|(name, _)| name.to_ascii_lowercase()).collect());
-        scan.folder_files.insert(row.name.clone(), files);
-        for (name, _) in listed {
-            let key = name.to_ascii_lowercase();
-            scan.plugin_home.insert(key.clone(), row.name.clone());
-            if row.on {
-                scan.plugin_folders.entry(key).or_default().push(row.name.clone());
-            }
-        }
-    }
-    scan
-}
-
 /// The shared files of a mod's clash notes, one `file<TAB>used|skipped<TAB>other mod` line
 /// each, sorted (the row menu's copy).
 pub(crate) fn shared_paths_text(clashes: &HashMap<String, Vec<Clash>>, name: &str) -> String {
@@ -3029,7 +2988,7 @@ fn download_files(dir: &Path) -> Vec<(String, u64)> {
     out
 }
 
-/// The file a mod's install record names: `from <file> · <when>` ([`App::mod_source_line`]).
+/// The file a mod's install record names: `from <file> · <when>` ([`scan::source_line`]).
 fn source_file(source: &str) -> Option<&str> {
     source.strip_prefix("from ")?.split(" · ").next()
 }
@@ -3570,8 +3529,8 @@ impl App {
                         }
                         heading = Some(r.heading.clone());
                     }
-                    // The ray-traced rows where the game's known-crash rule may refuse them
-                    // (#8367): a line under the note, the row not greyed.
+                    // The rows a known-crash rule of the game's may refuse (#8367, #8607): a line
+                    // under the note, the row not greyed.
                     // A row an enabled mod overlaps (#8682): its line under the note too.
                     let hints: Vec<String> = self.known_crash_hint(&r.key).into_iter().chain(Self::mod_overlap_hints(&overlaps, &r.key)).collect();
                     let note = [r.note.clone()].into_iter().chain(hints).filter(|t| !t.is_empty()).collect::<Vec<_>>().join("\n");
@@ -4160,17 +4119,14 @@ impl App {
     }
 
     /// The value of `key` as the page shows it now: an unsaved change, else the INI's.
-    /// The known-crash hint for row `key` (nvf_settings_layout `known_crash`, #8367): one of the
-    /// four ray-traced rows, on a Windows build not under Wine, the player's key not on, and the
-    /// card the game will use AMD's.
+    /// The known-crash hint for row `key` (nvf_settings_layout `known_crash::hint_for`): one of the
+    /// four ray-traced rows (#8367) or Blend meshes into ground (#8607), on a Windows build not
+    /// under Wine, the player's key not on, and the card the game will use one its rule may name.
     fn known_crash_hint(&self, key: &str) -> Option<String> {
         use nvf_settings_layout::known_crash;
-        if !known_crash::ROWS.contains(&key) {
-            return None;
-        }
         let key_on = self.current(known_crash::KEY).as_deref().and_then(nvf_settings_layout::parse_switch) == Some(true);
         let choice = self.current(nvf_settings_layout::gpu::KEY).unwrap_or_default();
-        known_crash::hint_applies(cfg!(windows), self.under_wine, key_on, &self.gpus, &choice).then(known_crash::hint)
+        known_crash::hint_for(key, cfg!(windows), self.under_wine, key_on, &self.gpus, &choice)
     }
 
     fn current(&self, key: &str) -> Option<String> {
@@ -4442,45 +4398,12 @@ impl App {
     }
 
     fn refresh_plugin_notes(&mut self) {
-        self.plugin_folders.clear();
-        self.plugin_masters.clear();
-        self.plugin_home.clear();
-        self.folder_counts.clear();
-        self.folder_files.clear();
-        self.folder_types.clear();
-        self.mod_notes.clear();
-        self.mod_sources.clear();
-        self.row_plugins.clear();
-        self.loose_plugins.clear();
-        self.mod_missing.clear();
-        self.kept_plugins.clear();
-        let Some(home) = self.home.clone() else { return };
-        self.loose_plugins = loose_plugins(&home.mods());
-        let record_path = home.root.join(crate::modlist::MOD_PLUGINS);
-        let recorded = std::fs::read_to_string(&record_path).unwrap_or_default();
-        let before = crate::modlist::read_mod_plugins(&recorded);
-        let scan = scan_mod_folders(&home, &self.mod_rows, &before, |name| self.mod_source_line(name));
-        let ModScan { folder_counts, folder_types, mod_notes, mod_sources, row_plugins, folder_files, plugin_home, plugin_folders, mod_missing, kept_plugins, record } = scan;
-        self.folder_counts = folder_counts;
-        self.folder_types = folder_types;
-        self.mod_notes = mod_notes;
-        self.mod_sources = mod_sources;
-        self.row_plugins = row_plugins;
-        self.folder_files = folder_files;
-        self.plugin_home = plugin_home;
-        self.plugin_folders = plugin_folders;
-        self.mod_missing = mod_missing;
-        self.kept_plugins = kept_plugins;
-        let text = crate::modlist::mod_plugins_text(&record);
-        if text != recorded && guard_write(&record_path, self.game().as_ref()).is_ok() {
-            if let Err(e) = write_whole(&record_path, text.as_bytes()) {
-                self.message = Some((e.to_string(), true));
-            }
-        }
-        self.data_plugins = self.game().map(|g| data_plugin_files(&g.data)).unwrap_or_default();
-        self.master_cache.clear();
-        self.notes_gen = self.notes_gen.wrapping_add(1);
-        self.recompute_clashes();
+        let Some(home) = self.home.clone() else {
+            self.apply_scan(scan::Scan::default());
+            return;
+        };
+        let found = scan::scan(&home, self.game().as_ref(), &self.scan_names(), false);
+        self.apply_scan(found);
     }
 
     fn recompute_clashes(&mut self) {
@@ -8449,11 +8372,7 @@ impl App {
             },
             None => return,
         };
-        if let Some(list) = &mut self.mods {
-            list.add_new(&present);
-        }
-        self.mods_present = present.into_iter().map(|s| s.to_ascii_lowercase()).collect();
-        self.drop_gone_plugins();
+        self.adopt_present(Some(present));
     }
 
     /// Reads the profile folders again. Returns the open profile's name when its folder went
@@ -8478,13 +8397,7 @@ impl App {
 
     fn merge_found_mods(&mut self, home: &EngineHome) {
         let first = !home.root.join("mod-order.txt").is_file();
-        for name in crate::modlist::mod_folders(&home.mods()).unwrap_or_default() {
-            match self.mod_rows.iter_mut().find(|r| !r.separator && r.name.eq_ignore_ascii_case(&name)) {
-                // It may have come back in another letter case.
-                Some(row) => row.name = name,
-                None => self.mod_rows.push(ModRow::module(name, first)),
-            }
-        }
+        scan::add_found_rows(&mut self.mod_rows, &crate::modlist::mod_folders(&home.mods()).unwrap_or_default(), first);
         self.refresh_plugin_notes();
     }
 
@@ -8785,19 +8698,6 @@ impl App {
             return None;
         }
         Some(self.home.as_ref()?.root.join("mod-meta").join(name).join("note.txt"))
-    }
-
-    fn mod_source_line(&self, name: &str) -> Option<String> {
-        if Self::one_name(name).is_err() {
-            return None;
-        }
-        let path = self.home.as_ref()?.root.join("mod-meta").join(name).join("source.txt");
-        let text = std::fs::read_to_string(path).ok()?;
-        let mut lines = text.lines();
-        let file = lines.next()?;
-        let when = lines.next().unwrap_or("");
-        let file = Path::new(file).file_name().and_then(|n| n.to_str()).unwrap_or(file);
-        Some(format!("from {file} · {when}"))
     }
 
     /// The Tags window of a mod: its tags as typed, and what its files suggest in grey.

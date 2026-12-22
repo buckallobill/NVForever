@@ -1844,7 +1844,7 @@ fn spawn_one(commands: &mut Commands, ctx: &SpawnCtx, st: &mut DistantState, sp:
         _ => BaseObject { world_model: Some(path.to_string()), world_alt_textures: Vec::new(), ..(*e.base).clone() },
     };
     let rt = Affine3A::from_translation(-sp.origin) * world::ref_affine(&e.p);
-    let drawn = world::spawn_model(commands, sp.entity, ctx.world, &e.p, r, &base, rt, models, emittance, &ctx.streamer.hide, &mut st.models, SpawnMode::Scenery);
+    let drawn = world::spawn_model(commands, sp.entity, ctx.world, &e.p, r, &base, rt, models, emittance, &ctx.streamer.hide, &mut st.models, SpawnMode::Scenery, false);
     // The cell's reservation (read back by [`DistantState::budget`]) and this frame's copy.
     if drawn && ch == Choice::Full {
         sp.full_of.insert(r, tris);
@@ -2055,7 +2055,7 @@ impl Plugin for DistantObjectsPlugin {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     const J: Judge = Judge { flagged: false, has_lod: false, radius: 400.0 };
@@ -2593,7 +2593,7 @@ mod tests {
     }
 
     /// A [`Streamer`] with nothing loaded, for the systems' tests.
-    fn test_streamer() -> Streamer {
+    pub(crate) fn test_streamer() -> Streamer {
         Streamer {
             radius: 2,
             loaded: default(),

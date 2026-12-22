@@ -672,3 +672,479 @@ mod actor_addition_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod pinned_picks_tests {
+    use super::*;
+    use crate::common::*;
+    use crate::{game::GameConfig, GameData};
+    use fnv_esm::{LoadOrder, Plugin, Schema};
+    use fnv_script::FunctionTable;
+    use fnv_sim::{FormStore, RefTable, SimConfig, World};
+    use std::collections::BTreeSet;
+
+    const ALPHA_TOKEN: u32 = 0x951;
+    const BETA_TOKEN: u32 = 0x952;
+    const ALPHA_CRITTER: u32 = 0x851;
+    const BETA_CRITTER: u32 = 0x852;
+    const SELECTIVE_HOST: u32 = 0x853;
+    const ALPHA_CITIZEN: u32 = 0x861;
+    const BETA_CITIZEN: u32 = 0x862;
+    const CRITTER_POOL: u32 = 0x871;
+    const CITIZEN_POOL: u32 = 0x872;
+    const LOOT_POOL: u32 = 0x873;
+    const CELL_ALPHA: u32 = 0xB01;
+    const CELL_BETA: u32 = 0xB02;
+    const LOADED_CRITTER: u32 = 0xB11;
+    const LOADED_CITIZEN: u32 = 0xB12;
+    const LOADED_SELECTIVE: u32 = 0xB13;
+    const RESPAWN_CRITTER: u32 = 0xB14;
+    const COLD_CRITTER: u32 = 0xB21;
+    const COLD_CITIZEN: u32 = 0xB22;
+
+    const FLAG_RESPAWN: u32 = 1 << 3;
+    const FLAG_NO_HEAD: u32 = 1 << 15;
+    const FLAG_NOT_PUSHABLE: u32 = 1 << 27;
+    const TPLT_MODEL: u16 = 1 << 6;
+    const TPLT_INVENTORY: u16 = 1 << 8;
+
+    struct Fixture {
+        data: GameData,
+        forms: FormStore,
+        refs: RefTable,
+    }
+
+    fn acbs(flags: u32, template_flags: u16) -> Vec<u8> {
+        let mut b = vec![0u8; 24];
+        b[0..4].copy_from_slice(&flags.to_le_bytes());
+        b[8..10].copy_from_slice(&1u16.to_le_bytes());
+        b[22..24].copy_from_slice(&template_flags.to_le_bytes());
+        b
+    }
+
+    fn lvlo(level: u16, form: u32) -> Vec<u8> {
+        [
+            level.to_le_bytes().to_vec(),
+            vec![0; 2],
+            form.to_le_bytes().to_vec(),
+            1u16.to_le_bytes().to_vec(),
+            vec![0; 2],
+        ]
+        .concat()
+    }
+
+    fn cell_block(cell_id: u32, edid: &str, placed: &[Vec<u8>]) -> Vec<u8> {
+        let refs: Vec<u8> = placed.concat();
+        [
+            record(b"CELL", 0, cell_id, &[sub(b"EDID", z(edid)), sub(b"DATA", vec![1])]),
+            group(cell_id.to_le_bytes(), 6, &group(cell_id.to_le_bytes(), 9, &refs)),
+        ]
+        .concat()
+    }
+
+    fn fixture() -> Fixture {
+        let actor = |sig: &[u8; 4], id: u32, edid: &str, full: &str, flags: u32, tplt: Option<(u32, u16)>, item: Option<u32>| {
+            let mut subs = vec![
+                sub(b"EDID", z(edid)),
+                sub(b"FULL", z(full)),
+                sub(b"ACBS", acbs(flags, tplt.map_or(0, |(_, tf)| tf))),
+            ];
+            if let Some((t, _)) = tplt {
+                subs.push(sub(b"TPLT", t.to_le_bytes().to_vec()));
+            }
+            if let Some(carried) = item {
+                subs.push(sub(b"CNTO", [carried.to_le_bytes(), 1i32.to_le_bytes()].concat()));
+            }
+            record(sig, 0, id, &subs)
+        };
+        let list = |sig: &[u8; 4], id: u32, edid: &str, entry: u32| {
+            record(
+                sig,
+                0,
+                id,
+                &[sub(b"EDID", z(edid)), sub(b"LVLD", vec![0]), sub(b"LVLF", vec![0]), sub(b"LVLO", lvlo(1, entry))],
+            )
+        };
+        let placed = |sig: &[u8; 4], id: u32, base: u32| {
+            record(sig, 0, id, &[sub(b"NAME", base.to_le_bytes().to_vec()), sub(b"DATA", vec![0; 24])])
+        };
+        let cell_alpha = cell_block(
+            CELL_ALPHA,
+            "CellAlpha",
+            &[
+                placed(b"ACRE", LOADED_CRITTER, CRITTER_POOL),
+                placed(b"ACHR", LOADED_CITIZEN, CITIZEN_POOL),
+                placed(b"ACRE", LOADED_SELECTIVE, SELECTIVE_HOST),
+                placed(b"ACRE", RESPAWN_CRITTER, CRITTER_POOL),
+            ],
+        );
+        let cell_beta = cell_block(
+            CELL_BETA,
+            "CellBeta",
+            &[
+                placed(b"ACRE", COLD_CRITTER, CRITTER_POOL),
+                placed(b"ACHR", COLD_CITIZEN, CITIZEN_POOL),
+            ],
+        );
+        let bytes = [
+            tes4(),
+            top(
+                b"MISC",
+                &[
+                    record(b"MISC", 0, ALPHA_TOKEN, &[sub(b"EDID", z("AlphaToken"))]),
+                    record(b"MISC", 0, BETA_TOKEN, &[sub(b"EDID", z("BetaToken"))]),
+                ]
+                .concat(),
+            ),
+            top(
+                b"NPC_",
+                &[
+                    actor(b"NPC_", ALPHA_CITIZEN, "AlphaCitizen", "Alpha Citizen", FLAG_RESPAWN, None, Some(ALPHA_TOKEN)),
+                    actor(b"NPC_", BETA_CITIZEN, "BetaCitizen", "Beta Citizen", FLAG_RESPAWN, None, Some(BETA_TOKEN)),
+                ]
+                .concat(),
+            ),
+            top(
+                b"CREA",
+                &[
+                    actor(
+                        b"CREA",
+                        ALPHA_CRITTER,
+                        "AlphaCritter",
+                        "Alpha Critter",
+                        FLAG_RESPAWN | FLAG_NOT_PUSHABLE | FLAG_NO_HEAD,
+                        None,
+                        Some(ALPHA_TOKEN),
+                    ),
+                    actor(b"CREA", BETA_CRITTER, "BetaCritter", "Beta Critter", FLAG_RESPAWN, None, Some(BETA_TOKEN)),
+                    actor(
+                        b"CREA",
+                        SELECTIVE_HOST,
+                        "SelectiveHost",
+                        "Selective Host",
+                        0,
+                        Some((CRITTER_POOL, TPLT_MODEL | TPLT_INVENTORY)),
+                        None,
+                    ),
+                ]
+                .concat(),
+            ),
+            top(b"LVLN", &list(b"LVLN", CITIZEN_POOL, "CitizenPool", ALPHA_CITIZEN)),
+            top(b"LVLC", &list(b"LVLC", CRITTER_POOL, "CritterPool", ALPHA_CRITTER)),
+            top(b"LVLI", &list(b"LVLI", LOOT_POOL, "LootPool", ALPHA_TOKEN)),
+            top(b"CELL", &group(0i32.to_le_bytes(), 2, &group(0i32.to_le_bytes(), 3, &[cell_alpha, cell_beta].concat()))),
+        ]
+        .concat();
+        let plugins = [Plugin::parse(&bytes, "PinnedPicks.esm".into()).unwrap()];
+        let lo = LoadOrder::new(&plugins).unwrap();
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schemas");
+        let schema = Schema::load_dir(root.join("fnv")).unwrap();
+        let path = root.join("script/functions.json");
+        let catalogue = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let forms = FormStore::build(&lo, &schema);
+        let refs = RefTable::build(&lo, &schema);
+        let data = GameData::build(&lo, &schema, FunctionTable::load(&path).unwrap(), &catalogue, &refs);
+        Fixture { data, forms, refs }
+    }
+
+    fn game(f: &Fixture) -> Game<'_> {
+        Game::new(&f.data, World::new(&f.forms, &f.refs, SimConfig::default()), GameConfig { strict: true, ..Default::default() })
+    }
+
+    fn run(g: &mut Game, text: &str) {
+        let (unit, _) = g.compile_statements(text, "PinnedPicks.esm", "SCPT").unwrap();
+        assert!(g.run_statements(unit, Default::default()));
+    }
+
+    #[test]
+    fn loaded_leveled_creature_and_npc_keep_initial_pick_after_list_edit() {
+        let f = fixture();
+        let mut g = game(&f);
+        g.set_loaded(BTreeSet::from([FormId(CELL_ALPHA)]));
+
+        assert_eq!(g.display_base(FormId(CRITTER_POOL), FormId(LOADED_CRITTER)), FormId(ALPHA_CRITTER));
+        assert_eq!(g.display_base(FormId(CITIZEN_POOL), FormId(LOADED_CITIZEN)), FormId(ALPHA_CITIZEN));
+        assert_eq!(g.world.item_count(FormId(LOADED_CRITTER), FormId(ALPHA_TOKEN)).unwrap(), 1);
+        assert_eq!(g.world.item_count(FormId(LOADED_CITIZEN), FormId(ALPHA_TOKEN)).unwrap(), 1);
+
+        // Replace both pools' entries after CellAlpha is loaded.
+        run(
+            &mut g,
+            "LeveledListReplaceForm CritterPool AlphaCritter BetaCritter\n\
+             LeveledListReplaceForm CitizenPool AlphaCitizen BetaCitizen\n",
+        );
+
+        // Already-loaded actors keep their initial pick across name, template, voice, and items.
+        assert_eq!(g.display_base(FormId(CRITTER_POOL), FormId(LOADED_CRITTER)), FormId(ALPHA_CRITTER));
+        assert_eq!(g.display_base(FormId(CITIZEN_POOL), FormId(LOADED_CITIZEN)), FormId(ALPHA_CITIZEN));
+        assert_eq!(g.voice_base(FormId(CITIZEN_POOL), FormId(LOADED_CITIZEN)), FormId(ALPHA_CITIZEN));
+        assert_eq!(g.template_source_id(FormId(CRITTER_POOL), FormId(LOADED_CRITTER), |d| d.template_stats), Some(FormId(ALPHA_CRITTER)));
+        assert_eq!(g.template_source_id(FormId(CITIZEN_POOL), FormId(LOADED_CITIZEN), |d| d.template_stats), Some(FormId(ALPHA_CITIZEN)));
+
+        // Cold cell actors pick the newly edited list entries.
+        assert_eq!(g.display_base(FormId(CRITTER_POOL), FormId(COLD_CRITTER)), FormId(BETA_CRITTER));
+        assert_eq!(g.display_base(FormId(CITIZEN_POOL), FormId(COLD_CITIZEN)), FormId(BETA_CITIZEN));
+        g.set_loaded(BTreeSet::from([FormId(CELL_ALPHA), FormId(CELL_BETA)]));
+        assert_eq!(g.display_base(FormId(CRITTER_POOL), FormId(COLD_CRITTER)), FormId(BETA_CRITTER));
+        assert_eq!(g.display_base(FormId(CITIZEN_POOL), FormId(COLD_CITIZEN)), FormId(BETA_CITIZEN));
+        assert_eq!(g.world.item_count(FormId(COLD_CRITTER), FormId(BETA_TOKEN)).unwrap(), 1);
+        assert_eq!(g.world.item_count(FormId(COLD_CITIZEN), FormId(BETA_TOKEN)).unwrap(), 1);
+
+        // SetChanceNone 100 and LeveledListClear keep already-loaded actors alive and consistent.
+        run(
+            &mut g,
+            "SetChanceNone CritterPool 100\n\
+             SetChanceNone CitizenPool 100\n\
+             LeveledListClear CritterPool\n\
+             LeveledListClear CitizenPool\n",
+        );
+        assert_eq!(g.display_base(FormId(CRITTER_POOL), FormId(LOADED_CRITTER)), FormId(ALPHA_CRITTER));
+        assert_eq!(g.display_base(FormId(CITIZEN_POOL), FormId(LOADED_CITIZEN)), FormId(ALPHA_CITIZEN));
+        assert_eq!(g.display_base(FormId(CRITTER_POOL), FormId(COLD_CRITTER)), FormId(BETA_CRITTER));
+        assert_eq!(g.display_base(FormId(CITIZEN_POOL), FormId(COLD_CITIZEN)), FormId(BETA_CITIZEN));
+
+        // Restore live pools to Beta entries for resurrection and cell-reset tests.
+        run(
+            &mut g,
+            "SetChanceNone CritterPool 0\n\
+             SetChanceNone CitizenPool 0\n\
+             LeveledListAddForm CritterPool BetaCritter 1 1 0\n\
+             LeveledListAddForm CitizenPool BetaCitizen 1 1 0\n",
+        );
+
+        // ResurrectActor 1 keeps the existing pinned pick intact.
+        for r in [FormId(LOADED_CRITTER), FormId(LOADED_CITIZEN)] {
+            g.extra.entry(r).or_default().dead = true;
+            g.resurrect_actor(r, true);
+        }
+        assert_eq!(g.display_base(FormId(CRITTER_POOL), FormId(LOADED_CRITTER)), FormId(ALPHA_CRITTER));
+        assert_eq!(g.display_base(FormId(CITIZEN_POOL), FormId(LOADED_CITIZEN)), FormId(ALPHA_CITIZEN));
+
+        // ResurrectActor 0 evicts the old seed and rerolls from the live edited list.
+        for r in [FormId(LOADED_CRITTER), FormId(LOADED_CITIZEN)] {
+            g.extra.entry(r).or_default().dead = true;
+            g.resurrect_actor(r, false);
+        }
+        assert_eq!(g.display_base(FormId(CRITTER_POOL), FormId(LOADED_CRITTER)), FormId(BETA_CRITTER));
+        assert_eq!(g.display_base(FormId(CITIZEN_POOL), FormId(LOADED_CITIZEN)), FormId(BETA_CITIZEN));
+        assert_eq!(g.world.item_count(FormId(LOADED_CRITTER), FormId(BETA_TOKEN)).unwrap(), 1);
+        assert_eq!(g.world.item_count(FormId(LOADED_CITIZEN), FormId(BETA_TOKEN)).unwrap(), 1);
+
+        // Cell reset unpins and recreates a dead respawning actor from the live edited list.
+        assert_eq!(g.display_base(FormId(CRITTER_POOL), FormId(RESPAWN_CRITTER)), FormId(ALPHA_CRITTER));
+        g.extra.entry(FormId(RESPAWN_CRITTER)).or_default().dead = true;
+        g.set_loaded(BTreeSet::new());
+        g.forms.expired_cells_full.insert(FormId(CELL_ALPHA));
+        g.set_loaded(BTreeSet::from([FormId(CELL_ALPHA)]));
+        assert!(!g.is_dead(FormId(RESPAWN_CRITTER)));
+        assert_eq!(g.display_base(FormId(CRITTER_POOL), FormId(RESPAWN_CRITTER)), FormId(BETA_CRITTER));
+        assert_eq!(g.world.item_count(FormId(RESPAWN_CRITTER), FormId(BETA_TOKEN)).unwrap(), 1);
+        assert_eq!(g.world.item_count(FormId(RESPAWN_CRITTER), FormId(ALPHA_TOKEN)).unwrap(), 0);
+    }
+
+    #[test]
+    fn pinned_picks_preserve_selective_template_flags_7380() {
+        let f = fixture();
+        let mut g = game(&f);
+        g.set_loaded(BTreeSet::from([FormId(CELL_ALPHA)]));
+
+        // SelectiveHost only sets Model/Animation and Inventory flags on TPLT = CritterPool.
+        assert_eq!(g.template_source_id(FormId(SELECTIVE_HOST), FormId(LOADED_SELECTIVE), |d| d.template_model), Some(FormId(ALPHA_CRITTER)));
+        assert_eq!(g.template_source_id(FormId(SELECTIVE_HOST), FormId(LOADED_SELECTIVE), |d| d.template_inventory), Some(FormId(ALPHA_CRITTER)));
+        assert_eq!(g.template_source_id(FormId(SELECTIVE_HOST), FormId(LOADED_SELECTIVE), |d| d.template_stats), Some(FormId(SELECTIVE_HOST)));
+        assert_eq!(g.display_base(FormId(SELECTIVE_HOST), FormId(LOADED_SELECTIVE)), FormId(SELECTIVE_HOST));
+
+        run(&mut g, "LeveledListReplaceForm CritterPool AlphaCritter BetaCritter\n");
+
+        // Flagged groups follow the pinned AlphaCritter; unflagged groups stay on SelectiveHost.
+        assert_eq!(g.template_source_id(FormId(SELECTIVE_HOST), FormId(LOADED_SELECTIVE), |d| d.template_model), Some(FormId(ALPHA_CRITTER)));
+        assert_eq!(g.template_source_id(FormId(SELECTIVE_HOST), FormId(LOADED_SELECTIVE), |d| d.template_inventory), Some(FormId(ALPHA_CRITTER)));
+        assert_eq!(g.template_source_id(FormId(SELECTIVE_HOST), FormId(LOADED_SELECTIVE), |d| d.template_stats), Some(FormId(SELECTIVE_HOST)));
+        assert_eq!(g.display_base(FormId(SELECTIVE_HOST), FormId(LOADED_SELECTIVE)), FormId(SELECTIVE_HOST));
+
+        let flags = g.runtime_minor_flags(
+            FormId(SELECTIVE_HOST),
+            g.pick_seed(FormId(LOADED_SELECTIVE)),
+            g.leveled_at(FormId(LOADED_SELECTIVE)),
+        );
+        assert!(flags.not_pushable && flags.no_head, "model flags stay on pinned AlphaCritter");
+    }
+
+    #[test]
+    fn created_actor_keeps_initial_pick_after_list_edit() {
+        let f = fixture();
+        let mut g = game(&f);
+
+        let created_crea = g.create_at(FormId(CRITTER_POOL), Some(FormId(CELL_ALPHA)), [0.0; 3], [0.0; 3]).unwrap();
+        let created_npc = g.create_at(FormId(CITIZEN_POOL), Some(FormId(CELL_ALPHA)), [0.0; 3], [0.0; 3]).unwrap();
+        assert_eq!(g.display_base(FormId(CRITTER_POOL), created_crea), FormId(ALPHA_CRITTER));
+        assert_eq!(g.display_base(FormId(CITIZEN_POOL), created_npc), FormId(ALPHA_CITIZEN));
+        assert_eq!(g.world.item_count(created_crea, FormId(ALPHA_TOKEN)).unwrap(), 1);
+        assert_eq!(g.world.item_count(created_npc, FormId(ALPHA_TOKEN)).unwrap(), 1);
+
+        run(
+            &mut g,
+            "LeveledListReplaceForm CritterPool AlphaCritter BetaCritter\n\
+             LeveledListReplaceForm CitizenPool AlphaCitizen BetaCitizen\n",
+        );
+
+        // Previously created actors keep their initial pick.
+        assert_eq!(g.display_base(FormId(CRITTER_POOL), created_crea), FormId(ALPHA_CRITTER));
+        assert_eq!(g.display_base(FormId(CITIZEN_POOL), created_npc), FormId(ALPHA_CITIZEN));
+        assert_eq!(g.voice_base(FormId(CITIZEN_POOL), created_npc), FormId(ALPHA_CITIZEN));
+
+        // Newly created actors after the edit roll the live edited list.
+        let later_crea = g.create_at(FormId(CRITTER_POOL), Some(FormId(CELL_ALPHA)), [0.0; 3], [0.0; 3]).unwrap();
+        let later_npc = g.create_at(FormId(CITIZEN_POOL), Some(FormId(CELL_ALPHA)), [0.0; 3], [0.0; 3]).unwrap();
+        assert_eq!(g.display_base(FormId(CRITTER_POOL), later_crea), FormId(BETA_CRITTER));
+        assert_eq!(g.display_base(FormId(CITIZEN_POOL), later_npc), FormId(BETA_CITIZEN));
+        assert_eq!(g.world.item_count(later_crea, FormId(BETA_TOKEN)).unwrap(), 1);
+        assert_eq!(g.world.item_count(later_npc, FormId(BETA_TOKEN)).unwrap(), 1);
+    }
+
+    #[test]
+    fn session_carries_lev_actors_and_lev_flags_across_take_put_session() {
+        let f = fixture();
+        let mut g = game(&f);
+
+        run(
+            &mut g,
+            "LeveledListReplaceForm CritterPool AlphaCritter BetaCritter\n\
+             LeveledListReplaceForm CitizenPool AlphaCitizen BetaCitizen\n\
+             SetLeveledListFlags LootPool 7\n",
+        );
+        assert!(g.other.lev_actors.contains_key(&FormId(CRITTER_POOL)));
+        assert!(g.other.lev_actors.contains_key(&FormId(CITIZEN_POOL)));
+        assert_eq!(g.other.lev_flags.get(&FormId(LOOT_POOL)), Some(&7));
+
+        let session = g.take_session();
+
+        // A freshly restored game from a save with no pins (an older save), CellAlpha in
+        // loaded_cells: before put_session its unpinned actors read the plugin's lists.
+        let mut g2 = game(&f);
+        g2.loaded_cells.insert(FormId(CELL_ALPHA));
+        assert!(g2.pinned_actor_picks().is_empty(), "no pins before put_session");
+        assert_eq!(g2.display_base(FormId(CRITTER_POOL), FormId(LOADED_CRITTER)), FormId(ALPHA_CRITTER));
+        let gen_before = g2.actor_picks_gen();
+
+        g2.put_session(session);
+        assert!(g2.actor_picks_gen() > gen_before);
+        assert!(g2.other.lev_actors.contains_key(&FormId(CRITTER_POOL)));
+        assert!(g2.other.lev_actors.contains_key(&FormId(CITIZEN_POOL)));
+        assert_eq!(g2.other.lev_flags.get(&FormId(LOOT_POOL)), Some(&7));
+        assert_eq!(g2.lev_list(FormId(LOOT_POOL)).unwrap().flags, 7);
+
+        // put_session pinned the loaded actors from the session's edited lists (Beta) and
+        // refreshed their inventory sources.
+        assert_eq!(g2.display_base(FormId(CRITTER_POOL), FormId(LOADED_CRITTER)), FormId(BETA_CRITTER));
+        assert_eq!(g2.display_base(FormId(CITIZEN_POOL), FormId(LOADED_CITIZEN)), FormId(BETA_CITIZEN));
+        assert_eq!(g2.world.item_count(FormId(LOADED_CRITTER), FormId(BETA_TOKEN)).unwrap(), 1);
+        assert_eq!(g2.world.item_count(FormId(LOADED_CITIZEN), FormId(BETA_TOKEN)).unwrap(), 1);
+        assert_eq!(g2.world.item_count(FormId(COLD_CRITTER), FormId(BETA_TOKEN)).unwrap(), 1);
+    }
+
+    /// The pins of `r`'s current seed for `list`.
+    fn pinned(g: &Game, r: u32, list: u32) -> Option<Option<FormId>> {
+        g.pinned_actor_picks().get(&g.pick_seed(FormId(r))).and_then(|m| m.get(&FormId(list))).copied()
+    }
+
+    /// #8384 on a reload: the save holds the loaded actors' pins, so lists a script edits
+    /// before the load (a start-menu block, carried in the session) leave each actor's
+    /// body, name, stats, voice and carried items on the one pick its saved items came
+    /// from. A save without the field (an older one) still loads, its loaded actors pinned
+    /// from the lists as they stand at the load.
+    #[test]
+    fn saved_pins_keep_items_and_body_on_one_pick_across_a_reload() {
+        let f = fixture();
+        let mut g = game(&f);
+        g.set_loaded(BTreeSet::from([FormId(CELL_ALPHA)]));
+        assert_eq!(g.world.item_count(FormId(LOADED_CRITTER), FormId(ALPHA_TOKEN)).unwrap(), 1);
+        assert_eq!(g.world.item_count(FormId(LOADED_CITIZEN), FormId(ALPHA_TOKEN)).unwrap(), 1);
+
+        // Saved, through JSON as a save file is, before any list edit.
+        let bytes = serde_json::to_vec(&g.checked_snapshot().unwrap()).unwrap();
+        let saved: crate::game::GameSnapshot = serde_json::from_slice(&bytes).unwrap();
+        let saved_pick = |r: u32, list: u32| saved.actor_picks.get(&FormId(r)).and_then(|m| m.get(&FormId(list))).copied();
+        assert_eq!(saved_pick(LOADED_CRITTER, CRITTER_POOL), Some(Some(FormId(ALPHA_CRITTER))));
+        assert_eq!(saved_pick(LOADED_CITIZEN, CITIZEN_POOL), Some(Some(FormId(ALPHA_CITIZEN))));
+        assert!(!saved.actor_picks.contains_key(&FormId(COLD_CRITTER)), "never loaded, never pinned");
+
+        // The lists are edited before the load; the session carries the edits into it.
+        run(
+            &mut g,
+            "LeveledListReplaceForm CritterPool AlphaCritter BetaCritter\n\
+             LeveledListReplaceForm CitizenPool AlphaCitizen BetaCitizen\n",
+        );
+        let session = g.take_session();
+        let world = World::restore(&f.forms, &f.refs, &saved.sim).unwrap();
+        let mut back = Game::restore(&f.data, world, g.cfg, &saved).unwrap();
+        back.put_session(session);
+        assert!(back.other.lev_actors.contains_key(&FormId(CRITTER_POOL)));
+        assert!(back.other.lev_actors.contains_key(&FormId(CITIZEN_POOL)));
+
+        for (pool, r, alpha) in [(CRITTER_POOL, LOADED_CRITTER, ALPHA_CRITTER), (CITIZEN_POOL, LOADED_CITIZEN, ALPHA_CITIZEN)] {
+            let (pool, r, alpha) = (FormId(pool), FormId(r), FormId(alpha));
+            assert_eq!(back.display_base(pool, r), alpha, "{r}: name");
+            assert_eq!(back.template_source_id(pool, r, |d| d.template_stats), Some(alpha), "{r}: stats");
+            assert_eq!(back.template_source_id(pool, r, |d| d.template_model), Some(alpha), "{r}: body");
+            assert_eq!(back.template_source_id(pool, r, |d| d.template_inventory), Some(alpha), "{r}: item source");
+            assert_eq!(back.world.item_count(r, FormId(ALPHA_TOKEN)).unwrap(), 1, "{r}: saved items");
+            assert_eq!(back.world.item_count(r, FormId(BETA_TOKEN)).unwrap(), 0, "{r}: saved items");
+            // Carried items rolled again come from the same pick.
+            assert!(back.world.reset_inventory(r).unwrap());
+            assert_eq!(back.world.item_count(r, FormId(ALPHA_TOKEN)).unwrap(), 1, "{r}: rerolled items");
+            assert_eq!(back.world.item_count(r, FormId(BETA_TOKEN)).unwrap(), 0, "{r}: rerolled items");
+        }
+        assert_eq!(back.voice_base(FormId(CITIZEN_POOL), FormId(LOADED_CITIZEN)), FormId(ALPHA_CITIZEN));
+        // An actor the save holds no pin for reads the edited lists.
+        assert_eq!(back.display_base(FormId(CRITTER_POOL), FormId(COLD_CRITTER)), FormId(BETA_CRITTER));
+        assert_eq!(back.display_base(FormId(CITIZEN_POOL), FormId(COLD_CITIZEN)), FormId(BETA_CITIZEN));
+
+        // The same save without the field: it loads, and its loaded actors are pinned from
+        // the edited lists at the load.
+        let mut older: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert!(older.as_object_mut().unwrap().remove("actor_picks").is_some());
+        let older: crate::game::GameSnapshot = serde_json::from_value(older).unwrap();
+        assert!(older.actor_picks.is_empty());
+        let session = back.take_session();
+        let world = World::restore(&f.forms, &f.refs, &older.sim).unwrap();
+        let mut old_load = Game::restore(&f.data, world, g.cfg, &older).unwrap();
+        old_load.put_session(session);
+        assert_eq!(pinned(&old_load, LOADED_CRITTER, CRITTER_POOL), Some(Some(FormId(BETA_CRITTER))));
+        assert_eq!(pinned(&old_load, LOADED_CITIZEN, CITIZEN_POOL), Some(Some(FormId(BETA_CITIZEN))));
+        assert_eq!(old_load.display_base(FormId(CRITTER_POOL), FormId(LOADED_CRITTER)), FormId(BETA_CRITTER));
+    }
+
+    /// A pin under a seed ResurrectActor 0 rolled again is saved under the reference and
+    /// comes back under the same seed (the saved rolls give it again).
+    #[test]
+    fn a_rerolled_actors_pin_is_saved_by_reference_and_restored_under_its_seed() {
+        let f = fixture();
+        let mut g = game(&f);
+        g.set_loaded(BTreeSet::from([FormId(CELL_ALPHA)]));
+        assert_eq!(g.display_base(FormId(CRITTER_POOL), FormId(RESPAWN_CRITTER)), FormId(ALPHA_CRITTER));
+        run(&mut g, "LeveledListReplaceForm CritterPool AlphaCritter BetaCritter\n");
+        g.extra.entry(FormId(RESPAWN_CRITTER)).or_default().dead = true;
+        g.resurrect_actor(FormId(RESPAWN_CRITTER), false);
+        let seed = g.pick_seed(FormId(RESPAWN_CRITTER));
+        assert_ne!(seed, FormId(RESPAWN_CRITTER), "rolled again");
+        assert_eq!(pinned(&g, RESPAWN_CRITTER, CRITTER_POOL), Some(Some(FormId(BETA_CRITTER))));
+
+        let saved = g.checked_snapshot().unwrap();
+        assert!(!saved.actor_picks.contains_key(&seed), "saved by reference, not by seed");
+        assert_eq!(
+            saved.actor_picks.get(&FormId(RESPAWN_CRITTER)).and_then(|m| m.get(&FormId(CRITTER_POOL))).copied(),
+            Some(Some(FormId(BETA_CRITTER))),
+        );
+
+        // The list goes back to Alpha before the load: the rerolled actor stays on Beta.
+        run(&mut g, "LeveledListReplaceForm CritterPool BetaCritter AlphaCritter\n");
+        let session = g.take_session();
+        let world = World::restore(&f.forms, &f.refs, &saved.sim).unwrap();
+        let mut back = Game::restore(&f.data, world, g.cfg, &saved).unwrap();
+        back.put_session(session);
+        assert_eq!(back.pick_seed(FormId(RESPAWN_CRITTER)), seed);
+        assert_eq!(pinned(&back, RESPAWN_CRITTER, CRITTER_POOL), Some(Some(FormId(BETA_CRITTER))));
+        assert_eq!(back.display_base(FormId(CRITTER_POOL), FormId(RESPAWN_CRITTER)), FormId(BETA_CRITTER));
+    }
+}

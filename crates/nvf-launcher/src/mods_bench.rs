@@ -12,7 +12,9 @@ use std::time::{Duration, Instant};
 use fnv_install::mod_order::{self, ModLine};
 use fnv_install::EngineHome;
 
-use crate::app::{clash_notes, conflict_counts, load_mod_rows, scan_mod_folders, shared_paths_text};
+use crate::app::scan::scan;
+use crate::app::{clash_notes, conflict_counts, load_mod_rows, shared_paths_text};
+use std::collections::HashMap;
 use crate::modlist;
 
 /// Synthetic 24-byte `TES4` header stub (magic + zeroed header fields, zero masters) so
@@ -188,21 +190,23 @@ pub(crate) fn measure_home(root: &Path) -> BenchReport {
     let mod_order_read = t0.elapsed();
 
     // Stage 1b: the folder scan of `App::refresh_plugin_notes` (the app's own code; the
-    // source lines of `mod-meta/<mod>/source.txt` are left out, as the synthetic home has none).
+    // synthetic home has no game, so `data_plugins` stays empty, as a scan without one).
     let t1 = Instant::now();
-    let scan = scan_mod_folders(&home, &mod_rows, &Default::default(), |_| None);
+    let names: Vec<String> = mod_rows.iter().filter(|r| !r.separator).map(|r| r.name.clone()).collect();
+    let scan = scan(&home, None, &names, false);
     let folder_scan = t1.elapsed();
     let stage1_scan_total = mod_order_read + folder_scan;
-    let folder_files = &scan.folder_files;
+    let folder_files: HashMap<String, Vec<String>> =
+        scan.folders.iter().map(|(name, folder)| (name.clone(), folder.files.clone())).collect();
     let total_files = folder_files.values().map(Vec::len).sum();
-    let total_plugins = scan.folder_counts.values().sum();
-    let notes_present = scan.mod_notes.values().filter(|n| !n.is_empty()).count();
+    let total_plugins = scan.folders.values().map(|folder| folder.plugins.len()).sum();
+    let notes_present = scan.folders.values().filter(|folder| !folder.note.is_empty()).count();
     black_box(&scan);
 
     // Stage 2: clash_notes across all enabled mods (`App::recompute_clashes`).
     let t2 = Instant::now();
     let clash_rows: Vec<(String, bool)> = mod_rows.iter().map(|r| (r.name.clone(), r.on)).collect();
-    let clashes = clash_notes(&clash_rows, folder_files);
+    let clashes = clash_notes(&clash_rows, &folder_files);
     let stage2_clash_notes = t2.elapsed();
 
     // Stage 3: the per-row work `mods_page` does each frame for every row.

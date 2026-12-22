@@ -489,7 +489,8 @@ not checked in the original, observer-checks.md P3 16]. An actor with the player
 is in Combat with the player still gives `[DANGER]` [design].
 Who counts for `[DANGER]` and `[CAUTION]` (`Game::fights_player`,
 `Game::searches_for_player`; the level-up gate, `fnv_game::experience::hunters`, by the
-same rule) [design, #3139]: only an actor alive, present (enabled, not deleted), with its
+same rule and one more: hostiles near in a companion's fight or called to the fight,
+`Game::in_players_fight`, #9444) [design, #3139]: only an actor alive, present (enabled, not deleted), with its
 AI running (not SetActorsAI 0, not `tai`: such an actor detects nothing and searches for
 nobody [documented: GECK wiki SetActorsAI]) and neither a fixture nor combat-disabled
 (`Game::is_fixture`, `Game::combat_disabled`). A searcher must also be one that would
@@ -515,6 +516,9 @@ the player's cell, enabled by a script, fought the player "in no cell" and the w
 `[HIDDEN]` (player report R-F2K2KYA3); why it had no game-side cell is not known; observer
 check 9285-danger-from-script-enabled-foes]. A cell-less actor of another cell, or one
 far off, does not count (#8268 kept).
+The whole rule is `Game::player_sneak_state`, which GetPCDetectionState reads too (#9519:
+Modern Minimap's red for caution showed under `[HIDDEN]`, from a neutral that only noticed
+the player; jip-traits-4.md §10).
 Logged as `hud: sneak [WORD]` on each change. (`fnv_game::detection::Band::meter`
 names the bands HIDDEN, CAUTION, DANGER for the detection log; that older mapping is not
 what the HUD shows.)
@@ -626,7 +630,13 @@ menu's (`dialogue_menu.rs`).
   interior, another worldspace) at the door of the player's place that starts the
   shortest way to it through load doors, up to 8, avoiding locked doors unless the target
   "Ignores Locks" (`fnv_game::quest_targets::DoorGraph`, 2026-10-25) [hypothesis: the
-  shortest way; one step of doors before]. No distance figure: the icon file sets
+  shortest way; one step of doors before]. The mark stands on the middle of the door's
+  bounds (the DOOR record's OBND, turned and scaled as the door is placed), at the height
+  of their lowest point, and at the reference's origin when the record has none (#9314)
+  [design; hypothesis: that the original marks the door that is seen. In a player's report
+  the mark for a Tale of Two Wastelands door stood about 860 units from where that door
+  sets the player down, out on the floor; that its model's offset is the cause was not
+  checked against the data]. No distance figure: the icon file sets
   `_Distance` "set by code, distance to this object in game" and no trait reads it, so the
   original's compass shows none [documented: `menus/prefabs/compassicon.xml`, Fallout -
   Misc.bsa].
@@ -1563,11 +1573,13 @@ width, height, alpha, visible, depth); hud_jip for the strings, §14.2]
   the last text held [observed: alpha 0 with a text]. The icon's `filename` is the
   record's Menu Icon, else the default Vault Boy's [documented: GECK wiki, Message].
   It is written when a message comes on, not every frame (#9217): a script that sets
-  `*:2`'s `filename` while a message shows (a corner-message handler's SetUIString, the
-  way an icon mod would change the picture) keeps its picture until the next message;
-  the same words again after a gap with no message count as a new one [hypothesis: the
-  original writes the copy when it shows a message; not read; observer check
-  9217-corner-message-icon-tile]. The hand-built HUD (the switch off) does not read the
+  `*:2`'s `filename` while a message shows keeps its picture until the next message
+  [observed: captures o49d, o49g, 2026-12-21/22; observer check
+  9217-corner-message-icon-tile]. In the original a corner-message handler runs when the
+  message is queued, before that write, so what it writes at once lands on the message
+  already showing, if any, and never on its own [observed: o49g]; ours runs ShowOff's
+  handlers on the next frame, so there it holds [design]. The same words again after a gap
+  with no message count as a new one [hypothesis]. The hand-built HUD (the switch off) does not read the
   tile and draws the record's icon.
   The text wraps at 330 (`wrapwidth`) [hypothesis: the hand-built HUD's break,
   corner-messages.md §4; the copy's own `wrapwidth` was not read].

@@ -342,6 +342,9 @@ impl Game<'_> {
             h.event == event && h.func == func && h.filters.len() >= filters.len() && h.filters.iter().zip(&filters).all(|(a, b)| filters_eq(a, b))
         };
         if add {
+            if !self.admit_handler(&format!("JIP {event} handler"), &func, registrar.as_deref()) {
+                return false;
+            }
             // Only latch `dialog_menu_queried` for explicit `DialogMenu` paths or explicit
             // menu `1009` filters; unfiltered `OnMenuOpen`/`OnMenuClose` handlers must not
             // force `DialogMenu` XML parsing in vanilla conversations [design, #6541].

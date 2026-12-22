@@ -34,14 +34,37 @@ and 62 frames later:
 | `MessageEx "dup probe"` | +1 | same frame |
 | the same again | +1 | same frame |
 | `player.AddItem f 7` | +1 | same frame |
-| `SetStage VMS22 90` (Quest completed) | +1 | same frame |
+| `SetStage VMS22 90` | +1, the challenge line, not the quest notice (below) | same frame |
 
 - ITR sends OnCornerMessage **in the frame the message is queued**, before the call returns
   to the script, not on the next frame as NVForever does.
 - **MessageExAlt's message is sent too**: NVForever's "MessageExAlt's messages are not
   sent" differs.
-- A duplicate `MessageEx` run twice in a row is sent twice. AddItem's notice and the quest's
-  "completed" notice are sent.
-- Not read: the six argument values. Handlers that stored them did not compile in the
-  capture's script compiler (a typed parameter list with locals or JIP AuxVar writes of
-  them); a person at the console with `PrintToConsole` in the handler reads them.
+- A duplicate `MessageEx` run twice in a row is sent twice. AddItem's notice is sent.
+- Not read here: the six argument values (read in the next batch, below).
+
+## Answer, 2026-12-21/22 (capture job o49e_quest_or_challenge_9041) [observed]
+
+The same install, ShowOff xNVSE 184; ITR's and ShowOff's handlers registered together, one
+small handler per argument. This corrects the answer above, which first said that a quest's
+"completed" notice is sent.
+
+| Call | Both handlers | Text length | Type | Icon path | Sound | Seconds | Meta (ITR) |
+|---|---|---|---|---|---|---|---|
+| `MessageEx "probe"` | ran | 5 | 0 | none | none | 2 | 0 |
+| `player.AddItem f 7` | ran | 21 | 0 | 54 characters | 15 characters | 2 | 0 |
+| `MessageExAlt 5 "probe alt"` | ran | 9 | 0 | none | none | 5 | 0 |
+| `StartQuest VMS22` | not run | | | | | | |
+| `SetObjectiveDisplayed VMS22 10 1` ("Quest added" on screen) | **not run** | | | | | | |
+| `FailQuest VMS22` ("Quest FAILED" on screen) | **not run** | | | | | | |
+| `CompleteQuest VMS16` | ran once | 36 | 0 | none | none | 2 | 0 |
+
+- **Quest notices are not sent**: they are not corner messages. The one event on a
+  completion is the challenge line it also puts in the corner (36 characters, the length of
+  "Questin' Mark   2/5", a line break and "Complete Quests.").
+- "None" is an empty string (length 0) for ITR and `"<void>"` for ShowOff.
+- **A sound is passed** for an item's notice. Only its length was read; the icon path's 54
+  is the length of the gift box's, `Interface\Icons\Message Icons\glow_message_giftbox.dds`.
+- `MessageEx` passes no icon path although the message draws the default Vault Boy.
+- ShowOff's handler runs in the same frame as the call as well, and hears MessageExAlt.
+- Not seen: a type or meta other than 0, and a `ShowMessage` of a record with an icon.

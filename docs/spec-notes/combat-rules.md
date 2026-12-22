@@ -1477,6 +1477,22 @@ From the ESM audit (gap 5). Code: `fnv_combat::data::ProjectileStats::lands_as_w
   joints. Without this, the torso's top cap covered the lower head and took head shots
   [observed]. The torso's lower end is not pulled in: pulled, it left a band at the hips
   that no capsule covered [observed].
+- **A model on a creature's head bone** (#9131, nvforever `limbs::model_capsule`,
+  `hitvol::part_capsules`) [hypothesis: the original hits the dome as the head; observer
+  check 9131-protectron-dome-head-hits]: a creature whose head part's bones carry an
+  unskinned model of their own that is drawn (the protectron's glass dome
+  `blowawaydome.nif` on `Bip01 Head`, 60 placed protectrons; dog eyes and the cyberdogs'
+  skull caps; actors.md §10.2) gets one more head capsule, fitted to the box around that
+  model: along the box's longest side through its middle, as wide as the wider of its
+  other two sides, ending with its caps at the box's ends. A torso capsule whose far end
+  points at that capsule (its middle past the torso's middle, within the two radii of
+  the torso's line) is shortened so its cap stops where the model's capsule starts
+  [design]. Before, a protectron's head was 0.065 of its size around the head bone and
+  its torso, as wide as its ragdoll body (18 units), covered the dome: a player's 7 hits
+  on two protectrons were all Torso or Right Arm [observed: player report R-S6NKX678].
+  Only meshes that hang from the head bones themselves count (not those of a skeleton
+  node below them, skinned shapes or hidden ones, so a dome blown away gives none). NPCs
+  are not affected: their head models (hair, hats) are left out.
 - **The player's capsule** (`nvf_play::combat::player_hit_condition`, issue #1345)
   [design]: first and third person use the character controller's feet, height and
   radius, and the player's heading. A hit above 86 % of its height selects the head;
@@ -2444,6 +2460,35 @@ PROBE|w6d6_43_limb_damage_formula_and_small_frame|torso(loc=0,h=16.50,l=0.37,ec=
 [design] After difficulty, immunity and conversation checks, before health and hit
 processing, `DamageInput { target: u32, attacker: option<u32>, weapon: option<u32>,
 base: f64 }` yields `DamageOutput { damage: f64 }`. Damage is nonnegative health points.
+
+### Ammo impact scripts (#8295)
+
+An `AMMO` record's `SCRI` field ("Impact Script") attaches a script to hits made with
+that ammunition (for example `.50 MG, Incendiary` `0x0013E444`, whose impact script casts
+a flamer enchantment on the target, `12 Ga Coin Shot`, `Dragon's Breath`, `Pulse Slugs`
+and Lonesome Road's `Healing Ammo`) [observed: 2026-12-19, `fnvtool esm decode` of the
+AMMO records with an `SCRI` field in FalloutNV.esm, GunRunnersArsenal.esm and
+LonesomeRoad.esm, and of their scripts' `SCHR` type: all Effect]. The GRA Dragon's Breath
+script also has a ScriptEffectUpdate block, which this engine does not run (below).
+
+- [documented: GECK wiki, page "Ammo", section Fallout: New Vegas, field "Impact Script"]:
+  - Runs on the actor hit by a projectile fired from a weapon using this ammunition.
+  - Must be an Effect-type script (`ScriptKind::Effect`).
+  - Runs after the weapon's Object Effects and before the ammunition's Ammo Effects.
+  - Does not run when the projectile hits something that is not an actor.
+  - `GetHitAttacker`, `GetHitHealthDamage`, `GetHitLimbDamage`, `GetHitProjectile` and
+    `GetHitWeapon` are available in its `ScriptEffectStart` block and report this hit.
+- [hypothesis]: Only the `ScriptEffectStart` block runs (whether `ScriptEffectUpdate` or
+  `ScriptEffectFinish` run is not documented), and explosion hits (`HitInfo::explosion`)
+  do not run it (the wiki describes the projectile's hit).
+- [design]: `Game::hit` runs the script on live, non-immune actors (not `Game::hit_object`
+  or dead targets) with `self_ref` = target and `action_ref` = attacker, after recording
+  `self.jip.hits` so `GetHit*` report this hit and before `actor::add_damage` (with
+  `hit_effects::apply` already run beforehand in `nvf-play`), using a transient
+  `InstKey::AmmoImpact` instance removed right after `ScriptEffectStart`. This engine
+  applies the Ammo Effects' damage changes before `Game::hit`, so "before the
+  ammunition's Ammo Effects" above is met only in part: the script runs after those
+  damage changes.
 
 ### Held projectile weapons without ammunition (#8891)
 

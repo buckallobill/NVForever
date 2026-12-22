@@ -101,6 +101,19 @@ fn hello_script_loads_via_discovery_logs_calls_and_restores_storage() {
     assert!(String::from_utf8_lossy(&log.0.lock().unwrap())
         .contains("codemod[hello-script]: Hello from Lua"));
     add(&mut game, "HelloScript_Add");
+    // A handler that names the mod's function registers without a report; a name no code
+    // mod has is reported when it is registered (#9501).
+    let reports = |game: &fnv_game::Game<'_>| {
+        game.events
+            .iter()
+            .filter(|e| matches!(e.kind, fnv_game::trace::EventKind::ScriptError { .. }))
+            .count()
+    };
+    for (name, told) in [("HelloScript_Add", 0), ("HelloScript_Missing", 1)] {
+        let source = format!("Begin Function {{}}\nSetOnHitEventHandler \"{name}\" 1 0\nEnd\n");
+        game.run_query(&source, RunCtx::default()).unwrap();
+        assert_eq!(reports(&game), told, "{name}");
+    }
 
     let mut header = fnv_save::SaveHeader::new(fnv_save::SaveKind::Quick);
     let mut body = fnv_save::SaveBody::new(game.snapshot(), fnv_save::EngineSnapshot::new());

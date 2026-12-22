@@ -222,12 +222,23 @@ in the engine: §7.
 3. **Occupied furniture**: one user per marker, per seat or per reference? Benches have
    one marker per seat; chairs three markers for one seat. Here: one user per reference
    unless every marker has ID 14 or 15 (benches, tables of stools), where it is one per
-   marker [design]. The AI's choices count the same way, the player included: such a
-   piece is open while fewer actors than its enabled markers hold it, anything else
-   while nobody does (`fnv_ai::furniture::Held`, `FurnitureFacts::users_at_once`; #5544)
-   [design]. A bed in use is therefore never the player's to use, and the
-   crosshair on it targets its sleeper (simulation.md §5, crosshair activation; #3231)
-   [design].
+   marker, or every marker is a bed's (IDs 1–9), where it is one per sleeping place
+   [design]. A bed marker's sleeping place is the spot its getting-in clip leaves the
+   body, taken as 68.4 units ahead of the marker (`bedleft_enter`'s forward travel, §4);
+   markers whose spots are under 40 units apart (about a body's width lying on its side,
+   an engineering number), or whose spots crossed (each carried past the other: sides
+   nearer each other than the reach), are one place (`fnv_actor::furniture::one_sleeping_place`):
+   a twin bed's two sides lead to its middle and take one sleeper, a queen bed with both
+   sides enabled (`BedQueenBothSides`) takes two, one per half [design, #9016: in a player
+   report Johnson and Ruby Nash both had `PrimmNashSleepPackage` on one
+   `BedQueenBothSides`; Johnson lay down and Ruby, refused the bed, stood in it and read
+   as crouching on the mattress; the marker positions were not to hand, observer check
+   9016-two-sleepers-one-bed]. The AI's choices count the same way, the player included:
+   such a piece is open while fewer actors than its enabled markers (on a bed, its
+   enabled markers' sleeping places) hold it, anything else while nobody does
+   (`fnv_ai::furniture::Held`, `FurnitureFacts::users_at_once`; #5544) [design]. A
+   one-sleeper bed in use is therefore never the player's to use, and the crosshair on
+   it targets its sleeper (simulation.md §5, crosshair activation; #3231) [design].
 4. **GetSitting 1**, and whether the loop is chosen once or looked up again.
 5. **The blend keys** and how the game crosses from clip to loop.
 6. **Camera**: what the first-person view does while getting on. Here the view is the
@@ -285,7 +296,7 @@ Code: `engine/nvforever/src/furniture.rs` (actors and the player), `nvf_play::fu
   marker before sitting (owner's playtest 2026-10-16: "moonwalks"). `GetUp`, or `stay` seconds on the furniture, starts getting off. When
   it is off, the components are removed and a traveller's position and heading are
   updated. One user per reference, except where every marker has ID 14 or 15 (one per
-  marker) [design, §5 item 3].
+  marker) or every marker is a bed's (one per sleeping place, #9016) [design, §5 item 3].
 - **Leaving the cell and coming back** [design; owner's playtest 2026-10-11]. An actor
   whose visual is taken away while it is on furniture (or walking up to it) gives the
   furniture up at once (log: `is off … unseen (no longer drawn)`), so the furniture is
@@ -334,7 +345,9 @@ Code: `engine/nvforever/src/furniture.rs` (actors and the player), `nvf_play::fu
   package's progress across a knockout is not observed, hypothesis]. A Use Weapon
   package whose place is furniture would start its weapon use afresh; no such package
   is known [hypothesis]. SetUnconscious alone does none of this: the scheduled sleepers set it while
-  lying in bed (unconscious.md §5.1) [hypothesis].
+  lying in bed (unconscious.md §5.1) [hypothesis]. One its own OnLoad block made unconscious
+  beside the bed its Sleep package gives it is put on that bed at once (unconscious.md §5.2
+  rule 6a, #9541) [hypothesis].
 - **A refused resident** [design, #1506; an NVForever choice, not checked against the
   original game]. `Furnishings::plan` says why it refuses (`furniture_retry::Refusal`);
   the words stay those of the log and the player's message. `drive_actors` takes the
@@ -393,7 +406,9 @@ Code: `engine/nvforever/src/furniture.rs` (actors and the player), `nvf_play::fu
 - **A bed with Lie down in beds off** (the default) [a contributor's request 2026-12-11,
   #7423; off by default: maintainer decision 2026-12-13, on #7427]: furniture whose base sets
   marker-flag bit 31 ("sleep", §1) opens the Sleep menu at once for a sleep in that bed
-  (`OpenWait::bed`) and the player stays standing. A bed in use is still refused.
+  (`OpenWait::bed`) and the player stays standing. A bed in use is still refused, a
+  two-sided bed with someone in one sleeping place too, though its other place is free
+  (only Lie down in beds lets the player lie there) [design, #9016].
 - **The player on a bed** (Lie down in beds on) [owner request 2026-10-10; engineering
   choices, the original's player never lies down]. Activating a bed is a use like any other: the entry point is
   the nearest enabled marker (IDs 1–6), the clips are the ones the IDLE tree names under

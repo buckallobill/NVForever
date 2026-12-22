@@ -17,6 +17,7 @@ use fnv_world::{Cell, WorldIndex};
 
 mod creature_onactivate_tests;
 mod crosshair_bars_tests;
+mod crosshair_barricade_tests;
 mod crosshair_bed_item_tests;
 mod crosshair_prompt_tests;
 mod crosshair_sleeper_tests;
@@ -323,6 +324,24 @@ fn an_empty_chest_is_marked_empty_until_it_holds_something() {
     let mut sim = sim();
     assert!(!holds_nothing(None, &mut sim, SAFE_REF, &Action::Locked { level: 50 }));
     assert!(sim.world.peek(FormId(SAFE_REF)).is_none(), "not materialised");
+}
+
+#[test]
+fn a_light_that_cannot_be_carried_leaves_its_holder_empty() {
+    // #9520: the store keeps such a LIGH's signature alone.
+    const LAMP: u32 = 0x1A0;
+    let from = sim();
+    let mut forms = FormStore::default();
+    forms.bases = from.forms.bases.clone();
+    forms.sigs = from.forms.sigs.clone();
+    forms.sigs.insert(FormId(LAMP), *b"LIGH");
+    let forms: &'static FormStore = Box::leak(Box::new(forms));
+    let mut sim = SimState { forms, refs: from.refs, world: World::new(forms, from.refs, SimConfig::default()) };
+    sim.world.inventory_mut(FormId(CHEST_REF)).unwrap().add(FormId(LAMP), 1);
+    assert!(holds_nothing(None, &mut sim, CHEST_REF, &Action::Open));
+    // A form with no record is listed by its FormID, so it counts.
+    sim.world.inventory_mut(FormId(CHEST_REF)).unwrap().add(FormId(0xABC), 1);
+    assert!(!holds_nothing(None, &mut sim, CHEST_REF, &Action::Open));
 }
 
 #[test]

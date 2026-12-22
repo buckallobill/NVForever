@@ -15,7 +15,7 @@ expect = [
 ]
 forbid = [
   { re = 'pbr mount pack: FAIL' },
-  { text = "scene capture: not available without a read-back", label = "no capture under Physical lighting" },
+  { text = "scene capture: not available without a read-back", label = "no capture with Sky and room (the row's Scene is not chosen)" },
   { re = '(?i)failed to process shader|failed to create shader module|wgpu error|validation error' },
 ]
 note = "Written 2026-12-11 for #6467 slice S0, first run 2026-12-12 (passes); needs a build with the developer aids (cargo build --release -p nvforever --features dev-aids, NVF_SMOKE_DEV_AIDS set). One line per change of the sources, never during a fade of the synthetic cube; the values are the main session's to read (the ratio over the hours is what the later slices are decided from). The first lines may come before the synthetic cube is on the GPU (specular map sky, synthetic level 0: none), so only the paired line is expected."

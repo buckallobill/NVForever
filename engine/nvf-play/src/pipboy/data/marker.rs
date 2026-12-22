@@ -192,7 +192,7 @@ pub struct Piece {
 }
 
 /// What a dotted line leads to (for the log).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum LineTo {
     Marker,
     Quest,
