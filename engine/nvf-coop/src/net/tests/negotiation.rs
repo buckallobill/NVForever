@@ -84,12 +84,34 @@ fn mixed_builds_share_state_and_negotiate_optional_chat() {
 }
 
 #[test]
+fn script_pickup_is_omitted_when_the_host_lacks_it_or_the_revision_differs() {
+    for older in [true, false] {
+        let hub = Hub::new();
+        let mut host = Session::host_on(Box::new(hub.endpoint(addr(1))), Box::new(secret()));
+        let mut guest = guest(&hub, 2);
+        if older {
+            host.offer.without_feature(SCRIPT_PICKUP_FEATURE);
+        } else {
+            host.offer.bump_revision(SCRIPT_PICKUP_FEATURE);
+        }
+        let now = Instant::now();
+        guest.tick(now);
+        host.tick(now);
+        guest.tick(now);
+        assert_eq!(guest.id(), Some(1));
+        assert!(!host.supports_peer(1, SCRIPT_PICKUP_FEATURE));
+        assert!(!guest.supports_peer(0, SCRIPT_PICKUP_FEATURE));
+    }
+}
+
+#[test]
 fn mixed_lobby_supports_peer_distinguishes_patched_and_unpatched_guests() {
     let hub = Hub::new();
     let mut host = Session::host_on(Box::new(hub.endpoint(addr(1))), Box::new(secret()));
     let mut patched = guest(&hub, 2);
     let mut unpatched = guest(&hub, 3);
     unpatched.offer.without_feature(features::CHAT);
+    unpatched.offer.without_feature(SCRIPT_PICKUP_FEATURE);
     let now = Instant::now();
     patched.tick(now);
     unpatched.tick(now);
@@ -98,6 +120,10 @@ fn mixed_lobby_supports_peer_distinguishes_patched_and_unpatched_guests() {
     unpatched.tick(now);
     assert_eq!(patched.id(), Some(1));
     assert_eq!(unpatched.id(), Some(2));
+    assert!(host.supports_peer(1, SCRIPT_PICKUP_FEATURE));
+    assert!(!host.supports_peer(2, SCRIPT_PICKUP_FEATURE));
+    assert!(patched.supports_peer(0, SCRIPT_PICKUP_FEATURE));
+    assert!(!unpatched.supports_peer(0, SCRIPT_PICKUP_FEATURE));
     assert!(host.supports_peer(0, CHAT_FEATURE));
     assert!(host.supports_peer(1, CHAT_FEATURE));
     assert!(!host.supports_peer(2, CHAT_FEATURE));

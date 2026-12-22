@@ -400,6 +400,10 @@ pub(super) struct Repl {
     /// named as its copy of this player's drop (`Loose::Made`), for this session. None of
     /// them is this player's own drop to send ([`own_drops`]), whatever its number (#6098).
     host_items: BTreeSet<u32>,
+    /// The guest already has something else at these host pickup numbers.
+    pub(super) pickup_conflicts: BTreeSet<u32>,
+    /// Host pickups can also fall in the range reserved for new guest references.
+    host_pickups: BTreeSet<u32>,
     /// Players' drops made, taken and refused (both sides).
     pub(super) loose: u64,
     /// Drop, pickup and answer messages a full stream refused, to go again ([`LooseOut`]).
@@ -498,6 +502,10 @@ fn extra_of(d: &ItemData) -> fnv_sim::inventory::Extra {
 /// Anim: those come from the drawn actors): from its state, or its placement when it has
 /// none. `None` for a reference neither has.
 fn world_values(world: &fnv_sim::World, r: FormId, shared_items: bool) -> Option<Vec<Value>> {
+    link_values(world, r, shared_items, false)
+}
+
+fn link_values(world: &fnv_sim::World, r: FormId, shared_items: bool, pickups: bool) -> Option<Vec<Value>> {
     let placed = world.placed.get(r);
     let (base, st) = match world.peek(r) {
         Some(st) => (st.base, Some(st)),
@@ -516,6 +524,13 @@ fn world_values(world: &fnv_sim::World, r: FormId, shared_items: bool) -> Option
     let shared = item && r.is_dynamic() && st.is_some_and(|s| s.player_drop);
     if let (true, Some(s)) = (shared, st) {
         out.push(Value::Item { base: base.0, count: s.count, cell: s.cell.map_or(0, |c| c.0), pos: s.pos, rot: s.rot, data: data_of(&s.extra) });
+    }
+    if let (true, Some(s)) = (pickups && item && r.is_dynamic() && !shared, st) {
+        // An unshared death weapon belongs to the local body. A stack with
+        // condition, mods or an owner cannot be recreated from a count alone.
+        if s.dropped_by.is_none() && data_of(&s.extra).is_plain() && s.count > 0 {
+            out.push(Value::Pickup { base: base.0, count: s.count, cell: s.cell.map_or(0, |c| c.0), pos: s.pos, rot: s.rot });
+        }
     }
     // A made reference is made first: a late guest has none of it, and a state set on a
     // reference it does not have yet (a mine gone, disabled) would be lost, leaving the
@@ -677,6 +692,7 @@ fn digest_of_ref(rf: FormId, values: &[Value]) -> u32 {
         .iter()
         .filter(|v| !matches!(v, Value::Place { .. }))
         .map(|v| match v {
+            Value::Pickup { base, count, cell, .. } => Value::Pickup { base: *base, count: *count, cell: *cell, pos: [0.0; 3], rot: [0.0; 3] },
             Value::Exists { base, cell, .. } => Value::Exists { base: *base, cell: *cell, pos: [0.0; 3], rot: [0.0; 3] },
             Value::Item { base, count, cell, data, .. } => Value::Item { base: *base, count: *count, cell: *cell, data: *data, pos: [0.0; 3], rot: [0.0; 3] },
             v => v.clone(),
@@ -798,7 +814,7 @@ pub(super) fn replicate(
         if let Some(s) = sim.as_deref_mut().filter(|_| !coop.repl.held.is_empty()) {
             return_held(s, &mut coop.repl);
         }
-        if !coop.repl.shadows.is_empty() || !coop.repl.slow.is_empty() || !coop.repl.held.is_empty() {
+        if !coop.repl.shadows.is_empty() || !coop.repl.slow.is_empty() || !coop.repl.held.is_empty() || !coop.repl.pickup_conflicts.is_empty() || !coop.repl.host_pickups.is_empty() {
             coop.repl = Repl::default();
         }
         if let Some(p) = phys.as_deref_mut().filter(|p| !p.follow_only.is_empty()) {
@@ -883,6 +899,7 @@ fn send_carry(coop: &mut Coop, grab: Option<&nvf_play::grab::GrabState>, phys: O
         fnv_phys::GripOn::Ref(id) => Some(id),
         fnv_phys::GripOn::Ragdoll(_) => None,
     });
+    let held = held.filter(|id| !r.pickup_conflicts.contains(id));
     match (held, r.carrying) {
         (Some(id), Some((was, _))) if id == was => r.carrying = Some((id, None)),
         (Some(id), _) => {
@@ -893,6 +910,10 @@ fn send_carry(coop: &mut Coop, grab: Option<&nvf_play::grab::GrabState>, phys: O
         _ => {}
     }
     let Some((id, let_go)) = r.carrying else { return };
+    if r.pickup_conflicts.contains(&id) {
+        r.carrying = None;
+        return;
+    }
     if now - r.last_carry < CARRY_EVERY {
         return;
     }
@@ -1245,7 +1266,8 @@ fn host_side(coop: &mut Coop, sim: &mut nvf_play::sim::SimState, mut script: Opt
                         }
                     }
                 } else if let Some(d) = repl::unpack_digest(&item) {
-                    host_digest(r, host_checks, id, &d, now, |rf| world_values(&sim.world, rf, shared_items), |rf| sim.ref_name(None, rf).as_deref().unwrap_or("?").to_string());
+                    let pickups = link.supports_peer(id, net::SCRIPT_PICKUP_FEATURE);
+                    host_digest(r, host_checks, id, &d, now, |rf| link_values(&sim.world, rf, shared_items, pickups), |rf| sim.ref_name(None, rf).as_deref().unwrap_or("?").to_string());
                 }
             }
             _ => {}
@@ -1335,7 +1357,8 @@ fn host_side(coop: &mut Coop, sim: &mut nvf_play::sim::SimState, mut script: Opt
         } else {
             r.dirty.iter().copied().filter(|&k| k != FormId::PLAYER_REF && in_area_or_enabling(&sim.world, &children, k, place, feet)).collect()
         };
-        let mut changes = guest_changes(shadow, &area, &forced, |rf| world_values(&sim.world, rf, shared_items), |rf, v| is_authored(&sim.world, rf, v));
+        let pickups = link.supports_peer(id, net::SCRIPT_PICKUP_FEATURE);
+        let mut changes = guest_changes(shadow, &area, &forced, |rf| link_values(&sim.world, rf, shared_items, pickups), |rf, v| is_authored(&sim.world, rf, v));
         changes.extend(destroyed_changes(shadow, &destroyed));
         // Life and Anim each tick, Look on a sweep or on entry.
         for &(n, _) in &scoped {
@@ -1471,12 +1494,15 @@ fn guest_side(commands: &mut Commands, coop: &mut Coop, sim: &mut nvf_play::sim:
     let Some(link) = coop.link.as_ref() else { return moved };
     let r = &mut coop.repl;
     let shared_items = r.shared_items;
+    let pickups = link.supports_peer(0, net::SCRIPT_PICKUP_FEATURE);
     // Drops and pickups a full stream refused go first, in order.
     r.loose_out.flush(|to, item| link.send_reliable(to, item));
     for e in std::mem::take(&mut r.inbox) {
         match e {
             Event::RelReset { .. } => {
                 info!("replication: the host's stream starts again");
+                r.pickup_conflicts.clear();
+                r.host_pickups.clear();
                 r.hit_companions_in = None;
                 // What it said of its hurt actors is said again.
                 if let Some(g) = script.as_deref_mut().and_then(|s| s.rt.as_mut()).map(|rt| &mut rt.game) {
@@ -1492,7 +1518,13 @@ fn guest_side(commands: &mut Commands, coop: &mut Coop, sim: &mut nvf_play::sim:
             }
             Event::Reliable { item, .. } => {
                 if let Some(changes) = repl::unpack_changes(&item) {
+                    if !pickups && changes.iter().any(|c| matches!(c.value, Value::Pickup { .. })) {
+                        continue;
+                    }
                     for c in changes {
+                        if !accept_pickup_change(&sim.world, r, &c) {
+                            continue;
+                        }
                         // What this game's physics carries is its own until it is put
                         // down (the host follows it, `send_carry`).
                         if r.carrying.is_some_and(|(id, _)| id == c.reference) && c.value.comp() == comp::PLACE {
@@ -1546,7 +1578,7 @@ fn guest_side(commands: &mut Commands, coop: &mut Coop, sim: &mut nvf_play::sim:
                                 r.corrections += 1;
                                 *r.corrected.entry((c.reference, c.value.comp())).or_default() += 1;
                             }
-                            if matches!(c.value.comp(), comp::PLACE | comp::ITEM) && !moved.contains(&c.reference) {
+                            if matches!(c.value.comp(), comp::PLACE | comp::ITEM | comp::PICKUP) && !moved.contains(&c.reference) {
                                 moved.push(c.reference);
                             }
                         }
@@ -1583,7 +1615,7 @@ fn guest_side(commands: &mut Commands, coop: &mut Coop, sim: &mut nvf_play::sim:
                 } else if let Some(c) = repl::unpack_carry(&item) {
                     // The host carries this object: this game's copy goes where the
                     // host has it (not one this game holds itself).
-                    if r.carrying.is_some_and(|(id, _)| id == c.reference) {
+                    if r.pickup_conflicts.contains(&c.reference) || r.carrying.is_some_and(|(id, _)| id == c.reference) {
                         continue;
                     }
                     let rf = FormId(c.reference);
@@ -1750,7 +1782,7 @@ fn guest_side(commands: &mut Commands, coop: &mut Coop, sim: &mut nvf_play::sim:
         // Not this game's own created references, nor its actors hidden as not in the
         // host's world here (`not_in_hosts_world`).
         let hidden = &coop.hidden;
-        let refs: Vec<FormId> = sim.world.changed().map(|(k, _)| k).filter(|&k| k != FormId::PLAYER_REF && k.0 < GUEST_CREATED && !hidden.contains(&k)).collect();
+        let refs: Vec<FormId> = sim.world.changed().map(|(k, _)| k).filter(|&k| k != FormId::PLAYER_REF && (k.0 < GUEST_CREATED || r.host_pickups.contains(&k.0)) && !r.pickup_conflicts.contains(&k.0) && !hidden.contains(&k)).collect();
         let mut d = Digest { refs: Vec::new() };
         // With the enable parents of what is here, wherever they stand: a parent this
         // game alone enabled (its own player's Wild Wasteland enabler) is the host's again
@@ -1758,7 +1790,7 @@ fn guest_side(commands: &mut Commands, coop: &mut Coop, sim: &mut nvf_play::sim:
         let children = super::enable_children(sim.world.placed);
         for rf in refs {
             if in_area_or_enabling(&sim.world, &children, rf, place, feet) {
-                if let Some(v) = world_values(&sim.world, rf, shared_items) {
+                if let Some(v) = link_values(&sim.world, rf, shared_items, pickups) {
                     d.refs.push((rf.0, digest_of_ref(rf, &v)));
                 }
             }
@@ -1798,10 +1830,34 @@ fn apply_heard(sim: &mut nvf_play::sim::SimState, r: &mut Repl, c: &Change, resi
     if !apply(sim, &mut r.slow, c, residents, commands, r.shared_items) {
         return false;
     }
-    if matches!(c.value, Value::Enabled { .. } | Value::Exists { .. } | Value::Item { .. }) && !sim.is_actor(c.reference) {
+    if matches!(c.value, Value::Enabled { .. } | Value::Exists { .. } | Value::Pickup { .. } | Value::Item { .. }) && !sim.is_actor(c.reference) {
         r.refreshed.push(c.reference);
     }
     true
+}
+
+/// The rest of a pickup can arrive in another packet or much later as a
+/// change to just its flags. Never apply those to an unrelated local object.
+fn accept_pickup_change(world: &fnv_sim::World, r: &mut Repl, c: &Change) -> bool {
+    let Value::Pickup { base, .. } = c.value else {
+        return !r.pickup_conflicts.contains(&c.reference);
+    };
+    let rf = FormId(c.reference);
+    if !compatible_pickup(world, rf, FormId(base)) {
+        r.host_pickups.remove(&c.reference);
+        if r.pickup_conflicts.insert(c.reference) {
+            warn!("replication: cannot use {rf} for the host's pickup, leaving the local reference alone");
+        }
+        return false;
+    }
+    r.pickup_conflicts.remove(&c.reference);
+    r.host_pickups.insert(c.reference);
+    true
+}
+
+fn compatible_pickup(world: &fnv_sim::World, rf: FormId, base: FormId) -> bool {
+    rf.is_dynamic() && world.placed.get(rf).is_none() && world.forms.item(base).is_some()
+        && world.peek(rf).is_none_or(|s| s.base == base && !s.player_drop && s.dropped_by.is_none() && data_of(&s.extra).is_plain())
 }
 
 /// Apply one of the host's changes here; whether it changed anything.
@@ -1849,6 +1905,25 @@ fn apply(sim: &mut nvf_play::sim::SimState, slow: &mut HashMap<u32, Slow>, c: &C
                 _ => w.unlock(rf),
             };
             w.lock_of(rf).map(|l| (l.locked, l.level)) != was
+        }
+        Value::Pickup { base, count, cell, pos, rot } => {
+            if !compatible_pickup(w, rf, FormId(*base)) {
+                return false;
+            }
+            if w.peek(rf).is_some_and(|s| s.count == *count) {
+                return false;
+            }
+            let made = w.peek(rf).is_none();
+            if made {
+                if let Err(e) = w.place_as(rf, FormId(*base), (*cell != 0).then_some(FormId(*cell)), *pos, *rot) {
+                    warn!("replication: the host's pickup {rf} cannot be made here: {e:?}");
+                    return false;
+                }
+                info!("replication: the host's pickup {rf} x{count} made here");
+            }
+            let Ok(st) = w.get(rf) else { return false };
+            st.count = *count;
+            true
         }
         Value::Exists { base, cell, pos, rot } => {
             if w.peek(rf).is_some() {
@@ -2832,6 +2907,7 @@ fn comp_name(c: u8) -> &'static str {
         comp::ANIM => "anim",
         comp::ITEM => "item",
         comp::DESTROYED => "destroyed",
+        comp::PICKUP => "pickup",
         comp::HEALTH => "health",
         _ => "?",
     }
@@ -3402,13 +3478,16 @@ mod tests {
 
     /// What the host sends of an item a player took, as the guest's game applies it.
     fn taken_there(host: &mut nvf_play::sim::SimState, guest: &mut nvf_play::sim::SimState, reference: u32, shared_items: bool) -> bool {
-        let values = world_values(&host.world, FormId(reference), shared_items).unwrap();
+        let values = link_values(&host.world, FormId(reference), shared_items, true).unwrap();
         let mut bevy_world = bevy::ecs::world::World::new();
         let mut queue = bevy::ecs::world::CommandQueue::default();
         let mut commands = Commands::new(&mut queue, &bevy_world);
-        let mut slow = HashMap::new();
+        let mut state = Repl { shared_items, ..Default::default() };
         for value in values {
-            super::apply(guest, &mut slow, &Change { reference, value }, None, &mut commands, shared_items);
+            let c = Change { reference, value };
+            if accept_pickup_change(&guest.world, &mut state, &c) {
+                apply_heard(guest, &mut state, &c, None, &mut commands);
+            }
         }
         queue.apply(&mut bevy_world);
         guest.world.peek(FormId(reference)).is_some_and(|s| s.deleted())
@@ -3459,6 +3538,90 @@ mod tests {
         let guest_off = digest_of_ref(FormId(PLATE), &world_values(&guest.world, FormId(PLATE), false).unwrap());
         assert_eq!(host_off, guest_off, "per-player loot ignores deleted in digest");
         assert!(taken_there(&mut host, &mut guest, PLATE, false), "shared loot off keeps per-player deletion");
+    }
+
+    #[test]
+    fn script_spawned_stack_replays_and_repairs_the_count() {
+        for shared in [false, true] {
+            let (mut host, mut guest) = (shared_world(), shared_world());
+            let base = FormId(0x30);
+            let cell = Some(FormId(WORLD_CELL));
+            let pos = [100.0, 0.0, 0.0];
+            let rf = host.world.place(base, cell, pos, [0.0; 3], 3).unwrap();
+            assert!(!taken_there(&mut host, &mut guest, rf.0, shared));
+            let copy = guest.world.peek(rf).expect("replay creates the stack");
+            assert_eq!((copy.base, copy.cell, copy.pos, copy.count), (base, cell, pos, 3));
+            assert!(copy.enabled() && !copy.player_drop);
+            guest.world.set_deleted(rf, true).unwrap();
+            host.world.get(rf).unwrap().count = 7;
+            assert_eq!(taken_there(&mut host, &mut guest, rf.0, shared), !shared);
+            assert_eq!(guest.world.peek(rf).unwrap().count, 7);
+        }
+    }
+
+    #[test]
+    fn script_spawned_stack_claimed_before_join_stays_gone() {
+        let (mut host, mut guest) = (shared_world(), shared_world());
+        let rf = host.world.place(FormId(0x30), Some(FormId(WORLD_CELL)), [100.0, 0.0, 0.0], [0.0; 3], 3).unwrap();
+        let mut hc = checks::HostChecks::default();
+        assert_eq!(take_world(&mut host, &mut hc, true, Some(&near()), None, rf.0), Take::Grant { count: 3 });
+        assert!(matches!(take_world(&mut host, &mut hc, true, Some(&near()), None, rf.0), Take::Refuse { count: 3, why: None, .. }));
+        assert!(taken_there(&mut host, &mut guest, rf.0, true));
+    }
+
+    #[test]
+    fn script_spawned_stack_leaves_occupied_ids_alone() {
+        for (other, drop) in [(FormId(0x31), false), (FormId(0x30), true)] {
+            let (mut host, mut guest) = (shared_world(), shared_world());
+            let rf = host.world.place(FormId(0x30), Some(FormId(WORLD_CELL)), [100.0; 3], [0.0; 3], 3).unwrap();
+            host.world.set_deleted(rf, true).unwrap();
+            host.world.set_enabled(rf, false).unwrap();
+            guest.world.place_as(rf, other, None, [42.0; 3], [0.0; 3]).unwrap();
+            guest.world.get(rf).unwrap().player_drop = drop;
+            assert!(!taken_there(&mut host, &mut guest, rf.0, true));
+            let local = guest.world.peek(rf).unwrap();
+            assert!(local.enabled());
+            assert_eq!((local.base, local.pos, local.count, local.player_drop), (other, [42.0; 3], 1, drop));
+        }
+    }
+
+    #[test]
+    fn script_pickup_is_per_link_and_the_digest_tracks_count_but_not_settling() {
+        let mut host = shared_world();
+        let rf = host.world.place(FormId(0x30), None, [1.0; 3], [0.0; 3], 3).unwrap();
+        let values = |sim: &nvf_play::sim::SimState, on| link_values(&sim.world, rf, true, on).unwrap();
+        let old = values(&host, false);
+        assert!(matches!(old.as_slice(), [Value::Enabled { .. }, Value::Place { .. }]));
+        let mut shadow = Shadow::default();
+        let send = |sim: &nvf_play::sim::SimState, shadow: &mut Shadow| {
+            guest_changes(shadow, &[rf], &BTreeSet::new(), |id| link_values(&sim.world, id, true, true), |_, _| false)
+        };
+        let first = send(&host, &mut shadow);
+        assert!(matches!(first[0].value, Value::Pickup { count: 3, .. }));
+        let mut state = Repl::default();
+        let mut guest = shared_world();
+        guest.world.place_as(rf, FormId(0x31), None, [0.0; 3], [0.0; 3]).unwrap();
+        assert!(!accept_pickup_change(&guest.world, &mut state, &first[0]));
+        assert!(state.pickup_conflicts.contains(&rf.0));
+        let later = Change { reference: rf.0, value: Value::Enabled { enabled: false, deleted: true } };
+        assert!(!accept_pickup_change(&guest.world, &mut state, &later));
+        assert!(accept_pickup_change(&host.world, &mut state, &first[0]));
+        assert!(accept_pickup_change(&host.world, &mut state, &later));
+        assert!(send(&host, &mut shadow).is_empty());
+        let digest = digest_of_ref(rf, &values(&host, true));
+        host.world.get(rf).unwrap().count = 4;
+        let delta = send(&host, &mut shadow);
+        assert_eq!(delta.len(), 1);
+        assert!(matches!(delta[0].value, Value::Pickup { count: 4, .. }));
+        assert_eq!(old, values(&host, false));
+        let repaired = digest_of_ref(rf, &values(&host, true));
+        assert_ne!(digest, repaired);
+        host.world.get(rf).unwrap().pos = [2.0; 3];
+        assert_eq!(repaired, digest_of_ref(rf, &values(&host, true)));
+        host.world.get(rf).unwrap().dropped_by = Some(FormId(0x31));
+        assert_eq!(values(&host, true), values(&host, false));
+        host.world.get(rf).unwrap().player_drop = true;
+        assert!(matches!(values(&host, true)[0], Value::Item { .. }));
     }
 
     fn near() -> checks::Guest {

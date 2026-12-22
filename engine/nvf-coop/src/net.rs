@@ -128,6 +128,9 @@ pub const FAMILY: u32 = 256;
 /// Negotiated optional text chat lane (`engine/nvf-coop/features/coop-chat.wire`).
 pub const CHAT_FEATURE: u32 = features::CHAT;
 
+/// Optional creation of ordinary loose stacks on the reliable world stream.
+pub const SCRIPT_PICKUP_FEATURE: u32 = features::SCRIPT_PICKUP;
+
 pub const MAX_GUESTS: usize = 5;
 pub const SEND_HZ: u32 = 20;
 /// A peer that sends nothing for this long is lost (shown frozen, still in its slot).

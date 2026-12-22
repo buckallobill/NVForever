@@ -11,6 +11,8 @@ pub(super) const RESTART: u32 = 5908;
 pub(super) const PARTY_GUEST_MENU: u32 = 8122;
 pub(super) const ITEM_USE: u32 = 7758;
 pub(super) const CHAT: u32 = 8124;
+// Provisional until the pickup issue has a number.
+pub(super) const SCRIPT_PICKUP: u32 = 4_294_967_294;
 const LIMIT: usize = 128;
 const LOCAL: &[Feature] = include!(concat!(env!("OUT_DIR"), "/features.rs"));
 const _: () = assert!(LOCAL.len() <= LIMIT);
@@ -42,6 +44,7 @@ pub fn feature_name(id: u32) -> Option<&'static str> {
         8119 => Some("Friendly Fire Effects"),
         8120 => Some("Quest Log Sync"),
         PARTY_GUEST_MENU => Some("Party Guest Menu"),
+        SCRIPT_PICKUP => Some("Script-created Pickups"),
         CHAT => Some("Co-op Chat"),
         8167 => Some("Party Host Busy"),
         _ => None,

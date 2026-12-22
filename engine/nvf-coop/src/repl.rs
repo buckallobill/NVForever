@@ -142,7 +142,8 @@ pub mod comp {
     /// Destroyed (`SetDestroyed`: a door or activator that can no longer be activated).
     pub const DESTROYED: u8 = 10;
     pub const HEALTH: u8 = 11;
-    pub const COUNT: usize = 12;
+    pub const PICKUP: u8 = 12;
+    pub const COUNT: usize = 13;
 }
 
 /// A component's value.
@@ -164,6 +165,8 @@ pub enum Value {
     /// A reference the host's game created (a dynamic FormID): its base and where it
     /// was made.
     Exists { base: u32, cell: u32, pos: [f32; 3], rot: [f32; 3] },
+    /// An ordinary loose stack, only on links that agreed to script pickups.
+    Pickup { base: u32, count: i32, cell: u32, pos: [f32; 3], rot: [f32; 3] },
     /// The furniture an actor uses (0: none) and the weapon it holds (0: none), and
     /// whether it is hostile to the players in the host's game (a guest's compass).
     /// `space`: its interior cell, or the worldspace it stands in, in the host's world
@@ -233,6 +236,7 @@ impl Value {
             Value::Lock { .. } => comp::LOCK,
             Value::Life { .. } => comp::LIFE,
             Value::Look { .. } => comp::LOOK,
+            Value::Pickup { .. } => comp::PICKUP,
             Value::Exists { .. } => comp::EXISTS,
             Value::Anim { .. } => comp::ANIM,
             Value::Item { .. } => comp::ITEM,
@@ -267,6 +271,14 @@ impl Value {
                 b.push(n as u8);
                 for w in &worn[..n] {
                     b.extend_from_slice(&w.to_le_bytes());
+                }
+            }
+            Value::Pickup { base, count, cell, pos, rot } => {
+                b.extend_from_slice(&base.to_le_bytes());
+                b.extend_from_slice(&count.to_le_bytes());
+                b.extend_from_slice(&cell.to_le_bytes());
+                for v in pos.iter().chain(rot.iter()) {
+                    b.extend_from_slice(&v.to_le_bytes());
                 }
             }
             Value::Exists { base, cell, pos, rot } => {
@@ -349,6 +361,14 @@ impl Value {
                 }
                 let worn = (0..n).map(|_| r.u32()).collect::<Option<Vec<_>>>()?;
                 Value::Look { base, level, all_levels, rolls, worn }
+            }
+            comp::PICKUP => {
+                let base = r.u32()?;
+                let count = r.i32()?;
+                if count < 1 {
+                    return None;
+                }
+                Value::Pickup { base, count, cell: r.u32()?, pos: r.finite3()?, rot: r.finite3()? }
             }
             comp::EXISTS => {
                 let base = r.u32()?;
@@ -1511,6 +1531,15 @@ mod tests {
         assert_eq!(unpack_impact(&pack_blast(&Blast { explosion: 1, pos: [0.0; 3], look: 0 })), None, "another kind");
     }
 
+    #[test]
+    fn script_pickup_rejects_bad_counts_and_positions() {
+        for (count, x) in [(0, 1.0), (-1, 1.0), (3, f32::NAN)] {
+            let value = Value::Pickup { base: 1, count, cell: 2, pos: [x; 3], rot: [0.0; 3] };
+            let item = pack_changes(&[Change { reference: 0xFF00_0001, value }], 1100).remove(0);
+            assert!(unpack_changes(&item).is_none());
+        }
+    }
+
     fn every_kind() -> Vec<Change> {
         vec![
             Change { reference: 0x00AB_C001, value: Value::Enabled { enabled: true, deleted: false } },
@@ -1520,6 +1549,7 @@ mod tests {
             Change { reference: 0x8, value: Value::Life { dead: true } },
             Change { reference: 0x0013_3881, value: Value::Destroyed(true) },
             Change { reference: 0x9, value: Value::Look { base: 0x1F, level: 12, all_levels: true, rolls: 2, worn: vec![0x10, 0x11, 0x12] } },
+            Change { reference: 0xFF00_0004, value: Value::Pickup { base: 0x30, count: 3, cell: 0x33, pos: [1.0; 3], rot: [0.5; 3] } },
             Change { reference: 0xFF00_0001, value: Value::Exists { base: 0x22, cell: 0x33, pos: [1.0; 3], rot: [0.5; 3] } },
             Change { reference: 0xA, value: Value::Anim { furniture: 0x44, weapon: 0x55, hostile: true, space: 0x0010_4C00 } },
             Change { reference: 0xFF00_0002, value: Value::Item { base: 0x15169, count: 3, cell: 0x33, pos: [1.0, 2.0, 3.0], rot: [0.0, 0.0, 1.5], data: ItemData::default() } },

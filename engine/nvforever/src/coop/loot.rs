@@ -165,7 +165,7 @@ fn take_world_picks(r: &mut replication::Repl, sim: &mut nvf_play::sim::SimState
     for &k in picks {
         let rf = FormId(k);
         let Some((base, extra, count, player_drop)) = sim.world.peek(rf).map(|s| (s.base, s.extra, s.count, s.player_drop)) else { continue };
-        if player_drop || sim.forms.item(base).is_none() || r.shared.contains_key(&k) || r.held.contains_key(&k) {
+        if r.pickup_conflicts.contains(&k) || player_drop || sim.forms.item(base).is_none() || r.shared.contains_key(&k) || r.held.contains_key(&k) {
             continue;
         }
         r.loose += 1;
