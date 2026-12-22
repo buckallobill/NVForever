@@ -18,7 +18,7 @@ Write UTF-8 Luau/Lua (`.luau` / `.lua`) scripts.
 Set `runtime = "luau"` or `runtime = "script-host"` (both select the bundled
 Luau host). List additional scripts in the order they
 should load. Use forward slashes for paths within the package. A package can list 32 scripts
-with up to 128 KiB per file and 512 KiB total. IDE type declarations ship alongside the
+with up to 128 KiB per file and 1 MiB total. IDE type declarations ship alongside the
 bundled host (`crates/fnv-codemod/assets/nvforever.d.luau`), and
 `fnvtool codemod init <id> --runtime luau` (or `--api <VERSION>` for `0.1`,
 `0.2`, `0.3`, or `0.3.1`, defaulting to the latest supported version `0.3.1`

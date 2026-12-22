@@ -12,7 +12,7 @@ pub const API_VERSION: &str = "0.1";
 pub const API_VERSIONS: &[&str] = &["0.1", "0.2", "0.3", "0.3.1", "0.4"];
 pub const MAX_SCRIPT_FILES: usize = 32;
 pub const MAX_SCRIPT_BYTES: usize = 128 * 1024;
-pub const MAX_TOTAL_SCRIPT_BYTES: usize = 512 * 1024;
+pub const MAX_TOTAL_SCRIPT_BYTES: usize = 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "kebab-case")]
