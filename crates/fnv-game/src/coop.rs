@@ -1105,6 +1105,12 @@ impl Game<'_> {
         self.coop_actors.contains_key(&r)
     }
 
+    pub(crate) fn living_players(&self) -> impl Iterator<Item = FormId> + '_ {
+        std::iter::once(FormId::PLAYER_REF)
+            .chain(self.coop_actors.keys().copied().filter(move |&r| self.present(r)))
+            .filter(move |&r| !self.is_dead(r))
+    }
+
     pub fn is_coop_player(&self, r: FormId) -> bool {
         is_player_actor(r.0, self.is_coop_actor(r))
     }
