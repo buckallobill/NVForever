@@ -10,6 +10,7 @@ pub(super) const GUEST_PLACE: u32 = 5942;
 pub(super) const RESTART: u32 = 5908;
 pub(super) const PARTY_GUEST_MENU: u32 = 8122;
 pub(super) const ITEM_USE: u32 = 7758;
+pub(super) const SCENE_CLONES: u32 = 9437;
 pub(super) const CHAT: u32 = 8124;
 const LIMIT: usize = 128;
 const LOCAL: &[Feature] = include!(concat!(env!("OUT_DIR"), "/features.rs"));
@@ -42,6 +43,7 @@ pub fn feature_name(id: u32) -> Option<&'static str> {
         8119 => Some("Friendly Fire Effects"),
         8120 => Some("Quest Log Sync"),
         PARTY_GUEST_MENU => Some("Party Guest Menu"),
+        SCENE_CLONES => Some("Temporary Scene Clones"),
         CHAT => Some("Co-op Chat"),
         8167 => Some("Party Host Busy"),
         _ => None,
@@ -175,6 +177,19 @@ impl Offer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scene_clones_require_matching_optional_offers() {
+        let current = Offer::default();
+        let mut older = current.clone();
+        older.features.iter_mut().find(|f| f.id == SCENE_CLONES).unwrap().revision = 1;
+        assert!(!older.select(&current).unwrap().has(SCENE_CLONES));
+        assert!(!current.select(&older).unwrap().has(SCENE_CLONES));
+        older.without(SCENE_CLONES);
+        assert!(current.select(&current).unwrap().has(SCENE_CLONES));
+        assert!(!older.select(&current).unwrap().has(SCENE_CLONES));
+        assert!(!current.select(&older).unwrap().has(SCENE_CLONES));
+    }
 
     #[test]
     fn every_local_feature_has_a_name() {

@@ -30,6 +30,7 @@
 //! the container is not told of a guest's take.
 
 use super::*;
+use fnv_game::nvse_data::is_clone_alias;
 use nvf_coop::loot::{self as wire, Fix, Holder, Loot, Out};
 use nvf_play::menu::model::Mode;
 use nvf_play::menu::ActiveMenu;
@@ -84,7 +85,7 @@ impl Holder for Inventories<'_> {
             return None;
         }
         let s = self.0.peek(rf).filter(|s| !s.deleted())?;
-        s.inventory.as_ref().map(|inv| inv.free_iter().filter(|&(_, n)| n > 0).map(|(b, n)| (b.0, n)).collect())
+        s.inventory.as_ref().map(|inv| inv.free_iter().filter(|&(b, n)| n > 0 && !is_clone_alias(b)).map(|(b, n)| (b.0, n)).collect())
     }
 
     fn take(&mut self, reference: u32, base: u32, n: i32) -> i32 {
@@ -165,7 +166,7 @@ fn take_world_picks(r: &mut replication::Repl, sim: &mut nvf_play::sim::SimState
     for &k in picks {
         let rf = FormId(k);
         let Some((base, extra, count, player_drop)) = sim.world.peek(rf).map(|s| (s.base, s.extra, s.count, s.player_drop)) else { continue };
-        if player_drop || sim.forms.item(base).is_none() || r.shared.contains_key(&k) || r.held.contains_key(&k) {
+        if player_drop || is_clone_alias(base) || sim.forms.item(base).is_none() || r.shared.contains_key(&k) || r.held.contains_key(&k) {
             continue;
         }
         r.loose += 1;
@@ -204,7 +205,7 @@ fn host_decide(st: &mut State, checks: &mut checks::HostChecks, guests: &[(u8, P
         return Vec::new();
     }
     let forms = sim.forms;
-    let is_item = |b: u32| forms.item(FormId(b)).is_some();
+    let is_item = |b: u32| !is_clone_alias(FormId(b)) && forms.item(FormId(b)).is_some();
     let mut out: Vec<Out> = Vec::new();
     // The containers a guest's request changed: the host's own open menu lists them again.
     let mut changed: Vec<u32> = Vec::new();
@@ -294,6 +295,7 @@ fn apply_fixes(st: &mut State, sim: &mut nvf_play::sim::SimState, mut active: Op
     let mut touched: Vec<u32> = Vec::new();
     for f in fixes {
         match *f {
+            Fix::Container { base, .. } | Fix::Player { base, .. } if is_clone_alias(FormId(base)) => continue,
             Fix::Container { reference, base, to } => {
                 let (rf, b) = (FormId(reference), FormId(base));
                 let have = sim.world.item_count(rf, b).unwrap_or(0);
@@ -484,6 +486,22 @@ mod tests {
             sim.world.add_item(FormId(r), FormId(STIMPAK), 2).unwrap();
         }
         sim
+    }
+
+    #[test]
+    fn shared_loot_leaves_temporary_items_in_their_own_game() {
+        let mut sim = host_world();
+        let alias = 0x00FE_0018;
+        sim.forms.upsert_runtime_base(base(FormId::PLAYER_BASE.0, b"NPC_", BaseData::Actor(ActorBase { entries: Vec::new(), attributes: None })));
+        sim.forms.upsert_runtime_base(base(alias, b"MISC", item()));
+        sim.world.add_item(FormId(CAN), FormId(alias), 1).unwrap();
+        assert!(!local_items(&mut sim.world, CAN).contains_key(&alias));
+        apply_fixes(&mut State::default(), &mut sim, None, &[
+            Fix::Container { reference: CAN, base: alias, to: 3 },
+            Fix::Player { base: alias, delta: 2 },
+        ]);
+        assert_eq!(sim.world.item_count(FormId(CAN), FormId(alias)).unwrap(), 1);
+        assert_eq!(sim.world.item_count(FormId::PLAYER_REF, FormId(alias)).unwrap(), 0);
     }
 
     fn held(sim: &mut nvf_play::sim::SimState, r: u32) -> BTreeMap<u32, i32> {
