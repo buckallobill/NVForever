@@ -124,7 +124,8 @@ pub fn throw(loser: [f32; 3], winner: [f32; 3]) -> [f32; 3] {
     let (dx, dy) = (loser[0] - winner[0], loser[1] - winner[1]);
     let d = dx.hypot(dy);
     let (x, y) = if d > 1e-3 { (dx / d, dy / d) } else { (0.0, 1.0) };
-    [x * THROW.0, y * THROW.0, THROW.1]
+    // Whole units, as `Msg::Thrown` tells the others: every game throws the body the same.
+    [x * THROW.0, y * THROW.0, THROW.1].map(f32::round)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -390,6 +391,12 @@ mod tests {
         let t = throw([100.0, 0.0, 0.0], [0.0, 0.0, 0.0]);
         assert!(t[0] > 0.0 && t[1].abs() < 1e-3 && t[2] > 0.0);
         assert!(throw([0.0; 3], [0.0; 3])[2] > 0.0, "the same spot still throws");
+    }
+
+    /// The loser's own body gets exactly what the others are told, in whole units.
+    #[test]
+    fn the_throw_is_what_the_others_are_told() {
+        assert_eq!(throw([-300.0, 300.0, 0.0], [0.0; 3]), [-226.0, 226.0, 180.0]);
     }
 
     /// Pass every Send of `from` to `to`.

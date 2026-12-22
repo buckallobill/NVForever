@@ -25,8 +25,8 @@
 //! The messages ride the players' actions ([`wire`], `crate::coop_tables`); nvforever
 //! `coop.rs` fills [`SocialMates`] with where the others are each frame. The loser's own
 //! game knocks it down and throws it (`Social::fall`); the other players see it lying
-//! through its ordinary state (`nvforever::coop`), not thrown the same: the
-//! throw's velocity is told ([`wire::Msg::Thrown`]) and logged, and nothing more.
+//! through its ordinary state (`nvforever::coop`), its body thrown there with the velocity
+//! [`wire::Msg::Thrown`] tells.
 //!
 //! An invitation is answered with Y or N (Enter and Esc too; on a controller Y and X),
 //! as the pause menu's questions are.
@@ -168,6 +168,10 @@ pub struct Social {
     /// the knockdown's camera follows the body (`nvforever::player_knockdown`) and takes
     /// this.
     pub thrown: Option<[f32; 3]>,
+    /// The others' throws heard ([`wire::Msg::Thrown`]), by player: when (real seconds) and
+    /// the velocity. Each waits [`duel::OVER_SECONDS`] for that player's body to lie here,
+    /// which `nvforever::coop` takes it for; it knocks nobody down itself.
+    pub throws: std::collections::BTreeMap<u8, (f32, [f32; 3])>,
     /// Attacks begun by this player as last seen (`combat::WeaponAnim::attacks`).
     attacks: Option<u32>,
     /// Caps to give back (buys the other could not honour), and sales to carry out.
@@ -852,6 +856,8 @@ fn talk(real: Res<Time<Real>>, mut tables: ResMut<Tables>, mut social: ResMut<So
     let mut out: Vec<(u8, Msg)> = Vec::new();
     let Some(me) = tables.me.filter(|_| tables.on) else {
         // Out of co-op: everything ends.
+        s.throws.clear();
+        s.thrown = None;
         if s.duel.is_some() || s.trade.is_some() || s.caravan.is_some() || s.wheel.is_some() || s.invites.out.is_some() || !s.invites.asked.is_empty() {
             info!("co-op social: the session ended: everything with the others is off");
             if s.caravan.as_ref().is_some_and(|c| !c.gone) {
@@ -899,8 +905,7 @@ fn talk(real: Res<Time<Real>>, mut tables: ResMut<Tables>, mut social: ResMut<So
                 s.invites.withdrawn(from, nonce);
             }
             Msg::Thrown { velocity, .. } => {
-                let velocity = velocity.map(|v| v as f32);
-                info!("co-op social: player {} was thrown at ({:.0}, {:.0}, {:.0}) units/s in its own game", from + 1, velocity[0], velocity[1], velocity[2]);
+                s.throws.insert(from, (now, velocity.map(|v| v as f32)));
             }
             m @ (Msg::Quit { .. } | Msg::DuelReady { .. } | Msg::DuelFreeze { .. } | Msg::DuelHit { .. } | Msg::DuelOver { .. }) if s.duel.as_ref().is_some_and(|d| d.nonce == nonce && d.with == from) => {
                 let d = s.duel.as_mut().unwrap();
@@ -936,6 +941,8 @@ fn talk(real: Res<Time<Real>>, mut tables: ResMut<Tables>, mut social: ResMut<So
     }
     // A player gone (left, lost): its sessions end.
     let gone = |id: u8| mate(&mates, id).is_none_or(|m| m.lost);
+    // A throw whose fall was never seen is not a later fall's.
+    s.throws.retain(|&id, (at, _)| !gone(id) && now - *at < duel::OVER_SECONDS);
     // A duel ends when either player goes. A link lost looks the same from both ends, so
     // the session decides: the host stays, and a guest that has lost the host for
     // DROPPED_SECONDS (or has no session left) is the one who disconnected.
@@ -1138,7 +1145,7 @@ fn duel_step(
             if down {
                 let nonce = s.duel.as_ref().map_or(0, |d| d.nonce);
                 for m in mates.mates.iter().filter(|m| Some(m.id) != mates.me) {
-                    out.push((m.id, Msg::Thrown { nonce, velocity: shove.map(|v| v.round() as i32) }));
+                    out.push((m.id, Msg::Thrown { nonce, velocity: shove.map(|v| v as i32) }));
                 }
             }
         }
@@ -1695,6 +1702,24 @@ mod caravan_link_tests {
 
     fn hear(app: &mut App, from: u8, me: u8, m: Msg) {
         app.world_mut().resource_mut::<Tables>().actions_in.push((from, u32::from(me), game::SOCIAL, m.encode()));
+    }
+
+    /// A throw told to this player is kept for the thrower's body, whichever of the host
+    /// and a guest this is; one told to another player is not, and an old one goes.
+    #[test]
+    fn a_throw_heard_waits_for_the_body_and_then_lapses() {
+        for (me, from) in [(0, 1), (1, 0)] {
+            let mut app = app(me);
+            hear(&mut app, from, me, Msg::Thrown { nonce: 7, velocity: [-226, 226, 180] });
+            hear(&mut app, from, from, Msg::Thrown { nonce: 7, velocity: [0; 3] });
+            frame(&mut app);
+            let kept = |app: &App| app.world().resource::<Social>().throws.iter().map(|(id, t)| (*id, t.1)).collect::<Vec<_>>();
+            assert_eq!(kept(&app), vec![(from, [-226.0, 226.0, 180.0])]);
+            for _ in 0..10 {
+                frame(&mut app);
+            }
+            assert!(kept(&app).is_empty());
+        }
     }
 
     #[test]
