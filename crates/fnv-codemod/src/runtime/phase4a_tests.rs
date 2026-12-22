@@ -810,3 +810,22 @@ fn luau_walk_needs_its_permission_and_api_0_4() {
     let (_host, rec) = load_luau(tmp.path(), "0.3", r#""game.read""#, "    assert(movement == nil)");
     assert!(rec.commands().is_empty());
 }
+
+/// The manifest check the game runs: a Luau codemod.toml may ask for `anim.movement`, and
+/// for none of the other motion-tier permissions.
+#[test]
+fn a_luau_manifest_may_ask_for_anim_movement_only_of_the_motion_tier() {
+    let manifest = |permission: &str| {
+        crate::Manifest::parse(&format!(
+            "id = \"walker\"\nname = \"Walker\"\nversion = \"1.0.0\"\napi = \"0.4\"\n\
+             runtime = \"luau\"\nscripts = [\"main.luau\"]\nauthors = [\"Test\"]\n\
+             license = \"MIT\"\ndescription = \"Walk binding\"\nfunction-prefix = \"Walker_\"\n\
+             permissions = [\"{permission}\"]\nscript-permissions = [\"{permission}\"]\n"
+        ))
+    };
+    manifest("anim.movement").unwrap();
+    for permission in ["anim.pose", "physics.rig", "debug.draw", "anim.assets"] {
+        let error = manifest(permission).unwrap_err().to_string();
+        assert!(error.contains("requires runtime = \"wasm\""), "{permission}: {error}");
+    }
+}
