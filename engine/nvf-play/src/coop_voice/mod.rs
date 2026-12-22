@@ -508,9 +508,9 @@ fn hear(
     remotes.by_player.retain(|&id, r| {
         let there = mates.mates.iter().any(|m| m.id == id);
         let waiting = !r.was_present && now - r.received_at < STOP_AFTER;
-        let keep = mates.me.is_some() && (there || waiting);
+        let keep = listening && !chat.muted.contains(&id) && (there || waiting);
         if !keep {
-            r.retire_sound(&mut commands, id, "left");
+            r.retire_sound(&mut commands, id, "voice stopped");
         }
         keep
     });
@@ -747,6 +747,18 @@ mod tests {
         app.update();
         let remote = &app.world().resource::<Remotes>().by_player[&1];
         assert_eq!(remote.frames - u64::from(remote.jitter.stats.concealed), 3);
+    }
+
+    #[test]
+    fn muting_discards_a_short_run_before_release() {
+        let mut app = hear_only();
+        add_listener(&mut app);
+        packet(&mut app, 1, vec![1]);
+        app.update();
+        assert!(app.world().resource::<Remotes>().by_player[&1].jitter.active());
+        app.world_mut().resource_mut::<VoiceChat>().muted.insert(1);
+        app.update();
+        assert!(app.world().resource::<Remotes>().by_player.is_empty());
     }
 
     #[test]
