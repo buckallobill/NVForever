@@ -1664,6 +1664,9 @@ pub fn run_android() {
     }
 }
 
+#[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct VehicleLightSyncSet;
+
 fn register_codemod_asset_consumers(app: &mut App) {
     app.add_systems(PostUpdate, (
         codemod_vehicles::body_props::drive.before(bevy::transform::TransformSystems::Propagate)
@@ -1705,6 +1708,7 @@ fn register_codemod_asset_consumers(app: &mut App) {
         Update,
         (
             vehicle_lights::sync_vehicle_lights
+                .in_set(VehicleLightSyncSet)
                 .after(codemod_vehicles::drive_vehicles)
                 .after(nvf_play::PlaySet::Sync),
             vehicle_paint::sync_vehicle_paint
@@ -3971,6 +3975,10 @@ fn install_code_mods(
             .unwrap_or_default();
         launch.set_phase2d_bridge(bridge2d.clone());
         app.insert_resource(bridge2d);
+        // Only mod vehicles need to capture a switch change on the save frame.
+        app.configure_sets(Update, VehicleLightSyncSet
+            .after(codemod_vfx::drive_vfx)
+            .before(nvf_play::save::SaveSnapshotSystems));
         let bridge3a = app
             .world()
             .get_resource::<nvf_play::codemod_p3a::Phase3aBridge>()

@@ -46,6 +46,7 @@ impl Phase2dHost for RecordingPhase2dHost {
 
     fn get_ride_state(&self) -> Option<crate::phase2d::RideStateSnapshot> {
         self.mounted.then(|| crate::phase2d::RideStateSnapshot {
+            motion: Default::default(),
             power_key: "object:sample/one".into(),
             speed_kmh: 36.0,
             throttle: 0.75,
@@ -139,6 +140,7 @@ fn normalize_commands(actions: &[Phase2dAction]) -> Vec<String> {
                 }
                 Phase2dCommand::SetOwner { kind, id, .. } => format!("owner:{kind}:{id}"),
                 Phase2dCommand::ForceMeshExit { actor, generation, .. } => format!("mesh-exit:{actor}:{generation}"),
+                Phase2dCommand::AddRideView(_) => "ride-view".into(),
                 Phase2dCommand::SetCrashTolerance { token, .. } => format!("crash:{}", token.get()),
                 Phase2dCommand::SetRidePowerLimit { asset, limit } => format!("ride-power:{asset}:{limit}"),
                 Phase2dCommand::SetPowerLimit { limit, .. } => format!("power:{limit}"),

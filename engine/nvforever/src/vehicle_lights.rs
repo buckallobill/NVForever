@@ -9,10 +9,12 @@
 
 use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
+use nvf_play::codemod_p2a::fnv_codemod::owned_handles::HandleToken;
 use nvf_coop::net::{vehicle_light_mask, VehicleLightSync, MAX_VEHICLE_LIGHTS};
 use nvf_play::codemod_p2d::Phase2dBridge;
 use nvf_play::codemod_ride::{RideMesh, RideToggle};
 use nvf_play::flashlight::VehicleLightToggle;
+use nvf_play::vehicle_custom::VehicleHandleToken;
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::codemod_gltf::GltfMaterialName;
@@ -67,6 +69,22 @@ impl HeadlightMode {
             HeadlightMode::Off => "off",
             HeadlightMode::Low => "low",
             HeadlightMode::High => "high",
+        }
+    }
+
+    fn from_saved(mode: u8) -> Self {
+        match mode {
+            1 => Self::Low,
+            2 => Self::High,
+            _ => Self::Off,
+        }
+    }
+
+    fn saved(self) -> u8 {
+        match self {
+            Self::Off => 0,
+            Self::Low => 1,
+            Self::High => 2,
         }
     }
 
@@ -279,22 +297,29 @@ pub struct VehicleLightsState {
     local_headlights: BTreeMap<u32, HeadlightMode>,
     local_masks: BTreeMap<u32, u8>,
     active_driver_vehicle: Option<u32>,
-    guest_pending_handoff: BTreeMap<u32, u8>,
+    guest_lit_vehicles: BTreeSet<u32>,
     coop_connected: bool,
     coop_is_host: bool,
     host_authoritative: BTreeMap<u32, u8>,
     last_logged: BTreeMap<u32, u8>,
+    light_roots: BTreeMap<u32, (Entity, Option<HandleToken>)>,
     spawned_lights: BTreeMap<(u32, VehicleLightSlot), (Entity, LightSpec)>,
     applied_lens_masks: BTreeMap<Entity, u8>,
 }
 
 impl VehicleLightsState {
     /// Update whether this client is offline, co-op host, or co-op guest.
-    pub fn set_coop_role(&mut self, connected: bool, is_host: bool) {
-        if !connected && self.coop_connected {
+    pub fn set_coop_role<const MODDED: bool>(&mut self, connected: bool, is_host: bool) {
+        if MODDED && self.coop_connected && !self.coop_is_host && (!connected || is_host) {
+            self.local_headlights.clear();
+            self.local_masks.clear();
+            self.active_driver_vehicle = None;
+        }
+        if self.coop_connected && (!connected || (MODDED && is_host != self.coop_is_host)) {
             self.host_authoritative.clear();
-            self.guest_pending_handoff.clear();
-        } else if connected && is_host && (!self.coop_connected || !self.coop_is_host) {
+            self.guest_lit_vehicles.clear();
+        }
+        if connected && is_host && (!self.coop_connected || !self.coop_is_host) {
             // Seed host-authoritative lights from any vehicles already lit before hosting.
             for (&vid, &mask) in &self.local_masks {
                 if mask != 0 {
@@ -338,52 +363,63 @@ impl VehicleLightsState {
                     out.push(VehicleLightSync { vehicle_id, mask });
                 }
             }
-        } else {
-            let mut seen = BTreeSet::new();
-            if let Some(vid) = self.active_driver_vehicle {
-                let mask = self.local_masks.get(&vid).copied().unwrap_or(0);
-                out.push(VehicleLightSync {
-                    vehicle_id: vid,
-                    mask,
-                });
-                seen.insert(vid);
-            }
-            for (&vid, &mask) in &self.guest_pending_handoff {
-                if out.len() >= MAX_VEHICLE_LIGHTS {
-                    break;
-                }
-                if seen.insert(vid) {
-                    out.push(VehicleLightSync {
-                        vehicle_id: vid,
-                        mask,
-                    });
-                }
-            }
+        } else if let Some(vid) = self.active_driver_vehicle {
+            let mask = self.local_masks.get(&vid).copied().unwrap_or(0);
+            out.push(VehicleLightSync {
+                vehicle_id: vid,
+                mask,
+            });
         }
         out
     }
 
-    /// Host-side merge of guest drivers' reported vehicle light states into the
-    /// host-authoritative table. The host's own currently driven vehicle takes
-    /// precedence over any conflicting guest report.
-    pub fn host_merge_peer_lights(&mut self, peer_entries: &[&[VehicleLightSync]]) {
-        let local_driven = self.active_driver_vehicle;
-        for slice in peer_entries {
-            for entry in *slice {
-                if entry.vehicle_id == 0 || Some(entry.vehicle_id) == local_driven {
+    // Preserve the original relay when the local game has no code mod bridge.
+    pub(crate) fn merge_unseated_lights(&mut self, reports: &[&[VehicleLightSync]]) {
+        for &slice in reports {
+            for entry in slice {
+                let id = entry.vehicle_id;
+                if id == 0 || Some(id) == self.active_driver_vehicle {
                     continue;
                 }
-                let clean_mask = entry.mask & vehicle_light_mask::KNOWN;
-                if clean_mask == 0 {
-                    self.host_authoritative.remove(&entry.vehicle_id);
+                let mask = entry.mask & vehicle_light_mask::KNOWN;
+                if mask == 0 {
+                    self.host_authoritative.remove(&id);
                 } else {
-                    self.host_authoritative.insert(entry.vehicle_id, clean_mask);
+                    self.host_authoritative.insert(id, mask);
                 }
-                // Keep local headlight memory aligned in case the host later drives this vehicle.
-                self.local_headlights
-                    .insert(entry.vehicle_id, HeadlightMode::from_mask(clean_mask));
+                self.local_headlights.insert(id, HeadlightMode::from_mask(mask));
             }
         }
+    }
+
+    /// Replace lamp reports for vehicles with a host-confirmed remote driver.
+    pub fn host_merge_peer_lights(&mut self, peer_entries: &[VehicleLightSync]) {
+        let local_driven = self.active_driver_vehicle;
+        let mut active = BTreeSet::new();
+        for entry in peer_entries {
+            if entry.vehicle_id == 0 || Some(entry.vehicle_id) == local_driven {
+                continue;
+            }
+            active.insert(entry.vehicle_id);
+            let mask = entry.mask & vehicle_light_mask::KNOWN;
+            if mask == 0 {
+                self.host_authoritative.remove(&entry.vehicle_id);
+            } else {
+                self.host_authoritative.insert(entry.vehicle_id, mask);
+            }
+            // Remote driver reports are temporary. Keep the host switch intact.
+        }
+        for vid in self.guest_lit_vehicles.difference(&active).copied() {
+            if Some(vid) != local_driven {
+                let parked = self.local_headlights.get(&vid).copied().unwrap_or_default().mask_bits();
+                if parked == 0 {
+                    self.host_authoritative.remove(&vid);
+                } else {
+                    self.host_authoritative.insert(vid, parked);
+                }
+            }
+        }
+        self.guest_lit_vehicles = active;
     }
 
     /// Guest-side application of the host's (peer 0) authoritative vehicle light
@@ -400,11 +436,6 @@ impl VehicleLightsState {
                 self.host_authoritative.insert(entry.vehicle_id, clean_mask);
             }
         }
-        // Clear any completed exit handoffs once the host snapshot matches.
-        let host_auth = &self.host_authoritative;
-        self.guest_pending_handoff
-            .retain(|vid, want| host_auth.get(vid).copied().unwrap_or(0) != *want);
-
         // Keep non-driven vehicles' headlight mode aligned with host authority so
         // entering a vehicle with lights left on toggles cleanly from its live state.
         let driven = self.active_driver_vehicle;
@@ -415,7 +446,7 @@ impl VehicleLightsState {
             .copied()
             .collect();
         for vid in known_ids {
-            if Some(vid) == driven || self.guest_pending_handoff.contains_key(&vid) {
+            if Some(vid) == driven {
                 continue;
             }
             let mask = self.host_authoritative.get(&vid).copied().unwrap_or(0);
@@ -454,7 +485,7 @@ impl VehicleLightsState {
                 } else {
                     self.host_authoritative.insert(vehicle_id, mask);
                 }
-            } else if !has_driver {
+            } else if !has_driver && !self.guest_lit_vehicles.contains(&vehicle_id) {
                 // If this vehicle was driven by the host and just vacated, keep any
                 // left-on headlights/tail lights while clearing brake/reverse.
                 if let Some(prev) = self.host_authoritative.get(&vehicle_id).copied() {
@@ -595,7 +626,12 @@ pub struct VehicleLightInputs<'w, 's> {
     vehicles2d: Option<Res<'w, CodemodVehiclesRenderState>>,
     ride: Option<Res<'w, RideToggle>>,
     toggle: Option<ResMut<'w, VehicleLightToggle>>,
-    ride_meshes: Query<'w, 's, (Entity, &'static RideMesh, Option<&'static VehicleAssetName>)>,
+    ride_meshes: Query<'w, 's, (
+        Entity,
+        &'static RideMesh,
+        Option<&'static VehicleAssetName>,
+        Option<&'static VehicleHandleToken>,
+    )>,
 }
 
 /// A vehicle model primitive's material name and material handles, for lighting its lenses.
@@ -623,6 +659,7 @@ pub struct VehicleLightRenderQueries<'w, 's> {
 
 struct ActiveVehicleDesc {
     vehicle_id: u32,
+    token: Option<HandleToken>,
     label: String,
     root: Entity,
     is_bike: bool,
@@ -695,6 +732,7 @@ pub fn sync_vehicle_lights(
             let vehicle_id = vehicle_id_for(&label, ord);
             active.push(ActiveVehicleDesc {
                 vehicle_id,
+                token: Some(item.token),
                 label,
                 root: rv.root,
                 is_bike: false,
@@ -720,10 +758,9 @@ pub fn sync_vehicle_lights(
     let mounted_bike = inputs.ride.as_deref().and_then(RideToggle::mounted_root);
     let bike_braking = inputs.ride.as_deref().is_some_and(RideToggle::is_braking);
     let bike_reversing = inputs.ride.as_deref().is_some_and(RideToggle::is_reversing);
-    let mut bikes: Vec<(Entity, &RideMesh, Option<&VehicleAssetName>)> =
-        inputs.ride_meshes.iter().collect();
-    bikes.sort_by_key(|(e, _, _)| *e);
-    for (root, ride_mesh, asset_name) in bikes {
+    let mut bikes: Vec<_> = inputs.ride_meshes.iter().collect();
+    bikes.sort_by_key(|(e, _, _, _)| *e);
+    for (root, ride_mesh, asset_name, token) in bikes {
         let Ok(root_gt) = queries.globals.get(root) else {
             continue;
         };
@@ -744,6 +781,7 @@ pub fn sync_vehicle_lights(
         let is_mounted = mounted_bike == Some(root);
         active.push(ActiveVehicleDesc {
             vehicle_id,
+            token: token.and_then(|t| HandleToken::new(t.0)),
             label,
             root,
             is_bike: true,
@@ -764,26 +802,10 @@ pub fn sync_vehicle_lights(
         });
     }
 
-    // Track driver exit handoff on co-op guests so brake/reverse clear cleanly on the host.
-    let prev_driver_vehicle = state.active_driver_vehicle;
-    let now_driver_vehicle = active
+    state.active_driver_vehicle = active
         .iter()
         .find(|v| v.driver_is_player)
         .map(|v| v.vehicle_id);
-    if state.coop_connected && !state.coop_is_host {
-        if let Some(prev_vid) = prev_driver_vehicle {
-            if now_driver_vehicle != Some(prev_vid) {
-                let parked = state
-                    .local_headlights
-                    .get(&prev_vid)
-                    .copied()
-                    .unwrap_or_default()
-                    .mask_bits();
-                state.guest_pending_handoff.insert(prev_vid, parked);
-            }
-        }
-    }
-    state.active_driver_vehicle = now_driver_vehicle;
 
     // 3. Update local masks, compute effective masks, log changes, and build desired light set.
     let mut active_ids: BTreeSet<u32> = BTreeSet::new();
@@ -795,7 +817,27 @@ pub fn sync_vehicle_lights(
         active_ids.insert(v.vehicle_id);
         active_roots.insert(v.root);
 
-        state.update_local_vehicle(
+        let identity = (v.root, v.token);
+        let authority = !state.coop_connected || state.coop_is_host;
+        let bridge = inputs.bridge2d.as_deref();
+        if !authority {
+            state.light_roots.remove(&v.vehicle_id);
+        } else if state.light_roots.insert(v.vehicle_id, identity) != Some(identity) {
+            if let Some(saved) = bridge.zip(v.token)
+                .and_then(|(bridge, token)| bridge.object_headlight_mode(token))
+            {
+                let mode = HeadlightMode::from_saved(saved);
+                state.local_headlights.insert(v.vehicle_id, mode);
+                if state.coop_is_host && !state.guest_lit_vehicles.contains(&v.vehicle_id) {
+                    if mode == HeadlightMode::Off {
+                        state.host_authoritative.remove(&v.vehicle_id);
+                    } else {
+                        state.host_authoritative.insert(v.vehicle_id, mode.mask_bits());
+                    }
+                }
+            }
+        }
+        let local_mask = state.update_local_vehicle(
             v.vehicle_id,
             v.driver_is_player,
             v.has_driver,
@@ -807,6 +849,11 @@ pub fn sync_vehicle_lights(
                 0
             },
         );
+        if authority && v.driver_is_player && pending_toggles != 0 {
+            if let (Some(bridge), Some(token)) = (bridge, v.token) {
+                bridge.set_object_headlight_mode(token, HeadlightMode::from_mask(local_mask).saved());
+            }
+        }
         let mask = state.effective_mask(v.vehicle_id);
 
         // Log on change: "mod vehicle lights: <vehicle> head=<off|low|high> brake=<0|1>".
@@ -933,6 +980,7 @@ pub fn sync_vehicle_lights(
 
     // Clean up lens/log state for despawned vehicles.
     state.applied_lens_masks.retain(|root, _| active_roots.contains(root));
+    state.light_roots.retain(|vid, _| active_ids.contains(vid));
     state.last_logged.retain(|vid, _| active_ids.contains(vid));
     if state.coop_is_host {
         state.host_authoritative.retain(|vid, _| active_ids.contains(vid));
@@ -1120,7 +1168,7 @@ mod tests {
 
         // Guest 1 drives truck and turns on low beams + brakes.
         let mut guest1 = VehicleLightsState::default();
-        guest1.set_coop_role(true, false);
+        guest1.set_coop_role::<true>(true, false);
         guest1.active_driver_vehicle = Some(truck);
         guest1.update_local_vehicle(truck, true, true, true, false, 1);
         let guest1_wire = guest1.wire_entries(false);
@@ -1136,10 +1184,10 @@ mod tests {
 
         // Host drives moto on high beams, merges guest1's state, and publishes authoritative list.
         let mut host = VehicleLightsState::default();
-        host.set_coop_role(true, true);
+        host.set_coop_role::<true>(true, true);
         host.active_driver_vehicle = Some(moto);
         host.update_local_vehicle(moto, true, true, false, false, 2);
-        host.host_merge_peer_lights(&[guest1_wire.as_slice()]);
+        host.host_merge_peer_lights(&guest1_wire);
         let host_wire = host.wire_entries(true);
         assert_eq!(host_wire.len(), 2);
 
@@ -1153,7 +1201,7 @@ mod tests {
         assert_eq!(ps.vehicle_lights(), host_wire.as_slice());
 
         let mut late_joiner = VehicleLightsState::default();
-        late_joiner.set_coop_role(true, false);
+        late_joiner.set_coop_role::<true>(true, false);
         late_joiner.guest_apply_host_snapshot(ps.vehicle_lights());
         assert_eq!(
             late_joiner.effective_mask(truck),
@@ -1163,6 +1211,31 @@ mod tests {
             late_joiner.effective_mask(moto),
             vehicle_light_mask::HEAD_HIGH | vehicle_light_mask::TAIL
         );
+
+        host.host_merge_peer_lights(&[]);
+        late_joiner.guest_apply_host_snapshot(&host.wire_entries(true));
+        assert_eq!(late_joiner.effective_mask(truck), 0);
+        assert_ne!(late_joiner.effective_mask(moto), 0);
+    }
+
+    #[test]
+    fn guest_darkness_is_temporary_and_stock_relay_keeps_its_last_report() {
+        let mut host = VehicleLightsState::default();
+        host.toggle_headlights(7);
+        host.update_local_vehicle(7, false, false, false, false, 0);
+        host.set_coop_role::<true>(true, true);
+        let parked = host.effective_mask(7);
+        assert_ne!(parked, 0);
+        host.host_merge_peer_lights(&[VehicleLightSync { vehicle_id: 7, mask: 0 }]);
+        assert_eq!(host.effective_mask(7), 0);
+        host.host_merge_peer_lights(&[]);
+        assert_eq!(host.effective_mask(7), parked);
+
+        let mut stock = VehicleLightsState::default();
+        stock.set_coop_role::<false>(true, true);
+        stock.merge_unseated_lights(&[&[VehicleLightSync { vehicle_id: 7, mask: parked }]]);
+        stock.merge_unseated_lights(&[]);
+        assert_eq!(stock.effective_mask(7), parked);
     }
 
     #[test]
@@ -1239,7 +1312,7 @@ mod tests {
         let vid = vehicle_id_for("moto", 0);
         app.world_mut()
             .resource_mut::<VehicleLightsState>()
-            .set_coop_role(true, false);
+            .set_coop_role::<true>(true, false);
         app.world_mut()
             .resource_mut::<VehicleLightsState>()
             .guest_apply_host_snapshot(&[VehicleLightSync {

@@ -974,6 +974,9 @@ pub struct SavedObject {
     pub actor_values: std::collections::BTreeMap<String, f32>,
     pub persist_id: String,
     pub data: Option<String>,
+    /// Persistent headlight switch: 0 off, 1 low, 2 high.
+    #[serde(default, skip_serializing_if = "is_zero_u8")]
+    pub headlight_mode: u8,
     pub held: bool,
     pub space: Option<SavedObjectSpace>,
 }

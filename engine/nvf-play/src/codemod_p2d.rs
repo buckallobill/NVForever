@@ -331,14 +331,18 @@ struct PendingDismount {
     exit_offset: [f32; 3],
 }
 
+type NativeRideView = (bool, [f32; 3], [f32; 4]);
+
 #[derive(Default)]
 struct Phase2dState {
+    native_view: Option<(u32, NativeRideView)>,
     mesh: mesh_mounts::Seats,
     doors: doors::State,
     crash_limits: BTreeMap<HandleToken, (OwnerScope, fnv_codemod::phase2d::CrashTolerance)>,
     ride_power: BTreeMap<String, f32>,
     remote_ride_power: BTreeMap<String, f32>,
     ride: Option<fnv_codemod::phase2d::RideStateSnapshot>,
+    ride_views: BTreeMap<OwnerScope, fnv_codemod::phase2d::RideViewDelta>,
     defs: BTreeMap<(String, String), VehicleSpec>,
     vehicles: BTreeMap<HandleToken, LiveVehicle>,
     joints: BTreeMap<HandleToken, LiveVehicleJoint>,
@@ -557,6 +561,9 @@ impl Phase2dState {
                     self.mesh.pending.insert((actor, generation));
                 }
             }
+            Phase2dCommand::AddRideView(delta) => {
+                self.ride_views.insert(owner, delta);
+            }
             Phase2dCommand::SetCrashTolerance { token, tolerance } => {
                 info!("mod ride: crash tolerance token={} impact={:.0} angle={:.1} fall={:.0} flip={:.1}",
                     token.get(), tolerance.min_impact_speed, tolerance.head_on_angle,
@@ -605,7 +612,7 @@ impl Phase2dState {
                     self.finished_handles.push((owner, token));
                     return;
                 }
-                let object = SavedObject { kind: fnv_save::SavedObjectKind::Vehicle, actor_values: BTreeMap::new(), persist_id, data, held: false, space: None };
+                let object = SavedObject { kind: fnv_save::SavedObjectKind::Vehicle, actor_values: BTreeMap::new(), persist_id, data, headlight_mode: 0, held: false, space: None };
                 self.spawn_vehicle(owner, token, vehicle_key, (pos, rot), Some(object));
             }
             Phase2dCommand::HoldObject { token, held } => {
@@ -873,6 +880,7 @@ impl Phase2dState {
                 }
             }
             ScopeEvent::OwnerRetired { owner, reason, .. } => {
+                self.ride_views.remove(&owner);
                 self.crash_limits.retain(|_, (scope, _)| scope != &owner);
                 self.mesh.retire(&owner);
                 Arc::make_mut(&mut self.body_props).retain(|_, body| body.owner != owner);
@@ -1151,8 +1159,26 @@ impl Phase2dBridge {
         limits.get(asset).copied().unwrap_or(1.0)
     }
 
-    pub(crate) fn set_ride_state(&self, ride: Option<fnv_codemod::phase2d::RideStateSnapshot>) {
-        self.lock().ride = ride;
+    pub(crate) fn record_ride_view(
+        &self,
+        generation: u32,
+        view: NativeRideView,
+    ) -> BTreeMap<OwnerScope, fnv_codemod::phase2d::RideViewDelta> {
+        let mut st = self.lock();
+        st.native_view = Some((generation, view));
+        std::mem::take(&mut st.ride_views)
+    }
+
+    pub(crate) fn set_ride_state(&self, mut ride: Option<fnv_codemod::phase2d::RideStateSnapshot>) {
+        let mut st = self.lock();
+        // PostUpdate closes the frame even when a portrait or camera override skipped placement.
+        st.ride_views.clear();
+        if let (Some(snapshot), Some((generation, view))) = (&mut ride, st.native_view.take()) {
+            if generation == snapshot.motion.generation {
+                snapshot.motion.view = Some(view);
+            }
+        }
+        st.ride = ride;
     }
 
     #[cfg(test)]
@@ -1703,9 +1729,12 @@ impl Phase2dBridge {
                 );
                 continue;
             }
-            if !vehicles
-                .iter()
-                .any(|v| v.object.is_none() && v.mod_id == saved.mod_id && v.vehicle_key == saved.vehicle_key)
+            // A spawn removes exactly one matching record. Remaining records
+            // for a registered definition are separate instances, even after a partial claim.
+            if (!st.defs.is_empty() && st.defs.contains_key(&(saved.mod_id.clone(), saved.vehicle_key.clone())))
+                || !vehicles
+                    .iter()
+                    .any(|v| v.object.is_none() && v.mod_id == saved.mod_id && v.vehicle_key == saved.vehicle_key)
             {
                 let mut entry = saved.clone();
                 entry.trunk_items.truncate(fnv_save::MAX_CODEMOD_TRUNK_ITEMS);
@@ -1732,6 +1761,9 @@ impl Phase2dBridge {
         for tok in active {
             st.retire_vehicle(tok);
         }
+        st.ride_views.clear();
+        st.native_view = None;
+        st.ride = None;
         st.defs.clear();
         st.def_owners.clear();
         st.mesh = default();

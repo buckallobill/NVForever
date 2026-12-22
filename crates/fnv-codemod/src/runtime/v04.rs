@@ -1586,6 +1586,44 @@ impl world_destruct::Host for Data {
 }
 
 impl ride_crash::Host for Data {
+    fn get_ride_motion(&mut self) -> Result<Option<ride_crash::RideMotion>, types::Error> {
+        self.v04_claim_stage("ride-crash", "vehicles.control")?;
+        Ok(self.scope.state().phase2d().and_then(|host| host.get_ride_state()).map(|s| {
+            let m = s.motion;
+            ride_crash::RideMotion {
+                signed_speed: m.signed_speed,
+                vertical_speed: m.vertical_speed,
+                bank: m.bank,
+                pitch: m.pitch,
+                compression_front: m.compression[0],
+                compression_rear: m.compression[1],
+                seat: to_vec3(m.seat),
+                seat_rotation: to_quat(m.seat_rotation),
+                eye: to_vec3(m.eye),
+                first_person: m.view.map(|v| v.0),
+                view_position: m.view.map(|v| to_vec3(v.1)),
+                view_rotation: m.view.map(|v| to_quat(v.2)),
+            }
+        }))
+    }
+
+    fn add_ride_view(&mut self, offset: types::Vec3, angles: types::Vec3) -> Result<(), types::Error> {
+        use crate::phase2d::{Phase2dCommand, RideViewDelta};
+        self.v04_claim_stage("ride-crash", "vehicles.control")?;
+        self.check_permission("input.bind")?;
+        let offset = from_vec3(offset);
+        let angles = from_vec3(angles);
+        if !offset.iter().all(|n| n.abs() <= 12.0) || !angles.iter().all(|n| n.abs() <= 0.25) {
+            return Err(invalid_arg("ride view exceeds 12 units or 0.25 radians per axis"));
+        }
+        let mut state = self.scope.state();
+        let ride = state.phase2d().and_then(|host| host.get_ride_state())
+            .ok_or_else(|| gameplay::error(ErrorCode::NotLoaded, "no mounted ride"))?;
+        let delta = RideViewDelta { generation: ride.motion.generation, offset, angles };
+        state.record_phase2d_command(&self.scope.owner, Phase2dCommand::AddRideView(delta));
+        Ok(())
+    }
+
     fn set_crash_tolerance(
         &mut self,
         handle: super::v02::modifier_types::OwnedHandle,

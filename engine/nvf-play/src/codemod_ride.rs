@@ -572,6 +572,7 @@ enum Sweep {
 }
 
 struct Mount {
+    view_bridge: Option<crate::codemod_p2d::Phase2dBridge>,
     bank: Bank,
     slip: f32,
     throttle_cut: f32,
@@ -1069,6 +1070,56 @@ impl RideToggle {
         }
     }
 
+    fn finish_ride_view(
+        &self,
+        phys: &mut PhysState,
+        third: bool,
+        t: &mut Transform,
+    ) {
+        let Some(mount) = self.mounted.as_ref() else { return };
+        let Some(bridge) = &mount.view_bridge else { return };
+        let root = mount.root;
+        let basis = Quat::from_rotation_x(std::f32::consts::FRAC_PI_2);
+        let rotation = basis * t.rotation * basis.inverse();
+        let layers = bridge.record_ride_view(
+            self.driver_generation, (!third, space::to_game(t.translation), rotation.to_array()),
+        ).into_values();
+        if third {
+            return;
+        }
+        let mut offset = Vec3::ZERO;
+        let mut angles = Vec3::ZERO;
+        for layer in layers.filter(|layer| layer.generation == self.driver_generation) {
+            offset += Vec3::from_array(layer.offset);
+            angles += Vec3::from_array(layer.angles);
+        }
+        if offset != Vec3::ZERO {
+            let arm = rotation * offset.clamp_length_max(12.0);
+            let mut filter = fnv_phys::Filter {
+                exclude_layers: fnv_phys::layers::object_ignores().union(fnv_phys::layers::actor_volumes()),
+                ..default()
+            };
+            filter.exclude.extend(self.chassis_ref(root).map(fnv_phys::Key::Ref));
+            if let Some(player) = &phys.player {
+                filter.exclude.push(player.key());
+            }
+            let from = fnv_collide::Iso {
+                translation: space::to_game(t.translation),
+                ..fnv_collide::Iso::IDENTITY
+            };
+            // Reject blocked offsets and query errors. The original eye remains valid.
+            if matches!(phys.world.queries_no_hitvol().sweep(
+                &fnv_collide::Shape::Sphere { radius: 3.0 }, &from, arm.to_array(), &filter,
+            ), Ok(None)) {
+                t.translation += space::to_bevy(arm.to_array());
+            }
+        }
+        if angles != Vec3::ZERO {
+            let a = angles.clamp_length_max(0.25);
+            t.rotation *= Quat::from_euler(EulerRot::YXZ, -a.y, a.x, a.z);
+        }
+    }
+
     pub(crate) fn camera(
         &mut self,
         phys: &mut PhysState,
@@ -1107,6 +1158,7 @@ impl RideToggle {
             t.rotation = space::look_rotation(player.heading, player.pitch)
                 * Quat::from_rotation_x(m.fp_air_pitch)
                 * Quat::from_rotation_z(roll);
+            self.finish_ride_view(phys, third, t);
             return;
         }
         m.fp_air_pitch = 0.0;
@@ -1151,6 +1203,7 @@ impl RideToggle {
                 self.fov = Some((base, p.fov));
             }
         }
+        self.finish_ride_view(phys, third, t);
     }
 
     pub fn log_pose(&self, rig: &str, hands: [Option<Vec3>; 2]) {
@@ -1417,6 +1470,18 @@ fn sync_ride_state(
     let Some(bridge) = bridge else { return };
     let snapshot = ride.mounted.as_ref().filter(|_| ride.enabled).map(|bike| {
         fnv_codemod::phase2d::RideStateSnapshot {
+            motion: fnv_codemod::phase2d::RideMotion {
+                generation: ride.driver_generation,
+                signed_speed: bike.speed,
+                vertical_speed: bike.suspension.vz,
+                bank: bike.pose.lean,
+                pitch: bike.suspension.pitch,
+                compression: bike.suspension.comp,
+                seat: bike.pose.rider.to_array(),
+                seat_rotation: bike.pose.bike_frame.to_array(),
+                eye: bike.pose.eye.to_array(),
+                view: None,
+            },
             speed_kmh: bike.speed.abs() / UNITS_PER_M * 3.6,
             throttle: bike.controls.gas.clamp(0.0, 1.0),
             brake: bike.controls.brake.clamp(0.0, 1.0),
@@ -5604,6 +5669,7 @@ fn mount(
     let wheelbase_m = bikes.wheelbase_m(root, mesh, &upright_tf);
     ride.driver_generation = ride.new_generation();
     let m = ride.mounted.insert(Mount {
+        view_bridge: rider.vehicles.as_deref().cloned(),
         bank: default(),
         slip: 0.0,
         throttle_cut: 0.0,
@@ -6212,13 +6278,26 @@ mod tests {
         {
             let mut ride = world.resource_mut::<RideToggle>();
             let bike = ride.mounted.as_mut().unwrap();
-            bike.speed = 10.0 * UNITS_PER_M;
+            bike.speed = -10.0 * UNITS_PER_M;
             bike.controls.gas = 0.75;
             bike.controls.brake = 0.25;
         }
         world.run_system_cached(sync_ride_state).unwrap();
         let state = bridge.get_ride_state().unwrap();
         assert_eq!(state.speed_kmh, 36.0);
+        assert_eq!(state.motion.signed_speed, -10.0 * UNITS_PER_M);
+        assert_eq!(state.motion.view, None);
+        let view = (true, [1.0, 2.0, 3.0], Quat::IDENTITY.to_array());
+        let generation = state.motion.generation;
+        assert!(bridge.record_ride_view(generation, view).is_empty());
+        world.run_system_cached(sync_ride_state).unwrap();
+        assert_eq!(bridge.get_ride_state().unwrap().motion.view, Some(view));
+        // A skipped camera pass and an old mount must both yield no view.
+        world.run_system_cached(sync_ride_state).unwrap();
+        assert_eq!(bridge.get_ride_state().unwrap().motion.view, None);
+        assert!(bridge.record_ride_view(generation.wrapping_sub(1), view).is_empty());
+        world.run_system_cached(sync_ride_state).unwrap();
+        assert_eq!(bridge.get_ride_state().unwrap().motion.view, None);
         assert_eq!(state.asset, asset);
         assert_eq!(state.power_key, asset);
         assert_eq!((state.throttle, state.brake), (0.75, 0.25));

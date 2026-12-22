@@ -191,6 +191,30 @@ impl Binding {
 }
 
 impl Phase2dBridge {
+    /// Read the saved switch for a named vehicle or ride mesh on the authority.
+    pub fn object_headlight_mode(&self, token: HandleToken) -> Option<u8> {
+        let st = self.lock();
+        if st.coop_guest_mode {
+            return None;
+        }
+        st.vehicles.get(&token).and_then(|v| v.object.as_ref())
+            .or_else(|| st.bindings.get(&token).map(|b| &b.object))
+            .map(|o| o.headlight_mode)
+    }
+
+    /// Record only a switch setting, without the frame's brake/reverse lamps.
+    pub fn set_object_headlight_mode(&self, token: HandleToken, mode: u8) {
+        let mut st = self.lock();
+        if st.coop_guest_mode || mode > 2 {
+            return;
+        }
+        if let Some(object) = st.vehicles.get_mut(&token).and_then(|v| v.object.as_mut()) {
+            object.headlight_mode = mode;
+        } else if let Some(binding) = st.bindings.get_mut(&token) {
+            binding.object.headlight_mode = mode;
+        }
+    }
+
     pub(crate) fn coop_object_owners(&self) -> BTreeMap<(String, String), crate::vehicle_custom::VehicleOwner> {
         let st = self.lock();
         st.bindings.values().filter(|b| b.gameplay_owner != crate::vehicle_custom::VehicleOwner::None)
@@ -263,6 +287,7 @@ impl Phase2dState {
             actor_values: BTreeMap::new(),
             persist_id,
             data,
+            headlight_mode: 0,
             held: false,
             space: None,
         };

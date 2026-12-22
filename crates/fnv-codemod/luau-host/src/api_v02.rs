@@ -3570,6 +3570,33 @@ fn install_vehicles(lua: &Lua) -> Result<()> {
                 if let Ok(Some(key)) = vehicles::get_ride_power_key() {
                     out.set("power_key", key)?;
                 }
+                if crate::api_version_tuple() >= (0, 4, 0) {
+                    use nvforever_codemod::v04::ride_crash;
+                    if let Ok(Some(m)) = ride_crash::get_ride_motion() {
+                        out.set("signed_speed", m.signed_speed)?;
+                        out.set("vertical_speed", m.vertical_speed)?;
+                        out.set("bank", m.bank)?;
+                        out.set("pitch", m.pitch)?;
+                        out.set("compression_front", m.compression_front)?;
+                        out.set("compression_rear", m.compression_rear)?;
+                        out.set("seat", vec3_table(lua, m.seat)?)?;
+                        out.set("eye", vec3_table(lua, m.eye)?)?;
+                        out.set("first_person", m.first_person)?;
+                        if let Some(pos) = m.view_position {
+                            out.set("view_position", vec3_table(lua, pos)?)?;
+                        }
+                        for (key, q) in [("seat_rotation", Some(m.seat_rotation)), ("view_rotation", m.view_rotation)] {
+                            if let Some(q) = q {
+                                let rot = lua.create_table()?;
+                                rot.set("x", q.x)?;
+                                rot.set("y", q.y)?;
+                                rot.set("z", q.z)?;
+                                rot.set("w", q.w)?;
+                                out.set(key, rot)?;
+                            }
+                        }
+                    }
+                }
                 Ok(MultiValue::from_iter([Value::Table(out)]))
             }
             Ok(None) => Ok(MultiValue::from_iter([Value::Nil])),
@@ -3578,6 +3605,14 @@ fn install_vehicles(lua: &Lua) -> Result<()> {
     )?;
     if crate::api_version_tuple() >= (0, 4, 0) {
         use nvforever_codemod::v04::ride_crash;
+        lib.set("add_ride_view", lua.create_function(|lua, (offset, angles): (Value, Value)| {
+            let offset = parse_vec3_value(&offset, "offset")?;
+            let angles = parse_vec3_value(&angles, "angles")?;
+            match ride_crash::add_ride_view(offset, angles) {
+                Ok(()) => multi_ok_unit(),
+                Err(e) => multi_err(lua, e),
+            }
+        })?)?;
         lib.set("set_crash_tolerance", lua.create_function(|lua, (v, t): (Value, Table)| {
             let limits = ride_crash::CrashTolerance {
                 min_impact_speed: t.get("min_impact_speed")?,
