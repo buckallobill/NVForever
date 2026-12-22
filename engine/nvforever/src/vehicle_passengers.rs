@@ -945,6 +945,7 @@ pub struct PassengerActorParams<'w> {
     pub furnishings: Option<Res<'w, Furnishings>>,
     pub parts: ResMut<'w, ActorParts>,
     pub models: ModelCtx<'w>,
+    coop: Option<Res<'w, crate::coop::Coop>>,
 }
 
 #[derive(SystemParam)]
@@ -1305,7 +1306,8 @@ pub fn drive_passengers(
 
     // 3. Lock all seated NPCs and remote co-op puppets to their exact same-frame chassis
     //    seat transform and maintain their furniture chair sitting idle pose.
-    apply_seated_actor_poses(&mut state, &mut world_p, &mut actor_p, &mut q, &vehicles, dt);
+    let now = time.elapsed_secs();
+    apply_seated_actor_poses(&mut state, &mut world_p, &mut actor_p, &mut q, &vehicles, dt, now);
     state.motion.collect(&vehicles, world_p.vehicles2d.as_deref());
 }
 
@@ -2697,6 +2699,7 @@ fn apply_seated_actor_poses(
     q: &mut PassengerQueryParams,
     vehicles: &[LiveVehicleInfo],
     dt: f32,
+    now: f32,
 ) {
     // Build `actor_ref -> (target_seat_pos_game, target_rot_game, heading)` for
     // every seated or entering actor (companions AND remote co-op players).
@@ -2827,6 +2830,14 @@ fn apply_seated_actor_poses(
         }
     }
 
+    // The players `rider_pose::apply_rider_poses` lays a pose on later this frame.
+    let posed: Vec<u32> = actor_p
+        .coop
+        .as_deref()
+        .filter(|c| c.pose_linked())
+        .map(|c| c.riding_poses(now).map(|(id, ..)| c.puppet_reference(*id)).collect())
+        .unwrap_or_default();
+
     // Play the chair idle and retain the drawn seat for the post-animation lock.
     let mut ctx = ActorCtx {
         cache: &mut actor_p.parts,
@@ -2842,8 +2853,7 @@ fn apply_seated_actor_poses(
                     q.commands.entity(entity).remove::<(VehicleSeatedPose, BodyHeld)>();
                 }
                 if let Ok(mut tf) = q.transforms.get_mut(entity) {
-                    tf.translation = Vec3::from_array(seat_pos);
-                    tf.rotation = seat_rot;
+                    lock_attached_root(&mut tf, seat_pos, seat_rot, posed.contains(&rig.reference));
                 }
                 continue;
             }
@@ -2904,6 +2914,16 @@ pub fn lock_seated_rigs(
     }
 }
 
+/// The root of an actor a mod attached to a seat, its joints left to the mod. A pose another
+/// player's game sent is relative to the heading it sent, which the root has already: it turns
+/// the body onto the seat itself, and with the root turned to the seat too it turned twice.
+fn lock_attached_root(root: &mut Transform, pos: [f32; 3], rot: Quat, posed: bool) {
+    root.translation = Vec3::from_array(pos);
+    if !posed {
+        root.rotation = rot;
+    }
+}
+
 fn align_seated_root(root: &mut Transform, hip: Vec3, marker: Vec3, frame: Quat) {
     root.rotation = frame;
     root.translation = crate::player_body::ride::seated_pelvis(marker, frame)
@@ -2945,6 +2965,52 @@ mod tests {
             assert!(npc.distance(player) < 0.01 * UNITS_PER_M);
             assert!(((npc - marker).dot(frame * Vec3::Z) / UNITS_PER_M - 0.12).abs() < 0.01);
             assert!((root.rotation * Vec3::Y).distance(frame * Vec3::Y) < 1e-5);
+        }
+    }
+
+    #[test]
+    fn a_posed_rider_faces_along_the_seat_whatever_heading_it_sent() {
+        use crate::rider_pose::{locals_to_lay, pose_to_send};
+        let quarter = Quat::from_rotation_z(std::f32::consts::FRAC_PI_2);
+        let rest = [
+            ("Bip01", Transform { translation: Vec3::new(0.0, 0.657, 67.771), rotation: quarter, scale: Vec3::ONE }),
+            ("Bip01 NonAccum", Transform::IDENTITY),
+            ("Bip01 Pelvis", Transform::IDENTITY),
+        ];
+        let pelvis = |root: Transform, pose: &[Transform]| pose.iter().fold(root, |at, bone| at.mul_transform(*bone));
+        let seat = [40.0, -20.0, 110.0];
+        let along = Quat::from_rotation_z(-(15.0_f32.to_radians()));
+        for (heading, frame) in [
+            (105.0_f32, along),
+            (15.0, along),
+            (105.0, along * Quat::from_rotation_x(0.2)),
+        ] {
+            let sent_root = Quat::from_rotation_z(-heading.to_radians());
+            // The rider's own game: the pose turns the body from the heading onto the seat.
+            let mut own = rest.map(|(_, t)| t);
+            let back = quarter.inverse();
+            own[1] = Transform {
+                translation: back * -rest[0].1.translation,
+                rotation: back * sent_root.inverse() * frame * quarter,
+                scale: Vec3::ONE,
+            };
+            let writes = rest.iter().zip(own).map(|((name, _), t)| (*name, t));
+            let pose = pose_to_send(writes, |name| rest.iter().find(|(n, _)| *n == name).map(|(_, t)| *t)).unwrap();
+            // The other screen: the root stands at the sent heading before it is locked.
+            let mut drawn = rest.map(|(_, t)| t);
+            let body = rest.iter().enumerate().map(|(i, (name, t))| (i as u32, *name, *t));
+            for (bone, local) in locals_to_lay(&pose, body, |_| None) {
+                drawn[bone as usize] = local;
+            }
+            let mut root = Transform::from_rotation(sent_root);
+            lock_attached_root(&mut root, seat, frame, true);
+            let got = pelvis(root, &drawn);
+            assert!(got.rotation.angle_between(frame * quarter) < 0.01, "heading {heading}: turned from the seat");
+            assert!(got.translation.distance(Vec3::from_array(seat)) < 0.2, "heading {heading}: {:?}", got.translation);
+            // Without a pose the root alone faces along the seat, as before.
+            let mut root = Transform::from_rotation(sent_root);
+            lock_attached_root(&mut root, seat, frame, false);
+            assert_eq!((root.translation, root.rotation), (Vec3::from_array(seat), frame));
         }
     }
 
