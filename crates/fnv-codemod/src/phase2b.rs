@@ -119,6 +119,7 @@ pub enum BodyVisibility {
     Inherit,
     HideThirdPerson,
     HideAll,
+    HideHead,
 }
 
 /// A controller axis read by `pad-input.pad-axis` (API 0.3, #8003).

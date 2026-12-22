@@ -28,6 +28,10 @@ use std::time::{Duration, Instant};
 /// tier stays off until it is reloaded.
 pub const MAX_MOTION_RESTARTS: u32 = 3;
 
+/// A restarted motion instance that then ran this long before stopping again was healthy: a wall-clock epoch trap from a
+/// frame hitch (shader compile, a settings change) must not use up the restarts of a mod that is otherwise fine.
+pub const MOTION_STABLE_RUN: std::time::Duration = std::time::Duration::from_secs(60);
+
 /// Why a motion-tier call produced nothing; the engine uses vanilla this frame.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MotionCallError {
@@ -337,6 +341,7 @@ impl Host {
         });
         match result {
             Ok(tier) => {
+                self.mods[i].motion_restarted_at = Some(std::time::Instant::now());
                 tracing::info!(
                     "codemod[{mod_id}]: motion tier started again ({attempt} of {MAX_MOTION_RESTARTS})"
                 );
@@ -381,6 +386,9 @@ impl Host {
             }
             Err(message) => {
                 tracing::error!("codemod[{}]: motion tier stopped: {message}", module.id);
+                if module.motion_restarted_at.take().is_some_and(|t| t.elapsed() >= MOTION_STABLE_RUN) {
+                    module.motion_restarts = 0;
+                }
                 module.motion = None;
                 Err(MotionCallError::Stopped(message))
             }
@@ -560,6 +568,9 @@ impl Host {
                 module.id
             );
             if *i == 0 {
+                if module.motion_restarted_at.take().is_some_and(|t| t.elapsed() >= MOTION_STABLE_RUN) {
+                    module.motion_restarts = 0;
+                }
                 module.motion = None;
             } else {
                 module.motion_workers.remove(i - 1);

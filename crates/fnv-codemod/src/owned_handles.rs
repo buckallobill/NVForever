@@ -63,6 +63,7 @@ pub enum HandleKind {
     Terminal,
     StatusEffect,
     VehicleJoint,
+    Attachment,
     ReplicatedEntity,
     InteriorCell,
     DoorPortal,
@@ -84,7 +85,7 @@ pub enum HandleKind {
 }
 
 impl HandleKind {
-    pub const ALL: [Self; 47] = [
+    pub const ALL: [Self; 48] = [
         Self::Light,
         Self::Beam,
         Self::Rope,
@@ -114,6 +115,7 @@ impl HandleKind {
         Self::Terminal,
         Self::StatusEffect,
         Self::VehicleJoint,
+        Self::Attachment,
         Self::ReplicatedEntity,
         Self::InteriorCell,
         Self::DoorPortal,
@@ -166,6 +168,7 @@ impl HandleKind {
             Self::Terminal => "terminal",
             Self::StatusEffect => "status-effect",
             Self::VehicleJoint => "vehicle-joint",
+            Self::Attachment => "attachment",
             Self::ReplicatedEntity => "replicated-entity",
             Self::InteriorCell => "interior-cell",
             Self::DoorPortal => "door-portal",
@@ -216,7 +219,7 @@ impl HandleKind {
             | Self::PhysicalRig => CleanupDomain::Animation,
             Self::AiOrder | Self::EncounterSpawner => CleanupDomain::Ai,
             Self::DialogueTree | Self::ActivatorPrompt => CleanupDomain::Dialogue,
-            Self::Vehicle | Self::VehicleJoint => CleanupDomain::Vehicle,
+            Self::Vehicle | Self::VehicleJoint | Self::Attachment => CleanupDomain::Vehicle,
             Self::HudElement | Self::Terminal | Self::UiPanel => CleanupDomain::Ui,
             Self::Projectile | Self::VatsPart => CleanupDomain::Combat,
             Self::ReplicatedEntity => CleanupDomain::CoopNet,
@@ -870,7 +873,7 @@ mod tests {
 
     #[test]
     fn every_kind_has_a_cleanup_domain_and_round_trips_its_name() {
-        assert_eq!(HandleKind::ALL.len(), 47);
+        assert_eq!(HandleKind::ALL.len(), 48);
         for kind in HandleKind::ALL {
             assert_eq!(HandleKind::from_name(kind.name()), Some(kind));
             assert_eq!(OwnedResource::new(kind, 0).domain, kind.domain());

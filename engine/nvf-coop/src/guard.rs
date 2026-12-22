@@ -57,7 +57,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crate::net::{attack, emote, flag, light_kind, more_flag, revive_answer, revive_perk, vehicle_light_mask, LightLook, Msg, Place, PlayerState, COPIES, LOOK_MAX, MAX_VEHICLE_LIGHTS, MAX_VEHICLE_PAINTS, MAX_VEHICLE_SEATS, MAX_WORN, NAME_MAX, REL_PACKETS, SEND_HZ, TICK};
+use crate::net::{attack, emote, flag, light_kind, revive_answer, revive_perk, vehicle_light_mask, LightLook, Msg, Place, PlayerState, COPIES, LOOK_MAX, MAX_VEHICLE_LIGHTS, MAX_VEHICLE_PAINTS, MAX_VEHICLE_SEATS, MAX_WORN, NAME_MAX, REL_PACKETS, SEND_HZ, TICK};
 use crate::rel::{Frame, ITEM_MAX, PACKET_BUDGET};
 use crate::repl::kind as repl_kind;
 
@@ -624,8 +624,10 @@ fn bounded(ok: bool) -> Result<Option<LastState>, Reason> {
     }
 }
 
-/// All [`PlayerState::more`] bits defined by this protocol revision.
-const KNOWN_MORE: u8 = more_flag::SWIMMING | more_flag::COMBAT | more_flag::NO_TRAVEL | more_flag::IN_MENU | more_flag::MELTDOWN | more_flag::LOADING | more_flag::BLOCKING;
+/// All [`PlayerState::more`] bits defined by this protocol revision: every one, so no `more` is
+/// out of bounds; a bit added later needs a check here again.
+#[cfg(test)]
+const KNOWN_MORE: u8 = crate::net::more_flag::SWIMMING | crate::net::more_flag::COMBAT | crate::net::more_flag::NO_TRAVEL | crate::net::more_flag::IN_MENU | crate::net::more_flag::MELTDOWN | crate::net::more_flag::LOADING | crate::net::more_flag::BLOCKING | crate::net::more_flag::RIDING;
 
 /// Finite, within the world, the angles wrapped, the worn list within its bound.
 fn state_bounds(s: &mut PlayerState) -> Result<(), Reason> {
@@ -637,7 +639,7 @@ fn state_bounds(s: &mut PlayerState) -> Result<(), Reason> {
         return Err(Reason::Bounds);
     }
     // The small enumerations and bit sets stay within what the protocol defines.
-    if s.pipboy > 2 || s.attack_kind > attack::POWER_RIGHT || s.emote.phase > emote::ONCE || !(0.0..=EMOTE_T_MAX).contains(&s.emote.t) || s.more & !KNOWN_MORE != 0 {
+    if s.pipboy > 2 || s.attack_kind > attack::POWER_RIGHT || s.emote.phase > emote::ONCE || !(0.0..=EMOTE_T_MAX).contains(&s.emote.t) {
         return Err(Reason::Bounds);
     }
     if s.has(flag::LIGHT) {
@@ -719,6 +721,7 @@ fn frame_fits(frame: &Frame) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::net::more_flag;
     use crate::net::EmoteState;
 
     fn addr(n: u8) -> SocketAddr {
@@ -965,32 +968,23 @@ mod tests {
             PlayerState { emote: EmoteState { phase: emote::ONCE + 1, ..EmoteState::default() }, ..at(0.0, 0.0) },
             PlayerState { emote: EmoteState { t: -1.0, ..EmoteState::default() }, ..at(0.0, 0.0) },
             PlayerState { emote: EmoteState { t: EMOTE_T_MAX + 1.0, ..EmoteState::default() }, ..at(0.0, 0.0) },
-            PlayerState { more: 0x80, ..at(0.0, 0.0) },
         ];
         for s in bad {
             assert_eq!(check(&mut g, &mut state(s), now), refused(Reason::Bounds), "{s:?}");
         }
-        // Reject every unassigned `more` bit dynamically (stays parallel-safe when LOADING 0x20 lands
-        // alongside BLOCKING 0x40, while 0x80 remains unassigned).
-        assert_ne!(KNOWN_MORE & more_flag::BLOCKING, 0);
-        assert_ne!(KNOWN_MORE & more_flag::LOADING, 0);
-        assert_eq!(KNOWN_MORE & 0x80, 0);
-        for bit in (0u8..8).map(|i| 1u8 << i).filter(|&b| b & KNOWN_MORE == 0) {
-            let s = PlayerState { more: bit, ..at(0.0, 0.0) };
-            assert_eq!(check(&mut g, &mut state(s), now), refused(Reason::Bounds), "unknown more bit {bit:#04x}");
-        }
+        assert_eq!(KNOWN_MORE, 0xFF, "every more bit is assigned");
         let good = PlayerState { pipboy: 2, attack_kind: attack::POWER_RIGHT, emote: EmoteState { phase: emote::ONCE, t: EMOTE_T_MAX, ..EmoteState::default() }, more: KNOWN_MORE, ..at(0.0, 0.0) };
         assert_eq!(check(&mut g, &mut state(good), now), Verdict::Accept);
     }
 
     #[test]
-    fn loading_more_flag_is_accepted_and_unknown_high_bit_is_dropped() {
+    fn loading_and_riding_more_flags_are_accepted() {
         let now = Instant::now();
         let mut g = Guard::default();
         let all_known = more_flag::SWIMMING | more_flag::COMBAT | more_flag::NO_TRAVEL | more_flag::IN_MENU | more_flag::MELTDOWN | more_flag::LOADING;
         assert_eq!(check(&mut g, &mut state(PlayerState { more: more_flag::LOADING, ..at(0.0, 0.0) }), now), Verdict::Accept);
         assert_eq!(check(&mut g, &mut state(PlayerState { more: all_known, ..at(0.0, 0.0) }), now), Verdict::Accept);
-        assert_eq!(check(&mut g, &mut state(PlayerState { more: 0x80, ..at(0.0, 0.0) }), now), refused(Reason::Bounds));
+        assert_eq!(check(&mut g, &mut state(PlayerState { more: more_flag::RIDING, ..at(0.0, 0.0) }), now), Verdict::Accept);
     }
 
     #[test]
@@ -1059,12 +1053,12 @@ mod tests {
     }
 
     #[test]
-    fn a_states_meltdown_bit_is_known_and_unknown_more_bits_are_not() {
+    fn a_states_meltdown_and_riding_bits_are_known() {
         let mut s = PlayerState::at(Place::Exterior(0xA001), [0.0, 0.0, 100.0], 0.5);
         s.more = more_flag::MELTDOWN | more_flag::SWIMMING;
         assert!(state_bounds(&mut s).is_ok());
-        s.more = 0x80;
-        assert_eq!(state_bounds(&mut s), Err(Reason::Bounds));
+        s.more = more_flag::RIDING;
+        assert!(state_bounds(&mut s).is_ok(), "the riding bit is known");
     }
 
     /// A revive's answer is one this build knows (#7747).

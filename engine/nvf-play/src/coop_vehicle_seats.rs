@@ -11,6 +11,10 @@
 
 use crate::coop_tables::{R, W};
 
+// Keep all extensions to the seat channel in the same tag namespace.
+// 1..4 vehicle messages, 5..6 doors, 7..8 launch and shove.
+const ATTACHMENT: u8 = 11;
+pub const RIG_COLLISION: u8 = 10;
 /// World coordinate bound matching `nvf_coop::guard::{WORLD_XY, WORLD_Z}`.
 const WORLD_XY: f32 = 1_000_000.0;
 const WORLD_Z: f32 = 100_000.0;
@@ -46,6 +50,16 @@ impl Launch {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Msg {
     CancelMotion { peer: u8, vehicle: u32, slot: u8 },
+    /// Resolved host seat. Peer IDs are portable, local rig handles are not.
+    Attachment {
+        space: u32,
+        actor: u32,
+        peer: Option<u8>,
+        pos: [f32; 3],
+        rot: [f32; 4],
+        sit: bool,
+        active: bool,
+    },
     Launch { peer: u8, motion: Launch },
     /// Observer velocity for a host player or NPC. The normal pose stream owns recovery.
     Shove { actor: u32, velocity: [f32; 3] },
@@ -92,6 +106,25 @@ impl Msg {
         let mut w = W::default();
         match *self {
             Msg::CancelMotion { peer, vehicle, slot } => { w.u8(9).u8(peer).u32(vehicle).u8(slot); }
+            Msg::Attachment {
+                space,
+                actor,
+                peer,
+                pos,
+                rot,
+                sit,
+                active,
+            } => {
+                w.u8(ATTACHMENT)
+                    .u32(space)
+                    .u32(actor)
+                    .u8(peer.unwrap_or(u8::MAX))
+                    .u8(u8::from(sit))
+                    .u8(u8::from(active));
+                for x in pos.into_iter().chain(rot) {
+                    w.f32(x);
+                }
+            }
             Msg::Shove { actor, velocity } => {
                 w.u8(8).u32(actor);
                 for n in velocity { w.f32(n); }
@@ -276,6 +309,27 @@ impl Msg {
                     stamp_ms, velocity, contact,
                 }
             }
+            ATTACHMENT => {
+                let space = r.u32()?;
+                let actor = r.u32()?;
+                let peer = r.u8()?;
+                let sit = r.u8()?;
+                let active = r.u8()?;
+                let pos = [r.f32()?, r.f32()?, r.f32()?];
+                let rot = [r.f32()?, r.f32()?, r.f32()?, r.f32()?];
+                if actor == 0 || sit > 1 || active > 1 || !valid_pos(pos) || !valid_quat(rot) {
+                    return None;
+                }
+                Msg::Attachment {
+                    space,
+                    actor,
+                    peer: (peer != u8::MAX).then_some(peer),
+                    pos,
+                    rot,
+                    sit: sit == 1,
+                    active: active == 1,
+                }
+            }
             _ => return None,
         };
         r.done().then_some(msg)
@@ -290,6 +344,19 @@ mod tests {
     fn round_trip_vehicle_seat_messages() {
         let msgs = [
             Msg::CancelMotion { peer: 1, vehicle: 7, slot: 9 },
+            Msg::DoorIntent { vehicle_id: 1, door: 2 },
+            Msg::DoorPlaced {
+                vehicle_id: 1, world: 3, pos: [0.; 3], rot: [0., 0., 0., 1.],
+            },
+            Msg::Attachment {
+                space: 37,
+                actor: 42,
+                peer: Some(0),
+                pos: [1.; 3],
+                rot: [0., 0., 0., 1.],
+                sit: false,
+                active: true,
+            },
             Msg::Shove { actor: 42, velocity: [-50.0, 20.0, 100.0] },
             Msg::Launch { peer: 2, motion: Launch {
                 velocity: Some([-200.0, 100.0, 450.0]),
@@ -327,8 +394,10 @@ mod tests {
                 contact: None,
             },
         ];
+        let mut tags = std::collections::BTreeSet::from([RIG_COLLISION]);
         for m in msgs {
             let enc = m.encode();
+            assert!(tags.insert(enc[0]), "duplicate seat tag {}", enc[0]);
             assert_eq!(Msg::decode(&enc), Some(m), "round-trip failed for {m:?}");
         }
     }

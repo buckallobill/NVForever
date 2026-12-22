@@ -48,6 +48,8 @@ const PERMISSIONS: &[(&str, &str)] = &[
     ("content.define", "Adds items, characters and places"),
     ("ai.control", "Directs characters and companions"),
     ("dialogue.write", "Adds dialogue"),
+    ("world.collide", "Adds collision to mod-owned rigs"),
+    ("actors.attach", "Attaches actors to moving objects"),
     ("vehicles.control", "Adds vehicles"),
     ("net.sync", "Syncs code-mod messages and state in co-op"),
     ("world.build", "Builds interiors, doors and terrain"),

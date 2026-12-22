@@ -461,7 +461,7 @@ impl GameRule for VehicleSeats {
             None => Verdict::Drop(Reason::Rule("vehicle seats: unreadable")),
             Some(V::Enter { .. } | V::Leave { .. } | V::DriveInput { .. } | V::DoorIntent { .. }
                 | V::CancelMotion { .. }) => Verdict::Accept,
-            Some(V::VehiclePose { .. } | V::DoorPlaced { .. } | V::Launch { .. } | V::Shove { .. }) => Verdict::Drop(Reason::HostOnly),
+            Some(V::Attachment { .. } | V::VehiclePose { .. } | V::DoorPlaced { .. } | V::Launch { .. } | V::Shove { .. }) => Verdict::Drop(Reason::HostOnly),
         }
     }
 }
@@ -1450,6 +1450,15 @@ mod tests {
         }
         .encode();
 
+        let attachment = SeatMsg::Attachment {
+            space: 0,
+            actor: 20, peer: Some(0), pos: [0.; 3], rot: [0., 0., 0., 1.],
+            sit: false, active: true,
+        };
+        assert_eq!(
+            check_forms(&acts, 1, game::VEHICLE_SEATS, 0, attachment.encode(), now),
+            Verdict::Drop(Reason::HostOnly),
+        );
         let launch = SeatMsg::Launch {
             peer: 2,
             motion: nvf_play::coop_vehicle_seats::Launch { ragdoll: Some(true), ..Default::default() },

@@ -479,6 +479,7 @@ pub struct RefreshStats {
 
 pub struct PhysWorld {
     pub params: PhysParams,
+    pub(crate) rig_bodies: Vec<crate::rig_collision::Live>,
     pub(crate) w: PhysicsWorld,
     /// Metres per game unit (rapier's internal length unit).
     pub(crate) k: f32,
@@ -608,6 +609,7 @@ impl PhysWorld {
             params,
             w,
             k,
+            rig_bodies: Vec::new(),
             terrain: BTreeMap::new(),
             land_materials: BTreeMap::new(),
             terrain_friction: ColliderBuilder::default_friction(),
@@ -879,6 +881,30 @@ impl PhysWorld {
         self.mark_dirty(DirtyBy::Bodies);
         true
     }
+
+    /// An opted-in rig keeps its ray target, but the sampled shapes replace the
+    /// stock static box for contacts. Restore the box on clear or sample loss.
+    pub fn set_rig_target(&mut self, id: u32, enabled: bool) {
+        use crate::rig_collision::TARGET;
+        // The animation bridge installs exactly one static trimesh per rig.
+        let Some(&body) = self.refs.get(&id).and_then(|v| v.first()) else { return };
+        let Some(&handle) = self.w.bodies[body].colliders().first() else { return };
+        let c = &mut self.w.colliders[handle];
+        if (c.user_data & TARGET != 0) == enabled { return; }
+        let groups = if enabled {
+            c.user_data |= TARGET;
+            crate::actors::NO_CONTACTS
+        } else {
+            c.user_data &= !TARGET;
+            InteractionGroups::all()
+        };
+        c.set_collision_groups(groups);
+        c.set_solver_groups(groups);
+        self.sync_npc_solid(body);
+        self.mark_dirty_bodies();
+    }
+
+    pub fn has_rig_colliders(&self) -> bool { !self.rig_bodies.is_empty() }
 
     /// Like [`PhysWorld::add_static_trimesh`], but the mesh makes no contact pairs: queries
     /// still see it (rays, VATS picks, the character controller's moves test no groups), while
@@ -2179,7 +2205,7 @@ impl PhysWorld {
     /// handles, so a cloned [`crate::Character`] drives the copy.
     pub fn snapshot(&self) -> PhysWorld {
         let w = &self.w;
-        PhysWorld {
+        let mut copy = PhysWorld {
             params: self.params,
             w: PhysicsWorld {
                 gravity: w.gravity,
@@ -2197,6 +2223,7 @@ impl PhysWorld {
                 ccd_solver: CCDSolver::new(),
             },
             k: self.k,
+            rig_bodies: Vec::new(),
             terrain: self.terrain.clone(),
             land_materials: self.land_materials.clone(),
             terrain_friction: self.terrain_friction,
@@ -2241,7 +2268,23 @@ impl PhysWorld {
             vehicle_ai_arrivals: self.vehicle_ai_arrivals.clone(),
             vehicle_joints: self.vehicle_joints.clone(),
             vehicle_joints_broken: self.vehicle_joints_broken.clone(),
+        };
+        // A snapshot has no animation owner. Never leave untracked kinematics
+        // behind in Rapier when starting its registry empty.
+        if self.has_rig_colliders() {
+            for live in &self.rig_bodies {
+                copy.remove_body(live.body);
+            }
+            let targets: Vec<_> = self.w.colliders.iter().filter_map(|(_, c)| {
+                if c.user_data & crate::rig_collision::TARGET == 0 { return None; }
+                match Owner::decode(c.user_data) {
+                    Some(Owner::Ref { form_id, .. }) => Some(form_id),
+                    _ => None,
+                }
+            }).collect();
+            for id in targets { copy.set_rig_target(id, false); }
         }
+        copy
     }
 
     /// A digest of every body's position and velocity bits, in handle order: equal
@@ -2470,7 +2513,14 @@ impl Queries<'_> {
                 crate::character::solid_owner(Owner::decode(c.user_data), ignore, passes)
             })
         };
-        f(QueryFilter::default().exclude_sensors().predicate(&pred))
+        let base = QueryFilter::default().exclude_sensors();
+        if self.character.is_some() && self.world.has_rig_colliders() {
+            f(base.predicate(&|h, c: &Collider| {
+                c.user_data & crate::rig_collision::TARGET == 0 && pred(h, c)
+            }))
+        } else {
+            f(base.predicate(&pred))
+        }
     }
 
     /// First hit along the ray from `origin` in `direction` (normalised here) within
@@ -2676,7 +2726,13 @@ impl Queries<'_> {
         let w = &self.world.w;
         let blocks = |co: &Collider| co.parent().and_then(|b| w.bodies.get(b)).is_none_or(|b| !b.is_dynamic() || b.mass() > crate::character::PUSH_MAX_MASS);
         let mut out: Vec<Owner> = self.with_filter(&filter, |f| {
-            w.intersect_shape(pose, c.shape.as_ref(), f).filter(|(_, co)| blocks(co)).filter_map(|(_, co)| Owner::decode(co.user_data)).collect()
+            let hits = w.intersect_shape(pose, c.shape.as_ref(), f).filter(|(_, co)| blocks(co));
+            if self.world.has_rig_colliders() {
+                hits.filter(|(_, co)| co.user_data & crate::rig_collision::TARGET == 0)
+                    .filter_map(|(_, co)| Owner::decode(co.user_data)).collect()
+            } else {
+                hits.filter_map(|(_, co)| Owner::decode(co.user_data)).collect()
+            }
         });
         out.sort();
         out.dedup();

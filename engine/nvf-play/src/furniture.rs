@@ -19,6 +19,8 @@ pub struct UseFurniture {
 pub struct PlayerSeat {
     /// The feet (game space) while furniture holds the player.
     pub hold: Option<[f32; 3]>,
+    /// A code mod owns the pose. Keep normal weapon and body animation available.
+    pub attached: bool,
     /// A movement control was pressed while held; cleared by whoever acts on it.
     pub leave: bool,
     /// The mouse's look since the holder last took it, while held: the heading and pitch
@@ -56,6 +58,7 @@ impl PlayerSeat {
     pub fn travelled(&mut self) {
         if self.hold.is_some() || self.on.is_some() {
             self.hold = None;
+            self.attached = false;
             self.moved_away = true;
         }
     }

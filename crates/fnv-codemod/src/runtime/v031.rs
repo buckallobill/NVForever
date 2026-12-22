@@ -73,6 +73,8 @@ mod wit_v031 {
             "nvforever:api/rpg-economy@0.2.0": crate::runtime::v02::nvforever::api0_2_0::rpg_economy,
             "nvforever:api/status-effects@0.2.0": crate::runtime::v02::nvforever::api0_2_0::status_effects,
             "nvforever:api/objects@0.2.0": crate::runtime::v02::nvforever::api0_2_0::objects,
+            "nvforever:api/attachments@0.2.0": crate::runtime::v02::nvforever::api0_2_0::attachments,
+            "nvforever:api/rig-collision@0.2.0": crate::runtime::v02::nvforever::api0_2_0::rig_collision,
             "nvforever:api/vehicles@0.2.0": crate::runtime::v02::nvforever::api0_2_0::vehicles,
             "nvforever:api/coop-net@0.3.0": crate::runtime::v03::coop_net,
             "nvforever:api/world-builder@0.3.0": crate::runtime::v03::world_builder,
@@ -130,7 +132,13 @@ fn from_wit_body_visibility(v: input_camera_ext::BodyVisibility) -> BodyVisibili
         input_camera_ext::BodyVisibility::Inherit => BodyVisibility::Inherit,
         input_camera_ext::BodyVisibility::HideThirdPerson => BodyVisibility::HideThirdPerson,
         input_camera_ext::BodyVisibility::HideAll => BodyVisibility::HideAll,
+        input_camera_ext::BodyVisibility::HideHead => BodyVisibility::HideHead,
     }
+}
+
+#[test]
+fn layer_body_mode_preserves_hide_head() {
+    assert_eq!(from_wit_body_visibility(input_camera_ext::BodyVisibility::HideHead), BodyVisibility::HideHead);
 }
 
 fn from_wit_asset_kind(k: assets::AssetKind) -> AssetKind {

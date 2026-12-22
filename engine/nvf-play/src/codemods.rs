@@ -582,6 +582,12 @@ impl Launch {
         self.phase2c1.as_ref()
     }
 
+    /// Negotiate claimed animation only for a launch with an enabled pose provider.
+    pub fn has_pose_provider(&self) -> bool {
+        self.plan.order.iter().any(|id| self.discovery.packages.get(id)
+            .is_some_and(|p| p.manifest.permissions.contains("anim.pose")))
+    }
+
     pub fn set_phase2d_bridge(&mut self, bridge: crate::codemod_p2d::Phase2dBridge) {
         self.phase2d = Some(bridge);
     }

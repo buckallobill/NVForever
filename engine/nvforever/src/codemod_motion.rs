@@ -27,6 +27,7 @@ use nvf_play::codemod_p4a::{
 use nvf_play::phys::PhysState;
 use nvf_play::player::Player;
 use nvf_play::script::ScriptState;
+use nvf_play::tick_interp::{PoseSample, TickClock, TickTrack, MAX_EXTRAPOLATE_TICKS};
 use nvf_play::DrawOnly;
 
 use crate::limbs::ActorRig;
@@ -466,8 +467,41 @@ fn actor_state(actor: u32, player: &Player, phys: &PhysState, frame: &MotionFram
     }
 }
 
+/// Finalize runs per draw, while the mod's seat and stride inputs answer movement
+/// ticks. Replacing a sample at the same stamp preserves the previous endpoint.
+#[derive(Default)]
+struct PlayerTracks {
+    feet: Option<Vec3>,
+    bones: HashMap<u32, (Entity, PoseClaimInfo, TickTrack<PoseSample>)>,
+}
+
+impl PlayerTracks {
+    fn draw(&mut self, clock: TickClock, stamp: u64, writes: &[Write], overrides: &mut BoneOverrides) {
+        self.bones.retain(|bone, _| writes.iter().any(|w| w.bone == *bone));
+        for w in writes {
+            let (root, claim, track) = self.bones.entry(w.bone)
+                .or_insert_with(|| (w.root, w.claim.clone(), TickTrack::default()));
+            if *root != w.root || *claim != w.claim {
+                *root = w.root;
+                *claim = w.claim.clone();
+                track.reset();
+            }
+            track.write(PoseSample(w.local));
+            // One finalize result may span multiple movement steps.
+            track.commit(stamp);
+            let local = track.sample(clock.render_time(), MAX_EXTRAPOLATE_TICKS)
+                .map_or(w.local, |p| p.0);
+            overrides.set_local_override(&w.key, w.load_order, w.root, w.bone, local);
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn pose_finalize(
+    hooks: Option<Res<nvf_play::codemod_p2b::Phase2bEventQueue>>,
+    mut tracks: Local<PlayerTracks>,
+    camera: Option<Res<nvf_play::codemod_p2b::CameraLayerState>>,
+    rigs: Option<Res<crate::codemod_anim_ik::AnimIkRuntime>>,
     bridge: Option<Res<Phase4aBridge>>,
     script: Option<Res<ScriptState>>,
     player: Option<Res<Player>>,
@@ -476,9 +510,21 @@ fn pose_finalize(
     mut actors: ResMut<MotionActors>,
     mut overrides: ResMut<BoneOverrides>,
     frame: Option<ResMut<MotionFrame>>,
+    mut outgoing: Option<ResMut<crate::rider_pose::OutgoingRiderPose>>,
 ) {
     for key in actors.written.drain() {
         overrides.clear_mod(&key);
+    }
+    // The local player's claimed pose goes to the others while a mod holds it (set below).
+    let interpolate = actors.roots.contains_key(&PLAYER)
+        && (camera.as_deref().is_some_and(|c| c.has_pose_overrides())
+            || rigs.as_deref().is_some_and(|r| !r.rigs.is_empty()));
+    if !interpolate && !tracks.bones.is_empty() { *tracks = PlayerTracks::default(); }
+    if !actors.roots.contains_key(&PLAYER) || frame.as_deref().is_none_or(|f| f.suspended.contains(&PLAYER)) || bridge.is_none() || phys.is_none() || player.is_none() {
+        if tracks.feet.is_some() { *tracks = PlayerTracks::default(); }
+        if let Some(out) = outgoing.as_deref_mut().filter(|o| o.0.is_some()) {
+            out.0 = None;
+        }
     }
     let (Some(bridge), Some(player), Some(mut phys), Some(mut frame)) =
         (bridge, player, phys, frame)
@@ -488,6 +534,8 @@ fn pose_finalize(
     };
     let Some(host) = script.as_deref().and_then(nvf_play::codemods::visual_host) else {
         actors.last_writes.clear();
+        if tracks.feet.is_some() { *tracks = PlayerTracks::default(); }
+        if let Some(out) = outgoing.as_deref_mut() { out.0 = None; }
         return;
     };
     if actors.roots.is_empty() {
@@ -569,6 +617,10 @@ fn pose_finalize(
         &frame.suspended,
         Some(&posed),
     );
+    if !posed.contains_key(&PLAYER) && !actors.last_writes.contains_key(&PLAYER) {
+        if !tracks.bones.is_empty() { *tracks = PlayerTracks::default(); }
+        if let Some(out) = outgoing.as_deref_mut().filter(|out| out.0.is_some()) { out.0 = None; }
+    }
     if posed.is_empty() {
         return;
     }
@@ -639,6 +691,10 @@ fn pose_finalize(
         // The engine owns a suspended actor's pose; the mod's is dropped.
         if frame.suspended.contains(&actor) {
             actors.last_writes.remove(&actor);
+            if actor == PLAYER {
+                *tracks = PlayerTracks::default();
+                publish_player_pose(outgoing.as_deref_mut(), &[], None);
+            }
             continue;
         }
         let mut taken: HashSet<u32> = HashSet::new();
@@ -666,7 +722,9 @@ fn pose_finalize(
                     rotation: Quat::from_array(local.rot),
                     scale,
                 };
-                overrides.set_local_override(&key, load_order, p.root, bone, local);
+                if actor != PLAYER || !interpolate {
+                    overrides.set_local_override(&key, load_order, p.root, bone, local);
+                }
                 actors.written.insert(key.clone());
                 let higher_covering = owners[..idx]
                     .iter()
@@ -685,7 +743,29 @@ fn pose_finalize(
                 });
             }
         }
+        if actor == PLAYER {
+            if interpolate {
+                let clock = phys.draw_clock();
+                let stamp = hooks.as_deref().map_or(clock.tick, |q| q.answered_tick(clock.tick));
+                let feet = Vec3::from_array(player.feet);
+                if tracks.feet.replace(feet).is_some_and(|old| old.distance(feet) > nvf_play::tick_interp::TELEPORT_UNITS) {
+                    tracks.bones.clear();
+                }
+                tracks.draw(clock, stamp, &writes, &mut overrides);
+            }
+            publish_player_pose(outgoing.as_deref_mut(), &writes, skeletons.get(p.root).ok());
+        }
         actors.last_writes.insert(actor, writes);
+    }
+}
+
+/// The player's final claimed bones, for the co-op state ([`crate::rider_pose`]).
+fn publish_player_pose(outgoing: Option<&mut crate::rider_pose::OutgoingRiderPose>, writes: &[Write], skeleton: Option<&LiveSkeleton>) {
+    let Some(outgoing) = outgoing else { return };
+    let rest_of = |name: &str| skeleton.and_then(|s| s.bones().find(|(_, b)| b.name.as_deref() == Some(name)).map(|(_, b)| b.bind));
+    let pose = crate::rider_pose::pose_to_send(writes.iter().map(|w| (w.bone_name.as_str(), w.local)), rest_of);
+    if outgoing.0 != pose {
+        outgoing.0 = pose;
     }
 }
 

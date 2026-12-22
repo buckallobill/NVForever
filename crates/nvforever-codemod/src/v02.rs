@@ -46,7 +46,7 @@ pub mod bindings {
 pub use bindings::nvforever::api0_2_0::{
     ai_patrols, animations, audio_3d, combat_pipeline, dialogue_audio, events_v02,
     hud_overlay, input_camera, mod_scope, modifier_types, physics_movement, quests_world,
-    objects, rpg_economy, spatial_query, status_effects, vehicles, vfx_render, weather_sky,
+    attachments, rig_collision, objects, rpg_economy, spatial_query, status_effects, vehicles, vfx_render, weather_sky,
 };
 /// Keep the source-level NPC API while retaining the original wire import for older guests.
 pub mod content {

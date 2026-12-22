@@ -62,6 +62,7 @@ mod nif_mirror;
 mod codemod_anim;
 mod codemod_anim_ik;
 mod codemod_motion;
+mod rider_pose;
 mod codemod_motion_debug;
 mod codemod_destruct;
 mod codemod_rig;

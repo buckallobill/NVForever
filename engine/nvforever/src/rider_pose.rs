@@ -1,0 +1,196 @@
+//! A pose a mod holds on a player, as the other players' copies of it draw it.
+//!
+//! Any code mod that claims the local player's pose (a rider on a mount, a driver, a
+//! passenger) writes bone rotations on the player's body for the local game only. This
+//! module takes the final bones of that claim ([`OutgoingRiderPose`], filled by
+//! `codemod_motion`), the co-op state sends them ([`nvf_coop::net::RiderPose`]), and the
+//! receiving side lays them on the stand-in of that player ([`apply_rider_poses`]) through
+//! the same bone-override path a mod's pose uses, with the stand-in's own walking legs, foot
+//! placement and head turning set aside while it rides ([`RiderPuppets`]). Nothing here knows
+//! what a mount is: a car or a bike claim goes the same way.
+
+use std::collections::HashSet;
+
+use bevy::prelude::*;
+use nvf_assets::actor::LiveSkeleton;
+use nvf_assets::bone_overrides::{BoneOverrideSystems, BoneOverrides};
+use nvf_coop::net::{pose_bone_id, pose_bone_name, RiderPose, MAX_POSE_BONES};
+
+/// The bone whose translation carries the root offset.
+const ROOT_BONE: &str = "Bip01 Pelvis";
+/// The override key the stand-ins' poses are written under.
+const KEY: &str = "coop-rider-pose";
+
+/// The local player's claimed pose this frame, for the co-op state to send. `None` while no
+/// mod claims the player's pose.
+#[derive(Resource, Default, Debug, Clone, PartialEq)]
+pub(crate) struct OutgoingRiderPose(pub Option<RiderPose>);
+
+/// The references of the stand-ins that ride (their state says so and a pose is being laid on
+/// them): the engine's own foot placement and head turning leave them alone.
+#[derive(Resource, Default, Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RiderPuppets {
+    pub legs: HashSet<u32>,
+    pub heads: HashSet<u32>,
+    active: bool,
+}
+
+/// One bone of a body: its index, name and rest transform.
+pub(crate) type BodyBone<'a> = (u32, &'a str, Transform);
+
+/// The pose to send from the bones a mod wrote this frame: `(bone name, local transform)`.
+/// The root offset is the pelvis's translation against its rest place (`rest_of` gives a
+/// bone's rest transform by name), so the other side lays the same place whatever its
+/// animation is. Bones the wire has no id for are left out (the rest of the body keeps the
+/// engine's own animation on the other side). `None` when nothing is left.
+pub(crate) fn pose_to_send<'a>(writes: impl IntoIterator<Item = (&'a str, Transform)>, rest_of: impl Fn(&str) -> Option<Transform>) -> Option<RiderPose> {
+    let mut bones: Vec<(u8, [f32; 4])> = Vec::new();
+    let mut root = [0.0; 3];
+    for (name, local) in writes {
+        let Some(id) = pose_bone_id(name) else { continue };
+        if name == ROOT_BONE {
+            if let Some(rest) = rest_of(name) {
+                root = (local.translation - rest.translation).to_array();
+            }
+        }
+        bones.push((id, local.rotation.to_array()));
+    }
+    bones.sort_by_key(|(id, _)| *id);
+    bones.truncate(MAX_POSE_BONES);
+    RiderPose::new(root, 0.0, &bones)
+}
+
+/// The local transforms to lay on a body for `pose`: for each carried bone the body has, the
+/// pose's rotation on the transform the body has now (`current`), the root bone's place
+/// moved by the pose's root offset from its rest place.
+pub(crate) fn locals_to_lay<'a>(pose: &RiderPose, body: impl IntoIterator<Item = BodyBone<'a>>, current: impl Fn(u32) -> Option<Transform>) -> Vec<(u32, Transform)> {
+    let body: Vec<BodyBone> = body.into_iter().collect();
+    let offset = Vec3::from_array(pose.root_offset());
+    pose.bones()
+        .iter()
+        .filter_map(|pb| {
+            let name = pose_bone_name(pb.bone)?;
+            let &(index, _, rest) = body.iter().find(|(_, n, _)| *n == name)?;
+            let mut local = current(index).unwrap_or(rest);
+            let rotation = Quat::from_array(pb.rotation());
+            local.rotation = if rotation.is_finite() { rotation.normalize() } else { return None };
+            if name == ROOT_BONE {
+                local.translation = rest.translation + offset;
+            }
+            Some((index, local))
+        })
+        .collect()
+}
+
+/// Lay each riding stand-in's pose on its body, after the engine's own animation and before
+/// the overrides are applied, through the bone-override path a mod's pose uses.
+pub(crate) fn apply_rider_poses(
+    time: Res<Time>,
+    coop: Option<Res<crate::coop::Coop>>,
+    skeletons: Query<&LiveSkeleton>,
+    overrides: Option<ResMut<BoneOverrides>>,
+    mut riders: ResMut<RiderPuppets>,
+) {
+    let Some(mut overrides) = overrides else { return };
+    if !riders.active && !coop.as_deref().is_some_and(crate::coop::Coop::pose_linked) { return; }
+    overrides.clear_mod(KEY);
+    let mut riding = RiderPuppets::default();
+    if let Some(coop) = coop.filter(|c| c.pose_linked()) {
+        let now = time.elapsed_secs();
+        for (&id, root, pose) in coop.riding_poses(now) {
+            let Ok(skeleton) = skeletons.get(root) else { continue };
+            let body = skeleton.bones().filter_map(|(i, b)| Some((i, b.name.as_deref()?, b.bind)));
+            overrides.track_actor(root);
+            let laid = locals_to_lay(&pose, body, |i| overrides.local_transform(root, i));
+            for (bone, local) in laid {
+                overrides.set_local_override(KEY, 0, root, bone, local);
+            }
+            riding.active = true;
+            let actor = coop.puppet_reference(id);
+            if pose.controls_legs() { riding.legs.insert(actor); }
+            if pose.bones().iter().any(|b| pose_bone_name(b.bone) == Some("Bip01 Head")) {
+                riding.heads.insert(actor);
+            }
+        }
+    }
+    if *riders != riding {
+        *riders = riding;
+    }
+}
+
+pub(crate) struct RiderPosePlugin;
+
+impl Plugin for RiderPosePlugin {
+    fn build(&self, app: &mut App) {
+        app.init_resource::<OutgoingRiderPose>()
+            .init_resource::<RiderPuppets>()
+            .add_systems(PostUpdate, apply_rider_poses.in_set(BoneOverrideSystems::Visual));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rest() -> Vec<(String, Transform)> {
+        ["Bip01 Pelvis", "Bip01 Spine1", "Bip01 Head", "Bip01 L Thigh", "Bip01 Weapon", "Bip01 R Hand"]
+            .iter()
+            .enumerate()
+            .map(|(i, n)| (n.to_string(), Transform::from_translation(Vec3::new(0.0, i as f32, 3.0 + i as f32))))
+            .collect()
+    }
+
+    fn body(rest: &[(String, Transform)]) -> Vec<BodyBone<'_>> {
+        rest.iter().enumerate().map(|(i, (n, t))| (i as u32, n.as_str(), *t)).collect()
+    }
+
+    #[test]
+    fn a_claimed_pose_goes_across_and_lays_the_same_bones() {
+        let rest = rest();
+        let rest_of = |n: &str| rest.iter().find(|(m, _)| m == n).map(|(_, t)| *t);
+        let written = [
+            ("Bip01 Spine1", Transform::from_rotation(Quat::from_rotation_x(0.4))),
+            ("Bip01 Head", Transform::from_rotation(Quat::from_euler(EulerRot::XYZ, 0.2, -0.3, 0.9))),
+            ("Bip01 Pelvis", Transform { translation: Vec3::new(2.0, 0.0 + 0.5, 3.0 - 6.25), rotation: Quat::from_rotation_z(-1.2), scale: Vec3::ONE }),
+            ("Bip01 Weapon", Transform::from_rotation(Quat::from_rotation_y(1.0))),
+        ];
+        let pose = pose_to_send(written.iter().copied(), rest_of).unwrap();
+        assert_eq!(pose.bones().len(), 3, "a bone the wire has no id for is left out");
+        let ids: Vec<u8> = pose.bones().iter().map(|b| b.bone).collect();
+        assert!(ids.windows(2).all(|w| w[0] < w[1]), "in the table's order");
+        // Lay it on a body whose animation has moved the bones elsewhere.
+        let moved = |i: u32| Some(Transform::from_translation(Vec3::splat(9.0 + i as f32)).with_scale(Vec3::splat(1.1)));
+        let laid = locals_to_lay(&pose, body(&rest), moved);
+        assert_eq!(laid.len(), 3);
+        for (index, local) in laid {
+            let name = &rest[index as usize].0;
+            let want = written.iter().find(|(n, _)| n == name).unwrap().1;
+            assert!(want.rotation.dot(local.rotation).abs() > 0.99999, "{name}: rotation");
+            assert_eq!(local.scale, Vec3::splat(1.1), "{name}: scale as the body has it");
+            if name == ROOT_BONE {
+                assert!(local.translation.distance(want.translation) < 0.1, "root place: {:?} vs {:?}", local.translation, want.translation);
+            } else {
+                assert_eq!(local.translation, Vec3::splat(9.0 + index as f32), "{name}: its own place");
+            }
+        }
+    }
+
+    #[test]
+    fn nothing_to_send_when_no_wire_bone_was_written_or_the_pose_is_not_finite() {
+        let rest = rest();
+        let rest_of = |n: &str| rest.iter().find(|(m, _)| m == n).map(|(_, t)| *t);
+        assert!(pose_to_send([("Bip01 Weapon", Transform::IDENTITY)], rest_of).is_none());
+        assert!(pose_to_send([], rest_of).is_none());
+        let nan = Transform { translation: Vec3::NAN, ..Transform::IDENTITY };
+        assert!(pose_to_send([("Bip01 Pelvis", nan)], rest_of).is_none(), "a root that is not finite is no pose");
+    }
+
+    #[test]
+    fn a_body_missing_a_bone_skips_it() {
+        let rest = rest();
+        let pose = RiderPose::new([0.0; 3], 0.0, &[(pose_bone_id("Bip01 L Calf").unwrap(), [0.0, 0.0, 0.0, 1.0]), (pose_bone_id("Bip01 Head").unwrap(), [0.0, 0.0, 0.0, 1.0])]).unwrap();
+        let laid = locals_to_lay(&pose, body(&rest), |_| None);
+        assert_eq!(laid.len(), 1);
+        assert_eq!(laid[0].0, 2);
+    }
+}
