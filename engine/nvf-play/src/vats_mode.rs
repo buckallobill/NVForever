@@ -7331,7 +7331,7 @@ End)"#,
                     weapon: None,
                     segments: caps
                         .iter()
-                        .map(|c| PartSegment { part: c.part, limb: if c.part == 0 { fnv_combat::data::Limb::Head } else { fnv_combat::data::Limb::Torso }, a: c.a, b: c.b, radius: None })
+                        .map(|c| PartSegment { part: c.part, limb: if c.part == 0 { fnv_combat::data::Limb::Head } else { fnv_combat::data::Limb::Torso }, a: c.a, b: c.b, radius: None, fitted: false })
                         .collect(),
                 },
             );
@@ -8080,7 +8080,7 @@ End)"#,
                     weapon: None,
                     segments: caps
                         .iter()
-                        .map(|c| PartSegment { part: c.part, limb: if c.part == 0 { fnv_combat::data::Limb::Head } else { fnv_combat::data::Limb::Torso }, a: c.a, b: c.b, radius: None })
+                        .map(|c| PartSegment { part: c.part, limb: if c.part == 0 { fnv_combat::data::Limb::Head } else { fnv_combat::data::Limb::Torso }, a: c.a, b: c.b, radius: None, fitted: false })
                         .collect(),
                 },
             );
