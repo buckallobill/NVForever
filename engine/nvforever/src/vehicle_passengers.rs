@@ -32,6 +32,8 @@ use nvf_play::codemod_p2d::{
 use nvf_play::codemod_ride::{
     bike_frame_from_rotation, pillion_world_pos_bevy, RideMesh, RidePose, RideToggle,
 };
+use nvf_play::codemod_p2b::CameraLayerState;
+use nvf_play::control::{LayerPlacement, PlayerControl};
 use nvf_play::PlayerCamera;
 use nvf_play::coop_tables::{game, Tables};
 use nvf_play::coop_vehicle_seats::Msg as SeatWireMsg;
@@ -506,6 +508,8 @@ pub struct VehiclePassengersState {
     pub(crate) player_car_seat: Option<(Vec3, Quat)>,
     /// Previous local guest seat assignment `(vehicle_id, seat_index)` to detect dismount.
     guest_local_seat: Option<(u32, usize)>,
+    /// Guest only: where the scripts saw the local player's seat this frame, and where it is drawn.
+    camera_seat: Option<([f32; 3], [f32; 3])>,
     /// Last logged local/host seat assignments so enter/leave logs fire cleanly once.
     logged_player_seats: BTreeMap<u8, (u32, usize, String)>,
     /// Throttle timers for periodic pose broadcast and guest driving input.
@@ -1130,6 +1134,30 @@ fn collect_live_vehicles(
 
 // ---- Main update system ------------------------------------------------------------------
 
+/// Where seat `(vehicle_id, seat_index)` is, game space.
+fn seat_point(seat: Option<(u32, usize)>, vehicles: &[LiveVehicleInfo]) -> Option<[f32; 3]> {
+    let (id, index) = seat?;
+    let v = vehicles.iter().find(|v| v.vehicle_id == id)?;
+    Some(v.seats.get(index)?.seat_world_game)
+}
+
+/// Draw a mod's camera with the seat a co-op guest rides in ([`LayerPlacement::follow_seat`]).
+pub fn follow_guest_seat(
+    state: Res<VehiclePassengersState>,
+    layers: Option<Res<CameraLayerState>>,
+    placed: Option<ResMut<LayerPlacement>>,
+    control: Option<ResMut<PlayerControl>>,
+    player: Option<Res<Player>>,
+    mut cameras: Query<&mut Transform, With<PlayerCamera>>,
+) {
+    // Solo, on the host and on foot the camera is not touched, not even marked changed.
+    let Some(seat) = state.camera_seat else { return };
+    let (Some(layers), Some(mut placed), Some(mut control), Some(player)) = (layers, placed, control, player) else { return };
+    if let Ok(mut camera) = cameras.single_mut() {
+        placed.follow_seat(&mut camera, &mut control, &player, &layers, seat);
+    }
+}
+
 /// Drive companion boarding/following, co-op vehicle seating & remote driver input,
 /// sitting idle pose attachment, and zero-lag same-frame transform locking.
 pub fn drive_passengers(
@@ -1175,6 +1203,8 @@ pub fn drive_passengers(
         state.rig_sync.apply_remote(&mut world_p, 0.);
     }
     let mut vehicles = collect_live_vehicles(&world_p, &q.transforms, &q.parents);
+    let boarded = state.guest_local_seat;
+    let seen = seat_point(boarded, &vehicles);
 
     // 1. Handle co-op network messages (`game::VEHICLE_SEATS`).
     if is_host {
@@ -1259,6 +1289,9 @@ pub fn drive_passengers(
     if is_host || is_guest {
         vehicles = collect_live_vehicles(&world_p, &q.transforms, &q.parents);
     }
+    state.camera_seat = seen
+        .zip(seat_point(boarded, &vehicles))
+        .filter(|_| is_guest && state.guest_local_seat == boarded);
 
     // 2. Solo & host: track player driver seats and run companion boarding + follow-on-foot.
     if !is_guest {

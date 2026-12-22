@@ -830,6 +830,8 @@ pub struct CameraLayerState {
     /// Each pose layer's writes by the step they answer, so the drawn camera can sit between
     /// the steps ([`CameraLayerState::resolve_pose_drawn`]). `pose_layers` stays the newest.
     pose_tracks: BTreeMap<ModLayerKey, TickTrack<CameraPoseLayer>>,
+    /// Pose-layer writes so far.
+    pose_writes: u64,
     roll_rad: ScalarLayers,
     fov_offset_deg: ScalarLayers,
     fov_multiplier: ScalarLayers,
@@ -853,6 +855,11 @@ impl CameraLayerState {
 
     pub fn has_pose_overrides(&self) -> bool {
         !self.pose_layers.is_empty()
+    }
+
+    /// Changes whenever a mod writes a pose layer, even with the same values.
+    pub(crate) fn pose_writes(&self) -> u64 {
+        self.pose_writes
     }
 
     /// True when any active camera layer (weight > 0) locks player locomotion input.
@@ -933,6 +940,7 @@ impl CameraLayerState {
             };
             self.pose_tracks.entry(key.clone()).or_default().write(layer.clone());
             self.pose_layers.insert(key.clone(), layer);
+            self.pose_writes = self.pose_writes.wrapping_add(1);
         } else {
             self.pose_layers.remove(&key);
             self.pose_tracks.remove(&key);

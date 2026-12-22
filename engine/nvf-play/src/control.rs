@@ -147,6 +147,32 @@ pub struct LayerPlacement {
     pub(crate) orbit: Option<OrbitPlacement>,
     pub(crate) direct: Option<(Vec3, Quat, bool)>,
     pub(crate) target: Option<[f32; 3]>,
+    /// Where a layer's eye put the camera this frame, before any shake.
+    eye: Option<(Vec3, Quat)>,
+    seat_eye: Option<SeatEye>,
+}
+
+/// A layer's eye as last written, and the co-op guest's seat the mod saw as it wrote it.
+#[derive(Debug, Clone, Copy)]
+struct SeatEye {
+    writes: u64,
+    eye: [f32; 3],
+    seat: [f32; 3],
+    /// The eye moves along with the seat (a mod's fixed camera does not).
+    follows: bool,
+}
+
+impl SeatEye {
+    fn written(last: Option<Self>, writes: u64, eye: [f32; 3], seat: [f32; 3]) -> Self {
+        let Some(last) = last else { return Self { writes, eye, seat, follows: false } };
+        if last.writes == writes {
+            return last;
+        }
+        let rode = crate::tick_interp::dist3(last.seat, seat);
+        // A seat that stood still between two writes says nothing new.
+        let follows = if rode > 0.01 { crate::tick_interp::dist3(last.eye, eye) >= rode * 0.5 } else { last.follows };
+        Self { writes, eye, seat, follows }
+    }
 }
 
 fn place_direct(t: &mut Transform, op: [f32; 3], target: Option<[f32; 3]>, p: &Player) {
@@ -202,6 +228,39 @@ impl LayerPlacement {
         let Some(op) = pose.override_pos else { return };
         let target = pose.look_at.or(pose.world_target);
         if !pose.lock_player_movement || aimed != target.is_some() { return; }
+        let shake = rotation.inverse() * camera.rotation;
+        place_direct(camera, op, target, player);
+        self.eye = Some((camera.translation, camera.rotation));
+        camera.rotation *= shake;
+        self.target = target.or(Some(op));
+        control.crosshair = Crosshair::layer_eye(pose, player.heading, player.pitch, player.eye());
+    }
+
+    /// A co-op guest's vehicle is drawn from the host's poses, on their clock and after the
+    /// scripts ran, so a mod's camera drawn on the steps' clock jumps about its rider. An eye
+    /// that follows the seat takes the newest write instead, moved by what the seat moved
+    /// since the mod saw it. `seen`: the seat as the scripts found it this frame; `drawn`: as
+    /// it is drawn.
+    pub fn follow_seat(
+        &mut self,
+        camera: &mut Transform,
+        control: &mut PlayerControl,
+        player: &Player,
+        layers: &crate::codemod_p2b::CameraLayerState,
+        (seen, drawn): ([f32; 3], [f32; 3]),
+    ) {
+        let mut pose = layers.resolve_pose(control.distance);
+        let Some(op) = pose.override_pos else { return };
+        let written = SeatEye::written(self.seat_eye, layers.pose_writes(), op, seen);
+        self.seat_eye = Some(written);
+        let Some((pos, rotation)) = self.eye.take() else { return };
+        // A free or scripted camera that took over keeps the view.
+        if !written.follows || camera.translation != pos {
+            return;
+        }
+        let carry = |p: [f32; 3]| -> [f32; 3] { std::array::from_fn(|i| p[i] + drawn[i] - written.seat[i]) };
+        let (op, target) = (carry(op), pose.look_at.or(pose.world_target).map(carry));
+        pose.override_pos = Some(op);
         let shake = rotation.inverse() * camera.rotation;
         place_direct(camera, op, target, player);
         camera.rotation *= shake;
@@ -1929,6 +1988,7 @@ pub fn place_camera(
     if let Some(frame) = placed.as_deref_mut() {
         frame.direct = None;
         frame.orbit = None;
+        frame.eye = None;
         frame.target = player.as_deref().map(Player::eye);
     }
     // Say which line the crosshair follows when it changes (smoke tests read it).
@@ -1993,6 +2053,7 @@ pub fn place_camera(
         place_direct(&mut t, op, target, &p);
         if let Some(frame) = placed.as_deref_mut() {
             frame.target = target.or(Some(op));
+            frame.eye = Some((t.translation, t.rotation));
             if pose_mod.is_some_and(|pm| pm.lock_player_movement) {
                 frame.direct = Some((t.translation, t.rotation, target.is_some()));
             }
@@ -2722,7 +2783,7 @@ mod tests {
                 shoulder: [70.0, -25.0], distance: 260.0, collides: false,
                 pose: layers.resolve_pose_drawn(control.distance, Some(clock)),
             }),
-            direct: None,
+            ..default()
         };
         layers.commit_ticks(12);
         frame.refresh_orbit(&mut camera, &mut control, &layers, &mut phys, clock);
@@ -2767,6 +2828,7 @@ mod tests {
             place_direct(&mut camera, op, pose.look_at, &player);
             let mut frame = LayerPlacement {
                 orbit: None, direct: Some((camera.translation, camera.rotation, true)), target: pose.look_at,
+                ..default()
             };
             let shake = Quat::from_rotation_z(0.02);
             camera.rotation *= shake;
@@ -2782,6 +2844,45 @@ mod tests {
         }
         assert_eq!(early, [120.0, 140.0, 150.0, 170.0, 175.0]);
         assert_eq!(drawn, [125.0, 140.0, 155.0, 170.0, 175.0]);
+    }
+
+    /// A guest's vehicle steps with the host's packets: the mod's eye keeps its place beside
+    /// the drawn seat every frame, and a camera fixed in the world stays where it is.
+    #[test]
+    fn a_guests_camera_layer_stays_with_the_drawn_seat() {
+        use crate::codemod_p2b::{CameraLayerSpec, CameraLayerState};
+        let player = Player {
+            heading: 0.0, pitch: 0.0, feet: [0.0; 3], eye_height: 60.0,
+            body_eye: None, body_view: None, placed: None,
+        };
+        // The seat as drawn, frame by frame: held between packets, then a leap.
+        let seats = [0.0_f32, 0.0, 20.0, 20.0, 95.0, 95.0, 95.0, 170.0, 230.0];
+        for fixed in [false, true] {
+            let mut control = PlayerControl::default();
+            let mut layers = CameraLayerState::default();
+            let mut frame = LayerPlacement::default();
+            for (i, pair) in seats.windows(2).enumerate() {
+                let (seen, drawn) = (pair[0], pair[1]);
+                // Placed early this frame, off by whatever the steps' clock made of it.
+                let early = Vec3::new(seen - 300.0, 0.0, 0.0);
+                let shake = Quat::from_rotation_z(0.02);
+                let mut camera = Transform::from_translation(early).with_rotation(shake);
+                frame.eye = Some((early, Quat::IDENTITY));
+                let x = if fixed { 40.0 } else { seen };
+                assert!(layers.set_layer("mod", "eye", CameraLayerSpec {
+                    override_pos: Some([x, -20.0, 50.0]), look_at: Some([x, 200.0, 50.0]), ..Default::default()
+                }));
+                let seat = ([seen, 0.0, 0.0], [drawn, 0.0, 0.0]);
+                frame.follow_seat(&mut camera, &mut control, &player, &layers, seat);
+                // The first move shows that the eye follows; before it there is nothing to go by.
+                if fixed || i < 2 {
+                    assert_eq!(camera.translation, early, "frame {i}");
+                } else {
+                    assert_eq!(camera.translation, space::to_bevy([drawn, -20.0, 50.0]), "frame {i}");
+                    assert!(camera.rotation.abs_diff_eq(space::look_rotation(0.0, 0.0) * shake, 1e-5));
+                }
+            }
+        }
     }
 
     #[test]
