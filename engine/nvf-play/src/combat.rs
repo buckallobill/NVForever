@@ -212,6 +212,9 @@ pub struct WeaponAnim {
     /// Set by combat: how fast the draw and holster clips play (the Equip Speed perks:
     /// Quick Draw); the draw and holster take the same share of time. 0: read as 1.
     pub equip_rate: f32,
+    /// Asked for by scripts (`SetNextHolsterSpeed`): the next holster's own speed, over
+    /// `equip_rate`; the body times and plays that holster by it.
+    pub holster_speed: fnv_actor::player_clips::HolsterSpeed,
     /// Counted up by combat when a round-by-round reload starts on a round: the body
     /// plays the reload clip from its start (a reload count plays the opening clip).
     pub reload_rounds: u32,

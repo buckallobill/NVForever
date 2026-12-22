@@ -675,7 +675,7 @@ pub fn enforce_locks(
 /// (IsSneaking) every frame; movement is told by detection (`nvforever` `detection.rs`).
 /// First JIP's ToggleFirstPerson and TogglePlayerSneaking take effect
 /// (`fnv_game::nvse_gaps`), and the scripted draws and holsters (`fnv_game::nvse_hud`).
-pub fn tell_scripts(mut control: ResMut<PlayerControl>, mut script: Option<ResMut<crate::script::ScriptState>>, mut held_sneak: Option<ResMut<HeldSneakInput>>) {
+pub fn tell_scripts(mut control: ResMut<PlayerControl>, mut script: Option<ResMut<crate::script::ScriptState>>, mut held_sneak: Option<ResMut<HeldSneakInput>>, mut weapon: Option<ResMut<crate::combat::WeaponAnim>>) {
     let Some(rt) = script.as_deref_mut().and_then(|s| s.rt.as_mut()) else { return };
     let g = &mut rt.game;
     if let Some(first) = g.gaps.view_request.take() {
@@ -684,6 +684,10 @@ pub fn tell_scripts(mut control: ResMut<PlayerControl>, mut script: Option<ResMu
     if let Some(sneak) = g.gaps.sneak_request.take() {
         control.sneak = sneak;
         if let Some(held) = held_sneak.as_deref_mut() { held.record_base(sneak); }
+    }
+    // Before the holsters below, so one asked with its speed starts at that speed.
+    if let Some(speed) = g.gaps.holster_speed_request.take() {
+        weapon.iter_mut().for_each(|w| w.holster_speed.ask(speed));
     }
     // SetWeaponOut and HolsterWeapon on the player (`fnv_game::nvse_hud`); an NPC's draw
     // follows the rule the engine draws by, which SetWeaponOut 1 holds.

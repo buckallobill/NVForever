@@ -3830,6 +3830,8 @@ mod phase3h_tests;
 #[cfg(test)]
 mod camera_pov_tests;
 #[cfg(test)]
+mod holster_speed_tests;
+#[cfg(test)]
 mod phase4a_tests;
 #[cfg(test)]
 mod phase4b_tests;

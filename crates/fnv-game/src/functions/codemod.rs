@@ -235,7 +235,8 @@ impl Game<'_> {
     /// `ToggleFirstPerson 1/0` asks the engine for first or third person (the same ask the
     /// NVSE function makes, taken in `nvf_play::control::tell_scripts`). The getter is the
     /// ordinary `IsPC1stPerson`, which reads the view the engine last showed, so a view
-    /// asked for this frame reads back from the next.
+    /// asked for this frame reads back from the next. `SetNextHolsterSpeed speed` files how
+    /// fast the player's next holster plays, taken at the same place.
     fn player_view_call(&mut self, name: &str, args: &[XVal]) -> Option<Result<XVal, String>> {
         match name {
             "togglefirstperson" => {
@@ -245,6 +246,14 @@ impl Game<'_> {
                     Some(_) => return Some(Err("ToggleFirstPerson takes 0 or 1".to_string())),
                 };
                 self.gaps.view_request = Some(first);
+                Some(Ok(XVal::from_value(Value::ZERO)))
+            }
+            "setnextholsterspeed" => {
+                let speed = match args.first() {
+                    Some(XVal::Num(n)) if n.is_finite() && *n > 0.0 => *n as f32,
+                    _ => return Some(Err("SetNextHolsterSpeed takes a speed above 0".to_string())),
+                };
+                self.gaps.holster_speed_request = Some(speed);
                 Some(Ok(XVal::from_value(Value::ZERO)))
             }
             _ => None,

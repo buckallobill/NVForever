@@ -262,6 +262,7 @@ fn neutral_frame(dt: f32) -> Frame {
         reload_rate: 1.0,
         attack_rate: 1.0,
         equip_rate: 1.0,
+        holster_speed: 1.0,
         spin_now: false,
         wind_now: false,
         throw_held: false,

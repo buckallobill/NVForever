@@ -99,6 +99,9 @@ pub struct GapsState {
     /// ToggleFirstPerson's and TogglePlayerSneaking's asks, for the engine to take.
     pub view_request: Option<bool>,
     pub sneak_request: Option<bool>,
+    /// SetNextHolsterSpeed's ask, for the engine to take: how fast the player's next
+    /// holster plays (`fnv_actor::player_clips::HolsterSpeed`).
+    pub holster_speed_request: Option<f32>,
     /// JohnnyGuitar's actor value change handlers: (the function, the code it waits for,
     /// whether it takes the values as they are rather than rounded: flag bit 0).
     pub av_handlers: Vec<(XVal, Option<u16>, bool)>,

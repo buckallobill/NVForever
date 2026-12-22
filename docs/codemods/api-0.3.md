@@ -239,6 +239,14 @@ and the [Render FX design](../design/code-mods-0.3.md) for the budgets and
   granted), never an error. `camera.get_pov()` returns `"first"` or `"third"` (as the engine last
   showed it: a request filed this frame reads back from the next), or `nil` when unavailable. A mod that goes third
   person on mount reads `get_pov()` first and restores it on dismount.
+- **Quicker next holster (`SetNextHolsterSpeed`, Luau, through `script.call`):**
+  `script.call("SetNextHolsterSpeed", nil, { 2 })` plays the local player's next holster
+  twice as fast, first and third person, and the weapon counts as holstered that much
+  sooner. The speed is held to 0.25 to 4, applies to that one holster only, and is dropped
+  if no holster starts within 1 second, so call it just before (or with) the call that puts
+  the weapon away. It needs `script.functions` and `game.write`. It raises a Luau error
+  when refused or on a build without it: wrap it in `pcall`. Other players see the holster
+  at its usual speed [design].
 
 ## Clean-room & packaging rules
 

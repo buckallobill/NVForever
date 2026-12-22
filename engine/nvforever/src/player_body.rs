@@ -4002,6 +4002,9 @@ struct Frame {
     /// (`nvf_play::combat::WeaponAnim::attack_rate`, `equip_rate`).
     attack_rate: f32,
     equip_rate: f32,
+    /// How much faster than usual the holster playing now goes (`equip_rate` has it
+    /// already); 1 with none.
+    holster_speed: f32,
     /// The weapon starts to spin up this frame: its attack clip plays from the start.
     spin_now: bool,
     /// A pull starts a shot that leaves at the clip's `Hit` key (a throw's release): the
@@ -4203,7 +4206,9 @@ fn pose_rig(rig: &mut Rig, f: &Frame, events: &[HandEvent], posed: Posed, ctx: &
             HandEvent::StartHolster => {
                 if let Some(c) = &put_away {
                     let warped = f.inertia && rig.view == View::First && f.equip_at.is_some();
-                    let l = rig.animator.restart(&c.clip, TAG_EQUIP, 1.0, Mode::Once, if warped { 0.0 } else { c.fade() });
+                    // A quicker holster blends in as much quicker: the hand is as far along
+                    // the clip when the weapon leaves it.
+                    let l = rig.animator.restart(&c.clip, TAG_EQUIP, 1.0, Mode::Once, if warped { 0.0 } else { c.fade() / f.holster_speed });
                     rig.animator.layers[l].rate = f.equip_rate;
                     if warped {
                         rig.animator.smooth_jump();
@@ -4494,7 +4499,8 @@ fn pose_rig(rig: &mut Rig, f: &Frame, events: &[HandEvent], posed: Posed, ctx: &
         }
     };
     for (c, tag, w, mode) in want.iter().filter(|_| !covered) {
-        let fade = if *tag == TAG_HOLSTER { 0.0 } else { fade_for(*tag).unwrap_or_else(|| c.fade()) };
+        let quicker = if *tag == TAG_EQUIP { f.holster_speed } else { 1.0 };
+        let fade = if *tag == TAG_HOLSTER { 0.0 } else { fade_for(*tag).unwrap_or_else(|| c.fade() / quicker) };
         let l = a.want(&c.clip, *tag, *w, *mode, fade);
         if *tag == TAG_EQUIP {
             a.layers[l].rate = f.equip_rate;
@@ -6016,6 +6022,8 @@ fn drive_body(
     let (time, real) = time;
     // Turbo slows the world's clock, not the player's clips (magic-archetypes.md §2).
     let dt = time.delta_secs() * turbo.as_deref().map_or(1.0, |t| t.0);
+    // Ahead of the ride and furniture returns below, so an asked speed expires there too.
+    anim.holster_speed.tick(dt);
     // The player's own aim (the aim clips, the true iron sights, the body squaring to the
     // view, the arms' sway down the sights): on the real clock while VATS mode marks, at
     // its usual pace with the world slowed (#6873, vats-mode.md §4, §11.5).
@@ -6294,9 +6302,15 @@ fn drive_body(
         fnv_actor::player_clips::Transition { length, switch_at }
     };
     let (draw_t, away_t) = (quick(draw_t, draw_c.as_ref()), quick(away_t, away_c.as_ref()));
+    // A script's speed for this holster: its length and hand-over come that much sooner.
+    let asked = anim.holster_speed.speed();
+    let away_t = fnv_actor::player_clips::Transition { length: away_t.length / asked, switch_at: away_t.switch_at / asked };
     let want_out = control.weapon_out && stance != Stance::Swim;
     let mut events = std::mem::take(&mut m.events);
     m.hands.update(want_out, dt, draw_t, away_t, &mut events);
+    let holstering = m.hands.phase == WeaponPhase::Holstering;
+    anim.holster_speed.follow(holstering);
+    let holster_speed = if holstering { anim.holster_speed.speed() } else { 1.0 };
     let equip_at = match m.hands.phase {
         WeaponPhase::Drawing if warped && draw_t.length > 0.0 => Some(equip_curve(m.hands.time / draw_t.length)),
         WeaponPhase::Holstering if warped && away_t.length > 0.0 => Some(equip_curve(m.hands.time / away_t.length)),
@@ -6475,7 +6489,8 @@ fn drive_body(
         reload_round_now,
         reload_rate: if anim.reload_rate > 0.0 { anim.reload_rate } else { 1.0 },
         attack_rate: if anim.attack_rate > 0.0 { anim.attack_rate } else { 1.0 },
-        equip_rate: eq,
+        equip_rate: eq * holster_speed,
+        holster_speed,
         spin_now,
         wind_now,
         throw_held: anim.throw_held,
