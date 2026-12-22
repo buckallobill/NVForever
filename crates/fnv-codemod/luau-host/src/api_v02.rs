@@ -3224,6 +3224,11 @@ fn parse_quat_luau(v: &Value, field: &str) -> Result<vehicles::Quat> {
 }
 
 fn quat_to_table(lua: &Lua, q: vehicles::Quat) -> Result<Table> {
+    let vehicles::Quat { x, y, z, w } = q;
+    base_quat_to_table(lua, Quat { x, y, z, w })
+}
+
+fn base_quat_to_table(lua: &Lua, q: Quat) -> Result<Table> {
     let t = lua.create_table()?;
     t.set("x", q.x)?;
     t.set("y", q.y)?;
@@ -3627,9 +3632,9 @@ fn install_vehicles(lua: &Lua) -> Result<()> {
                         if let Some(pos) = m.view_position {
                             out.set("view_position", vec3_table(lua, pos)?)?;
                         }
-                        out.set("seat_rotation", quat_to_table(lua, m.seat_rotation)?)?;
+                        out.set("seat_rotation", base_quat_to_table(lua, m.seat_rotation)?)?;
                         if let Some(rot) = m.view_rotation {
-                            out.set("view_rotation", quat_to_table(lua, rot)?)?;
+                            out.set("view_rotation", base_quat_to_table(lua, rot)?)?;
                         }
                     }
                 }
