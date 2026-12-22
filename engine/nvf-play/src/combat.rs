@@ -6324,7 +6324,8 @@ fn remote_hits(
         // nothing there: this player's armour takes its part here, as an explosion's
         // damage meets it (`fly`).
         if let (FormId::PLAYER_REF, Some(c)) = (hit.target, combat.as_deref()) {
-            let (dt, dr) = target_armor(c, script.as_deref_mut(), &mut sim, FormId::PLAYER_REF);
+            // Of the place struck where DT and DR are localized, as a hit of this game's own.
+            let (dt, dr) = target_armor_for_zone(c, script.as_deref_mut(), &mut sim, FormId::PLAYER_REF, Some(relayed_zone(&hit)));
             let mitigate = |damage: f32| (damage - dt).max(damage * c.tuning.dt_floor) * (1.0 - dr.clamp(0.0, c.rules.max_armor_rating) / 100.0);
             dealt = mitigate(hit.dealt);
             through = mitigate(hit.dealt / relayed_part_multiplier(c, parts.as_deref(), &hit));
