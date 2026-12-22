@@ -792,4 +792,90 @@ mod tests {
     fn the_lane_frame_limit_is_the_codecs() {
         assert_eq!(VOICE_FRAME_MAX, 512);
     }
+
+    /// A received voice's playback asset follows its speaker and the Sound occlusion setting.
+    #[test]
+    fn a_voice_behind_a_wall_is_muffled_only_with_sound_occlusion_on() {
+        use crate::audio_decide::AudioPipeline;
+        use crate::coop_mates::Mate;
+        use crate::occlusion::{occlude, Occlusion};
+        use crate::phys::PhysState;
+        use crate::sfx::SfxSettings;
+        use fnv_collide::{CollisionObject, Iso, Motion, Shape};
+        use fnv_phys::{layers, PhysParams, PhysWorld};
+
+        // A static wall across the x axis: x 490 to 510, y -400 to 400, z -300 to 500.
+        let mut world = PhysWorld::new(PhysParams::default());
+        let wall = CollisionObject {
+            node: None,
+            node_block: 0,
+            node_transform: Iso::IDENTITY,
+            body_transform: Iso::IDENTITY,
+            motion: Motion::Static,
+            layer: layers::STATIC,
+            mass: 0.0,
+            friction: 0.5,
+            restitution: 0.0,
+            shape: Shape::Box { half_extents: [10.0, 400.0, 400.0] }.into(),
+            shell: 0.0,
+            material: None,
+            wind: false,
+        };
+        world.add_ref(&fnv_phys::RefPose { form_id: 1, position: [500.0, 0.0, 100.0], rotation: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0], scale: 1.0 }, &[wall]);
+        let mut phys = PhysState::default();
+        *phys.world = world;
+        let player = Player { heading: 0.0, pitch: 0.0, eye_height: 64.0, feet: [0.0; 3], body_eye: None, body_view: None, placed: None };
+        let mut app = App::new();
+        app.insert_resource(phys)
+            .insert_resource(player)
+            .init_resource::<Time<Real>>()
+            .init_resource::<SfxSettings>()
+            .init_resource::<Occlusion>()
+            .init_resource::<AudioPipeline>()
+            .init_resource::<Remotes>()
+            .init_resource::<VoiceStatus>()
+            .init_resource::<Assets<Panned<VoiceStream>>>()
+            .insert_resource(VoiceChat { enabled: true, ..default() })
+            .insert_resource(SocialMates {
+                me: Some(1),
+                mates: vec![Mate { id: 2, here: true, feet: [1000.0, 0.0, 0.0], ..default() }],
+                ..default()
+            })
+            .add_message::<VoiceIn>()
+            .add_systems(Update, hear)
+            .add_systems(PostUpdate, occlude);
+
+        let mut encoder = codec::Encoder::new().unwrap();
+        for seq in 0..u16::try_from(jitter::TARGET + 2).unwrap() {
+            let data = encoder.encode(&[0; codec::FRAME]).unwrap();
+            app.world_mut().write_message(VoiceIn { player: 2, seq, data });
+        }
+        let tick = |app: &mut App| {
+            app.world_mut().resource_mut::<Time<Real>>().advance_by(std::time::Duration::from_millis(20));
+            app.update();
+        };
+
+        tick(&mut app);
+        let entity = app.world().resource::<Remotes>().by_player[&2].entity.unwrap();
+        let audio = app.world().get::<AudioPlayer<Panned<VoiceStream>>>(entity).unwrap();
+        let assets = app.world().resource::<Assets<Panned<VoiceStream>>>();
+        let pan = assets.get(&audio.0).unwrap().pan.clone();
+        assert_eq!(pan.muffle(), 0.0, "off by default: clear behind the wall");
+
+        app.world_mut().resource_mut::<SfxSettings>().occlusion = true;
+        tick(&mut app);
+        assert_eq!(pan.muffle(), 1.0, "behind the wall: muffled");
+
+        app.world_mut().resource_mut::<SocialMates>().mates[0].feet[0] = -1000.0;
+        tick(&mut app);
+        assert_eq!(pan.muffle(), 0.0, "the same voice in open air: clear");
+
+        app.world_mut().resource_mut::<SocialMates>().mates[0].feet[0] = 1000.0;
+        tick(&mut app);
+        assert_eq!(pan.muffle(), 1.0, "back behind the wall: muffled");
+
+        app.world_mut().resource_mut::<SfxSettings>().occlusion = false;
+        tick(&mut app);
+        assert_eq!(pan.muffle(), 0.0, "switched off behind the wall: clear again");
+    }
 }
