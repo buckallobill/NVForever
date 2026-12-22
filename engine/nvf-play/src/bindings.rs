@@ -2162,6 +2162,20 @@ pub struct ControlHold {
     /// The glance is up: its input mode holds every control but walking and the few that
     /// leave the game ([`ControlHold::glance_keeps`]).
     pub glance: bool,
+    /// Real-time V.A.T.S. is on (`crate::vats_mode`'s `realtime`): B on a controller leaves
+    /// it, so the controls bound to B are held back meanwhile ([`on_button`]) [design: the
+    /// fork owner 2026-12-11, "B just leaves VATS"].
+    pub pad_back: bool,
+}
+
+/// Whether a controller binding acts on `button`: pressed, held, tapped twice, or as a
+/// combo's second button.
+pub fn on_button(binding: Option<PadBinding>, button: GamepadButton) -> bool {
+    match binding {
+        Some(PadBinding::Press(PadInput::Button(b)) | PadBinding::Hold(b) | PadBinding::Double(b)) => b == button,
+        Some(PadBinding::Combo { button: b, .. }) => b == button,
+        _ => false,
+    }
 }
 
 impl ControlHold {
@@ -2435,6 +2449,7 @@ impl ControlInput<'_, '_> {
             && !(crate::kill_cam::move_during() && matches!(c, Control::Forward | Control::Back | Control::SlideLeft | Control::SlideRight | Control::Run | Control::AlwaysRun | Control::AutoMove)))
             // The glance's own buttons on a controller ([`ControlHold`]).
             || self.hold.as_ref().is_some_and(|h| h.holds(c, self.controller()))
+            || self.hold.as_ref().is_some_and(|h| h.pad_back && self.controller() && on_button(self.bindings.pad_binding(c), GamepadButton::East))
             || self.ask.0.as_ref().is_some_and(|a| a.holds(&self.bindings, c))
             // The controller's classic V.A.T.S. screen's own buttons (#9251).
             || self.screen.as_ref().is_some_and(|s| s.holds(&self.bindings, c))
@@ -2740,6 +2755,19 @@ mod tests {
         assert!(pad.holds(Control::Hotkey1, true) && pad.holds(Control::Jump, true));
         assert!(!pad.holds(Control::Hotkey1, false), "the keyboard keeps its hotkeys");
         assert!(!pad.holds(Control::Forward, true), "the glance walks on");
+    }
+
+    #[test]
+    fn real_time_vats_holds_back_what_is_bound_to_b() {
+        use GamepadButton::{East, North, South};
+        assert!(on_button(Some(PadBinding::Press(PadInput::Button(East))), East));
+        assert!(on_button(Some(PadBinding::Hold(East)), East));
+        assert!(on_button(Some(PadBinding::Double(East)), East));
+        assert!(on_button(Some(PadBinding::Combo { modifier: North, button: East }), East));
+        assert!(!on_button(Some(PadBinding::Combo { modifier: East, button: South }), East), "B only held as a modifier");
+        assert!(!on_button(Some(PadBinding::Press(PadInput::Button(South))), East));
+        assert!(!on_button(Some(PadBinding::BuiltIn), East));
+        assert!(!on_button(None, East));
     }
 
     #[test]

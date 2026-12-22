@@ -709,7 +709,7 @@ pub fn masked_keys(bindings: &crate::bindings::Bindings) -> Vec<KeyCode> {
 /// game, while it is up; its own buttons on a controller; and the keys its pages do not see.
 pub(super) fn hold_controls(pip: Res<PipBoy>, bindings: Res<crate::bindings::Bindings>, mut hold: ResMut<ControlHold>, mut keys: ResMut<crate::pad::LiveKeys>) {
     let up = pip.live && pip.open();
-    let want = ControlHold { glance_pad: up && bindings.device == crate::bindings::InputDevice::Controller, glance: up };
+    let want = ControlHold { glance_pad: up && bindings.device == crate::bindings::InputDevice::Controller, glance: up, ..*hold };
     if *hold != want {
         *hold = want;
     }
