@@ -129,6 +129,8 @@ pub const FAMILY: u32 = 256;
 pub const CHAT_FEATURE: u32 = features::CHAT;
 /// The guest and host agreed to casino weapon checks.
 pub const WEAPON_CHECK_FEATURE: u32 = features::WEAPON_CHECK;
+/// Temporary scene placements with guest-local base identities.
+pub const SCENE_CLONES_FEATURE: u32 = features::SCENE_CLONES;
 
 pub const MAX_GUESTS: usize = 5;
 pub const SEND_HZ: u32 = 20;
