@@ -1019,6 +1019,11 @@ pub struct Ai {
     /// wall or a closed door between ([`Game::greet_sight`]), logged once until they talk
     /// or the line clears.
     pub(crate) unseen_greets: std::collections::BTreeSet<FormId>,
+    /// Where each actor in [`Ai::unseen_greets`] last set off to close in on the player
+    /// ([`Ai::close_in_unseen`]): the player's spot then and the actor's feet. A way that
+    /// ends no nearer (a player the navmesh cannot reach, snapped onto it within
+    /// `fnv_nav::path::SNAP_RADIUS`) is not planned again from the same spot during that approach.
+    pub(crate) closed_in: BTreeMap<FormId, (Place, [f32; 3])>,
     /// Actors waiting for the player to step into their Dialogue package's trigger
     /// location ([`AiEvent::AwaitsTrigger`]), logged once until they talk.
     awaiting_trigger: std::collections::BTreeSet<FormId>,
@@ -1210,7 +1215,7 @@ fn usable_bearing(from: [f32; 3], to: [f32; 3]) -> bool {
 
 impl Ai {
     pub fn new(cfg: AiConfig) -> Ai {
-        Ai { cfg, agents: BTreeMap::new(), codemod_directives: BTreeMap::new(), events: Vec::new(), taken: BTreeMap::new(), markers: BTreeMap::new(), furniture: Default::default(), social: Default::default(), low: BTreeMap::new(), process_stats: Default::default(), far: Default::default(), coming: Default::default(), loaded: None, speeds: BTreeMap::new(), sidesteppers: Default::default(), paces: BTreeMap::new(), nav_bodies: BTreeMap::new(), applied_switches: None, applied_locks: None, withheld_locks: Vec::new(), applied_obstacles: None, applied_presence: None, applied_minimal_use: None, presence_index: None, closing_doors: Vec::new(), locked_doors: Vec::new(), unseen_greets: Default::default(), awaiting_trigger: Default::default(), talk_ended: BTreeMap::new(), restrained: Default::default(), woken: Default::default(), unseated: Default::default(), columns: BTreeMap::new(), script_moved: BTreeMap::new(), restored: BTreeMap::new(), stalled: BTreeMap::new() }
+        Ai { cfg, agents: BTreeMap::new(), codemod_directives: BTreeMap::new(), events: Vec::new(), taken: BTreeMap::new(), markers: BTreeMap::new(), furniture: Default::default(), social: Default::default(), low: BTreeMap::new(), process_stats: Default::default(), far: Default::default(), coming: Default::default(), loaded: None, speeds: BTreeMap::new(), sidesteppers: Default::default(), paces: BTreeMap::new(), nav_bodies: BTreeMap::new(), applied_switches: None, applied_locks: None, withheld_locks: Vec::new(), applied_obstacles: None, applied_presence: None, applied_minimal_use: None, presence_index: None, closing_doors: Vec::new(), locked_doors: Vec::new(), unseen_greets: Default::default(), closed_in: BTreeMap::new(), awaiting_trigger: Default::default(), talk_ended: BTreeMap::new(), restrained: Default::default(), woken: Default::default(), unseated: Default::default(), columns: BTreeMap::new(), script_moved: BTreeMap::new(), restored: BTreeMap::new(), stalled: BTreeMap::new() }
     }
 
     /// Give the AI what the assets say about furniture and skeletons ([`crate::furniture`]),
@@ -2770,6 +2775,7 @@ impl Ai {
         }
         // A target that is nowhere, gone or dead: the actor waits where it is.
         let Some(target) = target else {
+            self.closed_in.remove(&actor);
             if matches!(phase, Talking::Approaching { .. }) {
                 let a = self.agents.get_mut(&actor).expect("listed");
                 a.walker.follower = None;
@@ -2808,15 +2814,16 @@ impl Ai {
                 // stands, once (its end script then holds the doorway's evp).
                 let recent = self.talk_ended.get(&actor).is_some_and(|&t| game.time - t < TRIGGER_AGAIN_SECONDS);
                 let awaits = on_the_spot && talk.control_target && talk.target == FormId::PLAYER_REF && talk.trigger.has_room(game) && !recent;
-                if near && triggered {
+                if near && (triggered || (on_the_spot && !awaits)) {
                     self.awaiting_trigger.remove(&actor);
                     self.talk_start(game, actor, package, &talk, away);
+                    if !stays {
+                        self.close_in_unseen(game, nav, actor, package, &talk, target);
+                    }
                 } else if near && awaits {
                     if self.awaiting_trigger.insert(actor) {
                         self.log(game, actor, AiEvent::AwaitsTrigger { package, away });
                     }
-                } else if near && on_the_spot {
-                    self.talk_start(game, actor, package, &talk, away);
                 } else if triggered && !stays && !self.no_way_pending(game, actor, package, talk.target) {
                     // Not while it waits to try again after a way not found (#7047).
                     self.approach(game, nav, actor, package, &talk, target, true);
@@ -2831,6 +2838,10 @@ impl Ai {
                 if near || (!travelling && !moved) {
                     // Near enough, or as near as the navmesh lets it get.
                     self.talk_start(game, actor, package, &talk, away);
+                    // Stopped short of a player it cannot see: closer, once a replan is due.
+                    if !stays && !travelling && game.time >= replan && away > self.cfg.arrive {
+                        self.close_in_unseen(game, nav, actor, package, &talk, target);
+                    }
                 } else if moved && game.time >= replan {
                     self.approach(game, nav, actor, package, &talk, target, false);
                 }
@@ -3141,6 +3152,7 @@ impl Ai {
     /// A Dialogue package's actor at `feet` goes to its wait location, or waits there when
     /// it is there already.
     fn talk_to_wait(&mut self, game: &mut Game, nav: &NavGraph, actor: FormId, package: FormId, talk: &Talk, feet: Place) {
+        self.closed_in.remove(&actor);
         match self.way_to(feet, &talk.wait) {
             Some(to) => {
                 self.agents.get_mut(&actor).expect("listed").talk = Some(Talking::ToWait);
@@ -3205,19 +3217,58 @@ impl Ai {
         }
     }
 
+    /// `actor` waited within the activate distance but its greet of the player was held
+    /// for want of a clear line ([`Ai::talk_start`], `Game::greet_sight`): it goes up to
+    /// the player, the way's end on the player rather than three quarters of the
+    /// distance off, and greets once the line is clear (the `Approaching` phase tries
+    /// [`Ai::talk_start`] every update while it walks). The trigger location is where the
+    /// target must be "to trigger the actor to begin moving towards the target to initiate
+    /// dialogue" [documented: GECK wiki, Dialogue Package], and a greet does not go
+    /// through a wall [owner statement 2026-10-23, `Game::greet_sight`]; waiting where it
+    /// stood, the actor never greeted a player who could not step into view: ED-E,
+    /// repaired by a body dragged onto Johnson Nash's bed, was put back 465 units off
+    /// behind a wall while the repair script held the controls, and its greet's line is
+    /// what gives them back (INFO 0x001579D7 EnablePlayerControls), so both co-op players
+    /// stayed locked [observed: user report ede-repair-lock-1217; rel-0.10.0 run edr1].
+    /// Seated or restrained it stays (`stays`); with no way it waits and tries again as
+    /// any approach does ([`Ai::approach`]).
+    fn close_in_unseen(&mut self, game: &mut Game, nav: &NavGraph, actor: FormId, package: FormId, talk: &Talk, target: Place) {
+        if talk.target != FormId::PLAYER_REF || !self.unseen_greets.contains(&actor) || self.no_way_pending(game, actor, package, talk.target) {
+            return;
+        }
+        // Not again from where the last close-in toward the same spot left it: the way
+        // found would end there again, planned every REPLAN_SECONDS (a player the navmesh
+        // cannot reach is snapped onto it, so the search still finds a way) [our choice].
+        let feet = self.agents[&actor].walker.feet;
+        if self.closed_in.get(&actor).is_some_and(|(at, from)| at.space == target.space && goal::dist(at.pos, target.pos) <= REPLAN_DISTANCE && goal::dist(*from, feet) <= self.cfg.arrive) {
+            return;
+        }
+        self.closed_in.remove(&actor);
+        // It waits within the activate distance and greets from there once the line is
+        // clear, so a way not found never sets the package aside ([`FOLLOW_NO_WAY_GIVE_UP`]).
+        if let Some(r) = self.agents.get_mut(&actor).expect("listed").follow_no_way.as_mut() {
+            r.since = game.time;
+        }
+        let close = Talk { distance: 0.0, ..talk.clone() };
+        self.approach(game, nav, actor, package, &close, target, true);
+        // A failed search must still get its normal retry, even at the same spot.
+        if matches!(self.agents[&actor].talk, Some(Talking::Approaching { .. })) {
+            self.closed_in.insert(actor, (target, feet));
+        }
+    }
+
     /// `actor` is near enough to the one it is to talk to: it stops and talks. A
     /// conversation that cannot start now because the game is held (another
     /// conversation, a menu) starts when it can.
     fn talk_start(&mut self, game: &mut Game, actor: FormId, package: FormId, talk: &Talk, away: f32) {
-        self.agents.get_mut(&actor).expect("listed").follow_no_way = None;
         // A force greet needs a clear line to the target: not through a wall or a closed
         // door (`Game::greet_sight`). So does a Say To line to the player: Officer
         // Kendall's "There he is!" (TTW, CG04Security02Ambush, activate distance 1500)
         // came through the walls while the player was still in bed, and its end script's
         // stage 12 kept the wake-up's stage 3 from coming (docs/design/actor-behaviour.md).
         // Only the player is measured, so a Say To line or a conversation to anyone else
-        // (an actor, a talking activator) is not held back. The actor stays as it is
-        // (waiting, or at the end of its walk) and tries again every update.
+        // (an actor, a talking activator) is not held back. The caller may close in
+        // while sight is blocked and tries the greeting again every update.
         let needs_sight = talk.target == FormId::PLAYER_REF;
         // The player in another space than the actor (a load door just took them out,
         // which moves the player's cell at once while the walkers' places catch up a
@@ -3226,6 +3277,7 @@ impl Ai {
         // iInGomorrah; the hand-over set it again and the next way in kept the controls
         // the outer door took (#2835).
         if needs_sight && !same_space(game, actor, talk.target) {
+            self.unseen_greets.remove(&actor);
             return;
         }
         if needs_sight && !game.greet_sight(actor, talk.target) {
@@ -3234,7 +3286,9 @@ impl Ai {
             }
             return;
         }
+        self.agents.get_mut(&actor).expect("listed").follow_no_way = None;
         self.unseen_greets.remove(&actor);
+        self.closed_in.remove(&actor);
         // A co-op host: an NPC's greet of the player (a force greet or a Say To line)
         // waits until every other player is near (`Game::story_gate_npc`): a story NPC's
         // always, as the host's own try to talk does, and any NPC's with Party mode on.
