@@ -260,8 +260,9 @@ fn spawn_bar(commands: &mut Commands, root: Entity, spec: &HudBarSpec) -> (Entit
 /// the player's HUD colour [design]. Their maker lays them out on a 1600x900 screen in the
 /// plain letters: they grow with the view's height, and centred words keep the middle of the
 /// line the plain letters would draw from `x`. A greyed colour stays greyed.
-#[derive(Component, Clone, Copy, Debug, PartialEq)]
+#[derive(Component, Clone, Debug, PartialEq)]
 pub struct HudLetters {
+    text: String,
     x: f32,
     centred: bool,
     size: f32,
@@ -278,32 +279,44 @@ fn hud_letters(spec: &mut HudTextSpec) -> Option<HudLetters> {
     let centred = spec.align == TextAlign::Center;
     // Half the plain line: its letters are 0.6 of the size wide.
     let half = if centred { 0.3 * spec.font_size * letters / 1600.0 } else { 0.0 };
-    Some(HudLetters { x: spec.x + half, centred, size: spec.font_size, color: rgba_to_color(spec.color) })
+    Some(HudLetters { text: spec.text.clone(), x: spec.x + half, centred, size: spec.font_size, color: rgba_to_color(spec.color) })
 }
 
 /// Draws the words [`drive_codemod_hud`] drew or changed this frame in the HUD's manner.
+#[allow(clippy::type_complexity)]
 pub fn style_hud_letters(
+    mut commands: Commands,
     data: Option<Res<nvf_assets::GameData>>,
+    formats: Option<Res<bevy::image::CompressedImageFormatSupport>>,
     mut images: ResMut<Assets<Image>>,
     windows: Query<&Window, With<PrimaryWindow>>,
-    mut words: Query<(&HudLetters, &mut Node, &mut TextFont, &mut TextColor, &mut bevy::ui::UiTransform), Changed<HudLetters>>,
-    mut font: Local<nvf_play::interface::Kept<Option<Handle<bevy::text::Font>>>>,
+    mut words: Query<(Entity, &HudLetters, &mut Node, &mut TextFont, &mut TextColor, &mut bevy::ui::UiTransform, Option<&mut Text>), Changed<HudLetters>>,
+    mut face: Local<nvf_play::interface::Kept<nvf_play::interface::Face>>,
 ) {
     if words.is_empty() {
         return;
     }
-    let font = font.get_or_make(|| hud_widget::hud_font(data.as_deref(), &mut images, false));
+    let face = face.get_or_make(|| hud_widget::hud_face(data.as_deref(), &mut images, nvf_play::interface::bc_supported(formats.as_deref())));
     let grow = windows.single().map_or(1.0, |w| w.height() / 900.0);
     let hud = nvf_play::interface::amber(255.0);
-    for (letters, mut node, mut face, mut color, mut transform) in &mut words {
+    for (entity, letters, mut node, mut font, mut color, mut transform, plain) in &mut words {
         node.left = Val::Percent(letters.x * 100.0);
-        if let Some(handle) = font.as_ref() {
-            face.font = bevy::text::FontSource::Handle(handle.clone());
+        if let Some(vector) = face.vector.as_ref() {
+            font.font = bevy::text::FontSource::Handle(vector.font.clone());
         }
-        face.font_size = FontSize::Px(letters.size * grow);
+        font.font_size = FontSize::Px(letters.size * grow);
         let own = letters.color.to_srgba();
         let greyed = (own.red - own.blue).abs() < 0.05 && own.red < 0.7;
         color.0 = hud.with_alpha(if greyed { 0.45 } else { own.alpha });
+        // The game's own letters are pictures: they take the plain words' place.
+        if let (None, Some(_), Some(mut plain)) = (&face.vector, &face.image, plain) {
+            plain.0.clear();
+            transform.translation = bevy::ui::Val2::ZERO;
+            commands.entity(entity).despawn_related::<Children>().with_children(|p| {
+                hud_widget::draw_words(p, face, &letters.text, letters.size, color.0, letters.centred);
+            });
+            continue;
+        }
         if letters.centred {
             transform.translation = bevy::ui::Val2::percent(-50.0, 0.0);
         }
@@ -760,6 +773,8 @@ pub fn drive_codemod_hud(
                         // Put in again after the plain values above, so it is drawn over them.
                         if let Some(letters) = letters {
                             commands.entity(entry.entity).insert(letters);
+                        } else {
+                            commands.entity(entry.entity).remove::<HudLetters>().despawn_related::<Children>();
                         }
                         if spec.shadow {
                             commands.entity(entry.entity).insert(TextShadow::default());

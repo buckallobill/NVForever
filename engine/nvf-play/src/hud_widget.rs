@@ -13,7 +13,7 @@ use bevy::image::CompressedImageFormatSupport;
 use bevy::prelude::*;
 use nvf_assets::GameData;
 
-use crate::interface::{amber, at, bc_supported, plain_font, screen_face, set_line, u, Face, Kept};
+use crate::interface::{amber, at, bc_supported, plain_font, screen_face, set_line, set_scaled_bitmap_line, u, Face, Kept};
 
 /// Parts the text from ordinary words: an invisible format character no label uses.
 pub const MARK: char = '\u{2063}';
@@ -174,6 +174,26 @@ fn draw(
 /// `None` while the Menu Font row says Original or the sharp font did not read.
 pub fn hud_font(data: Option<&GameData>, images: &mut Assets<Image>, bc: bool) -> Option<Handle<bevy::text::Font>> {
     screen_face(crate::hud::FONT, plain_font(36.0, 15.0), data, images, bc).vector.map(|v| v.font)
+}
+
+/// The face the HUD's words are set in: the game's own letters, or the sharp font.
+pub fn hud_face(data: Option<&GameData>, images: &mut Assets<Image>, bc: bool) -> Face {
+    screen_face(crate::hud::FONT, plain_font(36.0, 15.0), data, images, bc)
+}
+
+/// The plain font's size whose words are as big as the HUD's letters at their own size.
+const NATIVE_SIZE: f32 = 22.0;
+
+/// Sets `text` in the HUD's own letters under `node`, placed where a plain line of `size`
+/// pixels on a 900 high screen starts, or has its middle (`centred`). For the game's own
+/// letters, which are pictures and no font a `Text` could name.
+pub fn draw_words(node: &mut ChildSpawnerCommands, face: &Face, text: &str, size: f32, color: Color, centred: bool) {
+    let _units = crate::interface::original_units();
+    let scale = size / NATIVE_SIZE;
+    for (row, line) in face.font.lines(text, None).iter().enumerate() {
+        let x = if centred { -line.width * scale / 2.0 } else { 0.0 };
+        set_scaled_bitmap_line(node, face, line, x, size * (1.0 + 1.2 * row as f32), scale, color, ());
+    }
 }
 
 pub struct HudWidgetPlugin;
