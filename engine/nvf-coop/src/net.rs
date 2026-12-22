@@ -123,6 +123,8 @@ pub const FAMILY: u32 = 256;
 
 /// Negotiated optional text chat lane (`engine/nvf-coop/features/coop-chat.wire`).
 pub const CHAT_FEATURE: u32 = features::CHAT;
+/// Negotiated optional claimed-pose block on `Msg::State` (`engine/nvf-coop/features/rider-pose.wire`).
+pub const RIDER_POSE_FEATURE: u32 = features::RIDER_POSE;
 
 pub const MAX_GUESTS: usize = 5;
 pub const SEND_HZ: u32 = 20;
@@ -612,6 +614,254 @@ impl VehiclePaintSync {
     }
 }
 
+/// Trailing tag byte marking the optional claimed-pose block at the end of `Msg::State`.
+const RIDER_POSE_TAG: u8 = 0x59;
+
+/// Most bones one claimed pose carries.
+pub const MAX_POSE_BONES: usize = 24;
+
+/// The bones a claimed pose can carry, by wire id (the position here): the human skeleton's
+/// own names. The ids are part of the wire format: add at the end only.
+pub const POSE_BONE_NAMES: [&str; 26] = [
+    "Bip01 Pelvis",
+    "Bip01 Spine",
+    "Bip01 Spine1",
+    "Bip01 Spine2",
+    "Bip01 Neck",
+    "Bip01 Neck1",
+    "Bip01 Head",
+    "Bip01 L Clavicle",
+    "Bip01 L UpperArm",
+    "Bip01 L Forearm",
+    "Bip01 L Hand",
+    "Bip01 R Clavicle",
+    "Bip01 R UpperArm",
+    "Bip01 R Forearm",
+    "Bip01 R Hand",
+    "Bip01 L Thigh",
+    "Bip01 L Calf",
+    "Bip01 L Foot",
+    "Bip01 L Toe0",
+    "Bip01 R Thigh",
+    "Bip01 R Calf",
+    "Bip01 R Foot",
+    "Bip01 R Toe0",
+    "Bip01 NonAccum",
+    "Bip01",
+    "Bip01 Spine3",
+];
+
+/// The wire id of the bone called `name`, when a claimed pose can carry it.
+pub fn pose_bone_id(name: &str) -> Option<u8> {
+    POSE_BONE_NAMES.iter().position(|n| *n == name).map(|i| i as u8)
+}
+
+/// The bone name of wire id `id`.
+pub fn pose_bone_name(id: u8) -> Option<&'static str> {
+    POSE_BONE_NAMES.get(id as usize).copied()
+}
+
+/// Game units per step of [`RiderPose::root`].
+const POSE_ROOT_UNIT: f32 = 1.0 / 16.0;
+/// Radians per step of [`RiderPose::yaw`].
+const POSE_YAW_UNIT: f32 = std::f32::consts::PI / 32768.0;
+/// A smallest-three component runs to 1/sqrt(2).
+const POSE_Q_RANGE: f32 = std::f32::consts::FRAC_1_SQRT_2;
+
+/// One bone of a [`RiderPose`]: a local rotation as a quaternion in smallest-three form (the
+/// largest component, always taken positive, is left out and rebuilt: `largest` is its
+/// index 0..=3 in x, y, z, w; `q` the other three in ascending index order, each scaled
+/// from +-1/sqrt(2) to the full `i16` range).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PoseBone {
+    /// Wire id ([`POSE_BONE_NAMES`]).
+    pub bone: u8,
+    pub largest: u8,
+    pub q: [i16; 3],
+}
+
+impl PoseBone {
+    /// The bone `bone` turned by `rot` (x, y, z, w). `None` for an id that is not a bone or a
+    /// rotation that is not finite.
+    pub fn new(bone: u8, rot: [f32; 4]) -> Option<Self> {
+        if bone as usize >= POSE_BONE_NAMES.len() || rot.iter().any(|c| !c.is_finite()) {
+            return None;
+        }
+        let len = rot.iter().map(|c| c * c).sum::<f32>().sqrt();
+        let n = if len > 1e-6 { rot.map(|c| c / len) } else { [0.0, 0.0, 0.0, 1.0] };
+        let largest = (0..4).max_by(|&a, &b| n[a].abs().total_cmp(&n[b].abs())).unwrap_or(3);
+        let sign = if n[largest] < 0.0 { -1.0 } else { 1.0 };
+        let mut q = [0i16; 3];
+        let mut k = 0;
+        for (i, c) in n.iter().enumerate() {
+            if i != largest {
+                q[k] = ((c * sign / POSE_Q_RANGE) * 32767.0).round().clamp(-32767.0, 32767.0) as i16;
+                k += 1;
+            }
+        }
+        Some(Self { bone, largest: largest as u8, q })
+    }
+
+    /// The rotation (x, y, z, w), unit length.
+    pub fn rotation(&self) -> [f32; 4] {
+        let mut out = [0.0f32; 4];
+        let mut k = 0;
+        let mut sum = 0.0;
+        for (i, slot) in out.iter_mut().enumerate() {
+            if i != self.largest as usize {
+                *slot = self.q[k] as f32 / 32767.0 * POSE_Q_RANGE;
+                sum += *slot * *slot;
+                k += 1;
+            }
+        }
+        out[self.largest as usize] = (1.0 - sum).max(0.0).sqrt();
+        out
+    }
+}
+
+/// A pose a mod holds on a player (a rider on a mount, a driver), for the others' copies of
+/// that player to take: the claimed bones' local rotations and where the body sits against
+/// its seat. Carried on [`PlayerState`] while [`more_flag::RIDING`] is set, about
+/// [`RIDER_POSE_HZ`] times a second, whatever the mod is that poses.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RiderPose {
+    /// The root bone's offset from its rest place, game units in [`POSE_ROOT_UNIT`] steps
+    /// (the seat's offset from the feet the state gives).
+    pub root: [i16; 3],
+    /// The body's turn against the player's facing, in [`POSE_YAW_UNIT`] steps.
+    pub yaw: i16,
+    /// How many of `bones` are set.
+    pub len: u8,
+    pub bones: [PoseBone; MAX_POSE_BONES],
+}
+
+impl RiderPose {
+    pub fn controls_legs(&self) -> bool {
+        ["Bip01 L Thigh", "Bip01 R Thigh"].iter().all(|name| {
+            self.bones().iter().any(|b| pose_bone_name(b.bone) == Some(*name))
+        })
+    }
+
+    /// A pose from the seat-relative root offset (game units), the body's turn against the
+    /// player's facing (radians) and the claimed bones (`(wire id, rotation x y z w)`; entries
+    /// that are not carried, repeated ids and those past [`MAX_POSE_BONES`] are left out).
+    /// `None` when the offset is not finite or no bone is left.
+    pub fn new(root: [f32; 3], yaw: f32, bones: &[(u8, [f32; 4])]) -> Option<Self> {
+        if !root.iter().chain([&yaw]).all(|v| v.is_finite()) {
+            return None;
+        }
+        let q = |v: f32, unit: f32| (v / unit).round().clamp(-32767.0, 32767.0) as i16;
+        let wrapped = (yaw + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU) - std::f32::consts::PI;
+        let mut pose = Self { root: root.map(|v| q(v, POSE_ROOT_UNIT)), yaw: q(wrapped, POSE_YAW_UNIT), ..Self::default() };
+        for &(id, rot) in bones {
+            if pose.len as usize >= MAX_POSE_BONES {
+                break;
+            }
+            if pose.bones().iter().any(|b| b.bone == id) {
+                continue;
+            }
+            if let Some(b) = PoseBone::new(id, rot) {
+                pose.bones[pose.len as usize] = b;
+                pose.len += 1;
+            }
+        }
+        (pose.len > 0).then_some(pose)
+    }
+
+    pub fn bones(&self) -> &[PoseBone] {
+        &self.bones[..(self.len as usize).min(MAX_POSE_BONES)]
+    }
+
+    /// The root offset, game units.
+    pub fn root_offset(&self) -> [f32; 3] {
+        self.root.map(|v| v as f32 * POSE_ROOT_UNIT)
+    }
+
+    /// The body's turn against the player's facing, radians.
+    pub fn yaw_offset(&self) -> f32 {
+        self.yaw as f32 * POSE_YAW_UNIT
+    }
+
+    /// This pose `f` of the way (0 to 1) to `to`: bones in both are blended (the shorter way
+    /// round), the others of `self` stay as they are; the root offset and turn are blended.
+    pub fn blend(&self, to: &Self, f: f32) -> Self {
+        let f = f.clamp(0.0, 1.0);
+        let mix = |a: f32, b: f32| a + (b - a) * f;
+        let mut out = *self;
+        out.root = std::array::from_fn(|k| mix(self.root[k] as f32, to.root[k] as f32).round() as i16);
+        let turn = (to.yaw as f32 - self.yaw as f32 + 32768.0).rem_euclid(65536.0) - 32768.0;
+        out.yaw = (self.yaw as f32 + turn * f).round() as i32 as i16;
+        for i in 0..self.bones().len() {
+            let a = self.bones[i];
+            let Some(b) = to.bones().iter().find(|b| b.bone == a.bone) else { continue };
+            let (ra, mut rb) = (a.rotation(), b.rotation());
+            if ra.iter().zip(&rb).map(|(x, y)| x * y).sum::<f32>() < 0.0 {
+                rb = rb.map(|c| -c);
+            }
+            let mixed: [f32; 4] = std::array::from_fn(|k| mix(ra[k], rb[k]));
+            if let Some(m) = PoseBone::new(a.bone, mixed) {
+                out.bones[i] = m;
+            }
+        }
+        out
+    }
+}
+
+/// How often a claimed pose goes with the states ([`SEND_HZ`] is every other one).
+pub const RIDER_POSE_HZ: u32 = 10;
+/// A claimed pose is held this long (seconds) after the newest one came, with the player still
+/// marked as riding, before the others' copy lets go of it: states come twice as often as
+/// poses and a lost one is not worth a stutter.
+pub const RIDER_POSE_HOLD: f32 = 0.6;
+
+/// The claimed poses one player's states brought, for its copy to take at a time a little
+/// behind the newest (as its positions are): blended between the two either side.
+#[derive(Clone, Debug, Default)]
+pub struct RiderPoseBuffer {
+    poses: VecDeque<(f32, RiderPose)>,
+}
+
+impl RiderPoseBuffer {
+    /// Poses kept: a second or so of them.
+    const KEEP: usize = 16;
+
+    /// A pose that came at `at` (seconds, any clock the caller samples with).
+    pub fn push(&mut self, at: f32, pose: RiderPose) {
+        if self.poses.back().is_some_and(|(t, _)| at < *t) {
+            return;
+        }
+        self.poses.push_back((at, pose));
+        while self.poses.len() > Self::KEEP {
+            self.poses.pop_front();
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.poses.clear();
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.poses.is_empty()
+    }
+
+    /// The pose at `t`: blended between the poses either side, the first before the first,
+    /// the newest after the newest. `None` when empty, or when the newest came more than
+    /// [`RIDER_POSE_HOLD`] before `now`.
+    pub fn sample(&self, t: f32, now: f32) -> Option<RiderPose> {
+        let &(newest_at, newest) = self.poses.back()?;
+        if now - newest_at > RIDER_POSE_HOLD {
+            return None;
+        }
+        let Some(i) = self.poses.iter().position(|(at, _)| *at > t) else { return Some(newest) };
+        if i == 0 {
+            return Some(self.poses[0].1);
+        }
+        let (ta, a) = self.poses[i - 1];
+        let (tb, b) = self.poses[i];
+        Some(a.blend(&b, (t - ta) / (tb - ta).max(1e-4)))
+    }
+}
+
 /// [`VehicleSeatSync::occupant_kind`] values.
 pub mod vehicle_occupant_kind {
     /// A co-op player (`occupant_id` is the peer id: `0` = host, `1..=MAX_GUESTS` = guest).
@@ -730,6 +980,10 @@ pub struct PlayerState {
     /// motorcycle seat. Omitted on the wire when `vehicle_seats_len == 0`.
     pub vehicle_seats: [VehicleSeatSync; MAX_VEHICLE_SEATS],
     pub vehicle_seats_len: u8,
+    /// The pose a mod holds on this player, while [`more_flag::RIDING`] is set: sent with
+    /// every other state, so a state may have the riding flag and no pose (the others keep
+    /// the last pose they had). Omitted on the wire when `None`.
+    pub rider_pose: Option<RiderPose>,
     /// Synced host-authoritative vehicle paint states (first `vehicle_paints_len` entries).
     /// Carried on `Msg::State` so every client and late joiner sees each vehicle's paint color
     /// and wear stage. Omitted on the wire when `vehicle_paints_len == 0`.
@@ -816,8 +1070,12 @@ pub mod more_flag {
     /// The player holds a block (Block held with fists or a melee weapon out): the others
     /// draw the block idle, and the host's NPCs' blows meet the guard [design]. Uses 0x40
     /// rather than 0x20 so it stays distinct from the loading-screen bit (`0x20`), while
-    /// leaving `0x80` unassigned.
+    /// leaving `0x80` for [`RIDING`].
     pub const BLOCKING: u8 = 0x40;
+    /// A mod holds a pose on the player (riding a mount, driving): the others' copy keeps
+    /// its legs from walking, its feet from planting and its head from turning, and takes
+    /// `PlayerState::rider_pose` instead.
+    pub const RIDING: u8 = 0x80;
 }
 
 impl PlayerState {
@@ -845,6 +1103,7 @@ impl PlayerState {
             vehicle_lights_len: 0,
             vehicle_seats: [VehicleSeatSync::default(); MAX_VEHICLE_SEATS],
             vehicle_seats_len: 0,
+            rider_pose: None,
             vehicle_paints: [VehiclePaintSync::default(); MAX_VEHICLE_PAINTS],
             vehicle_paints_len: 0,
         }
@@ -1297,6 +1556,11 @@ pub struct Session {
     state: Option<PlayerState>,
     seq: u32,
     last_send: Option<Instant>,
+    /// States built so far, for sending the claimed pose with every other one.
+    pose_tick: u32,
+    /// A peer joined (or the host welcomed this guest) since the last pose went: the next
+    /// state carries it whatever the tick, so a late joiner has the pose at once.
+    pose_resend: bool,
     look: Option<Vec<u8>>,
     last_look: Option<Instant>,
     /// A host's lobby number, once it has one: Hellos for another lobby are not answered.
@@ -1329,6 +1593,12 @@ pub struct Session {
 }
 
 impl Session {
+    /// Select the optional pose extension before the first handshake only.
+    pub fn with_pose_sharing(mut self, enabled: bool) -> Self {
+        if enabled { self.offer.enable_pose(); }
+        self
+    }
+
     /// Host over `transport`, letting in the guests `admission` admits.
     pub fn host_on(transport: Box<dyn Transport>, admission: Box<dyn Admission>) -> Self {
         Self::with(transport, admission, Role::Host)
@@ -1367,6 +1637,8 @@ impl Session {
             state: None,
             seq: 0,
             last_send: None,
+            pose_tick: 0,
+            pose_resend: true,
             look: None,
             last_look: None,
             lobby: None,
@@ -1523,6 +1795,9 @@ impl Session {
 
     /// This game's newest player state; [`Session::tick`] sends it at [`SEND_HZ`].
     pub fn set_state(&mut self, state: PlayerState) {
+        if state.rider_pose.is_some() && self.state.as_ref().is_none_or(|s| s.rider_pose.is_none()) {
+            self.pose_resend = true;
+        }
         self.state = Some(state);
     }
 
@@ -1947,8 +2222,16 @@ impl Session {
         let due = self.last_send.is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_secs(1) / SEND_HZ);
         if let (true, Some(id)) = (due, self.id()) {
             let msg = match self.state {
-                Some(state) => {
+                Some(mut state) => {
                     self.seq = self.seq.wrapping_add(1);
+                    if state.rider_pose.is_some() {
+                        self.pose_tick = self.pose_tick.wrapping_add(1);
+                        if self.pose_resend || self.pose_tick.is_multiple_of((SEND_HZ / RIDER_POSE_HZ).max(1)) {
+                            self.pose_resend = false;
+                        } else {
+                            state.rider_pose = None;
+                        }
+                    }
                     Msg::State { id, seq: self.seq, state: Box::new(state) }
                 }
                 None => Msg::Ping,
@@ -2106,7 +2389,15 @@ impl Session {
         if matches!(msg, Msg::ItemUse(_)) && !self.supports(to, features::ITEM_USE) {
             return;
         }
-        let bytes = encode(msg);
+        // A peer without the claimed pose lane gets the state without it (and without the
+        // riding bit its guard does not know).
+        let bytes = match msg {
+            Msg::State { id, seq, state } if state.more & more_flag::RIDING != 0 && !self.supports(to, features::RIDER_POSE) => {
+                let stripped = PlayerState { rider_pose: None, more: state.more & !more_flag::RIDING, ..**state };
+                encode(&Msg::State { id: *id, seq: *seq, state: Box::new(stripped) })
+            }
+            _ => encode(msg),
+        };
         let known = |a: SocketAddr| known_addr(&self.role, &self.peers, a);
         tally(&mut self.sent.borrow_mut(), to, bytes.len() as u64 + UDP_OVERHEAD, known);
         let _ = self.transport.send_to(&bytes, to);
@@ -2208,6 +2499,10 @@ impl Session {
     }
 
     fn host_handle(&mut self, mut msg: Msg, from: SocketAddr, now: Instant) {
+        if matches!(&msg, Msg::State { state, .. } if state.more & more_flag::RIDING != 0)
+            && !self.supports(from, features::RIDER_POSE) {
+            return;
+        }
         // The sender is the guest its address belongs to, whatever id the message names.
         let peer = self.peer_at(from);
         if self.guard.check(from, peer, &mut msg, now) == Verdict::Accept {
@@ -2293,6 +2588,7 @@ impl Session {
                 self.last_names = None;
                 self.sock_send(&Msg::Welcome { id, proof: self.admission.answer(token, Some(id)), agreed }, from);
                 self.push_event(Event::Joined { id, name });
+                self.pose_resend = true;
                 self.push_event(Event::RelReset { id });
             }
             Msg::State { seq, state, .. } => {
@@ -2509,6 +2805,10 @@ impl Session {
     }
 
     fn guest_handle(&mut self, msg: Msg, from: SocketAddr, now: Instant) {
+        if matches!(&msg, Msg::State { state, .. } if state.more & more_flag::RIDING != 0)
+            && !self.supports(from, features::RIDER_POSE) {
+            return;
+        }
         let Role::Guest { host, token, id, last_heard, host_lost, restarting, gone, .. } = &mut self.role else { return };
         if *gone {
             return;
@@ -2553,7 +2853,10 @@ impl Session {
                 self.push_event(Event::Incompatible(*reason));
                 return;
             }
-            Msg::Welcome { agreed, .. } => self.host_agreement = Some(agreed.clone()),
+            Msg::Welcome { agreed, .. } => {
+                self.host_agreement = Some(agreed.clone());
+                self.pose_resend = true;
+            }
             Msg::Full { .. } | Msg::Kicked { .. } => {}
             _ if self.host_agreement.is_none() => return,
             _ => {}
@@ -3328,6 +3631,20 @@ pub(crate) fn encode(msg: &Msg) -> Vec<u8> {
                     b.push(vp.stage);
                 }
             }
+            if let Some(rp) = state.rider_pose.filter(|rp| rp.len > 0 && state.more & more_flag::RIDING != 0) {
+                b.push(RIDER_POSE_TAG);
+                for v in rp.root {
+                    b.extend_from_slice(&v.to_le_bytes());
+                }
+                b.extend_from_slice(&rp.yaw.to_le_bytes());
+                b.push(rp.len.min(MAX_POSE_BONES as u8));
+                for pb in rp.bones() {
+                    b.push(pb.bone | (pb.largest << 6));
+                    for v in pb.q {
+                        b.extend_from_slice(&v.to_le_bytes());
+                    }
+                }
+            }
         }
         Msg::Bye { id } => b.extend_from_slice(&[5, *id]),
         // An empty body on the host-restart lane (#5908).
@@ -3538,6 +3855,33 @@ fn extension(bytes: &[u8]) -> Option<(u32, &[u8])> {
     (id != 0 && len <= 1024 && r.0.len() == len).then_some((id, r.0))
 }
 
+/// A claimed-pose block (after its tag), `None` when it is cut short, too long, repeats or
+/// names a bone, or has a rotation that does not fit.
+fn read_rider_pose(r: &mut Reader<'_>) -> Option<RiderPose> {
+    let root = [r.i16()?, r.i16()?, r.i16()?];
+    let yaw = r.i16()?;
+    let n = r.u8()? as usize;
+    if n == 0 || n > MAX_POSE_BONES {
+        return None;
+    }
+    let mut pose = RiderPose { root, yaw, len: n as u8, ..RiderPose::default() };
+    for i in 0..n {
+        let head = r.u8()?;
+        let (bone, largest) = (head & 0x3F, head >> 6);
+        if bone as usize >= POSE_BONE_NAMES.len() || pose.bones[..i].iter().any(|b| b.bone == bone) {
+            return None;
+        }
+        let q = [r.i16()?, r.i16()?, r.i16()?];
+        // The omitted largest component has squared magnitude at least 1/4.
+        // Allow for rounding of the three retained components.
+        if q.iter().map(|&x| (f32::from(x) * POSE_Q_RANGE / 32767.0).powi(2)).sum::<f32>() > 0.7501 {
+            return None;
+        }
+        pose.bones[i] = PoseBone { bone, largest, q };
+    }
+    r.0.is_empty().then_some(pose)
+}
+
 /// A message as [`encode`] wrote it; None for anything else. Every list has its bound,
 /// and every float read must be finite.
 pub(crate) fn decode(b: &[u8]) -> Option<Msg> {
@@ -3657,6 +4001,14 @@ pub(crate) fn decode(b: &[u8]) -> Option<Msg> {
                             *vp = entry;
                         }
                         state.vehicle_paints_len = pn as u8;
+                    }
+                    // Last on the wire. A block that is malformed or too long is left out and
+                    // the state still stands: the pose is a look, never worth the whole state.
+                    RIDER_POSE_TAG => {
+                        state.rider_pose = read_rider_pose(&mut r).filter(|_| state.more & more_flag::RIDING != 0);
+                        // Whatever is left of a block that did not read goes with it.
+                        r.0 = &[];
+                        break;
                     }
                     _ => return None,
                 }
@@ -3886,6 +4238,9 @@ impl<'a> Reader<'a> {
     fn u8(&mut self) -> Option<u8> {
         self.take(1).map(|b| b[0])
     }
+    fn i16(&mut self) -> Option<i16> {
+        self.take(2).map(|b| i16::from_le_bytes(b.try_into().unwrap()))
+    }
     fn u16(&mut self) -> Option<u16> {
         self.take(2).map(|b| u16::from_le_bytes(b.try_into().unwrap()))
     }
@@ -4047,7 +4402,7 @@ mod tests {
     #[test]
     fn every_more_flag_is_a_bit_of_its_own() {
         // Two states on one bit are read as each other (a held block as a loading screen).
-        let bits = [more_flag::SWIMMING, more_flag::COMBAT, more_flag::NO_TRAVEL, more_flag::IN_MENU, more_flag::MELTDOWN, more_flag::BLOCKING];
+        let bits = [more_flag::SWIMMING, more_flag::COMBAT, more_flag::NO_TRAVEL, more_flag::IN_MENU, more_flag::MELTDOWN, more_flag::LOADING, more_flag::BLOCKING, more_flag::RIDING];
         let mut seen = 0u8;
         for b in bits {
             assert_eq!(b.count_ones(), 1, "{b:#04x} is one bit");
@@ -4055,7 +4410,7 @@ mod tests {
             seen |= b;
         }
         assert_eq!(more_flag::BLOCKING, 0x40, "BLOCKING stays on 0x40, leaving 0x20 for LOADING");
-        assert_eq!(seen & 0x80, 0, "0x80 remains unassigned");
+        assert_eq!(more_flag::RIDING, 0x80, "RIDING takes the last free bit");
     }
 
     #[test]
@@ -4983,6 +5338,223 @@ mod tests {
         };
         bad_seat.vehicle_seats_len = 1;
         assert!(decode(&encode(&Msg::State { id: 0, seq: 24, state: Box::new(bad_seat) })).is_none());
+    }
+
+    fn sample_pose() -> RiderPose {
+        let axis = |a: [f32; 3], ang: f32| {
+            let n = (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt();
+            let (sn, cs) = (ang / 2.0).sin_cos();
+            [a[0] / n * sn, a[1] / n * sn, a[2] / n * sn, cs]
+        };
+        let bones = [
+            (pose_bone_id("Bip01 Spine1").unwrap(), axis([1.0, 0.0, 0.0], 0.3)),
+            (pose_bone_id("Bip01 Head").unwrap(), axis([0.2, 1.0, -0.4], -1.1)),
+            (pose_bone_id("Bip01 L Thigh").unwrap(), axis([0.0, 1.0, 0.0], 3.1)),
+            (pose_bone_id("Bip01 R Forearm").unwrap(), [0.0, 0.0, 0.0, 1.0]),
+            (pose_bone_id("Bip01 R Hand").unwrap(), axis([0.3, 0.3, 0.9], 2.9)),
+        ];
+        RiderPose::new([1.25, -3.5, 40.0], 0.7, &bones).unwrap()
+    }
+
+    fn riding(x: f32) -> PlayerState {
+        PlayerState { more: more_flag::RIDING, rider_pose: Some(sample_pose()), ..state(x) }
+    }
+
+    #[test]
+    fn a_claimed_poses_rotations_round_trip_within_tolerance() {
+        let mut worst = 0.0f32;
+        // Every kind of rotation, the largest component in each place and of each sign.
+        for i in 0..2000u32 {
+            let t = i as f32 * 0.37;
+            let raw = [t.sin(), (t * 1.7).cos(), (t * 2.3).sin(), (t * 0.9).cos()];
+            let len = raw.iter().map(|c| c * c).sum::<f32>().sqrt();
+            let q = raw.map(|c| c / len);
+            let got = PoseBone::new(3, q).unwrap().rotation();
+            // q and -q are one rotation.
+            let dot: f32 = q.iter().zip(&got).map(|(a, b)| a * b).sum();
+            worst = worst.max(1.0 - dot.abs());
+            let norm: f32 = got.iter().map(|c| c * c).sum::<f32>().sqrt();
+            assert!((norm - 1.0).abs() < 1e-3, "unit length: {norm}");
+        }
+        assert!(worst < 1e-6, "angle error: 1 - |dot| = {worst}");
+        for q in [[0.0, 0.0, 0.0, 1.0], [0.0, 0.0, 0.0, -1.0], [1.0, 0.0, 0.0, 0.0], [0.5, 0.5, 0.5, 0.5], [-0.5, 0.5, -0.5, -0.5]] {
+            let got = PoseBone::new(0, q).unwrap().rotation();
+            let dot: f32 = q.iter().zip(&got).map(|(a, b)| a * b).sum();
+            assert!(1.0 - dot.abs() < 1e-6, "{q:?} -> {got:?}");
+        }
+        assert!(PoseBone::new(0, [f32::NAN, 0.0, 0.0, 1.0]).is_none());
+        assert!(PoseBone::new(POSE_BONE_NAMES.len() as u8, [0.0, 0.0, 0.0, 1.0]).is_none());
+        // A zero rotation is the identity, never NaN.
+        assert_eq!(PoseBone::new(0, [0.0; 4]).unwrap().rotation(), [0.0, 0.0, 0.0, 1.0]);
+        // The root offset and turn keep to their steps.
+        let p = sample_pose();
+        for (got, want) in p.root_offset().iter().zip([1.25, -3.5, 40.0]) {
+            assert!((got - want).abs() <= POSE_ROOT_UNIT, "{got} vs {want}");
+        }
+        assert!((p.yaw_offset() - 0.7).abs() < 1e-3);
+        assert!((RiderPose::new([0.0; 3], 3.0 * std::f32::consts::PI, &[(0, [0.0, 0.0, 0.0, 1.0])]).unwrap().yaw_offset().abs() - std::f32::consts::PI).abs() < 1e-3, "the turn wraps");
+        assert!(RiderPose::new([f32::INFINITY, 0.0, 0.0], 0.0, &[(0, [0.0, 0.0, 0.0, 1.0])]).is_none());
+        assert!(RiderPose::new([0.0; 3], 0.0, &[]).is_none(), "no bones, no pose");
+    }
+
+    #[test]
+    fn a_poses_bones_are_bounded_and_unique() {
+        let all: Vec<(u8, [f32; 4])> = (0..POSE_BONE_NAMES.len() as u8).chain(0..4).chain([200]).map(|i| (i, [0.0, 0.0, 0.0, 1.0])).collect();
+        let p = RiderPose::new([0.0; 3], 0.0, &all).unwrap();
+        assert_eq!(p.bones().len(), POSE_BONE_NAMES.len().min(MAX_POSE_BONES));
+        let mut ids: Vec<u8> = p.bones().iter().map(|b| b.bone).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), p.bones().len(), "no bone twice");
+        assert_eq!(pose_bone_name(pose_bone_id("Bip01 Head").unwrap()), Some("Bip01 Head"));
+        const { assert!(POSE_BONE_NAMES.len() <= 64, "the id shares a byte with two bits") }
+    }
+
+    #[test]
+    fn a_state_with_and_without_the_pose_block_round_trips() {
+        let with = Msg::State { id: 1, seq: 5, state: Box::new(riding(3.0)) };
+        let bytes = encode(&with);
+        assert_eq!(decode(&bytes), Some(with.clone()));
+        let sans = Msg::State { id: 1, seq: 5, state: Box::new(PlayerState { rider_pose: None, more: more_flag::RIDING, ..state(3.0) }) };
+        let plain = encode(&sans);
+        assert_eq!(decode(&plain), Some(sans));
+        // 1 tag + 6 root + 2 yaw + 1 count + 7 a bone.
+        assert_eq!(bytes.len() - plain.len(), 10 + 7 * sample_pose().bones().len());
+        // Nothing riding: nothing after the state, whatever the field holds.
+        let idle = PlayerState { rider_pose: Some(sample_pose()), ..state(3.0) };
+        assert_eq!(encode(&Msg::State { id: 1, seq: 5, state: Box::new(idle) }), encode(&Msg::State { id: 1, seq: 5, state: Box::new(state(3.0)) }));
+        // After the vehicle trailers, with them.
+        let mut both = riding(4.0);
+        both.set_vehicle_lights(&[VehicleLightSync { vehicle_id: 7, mask: vehicle_light_mask::TAIL }]);
+        both.set_vehicle_seats(&[VehicleSeatSync { vehicle_id: 7, seat_index: 0, occupant_kind: vehicle_occupant_kind::PLAYER, occupant_id: 0 }]);
+        both.set_vehicle_paints(&[VehiclePaintSync { vehicle_id: 7, rgb: [1, 2, 3], stage: 2 }]);
+        let msg = Msg::State { id: 0, seq: 9, state: Box::new(both) };
+        assert_eq!(decode(&encode(&msg)), Some(msg));
+        // A full pose stays far under a datagram.
+        let full = RiderPose::new([0.0; 3], 0.0, &(0..MAX_POSE_BONES as u8).map(|i| (i, [0.0, 0.0, 0.0, 1.0])).collect::<Vec<_>>()).unwrap();
+        assert!(encode(&Msg::State { id: 1, seq: 1, state: Box::new(PlayerState { rider_pose: Some(full), more: more_flag::RIDING, flags: flag::LIGHT, ..state(1.0) }) }).len() < 500);
+    }
+
+    #[test]
+    fn a_malformed_or_oversized_pose_block_is_ignored_and_the_state_stands() {
+        let good = encode(&Msg::State { id: 1, seq: 5, state: Box::new(riding(3.0)) });
+        let plain = encode(&Msg::State { id: 1, seq: 5, state: Box::new(PlayerState { rider_pose: None, more: more_flag::RIDING, ..state(3.0) }) });
+        let tag_at = plain.len();
+        assert_eq!(good[tag_at], RIDER_POSE_TAG);
+        let ignored = |bytes: &[u8], why: &str| {
+            let Some(Msg::State { state: got, .. }) = decode(bytes) else { panic!("{why}: the state was dropped") };
+            assert_eq!(got.rider_pose, None, "{why}");
+            assert_eq!((got.feet, got.more), ([3.0, 2.0, 3.0], more_flag::RIDING), "{why}: the rest of the state");
+        };
+        ignored(&good[..good.len() - 3], "cut short");
+        ignored(&good[..tag_at + 5], "cut in the header");
+        ignored(&good[..tag_at + 1], "a tag alone");
+        let count_at = tag_at + 1 + 6 + 2;
+        let mut big = good.clone();
+        big[count_at] = MAX_POSE_BONES as u8 + 1;
+        big.extend(std::iter::repeat_n(0u8, 7 * 4));
+        ignored(&big, "too many bones");
+        let mut none = good.clone();
+        none[count_at] = 0;
+        ignored(&none, "no bones");
+        let mut unknown = good.clone();
+        unknown[count_at + 1] = POSE_BONE_NAMES.len() as u8;
+        ignored(&unknown, "a bone that is not one");
+        let mut invalid_rotation = good.clone();
+        for component in invalid_rotation[count_at + 2..count_at + 8].as_chunks_mut::<2>().0 {
+            component.copy_from_slice(&i16::MAX.to_le_bytes());
+        }
+        ignored(&invalid_rotation, "impossible packed rotation");
+        let mut twice = good.clone();
+        twice[count_at + 1 + 7] = twice[count_at + 1];
+        ignored(&twice, "a bone twice");
+        let mut trailing = good.clone();
+        trailing.push(RIDER_POSE_TAG);
+        ignored(&trailing, "duplicate trailer");
+        // Not riding: a block is not taken.
+        let not_riding = encode(&Msg::State { id: 1, seq: 5, state: Box::new(state(3.0)) });
+        let mut forged = not_riding.clone();
+        forged.extend_from_slice(&good[tag_at..]);
+        let Some(Msg::State { state: got, .. }) = decode(&forged) else { panic!("dropped") };
+        assert_eq!(got.rider_pose, None, "a block without the riding bit");
+        // Anything else after the state is still refused, as before.
+        let mut junk = plain.clone();
+        junk.push(0x7F);
+        assert!(decode(&junk).is_none());
+    }
+
+    #[test]
+    fn rider_yaw_crosses_the_wrap_on_the_short_arc() {
+        let mut a = sample_pose();
+        let mut b = a;
+        a.yaw = 32700;
+        b.yaw = -32700;
+        assert!(a.blend(&b, 0.5).yaw_offset().abs() > 3.13);
+    }
+
+    #[test]
+    fn a_pose_buffer_blends_holds_and_lets_go() {
+        let rot = |p: &RiderPose| p.bones()[0].rotation();
+        let mk = |angle: f32| RiderPose::new([0.0, 0.0, angle * 10.0], 0.0, &[(1, [0.0, 0.0, (angle / 2.0).sin(), (angle / 2.0).cos()])]).unwrap();
+        let mut buf = RiderPoseBuffer::default();
+        assert!(buf.sample(0.0, 0.0).is_none());
+        buf.push(1.0, mk(0.0));
+        buf.push(1.1, mk(1.0));
+        let mid = buf.sample(1.05, 1.1).unwrap();
+        let z = rot(&mid)[2];
+        assert!((z - (0.25f32).sin()).abs() < 5e-3, "halfway round: {z}");
+        assert!((mid.root_offset()[2] - 5.0).abs() < 0.1);
+        assert_eq!(rot(&buf.sample(0.5, 1.1).unwrap()), rot(&mk(0.0)), "before the first: the first");
+        assert!((rot(&buf.sample(5.0, 1.1).unwrap())[2] - (0.5f32).sin()).abs() < 1e-3, "past the newest: the newest");
+        assert!(buf.sample(1.1, 1.1 + RIDER_POSE_HOLD + 0.01).is_none(), "let go once it has gone quiet");
+        for i in 0..100 {
+            buf.push(2.0 + i as f32 * 0.1, mk(0.1));
+        }
+        assert!(buf.poses.len() <= RiderPoseBuffer::KEEP);
+        buf.push(0.0, mk(0.0));
+        assert!((buf.poses.back().unwrap().0 - 11.9).abs() < 1e-3, "an older pose is not taken");
+        buf.clear();
+        assert!(buf.is_empty());
+    }
+
+    #[test]
+    fn a_late_joiner_has_the_pose_with_its_first_state_and_others_get_it_at_10_hz() {
+        let (mut host, mut guests, _addr) = host_and(1);
+        let mut guest = guests.remove(0);
+        assert!(!host.offer.has(features::RIDER_POSE));
+        host = host.with_pose_sharing(true);
+        guest = guest.with_pose_sharing(true);
+        let mut clock = Instant::now();
+        host.set_state(riding(3.0));
+        // The host has been sending for a while with nobody there to take it.
+        for _ in 0..7 {
+            clock += Duration::from_millis(50);
+            host.tick(clock);
+        }
+        // The guest joins late: whichever tick it falls on, its first host state has the pose.
+        let seen = run(&mut [&mut host, &mut guest], &mut clock, Duration::from_millis(50), |seen| seen[1].iter().filter(|e| matches!(e, Event::State { id: 0, .. })).count() >= 8);
+        let states: Vec<PlayerState> = seen[1].iter().filter_map(|e| if let Event::State { id: 0, state } = e { Some(**state) } else { None }).collect();
+        assert!(states[0].rider_pose.is_some(), "the join snapshot carries the pose");
+        assert_eq!(states[0].rider_pose, Some(sample_pose()));
+        assert!(states.iter().all(|s| s.more & more_flag::RIDING != 0));
+        let with = states.iter().filter(|s| s.rider_pose.is_some()).count();
+        assert!(with < states.len() && with * 3 >= states.len(), "about every other state: {with} of {}", states.len());
+    }
+
+    #[test]
+    fn a_peer_without_the_pose_lane_gets_plain_states() {
+        let (h, g) = pair(addr(1), addr(2));
+        let mut host = Session::host_on(Box::new(h), Box::new(secret()));
+        let mut a = Session::join_on(Box::new(g), Box::new(secret()), &[addr(1)], 0, "A", 1);
+        // This guest offers no pose lane: the host's agreement with it drops the feature.
+        host = host.with_pose_sharing(true);
+        assert!(!a.offer.has(features::RIDER_POSE));
+        let mut clock = Instant::now();
+        run(&mut [&mut host, &mut a], &mut clock, Duration::from_millis(10), |seen| welcomed(&seen[1]));
+        host.set_state(riding(3.0));
+        let seen = run(&mut [&mut host, &mut a], &mut clock, Duration::from_millis(20), |seen| seen[1].iter().any(|e| matches!(e, Event::State { id: 0, .. })));
+        let Some(Event::State { state, .. }) = seen[1].iter().find(|e| matches!(e, Event::State { id: 0, .. })) else { panic!() };
+        assert_eq!((state.rider_pose, state.more & more_flag::RIDING), (None, 0), "no block and no riding bit for an old peer");
     }
 
     #[test]

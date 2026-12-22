@@ -164,6 +164,8 @@ pub(crate) const MARGIN_X: f32 = 40.0;
 /// (`tiles::vanilla::RIGHT_BRACKET_X`).
 pub(crate) const RIGHT_BRACKET_X: f32 = 4.0;
 pub(crate) const MARGIN_Y: f32 = 30.0;
+/// How far the ammo counter's end stands in from the right corner piece's right edge.
+pub(crate) const AMMO_INSET: f32 = AP_PANEL.x - RIGHT_UPRIGHT + 2.0 * LABEL_GAP;
 /// The bars stand this far above the long line.
 const METER_GAP: f32 = 4.0;
 /// Room between a label and what it labels.
@@ -755,7 +757,7 @@ impl Plugin for HudPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<HudView>()
             .init_resource::<crate::interface::HudBuild>()
-            .add_plugins((crate::hud_target::HudTargetPlugin, crate::hud_limbs::HudLimbsPlugin, crate::hud_needs::HudNeedsPlugin, crate::hud_breath::HudBreathPlugin, crate::grenade_indicator::GrenadeIndicatorPlugin, crate::heartbeat::HeartbeatPlugin, crate::marker_added::MarkerAddedPlugin))
+            .add_plugins((crate::hud_target::HudTargetPlugin, crate::hud_limbs::HudLimbsPlugin, crate::hud_needs::HudNeedsPlugin, crate::hud_breath::HudBreathPlugin, crate::grenade_indicator::GrenadeIndicatorPlugin, crate::heartbeat::HeartbeatPlugin, crate::marker_added::MarkerAddedPlugin, crate::hud_widget::HudWidgetPlugin))
             .init_resource::<HudHidden>()
             .init_resource::<crate::vector_hud::VectorPictures>()
             .add_systems(Update, (gather, draw, sharp_strip, relabel, pips, texts, enemy_colours, place_name, armor_row).chain().in_set(HudSet).in_set(PlaySet::Ui))

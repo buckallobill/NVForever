@@ -51,7 +51,7 @@ wasmtime::component::bindgen!({
 pub(super) use nvforever::api0_2_0::{
     ai_patrols, animations, audio_3d, combat_pipeline, content, dialogue_audio, events_v02,
     hud_overlay, input_camera, mod_scope, modifier_types, physics_movement, quests_world,
-    objects, rpg_economy, spatial_query, status_effects, vehicles, vfx_render, weather_sky,
+    attachments, objects, rig_collision, rpg_economy, spatial_query, status_effects, vehicles, vfx_render, weather_sky,
 };
 
 impl From<modifier_types::HandleKind> for owned_handles::HandleKind {
@@ -125,6 +125,7 @@ impl From<owned_handles::HandleKind> for modifier_types::HandleKind {
             H::StatusEffect => Self::StatusEffect,
             H::VehicleJoint => Self::VehicleJoint,
             H::SkinnedRig
+            | H::Attachment
             | H::ReplicatedEntity
             | H::InteriorCell
             | H::DoorPortal
@@ -142,7 +143,7 @@ impl From<owned_handles::HandleKind> for modifier_types::HandleKind {
             | H::VatsPart
             | H::Cutscene
             | H::Destructible => {
-                unreachable!("API 0.3/0.4 handle is not part of API 0.2 modifier-types")
+                unreachable!("handle has its own interface outside modifier-types")
             }
         }
     }
@@ -4421,6 +4422,8 @@ fn prop_transform(
     Ok(crate::phase2d::PropTransform { translation, rotation, scale })
 }
 
+mod attachments_host;
+mod rig_collision_host;
 mod persistence;
 
 fn wit_mesh_mount(m: crate::phase2d::MeshMount) -> vehicles::MeshMount {

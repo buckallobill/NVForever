@@ -61,6 +61,8 @@ mod wit_v04 {
             "nvforever:api/rpg-economy@0.2.0": crate::runtime::v02::nvforever::api0_2_0::rpg_economy,
             "nvforever:api/status-effects@0.2.0": crate::runtime::v02::nvforever::api0_2_0::status_effects,
             "nvforever:api/objects@0.2.0": crate::runtime::v02::nvforever::api0_2_0::objects,
+            "nvforever:api/attachments@0.2.0": crate::runtime::v02::nvforever::api0_2_0::attachments,
+            "nvforever:api/rig-collision@0.2.0": crate::runtime::v02::nvforever::api0_2_0::rig_collision,
             "nvforever:api/vehicles@0.2.0": crate::runtime::v02::nvforever::api0_2_0::vehicles,
             "nvforever:api/coop-net@0.3.0": crate::runtime::v03::coop_net,
             "nvforever:api/world-builder@0.3.0": crate::runtime::v03::world_builder,
@@ -990,6 +992,7 @@ fn from_wit_body_visibility(
         W::Inherit => crate::phase2b::BodyVisibility::Inherit,
         W::HideThirdPerson => crate::phase2b::BodyVisibility::HideThirdPerson,
         W::HideAll => crate::phase2b::BodyVisibility::HideAll,
+        W::HideHead => crate::phase2b::BodyVisibility::HideHead,
     }
 }
 

@@ -5366,6 +5366,8 @@ fn effect_bone_part(skel: &PreparedSkeleton, mut bone: usize) -> EffectPart {
 }
 
 impl Seen {
+    const HEADLESS: Self = Self { body: true, head: false, arms: true, weapon: true };
+
     fn effect_part(self, part: EffectPart) -> bool {
         self.body && match part {
             EffectPart::Body => true,
@@ -5888,7 +5890,7 @@ fn drive_body(
         (Option<Res<nvf_play::aim_zoom::AimZoom>>, Option<Res<nvf_play::combat::Combat>>, Option<Res<ScriptState>>, Option<ResMut<nvf_play::aim_zoom::TrueSights>>, Option<Res<nvf_play::aim_zoom::Scope>>, Option<Res<crate::scope_view::ScopeCompositeTargets>>, Option<ResMut<nvf_play::aim_zoom::Scope3d>>, Option<Res<nvf_play::aim_zoom::LensSway>>),
         (Res<crate::weapon_lower::Ahead>, ResMut<nvf_play::player::Lunge>, Option<Res<nvf_play::console::ShowFirstPerson>>, Option<Res<nvf_play::vats_mode::VatsMode>>, Option<Res<nvf_play::inertia::MovementInertia>>, Option<ResMut<PlayerBlows>>, Option<Res<nvf_play::photo_mode::PhotoMode>>),
     ),
-    (mut driven, parents, sighting_nodes, sighting_changed, mut toddler, script_nodes, script_edited, location, free_turn, (posed_by_mod, root_by_mod)): (ResMut<nvf_play::player::ViewDriven>, Query<&ChildOf>, Query<(Option<&Name>, Option<&Children>)>, SightingChangedQuery, Option<ResMut<nvf_play::player::PlayerToddler>>, ScriptNodes, ScriptEditedQuery, Option<Res<nvf_play::Location>>, Option<Res<nvf_play::control::FreeTurn>>, (Option<Res<nvf_play::codemod_p4a::PlayerPosedByMod>>, Option<Res<nvf_play::codemod_p4a::RootMotionOverride>>)),
+    (mut driven, parents, sighting_nodes, sighting_changed, mut toddler, script_nodes, script_edited, location, free_turn, (posed_by_mod, root_by_mod, layers)): (ResMut<nvf_play::player::ViewDriven>, Query<&ChildOf>, Query<(Option<&Name>, Option<&Children>)>, SightingChangedQuery, Option<ResMut<nvf_play::player::PlayerToddler>>, ScriptNodes, ScriptEditedQuery, Option<Res<nvf_play::Location>>, Option<Res<nvf_play::control::FreeTurn>>, (Option<Res<nvf_play::codemod_p4a::PlayerPosedByMod>>, Option<Res<nvf_play::codemod_p4a::RootMotionOverride>>, Option<Res<nvf_play::codemod_p2b::CameraLayerState>>)),
 ) {
     let state = &mut *state;
     // Third-person body motion's main switch, said at the start and when it changes.
@@ -5915,14 +5917,16 @@ fn drive_body(
     anim.drawing = false;
     anim.holstering = false;
     state.head_eye = None;
-    let own_body = state.first_person_body;
+    // A layer eye must not pull the seated root back under the vanilla arms camera.
+    let headless = layers.as_deref().is_some_and(|l| l.resolved_body_visibility() == nvf_play::codemod_p2b::BodyVisibility::HideHead);
+    let own_body = state.first_person_body && !headless;
     let talk = state.talk;
     let seat_look = std::mem::take(&mut seat.look);
     // A footfall since the body was last posed is used this frame or dropped, never kept
     // through furniture, death or a missing body to arrive after.
     let third_step = std::mem::take(&mut state.motion.third_step);
     let bike_ride = ride_toggle.as_deref().and_then(|r| r.pose());
-    let car_ride = if bike_ride.is_none() {
+    let car_ride = if bike_ride.is_none() && !seat.attached {
         phase2d
             .as_deref()
             .zip(vehicle_render.as_deref())
@@ -6098,7 +6102,9 @@ fn drive_body(
     } else {
         knock.third_person_view(&control)
     };
-    if ride.is_some() || (seat.seated && furniture.0.is_none()) {
+    // A general attachment locks the feet while the usual gun and pose-claim paths
+    // continue to drive the body. Only the legacy vehicle path owns the whole rig.
+    if ride.is_some() || (seat.seated && !seat.attached && furniture.0.is_none()) {
         // Other vehicle seats have no pose. Ride rigs use world scale, including
         // the first-person arms, so changing FOV cannot pull hands off the bars.
         player.body_eye = ride.filter(|_| !third_view).map(|p| p.eye.to_array());
@@ -6242,7 +6248,7 @@ fn drive_body(
     // The weapon: draw and holster, timed by the clips of the rig in view.
     let prefix = m.prefix;
     let timing_rig = match body.first.as_mut() {
-        Some(f) if !third_view => f,
+        Some(f) if !third_view && !headless => f,
         _ => &mut body.third,
     };
     let (draw_t, away_t) = timing_rig.transitions(&mut ctx, stance, prefix);
@@ -7056,7 +7062,7 @@ fn drive_body(
     // `WeaponAnim::muzzle`): in the first-person rig while that view is on (its weapon
     // is the one seen in hand, with or without the body below it), else the body's.
     let seen = match body.first.as_ref() {
-        Some(f) if !third_view => f,
+        Some(f) if !third_view && !headless => f,
         _ => &body.third,
     };
     anim.muzzle = if m.hands.in_hand { seen.muzzle_at(root).map(|p| p.to_array()) } else { None };
@@ -7067,7 +7073,7 @@ fn drive_body(
     if seen.ejected && m.hands.in_hand {
         anim.ejects = anim.ejects.wrapping_add(1);
     }
-    let seen = if frame.upright {
+    let seen = if headless { Seen::HEADLESS } else if frame.upright {
         Seen::upright(m.hands.in_hand, m.hands.phase != WeaponPhase::Holstered, pipboy.is_some())
     } else {
         // The glance checked: the weapon in the hand is not seen (`pipboy_check.rs`).
@@ -7087,7 +7093,7 @@ fn drive_body(
     let own_hidden = talk.hides(frame.upright);
     note_own_hidden(&mut state.own_hidden, own_hidden);
     let seen = Seen { body: seen.body && !state.out_of_view && !own_hidden, ..seen };
-    let first_shown = show_first_person_rig(third_view, s1st, scoped, targeting, knock.hides_first_person());
+    let first_shown = !headless && show_first_person_rig(third_view, s1st, scoped, targeting, knock.hides_first_person());
     show_rigs(body, &mut commands, &mut visibility, seen, first_shown, hidden);
 
     m.log_elapsed += dt;
@@ -7335,6 +7341,13 @@ mod tests {
         apply_idle_view(&mut player, &mut idle_view, None);
         assert_eq!(player.heading, 0.0);
         assert!((player.pitch + 0.4).abs() < 1e-5);
+    }
+
+    #[test]
+    fn layer_eye_keeps_the_body_arms_and_weapon() {
+        let seen = Seen::HEADLESS;
+        assert!(seen.effect_part(EffectPart::Body) && seen.effect_part(EffectPart::Arms) && seen.weapon);
+        assert!(!seen.effect_part(EffectPart::Head));
     }
 
     #[test]

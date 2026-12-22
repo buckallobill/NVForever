@@ -81,9 +81,36 @@ pub fn choose_use(v: &VehicleSeatSnapshot, player: Vec3) -> Option<(VehicleUse, 
     best.map(|(u, _)| (u, d))
 }
 
+/// A mod's label with its optional parts after [`crate::hud_widget::MARK`]:
+/// `verb MARK name MARK word MARK key MARK pad key`. The name stands for the vehicle's own;
+/// the word is a second action on the prompt's line, kept after the verb for
+/// [`second_action`] [design: "Drive" and, by the wheel's key, "Actions"].
+fn labelled(own: &str, label: &str) -> (String, String) {
+    let mut parts = label.split(crate::hud_widget::MARK);
+    let verb = parts.next().unwrap_or_default();
+    let name = parts.next().filter(|n| !n.is_empty()).unwrap_or(own);
+    let rest: Vec<&str> = parts.collect();
+    let mut action = verb.to_string();
+    if rest.len() == 3 {
+        for p in rest {
+            action.push(crate::hud_widget::MARK);
+            action.push_str(p);
+        }
+    }
+    (name.to_string(), action)
+}
+
+/// The verb and second action of a prompt's action word: the key named for the device in
+/// use, and the word; `None` for an ordinary word.
+pub fn second_action(action: &str, pad: bool) -> Option<(String, (String, String))> {
+    let mut parts = action.split(crate::hud_widget::MARK);
+    let (verb, word, key, pad_key) = (parts.next()?, parts.next()?, parts.next()?, parts.next()?);
+    Some((verb.to_string(), (format!("{})", if pad { pad_key } else { key }), word.to_string())))
+}
+
 fn prompt_for(v: &VehicleSeatSnapshot, u: VehicleUse, distance: f32) -> Targeted {
     let (name, verb) = match (&v.use_prompt, u) {
-        (VehicleUsePrompt::Label(label), _) => (v.name.clone(), label.clone()),
+        (VehicleUsePrompt::Label(label), _) => labelled(&v.name, label),
         (_, VehicleUse::Trunk) => (format!("{} Trunk", v.name), u.verb().into()),
         (_, VehicleUse::Seat(_)) => (v.name.clone(), u.verb().into()),
     };
@@ -231,6 +258,19 @@ mod tests {
         let t = prompt_for(&v, u, d);
         assert_eq!(t.action, Action::Custom("Pick Up".into()));
         assert_eq!(t.name, "Chryslus Highwayman");
+    }
+
+    #[test]
+    fn a_label_may_name_the_vehicle_and_a_second_action() {
+        let m = crate::hud_widget::MARK;
+        let mut v = car(false);
+        v.use_prompt = VehicleUsePrompt::Label(format!("Drive{m}Dusty{m}Actions{m}G{m}D-Pad Up"));
+        let t = prompt_for(&v, VehicleUse::Seat(0), 1.0);
+        assert_eq!(t.name, "Dusty");
+        let Action::Custom(word) = &t.action else { panic!("a custom action") };
+        assert_eq!(second_action(word, false), Some(("Drive".into(), ("G)".into(), "Actions".into()))));
+        assert_eq!(second_action(word, true).unwrap().1 .0, "D-Pad Up)");
+        assert_eq!(second_action("Drive", false), None);
     }
 
     #[test]

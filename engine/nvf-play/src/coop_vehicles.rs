@@ -366,7 +366,7 @@ impl Msg {
                     1 => Some(std::str::from_utf8(r.bytes()?).ok()?.to_owned()),
                     _ => return None,
                 };
-                if id.is_empty() || id.len() > 64 || data.as_ref().is_some_and(|s| s.len() > 256) {
+                if id.is_empty() || id.len() > 64 || data.as_ref().is_some_and(|s| s.len() > 255) {
                     return None;
                 }
                 Msg::ObjectData { mod_id, id, data }
@@ -389,7 +389,7 @@ impl Msg {
                         1 => Some(std::str::from_utf8(r.bytes()?).ok()?.to_owned()),
                         _ => return None,
                     };
-                    if id.is_empty() || id.len() > 64 || data.as_ref().is_some_and(|s| s.len() > 256) {
+                    if id.is_empty() || id.len() > 64 || data.as_ref().is_some_and(|s| s.len() > 255) {
                         return None;
                     }
                     Some((id, data))
@@ -1565,7 +1565,7 @@ mod tests {
             Msg::Vehicle(CoopVehicle { power_limit: 1.0, ..vehicle.clone() }),
             Msg::Vehicle(vehicle.clone()),
             Msg::Vehicle(CoopVehicle {
-                object: Some(("i".repeat(64), Some("x".repeat(256)))),
+                object: Some(("i".repeat(64), Some("x".repeat(255)))),
                 ..vehicle.clone()
             }),
             Msg::Vehicle(CoopVehicle { paint: None, bobble_asset: None, bobble_marker: None, owner: VehicleOwner::CoopPlayer(0), ..vehicle.clone() }),

@@ -62,6 +62,7 @@ mod nif_mirror;
 mod codemod_anim;
 mod codemod_anim_ik;
 mod codemod_motion;
+mod rider_pose;
 mod codemod_motion_debug;
 mod codemod_destruct;
 mod codemod_rig;
@@ -1699,6 +1700,17 @@ fn register_codemod_asset_consumers(app: &mut App) {
             .run_if(nvf_play::codemods::host_active),
     );
     app.add_systems(
+        PostUpdate,
+        vehicle_passengers::motion::draw
+            .after(vehicle_passengers::lock_seated_rigs)
+            .after(player_body::ride::lock_rendered_seat)
+            .before(bevy::transform::TransformSystems::Propagate)
+            .run_if(nvf_play::codemods::host_active)
+            .run_if(resource_exists::<vehicle_passengers::VehiclePassengersState>),
+    )
+    .init_resource::<vehicle_passengers::motion::History>()
+    .add_systems(PreUpdate, vehicle_passengers::motion::restore)
+    .add_systems(
         PostUpdate,
         vehicle_passengers::lock_seated_rigs
             .after(nif_mirror::MirrorSystems)

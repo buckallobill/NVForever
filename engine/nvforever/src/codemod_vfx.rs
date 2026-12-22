@@ -1161,6 +1161,7 @@ pub fn drive_vfx(
                                 ) {
                                     Ok((root, named)) => {
                                         if let Some(&(rider, _)) = named.get("rider") {
+                                            crate::vehicle_passengers::motion::install(&mut commands, root, &named);
                                             if let Some(clip) = crate::player_body::ride::BasePose::load(bridge, &owner.mod_id) {
                                                 commands.entity(root).insert(clip);
                                             }

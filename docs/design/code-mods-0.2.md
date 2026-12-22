@@ -492,6 +492,11 @@ and Luau (`vehicles`) strictly when `api = "0.2"`:
     thrust/rudder), and `vtol-aircraft` (collective lift, cyclic pitch/roll/yaw, aerodynamic drag).
   - Bounded `apply-force` / `apply-torque` (converted via `PhysParams::units_per_metre`) and
     per-frame collision impulse draining into `events-v02::vehicle-impact`.
+- **[Rig collision](rig-collision.md)** uses `world.collide` to bind kinematic
+  primitives to an owned skinned rig. The host excludes attached actors.
+- **General actor seats** use the [attachments interface](actor-anchors.md) with
+  `actors.attach`. A mod can use a world reference or an owned vehicle slot, and
+  API 0.3 adds owned skinned rigs as a source of joint transforms.
 - **Reciprocal Seat Occupancy & Articulated `.glb` Rendering:**
   - `mount-actor` / `dismount-actor` suspend player walking/fall/inertia bookkeeping via
     `PlayerSeat` (`hold` + `game = true`), lock actors to authoritative seat poses, and dismount

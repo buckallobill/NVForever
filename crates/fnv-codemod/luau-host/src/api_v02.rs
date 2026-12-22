@@ -28,6 +28,11 @@ struct Handle(OwnedHandle);
 
 impl UserData for Handle {}
 
+#[path = "attachments.rs"]
+mod seat_api;
+#[path = "rig_collision.rs"]
+mod rig_collision;
+
 fn code(code: ErrorCode) -> &'static str {
     match code {
         ErrorCode::NotFound => "not-found",
@@ -521,6 +526,8 @@ pub fn install(lua: &Lua) -> Result<()> {
     install_quests_world(lua)?;
     install_rpg_economy(lua)?;
     install_status_effects(lua)?;
+    seat_api::install(lua)?;
+    rig_collision::install(lua)?;
     install_vehicles(lua)?;
     Ok(())
 }
@@ -537,8 +544,8 @@ fn install_mod_scope(lua: &Lua) -> Result<()> {
     lib.set(
         "release_handle",
         lua.create_function(|lua, value: Value| {
-            let result = match handle(&value) {
-                Ok(h) => mod_scope::release_handle(h),
+            let result = match seat_api::release(&value) {
+                Ok(result) => result,
                 Err(_) => nvforever_codemod::v03::anim_ik::destroy_skinned_rig(
                     crate::api_v03::extract_anim_ik_handle(&value)?,
                 ),

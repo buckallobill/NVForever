@@ -1277,6 +1277,18 @@ impl RideToggle {
         self.remote_bikes.get(&root).map(|r| r.speed)
     }
 
+    /// A guest driver shares the passenger pose path, but only the driver gets speed.
+    pub fn lamp_driver_root(&self) -> Option<Entity> {
+        self.mounted_root().or_else(|| self.guest_driver_speed.and(self.local_pillion))
+    }
+
+    pub fn remote_lamp_signals(&self, root: Entity) -> Option<(bool, bool)> {
+        self.remote_bikes.get(&root).map(|r| {
+            (r.controls.brake > 0.05 || r.controls.handbrake || r.age > 0.4, r.speed < -5.0)
+        })
+    }
+
+    /// Signed km/h from the host, negative in reverse.
     pub fn set_guest_driver_speed(&mut self, speed: Option<f32>) {
         self.guest_driver_speed = speed;
     }
@@ -1574,11 +1586,21 @@ fn sync_ride_state(
                 .unwrap_or_default(),
         }
     }).or_else(|| {
-        let speed_kmh = ride.guest_driver_speed?;
+        let signed_kmh = ride.guest_driver_speed?;
         let root = ride.local_pillion?;
+        let pose = ride.local_pillion_pose.unwrap_or_default();
         let (_, asset) = assets.get(root).ok()?;
         Some(fnv_codemod::phase2d::RideStateSnapshot {
-            speed_kmh,
+            // Use the replicated seat frame for the host-simulated ride.
+            wheels: Default::default(),
+            motion: fnv_codemod::phase2d::RideMotion {
+                signed_speed: signed_kmh / 3.6 * UNITS_PER_M,
+                seat: pose.rider.to_array(),
+                seat_rotation: pose.bike_frame.to_array(),
+                eye: pose.eye.to_array(),
+                ..Default::default()
+            },
+            speed_kmh: signed_kmh.abs(),
             throttle: ride.guest_controls.gas,
             brake: ride.guest_controls.brake,
             airborne: false,
@@ -2128,6 +2150,7 @@ fn step_parked(
     vehicles: Option<Res<crate::codemod_p2d::Phase2dBridge>>,
 ) {
     let Some(mut phys) = phys else { return };
+    phys.bike_anchors.clear();
     let cars = vehicles.as_deref().map(|b| b.vehicles_snapshot()).unwrap_or_default();
     let mut folded: Vec<(Entity, Vec3, f32, Vec3)> = Vec::new();
     // Parked bikes the ground no longer holds up: (root, pos, yaw, tip side).
@@ -2150,6 +2173,7 @@ fn step_parked(
         let pos = Vec3::from_array(space::to_game(tf.translation));
         let bike = chassis.get(&root).copied();
         if let Some(r) = remote_bikes.get_mut(&root) {
+            phys.bike_anchors.push(pos.to_array());
             let dt = time.delta_secs().min(MAX_DT);
             r.age += dt;
             let limit = vehicles.as_deref().and_then(|b| {
@@ -2229,6 +2253,9 @@ fn step_parked(
             folded.push((root, pos, yaw, Vec3::from_array(car.linear_vel)));
         }
     }
+    // Parked roots come from a HashMap. Cell requests determine Rapier
+    // insertion order, so give equal sets of remote bikes a stable order.
+    phys.bike_anchors.sort_unstable_by_key(|p| fnv_world::cell_of(p[0], p[1]));
     for (root, pos, yaw, vel) in folded {
         let Some(suspension) = ride.parked.remove(&root) else { continue };
         let (speed, slip, side) = stand_fold_shove(yaw, vel);
@@ -6578,6 +6605,37 @@ mod tests {
         assert_eq!(events.len(), 3);
         assert!(events[2].forced && !events[2].mounted);
         assert_eq!(events[2].mount, m);
+    }
+
+    #[test]
+    fn guest_ride_snapshot_preserves_reverse_and_seat_frame() {
+        use crate::codemod_p2d::Phase2dBridge;
+        use fnv_codemod::phase2d::Phase2dHost;
+
+        let (mut app, root) = aimed_owner_bike();
+        let bridge = Phase2dBridge::new();
+        let world = app.world_mut();
+        world.insert_resource(bridge.clone());
+        world.entity_mut(root).insert(VehicleAssetName("bike.glb".into()));
+        let pose = RidePose {
+            rider: Vec3::new(1., 2., 3.),
+            eye: Vec3::new(1., 2., 52.),
+            bike_frame: Quat::from_rotation_z(0.5),
+            ..Default::default()
+        };
+        {
+            let mut ride = world.resource_mut::<RideToggle>();
+            ride.set_coop_guest(true);
+            ride.set_local_pillion(Some(root), Some(pose));
+            ride.set_guest_driver_speed(Some(-36.));
+        }
+        world.run_system_cached(sync_ride_state).unwrap();
+        let state = bridge.get_ride_state().unwrap();
+        assert_eq!(state.speed_kmh, 36.);
+        assert_eq!(state.motion.signed_speed, -10. * UNITS_PER_M);
+        assert_eq!(state.motion.seat, pose.rider.to_array());
+        assert_eq!(state.motion.seat_rotation, pose.bike_frame.to_array());
+        assert_eq!(state.motion.eye, pose.eye.to_array());
     }
 
     #[test]

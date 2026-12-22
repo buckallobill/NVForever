@@ -2,6 +2,16 @@
 use super::*;
 use nvf_play::codemod_ride::{BikeSurface, RidePose};
 
+/// Root, bones, pelvis and both thighs.
+pub(crate) type ThirdSkeleton<'a> = (Entity, &'a [Entity], Entity, [Option<Entity>; 2]);
+
+pub(crate) fn third_skeleton(body: &PlayerBody) -> Option<ThirdSkeleton<'_>> {
+    let rig = &body.body.as_ref()?.third;
+    let a = &rig.animator;
+    let bone = |name: &str| a.nodes.get(*a.skel.by_name.get(name)?).copied();
+    Some((rig.root, &a.nodes, bone("Bip01 Pelvis")?, [bone("Bip01 L Thigh"), bone("Bip01 R Thigh")]))
+}
+
 /// Per-frame clearance readout (metres) of the posed rider against the bike mesh.
 /// Negative values indicate the skinned body is inside the bike.
 #[derive(Clone, Copy, Debug)]
@@ -15,7 +25,7 @@ pub(super) struct BodyCheck {
 
 // Check the actual entity chains after pose edits, before propagation.
 // Animator::model_space alone cannot see edits made to ECS bones or the bike.
-pub(super) fn lock_rendered_seat(
+pub(crate) fn lock_rendered_seat(
     ride: Option<Res<nvf_play::codemod_ride::RideToggle>>,
     body: Res<PlayerBody>,
     passengers: Option<ResMut<crate::vehicle_passengers::VehiclePassengersState>>,

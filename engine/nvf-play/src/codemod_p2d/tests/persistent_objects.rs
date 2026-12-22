@@ -203,6 +203,17 @@ fn collision_cell_removal_and_return_streams_the_same_handle_once() {
         .iter()
         .all(|e| e.persist_id == "slot" && e.token == t));
     assert!(b.take_object_events(&own).is_empty());
+
+    // The host leaves a remote occupant outdoors, then comes back far
+    // from the vehicle. The seat must survive and restart streaming.
+    b.engine_mount_actor(t, 0, 42).unwrap();
+    world.resource_mut::<PhysState>().reset(Space::Interior(9));
+    world.run_system_once(pre_physics_vehicles).unwrap();
+    assert!(world.resource::<PhysState>().world.vehicle_state(pid).is_none());
+    assert_eq!(b.lock().vehicles[&t].seats[0], Some(42));
+    world.resource_mut::<PhysState>().reset(Space::Exterior);
+    world.run_system_once(pre_physics_vehicles).unwrap();
+    assert_eq!(world.resource::<PhysState>().world.driven_vehicle_anchors().len(), 2);
 }
 
 #[test]

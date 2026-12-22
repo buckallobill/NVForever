@@ -19,6 +19,7 @@ use crate::pad::{ActionPads, PadInput};
 use crate::phys::PhysState;
 use crate::player::{MoveIntent, Player};
 use crate::sim::SimState;
+use crate::tick_interp::{blend_opt, blend_opt3, dist3, Blend, TickClock, TickTrack, TELEPORT_UNITS};
 use crate::{PlaySet, PlayState, PlayerCamera};
 use bevy::input::gamepad::RawGamepadEvent;
 use bevy::input::mouse::AccumulatedMouseMotion;
@@ -678,6 +679,46 @@ pub struct CameraPoseLayer {
     pub body_visibility: BodyVisibility,
 }
 
+impl Blend for CameraPoseLayer {
+    fn blend(&self, newer: &Self, f: f32) -> Self {
+        CameraPoseLayer {
+            weight: (self.weight + (newer.weight - self.weight) * f).clamp(0.0, 1.0),
+            orbit_distance: blend_opt(self.orbit_distance, newer.orbit_distance, f),
+            orbit_distance_min: blend_opt(self.orbit_distance_min, newer.orbit_distance_min, f),
+            orbit_distance_max: blend_opt(self.orbit_distance_max, newer.orbit_distance_max, f),
+            pitch_min_rad: blend_opt(self.pitch_min_rad, newer.pitch_min_rad, f),
+            pitch_max_rad: blend_opt(self.pitch_max_rad, newer.pitch_max_rad, f),
+            local_offset: blend_opt3(self.local_offset, newer.local_offset, f),
+            world_target: blend_opt3(self.world_target, newer.world_target, f),
+            override_pos: blend_opt3(self.override_pos, newer.override_pos, f),
+            look_at: blend_opt3(self.look_at, newer.look_at, f),
+            ..newer.clone()
+        }
+    }
+
+    /// A layer that changes what it is (another mode, priority or set of fields), or moves
+    /// a point farther than a teleport, is drawn as written.
+    fn jumped(&self, newer: &Self) -> bool {
+        let far = |a: Option<[f32; 3]>, b: Option<[f32; 3]>| matches!((a, b), (Some(a), Some(b)) if dist3(a, b) > TELEPORT_UNITS);
+        self.priority != newer.priority
+            || self.load_ordinal != newer.load_ordinal
+            || self.mode != newer.mode
+            || self.orbit_distance.is_some() != newer.orbit_distance.is_some()
+            || self.local_offset.is_some() != newer.local_offset.is_some()
+            || self.world_target.is_some() != newer.world_target.is_some()
+            || self.override_pos.is_some() != newer.override_pos.is_some()
+            || self.look_at.is_some() != newer.look_at.is_some()
+            || far(self.local_offset, newer.local_offset)
+            || far(self.world_target, newer.world_target)
+            || far(self.override_pos, newer.override_pos)
+            || far(self.look_at, newer.look_at)
+    }
+}
+
+/// Steps past a layer's newest write the drawn camera may go on along the last pair: the
+/// camera is placed before the frame's scripts run.
+const CAMERA_EXTRAPOLATE_TICKS: f32 = crate::tick_interp::MAX_EXTRAPOLATE_TICKS;
+
 impl Default for CameraPoseLayer {
     fn default() -> Self {
         Self {
@@ -741,7 +782,8 @@ pub struct CameraLayerSpec {
     pub world_target: Option<[f32; 3]>,
     /// Full world-space camera position takeover (game units).
     pub override_pos: Option<[f32; 3]>,
-    /// Full world-space camera look-at point (game units).
+    /// World point to face from override_pos. For a movement-locked orbit
+    /// without override_pos or world_target, this supplies the moving pivot.
     pub look_at: Option<[f32; 3]>,
     /// Lock player movement input while this layer is active.
     pub lock_player_movement: bool,
@@ -784,6 +826,10 @@ impl Default for CameraLayerSpec {
 #[derive(Resource, Debug, Default)]
 pub struct CameraLayerState {
     pose_layers: BTreeMap<ModLayerKey, CameraPoseLayer>,
+    visibility: BodyVisibility,
+    /// Each pose layer's writes by the step they answer, so the drawn camera can sit between
+    /// the steps ([`CameraLayerState::resolve_pose_drawn`]). `pose_layers` stays the newest.
+    pose_tracks: BTreeMap<ModLayerKey, TickTrack<CameraPoseLayer>>,
     roll_rad: ScalarLayers,
     fov_offset_deg: ScalarLayers,
     fov_multiplier: ScalarLayers,
@@ -814,6 +860,12 @@ impl CameraLayerState {
         self.pose_layers
             .values()
             .any(|l| l.lock_player_movement && l.weight > 0.0)
+    }
+
+    /// Generic movement locks (e.g. a dialogue) leave stance untouched.
+    pub(crate) fn locks_mounted_stance(&self) -> bool {
+        self.pose_layers.values().any(|l| l.weight > 0.0 && l.lock_player_movement
+            && (l.override_pos.is_some() || (l.orbit_distance.is_some() && l.look_at.is_some())))
     }
 
     pub fn has_cosmetic_overrides(&self) -> bool {
@@ -862,9 +914,7 @@ impl CameraLayerState {
             || spec.lock_player_movement
             || spec.body_visibility != BodyVisibility::Inherit;
         if has_pose {
-            self.pose_layers.insert(
-                key.clone(),
-                CameraPoseLayer {
+            let layer = CameraPoseLayer {
                     priority: spec.priority,
                     load_ordinal: spec.load_ordinal,
                     weight: spec.weight,
@@ -880,12 +930,15 @@ impl CameraLayerState {
                     look_at: spec.look_at,
                     lock_player_movement: spec.lock_player_movement,
                     body_visibility: spec.body_visibility,
-                },
-            );
+            };
+            self.pose_tracks.entry(key.clone()).or_default().write(layer.clone());
+            self.pose_layers.insert(key.clone(), layer);
         } else {
             self.pose_layers.remove(&key);
+            self.pose_tracks.remove(&key);
         }
 
+        self.refresh_visibility();
         if let Some(roll) = spec.roll_rad {
             self.roll_rad.set(
                 key.clone(),
@@ -971,6 +1024,8 @@ impl CameraLayerState {
     pub fn clear_layer(&mut self, owner: &str, name: &str) -> bool {
         let mut removed = false;
         removed |= self.pose_layers.remove(&ModLayerKey::new(owner, name)).is_some();
+        self.pose_tracks.remove(&ModLayerKey::new(owner, name));
+        if removed { self.refresh_visibility(); }
         removed |= self.roll_rad.clear_layer(owner, name);
         removed |= self.fov_offset_deg.clear_layer(owner, name);
         removed |= self.fov_multiplier.clear_layer(owner, name);
@@ -980,7 +1035,9 @@ impl CameraLayerState {
     pub fn retire_owner(&mut self, owner: &str) -> usize {
         let before_pose = self.pose_layers.len();
         self.pose_layers.retain(|k, _| k.owner != owner);
+        self.pose_tracks.retain(|k, _| k.owner != owner);
         let mut removed = before_pose - self.pose_layers.len();
+        if removed != 0 { self.refresh_visibility(); }
         removed += self.roll_rad.retire_owner(owner);
         removed += self.fov_offset_deg.retire_owner(owner);
         removed += self.fov_multiplier.retire_owner(owner);
@@ -992,10 +1049,38 @@ impl CameraLayerState {
 
     /// Resolve pose-solver overrides deterministically in ascending `(priority, load_ordinal, owner, name)`.
     pub fn resolve_pose(&self, base_distance: f32) -> ResolvedCameraPose {
-        if self.pose_layers.is_empty() {
+        Self::resolve_layers(&self.pose_layers, base_distance)
+    }
+
+    /// Stamp this frame's pose-layer writes with the step they answer (call once per frame,
+    /// after the scripts ran, with `PhysState::draw_clock().tick`).
+    pub fn commit_ticks(&mut self, tick: u64) {
+        for track in self.pose_tracks.values_mut() {
+            track.commit_persistent(tick);
+        }
+    }
+
+    /// [`CameraLayerState::resolve_pose`] as the frame draws it: each layer as it stood at
+    /// `clock`'s time between the steps, blended from the steps' writes (the camera is placed
+    /// before this frame's scripts ran, so up to a step past the newest write is
+    /// extrapolated), so the camera moves evenly with the player and the mod's rig instead of
+    /// stepping with the mod's ticks. Layers without stamped writes are as written.
+    pub fn resolve_pose_drawn(&self, base_distance: f32, clock: Option<TickClock>) -> ResolvedCameraPose {
+        let Some(clock) = clock else { return self.resolve_pose(base_distance) };
+        let time = clock.render_time();
+        let drawn: BTreeMap<ModLayerKey, CameraPoseLayer> = self
+            .pose_layers
+            .iter()
+            .map(|(k, latest)| (k.clone(), self.pose_tracks.get(k).and_then(|t| t.sample(time, CAMERA_EXTRAPOLATE_TICKS)).unwrap_or_else(|| latest.clone())))
+            .collect();
+        Self::resolve_layers(&drawn, base_distance)
+    }
+
+    fn resolve_layers(layers: &BTreeMap<ModLayerKey, CameraPoseLayer>, base_distance: f32) -> ResolvedCameraPose {
+        if layers.is_empty() {
             return ResolvedCameraPose::default();
         }
-        let mut ordered: Vec<(&ModLayerKey, &CameraPoseLayer)> = self.pose_layers.iter().collect();
+        let mut ordered: Vec<(&ModLayerKey, &CameraPoseLayer)> = layers.iter().collect();
         ordered.sort_by(|(ka, la), (kb, lb)| {
             la.priority
                 .cmp(&lb.priority)
@@ -1089,28 +1174,27 @@ impl CameraLayerState {
 
     /// Resolve effective opt-in player body visibility override across active camera layers.
     pub fn resolved_body_visibility(&self) -> BodyVisibility {
-        if self.pose_layers.is_empty() {
-            return BodyVisibility::Inherit;
-        }
-        let mut ordered: Vec<(&ModLayerKey, &CameraPoseLayer)> = self.pose_layers.iter().collect();
-        ordered.sort_by(|(ka, la), (kb, lb)| {
-            la.priority
-                .cmp(&lb.priority)
-                .then(la.load_ordinal.cmp(&lb.load_ordinal))
-                .then_with(|| ka.owner.cmp(&kb.owner))
-                .then_with(|| ka.name.cmp(&kb.name))
-        });
-        let mut out = BodyVisibility::Inherit;
-        for (_, l) in ordered {
-            if l.weight > 0.0 && l.body_visibility != BodyVisibility::Inherit {
-                out = l.body_visibility;
-            }
-        }
-        out
+        self.visibility
+    }
+
+    fn refresh_visibility(&mut self) {
+        // Only the highest active explicit mask wins. Avoid sorting a temporary
+        // vector for every body, camera and visibility query each frame.
+        self.visibility = self.pose_layers.iter()
+            .filter(|(_, l)| l.weight > 0.0 && l.body_visibility != BodyVisibility::Inherit)
+            .max_by(|(ka, la), (kb, lb)| {
+                la.priority.cmp(&lb.priority)
+                    .then_with(|| la.load_ordinal.cmp(&lb.load_ordinal))
+                    .then_with(|| ka.owner.cmp(&kb.owner))
+                    .then_with(|| ka.name.cmp(&kb.name))
+            })
+            .map_or(BodyVisibility::Inherit, |(_, l)| l.body_visibility);
     }
 
     /// Clear all explicit body-visibility masks across active camera layers (on travel/exit).
     pub fn clear_body_visibility_overrides(&mut self) {
+        self.pose_tracks.clear();
+        self.visibility = BodyVisibility::Inherit;
         self.pose_layers.retain(|_, layer| {
             layer.body_visibility = BodyVisibility::Inherit;
             layer.orbit_distance.is_some()
@@ -1386,6 +1470,8 @@ impl Phase2bEvent {
 /// Deterministic bounded hook event queue with zero overhead when no mod subscribes.
 #[derive(Resource, Debug, Default)]
 pub struct Phase2bEventQueue {
+    /// Last physics step represented by the events drained during Input.
+    movement_stamp: Option<u64>,
     /// Owner -> subscribed hook bitmask.
     subscribers: BTreeMap<String, u16>,
     /// Union of all subscriber masks for O(1) gate checks at commit points.
@@ -1401,6 +1487,10 @@ pub struct Phase2bEventQueue {
 }
 
 impl Phase2bEventQueue {
+    pub fn answered_tick(&self, now: u64) -> u64 {
+        self.movement_stamp.unwrap_or(now).min(now)
+    }
+
     pub fn vehicle_hit(&mut self, bridge: &crate::codemod_p4b::Phase4bBridge, object: u32, hit: VehicleContact) {
         if !self.wants(Phase2bHook::VehicleHit) {
             return;
@@ -2090,6 +2180,7 @@ impl Plugin for CodemodPhase2bPlugin {
         app.insert_resource(DynamicInputRegistry::new())
             .init_resource::<ControlConsumeState>()
             .init_resource::<CameraLayerState>()
+            .init_resource::<crate::control::LayerPlacement>()
             .init_resource::<TimeScaleLayerState>()
             .init_resource::<Phase2bEventQueue>()
             .init_resource::<Phase2bBridge>()
@@ -2139,8 +2230,66 @@ impl Plugin for CodemodPhase2bPlugin {
                     .after(crate::dialogue_zoom::apply)
                     .run_if(crate::codemods::host_active_or_standalone),
             )
+            .add_systems(
+                Update,
+                commit_camera_layer_ticks
+                    .in_set(PlaySet::Sync)
+                    .before(apply_camera_cosmetics)
+                    .run_if(crate::codemods::host_active_or_standalone),
+            )
             .add_systems(OnExit(PlayState::Playing), clear_body_visibility_on_exit);
+        if std::env::var_os("NVF_INTERP_TRACE").is_some_and(|v| v == "1") {
+            app.add_systems(Last, trace_drawn_camera);
+        }
     }
+}
+
+/// Stamp the camera layers the scripts wrote this frame with the step they answer, so the
+/// camera is drawn between steps (`CameraLayerState::resolve_pose_drawn`).
+fn commit_camera_layer_ticks(
+    layers: Option<ResMut<CameraLayerState>>,
+    phys: Option<ResMut<crate::phys::PhysState>>,
+    hooks: Res<Phase2bEventQueue>,
+    mut placed: ResMut<crate::control::LayerPlacement>,
+    (player, control): (Option<Res<crate::player::Player>>, Option<ResMut<crate::control::PlayerControl>>),
+    mut cameras: Query<&mut Transform, With<PlayerCamera>>,
+) {
+    let (Some(mut layers), Some(mut phys)) = (layers, phys) else { return };
+    // The scripts take a step's movement-tick the frame after the step: what they wrote now
+    // answers the steps up to the end of the last frame.
+    if !layers.has_pose_overrides() {
+        if placed.target.is_some() { *placed = default(); }
+        return;
+    }
+    let now = phys.world.steps();
+    layers.commit_ticks(hooks.answered_tick(now));
+    // Physics saw writes through frame N-2. The rig draws through N-1, so use
+    // that same history here without extending prediction across a stall.
+    if placed.direct.is_none() && placed.orbit.is_none() { return; }
+    if let (Some(player), Some(mut control), Ok(mut camera)) = (player, control, cameras.single_mut()) {
+        let clock = phys.draw_clock();
+        if placed.orbit.is_some() {
+            placed.refresh_orbit(&mut camera, &mut control, &layers, &mut phys, clock);
+        } else {
+            placed.refresh(&mut camera, &mut control, &player, &layers, clock);
+        }
+    }
+}
+
+fn trace_drawn_camera(
+    phys: Option<Res<crate::phys::PhysState>>,
+    placed: Res<crate::control::LayerPlacement>,
+    cameras: Query<&Transform, With<PlayerCamera>>,
+    mut last: Local<u64>,
+) {
+    let Some(target) = placed.target else { return };
+    let (Some(phys), Ok(camera)) = (phys, cameras.single()) else { return };
+    let clock = phys.draw_clock();
+    let steps = clock.tick.saturating_sub(*last);
+    *last = clock.tick;
+    let pos = crate::space::to_game(camera.translation);
+    info!("camera-trace tick={} steps={steps} alpha={:.3} final={:.3?} target={:.3?}",
+        clock.tick, clock.alpha, pos, target);
 }
 
 fn clear_body_visibility_on_travel(
@@ -2460,6 +2609,7 @@ pub fn parse_dynamic_bind(raw: &str) -> Option<DynamicBind> {
 /// Thread-local live physics & spatial query handler lent during `run_scripts`
 /// (same pattern as `fnv_game::ray::with_caster`).
 pub trait LivePhase2bQueries {
+    fn dry_character_spot(&self, _actor: u32, _at: [f32; 3]) -> Option<[f32; 3]> { None }
     fn get_velocity(&self, r: u32) -> Option<[f32; 3]>;
     fn sweep_capsule(
         &self,
@@ -2711,7 +2861,16 @@ fn phys_owner_ref(owner: fnv_phys::world::Owner) -> Option<u32> {
     }
 }
 
+pub(crate) fn attachment_spot(actor: u32, at: [f32; 3]) -> Option<[f32; 3]> {
+    with_lent_queries(|q| q.dry_character_spot(actor, at)).flatten()
+}
+
 impl LivePhase2bQueries for ScriptTickPhase2bQueries<'_> {
+    fn dry_character_spot(&self, actor: u32, at: [f32; 3]) -> Option<[f32; 3]> {
+        let mut phys = self.phys.try_borrow_mut().ok()?;
+        crate::codemod_p2d::dry_spot(&mut phys, actor, at)
+    }
+
     fn get_velocity(&self, r: u32) -> Option<[f32; 3]> {
         self.phys.borrow().codemod_get_velocity(r)
     }
@@ -3229,6 +3388,10 @@ fn sync_phase2b_inputs_and_events(
     mut footstep_tracking_enabled: Local<bool>,
 ) {
     bridge.publish_input_snapshot(input.snapshot_action_states(), input.axes(), input.pad().clone());
+    // Capture before physics advances, even on the first frame of a new claim.
+    hooks.movement_stamp = phys.as_deref()
+        .filter(|_| hooks.wants(Phase2bHook::MovementTick))
+        .map(|p| p.world.steps());
     let mut out_events = Vec::new();
     for ev in input.drain_events() {
         out_events.push(EventV02::InputAction {
@@ -3813,6 +3976,17 @@ mod tests {
     use fnv_world::sky::RegionWeather;
 
     #[test]
+    fn movement_stamp_preserves_step_zero_and_clamps_on_rewind() {
+        let mut hooks = Phase2bEventQueue::default();
+        assert_eq!(hooks.answered_tick(7), 7);
+        hooks.movement_stamp = Some(0);
+        assert_eq!(hooks.answered_tick(2), 0);
+        hooks.movement_stamp = Some(9);
+        assert_eq!(hooks.answered_tick(11), 9);
+        assert_eq!(hooks.answered_tick(1), 1);
+    }
+
+    #[test]
     fn dynamic_input_registration_edges_focus_loss_and_owner_cleanup() {
         let vanilla = Bindings::game_defaults();
         let mut reg = DynamicInputRegistry::new();
@@ -3863,6 +4037,26 @@ mod tests {
             .unwrap();
         assert!(reloaded.used_user_override);
         assert_eq!(reloaded.active_bind, DynamicBind::key(KeyCode::KeyG));
+    }
+
+    #[test]
+    fn mounted_camera_and_seat_use_the_same_render_fraction() {
+        let mut cam = CameraLayerState::default();
+        let mut seat = TickTrack::default();
+        for tick in 6..=8 {
+            let x = tick as f32 * 10.0;
+            seat.write(crate::tick_interp::PoseSample(Transform::from_xyz(x, 0., 0.)));
+            seat.commit(tick);
+            assert!(cam.set_layer("test", "view", CameraLayerSpec {
+                override_pos: Some([x, 0., 40.]), lock_player_movement: true, ..default()
+            }));
+            cam.commit_ticks(tick);
+        }
+        for alpha in [0.0, 0.25, 0.75, 1.0] {
+            let clock = TickClock { tick: 9, alpha };
+            let x = seat.sample(clock.render_time(), CAMERA_EXTRAPOLATE_TICKS).unwrap().0.translation.x;
+            assert_eq!(cam.resolve_pose_drawn(0., Some(clock)).override_pos, Some([x, 0., 40.]));
+        }
     }
 
     #[test]

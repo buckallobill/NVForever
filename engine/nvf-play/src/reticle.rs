@@ -200,6 +200,11 @@ impl Prompt {
     /// With the second action of a cold campfire (`crate::campfire`): Activate's word is
     /// "Craft" and Ready Item's "Light fire". Anything else is left as it is.
     pub(crate) fn with_second(mut self, t: &Targeted, campfires: Option<&crate::campfire::Campfires>, bindings: Option<&crate::bindings::Bindings>) -> Prompt {
+        let pad = bindings.is_some_and(|b| b.device == crate::bindings::InputDevice::Controller);
+        if let Some((verb, second)) = crate::vehicle_prompt::second_action(&self.action, pad) {
+            self.action = verb;
+            self.second = Some(second);
+        }
         if let Some((action, second)) = crate::campfire::prompt_actions(campfires, t.form_id, bindings) {
             self.action = action.into();
             self.second = Some(second);

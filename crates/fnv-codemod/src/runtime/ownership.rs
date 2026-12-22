@@ -1887,6 +1887,24 @@ impl ScopeState {
         })
     }
 
+    pub(super) fn check_rig_budget(&self, owner: &OwnerScope, token: HandleToken) -> bool {
+        let Some(host) = &self.phase2d else { return false };
+        let mut active = host.solid_rigs(owner);
+        if let Some(tx) = self.open.get(owner) {
+            for action in &tx.actions {
+                if let ScopeAction::Phase2d {
+                    command: Phase2dCommand::RigColliders { token, spec }, ..
+                } = action {
+                    active.retain(|id| id != token);
+                    if spec.is_some() { active.push(*token); }
+                } else if let ScopeAction::Scope(ScopeEvent::HandlesReleased { released, .. }) = action {
+                    active.retain(|id| !released.iter().any(|(released, _)| released == id));
+                }
+            }
+        }
+        active.contains(&token) || active.len() < crate::phase2d::MAX_SOLID_RIGS
+    }
+
     pub(super) fn record_phase2d_command(
         &mut self,
         owner: &OwnerScope,

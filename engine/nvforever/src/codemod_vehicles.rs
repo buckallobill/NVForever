@@ -355,6 +355,7 @@ pub fn drive_vehicles(
                 (e, BTreeMap::new())
             };
             let (model_rot, model_scale) = model_convention(&parts, &item.model);
+            crate::vehicle_passengers::motion::install(&mut commands, root, &parts);
             if model_rot != Quat::IDENTITY || (model_scale - 1.0).abs() > 1e-3 {
                 let adjusted_tf = chassis_transform(item.pos, item.rot, model_rot, model_scale);
                 commands.entity(root).insert(adjusted_tf);
@@ -749,6 +750,7 @@ mod tests {
             node_entities: BTreeMap::from([(0, bone)]), named_nodes: BTreeMap::from([("Hand".into(), 0)]),
             node_base_transforms: default(), node_parents: default(), animations: vec![],
             active_clips: vec![], joint_overrides: default(), morphs: vec![], vats_ref_id: None,
+            tracks: default(),
         });
         app.insert_resource(vfx).insert_resource(rigs);
         let attach = |parent, token, part| Phase2dAction::Command {

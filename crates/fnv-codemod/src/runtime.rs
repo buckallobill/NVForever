@@ -118,6 +118,10 @@ pub struct FuelBudget {
 }
 
 impl FuelBudget {
+    fn movement_pool(self) -> u64 {
+        self.frame.saturating_mul(MAX_CATCHUP_TICKS)
+    }
+
     /// The engine defaults.
     pub const DEFAULT: FuelBudget = FuelBudget { init: INIT_FUEL, call: CALL_FUEL, frame: FRAME_FUEL };
     /// The default caps on what a mod may request.
@@ -150,6 +154,12 @@ impl Default for FuelBudget {
 pub fn fuel_reserve(budget: u64) -> u64 {
     (budget / 10).max(1_000_000)
 }
+/// The most movement ticks the engine runs in one frame when it catches up
+/// after a hitch.
+pub const MAX_CATCHUP_TICKS: u64 = 4;
+/// Default pool for tests. Runtime limits come from the resolved module budget.
+#[cfg(test)]
+const TICK_FRAME_FUEL: u64 = FRAME_FUEL * MAX_CATCHUP_TICKS;
 /// Canonical-lift fuel per visual host call. Wasmtime 51 charges the encoded
 /// byte length before validating or copying a guest string.
 pub const VISUAL_HOSTCALL_FUEL: usize = 16 * 1024;
@@ -1667,6 +1677,7 @@ impl Host {
             motion,
             motion_start,
             motion_restarts: 0,
+            motion_restarted_at: None,
             motion_overruns: 0,
             motion_workers: Vec::new(),
             budget,
@@ -1675,6 +1686,7 @@ impl Host {
             frame_spent: false,
             throttled: false,
             off_frame: false,
+            tick_fuel: existing.map_or(budget.movement_pool(), |i| self.mods[i].tick_fuel.min(budget.movement_pool())),
             frame_time: existing.map_or(Duration::ZERO, |i| self.mods[i].frame_time),
             last_frame_time: existing.map_or(Duration::ZERO, |i| self.mods[i].last_frame_time),
             telemetry,
@@ -2017,7 +2029,13 @@ impl Host {
                     peak_us: module.telemetry.peak_us,
                     last_fuel_used: module.telemetry.last_fuel_used,
                     frame_fuel_used: module.telemetry.display_frame_fuel(),
-                    fuel_budget: module.budget.frame,
+                    fuel_budget: if module.gameplay.as_ref().is_some_and(|tier| {
+                        tier.store.data().extensions.events_v02_mask & crate::phase2b::EventKindV02::MovementTick.bit() != 0
+                    }) {
+                        module.budget.frame.saturating_add(module.budget.movement_pool())
+                    } else {
+                        module.budget.frame
+                    },
                     total_ticks: module.telemetry.total_ticks,
                     total_events: module.telemetry.total_events,
                     total_faults: module.telemetry.total_faults,
@@ -2787,6 +2805,7 @@ impl Host {
         if time.frame != self.time.frame {
             for module in &mut self.mods {
                 module.frame_fuel = module.next_frame_fuel(time.frame);
+                module.tick_fuel = if module.off_frame { 0 } else { module.budget.movement_pool() };
                 module.telemetry.begin_frame();
                 if self.engine_frame.is_none() {
                     module.last_frame_time = std::mem::take(&mut module.frame_time);
@@ -3269,9 +3288,14 @@ impl Host {
     ) -> Result<(bridge::GuestOutput, u64)> {
         let module = &mut self.mods[index];
         ensure!(module.gameplay.is_some(), "gameplay instance is unavailable");
+        let movement = matches!(call, GuestCall::EventV02(v02::EventCallback::Standard(
+            v02::events_v02::EventV02::MovementTick(_)
+        )));
         // Shutdown always gets a full call: a spent frame must not skip a mod's cleanup.
         let budget = if matches!(call, GuestCall::Shutdown) {
             module.budget.call
+        } else if movement {
+            module.budget.call.min(module.tick_fuel)
         } else {
             module.budget.call.min(module.frame_fuel)
         };
@@ -3328,10 +3352,9 @@ impl Host {
         let used = (budget + reserve).saturating_sub(tier.store.get_fuel()?);
         let elapsed = start.elapsed();
         let module = &mut running.frame.host.mods[index];
-        module.frame_fuel = module.frame_fuel.saturating_sub(used);
-        if module.frame_fuel == 0 {
-            module.frame_spent = true;
-        }
+        let pool = if movement { &mut module.tick_fuel } else { &mut module.frame_fuel };
+        *pool = pool.saturating_sub(used);
+        module.frame_spent |= *pool == 0;
         if used >= budget {
             // A script host stops its own call at the budget (`mod-scope.budget-left`);
             // the mod keeps running.
@@ -3683,6 +3706,8 @@ struct RunningMod {
     motion_start: Option<MotionStart>,
     /// Motion instances started again for this generation ([`MAX_MOTION_RESTARTS`]).
     motion_restarts: u32,
+    /// When the last restart happened: a stop after a long stable run (a hitch, not a fault) does not use up the restarts.
+    motion_restarted_at: Option<std::time::Instant>,
     /// Motion calls that ran past the frame's budget but within the hard
     /// limit (they finish; logged now and then).
     motion_overruns: u32,
@@ -3699,6 +3724,8 @@ struct RunningMod {
     throttled: bool,
     /// This frame is one a throttled mod sits out.
     off_frame: bool,
+    /// Fuel left for this frame's movement ticks.
+    tick_fuel: u64,
     frame_time: Duration,
     last_frame_time: Duration,
     telemetry: crate::phase3g::ModTelemetryTracker,
@@ -3781,6 +3808,8 @@ mod phase3f_tests;
 mod phase3g_tests;
 #[cfg(test)]
 mod phase3h_tests;
+#[cfg(test)]
+mod camera_pov_tests;
 #[cfg(test)]
 mod phase4a_tests;
 #[cfg(test)]

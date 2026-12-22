@@ -221,11 +221,34 @@ impl Game<'_> {
         if let Err(error) = validate_extender_numbers(&self.data.table, &name, args) {
             return Some(Err(error));
         }
+        if let Some(result) = self.player_view_call(&name, args) {
+            return Some(result);
+        }
         crate::nvse_actor_queries::call(self, &name, subject, args)
             .or_else(|| crate::nvse_faction_modifiers::call(self, &name, args))
             .or_else(|| crate::nvse_refs::call(self, &name, subject, args))
             .or_else(|| crate::nvse_leveled::call(self, &name, args))
             .or_else(|| call_vehicle_custom(self, &name, args))
+    }
+
+    /// The mod-callable camera view (`camera.set_pov` / `camera.get_pov` in the Luau host):
+    /// `ToggleFirstPerson 1/0` asks the engine for first or third person (the same ask the
+    /// NVSE function makes, taken in `nvf_play::control::tell_scripts`). The getter is the
+    /// ordinary `IsPC1stPerson`, which reads the view the engine last showed, so a view
+    /// asked for this frame reads back from the next.
+    fn player_view_call(&mut self, name: &str, args: &[XVal]) -> Option<Result<XVal, String>> {
+        match name {
+            "togglefirstperson" => {
+                let first = match args.first() {
+                    Some(XVal::Num(n)) => *n != 0.0,
+                    None => true,
+                    Some(_) => return Some(Err("ToggleFirstPerson takes 0 or 1".to_string())),
+                };
+                self.gaps.view_request = Some(first);
+                Some(Ok(XVal::from_value(Value::ZERO)))
+            }
+            _ => None,
+        }
     }
 
     pub fn invoke_named<E>(

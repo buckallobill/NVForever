@@ -12,6 +12,32 @@ use crate::ScopeEvent;
 pub const CODEMOD_VEHICLE_TRUNK_FORM_BASE: u32 = 0xFE7F_7000;
 pub const CODEMOD_VEHICLE_TRUNK_FORM_END: u32 = 0xFE7F_8000;
 
+pub const MAX_SOLID_RIGS: usize = 8;
+pub const MAX_RIG_SHAPES: usize = 16;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct RigColliders {
+    pub shapes: Vec<RigShape>,
+    pub ignore: Vec<u32>,
+    pub actors: bool,
+    pub world: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct RigShape {
+    pub bone: Option<String>,
+    pub offset: [f32; 3],
+    pub rot: [f32; 4],
+    pub geometry: RigGeometry,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum RigGeometry {
+    Sphere(f32),
+    Capsule(f32, f32),
+    Box([f32; 3]),
+}
+
 pub const MAX_VEHICLES_PER_MOD: usize = 16;
 pub const MAX_VEHICLE_DEFS_PER_MOD: usize = 32;
 pub const MAX_VEHICLE_WHEELS: usize = 8;
@@ -362,7 +388,57 @@ impl Default for RideFeel {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+pub enum ActorAnchor {
+    Rig(HandleToken, Option<String>),
+    Reference(u32),
+    Vehicle(HandleToken, u32),
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct AttachmentPatch {
+    pub local_offset: Option<[f32; 3]>,
+    pub actor_offset: Option<[f32; 3]>,
+    pub local_rot: Option<[f32; 4]>,
+    pub exit_offset: Option<[f32; 3]>,
+    pub camera_smoothing: Option<f32>,
+    pub first_person: Option<bool>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct AttachmentSpec {
+    pub actor: u32,
+    pub anchor: ActorAnchor,
+    pub options: AttachmentPatch,
+    pub carry_velocity: bool,
+    pub gunner: bool,
+    pub yaw_limit: f32,
+    pub pitch_limit: f32,
+    pub pose: Option<String>,
+    pub fall_speed: Option<f32>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct AttachmentEvent {
+    pub actor: u32,
+    pub attached: bool,
+    pub position: [f32; 3],
+    pub reason: &'static str,
+    pub pose: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AttachmentExit {
+    pub exit_offset: Option<[f32; 3]>,
+    pub safe_drop: bool,
+    pub impulse: Option<[f32; 3]>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub enum Phase2dCommand {
+    RigColliders { token: HandleToken, spec: Option<RigColliders> },
+    AttachActor { token: HandleToken, spec: AttachmentSpec },
+    UpdateAttachment { token: HandleToken, patch: AttachmentPatch },
+    DetachActor { token: HandleToken, exit: AttachmentExit },
     SetRideFeel { token: HandleToken, feel: RideFeel },
     AddRideView(RideViewDelta),
     SetCrashTolerance { token: HandleToken, tolerance: CrashTolerance },
@@ -582,7 +658,7 @@ pub enum VehicleUsePrompt {
 }
 
 /// Longest `label` a mod may give its vehicle's prompt.
-pub const MAX_USE_PROMPT_LABEL_BYTES: usize = 64;
+pub const MAX_USE_PROMPT_LABEL_BYTES: usize = 160;
 
 pub fn validate_use_prompt(prompt: &VehicleUsePrompt) -> Result<(), String> {
     if let VehicleUsePrompt::Label(text) = prompt {
@@ -672,6 +748,10 @@ pub trait Phase2dHost: Send + Sync {
     fn capture_rig(&self, _token: HandleToken, _pos: [f32;3], _rot: [f32;4], _scale: f32) {}
     fn object_kind(&self, _owner: &OwnerScope, _id: &str) -> Option<&'static str> { None }
 
+    fn solid_rigs(&self, _owner: &OwnerScope) -> Vec<HandleToken> { Vec::new() }
+    fn attachment_authority(&self) -> bool { false }
+    fn take_attachment_events(&self, _owner: &OwnerScope) -> Vec<AttachmentEvent> { Vec::new() }
+    fn attachment_exit(&self, _owner: &OwnerScope, _token: HandleToken, _exit: AttachmentExit) -> Option<[f32; 3]> { None }
     fn validate_object_spawn(&self, _owner: &OwnerScope, _id: &str) -> Result<(), String> {
         Err("persistent objects unavailable".into())
     }

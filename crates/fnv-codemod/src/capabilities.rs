@@ -155,6 +155,8 @@ pub const CAPABILITIES: &[CapabilityDescriptor] = &[
     ),
     v02("ai.control", "Direct actors and companions", &["ai-patrols"]),
     v02("dialogue.write", "Add dialogue", &["dialogue-audio"]),
+    v02("world.collide", "Make owned rigs solid", &["rig-collision"]),
+    v02("actors.attach", "Attach actors to moving anchors", &["attachments"]),
     v02("vehicles.control", "Spawn and drive vehicles, including exterior door travel", &["vehicles", "ride-crash", "vehicle-motion"]),
     v03(
         "net.sync",
@@ -346,6 +348,8 @@ const V02_GATED: &[&str] = &[
     "rpg-economy",
     "status-effects",
     "vehicles",
+    "rig-collision",
+    "attachments",
 ];
 
 /// Gated interfaces in `nvforever:api@0.3.0`.
@@ -510,6 +514,8 @@ pub(crate) fn import_permission(interface: &str, function: Option<&str>) -> Opti
         "content" | "quests-world" | "rpg-economy" | "status-effects" => Some("content.define"),
         "ai-patrols" => Some("ai.control"),
         "dialogue-audio" => Some("dialogue.write"),
+        "rig-collision" => Some("world.collide"),
+        "attachments" => Some("actors.attach"),
         "vehicles" | "ride-crash" | "vehicle-motion" => Some("vehicles.control"),
         "coop-net" => Some("net.sync"),
         "world-builder" => Some("world.build"),
@@ -581,9 +587,9 @@ mod tests {
             ]
         );
         let added: Vec<_> = tokens(ApiVersion::V02).skip(v01.len()).collect();
-        assert_eq!(added, ["weather.write", "vfx.draw", "audio.play", "physics.write", "input.bind", "anim.play", "ui.overlay", "combat.write", "content.define", "ai.control", "dialogue.write", "vehicles.control"]);
-        assert_eq!(tokens(ApiVersion::V02).count(), 23);
-        let added_v03: Vec<_> = tokens(ApiVersion::V03).skip(23).collect();
+        assert_eq!(added, ["weather.write", "vfx.draw", "audio.play", "physics.write", "input.bind", "anim.play", "ui.overlay", "combat.write", "content.define", "ai.control", "dialogue.write", "world.collide", "actors.attach", "vehicles.control"]);
+        assert_eq!(tokens(ApiVersion::V02).count(), 25);
+        let added_v03: Vec<_> = tokens(ApiVersion::V03).skip(25).collect();
         assert_eq!(
             added_v03,
             [
@@ -599,13 +605,13 @@ mod tests {
             ]
         );
         let v03: Vec<_> = tokens(ApiVersion::V03).collect();
-        assert_eq!(v03.len(), 32);
+        assert_eq!(v03.len(), 34);
         assert!(tokens(ApiVersion::V031).take(v03.len()).eq(v03.iter().copied()));
         for token in v03 {
             validate_permission(ApiVersion::V031, token).unwrap();
         }
         assert_eq!(
-            tokens(ApiVersion::V031).skip(32).collect::<Vec<_>>(),
+            tokens(ApiVersion::V031).skip(34).collect::<Vec<_>>(),
             ["render.shader", "assets.preload", "audio.control"]
         );
         for token in ["render.shader", "assets.preload", "audio.control"] {
@@ -617,7 +623,7 @@ mod tests {
                 ImportRule::Gated
             );
         }
-        let added_v04: Vec<_> = tokens(ApiVersion::V04).skip(35).collect();
+        let added_v04: Vec<_> = tokens(ApiVersion::V04).skip(37).collect();
         assert_eq!(
             added_v04,
             [
@@ -700,6 +706,8 @@ mod tests {
 
     #[test]
     fn every_gated_interface_maps_to_a_token_of_its_line() {
+        assert!(import_rule(ApiVersion::V01, (0, 1, 0), "rig-collision").is_err());
+        assert_eq!(import_rule(ApiVersion::V03, (0, 2, 0), "rig-collision").unwrap(), ImportRule::Gated);
         for interface in V01_GATED {
             let token = import_permission(interface, None).unwrap();
             assert_eq!(capability(token).unwrap().since, ApiVersion::V01);

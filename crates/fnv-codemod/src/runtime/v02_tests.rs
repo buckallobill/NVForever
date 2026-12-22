@@ -92,7 +92,7 @@ fn manifest_api_version_gates_capability_tokens() {
     ))
     .unwrap();
     assert_eq!(v02.api_version().unwrap(), ApiVersion::V02);
-    assert_eq!(v02.permissions.len(), 23);
+    assert_eq!(v02.permissions.len(), 25);
     for capability in crate::capabilities::CAPABILITIES
         .iter()
         .filter(|c| c.interfaces.is_empty())
@@ -212,6 +212,33 @@ fn legacy_void_storage_remove_shim_stays_on_the_01_path() {
     .unwrap();
     let error = host().load(&v02, &wasm).unwrap_err();
     assert!(format!("{error:#}").contains("link component imports"), "{error:#}");
+}
+
+#[test]
+fn rig_collision_requires_permission_before_handle_lookup() {
+    let mut h = host();
+    h.load(&manifest_v02(), &fixture("", "", "", "", "")).unwrap();
+    let data = h.mods[0].gameplay.as_mut().unwrap().store.data_mut();
+    let err = v02::rig_collision::Host::clear_rig_colliders(data, 1).unwrap_err();
+    assert_eq!(err.code, ErrorCode::Denied);
+    assert!(err.message.contains("world.collide"));
+    let wasm = fixture(&import("nvforever:api/rig-collision@0.2.0"), "", "", "", "");
+    let denied = host().load(&manifest_v02(), &wasm).unwrap_err();
+    assert!(format!("{denied:#}").contains("world.collide"));
+    let manifest = Manifest::parse(&with_permissions(
+        &MANIFEST.replace("api = \"0.1\"", "api = \"0.2\""), "\"world.collide\"",
+    )).unwrap();
+    host().load(&manifest, &wasm).unwrap();
+}
+
+#[test]
+fn actor_attachment_requires_permission_before_any_handle_lookup() {
+    let mut h = host();
+    h.load(&manifest_v02(), &fixture("", "", "", "", "")).unwrap();
+    let data = h.mods[0].gameplay.as_mut().unwrap().store.data_mut();
+    let err = v02::attachments::Host::take_events(data).unwrap_err();
+    assert_eq!(err.code, ErrorCode::Denied);
+    assert!(err.message.contains("actors.attach"));
 }
 
 #[test]

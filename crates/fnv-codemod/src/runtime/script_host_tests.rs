@@ -946,6 +946,131 @@ end
         .unwrap();
     assert!(h.gameplay_active("v02-weather-dyn"));
 }
+
+const TICK_MANIFEST: &str = r#"id = "tick-fuel"
+name = "Tick fuel"
+version = "1.0.0"
+api = "0.2"
+runtime = "script-host"
+scripts = ["main.lua"]
+authors = ["Test"]
+license = "MIT"
+description = "Burns fuel in event handlers"
+permissions = ["events"]
+script-permissions = ["events"]
+function-prefix = "TickFuel_"
+"#;
+
+/// The handler burns `dt` loop iterations, so a test picks each call's cost.
+const TICK_SCRIPT: &str = r#"
+function on_init()
+    events_v02.subscribe("movement-tick")
+    events_v02.subscribe("weather-tick")
+end
+function on_event_v02(kind, data)
+    local n = data.dt or data.fade
+    local x = 0
+    for i = 1, n do x = x + i end
+end
+"#;
+
+fn tick_event(iterations: f32) -> crate::phase2b::EventV02 {
+    crate::phase2b::EventV02::MovementTick {
+        actor: 0x14,
+        dt: iterations,
+        feet: [0.0; 3],
+        velocity: [0.0; 3],
+        grounded: true,
+        swimming: false,
+        sliding: false,
+        wall_normal: None,
+    }
+}
+
+fn weather_event(iterations: f32) -> crate::phase2b::EventV02 {
+    crate::phase2b::EventV02::WeatherTick {
+        worldspace: 1,
+        weather: 1,
+        outgoing_weather: None,
+        fade: iterations,
+        game_hour: 0.0,
+        quantized_step: 0,
+    }
+}
+
+fn tick_host(temp: &Path) -> (Host, WorldFixture) {
+    let pkg = package(temp, TICK_MANIFEST, TICK_SCRIPT);
+    let fixture = WorldFixture::combat();
+    let mut host = host();
+    host.load_package_in_game(&pkg, temp, None, &mut fixture.game())
+        .unwrap();
+    (host, fixture)
+}
+
+/// Fuel one handler call costs for `iterations` loop turns, by the movement pool.
+fn tick_cost(iterations: f32) -> u64 {
+    let temp = tempfile::tempdir().unwrap();
+    let (mut host, fixture) = tick_host(temp.path());
+    let before = host.mods[0].tick_fuel;
+    host.dispatch_event_v02(Some(&mut fixture.game()), tick_event(iterations));
+    before - host.mods[0].tick_fuel
+}
+
+#[test]
+fn movement_ticks_of_a_catch_up_frame_each_get_their_own_fuel() {
+    let iterations = 9_000_000.0 / (tick_cost(10_000.0) as f32 / 10_000.0);
+    let temp = tempfile::tempdir().unwrap();
+    let (mut host, fixture) = tick_host(temp.path());
+    assert_eq!(host.devtools_snapshot().mods[0].fuel_budget, FRAME_FUEL + TICK_FRAME_FUEL);
+    for _ in 0..MAX_CATCHUP_TICKS {
+        host.dispatch_event_v02(Some(&mut fixture.game()), tick_event(iterations));
+        assert!(host.gameplay_active("tick-fuel"), "a tick killed the mod");
+    }
+    assert_eq!(host.mods[0].frame_fuel, FRAME_FUEL, "ticks drew from the shared budget");
+    let used = TICK_FRAME_FUEL - host.mods[0].tick_fuel;
+    assert!(used > 4 * 8_000_000 && used < 4 * 10_000_000, "used {used}");
+    // The next frame gives the pool back.
+    host.begin_frame(GameTime { frame: 1, ..GameTime::default() });
+    assert_eq!(host.mods[0].tick_fuel, TICK_FRAME_FUEL);
+    host.dispatch_event_v02(Some(&mut fixture.game()), tick_event(iterations));
+    assert!(host.gameplay_active("tick-fuel"));
+}
+
+#[test]
+fn a_runaway_movement_tick_still_hits_the_call_limit() {
+    let temp = tempfile::tempdir().unwrap();
+    let (mut host, fixture) = tick_host(temp.path());
+    host.dispatch_event_v02(Some(&mut fixture.game()), tick_event(1.0e9));
+    assert!(TICK_FRAME_FUEL - host.mods[0].tick_fuel >= CALL_FUEL);
+    assert_eq!(host.mods[0].frame_fuel, FRAME_FUEL);
+}
+
+#[test]
+fn movement_ticks_stop_when_the_frame_pool_is_spent() {
+    let temp = tempfile::tempdir().unwrap();
+    let (mut host, fixture) = tick_host(temp.path());
+    host.mods[0].tick_fuel = 0;
+    host.dispatch_event_v02(Some(&mut fixture.game()), tick_event(10.0));
+    assert!(host.gameplay_active("tick-fuel"));
+    assert_eq!(host.mods[0].frame_fuel, FRAME_FUEL);
+}
+
+#[test]
+fn other_events_still_share_the_frame_budget() {
+    let iterations = 9_000_000.0 / (tick_cost(10_000.0) as f32 / 10_000.0);
+    let temp = tempfile::tempdir().unwrap();
+    let (mut host, fixture) = tick_host(temp.path());
+    host.dispatch_event_v02(Some(&mut fixture.game()), weather_event(iterations));
+    assert!(host.gameplay_active("tick-fuel"));
+    assert!(host.mods[0].frame_fuel < FRAME_FUEL - 8_000_000);
+    assert_eq!(host.mods[0].tick_fuel, TICK_FRAME_FUEL);
+    host.dispatch_event_v02(Some(&mut fixture.game()), weather_event(iterations));
+    assert!(host.gameplay_active("tick-fuel"));
+    host.mods[0].frame_fuel = 0;
+    host.dispatch_event_v02(Some(&mut fixture.game()), weather_event(iterations));
+    assert!(host.gameplay_active("tick-fuel"));
+    assert_eq!(host.mods[0].tick_fuel, TICK_FRAME_FUEL);
+}
 #[test]
 fn luau_v031_script_call_reaches_get_pos() {
     // #8471: `api = "0.3.1"` is newer than 0.2, so the `script.call` binding
