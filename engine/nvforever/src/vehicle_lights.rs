@@ -214,7 +214,7 @@ pub fn lens_emissive(kind: LensKind, mask: u8) -> LinearRgba {
             if mask & vehicle_light_mask::BRAKE != 0 {
                 LinearRgba::rgb(3.4, 0.0, 0.0)
             } else if mask & vehicle_light_mask::TAIL != 0 {
-                LinearRgba::rgb(0.8, 0.02, 0.01)
+                LinearRgba::rgb(0.18, 0.0, 0.0)
             } else {
                 LinearRgba::BLACK
             }
@@ -1238,7 +1238,7 @@ mod tests {
             LensKind::Taillight,
             vehicle_light_mask::TAIL | vehicle_light_mask::BRAKE,
         );
-        assert!(tail.red > 0.5 && brake.red > tail.red * 4.0);
+        assert!(tail.red > 0.1 && brake.red > tail.red * 10.0);
 
         assert_eq!(
             lens_emissive(LensKind::Brakelight, vehicle_light_mask::TAIL),
