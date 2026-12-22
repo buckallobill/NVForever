@@ -1238,6 +1238,9 @@ fn input(
                     screen.hovered = true;
                 }
                 PointerState::Hovered => {}
+                PointerState::Pressed if matches!(*act, Act::Setting(row) if text_row(row).is_some()) => {
+                    screen.selected = i;
+                }
                 PointerState::Pressed => chosen = Some(*act),
                 PointerState::None => {}
             }
