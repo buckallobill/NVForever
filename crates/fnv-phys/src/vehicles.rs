@@ -1611,8 +1611,14 @@ impl PhysWorld {
             // the edge instead of being braked in place. A seated driver who touches nothing
             // at a crawl gets the same hold (an automatic's brake hold), released the step
             // they press throttle or reverse.
-            let park_hold = is_wheeled
-                && grounded_count == wheels.len()
+            // Tracks hold the same way: the long rows may bridge a dip, so two samples may
+            // hang, and a steering input counts as driving because it turns the hull in place.
+            let can_hold = (is_wheeled && grounded_count == wheels.len())
+                || (drive_kind == DriveKind::Tracked
+                    && grounded_count + 2 >= wheels.len()
+                    && controls.steer.abs() <= 1e-3
+                    && smoothed_steer.abs() <= 0.05);
+            let park_hold = can_hold
                 && (parking_brake_holds(
                     occupants.is_empty(),
                     ai_drive.is_some(),
@@ -4758,5 +4764,194 @@ mod tests {
         let (_, tilt) = roll_and_tilt_deg(&st);
         eprintln!("4.5 s full throttle: {:.2} m/s, tilt {tilt:.1}", speed_mps(&st));
         assert!(speed_mps(&st) > 20.0, "full throttle must still reach highway speed: {:.2}", speed_mps(&st));
+    }
+
+    /// A main battle tank: 36 t on eight track samples, ground-origin model, 70 units per metre.
+    fn tank_spec(position: [f32; 3]) -> VehicleSpawnSpec {
+        let mut wheels = Vec::new();
+        for y in [2.08_f32, 0.70, -0.70, -2.08] {
+            for x in [-1.33_f32, 1.33] {
+                wheels.push(WheelSpec {
+                    mount: [x * 70.0, y * 70.0, (0.405 + 0.32 - 0.12) * 70.0],
+                    radius: 0.405 * 70.0,
+                    travel: 0.32 * 70.0,
+                    stiffness: 367_875.0,
+                    damping: 46_000.0,
+                    steerable: false,
+                    driven: true,
+                    max_steer_rad: 0.0,
+                    grip: 1.24,
+                });
+            }
+        }
+        VehicleSpawnSpec {
+            drive_kind: DriveKind::Tracked,
+            mass: 36_000.0,
+            half_extents: [109.0, 208.0, 39.0],
+            com_offset: [0.0, 0.0, 0.92 * 70.0],
+            wheels,
+            tuning: VehicleTuning {
+                engine_force: 235_000.0,
+                brake_force: 375_000.0,
+                max_speed_units: 980.0,
+                anti_roll: 0.0,
+                linear_drag: 0.04,
+                angular_drag: 0.65,
+                ..VehicleTuning::default()
+            },
+            position,
+            rotation: [0.0, 0.0, 0.0, 1.0],
+        }
+    }
+
+    /// An eight-wheeled carrier: 25 t, every wheel driven, the first two axles steer.
+    fn carrier_spec(position: [f32; 3]) -> VehicleSpawnSpec {
+        let mut wheels = Vec::new();
+        for (y, steer) in [(2.332_f32, 0.49_f32), (0.7604, 0.32), (-1.24345, 0.0), (-2.81275, 0.0)] {
+            for x in [-1.255_f32, 1.255] {
+                wheels.push(WheelSpec {
+                    mount: [x * 70.0, y * 70.0, (0.65105 + 0.46 - 0.18) * 70.0],
+                    radius: 0.66685 * 70.0,
+                    travel: 0.46 * 70.0,
+                    stiffness: 196_000.0 / 1.15,
+                    damping: 24_860.0 / 1.13,
+                    steerable: steer > 0.0,
+                    driven: true,
+                    max_steer_rad: steer,
+                    grip: 1.28,
+                });
+            }
+        }
+        VehicleSpawnSpec {
+            drive_kind: DriveKind::Wheeled,
+            mass: 25_000.0,
+            half_extents: [1.48 * 70.0, 3.91 * 70.0, 0.98 * 70.0],
+            com_offset: [0.0, -0.24 * 70.0, 1.48 * 70.0],
+            wheels,
+            tuning: VehicleTuning {
+                engine_force: 105_000.0,
+                brake_force: 230_000.0,
+                max_speed_units: 27.0 * 70.0,
+                anti_roll: 64_000.0,
+                linear_drag: 0.025,
+                angular_drag: 1.05,
+                ..VehicleTuning::default()
+            },
+            position,
+            rotation: [0.0, 0.0, 0.0, 1.0],
+        }
+    }
+
+    fn heavy_on_ramp(mut spec: VehicleSpawnSpec, deg: f32, vid: u32) -> PhysWorld {
+        let mut w = flat_ground_world();
+        add_ramp(&mut w, 906, -600.0, deg);
+        let half = (deg * 0.5).to_radians();
+        spec.position = [0.0, 0.0, 600.0 * deg.to_radians().tan() + 10.0];
+        spec.rotation = [half.sin(), 0.0, 0.0, half.cos()];
+        w.add_vehicle(vid, spec).expect("spawn heavy vehicle");
+        w
+    }
+
+    #[test]
+    fn heavy_vehicles_rest_level_and_still() {
+        for (name, spec) in [("tank", tank_spec([0.0, 0.0, 30.0])), ("carrier", carrier_spec([0.0, 0.0, 30.0]))] {
+            let vid = VEHICLE_PHYS_ID_BASE + 80;
+            let mut w = flat_ground_world();
+            w.add_vehicle(vid, spec).expect("spawn");
+            for _ in 0..240 { w.step(); }
+            let (mut lo, mut hi) = (f32::MAX, f32::MIN);
+            for _ in 0..240 {
+                w.step();
+                let z = w.vehicle_state(vid).unwrap().pos[2];
+                lo = lo.min(z);
+                hi = hi.max(z);
+            }
+            let st = w.vehicle_state(vid).unwrap();
+            let (_, tilt) = roll_and_tilt_deg(&st);
+            eprintln!("{name}: z {lo:.2}..{hi:.2}, tilt {tilt:.2}, travel {:?}", st.wheels.iter().map(|w| w.travel.round()).collect::<Vec<_>>());
+            assert!(st.wheels.iter().all(|w| w.grounded), "{name} must stand on every contact");
+            assert!(lo.abs() < 6.0, "{name} model origin must rest at the ground: {lo:.2}");
+            assert!(hi - lo < 0.2, "{name} must not jitter: {:.3}", hi - lo);
+            assert!(tilt < 1.5, "{name} must stand level: {tilt:.2}");
+        }
+    }
+
+    #[test]
+    fn heavy_vehicles_drive_turn_and_stop() {
+        for (name, spec, top) in [("tank", tank_spec([0.0, 0.0, 10.0]), 11.0), ("carrier", carrier_spec([0.0, 0.0, 10.0]), 12.0)] {
+            let vid = VEHICLE_PHYS_ID_BASE + 81;
+            let mut w = flat_ground_world();
+            w.add_vehicle(vid, spec).expect("spawn");
+            assert!(w.set_vehicle_occupants(vid, [0x14]));
+            for _ in 0..90 { w.step(); }
+            w.set_vehicle_controls(vid, VehicleControls { throttle: 1.0, ..Default::default() });
+            for _ in 0..300 { w.step(); }
+            let fast = w.vehicle_state(vid).unwrap();
+            w.set_vehicle_controls(vid, VehicleControls { throttle: 0.6, steer: 1.0, ..Default::default() });
+            let mut worst = 0.0_f32;
+            for _ in 0..120 { w.step(); worst = worst.max(roll_and_tilt_deg(&w.vehicle_state(vid).unwrap()).1); }
+            let turned = (quat_yaw(w.vehicle_state(vid).unwrap().rot) - quat_yaw(fast.rot)).to_degrees();
+            w.set_vehicle_controls(vid, VehicleControls { brake: 1.0, ..Default::default() });
+            for _ in 0..240 { w.step(); }
+            let end = w.vehicle_state(vid).unwrap();
+            eprintln!("{name}: {:.1} m/s after 5 s, turned {turned:.0} deg in 2 s, worst tilt {worst:.1}, stopped at {:.2} m/s", speed_mps(&fast), speed_mps(&end));
+            assert!(fast.pos[1] > 0.0 && speed_mps(&fast) > top, "{name} too slow: {:.1}", speed_mps(&fast));
+            assert!(turned < -20.0, "{name} must turn right: {turned:.0}");
+            assert!(worst < 15.0, "{name} must stay on its feet: {worst:.1}");
+            assert!(speed_mps(&end) < 0.2, "{name} must stop: {:.2}", speed_mps(&end));
+        }
+    }
+
+    #[test]
+    fn tank_turns_on_the_spot_and_reverses() {
+        let vid = VEHICLE_PHYS_ID_BASE + 82;
+        let mut w = flat_ground_world();
+        w.add_vehicle(vid, tank_spec([0.0, 0.0, 10.0])).expect("spawn");
+        assert!(w.set_vehicle_occupants(vid, [0x14]));
+        for _ in 0..90 { w.step(); }
+        w.set_vehicle_controls(vid, VehicleControls { steer: 1.0, ..Default::default() });
+        for _ in 0..120 { w.step(); }
+        let st = w.vehicle_state(vid).unwrap();
+        let yaw = quat_yaw(st.rot).to_degrees();
+        let moved = st.pos[0].hypot(st.pos[1]);
+        eprintln!("pivot: {yaw:.0} deg in 2 s, centre moved {moved:.1}");
+        assert!(yaw < -30.0, "the hull must swing right: {yaw:.0}");
+        assert!(moved < 40.0, "it must stay on the spot: {moved:.1}");
+        w.set_vehicle_controls(vid, VehicleControls::default());
+        for _ in 0..90 { w.step(); }
+        assert!(w.vehicle_state(vid).unwrap().angular_vel[2].abs() < 0.05, "letting go must stop the turn");
+        let before = w.vehicle_state(vid).unwrap().pos;
+        w.set_vehicle_controls(vid, VehicleControls { throttle: -0.72, ..Default::default() });
+        for _ in 0..180 { w.step(); }
+        let back = w.vehicle_state(vid).unwrap().pos;
+        assert!((back[0] - before[0]).hypot(back[1] - before[1]) > 200.0, "it must reverse");
+    }
+
+    #[test]
+    fn heavy_vehicles_hold_and_climb_a_slope() {
+        for deg in [10.0_f32, 20.0] {
+            for (name, spec) in [("tank", tank_spec([0.0; 3])), ("carrier", carrier_spec([0.0; 3]))] {
+                for occupied in [false, true] {
+                    let vid = VEHICLE_PHYS_ID_BASE + 83;
+                    let mut w = heavy_on_ramp(spec.clone(), deg, vid);
+                    if occupied { assert!(w.set_vehicle_occupants(vid, [0x14])); }
+                    for _ in 0..120 { w.step(); }
+                    let start = w.vehicle_state(vid).unwrap();
+                    for _ in 0..300 { w.step(); }
+                    let held = w.vehicle_state(vid).unwrap();
+                    let rolled = held.pos[1] - start.pos[1];
+                    eprintln!("{name} {deg} deg occupied {occupied}: rolled {rolled:.1}");
+                    assert!(rolled.abs() < 15.0, "{name} must hold on {deg} deg: {rolled:.1}");
+                    if occupied {
+                        w.set_vehicle_controls(vid, VehicleControls { throttle: 1.0, ..Default::default() });
+                        for _ in 0..90 { w.step(); }
+                        let end = w.vehicle_state(vid).unwrap();
+                        let climbed = end.pos[1] - held.pos[1];
+                        eprintln!("{name} {deg} deg climbed {climbed:.1}");
+                        assert!(climbed > 80.0, "{name} must climb {deg} deg: {climbed:.1}");
+                    }
+                }
+            }
+        }
     }
 }

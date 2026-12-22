@@ -284,6 +284,16 @@ fn rank_free_seats(
     best.map(|(idx, _)| idx)
 }
 
+/// Whether a guest's request point lies at a back seat, so the guest asked for the back row.
+/// A mod that wants the front row filled first asks for a front seat itself.
+fn asks_for_back_seat(seats: &[SeatCandidate], pos: [f32; 3]) -> bool {
+    let d2 = |s: &SeatCandidate| (0..3).map(|i| (s.world_pos[i] - pos[i]).powi(2)).sum::<f32>();
+    seats
+        .iter()
+        .min_by(|a, b| d2(a).total_cmp(&d2(b)))
+        .is_some_and(|s| s.index >= 2)
+}
+
 /// Action taken each tick for a non-seated follower chasing a vehicle on foot.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum FollowAction {
@@ -1326,7 +1336,8 @@ fn handle_host_coop_messages(
                 let chosen = if matches!(v.kind, LiveVehicleRef::Bike(_)) && !candidates[0].occupied {
                     Some(0)
                 } else {
-                    rank_free_seats(&candidates, pos, allow_driver, !tracked)
+                    let front_first = !tracked && !asks_for_back_seat(&candidates, pos);
+                    rank_free_seats(&candidates, pos, allow_driver, front_first)
                 };
                 let Some(chosen) = chosen else {
                     info!(
@@ -2733,6 +2744,26 @@ mod tests {
         ];
         assert_eq!(rank_free_seats(&seats, [0., -100., 0.], true, false), Some(2));
         assert_eq!(choose_nearest_free_seat(&seats, [0., -100., 0.], true), Some(1));
+    }
+
+    #[test]
+    fn a_guest_asking_for_a_back_seat_gets_it_while_the_front_is_free() {
+        let seat = |index, y, occupied| SeatCandidate {
+            index,
+            role: if index == 0 { SeatRole::Driver } else { SeatRole::Passenger },
+            world_pos: [if index % 2 == 0 { -36.0 } else { 36.0 }, y, 100.0],
+            occupied,
+        };
+        let mut seats = vec![seat(0, 68.0, true), seat(1, 50.0, false), seat(2, -168.0, false), seat(3, -168.0, false)];
+        let choose = |seats: &[SeatCandidate], pos| {
+            rank_free_seats(seats, pos, true, !asks_for_back_seat(seats, pos))
+        };
+        assert_eq!(choose(&seats, [-36.0, -168.0, 100.0]), Some(2));
+        assert_eq!(choose(&seats, [36.0, 50.0, 100.0]), Some(1));
+        // A taken driver seat still leads to the front passenger seat, not the back.
+        assert_eq!(choose(&seats, [-36.0, 68.0, 100.0]), Some(1));
+        seats[2].occupied = true;
+        assert_eq!(choose(&seats, [-36.0, -168.0, 100.0]), Some(3));
     }
 
     #[test]
