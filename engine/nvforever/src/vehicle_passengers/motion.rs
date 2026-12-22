@@ -235,6 +235,17 @@ fn shutting(left: f32) -> f32 {
     q * (2.0 - q)
 }
 
+// Getting out, the door waits for the body to arrive before it swings shut.
+const SHUT_AFTER: f32 = 0.3;
+
+// How far open the door is `elapsed` seconds into getting in or out, which takes `duration`.
+fn door_open(entering: bool, elapsed: f32, duration: f32, edge: f32, start_open: f32) -> f32 {
+    let t = (elapsed / duration).clamp(0.0, 1.0);
+    let opened = start_open + (1.0 - start_open) * smoothstep01(t / edge);
+    let left = if entering { (1.0 - t) / edge } else { 1.0 - (elapsed - duration) / SHUT_AFTER };
+    opened * shutting(left)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn blend(
     travel: &Travel, pose: &mut Pose, hip: Entity, v: Vehicle, r: Route,
@@ -243,11 +254,10 @@ fn blend(
     let duration = if travel.entering { r.enter } else { r.leave };
     let t = (travel.elapsed / duration).clamp(0.0, 1.0);
     let p = if travel.entering { t } else { 1.0 - t };
-    let open = smoothstep01(t / r.edge);
     let openness = if travel.settling {
         travel.start_open * (1.0 - smoothstep01(t))
     } else {
-        (travel.start_open + (1.0 - travel.start_open) * open) * shutting((1.0 - t) / r.edge)
+        door_open(travel.entering, travel.elapsed, duration, r.edge, travel.start_open)
     };
     let weight = smoothstep01(t);
     let (foot, seat) = if travel.entering { (travel.from.hip, pose.hip) } else { (pose.hip, travel.from.hip) };
@@ -348,7 +358,11 @@ pub(crate) fn draw(
                         let start_open = r.panel.and_then(|e| history.panels.get(&e).copied()).unwrap_or_default();
                         travel = Some(Travel {
                             seat: key, vehicle, from: old.pose.clone(), entering: seat.is_some(),
-                            elapsed: 0.0, start_open, settling: old.travel.is_some(),
+                            elapsed: 0.0, start_open,
+                            // Only a body still on its way turns back; a door left
+                            // swinging shut after it does not stop the next move.
+                            settling: old.travel.as_ref().is_some_and(|t| t.settling || t.entering
+                                || lookup(t.seat).is_some_and(|(_, r)| t.elapsed < r.leave)),
                         });
                     }
                 }
@@ -384,7 +398,9 @@ pub(crate) fn draw(
                             let slot = panels.entry(e).or_insert((r.open, 0.0));
                             slot.1 = slot.1.max(amount);
                         }
-                        let duration = if active.entering { r.enter } else { r.leave };
+                        let duration = if active.entering { r.enter }
+                            else if active.settling { r.leave }
+                            else { r.leave + SHUT_AFTER };
                         if active.elapsed < duration {
                             active.elapsed += time.delta_secs() / if active.settling { r.edge } else { 1.0 };
                             travel = Some(active);
@@ -408,6 +424,15 @@ pub(crate) fn draw(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn door_stays_open_until_the_body_is_out() {
+        assert_eq!(door_open(false, 0.6, 0.6, 0.3, 0.0), 1.0);
+        let half = door_open(false, 0.6 + SHUT_AFTER / 2.0, 0.6, 0.3, 0.0);
+        assert!((half - 0.75).abs() < 1e-4, "{half}");
+        assert_eq!(door_open(false, 0.6 + SHUT_AFTER, 0.6, 0.3, 0.0), 0.0);
+        assert_eq!(door_open(true, 0.8, 0.8, 0.3, 0.0), 0.0);
+    }
 
     #[test]
     fn closing_door_gathers_speed() {
