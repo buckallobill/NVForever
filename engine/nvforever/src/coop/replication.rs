@@ -171,6 +171,37 @@ impl Repl {
         self.last_digest = f32::MIN;
     }
 
+    /// The host's game starts again for a load: what its old run said of its world and is
+    /// not applied yet goes (the new run sends its own whole), what it did to this player
+    /// (`repl::Effect`) stays.
+    pub(super) fn drop_old_world(&mut self) {
+        self.dismembered.clear();
+        self.inbox.retain_mut(|e| match e {
+            Event::Actors { .. } => false,
+            Event::Reliable { item, .. } => {
+                let Some(mut effects) = repl::unpack_effects(item) else {
+                    return repl::unpack_changes(item).is_none();
+                };
+                // One packet can hold both script effects and the old world's limb losses.
+                let before = effects.len();
+                effects.retain(|e| !matches!(e, Effect::Dismember { .. }));
+                if effects.len() != before {
+                    let Some(kept) = repl::pack_effects(&effects, usize::MAX).pop() else { return false };
+                    *item = kept;
+                }
+                true
+            }
+            _ => true,
+        });
+    }
+
+    /// The host's new run: its first poses are not read with the old run's look, place and
+    /// life of an actor, nor a body laid down as the old run had it.
+    pub(super) fn forget_host_actors(&mut self) {
+        self.slow.clear();
+        self.poses_in.clear();
+    }
+
     fn refresh_actor_area(&mut self, id: u8, place: Place, feet: [f32; 3]) {
         if area_changed(self.actor_area.insert(id, (place, feet)), place, feet) {
             self.poses.remove(&id);
@@ -1646,9 +1677,7 @@ fn guest_side(commands: &mut Commands, coop: &mut Coop, sim: &mut nvf_play::sim:
                         // [observed: buckallobill, in game, FNV 1.4.0.525]).
                         if let Value::Enabled { enabled, deleted } = c.value {
                             r.enabled_heard.insert(c.reference, now);
-                            if enabled && !deleted {
-                                coop.host_disabled.remove(&c.reference);
-                            } else if coop.host_disabled.insert(c.reference) && coop.npcs.remove(&c.reference).is_some() {
+                            if coop.host_disabled.hear(&mut coop.npcs, c.reference, enabled && !deleted) {
                                 info!("replication: the host disabled {:#010X}: not followed here any more", c.reference);
                             }
                         }
@@ -1878,7 +1907,7 @@ fn guest_side(commands: &mut Commands, coop: &mut Coop, sim: &mut nvf_play::sim:
                 r.lag.push(snapshot_lag(&mut r.lag_floor, here_ms, ms));
                 r.poses_heard += poses.len() as u64;
                 for p in poses {
-                    if coop.host_disabled.contains(&p.reference) {
+                    if coop.host_disabled.current.contains(&p.reference) {
                         continue;
                     }
                     let Some(s) = r.slow.get(&p.reference).filter(|s| s.space != 0) else { continue };
@@ -3168,6 +3197,34 @@ mod tests {
         assert!(actor_in_area(1, pos, place, [80_000.0, 0.0, 0.0]));
         assert!(!actor_in_area(1, pos, place, [0.0; 3]));
         assert!(!actor_in_area(1, pos, Place::Interior(2), pos));
+    }
+
+    /// The host loads a save: its old run's world goes, unapplied or cached, and what it
+    /// gave this player is still taken.
+    #[test]
+    fn a_host_load_drops_the_old_runs_world_and_keeps_its_effects() {
+        const NPC: u32 = 0x0200_0001;
+        let mut r = Repl::default();
+        let change = Change { reference: NPC, value: Value::Enabled { enabled: false, deleted: false } };
+        let effect = repl::pack_effects(&[Effect::Shown { message: 7 }], ITEM).remove(0);
+        r.inbox.push(Event::RelReset { id: 0 });
+        r.inbox.push(Event::Reliable { id: 0, item: repl::pack_changes(&[change], ITEM).remove(0) });
+        r.inbox.push(Event::Actors { ms: 10, here_ms: 20, poses: Vec::new() });
+        let lost = Effect::Dismember { actor: NPC, data: 1, part: 1, location: 1, exploded: false, point: [0.0; 3], dir: [0.0; 3] };
+        let mixed = repl::pack_effects(&[Effect::Shown { message: 7 }, lost], ITEM).remove(0);
+        r.inbox.push(Event::Reliable { id: 0, item: mixed });
+        r.drop_old_world();
+        assert_eq!(r.inbox.len(), 2);
+        assert!(matches!(r.inbox[0], Event::RelReset { id: 0 }));
+        assert!(matches!(&r.inbox[1], Event::Reliable { item, .. } if *item == effect));
+
+        r.slow.insert(NPC, Slow { space: 1, dead: true, ..Slow::default() });
+        r.poses_in.push((NPC, Vec::new()));
+        let mut coop = Coop::new(String::new());
+        coop.repl = r;
+        let _ = coop.host_event(&Event::HostRestarting);
+        let _ = coop.host_event(&Event::HostBack);
+        assert!(coop.repl.slow.is_empty() && coop.repl.poses_in.is_empty());
     }
 
     #[test]
