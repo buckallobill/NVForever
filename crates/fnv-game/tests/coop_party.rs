@@ -19,6 +19,7 @@ use serde_json::Value as Json;
 use std::collections::BTreeMap;
 
 const KEY: u32 = 0x700;
+const DELIVERY_PERK: u32 = 0x702;
 const CASH: u32 = 0x701;
 const QC: u32 = 0x900;
 const CLERK: u32 = 0x920;
@@ -169,21 +170,28 @@ struct Opts {
     /// quest is at stage 10, to a player in the clerk's cell (`GetStage QClerk >= 10`,
     /// `GetInSameCell PlayerRef == 1`, both on the clerk).
     hello_story: bool,
+    delivery_rewards: bool,
 }
 
 fn plugin_bytes(o: Opts) -> Vec<u8> {
-    let Opts { hello_flags, trade, submenu, hello_needs_key, intercom, no_repair, farewell, companion, hello_story } = o;
+    let Opts { hello_flags, trade, submenu, hello_needs_key, intercom, no_repair, farewell, companion, hello_story, delivery_rewards } = o;
     let misc = |id: u32, edid: &str| record(b"MISC", 0, id, &[sub(b"EDID", z(edid)), sub(b"DATA", [1i32.to_le_bytes(), 0f32.to_le_bytes()].concat())]);
-    let qust = record(
-        b"QUST",
-        0,
-        QC,
-        &[sub(b"EDID", z("QClerk")), sub(b"DATA", [vec![1u8, 50, 0, 0], 0f32.to_le_bytes().to_vec()].concat()), sub(b"INDX", 10i16.to_le_bytes().to_vec()), sub(b"QSDT", vec![0])],
-    );
+    let reward = |value: i32| st(0x1204, &[le16(1), vec![b'n'], value.to_le_bytes().to_vec()].concat());
+    let mut quest = vec![sub(b"EDID", z("QClerk")), sub(b"DATA", [vec![1u8, 50, 0, 0], 0f32.to_le_bytes().to_vec()].concat()), sub(b"INDX", 10i16.to_le_bytes().to_vec()), sub(b"QSDT", vec![0])];
+    if delivery_rewards {
+        quest.extend(unit(0, &reward(-10), &[], &[]));
+    }
+    let qust = record(b"QUST", 0, QC, &quest);
     let npc = [record(b"NPC_", 0, 0x7, &[sub(b"EDID", z("Player"))]), record(b"NPC_", 0, CLERK, &[sub(b"EDID", z("Clerk"))])].concat();
     // Delivering the key: it is taken from the player, caps are paid, the quest moves on.
     let body = [item_call(REMOVE_ITEM, 2, 1), item_call(ADD_ITEM, 3, 50), set_stage(4, 10)].concat();
-    let deliver = unit(0, &body, &[], &[FormId::PLAYER_REF.0, KEY, CASH, QC]);
+    let deliver = if delivery_rewards {
+        // RewardKarma before and after SetStage, then player.AddPerk (SCRO 5).
+        let perk = [le16(0x1C), le16(1), st(0x1176, &[le16(1), vec![b'r'], le16(5)].concat())].concat();
+        unit(0, &[reward(2), body, reward(7), perk].concat(), &[], &[FormId::PLAYER_REF.0, KEY, CASH, QC, DELIVERY_PERK])
+    } else {
+        unit(0, &body, &[], &[FormId::PLAYER_REF.0, KEY, CASH, QC])
+    };
     // A repair service: its result opens a menu, on the screen of the game that runs it.
     let repair = unit(0, &[le16(0x1C), le16(1), st(SHOW_REPAIR_MENU, &le16(0))].concat(), &[], &[FormId::PLAYER_REF.0]);
     // A vendor's trade: its result opens the barter menu, which a guest runs on its own game.
@@ -223,6 +231,7 @@ fn plugin_bytes(o: Opts) -> Vec<u8> {
     [
         tes4(),
         top(b"MISC", &[misc(KEY, "TestKey"), misc(CASH, "TestCash")].concat()),
+        if delivery_rewards { top(b"PERK", &record(b"PERK", 0, DELIVERY_PERK, &[sub(b"EDID", z("DeliveryPerk")), sub(b"DATA", vec![0, 1, 1, 1, 0])])) } else { Vec::new() },
         top(b"NPC_", &npc),
         top(b"QUST", &qust),
         tact,
@@ -349,6 +358,50 @@ fn a_guest_talks_to_an_npc_the_host_runs_and_picks_what_the_host_offers() {
     let r = host.party_pick(1, Some(guest), &items(&[]), bye, FormId(I_BYE));
     assert_eq!(r.then, Then::Ended);
     assert!(host.party.talks.is_empty() && host.dialogue.is_none());
+}
+
+#[test]
+fn the_delivery_line_resumes_its_own_rewards_after_the_stage_script() {
+    use fnv_game::actor_values::KARMA;
+    use fnv_game::coop_joint::{ClaimedStage, Source};
+    use fnv_game::coop_party::{TraitChange, Traits};
+    let f = fixture_opts(Opts { delivery_rewards: true, ..Opts::default() });
+    let (mut host, guest) = host_with_guest(&f, 100.0);
+    host.party.traits.insert(1, Traits { stats: BTreeMap::from([(KARMA, 995.0)]), ..Default::default() });
+    let r = open(&mut host, guest, &[(KEY, 1)]);
+    let at = choices(&r).iter().position(|&i| i == FormId(I_DELIVER)).unwrap();
+    host.party_pick(1, Some(guest), &items(&[(KEY, 1)]), at, FormId(I_DELIVER));
+    let line = Some(Source::Line { info: FormId(I_DELIVER), end: true });
+    let stage = Some(Source::Stage { quest: FormId(QC), stage: 10 });
+    assert_eq!(host.quests[&FormId(QC)].stage(), 10);
+    assert_eq!(host.party.traits[&1].stats[&KARMA], 994.0);
+    assert!(!host.player.perks.contains_key(&FormId(DELIVERY_PERK)));
+    assert_eq!(
+        host.party.changed,
+        vec![
+            (1, TraitChange { karma: 2.0, source: line, perks: vec![(FormId(DELIVERY_PERK), 1)], ..Default::default() }),
+            (1, TraitChange { karma: -10.0, source: stage, ..Default::default() }),
+            (1, TraitChange { karma: 7.0, source: line, ..Default::default() }),
+        ]
+    );
+
+    let mut home = game(&f, false);
+    let initial = home.change_karma(0.0, "a reading");
+    home.change_karma(995.0 - initial, "starting karma");
+    home.world.add_item(FormId::PLAYER_REF, FormId(KEY), 1).unwrap();
+    for (_, change) in &host.party.changed {
+        home.party_apply_traits(change);
+    }
+    assert_eq!(home.change_karma(0.0, "live"), 994.0);
+    for source in [line, stage] {
+        assert!(home.player.claims.live.iter().any(|a| Some(a.source) == source && a.karma));
+    }
+    home.player.claims.stages.insert(FormId(QC), vec![ClaimedStage { stage: 10, line: Some((FormId(I_DELIVER), true)) }]);
+    home.replay_claims();
+    assert_eq!(home.quests[&FormId(QC)].stage(), 10);
+    assert_eq!(home.change_karma(0.0, "after replay"), 994.0);
+    assert_eq!(home.player.perks.get(&FormId(DELIVERY_PERK)), Some(&1));
+    assert!(home.player.claims.paid.is_empty());
 }
 
 #[test]

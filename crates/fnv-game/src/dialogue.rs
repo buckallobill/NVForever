@@ -1013,7 +1013,9 @@ impl<'a> Game<'a> {
             // The stages it sets name this line, for joint progression's replay
             // (`crate::coop_joint::Line`).
             let outer = self.coop_line.replace((info, end));
+            let from = self.coop_source.replace(crate::coop_joint::Source::Line { info, end });
             self.run_info_result(actor, u, def.quest);
+            self.coop_source = from;
             self.coop_line = outer;
         }
     }
