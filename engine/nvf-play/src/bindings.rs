@@ -1964,6 +1964,11 @@ fn write(path: &Path, b: &Bindings) -> Result<(), String> {
 #[derive(Resource, Default, Debug, Clone, Copy, PartialEq, Eq)]
 pub struct KeyboardCapture(pub bool);
 
+/// A code mod's text box has the keyboard. Written by the app that draws mod panels;
+/// [`KeyboardCapture`] follows it.
+#[derive(Resource, Default, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ModTextFocus(pub bool);
+
 /// The vanity camera's double tap on the keyboard (module notes; `crate::vanity`), worked out
 /// each frame from Vanity Camera's key and mouse button as the controller's binding kinds are
 /// (`crate::pad::resolver`) [design, #6536]. While armed (`crate::vanity::Vanity::armed`, the

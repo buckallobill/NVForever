@@ -194,6 +194,15 @@ impl LivePanel {
             })
             .collect()
     }
+
+    fn first_hud_text_input(&self) -> Option<String> {
+        if !self.spec.panel_key.starts_with(HUD_PANEL_PREFIX) {
+            return None;
+        }
+        self.focusable_widget_ids()
+            .into_iter()
+            .find(|id| self.widgets.get(id).is_some_and(|w| matches!(w.kind, UiWidgetKind::TextInput(_))))
+    }
 }
 
 fn is_widget_focusable(kind: &UiWidgetKind) -> bool {
@@ -3607,6 +3616,11 @@ fn ui_menus_keyboard_gamepad_system(
         if panel.just_opened {
             panel.just_opened = false;
             key_events.clear();
+            // A HUD-styled entry box opens ready for typing.
+            if let Some(widget_id) = panel.first_hud_text_input() {
+                panel.dirty = true;
+                state.focused = Some(FocusTarget { owner: panel_key.0.clone(), token: panel_key.1, widget_id, grid_slot: 0 });
+            }
             return;
         }
     }
@@ -4279,10 +4293,17 @@ impl Plugin for CodemodUiMenusPlugin {
                 tick_preview_3d_system,
                 dispatch_ui_menu_events_system,
                 hud_style_panels,
+                sync_mod_text_focus,
             )
                 .chain(),
         );
+        app.init_resource::<nvf_play::bindings::ModTextFocus>();
     }
+}
+
+/// While a mod's text box has the focus, typed letters move, fire and open nothing.
+fn sync_mod_text_focus(state: Res<CodemodUiMenusState>, mut focus: ResMut<nvf_play::bindings::ModTextFocus>) {
+    focus.set_if_neq(nvf_play::bindings::ModTextFocus(state.text_input_focused()));
 }
 
 #[cfg(test)]
