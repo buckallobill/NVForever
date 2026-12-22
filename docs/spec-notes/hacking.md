@@ -272,6 +272,8 @@ words (§8) are NVForever's own and are shown in the chosen language (`lang/READ
   the note's text in the list's place (16 lines at most [documented]; Up / Down scroll),
   a sub menu item lists the sub menu's items. Back (Tab) goes from a note to the list,
   from a sub menu to its parent, else out [hypothesis].
+- In co-op the item a guest chooses also runs in the host's world [design,
+  `docs/design/coop-quest-sync.md` §9].
 - Scripts see menu 1055 while hacking and 1057 in the menu [documented: GECK wiki
   GetMenuTargetRef]. The world stands still.
 - Not built: a terminal whose script has an OnActivate block (20 terminals have a

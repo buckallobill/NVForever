@@ -106,6 +106,27 @@ fn mixed_lobby_supports_peer_distinguishes_patched_and_unpatched_guests() {
 }
 
 #[test]
+fn terminal_choices_are_optional_and_need_both_sides() {
+    for (on_host, on_guest) in [(true, true), (false, true), (true, false)] {
+        let hub = Hub::new();
+        let mut host = Session::host_on(Box::new(hub.endpoint(addr(1))), Box::new(secret()));
+        let mut guest = guest(&hub, 2);
+        if !on_host {
+            host.offer.without_feature(features::TERMINAL_CHOICE);
+        }
+        if !on_guest {
+            guest.offer.without_feature(features::TERMINAL_CHOICE);
+        }
+        let now = Instant::now();
+        guest.tick(now);
+        host.tick(now);
+        guest.tick(now);
+        assert_eq!(guest.id(), Some(1), "an older build still joins");
+        assert_eq!(guest.supports_peer(0, TERMINAL_CHOICE_FEATURE), on_host && on_guest);
+    }
+}
+
+#[test]
 fn guest_place_requires_matching_builds() {
     for missing_on_host in [false, true] {
         let hub = Hub::new();
