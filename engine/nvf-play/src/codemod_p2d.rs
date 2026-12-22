@@ -362,6 +362,8 @@ struct Phase2dState {
     guest_data: BTreeMap<(String, String), String>,
     // Restore the guest's local records when the host's pose, look and dents stop applying.
     local_objects: BTreeMap<HandleToken, LiveVehicle>,
+    guest_positions: BTreeMap<HandleToken, [f32; 3]>,
+    guest_copies: std::collections::BTreeSet<HandleToken>,
     object_events: std::collections::VecDeque<(OwnerScope, ObjectStreamed)>,
     finished_handles: Vec<(OwnerScope, HandleToken)>,
     next_phys_offset: u32,
@@ -851,6 +853,8 @@ impl Phase2dState {
                             props.remove(&tok);
                         }
                     }
+                    self.guest_positions.remove(&tok);
+                    self.guest_copies.remove(&tok);
                     self.crash_limits.remove(&tok);
                     self.transient_owners.remove(&tok);
                     self.pending_ref_owners.remove(&tok);
@@ -1025,7 +1029,7 @@ impl Phase2dBridge {
                     && !v.coop_proxy
                     && v.owner.mod_id.as_ref() == rec.mod_id.as_str()
                     && match (&v.object, &rec.object) {
-                        (Some(a), Some((id, _))) => a.persist_id == *id,
+                        (Some(a), Some((id, _))) => a.persist_id == *id && v.vehicle_key == rec.vehicle_key,
                         (None, None) => v.vehicle_key == rec.vehicle_key,
                         _ => false,
                     }
@@ -1126,7 +1130,11 @@ impl Phase2dBridge {
         std::mem::take(&mut self.lock().guest_repair_requests)
     }
 
-    pub(crate) fn bound_ride_key(&self, raw: u64) -> Option<String> {
+    pub fn seat_net(&self, token: HandleToken) -> u64 {
+        self.lock().vehicles.get(&token).and_then(|v| v.coop_net).unwrap_or(token.get())
+    }
+
+    pub fn bound_ride_key(&self, raw: u64) -> Option<String> {
         let token = HandleToken::new(raw)?;
         let st = self.lock();
         let binding = st.bindings.get(&token)?;
@@ -1135,6 +1143,19 @@ impl Phase2dBridge {
 
     pub(crate) fn crash_tolerance(&self, token: u64) -> Option<fnv_codemod::phase2d::CrashTolerance> {
         self.lock().crash_limits.get(&HandleToken::new(token)?).map(|(_, limits)| *limits)
+    }
+
+    pub fn receive_mount_position(&self, matches: impl Fn(&str) -> bool, pos: [f32; 3]) {
+        let mut st = self.lock();
+        if !st.coop_guest_mode { return; }
+        let token = st.bindings.iter().find_map(|(&token, b)| {
+            (matches!(&b.spec, ObjectSpec::Mesh(_)) && st.doors.policy(token).0
+                && matches(&format!("object:{}/{}", b.owner.mod_id, b.object.persist_id)))
+                .then_some(token)
+        });
+        if let Some(token) = token {
+            st.guest_positions.insert(token, pos);
+        }
     }
 
     pub fn ride_power_snapshot(&self) -> Vec<(String, f32)> {
@@ -1199,6 +1220,15 @@ impl Phase2dBridge {
             st.guest_repair_requests.clear();
             if !guest {
                 // Co-op is over: the host's vehicles go, the guest's own come back as they were.
+                st.guest_positions.clear();
+                for tok in std::mem::take(&mut st.guest_copies) {
+                    if let Some(b) = st.bindings.remove(&tok) {
+                        st.finished_handles.push((b.owner, tok));
+                    } else if let Some(owner) = st.vehicles.get(&tok).map(|v| v.owner.clone()) {
+                        st.retire_vehicle(tok);
+                        st.finished_handles.push((owner, tok));
+                    }
+                }
                 let proxies: Vec<HandleToken> =
                     st.vehicles.values().filter(|v| v.coop_proxy).map(|v| v.token).collect();
                 for tok in proxies {
@@ -1976,6 +2006,9 @@ impl Phase2dHost for Phase2dBridge {
             .get(&token)
             .filter(|v| &v.owner == owner)
             .ok_or_else(|| format!("vehicle handle {} not found", token.get()))?;
+        if st.coop_guest_mode && st.hidden(v) {
+            return Err("vehicle unavailable".into());
+        }
         Ok(v.last_state.clone())
     }
 
@@ -4215,6 +4248,34 @@ mod tests {
                 other => panic!("not a vehicle: {other:?}"),
             })
             .collect()
+    }
+
+    #[test]
+    fn guest_claims_named_proxy_once_without_replacing_its_pose() {
+        let own = owner("veh-mod");
+        let host = Phase2dBridge::new();
+        define(&host, &own, false);
+        spawn(&host, &own, 40);
+        let mut rec = heard_from(&host).remove(0);
+        rec.object = Some(("slot".into(), Some("data".into())));
+        let guest = Phase2dBridge::new();
+        define(&guest, &own, false);
+        guest.set_coop_guest_mode(true);
+        assert!(guest.validate_object_spawn(&own, "slot").is_err());
+        assert!(matches!(guest.coop_apply_host_vehicle(&rec), CoopBind::Proxy(_)));
+        let token = HandleToken::new(42).unwrap();
+        guest.lock().apply_command(own.clone(), Phase2dCommand::SpawnPersistentVehicle {
+            token, vehicle_key: rec.vehicle_key.clone(), persist_id: "slot".into(),
+            data: None, pos: [123.0; 3], rot: rec.rot,
+        });
+        assert_eq!(guest.coop_token(rec.net), Some(token));
+        assert_eq!(guest.coop_apply_host_vehicle(&rec), CoopBind::Updated);
+        assert_eq!(guest.vehicles_snapshot().len(), 1);
+        assert_eq!(guest.get_vehicle_state(&own, token).unwrap().pos, rec.pos);
+        assert!(guest.validate_object_spawn(&own, "slot").is_err());
+        assert!(guest.validate_mount(&own, token, 0, PLAYER_REF).is_ok());
+        guest.set_coop_guest_mode(false);
+        assert!(guest.vehicles_snapshot().is_empty());
     }
 
     #[test]

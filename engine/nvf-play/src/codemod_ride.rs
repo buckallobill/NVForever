@@ -651,9 +651,21 @@ impl CrashMonitor {
 
 #[derive(Component)]
 pub struct RideOwner(pub fnv_codemod::modifiers::OwnerScope);
+#[derive(Default)]
+struct RemoteBike {
+    actor: u32,
+    controls: RideControls,
+    age: f32,
+    speed: f32,
+    steering: f32,
+    slip: f32,
+}
+
 
 #[derive(Resource, Default)]
 pub struct RideToggle {
+    remote_bikes: std::collections::HashMap<Entity, RemoteBike>,
+    guest_controls: RideControls,
     next_generation: u32,
     driver_generation: u32,
     passenger_generations: std::collections::HashMap<Entity, u32>,
@@ -1172,6 +1184,38 @@ impl RideToggle {
             m.suspension.pitch.to_degrees(), m.suspension.vz, m.suspension.comp[0], m.suspension.comp[1], m.suspension.airborne());
     }
 
+    pub fn remote_driver(&self, root: Entity) -> Option<u32> {
+        self.remote_bikes.get(&root).map(|r| r.actor)
+    }
+
+    pub fn reserve_driver(&mut self, root: Entity, actor: u32) -> bool {
+        if !self.parked.contains_key(&root) || self.remote_bikes.contains_key(&root) {
+            return false;
+        }
+        self.remote_bikes.insert(root, RemoteBike { actor, ..default() });
+        true
+    }
+
+    pub fn release_driver(&mut self, root: Entity) {
+        self.remote_bikes.remove(&root);
+    }
+
+    pub fn clear_remote_drivers(&mut self) {
+        self.remote_bikes.clear();
+    }
+
+    pub fn bike_input(&self) -> (f32, f32, f32, bool) {
+        let c = self.guest_controls;
+        (c.gas, c.steer, c.brake, c.handbrake)
+    }
+
+    pub fn drive_remote(&mut self, root: Entity, gas: f32, steer: f32, brake: f32, handbrake: bool) {
+        if let Some(r) = self.remote_bikes.get_mut(&root) {
+            r.controls = RideControls { gas, steer, brake, handbrake, ..default() };
+            r.age = 0.0;
+        }
+    }
+
     pub fn mounted_root(&self) -> Option<Entity> {
         self.mounted.as_ref().filter(|_| self.enabled).map(|m| m.root)
     }
@@ -1447,6 +1491,9 @@ fn sync_ride_state(
 }
 
 fn read_controls(input: ControlInput, mut ride: ResMut<RideToggle>, mut seat: ResMut<PlayerSeat>) {
+    if ride.coop_guest && ride.local_pillion.is_some() {
+        ride.guest_controls = RideControls::read(&input);
+    }
     let Some(m) = ride.mounted.as_mut() else {
         return;
     };
@@ -1933,6 +1980,7 @@ fn register_parked(
         );
     }
     ride.parked.retain(|root, _| bikes.roots.contains(*root));
+    ride.remote_bikes.retain(|root, _| bikes.roots.contains(*root));
 }
 
 fn step_parked(
@@ -1940,15 +1988,16 @@ fn step_parked(
     mut ride: ResMut<RideToggle>,
     mut roots: Query<(&mut Transform, &Visibility), With<RideMesh>>,
     phys: Option<ResMut<PhysState>>,
+    tokens: Query<&crate::vehicle_custom::VehicleHandleToken>,
     vehicles: Option<Res<crate::codemod_p2d::Phase2dBridge>>,
 ) {
     let Some(mut phys) = phys else { return };
-    let cars = vehicles.map(|b| b.vehicles_snapshot()).unwrap_or_default();
+    let cars = vehicles.as_deref().map(|b| b.vehicles_snapshot()).unwrap_or_default();
     let mut folded: Vec<(Entity, Vec3, f32, Vec3)> = Vec::new();
     // Parked bikes the ground no longer holds up: (root, pos, yaw, tip side).
     let mut fallen: Vec<(Entity, Vec3, f32, f32)> = Vec::new();
     let RideToggle {
-        parked, chassis, local_pillion, ..
+        parked, remote_bikes, pillion, chassis, local_pillion, ..
     } = &mut *ride;
     for (&root, suspension) in parked.iter_mut() {
         if *local_pillion == Some(root) {
@@ -1964,6 +2013,35 @@ fn step_parked(
         let yaw = (-forward.z).atan2(forward.x);
         let pos = Vec3::from_array(space::to_game(tf.translation));
         let bike = chassis.get(&root).copied();
+        if let Some(r) = remote_bikes.get_mut(&root) {
+            let dt = time.delta_secs().min(MAX_DT);
+            r.age += dt;
+            let limit = vehicles.as_deref().and_then(|b| {
+                b.bound_ride_key(tokens.get(root).ok()?.0).map(|key| b.ride_power(&key))
+            }).unwrap_or(1.0);
+            let c = r.controls.limited(r.speed, limit);
+            let stop = c.handbrake || r.age > 0.4;
+            r.speed = next_speed_scaled(r.speed, if stop { 0.0 } else { c.gas },
+                if stop { 1.0 } else { c.brake }, !stop, DEFAULT_TOP_SPEED, 1.0, dt);
+            if stop && r.speed < 0.0 { r.speed = 0.0; }
+            r.steering = steer_angle(r.steering, c.steer, r.speed, dt);
+            let half = suspension.half_wheelbase_u();
+            let mut heading = yaw + (r.speed * r.steering.tan() / (2.0 * half.max(1.0)))
+                .clamp(-2.2, 2.2) * dt;
+            let mut to = pos + Vec3::new(heading.cos(), heading.sin(), 0.0) * r.speed * dt;
+            let _ = constrain_with_pillion(&mut phys, (pos, yaw), &mut to, &mut heading,
+                &mut r.speed, [bike, pillion.get(&root).copied()], &mut r.slip);
+            let (road, _) = probe_axles_with_normal(&mut phys, to, heading,
+                suspension.pitch, half, bike, 4096.0);
+            if road == [None; 2] {
+                r.speed = 0.0;
+                continue;
+            }
+            suspension.step(&mut to.z, road, 0.0, phys.world.params.gravity, dt);
+            tf.translation = space::to_bevy(to.to_array());
+            tf.rotation = bike_rotation(heading, suspension.pitch, 0.0);
+            continue;
+        }
         let (road, normal) = probe_axles_with_normal(
             &mut phys,
             pos,
@@ -5492,7 +5570,7 @@ fn activate(
         let action_label = if is_crime {
             "Steal"
         } else if ride.coop_guest {
-            "Ride Pillion"
+            if ride.pillion(root).is_some() { "Ride" } else { "Ride / Pillion" }
         } else {
             "Ride"
         };
@@ -5554,6 +5632,7 @@ fn mount(
     controls: RideControls,
 ) -> bool {
     if ride.mounted.is_some()
+        || ride.remote_bikes.contains_key(&root)
         || rider.vehicle_took_seat()
         || rider.seat.hold.is_some()
         || rider.seat.on.is_some()

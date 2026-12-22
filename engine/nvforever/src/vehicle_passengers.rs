@@ -851,13 +851,7 @@ fn collect_live_vehicles(
     if let (Some(bridge), Some(render)) = (world_p.bridge2d.as_deref(), world_p.vehicles2d.as_deref()) {
         for snap in bridge.vehicles_snapshot() {
             let label = vehicle_label_from_asset(&snap.asset, &snap.vehicle_key);
-            let ord = {
-                let c = label_counts.entry(label.to_ascii_lowercase()).or_insert(0);
-                let cur = *c;
-                *c += 1;
-                cur
-            };
-            let vehicle_id = vehicle_id_for(&label, ord);
+            let vehicle_id = vehicle_id_for(&format!("car/{}", bridge.seat_net(snap.token)), 0);
 
             let rendered = render.get_rendered(snap.token);
             // A guest can already have a newer network sample in the bridge. Use the
@@ -940,7 +934,9 @@ fn collect_live_vehicles(
             *c += 1;
             cur
         };
-        let vehicle_id = vehicle_id_for(&label, ord);
+        let vehicle_id = world_p.bridge2d.as_deref()
+            .and_then(|b| b.bound_ride_key(world_p.handle_tokens.get(root).ok()?.0))
+            .map_or_else(|| vehicle_id_for(&label, ord), |key| vehicle_id_for(&key, 0));
 
         let frame = bike_frame_from_rotation(root_tf.rotation);
         let fwd_game = (frame * Vec3::Y).normalize_or(Vec3::Y);
@@ -988,7 +984,8 @@ fn collect_live_vehicles(
                     seat_world_game: rider_game,
                     door_world_game: side_door_l,
                     exit_offset: [-95.0, 0.0, 24.0],
-                    occupant: is_mounted_here.then_some(PLAYER_REF),
+                    occupant: is_mounted_here.then_some(PLAYER_REF)
+                        .or_else(|| world_p.ride.as_deref()?.remote_driver(root)),
                 },
                 LiveSeatInfo {
                     index: 1,
@@ -1025,6 +1022,7 @@ pub fn drive_passengers(
     }
     if let Some(ride) = world_p.ride.as_deref_mut() {
         ride.set_coop_guest(is_guest);
+        if !is_host { ride.clear_remote_drivers(); }
     }
 
     let mut vehicles = collect_live_vehicles(&world_p, &q.transforms, &q.parents);
@@ -1146,6 +1144,7 @@ fn handle_host_coop_messages(
                     }
                     LiveVehicleRef::Bike(root) => {
                         if let Some(ride) = world_p.ride.as_deref_mut() {
+                            if sidx == 0 { ride.release_driver(root); }
                             if ride.pillion(root) == Some(actor_ref) {
                                 ride.set_pillion(root, None);
                             }
@@ -1192,13 +1191,7 @@ fn handle_host_coop_messages(
                 let Some(v) = vehicles.iter_mut().find(|v| v.vehicle_id == vehicle_id) else {
                     continue;
                 };
-                let allow_driver = matches!(v.kind, LiveVehicleRef::Car(_));
-                if !allow_driver && v.seats.first().is_some_and(|s| s.occupant.is_none()) {
-                    info!(
-                        "vehicle seat: {} takes pillion seat on {} (remote bike driving not supported; host-authoritative bike physics is local-rider only)",
-                        guest_name, v.label
-                    );
-                }
+                let allow_driver = true;
                 let candidates: Vec<SeatCandidate> = v
                     .seats
                     .iter()
@@ -1210,7 +1203,12 @@ fn handle_host_coop_messages(
                             || state.seats.contains_key(&(vehicle_id, s.index)),
                     })
                     .collect();
-                let Some(chosen) = choose_nearest_free_seat(&candidates, pos, allow_driver) else {
+                let chosen = if matches!(v.kind, LiveVehicleRef::Bike(_)) && !candidates[0].occupied {
+                    Some(0)
+                } else {
+                    choose_nearest_free_seat(&candidates, pos, allow_driver)
+                };
+                let Some(chosen) = chosen else {
                     info!(
                         "vehicle seat: {} follows on foot (no free seat)",
                         guest_name
@@ -1224,8 +1222,12 @@ fn handle_host_coop_messages(
                         .is_some_and(|b| b.engine_mount_actor(tok, chosen, guest_actor).is_ok()),
                     LiveVehicleRef::Bike(root) => {
                         if let Some(ride) = world_p.ride.as_deref_mut() {
-                            ride.set_pillion(root, Some(guest_actor));
-                            true
+                            if chosen == 0 {
+                                ride.reserve_driver(root, guest_actor)
+                            } else {
+                                ride.set_pillion(root, Some(guest_actor));
+                                true
+                            }
                         } else {
                             false
                         }
@@ -1312,6 +1314,7 @@ fn handle_host_coop_messages(
                             }
                             LiveVehicleRef::Bike(root) => {
                                 if let Some(ride) = world_p.ride.as_deref_mut() {
+                                    if sidx == 0 { ride.release_driver(root); }
                                     if ride.pillion(root) == Some(guest_actor) {
                                         ride.set_pillion(root, None);
                                     }
@@ -1332,6 +1335,11 @@ fn handle_host_coop_messages(
                 // Only honor driving input from the guest currently assigned to seat 0 of a car.
                 if state.seats.get(&(vehicle_id, 0)) == Some(&VehicleOccupant::Player(from_peer)) {
                     if let Some(v) = vehicles.iter().find(|v| v.vehicle_id == vehicle_id) {
+                        if let LiveVehicleRef::Bike(root) = v.kind {
+                            if let Some(ride) = world_p.ride.as_deref_mut() {
+                                ride.drive_remote(root, throttle, steer, brake, handbrake);
+                            }
+                        }
                         if let LiveVehicleRef::Car(tok) = v.kind {
                             if let Some(bridge) = world_p.bridge2d.as_deref() {
                                 bridge.set_remote_driver_controls(
@@ -1375,7 +1383,7 @@ fn handle_host_coop_messages(
             for v in vehicles.iter() {
                 let occupied = v.seats.iter().any(|s| s.occupant.is_some())
                     || state.seats.keys().any(|&(vid, _)| vid == v.vehicle_id);
-                if occupied || v.speed_kmh > 0.5 {
+                if matches!(v.kind, LiveVehicleRef::Bike(_)) || occupied || v.speed_kmh > 0.5 {
                     state.replica_log_accum += POSE_SYNC_INTERVAL;
                     if state.replica_log_accum >= 1.0 && v.speed_kmh > 0.5 {
                         state.replica_log_accum = 0.0;
@@ -1453,6 +1461,9 @@ fn handle_guest_coop_sync(
         } = message else {
             continue;
         };
+        if let Some(bridge) = world_p.bridge2d.as_deref() {
+            bridge.receive_mount_position(|key| vehicle_id_for(key, 0) == vehicle_id, pos);
+        }
         state
             .replicas
             .entry(vehicle_id)
@@ -1673,6 +1684,18 @@ fn handle_guest_coop_sync(
                     }
                 }
                 LiveVehicleRef::Bike(root) => {
+                    if sidx == 0 {
+                        state.drive_input_accum += dt;
+                        if state.drive_input_accum >= DRIVE_INPUT_INTERVAL {
+                            state.drive_input_accum = 0.0;
+                            if let (Some(ride), Some(tables)) = (world_p.ride.as_deref(), world_p.tables.as_deref_mut()) {
+                                let (throttle, steer, brake, handbrake) = ride.bike_input();
+                                tables.send(0, game::VEHICLE_SEATS, SeatWireMsg::DriveInput {
+                                    vehicle_id: vid, throttle, steer, brake, handbrake,
+                                }.encode());
+                            }
+                        }
+                    }
                     if let Some(seat_info) = v.seats.get(sidx) {
                         let rider_pos = Vec3::from_array(seat_info.seat_world_game);
                         let pose = RidePose {
