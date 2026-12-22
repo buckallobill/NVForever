@@ -469,6 +469,7 @@ impl Phase2dState {
             return;
         };
         self.local_objects.remove(&token);
+        self.guest_copies.remove(&token);
         self.object_events.retain(|(_, e)| e.token != token);
         self.phys_to_token.remove(&v.phys_id);
         if v.spawned_in_phys {
@@ -1223,6 +1224,9 @@ impl Phase2dBridge {
                 st.guest_positions.clear();
                 for tok in std::mem::take(&mut st.guest_copies) {
                     if let Some(b) = st.bindings.remove(&tok) {
+                        st.object_events.retain(|(_, event)| event.token != tok);
+                        st.doors.remove(tok);
+                        st.mesh.release(tok);
                         st.finished_handles.push((b.owner, tok));
                     } else if let Some(owner) = st.vehicles.get(&tok).map(|v| v.owner.clone()) {
                         st.retire_vehicle(tok);
@@ -1308,6 +1312,15 @@ impl Phase2dBridge {
                     .collect(),
             })
             .collect()
+    }
+
+    pub fn replace_seat_actor(&self, token: HandleToken, index: usize, old: u32, actor: u32) {
+        let mut st = self.lock();
+        if let Some(slot) = st.vehicles.get_mut(&token).and_then(|v| v.seats.get_mut(index)) {
+            if *slot == Some(old) {
+                *slot = Some(actor);
+            }
+        }
     }
 
     /// Engine-internal mount for companions and co-op players (bypasses Lua owner-scope
@@ -1774,6 +1787,9 @@ impl Phase2dBridge {
         st.holding_player_seat = false;
         st.object_events.clear();
         st.bindings.clear();
+        st.guest_positions.clear();
+        st.guest_copies.clear();
+        st.local_objects.clear();
         st.body_props = Arc::default();
         st.transient_owners.clear();
         st.pending_ref_owners.clear();

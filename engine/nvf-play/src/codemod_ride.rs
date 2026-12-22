@@ -653,6 +653,7 @@ impl CrashMonitor {
 pub struct RideOwner(pub fnv_codemod::modifiers::OwnerScope);
 #[derive(Default)]
 struct RemoteBike {
+    generation: u32,
     actor: u32,
     controls: RideControls,
     age: f32,
@@ -666,6 +667,7 @@ struct RemoteBike {
 pub struct RideToggle {
     remote_bikes: std::collections::HashMap<Entity, RemoteBike>,
     guest_controls: RideControls,
+    guest_driver_speed: Option<f32>,
     next_generation: u32,
     driver_generation: u32,
     passenger_generations: std::collections::HashMap<Entity, u32>,
@@ -1192,8 +1194,27 @@ impl RideToggle {
         if !self.parked.contains_key(&root) || self.remote_bikes.contains_key(&root) {
             return false;
         }
-        self.remote_bikes.insert(root, RemoteBike { actor, ..default() });
+        let generation = self.new_generation();
+        self.remote_bikes.insert(root, RemoteBike { actor, generation, ..default() });
         true
+    }
+
+    pub fn update_driver_actor(&mut self, root: Entity, actor: u32) {
+        if let Some(r) = self.remote_bikes.get_mut(&root) {
+            r.actor = actor;
+        }
+    }
+
+    pub fn remote_generation(&self, root: Entity) -> Option<u32> {
+        self.remote_bikes.get(&root).map(|r| r.generation)
+    }
+
+    pub fn remote_speed_kmh(&self, root: Entity) -> Option<f32> {
+        self.remote_bikes.get(&root).map(|r| r.speed.abs() / UNITS_PER_M * 3.6)
+    }
+
+    pub fn set_guest_driver_speed(&mut self, speed: Option<f32>) {
+        self.guest_driver_speed = speed;
     }
 
     pub fn release_driver(&mut self, root: Entity) {
@@ -1298,6 +1319,8 @@ impl RideToggle {
         self.coop_guest = guest;
         if !guest {
             self.guest_bike_toggle = None;
+            self.guest_driver_speed = None;
+            self.guest_controls = default();
             self.local_pillion = None;
             self.local_pillion_pose = None;
         }
@@ -1310,6 +1333,10 @@ impl RideToggle {
 
     /// Update the local player's pillion state & rendered `RidePose` (used for co-op guests).
     pub fn set_local_pillion(&mut self, root: Option<Entity>, pose: Option<RidePose>) {
+        if root != self.local_pillion {
+            self.guest_controls = default();
+        }
+        self.guest_driver_speed = None;
         self.local_pillion = root;
         self.local_pillion_pose = if root.is_some() { pose } else { None };
     }
@@ -1469,6 +1496,18 @@ fn sync_ride_state(
             power_key: ride_power_key(bike.root, &bridge, &tokens, &assets)
                 .map_or_else(String::new, |key| key),
         }
+    }).or_else(|| {
+        let speed_kmh = ride.guest_driver_speed?;
+        let root = ride.local_pillion?;
+        let (_, asset) = assets.get(root).ok()?;
+        Some(fnv_codemod::phase2d::RideStateSnapshot {
+            speed_kmh,
+            throttle: ride.guest_controls.gas,
+            brake: ride.guest_controls.brake,
+            airborne: false,
+            asset: asset.0.clone(),
+            power_key: ride_power_key(root, &bridge, &tokens, &assets).unwrap_or_default(),
+        })
     });
     bridge.set_ride_state(snapshot);
     let mut seats = std::collections::BTreeMap::new();
@@ -1481,6 +1520,9 @@ fn sync_ride_state(
     };
     if let Some(root) = ride.mounted_root() {
         record(root, FormId::PLAYER_REF.0, ride.driver_generation);
+    }
+    for (&root, driver) in &ride.remote_bikes {
+        record(root, driver.actor, driver.generation);
     }
     for (&root, &actor) in &ride.pillion {
         if let Some(generation) = ride.passenger_generation(root) {

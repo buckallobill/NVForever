@@ -10,9 +10,8 @@
 //!   seat is free sprint after the vehicle, catching up by teleporting behind it only when
 //!   more than [`CATCHUP_DISTANCE_M`] (60 m) behind and out of the player's view.
 //! - **Co-op players**: a guest pressing the enter key near a vehicle sends a reliable
-//!   request (`nvf_play::coop_vehicle_seats`) to the host, which assigns the nearest free
-//!   seat (driver seat only if empty on Phase 2D cars, with guest driving controls forwarded
-//!   to host-authoritative physics; pillion seat only on motorcycles, logging why). Seat
+//!   request to the host. The host assigns car seats by row and distance and fills
+//!   the motorcycle driver seat before the pillion. Seat
 //!   assignments ride on `nvf_coop::net::PlayerState::vehicle_seats` so every client and
 //!   late joiner sees who sits where.
 
@@ -464,6 +463,10 @@ impl VehiclePassengersState {
         self.coop_connected = connected;
         self.coop_is_host = is_host;
         self.local_peer_id = local_peer_id;
+        if was_guest && (!connected || is_host) {
+            self.replicas.clear();
+            self.drive_input_accum = 0.0;
+        }
         if !connected {
             self.peer_refs.clear();
             self.pending_launches.clear();
@@ -840,6 +843,13 @@ pub struct PassengerQueryParams<'w, 's> {
 
 // ---- Live vehicle collector --------------------------------------------------------------
 
+// Persistent IDs are case-sensitive. The asset-label helper folds ASCII case.
+fn mount_seat_id(key: &str) -> u32 {
+    key.bytes().fold(0x811c_9dc5_u32, |h, b| {
+        (h ^ u32::from(b)).wrapping_mul(0x0100_0193)
+    }).max(1)
+}
+
 fn collect_live_vehicles(
     world_p: &PassengerWorldParams,
     transforms: &Query<&mut Transform>,
@@ -936,7 +946,7 @@ fn collect_live_vehicles(
         };
         let vehicle_id = world_p.bridge2d.as_deref()
             .and_then(|b| b.bound_ride_key(world_p.handle_tokens.get(root).ok()?.0))
-            .map_or_else(|| vehicle_id_for(&label, ord), |key| vehicle_id_for(&key, 0));
+            .map_or_else(|| vehicle_id_for(&label, ord), |key| mount_seat_id(&key));
 
         let frame = bike_frame_from_rotation(root_tf.rotation);
         let fwd_game = (frame * Vec3::Y).normalize_or(Vec3::Y);
@@ -960,6 +970,7 @@ fn collect_live_vehicles(
         let speed_kmh = mounted_info
             .filter(|(mr, _, _, _)| *mr == root)
             .map(|(_, _, _, spd)| (spd.abs() / UNITS_PER_M) * 3.6)
+            .or_else(|| world_p.ride.as_deref()?.remote_speed_kmh(root))
             .unwrap_or(0.0);
         let pillion_occ = world_p.ride.as_deref().and_then(|r| r.pillion(root));
 
@@ -1021,6 +1032,12 @@ pub fn drive_passengers(
         bridge.set_coop_guest_mode(is_guest);
     }
     if let Some(ride) = world_p.ride.as_deref_mut() {
+        if !is_guest && ride.local_pillion_root().is_some() {
+            if let Some(ps) = world_p.player_seat.as_deref_mut() {
+                ps.hold = None;
+                ps.seated = false;
+            }
+        }
         ride.set_coop_guest(is_guest);
         if !is_host { ride.clear_remote_drivers(); }
     }
@@ -1031,15 +1048,30 @@ pub fn drive_passengers(
     if is_host {
         // A guest may have boarded before the host created its actor. Replace
         // the temporary puppet ID so damage and seat lookup use the same ref.
-        if let Some(ride) = world_p.ride.as_deref_mut() {
-            for v in &vehicles {
-                let LiveVehicleRef::Bike(root) = v.kind else { continue };
-                let Some(VehicleOccupant::Player(peer)) = state.seats.get(&(v.vehicle_id, 1)) else { continue };
-                if let Some(&actor) = state.peer_refs.get(peer) {
-                    if ride.pillion(root) == Some(nvf_play::coop_downed::PUPPET_BASE + u32::from(*peer)) {
-                        ride.set_pillion(root, Some(actor));
+        for v in &mut vehicles {
+            for seat in &mut v.seats {
+                let Some(VehicleOccupant::Player(peer)) = state.seats.get(&(v.vehicle_id, seat.index)) else { continue };
+                if *peer == 0 { continue; }
+                let puppet = nvf_play::coop_downed::PUPPET_BASE + u32::from(*peer);
+                let Some(&actor) = state.peer_refs.get(peer) else { continue };
+                if seat.occupant != Some(puppet) || actor == puppet { continue; }
+                match v.kind {
+                    LiveVehicleRef::Car(tok) => {
+                        if let Some(b) = world_p.bridge2d.as_deref() {
+                            b.replace_seat_actor(tok, seat.index, puppet, actor);
+                        }
+                    }
+                    LiveVehicleRef::Bike(root) => {
+                        if let Some(ride) = world_p.ride.as_deref_mut() {
+                            if seat.index == 0 {
+                                ride.update_driver_actor(root, actor);
+                            } else {
+                                ride.set_pillion(root, Some(actor));
+                            }
+                        }
                     }
                 }
+                seat.occupant = Some(actor);
             }
         }
         handle_host_coop_messages(&mut state, &mut world_p, &mut actor_p, &mut vehicles, dt);
@@ -1128,10 +1160,8 @@ fn handle_host_coop_messages(
         for (vid, sidx, pid) in departed_entries {
             state.seats.remove(&(vid, sidx));
             if let Some(v) = vehicles.iter().find(|v| v.vehicle_id == vid) {
-                let actor_ref = state
-                    .peer_refs
-                    .get(&pid)
-                    .copied()
+                let actor_ref = v.seats.get(sidx).and_then(|seat| seat.occupant)
+                    .or_else(|| state.peer_refs.get(&pid).copied())
                     .unwrap_or(nvf_play::coop_downed::PUPPET_BASE + u32::from(pid));
                 match v.kind {
                     LiveVehicleRef::Car(tok) => {
@@ -1171,11 +1201,7 @@ fn handle_host_coop_messages(
             .as_deref()
             .map(|t| t.name(from_peer))
             .unwrap_or_else(|| format!("Player {}", from_peer + 1));
-        let guest_actor = world_p
-            .tables
-            .as_deref()
-            .and_then(|t| t.actors.get(&from_peer).copied())
-            .or_else(|| state.peer_refs.get(&from_peer).copied())
+        let guest_actor = state.peer_refs.get(&from_peer).copied()
             .unwrap_or(nvf_play::coop_downed::PUPPET_BASE + u32::from(from_peer));
 
         match msg {
@@ -1332,7 +1358,7 @@ fn handle_host_coop_messages(
                 brake,
                 handbrake,
             } => {
-                // Only honor driving input from the guest currently assigned to seat 0 of a car.
+                // Only the assigned driver can control this vehicle.
                 if state.seats.get(&(vehicle_id, 0)) == Some(&VehicleOccupant::Player(from_peer)) {
                     if let Some(v) = vehicles.iter().find(|v| v.vehicle_id == vehicle_id) {
                         if let LiveVehicleRef::Bike(root) = v.kind {
@@ -1462,7 +1488,7 @@ fn handle_guest_coop_sync(
             continue;
         };
         if let Some(bridge) = world_p.bridge2d.as_deref() {
-            bridge.receive_mount_position(|key| vehicle_id_for(key, 0) == vehicle_id, pos);
+            bridge.receive_mount_position(|key| mount_seat_id(key) == vehicle_id, pos);
         }
         state
             .replicas
@@ -1544,7 +1570,7 @@ fn handle_guest_coop_sync(
         .unwrap_or_default();
     for req in car_reqs {
         match req {
-            GuestSeatRequest::Enter { token, .. } => {
+            GuestSeatRequest::Enter { token, preferred_seat } => {
                 if let Some(v) = vehicles
                     .iter()
                     .find(|v| matches!(v.kind, LiveVehicleRef::Car(t) if t == token))
@@ -1552,7 +1578,9 @@ fn handle_guest_coop_sync(
                     if let Some(tables) = world_p.tables.as_deref_mut() {
                         let blob = SeatWireMsg::Enter {
                             vehicle_id: v.vehicle_id,
-                            pos: player_feet,
+                            // Rank the requested marker first within its row.
+                            pos: v.seats.get(preferred_seat as usize)
+                                .map_or(player_feet, |seat| seat.seat_world_game),
                         }
                         .encode();
                         tables.send(0, game::VEHICLE_SEATS, blob);
@@ -1643,6 +1671,9 @@ fn handle_guest_coop_sync(
         }
     }
 
+    if let Some(ride) = world_p.ride.as_deref_mut() {
+        ride.set_guest_driver_speed(None);
+    }
     if let Some((vid, sidx)) = host_assigned {
         if let Some(v) = vehicles.iter().find(|v| v.vehicle_id == vid) {
             if state.guest_local_seat != Some((vid, sidx)) {
@@ -1708,6 +1739,7 @@ fn handle_guest_coop_sync(
                         };
                         if let Some(ride) = world_p.ride.as_deref_mut() {
                             ride.set_local_pillion(Some(root), Some(pose));
+                            ride.set_guest_driver_speed((sidx == 0).then_some(v.speed_kmh));
                         }
                         if let Some(ps) = world_p.player_seat.as_deref_mut() {
                             ps.hold = Some(seat_info.seat_world_game);
@@ -2248,6 +2280,18 @@ fn release_mesh_passengers(
     let (Some(bridge), Some(ride)) = (world.bridge2d.as_deref(), world.ride.as_deref_mut()) else { return };
     for v in vehicles {
         let LiveVehicleRef::Bike(root) = v.kind else { continue };
+        if let (Some(actor), Some(generation), Ok(token)) = (
+            ride.remote_driver(root), ride.remote_generation(root), world.handle_tokens.get(root),
+        ) {
+            if bridge.mesh_exit_requested(actor, token.0, generation) {
+                ride.release_driver(root);
+                state.seats.remove(&(v.vehicle_id, 0));
+                if let Some(seat) = v.seats.first_mut() {
+                    seat.occupant = None;
+                }
+                bridge.confirm_mesh_exit(actor, generation);
+            }
+        }
         let (Some(actor), Some(generation), Ok(token)) = (
             ride.pillion(root), ride.passenger_generation(root), world.handle_tokens.get(root),
         ) else { continue };
@@ -2305,10 +2349,18 @@ fn rebuild_authoritative_seat_table(
     }
     // Preserve any active co-op player assignments whose stand-in reference was still syncing.
     for (&key, &occ) in &state.seats {
-        if matches!(occ, VehicleOccupant::Player(pid) if pid != 0)
+        if state.coop_connected && matches!(occ, VehicleOccupant::Player(pid) if pid != 0)
             && vehicles.iter().any(|v| v.vehicle_id == key.0)
         {
-            table.entry(key).or_insert(occ);
+            let puppet = match occ {
+                VehicleOccupant::Player(pid) => nvf_play::coop_downed::PUPPET_BASE + u32::from(pid),
+                VehicleOccupant::Npc(_) => continue,
+            };
+            if table.get(&key) == Some(&VehicleOccupant::Npc(puppet)) {
+                table.insert(key, occ);
+            } else {
+                table.entry(key).or_insert(occ);
+            }
         }
     }
     state.seats = table;

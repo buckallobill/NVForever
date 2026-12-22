@@ -380,10 +380,12 @@ impl Phase2dState {
 
     pub(super) fn retire_bindings(&mut self, owner: &OwnerScope, reload: bool) {
         self.object_events.retain(|(o, _)| o != owner);
-        self.bindings.retain(|_, b| {
+        self.bindings.retain(|token, b| {
             if &b.owner != owner {
                 return true;
             }
+            self.guest_positions.remove(token);
+            self.guest_copies.remove(token);
             if reload && !self.coop_guest_mode {
                 self.saved_vehicles.push(b.save());
             }
