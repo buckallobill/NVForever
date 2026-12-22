@@ -228,6 +228,13 @@ fn swing(
     }
 }
 
+// How far open a closing door still is. `left` runs from 1 to 0; the door gathers
+// speed all the way into the frame, as a slammed car door does.
+fn shutting(left: f32) -> f32 {
+    let q = left.clamp(0.0, 1.0);
+    q * (2.0 - q)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn blend(
     travel: &Travel, pose: &mut Pose, hip: Entity, v: Vehicle, r: Route,
@@ -240,7 +247,7 @@ fn blend(
     let openness = if travel.settling {
         travel.start_open * (1.0 - smoothstep01(t))
     } else {
-        (travel.start_open + (1.0 - travel.start_open) * open) * smoothstep01((1.0 - t) / r.edge)
+        (travel.start_open + (1.0 - travel.start_open) * open) * shutting((1.0 - t) / r.edge)
     };
     let weight = smoothstep01(t);
     let (foot, seat) = if travel.entering { (travel.from.hip, pose.hip) } else { (pose.hip, travel.from.hip) };
@@ -401,6 +408,14 @@ pub(crate) fn draw(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn closing_door_gathers_speed() {
+        assert_eq!((shutting(1.0), shutting(0.0)), (1.0, 0.0));
+        let first = shutting(1.0) - shutting(0.75);
+        let last = shutting(0.25) - shutting(0.0);
+        assert!(last > first * 4.0, "slow start, fast finish: {first} {last}");
+    }
 
     #[test]
     fn hinged_panel_turns_about_its_hinge() {
