@@ -1,0 +1,142 @@
+//! Co-op: what a guest's choice in a terminal does to the world
+//! (`docs/design/coop-quest-sync.md` §9) [design: NVForever's own; the original has one player].
+//!
+//! A terminal's item runs a result script (`crate::terminal::choose`). Most of those change the
+//! world, not the player: they unlock a linked door, open a safe, switch turrets off, move a
+//! quest [observed: FalloutNV.esm and the add-on masters, TERM result scripts, read with a
+//! record scan: 386 items in 238 terminals, 64 of them call Unlock]. A guest's game ran the
+//! script in its own copy of the world only, so the host never heard of it, and the host's
+//! state then took the change back.
+//!
+//! - **The guest runs the item as it always did** (its notes, items, messages, the menu) and
+//!   also tells the host which item it chose ([`Request::Terminal`]), with the items and the
+//!   character it had before the script ran.
+//! - **The host runs that item's result script in its own world** ([`Game::coop_terminal_choose`])
+//!   after its own checks: the script named is always one the terminal lists. What it changes
+//!   reaches every player as any change of the host's world does.
+//! - **What the script does to its user stays with the guest** ([`Game::terminal_users_own`]):
+//!   the guest's own run gave the note, the experience, the perk or the menu. The script's own
+//!   calls for those do nothing on the host. The guest's items stand in the player's place
+//!   (`Game::party_swap`), so an item the script asks for or takes is the guest's, and the change
+//!   is dropped here. A script this one sets off (a stage's, an activated object's) is not
+//!   filtered: that is the host's story, as when the host's player sets it off.
+//!
+//! Not tied to Party mode: it holds for every guest. **Known gaps**: an actor told to attack
+//! "the player" attacks the host's; a guest's own quest variables can list an item the host's
+//! world does not, which the host then refuses (logged).
+
+use crate::coop_party::{Refusal, Request, TALK_REACH};
+use crate::functions::Ctx;
+use crate::game::{Game, RunCtx};
+use crate::terminal::{self, Access};
+use crate::trace::EventKind;
+use fnv_script::vm::ArgValue;
+use fnv_sim::FormId;
+use std::collections::{BTreeMap, BTreeSet};
+
+/// A guest's choice in a terminal, as the host is told of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TerminalPick {
+    /// The placed terminal.
+    pub reference: FormId,
+    /// The menu the item is in: the terminal's own form, or a sub menu's.
+    pub menu: FormId,
+    pub item: usize,
+    /// The guest holds the terminal's password note: the host cannot see the guest's notes, so
+    /// the guest's word stands, for a terminal that has such a note.
+    pub password: bool,
+}
+
+/// Functions that act on the user or the screen of the game that runs them: RewardXP, AddNote,
+/// RemoveNote, AddAchievement, ModPCMiscStat, SetReputation, AddReputation, RemoveReputation,
+/// AddReputationExact, RewardKarma, ShowMap, ShowMessage, PlaySound, Autosave,
+/// IncrementScriptedChallenge, DisablePlayerControls, EnablePlayerControls, ShowBarterMenu,
+/// ShowCaravanMenu and ForceTerminalBack (`crate::functions`).
+const USERS_OWN: [u16; 20] = [
+    0x1177, 0x117C, 0x117D, 0x114A, 0x1137, 0x1238, 0x1239, 0x123A, 0x123B, 0x1204, 0x1055, 0x1059, 0x1026, 0x115E, 0x1275, 0x1061, 0x1060, 0x1173, 0x125A, 0x1223,
+];
+const START_CONVERSATION: u16 = 0x1056;
+/// The calls on the player that do run on the host: questions, and the item changes, which are
+/// made on the guest's items while they stand in the player's place.
+const ON_PLAYER_RUNS: [&str; 5] = ["get", "is", "has", "additem", "removeitem"];
+
+impl Game<'_> {
+    // ---- the guest -----------------------------------------------------------------
+
+    /// This guest chose item `item` of `menu` at terminal `reference`: the host is told, with
+    /// the items and the character as they are now, before the item's script runs here.
+    pub(crate) fn coop_ask_terminal(&mut self, reference: FormId, menu: FormId, item: usize) {
+        let mut items: Vec<(FormId, i32)> =
+            self.world.peek(FormId::PLAYER_REF).and_then(|s| s.inventory.as_ref()).map(|i| i.iter().filter(|(_, n)| *n > 0).collect()).unwrap_or_default();
+        items.sort_by_key(|(i, _)| i.0);
+        let told = self.party_my_traits();
+        let password = crate::functions::base_of(self, reference).is_some_and(|b| terminal::has_password(self, b));
+        self.party.out.push(Request::Terminal { pick: TerminalPick { reference, menu, item, password }, items, told });
+    }
+
+    // ---- the host ------------------------------------------------------------------
+
+    /// Guest `guest` (its actor here `at`, its items `items`) chose `pick`: the item's result
+    /// script runs in this world. Refused unless the terminal is placed, there and within
+    /// [`TALK_REACH`] of the guest, open to it, the menu is the terminal's own or a sub menu it
+    /// leads to, and the item has a script and is listed now with the guest in the player's
+    /// place.
+    pub fn coop_terminal_choose(&mut self, guest: u8, at: Option<FormId>, items: &BTreeMap<FormId, i32>, pick: TerminalPick) -> Result<(), Refusal> {
+        let TerminalPick { reference, menu, item, password } = pick;
+        self.party_reach(guest, at, reference, TALK_REACH)?;
+        let base = crate::functions::base_of(self, reference).filter(|b| self.data.terminals.contains_key(b)).ok_or(Refusal::NotAvailable)?;
+        let open = terminal::locked(self, reference) == 0
+            || self.terminals.access.get(&reference) == Some(&Access::Hacked)
+            || (password && terminal::password_note(self, base).is_some());
+        if !self.present(reference) || !open || !self.terminal_leads_to(base, menu) {
+            return Err(Refusal::NotAvailable);
+        }
+        let unit = terminal::item(self, menu, item).and_then(|i| i.unit).ok_or(Refusal::NotAvailable)?;
+        let key = self.data.unit(unit).shared_key().clone();
+        self.party.acting_at = at;
+        let (ran, ..) = self.party_swap(guest, items, None, |g| {
+            // The guest's notes are not known here: its game listed the item with them.
+            if !terminal::listed(g, reference, menu, item, true) {
+                return false;
+            }
+            g.emit(EventKind::ResultScript { unit: key.to_string(), on: Some(reference) });
+            g.party.terminal_unit = Some(key);
+            g.run_result(unit, RunCtx { self_ref: Some(reference), action_ref: Some(FormId::PLAYER_REF), quest: None });
+            g.party.terminal_unit = None;
+            true
+        });
+        self.party.acting_at = None;
+        ran.then_some(()).ok_or(Refusal::NotAvailable)
+    }
+
+    /// Whether `menu` is terminal `base` or a sub menu its items lead to.
+    fn terminal_leads_to(&self, base: FormId, menu: FormId) -> bool {
+        let (mut seen, mut todo) = (BTreeSet::from([base]), vec![base]);
+        while let Some(t) = todo.pop() {
+            if t == menu {
+                return true;
+            }
+            todo.extend((0..terminal::item_count(self, t)).filter_map(|i| terminal::item(self, t, i)?.submenu).filter(|s| seen.insert(*s)));
+        }
+        false
+    }
+
+    /// Whether this call is a guest's terminal script acting on its user, which the guest's own
+    /// game did (module notes): it does nothing here.
+    pub(crate) fn terminal_users_own(&self, ctx: &Ctx, args: &[ArgValue]) -> bool {
+        if self.party.terminal_unit.as_ref().is_none_or(|u| *u != ctx.unit) {
+            return false;
+        }
+        if USERS_OWN.contains(&ctx.opcode) {
+            return true;
+        }
+        if ctx.opcode == START_CONVERSATION {
+            return args.first().and_then(|a| a.value()).and_then(|v| v.as_form()) == Some(FormId::PLAYER_REF.0);
+        }
+        ctx.on == Some(FormId::PLAYER_REF)
+            && self.data.table.get(ctx.opcode).is_none_or(|f| {
+                let name = f.name.to_ascii_lowercase();
+                !ON_PLAYER_RUNS.iter().any(|p| name.starts_with(p))
+            })
+    }
+}

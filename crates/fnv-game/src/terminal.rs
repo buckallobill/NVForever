@@ -301,20 +301,25 @@ pub fn items(g: &mut Game, reference: FormId, base: FormId) -> Vec<usize> {
     if !g.data.terminals.contains_key(&base) {
         return Vec::new();
     }
-    let slots = slots(g, base);
-    let mut out = Vec::new();
-    for i in 0..item_count(g, base) {
-        let Some(item) = item(g, base, i) else { continue };
-        let conds = match slots.get(i).copied().flatten() {
-            Some(k) => g.condition_list(crate::nvse_one111::ListKey::Two(base, k as i32), &item.conditions),
-            None => std::borrow::Cow::Borrowed(item.conditions.as_slice()),
-        };
-        let label = format!("terminal 0x{:08X} item {i}", base.0);
-        if g.conditions_pass(&conds, Some(reference), Some(FormId::PLAYER_REF), &label) {
-            out.push(i);
-        }
+    (0..item_count(g, base)).filter(|&i| listed(g, reference, base, i, false)).collect()
+}
+
+/// Whether item `i` of terminal `base` is listed now ([`items`]). `any_notes`: a condition on
+/// the player's notes (GetHasNote) holds whatever they are, for a co-op guest whose notes this
+/// game does not know (`crate::coop_terminal`).
+pub(crate) fn listed(g: &mut Game, reference: FormId, base: FormId, i: usize, any_notes: bool) -> bool {
+    const GET_HAS_NOTE: u16 = 0x117E;
+    let Some(item) = item(g, base, i) else { return false };
+    let conds = match slots(g, base).get(i).copied().flatten() {
+        Some(k) => g.condition_list(crate::nvse_one111::ListKey::Two(base, k as i32), &item.conditions),
+        None => std::borrow::Cow::Borrowed(item.conditions.as_slice()),
+    };
+    let label = format!("terminal 0x{:08X} item {i}", base.0);
+    let mut results = g.eval_conditions(&conds, Some(reference), Some(FormId::PLAYER_REF), &label);
+    for (c, r) in conds.iter().zip(&mut results) {
+        r.passed |= any_notes && c.opcode() == GET_HAS_NOTE;
     }
-    out
+    crate::cond::combine_results(&results)
 }
 
 /// What stands at each menu position of terminal `base` for the session: the record's
@@ -394,6 +399,10 @@ pub fn choose(g: &mut Game, reference: FormId, base: FormId, item: usize) -> Opt
     let it = self::item(g, base, item)?;
     g.terminals.back = false;
     if let Some(u) = it.unit {
+        // A co-op guest's choice changes the host's world too (`crate::coop_terminal`).
+        if g.coop_guest {
+            g.coop_ask_terminal(reference, base, item);
+        }
         g.emit(EventKind::ResultScript { unit: data.unit(u).key(), on: Some(reference) });
         g.run_result(u, RunCtx { self_ref: Some(reference), action_ref: Some(FormId::PLAYER_REF), quest: None });
     }
