@@ -3611,7 +3611,7 @@ fn stand_ins(
         }
         let x = rt.game.extra.entry(r).or_default();
         x.ai_off = true;
-        x.force_sneak = newest.has(flag::SNEAKING);
+        x.force_sneak = stand_in_sneaks(newest, p.lost);
         // What it wears, for its own disguises (`fnv_game::coop_standing`).
         let worn: Vec<FormId> = newest.worn().iter().map(|&w| FormId(w)).collect();
         if rt.game.coop_standing.worn.get(&r) != Some(&worn) {
@@ -3657,6 +3657,21 @@ fn npc_blocks(fighters: &Fighters, r: u32) -> u8 {
 fn stand_in_presence(in_world: bool, lost: bool, down: bool, loading: bool) -> (bool, bool) {
     let live = in_world && !lost && !loading;
     (live, live && !down)
+}
+
+/// A loading packet repeats the previous pose, including its old sneak flag.
+fn stand_in_sneaks(state: PlayerState, lost: bool) -> bool {
+    !lost && !state.loading() && state.has(flag::SNEAKING)
+}
+
+/// The stance to send for a guest-led companion without a body drawn on the host.
+fn undrawn_companion_sneak_flag(game: Option<&fnv_game::game::Game<'_>>, reference: u32) -> u8 {
+    let actor = FormId(reference);
+    if game.is_some_and(|g| g.coop_led(actor) && g.sneaks(actor)) {
+        npc_flag::SNEAKING
+    } else {
+        0
+    }
 }
 
 /// A host's NPCs as it draws them, for the guests (module notes).
@@ -3861,14 +3876,15 @@ fn share_npcs(
     }
     // Where the host's AI has residents without a visual pose, including in newly
     // loaded cells before their bodies have spawned.
+    let game = script.as_deref().and_then(|s| s.rt.as_ref()).map(|rt| &rt.game);
     {
         let drawn: HashSet<u32> = npcs.iter().map(|n| n.reference).collect();
         let undrawn = simulated.into_iter().filter(|u| !drawn.contains(&u.0));
-        let game = script.as_deref().and_then(|s| s.rt.as_ref()).map(|rt| &rt.game);
         for (r, base, space, feet, heading, walking) in undrawn {
             let dead = game.is_some_and(|g| g.is_dead(FormId(r)));
             let level = actor_world.as_deref().map_or(fnv_sim::zones::LevelAt::plain(0), |w| w.level(r));
             let mut flags = if walking { npc_flag::MOVING } else { 0 };
+            flags |= undrawn_companion_sneak_flag(game, r);
             flags |= if dead { npc_flag::DEAD } else { 0 };
             flags |= if knocked(r) { npc_flag::KNOCKED } else { 0 };
             flags |= if fighters.weapon(r).is_some() && fighters.pitch(r).is_some() { npc_flag::AIMING } else { 0 };
@@ -3925,16 +3941,17 @@ fn share_npcs(
     if let Some(res) = residents.as_deref() {
         for (&r, _) in coop.sent_npcs.iter().filter(|(r, _)| !sending.contains(r)) {
             let Some((space, feet, heading)) = res.walker_of(r) else { continue };
-            let dead = script.as_deref().and_then(|s| s.rt.as_ref()).is_some_and(|rt| rt.game.is_dead(FormId(r)));
+            let dead = game.is_some_and(|g| g.is_dead(FormId(r)));
             let level = actor_world.as_deref().map_or(fnv_sim::zones::LevelAt::plain(0), |w| w.level(r));
             // Its furniture as its AI has it, as for the undrawn above.
             let furniture = res.furniture_of(r).filter(|_| !dead);
+            let flags = if dead { npc_flag::DEAD } else if furniture.is_some() { npc_flag::SEATED } else { 0 };
             npcs.push(NpcState {
                 reference: r,
                 feet,
                 heading,
                 pitch: 0.0,
-                flags: if dead { npc_flag::DEAD } else if furniture.is_some() { npc_flag::SEATED } else { 0 },
+                flags: flags | undrawn_companion_sneak_flag(game, r),
                 weapon: 0,
                 attacks: coop.npc_attacks.get(&r).copied().unwrap_or(0),
                 blocks: 0,
@@ -7252,6 +7269,33 @@ mod tests {
         let json = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         let functions = fnv_script::FunctionTable::load(&path).unwrap();
         fnv_game::GameData::build(empty.lo, empty.schema, functions, &json, table)
+    }
+
+    #[test]
+    fn loading_and_lost_guests_do_not_keep_their_old_sneak_stance() {
+        let mut state = PlayerState::at(Place::Interior(1), [0.0; 3], 0.0);
+        state.flags = flag::SNEAKING;
+        assert!(stand_in_sneaks(state, false));
+        assert!(!stand_in_sneaks(state, true));
+
+        state.more |= net::more_flag::LOADING;
+        assert!(!stand_in_sneaks(state, false));
+        state.more &= !net::more_flag::LOADING;
+        assert!(stand_in_sneaks(state, false));
+        state.flags = 0;
+        assert!(!stand_in_sneaks(state, false));
+    }
+
+    #[test]
+    fn an_undrawn_guest_companion_keeps_its_sneak_flag() {
+        let mut scripts = nvf_play::script::ScriptState::over_plugins(&[]);
+        let game = &mut scripts.rt.as_mut().unwrap().game;
+        let companion = FormId(0x100);
+        game.coop_party.claim(companion, 7).unwrap();
+        game.extra.entry(companion).or_default().force_sneak = true;
+        assert_eq!(undrawn_companion_sneak_flag(Some(game), companion.0), npc_flag::SNEAKING);
+        game.extra.entry(companion).or_default().force_sneak = false;
+        assert_eq!(undrawn_companion_sneak_flag(Some(game), companion.0), 0);
     }
 
     /// A creature killed on the host gets its death item in the real simulation world,

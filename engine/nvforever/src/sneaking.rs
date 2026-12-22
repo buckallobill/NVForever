@@ -49,7 +49,8 @@ struct SneakStats {
     no_clips: std::collections::BTreeSet<u32>,
 }
 
-fn crouch(script: Option<Res<ScriptState>>, mut actors: Query<(&ActorRig, &mut Locomotion)>, mut stats: ResMut<SneakStats>) {
+// The guest's network update owns the stance of the host's NPCs.
+fn crouch(script: Option<Res<ScriptState>>, mut actors: Query<(&ActorRig, &mut Locomotion), Without<crate::coop::Remote>>, mut stats: ResMut<SneakStats>) {
     let Some(game) = script.as_deref().and_then(|s| s.rt.as_ref()).map(|rt| &rt.game) else { return };
     for (rig, mut lo) in &mut actors {
         let id = FormId(rig.reference);
@@ -73,5 +74,46 @@ fn crouch(script: Option<Res<ScriptState>>, mut actors: Query<(&ActorRig, &mut L
 fn report(mut exit: MessageReader<AppExit>, stats: Res<SneakStats>) {
     if exit.read().next().is_some() {
         info!("sneaking summary: actors crouched {} times and stood up {} times; {} asked to sneak without sneaking clips", stats.crouched, stats.stood, stats.no_clips.len());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::locomotion::ClipSet;
+    use std::sync::Arc;
+
+    #[test]
+    fn guest_crouch_keeps_the_hosts_replicated_stance() {
+        let mut app = App::new();
+        app.insert_resource(ScriptState::over_plugins(&[]))
+            .init_resource::<SneakStats>()
+            .add_systems(Update, crouch);
+
+        let mut spawn_crouched = |reference| {
+            let clips = Arc::new(ClipSet::default());
+            let mut lo = Locomotion::new(clips.clone(), 0.0);
+            lo.sneak = Some(clips);
+            lo.set_sneaking(true);
+            app.world_mut().spawn((
+                ActorRig {
+                    reference,
+                    base: 1,
+                    body: 1,
+                    skeleton: String::new(),
+                    skel: default(),
+                    nodes: Vec::new(),
+                    base_scale: 1.0,
+                },
+                lo,
+            )).id()
+        };
+        let remote = spawn_crouched(0x100);
+        let local = spawn_crouched(0x101);
+        app.world_mut().entity_mut(remote).insert(crate::coop::Remote);
+        app.update();
+
+        assert!(app.world().get::<Locomotion>(remote).unwrap().sneaking);
+        assert!(!app.world().get::<Locomotion>(local).unwrap().sneaking);
     }
 }
