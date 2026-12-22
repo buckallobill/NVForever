@@ -152,6 +152,10 @@ struct Opts {
     hello_flags: u16,
     /// A trade topic (its result opens the barter menu).
     trade: bool,
+    /// The trade line is flagged Goodbye, as a vendor's usually is.
+    goodbye_trade: bool,
+    /// The unflagged trade line is the clerk's answer to the GOODBYE topic.
+    trade_is_goodbye_topic: bool,
     /// A question with a yes of its own (a line's own choices).
     submenu: bool,
     /// The greeting is for whoever carries the key: no one else is greeted at all.
@@ -172,7 +176,7 @@ struct Opts {
 }
 
 fn plugin_bytes(o: Opts) -> Vec<u8> {
-    let Opts { hello_flags, trade, submenu, hello_needs_key, intercom, no_repair, farewell, companion, hello_story } = o;
+    let Opts { hello_flags, trade, goodbye_trade, trade_is_goodbye_topic, submenu, hello_needs_key, intercom, no_repair, farewell, companion, hello_story } = o;
     let misc = |id: u32, edid: &str| record(b"MISC", 0, id, &[sub(b"EDID", z(edid)), sub(b"DATA", [1i32.to_le_bytes(), 0f32.to_le_bytes()].concat())]);
     let qust = record(
         b"QUST",
@@ -188,7 +192,14 @@ fn plugin_bytes(o: Opts) -> Vec<u8> {
     let repair = unit(0, &[le16(0x1C), le16(1), st(SHOW_REPAIR_MENU, &le16(0))].concat(), &[], &[FormId::PLAYER_REF.0]);
     // A vendor's trade: its result opens the barter menu, which a guest runs on its own game.
     let barter = unit(0, &[le16(0x1C), le16(1), st(SHOW_BARTER_MENU, &le16(0))].concat(), &[], &[FormId::PLAYER_REF.0]);
-    let trade_topic = if trade { topic(T_TRADE, "TestTrade", topic_type::TOPIC, 2, info(I_TRADE, 0, "Let's trade", vec![], barter)) } else { Vec::new() };
+    let trade_line = info(I_TRADE, if goodbye_trade { info_flag::GOODBYE } else { 0 }, "Let's trade", vec![], barter);
+    let (goodbye_line, trade_topic) = if trade_is_goodbye_topic {
+        (trade_line, Vec::new())
+    } else {
+        let bye = info(I_BYE, info_flag::GOODBYE, "Bye", vec![], unit(0, &[], &[], &[]));
+        let trade_topic = if trade { topic(T_TRADE, "TestTrade", topic_type::TOPIC, 2, trade_line) } else { Vec::new() };
+        (bye, trade_topic)
+    };
     let ask = if submenu {
         [
             topic(T_ASK, "TestAsk", topic_type::TOPIC, 2, info(I_ASK, 0, "Will you help?", vec![sub(b"TCLT", u32b(T_YES))], unit(0, &[], &[], &[]))),
@@ -204,7 +215,7 @@ fn plugin_bytes(o: Opts) -> Vec<u8> {
     let farewell = if farewell { topic(T_FAREWELL, "TestFarewell", topic_type::TOPIC, top_level, info(I_FAREWELL, info_flag::GOODBYE, "See you", vec![], unit(0, &[], &[], &[]))) } else { Vec::new() };
     let dial = [
         topic(GREETING, "GREETING", topic_type::TOPIC, 0, info(I_HELLO, hello_flags, "Welcome", hello_conds(hello_needs_key, hello_story), unit(0, &[], &[], &[]))),
-        topic(GOODBYE, "GOODBYE", topic_type::CONVERSATION, 0, info(I_BYE, info_flag::GOODBYE, "Bye", vec![], unit(0, &[], &[], &[]))),
+        topic(GOODBYE, "GOODBYE", topic_type::CONVERSATION, 0, goodbye_line),
         topic(T_DELIVER, "TestDeliver", topic_type::TOPIC, top_level, info(I_DELIVER, 0, "Here is the key", vec![carries(KEY)], deliver)),
         topic(T_CHAT, "TestChat", topic_type::TOPIC, top_level, info(I_CHAT, 0, "Nice weather", vec![], unit(0, &[], &[], &[]))),
         topic(T_SPEECH, "TestSpeech", topic_type::TOPIC, top_level, info(I_SPEECH, 0, "Let me persuade you", vec![speaks_well()], unit(0, &[], &[], &[]))),
@@ -1286,6 +1297,49 @@ fn a_party_guest_sends_a_companions_hire_line_over_the_companions_wire() {
     // The host runs it as the companions' wire does: the guest leads the clerk.
     assert_eq!(host.coop_companion_line(HIRER, clerk(), FormId(I_HIRE)), Ok(true));
     assert_eq!(host.coop_party.leader_of(clerk()), Some(HIRER));
+}
+
+#[test]
+fn a_guests_goodbye_trade_line_opens_the_barter_on_its_own_screen_and_ends_the_talk() {
+    // #8568: a vendor's trade line carries the Goodbye flag, so it was asked of the host and the
+    // barter menu opened on the host's screen.
+    check_guest_goodbye_trade(Opts { trade: true, goodbye_trade: true, no_repair: true, ..Opts::default() });
+}
+
+#[test]
+fn an_unflagged_goodbye_topic_trade_also_releases_the_vendor() {
+    // The topic ends the conversation even though its line has no Goodbye flag.
+    check_guest_goodbye_trade(Opts { trade_is_goodbye_topic: true, no_repair: true, ..Opts::default() });
+}
+
+fn check_guest_goodbye_trade(opts: Opts) {
+    let f = fixture_opts(opts);
+    let (mut host, stand_in) = host_with_guest(&f, 100.0);
+    let next_guest = host.world.place(FormId::PLAYER_BASE, Some(FormId(CELL)), [120.0, 0.0, 0.0], [0.0; 3], 1).unwrap();
+    let mut guest = talking(&f, &mut host, stand_in);
+    let at = shown(&guest).iter().position(|i| *i == FormId(I_TRADE)).expect("the trade is offered");
+    guest.choose(at).unwrap();
+    assert!(guest.party.out.is_empty(), "nothing is asked of the host: {:?}", guest.party.out);
+    let mark = guest.events.len();
+    for _ in 0..8 {
+        if guest.dialogue.as_ref().is_some_and(|c| c.line.is_some()) {
+            guest.skip_response();
+        }
+    }
+    assert!(guest.events[mark..].iter().any(|e| matches!(e.kind, EventKind::MenuOpened { menu } if menu == menus::BARTER)), "the barter opens here");
+    assert!(guest.dialogue.is_none(), "the Goodbye line ended the talk");
+    assert_eq!(guest.party.out, vec![Request::Leave], "the guest sends exactly one Leave and no Pick");
+    assert_eq!(guest.menu, Some(menus::BARTER), "the menu stays open after the talk");
+    assert!(host.events.iter().all(|e| !matches!(e.kind, EventKind::MenuOpened { menu } if menu == menus::BARTER)), "the host never opened barter");
+
+    let open_for_next = |host: &mut Game| host.party_open(2, Some(next_guest), &items(&[]), clerk());
+    assert_eq!(open_for_next(&mut host).then, Then::Refused(Refusal::Busy));
+    for request in std::mem::take(&mut guest.party.out) {
+        assert_eq!(request, Request::Leave);
+        assert!(host.party_leave(1));
+    }
+    assert!(matches!(open_for_next(&mut host).then, Then::Choices { .. }));
+    assert_eq!(guest.menu, Some(menus::BARTER));
 }
 
 /// #8918: a story greeting the host gives a guest beside the NPC while the host stands
