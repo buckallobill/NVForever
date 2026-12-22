@@ -457,7 +457,7 @@ pub(super) fn update(
                 fresh.0 = true;
                 live.0 = true;
                 pip.live = true;
-                info!("pipboy glance: up, {} {}", pip.page.title(), pip.page.tabs()[pip.tab()]);
+                info!("pipboy glance: up, {} {}", pip.page.title(), pip.page.tab_name(pip.tab()));
             }
             Err(e) => warn!("pipboy glance: the inventory cannot be read: {e}"),
         }

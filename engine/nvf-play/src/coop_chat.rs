@@ -553,7 +553,7 @@ impl Chat {
 
 // ---- in the game ----------------------------------------------------------------------
 
-/// The most messages kept for the chat line's look back (and later the Social tab's list)
+/// The most messages kept for the chat line and the Social tab
 /// [design: a long evening's talk; the log file keeps every one].
 pub const HISTORY_MAX: usize = 1000;
 /// The messages shown over the chat line while it is open [design].
@@ -566,6 +566,14 @@ pub struct ChatLine {
     pub text: String,
     /// The most characters the line takes: the host's limit, as the lobby says it.
     pub limit: usize,
+    /// The Chat control's key as bound (for the Pip-Boy Social tab's hint).
+    pub key: Option<KeyCode>,
+    /// The Chat control's mouse binding, used for the Social hint if no key is assigned.
+    pub mouse: Option<MouseButton>,
+    /// The Pip-Boy Social tab's Chat hint was clicked: the line opens there.
+    pub ask_open: bool,
+    /// The line is open on the Pip-Boy's Social tab, drawn in its pane (not at the screen's foot).
+    pub in_pipboy: bool,
     /// Lines sent since [`net`] last ran.
     sent: Vec<String>,
 }
@@ -585,11 +593,13 @@ impl ChatLine {
 
     fn close(&mut self) {
         self.open = false;
+        self.ask_open = false;
+        self.in_pipboy = false;
         self.text.clear();
     }
 
     fn has_pending(&self) -> bool {
-        self.open || !self.text.is_empty() || !self.sent.is_empty()
+        self.ask_open || self.open || !self.text.is_empty() || !self.sent.is_empty()
     }
 
     fn clear_pending(&mut self) {
@@ -623,12 +633,19 @@ fn social_busy(social: Option<&crate::coop_social::Social>) -> bool {
 
 /// What can keep the chat line shut: an open menu, a social question on screen, another text box.
 type LineGates<'w> = (Option<Res<'w, crate::menu::ActiveMenu>>, Option<Res<'w, crate::coop_social::Social>>, Option<Res<'w, crate::bindings::KeyboardCapture>>);
+/// What can sit over the Pip-Boy: the pause menu, a message box (a script's, the stats tiles', the held-key flag).
+type PipCovers<'w> = (Option<Res<'w, crate::pause::Paused>>, Option<Res<'w, crate::script::ScriptState>>, Option<Res<'w, crate::tiles::stats_menu::StatsTiles>>, Option<Res<'w, crate::pipboy::KeysTaken>>);
+
+/// Whether the Social tab is the page the keys reach: the Pip-Boy up on its DATA page's Social
+/// tab, with nothing over it (the pause menu, a message box).
+fn social_tab_live(p: &crate::pipboy::PipBoy, paused: bool, covered: bool) -> bool {
+    p.open() && p.social && p.page == crate::pipboy::Page::Data && p.tab() == crate::pipboy::Page::SOCIAL_TAB && !paused && !covered
+}
 /// What the chat band's words are drawn with: the game's font and its image store.
 type FontParams<'w> = (Option<Res<'w, nvf_assets::GameData>>, Option<Res<'w, bevy::image::CompressedImageFormatSupport>>, ResMut<'w, Assets<Image>>);
 
-/// The Chat control opens the line (in a negotiated session, playing, no menu or question up);
-/// while it is open the typed text is its own, Enter sends, Escape drops, Backspace takes a
-/// letter back, and no key press this frame reaches the game.
+/// Open the chat line in play or on the Social tab. While typing, consume the keys
+/// before the game or the Pip-Boy sees them.
 #[allow(clippy::too_many_arguments)]
 fn type_line(
     mut typed: MessageReader<bevy::input::keyboard::KeyboardInput>,
@@ -638,22 +655,37 @@ fn type_line(
     tables: Option<Res<crate::coop_tables::Tables>>,
     state: Option<Res<State<crate::PlayState>>>,
     (active, social, capture): LineGates,
+    (pip, covers): (Option<Res<crate::pipboy::PipBoy>>, PipCovers),
 ) {
     use bevy::input::keyboard::Key;
     let events: Vec<_> = typed.read().filter(|k| k.state.is_pressed()).cloned().collect();
     let in_session = crate::coop_tables::Tables::in_session(tables.as_deref()) && tables.as_deref().is_some_and(|t| t.chat);
     let playing = state.as_deref().is_some_and(|s| *s.get() == crate::PlayState::Playing);
+    let binding = bindings.as_deref().map(|b| b.get(crate::bindings::Control::Chat)).unwrap_or_default();
+    if (line.key, line.mouse) != (binding.key, binding.mouse) {
+        line.key = binding.key;
+        line.mouse = binding.mouse;
+    }
+    // The Pip-Boy up on its DATA page's Social tab (`crate::pipboy::Page::SOCIAL_TAB`).
+    let (paused, script, tiles, taken) = covers;
+    let covered = taken.as_deref().is_some_and(|t| t.held_for_message())
+        || crate::pipboy::box_holds_keys(script.as_deref().and_then(|s| s.rt.as_ref()).map(|rt| &rt.game), tiles.as_deref());
+    let social_tab = pip.as_deref().is_some_and(|p| social_tab_live(p, paused.as_deref().is_some_and(|p| p.0), covered));
+    let asked = std::mem::take(&mut line.ask_open);
     if !line.open {
-        let free = in_session && playing && active.as_deref().is_none_or(|a| a.0.is_none()) && !capture.as_deref().is_some_and(|c| c.0) && !social_busy(social.as_deref());
-        if free && crate::bindings::binding_just_pressed(bindings.as_deref(), crate::bindings::Control::Chat, |k| keys.just_pressed(k), |m| mouse.just_pressed(m)) {
+        let free = playing && active.as_deref().is_none_or(|a| a.0.is_none());
+        let pressed = crate::bindings::binding_just_pressed(bindings.as_deref(), crate::bindings::Control::Chat, |k| keys.just_pressed(k), |m| mouse.just_pressed(m));
+        if in_session && !capture.as_deref().is_some_and(|c| c.0) && !social_busy(social.as_deref())
+            && ((free && pressed) || (social_tab && (pressed || asked))) {
             line.open = true;
+            line.in_pipboy = social_tab;
             line.text.clear();
-            info!("co-op chat: line open");
+            info!("co-op chat: line open{}", if social_tab { " (Pip-Boy Social tab)" } else { "" });
             keys.clear();
         }
         return;
     }
-    if !in_session || !playing {
+    if !in_session || if line.in_pipboy { !social_tab } else { !playing } {
         line.close();
         return;
     }
@@ -812,6 +844,11 @@ fn net(
     }
 }
 
+/// A message as the chat's lists show it: "Name: text", the sender named by `name`.
+pub fn shown_text(m: &Message, name: &dyn Fn(u8) -> String) -> String {
+    format!("{}: {}", name(m.from), m.text)
+}
+
 /// The chat line's root on the screen.
 #[derive(Component)]
 struct LineRoot;
@@ -830,8 +867,9 @@ fn draw_line(
     mut last: Local<Option<(Vec<String>, Entity)>>,
 ) {
     use crate::interface::{amber, at, face as make_face, plain_font, set_line, FONT_FILES};
-    let want: Option<Vec<String>> = line.open.then(|| {
-        let mut rows: Vec<String> = chat.history().iter().rev().take(LINE_HISTORY).rev().map(|m| format!("{}: {}", tables.as_deref().map_or_else(|| m.from.to_string(), |t| t.name(m.from)), m.text)).collect();
+    // On the Pip-Boy's Social tab its pane draws the line (`crate::pipboy::data`).
+    let want: Option<Vec<String>> = (line.open && !line.in_pipboy).then(|| {
+        let mut rows: Vec<String> = chat.history().iter().rev().take(LINE_HISTORY).rev().map(|m| shown_text(m, &|id| tables.as_deref().map_or_else(|| id.to_string(), |t| t.name(id)))).collect();
         rows.push(format!("{} {}_", fnv_util::words::tr("Say:"), line.text));
         rows
     });
@@ -875,6 +913,24 @@ fn draw_line(
 
 #[cfg(test)]
 mod tests {
+
+    fn social_pip() -> crate::pipboy::PipBoy {
+        let mut p = crate::pipboy::PipBoy::default();
+        p.phase = crate::pipboy::Phase::Up;
+        p.page = crate::pipboy::Page::Data;
+        p.social = true;
+        p.tabs[crate::pipboy::Page::Data.index()] = crate::pipboy::Page::SOCIAL_TAB;
+        p
+    }
+
+    /// The Chat key only reaches the Social tab when nothing sits over the Pip-Boy.
+    #[test]
+    fn social_tab_gives_way_to_pause_and_message_boxes() {
+        let p = social_pip();
+        assert!(social_tab_live(&p, false, false));
+        assert!(!social_tab_live(&p, true, false), "the pause menu is over the tab");
+        assert!(!social_tab_live(&p, false, true), "a message box is over the tab");
+    }
     use super::*;
 
     /// `blob` as the host sends it on: its sender written in.
@@ -1391,6 +1447,27 @@ mod tests {
         let line = app.world().resource::<ChatLine>();
         assert!(!line.open);
         assert_eq!(line.sent, ["hi"]);
+    }
+
+    /// The typing system itself, with the Social tab up: the Chat key opens the line in the
+    /// pane, and does nothing (and stays the cover's) under the pause menu or a message box.
+    #[test]
+    fn the_chat_key_on_the_social_tab_is_left_to_what_covers_it() {
+        let press = |paused: bool, boxed: bool| {
+            let mut app = line_app(true, true);
+            let mut taken = crate::pipboy::KeysTaken::default();
+            if boxed {
+                taken.hold_for_message();
+            }
+            app.insert_resource(State::new(crate::PlayState::Menu)).insert_resource(social_pip()).insert_resource(crate::pause::Paused(paused)).insert_resource(taken);
+            app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::KeyY);
+            app.update();
+            let line = app.world().resource::<ChatLine>();
+            (line.open && line.in_pipboy, app.world().resource::<ButtonInput<KeyCode>>().just_pressed(KeyCode::KeyY))
+        };
+        assert_eq!(press(false, false), (true, false), "the line opens and takes the key");
+        assert_eq!(press(true, false), (false, true), "the pause menu keeps its key");
+        assert_eq!(press(false, true), (false, true), "the message box keeps its key");
     }
 
     #[test]

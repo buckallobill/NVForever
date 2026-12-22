@@ -3106,7 +3106,7 @@ fn keys(
             let tab = tab.unwrap_or(pip.tabs[page.index()]);
             pip.open_at = Some((page, tab));
             inventory.write(crate::menu::OpenInventory);
-            info!("tweaks: Pip-Boy opened on {} tab {} (key)", page.title(), page.tabs()[tab]);
+            info!("tweaks: Pip-Boy opened on {} tab {} (key)", page.title(), page.tab_name(tab));
         }
     }
     if input.just_pressed(Control::SmoothCamera) {
