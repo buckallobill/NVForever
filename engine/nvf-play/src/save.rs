@@ -50,8 +50,8 @@
 //!   the world, quests and time are the guest's own, the inventory, values, level, XP and
 //!   perks are what it has now. So a guest loads back into its own game where it left it,
 //!   with what it gained in the other world. The engine's part is its own game's too,
-//!   apart from the view, sneak, run, flashlight and the magazine in hand. Outside co-op
-//!   nothing asks for it, and saves are written as before [design].
+//!   apart from the view, sneak, run, flashlight, magazine, loaded ammunition type and
+//!   remembered ammunition choices. Outside co-op saves are written as before [design].
 //!
 //! The random numbers are not restored as saved: a load re-seeds them, so a reload does
 //! not replay the same rolls (design §5 q3); test aid `NVF_PLAY_TEST_SAVE_SAME_ROLLS=1`
@@ -1514,7 +1514,10 @@ fn guest_engine(solo: &EngineSnapshot, live: &EngineSnapshot, now: &mut fnv_game
     let mut found = std::mem::take(&mut now.claims.markers);
     found.extend(found_here.iter().map(|&f| fnv_sim::FormId(f)));
     carry_found_markers(&mut e, found);
-    (e.third_person, e.distance, e.sneak, e.always_run, e.flashlight, e.magazine) = (live.third_person, live.distance, live.sneak, live.always_run, live.flashlight, live.magazine);
+    (e.third_person, e.distance, e.sneak, e.always_run, e.flashlight) = (live.third_person, live.distance, live.sneak, live.always_run, live.flashlight);
+    e.magazine = live.magazine;
+    e.magazine_ammo = live.magazine_ammo;
+    e.chosen_ammo.clone_from(&live.chosen_ammo);
     e
 }
 
@@ -1947,6 +1950,60 @@ mod tests {
         assert_eq!(found_of(&e), vec![0x10, 0x30], "the host's 0x20 is not the guest's");
         // Carried once: not left in the character for the next load to replay too.
         assert!(now.claims.markers.is_empty());
+    }
+
+    #[test]
+    fn a_guests_save_keeps_the_live_magazine_and_ammo_choices() {
+        let solo = EngineSnapshot {
+            magazine: Some((0x10, 8)),
+            magazine_ammo: Some(0x20),
+            chosen_ammo: [(0x10, 0x20), (0x11, 0x22)].into(),
+            active_quest: Some(0x30),
+            ..EngineSnapshot::default()
+        };
+        let live = EngineSnapshot {
+            magazine: Some((0x10, 3)),
+            magazine_ammo: Some(0x21),
+            chosen_ammo: [(0x10, 0x21), (0x12, 0x23)].into(),
+            active_quest: Some(0x31),
+            ..EngineSnapshot::default()
+        };
+        let mut now = fnv_game::game::PlayerState::default();
+        let saved = guest_engine(&solo, &live, &mut now, &Default::default());
+        assert_eq!(saved.magazine, live.magazine);
+        assert_eq!(saved.magazine_ammo, live.magazine_ammo);
+        assert_eq!(saved.chosen_ammo, live.chosen_ammo);
+        assert_eq!(saved.active_quest, solo.active_quest);
+    }
+
+    #[test]
+    fn a_guests_save_clears_ammo_state_absent_from_the_visit() {
+        let solo = EngineSnapshot {
+            magazine: Some((0x10, 8)),
+            magazine_ammo: Some(0x20),
+            chosen_ammo: [(0x10, 0x20)].into(),
+            ..EngineSnapshot::default()
+        };
+        let live = EngineSnapshot::default();
+        let mut now = fnv_game::game::PlayerState::default();
+        let saved = guest_engine(&solo, &live, &mut now, &Default::default());
+        assert_eq!(saved.magazine, None);
+        assert_eq!(saved.magazine_ammo, None);
+        assert!(saved.chosen_ammo.is_empty());
+    }
+
+    #[test]
+    fn a_guests_save_remembers_ammo_even_without_a_weapon_in_hand() {
+        let solo = EngineSnapshot::default();
+        let live = EngineSnapshot {
+            chosen_ammo: [(0x10, 0x21)].into(),
+            ..EngineSnapshot::default()
+        };
+        let mut now = fnv_game::game::PlayerState::default();
+        let saved = guest_engine(&solo, &live, &mut now, &Default::default());
+        assert_eq!(saved.magazine, None);
+        assert_eq!(saved.magazine_ammo, None);
+        assert_eq!(saved.chosen_ammo, live.chosen_ammo);
     }
 
     /// A failed save says so in the corner, by kind, with a short reason (#3147).
