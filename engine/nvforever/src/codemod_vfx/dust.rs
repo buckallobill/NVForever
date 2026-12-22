@@ -91,7 +91,7 @@ impl Pool {
                 },
                 extension: default(),
             }));
-            let mat = materials.get_mut(&material).expect("pool holds a strong material handle");
+            let mut mat = materials.get_mut(&material).expect("pool holds a strong material handle");
             mat.base.base_color = Color::linear_rgba(rgb.r, rgb.g, rgb.b, 0.0);
             mat.extension.params.scalars.w = (size * 0.32).max(0.1);
             let entity = commands.spawn((
@@ -133,7 +133,7 @@ impl Pool {
                 tf.rotation = rotation;
                 tf.scale = Vec3::splat(s.size * (1.0 + 1.2 * t));
             }
-            if let Some(mat) = materials.get_mut(&s.material) {
+            if let Some(mut mat) = materials.get_mut(&s.material) {
                 let fade = (t * 8.0).min(1.0) * (1.0 - t).powi(2);
                 mat.base.base_color.set_alpha(s.opacity * fade);
             }
