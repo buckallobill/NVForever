@@ -761,7 +761,7 @@ Gameplay, Progression and Social tabs (the pause menu's Lobby entry, between Co-
 
 ### `coop-voice-mode`: Talk mode
 
-- On the page: Push to Talk sends while its control is held (B at first; rebind Voice: Push to Talk in Controls).
+- On the page: Push to Talk sends while its control is held (B at first; on a controller, bind a button to Voice: Push to Talk in Controls).
   Open Mic sends while you speak.
 - Its choices: Push to Talk (the default), Open Mic. The Push to Talk control starts on B
   (V is the original's V.A.T.S. key and a control never shares its key).

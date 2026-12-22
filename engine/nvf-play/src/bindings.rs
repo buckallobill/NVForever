@@ -3120,6 +3120,56 @@ mod tests {
         assert_eq!(back.get(Control::Chat), y);
     }
 
+    /// Push to Talk takes a controller binding of any kind and keeps it in the INI (#9351); an INI
+    /// with no controller line for it leaves it unbound, so it never opens on a button another
+    /// control uses.
+    #[test]
+    fn push_to_talk_takes_a_controller_binding_and_keeps_it_in_the_ini() {
+        use GamepadButton::*;
+        let ptt = Control::VoicePushToTalk;
+        assert_eq!(Bindings::game_defaults().pad_binding(ptt), None, "no controller input is free for a default");
+        for bind in [PadBinding::Press(PadInput::Button(RightThumb)), PadBinding::Hold(Select), PadBinding::Combo { modifier: LeftTrigger, button: RightThumb }] {
+            let mut b = Bindings::game_defaults();
+            b.rebind_pad_binding(ptt, bind);
+            assert_eq!(b.pad_binding(ptt), Some(bind));
+            let text = with_controls("", &b);
+            let mut back = Bindings::game_defaults();
+            let mut bad = Vec::new();
+            read_controls(&text, &mut back, &mut bad);
+            assert!(bad.is_empty(), "{bad:?}");
+            assert_eq!(back.pad_binding(ptt), Some(bind), "{text}");
+            // Another control's binding that was on it is handed on, never shared.
+            assert!(back.pad_bindings().iter().all(|(c, x)| *x != bind || *c == ptt), "{bind:?} is no other control's too");
+        }
+        // An INI written before this has no line for it under [Controller]: still unbound.
+        let old: String = with_controls("", &Bindings::game_defaults()).lines().filter(|l| !l.starts_with("Voice: Push to Talk=None")).map(|l| format!("{l}\n")).collect();
+        let mut back = Bindings::game_defaults();
+        read_controls(&old, &mut back, &mut Vec::new());
+        assert_eq!(back.pad_binding(ptt), None);
+    }
+
+    /// Every controller input (the buttons, the D-pad, the left stick's directions; Start is the
+    /// pause menu's) is one control's by default, none twice and none overlapping, so a new
+    /// control has no free input to start on: Push to Talk, like Ping and Emote, starts
+    /// unbound on a controller and is bound under Controls (#9351; docs/design/controller.md §2).
+    #[test]
+    fn the_default_controller_inputs_are_all_used_once_and_clash_nowhere() {
+        let b = Bindings::game_defaults();
+        assert_eq!(overlaps(&b), Vec::new());
+        let presses: Vec<PadInput> = b.pad_bindings().into_iter().filter_map(|(_, x)| match x {
+            PadBinding::Press(p) => Some(p),
+            _ => None,
+        }).collect();
+        for (i, p) in presses.iter().enumerate() {
+            assert!(!presses[i + 1..].contains(p), "{p:?} is a default of two controls");
+        }
+        for (p, name) in crate::pad::PAD_NAMES {
+            if !crate::pad::RESERVED_PAD.contains(p) {
+                assert!(presses.contains(p), "{name} is free: a default for Push to Talk could go there");
+            }
+        }
+    }
+
     /// Photo Mode's one binding, its opener (#3634, the maintainer's decision): no key and no
     /// controller button until the player binds them; kept in the INI as the others are.
     #[test]
