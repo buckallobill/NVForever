@@ -173,6 +173,8 @@ struct Opts {
     intro_hire: bool,
     /// The introduction is said only to whoever carries the key.
     intro_needs_key: bool,
+    /// The introduction is said only before the stage its own result sets.
+    intro_before_stage: bool,
     /// The introduction offers no choice: it goes on, as its follow-up (TCFU), to a
     /// greeting line that offers the hire (as Veronica's introduction goes on through a
     /// follow-up toward her hire, #8570).
@@ -184,7 +186,7 @@ struct Opts {
 }
 
 fn plugin_bytes(o: Opts) -> Vec<u8> {
-    let Opts { hello_flags, trade, submenu, hello_needs_key, intercom, no_repair, farewell, companion, intro_hire, intro_needs_key, intro_follow_up, hello_story } = o;
+    let Opts { hello_flags, trade, submenu, hello_needs_key, intercom, no_repair, farewell, companion, intro_hire, intro_needs_key, intro_before_stage, intro_follow_up, hello_story } = o;
     let misc = |id: u32, edid: &str| record(b"MISC", 0, id, &[sub(b"EDID", z(edid)), sub(b"DATA", [1i32.to_le_bytes(), 0f32.to_le_bytes()].concat())]);
     let qust = record(
         b"QUST",
@@ -218,6 +220,9 @@ fn plugin_bytes(o: Opts) -> Vec<u8> {
         let mut conds = vec![sub(if intro_follow_up { b"TCFU" } else { b"TCLT" }, u32b(if intro_follow_up { I_WELCOME } else { T_HIRE }))];
         if intro_needs_key {
             conds.push(carries(KEY));
+        }
+        if intro_before_stage {
+            conds.push(on_speaker(0x00, 0.0, GET_STAGE, QC));
         }
         let mut lines = info(I_INTRO, info_flag::SAY_ONCE, "Haven't seen you before", conds, unit(0, &set_stage(1, 10), &[], &[QC]));
         if intro_follow_up {
@@ -1357,6 +1362,66 @@ fn a_first_hire_after_a_party_talk_walked_to_it_runs_nothing_again() {
     assert_eq!(host.coop_companion_line(HIRER, clerk(), FormId(I_HIRE)), Ok(true));
     let results = host.events[events..].iter().filter(|e| matches!(e.kind, EventKind::ResultScript { .. })).count();
     assert_eq!(results, 1, "only the hire's result ran: {:?}", &host.events[events..]);
+}
+
+#[test]
+fn a_party_hire_stands_though_its_introduction_closed_the_way_for_a_new_talk() {
+    let f = fixture_opts(Opts { companion: true, intro_hire: true, intro_before_stage: true, ..Opts::default() });
+    let (mut host, hirer, _other) = host_with_two_guests(&f);
+    let r = open(&mut host, hirer, &[]);
+    assert!(choices(&r).contains(&FormId(I_HIRE)), "{:?}", r.then);
+    assert_eq!(stage(&host), 10);
+    // The introduction's own condition fails now: no new talk leads to the hire, and no
+    // other guest is offered it. The guest in the talk that offers it still is.
+    assert_eq!(host.coop_hire_way(clerk(), FormId(I_HIRE)), None);
+    assert!(host.coop_offers_for(OTHER, clerk()).is_empty());
+    assert_eq!(host.coop_offers_for(HIRER, clerk()), vec![FormId(I_HIRE)]);
+    // Its pick comes over the companions' wire; the talk may be let go before it is read.
+    assert!(host.party_leave(1));
+    let events = host.events.len();
+    assert_eq!(host.coop_companion_line(HIRER, clerk(), FormId(I_HIRE)), Ok(true));
+    let results = host.events[events..].iter().filter(|e| matches!(e.kind, EventKind::ResultScript { .. })).count();
+    assert_eq!(results, 1, "only the hire's result ran: {:?}", &host.events[events..]);
+    assert_eq!(host.coop_party.leader_of(clerk()), Some(HIRER));
+}
+
+#[test]
+fn a_new_party_talk_that_does_not_offer_the_hire_takes_it_back() {
+    let f = fixture_opts(Opts { companion: true, intro_hire: true, intro_before_stage: true, ..Opts::default() });
+    let (mut host, hirer, _other) = host_with_two_guests(&f);
+    open(&mut host, hirer, &[]);
+    assert!(host.party_leave(1));
+    let r = open(&mut host, hirer, &[]);
+    assert!(!choices(&r).contains(&FormId(I_HIRE)), "greeted without the introduction: {:?}", r.then);
+    assert!(host.coop_offers_for(HIRER, clerk()).is_empty());
+    assert!(host.coop_companion_line(HIRER, clerk(), FormId(I_HIRE)).is_err());
+    assert!(!host.is_teammate(clerk()), "not hired");
+}
+
+#[test]
+fn a_hire_only_one_of_two_ways_to_a_line_teaches_is_found_that_way() {
+    // Both questions lead to the same answer; only the second teaches the hire topic.
+    let mut f = fixture_opts(Opts { companion: true, submenu: true, intro_hire: true, ..Opts::default() });
+    f.data.top_level.clear();
+    f.data.infos.get_mut(&FormId(I_INTRO)).unwrap().choices = vec![FormId(T_ASK), FormId(T_CHAT)];
+    let chat = f.data.infos.get_mut(&FormId(I_CHAT)).unwrap();
+    chat.choices = vec![FormId(T_YES)];
+    chat.add_topics = vec![FormId(T_HIRE)];
+    let (mut host, _hirer, _other) = host_with_two_guests(&f);
+    assert_eq!(host.coop_hire_way(clerk(), FormId(I_HIRE)), Some(vec![FormId(I_INTRO), FormId(I_CHAT), FormId(I_YES)]));
+}
+
+#[test]
+fn a_top_level_hire_topic_is_answered_as_the_list_answers_it_though_a_link_from_names_it() {
+    let mut f = companion_fixture();
+    f.data.top_level.retain(|&t| t == FormId(T_HIRE));
+    f.data.linked_from.insert(FormId(GREETING), vec![FormId(T_HIRE)]);
+    f.data.topics.get_mut(&FormId(T_HIRE)).unwrap().push(FormId(I_CHAT));
+    let linked = f.data.infos.get_mut(&FormId(I_CHAT)).unwrap();
+    linked.link_from.push(FormId(GREETING));
+    linked.topic = Some(FormId(T_HIRE));
+    let (mut host, _hirer, _other) = host_with_two_guests(&f);
+    assert_eq!(host.coop_hire_way(clerk(), FormId(I_HIRE)), Some(vec![FormId(I_HELLO)]));
 }
 
 #[test]

@@ -411,11 +411,16 @@ impl<'a> Game<'a> {
     /// function's `is_ok`, so the editor's debugger ([`Game::explain_topic`]) can never
     /// disagree with the game (docs/design/editor.md §14.3).
     pub(crate) fn line_verdict(&mut self, speaker: FormId, listener: Option<FormId>, info: FormId, says: Says) -> Result<Vec<CondResult>, Blocked> {
+        self.line_verdict_after(speaker, listener, info, says, false)
+    }
+
+    /// [`Game::line_verdict`]; with `spent`, as if a Say Once line had not been said yet.
+    fn line_verdict_after(&mut self, speaker: FormId, listener: Option<FormId>, info: FormId, says: Says, spent: bool) -> Result<Vec<CondResult>, Blocked> {
         let data = self.data;
         let dv = self.dialogue_view();
         let Some(def) = dv.info(&info) else { return Err(Blocked::NotALine) };
         let listener = listener.map(|l| self.conditions_target(l));
-        if def.say_once && self.said_once(info) {
+        if !spent && def.say_once && self.said_once(info) {
             return Err(Blocked::SaidOnce);
         }
         // Low / High Intelligence lines: for a dim player, and for one who is not
@@ -639,6 +644,9 @@ impl<'a> Game<'a> {
         let mut links = self.player_links(topic, def);
         if def.choices.is_empty() {
             let dv = self.dialogue_view();
+            // A topic the list has anyway is answered as the list answers it, not by its
+            // Link From lines alone.
+            links.retain(|l| !dv.top_level().contains(&l.topic) && !known.contains(&l.topic));
             for &t in dv.top_level().iter().chain(known) {
                 if !links.iter().any(|l| l.topic == t) {
                     links.push(Link { topic: t, from: None });
@@ -651,7 +659,7 @@ impl<'a> Game<'a> {
     /// The lines `speaker` may answer the player with for `link` now, with no random
     /// draw: every line of the group [`Game::select_choice_line`] picks among (`choice`;
     /// for a greeting, [`Game::select_line`]'s), then each line of the topic `speaker`
-    /// said before that is held back only by Say Once, its conditions holding still (a
+    /// said before that is held back only by Say Once, every other rule passing still (a
     /// conversation already walked to there, `mark_said`).
     pub(crate) fn player_link_lines(&mut self, speaker: FormId, link: Link, choice: bool) -> Vec<FormId> {
         let data = self.data;
@@ -685,9 +693,8 @@ impl<'a> Game<'a> {
             if out.contains(&i) || !kept(&i) || !self.said.contains(&(speaker, i)) {
                 continue;
             }
-            let Some(def) = dv.info(&i) else { continue };
-            let conds = self.condition_list(crate::nvse_one111::ListKey::One(i), &def.conditions);
-            if self.conditions_pass(&conds, Some(speaker), listener, "a co-op hire's way") {
+            let spent = dv.info(&i).is_some_and(|d| d.say_once) && self.said_once(i);
+            if spent && self.line_verdict_after(speaker, listener, i, Says::Actor, true).is_ok() {
                 out.push(i);
             }
         }
