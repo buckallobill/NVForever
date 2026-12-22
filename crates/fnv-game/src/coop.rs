@@ -709,6 +709,9 @@ pub struct Character {
     /// (`crate::coop_questlines::QuestSync`): they go with it to every host.
     #[serde(skip_serializing_if = "crate::coop_questlines::QuestSync::is_empty", default)]
     pub quest_sync: crate::coop_questlines::QuestSync,
+    /// What it was paid of its hosts' awards (`crate::coop_rewards::CoopAwards`): with its XP.
+    #[serde(skip_serializing_if = "crate::coop_rewards::CoopAwards::is_empty", default)]
+    pub coop_awards: crate::coop_rewards::CoopAwards,
 }
 
 impl Character {
@@ -735,6 +738,7 @@ impl Character {
             character_id: p.character_id,
             claims: p.claims.clone(),
             quest_sync: p.quest_sync.clone(),
+            coop_awards: p.coop_awards.clone(),
         }
     }
 }
@@ -764,6 +768,7 @@ impl Character {
         p.character_id = self.character_id;
         p.claims = self.claims.clone();
         p.quest_sync = self.quest_sync.clone();
+        p.coop_awards = self.coop_awards.clone();
     }
 }
 
