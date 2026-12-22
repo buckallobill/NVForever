@@ -70,7 +70,8 @@
 //!   The guest's game sends it over the companions' wire as it does without Party mode
 //!   ([`Game::choose`]), and the host, if a pick of one comes all the same, runs it as that
 //!   wire does ([`Game::coop_companion_line`]): with the guest as the leader, by its own
-//!   party limits. Before this a Party-mode hire ran on the host as the host's own [observed:
+//!   party limits. The host ran the talk up to the hire, so that is not looked for or run
+//!   again ([`Game::party_led_to`]). Before this a Party-mode hire ran on the host as the host's own [observed:
 //!   in the code, `party_choose` sent every pick to the host, ahead of `choose`'s companion
 //!   check]: the companion was the host's (no leader in the roster, the host's party
 //!   limits, following the host), the hiring guest's game never learnt of it (it marks a
@@ -310,6 +311,10 @@ pub struct PartyState {
     pub stats: Option<BTreeMap<u16, f64>>,
     /// The host: each guest's conversation.
     pub talks: BTreeMap<u8, HostTalk>,
+    /// The host: the hire lines each guest's (by its character) last talk offered when it
+    /// came to its last choices, and who says them ([`Game::party_led_to`]). Kept when the
+    /// guest leaves the talk: its pick comes over the companions' wire, beside the leaving.
+    pub(crate) hires: BTreeMap<CharacterId, (FormId, Vec<FormId>)>,
     /// A guest: the conversation the host runs for this game.
     pub guest: Option<GuestTalk>,
     /// A guest: asked to open, with when; waits for the host's answer.
@@ -364,6 +369,11 @@ impl GuestTalk {
 }
 
 impl PartyState {
+    /// A Party choice cannot carry over to ordinary dialogue.
+    pub fn clear_hires(&mut self) {
+        self.hires.clear();
+    }
+
     /// The talk is being closed by the host's own answer.
     pub fn closing_now(&self) -> bool {
         self.closing
@@ -608,12 +618,17 @@ impl Game<'_> {
     }
 
     /// The reply for a conversation after its lines: the choices, or the end.
-    fn party_then(&mut self, guest: u8, conv: Option<Conversation>, speaker: FormId) -> Then {
+    fn party_then(&mut self, guest: u8, at: Option<FormId>, conv: Option<Conversation>, speaker: FormId) -> Then {
         let conv = conv.map(|mut c| {
             let hidden = self.party_host_only();
             c.choices.retain(|ch| !hidden.contains(&ch.info));
             c
         });
+        if let Some(leader) = self.party_leader(at) {
+            let lines = &self.coop_companion_lines().lines;
+            let hires: Vec<FormId> = conv.iter().flat_map(|c| &c.choices).map(|ch| ch.info).filter(|i| lines.get(i).is_some_and(|l| l.hires)).collect();
+            self.party.hires.insert(leader, (speaker, hires));
+        }
         match conv {
             Some(c) if !c.choices.is_empty() => {
                 let then = Then::Choices { choices: c.choices.clone(), topic_list: c.topic_list };
@@ -767,6 +782,9 @@ impl Game<'_> {
             return Reply::refused(Refusal::Busy);
         }
         self.party.talks.remove(&guest);
+        if let Some(leader) = self.party_leader(at) {
+            self.party.hires.remove(&leader);
+        }
         self.party_echo_stop(guest);
         let mut lines = Vec::new();
         let mut why = None;
@@ -808,7 +826,7 @@ impl Game<'_> {
         self.party.acting_at = None;
         match started {
             r if conv.is_some() || (r.is_ok() && !lines.is_empty()) => {
-                let then = self.party_then(guest, conv, speaker);
+                let then = self.party_then(guest, at, conv, speaker);
                 self.party_echo(guest, speaker, at, &lines);
                 Reply { lines, then, items: items_after }
             }
@@ -900,7 +918,7 @@ impl Game<'_> {
         self.party.acting_at = None;
         match picked {
             Ok(()) => {
-                let then = self.party_then(guest, conv, talk.speaker);
+                let then = self.party_then(guest, at, conv, talk.speaker);
                 self.party_echo(guest, talk.speaker, at, &lines);
                 Reply { lines, then, items: items_after }
             }
@@ -914,6 +932,13 @@ impl Game<'_> {
     fn party_leader(&self, at: Option<FormId>) -> Option<CharacterId> {
         let at = at?;
         self.coop_party.stand_ins.iter().find(|(_, s)| **s == at).map(|(c, _)| *c)
+    }
+
+    /// Whether `leader`'s last Party-mode talk was with `actor` and came to offer its hire
+    /// line `info`: the host ran the lines that lead there in that talk, so the hire needs
+    /// no other way ([`Game::coop_hire_way`]), which their results may have closed.
+    pub fn party_led_to(&self, leader: CharacterId, actor: FormId, info: FormId) -> bool {
+        self.party.hires.get(&leader).is_some_and(|(a, lines)| *a == actor && lines.contains(&info))
     }
 
     /// Guest `guest` picked `info` of `speaker`, a companion's own hire or fire line
