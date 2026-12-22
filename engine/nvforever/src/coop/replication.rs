@@ -519,7 +519,7 @@ fn world_values(world: &fnv_sim::World, r: FormId, shared_items: bool) -> Option
     // A player's dropped item is made first on a guest that has not got it (module notes).
     let shared = item && r.is_dynamic() && st.is_some_and(|s| s.player_drop);
     if let (true, Some(s)) = (shared, st) {
-        out.push(Value::Item { base: base.0, count: s.count, cell: s.cell.map_or(0, |c| c.0), pos: s.pos, rot: s.rot, data: data_of(&s.extra) });
+        out.push(Value::Item { base: base.0, count: s.count, cell: s.cell.map_or(0, |c| c.0), pos: s.pos, rot: s.rot, data: data_of(&s.extra), dropped_by: s.dropped_by.map_or(0, |actor| actor.0) });
     }
     // A made reference is made first: a late guest has none of it, and a state set on a
     // reference it does not have yet (a mine gone, disabled) would be lost, leaving the
@@ -791,7 +791,7 @@ fn digest_of_ref(rf: FormId, values: &[Value]) -> u32 {
         .filter(|v| !matches!(v, Value::Place { .. }))
         .map(|v| match v {
             Value::Exists { base, cell, .. } => Value::Exists { base: *base, cell: *cell, pos: [0.0; 3], rot: [0.0; 3] },
-            Value::Item { base, count, cell, data, .. } => Value::Item { base: *base, count: *count, cell: *cell, data: *data, pos: [0.0; 3], rot: [0.0; 3] },
+            Value::Item { base, count, cell, data, dropped_by, .. } => Value::Item { base: *base, count: *count, cell: *cell, data: *data, dropped_by: *dropped_by, pos: [0.0; 3], rot: [0.0; 3] },
             v => v.clone(),
         })
         .collect();
@@ -894,7 +894,7 @@ pub(super) fn replicate(
     loc: Option<Res<Location>>,
     player: Option<Res<Player>>,
     (grab, mut phys, mut repose, mut changed): (Option<Res<nvf_play::grab::GrabState>>, Option<ResMut<nvf_play::phys::PhysState>>, MessageWriter<nvf_play::RefRepose>, MessageWriter<nvf_play::RefChanged>),
-    (solo, nav): (Option<Res<nvf_play::save::SoloBase>>, Option<Res<crate::nav::NavState>>),
+    (solo, nav, mut active): (Option<Res<nvf_play::save::SoloBase>>, Option<Res<crate::nav::NavState>>, Option<ResMut<nvf_play::menu::ActiveMenu>>),
 ) {
     let started = Instant::now();
     let now = time.elapsed_secs();
@@ -977,6 +977,9 @@ pub(super) fn replicate(
     // through them [observed: buckallobill, in game, FNV 1.4.0.525]).
     let refreshed = std::mem::take(&mut coop.repl.refreshed);
     if !refreshed.is_empty() {
+        if let Some(menu) = active.as_deref_mut().and_then(|a| a.0.as_mut()) {
+            refresh_corpse_menu(menu, &mut sim.world, &refreshed);
+        }
         for r in super::with_enable_children(sim.refs, refreshed.into_iter().map(FormId).collect()) {
             changed.write(nvf_play::RefChanged::new(r.0));
         }
@@ -984,6 +987,26 @@ pub(super) fn replicate(
     let ms = started.elapsed().as_secs_f32() * 1000.0;
     coop.repl.perf.add_spent(ms);
     perf_line(coop, now);
+}
+
+/// The old row still names the gun when the host clears its link or moves it to another body.
+fn refresh_corpse_menu(menu: &mut nvf_play::menu::model::MenuModel, world: &mut fnv_sim::World, changed: &[u32]) {
+    use nvf_play::menu::model::{Mode, Side};
+    let Mode::Container(actor) = menu.mode else { return };
+    if menu.steal.is_some() {
+        return;
+    }
+    let rows = &menu.list(Side::Container).rows;
+    let affected = changed.iter().any(|&id| {
+        let rf = FormId(id);
+        world.peek(rf).is_some_and(|s| s.dropped_by == Some(actor)) || rows.iter().any(|row| row.reference == Some(rf))
+    });
+    if !affected {
+        return;
+    }
+    if let Err(e) = menu.refresh(world) {
+        warn!("replication: could not refresh corpse inventory: {e}");
+    }
 }
 
 /// A guest: the pose of the object its physics moves goes to the host while held, and
@@ -1993,16 +2016,18 @@ fn apply(sim: &mut nvf_play::sim::SimState, slow: &mut HashMap<u32, Slow>, c: &C
                 }
             }
         }
-        Value::Item { base, count, cell, pos, rot, data } => {
+        Value::Item { base, count, cell, pos, rot, data, dropped_by } => {
+            let dropper = (*dropped_by != 0).then_some(FormId(*dropped_by));
             // What it carries is the dropped unit's, so a pickup here gets the item as it
             // was dropped (its condition and mods), not a new one.
             let extra = extra_of(data);
-            if let Some((had, had_extra)) = w.peek(rf).map(|s| (s.count, s.extra)) {
+            if let Some((had, had_extra, old_link)) = w.peek(rf).map(|s| (s.count, s.extra, s.dropped_by)) {
                 let Ok(st) = w.get(rf) else { return false };
                 st.count = *count;
                 st.extra = extra;
                 st.player_drop = true;
-                return had != *count || had_extra != extra;
+                st.dropped_by = dropper;
+                return had != *count || had_extra != extra || old_link != dropper;
             }
             match w.place_as(rf, FormId(*base), (*cell != 0).then_some(FormId(*cell)), *pos, *rot) {
                 Ok(_) => {
@@ -2010,6 +2035,7 @@ fn apply(sim: &mut nvf_play::sim::SimState, slow: &mut HashMap<u32, Slow>, c: &C
                         st.count = *count;
                         st.extra = extra;
                         st.player_drop = true;
+                        st.dropped_by = dropper;
                     }
                     info!("replication: a player's dropped {} x{count} {rf} lies here too", w.forms.get(FormId(*base)).and_then(|b| b.edid.clone()).unwrap_or_default());
                     true
@@ -3776,7 +3802,7 @@ mod tests {
         let traits = WeaponTraits { mods: [Some(FormId(GUN_MOD)), None, None], ..Default::default() };
         for (id, sig, data) in [(GUN, *b"WEAP", item(ItemKind::Weapon, Some(traits))), (GUN_MOD, *b"IMOD", item(ItemKind::Misc, None)), (PLAYER_BASE, *b"NPC_", BaseData::Actor(ActorBase { entries: Vec::new(), attributes: None }))] {
             let id = FormId(id);
-            forms.bases.insert(id, BaseForm { id, sig, edid: None, name: None, script: None, prompt: None, voice_filter: false, data });
+            forms.bases.insert(id, BaseForm { id, sig, edid: None, name: (id == FormId(GUN)).then(|| "Test gun".into()), script: None, prompt: None, voice_filter: false, data });
             forms.sigs.insert(id, sig);
         }
         let forms = Box::leak(Box::new(forms));
@@ -4295,6 +4321,91 @@ mod tests {
         assert!(!followed_place(&heard, &sim, &Change { reference: rf, value: Value::Open(true) }), "only places");
     }
 
+    #[test]
+    fn a_late_drop_link_leaves_a_separate_inventory_unit_alone() {
+        let (mut host, mut guest) = (gun_world(), gun_world());
+        let actor = FormId(0xFF00_0100);
+        let gun = FormId(GUN);
+        for sim in [&mut host, &mut guest] {
+            sim.world.place_as(actor, FormId(PLAYER_BASE), None, [0.0; 3], [0.0; 3]).unwrap();
+            sim.world.add_item(actor, gun, 1).unwrap();
+        }
+        let lying = host.world.drop_death_weapon(actor, gun, true).unwrap()[0];
+        send_to_guest(&host, &mut guest, &[lying]);
+        assert_eq!(guest.world.dropped_beside(actor), vec![lying]);
+        assert_eq!(guest.world.item_count(actor, gun).unwrap(), 1);
+        host.world.set_deleted(lying, true).unwrap();
+        send_to_guest(&host, &mut guest, &[lying]);
+        assert!(guest.world.dropped_beside(actor).is_empty());
+        assert_eq!(guest.world.item_count(actor, gun).unwrap(), 1);
+    }
+
+    #[test]
+    fn a_witness_can_take_the_hosts_floor_gun_through_the_body() {
+        use nvf_play::menu::model::{Command, MenuModel, Side};
+        let (mut host, mut guest) = (gun_world(), gun_world());
+        let gun = FormId(GUN);
+        let actor = FormId(0xFF00_0100);
+        for sim in [&mut host, &mut guest] {
+            sim.world.place_as(actor, FormId(PLAYER_BASE), None, [0.0; 3], [0.0; 3]).unwrap();
+            sim.world.add_item(actor, gun, 1).unwrap();
+        }
+        let lying = host.world.drop_death_weapon(actor, gun, true).unwrap()[0];
+        assert!(guest.world.take_death_weapon(actor, gun).unwrap());
+        let mut menu = MenuModel::open_container(&mut guest.world, actor).unwrap();
+        let rows = |m: &MenuModel| m.list(Side::Container).rows.iter().map(|row| row.reference).collect::<Vec<_>>();
+        assert!(rows(&menu).is_empty());
+
+        let mut shadow = Shadow::default();
+        let mut repl = Repl::default();
+        let (mut queue, bevy_world) = (bevy::ecs::world::CommandQueue::default(), bevy::ecs::world::World::default());
+        let mut commands = Commands::new(&mut queue, &bevy_world);
+        let mut deliver = |host: &nvf_play::sim::SimState, guest: &mut nvf_play::sim::SimState, menu: &mut MenuModel, force: bool| {
+            let forced = if force { BTreeSet::from([lying.0]) } else { BTreeSet::new() };
+            let changes = guest_changes(&mut shadow, &[lying], &forced, |rf| world_values(&host.world, rf, false), |_, _| false);
+            for wire in repl::pack_changes(&changes, 1100) {
+                for c in repl::unpack_changes(&wire).unwrap() {
+                    apply_heard(guest, &mut repl, &c, None, &mut commands);
+                }
+            }
+            let changed = std::mem::take(&mut repl.refreshed);
+            refresh_corpse_menu(menu, &mut guest.world, &changed);
+            changed
+        };
+        deliver(&host, &mut guest, &mut menu, false);
+        assert_eq!(guest.world.dropped_beside(actor), vec![lying]);
+        assert_eq!(rows(&menu), vec![Some(lying)]);
+        assert!(deliver(&host, &mut guest, &mut menu, true).is_empty());
+
+        // Only the link changes. Both the old and the new body must see the correction.
+        let other = FormId(0xFF00_0200);
+        guest.world.place_as(other, FormId(PLAYER_BASE), None, [0.0; 3], [0.0; 3]).unwrap();
+        let mut second = MenuModel::open_container(&mut guest.world, other).unwrap();
+        host.world.get(lying).unwrap().dropped_by = Some(other);
+        let digest = |sim: &nvf_play::sim::SimState| digest_of_ref(lying, &world_values(&sim.world, lying, false).unwrap());
+        assert_ne!(digest(&host), digest(&guest));
+        let changed = deliver(&host, &mut guest, &mut menu, false);
+        assert_eq!(digest(&host), digest(&guest));
+        refresh_corpse_menu(&mut second, &mut guest.world, &changed);
+        assert!(rows(&menu).is_empty());
+        assert_eq!(rows(&second), vec![Some(lying)]);
+        host.world.get(lying).unwrap().dropped_by = None;
+        deliver(&host, &mut guest, &mut second, false);
+        assert!(rows(&second).is_empty());
+        assert!(guest.world.dropped_beside(other).is_empty());
+
+        host.world.get(lying).unwrap().dropped_by = Some(actor);
+        deliver(&host, &mut guest, &mut menu, false);
+        host.world.set_deleted(lying, true).unwrap();
+        deliver(&host, &mut guest, &mut menu, false);
+        assert!(rows(&menu).is_empty());
+        host.world.set_deleted(lying, false).unwrap();
+        deliver(&host, &mut guest, &mut menu, false);
+        assert_eq!(menu.apply(&mut guest.world, Command::TakeAll).picked, vec![lying]);
+        assert!(guest.world.dropped_beside(actor).is_empty());
+        assert_eq!(guest.world.item_count(FormId::PLAYER_REF, gun).unwrap(), 1);
+    }
+
     /// A weapon the host's NPC dropped as it died (`World::drop_death_weapon`, marked as
     /// shared in a host's world) goes to a guest once, whole, at the host's place; the guest
     /// makes it there as the same reference and it lies at the host's z, not at chest
@@ -4452,7 +4563,7 @@ mod tests {
         guest.world.number_created_from(GUEST_CREATED + 0x1000);
         // The host's dropped item, numbered in the guest's range by the host's own counter.
         let hosts = FormId(GUEST_CREATED + 0x300);
-        let heard = Change { reference: hosts.0, value: Value::Item { base: base.0, count: 1, cell: 0, pos: [1.0, 2.0, 3.0], rot: [0.0; 3], data: ItemData::default() } };
+        let heard = Change { reference: hosts.0, value: Value::Item { base: base.0, count: 1, cell: 0, pos: [1.0, 2.0, 3.0], rot: [0.0; 3], data: ItemData::default(), dropped_by: 0 } };
         let (mut queue, bevy_world) = (bevy::ecs::world::CommandQueue::default(), bevy::ecs::world::World::default());
         let mut commands = Commands::new(&mut queue, &bevy_world);
         assert!(super::apply(&mut guest, &mut HashMap::new(), &heard, None, &mut commands, false));
@@ -4472,7 +4583,7 @@ mod tests {
         let mut guest = gun_world();
         let mut r = Repl::default();
         let hosts = FormId(0xFF00_0123);
-        let heard = Change { reference: hosts.0, value: Value::Item { base: GUN, count: 1, cell: 0, pos: [1.0, 2.0, 3.0], rot: [0.0; 3], data: ItemData::default() } };
+        let heard = Change { reference: hosts.0, value: Value::Item { base: GUN, count: 1, cell: 0, pos: [1.0, 2.0, 3.0], rot: [0.0; 3], data: ItemData::default(), dropped_by: 0 } };
         let (mut queue, bevy_world) = (bevy::ecs::world::CommandQueue::default(), bevy::ecs::world::World::default());
         let mut commands = Commands::new(&mut queue, &bevy_world);
         assert!(apply_heard(&mut guest, &mut r, &heard, None, &mut commands));
@@ -4537,7 +4648,7 @@ mod tests {
         let mut guest = gun_world();
         let mut r = Repl::default();
         let shared = FormId(0xFF00_0321);
-        let heard = Change { reference: shared.0, value: Value::Item { base: GUN, count: 1, cell: 0, pos: [1.0; 3], rot: [0.0; 3], data: ItemData::default() } };
+        let heard = Change { reference: shared.0, value: Value::Item { base: GUN, count: 1, cell: 0, pos: [1.0; 3], rot: [0.0; 3], data: ItemData::default(), dropped_by: 0 } };
         let (mut queue, bevy_world) = (bevy::ecs::world::CommandQueue::default(), bevy::ecs::world::World::default());
         let mut commands = Commands::new(&mut queue, &bevy_world);
         assert!(apply_heard(&mut guest, &mut r, &heard, None, &mut commands));

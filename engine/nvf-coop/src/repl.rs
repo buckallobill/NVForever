@@ -171,10 +171,11 @@ pub enum Value {
     /// `space`: its interior cell, or the worldspace it stands in, in the host's world
     /// (`crate::net::NpcState::space`; 0: not told).
     Anim { furniture: u32, weapon: u32, hostile: bool, space: u32 },
-    /// An item a player dropped, lying in the host's world: its base, how many, and
+    /// A shared drop in the host world: its base, how many, and
     /// where it was made, and what it carries (`data`: condition, mods), so a pickup gets
     /// the item as it was dropped. Every player sees it and any one can take it.
-    Item { base: u32, count: i32, cell: u32, pos: [f32; 3], rot: [f32; 3], data: ItemData },
+    /// `dropped_by` names the corpse that lists this item, or zero for no corpse.
+    Item { base: u32, count: i32, cell: u32, pos: [f32; 3], rot: [f32; 3], data: ItemData, dropped_by: u32 },
     /// A dead actor's body as it lies at rest in the host's world: per ragdoll body (in
     /// the ragdoll's body order), its bone's place and turn (None: a body without a
     /// pose). A guest lays its copy down in it, at rest, instead of dropping it from a
@@ -284,7 +285,7 @@ impl Value {
                 b.push(u8::from(*hostile));
                 b.extend_from_slice(&space.to_le_bytes());
             }
-            Value::Item { base, count, cell, pos, rot, data } => {
+            Value::Item { base, count, cell, pos, rot, data, dropped_by } => {
                 b.extend_from_slice(&base.to_le_bytes());
                 b.extend_from_slice(&count.to_le_bytes());
                 b.extend_from_slice(&cell.to_le_bytes());
@@ -292,6 +293,7 @@ impl Value {
                     b.extend_from_slice(&v.to_le_bytes());
                 }
                 data.write(b);
+                b.extend_from_slice(&dropped_by.to_le_bytes());
             }
             Value::Health { cur, full, dt, dr, fighting } => {
                 for v in [cur, full, dt, dr] {
@@ -365,7 +367,7 @@ impl Value {
                 let cell = r.u32()?;
                 let pos = r.finite3()?;
                 let rot = r.finite3()?;
-                Value::Item { base, count, cell, pos, rot, data: ItemData::read(r)? }
+                Value::Item { base, count, cell, pos, rot, data: ItemData::read(r)?, dropped_by: r.u32()? }
             }
             comp::POSE => {
                 let n = r.u8()? as usize;
@@ -1575,7 +1577,7 @@ mod tests {
             Change { reference: 0x9, value: Value::Look { base: 0x1F, level: 12, all_levels: true, rolls: 2, worn: vec![0x10, 0x11, 0x12] } },
             Change { reference: 0xFF00_0001, value: Value::Exists { base: 0x22, cell: 0x33, pos: [1.0; 3], rot: [0.5; 3] } },
             Change { reference: 0xA, value: Value::Anim { furniture: 0x44, weapon: 0x55, hostile: true, space: 0x0010_4C00 } },
-            Change { reference: 0xFF00_0002, value: Value::Item { base: 0x15169, count: 3, cell: 0x33, pos: [1.0, 2.0, 3.0], rot: [0.0, 0.0, 1.5], data: ItemData::default() } },
+            Change { reference: 0xFF00_0002, value: Value::Item { base: 0x15169, count: 3, cell: 0x33, pos: [1.0, 2.0, 3.0], rot: [0.0, 0.0, 1.5], data: ItemData::default(), dropped_by: 0 } },
             Change { reference: 0xB, value: Value::Health { cur: 37.5, full: 120.0, dt: 15.0, dr: 0.25, fighting: true } },
             Change { reference: 0xFF00_0003, value: Value::Pose { bones: vec![Some(PoseBone::new([10.0, -20.5, 300.0], [0.0, 0.0, 0.70710677, 0.70710677])), None, Some(PoseBone { at: [1.0, 2.0, 3.0], turn: [-32767, 0, 0, 1] })] } },
         ]
@@ -1673,7 +1675,7 @@ mod tests {
         item.push(0);
         assert!(unpack_changes(&item).is_none());
         for bad in [f32::NAN, f32::INFINITY] {
-            let item = pack_changes(&[Change { reference: 1, value: Value::Item { base: 1, count: 1, cell: 2, pos: [0.0, bad, 0.0], rot: [0.0; 3], data: ItemData::default() } }], 1100).remove(0);
+            let item = pack_changes(&[Change { reference: 1, value: Value::Item { base: 1, count: 1, cell: 2, pos: [0.0, bad, 0.0], rot: [0.0; 3], data: ItemData::default(), dropped_by: 0 } }], 1100).remove(0);
             assert!(unpack_changes(&item).is_none());
             let item = pack_changes(&[Change { reference: 1, value: Value::Pose { bones: vec![Some(PoseBone { at: [bad, 0.0, 0.0], turn: [0; 4] })] } }], 1100).remove(0);
             assert!(unpack_changes(&item).is_none());
@@ -1731,9 +1733,23 @@ mod tests {
     }
 
     #[test]
+    fn a_corpse_drop_carries_the_actor_after_the_item_data() {
+        let drop = Change {
+            reference: 0xFF00_0001,
+            value: Value::Item { base: 1, count: 1, cell: 2, pos: [0.0; 3], rot: [0.0; 3], data: DAMAGED, dropped_by: 0x1234_5678 },
+        };
+        let wire = pack_changes(std::slice::from_ref(&drop), 1100).remove(0);
+        assert_eq!(&wire[wire.len() - 4..], &[0x78, 0x56, 0x34, 0x12]);
+        assert_eq!(unpack_changes(&wire), Some(vec![drop]));
+        for missing in 1..=4 {
+            assert!(unpack_changes(&wire[..wire.len() - missing]).is_none());
+        }
+    }
+
+    #[test]
     fn a_players_dropped_item_carries_its_data_to_every_player() {
-        let c = Change { reference: 0xFF00_0002, value: Value::Item { base: 0x15169, count: 1, cell: 0x33, pos: [1.0, 2.0, 3.0], rot: [0.0; 3], data: DAMAGED } };
-        let plain = Change { value: Value::Item { base: 0x15169, count: 1, cell: 0x33, pos: [1.0, 2.0, 3.0], rot: [0.0; 3], data: ItemData::default() }, ..c.clone() };
+        let c = Change { reference: 0xFF00_0002, value: Value::Item { base: 0x15169, count: 1, cell: 0x33, pos: [1.0, 2.0, 3.0], rot: [0.0; 3], data: DAMAGED, dropped_by: 0 } };
+        let plain = Change { value: Value::Item { base: 0x15169, count: 1, cell: 0x33, pos: [1.0, 2.0, 3.0], rot: [0.0; 3], data: ItemData::default(), dropped_by: 0 }, ..c.clone() };
         for ch in [&c, &plain] {
             let item = pack_changes(std::slice::from_ref(ch), 1100).remove(0);
             assert_eq!(unpack_changes(&item), Some(vec![ch.clone()]));
@@ -1757,7 +1773,7 @@ mod tests {
         assert_eq!(ItemData::read(&mut Reader(&b)), Some(empty));
         assert!(!empty.is_plain() && empty.in_bounds());
         assert!(!ItemData { magazine: Some(0), ..Default::default() }.is_plain(), "a plain item has no data; an empty magazine is data");
-        let (x, y) = (Value::Item { base: 1, count: 1, cell: 0, pos: [0.0; 3], rot: [0.0; 3], data: none }, Value::Item { base: 1, count: 1, cell: 0, pos: [0.0; 3], rot: [0.0; 3], data: empty });
+        let (x, y) = (Value::Item { base: 1, count: 1, cell: 0, pos: [0.0; 3], rot: [0.0; 3], data: none, dropped_by: 0 }, Value::Item { base: 1, count: 1, cell: 0, pos: [0.0; 3], rot: [0.0; 3], data: empty, dropped_by: 0 });
         assert_ne!(x.hash(), y.hash(), "a copy with a refilled magazine is not the host's");
     }
 

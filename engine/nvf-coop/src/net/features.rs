@@ -199,6 +199,17 @@ mod tests {
     }
 
     #[test]
+    fn corpse_drop_items_require_the_same_record_layout_in_both_directions() {
+        let current = Offer::default();
+        let mut older = current.clone();
+        let item = older.features.iter_mut().find(|f| f.id == 7761).unwrap();
+        assert_eq!(item.revision, 2);
+        item.revision = 1;
+        assert_eq!(current.select(&older), Err(Mismatch::Required(7761)));
+        assert_eq!(older.select(&current), Err(Mismatch::Required(7761)));
+    }
+
+    #[test]
     fn codemod_sync_requires_both_peers() {
         let current = Offer::default();
         let mut older = current.clone();
