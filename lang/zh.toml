@@ -2457,6 +2457,8 @@ name = "简体中文"
 "Leave Lobby" = "离开大厅"
 "Players ({n} of {max}):" = "玩家（{n}/{max}）："
 "No answer from the host: check the code, and that their lobby is open." = "主机没有回应：请检查代码，并确认对方的大厅已开放。"
+# [design; engine/nvforever/src/coop/checkpoint.rs] The message shown to a guest whose weapons a casino's check holds.
+"Your weapons are held until you leave." = "你的武器会被保管,直到你离开。"
 
 # [design, #5956; engine/nvf-play/src/hud.rs, activate/outcome.rs, menu/] The HUD, the prompts and
 # the container and barter menus: shown when the install's language plugin does not name them.

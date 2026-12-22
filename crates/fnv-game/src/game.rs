@@ -2875,7 +2875,8 @@ pub struct Game<'a> {
     /// given back). Taken by the engine each frame.
     pub coop_checkpoints: Vec<(FormId, i32, Option<FormId>, bool)>,
     /// The host's: the containers a checkpoint put the player's items in, until they are
-    /// given back.
+    /// given back. Not kept in a save: a loaded one's is read from the container
+    /// (`Game::coop_host_checked`).
     pub coop_checkpoint_holds: BTreeSet<FormId>,
     /// A guest's: what each checkpoint holds of this player's, by container, until the
     /// host gets its own back (design: guests kept their guns in the

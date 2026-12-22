@@ -1637,6 +1637,16 @@ fn story_speakers(data: &GameData) -> std::collections::HashMap<FormId, Vec<Form
     out
 }
 
+/// The form-type code of a weapon (the casinos' and the Fort's weapon checks).
+pub const WEAPON_TYPE: i32 = 40;
+
+/// Whether a `RemoveAllTypedItems` type code is a weapon check's hand-over, the only kind
+/// the guests answer with the host: weapons. Not -1 (everything: Dead Money's whole-gear
+/// strip), 0, nor another type (a mod's ammo or aid sorter).
+pub fn is_typed_weapon_check(code: i32) -> bool {
+    code == WEAPON_TYPE
+}
+
 /// A co-op guest at the host's checkpoint (observed: buckallobill, in game, FNV 1.4.0.525; `Game::coop_checked`):
 /// a Strip casino's weapon check took the host's player's weapons into a container, all
 /// but those in an exception list (the guard's dialogue result, `RemoveAllTypedItems`
@@ -1660,12 +1670,16 @@ impl Game<'_> {
         let forms = self.world.forms;
         let stacks: Vec<(FormId, i32)> = self.world.peek(FormId::PLAYER_REF).and_then(|s| s.inventory.as_ref()).map(|i| i.iter().collect()).unwrap_or_default();
         let mut took = 0;
+        let carried = stacks.len();
+        let (mut other_type, mut kept) = (0, 0);
         for (item, n) in stacks {
             let Some(it) = forms.item(item) else { continue };
             if it.non_playable_biped() || except.contains(&item) || self.world.is_quest_item(item) {
+                kept += 1;
                 continue;
             }
             if code != -1 && forms.sig(item).as_ref().and_then(crate::functions::items::form_type_code) != Some(code) {
+                other_type += 1;
                 continue;
             }
             let Ok(inv) = self.world.inventory_mut(FormId::PLAYER_REF) else { continue };
@@ -1676,7 +1690,22 @@ impl Game<'_> {
                 held.push((item, c, extra));
             }
         }
+        tracing::info!("co-op: checkpoint {container}: {carried} stack(s) carried, {took} item(s) handed over (type {code}); {other_type} of another type, {kept} kept (excepted, quest or unplayable armour)");
         took
+    }
+
+    /// Give this player back everything every checkpoint holds of its (it left co-op, or the
+    /// link is gone: nobody else will); how many.
+    pub fn coop_check_out_all(&mut self) -> i32 {
+        self.coop_weapon_holds().into_iter().map(|c| self.coop_check_out(c)).sum()
+    }
+
+    /// The checkpoints that hold this player's weapons: not Dead Money's whole-gear strip
+    /// containers ([`strip_containers_of`]), whose story gives its own back.
+    pub fn coop_weapon_holds(&mut self) -> Vec<FormId> {
+        let data = self.data;
+        let strip = self.strip_containers.get_or_insert_with(|| strip_containers_of(data));
+        self.coop_checked.keys().copied().filter(|c| !strip.contains(c)).collect()
     }
 
     /// Give this player back what checkpoint `container` holds of its; how many. The
@@ -1741,6 +1770,133 @@ pub fn strip_containers_of(data: &GameData) -> BTreeSet<FormId> {
         });
     }
     out
+}
+
+/// One weapon check in the data: a script result that puts the player's items of a form type
+/// into a container (`player.RemoveAllTypedItems <container> .. <type> <exception list>`),
+/// as the Strip casinos' guards do. `parts` are its calls in source order: calls of one type
+/// are alternatives (the list picked when the player's Sneak is high first, the other list
+/// last), calls of
+/// different types all apply [hypothesis: read from the load order's scripts by
+/// `weapon_checks_of`, not checked in play; docs/spec-notes/coop-weapon-check.md].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WeaponCheck {
+    pub container: FormId,
+    pub parts: Vec<(i32, Option<FormId>)>,
+}
+
+impl WeaponCheck {
+    /// What a player hands over: per type the first alternative with high Sneak, else the last.
+    pub fn plan(&self, high_sneak: bool) -> Vec<(i32, Option<FormId>)> {
+        let mut codes: Vec<i32> = Vec::new();
+        for (c, _) in &self.parts {
+            if !codes.contains(c) {
+                codes.push(*c);
+            }
+        }
+        codes
+            .into_iter()
+            .filter_map(|code| {
+                let mut alts = self.parts.iter().filter(|(c, _)| *c == code);
+                if high_sneak { alts.next() } else { alts.next_back() }.copied()
+            })
+            .collect()
+    }
+}
+
+/// Every weapon check the load order's scripts make on the player ([`WeaponCheck`]), by container.
+pub fn weapon_checks_of(data: &GameData) -> Vec<WeaponCheck> {
+    use fnv_script::ir::Stmt;
+    let typed = data.table.by_name("RemoveAllTypedItems");
+    let mut out: Vec<WeaponCheck> = Vec::new();
+    for c in &data.units {
+        let mut calls: Vec<(FormId, i32, Option<FormId>)> = Vec::new();
+        c.program.walk(&mut |s| {
+            let Stmt::Call { call } = s else { return };
+            if Some(call.opcode) != typed || !matches!(call.on.and_then(|r| c.unit.slot(r)), Some(RefSlot::Form(f)) if f == FormId::PLAYER_REF.0) {
+                return;
+            }
+            let form = |a: Option<&Arg>| match a {
+                Some(Arg::Ref(r)) => match c.unit.slot(*r) {
+                    Some(RefSlot::Form(f)) if f != 0 => Some(FormId(f)),
+                    _ => None,
+                },
+                _ => None,
+            };
+            let num = |a: Option<&Arg>| match a {
+                Some(Arg::Int(i)) => Some(*i),
+                Some(Arg::Float(f)) => Some(*f as i32),
+                _ => None,
+            };
+            // Weapons only (type 40): the casinos' check; a mod's sorting of other types into a container is not one.
+            if let (Some(container), Some(code @ 40)) = (form(call.args.first()), num(call.args.get(3))) {
+                calls.push((container, code, form(call.args.get(4))));
+            }
+        });
+        for (container, ..) in calls.clone() {
+            let parts: Vec<(i32, Option<FormId>)> = calls.iter().filter(|c| c.0 == container).map(|c| (c.1, c.2)).collect();
+            let check = WeaponCheck { container, parts };
+            if !out.contains(&check) {
+                out.push(check);
+            }
+        }
+    }
+    out
+}
+
+/// Whether the host's player counts as checked at a weapon check's container: `recorded`,
+/// this run saw the check put its items there and not give them back
+/// ([`Game::coop_checkpoint_holds`]); `held`, what the container holds now, each stack's form
+/// type code ([`crate::functions::items::form_type_code`]) and count. A run started by loading
+/// a save has no record: the save's world says it, a container that holds weapons holds the
+/// host's (the check's container takes nothing else, and the door out empties it).
+pub fn host_checked_at(recorded: bool, held: impl IntoIterator<Item = (Option<i32>, i32)>) -> bool {
+    recorded || held.into_iter().any(|(code, n)| n > 0 && code == Some(WEAPON_TYPE))
+}
+
+/// What `container` holds in `world`: each stack's form type code and count.
+fn held_stacks(world: &fnv_sim::World<'_>, container: FormId) -> Vec<(Option<i32>, i32)> {
+    let forms = world.forms;
+    world
+        .peek(container)
+        .and_then(|s| s.inventory.as_ref())
+        .map(|i| i.iter().map(|(item, n)| (forms.sig(item).as_ref().and_then(crate::functions::items::form_type_code), n)).collect())
+        .unwrap_or_default()
+}
+
+impl Game<'_> {
+    /// The host's: whether its player handed over its weapons at checkpoint `container` and
+    /// has not got them back ([`host_checked_at`]). A hold read from the container alone (a
+    /// loaded save's) is recorded, so the door out tells the guests of its give-back as after
+    /// a check this run saw.
+    pub fn coop_host_checked(&mut self, container: FormId) -> bool {
+        let held = held_stacks(&self.world, container);
+        self.coop_host_checked_held(container, held)
+    }
+
+    /// [`Game::coop_host_checked`] read from `world`, the played world, when this game's own
+    /// world is not in place (the engine's systems hold the played world apart from the
+    /// script runtime's game and swap it in only for a script's run).
+    pub fn coop_host_checked_in(&mut self, world: &fnv_sim::World<'_>, container: FormId) -> bool {
+        let held = held_stacks(world, container);
+        self.coop_host_checked_held(container, held)
+    }
+
+    fn coop_host_checked_held(&mut self, container: FormId, held: Vec<(Option<i32>, i32)>) -> bool {
+        let recorded = self.coop_checkpoint_holds.contains(&container);
+        let checked = host_checked_at(recorded, held);
+        if checked && !recorded {
+            self.coop_checkpoint_holds.insert(container);
+        }
+        checked
+    }
+
+    /// This player's own hand-over for `check` (its Sneak picks the exception list): how many
+    /// items it handed over.
+    pub fn coop_weapon_check_in(&mut self, check: &WeaponCheck) -> i32 {
+        let high = crate::functions::actor::actor_value(self, FormId::PLAYER_REF, crate::actor_values::SNEAK).unwrap_or(0.0) >= 50.0;
+        check.plan(high).into_iter().map(|(code, except)| self.coop_check_in(check.container, code, except)).sum()
+    }
 }
 
 /// An add-on whose story takes the player's whole inventory into a container (Dead
@@ -1835,6 +1991,44 @@ mod tests {
         };
         assert!(super::says_nothing(&compiled(Vec::new())));
         assert!(!super::says_nothing(&compiled(vec![Stmt::Return])));
+    }
+
+    /// A host that loads a save starts a new run with no record of its checks: the save's
+    /// world says whether its player is disarmed at a container.
+    #[test]
+    fn the_host_counts_as_checked_by_this_runs_record_or_by_the_weapons_the_container_holds() {
+        use super::{host_checked_at, WEAPON_TYPE};
+        // This run saw the check: checked, even with nothing to hand over.
+        assert!(host_checked_at(true, []));
+        // A save loaded with the host inside and disarmed: its weapons are in the container.
+        assert!(host_checked_at(false, [(Some(47), 30), (Some(WEAPON_TYPE), 1)]));
+        // A save loaded with the host outside, or inside and never checked: the container
+        // holds no weapon (nothing, other things, or a stack taken out again).
+        assert!(!host_checked_at(false, []));
+        assert!(!host_checked_at(false, [(Some(47), 30), (None, 1), (Some(WEAPON_TYPE), 0)]));
+    }
+
+    #[test]
+    fn only_a_typed_hand_over_is_a_weapon_check_not_the_whole_gear_strip() {
+        assert!(super::is_typed_weapon_check(40));
+        assert!(!super::is_typed_weapon_check(47), "a mod's ammo sorter is no weapon check");
+        assert!(!super::is_typed_weapon_check(-1), "Dead Money's RemoveAllItems");
+        assert!(!super::is_typed_weapon_check(0));
+    }
+
+    #[test]
+    fn a_weapon_check_hands_over_the_list_its_sneak_picks_per_type() {
+        use super::WeaponCheck;
+        use fnv_sim::FormId;
+        let c = FormId(1);
+        let (a, b) = (Some(FormId(2)), Some(FormId(3)));
+        // Made-up forms (the test needs no data): two alternatives of one type.
+        let gate = WeaponCheck { container: c, parts: vec![(40, a), (40, b)] };
+        assert_eq!(gate.plan(true), vec![(40, a)]);
+        assert_eq!(gate.plan(false), vec![(40, b)]);
+        // Different types all apply.
+        let fort = WeaponCheck { container: c, parts: vec![(40, None), (47, None)] };
+        assert_eq!(fort.plan(false), vec![(40, None), (47, None)]);
     }
 
     #[test]
