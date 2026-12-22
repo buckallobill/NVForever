@@ -444,6 +444,51 @@ fn templates_make_tiles() {
 }
 
 #[test]
+fn compiled_templates_make_the_same_tiles_and_traits() {
+    let src = MemSource::default().with(
+        "m.xml",
+        r#"<menu name="M"><rect name="Panel">
+          <template name="row"><rect name="Row">
+            <x>4</x>
+            <y><copy src="me()" trait="x"/><add>3</add></y>
+            <text name="Label"><string>row</string></text>
+            <rect name="Inner"><width>9</width></rect>
+          </rect></template>
+        </rect></menu>"#,
+    );
+    let mut direct = Ui::new();
+    direct.load_menu(&src, "m.xml").unwrap();
+    let parent = direct.find_tile("M/Panel").unwrap();
+    let made = direct.add_code_tile_from_template_under(&src, parent, "row", Some("R0")).unwrap();
+    assert_eq!(direct.path_of(made), "M/Panel/R0");
+    direct.update();
+
+    let mut compiled = Ui::new();
+    compiled.load_menu(&src, "m.xml").unwrap();
+    let parent = compiled.find_tile("M/Panel").unwrap();
+    let template = compiled.compile_template_under(&src, parent, "row").unwrap();
+    let first = compiled.add_compiled_template_under(parent, &template, Some("R0"), Origin::Code).unwrap();
+    let second = compiled.add_compiled_template_under(parent, &template, Some("R1"), Origin::Code).unwrap();
+    assert_eq!(compiled.path_of(first), "M/Panel/R0");
+    assert_eq!(compiled.path_of(second), "M/Panel/R1");
+    compiled.update();
+
+    for path in ["x", "y", "Inner/width"] {
+        assert_eq!(
+            compiled.get_float(&format!("M/Panel/R0/{path}")),
+            direct.get_float(&format!("M/Panel/R0/{path}")),
+            "{path} value parity"
+        );
+    }
+    assert_eq!(compiled.get_float("M/Panel/R0/y"), Some(7.0));
+    assert_eq!(compiled.get_float("M/Panel/R1/y"), Some(7.0));
+    assert_eq!(compiled.get_string("M/Panel/R0/Label/string"), direct.get_string("M/Panel/R0/Label/string"));
+    assert_eq!(compiled.get_string("M/Panel/R1/Label/string").as_deref(), Some("row"));
+    assert_eq!(compiled.tile(compiled.find_tile("M/Panel/R1/Inner").unwrap()).origin, Origin::Code);
+    assert!(compiled.compile_template_under(&src, parent, "missing").is_none());
+}
+
+#[test]
 fn reloading_a_menu_replaces_it_and_unloading_removes_it() {
     let src = files();
     let mut ui = loaded();
@@ -2877,4 +2922,25 @@ fn missing_builtin_string_trait_target_matches_standard_omitted_string_traits_on
         assert_eq!(ui.missing_builtin_string_trait_target("SampleMenu/ContentRect/LabelText/bogus", count), None);
         assert_eq!(ui.missing_builtin_string_trait_target("globals()/string", count), None);
     }
+}
+
+#[test]
+fn a_feed_rows_trait_inside_a_tile_level_add_is_kept_on_the_row() {
+    // Synthetic, shaped like Kill Feed (ESPless)'s `combatlog.xml` rows (#9042): the row's
+    // `<_KF_Attacker>` is written inside an `<add>` that stands in the tile, in no trait.
+    let src = MemSource::default().with("feed.xml", r#"<menu name="Feed">
+      <rect name="Row1">
+        <add>
+          <_KF_Attacker>Raider</_KF_Attacker>
+        </add>
+        <text name="Attacker"><string><copy src="parent()" trait="_KF_Attacker"/></string></text>
+      </rect>
+    </menu>"#);
+    let mut ui = Ui::new();
+    ui.load_menu(&src, "feed.xml").unwrap();
+    ui.update();
+    assert_eq!(ui.get_string("Feed/Row1/_KF_Attacker").as_deref(), Some("Raider"));
+    assert_eq!(ui.get_string("Feed/Row1/Attacker/string").as_deref(), Some("Raider"));
+    assert!(!ui.warnings.iter().any(|w| w.contains("is no operator")), "{:?}", ui.warnings);
+    assert!(ui.warnings.iter().any(|w| w.contains("<_KF_Attacker> inside <add>")), "{:?}", ui.warnings);
 }

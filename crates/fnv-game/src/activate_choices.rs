@@ -139,12 +139,14 @@ impl Game<'_> {
         for (perk, rank) in owned {
             let edited = self.lu3.perk_edits.get(&perk).cloned();
             let Some(def) = edited.as_ref().or_else(|| data.perks.get(&perk)) else { continue };
-            for e in def.entries.iter().filter(|e| e.rank < rank.max(1)) {
+            for (place, e) in def.entries.iter().enumerate().filter(|(_, e)| e.rank < rank.max(1)) {
                 let PerkEffect::EntryPoint(ep) = &e.effect else { continue };
                 if ep.point != ACTIVATE || ep.function != ADD_ACTIVATE_CHOICE || ep.unit.is_none() {
                     continue;
                 }
-                let Some(conds) = ep.conditions.as_ref() else { continue };
+                let Some(record) = ep.conditions.as_ref() else { continue };
+                // Pages a script changed (One111's SetConditionFormThree…, `crate::nvse_one111`).
+                let conds = self.perk_entry_conditions(perk, place, record);
                 let label = format!("{} activate choice", data.name(perk));
                 let tab = |t: i8| conds.iter().filter(|(k, _)| *k == t).map(|(_, c)| c.clone()).collect::<Vec<_>>();
                 if conds.iter().any(|(t, _)| !matches!(t, 0 | 1)) {

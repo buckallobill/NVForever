@@ -927,13 +927,18 @@ impl Game<'_> {
         let ids: Vec<(u32, FormId, FormId, usize, Option<FormId>, bool)> = self
             .effects
             .iter()
-            .filter(|e| data.effect_items.get(&e.source).and_then(|l| l.get(e.index)).is_some_and(|i| !i.conditions.is_empty()))
+            .filter(|e| {
+                data.effect_items.get(&e.source).and_then(|l| l.get(e.index)).is_some_and(|i| !i.conditions.is_empty())
+                    || (!self.one111.lists.is_empty() && self.one111.lists.contains_key(&crate::nvse_one111::ListKey::Two(e.source, e.index as i32)))
+            })
             .map(|e| (e.id, e.target, e.source, e.index, e.caster, e.inactive))
             .collect();
         for (id, target, source, index, caster, inactive) in ids {
             let Some(item) = data.effect_items.get(&source).and_then(|l| l.get(index)) else { continue };
             let label = format!("{} effect {index}", data.name(source));
-            let pass = self.conditions_pass(&item.conditions, Some(target), caster, &label);
+            // A list a script changed (One111's SetConditionFormTwo…, `crate::nvse_one111`).
+            let conds = self.condition_list(crate::nvse_one111::ListKey::Two(source, index as i32), &item.conditions);
+            let pass = self.conditions_pass(&conds, Some(target), caster, &label);
             if pass && inactive {
                 self.activate_effect(id);
             } else if !pass && !inactive {

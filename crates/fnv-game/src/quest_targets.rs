@@ -71,14 +71,23 @@ impl Game<'_> {
         let Some(def) = self.data.quests.get(&quest) else { return Vec::new() };
         let mut out = Vec::new();
         for objective in open {
+            // One111's key for a target's list: the objective by its place among the
+            // quest's objectives, the target by its place in the record
+            // (`crate::nvse_one111::ListKey::Three`).
+            let place = def.objectives.keys().position(|k| *k == objective).and_then(|p| i32::try_from(p).ok()).unwrap_or(-2);
+            let key = |t: usize| crate::nvse_one111::ListKey::Three(quest, place, i32::try_from(t).unwrap_or(-1));
             // The scripts' target list when they changed it (`crate::nvse_jip10`): a
             // record's target keeps its conditions, an added one has none [hypothesis].
             if self.objective_targets_changed(quest, objective) {
                 let record = def.objectives.get(&objective).map(|d| d.targets.clone()).unwrap_or_default();
                 for (index, target) in self.objective_targets(quest, objective).into_iter().enumerate() {
-                    let t = record.iter().find(|t| t.target == Some(target));
+                    let at = record.iter().position(|t| t.target == Some(target));
+                    let t = at.map(|k| &record[k]);
                     let label = format!("QUST {quest} objective {objective} target {index}");
-                    let shown = t.is_none_or(|t| self.conditions_pass(&t.conditions, Some(target), None, &label));
+                    let shown = at.zip(t).is_none_or(|(k, t)| {
+                        let conds = self.condition_list(key(k), &t.conditions);
+                        self.conditions_pass(&conds, Some(target), None, &label)
+                    });
                     out.push(TargetCheck { quest, objective, index, target, ignores_locks: t.is_some_and(|t| t.ignores_locks), shown, at: None });
                 }
                 continue;
@@ -86,7 +95,9 @@ impl Game<'_> {
             for (index, t) in def.objectives.get(&objective).into_iter().flat_map(|d| d.targets.iter().enumerate()) {
                 let Some(target) = t.target else { continue };
                 let label = format!("QUST {quest} objective {objective} target {index}");
-                let shown = self.conditions_pass(&t.conditions, Some(target), None, &label);
+                // A list a script changed (One111's SetConditionFormThree…, `crate::nvse_one111`).
+                let conds = self.condition_list(key(index), &t.conditions);
+                let shown = self.conditions_pass(&conds, Some(target), None, &label);
                 out.push(TargetCheck { quest, objective, index, target, ignores_locks: t.ignores_locks, shown, at: None });
             }
         }

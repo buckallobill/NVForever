@@ -329,7 +329,11 @@ impl<'a> Game<'a> {
     /// Target): the one the actor talks with, for the talking gestures.
     fn idle_allowed_with(&mut self, actor: FormId, target: Option<FormId>, idle: FormId) -> bool {
         match self.idle_def(idle).map(|d| d.conditions.as_deref()) {
-            Some(Some(c)) => c.is_empty() || self.conditions_pass(c, Some(actor), target, &format!("IDLE {idle}")),
+            Some(Some(c)) => {
+                // A list a script changed (One111's SetConditionFormOne…, `crate::nvse_one111`).
+                let c = self.condition_list(crate::nvse_one111::ListKey::One(idle), c);
+                c.is_empty() || self.conditions_pass(&c, Some(actor), target, &format!("IDLE {idle}"))
+            }
             _ => false,
         }
     }

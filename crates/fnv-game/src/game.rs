@@ -10837,7 +10837,9 @@ impl<'a> Game<'a> {
             // PlayerConcussed is cast while the head is whole and its Reduced Perception
             // holds once the head is crippled (crippled-limbs.md §2) [hypothesis: the
             // original rechecks a spell's effects as it does an ability's].
-            let pass = self.conditions_pass(&e.conditions, Some(target), caster, &label);
+            // A list a script changed (One111's SetConditionFormTwo…, `crate::nvse_one111`).
+            let conds = self.condition_list(crate::nvse_one111::ListKey::Two(source, index as i32), &e.conditions);
+            let pass = self.conditions_pass(&conds, Some(target), caster, &label);
             let mgef = self.magic_effect_def(e.effect);
             if !pass && !permanent && e.duration == 0 {
                 if ingestible && (!mods.hit || self.resisted(target, mgef.as_ref()) < 1.0) {

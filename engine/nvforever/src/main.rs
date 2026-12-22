@@ -367,6 +367,7 @@ mod env_light_log;
 mod rooms;
 mod terrain;
 mod terrain_surface;
+mod mesh_blend_rule;
 mod mesh_terrain_blend;
 mod terrain_lod;
 mod terrain_parallax_ab;

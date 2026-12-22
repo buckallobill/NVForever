@@ -57,10 +57,18 @@ the game's own systems, through `Game::condition_list` (the changed copy, else t
 record's): the message box's buttons (`Game::hidden_buttons`), the recipe menu
 (`Game::recipe_shown`) and GetAvailableRecipes, terminal menu items (`terminal::items`,
 keyed by the item's place in the record; an item a script added has no list), topic infos
-(`Game::line_verdict`, `run_info`) and packages (`Game::check_package`,
-`package_conditions_pass`) [hypothesis: that the game's own tests read a changed list, the
-plugin changing the list in place; #9201]. **Follow-up**: idles (the idle tree walk),
-effects, quest targets and perks still read their records' lists.
+(`Game::line_verdict`, `run_info`), packages (`Game::check_package`,
+`package_conditions_pass`), idles (`Game::idle_allowed`, the idle tree walk's test), effects
+(`Game::apply_magic_item`, the condition recheck, the aid preview), a quest's own list (its
+dialogue gate) and its objectives' targets (`Game::check_quest_targets`, the objective by
+its place among the quest's objectives, the target by its place in the record), and perks:
+the perk's own list (`chargen::requirements_met`, `requirement_line`) and its entry points'
+pages (`Game::perk_entry_conditions`, read by the entry points and the activation choices;
+a page the record leaves empty counts once a script gives it conditions) [hypothesis: that
+the game's own tests read a changed list, the plugin changing the list in place; #9201].
+The idle tree's grouping (which branch is a talking or weapon-out one, `FidgetKind::gates`,
+`talk_node`) still reads the record's lists: it sorts the tree, it does not test it
+[decision].
 
 **Catalogue fixes**: the wiki pages GetConditionFormOneFloat, SetConditionFormOneFloat and
 SetConditionFormOneForm carry the template name of the Int function (copied from a

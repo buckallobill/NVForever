@@ -426,6 +426,37 @@ pub struct Template {
     pub body: Vec<Node>,
 }
 
+/// [design] A template compiled once for repeated instantiation: tile shape and parsed
+/// traits are kept here so each copy clones them instead of walking and evaluating the XML
+/// again (`list::reconcile` makes a list's row tiles in one pass).
+#[derive(Clone, Debug)]
+pub struct CompiledTemplate {
+    nodes: Vec<CompiledNode>,
+}
+
+#[derive(Clone, Debug)]
+enum CompiledNode {
+    Tile { kind: String, name: String, children: Vec<CompiledNode> },
+    Template { name: String, body: Vec<Node> },
+    Trait(CompiledTrait),
+}
+
+#[derive(Clone, Debug)]
+struct CompiledTrait {
+    name: String,
+    value: Value,
+    expr: Option<Vec<Op>>,
+    built_in_label: Option<String>,
+}
+
+fn nodes_include(nodes: &[Node]) -> bool {
+    nodes.iter().any(|node| match node {
+        Node::Element(e) if e.is("include") => true,
+        Node::Element(e) => nodes_include(&e.children),
+        _ => false,
+    })
+}
+
 #[derive(Clone, Debug)]
 pub struct Tile {
     /// [design] Provenance of this tile, independent of later trait writes.
@@ -1404,6 +1435,11 @@ impl Ui {
     /// how the original treats a trait written twice is not known; includes that set a
     /// trait the including file set too depend on it].
     fn put_trait(&mut self, src: &dyn Source, tile: TileId, e: &Element) {
+        let compiled = self.compile_trait(src, e);
+        self.write_compiled_trait(tile, &compiled);
+    }
+
+    fn compile_trait(&mut self, src: &dyn Source, e: &Element) -> CompiledTrait {
         let asked = RefCell::new(Vec::new());
         let string = |n: &str, explicit: bool| {
             let text = src.game_string(n);
@@ -1433,7 +1469,15 @@ impl Ui {
         for w in warns {
             self.warnings.push(format!("<{}>: {w}", e.name));
         }
-        let existing = self.tile(tile).trait_index(&e.name);
+        CompiledTrait { name: e.name.clone(), value, expr, built_in_label }
+    }
+
+    fn write_compiled_trait(&mut self, tile: TileId, compiled: &CompiledTrait) {
+        let name = &compiled.name;
+        let value = compiled.value.clone();
+        let expr = compiled.expr.clone();
+        let built_in_label = compiled.built_in_label.clone();
+        let existing = self.tile(tile).trait_index(name);
         let write_serial = self.next_write_serial();
         let slot = self.slot(tile).expect("a loaded tile");
         if let Some(k) = existing {
@@ -1447,7 +1491,7 @@ impl Ui {
                     self.gen += 1;
                     let gen = self.gen;
                     let old = &mut self.tiles[slot].traits[k];
-                    old.name = e.name.clone();
+                    old.name = name.clone();
                     old.value = Value::default();
                     old.expr = Some(ops);
                     old.changed = gen;
@@ -1465,7 +1509,7 @@ impl Ui {
                 None => {
                     let differs = value.differs(&self.tiles[slot].traits[k].value);
                     let old = &mut self.tiles[slot].traits[k];
-                    old.name = e.name.clone();
+                    old.name = name.clone();
                     old.value = value;
                     old.expr = None;
                     old.write_serial = write_serial;
@@ -1488,9 +1532,9 @@ impl Ui {
             None => {
                 self.gen += 1;
                 let gen = self.gen;
-                let key = trait_key(&e.name);
+                let key = trait_key(name);
                 let has_expr = expr.is_some();
-                let mut new = Trait::new(e.name.clone(), value, expr, gen);
+                let mut new = Trait::new(name.clone(), value, expr, gen);
                 new.write_serial = write_serial;
                 new.built_in_label = built_in_label;
                 let idx = self.tiles[slot].traits.len() as u32;
@@ -1500,7 +1544,7 @@ impl Ui {
                     self.tiles[slot].expr_traits.push(idx);
                 }
                 self.tiles[slot].traits_shape += 1;
-                if e.name.eq_ignore_ascii_case("childcount") {
+                if name.eq_ignore_ascii_case("childcount") {
                     self.tiles[slot].explicit_childcount = true;
                 }
                 self.dirty = true;
@@ -2495,18 +2539,99 @@ impl Ui {
         self.add_template_under(src, parent, template, name, origin)
     }
 
+    fn template_body(&self, parent: TileId, template: &str) -> Option<Vec<Node>> {
+        let mut look = Some(parent);
+        loop {
+            let t = look?;
+            if let Some(tp) = self.tile(t).templates.iter().find(|tp| tp.name.eq_ignore_ascii_case(template)) {
+                return Some(tp.body.clone());
+            }
+            look = self.tile(t).parent;
+        }
+    }
+
+    /// [design] Compile a template once for repeated instantiation: tile shape and parsed
+    /// traits are recorded so each copy only clones them. `None` for a missing template or
+    /// one whose body still has an unresolved include (the direct path reads its source).
+    #[track_caller]
+    pub fn compile_template_under(&mut self, src: &dyn Source, parent: TileId, template: &str) -> Option<CompiledTemplate> {
+        self.entered("compile_template_under");
+        if !self.is_live(parent) {
+            return None;
+        }
+        let body = self.template_body(parent, template)?;
+        if nodes_include(&body) {
+            return None;
+        }
+        let nodes = self.compile_nodes(src, &body)?;
+        Some(CompiledTemplate { nodes })
+    }
+
+    /// [design] Instantiate a template compiled by [`Ui::compile_template_under`].
+    #[track_caller]
+    pub fn add_compiled_template_under(&mut self, parent: TileId, template: &CompiledTemplate, name: Option<&str>, origin: Origin) -> Option<TileId> {
+        self.entered("add_compiled_template_under");
+        if !self.is_live(parent) {
+            return None;
+        }
+        let before = self.tile(parent).children.len();
+        self.fill_compiled(parent, &template.nodes, &origin, name);
+        let made = *self.tile(parent).children.get(before)?;
+        Some(made)
+    }
+
+    fn compile_nodes(&mut self, src: &dyn Source, nodes: &[Node]) -> Option<Vec<CompiledNode>> {
+        let mut out = Vec::new();
+        for n in nodes {
+            let Node::Element(e) = n else { continue };
+            if is_tile(e) {
+                let children = self.compile_nodes(src, &e.children)?;
+                out.push(CompiledNode::Tile {
+                    kind: e.name.clone(),
+                    name: e.attr("name").unwrap_or("").to_string(),
+                    children,
+                });
+            } else if e.is("template") {
+                let name = e.attr("name").unwrap_or("").to_string();
+                let body = self.expand_includes(src, &e.children, 0);
+                if nodes_include(&body) {
+                    return None;
+                }
+                out.push(CompiledNode::Template { name, body });
+            } else if e.is("include") {
+                return None;
+            } else {
+                out.push(CompiledNode::Trait(self.compile_trait(src, e)));
+            }
+        }
+        Some(out)
+    }
+
+    fn fill_compiled(&mut self, parent: TileId, nodes: &[CompiledNode], origin: &Origin, mut top_name: Option<&str>) {
+        for node in nodes {
+            match node {
+                CompiledNode::Tile { kind, name, children } => {
+                    let name = top_name.take().unwrap_or(name.as_str());
+                    let child = self.new_tile(kind, name, Some(parent), origin.clone());
+                    self.fill_compiled(child, children, origin, None);
+                }
+                CompiledNode::Template { name, body } => {
+                    let slot = self.slot(parent).expect("a loaded tile");
+                    if !self.tiles[slot].templates.iter().any(|tp| tp.name.eq_ignore_ascii_case(name) && nodes_same(&tp.body, body, true)) {
+                        self.tiles[slot].templates.push(Template { name: name.clone(), body: body.clone() });
+                        self.bump_shape(parent);
+                    }
+                }
+                CompiledNode::Trait(compiled) => self.write_compiled_trait(parent, compiled),
+            }
+        }
+    }
+
     fn add_template_under(&mut self, src: &dyn Source, parent: TileId, template: &str, name: Option<&str>, origin: Origin) -> Option<TileId> {
         if !self.is_live(parent) {
             return None;
         }
-        let mut look = Some(parent);
-        let mut body = loop {
-            let t = look?;
-            if let Some(tp) = self.tile(t).templates.iter().find(|tp| tp.name.eq_ignore_ascii_case(template)) {
-                break tp.body.clone();
-            }
-            look = self.tile(t).parent;
-        };
+        let mut body = self.template_body(parent, template)?;
         if let Some(n) = name {
             if let Some(Node::Element(first)) = body.iter_mut().find(|node| matches!(node, Node::Element(e) if is_tile(e))) {
                 if let Some((_, val)) = first.attrs.iter_mut().find(|(k, _)| k.eq_ignore_ascii_case("name")) {

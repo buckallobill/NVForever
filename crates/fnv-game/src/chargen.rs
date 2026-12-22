@@ -461,6 +461,8 @@ impl TraitSheet {
 /// is taken to have none).
 pub fn requirements_met(g: &mut Game, perk: FormId) -> bool {
     let Some(conds) = g.perk_def(perk).and_then(|p| p.conditions.clone()) else { return true };
+    // A list a script changed (One111's SetConditionFormThree… with −1, `crate::nvse_one111`).
+    let conds = g.condition_list(crate::nvse_one111::ListKey::Three(perk, -1, 0), &conds).into_owned();
     g.conditions_pass(&conds, Some(FormId::PLAYER_REF), None, "trait requirement")
 }
 
@@ -519,7 +521,8 @@ pub fn requirement_line(g: &Game, perk: FormId) -> String {
         Some(p) if p.min_level > 1 => format!("Level {}", p.min_level),
         _ => String::new(),
     };
-    let conds: &[Condition] = p.and_then(|p| p.conditions.as_deref()).unwrap_or_default();
+    let record: &[Condition] = p.and_then(|p| p.conditions.as_deref()).unwrap_or_default();
+    let conds = g.condition_list(crate::nvse_one111::ListKey::Three(perk, -1, 0), record);
     if conds.is_empty() {
         line.push_str("--");
         return line;
