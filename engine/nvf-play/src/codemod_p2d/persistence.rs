@@ -43,19 +43,15 @@ impl Phase2dState {
                     && saved.object.as_ref().is_some_and(|old| old.persist_id == object.persist_id)
             })
         } else {
-            // Legacy records have no instance ID. Use the requested pose to distinguish
-            // nearby same-definition records and retain the sole-match fallback.
-            let distance = |saved: &SavedCodemodVehicle| {
-                saved.pos.iter().zip(v.last_state.pos).map(|(a, b)| (a - b).powi(2)).sum::<f32>()
-            };
-            let mut candidates = self.saved_vehicles.iter().enumerate().filter(|(_, saved)| {
+            // Legacy records have no instance ID. A spawn at exactly a record's saved
+            // pose takes that one; any other takes the first of its definition.
+            let same = |saved: &SavedCodemodVehicle| {
                 saved.mod_id == mod_id && saved.object.is_none() && saved.vehicle_key == v.vehicle_key
-            });
-            candidates.next().map(|first| {
-                candidates.fold(first, |best, candidate| {
-                    if distance(candidate.1) < distance(best.1) { candidate } else { best }
-                }).0
-            })
+            };
+            self.saved_vehicles
+                .iter()
+                .position(|saved| same(saved) && saved.pos.iter().zip(v.last_state.pos).all(|(a, b)| (a - b).abs() < 1.0))
+                .or_else(|| self.saved_vehicles.iter().position(same))
         };
         if let Some(idx) = saved_index {
             let saved = self.saved_vehicles.remove(idx);

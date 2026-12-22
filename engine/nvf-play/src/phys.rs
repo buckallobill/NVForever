@@ -109,6 +109,9 @@ pub struct PhysState {
     /// The cell of every reference of the loaded cells, in the world or not (so a
     /// reference the simulation brings back can get its collision again).
     pub ref_cell: HashMap<u32, PhysCell>,
+    /// Loaded outdoor squares without terrain: their ground is whatever collision
+    /// their references have at the moment.
+    landless: std::collections::HashSet<(i32, i32)>,
     /// References created at run time (dropped items) that have collision now.
     pub created: BTreeMap<u32, CreatedBody>,
     /// Ash and goo piles left without collision ([`dropped::is_static_pile`], #5909),
@@ -291,6 +294,7 @@ impl PhysState {
             space: Space::Exterior,
             cells: BTreeMap::new(),
             ref_cell: HashMap::new(),
+            landless: Default::default(),
             created: BTreeMap::new(),
             static_piles: HashSet::new(),
             pile_grounds: Vec::new(),
@@ -1777,6 +1781,9 @@ impl PhysState {
             let ready = no_land && (water || with_collision > 0
                 || ids.iter().any(|&id| self.world.ref_center(id).is_some()));
             self.world.set_landless_cell_ready(grid, ready);
+            if no_land {
+                self.landless.insert(grid);
+            }
         }
         // Dropped items: the simulation's created references standing in this cell
         // (FormIDs above every placed one, so the order stays by FormID).
@@ -1928,6 +1935,7 @@ impl PhysState {
         self.world.set_water(water_area(cell), None);
         if let PhysCell::Exterior(x, y) = cell {
             self.world.set_landless_cell_ready((x, y), false);
+            self.landless.remove(&(x, y));
             self.world.remove_terrain((x, y));
         }
         for r in c.refs {
@@ -2001,6 +2009,26 @@ impl PhysState {
             // taken away: asleep they hung there and held up the tribal who drops in].
             let woken = self.world.wake_ref(form_id);
             debug!("collision of {form_id:08X} restored{}", if woken > 0 { format!(": {woken} dynamic bodies awake") } else { String::new() });
+        }
+        self.refresh_landless(form_id);
+    }
+
+    /// A road enabled or disabled in a square without terrain changes whether that
+    /// square has ground.
+    fn refresh_landless(&mut self, form_id: u32) {
+        let changed: Vec<((i32, i32), bool)> = self
+            .landless
+            .iter()
+            .filter_map(|&grid| {
+                let cell = self.cells.get(&PhysCell::Exterior(grid.0, grid.1))?;
+                cell.refs.contains(&form_id).then(|| {
+                    let ready = cell.surface.is_some() || cell.refs.iter().any(|&id| self.world.ref_center(id).is_some());
+                    (grid, ready)
+                })
+            })
+            .collect();
+        for (grid, ready) in changed {
+            self.world.set_landless_cell_ready(grid, ready);
         }
     }
 

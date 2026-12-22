@@ -557,6 +557,13 @@ impl Phase2dState {
         if self.coop_guest_mode { v.coop_net.is_none() } else { v.parked }
     }
 
+    /// The space a vehicle is simulated and drawn in: its registered door world,
+    /// else (on the host) the space its saved object belongs to.
+    fn home_space(&self, v: &LiveVehicle) -> Option<SavedObjectSpace> {
+        let saved = if self.coop_guest_mode { None } else { v.object.as_ref().and_then(|o| o.space) };
+        self.doors.worlds.get(&v.token).map(|&w| SavedObjectSpace::Exterior(w)).or(saved)
+    }
+
     fn retire_joint(&mut self, token: HandleToken, reason: Option<&str>) {
         let Some(j) = self.joints.remove(&token) else {
             return;
@@ -1875,7 +1882,9 @@ impl Phase2dBridge {
         let st = self.lock();
         st.vehicles
             .values()
-            .filter(|v| !st.hidden(v) && st.doors.worlds.get(&v.token).is_none_or(|&w|st.doors.here==Some(SavedObjectSpace::Exterior(w))))
+            .filter(|v| !st.hidden(v) && st.home_space(v).is_none_or(|home| {
+                st.doors.here == Some(home) || (st.doors.here.is_none() && !st.doors.worlds.contains_key(&v.token))
+            }))
             .map(|v| {
                 let driver_actor = v.spec.seats.iter()
                     .position(|s| matches!(s.role, fnv_codemod::phase2d::SeatRole::Driver))
@@ -2761,14 +2770,11 @@ pub(crate) fn pre_physics_vehicles(
     let guest = st.coop_guest_mode;
     let tokens: Vec<HandleToken> = st.vehicles.keys().copied().collect();
     for tok in tokens {
-        let door_world = st.doors.worlds.get(&tok).copied();
-        let Some(v) = st.vehicles.get_mut(&tok) else { continue };
         // An occupied persistent car stays network-visible when the host
         // walks indoors. Its saved exterior still owns the simulation.
-        let home = door_world.map(SavedObjectSpace::Exterior).or_else(|| {
-            if guest { None } else { v.object.as_ref().and_then(|o| o.space) }
-        });
+        let home = st.vehicles.get(&tok).and_then(|v| st.home_space(v));
         let away = home.is_some_and(|home| home != space);
+        let Some(v) = st.vehicles.get_mut(&tok) else { continue };
         if away {
             v.pending_forces.clear();
             v.pending_torques.clear();
@@ -2777,7 +2783,18 @@ pub(crate) fn pre_physics_vehicles(
         if away || (guest && v.coop_net.is_none()) || (!guest && v.parked) {
             if v.spawned_in_phys {
                 v.spawned_in_phys = false;
-                phys.world.remove_vehicle(v.phys_id);
+                let phys_id = v.phys_id;
+                // Joints come out first, so their handles survive until the car is back.
+                for j in st.joints.values_mut() {
+                    if j.spawned_in_phys
+                        && (j.spec.vehicle_a == tok
+                            || matches!(j.spec.target, VehicleJointTarget::Vehicle(b) if b == tok))
+                    {
+                        phys.world.remove_vehicle_joint(j.token.get());
+                        j.spawned_in_phys = false;
+                    }
+                }
+                phys.world.remove_vehicle(phys_id);
             }
             continue;
         }
@@ -2914,6 +2931,12 @@ pub(crate) fn pre_physics_vehicles(
                 }
             };
             let (Some(va_phys), Some(target_phys)) = (phys_a, phys_target) else {
+                // An end that exists but has no body yet (away, parked) is waited for.
+                if st.vehicles.contains_key(&spec.vehicle_a)
+                    && !matches!(spec.target, VehicleJointTarget::Vehicle(t) if !st.vehicles.contains_key(&t))
+                {
+                    continue;
+                }
                 warn!("codemod[vehicles]: retiring joint {} because endpoint is missing", jtok.get());
                 st.retire_joint(jtok, Some("endpoint-removed"));
                 continue;

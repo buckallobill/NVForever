@@ -1821,7 +1821,7 @@ impl PhysWorld {
                 let v_lat = v_pt.dot(wheel_right);
                 let wheel_speed = v_long.hypot(v_lat);
 
-                let is_rear_handbrake = controls.handbrake && !w.steerable;
+                let is_rear_handbrake = controls.handbrake && !w.steerable && !park_hold;
                 let (material, reported_surface) = self.wheel_material(&hit);
                 let surface = WheelSurface::from_material(material);
                 let (grip, rolling, slip_stretch) = surface.tire_coefficients();
@@ -1863,6 +1863,12 @@ impl PhysWorld {
                 } else {
                     (-v_lat * mass / denom * 0.7).clamp(-max_lat_f, max_lat_f)
                 };
+                if park_hold {
+                    // Held still sideways too: velocity damping alone leaves a car across a
+                    // slope creeping downhill.
+                    let slope = gravity_mps2 * wheel_right.z * mass / (grounded_count.max(1) as f32);
+                    f_lat = (-v_lat * mass / denom + slope).clamp(-max_lat_f, max_lat_f);
+                }
 
                 // Longitudinal drive (torque curve + gearbox), service brake (front-biased),
                 // handbrake (rear lock only), engine braking, and rolling resistance.
@@ -2658,8 +2664,8 @@ fn parking_brake_holds(
 const IDLE_HOLD_SPEED_MPS: f32 = 1.0;
 
 /// Whether a driven car's brake hold catches it this step: someone aboard, no autopilot,
-/// not towed, neither throttle (or reverse) nor brake pressed, and slower than
-/// [`IDLE_HOLD_SPEED_MPS`].
+/// not towed, no throttle (or reverse), and slower than [`IDLE_HOLD_SPEED_MPS`]. A held
+/// brake or handbrake at that speed is the same hold.
 fn idle_brake_holds(
     occupied: bool,
     ai_driven: bool,
@@ -2671,7 +2677,6 @@ fn idle_brake_holds(
         && !ai_driven
         && !towed
         && controls.throttle.abs() <= 1e-3
-        && controls.brake.abs() <= 1e-3
         && speed_mps.is_finite()
         && speed_mps < IDLE_HOLD_SPEED_MPS
 }
@@ -4382,6 +4387,36 @@ mod tests {
     }
 
     #[test]
+    fn held_car_does_not_creep_across_a_slope() {
+        let braked = VehicleControls { handbrake: true, brake: 1.0, ..Default::default() };
+        for controls in [VehicleControls::default(), braked] {
+            for deg in [3.0_f32, 8.0, 14.0] {
+                let vid = VEHICLE_PHYS_ID_BASE + 70;
+                let mut w = flat_ground_world();
+                add_ramp(&mut w, 906, -600.0, deg);
+                let ground_z = 600.0 * deg.to_radians().tan();
+                let mut spec = highwayman_spec([0.0, 0.0, ground_z + 40.0]);
+                let half = std::f32::consts::FRAC_PI_4;
+                spec.rotation = [0.0, 0.0, half.sin(), half.cos()]; // nose across the slope
+                w.add_vehicle(vid, spec).expect("spawn highwayman");
+                assert!(w.set_vehicle_occupants(vid, [0x14]));
+                assert!(w.set_vehicle_controls(vid, controls));
+                for _ in 0..120 {
+                    w.step();
+                }
+                let settled = w.vehicle_state(vid).expect("car");
+                for _ in 0..600 {
+                    w.step();
+                }
+                let end = w.vehicle_state(vid).expect("car");
+                let crept = (end.pos[0] - settled.pos[0]).hypot(end.pos[1] - settled.pos[1]);
+                eprintln!("across {deg} deg, handbrake {}: crept {crept:.1} units", controls.handbrake);
+                assert!(crept < 15.0, "a held car must not creep across {deg} deg: {crept:.1} units");
+            }
+        }
+    }
+
+    #[test]
     fn throttle_from_the_idle_hold_pulls_away_up_the_slope() {
         let vid = VEHICLE_PHYS_ID_BASE + 69;
         let mut w = driven_car_on_a_hill(8.0, vid);
@@ -4447,7 +4482,7 @@ mod tests {
         assert!(!idle_brake_holds(true, false, true, &idle, 0.5), "towed cars roll free");
         assert!(!idle_brake_holds(true, false, false, &gas, 0.5), "throttle releases it");
         assert!(!idle_brake_holds(true, false, false, &reverse, 0.5), "reverse releases it");
-        assert!(!idle_brake_holds(true, false, false, &brake, 0.5), "the driver brakes for himself");
+        assert!(idle_brake_holds(true, false, false, &brake, 0.5), "a braked car is held too");
         assert!(!idle_brake_holds(true, false, false, &idle, 1.5), "coasting is left alone");
         assert!(!idle_brake_holds(true, false, false, &idle, f32::NAN));
     }
@@ -4707,6 +4742,47 @@ mod tests {
             let case = format!("{kmh_a}+{kmh_b} km/h offset {offset} throttle {throttle}: rise {rise:.1} u, energy {after:.1} after {at_contact:.1}");
             eprintln!("head-on {case}");
             if rise >= 70.0 || after > at_contact * 1.05 {
+                failures.push(case);
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    #[test]
+    fn pickups_side_swiping_at_speed_stay_down_and_carry_on() {
+        let (a, b) = (VEHICLE_PHYS_ID_BASE + 92, VEHICLE_PHYS_ID_BASE + 93);
+        let mut failures = Vec::new();
+        for (mph, lean) in [(40.0f32, 1.5f32), (50.0, 2.5), (60.0, 3.5)] {
+            let mut w = test_track(150_000.0, None);
+            w.add_vehicle(a, pickup_spec([0.0, 0.0, 2.0], [0.0, 0.0, 0.0, 1.0])).unwrap();
+            w.add_vehicle(b, pickup_spec([190.0, 0.0, 2.0], [0.0, 0.0, 0.0, 1.0])).unwrap();
+            assert!(w.set_vehicle_occupants(a, [0x14]));
+            assert!(w.set_vehicle_occupants(b, [0x15]));
+            for _ in 0..90 {
+                w.step();
+            }
+            let speed = mph * 0.44704;
+            for (id, side) in [(a, lean), (b, -lean)] {
+                let body = w.vehicles[&id].body;
+                w.w.bodies.get_mut(body).unwrap().set_linvel(Vector::new(side, speed, 0.0), true);
+                w.set_vehicle_controls(id, VehicleControls::default());
+            }
+            let rest = [w.vehicle_state(a).unwrap().pos[2], w.vehicle_state(b).unwrap().pos[2]];
+            let (mut rise, mut fastest, mut tilt, mut yaw, mut closest) = (0.0f32, 0.0f32, 0.0f32, 0.0f32, f32::MAX);
+            for _ in 0..180 {
+                w.step();
+                let (sa, sb) = (w.vehicle_state(a).unwrap(), w.vehicle_state(b).unwrap());
+                closest = closest.min(sb.pos[0] - sa.pos[0]);
+                rise = rise.max(sa.pos[2] - rest[0]).max(sb.pos[2] - rest[1]);
+                for s in [&sa, &sb] {
+                    fastest = fastest.max(speed_mps(s));
+                    tilt = tilt.max(roll_and_tilt_deg(s).1);
+                    yaw = yaw.max(quat_yaw(s.rot).to_degrees().abs());
+                }
+            }
+            let case = format!("{mph} mph lean {lean}: closest {closest:.0} u, rise {rise:.1} u, fastest {fastest:.1} from {speed:.1}, tilt {tilt:.1}, yaw {yaw:.1}");
+            eprintln!("side swipe {case}");
+            if closest > 170.0 || rise >= 25.0 || fastest > speed * 1.02 || tilt > 10.0 || yaw > 25.0 {
                 failures.push(case);
             }
         }
