@@ -176,7 +176,7 @@ impl Game<'_> {
 
     /// Queue a one-shot `ReloadEquippedModels` slot bitmask for `actor` (OR-coalescing
     /// repeated calls in the same frame; `PLAYER_REF` is never evicted) [design].
-    pub(crate) fn queue_equipped_model_reload(&mut self, actor: FormId, mask: u32) {
+    pub fn queue_equipped_model_reload(&mut self, actor: FormId, mask: u32) {
         self.gaps.queue_equipped_model_reload(actor, mask);
     }
 

@@ -1,0 +1,11 @@
+id = "cloth"
+name = "Cloth"
+version = "0.1.0"
+api = "0.4"
+runtime = "luau"
+scripts = ["main.luau"]
+authors = ["NVForever Examples"]
+license = "GPL-3.0-or-later"
+description = "Register reviewed outfit panels and static sheets for cloth simulation."
+permissions = ["anim.rig", "config"]
+function-prefix = "Cloth_"

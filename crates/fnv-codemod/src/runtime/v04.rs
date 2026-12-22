@@ -9,12 +9,15 @@
 use super::ownership::ScopeError;
 use super::{gameplay, types, Data, ErrorCode};
 use crate::owned_handles::{HandleError, HandleKind, HandleToken, OwnedResource};
+use crate::phase3e;
 use crate::phase4a::{
     self, ActionFlags, ActorFrameIn, ActorPost, BonePose, ClaimBones, ClaimSpec, FrameFlags,
     GroundSample, Intent, MotionOut, Phase4aCommand, RootMotionMode, RootTransform,
     SkeletonInfo, SpeedClass, Stance,
 };
 use crate::phase4b::{self, Phase4bCommand};
+
+pub mod cloth;
 
 mod wit_v04 {
     wasmtime::component::bindgen!({
@@ -88,7 +91,7 @@ mod wit_v04 {
 pub(super) use wit_v04::nvforever::api0_4_0::{
     anim_assets, anim_events, camera_cinematic, combat_vats, events_v04, motion_debug,
     motion_kernels, motion_types, movement_control, physical_rig, pose_control, radio_audio,
-    dust, ride_crash, vehicle_motion, world_destruct,
+    dust, rig_chains, ride_crash, vehicle_motion, world_destruct,
 };
 pub(super) use wit_v04::{CodeModHostV04, CodeModHostV04Pre};
 
@@ -2029,9 +2032,197 @@ impl events_v04::Host for Data {
     }
 }
 
+impl Data {
+    fn rig_chain_change(
+        &mut self,
+        handle: super::v03::anim_ik::OwnedHandle,
+        id: String,
+        change: phase3e::ChainChange,
+    ) -> Result<(), types::Error> {
+        self.v04_claim_stage("rig-chains", "anim.rig")?;
+        let token = super::v03::parse_rig_handle(handle)?;
+        let owner = self.scope.owner.clone();
+        let mut state = self.scope.state();
+        state.drain_finished_phase2a_handles();
+        state.handles().get(&owner, token, HandleKind::SkinnedRig)
+            .map_err(handle_error)?;
+        state.validate_rig_chain(&owner, token, &id, &change).map_err(invalid_arg)?;
+        state.record_phase3e_command(&owner, phase3e::Phase3eCommand::RigChain { token, id, change });
+        Ok(())
+    }
+}
+
+impl rig_chains::Host for Data {
+    fn set_rig_chain(
+        &mut self,
+        handle: super::v03::anim_ik::OwnedHandle,
+        spec: rig_chains::RigChainSpec,
+    ) -> Result<(), types::Error> {
+        let chain = phase3e::ChainSpec {
+            bones: spec.bones,
+            stiffness: spec.stiffness,
+            damping: spec.damping,
+            drag: spec.drag,
+            gravity: spec.gravity,
+            wind_scale: spec.wind_scale,
+        };
+        self.rig_chain_change(handle, spec.id, phase3e::ChainChange::Set(chain))
+    }
+
+    fn drive_rig_chain(
+        &mut self,
+        handle: super::v03::anim_ik::OwnedHandle,
+        id: String,
+        drive: rig_chains::RigChainDrive,
+    ) -> Result<(), types::Error> {
+        let drive = phase3e::ChainDrive {
+            accel: drive.accel.map(from_vec3).unwrap_or_default(),
+            wind_scale: drive.wind_scale,
+            agitation: drive.agitation.unwrap_or_default(),
+        };
+        self.rig_chain_change(handle, id, phase3e::ChainChange::Drive(drive))
+    }
+
+    fn clear_rig_chain(
+        &mut self,
+        handle: super::v03::anim_ik::OwnedHandle,
+        id: String,
+    ) -> Result<(), types::Error> {
+        self.rig_chain_change(handle, id, phase3e::ChainChange::Clear)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cloth_requires_gameplay_init_and_rig_permission() {
+        use cloth::api::Host as _;
+        let mut data = chain_data(crate::ApiVersion::V031);
+        let path = "Meshes/Test.nif".to_string();
+        assert!(data.disable(path.clone()).is_err());
+        data.api = crate::ApiVersion::V04;
+        data.init = false;
+        assert!(data.disable(path.clone()).is_err());
+        data.init = true;
+        data.disable(path.clone()).unwrap();
+        assert!(data.cloth.as_ref().unwrap().paths.contains_key(r"meshes\test.nif"));
+        data.permissions.clear();
+        assert!(data.disable(path).is_err());
+    }
+
+    #[test]
+    fn invalid_wind_does_not_replace_the_current_field() {
+        use cloth::api::{Host as _, WindField};
+        let mut data = chain_data(crate::ApiVersion::V04);
+        let field = WindField {
+            acceleration: 20.0,
+            min_breeze: 0.1,
+            gust_base: 1.0,
+            gust_amplitude: 0.2,
+            gust_frequency: 2.0,
+            mod_frequency: 0.5,
+            mod_phase: -1.0,
+            subtle: 0.3,
+            medium: 0.6,
+            high: 1.0,
+        };
+        data.set_wind(field).unwrap();
+        let previous = data.cloth.as_ref().unwrap().clone();
+        for invalid in [
+            WindField { min_breeze: 1.1, ..field },
+            WindField { high: -0.1, ..field },
+            WindField { gust_frequency: f32::NAN, ..field },
+        ] {
+            assert!(data.set_wind(invalid).is_err());
+        }
+        data.init = false;
+        assert!(data.set_wind(field).is_err());
+        assert!(std::sync::Arc::ptr_eq(&previous, data.cloth.as_ref().unwrap()));
+    }
+
+    fn chain_data(api: crate::ApiVersion) -> Data {
+        use crate::modifiers::{InstanceGeneration, OwnerScope, TierKind};
+        use std::sync::{Arc, Mutex};
+        let host = super::super::Host::new(None, 7, std::time::Duration::ZERO).unwrap();
+        let initial = super::super::initial_rngs(7, "chains", crate::Runtime::ScriptHost, false);
+        let rng = Arc::new(Mutex::new(initial.guest));
+        let wasi_rng = initial
+            .wasi
+            .map_or_else(|| Arc::clone(&rng), |r| Arc::new(Mutex::new(r)));
+        let wasi = super::super::wasi::State::new(
+            "chains",
+            host.start_time,
+            wasi_rng,
+            initial.wasi_seed,
+            None,
+        );
+        Data {
+            id: "chains".into(),
+            api,
+            scope: super::super::ownership::TierScope::new(
+                Arc::clone(&host.scope),
+                OwnerScope::new(host.session, "chains", InstanceGeneration(1), TierKind::Gameplay),
+            ),
+            time: host.time,
+            wasi,
+            visual_log: None,
+            visual_state: None,
+            motion: false,
+            kernels: Default::default(),
+            keys: None,
+            rng,
+            loaded: Arc::clone(&host.loaded),
+            loaded_api: Arc::clone(&host.loaded_api),
+            bridge: Default::default(),
+            permissions: ["anim.rig".to_owned()].into_iter().collect(),
+            prefix: String::new(),
+            mod_index: 0,
+            instance_id: 0,
+            cloth: Default::default(),
+            init: true,
+            storage: Default::default(),
+            extensions: Default::default(),
+            in_hook: false,
+            in_shutdown: false,
+            in_audio_decide: false,
+            audio_hook_registered: false,
+            audio_hook_categories: Default::default(),
+            audio_clamp_warned: false,
+            limits: super::super::Limits {
+                used: 0,
+                total: Arc::new(super::super::MemoryBudget {
+                    used: std::sync::atomic::AtomicUsize::new(0),
+                    cap: 1024 * 1024,
+                }),
+                reclaim: None,
+            },
+        }
+    }
+
+    #[test]
+    fn rig_chain_claim_is_denied_below_api_04() {
+        for api in [crate::ApiVersion::V03, crate::ApiVersion::V031] {
+            let data = chain_data(api);
+            // The permission is held (inherited anim.rig), so only the api gate can refuse.
+            assert!(data.permissions.contains("anim.rig"));
+            let err = data
+                .v04_claim_stage("rig-chains", "anim.rig")
+                .err()
+                .expect("a pre-0.4 api must be refused");
+            assert!(matches!(err.code, ErrorCode::Denied), "wrong code for {}", api.as_str());
+            assert_eq!(
+                err.message,
+                format!(
+                    "rig-chains requires api = \"0.4\" (manifest declares api = \"{}\")",
+                    api.as_str()
+                )
+            );
+        }
+        let data = chain_data(crate::ApiVersion::V04);
+        assert!(data.v04_claim_stage("rig-chains", "anim.rig").is_ok());
+    }
 
     #[test]
     fn flags_convert_bit_for_bit() {

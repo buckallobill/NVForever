@@ -1,9 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! Unified Luau script host for NVForever Code Mods (`api = "0.1"` and `api = "0.2"`).
-//!
-//! Built with `mlua` (vendored Luau) targeting `wasm32-wasip2`. At load time it
-//! queries `codemod.api-version()` and exposes `0.2`-only modules (`mod_scope`)
-//! strictly when `api == "0.2"`.
+//! Shared Luau host. Install API extensions according to the manifest version.
 use mlua::{Function, Lua, LuaOptions, MultiValue, RegistryKey, StdLib, Value as LuaValue};
 use std::cell::RefCell;
 
@@ -11,6 +7,7 @@ mod api;
 mod api_v02;
 mod api_v03;
 mod api_v031;
+mod cloth;
 mod payload;
 
 fn lua_integer_to_i32(value: mlua::Integer) -> Result<i32, std::num::TryFromIntError> {
@@ -35,6 +32,8 @@ mod bindings {
             import nvforever:api/vehicle-motion@0.4.0;
             import nvforever:api/radio-audio@0.4.0;
             import nvforever:api/movement-control@0.4.0;
+            import nvforever:api/rig-chains@0.4.0;
+            import nvforever:api/cloth@0.4.0;
             export prepare-scripts: func(files: list<tuple<string, list<u8>>>) -> result<_, string>;
             export eval-repl: func(source: string) -> result<string, string>;
         }
@@ -105,6 +104,8 @@ mod bindings {
             "nvforever:api/ride-crash@0.4.0": nvforever_codemod::v04::ride_crash,
             "nvforever:api/dust@0.4.0": nvforever_codemod::v04::dust,
             "nvforever:api/movement-control@0.4.0": nvforever_codemod::v04::movement_control,
+            "nvforever:api/cloth@0.4.0": nvforever_codemod::v04::cloth,
+            "nvforever:api/rig-chains@0.4.0": nvforever_codemod::v04::rig_chains,
             "nvforever:api/audio-live@0.3.1": nvforever_codemod::v031::audio_live,
         },
     });
@@ -175,6 +176,9 @@ impl ScriptHost {
         }
         if is_v031() {
             api_v031::install(&lua).map_err(|e| e.to_string())?;
+        }
+        if api_version_tuple() >= (0, 4, 0) {
+            cloth::install(&lua).map_err(|e| e.to_string())?;
         }
         // Freeze standard libraries and installed API tables before compiling/running
         // untrusted mod scripts. Top-level script globals stay writable in the

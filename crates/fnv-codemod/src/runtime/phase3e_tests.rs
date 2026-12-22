@@ -50,6 +50,14 @@ impl RecordingPhase3eHost {
 }
 
 impl Phase3eHost for RecordingPhase3eHost {
+    fn validate_chain_path(&self, _: &OwnerScope, path: &str, bones: &[String]) -> Result<(), String> {
+        if path == "assets/rig.glb" && bones == ["Pin", "Tip"] {
+            Ok(())
+        } else {
+            Err("unknown chain path".into())
+        }
+    }
+
     fn apply_actions(&self, actions: &[Phase3eAction]) {
         self.actions.lock().unwrap().extend_from_slice(actions);
         for action in actions {
@@ -283,6 +291,170 @@ end
     let (_, rec_luau, _) = run_pkg(tmp.path(), luau_pkg);
     assert_eq!(cmds_rust, rec_luau.commands(), "Rust == Luau command parity");
 
+}
+
+#[test]
+fn inherited_anim_ik_has_no_chain_calls_before_v04() {
+    for api in ["0.3", "0.3.1"] {
+        let tmp = tempdir().unwrap();
+        let pkg = write_p5_package(
+            tmp.path(), "chains", api, r#""anim.rig""#, GuestKind::Luau,
+            Some(r#"
+function on_init()
+    assert(type(anim_ik.spawn_skinned_rig) == "function")
+    assert(anim_ik.set_rig_chain == nil)
+    assert(anim_ik.drive_rig_chain == nil)
+    assert(anim_ik.clear_rig_chain == nil)
+    assert(cloth == nil)
+end
+"#),
+        );
+        run_pkg(tmp.path(), pkg);
+    }
+}
+
+#[test]
+fn chain_calls_error_at_runtime_before_v04_and_succeed_at_v04() {
+    // Same body for every api: spawn a rig, then call each chain function under pcall.
+    const BODY: &str = r#"
+function on_init()
+    local r = assert(anim_ik.spawn_skinned_rig({asset_path="assets/rig.glb", pos={x=0,y=0,z=0}}))
+    local s = {id="tail", bones={"Pin","Tip"}, stiffness=0.5, damping=6, drag=2, gravity=0.3, wind_scale=1}
+    local ok, res = pcall(function() return anim_ik.set_rig_chain(r, s) end)
+    CHECK_SET
+    ok, res = pcall(function() return anim_ik.drive_rig_chain(r, "tail", {agitation=0.5}) end)
+    CHECK_DRIVE
+    ok, res = pcall(function() return anim_ik.clear_rig_chain(r, "tail") end)
+    CHECK_CLEAR
+end
+"#;
+    for api in ["0.3", "0.3.1"] {
+        let tmp = tempdir().unwrap();
+        let refused = r#"assert(ok == false and type(res) == "string")"#;
+        let src = BODY
+            .replace("CHECK_SET", refused)
+            .replace("CHECK_DRIVE", refused)
+            .replace("CHECK_CLEAR", refused);
+        let pkg = write_p5_package(
+            tmp.path(), "chains-old", api, r#""anim.rig""#, GuestKind::Luau, Some(&src),
+        );
+        let (_, rec, _) = run_pkg(tmp.path(), pkg);
+        assert!(
+            !rec.commands().iter().any(|c| matches!(c, Phase3eCommand::RigChain { .. })),
+            "api {api}: a refused chain call must not record a command"
+        );
+    }
+    let tmp = tempdir().unwrap();
+    let accepted = "assert(ok == true and res)";
+    let src = BODY
+        .replace("CHECK_SET", accepted)
+        .replace("CHECK_DRIVE", accepted)
+        .replace("CHECK_CLEAR", accepted);
+    let pkg = write_p5_package(
+        tmp.path(), "chains-new", "0.4", r#""anim.rig""#, GuestKind::Luau, Some(&src),
+    );
+    let (_, rec, _) = run_pkg(tmp.path(), pkg);
+    assert_eq!(
+        rec.commands().iter().filter(|c| matches!(c, Phase3eCommand::RigChain { .. })).count(),
+        3
+    );
+}
+
+#[test]
+fn component_importing_rig_chains_is_refused_before_v04() {
+    // A component whose only import is the 0.4 rig-chains interface.
+    let wasm = wat::parse_str(
+        r#"(component (import "nvforever:api/rig-chains@0.4.0" (instance)))"#,
+    )
+    .unwrap();
+    let manifest = |api: &str| {
+        Manifest::parse(&format!(
+            r#"
+id = "chains-wasm"
+name = "Chains Wasm"
+version = "0.1.0"
+api = "{api}"
+component = "mod.wasm"
+authors = ["Test"]
+license = "MIT"
+description = "imports rig-chains"
+permissions = ["anim.rig"]
+function-prefix = "Chains_"
+"#
+        ))
+        .unwrap()
+    };
+    for api in ["0.3", "0.3.1"] {
+        let mut host = Host::new(None, 7, Duration::ZERO).unwrap();
+        let err = host
+            .load(&manifest(api), &wasm)
+            .err()
+            .unwrap_or_else(|| panic!("api {api} must refuse a rig-chains import"));
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("rig-chains@0.4") && msg.contains("requires api = \"0.4\""),
+            "api {api}: unexpected refusal: {msg}"
+        );
+        assert!(msg.contains(&format!("manifest declares api = \"{api}\"")), "{msg}");
+    }
+    // Control: at api 0.4 the import is not refused for its api (any other load
+    // failure of this bare component, e.g. missing exports, is unrelated).
+    let mut host = Host::new(None, 7, Duration::ZERO).unwrap();
+    if let Some(err) = host.load(&manifest("0.4"), &wasm).err() {
+        let msg = format!("{err:#}");
+        assert!(!msg.contains("requires api"), "api 0.4 wrongly refused: {msg}");
+    }
+}
+
+#[test]
+fn cloth_example_replaces_its_registrations_on_reload() {
+    let tmp = tempdir().unwrap();
+    let source = include_str!("../../../../examples/codemods/cloth/main.luau");
+    let package = |script: &str| write_p5_package(
+        tmp.path(), "cloth", "0.4", r#""anim.rig""#, GuestKind::Luau, Some(script),
+    );
+    let (mut host, _, fixture) = run_pkg(tmp.path(), package(source));
+    let mut game = fixture.game();
+    let layer = host.cloth_layers().next().unwrap().clone();
+    assert_eq!(layer.paths.len(), 21);
+    assert_eq!(layer.wind.unwrap().acceleration, 90.0);
+    // ARMO 0x00020429.
+    let path = r"meshes\armor\lucassimms\m\outfitm.nif";
+    let cloth::Registration::Outfit { rules, links, .. } = &layer.paths[path] else { panic!() };
+    assert!(rules.inherit_support);
+    assert_eq!((rules.leg_margin, rules.near_leg_looseness), (2.5, 0.5));
+    assert_eq!((rules.min_panel, links.sectors), (8, 12));
+
+    let edited = source.replace("min_panel = 8,", "min_panel = 42,")
+        .replace("acceleration = 90,", "acceleration = 12,");
+    host.reload_in_game(&package(&edited), &mut game).unwrap();
+    let current = host.cloth_layers().next().unwrap();
+    assert_eq!(current.wind.unwrap().acceleration, 12.0);
+    let cloth::Registration::Outfit { rules, .. } = &current.paths[path] else { panic!() };
+    assert_eq!(rules.min_panel, 42);
+    host.reload_in_game(&package("function on_init() end"), &mut game).unwrap();
+    assert!(host.cloth_layers().next().is_none());
+}
+
+#[test]
+fn rig_chains_are_validated_in_spawn_transaction() {
+    let tmp = tempdir().unwrap();
+    let pkg = write_p5_package(tmp.path(), "chains", "0.4", r#""anim.rig""#, GuestKind::Luau,
+        Some(r#"
+function on_init()
+    local r = assert(anim_ik.spawn_skinned_rig({asset_path="assets/rig.glb", pos={x=0,y=0,z=0}}))
+    local s = {id="tail", bones={"Pin","tip"}, stiffness=0.5, damping=6, drag=2, gravity=0.3, wind_scale=1}
+    local ok, err = anim_ik.set_rig_chain(r, s)
+    assert(ok == nil and err ~= nil)
+    s.bones[2] = "Tip"
+    assert(anim_ik.set_rig_chain(r, s))
+    assert(anim_ik.drive_rig_chain(r, "tail", {agitation=0.5}))
+    assert(anim_ik.clear_rig_chain(r, "tail"))
+    assert(not anim_ik.drive_rig_chain(r, "tail", {}))
+end
+"#));
+    let (_, rec, _) = run_pkg(tmp.path(), pkg);
+    assert_eq!(rec.commands().iter().filter(|c| matches!(c, Phase3eCommand::RigChain { .. })).count(), 3);
 }
 
 #[test]

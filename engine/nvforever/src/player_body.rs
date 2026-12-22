@@ -2609,6 +2609,22 @@ mod sequence_pose_aid;
 #[path = "player_body/mirror_legs.rs"]
 mod mirror_legs;
 
+impl PlayerBody {
+    pub(crate) fn wears_cloth_path(&self, actors: &fnv_actor::ActorForms, paths: &std::collections::HashSet<String>) -> bool {
+        let Some(body) = &self.body else { return false };
+        let sex = usize::from(body.female);
+        body.worn.iter().copied().any(|id| {
+            let addons = actors.armors.get(&id).map(|armor| armor.addons.as_slice()).unwrap_or_default();
+            std::iter::once(id).chain(addons.iter().copied()).any(|id| {
+                let Some(armor) = actors.armors.get(&id).filter(|a| a.slots & fnv_actor::resolve::slot::UPPER_BODY != 0) else { return false };
+                let worn = body.biped_models.get(&id).unwrap_or(&armor.worn);
+                worn[sex].as_deref().or(worn[0].as_deref())
+                    .is_some_and(|path| paths.contains(&fnv_vfs::normalize(&fnv_actor::resolve::mesh_path(path))))
+            })
+        })
+    }
+}
+
 pub struct PlayerBodyPlugin {
     /// `--first-person-body`.
     pub first_person_body: bool,
@@ -3420,7 +3436,10 @@ fn shape_arm_partitions(cpu: &Mesh, s: &PartShape) -> Vec<bool> {
 }
 
 fn part_mesh<'a>(u: &'a PartUse, index: usize, meshes: &'a Assets<Mesh>) -> &'a Mesh {
-    u.meshes.get(index).and_then(|h| h.as_ref()).and_then(|h| meshes.get(h)).unwrap_or(&u.part.shapes[index].cpu)
+    if let Some((_, cpu)) = u.cloth.as_deref().and_then(|cloth| cloth.splits.iter().rev().find(|(i, _)| *i == index)) {
+        return cpu;
+    }
+    u.meshes.get(index).and_then(Option::as_ref).and_then(|handle| meshes.get(handle)).unwrap_or(&u.part.shapes[index].cpu)
 }
 
 /// Split shape `si` of `u` into two draws on the body skeleton by `split` (per partition, in
@@ -3435,12 +3454,16 @@ fn split_shape(u: &mut PartUse, meshes: &mut Assets<Mesh>, si: usize, split: &[b
     for (p, &m) in s.partitions.iter().zip(split) {
         if m { moved.push(p.clone()) } else { kept.push(p.clone()) }
     }
+    let move_index = u.part.shapes.len();
+    let eligible = s.skin.is_some() && !s.cap;
     let mut moved_shape = s.clone();
     moved_shape.partitions = Arc::new(moved);
-    moved_shape.mesh = meshes.add(moved_mesh);
+    let cloth = if eligible { u.cloth.as_deref_mut() } else { None };
+    moved_shape.mesh = nvf_assets::actor::upload_split(cloth, meshes, move_index, moved_mesh);
     let shapes = &mut Arc::make_mut(&mut u.part).shapes;
     shapes[si].partitions = Arc::new(kept);
-    shapes[si].mesh = meshes.add(kept_mesh);
+    let cloth = if eligible { u.cloth.as_deref_mut() } else { None };
+    shapes[si].mesh = nvf_assets::actor::upload_split(cloth, meshes, si, kept_mesh);
     shapes.push(moved_shape);
     u.meshes[si] = None;
     u.meshes.push(None);
@@ -3633,7 +3656,7 @@ fn keep_light_glow(uses: &mut [(usize, PartUse)]) {
 fn build_rig(commands: &mut Commands, parent: Entity, world: &ActorWorld, ctx: &mut ActorCtx, a: &Appearance, view: View, shows: Option<&[Show]>) -> Result<Rig, String> {
     let skel = ctx.skeleton(&a.skeleton).ok_or_else(|| format!("skeleton {} not loaded", a.skeleton))?;
     let mut stats = crate::actors::ActorStats::default();
-    let mut uses = part_uses(a, world, ctx, &mut stats);
+    let mut uses = part_uses(a, world, ctx, &mut stats, view == View::Third);
     if stats.parts_missing > 0 {
         warn!("player {view:?} rig: {} parts not loaded", stats.parts_missing);
     }
@@ -7221,6 +7244,7 @@ mod tests {
             materials: vec![],
             layers: vec![],
             meshes: vec![],
+            cloth: None,
             hidden_shapes: hidden.iter().map(|n| n.to_string()).collect(),
             by_ancestor: false,
             no_shadow: false,
@@ -7560,6 +7584,7 @@ mod tests {
             materials: vec![Handle::default(); n],
             layers: vec![],
             meshes: vec![None; n],
+            cloth: None,
             hidden_shapes: vec![],
             by_ancestor: false,
             no_shadow: false,

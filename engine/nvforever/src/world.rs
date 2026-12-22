@@ -3522,6 +3522,9 @@ pub fn spawn_model(
     // (#2549: a torch's glow card, else a flat sheet); a posed model stays as posed. Its
     // holder carries the reference's RefVisual, so moving and redrawing it take them along.
     let mut boards = nvf_assets::model::BakedBillboards::default();
+    let cloth = models.data.cloth.clone().filter(|paths| !paths.placed.is_empty());
+    let cloth_path = cloth.as_ref().map(|_| fnv_vfs::normalize(&path));
+    let mut cloth_model = None;
     for (index, s) in model.shapes.iter().enumerate() {
         let shape = nvf_play::clutter_pose::shape_transform(posed.as_ref(), s);
         let board = match posed.is_none().then_some(scenery) {
@@ -3567,6 +3570,17 @@ pub fn spawn_model(
         }
         if !scenery {
             commands.entity(e).insert(crate::codemod_visual::ModelExtras::placed(r, &model.extra_data));
+        }
+        if let Some((paths, path)) = cloth.as_deref().zip(cloth_path.as_deref()) {
+            if !scenery && !p.imposter && !billboard && stages.is_none() && posed.is_none() {
+                let candidate = cloth_model.get_or_insert_with(|| models.cloth_model(path, &base.world_alt_textures))
+                    .as_ref().and_then(|m| nvf_assets::model::PlacedClothCandidate::for_draw(paths, path, m, s, parent));
+                if let Some(candidate) = candidate {
+                    commands.entity(e).insert(candidate);
+                } else if paths.watch {
+                    commands.entity(e).insert(nvf_assets::model::ClothWatch::new(path, s, parent));
+                }
+            }
         }
         #[cfg(any(test, debug_assertions, feature = "dev-aids"))]
         if s.external_emittance && !scenery && !billboard && posed.is_none()
@@ -3668,15 +3682,22 @@ pub(crate) fn blend_backfill(
     mut state: ResMut<crate::mesh_terrain_blend::BlendState>,
     mut models: ModelCtx,
     shapes: Untracked,
+    placed_cloth: Query<&crate::cloth::ClothRig, With<nvf_assets::model::PlacedClothCandidate>>,
     cells: Query<(), With<CellEntity>>,
 ) {
     if !std::mem::take(&mut state.shapes_pending) {
         return;
     }
     let mut by_ref = HashMap::<u32, Vec<_>>::new();
+    let has_placed_cloth = !placed_cloth.is_empty();
     for (e, r, mesh, material, parent) in &shapes {
         if cells.contains(parent.parent()) {
-            by_ref.entry(r.0).or_default().push((e, &mesh.0, &material.0));
+            let source = if has_placed_cloth {
+                placed_cloth.get(e).ok().and_then(|rig| rig.placed_source(mesh)).unwrap_or(&mesh.0)
+            } else {
+                &mesh.0
+            };
+            by_ref.entry(r.0).or_default().push((e, source, &material.0));
         }
     }
     let (mut tracked, mut convertible) = (0, 0);

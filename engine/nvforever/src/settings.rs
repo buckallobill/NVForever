@@ -15,6 +15,7 @@
 //! choices [design: the menu overhaul], whose INI value is the choice's name, an older
 //! slider's part still loading.
 
+use crate::cloth::{ClothSettings, STRENGTHS};
 use crate::draw_distance::{self, DrawClass, DrawDistances};
 use crate::flashlight::{FlashlightLook, LightKind, UNITS_PER_METRE};
 use crate::fly::FlyCam;
@@ -120,6 +121,9 @@ pub fn register(app: &mut App) {
                 slider: None,
             },
         );
+    }
+    if app.world().contains_resource::<ClothSettings>() {
+        register_cloth(app);
     }
     if has_npc_diagonal {
         add_setting(
@@ -1124,10 +1128,70 @@ pub(crate) fn read_ini_in_benchmark() {
     BENCHMARK_READS_INI.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
+fn register_cloth(app: &mut App) {
+    add_setting(app, Setting {
+        key: "cloth-physics",
+        group: GROUP_WORLD,
+        label: "Cloth physics",
+        note: "Loose fabric on supported outfits moves with the wearer and the wind.",
+        switches: "--cloth-physics",
+        get: |w| w.resource::<ClothSettings>().enabled,
+        set: crate::cloth::set_enabled,
+        slider: None,
+    });
+    let chosen = |w: &World| STRENGTHS[w.resource::<ClothSettings>().strength].to_string();
+    let pick = |w: &mut World, text: &str| {
+        let Some(i) = STRENGTHS.iter().position(|name| name.eq_ignore_ascii_case(text.trim())) else { return false };
+        w.resource_mut::<ClothSettings>().strength = i;
+        true
+    };
+    add_choice_list(app, Setting {
+        key: "cloth-strength",
+        group: GROUP_WORLD,
+        label: "Cloth strength",
+        note: "How strongly wind moves loose outfit fabric.",
+        switches: "",
+        get: |_| false,
+        set: |_, _| {},
+        slider: None,
+    }, ChoiceList {
+        names: |_| STRENGTHS.iter().map(|name| (*name).to_string()).collect(),
+        chosen,
+        pick,
+        save: chosen,
+        load: pick,
+        ask_keep: false,
+    });
+}
+
+#[cfg(test)]
+#[test]
+fn cloth_strength_round_trips_and_follows_the_cloth_switch() {
+    use nvf_play::settings::Settings;
+
+    let mut app = App::new();
+    app.insert_resource(ClothSettings { enabled: false, strength: 0 });
+    register_cloth(&mut app);
+    let rows = app.world().resource::<Settings>();
+    let row = rows.index("cloth-strength").unwrap();
+    let list = rows.choices(row).unwrap();
+    assert_eq!((list.chosen)(app.world()), "Subtle");
+    assert_eq!(rows.disabled_status(app.world(), row), Some("Requires Cloth Physics."));
+    for name in STRENGTHS {
+        assert!((list.load)(app.world_mut(), name));
+        assert_eq!((list.save)(app.world()), name);
+    }
+    app.world_mut().resource_mut::<ClothSettings>().enabled = true;
+    assert_eq!(app.world().resource::<Settings>().disabled_status(app.world(), row), None);
+    assert_eq!((list.chosen)(app.world()), "High");
+}
+
 /// The rows of the settings page's Graphics and Display tabs a benchmark run with
 /// `--benchmark-settings stored` does not read, and why (docs/design/benchmark-mode.md,
 /// "Stored settings"). Every other row of those two tabs it registers and reads.
 pub(crate) const BENCHMARK_ABSENT: &[(&str, &str)] = &[
+    ("cloth-physics", "optional simulation of worn outfits"),
+    ("cloth-strength", "wind response of worn outfits"),
     ("quality", "it reads the rows it covers and sets none at the start; its Steam Deck first start writes the INI"),
     (crate::quality_governor::KEY, "a benchmark measures fixed settings, which the governor would lower while it measures"),
     ("head-tracking", "actors' animation, not the picture"),

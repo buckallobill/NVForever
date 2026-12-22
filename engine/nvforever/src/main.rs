@@ -175,6 +175,7 @@ mod hdr;
 mod hdr_calibrate;
 mod aerial;
 mod fly;
+mod cloth;
 mod foot_ik;
 mod npc_diagonal;
 mod upright;
@@ -1219,6 +1220,11 @@ struct Args {
     /// bob (view_sway.rs); a switch of the settings page.
     #[arg(long, requires = "play")]
     no_weapon_sway: bool,
+    /// Cloth Physics: loose fabric on reviewed vanilla outfits, tents, banners and flags
+    /// moves with the wearer and the weather's wind, pinned at its anchors (cloth/); off
+    /// unless given; a switch of the settings page.
+    #[arg(long, requires = "play")]
+    cloth_physics: bool,
     /// Camera Motion: in first person the view bobs with each step, breathes and jolts when
     /// hit (head_bob.rs); off unless given; a switch of the settings page.
     #[arg(long, requires = "play", conflicts_with = "no_head_bob")]
@@ -3291,6 +3297,7 @@ fn run_with_args(line: Vec<String>) -> AppExit {
         app.add_plugins(turret_aim::TurretAimPlugin);
         // Also with --no-foot-ik: the settings page can switch it on.
         app.add_plugins(foot_ik::FootIkPlugin { enabled: !args.no_foot_ik });
+        app.add_plugins(cloth::ClothPlugin { enabled: args.cloth_physics });
         // Off unless --npc-diagonal-movement: the settings page can switch it on.
         app.add_plugins(npc_diagonal::NpcDiagonalPlugin { on: args.npc_diagonal_movement });
         app.add_plugins(upright::UprightPlugin);
@@ -4042,6 +4049,9 @@ fn install_code_mods(
             .unwrap_or_default();
         launch.set_phase3e_bridge(bridge3e.clone());
         app.insert_resource(bridge3e);
+        if app.world().get_resource::<cloth::ClothSettings>().is_some_and(|settings| settings.enabled) {
+            codemod_anim_ik::configure_chain_validation(app.world());
+        }
         app.add_plugins(codemod_anim_ik::CodemodAnimIkPlugin);
         let bridge3f = app
             .world()

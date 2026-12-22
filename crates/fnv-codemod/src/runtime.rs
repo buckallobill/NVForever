@@ -41,6 +41,7 @@ mod v02;
 mod v03;
 mod v031;
 mod v04;
+pub use v04::cloth;
 mod motion;
 pub(crate) mod motion_workers;
 pub use motion::{MotionCallError, MotionPrepared, PoseFinalized};
@@ -328,6 +329,7 @@ impl ResourceLimiter for Limits {
 }
 
 struct Data {
+    cloth: Option<Arc<cloth::Registrations>>,
     id: String,
     time: GameTime,
     rng: SharedRng,
@@ -512,6 +514,7 @@ fn finish_interop_linker(mut linker: Linker<Data>) -> Result<Linker<Data>> {
 /// and the motion interfaces (docs/design/code-mods-0.4-animation.md).
 fn v04_linker(engine: &Engine) -> Result<Linker<Data>> {
     let mut linker = Linker::new(engine);
+    cloth::api::add_to_linker::<_, HasSelf<_>>(&mut linker, |data| data)?;
     v04::CodeModHostV04::add_to_linker::<_, HasSelf<_>>(&mut linker, |data| data)?;
     finish_interop_linker(linker)
 }
@@ -567,6 +570,7 @@ pub struct Host {
     time: GameTime,
     engine_frame: Option<u32>,
     mods: Vec<RunningMod>,
+    cloth_layers: BTreeMap<usize, Arc<cloth::Registrations>>,
     pending_box_purges: Vec<InstanceIdentity>,
     registry: Registry,
     call_stack: Vec<usize>,
@@ -658,6 +662,7 @@ impl Drop for GameplayStore<'_> {
                 .unwrap_or_else(|e| e.into_inner())
                 .remove(&module.id);
             host.registry.remove_mod(self.index);
+            host.cloth_layers.remove(&self.index);
         }
     }
 }
@@ -758,6 +763,7 @@ impl Host {
             time: GameTime::default(),
             engine_frame: None,
             mods: Vec::new(),
+            cloth_layers: BTreeMap::new(),
             pending_box_purges: Vec::new(),
             registry: Registry::default(),
             call_stack: Vec::new(),
@@ -1266,9 +1272,8 @@ impl Host {
                         .map_err(|e| e.context("validate code-mod lifecycle exports"))?,
                 )
             }
-            (ApiVersion::V031, _) | (ApiVersion::V01 | ApiVersion::V02 | ApiVersion::V03, true) => {
-                let linker = if is_script_host { &self.script_linker_v04 } else { &self.linker_v031 };
-                let pre = linker
+            (ApiVersion::V031, false) => {
+                let pre = self.linker_v031
                     .instantiate_pre(&component)
                     .map_err(|e| e.context("link component imports"))?;
                 Prepared::V031(
@@ -1276,7 +1281,8 @@ impl Host {
                         .map_err(|e| e.context("validate code-mod lifecycle exports"))?,
                 )
             }
-            (ApiVersion::V04, is_script_host) => {
+            // The shared Luau component imports 0.4 even for older manifests.
+            (ApiVersion::V04, _) | (_, true) => {
                 let linker = if is_script_host {
                     &self.script_linker_v04
                 } else {
@@ -1483,6 +1489,7 @@ impl Host {
         });
         self.generations.insert(id.clone(), generation);
         if let Some(index) = existing {
+            self.cloth_layers.remove(&index);
             let module = &mut self.mods[index];
             if let (Some(game), Some(host)) = (game.as_deref(), ownership::lock(&self.scope).phase2d()) {
                 host.before_object_reload(id, &game.world);
@@ -1559,6 +1566,9 @@ impl Host {
                 return Err(e).with_context(|| format!("codemod[{id}]: init failed"));
             }
         };
+        if let Some(layer) = &gameplay.store.data().cloth {
+            self.cloth_layers.insert(index, layer.clone());
+        }
         let wants_audio = manifest.permissions.contains("audio.control");
         let wants_visual = source.scripts().is_none()
             && manifest.permissions.contains("visual.bones")
@@ -1768,6 +1778,7 @@ impl Host {
                 prefix: manifest.function_prefix.clone(),
                 mod_index: start.identity.index,
                 instance_id: start.identity.id,
+                cloth: Default::default(),
                 init: false,
                 storage,
                 extensions,
@@ -2236,6 +2247,7 @@ impl Host {
                 prefix: String::new(),
                 mod_index: usize::MAX,
                 instance_id: 0,
+                cloth: Default::default(),
                 init: true,
                 storage: BTreeMap::new(),
                 extensions: extensions::State::default(),
@@ -2375,6 +2387,7 @@ impl Host {
     ) -> BTreeMap<String, String> {
         self.saved = self.retire_all_in_game(game);
         self.mods.clear();
+        self.cloth_layers.clear();
         self.registry = Registry::default();
         let failed = self.load_plan_in_game(discovery, plan, vfs, game);
         self.deliver_late_game_loaded(&plan.order, &failed, game);
@@ -2828,6 +2841,11 @@ impl Host {
         self.begin_frame(time);
     }
 
+    /// Only successfully initialized, still-live gameplay stores contribute.
+    pub fn cloth_layers(&self) -> impl Iterator<Item = &Arc<cloth::Registrations>> {
+        self.cloth_layers.values()
+    }
+
     pub fn gameplay_active(&self, id: &str) -> bool {
         self.loaded.read().unwrap().contains_key(id)
     }
@@ -2923,6 +2941,7 @@ impl Host {
             module.retire(RetireReason::Shutdown);
         }
         self.mods.clear();
+        self.cloth_layers.clear();
         self.registry = Registry::default();
         self.ticker = None;
         self.loaded.write().unwrap().clear();

@@ -2082,6 +2082,35 @@ impl ScopeState {
         }
     }
 
+    pub(super) fn validate_rig_chain(
+        &self, owner: &OwnerScope, token: HandleToken, id: &str, change: &crate::phase3e::ChainChange,
+    ) -> Result<(), String> {
+        use crate::phase3e::{ChainChange, ChainRegistry};
+        let host = self.phase3e.as_ref().ok_or("rig bridge unavailable")?;
+        let mut registry = host.chains(owner, token);
+        // Include earlier commands in this callback without publishing uncommitted changes.
+        if let Some(tx) = self.open.get(owner) {
+            for action in &tx.actions {
+                let ScopeAction::Phase3e { command, .. } = action else { continue };
+                match command {
+                    Phase3eCommand::SpawnSkinnedRig { token: t, spec } if *t == token => {
+                        registry = Some(ChainRegistry { path: spec.asset_path.clone(), ..Default::default() });
+                    }
+                    Phase3eCommand::RigChain { token: t, id, change } if *t == token => {
+                        if let Some(r) = &mut registry { r.apply(id, change); }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let registry = registry.ok_or("unknown rig")?;
+        registry.validate(id, change)?;
+        if let ChainChange::Set(spec) = change {
+            host.validate_chain_path(owner, &registry.path, &spec.bones)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn record_phase3e_command(&mut self, owner: &OwnerScope, command: Phase3eCommand) {
         match self.open.get_mut(owner) {
             Some(transaction) => {
@@ -2117,6 +2146,7 @@ impl ScopeState {
                     | Phase3eCommand::StopRigClip { .. }
                     | Phase3eCommand::SetRigJointOverride { .. }
                     | Phase3eCommand::ClearRigJointOverride { .. }
+                    | Phase3eCommand::RigChain { .. }
                     | Phase3eCommand::DestroySkinnedRig { .. }
                     | Phase3eCommand::ImpulseActiveRagdoll { .. } => {}
                 }
@@ -2788,6 +2818,7 @@ impl super::Host {
             .unwrap_or_else(PoisonError::into_inner)
             .remove(id);
         self.registry.remove_mod(index);
+        self.cloth_layers.remove(&index);
         Ok(true)
     }
 

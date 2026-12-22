@@ -495,8 +495,9 @@ pub fn skin_textures<'a>(part: &nvf_assets::actor::PreparedPart, given: Option<&
 /// models loaded, textures, FaceGen, body skin and hair colour applied, the hair's hat
 /// variant chosen. Parts whose model cannot be loaded are left out (counted in `stats`).
 /// Placed NPCs and the player's body (`player_body.rs`) build their parts here.
-pub fn part_uses(a: &Appearance, world: &ActorWorld, ctx: &mut ActorCtx, stats: &mut ActorStats) -> Vec<(usize, PartUse)> {
+pub fn part_uses(a: &Appearance, world: &ActorWorld, ctx: &mut ActorCtx, stats: &mut ActorStats, allow_cloth: bool) -> Vec<(usize, PartUse)> {
     let mut uses = Vec::with_capacity(a.parts.len());
+    let cloth_paths = if allow_cloth { ctx.models.data.cloth.clone() } else { None };
     // The skin textures, each tinted once per actor: the race's upper body texture with
     // the body `.egt`, its hand texture with the hand `.egt` (the left one for both
     // hands) [hypothesis, actors.md §4.1]. Face, body and hands take the actor's texture
@@ -650,7 +651,22 @@ pub fn part_uses(a: &Appearance, world: &ActorWorld, ctx: &mut ActorCtx, stats: 
         // flashlight.rs), and outfits hold a left sleeve for wearing a Pip-Boy and one for
         // not (actors.md §1.2).
         hidden_shapes.extend(part.shapes.iter().filter_map(|s| s.name.clone().filter(|n| fnv_actor::mesh::hidden_for_pipboy(n, pipboy))));
-        uses.push((pi, PartUse { meshes, part, materials, layers, hidden_shapes, by_ancestor: false, no_shadow: is_internal_head_part(&p.role) }));
+        let cloth = cloth_paths.as_deref().and_then(|paths| {
+            if p.role != "armor"
+                || !world.actors.armors.get(&p.form).is_some_and(|armor| armor.slots & fnv_actor::resolve::slot::UPPER_BODY != 0)
+                || meshes.iter().any(Option::is_some)
+            {
+                return None;
+            }
+            let path = fnv_vfs::normalize(&p.model);
+            if !paths.watch && !paths.outfits.contains(&path) {
+                return None;
+            }
+            Some(Box::new(nvf_assets::actor::ClothPart {
+                path: path.into(), skeleton: ctx.skeleton(&a.skeleton)?, splits: Vec::new(),
+            }))
+        });
+        uses.push((pi, PartUse { meshes, part, materials, layers, hidden_shapes, by_ancestor: false, no_shadow: is_internal_head_part(&p.role), cloth }));
     }
     uses
 }
@@ -708,7 +724,7 @@ pub fn spawn_body(
     };
     drop(appearance_span);
     let uses_span = info_span!("actor::part_uses").entered();
-    let (part_index, uses): (Vec<usize>, Vec<PartUse>) = part_uses(&a, world, ctx, stats).into_iter().unzip();
+    let (part_index, uses): (Vec<usize>, Vec<PartUse>) = part_uses(&a, world, ctx, stats, true).into_iter().unzip();
     drop(uses_span);
     // The race's height scales the actor [hypothesis, actors.md §3], times its own (NAM6,
     // docs/spec-notes/actor-flags.md §5) [hypothesis].
@@ -867,7 +883,7 @@ pub fn spawn_creature_body(
         }
         let materials = part.shapes.iter().map(|s| s.material.clone()).collect();
         let meshes = vec![None; part.shapes.len()];
-        uses.push(PartUse { meshes, part, materials, layers: Vec::new(), hidden_shapes: Vec::new(), by_ancestor: true, no_shadow: false });
+        uses.push(PartUse { meshes, part, materials, layers: Vec::new(), hidden_shapes: Vec::new(), by_ancestor: true, no_shadow: false, cloth: None });
     }
     // The creature's base scale (BNAM) on top of the reference's [hypothesis, §10.1].
     drop(parts_span);

@@ -257,7 +257,7 @@ fn checked_bool(v: &Value, field: &str) -> Result<bool> {
     }
 }
 
-fn opt_checked_bool(t: &Table, key: &str, default: bool) -> Result<bool> {
+pub(crate) fn opt_checked_bool(t: &Table, key: &str, default: bool) -> Result<bool> {
     match t.get::<Value>(key)? {
         Value::Nil => Ok(default),
         v => checked_bool(&v, key),
@@ -810,6 +810,52 @@ fn loaded_mod_table(lua: &Lua, info: &LoadedModInfo) -> Result<Table> {
     t.set("version", info.version.as_str())?;
     t.set("api", info.api.as_str())?;
     Ok(t)
+}
+
+fn install_rig_chains(lua: &Lua, aik: &Table) -> Result<()> {
+    use nvforever_codemod::v04::rig_chains;
+
+    aik.set("set_rig_chain", lua.create_function(|lua, (handle, t): (Value, Table)| {
+        let h = extract_anim_ik_handle(&handle)?;
+        let bones = t.get::<Table>("bones")?.sequence_values::<String>()
+            .take(9).collect::<Result<Vec<_>>>()?;
+        let number = |key: &str| checked_f32(&t.get::<Value>(key)?, key);
+        let spec = rig_chains::RigChainSpec {
+            id: t.get("id")?, bones,
+            stiffness: number("stiffness")?, damping: number("damping")?,
+            drag: number("drag")?, gravity: number("gravity")?, wind_scale: number("wind_scale")?,
+        };
+        match rig_chains::set_rig_chain(h, &spec) {
+            Ok(()) => multi_ok_unit(),
+            Err(e) => multi_err(lua, e),
+        }
+    })?)?;
+    aik.set("drive_rig_chain", lua.create_function(|lua, (handle, id, t): (Value, String, Table)| {
+        let h = extract_anim_ik_handle(&handle)?;
+        let number = |key: &str| match t.get::<Value>(key)? {
+            Value::Nil => Ok(None),
+            v => checked_f32(&v, key).map(Some),
+        };
+        let drive = rig_chains::RigChainDrive {
+            accel: match t.get::<Value>("accel")? {
+                Value::Nil => None,
+                v => Some(parse_vec3(&v, "accel")?),
+            },
+            wind_scale: number("wind_scale")?, agitation: number("agitation")?,
+        };
+        match rig_chains::drive_rig_chain(h, &id, drive) {
+            Ok(()) => multi_ok_unit(),
+            Err(e) => multi_err(lua, e),
+        }
+    })?)?;
+    aik.set("clear_rig_chain", lua.create_function(|lua, (handle, id): (Value, String)| {
+        match rig_chains::clear_rig_chain(extract_anim_ik_handle(&handle)?, &id) {
+            Ok(()) => multi_ok_unit(),
+            Err(e) => multi_err(lua, e),
+        }
+    })?)?;
+
+    Ok(())
 }
 
 pub fn install(lua: &Lua) -> Result<()> {
@@ -1627,6 +1673,10 @@ pub fn install(lua: &Lua) -> Result<()> {
             }
         })?,
     )?;
+
+    if crate::api_version_tuple() >= (0, 4, 0) {
+        install_rig_chains(lua, &aik)?;
+    }
 
     aik.set(
         "destroy_skinned_rig",

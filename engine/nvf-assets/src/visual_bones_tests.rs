@@ -403,6 +403,7 @@ fn cape_from(bytes: Vec<u8>, missing: &[&str]) -> (FixtureAssets, PartUse) {
         part: Arc::new(part),
         materials: Vec::new(),
         meshes: Vec::new(),
+        cloth: None,
         hidden_shapes: Vec::new(),
         by_ancestor: false,
         no_shadow: false,

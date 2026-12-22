@@ -485,6 +485,8 @@ mod shared_table_tests {
         ("location-load-screens", "Interface"),
         ("head-tracking", "World"),
         ("foot-ik", "World"),
+        ("cloth-physics", "World"),
+        ("cloth-strength", "World"),
         // NPC diagonal movement (owner 2026-12-08, #6536).
         ("npc-diagonal-movement", "World"),
         ("sky-clock", "World"),

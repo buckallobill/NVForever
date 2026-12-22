@@ -2859,6 +2859,20 @@ graphics preset leaves the switch off. Enhanced turns it on.
 - Command-line switches: `--no-foot-ik`
 - Registered in `engine/nvforever/src/settings.rs`
 
+### `cloth-physics`: Cloth physics
+
+- On the page: Loose fabric on supported outfits moves with the wearer and the wind.
+- Command-line switches: `--cloth-physics`
+- Off by default.
+- Registered in `engine/nvforever/src/settings.rs`
+
+### `cloth-strength`: Cloth strength
+
+- On the page: How strongly wind moves loose outfit fabric.
+- Choices are Subtle (default), Medium and High.
+- Requires Cloth Physics.
+- Registered in `engine/nvforever/src/settings.rs`
+
 ### `npc-diagonal-movement`: NPC diagonal movement
 
 - On the page: On: NPCs going at an angle while facing a target turn their legs toward where

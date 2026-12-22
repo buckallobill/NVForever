@@ -1795,7 +1795,7 @@ fn from_wit_ragdoll_group(g: anim_ik::RagdollBoneGroup) -> RagdollBoneGroup {
     }
 }
 
-fn parse_rig_handle(handle: anim_ik::OwnedHandle) -> Result<HandleToken, types::Error> {
+pub(super) fn parse_rig_handle(handle: anim_ik::OwnedHandle) -> Result<HandleToken, types::Error> {
     if handle.kind != anim_ik::AnimIkHandleKind::SkinnedRig {
         return Err(invalid_arg("handle is not an anim-ik skinned-rig handle"));
     }

@@ -1,0 +1,104 @@
+package nvforever:api@0.4.0;
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+// Gameplay init only. Each path is replaced atomically in mod load order.
+interface cloth {
+    use nvforever:api/types@0.1.0.{error};
+    enum support { tent, banner, flag }
+    /// Angular frequencies in radians/sec, phase in radians. Strength gains are fractions.
+    record wind-field {
+        acceleration: f32,
+        min-breeze: f32,
+        gust-base: f32,
+        gust-amplitude: f32,
+        gust-frequency: f32,
+        mod-frequency: f32,
+        mod-phase: f32,
+        subtle: f32,
+        medium: f32,
+        high: f32,
+    }
+    set-wind: func(field: wind-field) -> result<_, error>;
+    record region {
+        leg-margin: f32,
+        near-leg-looseness: f32,
+        hip-margin: f32,
+        min-panel: u32,
+        strip-width: f32,
+        strip-thickness: f32,
+        strip-below: f32,
+        strip-above: f32,
+        strip-weight: f32,
+        seam-margin: f32,
+        sample-weight: f32,
+        sample-quantile: f32,
+        min-samples: u32,
+        min-radius: f32,
+        lower-weight: f32,
+        hem-fraction: f32,
+        hem-band: f32,
+        strip-enabled: bool,
+        shared-hem: bool,
+        inherit-support: bool,
+    }
+    record drape {
+        sectors: u32,
+        seg: f32,
+        blend: f32,
+        waist-pin: f32,
+        hem-pin: f32,
+        /// Fraction of downward anchor travel taken up at the hem (0..1, zero disables).
+        hem-lift: f32,
+        min-len: f32,
+        max-links: u32,
+        min-members: u32,
+        sample-span: f32,
+        mass: f32,
+        damping: f32,
+        wind: f32,
+        radius: f32,
+        swing: f32,
+        stiffness: f32,
+        tie-slack: f32,
+        tie-stiffness: f32,
+    }
+    record sheet {
+        strips: u32,
+        knots: u32,
+        min-span: f32,
+        edge-fraction: f32,
+        pole-height: f32,
+        pole-inset: f32,
+        pole-width: f32,
+        pole-gap: f32,
+        rod-margin: f32,
+        rod-min: f32,
+        rod-max: f32,
+        rod-height: f32,
+        rod-overlap: f32,
+        frame-margin: f32,
+        frame-min: f32,
+        frame-max: f32,
+        hull-depth: f32,
+        fade: f32,
+        min-free: f32,
+        min-members: u32,
+        cap-fraction: f32,
+        cap-limit: f32,
+        normal-weight: f32,
+        damping: f32,
+        wind: f32,
+        swing: f32,
+        stiffness: f32,
+        tie-slack: f32,
+        tie-stiffness: f32,
+    }
+    register-outfit: func(path: string, base-only: bool, rules: region, links: drape) -> result<_, error>;
+    register-placed: func(path: string, base-only: bool, kind: support, panel: sheet) -> result<_, error>;
+    disable: func(path: string) -> result<_, error>;
+}
+
+// Independent binding world keeps existing lifecycle worlds unchanged.
+world cloth-bindings {
+    import cloth;
+}

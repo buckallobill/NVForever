@@ -55,7 +55,7 @@ pub struct PreparedShape {
     /// down times this.
     pub node: Option<usize>,
     pub own: Affine3A,
-    /// CPU copy of the mesh, kept only for models loaded with
+    /// CPU copy of the mesh, kept for reviewed cloth models and models loaded with
     /// [`ModelCtx::model_with_cpu`]. GPU meshes are render-world only: once uploaded,
     /// their vertex data can no longer be read from the main world.
     pub cpu: Option<Arc<Mesh>>,
@@ -117,6 +117,80 @@ pub struct PreparedModel {
     /// the blast throws them. Its rig is built too, so that the bodies can move its nodes
     /// once they fall (nvforever `wrecks.rs`).
     pub loose: bool,
+}
+
+/// Reviewed supports for ordinary, unskinned reference draws.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PlacedCloth {
+    Tent,
+    Banner,
+    Flag,
+}
+
+/// Whether the resolved mesh comes from the base mesh archive.
+pub fn base_mesh(data: &GameData, path: &str) -> bool {
+    data.vfs.source_of(path).is_some_and(|source| source.eq_ignore_ascii_case("Fallout - Meshes.bsa"))
+}
+
+/// Whether nothing in the file moves or deforms the cloth geometry. Skin and the
+/// controllers, interpolators and data that move nodes or vertices (transform, keyframe,
+/// path, look-at, morph) disqualify it. Controllers that only change appearance or
+/// timing (visibility, alpha, material colour, texture transform, flips, text keys, and
+/// the controller manager and sequences that carry them) leave the vertices where they
+/// are, so a tent with such a controller still qualifies; `PlacedClothCandidate::new`
+/// separately refuses a model whose rig was built.
+fn static_cloth_source<'a>(blocks: impl IntoIterator<Item = &'a str>, has_skin: bool) -> bool {
+    !has_skin && !blocks.into_iter().any(|kind| {
+        kind.ends_with("SkinInstance")
+            || matches!(kind, "NiGeomMorpherController" | "NiMorphData" | "NiTransformData" | "NiKeyframeData")
+            || ["TransformController", "KeyframeController", "PathController", "LookAtController", "MorphController",
+                "TransformInterpolator", "PathInterpolator", "LookAtInterpolator", "BSplineCompTransformInterpolator",
+                "BSplineTransformInterpolator"]
+                .iter().any(|moving| kind.ends_with(moving))
+    })
+}
+
+/// The regular draw owns the candidate and any joints built for it.
+#[derive(Component)]
+pub struct PlacedClothCandidate {
+    pub path: Arc<str>,
+    pub model: Arc<PreparedModel>,
+    pub shape: usize,
+    pub cell: Entity,
+    pub kind: PlacedCloth,
+    pub source: AssetId<Mesh>,
+}
+
+impl PlacedClothCandidate {
+    pub fn for_draw(paths: &crate::data::ClothPaths, path: &str, model: &Arc<PreparedModel>, source: &PreparedShape, cell: Entity) -> Option<Self> {
+        let index = model.shapes.iter().position(|shape| shape.block == source.block)?;
+        let mut candidate = Self::new(Some(paths), path, model, index, cell)?;
+        candidate.source = source.mesh.id();
+        Some(candidate)
+    }
+
+    pub fn new(paths: Option<&crate::data::ClothPaths>, path: &str, model: &Arc<PreparedModel>, shape: usize, cell: Entity) -> Option<Self> {
+        let kind = *paths?.placed.get(path)?;
+        if model.rig.is_some() || model.particles || model.shapes.get(shape)?.cpu.is_none() {
+            return None;
+        }
+        Some(Self { path: path.into(), model: model.clone(), shape, cell, kind, source: model.shapes[shape].mesh.id() })
+    }
+}
+
+/// Development only. Retain draw identity without keeping every CPU mesh alive.
+#[derive(Component)]
+pub struct ClothWatch {
+    pub path: String,
+    pub block: u32,
+    pub source: AssetId<Mesh>,
+    pub cell: Entity,
+}
+
+impl ClothWatch {
+    pub fn new(path: &str, shape: &PreparedShape, cell: Entity) -> Self {
+        Self { path: fnv_vfs::normalize(path), block: shape.block, source: shape.mesh.id(), cell }
+    }
 }
 
 /// An active standalone NiLightDimmerController and its target's rest values.
@@ -1309,6 +1383,47 @@ fn geometry_key(block: u32, mesh: &Mesh) -> Option<GeometryKey> {
 }
 
 impl ModelCache {
+    /// Retire cloth-only variants as their paths leave the active registry.
+    pub fn invalidate_cloth(&mut self, old: Option<&crate::data::ClothPaths>, new: Option<&crate::data::ClothPaths>) {
+        if old.map(|p| &p.placed) == new.map(|p| &p.placed) { return; }
+        let retired: Vec<_> = self.map.keys().filter(|key| {
+            key.ends_with("|cloth") && new.is_none_or(|paths| !paths.placed.contains_key(path_of_key(key)))
+        }).cloned().collect();
+        for key in retired {
+            self.map.remove(&key);
+            self.forget_geometry(&key);
+        }
+    }
+
+    /// Source draws already loaded through the ordinary cache for newly active paths.
+    pub fn cloth_draw_sources(&self, paths: &crate::data::ClothPaths, old: Option<&crate::data::ClothPaths>)
+        -> HashMap<AssetId<Mesh>, (Arc<str>, u32)>
+    {
+        let mut sources = HashMap::new();
+        for path in paths.placed.keys() {
+            if old.is_some_and(|p| p.placed.contains_key(path)) {
+                continue;
+            }
+            let Some(variants) = self.geometry.get(path) else { continue };
+            let path: Arc<str> = path.as_str().into();
+            for (key, drawn) in variants {
+                let Some(Some(model)) = self.map.get(key) else { continue };
+                if model.rig.is_some() || model.particles || model.jointed || model.loose {
+                    continue;
+                }
+                for &((block, _), mesh) in drawn {
+                    if model.shapes.iter().any(|s| s.block == block && s.mesh.id() == mesh
+                        && billboard_above(&model.nodes, s.node).is_none()
+                        && s.node.and_then(|n| damage_stages_of(&model.nodes, n)).is_none())
+                    {
+                        sources.insert(mesh, (path.clone(), block));
+                    }
+                }
+            }
+        }
+        sources
+    }
+
     /// Put a prepared model (`None`: a failure) under `key`, with the meshes it drew that
     /// the other variants of its file may share ([`SharedGeometry::drawn`]).
     fn put(&mut self, key: String, m: Option<Arc<PreparedModel>>, drawn: DrawnGeometry) {
@@ -1879,7 +1994,7 @@ impl ModelCtx<'_> {
             }
         }
         let mut share = self.cache.shared_geometry(&path);
-        let m = match self.prepare(&path, keep_cpu, first_person, swaps, &mut share) {
+        let m = match self.prepare(&path, Asked { keep_cpu, first_person, swaps, ..default() }, &mut share) {
             Ok(m) => Some(Arc::new(m)),
             Err(e) => {
                 crate::guard::failed(&mut self.cache.failures, "model", format!("{key}: {e}"));
@@ -2156,7 +2271,20 @@ impl ModelCtx<'_> {
         model
     }
 
-    fn prepare(&mut self, path: &str, keep_cpu: bool, first_person: bool, swaps: &[AltTexture], share: &mut SharedGeometry) -> Result<PreparedModel, String> {
+    /// Prepare CPU geometry only after an ordinary draw has passed the placed gate.
+    pub fn cloth_model(&mut self, path: &str, swaps: &[AltTexture]) -> Option<Arc<PreparedModel>> {
+        let path = fnv_vfs::normalize(path);
+        self.data.cloth.as_deref()?.placed.get(&path)?;
+        let key = format!("{}|cloth", model_key(&path, false, false, swaps));
+        if let Some(model) = self.cache.map.get(&key) {
+            return model.clone();
+        }
+        let mut share = self.cache.shared_geometry(&path);
+        let model = self.prepare(&path, Asked { cloth: true, swaps, ..default() }, &mut share).ok().map(Arc::new);
+        self.cache_prepared(key, model, share.drawn)
+    }
+
+    fn prepare(&mut self, path: &str, asked: Asked<'_>, share: &mut SharedGeometry) -> Result<PreparedModel, String> {
         let mut stores = Stores {
             textures: StoreTextures { textures: &mut self.textures, data: &self.data, images: &mut self.images, formats: self.formats.as_deref() },
             meshes: &mut self.meshes,
@@ -2164,7 +2292,7 @@ impl ModelCtx<'_> {
             bindposes: &mut self.bindposes,
             morphs: &mut self.cache.morphs,
         };
-        prepare_into(&mut stores, path, keep_cpu, first_person, swaps, share)
+        crate::guard::guarded(|| prepare_unguarded(&mut stores, path, asked, share))
     }
 }
 
@@ -2180,6 +2308,7 @@ fn prepare_into(sink: &mut impl ModelSink, path: &str, keep_cpu: bool, first_per
 /// (`model_key`), with the attachment copy's scene graph and an external idle's clip.
 #[derive(Clone, Copy, Default)]
 struct Asked<'a> {
+    cloth: bool,
     /// Keep a CPU copy of every shape's mesh ([`PreparedShape::cpu`]).
     keep_cpu: bool,
     /// The first-person form of the textures.
@@ -2196,7 +2325,7 @@ struct Asked<'a> {
 }
 
 fn prepare_unguarded(sink: &mut impl ModelSink, path: &str, asked: Asked<'_>, share: &mut SharedGeometry) -> Result<PreparedModel, String> {
-    let Asked { keep_cpu, first_person, swaps, attachments, external, bytes: given } = asked;
+    let Asked { cloth, keep_cpu, first_person, swaps, attachments, external, bytes: given } = asked;
     // Texture streaming (texture.rs `stream_scope`): a world model's textures may start low;
     // a first-person model's are pinned at their floor. Nothing while streaming is off.
     let _streams = crate::texture::stream_scope(!first_person);
@@ -2234,6 +2363,16 @@ fn prepare_unguarded(sink: &mut impl ModelSink, path: &str, asked: Asked<'_>, sh
             || is_editor_marker(by_block.get(&b).and_then(|o| o.name.as_deref()))
     };
 
+    if cloth {
+        // A null skin reference decodes as -1, so only a non-negative one means skin.
+        let has_skin = objects.iter().filter(|o| !o.is_node).any(|o| match dec.blocks[o.block].as_ref() {
+            Ok(s) => s.block_ref("skin_instance").is_some_and(|r| r >= 0),
+            Err(_) => true,
+        });
+        if !static_cloth_source(file.blocks.iter().map(|b| b.type_name.as_str()), has_skin) {
+            return Err("cloth source has authored deformation".into());
+        }
+    }
     let mut out = PreparedModel {
         extra_data: Arc::new(crate::NifExtraData::from_decoded(&file, &dec)),
         ..default()
@@ -2599,7 +2738,11 @@ fn prepare_unguarded(sink: &mut impl ModelSink, path: &str, asked: Asked<'_>, sh
             out.skinned += 1;
         }
         let material = sink.material(material);
-        let cpu = keep_cpu.then(|| Arc::new(mesh.clone()));
+        let node = o.parent.and_then(|p| node_index.get(&p).copied());
+        let cloth_cpu = cloth && !hidden && rig.is_none() && !out.particles
+            && billboard_above(&out.nodes, node).is_none()
+            && node.and_then(|n| damage_stages_of(&out.nodes, n)).is_none();
+        let cpu = (keep_cpu || cloth_cpu).then(|| Arc::new(mesh.clone()));
         // Ranges into the mesh's triangles: only when `build_mesh` kept every one.
         let drawn = mesh.indices().map_or(0, |i| i.len() / 3);
         let segments = segment_triangles(shape, tris).filter(|_| drawn == tris).unwrap_or_default();
@@ -2654,7 +2797,7 @@ fn prepare_unguarded(sink: &mut impl ModelSink, path: &str, asked: Asked<'_>, sh
             transform: t,
             name: o.name.clone(),
             ancestors,
-            node: o.parent.and_then(|p| node_index.get(&p).copied()),
+            node,
             own: if o.parent.is_some() { affine(&o.transform) } else { Affine3A::IDENTITY },
             external_emittance: props.external_emittance(),
             look: {
@@ -2694,6 +2837,16 @@ fn prepare_unguarded(sink: &mut impl ModelSink, path: &str, asked: Asked<'_>, sh
 mod tests {
     use super::*;
     use fnv_nif::scene::Transform as NifTransform;
+
+    #[test]
+    fn placed_cloth_leaves_authored_skin_and_animation_alone() {
+        assert!(static_cloth_source(["BSFadeNode", "NiTriStrips", "NiTextKeyExtraData"], false));
+        assert!(!static_cloth_source(["NiTriStrips"], true));
+        assert!(static_cloth_source(["NiControllerManager", "NiControllerSequence"], false));
+        for kind in ["NiSkinInstance", "BSDismemberSkinInstance", "NiTransformController", "NiGeomMorpherController"] {
+            assert!(!static_cloth_source(["NiTriStrips", kind], false), "{kind}");
+        }
+    }
 
     fn psys_track(system: &str, controller: &str) -> fnv_nif::anim::Track {
         fnv_nif::anim::Track {

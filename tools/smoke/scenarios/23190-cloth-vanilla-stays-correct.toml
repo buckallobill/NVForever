@@ -1,0 +1,14 @@
+[[scenario]]
+name = "cloth-vanilla-stays-correct"
+source = "Native outfit cloth (#7503, docs/design/cloth-physics.md)"
+note = "The Fort stages Caesar's robe and Legion outfits near the player. The smoke harness currently checks admission and warnings in logs."
+areas = ["actors", "physics"]
+paths = ["engine/nvforever/src/cloth/**", "engine/nvf-assets/src/actor.rs", "engine/nvforever/src/settings.rs"]
+args = ["--play", "--world", "TheFortWorld", "--pos=1350,2022,2200", "--heading", "90", "--hour", "12", "--no-voice", "--cloth-physics"]
+run_seconds = 20
+expect = [
+  { re = 'cloth: .*\\(caesar|legionveteran)\.nif .*: rigged', label = "at least one reviewed outfit in view receives a rig" },
+  { re = 'cloth: .*: blew up', count = 0, label = "zero solver blowups" },
+  { re = '(?i)cloth: .*"(?:meatcap|gorecap|pipboy|wristband).*": rigged', count = 0, label = "caps and Pip-Boy shapes receive no cloth rig" },
+  { text = "cloth motion and rigid control verified", label = "a loose hem moves, while its seam and a present rigid control stay on their driven bindings", known_failing = "The harness has no per-vertex driven/rendered displacement or rigid-control presence assertion." },
+]

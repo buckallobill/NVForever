@@ -1,0 +1,4 @@
+[register_profiles]
+type = "bool"
+default = true
+description = "Publish the outfit and scenery profiles when the Cloth provider loads. Simulation also requires the in-game Cloth Physics setting."
