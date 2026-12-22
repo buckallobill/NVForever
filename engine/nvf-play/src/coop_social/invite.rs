@@ -47,14 +47,19 @@ pub struct Invites {
     pub out: Option<Invite>,
     /// The others' invitations, the first shown.
     pub asked: VecDeque<Invite>,
-    count: u16,
+    /// The last nonce's count; the first starts at random ([`Invites::nonce`]).
+    count: Option<u16>,
 }
 
 impl Invites {
-    /// A nonce no other player makes: the player's id in the top bits.
+    /// A nonce no other player makes: the player's id in the top bits. The count starts at
+    /// random: a guest that loads can be back in its place while its last run's invitation
+    /// is still shown, and its first one now is not that one's copy [design].
     fn nonce(&mut self, me: u8) -> u16 {
-        self.count = (self.count + 1) & 0x0FFF;
-        ((me as u16 & 0xF) << 12) | self.count
+        let last = self.count.unwrap_or_else(|| nvf_coop::net::new_token() as u16);
+        let count = last.wrapping_add(1) & 0x0FFF;
+        self.count = Some(count);
+        ((me as u16 & 0xF) << 12) | count
     }
 
     /// Ask `to` for `kind`. Refused while an invitation of this player's waits.
@@ -230,6 +235,22 @@ mod tests {
         assert!(b.shown().is_none());
         let (s, _) = deliver(1, back, &mut a, 1.2, false);
         assert_eq!(s, vec![Settled::Declined { with: 1, kind: Kind::Trade }]);
+    }
+
+    /// A guest that loaded asks for something else while its last run's invitation is still
+    /// shown: the new one takes its place.
+    #[test]
+    fn an_invitation_after_a_load_is_not_a_copy_of_the_one_before() {
+        let first = || Invites::default().send(1, 0, Kind::Trade, 0.0, &mut Vec::new()).unwrap();
+        // Four runs: all alike by chance once in 2^36.
+        let nonces = [first(), first(), first(), first()];
+        assert!(nonces.iter().all(|n| n >> 12 == 1), "{nonces:?}");
+        assert!(nonces.iter().any(|n| *n != nonces[0]), "{nonces:?}");
+        let mut b = Invites::default();
+        b.heard(0, 1, Kind::Duel, 1 << 12 | 7, 0.0, false, &mut Vec::new());
+        b.heard(0, 1, Kind::Trade, 1 << 12 | 8, 5.0, false, &mut Vec::new());
+        assert_eq!(b.asked.len(), 1);
+        assert_eq!(b.shown().map(|i| i.kind), Some(Kind::Trade));
     }
 
     #[test]

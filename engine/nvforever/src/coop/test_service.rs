@@ -439,6 +439,8 @@ mod tests {
             let coop = app.world().resource::<Coop>();
             assert!(!coop.handed_off);
             assert_eq!(coop.going_back, Some((code.into(), resume.host)));
+            // Kept on without a link, so a next load that fails retries as well.
+            assert!(coop.session_seen);
         });
     }
 
