@@ -191,6 +191,7 @@ fn report(mut exit: MessageReader<AppExit>, frame: Option<Res<MotionFrame>>) {
     if exit.read().next().is_none() {
         return;
     }
+    nvf_play::codemod_p4a::fnv_codemod::mod_cache::flush();
     for line in frame.map(|f| f.summary()).unwrap_or_default() {
         info!("{line}");
     }
