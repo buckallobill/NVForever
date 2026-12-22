@@ -1111,6 +1111,22 @@ fn report(mut exit: MessageReader<AppExit>, st: Res<Listen>) {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_missing_zoom_releases_the_previous_eye() {
+        let forms = Box::leak(Box::new(fnv_sim::FormStore::default()));
+        let refs = Box::leak(Box::new(fnv_sim::RefTable::default()));
+        let eye = Eye { speaker: 1, actor: FormId(7), through: false, eye: [0.0; 3] };
+        let mut app = App::new();
+        app.init_resource::<Listen>()
+            .init_resource::<SocialMates>()
+            .insert_resource(ScriptState::over_no_plugins())
+            .insert_resource(SimState { forms, refs, world: fnv_sim::World::new(forms, refs, fnv_sim::SimConfig::default()) })
+            .insert_resource(ListenCamera { now: Some(eye), last: Some(eye) })
+            .add_systems(Update, place_camera);
+        app.update();
+        assert_eq!(app.world().resource::<ListenCamera>().last, None);
+    }
+
     /// The switch goes to the others on a change and, while off, every OPEN_EVERY; a
     /// player heard closed is not listened to until STALE has passed, nor by one whose own
     /// switch is off.

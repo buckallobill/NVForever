@@ -1360,7 +1360,7 @@ fn a_guest_asks_for_its_choices_again_when_its_listeners_change() {
     assert!(guest.party.notice.is_none() && shown(&guest).contains(&FormId(I_SPEECH)));
     // A pick while a refresh is out goes to the host, and the refresh's answer is not taken.
     assert!(guest.refresh_listen_choices());
-    guest.party.clock += MIN_GAP;
+    // Pick immediately, before the refresh's own cooldown expires.
     let at = shown(&guest).iter().position(|i| *i == FormId(I_SPEECH)).unwrap();
     guest.choose(at).unwrap();
     assert!(matches!(guest.party.out.last(), Some(Request::Pick { .. })), "{:?}", guest.party.out);

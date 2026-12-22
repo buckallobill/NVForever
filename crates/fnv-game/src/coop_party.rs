@@ -991,7 +991,7 @@ impl Game<'_> {
             return false;
         }
         talk.refreshing = Some(now);
-        self.party.next_ask = now + MIN_GAP;
+        self.party.refresh_after = now + MIN_GAP;
         self.party.out.push(Request::Refresh);
         true
     }
