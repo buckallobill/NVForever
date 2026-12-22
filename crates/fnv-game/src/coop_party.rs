@@ -684,9 +684,8 @@ impl Game<'_> {
             return Err(Refusal::NoPlace);
         };
         // A drawn place is in the space the engine draws (`party.drawn_space`), else the host
-        // player's space in the world's state, else the actor's own space. Between script turns
-        // the engine's game holds an empty world stand-in, so the player has no place there, and
-        // the world's state can keep an actor the AI walks out of one cell in the cell it left
+        // player's space in the world's state, else the actor's own space. The world's state
+        // can keep an actor the AI walks out of one cell in the cell it left
         // (Sunny walking the player out of the Prospector Saloon still stood in the saloon by it,
         // so a guest beside her at the campfire was out of reach [observed: player's log,
         // 0.10.0]). An actor the host does not draw is where the host simulates it round the
