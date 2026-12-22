@@ -501,7 +501,11 @@ struct Fixture {
 }
 
 fn fixture() -> Fixture {
-    let plugins = vec![Plugin::parse(&plugin_bytes(), "Test.esm".into()).unwrap()];
+    fixture_from_bytes(&plugin_bytes())
+}
+
+fn fixture_from_bytes(bytes: &[u8]) -> Fixture {
+    let plugins = vec![Plugin::parse(bytes, "Test.esm".into()).unwrap()];
     let lo = LoadOrder::new(&plugins).unwrap();
     let schema = schema();
     let (table, j) = catalogue();
@@ -6312,6 +6316,165 @@ fn console_plm_clm_s1st_setvel_and_the_small_ones() {
     assert_eq!(g.ui.splatter.clears, 1);
     run(&mut g, "TestRaceSexTerimnal", &none, &[]).unwrap();
     assert_eq!(g.race_menu, fnv_game::game::RaceMenu::Creator);
+}
+
+// #8804. Each quest pays on every GameMode run and counts runs independently.
+fn replay_fixture() -> Fixture {
+    const REWARD_XP: u16 = 0x1177; // schemas/script/functions.json
+    let body = [set(var(b's', 1), ex(&[var(b's', 1), a("1"), a("+")])), call(REWARD_XP, &[n(7)])].concat();
+    let mut subs = vec![sub(b"EDID", z("ReplayScript"))];
+    subs.extend(unit(1, &script(&[(0, None, body)]), &[(1, "runs", 1)], &[]));
+    let scpt = record(b"SCPT", 0, QUEST_SCRIPT, &subs);
+    let quest = |id, name: &str, delay: f32| {
+        let mut fields = vec![
+            sub(b"EDID", z(name)),
+            sub(b"SCRI", QUEST_SCRIPT.to_le_bytes().to_vec()),
+            sub(b"DATA", [vec![0; 4], delay.to_le_bytes().to_vec()].concat()),
+            sub(b"INDX", 10i16.to_le_bytes().to_vec()),
+            sub(b"QSDT", vec![0]),
+            sub(b"INDX", 20i16.to_le_bytes().to_vec()),
+            sub(b"QSDT", vec![fnv_game::quest::STAGE_COMPLETE]),
+        ];
+        if id == QUEST {
+            fields.push(sub(b"INDX", 30i16.to_le_bytes().to_vec()));
+            fields.push(sub(b"QSDT", vec![0]));
+            fields.extend(unit(0, &call(SET_STAGE, &[r(1), n(10)]), &[], &[QUEST + 2]));
+        }
+        record(b"QUST", 0, id, &fields)
+    };
+    let quests = [quest(QUEST, "Slow", 0.5), quest(QUEST + 2, "Fast", 0.25), quest(QUEST + 3, "Live", 0.25)].concat();
+    fixture_from_bytes(&[tes4(), top(b"SCPT", &scpt), top(b"QUST", &quests)].concat())
+}
+
+fn replay_stage(g: &mut Game, quest: FormId, stage: i32) {
+    g.player.claims.stages.entry(quest).or_default().push(fnv_game::coop_joint::ClaimedStage { stage, line: None });
+    g.replay_claims();
+}
+
+#[test]
+fn replay_waits_for_each_quest_after_loading_and_menu_mode() {
+    let f = replay_fixture();
+    let mut g = game(&f);
+    g.new_game();
+    g.cfg.frame_seconds = 0.25;
+    let fast = FormId(QUEST + 2);
+    let live = FormId(QUEST + 3);
+    g.start_quest(fast);
+    g.start_quest(live);
+    let xp = g.player.xp;
+    replay_stage(&mut g, q(), 10);
+    replay_stage(&mut g, fast, 10);
+    g.loading = true;
+    g.frames(2);
+    g.loading = false;
+    g.menu = Some(fnv_game::game::menus::INVENTORY);
+    g.frames(2);
+    g.menu = None;
+    g.tick();
+    assert_eq!(g.var(InstKey::Quest { quest: fast }, 1), Value::Num(1.0));
+    assert_eq!(g.player.xp, xp + 7.0, "only the unrelated quest pays");
+    g.tick();
+    assert_eq!(g.var(InstKey::Quest { quest: q() }, 1), Value::Num(1.0));
+    assert_eq!(g.player.xp, xp + 21.0, "fast pays again while slow runs muted");
+    g.frames(2);
+    assert_eq!(g.player.xp, xp + 56.0, "all later runs pay");
+    assert!(!g.coop_replaying);
+}
+
+#[test]
+fn replay_does_not_mute_live_rewards_or_a_restarted_quest() {
+    let f = replay_fixture();
+    let mut g = game(&f);
+    g.new_game();
+    g.cfg.frame_seconds = 0.5;
+    let xp = g.player.xp;
+    g.start_quest(q());
+    assert!(g.replay_claims().is_empty());
+    assert!(!serde_json::to_string(&g.snapshot()).unwrap().contains("coop_replay_hold"));
+    g.tick();
+    assert_eq!(g.player.xp, xp + 7.0);
+    replay_stage(&mut g, q(), 99);
+    g.tick();
+    assert_eq!(g.player.xp, xp + 14.0, "undefined stage");
+    replay_stage(&mut g, q(), 10);
+    g.start_quest(FormId(QUEST + 2));
+    g.tick();
+    assert_eq!(g.player.xp, xp + 21.0, "same frame, different quest");
+    let mut restarted = game(&f);
+    restarted.new_game();
+    replay_stage(&mut restarted, q(), 10);
+    restarted.stop_quest(q());
+    restarted.start_quest(q());
+    let before = restarted.player.xp;
+    restarted.frames(30);
+    assert_eq!(restarted.player.xp, before + 7.0);
+
+    let mut reset = game(&f);
+    reset.new_game();
+    replay_stage(&mut reset, q(), 10);
+    let ctx = Ctx { unit: "test".into(), opcode: 0x11DB, on: None, self_ref: None, action_ref: None, quest: None, inst: None, in_condition: false };
+    reset.call_function(&ctx, &[ArgValue::Value(Value::Ref(QUEST))]); // ResetQuest
+    reset.start_quest(q());
+    let before = reset.player.xp;
+    reset.frames(30);
+    assert_eq!(reset.player.xp, before + 7.0);
+}
+
+#[test]
+fn replay_includes_claims_set_by_an_earlier_result_and_skips_guest_story_ticks() {
+    let f = replay_fixture();
+    let mut g = game(&f);
+    g.new_game();
+    g.cfg.frame_seconds = 0.25;
+    let fast = FormId(QUEST + 2);
+    for (quest, stage) in [(q(), 30), (fast, 10)] {
+        g.player.claims.stages.entry(quest).or_default().push(fnv_game::coop_joint::ClaimedStage { stage, line: None });
+        g.player.claims.order.push(quest);
+    }
+    let xp = g.player.xp;
+    assert_eq!(g.replay_claims().len(), 1, "the first result already set the second stage");
+    g.world_logic_off = true;
+    g.story_plugins = vec![0];
+    g.frames(2);
+    g.world_logic_off = false;
+    g.tick();
+    assert_eq!(g.var(InstKey::Quest { quest: fast }, 1), Value::Num(1.0));
+    assert_eq!(g.player.xp, xp);
+    g.tick();
+    assert_eq!(g.player.xp, xp + 7.0);
+}
+
+#[test]
+fn replay_completion_does_not_claim_a_hosts_live_script_xp() {
+    use fnv_game::coop_rewards::{QuestReward, SCRIPT_XP};
+    let f = replay_fixture();
+    let mut g = game(&f);
+    g.new_game();
+    g.coop_rewards.on = true;
+    replay_stage(&mut g, q(), 20);
+    assert_eq!(g.coop_rewards.ended, [(q(), false)]);
+    g.start_quest(FormId(QUEST + 3));
+    g.cfg.frame_seconds = 0.25;
+    g.tick();
+    assert_eq!(g.coop_rewards.due(u64::MAX), [QuestReward { quest: SCRIPT_XP, xp: 7.0, caps: 0 }]);
+}
+
+#[test]
+fn replay_survives_a_save_before_a_waited_hour() {
+    let f = replay_fixture();
+    let mut g = game(&f);
+    g.new_game();
+    replay_stage(&mut g, q(), 10);
+    let snap: fnv_game::game::GameSnapshot = serde_json::from_str(&serde_json::to_string(&g.snapshot()).unwrap()).unwrap();
+    let world = World::restore(&f.forms, &f.refs, &snap.sim).unwrap();
+    let mut back = Game::restore(&f.data, world, GameConfig::default(), &snap).unwrap();
+    let xp = back.player.xp;
+    back.begin_rest(false, 2);
+    back.run_quests_for_waited_hour(120.0);
+    assert_eq!(back.var(InstKey::Quest { quest: q() }, 1), Value::Num(1.0));
+    assert_eq!(back.player.xp, xp);
+    back.run_quests_for_waited_hour(120.0);
+    assert_eq!(back.player.xp, xp + 7.0);
 }
 
 /// A co-op guest takes a quest's reward the host completed: the XP as

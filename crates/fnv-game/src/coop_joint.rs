@@ -441,7 +441,13 @@ impl Game<'_> {
         // many of its stages this replay set, in the order the quests were first claimed.
         let mut ended_before: BTreeMap<FormId, bool> = BTreeMap::new();
         let mut applied: Vec<(FormId, usize)> = Vec::new();
-        for (q, c) in claim_sequence(claims, &order) {
+        let sequence = claim_sequence(claims, &order);
+        // A result script can set another claimed stage before its turn in the
+        // ledger. Compare with the state before *any* replay script ran (#8804).
+        let missing: Vec<_> = sequence.iter().map(|(q, c)| (*q, c.stage))
+            .filter(|(q, stage)| !self.quests.get(q).is_some_and(|s| s.stages_done.contains(stage)))
+            .collect();
+        for (q, c) in sequence {
             let ended = *ended_before.entry(q).or_insert_with(|| self.quests.get(&q).is_some_and(|s| s.completed || s.failed));
             if !applied.iter().any(|(a, _)| *a == q) {
                 applied.push((q, 0));
@@ -453,11 +459,21 @@ impl Game<'_> {
             if let Some((info, end)) = c.line {
                 self.replay_line(info, end);
             }
-            if !self.quests.get(&q).is_some_and(|s| s.stages_done.contains(&c.stage)) {
-                self.set_stage(q, c.stage);
+            // A replayed line can already have set its stage. Ignore undefined stages.
+            if !self.quests.get(&q).is_some_and(|s| s.stages_done.contains(&c.stage)) && !self.set_stage(q, c.stage) {
+                continue;
             }
             if let Some(n) = applied.iter_mut().find(|(a, _)| *a == q) {
                 n.1 += 1;
+            }
+        }
+        for (q, stage) in missing {
+            if !self.quests.get(&q).is_some_and(|s| s.running && s.stages_done.contains(&stage)) {
+                continue;
+            }
+            let script = self.data.quests.get(&q).and_then(|d| d.script).and_then(|s| self.data.enabled_script(s));
+            if script.is_some_and(|u| u.has_block(crate::game::event::GAME_MODE)) {
+                self.coop_replay_hold.insert(q);
             }
         }
         for (q, n) in applied {
