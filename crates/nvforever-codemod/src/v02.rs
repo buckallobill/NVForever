@@ -132,7 +132,7 @@ impl BlendMode {
 
 impl HandleKind {
     /// Every owned-resource kind, in WIT declaration order.
-    pub const ALL: [Self; 29] = [
+    pub const ALL: [Self; 30] = [
         Self::Light,
         Self::Beam,
         Self::Rope,
@@ -162,6 +162,7 @@ impl HandleKind {
         Self::Terminal,
         Self::StatusEffect,
         Self::VehicleJoint,
+        Self::SkinnedRig,
     ];
 
     /// The WIT spelling, also used by the Lua script host.
@@ -594,7 +595,7 @@ mod tests {
             "leveled-list-injection", "animation", "attached-prop", "ai-order",
             "encounter-spawner", "dialogue-tree", "vehicle", "hud-element", "projectile",
             "activator-prompt", "quest", "map-marker", "recipe", "vendor", "note",
-            "terminal", "status-effect", "vehicle-joint",
+            "terminal", "status-effect", "vehicle-joint", "skinned-rig",
         ]);
         for kind in HandleKind::ALL {
             assert_eq!(HandleKind::from_name(kind.name()), Some(kind));
