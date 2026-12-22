@@ -2394,6 +2394,7 @@ fn codemod_dialogue_draw(
                 label: c.label.clone(),
                 darkened: false,
                 short: c.has_check && !c.check_passed,
+                votes: Vec::new(),
             })
             .collect()
     };
