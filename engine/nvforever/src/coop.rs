@@ -6734,8 +6734,8 @@ mod tests {
         s
     }
 
-    /// A guest's game with no plugins, for the knock-downs' tests.
-    fn bare_game() -> fnv_game::Game<'static> {
+    /// A guest's game with no plugins, for co-op tests.
+    pub(super) fn bare_game() -> fnv_game::Game<'static> {
         let empty = crate::outfits::tests::empty_world_data();
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schemas/script/functions.json");
         let json = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();

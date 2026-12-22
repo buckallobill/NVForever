@@ -145,6 +145,7 @@ pub fn add_world_rules(add: &mut impl FnMut(Kind, Box<dyn Rule>)) {
     add(Kind::Item(kind::EFFECTS), Box::new(EffectsRule));
     add(Kind::Item(kind::DIGEST), Box::new(DigestRule));
     add(Kind::Item(kind::CHANGES), Box::new(HostOnlyItem));
+    add(Kind::Item(kind::DESTROYED_LIST), Box::new(HostOnlyItem));
     add(Kind::Item(kind::SHOT), Box::new(HostOnlyItem));
 }
 
@@ -934,6 +935,7 @@ mod tests {
         // Changes are the host's.
         let change = repl::pack_changes(&[repl::Change { reference: 1, value: repl::Value::Open(true) }], 1100).remove(0);
         assert_eq!(g.admit_item(1, &change, now), Verdict::Drop(Reason::HostOnly));
+        assert_eq!(g.admit_item(1, &[kind::DESTROYED_LIST], now), Verdict::Drop(Reason::HostOnly));
     }
 
     #[test]

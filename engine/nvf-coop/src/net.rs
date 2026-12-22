@@ -127,6 +127,8 @@ pub const FAMILY: u32 = 256;
 
 /// Negotiated optional text chat lane (`engine/nvf-coop/features/coop-chat.wire`).
 pub const CHAT_FEATURE: u32 = features::CHAT;
+/// Complete lists of destroyed references on the host's reliable stream.
+pub const DESTROYED_LIST_FEATURE: u32 = features::DESTROYED_LIST;
 
 pub const MAX_GUESTS: usize = 5;
 pub const SEND_HZ: u32 = 20;
@@ -1385,6 +1387,7 @@ impl Session {
     /// ([`Event::RelReset`]).
     #[must_use = "a full stream refuses the item"]
     pub fn send_reliable(&mut self, to: Option<u8>, item: Vec<u8>) -> bool {
+        let destroyed_list = item.first() == Some(&crate::repl::kind::DESTROYED_LIST);
         let spawn = crate::progress::is_spawn(&item);
         if self.is_host() {
             let mut all = true;
@@ -1392,11 +1395,14 @@ impl Session {
                 if spawn && !p.agreed.as_ref().is_some_and(|a| a.has(features::GUEST_PLACE)) {
                     continue;
                 }
+                if destroyed_list && !p.agreed.as_ref().is_some_and(|a| a.has(DESTROYED_LIST_FEATURE)) {
+                    continue;
+                }
                 all &= p.rel.push(item.clone());
             }
             all
         } else {
-            !spawn && self.rel.push(item)
+            !spawn && !destroyed_list && self.rel.push(item)
         }
     }
 
@@ -2663,6 +2669,9 @@ impl Session {
                 }
                 for item in self.rel.receive_at(frame, now) {
                     if crate::progress::is_spawn(&item) && !self.supports(from, features::GUEST_PLACE) {
+                        continue;
+                    }
+                    if item.first() == Some(&crate::repl::kind::DESTROYED_LIST) && !self.supports(from, DESTROYED_LIST_FEATURE) {
                         continue;
                     }
                     self.push_event(Event::Reliable { id: 0, item });

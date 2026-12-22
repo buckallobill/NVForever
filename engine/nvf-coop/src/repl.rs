@@ -45,6 +45,8 @@ pub mod kind {
     /// Both ways: an impact (a bullet's spark, decal, blood and sound) that took place in the
     /// sender's world ([`super::Impact`]).
     pub const IMPACT: u8 = 0x18;
+    /// Host to guest: a page of the destroyed references, in order.
+    pub const DESTROYED_LIST: u8 = 0x19;
 }
 
 /// What an inventory entry carries beyond its base form, as the game's inventory keeps it
@@ -406,6 +408,41 @@ pub const MAX_WORN: usize = 16;
 pub struct Change {
     pub reference: u32,
     pub value: Value,
+}
+
+/// A page starts with the number of IDs before it and whether it ends the list.
+/// The empty list has one final page at zero. No page exceeds 1000 bytes.
+pub const DESTROYED_PER_PAGE: usize = 248;
+
+pub fn pack_destroyed_page(offset: u32, last: bool, ids: &[u32]) -> Option<Vec<u8>> {
+    if ids.len() > DESTROYED_PER_PAGE || (ids.is_empty() && !(last && offset == 0)) {
+        return None;
+    }
+    let mut item = vec![kind::DESTROYED_LIST];
+    item.extend_from_slice(&offset.to_le_bytes());
+    item.push(u8::from(last));
+    for id in ids {
+        item.extend_from_slice(&id.to_le_bytes());
+    }
+    Some(item)
+}
+
+pub fn unpack_destroyed_page(item: &[u8]) -> Option<(u32, bool, Vec<u32>)> {
+    if item.first() != Some(&kind::DESTROYED_LIST) || item.len() > 6 + 4 * DESTROYED_PER_PAGE {
+        return None;
+    }
+    let offset = u32::from_le_bytes(item.get(1..5)?.try_into().ok()?);
+    let last = match item.get(5)? {
+        0 => false,
+        1 => true,
+        _ => return None,
+    };
+    let chunks = item[6..].chunks_exact(4);
+    if !chunks.remainder().is_empty() || (item.len() == 6 && !(last && offset == 0)) {
+        return None;
+    }
+    let ids = chunks.map(|bytes| u32::from_le_bytes(bytes.try_into().unwrap())).collect();
+    Some((offset, last, ids))
 }
 
 /// Pack changes into reliable items of at most `max` bytes each.
@@ -1383,10 +1420,26 @@ pub fn fnv1a(b: &[u8]) -> u32 {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn destroyed_pages_have_exact_lengths_and_an_explicit_empty_list() {
+        let empty = pack_destroyed_page(0, true, &[]).unwrap();
+        assert_eq!(unpack_destroyed_page(&empty), Some((0, true, vec![])));
+        assert!(pack_destroyed_page(0, false, &[]).is_none());
+        let ids = vec![5; DESTROYED_PER_PAGE];
+        let mut full = pack_destroyed_page(42, false, &ids).unwrap();
+        assert_eq!(unpack_destroyed_page(&full), Some((42, false, ids)));
+        assert!(unpack_destroyed_page(&full[..full.len() - 1]).is_none());
+        full[5] = 2;
+        assert!(unpack_destroyed_page(&full).is_none());
+        full[5] = 1;
+        full.extend_from_slice(&[0; 4]);
+        assert!(unpack_destroyed_page(&full).is_none());
+    }
+
+    #[test]
     fn item_kinds_are_unique() {
         // Each reliable item kind byte names one item: two pieces of co-op sharing a byte
         // (the shot and the mines once did) would read each other's items.
-        let kinds = [kind::CHANGES, kind::DIGEST, kind::EFFECTS, kind::CARRY, kind::LOOSE, kind::BLAST, kind::TRAP, kind::PERKS, kind::SHOT, kind::IMPACT];
+        let kinds = [kind::CHANGES, kind::DIGEST, kind::EFFECTS, kind::CARRY, kind::LOOSE, kind::BLAST, kind::TRAP, kind::PERKS, kind::SHOT, kind::IMPACT, kind::DESTROYED_LIST];
         for (i, a) in kinds.iter().enumerate() {
             assert!(!kinds[i + 1..].contains(a), "item kind {a:#x} is used twice");
         }
@@ -1399,7 +1452,7 @@ mod tests {
     /// guard lets through, and none shares a number.
     #[test]
     fn the_kinds_are_ones_the_guard_lets_through() {
-        let all = [kind::CHANGES, kind::DIGEST, kind::EFFECTS, kind::CARRY, kind::LOOSE, kind::BLAST, kind::TRAP, kind::PERKS, kind::SHOT, kind::IMPACT];
+        let all = [kind::CHANGES, kind::DIGEST, kind::EFFECTS, kind::CARRY, kind::LOOSE, kind::BLAST, kind::TRAP, kind::PERKS, kind::SHOT, kind::IMPACT, kind::DESTROYED_LIST];
         for k in all {
             assert!(k <= crate::guard::ITEM_KIND_MAX);
         }

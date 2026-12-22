@@ -11,6 +11,7 @@ pub(super) const RESTART: u32 = 5908;
 pub(super) const PARTY_GUEST_MENU: u32 = 8122;
 pub(super) const ITEM_USE: u32 = 7758;
 pub(super) const CHAT: u32 = 8124;
+pub(super) const DESTROYED_LIST: u32 = 2147490030;
 const LIMIT: usize = 128;
 const LOCAL: &[Feature] = include!(concat!(env!("OUT_DIR"), "/features.rs"));
 const _: () = assert!(LOCAL.len() <= LIMIT);
@@ -24,6 +25,7 @@ pub fn feature_name(id: u32) -> Option<&'static str> {
         GUEST_PLACE => Some("Guest Placement"),
         6009 => Some("Shared Scene Skip"),
         6382 => Some("Destroyed Doors"),
+        DESTROYED_LIST => Some("Complete Destroyed Reference List"),
         6661 => Some("Code Mod Sync"),
         7447 => Some("Shared Faction Standing"),
         7518 => Some("Party Force Greet"),
@@ -175,6 +177,19 @@ impl Offer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_destroyed_list_needs_both_peers_but_does_not_block_a_join() {
+        let current = Offer::default();
+        assert!(current.select(&current).unwrap().has(DESTROYED_LIST));
+        let mut older = current.clone();
+        older.without(DESTROYED_LIST);
+        assert!(!older.select(&current).unwrap().has(DESTROYED_LIST));
+        assert!(!current.select(&older).unwrap().has(DESTROYED_LIST));
+        let mut other = current.clone();
+        other.bump_revision(DESTROYED_LIST);
+        assert!(!current.select(&other).unwrap().has(DESTROYED_LIST));
+    }
 
     #[test]
     fn every_local_feature_has_a_name() {

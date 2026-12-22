@@ -234,6 +234,28 @@ fn friendly_fire_effects_negotiates_required_and_rejects_unpatched_or_legacy_pee
 }
 
 #[test]
+fn destroyed_lists_only_reach_guests_that_agreed_to_them() {
+    let hub = Hub::new();
+    let mut host = Session::host_on(Box::new(hub.endpoint(addr(1))), Box::new(secret()));
+    let mut current = guest(&hub, 2);
+    let mut older = guest(&hub, 3);
+    older.offer.without_feature(DESTROYED_LIST_FEATURE);
+    let mut clock = Instant::now();
+    let step = Duration::from_millis(10);
+    run(&mut [&mut host, &mut current, &mut older], &mut clock, step, |seen| welcomed(&seen[1]) && welcomed(&seen[2]));
+    let page = crate::repl::pack_destroyed_page(0, true, &[77]).unwrap();
+    assert!(!current.send_reliable(None, page.clone()));
+    assert!(host.send_reliable(None, page.clone()));
+    let change = crate::repl::Change { reference: 77, value: crate::repl::Value::Destroyed(true) };
+    let legacy = crate::repl::pack_changes(&[change], 1000).remove(0);
+    assert!(host.send_reliable(older.id(), legacy.clone()));
+    let heard = |events: &[Event], wanted: &[u8]| events.iter().any(|e| matches!(e, Event::Reliable { id: 0, item } if item.as_slice() == wanted));
+    let seen = run(&mut [&mut host, &mut current, &mut older], &mut clock, step, |seen| heard(&seen[1], &page) && heard(&seen[2], &legacy));
+    assert!(!heard(&seen[2], &page));
+    assert!(!heard(&seen[1], &legacy));
+}
+
+#[test]
 fn destroyed_doors_are_required_before_the_host_sends_destroyed_references() {
     use crate::repl::{pack_changes, Change, Value};
     for old_host in [false, true] {

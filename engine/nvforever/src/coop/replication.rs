@@ -66,8 +66,8 @@
 //!   so without this the guest's copy stayed usable: after the Hoover Dam battle the
 //!   tower door the host's story destroyed still let the guest through [observed: a co-op
 //!   play session on 2026-12-06]. Every destroyed reference goes to every guest whatever
-//!   its place ([`destroyed_changes`]), so a guest that joins, or comes back, has them all;
-//!   one the host makes whole again goes as not destroyed.
+//!   its place. Peers that agree to the complete list replace their flags together.
+//!   Older peers receive individual changes ([`destroyed_changes`]).
 //! - **Perf.** Every [`PERF_EVERY`] a `replication perf:` line on each side.
 //!
 //! Solo: every system returns at once without a lobby (R1).
@@ -318,6 +318,8 @@ pub(super) struct Repl {
     refreshed: Vec<u32>,
     // The host's.
     shadows: HashMap<u8, Shadow>,
+    destroyed_out: HashMap<u8, DestroyedOut>,
+    destroyed_in: DestroyedIn,
     /// References to send whole to a guest (a digest differed, or the stream started again).
     forced: HashMap<u8, BTreeSet<u32>>,
     /// The host's: when each reference's last change went to each guest. A digest is
@@ -580,6 +582,111 @@ fn in_area(world: &fnv_sim::World, r: FormId, place: Place, feet: [f32; 3]) -> b
     }
 }
 
+/// Each guest has its own place in the list. A refused page stays next in line.
+/// If a door changes before the last page goes, start again with the new list.
+#[derive(Default)]
+struct DestroyedOut {
+    ids: Vec<u32>,
+    next: usize,
+    sent: bool,
+}
+
+impl DestroyedOut {
+    fn send(&mut self, current: Option<&BTreeSet<u32>>, mut queue: impl FnMut(Vec<u8>) -> bool) -> bool {
+        let Some(current) = current else { return false };
+        if !self.ids.iter().eq(current) {
+            self.ids = current.iter().copied().collect();
+            self.next = 0;
+            self.sent = false;
+        }
+        while !self.sent {
+            let end = (self.next + repl::DESTROYED_PER_PAGE).min(self.ids.len());
+            let last = end == self.ids.len();
+            let Some(item) = repl::pack_destroyed_page(self.next as u32, last, &self.ids[self.next..end]) else { return false };
+            if !queue(item) {
+                return false;
+            }
+            self.next = end;
+            self.sent = last;
+        }
+        true
+    }
+}
+
+/// Only a complete list can tell us that a missing door is intact. Keep it until
+/// the script game is ready. Individual changes from older hosts never imply absence.
+#[derive(Default)]
+struct DestroyedIn {
+    partial: Option<Vec<u32>>,
+    ready: Option<Vec<u32>>,
+    changes: HashMap<u32, bool>,
+}
+
+impl DestroyedIn {
+    fn pending(&self) -> bool {
+        self.partial.is_some() || self.ready.is_some() || !self.changes.is_empty()
+    }
+
+    fn page(&mut self, item: &[u8]) {
+        let previous = self.partial.take();
+        let Some((offset, last, ids)) = repl::unpack_destroyed_page(item) else { return };
+        let mut list = if offset == 0 {
+            Vec::new()
+        } else {
+            let Some(list) = previous else { return };
+            if list.len() != offset as usize {
+                return;
+            }
+            list
+        };
+        for id in ids {
+            if list.last().is_some_and(|&prev| prev >= id) {
+                return;
+            }
+            list.push(id);
+        }
+        if last {
+            self.ready = Some(list);
+            self.changes.clear();
+        } else {
+            self.partial = Some(list);
+        }
+    }
+}
+
+impl Repl {
+    fn restart_guest_replay(&mut self, game: Option<&mut fnv_game::Game<'_>>) {
+        // Leave every destroyed door alone until the new host list is complete.
+        self.destroyed_in = DestroyedIn::default();
+        if let Some(game) = game {
+            game.coop_vitals.clear();
+        }
+    }
+
+    fn apply_destroyed(&mut self, game: Option<&mut fnv_game::Game<'_>>) {
+        let Some(game) = game else { return };
+        let incoming = &mut self.destroyed_in;
+        if let Some(ids) = incoming.ready.take() {
+            info!("replication: received the complete list of {} destroyed references", ids.len());
+            for old in game.destroyed_refs() {
+                if ids.binary_search(&old.0).is_err() {
+                    incoming.changes.entry(old.0).or_insert(false);
+                }
+            }
+            for id in ids {
+                incoming.changes.entry(id).or_insert(true);
+            }
+        }
+        for (reference, on) in incoming.changes.drain() {
+            if game.follow_host_destroyed(FormId(reference), on) {
+                self.corrections += 1;
+                *self.corrected.entry((reference, comp::DESTROYED)).or_default() += 1;
+                info!("replication: {reference:#010X} is {} in the host's world: here too", if on { "destroyed" } else { "not destroyed" });
+            }
+        }
+    }
+}
+
 /// The host's destroyed references as a guest must hold them: each one destroyed that the
 /// guest was not sent (a guest that joins, or comes back, was sent none: all of them go), and
 /// each one sent as destroyed that is not any more (`SetDestroyed 0`). Not by area: the set
@@ -798,7 +905,7 @@ pub(super) fn replicate(
         if let Some(s) = sim.as_deref_mut().filter(|_| !coop.repl.held.is_empty()) {
             return_held(s, &mut coop.repl);
         }
-        if !coop.repl.shadows.is_empty() || !coop.repl.slow.is_empty() || !coop.repl.held.is_empty() {
+        if !coop.repl.shadows.is_empty() || !coop.repl.slow.is_empty() || !coop.repl.held.is_empty() || !coop.repl.destroyed_out.is_empty() || coop.repl.destroyed_in.pending() {
             coop.repl = Repl::default();
         }
         if let Some(p) = phys.as_deref_mut().filter(|p| !p.follow_only.is_empty()) {
@@ -1144,6 +1251,7 @@ fn host_side(coop: &mut Coop, sim: &mut nvf_play::sim::SimState, mut script: Opt
                     r.anims_for.push(id);
                 }
                 r.shadows.remove(&id);
+                r.destroyed_out.remove(&id);
                 r.sent_at.remove(&id);
                 r.poses.remove(&id);
                 r.starting.insert(id);
@@ -1237,6 +1345,7 @@ fn host_side(coop: &mut Coop, sim: &mut nvf_play::sim::SimState, mut script: Opt
                             }
                             info!("replication: player {} asks to be synced ({serial}): its whole area goes again", id + 1);
                             r.shadows.remove(&id);
+                            r.destroyed_out.remove(&id);
                             r.sent_at.remove(&id);
                             r.poses.remove(&id);
                             r.sync_asked.retain(|(g, _)| *g != id);
@@ -1306,7 +1415,8 @@ fn host_side(coop: &mut Coop, sim: &mut nvf_play::sim::SimState, mut script: Opt
     let dead = |x: FormId| script.as_deref().and_then(|s| s.rt.as_ref()).is_some_and(|rt| rt.game.is_dead(x));
     // What the host's game has destroyed (`SetDestroyed`, a destruction stage): the guests
     // must refuse it too (module notes).
-    let destroyed: BTreeSet<u32> = script.as_deref().and_then(|s| s.rt.as_ref()).map(|rt| rt.game.destroyed_refs().into_iter().map(|r| r.0).collect()).unwrap_or_default();
+    // No script game yet says nothing about whether a door was repaired.
+    let destroyed: Option<BTreeSet<u32>> = script.as_deref().and_then(|s| s.rt.as_ref()).map(|rt| rt.game.destroyed_refs().into_iter().map(|r| r.0).collect());
     let rolls = aw.and_then(|w| w.rolls.lock().ok().map(|m| m.clone())).unwrap_or_default();
     let children = super::enable_children(sim.world.placed);
     for &(id, place, feet, yaw) in &guests {
@@ -1336,7 +1446,15 @@ fn host_side(coop: &mut Coop, sim: &mut nvf_play::sim::SimState, mut script: Opt
             r.dirty.iter().copied().filter(|&k| k != FormId::PLAYER_REF && in_area_or_enabling(&sim.world, &children, k, place, feet)).collect()
         };
         let mut changes = guest_changes(shadow, &area, &forced, |rf| world_values(&sim.world, rf, shared_items), |rf, v| is_authored(&sim.world, rf, v));
-        changes.extend(destroyed_changes(shadow, &destroyed));
+        let complete_list = link.supports_peer(id, nvf_coop::net::DESTROYED_LIST_FEATURE);
+        let destroyed_sent = if complete_list {
+            r.destroyed_out.entry(id).or_default().send(destroyed.as_ref(), |item| link.send_reliable(Some(id), item))
+        } else {
+            if let Some(ids) = &destroyed {
+                changes.extend(destroyed_changes(shadow, ids));
+            }
+            true
+        };
         // Life and Anim each tick, Look on a sweep or on entry.
         for &(n, _) in &scoped {
             let rf = FormId(n.reference);
@@ -1386,7 +1504,7 @@ fn host_side(coop: &mut Coop, sim: &mut nvf_play::sim::SimState, mut script: Opt
             }
         }
         // The syncing screen's answer, after the sweep's changes on the same stream.
-        if sweep {
+        if sweep && destroyed_sent {
             if let Some(i) = r.sync_asked.iter().position(|(g, _)| *g == id) {
                 let (_, serial) = r.sync_asked.remove(i);
                 info!("replication: player {} is synced ({serial}): {} changes of its area sent before the answer", id + 1, changes.len());
@@ -1478,10 +1596,7 @@ fn guest_side(commands: &mut Commands, coop: &mut Coop, sim: &mut nvf_play::sim:
             Event::RelReset { .. } => {
                 info!("replication: the host's stream starts again");
                 r.hit_companions_in = None;
-                // What it said of its hurt actors is said again.
-                if let Some(g) = script.as_deref_mut().and_then(|s| s.rt.as_mut()).map(|rt| &mut rt.game) {
-                    g.coop_vitals.clear();
-                }
+                r.restart_guest_replay(script.as_deref_mut().and_then(|s| s.rt.as_mut()).map(|rt| &mut rt.game));
                 r.perks_sent = None;
                 r.loot.host_restarted();
                 // A host started again counts its clock from zero: the lag is measured over
@@ -1491,7 +1606,9 @@ fn guest_side(commands: &mut Commands, coop: &mut Coop, sim: &mut nvf_play::sim:
                 r.lag.clear();
             }
             Event::Reliable { item, .. } => {
-                if let Some(changes) = repl::unpack_changes(&item) {
+                if item.first() == Some(&repl::kind::DESTROYED_LIST) {
+                    r.destroyed_in.page(&item);
+                } else if let Some(changes) = repl::unpack_changes(&item) {
                     for c in changes {
                         // What this game's physics carries is its own until it is put
                         // down (the host follows it, `send_carry`).
@@ -1515,13 +1632,9 @@ fn guest_side(commands: &mut Commands, coop: &mut Coop, sim: &mut nvf_play::sim:
                         if let Value::Pose { bones } = &c.value {
                             r.poses_in.push((c.reference, bones.clone()));
                         }
-                        // The host's destroyed door or activator stays unusable here too.
-                        if let (Value::Destroyed(on), Some(g)) = (&c.value, script.as_deref_mut().and_then(|s| s.rt.as_mut()).map(|rt| &mut rt.game)) {
-                            if g.follow_host_destroyed(FormId(c.reference), *on) {
-                                r.corrections += 1;
-                                *r.corrected.entry((c.reference, comp::DESTROYED)).or_default() += 1;
-                                info!("replication: {:#010X} is {} in the host's world: here too", c.reference, if *on { "destroyed" } else { "not destroyed" });
-                            }
+                        // Older hosts send only individual changes.
+                        if let Value::Destroyed(on) = &c.value {
+                            r.destroyed_in.changes.insert(c.reference, *on);
                         }
                         // This player's own pickup of the item, in this very frame, before the
                         // host's word that it took it: both took it, and the host's player has
@@ -1733,6 +1846,7 @@ fn guest_side(commands: &mut Commands, coop: &mut Coop, sim: &mut nvf_play::sim:
             _ => {}
         }
     }
+    r.apply_destroyed(script.as_deref_mut().and_then(|s| s.rt.as_mut()).map(|rt| &mut rt.game));
     guest_drops(link, r, sim, phys, now);
     // The perks and traits of this game's character, for the host's scripts that run for
     // it (a perk trigger it walks into that asks `player.HasPerk`).
@@ -4611,6 +4725,115 @@ mod tests {
         assert_eq!(receive_hit_companion(&mut roster, 0x1234, false), None);
         assert_eq!(receive_hit_companion(&mut roster, 0x1235, true), Some(BTreeSet::from([FormId(0x1234), FormId(0x1235)])));
         assert_eq!(receive_hit_companion(&mut roster, 0, true), Some(BTreeSet::new()), "all companions dismissed");
+    }
+
+    #[test]
+    fn destroyed_rollback_waits_for_the_last_page_even_when_the_queue_fills() {
+        let mut game = super::super::tests::bare_game();
+        let repaired = FormId(900);
+        let kept = FormId(800);
+        game.extra.entry(repaired).or_default().ghost = true;
+        assert!(game.follow_host_destroyed(repaired, true));
+        assert!(game.follow_host_destroyed(kept, true));
+        let mut guest = Repl::default();
+        guest.restart_guest_replay(Some(&mut game));
+        let before = HashSet::from([kept, repaired]);
+        assert_eq!(game.destroyed_refs(), before);
+
+        let mut host = DestroyedOut::default();
+        let mut ids: BTreeSet<u32> = (1..=repl::DESTROYED_PER_PAGE as u32).collect();
+        ids.insert(kept.0);
+        let mut first = true;
+        assert!(!host.send(Some(&ids), |item| {
+            if !std::mem::take(&mut first) {
+                return false;
+            }
+            guest.destroyed_in.page(&item);
+            true
+        }));
+        guest.apply_destroyed(Some(&mut game));
+        assert_eq!(game.destroyed_refs(), before, "the kept door is on the delayed page");
+
+        assert!(host.send(Some(&ids), |item| {
+            assert_eq!(repl::unpack_destroyed_page(&item).unwrap().0 as usize, repl::DESTROYED_PER_PAGE);
+            guest.destroyed_in.page(&item);
+            true
+        }));
+        guest.apply_destroyed(Some(&mut game));
+        assert_eq!(game.destroyed_refs(), ids.iter().copied().map(FormId).collect::<HashSet<_>>());
+        assert!(game.extra.get(&repaired).unwrap().ghost);
+        assert!(!guest.corrected.contains_key(&(kept.0, comp::DESTROYED)));
+        assert!(host.send(Some(&ids), |_| panic!("unchanged list")));
+    }
+
+    #[test]
+    fn destroyed_change_while_blocked_replaces_the_partial_list() {
+        let mut host = DestroyedOut::default();
+        let mut guest = Repl::default();
+        let mut game = super::super::tests::bare_game();
+        let ids = (1..=repl::DESTROYED_PER_PAGE as u32 + 1).collect();
+        assert!(!host.send(Some(&ids), |item| {
+            if guest.destroyed_in.pending() {
+                return false;
+            }
+            guest.destroyed_in.page(&item);
+            true
+        }));
+        assert!(host.send(Some(&BTreeSet::from([900])), |item| {
+            guest.destroyed_in.page(&item);
+            true
+        }));
+        guest.apply_destroyed(Some(&mut game));
+        assert_eq!(game.destroyed_refs(), HashSet::from([FormId(900)]));
+        assert!(!guest.destroyed_in.pending());
+    }
+
+    #[test]
+    fn destroyed_first_join_waits_for_both_games_and_an_explicit_empty_list() {
+        let mut game = super::super::tests::bare_game();
+        let door = FormId(99);
+        assert!(game.follow_host_destroyed(door, true));
+        let mut guest = Repl::default();
+        guest.restart_guest_replay(None);
+        let mut host = DestroyedOut::default();
+        assert!(!host.send(None, |_| panic!("no host game")));
+        guest.apply_destroyed(Some(&mut game));
+        assert!(game.destroyed_refs().contains(&door));
+        assert!(host.send(Some(&BTreeSet::new()), |item| {
+            guest.destroyed_in.page(&item);
+            true
+        }));
+        guest.apply_destroyed(None);
+        guest.apply_destroyed(Some(&mut game));
+        assert!(game.destroyed_refs().is_empty());
+        assert_eq!(guest.corrected[&(door.0, comp::DESTROYED)], 1);
+    }
+
+    #[test]
+    fn destroyed_reconnect_discards_partial_and_unapplied_lists_but_keeps_live_flags() {
+        let mut game = super::super::tests::bare_game();
+        let door = FormId(99);
+        assert!(game.follow_host_destroyed(door, true));
+        let mut guest = Repl::default();
+        let page = |start, last, ids: &[u32]| repl::pack_destroyed_page(start, last, ids).unwrap();
+        guest.destroyed_in.page(&page(0, true, &[]));
+        guest.destroyed_in.page(&page(0, false, &[1]));
+        guest.restart_guest_replay(Some(&mut game));
+        guest.destroyed_in.page(&page(1, true, &[2]));
+        guest.apply_destroyed(Some(&mut game));
+        assert_eq!(game.destroyed_refs(), HashSet::from([door]));
+        guest.destroyed_in.page(&page(0, false, &[3]));
+        guest.destroyed_in.page(&page(2, true, &[4]));
+        guest.apply_destroyed(Some(&mut game));
+        assert_eq!(game.destroyed_refs(), HashSet::from([door]));
+        guest.destroyed_in.page(&page(0, true, &[99]));
+        guest.apply_destroyed(Some(&mut game));
+        assert_eq!(guest.corrections, 0);
+        // An older host can still repair a door explicitly.
+        guest.destroyed_in.changes.insert(door.0, false);
+        guest.apply_destroyed(None);
+        guest.apply_destroyed(Some(&mut game));
+        assert!(game.destroyed_refs().is_empty());
     }
 
     /// The host's destroyed references reach a guest once, and every one of them reaches
