@@ -161,7 +161,7 @@ pub const CAPABILITIES: &[CapabilityDescriptor] = &[
     v03(
         "net.sync",
         "Sync code-mod messages and state in co-op",
-        &["coop-net"],
+        &["coop-net", "coop-players"],
     ),
     v03(
         "world.build",
@@ -196,7 +196,7 @@ pub const CAPABILITIES: &[CapabilityDescriptor] = &[
     v03(
         "ui.menus",
         "Open interactive custom UI panels, controls, inventory grids, and 3D model previews",
-        &["ui-menus"],
+        &["ui-menus", "balance-game"],
     ),
     v03(
         "world.sim",
@@ -401,6 +401,8 @@ const V04_GATED: &[&str] = &[
     "vehicle-motion",
     "world-destruct",
     "events-v04",
+    "balance-game",
+    "coop-players",
 ];
 
 /// How preflight treats one `nvforever:api/<interface>@<version>` import.
@@ -519,7 +521,7 @@ pub(crate) fn import_permission(interface: &str, function: Option<&str>) -> Opti
         "rig-collision" => Some("world.collide"),
         "attachments" => Some("actors.attach"),
         "vehicles" | "ride-crash" | "vehicle-motion" => Some("vehicles.control"),
-        "coop-net" => Some("net.sync"),
+        "coop-net" | "coop-players" => Some("net.sync"),
         "world-builder" => Some("world.build"),
         "render-fx" => match function {
             Some("register-post-shader" | "update-post-shader-uniforms" | "remove-post-shader") => {
@@ -537,7 +539,7 @@ pub(crate) fn import_permission(interface: &str, function: Option<&str>) -> Opti
             _ => Some("interop.call"),
         },
         "anim-ik" | "anim-ik-ext" | "rig-chains" | "cloth" => Some("anim.rig"),
-        "ui-menus" => Some("ui.menus"),
+        "ui-menus" | "balance-game" => Some("ui.menus"),
         "world-sim" => Some("world.sim"),
         "events-v03" => Some("events"),
         "pad-input" => Some("input.bind"),

@@ -26,6 +26,8 @@ checks.
 | Capability token | WIT interface (`nvforever:api@0.4.0`) | Purpose |
 | --- | --- | --- |
 | `audio.radio` | `radio-audio` | Zero-ESP Pip-Boy radio stations, DJ queues, and adaptive multi-stem music |
+| `ui.menus` *(0.3+)* | `balance-game` | A balance ring the player steers (`ui_menus.balance_start`) |
+| `net.sync` *(0.3+)* | `coop-players` | Other players' actors and the friendly-fire setting |
 | `combat.vats` | `combat-vats` | Custom VATS weak points on actors, vehicles, and skinned rigs |
 | `camera.cinematic` | `camera-cinematic` | Declarative multi-track cutscene sequencer with `Esc` skip and state restore |
 | `world.destruct` | `world-destruct` | Destructible props, glTF fracture stages, Rapier debris, collision/navmesh breach |
@@ -102,6 +104,25 @@ permissions = ["events", "audio.radio"]
   prop's Rapier collider and `invalidate-navmesh` removes matching runtime
   navmesh regions, emitting `events-v04::prop-stage-changed` and
   `prop-fractured`.
+
+## Balance ring (`balance-game`, `ui.menus`)
+
+`ui_menus.balance_start(spec)` puts a ring on the screen with a small circle the
+player keeps inside it while it is pushed about, with the mouse, the left stick
+or the movement keys. The field's radius is `1`; `ring` (`0.05..1`) is the ring,
+`ball` (default `0.14`) the circle, `push` and `push_gap` how hard and how often
+it is thrown, `hold_secs` the time inside that wins, `out_secs` the time outside
+in one go that loses. Tab or the pad's B gives up. The player's movement, view
+and attack are held while it runs. It runs on the calling machine only, one at a
+time; poll `balance_state()` for `countdown`, `running`, `won` or `lost`, and
+call `balance_stop()` when done. See `examples/codemods/balance-ring`.
+
+## Other players (`coop-players`, `net.sync`)
+
+`coop_net.peer_actor(peer_id)` gives the actor standing for another player in
+this world, for calls that take a reference (bone positions, ropes, effects).
+`coop_net.friendly_fire()` is whether the host lets players hurt each other
+(true outside co-op). See `examples/codemods/coop-players`.
 
 ## Cloth registration
 

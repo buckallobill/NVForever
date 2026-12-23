@@ -98,7 +98,7 @@ pub use rig_chains::{RigChainDrive, RigChainSpec};
 pub use bindings::nvforever::api0_4_0::{
     anim_assets, anim_events, camera_cinematic, combat_vats, events_v04, motion_debug,
     motion_kernels, motion_types, movement_control, physical_rig, pose_control, radio_audio,
-    dust, rig_chains, ride_crash, vehicle_motion, world_destruct,
+    dust, rig_chains, ride_crash, vehicle_motion, world_destruct, balance_game, coop_players,
 };
 pub use camera_cinematic::{ActorCue, CameraKeyframe, CutsceneSpec, CutsceneState, SubtitleCue};
 pub use combat_vats::{VatsPartSpec, VatsTarget};

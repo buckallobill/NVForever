@@ -275,6 +275,11 @@ impl EventV04 {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Phase4bCommand {
+    /// Start a mod's balance game, or stop it (`spec` None).
+    Balance {
+        owner: OwnerScope,
+        spec: Option<BalanceSpec>,
+    },
     /// Play a game station from a mod's source, or stop it (`spec` None).
     SetRadioSource {
         owner: OwnerScope,
@@ -402,9 +407,75 @@ pub fn validate_radio_source(key: &str, spec: &RadioSource) -> Result<(), &'stat
     Ok(())
 }
 
+/// A ring to keep a steered circle inside; the field's radius is 1.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BalanceSpec {
+    pub title: String,
+    pub ring: f32,
+    pub ball: f32,
+    pub push: f32,
+    pub push_gap: f32,
+    pub steer: f32,
+    pub damping: f32,
+    pub hold_secs: f32,
+    pub out_secs: f32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BalanceOutcome {
+    Countdown,
+    Running,
+    Won,
+    Lost,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BalanceView {
+    pub state: BalanceOutcome,
+    pub held: f32,
+    pub out: f32,
+    pub x: f32,
+    pub y: f32,
+}
+
+pub fn validate_balance_spec(spec: &BalanceSpec) -> Result<(), &'static str> {
+    let within = |v: f32, lo: f32, hi: f32| v.is_finite() && v >= lo && v <= hi;
+    if spec.title.len() > 64 || spec.title.contains(char::is_control) {
+        return Err("invalid balance title");
+    }
+    if !within(spec.ring, 0.05, 1.0) || !within(spec.ball, 0.01, 0.5) || spec.ball >= spec.ring {
+        return Err("the circle must be smaller than the ring");
+    }
+    if !within(spec.push, 0.0, 5.0)
+        || !within(spec.push_gap, 0.1, 10.0)
+        || !within(spec.steer, 0.1, 5.0)
+        || !within(spec.damping, 0.0, 10.0)
+        || !within(spec.hold_secs, 0.5, 120.0)
+        || !within(spec.out_secs, 0.1, 30.0)
+    {
+        return Err("balance speeds or times out of range");
+    }
+    Ok(())
+}
+
 /// Host boundary for Code Mods 0.4 Cut 4A (radio/stems, VATS/cinematics, destructibles).
 pub trait Phase4bHost: Send + Sync {
     fn execute(&self, command: Phase4bCommand) -> Result<(), String>;
+
+    /// The mod's balance game, if it has one.
+    fn balance_view(&self, _owner: &OwnerScope) -> Option<BalanceView> {
+        None
+    }
+
+    /// The actor standing for another player in this world.
+    fn player_actor(&self, _peer: u8) -> Option<u32> {
+        None
+    }
+
+    /// Whether players may hurt each other.
+    fn friendly_fire(&self) -> bool {
+        true
+    }
 
     /// The game's own stations: form, name, received by the player now.
     fn game_stations(&self) -> Vec<(u32, String, bool)> {
@@ -788,6 +859,24 @@ pub fn validate_fracture_impulse(
         return Err("damage must be in 0..=1_000_000".into());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod balance_spec_tests {
+    use super::*;
+
+    #[test]
+    fn a_balance_game_needs_a_ring_larger_than_its_circle_and_sane_numbers() {
+        let good = BalanceSpec {
+            title: "Hold on".into(), ring: 0.5, ball: 0.14, push: 0.6, push_gap: 1.0,
+            steer: 0.9, damping: 1.8, hold_secs: 8.0, out_secs: 2.0,
+        };
+        assert!(validate_balance_spec(&good).is_ok());
+        assert!(validate_balance_spec(&BalanceSpec { ring: 0.1, ..good.clone() }).is_err());
+        assert!(validate_balance_spec(&BalanceSpec { push: f32::NAN, ..good.clone() }).is_err());
+        assert!(validate_balance_spec(&BalanceSpec { hold_secs: 0.0, ..good.clone() }).is_err());
+        assert!(validate_balance_spec(&BalanceSpec { title: "a\n".into(), ..good }).is_err());
+    }
 }
 
 #[cfg(test)]

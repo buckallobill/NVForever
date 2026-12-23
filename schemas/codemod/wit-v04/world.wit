@@ -856,6 +856,49 @@ interface rig-chains {
 }
 
 // Host link surface. Optional exports are resolved separately.
+// A ring the player steers a small circle inside while it is pushed about. One per mod;
+// it is drawn and steered on this machine.
+interface balance-game {
+    use nvforever:api/types@0.1.0.{error};
+
+    enum balance-outcome { countdown, running, won, lost }
+
+    /// The play field's radius is 1. Speeds are per second.
+    record balance-spec {
+        title: string,
+        ring: f32,
+        ball: f32,
+        push: f32,
+        push-gap: f32,
+        steer: f32,
+        damping: f32,
+        hold-secs: f32,
+        out-secs: f32,
+    }
+
+    record balance-view {
+        state: balance-outcome,
+        held: f32,
+        out: f32,
+        x: f32,
+        y: f32,
+    }
+
+    balance-start: func(spec: balance-spec) -> result<_, error>;
+    balance-stop: func() -> result<_, error>;
+    /// None when this mod has no game.
+    balance-now: func() -> result<option<balance-view>, error>;
+}
+
+interface coop-players {
+    use nvforever:api/types@0.1.0.{error};
+
+    /// The actor standing for another player in this world.
+    player-actor: func(peer: u8) -> result<option<u32>, error>;
+    /// Whether the host lets players hurt each other. True outside co-op.
+    friendly-fire-on: func() -> result<bool, error>;
+}
+
 world code-mod-host-v04 {
     include nvforever:api/code-mod-host-v031@0.3.1;
     import ride-crash;
@@ -875,6 +918,8 @@ world code-mod-host-v04 {
     import camera-cinematic;
     import world-destruct;
     import events-v04;
+    import balance-game;
+    import coop-players;
 }
 
 world code-mod-v04 {
@@ -896,6 +941,8 @@ world code-mod-v04 {
     import camera-cinematic;
     import world-destruct;
     import events-v04;
+    import balance-game;
+    import coop-players;
     use motion-types.{actor-frame-in, motion-out, actor-post, pose-out};
     use events-v04.{event-v04};
     // Motion tier (docs/design/code-mods-0.4-animation.md §4-5). Only called on

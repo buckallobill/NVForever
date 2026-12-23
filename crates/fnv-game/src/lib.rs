@@ -49,6 +49,7 @@ pub mod ai;
 pub mod anim_state;
 pub mod anims;
 pub mod awareness;
+pub mod balance;
 pub mod blackjack;
 pub mod borders;
 pub mod breath;

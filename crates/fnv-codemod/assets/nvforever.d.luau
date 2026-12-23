@@ -956,6 +956,9 @@ type ReplicatedEntityState = {
 
 declare coop_net: {
     get_lobby_status: () -> LobbyStatus,
+    -- API 0.4: the actor standing for another player, and the host's friendly-fire setting.
+    peer_actor: ((peer_id: number) -> (FormId?, HostError?))?,
+    friendly_fire: (() -> (boolean?, HostError?))?,
     send_to_peer: (peer_id: number, channel: string, payload: string, reliable: boolean) -> (boolean?, HostError?),
     send_to_host: (channel: string, payload: string, reliable: boolean) -> (boolean?, HostError?),
     broadcast: (channel: string, payload: string, reliable: boolean) -> (boolean?, HostError?),
@@ -1504,7 +1507,18 @@ type UiWidgetValue =
     | { kind: "grid-slots", slots: { UiGridSlot } }
     | { kind: "preview-angles", yaw_deg: number, pitch_deg: number, zoom: number }
 
+-- API 0.4: a ring to keep a steered circle inside (field radius 1). Drawn and steered on this
+-- machine with the mouse, left stick or movement keys; one per mod.
+export type BalanceSpec = {
+    title: string?, ring: number, ball: number?, push: number, push_gap: number,
+    steer: number?, damping: number?, hold_secs: number, out_secs: number,
+}
+export type BalanceState = { state: "countdown" | "running" | "won" | "lost", held: number, out: number, x: number, y: number }
+
 declare ui_menus: {
+    balance_start: ((spec: BalanceSpec) -> (boolean?, HostError?))?,
+    balance_stop: (() -> (boolean?, HostError?))?,
+    balance_state: (() -> (BalanceState?, HostError?))?,
     create_panel: (spec: UiPanelSpec) -> (UiMenuOwnedHandle?, HostError?),
     set_panel_visible: (panel: UiMenuOwnedHandle, visible: boolean) -> (boolean?, HostError?),
     upsert_widget: (panel: UiMenuOwnedHandle, widget: UiWidgetSpec) -> (boolean?, HostError?),

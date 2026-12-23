@@ -91,7 +91,7 @@ mod wit_v04 {
 pub(super) use wit_v04::nvforever::api0_4_0::{
     anim_assets, anim_events, camera_cinematic, combat_vats, events_v04, motion_debug,
     motion_kernels, motion_types, movement_control, physical_rig, pose_control, radio_audio,
-    dust, rig_chains, ride_crash, vehicle_motion, world_destruct,
+    dust, rig_chains, ride_crash, vehicle_motion, world_destruct, balance_game, coop_players,
 };
 pub(super) use wit_v04::{CodeModHostV04, CodeModHostV04Pre};
 
@@ -1234,6 +1234,65 @@ impl Data {
             .release_handle(&self.scope.owner, token, kind)
             .map_err(handle_error)?;
         Ok(Some(token))
+    }
+}
+
+impl balance_game::Host for Data {
+    fn balance_start(&mut self, spec: balance_game::BalanceSpec) -> Result<(), types::Error> {
+        self.v04_claim_stage("balance-game", "ui.menus")?;
+        let spec = phase4b::BalanceSpec {
+            title: spec.title,
+            ring: spec.ring,
+            ball: spec.ball,
+            push: spec.push,
+            push_gap: spec.push_gap,
+            steer: spec.steer,
+            damping: spec.damping,
+            hold_secs: spec.hold_secs,
+            out_secs: spec.out_secs,
+        };
+        phase4b::validate_balance_spec(&spec).map_err(invalid_arg)?;
+        let owner = self.scope.owner.clone();
+        self.phase4b_host()?
+            .execute(phase4b::Phase4bCommand::Balance { owner, spec: Some(spec) })
+            .map_err(failed)
+    }
+
+    fn balance_stop(&mut self) -> Result<(), types::Error> {
+        self.v04_claim_stage("balance-game", "ui.menus")?;
+        let owner = self.scope.owner.clone();
+        self.phase4b_host()?
+            .execute(phase4b::Phase4bCommand::Balance { owner, spec: None })
+            .map_err(failed)
+    }
+
+    fn balance_now(&mut self) -> Result<Option<balance_game::BalanceView>, types::Error> {
+        self.v04_api("balance-game")?;
+        let owner = self.scope.owner.clone();
+        Ok(self.phase4b_host()?.balance_view(&owner).map(|v| balance_game::BalanceView {
+            state: match v.state {
+                phase4b::BalanceOutcome::Countdown => balance_game::BalanceOutcome::Countdown,
+                phase4b::BalanceOutcome::Running => balance_game::BalanceOutcome::Running,
+                phase4b::BalanceOutcome::Won => balance_game::BalanceOutcome::Won,
+                phase4b::BalanceOutcome::Lost => balance_game::BalanceOutcome::Lost,
+            },
+            held: v.held,
+            out: v.out,
+            x: v.x,
+            y: v.y,
+        }))
+    }
+}
+
+impl coop_players::Host for Data {
+    fn player_actor(&mut self, peer: u8) -> Result<Option<u32>, types::Error> {
+        self.v04_api("coop-players")?;
+        Ok(self.phase4b_host()?.player_actor(peer))
+    }
+
+    fn friendly_fire_on(&mut self) -> Result<bool, types::Error> {
+        self.v04_api("coop-players")?;
+        Ok(self.phase4b_host()?.friendly_fire())
     }
 }
 

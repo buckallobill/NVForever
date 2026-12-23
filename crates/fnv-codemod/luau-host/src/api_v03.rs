@@ -448,6 +448,60 @@ fn error_table(lua: &Lua, error: HostError) -> Result<Table> {
     Ok(table)
 }
 
+/// The balance ring and the other players' actors, on the `ui_menus` and `coop_net` tables.
+fn register_player_aids(lua: &Lua, coop: &Table, menus: &Table) -> Result<()> {
+    use nvforever_codemod::v04::{balance_game, coop_players};
+    menus.set("balance_start", lua.create_function(|lua, t: Table| {
+        let spec = balance_game::BalanceSpec {
+            title: t.get::<Option<String>>("title")?.unwrap_or_default(),
+            ring: t.get("ring")?,
+            ball: t.get::<Option<f32>>("ball")?.unwrap_or(0.14),
+            push: t.get("push")?,
+            push_gap: t.get("push_gap")?,
+            steer: t.get::<Option<f32>>("steer")?.unwrap_or(0.9),
+            damping: t.get::<Option<f32>>("damping")?.unwrap_or(1.8),
+            hold_secs: t.get("hold_secs")?,
+            out_secs: t.get("out_secs")?,
+        };
+        match balance_game::balance_start(&spec) {
+            Ok(()) => multi_ok_unit(),
+            Err(e) => multi_err(lua, e),
+        }
+    })?)?;
+    menus.set("balance_stop", lua.create_function(|lua, ()| match balance_game::balance_stop() {
+        Ok(()) => multi_ok_unit(),
+        Err(e) => multi_err(lua, e),
+    })?)?;
+    menus.set("balance_state", lua.create_function(|lua, ()| match balance_game::balance_now() {
+        Ok(Some(view)) => {
+            let t = lua.create_table()?;
+            t.set("state", match view.state {
+                balance_game::BalanceOutcome::Countdown => "countdown",
+                balance_game::BalanceOutcome::Running => "running",
+                balance_game::BalanceOutcome::Won => "won",
+                balance_game::BalanceOutcome::Lost => "lost",
+            })?;
+            t.set("held", view.held)?;
+            t.set("out", view.out)?;
+            t.set("x", view.x)?;
+            t.set("y", view.y)?;
+            Ok(MultiValue::from_iter([Value::Table(t)]))
+        }
+        Ok(None) => Ok(MultiValue::from_iter([Value::Nil])),
+        Err(e) => multi_err(lua, e),
+    })?)?;
+    coop.set("peer_actor", lua.create_function(|lua, peer: u8| match coop_players::player_actor(peer) {
+        Ok(Some(actor)) => Ok(MultiValue::from_iter([Value::Integer(actor.into())])),
+        Ok(None) => Ok(MultiValue::from_iter([Value::Nil])),
+        Err(e) => multi_err(lua, e),
+    })?)?;
+    coop.set("friendly_fire", lua.create_function(|lua, ()| match coop_players::friendly_fire_on() {
+        Ok(on) => Ok(MultiValue::from_iter([Value::Boolean(on)])),
+        Err(e) => multi_err(lua, e),
+    })?)?;
+    Ok(())
+}
+
 pub(crate) fn multi_err(lua: &Lua, error: HostError) -> Result<MultiValue> {
     Ok(MultiValue::from_iter([
         Value::Nil,
@@ -2354,6 +2408,10 @@ pub fn install(lua: &Lua) -> Result<()> {
             Ok(Some(if first { "first" } else { "third" }))
         })?,
     )?;
+
+    if crate::api_version_tuple() >= (0, 4, 0) {
+        register_player_aids(lua, &coop, &uim)?;
+    }
 
     let globals = lua.globals();
     globals.set("coop_net", coop)?;

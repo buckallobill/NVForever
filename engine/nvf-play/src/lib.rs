@@ -196,6 +196,7 @@ pub mod casino_hud;
 pub mod poker_tables;
 pub mod menu;
 pub mod menu_shapes;
+pub(crate) mod mod_balance;
 pub mod mod_log;
 pub mod gas_traps;
 pub mod grass_fire;
