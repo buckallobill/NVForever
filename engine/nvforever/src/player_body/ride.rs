@@ -595,7 +595,8 @@ fn apply_posture(
         .to_radians();
     let torso_deg = TORSO_PITCH_REST
         + (TORSO_PITCH_TUCK - TORSO_PITCH_REST) * speed_tuck
-        + WEIGHT_SHIFT_TORSO_DEG * shift;
+        + WEIGHT_SHIFT_TORSO_DEG * shift
+        + pose.sway.y.to_degrees();
     set_pitch(a, pelvis, bind_posture.pelvis, bike, pelvis_pitch);
 
     let mut spine_bones = [(0usize, Quat::IDENTITY); 3];
@@ -620,7 +621,7 @@ fn apply_posture(
         });
         a.locals[base_spine].translation += local;
 
-        let roll_step = HANG_ROLL.to_radians() * pose.hang_off / count as f32;
+        let roll_step = (HANG_ROLL.to_radians() * pose.hang_off + pose.sway.x) / count as f32;
         for (idx, &(bone, bind_rot)) in spine_bones[..count].iter().enumerate() {
             let (curve, breath_share) = match count {
                 1 => (0.0, 1.0),
