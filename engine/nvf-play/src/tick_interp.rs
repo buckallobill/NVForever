@@ -181,13 +181,17 @@ impl<T: Blend> TickTrack<T> {
     /// The value at `time` (steps): blended between the writes either side of it. Before the
     /// first write it is that one; past the newest it goes on along the last pair for at most
     /// `extrapolate` steps (a mod whose latest tick has not run yet this frame), then holds.
+    /// A newest write more than [`MAX_GAP_TICKS`] behind is drawn as it is: after a hitch it
+    /// is stamped as the step after the one before it but holds many steps' motion, and going
+    /// on along that pair drew a horse and its camera metres past where they were written.
     pub fn sample(&self, time: f64, extrapolate: f32) -> Option<T> {
         let (s1, v1) = self.samples.back().map(|(s, v)| (*s, v))?;
         let Some((s0, v0)) = self.samples.iter().rev().nth(1).map(|(s, v)| (*s, v)) else {
             return Some(v1.clone());
         };
         if time >= s1 as f64 {
-            let over = ((time - s1 as f64) as f32).min(extrapolate.max(0.0));
+            let age = (time - s1 as f64) as f32;
+            let over = if age > MAX_GAP_TICKS as f32 { 0.0 } else { age.min(extrapolate.max(0.0)) };
             if over <= 0.0 {
                 return Some(v1.clone());
             }
@@ -381,6 +385,15 @@ mod tests {
         assert_eq!(t.sample(2.5, 1.0), Some(N(15.0)));
         assert_eq!(t.sample(4.0, 1.0), Some(N(20.0)));
         assert_eq!(t.sample(4.0, 0.0), Some(N(10.0)));
+    }
+
+    #[test]
+    fn a_write_left_far_behind_by_a_hitch_is_not_run_past() {
+        let t = track(&[0.0, 10.0]);
+        let last = 2.0 + MAX_GAP_TICKS as f64;
+        assert_eq!(t.sample(last, 2.0), Some(N(30.0)));
+        assert_eq!(t.sample(last + 0.5, 2.0), Some(N(10.0)));
+        assert_eq!(t.sample(last + 9.0, 2.0), Some(N(10.0)));
     }
 
     #[test]
