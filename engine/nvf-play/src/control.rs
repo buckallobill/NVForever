@@ -759,6 +759,11 @@ pub fn tell_scripts(mut control: ResMut<PlayerControl>, mut script: Option<ResMu
             ride.set_lean_limits(limits);
         }
     }
+    if let Some(handling) = g.gaps.ride_handling_request.take() {
+        if let Some(ride) = ride.as_deref_mut() {
+            ride.set_handling(handling);
+        }
+    }
     if let Some(style) = g.gaps.ride_rider_request.take() {
         if let Some(ride) = ride.as_deref_mut() {
             ride.set_rider_style(style);
