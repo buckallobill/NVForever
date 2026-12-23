@@ -1127,7 +1127,9 @@ pub fn read_controls(
     // Mounted or seated, nobody sneaks: a sneaker stands up, and no press, release or toggle
     // meanwhile is kept for getting off.
     let locked = cam_layers.as_deref().is_some_and(|layers| layers.locks_mounted_stance())
-        || player_is_mounted(ride.as_deref(), vehicles.as_deref(), seat.as_deref());
+        || player_is_mounted(ride.as_deref(), vehicles.as_deref(), seat.as_deref())
+        // Or a mod's mount the engine cannot see (moved by velocity, being climbed on).
+        || input.stance_held_by_mod();
     if locked {
         control.sneak = false;
         *native_sneak_hold = false;
@@ -2972,6 +2974,26 @@ mod tests {
             assert!(control(&app).sneak, "on foot as ever");
         }
         assert!(!player_is_mounted(None, None, Some(&PlayerSeat { hold: Some([0.0; 3]), ..Default::default() })), "furniture is not this rule");
+    }
+
+    #[test]
+    fn a_mod_holding_the_stance_stands_the_player_up() {
+        use crate::codemod_p2b::ControlConsumeState;
+        let mut app = app();
+        tap(&mut app, KeyCode::ControlLeft);
+        assert!(control(&app).sneak);
+        let mut held = ControlConsumeState::default();
+        assert!(held.consume_control("horse_mod", "stance"));
+        app.insert_resource(held);
+        app.update();
+        assert!(!control(&app).sneak);
+        tap(&mut app, KeyCode::ControlLeft);
+        assert!(!control(&app).sneak);
+        app.world_mut().resource_mut::<ControlConsumeState>().clear_frame();
+        app.update();
+        assert!(!control(&app).sneak, "nothing pressed meanwhile is kept");
+        tap(&mut app, KeyCode::ControlLeft);
+        assert!(control(&app).sneak);
     }
 
     #[test]

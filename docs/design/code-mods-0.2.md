@@ -309,7 +309,9 @@ across the Rust SDK (`nvforever_codemod::v02`) and Luau (`physics`, `input`, `ca
   - Per-frame vanilla control intercept (`consume-control`) cleared after `PlaySet::Activation`
     before `PlaySet::Scripts` and on `OnExit(PlayState::Playing)`. Consuming `vats` every
     frame keeps V.A.T.S. shut by any key, pad button or touch button, and closes its target
-    screen if it is open (a shot already playing finishes).
+    screen if it is open (a shot already playing finishes). The name `stance` is not a key:
+    consuming it every frame holds the player standing, as being mounted does, for a mount
+    the engine cannot see (a rider moved by velocity, a climb not yet attached).
   - Scoped layered camera modifiers (`set-camera-layer`, `clear-camera-layer`) covering orbit
     distance, pitch clamps, collision-aware local/world offsets, full pose takeover
     (`override-pos`, `look-at`, `lock-player-movement`), cosmetic roll (`±45°`), decaying

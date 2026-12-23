@@ -2424,6 +2424,11 @@ impl ControlInput<'_, '_> {
         self.held_by_game(c) || self.consumed_by_mod(c)
     }
 
+    /// A code mod holds the player standing for this frame (`consume-control("stance")`).
+    pub fn stance_held_by_mod(&self) -> bool {
+        self.ask.1.as_ref().is_some_and(|m| m.holds_stance())
+    }
+
     /// A code mod consumed `c` for this frame (`consume-control`).
     pub fn consumed_by_mod(&self, c: Control) -> bool {
         self.ask.1.as_ref().is_some_and(|m| m.is_consumed(c))
