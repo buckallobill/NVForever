@@ -413,6 +413,9 @@ pub struct PlayerControl {
     /// counted as a third-person view, so the player's body is drawn. [`Self::pov`] stays
     /// the player's own, and [`place_camera`] places the close-up under it as before.
     pub talk_orbit: bool,
+    /// While a view change moves the camera (`crate::view_ease`): whether it is far enough
+    /// from the eye to draw the body on foot. The view itself is [`Self::pov`]'s.
+    pub ease_body: Option<bool>,
 }
 
 impl Default for PlayerControl {
@@ -443,6 +446,7 @@ impl Default for PlayerControl {
             scene_cam: false,
             knockdown_cam: false,
             talk_camera: 0.0,
+            ease_body: None,
             talk_orbit: false,
         }
     }
@@ -734,11 +738,16 @@ pub fn enforce_locks(
 /// (IsSneaking) every frame; movement is told by detection (`nvforever` `detection.rs`).
 /// First JIP's ToggleFirstPerson and TogglePlayerSneaking take effect
 /// (`fnv_game::nvse_gaps`), and the scripted draws and holsters (`fnv_game::nvse_hud`).
-pub fn tell_scripts(mut control: ResMut<PlayerControl>, mut script: Option<ResMut<crate::script::ScriptState>>, mut held_sneak: Option<ResMut<HeldSneakInput>>, mut weapon: Option<ResMut<crate::combat::WeaponAnim>>, (pip, layers): (Option<Res<crate::pipboy::PipBoy>>, Option<Res<crate::codemod_p2b::CameraLayerState>>)) {
+pub fn tell_scripts(mut control: ResMut<PlayerControl>, mut script: Option<ResMut<crate::script::ScriptState>>, mut held_sneak: Option<ResMut<HeldSneakInput>>, mut weapon: Option<ResMut<crate::combat::WeaponAnim>>, (pip, layers): (Option<Res<crate::pipboy::PipBoy>>, Option<Res<crate::codemod_p2b::CameraLayerState>>), mut ease: Option<ResMut<crate::view_ease::ViewEase>>) {
     let Some(rt) = script.as_deref_mut().and_then(|s| s.rt.as_mut()) else { return };
     let g = &mut rt.game;
     if let Some(first) = g.gaps.view_request.take() {
         control.pov = if first { Pov::First } else { Pov::Third };
+    }
+    if let Some((seconds, keep_aim)) = g.gaps.ease_request.take() {
+        if let Some(ease) = ease.as_deref_mut() {
+            ease.ask(seconds, keep_aim);
+        }
     }
     if let Some(sneak) = g.gaps.sneak_request.take() {
         control.sneak = sneak;

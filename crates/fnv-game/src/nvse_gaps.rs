@@ -98,6 +98,9 @@ pub struct GapsState {
     pub pushes: Vec<(FormId, [f32; 3], f32)>,
     /// ToggleFirstPerson's and TogglePlayerSneaking's asks, for the engine to take.
     pub view_request: Option<bool>,
+    /// SetCameraEase's ask, for the engine to take: the seconds a change of view moves over,
+    /// and whether the player's aim is taken from the screen.
+    pub ease_request: Option<(f32, bool)>,
     pub sneak_request: Option<bool>,
     /// SetNextHolsterSpeed's ask, for the engine to take: how fast the player's next
     /// holster plays (`fnv_actor::player_clips::HolsterSpeed`).
