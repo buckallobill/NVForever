@@ -13,6 +13,7 @@ use crate::phys::PhysState;
 use crate::player::Player;
 use crate::script::ScriptState;
 use crate::{space, PlaySet, PlayState};
+use bevy::app::{RunFixedMainLoop, RunFixedMainLoopSystems};
 use bevy::camera::primitives::Aabb;
 use bevy::math::Affine3A;
 use bevy::mesh::{Indices, PrimitiveTopology, VertexAttributeValues};
@@ -1170,7 +1171,7 @@ impl RideToggle {
             }
             t.translation = space::to_bevy(m.pose.eye.to_array());
             // [design] One third of the rider's bank.
-            let lean = m.draw_lean.unwrap_or(m.pose.lean);
+            let lean = m.drawn_lean();
             let roll = if m.suspension.airborne() { lean.sin() / 3.0 } else { lean / 3.0 };
             t.rotation = space::look_rotation(player.heading, player.pitch)
                 * Quat::from_rotation_x(m.fp_air_pitch)
@@ -1179,24 +1180,25 @@ impl RideToggle {
             return;
         }
         m.fp_air_pitch = 0.0;
+        let yaw = m.drawn_yaw();
         let chase = m.chase.get_or_insert(Chase {
-            yaw: m.yaw,
+            yaw,
             ..default()
         });
         // Drive yaw is continuous. Only the chase angle trails turns.
         let feel = m.suspension.feel;
-        chase.yaw += (m.yaw - chase.yaw) * (1.0 - (-dt / (CHASE_YAW_TAU * feel.chase_lag)).exp());
+        chase.yaw += (yaw - chase.yaw) * (1.0 - (-dt / (CHASE_YAW_TAU * feel.chase_lag)).exp());
         let speed = (m.speed.abs() / self.speed_limit.unwrap_or(DEFAULT_TOP_SPEED)).min(1.0);
         let (angle, distance) = match self.orbit {
-            Some((offset, distance)) => (m.yaw + offset, distance),
+            Some((offset, distance)) => (yaw + offset, distance),
             None => (chase.yaw, (4.0 + 0.8 * speed * feel.chase_pullback) * 70.0),
         };
         // Sweep from the rider's eye so the reverse sightline stays clear.
         let orbit = CameraOrbit {
             at: m.pose.eye,
             center: m.pos + m.draw_shift + (m.pose.eye - m.pose.rider).normalize_or_zero() * HALF[2],
-            yaw: m.yaw,
-            offset: angle - m.yaw,
+            yaw,
+            offset: angle - yaw,
             distance,
         };
         let eye = chase.clip_camera(phys, self.chassis.get(&m.root).copied(), &orbit, dt);
@@ -1204,7 +1206,7 @@ impl RideToggle {
         let bump = m.motion.pitch(speed, dt);
         let pitch_follow = chase.update_air_pitch(m.suspension.airborne(), m.suspension.pitch, dt);
         let cam_pitch = bump + pitch_follow;
-        let lean = m.draw_lean.unwrap_or(m.pose.lean);
+        let lean = m.drawn_lean();
         let cam_roll = ROLL_SHARE * if m.suspension.airborne() { lean.sin() } else { lean };
         if self.orbit.is_none() {
             if speed > 0.0 || cam_pitch != 0.0 || m.pose.lean != 0.0 {
@@ -1472,6 +1474,18 @@ impl RideToggle {
     }
 }
 
+impl Mount {
+    /// The yaw of the bike as this frame draws it.
+    fn drawn_yaw(&self) -> f32 {
+        let before = self.before_step.map_or(self.yaw, |b| b.0);
+        self.draw_alpha.map_or(self.yaw, |a| self.yaw - (1.0 - a) * wrap_angle(self.yaw - before))
+    }
+
+    fn drawn_lean(&self) -> f32 {
+        self.draw_lean.unwrap_or(self.pose.lean)
+    }
+}
+
 /// A bike root's transforms around the last physics step, and the one this frame drew.
 #[derive(Component)]
 struct DrawnSteps {
@@ -1486,15 +1500,19 @@ const DRAWN_JUMP: f32 = 5.0;
 /// Before a physics step: put each bike back on its last step's transform.
 fn restore_step_pose(mut ride: ResMut<RideToggle>, mut roots: Query<(&mut Transform, &mut DrawnSteps), With<RideMesh>>) {
     for (mut tf, mut d) in &mut roots {
-        if *tf == d.shown {
-            *tf = d.cur;
-        } else {
+        if *tf != d.shown {
             d.cur = *tf;
+        } else if *tf != d.cur {
+            *tf = d.cur;
         }
+        d.shown = d.cur;
         d.prev = d.cur;
     }
     if let Some(m) = &mut ride.bypass_change_detection().mounted {
         m.before_step = Some((m.yaw, m.pose.lean));
+        m.draw_alpha = None;
+        m.draw_lean = None;
+        m.draw_shift = Vec3::ZERO;
     }
 }
 
@@ -1540,7 +1558,9 @@ fn draw_between_steps(
             shift = Vec3::from_array(space::to_game(drawn.translation))
                 - Vec3::from_array(space::to_game(d.cur.translation));
         }
-        *tf = drawn;
+        if *tf != drawn {
+            *tf = drawn;
+        }
         d.shown = drawn;
     }
     if let Some(m) = &mut ride.bypass_change_detection().mounted {
@@ -1565,6 +1585,12 @@ impl Plugin for CodemodRidePlugin {
                 sync_ride_state,
             ).chain())
             .add_systems(
+                RunFixedMainLoop,
+                draw_between_steps
+                    .in_set(RunFixedMainLoopSystems::AfterFixedMainLoop)
+                    .run_if(in_state(PlayState::Playing)),
+            )
+            .add_systems(
                 FixedUpdate,
                 (
                     restore_step_pose,
@@ -1583,9 +1609,6 @@ impl Plugin for CodemodRidePlugin {
                     read_controls
                         .in_set(PlaySet::Input)
                         .before(crate::player::read_input),
-                    draw_between_steps
-                        .in_set(PlaySet::Input)
-                        .before(sync_seat),
                     sync_seat
                         .in_set(PlaySet::Input)
                         .after(crate::player::mouse_look)
@@ -5601,8 +5624,7 @@ impl Bikes<'_, '_> {
             .marker(root, mesh.rider, tf)
             .unwrap_or(tf.translation + Vec3::Y * 45.0);
         player.feet = space::to_game(at);
-        let yaw = m.draw_alpha.map_or(m.yaw, |a| m.yaw - (1.0 - a) * wrap_angle(m.yaw - m.before_step.map_or(m.yaw, |b| b.0)));
-        let heading = (FRAC_PI_2 - yaw).rem_euclid(std::f32::consts::TAU);
+        let heading = (FRAC_PI_2 - m.drawn_yaw()).rem_euclid(std::f32::consts::TAU);
         let rider = Vec3::from_array(player.feet);
         let target = |node: Option<Entity>| {
             let world = self.marker(root, node?, tf)?;
