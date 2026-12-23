@@ -259,6 +259,47 @@ pub(crate) fn camera_block(
     })
 }
 
+/// The cabin of a car standing on its wheels, from the box round its drawn meshes: its upper half, over the middle of
+/// its length. None for a car on its side or its back.
+fn cabin(car: &nvf_play::codemod_ride::CameraBlock) -> Option<fnv_phys::RoofBox> {
+    let axes = [Vec3::X, Vec3::Y, Vec3::Z].map(|a| car.rot * a);
+    let up = (0..3).max_by(|&a, &b| axes[a].z.abs().total_cmp(&axes[b].z.abs()))?;
+    if axes[up].z.abs() < 0.7 {
+        return None;
+    }
+    let (mut width, mut length) = ((up + 1) % 3, (up + 2) % 3);
+    if car.half[width] > car.half[length] {
+        std::mem::swap(&mut width, &mut length);
+    }
+    let half_up = car.half[up] * 0.5;
+    Some(fnv_phys::RoofBox {
+        center: (car.center + axes[up] * axes[up].z.signum() * half_up).to_array(),
+        yaw: axes[width].y.atan2(axes[width].x),
+        half: [car.half[width], car.half[length] * 0.45, half_up],
+    })
+}
+
+/// While the player lies knocked down outside a car, tells the physics where the cars' cabins are, so that a rider
+/// thrown at one goes over its roof.
+pub fn ragdoll_over_cars(
+    knock: Option<Res<crate::player_knockdown::PlayerKnockdown>>,
+    bridge: Option<Res<Phase2dBridge>>,
+    state: Res<CodemodVehiclesRenderState>,
+    (children, meshes, globals): (Query<&Children>, Query<(&GlobalTransform, &Aabb)>, Query<&GlobalTransform>),
+    phys: Option<ResMut<nvf_play::phys::PhysState>>,
+    mut told: Local<bool>,
+) {
+    let thrown = knock.is_some_and(|k| k.ragdolled()) && bridge.is_none_or(|b| b.player_seat_info().is_none());
+    let Some(mut phys) = phys.filter(|_| thrown || *told) else { return };
+    let roofs = if thrown {
+        state.camera_blocks(&children, &meshes, &globals).iter().filter_map(cabin).collect()
+    } else {
+        Vec::new()
+    };
+    *told = thrown;
+    phys.world.set_ragdoll_roofs(fnv_sim::FormId::PLAYER_REF.0, roofs);
+}
+
 /// Undo the asset's forward-axis correction, then convert Bevy axes back to game axes.
 pub(crate) fn chassis_frame(root: Quat, model: Quat) -> Quat {
     let y_to_z = Quat::from_rotation_x(std::f32::consts::FRAC_PI_2);
@@ -1169,5 +1210,26 @@ mod tests {
             .world
             .remove_ref(ref_id);
         assert!(!removed_again, "despawned vehicle PhysWorld collider must already be removed");
+    }
+}
+
+#[cfg(test)]
+mod cabin_tests {
+    use super::*;
+
+    #[test]
+    fn a_cars_cabin_is_the_top_of_its_box_and_a_rolled_car_has_none() {
+        // Model axes: x width, y up, z length, the car turned to lie along game x.
+        let upright = Quat::from_mat3(&Mat3::from_cols(Vec3::Y, Vec3::Z, Vec3::X));
+        let car = |rot| nvf_play::codemod_ride::CameraBlock {
+            center: Vec3::new(100.0, 0.0, 50.0),
+            rot,
+            half: Vec3::new(70.0, 50.0, 190.0),
+        };
+        let roof = cabin(&car(upright)).unwrap();
+        assert!((Vec3::from_array(roof.center) - Vec3::new(100.0, 0.0, 75.0)).length() < 0.01);
+        assert!((roof.yaw - std::f32::consts::FRAC_PI_2).abs() < 0.01, "{}", roof.yaw);
+        assert!((Vec3::from_array(roof.half) - Vec3::new(70.0, 85.5, 25.0)).length() < 0.01);
+        assert!(cabin(&car(Quat::from_rotation_y(1.5) * upright)).is_none());
     }
 }
