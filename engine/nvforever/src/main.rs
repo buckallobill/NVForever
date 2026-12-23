@@ -2623,9 +2623,22 @@ fn run_with_args(line: Vec<String>) -> AppExit {
     // plugin, which keeps it), so the test aids reach the same view on the same frame in every
     // run: renderer changes compared frame by frame (docs/design/fsr-upscaling.md, "Mip
     // bias"). A diagnostic, not a setting.
-    if let Some(ms) = std::env::var("NVF_FIXED_FRAME_TIME_MS").ok().and_then(|v| v.trim().parse::<f64>().ok()).filter(|ms| ms.is_finite() && *ms > 0.0) {
-        app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(std::time::Duration::from_secs_f64(ms / 1000.0)));
-        app.add_systems(Startup, move || info!("fixed frame time: every frame {ms} ms (NVF_FIXED_FRAME_TIME_MS)"));
+    let frame_ms: Vec<f64> = std::env::var("NVF_FIXED_FRAME_TIME_MS")
+        .ok()
+        .and_then(|v| v.split(',').map(|ms| ms.trim().parse::<f64>().ok().filter(|ms| ms.is_finite() && *ms > 0.0)).collect())
+        .unwrap_or_default();
+    if let Some(&first) = frame_ms.first() {
+        let step = |ms: f64| bevy::time::TimeUpdateStrategy::ManualDuration(std::time::Duration::from_secs_f64(ms / 1000.0));
+        app.insert_resource(step(first));
+        let shown = frame_ms.clone();
+        app.add_systems(Startup, move || info!("fixed frame time: every frame {shown:?} ms (NVF_FIXED_FRAME_TIME_MS)"));
+        // Several values are used in turn, one a frame: uneven frames that repeat exactly.
+        if frame_ms.len() > 1 {
+            app.add_systems(Last, move |mut strategy: ResMut<bevy::time::TimeUpdateStrategy>, mut at: Local<usize>| {
+                *at = (*at + 1) % frame_ms.len();
+                *strategy = step(frame_ms[*at]);
+            });
+        }
     }
     // Asks for VK_AMD_anti_lag or VK_NV_low_latency2 when Bevy creates the device: before
     // DefaultPlugins (anti_lag.rs, nv_low_latency.rs).
