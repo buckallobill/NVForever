@@ -392,6 +392,10 @@ const NECK_SHARE: f32 = 0.55;
 // [design] Knees tucked near the tank at rest; inside knee opens during hang-off.
 const KNEE_OPENING: f32 = 5.0;
 const KNEE_HANG_OPENING: f32 = 4.0;
+// [design] Against a real bike's mesh the knees are drawn in until they meet it, the pole turned this far inward at
+// most, and each knee staying this far out from the middle (metres).
+const KNEE_IN: f32 = -35.0;
+const KNEE_HALF: f32 = 0.13;
 // [design] Hang off through the spine, then cancel the full roll at the neck/head.
 const HANG_ROLL: f32 = 1.5;
 const TURN_LOOK: f32 = 10.0;
@@ -926,19 +930,12 @@ fn pose_third_body(
             let pitch = pitch_from_bind(a, bone, bind_rot, bike);
             (point(a, bone), Vec2::new(pitch.cos(), -pitch.sin()))
         });
-        let moved = push_pelvis_and_spine(root, point(a, pelvis), spine_info, pose, surface);
-        let legs_clip = legs.into_iter().zip([-1.0_f32, 1.0]).any(|(leg, side)| {
-            let Some(leg) = leg else { return false };
-            let [hip_m, knee_m, ankle_m] =
-                leg.map(|i| world_to_bike_m(pose, root.transform_point(point(a, i))));
-            leg_lateral_deficit(surface, hip_m, knee_m, ankle_m, side) > 1e-4
-        });
-        if moved || legs_clip {
-            a.locals.copy_from_slice(&pre_ik);
-            let inverse = affine(*root).inverse();
-            solve_legs(a, legs, frame, &bind_posture, inverse, root, Some(surface));
-            solve_arms(a, [Some(left), Some(right)], frame, clip, hold, inverse, false);
-        }
+        push_pelvis_and_spine(root, point(a, pelvis), spine_info, pose, surface);
+        // Legs again with the mesh in hand, even where nothing clipped: the knees close onto it.
+        a.locals.copy_from_slice(&pre_ik);
+        let inverse = affine(*root).inverse();
+        solve_legs(a, legs, frame, &bind_posture, inverse, root, Some(surface));
+        solve_arms(a, [Some(left), Some(right)], frame, clip, hold, inverse, false);
         Some(measure_body_check(
             a,
             root,
@@ -1276,6 +1273,11 @@ fn plant_foot_with_clearance(
     let mut opening = base_opening;
 
     if let Some(surface) = surface {
+        // The inside knee of a hang-off stays out, and so does the knee of a leg put down to the ground.
+        let hang = (side * pose.hang_off).clamp(0.0, 1.0);
+        let down = pose.left_ground.filter(|_| side < 0.0).map_or(0.0, |(_, weight)| weight.clamp(0.0, 1.0));
+        let closed = KNEE_IN.to_radians() + (base_opening - KNEE_IN.to_radians()) * hang.max(down);
+        opening = closed;
         let [start, joint, tip] = leg.map(|i| point(a, i));
         let hip_m = world_to_bike_m(pose, root.transform_point(start));
         let eval = |angle: f32, target: Vec3| {
@@ -1284,7 +1286,8 @@ fn plant_foot_with_clearance(
                 start, joint, tip, target, Some(start + pole),
             );
             let local = |p| world_to_bike_m(pose, root.transform_point(p));
-            leg_lateral_deficit(surface, hip_m, local(k), local(foot), side)
+            let knee = local(k);
+            leg_lateral_deficit(surface, hip_m, knee, local(foot), side).max(KNEE_HALF - side * knee.z)
         };
         // Width can change non-monotonically as the knee sweeps across
         // the tank. Prefer the peg, then try small outward boot offsets.
@@ -1293,10 +1296,9 @@ fn plant_foot_with_clearance(
         let mut best = f32::INFINITY;
         'search: for step in 0..=8 {
             let target = peg_target + outward * (step as f32 * 0.01);
-            let mut lo = base_opening;
+            let mut lo = closed;
             for i in 0..=12 {
-                let angle = base_opening
-                    + (MAX_KNEE_OPENING_DEG.to_radians() - base_opening) * i as f32 / 12.0;
+                let angle = closed + (MAX_KNEE_OPENING_DEG.to_radians() - closed) * i as f32 / 12.0;
                 let deficit = eval(angle, target);
                 if deficit < best {
                     best = deficit;
@@ -2306,6 +2308,23 @@ fn rising_tank_pushes_belly_clear_and_keeps_pelvis_on_seat() {
     };
     let mut a = Animator::new(skel.clone(), vec![Entity::PLACEHOLDER; 29], None);
     let mut root = Transform::IDENTITY;
+    // On a bike narrower than the hips the knees come in to it, and no nearer each other than that.
+    let narrow = BikeSurface::from_mesh(
+        &Mesh::from(Cuboid::new(1.8, 0.80, 0.10)),
+        Affine3A::from_translation(Vec3::Y * 0.40),
+    )
+    .expect("narrow surface");
+    let knees = |surface: Option<&BikeSurface>| {
+        let mut a = Animator::new(skel.clone(), vec![Entity::PLACEHOLDER; 29], None);
+        let mut root = Transform::IDENTITY;
+        let view = RiderView { facing: Quat::IDENTITY, scale: 1.0 };
+        assert!(pose_third_body(&mut a, &mut root, pose, None, None, view, surface).0);
+        [(22, -1.0), (26, 1.0)].map(|(i, side)| side * world_to_bike_m(pose, root.transform_point(point(&a, i))).z)
+    };
+    let (free, hugged) = (knees(None), knees(Some(&narrow)));
+    for (free, hugged) in free.into_iter().zip(hugged) {
+        assert!(hugged < free - 0.01 && hugged >= KNEE_HALF - 1e-3, "{free} {hugged}");
+    }
     let (ok, check) = pose_third_body(
         &mut a,
         &mut root,
