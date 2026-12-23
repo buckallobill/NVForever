@@ -136,6 +136,7 @@ pub mod query_job;
 pub mod swing_traps;
 pub mod flashlight;
 pub mod free_cam;
+pub mod camera_attach;
 pub mod script_camera;
 pub mod camera_path;
 pub mod photo_folder;

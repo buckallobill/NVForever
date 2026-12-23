@@ -109,6 +109,7 @@ use nvf_assets::material_anim::StoredLook;
 use nvf_assets::anim_play::Clip;
 use nvf_assets::model::ModelCtx;
 use nvf_assets::nif_material::NifMaterial;
+use nvf_play::camera_attach::{AttachedCamera, CameraAttachSet};
 use nvf_play::combat::WeaponAnim;
 use nvf_play::control::{BodyView, PlayerControl};
 use nvf_play::phys::PhysState;
@@ -1391,6 +1392,43 @@ fn follow_script_nodes(state: Res<PlayerBody>, parents: Query<&ChildOf>, mut tra
     }
 }
 
+/// The furthest an attached camera may be from the player's eye and still take the
+/// first-person arms with it, game units: a chase or fly-by view leaves them on the body.
+const ARMS_FOLLOW_REACH: f32 = 100.0;
+
+/// An attached camera is placed in `PostUpdate` (`nvf_play::camera_attach`), and the
+/// first-person arms were posed under the player's own: they go where this one went. Arms
+/// posed on a seat stay on it.
+fn carry_arms_with_camera(
+    state: Res<PlayerBody>,
+    attached: Option<Res<AttachedCamera>>,
+    player: Option<Res<Player>>,
+    cameras: Query<Entity, With<nvf_play::PlayerCamera>>,
+    mut transforms: Query<&mut Transform>,
+    // The arms as this left them, and the camera they stood under.
+    mut last: Local<Option<(Transform, bevy::math::Affine3A)>>,
+) {
+    let carried = (|| {
+        let shift = attached?.shift().filter(|_| !state.seat_arms)?;
+        let camera = transforms.get(cameras.single().ok()?).ok()?.compute_affine();
+        let eye = nvf_play::space::to_bevy(player.as_deref()?.eye());
+        if Vec3::from(camera.translation).distance(eye) > ARMS_FOLLOW_REACH {
+            return None;
+        }
+        let f = state.body.as_ref()?.first.as_ref()?;
+        let outer = f.lens.map_or(f.root, |[outer, _]| outer);
+        let mut arms = transforms.get_mut(outer).ok()?;
+        // Arms nothing posed again since (the game paused) stand under the camera of that frame.
+        let by = match *last {
+            Some((written, stood)) if written == *arms => camera * stood.inverse(),
+            _ => shift,
+        };
+        *arms = Transform::from_matrix(Mat4::from(by) * arms.to_matrix());
+        Some((*arms, camera))
+    })();
+    *last = carried;
+}
+
 /// An entity drawn for a part of the third-person body.
 struct Drawn {
     entity: Entity,
@@ -2150,6 +2188,9 @@ pub struct PlayerBody {
     ridden: Option<nvf_play::codemod_ride::RidePose>,
     /// The car pose the first-person arms were solved on this frame, at a code-mod car's wheel.
     car_arms: Option<nvf_play::codemod_ride::RidePose>,
+    /// The first-person arms are posed on the seat the player rides this frame, and stay on it
+    /// when an attached camera moves ([`carry_arms_with_camera`]).
+    seat_arms: bool,
     /// The rigs posed on a code-mod car's seat this frame, until the one to draw is chosen
     /// by the placed camera ([`ride::show_drawn_car_view`]).
     car_view: Option<CarView>,
@@ -2718,6 +2759,15 @@ impl Plugin for PlayerBodyPlugin {
                     .before(nvf_play::combat::CombatSteps)
                     .run_if(resource_exists::<WeaponAnim>)
                     .run_if(resource_exists::<Player>),
+            )
+            .add_systems(
+                PostUpdate,
+                carry_arms_with_camera
+                    .after(CameraAttachSet)
+                    .after(crate::nif_mirror::MirrorSystems)
+                    .before(follow_script_nodes)
+                    .before(ride::lock_rendered_seat)
+                    .before(bevy::transform::TransformSystems::Propagate),
             )
             .add_systems(PostUpdate, ride::lock_rendered_seat.after(crate::nif_mirror::MirrorSystems).after(follow_script_nodes).before(bevy::transform::TransformSystems::Propagate))
             .add_systems(PostUpdate, follow_script_nodes.after(crate::nif_mirror::MirrorSystems).before(bevy::transform::TransformSystems::Propagate))
@@ -5574,6 +5624,17 @@ fn apply_root_hide_mask(
     }
 }
 
+/// The heading and pitch a passenger's shot takes from the camera facing `ahead`. Only for a
+/// view its script turns: one that follows the player's own look already has the heading,
+/// and writing it back would stop the look.
+fn scripted_aim(layers: Option<&nvf_play::codemod_p2b::CameraLayerState>, ahead: Vec3) -> Option<(f32, f32)> {
+    if !layers.is_some_and(|c| c.aims_its_view()) {
+        return None;
+    }
+    let ahead = nvf_play::space::to_game(ahead);
+    Some((ahead[0].atan2(ahead[1]).rem_euclid(std::f32::consts::TAU), ahead[2].atan2(ahead[0].hypot(ahead[1]))))
+}
+
 /// Apply opt-in Code Mod camera-layer player visibility mask (`BodyVisibility`, A2 v0.3.1)
 /// right before `VisibilityPropagate`, auto-restoring the prior visibility when cleared.
 fn sync_codemod_body_visibility_mask(
@@ -5995,6 +6056,7 @@ fn drive_body(
     state.head_eye = None;
     state.ridden = None;
     state.car_arms = None;
+    state.seat_arms = false;
     state.car_view = None;
     state.carry_shot = false;
     // A layer eye must not pull the seated root back under the vanilla arms camera.
@@ -6037,16 +6099,11 @@ fn drive_body(
         Some((eye, ahead)) if ride::from_the_seat(eye, &[p.eye]) => (p, eye, Some(ahead)),
         _ => (p, p.eye, None),
     });
-    // Only a view that is aimed by its script: one that follows the player's own look
-    // already has the heading, and writing it back would stop the look.
-    let own_aim = cam_layers.as_deref().is_some_and(|c| {
-        let view = c.resolve_pose(0.0);
-        view.look_at.or(view.world_target).is_some()
-    });
-    if let Some((_, _, Some(ahead))) = passenger.filter(|_| own_aim && !vats_on) {
-        let ahead = nvf_play::space::to_game(ahead);
-        player.heading = ahead[0].atan2(ahead[1]).rem_euclid(std::f32::consts::TAU);
-        player.pitch = ahead[2].atan2(ahead[0].hypot(ahead[1]));
+    if let Some((_, _, Some(ahead))) = passenger.filter(|_| !vats_on) {
+        if let Some((heading, pitch)) = scripted_aim(cam_layers.as_deref(), ahead) {
+            player.heading = heading;
+            player.pitch = pitch;
+        }
     }
     let mut log_ride = |rig: Option<&Rig>, check: Option<ride::BodyCheck>| {
         if ride.is_none() || last_ride_log.is_some_and(|t| t.elapsed().as_secs() < 1) {
@@ -6259,6 +6316,7 @@ fn drive_body(
                 if let Some(f) = body.first.as_mut() {
                     (first, _) = ride::pose(f, p, clip, surface, scale, &mut ctx, &mut transforms);
                     state.car_arms = car_ride.filter(|_| first);
+                    state.seat_arms = first;
                     for part in &mut f.weapon_parts {
                         if let Ok(mut v) = visibility.get_mut(part.entity) {
                             *v = Visibility::Hidden;
@@ -7351,6 +7409,31 @@ mod tests {
     /// body (the old rule kept it to the body, so the pre-order Grenade Rifle's left arm
     /// held its type's default pose in first person); the default grip plays none, save
     /// the Land Mine type's `1lmhandgrip1.kf`.
+    #[test]
+    fn a_passengers_shot_goes_where_a_script_turned_camera_looks() {
+        use nvf_play::camera_attach::{Anchor, AttachSpec, Look, LookLimits};
+        use nvf_play::codemod_p2b::{CameraLayerSpec, CameraLayerState};
+        // Facing east and a little up, in the engine's space.
+        let ahead = nvf_play::space::to_bevy([1.0, 0.0, 0.2]).normalize();
+        let view = |look: Look, look_at: Option<[f32; 3]>| {
+            let mut layers = CameraLayerState::default();
+            let mut attach = AttachSpec::new(Anchor::Seated);
+            attach.look = look;
+            attach.look_at = look_at;
+            let spec = CameraLayerSpec { weight: 1.0, ..Default::default() };
+            assert!(layers.set_attached_layer("m", "view", spec, attach));
+            scripted_aim(Some(&layers), ahead)
+        };
+        for (look, look_at) in [(Look::Fixed, None), (Look::Fixed, Some([0.0, 100.0, 0.0])), (Look::Free(LookLimits { yaw: 1.0, up: 1.0, down: 1.0, recenter_after: 0.0, recenter_rate: 0.0 }), None)] {
+            let (heading, pitch) = view(look, look_at).expect("the script turns this view");
+            assert!((heading - std::f32::consts::FRAC_PI_2).abs() < 1e-4, "{heading}");
+            assert!((pitch - 0.2f32.atan()).abs() < 1e-4, "{pitch}");
+        }
+        assert_eq!(view(Look::Player, None), None, "the player's own look is kept");
+        assert_eq!(scripted_aim(Some(&CameraLayerState::default()), ahead), None);
+        assert_eq!(scripted_aim(None, ahead), None);
+    }
+
     #[test]
     fn the_weapons_hand_grip_is_played_in_both_rigs() {
         // A rig asks for the same grip whichever view it is: the choice takes no view.

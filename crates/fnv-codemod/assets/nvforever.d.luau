@@ -528,9 +528,34 @@ declare input: {
 --- hide-head shows the local third-person body and weapon without the head or separate arms rig. The layer supplies the eye.
 export type BodyVisibility = "inherit" | "hide-third-person" | "hide-all" | "hide-head"
 
+-- camera.set_attached_layer (api 0.3.1). Points are {x = right, y = forward, z = up} in the
+-- anchor's space, game units; angles are degrees, times seconds.
+-- `vehicle` is the mod's own, `part` one of its named parts. `seated` is whatever vehicle the
+-- local player sits in, whoever owns it.
+export type CameraAnchor = { rig: AnimIkOwnedHandle, bone: string? } | { vehicle: OwnedHandle, part: string? } | { ref: FormId } | { seated: boolean }
+export type CameraAttach = {
+    anchor: CameraAnchor,
+    offset: Vec3?,
+    yaw_deg: number?, pitch_deg: number?,
+    look_at: Vec3?,
+    look: ("fixed" | "free" | "player")?,
+    yaw_limit_deg: number?, pitch_up_deg: number?, pitch_down_deg: number?,
+    recenter_after: number?, recenter_rate: number?,
+    smoothing: number?, height_smoothing: number?, height_lag_max: number?,
+    tilt: number?,
+    collide: boolean?,
+    rests_under_pipboy: boolean?,
+    lock_player_movement: boolean?,
+}
+
 declare camera: {
     set_layer: (spec: LayerSpec, patch: CameraLayerPatch) -> (boolean?, HostError?),
     set_layer_with_body: (spec: LayerSpec, patch: CameraLayerPatch, visibility: BodyVisibility) -> (boolean?, HostError?),
+    -- The layer's weight only says whether it is on (above 0).
+    set_attached_layer: (spec: LayerSpec, attach: CameraAttach, visibility: BodyVisibility?) -> (boolean?, HostError?),
+    -- Free look's turn from the attachment's direction, degrees right and up; nil when no
+    -- camera is attached.
+    attached_look: () -> (number?, number?),
     clear_layer: (name: string) -> (boolean?, HostError?),
 }
 

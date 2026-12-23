@@ -271,6 +271,22 @@ and the [Render FX design](../design/code-mods-0.3.md) for the budgets and
 - With `input.bind`, `camera.set_layer_with_body` can hide the player body or both body and arms. With `events`, subscribe through `events_v031.subscribe_v031` and receive `on_event_v031(kind, data)`.
 - While the full Pip-Boy is up, from the start of the raise to the end of the lowering, camera pose and body-visibility layers rest if one of them says where the player's eye is (`override_pos` with `hide-head`, weight 0 is enough): they are kept, have no effect, and are back with the view, the Pip-Boy is viewed from that eye, movement locks stay, and `camera.get_pov` keeps answering the view the player had. Without such a layer nothing changes.
 
+### Attached camera (`api = "0.3.1"`, `input.bind`)
+
+[design] `camera.set_attached_layer(spec, attach, visibility?)` puts the camera on a vehicle, one of its parts, a skinned rig or its bone, an actor, or whatever the local player sits in (`anchor = { seated = true }`, which a co-op guest can use for a host's vehicle). The engine places it once per drawn frame from the pose the anchor is drawn with, so a script does not move it each tick and it cannot step against what it follows. The calls are part of the 0.3.1 `input-camera-ext` interface; there is no new WIT version.
+
+- `offset` and `look_at` are `{x = right, y = forward, z = up}` in the anchor's space, in game units; `yaw_deg` and `pitch_deg` turn the view from the anchor's forward.
+- `look = "fixed"` (default), `"free"` (the player looks around within `yaw_limit_deg`, `pitch_up_deg`, `pitch_down_deg`; `recenter_after` seconds without input swings back at `recenter_rate`), or `"player"` (the player's own aim, with its crosshair). `camera.attached_look()` returns free look's yaw and pitch.
+- `smoothing` and `height_smoothing` are seconds of trail, `height_lag_max` limits the height trail, `tilt` is how much of the anchor's pitch and roll the camera takes (`0..1`), `collide` pulls it in at walls (on by default).
+- It is one more camera layer: `priority` orders it against the others, a layer above it that sets `override_pos` takes the camera, `camera.clear_layer(spec.name)` removes it. `lock_player_movement` is set in the attach table.
+- The first-person arms move with it while it is within 100 units of the player's eye, unless they are posed on the seat the player rides. A view that should show no arms uses `hide-all`.
+- It rests during a conversation, while another camera (free, scripted, photo, kill cam) has the view, and, with `rests_under_pipboy = true` (off by default), while the full Pip-Boy is up. If the anchor is gone the player's own camera stands.
+- As with any camera layer, shots, picking and sound come from the player, not from the camera. With `look = "player"` the crosshair and shots follow the camera's line. With `"free"` the player's pitch reads 0, so a mounted gun that aims by the player's look wants `"player"`.
+
+The offset, `look_at` and the angles you write once a movement tick are drawn in between
+the ticks, so a camera you move by script moves evenly. A move of more than 40 units or
+20 degrees in one write is a cut.
+
 ### Audio Control, Live Acoustics & Raycast-Batch (`api = "0.3.1"`)
 
 - **Extended `audio-3d` (`audio-3d-ext`, `audio.play`):** `is-playing`, `stop-sound-fade` (`0..=5000 ms`), read-only `{ vfs-path }`, and optional `category` / `initial-decision` (`32` new sounds/mod/frame, `128` active cap).

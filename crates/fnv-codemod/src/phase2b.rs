@@ -628,6 +628,13 @@ pub enum Phase2bCommand {
         spec: LayerMeta,
         patch: Box<CameraLayerPatch>,
     },
+    SetAttachedCameraLayer {
+        owner: OwnerScope,
+        load_ordinal: u32,
+        spec: LayerMeta,
+        attach: Box<CameraAttach>,
+        visibility: BodyVisibility,
+    },
     ClearCameraLayer {
         owner: OwnerScope,
         name: LayerName,
@@ -734,6 +741,12 @@ pub trait Phase2bHost: Send + Sync {
     /// This frame's controller state for `pad-input` (API 0.3, #8003).
     fn pad_snapshot(&self) -> PadSnapshot {
         PadSnapshot::default()
+    }
+
+    /// The attached camera's free look, degrees right and up of the attachment's own
+    /// direction; `None` while no camera is attached.
+    fn attached_camera_look(&self) -> Option<[f32; 2]> {
+        None
     }
 
     fn actors_in_radius(
@@ -1263,6 +1276,80 @@ pub fn validate_control_name(name: &str) -> Result<(), String> {
     {
         return Err("control-name contains invalid characters".into());
     }
+    Ok(())
+}
+
+/// What an attached camera layer rides. Handle tokens were checked against the caller.
+#[derive(Clone, Debug, PartialEq)]
+pub enum CameraAnchor {
+    Rig(u64, Option<String>),
+    Vehicle(u64, Option<String>),
+    Reference(u32),
+    /// The vehicle the local player sits in.
+    Seated,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CameraLook {
+    #[default]
+    Fixed,
+    Free,
+    Player,
+}
+
+/// `set_attached_camera_layer`: offsets are right, forward and up in the anchor's space
+/// (game units), angles in degrees, times in seconds.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CameraAttach {
+    pub anchor: CameraAnchor,
+    pub offset: [f32; 3],
+    pub yaw_deg: f32,
+    pub pitch_deg: f32,
+    pub look_at: Option<[f32; 3]>,
+    pub look: CameraLook,
+    pub yaw_limit_deg: f32,
+    pub pitch_up_deg: f32,
+    pub pitch_down_deg: f32,
+    pub recenter_after: f32,
+    pub recenter_rate: f32,
+    pub smoothing: f32,
+    pub height_smoothing: Option<f32>,
+    pub height_lag_max: f32,
+    pub tilt: f32,
+    pub collide: bool,
+    pub rests_under_pipboy: bool,
+    pub lock_player_movement: bool,
+}
+
+/// The most an attached camera may trail its anchor, seconds.
+pub const MAX_CAMERA_SMOOTHING: f32 = 5.0;
+
+pub fn validate_camera_attach(attach: &CameraAttach) -> Result<(), String> {
+    if let CameraAnchor::Rig(_, Some(name)) | CameraAnchor::Vehicle(_, Some(name)) = &attach.anchor {
+        if name.is_empty() || name.len() > MAX_BONE_NAME_BYTES {
+            return Err("invalid bone or part name".into());
+        }
+    }
+    if attach.anchor == CameraAnchor::Reference(0) {
+        return Err("invalid anchor reference".into());
+    }
+    validate_vec3_max_mag(attach.offset, MAX_CAMERA_OFFSET_MAG, "offset")?;
+    if let Some(v) = attach.look_at {
+        validate_vec3_max_mag(v, MAX_CAMERA_OFFSET_MAG, "look-at")?;
+    }
+    validate_range(attach.yaw_deg, -360.0, 360.0, "yaw-deg")?;
+    validate_range(attach.pitch_deg, -90.0, 90.0, "pitch-deg")?;
+    validate_range(attach.yaw_limit_deg, 0.0, 180.0, "yaw-limit-deg")?;
+    validate_range(attach.pitch_up_deg, 0.0, 90.0, "pitch-up-deg")?;
+    validate_range(attach.pitch_down_deg, 0.0, 90.0, "pitch-down-deg")?;
+    validate_range(attach.recenter_after, 0.0, 60.0, "recenter-after")?;
+    validate_range(attach.recenter_rate, 0.0, 100.0, "recenter-rate")?;
+    validate_range(attach.smoothing, 0.0, MAX_CAMERA_SMOOTHING, "smoothing")?;
+    if let Some(v) = attach.height_smoothing {
+        validate_range(v, 0.0, MAX_CAMERA_SMOOTHING, "height-smoothing")?;
+    }
+    validate_range(attach.height_lag_max, 0.0, MAX_CAMERA_OFFSET_MAG, "height-lag-max")?;
+    validate_range(attach.tilt, 0.0, 1.0, "tilt")?;
     Ok(())
 }
 
