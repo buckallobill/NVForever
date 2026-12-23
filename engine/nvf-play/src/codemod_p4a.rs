@@ -33,7 +33,7 @@ use fnv_codemod::phase4a::{
 use fnv_codemod::{read_bounded_handle, ScopeEvent};
 use fnv_sim::FormId;
 use fnv_vfs::anchored::AnchoredDir;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::{Duration, Instant};
@@ -71,6 +71,8 @@ pub struct MovementClaimInfo {
 #[derive(Default)]
 struct Inner {
     pose: BTreeMap<(OwnerScope, HandleToken), (u32, ClaimSpec)>,
+    /// Pose claims drawn as written, not blended between movement steps.
+    as_written: BTreeSet<(OwnerScope, HandleToken)>,
     movement: BTreeMap<(OwnerScope, HandleToken), (u32, RootMotionMode)>,
     /// The player's walks (`walk-to`), by the movement claim each was asked under; at most one
     /// is walking.
@@ -287,6 +289,18 @@ impl Phase4aBridge {
             .collect()
     }
 
+    /// Pose claims whose poses are drawn as written (`draw-as-written`).
+    pub fn drawn_as_written(&self) -> BTreeSet<(OwnerScope, HandleToken)> {
+        let inner = self.lock();
+        inner.as_written.iter().filter(|c| inner.pose.contains_key(*c)).cloned().collect()
+    }
+
+    /// Whether a pose claim on `actor` is drawn as written.
+    pub fn actor_drawn_as_written(&self, actor: u32) -> bool {
+        let inner = self.lock();
+        inner.as_written.iter().any(|c| inner.pose.get(c).is_some_and(|&(a, _)| a == actor))
+    }
+
     /// Movement claims in (mod, generation, token) order.
     pub fn movement_claims(&self) -> Vec<MovementClaimInfo> {
         self.lock()
@@ -343,6 +357,14 @@ impl Phase4aHost for Phase4aBridge {
                     }
                     Phase4aCommand::ReleasePose { token } => {
                         inner.pose.remove(&(owner.clone(), *token));
+                        inner.as_written.remove(&(owner.clone(), *token));
+                    }
+                    Phase4aCommand::DrawAsWritten { token, on } => {
+                        if *on {
+                            inner.as_written.insert((owner.clone(), *token));
+                        } else {
+                            inner.as_written.remove(&(owner.clone(), *token));
+                        }
                     }
                     Phase4aCommand::ClaimMovement { token, actor, mode } => {
                         inner
@@ -395,6 +417,7 @@ impl Phase4aHost for Phase4aBridge {
                     }
                     ScopeEvent::OwnerRetired { owner, .. } => {
                         inner.pose.retain(|(o, _), _| o != owner);
+                        inner.as_written.retain(|(o, _)| o != owner);
                         inner.movement.retain(|(o, _), _| o != owner);
                         inner.walks.retain(|(o, _), _| o != owner);
                         inner.rigs.retain(|(o, _), _| o != owner);

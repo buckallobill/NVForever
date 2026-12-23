@@ -12,12 +12,14 @@
 //!
 //! `nvf_play::codemod_p4a` holds the claims and runs `on-motion-prepare`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::time::Instant;
 
 use bevy::prelude::*;
 use nvf_assets::actor::LiveSkeleton;
 use nvf_assets::bone_overrides::{BoneOverridePlugin, BoneOverrideSystems, BoneOverrides};
+use nvf_play::codemod_p4a::fnv_codemod::modifiers::OwnerScope;
+use nvf_play::codemod_p4a::fnv_codemod::owned_handles::HandleToken;
 use nvf_play::codemod_p4a::fnv_codemod::phase4a::{
     ActorPost, AnimEvent, BonePose, ClaimBones, GroundSample, RootTransform, SkeletonInfo,
 };
@@ -468,6 +470,9 @@ fn actor_state(actor: u32, player: &Player, phys: &PhysState, frame: &MotionFram
     }
 }
 
+/// Pose claims, by (mod, token).
+type ClaimSet = BTreeSet<(OwnerScope, HandleToken)>;
+
 /// Finalize runs per draw, while the mod's seat and stride inputs answer movement
 /// ticks. Replacing a sample at the same stamp preserves the previous endpoint.
 #[derive(Default)]
@@ -477,23 +482,34 @@ struct PlayerTracks {
 }
 
 impl PlayerTracks {
-    fn draw(&mut self, clock: TickClock, stamp: u64, writes: &[Write], overrides: &mut BoneOverrides) {
-        self.bones.retain(|bone, _| writes.iter().any(|w| w.bone == *bone));
+    fn draw(&mut self, clock: TickClock, stamp: u64, writes: &[Write], as_written: &ClaimSet, overrides: &mut BoneOverrides) {
+        let as_written = |w: &Write| as_written.contains(&(w.claim.owner.clone(), w.claim.token));
+        self.bones.retain(|bone, _| writes.iter().any(|w| w.bone == *bone && !as_written(w)));
         for w in writes {
-            let (root, claim, track) = self.bones.entry(w.bone)
-                .or_insert_with(|| (w.root, w.claim.clone(), TickTrack::default()));
-            if *root != w.root || *claim != w.claim {
-                *root = w.root;
-                *claim = w.claim.clone();
-                track.reset();
-            }
-            track.write(PoseSample(w.local));
-            // One finalize result may span multiple movement steps.
-            track.commit(stamp);
-            let local = track.sample(clock.render_time(), MAX_EXTRAPOLATE_TICKS)
-                .map_or(w.local, |p| p.0);
+            let local = self.local(clock, stamp, w, as_written(w));
             overrides.set_local_override(&w.key, w.load_order, w.root, w.bone, local);
         }
+    }
+
+    /// The local to draw `w`'s bone with this frame.
+    fn local(&mut self, clock: TickClock, stamp: u64, w: &Write, as_written: bool) -> Transform {
+        // Made for this frame already: blending it between steps again would move it
+        // off the frame's own place whenever the frame held other than one step.
+        if as_written {
+            self.bones.remove(&w.bone);
+            return w.local;
+        }
+        let (root, claim, track) = self.bones.entry(w.bone)
+            .or_insert_with(|| (w.root, w.claim.clone(), TickTrack::default()));
+        if *root != w.root || *claim != w.claim {
+            *root = w.root;
+            *claim = w.claim.clone();
+            track.reset();
+        }
+        track.write(PoseSample(w.local));
+        // One finalize result may span multiple movement steps.
+        track.commit(stamp);
+        track.sample(clock.render_time(), MAX_EXTRAPOLATE_TICKS).map_or(w.local, |p| p.0)
     }
 }
 
@@ -752,7 +768,7 @@ fn pose_finalize(
                 if tracks.feet.replace(feet).is_some_and(|old| old.distance(feet) > nvf_play::tick_interp::TELEPORT_UNITS) {
                     tracks.bones.clear();
                 }
-                tracks.draw(clock, stamp, &writes, &mut overrides);
+                tracks.draw(clock, stamp, &writes, &bridge.drawn_as_written(), &mut overrides);
             }
             publish_player_pose(outgoing.as_deref_mut(), &writes, skeletons.get(p.root).ok());
         }
@@ -819,6 +835,65 @@ mod tests {
                 ..Default::default()
             },
         }
+    }
+
+    #[test]
+    fn a_claim_drawn_as_written_is_not_blended_between_steps() {
+        let writer = claim(ClaimBones::All, &[]);
+        let write = Write {
+            key: "m".into(),
+            load_order: 0,
+            root: Entity::PLACEHOLDER,
+            bone: 0,
+            bone_name: "Bip01".into(),
+            claim: writer.clone(),
+            higher_covering: Vec::new(),
+            local: Transform::from_xyz(1.0, 0.0, 0.0),
+        };
+        let clock = TickClock { tick: 3, alpha: 0.5 };
+        let (mut tracks, mut overrides) = (PlayerTracks::default(), BoneOverrides::default());
+        tracks.draw(clock, 3, std::slice::from_ref(&write), &ClaimSet::new(), &mut overrides);
+        assert_eq!(tracks.bones.len(), 1, "blended claims keep their last writes");
+        let as_written = ClaimSet::from([(writer.owner.clone(), writer.token)]);
+        tracks.draw(clock, 3, std::slice::from_ref(&write), &as_written, &mut overrides);
+        assert!(tracks.bones.is_empty(), "an as-written claim keeps none and starts over after");
+    }
+
+    #[test]
+    fn pressing_get_off_between_steps_does_not_move_the_drawn_body() {
+        use crate::codemod_anim_ik::SeatTrack;
+        let writer = claim(ClaimBones::All, &[]);
+        let token = writer.token;
+        let write = |x: f32| Write {
+            key: "m".into(),
+            load_order: 0,
+            root: Entity::PLACEHOLDER,
+            bone: 0,
+            bone_name: "Bip01".into(),
+            claim: writer.clone(),
+            higher_covering: Vec::new(),
+            local: Transform::from_xyz(x, 0.0, 0.0),
+        };
+        let at = |x: f32| Vec3::new(x, 0.0, 0.0);
+        let clock = |tick, alpha| TickClock { tick, alpha };
+        let (mut tracks, mut seat) = (PlayerTracks::default(), SeatTrack::default());
+        // Along x the body is drawn at the saddle offset plus the bone under it; the target stays at 10.
+        for step in 1..4 {
+            let bone = tracks.local(clock(step, 0.3), step, &write(4.0), false);
+            let root = seat.draw(token, [0.0; 3], at(6.0), Some((clock(step, 0.3), step)));
+            assert!((root.x + bone.translation.x - 10.0).abs() < 1e-4, "seated, both blended");
+        }
+        // Get off, on a frame between two steps: the pose is laid from another point, so both halves change
+        // at once. Blending only one of them would draw the body somewhere else for this frame.
+        let bone = tracks.local(clock(4, 0.6), 4, &write(12.0), true);
+        let root = seat.draw(token, [0.0; 3], at(-2.0), None);
+        assert!((root.x + bone.translation.x - 10.0).abs() < 1e-4, "the switch");
+        // Back in the saddle, neither blends with anything from before.
+        let bone = tracks.local(clock(9, 0.5), 9, &write(4.0), false);
+        let root = seat.draw(token, [0.0; 3], at(6.0), Some((clock(9, 0.5), 9)));
+        assert!((root.x + bone.translation.x - 10.0).abs() < 1e-4, "seated again");
+        // Getting on: the offset starts while the pose is already drawn as written.
+        assert_eq!(SeatTrack::default().draw(token, [0.0; 3], at(3.0), None), at(3.0));
     }
 
     #[test]

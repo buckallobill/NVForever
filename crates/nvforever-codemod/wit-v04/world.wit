@@ -202,6 +202,10 @@ interface pose-control {
 
     claim-pose: func(actor: u32, spec: claim-spec) -> result<pose-claim, error>;
     release-pose: func(claim: pose-claim) -> result<_, error>;
+    // `on`: this claim's poses are already made for the frame being drawn, so
+    // draw them as written instead of blending them between movement steps.
+    // Off by default. Only the player's pose is blended.
+    draw-as-written: func(claim: pose-claim, on: bool) -> result<_, error>;
     // Actors this mod holds a pose claim on.
     claimed-actors: func() -> list<u32>;
 }

@@ -312,10 +312,14 @@ impl Phase2dState {
 }
 
 impl Phase2dBridge {
-    /// Visual seat in game space. Physics and replication retain the authoritative sample.
+    /// Visual seat in game space. `offset` gets the socket-space offset the player's `feet`
+    /// stand at, not the one set last: a mod that moves its offset this frame has not moved
+    /// the feet yet, and its pose is laid from them. It returns the offset to draw. Physics
+    /// and replication retain the authoritative sample.
     pub fn drawn_player_seat(
-        &self, owner: &OwnerScope, token: HandleToken,
+        &self, owner: &OwnerScope, token: HandleToken, feet: [f32; 3],
         sample: impl FnOnce(Option<&str>) -> Option<([f32; 3], [f32; 4])>,
+        offset: impl FnOnce(Vec3) -> Vec3,
     ) -> Option<[f32; 3]> {
         let st = self.lock();
         let a = st.attachments.live.values().find(|a| {
@@ -324,7 +328,9 @@ impl Phase2dBridge {
         })?;
         let ActorAnchor::Rig(_, bone) = &a.spec.anchor else { return None };
         let (pos, rot) = sample(bone.as_deref())?;
-        Some(Frame { pos, rot }.apply(a.spec.options).pos)
+        let last = a.last?;
+        let stood = Quat::from_array(last.rot).inverse() * (Vec3::from_array(feet) - Vec3::from_array(last.pos));
+        Some(transform_point(pos, rot, offset(stood).to_array()))
     }
 
     /// Sample only requested joints, after the same IK pass that drives the mesh.
