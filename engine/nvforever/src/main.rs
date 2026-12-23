@@ -4051,6 +4051,7 @@ fn install_code_mods(
             .cloned()
             .unwrap_or_default();
         launch.set_phase2d_bridge(bridge2d.clone());
+        app.insert_resource(nvf_play::surface::SurfaceBridge::from(bridge2d.clone()));
         app.insert_resource(bridge2d);
         // Only mod vehicles need to capture a switch change on the save frame.
         app.configure_sets(Update, VehicleLightSyncSet

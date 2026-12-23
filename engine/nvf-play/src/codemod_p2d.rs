@@ -19,6 +19,8 @@ mod attachments;
 pub mod rig_box;
 mod rig_collision;
 mod part_draw;
+mod surfaces;
+pub use surfaces::SurfaceBridge;
 pub(crate) use attachments::dry_spot;
 pub use attachments::{AttachmentFrame, AttachmentPose};
 use fnv_codemod::phase2d::{AttachmentEvent, AttachmentExit};
@@ -541,6 +543,7 @@ struct Phase2dState {
     /// Mods' own ways onto and off their ride meshes.
     ride_motions: BTreeMap<HandleToken, (OwnerScope, SeatMotions)>,
     seat_player: Option<(HandleToken, Option<u8>)>,
+    surfaces: fnv_codemod::surface::store::SurfaceStore,
     ride_power: BTreeMap<String, f32>,
     remote_ride_power: BTreeMap<String, f32>,
     ride: Option<fnv_codemod::phase2d::RideStateSnapshot>,
@@ -824,6 +827,7 @@ impl Phase2dState {
             Phase2dCommand::RigColliders { token, spec } => {
                 if !self.coop_guest_mode { self.rig_collision.edit(owner, token, spec); }
             }
+            Phase2dCommand::Surface { target, op } => self.apply_surface(&owner, &target, op),
             Phase2dCommand::AttachActor { token, spec } => self.attach(owner, token, spec),
             Phase2dCommand::UpdateAttachment { token, patch } => self.attachments.update(&owner, token, patch),
             Phase2dCommand::DetachActor { token, exit } => self.attachments.detach(&owner, token, exit),
@@ -1163,6 +1167,7 @@ impl Phase2dState {
                     self.doors.remove(tok);
                     if self.attachments.active() { self.attachments.release(tok); }
                     if self.rig_collision.active() { self.rig_collision.release(tok); }
+                    if self.surfaces.active() { self.surfaces.release(tok); }
                     self.mesh.release(tok);
                     if self.bindings.remove(&tok).is_some() {
                         self.object_events.retain(|(_, event)| event.token != tok);
@@ -1190,6 +1195,7 @@ impl Phase2dState {
                 self.ride_motions.retain(|_, (scope, _)| scope != &owner);
                 self.attachments.retire(&owner);
                 self.rig_collision.retire(&owner);
+                self.surfaces.retire(&owner);
                 self.mesh.retire(&owner);
                 Arc::make_mut(&mut self.body_props).retain(|_, body| body.owner != owner);
                 self.transient_owners.retain(|_, (scope, _)| scope != &owner);
@@ -1258,7 +1264,8 @@ impl Phase2dBridge {
     fn publish_activity(&self, st: &Phase2dState) {
         let flags = u8::from(st.attachments.active())
             | (u8::from(!st.coop_guest_mode && st.rig_collision.active()) << 1)
-            | (u8::from(st.attachments.smoothing()) << 2);
+            | (u8::from(st.attachments.smoothing()) << 2)
+            | (u8::from(st.surfaces.active()) << 3);
         if self.inner.active.load(std::sync::atomic::Ordering::Relaxed) != flags {
             self.inner.active.store(flags, std::sync::atomic::Ordering::Release);
         }
@@ -1581,6 +1588,7 @@ impl Phase2dBridge {
         let mut st = self.lock();
         if st.coop_guest_mode != guest {
             st.coop_guest_mode = guest;
+            st.surfaces.set_guest(guest);
             self.publish_activity(&st);
             st.mesh = default();
             st.doors.worlds.clear();
@@ -2360,6 +2368,18 @@ impl Phase2dHost for Phase2dBridge {
 
     fn is_guest(&self) -> bool { self.lock().coop_guest_mode }
 
+    fn check_surface(
+        &self, owner: &OwnerScope, target: &fnv_codemod::surface::SurfaceTarget, spawning: bool,
+        staged: &[fnv_codemod::surface::SurfaceOp], op: &fnv_codemod::surface::SurfaceOp,
+    ) -> Result<Option<u32>, fnv_codemod::surface::SurfaceError> {
+        self.check_surface_op(owner, target, spawning, staged, op)
+    }
+
+    fn surface_state(&self, owner: &OwnerScope, target: &fnv_codemod::surface::SurfaceTarget)
+        -> Result<Option<Arc<fnv_codemod::surface::SurfaceState>>, fnv_codemod::surface::SurfaceError> {
+        self.read_surface(owner, target)
+    }
+
     fn power_limit(&self, owner: &OwnerScope, token: HandleToken) -> Result<f32, String> {
         self.lock().vehicles.get(&token).filter(|v| &v.owner == owner)
             .map(|v| v.power_limit).ok_or_else(|| "unknown vehicle".into())
@@ -2561,14 +2581,14 @@ impl Phase2dHost for Phase2dBridge {
                 Phase2dAction::Command { owner, command } => {
                     st.apply_command(owner.clone(), command.clone());
                     if matches!(command, Phase2dCommand::AttachActor { .. }
-                        | Phase2dCommand::RigColliders { .. })
+                        | Phase2dCommand::RigColliders { .. } | Phase2dCommand::Surface { .. })
                     {
                         self.publish_activity(&st);
                     }
                 }
                 Phase2dAction::Scope(ev) => {
                     st.apply_scope(ev.clone());
-                    if self.colliders_active() { self.publish_activity(&st); }
+                    if self.colliders_active() || self.surfaces_active() { self.publish_activity(&st); }
                 }
             }
         }
@@ -3784,6 +3804,10 @@ impl Plugin for CodemodPhase2dPlugin {
                     .after(crate::PlaySet::Physics),
                 // The host's vehicles and trunks shared in co-op (after this frame's trunk opens).
                 crate::coop_vehicles::sync
+                    .in_set(crate::ScriptStep::CodeModVehicles)
+                    .after(post_physics_vehicles),
+                (surfaces::link, crate::coop_surfaces::sync)
+                    .chain()
                     .in_set(crate::ScriptStep::CodeModVehicles)
                     .after(post_physics_vehicles),
             )

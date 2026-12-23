@@ -17,6 +17,8 @@ use crate::owned_handles::HandleToken;
 use crate::phase2a::validate_asset_path;
 
 mod grid;
+pub mod share;
+pub mod store;
 pub use grid::{Bounds, CellBox, LocalWipe, WipeGrid, GRID, GROUPS};
 
 pub const MAX_MATERIALS: usize = 8;
