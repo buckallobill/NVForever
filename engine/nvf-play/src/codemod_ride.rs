@@ -1342,6 +1342,11 @@ impl RideToggle {
         self.chassis.get(&root).copied()
     }
 
+    /// Whether a bike carries the local player: driving it or behind, as host or guest.
+    pub fn carries_player(&self) -> bool {
+        self.mounted.is_some() || self.local_pillion.is_some()
+    }
+
     /// Whether the local player is actively riding a motorcycle.
     pub fn is_mounted(&self) -> bool {
         self.enabled && self.mounted.is_some()
