@@ -2890,6 +2890,28 @@ const SUSPENSION_DAMPING: f32 = 2.2;
 // [owner-feel] Smooth road grade while one wheel is airborne to damp terrain jitter.
 const GRADE_SMOOTH_TAU: f32 = 0.10;
 type Road = [Option<f32>; 2];
+// [design] A nose (or tail) still up after a landing falls this fast, radians a second squared.
+const NOSE_FALL_ACCEL: f32 = 25.0;
+// [design] One further off level than this after a landing falls; a level landing only dips.
+const NOSE_FALL_FROM: f32 = 0.09;
+// [design] Past level the forks give, quickly in and slowly out again: [frequency, damping ratio].
+const NOSE_GIVE_IN: [f32; 2] = [45.0, 0.45];
+const NOSE_GIVE_OUT: [f32; 2] = [14.0, 0.8];
+// [design] The furthest past level, radians: about the fork's travel.
+const NOSE_GIVE_MOST: f32 = 0.08;
+// [design] How fast a level landing at full weight dips the nose, radians a second.
+const NOSE_LANDING_KICK: f32 = 4.0;
+
+/// The nose after a landing.
+#[derive(Clone, Copy, Debug)]
+struct Nod {
+    /// Which end was up: 1 the nose, -1 the tail. The other is the pivot.
+    side: f32,
+    /// How fast that end rises from the road, radians a second.
+    rate: f32,
+    /// It has reached the road, and the forks have it.
+    landed: bool,
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum PitchMode {
@@ -2935,6 +2957,7 @@ struct Suspension {
     comp: [f32; 2],
     pitch_mode: PitchMode,
     peak_rel_pitch: f32,
+    nod: Option<Nod>,
     /// Parked only: the lean the side stand has eased the bike to (radians).
     stand_lean: f32,
 }
@@ -2951,6 +2974,7 @@ impl Default for Suspension {
             comp: [0.0; 2],
             pitch_mode: PitchMode::Grounded,
             peak_rel_pitch: 0.0,
+            nod: None,
             stand_lean: 0.0,
         }
     }
@@ -3027,6 +3051,57 @@ impl Suspension {
             let axle = z + if i == 0 { rise } else { -rise };
             road[i].map_or(0.0, |h| (self.sag(i) + (h - axle) / up).clamp(0.0, self.travel(i)))
         })
+    }
+
+    /// The wheels and springs as the bike now sits, for a pitch changed outside a step: else one
+    /// picture draws a wheel where the other pitch had it.
+    fn settle(&mut self, z: &mut f32, road: Road, lean: f32) {
+        let up = (self.pitch.cos() * lean.cos()).max(0.25);
+        let rise = self.half_wheelbase_u() * self.pitch.sin();
+        for (i, road) in road.into_iter().enumerate() {
+            if let Some(road) = road {
+                let offset = if i == 0 { rise } else { -rise };
+                *z = z.max(road - offset - up * (self.travel(i) - self.sag(i)));
+            }
+        }
+        self.comp = self.compression(road, *z, up);
+    }
+
+    /// Takes up a clean landing: an end still up falls, and a level landing dips with its weight.
+    fn land_nose(&mut self, fall_speed: f32) {
+        let off = self.pitch - self.grade;
+        self.nod = if off.abs() > NOSE_FALL_FROM {
+            Some(Nod { side: off.signum(), rate: 0.0, landed: false })
+        } else {
+            let kick = NOSE_LANDING_KICK * ((fall_speed - 300.0) / 700.0).clamp(0.0, 1.0);
+            (kick > 0.0).then_some(Nod { side: 1.0, rate: -kick, landed: true })
+        };
+    }
+
+    /// One substep of a landing's nod, turning about the wheel already on the road.
+    fn nod_step(&mut self, mut nod: Nod, z: &mut f32, h: f32) {
+        let off = (self.pitch - self.grade) * nod.side;
+        nod.rate += if nod.landed {
+            let [w, damping] = if nod.rate < 0.0 { NOSE_GIVE_IN } else { NOSE_GIVE_OUT };
+            (-w * w * off - 2.0 * damping * w * nod.rate) * h
+        } else {
+            -NOSE_FALL_ACCEL * h
+        };
+        let mut next = off + nod.rate * h;
+        nod.landed |= next <= 0.0;
+        if next < -NOSE_GIVE_MOST {
+            next = -NOSE_GIVE_MOST;
+            nod.rate = 0.0;
+        }
+        let done = nod.landed && next.abs() < 0.003 && nod.rate.abs() < 0.05;
+        if done {
+            (next, nod.rate) = (0.0, 0.0);
+        }
+        let old = self.pitch;
+        self.pitch = self.grade + next * nod.side;
+        self.pitch_rate = nod.rate * nod.side;
+        *z += nod.side * self.half_wheelbase_u() * (self.pitch.sin() - old.sin());
+        self.nod = (!done).then_some(nod);
     }
 
     fn step(&mut self, z: &mut f32, road: Road, lean: f32, gravity: f32, dt: f32) {
@@ -3162,6 +3237,7 @@ impl Suspension {
         if self.airborne() {
             self.pitch_mode = PitchMode::Grounded;
             self.peak_rel_pitch = 0.0;
+            self.nod = None;
             let pitch_accel = -shift * AIR_PITCH_ACCEL * self.feel.air_pitch
                 + gas * AIR_GYRO_GAS_ACCEL
                 - brake * AIR_GYRO_BRAKE_ACCEL;
@@ -3197,6 +3273,7 @@ impl Suspension {
                             ON.call_once(|| info!("mod ride: wheelie dynamics on"));
                             self.pitch_mode = PitchMode::Wheelie;
                             self.peak_rel_pitch = 0.0;
+                            self.nod = None;
                             let alpha = (tw / i_rear) - PITCH_DAMPING * self.pitch_rate;
                             self.pitch_rate += alpha * h;
                             self.pitch += self.pitch_rate * h;
@@ -3207,11 +3284,14 @@ impl Suspension {
                             ON.call_once(|| info!("mod ride: wheelie dynamics on"));
                             self.pitch_mode = PitchMode::Stoppie;
                             self.peak_rel_pitch = 0.0;
+                            self.nod = None;
                             let alpha = -(ts / i_front) - PITCH_DAMPING * self.pitch_rate;
                             self.pitch_rate += alpha * h;
                             self.pitch += self.pitch_rate * h;
                             self.peak_rel_pitch = self.peak_rel_pitch.max(self.rel_pitch().abs());
                             *z -= half_wb_u * (self.pitch.sin() - old_pitch.sin());
+                        } else if let Some(nod) = self.nod {
+                            self.nod_step(nod, z, h);
                         } else {
                             // [owner-feel] Gas without a launch input only squats the rear.
                             let squat = if drive_force > 0.0 && road[1].is_some() {
@@ -5487,6 +5567,8 @@ fn drive(
                     m.bank.angle = wrap_angle(m.bank.angle);
                     m.bank.velocity *= 0.25 * retained;
                     m.pose.lean = m.bank.angle;
+                    m.suspension.settle(&mut m.pos.z, road, m.pose.lean);
+                    m.suspension.land_nose(fall_speed);
                     if let Some(fy) = landing_flight {
                         m.slip = wrap_angle(fy - m.yaw);
                     }
@@ -11340,6 +11422,31 @@ mod tests {
             bank.steer_with_limit(-100.0, 1000.0, 686.0, BANK_LIMIT, dt * 1.5, dt);
             assert!(bank.angle > 0.0 && bank.angle <= 0.1, "{dt}: {}", bank.angle);
         }
+    }
+
+    #[test]
+    fn a_nose_still_up_falls_on_the_rear_wheel_and_the_forks_give() {
+        let h = 1.0 / 240.0;
+        let mut s = Suspension { pitch: 0.8, ..default() };
+        let half = s.half_wheelbase_u();
+        let mut z = 100.0;
+        let rear = z - half * s.pitch.sin();
+        s.land_nose(1000.0);
+        let (mut lowest, mut ticks) = (0.0_f32, 0);
+        while let Some(nod) = s.nod {
+            s.nod_step(nod, &mut z, h);
+            assert!((z - half * s.pitch.sin() - rear).abs() < 0.01, "the rear wheel stays put");
+            lowest = lowest.min(s.pitch);
+            ticks += 1;
+            assert!(ticks < 480, "never settled: {}", s.pitch);
+        }
+        assert!(lowest < -0.04 && lowest >= -NOSE_GIVE_MOST - 1e-4, "{lowest}");
+        assert_eq!(s.pitch, 0.0);
+        // A level landing dips with its weight; a small hop does not.
+        s.land_nose(1000.0);
+        assert!(s.nod.is_some_and(|n| n.landed && n.rate < 0.0));
+        s.land_nose(200.0);
+        assert!(s.nod.is_none());
     }
 
     #[test]
