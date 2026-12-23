@@ -97,7 +97,11 @@ pub struct VehicleSeatSnapshot {
     pub has_trunk: bool,
     /// What the `[E]` prompt offers on it (`vehicles.set-use-prompt`).
     pub use_prompt: VehicleUsePrompt,
+    pub seat_motions: SeatMotions,
 }
+
+/// How a mod has bodies get into (`true`) and out of each seat (`vehicles.set-seat-motion`).
+pub type SeatMotions = Arc<BTreeMap<(u8, bool), Arc<fnv_codemod::phase2d::SeatMotion>>>;
 
 #[derive(Clone, Debug)]
 pub struct VehicleRenderItem {
@@ -203,6 +207,7 @@ struct LiveVehicle {
     pending_forces: Vec<([f32; 3], [f32; 3])>,
     pending_torques: Vec<[f32; 3]>,
     seats: Vec<Option<u32>>,
+    seat_motions: SeatMotions,
     part_transforms: BTreeMap<String, PartTransform>,
     /// The last writes of the parts a mod writes, for drawing them between movement ticks.
     part_tracks: BTreeMap<String, crate::tick_interp::TickTrack<PartTransform>>,
@@ -405,6 +410,7 @@ impl LiveVehicle {
             power_limit: 1.0,
             pending_torques: Vec::new(),
             seats: vec![None; seat_count],
+            seat_motions: SeatMotions::default(),
             remote_riders: BTreeMap::new(),
             pivots: None,
             part_transforms: BTreeMap::new(),
@@ -889,6 +895,18 @@ impl Phase2dState {
                     let prop = &mut body.prop;
                     prop.local = local;
                     prop.visible = visible;
+                }
+            }
+            Phase2dCommand::SetSeatMotion { token, seat, entering, motion } => {
+                // Drawing only, so each side keeps its own.
+                if let Some(v) = self.vehicles.get_mut(&token)
+                    .filter(|v| v.owner == owner && usize::from(seat) < v.spec.seats.len())
+                {
+                    let motions = Arc::make_mut(&mut v.seat_motions);
+                    match motion {
+                        Some(m) => { motions.insert((seat, entering), Arc::new(m)); }
+                        None => { motions.remove(&(seat, entering)); }
+                    }
                 }
             }
             Phase2dCommand::SetPassengerPose { token, seat, local_pos } => {
@@ -1593,6 +1611,7 @@ impl Phase2dBridge {
                 half_extents: v.spec.half_extents,
                 has_trunk: v.spec.trunk_capacity.is_some(),
                 use_prompt: v.use_prompt.clone(),
+                seat_motions: v.seat_motions.clone(),
                 seats: v
                     .spec
                     .seats

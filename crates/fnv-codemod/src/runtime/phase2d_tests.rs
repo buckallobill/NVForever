@@ -191,6 +191,9 @@ fn normalize_commands(actions: &[Phase2dAction]) -> Vec<String> {
                 Phase2dCommand::SetOwner { kind, id, .. } => format!("owner:{kind}:{id}"),
                 Phase2dCommand::ForceMeshExit { actor, generation, .. } => format!("mesh-exit:{actor}:{generation}"),
                 Phase2dCommand::SetPassengerPose { seat, .. } => format!("passenger:{seat}"),
+                Phase2dCommand::SetSeatMotion { seat, entering, motion, .. } => {
+                    format!("seat-motion:{seat}:{entering}:{:?}", motion.as_ref().map(|m| m.keys.len()))
+                }
                 Phase2dCommand::SetPivot { node, .. } => format!("pivot:{node}"),
                 Phase2dCommand::SetPose { pos, .. } => format!("pose:{:.0},{:.0},{:.0}", pos[0], pos[1], pos[2]),
                 Phase2dCommand::AddRideView(_) => "ride-view".into(),
@@ -436,6 +439,20 @@ function on_init()
     assert(vehicles.set_passenger_pose(h,2,roof,"mount").z==150)
     assert(vehicles.set_passenger_pose(h,0,roof,"mount")==nil)
     assert(vehicles.set_passenger_pose(h,2,{x=0,y=0,z=5000},"")==nil)
+    local m={duration=1.2, keys={
+        {part="turn", time=0.6, x=0.5},
+        {part="left-foot", time=0.2, anchor="standing"},
+        {part="left-foot", time=0.5, x=-20, y=60, z=20, lift=8},
+        {part="right-hand", time=0.3, anchor="door", x=-60, y=20, z=70},
+    }}
+    assert(vehicles.set_seat_motion(h,0,true,m))
+    assert(vehicles.set_seat_motion(h,0,true))
+    m.keys[3].time=0.1
+    assert(vehicles.set_seat_motion(h,0,true,m)==nil)
+    m.keys={{part="turn", time=0.5, x=2}}
+    assert(vehicles.set_seat_motion(h,0,true,m)==nil)
+    m.keys={{part="tail", time=0.5}}
+    assert(not pcall(vehicles.set_seat_motion,h,0,true,m))
     local p={pitch=false, lower=-1, upper=1, target=4, rate=1}
     assert(vehicles.set_pivot_target(h,"mount",p)==0.25)
     p.rate=0

@@ -3698,6 +3698,47 @@ fn install_vehicles(lua: &Lua) -> Result<()> {
                 Err(e) => multi_err(lua, e),
             }
         })?)?;
+        lib.set("set_seat_motion", lua.create_function(|lua, (v, seat, entering, m): (Value, u8, bool, Option<Table>)| {
+            use vehicle_motion::{SeatAnchor, SeatKey, SeatMotion, SeatPart};
+            let motion = match m {
+                None => None,
+                Some(m) => {
+                    let mut keys = Vec::new();
+                    for k in m.get::<Table>("keys")?.sequence_values::<Table>() {
+                        let k = k?;
+                        let part = match k.get::<String>("part")?.as_str() {
+                            "hips" => SeatPart::Hips,
+                            "head" => SeatPart::Head,
+                            "left-hand" => SeatPart::LeftHand,
+                            "right-hand" => SeatPart::RightHand,
+                            "left-foot" => SeatPart::LeftFoot,
+                            "right-foot" => SeatPart::RightFoot,
+                            "turn" => SeatPart::Turn,
+                            "door" => SeatPart::Door,
+                            other => return Err(mlua::Error::RuntimeError(format!("unknown seat part '{other}'"))),
+                        };
+                        let anchor = match k.get::<Option<String>>("anchor")?.as_deref() {
+                            None | Some("vehicle") => SeatAnchor::Vehicle,
+                            Some("standing") => SeatAnchor::Standing,
+                            Some("seated") => SeatAnchor::Seated,
+                            Some("door") => SeatAnchor::Door,
+                            Some("body") => SeatAnchor::Body,
+                            Some(other) => return Err(mlua::Error::RuntimeError(format!("unknown seat anchor '{other}'"))),
+                        };
+                        let zero = |x: Option<f32>| x.unwrap_or(0.0);
+                        keys.push(SeatKey {
+                            part, anchor, time: k.get("time")?, lift: zero(k.get("lift")?),
+                            pos: Vec3 { x: zero(k.get("x")?), y: zero(k.get("y")?), z: zero(k.get("z")?) },
+                        });
+                    }
+                    Some(SeatMotion { duration: m.get("duration")?, keys })
+                }
+            };
+            match vehicle_motion::set_seat_motion(handle(&v)?, seat, entering, motion.as_ref()) {
+                Ok(()) => Ok(MultiValue::from_iter([Value::Boolean(true)])),
+                Err(e) => multi_err(lua, e),
+            }
+        })?)?;
         lib.set("hold_use", lua.create_function(|lua, (v, hold): (Value, bool)| {
             match vehicle_motion::hold_use(handle(&v)?, hold) {
                 Ok(()) => Ok(MultiValue::from_iter([Value::Boolean(true)])),

@@ -12,6 +12,12 @@ pub(crate) fn third_skeleton(body: &PlayerBody) -> Option<ThirdSkeleton<'_>> {
     Some((rig.root, &a.nodes, bone("Bip01 Pelvis")?, [bone("Bip01 L Thigh"), bone("Bip01 R Thigh")]))
 }
 
+/// The node of a bone of the body drawn in third person.
+pub(crate) fn third_bone(body: &PlayerBody, name: &str) -> Option<Entity> {
+    let a = &body.body.as_ref()?.third.animator;
+    a.nodes.get(*a.skel.by_name.get(name)?).copied()
+}
+
 /// Per-frame clearance readout (metres) of the posed rider against the bike mesh.
 /// Negative values indicate the skinned body is inside the bike.
 #[derive(Clone, Copy, Debug)]
