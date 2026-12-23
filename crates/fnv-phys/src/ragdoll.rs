@@ -237,7 +237,7 @@ pub(crate) struct RagdollBodies {
 
 /// A thrown rider's muscles while in the air [design]: how long since the throw, how long nothing has touched them,
 /// whether they got clear, and when they came down.
-#[derive(Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct Brace {
     age: f32,
     free: f32,
