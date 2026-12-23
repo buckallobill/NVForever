@@ -108,7 +108,7 @@ pub struct GapsState {
     pub ride_lean_request: Option<[f32; 4]>,
     /// SetRideHandling's ask: acceleration share, turn g, its speed, fall angle, lift rate, air
     /// share and landing angle, 0 for the engine's own.
-    pub ride_handling_request: Option<[f32; 7]>,
+    pub ride_handling_request: Option<[f32; 9]>,
     /// SetRideRebound's ask: the share of damping a hard landing takes off for a moment.
     pub ride_rebound_request: Option<f32>,
     /// SetRideRider's ask: the rider's torso roll (degrees), hip shift (units) and head level share.
