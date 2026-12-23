@@ -262,12 +262,13 @@ pub(super) struct Panel {
 }
 
 /// A connected mesh piece with more than this share of its skin weight on the calves
-/// is trousers, boots or leg wrappings: it follows the skeleton. Coats and skirts hang
-/// from the pelvis and thighs.
+/// is trousers, boots or leg wrappings and follows the skeleton, unless it also spans
+/// both legs low down, as a long coat or dress does.
 const LEGWEAR_SHIN_SHARE: f32 = 0.05;
 
-/// Marks every vertex of such a piece. `welded` joins coincident vertices.
-fn legwear(welded: &[usize], adjacent: &[Vec<usize>], weights: &[Vec<(u16, f32)>], used: &[bool], shin: impl Fn(u16) -> bool + Copy) -> Vec<bool> {
+/// Marks every vertex of such a piece. `welded` joins coincident vertices. `spans`
+/// says whether the edge between two vertices crosses from one leg to the other.
+fn legwear(welded: &[usize], adjacent: &[Vec<usize>], weights: &[Vec<(u16, f32)>], used: &[bool], shin: impl Fn(u16) -> bool + Copy, spans: impl Fn(usize, usize) -> bool) -> Vec<bool> {
     let mut held = vec![false; welded.len()];
     let mut seen = vec![false; welded.len()];
     let mut members = vec![Vec::new(); welded.len()];
@@ -292,7 +293,8 @@ fn legwear(welded: &[usize], adjacent: &[Vec<usize>], weights: &[Vec<(u16, f32)>
         }
         let vertices: Vec<usize> = piece.iter().flat_map(|&i| members[i].iter().copied()).collect();
         let share = vertices.iter().map(|&i| weight_on(&weights[i], shin)).sum::<f32>() / vertices.len() as f32;
-        if share > LEGWEAR_SHIN_SHARE {
+        let garment = || piece.iter().any(|&i| adjacent[i].iter().any(|&j| spans(i, j)));
+        if share > LEGWEAR_SHIN_SHARE && !garment() {
             for i in vertices {
                 held[i] = true;
             }
@@ -406,7 +408,13 @@ pub(super) fn classify(
         }
     }
     let shin = |j| legs[2..].iter().any(|l| l.slot == Some(j));
-    let held = legwear(&welded, &adjacent, weights, &used, shin);
+    // Trouser legs only meet above this height, halfway from the hip to the knees.
+    let crotch = (hip + legs[2].start.z) * 0.5;
+    let spans = |a: usize, b: usize| {
+        let (a, b) = (points[a], points[b]);
+        a.z < crotch && b.z < crotch && a.x != b.x && (a.x - pelvis_pos.x) * (b.x - pelvis_pos.x) <= 0.0
+    };
+    let held = legwear(&welded, &adjacent, weights, &used, shin, spans);
     let held_count = held.iter().filter(|&&h| h).count();
     if held_count > 0 {
         info!("cloth: {held_count} legwear vertices follow the skeleton");
@@ -1072,8 +1080,11 @@ mod tests {
         let welded = [0, 1, 2, 3, 4, 5];
         let adjacent = vec![vec![1, 2], vec![0, 2], vec![0, 1], vec![4, 5], vec![3, 5], vec![3, 4]];
         let weights = vec![vec![(1, 1.0)], vec![(1, 1.0)], vec![(1, 1.0)], vec![(1, 1.0)], vec![(3, 1.0)], vec![(1, 1.0)]];
-        let held = legwear(&welded, &adjacent, &weights, &[true; 6], |j| j >= 3);
+        let held = legwear(&welded, &adjacent, &weights, &[true; 6], |j| j >= 3, |_, _| false);
         assert_eq!(held, [false, false, false, true, true, true]);
+        // A piece reaching across both legs is a garment, whatever it is skinned to.
+        let held = legwear(&welded, &adjacent, &weights, &[true; 6], |j| j >= 3, |a, b| a.min(b) == 3);
+        assert_eq!(held, [false; 6]);
     }
 
     #[test]

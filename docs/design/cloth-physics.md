@@ -135,8 +135,9 @@ outfits (including ARMO `0x00020429`) and sixteen placed meshes. Its
 
 A connected mesh piece with more than 5% of its skin weight on the calves is
 legwear (trousers, boots, leg wrappings) and keeps its own skin. It still shapes
-the chains, so loose pieces of the same mesh hang as before. A skirt or robe
-weighted to the calves stays rigid under this rule.
+the chains, so loose pieces of the same mesh hang as before. A piece with an
+edge crossing from one leg to the other below mid-thigh is a long coat or dress
+and is exempt.
 
 Use API `0.4` with permission `anim.rig`. During gameplay init, call
 `cloth.register_outfit(path, base_only, region, drape)` or
