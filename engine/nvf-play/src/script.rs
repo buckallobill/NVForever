@@ -3069,6 +3069,7 @@ pub(crate) fn run_scripts(
                     // Phase 2D: hydrate `codemod_vehicles_v1` (vehicle poses & trunk items).
                     if let Some(b2d) = code_mods.as_deref().and_then(|l| l.phase2d_bridge()) {
                         b2d.restore_from_save(saved_code_mods.codemod_vehicles_v1.clone());
+                        b2d.restore_surfaces(saved_code_mods.surfaces_v1.clone());
                     }
                     // Phase 2C: restore `runtime_forms_v1` bindings & inert tombstones BEFORE `World::restore`.
                     let snap = if let Some(ref rf_section) = saved_code_mods.runtime_forms_v1 {

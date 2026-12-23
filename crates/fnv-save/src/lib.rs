@@ -297,6 +297,8 @@ impl EngineSnapshot {
 }
 
 mod codemod_limits;
+mod surfaces;
+pub use surfaces::{SavedSurface, SavedSurfaceTarget, SurfacesSection, MAX_SAVED_SURFACES, MAX_SAVED_SURFACE_BYTES};
 pub use codemod_limits::{
     validate_code_mods, MAX_CODE_MODS, MAX_CODE_MOD_KEY_BYTES, MAX_CODE_MOD_STORAGE_BYTES,
     MAX_CODE_MOD_STORAGE_KEYS, MAX_CODE_MOD_VERSION_BYTES,
@@ -333,6 +335,8 @@ pub struct SaveBody<G> {
     pub codemod_world_v1: Option<CodemodWorldSection>,
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_codemod_vehicles_v1")]
     pub codemod_vehicles_v1: Option<CodemodVehiclesSection>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "surfaces::deserialize")]
+    pub surfaces_v1: Option<SurfacesSection>,
 }
 
 impl<G> SaveBody<G> {
@@ -345,6 +349,7 @@ impl<G> SaveBody<G> {
             runtime_forms_v1: None,
             codemod_world_v1: None,
             codemod_vehicles_v1: None,
+            surfaces_v1: None,
         }
     }
 }
@@ -366,6 +371,8 @@ pub struct RemappableSaveBody {
     codemod_world_v1: Option<Box<serde_json::value::RawValue>>,
     #[serde(default)]
     codemod_vehicles_v1: Option<Box<serde_json::value::RawValue>>,
+    #[serde(default)]
+    surfaces_v1: Option<Box<serde_json::value::RawValue>>,
 }
 
 impl RemappableSaveBody {
@@ -377,6 +384,7 @@ impl RemappableSaveBody {
         Option<RuntimeFormsSection>,
         Option<CodemodWorldSection>,
         Option<CodemodVehiclesSection>,
+        Option<SurfacesSection>,
     ) {
         (
             decode_optional_raw(
@@ -394,6 +402,7 @@ impl RemappableSaveBody {
                 "codemod_vehicles_v1",
                 validate_codemod_vehicles_section,
             ),
+            decode_optional_raw(self.surfaces_v1.take(), "surfaces_v1", surfaces::validate),
         )
     }
 }
@@ -2678,7 +2687,7 @@ mod tests {
             assert_eq!(raw_warnings.len(), 1);
             assert!(raw_warnings[0].contains("codemod_vehicles_v1"), "{raw_warnings:?}");
 
-            let ((split_raw, (rf_split, _, cv_split)), split_warnings) =
+            let ((split_raw, (rf_split, _, cv_split, _)), split_warnings) =
                 capture_optional_section_warnings(|| {
                     let mut s: RemappableSaveBody = serde_json::from_slice(raw.as_bytes()).unwrap();
                     let opts = s.decode_optional_sections();

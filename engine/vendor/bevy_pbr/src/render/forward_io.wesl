@@ -114,6 +114,12 @@ struct VertexOutput {
     @location(6) @interpolate(flat) instance_index: u32,
     @if(VISIBILITY_RANGE_DITHER)
     @location(7) @interpolate(flat) visibility_range_dither: i32,
+    // NVForever rest pose (engine/vendor/README.md): the vertex as the mesh has it, before bones
+    // and morphs, for a material whose pipeline sets the def.
+    @if(NVF_REST_POSE)
+    @location(8) nvf_mesh_position: vec3<f32>,
+    @if(NVF_REST_POSE)
+    @location(9) nvf_mesh_normal: vec3<f32>,
 }
 
 struct FragmentOutput {

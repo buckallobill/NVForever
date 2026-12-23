@@ -36,6 +36,7 @@ mod bindings {
             import nvforever:api/item-looks@0.4.0;
             import nvforever:api/movement-control@0.4.0;
             import nvforever:api/rig-chains@0.4.0;
+            import nvforever:api/surface@0.4.0;
             import nvforever:api/cloth@0.4.0;
             export prepare-scripts: func(files: list<tuple<string, list<u8>>>) -> result<_, string>;
             export eval-repl: func(source: string) -> result<string, string>;
@@ -112,6 +113,7 @@ mod bindings {
             "nvforever:api/movement-control@0.4.0": nvforever_codemod::v04::movement_control,
             "nvforever:api/cloth@0.4.0": nvforever_codemod::v04::cloth,
             "nvforever:api/rig-chains@0.4.0": nvforever_codemod::v04::rig_chains,
+            "nvforever:api/surface@0.4.0": nvforever_codemod::v04::surface,
             "nvforever:api/audio-live@0.3.1": nvforever_codemod::v031::audio_live,
         },
     });
@@ -185,6 +187,7 @@ impl ScriptHost {
         }
         if api_version_tuple() >= (0, 4, 0) {
             cloth::install(&lua).map_err(|e| e.to_string())?;
+            api_v02::surface::install(&lua).map_err(|e| e.to_string())?;
         }
         // Freeze standard libraries and installed API tables before compiling/running
         // untrusted mod scripts. Top-level script globals stay writable in the

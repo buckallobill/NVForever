@@ -31,6 +31,7 @@ pub mod phase4a;
 pub mod phase4b;
 mod plan;
 mod runtime;
+pub mod surface;
 mod ui_files;
 
 pub use cache::{CacheTrust, MAX_CACHE_BYTES};

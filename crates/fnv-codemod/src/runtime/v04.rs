@@ -18,6 +18,7 @@ use crate::phase4a::{
 use crate::phase4b::{self, Phase4bCommand};
 
 pub mod cloth;
+mod surfaces;
 
 mod wit_v04 {
     wasmtime::component::bindgen!({
@@ -92,7 +93,7 @@ pub(super) use wit_v04::nvforever::api0_4_0::{
     anim_assets, anim_events, camera_cinematic, combat_vats, events_v04, motion_debug,
     motion_kernels, motion_types, movement_control, physical_rig, pose_control, radio_audio,
     dust, rig_chains, ride_crash, vehicle_motion, world_destruct, balance_game, coop_players,
-    item_looks,
+    item_looks, surface,
 };
 pub(super) use wit_v04::{CodeModHostV04, CodeModHostV04Pre};
 
