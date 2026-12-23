@@ -712,6 +712,7 @@ fn rig_generated(
         kind: LinkKind::Spring { rest: 0.0, slack: params.tie_slack, k: params.tie_stiffness / params.mass.max(MIN_MASS) },
     }));
     let mut rig = Rig::new(bones, links, &rests);
+    rig.hang_as_modelled(&rests, Vec3::NEG_Z);
     if !binding.generated.hem_lift.is_empty() {
         rig.hem_lift = Some(solver::HemLift {
             anchor: binding.anchor,

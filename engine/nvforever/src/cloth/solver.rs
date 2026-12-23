@@ -121,12 +121,26 @@ impl HemLift {
     }
 }
 
+/// How a simulated bone hangs in the model.
+#[derive(Debug, Clone, Copy)]
+struct Hang {
+    /// The bone its chain hangs from, and that bone's rest turn undone.
+    holder: usize,
+    unrest: Quat,
+    /// Down in rest space, and what has to be added to a unit of gravity there for the
+    /// modelled shape to be where the bone comes to rest.
+    down: Vec3,
+    hold: Vec3,
+}
+
 /// A rig: its bones (parents first) and links.
 #[derive(Debug, Clone, Default)]
 pub struct Rig {
     pub bones: Vec<Bone>,
     pub links: Vec<Link>,
     pub(super) hem_lift: Option<HemLift>,
+    /// Per bone, how it hangs in the model; empty: gravity pulls straight down.
+    hang: Vec<Option<Hang>>,
     /// Per bone, its first child among the bones (what its turn follows).
     child: Vec<Option<usize>>,
     /// Per link, the rest distance between its bones (rig units).
@@ -160,7 +174,44 @@ impl Rig {
         }
         let mut unstretch: Vec<usize> = (0..links.len()).filter(|&li| matches!(links[li].kind, LinkKind::Joint { .. }) && bones[links[li].a].dynamic).collect();
         unstretch.sort_by_key(|&li| depth[links[li].a]);
-        Rig { bones, links, child, rest_len, unstretch, hem_lift: None }
+        Rig { bones, links, child, rest_len, unstretch, hem_lift: None, hang: Vec::new() }
+    }
+
+    /// Cloth is modelled as it hangs on a standing wearer, flared hems included: add to
+    /// each simulated bone's weight what makes every link of its chain carry the weight
+    /// below it along its modelled direction, so that at rest the chain keeps that shape
+    /// instead of drawing in to hang straight. A straight hanging chain gets nothing. `rest` as in
+    /// [`Rig::new`]; `down` is down in that space. The further the wearer tips over, the
+    /// more gravity is the world's again.
+    pub fn hang_as_modelled(&mut self, rest: &[Affine3A], down: Vec3) {
+        let along = |i: usize| {
+            let p = self.bones[i].parent?;
+            Vec3::from(rest[i].translation - rest[p].translation).try_normalize()
+        };
+        // How many simulated bones hang at and below each one.
+        let mut carried: Vec<f32> = self.bones.iter().map(|b| f32::from(u8::from(b.dynamic))).collect();
+        for (i, b) in self.bones.iter().enumerate().rev() {
+            if let Some(p) = b.parent.filter(|&p| b.dynamic && p < i && self.bones[p].dynamic) {
+                carried[p] += carried[i];
+            }
+        }
+        let mut hang: Vec<Option<Hang>> = vec![None; self.bones.len()];
+        for (i, b) in self.bones.iter().enumerate() {
+            let Some(p) = b.parent.filter(|&p| b.dynamic && p < i) else { continue };
+            let mut holder = p;
+            while let Some(up) = self.bones[holder].parent.filter(|&up| self.bones[holder].dynamic && up < holder) {
+                holder = up;
+            }
+            let (Some(own), Some(down)) = (along(i), down.try_normalize()) else { continue };
+            let mut hold = own * carried[i] - down;
+            for (c, child) in self.bones.iter().enumerate() {
+                if child.parent == Some(i) && child.dynamic {
+                    hold -= along(c).unwrap_or(down) * carried[c];
+                }
+            }
+            hang[i] = Some(Hang { holder, unrest: rotation(&rest[holder]).inverse(), down, hold });
+        }
+        self.hang = hang;
     }
 
     /// Measure in the actor's Z-up bind space, independent of terrain and actor scale.
@@ -217,6 +268,8 @@ pub struct State {
     /// Where the wearer was last frame, and the travel the cloth has taken up so far.
     wearer_at: Option<Vec3>,
     felt: Vec3,
+    /// The body's capsules as the last step left them (for how fast their surfaces move).
+    prev_capsules: Vec<Capsule>,
     pub live: bool,
 }
 
@@ -265,6 +318,7 @@ impl State {
         self.prev_drop = 0.0;
         self.wearer_at = None;
         self.felt = Vec3::ZERO;
+        self.prev_capsules = Vec::new();
         self.live = true;
     }
 
@@ -278,6 +332,7 @@ impl State {
         let turn = Quat::from_mat3a(&delta.matrix3).normalize();
         self.wearer_at = None;
         self.felt = turn * self.felt;
+        self.prev_capsules = Vec::new();
         for p in &mut self.pos {
             *p = delta.transform_point3(*p);
         }
@@ -315,6 +370,10 @@ impl State {
         // The pose the step starts from goes along too.
         for pose in &mut self.prev_driven {
             pose.translation += bevy::math::Vec3A::from(along);
+        }
+        for c in &mut self.prev_capsules {
+            c.a += along;
+            c.b += along;
         }
     }
 
@@ -399,6 +458,9 @@ impl State {
             pose.resize(rig.bones.len(), Affine3A::IDENTITY);
         }
         let mut start = vec![Vec3::ZERO; rig.bones.len()];
+        // Where a capsule pushed a bone: the way out, and how fast the surface there moves.
+        let mut pushed: Vec<Option<(Vec3, f32)>> = vec![None; rig.bones.len()];
+        let before = std::mem::take(&mut self.prev_capsules);
         for s in 0..n {
             let t = (s + 1) as f32 / n as f32;
             for (i, b) in rig.bones.iter().enumerate() {
@@ -414,7 +476,8 @@ impl State {
                     continue;
                 }
                 let keep = (1.0 - b.damping).clamp(0.0, 1.0).powf(h);
-                self.vel[i] = self.vel[i] * keep + (env.gravity + env.wind * b.wind) * h;
+                let weight = self.weight(rig, i, env.gravity);
+                self.vel[i] = self.vel[i] * keep + (weight + env.wind * b.wind) * h;
                 start[i] = self.pos[i];
                 self.pos[i] += self.vel[i] * h;
             }
@@ -452,7 +515,7 @@ impl State {
                 if let Some(lift) = lift {
                     lift.apply(&mut self.pos, &pose, travel);
                 }
-                self.collide(rig, env);
+                self.collide(rig, env, &before, n as f32 * h, &mut pushed);
                 self.update_turns(rig);
             }
             // A few iterations leave a long chain stretched after a hard jerk of its root:
@@ -470,10 +533,19 @@ impl State {
             for (i, b) in rig.bones.iter().enumerate() {
                 if b.dynamic {
                     self.vel[i] = (self.pos[i] - start[i]) / h;
+                    // A push out of the body leaves a bone no faster than the body's
+                    // surface moves that way: a leg carries cloth, it does not fling it.
+                    if let Some((out, surface)) = pushed[i].take() {
+                        let over = self.vel[i].dot(out) - surface.max(0.0);
+                        if over > 0.0 {
+                            self.vel[i] -= out * over;
+                        }
+                    }
                 }
             }
         }
         self.prev_driven = driven.to_vec();
+        self.prev_capsules = env.capsules.to_vec();
         self.prev_drop = drop;
         // A blown-up system starts over at rest.
         let blown = rig.bones.iter().enumerate().any(|(i, b)| {
@@ -543,7 +615,16 @@ impl State {
         }
     }
 
-    fn collide(&mut self, rig: &Rig, env: &Env) {
+    /// The pull on bone `i`: gravity, and for cloth hung as modelled what holds its shape
+    /// while the wearer stands.
+    fn weight(&self, rig: &Rig, i: usize, gravity: Vec3) -> Vec3 {
+        let Some(Some(hang)) = rig.hang.get(i) else { return gravity };
+        let turn = self.rot[hang.holder] * hang.unrest;
+        let upright = (turn * hang.down).dot(gravity.normalize_or_zero()).max(0.0);
+        gravity + turn * hang.hold * (gravity.length() * upright * upright)
+    }
+
+    fn collide(&mut self, rig: &Rig, env: &Env, before: &[Capsule], elapsed: f32, pushed: &mut [Option<(Vec3, f32)>]) {
         for (i, b) in rig.bones.iter().enumerate() {
             if !b.dynamic {
                 continue;
@@ -563,6 +644,12 @@ impl State {
                     if len < min {
                         let out = if len > 1e-6 { d / len } else { Vec3::Y };
                         self.pos[i] = at + out * min;
+                        let surface = before.get(ci).map_or(0.0, |was| {
+                            let ab = c.b - c.a;
+                            let t = if ab.length_squared() < 1e-8 { 0.0 } else { (at - c.a).dot(ab) / ab.length_squared() };
+                            (at - was.a.lerp(was.b, t)).dot(out) / elapsed
+                        });
+                        pushed[i] = Some((out, surface));
                     }
                 }
             }
@@ -824,6 +911,52 @@ mod tests {
         let (yanked, followed) = (tail_after_a_start(false), tail_after_a_start(true));
         assert!(followed < -15.0, "tail tip {followed} below the root at its highest");
         assert!(yanked > followed + 8.0, "{yanked} against {followed}");
+    }
+
+    /// A flared tail, hung from a root, after three seconds: how far out its tip is.
+    fn flare_after_settling(as_modelled: bool) -> f32 {
+        let step = Vec3::new(2.0, -5.0, 0.0);
+        let mut bones = vec![Bone::driven()];
+        let mut links = Vec::new();
+        let mut rest = vec![Affine3A::IDENTITY];
+        for i in 1..=4 {
+            let local = Affine3A::from_translation(step);
+            bones.push(Bone { parent: Some(i - 1), rest_local: local, driven: false, dynamic: true, inv_mass: 10.0, damping: 0.45, wind: 0.0, radius: 1.5, collide_body: false, collide_ground: false });
+            rest.push(rest[i - 1] * local);
+            links.push(Link { a: i, b: i - 1, kind: LinkKind::Joint { off: step, swing: 1.1, k: 20.0 } });
+        }
+        let mut rig = Rig::new(bones, links, &rest);
+        if as_modelled {
+            rig.hang_as_modelled(&rest, Vec3::NEG_Y);
+        }
+        let e = env(&[]);
+        let mut state = State::default();
+        for _ in 0..180 {
+            assert!(!state.step(&rig, &rest, &e, 1.0 / 60.0));
+        }
+        state.pos[4].x
+    }
+
+    #[test]
+    fn a_flared_hem_keeps_its_modelled_shape_at_rest() {
+        let (straight, modelled) = (flare_after_settling(false), flare_after_settling(true));
+        assert!((modelled - 8.0).abs() < 0.2, "tip at {modelled}, modelled at 8");
+        assert!(straight < 6.0, "{straight}");
+    }
+
+    #[test]
+    fn a_still_capsule_pushes_a_bone_out_without_flinging_it() {
+        let (mut rig, driven) = chain(1, 5.0, 0.0);
+        rig.bones[1].damping = 0.0;
+        let still = [Capsule { a: Vec3::new(5.0, -1.0, 0.0), b: Vec3::new(5.0, -1.0, 0.0), r: 2.0 }];
+        let mut e = env(&still);
+        e.gravity = Vec3::ZERO;
+        let mut state = State::default();
+        state.reset(&rig, &driven);
+        assert!(!state.step(&rig, &driven, &e, 0.01));
+        // Out by over a unit in one step, at no such speed.
+        assert!(state.pos[1].distance(Vec3::X * 5.0) > 1.0, "{:?}", state.pos[1]);
+        assert!(state.vel[1].length() < 40.0, "{:?}", state.vel[1]);
     }
 
     #[test]

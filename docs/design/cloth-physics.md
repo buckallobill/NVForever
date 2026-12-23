@@ -495,6 +495,16 @@ A run starts at full speed in one frame. The cloth feels the wearer's travel cha
 at most 300 units/s²; what goes beyond that, and the time a long frame drops, takes
 the simulated bones along with the body. A steady run trails as before.
 
+## Shape at rest and contact with the body
+
+Outfits are modelled as they hang, flared hems included, so each link's weight
+is set to leave the chain at rest in that shape; a straight chain is unchanged.
+A bone pushed out of a body capsule keeps no more speed outward than the
+capsule's surface has, so a leg carries cloth without flinging it.
+
+Where a coat and its trousers or boots are one piece, what is skinned to a shin
+below the knee and lies close about it stays on the skeleton.
+
 ## Code-mod chains
 
 An owned skinned glTF rig can carry named [secondary chains](../codemods/api-0.4.md#secondary-chains).
