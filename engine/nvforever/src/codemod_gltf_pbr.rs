@@ -559,6 +559,8 @@ pub struct CodemodAssetCache {
     access_seq: u64,
     /// How often each mod's entries were thrown out (a hot reload), for reads that were under way at the time.
     reloads: BTreeMap<String, u64>,
+    /// What each user of the cache has in the world now: not thrown out to make room.
+    drawn: BTreeMap<&'static str, std::collections::BTreeSet<AssetCacheKey>>,
 }
 
 impl CodemodAssetCache {
@@ -623,12 +625,19 @@ impl CodemodAssetCache {
         count
     }
 
+    /// `who` has these models in the world: a model in use frees nothing when dropped, and is read again for
+    /// the next of its kind.
+    pub(crate) fn hold_drawn(&mut self, who: &'static str, keys: std::collections::BTreeSet<AssetCacheKey>) {
+        self.drawn.insert(who, keys);
+    }
+
     fn evict_to_budget(&mut self, cap: usize, owner: Option<&str>) {
         while owner.map_or(self.total_resident_bytes, |id| self.mod_resident_bytes.get(id).copied().unwrap_or(0)) > cap {
             let candidate = self
                 .entries
                 .iter()
                 .filter(|(k, _)| owner.is_none_or(|id| k.mod_id == id))
+                .filter(|(k, _)| !self.drawn.values().any(|held| held.contains(k)))
                 .min_by_key(|(_, e)| e.last_used_seq)
                 .map(|(k, _)| k.clone());
             let Some(victim_key) = candidate else {

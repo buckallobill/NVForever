@@ -362,6 +362,7 @@ pub struct VehiclePaintInputs<'w, 's> {
 pub struct VehiclePaintQueries<'w, 's> {
     children: Query<'w, 's, &'static Children>,
     prims: Query<'w, 's, PaintPrimData>,
+    waiting: Query<'w, 's, &'static mut AwaitingPaint>,
 }
 
 /// Which vehicle (or preview model) to paint: its render root, the owning mod, and the paint
@@ -370,6 +371,55 @@ struct PaintTarget<'a> {
     root: Entity,
     mod_id: &'a str,
     desired: Option<&'a VehiclePaintSpec>,
+}
+
+/// A vehicle model just spawned, not drawn until its paint is on it: it stood plain white for a second.
+#[derive(Component, Default)]
+pub(crate) struct AwaitingPaint {
+    age: f32,
+    painted: bool,
+    /// The visibility the root had before it was held back.
+    shows_as: Visibility,
+}
+
+/// The longest a model is held back for its paint [design].
+const PAINT_WAIT: f32 = 2.0;
+/// A model with no paint asked for is held this long, for a mod that paints just after spawning [design].
+const PAINT_ASKED: f32 = 0.15;
+/// A held model shows at once this close to the player (game units): never both unseen and solid [design].
+const PAINT_NEAR: f32 = 250.0;
+
+/// Whether a held model is to show: painted, waited for long enough, or the player at it.
+fn shows(painted: bool, age: f32, near: bool) -> bool {
+    painted || near || age >= PAINT_WAIT
+}
+
+/// Keep models hidden while their paint is on its way (after everything that sets their visibility).
+pub(crate) fn hold_unpainted(
+    time: Res<Time<Real>>,
+    mut commands: Commands,
+    player: Option<Res<nvf_play::player::Player>>,
+    mut held: Query<(Entity, &mut AwaitingPaint, &Transform, &mut Visibility)>,
+) {
+    for (entity, mut wait, at, mut visibility) in &mut held {
+        if *visibility != Visibility::Hidden {
+            wait.shows_as = *visibility;
+        }
+        wait.age += time.delta_secs();
+        let near = player.as_deref().is_some_and(|p| {
+            let at = nvf_play::space::to_game(at.translation);
+            (p.feet[0] - at[0]).hypot(p.feet[1] - at[1]) < PAINT_NEAR && (p.feet[2] - at[2]).abs() < PAINT_NEAR
+        });
+        if shows(wait.painted, wait.age, near) {
+            if !wait.painted && !near {
+                info!("vehicle_paint: {entity:?} shown after {:.1} s without its paint", wait.age);
+            }
+            *visibility = wait.shows_as;
+            commands.entity(entity).try_remove::<AwaitingPaint>();
+        } else {
+            *visibility = Visibility::Hidden;
+        }
+    }
 }
 
 /// The asset stores `apply_paint_to_hierarchy` reads and adds painted materials to.
@@ -386,7 +436,9 @@ fn apply_paint_to_hierarchy(
     commands: &mut Commands,
     queries: &mut VehiclePaintQueries,
     assets: PaintAssets,
-) {
+) -> bool {
+    // Whether the model is there and every surface that takes this paint has it.
+    let (mut any, mut pending) = (false, false);
     let PaintTarget { root, mod_id, desired } = target;
     let PaintAssets { std_materials, pbr_materials } = assets;
     let mut entities = Vec::new();
@@ -399,6 +451,7 @@ fn apply_paint_to_hierarchy(
         let Ok((mat_name, std_h, pbr_h, painted_opt)) = queries.prims.get_mut(entity) else {
             continue;
         };
+        any = true;
 
         match desired {
             None => {
@@ -445,6 +498,7 @@ fn apply_paint_to_hierarchy(
                         bridge2a,
                         limits,
                     ) else {
+                        pending = true;
                         continue;
                     };
                     if let Some(mut mat) = pbr_materials.get_mut(&painted.instance_handle) {
@@ -468,16 +522,19 @@ fn apply_paint_to_hierarchy(
                         bridge2a,
                         limits,
                     ) else {
+                        pending = true;
                         continue;
                     };
                     let (mut base, mut ext, orig_standard, orig_pbr) =
                         if let Some(MeshMaterial3d(h)) = pbr_h {
                             let Some(src) = pbr_materials.get(h) else {
+                                pending = true;
                                 continue;
                             };
                             (src.base.clone(), src.extension.clone(), None, Some(h.clone()))
                         } else if let Some(MeshMaterial3d(h)) = std_h {
                             let Some(src) = std_materials.get(h) else {
+                                pending = true;
                                 continue;
                             };
                             (src.clone(), CodemodPbrExt::default(), Some(h.clone()), None)
@@ -514,6 +571,14 @@ fn apply_paint_to_hierarchy(
                 }
             }
         }
+    }
+    any && !pending
+}
+
+/// Tell a held model how its paint stands.
+fn note_painted(waiting: &mut Query<&mut AwaitingPaint>, root: Entity, on: bool, asked: bool) {
+    if let Ok(mut wait) = waiting.get_mut(root) {
+        wait.painted = on && (asked || wait.age >= PAINT_ASKED);
     }
 }
 
@@ -611,7 +676,7 @@ pub fn sync_vehicle_paint(
             }
 
             let shown = live_preview_paint.get(&item.token.get()).cloned().or(desired);
-            apply_paint_to_hierarchy(
+            let on = apply_paint_to_hierarchy(
                 PaintTarget { root: rv.root, mod_id: &item.mod_id, desired: shown.as_ref() },
                 &mut state,
                 bridge2a,
@@ -620,6 +685,7 @@ pub fn sync_vehicle_paint(
                 &mut queries,
                 PaintAssets { std_materials: std_mats, pbr_materials: &mut *pbr_mats },
             );
+            note_painted(&mut queries.waiting, rv.root, on, shown.is_some());
         }
     }
 
@@ -692,7 +758,7 @@ pub fn sync_vehicle_paint(
         let shown = handle_tok
             .and_then(|t| live_preview_paint.get(&t.0).cloned())
             .or(desired);
-        apply_paint_to_hierarchy(
+        let on = apply_paint_to_hierarchy(
             PaintTarget { root, mod_id, desired: shown.as_ref() },
             &mut state,
             bridge2a,
@@ -701,6 +767,7 @@ pub fn sync_vehicle_paint(
             &mut queries,
             PaintAssets { std_materials: std_mats, pbr_materials: &mut *pbr_mats },
         );
+        note_painted(&mut queries.waiting, root, on, shown.is_some());
     }
 
     if !is_guest {
@@ -711,7 +778,7 @@ pub fn sync_vehicle_paint(
     if let (Some(custom), Some(ui_menus)) = (inputs.custom.as_deref(), inputs.ui_menus.as_deref()) {
         for ((panel_key, widget_id), paint_opt) in custom.preview_paints() {
             if let Some((mod_id, model_root)) = ui_menus.preview_model_root(panel_key, widget_id) {
-                apply_paint_to_hierarchy(
+                let _ = apply_paint_to_hierarchy(
                     PaintTarget { root: model_root, mod_id: &mod_id, desired: paint_opt.as_ref() },
                     &mut state,
                     bridge2a,
@@ -744,6 +811,14 @@ mod tests {
             writer.write_image_data(&data).expect("png data");
         }
         out
+    }
+
+    #[test]
+    fn a_model_is_held_until_painted_but_not_for_ever_nor_under_the_players_feet() {
+        assert!(!shows(false, 0.5, false));
+        assert!(shows(true, 0.0, false));
+        assert!(shows(false, PAINT_WAIT, false));
+        assert!(shows(false, 0.0, true));
     }
 
     #[test]
