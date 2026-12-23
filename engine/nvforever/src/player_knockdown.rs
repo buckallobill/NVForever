@@ -376,6 +376,11 @@ impl PlayerKnockdown {
         self.down.as_ref().is_some_and(|d| d.outside_view) || self.leaving.is_some_and(|l| l.outside)
     }
 
+    /// The player is up and the camera is on its way back to their view.
+    pub(crate) fn coming_back(&self) -> bool {
+        self.leaving.is_some()
+    }
+
     /// Whether the first-person rig (arms and weapon) must stay hidden for this knockdown,
     /// from the fall through lying and getting up until the player stands again.
     pub fn hides_first_person(&self) -> bool {

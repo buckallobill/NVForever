@@ -5686,6 +5686,7 @@ fn fade_own_body(
     cameras: Query<&Transform, With<nvf_play::PlayerCamera>>,
     bones: Query<&GlobalTransform>,
     mut meshes: Query<(Option<&RenderLayers>, &mut bevy::camera::visibility::VisibilityRange)>,
+    knock: Option<Res<crate::player_knockdown::PlayerKnockdown>>,
 ) {
     let (Some(control), Some(player), Some(body)) = (control, player, body) else { return };
     let crossing = body.crossing;
@@ -5696,8 +5697,11 @@ fn fade_own_body(
     let window = ease.as_ref().is_some_and(|e| e.through_window());
     // What a seat's arms leave of the picture, while both rigs are up.
     let mut beside_arms = crate::fade::STEPS;
+    let head = || body.third.head.and_then(|h| bones.get(body.third.animator.nodes[h]).ok()).map(|g| g.translation());
+    // Up from a knockdown, the camera comes back to the eyes by a way of its own: the body goes before it is inside it.
+    let back = !control.third_person_view() && knock.is_some_and(|k| k.coming_back());
     let step = if moving {
-        let head = body.third.head.and_then(|h| bones.get(body.third.animator.nodes[h]).ok()).map(|g| g.translation());
+        let head = head();
         let ends = ease.as_ref().and_then(|e| e.ends());
         if crossing.is_some() {
             beside_arms = arms_body_step(at, eye, head, ends);
@@ -5706,6 +5710,8 @@ fn fade_own_body(
             let own_view = !control.third_person_view() && control.ease_body != Some(true);
             own_body_step(at, eye, head, ends, own_view)
         }
+    } else if back {
+        window_body_step(at, eye, head())
     } else {
         crate::fade::STEPS
     };
@@ -5721,6 +5727,7 @@ fn fade_own_body(
     // ends may be seen.
     let step = match crossing.filter(|_| moving) {
         Some(_) => crate::fade::STEPS - beside_arms,
+        None if back => own_rig_step(Some(at.distance(eye))),
         None => own_rig_step(ease.as_ref().filter(|e| e.moving()).map(|e| e.from_eye(at, eye))),
     };
     if let Some(first) = body.first.as_ref() {
