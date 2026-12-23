@@ -289,19 +289,23 @@ fn hinge_bend(j: &RagdollJoint, bind: (&Iso, &Iso), a: Rotation, b: Rotation) ->
 }
 
 /// `way`, where a limb is asked to point, brought within its joint's stops: its lean toward `side`
-/// within `lean`, and no further than `cone` from `axis` (unit vectors, `side` square to `axis`).
+/// within `lean`, and no further than `cone` from `axis` (unit vectors, `side` square to `axis`), never
+/// past square to it.
 fn within_stops(way: Vector, axis: Vector, side: Vector, lean: [f32; 2], cone: f32) -> Vector {
+    // The cone first: coming back to it turns a limb asked up and over further toward `side`, past
+    // `lean`. Held to `lean` after it, a limb on the axis's side of square only comes nearer the axis.
+    let cone = (cone - BRACE_STOP_SHORT).clamp(0.0, std::f32::consts::FRAC_PI_2);
+    let way = if way.dot(axis).clamp(-1.0, 1.0).acos() <= cone {
+        way
+    } else {
+        axis * cone.cos() + (way - axis * way.dot(axis)).normalize_or_zero() * cone.sin()
+    };
     let short = BRACE_STOP_SHORT.min((lean[1] - lean[0]) / 4.0).max(0.0);
     let (low, high) = (lean[0] + short, lean[1] - short);
     // A broken file's limits the wrong way round must not stop the game.
     let held = way.dot(side).clamp(-1.0, 1.0).asin().clamp(low.min(high), high.max(low));
     let flat = (way - side * way.dot(side)).try_normalize().unwrap_or(axis);
-    let way = flat * held.cos() + side * held.sin();
-    let cone = (cone - BRACE_STOP_SHORT).max(0.0);
-    if way.dot(axis).clamp(-1.0, 1.0).acos() <= cone {
-        return way;
-    }
-    axis * cone.cos() + (way - axis * way.dot(axis)).normalize_or_zero() * cone.sin()
+    flat * held.cos() + side * held.sin()
 }
 
 /// A car's cabin over its physics body, which a thrown ragdoll goes over: a box turned by `yaw` about game z, in game
