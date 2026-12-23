@@ -1987,6 +1987,10 @@ pub(crate) fn add_detached_camera(app: &mut App) {
     );
 }
 
+/// Nearer than this to the player, the get-up camera rises over them, fully this much nearer.
+const KNOCKDOWN_NEAR: f32 = 75.0;
+const KNOCKDOWN_EASE: f32 = 35.0;
+
 /// The camera: at the eye in first person; behind the shoulder in third person (turned by
 /// the orbit while circling), in front of whatever collision lies between the pivot and
 /// that spot. The shoulder and the distance are the aiming spot's with a gun aimed, the
@@ -2185,6 +2189,23 @@ pub fn place_camera(
     }
     let collides = switches.as_deref().is_none_or(|s| s.camera_collision);
     let mut out = if !collides && anchor.is_none() { base } else { clip_orbit(&mut phys, pivot, base, want, collides) };
+    // Getting up with a wall at the back, the chase spot is at the player's shoulder, which
+    // fills the lens: look down from over them instead, by as much as the wall takes.
+    if control.knockdown_cam {
+        let near = out.iter().zip(pivot).map(|(o, p)| (o - p) * (o - p)).sum::<f32>().sqrt();
+        let share = ((KNOCKDOWN_NEAR - near) / KNOCKDOWN_EASE).clamp(0.0, 1.0);
+        if share > 0.0 {
+            let (s, c) = heading.sin_cos();
+            let over = [pivot[0] - s * 40.0, pivot[1] - c * 40.0, pivot[2] + 95.0];
+            let over = clip_orbit(&mut phys, pivot, pivot, over, collides);
+            for (o, v) in out.iter_mut().zip(over) {
+                *o += (v - *o) * share;
+            }
+            let look = [pivot[0] - out[0], pivot[1] - out[1], pivot[2] - out[2]];
+            let down = space::look_rotation(look[0].atan2(look[1]), look[2].atan2(look[0].hypot(look[1])));
+            t.rotation = t.rotation.slerp(down, share);
+        }
+    }
     for (o, e) in out.iter_mut().zip(eye) {
         *o += (e - *o) * close;
     }
