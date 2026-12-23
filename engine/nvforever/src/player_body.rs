@@ -5499,6 +5499,13 @@ fn layer_hides_head(layers: Option<nvf_play::codemod_p2b::BodyVisibility>, ease_
     layers == Some(nvf_play::codemod_p2b::BodyVisibility::HideHead) && ease_body != Some(true)
 }
 
+/// Whether a mod's layer hides the third-person body this frame. It too is set with the switch to first
+/// person: taken at once, the driver's seat stood empty while the camera was still coming in to it.
+fn layer_hides_third(layers: nvf_play::codemod_p2b::BodyVisibility, ease_body: Option<bool>) -> bool {
+    use nvf_play::codemod_p2b::BodyVisibility::{HideAll, HideThirdPerson};
+    matches!(layers, HideThirdPerson | HideAll) && ease_body != Some(true)
+}
+
 /// What of the third-person rig the camera sees. All of it casts the shadow.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Seen {
@@ -5800,6 +5807,7 @@ fn scripted_aim(layers: Option<&nvf_play::codemod_p2b::CameraLayerState>, ahead:
 fn sync_codemod_body_visibility_mask(
     body: Res<PlayerBody>,
     cam_layers: Option<Res<nvf_play::codemod_p2b::CameraLayerState>>,
+    control: Option<Res<nvf_play::control::PlayerControl>>,
     mut visibility: Query<&mut Visibility>,
     mut backup: Local<CodemodBodyMaskBackup>,
 ) {
@@ -5820,11 +5828,7 @@ fn sync_codemod_body_visibility_mask(
         .and_then(|f| f.shown)
         .map(|s| if s { Visibility::Inherited } else { Visibility::Hidden });
 
-    let hide_third = matches!(
-        policy,
-        nvf_play::codemod_p2b::BodyVisibility::HideThirdPerson
-            | nvf_play::codemod_p2b::BodyVisibility::HideAll
-    );
+    let hide_third = layer_hides_third(policy, control.and_then(|c| c.ease_body));
     let hide_first = matches!(policy, nvf_play::codemod_p2b::BodyVisibility::HideAll);
 
     apply_root_hide_mask(third_target, hide_third, None, &mut backup.third_root, &mut visibility);
@@ -8955,6 +8959,13 @@ mod tests {
         assert!(layer_hides_head(Some(HideHead), None));
         assert!(!layer_hides_head(Some(Inherit), None));
         assert!(!layer_hides_head(None, Some(false)));
+        // The same for a layer that takes the whole body.
+        use nvf_play::codemod_p2b::BodyVisibility::{HideAll, HideThirdPerson};
+        for layer in [HideThirdPerson, HideAll] {
+            assert!(!layer_hides_third(layer, Some(true)));
+            assert!(layer_hides_third(layer, Some(false)) && layer_hides_third(layer, None));
+        }
+        assert!(!layer_hides_third(Inherit, None) && !layer_hides_third(HideHead, None));
     }
 
     #[test]
