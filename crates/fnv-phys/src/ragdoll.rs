@@ -1205,6 +1205,28 @@ impl PhysWorld {
         Some(arr3((pose.rotation * b.local_center_of_mass() + pose.translation) / self.k))
     }
 
+    /// Where the ragdolls that need ground are, and will be a second on, game units: the
+    /// player's, and any thrown or sliding fast. Physics keeps the cells there loaded, so a
+    /// body thrown far from the player flies on and lands instead of stopping in the air at
+    /// the edge of what is loaded.
+    pub fn thrown_ragdoll_anchors(&self, player: u32) -> Vec<[f32; 3]> {
+        const THROWN_SPEED: f32 = 500.0;
+        let mut out = Vec::new();
+        for &id in self.ragdolls.keys() {
+            let fast = || self.ragdoll_speed(id).is_some_and(|(speed, _)| speed > THROWN_SPEED);
+            if id != player && (self.ragdoll_asleep(id) || !fast()) {
+                continue;
+            }
+            let Some(body) = self.ragdoll_nodes(id).and_then(|n| n.into_iter().flatten().next()) else {
+                continue;
+            };
+            let (at, speed) = (body.translation, body.linvel);
+            out.push(at);
+            out.push([at[0] + speed[0], at[1] + speed[1], at[2] + speed[2]]);
+        }
+        out
+    }
+
     /// A sphere holding an actor's ragdoll, game units: its centre its heaviest body's (the
     /// trunk of a person), its radius out to the far side of every one of its colliders'
     /// bounds. What a blast reaches a corpse by, as it reaches a living actor by its hit
