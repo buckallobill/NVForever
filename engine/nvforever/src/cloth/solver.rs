@@ -29,8 +29,8 @@ const FELT_ACCEL: f32 = 300.0;
 /// How fast a garment's link loses its swing against the link above it, per second. A
 /// bone's own damping is against still air, and at a small one a loose panel rings for
 /// seconds, standing a corner out. Turning together with the body is not damped
-/// [tuned: a swung panel is all but at rest after two swings].
-const SWING_DAMPING: f32 = 4.0;
+/// [tuned: a swung panel is all but at rest after one swing back].
+const SWING_DAMPING: f32 = 8.0;
 /// How far past its rest length a joint may be left at the end of a substep.
 const UNSTRETCHED: f32 = 1.02;
 
@@ -983,24 +983,27 @@ mod tests {
         assert!(state.vel[1].length() < 40.0, "{:?}", state.vel[1]);
     }
 
-    /// How far a hanging chain still swings a second after its root has jumped aside.
+    /// How far to each side a hanging chain, let go at 45 degrees, still swings in the
+    /// second after its first.
     fn swing_left(garment: bool) -> f32 {
         let (mut rig, rest) = chain(4, 10.0, 0.0);
         if garment {
             rig.hang_as_modelled(&rest, Vec3::X);
         }
-        let down = Quat::from_rotation_z(-std::f32::consts::FRAC_PI_2);
         let mut driven = rest.clone();
-        driven[0] = Affine3A::from_quat(down);
+        driven[0] = Affine3A::from_quat(Quat::from_rotation_z(-std::f32::consts::FRAC_PI_2));
         let e = env(&[]);
         let mut state = State::default();
         state.reset(&rig, &driven);
-        driven[0].translation.x += 15.0;
+        let aside = Vec3::new(1.0, -1.0, 0.0).normalize();
+        for i in 1..=4 {
+            state.pos[i] = aside * 10.0 * i as f32;
+        }
         let mut left = 0.0f32;
-        for frame in 0..180 {
+        for frame in 0..120 {
             assert!(!state.step(&rig, &driven, &e, 1.0 / 60.0));
-            if frame >= 90 {
-                left = left.max((state.pos[4].x - 15.0).abs());
+            if frame >= 60 {
+                left = left.max(state.pos[4].x.abs());
             }
         }
         left
@@ -1009,7 +1012,7 @@ mod tests {
     #[test]
     fn a_swung_garment_chain_settles_sooner() {
         let (loose, damped) = (swing_left(false), swing_left(true));
-        assert!(loose > 2.0 && damped < loose * 0.6, "loose {loose}, damped {damped}");
+        assert!(loose > 8.0 && damped < loose * 0.6, "loose {loose}, damped {damped}");
     }
 
     #[test]
