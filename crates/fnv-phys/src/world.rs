@@ -1885,7 +1885,9 @@ impl PhysWorld {
             self.lift_over_roofs();
             self.open_knees();
             self.brace_limbs();
+            let thrown = self.thrown_speeds();
             self.step_world();
+            self.calm_kicks(&thrown);
             self.collect_vehicle_impacts();
             self.refresh_npc_obstacles();
             crate::step_cores::end(began, &mut self.step_cores);
