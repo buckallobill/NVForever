@@ -5624,6 +5624,17 @@ fn apply_root_hide_mask(
     }
 }
 
+/// The heading and pitch a passenger's shot takes from the camera facing `ahead`. Only for a
+/// view its script turns: one that follows the player's own look already has the heading,
+/// and writing it back would stop the look.
+fn scripted_aim(layers: Option<&nvf_play::codemod_p2b::CameraLayerState>, ahead: Vec3) -> Option<(f32, f32)> {
+    if !layers.is_some_and(|c| c.aims_its_view()) {
+        return None;
+    }
+    let ahead = nvf_play::space::to_game(ahead);
+    Some((ahead[0].atan2(ahead[1]).rem_euclid(std::f32::consts::TAU), ahead[2].atan2(ahead[0].hypot(ahead[1]))))
+}
+
 /// Apply opt-in Code Mod camera-layer player visibility mask (`BodyVisibility`, A2 v0.3.1)
 /// right before `VisibilityPropagate`, auto-restoring the prior visibility when cleared.
 fn sync_codemod_body_visibility_mask(
@@ -6088,16 +6099,11 @@ fn drive_body(
         Some((eye, ahead)) if ride::from_the_seat(eye, &[p.eye]) => (p, eye, Some(ahead)),
         _ => (p, p.eye, None),
     });
-    // Only a view that is aimed by its script: one that follows the player's own look
-    // already has the heading, and writing it back would stop the look.
-    let own_aim = cam_layers.as_deref().is_some_and(|c| {
-        let view = c.resolve_pose(0.0);
-        view.look_at.or(view.world_target).is_some()
-    });
-    if let Some((_, _, Some(ahead))) = passenger.filter(|_| own_aim && !vats_on) {
-        let ahead = nvf_play::space::to_game(ahead);
-        player.heading = ahead[0].atan2(ahead[1]).rem_euclid(std::f32::consts::TAU);
-        player.pitch = ahead[2].atan2(ahead[0].hypot(ahead[1]));
+    if let Some((_, _, Some(ahead))) = passenger.filter(|_| !vats_on) {
+        if let Some((heading, pitch)) = scripted_aim(cam_layers.as_deref(), ahead) {
+            player.heading = heading;
+            player.pitch = pitch;
+        }
     }
     let mut log_ride = |rig: Option<&Rig>, check: Option<ride::BodyCheck>| {
         if ride.is_none() || last_ride_log.is_some_and(|t| t.elapsed().as_secs() < 1) {
@@ -7403,6 +7409,31 @@ mod tests {
     /// body (the old rule kept it to the body, so the pre-order Grenade Rifle's left arm
     /// held its type's default pose in first person); the default grip plays none, save
     /// the Land Mine type's `1lmhandgrip1.kf`.
+    #[test]
+    fn a_passengers_shot_goes_where_a_script_turned_camera_looks() {
+        use nvf_play::camera_attach::{Anchor, AttachSpec, Look, LookLimits};
+        use nvf_play::codemod_p2b::{CameraLayerSpec, CameraLayerState};
+        // Facing east and a little up, in the engine's space.
+        let ahead = nvf_play::space::to_bevy([1.0, 0.0, 0.2]).normalize();
+        let view = |look: Look, look_at: Option<[f32; 3]>| {
+            let mut layers = CameraLayerState::default();
+            let mut attach = AttachSpec::new(Anchor::Seated);
+            attach.look = look;
+            attach.look_at = look_at;
+            let spec = CameraLayerSpec { weight: 1.0, ..Default::default() };
+            assert!(layers.set_attached_layer("m", "view", spec, attach));
+            scripted_aim(Some(&layers), ahead)
+        };
+        for (look, look_at) in [(Look::Fixed, None), (Look::Fixed, Some([0.0, 100.0, 0.0])), (Look::Free(LookLimits { yaw: 1.0, up: 1.0, down: 1.0, recenter_after: 0.0, recenter_rate: 0.0 }), None)] {
+            let (heading, pitch) = view(look, look_at).expect("the script turns this view");
+            assert!((heading - std::f32::consts::FRAC_PI_2).abs() < 1e-4, "{heading}");
+            assert!((pitch - 0.2f32.atan()).abs() < 1e-4, "{pitch}");
+        }
+        assert_eq!(view(Look::Player, None), None, "the player's own look is kept");
+        assert_eq!(scripted_aim(Some(&CameraLayerState::default()), ahead), None);
+        assert_eq!(scripted_aim(None, ahead), None);
+    }
+
     #[test]
     fn the_weapons_hand_grip_is_played_in_both_rigs() {
         // A rig asks for the same grip whichever view it is: the choice takes no view.
