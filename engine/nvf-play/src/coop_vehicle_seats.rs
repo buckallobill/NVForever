@@ -29,6 +29,10 @@ pub const MAX_WHEELS: usize = fnv_codemod::phase2d::MAX_VEHICLE_WHEELS;
 pub const BARS_MOST: f32 = 30.0_f32.to_radians();
 /// Wire steps of a wheel's speed (radians a second) and of its travel (game units).
 const SPEED_STEP: f32 = 0.02;
+/// [design] A wheel slower than this, radians a second, is sent as standing (a car wheel's rim at
+/// about 0.3 km/h): a parked car's wheels never lie quite still, and one that turns is sent
+/// thirty times a second.
+const WHEEL_STANDS: f32 = 0.25;
 const TRAVEL_STEP: f32 = 0.01;
 
 /// How one wheel turns and stands.
@@ -75,8 +79,9 @@ impl PartsWire {
         let most = f32::from(i16::MAX);
         let mut out = Self { steer: (steer * 127.0).round().clamp(-127.0, 127.0) as i8, ..Self::default() };
         for (to, w) in out.wheels.iter_mut().zip(wheels) {
+            let speed = if w.speed.abs() < WHEEL_STANDS { 0.0 } else { w.speed };
             *to = WheelWire {
-                speed: (w.speed / SPEED_STEP).round().clamp(-most, most) as i16,
+                speed: (speed / SPEED_STEP).round().clamp(-most, most) as i16,
                 travel: (w.travel / TRAVEL_STEP).round().clamp(-most, most) as i16,
                 slip: (w.slip * 127.0).round().clamp(0.0, 127.0) as u8 | (u8::from(w.grounded) << 7),
             };
@@ -555,7 +560,7 @@ mod tests {
     fn steering_and_wheels_go_across_within_a_step() {
         let sent = [
             WheelMotion { speed: 463.0, travel: 21.3, slip: 1.0, grounded: true },
-            WheelMotion { speed: -0.05, travel: -2.52, slip: 0.31, grounded: false },
+            WheelMotion { speed: -0.5, travel: -2.52, slip: 0.31, grounded: false },
         ];
         let seen = PartsWire::new(0.337, sent).open();
         assert!((seen.steer - 0.337).abs() < 0.005 && seen.count == 2);
@@ -581,6 +586,10 @@ mod tests {
         assert!(last.shifted(&at(0.0, 5.2, 0.0)));
         assert!(last.shifted(&at(0.1, 5.0, 0.0)));
         assert!(last.shifted(&at(0.0, 5.0, 1.0)) && at(0.0, 5.0, 1.0).turning());
+        // Nor for wheels that creep on the spot, either way round.
+        for creep in [0.06, -0.2] {
+            assert!(!last.shifted(&at(0.0, 5.0, creep)) && !at(0.0, 5.0, creep).turning());
+        }
     }
 
     #[test]

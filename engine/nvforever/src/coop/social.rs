@@ -450,7 +450,8 @@ impl GameRule for Skip {
 
 /// A guest's vehicle seat request or driving input (`nvf_play::coop_vehicle_seats`):
 /// only to the host (table 0): Enter, Leave, DriveInput, a door or a cut-short door animation
-/// of their own; VehiclePose is host-only.
+/// of their own; the vehicles' poses and parts are host-only, and the reserved RiderWeight is
+/// refused until a host uses it.
 struct VehicleSeats;
 
 impl GameRule for VehicleSeats {
@@ -463,7 +464,8 @@ impl GameRule for VehicleSeats {
             None => Verdict::Drop(Reason::Rule("vehicle seats: unreadable")),
             Some(V::Enter { .. } | V::Leave { .. } | V::DriveInput { .. } | V::DoorIntent { .. }
                 | V::CancelMotion { .. }) => Verdict::Accept,
-            Some(V::Attachment { .. } | V::VehiclePose { .. } | V::DoorPlaced { .. } | V::Launch { .. } | V::Shove { .. }) => Verdict::Drop(Reason::HostOnly),
+            Some(V::Attachment { .. } | V::VehiclePose { .. } | V::DoorPlaced { .. } | V::Launch { .. } | V::Shove { .. }
+                | V::Parts { .. } | V::RiderWeight { .. }) => Verdict::Drop(Reason::HostOnly),
         }
     }
 }
@@ -1479,6 +1481,15 @@ mod tests {
             check_forms(&acts, 1, game::VEHICLE_SEATS, 0, launch.encode(), now),
             Verdict::Drop(Reason::HostOnly),
         );
+        let parts = SeatMsg::Parts { vehicle_id: 0x1234_5678, stamp_ms: 0, parts: Default::default() };
+        let weight = SeatMsg::RiderWeight { vehicle_id: 0x1234_5678, shift: 40 };
+        for refused in [parts, weight] {
+            assert_eq!(
+                check_forms(&acts, 1, game::VEHICLE_SEATS, 0, refused.encode(), now),
+                Verdict::Drop(Reason::HostOnly),
+                "{refused:?}"
+            );
+        }
         assert_eq!(check_forms(&acts, 1, game::VEHICLE_SEATS, 0, enter.clone(), now), Verdict::Accept);
         assert_eq!(check_forms(&acts, 1, game::VEHICLE_SEATS, 0, drive, now + Duration::from_secs(1)), Verdict::Accept);
         assert_eq!(check_forms(&acts, 1, game::VEHICLE_SEATS, 0, leave, now + Duration::from_secs(2)), Verdict::Accept);

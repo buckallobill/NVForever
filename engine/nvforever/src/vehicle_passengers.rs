@@ -31,6 +31,7 @@ use nvf_play::codemod_p2d::{
 };
 use nvf_play::codemod_ride::{
     bike_frame_from_rotation, bike_rotation_from_frame, pillion_world_pos_bevy, wheel_pose, RideMesh, RidePose, RideToggle,
+    STAND_LYING_UP,
 };
 use nvf_play::codemod_p2b::CameraLayerState;
 use nvf_play::control::{LayerPlacement, PlayerControl};
@@ -1364,7 +1365,7 @@ pub fn drive_passengers(
             }
         }
         ride.set_coop_guest(is_guest);
-        if !is_guest { ride.set_driven_elsewhere([]); }
+        if !is_guest { ride.set_stand_up_elsewhere([]); }
         if !is_host { ride.clear_remote_drivers(); }
     }
 
@@ -1874,6 +1875,12 @@ fn carried(point: [f32; 3], from: (Vec3, Quat), to: (Vec3, Quat)) -> [f32; 3] {
     (to.0 + to.1 * from.1.inverse() * (Vec3::from_array(point) - from.0)).to_array()
 }
 
+/// Whether a bike's side stand is up on a guest: somebody drives it, or it lies on the ground by
+/// the host's pose (`up` is its up axis, game space).
+fn stand_up(driven: bool, up: Vec3) -> bool {
+    driven || up.z < STAND_LYING_UP
+}
+
 /// Draw another game's bike at its replicated pose: the whole turn, lean included, as its
 /// seats and riders are placed.
 fn draw_remote_bike(root: &mut Transform, pos: [f32; 3], frame: Quat) {
@@ -2225,8 +2232,8 @@ fn handle_guest_coop_sync(
         }
     }
     if let Some(ride) = world_p.ride.as_deref_mut() {
-        ride.set_driven_elsewhere(vehicles.iter().filter_map(|v| match v.kind {
-            LiveVehicleRef::Bike(root) if state.seats.contains_key(&(v.vehicle_id, 0)) => Some(root),
+        ride.set_stand_up_elsewhere(vehicles.iter().filter_map(|v| match v.kind {
+            LiveVehicleRef::Bike(root) if stand_up(state.seats.contains_key(&(v.vehicle_id, 0)), v.up_game) => Some(root),
             _ => None,
         }));
     }
@@ -3245,6 +3252,14 @@ mod tests {
             assert!(((npc - marker).dot(frame * Vec3::Z) / UNITS_PER_M - 0.12).abs() < 0.01);
             assert!((root.rotation * Vec3::Y).distance(frame * Vec3::Y) < 1e-5);
         }
+    }
+
+    #[test]
+    fn a_guests_stand_follows_the_seat_and_the_hosts_pose() {
+        assert!(!stand_up(false, Vec3::Z), "parked");
+        assert!(!stand_up(false, Quat::from_rotation_y(0.157) * Vec3::Z), "leaning on it");
+        assert!(stand_up(true, Vec3::Z), "driven");
+        assert!(stand_up(false, Quat::from_rotation_y(1.4) * Vec3::Z), "lying there");
     }
 
     #[test]

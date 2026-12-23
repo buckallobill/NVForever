@@ -810,6 +810,9 @@ interface vehicle-motion {
     set-passenger-pose: func(handle: owned-handle, seat: u8, offset: vec3, yaw-node: string) -> result<vec3, error>;
     remote-seat: func(handle: owned-handle, peer: u8) -> result<option<u8>, error>;
     get-track-speeds: func(handle: owned-handle) -> result<track-speeds, error>;
+    /// The steering its driver gives it, -1 to 1, positive right, whichever player drives. 0
+    /// with nobody at the wheel.
+    get-steering: func(handle: owned-handle) -> result<f32, error>;
     set-pivot-target: func(handle: owned-handle, node: string, spec: pivot-target) -> result<f32, error>;
     set-pose: func(handle: owned-handle, pos: vec3, rot: option<tuple<f32, f32, f32, f32>>, worldspace: option<u32>) -> result<_, error>;
 
