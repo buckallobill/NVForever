@@ -147,6 +147,24 @@ pub(crate) fn seat_marker_name(index: usize) -> Option<&'static str> {
     ["seat_driver", "seat_passenger", "seat_rear_l", "seat_rear_r"].get(index).copied()
 }
 
+/// `NVF_INTERP_TRACE=1`: log every code-mod car as it is drawn, with the camera, once a frame,
+/// so a view can be measured against the car it sits in (a co-op guest's screen included).
+pub fn trace_drawn_cars(
+    frame: Res<bevy::diagnostic::FrameCount>,
+    state: Res<CodemodVehiclesRenderState>,
+    roots: Query<&Transform>,
+    cameras: Query<&Transform, With<nvf_play::PlayerCamera>>,
+) {
+    let Ok(camera) = cameras.single() else { return };
+    let camera = nvf_play::space::to_game(camera.translation);
+    for (token, rendered) in &state.vehicles {
+        let Ok(root) = roots.get(rendered.root) else { continue };
+        info!("car-trace frame={} token={} pos={:.3?} rot={:.6?} cam={:.3?}", frame.0, token.get(),
+            nvf_play::space::to_game(root.translation),
+            chassis_frame(root.rotation, rendered.model_rot).to_array(), camera);
+    }
+}
+
 /// Undo the asset's forward-axis correction, then convert Bevy axes back to game axes.
 pub(crate) fn chassis_frame(root: Quat, model: Quat) -> Quat {
     let y_to_z = Quat::from_rotation_x(std::f32::consts::FRAC_PI_2);

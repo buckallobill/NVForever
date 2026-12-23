@@ -1707,6 +1707,9 @@ fn register_codemod_asset_consumers(app: &mut App) {
             .after(nvf_play::PlaySet::Scripts)
             .run_if(nvf_play::codemods::host_active),
     );
+    if std::env::var_os("NVF_INTERP_TRACE").is_some_and(|v| v == "1") {
+        app.add_systems(Last, codemod_vehicles::trace_drawn_cars.run_if(nvf_play::codemods::host_active));
+    }
     app.add_systems(
         PostUpdate,
         vehicle_passengers::motion::draw
