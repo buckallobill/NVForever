@@ -5492,6 +5492,14 @@ fn clear_eye(from: Vec3, to: Vec3, hits: impl Iterator<Item = f32>, margin: f32)
     }
 }
 
+/// A rider or a thrown body has no weapon in hand, and the clips that would put it away do not run: forget that it was
+/// drawn. Kept, it put empty hands up as round a gun at the end of a get-up, then played a holster.
+fn forget_drawn_weapon(hands: &mut WeaponHands, wanted_out: bool) {
+    if !wanted_out {
+        *hands = WeaponHands::default();
+    }
+}
+
 /// Whether a mod's hide-head layer takes the head off this frame. The layer is set with the switch to
 /// first person, which a move of the view (`view_ease`) reaches only later: while the camera on the move
 /// is still out (`ease_body`), the body keeps its head.
@@ -6440,6 +6448,7 @@ fn drive_body(
         // The third-person body motion starts again from rest when the body is the player's.
         state.motion.third.reset();
         show_rigs(body, &mut commands, &mut visibility, Seen { body: true, head: death.third_person() || knock.ragdolled(), arms: true, weapon: true }, false, hidden);
+        forget_drawn_weapon(&mut state.motion.hands, control.weapon_out);
         return;
     }
     let (time, real) = time;
@@ -6576,6 +6585,7 @@ fn drive_body(
     // A general attachment locks the feet while the usual gun and pose-claim paths
     // continue to drive the body. Only the legacy vehicle path owns the whole rig.
     if passenger.is_none() && (ride.is_some() || (seat.seated && !seat.attached && furniture.0.is_none())) {
+        forget_drawn_weapon(&mut state.motion.hands, control.weapon_out);
         // Other vehicle seats have no pose. Ride rigs use world scale, including
         // the first-person arms, so changing FOV cannot pull hands off the bars.
         player.body_eye = ride.filter(|_| !third_view).map(|p| p.eye.to_array());
@@ -10276,3 +10286,18 @@ mod sequence_consumer_tests;
 #[cfg(test)]
 #[path="player_body/arm_gesture_tests.rs"]
 mod arm_gesture_tests;
+
+#[cfg(test)]
+mod drawn_weapon_tests {
+    use super::*;
+
+    #[test]
+    fn a_thrown_rider_forgets_the_drawn_weapon_unless_it_is_wanted_out() {
+        let drawn = WeaponHands { phase: WeaponPhase::Drawn, in_hand: true, ..default() };
+        let mut hands = drawn;
+        forget_drawn_weapon(&mut hands, true);
+        assert_eq!(hands, drawn);
+        forget_drawn_weapon(&mut hands, false);
+        assert_eq!(hands, WeaponHands::default());
+    }
+}
