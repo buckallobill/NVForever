@@ -966,6 +966,8 @@ const CRASH_CAM_NEAREST: f32 = 110.0;
 const CRASH_CAM_PAD: f32 = 30.0;
 /// Seconds a lower elevation stays clear before the camera comes down to it.
 const CRASH_CAM_LOWER_WAIT: f32 = 0.5;
+// A view this near the hips when the crash starts is the rider's own eyes (some 50 units), not the chase camera.
+const CRASH_CAM_INSIDE: f32 = 100.0;
 const CRASH_CAM_ROT_TAU: f32 = 0.08;
 
 /// How far to the side of a wreck the crash camera begins to rise over it.
@@ -1145,11 +1147,14 @@ impl CrashCamera {
         let side = (-self.throw_dir.y).atan2(-self.throw_dir.x);
         let out = Vec3::from_array(space::to_game(t.translation)) - above;
         let flat = out.truncate().length();
+        // Out of the rider's own eyes it is one cut to outside: sprung out of the head, the back filled the picture.
+        let inside = self.view.is_none()
+            && Vec3::from_array(space::to_game(t.translation)).distance(pelvis) < CRASH_CAM_INSIDE;
         let mut view = self.view.unwrap_or(CrashView {
             aim: above.to_array().map(Spring::at),
             over: Spring::default(),
             // From the rider's own eyes there is no side to come from.
-            turn: Spring::at(if flat > 30.0 { wrap_angle(out.y.atan2(out.x) - side) } else { 0.0 }),
+            turn: Spring::at(if flat > 30.0 && !inside { wrap_angle(out.y.atan2(out.x) - side) } else { 0.0 }),
             rise: Spring::at(out.z.atan2(flat).min(CRASH_CAM_STEEPEST)),
             reach: Spring::at(out.length()),
             goal: CRASH_CAM_RISE,
@@ -1187,10 +1192,16 @@ impl CrashCamera {
         if best.0 > view.goal || view.lower_for > CRASH_CAM_LOWER_WAIT {
             view.goal = best.0;
         }
+        if inside {
+            view.rise = Spring::at(view.goal);
+        }
         let lowering = view.goal < view.rise.at;
         let rise = view.rise.toward(view.goal, if lowering { 0.6 } else { 0.25 }, dt);
         let dir = along(rise);
         let room = Self::clear(phys, &filter, pivot, dir, blocks).max(CRASH_CAM_NEAREST);
+        if inside {
+            view.reach = Spring::at(room);
+        }
         let closing = room < view.reach.at;
         let reach = view.reach.toward(room, if closing { 0.1 } else { 0.35 }, dt);
         let mut eye = pivot + dir * reach;
@@ -1212,6 +1223,9 @@ impl CrashCamera {
                 lift = need;
             }
         }
+        if inside {
+            view.ground = Spring::at(lift);
+        }
         let rising = lift > view.ground.at;
         eye.z += view.ground.toward(lift, if rising { 0.05 } else { 0.3 }, dt);
         let eye_bevy = space::to_bevy(eye.to_array());
@@ -1219,7 +1233,8 @@ impl CrashCamera {
         if look.length_squared() > 1e-2 {
             let up = if look.normalize().y.abs() > 0.99 { Vec3::Z } else { Vec3::Y };
             let want = Transform::default().looking_to(look, up).rotation;
-            view.rot = view.rot.slerp(want, 1.0 - (-dt / CRASH_CAM_ROT_TAU).exp()).normalize();
+            let k = if inside { 1.0 } else { 1.0 - (-dt / CRASH_CAM_ROT_TAU).exp() };
+            view.rot = view.rot.slerp(want, k).normalize();
         }
         if eye_bevy.is_finite() && view.rot.is_finite() {
             self.view = Some(view);
@@ -9209,6 +9224,28 @@ mod tests {
         assert!(offset.x < -200.0 && offset.z > 80.0, "{offset:?}");
         let to_pelvis = (space::to_bevy(pelvis) - view.translation).normalize();
         assert!((view.rotation * Vec3::NEG_Z).dot(to_pelvis) > 0.999);
+    }
+
+    #[test]
+    fn crash_camera_leaves_the_riders_eyes_in_one_cut() {
+        let mut phys = PhysState::default();
+        let crash = RideCrash {
+            pose: RidePose::default(),
+            root: Entity::PLACEHOLDER,
+            pivot: [0.0; 3],
+            angvel: [0.0; 3],
+            chassis: None,
+            push_dir: [1.0, 0.0, 0.0],
+            throw_dir: [1.0, 0.0],
+        };
+        let mut cam = CrashCamera::new(&crash);
+        let pelvis = [0.0, 0.0, 40.0];
+        let mut view = Transform::from_translation(space::to_bevy([10.0, 0.0, 90.0]));
+        cam.update(&mut phys, pelvis, &[], 0.016, &mut view);
+        let first = Vec3::from_array(space::to_game(view.translation));
+        assert!(first.x < -200.0, "{first:?}");
+        cam.update(&mut phys, pelvis, &[], 0.016, &mut view);
+        assert!(Vec3::from_array(space::to_game(view.translation)).distance(first) < 2.0);
     }
 
     #[test]
