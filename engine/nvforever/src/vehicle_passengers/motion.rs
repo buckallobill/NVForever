@@ -572,6 +572,16 @@ pub(crate) fn draw(
                             let (_, rig) = rigs.get(root).ok()?;
                             rig.nodes.get(*rig.skel.by_name.get(name)?).copied()
                         };
+                        // Posed at this frame's time: advanced after the pose, each picture moved by the frame
+                        // before it (a 7 ms frame as far as a 33 ms one).
+                        let before = active.elapsed;
+                        active.elapsed += time.delta_secs() / if active.settling { r.edge } else { 1.0 };
+                        // A door already swinging shut is not pulled open again.
+                        if !active.entering && !active.settling && keyed.is_none() && before <= r.leave && r.panel.is_some()
+                            && in_doorway(v, r.outside, old.pose.hip)
+                        {
+                            active.elapsed = active.elapsed.min(r.leave);
+                        }
                         let followed = keyed.and_then(|m|
                             follow(&active, m, &mut pose, v, r, &bone, &parents, &mut transforms, &mut history));
                         let by_keys = followed.is_some();
@@ -584,15 +594,7 @@ pub(crate) fn draw(
                         let duration = if active.entering { r.enter }
                             else if active.settling || by_keys { r.leave }
                             else { r.leave + SHUT_AFTER };
-                        if active.elapsed < duration {
-                            let before = active.elapsed;
-                            active.elapsed += time.delta_secs() / if active.settling { r.edge } else { 1.0 };
-                            // A door already swinging shut is not pulled open again.
-                            if !active.entering && !active.settling && !by_keys && before <= r.leave && r.panel.is_some()
-                                && in_doorway(v, r.outside, pose.hip)
-                            {
-                                active.elapsed = active.elapsed.min(r.leave);
-                            }
+                        if before < duration {
                             travel = Some(active);
                         }
                     }
@@ -622,6 +624,36 @@ pub(crate) fn draw(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_first_picture_of_a_way_in_is_already_on_its_way() {
+        use bevy::ecs::system::RunSystemOnce;
+        let mut world = World::new();
+        world.init_resource::<Time>();
+        world.init_resource::<History>();
+        let (stood, sat) = (Vec3::new(0.0, 60.0, 0.0), Vec3::new(50.0, 80.0, 0.0));
+        let bike = world.spawn((Transform::IDENTITY, Routes(BTreeMap::from([(0, Route::KEYED)])))).id();
+        let root = world.spawn(Transform::from_translation(stood)).id();
+        let pelvis = world.spawn((Transform::IDENTITY, ChildOf(root))).id();
+        let skel = Arc::new(nvf_assets::actor::PreparedSkeleton {
+            by_name: std::collections::HashMap::from([("Bip01 Pelvis".to_string(), 1)]),
+            ..Default::default()
+        });
+        world.entity_mut(root).insert(ActorRig { reference: 0x100, base: 0, body: 0, skeleton: String::new(), skel, nodes: vec![root, pelvis], base_scale: 1.0 });
+        let mut state = VehiclePassengersState::default();
+        state.peer_refs.insert(1, 0x100);
+        state.motion.vehicles.insert(7, Vehicle { root: bike, origin: Vec3::ZERO, frame: Quat::IDENTITY, speed: 0.0, ride: true });
+        world.insert_resource(state);
+        world.run_system_once(draw).unwrap();
+        world.run_system_once(restore).unwrap();
+        world.resource_mut::<VehiclePassengersState>().seats.insert((7, 0), VehicleOccupant::Player(1));
+        world.get_mut::<Transform>(root).unwrap().translation = sat;
+        world.resource_mut::<Time>().advance_by(std::time::Duration::from_millis(33));
+        world.run_system_once(draw).unwrap();
+        let drawn = world.get::<Transform>(root).unwrap().translation;
+        assert!(drawn.distance(stood) > 0.001, "still where it stood after 33 ms: {drawn}");
+        assert!(drawn.distance(sat) > 1.0, "not there yet: {drawn}");
+    }
 
     #[test]
     fn the_way_off_a_seat_leaves_a_ragdolled_body_alone() {

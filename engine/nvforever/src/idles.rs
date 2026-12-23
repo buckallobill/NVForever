@@ -1053,7 +1053,7 @@ pub(crate) fn install_player_clock(app: &mut App) {
         .before(nvf_play::player::BodySet));
 }
 
-fn advance_player(time: Res<Time>, mut pi: ResMut<PlayerIdles>, script: Option<Res<ScriptState>>) {
+pub(crate) fn advance_player(time: Res<Time>, mut pi: ResMut<PlayerIdles>, script: Option<Res<ScriptState>>) {
     let dt = time.delta_secs().min(0.1);
     // A script's menu holds the idles, as in [`drive`]; the body at a menu played in the world goes on.
     let held = script.as_deref().and_then(|s| s.rt.as_ref()).is_some_and(|rt| rt.game.menu.is_some() && !rt.game.world_runs_in_menu);

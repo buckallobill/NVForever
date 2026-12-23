@@ -179,6 +179,8 @@ impl Fixture {
         // seat constraint, then PlayerPlugin's normal Update runs its private step.
         // Startup is deliberately not run: all owned resources/rigs are ready above.
         w.run_system_once(crate::idles::drive).unwrap();
+        // The player's idle clips move on before the body is posed from them.
+        w.run_system_once(crate::idles::advance_player).unwrap();
         w.run_system_once(drive_body).unwrap();
         w.run_schedule(Update);
     }
