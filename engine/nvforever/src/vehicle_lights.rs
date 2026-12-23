@@ -594,6 +594,23 @@ fn headlight_spec(mode: HeadlightMode, is_bike: bool) -> Option<(LightSpec, f32)
     }
 }
 
+/// A rear lamp with the sun `day` up (0 none, 1 broad day). [design] By day it shows in its lens: what it cast on the
+/// ground at full strength was a flat red patch on the grass.
+fn by_day(mut spec: LightSpec, day: f32) -> LightSpec {
+    let LightSpec::Spot { brightness, .. } = &mut spec;
+    *brightness *= 1.0 - 0.9 * day;
+    spec
+}
+
+/// The sun's part for [`by_day`]: none indoors, all of it from 14 degrees up. In quarters, for a lamp of a new
+/// strength is made anew.
+fn sun_up(sky: Option<&crate::sky::SkyState>) -> f32 {
+    sky.filter(|s| s.interior.is_none()).map_or(0.0, |s| {
+        let (height, _) = crate::sky::sun_height_and_fade(s);
+        ((height / 0.25).clamp(0.0, 1.0) * 4.0).round() / 4.0
+    })
+}
+
 fn tail_spec(mask: u8) -> Option<LightSpec> {
     if mask & vehicle_light_mask::BRAKE != 0 {
         Some(LightSpec::Spot {
@@ -638,6 +655,7 @@ pub struct VehicleLightInputs<'w, 's> {
     bridge2d: Option<Res<'w, Phase2dBridge>>,
     vehicles2d: Option<Res<'w, CodemodVehiclesRenderState>>,
     ride: Option<Res<'w, RideToggle>>,
+    sky: Option<Res<'w, crate::sky::SkyState>>,
     toggle: Option<ResMut<'w, VehicleLightToggle>>,
     ride_meshes: Query<'w, 's, (
         Entity,
@@ -954,7 +972,8 @@ pub fn sync_vehicle_lights(
         // Rear lamps aim backwards, pitched down.
         let rear_dir = (-v.fwd * REAR_PITCH_RAD.cos() + v.up * REAR_PITCH_RAD.sin()).normalize_or(-v.fwd);
         let rear_tf = |pos: Vec3| Transform::from_translation(pos).looking_to(rear_dir, v.up);
-        if let Some(spec) = tail_spec(mask) {
+        let day = sun_up(inputs.sky.as_deref());
+        if let Some(spec) = tail_spec(mask).map(|spec| by_day(spec, day)) {
             if v.is_bike {
                 let wheel_gt = v.bike_wheel_r.and_then(|e| queries.globals.get(e).ok())
                     .map(|part| moved_part(v.moved, part));
@@ -991,7 +1010,7 @@ pub fn sync_vehicle_lights(
             }
         }
 
-        if let Some(spec) = reverse_spec(mask) {
+        if let Some(spec) = reverse_spec(mask).map(|spec| by_day(spec, day)) {
             if v.tail_l.is_some() || v.tail_r.is_some() {
                 let right = v.fwd.cross(v.up);
                 for (i, slot, mount, inward) in [
@@ -1191,6 +1210,12 @@ mod tests {
         }
         assert!(matches!(reverse_spec(vehicle_light_mask::REVERSE), Some(LightSpec::Spot { .. })));
         assert!(tail_spec(0).is_none());
+        // By day next to nothing is cast; at night all of it.
+        let brake = tail_spec(vehicle_light_mask::BRAKE).unwrap();
+        assert_eq!(by_day(brake, 0.0), brake);
+        let LightSpec::Spot { brightness, .. } = by_day(brake, 1.0);
+        assert!(brightness < 0.1 * BRAKE_BRIGHTNESS + 1e-4, "{brightness}");
+        assert_eq!(sun_up(None), 0.0);
         // Aimed backwards and down.
         const { assert!(REAR_PITCH_RAD < 0.0) };
     }
