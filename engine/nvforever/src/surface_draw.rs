@@ -11,6 +11,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
 
+use bevy::asset::embedded_asset;
 use bevy::camera::visibility::{NoFrustumCulling, VisibilityRange};
 use bevy::ecs::system::SystemParam;
 use bevy::light::NotShadowCaster;
@@ -62,6 +63,7 @@ pub(crate) struct SurfaceDrawPlugin;
 
 impl Plugin for SurfaceDrawPlugin {
     fn build(&self, app: &mut App) {
+        embed(app);
         let room = Room::default();
         app.add_plugins((material::plugin, marks::plugin)).init_resource::<SurfaceDraw>().insert_resource(room.clone()).add_systems(
             Update,
@@ -80,6 +82,11 @@ impl Plugin for SurfaceDrawPlugin {
             .add_systems(ExtractSchedule, prefer_looks.after(MaterialExtractionSystems).before(late_sweep_material_instances))
             .add_systems(Render, measure_room.run_if(|room: Res<Room>| room.get() == Room::ASKED).in_set(RenderSystems::PrepareResources));
     }
+}
+
+/// Here and not in `marks`: a path with `..` is kept as it is written, and nothing finds it.
+fn embed(app: &mut App) {
+    embedded_asset!(app, "surface_mark.wesl");
 }
 
 /// Whether the look material fits this graphics card. Its shader reads up to five pictures more
@@ -831,6 +838,19 @@ mod tests {
         let node = world.spawn((Name::new("door"), turned, ChildOf(root))).id();
         let door = world.spawn((RestFromMesh(hinge.to_matrix()), Mesh3d(door), Transform::IDENTITY, GlobalTransform::from(at) * turned, ChildOf(node))).id();
         (world, root, door)
+    }
+
+    #[test]
+    fn the_mark_shader_is_found_under_the_name_it_is_asked_by() {
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, AssetPlugin::default())).init_asset::<Shader>().init_asset_loader::<bevy::shader::ShaderLoader>();
+        embed(&mut app);
+        let shader: Handle<Shader> = app.world().resource::<AssetServer>().load(marks::SHADER);
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while !app.world().resource::<Assets<Shader>>().contains(shader.id()) {
+            assert!(std::time::Instant::now() < end, "not there");
+            app.update();
+        }
     }
 
     #[test]

@@ -6,7 +6,7 @@
 
 use std::collections::HashMap;
 
-use bevy::asset::{embedded_asset, RenderAssetUsages};
+use bevy::asset::RenderAssetUsages;
 use bevy::mesh::{Indices, PrimitiveTopology, VertexAttributeValues};
 use bevy::mesh::MeshVertexBufferLayoutRef;
 use bevy::pbr::{ExtendedMaterial, MaterialExtension, MaterialExtensionKey, MaterialExtensionPipeline};
@@ -16,6 +16,9 @@ use bevy::shader::ShaderRef;
 use nvf_play::codemod_p2a::fnv_codemod::surface::Mark;
 
 use super::rest::{triangles, Vertices};
+
+/// Embedded by [`super::embed`].
+pub(super) const SHADER: &str = "embedded://nvforever/surface_mark.wesl";
 
 pub(super) type MarkMaterial = ExtendedMaterial<StandardMaterial, MarkExt>;
 
@@ -73,7 +76,7 @@ impl MaterialExtension for MarkExt {
     }
 
     fn fragment_shader() -> ShaderRef {
-        "embedded://nvforever/surface_mark.wesl".into()
+        SHADER.into()
     }
 
     // The surface under it is in the depth and the shadows already.
@@ -87,7 +90,6 @@ impl MaterialExtension for MarkExt {
 }
 
 pub(super) fn plugin(app: &mut App) {
-    embedded_asset!(app, "../surface_mark.wesl");
     app.add_plugins(MaterialPlugin::<MarkMaterial>::default());
 }
 
@@ -199,7 +201,8 @@ mod tests {
 
     fn floats<const N: usize>(mesh: &Mesh, what: bevy::mesh::MeshVertexAttribute) -> Vec<[f32; N]> {
         let values = mesh.attribute(what).expect("attribute");
-        values.get_bytes().chunks_exact(N * 4).map(|v| std::array::from_fn(|i| f32::from_le_bytes([v[i * 4], v[i * 4 + 1], v[i * 4 + 2], v[i * 4 + 3]]))).collect()
+        let all: Vec<f32> = values.get_bytes().as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect();
+        all.as_chunks::<N>().0.to_vec()
     }
 
     #[test]
