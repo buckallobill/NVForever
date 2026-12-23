@@ -734,7 +734,7 @@ pub fn enforce_locks(
 /// (IsSneaking) every frame; movement is told by detection (`nvforever` `detection.rs`).
 /// First JIP's ToggleFirstPerson and TogglePlayerSneaking take effect
 /// (`fnv_game::nvse_gaps`), and the scripted draws and holsters (`fnv_game::nvse_hud`).
-pub fn tell_scripts(mut control: ResMut<PlayerControl>, mut script: Option<ResMut<crate::script::ScriptState>>, mut held_sneak: Option<ResMut<HeldSneakInput>>, mut weapon: Option<ResMut<crate::combat::WeaponAnim>>) {
+pub fn tell_scripts(mut control: ResMut<PlayerControl>, mut script: Option<ResMut<crate::script::ScriptState>>, mut held_sneak: Option<ResMut<HeldSneakInput>>, mut weapon: Option<ResMut<crate::combat::WeaponAnim>>, (pip, layers): (Option<Res<crate::pipboy::PipBoy>>, Option<Res<crate::codemod_p2b::CameraLayerState>>)) {
     let Some(rt) = script.as_deref_mut().and_then(|s| s.rt.as_mut()) else { return };
     let g = &mut rt.game;
     if let Some(first) = g.gaps.view_request.take() {
@@ -760,7 +760,10 @@ pub fn tell_scripts(mut control: ResMut<PlayerControl>, mut script: Option<ResMu
     }
     g.gaps.always_run = control.always_run;
     // The player's own view: a conversation's close-up does not change what scripts see.
-    g.set_first_person(!PlayerControl { talk_camera: 0.0, talk_orbit: false, ..*control }.third_person_view());
+    // While mod camera layers rest under the Pip-Boy, scripts keep the view those layers
+    // answer to: the Pip-Boy's own change of view is not the player's.
+    let behind = pip.as_deref().filter(|_| layers.as_deref().is_some_and(crate::codemod_p2b::CameraLayerState::keeps_pose_layers)).and_then(crate::pipboy::PipBoy::view_behind);
+    g.set_first_person(behind.map_or_else(|| !PlayerControl { talk_camera: 0.0, talk_orbit: false, ..*control }.third_person_view(), |pov| pov == Pov::First));
     let mut m = g.motion(fnv_sim::FormId::PLAYER_REF);
     if m.sneaking != control.sneak {
         m.sneaking = control.sneak;

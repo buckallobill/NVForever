@@ -822,10 +822,25 @@ impl Default for CameraLayerSpec {
     }
 }
 
+/// The furthest a layer's eye may be from the feet and still be the body's eye, game units.
+const MAX_EYE_FROM_FEET: f32 = 300.0;
+
+/// Rest the mod layers while the full Pip-Boy has the view. Before the frame's systems, so
+/// the body, the camera and the visibility mask all see the same answer.
+fn rest_camera_layers(pip: Option<Res<crate::pipboy::PipBoy>>, layers: Option<ResMut<CameraLayerState>>) {
+    if let Some(mut layers) = layers {
+        layers.set_resting(pip.is_some_and(|p| p.has_the_view()));
+    }
+}
+
 /// Scoped layered camera modifiers (`place_camera` pose overrides + cosmetic roll/FOV/trauma).
 #[derive(Resource, Debug, Default)]
 pub struct CameraLayerState {
     pose_layers: BTreeMap<ModLayerKey, CameraPoseLayer>,
+    /// The full Pip-Boy has the view: the pose and body-visibility layers rest, kept.
+    resting: bool,
+    /// Where the layers put the player's own eye, from the feet (`note_eye`).
+    eye_offset: Option<[f32; 3]>,
     visibility: BodyVisibility,
     /// Each pose layer's writes by the step they answer, so the drawn camera can sit between
     /// the steps ([`CameraLayerState::resolve_pose_drawn`]). `pose_layers` stays the newest.
@@ -853,8 +868,37 @@ impl CameraLayerState {
             && self.trauma.is_empty()
     }
 
+    /// Whether mod pose layers have a say in the view now: none while they rest.
     pub fn has_pose_overrides(&self) -> bool {
+        !self.resting && !self.pose_layers.is_empty()
+    }
+
+    /// While the full Pip-Boy has the view, pose and body-visibility layers rest without
+    /// being removed. Movement locks and cosmetic layers stay.
+    pub(crate) fn set_resting(&mut self, resting: bool) {
+        self.resting = resting;
+    }
+
+    /// Whether any pose layer is kept, resting or not.
+    pub(crate) fn keeps_pose_layers(&self) -> bool {
         !self.pose_layers.is_empty()
+    }
+
+    /// A pose layer with `override_pos` and hide-head visibility says where the player's own
+    /// eye is (at weight 0 it says only that). Kept from the feet, so it rides along.
+    pub(crate) fn note_eye(&mut self, feet: [f32; 3]) {
+        self.eye_offset = self.pose_layers.iter()
+            .filter(|(_, l)| l.body_visibility == BodyVisibility::HideHead)
+            .filter_map(|(k, l)| l.override_pos.map(|at| ((l.priority, l.weight > 0.0, l.load_ordinal, k), at)))
+            .max_by(|a, b| a.0.cmp(&b.0))
+            .map(|(_, at)| std::array::from_fn::<f32, 3, _>(|i| at[i] - feet[i]))
+            // A camera far from the body is not the body's eye.
+            .filter(|o| o.iter().map(|v| v * v).sum::<f32>() < MAX_EYE_FROM_FEET * MAX_EYE_FROM_FEET);
+    }
+
+    /// The eye the resting layers gave, from the feet.
+    pub fn resting_eye(&self) -> Option<[f32; 3]> {
+        self.eye_offset.filter(|_| self.resting)
     }
 
     /// Changes whenever a mod writes a pose layer, even with the same values.
@@ -1057,6 +1101,9 @@ impl CameraLayerState {
 
     /// Resolve pose-solver overrides deterministically in ascending `(priority, load_ordinal, owner, name)`.
     pub fn resolve_pose(&self, base_distance: f32) -> ResolvedCameraPose {
+        if self.resting {
+            return ResolvedCameraPose::default();
+        }
         Self::resolve_layers(&self.pose_layers, base_distance)
     }
 
@@ -1074,6 +1121,9 @@ impl CameraLayerState {
     /// extrapolated), so the camera moves evenly with the player and the mod's rig instead of
     /// stepping with the mod's ticks. Layers without stamped writes are as written.
     pub fn resolve_pose_drawn(&self, base_distance: f32, clock: Option<TickClock>) -> ResolvedCameraPose {
+        if self.resting {
+            return ResolvedCameraPose::default();
+        }
         let Some(clock) = clock else { return self.resolve_pose(base_distance) };
         let time = clock.render_time();
         let drawn: BTreeMap<ModLayerKey, CameraPoseLayer> = self
@@ -1182,6 +1232,9 @@ impl CameraLayerState {
 
     /// Resolve effective opt-in player body visibility override across active camera layers.
     pub fn resolved_body_visibility(&self) -> BodyVisibility {
+        if self.resting {
+            return BodyVisibility::Inherit;
+        }
         self.visibility
     }
 
@@ -2245,6 +2298,7 @@ impl Plugin for CodemodPhase2bPlugin {
                     .before(apply_camera_cosmetics)
                     .run_if(crate::codemods::host_active_or_standalone),
             )
+            .add_systems(PreUpdate, rest_camera_layers)
             .add_systems(OnExit(PlayState::Playing), clear_body_visibility_on_exit);
         if std::env::var_os("NVF_INTERP_TRACE").is_some_and(|v| v == "1") {
             app.add_systems(Last, trace_drawn_camera);
@@ -2263,6 +2317,9 @@ fn commit_camera_layer_ticks(
     mut cameras: Query<&mut Transform, With<PlayerCamera>>,
 ) {
     let (Some(mut layers), Some(mut phys)) = (layers, phys) else { return };
+    if let Some(player) = player.as_deref().filter(|_| !layers.resting) {
+        layers.note_eye(player.feet);
+    }
     // The scripts take a step's movement-tick the frame after the step: what they wrote now
     // answers the steps up to the end of the last frame.
     if !layers.has_pose_overrides() {
@@ -3981,6 +4038,27 @@ fn drive_phase2b_play(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn layers_rest_under_the_pipboy_and_come_back() {
+        let mut layers = CameraLayerState::default();
+        let chase = CameraLayerSpec { override_pos: Some([-170.0, 0.0, 140.0]), lock_player_movement: true, ..Default::default() };
+        let eye = CameraLayerSpec { weight: 0.0, override_pos: Some([10.0, 0.0, 60.0]), body_visibility: BodyVisibility::HideHead, ..Default::default() };
+        assert!(layers.set_layer("horse", "chase", chase));
+        assert!(layers.set_layer("horse", "eye", eye));
+        layers.note_eye([0.0, 0.0, 10.0]);
+        let before = layers.resolve_pose(150.0);
+        assert_eq!(layers.resting_eye(), None);
+        layers.set_resting(true);
+        assert!(!layers.has_pose_overrides() && layers.keeps_pose_layers());
+        assert_eq!(layers.resolve_pose(150.0), ResolvedCameraPose::default());
+        assert_eq!(layers.resolved_body_visibility(), BodyVisibility::Inherit);
+        assert!(layers.locks_player_movement(), "the movement lock stays");
+        assert_eq!(layers.resting_eye(), Some([10.0, 0.0, 50.0]));
+        layers.set_resting(false);
+        assert_eq!(layers.resolve_pose(150.0), before);
+        assert!(layers.has_pose_overrides());
+    }
     use fnv_world::sky::RegionWeather;
 
     #[test]

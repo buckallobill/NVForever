@@ -6944,7 +6944,16 @@ fn drive_body(
     if let Some(l) = body.first.as_ref().map(|f| f.sights_line) {
         m.sights_peak = [m.sights_peak[0].max(l.gun_off_hold), m.sights_peak[1].max(l.arms_off_hold)];
     }
-    let first_eye = first.map(|(e, _)| e);
+    let mut first_eye = first.map(|(e, _)| e);
+    // While mod camera layers rest under the full Pip-Boy, the arms and the view go to the
+    // eye those layers gave (a rider's, not a body standing on the saddle).
+    let rest_eye = layers.as_deref().and_then(|l| l.resting_eye()).map(|o| Vec3::from_array(player.feet) + Vec3::from_array(o));
+    if let (Some(want), Some(f), Some(e)) = (rest_eye, body.first.as_ref(), first_eye) {
+        first_eye = transforms.get_mut(f.root).map_or(first_eye, |mut root| {
+            root.translation += want - e;
+            Some(want)
+        });
+    }
     // The steps of the phase the rig's movement clips just advanced, for the exit summary.
     if let Some(phase) = body.first.as_ref().map(|f| f.animator.phase) {
         m.steps.update(dt, phase, m.speed, fast, !third_view && !m.falling && stance == Stance::Stand && m.speed > 20.0);
@@ -7046,7 +7055,7 @@ fn drive_body(
         }
         Some(e)
     });
-    player.body_eye = eye.map(|e| e.to_array());
+    player.body_eye = rest_eye.or(eye).map(|e| e.to_array());
     // Test aid: one line a frame of the first-person motion (`MotionTrace`).
     if trace.wanted() {
         let left = body.first.as_ref().and_then(|f| {

@@ -393,6 +393,17 @@ impl PipBoy {
         self.manual_pose
     }
 
+    /// Whether the full Pip-Boy has the view, from the start of the raise to the end of the
+    /// lowering. Not the live glance, the hidden warm-up or the screen menu.
+    pub fn has_the_view(&self) -> bool {
+        !self.live && self.warming.is_none() && self.phase != Phase::Down && self.frame == Frame::Device
+    }
+
+    /// The view the player had before the full Pip-Boy took it.
+    pub fn view_behind(&self) -> Option<Pov> {
+        self.saved_pov.filter(|_| self.has_the_view())
+    }
+
     /// Whether to draw the Pip-Boy, including hidden warming [design: nvforever/pipboy_arm.rs].
     pub fn shown(&self) -> bool {
         self.warming.is_some() || self.phase != Phase::Down
