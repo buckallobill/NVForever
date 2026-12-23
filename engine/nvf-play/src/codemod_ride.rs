@@ -1439,7 +1439,7 @@ impl RideToggle {
         }
     }
 
-    /// Whether the local player is currently seated on a motorcycle's pillion seat.
+    /// Who drives the bike the local player sits behind.
     pub fn set_pillion_driver(&mut self, actor: Option<u32>) {
         self.pillion_driver = actor;
     }
@@ -1455,6 +1455,7 @@ impl RideToggle {
         Some((self.chassis.get(&root).copied(), self.pillion_driver))
     }
 
+    /// Whether the local player is currently seated on a motorcycle's pillion seat.
     pub fn local_pillion_root(&self) -> Option<Entity> {
         self.local_pillion
     }
