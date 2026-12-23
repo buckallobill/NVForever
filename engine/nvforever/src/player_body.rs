@@ -2195,6 +2195,11 @@ pub struct PlayerBody {
     /// The first-person arms are posed on the seat the player rides this frame, and stay on it
     /// when an attached camera moves ([`carry_arms_with_camera`]).
     seat_arms: bool,
+    /// The seat whose grips the first-person arms were last seen on.
+    arms_seat: Option<nvf_play::codemod_ride::RidePose>,
+    /// Getting off: the seat just left while the view moves away from it, and the seconds since. The arms stay on
+    /// its grips for [`ARMS_LEAVE`] of them.
+    arms_left: Option<(nvf_play::codemod_ride::RidePose, f32)>,
     /// The rigs posed on a code-mod car's seat this frame, until the one to draw is chosen
     /// by the placed camera ([`ride::show_drawn_car_view`]).
     car_view: Option<CarView>,
@@ -5576,10 +5581,34 @@ const BODY_WHOLE_LEAST: f32 = 100.0;
 const ARMS_NEAR: f32 = 6.0;
 const ARMS_BACK: f32 = 12.0;
 
+/// Seconds the first-person arms stay on a seat's grips after the player leaves it, fading.
+const ARMS_LEAVE: f32 = 0.1;
+/// On a move out from the eyes the body begins to show this far from its head.
+const LEAVE_FROM: f32 = 45.0;
+
 /// The dither step of the arms and weapon the player sees as their own, the camera `far` units from seeing as the
 /// player does while the view is on the move: from behind they fill the picture.
 fn own_rig_step(far: Option<f32>) -> u8 {
     far.map_or(crate::fade::STEPS, |far| crate::fade::step((ARMS_BACK - far) / (ARMS_BACK - ARMS_NEAR)))
+}
+
+/// How far `p` is from seeing as the player does: from the eyes, or from the drawn head, where a saddle's
+/// first-person view sits, well under the eye of a body standing on the saddle.
+fn off_eye(p: Vec3, eye: Vec3, head: Option<Vec3>) -> f32 {
+    head.map_or(p.distance(eye), |h| p.distance(h).min(p.distance(eye)))
+}
+
+/// Whether the move under way (`ends`) goes out from the player's eyes to a view outside, as it found when it
+/// started (`was`). The body then comes in sooner ([`leave_step`]).
+fn leaving_eye(was: bool, eye: Vec3, head: Option<Vec3>, ends: Option<(Vec3, Vec3)>) -> bool {
+    let near = nvf_play::view_ease::NEAR_EYE;
+    ends.is_some_and(|(from, to)| off_eye(to, eye, head) >= near && (was || off_eye(from, eye, head) < near))
+}
+
+/// On a move out from the eyes, the least of the body drawn with the camera `far` units from its head: an empty
+/// seat is seen for no longer than it has to be, and a head or back that near is still mostly holes.
+fn leave_step(far: f32) -> u8 {
+    crate::fade::step((far - LEAVE_FROM) / (BODY_WHOLE_LEAST - LEAVE_FROM))
 }
 
 /// The one dither step (`fade.rs`) of everything of the player's body a camera sees, arms, clothes, hat and weapon
@@ -5588,9 +5617,7 @@ fn own_rig_step(far: Option<f32>) -> u8 {
 /// move that stays at the eyes (a weapon drawn in the saddle) takes nothing away.
 fn own_body_step(at: Vec3, eye: Vec3, head: Option<Vec3>, ends: Option<(Vec3, Vec3)>, own_view: bool) -> u8 {
     let near = nvf_play::view_ease::NEAR_EYE;
-    // How far a place is from seeing as the player does: from the eyes, or from the drawn head, where a saddle's
-    // first-person view sits, well under the eye of a body standing on the saddle.
-    let off = |p: Vec3| head.map_or(p.distance(eye), |h| p.distance(h).min(p.distance(eye)));
+    let off = |p: Vec3| off_eye(p, eye, head);
     let reach = ends.map_or(BODY_WHOLE, |(from, to)| off(from).max(off(to)));
     if own_view && reach < near {
         return crate::fade::STEPS;
@@ -5613,8 +5640,10 @@ fn fade_own_body(
     cameras: Query<&Transform, With<nvf_play::PlayerCamera>>,
     bones: Query<&GlobalTransform>,
     mut meshes: Query<(Option<&RenderLayers>, &mut bevy::camera::visibility::VisibilityRange)>,
+    mut leaving: Local<bool>,
 ) {
     let (Some(control), Some(player), Some(body)) = (control, player, body) else { return };
+    let held = body.arms_left.map(|(_, age)| age);
     let (Some(body), Ok(camera)) = (body.body.as_ref(), cameras.single()) else { return };
     // The ask too: a seat left late in the frame shows the body to a camera still at the eye.
     let moving = control.ease_body.is_some() || ease.as_ref().is_some_and(|e| e.busy());
@@ -5622,8 +5651,12 @@ fn fade_own_body(
     let step = if moving {
         let head = body.third.head.and_then(|h| bones.get(body.third.animator.nodes[h]).ok()).map(|g| g.translation());
         let own_view = !control.third_person_view() && control.ease_body != Some(true);
-        own_body_step(at, eye, head, ease.as_ref().and_then(|e| e.ends()), own_view)
+        let ends = ease.as_ref().and_then(|e| e.ends());
+        *leaving = leaving_eye(*leaving, eye, head, ends);
+        let step = own_body_step(at, eye, head, ends, own_view);
+        if *leaving { step.max(leave_step(at.distance(head.unwrap_or(eye)))) } else { step }
     } else {
+        *leaving = false;
         crate::fade::STEPS
     };
     let third = &body.third;
@@ -5634,7 +5667,11 @@ fn fade_own_body(
         range.set_if_neq(crate::fade::drawn(if seen { step } else { crate::fade::STEPS }));
     }
     // The first-person rig, shown or about to be.
-    let step = own_rig_step(ease.as_ref().filter(|e| e.moving()).map(|e| e.from_eye(at, eye)));
+    let step = match held {
+        // Still on the grips just left: gone before the camera has moved far enough to see their ends.
+        Some(age) if age < ARMS_LEAVE => crate::fade::step(1.0 - age / ARMS_LEAVE),
+        _ => own_rig_step(ease.as_ref().filter(|e| e.moving()).map(|e| e.from_eye(at, eye))),
+    };
     if let Some(first) = body.first.as_ref() {
         for entity in first.drawn.iter().map(|d| d.entity).chain(first.weapon_parts.iter().map(|p| p.entity)) {
             let Ok((_, mut range)) = meshes.get_mut(entity) else { continue };
@@ -6259,6 +6296,8 @@ fn drive_body(
     state.ridden = None;
     state.car_arms = None;
     state.seat_arms = false;
+    // Taken up by the walking branch alone: any other drops it.
+    let left_seat = state.arms_seat.take();
     state.car_view = None;
     state.carry_shot = false;
     // A layer eye must not pull the seated root back under the vanilla arms camera.
@@ -6556,6 +6595,8 @@ fn drive_body(
         if either {
             first &= !third_view;
         }
+        state.arms_seat = ride.filter(|_| first);
+        state.arms_left = None;
         let body_check = body_check.filter(|_| third);
         log_ride(if third { Some(&body.third) } else if first { body.first.as_ref() } else { None }, body_check);
         show_rigs(body, &mut commands, &mut visibility, Seen { body: third, head: third, arms: third, weapon: false }, first, hidden);
@@ -7536,7 +7577,32 @@ fn drive_body(
         Some((_, _, None)) => (Seen { body: true, head: true, arms: true, weapon: false }, false),
         _ => walk,
     };
-    show_rigs(body, &mut commands, &mut visibility, seen, first_shown, hidden);
+    // Getting off: the arms stay on the seat's grips as the view leaves them, fading (`fade_own_body`), and the
+    // body is let in from where it sits. Dropped at once, they left a bike's bars bare.
+    if let Some(p) = left_seat {
+        state.arms_left = Some((p, 0.0));
+    }
+    state.arms_left = state.arms_left
+        .map(|(p, age)| (p, age + dt))
+        .filter(|_| control.ease_body.is_some() && !hidden && !knock.hides_first_person());
+    let held = state.arms_left.filter(|&(_, age)| age < ARMS_LEAVE);
+    state.seat_arms = held.is_some();
+    let seen = if state.arms_left.is_some() && control.third_person_view() {
+        Seen { body: !state.out_of_view, head: true, ..seen }
+    } else {
+        seen
+    };
+    show_rigs(body, &mut commands, &mut visibility, seen, first_shown || held.is_some(), hidden);
+    let scale = body.scale * script_scale;
+    if let (Some((p, _)), Some(f)) = (held, body.first.as_mut()) {
+        ride::pose(f, p, None, None, scale, &mut ctx, &mut transforms);
+        for part in &mut f.weapon_parts {
+            if let Ok(mut v) = visibility.get_mut(part.entity) {
+                *v = Visibility::Hidden;
+                part.shown = Some(false);
+            }
+        }
+    }
     if let Some((p, eye, ahead)) = passenger {
         // The body stays in its seat, for its shadow and for the view from outside.
         let scale = body.scale * script_scale;
@@ -8817,6 +8883,22 @@ mod tests {
         assert_eq!(own_rig_step(Some(3.0)), whole);
         assert_eq!(own_rig_step(Some(9.0)), whole / 2);
         assert_eq!(own_rig_step(Some(50.0)), 0);
+    }
+
+    #[test]
+    fn a_move_out_of_the_eyes_is_known_for_as_long_as_it_lasts() {
+        let (eye, head) = (Vec3::new(40.0, 0.0, 0.0), Some(Vec3::new(0.0, -10.0, 0.0)));
+        let far = Vec3::new(0.0, 0.0, 200.0);
+        // Getting off: the camera is still at the saddle, by the drawn head, and the player already beside it.
+        assert!(leaving_eye(false, eye, head, Some((Vec3::ZERO, far))));
+        // Known still when where it left from has been carried out of reach.
+        assert!(leaving_eye(true, eye, head, Some((far * 0.5, far))));
+        assert!(!leaving_eye(false, eye, head, Some((far * 0.5, far))));
+        // Not on the way in, and not before the camera has anywhere to go.
+        assert!(!leaving_eye(true, eye, head, Some((far, Vec3::ZERO))));
+        assert!(!leaving_eye(true, eye, head, None));
+        // Let in from nearer, and whole by a hundred units.
+        assert_eq!((leave_step(45.0), leave_step(72.5), leave_step(100.0)), (0, crate::fade::STEPS / 2, crate::fade::STEPS));
     }
 
     #[test]

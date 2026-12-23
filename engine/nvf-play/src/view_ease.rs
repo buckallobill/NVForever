@@ -127,6 +127,8 @@ pub struct ViewEase {
     /// The length last asked for: the move under way keeps its own until the next jump.
     next: f32,
     age: f32,
+    /// The move goes out from the player's eyes: it starts fast, to get clear of the head.
+    quick: bool,
     /// What the move still has to cover: added to the place, and laid over the turn.
     offset: Vec3,
     swing: Quat,
@@ -265,6 +267,10 @@ impl ViewEase {
                     .drawn_chest
                     .zip(self.chest)
                     .and_then(|(was, chest)| Round::between(from, was, target, chest));
+                let near_eye = |at: Vec3, chest: Vec3| at.distance(chest + Vec3::Y * CHEST_BELOW_EYE) < NEAR_EYE;
+                // The eyes of the last picture too: getting off puts the player beside the seat before the view leaves it.
+                self.quick = [self.drawn_chest, self.chest].iter().flatten().any(|&c| near_eye(from.at, c))
+                    && self.chest.is_some_and(|c| !near_eye(target.at, c));
                 self.length = self.next;
                 self.age = 0.0;
                 self.moving = true;
@@ -298,8 +304,9 @@ impl ViewEase {
             self.moving = false;
             return target;
         }
-        // Starts and ends at rest.
-        let left = 1.0 - t * t * t * (t * (6.0 * t - 15.0) + 10.0);
+        // Starts and ends at rest. Out from the eyes most of the start is run through early.
+        let u = if self.quick { t * (2.0 - t) } else { t };
+        let left = 1.0 - u * u * u * (u * (6.0 * u - 15.0) + 10.0);
         if let (Some(round), Some(chest)) = (self.round.as_mut(), self.chest) {
             return round.pose(target, chest, left);
         }
@@ -457,6 +464,23 @@ mod tests {
         ease.armed = 0.0;
         ease.saw(Pov::First);
         assert_eq!(ease.armed, 0.0);
+    }
+
+    #[test]
+    fn a_move_out_from_the_eyes_gets_clear_of_the_head_early() {
+        let fifth = |chest: Option<Vec3>, start: f32| {
+            let mut ease = ViewEase { chest, ..Default::default() };
+            ease.drawn = Some(ease.step(pose(Vec3::Z * start, 0.0), 0.016));
+            ease.ask(1.0, false);
+            let to = pose(Vec3::Z * (start + 200.0), 0.0);
+            ease.drawn = Some(ease.step(to, 0.0));
+            ease.step(to, 0.2).at.z - start
+        };
+        let eyes_at_nothing = Some(Vec3::NEG_Y * CHEST_BELOW_EYE);
+        assert!((fifth(eyes_at_nothing, 0.0) - 50.2).abs() < 0.5);
+        // Between two views outside, and with no player to tell, as before.
+        assert!((fifth(eyes_at_nothing, 300.0) - 11.6).abs() < 0.5);
+        assert!((fifth(None, 0.0) - 11.6).abs() < 0.5);
     }
 
     #[test]
