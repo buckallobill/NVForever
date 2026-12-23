@@ -5,7 +5,7 @@ use super::{denied, failed, gameplay, invalid_arg, types, Data, ErrorCode, Handl
 use crate::phase2d::Phase2dCommand;
 use crate::runtime::v02::object_parts;
 use crate::surface::{
-    Blend, Layer, Mark, MarkFilter, MarkPatch, Mask, Material, Space, Spot, SurfaceError, SurfaceErrorKind, SurfaceOp,
+    Blend, Layer, LayerPatch, Mark, MarkFilter, MarkPatch, Mask, Material, Space, Spot, SurfaceError, SurfaceErrorKind, SurfaceOp,
     SurfacePatch, SurfaceTarget, Tile, WipeSpec,
 };
 
@@ -61,6 +61,7 @@ fn layer(l: api::Layer) -> Layer {
 
 fn patch(p: api::Patch) -> SurfacePatch {
     let material = |m: api::Material| Material {
+        base_map: m.base_map,
         base_color: m.base_color.map(Into::into),
         color_map: m.color_map,
         uv: m.uv,
@@ -70,7 +71,14 @@ fn patch(p: api::Patch) -> SurfacePatch {
     };
     SurfacePatch {
         materials: p.materials.into_iter().map(|(name, m)| (name, m.map(material))).collect(),
-        strengths: p.strengths,
+        layers: p.layers.into_iter()
+            .map(|(name, l)| (name, LayerPatch {
+                strength: l.strength,
+                cutoff: l.cutoff,
+                color: l.color.map(Into::into),
+                roughness: l.roughness,
+            }))
+            .collect(),
     }
 }
 

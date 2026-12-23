@@ -100,6 +100,7 @@ fn material(t: &Table) -> Result<api::Material> {
         None => Vec::new(),
     };
     Ok(api::Material {
+        base_map: opt_str(t, "base_map")?,
         base_color: match t.get::<Value>("base_color")? {
             Value::Nil => None,
             v => Some(color(&v, "base_color")?),
@@ -112,8 +113,24 @@ fn material(t: &Table) -> Result<api::Material> {
     })
 }
 
+/// A strength, or a table of new values.
+fn layer_patch(v: &Value, name: &str) -> Result<api::LayerPatch> {
+    let Value::Table(t) = v else {
+        return Ok(api::LayerPatch { strength: Some(num(v, name)?), cutoff: None, color: None, roughness: None });
+    };
+    Ok(api::LayerPatch {
+        strength: opt_f32(t, "strength")?,
+        cutoff: opt_f32(t, "cutoff")?,
+        color: match t.get::<Value>("color")? {
+            Value::Nil => None,
+            v => Some(color(&v, "color")?),
+        },
+        roughness: opt_f32(t, "roughness")?,
+    })
+}
+
 fn patch(t: &Table) -> Result<api::Patch> {
-    let mut out = api::Patch { materials: Vec::new(), strengths: Vec::new() };
+    let mut out = api::Patch { materials: Vec::new(), layers: Vec::new() };
     if let Some(materials) = t.get::<Option<Table>>("materials")? {
         for entry in materials.pairs::<String, Value>().take(65) {
             let (name, look) = entry?;
@@ -124,16 +141,16 @@ fn patch(t: &Table) -> Result<api::Patch> {
             }));
         }
     }
-    if let Some(strengths) = t.get::<Option<Table>>("layers")? {
-        for entry in strengths.pairs::<String, Value>().take(65) {
-            let (name, strength) = entry?;
-            let strength = num(&strength, &name)?;
-            out.strengths.push((name, strength));
+    if let Some(layers) = t.get::<Option<Table>>("layers")? {
+        for entry in layers.pairs::<String, Value>().take(65) {
+            let (name, now) = entry?;
+            let now = layer_patch(&now, &name)?;
+            out.layers.push((name, now));
         }
     }
     // Table order is no order: the same call is the same write everywhere.
     out.materials.sort_by(|a, b| a.0.cmp(&b.0));
-    out.strengths.sort_by(|a, b| a.0.cmp(&b.0));
+    out.layers.sort_by(|a, b| a.0.cmp(&b.0));
     Ok(out)
 }
 

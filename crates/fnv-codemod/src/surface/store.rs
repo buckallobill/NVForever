@@ -539,7 +539,7 @@ mod tests {
         let layer = |name: &str, wipe| Layer { name: name.into(), wipe, ..Layer::default() };
         SurfaceOp::Set(Some(SurfacePatch {
             materials: vec![("skin".into(), Some(Material { layers: vec![layer("spot", Some(0)), layer("all", None)], ..Material::default() }))],
-            strengths: vec![],
+            layers: vec![],
         }))
     }
 

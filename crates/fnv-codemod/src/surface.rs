@@ -114,9 +114,31 @@ impl Default for Layer {
     }
 }
 
+/// The parts of a layer that change while an object is in use. A change of only these is
+/// told and sent on its own, without the look.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+struct Live {
+    strength: f32,
+    cutoff: f32,
+    color: Color,
+    roughness: Option<f32>,
+}
+
+impl Layer {
+    fn live(&self) -> Live {
+        Live { strength: self.strength, cutoff: self.cutoff, color: self.color, roughness: self.roughness }
+    }
+
+    fn set_live(&mut self, live: Live) {
+        Live { strength: self.strength, cutoff: self.cutoff, color: self.color, roughness: self.roughness } = live;
+    }
+}
+
 /// What replaces one named material's own look. `None` keeps the file's.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Material {
+    /// Takes the place of the file's own base colour picture, alpha too, on its texture layout.
+    pub base_map: Option<String>,
     pub base_color: Option<Color>,
     pub color_map: Option<String>,
     /// Texture layout of `color_map`, 0 or 1.
@@ -197,8 +219,17 @@ pub enum Space {
 pub struct SurfacePatch {
     /// `None` gives a material the file's own look back.
     pub materials: Vec<(String, Option<Material>)>,
-    /// Layer name to strength, in every material that has the layer.
-    pub strengths: Vec<(String, f32)>,
+    /// By layer name, in every material that has the layer. After `materials`.
+    pub layers: Vec<(String, LayerPatch)>,
+}
+
+/// New values of a layer the object has; `None` leaves one as it is.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct LayerPatch {
+    pub strength: Option<f32>,
+    pub cutoff: Option<f32>,
+    pub color: Option<Color>,
+    pub roughness: Option<f32>,
 }
 
 /// `surface.wipe`.
@@ -249,6 +280,7 @@ pub enum SurfaceOp {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Dirty {
     pub look: bool,
+    /// A layer's strength, cutoff, colour or roughness.
     pub strengths: bool,
     pub marks: bool,
     pub wipe: Option<CellBox>,
@@ -435,8 +467,18 @@ impl Layer {
     }
 }
 
+impl LayerPatch {
+    pub fn validate(&self) -> Result<(), String> {
+        unit(self.strength, "strength")?;
+        self.cutoff.map_or(Ok(()), |v| within(v, -1.0, 2.0, "cutoff"))?;
+        self.color.map_or(Ok(()), |c| color(c, "layer color"))?;
+        unit(self.roughness, "roughness")
+    }
+}
+
 impl Material {
     pub fn validate(&self) -> Result<(), String> {
+        self.base_map.iter().try_for_each(|p| picture(p, "base_map"))?;
         self.base_color.map_or(Ok(()), |c| color(c, "base_color"))?;
         self.color_map.iter().try_for_each(|p| picture(p, "color_map"))?;
         layout(self.uv)?;
@@ -465,16 +507,19 @@ impl Material {
         Ok(())
     }
 
-    /// The same but for strengths.
+    /// The same but for what is [`Live`].
     fn same_look(&self, other: &Self) -> bool {
         self.layers.len() == other.layers.len()
+            && self.base_map == other.base_map
             && self.base_color == other.base_color
             && self.color_map == other.color_map
             && self.uv == other.uv
             && self.roughness == other.roughness
             && self.metallic == other.metallic
             && self.layers.iter().zip(&other.layers).all(|(a, b)| {
-                a.name == b.name && *a == Layer { strength: a.strength, ..b.clone() }
+                let mut b = b.clone();
+                b.set_live(a.live());
+                *a == b
             })
     }
 }
@@ -599,11 +644,14 @@ impl SurfaceState {
         if next.values().map(|m| m.layers.len()).sum::<usize>() > MAX_LAYERS {
             return Err(format!("an object has at most {MAX_LAYERS} layers").into());
         }
-        for (layer, strength) in &patch.strengths {
-            within(*strength, 0.0, 1.0, "strength")?;
+        for (layer, now) in &patch.layers {
+            now.validate()?;
             let mut found = false;
             for l in next.values_mut().flat_map(|m| &mut m.layers).filter(|l| &l.name == layer) {
-                l.strength = *strength;
+                l.strength = now.strength.unwrap_or(l.strength);
+                l.cutoff = now.cutoff.unwrap_or(l.cutoff);
+                l.color = now.color.unwrap_or(l.color);
+                l.roughness = now.roughness.or(l.roughness);
                 found = true;
             }
             if !found {
@@ -760,7 +808,7 @@ fn looks_changed(old: &BTreeMap<String, Material>, new: &BTreeMap<String, Materi
         || old.iter().zip(new).any(|((a, x), (b, y))| a != b || !x.same_look(y));
     let strengths = look
         || old.values().zip(new.values()).any(|(x, y)| {
-            x.layers.iter().zip(&y.layers).any(|(a, b)| a.strength != b.strength)
+            x.layers.iter().zip(&y.layers).any(|(a, b)| a.live() != b.live())
         });
     Dirty { look, strengths, ..Dirty::default() }
 }
@@ -768,10 +816,10 @@ fn looks_changed(old: &BTreeMap<String, Material>, new: &BTreeMap<String, Materi
 /// What makes one state into another.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct SurfaceDelta {
-    /// All of them, when more than strengths changed.
+    /// All of them, when more than what is live changed.
     materials: Option<BTreeMap<String, Material>>,
-    /// Which material and layer, both by place, and the strength.
-    strengths: Vec<(u8, u8, f32)>,
+    /// Which material and layer, both by place, and its values.
+    live: Vec<(u8, u8, Live)>,
     /// New and changed marks, by rising id.
     marks: Vec<Mark>,
     removed: Vec<u32>,
@@ -785,19 +833,19 @@ impl SurfaceDelta {
             return None;
         }
         let look = looks_changed(&old.materials, &new.materials);
-        let mut strengths = Vec::new();
+        let mut live = Vec::new();
         if !look.look {
             for (m, (a, b)) in old.materials.values().zip(new.materials.values()).enumerate() {
                 for (l, (a, b)) in a.layers.iter().zip(&b.layers).enumerate() {
-                    if a.strength != b.strength {
-                        strengths.push((m as u8, l as u8, b.strength));
+                    if a.live() != b.live() {
+                        live.push((m as u8, l as u8, b.live()));
                     }
                 }
             }
         }
         Some(Self {
             materials: look.look.then(|| new.materials.clone()),
-            strengths,
+            live,
             marks: new.marks.iter().filter(|m| !old.marks.contains(m)).cloned().collect(),
             removed: old.marks.iter().map(|m| m.id).filter(|id| new.marks.iter().all(|m| m.id != *id)).collect(),
             last_mark: new.last_mark,
@@ -821,10 +869,10 @@ impl SurfaceDelta {
             dirty = looks_changed(&next.materials, &materials);
             next.materials = materials;
         }
-        for (m, l, strength) in self.strengths {
+        for (m, l, live) in self.live {
             let layer = next.materials.values_mut().nth(m.into()).and_then(|m| m.layers.get_mut(usize::from(l)))
-                .ok_or("a strength for a layer that is not there")?;
-            layer.strength = strength;
+                .ok_or("values for a layer that is not there")?;
+            layer.set_live(live);
             dirty.strengths = true;
         }
         dirty.marks = !self.marks.is_empty() || !self.removed.is_empty();

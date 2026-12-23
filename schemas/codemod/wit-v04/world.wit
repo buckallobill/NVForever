@@ -956,6 +956,9 @@ interface surface {
 
     /// What replaces one named material's look; none keeps the file's.
     record material {
+        /// Takes the place of the file's own base colour picture, alpha too, on its layout.
+        base-map: option<string>,
+        /// Multiplies the base picture, as color-map does.
         base-color: option<tuple<f32, f32, f32>>,
         color-map: option<string>,
         uv: u8,
@@ -965,11 +968,19 @@ interface surface {
         layers: list<layer>,
     }
 
+    /// New values of a layer the object has; none leaves one as it is.
+    record layer-patch {
+        strength: option<f32>,
+        cutoff: option<f32>,
+        color: option<tuple<f32, f32, f32>>,
+        roughness: option<f32>,
+    }
+
     record patch {
         /// By the material's name in the model file; none is the file's own look.
         materials: list<tuple<string, option<material>>>,
-        /// Strengths by layer name, in every material that has the layer.
-        strengths: list<tuple<string, f32>>,
+        /// By layer name, in every material that has the layer. Comes after the materials.
+        layers: list<tuple<string, layer-patch>>,
     }
 
     enum space { %world, rest }

@@ -139,6 +139,7 @@ surface.set(handle, { materials = { Body = { layers = {
     { name = "damp", mask = { height = {0.0, 0.4} }, color = {0.3, 0.3, 0.3}, blend = "multiply" },
 } } } })
 surface.set(handle, { layers = { damp = 0.2 } })                              -- strengths by name
+surface.set(handle, { layers = { dust = { cutoff = 0.3, roughness = 0.9 } } })  -- and cutoff, color, roughness
 surface.wipe(handle, { at = hit, radius = 12, layers = {"dust"}, amount = 0.3 }) -- one stroke
 surface.wipe(handle, { layers = {"damp"}, amount = 0.3 })                     -- the whole object
 local id = surface.add(handle, { sheet = "assets/marks.png", grid = {4, 4}, cell = {2, 1},
@@ -151,6 +152,12 @@ surface.set(handle, nil)                                                      --
 - **Layers** lie on each other in order. `mask` is a picture's channel, a height range,
   `"up"`, or nothing for everywhere. `strength` is only where a layer starts: an object that
   already has a layer of that name keeps its own, so a mod can give the same look at every start.
+  `layers` beside `materials` changes a layer's strength, cutoff, color and roughness in place. It is cheap
+  enough for a fade over many frames, and co-op sends only those values. Cutoff, color and roughness
+  come from the look again when the look is given again; put `layers` in the same call to avoid a step.
+- **Base.** `base_map` takes the place of the file's own base colour picture, alpha too, on its texture layout.
+  With a `color_map` or `base_color` the colour is 2 x base x `color_map` x `base_color`, so a mid-grey base
+  shows them as they are.
 - **Wiping** takes `amount` off (negative puts it back). With `at` it works in a spot and
   needs a layer with a wipe group (`wipe = 1..4`); layers of one group are wiped together. Without
   `at` it is the whole object. A new full layer over a wiped one: `amount = -1`.

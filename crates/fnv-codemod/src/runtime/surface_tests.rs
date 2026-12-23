@@ -98,14 +98,14 @@ fn a_mod_draws_wipes_and_marks_in_one_call() {
     let store = run("render.material", r#"
 function on_init()
     assert(surface.set("one", { materials = { skin = {
-        base_color = {0.5, 0.4, 0.3}, roughness = 0.8,
+        base_map = "assets/base.png", base_color = {0.5, 0.4, 0.3}, roughness = 0.8,
         layers = {
             { name = "low", mask = { height = {0.2, 1.5} }, color = {r=0.1, g=0.2, b=0.3}, wipe = 2 },
             { name = "all", blend = "multiply", strength = 0.5,
               mask = { map = "assets/mask.png", channel = 4, uv = 1 },
               tile = { color = "assets/tile.png", size = 0.25 } },
         } } } }))
-    assert(surface.set("one", { layers = { all = 0.75 } }))
+    assert(surface.set("one", { layers = { all = 0.75, low = { cutoff = 0.2, color = {0.3, 0.2, 0.1}, roughness = 0.9 } } }))
     assert(surface.wipe("one", { layers = {"all"}, amount = 0.25 }))
     local spec = { sheet = "assets/marks.png", grid = {4, 2}, cell = {4, 1}, at = {1, 2, 3}, normal = {0, 0, 2},
         space = "rest", size = 0.1 }
@@ -119,11 +119,12 @@ end
     let store = store.lock();
     let state = store.get(&Place::Key(key("one"))).unwrap();
     let skin = &state.materials["skin"];
+    assert_eq!(skin.base_map.as_deref(), Some("assets/base.png"));
     assert_eq!((skin.base_color, skin.roughness), (Some([0.5, 0.4, 0.3]), Some(0.8)));
     let (low, all) = (&skin.layers[0], &skin.layers[1]);
     assert_eq!((low.mask.clone(), low.wipe, low.strength), (Mask::Height { low: 0.2, high: 1.5 }, Some(1), 1.0));
-    assert_eq!(low.color, [0.1, 0.2, 0.3]);
-    assert_eq!((low.cover, low.cutoff, low.softness, low.edge_detail), (1.0, 0.5, 1.0, 0.0));
+    assert_eq!((low.color, low.roughness), ([0.3, 0.2, 0.1], Some(0.9)));
+    assert_eq!((low.cover, low.cutoff, low.softness, low.edge_detail), (1.0, 0.2, 1.0, 0.0));
     assert_eq!(all.mask, Mask::Map { map: "assets/mask.png".into(), channel: 3, uv: 1 });
     assert_eq!((all.blend, all.strength), (Blend::Multiply, 0.5));
     assert_eq!(all.tile.as_ref().unwrap().size, 0.25);

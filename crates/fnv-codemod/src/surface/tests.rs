@@ -13,7 +13,7 @@ fn look(layers: Vec<Layer>) -> Material {
 fn set(materials: Vec<(&str, Option<Material>)>, strengths: &[(&str, f32)]) -> SurfacePatch {
     SurfacePatch {
         materials: materials.into_iter().map(|(n, m)| (n.to_owned(), m)).collect(),
-        strengths: strengths.iter().map(|&(n, v)| (n.to_owned(), v)).collect(),
+        layers: strengths.iter().map(|&(n, v)| (n.to_owned(), LayerPatch { strength: Some(v), ..LayerPatch::default() })).collect(),
     }
 }
 
@@ -57,6 +57,47 @@ fn a_new_look_keeps_the_strengths_the_object_has() {
     assert!(!s.patch(&again).unwrap().any(), "nothing new, nothing to draw");
     s.patch(&set(vec![("skin", None), ("trim", None)], &[])).unwrap();
     assert!(s.is_empty());
+}
+
+#[test]
+fn a_layers_values_change_and_travel_without_the_look() {
+    let mut s = sample();
+    let before = s.clone();
+    let now = LayerPatch { cutoff: Some(0.2), color: Some([0.1, 0.2, 0.3]), roughness: Some(0.9), ..LayerPatch::default() };
+    let change = |now| SurfacePatch { materials: vec![], layers: vec![("two".to_owned(), now)] };
+    assert_eq!(s.patch(&change(now)).unwrap(), Dirty { strengths: true, ..Dirty::default() });
+    let two = &s.materials["trim"].layers[0];
+    assert_eq!((two.strength, two.cutoff, two.color, two.roughness), (0.25, 0.2, [0.1, 0.2, 0.3], Some(0.9)));
+    let delta = SurfaceDelta::between(&before, &s).unwrap();
+    assert!(delta.materials.is_none() && delta.live.len() == 2);
+    let mut copy = before.clone();
+    let dirty = SurfaceDelta::unpack(&delta.pack()).unwrap().apply(&mut copy).unwrap();
+    assert_eq!((dirty, &copy), (Dirty { strengths: true, ..Dirty::default() }, &s));
+    for bad in [
+        LayerPatch { strength: Some(1.5), ..now },
+        LayerPatch { cutoff: Some(f32::NAN), ..now },
+        LayerPatch { color: Some([9.0; 3]), ..now },
+        LayerPatch { roughness: Some(-0.1), ..now },
+    ] {
+        assert!(s.patch(&change(bad)).is_err());
+    }
+    // A look given again brings its own values, but for the strength.
+    s.patch(&set(vec![("trim", Some(look(vec![layer("two", 1.0, None)])))], &[])).unwrap();
+    let two = &s.materials["trim"].layers[0];
+    assert_eq!((two.strength, two.cutoff, two.roughness), (0.25, 0.5, None));
+}
+
+#[test]
+fn another_base_picture_is_another_look() {
+    let mut s = sample();
+    let base = |path: &str| {
+        let layers = vec![layer("two", 0.25, None)];
+        set(vec![("trim", Some(Material { base_map: Some(path.into()), ..look(layers) }))], &[])
+    };
+    assert!(s.patch(&base("assets/base.png")).unwrap().look);
+    assert!(!s.patch(&base("assets/base.png")).unwrap().any());
+    assert!(s.patch(&base("assets/other.png")).unwrap().look);
+    assert!(s.patch(&base("../base.png")).is_err());
 }
 
 #[test]

@@ -13,7 +13,7 @@ fn look() -> SurfaceOp {
     ];
     SurfaceOp::Set(Some(SurfacePatch {
         materials: vec![("skin".into(), Some(Material { layers, ..Material::default() }))],
-        strengths: Vec::new(),
+        layers: Vec::new(),
     }))
 }
 

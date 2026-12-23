@@ -1480,7 +1480,10 @@ export type SurfaceLayer = {
     wipe: number?, -- wipe group 1 to 4
     tile: { color: string, normal: string?, roughness: string?, size: number? }?,
 }
+-- New values of a layer the object has; a plain number is its strength.
+export type SurfaceLayerNow = number | { strength: number?, cutoff: number?, color: SurfaceColor?, roughness: number? }
 export type SurfaceMaterial = {
+    base_map: string?, -- in place of the file's own base colour picture, alpha too
     base_color: SurfaceColor?,
     color_map: string?,
     uv: number?,
@@ -1505,7 +1508,7 @@ export type SurfaceInfo = {
 }
 declare surface: {
     -- A material set to false has the file's own look; no table at all drops everything.
-    set: (of: SurfaceTarget, look: { materials: {[string]: SurfaceMaterial | false}?, layers: {[string]: number}? }?) -> (boolean?, HostError?),
+    set: (of: SurfaceTarget, look: { materials: {[string]: SurfaceMaterial | false}?, layers: {[string]: SurfaceLayerNow}? }?) -> (boolean?, HostError?),
     wipe: (of: SurfaceTarget, spec: { at: Vec3?, space: ("world" | "rest")?, radius: number?, layers: {string}, amount: number }) -> (boolean?, HostError?),
     add: (of: SurfaceTarget, mark: SurfaceMark) -> (number?, HostError?),
     set_mark: (of: SurfaceTarget, id: number, mark: { strength: number?, size: number?, angle: number? }) -> (boolean?, HostError?),

@@ -411,7 +411,7 @@ mod tests {
             materials: vec![("skin".into(), Some(Material {
                 layers: vec![Layer { name: "spot".into(), wipe: Some(0), ..Layer::default() }], ..Material::default()
             }))],
-            strengths: vec![],
+            layers: vec![],
         }).unwrap();
         for x in [-0.5, 0.0, 0.5] {
             s.wipe_spot(1, [x, 0.1, 0.2], 0.4, 0.3, BOX).unwrap();
