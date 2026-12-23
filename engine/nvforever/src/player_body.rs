@@ -5587,6 +5587,9 @@ impl Seen {
 /// shorter move has the body whole at its far end (no nearer than `BODY_WHOLE_LEAST`), so it never starts part gone.
 const BODY_WHOLE: f32 = 220.0;
 const BODY_WHOLE_LEAST: f32 = 100.0;
+/// On the way out of the eyes the body is whole from here: faded over the longer way, a see-through person stood in
+/// the picture for eight of them.
+const BODY_WHOLE_OUT: f32 = 130.0;
 /// The player's own arms, as seen in first person, are whole within `ARMS_NEAR` units of where the player sees
 /// from and gone from `ARMS_BACK` out.
 const ARMS_NEAR: f32 = 6.0;
@@ -5642,7 +5645,9 @@ fn own_body_step(at: Vec3, eye: Vec3, head: Option<Vec3>, ends: Option<(Vec3, Ve
     let far = head.map_or(at.distance(eye), |h| at.distance(h));
     // A first-person view set back from the head is arrived at all the same.
     let far = ends.filter(|&(_, to)| off(to) < near).map_or(far, |(_, to)| far.min(at.distance(to)));
-    let whole = reach.clamp(BODY_WHOLE_LEAST, BODY_WHOLE);
+    let outward = ends.is_some_and(|(from, to)| off(to) > off(from));
+    let most = if outward { BODY_WHOLE_OUT } else { BODY_WHOLE };
+    let whole = reach.clamp(BODY_WHOLE_LEAST, most);
     crate::fade::step((far - near) / (whole - near))
 }
 
@@ -8897,6 +8902,10 @@ mod tests {
         // An asked move that has not begun, with the camera close behind the body: nothing is taken away.
         let behind = to + Vec3::Y * 182.0;
         assert_eq!(own_body_step(behind, eye, Some(head), Some((behind, behind)), false), whole);
+        // Out of the eyes the body is whole sooner than it is gone on the way in.
+        let out_at = at(504.7 + 130.0, 8525.4);
+        assert_eq!(own_body_step(out_at, eye, Some(head), Some((to, from)), false), whole);
+        assert!(own_body_step(out_at, eye, Some(head), Some((from, to)), false) < whole);
         // The first-person rig: only at the eye.
         assert_eq!(own_rig_step(None), whole);
         assert_eq!(own_rig_step(Some(3.0)), whole);

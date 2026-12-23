@@ -13,7 +13,7 @@
 //!   person. For the getting up the view is the third-person camera behind the player (in
 //!   first person too), and a first-person view comes back once the player stands. The view
 //!   and the body's pose stay as they lay until the get-up clip is laid over the body
-//!   ([`PoseHold`]), then both change in one cut. A bike crash has one camera of its own
+//!   ([`PoseHold`]), then the view changes and the pose eases into the clip's. A bike crash has one camera of its own
 //!   from the throw to the rider standing ([`CrashCamera`]). Once up, the camera eases back
 //!   to the player's view [design].
 //! - **Controls**: all held from the fall until the get-up clip is over
@@ -95,6 +95,8 @@ pub struct PlayerKnockdown {
     first_rig_hidden: bool,
     /// The lying pose kept on the body at the start of a get-up.
     hold: Option<PoseHold>,
+    /// Keeps the rising head out of a wall.
+    off_wall: Option<OffWall>,
     /// The player is up and the camera is still on its way back to their own view.
     leaving: Option<Leave>,
 }
@@ -138,9 +140,11 @@ fn leave_view(eye: Vec3, from: Transform, to: Transform, share: f32) -> Transfor
 
 /// Seconds the lying pose is held at most: the clip is laid over it in about a quarter of one.
 const HOLD_MAX: f32 = 1.0;
+/// Seconds the lying pose takes to become the get-up clip's.
+const BLEND: f32 = 0.35;
 
 /// The pose the ragdoll lay in, kept on the third-person body while the get-up clip fades in from the standing
-/// pose and is turned to lie over it, so that none of that is seen: the body and the view then change in one cut.
+/// pose and is turned to lie over it, so that none of that is seen: the view then changes and the body eases over.
 struct PoseHold {
     /// The body's bones and where each was drawn as the ragdoll lay.
     bones: Vec<(Entity, GlobalTransform)>,
@@ -152,12 +156,14 @@ struct PoseHold {
     age: f32,
     /// The clip is laid over: give the bones back.
     release: bool,
+    /// Seconds into easing from the lying pose to the clip's.
+    blend: Option<f32>,
 }
 
 impl PoseHold {
     fn new(bones: impl Iterator<Item = (Entity, GlobalTransform)>, ends: Option<(Entity, Entity)>) -> Self {
         let bones: Vec<_> = bones.collect();
-        Self { given: vec![None; bones.len()], bones, ends, got: None, age: 0.0, release: false }
+        Self { given: vec![None; bones.len()], bones, ends, got: None, age: 0.0, release: false, blend: None }
     }
 
     fn of(root: Entity, rig: &ActorRig, globals: &Query<&GlobalTransform>) -> Self {
@@ -181,7 +187,15 @@ fn hold_pose(time: Res<Time>, mut kd: ResMut<PlayerKnockdown>, parents: Query<&C
         }
     }
     hold.age += time.delta_secs();
+    // Given back by degrees: in one picture the knees dropped flat and the arm flew out.
     if hold.release || hold.age > HOLD_MAX {
+        hold.blend = Some(hold.blend.map_or(0.0, |b| b + time.delta_secs()));
+    }
+    let share = hold.blend.map_or(0.0, |b| {
+        let u = (b / BLEND).clamp(0.0, 1.0);
+        u * u * (3.0 - 2.0 * u)
+    });
+    if share >= 1.0 {
         kd.hold = None;
         return;
     }
@@ -199,10 +213,86 @@ fn hold_pose(time: Res<Time>, mut kd: ResMut<PlayerKnockdown>, parents: Query<&C
     }).collect();
     let mut transforms = set.p1();
     for (((bone, _), given), local) in hold.bones.iter().zip(&mut hold.given).zip(locals) {
-        if let (Some(local), Ok(mut t)) = (local, transforms.get_mut(*bone)) {
+        if let (Some(mut local), Ok(mut t)) = (local, transforms.get_mut(*bone)) {
+            // Joint by joint, each from its angle as it lay to the clip's.
+            local.translation = local.translation.lerp(t.translation, share);
+            local.rotation = local.rotation.slerp(t.rotation, share);
+            local.scale = local.scale.lerp(t.scale, share);
             *given = Some((local, *t));
             *t = local;
         }
+    }
+}
+
+/// Room kept past the head bone to a wall, over [`crate::death_cam::WALL_MARGIN`] (game units).
+const HEAD_ROOM: f32 = 8.0;
+/// The head nearer over the hips than this points nowhere to speak of.
+const HEAD_OUT: f32 = 6.0;
+/// The furthest the rising body is moved off a wall.
+const OFF_WALL_MOST: f32 = 50.0;
+
+/// The get-up clip bends the body well past the character's own collision, so a rider thrown against a wall rose
+/// with head and shoulder inside it: the body as drawn is moved off the wall while that lasts, and eased back.
+struct OffWall {
+    root: Entity,
+    pelvis: Entity,
+    head: Entity,
+    shift: Vec3,
+    /// What the root was last given here and what it had of its own then.
+    given: Option<(Transform, Transform)>,
+}
+
+/// The level move that brings a head at `head`, bent out from the hips at `hips`, clear of a wall between them.
+/// `reach` gives how far along a line from over the hips is free.
+fn off_wall(hips: Vec3, head: Vec3, reach: impl FnOnce(Vec3, Vec3) -> Vec3) -> Vec3 {
+    let from = Vec3::new(hips.x, head.y, hips.z);
+    let out = head - from;
+    let len = out.length();
+    if len < HEAD_OUT {
+        return Vec3::ZERO;
+    }
+    let want = from + out / len * (len + HEAD_ROOM);
+    let back = reach(from, want) - want;
+    Vec3::new(back.x, 0.0, back.z).clamp_length_max(OFF_WALL_MOST)
+}
+
+/// After the get-up is posed: keep the head out of walls. Quick to move off, slow to come back, so no step shows.
+fn keep_head_out(time: Res<Time>, mut kd: ResMut<PlayerKnockdown>, mut phys: ResMut<PhysState>, mut set: ParamSet<(TransformHelper, Query<&mut Transform>)>) {
+    let kd = &mut *kd;
+    let Some(off) = kd.off_wall.as_mut() else { return };
+    let mut transforms = set.p1();
+    if let (Some((given, own)), Ok(mut t)) = (off.given.take(), transforms.get_mut(off.root)) {
+        if *t == given {
+            *t = own;
+        }
+    }
+    // Knocked down again: the ragdoll has the body.
+    if kd.down.as_ref().is_some_and(|d| matches!(d.phase, Phase::Lying)) && kd.hold.is_none() {
+        kd.off_wall = None;
+        return;
+    }
+    // Still held as it lay.
+    if kd.hold.as_ref().is_some_and(|h| h.blend.is_none()) {
+        return;
+    }
+    let rising = kd.down.as_ref().is_some_and(|d| matches!(d.phase, Phase::Rising { .. }));
+    let helper = set.p0();
+    let at = |e| helper.compute_global_transform(e).ok().map(|g| g.translation());
+    let want = match (rising, at(off.pelvis), at(off.head)) {
+        (true, Some(hips), Some(head)) => off_wall(hips, head, |from, to| crate::death_cam::clear(&mut phys, from, to)),
+        _ => Vec3::ZERO,
+    };
+    let tau = if want.length_squared() > off.shift.length_squared() { 0.08 } else { 0.25 };
+    off.shift += (want - off.shift) * (1.0 - (-time.delta_secs() / tau).exp());
+    if !rising && off.shift.length() < 0.1 {
+        kd.off_wall = None;
+        return;
+    }
+    let mut transforms = set.p1();
+    if let Ok(mut t) = transforms.get_mut(off.root) {
+        let own = *t;
+        t.translation += off.shift;
+        off.given = Some((*t, own));
     }
 }
 
@@ -340,7 +430,7 @@ impl Plugin for PlayerKnockdownPlugin {
                     .after(nvf_play::control::enforce_locks),
             )
             .add_systems(Update, follow.after(crate::ragdoll::pose).after(nvf_play::control::place_camera).run_if(resource_exists::<PhysState>))
-            .add_systems(PostUpdate, hold_pose.before(TransformSystems::Propagate))
+            .add_systems(PostUpdate, (hold_pose, keep_head_out.run_if(resource_exists::<PhysState>)).chain().before(TransformSystems::Propagate))
             .add_systems(Last, report);
     }
 }
@@ -573,6 +663,10 @@ fn watch(
                 .as_ref()
                 .and_then(|(_, rig)| pelvis_head(rig, &globals));
             kd.hold = d.body.as_ref().map(|(root, rig)| PoseHold::of(*root, rig, &globals));
+            kd.off_wall = d.body.as_ref().zip(kd.hold.as_ref()).and_then(|((root, _), hold)| {
+                let (pelvis, head) = hold.ends?;
+                Some(OffWall { root: *root, pelvis, head, shift: Vec3::ZERO, given: None })
+            });
             if let Some((root, _)) = d.body.as_ref() {
                 commands.entity(*root).remove::<(PlayerRig, Corpse)>();
                 if let Some(p) = phys.as_deref_mut() {
@@ -791,6 +885,20 @@ mod tests {
     }
 
     #[test]
+    fn a_rising_head_is_moved_off_a_wall() {
+        let hips = Vec3::new(0.0, 50.0, 0.0);
+        let head = Vec3::new(0.0, 90.0, -30.0);
+        // A wall 24 units ahead of the hips: the line stops the margin short of it.
+        let stop = -(24.0 - crate::death_cam::WALL_MARGIN);
+        let wall = |_: Vec3, to: Vec3| Vec3::new(to.x, to.y, to.z.max(stop));
+        let shift = off_wall(hips, head, wall);
+        assert_eq!(shift, Vec3::new(0.0, 0.0, stop + 30.0 + HEAD_ROOM));
+        // Open ground, and a head over the hips: left alone.
+        assert_eq!(off_wall(hips, head, |_, to| to), Vec3::ZERO);
+        assert_eq!(off_wall(hips, Vec3::new(2.0, 110.0, 0.0), wall), Vec3::ZERO);
+    }
+
+    #[test]
     fn the_way_back_goes_round_the_player_without_a_step() {
         let eye = Vec3::new(10.0, 90.0, -20.0);
         // The player faces -Z; the camera is in front of them, looking back.
@@ -835,6 +943,13 @@ mod tests {
             assert!(Vec3::from(got.0).distance(Vec3::from(clip)) < 0.01, "the clip's pelvis under the hold: {got:?}");
         }
         world.resource_mut::<PlayerKnockdown>().hold.as_mut().unwrap().release = true;
+        world.run_system_once(hold_pose).unwrap();
+        // Let go by degrees: still as it lay, then half way, then the clip's.
+        world.resource_mut::<Time>().advance_by(std::time::Duration::from_secs_f32(BLEND / 2.0));
+        world.run_system_once(hold_pose).unwrap();
+        let half = drawn(&mut world, pelvis);
+        assert!(half.distance(Vec3::new(115.0, 34.0, 0.0)) < 0.01, "{half:?}");
+        world.resource_mut::<Time>().advance_by(std::time::Duration::from_secs_f32(BLEND));
         world.run_system_once(hold_pose).unwrap();
         assert!(world.resource::<PlayerKnockdown>().hold.is_none());
         assert_eq!(world.get::<Transform>(pelvis).unwrap().translation, Vec3::new(0.0, 60.0, 0.0));
