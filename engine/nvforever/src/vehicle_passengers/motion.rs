@@ -191,14 +191,11 @@ fn sample(
 // Progress runs from the on-foot endpoint to the seat in both directions.
 // Route around the nearer end if a fallback seat is across the vehicle.
 fn path(v: Vehicle, r: Route, foot: Vec3, seat: Vec3, p: f32) -> Vec3 {
-    let local = v.frame.inverse() * (foot - v.origin);
-    let mut outside = r.outside;
-    let mut throat = r.throat;
     if r.panel.is_none() {
-        let side = if local.x < 0.0 { -1.0 } else { 1.0 };
-        outside.x = side * outside.x.abs();
-        throat.x = side * throat.x.abs();
+        return hop(v, r, foot, seat, p);
     }
+    let local = v.frame.inverse() * (foot - v.origin);
+    let (outside, throat) = (r.outside, r.throat);
     let world = |a: Vec3| v.origin + v.frame * a;
     if p < r.edge {
         let q = p / r.edge;
@@ -218,6 +215,24 @@ fn path(v: Vehicle, r: Route, foot: Vec3, seat: Vec3, p: f32) -> Vec3 {
     let start = world(outside);
     let control = 2.0 * pass - (start + seat) * 0.5;
     let at = start.lerp(control, t).lerp(control.lerp(seat, t), t);
+    at + v.frame * Vec3::Z * (r.lift * 4.0 * t * (1.0 - t))
+}
+
+// A seat with no door has no threshold to stop at: one curve from where the player
+// stands, through the route's middle point, on the player's side of the vehicle. Going on
+// to `outside` first would leave the last of the way down to a few frames as the feet land.
+fn hop(v: Vehicle, r: Route, foot: Vec3, seat: Vec3, p: f32) -> Vec3 {
+    let (from, to) = (v.frame.inverse() * (foot - v.origin), v.frame.inverse() * (seat - v.origin));
+    let side = if from.x < 0.0 { -1.0 } else { 1.0 };
+    let pass = Vec3::new(side * r.throat.x.abs(), r.throat.y, r.throat.z);
+    let mut control = 2.0 * pass - (from + to) * 0.5;
+    // Never past the saddle and back.
+    if (control.x - to.x) * side < 0.0 {
+        control.x = to.x;
+    }
+    let t = smoothstep01(p / (1.0 - r.edge));
+    let control = v.origin + v.frame * control;
+    let at = foot.lerp(control, t).lerp(control.lerp(seat, t), t);
     at + v.frame * Vec3::Z * (r.lift * 4.0 * t * (1.0 - t))
 }
 
@@ -626,6 +641,36 @@ mod tests {
                 (0.5, v.origin + v.frame * r.throat), (1.0 - r.edge, seat), (1.0, seat),
             ] {
                 assert!(path(v, r, foot, seat, p).distance(expected) < 0.001);
+            }
+        }
+    }
+
+    #[test]
+    fn a_seat_with_no_door_is_left_without_a_hurried_last_step() {
+        let v = Vehicle {
+            origin: Vec3::new(52.0, 3.0, 20.0), frame: Quat::from_rotation_z(1.1),
+            root: Entity::PLACEHOLDER, speed: 0.0,
+        };
+        // A motorcycle's way off: 0.6 s, its points in metres, the player stood 100 units out.
+        let m = UNITS_PER_M;
+        let r = Route {
+            panel: None, open: PanelOpen { point: Vec3::ZERO, turn: Quat::IDENTITY }, enter: 0.8, leave: 0.6,
+            edge: 0.12, speed: 1.6, drift: 0.16 * m, end: 1.56 * m,
+            outside: Vec3::new(0.75, -0.43, 0.94) * m,
+            throat: Vec3::new(0.3, -0.43, 1.148) * m, lift: 0.24 * m,
+        };
+        let seat = v.origin + v.frame * Vec3::new(0.0, -30.0, 80.0);
+        for x in [-100.0_f32, 100.0] {
+            let foot = v.origin + v.frame * Vec3::new(x, 0.0, 66.0);
+            assert!(path(v, r, foot, seat, 0.0).distance(foot) < 0.001);
+            assert!(path(v, r, foot, seat, 1.0).distance(seat) < 0.001);
+            let mut last = seat;
+            // One frame at 60 a second.
+            for frame in (0..36).rev() {
+                let at = path(v, r, foot, seat, frame as f32 / 36.0);
+                assert!(at.distance(last) < 10.0, "{} units at frame {frame}", at.distance(last));
+                assert!((v.frame.inverse() * (at - v.origin)).x * x >= -0.001, "past the saddle");
+                last = at;
             }
         }
     }
