@@ -255,7 +255,7 @@ pub(crate) fn install(lua: &Lua) -> Result<()> {
         done(lua, api::set_mark(&target(&of)?, id(&mark)?, p))
     })?)?;
     lib.set("remove", lua.create_function(|lua, (of, which): (Value, Value)| {
-        done(lua, api::remove_marks(&target(&of)?, filter(&which)?))
+        done(lua, api::remove_marks(&target(&of)?, &filter(&which)?))
     })?)?;
     lib.set("list", lua.create_function(|lua, of: Value| {
         match api::read_surface(&target(&of)?) {

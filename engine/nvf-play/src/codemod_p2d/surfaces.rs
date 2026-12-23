@@ -11,7 +11,7 @@ use fnv_save::{SavedSurface, SavedSurfaceTarget, SurfacesSection, MAX_SAVED_SURF
 use std::collections::BTreeSet;
 
 /// Bytes of all states in one save [design: a wiped object is a few KB, a scrubbed one at most
-/// 192 KB, and a save should not grow by more than it was].
+/// 256 KB, and a save should not grow by more than it was].
 const MAX_SAVED_BYTES: usize = 4 * 1024 * 1024;
 
 /// What the renderer needs of the surface states; cheap to clone.

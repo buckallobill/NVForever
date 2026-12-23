@@ -161,7 +161,7 @@ surface.set(handle, nil)                                                      --
 - **Wiping** takes `amount` off (negative puts it back). With `at` it works in a spot and
   needs a layer with a wipe group (`wipe = 1..4`); layers of one group are wiped together. Without
   `at` it is the whole object. A new full layer over a wiped one: `amount = -1`.
-- **Marks** can have relief (`normal_map`) and shade, roughness and metal (`orm`), pictures with the same cells
+- **Marks** can have relief (`normal_map`, green up as in glTF) and shade, roughness and metal (`orm`), pictures with the same cells
   as `sheet`. A mark put on at a world point keeps the names of the model's nodes it lies on, so
   `surface.remove(handle, { part = "lid" })` takes off all on that node and on the nodes under it. With `at` in rest
   space give the name yourself (`part = "lid"`).

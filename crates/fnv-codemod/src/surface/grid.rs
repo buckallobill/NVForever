@@ -164,7 +164,7 @@ impl WipeGrid {
         let Some(first) = self.local.as_ref().and_then(|l| {
             let bytes = l.bytes();
             let first: [u8; GROUPS] = bytes.first_chunk().copied()?;
-            bytes.chunks_exact(GROUPS).all(|c| c == first).then_some(first)
+            bytes.as_chunks::<GROUPS>().0.iter().all(|c| *c == first).then_some(first)
         }) else { return };
         *self = Self { fill: first, local: None };
     }
@@ -175,7 +175,7 @@ impl WipeGrid {
             return lower(&mut self.fill, groups, step);
         };
         let mut changed = false;
-        for cell in Arc::make_mut(&mut local.cells.0).chunks_exact_mut(GROUPS) {
+        for cell in Arc::make_mut(&mut local.cells.0).as_chunks_mut::<GROUPS>().0 {
             changed |= lower(cell, groups, step);
         }
         self.settle();
@@ -299,7 +299,7 @@ impl WipeDelta {
         let cells = |g: Option<&WipeGrid>| g.and_then(|g| g.local.clone());
         if let (Some(a), Some(b)) = (cells(old), cells(new)) {
             if a.bounds == b.bounds {
-                let changed = a.bytes().chunks_exact(GROUPS).zip(b.bytes().chunks_exact(GROUPS)).enumerate()
+                let changed = a.bytes().as_chunks::<GROUPS>().0.iter().zip(b.bytes().as_chunks::<GROUPS>().0).enumerate()
                     .filter(|(_, (a, b))| a != b)
                     .map(|(cell, _)| CellBox::of_cell(cell))
                     .reduce(CellBox::union);
@@ -319,7 +319,7 @@ impl WipeDelta {
             }
             Self::Part(part, packed) => {
                 let local = grid.as_mut().and_then(|g| g.local.as_mut()).ok_or("cells for a grid that is not there")?;
-                unpack_runs(&packed, part, Arc::make_mut(&mut local.cells.0))?;
+                unpack_runs(&packed, part, Arc::make_mut(&mut local.cells.0).as_mut_slice())?;
                 Ok(Some(part))
             }
         }
