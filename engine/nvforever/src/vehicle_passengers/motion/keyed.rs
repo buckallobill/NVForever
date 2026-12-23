@@ -177,6 +177,11 @@ fn elbow(forward: Vec3, up: Vec3, out: Vec3, axis: Vec3) -> Vec3 {
     arc(forward * 0.5 - up, axis) * (out * 0.45 - forward - up * 0.5)
 }
 
+/// The same for a knee: ahead when standing, up when the leg reaches ahead, and a little out.
+fn knee(forward: Vec3, up: Vec3, out: Vec3, axis: Vec3) -> Vec3 {
+    arc(forward * 0.5 - up, axis) * (out * 0.2 + forward + up * 0.5)
+}
+
 /// Brings a limb's end to `target`, or as near as its length lets it. The middle joint points
 /// the way it does already, swung round toward `bend` by `natural` (0 to 1). Returns how far the
 /// end is off.
@@ -252,23 +257,24 @@ pub(crate) fn pose(limbs: &Limbs, stand: &[Transform], sit: &[Transform], motion
     // Knees and elbows leave the first pose and meet the last one as those have them.
     let ends = (t.min(motion.duration - t) / 0.3).clamp(0.0, 1.0);
     let natural = ends * ends * (3.0 - 2.0 * ends);
-    // The way the hips face: knees bend forward.
+    // The way the hips face.
     let up = place.frame * Vec3::Z;
     let forward = match limbs.legs {
         [Some(l), Some(r)] => up.cross(posed.world[r[0]].translation - posed.world[l[0]].translation).normalize_or(place.frame * Vec3::Y),
         _ => place.frame * Vec3::Y,
     };
+    let out = |side: usize| forward.cross(up) * if side == 0 { -1.0 } else { 1.0 };
     for (n, part) in [SeatPart::LeftFoot, SeatPart::RightFoot].into_iter().enumerate() {
         let (Some(leg), Some((goal, stood, sat))) = (limbs.legs[n], goal(part, &posed)) else { continue };
-        off[3 + n] = reach(limbs, &mut locals, &mut posed, leg, goal.at, forward, natural);
+        let bend = knee(forward, up, out(n), goal.at - posed.world[leg[0]].translation);
+        off[3 + n] = reach(limbs, &mut locals, &mut posed, leg, goal.at, bend, natural);
         let want = stood.slerp(sat, goal.seated);
         let now = posed.world[leg[2]].rotation;
         turn(limbs, &mut locals, &mut posed, leg[2], want * now.inverse());
     }
     for (n, part) in [SeatPart::LeftHand, SeatPart::RightHand].into_iter().enumerate() {
         let (Some(arm), Some((goal, ..))) = (limbs.arms[n], goal(part, &posed)) else { continue };
-        let out = forward.cross(up) * if n == 0 { -1.0 } else { 1.0 };
-        let bend = elbow(forward, up, out, goal.at - posed.world[arm[0]].translation);
+        let bend = elbow(forward, up, out(n), goal.at - posed.world[arm[0]].translation);
         off[1 + n] = reach(limbs, &mut locals, &mut posed, arm, goal.at, bend, natural);
     }
     Posed { locals, open, off }
@@ -377,16 +383,21 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn an_elbow_points_back_then_down_and_never_jumps() {
+    fn elbows_and_knees_point_naturally_and_never_jump() {
         let (f, u, out) = (Vec3::Y, Vec3::Z, Vec3::X);
         assert!(elbow(f, u, out, -u).normalize().y < -0.6);
         assert!(elbow(f, u, out, f).normalize().z < -0.6);
-        let mut last = None;
+        assert!(knee(f, u, out, -u).normalize().y > 0.6);
+        assert!(knee(f, u, out, f).normalize().z > 0.6);
+        let mut last: Option<(Vec3, Vec3)> = None;
         for n in 0..=120 {
             let a = -0.6 + n as f32 * 0.025;
             let axis = Vec3::new(0.15, a.sin(), -a.cos());
             let now = elbow(f, u, out, axis).normalize();
-            assert!(last.is_none_or(|l: Vec3| l.angle_between(now) < 0.12), "jump at {n}");
+            let now = (now, knee(f, u, out, axis).normalize());
+            if let Some((elbow, knee)) = last {
+                assert!(now.0.angle_between(elbow) < 0.12 && now.1.angle_between(knee) < 0.12, "jump at {n}");
+            }
             last = Some(now);
         }
     }
