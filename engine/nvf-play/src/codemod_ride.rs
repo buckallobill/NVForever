@@ -2608,6 +2608,8 @@ fn step_air_angles(yaw: &mut f32, yaw_rate: &mut f32, bank: &mut Bank, steer: f3
 struct AirLanding {
     clean: bool,
     wheels_first: bool,
+    /// The front is the end that is high.
+    nose_up: bool,
     pitch_err: f32,
     lean_err: f32,
     yaw_err: f32,
@@ -2637,6 +2639,7 @@ fn evaluate_air_landing(
     } else {
         0.0
     };
+    let nose_up = n_fwd > 0.0;
     let clean = wheels_first
         && pitch_err <= AIR_LAND_MAX_PITCH
         && lean_err <= AIR_LAND_MAX_LEAN
@@ -2666,10 +2669,11 @@ fn tuned_landing(landing: &AirLanding, fall: f32, t: CrashTolerance) -> bool {
 }
 
 /// A touchdown under `SetRideHandling`: wheels down within `most` radians of the ground holds,
-/// however far the fall.
-fn handled_landing(landing: &AirLanding, most: f32) -> bool {
+/// however far the fall. Coming down on the rear wheel with the front high is only setting the front
+/// down, and holds up to `up`, the angle a wheelie may reach.
+fn handled_landing(landing: &AirLanding, most: f32, up: f32) -> bool {
     !landing.wheels_first
-        || landing.pitch_err > most
+        || landing.pitch_err > if landing.nose_up { most.max(up) } else { most }
         || landing.lean_err > most
         || landing.yaw_err > most + 10_f32.to_radians()
 }
@@ -3478,6 +3482,9 @@ struct Suspension {
     handling: RideHandling,
     /// Seconds the stick has been held back at full throttle.
     stunt_held: f32,
+    /// Under a mod's air handling: the stick was already held on the ground, so it turns nothing in
+    /// the air until it has been let go once.
+    carried: bool,
     wheelbase_m: f32,
     vz: f32,
     pitch: f32,
@@ -3503,6 +3510,7 @@ impl Default for Suspension {
             feel: default(),
             handling: default(),
             stunt_held: 0.0,
+            carried: false,
             wheelbase_m: DEFAULT_WHEELBASE_M,
             vz: 0.0,
             pitch: 0.0,
@@ -3722,7 +3730,16 @@ impl Suspension {
         } else {
             self.stoppie_balance(0.0).max(stoppie_bal) + FLIP_MARGIN
         };
-        let shift = input.weight_shift.clamp(-1.0, 1.0);
+        let mut shift = input.weight_shift.clamp(-1.0, 1.0);
+        // A stick held back for a wheelie would spin the bike over as soon as a crest lifts it.
+        let held = shift.abs() >= AIR_PITCH_RELEASE_DEADZONE;
+        if !self.airborne() {
+            self.carried = self.handling.air > 0.0 && held;
+        } else if !held {
+            self.carried = false;
+        } else if self.carried {
+            shift = 0.0;
+        }
 
         let v = input.speed.max(0.0);
         let top = input.top_speed.max(1.0);
@@ -5505,7 +5522,8 @@ fn crash_mounted(
         }
     };
     info!(
-        "mod ride: crash lost={lost:.1} throw=[{:.1},{:.1},{:.1}]",
+        "mod ride: crash lost={lost:.1} speed={:.0} pitch={:.1} lean={:.1} stick={:.2} throw=[{:.1},{:.1},{:.1}]",
+        pre_linvel.length(), m.suspension.pitch.to_degrees(), m.pose.lean.to_degrees(), m.controls.weight_shift,
         kinematics.throw_vel.x, kinematics.throw_vel.y, kinematics.throw_vel.z
     );
     let chassis_id = ride.chassis.get(&m.root).copied();
@@ -6225,11 +6243,15 @@ fn drive(
                     road_normal,
                 );
                 air_landing_crash = match limits {
-                    _ if handling.land > 0.0 => handled_landing(&air_landing, handling.land),
+                    _ if handling.land > 0.0 => handled_landing(&air_landing, handling.land, handling.fall),
                     Some(t) => tuned_landing(&air_landing, fall_speed, t),
                     None => landing_throws_rider(&air_landing, fall_speed),
                 };
                 let status = if air_landing_crash { "crash" } else { "clean" };
+                if air_landing_crash {
+                    info!("mod ride: crash cause=landing nose_up={} most_deg={:.0}",
+                        air_landing.nose_up, handling.land.to_degrees());
+                }
                 info!(
                     "mod ride: landing {status} pitch_err={:.1} lean_err={:.1} fall_speed={:.0} yaw_err={:.1}",
                     air_landing.pitch_err.to_degrees(),
@@ -8031,6 +8053,7 @@ mod tests {
             clean: pitch_deg.to_radians() <= AIR_LAND_MAX_PITCH
                 && lean_deg.to_radians() <= AIR_LAND_MAX_LEAN,
             wheels_first: true,
+            nose_up: false,
             pitch_err: pitch_deg.to_radians(),
             lean_err: lean_deg.to_radians(),
             yaw_err: 0.0,
@@ -11764,12 +11787,29 @@ mod tests {
         let landing = |degrees: f32| AirLanding {
             clean: false,
             wheels_first: true,
+            nose_up: false,
             pitch_err: degrees.to_radians(),
             lean_err: 0.0,
             yaw_err: 0.0,
         };
-        assert!(!handled_landing(&landing(50.0), handling().land));
-        assert!(handled_landing(&landing(79.0), handling().land));
+        let (land, up) = (handling().land, handling().fall);
+        assert!(!handled_landing(&landing(50.0), land, up));
+        assert!(handled_landing(&landing(79.0), land, up));
+        // The rear wheel first, front high: a wheelie set down.
+        let rear = |degrees: f32| AirLanding { nose_up: true, ..landing(degrees) };
+        assert!(!handled_landing(&rear(79.0), land, up));
+        assert!(handled_landing(&rear(87.0), land, up));
+    }
+
+    #[test]
+    fn a_wheelie_stick_still_held_does_not_spin_the_bike_in_the_air() {
+        let mut s = airborne(0.1);
+        s.carried = true;
+        step(&mut s, 0.0, -1.0, 60);
+        assert!(s.pitch < 0.2, "{}", s.pitch.to_degrees());
+        step(&mut s, 0.0, 0.0, 1);
+        step(&mut s, 0.0, -1.0, 60);
+        assert!(s.pitch > 0.5, "{}", s.pitch.to_degrees());
     }
 
     #[test]
