@@ -375,6 +375,9 @@ const PELVIS_PITCH_REST: f32 = 16.0;
 const PELVIS_PITCH_TUCK: f32 = 24.0;
 const TORSO_PITCH_REST: f32 = 22.5;
 const TORSO_PITCH_TUCK: f32 = 32.5;
+// [design] In a car, back against the seat (negative is behind upright).
+const CAR_TORSO_PITCH: f32 = -8.0;
+const CAR_PELVIS_PITCH: f32 = -6.0;
 // [design] Rider weight shift bends torso forward/back up to 12 deg, with small extra tuck forward.
 const WEIGHT_SHIFT_TORSO_DEG: f32 = 12.0;
 const WEIGHT_SHIFT_PELVIS_DEG: f32 = 5.0;
@@ -553,6 +556,8 @@ struct RideFrame {
     pose: RidePose,
     bike: Quat,
     motion: Life,
+    /// Degrees a car's driver has come forward off the seat to reach the wheel.
+    lean_in: f32,
 }
 
 /// How the rider is placed in the world: the direction they face and the model scale.
@@ -606,18 +611,20 @@ fn apply_posture(
     view: RiderView,
     root_rotation: Quat,
 ) {
-    let RideFrame { pose, bike, motion } = frame;
+    let RideFrame { pose, bike, motion, .. } = frame;
     let RiderView { facing, scale } = view;
     let shift = pose.weight_shift.clamp(-1.0, 1.0);
     let speed_tuck = ease((pose.speed_fraction - TUCK_START) / (1.0 - TUCK_START));
-    let pelvis_pitch = (PELVIS_PITCH_REST
-        + (PELVIS_PITCH_TUCK - PELVIS_PITCH_REST) * motion.tuck
-        + WEIGHT_SHIFT_PELVIS_DEG * shift)
-        .to_radians();
-    let torso_deg = TORSO_PITCH_REST
-        + (TORSO_PITCH_TUCK - TORSO_PITCH_REST) * speed_tuck
-        + WEIGHT_SHIFT_TORSO_DEG * shift
-        + pose.sway.y.to_degrees();
+    let (pelvis_deg, torso_deg) = if pose.car {
+        (CAR_PELVIS_PITCH, CAR_TORSO_PITCH + frame.lean_in)
+    } else {
+        (
+            PELVIS_PITCH_REST + (PELVIS_PITCH_TUCK - PELVIS_PITCH_REST) * motion.tuck,
+            TORSO_PITCH_REST + (TORSO_PITCH_TUCK - TORSO_PITCH_REST) * speed_tuck,
+        )
+    };
+    let pelvis_pitch = (pelvis_deg + WEIGHT_SHIFT_PELVIS_DEG * shift).to_radians();
+    let torso_deg = torso_deg + WEIGHT_SHIFT_TORSO_DEG * shift + pose.sway.y.to_degrees();
     set_pitch(a, pelvis, bind_posture.pelvis, bike, pelvis_pitch);
 
     let mut spine_bones = [(0usize, Quat::IDENTITY); 3];
@@ -742,7 +749,7 @@ fn solve_arms(
     inverse: Affine3A,
     first: bool,
 ) {
-    let RideFrame { pose, bike, motion } = frame;
+    let RideFrame { pose, bike, motion, .. } = frame;
     let bar = match pose.grips {
         [Some(l), Some(r)] => inverse
             .transform_vector3(r - l)
@@ -818,6 +825,23 @@ fn solve_legs(
     }
 }
 
+/// How many degrees forward of the seat's back a driver must come for both arms to reach their grips (`grips` in the
+/// skeleton's space), no further than a rider leans.
+fn lean_to_reach(a: &Animator, pelvis: usize, arms: [[usize; 3]; 2], grips: [Option<Vec3>; 2], bike: Quat) -> f32 {
+    arms.into_iter()
+        .zip(grips)
+        .zip([-1.0, 1.0])
+        .filter_map(|((arm, grip), side)| {
+            let [s, e, h] = arm.map(|i| point(a, i));
+            let (length, _) = hand_geometry(a, arm[2], side);
+            let wrist = grip? - bike * Vec3::Y * (0.6 * length);
+            let short = wrist.distance(s) - arm_span(s, e, h, 25.0);
+            Some((short / s.distance(point(a, pelvis)).max(1.0)).max(0.0).to_degrees())
+        })
+        .fold(0.0, f32::max)
+        .min(TORSO_PITCH_REST - CAR_TORSO_PITCH)
+}
+
 fn pose_third_body(
     a: &mut Animator,
     root: &mut Transform,
@@ -853,13 +877,14 @@ fn pose_third_body(
     root.rotation = banked * bind.inverse();
     let bike = root.rotation.inverse() * banked;
     let bind_posture = BindPosture::capture(a, pelvis);
-    let frame = RideFrame { pose, bike, motion };
+    let frame = RideFrame { pose, bike, motion, lean_in: 0.0 };
 
     // 1. Subtle base motion from the clip (35% on body, full curl on fingers).
     if let Some(clip) = clip {
         clip.apply(a, bind, pose);
     }
-    // 2. Motorcycle posture layer before IK so the forward torso drives the shoulders.
+    // 2. Posture layer before IK so the torso drives the shoulders.
+    let unposed = pose.car.then(|| a.locals.clone());
     apply_posture(
         a,
         pelvis,
@@ -869,6 +894,18 @@ fn pose_third_body(
         view,
         root.rotation,
     );
+    // A car's driver who cannot reach the wheel from the back of the seat comes forward by what is short; the wheel
+    // turning moves the grips, and the back follows. Else the arm solve drew the shoulders out of the body.
+    if let Some(unposed) = unposed {
+        let hips = seat_target(pose) - root.rotation * (point(a, pelvis) * scale);
+        let to_body = affine(Transform { translation: hips, ..*root }).inverse();
+        let grips = pose.grips.map(|g| g.map(|g| to_body.transform_point3(g)));
+        let lean_in = lean_to_reach(a, pelvis, [left, right], grips, bike);
+        if lean_in > 0.0 {
+            a.locals.copy_from_slice(&unposed);
+            apply_posture(a, pelvis, [left, right], &bind_posture, RideFrame { lean_in, ..frame }, view, root.rotation);
+        }
+    }
     // Anchor the animated pelvis after the clip has rotated its ancestors.
     root.translation = seat_target(pose) - root.rotation * (point(a, pelvis) * scale);
     root.translation += banked * Vec3::X * hip_shift(pose);
@@ -982,7 +1019,7 @@ pub(super) fn pose(
             pose.eye + banked * Vec3::new(0.0, -5.0, -16.0) - root.rotation * (shoulders * scale);
         let inverse = affine(root).inverse();
         let bike = root.rotation.inverse() * banked;
-        let frame = RideFrame { pose, bike, motion };
+        let frame = RideFrame { pose, bike, motion, lean_in: 0.0 };
         solve_arms(
             a,
             [Some(left), Some(right)],
@@ -1331,6 +1368,7 @@ fn plant_foot(
         },
         bike,
         motion: Life::default(),
+        lean_in: 0.0,
     };
     plant_foot_with_clearance(
         a,
@@ -1802,6 +1840,27 @@ fn posture_sets_rider_triangle_at_rest_and_tuck() {
             .0);
             (a, root)
         };
+
+        // A car's driver sits back, and comes forward only as far as the wheel asks, hands on it.
+        let car = |across: f32, ahead: f32, up: f32| {
+            let grips = [-across, across].map(|x| Some(rider + Vec3::new(x, ahead, up)));
+            let mut a = Animator::new(skel.clone(), vec![Entity::PLACEHOLDER; nodes.len()], None);
+            let mut root = Transform::IDENTITY;
+            let pose = RidePose { car: true, rider, bike_frame: Quat::IDENTITY, grips, ..default() };
+            let view = RiderView { facing: Quat::IDENTITY, scale: 1.0 };
+            assert!(pose_third_body(&mut a, &mut root, pose, clip, None, view, None).0);
+            let back = pitch_from_bind(&a, 5, Quat::IDENTITY, Quat::IDENTITY).to_degrees();
+            let head = root.transform_point(point(&a, 8)) - root.transform_point(point(&a, 2));
+            let off = [(12, grips[0]), (18, grips[1])]
+                .map(|(hand, grip)| root.transform_point(point(&a, hand)).distance(grip.unwrap()));
+            (back, head, off[0].max(off[1]))
+        };
+        let (back, head, off) = car(14.0, 28.0, 22.0);
+        assert!((CAR_TORSO_PITCH - 0.5..CAR_TORSO_PITCH + 2.5).contains(&back), "{back}");
+        assert!(head.y < 2.0 && off < 10.0, "head={head} off={off}");
+        let (far, _, off) = car(26.0, 49.0, 14.0);
+        assert!(far > back + 8.0 && far <= TORSO_PITCH_REST + 2.5, "{far}");
+        assert!(off < 10.0, "off={off}");
 
         // Rest posture: torso 20-25 deg, curved spine, level head, elbows 100-120, knees 90-100.
         let (a_rest, root_rest) = run(0.0, None);
@@ -2328,6 +2387,7 @@ fn weight_shift_bends_torso_forward_and_back_with_forward_tuck() {
                 pose,
                 bike: Quat::IDENTITY,
                 motion: life(pose),
+                lean_in: 0.0,
             },
             RiderView { facing: Quat::IDENTITY, scale: 1.0 },
             Quat::IDENTITY,

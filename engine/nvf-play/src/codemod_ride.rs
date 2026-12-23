@@ -512,6 +512,8 @@ pub struct RiderStyle {
 /// Current game-space targets for the renderer. Absent outside a ride.
 #[derive(Clone, Copy, Default, Debug)]
 pub struct RidePose {
+    /// A car's seat: its driver sits back against it, not forward over a tank.
+    pub car: bool,
     pub seconds: f32,
     pub speed_fraction: f32,
     pub throttle: f32,
