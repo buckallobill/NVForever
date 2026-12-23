@@ -27,7 +27,7 @@ use nvf_play::space::to_bevy;
 use nvf_play::surface::SurfaceBridge;
 
 use crate::codemod_anim_ik::AnimIkRuntime;
-use crate::codemod_gltf::{is_dynamic_lens_material, GltfMaterialName};
+use crate::codemod_gltf::{is_dynamic_lens_material, CodeModAssetBudget, GltfMaterialName};
 use crate::codemod_gltf_pbr::{CodemodAssetCache, CodemodPbrMaterial, CodemodPbrUniform};
 use crate::codemod_vehicles::CodemodVehiclesRenderState;
 use crate::codemod_vfx::CodemodVfxState;
@@ -52,6 +52,8 @@ const LIFT: f32 = 0.105;
 const MARK_RANGE: f32 = 1750.0;
 /// Marks drawn at once, the nearest objects' first.
 const MARKS_DRAWN: usize = 400;
+/// The longest a new model's parts wait unseen for their pictures, in seconds [design].
+const HOLD: f32 = 1.0;
 
 pub(crate) struct SurfaceDrawPlugin;
 
@@ -62,7 +64,7 @@ impl Plugin for SurfaceDrawPlugin {
             Update,
             (sync, limit_marks)
                 .chain()
-                .run_if(|bridge: Option<Res<SurfaceBridge>>| bridge.is_some_and(|b| b.active()))
+                .run_if(|bridge: Option<Res<SurfaceBridge>>, draw: Res<SurfaceDraw>| !draw.objects.is_empty() || bridge.is_some_and(|b| b.active()))
                 .after(crate::vehicle_paint::sync_vehicle_paint)
                 .after(crate::vehicle_dents::sync_vehicle_dents)
                 .after(crate::codemod_vehicles::drive_vehicles)
@@ -155,11 +157,14 @@ struct Object {
     marks: Vec<Entity>,
     /// The meshes the marks were cut from: a dent swaps one.
     marked: Vec<(Entity, AssetId<Mesh>)>,
+    /// Since when a model that just appeared waits for its look, and the parts not shown until
+    /// then with what they had.
+    held: Option<(f32, Vec<(Entity, Visibility)>)>,
 }
 
 impl Object {
     fn new(state: Arc<SurfaceState>) -> Self {
-        Self { state, root: None, look_due: true, marks_due: true, dressed: Vec::new(), wipe: None, marks: Vec::new(), marked: Vec::new() }
+        Self { state, root: None, look_due: true, marks_due: true, dressed: Vec::new(), wipe: None, marks: Vec::new(), marked: Vec::new(), held: None }
     }
 
     fn local_wipe(&self) -> bool {
@@ -184,6 +189,7 @@ struct Models<'w, 's> {
     vehicles: Option<Res<'w, CodemodVehiclesRenderState>>,
     owners: Query<'w, 's, &'static VehicleOwnerMod>,
     children: Query<'w, 's, (Option<&'static Children>, Has<RestFromMesh>, Has<ModelRoot>)>,
+    new: Query<'w, 's, (), Added<ModelRoot>>,
 }
 
 impl Models<'_, '_> {
@@ -241,6 +247,7 @@ struct Stores<'w, 's> {
     parts: Query<'w, 's, PartData>,
     places: Query<'w, 's, &'static GlobalTransform>,
     transforms: Query<'w, 's, &'static Transform>,
+    shown: Query<'w, 's, &'static Visibility>,
     standard_events: MessageReader<'w, 's, AssetEvent<StandardMaterial>>,
     pbr_events: MessageReader<'w, 's, AssetEvent<CodemodPbrMaterial>>,
 }
@@ -287,18 +294,39 @@ impl Stores<'_, '_> {
 /// The pictures of one look, once all are there.
 #[derive(Default)]
 struct LookPictures {
+    base: Option<Handle<Image>>,
     color_map: Option<Handle<Image>>,
     masks: Option<Handle<Image>>,
+    /// The mask array's pictures, slice by slice.
+    slices: Vec<String>,
     tiles: Option<Handle<Image>>,
     tile_normals: Option<Handle<Image>>,
 }
 
+/// The pictures of one mod, as a frame asks for them.
+struct Shelf<'a> {
+    pictures: &'a mut Pictures,
+    owner: &'a str,
+    files: &'a Phase2aBridge,
+    limits: &'a CodeModAssetBudget,
+    now: f32,
+}
+
+impl Shelf<'_> {
+    fn get(&mut self, what: Picture) -> Got {
+        self.pictures.get(&(self.owner.to_owned(), what), self.files, self.limits, self.now)
+    }
+}
+
 /// Fetches a look's pictures. `None` while one is on its way. A picture that cannot be had takes
-/// what needs it out of `look`: its masks all the layers, its colour map or tiles only themselves.
-fn fetch(look: &mut Look, mut get: impl FnMut(Picture) -> Got) -> Option<LookPictures> {
+/// what needs it out of `look`: its masks all the layers, the others only themselves. `cutoff` is
+/// the part's, when its alpha cuts it out.
+fn fetch(look: &mut Look, cutoff: Option<u8>, shelf: &mut Shelf) -> Option<LookPictures> {
     let mut out = LookPictures::default();
     let mut waiting = false;
-    let mut ask = |what: Picture| match get(what) {
+    let slots = material::mask_slots(look).map(|slots| slots.into_iter().map(|(path, _)| path.to_owned()).collect::<Vec<_>>());
+    out.slices = slots.as_ref().filter(|s| !s.is_empty()).map_or_else(Vec::new, |paths| shelf.pictures.mask_set(shelf.owner, paths));
+    let mut ask = |what: Picture| match shelf.get(what) {
         Got::Ready(image) => Ok(Some(image)),
         Got::Waiting => {
             waiting = true;
@@ -306,15 +334,21 @@ fn fetch(look: &mut Look, mut get: impl FnMut(Picture) -> Got) -> Option<LookPic
         }
         Got::Failed => Err(()),
     };
+    if let Some(path) = look.base_map.clone() {
+        match ask(Picture::Base { path, cutoff }) {
+            Ok(image) => out.base = image,
+            Err(()) => look.base_map = None,
+        }
+    }
     if let Some(path) = look.color_map.clone() {
         match ask(Picture::Color(path)) {
             Ok(image) => out.color_map = image,
             Err(()) => look.color_map = None,
         }
     }
-    match material::mask_slots(look).map(|slots| slots.into_iter().map(|(path, _)| path.to_owned()).collect::<Vec<_>>()) {
+    match slots {
         Some(paths) if paths.is_empty() => {}
-        Some(paths) => match ask(Picture::Masks(paths)) {
+        Some(_) => match ask(Picture::Masks(out.slices.clone())) {
             Ok(image) => out.masks = image,
             Err(()) => look.layers.clear(),
         },
@@ -402,30 +436,35 @@ fn sync(
         if object.root != root {
             // The old model went with all that was on it.
             *object = Object { root, ..Object::new(object.state.clone()) };
+            object.held = root.filter(|&r| models.new.contains(r)).map(|_| (now, Vec::new()));
         }
         let Some((root, owner)) = found else { continue };
         let reloads = cache.reloads_of(&owner);
         if draw.reloads.insert(owner.clone(), reloads).is_some_and(|was| was != reloads) {
             draw.pictures.forget(&owner);
         }
-        let mut get = |what: Picture| draw.pictures.get(&(owner.clone(), what), &files, &cache.limits, now);
+        let mut shelf = Shelf { pictures: &mut draw.pictures, owner: &owner, files: &files, limits: &cache.limits, now };
 
         // The pictures in use count as used, so they stay.
         object.look_due |= object.dressed.iter().any(|d| touched.contains(&d.own) || stores.own(d.entity) != Some(d.own));
         if object.look_due {
-            object.look_due = !dress(object, models.parts(root), &blank, &mut get, &mut commands, &mut stores);
+            object.look_due = !dress(object, models.parts(root), &blank, &mut shelf, &mut commands, &mut stores);
         } else {
-            for look in object.state.materials.values() {
-                fetch(&mut look.clone(), &mut get);
+            for part in &object.dressed {
+                let Ok((_, _, Some(name), _, _, _)) = stores.parts.get(part.entity) else { continue };
+                let Some(look) = object.state.materials.get(&name.0) else { continue };
+                let cutoff = stores.looks.get(&part.material).and_then(|m| cut(&m.base));
+                fetch(&mut look.clone(), cutoff, &mut shelf);
             }
         }
+        hold(object, now, &mut commands, &models, &stores);
 
         object.marks_due |= object.marked.iter().any(|(e, mesh)| stores.parts.get(*e).is_ok_and(|p| p.1.id() != *mesh));
         let sheets: BTreeSet<&str> = object.state.marks.iter().map(|m| m.sheet.as_str()).collect();
         let mut ready = BTreeMap::new();
         let mut waiting = false;
         for sheet in sheets {
-            match get(Picture::Color(sheet.to_owned())) {
+            match shelf.get(Picture::Color(sheet.to_owned())) {
                 Got::Ready(image) => {
                     let key = (owner.clone(), Picture::Color(sheet.to_owned()));
                     let material = draw.sheets.entry(key.clone()).or_insert_with(|| stores.marks.add(marks::material(image)));
@@ -445,8 +484,37 @@ fn sync(
     draw.sheets.retain(|key, _| sheets_used.contains(key));
 }
 
+/// The alpha a material is cut out at.
+fn cut(material: &StandardMaterial) -> Option<u8> {
+    if let AlphaMode::Mask(at) = material.alpha_mode { Some((at.clamp(0.0, 1.0) * 255.0).round() as u8) } else { None }
+}
+
+/// Keep the parts of a model that just appeared unseen until their look is on: the file's own
+/// would show for the moment its pictures take.
+fn hold(object: &mut Object, now: f32, commands: &mut Commands, models: &Models, stores: &Stores) {
+    let Some((since, mut hidden)) = object.held.take() else { return };
+    if object.look_due && now - since < HOLD {
+        for entity in object.root.map_or_else(Vec::new, |root| models.parts(root)) {
+            let looked = stores.parts.get(entity).is_ok_and(|p| p.2.is_some_and(|name| object.state.materials.contains_key(&name.0)));
+            let Some(&own) = stores.shown.get(entity).ok().filter(|v| looked && **v != Visibility::Hidden) else { continue };
+            commands.entity(entity).try_insert(Visibility::Hidden);
+            hidden.push((entity, own));
+        }
+        object.held = Some((since, hidden));
+    } else {
+        show(commands, hidden);
+    }
+}
+
+fn show(commands: &mut Commands, hidden: Vec<(Entity, Visibility)>) {
+    for (entity, own) in hidden {
+        commands.entity(entity).try_insert(own);
+    }
+}
+
 /// Take everything off a model that is still there.
 fn clear(commands: &mut Commands, stores: &mut Stores, object: Object) {
+    show(commands, object.held.map(|h| h.1).unwrap_or_default());
     for part in object.dressed {
         stores.undress(commands, part.entity);
     }
@@ -456,7 +524,7 @@ fn clear(commands: &mut Commands, stores: &mut Stores, object: Object) {
 }
 
 /// Put the state's looks on the model's parts. False while something is still on its way.
-fn dress(object: &mut Object, parts: Vec<Entity>, blank: &Handle<Image>, get: &mut impl FnMut(Picture) -> Got, commands: &mut Commands, stores: &mut Stores) -> bool {
+fn dress(object: &mut Object, parts: Vec<Entity>, blank: &Handle<Image>, shelf: &mut Shelf, commands: &mut Commands, stores: &mut Stores) -> bool {
     let mut done = !parts.is_empty();
     let state = object.state.clone();
     let grid = state.wipe.as_ref();
@@ -479,19 +547,26 @@ fn dress(object: &mut Object, parts: Vec<Entity>, blank: &Handle<Image>, get: &m
         let rest = rest.0;
         let had = before.iter().position(|d| d.entity == entity).map(|i| before.swap_remove(i));
         let mut look = look.clone();
-        let made = stores.own(entity).and_then(|own| Some((own, stores.under(own)?))).zip(fetch(&mut look, &mut *get));
-        let Some(((own, (base, params, paint_kw)), pictures)) = made else {
+        let under = stores.own(entity).and_then(|own| Some((own, stores.under(own)?)));
+        let made = under.and_then(|under| {
+            let pictures = fetch(&mut look, cut(&under.1 .0), shelf)?;
+            Some((under, pictures))
+        });
+        let Some(((own, (mut base, params, paint_kw)), pictures)) = made else {
             done = false;
             object.dressed.extend(had);
             continue;
         };
         let wiped = look.layers.iter().any(|l| l.wipe.is_some());
+        if pictures.base.is_some() {
+            base.base_color_texture = pictures.base;
+        }
         let material = SurfaceMaterial {
             base,
             extension: SurfaceExt {
                 params,
                 paint_kw,
-                look: material::pack(&look, rest, grid),
+                look: material::pack(&look, rest, grid, &pictures.slices),
                 masks: Some(pictures.masks.unwrap_or_else(|| blank.clone())),
                 color_map: pictures.color_map,
                 wipe: object.wipe.clone().filter(|_| wiped),
