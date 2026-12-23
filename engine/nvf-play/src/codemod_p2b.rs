@@ -2263,15 +2263,26 @@ pub fn parse_control_name(name: &str) -> Option<Control> {
 #[derive(Resource, Debug, Default, Clone)]
 pub struct ControlConsumeState {
     entries: Vec<(String, Control)>,
+    /// The mods holding the player's stance this frame ([`Self::holds_stance`]).
+    stance: Vec<String>,
 }
 
 impl ControlConsumeState {
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.entries.is_empty() && self.stance.is_empty()
     }
 
     /// Suppress a named vanilla [`Control`] for the current frame only.
     pub fn consume_control(&mut self, owner: &str, control_name: &str) -> bool {
+        if control_name.trim().eq_ignore_ascii_case("stance") {
+            if owner.is_empty() {
+                return false;
+            }
+            if !self.stance.iter().any(|o| o == owner) {
+                self.stance.push(owner.to_string());
+            }
+            return true;
+        }
         let Some(control) = parse_control_name(control_name) else {
             return false;
         };
@@ -2294,15 +2305,22 @@ impl ControlConsumeState {
         self.entries.iter().any(|(_, c)| *c == control)
     }
 
+    /// A mod has the player mounted by means of its own (`stance`): no sneaking.
+    pub fn holds_stance(&self) -> bool {
+        !self.stance.is_empty()
+    }
+
     /// Clear all per-frame suppressions (runs automatically every `PreUpdate`).
     pub fn clear_frame(&mut self) {
         self.entries.clear();
+        self.stance.clear();
     }
 
     /// Retire all suppressions owned by `owner`.
     pub fn retire_owner(&mut self, owner: &str) -> usize {
         let before = self.entries.len();
         self.entries.retain(|(o, _)| o != owner);
+        self.stance.retain(|o| o != owner);
         before - self.entries.len()
     }
 }
