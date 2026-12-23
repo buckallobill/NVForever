@@ -309,6 +309,11 @@ pub(crate) fn pose(limbs: &Limbs, stand: &[Transform], sit: &[Transform], motion
         rotation: a.rotation.slerp(b.rotation, toward),
         scale: a.scale.lerp(b.scale, toward),
     }).collect();
+    // The hips turn the short way from the one pose to the other. Bone by bone, a quarter turn the
+    // poses hold in different bones would add up to the long way round.
+    let hips = |b: &Body| b.world[limbs.pelvis].rotation;
+    let above = locals[0].rotation.inverse() * hips(&body(limbs, &locals));
+    locals[0].rotation = (hips(&standing).slerp(hips(&seated), toward) * above.inverse()).normalize();
     let further = |share: f32| Quat::from_axis_angle(place.frame * Vec3::Z, (heading(motion, t) * share).to_radians());
     locals[0].rotation = (further(1.0) * locals[0].rotation).normalize();
     let mut posed = body(limbs, &locals);
@@ -420,6 +425,33 @@ pub(crate) mod tests {
     fn lengths(limbs: &Limbs, locals: &[Transform]) -> Vec<f32> {
         let world = body(limbs, locals).world;
         limbs.parent.iter().enumerate().filter_map(|(i, p)| Some(world[i].translation.distance(world[(*p)?].translation))).collect()
+    }
+
+    #[test]
+    fn hips_turn_the_short_way_whichever_bone_holds_the_turn() {
+        let (limbs, mut stand) = person();
+        // Standing a quarter turn to the right; seated straight, but with the turn split between root and hips.
+        let z = |deg: f32| Quat::from_rotation_z(deg.to_radians());
+        stand[0].rotation = z(-84.0);
+        for split in [0.0, 60.0, 110.0, 170.0, -110.0] {
+            let mut sit = sitting(&limbs, &stand);
+            sit[0].rotation = z(split);
+            sit[limbs.pelvis].rotation = z(-split);
+            for entering in [true, false] {
+                let motion = SeatMotion { duration: 1.0, keys: Vec::new() };
+                let door = |p: Vec3, _: f32| p;
+                let place = Place { origin: Vec3::ZERO, frame: Quat::IDENTITY, door: &door };
+                let (mut total, mut last) = (0.0_f32, None::<f32>);
+                for i in 0..=60 {
+                    let posed = pose(&limbs, &stand, &sit, &motion, Start { entering, open: 0.0 }, &place, i as f32 / 60.0);
+                    let across = body(&limbs, &posed.locals).world[limbs.pelvis].rotation * Vec3::X;
+                    let now = across.y.atan2(across.x).to_degrees();
+                    if let Some(was) = last { total += ((now - was + 540.0).rem_euclid(360.0) - 180.0).abs(); }
+                    last = Some(now);
+                }
+                assert!((total - 84.0).abs() < 1.0, "split {split}, entering {entering}: turned {total} degrees");
+            }
+        }
     }
 
     #[test]
