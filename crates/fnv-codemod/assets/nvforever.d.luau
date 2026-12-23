@@ -1506,6 +1506,7 @@ export type SurfaceMark = {
     area: {number}?, -- left, top, right, bottom of what is shown, 0 to 1; size is its longer side
     background: (SurfaceGround | { of: SurfaceGround, low: number?, high: number? })?,
     tint: SurfaceColor?, -- its one colour, in place of the picture's
+    brightness: number?, -- times its colours, 0 to 4; none: 1
     painted: boolean?, -- part of the paint: wear, layers and wiping go over it
     grid: {number}?, -- columns and rows
     cell: {number}?, -- column and row, from 1

@@ -158,6 +158,7 @@ impl api::Host for Data {
             area: m.area.map(Into::into),
             background: m.background.map(background),
             tint: m.tint.map(Into::into),
+            brightness: m.brightness.unwrap_or(1.0),
             painted: m.painted,
         };
         let id = self.surface_call(of, SurfaceOp::Add { mark, space: space(m.space) })?;

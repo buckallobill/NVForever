@@ -31,7 +31,7 @@ fn mark(at: [f32; 3]) -> Mark {
         id: 0, sheet: "assets/marks.png".into(), grid: [2, 2], cell: [1, 0], at,
         normal: [0.0, 1.0, 0.0], angle: 0.0, size: 0.1, strength: 1.0,
         normal_map: None, orm: None, parts: vec![],
-        area: None, background: None, tint: None, painted: false,
+        area: None, background: None, tint: None, brightness: 1.0, painted: false,
     }
 }
 
@@ -39,7 +39,7 @@ fn mark(at: [f32; 3]) -> Mark {
 fn sign() -> Mark {
     Mark {
         sheet: r"textures\signs\a.dds".into(), grid: [1, 1], cell: [0, 0], parts: names(&["lid"]), area: Some([0.1, 0.2, 0.6, 0.9]),
-        background: Some(Background { of: Ground::Color([0.5, 0.1, 0.0]), low: 0.1, high: 0.3 }), tint: Some([0.8, 0.5, 0.1]), painted: true,
+        background: Some(Background { of: Ground::Color([0.5, 0.1, 0.0]), low: 0.1, high: 0.3 }), tint: Some([0.8, 0.5, 0.1]), brightness: 1.5, painted: true,
         ..mark([0.4; 3])
     }
 }
@@ -199,7 +199,8 @@ fn values_out_of_bounds_are_refused() {
         Mark { area: Some([0.0, 0.0, 1.0, 1.5]), ..game.clone() },
         Mark { grid: [2, 2], ..cut.clone() },
         Mark { background: dark(0.4, 0.4), ..game.clone() },
-        Mark { tint: Some([f32::NAN; 3]), ..game },
+        Mark { tint: Some([f32::NAN; 3]), ..game.clone() },
+        Mark { brightness: 5.0, ..game },
     ] {
         assert!(m.validate().is_err(), "{m:?}");
     }

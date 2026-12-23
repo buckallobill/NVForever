@@ -204,6 +204,8 @@ pub struct Mark {
     pub background: Option<Background>,
     /// Its one colour, in place of the picture's; what is light and dark in it stays faintly.
     pub tint: Option<Color>,
+    /// Times its colours as stored; 1 leaves them as they are.
+    pub brightness: f32,
     /// Part of the surface's paint: wear, layers and wiping go over it as they do beside it.
     pub painted: bool,
 }
@@ -614,7 +616,8 @@ impl Mark {
             }
         }
         self.tint.map_or(Ok(()), |c| color(c, "tint"))?;
-        let cut = self.painted || self.area.is_some() || self.background.is_some() || self.tint.is_some() || is_game_picture(&self.sheet);
+        within(self.brightness, 0.0, 4.0, "brightness")?;
+        let cut = self.painted || self.brightness != 1.0 || self.area.is_some() || self.background.is_some() || self.tint.is_some() || is_game_picture(&self.sheet);
         if cut && (self.normal_map.is_some() || self.orm.is_some()) {
             return Err("normal_map and orm go with a plain sheet of the mod only".into());
         }

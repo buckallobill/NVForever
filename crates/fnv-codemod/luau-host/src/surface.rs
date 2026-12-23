@@ -212,6 +212,7 @@ fn mark(t: &Table) -> Result<api::MarkSpec> {
             Value::Nil => None,
             v => Some(color(&v, "tint")?),
         },
+        brightness: opt_f32(t, "brightness")?,
         painted: t.get::<Option<bool>>("painted")?.unwrap_or(false),
     })
 }

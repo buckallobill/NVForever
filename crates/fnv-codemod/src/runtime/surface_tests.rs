@@ -124,6 +124,7 @@ function on_init()
         painted = true, at = {1, 2, 3}, normal = {0, 0, 1}, space = "rest", size = 0.5, part = "lid" }
     assert(surface.add("one", sign))
     sign.background, sign.tint = { of = {1, 0, 0}, high = 0.5 }, nil
+    sign.brightness = 1.4
     assert(surface.add("one", sign))
     sign.sheet = "textures/../a.dds"
     assert(not surface.add("one", sign))
@@ -145,6 +146,7 @@ end
     assert_eq!((sign.sheet.as_str(), sign.area, sign.tint, sign.painted), ("textures/signs/a.dds", Some([0.1, 0.2, 0.6, 0.9]), Some([0.5, 0.4, 0.3]), true));
     assert_eq!(sign.background, Some(Background { of: Ground::Dark, low: 0.3, high: 0.45 }));
     assert_eq!(on_red.background, Some(Background { of: Ground::Color([1.0, 0.0, 0.0]), low: 0.12, high: 0.5 }));
+    assert_eq!((sign.brightness, on_red.brightness), (1.0, 1.4));
     assert_eq!((mark.background.is_none(), mark.painted), (true, false));
     assert_eq!((body.parts.as_slice(), body.normal_map.as_deref(), body.orm.as_deref()),
         (["body".to_owned()].as_slice(), Some("assets/relief.png"), Some("assets/orm.png")));

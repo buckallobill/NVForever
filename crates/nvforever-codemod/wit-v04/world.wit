@@ -1034,6 +1034,8 @@ interface surface {
         background: option<background>,
         /// Its one colour, in place of the picture's.
         tint: option<tuple<f32, f32, f32>>,
+        /// Times its colours as stored, 0 to 4. None: 1, as they are.
+        brightness: option<f32>,
         /// It is part of the paint: wear, layers and wiping go over it as they do beside it.
         painted: bool,
     }

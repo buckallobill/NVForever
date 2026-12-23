@@ -22,6 +22,7 @@ pub(super) struct Cut {
     low: u32,
     high: u32,
     tint: Option<[u32; 3]>,
+    brightness: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -45,7 +46,7 @@ fn luma([r, g, b]: [f32; 3]) -> f32 {
 impl Cut {
     /// None for a mark that is a plain cell of a sheet.
     pub(super) fn of(mark: &Mark) -> Option<Self> {
-        let cut = mark.painted || mark.area.is_some() || mark.background.is_some() || mark.tint.is_some() || is_game_picture(&mark.sheet);
+        let cut = mark.painted || mark.brightness != 1.0 || mark.area.is_some() || mark.background.is_some() || mark.tint.is_some() || is_game_picture(&mark.sheet);
         cut.then(|| {
             let [columns, rows] = mark.grid.map(f32::from);
             let [column, row] = mark.cell.map(f32::from);
@@ -66,6 +67,7 @@ impl Cut {
                 low: low.to_bits(),
                 high: high.to_bits(),
                 tint: mark.tint.map(|t| t.map(|c| stored(c).to_bits())),
+                brightness: mark.brightness.to_bits(),
             }
         })
     }
@@ -134,8 +136,9 @@ impl Cut {
                 *color = tint.map(|c| c * light);
             }
         }
+        let brightness = f32::from_bits(self.brightness);
         let byte = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
-        let rgba = colors.iter().zip(&kept).flat_map(|([r, g, b], a)| [byte(*r), byte(*g), byte(*b), byte(*a)]).collect();
+        let rgba = colors.iter().zip(&kept).flat_map(|([r, g, b], a)| [byte(*r * brightness), byte(*g * brightness), byte(*b * brightness), byte(*a)]).collect();
         Ok(DecodedRawRgba { width: side as u32, height: side as u32, rgba })
     }
 }
@@ -179,7 +182,7 @@ mod tests {
     fn mark(background: Option<Background>) -> Mark {
         Mark {
             id: 1, sheet: r"textures\a.dds".into(), normal_map: None, orm: None, grid: [1, 1], cell: [0, 0], at: [0.0; 3], normal: [0.0, 0.0, 1.0],
-            angle: 0.0, size: 1.0, strength: 1.0, parts: Vec::new(), area: None, background, tint: None, painted: true,
+            angle: 0.0, size: 1.0, strength: 1.0, parts: Vec::new(), area: None, background, tint: None, brightness: 1.0, painted: true,
         }
     }
 
@@ -226,6 +229,8 @@ mod tests {
         let sign = Mark { area: Some([0.0, 0.0, 0.5, 1.0]), tint: Some([1.0, 0.0, 0.0]), ..mark(Some(dark)) };
         let made = Cut::of(&sign).expect("cut").make(&flag()).expect("made");
         assert_eq!(at(&made, 0.5, 0.5), [255, 0, 0, 255]);
+        let half = Cut::of(&Mark { brightness: 0.5, ..sign }).expect("cut").make(&flag()).expect("made");
+        assert_eq!(at(&half, 0.5, 0.5), [128, 0, 0, 255]);
     }
 
     #[test]

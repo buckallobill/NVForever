@@ -950,7 +950,7 @@ mod tests {
             assert_eq!(hit.parts, ["door"]);
             assert!((hit.per_unit * SCALE - 1.0).abs() < 1e-3);
 
-            let hole = Mark { id: 1, sheet: "holes".into(), normal_map: None, orm: None, parts: hit.parts, grid: [1, 1], cell: [0, 0], at: hit.at, normal: hit.normal, angle: 0.0, size: 0.1, strength: 1.0, area: None, background: None, tint: None, painted: false };
+            let hole = Mark { id: 1, sheet: "holes".into(), normal_map: None, orm: None, parts: hit.parts, grid: [1, 1], cell: [0, 0], at: hit.at, normal: hit.normal, angle: 0.0, size: 0.1, strength: 1.0, area: None, background: None, tint: None, brightness: 1.0, painted: false };
             let state = Arc::new(SurfaceState { marks: vec![hole], ..default() });
             let on = world
                 .run_system_once(move |mut commands: Commands, models: Models, mut stores: Stores| {

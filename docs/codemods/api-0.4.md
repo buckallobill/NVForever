@@ -200,7 +200,8 @@ surface.set(handle, nil)                                                      --
   `size` is its longer side. `background` says what to leave out: `"alpha"` (the usual), `"dark"`, `"light"` or a
   colour, or `{ of = ..., low = ..., high = ... }` with own limits: at `low` or under it a point is left out, at
   `high` or over it it stays whole. The values are 0 to 1 of the picture as stored: alpha, how light, how dark,
-  how far from the colour. `tint` gives it one colour. All of these work on the mod's own pictures too, without
+  how far from the colour. `tint` gives it one colour, and
+  `brightness` (0 to 4, usually 1) makes a dull picture clearer. All of these work on the mod's own pictures too, without
   `normal_map` and `orm`.
 - **Painted marks** (`painted = true`) are part of the paint: vehicle paint's wear, the layers and wiping go over
   them as beside them, and they are the last to go when an object has more than 40 marks. On a look with a
