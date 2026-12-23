@@ -349,17 +349,19 @@ const CABIN_MASS_MOST: f32 = 8000.0;
 /// its length. None for a car on its side or its back.
 fn cabin(car: &nvf_play::codemod_ride::CameraBlock) -> Option<fnv_phys::RoofBox> {
     let axes = [Vec3::X, Vec3::Y, Vec3::Z].map(|a| car.rot * a);
-    let up = (0..3).max_by(|&a, &b| axes[a].z.abs().total_cmp(&axes[b].z.abs()))?;
-    if axes[up].z.abs() < 0.7 {
+    // The car's own up is its model's y (glTF), which a model's facing only turns about. Taking whichever axis stood
+    // most upright, a car on its side or its nose still had a roof.
+    let up = 1;
+    if axes[up].z < 0.7 {
         return None;
     }
-    let (mut width, mut length) = ((up + 1) % 3, (up + 2) % 3);
+    let (mut width, mut length) = (0, 2);
     if car.half[width] > car.half[length] {
         std::mem::swap(&mut width, &mut length);
     }
     let half_up = car.half[up] * 0.5;
     Some(fnv_phys::RoofBox {
-        center: (car.center + axes[up] * axes[up].z.signum() * half_up).to_array(),
+        center: (car.center + axes[up] * half_up).to_array(),
         yaw: axes[width].y.atan2(axes[width].x),
         half: [car.half[width], car.half[length] * 0.45, half_up],
     })
@@ -1345,7 +1347,11 @@ mod cabin_tests {
         assert!((Vec3::from_array(roof.center) - Vec3::new(100.0, 0.0, 75.0)).length() < 0.01);
         assert!((roof.yaw - std::f32::consts::FRAC_PI_2).abs() < 0.01, "{}", roof.yaw);
         assert!((Vec3::from_array(roof.half) - Vec3::new(70.0, 85.5, 25.0)).length() < 0.01);
-        assert!(cabin(&car(Quat::from_rotation_y(1.5) * upright)).is_none());
+        // Stood on its nose, rolled onto its side (about its length, game x) and onto its back.
+        for turned in [Quat::from_rotation_y(1.5), Quat::from_rotation_x(1.5), Quat::from_rotation_x(std::f32::consts::PI)] {
+            assert!(cabin(&car(turned * upright)).is_none(), "{turned:?}");
+        }
+        assert!(cabin(&car(Quat::from_rotation_z(1.0) * upright)).is_some(), "turned on the spot");
     }
 }
 
