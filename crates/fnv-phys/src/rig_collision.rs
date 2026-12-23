@@ -407,6 +407,27 @@ mod tests {
     }
 
     #[test]
+    fn a_rider_and_a_pillion_are_carried_into_a_rig_box() {
+        let mut w = still();
+        assert!(w.set_rig_box(42, [0.; 3], 0., CENTER, HALF));
+        // The mod has no shapes of its own here. Each body starts outside, at the stirrup,
+        // and is driven to its seat.
+        let mut rider = w.add_character(0x14, Default::default(), [-49., 0., 0.]);
+        walk(&mut w, &mut rider, [98., 0.], 30);
+        assert!(rider.feet[0].abs() < 1., "{:?}", rider.feet);
+        let mut pillion = w.add_character(5, Default::default(), [49., -60., 0.]);
+        walk(&mut w, &mut pillion, [-98., 0.], 30);
+        assert!(pillion.feet[0].abs() < 1., "{:?}", pillion.feet);
+        // The third-person camera, behind and above them, is not pulled in.
+        let camera = crate::Filter {
+            exclude: vec![rider.key(), pillion.key()],
+            exclude_layers: crate::layers::object_ignores().union(crate::layers::actor_volumes()),
+            ..Default::default()
+        };
+        assert!(w.queries().ray([0., 0., 160.], [0., -1., -0.5], 400., &camera).is_none());
+    }
+
+    #[test]
     fn a_rig_box_with_someone_in_it_does_not_shield_them() {
         let mut w = still();
         assert!(w.set_rig_box(42, [0.; 3], 0., CENTER, HALF));
