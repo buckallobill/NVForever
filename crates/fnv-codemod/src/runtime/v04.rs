@@ -2327,8 +2327,7 @@ mod tests {
             assert!(data.permissions.contains("anim.rig"));
             let err = data
                 .v04_claim_stage("rig-chains", "anim.rig")
-                .err()
-                .expect("a pre-0.4 api must be refused");
+                .expect_err("a pre-0.4 api must be refused");
             assert!(matches!(err.code, ErrorCode::Denied), "wrong code for {}", api.as_str());
             assert_eq!(
                 err.message,

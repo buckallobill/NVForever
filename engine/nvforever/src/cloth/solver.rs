@@ -759,7 +759,7 @@ mod tests {
         state.pos[1] = Vec3::Z * 5.0;
         let waist = Affine3A::from_translation(Vec3::NEG_Y * 4.0);
 
-        assert!(!state.step(&rig, &[waist], &e, 0.01));
+        assert!(!state.step(&rig, &[waist, rest[1]], &e, 0.01));
 
         let offset = state.pos[1] - state.pos[0];
         assert!(offset.x.abs() < 1e-5, "swung toward the bind axis: {offset:?}");
