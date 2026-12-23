@@ -651,6 +651,8 @@ fn pose_finalize(
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         order = host.motion_mods();
+        // The steps have run: this is the frame `motion-types.draw-clock` answers.
+        bridge.set_draw_clock(phys_cell.borrow().draw_clock().render_time());
         for (mod_id, claimed) in claims_by_mod(&claims) {
             let posts: Vec<ActorPost> = claimed
                 .iter()

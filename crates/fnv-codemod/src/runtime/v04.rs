@@ -285,6 +285,17 @@ impl motion_types::Host for Data {
             .filter(|load| load.is_finite())
             .map_or(0.0, |load| load.max(0.0))
     }
+
+    fn draw_clock(&mut self) -> f64 {
+        if !self.motion {
+            return 0.0;
+        }
+        self.phase4a_host()
+            .ok()
+            .and_then(|host| host.draw_clock())
+            .filter(|clock| clock.is_finite())
+            .map_or(0.0, |clock| clock.max(0.0))
+    }
 }
 
 impl pose_control::Host for Data {

@@ -180,6 +180,16 @@ interface motion-types {
     // tier, a mod sheds work as it nears 1: past the budget a call is
     // interrupted and the instance stopped.
     motion-load: func() -> f32;
+
+    // The time this frame is drawn at, on the movement steps' clock: the
+    // steps taken, less one, plus the share of the next step the frame has
+    // gone into (the same time the engine draws stepped things at). What a mod
+    // wrote in two steps that follow each other can be sampled between them
+    // with it, instead of estimating that share from frame times. In
+    // on-pose-finalize it is this frame's; in on-motion-prepare, which runs
+    // before the steps, the last frame's. 0 outside the motion tier and before
+    // a frame is measured.
+    draw-clock: func() -> f64;
 }
 
 // Gated by `anim.pose` (api = "0.4"). Gameplay tier.
