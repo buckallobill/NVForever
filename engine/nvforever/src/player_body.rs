@@ -6606,7 +6606,7 @@ fn drive_body(
     // A general attachment locks the feet while the usual gun and pose-claim paths
     // continue to drive the body. Only the legacy vehicle path owns the whole rig.
     if passenger.is_none() && (ride.is_some() || (seat.seated && !seat.attached && furniture.0.is_none())) {
-        forget_drawn_weapon(&mut state.motion.hands, control.weapon_out);
+        forget_drawn_weapon(&mut m.hands, control.weapon_out);
         // Other vehicle seats have no pose. Ride rigs use world scale, including
         // the first-person arms, so changing FOV cannot pull hands off the bars.
         player.body_eye = ride.filter(|_| !third_view).map(|p| p.eye.to_array());
