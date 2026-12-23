@@ -5631,6 +5631,15 @@ fn arms_body_step(at: Vec3, eye: Vec3, head: Option<Vec3>, ends: Option<(Vec3, V
     crate::fade::step((far - from) / ARMS_SPAN)
 }
 
+/// The body's step on a move through a car's window, gone by [`nvf_play::view_ease::NEAR_EYE`] from the head or the
+/// eye. A driver leans in ahead of the eye, so a lens coming from behind passes the head: whole until a saddle's
+/// distance, it filled half the picture and then was gone.
+fn window_body_step(at: Vec3, eye: Vec3, head: Option<Vec3>) -> u8 {
+    let near = nvf_play::view_ease::NEAR_EYE;
+    let far = head.map_or(at.distance(eye), |h| at.distance(h).min(at.distance(eye)));
+    crate::fade::step((far - near) / (BODY_WHOLE_OUT - near))
+}
+
 /// The one dither step (`fade.rs`) of everything of the player's body a camera sees, arms, clothes, hat and weapon
 /// alike. The camera is at `at`, on a move whose `ends` are the view it left and the one it is coming to; the
 /// player's eyes are at `eye` and the drawn head at `head`. `own_view`: first person with the head not drawn, where a
@@ -5676,11 +5685,15 @@ fn fade_own_body(
     // The ask too: a seat left late in the frame shows the body to a camera still at the eye.
     let moving = control.ease_body.is_some() || ease.as_ref().is_some_and(|e| e.busy());
     let (at, eye) = (camera.translation, nvf_play::space::to_bevy(player.eye()));
+    let window = ease.as_ref().is_some_and(|e| e.through_window());
+    // What a seat's arms leave of the picture, while both rigs are up.
+    let mut beside_arms = crate::fade::STEPS;
     let step = if moving {
         let head = body.third.head.and_then(|h| bones.get(body.third.animator.nodes[h]).ok()).map(|g| g.translation());
         let ends = ease.as_ref().and_then(|e| e.ends());
         if crossing.is_some() {
-            arms_body_step(at, eye, head, ends)
+            beside_arms = arms_body_step(at, eye, head, ends);
+            if window { window_body_step(at, eye, head) } else { beside_arms }
         } else {
             let own_view = !control.third_person_view() && control.ease_body != Some(true);
             own_body_step(at, eye, head, ends, own_view)
@@ -5696,9 +5709,10 @@ fn fade_own_body(
         range.set_if_neq(crate::fade::drawn(if seen { step } else { crate::fade::STEPS }));
     }
     // The first-person rig, shown or about to be. A seat's arms have what of the picture the body does not: never
-    // both gone, at any speed, either way.
+    // both gone, at any speed, either way. Not through a car's window, where the body goes well before the arms' cut
+    // ends may be seen.
     let step = match crossing.filter(|_| moving) {
-        Some(_) => crate::fade::STEPS - step,
+        Some(_) => crate::fade::STEPS - beside_arms,
         None => own_rig_step(ease.as_ref().filter(|e| e.moving()).map(|e| e.from_eye(at, eye))),
     };
     if let Some(first) = body.first.as_ref() {
@@ -8877,6 +8891,23 @@ mod tests {
         // Back up in first person: shown again; in third person: stays hidden.
         assert!(show_first_person_rig(false, false, false, false, false));
         assert!(!show_first_person_rig(true, false, false, false, false));
+    }
+
+    #[test]
+    fn through_a_cars_window_the_body_is_gone_before_the_lens_nears_the_head() {
+        // The head leans in ahead of the eye; the lens comes from behind.
+        let (eye, head) = (Vec3::ZERO, Vec3::new(0.0, 0.0, -18.0));
+        let (mut last, mut steps) = (0, 0);
+        for back in 0..300 {
+            let at = Vec3::new(0.0, 0.0, back as f32);
+            let step = window_body_step(at, eye, Some(head));
+            assert!(step == 0 || at.distance(head) > nvf_play::view_ease::NEAR_EYE, "{back}: {step}");
+            assert!(step >= last);
+            steps += usize::from(step != last);
+            last = step;
+        }
+        assert_eq!(last, crate::fade::STEPS);
+        assert!(steps > 4, "faded in {steps} steps");
     }
 
     #[test]

@@ -352,6 +352,11 @@ impl ViewEase {
         self.moving
     }
 
+    /// Whether the move under way goes through a car's side window.
+    pub fn through_window(&self) -> bool {
+        self.moving && self.door.is_some()
+    }
+
     /// Units `camera` has left to come into a first-person view: the camera is going to one within [`NEAR_EYE`] of
     /// `eye`. A mod can set that view back from the eyes (a saddle). `None` on the way to any other view.
     pub fn into_eye(&self, camera: Vec3, eye: Vec3) -> Option<f32> {
@@ -939,6 +944,7 @@ mod tests {
                 for _ in 0..(1.0 / dt) as usize {
                     let out = ease.step(pose(to, 0.0), dt);
                     ease.drawn = Some(out);
+                    assert!(!ease.moving() || ease.through_window());
                     let p = in_car(&car, out.at);
                     // Inside the box only beside the seat, at its height: the window, never the roof.
                     if p.abs().cmplt(car.half).all() {
