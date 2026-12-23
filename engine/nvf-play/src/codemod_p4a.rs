@@ -1844,6 +1844,10 @@ const WALK_TURN_BEHIND: f32 = 2.2;
 /// spread by: reckoned high, so the turn is done before the spot.
 const WALK_TURN_MOST: f32 = 7.0;
 const WALK_PACE: f32 = 100.0;
+/// How fast a walk with no heading, a point on the way, turns the way it goes (radians a second),
+/// and how far round that may still be (radians) for it to run.
+const WALK_ROUND: f32 = 6.0;
+const WALK_RUNS_WITHIN: f32 = 0.6;
 
 impl Walk {
     fn new(spot: [f32; 2], heading: Option<f32>, before: Option<Walk>) -> Self {
@@ -1862,7 +1866,7 @@ impl Walk {
         let [dx, dy] = [self.spot[0] - feet[0], self.spot[1] - feet[1]];
         let far = dx.hypot(dy);
         self.age += dt;
-        let still = |heading| Some(WalkStep { forward: 0.0, right: 0.0, scale: 0.0, heading });
+        let still = |heading| Some(WalkStep { forward: 0.0, right: 0.0, scale: 0.0, heading, run: false });
         if !self.turning && far > WALK_ARRIVED {
             if far < self.best - 1.0 {
                 (self.best, self.stalled) = (far, 0.0);
@@ -1891,6 +1895,19 @@ impl Walk {
             self.turning = true;
             return still(Some((heading + turn * off.signum()).rem_euclid(TAU)));
         }
+        if self.heading.is_none() {
+            // A point on the way to somewhere else: facing where it goes, at the player's own pace.
+            let off = (dx.atan2(dy) - heading + PI).rem_euclid(TAU) - PI;
+            let facing = (heading + off.clamp(-WALK_ROUND * dt, WALK_ROUND * dt)).rem_euclid(TAU);
+            let (s, c) = facing.sin_cos();
+            return Some(WalkStep {
+                forward: (dx * s + dy * c) / far,
+                right: (dx * c - dy * s) / far,
+                scale: 1.0,
+                heading: Some(facing),
+                run: off.abs() < WALK_RUNS_WITHIN,
+            });
+        }
         let scale = (far / 40.0).clamp(0.4, 1.0);
         // Coming round on the way in, spread over the way left: a short turn left for the spot is
         // over before the turn-in-place clip shows, and the body swings on still feet.
@@ -1907,6 +1924,7 @@ impl Walk {
             right: (dx * c - dy * s) / far,
             scale,
             heading: turned,
+            run: false,
         })
     }
 }
@@ -1918,6 +1936,8 @@ pub struct WalkStep {
     pub right: f32,
     pub scale: f32,
     pub heading: Option<f32>,
+    /// At the pace the player's own keys would go, instead of a walk.
+    pub run: bool,
 }
 
 /// This frame's [`WalkStep`], which `player::read_input` applies behind the same gates as the
@@ -1936,7 +1956,8 @@ impl ModWalk {
         if intent.forward != 0.0 || intent.right != 0.0 || intent.jump {
             return;
         }
-        (intent.forward, intent.right, intent.walk) = (step.forward, step.right, true);
+        (intent.forward, intent.right) = (step.forward, step.right);
+        intent.walk |= !step.run;
         intent.analog_scale = step.scale;
         intent.walk_by_push = false;
         self.used = true;
@@ -2192,6 +2213,27 @@ mod tests {
             }
         }
         assert!((heading - 1.0).abs() < 1e-5);
+        assert_eq!(bridge.walk_state(&claim.0, claim.1), WalkState::Arrived);
+    }
+
+    #[test]
+    fn walk_to_without_a_heading_runs_there_facing_the_way() {
+        use std::f32::consts::FRAC_PI_2;
+        let bridge = Phase4aBridge::new();
+        let claim = walker(&bridge, "mod-a", 1, PLAYER);
+        // East of a player facing north: it comes round first, at a walk, then runs.
+        go(&bridge, &claim, 600.0, 0.0, None);
+        let first = bridge.walk_step(0.016, [0.0; 3], 0.0, false).unwrap();
+        assert!(!first.run && (first.heading.unwrap() - WALK_ROUND * 0.016).abs() < 1e-5);
+        let step = bridge.walk_step(0.016, [10.0, 0.0, 0.0], FRAC_PI_2, false).unwrap();
+        assert!(step.run && step.scale == 1.0 && (step.forward - 1.0).abs() < 1e-5 && step.right.abs() < 1e-5);
+        // The player's own choice to walk stays.
+        for walks in [false, true] {
+            let (mut walk, mut intent) = (ModWalk { step: Some(step), used: false }, MoveIntent { walk: walks, ..Default::default() });
+            walk.apply(&mut intent);
+            assert!(walk.used && intent.walk == walks && intent.forward == step.forward);
+        }
+        assert_eq!(bridge.walk_step(0.016, [598.0, 0.0, 0.0], FRAC_PI_2, false), None);
         assert_eq!(bridge.walk_state(&claim.0, claim.1), WalkState::Arrived);
     }
 

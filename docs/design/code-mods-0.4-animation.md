@@ -260,7 +260,8 @@ interface movement-control {
   and `get-walk-state` says `walking`, `arrived`, `blocked` (no nearer for 0.7 s, for 0.12 s
   within 32 units of the spot, where it then still turns to `heading`, or 10 s in
   all) or `let-go` (the player's movement keys or Jump, a menu, a seat, a driven view, a stun, a hit, a fall,
-  another walk). It works by writing the frame's movement keys in `player::read_input`, after
+  another walk). Without `heading` the spot is a point on the way: the player turns to where
+  they go and goes at the pace of their own keys. It works by writing the frame's movement keys in `player::read_input`, after
   the player's own, so it passes the same gates; only the local player, so co-op peers see it
   through the usual player sync. Unused, it changes nothing. Checked by the `walk_to_*` unit
   tests. [design: 2026-12-22]
